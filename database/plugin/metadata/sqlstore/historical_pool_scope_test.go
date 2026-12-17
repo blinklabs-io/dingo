@@ -241,6 +241,61 @@ func TestHistoricalPoolStakeScopeMatchesUnscoped(t *testing.T) {
 			),
 		)
 	}
+	// A live account row naming the pool, with neither certificate history nor
+	// an import baseline, is reachable only through the live account source.
+	liveOnly := bytes.Repeat([]byte{0x8a}, 28)
+	require.NoError(
+		t,
+		s.ImportAccount(
+			&models.Account{
+				StakingKey:  liveOnly,
+				Pool:        wanted.Bytes(),
+				Active:      true,
+				CreatedSlot: 0,
+				AddedSlot:   10,
+			},
+			nil,
+		),
+	)
+	_, err = s.writeDB.Exec(
+		"DELETE FROM account_import_baseline WHERE staking_key=?",
+		liveOnly,
+	)
+	require.NoError(t, err)
+	require.NoError(
+		t,
+		s.ImportUtxos(
+			[]models.Utxo{{
+				TxId:       bytes.Repeat([]byte{0x9b}, 32),
+				OutputIdx:  0,
+				AddedSlot:  130,
+				StakingKey: liveOnly,
+				Amount:     types.Uint64(55),
+			}},
+			nil,
+		),
+	)
+	// The pool at index 400 is the only member of the second request chunk.
+	secondChunkHash := make([]byte, 28)
+	binary.BigEndian.PutUint64(secondChunkHash[20:], 400)
+	secondChunkPool := lcommon.PoolKeyHash(lcommon.NewBlake2b224(secondChunkHash))
+	writeDepositHeldCert(t, s, 100, 3, depositHeldRegistration(secondChunkPool), 0)
+	secondChunkCred := stakeCredential(0x89)
+	register(116, secondChunkCred)
+	delegate(125, secondChunkCred, secondChunkPool)
+	require.NoError(
+		t,
+		s.ImportUtxos(
+			[]models.Utxo{{
+				TxId:       bytes.Repeat([]byte{0x9a}, 32),
+				OutputIdx:  0,
+				AddedSlot:  130,
+				StakingKey: secondChunkCred.Credential.Bytes(),
+				Amount:     types.Uint64(1234),
+			}},
+			nil,
+		),
+	)
 	for _, era := range []uint{5, 6} {
 		for _, count := range []int{2, 400, 401} {
 			pools := [][]byte{wanted.Bytes(), stalePool.Bytes()}
@@ -249,6 +304,7 @@ func TestHistoricalPoolStakeScopeMatchesUnscoped(t *testing.T) {
 				binary.BigEndian.PutUint64(h[20:], uint64(i))
 				pools = append(pools, h)
 			}
+			wantChunks := (len(pools) + 399) / 400
 			mark := len(rec.executions())
 			stakes, counts, err := s.GetEpochBoundaryStakeByPools(
 				pools,
@@ -260,10 +316,21 @@ func TestHistoricalPoolStakeScopeMatchesUnscoped(t *testing.T) {
 				nil,
 			)
 			require.NoError(t, err)
-			require.Equal(t, uint64(700), stakes[string(wanted.Bytes())])
+			require.Equal(t, uint64(755), stakes[string(wanted.Bytes())])
+			if count > 400 {
+				require.Equal(t, uint64(1234), stakes[string(secondChunkHash)])
+				require.Equal(t, uint64(1), counts[string(secondChunkHash)])
+			}
+			var chunkExecs []recordedExecution
+			for _, x := range rec.executions()[mark:] {
+				if strings.Contains(x.query, "FROM active_delegator_stake") {
+					chunkExecs = append(chunkExecs, x)
+				}
+			}
+			require.Len(t, chunkExecs, wantChunks)
 			require.Equal(
 				t,
-				uint64(4),
+				uint64(5),
 				counts[string(wanted.Bytes())],
 				"both zero-stake credential tags count",
 			)
@@ -283,85 +350,81 @@ func TestHistoricalPoolStakeScopeMatchesUnscoped(t *testing.T) {
 				require.Positive(t, input.Stake)
 				rewardTotal += uint64(input.Stake)
 			}
-			require.Equal(t, uint64(700), rewardTotal)
-			var actual recordedExecution
-			for _, x := range rec.executions()[mark:] {
-				if strings.Contains(x.query, "FROM active_delegator_stake") {
-					actual = x
-					break
+			wantReward := uint64(755)
+			if count > 400 {
+				wantReward += 1234
+			}
+			require.Equal(t, wantReward, rewardTotal)
+			for ci, actual := range chunkExecs {
+				require.Contains(t, actual.query, "WITH requested_pools")
+				q, args := actual.query, actual.args
+				chunk := pools[ci*400 : min(len(pools), (ci+1)*400)]
+				legacy, legacyArgs, err := s.historicalStakeCTE(
+					t.Context(),
+					s.writeDB,
+					2999,
+					3000,
+					&era,
+					0,
+					0,
+					"active_delegation.pool_key_hash IN ("+bindPlaceholders(
+						len(chunk),
+					)+")",
+					byteSliceArgs(chunk),
+				)
+				require.NoError(t, err)
+				old := recordedExecution{
+					query: legacy + "\nSELECT pool_key_hash,credential_tag,staking_key,utxo_amount FROM active_delegator_stake",
+					args:  legacyArgs,
 				}
-			}
-			require.Contains(t, actual.query, "WITH requested_pools")
-			q, args := actual.query, actual.args
-			legacy, legacyArgs, err := s.historicalStakeCTE(
-				t.Context(),
-				s.writeDB,
-				2999,
-				3000,
-				&era,
-				0,
-				0,
-				"active_delegation.pool_key_hash IN ("+bindPlaceholders(
-					min(len(pools), 400),
-				)+")",
-				byteSliceArgs(pools[:min(len(pools), 400)]),
-			)
-			require.NoError(t, err)
-			old := recordedExecution{
-				query: legacy + "\nSELECT pool_key_hash,credential_tag,staking_key,utxo_amount FROM active_delegator_stake",
-				args:  legacyArgs,
-			}
-			require.ElementsMatch(
-				t,
-				poolScopeRows(t, s, old.query, old.args),
-				poolScopeRows(t, s, q, args),
-				"era%d count%d",
-				era,
-				count,
-			)
-			require.LessOrEqual(
-				t,
-				len(args),
-				len(old.args),
-				"bind count must not grow",
-			)
-			oldPlan, newPlan := poolScopePlan(
-				t,
-				s,
-				old.query,
-				old.args,
-			), poolScopePlan(
-				t,
-				s,
-				q,
-				args,
-			)
-			require.Equal(
-				t,
-				11,
-				strings.Count(strings.Join(oldPlan, "\n"), "SCAN event"),
-			)
-			require.NotContains(t, strings.Join(newPlan, "\n"), "SCAN event")
-			require.Contains(
-				t,
-				strings.Join(newPlan, "\n"),
-				"SEARCH utxo USING INDEX idx_utxo_staking_amount (credential_tag=? AND staking_key=?)",
-			)
-			require.Contains(
-				t,
-				strings.Join(newPlan, "\n"),
-				"SCAN candidate USING INDEX sqlite_autoindex_account_import_baseline_1",
-			)
+				rows := poolScopeRows(t, s, q, args)
+				require.ElementsMatch(
+					t,
+					poolScopeRows(t, s, old.query, old.args),
+					rows,
+					"era%d count%d chunk%d",
+					era,
+					count,
+					ci,
+				)
+				if ci == 1 {
+					require.NotEmpty(t, rows, "second chunk must return data")
+				}
+				require.LessOrEqual(
+					t,
+					len(args),
+					len(old.args),
+					"bind count must not grow",
+				)
+				oldPlan, newPlan := poolScopePlan(
+					t,
+					s,
+					old.query,
+					old.args,
+				), poolScopePlan(
+					t,
+					s,
+					q,
+					args,
+				)
+				require.Equal(
+					t,
+					11,
+					strings.Count(strings.Join(oldPlan, "\n"), "SCAN event"),
+				)
+				require.NotContains(t, strings.Join(newPlan, "\n"), "SCAN event")
+				require.Contains(
+					t,
+					strings.Join(newPlan, "\n"),
+					"SEARCH utxo USING INDEX idx_utxo_staking_amount (credential_tag=? AND staking_key=?)",
+				)
+				require.Contains(
+					t,
+					strings.Join(newPlan, "\n"),
+					"SCAN candidate USING INDEX sqlite_autoindex_account_import_baseline_1",
+				)
 
-			t.Logf(
-				"era%d pools%d oldargs%d newargs%d oldplan%d newplan%d",
-				era,
-				count,
-				len(old.args),
-				len(args),
-				len(oldPlan),
-				len(newPlan),
-			)
+			}
 		}
 	}
 }
