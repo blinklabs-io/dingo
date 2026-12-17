@@ -353,11 +353,18 @@ func TestParseSTMAggregateSignatureCBORv1EnforcesBudgets(t *testing.T) {
 	})
 	t.Run("declared length without data", func(t *testing.T) {
 		t.Parallel()
-		// signature_bytes claims 2^40 elements and carries none.
-		proof := append([]byte{1, 0xa2, 0x6f},
-			[]byte("signature_bytes")...)
-		proof = append(proof, 0x9b, 0, 0, 1, 0, 0, 0, 0, 0)
-		_, err := parseSTMAggregateSignatureBytes(stmCBOREnvelope(t, 0, proof))
-		require.Error(t, err)
+		// signature_bytes claims stmMaxSigners+1 elements and carries none.
+		// The batch proof is valid, so the rejection comes from the
+		// truncated envelope, not from a missing field or the count budget.
+		batch, err := cbor.Marshal(emptyBatch)
+		require.NoError(t, err)
+		proof := append([]byte{1, 0xa2, 0x6f}, []byte("signature_bytes")...)
+		proof = append(proof, 0x99, byte((stmMaxSigners+1)>>8),
+			byte((stmMaxSigners+1)&0xff))
+		proof = append(proof, 0x71)
+		proof = append(proof, []byte("batch_proof_bytes")...)
+		proof = append(proof, batch...)
+		_, err = parseSTMAggregateSignatureBytes(stmCBOREnvelope(t, 0, proof))
+		require.ErrorContains(t, err, "unexpected EOF")
 	})
 }
