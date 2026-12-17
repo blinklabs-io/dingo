@@ -588,7 +588,15 @@ func (i *externalInstance) terminate(ctx context.Context) error {
 			return i.exitedAfterSigterm(sentStop)
 		}
 	}
-	if err := i.cmd.Process.Kill(); err != nil && i.exitRecorded(ctx, err) {
+	if err := i.cmd.Process.Kill(); err != nil {
+		if !i.exitRecorded(ctx) {
+			return fmt.Errorf(
+				"plugin %s ignored %s and could not be killed: %w",
+				i.name(),
+				ignored,
+				err,
+			)
+		}
 		// The plugin exited after the last wait gave up, before the signal or
 		// the kill went out: no escalation was needed.
 		if sigtermSent {
@@ -616,21 +624,15 @@ func (i *externalInstance) exitedAfterSigterm(sentStop bool) error {
 	)
 }
 
-// exitRecorded reports whether a failed Kill means the plugin had
-// already exited. The process can be reaped before cmd.Wait returns and
-// records the exit, so a finished process is waited for, bounded by killWait.
-func (i *externalInstance) exitRecorded(
-	ctx context.Context,
-	killErr error,
-) bool {
-	if errors.Is(killErr, os.ErrProcessDone) {
-		wait, cancel := context.WithTimeout(
-			context.WithoutCancel(ctx), killWait,
-		)
-		defer cancel()
-		return i.waitExit(wait)
-	}
-	return i.hasExited()
+// exitRecorded reports whether the plugin exits, within killWait, after a
+// Kill that failed and so sent no SIGKILL. A process that already exited
+// fails it: with os.ErrProcessDone once it is reaped, which can be before
+// cmd.Wait records the exit, and on Windows with a refused termination. Any
+// other failure leaves only the plugin's own exit to end it.
+func (i *externalInstance) exitRecorded(ctx context.Context) bool {
+	wait, cancel := context.WithTimeout(context.WithoutCancel(ctx), killWait)
+	defer cancel()
+	return i.waitExit(wait)
 }
 
 func (i *externalInstance) hasExited() bool {

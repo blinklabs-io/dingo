@@ -17,6 +17,7 @@ package plugin
 import (
 	"context"
 	"io"
+	"os"
 	"os/exec"
 	"runtime"
 	"sync"
@@ -112,17 +113,47 @@ func newRaceInstance(
 	return inst
 }
 
-// releaseWhenStopping opens the gate delay after Stop begins, long after
-// terminate has sent its last signal.
-func releaseWhenStopping(
+// afterStopBegins runs fn delay after Stop begins, long after terminate has
+// sent its last signal.
+func afterStopBegins(
 	inst *externalInstance,
-	gate *gatedWriter,
 	delay time.Duration,
+	fn func(),
 ) {
 	done := make(chan struct{})
 	close(done)
 	inst.watchDone = done
-	inst.watchCancel = func() { time.AfterFunc(delay, gate.release) }
+	inst.watchCancel = func() { time.AfterFunc(delay, fn) }
+}
+
+// newReleasedInstance is an instance whose process is started and then
+// released, so every signal to it fails with an error other than
+// os.ErrProcessDone. Nothing waits for the process; the test records its
+// exit, and cleanup kills and reaps it.
+func newReleasedInstance(t *testing.T, cmd *exec.Cmd) *externalInstance {
+	t.Helper()
+	cfg := defaultExternalConfig()
+	cfg.Command = "unused"
+	cfg.RuntimeDir = h0(t)
+	inst, err := newExternalInstance(
+		NewHost(),
+		Descriptor{Capability: externalTestCapability, Name: "race"},
+		cfg,
+		externalOptions{},
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = inst.cleanup() })
+	require.NoError(t, cmd.Start())
+	pid := cmd.Process.Pid
+	t.Cleanup(func() {
+		if p, err := os.FindProcess(pid); err == nil {
+			_ = p.Kill()
+			_, _ = p.Wait()
+		}
+	})
+	require.NoError(t, cmd.Process.Release())
+	inst.cmd = cmd
+	return inst
 }
 
 // TestExternalWaitExitCountsARecordedExit asserts that an exit already
@@ -204,7 +235,7 @@ func TestExternalTerminateReapedBeforeExitIsRecorded(t *testing.T) {
 		t.Fatal("exit was recorded while its output was held")
 	default:
 	}
-	releaseWhenStopping(inst, stderr, 200*time.Millisecond)
+	afterStopBegins(inst, 200*time.Millisecond, stderr.release)
 
 	require.NoError(t, inst.Stop(t.Context()))
 	select {
@@ -255,7 +286,7 @@ func TestExternalTerminateExitedAfterSigtermBeforeKill(t *testing.T) {
 					return ctx.Err()
 				}}
 			}
-			releaseWhenStopping(inst, stderr, 2*time.Second)
+			afterStopBegins(inst, 2*time.Second, stderr.release)
 
 			err := inst.Stop(t.Context())
 			if tc.want == "" {
@@ -266,4 +297,36 @@ func TestExternalTerminateExitedAfterSigtermBeforeKill(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestExternalTerminateKillFailure stops a plugin whose SIGTERM and SIGKILL
+// both fail with an error other than os.ErrProcessDone, so no signal reaches
+// it. A plugin that exits on its own within the kill wait was not killed; one
+// that does not is reported with the kill error, not as killed.
+func TestExternalTerminateKillFailure(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("external plugins use Unix sockets and signals")
+	}
+	sleep, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Skip("sleep is not available")
+	}
+
+	t.Run("exits", func(t *testing.T) {
+		t.Parallel()
+		inst := newReleasedInstance(t, exec.Command(sleep, "60"))
+		afterStopBegins(inst, 200*time.Millisecond, func() {
+			close(inst.exited)
+		})
+		require.NoError(t, inst.Stop(t.Context()))
+	})
+
+	t.Run("does not exit", func(t *testing.T) {
+		t.Parallel()
+		inst := newReleasedInstance(t, exec.Command(sleep, "60"))
+		err := inst.Stop(t.Context())
+		require.ErrorContains(t, err, "ignored SIGTERM and could not be killed")
+		require.NotContains(t, err.Error(), "was killed")
+	})
 }
