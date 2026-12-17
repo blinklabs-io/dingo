@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -33,6 +34,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/ledger/alonzo"
 	"github.com/blinklabs-io/gouroboros/ledger/babbage"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/mary"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	mockledger "github.com/blinklabs-io/ouroboros-mock/ledger"
 	"github.com/blinklabs-io/plutigo/lang"
@@ -1519,6 +1521,8 @@ func TestPreConwayUpdateProposalFailuresReachClient(t *testing.T) {
 		ppup []any
 		// missing are the key hashes UTXOW reports missing witnesses for.
 		missing []any
+		// signer replaces the key that signs the transaction.
+		signer ed25519.PrivateKey
 	}{
 		{
 			name: "outsider, version and epoch",
@@ -1540,6 +1544,18 @@ func TestPreConwayUpdateProposalFailuresReachClient(t *testing.T) {
 				genesisKey: {0: uint64(44)},
 			}),
 			missing: []any{delegate.Bytes()},
+		},
+		{
+			// The payment key's hash sorts after the delegate's, and the
+			// delegate appears once.
+			name: "unsigned genesis delegate and payment key",
+			update: update(currentEpoch, map[lcommon.Blake2b224]map[uint]any{
+				genesisKey: {0: uint64(44)},
+			}),
+			missing: []any{delegate.Bytes(), preConwayTestKeyHash().Bytes()},
+			signer: ed25519.NewKeyFromSeed(
+				bytes.Repeat([]byte{0x45}, ed25519.SeedSize),
+			),
 		},
 	}
 	for _, era := range preConwayEras() {
@@ -1568,7 +1584,8 @@ func TestPreConwayUpdateProposalFailuresReachClient(t *testing.T) {
 					outputs: func(fee uint64) []any {
 						return []any{preConwayTestOutput(0, 5_000_000-fee)}
 					},
-					extra: map[uint]any{6: test.update},
+					extra:  map[uint]any{6: test.update},
+					signer: test.signer,
 				})
 				failures := preConwayReplyFailures(t, era, tx, ls, era.pparams())
 				var ppup []any
@@ -1600,5 +1617,185 @@ func TestPreConwayUpdateProposalFailuresReachClient(t *testing.T) {
 					"failures %v", failures)
 			})
 		}
+	}
+}
+
+// TestPreConwayUnbalancedTokensReachClient checks a transaction whose
+// lovelace balances but whose tokens do not: UTXO ValueNotConservedUTxO
+// carries both complete values (Shelley/Rules/Utxo.hs,
+// validateValueNotConservedUTxO; Mary/UTxO.hs, getConsumedMaryValue).
+func TestPreConwayUnbalancedTokensReachClient(t *testing.T) {
+	t.Parallel()
+	const coin = uint64(10_000_000)
+	policy := cbor.NewByteString(bytes.Repeat([]byte{0x71}, lcommon.Blake2b224Size))
+	tokens := func(amount uint64) map[cbor.ByteString]map[cbor.ByteString]uint64 {
+		return map[cbor.ByteString]map[cbor.ByteString]uint64{
+			policy: {cbor.NewByteString([]byte("tok")): amount},
+		}
+	}
+	input := preConwayTestInput(0xa1)
+	raw, err := cbor.Encode([]any{preConwayTestAddr(0), []any{coin, tokens(2)}})
+	require.NoError(t, err)
+	out, err := mary.NewMaryTransactionOutputFromCbor(raw)
+	require.NoError(t, err)
+	// A shortfall leaves the lovelace unbalanced as well.
+	for _, shortfall := range []uint64{0, 1} {
+		for _, era := range preConwayEras()[2:] {
+			t.Run(fmt.Sprintf("%s/shortfall %d", era.name, shortfall), func(t *testing.T) {
+				t.Parallel()
+				ls := mockledger.NewLedgerStateBuilder().
+					WithNetworkId(0).
+					WithUtxos([]lcommon.Utxo{{Id: input, Output: out}}).
+					Build()
+				tx := preConwayTx(t, era, preConwayTxSpec{
+					inputs: []shelley.ShelleyTransactionInput{input},
+					outputs: func(fee uint64) []any {
+						return []any{[]any{
+							preConwayTestAddr(0),
+							[]any{coin - fee - shortfall, tokens(1)},
+						}}
+					},
+				})
+				failures := preConwayReplyFailures(t, era, tx, ls, era.pparams())
+				value := preConwayFind(failures, func(f any) []any {
+					if era.id != gledger.EraIdMary {
+						return preConwayAlonzoUtxo(t, era.id, f)
+					}
+					body := preConwayUtxowBody(t, f)
+					if body[0] != uint64(preConwayUtxowUtxoFailure) {
+						return nil
+					}
+					utxo, _ := body[1].([]any)
+					return utxo
+				}, preConwayUtxoValueNotConserved)
+				require.NotNil(t, value, "failures %v", failures)
+				require.Equal(t,
+					preConwayEncoded(t, []any{
+						preConwayUtxoValueNotConserved,
+						[]any{[]any{coin, tokens(2)}, []any{coin - shortfall, tokens(1)}},
+					}),
+					preConwayEncoded(t, value))
+			})
+		}
+	}
+}
+
+// TestPreConwayCertificateWitnessesReachClient checks UTXOW
+// MissingVKeyWitnessesUTXOW for a transaction signed only by a genesis
+// delegate: a MIR certificate needs no witness and a genesis key delegation
+// certificate needs the genesis key's (Shelley/TxCert.hs,
+// getVKeyWitnessShelleyTxCert), so the payment key is missing beside it.
+func TestPreConwayCertificateWitnessesReachClient(t *testing.T) {
+	t.Parallel()
+	signer := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x44}, ed25519.SeedSize))
+	delegate := lcommon.Blake2b224Hash(signer.Public().(ed25519.PublicKey))
+	payment := preConwayTestKeyHash()
+	genesisKey := lcommon.NewBlake2b224(bytes.Repeat([]byte{0x61}, 28))
+	tests := map[string]struct {
+		cert    []any
+		missing []lcommon.Blake2b224
+	}{
+		"MIR": {
+			cert:    []any{6, []any{0, map[any]any{}}},
+			missing: []lcommon.Blake2b224{payment},
+		},
+		"genesis key delegation": {
+			cert: []any{
+				5,
+				genesisKey.Bytes(),
+				bytes.Repeat([]byte{0x64}, 28),
+				bytes.Repeat([]byte{0x65}, 32),
+			},
+			missing: []lcommon.Blake2b224{payment, genesisKey},
+		},
+	}
+	for name, test := range tests {
+		for _, era := range preConwayEras() {
+			t.Run(name+"/"+era.name, func(t *testing.T) {
+				t.Parallel()
+				in := preConwayTestInput(0x01)
+				ls := preConwayMIRLedger{
+					MockLedgerState: preConwayTestLedgerBuilder(
+						t, preConwayTestUtxo{in, 5_000_000},
+					).WithGenesisDelegation(
+						map[lcommon.Blake2b224]lcommon.Blake2b224{genesisKey: delegate},
+						1,
+					).Build(),
+					nextEpoch: preConwayTestSlot + 100_000,
+					window:    10,
+				}
+				tx := preConwayTx(t, era, preConwayTxSpec{
+					inputs: []shelley.ShelleyTransactionInput{in},
+					outputs: func(fee uint64) []any {
+						return []any{preConwayTestOutput(0, 5_000_000-fee)}
+					},
+					extra:  map[uint]any{4: []any{test.cert}},
+					signer: signer,
+				})
+				failures := preConwayReplyFailures(t, era, tx, ls, era.pparams())
+				// The set is in ascending byte order.
+				hashes := slices.Clone(test.missing)
+				slices.SortFunc(hashes, func(a, b lcommon.Blake2b224) int {
+					return bytes.Compare(a[:], b[:])
+				})
+				missing := make([]any, 0, len(hashes))
+				for _, hash := range hashes {
+					missing = append(missing, hash.Bytes())
+				}
+				want := []any{1, missing}
+				switch era.id {
+				case gledger.EraIdAlonzo:
+					want = []any{0, want}
+				case gledger.EraIdBabbage:
+					want = []any{1, []any{0, want}}
+				}
+				found := false
+				for _, failure := range failures {
+					body, ok := failure.([]any)
+					if ok && body[0] == uint64(gledger.ApplyTxErrorUtxowFailure) &&
+						preConwayEncoded(t, body[1]) == preConwayEncoded(t, want) {
+						found = true
+					}
+				}
+				require.True(t, found, "failures %v", failures)
+			})
+		}
+	}
+}
+
+// TestPreConwayUnencodableSiblingKeepsReply checks that a failure whose
+// data is outside the wire domain leaves its encodable siblings in the
+// reply: an empty input set beside a produced value above the 64-bit coin
+// range still replies InputSetEmptyUTxO.
+func TestPreConwayUnencodableSiblingKeepsReply(t *testing.T) {
+	t.Parallel()
+	for _, era := range preConwayEras() {
+		t.Run(era.name, func(t *testing.T) {
+			t.Parallel()
+			ls := preConwayTestLedger(t)
+			tx := preConwayTx(t, era, preConwayTxSpec{
+				inputs: []shelley.ShelleyTransactionInput{},
+				outputs: func(uint64) []any {
+					return []any{
+						preConwayTestOutput(0, math.MaxUint64),
+						preConwayTestOutput(0, math.MaxUint64),
+					}
+				},
+				fee: 200_000,
+			})
+			failures := preConwayReplyFailures(t, era, tx, ls, era.pparams())
+			empty := preConwayFind(failures, func(f any) []any {
+				if era.id >= gledger.EraIdAlonzo {
+					return preConwayAlonzoUtxo(t, era.id, f)
+				}
+				body := preConwayUtxowBody(t, f)
+				if body[0] != uint64(preConwayUtxowUtxoFailure) {
+					return nil
+				}
+				utxo, _ := body[1].([]any)
+				return utxo
+			}, preConwayUtxoInputSetEmpty)
+			require.NotNil(t, empty, "failures %v", failures)
+		})
 	}
 }

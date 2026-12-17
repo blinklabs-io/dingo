@@ -205,7 +205,7 @@ func ValidateTxBabbage(
 	pp lcommon.ProtocolParameters,
 ) error {
 	tmpPparams, ok := pp.(*babbage.BabbageProtocolParameters)
-	if !ok {
+	if !ok || tmpPparams == nil {
 		return ErrIncompatibleProtocolParams
 	}
 	normalizedTx, err := normalizeScriptDataHashCbor(tx)

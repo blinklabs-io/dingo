@@ -536,6 +536,31 @@ func valueNotConservedDetail(
 	if e.Consumed == nil || e.Produced == nil || ls == nil {
 		return err
 	}
+	consumed, produced := transactionAssetTotals(tx, ls)
+	if !consumed.equal(produced) {
+		return err
+	}
+	return &ValueNotConservedError{
+		Consumed: TxValue{
+			Coin:   new(big.Int).Set(e.Consumed),
+			Assets: consumed.multiAsset(),
+		},
+		Produced: TxValue{
+			Coin:   new(big.Int).Set(e.Produced),
+			Assets: produced.multiAsset(),
+		},
+		Err: err,
+	}
+}
+
+// transactionAssetTotals returns the multi-assets a transaction consumes,
+// from its inputs and the positive mint, and produces, in its outputs and
+// the burn (Mary/UTxO.hs, getConsumedMaryValue and getProducedMaryValue).
+// An input the ledger state cannot resolve adds nothing.
+func transactionAssetTotals(
+	tx lcommon.Transaction,
+	ls lcommon.LedgerState,
+) (assetTotals, assetTotals) {
 	consumed := newAssetTotals()
 	produced := newAssetTotals()
 	for _, input := range tx.Inputs() {
@@ -567,20 +592,7 @@ func valueNotConservedDetail(
 			return true
 		})
 	}
-	if !consumed.equal(produced) {
-		return err
-	}
-	return &ValueNotConservedError{
-		Consumed: TxValue{
-			Coin:   new(big.Int).Set(e.Consumed),
-			Assets: consumed.multiAsset(),
-		},
-		Produced: TxValue{
-			Coin:   new(big.Int).Set(e.Produced),
-			Assets: produced.multiAsset(),
-		},
-		Err: err,
-	}
+	return consumed, produced
 }
 
 type assetTotals map[lcommon.Blake2b224]map[string]*big.Int
@@ -903,6 +915,16 @@ func certificateWitnesses(
 			return false
 		}
 		need(lcommon.Blake2b224(c.PoolKeyHash))
+	case *lcommon.GenesisKeyDelegationCertificate:
+		// Shelley through Babbage: the genesis key signs its delegation;
+		// a MIR certificate needs no key witness (Shelley/TxCert.hs,
+		// getVKeyWitnessShelleyTxCert).
+		if c == nil || len(c.GenesisHash) != lcommon.Blake2b224Size {
+			return false
+		}
+		need(lcommon.NewBlake2b224(c.GenesisHash))
+	case *lcommon.MoveInstantaneousRewardsCertificate:
+		return c != nil
 	default:
 		return false
 	}

@@ -179,10 +179,16 @@ func marshalPreConwayApplyTxErr(era uint16, err error) ([]byte, error) {
 	))
 	causes = mergeScriptWitnessFailures(causes)
 	failures := make([]any, 0, len(causes))
+	// A failure whose data is outside the wire domain is left out like an
+	// unrepresentable one, so its siblings still reach the client.
+	var firstEncErr error
 	for _, cause := range causes {
 		failure, ok, encErr := preConwayLedgerFailure(era, cause)
 		if encErr != nil {
-			return nil, encErr
+			if firstEncErr == nil {
+				firstEncErr = encErr
+			}
+			continue
 		}
 		if !ok {
 			continue
@@ -194,6 +200,9 @@ func marshalPreConwayApplyTxErr(era uint16, err error) ([]byte, error) {
 		failures = append(failures, failure)
 	}
 	if len(failures) == 0 {
+		if firstEncErr != nil {
+			return nil, firstEncErr
+		}
 		return nil, errors.New(
 			"transaction rejection cause is not representable as a ledger failure",
 		)

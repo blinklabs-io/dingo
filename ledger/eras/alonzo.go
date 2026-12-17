@@ -173,7 +173,7 @@ func ValidateTxAlonzo(
 	pp lcommon.ProtocolParameters,
 ) error {
 	tmpPparams, ok := pp.(*alonzo.AlonzoProtocolParameters)
-	if !ok {
+	if !ok || tmpPparams == nil {
 		return ErrIncompatibleProtocolParams
 	}
 	normalizedTx, err := normalizeScriptDataHashCbor(tx)

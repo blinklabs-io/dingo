@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"errors"
 	"math"
+	"math/big"
 	"slices"
 
 	"github.com/blinklabs-io/gouroboros/ledger/allegra"
@@ -41,7 +42,7 @@ func preConwayRuleFailureDetail(
 	ls lcommon.LedgerState,
 	pp lcommon.ProtocolParameters,
 ) error {
-	if err == nil || tx == nil {
+	if err == nil || tx == nil || preConwayNilParams(pp) {
 		return err
 	}
 	// A rule that finds several independent failures joins them; each
@@ -67,7 +68,11 @@ func preConwayRuleFailureDetail(
 		return updateProposalDetail(err, tx, slot, ls, pp)
 	}
 	if e, ok := errors.AsType[shelley.ValueNotConservedUtxoError](err); ok {
-		return valueNotConservedDetail(err, e, tx, ls)
+		detail := valueNotConservedDetail(err, e, tx, ls)
+		if _, built := errors.AsType[*ValueNotConservedError](detail); built {
+			return detail
+		}
+		return multiAssetValueNotConservedDetail(err, tx, slot, ls, pp)
 	}
 	if e, ok := errors.AsType[shelley.OutputTooSmallUtxoError](err); ok {
 		return preConwayOutputTooSmallDetail(err, e, pp)
@@ -446,4 +451,141 @@ func sortedHashSet(hashes []lcommon.Blake2b224) []lcommon.Blake2b224 {
 		return bytes.Compare(a[:], b[:])
 	})
 	return slices.Compact(sorted)
+}
+
+// preConwayNilParams reports a typed-nil protocol-parameter pointer, which
+// satisfies a type assertion but cannot be read.
+func preConwayNilParams(pp lcommon.ProtocolParameters) bool {
+	switch p := pp.(type) {
+	case nil:
+		return true
+	case *shelley.ShelleyProtocolParameters: // Allegra's type is an alias
+		return p == nil
+	case *mary.MaryProtocolParameters:
+		return p == nil
+	case *alonzo.AlonzoProtocolParameters:
+		return p == nil
+	case *babbage.BabbageProtocolParameters:
+		return p == nil
+	}
+	return false
+}
+
+// multiAssetValueNotConservedDetail reconstructs both values of a Mary,
+// Alonzo or Babbage value-conservation failure whose tokens do not balance.
+// gouroboros then reports one token's quantities, or the lovelace alone
+// when that is unbalanced too, so the lovelace is recomputed with the
+// rule's own terms: inputs, withdrawals and stake deposit refunds consumed;
+// outputs, the fee and new stake and pool deposits produced
+// (Shelley/Rules/Utxo.hs, validateValueNotConservedUTxO). It returns err
+// unchanged when the ledger state cannot supply a deposit.
+func multiAssetValueNotConservedDetail(
+	err error,
+	tx lcommon.Transaction,
+	slot uint64,
+	ls lcommon.LedgerState,
+	pp lcommon.ProtocolParameters,
+) error {
+	var keyDeposit, poolDeposit uint64
+	switch p := pp.(type) {
+	case *mary.MaryProtocolParameters:
+		keyDeposit, poolDeposit = uint64(p.KeyDeposit), uint64(p.PoolDeposit)
+	case *alonzo.AlonzoProtocolParameters:
+		keyDeposit, poolDeposit = uint64(p.KeyDeposit), uint64(p.PoolDeposit)
+	case *babbage.BabbageProtocolParameters:
+		keyDeposit, poolDeposit = uint64(p.KeyDeposit), uint64(p.PoolDeposit)
+	default:
+		return err
+	}
+	if ls == nil {
+		return err
+	}
+	consumedCoin := new(big.Int)
+	for _, input := range tx.Inputs() {
+		utxo, lookupErr := ls.UtxoById(input)
+		if lookupErr != nil || utxo.Output == nil {
+			continue
+		}
+		if amount := utxo.Output.Amount(); amount != nil {
+			consumedCoin.Add(consumedCoin, amount)
+		}
+	}
+	for _, amount := range tx.Withdrawals() {
+		if amount != nil {
+			consumedCoin.Add(consumedCoin, amount)
+		}
+	}
+	producedCoin := new(big.Int)
+	for _, output := range tx.Outputs() {
+		if output == nil {
+			continue
+		}
+		if amount := output.Amount(); amount != nil {
+			producedCoin.Add(producedCoin, amount)
+		}
+	}
+	if fee := tx.Fee(); fee != nil {
+		producedCoin.Add(producedCoin, fee)
+	}
+	// A credential registered earlier in the transaction refunds the
+	// deposit it paid; one registered before it refunds its recorded one.
+	type credentialKey struct {
+		credType uint
+		hash     lcommon.CredentialHash
+	}
+	keyOf := func(c lcommon.Credential) credentialKey {
+		return credentialKey{c.CredType, c.Credential}
+	}
+	registered := map[credentialKey]bool{}
+	deposits := map[credentialKey]uint64{}
+	pools := map[lcommon.PoolKeyHash]struct{}{}
+	for _, cert := range tx.Certificates() {
+		switch c := cert.(type) {
+		case *lcommon.StakeRegistrationCertificate:
+			registered[keyOf(c.StakeCredential)] = true
+			deposits[keyOf(c.StakeCredential)] = keyDeposit
+			producedCoin.Add(producedCoin, new(big.Int).SetUint64(keyDeposit))
+		case *lcommon.StakeDeregistrationCertificate:
+			key := keyOf(c.StakeCredential)
+			isRegistered, seen := registered[key]
+			if !seen {
+				isRegistered = ls.IsStakeCredentialRegistered(c.StakeCredential)
+				if isRegistered {
+					deposit, depositErr := lcommon.StakeCredentialDepositOrDefault(
+						ls, c.StakeCredential, keyDeposit,
+					)
+					if depositErr != nil {
+						return err
+					}
+					deposits[key] = deposit
+				}
+			}
+			if isRegistered {
+				consumedCoin.Add(
+					consumedCoin,
+					new(big.Int).SetUint64(deposits[key]),
+				)
+				registered[key] = false
+			}
+		case *lcommon.PoolRegistrationCertificate:
+			operator := lcommon.PoolKeyHash(c.Operator)
+			if _, seen := pools[operator]; seen {
+				continue
+			}
+			pools[operator] = struct{}{}
+			due, dueErr := lcommon.PoolRegistrationDepositDue(ls, slot, operator)
+			if dueErr != nil {
+				return err
+			}
+			if due {
+				producedCoin.Add(producedCoin, new(big.Int).SetUint64(poolDeposit))
+			}
+		}
+	}
+	consumed, produced := transactionAssetTotals(tx, ls)
+	return &ValueNotConservedError{
+		Consumed: TxValue{Coin: consumedCoin, Assets: consumed.multiAsset()},
+		Produced: TxValue{Coin: producedCoin, Assets: produced.multiAsset()},
+		Err:      err,
+	}
 }
