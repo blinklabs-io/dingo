@@ -1600,6 +1600,18 @@ func (ls *LedgerState) handleChainSwitchEvent(evt event.Event) {
 	}
 }
 
+// HandleConnectionClosed releases the ledger's state for a closed peer
+// connection: its blockfetch requests, fork candidate, header history and
+// chainsync session. Everything it touches is keyed by ConnectionId, so the
+// caller must ensure no other connection with that ConnectionId has started
+// feeding the ledger; the node calls it from the connection manager's
+// teardown callback, which provides that. It takes chainsyncMutex.
+func (ls *LedgerState) HandleConnectionClosed(e ConnectionClosedEvent) {
+	ls.handleConnectionClosedEvent(
+		event.NewEvent(ConnectionClosedEventType, e),
+	)
+}
+
 func (ls *LedgerState) handleConnectionClosedEvent(evt event.Event) {
 	e, ok := evt.Data.(ConnectionClosedEvent)
 	if !ok {

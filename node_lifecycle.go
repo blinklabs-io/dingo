@@ -1011,7 +1011,7 @@ func (n *Node) reinitializeNetworkingCore(ctx context.Context) error {
 	// below, so every listener and outbound dial would install protocol
 	// handlers bound to a closed Ouroboros and the node would never resume
 	// syncing after the restore.
-	n.setConnManager(n.newConnectionManager())
+	n.connManager = n.newConnectionManager()
 	n.connManagerRecycleSubId = n.subscribeConnectionRecycleRequests(
 		n.connManager.HandleConnectionRecycleRequestedEvent,
 	)

@@ -4,7 +4,7 @@
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
-// http://www.apache.org/licenses/LICENSE-2.0
+//     http://www.apache.org/licenses/LICENSE-2.0
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -22,13 +22,17 @@ import (
 	"github.com/blinklabs-io/dingo/chainselection"
 	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/event"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
 )
 
-func TestChainSelectorIgnoresCloseOfReplacedConnection(t *testing.T) {
+// A reconnect between nodes that dial from their listening ports reuses the
+// closed connection's ConnectionId. The closed connection's chain selection
+// peer must be gone by the time the replacement is registered.
+func TestConnTeardownRemovesPeerBeforeReplacementRegisters(t *testing.T) {
 	t.Parallel()
 
 	bus := event.NewEventBus(nil, nil)
@@ -38,48 +42,38 @@ func TestChainSelectorIgnoresCloseOfReplacedConnection(t *testing.T) {
 		SecurityParam:      1,
 	})
 	n := newChainSelectorSubscriptionTestNode(t, bus, cs)
+	cm := connmanager.NewConnectionManager(connmanager.ConnectionManagerConfig{
+		EventBus:         bus,
+		ConnTeardownFunc: n.handleConnManagerTeardown,
+	})
 
 	closed, err := ouroboros.NewConnection()
 	require.NoError(t, err)
 	replacement, err := ouroboros.NewConnection()
 	require.NoError(t, err)
-	require.Equal(t, closed.Id(), replacement.Id())
-	cm := connmanager.NewConnectionManager(connmanager.ConnectionManagerConfig{})
-	require.True(t, cm.AddConnection(replacement, false, "127.0.0.1:3001"))
-	t.Cleanup(func() { replacement.ErrorChan() <- errors.New("test done") })
-	n.setConnManager(cm)
-	n.subscribeChainSelectorEvents()
-
-	id := replacement.Id()
-	cs.UpdatePeerTip(id, ochainsync.Tip{
-		Point:       ocommon.NewPoint(10, []byte("replacement")),
-		BlockNumber: 1,
-	}, nil)
+	id := closed.Id()
+	require.Equal(t, id, replacement.Id())
+	require.True(t, cm.AddConnection(closed, false, "127.0.0.1:3001"))
+	tip := func(hash string) ochainsync.Tip {
+		return ochainsync.Tip{
+			Point:       ocommon.NewPoint(10, []byte(hash)),
+			BlockNumber: 1,
+		}
+	}
+	cs.UpdatePeerTip(id, tip("closed"), nil)
 	require.NotNil(t, cs.GetPeerTip(id))
 
-	publishClose := func(conn *ouroboros.Connection) {
-		bus.Publish(
-			connmanager.ConnectionClosedEventType,
-			event.NewEvent(
-				connmanager.ConnectionClosedEventType,
-				connmanager.ConnectionClosedEvent{
-					ConnectionId: id,
-					Connection:   conn,
-				},
-			),
-		)
-	}
-	publishClose(closed)
-	// The live close below is handled after the stale one, so the peer
-	// still being present until then shows the stale one was ignored.
-	require.Never(t, func() bool {
-		return cs.GetPeerTip(id) == nil
-	}, 100*time.Millisecond, 5*time.Millisecond,
-		"close of a replaced connection removed the replacement's peer")
+	closed.ErrorChan() <- errors.New("closed")
+	// Whether the close is processed first or the replacement evicts the
+	// closed connection, its teardown completes before this returns.
+	require.True(t, cm.AddConnection(replacement, false, "127.0.0.1:3001"))
+	require.Nil(t, cs.GetPeerTip(id),
+		"closed connection's peer outlived its teardown")
 
-	publishClose(replacement)
-	require.Eventually(t, func() bool {
+	cs.UpdatePeerTip(id, tip("replacement"), nil)
+	replacement.ErrorChan() <- errors.New("test done")
+	testutil.WaitForCondition(t, func() bool {
 		return cs.GetPeerTip(id) == nil
-	}, time.Second, 5*time.Millisecond,
+	}, testutil.AsyncWait,
 		"close of the current connection must remove its peer")
 }

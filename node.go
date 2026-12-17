@@ -94,13 +94,8 @@ type Node struct {
 		ouroboros.ConnectionId, ocommon.Point, ocommon.Point,
 	) (uint64, error)]
 	connManager *connmanager.ConnectionManager
-	// liveConnManager mirrors connManager for event subscribers. They run on
-	// event-bus goroutines while a live Restore/Truncate stops the old
-	// manager (publishing its connections' closes) and assigns a new one, so
-	// they cannot read the plain field. setConnManager keeps them in step.
-	liveConnManager atomic.Pointer[connmanager.ConnectionManager]
-	peerGovMu       sync.RWMutex
-	peerGov         *peergov.PeerGovernor
+	peerGovMu   sync.RWMutex
+	peerGov     *peergov.PeerGovernor
 	// networkingCoreMu keeps actions that must use peerGov and connManager as
 	// one generation from landing between live lifecycle quiesce and rebuild.
 	// Restore and Truncate hold it for their complete operation; shutdown does
@@ -926,11 +921,6 @@ func (n *Node) ouroboros() *ouroborosPkg.Ouroboros {
 	return n.ouroborosRef.Load()
 }
 
-func (n *Node) setConnManager(cm *connmanager.ConnectionManager) {
-	n.connManager = cm
-	n.liveConnManager.Store(cm)
-}
-
 // Run wires *ledger.LedgerState in as the mempool's TxValidator, and the
 // mempool discovers the optional validation-session capability on it with a
 // runtime type assertion, silently falling back to unpinned per-transaction
@@ -1749,7 +1739,7 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 	// because it needs this ConnectionManager — so they are supplied as
 	// providers, resolved on first use at Start, by which point ouroboros is
 	// built.
-	n.setConnManager(n.newConnectionManager())
+	n.connManager = n.newConnectionManager()
 	// Wire connection-manager and inbound/outbound connection events.
 	n.subscribeConnectionEvents()
 	// Configure peer governor before opening listeners so topology-driven
@@ -2461,6 +2451,33 @@ func ntcCloseLogLevel(err error) slog.Level {
 	return slog.LevelWarn
 }
 
+// handleConnManagerTeardown releases every ConnectionId-keyed record of a
+// departed node-to-node connection. The connection manager runs it before it
+// registers another connection with the same ConnectionId, which a reconnect
+// between two nodes that dial from their listening ports does, so the state
+// removed here cannot belong to that replacement. It must stay synchronous:
+// handing any part to an event subscriber would let the replacement register
+// and start feeding that subscriber before the removal lands.
+func (n *Node) handleConnManagerTeardown(e connmanager.ConnectionClosedEvent) {
+	if o := n.ouroboros(); o != nil {
+		o.HandleConnClosedEvent(
+			event.NewEvent(connmanager.ConnectionClosedEventType, e),
+		)
+	}
+	if n.chainSelector != nil {
+		n.chainSelector.RemovePeer(e.ConnectionId)
+	}
+	n.deleteChainsyncIngressEligibility(e.ConnectionId)
+	// wallClockLedger is nil while a live rebuild replaces the ledger, which
+	// starts without any connection state.
+	if ls := n.wallClockLedger.Load(); ls != nil {
+		ls.HandleConnectionClosed(ledger.ConnectionClosedEvent{
+			ConnectionId: e.ConnectionId,
+			Error:        e.Error,
+		})
+	}
+}
+
 func (n *Node) handleConnManagerClosedOwner(
 	conn *ouroboros.Connection,
 	isNtC bool,
@@ -2620,34 +2637,6 @@ func (n *Node) subscribeConnectionEvents() {
 	// These are closures rather than method values because this runs before
 	// n.ouroboros is constructed; each resolves it when the event fires,
 	// which cannot happen until the listeners below are open.
-	// Connection closure is a one-shot lifecycle transition. Ouroboros must
-	// release the protocols and state attached to that connection.
-	n.subscribeRequiredEvent(
-		connmanager.ConnectionClosedEventType,
-		func(evt event.Event) { n.ouroboros().HandleConnClosedEvent(evt) },
-	)
-	// Translate connmanager connection-closed events to ledger-owned events so
-	// ledger/ does not import connmanager/.
-	// The translated close event drives ledger cleanup and is not replayed.
-	n.subscribeRequiredEvent(
-		connmanager.ConnectionClosedEventType,
-		func(evt event.Event) {
-			e, ok := evt.Data.(connmanager.ConnectionClosedEvent)
-			if !ok || n.liveConnManager.Load().IsStaleClose(e) {
-				return
-			}
-			n.eventBus.Publish(
-				ledger.ConnectionClosedEventType,
-				event.NewEvent(
-					ledger.ConnectionClosedEventType,
-					ledger.ConnectionClosedEvent{
-						ConnectionId: e.ConnectionId,
-						Error:        e.Error,
-					},
-				),
-			)
-		},
-	)
 	// Inbound connections are delivered once; dropping the event leaves the
 	// accepted connection unhandled for its lifetime.
 	n.subscribeRequiredEvent(
@@ -2967,20 +2956,6 @@ func (n *Node) subscribeChainSelectorEvents() {
 				return
 			}
 			o.RecordForkBattleParticipants(e.RolledBackBlocks)
-		},
-	)
-	// Subscribe to connection closed events to remove peers from chain selector
-	// Connection removal updates selector eligibility and ingress bookkeeping;
-	// the close event is not replayed if this subscription detaches.
-	n.subscribeRequiredEvent(
-		connmanager.ConnectionClosedEventType,
-		func(evt event.Event) {
-			e, ok := evt.Data.(connmanager.ConnectionClosedEvent)
-			if !ok || n.liveConnManager.Load().IsStaleClose(e) {
-				return
-			}
-			n.chainSelector.RemovePeer(e.ConnectionId)
-			n.deleteChainsyncIngressEligibility(e.ConnectionId)
 		},
 	)
 	// Forward peer-governance eligibility and priority updates to the chain

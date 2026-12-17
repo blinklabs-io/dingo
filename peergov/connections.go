@@ -1109,7 +1109,9 @@ func (p *PeerGovernor) handleConnectionClosedEvent(evt event.Event) {
 	// under p.mu: a replacement is registered with the connection manager
 	// before it is attached to a peer under p.mu, so an attach that already
 	// happened is always seen here, and one that happens later overwrites
-	// what this handler clears.
+	// what this handler clears. If the replacement has itself closed since,
+	// the check fails and this clears that dead connection's peer state,
+	// which its own close would clear as well.
 	if p.config.ConnManager.IsStaleClose(e) {
 		p.mu.Unlock()
 		return
