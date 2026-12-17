@@ -1684,10 +1684,9 @@ func noHistorySQL(alias string, tables []string) string {
 // function for why the denominator must not be enumerated from the active pool
 // set.
 //
-// It reconstructs from the same CTE the stake fetch uses, with the pool
-// predicate relaxed to "has a delegation at all", and applies neither the
-// expiry nor the inactivity gate: the result only widens the set of pools the
-// stake fetch is asked about, and that fetch applies both.
+// Enumerating before the stake joins preserves credentials without UTxOs.
+// Pointer stake adds rows only for these same credentials, so it cannot add
+// another pool. Expiry and inactivity remain the stake fetch's responsibility.
 func (s *Store) GetEpochBoundaryDelegatedPoolKeyHashes(
 	snapshotSlot uint64,
 	boundarySlot uint64,
@@ -1718,7 +1717,8 @@ func (s *Store) GetEpochBoundaryDelegatedPoolKeyHashes(
 		return nil, err
 	}
 	rows, err := db.QueryContext(ctx, query+`
-SELECT DISTINCT pool_key_hash FROM active_delegator_stake`, args...)
+SELECT DISTINCT pool_key_hash FROM active_delegation
+WHERE pool_key_hash IS NOT NULL`, args...)
 	if err != nil {
 		return nil, fmt.Errorf(
 			"GetEpochBoundaryDelegatedPoolKeyHashes: %w",
