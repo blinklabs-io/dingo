@@ -132,6 +132,12 @@ func ogmiosQueryName(query any) string {
 				*olocalstatequery.ShelleyUtxoByTxinQuery,
 				*olocalstatequery.ShelleyUtxoByAddressQuery:
 				return "utxo"
+			case *olocalstatequery.ShelleyFilteredDelegationAndRewardAccountsQuery:
+				return "delegations"
+			case *olocalstatequery.ShelleyStakeDelegDepositsQuery:
+				return "deposits"
+			case *olocalstatequery.ShelleyFilteredVoteDelegateesQuery:
+				return "votedelegatees"
 			}
 			return "epoch"
 		}

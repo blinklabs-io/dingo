@@ -63,6 +63,11 @@ type LedgerState interface {
 	) ([]ProjectedReward, error)
 	// UTxO is the unspent outputs the request selects, in any order.
 	UTxO(ctx context.Context, request UTxORequest) ([]UTxO, error)
+	// RewardAccounts is what the ledger holds for the credentials.
+	RewardAccounts(
+		ctx context.Context,
+		credentials []StakeCredential,
+	) (RewardAccounts, error)
 	// Close releases the state and everything it holds back.
 	Close()
 }
@@ -151,12 +156,13 @@ func (l *ledgerState) register(
 		"queryLedgerState/eraStart":     l.eraStart,
 		"queryLedgerState/eraSummaries": l.eraSummaries,
 
-		"queryLedgerState/protocolParameters":    l.protocolParameters,
-		"queryLedgerState/treasuryAndReserves":   l.treasuryAndReserves,
-		"queryLedgerState/nonces":                l.nonces,
-		"queryLedgerState/liveStakeDistribution": l.liveStakeDistribution,
-		"queryLedgerState/projectedRewards":      l.projectedRewards,
-		"queryLedgerState/utxo":                  l.utxo,
+		"queryLedgerState/protocolParameters":     l.protocolParameters,
+		"queryLedgerState/treasuryAndReserves":    l.treasuryAndReserves,
+		"queryLedgerState/nonces":                 l.nonces,
+		"queryLedgerState/liveStakeDistribution":  l.liveStakeDistribution,
+		"queryLedgerState/projectedRewards":       l.projectedRewards,
+		"queryLedgerState/utxo":                   l.utxo,
+		"queryLedgerState/rewardAccountSummaries": l.rewardAccountSummaries,
 	} {
 		methods[name] = method
 		protocols[name] = ledgerStateProtocol
