@@ -11242,7 +11242,13 @@ its delegators' `controlled_amount`.
 
 ### `GetStakeByPoolsAtSlot`
 
-Historical stake by pool for epoch-boundary snapshots. The query resolves the
+Historical stake by pool for epoch-boundary snapshots. SQLite first selects a
+credential superset from any historical certificate, imported baseline, or live
+`account.pool` association with the requested pools, then reconstructs all events for those credentials. Filtering individual
+events to the requested pools would incorrectly restore an older pool after a
+later pool change or deregistration. The final active-pool filter remains in
+place; output and spend history still determine each selected credential's stake.
+The query resolves the
 latest registration/deregistration and pool-delegation certificate for each
 stake credential at or before the requested slot, and synthesizes state only
 for a credential with no relevant certificate history at or before that slot
