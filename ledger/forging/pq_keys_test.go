@@ -32,7 +32,6 @@ import (
 	"github.com/blinklabs-io/gouroboros/kes"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
-	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	"github.com/blinklabs-io/gouroboros/pqcrypto"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
@@ -230,16 +229,14 @@ func TestBuildBlockForgesPQBlockTheGatedValidatorAccepts(t *testing.T) {
 
 	nonce := bytes.Repeat([]byte{0x44}, 32)
 	pparams := &dijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			MaxTxSize:        65536,
-			MaxBlockBodySize: 262144,
-			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-				Major: 12,
-			},
-			MaxBlockExUnits: lcommon.ExUnits{
-				Memory: 62000000,
-				Steps:  20000000000,
-			},
+		MaxTxSize:        65536,
+		MaxBlockBodySize: 262144,
+		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+			Major: 12,
+		},
+		MaxBlockExUnits: lcommon.ExUnits{
+			Memory: 62000000,
+			Steps:  20000000000,
 		},
 	}
 	builder, err := NewDefaultBlockBuilder(BlockBuilderConfig{
@@ -387,12 +384,10 @@ func newPQTestBuilder(
 ) *DefaultBlockBuilder {
 	t.Helper()
 	pparams := &dijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			MaxTxSize:        65536,
-			MaxBlockBodySize: 262144,
-			ProtocolVersion:  lcommon.ProtocolParametersProtocolVersion{Major: 12},
-			MaxBlockExUnits:  lcommon.ExUnits{Memory: 62000000, Steps: 20000000000},
-		},
+		MaxTxSize:        65536,
+		MaxBlockBodySize: 262144,
+		ProtocolVersion:  lcommon.ProtocolParametersProtocolVersion{Major: 12},
+		MaxBlockExUnits:  lcommon.ExUnits{Memory: 62000000, Steps: 20000000000},
 	}
 	builder, err := NewDefaultBlockBuilder(BlockBuilderConfig{
 		Mempool:         &mockMempool{transactions: []MempoolTransaction{}},
@@ -550,16 +545,14 @@ func TestBuildBlockVRFFreeForgesHeaderWithoutVRFBytes(t *testing.T) {
 
 	nonce := bytes.Repeat([]byte{0x44}, 32)
 	pparams := &dijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			MaxTxSize:        65536,
-			MaxBlockBodySize: 262144,
-			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-				Major: 12,
-			},
-			MaxBlockExUnits: lcommon.ExUnits{
-				Memory: 62000000,
-				Steps:  20000000000,
-			},
+		MaxTxSize:        65536,
+		MaxBlockBodySize: 262144,
+		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+			Major: 12,
+		},
+		MaxBlockExUnits: lcommon.ExUnits{
+			Memory: 62000000,
+			Steps:  20000000000,
 		},
 	}
 	builder, err := NewDefaultBlockBuilder(BlockBuilderConfig{

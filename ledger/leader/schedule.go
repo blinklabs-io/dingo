@@ -485,9 +485,7 @@ func proveSlotsParallel(
 	sem := make(chan struct{}, runtime.GOMAXPROCS(0))
 	for slot := start; slot < end; slot++ {
 		sem <- struct{}{}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			defer func() { <-sem }()
 			input, err := vrfInputForMode(mode, slot, epochNonce)
 			if err == nil {
@@ -495,7 +493,7 @@ func proveSlotsParallel(
 				proofs[slot-start], outputs[slot-start], err = prove(input)
 			}
 			errs[slot-start] = err
-		}()
+		})
 	}
 	wg.Wait()
 	for i, err := range errs {

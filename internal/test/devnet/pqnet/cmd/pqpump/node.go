@@ -78,8 +78,7 @@ func (n *nodeConn) submit(ctx context.Context, txCbor []byte) (rejected bool, er
 	if err == nil {
 		return false, nil
 	}
-	var rej olocaltxsubmission.TransactionRejectedError
-	if errors.As(err, &rej) {
+	if _, ok := errors.AsType[olocaltxsubmission.TransactionRejectedError](err); ok {
 		return true, err
 	}
 	n.close(ctx)

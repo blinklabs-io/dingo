@@ -319,9 +319,7 @@ func (s *pqKESSigner) precomputeLocked() {
 	}
 	clone, scheme := s.key.Clone(), s.key.Scheme()
 	s.computing = true
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
+	s.wg.Go(func() {
 		// Update consumes clone.
 		evolved, err := scheme.Update(clone)
 		s.mu.Lock()
@@ -334,7 +332,7 @@ func (s *pqKESSigner) precomputeLocked() {
 			evolved.Zeroize()
 		}
 		s.cond.Broadcast()
-	}()
+	})
 }
 
 // persistLocked makes the current key durable beside the key file, unless it

@@ -428,15 +428,14 @@ func lastScrape(root *os.Root, path string) map[string]float64 {
 		if line == "" || line[0] == '#' || strings.Contains(line, "_bucket") {
 			continue
 		}
-		cut := strings.LastIndexByte(line, ' ')
-		if cut < 0 {
+		name, value, ok := strings.CutLast(line, " ")
+		if !ok {
 			continue
 		}
-		v, err := strconv.ParseFloat(line[cut+1:], 64)
+		v, err := strconv.ParseFloat(value, 64)
 		if err != nil {
 			continue
 		}
-		name := line[:cut]
 		if i := strings.IndexByte(name, '{'); i >= 0 {
 			name = name[:i]
 		}

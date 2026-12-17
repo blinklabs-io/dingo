@@ -134,17 +134,9 @@ func run(ctx context.Context, cfg pumpConfig) error {
 	}
 	var wg sync.WaitGroup
 	for i := range p.conns {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			p.worker(ctx, i)
-		}()
+		wg.Go(func() { p.worker(ctx, i) })
 	}
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		p.resyncLoop(ctx)
-	}()
+	wg.Go(func() { p.resyncLoop(ctx) })
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	for ctx.Err() == nil {

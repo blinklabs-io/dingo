@@ -65,17 +65,13 @@ func vrfFreeBlocks(slot uint64, output []byte) map[string]struct {
 		},
 		"conway": {
 			block: &conway.ConwayBlock{
-				BlockHeader: &conway.ConwayBlockHeader{
-					BabbageBlockHeader: babbage.BabbageBlockHeader{Body: body},
-				},
+				BlockHeader: &conway.ConwayBlockHeader{Body: body},
 			},
 			fn: eras.CalculateEtaVConway,
 		},
 		"dijkstra": {
 			block: &dijkstra.DijkstraBlock{
-				BlockHeader: &dijkstra.DijkstraBlockHeader{
-					BabbageBlockHeader: babbage.BabbageBlockHeader{Body: body},
-				},
+				BlockHeader: &dijkstra.DijkstraBlockHeader{Body: body},
 			},
 			fn: eras.CalculateEtaVDijkstra,
 		},

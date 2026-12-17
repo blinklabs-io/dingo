@@ -111,7 +111,7 @@ func TestReportComparesRunsSideBySide(t *testing.T) {
 
 func requireRow(t *testing.T, report, prefix string, contains ...string) {
 	t.Helper()
-	for _, line := range strings.Split(report, "\n") {
+	for line := range strings.SplitSeq(report, "\n") {
 		if strings.HasPrefix(line, prefix) {
 			for _, want := range contains {
 				require.Contains(t, line, want)
