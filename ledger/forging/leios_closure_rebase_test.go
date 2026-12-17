@@ -415,7 +415,7 @@ func TestSelectPreparedLeiosTransactionsHonoursClosure(t *testing.T) {
 	provider := &leiosClosureProvider{leiosOverlayValidator: fixture.validator}
 	closure, err := newLeiosCertifiedClosure(fixture.closureRaw)
 	require.NoError(t, err)
-	selected, _, receipt, err := selectPreparedLeiosTransactions(
+	_, selected, _, receipt, err := selectPreparedLeiosTransactions(
 		t.Context(),
 		fixture.mempool,
 		provider,
@@ -488,7 +488,7 @@ func TestSelectParallelPreparedLeiosTransactionsHonoursClosure(t *testing.T) {
 	}
 	closure, err := newLeiosCertifiedClosure(fixture.closureRaw)
 	require.NoError(t, err)
-	selected, _, receipt, err := selectPreparedLeiosTransactions(
+	_, selected, _, receipt, err := selectPreparedLeiosTransactions(
 		t.Context(),
 		fixture.mempool,
 		provider,
