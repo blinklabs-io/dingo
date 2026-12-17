@@ -5719,6 +5719,13 @@ var ErrChainsyncHeaderNeedsResync = errors.New(
 	"chainsync header forecast has no local block work to advance it",
 )
 
+// ErrChainsyncHeaderExceedsClockSkew is returned when a header arrived more
+// than the permitted clock skew before its slot onset. The ChainSync client
+// must terminate the peer connection rather than retrying the header.
+var ErrChainsyncHeaderExceedsClockSkew = errors.New(
+	"chainsync header exceeds permitted clock skew",
+)
+
 // AwaitChainsyncHeaderAdmission enforces the Ouroboros ChainSync future-header
 // rule against the timestamp recorded at network ingress. It must run from the
 // per-peer ChainSync callback before the header updates observed-tip, dedup, or
@@ -5726,9 +5733,9 @@ var ErrChainsyncHeaderNeedsResync = errors.New(
 // chainsync dispatch mutex.
 //
 // A header received no more than defaultHeaderClockSkew before its slot waits
-// for slot onset and is accepted. A header received earlier is deliberately
-// dropped by returning (false, nil): local clock skew cannot by itself justify
-// penalizing the peer. A header past the ledger's forecast horizon cannot be
+// for slot onset and is accepted. A header received earlier returns
+// ErrChainsyncHeaderExceedsClockSkew so the ChainSync client terminates the
+// peer connection. A header past the ledger's forecast horizon cannot be
 // validated, so it waits until the applied ledger advances far enough to
 // forecast its slot before the onset check runs, as the reference ChainSync
 // client does for OutsideForecastRange; until then it must not influence chain
@@ -5795,24 +5802,13 @@ func (ls *LedgerState) AwaitChainsyncHeaderAdmission(
 		return true, nil
 	}
 	if earlyBy > defaultHeaderClockSkew {
-		if ls.config.Logger != nil {
-			ls.config.Logger.Warn(
-				"dropping chainsync header received before permitted clock-skew window",
-				"component",
-				"ledger",
-				"connection_id",
-				connIdKey(e.ConnectionId),
-				"slot",
-				headerSlot,
-				"early_by",
-				earlyBy,
-				"permitted_clock_skew",
-				defaultHeaderClockSkew,
-				"possible_local_clock_skew",
-				true,
-			)
-		}
-		return false, nil
+		return false, fmt.Errorf(
+			"%w: slot %d arrived %s before onset (maximum %s)",
+			ErrChainsyncHeaderExceedsClockSkew,
+			headerSlot,
+			earlyBy,
+			defaultHeaderClockSkew,
+		)
 	}
 	if ctx == nil {
 		return false, errors.New("chainsync header admission context is nil")

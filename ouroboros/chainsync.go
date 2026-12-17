@@ -171,9 +171,9 @@ func defaultChainsyncScheduleAt(onset time.Time, fn func()) func() {
 	}
 }
 
-// scheduleFutureHeaderResync keeps at most one recovery timer per connection.
-// The earliest resolvable onset wins: every later dropped header is already
-// covered by re-intersecting from the last ledger-accepted point at that time.
+// scheduleFutureHeaderResync re-intersects after a header was withheld for a
+// local validation or forecast condition. Far-future admission errors bypass
+// this recovery path and terminate the peer connection.
 func (o *Ouroboros) scheduleFutureHeaderResync(
 	connId ouroboros.ConnectionId,
 	onset time.Time,
@@ -185,9 +185,9 @@ func (o *Ouroboros) scheduleFutureHeaderResync(
 	)
 }
 
-// scheduleHeaderResync is scheduleFutureHeaderResync with the reason the
-// recovery event carries. The winning schedule's reason is the one published.
-// It reports whether this call armed a timer.
+// scheduleHeaderResync arms a recovery event for the connection. The winning
+// schedule's reason is the one published. It reports whether this call armed a
+// timer.
 func (o *Ouroboros) scheduleHeaderResync(
 	connId ouroboros.ConnectionId,
 	onset time.Time,
@@ -3808,24 +3808,9 @@ func (o *Ouroboros) admitChainsyncHeader(
 		return false, fmt.Errorf("chainsync: future-header admission: %w", err)
 	}
 	if !accepted {
-		// Dropping the header without turning ambiguous local/remote clock
-		// skew into a connection penalty. Re-intersect at the earliest dropped
-		// header's onset so the protocol cursor cannot permanently strand the
-		// accepted chain.
-		if o.chainsyncHeaderSlotTime != nil {
-			onset, onsetErr := o.chainsyncHeaderSlotTime(blockSlot)
-			if onsetErr == nil {
-				o.scheduleFutureHeaderResync(ctx.ConnectionId, onset)
-			} else {
-				o.config.Logger.Error(
-					"chainsync: failed to schedule future-header recovery",
-					"component", "ouroboros",
-					"slot", blockSlot,
-					"connection_id", ctx.ConnectionId.String(),
-					"error", onsetErr,
-				)
-			}
-		}
+		// Admission implementations may withhold a header without an error for
+		// local reasons. Far-future headers are errors and returned above so the
+		// protocol terminates the peer connection.
 		return false, nil
 	}
 	if o.futureHeaderResyncPending(ctx.ConnectionId) {

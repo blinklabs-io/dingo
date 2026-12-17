@@ -5043,6 +5043,7 @@ func TestAwaitChainsyncHeaderAdmissionBoundaries(t *testing.T) {
 		noArrival          bool
 		accepted           bool
 		wait               time.Duration
+		wantErr            error
 	}{
 		{
 			name:          "current header is accepted immediately",
@@ -5060,10 +5061,11 @@ func TestAwaitChainsyncHeaderAdmissionBoundaries(t *testing.T) {
 			wait:          2 * time.Second,
 		},
 		{
-			name:          "beyond skew still drops after processing delay",
+			name:          "beyond skew disconnects after processing delay",
 			processOffset: 103 * time.Second,
 			arrivalOffset: 100*time.Second - time.Nanosecond,
 			slot:          102,
+			wantErr:       ErrChainsyncHeaderExceedsClockSkew,
 		},
 		{
 			name:          "processing delay does not change arrival judgment",
@@ -5105,7 +5107,11 @@ func TestAwaitChainsyncHeaderAdmissionBoundaries(t *testing.T) {
 				accepted, err := ls.AwaitChainsyncHeaderAdmission(t.Context(),
 					futureHeaderEvent(tc.slot, arrival),
 				)
-				require.NoError(t, err)
+				if tc.wantErr == nil {
+					require.NoError(t, err)
+				} else {
+					require.ErrorIs(t, err, tc.wantErr)
+				}
 				require.Equal(t, tc.accepted, accepted)
 				require.Equal(t, tc.wait, time.Since(now))
 			})
@@ -5268,7 +5274,13 @@ func TestByronHeaderAdmissionClockSkew(t *testing.T) {
 						require.Zero(t, len(done), "admitted before slot onset")
 					}
 					got := <-done
-					require.NoError(t, got.err)
+					if wantAccepted {
+						require.NoError(t, got.err)
+					} else {
+						require.ErrorIs(
+							t, got.err, ErrChainsyncHeaderExceedsClockSkew,
+						)
+					}
 					require.Equal(t, wantAccepted, got.accepted)
 					if wantAccepted {
 						require.NoError(t, ls.validateByronPBFTCurrentSlot(block))

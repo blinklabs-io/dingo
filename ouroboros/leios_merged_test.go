@@ -25,6 +25,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/internal/test/livesettest"
@@ -865,12 +866,6 @@ func TestLeiosAnnouncementLocalStateFailuresDoNotPenalizePeer(t *testing.T) {
 		setup func(*fakeLeiosAnnouncementLedger, error)
 	}{
 		{
-			name: "current slot unavailable",
-			setup: func(l *fakeLeiosAnnouncementLedger, err error) {
-				l.currentSlotErr = err
-			},
-		},
-		{
 			name: "slot time unavailable",
 			setup: func(l *fakeLeiosAnnouncementLedger, err error) {
 				l.slotTimeErr = err
@@ -951,55 +946,71 @@ func TestDeferredLeiosAnnouncementDoesNotPenalizePeer(t *testing.T) {
 	require.ErrorIs(t, o.handleInvalidLeiosAnnouncement("peer-a", invalid), invalid)
 }
 
-func TestAheadOfCurrentSlotLeiosAnnouncementStillPenalizesPeer(t *testing.T) {
+func TestFarFutureLeiosAnnouncementDisconnectsImmediately(t *testing.T) {
 	t.Parallel()
 
+	arrival := time.Now()
 	announcementLedger := &fakeLeiosAnnouncementLedger{
-		currentSlot: 0,
-		slotTime:    time.Now().Add(-time.Minute),
-		staleness:   ledger.LeiosAnnouncementFreshOCIN,
+		slotTime:  arrival.Add(leiosAnnouncementClockSkew + time.Nanosecond),
+		staleness: ledger.LeiosAnnouncementFreshOCIN,
 	}
 	o := newOuroboros(OuroborosConfig{
 		EnableLeios:             true,
 		LeiosAnnouncementLedger: announcementLedger,
 	})
 	raw := testDijkstraAnnouncementHeaderRaw(t)
-	for range leiosInvalidAnnouncementLimit - 1 {
-		err := o.acceptLeiosAnnouncement(raw, "peer-a")
-		require.ErrorContains(t, err, "ahead of current slot")
-		require.NotErrorIs(t, err, errLeiosAnnouncementLocalState)
-		require.NoError(t, o.handleInvalidLeiosAnnouncement("peer-a", err))
-	}
-	err := o.acceptLeiosAnnouncement(raw, "peer-a")
-	require.ErrorContains(t, err, "ahead of current slot")
+	err := o.acceptLeiosAnnouncementAt(raw, "peer-a", true, nil, arrival)
+	require.ErrorIs(t, err, errLeiosAnnouncementExceedsClockSkew)
 	require.ErrorIs(t, o.handleInvalidLeiosAnnouncement("peer-a", err), err)
 }
 
-func TestEarlyWithinLeiosAnnouncementClockSkewDoesNotPenalizePeer(t *testing.T,
+func TestNearFutureLeiosAnnouncementWaitsUntilOnset(t *testing.T,
 ) {
 	t.Parallel()
-	raw := testDijkstraAnnouncementHeaderRaw(t)
-	header, err := decodeLeiosAnnouncementHeader(raw)
-	require.NoError(t, err)
-	announcementLedger := &fakeLeiosAnnouncementLedger{
-		currentSlot: header.SlotNumber(),
-		slotTime:    time.Now().Add(leiosAnnouncementClockSkew / 2),
-		staleness:   ledger.LeiosAnnouncementFreshOCIN,
-	}
-	o := newOuroboros(OuroborosConfig{
-		EnableLeios:             true,
-		LeiosAnnouncementLedger: announcementLedger,
+
+	synctest.Test(t, func(t *testing.T) {
+		raw := testDijkstraAnnouncementHeaderRaw(t)
+		arrival := time.Now()
+		wait := leiosAnnouncementClockSkew
+		announcementLedger := &fakeLeiosAnnouncementLedger{
+			slotTime:  arrival.Add(wait),
+			staleness: ledger.LeiosAnnouncementFreshOCIN,
+		}
+		o := newOuroboros(OuroborosConfig{
+			EnableLeios:             true,
+			LeiosAnnouncementLedger: announcementLedger,
+		})
+		require.NoError(t, o.acceptLeiosAnnouncementAt(
+			raw, "peer-a", true, nil, arrival,
+		))
+		require.Equal(t, wait, time.Since(arrival))
+		require.Equal(t, 1, announcementLedger.validated)
 	})
-	for range leiosInvalidAnnouncementLimit {
-		err := o.acceptLeiosAnnouncement(raw, "peer-a")
-		require.ErrorIs(t, err, errLeiosAnnouncementClockSkew)
-		require.NoError(t, o.handleInvalidLeiosAnnouncement("peer-a", err))
-	}
-	invalid := errors.New("invalid announcement")
-	for range leiosInvalidAnnouncementLimit - 1 {
-		require.NoError(t, o.handleInvalidLeiosAnnouncement("peer-a", invalid))
-	}
-	require.ErrorIs(t, o.handleInvalidLeiosAnnouncement("peer-a", invalid), invalid)
+}
+
+func TestNearFutureLeiosAnnouncementStopsWithConnection(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		raw := testDijkstraAnnouncementHeaderRaw(t)
+		arrival := time.Now()
+		announcementLedger := &fakeLeiosAnnouncementLedger{
+			slotTime:  arrival.Add(leiosAnnouncementClockSkew),
+			staleness: ledger.LeiosAnnouncementFreshOCIN,
+		}
+		o := newOuroboros(OuroborosConfig{
+			EnableLeios:             true,
+			LeiosAnnouncementLedger: announcementLedger,
+		})
+		done := make(chan any)
+		close(done)
+		err := o.acceptLeiosAnnouncementAt(
+			raw, "peer-a", true, done, arrival,
+		)
+		require.ErrorIs(t, err, errLeiosAnnouncementLocalState)
+		require.Zero(t, time.Since(arrival))
+		require.Zero(t, announcementLedger.validated)
+	})
 }
 
 // The forge loop rebases endorser-block selection onto the certified closure.

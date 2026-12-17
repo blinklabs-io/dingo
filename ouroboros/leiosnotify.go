@@ -202,8 +202,8 @@ var errLeiosAnnouncementLocalState = errors.New(
 	"local leios announcement state unavailable",
 )
 
-var errLeiosAnnouncementClockSkew = errors.New(
-	"announcement is within the permitted clock-skew window",
+var errLeiosAnnouncementExceedsClockSkew = errors.New(
+	"leios announcement exceeds permitted clock skew",
 )
 
 const (
@@ -1944,6 +1944,16 @@ func (o *Ouroboros) handleInvalidLeiosAnnouncement(
 	connectionID string,
 	err error,
 ) error {
+	if errors.Is(err, errLeiosAnnouncementExceedsClockSkew) {
+		o.config.Logger.Warn(
+			"disconnecting leios peer after far-future announcement",
+			"component", "network",
+			"protocol", "leios-notify",
+			"connection_id", connectionID,
+			"error", err,
+		)
+		return err
+	}
 	if errors.Is(err, errLeiosAnnouncementValidationBudget) {
 		o.config.Logger.Debug(
 			"dropping leios announcement while validation budget is full",
@@ -1954,8 +1964,7 @@ func (o *Ouroboros) handleInvalidLeiosAnnouncement(
 		return nil
 	}
 	if ledger.IsHeaderVerificationDeferred(err) ||
-		errors.Is(err, errLeiosAnnouncementLocalState) ||
-		errors.Is(err, errLeiosAnnouncementClockSkew) {
+		errors.Is(err, errLeiosAnnouncementLocalState) {
 		o.config.Logger.Debug(
 			"dropping leios announcement while local validation state is unavailable",
 			"component",
@@ -2107,6 +2116,7 @@ func (o *Ouroboros) handleLeiosNotifyMessage(
 	msg protocol.Message,
 	replay bool,
 ) error {
+	receivedAt := time.Now()
 	conn := o.connManager.GetConnectionById(ctx.ConnectionId)
 	connId := leiosConnectionIdString(ctx.ConnectionId)
 	if conn == nil {
@@ -2117,7 +2127,13 @@ func (o *Ouroboros) handleLeiosNotifyMessage(
 		// w31 carries the full ranking-block header. Suppress isolated invalid
 		// announcements, but disconnect a peer that repeats them within a
 		// bounded window.
-		if err := o.acceptLeiosAnnouncementInternal(m.BlockHeaderRaw, connId, true, ctx.ConnectionDoneChan); err != nil {
+		if err := o.acceptLeiosAnnouncementInternalAt(
+			m.BlockHeaderRaw,
+			connId,
+			true,
+			ctx.ConnectionDoneChan,
+			receivedAt,
+		); err != nil {
 			return o.handleInvalidLeiosAnnouncement(connId, err)
 		}
 		return nil
@@ -3252,8 +3268,20 @@ func (o *Ouroboros) acceptLeiosAnnouncementInternal(
 	deferVerification bool,
 	done <-chan any,
 ) error {
-	err := o.acceptLeiosAnnouncementAt(
+	return o.acceptLeiosAnnouncementInternalAt(
 		raw, source, deferVerification, done, time.Now(),
+	)
+}
+
+func (o *Ouroboros) acceptLeiosAnnouncementInternalAt(
+	raw []byte,
+	source string,
+	deferVerification bool,
+	done <-chan any,
+	receivedAt time.Time,
+) error {
+	err := o.acceptLeiosAnnouncementAt(
+		raw, source, deferVerification, done, receivedAt,
 	)
 	if errors.Is(err, errLeiosAnnouncementInFlight) {
 		return nil
@@ -3312,9 +3340,9 @@ func (o *Ouroboros) acceptLeiosAnnouncementAt(
 	}
 	// The peer's own announcement is what lets its offers for this endorser
 	// block through. It counts unless the message itself was found invalid: a
-	// header this node could not judge for a local reason (budget, clock skew,
-	// missing ledger state, deferred verification) must not turn the peer's
-	// next offer into a disconnect.
+	// header this node could not judge for a local reason (budget, missing
+	// ledger state, deferred verification) must not turn the peer's next offer
+	// into a disconnect.
 	announced := func() {
 		o.recordLeiosPeerAnnouncement(
 			source, done, header.SlotNumber(), ebHash.Bytes(),
@@ -3359,15 +3387,6 @@ func (o *Ouroboros) acceptLeiosAnnouncementAt(
 		return nil
 	}
 	defer releaseValidation()
-	currentSlot, slotErr := o.leiosAnnouncementLedger.CurrentSlot()
-	if slotErr != nil {
-		announced()
-		return fmt.Errorf(
-			"%w: read current slot for announcement validation: %w",
-			errLeiosAnnouncementLocalState,
-			slotErr,
-		)
-	}
 	announcementStart, timeErr := o.leiosAnnouncementLedger.SlotToTime(
 		header.SlotNumber(),
 	)
@@ -3379,40 +3398,38 @@ func (o *Ouroboros) acceptLeiosAnnouncementAt(
 			timeErr,
 		)
 	}
-	if header.SlotNumber() > currentSlot {
-		earlyBy := time.Until(announcementStart)
-		if earlyBy >= 0 && earlyBy <= leiosAnnouncementClockSkew {
-			announced()
-			return fmt.Errorf(
-				"%w: announcement slot %d is ahead of current slot %d by %s",
-				errLeiosAnnouncementClockSkew,
-				header.SlotNumber(),
-				currentSlot,
-				earlyBy,
-			)
-		}
+	arrival := receivedAt
+	if arrival.IsZero() {
+		arrival = time.Now()
+	}
+	earlyBy := announcementStart.Sub(arrival)
+	if earlyBy > leiosAnnouncementClockSkew {
 		return fmt.Errorf(
-			"announcement slot %d is ahead of current slot %d",
+			"%w: slot %d arrived %s before onset (maximum %s)",
+			errLeiosAnnouncementExceedsClockSkew,
 			header.SlotNumber(),
-			currentSlot,
+			earlyBy,
+			leiosAnnouncementClockSkew,
 		)
+	}
+	if wait := time.Until(announcementStart); wait > 0 {
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		if done == nil {
+			<-timer.C
+		} else {
+			select {
+			case <-timer.C:
+			case <-done:
+				return fmt.Errorf(
+					"%w: connection closed before announcement slot %d onset",
+					errLeiosAnnouncementLocalState,
+					header.SlotNumber(),
+				)
+			}
+		}
 	}
 	age := time.Since(announcementStart)
-	if age < 0 {
-		if -age <= leiosAnnouncementClockSkew {
-			announced()
-			return fmt.Errorf(
-				"%w: announcement slot %d begins in %s",
-				errLeiosAnnouncementClockSkew,
-				header.SlotNumber(),
-				-age,
-			)
-		}
-		return fmt.Errorf(
-			"announcement slot %d is in the future",
-			header.SlotNumber(),
-		)
-	}
 	if age > leiosNotifyMaxAnnouncementAge {
 		return fmt.Errorf("announcement is stale by %s", age)
 	}
