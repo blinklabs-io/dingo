@@ -524,6 +524,23 @@ func TestAccountBalanceInvalidAccount(t *testing.T) {
 	}
 }
 
+// A snapshot that cannot be opened for a pinned balance is reported before
+// the account is validated, so the failure path must not assume the
+// identifier is present.
+func TestAccountBalanceSnapshotOpenFailureWithoutAccount(t *testing.T) {
+	t.Parallel()
+
+	deps := newTestDeps()
+	deps.database.snapshotErr = errors.New("snapshot unavailable")
+	h := newTestHandler(t, deps)
+
+	req := balanceRequest("")
+	req.BlockIdentifier = byIndex(120)
+	rec := postJSON(t, h, "/account/balance", req)
+
+	requireMeshError(t, rec, ErrInternal, http.StatusInternalServerError)
+}
+
 func TestAccountBalanceLedgerError(t *testing.T) {
 	t.Parallel()
 

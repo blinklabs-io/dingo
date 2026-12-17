@@ -44,7 +44,7 @@ func CommitteeKeysReachQuorum(
 		}
 	}
 	if totalActiveStake == 0 {
-		if tau == nil || tau.Sign() < 0 || tau.Cmp(big.NewRat(1, 1)) > 0 {
+		if !validQuorumThreshold(tau) {
 			return false, ErrInvalidQuorumStakeThreshold
 		}
 		return tau.Sign() == 0, nil

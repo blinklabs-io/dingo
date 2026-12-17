@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -60,7 +61,7 @@ func acceptedNtCLog(t *testing.T, level slog.Level) string {
 		manager.connectionsMutex.Lock()
 		defer manager.connectionsMutex.Unlock()
 		return len(manager.connections) == 1
-	}, 2*time.Second, time.Millisecond)
+	}, testutil.AsyncWait, time.Millisecond)
 	return out.String()
 }
 
@@ -95,7 +96,7 @@ func TestNtCClientClosingBeforeHandshakeIsNotLoggedAsError(t *testing.T) {
 	const msg = `"msg":"listener: failed to setup NtC connection"`
 	require.Eventually(t, func() bool {
 		return strings.Contains(out.String(), msg)
-	}, 3*time.Second, time.Millisecond)
+	}, testutil.AsyncWait, time.Millisecond)
 	require.NotContains(t, out.String(), `"level":"ERROR"`)
 	require.Contains(t, out.String(), `"level":"INFO","msg":"listener: failed to setup NtC connection"`)
 }

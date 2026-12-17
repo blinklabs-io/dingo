@@ -64,12 +64,12 @@ func TestAnonymousPlaintextTLSAndCORS(t *testing.T) {
 		url  string
 		cli  *http.Client
 	}{
-		{"plaintext", apiconfig.EffectiveTLS{}, "http://", http.DefaultClient},
+		{"plaintext", apiconfig.EffectiveTLS{}, "http://", testutil.NewHTTPClient(t)},
 		{"tls", apiconfig.EffectiveTLS{Enabled: true, CertFilePath: cert, KeyFilePath: key}, "https://", testutil.InsecureHTTPClient()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client := *tc.cli
-			client.Timeout = 5 * time.Second
+			client.Timeout = testutil.AsyncWait
 			ctx, cancel := context.WithCancel(t.Context())
 			t.Cleanup(cancel)
 			srv, addr := startOnFreePort(t, ctx, Config{

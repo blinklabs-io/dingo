@@ -20,15 +20,14 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
-	"fmt"
 	"math/big"
 	"os"
 	"testing"
-	"time"
 
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
 	"github.com/blinklabs-io/dingo/database/types"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/require"
@@ -60,7 +59,7 @@ func TestPostgresGetPoolDoesNotCorruptConnection(t *testing.T) {
 	admin, err := sql.Open("pgx", dsn)
 	require.NoError(t, err)
 	require.NoError(t, admin.PingContext(context.Background()))
-	schema := fmt.Sprintf("sqlstore_pool_%d", time.Now().UnixNano())
+	schema := testutil.UniqueName("sqlstore_pool")
 	_, err = admin.Exec(`CREATE SCHEMA "` + schema + `"`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
@@ -84,7 +83,7 @@ func TestMySQLGetPoolDoesNotCorruptConnection(t *testing.T) {
 	admin, err := sql.Open("mysql", dsn)
 	require.NoError(t, err)
 	require.NoError(t, admin.PingContext(context.Background()))
-	database := fmt.Sprintf("sqlstore_pool_%d", time.Now().UnixNano())
+	database := testutil.UniqueName("sqlstore_pool")
 	_, err = admin.Exec("CREATE DATABASE `" + database + "`")
 	require.NoError(t, err)
 	t.Cleanup(func() {
@@ -245,7 +244,7 @@ func TestPostgresRestorePoolStateAtSlotScopesAndReverts(t *testing.T) {
 	admin, err := sql.Open("pgx", dsn)
 	require.NoError(t, err)
 	require.NoError(t, admin.PingContext(context.Background()))
-	schema := fmt.Sprintf("sqlstore_restore_pool_%d", time.Now().UnixNano())
+	schema := testutil.UniqueName("sqlstore_restore_pool")
 	_, err = admin.Exec(`CREATE SCHEMA "` + schema + `"`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
@@ -276,7 +275,7 @@ func TestMySQLRestorePoolStateAtSlotScopesAndReverts(t *testing.T) {
 	admin, err := sql.Open("mysql", dsn)
 	require.NoError(t, err)
 	require.NoError(t, admin.PingContext(context.Background()))
-	database := fmt.Sprintf("sqlstore_restore_pool_%d", time.Now().UnixNano())
+	database := testutil.UniqueName("sqlstore_restore_pool")
 	_, err = admin.Exec("CREATE DATABASE `" + database + "`")
 	require.NoError(t, err)
 	t.Cleanup(func() {
@@ -509,10 +508,7 @@ func TestPostgresRestorePoolStateAtSlotMatchesOracle(t *testing.T) {
 	require.NoError(t, admin.PingContext(context.Background()))
 	t.Cleanup(func() { _ = admin.Close() })
 	testRestorePoolStateAtSlotMatchesOracle(t, func(t *testing.T) *Store {
-		schema := fmt.Sprintf(
-			"sqlstore_restore_oracle_%d",
-			time.Now().UnixNano(),
-		)
+		schema := testutil.UniqueName("sqlstore_restore_oracle")
 		_, err := admin.Exec(`CREATE SCHEMA "` + schema + `"`)
 		require.NoError(t, err)
 		t.Cleanup(func() {
@@ -536,10 +532,7 @@ func TestMySQLRestorePoolStateAtSlotMatchesOracle(t *testing.T) {
 	require.NoError(t, admin.PingContext(context.Background()))
 	t.Cleanup(func() { _ = admin.Close() })
 	testRestorePoolStateAtSlotMatchesOracle(t, func(t *testing.T) *Store {
-		database := fmt.Sprintf(
-			"sqlstore_restore_oracle_%d",
-			time.Now().UnixNano(),
-		)
+		database := testutil.UniqueName("sqlstore_restore_oracle")
 		_, err := admin.Exec("CREATE DATABASE `" + database + "`")
 		require.NoError(t, err)
 		t.Cleanup(func() {

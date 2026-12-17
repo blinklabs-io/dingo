@@ -218,8 +218,64 @@ func waitForConnectionManagerWatchers(
 	}()
 	select {
 	case <-done:
-	case <-time.After(time.Second):
+	case <-time.After(testutil.AsyncWait):
 		t.Fatal("timed out waiting for connection manager watchers")
+	}
+}
+
+// watchConnectionWatcherExits reports each connection whose close watcher has
+// exited. A test that closes an evicted connection waits for its watcher here
+// before closing the replacement, so the stale close is always handled while
+// the replacement is still registered: the only order in which a missing
+// stale-close guard can show.
+func watchConnectionWatcherExits(
+	cm *ConnectionManager,
+) <-chan *ouroboros.Connection {
+	exited := make(chan *ouroboros.Connection, 4)
+	cm.connectionWatcherExited = func(conn *ouroboros.Connection) {
+		exited <- conn
+	}
+	return exited
+}
+
+// requireStaleCloseHandled closes stale, which replacement evicted, and waits
+// for its watcher to finish handling that close. The replacement must still
+// be registered afterwards.
+func requireStaleCloseHandled(
+	t *testing.T,
+	cm *ConnectionManager,
+	exited <-chan *ouroboros.Connection,
+	stale *ouroboros.Connection,
+	replacement *ouroboros.Connection,
+	err error,
+) {
+	t.Helper()
+	stale.ErrorChan() <- err
+	require.Same(t, stale, testutil.RequireReceive(
+		t, exited, testutil.AsyncWait,
+		"evicted connection's watcher did not exit",
+	))
+	require.Same(
+		t,
+		replacement,
+		cm.GetConnectionById(replacement.Id()),
+		"evicted connection's close removed its replacement",
+	)
+}
+
+// drainBuffered returns every value already queued on ch without waiting. It
+// observes completeness only when the producer has finished: the close
+// callbacks and event publishes run inside a connection's watcher goroutine,
+// so once that watcher has exited an absent value can no longer arrive.
+func drainBuffered[T any](ch <-chan T) []T {
+	var out []T
+	for {
+		select {
+		case v := <-ch:
+			out = append(out, v)
+		default:
+			return out
+		}
 	}
 }
 
@@ -247,43 +303,43 @@ func TestReplacedConnectionCloseDoesNotPublishStaleEvent(t *testing.T) {
 	_, closeEvents := bus.Subscribe(ConnectionClosedEventType)
 
 	cm := NewConnectionManager(ConnectionManagerConfig{EventBus: bus})
+	exited := watchConnectionWatcherExits(cm)
 	inbound := newUnstartedConnection(t)
 	outbound := newUnstartedConnection(t)
-	staleErr := errors.New("stale connection closed")
 	liveErr := errors.New("live connection closed")
 
 	require.True(t, cm.AddConnection(inbound, true, "1.2.3.4:3001"))
 	require.True(t, cm.AddConnection(outbound, false, "1.2.3.4:3001"))
 	require.Same(t, outbound, cm.GetConnectionById(outbound.Id()))
 
-	inbound.ErrorChan() <- staleErr
-	select {
-	case evt := <-closeEvents:
-		data, ok := evt.Data.(ConnectionClosedEvent)
-		require.True(t, ok)
-		t.Fatalf("received stale close event: %v", data.Error)
-	case <-time.After(100 * time.Millisecond):
-	}
+	requireStaleCloseHandled(
+		t, cm, exited, inbound, outbound,
+		errors.New("stale connection closed"),
+	)
+	// Publishing is synchronous in the watcher, so an event for the stale
+	// close would already be queued.
+	require.Empty(
+		t,
+		drainBuffered(closeEvents),
+		"stale connection close must not publish an event",
+	)
 
 	outbound.ErrorChan() <- liveErr
-	select {
-	case evt := <-closeEvents:
-		data, ok := evt.Data.(ConnectionClosedEvent)
-		require.True(t, ok)
-		require.ErrorIs(t, data.Error, liveErr)
-	case <-time.After(time.Second):
-		t.Fatal("expected close event for live connection")
-	}
-
-	select {
-	case evt := <-closeEvents:
-		data, ok := evt.Data.(ConnectionClosedEvent)
-		require.True(t, ok)
-		t.Fatalf("received unexpected extra close event: %v", data.Error)
-	case <-time.After(100 * time.Millisecond):
-	}
-
 	waitForConnectionManagerWatchers(t, cm)
+	evt := testutil.RequireReceive(
+		t,
+		closeEvents,
+		testutil.AsyncWait,
+		"expected close event for live connection",
+	)
+	data, ok := evt.Data.(ConnectionClosedEvent)
+	require.True(t, ok)
+	require.ErrorIs(t, data.Error, liveErr)
+	require.Empty(
+		t,
+		drainBuffered(closeEvents),
+		"only the live connection's close may publish an event",
+	)
 }
 
 // TestSameDirectionCollisionNotifiesEvictedConnection verifies that a
@@ -309,6 +365,7 @@ func TestSameDirectionCollisionNotifiesEvictedConnection(t *testing.T) {
 			calls <- call{isNtC: isNtC, err: err}
 		},
 	})
+	exited := watchConnectionWatcherExits(cm)
 	first := newUnstartedConnection(t)
 	second := newUnstartedConnection(t)
 
@@ -325,7 +382,7 @@ func TestSameDirectionCollisionNotifiesEvictedConnection(t *testing.T) {
 	c := testutil.RequireReceive(
 		t,
 		calls,
-		time.Second,
+		testutil.AsyncWait,
 		"expected a ConnClosedFunc call for the evicted connection",
 	)
 	require.True(t, c.isNtC, "evicted NtC connection must report isNtC=true")
@@ -333,16 +390,21 @@ func TestSameDirectionCollisionNotifiesEvictedConnection(t *testing.T) {
 
 	// The evicted connection's own ErrorChan send must not produce a second,
 	// stale call once it is actually closed.
-	first.ErrorChan() <- errors.New("evicted connection closed")
-	testutil.RequireNoReceive(
+	requireStaleCloseHandled(
+		t, cm, exited, first, second,
+		errors.New("evicted connection closed"),
+	)
+	require.Empty(
 		t,
-		calls,
-		200*time.Millisecond,
+		drainBuffered(calls),
 		"evicted connection's own close must not re-trigger ConnClosedFunc",
 	)
 
 	second.ErrorChan() <- nil
 	waitForConnectionManagerWatchers(t, cm)
+	remaining := drainBuffered(calls)
+	require.Len(t, remaining, 1, "the replacement's close must be reported")
+	require.NoError(t, remaining[0].err)
 }
 
 func TestConnectionClosedOwnerCallbackPreservesConnectionLifetime(t *testing.T) {
@@ -361,20 +423,19 @@ func TestConnectionClosedOwnerCallbackPreservesConnectionLifetime(t *testing.T) 
 	second := newUnstartedConnection(t)
 	require.True(t, cm.addConnectionImpl(first, true, true, "127.0.0.1:3002", "", nil))
 	require.True(t, cm.addConnectionImpl(second, true, true, "127.0.0.1:3002", "", nil))
-	evicted := testutil.RequireReceive(t, calls, time.Second, "expected owner callback for collision eviction")
+	evicted := testutil.RequireReceive(t, calls, testutil.AsyncWait, "expected owner callback for collision eviction")
 	require.Same(t, first, evicted.conn)
 	require.ErrorIs(t, evicted.err, errConnectionReplaced)
 	second.ErrorChan() <- errors.New("normal close")
-	closed := testutil.RequireReceive(t, calls, time.Second, "expected owner callback for normal close")
+	closed := testutil.RequireReceive(t, calls, testutil.AsyncWait, "expected owner callback for normal close")
 	require.Same(t, second, closed.conn)
 	first.ErrorChan() <- nil
-	testutil.RequireNoReceive(
+	waitForConnectionManagerWatchers(t, cm)
+	require.Empty(
 		t,
-		calls,
-		200*time.Millisecond,
+		drainBuffered(calls),
 		"evicted connection's late close must not trigger a second owner callback",
 	)
-	waitForConnectionManagerWatchers(t, cm)
 }
 
 func TestInboundCollisionOwnerCallbackUsesEvictedConnection(t *testing.T) {
@@ -391,6 +452,7 @@ func TestInboundCollisionOwnerCallbackUsesEvictedConnection(t *testing.T) {
 			calls <- call{conn: conn, isNtC: isNtC, err: err}
 		},
 	})
+	exited := watchConnectionWatcherExits(cm)
 	inbound := newUnstartedConnection(t)
 	outbound := newUnstartedConnection(t)
 
@@ -405,7 +467,7 @@ func TestInboundCollisionOwnerCallbackUsesEvictedConnection(t *testing.T) {
 	evicted := testutil.RequireReceive(
 		t,
 		calls,
-		time.Second,
+		testutil.AsyncWait,
 		"expected owner callback for inbound collision eviction",
 	)
 	require.Same(t, inbound, evicted.conn)
@@ -415,25 +477,28 @@ func TestInboundCollisionOwnerCallbackUsesEvictedConnection(t *testing.T) {
 	// The evicted transport may report its own close after the synchronous
 	// collision notification, but that stale report must not invoke the owner
 	// callback again or remove the replacement's ownership.
-	inbound.ErrorChan() <- errors.New("late evicted close")
-	testutil.RequireNoReceive(
+	requireStaleCloseHandled(
+		t, cm, exited, inbound, outbound,
+		errors.New("late evicted close"),
+	)
+	require.Empty(
 		t,
-		calls,
-		200*time.Millisecond,
+		drainBuffered(calls),
 		"evicted connection's late close must not trigger a duplicate callback",
 	)
 
 	outbound.ErrorChan() <- errors.New("live connection closed")
+	waitForConnectionManagerWatchers(t, cm)
 	closed := testutil.RequireReceive(
 		t,
 		calls,
-		time.Second,
+		testutil.AsyncWait,
 		"expected owner callback for replacement close",
 	)
 	require.Same(t, outbound, closed.conn)
 	require.False(t, closed.isNtC)
 	require.EqualError(t, closed.err, "live connection closed")
-	waitForConnectionManagerWatchers(t, cm)
+	require.Empty(t, drainBuffered(calls), "replacement closed more than once")
 }
 
 func requireNtCCleanupCounts(
@@ -485,7 +550,7 @@ func TestNtCCleanupNormalCloseBeforeBlockedCallback(t *testing.T) {
 	))
 	requireNtCCleanupCounts(t, manager, 1)
 	finishConnection()
-	testutil.RequireReceive(t, entered, time.Second, "close callback")
+	testutil.RequireReceive(t, entered, testutil.AsyncWait, "close callback")
 	requireNtCCleanupCounts(t, manager, 0)
 	require.Nil(t, manager.GetConnectionById(connection.Id()))
 	probeRelease := manager.reserveNtCSlot(address, false)
@@ -538,7 +603,7 @@ func TestNtCCleanupCollisionReleasesBeforeBlockedCallback(t *testing.T) {
 				select {
 				case <-addDone:
 					finishSecond()
-				case <-time.After(time.Second):
+				case <-time.After(testutil.AsyncWait):
 				}
 				waitForConnectionManagerWatchers(t, manager)
 			})
@@ -568,7 +633,7 @@ func TestNtCCleanupCollisionReleasesBeforeBlockedCallback(t *testing.T) {
 			testutil.RequireReceive(
 				t,
 				entered,
-				time.Second,
+				testutil.AsyncWait,
 				"replacement callback",
 			)
 			requireNtCCleanupCounts(t, manager, testCase.remaining)
@@ -646,7 +711,7 @@ func TestConnClosedFunc_ReceivesIsNtCTrueForNtCClose(t *testing.T) {
 	c := testutil.RequireReceive(
 		t,
 		calls,
-		time.Second,
+		testutil.AsyncWait,
 		"expected a ConnClosedFunc call for the NtC connection",
 	)
 	require.True(t, c.isNtC, "NtC connection close must report isNtC=true")
@@ -676,7 +741,7 @@ func TestConnClosedFunc_ReceivesIsNtCFalseForNtNClose(t *testing.T) {
 	c := testutil.RequireReceive(
 		t,
 		calls,
-		time.Second,
+		testutil.AsyncWait,
 		"expected a ConnClosedFunc call for the NtN connection",
 	)
 	require.False(t, c.isNtC, "NtN connection close must report isNtC=false")
@@ -726,10 +791,9 @@ func TestNtCConnectionCloseDoesNotPublishPeerEvent(t *testing.T) {
 	conn.ErrorChan() <- errors.New("ntc connection closed")
 	waitForConnectionManagerWatchers(t, cm)
 
-	testutil.RequireNoReceive(
+	require.Empty(
 		t,
-		closeEvents,
-		200*time.Millisecond,
+		drainBuffered(closeEvents),
 		"NtC close must not publish a peer connection-closed event",
 	)
 }
@@ -750,7 +814,7 @@ func TestNtNConnectionClosePublishesPeerEvent(t *testing.T) {
 	evt := testutil.RequireReceive(
 		t,
 		closeEvents,
-		time.Second,
+		testutil.AsyncWait,
 		"expected close event for the NtN connection",
 	)
 	data, ok := evt.Data.(ConnectionClosedEvent)
@@ -910,7 +974,7 @@ func TestLocalCloseReasonIsBoundToConnectionOwner(t *testing.T) {
 		closed, ok := evt.Data.(ConnectionClosedEvent)
 		require.True(t, ok)
 		require.Empty(t, closed.LocalCloseReason)
-	case <-time.After(time.Second):
+	case <-time.After(testutil.AsyncWait):
 		t.Fatal("missing replacement close event")
 	}
 	waitForConnectionManagerWatchers(t, cm)
@@ -933,7 +997,7 @@ func TestLocalCloseReasonPublishedWithTransportError(t *testing.T) {
 		require.True(t, ok)
 		require.Equal(t, "local recovery", closed.LocalCloseReason)
 		require.ErrorIs(t, closed.Error, failure)
-	case <-time.After(time.Second):
+	case <-time.After(testutil.AsyncWait):
 		t.Fatal("missing local close event")
 	}
 	waitForConnectionManagerWatchers(t, cm)
@@ -970,7 +1034,7 @@ func TestRecycleRequestPublishesLocalCloseReason(t *testing.T) {
 				closed, ok := evt.Data.(ConnectionClosedEvent)
 				require.True(t, ok)
 				require.Equal(t, tc.want, closed.LocalCloseReason)
-			case <-time.After(time.Second):
+			case <-time.After(testutil.AsyncWait):
 				t.Fatal("missing close event")
 			}
 			waitForConnectionManagerWatchers(t, cm)

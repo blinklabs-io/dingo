@@ -329,12 +329,17 @@ type SlotTimeProvider interface {
 	SlotToTime(slot uint64) (time.Time, error)
 }
 
-// CommitteeParamsProvider supplies the committee size and quorum threshold
-// captured by the mark snapshot used for the requested epoch.
+// CommitteeParamsProvider supplies the committee size and the quorum
+// threshold, which are read from different epochs: membership is frozen with
+// the stake snapshot, while the quorum is the protocol parameter in force in
+// the epoch a certificate or vote belongs to.
 type CommitteeParamsProvider interface {
-	LeiosCommitteeParameters(
-		snapshotEpoch uint64,
-	) (committeeSize uint16, tau *big.Rat, err error)
+	// LeiosCommitteeSize returns the committee size captured by the mark
+	// snapshot used for the requested snapshot epoch.
+	LeiosCommitteeSize(snapshotEpoch uint64) (committeeSize uint16, err error)
+	// LeiosQuorumThreshold returns the quorum stake threshold of the
+	// protocol parameters in force in epoch.
+	LeiosQuorumThreshold(epoch uint64) (tau *big.Rat, err error)
 }
 
 // VotingParamsProvider supplies the wall-clock voting periods captured by the
@@ -551,12 +556,19 @@ type ebTally struct {
 }
 
 // epochEntry memoizes the committee, quorum threshold, and resolved,
-// PoP-verified on-chain voter keys for an epoch. onChainKeys holds only
+// PoP-verified on-chain voter keys for an epoch. tau is the epoch's own
+// quorum threshold, not the snapshot's. onChainKeys holds only
 // keys whose proof verified under the manager's KeyProofDomain; a member
 // absent from it has no usable on-chain key for the epoch and is keyless.
+//
+// tauFinal records that the entry was built once the epoch had begun, when its
+// parameters were enacted. An entry built for a future epoch carries the
+// threshold in force before enactment and is never memoized, so every memoized
+// entry is final.
 type epochEntry struct {
 	committee   *Committee
 	tau         *big.Rat
+	tauFinal    bool
 	onChainKeys map[string]*bls12381.G2Affine
 	// onChainPQKeys holds the same for a post-quantum network: proof-verified
 	// public key objects. Exactly one of the two maps is used, by scheme.
@@ -1576,7 +1588,8 @@ func (m *VoteManager) KeyProofDomain() lcommon.DijkstraBlsProofDomain {
 }
 
 // ValidateDijkstraCertificate verifies a Dijkstra certificate against the
-// historical committee and keys resolved for epoch. Unlike vote admission,
+// historical committee and keys resolved for epoch, and against the quorum
+// threshold of epoch's own protocol parameters. Unlike vote admission,
 // block admission is strict: every selected signer must have a verified key.
 // A verdict on the certificate wraps ErrInvalidCertificate; an error that does
 // not means the committee, its keys, or its threshold could not be resolved.
@@ -1646,7 +1659,17 @@ func (m *VoteManager) ValidateDijkstraCertificate(
 		return err
 	}
 	if !quorumMet {
-		return fmt.Errorf("%w: %w", ErrInvalidCertificate, ErrQuorumNotMet)
+		return fmt.Errorf(
+			"%w: %w: epoch %d, snapshot epoch %d, "+
+				"signer stake %d of total stake %d, threshold %s",
+			ErrInvalidCertificate,
+			ErrQuorumNotMet,
+			epoch,
+			entry.committee.SnapshotEpoch,
+			signerStake,
+			entry.committee.TotalActiveStake,
+			entry.tau.RatString(),
+		)
 	}
 	var verifyErr error
 	for _, message := range messages {
@@ -1761,6 +1784,28 @@ func verifyPQVotes(votes []pqCertVote, keys []voterKey, msg []byte) error {
 // results were then discarded by the install-time double check. Coalescing
 // makes the cost independent of peer count.
 func (m *VoteManager) committeeAndParamsForEpoch(
+	epoch uint64,
+) (*epochEntry, error) {
+	// An epoch that begins after a computation read its threshold leaves that
+	// entry non-final: it carries the pre-enactment value, which must not
+	// reach a caller once the epoch is running. The epoch cannot un-begin
+	// short of a rollback, so the second pass reads a final entry; a third
+	// stale result means the chain is moving under the caller, which retries.
+	for range 2 {
+		entry, err := m.committeeAndParamsForEpochOnce(epoch)
+		if err != nil || entry == nil || entry.tauFinal ||
+			epoch > m.epochProvider.CurrentEpoch() {
+			return entry, err
+		}
+	}
+	return nil, fmt.Errorf(
+		"%w: epoch %d began while its quorum threshold was read",
+		ErrCommitteeComputationAborted,
+		epoch,
+	)
+}
+
+func (m *VoteManager) committeeAndParamsForEpochOnce(
 	epoch uint64,
 ) (*epochEntry, error) {
 	m.mu.Lock()
@@ -1878,13 +1923,36 @@ func (m *VoteManager) computeCommitteeEntry(
 	epoch uint64,
 ) (*epochEntry, uint64, error) {
 	snapshotEpoch := m.committeeSnapshotEpoch(epoch)
-	committeeSize, tau, err := m.paramsProvider.LeiosCommitteeParameters(
-		snapshotEpoch,
-	)
+	committeeSize, err := m.paramsProvider.LeiosCommitteeSize(snapshotEpoch)
 	if err != nil {
 		return nil, snapshotEpoch, fmt.Errorf(
-			"leios committee parameters: %w",
+			"leios committee size for snapshot epoch %d: %w",
+			snapshotEpoch,
 			err,
+		)
+	}
+	// The quorum is not part of the frozen membership: the reference pairs
+	// the snapshot committee with the quorum threshold of the ledger view of
+	// the epoch being validated, so a threshold change applies to an epoch
+	// whose committee was seated from an earlier snapshot.
+	// Read before the threshold: an epoch that begins after this read leaves
+	// the entry non-final, so it is not memoized.
+	tauFinal := epoch <= m.epochProvider.CurrentEpoch()
+	tau, err := m.paramsProvider.LeiosQuorumThreshold(epoch)
+	if err != nil {
+		return nil, snapshotEpoch, fmt.Errorf(
+			"leios quorum threshold for epoch %d: %w",
+			epoch,
+			err,
+		)
+	}
+	// An unusable threshold must not seat the epoch: a memoized entry would
+	// make every later lookup yield a committee that refuses every quorum.
+	if !validQuorumThreshold(tau) {
+		return nil, snapshotEpoch, fmt.Errorf(
+			"leios quorum threshold for epoch %d: %w",
+			epoch,
+			ErrInvalidQuorumStakeThreshold,
 		)
 	}
 	poolStakes, totalActiveStake, err := m.stakeProvider.GetStakeDistribution(
@@ -1942,6 +2010,7 @@ func (m *VoteManager) computeCommitteeEntry(
 		return &epochEntry{
 			committee:     committee,
 			tau:           tau,
+			tauFinal:      tauFinal,
 			onChainPQKeys: onChainPQKeys,
 		}, snapshotEpoch, nil
 	}
@@ -1952,6 +2021,7 @@ func (m *VoteManager) computeCommitteeEntry(
 	return &epochEntry{
 		committee:   committee,
 		tau:         tau,
+		tauFinal:    tauFinal,
 		onChainKeys: onChainKeys,
 	}, snapshotEpoch, nil
 }
@@ -1978,6 +2048,11 @@ func (m *VoteManager) completeCommitteeComputation(
 	switch {
 	case err != nil:
 		// Not memoized; see the function comment.
+	case entry == nil || !entry.tauFinal:
+		// The epoch had not begun when the threshold was read, so the value is
+		// the one carried forward from the previous epoch, not the one the
+		// epoch enacts. Memoizing it would keep serving that threshold after
+		// the epoch begins and before the transition event is handled.
 	case m.committeeGeneration != generation:
 		// A rollback cleared the memo while this computation was in flight,
 		// so its stake snapshot may be one the rollback invalidated.
@@ -2559,6 +2634,19 @@ func (m *VoteManager) queuePrototypeVoteLocked(
 	vote lcommon.LeiosPrototypeVote,
 ) {
 	now := time.Now()
+	// Reject a resubmission before pruning: pruning scans all retained
+	// state, so doing it first lets repeated copies of one queued vote buy
+	// work proportional to that state. Only an unexpired match counts; an
+	// expired one is about to be pruned and the copy queued afresh. Every
+	// candidate pruning keeps is unexpired, so no second check is needed.
+	cutoff := now.Add(-voteStoreTTL)
+	queued := m.pendingVotes[vote.AnnouncingRbHash][vote.VoterId]
+	for _, candidate := range queued {
+		if !candidate.seenAt.Before(cutoff) &&
+			slices.Equal(candidate.vote.VoteSignature, vote.VoteSignature) {
+			return
+		}
+	}
 	m.prunePrototypeStateLocked(now)
 	byVoter := m.pendingVotes[vote.AnnouncingRbHash]
 	if byVoter == nil {
@@ -2566,11 +2654,6 @@ func (m *VoteManager) queuePrototypeVoteLocked(
 		m.pendingVotes[vote.AnnouncingRbHash] = byVoter
 	}
 	candidates := byVoter[vote.VoterId]
-	for _, candidate := range candidates {
-		if slices.Equal(candidate.vote.VoteSignature, vote.VoteSignature) {
-			return
-		}
-	}
 	if len(candidates) >= maxPendingPrototypeCandidatesPerVoter {
 		// Prefer recent alternatives over permanently reserving this voter id
 		// for the first unverified arrivals. Verification is impossible until

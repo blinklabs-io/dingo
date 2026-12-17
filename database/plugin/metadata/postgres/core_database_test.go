@@ -25,10 +25,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/internal/test/storagetest"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/plugin"
 	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
@@ -176,7 +176,7 @@ func TestCoreProviderNeedsOnlyCreateOnTheDatabase(t *testing.T) {
 	admin, err := sql.Open("pgx", sourceDSN)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, admin.Close()) })
-	role := fmt.Sprintf("core_role_%d", time.Now().UnixNano())
+	role := testutil.UniqueName("core_role")
 	_, err = admin.ExecContext(
 		ctx,
 		"CREATE ROLE "+pgQuoteIdentifier(
@@ -269,9 +269,8 @@ func TestCoreProviderRefusesASchemaOwnedByAnotherRole(t *testing.T) {
 			admin, err := sql.Open("pgx", sourceDSN)
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, admin.Close()) })
-			suffix := time.Now().UnixNano()
-			squatterRole := fmt.Sprintf("core_squatter_%d", suffix)
-			providerRole := fmt.Sprintf("core_provider_%d", suffix)
+			squatterRole := testutil.UniqueName("core_squatter")
+			providerRole := testutil.UniqueName("core_provider")
 			squatterDSN := newCoreTestRole(
 				t, admin, sourceDSN, sourceName, squatterRole, "NOSUPERUSER",
 			)
@@ -328,9 +327,8 @@ func TestCoreProviderAcceptsASchemaOwnedByItsGroupRole(t *testing.T) {
 	admin, err := sql.Open("pgx", sourceDSN)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, admin.Close()) })
-	suffix := time.Now().UnixNano()
-	groupRole := fmt.Sprintf("core_group_%d", suffix)
-	providerRole := fmt.Sprintf("core_member_%d", suffix)
+	groupRole := testutil.UniqueName("core_group")
+	providerRole := testutil.UniqueName("core_member")
 	newCoreTestRole(t, admin, sourceDSN, sourceName, groupRole, "NOSUPERUSER")
 	providerDSN := newCoreTestRole(
 		t, admin, sourceDSN, sourceName, providerRole, "NOSUPERUSER",
@@ -382,10 +380,9 @@ func TestCoreProviderAcceptsASchemaOwnedThroughNestedGroupRoles(t *testing.T) {
 	admin, err := sql.Open("pgx", sourceDSN)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, admin.Close()) })
-	suffix := time.Now().UnixNano()
-	ownerRole := fmt.Sprintf("core_owner_%d", suffix)
-	middleRole := fmt.Sprintf("core_middle_%d", suffix)
-	providerRole := fmt.Sprintf("core_nested_%d", suffix)
+	ownerRole := testutil.UniqueName("core_owner")
+	middleRole := testutil.UniqueName("core_middle")
+	providerRole := testutil.UniqueName("core_nested")
 	newCoreTestRole(t, admin, sourceDSN, sourceName, ownerRole, "NOSUPERUSER")
 	newCoreTestRole(t, admin, sourceDSN, sourceName, middleRole, "NOSUPERUSER")
 	providerDSN := newCoreTestRole(
@@ -444,7 +441,7 @@ func TestCoreProviderSchemaOwnedByPgDatabaseOwner(t *testing.T) {
 			admin, err := sql.Open("pgx", sourceDSN)
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, admin.Close()) })
-			providerRole := fmt.Sprintf("core_dbowner_%d", time.Now().UnixNano())
+			providerRole := testutil.UniqueName("core_dbowner")
 			attrs := "SUPERUSER"
 			if ownsDatabase {
 				attrs = "NOSUPERUSER"
@@ -555,9 +552,8 @@ func TestCoreProviderOwnershipCheckIgnoresSearchPathShadowing(t *testing.T) {
 			admin, err := sql.Open("pgx", sourceDSN)
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, admin.Close()) })
-			suffix := time.Now().UnixNano()
-			squatterRole := fmt.Sprintf("core_shadow_%d", suffix)
-			providerRole := fmt.Sprintf("core_shadowed_%d", suffix)
+			squatterRole := testutil.UniqueName("core_shadow")
+			providerRole := testutil.UniqueName("core_shadowed")
 			squatterDSN := newCoreTestRole(
 				t, admin, sourceDSN, sourceName, squatterRole, "NOSUPERUSER",
 			)
@@ -639,7 +635,7 @@ func newCoreTestDatabase(t *testing.T) (string, string) {
 	ctx := context.Background()
 	admin, err := sql.Open("pgx", postgresAdminDSN())
 	require.NoError(t, err)
-	name := fmt.Sprintf("core_adoption_%d", time.Now().UnixNano())
+	name := testutil.UniqueName("core_adoption")
 	_, err = admin.ExecContext(ctx, "CREATE DATABASE "+pgQuoteIdentifier(name))
 	require.NoError(t, err)
 	t.Cleanup(func() {

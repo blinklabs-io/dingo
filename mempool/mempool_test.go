@@ -83,6 +83,9 @@ type blockingSessionValidator struct {
 type changingSessionValidator struct {
 	sessions atomic.Int32
 	stale    atomic.Bool
+	// sessionErr, set before the mempool starts, is returned by a session
+	// opened while stale.
+	sessionErr error
 }
 
 func testCommitIfCurrent(
@@ -124,6 +127,9 @@ func (v *changingSessionValidator) WithTxValidationSession(ctx context.Context,
 	stale := v.stale.Load()
 	if stale {
 		v.sessions.Add(1)
+		if v.sessionErr != nil {
+			return v.sessionErr
+		}
 	}
 	stillCurrent := func() bool { return !stale }
 	return fn(
@@ -3822,3 +3828,11 @@ func TestAddTransactionCancelledWhileQueuedSkipsValidation(t *testing.T) {
 		"a cancelled caller must not reach validation")
 	require.Empty(t, m.Transactions())
 }
+
+// supersededErr stands in for a validator error that reports the ledger moved
+// past the state it read.
+type supersededErr struct{}
+
+func (supersededErr) Error() string { return "validation superseded" }
+
+func (supersededErr) ValidationSuperseded() bool { return true }

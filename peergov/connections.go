@@ -376,6 +376,13 @@ func (p *PeerGovernor) createOutboundConnection(
 		case <-time.After(preDelay):
 		}
 	}
+	// yieldUntil ends the wait for the peer's redial. It is set from the
+	// close the worker last saw, seenCloses, and set again when another
+	// close of the peer is handled while the worker runs: the close handler
+	// starts no worker while this one holds Reconnecting.
+	var yieldUntil time.Time
+	var seenCloses uint64
+	closesSeen := false
 	for {
 		// Check if PeerGovernor is stopping
 		select {
@@ -445,6 +452,14 @@ func (p *PeerGovernor) createOutboundConnection(
 			)
 			return
 		}
+		if !closesSeen || currentPeer.clientCloses != seenCloses {
+			closesSeen = true
+			seenCloses = currentPeer.clientCloses
+			yieldUntil = time.Time{}
+			if p.yieldsDialToPeerLocked(currentPeer) {
+				yieldUntil = time.Now().Add(mutualDialGrace)
+			}
+		}
 		currentPeerConnKnown := p.peers[peerIdx].Connection != nil
 		// A worker already waiting when the peer was demoted must not dial
 		// before the demotion ends.
@@ -455,6 +470,19 @@ func (p *PeerGovernor) createOutboundConnection(
 			case <-stopCh:
 				return
 			case <-time.After(demotedFor):
+			}
+			continue
+		}
+
+		// Leave the redial to a peer that dials this node from its own
+		// listening address. The loop's checks above end the wait when the
+		// peer's connection arrives; once the grace period is over the
+		// node dials itself.
+		if remaining := time.Until(yieldUntil); remaining > 0 {
+			select {
+			case <-stopCh:
+				return
+			case <-time.After(min(remaining, mutualDialPoll)):
 			}
 			continue
 		}
@@ -899,10 +927,16 @@ func (p *PeerGovernor) handleInboundConnectionEvent(evt event.Event) {
 	}
 	now := time.Now()
 
+	// Topology names are resolved only at load, so a name that now resolves
+	// to the connecting address is matched here, before taking the lock.
+	reresolved := p.topologyNamesResolvingTo(address, normalized)
+
 	var selectionEvents []pendingEvent
 	var closes []deferredClose
 	p.mu.Lock()
-	peerIdx, topologyGroupID := p.resolveInboundIdentity(address, normalized)
+	peerIdx, topologyGroupID := p.resolveInboundIdentityRebound(
+		address, normalized, reresolved,
+	)
 	history, hasHistory := p.inboundFlapHistory[normalized]
 	if hasHistory && !now.Before(history.expiresAt) {
 		delete(p.inboundFlapHistory, normalized)
@@ -1173,6 +1207,10 @@ func (p *PeerGovernor) handleConnectionClosedEvent(evt event.Event) {
 			peer.LastInboundDisconnect = connClosedAt
 			peer.InboundConnectedAt = time.Time{}
 			peer.inboundFlapHistoryCarried = false
+		}
+		if peer.Connection != nil && peer.Connection.IsClient {
+			peer.lastClosedInbound = peer.Connection.Inbound
+			peer.clientCloses++
 		}
 		peer.Connection = nil
 		p.recordPeerStateChange(peer.State, PeerStateCold)

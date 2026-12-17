@@ -631,6 +631,14 @@ func ParseSnapshotBytes(data []byte) (*RawLedgerState, error) {
 	return parseSnapshotBytes(data, MaxLedgerStateSnapshotBytes)
 }
 
+// ParseSnapshotEpoch returns the epoch of a ledger state snapshot the caller
+// already holds, for any era but Byron, without importing it. Unlike
+// ParseSnapshotBytes it accepts a Shelley through Babbage state, whose era
+// state is not otherwise decoded.
+func ParseSnapshotEpoch(data []byte) (uint64, error) {
+	return parseSnapshotEpoch(data, MaxLedgerStateSnapshotBytes)
+}
+
 func parseSnapshotBytes(data []byte, maxBytes int64) (*RawLedgerState, error) {
 	if err := validateSnapshotSize(int64(len(data)), maxBytes); err != nil {
 		return nil, err

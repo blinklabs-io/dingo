@@ -16,6 +16,7 @@ package ledger
 
 import (
 	"context"
+	"fmt"
 	"slices"
 
 	"github.com/blinklabs-io/dingo/database"
@@ -172,12 +173,22 @@ func (s stagingLedgerDB) DeleteRewardInputsForEpoch(
 }
 
 // DeleteRewardStateBeforeEpoch prunes the reward account outputs too, and the
-// derived reward rows of the set.
+// derived reward rows of the set. Without a transaction the rows go in pieces
+// that release the ledger's apply lock between them.
 func (s stagingLedgerDB) DeleteRewardStateBeforeEpoch(
 	ctx context.Context,
 	epoch uint64,
 	txn ledgerdb.Txn,
 ) error {
+	// Outside a transaction the staged prune applies at once under
+	// utxoSetApplyMu, held exclusively for every row it deletes. The rows go
+	// first, in pieces that hold no ledger lock, so that apply only drops
+	// what is left.
+	if p, ok := s.ls.config.UtxoSet.(RewardRowPruner); ok && txn == nil {
+		if err := p.PruneRewardRowsBefore(ctx, epoch); err != nil {
+			return fmt.Errorf("prune reward rows before epoch %d: %w", epoch, err)
+		}
+	}
 	s.stageRewardInput( //nolint:contextcheck // the set applies after commit, under the ledger lifecycle context
 		txn,
 		RewardInputChange{ //nolint:contextcheck // the set applies after commit, under the ledger lifecycle context

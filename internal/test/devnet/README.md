@@ -117,9 +117,11 @@ The Leios spec uses 300-slot, 150-second epochs with `f: 0.05` and `k: 3`.
 Its 240-slot nonce stability window contains 12 expected blocks, which keeps
 the finite era horizon advancing while leaving half of the ten-minute scenario
 after voting registrations become usable in epoch 2. The configurator sets
-`LeiosMinOfferLead` to 30 slots: with `k: 3` the immutable tip trails the tip by
-far less than the 3600-slot default, which would hold back every endorser-block
-offer.
+`LeiosMinOfferLead` to 6 slots (`k / (10f)`): with `k: 3` the immutable tip
+trails the tip by far less than the 3600-slot default, which would hold back
+every endorser-block offer. A larger lead is also unsafe, since a refused offer
+is never retried: 30 slots exceeds the span of three blocks about a fifth of
+the time at `f: 0.05`, while 6 slots does so under 1% of the time.
 The configurator also enables `LeiosAdaptiveEndorsements`, as the reference
 devnets do, so the producers scale their endorser blocks by the quorums the
 announcements reach. Each sample is logged as `leios adaptive endorsements`

@@ -739,6 +739,7 @@ func (n *Node) configValidate() error {
 		"barkEventBufferSize":              n.config.cfg.BarkEventBufferSize,
 		"barkEventMaxSubscribers":          n.config.cfg.BarkEventMaxSubscribers,
 		"barkEventMaxSubscribersPerClient": n.config.cfg.BarkEventMaxSubscribersPerClient,
+		"barkMaxRequestBytes":              n.config.cfg.BarkMaxRequestBytes,
 	} {
 		if v < 0 {
 			return fmt.Errorf("invalid %s %d: must not be negative", name, v)
@@ -746,6 +747,12 @@ func (n *Node) configValidate() error {
 	}
 	if errs := internalconfig.ValidateBarkEventSources(
 		n.config.cfg.BarkEventSources,
+	); len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	if errs := internalconfig.ValidateLedgerUtxoStorageSizes(
+		n.config.cfg.LedgerUtxoBlockCacheSize,
+		n.config.cfg.LedgerUtxoMemTableSize,
 	); len(errs) > 0 {
 		return errors.Join(errs...)
 	}
@@ -929,6 +936,7 @@ func NewConfig(opts ...ConfigOptionFunc) Config {
 			TracingServiceName:       "dingo",
 			TracingSampleRatio:       1,
 			TracingTransportCapacity: 65536,
+			BarkMaxRequestBytes:      internalconfig.DefaultBarkMaxRequestBytes,
 			// Fail closed: self-validate locally-forged blocks before
 			// adoption and diffusion unless an operator explicitly opts
 			// out. Mirrors internalconfig's own package-level default
@@ -2378,6 +2386,15 @@ func WithLedgerUtxoCheckpoint(epochs, keep int) ConfigOptionFunc {
 	}
 }
 
+// WithLedgerUtxoStorage sets the live UTxO set's Badger block cache and
+// memtable sizes in bytes; zero keeps Badger's default for that size.
+func WithLedgerUtxoStorage(blockCacheSize, memTableSize int64) ConfigOptionFunc {
+	return func(c *Config) {
+		c.cfg.LedgerUtxoBlockCacheSize = blockCacheSize
+		c.cfg.LedgerUtxoMemTableSize = memTableSize
+	}
+}
+
 // WithLedgerValidateAheadEnabled verifies the witness signatures of the
 // validated blocks of a block-apply chunk on worker goroutines while earlier
 // blocks of the chunk validate and write. Not consensus-affecting; on by
@@ -2511,6 +2528,15 @@ func WithBarkEventService(
 		c.cfg.BarkEventBufferSize = bufferSize
 		c.cfg.BarkEventMaxSubscribers = maxSubscribers
 		c.cfg.BarkEventMaxSubscribersPerClient = maxSubscribersPerClient
+	}
+}
+
+// WithBarkMaxRequestBytes sets the largest request message Bark reads,
+// compressed and decompressed. NewConfig defaults it to
+// internalconfig.DefaultBarkMaxRequestBytes and zero is unlimited.
+func WithBarkMaxRequestBytes(maxBytes int) ConfigOptionFunc {
+	return func(c *Config) {
+		c.cfg.BarkMaxRequestBytes = maxBytes
 	}
 }
 
@@ -3010,6 +3036,12 @@ func (c *Config) BarkOperatorCertificateFingerprints() []string {
 // lookup rate; zero means Bark's default.
 func (c *Config) BarkArchiveLookupsPerSecond() int {
 	return c.barkArchiveLookupsPerSecond
+}
+
+// BarkMaxRequestBytes returns the largest request message Bark reads; zero
+// means unlimited.
+func (c *Config) BarkMaxRequestBytes() int {
+	return c.cfg.BarkMaxRequestBytes
 }
 
 // BarkArchiveCallerLookupsPerSecond returns the configured per-caller
@@ -3538,6 +3570,24 @@ func (c *Config) LedgerUtxoCheckpointEpochs() int {
 // retained.
 func (c *Config) LedgerUtxoCheckpointKeep() int {
 	return c.cfg.LedgerUtxoCheckpointKeep
+}
+
+// LedgerUtxoBlockCacheSize returns the live UTxO set's Badger block cache size
+// in bytes; zero keeps Badger's default.
+func (c *Config) LedgerUtxoBlockCacheSize() int64 {
+	if c.cfg == nil {
+		return 0
+	}
+	return c.cfg.LedgerUtxoBlockCacheSize
+}
+
+// LedgerUtxoMemTableSize returns the live UTxO set's Badger memtable size in
+// bytes; zero keeps Badger's default.
+func (c *Config) LedgerUtxoMemTableSize() int64 {
+	if c.cfg == nil {
+		return 0
+	}
+	return c.cfg.LedgerUtxoMemTableSize
 }
 
 // LedgerValidateAheadEnabled returns whether state-independent validation

@@ -975,6 +975,7 @@ func buildDingoConfig(
 			cfg.BarkEventMaxSubscribers,
 			cfg.BarkEventMaxSubscribersPerClient,
 		),
+		dingo.WithBarkMaxRequestBytes(cfg.BarkMaxRequestBytes),
 		dingo.WithBarkEventNodeID(cfg.BarkEventNodeID),
 		dingo.WithBarkEventSources(cfg.BarkEventSources...),
 		dingo.WithBarkLifecycleEnabled(cfg.BarkLifecycleEnabled),
@@ -1245,6 +1246,9 @@ func buildDingoConfig(
 		dingo.WithLedgerPrefetchAheadEnabled(cfg.LedgerPrefetchAheadEnabled),
 		dingo.WithLedgerUtxoCheckpoint(
 			cfg.LedgerUtxoCheckpointEpochs, cfg.LedgerUtxoCheckpointKeep,
+		),
+		dingo.WithLedgerUtxoStorage(
+			cfg.LedgerUtxoBlockCacheSize, cfg.LedgerUtxoMemTableSize,
 		),
 		dingo.WithLedgerValidateAheadEnabled(cfg.LedgerValidateAheadEnabled),
 		dingo.WithLedgerApplyRowBatchingEnabled(

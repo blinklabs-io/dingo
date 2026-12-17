@@ -155,19 +155,32 @@ type TxRefScriptSizeFunc = func(
 	createdUtxos map[utxoref.Key]lcommon.Utxo,
 ) (uint64, error)
 
+// LeiosSelectionOverlays are the overlays an endorser-block selection pass
+// validates its candidates against and extends with each selected one.
+type LeiosSelectionOverlays struct {
+	Consumed map[utxoref.Key]struct{}
+	Created  map[utxoref.Key]lcommon.Utxo
+	Accounts *utxoref.StateOverlay
+}
+
 // LeiosSelectionSessionProvider opens the validation session endorser-block
 // selection needs: transaction validation plus the reference-script measure
 // of the protocol's per-endorser-block bound. A non-empty parentHash pins the
-// session as ParentPinnedTxValidationSessionProvider does. LedgerState
-// implements it.
+// session as ParentPinnedTxValidationSessionProvider does. closure is the
+// certified closure, in closure order, the announcing ranking block applies;
+// fn receives overlays seeded with the effects of those closure transactions
+// the session's ledger state does not already hold, the set a peer applies.
+// LedgerState implements it.
 type LeiosSelectionSessionProvider interface {
 	WithLeiosSelectionSession(
 		ctx context.Context,
 		parentHash []byte,
+		closure []lcommon.Transaction,
 		fn func(
 			validate TxValidationFunc,
 			refScriptSize TxRefScriptSizeFunc,
 			stillCurrent func() bool,
+			overlays LeiosSelectionOverlays,
 		) error,
 	) error
 }
@@ -230,20 +243,35 @@ var errLeiosRefScriptMeasureUnavailable = errors.New(
 func withLeiosSelectionSession(ctx context.Context,
 	validator TxValidator,
 	parentHash []byte,
+	closure []lcommon.Transaction,
 	needMeasure bool,
-	fn func(TxValidationFunc, TxRefScriptSizeFunc, func() bool) error,
+	fn func(
+		TxValidationFunc,
+		TxRefScriptSizeFunc,
+		func() bool,
+		LeiosSelectionOverlays,
+	) error,
 ) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if provider, ok := validator.(LeiosSelectionSessionProvider); ok {
-		return provider.WithLeiosSelectionSession(ctx, parentHash, fn)
+		return provider.WithLeiosSelectionSession(
+			ctx, parentHash, closure, fn,
+		)
 	}
 	if needMeasure {
 		return errLeiosRefScriptMeasureUnavailable
 	}
 	unmeasured := func(validate TxValidationFunc, current func() bool) error {
-		return fn(validate, nil, current)
+		// A validator without a ledger session cannot tell which closure
+		// transactions the ledger holds, so it applies them all.
+		consumed, created, accounts := LeiosCertifiedClosureOverlays(closure)
+		return fn(validate, nil, current, LeiosSelectionOverlays{
+			Consumed: consumed,
+			Created:  created,
+			Accounts: accounts,
+		})
 	}
 	if len(parentHash) > 0 {
 		if provider, ok := validator.(ParentPinnedTxValidationSessionProvider); ok {

@@ -26,6 +26,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/internal/test/storagetest"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 )
@@ -101,7 +102,7 @@ func TestMetadataStoreConformance(t *testing.T) {
 	// sibling run, or a conditional one can skip dropping and leak. A name
 	// that cannot have existed before this run needs neither: it is always
 	// safe to drop unconditionally.
-	schema := fmt.Sprintf("storage_conformance_%d", time.Now().UnixNano())
+	schema := testutil.UniqueName("storage_conformance")
 
 	admin, err := sql.Open("pgx", postgresAdminDSN())
 	require.NoError(t, err)
@@ -140,10 +141,7 @@ func TestMetadataStoreResourceCleanup(t *testing.T) {
 	}
 	// Unique per run -- see TestMetadataStoreConformance's comment on the
 	// same pattern.
-	schema := fmt.Sprintf(
-		"storage_resource_cleanup_%d",
-		time.Now().UnixNano(),
-	)
+	schema := testutil.UniqueName("storage_resource_cleanup")
 
 	admin, err := sql.Open("pgx", postgresAdminDSN())
 	require.NoError(t, err)

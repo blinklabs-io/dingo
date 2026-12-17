@@ -988,9 +988,11 @@ type UtxoStore interface {
 	// including their producing transaction position and producing/spending
 	// block hashes. Snapshot-imported outputs without a producing transaction
 	// retain AddedSlot as their position and have an empty producing block
-	// hash. Exact-address patterns are coarse-filtered here and completed by
-	// the coordinated Database after it resolves output CBOR. q must be
-	// non-nil.
+	// hash. Exact-address patterns are coarse-filtered here by credential
+	// and completed by the coordinated Database after it resolves output
+	// CBOR, unless q.ExactAddressIndexed is set: then they are matched on the
+	// utxo_address index, which drives the read when the query is a single
+	// exact address. q must be non-nil.
 	GetUtxosWithHistory(
 		*models.UtxoHistoryQuery,
 		types.Txn,
@@ -3592,6 +3594,16 @@ type MetadataStore interface {
 		[]byte, // lo
 		[]byte, // hi
 		types.Txn,
+	) ([]*models.RewardAccountOutput, error)
+
+	// GetRewardAccountOutputsAfter returns up to limit of an epoch's reward
+	// account outputs that follow the given one in pool key hash, credential
+	// tag, staking key and reward type order; nil starts at the first.
+	GetRewardAccountOutputsAfter(
+		epoch uint64,
+		after *models.RewardAccountOutput,
+		limit int,
+		txn types.Txn,
 	) ([]*models.RewardAccountOutput, error)
 
 	// SaveRewardStakeInputs saves per-credential reward snapshot inputs.

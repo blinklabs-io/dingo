@@ -19,16 +19,15 @@ package main
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"log/slog"
 	"net/url"
 	"os"
 	"testing"
-	"time"
 
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/internal/config"
 	internalplugins "github.com/blinklabs-io/dingo/internal/plugins"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/plugin"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/stretchr/testify/require"
@@ -46,7 +45,7 @@ func TestServePreflightOpensTheConsensusNamespace(t *testing.T) {
 	ctx := context.Background()
 	adminDB, err := sql.Open("pgx", admin)
 	require.NoError(t, err)
-	name := fmt.Sprintf("serve_preflight_%d", time.Now().UnixNano())
+	name := testutil.UniqueName("serve_preflight")
 	_, err = adminDB.ExecContext(ctx, `CREATE DATABASE "`+name+`"`)
 	require.NoError(t, err)
 	t.Cleanup(func() {

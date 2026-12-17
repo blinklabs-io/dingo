@@ -25,7 +25,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"testing"
-	"time"
 
 	"github.com/blinklabs-io/dingo/internal/config"
 	"github.com/blinklabs-io/dingo/internal/health"
@@ -130,7 +129,8 @@ func TestResolveStartupSettingsServesHealthProbeWhileStoreOpens(t *testing.T) {
 		done <- result{probes, err}
 	}()
 
-	client := http.Client{Timeout: 2 * time.Second}
+	client := testutil.NewHTTPClient(t)
+	client.Timeout = testutil.AsyncWait
 	get := func(path string) (int, error) {
 		resp, err := client.Get("http://" + addr + path)
 		if err != nil {

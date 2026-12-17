@@ -393,3 +393,89 @@ func TestRewardOutputViewsInsideAStagedRollback(t *testing.T) {
 	require.Equal(t, uint64(11), v.Pending[0].Epoch)
 	require.Equal(t, types.Uint64(7), v.Pending[0].Amount)
 }
+
+// TestRewardAccountOutputPagesInsideAStagedRollback pages an epoch's account
+// outputs through the set inside a transaction that stages a rollback, so the
+// set reads them as of the rollback target, and then saves outputs of its
+// own. Every page size returns the outputs the whole-epoch read does, each
+// once: a staged output replaces the stored one under its key, and staged
+// outputs before, among and after the stored ones each appear in one page.
+func TestRewardAccountOutputPagesInsideAStagedRollback(t *testing.T) {
+	t.Parallel()
+	h := newRewardOutputHarness(t, nil)
+	const epoch = uint64(11)
+	boundary := h.round(epoch).BoundarySlot
+	other := bytes.Repeat([]byte{0xd2}, 28)
+	cred := func(i byte) models.StakeCredentialRef {
+		return models.NewStakeCredentialRef(0, bytes.Repeat([]byte{0x10 + i}, 28))
+	}
+	var stored []*models.RewardAccountOutput
+	for i := range byte(12) {
+		kept := h.output(cred(i), epoch, uint64(i)+1, h.base, boundary)
+		stored = append(stored, kept)
+		second := h.output(cred(i), epoch, uint64(i)+100, h.base, boundary)
+		second.PoolKeyHash = other
+		stored = append(stored, second)
+	}
+	h.write(t, func(ldb ledgerdb.LedgerDB, txn ledgerdb.Txn) {
+		require.NoError(t, ldb.SaveRewardAccountOutputs(stored, txn))
+	})
+
+	h.scenario.RewardViewsInsideRollback(h.deleg, h.start, func(
+		ldb ledgerdb.LedgerDB, txn ledgerdb.Txn,
+	) {
+		replaced := h.output(cred(4), epoch, 5, h.base, boundary)
+		replaced.Spendable = false
+		staged := []*models.RewardAccountOutput{
+			replaced,
+			h.output(models.NewStakeCredentialRef(0, bytes.Repeat([]byte{0x01}, 28)),
+				epoch, 900, h.base, boundary),
+			h.output(models.NewStakeCredentialRef(0, append(
+				bytes.Repeat([]byte{0x16}, 27), 0x17)), epoch, 901, h.base, boundary),
+			h.output(models.NewStakeCredentialRef(0, bytes.Repeat([]byte{0xee}, 28)),
+				epoch, 902, h.base, boundary),
+		}
+		require.NoError(t, ldb.SaveRewardAccountOutputs(staged, txn))
+
+		whole, err := ldb.GetRewardAccountOutputs(epoch, txn)
+		require.NoError(t, err)
+		// 24 stored and 3 staged new.
+		require.Len(t, whole, 27)
+		key := func(o *models.RewardAccountOutput) string {
+			return string(o.StakingKey) + "/" + string(o.PoolKeyHash) + "/" +
+				o.RewardType
+		}
+		want := map[string]*models.RewardAccountOutput{}
+		for _, o := range whole {
+			want[key(o)] = o
+		}
+		require.False(t, want[key(replaced)].Spendable,
+			"the staged output replaces the stored one")
+
+		for _, limit := range []int{1, 2, 5, 7, 26, 27, 28} {
+			got := map[string]*models.RewardAccountOutput{}
+			var after *models.RewardAccountOutput
+			pages := 0
+			for {
+				page, err := ldb.GetRewardAccountOutputsAfter(
+					epoch, after, limit, txn,
+				)
+				require.NoError(t, err)
+				if len(page) == 0 {
+					break
+				}
+				pages++
+				for _, o := range page {
+					_, dup := got[key(o)]
+					require.False(t, dup, "limit %d: %x twice", limit, o.StakingKey)
+					got[key(o)] = o
+				}
+				after = page[len(page)-1]
+			}
+			require.Equal(t, want, got, "limit %d", limit)
+			if limit < len(stored) {
+				require.Greater(t, pages, 1, "limit %d", limit)
+			}
+		}
+	})
+}

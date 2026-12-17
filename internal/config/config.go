@@ -636,7 +636,9 @@ type GenesisBootstrapConfig struct {
 type HistoryExpiryConfig struct {
 	// Enabled starts the background expiry worker when true.
 	Enabled bool `yaml:"enabled"   envconfig:"DINGO_HISTORY_EXPIRY_ENABLED"`
-	// Frequency controls how often the worker scans for expired block CBOR.
+	// Frequency is the time between expiry rounds. A round that stops at its
+	// block bound with more due is followed after 10 seconds, or after
+	// Frequency when that is shorter.
 	Frequency time.Duration `yaml:"frequency" envconfig:"DINGO_HISTORY_EXPIRY_FREQUENCY"`
 }
 
@@ -1110,6 +1112,16 @@ func DefaultDMQConfig() DMQConfig {
 	}
 }
 
+// DefaultBarkMaxRequestBytes is the default bound on one Bark request
+// message: 16 MiB. Archive, database and lifecycle requests are small: a
+// FetchBlock reference is under 100 bytes, so 16 MiB holds over 160000 of
+// them. The largest legitimate message is an EventService PublishBatch. An
+// event carries at most one block, under 92 KiB (the mainnet maxBlockBodySize
+// of 90112 bytes plus a maxBlockHeaderSize of 1100), so 16 MiB holds a batch
+// of about 170 blocks; a publisher splits a larger batch. It equals the bound
+// a Bark client applies to each message it reads.
+const DefaultBarkMaxRequestBytes = 16 << 20
+
 type Config struct {
 	// ServerCoreNamespace is resolved from an adopted SQL server store at
 	// startup. It is internal state, not a YAML, environment or CLI setting.
@@ -1188,6 +1200,10 @@ type Config struct {
 	// BarkEventPublishEnabled additionally lets EventService accept Publish
 	// and PublishBatch. It requires BarkEventEnabled and defaults to false.
 	BarkEventPublishEnabled bool `yaml:"barkEventPublishEnabled" envconfig:"DINGO_BARK_EVENT_PUBLISH_ENABLED"`
+	// BarkMaxRequestBytes bounds each Connect request message Bark reads,
+	// compressed and decompressed. The default is DefaultBarkMaxRequestBytes
+	// and zero is unlimited; a negative value is rejected.
+	BarkMaxRequestBytes int `yaml:"barkMaxRequestBytes" envconfig:"DINGO_BARK_MAX_REQUEST_BYTES"`
 	// BarkEventNodeID is the origin_node_id EventService puts on this
 	// node's events. Empty selects a random identifier for each process
 	// run, so no host or infrastructure name is published.
@@ -1324,6 +1340,13 @@ type Config struct {
 	LedgerUtxoCheckpointEpochs int `yaml:"ledgerUtxoCheckpointEpochs"    envconfig:"DINGO_LEDGER_UTXO_CHECKPOINT_EPOCHS"`
 	// LedgerUtxoCheckpointKeep is how many checkpoints are retained.
 	LedgerUtxoCheckpointKeep int `yaml:"ledgerUtxoCheckpointKeep"      envconfig:"DINGO_LEDGER_UTXO_CHECKPOINT_KEEP"`
+	// LedgerUtxoBlockCacheSize is the live UTxO set Badger store's block cache
+	// in bytes. Zero keeps Badger's default of 256 MiB.
+	LedgerUtxoBlockCacheSize int64 `yaml:"ledgerUtxoBlockCacheSize"      envconfig:"DINGO_LEDGER_UTXO_BLOCK_CACHE_SIZE"`
+	// LedgerUtxoMemTableSize is the live UTxO set Badger store's memtable
+	// size in bytes. Zero keeps Badger's default of 64 MiB; Badger holds up
+	// to five memtables in memory.
+	LedgerUtxoMemTableSize int64 `yaml:"ledgerUtxoMemTableSize"        envconfig:"DINGO_LEDGER_UTXO_MEM_TABLE_SIZE"`
 	// LedgerValidateAheadEnabled verifies the witness signatures of the
 	// validated blocks of a block-apply chunk on worker goroutines while
 	// earlier blocks of the chunk apply. Not consensus-affecting; on by
@@ -2428,6 +2451,10 @@ type MithrilAggregatorConfig struct {
 	// file, not from registration requests, and a signer can register only
 	// the key the file pins to its pool.
 	StakeDistributionFile string `yaml:"stakeDistributionFile" envconfig:"DINGO_MITHRIL_AGGREGATOR_STAKE_DISTRIBUTION_FILE"`
+	// CloseStakeFraction is the share of the stake distribution's total that
+	// registered signers must hold before the signer set can be closed. Zero
+	// or unset means 2/3; otherwise it must be in (0, 1].
+	CloseStakeFraction float64 `yaml:"closeStakeFraction"    envconfig:"DINGO_MITHRIL_AGGREGATOR_CLOSE_STAKE_FRACTION"`
 	// OperatorTokenFile is a legacy configuration input with no effect.
 	// Dingo APIs do not authenticate or authorize callers.
 	OperatorTokenFile string `yaml:"operatorTokenFile"     envconfig:"DINGO_MITHRIL_AGGREGATOR_OPERATOR_TOKEN_FILE"`
@@ -2560,6 +2587,7 @@ func newDefaultConfig() *Config {
 		BarkClientCAFilePath:                "",
 		BarkOperatorCertificateFingerprints: nil,
 		BarkLifecycleEnabled:                false,
+		BarkMaxRequestBytes:                 DefaultBarkMaxRequestBytes,
 		BarkLifecycleOperatorCertificateFingerprints: nil,
 		CORSAllowedOrigins:                           []string{"*"},
 		Topology:                                     "",

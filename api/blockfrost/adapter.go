@@ -72,8 +72,10 @@ var (
 	ErrAddressNotFound = errors.New("address not found")
 	ErrInvalidBlockID  = errors.New("invalid block id")
 	ErrBlockNotFound   = errors.New("block not found")
-	// ErrTipBlockUnavailable reports that the block the ledger tip names was
-	// not stored on any of several rereads of the tip.
+	// ErrTipBlockUnavailable reports that the block the ledger or IndexerDB
+	// tip names is not stored: either it stayed absent across several rereads
+	// of the tip, or a listing found the IndexerDB tip missing from the block
+	// store.
 	ErrTipBlockUnavailable = errors.New("chain tip block unavailable")
 	ErrEpochNotFound       = errors.New("epoch not found")
 	// ErrHistoryNotRetained reports a historical query whose source rows
@@ -662,7 +664,7 @@ func (a *NodeAdapter) nextBlockHash(
 	}
 	txn := a.db().Transaction(ctx, false)
 	defer txn.Rollback() //nolint:errcheck
-	tipID, err := database.BlockIDByPointMetadataTxn(txn, tipPoint)
+	tipID, err := tipBlockID(txn, tipPoint)
 	if err != nil {
 		return nil, err
 	}

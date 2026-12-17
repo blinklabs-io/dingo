@@ -56,21 +56,34 @@ func MigrateReleased(
 			}
 		}
 		_, err = ReleasedMigration{
-			Config:       dbConfig,
-			Blob:         stores.Blob,
-			Immutable:    stores.Immutable,
-			OpenMetadata: openMetadata,
-			UtxoSet: UtxoSetConfig{
-				DataDir:           cfg.DatabasePath,
-				Logger:            logger,
-				CardanoNodeConfig: nodeCfg,
-			},
+			Config:                     dbConfig,
+			Blob:                       stores.Blob,
+			Immutable:                  stores.Immutable,
+			OpenMetadata:               openMetadata,
+			UtxoSet:                    releasedUtxoSetConfig(cfg, nodeCfg, logger),
 			Logger:                     logger,
 			RewindBlocks:               SecurityParam(nodeCfg),
 			DelegatorInactivityEnabled: cfg.DelegatorInactivityEnabled,
 			DelegatorInactivity:        cfg.DelegatorInactivity,
 		}.Run(ctx)
 		return err
+	}
+}
+
+// releasedUtxoSetConfig is the live UTxO set a v0.94.2 migration moves the
+// ledger state into, opened at the database path cfg configures and sized as
+// the node sizes it.
+func releasedUtxoSetConfig(
+	cfg *config.Config,
+	nodeCfg *cardano.CardanoNodeConfig,
+	logger *slog.Logger,
+) UtxoSetConfig {
+	return UtxoSetConfig{
+		DataDir:           cfg.DatabasePath,
+		Logger:            logger,
+		CardanoNodeConfig: nodeCfg,
+		BlockCacheSize:    cfg.LedgerUtxoBlockCacheSize,
+		MemTableSize:      cfg.LedgerUtxoMemTableSize,
 	}
 }
 

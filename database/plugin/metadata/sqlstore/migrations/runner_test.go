@@ -336,6 +336,25 @@ func TestRunnerResumesBackfillCursor(t *testing.T) {
 	require.Equal(t, 4, done)
 }
 
+func TestRunnerSkipsAfterBackfillCommitOnFinalBatch(t *testing.T) {
+	t.Parallel()
+	db := openTestDB(t)
+	runner := testRunner(db, testMigration(itemBackfill(nil)))
+	fault := errors.New("maintenance failed")
+	calls := 0
+	runner.AfterBackfillCommit = func(context.Context) error {
+		calls++
+		if calls == 3 {
+			return fault
+		}
+		return nil
+	}
+	require.NoError(t, runner.Run(context.Background()))
+	// Four rows at batch size two commit in two non-final batches; the
+	// third, final batch must not invoke the hook.
+	require.Equal(t, 2, calls)
+}
+
 func TestRunnerRejectsChecksumDrift(t *testing.T) {
 	t.Parallel()
 	db := openTestDB(t)

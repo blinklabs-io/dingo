@@ -32,8 +32,10 @@ import (
 	"connectrpc.com/connect"
 	eventv1alpha1 "github.com/blinklabs-io/bark/proto/v1alpha1/event"
 	eventconnect "github.com/blinklabs-io/bark/proto/v1alpha1/event/eventv1alpha1connect"
-	"github.com/blinklabs-io/dingo/event"
 	"github.com/stretchr/testify/require"
+
+	"github.com/blinklabs-io/dingo/event"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 )
 
 // remoteCollector records the RemoteEvents that reach a node's EventBus.
@@ -595,7 +597,9 @@ func TestRemoteEventsKeepRedirectsOnSourceOrigin(t *testing.T) {
 	require.True(t, ok)
 	// The default client speaks h2c to plaintext sources; the test servers
 	// speak HTTP/1.1, so only the redirect policy is kept.
-	client = &http.Client{CheckRedirect: client.CheckRedirect}
+	redirects := client.CheckRedirect
+	client = testutil.NewHTTPClient(t)
+	client.CheckRedirect = redirects
 
 	resp, err := client.Get(source.URL + "/to-same")
 	require.NoError(t, err)

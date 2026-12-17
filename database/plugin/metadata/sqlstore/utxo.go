@@ -2503,17 +2503,53 @@ func (s *Store) GetUtxosWithHistory(
 	// index range in order and stop at the limit.
 	createdSlotExpr := `utxo.created_slot`
 	createdBlockIndexExpr := `utxo.created_block_index`
+	outputIdxExpr := "utxo.output_idx"
+	txIDExpr := "utxo.tx_id"
+	from := "utxo" + utxoSpendJoin
+	var indexedAddress []byte
+	if query.ExactAddressIndexed && !query.MatchAllAddresses {
+		indexedAddress, _, err = models.IndexedUtxoAddress(
+			query.AddressPatterns,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("GetUtxosWithHistory: %w", err)
+		}
+	}
+	if len(indexedAddress) > 0 {
+		// Read only the address's own outputs from idx_utxo_address_order,
+		// whose (slot, block_index, output_idx, tx_id) copy the creation
+		// position, so the page is an index range in order and outputs of
+		// other addresses sharing its credentials are never visited. SQLite's CROSS JOIN keeps utxo_address the outer loop, as
+		// in utxoOrderingClauses.
+		join := "JOIN"
+		if s.dialect.Name() == "sqlite" {
+			join = "CROSS JOIN"
+		}
+		from = "utxo_address " + join +
+			" utxo ON utxo.id = utxo_address.utxo_id" + utxoSpendJoin
+		createdSlotExpr = utxoAddressSlotExpr
+		createdBlockIndexExpr = utxoAddressBlockIndexExpr
+		outputIdxExpr = "utxo_address.output_idx"
+		txIDExpr = "utxo_address.tx_id"
+	}
 	var afterTxID any
 	predicate := "1 = 1"
 	args := []any{}
 	switch {
 	case query.MatchAllAddresses:
+	case len(indexedAddress) > 0:
+		predicate += " AND utxo_address.address = ?"
+		args = append(args, indexedAddress)
 	case len(query.AddressPatterns) == 0:
 		predicate += " AND 1 = 0"
 	default:
+		appendBranch := models.AppendUtxoAddressPatternOrBranch
+		if query.ExactAddressIndexed {
+			appendBranch = models.AppendIndexedUtxoAddressPatternOrBranch
+		}
 		branches := []string{}
 		for _, pattern := range query.AddressPatterns {
-			if err := models.AppendUtxoAddressPatternOrBranch(
+			if err := appendBranch(
 				&branches,
 				&args,
 				pattern,
@@ -2610,9 +2646,9 @@ func (s *Store) GetUtxosWithHistory(
      ` + createdSlotExpr + ` ` + comparison + ` ?
      OR (` + createdSlotExpr + ` = ? AND ` + createdBlockIndexExpr + ` ` + comparison + ` ?)
      OR (` + createdSlotExpr + ` = ? AND ` + createdBlockIndexExpr + ` = ?
-         AND utxo.output_idx ` + comparison + ` ?)
+         AND ` + outputIdxExpr + ` ` + comparison + ` ?)
      OR (` + createdSlotExpr + ` = ? AND ` + createdBlockIndexExpr + ` = ?
-         AND utxo.output_idx = ? AND utxo.tx_id ` + comparison + ` ?)
+         AND ` + outputIdxExpr + ` = ? AND ` + txIDExpr + ` ` + comparison + ` ?)
  )`
 		args = append(
 			args,
@@ -2640,7 +2676,7 @@ SELECT ` + utxoRowColumns + `,
        ` + createdBlockIndexExpr + `,
        ` + appliedBlockHashSQL("created_transaction") + `,
        ` + appliedBlockHashSQL("spent_transaction") + `
-FROM utxo` + utxoSpendJoin + `
+FROM ` + from + `
 LEFT JOIN applied_transaction AS created_transaction
     ON created_transaction.tx_id = utxo.tx_id
 LEFT JOIN applied_transaction AS spent_transaction
@@ -2648,8 +2684,8 @@ LEFT JOIN applied_transaction AS spent_transaction
 WHERE ` + predicate + `
 ORDER BY ` + createdSlotExpr + ` ` + orderDirection + `,
          ` + createdBlockIndexExpr + ` ` + orderDirection + `,
-         utxo.output_idx ` + orderDirection + `,
-         utxo.tx_id ` + orderDirection
+         ` + outputIdxExpr + ` ` + orderDirection + `,
+         ` + txIDExpr + ` ` + orderDirection
 	statement, args = addLimitOffset(statement, args, query.Limit, 0)
 	rows, err := db.QueryContext(
 		ctx,

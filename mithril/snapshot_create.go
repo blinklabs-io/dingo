@@ -853,8 +853,20 @@ func readAncillary(root *os.Root) (*ancillaryState, uint64, error) {
 		files.Close()
 		return nil, 0, fmt.Errorf("reading ledger state: %w", err)
 	}
+	var epoch uint64
 	state, err := ledgerstate.ParseSnapshotBytes(stateData)
-	if err != nil {
+	switch {
+	case err == nil:
+		epoch = state.Epoch
+	case errors.Is(err, ledgerstate.ErrPreConwaySnapshotUnsupported):
+		// A bootstrap replays the immutable files over a state it cannot
+		// import, so only the epoch is needed from a pre-Conway state.
+		epoch, err = ledgerstate.ParseSnapshotEpoch(stateData)
+		if err != nil {
+			files.Close()
+			return nil, 0, fmt.Errorf("parsing ledger state: %w", err)
+		}
+	default:
 		files.Close()
 		return nil, 0, fmt.Errorf("parsing ledger state: %w", err)
 	}
@@ -901,7 +913,7 @@ func readAncillary(root *os.Root) (*ancillaryState, uint64, error) {
 		out.files = append(out.files, entry)
 		out.size += entry.size
 	}
-	return out, state.Epoch, nil
+	return out, epoch, nil
 }
 
 func openFileEntry(name string, file *os.File) (tarEntry, error) {

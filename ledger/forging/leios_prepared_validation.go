@@ -307,3 +307,24 @@ func selectParallelPreparedLeiosTransactions(
 	}
 	return selected, truncated, receipt, err
 }
+
+type leiosCertifiedClosureKey struct{}
+
+// WithLeiosCertifiedClosure carries the block_transaction bytes of the
+// endorser block a locally built announcing block certifies, in closure order,
+// to the announcement validator. The parent state a local announcement is
+// checked on lacks the closure's effects, which every peer's state contains.
+// Peer messages never supply this context value.
+func WithLeiosCertifiedClosure(
+	ctx context.Context,
+	closure [][]byte,
+) context.Context {
+	return context.WithValue(ctx, leiosCertifiedClosureKey{}, closure)
+}
+
+// LeiosCertifiedClosureFromContext returns the certified closure transactions
+// a local announcement validation must apply first, or nil.
+func LeiosCertifiedClosureFromContext(ctx context.Context) [][]byte {
+	closure, _ := ctx.Value(leiosCertifiedClosureKey{}).([][]byte)
+	return closure
+}
