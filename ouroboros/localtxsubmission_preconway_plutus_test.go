@@ -1205,6 +1205,112 @@ func TestPreConwayBabbageByronOutputTranslationReachesClient(t *testing.T) {
 	}
 }
 
+// preConwaySyntheticV2Ledger reports that the PlutusV2 cost model is still
+// the synthetic Babbage default, which the ledger does not have.
+type preConwaySyntheticV2Ledger struct {
+	*mockledger.MockLedgerState
+}
+
+func (preConwaySyntheticV2Ledger) SyntheticV2CostModelInEffect() bool {
+	return true
+}
+
+// TestPreConwayBabbageSyntheticV2NoCostModelReachesClient checks a Babbage
+// PlutusV2 spend while the PlutusV2 cost model is the synthetic default:
+// UTXOS CollectErrors (1) with NoCostModel (2) for PlutusV2 (1)
+// (Alonzo/Plutus/Context.hs, EncCBOR CollectError). Collection looks up a
+// script's cost model before it builds the script context
+// (Alonzo/Plutus/Evaluate.hs, apply), so a Byron output, which the PlutusV2
+// context cannot show, still reports NoCostModel.
+func TestPreConwayBabbageSyntheticV2NoCostModelReachesClient(t *testing.T) {
+	t.Parallel()
+	testnetMagic := uint32(2)
+	byronAddr, err := lcommon.NewByronAddressFromParts(
+		lcommon.ByronAddressTypePubkey,
+		bytes.Repeat([]byte{0x55}, lcommon.AddressHashSize),
+		lcommon.ByronAddressAttributes{Network: &testnetMagic},
+	)
+	require.NoError(t, err)
+	byronBytes, err := byronAddr.Bytes()
+	require.NoError(t, err)
+	era := preConwayEras()[4]
+	require.EqualValues(t, gledger.EraIdBabbage, era.id)
+	for name, byron := range map[string]bool{
+		"Shelley output": false,
+		"Byron output":   true,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			tx, ls, pp := preConwayPlutusTxWith(t, era, preConwayPlutusSpec{
+				language: 1,
+			}, func(spec *preConwayTxSpec) {
+				if !byron {
+					return
+				}
+				spec.outputs = func(fee uint64) []any {
+					return []any{
+						[]any{byronBytes, uint64(preConwayPlutusLocked) - fee},
+					}
+				}
+			})
+			mock, ok := ls.(*mockledger.MockLedgerState)
+			require.True(t, ok)
+			failures := preConwayReplyFailures(
+				t, era, tx, preConwaySyntheticV2Ledger{mock}, pp,
+			)
+			collect := preConwayFind(failures, func(f any) []any {
+				return preConwayUtxos(t, era.id, f)
+			}, 1)
+			require.NotNil(t, collect, "failures %v", failures)
+			require.Equal(t,
+				preConwayEncoded(t, []any{1, []any{[]any{2, uint64(1)}}}),
+				preConwayEncoded(t, collect))
+		})
+	}
+}
+
+// TestPreConwayBabbageSyntheticV2PrecedesScriptFailure checks a Babbage
+// PlutusV1 spend whose script fails, beside a PlutusV2 mint while the
+// PlutusV2 cost model is the synthetic default. Collection of every script
+// precedes evaluation (Alonzo/Plutus/Evaluate.hs,
+// collectPlutusScriptsWithContext), so the node reports UTXOS
+// CollectErrors (1) with NoCostModel (2) for PlutusV2 (1), not the script
+// failure.
+func TestPreConwayBabbageSyntheticV2PrecedesScriptFailure(t *testing.T) {
+	t.Parallel()
+	era := preConwayEras()[4]
+	require.EqualValues(t, gledger.EraIdBabbage, era.id)
+	// The mint policy is the failing script, as a PlutusV2 script.
+	policy := lcommon.PlutusV2Script(preConwayPlutusScriptBytes(t, true)).Hash()
+	asset := map[cbor.ByteString]map[cbor.ByteString]uint64{
+		cbor.NewByteString(policy.Bytes()): {cbor.NewByteString([]byte("tok")): 1},
+	}
+	tx, ls, pp := preConwayPlutusTxWith(t, era, preConwayPlutusSpec{
+		fail: true,
+		mint: true,
+	}, func(spec *preConwayTxSpec) {
+		spec.extra[9] = asset
+		spec.outputs = func(fee uint64) []any {
+			return []any{[]any{
+				preConwayTestAddr(0),
+				[]any{uint64(preConwayPlutusLocked) - fee, asset},
+			}}
+		}
+	})
+	mock, ok := ls.(*mockledger.MockLedgerState)
+	require.True(t, ok)
+	failures := preConwayReplyFailures(
+		t, era, tx, preConwaySyntheticV2Ledger{mock}, pp,
+	)
+	collect := preConwayFind(failures, func(f any) []any {
+		return preConwayUtxos(t, era.id, f)
+	}, 1)
+	require.NotNil(t, collect, "failures %v", failures)
+	require.Equal(t,
+		preConwayEncoded(t, []any{1, []any{[]any{2, uint64(1)}}}),
+		preConwayEncoded(t, collect))
+}
+
 // TestPreConwayOutsideForecastReachesClient checks a script spend whose
 // upper validity bound the ledger cannot convert to a time: UTXO
 // OutsideForecast with that bound (Alonzo/Rules/Utxo.hs,
@@ -1288,14 +1394,21 @@ func TestPreConwayBabbageMixedLanguageTranslationReachesClient(t *testing.T) {
 	collateral := preConwayTestInput(0xc1)
 	tests := map[string]struct {
 		spendLanguage uint
+		syntheticV2   bool
 		want          []any
 	}{
 		// The PlutusV1 spend comes first: its context reports the
 		// reference input.
-		"PlutusV1 spend": {0, []any{3, []any{6, []any{preConwayTxInItem(collateral)}}}},
+		"PlutusV1 spend": {0, false, []any{3, []any{6, []any{preConwayTxInItem(collateral)}}}},
 		// The PlutusV2 spend comes first: its context reports the Byron
 		// output.
-		"PlutusV2 spend": {1, []any{3, []any{0, []any{1, uint64(0)}}}},
+		"PlutusV2 spend": {1, false, []any{3, []any{0, []any{1, uint64(0)}}}},
+		// With the synthetic PlutusV2 cost model, the PlutusV1 spend
+		// still fails first, on its context.
+		"PlutusV1 spend synthetic PlutusV2": {0, true, []any{3, []any{6, []any{preConwayTxInItem(collateral)}}}},
+		// The PlutusV2 spend fails first, on its missing cost model,
+		// which is looked up before its context is built.
+		"PlutusV2 spend synthetic PlutusV2": {1, true, []any{2, uint64(1)}},
 	}
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -1317,6 +1430,11 @@ func TestPreConwayBabbageMixedLanguageTranslationReachesClient(t *testing.T) {
 					}}
 				}
 			})
+			if test.syntheticV2 {
+				mock, ok := ls.(*mockledger.MockLedgerState)
+				require.True(t, ok)
+				ls = preConwaySyntheticV2Ledger{mock}
+			}
 			failures := preConwayReplyFailures(t, era, tx, ls, pp)
 			collect := preConwayFind(failures, func(f any) []any {
 				return preConwayUtxos(t, era.id, f)

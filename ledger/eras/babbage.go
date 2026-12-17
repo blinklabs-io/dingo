@@ -236,6 +236,23 @@ func ValidateTxBabbage(
 	if shouldSkipPhase2Validation(ls) {
 		return nil
 	}
+	// Collection looks up every script's cost model before it builds the
+	// script's context or evaluates any script (Alonzo/Plutus/Evaluate.hs,
+	// collectPlutusScriptsWithContext), so a PlutusV2 script under the
+	// synthetic cost model reports NoCostModel even when its context, or
+	// an earlier script's evaluation, would fail.
+	if syntheticV2CostModelInEffect(ls) {
+		failure, ok := babbageCollectFailure(
+			ErrNoCostModelForPlutusV2,
+			tx,
+			ls,
+			tmpPparams.ProtocolMajor,
+		)
+		noCostModel, isNoCostModel := errors.AsType[*NoCostModelError](failure)
+		if ok && isNoCostModel {
+			return noCostModel
+		}
+	}
 	// Resolve inputs
 	resolvedInputs := []lcommon.Utxo{}
 	for _, tmpInput := range tx.Inputs() {

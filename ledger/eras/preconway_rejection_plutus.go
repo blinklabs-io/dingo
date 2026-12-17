@@ -122,7 +122,11 @@ func preConwayPlutusFailureDetail(
 	}
 	if errors.Is(err, ErrNoCostModelForPlutusV2) {
 		// The synthetic PlutusV2 cost model stands in for one the ledger
-		// does not have yet, so the node reports it missing.
+		// does not have yet, so the node reports it missing, unless an
+		// earlier script's collection fails first.
+		if detail, ok := babbageCollectFailure(err, tx, ls, major); ok {
+			return detail, true
+		}
 		return &NoCostModelError{Language: 1, Err: err}, true
 	}
 	if isBabbageTranslationFailure(err) {
@@ -351,21 +355,39 @@ func isByronContextFailure(err error) bool {
 // order and the outputs, each for a reference script, an inline datum, then
 // a Byron address. The PlutusV2 context (transTxOutV2) rejects only a Byron
 // address, in the spent inputs, the reference inputs, then the outputs.
-// When both languages' contexts fail it reports the one whose first
-// redeemer comes first in collection order. It returns err unchanged when
-// no context with a redeemer fails.
+// It reports the failure babbageCollectFailure finds, or err unchanged when
+// there is none.
 func babbageTranslationDetail(
 	err error,
 	tx lcommon.Transaction,
 	ls lcommon.LedgerState,
 	protocolMajor uint,
 ) error {
+	if detail, ok := babbageCollectFailure(err, tx, ls, protocolMajor); ok {
+		return detail
+	}
+	return err
+}
+
+// babbageCollectFailure finds the failure collectPlutusScriptsWithContext
+// (Alonzo/Plutus/Evaluate.hs, apply) reports for the first script, in
+// collection order, whose collection fails. Each script's cost model is
+// looked up before its context is built, so a PlutusV2 script fails with
+// NoCostModel while its cost model is still the synthetic default, and
+// otherwise with the BabbageContextError of its language's context. It
+// returns false when no script with a redeemer fails.
+func babbageCollectFailure(
+	err error,
+	tx lcommon.Transaction,
+	ls lcommon.LedgerState,
+	protocolMajor uint,
+) (error, bool) {
 	if ls == nil {
-		return err
+		return err, false
 	}
 	scriptInputs, resolveErr := resolveConwayScriptInputs(tx, ls, false)
 	if resolveErr != nil {
-		return err
+		return err, false
 	}
 	v1 := &BabbageTranslationError{Err: err}
 	v2 := &BabbageTranslationError{Err: err, Byron: true}
@@ -399,22 +421,37 @@ func babbageTranslationDetail(
 		detail.Redeemers++
 	}
 	v1Failed := v1.Redeemers > 0 && babbageV1TranslationDetail(tx, ls, v1)
-	v2Failed := v2.Redeemers > 0 && babbageV2TranslationDetail(tx, ls, v2)
-	// Once collectPlutusScriptsWithContext has a failure it skips every
-	// later script (Alonzo/Plutus/Evaluate.hs, merge), so only the context
-	// of the first failing script, in collection order, is reported.
+	var v2Failure error
 	switch {
-	case v1Failed && v2Failed:
-		if collectOrderLess(v2.first, v1.first) {
-			return v2
+	case v2.Redeemers == 0:
+	case syntheticV2CostModelInEffect(ls):
+		noCostModel := err
+		if !errors.Is(err, ErrNoCostModelForPlutusV2) {
+			noCostModel = ErrNoCostModelForPlutusV2
 		}
-		return v1
-	case v1Failed:
-		return v1
-	case v2Failed:
-		return v2
+		v2Failure = &NoCostModelError{
+			Language: 1,
+			Err:      noCostModel,
+			first:    v2.first,
+		}
+	case babbageV2TranslationDetail(tx, ls, v2):
+		v2Failure = v2
 	}
-	return err
+	// Once collectPlutusScriptsWithContext has a failure it skips every
+	// later script (Alonzo/Plutus/Evaluate.hs, merge), so only the first
+	// failing script, in collection order, is reported.
+	switch {
+	case v1Failed && v2Failure != nil:
+		if collectOrderLess(v2.first, v1.first) {
+			return v2Failure, true
+		}
+		return v1, true
+	case v1Failed:
+		return v1, true
+	case v2Failure != nil:
+		return v2Failure, true
+	}
+	return err, false
 }
 
 // babbageV1TranslationDetail sets detail to the first source the PlutusV1
