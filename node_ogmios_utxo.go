@@ -63,24 +63,27 @@ func (s *ogmiosLedgerState) UTxO(
 		return nil, err
 	}
 	// The ledger hands the outputs over already encoded, the whole set as one
-	// pre-encoded reply rather than a list, so every reply is read the way a
-	// client reads it: a one-element array holding the map.
+	// pre-encoded reply rather than a list. Every reply encodes as a
+	// one-element array holding the map, so the map is read from behind the
+	// array's one-byte head rather than copied out of a decoded wrapper.
 	encoded, err := cbor.Encode(result)
 	if err != nil {
 		return nil, fmt.Errorf("encode UTxO: %w", err)
 	}
-	var wrapped []cbor.RawMessage
-	if _, err := cbor.Decode(encoded, &wrapped); err != nil ||
-		len(wrapped) != 1 {
-		return nil, fmt.Errorf("UTxO query answered %T", result)
+	const oneElementArray = 0x81
+	if len(encoded) == 0 || encoded[0] != oneElementArray {
+		return nil, fmt.Errorf(
+			"UTxO query answered %T, not a one-element array", result,
+		)
 	}
 	var outputs map[olocalstatequery.UtxoId]cbor.RawMessage
-	if _, err := cbor.Decode(wrapped[0], &outputs); err != nil {
+	if _, err := cbor.Decode(encoded[1:], &outputs); err != nil {
 		return nil, fmt.Errorf("decode UTxO: %w", err)
 	}
 	ret := make([]ogmios.UTxO, 0, len(outputs))
 	for id, raw := range outputs {
-		if id.Idx < 0 || id.Idx > math.MaxUint32 {
+		// The ledger's output index is 16 bits.
+		if id.Idx < 0 || id.Idx > math.MaxUint16 {
 			return nil, fmt.Errorf("UTxO %s has index %d", id.Hash, id.Idx)
 		}
 		output, err := gledger.NewTransactionOutputFromCbor(raw)
