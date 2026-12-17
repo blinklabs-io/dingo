@@ -54,6 +54,15 @@ var (
 	)
 )
 
+// ErrExactAddressIndexIncomplete reports a read that matches exact addresses
+// through the API-mode utxo_address index while that index does not cover
+// every output: outside API storage mode, which never writes it, or before
+// its startup backfill has finished. Exact identity is then available only
+// from output CBOR.
+var ErrExactAddressIndexIncomplete = errors.New(
+	"exact address index is incomplete",
+)
+
 // UtxoAddressPattern carries explicit address-match intent through the shared
 // query API. Fields within one pattern are ANDed; multiple patterns are ORed.
 // ExactAddress is the complete serialized address, while PaymentPart and

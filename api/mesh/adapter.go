@@ -54,6 +54,13 @@ func (a *meshDatabaseAdapter) ScanUtxosByAddress(
 	return a.db.ScanUtxosByAddress(ctx, q, maxCandidates, maxBytes, visit)
 }
 
+func (a *meshDatabaseAdapter) UtxoBalanceByAddress(
+	ctx context.Context,
+	addr lcommon.Address,
+) (models.AddressBalance, ochainsync.Tip, error) {
+	return a.db.UtxoBalanceByExactAddress(ctx, addr)
+}
+
 // ReadSnapshot opens one coordinated read snapshot of the IndexerDB and hands
 // a view over it to fn.
 func (a *meshDatabaseAdapter) ReadSnapshot(
