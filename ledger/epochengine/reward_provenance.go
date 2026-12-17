@@ -29,11 +29,10 @@ var ErrRewardProvenanceUnavailable = errors.New(
 	"reward calculation inputs unavailable",
 )
 
-// RewardProvenance is the reward calculation carried out during an epoch, as
-// a reader of the ledger's epoch state derives it, and what it ran on. Past
-// the first two rounds it is the calculation the boundary into the next epoch
-// applies; for those two it runs on the epoch state's empty go snapshot,
-// where the boundary pays from the genesis distribution.
+// RewardProvenance is the reward calculation carried out during an epoch, the
+// one the boundary into the next epoch applies, and what it ran on. For the
+// first two rounds of a network whose genesis does not seed the go snapshot,
+// it runs on that empty snapshot, whose rewards the boundary suppresses.
 type RewardProvenance struct {
 	Params   rewards.Parameters
 	Pots     rewards.Pots
@@ -94,12 +93,18 @@ func (e *Engine) RewardProvenance(
 	}
 	params.MaxLovelaceSupply = maxLovelaceSupply
 	ret.Params = params
-	// The first two rounds of a network that starts in Shelley or later run
-	// on the genesis distribution, which the ledger gives them directly: its
-	// epoch state's go snapshot is still empty then, and that snapshot is
-	// what a reader of the epoch state sees. So those rounds report no pools,
-	// with the blocks the epoch counted.
+	// The first two rounds run on the genesis distribution only where genesis
+	// seeds the go snapshot; elsewhere that snapshot is still empty and the
+	// boundary pays them nothing. They report the snapshot the boundary uses:
+	// the genesis one, or none with the blocks the epoch counted.
+	warmGenesis := false
 	if epochs.Bootstrap {
+		warmGenesis, err = e.SeedsGenesisStakeSnapshots(txn)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if epochs.Bootstrap && !warmGenesis {
 		if newEpoch > 1 {
 			_, total, known, err := e.host.RewardBlockCounts(
 				txn, epochs.Performance, nil,

@@ -145,3 +145,29 @@ func TestRewardProvenanceOfABootstrapRoundHasNoPools(t *testing.T) {
 	require.Zero(t, provenance.Snapshot.TotalActiveStake)
 	require.Equal(t, uint64(100_000_000), provenance.Pots.Reserves)
 }
+
+func TestRewardProvenanceOfABootstrapRoundOnASeededGenesis(t *testing.T) {
+	t.Parallel()
+	ls, db := newRewardCalculationTestLedger(t)
+	// Shelley from the first epoch and Conway at genesis: genesis seeds the
+	// go snapshot, and the boundary pays the round from it.
+	ls.config.CardanoNodeConfig.TestShelleyHardForkAtEpoch = new(uint64)
+	pparams, err := cbor.Encode(mithrilRewardConwayPParams())
+	require.NoError(t, err)
+	require.NoError(t, seedDB(t, db).SetEpoch(
+		0, 0, nil, nil, nil, nil, eras.ConwayEraDesc.Id, 1, 100, nil,
+	))
+	require.NoError(t, seedDB(t, db).SetPParams(
+		pparams, 0, 0, eras.ConwayEraDesc.Id, nil,
+	))
+	require.NoError(t, seedDB(t, db).SaveRewardAdaPots(&models.RewardAdaPots{
+		Epoch: 0, Reserves: 100_000_000,
+	}, nil))
+	require.NoError(t, seedDB(t, db).SaveRewardSnapshot(&models.RewardSnapshot{
+		Epoch: 0, SnapshotType: "mark", TotalActiveStake: 1_000,
+		ProtocolVersion: 10,
+	}, nil))
+	provenance, err := rewardProvenanceAt(t, ls, 0, 100_010_000)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1_000), provenance.Snapshot.TotalActiveStake)
+}
