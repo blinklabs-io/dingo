@@ -24,6 +24,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/event"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	ouroboros_mock "github.com/blinklabs-io/ouroboros-mock"
 	"github.com/stretchr/testify/require"
@@ -104,4 +105,64 @@ func TestHandleConnectionClosedEvent_IgnoresClosedPredecessor(t *testing.T) {
 	require.NotNil(t, peer.Connection,
 		"close of a replaced connection cleared the replacement")
 	require.Equal(t, PeerStateHot, peer.State)
+}
+
+// seedPredecessorRecord leaves the peer holding the client-capable record of
+// a connection that has left the connection manager under the fixture's
+// ConnectionId, as it does between a replacement registering and the
+// replacement's arrival being handled.
+func seedPredecessorRecord(f *withholdFixture) {
+	f.pg.mu.Lock()
+	defer f.pg.mu.Unlock()
+	f.pg.peers[0].Connection = &PeerConnection{Id: f.connId, IsClient: true}
+	f.pg.peers[0].State = PeerStateHot
+}
+
+// The node tears the departed connection out of the chain selector before the
+// replacement registers, and the arrival is the only later signal for it. An
+// arrival that finds the predecessor's record must therefore restate the
+// peer's eligibility and priority.
+func TestInboundReplacementRestatesSelectionState(t *testing.T) {
+	t.Parallel()
+	f := newWithholdFixture(t, PeerSourceTopologyLocalRoot)
+	_, prioCh := f.bus.Subscribe(PeerPriorityChangedEventType)
+	seedPredecessorRecord(f)
+
+	f.pg.handleInboundConnectionEvent(f.arrival)
+
+	elig := testutil.RequireReceive(
+		t, f.eventCh, 5*time.Second, "eligibility restated",
+	).Data.(PeerEligibilityChangedEvent)
+	require.Equal(t, f.connId, elig.ConnectionId)
+	require.True(t, elig.Eligible)
+	prio := testutil.RequireReceive(
+		t, prioCh, 5*time.Second, "priority restated",
+	).Data.(PeerPriorityChangedEvent)
+	require.Equal(t, f.connId, prio.ConnectionId)
+	require.Equal(t, chainSelectionPriority(PeerSourceTopologyLocalRoot), prio.Priority)
+}
+
+// A responder-only replacement cannot serve as a client. The predecessor's
+// client-capable record must not survive it, or the peer looks connected and
+// is never dialed.
+func TestInboundResponderOnlyReplacementDropsClientRecord(t *testing.T) {
+	t.Parallel()
+	conn := newInboundServerConn(t, false)
+	f := newWithholdFixtureForConnection(
+		t, PeerSourceTopologyLocalRoot, conn,
+	)
+	seedPredecessorRecord(f)
+
+	f.pg.handleInboundConnectionEvent(f.arrival)
+
+	f.pg.mu.Lock()
+	rec := f.pg.peers[0].Connection
+	f.pg.mu.Unlock()
+	require.NotNil(t, rec)
+	require.False(t, rec.IsClient,
+		"responder-only replacement kept the predecessor's client record")
+	elig := testutil.RequireReceive(
+		t, f.eventCh, 5*time.Second, "eligibility withdrawn",
+	).Data.(PeerEligibilityChangedEvent)
+	require.False(t, elig.Eligible)
 }
