@@ -13012,6 +13012,23 @@ FROM tip
 WHERE id = 1;
 ```
 
+### `GetGovState` before Conway
+
+```sql
+-- $1 is the epoch after the query point's.
+SELECT *
+FROM pparam_update
+WHERE epoch IN ($1, $1 - 1)
+ORDER BY id DESC;
+```
+
+Rows for the query point's epoch are its current proposals and rows for the
+next epoch its future ones, limited at a pinned point to rows added by its
+slot. `ClassicProposals` holds one row per genesis key from each set under
+the `selectClassicPParamUpdate` rules above. A row added before the epoch
+began, when that epoch is the first of a new era, is translated to the new
+era's update before it is decoded.
+
 ### `GetDatum` and `GetScript`
 
 ```sql

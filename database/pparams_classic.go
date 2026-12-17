@@ -100,49 +100,17 @@ func selectClassicPParamUpdate(
 		return nil, nil
 	}
 	submissionEpoch := enactEpoch - 1
-	proposals := make([]models.PParamUpdate, 0, len(rows))
-	for i := range rows {
-		if rows[i].Epoch == submissionEpoch {
-			proposals = append(proposals, rows[i])
-		}
-	}
-	if len(proposals) == 0 {
-		return nil, nil
-	}
-	// Newest first, so the first proposal seen for a genesis key is its vote.
-	slices.SortStableFunc(proposals, func(a, b models.PParamUpdate) int {
-		if c := cmp.Compare(b.AddedSlot, a.AddedSlot); c != 0 {
-			return c
-		}
-		return cmp.Compare(b.ID, a.ID)
-	})
-
-	keepCarriedOver, err := classicCarriedOverProposalsFollow(
-		proposals,
-		submissionEpochStart,
-		currentPParams,
-		decodeFunc,
+	accepted, err := ClassicProposals(
+		rows, submissionEpoch, submissionEpochStart, currentPParams, decodeFunc,
 	)
 	if err != nil {
 		return nil, err
 	}
 
-	voted := make(map[string]struct{})
 	votes := make(map[string]*classicPParamVote)
-	for i := range proposals {
-		if !keepCarriedOver && proposals[i].AddedSlot < submissionEpochStart {
-			continue
-		}
-		genesis := string(proposals[i].GenesisHash)
-		if _, ok := voted[genesis]; ok {
-			continue
-		}
-		update, decodeErr := decodeFunc(proposals[i].Cbor)
-		if classicProposalRefused(currentPParams, update, decodeErr) {
-			continue
-		}
-		voted[genesis] = struct{}{}
-		identity := "raw:" + string(proposals[i].Cbor)
+	for i := range accepted {
+		update, decodeErr := accepted[i].update, accepted[i].decodeErr
+		identity := "raw:" + string(accepted[i].Cbor)
 		if decodeErr == nil {
 			if encoded, encodeErr := classicPParamUpdateIdentity(
 				update,
@@ -181,6 +149,86 @@ func selectClassicPParamUpdate(
 		update: agreed.update,
 		votes:  agreed.votes,
 	}, nil
+}
+
+// ClassicProposal is one genesis key's protocol parameter update proposal as
+// the ledger's proposal set holds it.
+type ClassicProposal struct {
+	// GenesisHash is the proposing genesis key hash.
+	GenesisHash []byte
+	// Cbor is the update as the row stores it.
+	Cbor []byte
+
+	update    any
+	decodeErr error
+}
+
+// ClassicProposals returns the proposals the Shelley update system holds for
+// targetEpoch from the stored rows, newest first, one per genesis key. As the
+// reference's proposal map does, each key keeps its latest proposal. A
+// proposal the reference would have refused is not held, and proposals made
+// before epochStart, which the boundary into the epoch carried over, are held
+// only if every one of them has a protocol version that can follow
+// currentPParams. The rows' IDs give their order within a slot. Rows of other
+// target epochs are ignored. Pass epochStart 0 for an epoch whose boundary
+// has not been crossed.
+func ClassicProposals(
+	rows []models.PParamUpdate,
+	targetEpoch uint64,
+	epochStart uint64,
+	currentPParams lcommon.ProtocolParameters,
+	decodeFunc func([]byte) (any, error),
+) ([]ClassicProposal, error) {
+	proposals := make([]models.PParamUpdate, 0, len(rows))
+	for i := range rows {
+		if rows[i].Epoch == targetEpoch {
+			proposals = append(proposals, rows[i])
+		}
+	}
+	if len(proposals) == 0 {
+		return nil, nil
+	}
+	// Newest first, so the first proposal seen for a genesis key is its vote.
+	slices.SortStableFunc(proposals, func(a, b models.PParamUpdate) int {
+		if c := cmp.Compare(b.AddedSlot, a.AddedSlot); c != 0 {
+			return c
+		}
+		return cmp.Compare(b.ID, a.ID)
+	})
+
+	keepCarriedOver, err := classicCarriedOverProposalsFollow(
+		proposals,
+		epochStart,
+		currentPParams,
+		decodeFunc,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	held := make(map[string]struct{})
+	out := make([]ClassicProposal, 0, len(proposals))
+	for i := range proposals {
+		if !keepCarriedOver && proposals[i].AddedSlot < epochStart {
+			continue
+		}
+		genesis := string(proposals[i].GenesisHash)
+		if _, ok := held[genesis]; ok {
+			continue
+		}
+		update, decodeErr := decodeFunc(proposals[i].Cbor)
+		if classicProposalRefused(currentPParams, update, decodeErr) {
+			continue
+		}
+		held[genesis] = struct{}{}
+		out = append(out, ClassicProposal{
+			GenesisHash: proposals[i].GenesisHash,
+			Cbor:        proposals[i].Cbor,
+			update:      update,
+			decodeErr:   decodeErr,
+		})
+	}
+	return out, nil
 }
 
 // classicCarriedOverProposalsFollow reports whether the proposals made before
