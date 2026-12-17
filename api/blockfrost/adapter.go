@@ -186,6 +186,10 @@ type NodeAdapter struct {
 	// address index, which the address endpoint reports as
 	// ErrMempoolUnavailable.
 	mempoolAddresses mempoolAddressReader
+	// afterUTXOPage, when set, runs once a UTxO listing page has been read
+	// and before its rows are enriched; tests use it to commit a rollback in
+	// that window.
+	afterUTXOPage func()
 	// summaryLimits overrides the address summary read budget. The zero
 	// value selects the defaults.
 	summaryLimits addressSummaryLimits
@@ -4640,11 +4644,14 @@ func (a *NodeAdapter) addressUTXOs(ctx context.Context,
 			return nil, 0, err
 		}
 	}
-	// Block hashes and output CBOR resolve through reads of their own; holding
-	// this snapshot's connection across them lets concurrent requests exhaust
-	// the read pool waiting on each other.
-	txn.Release()
-	txBlockHashes, err := a.addressUtxoBlockHashes(ctx, paged)
+	if a.afterUTXOPage != nil {
+		a.afterUTXOPage()
+	}
+	// Block hashes are read in this snapshot so a rollback cannot leave a row
+	// without one. Output CBOR resolves through reads of its own; holding the
+	// snapshot's connection across them lets concurrent requests exhaust the
+	// read pool waiting on each other.
+	txBlockHashes, err := a.addressUtxoBlockHashes(ctx, paged, txn)
 	if err != nil {
 		return nil, 0, fmt.Errorf(
 			"get block hashes for address UTxOs %q: %w",
@@ -4652,6 +4659,7 @@ func (a *NodeAdapter) addressUTXOs(ctx context.Context,
 			err,
 		)
 	}
+	txn.Release()
 
 	// Inline datum and reference script are not persisted in metadata rows, so
 	// resolve each paged UTxO's CBOR (hot cache -> block LRU -> cold blob) and
@@ -6610,9 +6618,13 @@ func (a *NodeAdapter) TransactionRequiredSigners(
 	return ret, nil
 }
 
+// addressUtxoBlockHashes maps the producing transactions of utxos to their
+// block hashes, reading in txn so the hashes come from the snapshot the rows
+// were read in.
 func (a *NodeAdapter) addressUtxoBlockHashes(
 	ctx context.Context,
 	utxos []models.UtxoWithOrdering,
+	txn *database.Txn,
 ) (map[string]string, error) {
 	ret := make(map[string]string, len(utxos))
 	if len(utxos) == 0 {
@@ -6630,7 +6642,7 @@ func (a *NodeAdapter) addressUtxoBlockHashes(
 		hashes = append(hashes, utxo.TxId)
 	}
 
-	blockHashes, err := a.db().GetTransactionBlockHashes(ctx, hashes, nil)
+	blockHashes, err := a.db().GetTransactionBlockHashes(ctx, hashes, txn)
 	if err != nil {
 		return nil, fmt.Errorf(
 			"get transaction block hashes for address UTxO block mapping: %w",
