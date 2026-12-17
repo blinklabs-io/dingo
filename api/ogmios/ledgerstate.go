@@ -68,6 +68,9 @@ type LedgerState interface {
 		ctx context.Context,
 		credentials []StakeCredential,
 	) (RewardAccounts, error)
+	// RewardsProvenance is the reward calculation carried out during the
+	// state's epoch.
+	RewardsProvenance(ctx context.Context) (RewardsProvenance, error)
 	// Close releases the state and everything it holds back.
 	Close()
 }
@@ -163,6 +166,7 @@ func (l *ledgerState) register(
 		"queryLedgerState/projectedRewards":       l.projectedRewards,
 		"queryLedgerState/utxo":                   l.utxo,
 		"queryLedgerState/rewardAccountSummaries": l.rewardAccountSummaries,
+		"queryLedgerState/rewardsProvenance":      l.rewardsProvenance,
 	} {
 		methods[name] = method
 		protocols[name] = ledgerStateProtocol

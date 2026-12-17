@@ -617,6 +617,8 @@ func (ls *LedgerState) queryInTxnWithTransition(
 		return ls.queryChainPoint(at, txn)
 	case *ChainDepNoncesQuery:
 		return ls.queryChainDepNonces(ctx, at, txn)
+	case *RewardsProvenanceQuery:
+		return ls.queryRewardsProvenance(ctx, q, at, txn)
 	default:
 		return nil, fmt.Errorf("unsupported query type: %T", q)
 	}

@@ -35,16 +35,17 @@ type fakeLedgerState struct {
 	epoch  uint64
 	failed error
 
-	pparams  ProtocolParameters
-	pots     TreasuryAndReserves
-	nonces   Nonces
-	stake    []PoolStake
-	rewards  []ProjectedReward
-	requests []ProjectedRewardsRequest
-	utxos    []UTxO
-	utxoAsks []UTxORequest
-	accounts RewardAccounts
-	accAsks  [][]StakeCredential
+	pparams    ProtocolParameters
+	pots       TreasuryAndReserves
+	nonces     Nonces
+	stake      []PoolStake
+	rewards    []ProjectedReward
+	requests   []ProjectedRewardsRequest
+	utxos      []UTxO
+	utxoAsks   []UTxORequest
+	accounts   RewardAccounts
+	accAsks    [][]StakeCredential
+	provenance RewardsProvenance
 
 	mu     sync.Mutex
 	closed int
@@ -139,6 +140,12 @@ func (f *fakeLedgerState) RewardAccounts(
 	defer f.mu.Unlock()
 	f.accAsks = append(f.accAsks, credentials)
 	return f.accounts, f.failed
+}
+
+func (f *fakeLedgerState) RewardsProvenance(
+	context.Context,
+) (RewardsProvenance, error) {
+	return f.provenance, f.failed
 }
 
 func (f *fakeLedgerState) Close() {

@@ -109,6 +109,8 @@ func ogmiosQueryName(query any) string {
 		return "point"
 	case *ledger.ChainDepNoncesQuery:
 		return "nonces"
+	case *ledger.RewardsProvenanceQuery:
+		return "provenance"
 	case *olocalstatequery.BlockQuery:
 		switch inner := q.Query.(type) {
 		case *olocalstatequery.HardForkQuery:
