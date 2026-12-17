@@ -127,6 +127,60 @@ func TestPreparedLeiosSelectionMatchesFullValidation(t *testing.T) {
 	f.requireEndorserEffects(false)
 }
 
+func TestPreparedLeiosReceiptMatchesRankingAndEndorserPartition(t *testing.T) {
+	t.Parallel()
+	f := newLeiosCertApplyFixture(t)
+	block, _ := f.block(
+		1,
+		leiosCertApplyAnnouncingSlot,
+		f.originHash,
+		false,
+		true,
+	)
+	ranking := [][]byte{{0x81, 0x01}}
+	endorser := [][]byte{bytes.Clone(f.ebTxs[0])}
+	selected := [][]byte{
+		bytes.Clone(ranking[0]),
+		bytes.Clone(endorser[0]),
+	}
+	snapshot := f.ls.txValidationSnapshot()
+	receipt := &leiosSelectionReceipt{
+		ls:           f.ls,
+		generation:   snapshot.generation,
+		parent:       bytes.Clone(f.originHash),
+		slot:         leiosCertApplyAnnouncingSlot,
+		blockNumber:  1,
+		transactions: leiosSelectionDigest(selected),
+	}
+	ctx := forging.WithLeiosRankingBlockTransactions(
+		t.Context(),
+		ranking,
+	)
+	require.True(t, receipt.MatchesLeiosAnnouncement(
+		ctx,
+		block.Header(),
+		f.originHash,
+		endorser,
+	))
+	require.False(t, receipt.MatchesLeiosAnnouncement(
+		t.Context(),
+		block.Header(),
+		f.originHash,
+		endorser,
+	))
+	changedRanking := bytes.Clone(ranking[0])
+	changedRanking[len(changedRanking)-1] ^= 1
+	require.False(t, receipt.MatchesLeiosAnnouncement(
+		forging.WithLeiosRankingBlockTransactions(
+			t.Context(),
+			[][]byte{changedRanking},
+		),
+		block.Header(),
+		f.originHash,
+		endorser,
+	))
+}
+
 func TestPreparedLeiosReceiptRejectsChangedContext(t *testing.T) {
 	t.Parallel()
 	f := newLeiosCertApplyFixture(t)

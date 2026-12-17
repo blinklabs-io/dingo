@@ -1204,6 +1204,32 @@ func TestBuildBlockDijkstraDoesNotMixAnnouncedEndorserTransactions(
 	)
 	require.NoError(t, err)
 	require.Empty(t, block.Transactions())
+
+	block, _, err = builder.BuildBlockWithLeios(
+		context.Background(),
+		1001,
+		0,
+		LeiosBlockData{
+			Announcement: &LeiosEndorserBlockAnnouncement{
+				Hash: lcommon.NewBlake2b256(
+					make([]byte, lcommon.Blake2b256Size),
+				),
+				Size: 1234,
+			},
+			rankingTransactions: []MempoolTransaction{{
+				Hash: "ranking-tx",
+				Cbor: rankingTxCbor,
+				Type: dijkstra.TxTypeDijkstra,
+			}},
+		},
+	)
+	require.NoError(t, err)
+	require.Len(
+		t,
+		block.Transactions(),
+		1,
+		"the prepared ranking prefix must be carried with its announcement",
+	)
 }
 
 func TestBuildBlockDijkstraRejectsOversizeLeiosAnnouncement(t *testing.T) {

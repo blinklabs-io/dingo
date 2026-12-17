@@ -19,8 +19,10 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/utxoref"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/fxamacker/cbor/v2"
 )
 
 // LeiosValidationReceipt attests to a successful ordered selection under the
@@ -102,10 +104,18 @@ func selectPreparedLeiosTransactions(
 	provider PreparedLeiosSelectionProvider,
 	limits leiosSelectionLimits,
 	basis leiosSelectionBasis,
-) ([]MempoolTransaction, bool, LeiosValidationReceipt, error) {
+) ([]MempoolTransaction, []MempoolTransaction, bool, LeiosValidationReceipt, error) {
+	ranking := make([]MempoolTransaction, 0, len(txs))
 	selected := make([]MempoolTransaction, 0, len(txs))
+	rankingBodies := make([][]byte, 0, len(txs))
+	endorserBodies := make([][]byte, 0, len(txs))
 	truncated := false
 	capacity := leiosEBCapacity{caps: limits.caps}
+	rankingCapacity, err := newDijkstraRankingBlockCapacity(limits.ranking)
+	if err != nil {
+		return nil, nil, false, nil, err
+	}
+	selectingRanking := rankingCapacity != nil
 	if parallel, ok := provider.(ParallelLeiosSelectionProvider); ok {
 		return selectParallelPreparedLeiosTransactions(
 			ctx,
@@ -145,9 +155,29 @@ func selectPreparedLeiosTransactions(
 				if err != nil || !validLeiosTransactionSize(len(raw)) {
 					continue
 				}
+				if limits.ranking != nil &&
+					uint64(len(candidate.Cbor)) > limits.ranking.maxTxSize {
+					continue
+				}
 				tx, err := validate(raw, consumed, created)
 				if err != nil {
 					continue
+				}
+				if selectingRanking {
+					fits, measureErr := rankingCapacity.admit(raw, tx)
+					if measureErr != nil {
+						continue
+					}
+					if fits {
+						if err := admit(raw); err != nil {
+							return err
+						}
+						ranking = append(ranking, candidate)
+						rankingBodies = append(rankingBodies, raw)
+						updateLeiosSelectionOverlay(tx, consumed, created)
+						continue
+					}
+					selectingRanking = false
 				}
 				size, err := leiosEBTxMeasure(
 					tx,
@@ -166,12 +196,8 @@ func selectPreparedLeiosTransactions(
 					return err
 				}
 				selected = append(selected, candidate)
-				for _, input := range tx.Consumed() {
-					consumed[utxoref.ForInput(input)] = struct{}{}
-				}
-				for _, output := range tx.Produced() {
-					created[utxoref.ForUtxo(output)] = output
-				}
+				endorserBodies = append(endorserBodies, raw)
+				updateLeiosSelectionOverlay(tx, consumed, created)
 			}
 			if err := ctx.Err(); err != nil {
 				return err
@@ -182,7 +208,15 @@ func selectPreparedLeiosTransactions(
 			return nil
 		},
 	)
-	return selected, truncated, receipt, err
+	if err == nil {
+		if basis.preparedBodies != nil {
+			*basis.preparedBodies = endorserBodies
+		}
+		if basis.rankingBodies != nil {
+			*basis.rankingBodies = rankingBodies
+		}
+	}
+	return ranking, selected, truncated, receipt, err
 }
 
 func selectParallelPreparedLeiosTransactions(
@@ -191,11 +225,18 @@ func selectParallelPreparedLeiosTransactions(
 	provider ParallelLeiosSelectionProvider,
 	limits leiosSelectionLimits,
 	basis leiosSelectionBasis,
-) ([]MempoolTransaction, bool, LeiosValidationReceipt, error) {
+) ([]MempoolTransaction, []MempoolTransaction, bool, LeiosValidationReceipt, error) {
+	ranking := make([]MempoolTransaction, 0, len(txs))
 	selected := make([]MempoolTransaction, 0, len(txs))
-	bodies := make([][]byte, 0, len(txs))
+	rankingBodies := make([][]byte, 0, len(txs))
+	endorserBodies := make([][]byte, 0, len(txs))
 	truncated := false
 	capacity := leiosEBCapacity{caps: limits.caps}
+	rankingCapacity, err := newDijkstraRankingBlockCapacity(limits.ranking)
+	if err != nil {
+		return nil, nil, false, nil, err
+	}
+	selectingRanking := rankingCapacity != nil
 	receipt, err := provider.WithParallelLeiosSelection(
 		ctx,
 		basis.parentHash,
@@ -261,9 +302,37 @@ func selectParallelPreparedLeiosTransactions(
 				if candidate.err != nil {
 					continue
 				}
+				if limits.ranking != nil &&
+					uint64(
+						len(candidate.mempool.Cbor),
+					) > limits.ranking.maxTxSize {
+					continue
+				}
 				tx, err := validate(candidate.prepared, consumed, created)
 				if err != nil {
 					continue
+				}
+				if selectingRanking {
+					fits, measureErr := rankingCapacity.admit(
+						candidate.blockTx,
+						tx,
+					)
+					if measureErr != nil {
+						continue
+					}
+					if fits {
+						if err := admit(candidate.prepared); err != nil {
+							return err
+						}
+						ranking = append(ranking, candidate.mempool)
+						rankingBodies = append(
+							rankingBodies,
+							candidate.blockTx,
+						)
+						updateLeiosSelectionOverlay(tx, consumed, created)
+						continue
+					}
+					selectingRanking = false
 				}
 				size, err := leiosEBTxMeasure(
 					tx,
@@ -285,13 +354,8 @@ func selectParallelPreparedLeiosTransactions(
 					return err
 				}
 				selected = append(selected, candidate.mempool)
-				bodies = append(bodies, candidate.blockTx)
-				for _, input := range tx.Consumed() {
-					consumed[utxoref.ForInput(input)] = struct{}{}
-				}
-				for _, output := range tx.Produced() {
-					created[utxoref.ForUtxo(output)] = output
-				}
+				endorserBodies = append(endorserBodies, candidate.blockTx)
+				updateLeiosSelectionOverlay(tx, consumed, created)
 			}
 			if err := ctx.Err(); err != nil {
 				return err
@@ -302,10 +366,89 @@ func selectParallelPreparedLeiosTransactions(
 			return nil
 		},
 	)
-	if err == nil && basis.preparedBodies != nil {
-		*basis.preparedBodies = bodies
+	if err == nil {
+		if basis.preparedBodies != nil {
+			*basis.preparedBodies = endorserBodies
+		}
+		if basis.rankingBodies != nil {
+			*basis.rankingBodies = rankingBodies
+		}
 	}
-	return selected, truncated, receipt, err
+	return ranking, selected, truncated, receipt, err
+}
+
+type dijkstraRankingBlockCapacity struct {
+	limits       pparamsLimits
+	transactions []cbor.RawMessage
+	exUnits      lcommon.ExUnits
+}
+
+func newDijkstraRankingBlockCapacity(
+	limits *pparamsLimits,
+) (*dijkstraRankingBlockCapacity, error) {
+	if limits == nil {
+		return nil, nil
+	}
+	if limits.era != eraDijkstra {
+		return nil, errors.New(
+			"leios transaction partition requires Dijkstra protocol parameters",
+		)
+	}
+	return &dijkstraRankingBlockCapacity{limits: *limits}, nil
+}
+
+// admit mirrors the Dijkstra builder's block-body and execution-unit limits.
+// A false result ends the ranking prefix; the same candidate is then offered
+// to the endorser-block capacity as the first transaction of the remainder.
+func (c *dijkstraRankingBlockCapacity) admit(
+	raw []byte,
+	tx lcommon.Transaction,
+) (bool, error) {
+	exUnits, err := eras.DeclaredExUnits(tx)
+	if err != nil {
+		return false, err
+	}
+	candidateExUnits, err := eras.SafeAddExUnits(c.exUnits, exUnits)
+	if err != nil {
+		return false, fmt.Errorf(
+			"measure ranking-block execution units: %w",
+			err,
+		)
+	}
+	if candidateExUnits.Memory > c.limits.maxExUnits.Memory ||
+		candidateExUnits.Steps > c.limits.maxExUnits.Steps {
+		return false, nil
+	}
+	candidateTransactions := make(
+		[]cbor.RawMessage,
+		0,
+		len(c.transactions)+1,
+	)
+	candidateTransactions = append(candidateTransactions, c.transactions...)
+	candidateTransactions = append(candidateTransactions, cbor.RawMessage(raw))
+	body, err := encodeDijkstraBlockBodyCbor(candidateTransactions, nil)
+	if err != nil {
+		return false, err
+	}
+	if uint64(len(body)) > c.limits.maxBlockSize {
+		return false, nil
+	}
+	c.transactions = candidateTransactions
+	c.exUnits = candidateExUnits
+	return true, nil
+}
+
+func updateLeiosSelectionOverlay(
+	tx lcommon.Transaction,
+	consumed map[utxoref.Key]struct{},
+	created map[utxoref.Key]lcommon.Utxo,
+) {
+	for _, input := range tx.Consumed() {
+		consumed[utxoref.ForInput(input)] = struct{}{}
+	}
+	for _, output := range tx.Produced() {
+		created[utxoref.ForUtxo(output)] = output
+	}
 }
 
 type leiosCertifiedClosureKey struct{}
@@ -327,4 +470,23 @@ func WithLeiosCertifiedClosure(
 func LeiosCertifiedClosureFromContext(ctx context.Context) [][]byte {
 	closure, _ := ctx.Value(leiosCertifiedClosureKey{}).([][]byte)
 	return closure
+}
+
+type leiosRankingBlockTransactionsKey struct{}
+
+// WithLeiosRankingBlockTransactions carries the local announcing ranking
+// block's transaction prefix. Peer validation already starts from the state
+// after that block and never supplies this context value.
+func WithLeiosRankingBlockTransactions(
+	ctx context.Context,
+	txs [][]byte,
+) context.Context {
+	return context.WithValue(ctx, leiosRankingBlockTransactionsKey{}, txs)
+}
+
+// LeiosRankingBlockTransactionsFromContext returns a local ranking-block
+// prefix that must be applied before validating its announced endorser block.
+func LeiosRankingBlockTransactionsFromContext(ctx context.Context) [][]byte {
+	txs, _ := ctx.Value(leiosRankingBlockTransactionsKey{}).([][]byte)
+	return txs
 }

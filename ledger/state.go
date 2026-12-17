@@ -16968,10 +16968,11 @@ var errRollbackLedgerValidationSession = errors.New(
 // ValidateLeiosEndorserBlockTransactions validates an announced endorser
 // block against the exact ledger snapshot named by basis, which must be the
 // applied ledger tip. Peers and voters pass LeiosEndorserBlockBasisHash; a
-// forger checking its own announcement before the ranking block is adopted
-// passes LeiosValidationParentHash, which is equivalent only because a
-// locally built announcing block carries no transactions of its own and the
-// certified closure its local forger carries with
+// forger checking its own transaction-free announcement before the ranking
+// block is adopted passes LeiosValidationParentHash. A local announcement
+// with ranking-block transactions is accepted through its ledger-owned
+// prepared-selection receipt before this function is reached. The certified
+// closure a local forger carries with
 // forging.WithLeiosCertifiedClosure is applied first, as the announcing block
 // applies it. The closure is honoured only for that parent basis, and only for
 // a header that certifies. It uses one repeatable-read transaction and applies

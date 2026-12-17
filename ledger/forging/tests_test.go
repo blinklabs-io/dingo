@@ -32,12 +32,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/internal/safedecode"
 	"github.com/blinklabs-io/dingo/utxoref"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/blinklabs-io/gouroboros/ledger/babbage"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -5619,6 +5621,190 @@ func leiosCandidateTxs(t *testing.T, count int) []MempoolTransaction {
 		})
 	}
 	return txs
+}
+
+type partitionTestPreparedTransaction struct {
+	tx  lcommon.Transaction
+	raw []byte
+}
+
+func (t partitionTestPreparedTransaction) Transaction() lcommon.Transaction {
+	return t.tx
+}
+
+func (t partitionTestPreparedTransaction) BlockTransactionCbor() []byte {
+	return t.raw
+}
+
+type partitionTestReceipt struct{}
+
+func (partitionTestReceipt) MatchesLeiosAnnouncement(
+	context.Context,
+	lcommon.BlockHeader,
+	[]byte,
+	[][]byte,
+) bool {
+	return true
+}
+
+type partitionTestValidator struct {
+	*sessionMockTxValidator
+}
+
+func (v *partitionTestValidator) WithPreparedLeiosSelection(
+	_ context.Context,
+	_ []byte,
+	_ uint64,
+	_ func(
+		validate func([]byte, map[utxoref.Key]struct{}, map[utxoref.Key]lcommon.Utxo) (lcommon.Transaction, error),
+		measure TxRefScriptSizeFunc,
+		admit func([]byte) error,
+		stillCurrent func() bool,
+	) error,
+) (LeiosValidationReceipt, error) {
+	return nil, errors.New("parallel prepared selection was not used")
+}
+
+func (v *partitionTestValidator) WithParallelLeiosSelection(
+	ctx context.Context,
+	_ []byte,
+	_ uint64,
+	fn func(
+		prepare func([]byte) (PreparedLeiosTransaction, error),
+		validate func(PreparedLeiosTransaction, map[utxoref.Key]struct{}, map[utxoref.Key]lcommon.Utxo) (lcommon.Transaction, error),
+		measure TxRefScriptSizeFunc,
+		admit func(PreparedLeiosTransaction) error,
+		stillCurrent func() bool,
+	) error,
+) (LeiosValidationReceipt, error) {
+	var last PreparedLeiosTransaction
+	prepare := func(raw []byte) (PreparedLeiosTransaction, error) {
+		tx, err := safedecode.DijkstraBlockTransaction(raw)
+		if err != nil {
+			return nil, err
+		}
+		return &partitionTestPreparedTransaction{
+			tx: tx, raw: bytes.Clone(raw),
+		}, nil
+	}
+	validate := func(
+		prepared PreparedLeiosTransaction,
+		_ map[utxoref.Key]struct{},
+		_ map[utxoref.Key]lcommon.Utxo,
+	) (lcommon.Transaction, error) {
+		last = prepared
+		return prepared.Transaction(), nil
+	}
+	measure := func(
+		lcommon.Transaction,
+		map[utxoref.Key]struct{},
+		map[utxoref.Key]lcommon.Utxo,
+	) (uint64, error) {
+		return 0, nil
+	}
+	admit := func(prepared PreparedLeiosTransaction) error {
+		if prepared == nil || prepared != last {
+			return errors.New("admission does not match validation")
+		}
+		last = nil
+		return nil
+	}
+	if err := fn(prepare, validate, measure, admit, func() bool {
+		return ctx.Err() == nil
+	}); err != nil {
+		return nil, err
+	}
+	return partitionTestReceipt{}, nil
+}
+
+// TestLeiosProductionPartitionsRankingTransactionsBeforeEndorserTransactions
+// follows the production forging path and pins the w50 reference behavior:
+// one ordered, revalidated mempool snapshot fills the ranking block first and
+// the announced endorser block receives the following prefix.
+func TestLeiosProductionPartitionsRankingTransactionsBeforeEndorserTransactions(
+	t *testing.T,
+) {
+	txs := leiosCandidateTxs(t, 3)
+	firstBlockTx, err := leiosBlockTransactionCbor(txs[0].Cbor)
+	require.NoError(t, err)
+	oneTransactionBody, err := encodeDijkstraBlockBodyCbor(
+		[]cbor.RawMessage{firstBlockTx},
+		nil,
+	)
+	require.NoError(t, err)
+
+	pparams := &dijkstra.DijkstraProtocolParameters{
+		ConwayProtocolParameters: conway.ConwayProtocolParameters{
+			MaxTxSize:        16384,
+			MaxBlockBodySize: uint(len(oneTransactionBody)),
+			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+				Major: 12,
+			},
+			MaxBlockExUnits: lcommon.ExUnits{
+				Memory: math.MaxInt64,
+				Steps:  math.MaxInt64,
+			},
+		},
+		MaxEndorserBlockTxsSize:        1 << 20,
+		MaxEndorserBlockReferencesSize: 1 << 20,
+		MaxEndorserBlockExUnits: lcommon.ExUnits{
+			Memory: math.MaxInt64,
+			Steps:  math.MaxInt64,
+		},
+		MaxRefScriptSizePerEndorserBlock: 1 << 20,
+	}
+	block := newForgerTestBlock(10, 2)
+	differentBlockTx, err := leiosBlockTransactionCbor(txs[2].Cbor)
+	require.NoError(t, err)
+	differentTx, err := safedecode.DijkstraBlockTransaction(differentBlockTx)
+	require.NoError(t, err)
+	block.transactions = []lcommon.Transaction{differentTx}
+	builder := &forgerTestBuilder{block: block, cbor: block.cbor}
+	caster := &forgerTestLeiosCaster{}
+	receiptReused := false
+	forger, err := NewBlockForger(ForgerConfig{
+		Mode:             ModeProduction,
+		Credentials:      setupTestCredentials(t),
+		LeaderChecker:    forgerTestLeader{},
+		BlockBuilder:     builder,
+		BlockBroadcaster: &forgerTestBroadcaster{},
+		SlotClock: forgerTestSlotClock{
+			currentSlot:       10,
+			chainTipSlot:      9,
+			chainTipHash:      bytes.Repeat([]byte{0x42}, 32),
+			slotsPerKESPeriod: 100,
+			slotEnd:           time.Now().Add(time.Second),
+		},
+		EraParams:           &mockPParamsProvider{pparams: pparams},
+		LeiosProduceChecker: &forgerTestLeiosChecker{allowed: true},
+		LeiosEBBroadcaster:  caster,
+		LeiosTxValidator:    &partitionTestValidator{&sessionMockTxValidator{}},
+		LeiosAnnouncementValidator: func(
+			ctx context.Context,
+			_ lcommon.BlockHeader,
+		) error {
+			receiptReused = LeiosValidationReceiptFromContext(ctx) != nil
+			return nil
+		},
+		LeiosMempool: forgerTestMempoolProvider{txs: txs},
+		PromRegistry: prometheus.NewRegistry(),
+	})
+	require.NoError(t, err)
+
+	require.NoError(t, forger.checkAndForgeProduction(context.Background()))
+	require.Len(t, builder.leiosData.rankingTransactions, 1)
+	assert.Equal(t, txs[0].Hash, builder.leiosData.rankingTransactions[0].Hash)
+	require.Len(t, caster.txBodies, 2)
+	for i, body := range caster.txBodies {
+		expected, err := leiosBlockTransactionCbor(txs[i+1].Cbor)
+		require.NoError(t, err)
+		assert.Equal(t, expected, body)
+	}
+	assert.False(
+		t,
+		receiptReused,
+		"a receipt for the prepared prefix must not attest to different block transactions",
+	)
 }
 
 // TestLeiosEBSelectionStopsAtTheDeadline is the endorser-block half of the

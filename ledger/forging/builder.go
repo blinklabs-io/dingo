@@ -778,11 +778,17 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 		// A prototype CertRB carries the Leios certificate and no Dijkstra
 		// transactions; node-to-client later inlines the certified EB txs.
 	case leios.Announcement != nil:
-		// An announcing slot carries either the endorser block or ranking-block
-		// transactions, never both. The two are selected from the mempool
-		// separately, so carrying both could put one transaction in each set,
-		// and the endorser block would then fail closure validation against the
-		// announcing block's state, which already spent its inputs.
+		// The production forger partitions one ordered, revalidated mempool
+		// snapshot: this exact prefix belongs to the ranking block and the
+		// announced endorser block contains the following prefix. A nil slice
+		// means no such partition was supplied, so custom callers retain the
+		// safe transaction-free behavior instead of independently selecting
+		// transactions that may also be in the endorser block.
+		if leios.rankingTransactions != nil {
+			mempoolTxs = cloneMempoolTransactions(
+				leios.rankingTransactions,
+			)
+		}
 	default:
 		mempoolTxs = b.mempool.Transactions()
 	}
