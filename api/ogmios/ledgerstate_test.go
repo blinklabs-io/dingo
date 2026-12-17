@@ -41,6 +41,8 @@ type fakeLedgerState struct {
 	stake    []PoolStake
 	rewards  []ProjectedReward
 	requests []ProjectedRewardsRequest
+	utxos    []UTxO
+	utxoAsks []UTxORequest
 
 	mu     sync.Mutex
 	closed int
@@ -115,6 +117,16 @@ func (f *fakeLedgerState) ProjectedRewards(
 	defer f.mu.Unlock()
 	f.requests = append(f.requests, request)
 	return f.rewards, f.failed
+}
+
+func (f *fakeLedgerState) UTxO(
+	_ context.Context,
+	request UTxORequest,
+) ([]UTxO, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.utxoAsks = append(f.utxoAsks, request)
+	return f.utxos, f.failed
 }
 
 func (f *fakeLedgerState) Close() {

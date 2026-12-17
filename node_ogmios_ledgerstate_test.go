@@ -128,6 +128,10 @@ func ogmiosQueryName(query any) string {
 				return "pooldistr"
 			case *olocalstatequery.ShelleyNonMyopicMemberRewardsQuery:
 				return "nonmyopic"
+			case *olocalstatequery.ShelleyUtxoWholeQuery,
+				*olocalstatequery.ShelleyUtxoByTxinQuery,
+				*olocalstatequery.ShelleyUtxoByAddressQuery:
+				return "utxo"
 			}
 			return "epoch"
 		}

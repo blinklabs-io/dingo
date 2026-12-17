@@ -61,6 +61,8 @@ type LedgerState interface {
 		ctx context.Context,
 		request ProjectedRewardsRequest,
 	) ([]ProjectedReward, error)
+	// UTxO is the unspent outputs the request selects, in any order.
+	UTxO(ctx context.Context, request UTxORequest) ([]UTxO, error)
 	// Close releases the state and everything it holds back.
 	Close()
 }
@@ -154,6 +156,7 @@ func (l *ledgerState) register(
 		"queryLedgerState/nonces":                l.nonces,
 		"queryLedgerState/liveStakeDistribution": l.liveStakeDistribution,
 		"queryLedgerState/projectedRewards":      l.projectedRewards,
+		"queryLedgerState/utxo":                  l.utxo,
 	} {
 		methods[name] = method
 		protocols[name] = ledgerStateProtocol
