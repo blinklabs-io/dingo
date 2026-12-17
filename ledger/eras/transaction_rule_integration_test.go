@@ -227,10 +227,8 @@ func TestValidateTxDijkstraSkipsGovRulesForInvalidTransactions(t *testing.T) {
 	state := newMockLedgerState()
 	state.skipPhase2Validation = true
 	protocolParams := &gdijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-				Major: gdijkstra.MinProtocolVersionDijkstra,
-			},
+		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+			Major: gdijkstra.MinProtocolVersionDijkstra,
 		},
 	}
 
@@ -588,7 +586,7 @@ func TestValidateTxDijkstraCollateralUsesNetBalanceAndExactThreshold(t *testing.
 				TxIsValid: false,
 			}
 			params := &gdijkstra.DijkstraProtocolParameters{
-				ConwayProtocolParameters: conway.ConwayProtocolParameters{CollateralPercentage: 150},
+				CollateralPercentage: 150,
 			}
 			err := validateDijkstraWithRule(
 				t,

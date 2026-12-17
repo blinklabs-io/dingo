@@ -217,10 +217,8 @@ func TestStakeHistoryViewHoldsApplyAcrossSampleAndRead(t *testing.T) {
 	}}}
 	ls := overlayLedger(batch)
 	probe := &stakeHistoryApplyProbe{
-		stagedStakeHistoryReader: stagedStakeHistoryReader{
-			committed: map[string][]StakeEvent{},
-		},
-		ls: ls, batch: batch, done: make(chan struct{}),
+		committed: map[string][]StakeEvent{},
+		ls:        ls, batch: batch, done: make(chan struct{}),
 	}
 	events, err := ls.stakeHistoryView(probe, nil, ref)
 	require.NoError(t, err)

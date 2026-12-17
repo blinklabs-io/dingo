@@ -126,21 +126,19 @@ func BuildDijkstraBlockBytesWithTx(t testing.TB, txBytes []byte) []byte {
 		Proof:  make([]byte, 80),
 	}
 	header := &dijkstra.DijkstraBlockHeader{
-		BabbageBlockHeader: babbage.BabbageBlockHeader{
-			Body: babbage.BabbageBlockHeaderBody{
-				BlockNumber:   7,
-				Slot:          100,
-				BlockBodyHash: lcommon.Blake2b256Hash(blockBody),
-				VrfKey:        make([]byte, 32),
-				VrfResult:     vrf,
-				OpCert: babbage.BabbageOpCert{
-					HotVkey:   make([]byte, 32),
-					Signature: make([]byte, 64),
-				},
-				ProtoVersion: babbage.BabbageProtoVersion{Major: 12},
+		Body: babbage.BabbageBlockHeaderBody{
+			BlockNumber:   7,
+			Slot:          100,
+			BlockBodyHash: lcommon.Blake2b256Hash(blockBody),
+			VrfKey:        make([]byte, 32),
+			VrfResult:     vrf,
+			OpCert: babbage.BabbageOpCert{
+				HotVkey:   make([]byte, 32),
+				Signature: make([]byte, 64),
 			},
-			Signature: make([]byte, 448),
+			ProtoVersion: babbage.BabbageProtoVersion{Major: 12},
 		},
+		Signature: make([]byte, 448),
 		// leios_certified = false, leios_announcement = null: the
 		// twelve-field Leios header a Musashi peer sends. Without it the
 		// header encodes the ten-field Praos body.

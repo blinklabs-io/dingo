@@ -75,7 +75,7 @@ func TestLocalVoteSafetyFailedBatchRefusesWholePlan(t *testing.T) {
 	t.Parallel()
 	inner, err := NewFileLocalVoteSafety(t.TempDir(), []byte("genesis"))
 	require.NoError(t, err)
-	store := &contendedBatchStore{singleReservationStore: singleReservationStore{inner: inner}}
+	store := &contendedBatchStore{inner: inner}
 	f := newHeaderArmingFixture(
 		t,
 		&fakeSlotProvider{slot: 600},

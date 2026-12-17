@@ -168,25 +168,23 @@ func testDijkstraBlockRaw(
 	}
 	block := gdijkstra.DijkstraBlock{
 		BlockHeader: &gdijkstra.DijkstraBlockHeader{
-			BabbageBlockHeader: babbage.BabbageBlockHeader{
-				Body: babbage.BabbageBlockHeaderBody{
-					Slot:          uint64(idx),
-					BlockBodyHash: blockBody.Hash(),
-					VrfKey:        make([]byte, 32),
-					VrfResult: lcommon.VrfResult{
-						Output: make([]byte, 64),
-						Proof:  make([]byte, 80),
-					},
-					OpCert: babbage.BabbageOpCert{
-						HotVkey:   make([]byte, 32),
-						Signature: make([]byte, 64),
-					},
-					ProtoVersion: babbage.BabbageProtoVersion{
-						Major: gdijkstra.MinProtocolVersionDijkstra,
-					},
+			Body: babbage.BabbageBlockHeaderBody{
+				Slot:          uint64(idx),
+				BlockBodyHash: blockBody.Hash(),
+				VrfKey:        make([]byte, 32),
+				VrfResult: lcommon.VrfResult{
+					Output: make([]byte, 64),
+					Proof:  make([]byte, 80),
 				},
-				Signature: make([]byte, 448),
+				OpCert: babbage.BabbageOpCert{
+					HotVkey:   make([]byte, 32),
+					Signature: make([]byte, 64),
+				},
+				ProtoVersion: babbage.BabbageProtoVersion{
+					Major: gdijkstra.MinProtocolVersionDijkstra,
+				},
 			},
+			Signature: make([]byte, 448),
 		},
 		BlockBody: blockBody,
 	}

@@ -55,15 +55,11 @@ func newSpendingDatumTx(
 		witnesses.plutusV3Scripts = []lcommon.PlutusV3Script{s}
 	}
 	return &mockProducedValidityTx{
-		mockConwayFeeTx: mockConwayFeeTx{
-			mockFeeTx: mockFeeTx{
-				txType:    txTypeAlonzo,
-				fee:       big.NewInt(0),
-				witnesses: witnesses,
-			},
-			inputs: []lcommon.TransactionInput{input},
-		},
-		valid: valid,
+		txType:    txTypeAlonzo,
+		fee:       big.NewInt(0),
+		witnesses: witnesses,
+		inputs:    []lcommon.TransactionInput{input},
+		valid:     valid,
 	}, input
 }
 

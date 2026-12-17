@@ -919,8 +919,8 @@ func TestConfigFieldClassesAgreeWithClassifier(t *testing.T) {
 		logProviderConfigFields,
 	) {
 		leaf := path
-		if i := strings.LastIndex(path, "."); i >= 0 {
-			leaf = path[i+1:]
+		if _, after, ok := strings.CutLast(path, "."); ok {
+			leaf = after
 		}
 		if !isCredentialKeyName(leaf) {
 			continue
@@ -949,8 +949,8 @@ func TestConfigFieldClassesAgreeWithClassifier(t *testing.T) {
 	}
 	for _, path := range logSecretConfigFields {
 		leaf := path
-		if i := strings.LastIndex(path, "."); i >= 0 {
-			leaf = path[i+1:]
+		if _, after, ok := strings.CutLast(path, "."); ok {
+			leaf = after
 		}
 		if !isCredentialKeyName(leaf) {
 			t.Errorf(

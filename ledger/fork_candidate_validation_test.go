@@ -56,12 +56,10 @@ func TestForkCandidateTransactionDeltasReadCandidateConsensus(t *testing.T) {
 		const slot = 15_000
 		block := &dijkstra.DijkstraBlock{
 			BlockHeader: &dijkstra.DijkstraBlockHeader{
-				BabbageBlockHeader: babbage.BabbageBlockHeader{
-					Body: babbage.BabbageBlockHeaderBody{
-						BlockNumber:  1,
-						Slot:         slot,
-						ProtoVersion: babbage.BabbageProtoVersion{Major: 12},
-					},
+				Body: babbage.BabbageBlockHeaderBody{
+					BlockNumber:  1,
+					Slot:         slot,
+					ProtoVersion: babbage.BabbageProtoVersion{Major: 12},
 				},
 			},
 			BlockBody: dijkstra.DijkstraBlockBody{

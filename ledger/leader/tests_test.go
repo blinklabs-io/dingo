@@ -295,11 +295,9 @@ func TestE34ScheduleVersionInvalidation(t *testing.T) {
 				backing.values[key] = string(data)
 			}
 			provider := &e34EpochProvider{
-				sigmaAuditEpochProvider: sigmaAuditEpochProvider{
-					exactCoeff: f,
-					floatCoeff: math.NaN(),
-				},
-				nonce: nonce,
+				exactCoeff: f,
+				floatCoeff: math.NaN(),
+				nonce:      nonce,
 				slotRange: EpochSlotRange{
 					reference.FirstSlot,
 					reference.SlotCount,

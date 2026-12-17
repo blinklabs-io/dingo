@@ -41,10 +41,8 @@ func TestValidateTxDijkstraRequiresSpendingDatums(t *testing.T) {
 	t.Cleanup(func() { dijkstraPhase1UtxoValidationRules = original })
 
 	pp := &gdijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-				Major: gdijkstra.MinProtocolVersionDijkstra,
-			},
+		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+			Major: gdijkstra.MinProtocolVersionDijkstra,
 		},
 	}
 	plutusScript := lcommon.PlutusV1Script{0x01}
@@ -120,10 +118,8 @@ func TestValidateTxDijkstraRequiresSubtransactionSpendingDatums(t *testing.T) {
 	t.Cleanup(func() { dijkstraPhase1UtxoValidationRules = original })
 
 	pp := &gdijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-				Major: gdijkstra.MinProtocolVersionDijkstra,
-			},
+		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+			Major: gdijkstra.MinProtocolVersionDijkstra,
 		},
 	}
 	plutusScript := lcommon.PlutusV1Script{0x01}

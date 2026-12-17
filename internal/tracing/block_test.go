@@ -392,7 +392,7 @@ func TestStartHeaderComputesNothingWhenDisabled(t *testing.T) {
 	resetForTest()
 	var hashCalls, issuerCalls int
 	h := countingHeader{
-		fakeHeader:  fakeHeader{era: lcommon.Era{Id: 6}},
+		era:         lcommon.Era{Id: 6},
 		hashCalls:   &hashCalls,
 		issuerCalls: &issuerCalls,
 	}
@@ -406,7 +406,7 @@ func TestStartHeaderSkipsIssuerWhenRatioDecides(t *testing.T) {
 	recordSpans(t)
 	var hashCalls, issuerCalls int
 	h := countingHeader{
-		fakeHeader:  fakeHeader{era: lcommon.Era{Id: 6}},
+		era:         lcommon.Era{Id: 6},
 		hash:        lcommon.Blake2b256(randomHash(t)),
 		hashCalls:   &hashCalls,
 		issuerCalls: &issuerCalls,

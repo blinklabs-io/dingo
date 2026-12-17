@@ -38,15 +38,13 @@ func TestValidateTxDijkstraV3ExposesExplicitStakeAmounts(t *testing.T) {
 	t.Cleanup(func() { dijkstraPhase1UtxoValidationRules = original })
 
 	pp := &gdijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-				Major: gdijkstra.MinProtocolVersionDijkstra,
-			},
-			CostModels: map[uint][]int64{
-				2: defaultMachineCostModel(t, lang.LanguageVersionV3),
-			},
-			MaxTxExUnits: lcommon.ExUnits{Memory: 10_000_000, Steps: 100_000_000},
+		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+			Major: gdijkstra.MinProtocolVersionDijkstra,
 		},
+		CostModels: map[uint][]int64{
+			2: defaultMachineCostModel(t, lang.LanguageVersionV3),
+		},
+		MaxTxExUnits: lcommon.ExUnits{Memory: 10_000_000, Steps: 100_000_000},
 	}
 	explicit := data.NewConstr(
 		0,

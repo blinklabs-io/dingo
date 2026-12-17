@@ -140,11 +140,9 @@ func newPhase2DepositTx(
 	state := newMockLedgerState()
 	state.networkId = uint(lcommon.AddressNetworkTestnet)
 	state.addUtxo(scriptInput, referenceOverlapScriptOutput{
-		testAddressScriptOutput: testAddressScriptOutput{
-			testOutput: newTestOutput(phase2DepositScriptInput),
-			addr:       newTestScriptAddress(t, plutusScript),
-		},
-		datumHash: &datumHash,
+		testOutput: newTestOutput(phase2DepositScriptInput),
+		addr:       newTestScriptAddress(t, plutusScript),
+		datumHash:  &datumHash,
 	})
 	state.addUtxo(collateralInput, testAddressOutput{
 		testOutput: newTestOutput(phase2DepositCollateral),

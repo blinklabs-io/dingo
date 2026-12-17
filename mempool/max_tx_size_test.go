@@ -465,8 +465,8 @@ type currentEraLimitValidator struct {
 
 func newCurrentEraLimitValidator(maxSize uint) *currentEraLimitValidator {
 	return &currentEraLimitValidator{
-		sizeLimitValidator: sizeLimitValidator{eraLimits: map[uint]uint{}},
-		maxSize:            maxSize,
+		eraLimits: map[uint]uint{},
+		maxSize:   maxSize,
 	}
 }
 

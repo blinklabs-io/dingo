@@ -40,9 +40,7 @@ import (
 // balanceRequest builds an /account/balance request.
 func balanceRequest(addr string) AccountBalanceRequest {
 	req := AccountBalanceRequest{
-		networkIdentifierField: networkIdentifierField{
-			NetworkIdentifier: testNetworkID(),
-		},
+		NetworkIdentifier: testNetworkID(),
 	}
 	if addr != "" {
 		req.AccountIdentifier = &AccountIdentifier{Address: addr}
@@ -53,9 +51,7 @@ func balanceRequest(addr string) AccountBalanceRequest {
 // coinsRequest builds an /account/coins request.
 func coinsRequest(addr string) AccountCoinsRequest {
 	req := AccountCoinsRequest{
-		networkIdentifierField: networkIdentifierField{
-			NetworkIdentifier: testNetworkID(),
-		},
+		NetworkIdentifier: testNetworkID(),
 	}
 	if addr != "" {
 		req.AccountIdentifier = &AccountIdentifier{Address: addr}
@@ -698,9 +694,7 @@ func TestAccountBalanceHonorsAdvertisedCapability(t *testing.T) {
 	h := newTestHandler(t, deps)
 
 	optsRec := postJSON(t, h, "/network/options", NetworkRequest{
-		networkIdentifierField: networkIdentifierField{
-			NetworkIdentifier: testNetworkID(),
-		},
+		NetworkIdentifier: testNetworkID(),
 	})
 	opts := decodeResponse[NetworkOptionsResponse](t, optsRec)
 

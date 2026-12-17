@@ -130,7 +130,7 @@ func (s *reusingPageSource) scan(
 			n := p*s.pageSize + i
 			binary.BigEndian.PutUint64(s.ids[i][24:], uint64(n)+1) // #nosec G115
 			s.page = append(s.page, models.UtxoWithOrdering{
-				Utxo: models.Utxo{TxId: s.ids[i], Amount: 1},
+				TxId: s.ids[i], Amount: 1,
 			})
 		}
 		if err := visit(s.page); err != nil {

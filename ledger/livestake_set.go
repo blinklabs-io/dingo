@@ -63,9 +63,7 @@ func (ls *LedgerState) liveStakeSource(
 		return liveStakeSource{}, false
 	}
 	return liveStakeSource{
-		accountSource: accountSource{
-			ls: ls, ar: ar, txn: txn, rr: ls.rewardOutputReader(txn),
-		},
+		ls: ls, ar: ar, txn: txn, rr: ls.rewardOutputReader(txn),
 		ur: ur,
 	}, true
 }

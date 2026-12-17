@@ -302,9 +302,8 @@ func TestConwayFeaturesRuleDefersPV11PlutusV3ReferenceInputCheck(
 ) {
 	t.Parallel()
 	input := newTestInput(0x83, 0)
-	tx := &mockConwayFeaturesTx{mockConwayFeeTx: mockConwayFeeTx{
-		mockFeeTx: mockFeeTx{fee: big.NewInt(0)},
-	}}
+	tx := &mockConwayFeaturesTx{
+		fee: big.NewInt(0)}
 	tx.inputs = []lcommon.TransactionInput{input}
 	tx.referenceInputs = []lcommon.TransactionInput{input}
 	pp := &conway.ConwayProtocolParameters{
@@ -539,8 +538,8 @@ func newConwayOverlapTx(
 			},
 		}}
 		return &mockConwayFeeTx{
-			mockFeeTx: mockFeeTx{fee: big.NewInt(0), witnesses: witnesses},
-			inputs:    []lcommon.TransactionInput{input},
+			fee: big.NewInt(0), witnesses: witnesses,
+			inputs: []lcommon.TransactionInput{input},
 			referenceInputs: []lcommon.TransactionInput{
 				input,
 			},
@@ -548,8 +547,8 @@ func newConwayOverlapTx(
 		}
 	}
 	return &mockConwayFeeTx{
-		mockFeeTx: mockFeeTx{fee: big.NewInt(0), witnesses: witnesses},
-		inputs:    []lcommon.TransactionInput{input},
+		fee: big.NewInt(0), witnesses: witnesses,
+		inputs: []lcommon.TransactionInput{input},
 		referenceInputs: []lcommon.TransactionInput{
 			input,
 		},
@@ -743,14 +742,12 @@ func newConwayFeaturesTestTx(
 	input lcommon.TransactionInput,
 ) *mockConwayFeaturesTx {
 	return &mockConwayFeaturesTx{
-		mockConwayFeeTx: mockConwayFeeTx{
-			mockFeeTx: mockFeeTx{},
-			inputs:    []lcommon.TransactionInput{input},
-			certificates: []lcommon.Certificate{
-				&lcommon.VoteDelegationCertificate{
-					StakeCredential: lcommon.Credential{
-						CredType: lcommon.CredentialTypeAddrKeyHash,
-					},
+		mockFeeTx: mockFeeTx{},
+		inputs:    []lcommon.TransactionInput{input},
+		certificates: []lcommon.Certificate{
+			&lcommon.VoteDelegationCertificate{
+				StakeCredential: lcommon.Credential{
+					CredType: lcommon.CredentialTypeAddrKeyHash,
 				},
 			},
 		},
@@ -860,23 +857,21 @@ func TestConwayPlutusBudgetComparisonIncludesFinalSlippageBatch(t *testing.T) {
 	)
 
 	tx := &mockConwayFeeTx{
-		mockFeeTx: mockFeeTx{
-			txType: txTypeAlonzo,
-			witnesses: &mockWitnessSet{
-				plutusV1Scripts: []lcommon.PlutusV1Script{plutusScript},
-				redeemers: &mockRedeemers{
-					entries: []struct {
-						key lcommon.RedeemerKey
-						val lcommon.RedeemerValue
-					}{
-						{
-							key: lcommon.RedeemerKey{
-								Tag:   lcommon.RedeemerTagMint,
-								Index: 0,
-							},
-							val: lcommon.RedeemerValue{
-								ExUnits: lcommon.ExUnits{},
-							},
+		txType: txTypeAlonzo,
+		witnesses: &mockWitnessSet{
+			plutusV1Scripts: []lcommon.PlutusV1Script{plutusScript},
+			redeemers: &mockRedeemers{
+				entries: []struct {
+					key lcommon.RedeemerKey
+					val lcommon.RedeemerValue
+				}{
+					{
+						key: lcommon.RedeemerKey{
+							Tag:   lcommon.RedeemerTagMint,
+							Index: 0,
+						},
+						val: lcommon.RedeemerValue{
+							ExUnits: lcommon.ExUnits{},
 						},
 					},
 				},
@@ -1154,10 +1149,8 @@ func TestConwayPlutusFailureReconstructionCarriesLanguageAndDeclaredExUnits(t *t
 					},
 				)
 				tx := &mockConwayFeeTx{
-					mockFeeTx: mockFeeTx{
-						txType:    txTypeAlonzo,
-						witnesses: witnesses,
-					},
+					txType:    txTypeAlonzo,
+					witnesses: witnesses,
 					assetMint: &assetMint,
 				}
 
@@ -1496,19 +1489,15 @@ func newContextMintTx(
 	)
 	input := newTestInput(0xf1, 0)
 	tx := &mockProducedValidityTx{
-		mockConwayFeeTx: mockConwayFeeTx{
-			mockFeeTx: mockFeeTx{
-				txType:    txTypeAlonzo,
-				fee:       big.NewInt(0),
-				witnesses: witnesses,
-			},
-			inputs:             []lcommon.TransactionInput{input},
-			assetMint:          &assetMint,
-			outputs:            outputs,
-			proposalProcedures: proposals,
-		},
-		produced: produced,
-		valid:    valid,
+		txType:             txTypeAlonzo,
+		fee:                big.NewInt(0),
+		witnesses:          witnesses,
+		inputs:             []lcommon.TransactionInput{input},
+		assetMint:          &assetMint,
+		outputs:            outputs,
+		proposalProcedures: proposals,
+		produced:           produced,
+		valid:              valid,
 	}
 	return tx, input
 }
@@ -1674,11 +1663,9 @@ func TestUnusedPlutusScriptsDoNotRequireCostModels(t *testing.T) {
 
 	t.Run("Alonzo unused V1 witness", func(t *testing.T) {
 		tx := &mockConwayFeeTx{
-			mockFeeTx: mockFeeTx{
-				txType:    txTypeAlonzo,
-				fee:       big.NewInt(0),
-				witnesses: &mockWitnessSet{plutusV1Scripts: []lcommon.PlutusV1Script{{0x01}}},
-			},
+			txType:    txTypeAlonzo,
+			fee:       big.NewInt(0),
+			witnesses: &mockWitnessSet{plutusV1Scripts: []lcommon.PlutusV1Script{{0x01}}},
 		}
 		pp := &alonzo.AlonzoProtocolParameters{MaxTxSize: 16_384}
 		require.NoError(t, ValidateTxAlonzo(tx, 0, newMockLedgerState(), pp))
@@ -1716,13 +1703,11 @@ func TestUnusedPlutusScriptsDoNotRequireCostModels(t *testing.T) {
 				for _, source := range []string{"witness", "reference input", "spent input"} {
 					t.Run(source, func(t *testing.T) {
 						tx := &mockConwayFeeTx{
-							mockFeeTx: mockFeeTx{
-								txType: txTypeAlonzo,
-								fee:    big.NewInt(0),
-								witnesses: &mockWitnessSet{
-									plutusV1Scripts: unusedPlutusV1Scripts(unusedScript),
-									plutusV2Scripts: unusedPlutusV2Scripts(unusedScript),
-								},
+							txType: txTypeAlonzo,
+							fee:    big.NewInt(0),
+							witnesses: &mockWitnessSet{
+								plutusV1Scripts: unusedPlutusV1Scripts(unusedScript),
+								plutusV2Scripts: unusedPlutusV2Scripts(unusedScript),
 							},
 						}
 						ls := newMockLedgerState()
@@ -1770,7 +1755,7 @@ func TestUnusedPlutusScriptsDoNotRequireCostModels(t *testing.T) {
 	t.Run("Conway unused V3 reference and needed V3", func(t *testing.T) {
 		refInput := newTestInput(0xe3, 0)
 		tx := &mockConwayFeeTx{
-			mockFeeTx:       mockFeeTx{txType: txTypeAlonzo, fee: big.NewInt(0)},
+			txType: txTypeAlonzo, fee: big.NewInt(0),
 			referenceInputs: []lcommon.TransactionInput{refInput},
 		}
 		ls := newMockLedgerState()
@@ -1813,14 +1798,12 @@ func TestConwayTreasuryDonationUsesNeededPlutusScripts(t *testing.T) {
 			input := newTestInput(0xe4, 0)
 			refInput := newTestInput(0xe5, 0)
 			tx := &mockTreasuryDonationTx{
-				mockConwayFeeTx: mockConwayFeeTx{
-					mockFeeTx: mockFeeTx{txType: txTypeAlonzo, fee: big.NewInt(0)},
-					inputs:    []lcommon.TransactionInput{input},
-					referenceInputs: []lcommon.TransactionInput{
-						refInput,
-					},
-					outputs: []lcommon.TransactionOutput{newTestOutput(1_000_000)},
+				txType: txTypeAlonzo, fee: big.NewInt(0),
+				inputs: []lcommon.TransactionInput{input},
+				referenceInputs: []lcommon.TransactionInput{
+					refInput,
 				},
+				outputs:  []lcommon.TransactionOutput{newTestOutput(1_000_000)},
 				donation: big.NewInt(1_000_000),
 			}
 			ls := newMockLedgerState()
@@ -1874,18 +1857,14 @@ func TestConwayTreasuryDonationUsesNeededPlutusScripts(t *testing.T) {
 			)
 			input := newTestInput(0xe6, 0)
 			tx := &mockTreasuryDonationTx{
-				mockConwayFeeTx: mockConwayFeeTx{
-					mockFeeTx: mockFeeTx{
-						txType:    txTypeAlonzo,
-						fee:       big.NewInt(0),
-						witnesses: witnesses,
-					},
-					inputs: []lcommon.TransactionInput{input},
-					withdrawals: map[*lcommon.Address]*big.Int{
-						rewardAddress: big.NewInt(1_000_000),
-					},
-					outputs: []lcommon.TransactionOutput{newTestOutput(1_000_000)},
+				txType:    txTypeAlonzo,
+				fee:       big.NewInt(0),
+				witnesses: witnesses,
+				inputs:    []lcommon.TransactionInput{input},
+				withdrawals: map[*lcommon.Address]*big.Int{
+					rewardAddress: big.NewInt(1_000_000),
 				},
+				outputs:  []lcommon.TransactionOutput{newTestOutput(1_000_000)},
 				donation: big.NewInt(1_000_000),
 			}
 			ls := newMockLedgerState()
@@ -2600,25 +2579,23 @@ func TestConwayPhase2RejectsGenuineScriptFailureNotAsBudgetOverage(
 	// The declared budget is deliberately far above the script's cost, so a
 	// budget overage cannot be the reason for rejection.
 	tx := &mockConwayFeeTx{
-		mockFeeTx: mockFeeTx{
-			txType: txTypeAlonzo,
-			witnesses: &mockWitnessSet{
-				plutusV1Scripts: []lcommon.PlutusV1Script{plutusScript},
-				redeemers: &mockRedeemers{
-					entries: []struct {
-						key lcommon.RedeemerKey
-						val lcommon.RedeemerValue
-					}{
-						{
-							key: lcommon.RedeemerKey{
-								Tag:   lcommon.RedeemerTagMint,
-								Index: 0,
-							},
-							val: lcommon.RedeemerValue{
-								ExUnits: lcommon.ExUnits{
-									Steps:  1_000_000,
-									Memory: 1_000_000,
-								},
+		txType: txTypeAlonzo,
+		witnesses: &mockWitnessSet{
+			plutusV1Scripts: []lcommon.PlutusV1Script{plutusScript},
+			redeemers: &mockRedeemers{
+				entries: []struct {
+					key lcommon.RedeemerKey
+					val lcommon.RedeemerValue
+				}{
+					{
+						key: lcommon.RedeemerKey{
+							Tag:   lcommon.RedeemerTagMint,
+							Index: 0,
+						},
+						val: lcommon.RedeemerValue{
+							ExUnits: lcommon.ExUnits{
+								Steps:  1_000_000,
+								Memory: 1_000_000,
 							},
 						},
 					},
@@ -3057,34 +3034,30 @@ func conwayTxInfoCertificateTx(
 	certificate lcommon.Certificate,
 ) *mockConwayFeeTxV3 {
 	return &mockConwayFeeTxV3{
-		mockConwayFeeTx: mockConwayFeeTx{
-			mockFeeTx: mockFeeTx{
-				txType: txTypeAlonzo,
-				fee:    big.NewInt(0),
-				witnesses: &mockWitnessSet{
-					plutusV3Scripts: []lcommon.PlutusV3Script{plutusScript},
-					redeemers: &mockRedeemers{entries: []struct {
-						key lcommon.RedeemerKey
-						val lcommon.RedeemerValue
-					}{
-						{
-							key: lcommon.RedeemerKey{
-								Tag:   lcommon.RedeemerTagCert,
-								Index: 0,
-							},
-							val: lcommon.RedeemerValue{
-								Data: lcommon.Datum{Data: data.NewConstr(0)},
-								ExUnits: lcommon.ExUnits{
-									Memory: 5_000_000,
-									Steps:  50_000_000,
-								},
-							},
+		txType: txTypeAlonzo,
+		fee:    big.NewInt(0),
+		witnesses: &mockWitnessSet{
+			plutusV3Scripts: []lcommon.PlutusV3Script{plutusScript},
+			redeemers: &mockRedeemers{entries: []struct {
+				key lcommon.RedeemerKey
+				val lcommon.RedeemerValue
+			}{
+				{
+					key: lcommon.RedeemerKey{
+						Tag:   lcommon.RedeemerTagCert,
+						Index: 0,
+					},
+					val: lcommon.RedeemerValue{
+						Data: lcommon.Datum{Data: data.NewConstr(0)},
+						ExUnits: lcommon.ExUnits{
+							Memory: 5_000_000,
+							Steps:  50_000_000,
 						},
-					}},
+					},
 				},
-			},
-			certificates: []lcommon.Certificate{certificate},
+			}},
 		},
+		certificates: []lcommon.Certificate{certificate},
 	}
 }
 
@@ -3510,12 +3483,10 @@ func TestConwayWithdrawalOrderPlacesScriptCredentialFirst(t *testing.T) {
 		redeemers lcommon.TransactionWitnessRedeemers,
 	) *mockConwayFeeTx {
 		return &mockConwayFeeTx{
-			mockFeeTx: mockFeeTx{
-				txType: txTypeAlonzo,
-				witnesses: &mockWitnessSet{
-					plutusV2Scripts: []lcommon.PlutusV2Script{plutusScript},
-					redeemers:       redeemers,
-				},
+			txType: txTypeAlonzo,
+			witnesses: &mockWitnessSet{
+				plutusV2Scripts: []lcommon.PlutusV2Script{plutusScript},
+				redeemers:       redeemers,
 			},
 			withdrawals: withdrawals,
 		}
@@ -3669,7 +3640,7 @@ func TestValidateTxConwayRejectsParameterChangeProtocolVersion(t *testing.T) {
 			pp.ProtocolVersion.Major = currentMajor
 
 			tx := &mockConwayFeeTx{
-				mockFeeTx: mockFeeTx{witnesses: &mockWitnessSet{}},
+				witnesses: &mockWitnessSet{},
 				proposalProcedures: []lcommon.ProposalProcedure{
 					conwayParameterChangeProposal(
 						&lcommon.ProtocolParametersProtocolVersion{

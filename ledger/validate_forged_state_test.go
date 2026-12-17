@@ -145,8 +145,8 @@ func setForgedStateTestTip(ls *LedgerState, tip lcommon.Blake2b256) {
 
 func newForgedStateTestBlock(parent lcommon.Blake2b256) *stubForgedTxBlock {
 	return &stubForgedTxBlock{
-		stubValidateBlock: stubValidateBlock{slot: 10},
-		parent:            parent,
+		slot:   10,
+		parent: parent,
 		txs: []lcommon.Transaction{
 			&conway.ConwayTransaction{TxIsValid: true},
 		},

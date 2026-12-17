@@ -66,9 +66,8 @@ type stakeCaptureHarness struct {
 func newStakeCaptureHarness(t testing.TB, deferred bool) *stakeCaptureHarness {
 	t.Helper()
 	ls, db := newRewardCalculationTestLedger(t)
-	spy := &captureSpy{stagingLedgerDB: stagingLedgerDB{
-		LedgerDB: dbadapter.New(db), ls: ls,
-	}}
+	spy := &captureSpy{
+		LedgerDB: dbadapter.New(db), ls: ls}
 	h := &stakeCaptureHarness{
 		t: t, ls: ls, db: db, spy: spy,
 		mgr: snapshot.NewManager(spy, newTestEventBus(t, nil), nil),

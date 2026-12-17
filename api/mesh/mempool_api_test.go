@@ -26,9 +26,7 @@ import (
 
 func networkReq() NetworkRequest {
 	return NetworkRequest{
-		networkIdentifierField: networkIdentifierField{
-			NetworkIdentifier: testNetworkID(),
-		},
+		NetworkIdentifier: testNetworkID(),
 	}
 }
 
@@ -90,9 +88,7 @@ func TestMempoolTransaction(t *testing.T) {
 	h := newTestHandler(t, deps)
 
 	req := MempoolTransactionRequest{
-		networkIdentifierField: networkIdentifierField{
-			NetworkIdentifier: testNetworkID(),
-		},
+		NetworkIdentifier: testNetworkID(),
 		TransactionIdentifier: &TransactionIdentifier{
 			Hash: tx.Hash().String(),
 		},
@@ -122,9 +118,7 @@ func TestMempoolTransactionNotFound(t *testing.T) {
 	h := newTestHandler(t, newTestDeps())
 
 	req := MempoolTransactionRequest{
-		networkIdentifierField: networkIdentifierField{
-			NetworkIdentifier: testNetworkID(),
-		},
+		NetworkIdentifier: testNetworkID(),
 		TransactionIdentifier: &TransactionIdentifier{
 			Hash: hexString(testHash(0xe3)),
 		},
@@ -183,9 +177,7 @@ func TestMempoolTransactionUndecodable(t *testing.T) {
 	h := newTestHandler(t, deps)
 
 	req := MempoolTransactionRequest{
-		networkIdentifierField: networkIdentifierField{
-			NetworkIdentifier: testNetworkID(),
-		},
+		NetworkIdentifier:     testNetworkID(),
 		TransactionIdentifier: &TransactionIdentifier{Hash: hash},
 	}
 	rec := postJSON(t, h, "/mempool/transaction", req)

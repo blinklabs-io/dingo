@@ -417,9 +417,7 @@ func TestSelectValidLeiosTransactionsHandsClosureToSession(t *testing.T) {
 	candidateTx, err := conway.NewConwayTransactionFromCbor(candidateCbor)
 	require.NoError(t, err)
 	validator := &closureRecordingValidator{
-		accountsOverlayValidator: accountsOverlayValidator{
-			base: mockledger.NewLedgerStateBuilder().Build(),
-		},
+		base: mockledger.NewLedgerStateBuilder().Build(),
 	}
 
 	selected, _, err := selectValidLeiosTransactions(

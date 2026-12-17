@@ -49,8 +49,8 @@ type startSignalWriter struct {
 
 func newStartSignalWriter() *startSignalWriter {
 	return &startSignalWriter{
-		fakeIndexerWriter: fakeIndexerWriter{wakes: make(chan struct{}, 8)},
-		startedCh:         make(chan struct{}),
+		wakes:     make(chan struct{}, 8),
+		startedCh: make(chan struct{}),
 	}
 }
 

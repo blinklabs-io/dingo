@@ -140,12 +140,10 @@ func newSpendOutcomeTx(
 	}
 	witnesses.redeemers = redeemers
 	return &mockConwayFeeTx{
-		mockFeeTx: mockFeeTx{
-			txType:    txTypeAlonzo,
-			fee:       big.NewInt(0),
-			witnesses: witnesses,
-		},
-		inputs: inputs,
+		txType:    txTypeAlonzo,
+		fee:       big.NewInt(0),
+		witnesses: witnesses,
+		inputs:    inputs,
 	}, ls
 }
 

@@ -103,14 +103,14 @@ func TestSnapshotMetricsReuseNonComparableRegisterer(t *testing.T) {
 
 	registry := prometheus.NewRegistry()
 	wrapper := structRegisterer{
-		registryRegisterer: registryRegisterer{registry: registry},
-		marker:             []byte("not comparable"),
+		registry: registry,
+		marker:   []byte("not comparable"),
 	}
 	requireSnapshotMetricsReuse(t, wrapper)
 
 	dynamic := interfaceFieldRegisterer{
-		registryRegisterer: registryRegisterer{registry: prometheus.NewRegistry()},
-		marker:             []string{"not comparable at runtime"},
+		registry: prometheus.NewRegistry(),
+		marker:   []string{"not comparable at runtime"},
 	}
 	requireSnapshotMetricsReuse(t, dynamic)
 

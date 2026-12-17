@@ -18,7 +18,6 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/gouroboros/ledger/common"
-	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	"github.com/stretchr/testify/require"
 )
@@ -26,23 +25,21 @@ import (
 func TestProtocolParamsInfoFromNativeDijkstra(t *testing.T) {
 	t.Parallel()
 	pp := &dijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			MinFeeA:      44,
-			MinFeeB:      155381,
-			MaxTxSize:    16384,
-			MinPoolCost:  170000000,
-			MaxValueSize: 5000,
-			ProtocolVersion: common.ProtocolParametersProtocolVersion{
-				Major: dijkstra.MinProtocolVersionDijkstra,
-			},
-			CostModels: map[uint][]int64{
-				2: {1, 2, 3},
-				3: {4, 5, 6},
-			},
-			DRepInactivityPeriod:       20,
-			MinFeeRefScriptCostPerByte: rat(15, 1),
+		MinFeeA:      44,
+		MinFeeB:      155381,
+		MaxTxSize:    16384,
+		MinPoolCost:  170000000,
+		MaxValueSize: 5000,
+		ProtocolVersion: common.ProtocolParametersProtocolVersion{
+			Major: dijkstra.MinProtocolVersionDijkstra,
 		},
-		RefScriptCostStride: 25600,
+		CostModels: map[uint][]int64{
+			2: {1, 2, 3},
+			3: {4, 5, 6},
+		},
+		DRepInactivityPeriod:       20,
+		MinFeeRefScriptCostPerByte: rat(15, 1),
+		RefScriptCostStride:        25600,
 	}
 
 	info, err := protocolParamsInfoFromNative(pp, 900)

@@ -94,25 +94,23 @@ func TestStoreRawBlockUtxoOffsetsDijkstraTransactionValidity(t *testing.T) {
 
 	block := &dijkstra.DijkstraBlock{
 		BlockHeader: &dijkstra.DijkstraBlockHeader{
-			BabbageBlockHeader: babbage.BabbageBlockHeader{
-				Body: babbage.BabbageBlockHeaderBody{
-					Slot:        11,
-					BlockNumber: 1,
-					VrfKey:      make([]byte, 32),
-					VrfResult: lcommon.VrfResult{
-						Output: make([]byte, 64),
-						Proof:  make([]byte, 80),
-					},
-					OpCert: babbage.BabbageOpCert{
-						HotVkey:   make([]byte, 32),
-						Signature: make([]byte, 64),
-					},
-					ProtoVersion: babbage.BabbageProtoVersion{
-						Major: dijkstra.MinProtocolVersionDijkstra,
-					},
+			Body: babbage.BabbageBlockHeaderBody{
+				Slot:        11,
+				BlockNumber: 1,
+				VrfKey:      make([]byte, 32),
+				VrfResult: lcommon.VrfResult{
+					Output: make([]byte, 64),
+					Proof:  make([]byte, 80),
 				},
-				Signature: make([]byte, 448),
+				OpCert: babbage.BabbageOpCert{
+					HotVkey:   make([]byte, 32),
+					Signature: make([]byte, 64),
+				},
+				ProtoVersion: babbage.BabbageProtoVersion{
+					Major: dijkstra.MinProtocolVersionDijkstra,
+				},
 			},
+			Signature: make([]byte, 448),
 		},
 		BlockBody: dijkstra.DijkstraBlockBody{
 			Transactions: []dijkstra.DijkstraTransaction{invalidTx, validTx},

@@ -1070,7 +1070,7 @@ func TestObserverDefersAnEpochWhoseHistoryIsPending(t *testing.T) {
 	base, err := NewDatabaseSource(newTestDatabaseSourceDB(t))
 	require.NoError(t, err)
 	source := &pendingHistoryStub{
-		txSampleStub: txSampleStub{RewardParitySource: base},
+		RewardParitySource: base,
 	}
 	var fatal, results atomic.Int32
 	o, err := NewObserver(ObserverConfig{
@@ -1164,7 +1164,7 @@ func TestObserverWaitsForHistoryThatCatchesUp(t *testing.T) {
 	base, err := NewDatabaseSource(newTestDatabaseSourceDB(t))
 	require.NoError(t, err)
 	source := &laggingHistoryStub{
-		txSampleStub: txSampleStub{RewardParitySource: base},
+		RewardParitySource: base,
 	}
 	source.pending.Store(3)
 	var results atomic.Int32

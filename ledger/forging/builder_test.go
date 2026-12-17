@@ -991,16 +991,14 @@ func testBuildBlockSupportsDijkstraEra(
 	// DijkstraProtocolParameters embeds ConwayProtocolParameters, so the
 	// shared limits are set via the embedded field.
 	pparams := &dijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			MaxTxSize:        16384,
-			MaxBlockBodySize: 90112,
-			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-				Major: 10,
-			},
-			MaxBlockExUnits: lcommon.ExUnits{
-				Memory: 62000000,
-				Steps:  20000000000,
-			},
+		MaxTxSize:        16384,
+		MaxBlockBodySize: 90112,
+		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+			Major: 10,
+		},
+		MaxBlockExUnits: lcommon.ExUnits{
+			Memory: 62000000,
+			Steps:  20000000000,
 		},
 	}
 
@@ -1093,16 +1091,14 @@ func TestDijkstraBlockTransactionRejectsInvalidMempoolTx(t *testing.T) {
 func TestBuildBlockDijkstraAnnouncesLeiosEndorserBlock(t *testing.T) {
 	creds := setupTestCredentials(t)
 	pparams := &dijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			MaxTxSize:        16384,
-			MaxBlockBodySize: 90112,
-			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-				Major: 10,
-			},
-			MaxBlockExUnits: lcommon.ExUnits{
-				Memory: 62000000,
-				Steps:  20000000000,
-			},
+		MaxTxSize:        16384,
+		MaxBlockBodySize: 90112,
+		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+			Major: 10,
+		},
+		MaxBlockExUnits: lcommon.ExUnits{
+			Memory: 62000000,
+			Steps:  20000000000,
 		},
 	}
 	builder, err := NewDefaultBlockBuilder(BlockBuilderConfig{
@@ -1158,16 +1154,14 @@ func TestBuildBlockDijkstraDoesNotMixAnnouncedEndorserTransactions(
 	ebTxCbor := makeMinimalTxCbor(t, 0x31, 0)
 	rankingTxCbor := makeMinimalTxCbor(t, 0x32, 0)
 	pparams := &dijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			MaxTxSize:        16384,
-			MaxBlockBodySize: 90112,
-			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-				Major: 12,
-			},
-			MaxBlockExUnits: lcommon.ExUnits{
-				Memory: 62000000,
-				Steps:  20000000000,
-			},
+		MaxTxSize:        16384,
+		MaxBlockBodySize: 90112,
+		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+			Major: 12,
+		},
+		MaxBlockExUnits: lcommon.ExUnits{
+			Memory: 62000000,
+			Steps:  20000000000,
 		},
 	}
 	builder, err := NewDefaultBlockBuilder(BlockBuilderConfig{
@@ -1209,16 +1203,14 @@ func TestBuildBlockDijkstraDoesNotMixAnnouncedEndorserTransactions(
 func TestBuildBlockDijkstraRejectsOversizeLeiosAnnouncement(t *testing.T) {
 	creds := setupTestCredentials(t)
 	pparams := &dijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			MaxTxSize:        16384,
-			MaxBlockBodySize: 90112,
-			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-				Major: 10,
-			},
-			MaxBlockExUnits: lcommon.ExUnits{
-				Memory: 62000000,
-				Steps:  20000000000,
-			},
+		MaxTxSize:        16384,
+		MaxBlockBodySize: 90112,
+		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+			Major: 10,
+		},
+		MaxBlockExUnits: lcommon.ExUnits{
+			Memory: 62000000,
+			Steps:  20000000000,
 		},
 	}
 	builder, err := NewDefaultBlockBuilder(BlockBuilderConfig{
@@ -1263,16 +1255,14 @@ func TestBuildBlockDijkstraCertifiesAndAnnouncesLeiosEndorserBlocks(
 	creds := setupTestCredentials(t)
 	txCbor := makeMinimalTxCbor(t, 0x01, 0)
 	pparams := &dijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			MaxTxSize:        uint(len(txCbor)),
-			MaxBlockBodySize: 90112,
-			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-				Major: 10,
-			},
-			MaxBlockExUnits: lcommon.ExUnits{
-				Memory: 62000000,
-				Steps:  20000000000,
-			},
+		MaxTxSize:        uint(len(txCbor)),
+		MaxBlockBodySize: 90112,
+		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+			Major: 10,
+		},
+		MaxBlockExUnits: lcommon.ExUnits{
+			Memory: 62000000,
+			Steps:  20000000000,
 		},
 	}
 	builder, err := NewDefaultBlockBuilder(BlockBuilderConfig{
@@ -1353,16 +1343,14 @@ func TestBuildBlockDijkstraNormalizesAdmittedTxForBlock(t *testing.T) {
 	txCbor := makeMinimalTxCbor(t, 0x01, 0)
 
 	pparams := &dijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			MaxTxSize:        uint(len(txCbor)),
-			MaxBlockBodySize: 90112,
-			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-				Major: 10,
-			},
-			MaxBlockExUnits: lcommon.ExUnits{
-				Memory: 62000000,
-				Steps:  20000000000,
-			},
+		MaxTxSize:        uint(len(txCbor)),
+		MaxBlockBodySize: 90112,
+		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+			Major: 10,
+		},
+		MaxBlockExUnits: lcommon.ExUnits{
+			Memory: 62000000,
+			Steps:  20000000000,
 		},
 	}
 
@@ -1442,16 +1430,14 @@ func TestBuildBlockDijkstraRespectsActualBlockBodySize(t *testing.T) {
 	txCbor := makeMinimalTxCbor(t, 0x01, 0)
 
 	pparams := &dijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			MaxTxSize:        uint(len(txCbor)),
-			MaxBlockBodySize: uint(len(txCbor)),
-			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-				Major: 10,
-			},
-			MaxBlockExUnits: lcommon.ExUnits{
-				Memory: 62000000,
-				Steps:  20000000000,
-			},
+		MaxTxSize:        uint(len(txCbor)),
+		MaxBlockBodySize: uint(len(txCbor)),
+		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+			Major: 10,
+		},
+		MaxBlockExUnits: lcommon.ExUnits{
+			Memory: 62000000,
+			Steps:  20000000000,
 		},
 	}
 
@@ -1628,16 +1614,14 @@ func TestSelectionSkipsValidatingTransactionsThatCannotFit(t *testing.T) {
 	// MaxBlockBodySize is exactly one transaction, which the encoded
 	// Dijkstra block body wrapper always exceeds.
 	pparams := &dijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			MaxTxSize:        uint(len(txCbor)),
-			MaxBlockBodySize: uint(len(txCbor)),
-			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-				Major: 10,
-			},
-			MaxBlockExUnits: lcommon.ExUnits{
-				Memory: 62000000,
-				Steps:  20000000000,
-			},
+		MaxTxSize:        uint(len(txCbor)),
+		MaxBlockBodySize: uint(len(txCbor)),
+		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+			Major: 10,
+		},
+		MaxBlockExUnits: lcommon.ExUnits{
+			Memory: 62000000,
+			Steps:  20000000000,
 		},
 	}
 	validator := &sessionMockTxValidator{}
@@ -1961,16 +1945,14 @@ func newDijkstraFitBuilder(
 ) *DefaultBlockBuilder {
 	t.Helper()
 	pparams := &dijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			MaxTxSize:        uint(maxTxSize),
-			MaxBlockBodySize: uint(maxBlockBody),
-			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-				Major: 10,
-			},
-			MaxBlockExUnits: lcommon.ExUnits{
-				Memory: 62000000,
-				Steps:  20000000000,
-			},
+		MaxTxSize:        uint(maxTxSize),
+		MaxBlockBodySize: uint(maxBlockBody),
+		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+			Major: 10,
+		},
+		MaxBlockExUnits: lcommon.ExUnits{
+			Memory: 62000000,
+			Steps:  20000000000,
 		},
 	}
 	builder, err := NewDefaultBlockBuilder(BlockBuilderConfig{
@@ -2409,12 +2391,10 @@ func TestExportedBuildersEnforceProtocolKESLifetime(t *testing.T) {
 					Mempool: mempool,
 					PParamsProvider: &mockPParamsProvider{
 						pparams: &dijkstra.DijkstraProtocolParameters{
-							ConwayProtocolParameters: conway.ConwayProtocolParameters{
-								MaxTxSize:        16384,
-								MaxBlockBodySize: 90112,
-								ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-									Major: 10,
-								},
+							MaxTxSize:        16384,
+							MaxBlockBodySize: 90112,
+							ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+								Major: 10,
 							},
 						},
 					},
@@ -2484,12 +2464,10 @@ func TestDefaultBuilderRejectsReentrantProviderReload(t *testing.T) {
 		Mempool: &mockMempool{transactions: []MempoolTransaction{}},
 		PParamsProvider: &mockPParamsProvider{
 			pparams: &dijkstra.DijkstraProtocolParameters{
-				ConwayProtocolParameters: conway.ConwayProtocolParameters{
-					MaxTxSize:        16384,
-					MaxBlockBodySize: 90112,
-					ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-						Major: 10,
-					},
+				MaxTxSize:        16384,
+				MaxBlockBodySize: 90112,
+				ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+					Major: 10,
 				},
 			},
 		},
@@ -3162,27 +3140,25 @@ func TestComputeConwayBlockBodyHashProducesValidatingBlock(t *testing.T) {
 	)
 
 	header := &conway.ConwayBlockHeader{
-		BabbageBlockHeader: babbage.BabbageBlockHeader{
-			Body: babbage.BabbageBlockHeaderBody{
-				BlockNumber: 101,
-				Slot:        1001,
-				PrevHash:    lcommon.NewBlake2b256(make([]byte, 32)),
-				IssuerVkey:  lcommon.IssuerVkey{},
-				VrfKey:      make([]byte, 32),
-				VrfResult: lcommon.VrfResult{
-					Output: make([]byte, 64),
-					Proof:  make([]byte, 80),
-				},
-				BlockBodySize: bodySize,
-				BlockBodyHash: bodyHash,
-				OpCert: babbage.BabbageOpCert{
-					HotVkey:   make([]byte, 32),
-					Signature: make([]byte, 64),
-				},
-				ProtoVersion: babbage.BabbageProtoVersion{Major: 10},
+		Body: babbage.BabbageBlockHeaderBody{
+			BlockNumber: 101,
+			Slot:        1001,
+			PrevHash:    lcommon.NewBlake2b256(make([]byte, 32)),
+			IssuerVkey:  lcommon.IssuerVkey{},
+			VrfKey:      make([]byte, 32),
+			VrfResult: lcommon.VrfResult{
+				Output: make([]byte, 64),
+				Proof:  make([]byte, 80),
 			},
-			Signature: make([]byte, 448),
+			BlockBodySize: bodySize,
+			BlockBodyHash: bodyHash,
+			OpCert: babbage.BabbageOpCert{
+				HotVkey:   make([]byte, 32),
+				Signature: make([]byte, 64),
+			},
+			ProtoVersion: babbage.BabbageProtoVersion{Major: 10},
 		},
+		Signature: make([]byte, 448),
 	}
 	block := &conway.ConwayBlock{
 		BlockHeader:            header,

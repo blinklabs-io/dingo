@@ -32,7 +32,6 @@ import (
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/blinklabs-io/gouroboros/ledger/common"
-	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
@@ -386,10 +385,8 @@ func TestDijkstraBatchAppliesSubtransactionGovernance(t *testing.T) {
 	require.NoError(t, err)
 
 	pparams := &dijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			GovActionValidityPeriod: 20,
-			DRepInactivityPeriod:    20,
-		},
+		GovActionValidityPeriod: 20,
+		DRepInactivityPeriod:    20,
 	}
 	ls := &LedgerState{
 		db:             db,

@@ -353,13 +353,11 @@ func TestBoundaryActivePoolsPastSlotNeedsPoolStatesAt(t *testing.T) {
 		poolReaderOnlySet
 		EpochStateReader
 	}{
-		poolReaderOnlySet: poolReaderOnlySet{
-			UtxoSetWriter: set,
-			UtxoSetReader: set.(UtxoSetReader),
-			AccountReader: set.(AccountReader),
-			PoolReader:    set.(PoolReader),
-			StateHistory:  set.(StateHistory),
-		},
+		UtxoSetWriter:    set,
+		UtxoSetReader:    set.(UtxoSetReader),
+		AccountReader:    set.(AccountReader),
+		PoolReader:       set.(PoolReader),
+		StateHistory:     set.(StateHistory),
 		EpochStateReader: set.(EpochStateReader),
 	}
 	require.NotPanics(t, func() {

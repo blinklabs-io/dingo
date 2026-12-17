@@ -56,11 +56,9 @@ func TestValidateTxDijkstraAllowsSpendReferenceOverlapWithoutPlutus(t *testing.T
 	state := newMockLedgerState()
 	state.addUtxo(input, newTestOutput(balance))
 	protocolParams := &gdijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			MaxTxSize: 16_384,
-			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-				Major: gdijkstra.MinProtocolVersionDijkstra,
-			},
+		MaxTxSize: 16_384,
+		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+			Major: gdijkstra.MinProtocolVersionDijkstra,
 		},
 	}
 
@@ -122,12 +120,10 @@ func TestValidateTxDijkstraAllowsSubtransactionSpendReferenceOverlapWithoutPlutu
 	)
 	state.addUtxo(input, newTestOutput(balance))
 	protocolParams := &gdijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			MaxTxSize:    16_384,
-			MaxValueSize: 5_000,
-			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-				Major: gdijkstra.MinProtocolVersionDijkstra,
-			},
+		MaxTxSize:    16_384,
+		MaxValueSize: 5_000,
+		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+			Major: gdijkstra.MinProtocolVersionDijkstra,
 		},
 	}
 
@@ -178,12 +174,10 @@ func newDijkstraBatchChildControlFixture(
 	state.addUtxo(topInput, newTestOutput(balance))
 	state.addUtxo(childInput, newTestOutput(balance))
 	protocolParams := &gdijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			MaxTxSize:    16_384,
-			MaxValueSize: 5_000,
-			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-				Major: gdijkstra.MinProtocolVersionDijkstra,
-			},
+		MaxTxSize:    16_384,
+		MaxValueSize: 5_000,
+		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+			Major: gdijkstra.MinProtocolVersionDijkstra,
 		},
 	}
 	return tx, state, protocolParams, childInput
@@ -544,12 +538,10 @@ func TestValidateDijkstraPlutusV4ReferenceOverlapChecksSubtransactions(
 	state := newMockLedgerState()
 	state.networkId = uint(lcommon.AddressNetworkTestnet)
 	state.addUtxo(input, referenceOverlapScriptOutput{
-		testAddressScriptOutput: testAddressScriptOutput{
-			testOutput: newTestOutput(10_000_000),
-			addr:       newTestScriptAddress(t, v4Script),
-			scriptRef:  v4Script,
-		},
-		datumHash: &datumHash,
+		testOutput: newTestOutput(10_000_000),
+		addr:       newTestScriptAddress(t, v4Script),
+		scriptRef:  v4Script,
+		datumHash:  &datumHash,
 	})
 	subTransaction := gdijkstra.DijkstraSubTransaction{
 		Body: gdijkstra.DijkstraSubTransactionBody{
@@ -654,12 +646,10 @@ func newDijkstraReferenceOverlapScriptTx(
 		referenceScript = v4Script
 	}
 	state.addUtxo(input, referenceOverlapScriptOutput{
-		testAddressScriptOutput: testAddressScriptOutput{
-			testOutput: newTestOutput(10_000_000),
-			addr:       newTestScriptAddress(t, plutusScript),
-			scriptRef:  referenceScript,
-		},
-		datumHash: &datumHash,
+		testOutput: newTestOutput(10_000_000),
+		addr:       newTestScriptAddress(t, plutusScript),
+		scriptRef:  referenceScript,
+		datumHash:  &datumHash,
 	})
 	state.addUtxo(collateralInput, testAddressOutput{
 		testOutput: newTestOutput(3_100_000),
@@ -727,26 +717,24 @@ func newDijkstraReferenceOverlapScriptTx(
 		TxIsValid:  valid,
 	}
 	params := &gdijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			MinFeeRefScriptCostPerByte: &cbor.Rat{Rat: big.NewRat(1, 1)},
-			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-				Major: gdijkstra.MinProtocolVersionDijkstra,
-			},
-			MaxTxSize:            16_384,
-			MaxValueSize:         5_000,
-			MaxTxExUnits:         lcommon.ExUnits{Steps: 1_000_000, Memory: 1_000_000},
-			CollateralPercentage: 150,
-			MaxCollateralInputs:  3,
-			ExecutionCosts: lcommon.ExUnitPrice{
-				MemPrice:  &cbor.Rat{Rat: big.NewRat(1, 1)},
-				StepPrice: &cbor.Rat{Rat: big.NewRat(1, 1)},
-			},
-			CostModels: map[uint][]int64{
-				0: defaultMachineCostModel(t, lang.LanguageVersionV1),
-				1: defaultMachineCostModel(t, lang.LanguageVersionV2),
-				2: defaultMachineCostModel(t, lang.LanguageVersionV3),
-				3: defaultMachineCostModel(t, lang.LanguageVersionV4),
-			},
+		MinFeeRefScriptCostPerByte: &cbor.Rat{Rat: big.NewRat(1, 1)},
+		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+			Major: gdijkstra.MinProtocolVersionDijkstra,
+		},
+		MaxTxSize:            16_384,
+		MaxValueSize:         5_000,
+		MaxTxExUnits:         lcommon.ExUnits{Steps: 1_000_000, Memory: 1_000_000},
+		CollateralPercentage: 150,
+		MaxCollateralInputs:  3,
+		ExecutionCosts: lcommon.ExUnitPrice{
+			MemPrice:  &cbor.Rat{Rat: big.NewRat(1, 1)},
+			StepPrice: &cbor.Rat{Rat: big.NewRat(1, 1)},
+		},
+		CostModels: map[uint][]int64{
+			0: defaultMachineCostModel(t, lang.LanguageVersionV1),
+			1: defaultMachineCostModel(t, lang.LanguageVersionV2),
+			2: defaultMachineCostModel(t, lang.LanguageVersionV3),
+			3: defaultMachineCostModel(t, lang.LanguageVersionV4),
 		},
 		MaxRefScriptSizePerTx: 100_000,
 		RefScriptCostStride:   25_600,

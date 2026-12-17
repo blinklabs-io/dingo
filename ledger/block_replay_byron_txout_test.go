@@ -254,12 +254,10 @@ func alonzoTestBlock(
 	require.NoError(t, err)
 	block := &alonzo.AlonzoBlock{
 		BlockHeader: &alonzo.AlonzoBlockHeader{
-			ShelleyBlockHeader: shelley.ShelleyBlockHeader{
-				Body: shelley.ShelleyBlockHeaderBody{
-					BlockNumber:       1,
-					Slot:              slot,
-					ProtoMajorVersion: major,
-				},
+			Body: shelley.ShelleyBlockHeaderBody{
+				BlockNumber:       1,
+				Slot:              slot,
+				ProtoMajorVersion: major,
 			},
 		},
 		TransactionBodies: []alonzo.AlonzoTransactionBody{tx.Body},

@@ -398,11 +398,11 @@ func TestTrimSearchUtxoPagePreservesContinuation(t *testing.T) {
 	t.Parallel()
 
 	first := models.UtxoWithOrdering{
-		Utxo:   models.Utxo{TxId: []byte{0x01}, OutputIdx: 1},
+		TxId: []byte{0x01}, OutputIdx: 1,
 		TxSlot: 10,
 	}
 	second := models.UtxoWithOrdering{
-		Utxo:   models.Utxo{TxId: []byte{0x02}, OutputIdx: 2},
+		TxId: []byte{0x02}, OutputIdx: 2,
 		TxSlot: 20,
 	}
 	scanCursor := &models.UtxoOrderingCursor{
@@ -586,9 +586,9 @@ func TestReadData_DuplicateKeysLookedUpOnce(t *testing.T) {
 	t.Parallel()
 	key := bytes.Repeat([]byte{0x01}, 32)
 	stub := &countingDatumStub{
-		datumBudgetStub: datumBudgetStub{datums: map[string]*models.Datum{
+		datums: map[string]*models.Datum{
 			string(key): {Hash: key, RawDatum: []byte{0x01}},
-		}},
+		},
 	}
 	srv := &queryServiceServer{utxorpc: NewUtxorpc(UtxorpcConfig{
 		Logger:        discardLogger(),
@@ -615,7 +615,7 @@ func TestReadData_DuplicateKeysLookedUpOnce(t *testing.T) {
 func TestReadData_CanceledContextStopsLookups(t *testing.T) {
 	t.Parallel()
 	stub := &countingDatumStub{
-		datumBudgetStub: datumBudgetStub{datums: map[string]*models.Datum{}},
+		datums: map[string]*models.Datum{},
 	}
 	srv := &queryServiceServer{utxorpc: NewUtxorpc(UtxorpcConfig{
 		Logger:        discardLogger(),

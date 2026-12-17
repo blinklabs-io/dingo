@@ -195,12 +195,10 @@ func (h *stateBatchHarness) block(
 	tx.TxIsValid = true
 	block := &dijkstra.DijkstraBlock{
 		BlockHeader: &dijkstra.DijkstraBlockHeader{
-			BabbageBlockHeader: babbage.BabbageBlockHeader{
-				Body: babbage.BabbageBlockHeaderBody{
-					BlockNumber:  1,
-					Slot:         h.slot,
-					ProtoVersion: babbage.BabbageProtoVersion{Major: 12},
-				},
+			Body: babbage.BabbageBlockHeaderBody{
+				BlockNumber:  1,
+				Slot:         h.slot,
+				ProtoVersion: babbage.BabbageProtoVersion{Major: 12},
 			},
 		},
 		BlockBody: dijkstra.DijkstraBlockBody{

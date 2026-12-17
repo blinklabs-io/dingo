@@ -47,7 +47,7 @@ func TestValidateTxDijkstraRejectsParameterChangeProtocolVersion(t *testing.T) {
 	t.Cleanup(func() { dijkstraPhase1UtxoValidationRules = originalRules })
 
 	tx := &mockConwayFeeTx{
-		mockFeeTx: mockFeeTx{witnesses: &mockWitnessSet{}},
+		witnesses: &mockWitnessSet{},
 		proposalProcedures: []lcommon.ProposalProcedure{
 			dijkstraParameterChangeProposal(
 				&lcommon.ProtocolParametersProtocolVersion{
@@ -72,10 +72,8 @@ func TestValidateTxDijkstraRejectsParameterChangeProtocolVersion(t *testing.T) {
 // of TestPParamsUpdateConwayIgnoresProtocolVersion.
 func TestPParamsUpdateDijkstraIgnoresProtocolVersion(t *testing.T) {
 	current := &gdijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-				Major: gdijkstra.MinProtocolVersionDijkstra,
-			},
+		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+			Major: gdijkstra.MinProtocolVersionDijkstra,
 		},
 	}
 	minFeeA := uint(500)
@@ -218,16 +216,14 @@ func dijkstraValidityOutcomePParams(
 		&costModels,
 	))
 	return &gdijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-				Major: gdijkstra.MinProtocolVersionDijkstra,
-			},
-			CostModels: map[uint][]int64{
-				0: costModels.PlutusV1,
-				1: costModels.PlutusV2,
-				2: costModels.PlutusV3,
-				3: costModels.PlutusV3,
-			},
+		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+			Major: gdijkstra.MinProtocolVersionDijkstra,
+		},
+		CostModels: map[uint][]int64{
+			0: costModels.PlutusV1,
+			1: costModels.PlutusV2,
+			2: costModels.PlutusV3,
+			3: costModels.PlutusV3,
 		},
 	}
 }
@@ -643,10 +639,8 @@ func disablePhase1RulesForTest(t *testing.T) {
 // wiring just to prove the guard fires.
 func dijkstraSyntheticV2Tx() *mockConwayFeeTx {
 	return &mockConwayFeeTx{
-		mockFeeTx: mockFeeTx{
-			witnesses: &mockWitnessSet{
-				plutusV2Scripts: []lcommon.PlutusV2Script{{0x01}},
-			},
+		witnesses: &mockWitnessSet{
+			plutusV2Scripts: []lcommon.PlutusV2Script{{0x01}},
 		},
 	}
 }
@@ -656,13 +650,11 @@ func dijkstraSyntheticV2Tx() *mockConwayFeeTx {
 // that dijkstraSyntheticV2CostModelGuard prunes before checking presence.
 func dijkstraGuardPParams() *gdijkstra.DijkstraProtocolParameters {
 	return &gdijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-				Major: gdijkstra.MinProtocolVersionDijkstra,
-			},
-			CostModels: map[uint][]int64{
-				1: {1, 2, 3},
-			},
+		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+			Major: gdijkstra.MinProtocolVersionDijkstra,
+		},
+		CostModels: map[uint][]int64{
+			1: {1, 2, 3},
 		},
 	}
 }
@@ -906,16 +898,14 @@ func tieredRefScriptFee(size uint64) uint64 {
 
 func refFeeTestParams() *gdijkstra.DijkstraProtocolParameters {
 	return &gdijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			MinFeeB:      refFeeTestBase,
-			MaxTxSize:    16_384,
-			MaxValueSize: 5_000,
-			MinFeeRefScriptCostPerByte: &cbor.Rat{
-				Rat: big.NewRat(refFeeTestPerByte, 1),
-			},
-			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-				Major: gdijkstra.MinProtocolVersionDijkstra,
-			},
+		MinFeeB:      refFeeTestBase,
+		MaxTxSize:    16_384,
+		MaxValueSize: 5_000,
+		MinFeeRefScriptCostPerByte: &cbor.Rat{
+			Rat: big.NewRat(refFeeTestPerByte, 1),
+		},
+		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+			Major: gdijkstra.MinProtocolVersionDijkstra,
 		},
 		MaxRefScriptSizePerTx:    100_000,
 		MaxRefScriptSizePerBlock: 1_000_000,
@@ -932,11 +922,9 @@ func refFeeTestScriptOutput(
 ) referenceOverlapScriptOutput {
 	t.Helper()
 	return referenceOverlapScriptOutput{
-		testAddressScriptOutput: testAddressScriptOutput{
-			testOutput: newTestOutput(2_000_000),
-			addr:       newTestKeyAddress(t),
-			scriptRef:  lcommon.PlutusV4Script(make([]byte, scriptSize)),
-		},
+		testOutput: newTestOutput(2_000_000),
+		addr:       newTestKeyAddress(t),
+		scriptRef:  lcommon.PlutusV4Script(make([]byte, scriptSize)),
 	}
 }
 
@@ -1211,12 +1199,10 @@ func TestEvaluateTxDijkstraFeeUsesProtocolRefScriptTiers(t *testing.T) {
 		TxIsValid: true,
 	}
 	pp := &gdijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			MinFeeB:                    1_000,
-			MinFeeRefScriptCostPerByte: &cbor.Rat{Rat: big.NewRat(1, 1)},
-		},
-		RefScriptCostStride:     100,
-		RefScriptCostMultiplier: &cbor.Rat{Rat: big.NewRat(2, 1)},
+		MinFeeB:                    1_000,
+		MinFeeRefScriptCostPerByte: &cbor.Rat{Rat: big.NewRat(1, 1)},
+		RefScriptCostStride:        100,
+		RefScriptCostMultiplier:    &cbor.Rat{Rat: big.NewRat(2, 1)},
 	}
 
 	fee, _, _, err := EvaluateTxDijkstra(tx, ls, pp)

@@ -108,12 +108,10 @@ func leiosAuditCertifyingBlock(
 	require.NoError(t, err)
 	return &dijkstra.DijkstraBlock{
 		BlockHeader: &dijkstra.DijkstraBlockHeader{
-			BabbageBlockHeader: babbage.BabbageBlockHeader{
-				Body: babbage.BabbageBlockHeaderBody{
-					BlockNumber: 4,
-					Slot:        slot,
-					PrevHash:    prevHash,
-				},
+			Body: babbage.BabbageBlockHeaderBody{
+				BlockNumber: 4,
+				Slot:        slot,
+				PrevHash:    prevHash,
 			},
 			LeiosHeaderExtension: []cbor.RawMessage{certified, {0xf6}},
 		},

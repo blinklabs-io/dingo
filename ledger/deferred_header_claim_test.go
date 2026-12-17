@@ -46,8 +46,8 @@ func TestDeferredHeaderClaimsKeepMarkerUntilLastCopyIsDiscarded(t *testing.T) {
 	// Identical points and sources still own distinct claims. A batch
 	// discard, its retry, and a fully verified copy cannot release live's.
 	require.NoError(t, ls.discardStaleBlockfetchBatch([]pendingBlockfetchEvent{{
-		BlockfetchEvent: BlockfetchEvent{Point: point, ConnectionId: source},
-		deferredClaim:   stale,
+		Point: point, ConnectionId: source,
+		deferredClaim: stale,
 	}}))
 	require.NoError(t, ls.discardBlockfetchCopy(point, stale))
 	require.NoError(t, ls.discardBlockfetchCopy(point, nil))
@@ -59,8 +59,8 @@ func TestDeferredHeaderClaimsKeepMarkerUntilLastCopyIsDiscarded(t *testing.T) {
 	abandoned := ls.markDeferredHeaderValidationFrom(point, source)
 	require.NoError(t, ls.persistDeferredHeaderValidation(point))
 	ls.pendingBlockfetchEvents = []pendingBlockfetchEvent{{
-		BlockfetchEvent: BlockfetchEvent{Point: point, ConnectionId: source},
-		deferredClaim:   abandoned,
+		Point: point, ConnectionId: source,
+		deferredClaim: abandoned,
 	}}
 	ls.blockfetchRequestRangeCleanup()
 	require.Empty(t, ls.pendingBlockfetchEvents)

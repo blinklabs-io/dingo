@@ -207,8 +207,8 @@ func newStakeBatchSQLiteStore(t *testing.T, cuts *stakeBatchCuts) *Store {
 		testStoreSequence.Add(1))
 	seedMigratedSQLiteDSN(t, dsn)
 	db := sql.OpenDB(stakeBatchConnector{
-		recordingConnector: recordingConnector{dsn: dsn, recorder: &statementRecorder{}},
-		cuts:               cuts,
+		dsn: dsn, recorder: &statementRecorder{},
+		cuts: cuts,
 	})
 	t.Cleanup(func() { _ = db.Close() })
 	db.SetMaxOpenConns(1)

@@ -281,10 +281,8 @@ func TestCalculateEtaV_TPraos_RawVrfMustBePreHashed(t *testing.T) {
 			name: "allegra",
 			block: &allegra.AllegraBlock{
 				BlockHeader: &allegra.AllegraBlockHeader{
-					ShelleyBlockHeader: shelley.ShelleyBlockHeader{
-						Body: shelley.ShelleyBlockHeaderBody{
-							NonceVrf: lcommon.VrfResult{Output: rawVrf},
-						},
+					Body: shelley.ShelleyBlockHeaderBody{
+						NonceVrf: lcommon.VrfResult{Output: rawVrf},
 					},
 				},
 			},
@@ -294,10 +292,8 @@ func TestCalculateEtaV_TPraos_RawVrfMustBePreHashed(t *testing.T) {
 			name: "mary",
 			block: &mary.MaryBlock{
 				BlockHeader: &mary.MaryBlockHeader{
-					ShelleyBlockHeader: shelley.ShelleyBlockHeader{
-						Body: shelley.ShelleyBlockHeaderBody{
-							NonceVrf: lcommon.VrfResult{Output: rawVrf},
-						},
+					Body: shelley.ShelleyBlockHeaderBody{
+						NonceVrf: lcommon.VrfResult{Output: rawVrf},
 					},
 				},
 			},
@@ -307,10 +303,8 @@ func TestCalculateEtaV_TPraos_RawVrfMustBePreHashed(t *testing.T) {
 			name: "alonzo",
 			block: &alonzo.AlonzoBlock{
 				BlockHeader: &alonzo.AlonzoBlockHeader{
-					ShelleyBlockHeader: shelley.ShelleyBlockHeader{
-						Body: shelley.ShelleyBlockHeaderBody{
-							NonceVrf: lcommon.VrfResult{Output: rawVrf},
-						},
+					Body: shelley.ShelleyBlockHeaderBody{
+						NonceVrf: lcommon.VrfResult{Output: rawVrf},
 					},
 				},
 			},

@@ -164,14 +164,12 @@ func newDijkstraReferenceOverlapFixture(
 
 	block := &dijkstra.DijkstraBlock{
 		BlockHeader: &dijkstra.DijkstraBlockHeader{
-			BabbageBlockHeader: babbage.BabbageBlockHeader{
-				Body: babbage.BabbageBlockHeaderBody{
-					BlockNumber: 1,
-					Slot:        10,
-					PrevHash:    lcommon.NewBlake2b256(originHash),
-					ProtoVersion: babbage.BabbageProtoVersion{
-						Major: dijkstra.MinProtocolVersionDijkstra,
-					},
+			Body: babbage.BabbageBlockHeaderBody{
+				BlockNumber: 1,
+				Slot:        10,
+				PrevHash:    lcommon.NewBlake2b256(originHash),
+				ProtoVersion: babbage.BabbageProtoVersion{
+					Major: dijkstra.MinProtocolVersionDijkstra,
 				},
 			},
 		},

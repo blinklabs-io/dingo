@@ -1228,12 +1228,10 @@ func TestBackfillProcessBlockTxsBatchedStoresDijkstraSubtransaction(
 	rootHash := tx.Hash()
 	block := &dijkstra.DijkstraBlock{
 		BlockHeader: &dijkstra.DijkstraBlockHeader{
-			BabbageBlockHeader: babbage.BabbageBlockHeader{
-				Body: babbage.BabbageBlockHeaderBody{
-					BlockNumber:  1,
-					Slot:         1000,
-					ProtoVersion: babbage.BabbageProtoVersion{Major: 12},
-				},
+			Body: babbage.BabbageBlockHeaderBody{
+				BlockNumber:  1,
+				Slot:         1000,
+				ProtoVersion: babbage.BabbageProtoVersion{Major: 12},
 			},
 		},
 		BlockBody: dijkstra.DijkstraBlockBody{
@@ -1263,10 +1261,8 @@ func TestBackfillProcessBlockTxsBatchedStoresDijkstraSubtransaction(
 	)
 	require.NoError(t, err)
 	pparams := &dijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			GovActionValidityPeriod: 20,
-			DRepInactivityPeriod:    20,
-		},
+		GovActionValidityPeriod: 20,
+		DRepInactivityPeriod:    20,
 	}
 	acc := db.NewBatchAccumulator()
 	txn := db.Transaction(context.Background(), true)
@@ -1339,12 +1335,10 @@ func TestBackfillProcessBlockTxsBatchedLeavesSnapshotBalanceForDirectDeposit(
 	dijkstraTx := tx.(*dijkstra.DijkstraTransaction)
 	block := &dijkstra.DijkstraBlock{
 		BlockHeader: &dijkstra.DijkstraBlockHeader{
-			BabbageBlockHeader: babbage.BabbageBlockHeader{
-				Body: babbage.BabbageBlockHeaderBody{
-					BlockNumber:  1,
-					Slot:         1000,
-					ProtoVersion: babbage.BabbageProtoVersion{Major: 12},
-				},
+			Body: babbage.BabbageBlockHeaderBody{
+				BlockNumber:  1,
+				Slot:         1000,
+				ProtoVersion: babbage.BabbageProtoVersion{Major: 12},
 			},
 		},
 		BlockBody: dijkstra.DijkstraBlockBody{

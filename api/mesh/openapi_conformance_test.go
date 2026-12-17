@@ -109,9 +109,9 @@ func assertMeshResponses(
 		body      any
 	}{
 		{operation(http.MethodPost, "/network/list"), MetadataRequest{}},
-		{operation(http.MethodPost, "/network/options"), NetworkRequest{networkIdentifierField: networkIdentifierField{NetworkIdentifier: testNetworkID()}}},
-		{operation(http.MethodPost, "/network/status"), NetworkRequest{networkIdentifierField: networkIdentifierField{NetworkIdentifier: testNetworkID()}}},
-		{operation(http.MethodPost, "/mempool"), NetworkRequest{networkIdentifierField: networkIdentifierField{NetworkIdentifier: testNetworkID()}}},
+		{operation(http.MethodPost, "/network/options"), NetworkRequest{NetworkIdentifier: testNetworkID()}},
+		{operation(http.MethodPost, "/network/status"), NetworkRequest{NetworkIdentifier: testNetworkID()}},
+		{operation(http.MethodPost, "/mempool"), NetworkRequest{NetworkIdentifier: testNetworkID()}},
 	}
 	for _, contract := range responses {
 		response := postJSON(t, handler, contract.operation.Path, contract.body)

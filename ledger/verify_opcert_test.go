@@ -72,10 +72,8 @@ func leiosOCINHeader(
 	sequence uint64,
 ) *dijkstra.DijkstraBlockHeader {
 	header := &dijkstra.DijkstraBlockHeader{
-		BabbageBlockHeader: babbage.BabbageBlockHeader{
-			Body: babbage.BabbageBlockHeaderBody{
-				IssuerVkey: issuer,
-			},
+		Body: babbage.BabbageBlockHeaderBody{
+			IssuerVkey: issuer,
 		},
 	}
 	setOpCertSequenceNumber(&header.Body.OpCert.SequenceNumber, sequence)

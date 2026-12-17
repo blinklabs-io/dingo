@@ -51,9 +51,9 @@ func TestHandleGovernanceProposalIdentifierForms(t *testing.T) {
 	}{
 		{"proposal", func(n *mockNode) {
 			n.proposal.value = GovernanceProposalDetailInfo{
-				GovernanceProposalInfo: GovernanceProposalInfo{ID: id, TxHash: hexOf(fill32(0xab)), CertIndex: 3, GovernanceType: "info_action"},
-				Description:            []byte(`{"tag":"InfoAction"}`),
-				Deposit:                "100", ReturnAddress: "stake_test1x", Expiration: 9,
+				ID: id, TxHash: hexOf(fill32(0xab)), CertIndex: 3, GovernanceType: "info_action",
+				Description: []byte(`{"tag":"InfoAction"}`),
+				Deposit:     "100", ReturnAddress: "stake_test1x", Expiration: 9,
 			}
 		}, func(n *mockNode) string { return n.proposal.key }, "",
 			`{"id":"` + id + `","tx_hash":"` + hexOf(fill32(0xab)) + `","cert_index":3,"governance_type":"info_action","governance_description":{"tag":"InfoAction"},"deposit":"100","return_address":"stake_test1x","ratified_epoch":null,"enacted_epoch":null,"dropped_epoch":null,"expired_epoch":null,"expiration":9}`},

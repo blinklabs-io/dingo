@@ -89,26 +89,24 @@ func newV4ContextFixture(
 	t.Helper()
 	const balance = uint64(100_000_000)
 	params := &gdijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-				Major: gdijkstra.MinProtocolVersionDijkstra,
-			},
-			MaxTxSize:                  16_384,
-			MaxValueSize:               5_000,
-			MinFeeRefScriptCostPerByte: &cbor.Rat{Rat: big.NewRat(1, 1)},
-			MaxTxExUnits: lcommon.ExUnits{
-				Steps:  50_000_000,
-				Memory: 50_000_000,
-			},
-			CollateralPercentage: 150,
-			MaxCollateralInputs:  3,
-			ExecutionCosts: lcommon.ExUnitPrice{
-				MemPrice:  &cbor.Rat{Rat: big.NewRat(1, 1)},
-				StepPrice: &cbor.Rat{Rat: big.NewRat(1, 1)},
-			},
-			CostModels: map[uint][]int64{
-				3: defaultMachineCostModel(t, lang.LanguageVersionV4),
-			},
+		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+			Major: gdijkstra.MinProtocolVersionDijkstra,
+		},
+		MaxTxSize:                  16_384,
+		MaxValueSize:               5_000,
+		MinFeeRefScriptCostPerByte: &cbor.Rat{Rat: big.NewRat(1, 1)},
+		MaxTxExUnits: lcommon.ExUnits{
+			Steps:  50_000_000,
+			Memory: 50_000_000,
+		},
+		CollateralPercentage: 150,
+		MaxCollateralInputs:  3,
+		ExecutionCosts: lcommon.ExUnitPrice{
+			MemPrice:  &cbor.Rat{Rat: big.NewRat(1, 1)},
+			StepPrice: &cbor.Rat{Rat: big.NewRat(1, 1)},
+		},
+		CostModels: map[uint][]int64{
+			3: defaultMachineCostModel(t, lang.LanguageVersionV4),
 		},
 		MaxRefScriptSizePerTx: 100_000,
 		RefScriptCostStride:   25_600,

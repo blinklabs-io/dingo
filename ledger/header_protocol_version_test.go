@@ -587,11 +587,9 @@ func TestLedgerStateValidateBlockHeaderProtocolVersion_DijkstraRejects(
 	ls := newLedgerStateForNetwork(t, "Mainnet", byron.MainnetProtocolMagic)
 	ls.activeEras = eras.ErasWithDijkstra
 	pp := &dijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-				Major: 12,
-				Minor: 0,
-			},
+		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+			Major: 12,
+			Minor: 0,
 		},
 	}
 	header := dijkstraHeaderWithMajor(t, 99)
@@ -668,11 +666,9 @@ func TestLedgerStateValidateBlockHeaderProtocolVersion_DijkstraMaximum(
 	ls.activeEras = eras.ErasWithDijkstra
 	maxMajor := eras.DijkstraEraDesc.MaxMajorVersion
 	pp := &dijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-				Major: eras.DijkstraEraDesc.MinMajorVersion,
-				Minor: 0,
-			},
+		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+			Major: eras.DijkstraEraDesc.MinMajorVersion,
+			Minor: 0,
 		},
 	}
 	require.NoError(t, ls.validateBlockHeaderProtocolVersion(

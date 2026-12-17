@@ -68,9 +68,7 @@ func TestNetworkStatusUsesLedgerSyncProgress(t *testing.T) {
 				}
 			})
 			rec := postJSON(t, h, "/network/status", NetworkRequest{
-				networkIdentifierField: networkIdentifierField{
-					NetworkIdentifier: testNetworkID(),
-				},
+				NetworkIdentifier: testNetworkID(),
 			})
 			resp := decodeResponse[NetworkStatusResponse](t, rec)
 			require.NotNil(t, resp.SyncStatus)
@@ -117,9 +115,7 @@ func TestNetworkOptions(t *testing.T) {
 	h := newTestHandler(t, newTestDeps())
 
 	rec := postJSON(t, h, "/network/options", NetworkRequest{
-		networkIdentifierField: networkIdentifierField{
-			NetworkIdentifier: testNetworkID(),
-		},
+		NetworkIdentifier: testNetworkID(),
 	})
 
 	resp := decodeResponse[NetworkOptionsResponse](t, rec)
@@ -150,9 +146,7 @@ func TestNetworkOptionsAdvertisesEveryError(t *testing.T) {
 	h := newTestHandler(t, newTestDeps())
 
 	rec := postJSON(t, h, "/network/options", NetworkRequest{
-		networkIdentifierField: networkIdentifierField{
-			NetworkIdentifier: testNetworkID(),
-		},
+		NetworkIdentifier: testNetworkID(),
 	})
 
 	resp := decodeResponse[NetworkOptionsResponse](t, rec)
@@ -183,9 +177,7 @@ func TestNetworkStatus(t *testing.T) {
 	h := newTestHandler(t, deps)
 
 	rec := postJSON(t, h, "/network/status", NetworkRequest{
-		networkIdentifierField: networkIdentifierField{
-			NetworkIdentifier: testNetworkID(),
-		},
+		NetworkIdentifier: testNetworkID(),
 	})
 
 	resp := decodeResponse[NetworkStatusResponse](t, rec)
@@ -229,9 +221,7 @@ func TestNetworkStatusSlotToTimeError(t *testing.T) {
 	h := newTestHandler(t, deps)
 
 	rec := postJSON(t, h, "/network/status", NetworkRequest{
-		networkIdentifierField: networkIdentifierField{
-			NetworkIdentifier: testNetworkID(),
-		},
+		NetworkIdentifier: testNetworkID(),
 	})
 
 	requireMeshError(t, rec, ErrInternal, http.StatusInternalServerError)
@@ -252,9 +242,7 @@ func TestNetworkValidationRejectsUnknownNetwork(t *testing.T) {
 				{Blockchain: blockchain, Network: "mainnet"},
 			} {
 				rec := postJSON(t, h, path, NetworkRequest{
-					networkIdentifierField: networkIdentifierField{
-						NetworkIdentifier: id,
-					},
+					NetworkIdentifier: id,
 				})
 				requireMeshError(
 					t,

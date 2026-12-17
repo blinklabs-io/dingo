@@ -26,7 +26,6 @@ import (
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/blinklabs-io/gouroboros/ledger/common"
-	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	mockconformance "github.com/blinklabs-io/ouroboros-mock/conformance"
 	mockledger "github.com/blinklabs-io/ouroboros-mock/ledger"
@@ -131,9 +130,7 @@ func TestDijkstraStateManagerEnactsDijkstraParameterChange(t *testing.T) {
 	defer func() { require.NoError(t, manager.Close()) }()
 
 	pparams := testutil.CompleteRats(&dijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			MinFeeA: 1,
-		},
+		MinFeeA: 1,
 	})
 	seedParams(t, manager, pparams)
 	manager.currentEpoch = 42

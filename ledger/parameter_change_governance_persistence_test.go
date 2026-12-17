@@ -237,13 +237,11 @@ func TestLedgerProcessBlockRejectsDijkstraParameterChangeProtocolVersionAndPersi
 	tx.WithProposalProcedures(proposal)
 
 	pparams := &gdijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-				Major: gdijkstra.MinProtocolVersionDijkstra,
-			},
-			MaxBlockBodySize:   100_000,
-			MaxBlockHeaderSize: 100_000,
+		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+			Major: gdijkstra.MinProtocolVersionDijkstra,
 		},
+		MaxBlockBodySize:   100_000,
+		MaxBlockHeaderSize: 100_000,
 	}
 	currentEra := eras.DijkstraEraDesc
 	nodeConfig := newTestShelleyGenesisCfg(t)

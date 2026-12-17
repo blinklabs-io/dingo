@@ -31,7 +31,6 @@ import (
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/blinklabs-io/gouroboros/ledger/babbage"
 	"github.com/blinklabs-io/gouroboros/ledger/common"
-	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
@@ -44,10 +43,8 @@ func newSubGovLedger(t *testing.T) (*LedgerState, *database.Database) {
 		db:         db,
 		activeEras: eras.ErasWithDijkstra,
 		currentPParams: &dijkstra.DijkstraProtocolParameters{
-			ConwayProtocolParameters: conway.ConwayProtocolParameters{
-				GovActionValidityPeriod: 20,
-				DRepInactivityPeriod:    20,
-			},
+			GovActionValidityPeriod: 20,
+			DRepInactivityPeriod:    20,
 		},
 		slotClock: NewSlotClock(
 			newMockSlotTimeProvider(time.Now(), time.Second, 100),
@@ -182,12 +179,10 @@ func applySubGovBlock(
 	t.Helper()
 	block := &dijkstra.DijkstraBlock{
 		BlockHeader: &dijkstra.DijkstraBlockHeader{
-			BabbageBlockHeader: babbage.BabbageBlockHeader{
-				Body: babbage.BabbageBlockHeaderBody{
-					BlockNumber:  slot,
-					Slot:         slot,
-					ProtoVersion: babbage.BabbageProtoVersion{Major: 12},
-				},
+			Body: babbage.BabbageBlockHeaderBody{
+				BlockNumber:  slot,
+				Slot:         slot,
+				ProtoVersion: babbage.BabbageProtoVersion{Major: 12},
 			},
 		},
 		BlockBody: dijkstra.DijkstraBlockBody{
@@ -500,12 +495,10 @@ func replaySubGovBlock(
 	t.Helper()
 	block := &dijkstra.DijkstraBlock{
 		BlockHeader: &dijkstra.DijkstraBlockHeader{
-			BabbageBlockHeader: babbage.BabbageBlockHeader{
-				Body: babbage.BabbageBlockHeaderBody{
-					BlockNumber:  slot,
-					Slot:         slot,
-					ProtoVersion: babbage.BabbageProtoVersion{Major: 12},
-				},
+			Body: babbage.BabbageBlockHeaderBody{
+				BlockNumber:  slot,
+				Slot:         slot,
+				ProtoVersion: babbage.BabbageProtoVersion{Major: 12},
 			},
 		},
 		BlockBody: dijkstra.DijkstraBlockBody{

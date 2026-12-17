@@ -72,9 +72,7 @@ func TestBodyReceiveExportPreservesNativeBoundariesAndLoss(t *testing.T) {
 			handshakeReply := ouroboros_mock.ConversationEntryHandshakeNtNResponse
 			if name == "compressed" {
 				message = &blockfetch.MsgCompressedBlocks{
-					MessageBase: protocol.MessageBase{
-						MessageType: blockfetch.MessageTypeCompressedBlocks,
-					},
+					MessageType: blockfetch.MessageTypeCompressedBlocks,
 					Encoding:    blockfetch.CompressionRaw,
 					EncodedData: wrapped,
 				}
@@ -85,9 +83,7 @@ func TestBodyReceiveExportPreservesNativeBoundariesAndLoss(t *testing.T) {
 						handshake.NewMsgAcceptVersion(
 							15,
 							protocol.VersionDataNtN13andUp{
-								VersionDataNtN11to12: protocol.VersionDataNtN11to12{
-									CborNetworkMagic: ouroboros_mock.MockNetworkMagic,
-								},
+								CborNetworkMagic: ouroboros_mock.MockNetworkMagic,
 							},
 						),
 					},

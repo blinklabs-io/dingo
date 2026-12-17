@@ -194,8 +194,8 @@ func TestConnectionTeardownReleasesChainsyncAndMempoolWaiters(t *testing.T) {
 		o.chainsyncServerAwaitNext(
 			ochainsync.CallbackContext{ConnectionId: rawConn.Id()},
 			observedDoneConnection{
-				connWithDone: connWithDone{conn: conn, done: done},
-				doneRead:     chainDoneRead,
+				conn: conn, done: done,
+				doneRead: chainDoneRead,
 			},
 			chainState,
 			nil,

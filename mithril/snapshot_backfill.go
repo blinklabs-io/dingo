@@ -365,12 +365,11 @@ func RunSnapshotBackfill(
 	if err != nil {
 		return ocommon.Point{}, err
 	}
-	snapshot := &SnapshotListItem{SnapshotBase: SnapshotBase{
+	snapshot := &SnapshotListItem{
 		Digest:          artifact.Hash,
 		Network:         artifact.Network,
 		Beacon:          artifact.Beacon,
-		CertificateHash: artifact.CertificateHash,
-	}}
+		CertificateHash: artifact.CertificateHash}
 	if resume && !repinned {
 		if err := pin.verifyResolved(snapshot); err != nil {
 			return ocommon.Point{}, err

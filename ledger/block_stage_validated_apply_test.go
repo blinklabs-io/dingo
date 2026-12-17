@@ -23,7 +23,6 @@ import (
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/gouroboros/ledger/babbage"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
-	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	gdijkstra "github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	omockledger "github.com/blinklabs-io/ouroboros-mock/ledger"
@@ -125,13 +124,11 @@ func processValidatedTestBlock(t *testing.T) *LedgerState {
 		return nil
 	}
 	pparams := &gdijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-				Major: gdijkstra.MinProtocolVersionDijkstra,
-			},
-			MaxBlockBodySize:   100_000,
-			MaxBlockHeaderSize: 100_000,
+		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+			Major: gdijkstra.MinProtocolVersionDijkstra,
 		},
+		MaxBlockBodySize:   100_000,
+		MaxBlockHeaderSize: 100_000,
 	}
 	nodeConfig := newTestShelleyGenesisCfg(t)
 	nodeConfig.ShelleyGenesis().NetworkId = "Testnet"
@@ -149,13 +146,11 @@ func processValidatedTestBlock(t *testing.T) *LedgerState {
 	ls.metrics.init(prometheus.NewRegistry())
 	block := &validityOutcomeTestBlock{
 		header: &gdijkstra.DijkstraBlockHeader{
-			BabbageBlockHeader: babbage.BabbageBlockHeader{
-				Body: babbage.BabbageBlockHeaderBody{
-					BlockNumber: 1,
-					Slot:        10,
-					ProtoVersion: babbage.BabbageProtoVersion{
-						Major: gdijkstra.MinProtocolVersionDijkstra,
-					},
+			Body: babbage.BabbageBlockHeaderBody{
+				BlockNumber: 1,
+				Slot:        10,
+				ProtoVersion: babbage.BabbageProtoVersion{
+					Major: gdijkstra.MinProtocolVersionDijkstra,
 				},
 			},
 		},

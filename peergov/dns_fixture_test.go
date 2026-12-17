@@ -78,10 +78,8 @@ func serveDNSResponse(
 	}
 	rcode, records := answer(request.Questions[0])
 	resp := dnsmessage.Message{
-		Header: dnsmessage.Header{
-			ID: request.ID, Response: true, Authoritative: true,
-			RecursionAvailable: true, RCode: rcode,
-		},
+		ID: request.ID, Response: true, Authoritative: true,
+		RecursionAvailable: true, RCode: rcode,
 		Questions: request.Questions,
 		Answers:   records,
 	}

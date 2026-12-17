@@ -89,7 +89,7 @@ func TestPParamsUpdateRejectsOutOfDomainUpdate(t *testing.T) {
 		t.Run("Dijkstra/Word32 above maximum", func(t *testing.T) {
 			t.Parallel()
 			current := &gdijkstra.DijkstraProtocolParameters{
-				ConwayProtocolParameters: conway.ConwayProtocolParameters{MaxTxSize: 16384},
+				MaxTxSize: 16384,
 			}
 			before := *current
 			update := gdijkstra.DijkstraProtocolParameterUpdate{MaxTxSize: &overWord32}

@@ -89,7 +89,7 @@ func TestChunkedRewardPrecomputeRejectsEarlierReadView(t *testing.T) {
 	const firstChunkPools = 100
 	ls, db := seedMultiPoolRewardPrecomputeFixture(t, firstChunkPools+1, 2, 7)
 	host := rewardPrecomputeReadHost{
-		engineHost: engineHost{ls: ls},
+		ls: ls,
 		db: rewardPrecomputeReadDB{
 			LedgerDB: ls.ledgerDB(),
 			// Simulate the generation change of a rollback while the

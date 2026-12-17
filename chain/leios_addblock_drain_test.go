@@ -84,12 +84,10 @@ func TestStandaloneBlockAddsDrainQueuedHeaderEvents(t *testing.T) {
 				c.AddVerifiedBlockHeader(
 					context.Background(),
 					announcingStreamHeader{
-						headerStreamHeader: headerStreamHeader{
-							hash:        blocks[0].Hash(),
-							prevHash:    blocks[0].PrevHash(),
-							blockNumber: blocks[0].BlockNumber(),
-							slot:        blocks[0].SlotNumber(),
-						},
+						hash:        blocks[0].Hash(),
+						prevHash:    blocks[0].PrevHash(),
+						blockNumber: blocks[0].BlockNumber(),
+						slot:        blocks[0].SlotNumber(),
 						ebHash: lcommon.NewBlake2b256(
 							[]byte("announced-eb"),
 						),
@@ -137,15 +135,13 @@ func TestStandaloneBlockAddsDrainQueuedHeaderEvents(t *testing.T) {
 func TestHeaderAnnouncementRequiresCryptoVerifiedHeader(t *testing.T) {
 	announcing := func(tag string, slot uint64) announcingStreamHeader {
 		return announcingStreamHeader{
-			headerStreamHeader: headerStreamHeader{
-				hash:        lcommon.NewBlake2b256([]byte(tag)),
-				prevHash:    lcommon.NewBlake2b256(nil),
-				blockNumber: 1,
-				slot:        slot,
-			},
-			ebHash:    lcommon.NewBlake2b256([]byte(tag + "-eb")),
-			ebSize:    4096,
-			announces: true,
+			hash:        lcommon.NewBlake2b256([]byte(tag)),
+			prevHash:    lcommon.NewBlake2b256(nil),
+			blockNumber: 1,
+			slot:        slot,
+			ebHash:      lcommon.NewBlake2b256([]byte(tag + "-eb")),
+			ebSize:      4096,
+			announces:   true,
 		}
 	}
 

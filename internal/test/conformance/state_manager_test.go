@@ -973,10 +973,8 @@ func TestCommitteeActionRatifiedNoConfidenceUsesMotionThresholdAndImplicitYes(
 	m.govState.RewardAccountBalances[credential] = 1_000_000
 
 	proposal := &conformance.ProposalState{
-		GovActionInfo: conformance.GovActionInfo{
-			ActionType: common.GovActionTypeNoConfidence,
-			Votes:      map[string]uint8{},
-		},
+		ActionType: common.GovActionTypeNoConfidence,
+		Votes:      map[string]uint8{},
 	}
 
 	txn := m.ldb.Begin(context.Background(), false)
@@ -1034,10 +1032,8 @@ func TestCommitteeActionRatifiedUpdateCommitteeKeepsNoConfidenceDenominatorOnly(
 	m.govState.RewardAccountBalances[credential] = 1_000_000
 
 	proposal := &conformance.ProposalState{
-		GovActionInfo: conformance.GovActionInfo{
-			ActionType: common.GovActionTypeUpdateCommittee,
-			Votes:      map[string]uint8{},
-		},
+		ActionType: common.GovActionTypeUpdateCommittee,
+		Votes:      map[string]uint8{},
 	}
 
 	txn := m.ldb.Begin(context.Background(), false)
@@ -1078,11 +1074,9 @@ func TestCommitteeActionRatifiedUpdateCommitteeUsesAbsentCommitteeThreshold(
 	m.govState.RewardAccountBalances[drepCredential] = 1_000_000
 
 	proposal := &conformance.ProposalState{
-		GovActionInfo: conformance.GovActionInfo{
-			ActionType: common.GovActionTypeUpdateCommittee,
-			Votes: map[string]uint8{
-				formatVoteKey(common.VoterTypeDRepKeyHash, drepHash): 1,
-			},
+		ActionType: common.GovActionTypeUpdateCommittee,
+		Votes: map[string]uint8{
+			formatVoteKey(common.VoterTypeDRepKeyHash, drepHash): 1,
 		},
 	}
 
@@ -1171,12 +1165,10 @@ func TestProcessEpochBoundaryRatifiesUpdateCommitteeWithoutCommitteeVote(
 
 	const govActionID = "e5e5e5e5#0"
 	m.govState.Proposals[govActionID] = &conformance.ProposalState{
-		GovActionInfo: conformance.GovActionInfo{
-			ActionType:     common.GovActionTypeUpdateCommittee,
-			SubmittedEpoch: 0,
-			ExpiresAfter:   10,
-			Votes:          votes,
-		},
+		ActionType:     common.GovActionTypeUpdateCommittee,
+		SubmittedEpoch: 0,
+		ExpiresAfter:   10,
+		Votes:          votes,
 	}
 
 	require.NoError(t, m.ProcessEpochBoundary(1))
@@ -1252,12 +1244,10 @@ func TestProcessEpochBoundaryRatifiesNoConfidenceWithoutCommitteeVote(
 
 	const govActionID = "f5f5f5f5#0"
 	m.govState.Proposals[govActionID] = &conformance.ProposalState{
-		GovActionInfo: conformance.GovActionInfo{
-			ActionType:     common.GovActionTypeNoConfidence,
-			SubmittedEpoch: 0,
-			ExpiresAfter:   10,
-			Votes:          votes,
-		},
+		ActionType:     common.GovActionTypeNoConfidence,
+		SubmittedEpoch: 0,
+		ExpiresAfter:   10,
+		Votes:          votes,
 	}
 
 	require.NoError(t, m.ProcessEpochBoundary(1))
@@ -1303,12 +1293,10 @@ func TestProcessEpochBoundaryRatifiesNoConfidenceWithNoExplicitVotes(
 
 	const govActionID = "fbfbfbfb#0"
 	m.govState.Proposals[govActionID] = &conformance.ProposalState{
-		GovActionInfo: conformance.GovActionInfo{
-			ActionType:     common.GovActionTypeNoConfidence,
-			SubmittedEpoch: 0,
-			ExpiresAfter:   10,
-			Votes:          map[string]uint8{},
-		},
+		ActionType:     common.GovActionTypeNoConfidence,
+		SubmittedEpoch: 0,
+		ExpiresAfter:   10,
+		Votes:          map[string]uint8{},
 	}
 
 	require.NoError(t, m.ProcessEpochBoundary(1))
@@ -1363,10 +1351,8 @@ func TestCommitteeActionRatifiedRefusesDuringConwayBootstrap(t *testing.T) {
 	m.govState.RewardAccountBalances[credential] = 1_000_000
 
 	proposal := &conformance.ProposalState{
-		GovActionInfo: conformance.GovActionInfo{
-			ActionType: common.GovActionTypeNoConfidence,
-			Votes:      map[string]uint8{},
-		},
+		ActionType: common.GovActionTypeNoConfidence,
+		Votes:      map[string]uint8{},
 	}
 
 	txn := m.ldb.Begin(context.Background(), false)
@@ -1412,17 +1398,15 @@ func TestRatifyProposalsGatesTreasuryWithdrawalDuringConwayBootstrap(
 
 	const govActionID = "f7f7f7f7#0"
 	m.govState.Proposals[govActionID] = &conformance.ProposalState{
-		GovActionInfo: conformance.GovActionInfo{
-			ActionType:     common.GovActionTypeTreasuryWithdrawal,
-			SubmittedEpoch: 0,
-			ExpiresAfter:   10,
-			Votes: map[string]uint8{
-				formatVoteKey(
-					common.VoterTypeConstitutionalCommitteeHotKeyHash,
-					testHash28(0xf8),
-				): 1,
-				formatVoteKey(common.VoterTypeDRepKeyHash, testHash28(0xf9)): 1,
-			},
+		ActionType:     common.GovActionTypeTreasuryWithdrawal,
+		SubmittedEpoch: 0,
+		ExpiresAfter:   10,
+		Votes: map[string]uint8{
+			formatVoteKey(
+				common.VoterTypeConstitutionalCommitteeHotKeyHash,
+				testHash28(0xf8),
+			): 1,
+			formatVoteKey(common.VoterTypeDRepKeyHash, testHash28(0xf9)): 1,
 		},
 	}
 
@@ -1479,15 +1463,13 @@ func TestCommitteeActionRatifiedRefusesUpdateCommitteeOverTermLimit(
 
 	const currentEpoch = 5
 	proposal := &conformance.ProposalState{
-		GovActionInfo: conformance.GovActionInfo{
-			ActionType: common.GovActionTypeUpdateCommittee,
-			Votes:      map[string]uint8{},
-			ProposedMembersByCredential: map[mockledger.RewardAccountKey]uint64{
-				{
-					CredType:   common.CredentialTypeAddrKeyHash,
-					Credential: testHash28(0xfc),
-				}: currentEpoch + 100, // 100 > CommitteeTermLimit (5)
-			},
+		ActionType: common.GovActionTypeUpdateCommittee,
+		Votes:      map[string]uint8{},
+		ProposedMembersByCredential: map[mockledger.RewardAccountKey]uint64{
+			{
+				CredType:   common.CredentialTypeAddrKeyHash,
+				Credential: testHash28(0xfc),
+			}: currentEpoch + 100, // 100 > CommitteeTermLimit (5)
 		},
 	}
 
@@ -1554,11 +1536,9 @@ func TestCommitteeActionRatifiedUsesPassedEpochNotManagerField(t *testing.T) {
 	m.govState.RewardAccountBalances[drepStakeCredential] = 1_000_000
 
 	proposal := &conformance.ProposalState{
-		GovActionInfo: conformance.GovActionInfo{
-			ActionType: common.GovActionTypeNoConfidence,
-			Votes: map[string]uint8{
-				formatVoteKey(common.VoterTypeDRepKeyHash, drepCredentialHash): 1,
-			},
+		ActionType: common.GovActionTypeNoConfidence,
+		Votes: map[string]uint8{
+			formatVoteKey(common.VoterTypeDRepKeyHash, drepCredentialHash): 1,
 		},
 	}
 
@@ -1654,26 +1634,22 @@ func TestCommitteeActionRatifiedIncludesProposalDepositInSPOStake(
 	// pool's delegator. Large enough to invert the SPO ratio if counted.
 	depositReturnAccount := silentPoolDelegator
 	m.govState.Proposals["dddddddd#0"] = &conformance.ProposalState{
-		GovActionInfo: conformance.GovActionInfo{
-			ActionType:     common.GovActionTypeInfo,
-			SubmittedEpoch: 0,
-			ExpiresAfter:   4,
-			Votes:          map[string]uint8{},
-			Deposit:        3_000_000,
-			ReturnAccount:  &depositReturnAccount,
-		},
+		ActionType:     common.GovActionTypeInfo,
+		SubmittedEpoch: 0,
+		ExpiresAfter:   4,
+		Votes:          map[string]uint8{},
+		Deposit:        3_000_000,
+		ReturnAccount:  &depositReturnAccount,
 	}
 
 	proposal := &conformance.ProposalState{
-		GovActionInfo: conformance.GovActionInfo{
-			ActionType:   common.GovActionTypeNoConfidence,
-			ExpiresAfter: 10,
-			Votes: map[string]uint8{
-				formatVoteKey(
-					common.VoterTypeStakingPoolKeyHash,
-					yesPoolHash,
-				): 1,
-			},
+		ActionType:   common.GovActionTypeNoConfidence,
+		ExpiresAfter: 10,
+		Votes: map[string]uint8{
+			formatVoteKey(
+				common.VoterTypeStakingPoolKeyHash,
+				yesPoolHash,
+			): 1,
 		},
 	}
 

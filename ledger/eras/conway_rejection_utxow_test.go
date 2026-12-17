@@ -129,11 +129,9 @@ func TestValidateConwayRequiredRedeemersNamesPurposeItem(t *testing.T) {
 	scriptRewardRaw, err := scriptReward.Bytes()
 	require.NoError(t, err)
 	tx := &mockConwayFeeTx{
-		mockFeeTx: mockFeeTx{
-			txType: txTypeAlonzo,
-			witnesses: &mockWitnessSet{
-				plutusV2Scripts: []lcommon.PlutusV2Script{plutusScript},
-			},
+		txType: txTypeAlonzo,
+		witnesses: &mockWitnessSet{
+			plutusV2Scripts: []lcommon.PlutusV2Script{plutusScript},
 		},
 		withdrawals: map[*lcommon.Address]*big.Int{
 			keyReward:    big.NewInt(1),

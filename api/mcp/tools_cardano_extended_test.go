@@ -348,12 +348,10 @@ func TestProtocolParameterEraUnits(t *testing.T) {
 		{
 			"Dijkstra",
 			&dijkstra.DijkstraProtocolParameters{
-				ConwayProtocolParameters: conway.ConwayProtocolParameters{
-					MinFeeA:        44,
-					MinFeeB:        155381,
-					KeyDeposit:     2000000,
-					AdaPerUtxoByte: 4310,
-				},
+				MinFeeA:        44,
+				MinFeeB:        155381,
+				KeyDeposit:     2000000,
+				AdaPerUtxoByte: 4310,
 			},
 			"`coins_per_utxo_byte` (min UTxO cost) | 4310 Lovelace/byte |",
 			"coins_per_utxo_word",

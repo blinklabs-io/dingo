@@ -27,7 +27,6 @@ import (
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger/babbage"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
-	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
@@ -53,12 +52,10 @@ func TestBackfillProcessBlockTxsBatchedFlushesDijkstraGovernanceLevels(
 
 	block := &dijkstra.DijkstraBlock{
 		BlockHeader: &dijkstra.DijkstraBlockHeader{
-			BabbageBlockHeader: babbage.BabbageBlockHeader{
-				Body: babbage.BabbageBlockHeaderBody{
-					BlockNumber:  1,
-					Slot:         1000,
-					ProtoVersion: babbage.BabbageProtoVersion{Major: 12},
-				},
+			Body: babbage.BabbageBlockHeaderBody{
+				BlockNumber:  1,
+				Slot:         1000,
+				ProtoVersion: babbage.BabbageProtoVersion{Major: 12},
 			},
 		},
 		BlockBody: dijkstra.DijkstraBlockBody{
@@ -86,10 +83,8 @@ func TestBackfillProcessBlockTxsBatchedFlushesDijkstraGovernanceLevels(
 		ComputeOffsets(blockCbor, block)
 	require.NoError(t, err)
 	pparams := &dijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			GovActionValidityPeriod: 20,
-			DRepInactivityPeriod:    20,
-		},
+		GovActionValidityPeriod: 20,
+		DRepInactivityPeriod:    20,
 	}
 	acc := db.NewBatchAccumulator()
 	txn := db.Transaction(context.Background(), true)

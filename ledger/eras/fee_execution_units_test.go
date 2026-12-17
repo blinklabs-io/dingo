@@ -248,15 +248,13 @@ func feeTestDijkstraTx(
 
 func feeTestDijkstraPParams() *gdijkstra.DijkstraProtocolParameters {
 	return &gdijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-				Major: gdijkstra.MinProtocolVersionDijkstra,
-			},
-			MinFeeA:        feeTestMinFeeA,
-			MinFeeB:        feeTestMinFeeB,
-			MaxTxSize:      16_384,
-			ExecutionCosts: feeTestPrices(),
+		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+			Major: gdijkstra.MinProtocolVersionDijkstra,
 		},
+		MinFeeA:        feeTestMinFeeA,
+		MinFeeB:        feeTestMinFeeB,
+		MaxTxSize:      16_384,
+		ExecutionCosts: feeTestPrices(),
 	}
 }
 

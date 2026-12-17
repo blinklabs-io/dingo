@@ -107,13 +107,11 @@ func buildBodySizedChain(
 		require.NoError(
 			t,
 			testChain.AddBlockHeader(context.Background(), bodySizedMockHeader{
-				mockHeader: mockHeader{
-					hash:        hash,
-					prevHash:    prevHash,
-					blockNumber: uint64(i + 1),
-					slot:        uint64(i + 1),
-				},
-				bodySize: bodySize,
+				hash:        hash,
+				prevHash:    prevHash,
+				blockNumber: uint64(i + 1),
+				slot:        uint64(i + 1),
+				bodySize:    bodySize,
 			}),
 		)
 		prevHash = hash
@@ -4047,14 +4045,12 @@ func TestRecordPeerHeaderHistoryBoundsRetainedBytes(t *testing.T) {
 			prevHash = testHashBytes(fmt.Sprintf("budget-header-%d", i-1))
 		}
 		header := sizedMockHeader{
-			mockHeader: mockHeader{
-				hash:        lcommon.NewBlake2b256(hash),
-				prevHash:    lcommon.NewBlake2b256(prevHash),
-				blockNumber: fixture.currentTip.BlockNumber + uint64(i) + 1,
-				// At the tip, so the history is applied and gets only the
-				// per-connection budget.
-				slot: fixture.currentTip.Point.Slot,
-			},
+			hash:        lcommon.NewBlake2b256(hash),
+			prevHash:    lcommon.NewBlake2b256(prevHash),
+			blockNumber: fixture.currentTip.BlockNumber + uint64(i) + 1,
+			// At the tip, so the history is applied and gets only the
+			// per-connection budget.
+			slot: fixture.currentTip.Point.Slot,
 			cbor: bytes.Repeat([]byte{0x01}, 2048),
 		}
 		fixture.ls.recordPeerHeaderHistory(ChainsyncEvent{
@@ -5810,28 +5806,26 @@ func newTestDijkstraBlockCbor(
 	var issuer lcommon.IssuerVkey
 	issuer[0] = issuerFirstByte
 	header := &dijkstra.DijkstraBlockHeader{
-		BabbageBlockHeader: babbage.BabbageBlockHeader{
-			Body: babbage.BabbageBlockHeaderBody{
-				BlockNumber: blockNumber,
-				Slot:        slot,
-				IssuerVkey:  issuer,
-				VrfResult: lcommon.VrfResult{
-					Output: vrfOutput,
-					Proof:  make([]byte, 80),
-				},
-				VrfKey:        make([]byte, 32),
-				BlockBodyHash: body.Hash(),
-				OpCert: babbage.BabbageOpCert{
-					HotVkey:        make([]byte, 32),
-					SequenceNumber: opCertSeqNo,
-					Signature:      make([]byte, 64),
-				},
-				ProtoVersion: babbage.BabbageProtoVersion{
-					Major: dijkstra.MinProtocolVersionDijkstra,
-				},
+		Body: babbage.BabbageBlockHeaderBody{
+			BlockNumber: blockNumber,
+			Slot:        slot,
+			IssuerVkey:  issuer,
+			VrfResult: lcommon.VrfResult{
+				Output: vrfOutput,
+				Proof:  make([]byte, 80),
 			},
-			Signature: make([]byte, 448),
+			VrfKey:        make([]byte, 32),
+			BlockBodyHash: body.Hash(),
+			OpCert: babbage.BabbageOpCert{
+				HotVkey:        make([]byte, 32),
+				SequenceNumber: opCertSeqNo,
+				Signature:      make([]byte, 64),
+			},
+			ProtoVersion: babbage.BabbageProtoVersion{
+				Major: dijkstra.MinProtocolVersionDijkstra,
+			},
 		},
+		Signature: make([]byte, 448),
 	}
 	block := &dijkstra.DijkstraBlock{BlockHeader: header, BlockBody: body}
 	cborData, err := block.MarshalCBOR()
@@ -5974,14 +5968,12 @@ func TestCompareIncomingHeaderToLocalTip_Dijkstra(t *testing.T) {
 			)
 
 			incomingHeader := &dijkstra.DijkstraBlockHeader{
-				BabbageBlockHeader: babbage.BabbageBlockHeader{
-					Body: babbage.BabbageBlockHeaderBody{
-						BlockNumber: blockNumber,
-						Slot:        tc.incomingSlot,
-						VrfResult:   lcommon.VrfResult{Output: tc.incomingVRF},
-						OpCert: babbage.BabbageOpCert{
-							SequenceNumber: 3,
-						},
+				Body: babbage.BabbageBlockHeaderBody{
+					BlockNumber: blockNumber,
+					Slot:        tc.incomingSlot,
+					VrfResult:   lcommon.VrfResult{Output: tc.incomingVRF},
+					OpCert: babbage.BabbageOpCert{
+						SequenceNumber: 3,
 					},
 				},
 			}
@@ -20449,14 +20441,12 @@ func announcingHeader(
 	ebHash lcommon.Blake2b256,
 ) announcingMockHeader {
 	return announcingMockHeader{
-		mockHeader: mockHeader{
-			hash:        lcommon.NewBlake2b256([]byte(name)),
-			prevHash:    prevHash,
-			blockNumber: blockNumber,
-			slot:        slot,
-		},
-		ebHash: ebHash,
-		ebSize: 4096,
+		hash:        lcommon.NewBlake2b256([]byte(name)),
+		prevHash:    prevHash,
+		blockNumber: blockNumber,
+		slot:        slot,
+		ebHash:      ebHash,
+		ebSize:      4096,
 	}
 }
 

@@ -427,15 +427,13 @@ func drepDetailFromSQL(
 		return nil, err
 	}
 	return &drepRead{
-		Drep: models.Drep{
-			AnchorURL:         anchorURL.String,
-			AnchorHash:        anchorHash,
-			AddedSlot:         uint64(max(addedSlot, 0)),
-			LastActivityEpoch: uint64(max(lastAct, 0)),
-			ExpiryEpoch:       uint64(max(expiry, 0)),
-			Active:            active,
-		},
-		anchorValid: anchorURL.Valid,
+		AnchorURL:         anchorURL.String,
+		AnchorHash:        anchorHash,
+		AddedSlot:         uint64(max(addedSlot, 0)),
+		LastActivityEpoch: uint64(max(lastAct, 0)),
+		ExpiryEpoch:       uint64(max(expiry, 0)),
+		Active:            active,
+		anchorValid:       anchorURL.Valid,
 	}, nil
 }
 

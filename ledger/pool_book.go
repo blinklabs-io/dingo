@@ -701,9 +701,7 @@ func (b *poolBook) retiring(
 			return nil
 		}
 		rows = append(rows, row{
-			PoolRetiringRow: models.PoolRetiringRow{
-				PoolKeyHash: pool, Epoch: ret.RetiringEpoch,
-			},
+			PoolKeyHash: pool, Epoch: ret.RetiringEpoch,
 			slot: ret.Slot, pos: ret.Position,
 		})
 		return nil

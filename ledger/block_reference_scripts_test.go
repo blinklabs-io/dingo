@@ -211,11 +211,9 @@ func TestDijkstraBlockReferenceScriptCustomLimitAdmission(t *testing.T) {
 				block.BlockBody.InvalidTransactions = []uint{1}
 			}
 			pp := &dijkstra.DijkstraProtocolParameters{
-				ConwayProtocolParameters: conway.ConwayProtocolParameters{
-					MaxBlockBodySize: 2000000, MaxBlockHeaderSize: 100000,
-					ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-						Major: 12,
-					},
+				MaxBlockBodySize: 2000000, MaxBlockHeaderSize: 100000,
+				ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+					Major: 12,
 				},
 				MaxRefScriptSizePerBlock: 120,
 				MaxRefScriptSizePerTx:    100,
@@ -598,10 +596,8 @@ func TestBlockReferenceScriptAggregateReusesPrefetchedUtxos(t *testing.T) {
 			name: "dijkstra",
 			desc: eras.DijkstraEraDesc,
 			pp: &dijkstra.DijkstraProtocolParameters{
-				ConwayProtocolParameters: conway.ConwayProtocolParameters{
-					MaxBlockBodySize: 2_000_000, MaxBlockHeaderSize: 100_000,
-					ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{Major: 12},
-				},
+				MaxBlockBodySize: 2_000_000, MaxBlockHeaderSize: 100_000,
+				ProtocolVersion:          lcommon.ProtocolParametersProtocolVersion{Major: 12},
 				MaxRefScriptSizePerBlock: 120,
 				MaxRefScriptSizePerTx:    100,
 			},

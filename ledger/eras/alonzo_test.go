@@ -358,11 +358,9 @@ func TestRequiredCostModelWiringMissingEntryFailsClosed(t *testing.T) {
 		spendInput := newTestInput(0x01, 0)
 		addr := newTestScriptAddress(t, script)
 		tx := &mockConwayFeeTx{
-			mockFeeTx: mockFeeTx{
-				txType:    txTypeAlonzo,
-				witnesses: witnesses,
-			},
-			inputs: []lcommon.TransactionInput{spendInput},
+			txType:    txTypeAlonzo,
+			witnesses: witnesses,
+			inputs:    []lcommon.TransactionInput{spendInput},
 		}
 		ls := newMockLedgerState()
 		ls.addUtxo(
@@ -538,10 +536,8 @@ func TestRequiredCostModelWiringMissingEntryFailsClosed(t *testing.T) {
 				},
 			)
 			return &mockConwayFeeTx{
-				mockFeeTx: mockFeeTx{
-					txType:    txTypeAlonzo,
-					witnesses: witnesses,
-				},
+				txType:    txTypeAlonzo,
+				witnesses: witnesses,
 				assetMint: &assetMint,
 			}
 		}

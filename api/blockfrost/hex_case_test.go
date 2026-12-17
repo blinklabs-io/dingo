@@ -56,7 +56,7 @@ func TestHandleUpperCaseHexPathIsNotFound(t *testing.T) {
 		n.datumJSON = []byte(`{"int":1}`)
 		n.datumCBOR = "01"
 		n.proposal.value = GovernanceProposalDetailInfo{
-			GovernanceProposalInfo: GovernanceProposalInfo{TxHash: txHash},
+			TxHash: txHash,
 		}
 		n.proposalVotes.items = []GovernanceProposalVoteInfo{{TxHash: txHash, Vote: "yes"}}
 		n.proposalVotes.total = 1

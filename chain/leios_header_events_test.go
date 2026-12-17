@@ -191,15 +191,13 @@ func TestClearHeadersQueuesHeaderInvalidation(t *testing.T) {
 	require.NoError(
 		t,
 		c.AddVerifiedBlockHeader(context.Background(), announcingStreamHeader{
-			headerStreamHeader: headerStreamHeader{
-				hash:        lcommon.NewBlake2b256([]byte("hdr-1")),
-				prevHash:    lcommon.NewBlake2b256(nil),
-				blockNumber: 1,
-				slot:        577,
-			},
-			ebHash:    lcommon.NewBlake2b256([]byte("announced-eb")),
-			ebSize:    4096,
-			announces: true,
+			hash:        lcommon.NewBlake2b256([]byte("hdr-1")),
+			prevHash:    lcommon.NewBlake2b256(nil),
+			blockNumber: 1,
+			slot:        577,
+			ebHash:      lcommon.NewBlake2b256([]byte("announced-eb")),
+			ebSize:      4096,
+			announces:   true,
 		}),
 	)
 	c.ClearHeaders()
@@ -248,26 +246,22 @@ func TestRollbackToQueuedHeaderInvalidatesLaterHeaders(t *testing.T) {
 	defer bus.Unsubscribe(chain.ChainHeaderEventType, subId)
 
 	first := announcingStreamHeader{
-		headerStreamHeader: headerStreamHeader{
-			hash:        lcommon.NewBlake2b256([]byte("hdr-1")),
-			prevHash:    lcommon.NewBlake2b256(nil),
-			blockNumber: 1,
-			slot:        577,
-		},
-		ebHash:    lcommon.NewBlake2b256([]byte("eb-1")),
-		ebSize:    4096,
-		announces: true,
+		hash:        lcommon.NewBlake2b256([]byte("hdr-1")),
+		prevHash:    lcommon.NewBlake2b256(nil),
+		blockNumber: 1,
+		slot:        577,
+		ebHash:      lcommon.NewBlake2b256([]byte("eb-1")),
+		ebSize:      4096,
+		announces:   true,
 	}
 	second := announcingStreamHeader{
-		headerStreamHeader: headerStreamHeader{
-			hash:        lcommon.NewBlake2b256([]byte("hdr-2")),
-			prevHash:    first.hash,
-			blockNumber: 2,
-			slot:        578,
-		},
-		ebHash:    lcommon.NewBlake2b256([]byte("eb-2")),
-		ebSize:    4096,
-		announces: true,
+		hash:        lcommon.NewBlake2b256([]byte("hdr-2")),
+		prevHash:    first.hash,
+		blockNumber: 2,
+		slot:        578,
+		ebHash:      lcommon.NewBlake2b256([]byte("eb-2")),
+		ebSize:      4096,
+		announces:   true,
 	}
 	require.NoError(t, c.AddVerifiedBlockHeader(context.Background(), first))
 	require.NoError(t, c.AddVerifiedBlockHeader(context.Background(), second))
@@ -318,26 +312,22 @@ func TestRollbackInvalidationRoutedThroughSequencer(t *testing.T) {
 	defer bus.Unsubscribe(chain.ChainHeaderEventType, subId)
 
 	first := announcingStreamHeader{
-		headerStreamHeader: headerStreamHeader{
-			hash:        lcommon.NewBlake2b256([]byte("hdr-1")),
-			prevHash:    lcommon.NewBlake2b256(nil),
-			blockNumber: 1,
-			slot:        577,
-		},
-		ebHash:    lcommon.NewBlake2b256([]byte("eb-1")),
-		ebSize:    4096,
-		announces: true,
+		hash:        lcommon.NewBlake2b256([]byte("hdr-1")),
+		prevHash:    lcommon.NewBlake2b256(nil),
+		blockNumber: 1,
+		slot:        577,
+		ebHash:      lcommon.NewBlake2b256([]byte("eb-1")),
+		ebSize:      4096,
+		announces:   true,
 	}
 	second := announcingStreamHeader{
-		headerStreamHeader: headerStreamHeader{
-			hash:        lcommon.NewBlake2b256([]byte("hdr-2")),
-			prevHash:    first.hash,
-			blockNumber: 2,
-			slot:        578,
-		},
-		ebHash:    lcommon.NewBlake2b256([]byte("eb-2")),
-		ebSize:    4096,
-		announces: true,
+		hash:        lcommon.NewBlake2b256([]byte("hdr-2")),
+		prevHash:    first.hash,
+		blockNumber: 2,
+		slot:        578,
+		ebHash:      lcommon.NewBlake2b256([]byte("eb-2")),
+		ebSize:      4096,
+		announces:   true,
 	}
 
 	// Two real blocks, so the rollback below takes the block-removal path
@@ -394,15 +384,13 @@ func TestRollbackInvalidationRoutedThroughSequencer(t *testing.T) {
 	// Queued after the rollback. If the invalidation were published inline
 	// rather than sequenced, it could land either side of this.
 	third := announcingStreamHeader{
-		headerStreamHeader: headerStreamHeader{
-			hash:        lcommon.NewBlake2b256([]byte("hdr-3")),
-			prevHash:    blocks[0].Hash(),
-			blockNumber: blocks[0].BlockNumber() + 1,
-			slot:        blocks[0].SlotNumber() + 1,
-		},
-		ebHash:    lcommon.NewBlake2b256([]byte("eb-3")),
-		ebSize:    4096,
-		announces: true,
+		hash:        lcommon.NewBlake2b256([]byte("hdr-3")),
+		prevHash:    blocks[0].Hash(),
+		blockNumber: blocks[0].BlockNumber() + 1,
+		slot:        blocks[0].SlotNumber() + 1,
+		ebHash:      lcommon.NewBlake2b256([]byte("eb-3")),
+		ebSize:      4096,
+		announces:   true,
 	}
 	require.NoError(t, c.AddVerifiedBlockHeader(context.Background(), third))
 
@@ -495,26 +483,22 @@ func TestNonDeferredRollbackPublishesInvalidation(t *testing.T) {
 	defer bus.Unsubscribe(chain.ChainHeaderEventType, subId)
 
 	first := announcingStreamHeader{
-		headerStreamHeader: headerStreamHeader{
-			hash:        lcommon.NewBlake2b256([]byte("hdr-1")),
-			prevHash:    lcommon.NewBlake2b256(nil),
-			blockNumber: 1,
-			slot:        577,
-		},
-		ebHash:    lcommon.NewBlake2b256([]byte("eb-1")),
-		ebSize:    4096,
-		announces: true,
+		hash:        lcommon.NewBlake2b256([]byte("hdr-1")),
+		prevHash:    lcommon.NewBlake2b256(nil),
+		blockNumber: 1,
+		slot:        577,
+		ebHash:      lcommon.NewBlake2b256([]byte("eb-1")),
+		ebSize:      4096,
+		announces:   true,
 	}
 	second := announcingStreamHeader{
-		headerStreamHeader: headerStreamHeader{
-			hash:        lcommon.NewBlake2b256([]byte("hdr-2")),
-			prevHash:    first.hash,
-			blockNumber: 2,
-			slot:        578,
-		},
-		ebHash:    lcommon.NewBlake2b256([]byte("eb-2")),
-		ebSize:    4096,
-		announces: true,
+		hash:        lcommon.NewBlake2b256([]byte("hdr-2")),
+		prevHash:    first.hash,
+		blockNumber: 2,
+		slot:        578,
+		ebHash:      lcommon.NewBlake2b256([]byte("eb-2")),
+		ebSize:      4096,
+		announces:   true,
 	}
 	require.NoError(t, c.AddVerifiedBlockHeader(context.Background(), first))
 	require.NoError(t, c.AddVerifiedBlockHeader(context.Background(), second))
@@ -600,15 +584,13 @@ func TestAddLocalBlockInvalidatesDiscardedPeerHeaders(t *testing.T) {
 
 	// A peer header announcing an endorser block, queued on the tip.
 	peerHeader := announcingStreamHeader{
-		headerStreamHeader: headerStreamHeader{
-			hash:        lcommon.NewBlake2b256([]byte("peer-hdr")),
-			prevHash:    blocks[1].Hash(),
-			blockNumber: blocks[1].BlockNumber() + 1,
-			slot:        blocks[1].SlotNumber() + 1,
-		},
-		ebHash:    lcommon.NewBlake2b256([]byte("peer-eb")),
-		ebSize:    4096,
-		announces: true,
+		hash:        lcommon.NewBlake2b256([]byte("peer-hdr")),
+		prevHash:    blocks[1].Hash(),
+		blockNumber: blocks[1].BlockNumber() + 1,
+		slot:        blocks[1].SlotNumber() + 1,
+		ebHash:      lcommon.NewBlake2b256([]byte("peer-eb")),
+		ebSize:      4096,
+		announces:   true,
 	}
 	require.NoError(
 		t,
@@ -625,14 +607,11 @@ func TestAddLocalBlockInvalidatesDiscardedPeerHeaders(t *testing.T) {
 	// Forge on the same parent. The peer header is discarded, and the new
 	// tip is deliberately at a HIGHER slot than it, so a point-based rule
 	// alone would not name it.
-	local := localForgedBlock{announcingStreamHeader: announcingStreamHeader{
-		headerStreamHeader: headerStreamHeader{
-			hash:        lcommon.NewBlake2b256([]byte("local-hdr")),
-			prevHash:    blocks[1].Hash(),
-			blockNumber: blocks[1].BlockNumber() + 1,
-			slot:        peerHeader.slot + 10,
-		},
-	}}
+	local := localForgedBlock{
+		hash:        lcommon.NewBlake2b256([]byte("local-hdr")),
+		prevHash:    blocks[1].Hash(),
+		blockNumber: blocks[1].BlockNumber() + 1,
+		slot:        peerHeader.slot + 10}
 	require.NoError(t, c.AddLocalBlock(context.Background(), local))
 	require.Zero(t, c.HeaderCount(), "the local block discards peer headers")
 
@@ -693,15 +672,11 @@ func TestAddLocalBlockNonAnnouncingPublishesNoAnnouncement(t *testing.T) {
 	}
 	nonAnnouncingBlock := func(parent lcommon.Block) localForgedBlock {
 		return localForgedBlock{
-			announcingStreamHeader: announcingStreamHeader{
-				headerStreamHeader: headerStreamHeader{
-					hash:        lcommon.NewBlake2b256([]byte("local-hdr")),
-					prevHash:    parent.Hash(),
-					blockNumber: parent.BlockNumber() + 1,
-					slot:        parent.SlotNumber() + 1,
-				},
-				announces: false,
-			},
+			hash:        lcommon.NewBlake2b256([]byte("local-hdr")),
+			prevHash:    parent.Hash(),
+			blockNumber: parent.BlockNumber() + 1,
+			slot:        parent.SlotNumber() + 1,
+			announces:   false,
 		}
 	}
 
@@ -727,15 +702,13 @@ func TestAddLocalBlockNonAnnouncingPublishesNoAnnouncement(t *testing.T) {
 		func(t *testing.T) {
 			c, ch, blocks := newFixture(t)
 			peerHeader := announcingStreamHeader{
-				headerStreamHeader: headerStreamHeader{
-					hash:        lcommon.NewBlake2b256([]byte("peer-hdr")),
-					prevHash:    blocks[0].Hash(),
-					blockNumber: blocks[0].BlockNumber() + 1,
-					slot:        blocks[0].SlotNumber() + 1,
-				},
-				ebHash:    lcommon.NewBlake2b256([]byte("peer-eb")),
-				ebSize:    4096,
-				announces: true,
+				hash:        lcommon.NewBlake2b256([]byte("peer-hdr")),
+				prevHash:    blocks[0].Hash(),
+				blockNumber: blocks[0].BlockNumber() + 1,
+				slot:        blocks[0].SlotNumber() + 1,
+				ebHash:      lcommon.NewBlake2b256([]byte("peer-eb")),
+				ebSize:      4096,
+				announces:   true,
 			}
 			require.NoError(
 				t,
@@ -804,15 +777,13 @@ func TestAddLocalBlockAnnouncesItselfAfterInvalidation(t *testing.T) {
 	// A competing peer header at the slot the local block will occupy.
 	sameSlot := blocks[1].SlotNumber() + 1
 	peerHeader := announcingStreamHeader{
-		headerStreamHeader: headerStreamHeader{
-			hash:        lcommon.NewBlake2b256([]byte("peer-hdr")),
-			prevHash:    blocks[1].Hash(),
-			blockNumber: blocks[1].BlockNumber() + 1,
-			slot:        sameSlot,
-		},
-		ebHash:    lcommon.NewBlake2b256([]byte("peer-eb")),
-		ebSize:    4096,
-		announces: true,
+		hash:        lcommon.NewBlake2b256([]byte("peer-hdr")),
+		prevHash:    blocks[1].Hash(),
+		blockNumber: blocks[1].BlockNumber() + 1,
+		slot:        sameSlot,
+		ebHash:      lcommon.NewBlake2b256([]byte("peer-eb")),
+		ebSize:      4096,
+		announces:   true,
 	}
 	require.NoError(
 		t,
@@ -822,17 +793,14 @@ func TestAddLocalBlockAnnouncesItselfAfterInvalidation(t *testing.T) {
 	testutil.RequireReceive(t, ch, 2*time.Second, "peer announcement")
 
 	localEb := lcommon.NewBlake2b256([]byte("local-eb"))
-	local := localForgedBlock{announcingStreamHeader: announcingStreamHeader{
-		headerStreamHeader: headerStreamHeader{
-			hash:        lcommon.NewBlake2b256([]byte("local-hdr")),
-			prevHash:    blocks[1].Hash(),
-			blockNumber: blocks[1].BlockNumber() + 1,
-			slot:        sameSlot,
-		},
-		ebHash:    localEb,
-		ebSize:    4096,
-		announces: true,
-	}}
+	local := localForgedBlock{
+		hash:        lcommon.NewBlake2b256([]byte("local-hdr")),
+		prevHash:    blocks[1].Hash(),
+		blockNumber: blocks[1].BlockNumber() + 1,
+		slot:        sameSlot,
+		ebHash:      localEb,
+		ebSize:      4096,
+		announces:   true}
 	require.NoError(t, c.AddLocalBlock(context.Background(), local))
 
 	// Invalidation first, then the forged block's own announcement.
@@ -901,15 +869,13 @@ func TestForkChainPublishesNoEvents(t *testing.T) {
 	require.NoError(
 		t,
 		fork.AddVerifiedBlockHeader(ctx, announcingStreamHeader{
-			headerStreamHeader: headerStreamHeader{
-				hash:        lcommon.NewBlake2b256([]byte("fork-hdr")),
-				prevHash:    blocks[2].Hash(),
-				blockNumber: blocks[2].BlockNumber() + 1,
-				slot:        blocks[2].SlotNumber() + 1,
-			},
-			ebHash:    lcommon.NewBlake2b256([]byte("fork-eb")),
-			ebSize:    4096,
-			announces: true,
+			hash:        lcommon.NewBlake2b256([]byte("fork-hdr")),
+			prevHash:    blocks[2].Hash(),
+			blockNumber: blocks[2].BlockNumber() + 1,
+			slot:        blocks[2].SlotNumber() + 1,
+			ebHash:      lcommon.NewBlake2b256([]byte("fork-eb")),
+			ebSize:      4096,
+			announces:   true,
 		}),
 	)
 	fork.PublishPendingChainUpdates()

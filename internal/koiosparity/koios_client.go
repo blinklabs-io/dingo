@@ -2765,11 +2765,11 @@ func describeTxInfoDecodeFailure(body []byte, decodeErr error) error {
 // like "0-999/5000". Returns -1 on parse failure.
 func parseTotalFromContentRange(header string) int {
 	// Format: "start-end/total" or "*/total"
-	idx := strings.LastIndex(header, "/")
-	if idx < 0 {
+	_, after, ok := strings.CutLast(header, "/")
+	if !ok {
 		return -1
 	}
-	total, err := strconv.Atoi(header[idx+1:])
+	total, err := strconv.Atoi(after)
 	if err != nil {
 		return -1
 	}

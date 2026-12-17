@@ -1750,9 +1750,7 @@ func TestDrepInactivityFromPParams_DistinguishesUnavailableFromZero(
 		{
 			name: "dijkstra configured nonzero",
 			pparams: &dijkstra.DijkstraProtocolParameters{
-				ConwayProtocolParameters: conway.ConwayProtocolParameters{
-					DRepInactivityPeriod: 31,
-				},
+				DRepInactivityPeriod: 31,
 			},
 			wantPeriod: 31,
 			wantOK:     true,

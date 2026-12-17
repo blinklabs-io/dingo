@@ -1089,10 +1089,8 @@ func generateValidatedAlonzoForkChain(
 
 		block := &alonzo.AlonzoBlock{
 			BlockHeader: &alonzo.AlonzoBlockHeader{
-				ShelleyBlockHeader: shelley.ShelleyBlockHeader{
-					Body:      headerBody,
-					Signature: kesSig,
-				},
+				Body:      headerBody,
+				Signature: kesSig,
 			},
 		}
 		raw, err := cbor.Encode(block)

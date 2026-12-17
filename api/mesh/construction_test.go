@@ -106,10 +106,8 @@ func TestConstructionMetadataByronEraDescribesCause(t *testing.T) {
 
 func deriveRequest(pk *PublicKey) ConstructionDeriveRequest {
 	return ConstructionDeriveRequest{
-		networkIdentifierField: networkIdentifierField{
-			NetworkIdentifier: testNetworkID(),
-		},
-		PublicKey: pk,
+		NetworkIdentifier: testNetworkID(),
+		PublicKey:         pk,
 	}
 }
 
@@ -164,11 +162,9 @@ func TestConstructionDeriveMainnet(t *testing.T) {
 
 	rec := postJSON(t, h, "/construction/derive",
 		ConstructionDeriveRequest{
-			networkIdentifierField: networkIdentifierField{
-				NetworkIdentifier: &NetworkIdentifier{
-					Blockchain: blockchain,
-					Network:    "mainnet",
-				},
+			NetworkIdentifier: &NetworkIdentifier{
+				Blockchain: blockchain,
+				Network:    "mainnet",
 			},
 			PublicKey: &PublicKey{
 				HexBytes:  hexString(pub),
@@ -237,9 +233,7 @@ func TestConstructionPreprocess(t *testing.T) {
 
 	rec := postJSON(t, h, "/construction/preprocess",
 		ConstructionPreprocessRequest{
-			networkIdentifierField: networkIdentifierField{
-				NetworkIdentifier: testNetworkID(),
-			},
+			NetworkIdentifier: testNetworkID(),
 			Operations: []*Operation{
 				{
 					OperationIdentifier: &OperationIdentifier{},
@@ -288,9 +282,7 @@ func TestConstructionPreprocessNoOperations(t *testing.T) {
 
 	rec := postJSON(t, h, "/construction/preprocess",
 		ConstructionPreprocessRequest{
-			networkIdentifierField: networkIdentifierField{
-				NetworkIdentifier: testNetworkID(),
-			},
+			NetworkIdentifier: testNetworkID(),
 		},
 	)
 
@@ -303,9 +295,7 @@ func TestConstructionPreprocessNoOperations(t *testing.T) {
 
 func metadataRequest() ConstructionMetadataRequest {
 	return ConstructionMetadataRequest{
-		networkIdentifierField: networkIdentifierField{
-			NetworkIdentifier: testNetworkID(),
-		},
+		NetworkIdentifier: testNetworkID(),
 	}
 }
 
@@ -393,12 +383,10 @@ func payloadsRequest(
 	keys []*PublicKey,
 ) ConstructionPayloadsRequest {
 	return ConstructionPayloadsRequest{
-		networkIdentifierField: networkIdentifierField{
-			NetworkIdentifier: testNetworkID(),
-		},
-		Operations: ops,
-		Metadata:   metadata,
-		PublicKeys: keys,
+		NetworkIdentifier: testNetworkID(),
+		Operations:        ops,
+		Metadata:          metadata,
+		PublicKeys:        keys,
 	}
 }
 
@@ -798,9 +786,7 @@ func combineRequest(
 	sigs []*Signature,
 ) ConstructionCombineRequest {
 	return ConstructionCombineRequest{
-		networkIdentifierField: networkIdentifierField{
-			NetworkIdentifier: testNetworkID(),
-		},
+		NetworkIdentifier:   testNetworkID(),
 		UnsignedTransaction: unsigned,
 		Signatures:          sigs,
 	}
@@ -948,11 +934,9 @@ func parseRequest(
 	signed bool,
 ) ConstructionParseRequest {
 	return ConstructionParseRequest{
-		networkIdentifierField: networkIdentifierField{
-			NetworkIdentifier: testNetworkID(),
-		},
-		Transaction: tx,
-		Signed:      signed,
+		NetworkIdentifier: testNetworkID(),
+		Transaction:       tx,
+		Signed:            signed,
 	}
 }
 
@@ -1189,9 +1173,7 @@ func TestConstructionHash(t *testing.T) {
 
 	rec := postJSON(t, h, "/construction/hash",
 		ConstructionHashRequest{
-			networkIdentifierField: networkIdentifierField{
-				NetworkIdentifier: testNetworkID(),
-			},
+			NetworkIdentifier: testNetworkID(),
 			SignedTransaction: hexString(txCbor),
 		},
 	)
@@ -1217,9 +1199,7 @@ func TestConstructionHashInvalid(t *testing.T) {
 
 			rec := postJSON(t, h, "/construction/hash",
 				ConstructionHashRequest{
-					networkIdentifierField: networkIdentifierField{
-						NetworkIdentifier: testNetworkID(),
-					},
+					NetworkIdentifier: testNetworkID(),
 					SignedTransaction: tx,
 				},
 			)
@@ -1236,9 +1216,7 @@ func TestConstructionHashInvalid(t *testing.T) {
 
 func submitRequest(tx string) ConstructionSubmitRequest {
 	return ConstructionSubmitRequest{
-		networkIdentifierField: networkIdentifierField{
-			NetworkIdentifier: testNetworkID(),
-		},
+		NetworkIdentifier: testNetworkID(),
 		SignedTransaction: tx,
 	}
 }
@@ -1367,10 +1345,8 @@ func TestConstructionRoundTrip(t *testing.T) {
 	// preprocess -> the options a client feeds into metadata.
 	preRec := postJSON(t, h, "/construction/preprocess",
 		ConstructionPreprocessRequest{
-			networkIdentifierField: networkIdentifierField{
-				NetworkIdentifier: testNetworkID(),
-			},
-			Operations: ops,
+			NetworkIdentifier: testNetworkID(),
+			Operations:        ops,
 		},
 	)
 	pre := decodeResponse[ConstructionPreprocessResponse](t, preRec)
@@ -1379,10 +1355,8 @@ func TestConstructionRoundTrip(t *testing.T) {
 	// metadata -> suggested fee used for the body.
 	metaRec := postJSON(t, h, "/construction/metadata",
 		ConstructionMetadataRequest{
-			networkIdentifierField: networkIdentifierField{
-				NetworkIdentifier: testNetworkID(),
-			},
-			Options: pre.Options,
+			NetworkIdentifier: testNetworkID(),
+			Options:           pre.Options,
 		},
 	)
 	meta := decodeResponse[ConstructionMetadataResponse](t, metaRec)
@@ -1455,9 +1429,7 @@ func TestConstructionRoundTrip(t *testing.T) {
 	// hash and submit must agree on the transaction identifier.
 	hashRec := postJSON(t, h, "/construction/hash",
 		ConstructionHashRequest{
-			networkIdentifierField: networkIdentifierField{
-				NetworkIdentifier: testNetworkID(),
-			},
+			NetworkIdentifier: testNetworkID(),
 			SignedTransaction: com.SignedTransaction,
 		},
 	)
@@ -1603,8 +1575,8 @@ func TestConstructionRejectsNullElements(t *testing.T) {
 		want       *Error
 	}{
 		{"preprocess_operation", "/construction/preprocess", ConstructionPreprocessRequest{
-			networkIdentifierField: networkIdentifierField{NetworkIdentifier: testNetworkID()},
-			Operations:             []*Operation{nil},
+			NetworkIdentifier: testNetworkID(),
+			Operations:        []*Operation{nil},
 		}, ErrInvalidRequest},
 		{"payload_operation", "/construction/payloads", payloadsRequest([]*Operation{nil}, nil, nil), ErrInvalidRequest},
 		{"payload_public_key", "/construction/payloads", payloadsRequest(payloadOps(t, addr), map[string]any{"fee": "170000"}, []*PublicKey{nil}), ErrInvalidPublicKey},

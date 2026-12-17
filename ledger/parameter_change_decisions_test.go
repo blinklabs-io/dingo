@@ -185,14 +185,12 @@ func newParameterChangeFixture(
 
 	block := &gdijkstra.DijkstraBlock{
 		BlockHeader: &gdijkstra.DijkstraBlockHeader{
-			BabbageBlockHeader: babbage.BabbageBlockHeader{
-				Body: babbage.BabbageBlockHeaderBody{
-					BlockNumber: 1,
-					Slot:        parameterChangeBlockSlot,
-					PrevHash:    lcommon.NewBlake2b256(originHash),
-					ProtoVersion: babbage.BabbageProtoVersion{
-						Major: gdijkstra.MinProtocolVersionDijkstra,
-					},
+			Body: babbage.BabbageBlockHeaderBody{
+				BlockNumber: 1,
+				Slot:        parameterChangeBlockSlot,
+				PrevHash:    lcommon.NewBlake2b256(originHash),
+				ProtoVersion: babbage.BabbageProtoVersion{
+					Major: gdijkstra.MinProtocolVersionDijkstra,
 				},
 			},
 		},

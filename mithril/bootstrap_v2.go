@@ -758,16 +758,14 @@ func bootstrapV2(
 		// Synthesize a SnapshotListItem so downstream consumers
 		// (sync flow, metrics) stay backend-agnostic.
 		Snapshot: &SnapshotListItem{
-			SnapshotBase: SnapshotBase{
-				Digest:             artifact.Hash,
-				Network:            artifact.Network,
-				Beacon:             artifact.Beacon,
-				CertificateHash:    artifact.CertificateHash,
-				Size:               artifact.TotalDbSizeUncompressed,
-				AncillarySize:      artifact.Ancillary.SizeUncompressed,
-				CreatedAt:          artifact.CreatedAt,
-				CardanoNodeVersion: artifact.CardanoNodeVersion,
-			},
+			Digest:             artifact.Hash,
+			Network:            artifact.Network,
+			Beacon:             artifact.Beacon,
+			CertificateHash:    artifact.CertificateHash,
+			Size:               artifact.TotalDbSizeUncompressed,
+			AncillarySize:      artifact.Ancillary.SizeUncompressed,
+			CreatedAt:          artifact.CreatedAt,
+			CardanoNodeVersion: artifact.CardanoNodeVersion,
 		},
 		ImmutableDir:        immutableTree.Path(),
 		ImmutableRoot:       immutableTree.Root(),

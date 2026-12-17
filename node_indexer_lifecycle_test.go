@@ -637,8 +637,8 @@ func TestIndexerRollbackForTruncateHonoursTheUtxoSetRefusal(t *testing.T) {
 	err = n.rollbackIndexerForTruncate(
 		t.Context(), n.db, target,
 		lifecycle.WithTruncateUtxoSet(refusingUtxoSet{
-			TruncateUtxoSet: dblifecycle.TruncateUtxoSet{Store: set},
-			tip:             points[11],
+			Store: set,
+			tip:   points[11],
 		}),
 	)
 

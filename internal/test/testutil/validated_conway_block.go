@@ -355,10 +355,8 @@ func buildValidatedConwayBlockBytes(
 
 		block := &conway.ConwayBlock{
 			BlockHeader: &conway.ConwayBlockHeader{
-				BabbageBlockHeader: babbage.BabbageBlockHeader{
-					Body:      headerBody,
-					Signature: kesSig,
-				},
+				Body:      headerBody,
+				Signature: kesSig,
 			},
 		}
 		var raw []byte

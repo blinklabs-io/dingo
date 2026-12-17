@@ -406,8 +406,8 @@ func TestComputeScheduleUsesProviderLeaderSnapshotEpoch(t *testing.T) {
 	election := newSigmaAuditElection(
 		stake,
 		&gapEpochProvider{
-			sigmaAuditEpochProvider: sigmaAuditEpochProvider{floatCoeff: 0.05},
-			snapshotEpoch:           frozen,
+			floatCoeff:    0.05,
+			snapshotEpoch: frozen,
 		},
 		slog.New(slog.DiscardHandler),
 	)

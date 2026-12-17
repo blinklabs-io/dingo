@@ -85,12 +85,10 @@ func TestValidateTxConwayRejectsRedundantScriptWitness(t *testing.T) {
 					}
 				}
 				tx := &mockConwayFeeTx{
-					mockFeeTx: mockFeeTx{
-						txType:    txTypeAlonzo,
-						fee:       big.NewInt(0),
-						witnesses: witnesses,
-					},
-					inputs: []lcommon.TransactionInput{spend},
+					txType:    txTypeAlonzo,
+					fee:       big.NewInt(0),
+					witnesses: witnesses,
+					inputs:    []lcommon.TransactionInput{spend},
 				}
 				ls := newMockLedgerState()
 				ls.skipPhase2Validation = true

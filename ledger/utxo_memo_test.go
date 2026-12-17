@@ -401,13 +401,11 @@ func newIntraBlockDoubleSpendFixture(
 	}
 
 	pparams := &gdijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-				Major: gdijkstra.MinProtocolVersionDijkstra,
-			},
-			MaxBlockBodySize:   100_000,
-			MaxBlockHeaderSize: 100_000,
+		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+			Major: gdijkstra.MinProtocolVersionDijkstra,
 		},
+		MaxBlockBodySize:   100_000,
+		MaxBlockHeaderSize: 100_000,
 	}
 	nodeConfig := newTestShelleyGenesisCfg(t)
 	nodeConfig.ShelleyGenesis().NetworkId = "Testnet"
@@ -433,13 +431,11 @@ func newIntraBlockDoubleSpendFixture(
 	ls.publishSnapshotsLocked()
 	block := &validityOutcomeTestBlock{
 		header: &gdijkstra.DijkstraBlockHeader{
-			BabbageBlockHeader: babbage.BabbageBlockHeader{
-				Body: babbage.BabbageBlockHeaderBody{
-					BlockNumber: 1,
-					Slot:        10,
-					ProtoVersion: babbage.BabbageProtoVersion{
-						Major: gdijkstra.MinProtocolVersionDijkstra,
-					},
+			Body: babbage.BabbageBlockHeaderBody{
+				BlockNumber: 1,
+				Slot:        10,
+				ProtoVersion: babbage.BabbageProtoVersion{
+					Major: gdijkstra.MinProtocolVersionDijkstra,
 				},
 			},
 		},

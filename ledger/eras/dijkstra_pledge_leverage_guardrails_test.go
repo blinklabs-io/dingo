@@ -222,28 +222,26 @@ func newDijkstraGuardrailsTx(
 		t.Fatalf("unsupported guardrails script %T", script)
 	}
 	params := &gdijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-				Major: gdijkstra.MinProtocolVersionDijkstra,
-			},
-			MaxTxSize:                  16_384,
-			MaxValueSize:               5_000,
-			MinFeeRefScriptCostPerByte: &cbor.Rat{Rat: big.NewRat(1, 1)},
-			MaxTxExUnits: lcommon.ExUnits{
-				Steps:  10_000_000,
-				Memory: 1_000_000,
-			},
-			CollateralPercentage: 150,
-			MaxCollateralInputs:  3,
-			GovActionDeposit:     deposit,
-			ExecutionCosts: lcommon.ExUnitPrice{
-				MemPrice:  &cbor.Rat{Rat: big.NewRat(0, 1)},
-				StepPrice: &cbor.Rat{Rat: big.NewRat(0, 1)},
-			},
-			CostModels: map[uint][]int64{
-				2: defaultMachineCostModel(t, lang.LanguageVersionV3),
-				3: defaultMachineCostModel(t, lang.LanguageVersionV4),
-			},
+		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+			Major: gdijkstra.MinProtocolVersionDijkstra,
+		},
+		MaxTxSize:                  16_384,
+		MaxValueSize:               5_000,
+		MinFeeRefScriptCostPerByte: &cbor.Rat{Rat: big.NewRat(1, 1)},
+		MaxTxExUnits: lcommon.ExUnits{
+			Steps:  10_000_000,
+			Memory: 1_000_000,
+		},
+		CollateralPercentage: 150,
+		MaxCollateralInputs:  3,
+		GovActionDeposit:     deposit,
+		ExecutionCosts: lcommon.ExUnitPrice{
+			MemPrice:  &cbor.Rat{Rat: big.NewRat(0, 1)},
+			StepPrice: &cbor.Rat{Rat: big.NewRat(0, 1)},
+		},
+		CostModels: map[uint][]int64{
+			2: defaultMachineCostModel(t, lang.LanguageVersionV3),
+			3: defaultMachineCostModel(t, lang.LanguageVersionV4),
 		},
 		MaxRefScriptSizePerTx:   100_000,
 		RefScriptCostStride:     25_600,

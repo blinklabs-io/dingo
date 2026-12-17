@@ -41,10 +41,8 @@ func TestBlockSlotToTimeError(t *testing.T) {
 // blockRequest builds a /block request for the given identifier.
 func blockRequest(id *PartialBlockIdentifier) BlockRequest {
 	return BlockRequest{
-		networkIdentifierField: networkIdentifierField{
-			NetworkIdentifier: testNetworkID(),
-		},
-		BlockIdentifier: id,
+		NetworkIdentifier: testNetworkID(),
+		BlockIdentifier:   id,
 	}
 }
 
@@ -414,9 +412,7 @@ func blockTxRequest(
 	txHash string,
 ) BlockTransactionRequest {
 	req := BlockTransactionRequest{
-		networkIdentifierField: networkIdentifierField{
-			NetworkIdentifier: testNetworkID(),
-		},
+		NetworkIdentifier: testNetworkID(),
 	}
 	if blockHash != "" {
 		req.BlockIdentifier = &BlockIdentifier{Hash: blockHash}

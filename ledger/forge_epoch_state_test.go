@@ -155,9 +155,7 @@ func TestValidateBlockReferenceScriptsUsesTickedSession(t *testing.T) {
 	blockAt := func(slot uint64) *conway.ConwayBlock {
 		return &conway.ConwayBlock{
 			BlockHeader: &conway.ConwayBlockHeader{
-				BabbageBlockHeader: babbage.BabbageBlockHeader{
-					Body: babbage.BabbageBlockHeaderBody{Slot: slot},
-				},
+				Body: babbage.BabbageBlockHeaderBody{Slot: slot},
 			},
 			TransactionBodies: []conway.ConwayTransactionBody{{
 				TxReferenceInputs: cbor.NewSetType(
@@ -287,9 +285,7 @@ func TestValidateBlockReferenceScriptsUsesEnactedProtocolVersion(t *testing.T) {
 	blockAt := func(slot uint64) *conway.ConwayBlock {
 		block := &conway.ConwayBlock{
 			BlockHeader: &conway.ConwayBlockHeader{
-				BabbageBlockHeader: babbage.BabbageBlockHeader{
-					Body: babbage.BabbageBlockHeaderBody{Slot: slot},
-				},
+				Body: babbage.BabbageBlockHeaderBody{Slot: slot},
 			},
 			TransactionBodies: []conway.ConwayTransactionBody{{
 				TxOutputs: []babbage.BabbageTransactionOutput{
@@ -643,9 +639,7 @@ func TestValidateBlockReferenceScriptsWithinEpochDoesNotTakeWriter(
 func refScriptBlockAt(slot uint64) *conway.ConwayBlock {
 	return &conway.ConwayBlock{
 		BlockHeader: &conway.ConwayBlockHeader{
-			BabbageBlockHeader: babbage.BabbageBlockHeader{
-				Body: babbage.BabbageBlockHeaderBody{Slot: slot},
-			},
+			Body: babbage.BabbageBlockHeaderBody{Slot: slot},
 		},
 		TransactionBodies: []conway.ConwayTransactionBody{{
 			TxReferenceInputs: cbor.NewSetType(

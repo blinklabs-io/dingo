@@ -452,7 +452,7 @@ func BenchmarkLeiosSelectionReceipt(b *testing.B) {
 				txs[i] = bytes.Repeat([]byte{byte(i % 256)}, 600)
 			}
 			receipt := &leiosSelectionReceipt{ls: ls, generation: consensus.generation, parent: parent, slot: 10, blockNumber: 1, transactions: leiosSelectionDigest(txs)}
-			header := &dijkstra.DijkstraBlockHeader{BabbageBlockHeader: babbage.BabbageBlockHeader{Body: babbage.BabbageBlockHeaderBody{Slot: 10, BlockNumber: 1, PrevHash: lcommon.NewBlake2b256(parent)}}, LeiosHeaderExtension: []cbor.RawMessage{{0xf4}, {0xf6}}}
+			header := &dijkstra.DijkstraBlockHeader{Body: babbage.BabbageBlockHeaderBody{Slot: 10, BlockNumber: 1, PrevHash: lcommon.NewBlake2b256(parent)}, LeiosHeaderExtension: []cbor.RawMessage{{0xf4}, {0xf6}}}
 			require.True(b, receipt.MatchesLeiosAnnouncement(context.Background(), header, parent, txs))
 			b.ReportAllocs()
 			b.SetBytes(int64(count * 600))

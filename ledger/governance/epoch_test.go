@@ -1396,10 +1396,8 @@ func TestProcessEpochRatifiesConwayAndDijkstra(t *testing.T) {
 			pparams: func() lcommon.ProtocolParameters {
 				return testutil.CompleteRats(
 					&gdijkstra.DijkstraProtocolParameters{
-						ConwayProtocolParameters: conway.ConwayProtocolParameters{
-							ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-								Major: gdijkstra.MinProtocolVersionDijkstra,
-							},
+						ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+							Major: gdijkstra.MinProtocolVersionDijkstra,
 						},
 						MaxRefScriptSizePerBlock: 1_000,
 					},
@@ -1674,19 +1672,17 @@ func TestProcessEpochRatifiesAndEnactsDijkstraOnlyParameterChanges(
 			seedHardForkCommitteeAndSPOVotes(t, db, store, proposal)
 
 			pparams := &gdijkstra.DijkstraProtocolParameters{
-				ConwayProtocolParameters: conway.ConwayProtocolParameters{
-					ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-						Major: gdijkstra.MinProtocolVersionDijkstra,
-					},
-					MinCommitteeSize: 1,
-					PoolVotingThresholds: conway.PoolVotingThresholds{
-						PpSecurityGroup: newRat(1, 1),
-					},
-					DRepVotingThresholds: conway.DRepVotingThresholds{
-						PpNetworkGroup:  newRat(1, 1),
-						PpEconomicGroup: newRat(1, 1),
-						PpGovGroup:      newRat(1, 1),
-					},
+				ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+					Major: gdijkstra.MinProtocolVersionDijkstra,
+				},
+				MinCommitteeSize: 1,
+				PoolVotingThresholds: conway.PoolVotingThresholds{
+					PpSecurityGroup: newRat(1, 1),
+				},
+				DRepVotingThresholds: conway.DRepVotingThresholds{
+					PpNetworkGroup:  newRat(1, 1),
+					PpEconomicGroup: newRat(1, 1),
+					PpGovGroup:      newRat(1, 1),
 				},
 				MaxRefScriptSizePerBlock: 1_000,
 				MaxRefScriptSizePerTx:    500,

@@ -133,24 +133,22 @@ func rowBatchingBlockWithInvalid(
 	block := &conway.ConwayBlock{
 		InvalidTransactions: invalid,
 		BlockHeader: &conway.ConwayBlockHeader{
-			BabbageBlockHeader: babbage.BabbageBlockHeader{
-				Body: babbage.BabbageBlockHeaderBody{
-					BlockNumber: number,
-					Slot:        slot,
-					PrevHash:    prev,
-					VrfKey:      make([]byte, 32),
-					VrfResult: lcommon.VrfResult{
-						Output: make([]byte, 64),
-						Proof:  make([]byte, 80),
-					},
-					OpCert: babbage.BabbageOpCert{
-						HotVkey:   make([]byte, 32),
-						Signature: make([]byte, 64),
-					},
-					ProtoVersion: babbage.BabbageProtoVersion{Major: 10},
+			Body: babbage.BabbageBlockHeaderBody{
+				BlockNumber: number,
+				Slot:        slot,
+				PrevHash:    prev,
+				VrfKey:      make([]byte, 32),
+				VrfResult: lcommon.VrfResult{
+					Output: make([]byte, 64),
+					Proof:  make([]byte, 80),
 				},
-				Signature: make([]byte, 448),
+				OpCert: babbage.BabbageOpCert{
+					HotVkey:   make([]byte, 32),
+					Signature: make([]byte, 64),
+				},
+				ProtoVersion: babbage.BabbageProtoVersion{Major: 10},
 			},
+			Signature: make([]byte, 448),
 		},
 	}
 	auxByIndex := map[uint]cbor.RawMessage{}

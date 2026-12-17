@@ -82,9 +82,7 @@ func TestStartupOpCertCounterAtEraBoundary(t *testing.T) {
 				latestSeq:  5,
 			}
 			params := &startupBoundaryParams{
-				mockPParamsProvider: mockPParamsProvider{
-					pparams: &alonzo.AlonzoProtocolParameters{},
-				},
+				pparams: &alonzo.AlonzoProtocolParameters{},
 			}
 			result, err := credentials.ValidateAgainstLedgerAtSlot(
 				view, params, testCase.slot,

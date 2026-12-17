@@ -62,16 +62,14 @@ func dijkstraTieredRefScriptFee(size uint64) uint64 {
 
 func dijkstraRefFeeParams() *gdijkstra.DijkstraProtocolParameters {
 	return &gdijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			MinFeeB:                    dijkstraRefFeeBase,
-			MaxTxSize:                  16_384,
-			MaxValueSize:               5_000,
-			MaxBlockBodySize:           100_000,
-			MaxBlockHeaderSize:         100_000,
-			MinFeeRefScriptCostPerByte: &cbor.Rat{Rat: big.NewRat(1, 1)},
-			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-				Major: gdijkstra.MinProtocolVersionDijkstra,
-			},
+		MinFeeB:                    dijkstraRefFeeBase,
+		MaxTxSize:                  16_384,
+		MaxValueSize:               5_000,
+		MaxBlockBodySize:           100_000,
+		MaxBlockHeaderSize:         100_000,
+		MinFeeRefScriptCostPerByte: &cbor.Rat{Rat: big.NewRat(1, 1)},
+		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+			Major: gdijkstra.MinProtocolVersionDijkstra,
 		},
 		MaxRefScriptSizePerTx:    100_000,
 		MaxRefScriptSizePerBlock: 1_000_000,
@@ -287,13 +285,11 @@ func TestLedgerProcessBlockDijkstraTieredRefScriptFee(t *testing.T) {
 			ls := newDijkstraRefFeeLedgerState(t, db)
 			block := &validityOutcomeTestBlock{
 				header: &gdijkstra.DijkstraBlockHeader{
-					BabbageBlockHeader: babbage.BabbageBlockHeader{
-						Body: babbage.BabbageBlockHeaderBody{
-							BlockNumber: 1,
-							Slot:        10,
-							ProtoVersion: babbage.BabbageProtoVersion{
-								Major: gdijkstra.MinProtocolVersionDijkstra,
-							},
+					Body: babbage.BabbageBlockHeaderBody{
+						BlockNumber: 1,
+						Slot:        10,
+						ProtoVersion: babbage.BabbageProtoVersion{
+							Major: gdijkstra.MinProtocolVersionDijkstra,
 						},
 					},
 				},

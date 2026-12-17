@@ -30,7 +30,6 @@ import (
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
-	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	gdijkstra "github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	mockledger "github.com/blinklabs-io/ouroboros-mock/ledger"
 	pdata "github.com/blinklabs-io/plutigo/data"
@@ -744,13 +743,11 @@ func dijkstraTracingFailureEval(
 		costModels[key] = model
 	}
 	pp := &gdijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-				Major: gdijkstra.MinProtocolVersionDijkstra,
-			},
-			CostModels:   costModels,
-			MaxTxExUnits: lcommon.ExUnits{Memory: 10_000_000, Steps: 10_000_000},
+		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+			Major: gdijkstra.MinProtocolVersionDijkstra,
 		},
+		CostModels:   costModels,
+		MaxTxExUnits: lcommon.ExUnits{Memory: 10_000_000, Steps: 10_000_000},
 	}
 	return func(ctx context.Context) error {
 		_, _, _, err := eras.EvaluateTxDijkstra(

@@ -36,10 +36,8 @@ import (
 // number tracks request-path cost and does not vary with storage.
 func BenchmarkReadParamsRequest(b *testing.B) {
 	stub := &shelleyLedgerStub{
-		byronLedgerStub: byronLedgerStub{
-			tip: ochainsync.Tip{
-				Point: ocommon.NewPoint(42, []byte{0xab, 0xcd}),
-			},
+		tip: ochainsync.Tip{
+			Point: ocommon.NewPoint(42, []byte{0xab, 0xcd}),
 		},
 		pparams: testShelleyPParams(),
 	}

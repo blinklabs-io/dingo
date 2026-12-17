@@ -471,14 +471,12 @@ func TestLeiosAnnouncementValidationAcceptsPriorClosureConsume(t *testing.T) {
 	}
 	ls.publishSnapshotsLocked()
 	header := &dijkstra.DijkstraBlockHeader{
-		BabbageBlockHeader: babbage.BabbageBlockHeader{
-			Body: babbage.BabbageBlockHeaderBody{
-				BlockNumber: 4,
-				Slot:        923,
-				PrevHash:    lcommon.NewBlake2b256(parentHash),
-				ProtoVersion: babbage.BabbageProtoVersion{
-					Major: dijkstra.MinProtocolVersionDijkstra,
-				},
+		Body: babbage.BabbageBlockHeaderBody{
+			BlockNumber: 4,
+			Slot:        923,
+			PrevHash:    lcommon.NewBlake2b256(parentHash),
+			ProtoVersion: babbage.BabbageProtoVersion{
+				Major: dijkstra.MinProtocolVersionDijkstra,
 			},
 		},
 	}
@@ -624,13 +622,11 @@ func TestRankingBlockApplyRejectsAnInputACertifiedClosureSpent(t *testing.T) {
 	rankingPoint := leiosApplyTestRankingPoint(0x36)
 	block := &validityOutcomeTestBlock{
 		header: &dijkstra.DijkstraBlockHeader{
-			BabbageBlockHeader: babbage.BabbageBlockHeader{
-				Body: babbage.BabbageBlockHeaderBody{
-					BlockNumber: 3,
-					Slot:        rankingPoint.Slot,
-					ProtoVersion: babbage.BabbageProtoVersion{
-						Major: dijkstra.MinProtocolVersionDijkstra,
-					},
+			Body: babbage.BabbageBlockHeaderBody{
+				BlockNumber: 3,
+				Slot:        rankingPoint.Slot,
+				ProtoVersion: babbage.BabbageProtoVersion{
+					Major: dijkstra.MinProtocolVersionDijkstra,
 				},
 			},
 		},
@@ -638,13 +634,11 @@ func TestRankingBlockApplyRejectsAnInputACertifiedClosureSpent(t *testing.T) {
 		era: dijkstra.EraDijkstra,
 	}
 	pparams := &dijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-				Major: dijkstra.MinProtocolVersionDijkstra,
-			},
-			MaxBlockBodySize:   100_000,
-			MaxBlockHeaderSize: 100_000,
+		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+			Major: dijkstra.MinProtocolVersionDijkstra,
 		},
+		MaxBlockBodySize:   100_000,
+		MaxBlockHeaderSize: 100_000,
 	}
 	err = db.Transaction(context.Background(), true).
 		Do(func(txn *database.Txn) error {
@@ -1304,11 +1298,9 @@ func leiosTestCertifiedBlockPairAt(
 	ebHash := lcommon.NewBlake2b256(leiosTestHash(seed))
 	parent := &dijkstra.DijkstraBlock{
 		BlockHeader: &dijkstra.DijkstraBlockHeader{
-			BabbageBlockHeader: babbage.BabbageBlockHeader{
-				Body: babbage.BabbageBlockHeaderBody{
-					BlockNumber: 1,
-					Slot:        parentSlot,
-				},
+			Body: babbage.BabbageBlockHeaderBody{
+				BlockNumber: 1,
+				Slot:        parentSlot,
 			},
 			LeiosHeaderExtension: []cbor.RawMessage{
 				leiosTestRaw(t, false),
@@ -1318,12 +1310,10 @@ func leiosTestCertifiedBlockPairAt(
 	}
 	certifier := &dijkstra.DijkstraBlock{
 		BlockHeader: &dijkstra.DijkstraBlockHeader{
-			BabbageBlockHeader: babbage.BabbageBlockHeader{
-				Body: babbage.BabbageBlockHeaderBody{
-					BlockNumber: 2,
-					Slot:        parentSlot + 40,
-					PrevHash:    parent.Hash(),
-				},
+			Body: babbage.BabbageBlockHeaderBody{
+				BlockNumber: 2,
+				Slot:        parentSlot + 40,
+				PrevHash:    parent.Hash(),
 			},
 			LeiosHeaderExtension: []cbor.RawMessage{
 				leiosTestRaw(t, true),
@@ -1920,11 +1910,9 @@ func leiosWaitTestAnnouncingBlock(
 	t.Helper()
 	return &dijkstra.DijkstraBlock{
 		BlockHeader: &dijkstra.DijkstraBlockHeader{
-			BabbageBlockHeader: babbage.BabbageBlockHeader{
-				Body: babbage.BabbageBlockHeaderBody{
-					BlockNumber: blockNumber,
-					Slot:        slot,
-				},
+			Body: babbage.BabbageBlockHeaderBody{
+				BlockNumber: blockNumber,
+				Slot:        slot,
 			},
 			LeiosHeaderExtension: []cbor.RawMessage{
 				leiosTestRaw(t, false),

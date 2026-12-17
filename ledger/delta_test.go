@@ -1286,10 +1286,8 @@ func TestConwayProtocolParametersDijkstra(t *testing.T) {
 	t.Parallel()
 
 	pparams := &dijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			GovActionValidityPeriod: 42,
-			DRepInactivityPeriod:    99,
-		},
+		GovActionValidityPeriod: 42,
+		DRepInactivityPeriod:    99,
 	}
 
 	got := conwayProtocolParameters(pparams)

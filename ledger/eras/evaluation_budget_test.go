@@ -96,11 +96,9 @@ func newSpendBudgetFixture(
 		})
 	}
 	tx := &mockConwayFeeTx{
-		mockFeeTx: mockFeeTx{
-			txType:    txTypeAlonzo,
-			witnesses: witnesses,
-		},
-		inputs: inputs,
+		txType:    txTypeAlonzo,
+		witnesses: witnesses,
+		inputs:    inputs,
 	}
 	return tx, ls
 }

@@ -201,13 +201,11 @@ func TestLedgerProcessBlockDijkstraValidityOutcomeStateTransitions(
 				return nil
 			}
 			pparams := &gdijkstra.DijkstraProtocolParameters{
-				ConwayProtocolParameters: conway.ConwayProtocolParameters{
-					ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-						Major: gdijkstra.MinProtocolVersionDijkstra,
-					},
-					MaxBlockBodySize:   100_000,
-					MaxBlockHeaderSize: 100_000,
+				ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+					Major: gdijkstra.MinProtocolVersionDijkstra,
 				},
+				MaxBlockBodySize:   100_000,
+				MaxBlockHeaderSize: 100_000,
 			}
 			nodeConfig := newTestShelleyGenesisCfg(t)
 			nodeConfig.ShelleyGenesis().NetworkId = "Testnet"
@@ -225,13 +223,11 @@ func TestLedgerProcessBlockDijkstraValidityOutcomeStateTransitions(
 			seedTestLiveOutput(t, ls, collateralInputID, 0, 5_000_000)
 			block := &validityOutcomeTestBlock{
 				header: &gdijkstra.DijkstraBlockHeader{
-					BabbageBlockHeader: babbage.BabbageBlockHeader{
-						Body: babbage.BabbageBlockHeaderBody{
-							BlockNumber: 1,
-							Slot:        10,
-							ProtoVersion: babbage.BabbageProtoVersion{
-								Major: gdijkstra.MinProtocolVersionDijkstra,
-							},
+					Body: babbage.BabbageBlockHeaderBody{
+						BlockNumber: 1,
+						Slot:        10,
+						ProtoVersion: babbage.BabbageProtoVersion{
+							Major: gdijkstra.MinProtocolVersionDijkstra,
 						},
 					},
 				},
@@ -359,13 +355,11 @@ func TestLedgerProcessBlockHistoricalValidationRunsPhase2(t *testing.T) {
 				}
 			}
 			pparams := &gdijkstra.DijkstraProtocolParameters{
-				ConwayProtocolParameters: conway.ConwayProtocolParameters{
-					ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-						Major: gdijkstra.MinProtocolVersionDijkstra,
-					},
-					MaxBlockBodySize:   100_000,
-					MaxBlockHeaderSize: 100_000,
+				ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+					Major: gdijkstra.MinProtocolVersionDijkstra,
 				},
+				MaxBlockBodySize:   100_000,
+				MaxBlockHeaderSize: 100_000,
 			}
 			nodeConfig := newTestShelleyGenesisCfg(t)
 			nodeConfig.ShelleyGenesis().NetworkId = "Testnet"
@@ -381,13 +375,11 @@ func TestLedgerProcessBlockHistoricalValidationRunsPhase2(t *testing.T) {
 			attachTestLiveSet(t, ls)
 			block := &validityOutcomeTestBlock{
 				header: &gdijkstra.DijkstraBlockHeader{
-					BabbageBlockHeader: babbage.BabbageBlockHeader{
-						Body: babbage.BabbageBlockHeaderBody{
-							BlockNumber: 1,
-							Slot:        10,
-							ProtoVersion: babbage.BabbageProtoVersion{
-								Major: gdijkstra.MinProtocolVersionDijkstra,
-							},
+					Body: babbage.BabbageBlockHeaderBody{
+						BlockNumber: 1,
+						Slot:        10,
+						ProtoVersion: babbage.BabbageProtoVersion{
+							Major: gdijkstra.MinProtocolVersionDijkstra,
 						},
 					},
 				},

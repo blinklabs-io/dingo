@@ -185,17 +185,13 @@ func TestValidateInboundBlockExUnitsIncludesDijkstraSubtransactions(
 	require.NoError(t, validateBlockExUnits(
 		block,
 		&dijkstra.DijkstraProtocolParameters{
-			ConwayProtocolParameters: conway.ConwayProtocolParameters{
-				MaxBlockExUnits: lcommon.ExUnits{Memory: 11, Steps: 11},
-			},
+			MaxBlockExUnits: lcommon.ExUnits{Memory: 11, Steps: 11},
 		},
 	))
 	require.ErrorContains(t, validateBlockExUnits(
 		block,
 		&dijkstra.DijkstraProtocolParameters{
-			ConwayProtocolParameters: conway.ConwayProtocolParameters{
-				MaxBlockExUnits: lcommon.ExUnits{Memory: 10, Steps: 10},
-			},
+			MaxBlockExUnits: lcommon.ExUnits{Memory: 10, Steps: 10},
 		},
 	), "11 memory/11 steps exceed maxBlockExUnits")
 
@@ -214,11 +210,9 @@ func TestValidateInboundBlockExUnitsIncludesDijkstraSubtransactions(
 	require.ErrorContains(t, validateBlockExUnits(
 		&envelopeTestBlock{txs: []lcommon.Transaction{overflowTx}},
 		&dijkstra.DijkstraProtocolParameters{
-			ConwayProtocolParameters: conway.ConwayProtocolParameters{
-				MaxBlockExUnits: lcommon.ExUnits{
-					Memory: math.MaxInt64,
-					Steps:  math.MaxInt64,
-				},
+			MaxBlockExUnits: lcommon.ExUnits{
+				Memory: math.MaxInt64,
+				Steps:  math.MaxInt64,
 			},
 		},
 	), "overflow")
@@ -238,9 +232,7 @@ func TestValidateInboundBlockExUnitsDijkstraRankingBody(t *testing.T) {
 	t.Parallel()
 
 	pparams := &dijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			MaxBlockExUnits: lcommon.ExUnits{Memory: 10, Steps: 10},
-		},
+		MaxBlockExUnits: lcommon.ExUnits{Memory: 10, Steps: 10},
 	}
 	newTx := func(memory, steps int64) dijkstra.DijkstraTransaction {
 		return dijkstra.DijkstraTransaction{

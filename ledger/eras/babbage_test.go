@@ -580,10 +580,8 @@ func newConwayValidityOutcomeTx(
 	return &declaredValidityConwayTx{
 		valid: valid,
 		mockConwayFeeTx: &mockConwayFeeTx{
-			mockFeeTx: mockFeeTx{
-				txType:    txTypeAlonzo,
-				witnesses: witnesses,
-			},
+			txType:    txTypeAlonzo,
+			witnesses: witnesses,
 			assetMint: &assetMint,
 		},
 	}

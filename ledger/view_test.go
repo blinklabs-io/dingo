@@ -8509,9 +8509,7 @@ func TestWithoutSyntheticV2CostModel_CoversEveryEraType(t *testing.T) {
 	})
 	t.Run("Dijkstra", func(t *testing.T) {
 		pp := &dijkstra.DijkstraProtocolParameters{
-			ConwayProtocolParameters: conway.ConwayProtocolParameters{
-				CostModels: cloneMap(costModels),
-			},
+			CostModels: cloneMap(costModels),
 		}
 		got := withoutSyntheticV2CostModel(pp, true, nil)
 		fp, ok := got.(*dijkstra.DijkstraProtocolParameters)
@@ -8607,9 +8605,7 @@ func TestExtractRawCostModels_CoversDijkstra(t *testing.T) {
 	t.Parallel()
 
 	pp := &dijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			CostModels: map[uint][]int64{0: {1}, 1: {2}},
-		},
+		CostModels: map[uint][]int64{0: {1}, 1: {2}},
 	}
 
 	got := extractRawCostModels(pp)

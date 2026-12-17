@@ -920,8 +920,8 @@ func TestCancelledRequestStopsAdmissionAndEvaluation(t *testing.T) {
 	t.Parallel()
 	pool := &blockingMempool{entered: make(chan context.Context, 1)}
 	ledgerStub := &blockingLedger{
-		stubLedger: stubLedger{era: uint(gledger.TxTypeConway)},
-		entered:    make(chan context.Context, 1),
+		era:     uint(gledger.TxTypeConway),
+		entered: make(chan context.Context, 1),
 	}
 	txs := &txSubmission{mempool: pool, ledger: ledgerStub}
 	for _, test := range []struct {

@@ -87,14 +87,12 @@ func opCertBaselineBlock(
 		TransactionWitnessSets: []alonzo.AlonzoTransactionWitnessSet{},
 		InvalidTransactions:    []uint{},
 		BlockHeader: &alonzo.AlonzoBlockHeader{
-			ShelleyBlockHeader: shelley.ShelleyBlockHeader{
-				Body: shelley.ShelleyBlockHeaderBody{
-					BlockNumber:          1,
-					Slot:                 slot,
-					IssuerVkey:           issuer,
-					OpCertSequenceNumber: counter,
-					ProtoMajorVersion:    6,
-				},
+			Body: shelley.ShelleyBlockHeaderBody{
+				BlockNumber:          1,
+				Slot:                 slot,
+				IssuerVkey:           issuer,
+				OpCertSequenceNumber: counter,
+				ProtoMajorVersion:    6,
 			},
 		},
 	}

@@ -483,11 +483,9 @@ func requireOperationResponseConforms(
 
 func openAPIContractMockNode() *mockNode {
 	node := &mockNode{
-		queryMock: queryMock{
-			addressExtended: AddressExtendedInfo{
-				Amount: []AddressExtendedAmountInfo{},
-				Type:   "shelley",
-			},
+		addressExtended: AddressExtendedInfo{
+			Amount: []AddressExtendedAmountInfo{},
+			Type:   "shelley",
 		},
 		addressInfo: AddressInfo{
 			Amount: []AddressAmountInfo{},
@@ -504,9 +502,7 @@ func openAPIContractMockNode() *mockNode {
 	node.scriptInfo = ScriptInfo{Type: "timelock"}
 	node.datumJSON = json.RawMessage(`{"int":42}`)
 	node.proposal.value = GovernanceProposalDetailInfo{
-		GovernanceProposalInfo: GovernanceProposalInfo{
-			GovernanceType: "info_action",
-		},
+		GovernanceType: "info_action",
 	}
 	// A fetched document exercises the successful response shape. In the
 	// pinned spec this endpoint references proposal_metadata, which has no

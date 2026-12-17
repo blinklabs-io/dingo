@@ -229,10 +229,8 @@ func TestPhase2ResultCacheDoesNotRetainScriptFreeDijkstraTransactions(
 	fixture := newV4ContextFixture(t, spec)
 	tx := fixture.wire(t, spec)
 	state := &scriptRefCountingState{
-		phase2CachingState: phase2CachingState{
-			storedCborState: storedCborState{fixture.state},
-			cache:           NewPhase2ResultCache(),
-		},
+		storedCborState: storedCborState{fixture.state},
+		cache:           NewPhase2ResultCache(),
 	}
 	// Measure phase 1 and the upstream structural rule separately so the
 	// assertion pins one invocation of each without a fixed read count.

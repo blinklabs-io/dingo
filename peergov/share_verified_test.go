@@ -45,12 +45,10 @@ func newMockNtNHandshakeConn(peerSharing bool) net.Conn {
 			handshake.NewMsgAcceptVersion(
 				ouroboros_mock.MockProtocolVersionNtN,
 				protocol.VersionDataNtN13andUp{
-					VersionDataNtN11to12: protocol.VersionDataNtN11to12{
-						CborNetworkMagic:                       ouroboros_mock.MockNetworkMagic,
-						CborInitiatorAndResponderDiffusionMode: protocol.DiffusionModeInitiatorOnly,
-						CborPeerSharing:                        mode,
-						CborQuery:                              protocol.QueryModeDisabled,
-					},
+					CborNetworkMagic:                       ouroboros_mock.MockNetworkMagic,
+					CborInitiatorAndResponderDiffusionMode: protocol.DiffusionModeInitiatorOnly,
+					CborPeerSharing:                        mode,
+					CborQuery:                              protocol.QueryModeDisabled,
 				},
 			),
 		},

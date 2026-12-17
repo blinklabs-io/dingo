@@ -48,9 +48,7 @@ func TestEnactProposal_DijkstraParameterChange(t *testing.T) {
 	require.NoError(t, err)
 
 	pparams := &gdijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			MinFeeA: 1,
-		},
+		MinFeeA: 1,
 	}
 	proposal := &models.GovernanceProposal{
 		TxHash:        testBytes(32, 0xD1),
@@ -104,9 +102,7 @@ func TestEnactProposal_DijkstraParameterChangeMaxPledgeLeverage(t *testing.T) {
 			encoded, err := cbor.Encode([]any{uint64(0), nil, tc.update, nil})
 			require.NoError(t, err)
 			pparams := &gdijkstra.DijkstraProtocolParameters{
-				ConwayProtocolParameters: conway.ConwayProtocolParameters{
-					MinFeeA: 1,
-				},
+				MinFeeA: 1,
 				MaxPledgeLeverage: &cbor.Rat{
 					Rat: new(big.Rat).Set(existing),
 				},
@@ -275,11 +271,9 @@ func TestEnactProposal_DijkstraParameterChangeWritesPlutusV2CostModel(
 	require.NoError(t, err)
 
 	pparams := &gdijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			CostModels: map[uint][]int64{
-				0: {1, 2, 3},
-				1: eras.DefaultPlutusV2CostModel,
-			},
+		CostModels: map[uint][]int64{
+			0: {1, 2, 3},
+			1: eras.DefaultPlutusV2CostModel,
 		},
 	}
 	proposal := &models.GovernanceProposal{
@@ -396,15 +390,13 @@ func TestEnactProposal_DijkstraHardForkPreservesPParams(t *testing.T) {
 	committeeCoverage := newRat(2, 3)
 	quorumThreshold := newRat(3, 5)
 	pparams := &gdijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			MinFeeA: 44,
-			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-				Major: gdijkstra.MinProtocolVersionDijkstra,
-				Minor: 1,
-			},
-			CostModels:              map[uint][]int64{3: {1, 2, 3}},
-			GovActionValidityPeriod: 7,
+		MinFeeA: 44,
+		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+			Major: gdijkstra.MinProtocolVersionDijkstra,
+			Minor: 1,
 		},
+		CostModels:               map[uint][]int64{3: {1, 2, 3}},
+		GovActionValidityPeriod:  7,
 		MaxRefScriptSizePerBlock: 99_000,
 		MaxRefScriptSizePerTx:    9_000,
 		RefScriptCostStride:      128,

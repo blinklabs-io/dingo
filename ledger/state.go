@@ -18133,10 +18133,8 @@ func (ls *LedgerState) forgeBlock() {
 
 	// Create Conway block header
 	conwayHeader := &conway.ConwayBlockHeader{
-		BabbageBlockHeader: babbage.BabbageBlockHeader{
-			Body:      headerBody,
-			Signature: make([]byte, 448),
-		},
+		Body:      headerBody,
+		Signature: make([]byte, 448),
 	}
 
 	// Create a conway block with transactions

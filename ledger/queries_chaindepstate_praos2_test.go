@@ -55,23 +55,21 @@ func praos2TestBlock(
 	}
 	block := &dijkstra.DijkstraBlock{
 		BlockHeader: &dijkstra.DijkstraBlockHeader{
-			BabbageBlockHeader: babbage.BabbageBlockHeader{
-				Body: babbage.BabbageBlockHeaderBody{
-					BlockNumber: number,
-					Slot:        slot,
-					IssuerVkey:  lcommon.IssuerVkey(praos2TestIssuerVkey),
-					VrfKey:      bytes.Repeat([]byte{0x08}, 32),
-					VrfResult: lcommon.VrfResult{
-						Output: bytes.Repeat([]byte{0x02}, 64),
-						Proof:  bytes.Repeat([]byte{0x03}, 80),
-					},
-					OpCert: babbage.BabbageOpCert{
-						HotVkey:   bytes.Repeat([]byte{0x09}, 32),
-						Signature: bytes.Repeat([]byte{0x01}, 64),
-					},
+			Body: babbage.BabbageBlockHeaderBody{
+				BlockNumber: number,
+				Slot:        slot,
+				IssuerVkey:  lcommon.IssuerVkey(praos2TestIssuerVkey),
+				VrfKey:      bytes.Repeat([]byte{0x08}, 32),
+				VrfResult: lcommon.VrfResult{
+					Output: bytes.Repeat([]byte{0x02}, 64),
+					Proof:  bytes.Repeat([]byte{0x03}, 80),
 				},
-				Signature: bytes.Repeat([]byte{0x04}, 448),
+				OpCert: babbage.BabbageOpCert{
+					HotVkey:   bytes.Repeat([]byte{0x09}, 32),
+					Signature: bytes.Repeat([]byte{0x01}, 64),
+				},
 			},
+			Signature: bytes.Repeat([]byte{0x04}, 448),
 			LeiosHeaderExtension: []cbor.RawMessage{
 				leiosTestRaw(t, false),
 				announcement,

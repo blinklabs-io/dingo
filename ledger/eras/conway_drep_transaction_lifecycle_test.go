@@ -226,13 +226,11 @@ func drepLifecycleCertificateTx(
 	certificates ...common.Certificate,
 ) *mockConwayFeeTx {
 	return &mockConwayFeeTx{
-		mockFeeTx: mockFeeTx{
-			cbor: []byte{0x80},
-			fee:  big.NewInt(0),
-			witnesses: &mockWitnessSet{
-				nativeScripts: []common.NativeScript{
-					drepLifecycleNativeScript(),
-				},
+		cbor: []byte{0x80},
+		fee:  big.NewInt(0),
+		witnesses: &mockWitnessSet{
+			nativeScripts: []common.NativeScript{
+				drepLifecycleNativeScript(),
 			},
 		},
 		certificates: certificates,

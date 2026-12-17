@@ -328,36 +328,34 @@ func newSiblingTestBlock(
 
 	block := &conway.ConwayBlock{
 		BlockHeader: &conway.ConwayBlockHeader{
-			BabbageBlockHeader: babbage.BabbageBlockHeader{
-				Body: babbage.BabbageBlockHeaderBody{
-					BlockNumber: blockNumber,
-					Slot:        slot,
-					PrevHash:    prevHash,
-					IssuerVkey:  issuer,
-					VrfKey:      siblingTestBytes(32, issuerSeed),
-					VrfResult: lcommon.VrfResult{
-						Output: siblingTestBytes(64, vrfSeed),
-						Proof:  siblingTestBytes(80, vrfSeed),
-					},
-					BlockBodySize: uint64(
-						len(emptyTxsCbor) + len(emptyWitsCbor) +
-							len(emptyAuxCbor) + len(emptyInvalidCbor),
-					),
-					BlockBodyHash: fixtures.ComputeBlockBodyHash(
-						emptyTxsCbor,
-						emptyWitsCbor,
-						emptyAuxCbor,
-						emptyInvalidCbor,
-					),
-					OpCert: babbage.BabbageOpCert{
-						HotVkey:        siblingTestBytes(32, issuerSeed),
-						SequenceNumber: opCertSeqNo,
-						Signature:      siblingTestBytes(64, issuerSeed),
-					},
-					ProtoVersion: babbage.BabbageProtoVersion{Major: 9},
+			Body: babbage.BabbageBlockHeaderBody{
+				BlockNumber: blockNumber,
+				Slot:        slot,
+				PrevHash:    prevHash,
+				IssuerVkey:  issuer,
+				VrfKey:      siblingTestBytes(32, issuerSeed),
+				VrfResult: lcommon.VrfResult{
+					Output: siblingTestBytes(64, vrfSeed),
+					Proof:  siblingTestBytes(80, vrfSeed),
 				},
-				Signature: siblingTestBytes(448, issuerSeed),
+				BlockBodySize: uint64(
+					len(emptyTxsCbor) + len(emptyWitsCbor) +
+						len(emptyAuxCbor) + len(emptyInvalidCbor),
+				),
+				BlockBodyHash: fixtures.ComputeBlockBodyHash(
+					emptyTxsCbor,
+					emptyWitsCbor,
+					emptyAuxCbor,
+					emptyInvalidCbor,
+				),
+				OpCert: babbage.BabbageOpCert{
+					HotVkey:        siblingTestBytes(32, issuerSeed),
+					SequenceNumber: opCertSeqNo,
+					Signature:      siblingTestBytes(64, issuerSeed),
+				},
+				ProtoVersion: babbage.BabbageProtoVersion{Major: 9},
 			},
+			Signature: siblingTestBytes(448, issuerSeed),
 		},
 	}
 	blockCbor, err := cbor.Encode(block)

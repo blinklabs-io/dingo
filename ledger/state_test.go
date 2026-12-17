@@ -5436,14 +5436,12 @@ func TestLedgerProcessBlockRejectsCertRBWhenParentCannotBeResolved(
 			},
 		},
 		BlockHeader: &dijkstra.DijkstraBlockHeader{
-			BabbageBlockHeader: babbage.BabbageBlockHeader{
-				Body: babbage.BabbageBlockHeaderBody{
-					BlockNumber: 2,
-					Slot:        10,
-					PrevHash: lcommon.NewBlake2b256(
-						[]byte("missing-cert-rb-parent"),
-					),
-				},
+			Body: babbage.BabbageBlockHeaderBody{
+				BlockNumber: 2,
+				Slot:        10,
+				PrevHash: lcommon.NewBlake2b256(
+					[]byte("missing-cert-rb-parent"),
+				),
 			},
 			LeiosHeaderExtension: []cbor.RawMessage{certified, {0xf6}},
 		},
@@ -5534,13 +5532,11 @@ func TestLedgerProcessBlockRejectsStandardDijkstraValidationFailure(
 	}
 	block := &dijkstra.DijkstraBlock{
 		BlockHeader: &dijkstra.DijkstraBlockHeader{
-			BabbageBlockHeader: babbage.BabbageBlockHeader{
-				Body: babbage.BabbageBlockHeaderBody{
-					BlockNumber: 1,
-					Slot:        10,
-					ProtoVersion: babbage.BabbageProtoVersion{
-						Major: 12,
-					},
+			Body: babbage.BabbageBlockHeaderBody{
+				BlockNumber: 1,
+				Slot:        10,
+				ProtoVersion: babbage.BabbageProtoVersion{
+					Major: 12,
 				},
 			},
 		},
@@ -9210,13 +9206,11 @@ func TestLedgerProcessBlockRunsPhase1ForPhase2InvalidTransaction(
 	}
 	block := &dijkstra.DijkstraBlock{
 		BlockHeader: &dijkstra.DijkstraBlockHeader{
-			BabbageBlockHeader: babbage.BabbageBlockHeader{
-				Body: babbage.BabbageBlockHeaderBody{
-					BlockNumber: 1,
-					Slot:        blockSlot,
-					ProtoVersion: babbage.BabbageProtoVersion{
-						Major: 12,
-					},
+			Body: babbage.BabbageBlockHeaderBody{
+				BlockNumber: 1,
+				Slot:        blockSlot,
+				ProtoVersion: babbage.BabbageProtoVersion{
+					Major: 12,
 				},
 			},
 		},

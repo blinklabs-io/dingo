@@ -186,30 +186,28 @@ func TestConwayEvalContextCacheReusedAcrossValidateAndEvaluate(t *testing.T) {
 		},
 	)
 	tx := &mockConwayFeeTx{
-		mockFeeTx: mockFeeTx{
-			txType: txTypeAlonzo,
-			witnesses: &mockWitnessSet{
-				plutusV1Scripts: []lcommon.PlutusV1Script{plutusScript},
-				redeemers: &mockRedeemers{
-					entries: []struct {
-						key lcommon.RedeemerKey
-						val lcommon.RedeemerValue
-					}{
-						{
-							key: lcommon.RedeemerKey{
-								Tag:   lcommon.RedeemerTagMint,
-								Index: 0,
-							},
-							val: lcommon.RedeemerValue{
-								// Generous declared budget: the point of
-								// this test is cache reuse, not budget
-								// comparison, so both the restrictive and
-								// exact evaluation paths must succeed
-								// cleanly.
-								ExUnits: lcommon.ExUnits{
-									Steps:  1_000_000,
-									Memory: 1_000_000,
-								},
+		txType: txTypeAlonzo,
+		witnesses: &mockWitnessSet{
+			plutusV1Scripts: []lcommon.PlutusV1Script{plutusScript},
+			redeemers: &mockRedeemers{
+				entries: []struct {
+					key lcommon.RedeemerKey
+					val lcommon.RedeemerValue
+				}{
+					{
+						key: lcommon.RedeemerKey{
+							Tag:   lcommon.RedeemerTagMint,
+							Index: 0,
+						},
+						val: lcommon.RedeemerValue{
+							// Generous declared budget: the point of
+							// this test is cache reuse, not budget
+							// comparison, so both the restrictive and
+							// exact evaluation paths must succeed
+							// cleanly.
+							ExUnits: lcommon.ExUnits{
+								Steps:  1_000_000,
+								Memory: 1_000_000,
 							},
 						},
 					},
@@ -266,25 +264,23 @@ func TestConwayEvalContextCacheNotSharedAcrossDifferentProtocolParams(
 	)
 	newTx := func() *mockConwayFeeTx {
 		return &mockConwayFeeTx{
-			mockFeeTx: mockFeeTx{
-				txType: txTypeAlonzo,
-				witnesses: &mockWitnessSet{
-					plutusV1Scripts: []lcommon.PlutusV1Script{plutusScript},
-					redeemers: &mockRedeemers{
-						entries: []struct {
-							key lcommon.RedeemerKey
-							val lcommon.RedeemerValue
-						}{
-							{
-								key: lcommon.RedeemerKey{
-									Tag:   lcommon.RedeemerTagMint,
-									Index: 0,
-								},
-								val: lcommon.RedeemerValue{
-									ExUnits: lcommon.ExUnits{
-										Steps:  1_000_000,
-										Memory: 1_000_000,
-									},
+			txType: txTypeAlonzo,
+			witnesses: &mockWitnessSet{
+				plutusV1Scripts: []lcommon.PlutusV1Script{plutusScript},
+				redeemers: &mockRedeemers{
+					entries: []struct {
+						key lcommon.RedeemerKey
+						val lcommon.RedeemerValue
+					}{
+						{
+							key: lcommon.RedeemerKey{
+								Tag:   lcommon.RedeemerTagMint,
+								Index: 0,
+							},
+							val: lcommon.RedeemerValue{
+								ExUnits: lcommon.ExUnits{
+									Steps:  1_000_000,
+									Memory: 1_000_000,
 								},
 							},
 						},

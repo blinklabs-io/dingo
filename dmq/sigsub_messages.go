@@ -56,7 +56,7 @@ type msgRequestIDs struct {
 
 func newMsgRequestIDs(blocking bool, ack, req uint16) *msgRequestIDs {
 	return &msgRequestIDs{
-		MessageBase: protocol.MessageBase{MessageType: sigMsgRequestIDs},
+		MessageType: sigMsgRequestIDs,
 		Blocking:    blocking,
 		Ack:         ack,
 		Req:         req,
@@ -72,7 +72,7 @@ type msgReplyIDs struct {
 
 func newMsgReplyIDs(ids []ocommon.MessageIDAndSize) *msgReplyIDs {
 	return &msgReplyIDs{
-		MessageBase: protocol.MessageBase{MessageType: sigMsgReplyIDs},
+		MessageType: sigMsgReplyIDs,
 		IDs:         ids,
 	}
 }
@@ -92,7 +92,7 @@ type msgReplyNoIDs struct {
 
 func newMsgReplyNoIDs() *msgReplyNoIDs {
 	return &msgReplyNoIDs{
-		MessageBase: protocol.MessageBase{MessageType: sigMsgReplyNoIDs},
+		MessageType: sigMsgReplyNoIDs,
 	}
 }
 
@@ -104,7 +104,7 @@ type msgRequestSigs struct {
 
 func newMsgRequestSigs(ids [][]byte) *msgRequestSigs {
 	return &msgRequestSigs{
-		MessageBase: protocol.MessageBase{MessageType: sigMsgRequestSigs},
+		MessageType: sigMsgRequestSigs,
 		IDs:         ids,
 	}
 }
@@ -127,7 +127,7 @@ type msgReplySigs struct {
 
 func newMsgReplySigs(msgs []ocommon.DmqMessage) *msgReplySigs {
 	return &msgReplySigs{
-		MessageBase: protocol.MessageBase{MessageType: sigMsgReplySigs},
+		MessageType: sigMsgReplySigs,
 		Msgs:        msgs,
 	}
 }
@@ -147,7 +147,7 @@ type msgDone struct {
 
 func newMsgDone() *msgDone {
 	return &msgDone{
-		MessageBase: protocol.MessageBase{MessageType: sigMsgDone},
+		MessageType: sigMsgDone,
 	}
 }
 

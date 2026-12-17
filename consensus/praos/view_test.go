@@ -33,17 +33,15 @@ func dijkstraHeaderForView(t *testing.T) *dijkstra.DijkstraBlockHeader {
 	issuer := common.IssuerVkey{}
 	issuer[0] = 0xAB
 	return &dijkstra.DijkstraBlockHeader{
-		BabbageBlockHeader: babbage.BabbageBlockHeader{
-			Body: babbage.BabbageBlockHeaderBody{
-				BlockNumber: 7,
-				Slot:        200,
-				IssuerVkey:  issuer,
-				VrfResult: common.VrfResult{
-					Output: make64ByteVRF(0x11),
-				},
-				OpCert: babbage.BabbageOpCert{
-					SequenceNumber: 3,
-				},
+		Body: babbage.BabbageBlockHeaderBody{
+			BlockNumber: 7,
+			Slot:        200,
+			IssuerVkey:  issuer,
+			VrfResult: common.VrfResult{
+				Output: make64ByteVRF(0x11),
+			},
+			OpCert: babbage.BabbageOpCert{
+				SequenceNumber: 3,
 			},
 		},
 	}
