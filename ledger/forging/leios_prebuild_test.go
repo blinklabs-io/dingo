@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -26,10 +27,13 @@ import (
 
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/internal/tracing"
+	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	"github.com/prometheus/client_golang/prometheus"
 	promtest "github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -545,6 +549,103 @@ func prebuildCacheForgerFixture(
 	worker.mu.Unlock()
 	forger.leiosPrebuild = worker
 	return forger, candidate, caster
+}
+
+func prebuildPartitionCacheForgerFixture(
+	t *testing.T,
+) (*BlockForger, *preparedLeiosEndorserBlock, []MempoolTransaction) {
+	t.Helper()
+	txs := leiosCandidateTxs(t, 2)
+	firstBlockTx, err := leiosBlockTransactionCbor(txs[0].Cbor)
+	require.NoError(t, err)
+	oneTransactionBody, err := encodeDijkstraBlockBodyCbor(
+		[]cbor.RawMessage{firstBlockTx},
+		nil,
+	)
+	require.NoError(t, err)
+	pparams := &dijkstra.DijkstraProtocolParameters{
+		ConwayProtocolParameters: conway.ConwayProtocolParameters{
+			MaxTxSize:        16384,
+			MaxBlockBodySize: uint(len(oneTransactionBody)),
+			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+				Major: 12,
+			},
+			MaxBlockExUnits: lcommon.ExUnits{
+				Memory: math.MaxInt64,
+				Steps:  math.MaxInt64,
+			},
+		},
+		MaxEndorserBlockTxsSize:        1 << 20,
+		MaxEndorserBlockReferencesSize: 1 << 20,
+		MaxEndorserBlockExUnits: lcommon.ExUnits{
+			Memory: math.MaxInt64,
+			Steps:  math.MaxInt64,
+		},
+		MaxRefScriptSizePerEndorserBlock: 1 << 20,
+	}
+	forger := &BlockForger{
+		logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		now:          time.Now,
+		leiosChecker: &forgerTestLeiosChecker{allowed: true},
+		leiosMempool: forgerTestMempoolProvider{txs: txs},
+		leiosValidator: &partitionTestValidator{
+			&sessionMockTxValidator{},
+		},
+		leiosEBCaster:           &forgerTestLeiosCaster{},
+		forgeEBSelectionReserve: time.Hour,
+		eraParams: &mockPParamsProvider{
+			pparams: pparams,
+		},
+		metrics: initForgingMetrics(prometheus.NewRegistry()),
+	}
+	caps, ok := forger.leiosEBCapsForSlot(10)
+	require.True(t, ok)
+	var receipt LeiosValidationReceipt
+	candidate, err := forger.prepareLeiosEndorserBlock(
+		t.Context(),
+		10,
+		leiosSelectionBasis{parentHash: []byte{1}, receipt: &receipt},
+		caps,
+		time.Now().Add(time.Hour),
+	)
+	require.NoError(t, err)
+	require.Len(t, candidate.rankingTransactions, 1)
+	require.Len(t, candidate.rankingBodies, 1)
+	candidate.current = func(context.Context, []byte, uint64) bool { return true }
+	candidate.prebuilt = true
+	worker := newLeiosPrebuildWorker(t.Context(), nil, nil)
+	t.Cleanup(worker.stop)
+	worker.mu.Lock()
+	worker.result = candidate
+	worker.mu.Unlock()
+	forger.leiosPrebuild = worker
+	return forger, candidate, txs
+}
+
+func TestLeiosPrebuildHitCarriesPreparedRankingPrefix(t *testing.T) {
+	t.Parallel()
+	forger, candidate, txs := prebuildPartitionCacheForgerFixture(t)
+	forger.leiosMempool = nil
+	var receipt LeiosValidationReceipt
+	var rankingTransactions []MempoolTransaction
+	var rankingBodies [][]byte
+	announcement, err := forger.checkAndForgeLeiosEB(
+		t.Context(),
+		10,
+		leiosSelectionBasis{
+			parentHash:          []byte{1},
+			slot:                10,
+			receipt:             &receipt,
+			rankingTransactions: &rankingTransactions,
+			rankingBlockBodies:  &rankingBodies,
+		},
+	)
+	require.NoError(t, err)
+	require.NotNil(t, announcement)
+	assert.Equal(t, lcommon.NewBlake2b256(candidate.hash), announcement.Hash)
+	require.Len(t, rankingTransactions, 1)
+	assert.Equal(t, txs[0].Hash, rankingTransactions[0].Hash)
+	require.Equal(t, candidate.rankingBodies, rankingBodies)
 }
 
 func TestLeiosPrebuildHitSkipsSelectionButRechecksCommittee(t *testing.T) {

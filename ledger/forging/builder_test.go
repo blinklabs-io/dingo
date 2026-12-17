@@ -1230,6 +1230,9 @@ func TestBuildBlockDijkstraDoesNotMixAnnouncedEndorserTransactions(
 		1,
 		"the prepared ranking prefix must be carried with its announcement",
 	)
+	rankingTx, err := dijkstra.NewDijkstraTransactionFromCbor(rankingTxCbor)
+	require.NoError(t, err)
+	assert.Equal(t, rankingTx.Hash(), block.Transactions()[0].Hash())
 }
 
 func TestBuildBlockDijkstraRejectsOversizeLeiosAnnouncement(t *testing.T) {

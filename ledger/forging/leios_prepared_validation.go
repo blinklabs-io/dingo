@@ -105,6 +105,15 @@ func selectPreparedLeiosTransactions(
 	limits leiosSelectionLimits,
 	basis leiosSelectionBasis,
 ) ([]MempoolTransaction, []MempoolTransaction, bool, LeiosValidationReceipt, error) {
+	if parallel, ok := provider.(ParallelLeiosSelectionProvider); ok {
+		return selectParallelPreparedLeiosTransactions(
+			ctx,
+			txs,
+			parallel,
+			limits,
+			basis,
+		)
+	}
 	ranking := make([]MempoolTransaction, 0, len(txs))
 	selected := make([]MempoolTransaction, 0, len(txs))
 	rankingBodies := make([][]byte, 0, len(txs))
@@ -116,15 +125,6 @@ func selectPreparedLeiosTransactions(
 		return nil, nil, false, nil, err
 	}
 	selectingRanking := rankingCapacity != nil
-	if parallel, ok := provider.(ParallelLeiosSelectionProvider); ok {
-		return selectParallelPreparedLeiosTransactions(
-			ctx,
-			txs,
-			parallel,
-			limits,
-			basis,
-		)
-	}
 	receipt, err := provider.WithPreparedLeiosSelection(
 		ctx,
 		basis.parentHash,

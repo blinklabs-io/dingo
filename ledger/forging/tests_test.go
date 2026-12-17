@@ -1027,6 +1027,7 @@ type fallbackTestBuilder struct {
 	cbor       []byte
 	calls      int
 	emptyCalls int
+	seenLeios  []LeiosBlockData
 	// selectErr is returned for every attempt allowed to carry
 	// transactions, simulating a ledger publication landing during each
 	// selection pass.
@@ -1047,12 +1048,13 @@ func (b *fallbackTestBuilder) buildBlockWithCredentialGeneration(
 	ctx context.Context,
 	_ uint64,
 	_ uint64,
-	_ LeiosBlockData,
+	leiosData LeiosBlockData,
 	_ *credentialGeneration,
 	constraints blockSelectionConstraints,
 	_ *BlockContext,
 ) (ledger.Block, []byte, error) {
 	b.calls++
+	b.seenLeios = append(b.seenLeios, leiosData)
 	if constraints.emptyBody {
 		b.emptyCalls++
 		if b.emptyErr != nil {
@@ -1061,6 +1063,54 @@ func (b *fallbackTestBuilder) buildBlockWithCredentialGeneration(
 		return b.block, b.cbor, nil
 	}
 	return nil, nil, b.selectErr
+}
+
+func TestForgeEmptyFallbackDropsTransactionDependentAnnouncement(t *testing.T) {
+	block := newForgerTestBlock(10, 2)
+	builder := &fallbackTestBuilder{
+		block:     block,
+		cbor:      block.cbor,
+		selectErr: errTxValidationSnapshotChanged,
+	}
+	clock := &retryTestSlotClock{
+		currentSlot:       10,
+		chainTipSlot:      9,
+		slotsPerKESPeriod: 100,
+		slotEnd:           time.Now(),
+	}
+	forger := newRetryForger(
+		t,
+		clock,
+		builder,
+		&forgerTestBroadcaster{},
+	)
+	generation := forger.creds.acquireCredentialGeneration()
+	defer generation.release()
+	leiosState := &forgeLeiosState{data: LeiosBlockData{
+		Announcement: &LeiosEndorserBlockAnnouncement{
+			Hash: leiosHash(0x41),
+			Size: 1,
+		},
+		rankingTransactions: []MempoolTransaction{{Hash: "ranking-tx"}},
+		rankingBodies:       [][]byte{{0x81}},
+	}}
+	var blockCtx *BlockContext
+
+	_, _, _, err := forger.buildBlockForSlot(
+		t.Context(),
+		10,
+		0,
+		leiosState,
+		generation,
+		forgeTipGates{},
+		&blockCtx,
+	)
+	require.NoError(t, err)
+	require.Len(t, builder.seenLeios, 2)
+	require.NotNil(t, builder.seenLeios[0].Announcement)
+	assert.Nil(t, builder.seenLeios[1].Announcement)
+	assert.Empty(t, builder.seenLeios[1].rankingTransactions)
+	assert.Empty(t, builder.seenLeios[1].rankingBodies)
 }
 
 var _ credentialGenerationBlockBuilder = (*fallbackTestBuilder)(nil)
