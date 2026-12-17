@@ -1678,11 +1678,8 @@ func TestGenesisConfigResultUsesNegotiatedLayout(t *testing.T) {
 		}
 	}
 
-	// Version 24 is the 16-field record with the extra config. It is dormant:
-	// neither gouroboros nor Dingo negotiates it yet. Upstream's version 24
-	// writes the sixteenth field as an empty StrictMaybe because
-	// compactGenesis sets sgExtraConfig to SNothing, so this branch has to be
-	// revisited when version 24 exists.
+	// Version 24 is the 16-field record with an empty StrictMaybe in its final
+	// field. Upstream compactGenesis clears sgExtraConfig before encoding it.
 	currentResult, err := ls.queryShelleyGenesisConfig(t.Context(), 24+protocol.ProtocolVersionNtCOffset)
 	require.NoError(t, err)
 	currentValues, ok := currentResult.([]any)
@@ -1690,7 +1687,15 @@ func TestGenesisConfigResultUsesNegotiatedLayout(t *testing.T) {
 	require.Len(t, currentValues, 1)
 	currentGenesis, ok := currentValues[0].(olocalstatequery.GenesisConfigResult)
 	require.True(t, ok)
-	require.NotNil(t, currentGenesis.ExtraConfig)
+	require.Equal(t, olocalstatequery.GenesisConfigLayoutCurrent, currentGenesis.Layout)
+	require.Nil(t, currentGenesis.ExtraConfig)
+	currentWire, err := cbor.Encode(currentGenesis)
+	require.NoError(t, err)
+	var currentWireFields []cbor.RawMessage
+	_, err = cbor.Decode(currentWire, &currentWireFields)
+	require.NoError(t, err)
+	require.Len(t, currentWireFields, 16)
+	require.Equal(t, "80", hex.EncodeToString(currentWireFields[15]))
 
 	legacy, err := genesis.MarshalCBOR()
 	require.NoError(t, err)

@@ -2051,7 +2051,7 @@ func TestWaitForLeiosEndorserClosureReturnsWhenAlreadyCached(t *testing.T) {
 		),
 	)
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 	require.True(t, o.waitForLeiosEndorserClosure(ctx, point.Slot, point.Hash))
 }
@@ -2191,7 +2191,7 @@ func TestValidateLeiosEndorserBlockForHeaderWaitsForRemoteBody(t *testing.T) {
 			point.Slot,
 			point.Hash,
 		)]) == 1
-	}, time.Second, "header validation to wait for the remote transaction body")
+	}, testutil.AsyncWait, "header validation to wait for the remote transaction body")
 	require.NoError(t, o.storeLeiosEndorserBlock(
 		point,
 		blockRaw,
@@ -2199,7 +2199,7 @@ func TestValidateLeiosEndorserBlockForHeaderWaitsForRemoteBody(t *testing.T) {
 		leiosStorePeerOffered,
 	))
 	testutil.RequireReceive(
-		t, validationStarted, time.Second, "endorser validation is pending",
+		t, validationStarted, testutil.AsyncWait, "endorser validation is pending",
 	)
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
@@ -2211,7 +2211,7 @@ func TestValidateLeiosEndorserBlockForHeaderWaitsForRemoteBody(t *testing.T) {
 	require.NoError(t, testutil.RequireReceive(
 		t,
 		result,
-		time.Second,
+		testutil.AsyncWait,
 		"remote endorser validation",
 	))
 	require.Equal(t, 1, validationLedger.txValidated)
@@ -2222,7 +2222,7 @@ func TestValidateLeiosEndorserBlockForHeaderWaitsForRemoteBody(t *testing.T) {
 		votes.mu.Lock()
 		defer votes.mu.Unlock()
 		return len(votes.ebs) == 1
-	}, time.Second, time.Millisecond)
+	}, testutil.AsyncWait, time.Millisecond)
 }
 
 func TestValidateLeiosEndorserBlockForHeaderKeepsCallerValidationBudget(
@@ -2447,7 +2447,7 @@ func TestValidateLeiosEndorserBlockForHeaderBindsBodyArrivingAfterWait(
 		defer o.leiosMu.RUnlock()
 		return len(o.leiosClosureWaiters[key]) == 1 &&
 			len(o.leiosSelectedHeaders[key]) == 1
-	}, time.Second, "selected header authority and closure waiter")
+	}, testutil.AsyncWait, "selected header authority and closure waiter")
 	require.NoError(t, o.storeLeiosEndorserBlock(
 		point,
 		blockRaw,
@@ -2457,7 +2457,7 @@ func TestValidateLeiosEndorserBlockForHeaderBindsBodyArrivingAfterWait(
 	require.NoError(t, testutil.RequireReceive(
 		t,
 		result,
-		time.Second,
+		testutil.AsyncWait,
 		"late complete body validation",
 	))
 	require.Equal(t, 1, validationLedger.txValidated)
@@ -2465,7 +2465,7 @@ func TestValidateLeiosEndorserBlockForHeaderBindsBodyArrivingAfterWait(
 		votes.mu.Lock()
 		defer votes.mu.Unlock()
 		return len(votes.ebs) == 1
-	}, time.Second, time.Millisecond)
+	}, testutil.AsyncWait, time.Millisecond)
 	o.leiosMu.RLock()
 	require.Empty(t, o.leiosSelectedHeaders[key])
 	o.leiosMu.RUnlock()
@@ -2661,7 +2661,7 @@ func TestValidateAvailableLeiosEndorserBlockForHeaderDefersVerdict(
 			)
 			require.ErrorContains(t, err, "validation not yet available")
 			require.Equal(t, header.Hash(), testutil.RequireReceive(
-				t, validated, time.Second, "background validation of selected header",
+				t, validated, testutil.AsyncWait, "background validation of selected header",
 			))
 			o.leiosValidationWG.Wait()
 
@@ -2734,7 +2734,7 @@ func TestValidateAvailableLeiosEndorserBlockForHeaderKeepsSelectedBasis(
 	releaseWorkers()
 	o.leiosValidationWG.Wait()
 	require.Equal(t, header.Hash(), testutil.RequireReceive(
-		t, selectedValidated, time.Second, "deferred selected-basis validation",
+		t, selectedValidated, testutil.AsyncWait, "deferred selected-basis validation",
 	))
 	require.NoError(t, o.ValidateAvailableLeiosEndorserBlockForHeader(
 		t.Context(), header, basis,
@@ -2795,7 +2795,7 @@ func TestValidateLeiosEndorserBlockForHeaderZeroBudgetFailsImmediately(
 	err = testutil.RequireReceive(
 		t,
 		result,
-		time.Second,
+		testutil.AsyncWait,
 		"zero-budget endorser validation",
 	)
 	require.ErrorContains(t, err, "tail retry disabled")
@@ -2970,7 +2970,7 @@ func TestWrappedLeiosAnnouncementUsesBareHeaderForSemanticValidation(
 		testutil.RequireReceive(
 			t,
 			validatedHeader,
-			time.Second,
+			testutil.AsyncWait,
 			"semantic validation of the accepted wrapped announcement",
 		),
 	)
@@ -3222,7 +3222,7 @@ func TestValidateLeiosEndorserBlockForHeaderRevalidatesDistinctParent(
 		testutil.RequireReceive(
 			t,
 			result,
-			time.Second,
+			testutil.AsyncWait,
 			"distinct-parent validation to supersede pending work",
 		),
 		rejectedParent,
@@ -3236,7 +3236,7 @@ func TestValidateLeiosEndorserBlockForHeaderRevalidatesDistinctParent(
 	testutil.RequireReceive(
 		t,
 		otherParentDone,
-		time.Second,
+		testutil.AsyncWait,
 		"superseded parent completion cleanup",
 	)
 	require.Equal(t, 2, validationLedger.txValidated)
@@ -3316,7 +3316,7 @@ func TestScheduleLeiosEndorserBlockValidationUsesCurrentHeaderBasis(
 	testutil.RequireReceive(
 		t,
 		validationStarted,
-		time.Second,
+		testutil.AsyncWait,
 		"semantic validation start",
 	)
 	o.leiosMu.RLock()

@@ -2395,6 +2395,88 @@ func TestCalculateMinPoolMarginRange(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// minCostCalc runs the single-pool minMarginCalc fixture, whose declared cost
+// is 1000, with the given enacted minimum pool cost.
+func minCostCalc(t *testing.T, cost, minPoolCost uint64) *Result {
+	t.Helper()
+	owner := testCredential(0, 2)
+	member := testCredential(0, 3)
+	params := testParams()
+	params.MinPoolCost = minPoolCost
+	result, err := Calculate(
+		Pots{Reserves: 100_000_000},
+		Snapshot{
+			TotalActiveStake: 1_000,
+			Pools: []Pool{{
+				ID:                      testPoolID(1),
+				RewardAccount:           testCredential(0, 4),
+				Margin:                  big.NewRat(1, 10),
+				Pledge:                  100,
+				Cost:                    cost,
+				DelegatedStake:          1_000,
+				OwnerStake:              100,
+				BlocksProduced:          10,
+				TotalBlocks:             10,
+				RewardAccountRegistered: true,
+				RewardAccountEligible:   true,
+				Owners:                  map[Credential]struct{}{owner: {}},
+				Delegators: []Delegator{
+					{Credential: owner, Stake: 100, Registered: true, Eligible: true},
+					{Credential: member, Stake: 900, Registered: true, Eligible: true},
+				},
+			}},
+		},
+		params,
+	)
+	require.NoError(t, err)
+	return result
+}
+
+func TestEffectiveCost(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, uint64(5), Parameters{}.effectiveCost(5))
+	require.Equal(t, uint64(5), Parameters{MinPoolCost: 4}.effectiveCost(5))
+	require.Equal(t, uint64(5), Parameters{MinPoolCost: 5}.effectiveCost(5))
+	require.Equal(t, uint64(6), Parameters{MinPoolCost: 6}.effectiveCost(5))
+	require.Equal(t, uint64(6), Parameters{MinPoolCost: 6}.effectiveCost(0))
+}
+
+// A pool declaring a cost below the enacted minimum splits exactly like a pool
+// declaring the minimum, for both the leader and member shares.
+func TestCalculateMinPoolCostBelowMinimumEqualsAtMinimum(t *testing.T) {
+	t.Parallel()
+	member := testCredential(0, 3)
+	const minimum = 5_000
+
+	for _, declared := range []uint64{0, 1_000, minimum - 1} {
+		clamped := minCostCalc(t, declared, minimum)
+		atMinimum := minCostCalc(t, minimum, 0)
+		require.Equal(t,
+			atMinimum.PoolRewards[0].LeaderReward,
+			clamped.PoolRewards[0].LeaderReward,
+			"declared cost %d", declared)
+		require.Equal(t,
+			minMarginMemberReward(t, atMinimum, member),
+			minMarginMemberReward(t, clamped, member),
+			"declared cost %d", declared)
+	}
+}
+
+// A minimum at or below the declared cost changes nothing.
+func TestCalculateMinPoolCostAtOrBelowDeclaredIsParity(t *testing.T) {
+	t.Parallel()
+	member := testCredential(0, 3)
+	base := minCostCalc(t, 1_000, 0)
+	for _, minimum := range []uint64{1, 999, 1_000} {
+		on := minCostCalc(t, 1_000, minimum)
+		require.Equal(t,
+			base.PoolRewards[0].LeaderReward, on.PoolRewards[0].LeaderReward)
+		require.Equal(t,
+			minMarginMemberReward(t, base, member),
+			minMarginMemberReward(t, on, member))
+	}
+}
+
 // --- CIP-50 pledge leverage ---
 
 // leveragePoolResult runs Calculate for a single pool sized to exercise the

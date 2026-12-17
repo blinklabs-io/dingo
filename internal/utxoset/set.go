@@ -54,8 +54,11 @@ type Config struct {
 	CheckpointDir  string
 	CheckpointKeep int
 	// MemTableSize is Badger's memtable size in bytes; zero uses
-	// DefaultMemTableSize.
+	// DefaultMemTableSize, and zero there keeps Badger's default.
 	MemTableSize int64
+	// BlockCacheSize is Badger's block cache size in bytes; zero uses
+	// DefaultBlockCacheSize, and zero there keeps Badger's default.
+	BlockCacheSize int64
 }
 
 // DefaultMemTableSize is the memtable size of a set whose Config leaves
@@ -93,6 +96,9 @@ type Set struct {
 	resuming atomic.Bool
 	history  uint64
 	commits  uint64
+	// memTableSize and blockCacheSize are the Badger sizes the set opened
+	// with, zero for Badger's defaults; a scratch store opens with them too.
+	memTableSize, blockCacheSize int64
 	// migrating is set while the v0.94.2 migration moves a database's ledger
 	// state into the set: only then does a metadata store hold the state the
 	// set can be rebuilt or loaded from.
@@ -114,6 +120,9 @@ type Set struct {
 	scratchReimport atomic.Pointer[ScratchReimportFunc]
 	// dir is the set's directory.
 	dir string
+	// retainJournal, when set, lowers the floor the commit path prunes the
+	// rollback journal to; see RetainJournalFrom.
+	retainJournal atomic.Pointer[func(floor uint64) uint64]
 	// poolMemo keeps decoded pool history rows; see poolHistoryMemo. A
 	// snapshot view shares its set's. Nil keeps none.
 	poolMemo *poolHistoryMemo
@@ -254,13 +263,17 @@ func Open(cfg Config) (*Set, error) {
 	if memTable == 0 {
 		memTable = DefaultMemTableSize
 	}
+	blockCache := cfg.BlockCacheSize
+	if blockCache == 0 {
+		blockCache = DefaultBlockCacheSize
+	}
 	storeOpts := []badgerutxo.Option{
 		badgerutxo.WithAggregator(ledger.UtxoStakeOf),
 		badgerutxo.WithStakeKeyCodec(StakeKeyCodec),
 		badgerutxo.WithLogger(logger.With("component", "utxoset")),
 		badgerutxo.WithIndexer(ledger.UtxoIndexBodies),
 		badgerutxo.WithMemTableSize(memTable),
-		badgerutxo.WithBlockCacheSize(DefaultBlockCacheSize),
+		badgerutxo.WithBlockCacheSize(blockCache),
 		badgerutxo.WithRetention(badgerutxo.Retention{
 			RewardEpochs:   uint64(ledger.RewardInputEpochWindow),
 			SnapshotEpochs: ledgerdb.PoolSnapshotRetentionBackstopEpochs,
@@ -272,13 +285,15 @@ func Open(cfg Config) (*Set, error) {
 	}
 	m, unregister := newMetrics(cfg.Registerer)
 	set := &Set{
-		store:      store,
-		dir:        cfg.Dir,
-		logger:     logger.With("component", "utxoset"),
-		m:          m,
-		unregister: unregister,
-		history:    cfg.HistorySlots,
-		poolMemo:   newPoolHistoryMemo(),
+		store:          store,
+		dir:            cfg.Dir,
+		logger:         logger.With("component", "utxoset"),
+		m:              m,
+		unregister:     unregister,
+		history:        cfg.HistorySlots,
+		memTableSize:   memTable,
+		blockCacheSize: blockCache,
+		poolMemo:       newPoolHistoryMemo(),
 	}
 	set.SetCheckpointDir(cfg.CheckpointDir, cfg.CheckpointKeep)
 	return set, nil
@@ -517,7 +532,16 @@ func (s *Set) ApplyLedgerChanges(
 		if s.commits%pruneEvery == 0 && s.anchored() {
 			// The batch and tip are already committed, so a failure here
 			// is not a failed commit: the next prune retries it.
-			if err := s.store.PruneJournal(tip.Slot - s.history); err != nil {
+			floor := tip.Slot - s.history
+			// The store would clamp to the anchor anyway; clamping first
+			// hands the retainer the floor the prune really raises.
+			if a, ok := s.store.Anchor(); ok && floor > a.Slot {
+				floor = a.Slot
+			}
+			if retain := s.retainJournal.Load(); retain != nil {
+				floor = (*retain)(floor)
+			}
+			if err := s.store.PruneJournal(floor); err != nil {
 				s.logger.Warn(
 					"pruning the UTxO rollback journal failed",
 					"slot", tip.Slot,
@@ -712,6 +736,18 @@ func rollbackEvent(
 		evt.Removed = append(evt.Removed, refID(r))
 	}
 	return evt
+}
+
+// RetainJournalFrom installs the function the commit path passes the floor it
+// would prune the rollback journal to. It returns the floor to prune to, no
+// higher than the one it was given, so the journal keeps what a reader still
+// needs. Nil removes it.
+func (s *Set) RetainJournalFrom(fn func(floor uint64) uint64) {
+	if fn == nil {
+		s.retainJournal.Store(nil)
+		return
+	}
+	s.retainJournal.Store(&fn)
 }
 
 // PruneHistory drops the journal of changes before slot, which no rollback

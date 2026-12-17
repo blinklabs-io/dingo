@@ -560,6 +560,71 @@ func TestSelectLedgerStateSnapshotRefusesAnEmptyVerifiedTree(
 	assert.NotErrorIs(t, err, ErrLedgerStateTooRecent)
 }
 
+// TestSelectLedgerStateSnapshotPastTipPreConwayNeedsItsSignedDigest covers
+// a signed tree whose only state is pre-Conway and past the ImmutableDB tip.
+// The era is read only from bytes the manifest covers: a state that fails its
+// digest stays ErrLedgerStateTooRecent alone, so it never selects a replay.
+func TestSelectLedgerStateSnapshotPastTipPreConwayNeedsItsSignedDigest(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
+	state := preConwayLedgerState(t)
+	sum := sha256.Sum256(state)
+	signed := hex.EncodeToString(sum[:])
+	tests := []struct {
+		name      string
+		digests   map[string]string
+		preConway bool
+	}{
+		{
+			name:      "digest matches",
+			digests:   map[string]string{"ledger/200/state": signed},
+			preConway: true,
+		},
+		{
+			name:    "digest mismatch",
+			digests: map[string]string{"ledger/200/state": "00"},
+		},
+		{
+			name:    "state not in the manifest",
+			digests: map[string]string{"ledger/100/state": signed},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			anc := t.TempDir()
+			slotDir := filepath.Join(anc, "ledger", "200")
+			require.NoError(t, os.MkdirAll(slotDir, 0o750))
+			require.NoError(t, os.WriteFile(
+				filepath.Join(slotDir, "state"), state, 0o640,
+			))
+			ancRoot, err := openVerifiedDir(anc)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = ancRoot.Close() })
+
+			_, _, _, err = selectLedgerStateSnapshot(
+				discard,
+				&BootstrapResult{
+					AncillaryDir:      anc,
+					AncillaryRoot:     ancRoot,
+					AncillaryVerified: true,
+					AncillaryDigests:  tc.digests,
+				},
+				100,
+			)
+			require.ErrorIs(t, err, ErrLedgerStateTooRecent)
+			if tc.preConway {
+				require.ErrorIs(t, err, ledgerstate.ErrPreConwaySnapshotUnsupported)
+			} else {
+				require.NotErrorIs(t, err, ledgerstate.ErrPreConwaySnapshotUnsupported)
+			}
+		})
+	}
+}
+
 // TestDownloadAncillaryV2ReportsArchiveWhenManifestUnverified pins the v2
 // manifest-verification failure onto the same contract as every other failure
 // after a download has begun: the archive is still named, so Cleanup can remove

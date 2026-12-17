@@ -74,6 +74,9 @@ func dijkstraProtocolPolicyFor(
 	if genesis == nil {
 		return current
 	}
+	// The Conway guardrails refresh changed DijkstraNet's genesis hash without
+	// changing its BLS or header encodings. Both exact identities therefore
+	// retain the same legacy wire policy.
 	dijkstra := ouroboros.NetworkCardanoDijkstra
 	if networkIdentityMatches(
 		network,
@@ -81,14 +84,21 @@ func dijkstraProtocolPolicyFor(
 		dijkstra.Name,
 		dijkstra.NetworkMagic,
 	) && genesis.NetworkMagic == dijkstra.NetworkMagic &&
-		genesisHashesMatch(
+		(genesisHashesMatch(
 			c,
 			"245e5b28a31c6bc3e8b78f1223294ae09e57b6d2543b51aba7cf9dadff161238",
 			"b47eb627b52bf9cfe5ffd865658b47b5747a088d150a9c27216de374e836c385",
 			"387a7c4880477ce7b128566fa7f9f9ed99ee04476084e9f6332b6d42d907faab",
 			"e18ab8efc363ad170142706723568f1520a57f0dc05354e1d458041da18a3704",
 			"ad58e282eff1f48c241faf6319f88ed54843821627a6be69470f05d7904e4601",
-		) {
+		) || genesisHashesMatch(
+			c,
+			"245e5b28a31c6bc3e8b78f1223294ae09e57b6d2543b51aba7cf9dadff161238",
+			"b47eb627b52bf9cfe5ffd865658b47b5747a088d150a9c27216de374e836c385",
+			"387a7c4880477ce7b128566fa7f9f9ed99ee04476084e9f6332b6d42d907faab",
+			"936651ce6cfb3b25e6352ff5be409e9d60dc53a929adeb5b874d41956cb1b937",
+			"ad58e282eff1f48c241faf6319f88ed54843821627a6be69470f05d7904e4601",
+		)) {
 		return dijkstraProtocolPolicy{
 			proofDomain: lcommon.DijkstraBlsProofDomainLegacySig,
 			keyEncoding: lcommon.DijkstraBlsKeyEncodingCompressed,

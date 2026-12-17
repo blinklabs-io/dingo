@@ -144,9 +144,9 @@ func (b *Blockfrost) handleLatestBlock(
 	writeJSON(w, http.StatusOK, blockResponse(info))
 }
 
-// writeTipUnavailable answers a latest-block request whose tip block was not
-// stored, which a rollback in progress causes, with a retryable 503. It reports
-// whether it wrote the response.
+// writeTipUnavailable answers a request that needed the chain tip block when
+// that block was not stored, which a rollback in progress causes, with a
+// retryable 503. It reports whether it wrote the response.
 func (b *Blockfrost) writeTipUnavailable(
 	w http.ResponseWriter,
 	err error,
@@ -175,6 +175,9 @@ func (b *Blockfrost) handleBlock(
 		r.PathValue("hash_or_number"),
 	)
 	if err != nil {
+		if b.writeTipUnavailable(w, err) {
+			return
+		}
 		if errors.Is(err, ErrInvalidBlockID) {
 			writeBadRequest(
 				w,
@@ -1058,6 +1061,9 @@ func (b *Blockfrost) handleAddressTransactions(
 	address := r.PathValue("address")
 	txs, total, err := b.node.AddressTransactions(r.Context(), address, params)
 	if err != nil {
+		if b.writeTipUnavailable(w, err) {
+			return
+		}
 		b.logger.Error(
 			"failed to get address transactions",
 			"address", address,
@@ -1316,18 +1322,19 @@ func (b *Blockfrost) handleTransactionSubmit(
 		return
 	}
 
-	txCbor, err := readRequestBody(r)
+	txCbor, err := b.readRequestBody(w, r)
 	if err != nil {
-		b.logger.Error(
+		// An oversized body is a client error, not a node fault.
+		level := slog.LevelError
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+			level = slog.LevelDebug
+		}
+		b.logger.Log(
+			r.Context(), level,
 			"failed to read transaction submit body",
 			"error", err,
 		)
-		writeError(
-			w,
-			http.StatusBadRequest,
-			"Bad Request",
-			"failed to read transaction body",
-		)
+		writeBodyReadError(w, err)
 		return
 	}
 	if len(txCbor) == 0 {
@@ -2555,6 +2562,9 @@ func (b *Blockfrost) writeAccountError(
 	err error,
 	internalMessage string,
 ) {
+	if b.writeTipUnavailable(w, err) {
+		return
+	}
 	switch {
 	case errors.Is(err, context.Canceled):
 		// The client is gone, so there is nobody to answer.

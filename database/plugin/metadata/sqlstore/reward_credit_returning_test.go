@@ -113,6 +113,7 @@ func TestRewardCreditJournalUsesSingleConflictProbe(t *testing.T) {
 									recorder,
 									credits,
 									nil,
+									nil,
 								)
 							},
 						)

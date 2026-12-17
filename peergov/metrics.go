@@ -291,6 +291,7 @@ func (p *PeerGovernor) initMetrics() {
 	).Add(0)
 	p.metrics.coldPeerRedialsByTrigger.WithLabelValues("zero_upstream").Add(0)
 	p.metrics.coldPeerRedialsByTrigger.WithLabelValues("hot_deficit").Add(0)
+	p.config.PromRegistry.MustRegister(newConnectionUsageCollector(p))
 }
 
 // peerStateLabel maps a PeerState to its Prometheus temperature label.
@@ -491,12 +492,8 @@ func (p *PeerGovernor) updatePeerMetrics() {
 
 	// Update per-source gauges
 	// Reset all known source/state combinations to 0 first
-	sources := []string{
-		"topology-local-root", "topology-public-root", "topology-bootstrap",
-		"ledger", "gossip", "inbound", "unknown",
-	}
 	states := []string{"cold", "warm", "hot"}
-	for _, src := range sources {
+	for _, src := range peerSourceLabels {
 		for _, st := range states {
 			p.metrics.peersBySource.WithLabelValues(src, st).Set(0)
 		}

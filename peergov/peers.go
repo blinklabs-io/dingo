@@ -20,10 +20,13 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/event"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 )
@@ -632,15 +635,7 @@ func (p *PeerGovernor) resolveLedgerDiscoveryAddresses(
 func (p *PeerGovernor) negativeDNSCached(host string) bool {
 	p.negativeDNSMu.Lock()
 	defer p.negativeDNSMu.Unlock()
-	expiry, ok := p.negativeDNS[host]
-	if !ok {
-		return false
-	}
-	if time.Now().Before(expiry) {
-		return true
-	}
-	delete(p.negativeDNS, host)
-	return false
+	return negativeDNSCachedLocked(p.negativeDNS, host)
 }
 
 // recordNegativeDNS caches a resolution failure for host. The cache is
@@ -648,28 +643,60 @@ func (p *PeerGovernor) negativeDNSCached(host string) bool {
 // the entry closest to expiry is evicted, so untrusted on-chain relay
 // hostnames cannot grow the map without limit.
 func (p *PeerGovernor) recordNegativeDNS(host string) {
-	now := time.Now()
 	p.negativeDNSMu.Lock()
 	defer p.negativeDNSMu.Unlock()
-	if _, ok := p.negativeDNS[host]; !ok &&
-		len(p.negativeDNS) >= negativeDNSCacheMaxEntries {
-		for cached, expiry := range p.negativeDNS {
+	recordNegativeDNSLocked(p.negativeDNS, host)
+}
+
+// topologyNegativeDNSCached is negativeDNSCached for the inbound topology
+// re-resolution cache.
+func (p *PeerGovernor) topologyNegativeDNSCached(host string) bool {
+	p.negativeDNSMu.Lock()
+	defer p.negativeDNSMu.Unlock()
+	return negativeDNSCachedLocked(p.topologyNegativeDNS, host)
+}
+
+// recordTopologyNegativeDNS is recordNegativeDNS for the inbound topology
+// re-resolution cache.
+func (p *PeerGovernor) recordTopologyNegativeDNS(host string) {
+	p.negativeDNSMu.Lock()
+	defer p.negativeDNSMu.Unlock()
+	recordNegativeDNSLocked(p.topologyNegativeDNS, host)
+}
+
+func negativeDNSCachedLocked(cache map[string]time.Time, host string) bool {
+	expiry, ok := cache[host]
+	if !ok {
+		return false
+	}
+	if time.Now().Before(expiry) {
+		return true
+	}
+	delete(cache, host)
+	return false
+}
+
+func recordNegativeDNSLocked(cache map[string]time.Time, host string) {
+	now := time.Now()
+	if _, ok := cache[host]; !ok &&
+		len(cache) >= negativeDNSCacheMaxEntries {
+		for cached, expiry := range cache {
 			if !now.Before(expiry) {
-				delete(p.negativeDNS, cached)
+				delete(cache, cached)
 			}
 		}
-		if len(p.negativeDNS) >= negativeDNSCacheMaxEntries {
+		if len(cache) >= negativeDNSCacheMaxEntries {
 			var oldestHost string
 			var oldestExpiry time.Time
-			for cached, expiry := range p.negativeDNS {
+			for cached, expiry := range cache {
 				if oldestHost == "" || expiry.Before(oldestExpiry) {
 					oldestHost, oldestExpiry = cached, expiry
 				}
 			}
-			delete(p.negativeDNS, oldestHost)
+			delete(cache, oldestHost)
 		}
 	}
-	p.negativeDNS[host] = now.Add(negativeDNSCacheTTL)
+	cache[host] = now.Add(negativeDNSCacheTTL)
 }
 
 // resolveDialAddress returns the concrete transport target to dial for an
@@ -989,24 +1016,150 @@ func addressHost(address string) string {
 // nodes can share a NAT gateway or proxy. An unmatched arrival therefore
 // receives a fresh PeerSourceInboundConn entry from the caller.
 //
-// The second return value is the GroupID when the exact match is a topology
+// The second return value is the GroupID when the matched peer is a topology
 // peer. Empty when the matched peer is not topology-sourced.
 func (p *PeerGovernor) resolveInboundIdentity(
 	remoteAddr, normalizedRemoteAddr string,
 ) (idx int, topologyGroupID string) {
+	return p.resolveInboundIdentityRebound(
+		remoteAddr, normalizedRemoteAddr, nil,
+	)
+}
+
+// resolveInboundIdentityRebound is resolveInboundIdentity that also matches a
+// topology peer whose configured Address appears in rebound, the names
+// topologyNamesResolvingTo found to resolve to the remote address now. It
+// must be called with p.mu held.
+//
+// Precedence, each pass over the whole peer list: an exact match on a
+// topology peer, then a rebound topology peer, then an exact match on any
+// other peer. A name that converges on another topology peer's address
+// cannot take its arrivals, and an inbound-only record left at the address
+// before the name moved there cannot keep the topology peer's.
+func (p *PeerGovernor) resolveInboundIdentityRebound(
+	remoteAddr, normalizedRemoteAddr string,
+	rebound map[string]struct{},
+) (idx int, topologyGroupID string) {
+	fallback := -1
 	for i, peer := range p.peers {
-		if peer == nil {
+		if peer == nil || (peer.Address != remoteAddr &&
+			peer.NormalizedAddress != normalizedRemoteAddr) {
+			continue
+		}
+		if p.isTopologyPeer(peer.Source) {
+			return i, peer.GroupID
+		}
+		if fallback == -1 {
+			fallback = i
+		}
+	}
+	for i, peer := range p.peers {
+		if peer == nil || !p.isTopologyPeer(peer.Source) {
+			continue
+		}
+		if _, ok := rebound[peer.Address]; ok {
+			return i, peer.GroupID
+		}
+	}
+	return fallback, ""
+}
+
+// topologyNamesResolvingTo returns the Address of each topology peer that is
+// configured by DNS name on the remote port and whose name now resolves to the
+// remote IP, though its load-time resolution did not match. The match is as
+// exact as a static one: same IP and same port. Lookups run concurrently
+// under one dialDNSResolveTimeout and never under p.mu. This runs on the
+// serial inbound event handler, so it looks nothing up when the remote
+// already matches a topology peer exactly, a name whose lookup hung to the
+// deadline is skipped until its topologyNegativeDNS entry expires, and a
+// governor shutdown ends the lookups.
+func (p *PeerGovernor) topologyNamesResolvingTo(
+	remoteAddr, normalizedRemoteAddr string,
+) map[string]struct{} {
+	_, remotePort, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		return nil
+	}
+	type candidate struct{ address, host string }
+	var candidates []candidate
+	seen := make(map[string]struct{})
+	p.mu.Lock()
+	for _, peer := range p.peers {
+		if peer == nil || !p.isTopologyPeer(peer.Source) {
 			continue
 		}
 		if peer.Address == remoteAddr ||
 			peer.NormalizedAddress == normalizedRemoteAddr {
-			if p.isTopologyPeer(peer.Source) {
-				return i, peer.GroupID
+			// An exact topology match takes precedence over any rebound
+			// one, so no lookup can change the identity.
+			p.mu.Unlock()
+			return nil
+		}
+		host, port, err := net.SplitHostPort(peer.Address)
+		if err != nil || port != remotePort {
+			continue
+		}
+		if _, _, isIP := parseIPLiteral(host); isIP {
+			continue
+		}
+		if _, dup := seen[peer.Address]; dup {
+			continue
+		}
+		seen[peer.Address] = struct{}{}
+		candidates = append(
+			candidates,
+			candidate{peer.Address, strings.ToLower(host)},
+		)
+	}
+	parent := p.ctx
+	p.mu.Unlock()
+	if parent == nil {
+		parent = context.Background()
+	}
+	candidates = slices.DeleteFunc(candidates, func(c candidate) bool {
+		return p.topologyNegativeDNSCached(c.host)
+	})
+	if len(candidates) == 0 {
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(parent, dialDNSResolveTimeout)
+	defer cancel()
+	matches := make([]bool, len(candidates))
+	var wg sync.WaitGroup
+	for i, c := range candidates {
+		wg.Go(func() {
+			ips, err := lookupIPAddr(ctx, c.host)
+			if err != nil || len(ips) == 0 {
+				// Only a lookup that hung to its own deadline is cached: a
+				// fast failure costs the handler nothing and may be a record
+				// mid-update, and a shutdown says nothing about the name.
+				if ctx.Err() != nil && parent.Err() == nil {
+					p.recordTopologyNegativeDNS(c.host)
+				}
+				return
 			}
-			return i, ""
+			for _, ip := range ips {
+				if connmanager.NormalizePeerAddr(
+					net.JoinHostPort(ip.String(), remotePort),
+				) == normalizedRemoteAddr {
+					matches[i] = true
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	var rebound map[string]struct{}
+	for i, c := range candidates {
+		if matches[i] {
+			if rebound == nil {
+				rebound = make(map[string]struct{})
+			}
+			rebound[c.address] = struct{}{}
 		}
 	}
-	return -1, ""
+	return rebound
 }
 
 func (p *PeerGovernor) peerIndexByConnId(connId ouroboros.ConnectionId) int {

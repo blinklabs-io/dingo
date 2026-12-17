@@ -16,6 +16,7 @@ package mesh
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -33,14 +34,33 @@ const defaultProviderPort uint = 8080
 type ProviderConfig struct {
 	Port uint                `yaml:"port"`
 	TLS  apiconfig.TLSPolicy `yaml:"tls"`
+	// MaxRequestBodyBytes bounds a request body. The default is
+	// DefaultMaxRequestBodyBytes, zero is unlimited and a negative value is
+	// rejected.
+	MaxRequestBodyBytes int64 `yaml:"maxRequestBodyBytes"`
 }
+
+// DefaultMaxRequestBodyBytes is the default request body bound: 16 MiB. The
+// largest legitimate bodies describe one transaction of at most 16384 bytes
+// (the mainnet maxTxSize): as hex, at most 32 KiB, or as operations. At 36
+// bytes per input a transaction has at most 455 inputs, construction accepts
+// one lovelace operation per input and output, and an operation is well under
+// 1 KiB of JSON, so a construction request stays under 1 MiB. Operations
+// listing native assets are bounded by the same transaction size: at no less
+// than 3 bytes of CBOR per asset a transaction carries under 5500 assets, and
+// at under 1 KiB of JSON per asset operation that is under 6 MiB. The default
+// leaves headroom over all of these.
+const DefaultMaxRequestBodyBytes int64 = 16 << 20
 
 // providerDefaults returns the configuration the plugin host applies
 // before decoding the node's own settings over it. RegisterProvider
 // hands this to plugin.Register, so it is the single definition of the
 // Mesh provider's defaults.
 func providerDefaults() ProviderConfig {
-	return ProviderConfig{Port: defaultProviderPort}
+	return ProviderConfig{
+		Port:                defaultProviderPort,
+		MaxRequestBodyBytes: DefaultMaxRequestBodyBytes,
+	}
 }
 
 type ProviderDependencies struct {
@@ -75,6 +95,11 @@ func RegisterProvider(host *plugin.Host) error {
 		},
 		providerDefaults,
 		func(_ context.Context, cfg ProviderConfig, deps ProviderDependencies) (*Server, plugin.Instance, error) {
+			if cfg.MaxRequestBodyBytes < 0 {
+				return nil, nil, errors.New(
+					"mesh: plugins.api.mesh.config.maxRequestBodyBytes must not be negative",
+				)
+			}
 			tls, err := cfg.TLS.Resolve("plugins.api.mesh.config.tls")
 			if err != nil {
 				return nil, nil, fmt.Errorf("mesh: %w", err)
@@ -89,9 +114,10 @@ func RegisterProvider(host *plugin.Host) error {
 					strconv.FormatUint(uint64(cfg.Port), 10),
 				),
 				Network: deps.Network, NetworkMagic: deps.NetworkMagic,
-				GenesisHash:        deps.GenesisHash,
-				CORSAllowedOrigins: deps.CORSAllowedOrigins,
-				TLS:                tls,
+				GenesisHash:         deps.GenesisHash,
+				CORSAllowedOrigins:  deps.CORSAllowedOrigins,
+				TLS:                 tls,
+				MaxRequestBodyBytes: cfg.MaxRequestBodyBytes,
 			})
 			if err != nil {
 				return nil, nil, err

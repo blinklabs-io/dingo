@@ -197,7 +197,7 @@ func TestServerServesRequests(t *testing.T) {
 
 	body, err := json.Marshal(MetadataRequest{})
 	require.NoError(t, err)
-	resp, err := http.Post(
+	resp, err := testutil.NewHTTPClient(t).Post(
 		baseURL+"/network/list",
 		"application/json",
 		bytes.NewReader(body),
@@ -442,7 +442,7 @@ func preflight(
 	require.NoError(t, err)
 	req.Header.Set("Origin", origin)
 	req.Header.Set("Access-Control-Request-Method", http.MethodPost)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := testutil.NewHTTPClient(t).Do(req)
 	require.NoError(t, err)
 	require.NotNil(t, resp)
 	return resp
@@ -629,7 +629,7 @@ func TestRequestBodyNormalRequestUnaffected(t *testing.T) {
 
 	raw, err := json.Marshal(MetadataRequest{})
 	require.NoError(t, err)
-	resp, err := http.Post(
+	resp, err := testutil.NewHTTPClient(t).Post(
 		baseURL+"/network/list",
 		"application/json",
 		bytes.NewReader(raw),
@@ -665,12 +665,20 @@ const (
 // fields; a nil field means "return the zero value", which keeps tests
 // that only care about one dependency free of unrelated setup.
 
-// fakeChain is a MeshChain returning a fixed tip.
+// fakeChain is a MeshChain returning a fixed tip. afterTip, when set, runs
+// after each read of the tip, so a test can land a rollback exactly there.
 type fakeChain struct {
-	tip ochainsync.Tip
+	tip      ochainsync.Tip
+	afterTip func()
 }
 
-func (f *fakeChain) Tip() ochainsync.Tip { return f.tip }
+func (f *fakeChain) Tip() ochainsync.Tip {
+	tip := f.tip
+	if f.afterTip != nil {
+		f.afterTip()
+	}
+	return tip
+}
 
 // fakeDatabase is a MeshDatabase whose lookups are supplied per test.
 type fakeDatabase struct {
@@ -693,7 +701,13 @@ type fakeDatabase struct {
 		maxBytes int64,
 		visit func([]models.UtxoWithOrdering) error,
 	) (ochainsync.Tip, error)
-	scanTip     ochainsync.Tip
+	scanTip ochainsync.Tip
+	// balance supplies the current-tip aggregate; nil reports the exact
+	// address index incomplete, so the balance is read by scanning.
+	balance func(
+		ctx context.Context,
+		addr lcommon.Address,
+	) (models.AddressBalance, ochainsync.Tip, error)
 	utxosAtSlot func(
 		addr lcommon.Address,
 		slot uint64,
@@ -703,6 +717,46 @@ type fakeDatabase struct {
 		addr lcommon.Address,
 		slot uint64,
 	) (models.AddressBalance, error)
+	// chain supplies the tip a read snapshot is anchored at.
+	chain *fakeChain
+	// afterAnchor runs once a snapshot's view is fixed, and afterBlockRead
+	// after each block lookup. A test lands a rollback in either by
+	// replacing the lookups above: a snapshot keeps the lookups it was
+	// opened with, as a real snapshot keeps the rows it was opened over.
+	afterAnchor    func()
+	afterBlockRead func()
+	// snapshotErr fails opening a read snapshot.
+	snapshotErr error
+}
+
+// fakeSnapshot is a MeshSnapshot over the lookups a fakeDatabase held when
+// the snapshot was opened.
+type fakeSnapshot struct {
+	*fakeDatabase
+	tip ochainsync.Tip
+}
+
+func (s *fakeSnapshot) Tip() ochainsync.Tip { return s.tip }
+
+func (f *fakeDatabase) ReadSnapshot(
+	ctx context.Context,
+	fn func(context.Context, MeshSnapshot) error,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if f.snapshotErr != nil {
+		return f.snapshotErr
+	}
+	frozen := *f
+	snap := &fakeSnapshot{fakeDatabase: &frozen}
+	if f.chain != nil {
+		snap.tip = f.chain.tip
+	}
+	if f.afterAnchor != nil {
+		f.afterAnchor()
+	}
+	return fn(ctx, snap)
 }
 
 func (f *fakeDatabase) BlockByHash(ctx context.Context,
@@ -711,7 +765,11 @@ func (f *fakeDatabase) BlockByHash(ctx context.Context,
 	if f.blockByHash == nil {
 		return models.Block{}, models.ErrBlockNotFound
 	}
-	return f.blockByHash(hash)
+	block, err := f.blockByHash(hash)
+	if f.afterBlockRead != nil {
+		f.afterBlockRead()
+	}
+	return block, err
 }
 
 func (f *fakeDatabase) BlockByIndex(ctx context.Context,
@@ -720,7 +778,11 @@ func (f *fakeDatabase) BlockByIndex(ctx context.Context,
 	if f.blockByIndex == nil {
 		return models.Block{}, models.ErrBlockNotFound
 	}
-	return f.blockByIndex(idx)
+	block, err := f.blockByIndex(idx)
+	if f.afterBlockRead != nil {
+		f.afterBlockRead()
+	}
+	return block, err
 }
 
 func (f *fakeDatabase) GetTransactionByHash(ctx context.Context,
@@ -764,6 +826,12 @@ func (f *fakeDatabase) ScanUtxosByAddress(
 	if f.scan != nil {
 		return f.scan(ctx, q, maxCandidates, maxBytes, visit)
 	}
+	// A scan reads one snapshot: lookups replaced after it is anchored do
+	// not reach it.
+	frozen := *f
+	if f.afterAnchor != nil {
+		f.afterAnchor()
+	}
 	addrs := make([]lcommon.Address, 0, len(q.AddressPatterns))
 	for _, pattern := range q.AddressPatterns {
 		addr, err := lcommon.NewAddressFromBytes(pattern.ExactAddress)
@@ -772,7 +840,7 @@ func (f *fakeDatabase) ScanUtxosByAddress(
 		}
 		addrs = append(addrs, addr)
 	}
-	utxos, err := f.UtxosByAddress(ctx, addrs)
+	utxos, err := frozen.UtxosByAddress(ctx, addrs)
 	if err != nil {
 		return ochainsync.Tip{}, err
 	}
@@ -789,7 +857,18 @@ func (f *fakeDatabase) ScanUtxosByAddress(
 			return ochainsync.Tip{}, err
 		}
 	}
-	return f.scanTip, nil
+	return frozen.scanTip, nil
+}
+
+func (f *fakeDatabase) UtxoBalanceByAddress(
+	ctx context.Context,
+	addr lcommon.Address,
+) (models.AddressBalance, ochainsync.Tip, error) {
+	if f.balance == nil {
+		return models.AddressBalance{}, ochainsync.Tip{},
+			models.ErrExactAddressIndexIncomplete
+	}
+	return f.balance(ctx, addr)
 }
 
 func (f *fakeDatabase) UtxosByAddressAtSlot(
@@ -970,9 +1049,10 @@ type testDeps struct {
 
 // newTestDeps returns doubles with no configured behavior.
 func newTestDeps() *testDeps {
+	chain := &fakeChain{}
 	return &testDeps{
-		chain:    &fakeChain{},
-		database: &fakeDatabase{},
+		chain:    chain,
+		database: &fakeDatabase{chain: chain},
 		ledger:   &fakeLedgerState{},
 		mempool:  &fakeMempool{},
 	}
@@ -1423,14 +1503,14 @@ func TestMeshAnonymousPlaintextTLSAndCORS(t *testing.T) {
 		url  string
 		cli  *http.Client
 	}{
-		{"plaintext", apiconfig.EffectiveTLS{}, "http://", http.DefaultClient},
+		{"plaintext", apiconfig.EffectiveTLS{}, "http://", testutil.NewHTTPClient(t)},
 		{"tls", apiconfig.EffectiveTLS{Enabled: true, CertFilePath: cert, KeyFilePath: key}, "https://", testutil.InsecureHTTPClient()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			t.Cleanup(cancel)
 			client := *tc.cli
-			client.Timeout = 5 * time.Second
+			client.Timeout = testutil.AsyncWait
 			srv, addr := startOnFreePort(
 				t,
 				ctx,

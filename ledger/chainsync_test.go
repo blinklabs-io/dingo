@@ -19887,8 +19887,8 @@ const (
 		"bafkreiazhhawe7sjwuthcfgl3mmv2swec7sukvclu3oli7qdyz4uhhuvmy"
 	musashiConstitutionAnchorHash = "2a61e2f4b63442978140c77a70daab396" +
 		"1b22b12b63b13949a390c097214d1c5"
-	musashiConstitutionScriptHash = "e8d81a081e3e04243ceccbce2e057218" +
-		"26a640d6cdc835b8ec502857"
+	musashiConstitutionScriptHash = "fa24fb305126805cf2164c161d852a0e" +
+		"7330cf988f1fe558cf7d4a64"
 )
 
 // genesisConstitutionTestState builds a LedgerState over a file-backed test
@@ -21255,6 +21255,119 @@ func TestRecordRollbackBoundsHistory(t *testing.T) {
 		ls.rollbackHistory[len(ls.rollbackHistory)-1].point.Slot,
 		"the newest record must be retained",
 	)
+}
+
+func TestRecordRollbackBoundsCountMap(t *testing.T) {
+	t.Parallel()
+
+	ls := &LedgerState{}
+	now := time.Now()
+	total := 4 * maxRollbackCounts
+	for i := range total {
+		ls.recordRollback(
+			"conn",
+			ocommon.NewPoint(uint64(i), []byte{byte(i), byte(i >> 8)}),
+			now.Add(time.Duration(i)*time.Millisecond),
+		)
+	}
+
+	assert.LessOrEqual(t, len(ls.rollbackCounts), maxRollbackCounts)
+	last := total - 1
+	assert.Equal(
+		t,
+		2,
+		ls.recordRollback(
+			"conn",
+			ocommon.NewPoint(
+				uint64(last),
+				[]byte{byte(last), byte(last >> 8)},
+			),
+			now.Add(time.Duration(total)*time.Millisecond),
+		),
+		"the newest point must keep its count",
+	)
+}
+
+func TestRecordRollbackCountCapEvictsChurningConnection(t *testing.T) {
+	t.Parallel()
+
+	ls := &LedgerState{}
+	now := time.Now()
+	point := ocommon.NewPoint(7, []byte("honest"))
+
+	assert.Equal(t, 1, ls.recordRollback("honest", point, now))
+	for i := range 4 * maxRollbackCounts {
+		ls.recordRollback(
+			"churn",
+			ocommon.NewPoint(
+				uint64(100+i),
+				[]byte{byte(i), byte(i >> 8)},
+			),
+			now.Add(time.Duration(i+1)*time.Millisecond),
+		)
+	}
+	assert.LessOrEqual(t, len(ls.rollbackCounts), maxRollbackCounts)
+	assert.Equal(
+		t,
+		2,
+		ls.recordRollback(
+			"honest",
+			point,
+			now.Add(time.Duration(4*maxRollbackCounts+1)*time.Millisecond),
+		),
+		"one connection's distinct points must not evict another's count",
+	)
+}
+
+func TestRecordRollbackCountCapKeepsLoopingPointOfChurningConnection(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	ls := &LedgerState{}
+	now := time.Now()
+	point := ocommon.NewPoint(7, []byte("loop"))
+
+	assert.Equal(t, 1, ls.recordRollback("churn", point, now))
+	assert.Equal(t, 2, ls.recordRollback("churn", point, now))
+	for i := range 4 * maxRollbackCounts {
+		ls.recordRollback(
+			"churn",
+			ocommon.NewPoint(
+				uint64(100+i),
+				[]byte{byte(i), byte(i >> 8)},
+			),
+			now.Add(time.Duration(i+1)*time.Millisecond),
+		)
+	}
+	assert.LessOrEqual(t, len(ls.rollbackCounts), maxRollbackCounts)
+	assert.Equal(
+		t,
+		2,
+		ls.recordRollback(
+			"churn",
+			point,
+			now.Add(time.Duration(4*maxRollbackCounts+1)*time.Millisecond),
+		),
+		"distinct points must not reset a looping point's count",
+	)
+}
+
+func TestRecordRollbackCountCapBoundsRepeatedPoints(t *testing.T) {
+	t.Parallel()
+
+	ls := &LedgerState{}
+	now := time.Now()
+	for i := range 2 * maxRollbackCounts {
+		point := ocommon.NewPoint(
+			uint64(i),
+			[]byte{byte(i), byte(i >> 8)},
+		)
+		at := now.Add(time.Duration(i) * time.Millisecond)
+		ls.recordRollback("conn", point, at)
+		ls.recordRollback("conn", point, at)
+	}
+	assert.LessOrEqual(t, len(ls.rollbackCounts), maxRollbackCounts)
 }
 
 func TestRecordRollbackCountsRepeatAfterHistoryEviction(t *testing.T) {

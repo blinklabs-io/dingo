@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/dingo/internal/safedecode"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -187,7 +188,7 @@ func TestStoreLeiosEndorserBlockDecodeFailureReleasesAnnouncementLock(
 	}()
 	select {
 	case <-locked:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testutil.AsyncWait):
 		t.Fatal("leiosAnnouncementsMu still held after a failed manifest decode")
 	}
 

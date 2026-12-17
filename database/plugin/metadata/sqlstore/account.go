@@ -1977,21 +1977,18 @@ func (s *Store) AddAccountRewardsByCredential(
 			}
 			// One collector spans every chunk, so the per-pool and per-DRep
 			// differences are written once per call, not once per chunk.
-			return s.withDRepPowerBatch(
-				ctx,
-				db,
-				func(ctx context.Context) error {
-					for start := 0; start < len(credits); start += batchSize {
-						end := min(start+batchSize, len(credits))
-						if err := s.addAccountRewardCreditBatch(
-							ctx, db, credits[start:end], txn,
-						); err != nil {
-							return err
-						}
+			reads := s.takeFoldReads(txn)
+			return s.withDRepPowerBatch(ctx, db, func(ctx context.Context) error {
+				for start := 0; start < len(credits); start += batchSize {
+					end := min(start+batchSize, len(credits))
+					if err := s.addAccountRewardCreditBatch(
+						ctx, db, credits[start:end], txn, reads,
+					); err != nil {
+						return err
 					}
-					return nil
-				},
-			)
+				}
+				return nil
+			})
 		},
 	)
 }
@@ -2004,8 +2001,9 @@ func (s *Store) addAccountRewardCreditBatch(
 	db queryer,
 	credits []models.AccountRewardCredit,
 	txn types.Txn,
+	reads *foldReads,
 ) error {
-	return s.applyAccountRewardCreditBatch(ctx, db, credits, txn)
+	return s.applyAccountRewardCreditBatch(ctx, db, credits, txn, reads)
 }
 
 func (s *Store) applyAccountRewardCreditBatch(
@@ -2013,6 +2011,7 @@ func (s *Store) applyAccountRewardCreditBatch(
 	db queryer,
 	credits []models.AccountRewardCredit,
 	txn types.Txn,
+	reads *foldReads,
 ) error {
 	type pendingCredit struct {
 		key    rewardCreditJournalKey
@@ -2104,88 +2103,31 @@ func (s *Store) applyAccountRewardCreditBatch(
 		return nil
 	}
 
-	type accountRow struct {
-		id        int64
-		reward    uint64
-		pool      []byte
-		addedSlot sql.NullInt64
-		drep      drepPowerKey
-		counts    bool
-		exp       int64
-	}
-	accounts := make(map[string]accountRow, len(order))
-	keysByTag := make(map[uint8][]any)
+	refs := make([]models.StakeCredentialRef, 0, len(order))
 	for _, mapKey := range order {
-		ref := byAccount[mapKey].ref
-		keysByTag[ref.Tag] = append(keysByTag[ref.Tag], ref.Key)
+		refs = append(refs, byAccount[mapKey].ref)
 	}
-	for tag, keys := range keysByTag {
-		accountRows, err := db.QueryContext(ctx, s.dialect.Rebind(`
-SELECT id, staking_key, reward, pool, added_slot, drep, drep_type, expiration_epoch
-FROM account
-WHERE credential_tag = ? AND active = TRUE
-  AND staking_key IN (`+bindPlaceholders(len(keys))+`)`),
-			append([]any{tag}, keys...)...,
-		)
-		if err != nil {
-			return fmt.Errorf("look up credited accounts: %w", err)
-		}
-		for accountRows.Next() {
-			var id int64
-			var key []byte
-			var reward sql.NullString
-			var pool []byte
-			var addedSlot sql.NullInt64
-			var drep []byte
-			var drepType sql.NullInt64
-			var expiration sql.NullInt64
-			if err := accountRows.Scan(
-				&id, &key, &reward, &pool, &addedSlot, &drep, &drepType,
-				&expiration,
-			); err != nil {
-				_ = accountRows.Close()
-				return fmt.Errorf("scan credited account: %w", err)
-			}
-			current, err := parseNullUint64("account reward", reward)
-			if err != nil {
-				_ = accountRows.Close()
-				return err
-			}
-			mapKey := models.NewStakeCredentialRef(tag, key).MapKey()
-			row := accountRow{
-				id: id, reward: current, pool: pool, addedSlot: addedSlot,
-				exp: expirationOf(expiration),
-			}
-			row.drep, row.counts = drepPowerKeyOf(
-				sql.NullBool{
-					Bool:  true,
-					Valid: true,
-				},
-				drepType,
-				drep,
-				expiration,
-			)
-			accounts[mapKey] = row
-		}
-		if err := accountRows.Err(); err != nil {
-			_ = accountRows.Close()
-			return fmt.Errorf("iterate credited accounts: %w", err)
-		}
-		if err := accountRows.Close(); err != nil {
-			return err
-		}
+	accounts, err := s.creditedAccounts(ctx, db, refs, reads)
+	if err != nil {
+		return err
 	}
+	balances := make(map[string]uint64, len(order))
 	for _, mapKey := range order {
 		entry := byAccount[mapKey]
 		account, ok := accounts[mapKey]
 		if !ok {
 			return models.ErrAccountNotFound
 		}
-		if account.reward > ^uint64(0)-entry.amount {
+		current, err := parseNullUint64("account reward", account.reward)
+		if err != nil {
+			return err
+		}
+		if current > ^uint64(0)-entry.amount {
 			return fmt.Errorf(
 				"account reward overflow for stake key %x", entry.ref.Key,
 			)
 		}
+		balances[mapKey] = current
 	}
 
 	if !returning {
@@ -2204,7 +2146,7 @@ WHERE credential_tag = ? AND active = TRUE
 		updates = append(updates, rewardCreditAccountUpdate{
 			ref:       entry.ref,
 			id:        account.id,
-			reward:    account.reward + entry.amount,
+			reward:    balances[mapKey] + entry.amount,
 			slot:      entry.slot,
 			pool:      account.pool,
 			addedSlot: account.addedSlot,
@@ -2214,7 +2156,94 @@ WHERE credential_tag = ? AND active = TRUE
 			exp:       account.exp,
 		})
 	}
-	return s.applyRewardCreditUpdates(ctx, db, txn, updates)
+	return s.applyRewardCreditUpdates(ctx, db, txn, updates, reads)
+}
+
+// creditedAccountSelect starts the query of the account rows a reward credit
+// reads; the caller appends the WHERE condition.
+const creditedAccountSelect = `
+SELECT id, staking_key, reward, pool, added_slot, drep, drep_type, expiration_epoch
+FROM account
+WHERE `
+
+// scanCreditedAccounts passes visit each row of rows, a result of
+// creditedAccountSelect for credentials of tag, with the credential's MapKey,
+// and closes rows.
+func scanCreditedAccounts(
+	rows *sql.Rows,
+	tag uint8,
+	visit func(key string, account creditedAccount),
+) error {
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			id         int64
+			key, pool  []byte
+			reward     sql.NullString
+			addedSlot  sql.NullInt64
+			drep       []byte
+			drepType   sql.NullInt64
+			expiration sql.NullInt64
+		)
+		if err := rows.Scan(
+			&id, &key, &reward, &pool, &addedSlot, &drep, &drepType,
+			&expiration,
+		); err != nil {
+			return fmt.Errorf("scan credited account: %w", err)
+		}
+		account := creditedAccount{
+			id: id, reward: reward, pool: pool, addedSlot: addedSlot,
+			exp: expirationOf(expiration),
+		}
+		account.drep, account.counts = drepPowerKeyOf(
+			sql.NullBool{Bool: true, Valid: true}, drepType, drep, expiration,
+		)
+		visit(models.NewStakeCredentialRef(tag, key).MapKey(), account)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate credited accounts: %w", err)
+	}
+	return rows.Close()
+}
+
+// creditedAccounts returns the active accounts of refs by MapKey, reading the
+// ones reads does not hold in one query per tag. A credential with no active
+// account has no entry.
+func (s *Store) creditedAccounts(
+	ctx context.Context,
+	db queryer,
+	refs []models.StakeCredentialRef,
+	reads *foldReads,
+) (map[string]creditedAccount, error) {
+	accounts := make(map[string]creditedAccount, len(refs))
+	keysByTag := make(map[uint8][]any)
+	for _, ref := range refs {
+		if held, read := reads.takeAccount(ref.MapKey()); read {
+			if held != nil {
+				accounts[ref.MapKey()] = *held
+			}
+			continue
+		}
+		keysByTag[ref.Tag] = append(keysByTag[ref.Tag], ref.Key)
+	}
+	for tag, keys := range keysByTag {
+		accountRows, err := db.QueryContext(ctx, s.dialect.Rebind(
+			creditedAccountSelect+`credential_tag = ? AND active = TRUE
+  AND staking_key IN (`+bindPlaceholders(len(keys))+`)`),
+			append([]any{tag}, keys...)...,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("look up credited accounts: %w", err)
+		}
+		if err := scanCreditedAccounts(accountRows, tag, func(
+			key string, account creditedAccount,
+		) {
+			accounts[key] = account
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return accounts, nil
 }
 
 // journalRewardCredits writes the replay journal in the account transaction.

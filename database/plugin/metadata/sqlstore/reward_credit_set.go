@@ -53,6 +53,7 @@ func (s *Store) applyRewardCreditUpdates(
 	db queryer,
 	txn types.Txn,
 	updates []rewardCreditAccountUpdate,
+	reads *foldReads,
 ) error {
 	if len(updates) == 0 {
 		return nil
@@ -86,7 +87,7 @@ func (s *Store) applyRewardCreditUpdates(
 		if err := s.updateAccountRewards(ctx, db, updates); err != nil {
 			return err
 		}
-		return s.refreshRewardLiveStakeAfterCredits(ctx, db, txn, updates)
+		return s.refreshRewardLiveStakeAfterCredits(ctx, db, txn, updates, reads)
 	})
 }
 
@@ -126,8 +127,9 @@ func (s *Store) refreshRewardLiveStakeAfterCredits(
 	db queryer,
 	txn types.Txn,
 	updates []rewardCreditAccountUpdate,
+	reads *foldReads,
 ) error {
-	priors, err := s.priorLiveStakes(ctx, db, updates)
+	priors, err := s.priorLiveStakes(ctx, db, updates, reads)
 	if err != nil {
 		return err
 	}
@@ -213,19 +215,34 @@ func (s *Store) refreshRewardLiveStakeAfterCredits(
 }
 
 // priorLiveStakes reads the stored reward_live_stake rows of the updated
-// credentials, keyed as models.StakeCredentialRef.MapKey.
+// credentials, keyed as models.StakeCredentialRef.MapKey. priorLiveStakes
+// does not query a credential whose row reads holds, and gives it an entry
+// only if the claim found a row. A credential with no entry is then taken by
+// the caller's per-credential path, which reads the row itself.
 func (s *Store) priorLiveStakes(
 	ctx context.Context,
 	db queryer,
 	updates []rewardCreditAccountUpdate,
+	reads *foldReads,
 ) (map[string]liveStakePrior, error) {
 	keysByTag := make(map[uint8][]any)
-	for _, u := range updates {
-		if len(u.ref.Key) > 0 {
-			keysByTag[u.ref.Tag] = append(keysByTag[u.ref.Tag], u.ref.Key)
-		}
-	}
 	priors := make(map[string]liveStakePrior, len(updates))
+	for _, u := range updates {
+		if len(u.ref.Key) == 0 {
+			continue
+		}
+		if held, read := reads.takePrior(u.ref.MapKey()); read {
+			if held == nil {
+				continue
+			}
+			if held.err != nil {
+				return nil, held.err
+			}
+			priors[u.ref.MapKey()] = held.prior
+			continue
+		}
+		keysByTag[u.ref.Tag] = append(keysByTag[u.ref.Tag], u.ref.Key)
+	}
 	step := max(1, s.dialect.ParameterLimit()-1)
 	for tag, keys := range keysByTag {
 		for start := 0; start < len(keys); start += step {
@@ -301,8 +318,7 @@ func (s *Store) scanPriorLiveStakes(
 	priors map[string]liveStakePrior,
 ) error {
 	rows, err := db.QueryContext(ctx, s.dialect.Rebind(`
-SELECT staking_key, utxo_stake, pool_key_hash, calculation_version,
-       registered, reward_stake
+SELECT `+priorLiveStakeColumns+`
 FROM reward_live_stake
 WHERE credential_tag = ? AND staking_key IN (`+
 		bindPlaceholders(len(keys))+`)`),
@@ -312,42 +328,16 @@ WHERE credential_tag = ? AND staking_key IN (`+
 		return fmt.Errorf("read reward live stake rows: %w", err)
 	}
 	defer rows.Close()
-	for rows.Next() {
-		var key, pool []byte
-		var raw, reward sql.NullString
-		var version sql.NullInt64
-		var registered sql.NullBool
-		if err := rows.Scan(&key, &raw, &pool, &version, &registered, &reward); err != nil {
-			return fmt.Errorf("scan reward live stake row: %w", err)
+	var parseErr error
+	if err := scanPriorLiveStakeRows(rows, func(
+		ref models.StakeCredentialRef, prior liveStakePrior, _ []byte, err error,
+	) {
+		if err != nil && parseErr == nil {
+			parseErr = err
 		}
-		prior := liveStakePrior{
-			exists: true,
-			pool:   pool,
-			current: version.Valid &&
-				version.Int64 == int64(models.RewardStakeCalculationVersion),
-		}
-		var storedReward uint64
-		if reward.Valid && reward.String != "" {
-			storedReward, err = parseUint64(
-				"reward live stake reward", reward.String,
-			)
-			if err != nil {
-				return err
-			}
-		}
-		if raw.Valid && raw.String != "" {
-			prior.utxo, err = parseUint64(
-				"reward live stake UTxO total", raw.String,
-			)
-			if err != nil {
-				return err
-			}
-			prior.hasTotal = true
-		}
-		prior.share = newLiveStakeShare(
-			registered.Bool, pool, prior.utxo, storedReward,
-		)
-		priors[models.NewStakeCredentialRef(tag, key).MapKey()] = prior
+		priors[ref.MapKey()] = prior
+	}); err != nil {
+		return err
 	}
-	return rows.Err()
+	return parseErr
 }

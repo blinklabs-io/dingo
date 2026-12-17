@@ -102,11 +102,19 @@ type MidnightDatabase interface {
 	GetEpoch(ctx context.Context, epochId uint64) (*models.Epoch, error)
 	GetEpochBySlot(ctx context.Context, slot uint64) (*models.Epoch, error)
 	BlockByHash(ctx context.Context, hash []byte) (models.Block, error)
+	// RetainedBlockByHash is BlockByHash for callers that read only the
+	// slot, hash, and number: a block whose body history expiry removed is
+	// returned from its retained metadata with an empty Cbor.
+	RetainedBlockByHash(ctx context.Context, hash []byte) (models.Block, error)
 	// BlockByNumber returns the block at the given 0-based consensus block
 	// number, translating to the blob store's internal 1-based index.
 	BlockByNumber(ctx context.Context, number uint64) (models.Block, error)
 	BlocksRecent(ctx context.Context, count int) ([]models.Block, error)
 	BlockBeforeSlot(ctx context.Context, slot uint64) (models.Block, error)
+	// IsCanonicalBlock reports whether the block with the given hash is the
+	// primary-chain block at its own index. A block a rollback replaced or
+	// deleted is not canonical.
+	IsCanonicalBlock(ctx context.Context, hash []byte) (bool, error)
 }
 
 // Config holds the configuration for the Midnight gRPC server.
@@ -118,13 +126,20 @@ type Config struct {
 	// unimplemented. Any metadata.MetadataStore implementation satisfies
 	// this narrower interface structurally.
 	Metadata eventStore
-	// BlockNumberByHash resolves a Cardano block hash to its block number.
-	// It receives the RPC's context and must stop when it is done, so a
-	// canceled or timed-out request stops promptly.
+	// BlockNumberByHash resolves a Cardano block hash to its block number,
+	// reporting found=false for a block that is not canonical, such as one
+	// a rollback replaced. It receives the RPC's context and must stop when
+	// it is done, so a canceled or timed-out request stops promptly.
+	// GetUtxoEvents calls it after releasing its read transaction, so it may
+	// read the same metadata store.
 	// It backs GetUtxoEvents' end_block_hash boundary so that boundary is
 	// honored even when the target block has no Midnight events of its
-	// own (found=false for an unknown hash, not an error). Nil causes
-	// GetUtxoEvents to fail requests that set end_block_hash.
+	// own (found=false for an unknown hash, not an error), and rejects a
+	// start_position whose block_hash no longer resolves to its block
+	// number. It also resolves the IndexerDB tip the event reads were taken
+	// at, and each hash a second time after that, so a request whose rows
+	// predate a replacement of the chain fails. Nil causes GetUtxoEvents to fail requests that set
+	// end_block_hash or a start_position block_hash.
 	BlockNumberByHash func(ctx context.Context, hash []byte) (blockNumber uint64, found bool, err error)
 	// Host and Port are the gRPC listen address. Defaults to 127.0.0.1:50051.
 	Host string

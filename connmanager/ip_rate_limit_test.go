@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -334,7 +335,7 @@ func TestIPRateLimitRejectsWhenSlotsPreFilled(t *testing.T) {
 	// (the rejected one first, then the allowed one).
 	require.Eventually(t, func() bool {
 		return cm.ipConnCount("10.0.0.1") == 0
-	}, 2*time.Second, 10*time.Millisecond,
+	}, testutil.AsyncWait, 10*time.Millisecond,
 		"allowed IP's slot should be released after Ouroboros failure",
 	)
 
@@ -347,7 +348,7 @@ func TestIPRateLimitRejectsWhenSlotsPreFilled(t *testing.T) {
 		cm.releaseIPSlot(ipKey)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 	err = cm.Stop(ctx)
 	require.NoError(t, err)
@@ -480,11 +481,11 @@ func TestIPRateLimitReleasedOnOuroborosSetupFailure(t *testing.T) {
 	// all slots have been released.
 	require.Eventually(t, func() bool {
 		return cm.ipConnCount("192.168.1.50") == 0
-	}, 5*time.Second, 10*time.Millisecond,
+	}, testutil.AsyncWait, 10*time.Millisecond,
 		"all slots should be released after Ouroboros failures",
 	)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 	err = cm.Stop(ctx)
 	require.NoError(t, err)

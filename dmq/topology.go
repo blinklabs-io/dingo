@@ -48,12 +48,27 @@ func (p Peer) Address() string {
 // "2001:DB8::1" and "2001:db8:0::1" name the same peer.
 func (p Peer) key() string {
 	host := strings.ToLower(strings.TrimSpace(p.Host))
-	host = strings.TrimSuffix(host, ".")
+	return hostPortKey(strings.TrimSuffix(host, "."), p.Port)
+}
+
+// hostPortKey writes host and port as a key that two spellings of one
+// endpoint share: an IP literal, bracketed or not, is written canonically, so
+// "::ffff:192.0.2.1" and "192.0.2.1" match. Any other host is kept as given.
+func hostPortKey(host string, port uint) string {
 	literal := strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
 	if addr, err := netip.ParseAddr(literal); err == nil {
-		host = addr.Unmap().String()
+		return addrPortKey(addr, port)
 	}
-	return net.JoinHostPort(host, strconv.FormatUint(uint64(p.Port), 10))
+	return net.JoinHostPort(host, strconv.FormatUint(uint64(port), 10))
+}
+
+// addrPortKey is hostPortKey for a parsed address. An IPv4-mapped IPv6
+// address is written as IPv4; a zone is kept, since it names a different link.
+func addrPortKey(addr netip.Addr, port uint) string {
+	return net.JoinHostPort(
+		addr.Unmap().String(),
+		strconv.FormatUint(uint64(port), 10),
+	)
 }
 
 // RootGroup is a set of peers that share valency and advertising settings.

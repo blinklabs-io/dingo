@@ -174,6 +174,11 @@
       # provider: "builtin"
       # config:
         # port: 3000
+        # Largest accepted request body in bytes (transaction submission and
+        # evaluation); larger bodies get 413. The default, 134217728 (128 MiB),
+        # is more than twice the largest legitimate evaluation request. 0 is
+        # unlimited.
+        # maxRequestBodyBytes: 134217728
         # Per-provider override of the shared api.tls default below
         # (uncomment to use). Any field left unset here inherits the
         # corresponding api.tls field; mode: disabled explicitly keeps this
@@ -186,14 +191,28 @@
       # provider: "builtin"
       # config:
         # port: 1442
+        # Largest accepted request body in bytes (pattern changes); larger
+        # bodies are refused. The default is 4194304 (4 MiB), about 29000
+        # patterns. 0 is unlimited.
+        # maxRequestBodyBytes: 4194304
     # mesh:
       # provider: "builtin"
       # config:
         # port: 8080
+        # Largest accepted request body in bytes. The default, 16777216
+        # (16 MiB), is far above the largest legitimate construction request.
+        # 0 is unlimited. Transaction submission is also refused, before the
+        # transaction is decoded, once its body is too large to hold a
+        # transaction within the current maxTxSize.
+        # maxRequestBodyBytes: 16777216
     # utxorpc:
       # provider: "builtin"
       # config:
         # port: 9090
+        # Largest accepted request message in bytes, compressed and
+        # decompressed; larger messages get ResourceExhausted. The default,
+        # 8388608 (8 MiB), holds about 190000 ReadUtxos keys. 0 is unlimited.
+        # maxRequestBody: 8388608
         # Persist a datum-only IndexerDB profile for ReadData. In core mode,
         # false keeps datum reads on the live UTxO set and opens no profile
         # database; API mode reads the full IndexerDB either way.
@@ -212,6 +231,19 @@
       # provider: "builtin"
       # config:
         # port: 0
+        # Largest accepted request in bytes, an HTTP body (413) or a
+        # WebSocket message (connection closed). The default, 33554432
+        # (32 MiB), is more than twice the largest legitimate evaluation
+        # request. 0 is unlimited.
+        # maxRequestBytes: 33554432
+        # Requests one WebSocket connection may queue for one mini-protocol
+        # while its worker is busy, by count and by total bytes. A connection
+        # over either bound is closed (status 1008). A request that finds
+        # none waiting is always queued, so one request larger than
+        # maxQueuedBytes is bounded only by maxRequestBytes. 0, the default,
+        # is unlimited.
+        # maxQueuedRequests: 0
+        # maxQueuedBytes: 0
 
 # Shared optional TLS default for every selected plugins.api.* provider
 # (Blockfrost, Kupo, Mesh, UTxO RPC, MCP, Ogmios). Each field resolves independently:
@@ -520,6 +552,13 @@
 # CLI: --bark-archive-caller-lookups-per-second
 # barkArchiveCallerLookupsPerSecond: 0
 
+# Largest Bark request message in bytes, compressed and decompressed; a larger
+# message is refused with RESOURCE_EXHAUSTED. The default, 16777216 (16 MiB),
+# holds an EventService PublishBatch of about 170 blocks. 0 is unlimited.
+# Can be overridden with DINGO_BARK_MAX_REQUEST_BYTES
+# CLI: --bark-max-request-bytes
+# barkMaxRequestBytes: 16777216
+
 # Explicitly enable Bark's EventService, which streams this node's internal
 # events (peer churn, chain updates and rollbacks, epoch transitions, mempool
 # and connection events) to subscribers. Disabled by default. Requires a
@@ -589,6 +628,8 @@
   # Can be overridden with DINGO_HISTORY_EXPIRY_ENABLED
   # CLI: --history-expiry-enabled
   # enabled: false
+  # Time between expiry rounds. A round expires at most 64 blocks; while a
+  # backlog remains the next round starts after 10s (or this, if shorter).
   # Can be overridden with DINGO_HISTORY_EXPIRY_FREQUENCY
   # CLI: --history-expiry-frequency
   # frequency: 1h
@@ -1111,6 +1152,31 @@
 # CLI: --ledger-utxo-checkpoint-keep
 # ledgerUtxoCheckpointKeep: 2
 
+# Badger block cache size, in bytes, of the live UTxO set's store. 0 keeps
+# Badger's default of 256 MiB (default: 0). The cache is held in memory for the
+# life of the process, so lower it on a host with little memory.
+#
+# Can be overridden with the DINGO_LEDGER_UTXO_BLOCK_CACHE_SIZE environment
+# variable
+# CLI: --ledger-utxo-block-cache-size
+# ledgerUtxoBlockCacheSize: 0
+
+# Badger memtable size, in bytes, of the live UTxO set's store. 0 keeps
+# Badger's default of 64 MiB (default: 0). Badger holds up to five memtables in
+# memory. A non-zero value below 6990507 is refused. After a shutdown that was
+# not clean, when the memtable write-ahead files hold more than half a
+# non-zero value in data, the next start replays and flushes them in a store
+# opened with the memtable at twice that data, then opens at this value; that
+# start takes longer, and each replayed file allocates an arena of about 2.6
+# times the largest file's data. Dingo sets no Go memory limit, and Go does not
+# read a container or cgroup memory limit; the GOMEMLIMIT environment variable
+# sets a soft limit on the Go runtime's memory.
+#
+# Can be overridden with the DINGO_LEDGER_UTXO_MEM_TABLE_SIZE environment
+# variable
+# CLI: --ledger-utxo-mem-table-size
+# ledgerUtxoMemTableSize: 0
+
 # Verify the witness signatures of every validated block of a block-apply
 # chunk on worker goroutines while earlier blocks of the chunk validate and
 # write (default: true). Not consensus-affecting: each result is bound to
@@ -1514,7 +1580,8 @@
   # Snapshot production and serving: 'dingo mithril snapshot create --db-dir
   # <cardano-node db>' writes a Mithril snapshot artifact to artifactStore, and
   # 'dingo mithril serve' serves those artifacts on bindAddr and server.port.
-  # All endpoints, including aggregator registration and closure, accept anonymous HTTP.
+  # All endpoints, including aggregator registration and closure, accept anonymous HTTP;
+  # closing the signer set also requires the registered stake threshold below.
   # A public origin is required by 'dingo mithril serve' and is embedded in
   # snapshot download locations. HTTP and HTTPS origins are supported.
   # server:
@@ -1567,23 +1634,24 @@
       # other key, cannot register. Required when the aggregator is enabled.
       # CLI: --mithril-aggregator-stake-distribution-file
       # stakeDistributionFile: ""
+      # Share of the stake distribution's total that registered signers must
+      # hold before the signer set can be closed, in (0, 1]; closing below it
+      # returns 409 and leaves registration open. 0 or unset means 2/3.
+      # CLI: --mithril-aggregator-close-stake-fraction
+      # Env: DINGO_MITHRIL_AGGREGATOR_CLOSE_STAKE_FRACTION
+      # closeStakeFraction: 0
 
 
 # ---
-# CIP-23 minimum pool margin / minimum variable fee (experimental, consensus-affecting)
+# Minimum pool margin (accepted for compatibility; no effect on ledger rules)
 #
-# Sets a floor on the pool margin (variable fee): a pool's effective margin in
-# the staking-reward split becomes max(pool.margin, minPoolMargin), and pool
-# registration certificates below the floor are rejected. Reward-account
-# registration and eligibility still apply: some or all of a pool allocation
-# can return to reserves when omitted by the reward prefilter, or go to treasury
-# when calculated for an account that cannot receive it. Expressed in basis
-# points (150 = 1.5%), range 0..10000. This changes the ledger reward calculation
-# and certificate validation, so it MUST only be enabled (nonzero) on a network
-# where every node also enables the same value (a devnet or custom network).
-# Enabling it off-consensus, e.g. on mainnet or the public testnets, will fork
-# this node. It takes effect only in the Dijkstra era and later. Disabled by
-# default.
+# Dijkstra reward calculation uses the minPoolMargin and minPoolCost protocol
+# parameters enacted on chain, so this setting affects neither validation nor
+# rewards. A pool registration is never rejected for a margin or cost below
+# the minimums. From protocol major version 12 the reward split uses
+# max(declared, minimum) for both; the first Dijkstra round, whose previous
+# parameters are still Conway's, applies neither. The value is still persisted
+# as a startup gate: changing it on an existing database fails startup.
 #
 # CLI: --min-pool-margin
 # Env: DINGO_MIN_POOL_MARGIN

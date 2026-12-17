@@ -344,7 +344,7 @@ func requireLeiosDrainTimeout(
 	done := make(chan error, 1)
 	go func() { done <- drain() }()
 	err := testutil.RequireReceive(
-		t, done, budget+time.Second, "drain did not finish",
+		t, done, budget+testutil.AsyncWait, "drain did not finish",
 	)
 	require.ErrorIs(t, err, ErrLeiosPersistDrainUnconfirmed)
 	require.Equal(t, budget, time.Since(start))
@@ -365,7 +365,7 @@ func TestCloseReportsUnconfirmedLeiosPersistWrite(t *testing.T) {
 			_, err := o.persistLeiosEndorserBlock(point, raw, data)
 			written <- err
 		}()
-		testutil.RequireReceive(t, entered, time.Second, "write did not start")
+		testutil.RequireReceive(t, entered, testutil.AsyncWait, "write did not start")
 
 		requireLeiosDrainTimeout(
 			t, leiosPersistShutdownDrainTimeout, o.Close,
@@ -373,7 +373,7 @@ func TestCloseReportsUnconfirmedLeiosPersistWrite(t *testing.T) {
 
 		release()
 		require.NoError(t, testutil.RequireReceive(
-			t, written, time.Second, "write did not finish",
+			t, written, testutil.AsyncWait, "write did not finish",
 		))
 		require.NoError(t, o.Close())
 		persisted, err := db.GetLeiosEBManifest(point.Hash, point.Slot)
@@ -413,7 +413,7 @@ func TestClosePreventsLeiosPersistence(t *testing.T) {
 				written <- err
 			}()
 			testutil.RequireReceive(
-				t, entered, time.Second, "write did not start",
+				t, entered, testutil.AsyncWait, "write did not start",
 			)
 
 			closeDone := make(chan error, 1)
@@ -423,10 +423,10 @@ func TestClosePreventsLeiosPersistence(t *testing.T) {
 				"Close returned while a write was in flight")
 			release()
 			require.NoError(t, testutil.RequireReceive(
-				t, closeDone, time.Second, "Close did not finish",
+				t, closeDone, testutil.AsyncWait, "Close did not finish",
 			))
 			require.NoError(t, testutil.RequireReceive(
-				t, written, time.Second, "write did not finish",
+				t, written, testutil.AsyncWait, "write did not finish",
 			))
 			got, err := db.GetLeiosEBManifest(point.Hash, point.Slot)
 			require.NoError(t, err)
@@ -499,7 +499,7 @@ func TestLeiosPersistPauseWaitsForInFlightWrite(t *testing.T) {
 			_, err := o.persistLeiosEndorserBlock(point, raw, data)
 			written <- err
 		}()
-		testutil.RequireReceive(t, entered, time.Second, "write did not start")
+		testutil.RequireReceive(t, entered, testutil.AsyncWait, "write did not start")
 
 		paused := make(chan error, 1)
 		go func() { paused <- o.PauseLeiosPersistWriterForLiveLifecycleOp() }()
@@ -507,10 +507,10 @@ func TestLeiosPersistPauseWaitsForInFlightWrite(t *testing.T) {
 		require.Empty(t, paused, "pause returned while a write was in flight")
 		release()
 		require.NoError(t, testutil.RequireReceive(
-			t, written, time.Second, "write did not finish",
+			t, written, testutil.AsyncWait, "write did not finish",
 		))
 		require.NoError(t, testutil.RequireReceive(
-			t, paused, time.Second, "pause did not finish",
+			t, paused, testutil.AsyncWait, "pause did not finish",
 		))
 		manifest, err := db.GetLeiosEBManifest(point.Hash, point.Slot)
 		require.NoError(t, err)
@@ -578,7 +578,7 @@ func TestLeiosPersistPauseForLiveLifecycleOpFailsClosedOnUnconfirmedDrain(
 			_, err := o.persistLeiosEndorserBlock(point, raw, data)
 			written <- err
 		}()
-		testutil.RequireReceive(t, entered, time.Second, "write did not start")
+		testutil.RequireReceive(t, entered, testutil.AsyncWait, "write did not start")
 
 		requireLeiosDrainTimeout(
 			t, leiosPersistShutdownDrainTimeout, o.PauseLeiosPersistWriterForLiveLifecycleOp,
@@ -590,7 +590,7 @@ func TestLeiosPersistPauseForLiveLifecycleOpFailsClosedOnUnconfirmedDrain(
 
 		release()
 		require.NoError(t, testutil.RequireReceive(
-			t, written, time.Second, "write did not finish",
+			t, written, testutil.AsyncWait, "write did not finish",
 		))
 		require.NoError(t, o.PauseLeiosPersistWriterForLiveLifecycleOp())
 		_, err = o.persistLeiosEndorserBlock(next, nextRaw, nextData)
@@ -679,7 +679,7 @@ func TestLeiosPersistenceWriterRunsDuringSlowGCScan(t *testing.T) {
 
 	o.startLeiosPersistenceGC(0, false)
 	testutil.RequireReceive(
-		t, started, time.Second, "GC did not begin its max-slot scan",
+		t, started, testutil.AsyncWait, "GC did not begin its max-slot scan",
 	)
 
 	point, blockRaw, data := leiosPersistTestEntry(t, 40, 1, 4)
@@ -689,7 +689,7 @@ func TestLeiosPersistenceWriterRunsDuringSlowGCScan(t *testing.T) {
 		written <- err
 	}()
 	require.NoError(t, testutil.RequireReceive(
-		t, written, time.Second,
+		t, written, testutil.AsyncWait,
 		"persistence write stalled behind the GC's slow scan",
 	))
 	_, err := db.GetLeiosEBManifest(point.Hash, point.Slot)
@@ -734,7 +734,7 @@ func TestLeiosPersistSignalsCollectionAfterPersist(t *testing.T) {
 	require.NoError(t, err)
 
 	testutil.RequireReceive(
-		t, o.leiosGCSignal, 2*time.Second,
+		t, o.leiosGCSignal, testutil.AsyncWait,
 		"collection must be signalled after an endorser block persists",
 	)
 }
@@ -980,7 +980,7 @@ func TestCloseReportsUnconfirmedLeiosPersistenceGCDrain(t *testing.T) {
 			},
 		})
 		o.startLeiosPersistenceGC(0, false)
-		testutil.RequireReceive(t, entered, time.Second, "GC did not start")
+		testutil.RequireReceive(t, entered, testutil.AsyncWait, "GC did not start")
 
 		requireLeiosDrainTimeout(
 			t, leiosPersistShutdownDrainTimeout, o.Close,
@@ -1110,7 +1110,7 @@ func TestLeiosPersistenceConstructorStartsGC(t *testing.T) {
 	require.Eventually(t, func() bool {
 		_, err := db.GetLeiosEBManifest(old.Hash, old.Slot)
 		return errors.Is(err, databaseTypes.ErrBlobKeyNotFound)
-	}, time.Second, time.Millisecond)
+	}, testutil.AsyncWait, time.Millisecond)
 	_, err := db.GetLeiosEBManifest(latest.Hash, latest.Slot)
 	require.NoError(t, err)
 }
@@ -1142,7 +1142,7 @@ func TestCloseDoesNotDeadlockOnHandlerRegisteringWrite(t *testing.T) {
 		leiosPersistTestEventType,
 		event.NewEvent(leiosPersistTestEventType, nil),
 	)
-	testutil.RequireReceive(t, entered, 5*time.Second, "handler did not start")
+	testutil.RequireReceive(t, entered, testutil.AsyncWait, "handler did not start")
 
 	closeDone := make(chan error, 1)
 	go func() { closeDone <- o.Close() }()
@@ -1152,14 +1152,14 @@ func TestCloseDoesNotDeadlockOnHandlerRegisteringWrite(t *testing.T) {
 		o.leiosPersistMu.Lock()
 		defer o.leiosPersistMu.Unlock()
 		return o.leiosPersistClosed
-	}, 5*time.Second, "Close did not start")
+	}, testutil.AsyncWait, "Close did not start")
 	release()
 
 	require.NoError(t, testutil.RequireReceive(
-		t, closeDone, 5*time.Second, "Close deadlocked on an in-flight handler",
+		t, closeDone, testutil.AsyncWait, "Close deadlocked on an in-flight handler",
 	))
 	require.ErrorIs(t, testutil.RequireReceive(
-		t, writeErr, 5*time.Second, "handler did not finish",
+		t, writeErr, testutil.AsyncWait, "handler did not finish",
 	), errLeiosPersistStopped)
 }
 
@@ -1184,7 +1184,7 @@ func TestCloseBoundsHandlerStuckInPersistWrite(t *testing.T) {
 			leiosPersistTestEventType,
 			event.NewEvent(leiosPersistTestEventType, nil),
 		)
-		testutil.RequireReceive(t, entered, time.Second, "write did not start")
+		testutil.RequireReceive(t, entered, testutil.AsyncWait, "write did not start")
 
 		requireLeiosDrainTimeout(
 			t, 2*leiosPersistShutdownDrainTimeout, o.Close,
@@ -1192,7 +1192,7 @@ func TestCloseBoundsHandlerStuckInPersistWrite(t *testing.T) {
 
 		release()
 		testutil.RequireReceive(
-			t, handlerDone, time.Second, "handler did not finish",
+			t, handlerDone, testutil.AsyncWait, "handler did not finish",
 		)
 		require.NoError(t, writeErr)
 		require.NoError(t, o.Close())

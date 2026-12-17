@@ -383,6 +383,11 @@ func (s *submitServiceServer) EvalTx(
 	resp := &submit.EvalTxResponse{}
 
 	txRawBytes := txRaw.GetRaw()
+	if err := mempool.CheckSubmittedTxSize(
+		s.utxorpc.config.Mempool, txRawBytes,
+	); err != nil {
+		return nil, fmt.Errorf("failed to evaluate tx: %w", err)
+	}
 	// Decode TX
 	txType, err := safedecode.TransactionType(txRawBytes)
 	if err != nil {

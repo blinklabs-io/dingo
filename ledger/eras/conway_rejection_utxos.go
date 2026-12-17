@@ -67,9 +67,10 @@ func noCostModelDetail(
 	err error,
 	tx lcommon.Transaction,
 	ls lcommon.LedgerState,
-	pp *conway.ConwayProtocolParameters,
+	protocolMajor uint,
+	costModels map[uint][]int64,
 ) error {
-	if ls == nil || pp == nil {
+	if ls == nil {
 		return err
 	}
 	scriptInputs, resolveErr := resolveConwayScriptInputs(tx, ls, false)
@@ -80,7 +81,7 @@ func noCostModelDetail(
 	for _, redeemer := range evaluationRedeemers(
 		tx,
 		scriptInputs.resolvedInputsMap,
-		pp.ProtocolVersion.Major,
+		protocolMajor,
 	) {
 		if redeemer.purpose == nil {
 			continue
@@ -89,7 +90,7 @@ func noCostModelDetail(
 			redeemerScript(scriptInputs.scripts, redeemer.purpose.ScriptHash()),
 		)
 		// The same test as gouroboros's UtxoValidateCostModelsPresent.
-		if !isPlutus || len(pp.CostModels[language]) > 0 {
+		if !isPlutus || len(costModels[language]) > 0 {
 			continue
 		}
 		key := lcommon.RedeemerKey{

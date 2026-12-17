@@ -50,7 +50,7 @@ import (
 const committeeCoalesceWindow = 500 * time.Millisecond
 
 // gatedParamsProvider holds committee computation open inside
-// LeiosCommitteeParameters, the first provider call
+// LeiosCommitteeSize, the first provider call
 // committeeAndParamsForEpoch makes, so a test can park additional callers
 // behind an in-flight computation deterministically instead of racing them.
 //
@@ -77,11 +77,7 @@ func newGatedParamsProvider() *gatedParamsProvider {
 	}
 }
 
-func (p *gatedParamsProvider) LeiosCommitteeParameters(uint64) (
-	uint16,
-	*big.Rat,
-	error,
-) {
+func (p *gatedParamsProvider) LeiosCommitteeSize(uint64) (uint16, error) {
 	p.mu.Lock()
 	p.calls++
 	n := p.calls
@@ -98,7 +94,13 @@ func (p *gatedParamsProvider) LeiosCommitteeParameters(uint64) (
 	if n == 1 || blockAll {
 		<-p.release
 	}
-	return 10, big.NewRat(7, 10), nil
+	return 10, nil
+}
+
+func (p *gatedParamsProvider) LeiosQuorumThreshold(
+	uint64,
+) (*big.Rat, error) {
+	return big.NewRat(7, 10), nil
 }
 
 func (p *gatedParamsProvider) callCount() int {
@@ -2503,6 +2505,10 @@ type fakeParamsProvider struct {
 	mu            sync.Mutex
 	committeeSize uint16
 	tau           *big.Rat
+	tauByEpoch    map[uint64]*big.Rat
+	tauErr        error
+	sizeEpochs    []uint64
+	tauEpochs     []uint64
 	err           error
 	headerPeriod  time.Duration
 	votePeriod    time.Duration
@@ -2542,27 +2548,49 @@ func newBlockingParamsProvider() *blockingParamsProvider {
 	}
 }
 
-func (f *blockingParamsProvider) LeiosCommitteeParameters(uint64) (
-	uint16,
-	*big.Rat,
-	error,
-) {
+func (f *blockingParamsProvider) LeiosCommitteeSize(uint64) (uint16, error) {
 	f.once.Do(func() { close(f.entered) })
 	<-f.release
-	return 10, big.NewRat(7, 10), nil
+	return 10, nil
 }
 
-func (f *fakeParamsProvider) LeiosCommitteeParameters(uint64) (
-	uint16,
-	*big.Rat,
-	error,
-) {
+func (f *blockingParamsProvider) LeiosQuorumThreshold(
+	uint64,
+) (*big.Rat, error) {
+	return big.NewRat(7, 10), nil
+}
+
+func (f *fakeParamsProvider) LeiosCommitteeSize(
+	snapshotEpoch uint64,
+) (uint16, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.sizeEpochs = append(f.sizeEpochs, snapshotEpoch)
 	if f.err != nil {
-		return 0, nil, f.err
+		return 0, f.err
 	}
-	return f.committeeSize, f.tau, nil
+	return f.committeeSize, nil
+}
+
+// LeiosQuorumThreshold answers tauByEpoch for an epoch it names and tau
+// otherwise, and fails with tauErr when set, so a test can give the quorum
+// epoch a threshold different from the snapshot epoch's.
+func (f *fakeParamsProvider) LeiosQuorumThreshold(
+	epoch uint64,
+) (*big.Rat, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.tauEpochs = append(f.tauEpochs, epoch)
+	if f.err != nil {
+		return nil, f.err
+	}
+	if f.tauErr != nil {
+		return nil, f.tauErr
+	}
+	if tau, ok := f.tauByEpoch[epoch]; ok {
+		return tau, nil
+	}
+	return f.tau, nil
 }
 
 // managerFixture wires a VoteManager against fake providers. The default
@@ -4162,6 +4190,68 @@ func TestVoteManagerPendingPrototypeVotesFairAtCapacity(t *testing.T) {
 	assert.Contains(t, fixture.mgr.pendingVotes, legitimateRb)
 	assert.NotContains(t, fixture.mgr.pendingVotes[oldRb], uint64(0),
 		"the new peer displaces the oldest vote from the busiest peer")
+}
+
+func TestVoteManagerDuplicatePendingPrototypeVoteSkipsPrune(t *testing.T) {
+	t.Parallel()
+
+	fixture := newManagerFixture(t)
+	rbHash := lcommon.NewBlake2b256([]byte("unknown-rb"))
+	vote := fixture.makePrototypeVote(t, 2, rbHash)
+	require.NoError(t, fixture.mgr.HandlePrototypeVote("peer", vote))
+
+	// An expired entry that any prune pass removes, so its survival shows
+	// whether the resubmission paid for a scan of retained state.
+	staleRb := lcommon.NewBlake2b256([]byte("stale-rb"))
+	fixture.mgr.mu.Lock()
+	expired := time.Now().Add(-2 * voteStoreTTL)
+	fixture.mgr.announcementArrivals[staleRb] = announcementArrivalRecord{
+		arrivedAt: expired,
+		seenAt:    expired,
+	}
+	fixture.mgr.mu.Unlock()
+
+	for range 3 {
+		require.NoError(t, fixture.mgr.HandlePrototypeVote("peer", vote))
+	}
+	fixture.mgr.mu.Lock()
+	assert.Contains(t, fixture.mgr.announcementArrivals, staleRb,
+		"a duplicate of a queued vote must not trigger pruning")
+	assert.Equal(t, 1, fixture.mgr.pendingVoteCount)
+	assert.Len(t, fixture.mgr.pendingVotes[rbHash][vote.VoterId], 1)
+	fixture.mgr.mu.Unlock()
+
+	require.NoError(t, fixture.mgr.HandlePrototypeVote(
+		"peer", fixture.makePrototypeVote(t, 3, rbHash),
+	))
+	fixture.mgr.mu.Lock()
+	defer fixture.mgr.mu.Unlock()
+	assert.NotContains(t, fixture.mgr.announcementArrivals, staleRb,
+		"a newly queued vote still prunes expired state")
+	assert.Equal(t, 2, fixture.mgr.pendingVoteCount)
+}
+
+func TestVoteManagerExpiredPendingPrototypeVoteRequeues(t *testing.T) {
+	t.Parallel()
+
+	fixture := newManagerFixture(t)
+	rbHash := lcommon.NewBlake2b256([]byte("unknown-rb"))
+	vote := fixture.makePrototypeVote(t, 2, rbHash)
+	require.NoError(t, fixture.mgr.HandlePrototypeVote("peer", vote))
+	expired := time.Now().Add(-2 * voteStoreTTL)
+	fixture.mgr.mu.Lock()
+	fixture.mgr.pendingVotes[rbHash][vote.VoterId][0].seenAt = expired
+	fixture.mgr.mu.Unlock()
+
+	require.NoError(t, fixture.mgr.HandlePrototypeVote("peer", vote))
+	fixture.mgr.mu.Lock()
+	defer fixture.mgr.mu.Unlock()
+	candidates := fixture.mgr.pendingVotes[rbHash][vote.VoterId]
+	require.Len(t, candidates, 1)
+	assert.True(t, candidates[0].seenAt.After(expired),
+		"a copy of an expired pending vote is queued afresh")
+	assert.Equal(t, 1, fixture.mgr.pendingVoteCount)
+	assert.Equal(t, 1, fixture.mgr.pendingVoteCountByConn["peer"])
 }
 
 func TestVoteManagerPrototypeQuorumPreservesSigningContext(t *testing.T) {

@@ -50,37 +50,6 @@ import (
 
 const txTypeAlonzo = alonzo.TxTypeAlonzo
 
-// TestCheckPoolMarginFloorErrorPoolIdIsSingleHexEncoded pins the pool id in
-// the CIP-23 margin-floor rejection to its 56-character hex form.
-//
-// lcommon.PoolKeyHash is an alias for Blake2b224, which implements fmt.Stringer
-// with a hex String method, and fmt routes the x verb through String for such
-// operands. Formatting the value itself with %x therefore hex-encoded its hex
-// string and named the pool by an id twice the correct length, matching no
-// real pool key hash.
-func TestCheckPoolMarginFloorErrorPoolIdIsSingleHexEncoded(t *testing.T) {
-	operatorHex := "00112233445566778899aabbccddeeff00112233445566778899aabb"
-	operatorBytes, err := hex.DecodeString(operatorHex)
-	require.NoError(t, err)
-	require.Len(t, operatorBytes, lcommon.Blake2b224Size)
-
-	cert := cip23PoolCert(1, 1000) // 0.1%, below the floor below
-	copy(cert.Operator[:], operatorBytes)
-
-	err = checkPoolMarginFloor(
-		[]lcommon.Certificate{cert},
-		big.NewRat(150, 10_000), // 1.5%
-	)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "pool "+operatorHex+" margin")
-	require.NotContains(
-		t,
-		err.Error(),
-		hex.EncodeToString([]byte(operatorHex)),
-		"pool id must not be hex-encoded twice",
-	)
-}
-
 // utxoValidationRuleName reports the runtime function name of a validation
 // rule. It exists for assertions and diagnostics only: production resolution
 // keys on the upstream rule Id, because common.ComposeUtxoValidationRules
@@ -4394,66 +4363,6 @@ func TestCalculateMinFee_OverflowSaturates(t *testing.T) {
 	assert.Equal(t, uint64(math.MaxUint64), fee,
 		"overflow should saturate at MaxUint64",
 	)
-}
-
-// --- CIP-23 pool-margin-floor certificate rule ---
-
-func cip23PoolCert(num, den int64) *lcommon.PoolRegistrationCertificate {
-	return &lcommon.PoolRegistrationCertificate{
-		Margin: lcommon.GenesisRat{Rat: big.NewRat(num, den)},
-	}
-}
-
-func TestCheckPoolMarginFloor(t *testing.T) {
-	floor := big.NewRat(150, 10_000) // 1.5%
-
-	// nil floor: no-op even for a zero-margin cert.
-	require.NoError(t, checkPoolMarginFloor(
-		[]lcommon.Certificate{cip23PoolCert(0, 1)}, nil))
-
-	// below floor: rejected.
-	require.Error(t, checkPoolMarginFloor(
-		[]lcommon.Certificate{cip23PoolCert(1, 1000)}, floor)) // 0.1%
-
-	// at floor: accepted.
-	require.NoError(t, checkPoolMarginFloor(
-		[]lcommon.Certificate{cip23PoolCert(150, 10_000)}, floor))
-
-	// above floor: accepted.
-	require.NoError(t, checkPoolMarginFloor(
-		[]lcommon.Certificate{cip23PoolCert(5, 100)}, floor)) // 5%
-
-	// nil cert margin treated as 0: rejected under a nonzero floor.
-	require.Error(t, checkPoolMarginFloor(
-		[]lcommon.Certificate{&lcommon.PoolRegistrationCertificate{}}, floor))
-
-	// non-pool-registration cert ignored.
-	require.NoError(t, checkPoolMarginFloor(
-		[]lcommon.Certificate{&lcommon.StakeRegistrationCertificate{}}, floor))
-
-	// multiple certs: one below floor rejects the whole set.
-	require.Error(t, checkPoolMarginFloor(
-		[]lcommon.Certificate{
-			cip23PoolCert(5, 100),
-			cip23PoolCert(1, 1000),
-		},
-		floor,
-	))
-
-	// empty cert set: accepted.
-	require.NoError(t, checkPoolMarginFloor(nil, floor))
-
-	// typed-nil *PoolRegistrationCertificate element: must not panic, treated
-	// as ignorable (no error) under any floor, including nil.
-	var nilReg *lcommon.PoolRegistrationCertificate
-	require.NotPanics(t, func() {
-		require.NoError(t, checkPoolMarginFloor(
-			[]lcommon.Certificate{nilReg}, floor))
-	})
-	require.NotPanics(t, func() {
-		require.NoError(t, checkPoolMarginFloor(
-			[]lcommon.Certificate{nilReg}, nil))
-	})
 }
 
 // TestConwayPlutusRejectsNilPparams covers the typed-nil pointer case: a nil

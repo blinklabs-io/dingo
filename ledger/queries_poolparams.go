@@ -34,6 +34,27 @@ import (
 // encodes a pool's registered BLS voting key in StakePoolParams.
 const blsKeyMinProtocolMajor = 12
 
+// setTagMinProtocolMajor is the protocol version from which the ledger writes
+// a set with the tag 258. Below it the ledger decodes a set as a plain array
+// and refuses the tag.
+const setTagMinProtocolMajor = 9
+
+// poolParamsEncoding derives, from the protocol parameters in force, how the
+// ledger writes StakePoolParams and StakePoolState: whether their sets (the
+// owners and the delegators) carry the set tag and whether the BLS voting key
+// is present. Parameters whose version cannot be read keep the tagged form and
+// omit the key.
+func poolParamsEncoding(
+	pparams lcommon.ProtocolParameters,
+) (tagSets bool, includeBlsKey bool) {
+	pv, err := GetProtocolVersion(pparams)
+	if err != nil {
+		return true, false
+	}
+	return pv.Major >= setTagMinProtocolMajor,
+		pv.Major >= blsKeyMinProtocolMajor
+}
+
 // stakePoolParams is the ledger's StakePoolParams record. The owners are in
 // ascending order, a tag-258 set from protocol version 9 and a plain array
 // before it; the margin is a tag-30 rational at every version, an absent
@@ -126,11 +147,13 @@ func rewardAccountAddress(
 }
 
 // stakePoolParamsFromRegistration builds the ledger's StakePoolParams from a
-// stored registration row. includeBlsKey splices in the registered BLS voting
-// key, which the ledger only encodes from protocol version 12.
+// stored registration row. tagOwners writes the owners as a tagged set.
+// includeBlsKey splices in the registered BLS voting key, which the ledger
+// only encodes from protocol version 12.
 func stakePoolParamsFromRegistration(
 	reg *models.PoolRegistration,
 	networkID uint8,
+	tagOwners bool,
 	includeBlsKey bool,
 ) (stakePoolParams, error) {
 	cert, err := poolRegistrationCertificate(&models.Pool{
@@ -164,7 +187,7 @@ func stakePoolParamsFromRegistration(
 			err,
 		)
 	}
-	return newStakePoolParams(cert, rewardAccount, true), nil
+	return newStakePoolParams(cert, rewardAccount, tagOwners), nil
 }
 
 // queryShelleyStakePoolParams answers GetStakePoolParams: the parameters in
@@ -233,10 +256,7 @@ func (ls *LedgerState) stakePoolParams(
 		return nil, err
 	}
 	networkID := uint8(ls.NewView(txn).NetworkId()) // #nosec G115 -- 0 or 1
-	includeBlsKey := false
-	if pv, err := GetProtocolVersion(pparams); err == nil {
-		includeBlsKey = pv.Major >= blsKeyMinProtocolMajor
-	}
+	tagSets, includeBlsKey := poolParamsEncoding(pparams)
 	keyHashes := make([]lcommon.PoolKeyHash, 0, len(poolIds))
 	for _, poolId := range poolIds {
 		keyHashes = append(keyHashes, lcommon.PoolKeyHash(poolId))
@@ -256,6 +276,7 @@ func (ls *LedgerState) stakePoolParams(
 		params, err := stakePoolParamsFromRegistration(
 			reg,
 			networkID,
+			tagSets,
 			includeBlsKey,
 		)
 		if err != nil {

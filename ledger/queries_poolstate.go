@@ -119,10 +119,7 @@ func (ls *LedgerState) queryShelleyPoolState(
 	if err != nil {
 		return nil, err
 	}
-	includeBlsKey := false
-	if pv, err := GetProtocolVersion(pparams); err == nil {
-		includeBlsKey = pv.Major >= blsKeyMinProtocolMajor
-	}
+	tagSets, includeBlsKey := poolParamsEncoding(pparams)
 	networkID := uint8(ls.NewView(txn).NetworkId()) // #nosec G115 -- 0 or 1
 
 	effective, err := ldb.GetPoolRegistrationsAppliedEffectiveForEpoch(
@@ -185,6 +182,7 @@ func (ls *LedgerState) queryShelleyPoolState(
 		params, err := stakePoolParamsFromRegistration(
 			reg,
 			networkID,
+			tagSets,
 			includeBlsKey,
 		)
 		if err != nil {
@@ -205,6 +203,7 @@ func (ls *LedgerState) queryShelleyPoolState(
 			future, err := stakePoolParamsFromRegistration(
 				next,
 				networkID,
+				tagSets,
 				includeBlsKey,
 			)
 			if err != nil {

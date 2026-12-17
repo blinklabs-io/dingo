@@ -636,6 +636,20 @@ func (a Adapter) GetRewardAccountOutputs(
 	return a.db.Metadata().GetRewardAccountOutputs(epoch, metaTxn(txn))
 }
 
+func (a Adapter) GetRewardAccountOutputsAfter(
+	epoch uint64,
+	after *models.RewardAccountOutput,
+	limit int,
+	txn ledgerdb.Txn,
+) ([]*models.RewardAccountOutput, error) {
+	if err := a.requireMetadata(nodesettings.FamilyRewardOutputs); err != nil {
+		return nil, err
+	}
+	return a.db.Metadata().GetRewardAccountOutputsAfter(
+		epoch, after, limit, metaTxn(txn),
+	)
+}
+
 func (a Adapter) GetRewardAccountOutputsForEligibility(
 	epochs []uint64,
 	credentialTag uint8,

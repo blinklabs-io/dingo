@@ -595,6 +595,11 @@ var flagSpecs = []flagSpec{
 		"bark-archive-caller-lookups-per-second",
 		"sustained Bark ArchiveService block lookups per second for one caller address or IPv6 /64 (0 = unlimited)",
 	),
+	intFlag(
+		"BarkMaxRequestBytes",
+		"bark-max-request-bytes",
+		"largest Bark request message in bytes, compressed and decompressed (0 = unlimited)",
+	),
 	stringSliceFlag(
 		"BarkOperatorCertificateFingerprints",
 		"bark-operator-certificate-fingerprints",
@@ -1000,6 +1005,16 @@ var flagSpecs = []flagSpec{
 		"ledger-utxo-checkpoint-keep",
 		"how many live UTxO set checkpoints to retain (default 2)",
 	),
+	int64Flag(
+		"LedgerUtxoBlockCacheSize",
+		"ledger-utxo-block-cache-size",
+		"live UTxO set Badger block cache size in bytes; 0 keeps Badger's default of 256 MiB",
+	),
+	int64Flag(
+		"LedgerUtxoMemTableSize",
+		"ledger-utxo-mem-table-size",
+		"live UTxO set Badger memtable size in bytes, at least 6990507; 0 keeps Badger's default of 64 MiB",
+	),
 	boolFlag(
 		"LedgerValidateAheadEnabled",
 		"ledger-validate-ahead-enabled",
@@ -1172,11 +1187,11 @@ var flagSpecs = []flagSpec{
 		"include the build version in forged block headers (CIP-0203)",
 	),
 
-	// CIP-23 minimum pool margin / minimum variable fee (consensus-affecting; default 0 = off)
+	// Accepted for compatibility; Dijkstra uses the enacted protocol parameters.
 	uintFlag(
 		"MinPoolMargin",
 		"min-pool-margin",
-		"CIP-23 minimum pool margin in basis points [0,10000] (150 = 1.5%); 0 disables (enable only where every node also enables it)",
+		"no effect on validation or rewards (Dijkstra uses the enacted minPoolMargin and minPoolCost protocol parameters); still a startup gate, so changing it on an existing database fails startup",
 	),
 	// CIP-0163 full-pot reward distribution (consensus-affecting; default off)
 	boolFlag(
@@ -1392,6 +1407,11 @@ var flagSpecs = []flagSpec{
 		"mithril-aggregator-stake-distribution-file",
 		"",
 		"JSON file mapping each Mithril signer's pool ID to its stake and verification key",
+	),
+	float64Flag(
+		"Mithril.Server.Aggregator.CloseStakeFraction",
+		"mithril-aggregator-close-stake-fraction",
+		"share of total stake that must be registered before closing the signer set, in (0, 1] (0 means 2/3)",
 	),
 	stringFlag(
 		"Mithril.Server.Aggregator.OperatorTokenFile",

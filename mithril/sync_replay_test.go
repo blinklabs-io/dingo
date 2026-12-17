@@ -51,6 +51,9 @@ func preConwayLedgerState(t *testing.T) []byte {
 
 type replayFixtureOptions struct {
 	state []byte
+	// stateSlot is the slot directory the state is packaged under; zero
+	// means 1000, the certified ImmutableDB tip.
+	stateSlot uint64
 	// keepChunks selects a database that adopts the chunk files, as a node
 	// without history expiry does.
 	keepChunks bool
@@ -69,10 +72,14 @@ func syncOverRefusedState(
 	opts replayFixtureOptions,
 ) (SyncConfig, SyncResult, error) {
 	t.Helper()
+	stateSlot := opts.stateSlot
+	if stateSlot == 0 {
+		stateSlot = 1000
+	}
 	fixture := newV2Fixture(t, v2FixtureOptions{
 		validImmutable:       true,
 		ancillaryLedgerState: opts.state,
-		ancillaryLedgerSlot:  1000,
+		ancillaryLedgerSlot:  stateSlot,
 	})
 	cfg := SyncConfig{
 		UtxoSet: newSyncTestSet(t),
@@ -172,6 +179,49 @@ func TestSyncReplaysLedgerWhenStateIsPreConway(t *testing.T) {
 			require.Equal(t, uint64(1000), tip.Point.Slot)
 		})
 	}
+}
+
+// A snapshot packages its newest ledger state with the open immutable trio,
+// so the state can lie past the certified tip. A pre-Conway state is never
+// imported, so its position does not matter and the ledger is replayed.
+func TestSyncReplaysLedgerWhenPreConwayStateIsPastTheTip(t *testing.T) {
+	t.Parallel()
+	var calls int
+	var dirs []string
+	_, result, err := syncOverRefusedState(t, replayFixtureOptions{
+		state:     preConwayLedgerState(t),
+		stateSlot: 2000,
+		replay:    stubReplay(t, &calls, &dirs, 1000),
+	})
+	require.NoError(t, err,
+		"a pre-Conway state past the tip must fall back to a replay")
+	require.Equal(t, 1, calls)
+	require.Equal(t, uint64(1000), result.LedgerSlot)
+}
+
+func TestSyncPreConwayStatePastTheTipStaysRefusedWithoutReplay(t *testing.T) {
+	t.Parallel()
+	_, _, err := syncOverRefusedState(t, replayFixtureOptions{
+		state:     preConwayLedgerState(t),
+		stateSlot: 2000,
+	})
+	require.ErrorIs(t, err, ledgerstate.ErrPreConwaySnapshotUnsupported)
+	require.ErrorIs(t, err, ErrLedgerStateTooRecent)
+}
+
+func TestSyncConwayStatePastTheTipIsNotReplayed(t *testing.T) {
+	t.Parallel()
+	_, certifiedHash := validImmutableFiles(t, 1000)
+	var calls int
+	var dirs []string
+	_, _, err := syncOverRefusedState(t, replayFixtureOptions{
+		state:     minimalLedgerState(t, 2000, certifiedHash),
+		stateSlot: 2000,
+		replay:    stubReplay(t, &calls, &dirs, 1000),
+	})
+	require.ErrorIs(t, err, ErrLedgerStateTooRecent)
+	require.NotErrorIs(t, err, ledgerstate.ErrPreConwaySnapshotUnsupported)
+	require.Zero(t, calls, "a Conway state past the tip is refused, not replayed")
 }
 
 func TestSyncPreConwayStateStaysRefusedWithoutReplay(t *testing.T) {
@@ -320,6 +370,10 @@ func TestReplaysLedgerOnlyForAFreshBootstrapOfAPreConwayState(t *testing.T) {
 	preConway := fmt.Errorf(
 		"selecting ledger state: %w", ledgerstate.ErrPreConwaySnapshotUnsupported,
 	)
+	preConwayPastTip := fmt.Errorf(
+		"%w: %w: state slot 2000, ImmutableDB tip slot 1000",
+		ledgerstate.ErrPreConwaySnapshotUnsupported, ErrLedgerStateTooRecent,
+	)
 	tests := []struct {
 		name    string
 		cfg     SyncConfig
@@ -346,6 +400,26 @@ func TestReplaysLedgerOnlyForAFreshBootstrapOfAPreConwayState(t *testing.T) {
 				RepairLegacyRewardState: true,
 			},
 			err: preConway,
+		},
+		{
+			name: "fresh bootstrap of a pre-Conway state past the tip",
+			cfg:  SyncConfig{ReplayLedger: replay},
+			err:  preConwayPastTip,
+			want: true,
+		},
+		{
+			name:    "catch-up over a pre-Conway state past the tip",
+			cfg:     SyncConfig{ReplayLedger: replay},
+			catchUp: true,
+			err:     preConwayPastTip,
+		},
+		{
+			name: "reward-state repair over a pre-Conway state past the tip",
+			cfg: SyncConfig{
+				ReplayLedger:            replay,
+				RepairLegacyRewardState: true,
+			},
+			err: preConwayPastTip,
 		},
 		{
 			name: "no replay configured",

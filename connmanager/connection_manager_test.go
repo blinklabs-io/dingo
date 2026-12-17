@@ -30,6 +30,7 @@ import (
 	"go.uber.org/goleak"
 
 	"github.com/blinklabs-io/dingo/connmanager"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 )
 
 func TestConnectionManagerConnError(t *testing.T) {
@@ -107,14 +108,14 @@ func TestConnectionManagerConnError(t *testing.T) {
 		// Wait for clean shutdown using Stop instead of fixed sleep
 		stopCtx, stopCancel := context.WithTimeout(
 			context.Background(),
-			10*time.Second,
+			testutil.AsyncWait,
 		)
 		defer stopCancel()
 		if err := connManager.Stop(stopCtx); err != nil {
 			t.Logf("warning: connection manager stop returned error: %s", err)
 		}
 		return
-	case <-time.After(10 * time.Second):
+	case <-time.After(testutil.AsyncWait):
 		t.Fatalf("did not receive error within timeout")
 	}
 }
@@ -164,14 +165,14 @@ func TestConnectionManagerConnClosed(t *testing.T) {
 		// Wait for clean shutdown using Stop instead of fixed sleep
 		stopCtx, stopCancel := context.WithTimeout(
 			context.Background(),
-			10*time.Second,
+			testutil.AsyncWait,
 		)
 		defer stopCancel()
 		if err := connManager.Stop(stopCtx); err != nil {
 			t.Logf("warning: connection manager stop returned error: %s", err)
 		}
 		return
-	case <-time.After(10 * time.Second):
+	case <-time.After(testutil.AsyncWait):
 		t.Fatalf("did not receive error within timeout")
 	}
 }
@@ -201,7 +202,7 @@ func TestConnectionManager_Stop_WithListener(t *testing.T) {
 		t.Fatalf("start failed: %v", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 	if err := cm.Stop(ctx); err != nil {
 		t.Fatalf("stop failed: %v", err)
@@ -252,7 +253,7 @@ func TestConnectionManager_Stop_WithConnections(t *testing.T) {
 	}
 
 	// Stop should close all connections and wait for goroutines
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 	if err := cm.Stop(ctx); err != nil {
 		t.Fatalf("Stop() returned error: %v", err)
@@ -369,7 +370,7 @@ func TestResolvedListeners_PreservesUnixSentinelForPipeListener(t *testing.T) {
 		)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 	if err := cm.Stop(ctx); err != nil {
 		t.Fatalf("stop failed: %v", err)

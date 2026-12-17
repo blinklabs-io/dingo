@@ -38,9 +38,6 @@ type Config struct {
 	Logger            *slog.Logger
 	CardanoNodeConfig *cardano.CardanoNodeConfig
 
-	// MinPoolMargin is the CIP-23 minimum pool margin in basis points; zero
-	// disables it.
-	MinPoolMargin uint
 	// PledgeLeverageEnabled and PledgeLeverage select the pre-Dijkstra
 	// pledge-leverage setting.
 	PledgeLeverageEnabled bool

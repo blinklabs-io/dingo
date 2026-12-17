@@ -217,14 +217,14 @@ func TestLeiosPersistenceGCRunsOnChainEvent(t *testing.T) {
 	// before the point moves.
 	testutil.WaitForCondition(t, func() bool {
 		return lookups.Load() >= 1
-	}, 5*time.Second, "collection worker never made its first pass")
+	}, testutil.AsyncWait, "collection worker never made its first pass")
 
 	immutable.Store(100)
 	o.signalLeiosGC(event.Event{})
 	testutil.WaitForCondition(t, func() bool {
 		_, err := o.leiosDatabase().GetLeiosEBManifest(old.hash, old.slot)
 		return errors.Is(err, databaseTypes.ErrBlobKeyNotFound)
-	}, 5*time.Second, "chain event did not trigger collection")
+	}, testutil.AsyncWait, "chain event did not trigger collection")
 }
 
 // An endorser block behind the persisted collection watermark is refused for
