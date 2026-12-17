@@ -1065,7 +1065,7 @@ func (b *fallbackTestBuilder) buildBlockWithCredentialGeneration(
 	return nil, nil, b.selectErr
 }
 
-func TestForgeEmptyFallbackDropsTransactionDependentAnnouncement(t *testing.T) {
+func TestForgeEmptyFallbackCarriesPreparedRankingPrefix(t *testing.T) {
 	block := newForgerTestBlock(10, 2)
 	builder := &fallbackTestBuilder{
 		block:     block,
@@ -1108,9 +1108,9 @@ func TestForgeEmptyFallbackDropsTransactionDependentAnnouncement(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, builder.seenLeios, 2)
 	require.NotNil(t, builder.seenLeios[0].Announcement)
-	assert.Nil(t, builder.seenLeios[1].Announcement)
-	assert.Empty(t, builder.seenLeios[1].rankingTransactions)
-	assert.Empty(t, builder.seenLeios[1].rankingBodies)
+	assert.NotNil(t, builder.seenLeios[1].Announcement)
+	assert.Len(t, builder.seenLeios[1].rankingTransactions, 1)
+	assert.Len(t, builder.seenLeios[1].rankingBodies, 1)
 }
 
 var _ credentialGenerationBlockBuilder = (*fallbackTestBuilder)(nil)

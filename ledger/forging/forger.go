@@ -3544,12 +3544,10 @@ func (f *BlockForger) buildBlockForSlot(
 		// is now, so its Leios payload has to be resolved against that
 		// parent too.
 		refreshLeiosForBuild()
-		// The announced endorser block was selected after applying the
-		// prepared ranking prefix. An empty-body fallback cannot carry that
-		// prefix, so it cannot announce that endorser block either.
-		leiosState.data.Announcement = nil
-		leiosState.data.rankingTransactions = nil
-		leiosState.data.rankingBodies = nil
+		// The prepared ranking prefix and its announcement are carried
+		// into the fallback unchanged: the builder keeps the announcement
+		// only when the whole prefix fits the block, and drops it
+		// otherwise. A parent change has already cleared both above.
 		block, blockCbor, emptyErr := f.buildBlock(ctx,
 			slot,
 			kesPeriod,

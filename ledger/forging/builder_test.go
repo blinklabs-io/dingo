@@ -1272,6 +1272,101 @@ func TestBuildBlockDijkstraDoesNotMixAnnouncedEndorserTransactions(
 	)
 }
 
+func TestBuildBlockEmptyBodyCarriesPreparedRankingPrefix(t *testing.T) {
+	t.Parallel()
+	creds := setupTestCredentials(t)
+	rankingTxCbor := makeMinimalTxCbor(t, 0x32, 0)
+	pparams := &dijkstra.DijkstraProtocolParameters{
+		ConwayProtocolParameters: conway.ConwayProtocolParameters{
+			MaxTxSize:        16384,
+			MaxBlockBodySize: 90112,
+			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+				Major: 12,
+			},
+			MaxBlockExUnits: lcommon.ExUnits{
+				Memory: 62000000,
+				Steps:  20000000000,
+			},
+		},
+	}
+	rankingTx := MempoolTransaction{
+		Hash: "ranking-tx",
+		Cbor: rankingTxCbor,
+		Type: dijkstra.TxTypeDijkstra,
+	}
+	otherTx := MempoolTransaction{
+		Hash: "mempool-tx",
+		Cbor: makeMinimalTxCbor(t, 0x33, 0),
+		Type: dijkstra.TxTypeDijkstra,
+	}
+	rankingDecoded, err := dijkstra.NewDijkstraTransactionFromCbor(rankingTxCbor)
+	require.NoError(t, err)
+	// The validator rejects the prepared transaction: a fallback that
+	// re-validated the prefix would lose it.
+	builder, err := NewDefaultBlockBuilder(BlockBuilderConfig{
+		Mempool: &mockMempool{
+			transactions: []MempoolTransaction{otherTx},
+		},
+		PParamsProvider: &mockPParamsProvider{pparams: pparams},
+		ChainTip: &mockChainTip{tip: ochainsync.Tip{
+			Point:       ocommon.Point{Slot: 1000, Hash: make([]byte, 32)},
+			BlockNumber: 100,
+		}},
+		EpochNonce:  &mockEpochNonceProvider{epoch: 1, nonce: make([]byte, 32)},
+		Credentials: creds,
+		TxValidator: &mockTxValidator{rejectHashes: map[string]struct{}{
+			rankingDecoded.Hash().String(): {},
+		}},
+	})
+	require.NoError(t, err)
+	generation := builder.creds.acquireCredentialGeneration()
+	defer generation.release()
+	leios := LeiosBlockData{
+		Announcement: &LeiosEndorserBlockAnnouncement{
+			Hash: lcommon.NewBlake2b256(
+				make([]byte, lcommon.Blake2b256Size),
+			),
+			Size: 1234,
+		},
+		rankingTransactions: []MempoolTransaction{rankingTx},
+	}
+
+	block, _, err := builder.buildBlockWithCredentialGeneration(
+		context.Background(), 1001, 0, leios, generation,
+		blockSelectionConstraints{emptyBody: true}, nil,
+	)
+	require.NoError(t, err)
+	require.Len(t, block.Transactions(), 1)
+	assert.Equal(t, rankingDecoded.Hash(), block.Transactions()[0].Hash())
+	_, _, announced := block.(*dijkstra.DijkstraBlock).
+		BlockHeader.LeiosAnnouncement()
+	assert.True(t, announced, "the whole prefix is carried: keep the announcement")
+
+	// A prefix that cannot be retained whole must drop the announcement.
+	now := time.Unix(1, 0)
+	block, _, err = builder.buildBlockWithCredentialGeneration(
+		context.Background(), 1001, 0, leios, generation,
+		blockSelectionConstraints{
+			emptyBody: true,
+			deadline:  now,
+			now:       func() time.Time { return now },
+		}, nil,
+	)
+	require.NoError(t, err)
+	require.Empty(t, block.Transactions())
+	_, _, announced = block.(*dijkstra.DijkstraBlock).
+		BlockHeader.LeiosAnnouncement()
+	assert.False(t, announced, "a partial prefix must not keep the announcement")
+
+	// Without an announcement or a prefix, the body stays empty.
+	block, _, err = builder.buildBlockWithCredentialGeneration(
+		context.Background(), 1001, 0, LeiosBlockData{}, generation,
+		blockSelectionConstraints{emptyBody: true}, nil,
+	)
+	require.NoError(t, err)
+	assert.Empty(t, block.Transactions())
+}
+
 func TestBuildBlockDijkstraRejectsOversizeLeiosAnnouncement(t *testing.T) {
 	creds := setupTestCredentials(t)
 	pparams := &dijkstra.DijkstraProtocolParameters{

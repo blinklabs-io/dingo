@@ -293,7 +293,9 @@ func withLeiosSelectionSession(ctx context.Context,
 // into block construction. The zero value is the unconstrained build the
 // exported BuildBlock entrypoints have always performed.
 type blockSelectionConstraints struct {
-	// emptyBody builds a block with no mempool transactions at all. The
+	// emptyBody builds a block with no mempool transactions at all, other
+	// than a prepared Leios ranking prefix, which is carried unvalidated
+	// so the announced endorser block stays announceable. The
 	// forge loop sets it as a last resort when no selection pass could
 	// complete against a stable snapshot inside the slot: a
 	// transaction-free block still extends the chain, still counts as
@@ -769,7 +771,19 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 	case constraints.emptyBody:
 		// Empty-body fallback: no selection pass could complete against
 		// a stable snapshot inside the slot, so the block is built from
-		// the current tip with no transactions rather than not at all.
+		// the current tip with no mempool transactions rather than not
+		// at all. A prepared ranking prefix was already selected and
+		// validated together with the announced endorser block, so it is
+		// carried as-is, without re-validation, and the announcement
+		// survives only if the whole prefix does (checked after
+		// selection below).
+		if blockCtx == nil && leiosCert == nil &&
+			leios.Announcement != nil &&
+			leios.rankingTransactions != nil {
+			mempoolTxs = cloneMempoolTransactions(
+				leios.rankingTransactions,
+			)
+		}
 	case blockCtx != nil:
 		// Application can move from the shared parent to the rival during
 		// construction. Keep siblings transaction-free until selection
@@ -1203,6 +1217,21 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 		// validated against anything -- which cost whole leader slots
 		// on the empty-body fallback path and on genuinely idle
 		// producers.
+	case constraints.emptyBody:
+		// The prepared prefix is not re-validated: running ledger
+		// validation here is the work the slot budget no longer allows.
+		// Size, ExUnits and double-spend screens still apply.
+		selectErr = selectTransactions(
+			func(
+				_ ledger.Transaction,
+				_ map[utxoref.Key]struct{},
+				_ map[utxoref.Key]lcommon.Utxo,
+				_ *utxoref.StateOverlay,
+			) error {
+				return nil
+			},
+			func() bool { return true },
+		)
 	case b.txValidator != nil:
 		endView := beginForgePhase(ctx, "block.forge.ledger_view_session")
 		selectErr = withTxValidationSessionAtSlot(
