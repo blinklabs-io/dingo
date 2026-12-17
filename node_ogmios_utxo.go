@@ -52,18 +52,30 @@ func (s *ogmiosLedgerState) UTxO(
 	default:
 		return nil, fmt.Errorf("unknown UTxO selection %d", request.Selection)
 	}
-	reply, err := s.shelleyQuery(ctx, query)
+	era, err := s.shelleyEra(ctx)
 	if err != nil {
 		return nil, err
 	}
-	// The ledger hands the outputs over already encoded, so they are read the
-	// way a client reads them.
-	encoded, err := cbor.Encode(reply)
+	result, err := s.query(ctx, &olocalstatequery.BlockQuery{
+		Query: &olocalstatequery.ShelleyQuery{Era: era, Query: query},
+	})
+	if err != nil {
+		return nil, err
+	}
+	// The ledger hands the outputs over already encoded, the whole set as one
+	// pre-encoded reply rather than a list, so every reply is read the way a
+	// client reads it: a one-element array holding the map.
+	encoded, err := cbor.Encode(result)
 	if err != nil {
 		return nil, fmt.Errorf("encode UTxO: %w", err)
 	}
+	var wrapped []cbor.RawMessage
+	if _, err := cbor.Decode(encoded, &wrapped); err != nil ||
+		len(wrapped) != 1 {
+		return nil, fmt.Errorf("UTxO query answered %T", result)
+	}
 	var outputs map[olocalstatequery.UtxoId]cbor.RawMessage
-	if _, err := cbor.Decode(encoded, &outputs); err != nil {
+	if _, err := cbor.Decode(wrapped[0], &outputs); err != nil {
 		return nil, fmt.Errorf("decode UTxO: %w", err)
 	}
 	ret := make([]ogmios.UTxO, 0, len(outputs))

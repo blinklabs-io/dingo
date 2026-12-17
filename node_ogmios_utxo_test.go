@@ -100,6 +100,38 @@ func TestOgmiosUTxOAsksTheLedgerForTheSelection(t *testing.T) {
 	}
 }
 
+// preEncodedReply stands for a reply the ledger hands over as finished CBOR,
+// as it does the whole UTxO set.
+type preEncodedReply []byte
+
+func (r preEncodedReply) MarshalCBOR() ([]byte, error) { return r, nil }
+
+func TestOgmiosUTxOReadsAPreEncodedWholeSet(t *testing.T) {
+	t.Parallel()
+	addr, err := lcommon.NewAddress(ogmiosTestAddress)
+	require.NoError(t, err)
+	raw, err := addr.Bytes()
+	require.NoError(t, err)
+	output, err := cbor.Encode([]any{raw, uint64(7)})
+	require.NoError(t, err)
+	var id lcommon.Blake2b256
+	id[0] = 0xcd
+	whole, err := cbor.Encode(ledgerUTxOReply(t,
+		map[olocalstatequery.UtxoId]cbor.RawMessage{{Hash: id, Idx: 1}: output},
+	))
+	require.NoError(t, err)
+	state, _ := acquireTip(t, map[string]any{
+		"era":  eras.ConwayEraDesc.Id,
+		"utxo": preEncodedReply(whole),
+	})
+	utxos, err := state.UTxO(t.Context(), ogmios.UTxORequest{})
+	require.NoError(t, err)
+	require.Len(t, utxos, 1)
+	require.Equal(t, ogmios.OutputReference{Transaction: id, Index: 1},
+		utxos[0].OutputReference)
+	require.Equal(t, uint64(7), utxos[0].Output.Amount().Uint64())
+}
+
 func TestOgmiosUTxOIsUnavailableInByron(t *testing.T) {
 	t.Parallel()
 	state, backend := acquireTip(t, map[string]any{"era": eras.ByronEraDesc.Id})
