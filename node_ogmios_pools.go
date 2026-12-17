@@ -43,6 +43,11 @@ func (s *ogmiosLedgerState) StakePools(
 	if request.IncludeStake && era < eras.ConwayEraDesc.Id {
 		return nil, ogmios.ErrLedgerUnavailableInEra
 	}
+	// A filter naming no pool selects none. The ledger reads an empty pool
+	// set as every pool, so it is not asked.
+	if request.Filter && len(request.IDs) == 0 {
+		return []ogmios.StakePool{}, nil
+	}
 	ids := request.IDs
 	if !request.Filter {
 		if ids, err = s.registeredPools(ctx, era); err != nil {
@@ -144,10 +149,14 @@ func (s *ogmiosLedgerState) stakePoolParameters(
 	if err != nil {
 		return nil, err
 	}
+	withoutBLS, err := dropPoolBLSKeys(reply)
+	if err != nil {
+		return nil, fmt.Errorf("decode stake pool parameters: %w", err)
+	}
 	// The result type reads the pools from inside the one-element wrapper
 	// the ledger put around them, so it is handed the wrapper back.
 	var result olocalstatequery.StakePoolParamsResult
-	if err := reencode([]any{reply}, &result); err != nil {
+	if err := reencode([]any{withoutBLS}, &result); err != nil {
 		return nil, fmt.Errorf("decode stake pool parameters: %w", err)
 	}
 	ret := make(
@@ -279,6 +288,36 @@ func (s *ogmiosLedgerState) OperationalCertificates(
 
 // reencode reads a reply the ledger built for the wire into out, the way a
 // client reads it.
+// dropPoolBLSKeys removes the BLS key a pool registration carries from
+// protocol version 12, the third of the ten fields the ledger then writes, so
+// every record has the nine fields the result type reads. Ogmios reports no
+// BLS key.
+func dropPoolBLSKeys(reply any) (cbor.RawMessage, error) {
+	var pools map[lcommon.PoolId]cbor.RawMessage
+	if err := reencode(reply, &pools); err != nil {
+		return nil, err
+	}
+	for id, raw := range pools {
+		var fields []cbor.RawMessage
+		if _, err := cbor.Decode(raw, &fields); err != nil {
+			return nil, err
+		}
+		if len(fields) != 10 {
+			continue
+		}
+		trimmed, err := cbor.Encode(slices.Delete(fields, 2, 3))
+		if err != nil {
+			return nil, err
+		}
+		pools[id] = trimmed
+	}
+	encoded, err := cbor.Encode(pools)
+	if err != nil {
+		return nil, err
+	}
+	return cbor.RawMessage(encoded), nil
+}
+
 func reencode(reply any, out any) error {
 	encoded, err := cbor.Encode(reply)
 	if err != nil {

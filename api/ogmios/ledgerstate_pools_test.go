@@ -219,3 +219,42 @@ func TestOperationalCertificatesAreKeyedByPoolID(t *testing.T) {
 		`{"`+poolID(a)+`":18446744073709551615}`,
 	)
 }
+
+func TestCompareJSONNumberOrdersByValue(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		a, b string
+		want int
+	}{
+		{"1", "2", -1},
+		{"2", "1.5", 1},
+		{"0.10", "1e-1", 0},
+		{"-0", "0", 0},
+		{"-1", "0", -1},
+		{"-2", "-1.5", -1},
+		{"1e400", "9e399", 1},
+		{"100", "1E2", 0},
+		{"1e100000000", "2", 1},
+		{"-1e100000000", "-2", -1},
+		{"1e-100000000", "0", 1},
+	} {
+		require.Equal(t, tc.want, compareJSONNumber(tc.a, tc.b), "%s vs %s", tc.a, tc.b)
+		require.Equal(t, -tc.want, compareJSONNumber(tc.b, tc.a), "%s vs %s", tc.b, tc.a)
+	}
+}
+
+// Entries are ordered by every value they hold, numbers by value whatever
+// their exponent: here the entry holding 2 comes before the one holding
+// 1e10000000, so its id is the one reported.
+func TestStakePoolsFilterOrdersNumbersByValue(t *testing.T) {
+	t.Parallel()
+	source := &fakeLedger{}
+	s := newLedgerSession(t, source)
+	require.NoError(t, s.acquire(t))
+	got := s.call(
+		"queryLedgerState/stakePools",
+		`{"stakePools":[{"a":1e10000000,"id":"abc"},{"a":2,"id":"zz"}]}`,
+	)
+	require.Contains(t, got, `"message":"Invalid request: Error in $.params: `+
+		`invalid character at offset: 0."`)
+}

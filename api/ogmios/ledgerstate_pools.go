@@ -272,12 +272,7 @@ func compareJSONValue(a, b any) int {
 	case string:
 		return strings.Compare(a, b.(string))
 	case json.Number:
-		x, xok := new(big.Rat).SetString(string(a))
-		y, yok := new(big.Rat).SetString(string(b.(json.Number)))
-		if !xok || !yok {
-			return strings.Compare(string(a), string(b.(json.Number)))
-		}
-		return x.Cmp(y)
+		return compareJSONNumber(string(a), string(b.(json.Number)))
 	case bool:
 		bb := b.(bool)
 		switch {
@@ -291,6 +286,35 @@ func compareJSONValue(a, b any) int {
 	default:
 		return 0
 	}
+}
+
+// compareJSONNumber orders two JSON number tokens by value, as Aeson orders
+// its Scientific numbers, from their notation alone: a huge exponent costs
+// only its length. Exponents beyond decimalParts' bound compare as the bound.
+func compareJSONNumber(a, b string) int {
+	sign := func(negative bool, digits string) int {
+		switch {
+		case digits == "":
+			return 0
+		case negative:
+			return -1
+		default:
+			return 1
+		}
+	}
+	xNeg, xDigits, xScale := decimalParts(a)
+	yNeg, yDigits, yScale := decimalParts(b)
+	xSign, ySign := sign(xNeg, xDigits), sign(yNeg, yDigits)
+	if c := cmp.Compare(xSign, ySign); c != 0 || xSign == 0 {
+		return c
+	}
+	// The magnitude is where the leading digit sits: the digit count plus the
+	// scale. Equal magnitudes compare digit by digit.
+	c := cmp.Compare(len(xDigits)+xScale, len(yDigits)+yScale)
+	if c == 0 {
+		c = strings.Compare(xDigits, yDigits)
+	}
+	return c * xSign
 }
 
 // decodePoolID reads a pool id as Ogmios does: bech32 under any prefix, then

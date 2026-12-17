@@ -290,3 +290,73 @@ func TestOgmiosStakePoolsPerformancesTakeEachPoolsTerms(t *testing.T) {
 		},
 	}, got)
 }
+
+func TestOgmiosStakePoolsFilterNamingNoPoolSelectsNone(t *testing.T) {
+	t.Parallel()
+	pool := lcommon.Blake2b224{1}
+	f := newOgmiosPoolFixture(t, pool)
+	for _, includeStake := range []bool{false, true} {
+		state, backend := acquireTip(t, map[string]any{
+			"era":        eras.ConwayEraDesc.Id,
+			"poolparams": []any{f.params},
+			"spodistr": poolDistr(t, map[lcommon.PoolId]uint64{
+				lcommon.PoolId(pool): 7,
+			}),
+		})
+		got, err := state.StakePools(t.Context(), ogmios.StakePoolsRequest{
+			Filter: true, IncludeStake: includeStake,
+		})
+		require.NoError(t, err)
+		require.Empty(t, got)
+		require.Empty(t, askedPoolIDs(t, backend, "poolparams"))
+		require.Empty(t, askedPoolIDs(t, backend, "spodistr"))
+	}
+}
+
+// wireBLSPoolParams is a registration as the ledger writes it from protocol
+// version 12 when the pool has a BLS key: the key is the third field.
+type wireBLSPoolParams struct {
+	cbor.StructAsArray
+	Operator      lcommon.Blake2b224
+	VrfKeyHash    lcommon.Blake2b256
+	BlsKey        lcommon.LeiosKey
+	Pledge        uint64
+	Cost          uint64
+	Margin        cbor.Rat
+	RewardAccount lcommon.Address
+	Owners        cbor.SetType[lcommon.Blake2b224]
+	Relays        []lcommon.PoolRelay
+	Metadata      *lcommon.PoolMetadata
+}
+
+func TestOgmiosStakePoolsReadRegistrationsCarryingABLSKey(t *testing.T) {
+	t.Parallel()
+	plain, bls := lcommon.Blake2b224{1}, lcommon.Blake2b224{2}
+	f := newOgmiosPoolFixture(t, plain, bls)
+	p := f.params[lcommon.PoolId(bls)]
+	params := map[lcommon.PoolId]any{
+		lcommon.PoolId(plain): f.params[lcommon.PoolId(plain)],
+		lcommon.PoolId(bls): wireBLSPoolParams{
+			Operator: p.Operator, VrfKeyHash: p.VrfKeyHash,
+			BlsKey: lcommon.LeiosKey{
+				PublicKey:       make([]byte, 96),
+				PossessionProof: make([]byte, 48),
+			},
+			Pledge: p.Pledge, Cost: p.Cost, Margin: p.Margin,
+			RewardAccount: p.RewardAccount, Owners: p.Owners,
+			Relays: p.Relays, Metadata: p.Metadata,
+		},
+	}
+	state, _ := acquireTip(t, map[string]any{
+		"era":        eras.DijkstraEraDesc.Id,
+		"poolparams": []any{params},
+	})
+	got, err := state.StakePools(t.Context(), ogmios.StakePoolsRequest{
+		Filter: true, IDs: []lcommon.Blake2b224{plain, bls},
+	})
+	require.NoError(t, err)
+	require.Equal(t, []ogmios.StakePool{
+		{ID: plain, Parameters: f.want(plain, 0)},
+		{ID: bls, Parameters: f.want(bls, 1)},
+	}, got)
+}
