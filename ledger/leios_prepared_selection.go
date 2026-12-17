@@ -321,8 +321,7 @@ func (ls *LedgerState) WithParallelLeiosSelection(
 					)
 				}
 			}
-			closureConsumed, closureCreated, _ :=
-				forging.LeiosCertifiedClosureOverlays(applying)
+			closureConsumed, closureCreated, _ := forging.LeiosCertifiedClosureOverlays(applying)
 			seeded := false
 			validatePrepared := func(token forging.PreparedLeiosTransaction, consumed map[utxoref.Key]struct{}, created map[utxoref.Key]lcommon.Utxo) (lcommon.Transaction, error) {
 				validated = nil
