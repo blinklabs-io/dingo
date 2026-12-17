@@ -21,7 +21,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"math"
-	"math/big"
 	"slices"
 
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -180,17 +179,17 @@ func decodeOutputReference(raw json.RawMessage) (OutputReference, bool) {
 }
 
 // decodeTxIndex reads an output index as the ledger's 16-bit TxIx: any JSON
-// number with an integral value in range, whatever its notation.
+// number with an integral value in range, whatever its notation. It reads the
+// notation only, so a huge exponent costs nothing.
 func decodeTxIndex(raw json.RawMessage) (uint32, bool) {
 	if jsonKind(raw) != "Number" {
 		return 0, false
 	}
-	value, ok := new(big.Rat).SetString(string(raw))
-	if !ok || !value.IsInt() || value.Sign() < 0 ||
-		value.Num().Cmp(big.NewInt(math.MaxUint16)) > 0 {
+	value, ok := word64Of(string(bytes.TrimSpace(raw)))
+	if !ok || value > math.MaxUint16 {
 		return 0, false
 	}
-	return uint32(value.Num().Uint64()), true
+	return uint32(value), true
 }
 
 func decodeAddresses(raw json.RawMessage) ([]lcommon.Address, bool) {

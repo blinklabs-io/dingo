@@ -117,6 +117,8 @@ func TestUTxORejectsWhatOgmiosCannotRead(t *testing.T) {
 			ref.Transaction.String() + `"},"index":-1}]}`: "Error in $.params: empty",
 		`{"outputReferences":[{"transaction":{"id":"` +
 			ref.Transaction.String() + `"},"index":"0"}]}`: "Error in $.params: empty",
+		`{"outputReferences":[{"transaction":{"id":"` +
+			ref.Transaction.String() + `"},"index":1e1000000}]}`: "Error in $.params: empty",
 		`{"addresses":["` + reward + `"]}`:    "Error in $.params: empty",
 		`{"addresses":["not an address"]}`:    "Error in $.params: empty",
 		`{"addresses":[5]}`:                   "Error in $.params: empty",
