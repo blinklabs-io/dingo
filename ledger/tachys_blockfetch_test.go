@@ -140,7 +140,7 @@ func TestVerifyBlockHeaderStateWithCacheTachysSchedule(t *testing.T) {
 		))
 	})
 
-	t.Run("praos selection keeps the VRF threshold", func(t *testing.T) {
+	t.Run("praos selection accepts an eligible issuer", func(t *testing.T) {
 		t.Parallel()
 		// Default Praos selection authorizes by the VRF threshold, and no
 		// epoch-nonce lookup applies.
@@ -152,5 +152,27 @@ func TestVerifyBlockHeaderStateWithCacheTachysSchedule(t *testing.T) {
 		require.NoError(t, ls.verifyBlockHeaderStateWithCache(
 			t.Context(), tb.block, 5, ls.epochCacheSnapshot(), false,
 		))
+	})
+
+	t.Run("praos selection rejects below the VRF threshold", func(t *testing.T) {
+		t.Parallel()
+		// The issuer is registered and staked, but holds a share of about
+		// 1e-12 of the active stake, so its VRF threshold is effectively zero
+		// and no leader value can satisfy it.
+		tb := createTestBlock(t, [32]byte{92}, 0, tamperNone)
+		ls, db := newEligibilityTestLedger(t, tb.epochNonce)
+		seedBlockPoolRegistration(t, db, tb.block)
+		issuerID := tb.block.IssuerVkey().Hash()
+		var otherID lcommon.PoolKeyHash
+		otherID[0] = 0x01
+		seedPoolStakeSnapshot(t, db, 4, issuerID[:], 1_000)
+		seedPoolStakeSnapshot(t, db, 4, otherID[:], 1_000_000_000_000_000)
+		err := ls.verifyBlockHeaderStateWithCache(
+			t.Context(), tb.block, 5, ls.epochCacheSnapshot(), false,
+		)
+		require.ErrorContains(
+			t, err, "does not satisfy leader eligibility",
+		)
+		require.False(t, IsHeaderVerificationDeferred(err), err)
 	})
 }
