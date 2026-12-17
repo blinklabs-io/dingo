@@ -33,7 +33,8 @@ func rigidTestChain(
 	t *testing.T,
 	scheme string,
 	legacySignedMessage bool,
-) (*Client, string) {
+	snarkFields bool,
+) (*Client, string, string) {
 	t.Helper()
 	params := ProtocolParameters{K: 1, M: 1, PhiF: 1.0}
 	metadata := CertificateMetadata{
@@ -46,6 +47,7 @@ func rigidTestChain(
 	sk := testSTMSigningKey(t)
 	avk, _ := testCreateEncodedSTMProofWithKey(t, nil, sk)
 
+	genesisKey, genesisPriv := testGenesisKeyPair(t)
 	genesis := Certificate{
 		Epoch:    0,
 		Metadata: metadata,
@@ -59,11 +61,8 @@ func rigidTestChain(
 			},
 		},
 		AggregateVerificationKey: avk,
-		GenesisSignature:         "genesis_sig",
 	}
-	finalizeTestCertificate(t, &genesis)
-	genesis.PreviousHash = genesis.Hash
-	finalizeTestCertificate(t, &genesis)
+	signTestGenesisCertificate(t, &genesis, genesisPriv)
 
 	leaf := Certificate{
 		PreviousHash: genesis.Hash,
@@ -97,6 +96,17 @@ func rigidTestChain(
 	for _, c := range []Certificate{genesis, leaf} {
 		body, err := json.Marshal(c)
 		require.NoError(t, err)
+		if snarkFields {
+			var doc map[string]any
+			require.NoError(t, json.Unmarshal(body, &doc))
+			if c.IsGenesis() {
+				doc["genesis_schnorr_signature"] = strings.Repeat("ab", 64)
+			} else {
+				doc["aggregate_verification_key_snark"] = rigidGoldenAVKLegacyHex
+			}
+			body, err = json.Marshal(doc)
+			require.NoError(t, err)
+		}
 		bodies[c.Hash] = body
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(
@@ -110,13 +120,13 @@ func rigidTestChain(
 		_, _ = w.Write(body)
 	}))
 	t.Cleanup(server.Close)
-	return NewClient(server.URL, WithAllowInsecureHTTP()), leaf.Hash
+	return NewClient(server.URL, WithAllowInsecureHTTP()), leaf.Hash, genesisKey
 }
 
 func TestVerifyCertificateChainAcceptsRigidHashScheme(t *testing.T) {
 	t.Parallel()
 
-	client, leaf := rigidTestChain(t, "rigid", false)
+	client, leaf, _ := rigidTestChain(t, "rigid", false, false)
 	result, err := verifyCertificateChainAnchored(
 		context.Background(), client, leaf, VerificationModeSTM,
 		newCertificateChainBudget(), nil,
@@ -126,10 +136,65 @@ func TestVerifyCertificateChainAcceptsRigidHashScheme(t *testing.T) {
 	require.Equal(t, "rigid", result.LeafCertificate.ProtocolMessage.HashScheme)
 }
 
+// aggregate_verification_key_snark and genesis_schnorr_signature are neither
+// hashed nor signed by anything Dingo verifies; the genesis certificate is
+// still checked by its Ed25519 signature.
+func TestVerifyCertificateChainAcceptsSnarkCertificateFields(t *testing.T) {
+	t.Parallel()
+
+	client, leaf, genesisKey := rigidTestChain(t, "rigid", false, true)
+	result, err := verifyCertificateChainAnchored(
+		context.Background(), client, leaf, VerificationModeSTM,
+		newCertificateChainBudget(), nil,
+	)
+	require.NoError(t, err)
+	require.NoError(t, VerifyGenesisCertificateSignature(
+		result.GenesisCertificate, genesisKey,
+	))
+	result.GenesisCertificate.GenesisSignature = strings.Repeat("00", 64)
+	require.Error(t, VerifyGenesisCertificateSignature(
+		result.GenesisCertificate, genesisKey,
+	))
+}
+
+func TestCertificateJSONSnarkFieldShapes(t *testing.T) {
+	t.Parallel()
+
+	cert := Certificate{
+		Epoch: 1,
+		Metadata: CertificateMetadata{
+			Parameters:  ProtocolParameters{K: 1, M: 1, PhiF: 1.0},
+			InitiatedAt: "2026-02-10T00:00:00Z",
+			SealedAt:    "2026-02-10T00:01:00Z",
+		},
+		ProtocolMessage: ProtocolMessage{
+			MessageParts: map[string]string{"current_epoch": "1"},
+		},
+	}
+	finalizeTestCertificate(t, &cert)
+	body, err := json.Marshal(cert)
+	require.NoError(t, err)
+	decode := func(key string, value any) error {
+		var doc map[string]any
+		require.NoError(t, json.Unmarshal(body, &doc))
+		doc[key] = value
+		raw, err := json.Marshal(doc)
+		require.NoError(t, err)
+		var out Certificate
+		return json.Unmarshal(raw, &out)
+	}
+	require.NoError(t, decode("aggregate_verification_key_snark", "aa"))
+	require.NoError(t, decode("aggregate_verification_key_snark", nil))
+	require.Error(t, decode("aggregate_verification_key_snark", 1))
+	require.NoError(t, decode("genesis_schnorr_signature", "aa"))
+	require.Error(t, decode("genesis_schnorr_signature", nil))
+	require.Error(t, decode("genesis_schnorr_signature", 1))
+}
+
 func TestVerifyCertificateChainRigidSignedMessageIsRigidHash(t *testing.T) {
 	t.Parallel()
 
-	client, leaf := rigidTestChain(t, "rigid", true)
+	client, leaf, _ := rigidTestChain(t, "rigid", true, false)
 	_, err := verifyCertificateChainAnchored(
 		context.Background(), client, leaf, VerificationModeSTM,
 		newCertificateChainBudget(), nil,
@@ -141,7 +206,7 @@ func TestVerifyCertificateChainRigidSignedMessageIsRigidHash(t *testing.T) {
 func TestVerifyCertificateChainLegacySchemeStillVerifies(t *testing.T) {
 	t.Parallel()
 
-	client, leaf := rigidTestChain(t, "", false)
+	client, leaf, _ := rigidTestChain(t, "", false, false)
 	_, err := verifyCertificateChainAnchored(
 		context.Background(), client, leaf, VerificationModeSTM,
 		newCertificateChainBudget(), nil,

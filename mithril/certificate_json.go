@@ -72,6 +72,18 @@ var certificateSerdeShape = serdeField{kind: serdeObject, fields: []serdeField{
 	{name: "aggregate_verification_key", kind: serdeString},
 	{name: "multi_signature", kind: serdeString},
 	{name: "genesis_signature", kind: serdeString},
+	// SNARK-build fields. Nothing Dingo verifies reads them: it checks
+	// Concatenation multi-signatures and the Ed25519 genesis signature, and
+	// refuses SNARK aggregate signatures. Neither enters the certificate
+	// hash, so they are shape-checked and otherwise ignored.
+	{
+		name:   "aggregate_verification_key_snark",
+		kind:   serdeString,
+		absent: true,
+		null:   true,
+	},
+	// serde(default) String: may be absent, but not null.
+	{name: "genesis_schnorr_signature", kind: serdeString, absent: true},
 	{
 		name:   "ancillary_prover_data",
 		kind:   serdeString,
