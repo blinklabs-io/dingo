@@ -118,6 +118,10 @@ func headline(st *stats) []metric {
 
 	v, ok := mean(st.rows["header size (bytes)"])
 	add("Header size (B)", v, ok)
+	if r.meta.OpCertReuse {
+		share, ok := authShare(st.rows["header size (bytes)"])
+		add("Headers carrying cold auth, inferred from size (%)", share, ok)
+	}
 	v, ok = mean(st.rows["block size (bytes)"])
 	add("Ranking block size, mean (KB)", v/1000, ok)
 	if p := r.pump; p != nil {
@@ -402,4 +406,27 @@ func writeSummary(w io.Writer, groups []group, jsonOut io.Writer) error {
 	enc := json.NewEncoder(jsonOut)
 	enc.SetIndent("", "  ")
 	return enc.Encode(out)
+}
+
+// authMinBytes is a floor on what cold_auth adds to a header: the
+// FN-DSA-512 key and signature objects are about 1.6 KB, and no other header
+// field varies by a tenth of that.
+const authMinBytes = 1000
+
+// authShare is the share, in percent, of headers that carry cold_auth under
+// operational certificate reuse. The trace records a header's size, not its
+// contents, so a header counts when it is larger than the smallest by at least
+// authMinBytes.
+func authShare(sizes summary) (float64, bool) {
+	if len(sizes) == 0 {
+		return 0, false
+	}
+	smallest := slices.Min(sizes)
+	var with int
+	for _, size := range sizes {
+		if size-smallest >= authMinBytes {
+			with++
+		}
+	}
+	return 100 * float64(with) / float64(len(sizes)), true
 }

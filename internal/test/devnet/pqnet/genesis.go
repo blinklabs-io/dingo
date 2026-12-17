@@ -138,6 +138,9 @@ func writeGenesis(
 		if cfg.kesScheme != "" {
 			gate["kes"] = cfg.kesScheme
 		}
+		if cfg.opcertReuse {
+			gate["opcertReuse"] = true
+		}
 		shelley["pqCrypto"] = gate
 	} else {
 		delete(shelley, "pqCrypto")

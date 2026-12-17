@@ -72,6 +72,10 @@ func main() {
 		&cfg.leiosVotes, "leios-votes", "",
 		`Leios vote scheme under -pq -leios: empty keeps BLS votes, "fn-dsa-512" signs votes with FN-DSA-512 and certifies with the list of votes`,
 	)
+	flag.BoolVar(
+		&cfg.opcertReuse, "opcert-reuse", false,
+		"operational certificate reuse under -pq: headers carry the cold key and signature only when they introduce a certificate",
+	)
 	flag.StringVar(
 		&cfg.leiosCredentials, "leios-credentials",
 		"internal/test/devnet/testdata/leios-credentials.json",

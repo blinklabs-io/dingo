@@ -42,7 +42,9 @@ type runMeta struct {
 	LeiosVotes string `json:"leios_votes"`
 	// KESScheme is the genesis pqCrypto.kes name of a post-quantum run; empty
 	// is Sum6KES-FN-DSA-512, including in a run recorded before it existed.
-	KESScheme    string  `json:"kes_scheme"`
+	KESScheme string `json:"kes_scheme"`
+	// OpCertReuse is whether headers use operational certificate reuse.
+	OpCertReuse  bool    `json:"opcert_reuse"`
 	TxRate       float64 `json:"tx_rate"`
 	Duration     int     `json:"duration_seconds"`
 	Commit       string  `json:"dingo_commit"`

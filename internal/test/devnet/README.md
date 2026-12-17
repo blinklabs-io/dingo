@@ -1049,6 +1049,33 @@ registered key, and the signers' stake must meet the quorum threshold. Committee
 seats are persistent, taken from the stake snapshot, so a vote carries no
 eligibility proof and the voter's key is never carried in a vote or certificate.
 
+`-o 1` selects operational certificate reuse, as the genesis
+`pqCrypto.opcertReuse` setting `true` (generator flag `-opcert-reuse`); it needs
+`-q 1` and defaults to off, which keeps every header byte for byte as before.
+The header issuer is then the 28-byte pool key hash in place of the cold key,
+and the operational certificate is
+`[hot_vkey, sequence_number, kes_period, auth]` with `auth = [? cold_auth]` and
+`cold_auth = [issuer_vkey, sigma]`. A header carries `cold_auth` only when it
+introduces the certificate on its chain; otherwise `auth` is the empty array and
+the header is about 1.6 KB smaller. A header that omits it is valid only if the
+nearest block issued by the same pool, walking back from the header's parent,
+carries the identical hot key, sequence number and KES period. That block was
+either an introduction, whose cold signature was verified, or itself accepted
+under this rule. The walk stops below the slot at which the certificate's KES
+period starts, since an introduction cannot be older. It depends only on the
+header's own previous-block hash, so a rollback past the introduction, or a
+fork that does not contain it, makes the header invalid with no state to
+unwind, and after a restart the blocks are read back from the chain store. The
+forger applies the same walk from its parent: it includes `cold_auth` for the
+first block of a chain, for a certificate with a new sequence number or hot key
+(the `-R` rotation), after a rollback past the introduction, and whenever the
+lookup fails, and omits it otherwise. A header whose ancestry cannot be read is
+deferred, not rejected. Headers received through chainsync, blocks applied
+from blockfetch and Leios announcement headers all use this check; a replay
+batch leaves a header without `cold_auth` to the ordered check. `pqcompare`
+reports the mean header size, and with `-o 1` the share of headers inferred to
+carry `cold_auth` from their size.
+
 ```sh
 ./pqnet/run.sh -d /path/run-pq -p 4700 -t 1800 -q 1 -l 0 -r 5
 ```
@@ -1071,7 +1098,7 @@ with size, witness bytes and fee) and `logs/pump.log`.
 
 Each node runs with complete tracing exported to stdout. Stdout also carries
 the JSON log, so `logs/NODE.out` holds both and the comparison tool separates
-them by shape. A run directory contains `run.json` (flags, the Leios vote scheme `leios_votes`, Dingo commit, Go
+them by shape. A run directory contains `run.json` (flags, the Leios vote scheme `leios_votes`, `opcert_reuse`, Dingo commit, Go
 version, `nproc`, load average at start and end), `logs/NODE.out` and
 `logs/NODE.err`, `metrics/NODE.prom` (a Prometheus scrape every 10 s, each
 led by a `# scrape UNIXTIME` line), and `resources.csv` (CPU ticks and RSS of

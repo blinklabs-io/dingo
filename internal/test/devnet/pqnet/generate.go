@@ -76,6 +76,9 @@ type config struct {
 	// BLS votes with the test-only credentials, leiosVotesFNDSA512 for
 	// FN-DSA-512 votes whose keys derive from the devnet mnemonic.
 	leiosVotes string
+	// opcertReuse sets the genesis pqCrypto.opcertReuse gate and makes
+	// the nodes forge reuse-form headers.
+	opcertReuse bool
 	// leiosCredentials and leiosDijkstraGenesis are the test-only BLS keys
 	// and the Dijkstra genesis carrying the Leios parameters.
 	leiosCredentials     string
@@ -147,6 +150,9 @@ func generate(cfg config) error {
 	}
 	copy(paramsSeed[:], raw)
 
+	if cfg.opcertReuse && !cfg.pq {
+		return errors.New("-opcert-reuse needs -pq: the form is part of the pqCrypto genesis gate")
+	}
 	switch cfg.leiosVotes {
 	case "":
 	case leiosVotesFNDSA512:

@@ -20,7 +20,7 @@
 # Usage:
 #   ./run.sh [-d DIR] [-p BASE_PORT] [-t SECONDS] [-q 0|1] [-l 0|1] [-V 0|1]
 #            [-r RATE] [-f COEFF] [-k K] [-e SLOTS] [-b BYTES] [-m BYTES]
-#            [-B BINDIR] [-K SLOTS] [-R PERIOD] [-C 0|1]
+#            [-B BINDIR] [-K SLOTS] [-R PERIOD] [-C 0|1] [-o 0|1]
 #
 #   -q 1|0  post-quantum (default 1) or classical VRF, KES and OpCert
 #   -l 0|1  Leios off (default 0) or on
@@ -57,6 +57,10 @@
 #           signature) or the hashed compact variant (1, 1755 bytes), which
 #           the genesis selects for every pool, the forged headers and the
 #           rotation keys. 1 needs -q 1.
+#   -o 0|1  operational certificate reuse: off (default 0) or on. On sets the
+#           genesis pqCrypto.opcertReuse flag, so the header issuer is the pool
+#           key hash and a header carries the cold key and signature only when
+#           it introduces its operational certificate on the chain. Needs -q 1.
 #
 # The script exits non-zero, stopping the rest, as soon as a node exits.
 #
@@ -96,10 +100,11 @@ BIN_DIR=""
 SLOTS_PER_KES_PERIOD=100
 ROTATE_KES_PERIOD=0
 COMPACT_KES=0
+OPCERT_REUSE=0
 SCRAPE_INTERVAL=10
 SAMPLE_INTERVAL=5
 
-while getopts "d:p:t:q:l:V:r:f:k:e:b:m:B:K:R:C:" opt; do
+while getopts "d:p:t:q:l:V:r:f:k:e:b:m:B:K:R:C:o:" opt; do
 	case "${opt}" in
 	d) RUN_DIR="${OPTARG}" ;;
 	p) BASE_PORT="${OPTARG}" ;;
@@ -117,6 +122,7 @@ while getopts "d:p:t:q:l:V:r:f:k:e:b:m:B:K:R:C:" opt; do
 	K) SLOTS_PER_KES_PERIOD="${OPTARG}" ;;
 	R) ROTATE_KES_PERIOD="${OPTARG}" ;;
 	C) COMPACT_KES="${OPTARG}" ;;
+	o) OPCERT_REUSE="${OPTARG}" ;;
 	*) exit 2 ;;
 	esac
 done
@@ -152,6 +158,14 @@ KES_SCHEME_FLAG=""
 if [[ "${COMPACT_KES}" == 1 ]]; then
 	KES_SCHEME_NAME=hashed-compact-sum6-fn-dsa-512
 	KES_SCHEME_FLAG=hashed-compact-sum6-fn-dsa-512
+fi
+if [[ "${OPCERT_REUSE}" != 0 && "${OPCERT_REUSE}" != 1 ]]; then
+	echo "run.sh: -o takes 0 or 1" >&2
+	exit 2
+fi
+if [[ "${OPCERT_REUSE}" == 1 && "${PQ}" != 1 ]]; then
+	echo "run.sh: -o 1 needs -q 1" >&2
+	exit 2
 fi
 LEIOS_VOTES_NAME=bls
 LEIOS_VOTES_FLAG=""
@@ -218,6 +232,7 @@ fi
 		-out "${RUN_DIR}/net" -base-port "${BASE_PORT}" \
 		-pq="$(as_bool "${PQ}")" -leios="$(as_bool "${LEIOS}")" \
 		-leios-votes="${LEIOS_VOTES_FLAG}" -kes="${KES_SCHEME_FLAG}" \
+		-opcert-reuse="$(as_bool "${OPCERT_REUSE}")" \
 		-active-slots-coeff "${COEFF}" -security-param "${SECURITY_PARAM}" \
 		-epoch-length "${EPOCH_LENGTH}" \
 		-eb-txs-size "${EB_TXS_SIZE}" -eb-references-size "${EB_REFERENCES_SIZE}" \
@@ -285,6 +300,7 @@ write_run_json() {
   "leios": $(as_bool "${LEIOS}"),
   "leios_votes": "${LEIOS_VOTES_NAME}",
   "kes_scheme": "${KES_SCHEME_NAME}",
+  "opcert_reuse": $(as_bool "${OPCERT_REUSE}"),
   "tx_rate": ${RATE},
   "active_slots_coeff": ${COEFF},
   "security_param": ${SECURITY_PARAM},

@@ -122,3 +122,17 @@ func TestSummaryCountsIncludedTransactionsAndThroughput(t *testing.T) {
 	// 3 transactions over the fixture's 60-second run.
 	requireRow(t, report, "| Included throughput (tx/s) |", "| 0.05 |")
 }
+
+func TestAuthShareCountsHeadersLargerByTheColdKeyAndSignature(t *testing.T) {
+	t.Parallel()
+	share, ok := authShare(summary{24000, 24003, 25650, 25650, 24001, 25652, 24000, 25649})
+	require.True(t, ok)
+	require.InDelta(t, 50, share, 0.001)
+
+	share, ok = authShare(summary{24000, 24001, 24003})
+	require.True(t, ok)
+	require.Zero(t, share, "every header is the same size: none carries auth")
+
+	_, ok = authShare(nil)
+	require.False(t, ok)
+}

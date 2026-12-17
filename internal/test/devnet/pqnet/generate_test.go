@@ -457,3 +457,35 @@ func TestGenerateRejectsAnUnusableKESScheme(t *testing.T) {
 	cfg.kesScheme = kesHashedCompact
 	require.ErrorContains(t, generate(cfg), "-kes")
 }
+
+func TestGenerateOpCertReuseIsAnOptInGenesisFlag(t *testing.T) {
+	t.Parallel()
+	off := t.TempDir()
+	require.NoError(t, generate(testConfig(off, true, false)))
+	shelley, _ := shelleyParams(t, off)
+	require.NotContains(t, shelley["pqCrypto"], "opcertReuse")
+	offCfg, err := cardano.NewCardanoNodeConfigFromFile(
+		filepath.Join(off, "config", "config.json"),
+	)
+	require.NoError(t, err)
+	require.False(t, offCfg.PQConfig().OpCertReuseActive())
+
+	on := t.TempDir()
+	cfg := testConfig(on, true, false)
+	cfg.opcertReuse = true
+	require.NoError(t, generate(cfg))
+	shelley, _ = shelleyParams(t, on)
+	require.Equal(t, true, shelley["pqCrypto"].(map[string]any)["opcertReuse"])
+	onCfg, err := cardano.NewCardanoNodeConfigFromFile(
+		filepath.Join(on, "config", "config.json"),
+	)
+	require.NoError(t, err)
+	require.True(t, onCfg.PQConfig().OpCertReuseActive())
+}
+
+func TestGenerateRejectsOpCertReuseWithoutPQ(t *testing.T) {
+	t.Parallel()
+	cfg := testConfig(t.TempDir(), false, false)
+	cfg.opcertReuse = true
+	require.ErrorContains(t, generate(cfg), "-opcert-reuse")
+}
