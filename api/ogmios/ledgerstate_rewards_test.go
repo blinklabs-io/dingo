@@ -60,6 +60,10 @@ func TestRewardAccountSummariesRejectWhatOgmiosCannotRead(t *testing.T) {
 		`{"keys":5}`:      "Error in $.params.keys: parsing [] failed, expected Array, but encountered Number",
 		`{"keys":[5]}`:    "Error in $.params: parsing StakingCredential failed, expected String, but encountered Number",
 		`{"keys":["ab"]}`: "Error in $.params: " + credentialHelp,
+		`{"keys":[null]}`: "Error in $.params: parsing StakingCredential failed, expected String, but encountered Null",
+		// Each list is read as a set, strings before numbers, so the bad
+		// string is reported though it comes second.
+		`{"keys":[5,"ab"]}`: "Error in $.params: " + credentialHelp,
 	} {
 		source := &fakeLedger{}
 		s := newLedgerSession(t, source)

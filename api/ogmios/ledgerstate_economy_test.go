@@ -316,6 +316,7 @@ func TestProjectedRewardsFailuresAreWordedAsOgmiosWordsThem(t *testing.T) {
 	for params, message := range map[string]string{
 		`{"keys":["abcd"]}`:     "Error in $.params: " + help,
 		`{"keys":["nonsense"]}`: "Error in $.params: " + help,
+		`{"keys":[5,"ab"]}`:     "Error in $.params: " + help,
 		`{"stake":1}`: "Error in $.params.stake: parsing [] failed, " +
 			"expected Array, but encountered Number.",
 		`{"stake":[1]}`: "Error in $.params: parsing Lovelace failed, " +

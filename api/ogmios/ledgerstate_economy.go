@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math/big"
+	"slices"
 	"strings"
 
 	"github.com/btcsuite/btcd/btcutil/bech32"
@@ -388,9 +389,13 @@ func decodeCredentialLists(
 					"expected Array, but encountered " + jsonKind(value),
 			)
 		}
+		// Ogmios reads each list into a set of JSON values before decoding
+		// its members, so the first member it rejects is the first in
+		// Aeson's Value order.
+		slices.SortStableFunc(items, compareJSON)
 		for _, item := range items {
 			var text string
-			if json.Unmarshal(item, &text) != nil {
+			if jsonKind(item) != "String" || json.Unmarshal(item, &text) != nil {
 				return nil, paramsRejected(
 					"Error in $.params: parsing StakingCredential failed, " +
 						"expected String, but encountered " + jsonKind(item),
