@@ -78,11 +78,16 @@ func (s *txsubmissionPeerScore) claimDelay() time.Duration {
 }
 
 // txsubmissionRejectionCountsAgainstPeer reports whether a failed admission is
-// attributable to the offered transaction. Cancellation, a stopped or missing
+// attributable to the offered transaction. Cancellation, a full mempool, a stopped or missing
 // mempool or validator, a failed input read and a moved pending state say
 // nothing about the peer, so they must not lower its priority.
 func txsubmissionRejectionCountsAgainstPeer(err error) bool {
 	if err == nil {
+		return false
+	}
+	// Capacity pressure is local. A transaction too large for the mempool
+	// ever to admit is counted separately where that is established.
+	if _, full := errors.AsType[*mempool.MempoolFullError](err); full {
 		return false
 	}
 	return !errors.Is(err, context.Canceled) &&

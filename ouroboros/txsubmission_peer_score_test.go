@@ -77,6 +77,7 @@ func TestTxsubmissionRejectionCountsAgainstPeer(t *testing.T) {
 		{"validation failure", errors.New("bad tx"), true},
 		{"wrapped validation failure", fmt.Errorf("wrap: %w", errors.New("bad tx")), true},
 		{"nil", nil, false},
+		{"mempool full", fmt.Errorf("wrap: %w", &mempool.MempoolFullError{}), false},
 		{"cancelled", context.Canceled, false},
 		{"deadline", fmt.Errorf("wrap: %w", context.DeadlineExceeded), false},
 		{"admission stopped", errTxsubmissionAdmissionStopped, false},
