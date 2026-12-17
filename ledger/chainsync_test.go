@@ -19887,8 +19887,8 @@ const (
 		"bafkreiazhhawe7sjwuthcfgl3mmv2swec7sukvclu3oli7qdyz4uhhuvmy"
 	musashiConstitutionAnchorHash = "2a61e2f4b63442978140c77a70daab396" +
 		"1b22b12b63b13949a390c097214d1c5"
-	musashiConstitutionScriptHash = "e8d81a081e3e04243ceccbce2e057218" +
-		"26a640d6cdc835b8ec502857"
+	musashiConstitutionScriptHash = "fa24fb305126805cf2164c161d852a0e" +
+		"7330cf988f1fe558cf7d4a64"
 )
 
 // genesisConstitutionTestState builds a LedgerState over a file-backed test
