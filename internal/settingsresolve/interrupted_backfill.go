@@ -16,6 +16,7 @@ package settingsresolve
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -31,8 +32,8 @@ import (
 var ErrInterruptedBackfill = metadata.ErrInterruptedBackfill
 
 // refuseInterruptedBackfill reports ErrInterruptedBackfill for a SQLite store
-// in the data directory without opening it for writing, so the refusal leaves
-// the file as v0.94.2 wrote it. A store it cannot read, or one of another
+// in the data directory without changing its contents, so the refusal leaves
+// the store as v0.94.2 wrote it. A store it cannot read, or one of another
 // provider, is left for the provider's open, which refuses the same state
 // before it changes the schema.
 func refuseInterruptedBackfill(cfg *config.Config) error {
@@ -53,7 +54,7 @@ func refuseInterruptedBackfill(cfg *config.Config) error {
 	if _, err := os.Stat(path); err != nil {
 		return nil
 	}
-	raw, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
+	raw, err := openLegacyStore(path)
 	if err != nil {
 		return nil
 	}
@@ -75,4 +76,27 @@ func refuseInterruptedBackfill(cfg *config.Config) error {
 		return nil
 	}
 	return fmt.Errorf("%s: %w", path, ErrInterruptedBackfill)
+}
+
+// openLegacyStore opens the existing store at path for the one-off read. A
+// connection that can write checkpoints and removes an uncheckpointed WAL on
+// its close; a read-only one leaves it, so the provider's open that follows
+// would rebuild the WAL-index and replay the same frames a second time. The
+// checkpoint moves committed pages into the main file and changes no content.
+// A store that cannot be opened for writing, such as one on a read-only
+// volume, is read-only.
+func openLegacyStore(path string) (*sql.DB, error) {
+	for _, mode := range []string{"rw", "ro"} {
+		raw, err := sql.Open("sqlite", "file:"+path+"?mode="+mode)
+		if err != nil {
+			continue
+		}
+		raw.SetMaxOpenConns(1)
+		if err := raw.Ping(); err != nil {
+			raw.Close()
+			continue
+		}
+		return raw, nil
+	}
+	return nil, errors.New("legacy store cannot be opened")
 }

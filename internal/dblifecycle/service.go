@@ -166,7 +166,12 @@ func (s *Service) Snapshot(
 			s.cfg.DatabaseLifecycle.SnapshotMaxCommitPause,
 		),
 	)
-	setOpts, closeSet, err := SnapshotOptions(s.cfg.DatabasePath)
+	setOpts, closeSet, err := SnapshotOptions(
+		s.cfg.DatabasePath,
+		UtxoSetSizes(
+			s.cfg.LedgerUtxoBlockCacheSize, s.cfg.LedgerUtxoMemTableSize,
+		)...,
+	)
 	if err != nil {
 		return lifecycle.Manifest{}, err
 	}
@@ -307,6 +312,8 @@ func (s *Service) RestoreStorageConfig() lifecycle.RestoreStorageConfig {
 		AlonzoLovelacePerUtxoWord: cardano.AlonzoLovelacePerUtxoWord(
 			nil, s.cfg.CardanoConfig, s.cfg.Network,
 		),
+		UtxoSetBlockCacheSize: s.cfg.LedgerUtxoBlockCacheSize,
+		UtxoSetMemTableSize:   s.cfg.LedgerUtxoMemTableSize,
 	}
 	if s.cfg.HasIndexerDB() {
 		switch s.cfg.Plugins.Storage.Metadata.Provider {
@@ -423,7 +430,12 @@ func (s *Service) Truncate(
 		return 0, err
 	}
 	defer db.Close(ctx)
-	setOpts, closeSet, err := TruncateOptions(s.cfg.DatabasePath)
+	setOpts, closeSet, err := TruncateOptions(
+		s.cfg.DatabasePath,
+		UtxoSetSizes(
+			s.cfg.LedgerUtxoBlockCacheSize, s.cfg.LedgerUtxoMemTableSize,
+		)...,
+	)
 	if err != nil {
 		return 0, err
 	}

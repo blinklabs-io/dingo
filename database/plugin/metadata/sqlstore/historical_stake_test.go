@@ -86,6 +86,9 @@ func TestGetStakeByPoolsAtSlotExcludesDelegationStaleAfterPoolReap(t *testing.T)
 			"revived by the pool's later re-registration",
 	)
 	require.Equal(t, uint64(0), stakes[string(pool.Bytes())])
+	pools, err := store.GetEpochBoundaryDelegatedPoolKeyHashes(3000, 0, nil)
+	require.NoError(t, err)
+	require.NotContains(t, pools, pool.Bytes())
 }
 
 // TestGetStakeByPoolsAtSlotCountsDelegationAfterExplicitRedelegation is the
@@ -126,6 +129,9 @@ func TestGetStakeByPoolsAtSlotCountsDelegationAfterExplicitRedelegation(
 	)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), delegators[string(pool.Bytes())])
+	pools, err := store.GetEpochBoundaryDelegatedPoolKeyHashes(3000, 0, nil)
+	require.NoError(t, err)
+	require.Contains(t, pools, pool.Bytes())
 	_ = stakes
 }
 

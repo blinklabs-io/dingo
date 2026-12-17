@@ -20,13 +20,16 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/internal/safedecode"
 	"github.com/blinklabs-io/dingo/utxoref"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
 
@@ -282,4 +285,372 @@ func TestCheckAndForgeLeiosEBRequiresLedgerAtParent(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, announcement)
 	require.NotEmpty(t, caster.hash)
+}
+
+type leiosRecordingReceipt struct{}
+
+func (leiosRecordingReceipt) MatchesLeiosAnnouncement(
+	context.Context,
+	lcommon.BlockHeader,
+	[]byte,
+	[][]byte,
+) bool {
+	return true
+}
+
+// leiosClosureProvider is a PreparedLeiosSelectionProvider over the overlay
+// validator. It records what the selection hands it, so a test counts
+// validations instead of timing them.
+type leiosClosureProvider struct {
+	*leiosOverlayValidator
+	sessions  int
+	closure   [][]byte
+	validated []string
+	admitted  [][]byte
+}
+
+func (p *leiosClosureProvider) WithPreparedLeiosSelection(
+	ctx context.Context,
+	_ []byte,
+	_ uint64,
+	fn func(
+		func([]byte, map[utxoref.Key]struct{}, map[utxoref.Key]lcommon.Utxo) (lcommon.Transaction, error),
+		TxRefScriptSizeFunc,
+		func([]byte) error,
+		func() bool,
+	) error,
+) (LeiosValidationReceipt, error) {
+	p.sessions++
+	p.closure = LeiosCertifiedClosureFromContext(ctx)
+	validate := func(
+		raw []byte,
+		consumed map[utxoref.Key]struct{},
+		created map[utxoref.Key]lcommon.Utxo,
+	) (lcommon.Transaction, error) {
+		tx, err := safedecode.DijkstraBlockTransaction(raw)
+		if err != nil {
+			return nil, err
+		}
+		p.validated = append(p.validated, tx.Hash().String())
+		return tx, p.ValidateTxWithOverlay(tx, consumed, created, nil)
+	}
+	admit := func(raw []byte) error {
+		p.admitted = append(p.admitted, raw)
+		return nil
+	}
+	if err := fn(validate, nil, admit, func() bool { return true }); err != nil {
+		return nil, err
+	}
+	return leiosRecordingReceipt{}, nil
+}
+
+func newLeiosClosureProviderForger(
+	fixture leiosClosureRebaseFixture,
+	provider *leiosClosureProvider,
+	caster *forgerTestLeiosCaster,
+) *BlockForger {
+	return &BlockForger{
+		logger:                  slog.New(slog.NewTextHandler(io.Discard, nil)),
+		now:                     time.Now,
+		forgeEBSelectionReserve: time.Hour,
+		leiosChecker:            &forgerTestLeiosChecker{allowed: true},
+		eraParams: &mockPParamsProvider{
+			pparams: &conway.ConwayProtocolParameters{},
+		},
+		leiosMempool:   forgerTestMempoolProvider{txs: fixture.mempool},
+		leiosValidator: provider,
+		leiosEBCaster:  caster,
+		leiosCerts: &forgerTestLeiosCerts{
+			closureTxs:   fixture.closureRaw,
+			closureTxsOK: true,
+		},
+	}
+}
+
+// A ranking block that certifies the previous endorser block and announces a
+// new one still obtains a validation receipt: selection honours the closure
+// and the provider is handed the closure to bind its receipt to.
+func TestCheckAndForgeLeiosEBMintsReceiptUnderCertifiedClosure(t *testing.T) {
+	t.Parallel()
+	fixture := newLeiosClosureRebaseFixture(t)
+	provider := &leiosClosureProvider{leiosOverlayValidator: fixture.validator}
+	caster := &forgerTestLeiosCaster{}
+	forger := newLeiosClosureProviderForger(fixture, provider, caster)
+	closure, err := forger.certifiedClosureForRebase(
+		lcommon.NewBlake2b256(bytes.Repeat([]byte{0x33}, 32)),
+		9,
+	)
+	require.NoError(t, err)
+	require.NotEmpty(t, closure.raw)
+	var receipt LeiosValidationReceipt
+	announcement, err := forger.checkAndForgeLeiosEB(
+		t.Context(),
+		10,
+		leiosSelectionBasis{
+			closure:    closure,
+			receipt:    &receipt,
+			parentHash: []byte{0x01},
+			slot:       10,
+		},
+	)
+	require.NoError(t, err)
+	require.NotNil(t, announcement)
+	require.NotNil(t, receipt, "a closure basis must still mint a receipt")
+	require.Equal(t, 1, provider.sessions)
+	require.Equal(t, closure.raw, provider.closure)
+	require.NotContains(
+		t,
+		provider.validated,
+		fixture.mempool[0].Hash,
+		"the closure transaction is never selected",
+	)
+}
+
+// Selection hands the closure to the provider even when called directly, and
+// skips the closure transaction without validating it. Which candidates the
+// closure's effects exclude is the provider's rule, covered in the ledger.
+func TestSelectPreparedLeiosTransactionsHonoursClosure(t *testing.T) {
+	t.Parallel()
+	fixture := newLeiosClosureRebaseFixture(t)
+	provider := &leiosClosureProvider{leiosOverlayValidator: fixture.validator}
+	closure, err := newLeiosCertifiedClosure(fixture.closureRaw)
+	require.NoError(t, err)
+	selected, _, receipt, err := selectPreparedLeiosTransactions(
+		t.Context(),
+		fixture.mempool,
+		provider,
+		leiosSelectionLimits{},
+		leiosSelectionBasis{closure: closure, parentHash: []byte{0x01}},
+	)
+	require.NoError(t, err)
+	require.NotNil(t, receipt)
+	require.NotContains(t, selected, fixture.mempool[0])
+	require.NotContains(t, provider.validated, fixture.mempool[0].Hash)
+	require.Equal(t, closure.raw, provider.closure)
+}
+
+type leiosClosureToken struct {
+	raw []byte
+	tx  lcommon.Transaction
+}
+
+func (t leiosClosureToken) Transaction() lcommon.Transaction { return t.tx }
+func (t leiosClosureToken) BlockTransactionCbor() []byte     { return t.raw }
+
+// leiosClosureParallelProvider adds the parallel selection capability, which
+// selectPreparedLeiosTransactions prefers.
+type leiosClosureParallelProvider struct {
+	*leiosClosureProvider
+}
+
+func (p leiosClosureParallelProvider) WithParallelLeiosSelection(
+	ctx context.Context,
+	_ []byte,
+	_ uint64,
+	fn func(
+		func([]byte) (PreparedLeiosTransaction, error),
+		func(PreparedLeiosTransaction, map[utxoref.Key]struct{}, map[utxoref.Key]lcommon.Utxo) (lcommon.Transaction, error),
+		TxRefScriptSizeFunc,
+		func(PreparedLeiosTransaction) error,
+		func() bool,
+	) error,
+) (LeiosValidationReceipt, error) {
+	p.sessions++
+	p.closure = LeiosCertifiedClosureFromContext(ctx)
+	prepare := func(raw []byte) (PreparedLeiosTransaction, error) {
+		tx, err := safedecode.DijkstraBlockTransaction(raw)
+		return leiosClosureToken{raw: raw, tx: tx}, err
+	}
+	validate := func(
+		token PreparedLeiosTransaction,
+		consumed map[utxoref.Key]struct{},
+		created map[utxoref.Key]lcommon.Utxo,
+	) (lcommon.Transaction, error) {
+		tx := token.Transaction()
+		p.validated = append(p.validated, tx.Hash().String())
+		return tx, p.ValidateTxWithOverlay(tx, consumed, created, nil)
+	}
+	admit := func(token PreparedLeiosTransaction) error {
+		p.admitted = append(p.admitted, token.BlockTransactionCbor())
+		return nil
+	}
+	if err := fn(prepare, validate, nil, admit, func() bool { return true }); err != nil {
+		return nil, err
+	}
+	return leiosRecordingReceipt{}, nil
+}
+
+func TestSelectParallelPreparedLeiosTransactionsHonoursClosure(t *testing.T) {
+	t.Parallel()
+	fixture := newLeiosClosureRebaseFixture(t)
+	provider := leiosClosureParallelProvider{
+		&leiosClosureProvider{leiosOverlayValidator: fixture.validator},
+	}
+	closure, err := newLeiosCertifiedClosure(fixture.closureRaw)
+	require.NoError(t, err)
+	selected, _, receipt, err := selectPreparedLeiosTransactions(
+		t.Context(),
+		fixture.mempool,
+		provider,
+		leiosSelectionLimits{},
+		leiosSelectionBasis{closure: closure, parentHash: []byte{0x01}},
+	)
+	require.NoError(t, err)
+	require.NotNil(t, receipt)
+	require.NotContains(t, selected, fixture.mempool[0])
+	require.NotContains(t, provider.validated, fixture.mempool[0].Hash)
+	require.Equal(t, closure.raw, provider.closure)
+}
+
+// leiosBoundReceipt matches an announcement only under the certified closure
+// it was minted with, which is how the ledger's receipt binds one.
+type leiosBoundReceipt struct {
+	closure [][]byte
+}
+
+func (r *leiosBoundReceipt) MatchesLeiosAnnouncement(
+	ctx context.Context,
+	_ lcommon.BlockHeader,
+	_ []byte,
+	_ [][]byte,
+) bool {
+	return slices.EqualFunc(
+		LeiosCertifiedClosureFromContext(ctx), r.closure, bytes.Equal,
+	)
+}
+
+// leiosBindingProvider mints a leiosBoundReceipt under the closure the
+// selection context carries.
+type leiosBindingProvider struct {
+	*leiosClosureProvider
+	minted *leiosBoundReceipt
+}
+
+func (p *leiosBindingProvider) WithPreparedLeiosSelection(
+	ctx context.Context,
+	parent []byte,
+	slot uint64,
+	fn func(
+		func([]byte, map[utxoref.Key]struct{}, map[utxoref.Key]lcommon.Utxo) (lcommon.Transaction, error),
+		TxRefScriptSizeFunc,
+		func([]byte) error,
+		func() bool,
+	) error,
+) (LeiosValidationReceipt, error) {
+	if _, err := p.leiosClosureProvider.WithPreparedLeiosSelection(
+		ctx, parent, slot, fn,
+	); err != nil {
+		return nil, err
+	}
+	p.minted = &leiosBoundReceipt{
+		closure: LeiosCertifiedClosureFromContext(ctx),
+	}
+	return p.minted, nil
+}
+
+// A ranking block that certifies its parent's endorser block and announces a
+// new one hands its own announcement validator the selection receipt together
+// with the certified closure, so the announcement is accepted from
+// the receipt and the full endorser-block validation is never reached.
+func TestCheckAndForgeProductionReusesReceiptForCertifyingAnnouncement(
+	t *testing.T,
+) {
+	t.Parallel()
+	fixture := newLeiosClosureRebaseFixture(t)
+	expectedClosure, err := newLeiosCertifiedClosure(fixture.closureRaw)
+	require.NoError(t, err)
+	creds := setupTestCredentials(t)
+	block := newForgerTestBlock(10, 2)
+	builder := &forgerTestBuilder{block: block, cbor: block.cbor}
+	broadcaster := &forgerTestBroadcaster{}
+	ebHash := lcommon.NewBlake2b256(bytes.Repeat([]byte{0x33}, 32))
+	rbHash := lcommon.NewBlake2b256(bytes.Repeat([]byte{0x44}, 32))
+	cert := &lcommon.LeiosEbCertificate{
+		SlotNo:              9,
+		EndorserBlockHash:   ebHash,
+		Signers:             []byte{0x80},
+		AggregatedSignature: make([]byte, lcommon.LeiosBlsSignatureSize),
+	}
+	provider := &leiosBindingProvider{
+		leiosClosureProvider: &leiosClosureProvider{
+			leiosOverlayValidator: fixture.validator,
+		},
+	}
+	caster := &forgerTestLeiosCaster{}
+	validations := 0
+	fullValidations := 0
+	var announcedClosure [][]byte
+	var announcedReceipt LeiosValidationReceipt
+	forger, err := NewBlockForger(ForgerConfig{
+		Mode:             ModeProduction,
+		Logger:           slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Credentials:      creds,
+		LeaderChecker:    forgerTestLeader{},
+		BlockBuilder:     builder,
+		BlockBroadcaster: broadcaster,
+		SlotClock: forgerTestSlotClock{
+			currentSlot:       10,
+			chainTipSlot:      9,
+			chainTipHash:      rbHash.Bytes(),
+			slotsPerKESPeriod: 100,
+		},
+		LeiosCertificateProvider: &forgerTestLeiosCerts{
+			closureTxs:   fixture.closureRaw,
+			closureTxsOK: true,
+			eligible: []LeiosCertifiedEndorserBlock{{
+				SlotNo:            9,
+				EndorserBlockHash: ebHash,
+				Certificate:       cert,
+				AnnouncingRbHash:  rbHash,
+			}},
+		},
+		LeiosCertificationTimingChecker: forgerTestCertTiming{},
+		LeiosParentAnnouncementProvider: &forgerTestLeiosParentAnnouncement{
+			rbHash: rbHash, hash: ebHash, ok: true,
+		},
+		EraParams: &mockPParamsProvider{
+			pparams: &conway.ConwayProtocolParameters{},
+		},
+		LeiosProduceChecker: &forgerTestLeiosChecker{allowed: true},
+		LeiosEBBroadcaster:  caster,
+		LeiosTxValidator:    provider,
+		// Stands in for the node's validator: a receipt that matches the
+		// announcement replaces full validation, anything else falls back.
+		LeiosAnnouncementValidator: func(
+			ctx context.Context,
+			header lcommon.BlockHeader,
+		) error {
+			validations++
+			announcedClosure = LeiosCertifiedClosureFromContext(ctx)
+			announcedReceipt = LeiosValidationReceiptFromContext(ctx)
+			if announcedReceipt == nil ||
+				!announcedReceipt.MatchesLeiosAnnouncement(
+					ctx, header, header.PrevHash().Bytes(), caster.txBodies,
+				) {
+				fullValidations++
+			}
+			return nil
+		},
+		LeiosMempool: forgerTestMempoolProvider{txs: fixture.mempool},
+		PromRegistry: prometheus.NewRegistry(),
+	})
+	require.NoError(t, err)
+
+	require.NoError(t, forger.checkAndForgeProduction(t.Context()))
+
+	require.Same(t, cert, builder.leiosData.Certificate)
+	require.NotNil(t, builder.leiosData.Announcement)
+	require.NotContains(
+		t,
+		caster.txBodies,
+		fixture.closureRaw[0],
+		"the closure transaction is never re-selected",
+	)
+	require.Equal(t, 1, provider.sessions)
+	require.Equal(t, expectedClosure.raw, provider.closure)
+	require.NotNil(t, provider.minted)
+	require.Equal(t, 1, validations)
+	require.Same(t, provider.minted, announcedReceipt)
+	require.Equal(t, expectedClosure.raw, announcedClosure)
+	require.Zero(t, fullValidations)
 }

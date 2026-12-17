@@ -1052,6 +1052,7 @@ func (s *Store) dbFromTxn(
 	if sqlTransaction.finished || sqlTransaction.tx == nil {
 		return nil, nil, types.ErrNilTxn
 	}
+	sqlTransaction.calls++
 	db := s.instrumentedQueryer(sqlTransaction.tx)
 	if acc := sqlTransaction.overlayAccumulator; acc != nil &&
 		(acc.overlay != nil || acc.replay != nil) {
@@ -1301,6 +1302,15 @@ type sqlTxn struct {
 	// offsets names the CBOR entries the rows are written with; see
 	// SetCborOffsets.
 	offsets types.CborOffsetSource
+
+	// calls counts every store call that can change what this transaction
+	// reads: each dbFromTxn, each savepoint statement, and each accumulator
+	// binding. A path that issues a statement on tx or queues work for it
+	// must count here too, or a credit may reuse a claim's stale reads;
+	// foldReads and foldReadsAt are explained at stashFoldReads.
+	calls       uint64
+	foldReads   *foldReads
+	foldReadsAt uint64
 }
 
 func (t *sqlTxn) Commit() error {
@@ -1402,6 +1412,7 @@ func (t *sqlTxn) execSavepoint(operation, name string) error {
 	// above and quoted by the dialect.
 	statement := operation + " " + //nolint:gosec
 		t.owner.dialect.QuoteIdentifier(name)
+	t.calls++
 	if _, err := t.tx.ExecContext(context.Background(), statement); err != nil {
 		return fmt.Errorf("%s: %w", operation, err)
 	}
@@ -1449,6 +1460,10 @@ func (t *sqlTxn) bindBatch(accumulator *transactionBatchAccumulator) error {
 	if t.finished {
 		return types.ErrNilTxn
 	}
+	// Every call that queues work in an accumulator binds it first. The
+	// queued work reaches the database at a later flush or read barrier, not
+	// through dbFromTxn, so the binding counts as a call on txn.
+	t.calls++
 	if t.batchBefore == nil {
 		t.batchBefore = make(
 			map[*transactionBatchAccumulator]transactionBatchCheckpoint,
@@ -1464,6 +1479,10 @@ func (t *sqlTxn) bindBatch(accumulator *transactionBatchAccumulator) error {
 	return nil
 }
 
+// setOverlayAccumulator does not count as a call: every caller has already
+// bound the accumulator with bindBatch, which counts, and the overlay's
+// queued writes reach the database only through a later dbFromTxn. A caller
+// that installs an overlay without binding first must count here.
 func (t *sqlTxn) setOverlayAccumulator(
 	accumulator *transactionBatchAccumulator,
 ) {

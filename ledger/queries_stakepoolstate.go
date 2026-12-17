@@ -119,10 +119,7 @@ func (ls *LedgerState) queryShelleyStakePoolState(
 	if err != nil {
 		return nil, err
 	}
-	includeBlsKey := false
-	if pv, err := GetProtocolVersion(pparams); err == nil {
-		includeBlsKey = pv.Major >= blsKeyMinProtocolMajor
-	}
+	tagSets, includeBlsKey := poolParamsEncoding(pparams)
 
 	effective, err := ls.ledgerDB().GetPoolRegistrationsEffectiveForEpoch(
 		keyHashes,
@@ -187,6 +184,7 @@ func (ls *LedgerState) queryShelleyStakePoolState(
 		params, err := stakePoolParamsFromRegistration(
 			reg,
 			networkID,
+			tagSets,
 			includeBlsKey,
 		)
 		if err != nil {
@@ -238,7 +236,7 @@ func (ls *LedgerState) queryShelleyStakePoolState(
 					Credential: hash,
 				})
 			}
-			set := cbor.NewSetType(credentials, true)
+			set := cbor.NewSetType(credentials, tagSets)
 			entry.Delegators = &set
 		}
 		if epochNo, ok := retiring[string(reg.PoolKeyHash)]; ok {
@@ -252,6 +250,7 @@ func (ls *LedgerState) queryShelleyStakePoolState(
 			future, err := stakePoolParamsFromRegistration(
 				next,
 				networkID,
+				tagSets,
 				includeBlsKey,
 			)
 			if err != nil {

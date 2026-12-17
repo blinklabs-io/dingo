@@ -604,17 +604,9 @@ func (s *Store) getStakeByPoolsAtSlot(
 	poolKeyHashes = dedupeByteSlices(poolKeyHashes)
 	for start := 0; start < len(poolKeyHashes); start += 400 {
 		end := min(start+400, len(poolKeyHashes))
-		query, args, err := s.historicalStakeCTE(
-			ctx,
-			db,
-			slot,
-			boundarySlot,
-			incomingEraID,
-			expiryEpoch,
-			inactivityPeriod,
-			"active_delegation.pool_key_hash IN ("+
-				bindPlaceholders(end-start)+")",
-			byteSliceArgs(poolKeyHashes[start:end]),
+		query, args, err := s.historicalPoolStakeCTE(
+			ctx, db, poolKeyHashes[start:end], slot, boundarySlot,
+			incomingEraID, expiryEpoch, inactivityPeriod,
 		)
 		if err != nil {
 			return nil, nil, err
@@ -899,17 +891,9 @@ func (s *Store) getRewardStakeInputsForPools(
 	ret := []*models.RewardStakeInput{}
 	for start := 0; start < len(poolKeyHashes); start += 400 {
 		end := min(start+400, len(poolKeyHashes))
-		query, args, err := s.historicalStakeCTE(
-			ctx,
-			db,
-			slot,
-			boundarySlot,
-			incomingEraID,
-			expiryEpoch,
-			inactivityPeriod,
-			"active_delegation.pool_key_hash IN ("+
-				bindPlaceholders(end-start)+")",
-			byteSliceArgs(poolKeyHashes[start:end]),
+		query, args, err := s.historicalPoolStakeCTE(
+			ctx, db, poolKeyHashes[start:end], slot, boundarySlot,
+			incomingEraID, expiryEpoch, inactivityPeriod,
 		)
 		if err != nil {
 			return nil, err
@@ -1214,6 +1198,89 @@ active_delegator_stake AS (
 	query += `
 )`
 	return query, args, nil
+}
+
+// historicalPoolStakeCTE restricts history reconstruction to credentials that
+// have ever named a requested pool. Their entire history is still ranked: a
+// later move to another pool or deregistration must supersede an earlier match.
+func (s *Store) historicalPoolStakeCTE(
+	ctx context.Context,
+	db queryer,
+	pools [][]byte,
+	slot, boundarySlot uint64,
+	incomingEraID *uint,
+	expiryEpoch, inactivityPeriod uint64,
+) (string, []any, error) {
+	poolArgs := byteSliceArgs(pools)
+	if s.dialect.Name() != "sqlite" {
+		return s.historicalStakeCTE(
+			ctx,
+			db,
+			slot,
+			boundarySlot,
+			incomingEraID,
+			expiryEpoch,
+			inactivityPeriod,
+			"active_delegation.pool_key_hash IN ("+bindPlaceholders(
+				len(pools),
+			)+")",
+			poolArgs,
+		)
+	}
+	parts := make([]string, 0, len(historicalDelegationSources)+2)
+	for _, source := range historicalDelegationSources {
+		parts = append(
+			parts,
+			`SELECT candidate.credential_tag, candidate.staking_key
+FROM requested_pools wanted CROSS JOIN `+source.table+` candidate
+WHERE candidate.pool_key_hash = wanted.pool_key_hash`,
+		)
+	}
+	parts = append(
+		parts,
+		`SELECT candidate.credential_tag, candidate.staking_key
+FROM requested_pools wanted CROSS JOIN account candidate
+WHERE candidate.pool = wanted.pool_key_hash`,
+	)
+	// The baseline has no pool index. Let it scan once and probe the small
+	// requested relation, instead of forcing a scan for every requested pool.
+	parts = append(
+		parts,
+		`SELECT candidate.credential_tag, candidate.staking_key
+FROM account_import_baseline candidate JOIN requested_pools wanted
+ON candidate.pool = wanted.pool_key_hash`,
+	)
+	query, args, err := s.historicalStakeScopedCTE(
+		ctx,
+		db,
+		slot,
+		boundarySlot,
+		incomingEraID,
+		expiryEpoch,
+		inactivityPeriod,
+		strings.Join(parts, " UNION "),
+		nil,
+		"active_delegation.pool_key_hash IN (SELECT pool_key_hash FROM requested_pools)",
+		nil,
+	)
+	if err != nil {
+		return "", nil, err
+	}
+	values := make([]string, len(pools))
+	for i := range values {
+		values[i] = "(?)"
+	}
+	// Binding the pool relation once keeps parameter use within the existing
+	// chunk bound even when the pointer branch references the filter again.
+	query = "WITH requested_pools(pool_key_hash) AS (VALUES " + strings.Join(
+		values,
+		",",
+	) + "), " +
+		strings.TrimPrefix(
+			strings.TrimSpace(query),
+			"WITH ",
+		)
+	return query, append(poolArgs, args...), nil
 }
 
 // byteSliceArgs binds a chunk of credential or pool hashes as query arguments.
@@ -1684,10 +1751,9 @@ func noHistorySQL(alias string, tables []string) string {
 // function for why the denominator must not be enumerated from the active pool
 // set.
 //
-// It reconstructs from the same CTE the stake fetch uses, with the pool
-// predicate relaxed to "has a delegation at all", and applies neither the
-// expiry nor the inactivity gate: the result only widens the set of pools the
-// stake fetch is asked about, and that fetch applies both.
+// Enumerating before the stake joins preserves credentials without UTxOs.
+// Pointer stake adds rows only for these same credentials, so it cannot add
+// another pool. Expiry and inactivity remain the stake fetch's responsibility.
 func (s *Store) GetEpochBoundaryDelegatedPoolKeyHashes(
 	snapshotSlot uint64,
 	boundarySlot uint64,
@@ -1718,7 +1784,8 @@ func (s *Store) GetEpochBoundaryDelegatedPoolKeyHashes(
 		return nil, err
 	}
 	rows, err := db.QueryContext(ctx, query+`
-SELECT DISTINCT pool_key_hash FROM active_delegator_stake`, args...)
+SELECT DISTINCT pool_key_hash FROM active_delegation
+WHERE pool_key_hash IS NOT NULL`, args...)
 	if err != nil {
 		return nil, fmt.Errorf(
 			"GetEpochBoundaryDelegatedPoolKeyHashes: %w",

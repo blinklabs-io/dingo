@@ -60,6 +60,18 @@ func (a *NodeAdapter) tipBlock(ctx context.Context) (models.Block, error) {
 	)
 }
 
+// tipBlockID resolves the stored ID of the IndexerDB tip block within txn. A
+// tip the block store no longer holds is the window a rollback leaves before
+// the indexer publishes the lower tip, so it wraps ErrTipBlockUnavailable
+// rather than reading as a block the caller named that does not exist.
+func tipBlockID(txn *database.Txn, tip ocommon.Point) (uint64, error) {
+	id, err := database.BlockIDByPointMetadataTxn(txn, tip)
+	if errors.Is(err, models.ErrBlockNotFound) {
+		return 0, fmt.Errorf("%w: %w", ErrTipBlockUnavailable, err)
+	}
+	return id, err
+}
+
 func retryTipBlock(
 	ctx context.Context,
 	backoff time.Duration,
@@ -146,7 +158,7 @@ func (a *NodeAdapter) neighborsOf(
 		if len(tip.Point.Hash) == 0 {
 			return []models.Block{}, 0, nil
 		}
-		tipID, err = database.BlockIDByPointMetadataTxn(txn, tip.Point)
+		tipID, err = tipBlockID(txn, tip.Point)
 		if err != nil {
 			return nil, 0, fmt.Errorf("resolve chain tip: %w", err)
 		}

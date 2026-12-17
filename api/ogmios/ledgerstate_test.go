@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 )
@@ -34,6 +35,18 @@ type fakeLedgerState struct {
 	point  ChainPoint
 	epoch  uint64
 	failed error
+
+	pparams  ProtocolParameters
+	pots     TreasuryAndReserves
+	nonces   Nonces
+	stake    []PoolStake
+	rewards  []ProjectedReward
+	requests []ProjectedRewardsRequest
+
+	pools        []StakePool
+	poolRequests []StakePoolsRequest
+	performances StakePoolsPerformances
+	opcerts      map[lcommon.Blake2b224]uint64
 
 	mu     sync.Mutex
 	closed int
@@ -76,6 +89,60 @@ func (f *fakeLedgerState) EraSummaries(context.Context) ([]EraSummary, error) {
 			},
 		},
 	}, f.failed
+}
+
+func (f *fakeLedgerState) ProtocolParameters(
+	context.Context,
+) (ProtocolParameters, error) {
+	return f.pparams, f.failed
+}
+
+func (f *fakeLedgerState) TreasuryAndReserves(
+	context.Context,
+) (TreasuryAndReserves, error) {
+	return f.pots, f.failed
+}
+
+func (f *fakeLedgerState) Nonces(context.Context) (Nonces, error) {
+	return f.nonces, f.failed
+}
+
+func (f *fakeLedgerState) LiveStakeDistribution(
+	context.Context,
+) ([]PoolStake, error) {
+	return f.stake, f.failed
+}
+
+func (f *fakeLedgerState) ProjectedRewards(
+	_ context.Context,
+	request ProjectedRewardsRequest,
+) ([]ProjectedReward, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.requests = append(f.requests, request)
+	return f.rewards, f.failed
+}
+
+func (f *fakeLedgerState) StakePools(
+	_ context.Context,
+	request StakePoolsRequest,
+) ([]StakePool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.poolRequests = append(f.poolRequests, request)
+	return f.pools, f.failed
+}
+
+func (f *fakeLedgerState) StakePoolsPerformances(
+	context.Context,
+) (StakePoolsPerformances, error) {
+	return f.performances, f.failed
+}
+
+func (f *fakeLedgerState) OperationalCertificates(
+	context.Context,
+) (map[lcommon.Blake2b224]uint64, error) {
+	return f.opcerts, f.failed
 }
 
 func (f *fakeLedgerState) Close() {

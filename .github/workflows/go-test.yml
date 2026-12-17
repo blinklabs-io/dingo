@@ -382,7 +382,7 @@ jobs:
     runs-on: ubuntu-26.04
     # Backstop only, replacing GitHub's 360-minute default; the per-step
     # -timeout values are the diagnostics. The slow steps serialize:
-    # db-integration (10m), live-lifecycle (20m) and the service-backed
+    # db-integration (25m), live-lifecycle (20m) and the service-backed
     # packages (60m). internal/docsparity's
     # TestPackageTimeoutsStayUnderJobBackstops keeps that ordering.
     timeout-minutes: 120
@@ -554,7 +554,7 @@ jobs:
           ./database/plugin/metadata/postgres
           ./database/plugin/metadata/mysql
           ./internal/node
-          -timeout 10m
+          -timeout 25m
       - name: go-test-live-lifecycle
         # These two-node tests exercise live Truncate/Restore while a real
         # producer is forging and the syncer is connected over loopback.

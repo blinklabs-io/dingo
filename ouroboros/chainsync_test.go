@@ -7948,6 +7948,7 @@ func TestSubscribeChainsyncResyncClosesConnectionForFreshSyncReasons(
 		event.ChainsyncResyncReasonFutureHeaderAdmissionRecovery,
 		event.ChainsyncResyncReasonDisconnectedHeaderAdmission,
 		event.ChainsyncResyncReasonForecastHorizonNoWork,
+		event.ChainsyncResyncReasonForecastHorizonNoProgress,
 		event.ChainsyncResyncReasonBehindLocalTip,
 	}
 	for _, reason := range reasons {
@@ -8108,6 +8109,49 @@ func TestSubscribeChainsyncResyncDeniesDivergentPeer(t *testing.T) {
 		t,
 		func() bool {
 			return peerGov.IsDenied(remoteAddr.String())
+		},
+		2*time.Second,
+		20*time.Millisecond,
+	)
+}
+
+// A forecast-horizon replay that made no progress ends in the same deny as
+// the K paths, so the peer is not redialed straight back into the loop.
+func TestSubscribeChainsyncResyncDeniesForecastNoProgressPeer(t *testing.T) {
+	t.Parallel()
+
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	bus := event.NewEventBus(nil, logger)
+	defer bus.Close()
+
+	peerGov := peergov.NewPeerGovernor(peergov.PeerGovernorConfig{
+		Logger: logger,
+	})
+	o := newOuroboros(OuroborosConfig{
+		EventBus: bus,
+		Logger:   logger,
+	})
+	o.eventBus = bus
+	o.peerGov = peerGov
+	o.SubscribeChainsyncResync(t.Context())
+
+	connId := newTestConnId("127.0.0.1:3001", "10.0.0.2:3001")
+	bus.Publish(
+		event.ChainsyncResyncEventType,
+		event.NewEvent(
+			event.ChainsyncResyncEventType,
+			event.ChainsyncResyncEvent{
+				ConnectionId: connId,
+				Reason: event.
+					ChainsyncResyncReasonForecastHorizonNoProgress,
+			},
+		),
+	)
+
+	require.Eventually(
+		t,
+		func() bool {
+			return peerGov.IsDenied(connId.RemoteAddr.String())
 		},
 		2*time.Second,
 		20*time.Millisecond,
