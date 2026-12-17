@@ -59,13 +59,13 @@ var certificateSerdeShape = serdeField{kind: serdeObject, fields: []serdeField{
 	}},
 	{name: "protocol_message", kind: serdeObject, fields: []serdeField{
 		{name: "message_parts", kind: serdeStringMap},
-		// serde(default): may be absent, but not null. Only the legacy
-		// scheme exists outside Mithril's SNARK builds.
+		// serde(default): may be absent, but not null. "rigid" exists only
+		// in Mithril's SNARK builds.
 		{
 			name:   "hash_scheme",
 			kind:   serdeString,
 			absent: true,
-			values: []string{"legacy"},
+			values: []string{hashSchemeLegacy, hashSchemeRigid},
 		},
 	}},
 	{name: "signed_message", kind: serdeString},

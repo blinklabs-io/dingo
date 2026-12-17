@@ -303,6 +303,9 @@ func (m CertificateMetadata) ComputeHash() (string, error) {
 // certificate.
 type ProtocolMessage struct {
 	MessageParts map[string]string `json:"message_parts"`
+	// HashScheme selects how ComputeHash digests the message: empty or
+	// "legacy" for the original scheme, "rigid" for the fixed-layout scheme.
+	HashScheme string `json:"hash_scheme,omitempty"`
 }
 
 // MarshalJSON writes message parts as an object even when there are none:
@@ -312,9 +315,14 @@ func (p ProtocolMessage) MarshalJSON() ([]byte, error) {
 	if parts == nil {
 		parts = map[string]string{}
 	}
+	scheme := p.HashScheme
+	if scheme == hashSchemeLegacy {
+		scheme = ""
+	}
 	return json.Marshal(struct {
 		MessageParts map[string]string `json:"message_parts"`
-	}{parts})
+		HashScheme   string            `json:"hash_scheme,omitempty"`
+	}{parts, scheme})
 }
 
 // UnmarshalJSON decodes the message parts, failing once they exceed
@@ -322,11 +330,13 @@ func (p ProtocolMessage) MarshalJSON() ([]byte, error) {
 func (p *ProtocolMessage) UnmarshalJSON(data []byte) error {
 	var aux struct {
 		MessageParts boundedMessageParts `json:"message_parts"`
+		HashScheme   string              `json:"hash_scheme"`
 	}
 	if err := json.Unmarshal(data, &aux); err != nil {
 		return err
 	}
 	p.MessageParts = aux.MessageParts
+	p.HashScheme = aux.HashScheme
 	return nil
 }
 
@@ -377,13 +387,23 @@ func (m *boundedMessageParts) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// ComputeHash matches the upstream Mithril protocol-message hash.
+// ComputeHash matches the upstream Mithril protocol-message hash for the
+// message's hash scheme.
 func (p ProtocolMessage) ComputeHash() string {
+	if p.HashScheme == hashSchemeRigid {
+		return p.computeRigidHash()
+	}
+	return hex.EncodeToString(p.legacyDigest(nil))
+}
+
+// legacyDigest hashes the message parts in upstream enum order, leaving out
+// the keys in skip.
+func (p ProtocolMessage) legacyDigest(skip []string) []byte {
 	hasher := sha256.New()
 	seenKeys := make(map[string]struct{}, len(p.MessageParts))
 	for _, key := range protocolMessageHashOrder {
 		value, ok := p.MessageParts[key]
-		if !ok {
+		if !ok || slices.Contains(skip, key) {
 			continue
 		}
 		hasher.Write([]byte(key))
@@ -392,7 +412,7 @@ func (p ProtocolMessage) ComputeHash() string {
 	}
 	remainingKeys := make([]string, 0, len(p.MessageParts)-len(seenKeys))
 	for key := range p.MessageParts {
-		if _, ok := seenKeys[key]; ok {
+		if _, ok := seenKeys[key]; ok || slices.Contains(skip, key) {
 			continue
 		}
 		remainingKeys = append(remainingKeys, key)
@@ -402,7 +422,7 @@ func (p ProtocolMessage) ComputeHash() string {
 		hasher.Write([]byte(key))
 		hasher.Write([]byte(p.MessageParts[key]))
 	}
-	return hex.EncodeToString(hasher.Sum(nil))
+	return hasher.Sum(nil)
 }
 
 var protocolMessageHashOrder = []string{
