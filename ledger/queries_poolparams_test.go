@@ -181,6 +181,48 @@ func TestQueryStakePoolParams_WireEncoding(t *testing.T) {
 	require.Equal(t, hex.EncodeToString(want), hex.EncodeToString(gotCbor))
 }
 
+// TestQueryStakePoolParams_OwnersSetTagFollowsProtocolVersion pins the owner
+// set encoding to the protocol version: a plain array below version 9, where
+// the era decoder refuses the tag 258, and a tagged set from 9 on.
+func TestQueryStakePoolParams_OwnersSetTagFollowsProtocolVersion(
+	t *testing.T,
+) {
+	t.Parallel()
+	owners := "82" +
+		"581c" + strings.Repeat("33", 28) +
+		"581c" + strings.Repeat("44", 28)
+	for _, tc := range []struct {
+		major uint
+		tag   string
+	}{{7, ""}, {8, ""}, {9, "d90102"}, {10, "d90102"}} {
+		db := newTestDB(t)
+		ls := newPoolDistr2Ledger(t, db)
+		ls.config.CardanoNodeConfig = newTestEraHistoryCfg(t)
+		setStakePoolParamsLiveState(ls, 0, 0, 10)
+		pp := &conway.ConwayProtocolParameters{}
+		pp.ProtocolVersion.Major = tc.major
+		ls.currentPParams = pp
+		ls.publishSnapshotsLocked()
+		pool := repeatedBytes(28, 0x11)
+		seedStakePoolParamsPool(t, ls, pool, 0)
+
+		got, err := ls.Query(
+			t.Context(),
+			stakePoolParamsQuery(pool),
+			QueryPoint{},
+		)
+		require.NoError(t, err)
+		gotCbor, err := cbor.Encode(got)
+		require.NoError(t, err)
+		require.Contains(
+			t,
+			hex.EncodeToString(gotCbor),
+			"581de0"+strings.Repeat("22", 28)+tc.tag+owners+"82",
+			"pv %d", tc.major,
+		)
+	}
+}
+
 // TestQueryStakePoolParams_ScriptRewardAccount checks the reward account
 // header carries the credential type stored at registration.
 func TestQueryStakePoolParams_ScriptRewardAccount(t *testing.T) {
