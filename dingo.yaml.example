@@ -1574,8 +1574,9 @@
     # File holding the signer's own Mithril signing key. It is created on
     # first start; keep it, since the aggregator registers its public key.
     # stmKey: "/path/to/mithril-signer.key"
-    # Aggregator to register with and submit to. If empty, aggregatorUrl is
-    # used, then the network default.
+    # Aggregator to register with and submit to. It must serve the reference
+    # Mithril aggregator API, which Dingo's own aggregator does not. If empty,
+    # aggregatorUrl is used, then the network default.
     # aggregatorEndpoint: ""
   # Snapshot production and serving: 'dingo mithril snapshot create --db-dir
   # <cardano-node db>' writes a Mithril snapshot artifact to artifactStore, and

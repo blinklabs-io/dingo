@@ -420,17 +420,19 @@ shared KES state. A remote KES agent moves signing authority behind an
 explicit signing interface without moving block validation out of the node.
 
 A pool's Mithril signer registers an STM key bound to the pool by its KES key
-and signs each epoch's Mithril stake distribution for an aggregator. The
-message it signs commits to the next epoch's signer set, so the signer does
-not take that set from the aggregator on trust: each signer's key must carry
-its pool's operational certificate and KES signature and a valid proof of
-possession, and each stake must equal the leader-election stake the node's own
-ledger gives the pool; a key may appear under one pool only. The signer
+and signs each epoch's Mithril stake distribution for an aggregator that
+serves the reference Mithril aggregator API; Dingo's own aggregator does not.
+The message it signs commits to the next epoch's signer set, so the signer
+does not take that set from the aggregator on trust: each signer's key must
+carry its pool's operational certificate and KES signature and a valid proof
+of possession, and each stake must equal the leader-election stake the node's
+own ledger gives the pool; a key may appear under one pool only. The signer
 re-reads its key files before each registration, so a KES or operational
-certificate rotation takes effect without a restart. The signer package depends on the node, so the command
-layer supplies it as a node service; services start after the block producer
-and stop before storage closes; a service whose stop outlives a live
-restore's deadline stays on the node's drain list until it has stopped.
+certificate rotation takes effect without a restart. The signer package
+depends on the node, so the command layer supplies it as a node service;
+services start after the block producer and stop before storage closes; a
+service whose stop outlives a live restore's deadline stays on the node's
+drain list until it has stopped.
 
 Consensus provider identity is part of network and database compatibility.
 An alternative algorithm must use a distinct identity and prevent incompatible

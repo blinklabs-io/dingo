@@ -2472,7 +2472,9 @@ type MithrilSignerConfig struct {
 	// database restore empties.
 	STMKey string `yaml:"stmKey"             envconfig:"DINGO_MITHRIL_SIGNER_STM_KEY"`
 	// AggregatorEndpoint is the aggregator the signer registers and submits
-	// to. If empty, mithril.aggregatorUrl is used, then the network default.
+	// to. It must serve the reference Mithril aggregator API, which Dingo's
+	// own aggregator does not. If empty, mithril.aggregatorUrl is used, then
+	// the network default.
 	AggregatorEndpoint string `yaml:"aggregatorEndpoint" envconfig:"DINGO_MITHRIL_SIGNER_AGGREGATOR_ENDPOINT"`
 }
 
