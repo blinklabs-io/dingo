@@ -171,3 +171,46 @@ func TestRewardProvenanceOfABootstrapRoundOnASeededGenesis(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint64(1_000), provenance.Snapshot.TotalActiveStake)
 }
+
+// The first Shelley round of a network that starts in Byron has a Byron
+// performance epoch; provenance reads it as the boundary does, from the first
+// Shelley epoch with an empty snapshot.
+func TestRewardProvenanceOfTheFirstShelleyRoundAfterByron(t *testing.T) {
+	t.Parallel()
+	const (
+		firstShelley = uint64(4)
+		epochLength  = 21_600
+	)
+	ls, db := newRewardCalculationTestLedger(t)
+	for epoch := range firstShelley {
+		require.NoError(t, seedDB(t, db).SetEpoch(
+			epoch*epochLength, epoch, nil, nil, nil, nil,
+			eras.ByronEraDesc.Id, 1, epochLength, nil,
+		))
+	}
+	require.NoError(t, seedDB(t, db).SetEpoch(
+		firstShelley*epochLength, firstShelley, nil, nil, nil, nil,
+		eras.ShelleyEraDesc.Id, 1, epochLength, nil,
+	))
+	pparams, err := cbor.Encode(&shelley.ShelleyProtocolParameters{
+		NOpt: 10, A0: rewardCalcRat(1, 2), Rho: rewardCalcRat(3, 1000),
+		Tau: rewardCalcRat(1, 5), Decentralization: rewardCalcRat(1, 1),
+		ProtocolMajor: 2,
+	})
+	require.NoError(t, err)
+	require.NoError(t, seedDB(t, db).SetPParams(
+		pparams, firstShelley*epochLength, firstShelley,
+		eras.ShelleyEraDesc.Id, nil,
+	))
+	require.NoError(t, seedDB(t, db).SaveRewardAdaPots(&models.RewardAdaPots{
+		Epoch: firstShelley, Reserves: 100_000_000,
+		CapturedSlot: firstShelley * epochLength,
+	}, nil))
+	provenance, err := rewardProvenanceAt(t, ls, firstShelley, 100_010_000)
+	require.NoError(t, err)
+	require.Empty(t, provenance.Snapshot.Pools)
+	// d = 1 makes eta 1: floor(3/1000 * reserves), a fifth of it to the
+	// treasury, as the boundary applies.
+	require.Equal(t, uint64(300_000), provenance.Result.Incentives)
+	require.Equal(t, uint64(60_000), provenance.Result.TreasuryTax)
+}

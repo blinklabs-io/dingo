@@ -62,6 +62,21 @@ func (e *Engine) RewardProvenance(
 			ErrRewardProvenanceUnavailable, epoch,
 		)
 	}
+	// On a network that starts in Byron, the first two Shelley rounds have
+	// part of their basis in Byron and run on an empty snapshot, as the
+	// boundary runs them: the first wholly on the first Shelley epoch with no
+	// blocks, the second on its own performance and pots epochs.
+	byronPerformance, byronSnapshot, _, err := e.byronBasisRound(
+		txn, newEpoch,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if byronPerformance {
+		epochs = StakeRewardEpochs{
+			Snapshot: epoch, Performance: epoch, Pots: epoch, Bootstrap: true,
+		}
+	}
 	ldb := e.ledgerDB()
 	pots, err := ldb.GetRewardAdaPots(epochs.Pots, txn)
 	if err != nil {
@@ -97,15 +112,18 @@ func (e *Engine) RewardProvenance(
 	// seeds the go snapshot; elsewhere that snapshot is still empty and the
 	// boundary pays them nothing. They report the snapshot the boundary uses:
 	// the genesis one, or none with the blocks the epoch counted.
-	warmGenesis := false
-	if epochs.Bootstrap {
-		warmGenesis, err = e.SeedsGenesisStakeSnapshots(txn)
+	emptySnapshot := byronPerformance || byronSnapshot
+	countBlocks := byronSnapshot
+	if epochs.Bootstrap && !emptySnapshot {
+		warmGenesis, err := e.SeedsGenesisStakeSnapshots(txn)
 		if err != nil {
 			return nil, err
 		}
+		emptySnapshot = !warmGenesis
+		countBlocks = newEpoch > 1
 	}
-	if epochs.Bootstrap && !warmGenesis {
-		if newEpoch > 1 {
+	if emptySnapshot {
+		if countBlocks {
 			_, total, known, err := e.host.RewardBlockCounts(
 				txn, epochs.Performance, nil,
 			)
