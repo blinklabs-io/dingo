@@ -17,6 +17,8 @@ package ledger
 import (
 	"bytes"
 	"context"
+	"io"
+	"log/slog"
 	"math/big"
 	"strings"
 	"testing"
@@ -664,5 +666,33 @@ func TestQueryShelleyGovStateFirstEpochAfterByron(t *testing.T) {
 			[]byte{0x82, 0x02, 0x80},
 		)
 		require.Equal(t, want, got)
+	})
+}
+
+// A ledger that has published no state and has no epoch record has no era to
+// answer GetGovState in, which is an error, not a panic.
+func TestQueryShelleyGovStateRefusesWithoutAnEra(t *testing.T) {
+	t.Parallel()
+
+	db := newTestDB(t)
+	ls := &LedgerState{
+		db:         db,
+		currentEra: eras.ConwayEraDesc,
+		config: LedgerStateConfig{
+			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		},
+	}
+	fxAttachLedgerDB(t, ls)
+	attachQueryLiveUtxoSet(t, ls, db)
+
+	require.NotPanics(t, func() {
+		_, err := ls.queryShelleyLeaf(
+			context.Background(),
+			&olocalstatequery.ShelleyGovStateQuery{},
+			QueryPoint{},
+			nil,
+			0,
+		)
+		require.Error(t, err)
 	})
 }

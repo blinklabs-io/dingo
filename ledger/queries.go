@@ -1636,9 +1636,9 @@ func eraMismatchResult(queryEra, ledgerEra *eras.EraDesc) any {
 //
 // Not answered, so the call fails with ErrQueryNotAnswered:
 // ShelleyDebugEpochStateQuery and ShelleyDebugNewEpochStateQuery, which return
-// the whole epoch state in the ledger's encoding; ShelleyGovStateQuery when
-// the DRep dormancy streak of its boundary is not known;
-// ShelleySPOStakeDistrQuery and ShelleyGovStateQuery when a
+// the whole epoch state in the ledger's encoding; ShelleyGovStateQuery from
+// Conway on when the DRep dormancy streak of its boundary is not known;
+// ShelleySPOStakeDistrQuery, and ShelleyGovStateQuery from Conway on, when a
 // proposal was pending at a boundary that did not record the pool
 // distribution with its deposit; and the queries reading the
 // governance boundary snapshot when the live UTxO set does not hold it. Also

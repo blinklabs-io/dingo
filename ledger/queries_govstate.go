@@ -40,8 +40,10 @@ import (
 // withdrawals enacted in that pass change.
 const enactStateTreasury uint64 = 0
 
-// queryShelleyGovState answers GetGovState with the Conway governance state
-// at the query point: the proposals with their votes, the committee,
+// queryShelleyGovState answers GetGovState with the governance state of the
+// era at the query point. Before Conway that is the Shelley governance state
+// (queryClassicGovState). From Conway on it is the Conway governance state:
+// the proposals with their votes, the committee,
 // constitution, roots and protocol parameters, the parameters the next
 // boundary adopts, and the DRep pulser the boundary that opened the epoch
 // started, completed. The pulser's snapshot holds the proposals and votes as
@@ -61,19 +63,12 @@ func (ls *LedgerState) queryShelleyGovState(
 	}
 	// Before Conway the governance state is the Shelley one, which holds no
 	// committee, constitution or DRep state.
-	eraID, err := ls.queryHardFork(
-		ctx,
-		&olocalstatequery.HardForkQuery{
-			Query: &olocalstatequery.HardForkCurrentEraQuery{},
-		},
-		at,
-		txn,
-	)
+	era, err := ls.queryLedgerEra(ctx, at, txn)
 	if err != nil {
 		return nil, err
 	}
-	if id, ok := eraID.(uint); ok && isClassicGovStateEra(id) {
-		return ls.queryClassicGovState(ctx, at, txn, id)
+	if isClassicGovStateEra(era.Id) {
+		return ls.queryClassicGovState(ctx, at, txn, era.Id)
 	}
 	epoch, snapshot, err := ls.epochBoundarySnapshot(txn, at, "GetGovState")
 	if err != nil {
