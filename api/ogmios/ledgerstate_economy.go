@@ -394,7 +394,7 @@ func decodeCredentialLists(
 		// Ogmios reads each list into a set of JSON values before decoding
 		// its members, so the first member it rejects is the first in
 		// Aeson's Value order.
-		sortJSONSet(items)
+		items = sortJSONSet(items)
 		for _, item := range items {
 			var text string
 			if jsonKind(item) != "String" || json.Unmarshal(item, &text) != nil {
