@@ -103,7 +103,16 @@ func TestOgmiosRewardAccountsAskTheLedgerForEachPart(t *testing.T) {
 					scriptCred, keyCred,
 				}, q.Creds.Items())
 			case *olocalstatequery.ShelleyFilteredVoteDelegateesQuery:
-				require.Len(t, q.Credentials.Items(), 2)
+				require.ElementsMatch(t, []lcommon.Credential{
+					{
+						CredType:   lcommon.CredentialTypeScriptHash,
+						Credential: scriptCred.Bytes,
+					},
+					{
+						CredType:   lcommon.CredentialTypeAddrKeyHash,
+						Credential: keyCred.Bytes,
+					},
+				}, q.Credentials.Items())
 			}
 		}
 		if votes {
@@ -114,6 +123,19 @@ func TestOgmiosRewardAccountsAskTheLedgerForEachPart(t *testing.T) {
 			require.Equal(t, []string{"delegations", "deposits"}, asked)
 		}
 		require.Equal(t, want, got)
+	}
+}
+
+func TestOgmiosRewardAccountsNamingNoCredentialAskNothing(t *testing.T) {
+	t.Parallel()
+	state, backend := acquireTip(t, map[string]any{
+		"era": eras.ConwayEraDesc.Id,
+	})
+	got, err := state.RewardAccounts(t.Context(), nil)
+	require.NoError(t, err)
+	require.Empty(t, got.Deposits)
+	for _, asked := range backend.view(0).asked {
+		require.Contains(t, []string{"era", "point"}, ogmiosQueryName(asked))
 	}
 }
 

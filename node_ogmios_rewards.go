@@ -34,6 +34,11 @@ func (s *ogmiosLedgerState) RewardAccounts(
 	if err != nil {
 		return accounts, err
 	}
+	// The ledger reads an empty credential set as every account in some of
+	// these queries, so naming none is answered without asking it.
+	if len(credentials) == 0 {
+		return accounts, nil
+	}
 	stakeCreds := make([]olocalstatequery.StakeCredential, 0, len(credentials))
 	creds := make([]lcommon.Credential, 0, len(credentials))
 	for _, credential := range credentials {
