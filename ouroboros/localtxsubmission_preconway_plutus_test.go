@@ -1799,3 +1799,50 @@ func TestPreConwayUnencodableSiblingKeepsReply(t *testing.T) {
 		})
 	}
 }
+
+// TestPreConwayUnresolvedDelegatesKeepWitnessReply checks that an update
+// proposal whose genesis delegates the ledger state cannot resolve still
+// replies the missing witnesses that can be derived, here the payment key.
+func TestPreConwayUnresolvedDelegatesKeepWitnessReply(t *testing.T) {
+	t.Parallel()
+	genesisKey := lcommon.NewBlake2b224(bytes.Repeat([]byte{0x61}, 28))
+	signer := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x46}, ed25519.SeedSize))
+	for _, era := range preConwayEras() {
+		t.Run(era.name, func(t *testing.T) {
+			t.Parallel()
+			in := preConwayTestInput(0x01)
+			ls := preConwayTestLedger(t, preConwayTestUtxo{in, 5_000_000})
+			tx := preConwayTx(t, era, preConwayTxSpec{
+				inputs: []shelley.ShelleyTransactionInput{in},
+				outputs: func(fee uint64) []any {
+					return []any{preConwayTestOutput(0, 5_000_000-fee)}
+				},
+				extra: map[uint]any{6: []any{
+					map[cbor.ByteString]map[uint]any{
+						cbor.NewByteString(genesisKey.Bytes()): {0: uint64(44)},
+					},
+					uint64(10),
+				}},
+				signer: signer,
+			})
+			failures := preConwayReplyFailures(t, era, tx, ls, era.pparams())
+			var missing []any
+			for _, failure := range failures {
+				body := preConwayUtxowBody(t, failure)
+				if era.id >= gledger.EraIdAlonzo {
+					body = preConwayAlonzoUtxow(t, era.id, failure)
+					if len(body) == 2 && body[0] == uint64(0) {
+						body, _ = body[1].([]any)
+					}
+				}
+				if len(body) == 2 && body[0] == uint64(1) {
+					missing, _ = body[1].([]any)
+				}
+			}
+			require.Equal(t,
+				preConwayEncoded(t, []any{preConwayTestKeyHash().Bytes()}),
+				preConwayEncoded(t, missing),
+				"failures %v", failures)
+		})
+	}
+}

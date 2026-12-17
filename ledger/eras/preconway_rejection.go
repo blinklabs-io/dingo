@@ -98,11 +98,15 @@ func preConwayRuleFailureDetail(
 			return detail
 		}
 		// An update proposal also needs its genesis delegates' witnesses
-		// (Shelley/UTxO.hs, witsVKeyNeededGenDelegs).
+		// (Shelley/UTxO.hs, witsVKeyNeededGenDelegs). When the ledger state
+		// cannot resolve them, the witnesses derived so far are reported.
 		missing, ok := errors.AsType[*MissingVKeyWitnessesError](detail)
+		if !ok {
+			return detail
+		}
 		unsigned, found := unsignedUpdateDelegates(tx, slot, ls)
-		if !ok || !found {
-			return err
+		if !found {
+			return missing
 		}
 		missing.KeyHashes = sortedHashSet(append(missing.KeyHashes, unsigned...))
 		return missing
