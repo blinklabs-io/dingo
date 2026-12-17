@@ -300,6 +300,9 @@ start_node() {
 		DINGO_TRACING_ENABLED=true
 		DINGO_TRACING_COMPLETE=true
 		DINGO_TRACING_STDOUT=true
+		# The span export queue defaults to 2048 and drops spans when a burst
+		# outruns the stdout exporter, which leaves the trace incomplete.
+		OTEL_BSP_MAX_QUEUE_SIZE=262144
 	)
 	if [[ "${LEIOS}" == 1 ]]; then
 		env_args+=(DINGO_RUN_MODE=leios)
