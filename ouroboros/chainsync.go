@@ -1510,7 +1510,15 @@ func (o *Ouroboros) chainsyncServerAppliedTipRolledBack(
 func (o *Ouroboros) chainsyncServerRequestNextPeer(
 	ctx ochainsync.CallbackContext,
 ) error {
-	return o.chainsyncServerRequestNext(ctx, true, false)
+	err := o.chainsyncServerRequestNext(ctx, true, false)
+	if err == nil && ctx.Server != nil {
+		o.recordChainsyncServerSession(
+			ctx.ConnectionId,
+			ctx.Server.StopChan(),
+			ctx.ConnectionDoneChan,
+		)
+	}
+	return err
 }
 
 func (o *Ouroboros) chainsyncServerRequestNextLocal(

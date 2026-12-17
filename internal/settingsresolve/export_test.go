@@ -15,3 +15,5 @@
 package settingsresolve
 
 var ReadGateValuesOnHostForTest = readGateValuesOnHost
+
+var RefuseInterruptedBackfillForTest = refuseInterruptedBackfill

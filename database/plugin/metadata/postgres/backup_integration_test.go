@@ -19,15 +19,14 @@ package postgres
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/database/types"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -57,7 +56,7 @@ func createIsolatedDatabase(t *testing.T, dsn, namePrefix string) string {
 	admin, err := sql.Open("pgx", dsn)
 	require.NoError(t, err)
 	require.NoError(t, admin.PingContext(context.Background()))
-	database := fmt.Sprintf("%s_%d", namePrefix, time.Now().UnixNano())
+	database := testutil.UniqueName(namePrefix)
 	_, err = admin.Exec(`CREATE DATABASE "` + database + `"`)
 	require.NoError(t, err)
 	t.Cleanup(func() {

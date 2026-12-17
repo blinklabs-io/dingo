@@ -438,8 +438,8 @@ func (s *Set) validateCheckpoint(
 	defer func() { _ = os.RemoveAll(scratch) }()
 	st, err := badgerutxo.Open(
 		scratch,
-		badgerutxo.WithMemTableSize(DefaultMemTableSize),
-		badgerutxo.WithBlockCacheSize(DefaultBlockCacheSize),
+		badgerutxo.WithMemTableSize(s.memTableSize),
+		badgerutxo.WithBlockCacheSize(s.blockCacheSize),
 	)
 	if err != nil {
 		return ocommon.Point{}, fmt.Errorf("open a scratch store: %w", err)

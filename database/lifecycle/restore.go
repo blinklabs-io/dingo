@@ -181,6 +181,10 @@ type RestoreStorageConfig struct {
 	// and demands a resync, exactly as a real startup would that omitted
 	// it. Zero preserves that refusal for a caller that has no genesis.
 	AlonzoLovelacePerUtxoWord uint64
+	// UtxoSetBlockCacheSize and UtxoSetMemTableSize are the Badger sizes, in
+	// bytes, the restored live UTxO set is loaded with; zero keeps Badger's
+	// default for that size.
+	UtxoSetBlockCacheSize, UtxoSetMemTableSize int64
 }
 
 func (c RestoreStorageConfig) adoptsLegacyAPI(m Manifest) bool {
@@ -869,6 +873,8 @@ func restoreValidated(
 			ctx,
 			filepath.Join(snapshotDir, UtxoSetBackupFileName),
 			badgerutxo.DirFor(stagingDir),
+			badgerutxo.WithBlockCacheSize(storageConfig.UtxoSetBlockCacheSize),
+			badgerutxo.WithMemTableSize(storageConfig.UtxoSetMemTableSize),
 		); err != nil {
 			return Manifest{}, err
 		}
@@ -2191,13 +2197,17 @@ func restoreMetadataStore(
 }
 
 // restoreUtxoSet loads the live UTxO set backup at backupPath into an empty
-// Badger directory at dir. It runs inside the staging directory, so a failure
-// leaves the target data directory as it was.
-func restoreUtxoSet(ctx context.Context, backupPath, dir string) error {
+// Badger directory at dir, opened with opts. It runs inside the staging
+// directory, so a failure leaves the target data directory as it was.
+func restoreUtxoSet(
+	ctx context.Context,
+	backupPath, dir string,
+	opts ...badgerutxo.Option,
+) error {
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return fmt.Errorf("create live UTxO set directory: %w", err)
 	}
-	store, err := badgerutxo.Open(dir)
+	store, err := badgerutxo.Open(dir, opts...)
 	if err != nil {
 		return fmt.Errorf("open live UTxO set for restore: %w", err)
 	}

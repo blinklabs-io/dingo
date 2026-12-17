@@ -44,52 +44,108 @@ func (s *Server) handleAccountBalance(
 		return
 	}
 
+	var (
+		point    balancePoint
+		balances []*Amount
+		meshErr  *Error
+		readErr  error
+		snapErr  error
+	)
+	if balancePinned(req.BlockIdentifier) {
+		// The pinned block and the balance at its slot are read in one
+		// snapshot: a rollback that commits between two separate reads
+		// would otherwise pair a block with a balance from a different
+		// chain.
+		snapErr = s.config.Database.ReadSnapshot(
+			r.Context(),
+			func(ctx context.Context, snap MeshSnapshot) error {
+				point, balances, meshErr, readErr = s.readHistoricalBalance(
+					ctx, snap, &req,
+				)
+				return nil
+			},
+		)
+	} else {
+		point, balances, meshErr, readErr = s.readCurrentBalance(
+			r.Context(), &req,
+		)
+	}
+	switch {
+	case meshErr != nil:
+		writeError(w, meshErr)
+	case readErr != nil:
+		s.writeAccountBalanceError(w, r, req, point, readErr)
+	case snapErr != nil:
+		s.writeAccountBalanceError(w, r, req, point, snapErr)
+	default:
+		writeJSON(w, http.StatusOK, &AccountBalanceResponse{
+			BlockIdentifier: point.blockID,
+			Balances:        balances,
+		})
+	}
+}
+
+// readHistoricalBalance resolves the pinned block in snap and reads the
+// balance at its slot from the same snapshot. A client error is returned as
+// the *Error; any other failure is the final error.
+func (s *Server) readHistoricalBalance(
+	ctx context.Context,
+	snap MeshSnapshot,
+	req *AccountBalanceRequest,
+) (balancePoint, []*Amount, *Error, error) {
 	// Resolve the point before reading any UTxO: a balance pinned
 	// to a block the node cannot resolve must fail rather than fall
 	// back to another point.
-	point, meshErr := s.resolveBalancePoint(r.Context(),
-		req.BlockIdentifier,
-	)
+	point, meshErr := s.resolveBalancePoint(ctx, snap, req.BlockIdentifier)
 	if meshErr != nil {
-		writeError(w, meshErr)
-		return
+		return point, nil, meshErr, nil
 	}
-
-	addr, meshErr := s.parseAccountAddress(
-		req.AccountIdentifier,
-	)
+	addr, filter, meshErr := s.parseBalanceRequest(req)
 	if meshErr != nil {
-		writeError(w, meshErr)
-		return
+		return point, nil, meshErr, nil
 	}
+	balance, err := snap.UtxoBalanceByAddressAtSlot(ctx, addr, point.slot)
+	if err != nil {
+		return point, nil, nil, err
+	}
+	return point, aggregateAddressBalance(balance, filter), nil, nil
+}
 
+// readCurrentBalance reads the balance at the tip. The reported block comes
+// from the same snapshot as the scanned UTxOs.
+func (s *Server) readCurrentBalance(
+	ctx context.Context,
+	req *AccountBalanceRequest,
+) (balancePoint, []*Amount, *Error, error) {
+	var point balancePoint
+	addr, filter, meshErr := s.parseBalanceRequest(req)
+	if meshErr != nil {
+		return point, nil, meshErr, nil
+	}
+	pattern, err := models.ExactUtxoAddressPattern(addr)
+	if err != nil {
+		return point, nil, wrapErr(ErrInvalidRequest, err), nil
+	}
+	balance, blockID, err := s.currentBalance(ctx, pattern)
+	if err != nil {
+		return point, nil, nil, err
+	}
+	point.blockID = blockID
+	return point, aggregateAddressBalance(balance, filter), nil, nil
+}
+
+func (s *Server) parseBalanceRequest(
+	req *AccountBalanceRequest,
+) (ledger.Address, currencyFilter, *Error) {
+	addr, meshErr := s.parseAccountAddress(req.AccountIdentifier)
+	if meshErr != nil {
+		return ledger.Address{}, nil, meshErr
+	}
 	filter, meshErr := requestedCurrencies(req.Currencies)
 	if meshErr != nil {
-		writeError(w, meshErr)
-		return
+		return ledger.Address{}, nil, meshErr
 	}
-	var balance models.AddressBalance
-	var err error
-	if point.historical {
-		balance, err = s.config.Database.
-			UtxoBalanceByAddressAtSlot(r.Context(), addr, point.slot)
-	} else {
-		pattern, patternErr := models.ExactUtxoAddressPattern(addr)
-		if patternErr != nil {
-			writeError(w, wrapErr(ErrInvalidRequest, patternErr))
-			return
-		}
-		balance, point.blockID, err = s.currentBalance(r.Context(), pattern)
-	}
-	if err != nil {
-		s.writeAccountBalanceError(w, r, req, point, err)
-		return
-	}
-
-	writeJSON(w, http.StatusOK, &AccountBalanceResponse{
-		BlockIdentifier: point.blockID,
-		Balances:        aggregateAddressBalance(balance, filter),
-	})
+	return addr, filter, nil
 }
 
 func (s *Server) writeAccountBalanceError(
@@ -104,13 +160,19 @@ func (s *Server) writeAccountBalanceError(
 		s.logger.Debug("account balance read canceled", "error", err)
 		return
 	}
+	// A snapshot that fails to open is reported before the account is
+	// validated, so the identifier may be absent.
+	var address string
+	if req.AccountIdentifier != nil {
+		address = req.AccountIdentifier.Address
+	}
 	logger := s.logger
 	if point.historical {
 		logger = logger.With("slot", point.slot)
 	}
 	logger.Error(
 		"failed to query account balance",
-		"address", req.AccountIdentifier.Address,
+		"address", address,
 		"historical", point.historical,
 		"error", err,
 	)
@@ -148,24 +210,23 @@ type balancePoint struct {
 	historical bool
 }
 
-// resolveBalancePoint determines the point a balance request is pinned
-// to. A nil identifier, or one carrying neither a hash nor an index, is
-// treated as the current tip -- clients commonly send the field
-// unconditionally. Anything else is resolved through the same block
-// lookup /block uses, so an unknown or rolled-back point fails with
+// balancePinned reports whether a balance request names a block. A nil
+// identifier, or one carrying neither a hash nor an index, is the current
+// tip -- clients commonly send the field unconditionally.
+func balancePinned(id *PartialBlockIdentifier) bool {
+	return id != nil &&
+		(id.Hash != nil && *id.Hash != "" || id.Index != nil)
+}
+
+// resolveBalancePoint resolves a pinned balance request through the same
+// block lookup /block uses, so an unknown or rolled-back point fails with
 // block-not-found instead of silently answering from the tip.
 func (s *Server) resolveBalancePoint(
 	ctx context.Context,
+	snap MeshSnapshot,
 	id *PartialBlockIdentifier,
 ) (balancePoint, *Error) {
-	hasHash := id != nil && id.Hash != nil && *id.Hash != ""
-	hasIndex := id != nil && id.Index != nil
-	if !hasHash && !hasIndex {
-		// The current point comes from the same snapshot as its UTxOs.
-		return balancePoint{}, nil
-	}
-
-	block, meshErr := s.lookupBlock(ctx, id)
+	block, meshErr := s.lookupBlock(ctx, snap, id)
 	if meshErr != nil {
 		return balancePoint{}, meshErr
 	}

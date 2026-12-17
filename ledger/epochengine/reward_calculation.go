@@ -20,7 +20,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"maps"
 	"math"
 	"math/big"
 	"sort"
@@ -609,79 +608,31 @@ func (e *Engine) recheckRoundEligibility(
 	if _, err := ldb.TakeRewardEligibilityRecheck(txn); err != nil {
 		return 0, 0, err
 	}
-	var restored []models.StakeCredentialRef
 	// With the outputs in the live set, the rollback counter says whether a
 	// rollback restored any registration since the round began, which the
-	// credentials a rollback restored no longer list.
-	var byCredential map[string][]*models.RewardAccountOutput
+	// credentials a rollback restored no longer list. Then every credential
+	// with an output is rechecked, a batch of outputs at a time.
 	seq, err := e.rewardRollbackSeq(txn)
 	if err != nil {
 		return 0, 0, err
-	}
-	if seq != cursorSeq {
-		all, err := ldb.GetRewardAccountOutputs(round.Epochs.Snapshot, txn)
-		if err != nil {
-			return 0, 0, err
-		}
-		byCredential = make(map[string][]*models.RewardAccountOutput)
-		for _, o := range all {
-			ref := models.NewStakeCredentialRef(
-				o.CredentialTag,
-				o.StakingKey,
-			)
-			if _, ok := byCredential[ref.MapKey()]; !ok {
-				restored = append(restored, ref)
-			}
-			byCredential[ref.MapKey()] = append(
-				byCredential[ref.MapKey()],
-				o,
-			)
-		}
-	}
-	refs := make([]models.StakeCredentialRef, 0, len(changed)+len(restored))
-	seen := make(map[string]struct{}, len(changed)+len(restored))
-	for _, ref := range append(changed, restored...) {
-		if _, ok := seen[ref.MapKey()]; ok {
-			continue
-		}
-		seen[ref.MapKey()] = struct{}{}
-		refs = append(refs, ref)
-	}
-	if len(refs) == 0 {
-		return effective, unspendable, nil
-	}
-	active := make(map[string]*models.Account, len(refs))
-	for start := 0; start < len(refs); start += rewardRecheckBatch {
-		batch, err := ldb.GetAccountsByCredential(
-			ctx,
-			refs[start:min(start+rewardRecheckBatch, len(refs))],
-			false,
-			txn,
-		)
-		if err != nil {
-			return 0, 0, fmt.Errorf("get reward account eligibility: %w", err)
-		}
-		maps.Copy(active, batch)
 	}
 	poolByKey := make(map[string]*models.RewardPoolOutput, len(poolOutputs))
 	for _, output := range poolOutputs {
 		poolByKey[string(output.PoolKeyHash)] = output
 	}
-	var changedOutputs []*models.RewardAccountOutput
 	changedPools := make(map[string]*models.RewardPoolOutput)
-	for _, ref := range refs {
-		outputs, ok := byCredential[ref.MapKey()]
-		if !ok {
-			var err error
-			outputs, err = ldb.GetRewardAccountOutputsForEligibility(
-				[]uint64{round.Epochs.Snapshot}, ref.Tag, ref.Key, txn,
-			)
-			if err != nil {
-				return 0, 0, err
-			}
-		}
-		_, spendable := active[ref.MapKey()]
+	// recheck corrects the outputs' flags against active, the accounts
+	// registered among their credentials, and returns the outputs it changed.
+	recheck := func(
+		outputs []*models.RewardAccountOutput,
+		active map[string]*models.Account,
+	) ([]*models.RewardAccountOutput, error) {
+		var changedOutputs []*models.RewardAccountOutput
 		for _, output := range outputs {
+			ref := models.NewStakeCredentialRef(
+				output.CredentialTag, output.StakingKey,
+			)
+			_, spendable := active[ref.MapKey()]
 			if output.Guarded || output.Spendable == spendable {
 				continue
 			}
@@ -693,14 +644,14 @@ func (e *Engine) recheckRoundEligibility(
 				continue
 			}
 			if pool == nil {
-				return 0, 0, fmt.Errorf(
+				return nil, fmt.Errorf(
 					"reward output for pool %x has no pool output",
 					output.PoolKeyHash,
 				)
 			}
 			if spendable {
 				if unspendable < amount || uint64(pool.Unspendable) < amount {
-					return 0, 0, fmt.Errorf(
+					return nil, fmt.Errorf(
 						"unspendable total below output %d", amount,
 					)
 				}
@@ -709,11 +660,11 @@ func (e *Engine) recheckRoundEligibility(
 				if effective, err = addRewardTotalChecked(
 					effective, amount,
 				); err != nil {
-					return 0, 0, err
+					return nil, err
 				}
 			} else {
 				if effective < amount {
-					return 0, 0, fmt.Errorf(
+					return nil, fmt.Errorf(
 						"effective total below output %d", amount,
 					)
 				}
@@ -722,19 +673,127 @@ func (e *Engine) recheckRoundEligibility(
 				if unspendable, err = addRewardTotalChecked(
 					unspendable, amount,
 				); err != nil {
-					return 0, 0, err
+					return nil, err
 				}
 			}
 			output.Spendable = spendable
 			changedOutputs = append(changedOutputs, output)
 			changedPools[string(pool.PoolKeyHash)] = pool
 		}
+		return changedOutputs, nil
 	}
-	if len(changedOutputs) == 0 {
+	// registered reads which of refs hold an active account.
+	registered := func(
+		refs []models.StakeCredentialRef,
+	) (map[string]*models.Account, error) {
+		active, err := ldb.GetAccountsByCredential(ctx, refs, false, txn)
+		if err != nil {
+			return nil, fmt.Errorf("get reward account eligibility: %w", err)
+		}
+		return active, nil
+	}
+	save := func(changedOutputs []*models.RewardAccountOutput) error {
+		if len(changedOutputs) == 0 {
+			return nil
+		}
+		if err := ldb.SaveRewardAccountOutputs(changedOutputs, txn); err != nil {
+			return fmt.Errorf("save rechecked reward outputs: %w", err)
+		}
+		return nil
+	}
+
+	seen := make(map[string]struct{}, len(changed))
+	refs := make([]models.StakeCredentialRef, 0, len(changed))
+	for _, ref := range changed {
+		if _, ok := seen[ref.MapKey()]; ok {
+			continue
+		}
+		seen[ref.MapKey()] = struct{}{}
+		refs = append(refs, ref)
+	}
+	for start := 0; start < len(refs); start += rewardRecheckBatch {
+		batch := refs[start:min(start+rewardRecheckBatch, len(refs))]
+		active, err := registered(batch)
+		if err != nil {
+			return 0, 0, err
+		}
+		var outputs []*models.RewardAccountOutput
+		for _, ref := range batch {
+			rows, err := ldb.GetRewardAccountOutputsForEligibility(
+				[]uint64{round.Epochs.Snapshot}, ref.Tag, ref.Key, txn,
+			)
+			if err != nil {
+				return 0, 0, err
+			}
+			outputs = append(outputs, rows...)
+		}
+		changedOutputs, err := recheck(outputs, active)
+		if err != nil {
+			return 0, 0, err
+		}
+		if err := save(changedOutputs); err != nil {
+			return 0, 0, err
+		}
+	}
+	// recheckBatch rechecks a batch of outputs read from the round, skipping
+	// the credentials the registration events listed, which are done.
+	recheckBatch := func(batch []*models.RewardAccountOutput) error {
+		outputs := make([]*models.RewardAccountOutput, 0, len(batch))
+		batchRefs := make([]models.StakeCredentialRef, 0, len(batch))
+		inBatch := make(map[string]struct{}, len(batch))
+		for _, o := range batch {
+			ref := models.NewStakeCredentialRef(
+				o.CredentialTag, o.StakingKey,
+			)
+			if _, ok := seen[ref.MapKey()]; ok {
+				continue
+			}
+			outputs = append(outputs, o)
+			if _, ok := inBatch[ref.MapKey()]; !ok {
+				inBatch[ref.MapKey()] = struct{}{}
+				batchRefs = append(batchRefs, ref)
+			}
+		}
+		if len(outputs) == 0 {
+			return nil
+		}
+		active, err := registered(batchRefs)
+		if err != nil {
+			return err
+		}
+		changedOutputs, err := recheck(outputs, active)
+		if err != nil {
+			return err
+		}
+		return save(changedOutputs)
+	}
+	if seq != cursorSeq {
+		var after *models.RewardAccountOutput
+		for {
+			page, err := ldb.GetRewardAccountOutputsAfter(
+				round.Epochs.Snapshot, after, rewardRecheckBatch, txn,
+			)
+			if err != nil {
+				return 0, 0, err
+			}
+			if len(page) == 0 {
+				break
+			}
+			after = page[len(page)-1]
+			// A page holds more than a batch when the transaction staged
+			// outputs past the stored ones, as when the round's last pools
+			// ran at this boundary.
+			for start := 0; start < len(page); start += rewardRecheckBatch {
+				if err := recheckBatch(
+					page[start:min(start+rewardRecheckBatch, len(page))],
+				); err != nil {
+					return 0, 0, err
+				}
+			}
+		}
+	}
+	if len(changedPools) == 0 {
 		return effective, unspendable, nil
-	}
-	if err := ldb.SaveRewardAccountOutputs(changedOutputs, txn); err != nil {
-		return 0, 0, fmt.Errorf("save rechecked reward outputs: %w", err)
 	}
 	pools := make([]*models.RewardPoolOutput, 0, len(changedPools))
 	for _, pool := range changedPools {

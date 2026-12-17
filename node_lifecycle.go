@@ -2154,6 +2154,8 @@ func (n *Node) restoreStorageConfig() lifecycle.RestoreStorageConfig {
 		AlonzoLovelacePerUtxoWord: cardano.AlonzoLovelacePerUtxoWord(
 			n.config.cardanoNodeConfig, "", n.config.network,
 		),
+		UtxoSetBlockCacheSize: n.config.LedgerUtxoBlockCacheSize(),
+		UtxoSetMemTableSize:   n.config.LedgerUtxoMemTableSize(),
 	}
 	if n.hasIndexerDB() && n.config.cfg != nil &&
 		storageadopt.SupportsAPIAdoption(n.config.pluginSelections[plugin.CapabilityStorageMetadata].Provider) {
@@ -2429,6 +2431,10 @@ func (n *Node) Truncate(
 		tmpDB := tmpRuntime.Database
 		setOpts, closeSet, err := dblifecycle.TruncateOptions(
 			n.config.dataDir,
+			dblifecycle.UtxoSetSizes(
+				n.config.LedgerUtxoBlockCacheSize(),
+				n.config.LedgerUtxoMemTableSize(),
+			)...,
 		)
 		if err != nil {
 			return 0, fmt.Errorf(
