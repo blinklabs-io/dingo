@@ -1739,7 +1739,9 @@ func (ls *LedgerState) queryShelleyLeaf(ctx context.Context, query any,
 		if !ls.config.StakePoolStateQuery {
 			return nil, fmt.Errorf("unsupported query type: %T", q)
 		}
-		return ledgerMapsReply(ls.queryShelleyStakePoolState(ctx, q, txn))
+		return ledgerMapsReply(
+			ls.queryShelleyStakePoolState(ctx, q, at, txn),
+		)
 	case *olocalstatequery.ShelleyLeiosCommitteeQuery:
 		// Only the Leios prototype answers GetLeiosCommittee; elsewhere it is
 		// unsupported like any other query dingo does not implement.
