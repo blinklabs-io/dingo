@@ -2067,15 +2067,19 @@ func (c *Config) validateMithrilSigner() []error {
 	}
 	// The signer evolves the KES key it shares with the block producer, so it
 	// must use the key and certificate of one pool the node forges for. An
-	// agent-backed pool keeps its key off disk and cannot be shared; a pool
+	// agent-backed pool keeps its key off disk, so it can never match; a pool
 	// missing its paths is reported by the block producer's own validation.
-	var onDisk, matched bool
+	var producing, matched bool
 	for _, pool := range chainProducerPools(c) {
-		if pool.ShelleyKESKey == "" || pool.ShelleyOperationalCertificate == "" {
+		agent := pool.ShelleyKESAgentSocket != "" ||
+			len(pool.RemoteAgentAddresses()) > 0
+		if pool.ShelleyOperationalCertificate == "" ||
+			(pool.ShelleyKESKey == "" && !agent) {
 			continue
 		}
-		onDisk = true
-		if sameFilePath(signer.KESKey, pool.ShelleyKESKey) &&
+		producing = true
+		if pool.ShelleyKESKey != "" &&
+			sameFilePath(signer.KESKey, pool.ShelleyKESKey) &&
 			sameFilePath(
 				signer.OperationalCert,
 				pool.ShelleyOperationalCertificate,
@@ -2083,7 +2087,7 @@ func (c *Config) validateMithrilSigner() []error {
 			matched = true
 		}
 	}
-	if onDisk && !matched && signer.KESKey != "" &&
+	if producing && !matched && signer.KESKey != "" &&
 		signer.OperationalCert != "" {
 		errs = append(errs, errors.New(
 			"mithril.signer.kesKey and mithril.signer.operationalCert must "+

@@ -2994,6 +2994,36 @@ func TestValidateMithrilSigner(t *testing.T) {
 			},
 			wantErr: "one block producer pool",
 		},
+		{
+			name: "block producer keeps its KES key in a local agent",
+			modify: func(c *Config) {
+				c.BlockProducer = true
+				c.ShelleyVRFKey = "vrf.skey"
+				c.ShelleyKESAgentSocket = "/run/kes-agent.sock"
+				c.ShelleyOperationalCertificate = opCert
+			},
+			wantErr: "one block producer pool",
+		},
+		{
+			name: "block producer signs through a remote agent",
+			modify: func(c *Config) {
+				c.BlockProducer = true
+				c.BlockProducerPools = []BlockProducerPool{{
+					ShelleyVRFKey:                 "vrf1.skey",
+					ShelleyKESAgentAddress:        "agent.example:3000",
+					ShelleyOperationalCertificate: opCert,
+				}}
+			},
+			wantErr: "one block producer pool",
+		},
+		{
+			name: "pool missing its paths is left to producer validation",
+			modify: func(c *Config) {
+				c.BlockProducer = true
+				c.ShelleyVRFKey = "vrf.skey"
+			},
+			wantErr: "missing required key paths",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
