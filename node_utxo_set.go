@@ -73,6 +73,8 @@ func (n *Node) utxoSetConfig() nodestorage.UtxoSetConfig {
 		Logger:            n.config.logger,
 		CardanoNodeConfig: n.config.cardanoNodeConfig,
 		CheckpointKeep:    n.config.ledgerUtxoCheckpointKeep,
+		BlockCacheSize:    n.config.LedgerUtxoBlockCacheSize(),
+		MemTableSize:      n.config.LedgerUtxoMemTableSize(),
 	}
 }
 

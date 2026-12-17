@@ -2844,6 +2844,14 @@ their transaction, or in a blob transaction of its own when the transaction
 carries none, since replay stores blocks only above it; a cursor already at or below the point
 is left alone, so a routine rollback does not restart the scan at slot 0. An
 expiry failure ends the current round before any later block is processed.
+A round expires at most 64 blocks, counting held blocks it expires, and saves
+the cursor where it stopped. While more blocks are due the next round starts
+10 seconds later, or after `historyExpiry.frequency` when that is shorter,
+instead of at the next frequency tick; a round that an error ends waits for
+the tick. Each expiry takes the expiry guard
+exclusively and a storage feature pass takes it shared for each block it
+scans, so the pause is what lets a pass that a rollback moved back by the
+security parameter rescan at full speed while a backlog drains.
 A block a payload in use still names (`BlockHoldsActivePayloads`) is not
 expired, and the cursor moves past it: the pruner records it in the
 `history_expiry_held` chain state (`Database.HistoryExpiryHeld`, slot and hash
@@ -4847,6 +4855,26 @@ give that). A set with a failure mark is not checkpointed. The copy is
 otherwise concurrent with commits; a commit that lands after the transaction
 is opened is not in it.
 
+`ledgerUtxoBlockCacheSize` and `ledgerUtxoMemTableSize` (bytes; default 0,
+Badger's 256 MiB block cache and 64 MiB memtable) size the set's Badger store
+wherever it is opened: by the node, `dingo load`, a Mithril sync, a v0.94.2
+migration, a database truncate, snapshot, SCLS export or restore, a Bark
+snapshot verification, and the scratch stores of a checkpoint restore check
+and a re-import.
+Badger holds up to five memtables in memory. A non-zero memtable below 6990507
+bytes is refused, because Badger caps a transaction at 15% of the memtable and the
+store's value threshold is 1 MiB; a negative size is refused. Badger replays a
+memtable write-ahead file into an arena sized from the setting and ends the
+process when the replayed entries do not fit; an entry takes more arena than
+its record takes file. A clean shutdown flushes the memtable and leaves no
+file. After an unclean shutdown with a non-zero setting, when the largest file
+holds more than half the setting in data, the store first opens with the
+memtable at twice that data, replaying and flushing the files, and then opens
+at the configured size. That start takes longer by the replay, and while it
+runs each replayed file and the new memtable allocate an arena of about 2.6
+times the largest file's data. Dingo sets no Go memory limit; `GOMEMLIMIT`
+sets a soft limit on the Go runtime's memory.
+
 Disk: each checkpoint is about the size of the set's Badger data, so
 `ledgerUtxoCheckpointKeep` checkpoints plus the set itself need that many
 times the set's size, and a write needs the free space of one more while it is
@@ -5676,7 +5704,16 @@ The Blockfrost network and network eras routes read the IndexerDB and are gated
 as current state. Transaction submit and evaluation, the mempool and health
 routes are served from the ledger and are never gated. Mesh reports the
 IndexerDB tip, hides blocks above it, and gates its account, block and network
-status routes the same way. The UTxO RPC query service reads UTxOs, datums and transactions from the
+status routes the same way. Mesh resolves the block that `/block` and
+historical `/account/balance` requests report, and reads the rows it pairs with
+it, in one IndexerDB read snapshot; a current-tip balance is scanned from its
+own snapshot and reports that snapshot's tip. The block index is written by the ledger's commits, which that snapshot does not hold
+off, so while a ledger rollback has removed the IndexerDB tip block from the
+block index, Mesh refuses block lookups with a retriable unavailable error,
+checking the index again after every block read because a GCS or S3 block store
+does not pin a read version, rather than pair a block of the new chain with rows of the old one. A
+Blockfrost route that needs the IndexerDB or ledger tip block answers 503 with
+`Retry-After` while the block store no longer holds it. The UTxO RPC query service reads UTxOs, datums and transactions from the
 IndexerDB and answers `Unavailable` while it is not ready; sync, watch, submit
 and evaluation read the ledger.
 
@@ -6570,9 +6607,31 @@ the same reason the per-table `Find*From` methods extend a page: a single tx
 can write rows of more than one kind (e.g. a create and a registration), and
 cutting between them would silently drop the remainder. `end_block_hash` is
 resolved to a block number via the handler's configured block-hash resolver
-(`node.go` wires `database.BlockByHash`), not by scanning the fetched event
+(`node_components.go` wires `RetainedBlockByHash` and `IsCanonicalBlock`,
+so a hash resolves only while its block is canonical and without reading a
+block body history expiry may have removed), not by scanning the fetched event
 rows, so the boundary is honored even when the target block carries no
-Midnight events of its own. Both `utxo_capacity` and `tx_capacity` default to
+Midnight events of its own. The same resolver checks a `start_position` that
+carries a `block_hash`: the `Find*From` methods page by
+`(block_number, tx_index)` alone, so a cursor from a block a rollback
+replaced at the same height would skip the replacement's earlier events. The
+handler reads the IndexerDB tip (`indexer_tip` sync state, written in the
+same transaction as the rows it covers) in the read transaction that serves the
+four reads, then releases the transaction and resolves, after the reads, both
+that tip and the cursor's hash. It fails the request with `FailedPrecondition`
+when the cursor hash is not found or resolves to a different block number, or
+when the snapshot's tip is no longer canonical: every row the snapshot holds is
+an ancestor of that tip, so a tip still canonical means the rows are on the
+current chain, while a same-height A to B to A reorg leaves the cursor block
+canonical again but the tip (and the rows) on the replaced chain. The same tip
+check covers `end_block_hash`. Resolving after the reads means a rollback that
+lands during the request cannot be missed, since the IndexerDB applies a
+rollback only after the chain has. The resolver reads the IndexerDB tip
+through the same connection pool, so the handler releases its read transaction
+before calling it.
+Without a configured resolver, a request that sets `end_block_hash` or a
+`start_position` `block_hash` fails with `FailedPrecondition` instead of
+trusting an unchecked hash. Both `utxo_capacity` and `tx_capacity` default to
 a bounded page size when omitted (proto3 zero value) and are clamped to a
 maximum, rather than being forwarded to the store as an unbounded scan.
 
@@ -7682,6 +7741,19 @@ the connection between batches. Cancelling the caller's context stops the prune
 before its next batch; the predicate is monotone in epoch and every batch is
 idempotent, so an interrupted prune is completed at the next boundary. Inside a
 caller-supplied transaction the prune is a single statement.
+
+With the live UTxO set the ledger stages the reward prune, and a staged batch
+applies under `utxoSetApplyMu`, which header verification reads pool stake
+under. So `DeleteRewardStateBeforeEpoch` with no transaction first has the set
+delete the `I`, `U` and `Z` rows of every epoch below the cutoff
+(`PruneRewardRowsBefore`), one epoch prefix at a time in store transactions of
+their own, holding no ledger lock; block application and header reads run
+between them. The staged prune that follows lists the prefixes again when it
+applies, finds them empty, and drops the marks and closed spans. Rows a batch
+writes below the cutoff in between are deleted by that prune. A read of an
+epoch below the cutoff can see it partly deleted until the prune finishes.
+Cancelling the context stops the delete before its next prefix and skips the
+staged prune; the next boundary finishes both.
 
 Retained for the life of the database: `epoch`, `epoch_summary`,
 `reward_ada_pots`, `reward_snapshot`, `reward_seed_failure`,
@@ -8818,7 +8890,10 @@ blob store; no SQL transaction is acquired. Callers needing coordinated
 SQL/blob state still use the explicit coordinated snapshot helpers. The
 wrapper checks cancellation before opening and around the read, normalizes a
 nil context, and keeps `Txn.Do` for panic conversion, cleanup errors, and
-blob-store lifetime release.
+blob-store lifetime release. `RetainedBlockByHash` is the same lookup without
+the body read: a block whose body history expiry removed is returned from its
+retained metadata with an empty `Cbor`. `IsCanonicalBlock` uses it, so a
+canonical block stays canonical after its body expires.
 
 Persistent `Chain.HoldsPoint` reads that metadata ID and its active `bi` point
 from one blob-only snapshot. Both slot and hash must match, and the ID must
@@ -10438,6 +10513,8 @@ address and applies the same exact-address CBOR filtering as the single-address
 case. Mesh reads current balances and coins with
 `MeshDatabase.ScanUtxosByAddress`. The scan takes the outputs and block
 identifier from one IndexerDB snapshot and visits the outputs in pages.
+A balance pinned to an earlier block reads that block and its balance through
+one `MeshSnapshot`.
 
 `GetUtxosByAddress` (and `Database.UtxosByAddress`) take an optional
 `maxResults` bound for a caller that cannot afford an unbounded result: a

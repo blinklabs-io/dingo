@@ -49,7 +49,7 @@ a different branch or release.
 | Leios | [`ledger/leios/doc.go`](../ledger/leios/doc.go) | CIP-0164 committees, votes, quorum, and certificates |
 | Mempool | [`mempool/doc.go`](../mempool/doc.go) | Transaction admission, validation, ordering, and watermarks |
 | Ouroboros | [`ouroboros/doc.go`](../ouroboros/doc.go) | NtN/NtC mini-protocol handlers and message routing |
-| Peer governance | [`peergov/doc.go`](../peergov/doc.go) | Peer sources, tiers, churn, and ingress eligibility |
+| Peer governance | [`peergov/doc.go`](../peergov/doc.go) | Peer sources, tiers, churn, ingress eligibility, and connection usage metrics |
 
 This table points to package-level entry points, not every package. Use
 `go list ./...`, repository search, and `go doc` to discover subpackages and

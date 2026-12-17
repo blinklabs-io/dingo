@@ -628,6 +628,8 @@
   # Can be overridden with DINGO_HISTORY_EXPIRY_ENABLED
   # CLI: --history-expiry-enabled
   # enabled: false
+  # Time between expiry rounds. A round expires at most 64 blocks; while a
+  # backlog remains the next round starts after 10s (or this, if shorter).
   # Can be overridden with DINGO_HISTORY_EXPIRY_FREQUENCY
   # CLI: --history-expiry-frequency
   # frequency: 1h
@@ -1149,6 +1151,31 @@
 # variable
 # CLI: --ledger-utxo-checkpoint-keep
 # ledgerUtxoCheckpointKeep: 2
+
+# Badger block cache size, in bytes, of the live UTxO set's store. 0 keeps
+# Badger's default of 256 MiB (default: 0). The cache is held in memory for the
+# life of the process, so lower it on a host with little memory.
+#
+# Can be overridden with the DINGO_LEDGER_UTXO_BLOCK_CACHE_SIZE environment
+# variable
+# CLI: --ledger-utxo-block-cache-size
+# ledgerUtxoBlockCacheSize: 0
+
+# Badger memtable size, in bytes, of the live UTxO set's store. 0 keeps
+# Badger's default of 64 MiB (default: 0). Badger holds up to five memtables in
+# memory. A non-zero value below 6990507 is refused. After a shutdown that was
+# not clean, when the memtable write-ahead files hold more than half a
+# non-zero value in data, the next start replays and flushes them in a store
+# opened with the memtable at twice that data, then opens at this value; that
+# start takes longer, and each replayed file allocates an arena of about 2.6
+# times the largest file's data. Dingo sets no Go memory limit, and Go does not
+# read a container or cgroup memory limit; the GOMEMLIMIT environment variable
+# sets a soft limit on the Go runtime's memory.
+#
+# Can be overridden with the DINGO_LEDGER_UTXO_MEM_TABLE_SIZE environment
+# variable
+# CLI: --ledger-utxo-mem-table-size
+# ledgerUtxoMemTableSize: 0
 
 # Verify the witness signatures of every validated block of a block-apply
 # chunk on worker goroutines while earlier blocks of the chunk validate and

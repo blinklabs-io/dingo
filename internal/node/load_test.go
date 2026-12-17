@@ -1881,3 +1881,26 @@ func TestLoadBlobsWithDBRetiresPrefixWhenResumeStaysInOneChunk(t *testing.T) {
 		require.ErrorIs(t, statErr, os.ErrNotExist, "chunk %d", n)
 	}
 }
+
+func TestOpenLoadUtxoSetAppliesTheMemTableSize(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	cfg := &config.Config{
+		Network:                "preview",
+		LedgerUtxoMemTableSize: 12 << 20,
+	}
+	_, dataDir, closeSet, err := openLoadUtxoSet(
+		cfg, slog.New(slog.DiscardHandler), db, previewNodeConfig(t),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, closeSet()) })
+	files, err := filepath.Glob(
+		filepath.Join(utxoset.DirFor(dataDir), "*.mem"),
+	)
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	info, err := os.Stat(files[0])
+	require.NoError(t, err)
+	// Badger maps a memtable file of twice the memtable size.
+	require.Equal(t, int64(2*12<<20), info.Size())
+}

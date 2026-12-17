@@ -1247,6 +1247,9 @@ func buildDingoConfig(
 		dingo.WithLedgerUtxoCheckpoint(
 			cfg.LedgerUtxoCheckpointEpochs, cfg.LedgerUtxoCheckpointKeep,
 		),
+		dingo.WithLedgerUtxoStorage(
+			cfg.LedgerUtxoBlockCacheSize, cfg.LedgerUtxoMemTableSize,
+		),
 		dingo.WithLedgerValidateAheadEnabled(cfg.LedgerValidateAheadEnabled),
 		dingo.WithLedgerApplyRowBatchingEnabled(
 			cfg.LedgerApplyRowBatchingEnabled,

@@ -164,6 +164,11 @@ func Open(dir string, options ...Option) (*Store, error) {
 	if s.blockCacheSize > 0 {
 		opts = opts.WithBlockCacheSize(s.blockCacheSize)
 	}
+	if s.memTableSize > 0 {
+		if err := recoverMemTables(opts, s.retryNotify, s.logger()); err != nil {
+			return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
+		}
+	}
 	db, _, err := badgermem.OpenNotify(opts, s.retryNotify)
 	if err != nil {
 		return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)

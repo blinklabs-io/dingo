@@ -15,6 +15,7 @@
 package dingo
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"sync/atomic"
@@ -23,6 +24,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/indexerdb"
+	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
@@ -202,4 +204,56 @@ func TestCoreNodeReadsUtxosFromTheLiveSet(t *testing.T) {
 		fmt.Sprintf("%T", api.utxorpcQueryDatabase()),
 	)
 	require.Nil(t, api.mcpAddressLookup())
+}
+
+// The Midnight block-hash resolver answers only for canonical blocks: the
+// hash index still finds a block a rollback replaced at the same height. A
+// canonical block whose body history expiry removed still resolves.
+func TestMidnightBlockNumberByHashResolvesCanonicalBlocksOnly(t *testing.T) {
+	t.Parallel()
+	ledgerDB, err := dbtest.NewDatabase(t, &database.Config{})
+	require.NoError(t, err)
+	idx, err := dbtest.NewIndexerDatabase(t, ledgerDB, dbtest.IndexerOptions{})
+	require.NoError(t, err)
+	store, err := indexerdb.NewStore(idx, idx, 10)
+	require.NoError(t, err)
+	block := func(id, slot uint64, tag byte) models.Block {
+		return models.Block{
+			ID: id, Slot: slot, Number: id, Type: 6,
+			Hash:     bytes.Repeat([]byte{tag}, 32),
+			PrevHash: bytes.Repeat([]byte{0xee}, 32),
+			Cbor:     []byte{0x80},
+		}
+	}
+	replaced := block(5, 50, 0xa5)
+	replacement := block(5, 51, 0xb5)
+	expired := block(6, 60, 0xb6)
+	for _, b := range []models.Block{replaced, replacement, expired} {
+		require.NoError(t, ledgerDB.BlockCreate(b, nil))
+	}
+	_, _, err = ledgerDB.PruneBlock(t.Context(), expired.Slot, expired.Hash)
+	require.NoError(t, err)
+	require.NoError(t, idx.Transaction(t.Context(), true).Do(
+		func(txn *database.Txn) error {
+			return store.SetTip(indexerdb.Tip{
+				Slot: 100, BlockNumber: 10, Hash: []byte("indexer-tip"),
+			}, txn)
+		},
+	))
+	resolve := (&Node{indexerDB: idx, indexerStore: store}).
+		midnightServerConfig().BlockNumberByHash
+
+	n, found, err := resolve(t.Context(), replacement.Hash)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.EqualValues(t, 5, n)
+
+	_, found, err = resolve(t.Context(), replaced.Hash)
+	require.NoError(t, err)
+	require.False(t, found, "a block a rollback replaced at the same height")
+
+	n, found, err = resolve(t.Context(), expired.Hash)
+	require.NoError(t, err)
+	require.True(t, found, "a canonical block whose body expired")
+	require.EqualValues(t, 6, n)
 }

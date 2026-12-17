@@ -46,7 +46,11 @@ provides pluggable storage and client interfaces.
   connection to live in) and the first ledger-state queries
   (`acquireLedgerState`, `releaseLedgerState`, `queryLedgerState/tip`,
   `queryLedgerState/epoch`, `queryLedgerState/eraStart`,
-  `queryLedgerState/eraSummaries`). Acquiring a ledger state is WebSocket
+  `queryLedgerState/eraSummaries`) and the protocol parameter and economy
+  queries (`queryLedgerState/protocolParameters`,
+  `queryLedgerState/treasuryAndReserves`, `queryLedgerState/nonces`,
+  `queryLedgerState/liveStakeDistribution`,
+  `queryLedgerState/projectedRewards`). Acquiring a ledger state is WebSocket
   only for the same reason, and a query without one reads the tip. The other
   ledger-state query methods are not served yet.
 - **Dingo contributors:** [development guide](docs/development.md), [local

@@ -290,3 +290,27 @@ func TestBuildDingoConfigCarriesDefaultedMempoolCapacity(t *testing.T) {
 
 	require.False(t, build(&config.Config{}))
 }
+
+// The live UTxO set's Badger sizes reach the node only through an explicit
+// option; without it the set keeps Badger's defaults whatever the operator set.
+func TestBuildDingoConfigWiresLedgerUtxoStorageSizes(t *testing.T) {
+	t.Parallel()
+
+	logger := slog.New(slog.NewTextHandler(new(bytes.Buffer), nil))
+	built := buildDingoConfig(
+		&config.Config{
+			LedgerUtxoBlockCacheSize: 5 << 20,
+			LedgerUtxoMemTableSize:   12 << 20,
+		},
+		logger,
+		nil,
+		nil,
+		false,
+		dingo.StorageModeCore,
+		30*time.Second,
+		chainsync.DefaultStallTimeout,
+		chainsync.HeaderSyncStrategyPrimary,
+	)
+	require.Equal(t, int64(5<<20), built.LedgerUtxoBlockCacheSize())
+	require.Equal(t, int64(12<<20), built.LedgerUtxoMemTableSize())
+}
