@@ -417,14 +417,14 @@ func TestLeiosAnnouncementOCINStalenessUsesImmutableTip(t *testing.T) {
 			want:      LeiosAnnouncementFreshOCIN,
 		},
 		{
-			name: "unknown issuer is stale",
+			name: "issuer with no immutable counter has baseline zero",
 			issuer: func() lcommon.IssuerVkey {
 				var unknown lcommon.IssuerVkey
 				unknown[0] = 0xB2
 				return unknown
 			}(),
 			candidate: 0,
-			want:      LeiosAnnouncementStaleOCIN,
+			want:      LeiosAnnouncementFreshOCIN,
 		},
 	}
 	for _, tt := range tests {
@@ -438,7 +438,7 @@ func TestLeiosAnnouncementOCINStalenessUsesImmutableTip(t *testing.T) {
 	}
 }
 
-func TestLeiosAnnouncementOCINStalenessTreatsPreKChainAsOrigin(
+func TestLeiosAnnouncementOCINStalenessPreKChainHasZeroBaseline(
 	t *testing.T,
 ) {
 	t.Parallel()
@@ -469,7 +469,44 @@ func TestLeiosAnnouncementOCINStalenessTreatsPreKChainAsOrigin(
 		leiosOCINHeader(issuer, 0),
 	)
 	require.NoError(t, err)
-	require.Equal(t, LeiosAnnouncementStaleOCIN, got)
+	require.Equal(t, LeiosAnnouncementFreshOCIN, got)
+}
+
+// An issuer's absence is a zero baseline only when the counter read answers.
+// A read that cannot be answered, such as a database restored before its
+// counter map was persisted, is an error and not an unknown counter, so the
+// announcement is neither fresh nor stale.
+func TestLeiosAnnouncementOCINStalenessPropagatesCounterReadFailure(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	db := newTestDB(t)
+	cm, err := chain.NewManager(context.Background(), nil, nil)
+	require.NoError(t, err)
+	addLeiosOCINChainBlocks(t, cm.PrimaryChain(), 5)
+
+	cfg := newTestShelleyGenesisCfg(t)
+	cfg.ShelleyGenesis().SecurityParam = 2
+	ls := &LedgerState{
+		db:         db,
+		chain:      cm.PrimaryChain(),
+		currentEra: eras.DijkstraEraDesc,
+		config:     LedgerStateConfig{CardanoNodeConfig: cfg},
+	}
+	fxAttachLedgerDB(t, ls)
+	ls.ldb = &blindStore{
+		LedgerDB: ls.ledgerDB(),
+		denied: map[string]bool{
+			"LatestPoolOpCertSequenceAtOrBefore": true,
+		},
+	}
+	var issuer lcommon.IssuerVkey
+	issuer[0] = 0xD4
+
+	_, err = ls.leiosAnnouncementOCINStaleness(leiosOCINHeader(issuer, 0))
+	require.ErrorIs(t, err, errStoreReadDenied)
+	require.ErrorContains(t, err, "read immutable-tip opcert counter")
 }
 
 func TestValidateLeiosAnnouncementHeaderRunsCryptoBeforeOCINClassification(
@@ -511,6 +548,41 @@ func TestValidateLeiosAnnouncementHeaderRunsCryptoBeforeOCINClassification(
 		LeiosAnnouncementFreshOCIN,
 		staleness,
 		"an invalid header must fail before receiving a meaningful OCIN verdict",
+	)
+}
+
+// The zero baseline for an issuer with no immutable-tip counter is safe only
+// because header validation has already required a registered, staked pool.
+func TestValidateLeiosAnnouncementHeaderZeroBaselineRequiresRegisteredPool(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	tb := createTestBlock(t, [32]byte{0xE6}, 0, tamperNone)
+	ls, db := newEligibilityTestLedger(t, tb.epochNonce)
+	seedBlockPoolRegistration(t, db, tb.block)
+	pkh := lcommon.PoolKeyHash(tb.block.IssuerVkey().Hash())
+	seedPoolStakeSnapshot(t, db, 4, pkh.Bytes(), 1_000_000_000)
+
+	cm, err := chain.NewManager(context.Background(), nil, nil)
+	require.NoError(t, err)
+	addLeiosOCINChainBlocks(t, cm.PrimaryChain(), 5)
+	ls.chain = cm.PrimaryChain()
+	ls.currentEra = eras.BabbageEraDesc
+	ls.config.CardanoNodeConfig.ShelleyGenesis().SecurityParam = 2
+	ls.publishSnapshotsLocked()
+
+	staleness, err := ls.ValidateLeiosAnnouncementHeader(tb.block.Header())
+	require.NoError(t, err)
+	require.Equal(t, LeiosAnnouncementFreshOCIN, staleness)
+
+	unregistered := createTestBlock(t, [32]byte{0xE7}, 0, tamperNone)
+	_, err = ls.ValidateLeiosAnnouncementHeader(unregistered.block.Header())
+	require.ErrorContains(
+		t,
+		err,
+		"registration lookup failed: pool not found",
+		"an issuer that is not a registered pool must be rejected before the OCIN baseline applies",
 	)
 }
 

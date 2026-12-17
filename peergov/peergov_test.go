@@ -2535,7 +2535,7 @@ func TestPeerGovernor_EnforcePeerTargets_ColdPeers(t *testing.T) {
 			slog.NewJSONHandler(io.Discard, nil),
 		),
 		EventBus:                       newMockEventBus(),
-		TargetNumberOfKnownPeers:       3, // Target 3 cold peers
+		TargetNumberOfKnownPeers:       3,
 		TargetNumberOfEstablishedPeers: -1,
 		TargetNumberOfActivePeers:      -1,
 	})
@@ -2569,6 +2569,40 @@ func TestPeerGovernor_EnforcePeerTargets_ColdPeers(t *testing.T) {
 	}
 	assert.True(t, hasGossip1, "gossip1 peer should be kept")
 	assert.True(t, hasGossip2, "gossip2 peer should be kept")
+}
+
+func TestPeerGovernor_KnownPeerTargetIncludesEstablishedPeers(t *testing.T) {
+	t.Parallel()
+
+	pg := NewPeerGovernor(PeerGovernorConfig{
+		Logger: slog.New(
+			slog.NewJSONHandler(io.Discard, nil),
+		),
+		EventBus:                       newMockEventBus(),
+		TargetNumberOfKnownPeers:       3,
+		TargetNumberOfEstablishedPeers: -1,
+		TargetNumberOfActivePeers:      -1,
+	})
+
+	for i := 1; i <= 5; i++ {
+		require.NoError(t, pg.AddPeer(
+			fmt.Sprintf("44.9.7.%d:3001", i),
+			PeerSourceP2PGossip,
+		))
+	}
+	pg.peers[0].State = PeerStateWarm
+	pg.peers[1].State = PeerStateHot
+
+	removed := 0
+	closes := []deferredClose{}
+	pg.mu.Lock()
+	pg.enforcePeerLimits(&removed, &closes)
+	pg.mu.Unlock()
+
+	require.Len(t, pg.peers, 3)
+	assert.Equal(t, 2, removed)
+	assert.Equal(t, PeerStateWarm, pg.peers[0].State)
+	assert.Equal(t, PeerStateHot, pg.peers[1].State)
 }
 
 func TestPeerGovernor_EnforcePeerTargets_TopologyPeersNeverRemoved(

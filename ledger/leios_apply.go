@@ -2354,3 +2354,19 @@ func (ls *LedgerState) persistCertifiedEndorserBlock(
 	}
 	return ls.db.SetLeiosEB(ebSlot, ebHash, manifestRaw, txs)
 }
+
+// decodeClosureBlockTransactions decodes the block_transaction bytes of a certified
+// closure, in closure order.
+func decodeClosureBlockTransactions(raw [][]byte) ([]lcommon.Transaction, error) {
+	txs := make([]lcommon.Transaction, len(raw))
+	for i, txCbor := range raw {
+		tx, err := safedecode.DijkstraBlockTransaction(txCbor)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"decode certified closure transaction %d: %w", i, err,
+			)
+		}
+		txs[i] = tx
+	}
+	return txs, nil
+}

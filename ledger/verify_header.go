@@ -831,9 +831,10 @@ func (ls *LedgerState) ValidatePraosHeader(
 	if err != nil {
 		return err
 	}
-	return ls.verifyBlockHeaderStateWithCache(
+	return ls.verifyBlockHeaderStateInView(
 		ctx,
 		block, epoch.EpochId, epochCache, allowStateDefer,
+		headerLedgerView{},
 	)
 }
 
@@ -1319,6 +1320,27 @@ func (ls *LedgerState) verifyBlockHeaderStateWithCache(
 	epochCache []models.Epoch,
 	allowStateDefer bool,
 ) error {
+	if ls.config.Consensus != nil &&
+		ls.config.Consensus.Name() == nodeconsensus.TachysProviderName {
+		// A cache without the epoch leaves the nonce nil, which the Tachys
+		// authorization defers on rather than falling back to Praos.
+		var epochNonce []byte
+		for _, epoch := range epochCache {
+			if epoch.EpochId == epochId {
+				epochNonce = epoch.Nonce
+				break
+			}
+		}
+		return ls.verifyTachysHeaderStateWithCache(
+			ctx,
+			block,
+			epochId,
+			epochCache,
+			allowStateDefer,
+			epochNonce,
+			headerLedgerView{},
+		)
+	}
 	return ls.verifyBlockHeaderStateInView(
 		ctx,
 		block,

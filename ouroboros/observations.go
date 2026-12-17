@@ -109,7 +109,8 @@ func (o *Ouroboros) admitObservedTx(ctx context.Context, tx sdkchain.Tx) error {
 			outcome = "already_applied"
 		case errors.Is(err, mempool.ErrInputResolution),
 			errors.Is(err, mempool.ErrMempoolStopped),
-			errors.Is(err, mempool.ErrNilValidator):
+			errors.Is(err, mempool.ErrNilValidator),
+			errors.Is(err, mempool.ErrAppliedLookup):
 			outcome = "infrastructure"
 		default:
 			if _, full := errors.AsType[*mempool.MempoolFullError](err); full {

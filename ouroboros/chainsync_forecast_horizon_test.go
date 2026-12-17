@@ -696,3 +696,71 @@ func TestChainsyncForecastHorizonResyncProgressIsNotDenied(t *testing.T) {
 		)
 	}
 }
+
+// Headers that reach the horizon while a resync is already pending or fired
+// are turned away without a resync, so they must not advance the no-progress
+// count: only armed resyncs are replays.
+func TestChainsyncForecastHorizonResyncCountsOnlyArmedResyncs(t *testing.T) {
+	t.Parallel()
+
+	f := newForecastHorizonFixture(t, "10.0.0.27:3001")
+	_, resyncCh := f.o.eventBus.Subscribe(event.ChainsyncResyncEventType)
+	f.noWorkAdmission()
+	header := newTestBlockHeader(400, 7, 0xa8)
+
+	f.rollForward(t, header)
+	testutil.RequireReceive(
+		t,
+		resyncCh,
+		testutil.AsyncWait,
+		"the first forecast wait must publish a resync",
+	)
+	// The fired marker stays until the resync handler clears it, so these are
+	// not armed.
+	for range 3 * chainsyncForecastNoWorkMaxRepeats {
+		f.rollForward(t, header)
+	}
+	f.o.cancelFutureHeaderResync(f.conn)
+
+	// One resync is already counted; the threshold is reached only after
+	// MaxRepeats further armed resyncs at the same block.
+	for range chainsyncForecastNoWorkMaxRepeats {
+		require.Equal(
+			t,
+			event.ChainsyncResyncReasonForecastHorizonNoWork,
+			f.requireNextResyncReason(t, resyncCh, header),
+		)
+	}
+	require.Equal(
+		t,
+		event.ChainsyncResyncReasonForecastHorizonNoProgress,
+		f.requireNextResyncReason(t, resyncCh, header),
+	)
+}
+
+// A peer that rolls back below an earlier stop and then serves ascending
+// headers is advancing; its stops are not repeats of one stalled header.
+func TestChainsyncForecastHorizonResyncRollbackBelowEarlierStopIsNotDenied(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	f := newForecastHorizonFixture(t, "10.0.0.28:3001")
+	_, resyncCh := f.o.eventBus.Subscribe(event.ChainsyncResyncEventType)
+	f.noWorkAdmission()
+
+	blocks := []uint64{1000}
+	for b := uint64(900); b < 900+3*chainsyncForecastNoWorkMaxRepeats; b++ {
+		blocks = append(blocks, b)
+	}
+	for _, block := range blocks {
+		require.Equal(
+			t,
+			event.ChainsyncResyncReasonForecastHorizonNoWork,
+			f.requireNextResyncReason(
+				t, resyncCh, newTestBlockHeader(400+block, block, 0xa9),
+			),
+			"block %d", block,
+		)
+	}
+}

@@ -102,9 +102,9 @@ const (
 	chainsyncDivergentPeerCooldown = 2 * time.Minute
 
 	// chainsyncForecastNoWorkMaxRepeats is how many forecast-horizon resyncs
-	// in a row may stop at a header no further along than the previous one
-	// before the peer is denied. An honest peer's replay moves the stopping
-	// header forward, so this only bounds a replay that cannot.
+	// in a row may stop at the same header as the previous one before the peer
+	// is denied. An honest peer's replay moves the stopping header, so this
+	// only bounds a replay that cannot.
 	chainsyncForecastNoWorkMaxRepeats = 3
 )
 
@@ -193,6 +193,25 @@ func (o *Ouroboros) scheduleHeaderResync(
 	onset time.Time,
 	reason string,
 ) bool {
+	return o.scheduleHeaderResyncChoosing(
+		connId,
+		onset,
+		func() string { return reason },
+	)
+}
+
+// scheduleHeaderResyncChoosing arms a recovery timer like scheduleHeaderResync,
+// but takes the reason from chooseReason, which runs only when this call arms
+// the timer and while the schedule is still protected by futureHeaderResyncMu.
+// A caller whose reason depends on state it advances per resync therefore
+// advances it exactly once per resync that is armed, never for a call that a
+// pending or fired marker or a closed connection turns away. chooseReason must
+// not call back into the schedule.
+func (o *Ouroboros) scheduleHeaderResyncChoosing(
+	connId ouroboros.ConnectionId,
+	onset time.Time,
+	chooseReason func() string,
+) bool {
 	if o.chainsyncScheduleAt == nil || o.eventBus == nil || onset.IsZero() {
 		return false
 	}
@@ -215,7 +234,7 @@ func (o *Ouroboros) scheduleHeaderResync(
 		}
 		current.cancel()
 	}
-	scheduled := &scheduledChainsyncResync{onset: onset, reason: reason}
+	scheduled := &scheduledChainsyncResync{onset: onset}
 	// A timer whose onset is already due may invoke its callback before the
 	// scheduler returns. Arm publication only after the marker and cancel
 	// function are installed, or that callback can observe no current timer and
@@ -266,6 +285,9 @@ func (o *Ouroboros) scheduleHeaderResync(
 		o.futureHeaderResyncMu.Unlock()
 		return false
 	}
+	// The timer callback reads the reason only after armed closes, and
+	// cancelPendingIngressPromotionResync reads it under the same lock.
+	scheduled.reason = chooseReason()
 	close(armed)
 	o.futureHeaderResyncMu.Unlock()
 	return true
@@ -845,7 +867,7 @@ func (o *Ouroboros) chainsyncServerConnOpts(
 	if activityEnabled {
 		requestNext = o.chainsyncServerRequestNextTrustedLocal
 	}
-	opts := []ochainsync.ChainSyncOptionFunc{
+	return []ochainsync.ChainSyncOptionFunc{
 		ochainsync.WithFindIntersectFunc(
 			o.instrumentChainsyncFindIntersect(
 				func(
@@ -876,10 +898,6 @@ func (o *Ouroboros) chainsyncServerConnOpts(
 		ochainsync.WithIdleTimeout(1 * time.Hour),
 		ochainsync.WithBlockTimeout(o.config.ChainsyncBlockTimeout),
 	}
-	if o.config.PostQuantum {
-		opts = append(opts, ochainsync.WithPostQuantum())
-	}
-	return opts
 }
 
 func (o *Ouroboros) chainsyncClientConnOpts() []ochainsync.ChainSyncOptionFunc {
@@ -3749,14 +3767,17 @@ func (o *Ouroboros) admitChainsyncHeader(
 			"slot", blockSlot,
 			"connection_id", ctx.ConnectionId.String(),
 		)
-		reason := event.ChainsyncResyncReasonForecastHorizonNoWork
-		if o.forecastNoWorkStalled(
+		blockNumber := e.BlockHeader.BlockNumber()
+		o.scheduleHeaderResyncChoosing(
 			ctx.ConnectionId,
-			e.BlockHeader.BlockNumber(),
-		) {
-			reason = event.ChainsyncResyncReasonForecastHorizonNoProgress
-		}
-		o.scheduleHeaderResync(ctx.ConnectionId, time.Now(), reason)
+			time.Now(),
+			func() string {
+				if o.forecastNoWorkStalled(ctx.ConnectionId, blockNumber) {
+					return event.ChainsyncResyncReasonForecastHorizonNoProgress
+				}
+				return event.ChainsyncResyncReasonForecastHorizonNoWork
+			},
+		)
 		return false, nil
 	}
 	if errors.Is(err, ledger.ErrChainsyncHeaderDisconnected) {
@@ -3819,12 +3840,18 @@ func (o *Ouroboros) admitChainsyncHeader(
 	return true, nil
 }
 
-// forecastNoWorkStalled records that connId's header at blockNumber hit the
-// forecast horizon with no local work to advance it, and reports whether this
-// is a replay loop. Each such resync re-intersects the peer at a local point
-// and replays its headers, so the stopping header is the same block again
-// unless the replay made progress. A peer whose chain forks from ours deeper
-// than k can never be adopted, so no number of replays moves that header.
+// forecastNoWorkStalled records one armed forecast-horizon resync for connId
+// whose header at blockNumber hit the horizon with no local work to advance
+// it, and reports whether the resyncs form a replay loop. Each such resync
+// re-intersects the peer at a local point and replays its headers, so the
+// stopping header is the same block again unless the replay made progress. A
+// peer whose chain forks from ours deeper than k can never be adopted, so no
+// number of replays moves that header.
+//
+// Two stops belong to the same stalled run only when they stop at the same
+// block number as the immediately preceding stop. Any other number, higher or
+// lower, starts a new run: a peer that rolls back below an earlier stop and
+// then serves ascending headers is advancing, not replaying one header.
 func (o *Ouroboros) forecastNoWorkStalled(
 	connId ouroboros.ConnectionId,
 	blockNumber uint64,
@@ -3832,7 +3859,7 @@ func (o *Ouroboros) forecastNoWorkStalled(
 	o.chainsyncReintersectMu.Lock()
 	defer o.chainsyncReintersectMu.Unlock()
 	run, ok := o.chainsyncForecastNoWork[connId]
-	if !ok || blockNumber > run.blockNumber {
+	if !ok || blockNumber != run.blockNumber {
 		o.chainsyncForecastNoWork[connId] = forecastNoWorkRun{
 			blockNumber: blockNumber,
 		}
@@ -3848,8 +3875,8 @@ func (o *Ouroboros) forecastNoWorkStalled(
 }
 
 // forecastNoWorkRun is a connection's forecast-horizon resync history: the
-// highest block that stopped a replay and how many replays since have stopped
-// at no higher one.
+// block of the latest armed stop and how many armed resyncs in a row have
+// stopped at that same block.
 type forecastNoWorkRun struct {
 	blockNumber uint64
 	repeats     int

@@ -112,7 +112,7 @@ func (s *Server) readHistoricalBalance(
 }
 
 // readCurrentBalance reads the balance at the tip. The reported block comes
-// from the same snapshot as the scanned UTxOs.
+// from the same read as the balance.
 func (s *Server) readCurrentBalance(
 	ctx context.Context,
 	req *AccountBalanceRequest,
@@ -126,7 +126,7 @@ func (s *Server) readCurrentBalance(
 	if err != nil {
 		return point, nil, wrapErr(ErrInvalidRequest, err), nil
 	}
-	balance, blockID, err := s.currentBalance(ctx, pattern)
+	balance, blockID, err := s.currentBalance(ctx, addr, pattern)
 	if err != nil {
 		return point, nil, nil, err
 	}
@@ -281,7 +281,29 @@ func (s *Server) scanAccount(
 	return s.tipBlockID(tip)
 }
 
+// currentBalance reads the tip balance as a metadata aggregate, and pages
+// through the address's UTxOs only when the store cannot match the exact
+// address without their CBOR.
 func (s *Server) currentBalance(
+	ctx context.Context,
+	addr ledger.Address,
+	pattern models.UtxoAddressPattern,
+) (models.AddressBalance, *BlockIdentifier, error) {
+	balance, tip, err := s.config.Database.UtxoBalanceByAddress(ctx, addr)
+	if err == nil {
+		blockID, err := s.tipBlockID(tip)
+		if err != nil {
+			return models.AddressBalance{}, nil, err
+		}
+		return balance, blockID, nil
+	}
+	if !errors.Is(err, models.ErrExactAddressIndexIncomplete) {
+		return models.AddressBalance{}, nil, err
+	}
+	return s.scanBalance(ctx, pattern)
+}
+
+func (s *Server) scanBalance(
 	ctx context.Context,
 	pattern models.UtxoAddressPattern,
 ) (models.AddressBalance, *BlockIdentifier, error) {

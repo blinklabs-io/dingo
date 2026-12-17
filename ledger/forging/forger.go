@@ -4983,8 +4983,7 @@ func (f *BlockForger) prepareLeiosEndorserBlock(
 	var truncated bool
 	if provider, ok := f.leiosValidator.(PreparedLeiosSelectionProvider); ok &&
 		basis.receipt != nil &&
-		len(basis.parentHash) > 0 &&
-		basis.closure == nil {
+		len(basis.parentHash) > 0 {
 		validatedTxs, truncated, *basis.receipt, err = selectPreparedLeiosTransactions(
 			ctx,
 			txs,

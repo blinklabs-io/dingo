@@ -991,6 +991,11 @@ func (o *utxoOverlay) simulateRemoveBatch(
 	return aggregateApplied(o.settled, remaining, o.accounts)
 }
 
+// ErrAppliedLookup reports that a peer-submitted transaction failed
+// validation and the storage read that tells whether the ledger already
+// applied it also failed, so no verdict was reached on the transaction.
+var ErrAppliedLookup = errors.New("mempool: applied transaction lookup failed")
+
 // ErrNilValidator is returned by runtime mempool operations that require
 // a non-nil validator. The constructor refuses to build a Mempool without
 // one, so seeing this in a running node is a programmer error — but
@@ -3063,7 +3068,8 @@ func (m *Mempool) addTransactionAttempt(
 				applied, appliedErr := isApplied(tmpTx.Hash().Bytes())
 				if appliedErr != nil {
 					return fmt.Errorf(
-						"check applied transaction: %w",
+						"%w: check applied transaction: %w",
+						ErrAppliedLookup,
 						appliedErr,
 					)
 				}
