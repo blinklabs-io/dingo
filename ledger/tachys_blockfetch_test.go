@@ -114,6 +114,32 @@ func TestVerifyBlockHeaderStateWithCacheTachysSchedule(t *testing.T) {
 		require.True(t, IsHeaderVerificationDeferred(err), err)
 	})
 
+	t.Run("defers without the epoch in the cache", func(t *testing.T) {
+		t.Parallel()
+		ls, tb := tachysBlockfetchFixture(t, 91, true)
+		var withoutEpoch []models.Epoch
+		for _, epoch := range ls.epochCacheSnapshot() {
+			if epoch.EpochId != 5 {
+				withoutEpoch = append(withoutEpoch, epoch)
+			}
+		}
+		err := ls.verifyBlockHeaderStateWithCache(
+			t.Context(), tb.block, 5, withoutEpoch, false,
+		)
+		require.Error(t, err)
+		require.True(t, IsHeaderVerificationDeferred(err), err)
+	})
+
+	t.Run("ValidatePraosHeader stays Praos", func(t *testing.T) {
+		t.Parallel()
+		// The issuer is not the scheduled Tachys leader, but the Praos entry
+		// point authorizes by the VRF threshold whatever provider is selected.
+		ls, tb := tachysBlockfetchFixture(t, 91, true)
+		require.NoError(t, ls.ValidatePraosHeader(
+			t.Context(), tb.block, false, false,
+		))
+	})
+
 	t.Run("praos selection keeps the VRF threshold", func(t *testing.T) {
 		t.Parallel()
 		// Default Praos selection authorizes by the VRF threshold, and no
