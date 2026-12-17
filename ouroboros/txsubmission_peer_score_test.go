@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/mempool"
 	"github.com/blinklabs-io/dingo/utxoref"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
@@ -87,6 +88,7 @@ func TestTxsubmissionRejectionCountsAgainstPeer(t *testing.T) {
 		{"mempool stopped", mempool.ErrMempoolStopped, false},
 		{"input resolution", fmt.Errorf("wrap: %w", mempool.ErrInputResolution), false},
 		{"nil validator", mempool.ErrNilValidator, false},
+		{"applied lookup", fmt.Errorf("wrap: %w", mempool.ErrAppliedLookup), false},
 		{"pending state moved", mempool.ErrPendingStateMoved, false},
 		{"already applied", mempool.ErrTransactionAlreadyApplied, false},
 	} {
@@ -149,4 +151,53 @@ func (v txsubmissionRejectAllValidator) ValidateTxWithOverlay(
 	_ *utxoref.StateOverlay,
 ) error {
 	return v.ValidateTx(tx)
+}
+
+// txsubmissionFailingAppliedLookupValidator rejects every transaction and
+// fails the read that tells whether the ledger already applied it.
+type txsubmissionFailingAppliedLookupValidator struct {
+	txsubmissionRejectAllValidator
+}
+
+func (v txsubmissionFailingAppliedLookupValidator) WithResolvingTxValidationSession(
+	_ context.Context,
+	fn func(
+		func(
+			gledger.Transaction,
+			map[utxoref.Key]struct{},
+			map[utxoref.Key]lcommon.Utxo,
+			*utxoref.StateOverlay,
+		) error,
+		func() bool,
+		func(func() error) (bool, error),
+		func([]models.UtxoId) ([]models.Utxo, error),
+		func([]byte) (bool, error),
+	) error,
+) error {
+	return fn(
+		v.ValidateTxWithOverlay,
+		func() bool { return true },
+		func(commit func() error) (bool, error) { return true, commit() },
+		nil,
+		func([]byte) (bool, error) {
+			return false, errors.New("storage read failed")
+		},
+	)
+}
+
+func TestPeerSubmissionAppliedLookupFailureDoesNotCountAgainstPeer(t *testing.T) {
+	t.Parallel()
+	fixture := txsubmissionTestFixtures(t)[0]
+	h := newTxSubmissionRelayHarnessWithOpts(t, txSubmissionRelayHarnessOpts{
+		validatorA: txsubmissionFailingAppliedLookupValidator{},
+	})
+	defer h.close(t)
+
+	err := h.mA.AddTransaction(
+		mempool.WithPeerSubmission(t.Context()),
+		txsubmissionRelayTestEraId,
+		fixture.body,
+	)
+	require.ErrorIs(t, err, mempool.ErrAppliedLookup)
+	assert.False(t, txsubmissionRejectionCountsAgainstPeer(err))
 }

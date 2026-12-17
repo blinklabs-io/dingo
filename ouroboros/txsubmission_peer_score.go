@@ -79,7 +79,7 @@ func (s *txsubmissionPeerScore) claimDelay() time.Duration {
 
 // txsubmissionRejectionCountsAgainstPeer reports whether a failed admission is
 // attributable to the offered transaction. Cancellation, a full mempool, a stopped or missing
-// mempool or validator, a failed input read and a moved pending state say
+// mempool or validator, a failed input or applied-transaction read and a moved pending state say
 // nothing about the peer, so they must not lower its priority.
 func txsubmissionRejectionCountsAgainstPeer(err error) bool {
 	if err == nil {
@@ -99,6 +99,7 @@ func txsubmissionRejectionCountsAgainstPeer(err error) bool {
 		!errors.Is(err, mempool.ErrMempoolStopped) &&
 		!errors.Is(err, mempool.ErrInputResolution) &&
 		!errors.Is(err, mempool.ErrNilValidator) &&
+		!errors.Is(err, mempool.ErrAppliedLookup) &&
 		!errors.Is(err, mempool.ErrPendingStateMoved) &&
 		!errors.Is(err, mempool.ErrTransactionAlreadyApplied)
 }
