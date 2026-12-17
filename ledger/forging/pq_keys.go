@@ -317,18 +317,13 @@ func (s *pqKESSigner) precomputeLocked() {
 		s.key.Period+1 >= s.key.Scheme().MaxPeriod() {
 		return
 	}
-	period, data, scheme := s.key.Period, bytes.Clone(s.key.Data), s.key.Scheme()
+	clone, scheme := s.key.Clone(), s.key.Scheme()
 	s.computing = true
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		defer wipeCredentialBytes(data)
-		var evolved *kes.SumSecretKey
-		clone, err := scheme.SecretKeyFromBytes(period, data)
-		if err == nil {
-			// Update consumes clone.
-			evolved, err = scheme.Update(clone)
-		}
+		// Update consumes clone.
+		evolved, err := scheme.Update(clone)
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		s.computing = false
