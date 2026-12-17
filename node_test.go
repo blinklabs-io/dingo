@@ -70,6 +70,7 @@ import (
 	"github.com/blinklabs-io/dingo/topology"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/cbor"
+	"github.com/blinklabs-io/gouroboros/connection"
 	"github.com/blinklabs-io/gouroboros/kes"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -2791,7 +2792,7 @@ func TestEffectiveBarkHostDefaultsToLoopbackWhenLifecycleEnabled(t *testing.T) {
 }
 
 func newNodeTestConnId(id uint) ouroboros.ConnectionId {
-	return ouroboros.ConnectionId{
+	cid := ouroboros.ConnectionId{
 		LocalAddr: &net.TCPAddr{
 			IP:   net.IPv4(127, 0, 0, 1),
 			Port: 6000,
@@ -2801,6 +2802,7 @@ func newNodeTestConnId(id uint) ouroboros.ConnectionId {
 			Port: int(id),
 		},
 	}
+	return connection.NewConnectionId(cid.LocalAddr, cid.RemoteAddr)
 }
 
 type nodeTestSecurityParamLedger struct {
