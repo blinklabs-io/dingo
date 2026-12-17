@@ -24,8 +24,10 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/dingo/config/cardano"
+	nodeconsensus "github.com/blinklabs-io/dingo/consensus"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/gouroboros/consensus"
+	"github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/pqcrypto"
 	"github.com/stretchr/testify/require"
@@ -42,7 +44,7 @@ func TestVerifyHeaderCryptoPQGateOnAcceptsPQHeader(t *testing.T) {
 	k := testutil.NewPQKeys(t)
 	block := testutil.PQBlock(t, k, 10)
 	require.NoError(t, verifyHeaderCryptoParameters(
-		block, pqTestNonceHex(), pqTestSlotsPerKesPeriod, 62, k.Config, nil,
+		block, pqTestNonceHex(), pqTestSlotsPerKesPeriod, 62, k.Config, nil, false,
 	))
 }
 
@@ -51,7 +53,7 @@ func TestVerifyHeaderCryptoPQGateOffRejectsPQHeader(t *testing.T) {
 	k := testutil.NewPQKeys(t)
 	block := testutil.PQBlock(t, k, 10)
 	err := verifyHeaderCryptoParameters(
-		block, pqTestNonceHex(), pqTestSlotsPerKesPeriod, 62, nil, nil,
+		block, pqTestNonceHex(), pqTestSlotsPerKesPeriod, 62, nil, nil, false,
 	)
 	require.Error(t, err)
 	require.True(t, errors.Is(err, pqcrypto.ErrNotEnabled), "got: %v", err)
@@ -68,6 +70,7 @@ func TestVerifyHeaderCryptoPQGateOnRejectsEd25519Header(t *testing.T) {
 		62,
 		k.Config,
 		nil,
+		false,
 	)
 	require.Error(t, err)
 	require.True(t, errors.Is(err, pqcrypto.ErrLegacyRejected), "got: %v", err)
@@ -150,4 +153,62 @@ func TestCheckLeaderVRFOutputUsesLaVRuleWhenGateIsOn(t *testing.T) {
 
 	_, err = checkLeaderVRFOutput(eligibility, make([]byte, 64), k.Config)
 	require.ErrorContains(t, err, "LaV VRF output")
+}
+
+// A header with no VRF certificate is valid only where the selected consensus
+// provider says headers carry none, and a header that carries one is not valid
+// there. The KES and opcert checks run in both.
+func TestVerifyHeaderCryptoVRFFreeAcceptsOnlyEmptyCertificate(t *testing.T) {
+	t.Parallel()
+	k := testutil.NewPQKeys(t)
+	free := testutil.PQBlockVRFFree(t, k, 10)
+	full := testutil.PQBlock(t, k, 10)
+	verify := func(block ledger.Block, vrfFree bool) error {
+		return verifyHeaderCryptoParameters(
+			block, pqTestNonceHex(), pqTestSlotsPerKesPeriod, 62,
+			k.Config, vrfFree,
+		)
+	}
+
+	require.NoError(t, verify(free, true))
+	require.Error(t, verify(free, false))
+	require.Error(t, verify(full, true))
+	require.NoError(t, verify(full, false))
+}
+
+// A LedgerState reads the mode from its consensus provider.
+func TestLedgerStateVRFFreeFollowsConsensusProvider(t *testing.T) {
+	t.Parallel()
+	require.False(t, (*LedgerState)(nil).vrfFree())
+	require.False(t, (&LedgerState{}).vrfFree())
+	for provider, want := range map[nodeconsensus.Provider]bool{
+		nodeconsensus.NewPraosProvider():         false,
+		nodeconsensus.NewTachysProvider():        false,
+		nodeconsensus.NewTachysVRFFreeProvider(): true,
+	} {
+		ls := &LedgerState{}
+		ls.config.Consensus = provider
+		require.Equal(t, want, ls.vrfFree(), provider.Name())
+	}
+}
+
+// With no VRF key in the header there is nothing to bind to the pool's
+// registered VRF key, so the registration check does not run. Where a VRF
+// certificate is required, a header without a key is rejected by it.
+func TestRegisteredVrfKeyCheckSkippedOnlyWhenVRFFree(t *testing.T) {
+	t.Parallel()
+	k := testutil.NewPQKeys(t)
+	block := testutil.PQBlockVRFFree(t, k, 10)
+
+	free := &LedgerState{}
+	free.config.Consensus = nodeconsensus.NewTachysVRFFreeProvider()
+	require.NoError(t, free.verifyRegisteredVrfKeyFromSnapshot(
+		t.Context(), block, nil, electingSnapshot{},
+	))
+
+	required := &LedgerState{}
+	required.config.Consensus = nodeconsensus.NewTachysProvider()
+	require.ErrorContains(t, required.verifyRegisteredVrfKeyFromSnapshot(
+		t.Context(), block, nil, electingSnapshot{},
+	), "VRF key unavailable")
 }

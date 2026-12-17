@@ -82,6 +82,7 @@ func verifyBlockHeader(
 		62,
 		nil,
 		nil,
+		false,
 	)
 }
 

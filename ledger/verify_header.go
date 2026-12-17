@@ -556,6 +556,7 @@ func (ls *LedgerState) verifyBlockHeaderStatelessCryptoWithEpochNonce(
 		ls.maxKESEvolutions(),
 		ls.PQConfig(),
 		ls.opCertReuseLookupFor(ctx, block.Header()),
+		ls.vrfFree(),
 	); err != nil {
 		return err
 	}
@@ -691,6 +692,7 @@ func verifyBlockHeaderHex(
 	maxKesEvolutions uint64,
 	pq *pqcrypto.Config,
 	reuse *opCertReuseLookup,
+	vrfFree bool,
 ) error {
 	// Skip Byron-era blocks - they use PBFT consensus, not Praos,
 	// and do not have VRF/KES/OpCert fields
@@ -725,6 +727,7 @@ func verifyBlockHeaderHex(
 		SkipBlockLimitsValidation: true,
 		MaxKesEvolutions:          maxKesEvolutions,
 		PQ:                        pq,
+		VRFFree:                   vrfFree,
 	}
 	if reuse != nil {
 		config.LookupIntroducedOpCert = reuse.lookup
@@ -904,6 +907,7 @@ func (ls *LedgerState) verifyBlockHeaderStatelessCryptoWithCache(
 	if err := verifyHeaderCryptoParameters(
 		block, nonce, slotsPerKesPeriod, maxEvolutions, ls.PQConfig(),
 		ls.opCertReuseLookupFor(ctx, block.Header()),
+		ls.vrfFree(),
 	); err != nil {
 		return models.Epoch{}, nil, err
 	}
@@ -917,6 +921,7 @@ func verifyHeaderCryptoParameters(
 	slotsPerKesPeriod, maxEvolutions uint64,
 	pq *pqcrypto.Config,
 	reuse *opCertReuseLookup,
+	vrfFree bool,
 ) error {
 	if err := verifyBlockHeaderHex(
 		block,
@@ -925,6 +930,7 @@ func verifyHeaderCryptoParameters(
 		maxEvolutions,
 		pq,
 		reuse,
+		vrfFree,
 	); err != nil {
 		return err
 	}
@@ -1331,6 +1337,24 @@ func (ls *LedgerState) verifyBlockHeaderStateInView(
 	allowStateDefer bool,
 	view headerLedgerView,
 ) error {
+	if nodeconsensus.IsTachys(ls.config.Consensus) {
+		// Blockfetch reaches header state verification here rather than
+		// through the provider, so the public schedule is applied at this
+		// point too.
+		for i := range epochCache {
+			if epochCache[i].EpochId == epochId {
+				return ls.verifyTachysHeaderStateWithCache(
+					ctx,
+					block,
+					epochId,
+					epochCache,
+					allowStateDefer,
+					epochCache[i].Nonce,
+					view,
+				)
+			}
+		}
+	}
 	return ls.verifyBlockHeaderStateWithAuthorization(
 		ctx,
 		block,
@@ -1369,8 +1393,7 @@ func (ls *LedgerState) verifySelectedBlockHeaderStateWithCache(
 	intersection ocommon.Point,
 ) error {
 	view := forkLedgerView(intersection)
-	if ls.config.Consensus != nil &&
-		ls.config.Consensus.Name() == nodeconsensus.TachysProviderName {
+	if nodeconsensus.IsTachys(ls.config.Consensus) {
 		return ls.verifyTachysHeaderStateWithCache(
 			ctx,
 			block,
@@ -3460,6 +3483,11 @@ func (ls *LedgerState) verifyRegisteredVrfKeyFromSnapshot(
 ) error {
 	// Byron (PBFT) blocks have no pool-registered VRF key.
 	if block.Era().Id == byron.EraIdByron {
+		return nil
+	}
+	// A VRF-free header carries no key; header crypto verification has
+	// already required it empty.
+	if ls.vrfFree() {
 		return nil
 	}
 	poolKeyHash := issuer.PoolKeyHash(block)

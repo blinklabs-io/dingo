@@ -531,3 +531,77 @@ func TestRetiredPQKESSignerDoesNotOverwriteTheNewKeyFile(t *testing.T) {
 	require.Equal(t, newVkey, vkey, "the new key file is untouched")
 	require.Zero(t, period)
 }
+
+// A VRF-free builder forges a header whose VRF key, output and proof are
+// empty, which the VRF-free validator accepts and a validator that requires
+// the certificate does not.
+func TestBuildBlockVRFFreeForgesHeaderWithoutVRFBytes(t *testing.T) {
+	t.Parallel()
+	cfg := testutil.NewPQKeys(t).Config
+	paths := writePQKeyFiles(t, cfg, 0)
+	creds := NewPoolCredentials()
+	t.Cleanup(creds.Close)
+	require.NoError(t, creds.LoadPQFromFiles(
+		cfg, paths.vrf, paths.kes, paths.opCert,
+	))
+	require.NoError(t, creds.ValidateKESPeriod(
+		synthGenesis(100, 62, time.Second, time.Unix(0, 0)), 0,
+	))
+
+	nonce := bytes.Repeat([]byte{0x44}, 32)
+	pparams := &dijkstra.DijkstraProtocolParameters{
+		ConwayProtocolParameters: conway.ConwayProtocolParameters{
+			MaxTxSize:        65536,
+			MaxBlockBodySize: 262144,
+			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+				Major: 12,
+			},
+			MaxBlockExUnits: lcommon.ExUnits{
+				Memory: 62000000,
+				Steps:  20000000000,
+			},
+		},
+	}
+	builder, err := NewDefaultBlockBuilder(BlockBuilderConfig{
+		Mempool:         &mockMempool{transactions: []MempoolTransaction{}},
+		PParamsProvider: &mockPParamsProvider{pparams: pparams},
+		ChainTip: &mockChainTip{
+			tip: ochainsync.Tip{
+				Point:       ocommon.Point{Slot: 10, Hash: make([]byte, 32)},
+				BlockNumber: 5,
+			},
+		},
+		EpochNonce:  &mockEpochNonceProvider{epoch: 0, nonce: nonce},
+		Credentials: creds,
+		VRFFree:     true,
+	})
+	require.NoError(t, err)
+
+	block, _, err := builder.BuildBlock(context.Background(), 11, 0)
+	require.NoError(t, err)
+	header, ok := block.Header().(*dijkstra.DijkstraBlockHeader)
+	require.True(t, ok)
+	require.Empty(t, header.Body.VrfKey)
+	require.Empty(t, header.Body.VrfResult.Output)
+	require.Empty(t, header.Body.VrfResult.Proof)
+
+	verify := func(vrfFree bool) error {
+		_, _, _, _, err := ledger.VerifyBlock(
+			block,
+			hex.EncodeToString(nonce),
+			100,
+			lcommon.VerifyConfig{
+				MaxKesEvolutions:          62,
+				SkipBodyHashValidation:    true,
+				SkipTransactionValidation: true,
+				SkipStakePoolValidation:   true,
+				SkipBlockLimitsValidation: true,
+				PQ:                        cfg,
+				VRFFree:                   vrfFree,
+			},
+		)
+		return err
+	}
+	require.NoError(t, verify(true))
+	require.Error(t, verify(false))
+}

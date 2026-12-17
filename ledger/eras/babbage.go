@@ -169,7 +169,9 @@ func CalculateEtaVBabbage(
 	}
 	// Praos (Babbage+) uses domain separation + double hash,
 	// unlike TPraos which uses the raw VRF output directly.
-	vrfNonce := praosVRFNonceValue(h.Body.VrfResult.Output)
+	vrfNonce := praosNonceContribution(
+		h.Body.Slot, h.Body.VrfResult.Output,
+	)
 	tmpNonce, err := CombineNonceBytes(
 		prevBlockNonce,
 		vrfNonce,

@@ -29,9 +29,7 @@ import (
 	"github.com/blinklabs-io/dingo/consensus/praos"
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/gouroboros/consensus"
-	"github.com/blinklabs-io/gouroboros/ledger/babbage"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
-	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/blinklabs-io/gouroboros/pqcrypto"
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -1306,7 +1304,7 @@ func (e *Election) computeTachysSchedule(
 	if err != nil {
 		return nil, fmt.Errorf("resolve Tachys era: %w", err)
 	}
-	if eraID != babbage.EraIdBabbage && eraID != conway.EraIdConway {
+	if !nodeconsensus.TachysSupportsEra(eraID) {
 		return nil, fmt.Errorf("tachys does not support ledger era %d", eraID)
 	}
 	schedule := NewSchedule(

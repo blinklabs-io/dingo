@@ -90,11 +90,7 @@ func TestTachysConfigurationRequiresSupportedNetworkShape(t *testing.T) {
 		cfg := NewConfig(WithCardanoNodeConfig(nodeCfg))
 		cfg.genesisBootstrap = false
 		cfg.cfg.Mithril.Enabled = false
-		require.ErrorContains(
-			t,
-			validateConsensusConfiguration(&cfg, provider),
-			"post-quantum",
-		)
+		require.NoError(t, validateConsensusConfiguration(&cfg, provider))
 	})
 	t.Run("sparse slots", func(t *testing.T) {
 		cfg := tachysTestConfig(t)
@@ -155,6 +151,82 @@ func (s *consensusIdentityMemoryStore) SetChainState(
 ) error {
 	s.value = value
 	return nil
+}
+
+// The VRF-free provider takes the same network shape as Tachys, with or
+// without the post-quantum gate, and Dijkstra active from genesis.
+func TestTachysVRFFreeConfigurationMatrix(t *testing.T) {
+	t.Parallel()
+
+	atGenesis := func(cfg Config) Config {
+		epoch := uint64(0)
+		enabled := true
+		cfg.CardanoNodeConfig().TestDijkstraHardForkAtEpoch = &epoch
+		cfg.CardanoNodeConfig().ExperimentalHardForksEnabled = &enabled
+		return cfg
+	}
+	postQuantum := func(t *testing.T) Config {
+		nodeCfg := postQuantumDevnetConfig(t)
+		nodeCfg.ShelleyGenesis().ActiveSlotsCoeff.Rat = big.NewRat(1, 1)
+		cfg := NewConfig(WithCardanoNodeConfig(nodeCfg))
+		cfg.genesisBootstrap = false
+		cfg.cfg.Mithril.Enabled = false
+		return cfg
+	}
+	for _, provider := range []nodeconsensus.Provider{
+		nodeconsensus.NewTachysProvider(),
+		nodeconsensus.NewTachysVRFFreeProvider(),
+	} {
+		t.Run(provider.Name(), func(t *testing.T) {
+			t.Parallel()
+			t.Run("classical, Dijkstra at genesis", func(t *testing.T) {
+				cfg := atGenesis(tachysTestConfig(t))
+				require.NoError(t, validateConsensusConfiguration(&cfg, provider))
+			})
+			t.Run("post-quantum, Dijkstra at genesis", func(t *testing.T) {
+				cfg := atGenesis(postQuantum(t))
+				require.NoError(t, validateConsensusConfiguration(&cfg, provider))
+			})
+			t.Run("Dijkstra after genesis", func(t *testing.T) {
+				cfg := atGenesis(postQuantum(t))
+				epoch := uint64(1)
+				cfg.CardanoNodeConfig().TestDijkstraHardForkAtEpoch = &epoch
+				require.ErrorContains(
+					t,
+					validateConsensusConfiguration(&cfg, provider),
+					"Dijkstra transition at epoch 1",
+				)
+			})
+			t.Run("sparse slots", func(t *testing.T) {
+				cfg := atGenesis(postQuantum(t))
+				cfg.CardanoNodeConfig().ShelleyGenesis().ActiveSlotsCoeff.Rat =
+					big.NewRat(1, 2)
+				require.ErrorContains(
+					t,
+					validateConsensusConfiguration(&cfg, provider),
+					"activeSlotsCoeff 1/1",
+				)
+			})
+			t.Run("Leios mode", func(t *testing.T) {
+				cfg := atGenesis(postQuantum(t))
+				cfg.cfg.RunMode = internalconfig.RunModeLeios
+				require.ErrorContains(
+					t,
+					validateConsensusConfiguration(&cfg, provider),
+					"Leios",
+				)
+			})
+			t.Run("Mithril bootstrap", func(t *testing.T) {
+				cfg := atGenesis(postQuantum(t))
+				cfg.cfg.Mithril.Enabled = true
+				require.ErrorContains(
+					t,
+					validateConsensusConfiguration(&cfg, provider),
+					"Mithril",
+				)
+			})
+		})
+	}
 }
 
 func TestConsensusDatabaseIdentityCompatibility(t *testing.T) {

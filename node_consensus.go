@@ -52,17 +52,11 @@ func validateConsensusConfiguration(
 	cfg *Config,
 	provider nodeconsensus.Provider,
 ) error {
-	if provider == nil || provider.Name() != nodeconsensus.TachysProviderName {
+	if !nodeconsensus.IsTachys(provider) {
 		return nil
 	}
 	if cfg == nil {
 		return errors.New("tachys configuration is unavailable")
-	}
-	if nodeCfg := cfg.CardanoNodeConfig(); nodeCfg != nil &&
-		nodeCfg.PQConfig().Active() {
-		return errors.New(
-			"tachys does not support post-quantum cryptography",
-		)
 	}
 	if cfg.genesisBootstrap {
 		return errors.New("tachys does not support Genesis bootstrap")
@@ -70,6 +64,9 @@ func validateConsensusConfiguration(
 	if cfg.Mithril().Enabled {
 		return errors.New("tachys does not support Mithril bootstrap")
 	}
+	// With every slot led, a ranking block arrives each slot and supersedes
+	// the one that announced an endorser block before any voter may vote for
+	// it, so no endorser block is certified.
 	if cfg.RunMode() == internalconfig.RunModeLeios {
 		return errors.New("tachys does not support Leios mode")
 	}
@@ -91,7 +88,9 @@ func validateConsensusConfiguration(
 			)
 		}
 	}
-	if epoch, ok := nodeCfg.HardForkEpoch("dijkstra"); ok {
+	// A post-quantum network starts in Dijkstra; a later transition would
+	// need the schedule to span eras whose headers differ.
+	if epoch, ok := nodeCfg.HardForkEpoch("dijkstra"); ok && epoch != 0 {
 		return fmt.Errorf(
 			"tachys does not support the configured Dijkstra transition at epoch %d",
 			epoch,

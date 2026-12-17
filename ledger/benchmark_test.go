@@ -2718,6 +2718,7 @@ func benchmarkVerifyBlockHeader(b *testing.B) {
 				testMaxKESEvolutions,
 				nil,
 				nil,
+				false,
 			); err != nil {
 				b.Fatal(err)
 			}

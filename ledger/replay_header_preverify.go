@@ -36,6 +36,7 @@ type replayHeaderVerification struct {
 	kesSlots      uint64
 	kesEvolutions uint64
 	pq            *pqcrypto.Config
+	vrfFree       bool
 	done          chan struct{}
 	err           error
 	panicked      bool
@@ -141,8 +142,9 @@ func (ls *LedgerState) prepareReplayHeaders(
 			identity: identity, epoch: epoch.EpochId,
 			nonce:    ls.epochNonceHex(epoch.EpochId, epoch.Nonce),
 			kesSlots: kesSlots, kesEvolutions: kesEvolutions,
-			pq:   ls.PQConfig(),
-			done: make(chan struct{}),
+			pq:      ls.PQConfig(),
+			vrfFree: ls.vrfFree(),
+			done:    make(chan struct{}),
 		}
 		pending <- idx
 	}
@@ -211,6 +213,7 @@ func verifyReplayHeader(block gledger.Block, result *replayHeaderVerification) {
 	result.err = verifyHeaderCryptoParameters(
 		block, result.nonce, result.kesSlots, result.kesEvolutions, result.pq,
 		nil,
+		result.vrfFree,
 	)
 }
 

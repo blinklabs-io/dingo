@@ -15,6 +15,7 @@
 package eras
 
 import (
+	"encoding/binary"
 	"errors"
 
 	"github.com/blinklabs-io/dingo/config/cardano"
@@ -43,6 +44,29 @@ func praosVRFNonceValue(vrfOutput []byte) []byte {
 	// Step 2: nonce generation
 	nonceValue := lcommon.Blake2b256Hash(rangeExtended.Bytes())
 	return nonceValue.Bytes()
+}
+
+// vrfFreeNonceDomain separates the VRF-free nonce contribution from every
+// other hash in the protocol.
+const vrfFreeNonceDomain = "dingo/tachys-vrffree-nonce/v1"
+
+// praosNonceContribution returns the nonce contribution of a Praos block.
+//
+// A header with a VRF output contributes the Praos value derived from it. A
+// header with none is a VRF-free header, whose leader schedule is public:
+// it contributes a hash of its slot, which is the only thing the chain fixes
+// about the block. The rolling nonce is then a function of the slots that
+// have blocks, and carries no entropy beyond that. Validation decides which
+// headers a network accepts, and a network that requires a VRF certificate
+// never accepts an empty one, so the two cases do not mix on one chain.
+func praosNonceContribution(slot uint64, vrfOutput []byte) []byte {
+	if len(vrfOutput) != 0 {
+		return praosVRFNonceValue(vrfOutput)
+	}
+	input := make([]byte, 0, len(vrfFreeNonceDomain)+8)
+	input = append(input, vrfFreeNonceDomain...)
+	input = binary.BigEndian.AppendUint64(input, slot)
+	return lcommon.Blake2b256Hash(input).Bytes()
 }
 
 var ErrIncompatibleProtocolParams = errors.New("pparams are not expected type")

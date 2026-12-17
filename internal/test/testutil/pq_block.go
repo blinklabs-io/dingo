@@ -114,6 +114,18 @@ func buildPQKeys(kesAlg pqcrypto.AlgID) (*PQKeys, error) {
 // carries post-quantum objects only, signed by k at KES period 0.
 func PQBlock(t testing.TB, k *PQKeys, slot uint64) ledger.Block {
 	t.Helper()
+	return pqBlock(t, k, slot, false)
+}
+
+// PQBlockVRFFree is PQBlock with an empty VRF key, output and proof, the
+// header of a network whose leader schedule is public.
+func PQBlockVRFFree(t testing.TB, k *PQKeys, slot uint64) ledger.Block {
+	t.Helper()
+	return pqBlock(t, k, slot, true)
+}
+
+func pqBlock(t testing.TB, k *PQKeys, slot uint64, vrfFree bool) ledger.Block {
+	t.Helper()
 	body, err := cbor.Encode(dijkstra.DijkstraBlockBody{})
 	require.NoError(t, err)
 	nonce := lcommon.Nonce{Type: lcommon.NonceTypeNonce}
@@ -122,9 +134,13 @@ func PQBlock(t testing.TB, k *PQKeys, slot uint64) ledger.Block {
 	require.NoError(t, err)
 	out, proof, err := k.Config.VRFParams().Prove(k.VRFSeed, msg)
 	require.NoError(t, err)
+	vrfKey := k.VRFKey
+	if vrfFree {
+		vrfKey, out, proof = []byte{}, []byte{}, []byte{}
+	}
 	bodyHash := lcommon.Blake2b256Hash(body)
 	headerBody, err := cbor.Encode([]any{
-		uint64(0), slot, make([]byte, 32), k.Issuer, k.VRFKey,
+		uint64(0), slot, make([]byte, 32), k.Issuer, vrfKey,
 		[]any{out, proof},
 		uint64(len(body)), bodyHash[:],
 		[]any{

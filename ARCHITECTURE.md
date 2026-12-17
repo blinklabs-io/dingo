@@ -433,8 +433,14 @@ proves an epoch's slots in parallel and keeps each leader slot's proof in
 memory for the block header. A post-quantum producer signs from key files
 only: the KES key evolves in the background and each evolved key durably
 replaces the key file before it signs, so a restart cannot resume from a spent
-period and no earlier key stays on disk. The Tachys fast-path and live
-credential reload are refused under the setting.
+period and no earlier key stays on disk. Tachys runs under the
+setting with Dijkstra active from genesis: the public schedule names the pool by
+the hash of the cold key object and every other header check is unchanged. The
+`tachys-vrffree` provider also drops the VRF certificate, which is the large
+part of a post-quantum header: headers carry an empty VRF key, output and proof,
+validation requires them empty, and the epoch nonce evolves from block slots
+rather than VRF outputs. It has its own network and database identity, it is
+not CIP-0177, and its nonce has no entropy beyond which slots have blocks.
 
 `pqCrypto.opcertReuse` makes a header carry the cold key and signature of its
 operational certificate only when it introduces the certificate on its chain.

@@ -88,7 +88,8 @@ that ends a Mithril import never removes it; a database from a release that
 kept it there has the row copied into the block store when it opens. Startup rejects a different selected identity before ledger
 processing. Leader schedule records separately carry the same identity and a
 format version, so cached production schedules are reused only by the provider
-that computed them. Tachys uses the `tachys/cip177/<revision>` namespace;
+that computed them. Tachys uses the `tachys/cip177/<revision>` namespace, and the
+header-VRF-free variant `tachys-vrffree/cip177/<revision>`;
 selecting it against an unmarked nonempty or Praos database fails rather than
 reinterpreting stored chain state.
 

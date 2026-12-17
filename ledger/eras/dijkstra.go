@@ -380,7 +380,9 @@ func CalculateEtaVDijkstra(
 	if !ok {
 		return nil, errors.New("unexpected block type")
 	}
-	vrfNonce := praosVRFNonceValue(h.Body.VrfResult.Output)
+	vrfNonce := praosNonceContribution(
+		h.Body.Slot, h.Body.VrfResult.Output,
+	)
 	tmpNonce, err := CombineNonceBytes(
 		prevBlockNonce,
 		vrfNonce,

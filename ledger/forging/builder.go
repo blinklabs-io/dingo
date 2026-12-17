@@ -349,6 +349,7 @@ type DefaultBlockBuilder struct {
 	leiosHeaderExtension bool
 	protocolMinor        uint64
 	opCertChain          OpCertIntroductionChecker
+	vrfFree              bool
 }
 
 // OpCertIntroductionChecker tells the forger whether the chain ending at
@@ -393,6 +394,10 @@ type BlockBuilderConfig struct {
 	// selected chain already holds the pool's certificate. Without it every
 	// header carries the cold key and signature, which is always valid.
 	OpCertChain OpCertIntroductionChecker
+	// VRFFree forges Praos headers with an empty VRF key, output and proof,
+	// for a network whose leader schedule is public. It is refused for a
+	// TPraos era, which has no such header.
+	VRFFree bool
 }
 
 // NewDefaultBlockBuilder creates a new DefaultBlockBuilder.
@@ -434,6 +439,7 @@ func NewDefaultBlockBuilder(
 
 		leiosHeaderExtension: cfg.LeiosHeaderExtension,
 		opCertChain:          cfg.OpCertChain,
+		vrfFree:              cfg.VRFFree,
 	}, nil
 }
 
@@ -1296,9 +1302,16 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 		)
 	}
 
-	// Get VRF key from credentials
+	// Get VRF key from credentials. A VRF-free header carries none.
 	vrfVKey := credentials.vrfVKey()
-	if len(vrfVKey) == 0 {
+	if b.vrfFree {
+		if limits.era.isTPraos() {
+			return nil, nil, errors.New(
+				"a VRF-free header requires a Praos era",
+			)
+		}
+		vrfVKey = []byte{}
+	} else if len(vrfVKey) == 0 {
 		return nil, nil, errors.New("VRF verification key not loaded")
 	}
 	postQuantum := credentials.pq.Active()
@@ -1308,7 +1321,7 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 				"post-quantum cryptography requires a Praos era",
 			)
 		}
-	} else if len(vrfVKey) != 32 {
+	} else if !b.vrfFree && len(vrfVKey) != 32 {
 		return nil, nil, fmt.Errorf(
 			"invalid VRF verification key size: got %d bytes, expected 32",
 			len(vrfVKey),
@@ -1387,6 +1400,8 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 		}
 		nonceVrf = lcommon.VrfResult{Output: nonceOutput, Proof: nonceProof}
 		leaderVrf = lcommon.VrfResult{Output: leaderOutput, Proof: leaderProof}
+	} else if b.vrfFree {
+		praosVrf = lcommon.VrfResult{Output: []byte{}, Proof: []byte{}}
 	} else {
 		alpha, err := eras.VRFInputPraos(slot, epochNonce)
 		if err != nil {

@@ -23,11 +23,10 @@ import (
 
 	nodeconsensus "github.com/blinklabs-io/dingo/consensus"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/internal/issuer"
 	gconsensus "github.com/blinklabs-io/gouroboros/consensus"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
-	"github.com/blinklabs-io/gouroboros/ledger/babbage"
 	"github.com/blinklabs-io/gouroboros/ledger/common"
-	"github.com/blinklabs-io/gouroboros/ledger/conway"
 )
 
 const maxTachysDistributionCacheEntries = 3
@@ -258,7 +257,7 @@ func (ls *LedgerState) verifyTachysLeaderEligibility(
 	epochNonce []byte,
 ) error {
 	eraID := block.Era().Id
-	if eraID != babbage.EraIdBabbage && eraID != conway.EraIdConway {
+	if !nodeconsensus.TachysSupportsEra(uint(eraID)) {
 		return fmt.Errorf(
 			"tachys does not support block era %d at slot %d",
 			eraID,
@@ -296,11 +295,10 @@ func (ls *LedgerState) verifyTachysLeaderEligibility(
 			err,
 		)
 	}
-	issuer := block.IssuerVkey()
-	authorized, err := selector.AuthorizeIssuer(
+	authorized, err := selector.IsLeader(
 		epochNonce,
 		block.SlotNumber(),
-		issuer[:],
+		issuer.PoolKeyHash(block),
 	)
 	if err != nil {
 		return fmt.Errorf(

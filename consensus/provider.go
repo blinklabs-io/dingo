@@ -39,6 +39,15 @@ const (
 	// TachysIdentity binds network, database, and schedule state to the
 	// supported CIP-0177 semantics.
 	TachysIdentity = "tachys/cip177/" + gconsensus.TachysSpecificationRevision
+	// TachysVRFFreeProviderName is the CIP-0177 provider whose headers carry
+	// no VRF certificate. CIP-0177 keeps the VRF for the epoch nonce; this
+	// provider derives the nonce from block slots instead, so it is not a
+	// CIP-0177 chain and has its own identity.
+	TachysVRFFreeProviderName = "tachys-vrffree"
+	// TachysVRFFreeIdentity binds network, database, and schedule state to
+	// the VRF-free variant of the CIP-0177 schedule.
+	TachysVRFFreeIdentity = "tachys-vrffree/cip177/" +
+		gconsensus.TachysSpecificationRevision
 )
 
 const networkMagicDomain = "dingo/consensus-network/v1"
@@ -84,6 +93,20 @@ type HeaderVerifier interface {
 	) error
 }
 
+// IsTachys reports whether p selects the CIP-0177 public leader schedule,
+// with or without the VRF certificate in headers.
+func IsTachys(p Provider) bool {
+	if p == nil {
+		return false
+	}
+	switch p.Name() {
+	case TachysProviderName, TachysVRFFreeProviderName:
+		return true
+	default:
+		return false
+	}
+}
+
 // LeaderScheduleKind identifies the algorithm used to construct a production
 // schedule. Providers pass it through composition so one selected provider
 // governs both incoming authorization and local forging.
@@ -117,6 +140,10 @@ type Provider interface {
 	NetworkIdentity() string
 	DatabaseIdentity() string
 	ScheduleIdentity() string
+	// VRFFree reports that headers carry no VRF certificate. Header
+	// validation then requires them empty, and the epoch nonce evolves from
+	// block slots.
+	VRFFree() bool
 	ValidateHeader(
 		context.Context,
 		HeaderVerifier,
@@ -141,11 +168,48 @@ type tachysProvider struct {
 	_ byte
 }
 
+type tachysVRFFreeProvider struct {
+	tachysProvider
+}
+
 // NewPraosProvider returns the built-in Praos provider.
 func NewPraosProvider() Provider { return &praosProvider{} }
 
 // NewTachysProvider returns the built-in CIP-0177 provider.
 func NewTachysProvider() Provider { return &tachysProvider{} }
+
+// NewTachysVRFFreeProvider returns the CIP-0177 provider whose headers carry
+// no VRF certificate.
+func NewTachysVRFFreeProvider() Provider { return &tachysVRFFreeProvider{} }
+
+func (praosProvider) VRFFree() bool  { return false }
+func (tachysProvider) VRFFree() bool { return false }
+
+func (tachysVRFFreeProvider) Name() string {
+	return TachysVRFFreeProviderName
+}
+
+func (tachysVRFFreeProvider) NetworkIdentity() string {
+	return TachysVRFFreeIdentity
+}
+
+func (tachysVRFFreeProvider) DatabaseIdentity() string {
+	return TachysVRFFreeIdentity
+}
+
+func (tachysVRFFreeProvider) ScheduleIdentity() string {
+	return TachysVRFFreeIdentity
+}
+func (tachysVRFFreeProvider) VRFFree() bool { return true }
+
+func (p tachysVRFFreeProvider) NewLeaderScheduler(
+	factory LeaderSchedulerFactory,
+) (LeaderScheduler, error) {
+	if factory == nil {
+		return nil, errors.New("leader scheduler factory is nil")
+	}
+	return factory(p.ScheduleIdentity(), LeaderScheduleTachys)
+}
 
 func (praosProvider) Name() string             { return PraosProviderName }
 func (praosProvider) NetworkIdentity() string  { return PraosIdentity }
@@ -235,7 +299,7 @@ func RegisterProvider(host *plugin.Host) error {
 	); err != nil {
 		return err
 	}
-	return plugin.Register[Provider](
+	if err := plugin.Register[Provider](
 		host,
 		plugin.Descriptor{
 			Capability:  plugin.CapabilityConsensus,
@@ -245,6 +309,21 @@ func RegisterProvider(host *plugin.Host) error {
 		func() struct{} { return struct{}{} },
 		func(context.Context, struct{}, struct{}) (Provider, plugin.Instance, error) {
 			return NewTachysProvider(), plugin.Lifecycle{}, nil
+		},
+	); err != nil {
+		return err
+	}
+	return plugin.Register[Provider](
+		host,
+		plugin.Descriptor{
+			Capability: plugin.CapabilityConsensus,
+			Name:       TachysVRFFreeProviderName,
+			Description: "CIP-0177 Tachys consensus without a " +
+				"VRF certificate in headers",
+		},
+		func() struct{} { return struct{}{} },
+		func(context.Context, struct{}, struct{}) (Provider, plugin.Instance, error) {
+			return NewTachysVRFFreeProvider(), plugin.Lifecycle{}, nil
 		},
 	)
 }

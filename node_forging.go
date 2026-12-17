@@ -711,6 +711,7 @@ func (n *Node) newPoolForger(
 		OpCertChain:     n.ledgerState,
 		// The 12-field prototype header body belongs to Leios networks only.
 		LeiosHeaderExtension: n.config.leiosForgingEnabled(),
+		VRFFree:              n.selectedConsensusProvider().VRFFree(),
 	})
 	if err != nil {
 		return poolForging{}, fmt.Errorf("failed to create block builder: %w", err)

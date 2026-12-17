@@ -21,7 +21,10 @@ import (
 	"slices"
 
 	gconsensus "github.com/blinklabs-io/gouroboros/consensus"
+	"github.com/blinklabs-io/gouroboros/ledger/babbage"
 	"github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 )
 
 const tachysCommitmentDomain = "dingo/tachys-distribution/v1"
@@ -104,4 +107,17 @@ func (d *TachysDistribution) Selector() (*gconsensus.TachysLeaderSelector, error
 		return nil, errors.New("tachys distribution is nil")
 	}
 	return d.selector, nil
+}
+
+// TachysSupportsEra reports whether a ledger era may be produced and
+// validated under the public schedule: the Praos-format eras from Babbage,
+// which carry the header fields the schedule is checked against.
+func TachysSupportsEra(eraID uint) bool {
+	switch eraID {
+	case uint(babbage.EraIdBabbage), uint(conway.EraIdConway),
+		uint(dijkstra.EraIdDijkstra):
+		return true
+	default:
+		return false
+	}
 }

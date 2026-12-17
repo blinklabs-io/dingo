@@ -361,3 +361,10 @@ func (ls *LedgerState) PQConfig() *pqcrypto.Config {
 	}
 	return ls.config.CardanoNodeConfig.PQConfig()
 }
+
+// vrfFree reports that the selected consensus provider's headers carry no
+// VRF certificate, so the header checks require it empty and skip the VRF.
+func (ls *LedgerState) vrfFree() bool {
+	return ls != nil && ls.config.Consensus != nil &&
+		ls.config.Consensus.VRFFree()
+}
