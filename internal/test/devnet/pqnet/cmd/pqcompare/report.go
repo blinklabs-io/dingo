@@ -367,6 +367,12 @@ func writeReport(w io.Writer, runs []*run) {
 	section("Configuration", func(t *table) {
 		row(t, "directory", func(st *stats) string { return "`" + st.run.dir + "`" })
 		row(t, "post-quantum", func(st *stats) string { return strconv.FormatBool(st.run.meta.PQ) })
+		row(t, "consensus", func(st *stats) string {
+			if st.run.meta.Tachys == "" || st.run.meta.Tachys == "off" {
+				return "praos"
+			}
+			return st.run.meta.Tachys
+		})
 		row(t, "Leios", func(st *stats) string { return strconv.FormatBool(st.run.meta.Leios) })
 		row(t, "Leios votes", func(st *stats) string {
 			if !st.run.meta.Leios || st.run.meta.LeiosVotes == "" {
@@ -473,6 +479,9 @@ func writeReport(w io.Writer, runs []*run) {
 	})
 	section("Sizes", func(t *table) {
 		rowSummary(t, "header size (bytes)", "header size (bytes)")
+		row(t, "VRF bytes in header (key, output, proof)", func(st *stats) string {
+			return strconv.Itoa(st.run.meta.vrfBytes())
+		})
 		rowSummary(t, "block size (bytes)", "block size (bytes)")
 		row(t, "header bytes received via chainsync (all nodes)", func(st *stats) string { return num(st.headerRecv) })
 		row(t, "block bytes received via blockfetch (all nodes)", func(st *stats) string { return num(st.bodyRecv) })

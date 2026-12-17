@@ -1143,6 +1143,26 @@ rejected. Without the flag the genesis has no `kes` field and headers are
 unchanged. `run.json` records the scheme as `kes_scheme`, and `pqcompare`
 reports it with the signature size.
 
+`-T 1|2` runs Tachys, the CIP-0177 public leader schedule, in place of Praos:
+the nodes start with `--consensus tachys` (`-T 1`) or `--consensus
+tachys-vrffree` (`-T 2`), `-f` defaults to 1, and every slot has one leader
+drawn by stake from a hash of the epoch nonce and the slot, so the network
+forges one block per second. `-T 1` keeps the VRF certificate in headers, as
+CIP-0177 does, because the epoch nonce evolves from the VRF outputs. `-T 2`
+drops it: the header's VRF key, output and proof are empty byte strings (three
+bytes), validation requires them empty, and the epoch nonce evolves from a hash
+of each block's slot. That is not CIP-0177 and carries no entropy beyond which
+slots have blocks and the last block hash of the previous epoch, so a block
+producer that skips its blocks, or grinds the hash of the last block of an
+epoch, steers the next schedule; a VRF output is what stops a producer
+choosing freely among those values. The two Tachys modes have their own
+network identity, so nodes of different consensus do not connect. Both work
+with `-q 0` and `-q 1`, with rotation (`-K`, `-R`), and `run.json` records
+`tachys` as `off`, `vrf` or `vrf-free`. `pqcompare` labels the runs and adds a
+row for the bytes of VRF key, output and proof in a header, which is zero for
+`-T 2`. `-T` does not support `-l 1`: with a ranking block every slot, the next one always supersedes the block that announced an endorser block before any voter may vote for it, so no endorser block is certified (a trial run forged 109 endorser blocks and emitted no vote). With f = 1 the randomness stabilisation
+window is 4k slots, so the default k = 10 fits the 200-slot epoch.
+
 ```sh
 go run ./pqnet/cmd/pqcompare -summary -json all.json \
   praos-pq=/runs/a/praos-q1,/runs/b/praos-q1,/runs/c/praos-q1 \

@@ -20,6 +20,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"math"
+	"math/big"
 	"os"
 	"path/filepath"
 	"testing"
@@ -488,4 +489,70 @@ func TestGenerateRejectsOpCertReuseWithoutPQ(t *testing.T) {
 	cfg := testConfig(t.TempDir(), false, false)
 	cfg.opcertReuse = true
 	require.ErrorContains(t, generate(cfg), "-opcert-reuse")
+}
+
+func tachysTestConfig(out string, pq bool, mode string) config {
+	cfg := testConfig(out, pq, false)
+	cfg.activeSlotsCoeff = 1
+	cfg.tachys = mode
+	return cfg
+}
+
+// A Tachys network gives every slot a leader, so f is 1, and its Shelley
+// through Babbage eras and Dijkstra all begin at epoch 0 for the node to
+// accept the shape, with or without the post-quantum gate.
+func TestGenerateTachysNetworkHasTheShapeNodesAccept(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{tachysVRF, tachysVRFFree} {
+		for _, pq := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s pq=%v", mode, pq), func(t *testing.T) {
+				t.Parallel()
+				out := t.TempDir()
+				require.NoError(t, generate(tachysTestConfig(out, pq, mode)))
+				nodeCfg, err := cardano.NewCardanoNodeConfigFromFile(
+					filepath.Join(out, "config", "config.json"),
+				)
+				require.NoError(t, err)
+				require.Equal(t, pq, nodeCfg.PQConfig().Active())
+				require.Equal(
+					t, 0, nodeCfg.ShelleyGenesis().ActiveSlotsCoeff.Cmp(
+						big.NewRat(1, 1),
+					),
+				)
+				for _, era := range []string{
+					"shelley", "allegra", "mary", "alonzo", "babbage",
+					"dijkstra",
+				} {
+					epoch, ok := nodeCfg.HardForkEpoch(era)
+					require.True(t, ok, era)
+					require.Zero(t, epoch, era)
+				}
+			})
+		}
+	}
+}
+
+func TestGenerateTachysRequiresEveryoneToLeadEverySlot(t *testing.T) {
+	t.Parallel()
+	cfg := tachysTestConfig(t.TempDir(), true, tachysVRFFree)
+	cfg.activeSlotsCoeff = 0.3
+	require.ErrorContains(t, generate(cfg), "-active-slots-coeff 1")
+}
+
+func TestGenerateRejectsAnUnknownTachysMode(t *testing.T) {
+	t.Parallel()
+	cfg := tachysTestConfig(t.TempDir(), true, "praos")
+	require.ErrorContains(t, generate(cfg), "-tachys")
+}
+
+// With f = 1 the stabilisation window is 4k slots, so a Tachys network keeps
+// the default k = 10 inside its 200-slot epoch and rejects a k that does not.
+func TestGenerateTachysEpochMustExceedTheStabilisationWindow(t *testing.T) {
+	t.Parallel()
+	cfg := tachysTestConfig(t.TempDir(), true, tachysVRFFree)
+	require.NoError(t, generate(cfg))
+
+	cfg = tachysTestConfig(t.TempDir(), true, tachysVRFFree)
+	cfg.securityParam = 50
+	require.ErrorContains(t, generate(cfg), "randomness stabilisation window")
 }

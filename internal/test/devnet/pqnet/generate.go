@@ -98,11 +98,23 @@ type config struct {
 	// and an operational certificate with issue number 1 starting at this
 	// KES period, under keys/POOL/rotate, for a run to swap in and reload.
 	rotateKESPeriod uint64
+	// tachys selects the consensus the nodes run: empty for Praos, or one of
+	// the tachys* modes.
+	tachys string
 }
 
 // kesHashedCompact is the -kes value, and the genesis pqCrypto.kes value, that
 // selects the hashed compact KES scheme.
 const kesHashedCompact = "hashed-compact-sum6-fn-dsa-512"
+
+// The -tachys values. Both give every slot a leader chosen from the public
+// stake distribution. tachysVRF keeps the VRF certificate in headers as
+// CIP-0177 specifies; tachysVRFFree drops it and derives the epoch nonce
+// from block slots instead.
+const (
+	tachysVRF     = "vrf"
+	tachysVRFFree = "vrf-free"
+)
 
 // leiosVotesFNDSA512 is the -leios-votes value, and the genesis
 // pqCrypto.leiosVotes value, that selects FN-DSA-512 Leios votes.
@@ -130,6 +142,19 @@ func generate(cfg config) error {
 	}
 	if cfg.securityParam < 1 {
 		return errors.New("-security-param must be at least 1")
+	}
+	switch cfg.tachys {
+	case "":
+	case tachysVRF, tachysVRFFree:
+		// A public schedule leads every slot; a node refuses any other f.
+		if cfg.activeSlotsCoeff != 1 {
+			return errors.New("-tachys needs -active-slots-coeff 1")
+		}
+	default:
+		return fmt.Errorf(
+			"-tachys %q is not supported, want %q or %q",
+			cfg.tachys, tachysVRF, tachysVRFFree,
+		)
 	}
 	// Dingo refuses a genesis whose epoch does not exceed the randomness
 	// stabilisation window 4k/f, so fail here instead of at node start.

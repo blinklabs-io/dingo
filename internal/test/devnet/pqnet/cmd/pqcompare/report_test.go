@@ -360,3 +360,50 @@ func TestReportShowsTheKESSchemeAndSignatureSize(t *testing.T) {
 		"| Sum6KES-Ed25519 | Sum6KES-FN-DSA-512 | Sum6KES-FN-DSA-512 | HashedCompactSum6KES-FN-DSA-512 |")
 	requireRow(t, report, "| KES signature (bytes) |", "| 448 | 2780 | 2780 | 1755 |")
 }
+
+func TestLabelNamesTheConsensus(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		meta runMeta
+		want string
+	}{
+		{runMeta{PQ: true}, "PQ"},
+		{runMeta{PQ: false, Tachys: "off"}, "classical"},
+		{runMeta{PQ: true, Tachys: "vrf"}, "PQ + Tachys"},
+		{runMeta{PQ: false, Tachys: "vrf"}, "classical + Tachys"},
+		{runMeta{PQ: true, Tachys: "vrf-free"}, "PQ + Tachys (no VRF)"},
+		{runMeta{PQ: false, Tachys: "vrf-free"}, "classical + Tachys (no VRF)"},
+	} {
+		require.Equal(t, tc.want, (&run{meta: tc.meta}).label())
+	}
+}
+
+// The VRF key, output and proof of a header: 32, 64 and 80 bytes classical,
+// a 6148-byte key object, a 128-byte output and a 13994-byte proof object
+// post-quantum, and nothing without a VRF.
+func TestVRFBytesInHeader(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, 176, runMeta{PQ: false}.vrfBytes())
+	require.Equal(t, 20270, runMeta{PQ: true}.vrfBytes())
+	require.Equal(t, 176, runMeta{PQ: false, Tachys: "vrf"}.vrfBytes())
+	require.Equal(t, 20270, runMeta{PQ: true, Tachys: "vrf"}.vrfBytes())
+	require.Zero(t, runMeta{PQ: false, Tachys: "vrf-free"}.vrfBytes())
+	require.Zero(t, runMeta{PQ: true, Tachys: "vrf-free"}.vrfBytes())
+}
+
+func TestReportShowsConsensusAndVRFBytes(t *testing.T) {
+	t.Parallel()
+	free, err := loadRun(writeRun(t, true, 4000))
+	require.NoError(t, err)
+	free.meta.Tachys = "vrf-free"
+	vrf, err := loadRun(writeRun(t, true, 24800))
+	require.NoError(t, err)
+	vrf.meta.Tachys = "vrf"
+
+	var out bytes.Buffer
+	writeReport(&out, []*run{free, vrf})
+	report := out.String()
+	require.Contains(t, report, "|  | PQ + Tachys (no VRF) | PQ + Tachys |")
+	requireRow(t, report, "| consensus |", "vrf-free", "vrf")
+	requireRow(t, report, "| VRF bytes in header (key, output, proof) |", "| 0 | 20270 |")
+}

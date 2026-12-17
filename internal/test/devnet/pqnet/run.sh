@@ -20,7 +20,7 @@
 # Usage:
 #   ./run.sh [-d DIR] [-p BASE_PORT] [-t SECONDS] [-q 0|1] [-l 0|1] [-V 0|1]
 #            [-r RATE] [-f COEFF] [-k K] [-e SLOTS] [-b BYTES] [-m BYTES]
-#            [-B BINDIR] [-K SLOTS] [-R PERIOD] [-C 0|1] [-o 0|1]
+#            [-B BINDIR] [-K SLOTS] [-R PERIOD] [-C 0|1] [-o 0|1] [-T 0|1|2]
 #
 #   -q 1|0  post-quantum (default 1) or classical VRF, KES and OpCert
 #   -l 0|1  Leios off (default 0) or on
@@ -29,8 +29,14 @@
 #           -l 1, and registers FN-DSA keys derived from the devnet mnemonic
 #           in place of the test-only BLS keys, so it is not limited to three
 #           pools.
+#   -T 0|1|2 consensus: Praos (default 0), Tachys (1), or Tachys with no VRF
+#           certificate in headers (2). Tachys leads every slot from the public
+#           stake distribution, so -f is 1 (the default under -T) and one block
+#           is forged per second. 1 keeps the VRF for the epoch nonce as
+#           CIP-0177 specifies. 2 drops it and derives the nonce from block
+#           slots, which is not CIP-0177 and has weaker randomness. Not with -l 1.
 #   -r RATE transactions per second submitted by pqpump (default 0: none)
-#   -f COEFF active slot coefficient (default 0.3; 0.05 with -l 1). Leios
+#   -f COEFF active slot coefficient (default 0.3; 0.05 with -l 1; 1 with -T). Leios
 #           certifies an endorser block only if the next ranking block comes
 #           14 or more slots after the announcing one, which f=0.3 rarely allows.
 #   -k K    security parameter (default 10; 3 with -l 1)
@@ -101,10 +107,11 @@ SLOTS_PER_KES_PERIOD=100
 ROTATE_KES_PERIOD=0
 COMPACT_KES=0
 OPCERT_REUSE=0
+TACHYS=0
 SCRAPE_INTERVAL=10
 SAMPLE_INTERVAL=5
 
-while getopts "d:p:t:q:l:V:r:f:k:e:b:m:B:K:R:C:o:" opt; do
+while getopts "d:p:t:q:l:V:r:f:k:e:b:m:B:K:R:C:o:T:" opt; do
 	case "${opt}" in
 	d) RUN_DIR="${OPTARG}" ;;
 	p) BASE_PORT="${OPTARG}" ;;
@@ -123,12 +130,24 @@ while getopts "d:p:t:q:l:V:r:f:k:e:b:m:B:K:R:C:o:" opt; do
 	R) ROTATE_KES_PERIOD="${OPTARG}" ;;
 	C) COMPACT_KES="${OPTARG}" ;;
 	o) OPCERT_REUSE="${OPTARG}" ;;
+	T) TACHYS="${OPTARG}" ;;
 	*) exit 2 ;;
 	esac
 done
+if [[ "${TACHYS}" != 0 && "${TACHYS}" != 1 && "${TACHYS}" != 2 ]]; then
+	echo "run.sh: -T takes 0, 1 or 2" >&2
+	exit 2
+fi
+if [[ "${TACHYS}" != 0 && "${LEIOS}" == 1 ]]; then
+	echo "run.sh: -T does not support -l 1" >&2
+	exit 2
+fi
 if [[ "${LEIOS}" == 1 ]]; then
 	: "${COEFF:=0.05}" "${SECURITY_PARAM:=3}" "${EPOCH_LENGTH:=300}"
 	: "${EB_TXS_SIZE:=2500000}" "${EB_REFERENCES_SIZE:=524288}"
+elif [[ "${TACHYS}" != 0 ]]; then
+	: "${COEFF:=1}" "${SECURITY_PARAM:=10}" "${EPOCH_LENGTH:=200}"
+	: "${EB_TXS_SIZE:=0}" "${EB_REFERENCES_SIZE:=0}"
 else
 	: "${COEFF:=0.3}" "${SECURITY_PARAM:=10}" "${EPOCH_LENGTH:=200}"
 	: "${EB_TXS_SIZE:=0}" "${EB_REFERENCES_SIZE:=0}"
@@ -195,6 +214,22 @@ mkdir -m 700 -p "${RUN_DIR}/sock"
 # The generator runs from the repository root, so a relative path would move.
 RUN_DIR="$(cd "${RUN_DIR}" && pwd)"
 
+TACHYS_NAME=off
+TACHYS_FLAG=""
+CONSENSUS_PROVIDER=""
+case "${TACHYS}" in
+1)
+	TACHYS_NAME=vrf
+	TACHYS_FLAG=vrf
+	CONSENSUS_PROVIDER=tachys
+	;;
+2)
+	TACHYS_NAME=vrf-free
+	TACHYS_FLAG=vrf-free
+	CONSENSUS_PROVIDER=tachys-vrffree
+	;;
+esac
+
 as_bool() { if [[ "$1" == 1 ]]; then echo true; else echo false; fi; }
 
 pids=()
@@ -233,6 +268,7 @@ fi
 		-pq="$(as_bool "${PQ}")" -leios="$(as_bool "${LEIOS}")" \
 		-leios-votes="${LEIOS_VOTES_FLAG}" -kes="${KES_SCHEME_FLAG}" \
 		-opcert-reuse="$(as_bool "${OPCERT_REUSE}")" \
+		-tachys="${TACHYS_FLAG}" \
 		-active-slots-coeff "${COEFF}" -security-param "${SECURITY_PARAM}" \
 		-epoch-length "${EPOCH_LENGTH}" \
 		-eb-txs-size "${EB_TXS_SIZE}" -eb-references-size "${EB_REFERENCES_SIZE}" \
@@ -268,6 +304,10 @@ start_node() {
 	if [[ "${LEIOS}" == 1 ]]; then
 		env_args+=(DINGO_RUN_MODE=leios)
 	fi
+	if [[ -n "${CONSENSUS_PROVIDER}" ]]; then
+		# Tachys refuses Genesis bootstrap.
+		env_args+=(DINGO_GENESIS_BOOTSTRAP_ENABLED=false)
+	fi
 	if [[ "${producer}" == "true" ]]; then
 		local keys="${RUN_DIR}/net/keys/${name}"
 		env_args+=(
@@ -279,8 +319,12 @@ start_node() {
 			env_args+=(DINGO_LEIOS_VOTE_SIGNING_KEY_FILE="${keys}/leios-vote.skey")
 		fi
 	fi
+	local consensus_args=()
+	if [[ -n "${CONSENSUS_PROVIDER}" ]]; then
+		consensus_args=(--consensus "${CONSENSUS_PROVIDER}")
+	fi
 	mkdir -p "${RUN_DIR}/db/${name}"
-	env "${env_args[@]}" "${RUN_DIR}/bin/dingo" serve \
+	env "${env_args[@]}" "${RUN_DIR}/bin/dingo" serve "${consensus_args[@]}" \
 		--bind-addr 127.0.0.1 \
 		--port "${port}" \
 		--private-port "$((BASE_PORT + 20 + index))" \
@@ -301,6 +345,7 @@ write_run_json() {
   "leios_votes": "${LEIOS_VOTES_NAME}",
   "kes_scheme": "${KES_SCHEME_NAME}",
   "opcert_reuse": $(as_bool "${OPCERT_REUSE}"),
+  "tachys": "${TACHYS_NAME}",
   "tx_rate": ${RATE},
   "active_slots_coeff": ${COEFF},
   "security_param": ${SECURITY_PARAM},

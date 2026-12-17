@@ -94,6 +94,10 @@ func main() {
 		&cfg.ebReferencesSize, "eb-references-size", 0,
 		"maxEndorserBlockReferencesSize in bytes (0: keep the Leios Dijkstra genesis value)",
 	)
+	flag.StringVar(
+		&cfg.tachys, "tachys", "",
+		`consensus: empty for Praos, "vrf" for Tachys with VRF certificates in headers, "vrf-free" for Tachys with none; both need -active-slots-coeff 1`,
+	)
 	flag.Parse()
 	if cfg.out == "" {
 		fmt.Fprintln(os.Stderr, "pqnet: -out is required")

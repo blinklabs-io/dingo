@@ -44,7 +44,10 @@ type runMeta struct {
 	// is Sum6KES-FN-DSA-512, including in a run recorded before it existed.
 	KESScheme string `json:"kes_scheme"`
 	// OpCertReuse is whether headers use operational certificate reuse.
-	OpCertReuse  bool    `json:"opcert_reuse"`
+	OpCertReuse bool `json:"opcert_reuse"`
+	// Tachys is "off", "vrf" or "vrf-free"; empty in a run recorded before
+	// the consensus was.
+	Tachys       string  `json:"tachys"`
 	TxRate       float64 `json:"tx_rate"`
 	Duration     int     `json:"duration_seconds"`
 	Commit       string  `json:"dingo_commit"`
@@ -141,10 +144,30 @@ func (m runMeta) kesScheme() (string, int) {
 	}
 }
 
+// vrfBytes is the size in bytes of the VRF key, output and proof in a header
+// of the run: 32, 64 and 80 classical; a 6148-byte key object, a 128-byte
+// output and a 13994-byte proof object post-quantum; zero without a VRF.
+func (m runMeta) vrfBytes() int {
+	switch {
+	case m.Tachys == "vrf-free":
+		return 0
+	case m.PQ:
+		return 6148 + 128 + 13994
+	default:
+		return 32 + 64 + 80
+	}
+}
+
 func (r *run) label() string {
 	pq := "classical"
 	if r.meta.PQ {
 		pq = "PQ"
+	}
+	switch r.meta.Tachys {
+	case "vrf":
+		pq += " + Tachys"
+	case "vrf-free":
+		pq += " + Tachys (no VRF)"
 	}
 	if r.meta.Leios {
 		switch r.meta.LeiosVotes {
