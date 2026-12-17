@@ -208,23 +208,13 @@ func newLocalTxSubmissionRejectReason(
 	isInputSetEmpty := errors.As(err, &inputSetEmpty) ||
 		errors.As(err, &inputSetEmptyPtr)
 	switch eraId {
-	case gledger.EraIdConway, gledger.EraIdDijkstra:
+	case gledger.EraIdConway, gledger.EraIdDijkstra,
+		gledger.EraIdShelley, gledger.EraIdAllegra, gledger.EraIdMary,
+		gledger.EraIdAlonzo, gledger.EraIdBabbage:
 		return &hardForkApplyTxError{
 			era:           eraId,
 			err:           err,
 			inputSetEmpty: isInputSetEmpty,
-		}
-	default:
-		if isInputSetEmpty {
-			switch eraId {
-			case gledger.EraIdShelley, gledger.EraIdAllegra, gledger.EraIdMary,
-				gledger.EraIdAlonzo, gledger.EraIdBabbage:
-				return &hardForkApplyTxError{
-					era:           eraId,
-					err:           err,
-					inputSetEmpty: true,
-				}
-			}
 		}
 	}
 	return &unrepresentableTxSubmissionError{err: err}
@@ -295,6 +285,10 @@ func (e *hardForkApplyTxError) MarshalCBOR() ([]byte, error) {
 		return cbor.Encode([]any{[]any{e.era, ledgerList(failures)}})
 	}
 
+	if isPreConwayEra(e.era) {
+		return marshalPreConwayApplyTxErr(e.era, e.err)
+	}
+
 	var failure []any
 	_, allInputsSpent := errors.AsType[*eras.AllInputsSpentError](e.err)
 	switch {
@@ -307,8 +301,6 @@ func (e *hardForkApplyTxError) MarshalCBOR() ([]byte, error) {
 		}
 	case e.inputSetEmpty && e.era == gledger.EraIdConway:
 		failure = []any{gledger.ConwayLedgerUtxowFailure, e.utxowFailure()}
-	case e.inputSetEmpty:
-		failure = []any{gledger.ApplyTxErrorUtxowFailure, e.utxowFailure()}
 	case e.era == gledger.EraIdDijkstra:
 		failure = []any{dijkstraMempoolFailure, e.err.Error()}
 	default:
@@ -328,17 +320,30 @@ type plutusFailureReconstructor interface {
 }
 
 func localTxSubmissionCauses(err error) []error {
+	return ledgerTxSubmissionCauses(err, isConwayLedgerFailure)
+}
+
+// ledgerTxSubmissionCauses splits err into the causes localTxSubmissionCauses
+// describes, splitting a wrapped join when recognized matches one of its
+// causes. Each era passes the matcher for its own ledger failures.
+func ledgerTxSubmissionCauses(
+	err error,
+	recognized func(error) bool,
+) []error {
 	if err == nil {
 		return nil
 	}
 	if joined, ok := err.(joinedErrors); ok {
 		var causes []error
 		for _, child := range joined.Unwrap() {
-			causes = append(causes, localTxSubmissionCauses(child)...)
+			causes = append(
+				causes,
+				ledgerTxSubmissionCauses(child, recognized)...,
+			)
 		}
 		return causes
 	}
-	// Descend only to reach a join: conwayLedgerFailure matches through
+	// Descend only to reach a join: the era's matcher matches through
 	// wrappers, so matching first would collapse a wrapped join into its
 	// first recognized cause. Without a join below, keep the whole chain: a
 	// ledger/eras failure detail may wrap a rule failure that is encodable
@@ -348,9 +353,8 @@ func localTxSubmissionCauses(err error) []error {
 	// nothing ends at a wrapper inside this chain, so keep the whole chain:
 	// ledger/eras may stack details for failures the join reports together.
 	if cause := errors.Unwrap(err); cause != nil && wrapsJoin(cause) {
-		causes := localTxSubmissionCauses(cause)
-		if len(causes) > 1 &&
-			slices.ContainsFunc(causes, isConwayLedgerFailure) {
+		causes := ledgerTxSubmissionCauses(cause, recognized)
+		if len(causes) > 1 && slices.ContainsFunc(causes, recognized) {
 			return causes
 		}
 	}
@@ -557,27 +561,6 @@ const (
 
 func (e *hardForkApplyTxError) utxowFailure() []any {
 	switch e.era {
-	case gledger.EraIdShelley, gledger.EraIdAllegra, gledger.EraIdMary:
-		return []any{
-			gledger.ShelleyUtxowUtxoFailure,
-			[]any{gledger.UtxoFailureInputSetEmpty},
-		}
-	case gledger.EraIdAlonzo:
-		return []any{
-			gledger.AlonzoUtxowShelleyInAlonzo,
-			[]any{
-				gledger.ShelleyUtxowUtxoFailure,
-				[]any{gledger.UtxoFailureInputSetEmpty},
-			},
-		}
-	case gledger.EraIdBabbage:
-		return []any{
-			gledger.BabbageUtxowUtxoFailure,
-			[]any{
-				gledger.BabbageUtxoAlonzoInBabbage,
-				[]any{gledger.UtxoFailureInputSetEmpty},
-			},
-		}
 	case gledger.EraIdConway:
 		return []any{
 			gledger.ConwayUtxowUtxoFailure,
