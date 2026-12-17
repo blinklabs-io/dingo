@@ -183,10 +183,14 @@ func TestConwayRuleFailureDetail_ValueNotConserved(t *testing.T) {
 		assert.Nil(t, value.Produced.Assets)
 	})
 
-	// An unbalanced token means the rule may have reported that token's
-	// quantities rather than lovelace, so the lovelace side is unknown.
-	t.Run("unbalanced asset stays unenriched", func(t *testing.T) {
+	// An unbalanced token makes the rule report that token's quantities
+	// rather than lovelace, so both values are rebuilt from the
+	// transaction with Conway's own terms.
+	t.Run("unbalanced asset", func(t *testing.T) {
 		t.Parallel()
+		ls := newMockLedgerState()
+		ls.addUtxo(spent, rejectionTestOutput(t, owner, 10_000_000,
+			map[lcommon.Blake2b224]map[string]int64{policy: {"tok": 5}}))
 		tx := rejectionTestTx(t, map[uint]any{
 			0: rejectionTestInputSet(spent),
 			1: []any{
@@ -208,7 +212,82 @@ func TestConwayRuleFailureDetail_ValueNotConserved(t *testing.T) {
 		detail := conwayRuleFailureDetail(
 			tokenCause, tx, 0, ls, &conway.ConwayProtocolParameters{},
 		)
+		var value *ValueNotConservedError
+		require.ErrorAs(t, detail, &value)
+		require.ErrorIs(t, detail, tokenCause)
+		assert.Equal(t, big.NewInt(10_000_000), value.Consumed.Coin)
+		assert.Equal(t, big.NewInt(10_000_000), value.Produced.Coin)
+		assert.Equal(t, big.NewInt(5),
+			value.Consumed.Assets.Asset(policy, []byte("tok")))
+		assert.Equal(t, big.NewInt(4),
+			value.Produced.Assets.Asset(policy, []byte("tok")))
+	})
+
+	// Without Conway parameters the deposits cannot be priced, so the
+	// failure stays as the rule reported it.
+	t.Run("unbalanced asset without parameters", func(t *testing.T) {
+		t.Parallel()
+		ls := newMockLedgerState()
+		ls.addUtxo(spent, rejectionTestOutput(t, owner, 10_000_000,
+			map[lcommon.Blake2b224]map[string]int64{policy: {"tok": 5}}))
+		tokenCause := shelley.ValueNotConservedUtxoError{
+			Consumed: big.NewInt(5),
+			Produced: big.NewInt(4),
+		}
+		var pp *conway.ConwayProtocolParameters
+		detail := conwayRuleFailureDetail(
+			tokenCause, rejectionTestTx(t, map[uint]any{
+				0: rejectionTestInputSet(spent),
+				1: []any{},
+				2: uint64(200_000),
+			}), 0, ls, pp,
+		)
 		assert.Equal(t, tokenCause, detail)
+	})
+
+	// Conway's consumed and produced lovelace beyond the Shelley terms:
+	// DRep refunds, DRep and stake deposits, and the treasury donation
+	// (Conway/TxCert.hs, Conway/UTxO.hs, cardano-ledger-conway 1.24.0.2).
+	t.Run("unbalanced asset with Conway terms", func(t *testing.T) {
+		t.Parallel()
+		ls := newMockLedgerState()
+		ls.addUtxo(spent, rejectionTestOutput(t, owner, 10_000_000,
+			map[lcommon.Blake2b224]map[string]int64{policy: {"tok": 5}}))
+		tx := rejectionTestTx(t, map[uint]any{
+			0: rejectionTestInputSet(spent),
+			1: []any{cbor.RawMessage(rejectionTestOutputCbor(
+				t,
+				owner,
+				4_000_000,
+				map[lcommon.Blake2b224]map[string]int64{policy: {"tok": 4}},
+			))},
+			2: uint64(200_000),
+			4: []any{
+				// DRep registration (deposit from the parameters), DRep
+				// deregistration (refund from the certificate), stake
+				// registration (deposit from the parameters).
+				[]any{16, []any{0, owner.Bytes()}, uint64(1), nil},
+				[]any{17, []any{0, owner.Bytes()}, uint64(700_000)},
+				[]any{7, []any{0, owner.Bytes()}, uint64(1)},
+			},
+			22: uint64(300_000),
+		})
+		pp := &conway.ConwayProtocolParameters{
+			KeyDeposit:  2_000_000,
+			DRepDeposit: 500_000,
+		}
+		tokenCause := shelley.ValueNotConservedUtxoError{
+			Consumed: big.NewInt(5),
+			Produced: big.NewInt(4),
+		}
+		detail := conwayRuleFailureDetail(tokenCause, tx, 0, ls, pp)
+		var value *ValueNotConservedError
+		require.ErrorAs(t, detail, &value)
+		// 10000000 spent + 700000 DRep refund.
+		assert.Equal(t, big.NewInt(10_700_000), value.Consumed.Coin)
+		// 4000000 out + 200000 fee + 500000 DRep deposit + 2000000 stake
+		// deposit + 300000 donation.
+		assert.Equal(t, big.NewInt(7_000_000), value.Produced.Coin)
 	})
 }
 
