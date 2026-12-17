@@ -400,50 +400,35 @@ func (s drepPowerOps) applyPoolExpiringDeltas(
 	return nil
 }
 
-// credentialLiveStakePool reads the pool a credential's reward_live_stake row
-// delegates to, nil when it has no row or delegates to none.
-func (s *Store) credentialLiveStakePool(
-	ctx context.Context,
-	db queryer,
-	ref models.StakeCredentialRef,
-) ([]byte, error) {
-	var (
-		pool       []byte
-		registered sql.NullBool
-	)
-	err := db.QueryRowContext(ctx, s.dialect.Rebind(`
-SELECT pool_key_hash, registered FROM reward_live_stake
-WHERE credential_tag = ? AND staking_key = ?`), ref.Tag, ref.Key).Scan(
-		&pool, &registered,
-	)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("read live stake pool: %w", err)
-	}
-	return newLiveStakeShare(registered.Bool, pool, 0, 0).pool, nil
-}
-
 // removePendingReward subtracts credits that stopped being pending, a fold
-// or claim, from the pools their credentials delegate to.
+// or claim, from the pools their credentials delegate to. The pools come from
+// the credentials' reward_live_stake rows, one query per chunk of credentials
+// that reads has not read; reads collects what it reads.
 func (s *Store) removePendingReward(
 	ctx context.Context,
 	db queryer,
 	amounts map[string]uint64,
 	refs map[string]models.StakeCredentialRef,
 	order []string,
+	reads *foldReads,
 ) error {
 	var deltas poolLiveStakeDeltas
+	moved := make([]models.StakeCredentialRef, 0, len(order))
+	for _, key := range order {
+		if amounts[key] != 0 {
+			moved = append(moved, refs[key])
+		}
+	}
+	pools, err := s.foldPools(ctx, db, moved, reads)
+	if err != nil {
+		return err
+	}
 	for _, key := range order {
 		amount := amounts[key]
 		if amount == 0 {
 			continue
 		}
-		pool, err := s.credentialLiveStakePool(ctx, db, refs[key])
-		if err != nil {
-			return err
-		}
+		pool := pools[key]
 		value, err := stakeInt64(amount)
 		if err != nil {
 			return err
@@ -892,6 +877,7 @@ func (s *Store) removeCredentialPendingReward(
 		map[string]uint64{key: amount},
 		map[string]models.StakeCredentialRef{key: ref},
 		[]string{key},
+		newFoldReads(),
 	)
 }
 
@@ -901,6 +887,7 @@ func (s *Store) removeClaimedPendingReward(
 	ctx context.Context,
 	db queryer,
 	claimed []*models.RewardAccountOutput,
+	reads *foldReads,
 ) error {
 	amounts := make(map[string]uint64)
 	refs := make(map[string]models.StakeCredentialRef)
@@ -920,5 +907,5 @@ func (s *Store) removeClaimedPendingReward(
 		}
 		amounts[key] += amount
 	}
-	return s.removePendingReward(ctx, db, amounts, refs, order)
+	return s.removePendingReward(ctx, db, amounts, refs, order, reads)
 }

@@ -24,6 +24,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -865,6 +866,89 @@ func TestGetUtxoEvents_EndBlockHashNotFound(t *testing.T) {
 	require.Equal(t, codes.NotFound, status.Code(err), "%v", err)
 }
 
+// TestGetUtxoEvents_UnknownEndHashWinsOverStaleTip verifies an unknown
+// end_block_hash is NotFound even when the snapshot's tip is no longer
+// canonical, which on its own fails a hashed request with
+// FailedPrecondition.
+func TestGetUtxoEvents_UnknownEndHashWinsOverStaleTip(t *testing.T) {
+	t.Parallel()
+	store := setupTestStore(t)
+	require.NoError(t, store.SetSyncState(
+		indexerdb.TipSyncKey,
+		"1:5:"+hex.EncodeToString(hashForByte(2)),
+		nil,
+	))
+	addr := startTestServerConfig(t, server.Config{
+		Metadata: store,
+		BlockNumberByHash: func(_ context.Context, hash []byte) (uint64, bool, error) {
+			if bytes.Equal(hash, hashForByte(1)) {
+				return 5, true, nil
+			}
+			return 0, false, nil
+		},
+	})
+	client := midnight.NewMidnightStateClient(dial(t, addr))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cursor := &midnight.CardanoPosition{
+		BlockHash:   hashForByte(1),
+		BlockNumber: 5,
+		TxIndex:     1,
+	}
+
+	_, err := client.GetUtxoEvents(ctx, &midnight.UtxoEventsRequest{
+		TxCapacity:    10,
+		StartPosition: cursor,
+	})
+	require.Equal(
+		t, codes.FailedPrecondition, status.Code(err),
+		"the snapshot tip should be stale on its own: %v", err,
+	)
+	_, err = client.GetUtxoEvents(ctx, &midnight.UtxoEventsRequest{
+		TxCapacity:    10,
+		StartPosition: cursor,
+		EndBlockHash:  hashForByte(9),
+	})
+	require.Equal(t, codes.NotFound, status.Code(err), "%v", err)
+}
+
+// TestGetUtxoEvents_UnknownEndHashWinsOverInvalidCursor verifies an unknown
+// end_block_hash is NotFound even when the start_position block hash is not
+// on the current chain, which on its own is FailedPrecondition.
+func TestGetUtxoEvents_UnknownEndHashWinsOverInvalidCursor(t *testing.T) {
+	t.Parallel()
+	store := setupTestStore(t)
+	addr := startTestServerConfig(t, server.Config{
+		Metadata: store,
+		BlockNumberByHash: func(context.Context, []byte) (uint64, bool, error) {
+			return 0, false, nil
+		},
+	})
+	client := midnight.NewMidnightStateClient(dial(t, addr))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cursor := &midnight.CardanoPosition{
+		BlockHash:   hashForByte(1),
+		BlockNumber: 5,
+		TxIndex:     1,
+	}
+
+	_, err := client.GetUtxoEvents(ctx, &midnight.UtxoEventsRequest{
+		TxCapacity:    10,
+		StartPosition: cursor,
+	})
+	require.Equal(
+		t, codes.FailedPrecondition, status.Code(err),
+		"the cursor should be invalid on its own: %v", err,
+	)
+	_, err = client.GetUtxoEvents(ctx, &midnight.UtxoEventsRequest{
+		TxCapacity:    10,
+		StartPosition: cursor,
+		EndBlockHash:  hashForByte(9),
+	})
+	require.Equal(t, codes.NotFound, status.Code(err), "%v", err)
+}
+
 // TestGetUtxoEvents_StaleStartPositionHashRejected verifies a cursor whose
 // block hash no longer resolves to its block number (the block was replaced
 // at the same height) is refused instead of being paged by number alone,
@@ -1081,4 +1165,117 @@ func TestGetUtxoEvents_ResolverReadsWithOneConnection(t *testing.T) {
 		EndBlockHash: hashForByte(1),
 	})
 	require.NoError(t, err)
+}
+
+// TestGetUtxoEvents_RejectsReplacementBetweenTipCheckAndBoundary verifies a
+// chain replacement that lands while the request resolves its hashes is
+// caught. The rows belong to the snapshot tip's chain; the end block resolves
+// on the replacement chain at the same height, so cutting the old rows by it
+// would return the replaced chain's events.
+func TestGetUtxoEvents_RejectsReplacementBetweenTipCheckAndBoundary(
+	t *testing.T,
+) {
+	t.Parallel()
+	store := setupTestStore(t)
+	require.NoError(t, store.CreateMidnightAssetCreate(
+		nil,
+		&models.MidnightAssetCreate{
+			Address:     []byte{0x01},
+			Quantity:    1,
+			TxHash:      hashForByte(10),
+			BlockNumber: 5,
+			BlockHash:   hashForByte(1),
+			TxIndex:     3,
+		},
+	))
+	require.NoError(t, store.SetSyncState(
+		indexerdb.TipSyncKey,
+		"1:5:"+hex.EncodeToString(hashForByte(1)),
+		nil,
+	))
+	var replaced atomic.Bool
+	addr := startTestServerConfig(t, server.Config{
+		Metadata: store,
+		BlockNumberByHash: func(_ context.Context, hash []byte) (uint64, bool, error) {
+			switch {
+			case bytes.Equal(hash, hashForByte(2)):
+				// The replacement chain's block at height 5 is resolved,
+				// and the replacement lands with it.
+				replaced.Store(true)
+				return 5, true, nil
+			case bytes.Equal(hash, hashForByte(1)):
+				return 5, !replaced.Load(), nil
+			}
+			return 0, false, nil
+		},
+	})
+	client := midnight.NewMidnightStateClient(dial(t, addr))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	resp, err := client.GetUtxoEvents(ctx, &midnight.UtxoEventsRequest{
+		TxCapacity:   10,
+		EndBlockHash: hashForByte(2),
+	})
+	require.Equal(
+		t, codes.FailedPrecondition, status.Code(err),
+		"rows from the replaced chain were returned: %v", resp.GetEvents(),
+	)
+}
+
+// TestGetUtxoEvents_RejectsEndBlockFromOtherBranchOfSnapshot verifies the end
+// block belongs to the branch the rows were read from. The snapshot holds
+// branch A; the end hash resolves while branch B is canonical, and A is
+// restored before the tip check, so A's tip passes. Cutting A's rows by B's
+// height would return A's events for a B boundary.
+func TestGetUtxoEvents_RejectsEndBlockFromOtherBranchOfSnapshot(
+	t *testing.T,
+) {
+	t.Parallel()
+	store := setupTestStore(t)
+	require.NoError(t, store.CreateMidnightAssetCreate(
+		nil,
+		&models.MidnightAssetCreate{
+			Address:     []byte{0x01},
+			Quantity:    1,
+			TxHash:      hashForByte(10),
+			BlockNumber: 5,
+			BlockHash:   hashForByte(1),
+			TxIndex:     3,
+		},
+	))
+	require.NoError(t, store.SetSyncState(
+		indexerdb.TipSyncKey,
+		"1:5:"+hex.EncodeToString(hashForByte(1)),
+		nil,
+	))
+	// Resolver calls are the clock: the first sees branch B canonical, every
+	// later one sees branch A restored.
+	var calls atomic.Int32
+	addr := startTestServerConfig(t, server.Config{
+		Metadata: store,
+		BlockNumberByHash: func(_ context.Context, hash []byte) (uint64, bool, error) {
+			onB := calls.Add(1) == 1
+			switch {
+			case bytes.Equal(hash, hashForByte(2)):
+				return 5, onB, nil
+			case bytes.Equal(hash, hashForByte(1)):
+				return 5, !onB, nil
+			}
+			return 0, false, nil
+		},
+	})
+	client := midnight.NewMidnightStateClient(dial(t, addr))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	resp, err := client.GetUtxoEvents(ctx, &midnight.UtxoEventsRequest{
+		TxCapacity:   10,
+		EndBlockHash: hashForByte(2),
+	})
+	require.Equal(
+		t, codes.FailedPrecondition, status.Code(err),
+		"branch A rows were returned for a branch B boundary: %v",
+		resp.GetEvents(),
+	)
 }

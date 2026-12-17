@@ -46,6 +46,9 @@ type UtxoSetConfig struct {
 	CardanoNodeConfig *cardano.CardanoNodeConfig
 	// CheckpointKeep is how many checkpoints the set retains.
 	CheckpointKeep int
+	// BlockCacheSize and MemTableSize are the set's Badger sizes in bytes;
+	// zero keeps Badger's defaults.
+	BlockCacheSize, MemTableSize int64
 }
 
 // OpenUtxoSet opens the live UTxO set of the database in cfg.DataDir, which
@@ -90,6 +93,8 @@ func OpenUtxoSet(cfg UtxoSetConfig) (*utxoset.Set, string, error) {
 		// checkpoint to recover from.
 		CheckpointDir:  utxoset.CheckpointDirFor(dataDir),
 		CheckpointKeep: cfg.CheckpointKeep,
+		MemTableSize:   cfg.MemTableSize,
+		BlockCacheSize: cfg.BlockCacheSize,
 	})
 	if err != nil {
 		if tempDir != "" {

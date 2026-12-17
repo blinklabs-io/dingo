@@ -19,12 +19,11 @@ package sqlstore
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"os"
 	"testing"
-	"time"
 
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -42,7 +41,7 @@ func TestPostgresHistoricalStakeCountsGenesisDelegation(t *testing.T) {
 		t,
 		func(t *testing.T) *Store {
 			t.Helper()
-			schema := fmt.Sprintf("sqlstore_genesis_stake_%d", time.Now().UnixNano())
+			schema := testutil.UniqueName("sqlstore_genesis_stake")
 			_, err := admin.Exec(`CREATE SCHEMA "` + schema + `"`)
 			require.NoError(t, err)
 			t.Cleanup(func() {
@@ -70,7 +69,7 @@ func TestMySQLHistoricalStakeCountsGenesisDelegation(t *testing.T) {
 		t,
 		func(t *testing.T) *Store {
 			t.Helper()
-			database := fmt.Sprintf("sqlstore_genesis_stake_%d", time.Now().UnixNano())
+			database := testutil.UniqueName("sqlstore_genesis_stake")
 			_, err := admin.Exec("CREATE DATABASE `" + database + "`")
 			require.NoError(t, err)
 			t.Cleanup(func() {

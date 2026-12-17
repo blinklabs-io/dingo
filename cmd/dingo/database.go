@@ -26,6 +26,7 @@ import (
 	"github.com/blinklabs-io/dingo"
 	"github.com/blinklabs-io/dingo/bark"
 	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/ledgerdb/badgerutxo"
 	"github.com/blinklabs-io/dingo/database/lifecycle"
 	"github.com/blinklabs-io/dingo/internal/config"
 	"github.com/blinklabs-io/dingo/internal/dblifecycle"
@@ -189,7 +190,12 @@ func runDatabaseSnapshot(
 	destDir, sclsOutput string,
 ) error {
 	if cmd.Flags().Changed("scls") {
-		res, err := exportSCLS(cmd, cfg.DatabasePath, sclsOutput)
+		res, err := exportSCLS(
+			cmd, cfg.DatabasePath, sclsOutput,
+			dblifecycle.UtxoSetSizes(
+				cfg.LedgerUtxoBlockCacheSize, cfg.LedgerUtxoMemTableSize,
+			)...,
+		)
 		if err != nil {
 			return fmt.Errorf("snapshot SCLS: %w", err)
 		}
@@ -340,13 +346,14 @@ path, not a shallower local target.`,
 	return cmd
 }
 
-// exportSCLS opens the set under dataDir, exports one snapshot of it and
-// releases both on every path out.
+// exportSCLS opens the set under dataDir with opts, exports one snapshot of it
+// and releases both on every path out.
 func exportSCLS(
 	cmd *cobra.Command,
 	dataDir, output string,
+	opts ...badgerutxo.Option,
 ) (ledgerstate.SCLSExportResult, error) {
-	store, err := dblifecycle.OpenUtxoSet(dataDir)
+	store, err := dblifecycle.OpenUtxoSet(dataDir, opts...)
 	if err != nil {
 		return ledgerstate.SCLSExportResult{}, err
 	}

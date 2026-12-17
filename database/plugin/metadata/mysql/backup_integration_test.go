@@ -19,13 +19,12 @@ package mysql
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/require"
 )
@@ -50,7 +49,7 @@ func createIsolatedDatabase(t *testing.T, dsn, namePrefix string) string {
 	admin, err := sql.Open("mysql", dsn)
 	require.NoError(t, err)
 	require.NoError(t, admin.PingContext(context.Background()))
-	database := fmt.Sprintf("%s_%d", namePrefix, time.Now().UnixNano())
+	database := testutil.UniqueName(namePrefix)
 	_, err = admin.Exec("CREATE DATABASE `" + database + "`")
 	require.NoError(t, err)
 	t.Cleanup(func() {

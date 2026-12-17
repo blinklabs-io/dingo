@@ -92,6 +92,84 @@ func (b *boundedDatabase) IsCanonicalBlock(
 	return b.MidnightDatabase.IsCanonicalBlock(ctx, hash)
 }
 
+// errCandidatesAboveTip marks a candidate snapshot taken at a block the
+// IndexerDB has not reached yet.
+var errCandidatesAboveTip = errors.New(
+	"candidate snapshot is beyond the indexed tip",
+)
+
+// ReadEpochCandidates refuses a candidate snapshot taken at a block above the
+// tip. The Midnight indexer writes the snapshot of epoch e at the first block
+// of a later epoch, independently of the IndexerDB writer, which commits
+// epoch e's stake distribution in the transaction that moves its tip to the
+// boundary into e. A tip read before the read snapshot opens that is at or
+// above the snapshot block therefore guarantees those stake rows are in the
+// snapshot; below it, an empty distribution would mean "not indexed yet"
+// rather than "no stake". The tip is read again after fn returns, so a
+// rollback committed between the first tip read and the snapshot is refused
+// as well.
+func (b *boundedDatabase) ReadEpochCandidates(
+	ctx context.Context,
+	fn func(EpochCandidatesReader) error,
+) error {
+	_, number, ok, err := b.tip(ctx)
+	if err != nil {
+		return err
+	}
+	reader := &boundedCandidatesReader{tipNumber: number, indexed: ok}
+	err = b.MidnightDatabase.ReadEpochCandidates(
+		ctx,
+		func(r EpochCandidatesReader) error {
+			reader.EpochCandidatesReader = r
+			return fn(reader)
+		},
+	)
+	if err != nil || !reader.read {
+		return err
+	}
+	_, number, ok, err = b.tip(ctx)
+	if err != nil {
+		return err
+	}
+	if !ok || reader.highest > number {
+		return fmt.Errorf(
+			"candidate snapshot at block %d: %w",
+			reader.highest, errCandidatesAboveTip,
+		)
+	}
+	return nil
+}
+
+// boundedCandidatesReader refuses candidate snapshots above the tip read
+// before its snapshot opened, and records the highest one it returned.
+type boundedCandidatesReader struct {
+	EpochCandidatesReader
+	tipNumber uint64
+	indexed   bool
+	read      bool
+	highest   uint64
+}
+
+func (r *boundedCandidatesReader) GetMidnightEpochCandidatesByEpoch(
+	epoch uint64,
+) (*models.MidnightEpochCandidates, error) {
+	snapshot, err := r.EpochCandidatesReader.GetMidnightEpochCandidatesByEpoch(
+		epoch,
+	)
+	if err != nil || snapshot == nil {
+		return snapshot, err
+	}
+	if !r.indexed || snapshot.BlockNumber > r.tipNumber {
+		return nil, fmt.Errorf(
+			"epoch %d snapshot at block %d: %w",
+			epoch, snapshot.BlockNumber, errCandidatesAboveTip,
+		)
+	}
+	r.read = true
+	r.highest = max(r.highest, snapshot.BlockNumber)
+	return snapshot, nil
+}
+
 // aboveTip compares the slot as well as the number: a Byron epoch boundary
 // block after the tip shares the tip's number.
 func aboveTip(block models.Block, slot, number uint64) bool {

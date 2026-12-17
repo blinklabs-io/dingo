@@ -709,3 +709,71 @@ func requireInterruptedProviderState(t *testing.T, dir string, read func() error
 	_, err = dbtest.ReleasedMetadataSyncStatus(dir)
 	require.ErrorIs(t, err, migrations.ErrNewerSchema)
 }
+
+// legacyStoreWithPendingWAL returns a data directory whose metadata.sqlite
+// has its latest commits only in the WAL, as a store a process killed before
+// checkpointing leaves behind.
+func legacyStoreWithPendingWAL(t *testing.T, syncStatus string) string {
+	t.Helper()
+	src := filepath.Join(t.TempDir(), "metadata.sqlite")
+	writer, err := sql.Open(
+		"sqlite",
+		"file:"+src+"?_pragma=journal_mode(wal)&_pragma=wal_autocheckpoint(0)",
+	)
+	require.NoError(t, err)
+	writer.SetMaxOpenConns(1)
+	// The writer stays open until the copy is taken, so the WAL is never
+	// checkpointed.
+	defer writer.Close()
+	for _, stmt := range []string{
+		`CREATE TABLE sync_state(sync_key TEXT PRIMARY KEY, value TEXT)`,
+		`CREATE TABLE node_settings_gate(name TEXT PRIMARY KEY, value TEXT)`,
+		`INSERT INTO node_settings_gate VALUES('storage_mode','api')`,
+		`INSERT INTO sync_state VALUES('sync_status','` + syncStatus + `')`,
+	} {
+		_, err := writer.Exec(stmt)
+		require.NoError(t, err)
+	}
+	dir := t.TempDir()
+	for _, suffix := range []string{"", "-wal"} {
+		data, err := os.ReadFile(src + suffix)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(
+			filepath.Join(dir, "metadata.sqlite"+suffix), data, 0o600,
+		))
+	}
+	info, err := os.Stat(filepath.Join(dir, "metadata.sqlite-wal"))
+	require.NoError(t, err)
+	require.NotZero(t, info.Size(), "the fixture needs an uncheckpointed WAL")
+	return dir
+}
+
+// The probe's connection is the first to open a store whose WAL was never
+// checkpointed. When its close leaves that WAL behind, the provider's open
+// that follows rebuilds the WAL-index and replays the same frames again.
+func TestInterruptedBackfillProbeLeavesNoWALForTheNextOpen(t *testing.T) {
+	t.Parallel()
+	for status, refused := range map[string]bool{"backfill": true, "": false} {
+		t.Run("status="+status, func(t *testing.T) {
+			t.Parallel()
+			dir := legacyStoreWithPendingWAL(t, status)
+			cfg := &config.Config{DatabasePath: dir}
+			cfg.Plugins.Storage.Metadata.Provider = "sqlite"
+
+			err := settingsresolve.RefuseInterruptedBackfillForTest(cfg)
+			if refused {
+				require.ErrorIs(t, err, settingsresolve.ErrInterruptedBackfill)
+			} else {
+				require.NoError(t, err)
+			}
+
+			info, statErr := os.Stat(filepath.Join(dir, "metadata.sqlite-wal"))
+			if statErr == nil {
+				require.Zero(t, info.Size(),
+					"the probe left an uncheckpointed WAL for the next open to recover")
+			} else {
+				require.ErrorIs(t, statErr, os.ErrNotExist)
+			}
+		})
+	}
+}

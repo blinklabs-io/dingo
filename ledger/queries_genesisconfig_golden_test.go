@@ -69,11 +69,11 @@ const consensusGenesisJSON = `{
 	"staking": {"pools": {}, "stake": {}}
 }`
 
-// TestGenesisConfigMatchesConsensusGoldenAtV21To23 requires the whole reply,
-// all 15 fields, to equal the consensus golden's bytes for node-to-client
-// versions 21 to 23, from a genesis holding the golden's values, through both
-// the handler and the query entry point.
-func TestGenesisConfigMatchesConsensusGoldenAtV21To23(t *testing.T) {
+// TestGenesisConfigMatchesConsensusGoldenAtV21To24 requires the whole reply to
+// equal the consensus golden's bytes, from a genesis holding the golden's
+// values, through both the handler and the query entry point. Versions 21 to
+// 23 reply with all 15 fields; version 24 adds a sixteenth, empty sgExtraConfig.
+func TestGenesisConfigMatchesConsensusGoldenAtV21To24(t *testing.T) {
 	t.Parallel()
 
 	cfg := &cardano.CardanoNodeConfig{}
@@ -120,5 +120,27 @@ func TestGenesisConfigMatchesConsensusGoldenAtV21To23(t *testing.T) {
 				name,
 			)
 		}
+	}
+
+	// Version 24 is the same compact genesis with a sixteenth sgExtraConfig
+	// field. compactGenesis sets it to SNothing, encoded as an empty list.
+	ntc := uint16(24 + protocol.ProtocolVersionNtCOffset)
+	direct, err := ls.queryShelleyGenesisConfig(t.Context(), ntc)
+	require.NoError(t, err)
+	viaQuery, err := ls.QueryWithProtocolVersion(
+		t.Context(), query, QueryPoint{}, ntc,
+	)
+	require.NoError(t, err)
+	want := "90" + genesisConfigNoExtraConfigGolden[2:] + "80"
+	for name, result := range map[string]any{
+		"direct": direct,
+		"query":  viaQuery,
+	} {
+		values, ok := result.([]any)
+		require.True(t, ok, "v24 %s", name)
+		require.Len(t, values, 1)
+		wire, err := cbor.Encode(values[0])
+		require.NoError(t, err)
+		require.Equal(t, want, hex.EncodeToString(wire), "v24 %s", name)
 	}
 }

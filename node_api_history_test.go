@@ -15,8 +15,10 @@
 package dingo
 
 import (
+	"context"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/api/mesh"
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/indexerdb"
 	"github.com/blinklabs-io/dingo/database/models"
@@ -95,12 +97,23 @@ func TestAPINodeServesHistoryFromTheIndexerDB(t *testing.T) {
 	require.NoError(t, err)
 
 	meshDB := n.meshDatabase()
-	txs, err := meshDB.GetTransactionsByBlockHash(ctx, lastHash)
-	require.NoError(t, err)
+	var (
+		txs     []models.Transaction
+		balance models.AddressBalance
+	)
+	require.NoError(t, meshDB.ReadSnapshot(ctx, func(
+		ctx context.Context,
+		snap mesh.MeshSnapshot,
+	) error {
+		var err error
+		txs, err = snap.GetTransactionsByBlockHash(ctx, lastHash)
+		if err != nil {
+			return err
+		}
+		balance, err = snap.UtxoBalanceByAddressAtSlot(ctx, addrs[0], lastSlot)
+		return err
+	}))
 	require.Len(t, txs, len(txHashes))
-	utxos, err := meshDB.UtxosByAddress(ctx, addrs[:1])
-	require.NoError(t, err)
-	require.NotEmpty(t, utxos, "Mesh account balance")
 	scanned := 0
 	_, err = meshDB.ScanUtxosByAddress(
 		ctx,
@@ -116,10 +129,8 @@ func TestAPINodeServesHistoryFromTheIndexerDB(t *testing.T) {
 		},
 	)
 	require.NoError(t, err)
-	require.Equal(t, len(utxos), scanned, "Mesh account coins")
-	balance, err := meshDB.UtxoBalanceByAddressAtSlot(ctx, addrs[0], lastSlot)
-	require.NoError(t, err)
-	require.EqualValues(t, len(utxos), balance.UtxoCount,
+	require.NotZero(t, scanned, "Mesh account coins")
+	require.EqualValues(t, scanned, balance.UtxoCount,
 		"Mesh historical account balance")
 
 	queryDB := n.utxorpcQueryDatabase()
@@ -137,7 +148,7 @@ func TestAPINodeServesHistoryFromTheIndexerDB(t *testing.T) {
 		1<<20,
 	)
 	require.NoError(t, err)
-	require.Len(t, page.Utxos, len(utxos), "UTxO RPC SearchUtxos")
+	require.Len(t, page.Utxos, scanned, "UTxO RPC SearchUtxos")
 	tip, err := queryDB.Tip()
 	require.NoError(t, err)
 	require.Equal(t, lastSlot, tip.Point.Slot)

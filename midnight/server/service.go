@@ -202,9 +202,19 @@ func (s *service) GetEpochNonce(
 	return &midnight.EpochNonceResponse{Nonce: epoch.Nonce}, nil
 }
 
+// errStakeNotIndexed answers a candidate request whose epoch stake
+// distribution the IndexerDB does not hold yet; clients retry it.
+var errStakeNotIndexed = status.Error(
+	codes.Unavailable,
+	"stake distribution for the requested epoch is not indexed yet",
+)
+
 // GetEpochCandidates returns the committee-candidate snapshot for the
 // requested epoch along with the pool stake distribution captured at the
-// same epoch boundary.
+// same epoch boundary. It answers Unavailable while the IndexerDB has not
+// reached the block the snapshot was taken at, since that epoch's stake
+// distribution may not be written yet, and when the IndexerDB rolls back
+// below that block while the response is being assembled.
 func (s *service) GetEpochCandidates(
 	ctx context.Context,
 	req *midnight.EpochCandidatesRequest,
@@ -252,6 +262,9 @@ func (s *service) GetEpochCandidates(
 		},
 	)
 	if err != nil {
+		if errors.Is(err, errCandidatesAboveTip) {
+			return nil, errStakeNotIndexed
+		}
 		if errors.Is(err, errNoCandidateSnapshot) {
 			return nil, status.Error(
 				codes.NotFound,

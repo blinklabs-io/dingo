@@ -203,7 +203,9 @@ func (ls *LedgerState) epochAtPoint(
 	if err != nil {
 		return ochainsync.Tip{}, nil, err
 	}
-	return ochainsync.Tip{Point: ocommon.NewPoint(at.Slot, at.Hash)}, current, nil
+	return ochainsync.Tip{
+		Point: ocommon.NewPoint(at.Slot, at.Hash),
+	}, current, nil
 }
 
 // nonceFromBytes converts a stored nonce into its wire form. An absent or
@@ -222,34 +224,61 @@ func nonceFromBytes(b []byte) (lcommon.Nonce, error) {
 	return lcommon.Nonce{Type: lcommon.NonceTypeNonce, Value: value}, nil
 }
 
-// queryShelleyDebugChainDepState answers GetChainDepState, the consensus
-// chain-dependent state at the acquired point.
-//
-// cardano-cli reads the epoch nonce from here when computing a leadership
-// schedule, so leaving it unhandled does not merely fail one query: an
-// unsupported query aborts the LocalStateQuery protocol, the node drops the
-// connection, and the caller sees only a closed bearer.
-//
-// A pinned at answers at that block instead of the tip: the epoch rows of its
-// epoch, the nonce fold stopped at it, the lab from its parent hash, and the
-// op-cert counters observed at or before it. Epoch rows and op-cert rows are
-// removed only by rollback. Block nonce rows keep the last three epochs; for a
-// point older than that the nonce fold recomputes from the stored blocks
-// instead.
-func (ls *LedgerState) queryShelleyDebugChainDepState(
+// chainDepStateParts is the chain-dependent state read at one point.
+type chainDepStateParts struct {
+	state praosChainDepState
+	eraId uint
+	tip   ochainsync.Tip
+}
+
+// ChainDepNoncesQuery asks a ledger query view for the consensus nonces at its
+// point. It is answered with ChainDepNonces, whichever protocol produced the
+// blocks, where the wire GetChainDepState reply is shaped by that protocol.
+type ChainDepNoncesQuery struct{}
+
+// ChainDepNonces are the nonces that feed leader election.
+type ChainDepNonces struct {
+	Epoch                 lcommon.Nonce
+	Candidate             lcommon.Nonce
+	Evolving              lcommon.Nonce
+	LastEpochLastAncestor lcommon.Nonce
+}
+
+func (ls *LedgerState) queryChainDepNonces(
 	ctx context.Context,
 	at QueryPoint,
 	txn ledgerdb.Txn,
 ) (any, error) {
-	// Every value in the reply is read from this one transaction, tip and epoch
-	// included; see epochAtTip for why neither may come from the in-memory
-	// snapshots.
+	txn, release := ls.readTxn(ctx, txn)
+	defer release()
+	parts, err := ls.chainDepStateAt(ctx, at, txn, false)
+	if err != nil {
+		return nil, err
+	}
+	return ChainDepNonces{
+		Epoch:                 parts.state.EpochNonce,
+		Candidate:             parts.state.CandidateNonce,
+		Evolving:              parts.state.EvolvingNonce,
+		LastEpochLastAncestor: parts.state.LastEpochBlockNonce,
+	}, nil
+}
+
+// chainDepStateAt reads the chain-dependent state at at. Every value is read
+// from txn, tip and epoch included; see epochAtTip for why neither may come
+// from the in-memory snapshots. The op-cert counters are read only when
+// withCounters is set.
+func (ls *LedgerState) chainDepStateAt(
+	ctx context.Context,
+	at QueryPoint,
+	txn ledgerdb.Txn,
+	withCounters bool,
+) (chainDepStateParts, error) {
 	txn, release := ls.readTxn(ctx, txn)
 	defer release()
 
 	tip, current, err := ls.epochAtPoint(at, txn)
 	if err != nil {
-		return nil, err
+		return chainDepStateParts{}, err
 	}
 	lastSlot := olocalstatequery.WithOriginSlot{}
 	if len(tip.Point.Hash) > 0 {
@@ -257,9 +286,12 @@ func (ls *LedgerState) queryShelleyDebugChainDepState(
 		lastSlot.Slot = tip.Point.Slot
 	}
 
-	counters, err := ls.chainDepStateOpCertCounters(ctx, txn, at)
-	if err != nil {
-		return nil, err
+	var counters map[lcommon.Blake2b224]uint64
+	if withCounters {
+		counters, err = ls.chainDepStateOpCertCounters(ctx, txn, at)
+		if err != nil {
+			return chainDepStateParts{}, err
+		}
 	}
 
 	var (
@@ -288,7 +320,7 @@ func (ls *LedgerState) queryShelleyDebugChainDepState(
 			chainDepStateFoldTip(tip),
 		)
 		if err != nil {
-			return nil, fmt.Errorf(
+			return chainDepStateParts{}, fmt.Errorf(
 				"compute chain dep state nonces at slot %d: %w",
 				tip.Point.Slot,
 				err,
@@ -296,11 +328,17 @@ func (ls *LedgerState) queryShelleyDebugChainDepState(
 		}
 		evolvingNonce, err = nonceFromBytes(evolving)
 		if err != nil {
-			return nil, fmt.Errorf("chain dep state evolving nonce: %w", err)
+			return chainDepStateParts{}, fmt.Errorf(
+				"chain dep state evolving nonce: %w",
+				err,
+			)
 		}
 		candidateNonce, err = nonceFromBytes(candidate)
 		if err != nil {
-			return nil, fmt.Errorf("chain dep state candidate nonce: %w", err)
+			return chainDepStateParts{}, fmt.Errorf(
+				"chain dep state candidate nonce: %w",
+				err,
+			)
 		}
 	}
 
@@ -313,7 +351,10 @@ func (ls *LedgerState) queryShelleyDebugChainDepState(
 	if current != nil {
 		state.EpochNonce, err = nonceFromBytes(current.Nonce)
 		if err != nil {
-			return nil, fmt.Errorf("chain dep state epoch nonce: %w", err)
+			return chainDepStateParts{}, fmt.Errorf(
+				"chain dep state epoch nonce: %w",
+				err,
+			)
 		}
 		// The lab carried into this epoch: the parent hash of the last block
 		// of the previous one.
@@ -321,7 +362,7 @@ func (ls *LedgerState) queryShelleyDebugChainDepState(
 			current.LastEpochBlockNonce,
 		)
 		if err != nil {
-			return nil, fmt.Errorf(
+			return chainDepStateParts{}, fmt.Errorf(
 				"chain dep state last epoch block nonce: %w",
 				err,
 			)
@@ -330,14 +371,14 @@ func (ls *LedgerState) queryShelleyDebugChainDepState(
 		if current.EpochId > 0 {
 			previous, err := ls.ledgerDB().GetEpoch(current.EpochId-1, txn)
 			if err != nil {
-				return nil, err
+				return chainDepStateParts{}, err
 			}
 			if previous == nil {
 				// Sparse epoch rows skip empty epochs, so the predecessor
 				// is the nearest earlier row.
 				epochs, err := ls.ledgerDB().GetEpochs(txn)
 				if err != nil {
-					return nil, err
+					return chainDepStateParts{}, err
 				}
 				for i := len(epochs) - 1; i >= 0; i-- {
 					if epochs[i].EpochId < current.EpochId {
@@ -349,7 +390,7 @@ func (ls *LedgerState) queryShelleyDebugChainDepState(
 			if previous != nil {
 				state.PreviousEpochNonce, err = nonceFromBytes(previous.Nonce)
 				if err != nil {
-					return nil, fmt.Errorf(
+					return chainDepStateParts{}, fmt.Errorf(
 						"chain dep state previous epoch nonce: %w",
 						err,
 					)
@@ -360,8 +401,43 @@ func (ls *LedgerState) queryShelleyDebugChainDepState(
 
 	state.LabNonce, err = ls.chainDepStateLabNonce(txn, tip, carriedLabNonce)
 	if err != nil {
+		return chainDepStateParts{}, err
+	}
+
+	return chainDepStateParts{state: state, eraId: eraId, tip: tip}, nil
+}
+
+// queryShelleyDebugChainDepState answers GetChainDepState, the consensus
+// chain-dependent state at the acquired point.
+//
+// cardano-cli reads the epoch nonce from here when computing a leadership
+// schedule, so leaving it unhandled does not merely fail one query: an
+// unsupported query aborts the LocalStateQuery protocol, the node drops the
+// connection, and the caller sees only a closed bearer.
+//
+// A pinned at answers at that block instead of the tip: the epoch rows of its
+// epoch, the nonce fold stopped at it, the lab from its parent hash, and the
+// op-cert counters observed at or before it. Epoch rows and op-cert rows are
+// removed only by rollback. Block nonce rows keep the last three epochs; for a
+// point older than that the nonce fold recomputes from the stored blocks
+// instead.
+func (ls *LedgerState) queryShelleyDebugChainDepState(
+	ctx context.Context,
+	at QueryPoint,
+	txn ledgerdb.Txn,
+) (any, error) {
+	txn, release := ls.readTxn(ctx, txn)
+	defer release()
+	parts, err := ls.chainDepStateAt(ctx, at, txn, true)
+	if err != nil {
 		return nil, err
 	}
+	state := parts.state
+	eraId := parts.eraId
+	tip := parts.tip
+	counters := state.OpCertCounters
+	evolvingNonce := state.EvolvingNonce
+	candidateNonce := state.CandidateNonce
 
 	if chainDepStateUsesTPraos(eraId) {
 		lastSlot := make([]uint64, 0, 1)
@@ -477,7 +553,10 @@ func (ls *LedgerState) chainDepStateAnnouncement(
 		)
 	}
 	if len(parts) == 0 {
-		return nil, fmt.Errorf("dijkstra block at slot %d has no header", block.Slot)
+		return nil, fmt.Errorf(
+			"dijkstra block at slot %d has no header",
+			block.Slot,
+		)
 	}
 	var header dijkstra.DijkstraBlockHeader
 	if _, err := cbor.Decode(parts[0], &header); err != nil {

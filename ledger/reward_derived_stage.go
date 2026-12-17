@@ -142,6 +142,23 @@ func (s stagingLedgerDB) GetRewardAccountOutputs(
 	return v.accounts(epoch, nil)
 }
 
+// GetRewardAccountOutputsAfter returns the epoch's outputs that follow after.
+func (s stagingLedgerDB) GetRewardAccountOutputsAfter(
+	epoch uint64,
+	after *models.RewardAccountOutput,
+	limit int,
+	txn ledgerdb.Txn,
+) ([]*models.RewardAccountOutput, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	r := s.ls.rewardDerivedServing(txn)
+	if r == nil {
+		return nil, s.ls.setFamilyUnserved(nodesettings.FamilyRewardOutputs)
+	}
+	return s.ls.rewardAccountsAfter(r, txn, epoch, after, limit)
+}
+
 // GetRewardAccountOutputsForEligibility returns every output of the
 // credential in epochs, folded or not: the set keeps an epoch's outputs until
 // it is pruned and the one caller reads a round that is not yet credited.

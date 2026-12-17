@@ -34,7 +34,7 @@ type OutputValueSize struct {
 	Size   uint64
 }
 
-// OutputTooBigError is a Conway maximum-value-size failure carrying each
+// OutputTooBigError is a maximum-value-size failure carrying each
 // offending output with its value's serialized size, and the size limit. The
 // outputs are in the order cardano-node reports them: the reverse of
 // transaction order, so a collateral return comes first. Err is the rule's
@@ -48,7 +48,7 @@ type OutputTooBigError struct {
 func (e *OutputTooBigError) Error() string { return e.Err.Error() }
 func (e *OutputTooBigError) Unwrap() error { return e.Err }
 
-// NativeScriptsFailedError is a Conway native-script failure carrying the
+// NativeScriptsFailedError is a native-script failure carrying the
 // hash of every needed native script that does not validate, in ascending
 // byte order. Err is the rule's own failure, which names only the first.
 type NativeScriptsFailedError struct {
@@ -59,7 +59,7 @@ type NativeScriptsFailedError struct {
 func (e *NativeScriptsFailedError) Error() string { return e.Err.Error() }
 func (e *NativeScriptsFailedError) Unwrap() error { return e.Err }
 
-// InvalidWitnessesError is a Conway witness failure carrying the public key
+// InvalidWitnessesError is a witness failure carrying the public key
 // of every vkey witness, then of every bootstrap witness, whose signature
 // does not verify, each group ordered by key hash. Err is the rule's own
 // failure, which stops at the first.
