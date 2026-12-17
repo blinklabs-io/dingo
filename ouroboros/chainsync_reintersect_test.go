@@ -93,7 +93,8 @@ func (h reintersectResultHandler) Handle(
 ) error {
 	switch record.Message {
 	case "re-intersected chainsync in place",
-		"chainsync re-intersect failed on a closed connection":
+		"chainsync re-intersect failed on a closed connection",
+		"chainsync re-intersect failed, closing connection":
 		select {
 		case h.results <- record.Message:
 		default:
@@ -1273,6 +1274,50 @@ func TestOutboundRecoveryReintersectAbsorbingCursorResyncFallsBackToClose(
 	)
 	require.EqualValues(t, 1, f.findIntersects.Load(),
 		"no FindIntersect may be sent while a reply is outstanding")
+}
+
+// Once the peer has answered FindIntersect, only the local handoff of the new
+// cursor is left, and the peer's timers do not bound it. An outbound recovery
+// re-intersect stuck there still falls back to the close.
+func TestOutboundRecoveryReintersectBoundsSettledHandoff(t *testing.T) {
+	t.Parallel()
+	const watchdog = 200 * time.Millisecond
+	f := newReintersectFixture(t, watchdog)
+	outbound, tracked := f.state.ClientStartedAsOutbound(f.connId)
+	require.True(t, tracked)
+	require.True(t, outbound)
+	f.await.Store(true)
+	testutil.WaitForCondition(
+		t,
+		func() bool { return f.awaitReplies.Load() > 0 },
+		5*time.Second,
+		"the peer never parked the client in MustReply",
+	)
+	found, _ := f.holdNextIntersection(t)
+
+	f.publish(event.ChainsyncResyncReasonHeaderValidationRecovery)
+	testutil.RequireNever(
+		t,
+		func() bool { return !f.connected() },
+		3*watchdog,
+		10*time.Millisecond,
+		"the recovery re-intersect must outlast the watchdog",
+	)
+	f.answerParked(t)
+	testutil.RequireReceive(
+		t, found, 5*time.Second, "the peer never answered FindIntersect",
+	)
+
+	// Closing the connection cannot finish while the handoff is held, so the
+	// fallback is observed where it starts.
+	require.Equal(t,
+		"chainsync re-intersect failed, closing connection",
+		testutil.RequireReceive(
+			t, f.results, 10*time.Second,
+			"a re-intersect stuck after its intersection must fall back "+
+				"to the close",
+		),
+	)
 }
 
 // On an inbound connection the watchdog still bounds building the intersect

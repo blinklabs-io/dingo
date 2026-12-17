@@ -4649,8 +4649,9 @@ func (o *Ouroboros) takeChainsyncReintersectAgain(
 // recovery, not a peer fault, and the block it waits for is validated, so an
 // outbound connection is left to the same timers rather than closed for a
 // block gap longer than the watchdog. The watchdog re-arms while the run keeps
-// its replies: a resync absorbed meanwhile that drops them restores the bound.
-// On a watchdog expiry the abandoned call returns once the caller closes the
+// its replies and waits on the peer: a resync absorbed meanwhile that drops
+// them restores the bound, and once the peer has answered FindIntersect the
+// local handoff of the new cursor gets one more period. On a watchdog expiry the abandoned call returns once the caller closes the
 // connection.
 func (o *Ouroboros) reintersectWithWatchdog(
 	ctx context.Context,
@@ -4684,6 +4685,7 @@ func (o *Ouroboros) reintersectWithWatchdog(
 	watchdog := opCtx.Done()
 	// recheck re-arms the watchdog while the run keeps its replies.
 	var recheck <-chan time.Time
+	handoffArmed := false
 	for {
 		select {
 		case r := <-done:
@@ -4704,7 +4706,12 @@ func (o *Ouroboros) reintersectWithWatchdog(
 				recheck = nil
 				continue
 			}
-			if o.chainsyncReintersectKeepsReplies(connId, client) {
+			keeps, settled := o.chainsyncReintersectKeepsReplies(
+				connId,
+				client,
+			)
+			if keeps && (!settled || !handoffArmed) {
+				handoffArmed = settled
 				recheck = time.After(o.chainsyncReintersectTimeout)
 				continue
 			}
@@ -4715,16 +4722,20 @@ func (o *Ouroboros) reintersectWithWatchdog(
 }
 
 // chainsyncReintersectKeepsReplies reports whether connId's running
-// re-intersect of client still keeps the replies it drains. A resync absorbed
-// by the run clears that unless its reason keeps them too.
+// re-intersect of client still keeps the replies it drains, and whether the
+// run has settled at the peer's intersection. A resync absorbed by the run
+// clears keeps unless its reason keeps the replies too.
 func (o *Ouroboros) chainsyncReintersectKeepsReplies(
 	connId ouroboros.ConnectionId,
 	client *ochainsync.Client,
-) bool {
+) (keeps, settled bool) {
 	o.chainsyncReintersectMu.Lock()
 	defer o.chainsyncReintersectMu.Unlock()
 	run := o.chainsyncReintersecting[connId]
-	return run != nil && run.client == client && run.preserveReplies
+	if run == nil || run.client != client {
+		return false, false
+	}
+	return run.preserveReplies, run.settled
 }
 
 // chainsyncReintersectBoundsDrain reports whether the watchdog bounds connId's
