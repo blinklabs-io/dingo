@@ -295,3 +295,36 @@ func TestStakeDirtyMarksAStakeMoveOfADelegatingCredential(t *testing.T) {
 	require.Equal(t, map[byte]bool{1: true}, dirtyCredentials(t, s, cutoff))
 	requirePoolStake(t, s, 0xa0, 10, 1, 1)
 }
+
+// A write that changes no pool stake input does not depend on the journal
+// sequence, so a block apply that commits while it is open does not make it
+// conflict.
+func TestWriteChangingNoPoolStakeCommitsPastABlockApply(t *testing.T) {
+	t.Parallel()
+	s := poolStakeStore(t)
+	err := s.UpdateForTest([]byte("unrelated"), []byte{1}, func() {
+		require.NoError(t, s.BumpJournalSeqForTest())
+	})
+	require.NoError(t, err)
+}
+
+// The dirty rows of a commit carry the journal sequence it began at, not the
+// one its own journal records advance to.
+func TestStakeDirtyRowsCarryTheSequenceTheirCommitBeganAt(t *testing.T) {
+	t.Parallel()
+	s := poolStakeStore(t)
+	begin, err := s.JournalSeqForTest()
+	require.NoError(t, err)
+	applyStep(t, s, point(10, 0x10), badgerutxo.LedgerBatch{
+		Accounts: accountPuts(10, poolAcct(1, 0xa0, true, 5)),
+		Changes: []badgerutxo.Change{{
+			Point: point(10, 0x10),
+			Added: []badgerutxo.Output{outputOf(1, 0x21, 10)},
+		}},
+	})
+	after, err := s.JournalSeqForTest()
+	require.NoError(t, err)
+	require.Greater(t, after, begin, "the commit appends to the journal")
+	require.Equal(t, map[byte]bool{1: true}, dirtyCredentials(t, s, begin))
+	require.Empty(t, dirtyCredentials(t, s, begin+1))
+}

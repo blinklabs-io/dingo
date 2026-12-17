@@ -115,6 +115,15 @@ func readJournalSeq(txn *badger.Txn) (uint64, error) {
 	return readUint64(txn, seqKey)
 }
 
+// noteJournalSeq records seq as the sequence the transaction began at unless
+// one is already recorded. A caller passes the value before the transaction
+// first writes the sequence.
+func (p *powerTx) noteJournalSeq(seq uint64) {
+	if !p.seqKnown {
+		p.seq, p.seqKnown = seq, true
+	}
+}
+
 func dirtyKey(seq uint64, tag uint8, key []byte) []byte {
 	k := binary.BigEndian.AppendUint64([]byte{StakeDirtyTag}, seq)
 	return append(append(k, tag), key...)
@@ -345,6 +354,13 @@ func (p *powerTx) finishPool(txn *badger.Txn) error {
 		); err != nil {
 			return err
 		}
+	}
+	if len(p.dirty) > 0 && !p.seqKnown {
+		seq, err := readJournalSeq(txn)
+		if err != nil {
+			return err
+		}
+		p.noteJournalSeq(seq)
 	}
 	for c := range p.dirty {
 		if err := txn.Set(
