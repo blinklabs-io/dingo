@@ -223,6 +223,8 @@ Its colour depends on the node's role, read from
 A block producer is judged on duplex connections, not on `in`: its relays
 pull blocks over a duplex connection whichever side dialed it, so a
 producer that dials every relay and accepts no connections is green with 0 in.
+When the duplex count is not available, a block producer's tile stays
+uncoloured.
 
 Hovering the tile shows the rule in use and the current counts. The tiles to
 its right follow peer selection from `known` through `cold` and `warm` to
