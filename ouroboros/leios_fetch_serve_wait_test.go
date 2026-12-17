@@ -25,6 +25,7 @@ import (
 	"github.com/blinklabs-io/dingo/ledger"
 	gouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/cbor"
+	"github.com/blinklabs-io/gouroboros/connection"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -71,10 +72,10 @@ func newPendingLeiosServePeer(
 			oleiosfetch.NewConfig(o.leiosfetchServerConnOpts()...),
 		),
 	)
-	id := gouroboros.ConnectionId{
-		LocalAddr:  peer.peerConn.RemoteAddr(),
-		RemoteAddr: peer.peerConn.LocalAddr(),
-	}
+	id := connection.NewConnectionId(
+		peer.peerConn.RemoteAddr(),
+		peer.peerConn.LocalAddr(),
+	)
 	conn := cm.GetConnectionById(id)
 	require.NotNil(t, conn)
 	return o, peer, oleiosfetch.CallbackContext{

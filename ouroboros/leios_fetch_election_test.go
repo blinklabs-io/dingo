@@ -24,6 +24,7 @@ import (
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	gouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/cbor"
+	"github.com/blinklabs-io/gouroboros/connection"
 	gdijkstra "github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	"github.com/blinklabs-io/gouroboros/protocol"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -343,10 +344,10 @@ func TestLeiosElectionObservedBindsOneSlot(t *testing.T) {
 }
 
 func testPendingOfferConn(port int) oleiosnotify.CallbackContext {
-	return oleiosnotify.CallbackContext{ConnectionId: gouroboros.ConnectionId{
-		LocalAddr:  &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
-		RemoteAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port},
-	}}
+	return oleiosnotify.CallbackContext{ConnectionId: connection.NewConnectionId(
+		&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
+		&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port},
+	)}
 }
 
 func pendingLeiosOfferCount(o *Ouroboros) (total int) {

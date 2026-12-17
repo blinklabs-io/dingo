@@ -27,6 +27,7 @@ import (
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	gouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/cbor"
+	"github.com/blinklabs-io/gouroboros/connection"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/muxer"
 	"github.com/blinklabs-io/gouroboros/protocol"
@@ -43,10 +44,10 @@ func TestLeiosNotifyStartedUnregisteredConnectionCloses(t *testing.T) {
 	o.connManager = connmanager.NewConnectionManager(
 		connmanager.ConnectionManagerConfig{},
 	)
-	connID := gouroboros.ConnectionId{
-		LocalAddr:  &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
-		RemoteAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3002},
-	}
+	connID := connection.NewConnectionId(
+		&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
+		&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3002},
+	)
 	local, peer := net.Pipe()
 	m := muxer.New(local)
 	connectionDone := make(chan any)
@@ -143,10 +144,10 @@ func TestLeiosNotifyStaleResponseDoesNotCompleteReplacement(t *testing.T) {
 	o := &Ouroboros{leiosEBLog: log}
 	first := new(leiosnotify.Server)
 	second := new(leiosnotify.Server)
-	connID := gouroboros.ConnectionId{
-		LocalAddr:  &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
-		RemoteAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3002},
-	}
+	connID := connection.NewConnectionId(
+		&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
+		&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3002},
+	)
 	key := leiosConnectionIdString(connID)
 	const holder = "holder"
 	point := ocommon.Point{Slot: 1, Hash: []byte{1}}
@@ -464,10 +465,10 @@ func TestLeiosNotifyClosedReservationDoesNotRecreateCursor(t *testing.T) {
 func TestLeiosNotifyDisconnectAfterOfferReturnReleasesCursor(t *testing.T) {
 	t.Parallel()
 	o := newOuroboros(OuroborosConfig{})
-	connID := gouroboros.ConnectionId{
-		LocalAddr:  &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
-		RemoteAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3002},
-	}
+	connID := connection.NewConnectionId(
+		&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
+		&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3002},
+	)
 	key := leiosConnectionIdString(connID)
 	o.leiosEBLog.registerConn(key, nil, nil)
 	point := ocommon.NewPoint(1, []byte{1})
@@ -493,10 +494,10 @@ func TestLeiosNotifyOfferKeepsConnectionClosureObserver(t *testing.T) {
 	server := leiosnotify.NewServer(protocol.ProtocolOptions{}, nil)
 	t.Cleanup(func() { _ = server.Stop(context.Background()) })
 	connectionDone := make(chan any)
-	connID := gouroboros.ConnectionId{
-		LocalAddr:  &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
-		RemoteAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3002},
-	}
+	connID := connection.NewConnectionId(
+		&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
+		&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3002},
+	)
 	key := leiosConnectionIdString(connID)
 	type result struct {
 		msg protocol.Message
@@ -633,10 +634,10 @@ func TestLeiosNotifyRequestDuringInFlightSendServesNextEntry(t *testing.T) {
 	t.Cleanup(func() { close(connectionDone) })
 	ctx := leiosnotify.CallbackContext{
 		Server: server,
-		ConnectionId: gouroboros.ConnectionId{
-			LocalAddr:  &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
-			RemoteAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3002},
-		},
+		ConnectionId: connection.NewConnectionId(
+			&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
+			&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3002},
+		),
 		ConnectionDoneChan: connectionDone,
 	}
 	o.leiosEBLog.registerConn(

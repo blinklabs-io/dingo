@@ -29,6 +29,7 @@ import (
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	ouroboros "github.com/blinklabs-io/gouroboros"
+	"github.com/blinklabs-io/gouroboros/connection"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -908,27 +909,27 @@ func TestHasInboundPeerAddress(t *testing.T) {
 		peerAddr:  "1.2.3.4:3001",
 	}
 	cm.inboundPeerAddrs[NormalizePeerAddr("1.2.3.4:3001")]++
-	cm.connections[ouroboros.ConnectionId{
-		LocalAddr:  &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3001},
-		RemoteAddr: &net.TCPAddr{IP: net.ParseIP("1.2.3.4"), Port: 3002},
-	}] = &connectionInfo{
+	cm.connections[connection.NewConnectionId(
+		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3001},
+		&net.TCPAddr{IP: net.ParseIP("1.2.3.4"), Port: 3002},
+	)] = &connectionInfo{
 		conn:      &ouroboros.Connection{},
 		isInbound: true,
 		peerAddr:  "1.2.3.4:3002",
 	}
 	cm.inboundPeerAddrs[NormalizePeerAddr("1.2.3.4:3002")]++
-	cm.connections[ouroboros.ConnectionId{
-		LocalAddr:  &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3001},
-		RemoteAddr: &net.TCPAddr{IP: net.ParseIP("1.2.3.4"), Port: 3999},
-	}] = &connectionInfo{
+	cm.connections[connection.NewConnectionId(
+		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3001},
+		&net.TCPAddr{IP: net.ParseIP("1.2.3.4"), Port: 3999},
+	)] = &connectionInfo{
 		conn:      &ouroboros.Connection{},
 		isInbound: false,
 		peerAddr:  "1.2.3.4:3001",
 	}
-	cm.connections[ouroboros.ConnectionId{
-		LocalAddr:  &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3001},
-		RemoteAddr: &net.TCPAddr{IP: net.ParseIP("1.2.3.4"), Port: 3003},
-	}] = &connectionInfo{
+	cm.connections[connection.NewConnectionId(
+		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3001},
+		&net.TCPAddr{IP: net.ParseIP("1.2.3.4"), Port: 3003},
+	)] = &connectionInfo{
 		conn:      nil,
 		isInbound: true,
 		peerAddr:  "1.2.3.4:3003",

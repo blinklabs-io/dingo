@@ -28,6 +28,7 @@ import (
 	"time"
 
 	ouroboros "github.com/blinklabs-io/gouroboros"
+	"github.com/blinklabs-io/gouroboros/connection"
 	ouroboros_mock "github.com/blinklabs-io/ouroboros-mock"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -559,10 +560,10 @@ func TestPeerGovernor_Reconcile_ConnectedLocalRootStaysHotWhenQuiet(
 
 	localAddr, _ := net.ResolveTCPAddr("tcp", "127.0.0.1:6000")
 	remoteAddr, _ := net.ResolveTCPAddr("tcp", "44.0.0.1:3001")
-	connId := ouroboros.ConnectionId{
-		LocalAddr:  localAddr,
-		RemoteAddr: remoteAddr,
-	}
+	connId := connection.NewConnectionId(
+		localAddr,
+		remoteAddr,
+	)
 
 	pg.AddPeer("44.0.0.1:3001", PeerSourceTopologyLocalRoot)
 	pg.mu.Lock()
@@ -1053,10 +1054,10 @@ func TestPeerGovernor_CorroborationIdentityFallsBackToAddressGroup(
 	connFor := func(remote string) ouroboros.ConnectionId {
 		localAddr, _ := net.ResolveTCPAddr("tcp", "127.0.0.1:6000")
 		remoteAddr, _ := net.ResolveTCPAddr("tcp", remote)
-		return ouroboros.ConnectionId{
-			LocalAddr:  localAddr,
-			RemoteAddr: remoteAddr,
-		}
+		return connection.NewConnectionId(
+			localAddr,
+			remoteAddr,
+		)
 	}
 	first := connFor("44.0.0.1:3001")
 	second := connFor("44.0.0.9:3001")
@@ -1103,10 +1104,10 @@ func TestPeerGovernor_CorroborationIdentityUsesPoolControlKey(t *testing.T) {
 	for _, peer := range pg.peers {
 		remoteAddr, resolveErr := net.ResolveTCPAddr("tcp", peer.Address)
 		require.NoError(t, resolveErr)
-		connID := ouroboros.ConnectionId{
-			LocalAddr:  localAddr,
-			RemoteAddr: remoteAddr,
-		}
+		connID := connection.NewConnectionId(
+			localAddr,
+			remoteAddr,
+		)
 		peer.Connection = &PeerConnection{Id: connID, IsClient: true}
 		connections = append(connections, connID)
 	}
@@ -1128,10 +1129,10 @@ func TestPeerGovernor_CorroborationIdentityUsesPoolControlKey(t *testing.T) {
 	require.NoError(t, pg.AddPeer("45.0.0.1:3001", PeerSourceP2PGossip))
 	gossipRemote, err := net.ResolveTCPAddr("tcp", "45.0.0.1:3001")
 	require.NoError(t, err)
-	gossipConn := ouroboros.ConnectionId{
-		LocalAddr:  localAddr,
-		RemoteAddr: gossipRemote,
-	}
+	gossipConn := connection.NewConnectionId(
+		localAddr,
+		gossipRemote,
+	)
 	pg.mu.Lock()
 	pg.peers[len(pg.peers)-1].Connection = &PeerConnection{
 		Id:       gossipConn,
@@ -1170,10 +1171,10 @@ func TestPeerGovernor_TopologyGroupIsNotAnIdentity(t *testing.T) {
 	connFor := func(remote string) ouroboros.ConnectionId {
 		localAddr, _ := net.ResolveTCPAddr("tcp", "127.0.0.1:6000")
 		remoteAddr, _ := net.ResolveTCPAddr("tcp", remote)
-		return ouroboros.ConnectionId{
-			LocalAddr:  localAddr,
-			RemoteAddr: remoteAddr,
-		}
+		return connection.NewConnectionId(
+			localAddr,
+			remoteAddr,
+		)
 	}
 	conns := make(map[string]ouroboros.ConnectionId)
 	pg.mu.Lock()
@@ -1213,10 +1214,10 @@ func TestPeerGovernor_ConnectedAddressGroupsUnidentifiedRoot(t *testing.T) {
 	pg.AddPeer("44.0.0.1:3001", PeerSourceTopologyLocalRoot)
 	localAddr, _ := net.ResolveTCPAddr("tcp", "127.0.0.1:6000")
 	remoteAddr, _ := net.ResolveTCPAddr("tcp", "45.0.0.1:3001")
-	conn := ouroboros.ConnectionId{
-		LocalAddr:  localAddr,
-		RemoteAddr: remoteAddr,
-	}
+	conn := connection.NewConnectionId(
+		localAddr,
+		remoteAddr,
+	)
 	pg.mu.Lock()
 	require.Len(t, pg.peers, 1)
 	require.Equal(t, "44.0.0.1:3001", pg.peers[0].NormalizedAddress)
@@ -1239,10 +1240,10 @@ func TestPeerGovernorAppendChainSelectionEventsLocked(t *testing.T) {
 	})
 	localAddr, _ := net.ResolveTCPAddr("tcp", "44.0.0.1:3001")
 	remoteAddr, _ := net.ResolveTCPAddr("tcp", "44.0.0.1:3004")
-	connId := ouroboros.ConnectionId{
-		LocalAddr:  localAddr,
-		RemoteAddr: remoteAddr,
-	}
+	connId := connection.NewConnectionId(
+		localAddr,
+		remoteAddr,
+	)
 
 	t.Run(
 		"new outbound connection publishes eligible and priority",
@@ -1479,10 +1480,10 @@ func TestPeerGovernor_HandleInboundConnection(t *testing.T) {
 	// Create a mock inbound connection event
 	localAddr, _ := net.ResolveTCPAddr("tcp", "44.0.0.1:3001")
 	remoteAddr, _ := net.ResolveTCPAddr("tcp", "44.0.0.1:3002")
-	connId := ouroboros.ConnectionId{
-		LocalAddr:  localAddr,
-		RemoteAddr: remoteAddr,
-	}
+	connId := connection.NewConnectionId(
+		localAddr,
+		remoteAddr,
+	)
 
 	inboundEvent := connmanager.InboundConnectionEvent{
 		ConnectionId: connId,
@@ -1878,10 +1879,10 @@ func TestPeerGovernor_DenyPeer_MatchesActiveConnectionRemoteAddress(
 	require.NoError(t, err)
 	remoteAddr, err := net.ResolveTCPAddr("tcp", "195.191.47.210:3001")
 	require.NoError(t, err)
-	connID := ouroboros.ConnectionId{
-		LocalAddr:  localAddr,
-		RemoteAddr: remoteAddr,
-	}
+	connID := connection.NewConnectionId(
+		localAddr,
+		remoteAddr,
+	)
 	peer := &Peer{
 		Address:           "prv-relay1.apexpool.info:3001",
 		NormalizedAddress: "203.0.113.10:3001",
@@ -3126,10 +3127,10 @@ func TestPeerGovernor_LoadTopologyConfig_ReusesExistingTopologyPeerState(
 	pg := NewPeerGovernor(PeerGovernorConfig{
 		Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
 	})
-	connId := ouroboros.ConnectionId{
-		LocalAddr:  &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 6000},
-		RemoteAddr: &net.TCPAddr{IP: net.ParseIP("44.0.0.2"), Port: 3002},
-	}
+	connId := connection.NewConnectionId(
+		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 6000},
+		&net.TCPAddr{IP: net.ParseIP("44.0.0.2"), Port: 3002},
+	)
 	firstSeen := time.Now().Add(-time.Hour)
 	conn := &PeerConnection{Id: connId, IsClient: true}
 	pg.peers = append(pg.peers, &Peer{
@@ -5739,10 +5740,10 @@ func TestPeerGovernor_Reconcile_PrunesIdleInboundWarmPeer(t *testing.T) {
 		TargetNumberOfActivePeers:      -1,
 	})
 	now := time.Now()
-	connID := ouroboros.ConnectionId{
-		LocalAddr:  &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 4000},
-		RemoteAddr: &net.TCPAddr{IP: net.ParseIP("192.168.50.2"), Port: 3001},
-	}
+	connID := connection.NewConnectionId(
+		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 4000},
+		&net.TCPAddr{IP: net.ParseIP("192.168.50.2"), Port: 3001},
+	)
 	pg.mu.Lock()
 	pg.peers = []*Peer{
 		{
@@ -6001,10 +6002,10 @@ func TestPeerGovernor_Reconcile_FlappingCooldownReasonMetricAndCap(
 	})
 	now := time.Now()
 	addr := "192.168.72.2:3001"
-	connID := ouroboros.ConnectionId{
-		LocalAddr:  &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 4001},
-		RemoteAddr: &net.TCPAddr{IP: net.ParseIP("192.168.72.2"), Port: 3001},
-	}
+	connID := connection.NewConnectionId(
+		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 4001},
+		&net.TCPAddr{IP: net.ParseIP("192.168.72.2"), Port: 3001},
+	)
 	pg.mu.Lock()
 	pg.peers = []*Peer{
 		{
@@ -6169,10 +6170,10 @@ func TestPeerGovernor_InboundLifecycleMetrics_RejectedAndDenied(t *testing.T) {
 	pg.handleInboundConnectionEvent(event.Event{
 		Type: connmanager.InboundConnectionEventType,
 		Data: connmanager.InboundConnectionEvent{
-			ConnectionId: ouroboros.ConnectionId{
-				LocalAddr:  localAddr,
-				RemoteAddr: remoteRejected,
-			},
+			ConnectionId: connection.NewConnectionId(
+				localAddr,
+				remoteRejected,
+			),
 			LocalAddr:  localAddr,
 			RemoteAddr: remoteRejected,
 			NormalizedRemoteAddr: connmanager.NormalizePeerAddr(
@@ -6198,10 +6199,10 @@ func TestPeerGovernor_InboundLifecycleMetrics_RejectedAndDenied(t *testing.T) {
 	pg.handleInboundConnectionEvent(event.Event{
 		Type: connmanager.InboundConnectionEventType,
 		Data: connmanager.InboundConnectionEvent{
-			ConnectionId: ouroboros.ConnectionId{
-				LocalAddr:  localAddr,
-				RemoteAddr: remoteDenied,
-			},
+			ConnectionId: connection.NewConnectionId(
+				localAddr,
+				remoteDenied,
+			),
 			LocalAddr:            localAddr,
 			RemoteAddr:           remoteDenied,
 			NormalizedRemoteAddr: normalizedDenied,
@@ -7219,10 +7220,10 @@ func TestPeerGovernor_ExitBootstrapLowersBootstrapPriority(
 	pg := NewPeerGovernor(PeerGovernorConfig{
 		Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
 	})
-	connId := ouroboros.ConnectionId{
-		LocalAddr:  &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 6000},
-		RemoteAddr: &net.TCPAddr{IP: net.ParseIP("44.0.0.1"), Port: 3001},
-	}
+	connId := connection.NewConnectionId(
+		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 6000},
+		&net.TCPAddr{IP: net.ParseIP("44.0.0.1"), Port: 3001},
+	)
 
 	pg.mu.Lock()
 	pg.peers = append(pg.peers, &Peer{
@@ -7342,10 +7343,10 @@ func TestPeerGovernor_BootstrapRecoveryPublishesChainSelectionUpgrade(
 		MinHotPeers:           3,
 		AutoBootstrapRecovery: new(true),
 	})
-	connId := ouroboros.ConnectionId{
-		LocalAddr:  &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 6000},
-		RemoteAddr: &net.TCPAddr{IP: net.ParseIP("44.0.0.1"), Port: 3001},
-	}
+	connId := connection.NewConnectionId(
+		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 6000},
+		&net.TCPAddr{IP: net.ParseIP("44.0.0.1"), Port: 3001},
+	)
 
 	pg.mu.Lock()
 	pg.bootstrapExited = true
@@ -8058,10 +8059,10 @@ func TestHandleInboundConnection_TopologyHostRemainsUntrusted(t *testing.T) {
 	pg.handleInboundConnectionEvent(event.Event{
 		Type: connmanager.InboundConnectionEventType,
 		Data: connmanager.InboundConnectionEvent{
-			ConnectionId: ouroboros.ConnectionId{
-				LocalAddr:  localAddr,
-				RemoteAddr: remoteAddr,
-			},
+			ConnectionId: connection.NewConnectionId(
+				localAddr,
+				remoteAddr,
+			),
 			LocalAddr:  localAddr,
 			RemoteAddr: remoteAddr,
 			NormalizedRemoteAddr: connmanager.NormalizePeerAddr(
@@ -8116,10 +8117,10 @@ func TestHandleInboundConnection_ResetsOutboundBackoff(t *testing.T) {
 	pg.handleInboundConnectionEvent(event.Event{
 		Type: connmanager.InboundConnectionEventType,
 		Data: connmanager.InboundConnectionEvent{
-			ConnectionId: ouroboros.ConnectionId{
-				LocalAddr:  localAddr,
-				RemoteAddr: remoteAddr,
-			},
+			ConnectionId: connection.NewConnectionId(
+				localAddr,
+				remoteAddr,
+			),
 			LocalAddr:  localAddr,
 			RemoteAddr: remoteAddr,
 			NormalizedRemoteAddr: connmanager.NormalizePeerAddr(
@@ -8163,10 +8164,10 @@ func TestHandleInboundConnection_AmbiguousHostCreatesNewPeer(t *testing.T) {
 	pg.handleInboundConnectionEvent(event.Event{
 		Type: connmanager.InboundConnectionEventType,
 		Data: connmanager.InboundConnectionEvent{
-			ConnectionId: ouroboros.ConnectionId{
-				LocalAddr:  localAddr,
-				RemoteAddr: remoteAddr,
-			},
+			ConnectionId: connection.NewConnectionId(
+				localAddr,
+				remoteAddr,
+			),
 			LocalAddr:  localAddr,
 			RemoteAddr: remoteAddr,
 			NormalizedRemoteAddr: connmanager.NormalizePeerAddr(
@@ -8205,10 +8206,10 @@ func TestHandleInboundConnection_ReArrivalKeepsFirstSeenAndRefreshesInboundConne
 	evt := event.Event{
 		Type: connmanager.InboundConnectionEventType,
 		Data: connmanager.InboundConnectionEvent{
-			ConnectionId: ouroboros.ConnectionId{
-				LocalAddr:  localAddr,
-				RemoteAddr: remoteAddr,
-			},
+			ConnectionId: connection.NewConnectionId(
+				localAddr,
+				remoteAddr,
+			),
 			LocalAddr:  localAddr,
 			RemoteAddr: remoteAddr,
 			NormalizedRemoteAddr: connmanager.NormalizePeerAddr(
@@ -8447,14 +8448,14 @@ func newInboundReplaceFixture(t *testing.T) *inboundReplaceFixture {
 	peerAddr := &net.TCPAddr{IP: net.ParseIP("44.0.2.1"), Port: 3001}
 	f := &inboundReplaceFixture{
 		closed: make(chan ouroboros.ConnectionId, 2),
-		outboundId: ouroboros.ConnectionId{
-			LocalAddr:  &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 40123},
-			RemoteAddr: peerAddr,
-		},
-		inboundId: ouroboros.ConnectionId{
-			LocalAddr:  &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3001},
-			RemoteAddr: peerAddr,
-		},
+		outboundId: connection.NewConnectionId(
+			&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 40123},
+			peerAddr,
+		),
+		inboundId: connection.NewConnectionId(
+			&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3001},
+			peerAddr,
+		),
 	}
 	f.connMgr = connmanager.NewConnectionManager(
 		connmanager.ConnectionManagerConfig{
@@ -8471,10 +8472,10 @@ func newInboundReplaceFixture(t *testing.T) *inboundReplaceFixture {
 	t.Cleanup(func() { _ = f.connMgr.Stop(context.Background()) })
 	// This node is the client end of the outbound pair and the server
 	// end of the inbound pair.
-	_, f.outbound = newGovernorTestConnectionPair(t, ouroboros.ConnectionId{
-		LocalAddr:  f.outboundId.RemoteAddr,
-		RemoteAddr: f.outboundId.LocalAddr,
-	})
+	_, f.outbound = newGovernorTestConnectionPair(t, connection.NewConnectionId(
+		f.outboundId.RemoteAddr,
+		f.outboundId.LocalAddr,
+	))
 	require.True(t, sameConnectionId(f.outbound.Id(), f.outboundId))
 	f.inbound, _ = newGovernorTestConnectionPair(t, f.inboundId)
 	require.True(t, f.connMgr.AddConnection(
@@ -8643,10 +8644,10 @@ func TestHandleConnectionClosedEvent_DuplexCensusDropsOnClose(t *testing.T) {
 	})
 	localAddr, _ := net.ResolveTCPAddr("tcp", "44.0.0.9:3001")
 	remoteAddr, _ := net.ResolveTCPAddr("tcp", "44.0.0.1:51432")
-	connId := ouroboros.ConnectionId{
-		LocalAddr:  localAddr,
-		RemoteAddr: remoteAddr,
-	}
+	connId := connection.NewConnectionId(
+		localAddr,
+		remoteAddr,
+	)
 	pg.mu.Lock()
 	pg.peers = append(pg.peers, &Peer{
 		Address:           remoteAddr.String(),
@@ -8764,10 +8765,10 @@ func TestPeerGovernor_CorroborationFallbackExcludesUntrustedSources(
 	connFor := func(remote string) ouroboros.ConnectionId {
 		localAddr, _ := net.ResolveTCPAddr("tcp", "127.0.0.1:6000")
 		remoteAddr, _ := net.ResolveTCPAddr("tcp", remote)
-		return ouroboros.ConnectionId{
-			LocalAddr:  localAddr,
-			RemoteAddr: remoteAddr,
-		}
+		return connection.NewConnectionId(
+			localAddr,
+			remoteAddr,
+		)
 	}
 	sources := map[string]PeerSource{
 		"44.0.0.1:3001": PeerSourceTopologyBootstrapPeer,

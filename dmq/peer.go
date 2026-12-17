@@ -389,10 +389,10 @@ func (p *PeerConn) spawn(fn func()) {
 }
 
 func (p *PeerConn) connect(ctx context.Context) error {
-	connID := connection.ConnectionId{
-		LocalAddr:  p.conn.LocalAddr(),
-		RemoteAddr: p.conn.RemoteAddr(),
-	}
+	connID := connection.NewConnectionId(
+		p.conn.LocalAddr(),
+		p.conn.RemoteAddr(),
+	)
 	role := protocol.ProtocolRoleServer
 	if p.dialed {
 		role = protocol.ProtocolRoleClient

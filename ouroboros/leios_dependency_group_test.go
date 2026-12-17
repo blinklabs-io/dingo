@@ -27,8 +27,8 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
-	gouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/cbor"
+	"github.com/blinklabs-io/gouroboros/connection"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/protocol"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -322,10 +322,10 @@ func TestLeiosDependencySlowLookupCannotSendAfterOwnerReplacement(
 	second := oleiosnotify.NewServer(protocol.ProtocolOptions{}, nil)
 	t.Cleanup(func() { _ = first.Stop(context.Background()) })
 	t.Cleanup(func() { _ = second.Stop(context.Background()) })
-	conn := gouroboros.ConnectionId{
-		LocalAddr:  &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
-		RemoteAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3002},
-	}
+	conn := connection.NewConnectionId(
+		&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
+		&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3002},
+	)
 	key := leiosConnectionIdString(conn)
 	done := make(chan any)
 	point := ocommon.NewPoint(42, bytes.Repeat([]byte{1}, 32))

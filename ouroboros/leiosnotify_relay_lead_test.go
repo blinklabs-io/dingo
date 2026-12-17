@@ -22,7 +22,7 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
-	gouroboros "github.com/blinklabs-io/gouroboros"
+	"github.com/blinklabs-io/gouroboros/connection"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/protocol"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -53,10 +53,10 @@ func newRelayLeadFixture(
 	t.Cleanup(func() { close(done) })
 	ctx := leiosnotify.CallbackContext{
 		Server: server,
-		ConnectionId: gouroboros.ConnectionId{
-			LocalAddr:  &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
-			RemoteAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3002},
-		},
+		ConnectionId: connection.NewConnectionId(
+			&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
+			&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3002},
+		),
 		ConnectionDoneChan: done,
 	}
 	o.leiosEBLog.registerConn(

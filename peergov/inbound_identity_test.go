@@ -27,6 +27,7 @@ import (
 	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/event"
 	ouroboros "github.com/blinklabs-io/gouroboros"
+	"github.com/blinklabs-io/gouroboros/connection"
 	"github.com/prometheus/client_golang/prometheus"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
@@ -54,10 +55,10 @@ func inboundArrival(t *testing.T, remote string) event.Event {
 	return event.Event{
 		Type: connmanager.InboundConnectionEventType,
 		Data: connmanager.InboundConnectionEvent{
-			ConnectionId: ouroboros.ConnectionId{
-				LocalAddr:  localAddr,
-				RemoteAddr: remoteAddr,
-			},
+			ConnectionId: connection.NewConnectionId(
+				localAddr,
+				remoteAddr,
+			),
 			LocalAddr:  localAddr,
 			RemoteAddr: remoteAddr,
 			NormalizedRemoteAddr: connmanager.NormalizePeerAddr(
@@ -104,10 +105,10 @@ func TestInboundHostDenialDoesNotRefuseArrival(t *testing.T) {
 		pg, "44.0.0.1:3001", "44.0.0.1:3001",
 		"local-root-0", PeerSourceTopologyLocalRoot,
 	)
-	connId := ouroboros.ConnectionId{
-		LocalAddr:  &net.TCPAddr{IP: net.IPv4(44, 0, 0, 9), Port: 3001},
-		RemoteAddr: &net.TCPAddr{IP: net.IPv4(44, 0, 0, 1), Port: 3001},
-	}
+	connId := connection.NewConnectionId(
+		&net.TCPAddr{IP: net.IPv4(44, 0, 0, 9), Port: 3001},
+		&net.TCPAddr{IP: net.IPv4(44, 0, 0, 1), Port: 3001},
+	)
 	pg.mu.Lock()
 	pg.peers[0].Connection = &PeerConnection{Id: connId, IsClient: true}
 	pg.mu.Unlock()

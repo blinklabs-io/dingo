@@ -40,6 +40,7 @@ import (
 	sdkcardano "github.com/blinklabs-io/dingo/sdk/cardano"
 	"github.com/blinklabs-io/dingo/utxoref"
 	ouroboros "github.com/blinklabs-io/gouroboros"
+	"github.com/blinklabs-io/gouroboros/connection"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/protocol/txsubmission"
@@ -933,10 +934,10 @@ func txsubmissionTestConnId(t *testing.T) ouroboros.ConnectionId {
 	require.NoError(t, err)
 	remoteAddr, err := net.ResolveTCPAddr("tcp", "127.0.0.1:3002")
 	require.NoError(t, err)
-	return ouroboros.ConnectionId{
-		LocalAddr:  localAddr,
-		RemoteAddr: remoteAddr,
-	}
+	return connection.NewConnectionId(
+		localAddr,
+		remoteAddr,
+	)
 }
 
 func txsubmissionTestHash(idx int) string {

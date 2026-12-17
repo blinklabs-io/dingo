@@ -54,10 +54,10 @@ func TestLocalTxSubmissionServerSubmitTx_NonByteContentReturnsError(
 		},
 	}
 	ctx := olocaltxsubmission.CallbackContext{
-		ConnectionId: connection.ConnectionId{
-			LocalAddr:  &net.TCPAddr{},
-			RemoteAddr: &net.TCPAddr{},
-		},
+		ConnectionId: connection.NewConnectionId(
+			&net.TCPAddr{},
+			&net.TCPAddr{},
+		),
 	}
 	tx := olocaltxsubmission.MsgSubmitTxTransaction{
 		EraId: uint16(gledger.EraIdConway),
@@ -811,10 +811,10 @@ func TestLocalTxSubmissionServerSubmitTx_RejectsUnrepresentableEra(
 
 func localTxSubmissionTestCtx() olocaltxsubmission.CallbackContext {
 	return olocaltxsubmission.CallbackContext{
-		ConnectionId: connection.ConnectionId{
-			LocalAddr:  &net.TCPAddr{},
-			RemoteAddr: &net.TCPAddr{},
-		},
+		ConnectionId: connection.NewConnectionId(
+			&net.TCPAddr{},
+			&net.TCPAddr{},
+		),
 	}
 }
 
@@ -965,10 +965,11 @@ func (m *blockingLocalTxMempool) AddTransaction(
 }
 
 func localTxSubmissionTestConnId(port int) connection.ConnectionId {
-	return connection.ConnectionId{
-		LocalAddr:  &net.TCPAddr{},
-		RemoteAddr: &net.TCPAddr{Port: port},
-	}
+	id := connection.NewConnectionId(
+		&net.TCPAddr{},
+		&net.TCPAddr{Port: port},
+	)
+	return connection.NewConnectionId(id.LocalAddr, id.RemoteAddr)
 }
 
 // The validation context must end when the connection is torn down.

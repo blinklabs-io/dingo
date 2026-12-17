@@ -27,6 +27,7 @@ import (
 	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	ouroboros "github.com/blinklabs-io/gouroboros"
+	"github.com/blinklabs-io/gouroboros/connection"
 	"github.com/blinklabs-io/gouroboros/protocol"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/blinklabs-io/gouroboros/protocol/leiosfetch"
@@ -43,10 +44,10 @@ func (a fakeConnAddr) Network() string { return "test" }
 func (a fakeConnAddr) String() string  { return string(a) }
 
 func namedConnId(name string) ouroboros.ConnectionId {
-	return ouroboros.ConnectionId{
-		LocalAddr:  fakeConnAddr("local"),
-		RemoteAddr: fakeConnAddr(name),
-	}
+	return connection.NewConnectionId(
+		fakeConnAddr("local"),
+		fakeConnAddr(name),
+	)
 }
 
 func TestPreferLeiosBackfillOfferSource(t *testing.T) {

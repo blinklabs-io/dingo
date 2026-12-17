@@ -28,6 +28,7 @@ import (
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	ouroboros "github.com/blinklabs-io/gouroboros"
+	"github.com/blinklabs-io/gouroboros/connection"
 	ouroboros_mock "github.com/blinklabs-io/ouroboros-mock"
 	"github.com/stretchr/testify/require"
 )
@@ -56,7 +57,7 @@ func newAddrConn() *addrConn {
 }
 
 func (c *addrConn) id() ouroboros.ConnectionId {
-	return ouroboros.ConnectionId{LocalAddr: c.local, RemoteAddr: c.remote}
+	return connection.NewConnectionId(c.local, c.remote)
 }
 
 func newAttachTestConnManager(
