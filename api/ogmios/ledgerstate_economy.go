@@ -20,7 +20,6 @@ import (
 	"encoding/json"
 	"errors"
 	"math/big"
-	"slices"
 	"strings"
 
 	"github.com/btcsuite/btcd/btcutil/bech32"
@@ -395,7 +394,7 @@ func decodeCredentialLists(
 		// Ogmios reads each list into a set of JSON values before decoding
 		// its members, so the first member it rejects is the first in
 		// Aeson's Value order.
-		slices.SortStableFunc(items, compareJSON)
+		sortJSONSet(items)
 		for _, item := range items {
 			var text string
 			if jsonKind(item) != "String" || json.Unmarshal(item, &text) != nil {

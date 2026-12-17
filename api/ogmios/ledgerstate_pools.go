@@ -172,7 +172,7 @@ func decodeStakePoolsParams(
 	// without descending into it: a failure names $.params rather than a
 	// place in the list, and of several bad entries the first in Aeson's
 	// Value order is the one reported.
-	slices.SortStableFunc(items, compareJSON)
+	sortJSONSet(items)
 	for _, item := range items {
 		var object map[string]json.RawMessage
 		if json.Unmarshal(item, &object) != nil || object == nil {
@@ -207,12 +207,26 @@ func decodeStakePoolsParams(
 	return request, nil
 }
 
-// compareJSON orders JSON values as Aeson's derived Ord on Value does:
-// objects, arrays, strings, numbers, booleans and null, in that order; objects
-// by their ascending key-value pairs, arrays element by element, strings by
-// code point and numbers by value.
-func compareJSON(a, b json.RawMessage) int {
-	return compareJSONValue(decodeJSONValue(a), decodeJSONValue(b))
+// sortJSONSet orders a list as Ogmios reads it into a set of JSON values:
+// by Aeson's derived Ord on Value, which puts objects, arrays, strings,
+// numbers, booleans and null in that order; objects by their ascending
+// key-value pairs, arrays element by element, strings by code point and
+// numbers by value. Each member is decoded once, not on every comparison.
+func sortJSONSet(items []json.RawMessage) {
+	type member struct {
+		raw   json.RawMessage
+		value any
+	}
+	members := make([]member, len(items))
+	for i, item := range items {
+		members[i] = member{raw: item, value: decodeJSONValue(item)}
+	}
+	slices.SortStableFunc(members, func(a, b member) int {
+		return compareJSONValue(a.value, b.value)
+	})
+	for i, m := range members {
+		items[i] = m.raw
+	}
 }
 
 func decodeJSONValue(raw json.RawMessage) any {

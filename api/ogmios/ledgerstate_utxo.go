@@ -139,12 +139,14 @@ func decodeOutputReferences(raw json.RawMessage) ([]OutputReference, bool) {
 		return nil, false
 	}
 	refs := make([]OutputReference, 0, len(items))
+	seen := make(map[OutputReference]bool, len(items))
 	for _, item := range items {
 		ref, ok := decodeOutputReference(item)
 		if !ok {
 			return nil, false
 		}
-		if !slices.Contains(refs, ref) {
+		if !seen[ref] {
+			seen[ref] = true
 			refs = append(refs, ref)
 		}
 	}
