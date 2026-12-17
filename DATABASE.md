@@ -11135,7 +11135,11 @@ eagerly, so the shared `Txn` fixes a single snapshot at that point). Two
 separate implicit transactions would each see whatever was most recently
 committed independently, so a write landing between them (a live node
 adding or spending a UTxO for the same address mid-request) could make the
-reported total and the returned page describe different UTxO sets.
+reported total and the returned page describe different UTxO sets. The
+block-hash lookup for the page's producing transactions
+(`GetTransactionBlockHashes`) runs in the same `Txn`, so a rollback cannot
+leave a returned UTxO without its block hash; the `Txn` is released before
+the output CBOR is resolved, since those reads take connections of their own.
 
 ### `GetTransactionsByMetadataLabel`
 
