@@ -18,8 +18,10 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
+	"strings"
 
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/btcsuite/btcd/btcutil/bech32"
@@ -133,15 +135,18 @@ func decodeStakePoolsParams(
 	if len(raw) == 0 || string(raw) == "null" {
 		return request, nil
 	}
-	params, fault := paramsObject(raw)
-	if fault != nil {
-		return request, fault
+	var params map[string]json.RawMessage
+	if json.Unmarshal(raw, &params) != nil || params == nil {
+		return request, paramsRejected(
+			"Error in $.params: parsing SomeQuery failed, expected Object, " +
+				"but encountered " + jsonKind(raw),
+		)
 	}
 	if value, ok := params["includeStake"]; ok && string(value) != "null" {
 		if json.Unmarshal(value, &request.IncludeStake) != nil {
 			return request, paramsRejected(
-				"Error in $.params.includeStake: parsing Bool failed, " +
-					"expected Boolean, but encountered " + jsonKind(value),
+				"Error in $.params.includeStake: expected Bool, but " +
+					"encountered " + jsonKind(value),
 			)
 		}
 	}
@@ -158,26 +163,32 @@ func decodeStakePoolsParams(
 	}
 	request.Filter = true
 	request.IDs = make([]lcommon.Blake2b224, 0, len(items))
+	// Ogmios decodes the list without descending into it, so a failure
+	// inside an entry names $.params rather than its place in the list.
 	for _, item := range items {
 		var object map[string]json.RawMessage
 		if json.Unmarshal(item, &object) != nil || object == nil {
 			return request, paramsRejected(
-				"Error in $.params.stakePools: parsing StakePoolId failed, " +
-					"expected Object, but encountered " + jsonKind(item),
+				"Error in $.params: parsing StakePoolId failed, expected " +
+					"Object, but encountered " + jsonKind(item),
+			)
+		}
+		field, ok := object["id"]
+		if !ok {
+			return request, paramsRejected(
+				`Error in $.params: key "id" not found`,
 			)
 		}
 		var text string
-		if json.Unmarshal(object["id"], &text) != nil {
+		if jsonKind(field) != "String" || json.Unmarshal(field, &text) != nil {
 			return request, paramsRejected(
-				"Error in $.params.stakePools: key \"id\" not found",
+				"Error in $.params.id: parsing Text failed, expected " +
+					"String, but encountered " + jsonKind(field),
 			)
 		}
-		id, ok := decodePoolID(text)
-		if !ok {
-			return request, paramsRejected(
-				"Error in $.params.stakePools: couldn't decode stake pool " +
-					"id in neither bech32 nor base16",
-			)
+		id, failure := decodePoolID(text)
+		if failure != "" {
+			return request, paramsRejected("Error in $.params: " + failure)
 		}
 		request.IDs = append(request.IDs, id)
 	}
@@ -185,22 +196,34 @@ func decodeStakePoolsParams(
 }
 
 // decodePoolID reads a pool id as Ogmios does: bech32 under any prefix, then
-// base16, holding a 28-byte hash either way.
-func decodePoolID(text string) (lcommon.Blake2b224, bool) {
+// base16, holding a 28-byte hash either way. When neither reads, Ogmios
+// reports the base16 attempt, so the failure is the base16 decoder's: the
+// length is checked before the characters.
+func decodePoolID(text string) (lcommon.Blake2b224, string) {
 	var id lcommon.Blake2b224
 	if _, data, err := bech32.DecodeNoLimit(text); err == nil {
 		payload, err := bech32.ConvertBits(data, 5, 8, false)
 		if err == nil && len(payload) == len(id) {
 			copy(id[:], payload)
-			return id, true
+			return id, ""
 		}
 	}
+	if len(text)%2 != 0 {
+		return id, "invalid bytestring size"
+	}
 	payload, err := hex.DecodeString(text)
+	var invalid hex.InvalidByteError
+	if errors.As(err, &invalid) {
+		return id, fmt.Sprintf(
+			"invalid character at offset: %d",
+			strings.IndexByte(text, byte(invalid)),
+		)
+	}
 	if err != nil || len(payload) != len(id) {
-		return id, false
+		return id, "couldn't decode stake pool id in neither bech32 nor base16"
 	}
 	copy(id[:], payload)
-	return id, true
+	return id, ""
 }
 
 func encodeStakePoolParameters(

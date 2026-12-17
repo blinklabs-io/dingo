@@ -66,19 +66,39 @@ func TestStakePoolsRejectsWhatItCannotRead(t *testing.T) {
 	s := newLedgerSession(t, source)
 	require.NoError(t, s.acquire(t))
 	short := strings.Repeat("ab", 27)
-	for name, params := range map[string]string{
-		"not an object":       `[]`,
-		"stake flag not bool": `{"includeStake":"yes"}`,
-		"pools not an array":  `{"stakePools":{"id":"x"}}`,
-		"pool not an object":  `{"stakePools":["` + poolID(poolHash(1)) + `"]}`,
-		"pool without id":     `{"stakePools":[{}]}`,
-		"short hex id":        `{"stakePools":[{"id":"` + short + `"}]}`,
-		"short bech32 id": `{"stakePools":[{"id":"` +
-			bech32Of(t, "pool", make([]byte, 27)) + `"}]}`,
-		"not an id": `{"stakePools":[{"id":"nonsense"}]}`,
+	// Each message is what Ogmios v7.0.0 answered for the same params. An id
+	// that is not bech32 reports why it is not base16 either.
+	for params, message := range map[string]string{
+		`[]`: "Error in $.params: parsing SomeQuery failed, expected " +
+			"Object, but encountered Array",
+		`{"includeStake":"yes"}`: "Error in $.params.includeStake: " +
+			"expected Bool, but encountered String",
+		`{"stakePools":{"id":"x"}}`: "Error in $.params.stakePools: " +
+			"parsing [] failed, expected Array, but encountered Object",
+		`{"stakePools":["` + poolID(poolHash(1)) + `"]}`: "Error in " +
+			"$.params: parsing StakePoolId failed, expected Object, but " +
+			"encountered String",
+		`{"stakePools":[{}]}`: `Error in $.params: key \"id\" not found`,
+		`{"stakePools":[{"id":5}]}`: "Error in $.params.id: parsing Text " +
+			"failed, expected String, but encountered Number",
+		`{"stakePools":[{"id":null}]}`: "Error in $.params.id: parsing " +
+			"Text failed, expected String, but encountered Null",
+		`{"stakePools":[{"id":"` + short + `"}]}`: "Error in $.params: " +
+			"couldn't decode stake pool id in neither bech32 nor base16",
+		`{"stakePools":[{"id":"` + bech32Of(t, "pool", make([]byte, 29)) +
+			`"}]}`: "Error in $.params: invalid character at offset: 0",
+		`{"stakePools":[{"id":"abc"}]}`: "Error in $.params: invalid " +
+			"bytestring size",
+		`{"stakePools":[{"id":"abaz"}]}`: "Error in $.params: invalid " +
+			"character at offset: 3",
+		`{"includeStake":"x","stakePools":[{}]}`: "Error in " +
+			"$.params.includeStake: expected Bool, but encountered String",
 	} {
 		reply := s.call("queryLedgerState/stakePools", params)
-		require.Contains(t, reply, `"code":-32600`, name)
+		require.Contains(t, reply, `"code":-32600`, params)
+		require.Contains(
+			t, reply, `"message":"Invalid request: `+message+`."`, params,
+		)
 	}
 	require.Empty(t, source.state(0).poolRequests, "nothing reached the ledger")
 }
