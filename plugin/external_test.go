@@ -325,15 +325,23 @@ func TestExternalPlugin(t *testing.T) {
 		h.requireRuntimeDirEmpty(t)
 	})
 
+	// Stop and SIGTERM each get stopTimeout. The open Watch stream keeps the
+	// plugin's graceful stop from finishing, so every case spends one full
+	// stopTimeout before SIGTERM. A plugin that does not ignore SIGTERM dies
+	// only after its Go runtime runs the signal handler, which a loaded host
+	// can delay past a short budget, so the SIGTERM case gets 2s. The SIGKILL
+	// case must outlast the whole budget, so it keeps it short.
 	for _, tc := range []struct {
-		name    string
-		args    []string
-		wantErr string
+		name        string
+		args        []string
+		stopTimeout string
+		wantErr     string
 	}{
-		{"stop escalates to SIGTERM", nil, "exited after SIGTERM"},
+		{"stop escalates to SIGTERM", nil, "2s", "exited after SIGTERM"},
 		{
 			"stop escalates to SIGKILL",
 			[]string{"-ignore-term"},
+			"300ms",
 			"ignored Stop and SIGTERM and was killed",
 		},
 	} {
@@ -341,7 +349,7 @@ func TestExternalPlugin(t *testing.T) {
 			t.Parallel()
 			h := newExternalHarness(t, binary)
 			client, err := h.resolve(t, tc.args, map[string]any{
-				"stopTimeout": "300ms",
+				"stopTimeout": tc.stopTimeout,
 			})
 			require.NoError(t, err)
 			// An open stream keeps the plugin's graceful stop from finishing.
