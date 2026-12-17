@@ -2844,6 +2844,14 @@ their transaction, or in a blob transaction of its own when the transaction
 carries none, since replay stores blocks only above it; a cursor already at or below the point
 is left alone, so a routine rollback does not restart the scan at slot 0. An
 expiry failure ends the current round before any later block is processed.
+A round expires at most 64 blocks, counting held blocks it expires, and saves
+the cursor where it stopped. While more blocks are due the next round starts
+10 seconds later, or after `historyExpiry.frequency` when that is shorter,
+instead of at the next frequency tick; a round that an error ends waits for
+the tick. Each expiry takes the expiry guard
+exclusively and a storage feature pass takes it shared for each block it
+scans, so the pause is what lets a pass that a rollback moved back by the
+security parameter rescan at full speed while a backlog drains.
 A block a payload in use still names (`BlockHoldsActivePayloads`) is not
 expired, and the cursor moves past it: the pruner records it in the
 `history_expiry_held` chain state (`Database.HistoryExpiryHeld`, slot and hash
@@ -4847,6 +4855,26 @@ give that). A set with a failure mark is not checkpointed. The copy is
 otherwise concurrent with commits; a commit that lands after the transaction
 is opened is not in it.
 
+`ledgerUtxoBlockCacheSize` and `ledgerUtxoMemTableSize` (bytes; default 0,
+Badger's 256 MiB block cache and 64 MiB memtable) size the set's Badger store
+wherever it is opened: by the node, `dingo load`, a Mithril sync, a v0.94.2
+migration, a database truncate, snapshot, SCLS export or restore, a Bark
+snapshot verification, and the scratch stores of a checkpoint restore check
+and a re-import.
+Badger holds up to five memtables in memory. A non-zero memtable below 6990507
+bytes is refused, because Badger caps a transaction at 15% of the memtable and the
+store's value threshold is 1 MiB; a negative size is refused. Badger replays a
+memtable write-ahead file into an arena sized from the setting and ends the
+process when the replayed entries do not fit; an entry takes more arena than
+its record takes file. A clean shutdown flushes the memtable and leaves no
+file. After an unclean shutdown with a non-zero setting, when the largest file
+holds more than half the setting in data, the store first opens with the
+memtable at twice that data, replaying and flushing the files, and then opens
+at the configured size. That start takes longer by the replay, and while it
+runs each replayed file and the new memtable allocate an arena of about 2.6
+times the largest file's data. Dingo sets no Go memory limit; `GOMEMLIMIT`
+sets a soft limit on the Go runtime's memory.
+
 Disk: each checkpoint is about the size of the set's Badger data, so
 `ledgerUtxoCheckpointKeep` checkpoints plus the set itself need that many
 times the set's size, and a write needs the free space of one more while it is
@@ -5676,7 +5704,16 @@ The Blockfrost network and network eras routes read the IndexerDB and are gated
 as current state. Transaction submit and evaluation, the mempool and health
 routes are served from the ledger and are never gated. Mesh reports the
 IndexerDB tip, hides blocks above it, and gates its account, block and network
-status routes the same way. The UTxO RPC query service reads UTxOs, datums and transactions from the
+status routes the same way. Mesh resolves the block that `/block` and
+historical `/account/balance` requests report, and reads the rows it pairs with
+it, in one IndexerDB read snapshot; a current-tip balance is scanned from its
+own snapshot and reports that snapshot's tip. The block index is written by the ledger's commits, which that snapshot does not hold
+off, so while a ledger rollback has removed the IndexerDB tip block from the
+block index, Mesh refuses block lookups with a retriable unavailable error,
+checking the index again after every block read because a GCS or S3 block store
+does not pin a read version, rather than pair a block of the new chain with rows of the old one. A
+Blockfrost route that needs the IndexerDB or ledger tip block answers 503 with
+`Retry-After` while the block store no longer holds it. The UTxO RPC query service reads UTxOs, datums and transactions from the
 IndexerDB and answers `Unavailable` while it is not ready; sync, watch, submit
 and evaluation read the ledger.
 
@@ -6580,18 +6617,26 @@ carries a `block_hash`: the `Find*From` methods page by
 replaced at the same height would skip the replacement's earlier events. The
 handler reads the IndexerDB tip (`indexer_tip` sync state, written in the
 same transaction as the rows it covers) in the read transaction that serves the
-four reads, then releases the transaction and resolves, after the reads, both
-that tip and the cursor's hash. It fails the request with `FailedPrecondition`
-when the cursor hash is not found or resolves to a different block number, or
-when the snapshot's tip is no longer canonical: every row the snapshot holds is
-an ancestor of that tip, so a tip still canonical means the rows are on the
-current chain, while a same-height A to B to A reorg leaves the cursor block
-canonical again but the tip (and the rows) on the replaced chain. The same tip
-check covers `end_block_hash`. Resolving after the reads means a rollback that
-lands during the request cannot be missed, since the IndexerDB applies a
-rollback only after the chain has. The resolver reads the IndexerDB tip
-through the same connection pool, so the handler releases its read transaction
-before calling it.
+four reads, then releases the transaction and resolves, after the reads, the
+`end_block_hash`, then the cursor's hash, then that tip, and resolves the
+`end_block_hash` and the cursor's hash a second time. An unknown
+`end_block_hash` is `NotFound` and wins over an invalid cursor. It fails the
+request with `FailedPrecondition` when the cursor hash is not found or
+resolves to a different block number, when the snapshot's tip is no longer
+canonical, or when the second resolution of either hash differs from the
+first: every row the snapshot holds is an ancestor of that tip, so a tip
+still canonical means the rows are on the current chain, while a same-height
+A to B to A reorg leaves the cursor block canonical again but the tip (and
+the rows) on the replaced chain. The tip check alone leaves a hash that
+resolved on the replacement chain before the tip check, and an end hash
+resolved after it on a chain that replaced the tip's; resolving each hash on
+both sides of the tip check means a response requires every hash canonical
+before and after a moment at which the tip was canonical. A hash that flaps
+off the chain exactly across that moment and back is the remaining window.
+Resolving after the reads means a rollback that lands during the request
+cannot be missed, since the IndexerDB applies a rollback only after the chain
+has. The resolver reads the IndexerDB tip through the same connection
+pool, so the handler releases its read transaction before calling it.
 Without a configured resolver, a request that sets `end_block_hash` or a
 `start_position` `block_hash` fails with `FailedPrecondition` instead of
 trusting an unchecked hash. Both `utxo_capacity` and `tx_capacity` default to
@@ -7071,7 +7116,9 @@ credits (`AddAccountRewardByCredential`) retain that full-scan path
 (`refreshRewardLiveStakeAggregateNetOfPending`).
 
 A batch of up to 200 credits writes its account balances with one `UPDATE`,
-reads the stored rows with one `SELECT` per credential tag, and upserts the
+reads the stored rows with one `SELECT` per credential tag (none for the rows a
+claim directly before it read, once each: a credential that a later batch of
+the call repeats is read again), and upserts the
 rows of credentials that have a total as multi-row inserts, so its statement
 count does not grow with its accounts (`applyRewardCreditUpdates`). The flush then adds the delta once, and the
 result equals the per-transaction path for any order of stake changes and
@@ -7166,7 +7213,7 @@ its own transaction:
 | `SetPendingRewardCreditRounds` | Recomputes every `pending_reward`: it replaces the whole credited set. No production path calls it. |
 | `DeleteRewardStateAfterSlot` | Recomputes every `pending_reward` when the rollback drops a credited round or an output of one; the check probes `reward_credit_round.boundary_slot` and `idx_reward_account_output_captured_slot`, so a rollback that changes no pending credit visits only the rows it deletes. |
 | `SaveRewardAccountOutputs`, `DeleteRewardOutputsForEpoch` | Recompute every `pending_reward` when the outputs belong to a credited round; outputs saved before their round is credited change nothing. |
-| `FoldRewardAccountOutputs`, `FoldPendingRewardAccountOutputs`, `ClaimPendingRewardCreditsForCredential`, `ClaimUnfoldedRewardCredits` | Subtract the credits they fold from the pool each credential's row delegates to. On PostgreSQL and MySQL each reads the pending outputs it folds with `FOR UPDATE` before marking them, so a concurrent fold or claim of the same outputs waits, re-reads them as folded and subtracts nothing. |
+| `FoldRewardAccountOutputs`, `FoldPendingRewardAccountOutputs`, `ClaimPendingRewardCreditsForCredential`, `ClaimUnfoldedRewardCredits` | Subtract the credits they fold from the pool each credential's row delegates to. On PostgreSQL and MySQL each reads the pending outputs it folds with `FOR UPDATE` before marking them, so a concurrent fold or claim of the same outputs waits, re-reads them as folded and subtracts nothing. `ClaimPendingRewardCreditsForCredential` and `ClaimUnfoldedRewardCredits` read the claimed credentials' `account` and `reward_live_stake` rows once, for the pool lookup and the DRep keys, and keep them on the transaction for `AddAccountRewardsByCredential` when that is the next store call on it; it then reads the credentials the claim did not, and a credential again when a later credit batch repeats it. On PostgreSQL and MySQL those reads take `FOR UPDATE`, so no other transaction changes the rows between the claim and the credit that writes balances computed from them; SQLite's single write connection excludes other writers for the whole transaction. Any other store call, savepoint statement or batch accumulator binding in between discards them. |
 
 `funded` counts the pool's delegators whose `utxo_stake` plus `reward_stake` is
 positive; the epoch-boundary capture reads it, with the other columns, for the
@@ -10036,7 +10083,14 @@ credential's `reward_live_stake` row is refreshed. Credits run in batches of
 multi-row journal insert, then one account update, one read of the stored
 live-stake rows per credential tag and one multi-row upsert of the refreshed
 rows, with the `pool_live_stake` and `drep_voting_power` differences of all
-the batches written once per call. A missing or inactive account fails the batch with
+the batches written once per call. When the call is the next store call on its
+transaction after `ClaimUnfoldedRewardCredits` or
+`ClaimPendingRewardCreditsForCredential`, the account and live-stake rows the
+claim read, which PostgreSQL and MySQL hold locked until the transaction ends,
+are used instead of read again, so the lookups cover the credentials the claim
+did not read. A batch consumes the rows it uses: a credential that a later
+batch of the call repeats is read again, and a credential the claim found no
+live-stake row for takes the per-credential refresh, which reads its row. A missing or inactive account fails the batch with
 `models.ErrAccountNotFound` before anything is written. The epoch-boundary
 reward round credits through it when it writes account rows, and a withdrawal
 folds a credited round's credits through it.
@@ -10475,18 +10529,19 @@ coordinated `Database.UtxosByAddress` builds one exact-address pattern per input
 address and applies the same exact-address CBOR filtering as the single-address
 case. Mesh reads current coins with `MeshDatabase.ScanUtxosByAddress`. The
 scan takes the outputs and block identifier from one IndexerDB snapshot and
-visits the outputs in pages. A current Mesh balance instead calls
-`Database.UtxoBalanceByExactAddress`, which reads the stored tip and then
-`GetUtxoBalanceByExactAddress` in one read transaction. That store method
-joins `utxo_address` on the rendered address to `utxo` and `asset_holding`,
-tests liveness on `utxo_address.utxo_id`, and sums lovelace and per-asset
-quantities from the amount columns, so no output is materialized and no output
-CBOR is resolved or decoded; outputs at other addresses that share the
-account's credentials are excluded. It applies no row bound. Outside API mode,
-or before the `utxo_address` backfill has finished, the method returns
-`models.ErrExactAddressIndexIncomplete` and Mesh sums the balance from the
-paged scan instead, which still matches exact addresses against output CBOR.
-No schema change.
+visits the outputs in pages. A balance pinned to an earlier block reads that
+block and its balance through one `MeshSnapshot`. A current Mesh balance
+instead calls `Database.UtxoBalanceByExactAddress`, which reads the stored tip
+and then `GetUtxoBalanceByExactAddress` in one read transaction. That store
+method joins `utxo_address` on the rendered address to `utxo` and
+`asset_holding`, tests liveness on `utxo_address.utxo_id`, and sums lovelace
+and per-asset quantities from the amount columns, so no output is materialized
+and no output CBOR is resolved or decoded; outputs at other addresses that
+share the account's credentials are excluded. It applies no row bound. Outside
+API mode, or before the `utxo_address` backfill has finished, the method
+returns `models.ErrExactAddressIndexIncomplete` and Mesh sums the balance from
+the paged scan instead, which still matches exact addresses against output
+CBOR. No schema change.
 
 `GetUtxosByAddress` (and `Database.UtxosByAddress`) take an optional
 `maxResults` bound for a caller that cannot afford an unbounded result: a
@@ -11422,6 +11477,13 @@ stake from the leader-election Mark snapshot, reward basis, and SPO governance
 vote power. The snapshot manager supplies the snapshot slot, epoch, and period;
 the historical `Calculator.CalculateStakeDistributionInTxn` path leaves the
 gate off.
+
+The SQL boundary pool-key enumeration reads distinct non-NULL keys from the
+historical active-credential relation before joining output stake. A credential
+without UTxOs still contributes its pool key; pointer stake adds only rows for
+credentials already in that relation. Registration history and pool reaps use
+the same temporal rules as the stake query, while expiry and inactivity remain
+the later stake fetch's responsibility.
 
 These historical, per-credential reads serve a stake distribution at an
 arbitrary slot, and the boundary falls back to them when it has no live

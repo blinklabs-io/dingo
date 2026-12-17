@@ -5,7 +5,7 @@
   "ByronGenesisHash": "10d7ef74da351f6cd10fe0ecc9ba1f47bcc8090546554dc0c6f8b0f21c53dd4a",
   "ConsensusMode": "PraosMode",
   "ConwayGenesisFile": "conway-genesis.json",
-  "ConwayGenesisHash": "a636e2bfbc7ef17139bfccb0cc2ea2030589af28b2fa2922f59802ef34f99332",
+  "ConwayGenesisHash": "4eed0a59ce416b2312635588806088fe088d79046b24da37b3e8bd6d9e63c1f1",
   "DijkstraGenesisFile": "dijkstra-genesis.json",
   "DijkstraGenesisHash": "62db904f6b629c4958faf8b322e25a273b2da0a176f351924437af7e9f141f23",
   "EgressBudgetMbps": 250,
@@ -93,20 +93,29 @@
     "ChainSync.Client": {
       "severity": "Warning"
     },
-    "Consensus.LeiosKernel": {
-      "severity": "Debug"
-    },
-    "Consensus.LeiosPeer": {
-      "severity": "Debug"
-    },
     "Forge.Loop": {
       "severity": "Info"
     },
     "Forge.StateInfo": {
       "severity": "Info"
     },
+    "Leios": {
+      "severity": "Info"
+    },
+    "Leios.VoteState.VoteAdded": {
+      "severity": "Debug"
+    },
+    "LeiosDB": {
+      "severity": "Debug"
+    },
+    "LeiosFetch.Client": {
+      "severity": "Debug"
+    },
     "LeiosFetch.Remote": {
       "severity": "Notice"
+    },
+    "LeiosFetch.Server": {
+      "severity": "Debug"
     },
     "LeiosNotify.Remote": {
       "severity": "Notice"

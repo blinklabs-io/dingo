@@ -60,6 +60,9 @@ func (b *Blockfrost) writeAssetQueryError(
 	if b.writeAssetLookupLimitError(w, err) {
 		return
 	}
+	if b.writeTipUnavailable(w, err) {
+		return
+	}
 	if errors.Is(err, ErrAssetNotFound) {
 		writeError(
 			w,

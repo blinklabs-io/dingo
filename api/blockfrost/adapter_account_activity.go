@@ -437,7 +437,7 @@ func (a *NodeAdapter) resolveBlockRangeBound(ctx context.Context,
 	if len(tip.Point.Hash) == 0 {
 		return nil, false, nil
 	}
-	tipID, err := database.BlockIDByPointMetadataTxn(txn, tip.Point)
+	tipID, err := tipBlockID(txn, tip.Point)
 	if err != nil {
 		return nil, false, fmt.Errorf("resolve block range tip: %w", err)
 	}

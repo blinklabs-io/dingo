@@ -1028,3 +1028,9 @@ func (s *Store) DropLateMarksAfterForTest(tag byte, between func()) error {
 	between()
 	return s.dropLateMarks(marks)
 }
+
+// BadgerOptionsForTest returns the options the store's Badger database
+// opened with.
+func (s *Store) BadgerOptionsForTest() badger.Options {
+	return s.db.Opts()
+}

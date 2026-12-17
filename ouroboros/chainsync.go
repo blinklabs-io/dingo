@@ -1510,7 +1510,15 @@ func (o *Ouroboros) chainsyncServerAppliedTipRolledBack(
 func (o *Ouroboros) chainsyncServerRequestNextPeer(
 	ctx ochainsync.CallbackContext,
 ) error {
-	return o.chainsyncServerRequestNext(ctx, true, false)
+	err := o.chainsyncServerRequestNext(ctx, true, false)
+	if err == nil && ctx.Server != nil {
+		o.recordChainsyncServerSession(
+			ctx.ConnectionId,
+			ctx.Server.StopChan(),
+			ctx.ConnectionDoneChan,
+		)
+	}
+	return err
 }
 
 func (o *Ouroboros) chainsyncServerRequestNextLocal(
@@ -4180,8 +4188,9 @@ func (o *Ouroboros) chainsyncCursorEpoch(
 // defaultChainsyncReintersectTimeout bounds an in-place re-intersect. A client
 // parked at the peer's tip drains only when the next block arrives, so the
 // bound must stay well below the MustReply timer the protocol enforces. On a
-// connection the peer dialed it bounds only building the intersect points;
-// see reintersectWithWatchdog.
+// connection the peer dialed, or for a recovery that keeps the connection's
+// replies, it bounds only building the intersect points; see
+// reintersectWithWatchdog.
 const defaultChainsyncReintersectTimeout = 5 * time.Second
 
 // SubscribeChainsyncResync registers an EventBus subscriber that
@@ -4633,8 +4642,9 @@ func (o *Ouroboros) takeChainsyncReintersectAgain(
 // reintersectWithWatchdog builds connId's intersect points and runs
 // Reintersect on client, returning its intersection point. Building the points
 // is bounded by chainsyncReintersectTimeout, since the ledger read behind them
-// can block. Reintersect is bounded by it too unless the peer dialed the
-// connection.
+// can block. Reintersect is bounded by it too, unless the peer dialed the
+// connection or the run still keeps the replies it drains (see
+// chainsyncReintersectPreservesReplies).
 //
 // Reintersect first drains every request already sent, and a client parked
 // at the peer's tip drains only when the peer sends its next block, which can
@@ -4643,8 +4653,14 @@ func (o *Ouroboros) takeChainsyncReintersectAgain(
 // inbound re-intersect is left to the chainsync protocol's own state timers:
 // MustReply bounds a peer that never sends the block, and the intersect
 // timeout bounds its answer to FindIntersect. Either expiring closes the
-// connection. On a watchdog expiry the abandoned call returns once the caller
-// closes the connection.
+// connection. A run that keeps its replies is a local verification-context
+// recovery, not a peer fault, and the block it waits for is validated, so an
+// outbound connection is left to the same timers rather than closed for a
+// block gap longer than the watchdog. The watchdog re-arms while the run keeps
+// its replies and waits on the peer: a resync absorbed meanwhile that drops
+// them restores the bound, and once the peer has answered FindIntersect the
+// local handoff of the new cursor gets one more period. On a watchdog expiry the abandoned call returns once the caller closes the
+// connection.
 func (o *Ouroboros) reintersectWithWatchdog(
 	ctx context.Context,
 	connId ouroboros.ConnectionId,
@@ -4675,6 +4691,9 @@ func (o *Ouroboros) reintersectWithWatchdog(
 		done <- result{point: point, err: err}
 	}()
 	watchdog := opCtx.Done()
+	// recheck re-arms the watchdog while the run keeps its replies.
+	var recheck <-chan time.Time
+	handoffArmed := false
 	for {
 		select {
 		case r := <-done:
@@ -4682,21 +4701,49 @@ func (o *Ouroboros) reintersectWithWatchdog(
 		case <-ctx.Done():
 			return ocommon.Point{}, ctx.Err()
 		case <-watchdog:
-			if ctx.Err() != nil {
-				return ocommon.Point{}, ctx.Err()
-			}
-			if !boundReintersect {
-				select {
-				case <-pointsBuilt:
-					// Only the drain or the peer's answer is pending.
-					watchdog = nil
-					continue
-				default:
-				}
-			}
-			return ocommon.Point{}, errors.New("re-intersect timed out")
+		case <-recheck:
 		}
+		if ctx.Err() != nil {
+			return ocommon.Point{}, ctx.Err()
+		}
+		select {
+		case <-pointsBuilt:
+			// Only the drain or the peer's answer is pending.
+			watchdog = nil
+			if !boundReintersect {
+				recheck = nil
+				continue
+			}
+			keeps, settled := o.chainsyncReintersectKeepsReplies(
+				connId,
+				client,
+			)
+			if keeps && (!settled || !handoffArmed) {
+				handoffArmed = settled
+				recheck = time.After(o.chainsyncReintersectTimeout)
+				continue
+			}
+		default:
+		}
+		return ocommon.Point{}, errors.New("re-intersect timed out")
 	}
+}
+
+// chainsyncReintersectKeepsReplies reports whether connId's running
+// re-intersect of client still keeps the replies it drains, and whether the
+// run has settled at the peer's intersection. A resync absorbed by the run
+// clears keeps unless its reason keeps the replies too.
+func (o *Ouroboros) chainsyncReintersectKeepsReplies(
+	connId ouroboros.ConnectionId,
+	client *ochainsync.Client,
+) (keeps, settled bool) {
+	o.chainsyncReintersectMu.Lock()
+	defer o.chainsyncReintersectMu.Unlock()
+	run := o.chainsyncReintersecting[connId]
+	if run == nil || run.client != client {
+		return false, false
+	}
+	return run.preserveReplies, run.settled
 }
 
 // chainsyncReintersectBoundsDrain reports whether the watchdog bounds connId's

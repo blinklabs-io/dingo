@@ -151,6 +151,11 @@ type Peer struct {
 	WarmValency uint
 	// GroupID identifies the topology group this peer belongs to (for valency tracking)
 	GroupID string
+	// localRootAccessPoints lists every configured local root (group, access
+	// point) pair that the last topology load merged into this peer. Access
+	// points that resolve to one endpoint share a peer, whose Address and
+	// GroupID keep only the last of them.
+	localRootAccessPoints []localRootAccessPoint
 
 	// StakeLovelace is the delegated stake, in lovelace, of the pool this
 	// peer was discovered from. StakeKnown distinguishes a known zero from
@@ -195,6 +200,13 @@ type Peer struct {
 	// when no topology match was made. Set once on arrival and not cleared
 	// on subsequent reconnects.
 	InboundTopologyMatch string
+	// lastClosedInbound records whether the most recent client-capable
+	// connection of this peer that closed was dialed by the peer. It is
+	// overwritten on every such close.
+	lastClosedInbound bool
+	// clientCloses counts the closes that set lastClosedInbound, so a
+	// redial worker already running sees a close it did not start from.
+	clientCloses uint64
 }
 
 func (p *Peer) setConnection(conn *ouroboros.Connection, outbound bool) {
@@ -204,6 +216,7 @@ func (p *Peer) setConnection(conn *ouroboros.Connection, outbound bool) {
 		Id:              connId,
 		ProtocolVersion: uint(protoVersion),
 		VersionData:     versionData,
+		Inbound:         !outbound,
 	}
 	// Determine whether connection can be used as a client.
 	// This should be true for any outbound connections and any inbound
@@ -240,6 +253,8 @@ type PeerConnection struct {
 	VersionData     oprotocol.VersionData
 	ProtocolVersion uint
 	IsClient        bool
+	// Inbound is true when the remote peer dialed this connection.
+	Inbound bool
 	// UpstreamWithheld marks a connection from a peer under a denial or a
 	// chainsync demotion. The connection stays open so the peer can still use
 	// this node as a downstream, but it is never a chain selection source.

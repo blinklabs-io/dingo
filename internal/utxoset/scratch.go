@@ -77,6 +77,7 @@ func (s *Set) newScratch(ctx context.Context) (*Set, error) {
 	}
 	sc, err := Open(Config{
 		Dir: dir, Logger: s.logger, HistorySlots: s.history,
+		MemTableSize: s.memTableSize, BlockCacheSize: s.blockCacheSize,
 		CheckpointDir: ckptDir, CheckpointKeep: keep,
 	})
 	if err != nil {

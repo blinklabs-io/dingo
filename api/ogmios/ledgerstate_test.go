@@ -35,6 +35,13 @@ type fakeLedgerState struct {
 	epoch  uint64
 	failed error
 
+	pparams  ProtocolParameters
+	pots     TreasuryAndReserves
+	nonces   Nonces
+	stake    []PoolStake
+	rewards  []ProjectedReward
+	requests []ProjectedRewardsRequest
+
 	mu     sync.Mutex
 	closed int
 }
@@ -76,6 +83,38 @@ func (f *fakeLedgerState) EraSummaries(context.Context) ([]EraSummary, error) {
 			},
 		},
 	}, f.failed
+}
+
+func (f *fakeLedgerState) ProtocolParameters(
+	context.Context,
+) (ProtocolParameters, error) {
+	return f.pparams, f.failed
+}
+
+func (f *fakeLedgerState) TreasuryAndReserves(
+	context.Context,
+) (TreasuryAndReserves, error) {
+	return f.pots, f.failed
+}
+
+func (f *fakeLedgerState) Nonces(context.Context) (Nonces, error) {
+	return f.nonces, f.failed
+}
+
+func (f *fakeLedgerState) LiveStakeDistribution(
+	context.Context,
+) ([]PoolStake, error) {
+	return f.stake, f.failed
+}
+
+func (f *fakeLedgerState) ProjectedRewards(
+	_ context.Context,
+	request ProjectedRewardsRequest,
+) ([]ProjectedReward, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.requests = append(f.requests, request)
+	return f.rewards, f.failed
 }
 
 func (f *fakeLedgerState) Close() {

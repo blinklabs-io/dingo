@@ -27,7 +27,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
 )
 
-// CollateralValueError is a Conway collateral failure carrying the value
+// CollateralValueError is a collateral failure carrying the value
 // cardano-node reports for collateral that holds tokens. Err is the rule's
 // own failure.
 type CollateralValueError struct {
@@ -89,7 +89,7 @@ type RedeemerPurpose struct {
 	ScriptHash lcommon.ScriptHash
 }
 
-// MissingRedeemerError is a Conway required-redeemer failure carrying the
+// MissingRedeemerError is a required-redeemer failure carrying the
 // purposes with no redeemer, in the order hasExactSetOfRedeemers
 // (Alonzo/Rules/Utxow.hs) lists them. Err is the rule's own failure.
 type MissingRedeemerError struct {
@@ -142,7 +142,7 @@ func (e *CollectErrorsError) Unwrap() error {
 	return errors.Unwrap(e.Errs[0])
 }
 
-// UnspendableNoDatumHashError is a Conway witness failure carrying every
+// UnspendableNoDatumHashError is a witness failure carrying every
 // spent input locked by a Plutus V1 or V2 script whose output has neither a
 // datum nor a datum hash. Err is the rule's own failure.
 type UnspendableNoDatumHashError struct {
@@ -354,6 +354,9 @@ func collectAppliedFailureOf(err error) (collectAppliedFailure, bool) {
 	if e, ok := errors.AsType[*TranslationError](err); ok {
 		return collectAppliedFailure{err: e, first: e.first}, true
 	}
+	if e, ok := errors.AsType[*BabbageTranslationError](err); ok {
+		return collectAppliedFailure{err: e, first: e.first}, true
+	}
 	return collectAppliedFailure{}, false
 }
 
@@ -435,7 +438,7 @@ func proposalItem(encoded []cbor.RawMessage, idx int) any {
 	return encoded[idx]
 }
 
-// SupplementalDatumsError is a Conway witness failure carrying, in ascending
+// SupplementalDatumsError is a witness failure carrying, in ascending
 // byte order, the supplemental witness datum hashes the ledger accepts, which
 // cardano-node reports beside the rejected ones. Err is the rule's own
 // failure.

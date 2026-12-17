@@ -159,7 +159,9 @@ func ValidateTxMary(
 	for _, validationFunc := range mary.UtxoValidationRules {
 		errs = append(
 			errs,
-			validationFunc(tx, slot, ls, pp),
+			preConwayRuleFailureDetail(
+				validationFunc(tx, slot, ls, pp), tx, slot, ls, pp,
+			),
 		)
 	}
 	return errors.Join(errs...)

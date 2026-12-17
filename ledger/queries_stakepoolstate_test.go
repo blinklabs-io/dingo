@@ -575,6 +575,56 @@ func TestQueryStakePoolState_WireEncoding(t *testing.T) {
 	require.Equal(t, hex.EncodeToString(want), hex.EncodeToString(gotCbor))
 }
 
+// TestQueryStakePoolState_SetsFollowProtocolVersion pins the owner and
+// delegator sets to the protocol version. The reply is encoded with the era's
+// own version, and below version 9 the ledger writes a set as a plain array
+// and refuses the tag 258 when decoding it. From 9 on both carry the tag.
+func TestQueryStakePoolState_SetsFollowProtocolVersion(t *testing.T) {
+	t.Parallel()
+	owners := "82" +
+		"581c" + strings.Repeat("33", 28) +
+		"581c" + strings.Repeat("44", 28)
+	delegators := "81" + "8200581c" + strings.Repeat("60", 28)
+	for _, tc := range []struct {
+		major uint
+		tag   string
+	}{{7, ""}, {8, ""}, {9, "d90102"}, {10, "d90102"}} {
+		ls := newStakePoolStateLedger(t)
+		pp := &conway.ConwayProtocolParameters{}
+		pp.ProtocolVersion.Major = tc.major
+		ls.currentPParams = pp
+		ls.publishSnapshotsLocked()
+		pool := repeatedBytes(28, 0x11)
+		seedStakePoolParamsPool(t, ls, pool, 0)
+		seedActiveDelegator(t, ls, repeatedBytes(28, 0x60), 0, pool, true)
+
+		got, err := ls.Query(
+			t.Context(),
+			stakePoolStateQuery(true, [][]byte{pool}),
+			QueryPoint{},
+		)
+		require.NoError(t, err)
+		wire, err := cbor.Encode(got)
+		require.NoError(t, err)
+		gotHex := hex.EncodeToString(wire)
+		require.Contains(
+			t,
+			gotHex,
+			"581c"+strings.Repeat("22", 28)+tc.tag+owners+"82",
+			"pv %d owners", tc.major,
+		)
+		require.Contains(
+			t,
+			gotHex,
+			"01"+tc.tag+delegators+"f6f6",
+			"pv %d delegators", tc.major,
+		)
+		if tc.tag == "" {
+			require.NotContains(t, gotHex, "d90102", "pv %d", tc.major)
+		}
+	}
+}
+
 // TestQueryStakePoolState_UnsupportedWithoutPrototypeGate keeps the query
 // unanswered on a ledger that is not the Leios prototype's, as it is for any
 // other query dingo does not implement: the call fails with the same

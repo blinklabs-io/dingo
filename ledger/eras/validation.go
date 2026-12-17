@@ -931,7 +931,9 @@ func validatePreAlonzoTx(
 ) error {
 	errs := make([]error, 0, len(rules)+3)
 	for _, rule := range rules {
-		errs = append(errs, rule.validationFunc(tx, slot, ls, pp))
+		errs = append(errs, preConwayRuleFailureDetail(
+			rule.validationFunc(tx, slot, ls, pp), tx, slot, ls, pp,
+		))
 	}
 	errs = append(errs, ValidateTxSize(tx, maxTxSize))
 	errs = append(errs, ValidateTxFee(tx, minFeeA, minFeeB, nil, nil))

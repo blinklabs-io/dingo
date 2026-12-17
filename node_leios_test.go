@@ -115,12 +115,16 @@ func (p startupLeiosSlotProvider) CurrentOrTipSlot() uint64 {
 
 type startupLeiosParamsProvider struct{}
 
-func (startupLeiosParamsProvider) LeiosCommitteeParameters(uint64) (
-	uint16,
-	*big.Rat,
-	error,
-) {
-	return 900, big.NewRat(3, 4), nil
+func (startupLeiosParamsProvider) LeiosCommitteeSize(
+	uint64,
+) (uint16, error) {
+	return 900, nil
+}
+
+func (startupLeiosParamsProvider) LeiosQuorumThreshold(
+	uint64,
+) (*big.Rat, error) {
+	return big.NewRat(3, 4), nil
 }
 
 type startupLeiosKeyProvider struct{}
@@ -182,12 +186,16 @@ func (p *startupLeiosReplayProvider) GetStakeDistribution(
 	return map[string]uint64{p.poolHash: 100}, 100, nil
 }
 
-func (p *startupLeiosReplayProvider) LeiosCommitteeParameters(uint64) (
-	uint16,
-	*big.Rat,
-	error,
-) {
-	return 1, big.NewRat(3, 4), nil
+func (p *startupLeiosReplayProvider) LeiosCommitteeSize(
+	uint64,
+) (uint16, error) {
+	return 1, nil
+}
+
+func (p *startupLeiosReplayProvider) LeiosQuorumThreshold(
+	uint64,
+) (*big.Rat, error) {
+	return big.NewRat(3, 4), nil
 }
 
 func (*startupLeiosReplayProvider) CurrentOrTipSlot() uint64 {
@@ -228,9 +236,11 @@ func TestLeiosCommitteeParamsFromPParamsUsesDijkstraFields(t *testing.T) {
 		LeiosCommitteeSize:        900,
 		LeiosQuorumStakeThreshold: &cbor.Rat{Rat: big.NewRat(3, 4)},
 	}
-	size, tau, err := leiosCommitteeParamsFromPParams(pp)
+	size, err := leiosCommitteeSizeFromPParams(pp)
 	require.NoError(t, err)
 	assert.Equal(t, uint16(900), size)
+	tau, err := leiosQuorumThresholdFromPParams(pp)
+	require.NoError(t, err)
 	assert.Equal(t, 0, tau.Cmp(big.NewRat(3, 4)))
 }
 
@@ -349,11 +359,11 @@ func testLeiosPParamRat() cbor.Rat {
 func TestLeiosCommitteeParamsFromPParamsRejectsMissingValues(t *testing.T) {
 	t.Parallel()
 
-	_, _, err := leiosCommitteeParamsFromPParams(
+	_, err := leiosCommitteeSizeFromPParams(
 		&gdijkstra.DijkstraProtocolParameters{},
 	)
 	require.ErrorContains(t, err, "committee size")
-	_, _, err = leiosCommitteeParamsFromPParams(
+	_, err = leiosQuorumThresholdFromPParams(
 		&gdijkstra.DijkstraProtocolParameters{
 			LeiosCommitteeSize: 900,
 		},
@@ -368,7 +378,7 @@ func TestLeiosCommitteeParamsFromPParamsRejectsInvalidQuorum(t *testing.T) {
 		big.NewRat(-1, 10),
 		big.NewRat(11, 10),
 	} {
-		_, _, err := leiosCommitteeParamsFromPParams(
+		_, err := leiosQuorumThresholdFromPParams(
 			&gdijkstra.DijkstraProtocolParameters{
 				LeiosCommitteeSize:        900,
 				LeiosQuorumStakeThreshold: &cbor.Rat{Rat: threshold},

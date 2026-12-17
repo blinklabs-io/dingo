@@ -19,11 +19,10 @@ package mysql
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"testing"
-	"time"
 
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/plugin"
 	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/require"
@@ -91,7 +90,7 @@ func TestCoreProviderCreatesIsolatedDatabase(t *testing.T) {
 	ctx := context.Background()
 	admin, err := sql.Open("mysql", mysqlConformanceRootDSN())
 	require.NoError(t, err)
-	sourceName := fmt.Sprintf("core_adoption_%d", time.Now().UnixNano())
+	sourceName := testutil.UniqueName("core_adoption")
 	_, err = admin.ExecContext(ctx, "CREATE DATABASE `"+sourceName+"`")
 	require.NoError(t, err)
 	coreName := metadata.CoreNamespaceName(sourceName, "")
@@ -155,7 +154,7 @@ func TestIndexerProfileProviderCreatesIsolatedDatabase(t *testing.T) {
 	ctx := context.Background()
 	admin, err := sql.Open("mysql", mysqlConformanceRootDSN())
 	require.NoError(t, err)
-	sourceName := fmt.Sprintf("profile_adoption_%d", time.Now().UnixNano())
+	sourceName := testutil.UniqueName("profile_adoption")
 	_, err = admin.ExecContext(ctx, "CREATE DATABASE `"+sourceName+"`")
 	require.NoError(t, err)
 	profileName := metadata.IndexerProfileNamespaceName(
@@ -217,9 +216,9 @@ func TestCoreProviderNamesTheGrantItNeeds(t *testing.T) {
 	ctx := context.Background()
 	admin, err := sql.Open("mysql", mysqlConformanceRootDSN())
 	require.NoError(t, err)
-	sourceName := fmt.Sprintf("core_grant_%d", time.Now().UnixNano())
+	sourceName := testutil.UniqueName("core_grant")
 	coreName := metadata.CoreNamespaceName(sourceName, "")
-	user := fmt.Sprintf("cg%d", time.Now().UnixNano()%1_000_000_000)
+	user := testutil.UniqueName("cg")
 	for _, stmt := range []string{
 		"CREATE DATABASE `" + sourceName + "`",
 		"CREATE USER '" + user + "'@'%' IDENTIFIED BY 'pw'",

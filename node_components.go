@@ -104,6 +104,7 @@ func (n *Node) newPeerGovernor() *peergov.PeerGovernor {
 		Logger:          n.config.logger,
 		EventBus:        n.eventBus,
 		ConnManager:     n.connManager,
+		RemoteSessions:  nodeRemoteSessions{n: n},
 		DisableOutbound: n.config.isDevMode(),
 		PromRegistry:    n.config.promRegistry,
 		PeerRequestFunc: func(peer *peergov.Peer) []string {
@@ -429,4 +430,21 @@ func (n *Node) configureSnapshotManager() error {
 		},
 	)
 	return nil
+}
+
+// nodeRemoteSessions answers the peer governor's questions about remote
+// protocol sessions from the node's Ouroboros instance. It resolves the
+// instance on each call because the governor is built before it exists.
+type nodeRemoteSessions struct {
+	n *Node
+}
+
+func (s nodeRemoteSessions) RemoteFollowsChain(
+	connId ouroboros.ConnectionId,
+) bool {
+	return s.n.ouroboros().RemoteFollowsChain(connId)
+}
+
+func (s nodeRemoteSessions) RemoteSendsTxs(connId ouroboros.ConnectionId) bool {
+	return s.n.ouroboros().RemoteSendsTxs(connId)
 }

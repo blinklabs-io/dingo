@@ -136,9 +136,9 @@ type Config struct {
 	// honored even when the target block has no Midnight events of its
 	// own (found=false for an unknown hash, not an error), and rejects a
 	// start_position whose block_hash no longer resolves to its block
-	// number. For either hash it also resolves the IndexerDB tip the event
-	// reads were taken at, so a request whose rows predate a replacement of
-	// the chain fails. Nil causes GetUtxoEvents to fail requests that set
+	// number. It also resolves the IndexerDB tip the event reads were taken
+	// at, and each hash a second time after that, so a request whose rows
+	// predate a replacement of the chain fails. Nil causes GetUtxoEvents to fail requests that set
 	// end_block_hash or a start_position block_hash.
 	BlockNumberByHash func(ctx context.Context, hash []byte) (blockNumber uint64, found bool, err error)
 	// Host and Port are the gRPC listen address. Defaults to 127.0.0.1:50051.
