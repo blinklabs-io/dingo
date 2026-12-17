@@ -340,9 +340,12 @@ func decodeProjectedRewardsParams(
 	if len(raw) == 0 || string(raw) == "null" {
 		return request, nil
 	}
-	params, fault := paramsObject(raw)
-	if fault != nil {
-		return request, fault
+	var params map[string]json.RawMessage
+	if json.Unmarshal(raw, &params) != nil || params == nil {
+		return request, paramsRejected(
+			"Error in $.params: parsing projectedRewards failed, expected " +
+				"Object, but encountered " + jsonKind(raw),
+		)
 	}
 	if value, ok := params["stake"]; ok && string(value) != "null" {
 		var amounts []json.RawMessage
