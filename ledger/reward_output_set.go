@@ -712,6 +712,16 @@ func (s stagingLedgerDB) DeleteRewardOutputsForEpoch(
 	return nil
 }
 
+// DeleteRewardAccountOutputBatchForEpoch wipes the epoch's staged outputs at
+// once: they are set entries, not rows, so there is nothing to bound.
+func (s stagingLedgerDB) DeleteRewardAccountOutputBatchForEpoch(
+	epoch uint64,
+	_ int,
+	txn ledgerdb.Txn,
+) (int, error) {
+	return 0, s.DeleteRewardOutputsForEpoch(epoch, txn)
+}
+
 func (s stagingLedgerDB) AddAppliedRewardCreditRound(
 	round models.RewardCreditRound,
 	txn ledgerdb.Txn,

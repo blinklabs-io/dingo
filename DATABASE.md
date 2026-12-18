@@ -2708,7 +2708,17 @@ parameters, block counts and prefilter slot), the hex `last_pool_key_hash` and
 chunk reads it and resumes from the next pool (ascending `pool_key_hash`,
 `GetRewardPoolInputs`'s order) only while the input fingerprint matches and the
 epoch holds one pool output per completed pool; otherwise it clears the epoch's
-outputs (`DeleteRewardOutputsForEpoch`) and starts over. A resumed round keeps
+outputs and starts over. The clearing of a chunked run is itself resumable: it
+deletes at most 5,000 `reward_account_output` rows per transaction
+(`DeleteRewardAccountOutputBatchForEpoch`), saving the cursor with `resetting`
+true after each full batch, and the short batch that ends it finishes with
+`DeleteRewardOutputsForEpoch` for the pool outputs and pending credits. A
+cursor with `resetting` has no completed pool, and a run that finds it
+continues the clearing while the input fingerprint still matches. The epoch
+boundary applies its round atomically, so its run clears whatever the
+background runs left in its own single transaction. The pool outputs and
+pending credits of the last call are bounded by the pool and DRep counts, not
+by the batch size. A resumed round keeps
 the captured slot the cursor records, whichever slot the background run, the
 epoch boundary or start-up resolved it at, so a round's output rows carry one
 captured slot; a round resumed before rounds adopted the cursor's slot holds
