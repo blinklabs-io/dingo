@@ -129,6 +129,27 @@ func txsubmissionRequestTxsRejection(
 	return "", false
 }
 
+// txsubmissionRejectReason maps the reason gouroboros gave for refusing a
+// reply to the reason label of replies_rejected_total.
+func txsubmissionRejectReason(
+	reason txsubmission.ReplyRejectionReason,
+) string {
+	switch reason {
+	case txsubmission.ReplyRejectionCountExceeded:
+		return txsubmissionRejectCountExceeded
+	case txsubmission.ReplyRejectionBodySize,
+		txsubmission.ReplyRejectionAdvertisedSize:
+		return txsubmissionRejectSizeMismatch
+	case txsubmission.ReplyRejectionDecode:
+		return txsubmissionRejectDecode
+	case txsubmission.ReplyRejectionUnrequested:
+		return txsubmissionRejectHashMismatch
+	case txsubmission.ReplyRejectionDuplicate:
+		return txsubmissionRejectDuplicate
+	}
+	return txsubmissionRejectOther
+}
+
 // classifyTxsubmissionUnsolicitedReply reports which reply a connection was
 // closed over when err says gouroboros received it in a state that does not
 // accept it, and "" for any other close. gouroboros has no typed error for
@@ -793,6 +814,21 @@ func (o *Ouroboros) txsubmissionServerInit(
 					exitReason = txsubmissionLoopExitRequestTxs
 					if errors.Is(err, protocol.ErrProtocolShuttingDown) {
 						exitReason = txsubmissionLoopExitConnectionClosed
+					} else if rejected := (*txsubmission.ReplyRejectedError)(nil); errors.As(err, &rejected) {
+						o.recordTxsubmissionReplyRejected(
+							rejectTxsubmissionReply(
+								txsubmissionRejectReason(rejected.Reason),
+								err,
+							),
+						)
+						o.recordTxsubmissionBodies(
+							txsubmissionBodyReturned,
+							rejected.Bodies,
+						)
+						o.recordTxsubmissionBodies(
+							txsubmissionBodyOmitted,
+							max(len(requestTxIds)-rejected.Bodies, 0),
+						)
 					} else if reason, ok := txsubmissionRequestTxsRejection(
 						err,
 						len(requestTxIds),

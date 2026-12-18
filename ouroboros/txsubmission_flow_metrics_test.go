@@ -643,8 +643,8 @@ func TestTxSubmissionFlowMetricsTooLargeAdmission(t *testing.T) {
 
 // TestTxSubmissionFlowMetricsGouroborosRejectedReply sends node A replies
 // gouroboros rejects inside RequestTxs, which returns no bodies, and checks
-// each is counted as a rejected reply and ends the loop as a failed body
-// request. The replies are written to node B's muxer because its real client
+// each is counted as a rejected reply, has its bodies counted as returned,
+// and ends the loop as a failed body request. The replies are written to node B's muxer because its real client
 // refuses to send them.
 func TestTxSubmissionFlowMetricsGouroborosRejectedReply(t *testing.T) {
 	t.Parallel()
@@ -658,6 +658,8 @@ func TestTxSubmissionFlowMetricsGouroborosRejectedReply(t *testing.T) {
 		name  string
 		reply []txsubmission.TxBody
 		want  string
+		// bodies is how many bodies the rejected reply carried.
+		bodies float64
 	}{
 		{
 			name: "body that does not match its id",
@@ -665,12 +667,14 @@ func TestTxSubmissionFlowMetricsGouroborosRejectedReply(t *testing.T) {
 				EraId:  fixture.txId.EraId,
 				TxBody: append([]byte{}, fixture.body[:len(fixture.body)-1]...),
 			}},
-			want: txsubmissionRejectOther,
+			want:   txsubmissionRejectDecode,
+			bodies: 1,
 		},
 		{
-			name:  "more bodies than requested",
-			reply: []txsubmission.TxBody{wanted, wanted},
-			want:  txsubmissionRejectCountExceeded,
+			name:   "more bodies than requested",
+			reply:  []txsubmission.TxBody{wanted, wanted},
+			want:   txsubmissionRejectCountExceeded,
+			bodies: 2,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -709,7 +713,8 @@ func TestTxSubmissionFlowMetricsGouroborosRejectedReply(t *testing.T) {
 				t, m.txsubmissionLoopExits, txsubmissionLoopExitRequestTxs, 1,
 			)
 			require.Equal(t, float64(1), txsubmissionCounter(m.txsubmissionBodies, txsubmissionBodyRequested))
-			require.Zero(t, txsubmissionCounter(m.txsubmissionBodies, txsubmissionBodyReturned))
+			require.Equal(t, tc.bodies, txsubmissionCounter(m.txsubmissionBodies, txsubmissionBodyReturned))
+			require.Zero(t, txsubmissionCounter(m.txsubmissionBodies, txsubmissionBodyOmitted))
 			require.Zero(t, txsubmissionCounter(m.txsubmissionAdmissions, txsubmissionAdmissionAccepted))
 		})
 	}

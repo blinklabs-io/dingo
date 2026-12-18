@@ -40,7 +40,8 @@ const (
 // Outcomes for the txsubmission body counter. A body is counted once as
 // requested when the request is sent and once as returned or omitted when
 // gouroboros hands back the peer's reply. A reply gouroboros itself rejects
-// returns no bodies, so its bodies are counted under neither outcome.
+// returns no bodies, so the count it reports on the rejection stands in as
+// returned.
 const (
 	txsubmissionBodyRequested = "requested"
 	txsubmissionBodyReturned  = "returned"
