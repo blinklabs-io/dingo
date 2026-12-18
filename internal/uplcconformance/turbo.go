@@ -91,7 +91,8 @@ type turboCase struct {
 }
 
 // GenerateTurboReport measures flat UPLC programs. Memory is the peak live Go
-// heap added during one extra, untimed evaluation (see measureTurboPeakHeap),
+// heap added during one extra, untimed evaluation on a new machine (see
+// measureTurboPeakHeap),
 // which excludes Flat decoding, structural preparation and dead intermediate
 // values. Evaluation uses the production ledger path, which
 // does not materialize the resulting closure or data as a standalone term.
@@ -314,11 +315,7 @@ func measureTurboCase(
 	programBytes []byte,
 	samples int,
 ) ([]turboSample, error) {
-	machine := cek.NewMachine[syn.DeBruijn](
-		tc.version,
-		200,
-		cek.NewDefaultEvalContext(tc.version, cek.ProtoVersion{Major: uint(tc.protocolMajor)}),
-	)
+	machine := newTurboMachine(tc)
 	measurements := make([]turboSample, 0, samples)
 	for range samples {
 		decodeStart := time.Now()
@@ -347,7 +344,7 @@ func measureTurboCase(
 			budget:             initial.Sub(&machine.ExBudget),
 		})
 	}
-	peak, err := measureTurboPeakHeap(tc, programBytes, machine)
+	peak, err := measureTurboPeakHeap(tc, programBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -357,36 +354,39 @@ func measureTurboCase(
 	return measurements, nil
 }
 
-// measureTurboPeakHeap evaluates the program once more, outside every timed
-// region, and returns the peak live heap the evaluation added over the
-// prepared program.
+// measureTurboPeakHeap evaluates the program once more on a new machine,
+// outside every timed region, and returns the peak live heap the evaluation
+// added over the prepared program.
 //
 // The gauge is /gc/heap/live:bytes, the bytes the most recent completed
 // collection cycle found reachable (plus objects allocated while it marked).
 // Unlike the heap-object gauge it never counts garbage that has not been
 // swept, so a dead intermediate value is not charged to the program once a
-// cycle has finished after it died. GC percent 1 makes cycles complete after
-// every few tens of kilobytes of allocation, so the gauge tracks the live set
-// closely. A sampler goroutine reads it about every 50 microseconds.
+// cycle has finished after it died. GC percent 1 starts a cycle after every
+// few tens of kilobytes of allocation, so the gauge tracks the live set
+// closely. A sampler goroutine reads it about every 50 microseconds, and one
+// more reading follows a forced collection after the evaluation while the
+// machine is still reachable. That last reading counts the arenas the
+// machine grew, which an evaluation shorter than a collection cycle would
+// otherwise leave unmeasured.
+//
+// The machine is new because a machine that has already evaluated the
+// program keeps its grown arenas, and reusing them would hide that memory.
 //
 // The result is an approximation with known bounds:
 //   - It can over-report by the objects allocated during one cycle's mark
 //     phase, which the collector treats as live, and by values that died after
 //     the last mark began.
-//   - It can under-report a value that is allocated and dropped between two
-//     completed cycles, so a short spike is missed unless it spans a cycle;
-//     allocation volume larger than the trigger distance (a few tens of
-//     kilobytes plus 1% of the live heap) always forces a cycle.
+//   - It can under-report a value that is allocated and dropped before a
+//     cycle that started after its allocation completes, so a short spike
+//     outside the machine's arenas can be missed.
 //   - Cumulative allocation is deliberately not reported: it charges every
 //     dead intermediate value to the program.
 //
 // The measurement changes the process GC percent and reads process-wide heap
 // state, so it must not overlap other allocation-heavy work.
-func measureTurboPeakHeap(
-	tc turboCase,
-	programBytes []byte,
-	machine *cek.Machine[syn.DeBruijn],
-) (uint64, error) {
+func measureTurboPeakHeap(tc turboCase, programBytes []byte) (uint64, error) {
+	machine := newTurboMachine(tc)
 	program, err := syn.Decode[syn.DeBruijn](programBytes)
 	if err != nil {
 		return 0, fmt.Errorf("decode Flat program: %w", err)
@@ -444,11 +444,26 @@ func measureTurboPeakHeap(
 	if runErr != nil {
 		return 0, fmt.Errorf("evaluate Flat program: %w", runErr)
 	}
+	runtime.GC()
+	retained := []metrics.Sample{{Name: liveHeapMetric}}
+	metrics.Read(retained)
+	if retained[0].Value.Kind() == metrics.KindUint64 {
+		peak = max(peak, retained[0].Value.Uint64())
+	}
+	runtime.KeepAlive(machine)
 	runtime.KeepAlive(prepared)
 	if peak <= baseline {
 		return 0, nil
 	}
 	return peak - baseline, nil
+}
+
+func newTurboMachine(tc turboCase) *cek.Machine[syn.DeBruijn] {
+	return cek.NewMachine[syn.DeBruijn](
+		tc.version,
+		200,
+		cek.NewDefaultEvalContext(tc.version, cek.ProtoVersion{Major: uint(tc.protocolMajor)}),
+	)
 }
 
 func makeTurboBenchmark(

@@ -554,3 +554,39 @@ func TestMeasureTurboCaseMemoryCountsLiveData(t *testing.T) {
 	}
 	requireSameMemory(t, samples)
 }
+
+// recursionBody returns a program body that sums depth..0 by non-tail
+// recursion, so every level keeps its environment and frame in the machine's
+// arenas until the recursion unwinds.
+func recursionBody(depth int) string {
+	return `[ [ (lam f [(lam x [f (lam v [[x x] v])]) (lam x [f (lam v [[x x] v])])])
+	(lam rec (lam n (force [[[(force (builtin ifThenElse)) [[(builtin equalsInteger) n] (con integer 0)]]
+	(delay (con integer 0))] (delay [[(builtin addInteger) n] [rec [[(builtin subtractInteger) n] (con integer 1)]]])]))) ]
+	(con integer ` + strconv.Itoa(depth) + `) ]`
+}
+
+func TestMeasureTurboCaseMemoryCountsMachineArenas(t *testing.T) {
+	// Not t.Parallel: measures process-wide heap and changes the GC percent.
+	// Recursion 2000 deep needs about 1.5 MiB of arenas. A machine warmed by
+	// the timed samples already holds them, so measuring on it reports
+	// nothing.
+	samples := measureTurboMemory(t, recursionBody(2000))
+	got := samples[0].memBytes
+	if got < 512<<10 {
+		t.Fatalf("memory = %d bytes, want the arena memory a fresh evaluation needs", got)
+	}
+	requireSameMemory(t, samples)
+}
+
+func TestMeasureTurboCaseMemoryCountsEvaluationShorterThanCycle(t *testing.T) {
+	// Not t.Parallel: measures process-wide heap and changes the GC percent.
+	// Recursion 500 deep needs about 340 KiB of arenas and finishes before a
+	// collection cycle started during it can complete, so the sampled gauge
+	// never moves above the baseline.
+	for range 5 {
+		samples := measureTurboMemory(t, recursionBody(500))
+		if got := samples[0].memBytes; got < 128<<10 {
+			t.Fatalf("memory = %d bytes, want the arenas still held after evaluation", got)
+		}
+	}
+}
