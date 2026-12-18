@@ -335,6 +335,9 @@ type Ouroboros struct {
 	// chainsyncCursorEpochs counts the in-place re-intersects of each
 	// connection, guarded by chainsyncReintersectMu.
 	chainsyncCursorEpochs map[ouroboros.ConnectionId]uint64
+	// chainsyncForecastNoWork tracks each connection's forecast-horizon
+	// resyncs, guarded by chainsyncReintersectMu.
+	chainsyncForecastNoWork map[ouroboros.ConnectionId]forecastNoWorkRun
 	// chainsyncLostCursorReintersects records when each connection was last
 	// re-intersected for a lost cursor, guarded by chainsyncReintersectMu.
 	chainsyncLostCursorReintersects map[ouroboros.ConnectionId]time.Time
@@ -371,6 +374,9 @@ type Ouroboros struct {
 	acceptedHeaderTips map[ouroboros.ConnectionId][]byte
 	// Per-peer rate limiter for TxSubmission server
 	txSubmissionRateLimiter *txSubmissionRateLimiter
+	// txsubmissionPeerScoreThreshold overrides the score at which a peer's
+	// claim priority starts to drop; zero keeps the default. Tests only.
+	txsubmissionPeerScoreThreshold float64
 	// Pending headers share the announcement admission/expiry bounds. leiosMu
 	// protects their ordered publication once the manifest can be served.
 	leiosRelayPendingAnnouncements map[string][]leiosPendingRelayAnnouncement
@@ -1000,6 +1006,9 @@ func newOuroboros(cfg OuroborosConfig) *Ouroboros {
 		chainsyncLostCursorReintersects: make(
 			map[ouroboros.ConnectionId]time.Time,
 		),
+		chainsyncForecastNoWork: make(
+			map[ouroboros.ConnectionId]forecastNoWorkRun,
+		),
 		futureHeaderResyncCtx:    futureHeaderResyncCtx,
 		futureHeaderResyncCancel: futureHeaderResyncCancel,
 		blockDecodeCache: newDecodeCacheWithByteLimit[gledger.Block](
@@ -1483,6 +1492,7 @@ func (o *Ouroboros) HandleConnClosedEvent(evt event.Event) {
 	o.chainsyncReintersectMu.Lock()
 	delete(o.chainsyncCursorEpochs, connId)
 	delete(o.chainsyncLostCursorReintersects, connId)
+	delete(o.chainsyncForecastNoWork, connId)
 	o.chainsyncReintersectMu.Unlock()
 
 	// Counts keep-alive pong timeouts.

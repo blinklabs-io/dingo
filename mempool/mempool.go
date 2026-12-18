@@ -83,6 +83,8 @@ type AddTransactionEvent struct {
 	Hash string
 	Body []byte
 	Type uint
+	// Seq is the transaction's admission number, MempoolTransaction.Seq.
+	Seq uint64
 }
 
 type RemoveTransactionEvent struct {
@@ -108,10 +110,12 @@ type MempoolTransaction struct {
 	// outputBytes is the CBOR the UTxO overlay retains with the decoded
 	// outputs of this transaction, which decoding copies out of Cbor.
 	outputBytes int64
-	// addresses are the addresses the pool indexes this transaction under,
-	// and seq orders transactions by admission.
+	// Seq numbers the transaction in admission order. It increases with
+	// every admission and is never reused, so a reader of a snapshot can
+	// tell by Seq which AddTransactionEvent the snapshot already holds.
+	Seq uint64
+	// addresses are the addresses the pool indexes this transaction under.
 	addresses []string
-	seq       uint64
 }
 
 // retainedBytes is what the pool charges this transaction against its
@@ -990,6 +994,11 @@ func (o *utxoOverlay) simulateRemoveBatch(
 	}
 	return aggregateApplied(o.settled, remaining, o.accounts)
 }
+
+// ErrAppliedLookup reports that a peer-submitted transaction failed
+// validation and the storage read that tells whether the ledger already
+// applied it also failed, so no verdict was reached on the transaction.
+var ErrAppliedLookup = errors.New("mempool: applied transaction lookup failed")
 
 // ErrNilValidator is returned by runtime mempool operations that require
 // a non-nil validator. The constructor refuses to build a Mempool without
@@ -3063,7 +3072,8 @@ func (m *Mempool) addTransactionAttempt(
 				applied, appliedErr := isApplied(tmpTx.Hash().Bytes())
 				if appliedErr != nil {
 					return fmt.Errorf(
-						"check applied transaction: %w",
+						"%w: check applied transaction: %w",
+						ErrAppliedLookup,
 						appliedErr,
 					)
 				}
@@ -3133,7 +3143,7 @@ func (m *Mempool) addTransactionAttempt(
 				ReferenceScriptsBytes: measures.referenceScriptsBytes,
 				outputBytes:           outputBytes,
 				addresses:             addresses,
-				seq:                   m.nextSeq,
+				Seq:                   m.nextSeq,
 			}
 			m.nextSeq++
 			m.transactions = append(m.transactions, tx)
@@ -3172,6 +3182,7 @@ func (m *Mempool) addTransactionAttempt(
 						Hash: txHash,
 						Type: txType,
 						Body: slices.Clone(txBytes),
+						Seq:  tx.Seq,
 					},
 				)
 				addEvent = &evt

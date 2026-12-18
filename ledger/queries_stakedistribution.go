@@ -25,22 +25,9 @@ import (
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/ledger/snapshot"
-	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
-	olocalstatequery "github.com/blinklabs-io/gouroboros/protocol/localstatequery"
 )
-
-// stakeDistributionEntry mirrors the anonymous struct type
-// olocalstatequery.StakeDistributionResult.Results is keyed by. Named here
-// only for readability inside this file: Go's struct types are structural
-// (not nominal) for anonymous struct literals, so a value of this named
-// type is directly assignable into that map without any conversion.
-type stakeDistributionEntry = struct {
-	cbor.StructAsArray
-	StakeFraction *cbor.Rat
-	VrfHash       ledger.Blake2b256
-}
 
 // queryShelleyStakeDistribution answers GetStakeDistribution: the stake
 // distribution across every block-producing pool as of right now (or, for a
@@ -86,25 +73,24 @@ func (ls *LedgerState) queryShelleyStakeDistribution(ctx context.Context, at Que
 	if err != nil {
 		return nil, err
 	}
-	result := olocalstatequery.StakeDistributionResult{
-		Results: make(
-			map[ledger.PoolId]stakeDistributionEntry,
-			len(live.pools),
-		),
+	tagged, err := ls.queryRatioTagged(ctx, at, txn)
+	if err != nil {
+		return nil, err
 	}
+	results := make(map[ledger.PoolId]poolFractionEntry, len(live.pools))
 	for _, pool := range live.pools {
-		result.Results[ledger.PoolId(pool.poolKeyHash)] = stakeDistributionEntry{
-			StakeFraction: live.fraction(pool.stake),
-			VrfHash:       pool.vrfKeyHash,
+		results[ledger.PoolId(pool.poolKeyHash)] = poolFractionEntry{
+			Fraction: live.fraction(pool.stake, tagged),
+			VrfHash:  pool.vrfKeyHash,
 		}
 	}
 	// Client.GetStakeDistribution decodes the wire reply directly into a
 	// StakeDistributionResult (client.go's runQuery does a plain cbor.Decode
 	// with no extra wrapping), so the one field must be the top-level array
-	// element here. Returning the struct itself would let its own
-	// StructAsArray encoding nest inside this slice's, producing a spurious
-	// extra array layer that no real NtC client can decode.
-	return []any{result.Results}, nil
+	// element here. Returning a struct would let its own StructAsArray
+	// encoding nest inside this slice's, producing a spurious extra array
+	// layer that no real NtC client can decode.
+	return []any{results}, nil
 }
 
 // livePoolStake is one pool of a liveStakeDistribution.
@@ -131,11 +117,14 @@ type liveStakeDistribution struct {
 	circulation      *big.Int
 }
 
-func (d *liveStakeDistribution) fraction(stake uint64) *cbor.Rat {
-	return &cbor.Rat{Rat: new(big.Rat).SetFrac(
-		new(big.Int).SetUint64(stake),
-		d.circulation,
-	)}
+func (d *liveStakeDistribution) fraction(stake uint64, tagged bool) queryRatio {
+	return queryRatio{
+		rat: new(big.Rat).SetFrac(
+			new(big.Int).SetUint64(stake),
+			d.circulation,
+		),
+		tagged: tagged,
+	}
 }
 
 // liveStakeDistribution reconstructs the distribution as of at, with the

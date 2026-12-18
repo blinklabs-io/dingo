@@ -293,6 +293,9 @@ func appendJournal(txn *badger.Txn, rec journalRecord) error {
 			return err
 		}
 	}
+	if p := powerOf(txn); p != nil && p.pool {
+		p.noteJournalSeq(seq)
+	}
 	if err := txn.Set(journalKey(seq), encodeRecord(rec)); err != nil {
 		return err
 	}

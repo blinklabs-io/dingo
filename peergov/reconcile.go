@@ -611,11 +611,19 @@ func (p *PeerGovernor) enforcePeerLimits(
 		)...)
 	}
 
-	// Enforce known (cold) peer target
+	// The known-peer target covers cold, warm, and hot peers combined. Only
+	// cold peers can be forgotten, so established peers consume the budget
+	// before the cold-peer limit is enforced.
 	if p.config.TargetNumberOfKnownPeers > 0 {
+		coldPeerLimit := p.config.TargetNumberOfKnownPeers
+		for _, peer := range p.peers {
+			if peer != nil && peer.State != PeerStateCold {
+				coldPeerLimit--
+			}
+		}
 		events = append(events, p.enforceStateLimit(
 			PeerStateCold,
-			p.config.TargetNumberOfKnownPeers,
+			max(coldPeerLimit, 0),
 			false,
 			removedCount,
 			closes,

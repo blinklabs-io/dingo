@@ -615,7 +615,7 @@ func (p *PeerGovernor) createOutboundConnection(
 				// worker.
 				currentPeer.Reconnecting = false
 				released = true
-				selectionEvents := p.appendChainSelectionEventsLocked(
+				selectionEvents := p.appendAttachSelectionEventsLocked(
 					nil,
 					p.bootstrapExited,
 					oldSource,
@@ -1027,6 +1027,13 @@ func (p *PeerGovernor) handleInboundConnectionEvent(evt event.Event) {
 	oldSource := tmpPeer.Source
 	oldConn := clonePeerConnection(tmpPeer.Connection)
 	hadClientConnection := tmpPeer.hasClientConnection()
+	// A record under this ConnectionId describes a connection that has
+	// already left the connection manager, which does not register another
+	// under the id until its teardown is done. It is not an authoritative
+	// client connection to protect from a responder-only arrival.
+	if oldConn != nil && sameConnectionId(oldConn.Id, e.ConnectionId) {
+		hadClientConnection = false
+	}
 	// Accept an event-embedded duplex=true hint as a provisional upgrade;
 	// do not clear a previously known true value on best-effort false.
 	// The connmanager lookup below is authoritative when present.
@@ -1085,7 +1092,7 @@ func (p *PeerGovernor) handleInboundConnectionEvent(evt event.Event) {
 		tmpPeer.ReconnectCount = 0
 		tmpPeer.OutboundShortLivedCount = 0
 	}
-	selectionEvents = p.appendChainSelectionEventsLocked(
+	selectionEvents = p.appendAttachSelectionEventsLocked(
 		selectionEvents,
 		p.bootstrapExited,
 		oldSource,
@@ -1132,6 +1139,21 @@ func (p *PeerGovernor) handleConnectionClosedEvent(evt event.Event) {
 	}
 	var selectionEvents []pendingEvent
 	p.mu.Lock()
+	// A close for a connection already replaced under the same
+	// ConnectionId must not clear the replacement's peer state. Checked
+	// under p.mu: a replacement is registered with the connection manager
+	// before it is attached to a peer under p.mu, so an attach that already
+	// happened is always seen here, and one that happens later overwrites
+	// what this handler clears. If the replacement has itself closed since,
+	// the check fails and this clears that dead connection's peer state,
+	// which its own close would clear as well. The skipped close leaves the
+	// predecessor's record in place; the replacement's attach overwrites it
+	// and restates its chain selection state, which the node's teardown
+	// already removed.
+	if p.config.ConnManager.IsStaleClose(e) {
+		p.mu.Unlock()
+		return
+	}
 	if e.Error != nil {
 		closeMsg := fmt.Sprintf(
 			"unexpected connection failure: %s",

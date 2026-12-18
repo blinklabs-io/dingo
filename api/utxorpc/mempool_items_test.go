@@ -387,3 +387,132 @@ func TestConnect_WatchMempool_ResolvesInputFromPendingParent(t *testing.T) {
 	}
 	require.Equal(t, txHash, stream.Msg().GetTx().GetRef())
 }
+
+// distinctFixtureTxs returns n distinct transactions from the fixture blocks.
+func distinctFixtureTxs(t *testing.T, n int) []gledger.Transaction {
+	t.Helper()
+	var out []gledger.Transaction
+	seen := map[string]bool{}
+	for _, mb := range loadTestChainBlocks(t, 200) {
+		blk, err := gledger.NewBlockFromCbor(mb.Type, mb.Cbor)
+		require.NoError(t, err)
+		for _, tx := range blk.Transactions() {
+			if seen[tx.Hash().String()] {
+				continue
+			}
+			seen[tx.Hash().String()] = true
+			out = append(out, tx)
+			if len(out) == n {
+				return out
+			}
+		}
+	}
+	t.Fatalf("fewer than %d distinct transactions in fixture blocks", n)
+	return nil
+}
+
+func mempoolEntry(t *testing.T, tx gledger.Transaction, seq uint64) mempool.MempoolTransaction {
+	t.Helper()
+	return mempool.MempoolTransaction{
+		Hash: tx.Hash().String(),
+		Cbor: tx.Cbor(),
+		Type: mustTxType(t, tx.Cbor()),
+		Seq:  seq,
+	}
+}
+
+func publishMempoolAdd(bus *event.EventBus, e mempool.MempoolTransaction) {
+	bus.Publish(
+		mempool.AddTransactionEventType,
+		event.NewEvent(
+			mempool.AddTransactionEventType,
+			mempool.AddTransactionEvent{
+				Hash: e.Hash,
+				Type: e.Type,
+				Body: append([]byte(nil), e.Cbor...),
+				Seq:  e.Seq,
+			},
+		),
+	)
+}
+
+// WatchMempool sends the transactions already in the pool, oldest first, and
+// then each new one. A transaction admitted while the stream reads the pool
+// is in that read and is sent once; one admitted and removed before the read
+// is not in it and is still sent.
+func TestConnect_WatchMempool_SendsThePoolFirst(t *testing.T) {
+	t.Parallel()
+
+	txs := distinctFixtureTxs(t, 5)
+	older := mempoolEntry(t, txs[0], 5)
+	removed := mempoolEntry(t, txs[4], 6)
+	during := mempoolEntry(t, txs[1], 7)
+	after := mempoolEntry(t, txs[2], 8)
+	later := mempoolEntry(t, txs[3], 9)
+	mp := &boundsRecordingMempool{
+		// The pool's snapshot order need not be admission order.
+		txs:     []mempool.MempoolTransaction{during, older},
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	bus := event.NewEventBus(nil, nil)
+	t.Cleanup(bus.Stop)
+	u := NewUtxorpc(UtxorpcConfig{
+		Logger:      discardLogger(),
+		EventBus:    bus,
+		LedgerState: &spentInputLedgerStub{},
+		Mempool:     mp,
+	})
+	srv := httptest.NewUnstartedServer(testUtxorpcHTTPHandler(u))
+	srv.Config.Protocols = unencryptedHTTP2Protocols()
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	cli := submitconnect.NewSubmitServiceClient(
+		newConnectH2CClient(),
+		srv.URL,
+		connect.WithGRPC(),
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	go func() {
+		select {
+		case <-mp.entered:
+		case <-ctx.Done():
+			return
+		}
+		// Admitted after the stream subscribed: during is in the read,
+		// removed left the pool before it, and after came later.
+		publishMempoolAdd(bus, during)
+		publishMempoolAdd(bus, removed)
+		publishMempoolAdd(bus, after)
+		close(mp.release)
+	}()
+
+	stream, err := cli.WatchMempool(
+		ctx,
+		connect.NewRequest(&submit.WatchMempoolRequest{}),
+	)
+	require.NoError(t, err)
+	var got []string
+	for _, want := range []mempool.MempoolTransaction{
+		older, during, removed, after, later,
+	} {
+		if want.Hash == later.Hash {
+			// Sent after the others, so a duplicate of during would arrive
+			// before it.
+			publishMempoolAdd(bus, later)
+		}
+		if !stream.Receive() {
+			t.Fatalf("WatchMempool ended after %v: %v", got, stream.Err())
+		}
+		got = append(got, hex.EncodeToString(stream.Msg().GetTx().GetRef()))
+	}
+	require.Equal(
+		t,
+		[]string{
+			older.Hash, during.Hash, removed.Hash, after.Hash, later.Hash,
+		},
+		got,
+	)
+}

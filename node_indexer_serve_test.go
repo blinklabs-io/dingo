@@ -85,8 +85,8 @@ func requireWriterStarted(
 
 // reserveAPIListeners binds one loopback listener per API port and returns a
 // listener factory that hands each to the server that asks for its address.
-// A port probed and released (freeLoopbackPort) can be taken by another test
-// before the server binds it, which fails the node's startup.
+// A port probed and released can be taken by another test before the server
+// binds it, which fails the node's startup.
 func reserveAPIListeners(
 	t *testing.T,
 	count int,
@@ -112,14 +112,6 @@ func reserveAPIListeners(
 		delete(reserved, address)
 		return l, nil
 	}
-}
-
-func freeLoopbackPort(t *testing.T) uint {
-	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	defer l.Close()
-	return uint(l.Addr().(*net.TCPAddr).Port) // #nosec G115 -- a TCP port
 }
 
 // TestNodeServesEveryAPIFromTheIndexerDB runs a node with the real
