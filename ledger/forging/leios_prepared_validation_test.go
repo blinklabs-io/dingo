@@ -24,7 +24,6 @@ import (
 	"github.com/blinklabs-io/dingo/internal/safedecode"
 	"github.com/blinklabs-io/dingo/utxoref"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
-	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	"github.com/stretchr/testify/require"
 )
@@ -89,13 +88,11 @@ func testDijkstraRankingLimits(
 ) *pparamsLimits {
 	t.Helper()
 	limits, err := extractPParamsLimits(&dijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			MaxTxSize:        maxTxSize,
-			MaxBlockBodySize: 1 << 20,
-			MaxBlockExUnits: lcommon.ExUnits{
-				Memory: math.MaxInt64,
-				Steps:  math.MaxInt64,
-			},
+		MaxTxSize:        maxTxSize,
+		MaxBlockBodySize: 1 << 20,
+		MaxBlockExUnits: lcommon.ExUnits{
+			Memory: math.MaxInt64,
+			Steps:  math.MaxInt64,
 		},
 		MaxRefScriptSizePerBlock: maxRefScriptSize,
 	})

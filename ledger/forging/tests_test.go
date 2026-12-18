@@ -5784,16 +5784,14 @@ func TestLeiosProductionPartitionsRankingTransactionsBeforeEndorserTransactions(
 	require.NoError(t, err)
 
 	pparams := &dijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			MaxTxSize:        16384,
-			MaxBlockBodySize: uint(len(oneTransactionBody)),
-			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-				Major: 12,
-			},
-			MaxBlockExUnits: lcommon.ExUnits{
-				Memory: math.MaxInt64,
-				Steps:  math.MaxInt64,
-			},
+		MaxTxSize:        16384,
+		MaxBlockBodySize: uint(len(oneTransactionBody)),
+		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+			Major: 12,
+		},
+		MaxBlockExUnits: lcommon.ExUnits{
+			Memory: math.MaxInt64,
+			Steps:  math.MaxInt64,
 		},
 		MaxEndorserBlockTxsSize:        1 << 20,
 		MaxEndorserBlockReferencesSize: 1 << 20,
