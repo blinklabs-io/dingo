@@ -464,3 +464,93 @@ func TestWriteTurboReportOmitsFailedProgramFromPartialReport(t *testing.T) {
 		t.Fatalf("partial report leaks corpus path: %s", reportJSON)
 	}
 }
+
+// bigSquareBody returns a program body for 3^(2^squarings), an integer of about
+// 1.6*2^squarings bits.
+func bigSquareBody(squarings int) string {
+	body := "(con integer 3)"
+	for range squarings {
+		body = "[(lam a [(builtin multiplyInteger) a a]) " + body + "]"
+	}
+	return body
+}
+
+func flatForBody(t *testing.T, body string) []byte {
+	t.Helper()
+	named, err := syn.Parse("(program 1.0.0 " + body + ")")
+	if err != nil {
+		t.Fatal(err)
+	}
+	program, err := syn.NameToDeBruijn(named)
+	if err != nil {
+		t.Fatal(err)
+	}
+	flat, err := syn.Encode(program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return flat
+}
+
+func measureTurboMemory(t *testing.T, body string) []turboSample {
+	t.Helper()
+	samples, err := measureTurboCase(turboCase{
+		version:       lang.LanguageVersionV2,
+		protocolMajor: 8,
+	}, flatForBody(t, body), 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return samples
+}
+
+func requireSameMemory(t *testing.T, samples []turboSample) {
+	t.Helper()
+	for _, sample := range samples[1:] {
+		if sample.memBytes != samples[0].memBytes {
+			t.Fatalf("samples disagree on memory: %+v", samples)
+		}
+	}
+}
+
+// The memory metric follows the process heap, which other tests in the
+// package would perturb, so these two tests never run in parallel.
+func TestMeasureTurboCaseMemoryExcludesTransientGarbage(t *testing.T) {
+	// Not t.Parallel: measures process-wide heap and changes the GC percent.
+	// 3^(2^18) is about 52 KiB; each square allocates ~100 KiB that is dead
+	// as soon as equalsInteger returns. 60 of them allocate ~6 MiB in total
+	// while the live heap stays near 150 KiB.
+	const rounds = 60
+	body := "(con bool True)"
+	for range rounds {
+		body = "[(lam b " + body + ") [(builtin equalsInteger) [(builtin multiplyInteger) x x] (con integer 0)]]"
+	}
+	body = "[(lam x " + body + ") " + bigSquareBody(18) + "]"
+	samples := measureTurboMemory(t, body)
+	got := samples[0].memBytes
+	if got > 1<<20 {
+		t.Fatalf("memory = %d bytes, want live heap (< 1 MiB) not cumulative allocation", got)
+	}
+	requireSameMemory(t, samples)
+}
+
+func TestMeasureTurboCaseMemoryCountsLiveData(t *testing.T) {
+	// Not t.Parallel: measures process-wide heap and changes the GC percent.
+	// Forty products of ~100 KiB are all still referenced by the final sum.
+	const kept = 40
+	sum := "(con integer 0)"
+	for i := range kept {
+		sum = "[(builtin addInteger) p" + strconv.Itoa(i) + " " + sum + "]"
+	}
+	body := sum
+	for i := kept - 1; i >= 0; i-- {
+		body = "[(lam p" + strconv.Itoa(i) + " " + body + ") [(builtin multiplyInteger) x x]]"
+	}
+	body = "[(lam x " + body + ") " + bigSquareBody(18) + "]"
+	samples := measureTurboMemory(t, body)
+	got := samples[0].memBytes
+	if got < 3<<20 {
+		t.Fatalf("memory = %d bytes, want at least the ~4 MiB kept live", got)
+	}
+	requireSameMemory(t, samples)
+}
