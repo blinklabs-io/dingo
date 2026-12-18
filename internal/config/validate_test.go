@@ -2755,6 +2755,319 @@ func TestValidateRefusesOneShotMithrilSyncWithExpiredAPIHistory(t *testing.T) {
 	)
 }
 
+func TestValidateMithrilSigner(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	file := func(name string) string {
+		path := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(path, []byte("key"), 0o600))
+		return path
+	}
+	kesKey := file("kes.skey")
+	kesKeyAlias := filepath.Join(dir, "kes-alias.skey")
+	require.NoError(t, os.Symlink(kesKey, kesKeyAlias))
+	opCert := file("op.cert")
+	coldVKey := file("cold.vkey")
+	enabled := func(c *Config) {
+		c.Mithril.Signer = MithrilSignerConfig{
+			Enabled:         true,
+			KESKey:          kesKey,
+			OperationalCert: opCert,
+			ColdVKey:        coldVKey,
+			STMKey:          filepath.Join(dir, "stm.key"),
+		}
+	}
+	tests := []struct {
+		name    string
+		modify  func(c *Config)
+		wantErr string
+	}{
+		{name: "enabled and complete", modify: func(*Config) {}},
+		{
+			name: "disabled ignores missing settings",
+			modify: func(c *Config) {
+				c.Mithril.Signer = MithrilSignerConfig{}
+			},
+		},
+		{
+			name: "missing settings",
+			modify: func(c *Config) {
+				c.Mithril.Signer.KESKey = ""
+				c.Mithril.Signer.STMKey = ""
+			},
+			wantErr: "missing required settings: [kesKey stmKey]",
+		},
+		{
+			name: "stm key inside the database path",
+			modify: func(c *Config) {
+				c.DatabasePath = dir
+			},
+			wantErr: "mithril.signer.stmKey must not be inside databasePath",
+		},
+		{
+			name: "kes key inside the database path",
+			modify: func(c *Config) {
+				c.DatabasePath = filepath.Dir(dir)
+			},
+			wantErr: "mithril.signer.kesKey must not be inside databasePath",
+		},
+		{
+			name: "key files beside the database path",
+			modify: func(c *Config) {
+				c.DatabasePath = filepath.Join(dir, "db")
+			},
+		},
+		{
+			name: "key file does not exist",
+			modify: func(c *Config) {
+				c.Mithril.Signer.ColdVKey = filepath.Join(dir, "absent")
+			},
+			wantErr: "invalid mithril.signer.coldVkey",
+		},
+		{
+			name: "https endpoint",
+			modify: func(c *Config) {
+				c.Mithril.Signer.AggregatorEndpoint = "https://aggregator.example/aggregator"
+			},
+		},
+		{
+			name: "endpoint rejects userinfo",
+			modify: func(c *Config) {
+				c.Mithril.Signer.AggregatorEndpoint = "https://user:pass@aggregator.example"
+			},
+			wantErr: "must not include userinfo, query, or fragment",
+		},
+		{
+			name: "endpoint rejects query and fragment",
+			modify: func(c *Config) {
+				c.Mithril.Signer.AggregatorEndpoint = "https://aggregator.example?token=x#section"
+			},
+			wantErr: "must not include userinfo, query, or fragment",
+		},
+		{
+			name: "endpoint without host",
+			modify: func(c *Config) {
+				c.Mithril.Signer.AggregatorEndpoint = "https:///aggregator"
+			},
+			wantErr: "mithril.signer.aggregatorEndpoint: must be a URL with a host",
+		},
+		{
+			name: "endpoint is not a URL",
+			modify: func(c *Config) {
+				c.Mithril.Signer.AggregatorEndpoint = "aggregator.example"
+			},
+			wantErr: "mithril.signer.aggregatorEndpoint",
+		},
+		{
+			name: "plain http endpoint",
+			modify: func(c *Config) {
+				c.Mithril.Signer.AggregatorEndpoint = "http://aggregator.example"
+			},
+			wantErr: "must use https",
+		},
+		{
+			name: "plain http endpoint with insecure http allowed",
+			modify: func(c *Config) {
+				c.Mithril.AllowInsecureHTTP = true
+				c.Mithril.Signer.AggregatorEndpoint = "http://aggregator.example"
+			},
+		},
+		{
+			name: "block producer sharing the key files",
+			modify: func(c *Config) {
+				c.BlockProducer = true
+				c.ShelleyVRFKey = "vrf.skey"
+				c.ShelleyKESKey = kesKey
+				c.ShelleyOperationalCertificate = dir + "/./op.cert"
+			},
+		},
+		{
+			name: "block producer sharing a symlinked KES key",
+			modify: func(c *Config) {
+				c.BlockProducer = true
+				c.ShelleyVRFKey = "vrf.skey"
+				c.ShelleyKESKey = kesKey
+				c.ShelleyOperationalCertificate = opCert
+				c.Mithril.Signer.KESKey = kesKeyAlias
+			},
+		},
+		{
+			name: "block producer with a different KES key",
+			modify: func(c *Config) {
+				c.BlockProducer = true
+				c.ShelleyVRFKey = "vrf.skey"
+				c.ShelleyKESKey = "/other/kes.skey"
+				c.ShelleyOperationalCertificate = opCert
+			},
+			wantErr: "mithril.signer.kesKey",
+		},
+		{
+			name: "block producer with a different operational certificate",
+			modify: func(c *Config) {
+				c.BlockProducer = true
+				c.ShelleyVRFKey = "vrf.skey"
+				c.ShelleyKESKey = kesKey
+				c.ShelleyOperationalCertificate = "/other/op.cert"
+			},
+			wantErr: "mithril.signer.operationalCert",
+		},
+		{
+			name: "different key files without a block producer",
+			modify: func(c *Config) {
+				c.ShelleyKESKey = "/other/kes.skey"
+			},
+		},
+		{
+			name: "key path is a directory",
+			modify: func(c *Config) {
+				c.Mithril.Signer.ColdVKey = dir
+			},
+			wantErr: "invalid mithril.signer.coldVkey",
+		},
+		{
+			name: "bootstrap aggregator used by the signer must use https",
+			modify: func(c *Config) {
+				c.Mithril.AggregatorURL = "http://aggregator.example"
+			},
+			wantErr: "invalid mithril.aggregatorUrl: must use https",
+		},
+		{
+			name: "bootstrap aggregator used by the signer rejects a query",
+			modify: func(c *Config) {
+				c.Mithril.AggregatorURL = "https://aggregator.example?x=1"
+			},
+			wantErr: "invalid mithril.aggregatorUrl: must not include",
+		},
+		{
+			name: "signer endpoint takes precedence over bootstrap aggregator",
+			modify: func(c *Config) {
+				c.Mithril.AggregatorURL = "http://aggregator.example"
+				c.Mithril.Signer.AggregatorEndpoint = "https://aggregator.example"
+			},
+		},
+		{
+			name: "block producer pools include the signer's pool",
+			modify: func(c *Config) {
+				c.BlockProducer = true
+				c.BlockProducerPools = []BlockProducerPool{
+					{
+						ShelleyVRFKey:                 "vrf1.skey",
+						ShelleyKESKey:                 "/other/kes.skey",
+						ShelleyOperationalCertificate: "/other/op.cert",
+					},
+					{
+						ShelleyVRFKey:                 "vrf2.skey",
+						ShelleyKESKey:                 kesKey,
+						ShelleyOperationalCertificate: opCert,
+					},
+				}
+			},
+		},
+		{
+			name: "block producer pools without the signer's pool",
+			modify: func(c *Config) {
+				c.BlockProducer = true
+				c.BlockProducerPools = []BlockProducerPool{{
+					ShelleyVRFKey:                 "vrf1.skey",
+					ShelleyKESKey:                 "/other/kes.skey",
+					ShelleyOperationalCertificate: "/other/op.cert",
+				}}
+			},
+			wantErr: "one block producer pool",
+		},
+		{
+			name: "signer key and certificate from two different pools",
+			modify: func(c *Config) {
+				c.BlockProducer = true
+				c.BlockProducerPools = []BlockProducerPool{
+					{
+						ShelleyVRFKey:                 "vrf1.skey",
+						ShelleyKESKey:                 kesKey,
+						ShelleyOperationalCertificate: "/other/op.cert",
+					},
+					{
+						ShelleyVRFKey:                 "vrf2.skey",
+						ShelleyKESKey:                 "/other/kes.skey",
+						ShelleyOperationalCertificate: opCert,
+					},
+				}
+			},
+			wantErr: "one block producer pool",
+		},
+		{
+			name: "block producer keeps its KES key in a local agent",
+			modify: func(c *Config) {
+				c.BlockProducer = true
+				c.ShelleyVRFKey = "vrf.skey"
+				c.ShelleyKESAgentSocket = "/run/kes-agent.sock"
+				c.ShelleyOperationalCertificate = opCert
+			},
+			wantErr: "one block producer pool",
+		},
+		{
+			name: "block producer signs through a remote agent",
+			modify: func(c *Config) {
+				c.BlockProducer = true
+				c.BlockProducerPools = []BlockProducerPool{{
+					ShelleyVRFKey:                 "vrf1.skey",
+					ShelleyKESAgentAddress:        "agent.example:3000",
+					ShelleyOperationalCertificate: opCert,
+				}}
+			},
+			wantErr: "one block producer pool",
+		},
+		{
+			name: "pool missing its paths is left to producer validation",
+			modify: func(c *Config) {
+				c.BlockProducer = true
+				c.ShelleyVRFKey = "vrf.skey"
+			},
+			wantErr: "missing required key paths",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := validTestConfig()
+			enabled(cfg)
+			tt.modify(cfg)
+			err := cfg.validate(cfg.RunMode, minUnprivilegedPort)
+			if tt.wantErr == "" {
+				assert.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantErr)
+		})
+	}
+}
+
+func TestSameFilePathResolvesRelativePaths(t *testing.T) {
+	t.Parallel()
+	cwd, err := os.Getwd()
+	require.NoError(t, err)
+	require.True(t, sameFilePath("validate.go", filepath.Join(cwd, "validate.go")))
+}
+
+// Only a serving node runs the signer, so a one-shot command sharing the
+// configuration does not fail on signer settings it never loads.
+func TestValidateMithrilSignerOnlyWhenServing(t *testing.T) {
+	t.Parallel()
+	cfg := validTestConfig()
+	cfg.Mithril.Signer = MithrilSignerConfig{Enabled: true}
+	require.ErrorContains(
+		t,
+		cfg.validate(RunModeServe, minUnprivilegedPort),
+		"mithril.signer enabled but missing required settings",
+	)
+	cfg = validTestConfig()
+	cfg.Mithril.Signer = MithrilSignerConfig{Enabled: true}
+	err := cfg.validate(RunModeMithril, minUnprivilegedPort)
+	if err != nil {
+		assert.NotContains(t, err.Error(), "mithril.signer")
+	}
+}
+
 func TestValidateAcceptsMithrilAggregatorCloseStakeFraction(t *testing.T) {
 	t.Parallel()
 	for _, fraction := range []float64{0, 0.5, 1} {
@@ -2765,4 +3078,18 @@ func TestValidateAcceptsMithrilAggregatorCloseStakeFraction(t *testing.T) {
 			cfg.validate(RunModeMithrilServe, minUnprivilegedPort),
 			"fraction %v", fraction)
 	}
+}
+
+func TestPathInsideResolvesMissingFileBelowSymlinkedDirectory(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	realDir := filepath.Join(root, "real")
+	require.NoError(t, os.Mkdir(realDir, 0o750))
+	linkDir := filepath.Join(root, "link")
+	require.NoError(t, os.Symlink(realDir, linkDir))
+	missing := filepath.Join(linkDir, "not-created-yet.key")
+
+	assert.True(t, pathInside(missing, realDir))
+	assert.True(t, sameFilePath(missing, filepath.Join(realDir, "not-created-yet.key")))
+	assert.False(t, pathInside(missing, filepath.Join(root, "elsewhere")))
 }
