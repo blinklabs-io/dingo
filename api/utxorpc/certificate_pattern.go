@@ -23,6 +23,8 @@ import (
 )
 
 // Certificate pattern matching notes (utxorpc Cardano TxPattern.has_certificate):
+//   - A pattern with no certificate type set matches any certificate, so it
+//     selects every transaction that carries one.
 //   - Empty nested messages (no populated inner fields) mean “match this
 //     certificate type only” (e.g. any stake delegation, any pool retirement).
 //   - StakeDelegationPattern: optional stake_credential and pool_keyhash; when
@@ -44,12 +46,15 @@ func (u *Utxorpc) txPatternMatchHasCertificate(
 	tx gledger.Transaction,
 	pat *cardano.CertificatePattern,
 ) predOutcome {
-	if pat == nil || pat.GetCertificateType() == nil {
+	if pat == nil {
 		return predUnevaluable
 	}
 	certs := tx.Certificates()
 	if len(certs) == 0 {
 		return predNoMatch
+	}
+	if pat.GetCertificateType() == nil {
+		return predMatch
 	}
 	var sawUnevaluable bool
 	for _, c := range certs {
