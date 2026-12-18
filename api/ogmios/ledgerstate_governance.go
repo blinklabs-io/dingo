@@ -643,14 +643,15 @@ func drepKey(drep lcommon.Drep) string {
 	return string(rune('0'+drep.Type)) + string(drep.Credential)
 }
 
-// compareDReps follows the ledger's derived Ord DRep: credentials, script
-// before key, then AlwaysAbstain, then AlwaysNoConfidence.
+// compareDReps follows the ledger's derived Ord DRep, which takes the
+// constructor order: key hashes, script hashes, AlwaysAbstain, then
+// AlwaysNoConfidence. Unlike Credential's, it puts keys before scripts.
 func compareDReps(a, b lcommon.Drep) int {
 	rank := func(d lcommon.Drep) int {
 		switch d.Type {
-		case lcommon.DrepTypeScriptHash:
-			return 0
 		case lcommon.DrepTypeAddrKeyHash:
+			return 0
+		case lcommon.DrepTypeScriptHash:
 			return 1
 		case lcommon.DrepTypeAbstain:
 			return 2

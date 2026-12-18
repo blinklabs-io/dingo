@@ -327,14 +327,14 @@ func TestDelegateRepresentativesMergeAsOgmiosDoes(t *testing.T) {
 			`","from":"` + from + `"}`
 	}
 	s.requireResult("queryLedgerState/delegateRepresentatives", `{}`, `[
-		{"type":"registered","id":"`+govHex(2, 28)+`","from":"script",
-		 "mandate":{"epoch":21},"deposit":{"ada":{"lovelace":500}},
-		 "stake":{"ada":{"lovelace":0}},"delegators":[`+delegator(delegatorA)+`]},
 		{"type":"registered","id":"`+govHex(1, 28)+`","from":"verificationKey",
 		 "mandate":{"epoch":20},"deposit":{"ada":{"lovelace":500}},
 		 "stake":{"ada":{"lovelace":70}},
 		 "metadata":{"url":"`+metadata.Url+`","hash":"`+govHex(4, 32)+`"},
 		 "delegators":[`+delegator(delegatorB)+`,`+delegator(delegatorA)+`]},
+		{"type":"registered","id":"`+govHex(2, 28)+`","from":"script",
+		 "mandate":{"epoch":21},"deposit":{"ada":{"lovelace":500}},
+		 "stake":{"ada":{"lovelace":0}},"delegators":[`+delegator(delegatorA)+`]},
 		{"type":"abstain","stake":{"ada":{"lovelace":0}},"delegators":[]},
 		{"type":"noConfidence","stake":{"ada":{"lovelace":0}},
 		 "delegators":[`+delegator(delegatorB)+`]}
