@@ -6383,13 +6383,9 @@ func (ls *LedgerState) persistSyntheticV2CostModel(
 }
 
 // markRealV2CostModelObserved durably records that real (non-synthetic)
-// PlutusV2 cost-model data was confirmed written as of epoch, both the
-// boolean marker (persistSyntheticV2CostModel) and the epoch it happened at
-// (database.SyntheticV2CostModelClearedEpochSyncKey, set through the
-// LedgerDB) -- the latter is what lets a rollback tell whether it crosses
-// back before this confirmation and so must undo it.
-// Both writes share the caller's txn so they commit together with the
-// pparams write they describe.
+// PlutusV2 cost-model data was confirmed written as of epoch. It sets the
+// synthetic marker to false and records the earliest confirmed epoch once.
+// Marker writes share the caller's transaction with the protocol parameters.
 func (ls *LedgerState) markRealV2CostModelObserved(
 	epoch uint64,
 	txn ledgerdb.Txn,
@@ -6397,17 +6393,8 @@ func (ls *LedgerState) markRealV2CostModelObserved(
 	if err := ls.persistSyntheticV2CostModel(false, txn); err != nil {
 		return err
 	}
-	// First-confirmation-wins: only write the cleared-epoch marker if none
-	// is recorded yet. A chain can enact more than one real PlutusV2
-	// cost-model update over its life; overwriting the marker on every
-	// later one would make a rollback
-	// reset the marker to synthetic when it that crosses back past
-	// only the LATEST update but not an EARLIER one -- the earlier real
-	// value still survives on the truncated chain and must not be reported
-	// as synthetic. Keeping the earliest confirmed epoch is correct for
-	// every subsequent comparison: "some real data was confirmed at or
-	// before this epoch" only gets stronger as more updates land, never
-	// weaker.
+	// Keep the first confirmation so a rollback that removes a later
+	// update still recognizes the earlier real model.
 	marker, err := ls.ledgerDB().GetSyncState(
 		database.SyntheticV2CostModelClearedEpochSyncKey, txn,
 	)
