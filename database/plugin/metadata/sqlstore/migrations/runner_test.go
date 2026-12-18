@@ -796,7 +796,7 @@ func TestNormalizeColumnDefaultPreservesPostgresStringLiteral(t *testing.T) {
 func TestAddColumnPatternMatchesShippedMigrations(t *testing.T) {
 	t.Parallel()
 	// The ADD COLUMN statements each dialect's shipped registry contains.
-	const shippedAddColumns = 44
+	const shippedAddColumns = 47
 	// The replay guard compares the type the statement declares with the type
 	// the live schema reports, so every shipped ADD COLUMN has to declare a
 	// type whose two spellings are already known to agree after

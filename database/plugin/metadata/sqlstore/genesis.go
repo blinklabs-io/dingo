@@ -220,6 +220,9 @@ WHERE NOT EXISTS (
 		}
 		refs = append(refs, models.NewStakeCredentialRef(tag, stakeKey))
 	}
+	if err := s.refreshDRepDelegationPositions(ctx, db, refs); err != nil {
+		return err
+	}
 	return s.refreshRewardLiveStakeRefs(ctx, db, refs, 0)
 }
 
