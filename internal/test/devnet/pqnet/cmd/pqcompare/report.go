@@ -85,6 +85,9 @@ type stats struct {
 	// confirmed is the set of transactions some node's mempool dropped as
 	// included in a block.
 	confirmed map[string]bool
+	// includedAt is when a transaction first left any node's mempool as
+	// included, which is when the network first carried it.
+	includedAt map[string]time.Time
 }
 
 type nodeStats struct {
@@ -104,6 +107,7 @@ func collect(r *run) *stats {
 		rows:       map[string]summary{},
 		perNode:    map[string]*nodeStats{},
 		confirmed:  map[string]bool{},
+		includedAt: map[string]time.Time{},
 	}
 	for _, n := range r.nodes {
 		for _, size := range n.certBytes {
@@ -145,6 +149,9 @@ func collect(r *run) *stats {
 			case "included":
 				for _, id := range ids {
 					st.confirmed[id] = true
+					if t, ok := st.includedAt[id]; !ok || s.start.Before(t) {
+						st.includedAt[id] = s.start
+					}
 					if t0, ok := admitted[id]; ok {
 						st.add("mempool to block (ms)", ms(s.start.Sub(t0)))
 						delete(admitted, id)

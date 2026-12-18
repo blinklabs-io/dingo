@@ -145,6 +145,9 @@ func writeGenesis(
 	} else {
 		delete(shelley, "pqCrypto")
 	}
+	if cfg.maxBlockBodySize > 0 {
+		params["maxBlockBodySize"] = cfg.maxBlockBodySize
+	}
 	if err := writeJSON(filepath.Join(dir, "shelley-genesis.json"), shelley); err != nil {
 		return err
 	}

@@ -43,6 +43,10 @@ func main() {
 	flag.StringVar(&cfg.dir, "dir", "", "run directory holding net/ and sock/ (required)")
 	flag.Float64Var(&cfg.rate, "rate", 5, "transactions per second across all nodes")
 	flag.IntVar(&cfg.lanes, "lanes", 32, "independent UTxO chains the faucet is split into")
+	flag.IntVar(
+		&cfg.workers, "workers", 1,
+		"concurrent submitters per node, each on its own connection; one submits at most as fast as the node answers",
+	)
 	flag.IntVar(&cfg.payload, "payload", 0, "bytes of metadata added to every transaction")
 	flag.StringVar(
 		&cfg.nodes, "nodes", "pool1,pool2,pool3,relay",
@@ -58,7 +62,7 @@ func main() {
 	)
 	flag.DurationVar(&cfg.duration, "duration", 0, "stop after this long (0 runs until signalled)")
 	flag.Parse()
-	if cfg.dir == "" || cfg.rate <= 0 || cfg.lanes < 1 || cfg.payload < 0 {
+	if cfg.dir == "" || cfg.rate <= 0 || cfg.lanes < 1 || cfg.workers < 1 || cfg.payload < 0 {
 		flag.Usage()
 		os.Exit(2)
 	}
@@ -76,6 +80,7 @@ type pumpConfig struct {
 	dir       string
 	rate      float64
 	lanes     int
+	workers   int
 	payload   int
 	nodes     string
 	wait      time.Duration

@@ -109,8 +109,8 @@ func run(ctx context.Context, cfg pumpConfig) error {
 	if n.pq {
 		mode = "post-quantum"
 	}
-	fmt.Printf("pump: %s network, %.2f tx/s, %d lanes, %d payload bytes, nodes %s\n",
-		mode, cfg.rate, cfg.lanes, cfg.payload, cfg.nodes)
+	fmt.Printf("pump: %s network, %.2f tx/s, %d lanes, %d workers per node, %d payload bytes, nodes %s\n",
+		mode, cfg.rate, cfg.lanes, cfg.workers, cfg.payload, cfg.nodes)
 
 	if err := p.waitForChain(ctx); err != nil {
 		return err
@@ -134,7 +134,16 @@ func run(ctx context.Context, cfg pumpConfig) error {
 	}
 	var wg sync.WaitGroup
 	for i := range p.conns {
-		wg.Go(func() { p.worker(ctx, i) })
+		for w := range cfg.workers {
+			// A submission waits for the node's verdict, so each worker
+			// beyond the first needs a connection of its own to overlap them.
+			conn := p.conns[i]
+			if w > 0 {
+				conn = &nodeConn{socket: conn.socket, magic: n.magic}
+				defer conn.close(ctx)
+			}
+			wg.Go(func() { p.worker(ctx, i, conn) })
+		}
 	}
 	wg.Go(func() { p.resyncLoop(ctx) })
 	tick := time.NewTicker(time.Second)
@@ -246,20 +255,19 @@ func (p *pump) waitForSplit(ctx context.Context, id [32]byte) bool {
 	return true
 }
 
-func (p *pump) worker(ctx context.Context, idx int) {
-	// Each node carries an equal share of the rate, unless the lanes all sit
-	// on the first node.
-	workers := float64(len(p.conns))
+func (p *pump) worker(ctx context.Context, idx int, conn *nodeConn) {
+	// Each worker carries an equal share of the rate, unless the lanes all
+	// sit on the first node and only its workers run.
+	workers := float64(len(p.conns) * p.cfg.workers)
 	if !p.chained {
 		if idx != 0 {
 			return
 		}
-		workers = 1
+		workers = float64(p.cfg.workers)
 	}
 	interval := time.Duration(float64(time.Second) * workers / p.cfg.rate)
 	tick := time.NewTicker(interval)
 	defer tick.Stop()
-	conn := p.conns[idx]
 	for {
 		select {
 		case <-ctx.Done():

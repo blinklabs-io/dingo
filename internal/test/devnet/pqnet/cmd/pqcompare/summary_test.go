@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -121,6 +122,39 @@ func TestSummaryCountsIncludedTransactionsAndThroughput(t *testing.T) {
 	requireRow(t, report, "| Transactions included (%) |", "| 50.0 |")
 	// 3 transactions over the fixture's 60-second run.
 	requireRow(t, report, "| Included throughput (tx/s) |", "| 0.05 |")
+}
+
+func TestThroughputCountsFirstInclusionInTheSecondHalfAndBestMinute(t *testing.T) {
+	t.Parallel()
+	start := time.Unix(1_000_000, 0)
+	st := &stats{
+		run:        &run{meta: runMeta{Duration: 600, SystemStart: start.Unix()}},
+		includedAt: map[string]time.Time{},
+	}
+	add := func(id string, at time.Duration) { st.includedAt[id] = start.Add(at) }
+	// First half: a burst of 4 within 30 s, which is the best minute.
+	for i, at := range []time.Duration{100, 110, 120, 130} {
+		add("a"+strconv.Itoa(i), at*time.Second)
+	}
+	// Second half, from 300 s up to 600 s: 3 transactions, and one after the
+	// run that does not count.
+	for i, at := range []time.Duration{300, 450, 599, 600} {
+		add("b"+strconv.Itoa(i), at*time.Second)
+	}
+
+	v, ok := st.secondHalfThroughput()
+	require.True(t, ok)
+	require.InDelta(t, 3.0/300, v, 1e-9)
+
+	v, ok = st.peakThroughput(time.Minute)
+	require.True(t, ok)
+	require.InDelta(t, 4.0/60, v, 1e-9)
+
+	st.run.meta.SystemStart = 0
+	_, ok = st.secondHalfThroughput()
+	require.False(t, ok, "without a start time the halves are unknown")
+	_, ok = (&stats{run: st.run, includedAt: map[string]time.Time{}}).peakThroughput(time.Minute)
+	require.False(t, ok)
 }
 
 func TestAuthShareCountsHeadersLargerByTheColdKeyAndSignature(t *testing.T) {

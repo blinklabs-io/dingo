@@ -45,10 +45,13 @@ const devnetMnemonic = "abandon abandon abandon abandon abandon abandon " +
 const vrfParamsSeedHex = "64696e676f2d70712d6465766e65742d6c61762d706172616d732d7631000000"
 
 // poolStakeLovelace and faucetLovelace fund the genesis stake of each pool
-// and the faucet.
+// and the faucet. The faucet pays every fee of a run: about 0.16 ADA per
+// classical transaction, so a capacity run carrying 1,000 tx/s for half an
+// hour spends about 300,000 ADA. Together they stay under the genesis
+// maxLovelaceSupply of 2,000,000 ADA.
 const (
 	poolStakeLovelace = 300_000_000_000
-	faucetLovelace    = 300_000_000_000
+	faucetLovelace    = 1_000_000_000_000
 )
 
 type config struct {
@@ -90,6 +93,9 @@ type config struct {
 	// for small transactions to fill an endorser block.
 	ebTxsSize        uint64
 	ebReferencesSize uint64
+	// maxBlockBodySize replaces the genesis maxBlockBodySize when non-zero,
+	// in either mode.
+	maxBlockBodySize uint64
 	// kesScheme selects the KES scheme of the pools' hot keys and headers:
 	// empty for Sum6KES-FN-DSA-512, kesHashedCompact for the hashed compact
 	// variant. It needs pq.

@@ -239,6 +239,18 @@ func TestGenerateWritesTheEndorserBlockSizeLimits(t *testing.T) {
 	require.Equal(t, template["maxEndorserBlockReferencesSize"], dijkstra["maxEndorserBlockReferencesSize"])
 }
 
+func TestGenerateWritesTheBlockBodySizeInEitherMode(t *testing.T) {
+	t.Parallel()
+	for _, pq := range []bool{false, true} {
+		out := t.TempDir()
+		cfg := testConfig(out, pq, false)
+		cfg.maxBlockBodySize = 208_000
+		require.NoError(t, generate(cfg))
+		_, params := shelleyParams(t, out)
+		require.InDelta(t, 208_000, params["maxBlockBodySize"], 0, "pq=%v", pq)
+	}
+}
+
 func TestGenerateRejectsAnEpochInsideTheStabilisationWindow(t *testing.T) {
 	t.Parallel()
 	// 4k/f = 4*10/0.05 = 800 slots, longer than the 200-slot epoch.

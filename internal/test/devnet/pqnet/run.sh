@@ -21,6 +21,7 @@
 #   ./run.sh [-d DIR] [-p BASE_PORT] [-t SECONDS] [-q 0|1] [-l 0|1] [-V 0|1]
 #            [-r RATE] [-f COEFF] [-k K] [-e SLOTS] [-b BYTES] [-m BYTES]
 #            [-B BINDIR] [-K SLOTS] [-R PERIOD] [-C 0|1] [-o 0|1] [-T 0|1|2]
+#            [-X BYTES] [-W WORKERS] [-N LANES]
 #
 #   -q 1|0  post-quantum (default 1) or classical VRF, KES and OpCert
 #   -l 0|1  Leios off (default 0) or on
@@ -47,6 +48,13 @@
 #   -m BYTES maxEndorserBlockReferencesSize with -l 1 (default 524288; 0 keeps
 #           the template's 40000). Each transaction takes about 34 bytes of it,
 #           so 40000 caps an endorser block at about 1,170 transactions.
+#   -X BYTES maxBlockBodySize (default 0: 262144 with -q 1, the template's
+#           65536 with -q 0)
+#   -W WORKERS concurrent pqpump submitters per node (default 1). One
+#           submitter waits for each answer, so rates above a few hundred tx/s
+#           need more.
+#   -N LANES UTxO chains pqpump splits the faucet into (default 32). Deep
+#           chains of unconfirmed spends slow a high-rate run.
 #   -B BINDIR use prebuilt dingo, pqpump and pqnet binaries from BINDIR instead
 #           of building them, for a host without Go. BINDIR/build.env sets
 #           COMMIT, DIRTY and GO_VERSION for run.json. The generator still
@@ -108,10 +116,13 @@ ROTATE_KES_PERIOD=0
 COMPACT_KES=0
 OPCERT_REUSE=0
 TACHYS=0
+MAX_BLOCK_BODY_SIZE=0
+PUMP_WORKERS=1
+PUMP_LANES=32
 SCRAPE_INTERVAL=10
 SAMPLE_INTERVAL=5
 
-while getopts "d:p:t:q:l:V:r:f:k:e:b:m:B:K:R:C:o:T:" opt; do
+while getopts "d:p:t:q:l:V:r:f:k:e:b:m:B:K:R:C:o:T:X:W:N:" opt; do
 	case "${opt}" in
 	d) RUN_DIR="${OPTARG}" ;;
 	p) BASE_PORT="${OPTARG}" ;;
@@ -131,6 +142,9 @@ while getopts "d:p:t:q:l:V:r:f:k:e:b:m:B:K:R:C:o:T:" opt; do
 	C) COMPACT_KES="${OPTARG}" ;;
 	o) OPCERT_REUSE="${OPTARG}" ;;
 	T) TACHYS="${OPTARG}" ;;
+	X) MAX_BLOCK_BODY_SIZE="${OPTARG}" ;;
+	W) PUMP_WORKERS="${OPTARG}" ;;
+	N) PUMP_LANES="${OPTARG}" ;;
 	*) exit 2 ;;
 	esac
 done
@@ -191,6 +205,14 @@ LEIOS_VOTES_FLAG=""
 if [[ "${LEIOS_VOTES}" == 1 ]]; then
 	LEIOS_VOTES_NAME=fn-dsa-512
 	LEIOS_VOTES_FLAG=fn-dsa-512
+fi
+if ! [[ "${MAX_BLOCK_BODY_SIZE}" =~ ^[0-9]+$ ]]; then
+	echo "run.sh: -X takes a size in bytes" >&2
+	exit 2
+fi
+if ! [[ "${PUMP_WORKERS}" =~ ^[1-9][0-9]*$ && "${PUMP_LANES}" =~ ^[1-9][0-9]*$ ]]; then
+	echo "run.sh: -W and -N take a positive count" >&2
+	exit 2
 fi
 if ! [[ "${EB_TXS_SIZE}" =~ ^[0-9]+$ && "${EB_REFERENCES_SIZE}" =~ ^[0-9]+$ ]]; then
 	echo "run.sh: -b and -m take a size in bytes" >&2
@@ -272,6 +294,7 @@ fi
 		-active-slots-coeff "${COEFF}" -security-param "${SECURITY_PARAM}" \
 		-epoch-length "${EPOCH_LENGTH}" \
 		-eb-txs-size "${EB_TXS_SIZE}" -eb-references-size "${EB_REFERENCES_SIZE}" \
+		-max-block-body-size "${MAX_BLOCK_BODY_SIZE}" \
 		-slots-per-kes-period "${SLOTS_PER_KES_PERIOD}" \
 		-rotate-kes-period "${ROTATE_KES_PERIOD}")
 # Slots are one second, so a KES period begins SLOTS_PER_KES_PERIOD seconds
@@ -355,6 +378,9 @@ write_run_json() {
   "epoch_length": ${EPOCH_LENGTH},
   "eb_txs_size": ${EB_TXS_SIZE},
   "eb_references_size": ${EB_REFERENCES_SIZE},
+  "max_block_body_size": ${MAX_BLOCK_BODY_SIZE},
+  "pump_workers": ${PUMP_WORKERS},
+  "pump_lanes": ${PUMP_LANES},
   "slots_per_kes_period": ${SLOTS_PER_KES_PERIOD},
   "rotate_kes_period": ${ROTATE_KES_PERIOD},
   "system_start": ${SYSTEM_START},
@@ -424,6 +450,7 @@ PUMP_PID=""
 if [[ "${RATE}" != 0 && "${RATE}" != 0.0 ]]; then
 	# The pump waits for the first block itself, so start it with the nodes.
 	"${RUN_DIR}/bin/pqpump" -dir "${RUN_DIR}" -rate "${RATE}" \
+		-workers "${PUMP_WORKERS}" -lanes "${PUMP_LANES}" \
 		>"${RUN_DIR}/logs/pump.log" 2>&1 &
 	PUMP_PID="$!"
 	helpers+=("${PUMP_PID}")

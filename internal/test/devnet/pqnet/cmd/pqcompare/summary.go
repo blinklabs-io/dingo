@@ -25,6 +25,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // group is one scenario's repeated runs, averaged together in the summary.
@@ -139,6 +140,10 @@ func headline(st *stats) []metric {
 		add("Transactions included", float64(len(st.confirmed)), true)
 		add("Transactions included (%)", 100*float64(len(st.confirmed))/p.submitted, p.submitted > 0)
 		add("Included throughput (tx/s)", float64(len(st.confirmed))/float64(r.meta.Duration), r.meta.Duration > 0)
+		v, ok = st.secondHalfThroughput()
+		add("Included throughput, second half (tx/s)", v, ok)
+		v, ok = st.peakThroughput(time.Minute)
+		add("Included throughput, best minute (tx/s)", v, ok)
 	}
 	v, ok = pct(st.rows["mempool to block (ms)"], 50)
 	add("Mempool to block, p50 (s)", v/1000, ok)
@@ -429,4 +434,47 @@ func authShare(sizes summary) (float64, bool) {
 		}
 	}
 	return 100 * float64(with) / float64(len(sizes)), true
+}
+
+// secondHalfThroughput is the transactions first included in the second half
+// of the run per second of it. The first half carries the pump's start and
+// the first epoch, so under a load above capacity the second half is what the
+// network sustains.
+func (st *stats) secondHalfThroughput() (float64, bool) {
+	r := st.run
+	if r.meta.Duration <= 0 || r.meta.SystemStart == 0 {
+		return 0, false
+	}
+	half := time.Duration(r.meta.Duration) * time.Second / 2
+	from := time.Unix(r.meta.SystemStart, 0).Add(half)
+	until := from.Add(half)
+	n := 0
+	for _, t := range st.includedAt {
+		if !t.Before(from) && t.Before(until) {
+			n++
+		}
+	}
+	return float64(n) / half.Seconds(), true
+}
+
+// peakThroughput is the most transactions first included in any window of
+// the given length, per second. Windows start at each inclusion time, so the
+// peak does not depend on where a fixed grid happens to fall.
+func (st *stats) peakThroughput(window time.Duration) (float64, bool) {
+	if len(st.includedAt) == 0 {
+		return 0, false
+	}
+	ts := make([]time.Time, 0, len(st.includedAt))
+	for _, t := range st.includedAt {
+		ts = append(ts, t)
+	}
+	slices.SortFunc(ts, time.Time.Compare)
+	best, j := 0, 0
+	for i := range ts {
+		for j < len(ts) && ts[j].Before(ts[i].Add(window)) {
+			j++
+		}
+		best = max(best, j-i)
+	}
+	return float64(best) / window.Seconds(), true
 }

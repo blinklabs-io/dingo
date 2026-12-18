@@ -91,6 +91,10 @@ func main() {
 		"maxEndorserBlockTxsSize in bytes (0: keep the Leios Dijkstra genesis value)",
 	)
 	flag.Uint64Var(
+		&cfg.maxBlockBodySize, "max-block-body-size", 0,
+		"maxBlockBodySize in bytes (0: 262144 for a post-quantum network, the template's for a classical one)",
+	)
+	flag.Uint64Var(
 		&cfg.ebReferencesSize, "eb-references-size", 0,
 		"maxEndorserBlockReferencesSize in bytes (0: keep the Leios Dijkstra genesis value)",
 	)
