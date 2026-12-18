@@ -24,6 +24,7 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/dingo/event"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
@@ -229,4 +230,38 @@ func TestMempool_SizeBytes_TracksRetainedBytes(t *testing.T) {
 			require.Zero(t, svc.SizeBytes())
 		})
 	}
+}
+
+// An admitted transaction's add event carries the admission number its pool
+// entry holds, and the next admission takes a higher one.
+func TestMempool_AddEventCarriesAdmissionSeq(t *testing.T) {
+	t.Parallel()
+	m := newTestMempoolWithValidator(t, newMockValidator())
+	defer m.Stop(context.Background())
+	m.Lock()
+	m.nextSeq = 41
+	m.Unlock()
+
+	events := make(chan AddTransactionEvent, 1)
+	m.eventBus.SubscribeFunc(
+		AddTransactionEventType,
+		func(evt event.Event) {
+			if e, ok := evt.Data.(AddTransactionEvent); ok {
+				events <- e
+			}
+		},
+	)
+	require.NoError(t, m.AddTransaction(
+		context.Background(), uint(conway.EraIdConway), getTestTxBytes(t),
+	))
+
+	got := testutil.RequireReceive(t, events, testutil.AsyncWait, "add event")
+	pool, _ := m.TransactionsBounded(0, 0)
+	require.Len(t, pool, 1)
+	require.Equal(t, uint64(41), pool[0].Seq)
+	require.Equal(t, pool[0].Seq, got.Seq)
+	require.Equal(t, pool[0].Hash, got.Hash)
+	m.RLock()
+	defer m.RUnlock()
+	require.Equal(t, uint64(42), m.nextSeq)
 }

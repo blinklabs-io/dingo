@@ -83,6 +83,8 @@ type AddTransactionEvent struct {
 	Hash string
 	Body []byte
 	Type uint
+	// Seq is the transaction's admission number, MempoolTransaction.Seq.
+	Seq uint64
 }
 
 type RemoveTransactionEvent struct {
@@ -108,10 +110,13 @@ type MempoolTransaction struct {
 	// outputBytes is the CBOR the UTxO overlay retains with the decoded
 	// outputs of this transaction, which decoding copies out of Cbor.
 	outputBytes int64
-	// addresses are the addresses the pool indexes this transaction under,
-	// and seq orders transactions by admission.
+	// Seq numbers the transaction in admission order. It increases with
+	// every admission and is never reused, so a reader that holds the
+	// highest Seq of a snapshot can tell which AddTransactionEvent the
+	// snapshot already holds.
+	Seq uint64
+	// addresses are the addresses the pool indexes this transaction under.
 	addresses []string
-	seq       uint64
 }
 
 // retainedBytes is what the pool charges this transaction against its
@@ -3139,7 +3144,7 @@ func (m *Mempool) addTransactionAttempt(
 				ReferenceScriptsBytes: measures.referenceScriptsBytes,
 				outputBytes:           outputBytes,
 				addresses:             addresses,
-				seq:                   m.nextSeq,
+				Seq:                   m.nextSeq,
 			}
 			m.nextSeq++
 			m.transactions = append(m.transactions, tx)
@@ -3178,6 +3183,7 @@ func (m *Mempool) addTransactionAttempt(
 						Hash: txHash,
 						Type: txType,
 						Body: slices.Clone(txBytes),
+						Seq:  tx.Seq,
 					},
 				)
 				addEvent = &evt
