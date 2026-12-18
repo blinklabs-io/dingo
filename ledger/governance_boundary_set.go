@@ -63,28 +63,28 @@ func (ls *LedgerState) saveGovernanceBoundarySnapshot(
 }
 
 // boundarySnapshot returns the boundary snapshot of epoch as a rollback to
-// *asOf would leave it, or as it is now when asOf is nil. ok is false when
-// the live UTxO set does not hold it.
+// *asOf would leave it, or as it is now when asOf is nil. It is nil when the
+// live UTxO set does not hold it.
 func (ls *LedgerState) boundarySnapshot(
 	epoch models.Epoch,
 	asOf *uint64,
-) (*models.GovernanceBoundarySnapshot, bool, error) {
+) (*models.GovernanceBoundarySnapshot, error) {
 	if r := ls.governanceBoundaryReader(); r != nil {
 		snapshot, ok, err := r.GovernanceBoundarySnapshotAt(epoch.EpochId, asOf)
 		if err != nil {
-			return nil, false, fmt.Errorf(
+			return nil, fmt.Errorf(
 				"read governance boundary snapshot of epoch %d: %w",
 				epoch.EpochId, err,
 			)
 		}
 		if ok && snapshot != nil && snapshot.Epoch == epoch.EpochId {
-			return snapshot, true, nil
+			return snapshot, nil
 		}
 	}
 	if epoch.EpochId == 0 && epoch.StartSlot == 0 {
-		return genesisBoundarySnapshot(epoch), true, nil
+		return genesisBoundarySnapshot(epoch), nil
 	}
-	return nil, false, nil
+	return nil, nil
 }
 
 // genesisBoundarySnapshot stands in for the boundary the genesis epoch never
@@ -148,11 +148,11 @@ func (ls *LedgerState) GovernanceBoundarySnapshotAtSlot(
 		// The epoch holding slot has not begun.
 		return nil, notRetained
 	}
-	snapshot, ok, err := ls.boundarySnapshot(*epoch, &slot)
+	snapshot, err := ls.boundarySnapshot(*epoch, &slot)
 	if err != nil {
 		return nil, err
 	}
-	if !ok {
+	if snapshot == nil {
 		return nil, notRetained
 	}
 	return snapshot, nil

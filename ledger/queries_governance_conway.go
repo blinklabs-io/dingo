@@ -68,11 +68,11 @@ func (ls *LedgerState) epochBoundarySnapshot(
 	if at.pinned() {
 		asOf = &at.Slot
 	}
-	snapshot, ok, err := ls.boundarySnapshot(epoch, asOf)
+	snapshot, err := ls.boundarySnapshot(epoch, asOf)
 	if err != nil {
 		return models.Epoch{}, nil, err
 	}
-	if !ok {
+	if snapshot == nil {
 		return models.Epoch{}, nil, queryNotAnswered(
 			name, missingBoundarySnapshot,
 		)

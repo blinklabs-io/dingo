@@ -165,11 +165,7 @@ func (ls *LedgerState) recordedBoundarySnapshot(
 	if at.pinned() {
 		asOf = &at.Slot
 	}
-	snapshot, ok, err := ls.boundarySnapshot(epoch, asOf)
-	if err != nil || !ok {
-		return nil, err
-	}
-	return snapshot, nil
+	return ls.boundarySnapshot(epoch, asOf)
 }
 
 // boundaryVotes returns the votes on each proposal, keyed by govKey, as they
