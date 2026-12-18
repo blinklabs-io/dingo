@@ -954,3 +954,51 @@ func TestNodeAdapterAssetAddressesBurnedAssetIsEmpty(t *testing.T) {
 	)
 	require.ErrorIs(t, err, ErrAssetNotFound)
 }
+
+// A rollback committed after the asset UTxO page is read must not blank the
+// block hash of its rows: the hash belongs to the snapshot the page came from.
+func TestNodeAdapterAssetUTXOsBlockHashSurvivesRollback(t *testing.T) {
+	t.Parallel()
+	adapter, raw, db := newSlotTimeDBBackedAdapter(t)
+	policy := bytes.Repeat([]byte{0xe1}, lcommon.AddressHashSize)
+	policyHex := hex.EncodeToString(policy)
+	addr, _, _ := testKeyAddress(t, 0xe2, 0)
+	tx := seedAssetTransaction(t, raw, adapter, fill32(0x01), 1, 10, 0)
+	insertAdapterUtxo(t, raw, &models.Utxo{
+		TransactionID: &tx.ID,
+		TxId:          tx.Hash,
+		OutputIdx:     0,
+		PaymentKey:    addr.PaymentKeyHash().Bytes(),
+		AddedSlot:     tx.Slot,
+		Amount:        types.Uint64(1_000_000),
+		Assets: []models.Asset{
+			{PolicyId: policy, Name: []byte("T"), Amount: 3},
+		},
+	})
+	storePointerOutputCbor(t, db, tx.Hash, 0, addr, 1_000_000)
+
+	adapter.afterUTXOPage = func() {
+		_, err := raw.Exec(
+			`DELETE FROM utxo WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?)`,
+			tx.Hash,
+		)
+		require.NoError(t, err)
+		_, err = raw.Exec(
+			`DELETE FROM "transaction" WHERE hash = ?`, tx.Hash,
+		)
+		require.NoError(t, err)
+	}
+	rows, total, err := adapter.AssetUTXOs(
+		context.Background(), policyHex, []byte("T"),
+		TransactionRangeParams{Pagination: PaginationParams{
+			Count: 10, Page: 1, Order: PaginationOrderAsc,
+		}},
+	)
+	require.NoError(t, err)
+	require.Equal(t, 1, total)
+	require.Len(t, rows, 1)
+	require.Equal(
+		t, hex.EncodeToString(tx.BlockHash), rows[0].Block,
+		"block hash must come from the snapshot the page was read in",
+	)
+}

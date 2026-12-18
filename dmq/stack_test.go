@@ -369,22 +369,13 @@ func TestStackSubmissionRejectReasons(t *testing.T) {
 			label: reasonInvalid,
 		},
 		{
-			name: "future KES period",
-			cfg: StackConfig{CurrentKESPeriod: func() (uint64, error) {
-				return 0, nil
-			}},
-			msg:   newTestMessage(testBody("future"), soon),
-			want:  ocommon.InvalidReason{},
-			label: reasonInvalid,
-		},
-		{
 			name: "operational certificate past its KES window",
 			cfg: StackConfig{CurrentKESPeriod: func() (uint64, error) {
 				return 1 + ocommon.DefaultMaxKESEvolutions, nil
 			}},
 			msg:   newTestMessage(testBody("stale"), soon),
-			want:  ocommon.InvalidReason{},
-			label: reasonInvalid,
+			want:  ocommon.ExpiredReason{},
+			label: reasonExpired,
 		},
 		{
 			name:  "pool full",

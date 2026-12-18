@@ -226,7 +226,12 @@ type powerTx struct {
 	pools   map[string]*poolDelta
 	poolExp map[poolExpKey]*poolDelta
 	dirty   map[string]struct{}
-	seq     uint64
+	// seq is the journal sequence the transaction began at, once known. It is
+	// read only for a transaction that marks a credential dirty or appends to
+	// the journal: reading it otherwise would make every write conflict with
+	// each concurrent block apply, which advances it.
+	seq      uint64
+	seqKnown bool
 }
 
 // powerTxns maps an open write transaction to its powerTx, so the writers of
@@ -276,9 +281,6 @@ func (s *Store) beginPower(txn *badger.Txn) (*powerTx, error) {
 		p.pools = make(map[string]*poolDelta)
 		p.poolExp = make(map[poolExpKey]*poolDelta)
 		p.dirty = make(map[string]struct{})
-		if p.seq, err = readJournalSeq(txn); err != nil {
-			return nil, err
-		}
 	}
 	return p, nil
 }

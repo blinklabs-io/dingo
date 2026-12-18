@@ -169,7 +169,13 @@ func conwayRuleFailureDetail(
 		return err
 	}
 	if e, ok := errors.AsType[shelley.ValueNotConservedUtxoError](err); ok {
-		return valueNotConservedDetail(err, e, tx, ls)
+		detail := valueNotConservedDetail(err, e, tx, ls)
+		if _, built := errors.AsType[*ValueNotConservedError](detail); built {
+			return detail
+		}
+		// The rule reports one token's quantities, so the values it
+		// compares are rebuilt from the ledger's own terms.
+		return multiAssetValueNotConservedDetail(err, tx, slot, ls, pp)
 	}
 	if e, ok := errors.AsType[shelley.OutputTooSmallUtxoError](err); ok {
 		return outputTooSmallDetail(err, e, pp)

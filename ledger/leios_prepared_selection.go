@@ -74,13 +74,21 @@ func (r *leiosSelectionReceipt) MatchesLeiosAnnouncement(
 	basis []byte,
 	txs [][]byte,
 ) bool {
+	selected := txs
+	if ranking := forging.LeiosRankingBlockTransactionsFromContext(ctx); len(
+		ranking,
+	) > 0 {
+		selected = make([][]byte, 0, len(ranking)+len(txs))
+		selected = append(selected, ranking...)
+		selected = append(selected, txs...)
+	}
 	if ctx.Err() != nil || header == nil || header.SlotNumber() != r.slot ||
 		header.BlockNumber() != r.blockNumber || header.Era().Id != dijkstra.EraIdDijkstra ||
 		!bytes.Equal(
 			header.PrevHash().Bytes(),
 			r.parent,
 		) || !bytes.Equal(basis, r.parent) ||
-		len(txs) == 0 || leiosSelectionDigest(txs) != r.transactions {
+		len(txs) == 0 || leiosSelectionDigest(selected) != r.transactions {
 		return false
 	}
 	certifier, ok := header.(interface{ LeiosCertified() (bool, bool) })

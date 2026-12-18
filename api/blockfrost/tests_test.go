@@ -1042,6 +1042,29 @@ func startOnFreePort(
 	cfg BlockfrostConfig,
 ) (*Blockfrost, string) {
 	t.Helper()
+	addr, listen := testutil.BoundLoopback(t)
+	cfg.ListenAddress = addr
+	cfg.Listen = listen
+	srv := New(cfg, &mockNode{}, nil)
+	startCtx, cancel := context.WithCancel(ctx)
+	t.Cleanup(cancel)
+	require.NoError(t, srv.Start(startCtx))
+	return srv, addr
+}
+
+// startOnReleasablePort starts a server on a port FreePort drew from below the
+// host's ephemeral range, retrying on a lost race for it, and returns it with
+// the address it bound. Tests that stop or cancel the server and then rebind or
+// probe the same address use it: a port-0 socket from BoundLoopback returns to
+// the pool every process draws outgoing connections and port-0 listeners from
+// once released, and could be taken before the test looks again. The caller
+// owns shutdown.
+func startOnReleasablePort(
+	t *testing.T,
+	ctx context.Context,
+	cfg BlockfrostConfig,
+) (*Blockfrost, string) {
+	t.Helper()
 	var lastErr error
 	for range testutil.BindAttempts {
 		addr := testutil.FreePort(t)
@@ -1087,7 +1110,7 @@ func stopNow(t *testing.T, srv *Blockfrost) error {
 func TestServerRebindsAfterStop(t *testing.T) {
 	t.Parallel()
 
-	srv, addr := startOnFreePort(t, t.Context(), BlockfrostConfig{})
+	srv, addr := startOnReleasablePort(t, t.Context(), BlockfrostConfig{})
 	require.NoError(t, stopNow(t, srv))
 
 	restarted := New(
@@ -1144,7 +1167,7 @@ func TestServerShutdownOnContextCancel(t *testing.T) {
 	t.Parallel()
 
 	ctx, cancel := context.WithCancel(t.Context())
-	_, addr := startOnFreePort(t, ctx, BlockfrostConfig{})
+	_, addr := startOnReleasablePort(t, ctx, BlockfrostConfig{})
 
 	cancel()
 
