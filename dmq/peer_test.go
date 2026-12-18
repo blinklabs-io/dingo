@@ -198,7 +198,14 @@ func TestPeerNegotiatesVersionThreeAndPacesOnlyVersionTwo(t *testing.T) {
 			if tt.b != nil {
 				b.peerTune.versions = tt.b
 			}
-			addMessages(t, a, "m", 1)
+			// Two messages of one pool: only a paced peer holds the second.
+			for _, m := range []ocommon.DmqMessage{
+				poolMessage(t, "m1", 1),
+				poolMessage(t, "m2", 1),
+			} {
+				_, err := a.pool.Add(m)
+				require.NoError(t, err)
+			}
 
 			pa, pb := attachPair(t, a, b)
 			// Neither version has an Init state; the pull has to work
@@ -207,9 +214,23 @@ func TestPeerNegotiatesVersionThreeAndPacesOnlyVersionTwo(t *testing.T) {
 			require.Equal(t, tt.want, pb.Version())
 			require.Equal(t, tt.want == 2, pa.pace != nil)
 			require.Equal(t, tt.want == 2, pb.pace != nil)
-			waitFor(t, "b receives a's message", func() bool {
-				return b.pool.Len() == 1
-			})
+			if tt.want == 2 {
+				waitFor(t, "b receives the first message", func() bool {
+					return b.pool.Len() >= 1
+				})
+				// The second message was held in the same pass that
+				// announced the first, so it is already held here and
+				// stays held for the whole interval.
+				_, held := pa.pace.nextRelease(time.Now())
+				require.True(t, held, "version 2 holds the second message")
+				require.Equal(t, 1, b.pool.Len())
+			} else {
+				waitFor(t, "b receives both messages", func() bool {
+					return b.pool.Len() == 2
+				})
+			}
+			require.False(t, closed(pa.Done()))
+			require.False(t, closed(pb.Done()))
 		})
 	}
 }
