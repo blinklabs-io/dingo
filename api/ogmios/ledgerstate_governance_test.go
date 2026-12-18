@@ -265,10 +265,14 @@ func TestGovernanceProposalsRejectWhatTheyCannotRead(t *testing.T) {
 		`{"proposals":null}`: empty,
 		`{"proposals":{}}`:   empty,
 		`{"proposals":[5]}`:  empty,
-		`{"proposals":[{"transaction":{"id":"ab"},"index":0}]}`:             empty,
-		`{"proposals":[` + govActionIDJSON(1, "65536") + `]}`:               empty,
-		`{"proposals":[` + govActionIDJSON(1, "-1") + `]}`:                  empty,
-		`{"proposals":[{"transaction":"` + govHex(1, 32) + `","index":0}]}`: empty,
+		`{"proposals":[{"transaction":{"id":"ab"},"index":0}]}`:                    empty,
+		`{"proposals":[` + govActionIDJSON(1, "65536") + `]}`:                      empty,
+		`{"proposals":[` + govActionIDJSON(1, "-1") + `]}`:                         empty,
+		`{"proposals":[{"transaction":"` + govHex(1, 32) + `","index":0}]}`:        empty,
+		`{"proposals":[` + govActionIDJSON(1, `"0"`) + `]}`:                        empty,
+		`{"proposals":[{"TRANSACTION":{"id":"` + govHex(1, 32) + `"},"index":0}]}`: empty,
+		`{"proposals":[{"transaction":{"ID":"` + govHex(1, 32) + `"},"index":0}]}`: empty,
+		`{"proposals":[{"transaction":{"id":"` + govHex(1, 32) + `"},"Index":0}]}`: empty,
 	} {
 		reply := s.call("queryLedgerState/governanceProposals", params)
 		require.Contains(t, reply, `"code":-32600`, params)
@@ -393,11 +397,11 @@ func TestDumpIsRefusedAfterItsParamsAreRead(t *testing.T) {
 	s := newLedgerSession(t, source)
 	require.NoError(t, s.acquire(t))
 	for params, message := range map[string]string{
-		``:         `Error in $.params: key \"to\" not found`,
-		`{}`:       `Error in $.params: key \"to\" not found`,
-		`[]`:       "Error in $.params: parsing dump failed, expected Object, but encountered Array",
+		``:            `Error in $.params: key \"to\" not found`,
+		`{}`:          `Error in $.params: key \"to\" not found`,
+		`[]`:          "Error in $.params: parsing dump failed, expected Object, but encountered Array",
 		`{"to":null}`: "Error in $.params.to: expected String, but encountered Null",
-		`{"to":5}`: "Error in $.params.to: expected String, but encountered Number",
+		`{"to":5}`:    "Error in $.params.to: expected String, but encountered Number",
 	} {
 		reply := s.call("queryLedgerState/dump", params)
 		require.Contains(t, reply, `"code":-32600`, params)

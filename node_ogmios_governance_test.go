@@ -48,6 +48,30 @@ func TestOgmiosGovernanceQueriesAreUnavailableBeforeConway(t *testing.T) {
 	}
 }
 
+func TestOgmiosConstitutionReadsTheLedgerAnchorAndGuardrails(t *testing.T) {
+	t.Parallel()
+	anchor := lcommon.GovAnchor{Url: "https://example.com/c", DataHash: [32]byte{1}}
+	rails := make([]byte, 28)
+	rails[0] = 9
+	for _, guardrails := range [][]byte{rails, nil} {
+		state, backend := acquireTip(t, map[string]any{
+			"era": eras.ConwayEraDesc.Id,
+			"constitution": []any{olocalstatequery.ConstitutionResult{
+				Anchor: anchor, ScriptHash: guardrails,
+			}},
+		})
+		got, err := state.Constitution(t.Context())
+		require.NoError(t, err)
+		require.Equal(t, anchor, got.Anchor)
+		require.Equal(t, guardrails, got.Guardrails)
+		var asked []string
+		for _, query := range backend.view(0).asked {
+			asked = append(asked, ogmiosQueryName(query))
+		}
+		require.Contains(t, asked, "constitution")
+	}
+}
+
 func TestOgmiosGovernanceProposalsNameEachVoterByRole(t *testing.T) {
 	t.Parallel()
 	account, err := lcommon.NewAddressFromParts(
@@ -145,6 +169,7 @@ func TestOgmiosConstitutionalCommitteeAsksForEveryMember(t *testing.T) {
 	resigned := olocalstatequery.StakeCredential{
 		Tag: lcommon.CredentialTypeScriptHash, Bytes: lcommon.Blake2b224{2},
 	}
+	elected := olocalstatequery.StakeCredential{Bytes: lcommon.Blake2b224{3}}
 	state, backend := acquireTip(t, map[string]any{
 		"era": eras.ConwayEraDesc.Id,
 		"committee": []any{olocalstatequery.CommitteeMembersStateResult{
@@ -167,6 +192,15 @@ func TestOgmiosConstitutionalCommitteeAsksForEveryMember(t *testing.T) {
 					Status: olocalstatequery.MemberStatusExpired,
 					NextEpochChange: olocalstatequery.NextEpochChangeValue{
 						Change: olocalstatequery.NextEpochToBeExpired,
+					},
+				},
+				elected: {
+					HotCredStatus: olocalstatequery.HotCredAuthStatusValue{
+						Status: olocalstatequery.HotCredNotAuthorized,
+					},
+					Status: olocalstatequery.MemberStatusUnrecognized,
+					NextEpochChange: olocalstatequery.NextEpochChangeValue{
+						Change: olocalstatequery.NextEpochToBeEnacted,
 					},
 				},
 			},
@@ -198,6 +232,12 @@ func TestOgmiosConstitutionalCommitteeAsksForEveryMember(t *testing.T) {
 			},
 			Status: ogmios.CommitteeMemberExpired,
 			Next:   &ogmios.CommitteeNextChange{Change: ogmios.CommitteeExpiring},
+		},
+		{
+			ID:       lcommon.Credential{Credential: lcommon.CredentialHash{3}},
+			Delegate: ogmios.CommitteeDelegate{Status: ogmios.CommitteeDelegateNone},
+			Status:   ogmios.CommitteeMemberUnrecognized,
+			Next:     &ogmios.CommitteeNextChange{Change: ogmios.CommitteeToBeEnacted},
 		},
 	}, got.Members)
 	for _, query := range backend.view(0).asked {

@@ -396,24 +396,27 @@ func decodeGovernanceProposalsParams(
 	return ids, true, nil
 }
 
-// decodeGovActionID reads {"transaction":{"id":hex},"index":n}.
+// decodeGovActionID reads {"transaction":{"id":hex},"index":n}. Field names
+// are matched exactly and the index must be a JSON number, as Ogmios reads
+// them; encoding/json would also take other casings and a quoted number.
 func decodeGovActionID(raw json.RawMessage) (lcommon.GovActionId, bool) {
-	var fields struct {
-		Transaction *struct {
-			ID *string `json:"id"`
-		} `json:"transaction"`
-		Index *json.Number `json:"index"`
-	}
+	var fields, transaction map[string]json.RawMessage
 	if jsonKind(raw) != "Object" || json.Unmarshal(raw, &fields) != nil ||
-		fields.Transaction == nil || fields.Transaction.ID == nil ||
-		fields.Index == nil {
+		jsonKind(fields["transaction"]) != "Object" ||
+		json.Unmarshal(fields["transaction"], &transaction) != nil ||
+		jsonKind(fields["index"]) != "Number" {
 		return lcommon.GovActionId{}, false
 	}
-	hash, err := hex.DecodeString(*fields.Transaction.ID)
+	var txID string
+	if jsonKind(transaction["id"]) != "String" ||
+		json.Unmarshal(transaction["id"], &txID) != nil {
+		return lcommon.GovActionId{}, false
+	}
+	hash, err := hex.DecodeString(txID)
 	if err != nil || len(hash) != lcommon.Blake2b256Size {
 		return lcommon.GovActionId{}, false
 	}
-	index, ok := word64Of(fields.Index.String())
+	index, ok := word64Of(string(fields["index"]))
 	if !ok || index > 0xffff {
 		return lcommon.GovActionId{}, false
 	}
