@@ -21,7 +21,7 @@
 #   ./run.sh [-d DIR] [-p BASE_PORT] [-t SECONDS] [-q 0|1] [-l 0|1] [-V 0|1]
 #            [-r RATE] [-f COEFF] [-k K] [-e SLOTS] [-b BYTES] [-m BYTES]
 #            [-B BINDIR] [-K SLOTS] [-R PERIOD] [-C 0|1] [-o 0|1] [-T 0|1|2]
-#            [-X BYTES] [-W WORKERS] [-N LANES]
+#            [-X BYTES] [-W WORKERS] [-N LANES] [-Z 0|1]
 #
 #   -q 1|0  post-quantum (default 1) or classical VRF, KES and OpCert
 #   -l 0|1  Leios off (default 0) or on
@@ -55,6 +55,10 @@
 #           need more.
 #   -N LANES UTxO chains pqpump splits the faucet into (default 32). Deep
 #           chains of unconfirmed spends slow a high-rate run.
+#   -Z 0|1  write each node's stdout to logs/NAME.out (default 0) or through
+#           zstd to logs/NAME.out.zst (1). Complete tracing writes several
+#           kilobytes of spans per transaction, about 11 MB/s per node at
+#           1,000 tx/s; zstd shrinks that about 35-fold for about 1.5% of a core.
 #   -B BINDIR use prebuilt dingo, pqpump and pqnet binaries from BINDIR instead
 #           of building them, for a host without Go. BINDIR/build.env sets
 #           COMMIT, DIRTY and GO_VERSION for run.json. The generator still
@@ -119,10 +123,11 @@ TACHYS=0
 MAX_BLOCK_BODY_SIZE=0
 PUMP_WORKERS=1
 PUMP_LANES=32
+COMPRESS_LOGS=0
 SCRAPE_INTERVAL=10
 SAMPLE_INTERVAL=5
 
-while getopts "d:p:t:q:l:V:r:f:k:e:b:m:B:K:R:C:o:T:X:W:N:" opt; do
+while getopts "d:p:t:q:l:V:r:f:k:e:b:m:B:K:R:C:o:T:X:W:N:Z:" opt; do
 	case "${opt}" in
 	d) RUN_DIR="${OPTARG}" ;;
 	p) BASE_PORT="${OPTARG}" ;;
@@ -145,6 +150,7 @@ while getopts "d:p:t:q:l:V:r:f:k:e:b:m:B:K:R:C:o:T:X:W:N:" opt; do
 	X) MAX_BLOCK_BODY_SIZE="${OPTARG}" ;;
 	W) PUMP_WORKERS="${OPTARG}" ;;
 	N) PUMP_LANES="${OPTARG}" ;;
+	Z) COMPRESS_LOGS="${OPTARG}" ;;
 	*) exit 2 ;;
 	esac
 done
@@ -206,6 +212,14 @@ if [[ "${LEIOS_VOTES}" == 1 ]]; then
 	LEIOS_VOTES_NAME=fn-dsa-512
 	LEIOS_VOTES_FLAG=fn-dsa-512
 fi
+if [[ "${COMPRESS_LOGS}" != 0 && "${COMPRESS_LOGS}" != 1 ]]; then
+	echo "run.sh: -Z takes 0 or 1" >&2
+	exit 2
+fi
+if [[ "${COMPRESS_LOGS}" == 1 ]] && ! command -v zstd >/dev/null; then
+	echo "run.sh: -Z 1 needs zstd" >&2
+	exit 2
+fi
 if ! [[ "${MAX_BLOCK_BODY_SIZE}" =~ ^[0-9]+$ ]]; then
 	echo "run.sh: -X takes a size in bytes" >&2
 	exit 2
@@ -257,6 +271,9 @@ as_bool() { if [[ "$1" == 1 ]]; then echo true; else echo false; fi; }
 pids=()
 names=()
 helpers=()
+# zpids are the zstd processes compressing node stdout with -Z 1. Each ends
+# when its node closes stdout.
+zpids=()
 cleanup() {
 	for pid in "${helpers[@]}"; do
 		kill "${pid}" 2>/dev/null || true
@@ -350,6 +367,15 @@ start_node() {
 		consensus_args=(--consensus "${CONSENSUS_PROVIDER}")
 	fi
 	mkdir -p "${RUN_DIR}/db/${name}"
+	local stdout="${RUN_DIR}/logs/${name}.out"
+	if [[ "${COMPRESS_LOGS}" == 1 ]]; then
+		# A FIFO rather than a pipeline, so $! below is still the node's PID,
+		# which rotation signals and the watch loop checks.
+		stdout="${RUN_DIR}/logs/${name}.fifo"
+		mkfifo "${stdout}"
+		zstd -q -1 -T1 <"${stdout}" >"${RUN_DIR}/logs/${name}.out.zst" &
+		zpids+=("$!")
+	fi
 	env "${env_args[@]}" "${RUN_DIR}/bin/dingo" serve "${consensus_args[@]}" \
 		--bind-addr 127.0.0.1 \
 		--port "${port}" \
@@ -357,7 +383,7 @@ start_node() {
 		--metrics-port "$((BASE_PORT + 40 + index))" \
 		--health-port "$((BASE_PORT + 60 + index))" \
 		--socket-path "${RUN_DIR}/sock/${name}.socket" \
-		>"${RUN_DIR}/logs/${name}.out" 2>"${RUN_DIR}/logs/${name}.err" &
+		>"${stdout}" 2>"${RUN_DIR}/logs/${name}.err" &
 	pids+=("$!")
 	names+=("${name}:${index}")
 }
@@ -381,6 +407,7 @@ write_run_json() {
   "max_block_body_size": ${MAX_BLOCK_BODY_SIZE},
   "pump_workers": ${PUMP_WORKERS},
   "pump_lanes": ${PUMP_LANES},
+  "compressed_logs": $(as_bool "${COMPRESS_LOGS}"),
   "slots_per_kes_period": ${SLOTS_PER_KES_PERIOD},
   "rotate_kes_period": ${ROTATE_KES_PERIOD},
   "system_start": ${SYSTEM_START},
@@ -508,6 +535,10 @@ for pid in "${pids[@]}"; do
 	wait "${pid}" 2>/dev/null || true
 done
 pids=()
+for pid in "${zpids[@]}"; do
+	wait "${pid}" 2>/dev/null || true
+done
+rm -f "${RUN_DIR}"/logs/*.fifo
 for entry in "${names[@]}"; do
 	name="${entry%%:*}"
 	echo "${name},$(du -sb "${RUN_DIR}/db/${name}" | cut -f1)"

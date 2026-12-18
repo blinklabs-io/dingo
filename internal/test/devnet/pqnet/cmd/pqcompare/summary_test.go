@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/require"
 )
 
@@ -155,6 +156,30 @@ func TestThroughputCountsFirstInclusionInTheSecondHalfAndBestMinute(t *testing.T
 	require.False(t, ok, "without a start time the halves are unknown")
 	_, ok = (&stats{run: st.run, includedAt: map[string]time.Time{}}).peakThroughput(time.Minute)
 	require.False(t, ok)
+}
+
+func TestLoadRunReadsZstdCompressedNodeLogs(t *testing.T) {
+	t.Parallel()
+	plain := writeSummaryRun(t, 1000)
+	r := writeSummaryRun(t, 1000)
+	for _, n := range r.nodes {
+		path := filepath.Join(r.dir, "logs", n.name+".out")
+		raw, err := os.ReadFile(path)
+		require.NoError(t, err)
+		zw, err := zstd.NewWriter(nil)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(path+".zst", zw.EncodeAll(raw, nil), 0o644))
+		require.NoError(t, zw.Close())
+		require.NoError(t, os.Remove(path))
+	}
+	r, err := loadRun(r.dir)
+	require.NoError(t, err)
+	require.Len(t, r.nodes, len(plain.nodes))
+	for i, n := range r.nodes {
+		require.Equal(t, plain.nodes[i].name, n.name)
+		require.Equal(t, len(plain.nodes[i].spans), len(n.spans), n.name)
+	}
+	require.Empty(t, problems(collect(r)))
 }
 
 func TestAuthShareCountsHeadersLargerByTheColdKeyAndSignature(t *testing.T) {

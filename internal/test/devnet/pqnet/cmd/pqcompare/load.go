@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/gouroboros/kes"
+	"github.com/klauspost/compress/zstd"
 )
 
 type runMeta struct {
@@ -199,12 +200,20 @@ func loadRun(dir string) (*run, error) {
 	if err != nil {
 		return nil, err
 	}
+	// run.sh -Z 1 writes each node's stdout through zstd.
+	zsts, err := fs.Glob(root.FS(), "logs/*.out.zst")
+	if err != nil {
+		return nil, err
+	}
+	outs = append(outs, zsts...)
 	if len(outs) == 0 {
-		return nil, errors.New("no logs/*.out files")
+		return nil, errors.New("no logs/*.out or logs/*.out.zst files")
 	}
 	sort.Strings(outs)
 	for _, path := range outs {
-		name := strings.TrimSuffix(filepath.Base(path), ".out")
+		name := strings.TrimSuffix(
+			strings.TrimSuffix(filepath.Base(path), ".zst"), ".out",
+		)
 		n, err := loadNode(root, name, path)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", path, err)
@@ -301,6 +310,15 @@ func loadNode(root *os.Root, name, path string) (*node, error) {
 		return nil, err
 	}
 	defer f.Close()
+	var in io.Reader = f
+	if strings.HasSuffix(path, ".zst") {
+		zr, err := zstd.NewReader(f)
+		if err != nil {
+			return nil, err
+		}
+		defer zr.Close()
+		in = zr
+	}
 	n := &node{
 		name:    name,
 		spans:   map[string][]span{},
@@ -309,7 +327,7 @@ func loadNode(root *os.Root, name, path string) (*node, error) {
 		quorums: map[string]time.Time{},
 		watched: map[string]int{},
 	}
-	dec := json.NewDecoder(bufio.NewReaderSize(f, 1<<20))
+	dec := json.NewDecoder(bufio.NewReaderSize(in, 1<<20))
 	for {
 		var rec record
 		if err := dec.Decode(&rec); err != nil {
