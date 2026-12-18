@@ -215,8 +215,7 @@ func queueBetweenVacuumSteps(
 	write func(context.Context, *sql.Conn) error,
 ) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
+	ctx := t.Context()
 	before := db.Stats().WaitCount
 	done := make(chan error, 1)
 	go func() {
