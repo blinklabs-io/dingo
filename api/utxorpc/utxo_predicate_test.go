@@ -345,7 +345,8 @@ func TestSearchUtxosEvaluatesCompositePredicates(t *testing.T) {
 				UtxoPattern: &query.AnyUtxoPattern_Cardano{
 					Cardano: &utxorpcCardano.TxOutputPattern{
 						Address: &utxorpcCardano.AddressPattern{},
-						Asset:   policyPredicate(policyP).GetMatch().GetCardano().GetAsset(),
+						Asset: policyPredicate(policyP).
+							GetMatch().GetCardano().GetAsset(),
 					},
 				},
 			}},

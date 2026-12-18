@@ -26,12 +26,9 @@ import (
 // all hold, and a node with none of them matches every output.
 type utxoPredicateNode struct {
 	match *utxorpcCardano.TxOutputPattern
-	// unevaluable is set on a node past the depth limit, which never matches.
-	// A match with no Cardano pattern sets nothing, so it holds.
-	unevaluable bool
-	not         []*utxoPredicateNode
-	allOf       []*utxoPredicateNode
-	anyOf       []*utxoPredicateNode
+	not   []*utxoPredicateNode
+	allOf []*utxoPredicateNode
+	anyOf []*utxoPredicateNode
 }
 
 func utxoPredicateFromProto(p *query.UtxoPredicate) *utxoPredicateNode {
@@ -46,7 +43,9 @@ func utxoPredicateFromProtoWithDepth(
 		return nil
 	}
 	if depth >= maxTxPredicateDepth {
-		return &utxoPredicateNode{unevaluable: true}
+		// Evaluation and candidate bounds stop at the same depth, so the
+		// node's empty parts are never read.
+		return &utxoPredicateNode{}
 	}
 	n := &utxoPredicateNode{}
 	n.match = p.GetMatch().GetCardano()
@@ -87,9 +86,7 @@ func (u *Utxorpc) evalUtxoPredicate(
 		return predUnevaluable
 	}
 	parts := make([]predOutcome, 0, 4)
-	if n.unevaluable {
-		parts = append(parts, predUnevaluable)
-	} else if n.match != nil {
+	if n.match != nil {
 		parts = append(parts, u.txOutputPatternMatches(out, n.match))
 	}
 	for _, c := range n.not {
@@ -160,14 +157,6 @@ func utxoPredicateCandidates(
 	if n == nil || depth >= maxTxPredicateDepth {
 		return utxoCandidates{}, nil
 	}
-	if n.unevaluable {
-		// The node never matches, but a malformed pattern beneath it is
-		// still rejected.
-		if err := validateUtxoPredicateChildren(n, depth); err != nil {
-			return utxoCandidates{}, err
-		}
-		return utxoCandidates{}, nil
-	}
 	var bound *utxoCandidates
 	consider := func(c utxoCandidates) {
 		if bound == nil {
@@ -232,17 +221,6 @@ func utxoPredicateCandidates(
 		return utxoCandidates{all: true}, nil
 	}
 	return *bound, nil
-}
-
-func validateUtxoPredicateChildren(n *utxoPredicateNode, depth int) error {
-	for _, group := range [][]*utxoPredicateNode{n.not, n.allOf, n.anyOf} {
-		for _, c := range group {
-			if _, err := utxoPredicateCandidates(c, depth+1); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
 }
 
 // outputPatternCandidates bounds a TxOutputPattern by its address and by its

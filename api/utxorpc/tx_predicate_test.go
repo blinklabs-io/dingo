@@ -305,15 +305,30 @@ func TestEvalTxPredicate_EmptyNode(t *testing.T) {
 
 	leaf := stubLeaf(&cardano.TxPattern{})
 	empty := func() *submit.TxPredicate { return &submit.TxPredicate{} }
+	list := func(p ...*submit.TxPredicate) []*submit.TxPredicate { return p }
 	for name, tc := range map[string]struct {
 		pred *submit.TxPredicate
 		want bool
 	}{
-		"empty":            {pred: empty(), want: true},
-		"all of empty":     {pred: &submit.TxPredicate{AllOf: []*submit.TxPredicate{empty()}}, want: true},
-		"any of empty":     {pred: &submit.TxPredicate{AnyOf: []*submit.TxPredicate{empty()}}, want: true},
-		"not empty":        {pred: &submit.TxPredicate{Not: []*submit.TxPredicate{empty()}}, want: false},
-		"not of not empty": {pred: &submit.TxPredicate{Not: []*submit.TxPredicate{{Not: []*submit.TxPredicate{empty()}}}}, want: true},
+		"empty": {pred: empty(), want: true},
+		"all of empty": {
+			pred: &submit.TxPredicate{AllOf: list(empty())},
+			want: true,
+		},
+		"any of empty": {
+			pred: &submit.TxPredicate{AnyOf: list(empty())},
+			want: true,
+		},
+		"not empty": {
+			pred: &submit.TxPredicate{Not: list(empty())},
+			want: false,
+		},
+		"not of not empty": {
+			pred: &submit.TxPredicate{
+				Not: list(&submit.TxPredicate{Not: list(empty())}),
+			},
+			want: true,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

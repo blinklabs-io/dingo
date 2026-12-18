@@ -40,12 +40,9 @@ const maxTxPredicateDepth = 64
 // this struct.
 type txPredicateNode struct {
 	match *cardano.TxPattern
-	// unevaluable is set on a node past the depth limit. The subtree never
-	// matches. A Match with no Cardano TxPattern sets nothing, so it holds.
-	unevaluable bool
-	not         []*txPredicateNode
-	allOf       []*txPredicateNode
-	anyOf       []*txPredicateNode
+	not   []*txPredicateNode
+	allOf []*txPredicateNode
+	anyOf []*txPredicateNode
 }
 
 type txPatternProto interface {
@@ -113,7 +110,9 @@ func buildTxPredicateNodeFromProtoWithDepth[
 		return nil
 	}
 	if depth >= maxTxPredicateDepth {
-		return &txPredicateNode{unevaluable: true}
+		// Evaluation stops at the same depth as unevaluable, so the node's
+		// empty parts are never read.
+		return &txPredicateNode{}
 	}
 	n := &txPredicateNode{}
 	if m := p.GetMatch(); !isNilMatch(m) {
@@ -241,9 +240,9 @@ func notOutcome(sub predOutcome) predOutcome {
 	}
 }
 
-// combineANDBranches requires every part to hold. No parts hold, as an
-// absent field does in the cardano-node and Dolos matchers, so an empty
-// predicate matches everything.
+// combineANDBranches requires every part to hold. With no parts the
+// conjunction is vacuously true, so an empty predicate matches, as absent
+// fields do in the cardano-node and Dolos matchers.
 func combineANDBranches(parts []predOutcome) predOutcome {
 	out := predMatch
 	for _, p := range parts {
@@ -287,9 +286,7 @@ func evalTxPredicateOutcomeWithDepth(
 		return predUnevaluable
 	}
 	parts := make([]predOutcome, 0, 4)
-	if p.unevaluable {
-		parts = append(parts, predUnevaluable)
-	} else if p.match != nil {
+	if p.match != nil {
 		parts = append(parts, leaf(tx, p.match))
 	}
 	for _, c := range p.not {

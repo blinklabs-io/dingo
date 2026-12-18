@@ -1996,7 +1996,11 @@ func TestMatchesTxPattern_EmptyPatternsMatch(t *testing.T) {
 		p    *cardano.TxPattern
 		want predOutcome
 	}{
-		"empty pattern": {tx: withOutput, p: &cardano.TxPattern{}, want: predMatch},
+		"empty pattern": {
+			tx:   withOutput,
+			p:    &cardano.TxPattern{},
+			want: predMatch,
+		},
 		"has_address {}": {
 			tx:   withOutput,
 			p:    &cardano.TxPattern{HasAddress: &cardano.AddressPattern{}},
@@ -2015,13 +2019,17 @@ func TestMatchesTxPattern_EmptyPatternsMatch(t *testing.T) {
 			want: predMatch,
 		},
 		"has_certificate {} with a certificate": {
-			tx:   withCert,
-			p:    &cardano.TxPattern{HasCertificate: &cardano.CertificatePattern{}},
+			tx: withCert,
+			p: &cardano.TxPattern{
+				HasCertificate: &cardano.CertificatePattern{},
+			},
 			want: predMatch,
 		},
 		"has_certificate {} without a certificate": {
-			tx:   withOutput,
-			p:    &cardano.TxPattern{HasCertificate: &cardano.CertificatePattern{}},
+			tx: withOutput,
+			p: &cardano.TxPattern{
+				HasCertificate: &cardano.CertificatePattern{},
+			},
 			want: predNoMatch,
 		},
 	} {

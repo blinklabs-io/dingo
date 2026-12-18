@@ -346,7 +346,10 @@ func TestSearchUtxosMatchAllAddresses(t *testing.T) {
 	require.False(t, searchUtxosMatchAllAddresses(apBoth))
 
 	require.True(t, searchUtxosMatchAllAddresses(nil))
-	require.True(t, searchUtxosMatchAllAddresses(&utxorpcCardano.AddressPattern{}))
+	require.True(
+		t,
+		searchUtxosMatchAllAddresses(&utxorpcCardano.AddressPattern{}),
+	)
 }
 
 func TestSearchUtxoAddressPatternsPreservesMatchIntent(t *testing.T) {
