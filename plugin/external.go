@@ -30,6 +30,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -238,6 +239,10 @@ type externalInstance struct {
 	// verified is set once the plugin has proved it holds the launch token.
 	// Until then only signals may stop it: Control.Stop carries the token.
 	verified atomic.Bool
+
+	// sigterm sends SIGTERM; nil is Process.Signal. Tests replace it to
+	// stand in for a platform, such as Windows, that cannot send SIGTERM.
+	sigterm func(*os.Process) error
 
 	watchCancel context.CancelFunc
 	watchDone   chan struct{}
@@ -570,16 +575,11 @@ func (i *externalInstance) terminate(ctx context.Context) error {
 			return nil
 		}
 	}
-	ignored := "SIGTERM"
-	if sentStop {
-		ignored = "Stop and SIGTERM"
-	}
-
 	// A plugin that ignores Stop still gets a signal it can handle before the
 	// one it cannot. Windows has no SIGTERM, so Signal fails for a live
 	// process and the kill follows immediately.
 	sigtermSent := false
-	if err := i.cmd.Process.Signal(syscall.SIGTERM); err == nil {
+	if err := i.sendSigterm(); err == nil {
 		sigtermSent = true
 		phase, cancel := context.WithTimeout(ctx, i.cfg.StopTimeout)
 		exited := i.waitExit(phase)
@@ -588,14 +588,10 @@ func (i *externalInstance) terminate(ctx context.Context) error {
 			return i.exitedAfterSigterm(sentStop)
 		}
 	}
+	escalated := i.escalated(sentStop, sigtermSent)
 	if err := i.cmd.Process.Kill(); err != nil {
 		if !i.exitRecorded(ctx) {
-			return fmt.Errorf(
-				"plugin %s ignored %s and could not be killed: %w",
-				i.name(),
-				ignored,
-				err,
-			)
+			return fmt.Errorf("%s could not be killed: %w", escalated, err)
 		}
 		// The plugin exited after the last wait gave up, before the signal or
 		// the kill went out: no escalation was needed.
@@ -609,7 +605,49 @@ func (i *externalInstance) terminate(ctx context.Context) error {
 	if !i.waitExit(killCtx) {
 		return fmt.Errorf("plugin %s did not exit after SIGKILL", i.name())
 	}
-	return fmt.Errorf("plugin %s ignored %s and was killed", i.name(), ignored)
+	if !i.endedBySigkill() {
+		// The plugin had exited before the kill reached it: a process that
+		// has exited but is not yet reaped accepts every signal.
+		if sigtermSent {
+			return i.exitedAfterSigterm(sentStop)
+		}
+		return nil
+	}
+	return fmt.Errorf("%s was killed", escalated)
+}
+
+// endedBySigkill reports whether the recorded exit is SIGKILL's. Windows does
+// not record the signal that ended a process, so there a kill that went out is
+// taken to have ended it.
+func (i *externalInstance) endedBySigkill() bool {
+	state := i.cmd.ProcessState
+	if runtime.GOOS == "windows" || state == nil {
+		return true
+	}
+	status, ok := state.Sys().(syscall.WaitStatus)
+	return !ok || (status.Signaled() && status.Signal() == syscall.SIGKILL)
+}
+
+// escalated names the plugin and what it ignored before the kill: only the
+// Stop request and the SIGTERM that were actually sent.
+func (i *externalInstance) escalated(sentStop, sigtermSent bool) string {
+	switch {
+	case sentStop && sigtermSent:
+		return "plugin " + i.name() + " ignored Stop and SIGTERM and"
+	case sentStop:
+		return "plugin " + i.name() + " ignored Stop and"
+	case sigtermSent:
+		return "plugin " + i.name() + " ignored SIGTERM and"
+	default:
+		return "plugin " + i.name()
+	}
+}
+
+func (i *externalInstance) sendSigterm() error {
+	if i.sigterm != nil {
+		return i.sigterm(i.cmd.Process)
+	}
+	return i.cmd.Process.Signal(syscall.SIGTERM)
 }
 
 // exitedAfterSigterm is the result for a plugin that exited once SIGTERM was

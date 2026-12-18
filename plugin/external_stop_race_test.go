@@ -16,6 +16,7 @@ package plugin
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -325,8 +326,193 @@ func TestExternalTerminateKillFailure(t *testing.T) {
 	t.Run("does not exit", func(t *testing.T) {
 		t.Parallel()
 		inst := newReleasedInstance(t, exec.Command(sleep, "60"))
-		err := inst.Stop(t.Context())
-		require.ErrorContains(t, err, "ignored SIGTERM and could not be killed")
-		require.NotContains(t, err.Error(), "was killed")
+		require.EqualError(
+			t,
+			inst.Stop(t.Context()),
+			"plugin "+inst.name()+
+				" could not be killed: os: process already released",
+		)
 	})
+
+	t.Run("ignored Stop and does not exit", func(t *testing.T) {
+		t.Parallel()
+		inst := newReleasedInstance(t, exec.Command(sleep, "60"))
+		inst.cfg.StopTimeout = 10 * time.Millisecond
+		inst.verified.Store(true)
+		inst.control = stopFunc{stop: func(ctx context.Context) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}}
+		require.EqualError(
+			t,
+			inst.Stop(t.Context()),
+			"plugin "+inst.name()+" ignored Stop and could not be"+
+				" killed: os: process already released",
+		)
+	})
+}
+
+// readyWriter records the first write, which the plugin makes once it has
+// set itself up.
+type readyWriter struct {
+	ready chan struct{}
+	once  sync.Once
+}
+
+func (w *readyWriter) Write(p []byte) (int, error) {
+	w.once.Do(func() { close(w.ready) })
+	return len(p), nil
+}
+
+// TestExternalTerminateReportsSignalsSent stops a plugin that ignores every
+// request and signal it can, so it is killed, and checks that the error names
+// only what was actually sent: Stop only to a verified plugin, and SIGTERM
+// only when sending it succeeded, which it does not on Windows.
+func TestExternalTerminateReportsSignalsSent(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("external plugins use Unix sockets and signals")
+	}
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh is not available")
+	}
+	unavailable := errors.New("not supported by windows")
+	for _, tc := range []struct {
+		name         string
+		verified     bool
+		sigtermFails bool
+		want         string
+	}{
+		{"Stop and SIGTERM", true, false, "ignored Stop and SIGTERM and was killed"},
+		{"Stop without SIGTERM", true, true, "ignored Stop and was killed"},
+		{"SIGTERM", false, false, "ignored SIGTERM and was killed"},
+		{"neither", false, true, "was killed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			stderr := &readyWriter{ready: make(chan struct{})}
+			inst := newRaceInstance(
+				t,
+				50*time.Millisecond,
+				exec.Command(
+					sh, "-c", "trap '' TERM; echo ready >&2; exec sleep 60",
+				),
+				stderr,
+			)
+			testutil.RequireReceive(
+				t, stderr.ready, 10*time.Second, "plugin did not start",
+			)
+			if tc.verified {
+				inst.verified.Store(true)
+				inst.control = stopFunc{stop: func(ctx context.Context) error {
+					<-ctx.Done()
+					return ctx.Err()
+				}}
+			}
+			if tc.sigtermFails {
+				inst.sigterm = func(*os.Process) error { return unavailable }
+			}
+			require.EqualError(
+				t,
+				inst.Stop(t.Context()),
+				"plugin "+inst.name()+" "+tc.want,
+			)
+		})
+	}
+}
+
+// newUnreapedInstance is newRaceInstance without the goroutine that waits for
+// the process until reap is called, so an exited process stays unreaped and
+// accepts every signal. Cleanup kills it and reaps it if the test did not.
+func newUnreapedInstance(
+	t *testing.T,
+	stopTimeout time.Duration,
+	cmd *exec.Cmd,
+	stderr io.Writer,
+) (inst *externalInstance, reap func()) {
+	t.Helper()
+	cfg := defaultExternalConfig()
+	cfg.Command = "unused"
+	cfg.RuntimeDir = h0(t)
+	cfg.StopTimeout = stopTimeout
+	inst, err := newExternalInstance(
+		NewHost(),
+		Descriptor{Capability: externalTestCapability, Name: "race"},
+		cfg,
+		externalOptions{},
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = inst.cleanup() })
+	cmd.Stderr = stderr
+	require.NoError(t, cmd.Start())
+	inst.cmd = cmd
+	var once sync.Once
+	reap = func() {
+		once.Do(func() {
+			go func() {
+				inst.exitErr = cmd.Wait()
+				close(inst.exited)
+			}()
+		})
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		reap()
+		<-inst.exited
+	})
+	return inst, reap
+}
+
+// TestExternalTerminateExitBeforeKillIsNotAKill stops a plugin that SIGTERM
+// ends, but which is reaped only after the SIGTERM phase timed out. An exited
+// process that is not yet reaped accepts SIGKILL, so the kill succeeds; the
+// recorded exit is SIGTERM's, so the plugin exited after SIGTERM and was not
+// killed.
+func TestExternalTerminateExitBeforeKillIsNotAKill(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("external plugins use Unix sockets and signals")
+	}
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh is not available")
+	}
+	for _, tc := range []struct {
+		name     string
+		verified bool
+		want     string
+	}{
+		{"unverified", false, ""},
+		{"verified", true, "ignored Stop and exited after SIGTERM"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			stderr := &readyWriter{ready: make(chan struct{})}
+			inst, reap := newUnreapedInstance(
+				t,
+				100*time.Millisecond,
+				exec.Command(sh, "-c", "echo ready >&2; exec sleep 60"),
+				stderr,
+			)
+			testutil.RequireReceive(
+				t, stderr.ready, 10*time.Second, "plugin did not start",
+			)
+			if tc.verified {
+				inst.verified.Store(true)
+				inst.control = stopFunc{stop: func(ctx context.Context) error {
+					<-ctx.Done()
+					return ctx.Err()
+				}}
+			}
+			afterStopBegins(inst, time.Second, reap)
+
+			err := inst.Stop(t.Context())
+			if tc.want == "" {
+				require.NoError(t, err)
+			} else {
+				require.EqualError(t, err, "plugin "+inst.name()+" "+tc.want)
+			}
+		})
+	}
 }
