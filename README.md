@@ -52,9 +52,14 @@ provides pluggable storage and client interfaces.
   `queryLedgerState/liveStakeDistribution`,
   `queryLedgerState/projectedRewards`) and the stake pool queries
   (`queryLedgerState/stakePools`, `queryLedgerState/stakePoolsPerformances`,
-  `queryLedgerState/operationalCertificates`). Acquiring a ledger state is
-  WebSocket only for the same reason, and a query without one reads the tip.
-  The other ledger-state query methods are not served yet.
+  `queryLedgerState/operationalCertificates`) and the governance queries
+  (`queryLedgerState/constitution`, `queryLedgerState/constitutionalCommittee`,
+  `queryLedgerState/governanceProposals`,
+  `queryLedgerState/delegateRepresentatives`), answered from Conway on.
+  Acquiring a ledger state is WebSocket only for the same reason, and a query
+  without one reads the tip. `queryLedgerState/dump` is refused, as Dingo
+  keeps no ledger state in the node's encoding to save. The other
+  ledger-state query methods are not served yet.
 - **Dingo contributors:** [development guide](docs/development.md), [local
   DevNet](docs/devnet.md), [benchmarks and profiling](docs/benchmarks.md),
   [architecture](ARCHITECTURE.md), [database design](DATABASE.md), and [plugin
