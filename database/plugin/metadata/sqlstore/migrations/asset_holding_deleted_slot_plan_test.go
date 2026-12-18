@@ -137,7 +137,7 @@ func (f *holdingDeletedSlotFixture) runBatch(
 	return result
 }
 
-// The update must read each output once, through the join, with no
+// The update must read the output once per holding, through the join, with no
 // correlated subquery per holding.
 func TestAssetHoldingDeletedSlotBackfillReadsOutputOnce(t *testing.T) {
 	t.Parallel()
@@ -203,7 +203,7 @@ func TestAssetHoldingDeletedSlotBackfillBoundsRange(t *testing.T) {
 	t.Parallel()
 	f := newHoldingDeletedSlotFixture(t)
 	// Cursor 10 excludes holdings of output 10; limit 4 covers
-	// (10,12] by holding count: 11/1, 11/2, 12/1, 13/1.
+	// (10,13] by holding count: 11/1, 11/2, 12/1, 13/1.
 	result := f.runBatch(t, "10", 4, true)
 	require.Equal(t, "13", result.Cursor)
 	require.Equal(t, int64(1), result.Rows)
@@ -241,4 +241,47 @@ func TestAssetHoldingDeletedSlotBackfillRollbackAndResume(t *testing.T) {
 		"12/1": 41, "13/1": 0, "14/2": 42, "15/1": -1,
 		"16/1": 0, "17/1": 43, "17/2": 43,
 	}, f.holdingSlots(t))
+}
+
+// The statement Postgres and MySQL run must produce the same rows, cursor and
+// affected count as the SQLite join for every cursor and limit, so each is run
+// against its own copy of the same fixture.
+func TestAssetHoldingDeletedSlotCorrelatedUpdateMatchesJoin(t *testing.T) {
+	t.Parallel()
+	for _, window := range []struct {
+		cursor string
+		limit  int
+	}{{"", 100}, {"10", 4}, {"13", 100}} {
+		joined := newHoldingDeletedSlotFixture(t)
+		correlated := newHoldingDeletedSlotFixture(t)
+		run := func(
+			f *holdingDeletedSlotFixture,
+			update string,
+		) BatchResult {
+			tx, err := f.db.BeginTx(context.Background(), nil)
+			require.NoError(t, err)
+			result, err := runAssetHoldingDeletedSlotBatch(
+				context.Background(),
+				Batch{
+					Tx:     tx,
+					Cursor: window.cursor,
+					Limit:  window.limit,
+					Rebind: func(q string) string { return q },
+				},
+				update,
+			)
+			require.NoError(t, err)
+			require.NoError(t, tx.Commit())
+			return result
+		}
+		want := run(joined, assetHoldingDeletedSlotJoinUpdate)
+		got := run(correlated, assetHoldingDeletedSlotCorrelatedUpdate)
+		require.Equal(t, want, got, "cursor %q limit %d", window.cursor, window.limit)
+		require.Equal(
+			t,
+			joined.holdingSlots(t),
+			correlated.holdingSlots(t),
+			"cursor %q limit %d", window.cursor, window.limit,
+		)
+	}
 }

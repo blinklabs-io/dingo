@@ -41,8 +41,8 @@ WHERE utxo_id > ? AND utxo_id <= ?
   )`
 
 // assetHoldingDeletedSlotJoinUpdate does the same in SQLite with one read of
-// each output: UPDATE ... FROM joins the holding to its output once and
-// supplies both the filter and the value.
+// the output for each holding: UPDATE ... FROM joins the holding to its output
+// once and supplies both the filter and the value.
 const assetHoldingDeletedSlotJoinUpdate = `
 UPDATE asset_holding SET deleted_slot = u.deleted_slot
 FROM utxo u
