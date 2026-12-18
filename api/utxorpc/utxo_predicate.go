@@ -23,15 +23,12 @@ import (
 
 // utxoPredicateNode is a SearchUtxos UtxoPredicate converted once at the API
 // boundary. As for TxPredicate, its match, not, all_of and any_of parts must
-// all hold, and a node with none of them matches nothing.
+// all hold, and a node with none of them matches every output.
 type utxoPredicateNode struct {
 	match *utxorpcCardano.TxOutputPattern
-	// matchNonCardano is true when the predicate had a match for another
-	// chain. Such a node is unevaluable and never matches.
-	matchNonCardano bool
-	not             []*utxoPredicateNode
-	allOf           []*utxoPredicateNode
-	anyOf           []*utxoPredicateNode
+	not   []*utxoPredicateNode
+	allOf []*utxoPredicateNode
+	anyOf []*utxoPredicateNode
 }
 
 func utxoPredicateFromProto(p *query.UtxoPredicate) *utxoPredicateNode {
@@ -46,16 +43,12 @@ func utxoPredicateFromProtoWithDepth(
 		return nil
 	}
 	if depth >= maxTxPredicateDepth {
-		return &utxoPredicateNode{matchNonCardano: true}
+		// Evaluation and candidate bounds stop at the same depth, so the
+		// node's empty parts are never read.
+		return &utxoPredicateNode{}
 	}
 	n := &utxoPredicateNode{}
-	if m := p.GetMatch(); m != nil {
-		if c := m.GetCardano(); c != nil {
-			n.match = c
-		} else {
-			n.matchNonCardano = true
-		}
-	}
+	n.match = p.GetMatch().GetCardano()
 	children := func(group []*query.UtxoPredicate) []*utxoPredicateNode {
 		var out []*utxoPredicateNode
 		for _, c := range group {
@@ -93,9 +86,7 @@ func (u *Utxorpc) evalUtxoPredicate(
 		return predUnevaluable
 	}
 	parts := make([]predOutcome, 0, 4)
-	if n.matchNonCardano {
-		parts = append(parts, predUnevaluable)
-	} else if n.match != nil {
+	if n.match != nil {
 		parts = append(parts, u.txOutputPatternMatches(out, n.match))
 	}
 	for _, c := range n.not {
@@ -115,7 +106,7 @@ func (u *Utxorpc) evalUtxoPredicate(
 		}
 		parts = append(parts, combineORBranches(sub))
 	}
-	return combineNodeParts(parts)
+	return combineANDBranches(parts)
 }
 
 // utxoCandidates is a superset of the outputs a predicate can match, in the
@@ -164,14 +155,6 @@ func utxoPredicateCandidates(
 	depth int,
 ) (utxoCandidates, error) {
 	if n == nil || depth >= maxTxPredicateDepth {
-		return utxoCandidates{}, nil
-	}
-	if n.matchNonCardano {
-		// The node never matches, but a malformed pattern beneath it is
-		// still rejected.
-		if err := validateUtxoPredicateChildren(n, depth); err != nil {
-			return utxoCandidates{}, err
-		}
 		return utxoCandidates{}, nil
 	}
 	var bound *utxoCandidates
@@ -234,27 +217,17 @@ func utxoPredicateCandidates(
 		consider(union)
 	}
 	if bound == nil {
-		return utxoCandidates{}, nil
+		// No part bounds the node, so it matches every output.
+		return utxoCandidates{all: true}, nil
 	}
 	return *bound, nil
-}
-
-func validateUtxoPredicateChildren(n *utxoPredicateNode, depth int) error {
-	for _, group := range [][]*utxoPredicateNode{n.not, n.allOf, n.anyOf} {
-		for _, c := range group {
-			if _, err := utxoPredicateCandidates(c, depth+1); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
 }
 
 // outputPatternCandidates bounds a TxOutputPattern by its address and by its
 // asset pattern, which bounds the outputs to those holding a native asset
 // even when it names neither a policy nor an asset name. A pattern with
-// neither an address nor an asset bounds nothing; an address pattern with no
-// field set is unevaluable and matches no output.
+// neither an address nor an asset bounds nothing, and an address pattern
+// with no field set bounds nothing either.
 func outputPatternCandidates(
 	pat *utxorpcCardano.TxOutputPattern,
 ) (utxoCandidates, error) {
@@ -263,7 +236,7 @@ func outputPatternCandidates(
 		assets = []models.UtxoAssetPattern{utxoAssetPattern(asset)}
 	}
 	addr := pat.GetAddress()
-	if addr == nil {
+	if !addressPatternHasConstraint(addr) {
 		return utxoCandidates{all: true, assets: assets}, nil
 	}
 	patterns, err := searchUtxoAddressPatterns(addr)

@@ -18,12 +18,13 @@ import (
 	"bytes"
 
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
-	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	cardano "github.com/utxorpc/go-codegen/utxorpc/v1alpha/cardano"
 	"google.golang.org/protobuf/proto"
 )
 
 // Certificate pattern matching notes (utxorpc Cardano TxPattern.has_certificate):
+//   - A pattern with no certificate type set matches any certificate, so it
+//     selects every transaction that carries one.
 //   - Empty nested messages (no populated inner fields) mean “match this
 //     certificate type only” (e.g. any stake delegation, any pool retirement).
 //   - StakeDelegationPattern: optional stake_credential and pool_keyhash; when
@@ -45,12 +46,15 @@ func (u *Utxorpc) txPatternMatchHasCertificate(
 	tx gledger.Transaction,
 	pat *cardano.CertificatePattern,
 ) predOutcome {
-	if pat == nil || pat.GetCertificateType() == nil {
+	if pat == nil {
 		return predUnevaluable
 	}
 	certs := tx.Certificates()
 	if len(certs) == 0 {
 		return predNoMatch
+	}
+	if pat.GetCertificateType() == nil {
+		return predMatch
 	}
 	var sawUnevaluable bool
 	for _, c := range certs {
@@ -280,18 +284,6 @@ func forEachStakeHashInCert(uc *cardano.Certificate, fn func([]byte)) {
 		addSC(uc.GetVoteRegDelegCert().GetStakeCredential())
 	case uc.GetStakeVoteRegDelegCert() != nil:
 		addSC(uc.GetStakeVoteRegDelegCert().GetStakeCredential())
-	case uc.GetPoolRegistration() != nil:
-		pr := uc.GetPoolRegistration()
-		// reward_account is a reward address: a header byte, then the
-		// credential hash.
-		if ra := pr.GetRewardAccount(); len(ra) == 1+lcommon.AddressHashSize {
-			fn(ra[1:])
-		}
-		for _, o := range pr.GetPoolOwners() {
-			if len(o) > 0 {
-				fn(o)
-			}
-		}
 	case uc.GetAuthCommitteeHotCert() != nil:
 		h := uc.GetAuthCommitteeHotCert()
 		addSC(h.GetCommitteeColdCredential())
