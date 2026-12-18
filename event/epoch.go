@@ -23,6 +23,8 @@ type EpochTransitionEvent struct {
 	NewEpoch      uint64
 	BoundarySlot  uint64
 	EpochNonce    []byte
+	// IncomingEraID selects SNAP stake rules before the incoming epoch row exists.
+	IncomingEraID *uint
 	// ProtocolVersion is the protocol major version active for the boundary.
 	ProtocolVersion uint
 	// SnapshotSlot is the slot at which snapshot should be taken (typically boundary - 1)
