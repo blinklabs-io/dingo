@@ -270,9 +270,9 @@ func (m *Mempool) TransactionHashesByAddress(address string) []string {
 	}
 	slices.SortFunc(txs, func(a, b *MempoolTransaction) int {
 		switch {
-		case a.seq < b.seq:
+		case a.Seq < b.Seq:
 			return -1
-		case a.seq > b.seq:
+		case a.Seq > b.Seq:
 			return 1
 		}
 		return 0

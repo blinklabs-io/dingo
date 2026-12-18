@@ -762,8 +762,77 @@ func (s *submitServiceServer) WatchMempool(
 	queue := newMempoolStreamQueue(s.utxorpc.config.MaxMempoolWatchQueue)
 	// Carries a slow-consumer refusal from the event handler.
 	errCh := make(chan error, 1)
+	// item decodes a pool transaction and returns its response, or nil when
+	// the predicate does not select it.
+	item := func(
+		hash string,
+		txType uint,
+		txRawBytes []byte,
+	) *submit.WatchMempoolResponse {
+		tx, err := safedecode.Transaction(txType, txRawBytes)
+		if err != nil {
+			s.utxorpc.config.Logger.Error(
+				"failed to decode tx in WatchMempool",
+				"error", err,
+			)
+			return nil
+		}
+		if tx == nil {
+			s.utxorpc.config.Logger.Error(
+				"decoded transaction is nil in WatchMempool",
+			)
+			return nil
+		}
+		if predicate != nil && !s.utxorpc.matchTxPredicateNode(
+			tx,
+			predTree,
+			s.utxorpc.newTxInputSource(ctx, nil),
+		) {
+			return nil
+		}
+		record := s.mempoolTxRecord(hash, txType, txRawBytes, tx)
+		mask.apply(record)
+		return &submit.WatchMempoolResponse{Tx: record}
+	}
+	offer := func(resp *submit.WatchMempoolResponse) {
+		if resp == nil {
+			return
+		}
+		if err := queue.offer(resp); err != nil {
+			select {
+			case errCh <- err:
+			default:
+			}
+		}
+	}
 
-	// Subscribe to mempool add-transaction events
+	// The stream subscribes before it reads the pool, so a transaction
+	// admitted in between is in the read, its event, or both. Events that
+	// arrive before the read are held until it is taken; then an event whose
+	// admission number the read holds is dropped. Admission numbers are never
+	// reused, so each event is checked against the read once, and one for a
+	// transaction that left the pool before the read is still sent.
+	var (
+		gateMu   sync.Mutex
+		gateOpen bool
+		held     []mempool.AddTransactionEvent
+		inRead   map[uint64]struct{}
+	)
+	admit := func(addEvt mempool.AddTransactionEvent) {
+		if _, ok := inRead[addEvt.Seq]; ok {
+			delete(inRead, addEvt.Seq)
+			return
+		}
+		txType, err := safedecode.TransactionType(addEvt.Body)
+		if err != nil {
+			s.utxorpc.config.Logger.Error(
+				"failed to determine tx type",
+				"error", err,
+			)
+			return
+		}
+		offer(item(addEvt.Hash, txType, addEvt.Body))
+	}
 	subId := s.utxorpc.config.EventBus.SubscribeFunc(
 		mempool.AddTransactionEventType,
 		func(evt event.Event) {
@@ -780,59 +849,54 @@ func (s *submitServiceServer) WatchMempool(
 			if !ok {
 				return
 			}
-			txRawBytes := addEvt.Body
-			txType, err := safedecode.TransactionType(
-				txRawBytes,
-			)
-			if err != nil {
-				s.utxorpc.config.Logger.Error(
-					"failed to determine tx type",
-					"error", err,
-				)
+			gateMu.Lock()
+			defer gateMu.Unlock()
+			if !gateOpen {
+				held = append(held, addEvt)
 				return
 			}
-			tx, err := safedecode.Transaction(
-				txType,
-				txRawBytes,
-			)
-			if err != nil {
-				s.utxorpc.config.Logger.Error(
-					"failed to decode tx in WatchMempool",
-					"error", err,
-				)
-				return
-			}
-			if tx == nil {
-				s.utxorpc.config.Logger.Error(
-					"decoded transaction is nil in WatchMempool",
-				)
-				return
-			}
-			shouldSend := predicate == nil ||
-				s.utxorpc.matchTxPredicateNode(
-					tx,
-					predTree,
-					s.utxorpc.newTxInputSource(ctx, nil),
-				)
-			if !shouldSend {
-				return
-			}
-			record := s.mempoolTxRecord(addEvt.Hash, txType, txRawBytes, tx)
-			mask.apply(record)
-			if err := queue.offer(&submit.WatchMempoolResponse{
-				Tx: record,
-			}); err != nil {
-				select {
-				case errCh <- err:
-				default:
-				}
-			}
+			admit(addEvt)
 		},
 	)
 	defer s.utxorpc.config.EventBus.Unsubscribe(
 		mempool.AddTransactionEventType,
 		subId,
 	)
+
+	pool, _ := s.utxorpc.config.Mempool.TransactionsBounded(0, 0)
+	slices.SortFunc(pool, func(a, b mempool.MempoolTransaction) int {
+		return cmp.Compare(a.Seq, b.Seq)
+	})
+	gateMu.Lock()
+	inRead = make(map[uint64]struct{}, len(pool))
+	for _, tx := range pool {
+		inRead[tx.Seq] = struct{}{}
+	}
+	gateOpen = true
+	for _, addEvt := range held {
+		if ctx.Err() != nil {
+			break
+		}
+		admit(addEvt)
+	}
+	held = nil
+	gateMu.Unlock()
+	// New transactions queue while the pool is sent, so they follow it.
+	for _, tx := range pool {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		resp := item(tx.Hash, tx.Type, tx.Cbor)
+		if resp == nil {
+			continue
+		}
+		if err := stream.Send(resp); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return err
+		}
+	}
 
 	for {
 		select {
