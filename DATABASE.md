@@ -4004,8 +4004,8 @@ the one before, through `GetPParamUpdates`, which `LedgerDB` exposes.
 `GetPParamUpdates` and `ForecastPParamUpdates` are answered from the set's
 proposals, newest first, without row IDs: the forecast numbers the rows in
 the order stored, which is the order the store's IDs give within a slot, and
-reads an epoch record only for a proposal that carries a protocol version
-update. `ComputeAndApplyPParamUpdates` computes the enactment from the
+reads the epoch records only for a proposal that carries a protocol version
+update or coinsPerUTxOWord, or does not decode. `ComputeAndApplyPParamUpdates` computes the enactment from the
 set's proposals and epoch records with `database.ComputeClassicPParamEnactmentFromRows`,
 over a copy of the current parameters, and stages the `pparams` row that
 results. A set that does not hold the proposals refuses the enactment. The
@@ -13010,10 +13010,14 @@ and `updatePpup`: a row outside the reference domain, or carrying a cost
 model that epoch `E-1`'s protocol version rejects, is refused and skipped, as
 the reference would have rejected its transaction; each genesis key's vote is
 its latest remaining row in (`added_slot`, `id`) order; rows added before epoch
-`E-1` began (proposals carried over from `E-2`) are all discarded when any
-key's latest remaining carried-over row proposes a protocol version that
-cannot follow epoch `E-1`'s, which is the only case that reads the `epoch` row
-for `E-1`; votes are grouped by decoded update value, not by CBOR bytes; and
+`E-1` began (proposals carried over from `E-2`) are translated to epoch
+`E-1`'s era when `E-2` was in an earlier one, as the reference translates
+pending proposals at a hard fork (`TranslateClassicUpdate`: into Alonzo key 15
+is removed; into Babbage keys 12 and 13 are removed and key 17 is divided by
+8), and are all discarded when any key's latest remaining carried-over row
+proposes a protocol version that cannot follow epoch `E-1`'s; the `epoch` rows
+for `E-1` and `E-2` are read only when a row carries a protocol version or key
+17, or does not decode; votes are grouped by decoded update value, not by CBOR bytes; and
 exactly one value must reach `updateQuorum`, with the result keeping
 `maxTxSize + maxBlockHeaderSize < maxBlockBodySize`. Otherwise nothing is
 enacted.
