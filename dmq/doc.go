@@ -79,14 +79,18 @@
 //
 // # Node-to-node exchange
 //
-// Stack.AttachPeer runs CIP-0137's node-to-node message submission, version 2
-// as dmq-node encodes it, over a connection the caller supplies. Both sides can
+// Stack.AttachPeer runs CIP-0137's node-to-node message submission, versions 2
+// and 3 as dmq-node encodes them, over a connection the caller supplies. A
+// version 2 peer gets each pool's messages paced; a version 3 peer does not.
+// Both sides can
 // serve and pull: the serving side announces pooled message IDs and sizes from a
 // per-peer cursor and returns bodies on request, and the pulling side, which is
 // the connection's initiator, fetches the IDs it lacks and admits them through
 // the same checks a local submission gets, including the size limits CIP-0137
-// fixes. Each reply is authenticated as one batch at one current slot, and
-// none of it is admitted if any message in it is invalid. The connection also
+// fixes. Each reply is authenticated at one current slot, judging each message
+// on its own: one too close to its pool's others, or whose operational
+// certificate counter went backwards, is dropped, and any other invalid
+// message ends the connection with none of the reply admitted. The connection also
 // runs keep-alive on dmq-node's mini-protocol number 12.
 // internal/test/dmqinterop runs it against a real dmq-node.
 //
