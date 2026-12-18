@@ -17,6 +17,7 @@ package sqlstore
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -185,14 +186,48 @@ func collectorOf(ctx context.Context) *drepPowerCollector {
 // calls add their DRep differences to, and writes them as one multi-row
 // upsert when fn returns. A writer called outside it writes its own
 // difference.
+//
+// The call is all-or-nothing inside a caller-owned transaction: the writes
+// reach the collector before they are flushed, so an error after some of them
+// would otherwise leave rows whose power differences were dropped. A savepoint
+// restores every write fn and the flush made when either fails. A read inside
+// fn can write the batch accumulator's queued rows through the read barrier,
+// so its in-memory state is restored with the savepoint, as sqlTxn.RollbackTo
+// does.
+//
+// db must belong to a transaction: PostgreSQL and MySQL reject a savepoint
+// outside one, so an autocommit handle is refused on every dialect rather than
+// only on those.
 func (s drepPowerOps) withDRepPowerBatch(
 	ctx context.Context,
 	db queryer,
 	fn func(context.Context) error,
-) error {
+) (err error) {
 	if collectorOf(ctx) != nil {
 		return fn(ctx)
 	}
+	if isAutocommitQueryer(db) {
+		return errDRepPowerBatchAutocommit
+	}
+	const savepoint = "drep_power_batch"
+	if _, err := db.ExecContext(ctx, "SAVEPOINT "+savepoint); err != nil {
+		return err
+	}
+	accumulator, before := checkpointUnflushed(db)
+	defer func() {
+		if err != nil {
+			_, rollbackErr := db.ExecContext(
+				ctx,
+				"ROLLBACK TO SAVEPOINT "+savepoint,
+			)
+			err = errors.Join(err, rollbackErr)
+			if rollbackErr == nil && accumulator != nil {
+				accumulator.restore(before)
+			}
+		}
+		_, releaseErr := db.ExecContext(ctx, "RELEASE SAVEPOINT "+savepoint)
+		err = errors.Join(err, releaseErr)
+	}()
 	collector := &drepPowerCollector{
 		batch: drepPowerBatch{},
 		dirty: stakeDirtyBatch{},
@@ -204,6 +239,48 @@ func (s drepPowerOps) withDRepPowerBatch(
 		return err
 	}
 	return s.flushDRepPower(ctx, db, collector.batch)
+}
+
+var errDRepPowerBatchAutocommit = errors.New(
+	"sqlstore: DRep power batch needs a transaction, not the autocommit pool",
+)
+
+// isAutocommitQueryer reports whether db is the connection pool, which
+// dbFromTxn returns for a nil transaction, rather than a transaction.
+func isAutocommitQueryer(db queryer) bool {
+	for {
+		switch v := db.(type) {
+		case barrierQueryer:
+			db = v.queryer
+		case countingQueryer:
+			db = v.queryer
+		case dialectQueryer:
+			db = v.queryer
+		case *sql.DB:
+			return true
+		default:
+			return false
+		}
+	}
+}
+
+// checkpointUnflushed checkpoints the batch accumulator db reads through, when
+// it holds rows a read would write. Nothing else can change the accumulator
+// inside a savepoint, so a clean one needs no checkpoint.
+func checkpointUnflushed(
+	db queryer,
+) (*transactionBatchAccumulator, transactionBatchCheckpoint) {
+	barrier, ok := db.(barrierQueryer)
+	if !ok {
+		return nil, transactionBatchCheckpoint{}
+	}
+	acc := barrier.accumulator
+	if acc.overlay == nil && !acc.replay.dirty() &&
+		!acc.replay.outputsDirty() && !acc.replay.edgesDirty() &&
+		!acc.replay.appliedDirty() {
+		return nil, transactionBatchCheckpoint{}
+	}
+	return acc, acc.checkpoint()
 }
 
 func (s *Store) withDRepPowerBatch(

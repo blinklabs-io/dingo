@@ -16952,10 +16952,13 @@ var errRollbackLedgerValidationSession = errors.New(
 // ValidateLeiosEndorserBlockTransactions validates an announced endorser
 // block against the exact ledger snapshot named by basis, which must be the
 // applied ledger tip. Peers and voters pass LeiosEndorserBlockBasisHash; a
-// forger checking its own announcement before the ranking block is adopted
-// passes LeiosValidationParentHash, which is equivalent only because a
-// locally built announcing block carries no transactions of its own and the
-// certified closure its local forger carries with
+// forger checking its own transaction-free announcement before the ranking
+// block is adopted passes LeiosValidationParentHash. A local announcement
+// with ranking-block transactions is accepted through its ledger-owned
+// prepared-selection receipt before this function is reached. If receipt
+// reuse fails, the local ranking-block prefix carried in the context is
+// applied before the endorser-block transactions. The certified closure a
+// local forger carries with
 // forging.WithLeiosCertifiedClosure is applied first, as the announcing block
 // applies it. The closure is honoured only for that parent basis, and only for
 // a header that certifies. It uses one repeatable-read transaction and applies
@@ -16976,7 +16979,27 @@ func (ls *LedgerState) ValidateLeiosEndorserBlockTransactions(
 			ErrInvalidLeiosEndorserBlockTransactions,
 		)
 	}
+	if ctx == nil {
+		ctx = context.Background() //nolint:contextcheck // literal-nil fallback
+	}
+	rankingTxs := forging.LeiosRankingBlockTransactionsFromContext(ctx)
 	var totalBytes uint64
+	for i, txCbor := range rankingTxs {
+		if len(txCbor) == 0 {
+			return fmt.Errorf(
+				"%w: leios ranking transaction %d is empty",
+				ErrInvalidLeiosEndorserBlockTransactions,
+				i,
+			)
+		}
+		if uint64(len(txCbor)) > (16<<20)-totalBytes {
+			return fmt.Errorf(
+				"%w: leios ranking and endorser transactions exceed validation byte limit",
+				ErrInvalidLeiosEndorserBlockTransactions,
+			)
+		}
+		totalBytes += uint64(len(txCbor))
+	}
 	for i, txCbor := range txs {
 		if len(txCbor) == 0 {
 			return fmt.Errorf(
@@ -16993,9 +17016,6 @@ func (ls *LedgerState) ValidateLeiosEndorserBlockTransactions(
 		}
 		totalBytes += uint64(len(txCbor))
 	}
-	if ctx == nil {
-		ctx = context.Background() //nolint:contextcheck // literal-nil fallback
-	}
 	slot := header.SlotNumber()
 	closureTxs, err := leiosCertifiedClosureForValidation(ctx, header, basis)
 	if err != nil {
@@ -17005,7 +17025,7 @@ func (ls *LedgerState) ValidateLeiosEndorserBlockTransactions(
 	// from, a run on the bare basis, so closure runs never reuse a prefix.
 	var reuse *leiosValidationReuse
 	if len(closureTxs) == 0 {
-		reuse = newLeiosValidationReuse(header, basis, txs)
+		reuse = newLeiosValidationReuse(header, basis, rankingTxs, txs)
 	}
 	basisIsCurrentTip := func() bool {
 		_, currentTip := ls.loadStateSnapshots()
@@ -17038,8 +17058,9 @@ func (ls *LedgerState) ValidateLeiosEndorserBlockTransactions(
 			if err != nil {
 				return err
 			}
-			consumed := make(map[utxoref.Key]struct{}, len(txs)*2)
-			created := make(map[utxoref.Key]lcommon.Utxo, len(txs)*4)
+			transactionCount := len(rankingTxs) + len(txs)
+			consumed := make(map[utxoref.Key]struct{}, transactionCount*2)
+			created := make(map[utxoref.Key]lcommon.Utxo, transactionCount*4)
 			// Closure application records a repeated transaction, or one the
 			// ledger already holds, once.
 			closureKeep, err := endorserTransactionIndexesToApply(
@@ -17078,6 +17099,71 @@ func (ls *LedgerState) ValidateLeiosEndorserBlockTransactions(
 					created[utxoref.ForUtxo(utxo)] = utxo
 				}
 				for _, input := range closureTx.Consumed() {
+					consumed[utxoref.ForInput(input)] = struct{}{}
+				}
+			}
+			for i, txCbor := range rankingTxs {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if !stillCurrent() {
+					if !basisIsCurrentTip() {
+						return ErrLeiosValidationParentSuperseded
+					}
+					return ErrLeiosValidationParentUnavailable
+				}
+				tx, err := safedecode.DijkstraBlockTransaction(txCbor)
+				if err != nil {
+					return fmt.Errorf(
+						"%w: decode leios ranking transaction %d: %w",
+						ErrInvalidLeiosEndorserBlockTransactions,
+						i,
+						err,
+					)
+				}
+				if err := validateTransactionOutputIndexes(
+					[]lcommon.Transaction{tx},
+				); err != nil {
+					return fmt.Errorf(
+						"validate leios ranking transaction %d output indexes: %w",
+						i,
+						err,
+					)
+				}
+				if err := validate(tx, consumed, created, nil); err != nil {
+					if _, ok := errors.AsType[*semanticTxValidationError](err); ok {
+						return fmt.Errorf(
+							"%w: leios ranking transaction %d at slot %d: %w",
+							ErrInvalidLeiosEndorserBlockTransactions,
+							i,
+							slot,
+							err,
+						)
+					}
+					return fmt.Errorf(
+						"leios ranking transaction %d at slot %d: %w",
+						i,
+						slot,
+						err,
+					)
+				}
+				if err := applyTx(
+					tx,
+					len(closureTxs)+i,
+					ocommon.NewPoint(slot, header.Hash().Bytes()),
+					uint(header.Era().Id),
+					header.BlockNumber(),
+				); err != nil {
+					return fmt.Errorf(
+						"apply leios ranking transaction %d: %w",
+						i,
+						err,
+					)
+				}
+				for _, utxo := range tx.Produced() {
+					created[utxoref.ForUtxo(utxo)] = utxo
+				}
+				for _, input := range tx.Consumed() {
 					consumed[utxoref.ForInput(input)] = struct{}{}
 				}
 			}
@@ -17144,7 +17230,7 @@ func (ls *LedgerState) ValidateLeiosEndorserBlockTransactions(
 				// against all earlier ledger effects, not only earlier UTxOs.
 				applyErr := applyTx(
 					tx,
-					len(closureTxs)+i,
+					len(closureTxs)+len(rankingTxs)+i,
 					ocommon.NewPoint(slot, header.Hash().Bytes()),
 					uint(header.Era().Id),
 					header.BlockNumber(),
@@ -17162,7 +17248,8 @@ func (ls *LedgerState) ValidateLeiosEndorserBlockTransactions(
 				}
 				trace.SpanFromContext(ctx).SetAttributes(
 					attribute.Int(
-						"leios.validation.transactions_completed", i+1,
+						"leios.validation.transactions_completed",
+						len(rankingTxs)+i+1,
 					),
 					attribute.Int(
 						"leios.validation.transactions_reused", reused,
