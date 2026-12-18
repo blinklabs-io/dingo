@@ -40,12 +40,12 @@ const maxTxPredicateDepth = 64
 // this struct.
 type txPredicateNode struct {
 	match *cardano.TxPattern
-	// matchNonCardano is true when the protobuf had a Match field but no
-	// Cardano TxPattern (unsupported chain). The subtree is unevaluable.
-	matchNonCardano bool
-	not             []*txPredicateNode
-	allOf           []*txPredicateNode
-	anyOf           []*txPredicateNode
+	// unevaluable is set on a node past the depth limit. The subtree never
+	// matches. A Match with no Cardano TxPattern sets nothing, so it holds.
+	unevaluable bool
+	not         []*txPredicateNode
+	allOf       []*txPredicateNode
+	anyOf       []*txPredicateNode
 }
 
 type txPatternProto interface {
@@ -113,15 +113,11 @@ func buildTxPredicateNodeFromProtoWithDepth[
 		return nil
 	}
 	if depth >= maxTxPredicateDepth {
-		return &txPredicateNode{matchNonCardano: true}
+		return &txPredicateNode{unevaluable: true}
 	}
 	n := &txPredicateNode{}
 	if m := p.GetMatch(); !isNilMatch(m) {
-		if c := m.GetCardano(); c != nil {
-			n.match = c
-		} else {
-			n.matchNonCardano = true
-		}
+		n.match = m.GetCardano()
 	}
 	for _, c := range p.GetNot() {
 		if !isNilPredicate(c) {
@@ -291,7 +287,7 @@ func evalTxPredicateOutcomeWithDepth(
 		return predUnevaluable
 	}
 	parts := make([]predOutcome, 0, 4)
-	if p.matchNonCardano {
+	if p.unevaluable {
 		parts = append(parts, predUnevaluable)
 	} else if p.match != nil {
 		parts = append(parts, leaf(tx, p.match))

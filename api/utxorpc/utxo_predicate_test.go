@@ -312,6 +312,52 @@ func TestSearchUtxosEvaluatesCompositePredicates(t *testing.T) {
 			},
 			fullScan: true,
 		},
+		"match without a chain matches every output": {
+			pred: &query.UtxoPredicate{Match: &query.AnyUtxoPattern{}},
+			want: []string{
+				key(0x10, 0), key(0x10, 1), key(0x11, 0),
+				key(0x12, 0), key(0x13, 0), key(0x13, 1),
+			},
+			fullScan: true,
+		},
+		"match an empty output pattern matches every output": {
+			pred: &query.UtxoPredicate{Match: &query.AnyUtxoPattern{
+				UtxoPattern: &query.AnyUtxoPattern_Cardano{
+					Cardano: &utxorpcCardano.TxOutputPattern{},
+				},
+			}},
+			want: []string{
+				key(0x10, 0), key(0x10, 1), key(0x11, 0),
+				key(0x12, 0), key(0x13, 0), key(0x13, 1),
+			},
+			fullScan: true,
+		},
+		"match an empty address pattern matches every output": {
+			pred: addressPredicate(&utxorpcCardano.AddressPattern{}),
+			want: []string{
+				key(0x10, 0), key(0x10, 1), key(0x11, 0),
+				key(0x12, 0), key(0x13, 0), key(0x13, 1),
+			},
+			fullScan: true,
+		},
+		"match an empty address pattern and a policy": {
+			pred: &query.UtxoPredicate{Match: &query.AnyUtxoPattern{
+				UtxoPattern: &query.AnyUtxoPattern_Cardano{
+					Cardano: &utxorpcCardano.TxOutputPattern{
+						Address: &utxorpcCardano.AddressPattern{},
+						Asset:   policyPredicate(policyP).GetMatch().GetCardano().GetAsset(),
+					},
+				},
+			}},
+			want: []string{key(0x10, 0), key(0x10, 1), key(0x13, 1)},
+		},
+		"all of address and an empty address pattern": {
+			pred: &query.UtxoPredicate{AllOf: []*query.UtxoPredicate{
+				exactAddressPredicate(t, addrA),
+				addressPredicate(&utxorpcCardano.AddressPattern{}),
+			}},
+			want: []string{key(0x10, 0), key(0x10, 1), key(0x11, 0)},
+		},
 		"all of address and not empty": {
 			pred: &query.UtxoPredicate{AllOf: []*query.UtxoPredicate{
 				exactAddressPredicate(t, addrA),
@@ -337,7 +383,7 @@ func TestSearchUtxosEvaluatesCompositePredicates(t *testing.T) {
 			exactAddressPredicate(t, addrA),
 			{Not: []*query.UtxoPredicate{malformed}},
 		}},
-		"under a match for another chain": {
+		"under a match without a chain": {
 			Match: &query.AnyUtxoPattern{},
 			AllOf: []*query.UtxoPredicate{malformed},
 		},

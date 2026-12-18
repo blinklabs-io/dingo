@@ -332,18 +332,18 @@ func TestEvalTxPredicate_NilTree(t *testing.T) {
 	)
 }
 
-func TestTxPredicateFromSubmit_nonCardanoMatchSetsUnevaluable(t *testing.T) {
+// A match with no chain pattern does not constrain the transaction.
+func TestEvalTxPredicate_MatchWithoutChainHolds(t *testing.T) {
 	t.Parallel()
 
-	node := txPredicateFromSubmit(&submit.TxPredicate{
-		Match: &submit.AnyChainTxPattern{},
-	})
-	require.NotNil(t, node)
-	require.True(t, node.matchNonCardano)
-	require.Nil(t, node.match)
+	require.True(t, evalSubmit(
+		nil,
+		&submit.TxPredicate{Match: &submit.AnyChainTxPattern{}},
+		stubLeaf(nil),
+	))
 }
 
-// Regression: not(unsupported chain) must not match every transaction.
+// not of a match with no chain pattern matches nothing.
 func TestMatchTxPredicateNode_Not_nonCardanoInner(t *testing.T) {
 	t.Parallel()
 
@@ -363,7 +363,7 @@ func TestMatchTxPredicateNode_Not_nonCardanoInner(t *testing.T) {
 	))
 }
 
-// Regression: not(address-less Cardano pattern) must not match every tx.
+// not of an empty Cardano pattern matches nothing.
 func TestMatchTxPredicateNode_Not_addresslessCardanoLeaf(t *testing.T) {
 	t.Parallel()
 

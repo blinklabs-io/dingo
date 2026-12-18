@@ -1967,27 +1967,69 @@ func TestMatchesTxPattern_HasCertificateNoCerts(t *testing.T) {
 	require.Equal(t, predNoMatch, u.matchesTxPattern(tx, p))
 }
 
-func TestMatchesTxPattern_HasCertificateMalformedPatternUnevaluable(
-	t *testing.T,
-) {
+// An empty pattern, or an empty field of one, does not constrain the
+// transaction, as in the cardano-node and Dolos matchers.
+func TestMatchesTxPattern_EmptyPatternsMatch(t *testing.T) {
 	t.Parallel()
 	u := txPatternTestUtxorpc(t)
 	h := certPatternHash28(7)
 	var ch common.CredentialHash
 	copy(ch[:], h)
-	cred := common.Credential{
-		CredType:   common.CredentialTypeAddrKeyHash,
-		Credential: ch,
-	}
 	regCert := &common.StakeRegistrationCertificate{
-		CertType:        uint(common.CertificateTypeStakeRegistration),
-		StakeCredential: cred,
+		CertType: uint(common.CertificateTypeStakeRegistration),
+		StakeCredential: common.Credential{
+			CredType:   common.CredentialTypeAddrKeyHash,
+			Credential: ch,
+		},
 	}
-	tx := &txPatternTestTx{certs: []common.Certificate{regCert}}
-	p := &cardano.TxPattern{
-		HasCertificate: &cardano.CertificatePattern{},
+	withOutput := &txPatternTestTx{
+		outs: []common.TransactionOutput{
+			&txPatternTestOutput{addr: txPatternMustAddr(t, txPatternAddrA)},
+		},
 	}
-	require.Equal(t, predUnevaluable, u.matchesTxPattern(tx, p))
+	withCert := &txPatternTestTx{
+		outs:  withOutput.outs,
+		certs: []common.Certificate{regCert},
+	}
+	for name, tc := range map[string]struct {
+		tx   *txPatternTestTx
+		p    *cardano.TxPattern
+		want predOutcome
+	}{
+		"empty pattern": {tx: withOutput, p: &cardano.TxPattern{}, want: predMatch},
+		"has_address {}": {
+			tx:   withOutput,
+			p:    &cardano.TxPattern{HasAddress: &cardano.AddressPattern{}},
+			want: predMatch,
+		},
+		"produces {}": {
+			tx:   withOutput,
+			p:    &cardano.TxPattern{Produces: &cardano.TxOutputPattern{}},
+			want: predMatch,
+		},
+		"produces {address {}}": {
+			tx: withOutput,
+			p: &cardano.TxPattern{Produces: &cardano.TxOutputPattern{
+				Address: &cardano.AddressPattern{},
+			}},
+			want: predMatch,
+		},
+		"has_certificate {} with a certificate": {
+			tx:   withCert,
+			p:    &cardano.TxPattern{HasCertificate: &cardano.CertificatePattern{}},
+			want: predMatch,
+		},
+		"has_certificate {} without a certificate": {
+			tx:   withOutput,
+			p:    &cardano.TxPattern{HasCertificate: &cardano.CertificatePattern{}},
+			want: predNoMatch,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tc.want, u.matchesTxPattern(tc.tx, tc.p))
+		})
+	}
 }
 
 func TestMatchesTxPattern_SignedMint(t *testing.T) {
