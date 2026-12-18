@@ -598,3 +598,45 @@ func TestBuildBlockVRFFreeForgesHeaderWithoutVRFBytes(t *testing.T) {
 	require.NoError(t, verify(true))
 	require.Error(t, verify(false))
 }
+
+// The per-slot KES update retires each period as it ends, whether or not the
+// pool leads a slot, as it does for a classical key: the key file never keeps
+// a period that has passed.
+func TestPQKESKeyEvolvesOnThePeriodChange(t *testing.T) {
+	t.Parallel()
+	cfg := testutil.NewPQKeys(t).Config
+	paths := writePQKeyFiles(t, cfg, 0)
+	creds := loadValidatedPQCredentials(t, cfg, paths)
+
+	_, _, _, err := creds.updateKESForSlot(2)
+	require.NoError(t, err)
+
+	period, _ := readPQKESKeyFile(t, paths.scheme, paths.kes)
+	require.Equal(t, uint64(2), period,
+		"the key file holds the current period's key without a signature")
+}
+
+// Once the period change has evolved and persisted the key, signing in that
+// period needs neither, so it succeeds even where the key file can no longer
+// be written.
+func TestPQKESSignInTheCurrentPeriodDoesNotPersist(t *testing.T) {
+	t.Parallel()
+	cfg := testutil.NewPQKeys(t).Config
+	paths := writePQKeyFiles(t, cfg, 0)
+	creds := loadValidatedPQCredentials(t, cfg, paths)
+
+	_, _, _, err := creds.updateKESForSlot(2)
+	require.NoError(t, err)
+	dir := filepath.Dir(paths.kes)
+	require.NoError(t, os.Chmod(dir, 0o500))
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+	generation := creds.acquireCredentialGeneration()
+	defer generation.release()
+	msg := []byte("header body")
+	sig, err := generation.kesSign(2, msg)
+	require.NoError(t, err)
+	ok, err := pqcrypto.KESVerifyObject(creds.GetKESVKey(), 2, msg, sig)
+	require.NoError(t, err)
+	require.True(t, ok)
+}

@@ -49,6 +49,15 @@ type RemoteKESPreparer interface {
 	Prepare() error
 }
 
+// RemoteKESEvolver is optionally implemented by an in-process RemoteKESSigner
+// that holds its own evolving key. The per-slot KES update calls Evolve with
+// the ABSOLUTE period on every slot, so the key leaves each period when the
+// period ends rather than at the pool's next signature, and a Sign at a
+// leader slot finds the key already at its period.
+type RemoteKESEvolver interface {
+	Evolve(period uint64) error
+}
+
 // AgentKESMaterial is validated serve-key material a KES agent client
 // delivers: the raw KES secret key bytes at AbsolutePeriod, its verification
 // key, and the operational certificate the agent served alongside it.

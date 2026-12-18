@@ -16,6 +16,7 @@ package forging
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -213,8 +214,9 @@ func loadPQCredentialsFromFiles(
 // pqKESSigner is an in-process RemoteKESSigner for a post-quantum KES key of
 // either scheme.
 // Evolving the key costs up to a few hundred milliseconds, so it computes the
-// next period's key in the background after each signature and swaps it in
-// when the period turns. Each evolved key is made durable beside the key file
+// next period's key in the background and swaps it in when the period turns.
+// The per-slot KES update turns it through Evolve, so a pool that leads no
+// slot still retires each period and a leader's Sign does no evolution. Each evolved key is made durable beside the key file
 // before it signs, so a restart can never resume from an earlier period than
 // one already signed.
 type pqKESSigner struct {
@@ -230,8 +232,12 @@ type pqKESSigner struct {
 	// persisted is the relative period of the newest key known to be durable
 	// on disk. The key never signs while key.Period is ahead of it.
 	persisted uint64
-	closed    bool
-	wg        sync.WaitGroup
+	// fileDigest is the SHA-256 of the key file as this signer last read or
+	// wrote it, so an unchanged file passes the ownership check without
+	// decoding the whole key.
+	fileDigest []byte
+	closed     bool
+	wg         sync.WaitGroup
 }
 
 func newPQKESSigner(
@@ -281,6 +287,27 @@ func (s *pqKESSigner) Sign(period uint64, message []byte) ([]byte, error) {
 	}
 	s.precomputeLocked()
 	return sig, nil
+}
+
+// Evolve moves the key forward to the absolute KES period and makes it
+// durable, without signing. It is a no-op once the key is at that period.
+func (s *pqKESSigner) Evolve(period uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.key == nil {
+		return errors.New("post-quantum KES key is closed")
+	}
+	if period < s.start {
+		return nil
+	}
+	if err := s.evolveLocked(period - s.start); err != nil {
+		return err
+	}
+	if err := s.persistLocked(); err != nil {
+		return err
+	}
+	s.precomputeLocked()
+	return nil
 }
 
 func (s *pqKESSigner) evolveLocked(relative uint64) error {
@@ -360,6 +387,8 @@ func (s *pqKESSigner) persistLocked() error {
 			s.key.Period+s.start, err,
 		)
 	}
+	digest := sha256.Sum256(data)
+	s.fileDigest = digest[:]
 	s.persisted = s.key.Period
 	// A sidecar from an earlier build now holds an older key, which would let
 	// its reader sign periods this key has left behind.
@@ -376,11 +405,20 @@ func (s *pqKESSigner) persistLocked() error {
 // leaving a restart to resume the retired key. A file that cannot be read is
 // refused too. Callers hold s.mu.
 func (s *pqKESSigner) checkKeyFileOwnedLocked() error {
-	kf, err := readKeyEnvelope(s.statePath, true)
+	raw, err := keystore.ReadSecretKeyFile(s.statePath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
+		return fmt.Errorf("refusing to sign: cannot verify KES key file: %w", err)
+	}
+	defer wipeCredentialBytes(raw)
+	digest := sha256.Sum256(raw)
+	if s.fileDigest != nil && bytes.Equal(digest[:], s.fileDigest) {
+		return nil
+	}
+	var kf bursa.KeyFile
+	if err := json.Unmarshal(raw, &kf); err != nil {
 		return fmt.Errorf("refusing to sign: cannot verify KES key file: %w", err)
 	}
 	period, data, err := bursa.ParsePQKESSigningKeyFile(kf)
@@ -398,6 +436,7 @@ func (s *pqKESSigner) checkKeyFileOwnedLocked() error {
 			"refusing to sign: the KES key file holds a different key than the one in use; reload the credentials",
 		)
 	}
+	s.fileDigest = digest[:]
 	return nil
 }
 

@@ -871,6 +871,9 @@ func (pc *PoolCredentials) updateKESPeriodUnsafe(period uint64) error {
 			)
 		}
 		pc.remoteKESPeriod = targetPeriod
+		if evolver, ok := pc.remoteSigner.(RemoteKESEvolver); ok {
+			return evolver.Evolve(period)
+		}
 		return nil
 	}
 
