@@ -384,11 +384,21 @@ func (a *NodeAdapter) AssetUTXOs(
 			return nil, 0, err
 		}
 	}
-	// The response rows resolve block hashes and output CBOR through reads of
-	// their own; holding this snapshot's connection across them lets
-	// concurrent requests exhaust the read pool waiting on each other.
+	if a.afterUTXOPage != nil {
+		a.afterUTXOPage()
+	}
+	// Block hashes are read in this snapshot so a rollback cannot leave a
+	// row without one. Output CBOR is resolved through reads of its own;
+	// holding the snapshot's connection across them lets concurrent
+	// requests exhaust the read pool waiting on each other.
+	blockHashes, err := a.addressUtxoBlockHashes(ctx, page, txn)
+	if err != nil {
+		return nil, 0, fmt.Errorf(
+			"get block hashes for asset UTxOs: %w", err,
+		)
+	}
 	txn.Release()
-	infos, err := a.assetUTXOInfos(ctx, page)
+	infos, err := a.assetUTXOInfos(ctx, page, blockHashes)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -541,10 +551,19 @@ func (a *NodeAdapter) assetSwapUTXOs(
 			})
 		}
 	}
-	// assetUTXOInfos reads block hashes and output CBOR on connections of its
-	// own; see AssetUTXOs.
+	if a.afterUTXOPage != nil {
+		a.afterUTXOPage()
+	}
+	blockHashes, err := a.addressUtxoBlockHashes(ctx, page, txn)
+	if err != nil {
+		return nil, 0, fmt.Errorf(
+			"get block hashes for asset UTxOs: %w", err,
+		)
+	}
+	// assetUTXOInfos reads output CBOR on a connection of its own; see
+	// AssetUTXOs.
 	txn.Release()
-	infos, err := a.assetUTXOInfos(ctx, page)
+	infos, err := a.assetUTXOInfos(ctx, page, blockHashes)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -662,18 +681,15 @@ func nonNilAssetName(name []byte) []byte {
 
 // assetUTXOInfos builds the response rows for a page of UTxOs: the output
 // address, datum and reference script come from the decoded output CBOR, the
-// block from the producing transaction.
+// block from blockHashes, which the caller read in the page's snapshot.
 func (a *NodeAdapter) assetUTXOInfos(
 	ctx context.Context,
 	page []models.UtxoWithOrdering,
+	blockHashes map[string]string,
 ) ([]AssetUTXOInfo, error) {
 	ret := make([]AssetUTXOInfo, 0, len(page))
 	if len(page) == 0 {
 		return ret, nil
-	}
-	blockHashes, err := a.addressUtxoBlockHashes(ctx, page)
-	if err != nil {
-		return nil, fmt.Errorf("get block hashes for asset UTxOs: %w", err)
 	}
 	outputCbor, err := a.addressUtxoCbor(page)
 	if err != nil {

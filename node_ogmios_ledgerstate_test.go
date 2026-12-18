@@ -107,6 +107,8 @@ func ogmiosQueryName(query any) string {
 	switch q := query.(type) {
 	case *olocalstatequery.ChainPointQuery:
 		return "point"
+	case *ledger.ChainDepNoncesQuery:
+		return "nonces"
 	case *olocalstatequery.BlockQuery:
 		switch inner := q.Query.(type) {
 		case *olocalstatequery.HardForkQuery:
@@ -117,6 +119,26 @@ func ogmiosQueryName(query any) string {
 				return "history"
 			}
 		case *olocalstatequery.ShelleyQuery:
+			switch inner.Query.(type) {
+			case *olocalstatequery.ShelleyCurrentProtocolParamsQuery:
+				return "pparams"
+			case *olocalstatequery.ShelleyAccountStateQuery:
+				return "account"
+			case *olocalstatequery.ShelleyPoolDistr2Query:
+				return "pooldistr"
+			case *olocalstatequery.ShelleyNonMyopicMemberRewardsQuery:
+				return "nonmyopic"
+			case *olocalstatequery.ShelleyStakePoolsQuery:
+				return "stakepools"
+			case *olocalstatequery.ShelleyStakePoolParamsQuery:
+				return "poolparams"
+			case *olocalstatequery.ShelleySPOStakeDistrQuery:
+				return "spodistr"
+			case *olocalstatequery.ShelleyRewardInfoPoolsQuery:
+				return "rewardinfo"
+			case *olocalstatequery.ShelleyDebugChainDepStateQuery:
+				return "chaindep"
+			}
 			return "epoch"
 		}
 	}

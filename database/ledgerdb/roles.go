@@ -484,6 +484,20 @@ type RewardStore interface {
 		epoch uint64,
 		txn Txn,
 	) ([]*models.RewardAccountOutput, error)
+	// GetRewardAccountOutputsAfter returns the next of an epoch's reward
+	// account outputs after the given one in the store's own order; nil
+	// starts at the first. The live set orders them by credential and the
+	// metadata store by pool, so a caller pages by passing back the last
+	// output of the previous page and does not rely on either order. A page
+	// holds up to limit stored outputs plus those the transaction staged
+	// among or after them, so it can be longer than limit. An empty answer
+	// means no output follows.
+	GetRewardAccountOutputsAfter(
+		epoch uint64,
+		after *models.RewardAccountOutput,
+		limit int,
+		txn Txn,
+	) ([]*models.RewardAccountOutput, error)
 	// GetRewardAccountOutputsForEligibility returns one credential's unfolded
 	// outputs in the given snapshot epochs, including outputs currently marked
 	// nonspendable so the boundary can recheck registration changes.

@@ -636,7 +636,9 @@ type GenesisBootstrapConfig struct {
 type HistoryExpiryConfig struct {
 	// Enabled starts the background expiry worker when true.
 	Enabled bool `yaml:"enabled"   envconfig:"DINGO_HISTORY_EXPIRY_ENABLED"`
-	// Frequency controls how often the worker scans for expired block CBOR.
+	// Frequency is the time between expiry rounds. A round that stops at its
+	// block bound with more due is followed after 10 seconds, or after
+	// Frequency when that is shorter.
 	Frequency time.Duration `yaml:"frequency" envconfig:"DINGO_HISTORY_EXPIRY_FREQUENCY"`
 }
 
@@ -1338,6 +1340,13 @@ type Config struct {
 	LedgerUtxoCheckpointEpochs int `yaml:"ledgerUtxoCheckpointEpochs"    envconfig:"DINGO_LEDGER_UTXO_CHECKPOINT_EPOCHS"`
 	// LedgerUtxoCheckpointKeep is how many checkpoints are retained.
 	LedgerUtxoCheckpointKeep int `yaml:"ledgerUtxoCheckpointKeep"      envconfig:"DINGO_LEDGER_UTXO_CHECKPOINT_KEEP"`
+	// LedgerUtxoBlockCacheSize is the live UTxO set Badger store's block cache
+	// in bytes. Zero keeps Badger's default of 256 MiB.
+	LedgerUtxoBlockCacheSize int64 `yaml:"ledgerUtxoBlockCacheSize"      envconfig:"DINGO_LEDGER_UTXO_BLOCK_CACHE_SIZE"`
+	// LedgerUtxoMemTableSize is the live UTxO set Badger store's memtable
+	// size in bytes. Zero keeps Badger's default of 64 MiB; Badger holds up
+	// to five memtables in memory.
+	LedgerUtxoMemTableSize int64 `yaml:"ledgerUtxoMemTableSize"        envconfig:"DINGO_LEDGER_UTXO_MEM_TABLE_SIZE"`
 	// LedgerValidateAheadEnabled verifies the witness signatures of the
 	// validated blocks of a block-apply chunk on worker goroutines while
 	// earlier blocks of the chunk apply. Not consensus-affecting; on by
@@ -2384,6 +2393,9 @@ type MithrilConfig struct {
 	// pinned Mithril genesis verification key and verifies the chain back to it.
 	// False explicitly selects the unverified bootstrap flow.
 	VerifyCertificates bool `yaml:"verifyCertificates"     envconfig:"DINGO_MITHRIL_VERIFY_CERTS"`
+	// Signer configures the Mithril signer, which signs the aggregator's
+	// stake distribution with the pool's KES key and operational certificate.
+	Signer MithrilSignerConfig `yaml:"signer"`
 	// Server configures snapshot production and serving
 	// (`dingo mithril snapshot create` and `dingo mithril serve`).
 	Server MithrilServerConfig `yaml:"server"`
@@ -2449,6 +2461,30 @@ type MithrilAggregatorConfig struct {
 	// OperatorTokenFile is a legacy configuration input with no effect.
 	// Dingo APIs do not authenticate or authorize callers.
 	OperatorTokenFile string `yaml:"operatorTokenFile"     envconfig:"DINGO_MITHRIL_AGGREGATOR_OPERATOR_TOKEN_FILE"`
+}
+
+// MithrilSignerConfig holds configuration for the Mithril signer.
+type MithrilSignerConfig struct {
+	// Enabled runs the signer alongside the node.
+	Enabled bool `yaml:"enabled"            envconfig:"DINGO_MITHRIL_SIGNER_ENABLED"`
+	// KESKey is the pool's KES signing key file. When block production is
+	// also enabled it must be the block producer's key file.
+	KESKey string `yaml:"kesKey"             envconfig:"DINGO_MITHRIL_SIGNER_KES_KEY"`
+	// OperationalCert is the pool's operational certificate file. When block
+	// production is also enabled it must be the block producer's file.
+	OperationalCert string `yaml:"operationalCert"    envconfig:"DINGO_MITHRIL_SIGNER_OPERATIONAL_CERT"`
+	// ColdVKey is the pool's cold verification key file.
+	ColdVKey string `yaml:"coldVkey"           envconfig:"DINGO_MITHRIL_SIGNER_COLD_VKEY"`
+	// STMKey is the file holding the signer's own Mithril signing key. It is
+	// created on first start and must be kept, since the aggregator knows the
+	// matching public key. It must lie outside databasePath, which a
+	// database restore empties.
+	STMKey string `yaml:"stmKey"             envconfig:"DINGO_MITHRIL_SIGNER_STM_KEY"`
+	// AggregatorEndpoint is the aggregator the signer registers and submits
+	// to. It must serve the reference Mithril aggregator API, which Dingo's
+	// own aggregator does not. If empty, mithril.aggregatorUrl is used, then
+	// the network default.
+	AggregatorEndpoint string `yaml:"aggregatorEndpoint" envconfig:"DINGO_MITHRIL_SIGNER_AGGREGATOR_ENDPOINT"`
 }
 
 // DatabaseLifecycleConfig holds configuration for automatic epoch-boundary
@@ -2850,6 +2886,10 @@ func cloneConfig(cfg *Config) *Config {
 	return &clone
 }
 
+// systemConfigPath is the system-wide fallback config file. It is a variable
+// only so this package's TestMain can point it away from a host config.
+var systemConfigPath = "/etc/dingo/dingo.yaml"
+
 // resolveConfigFile applies the same default config file discovery
 // LoadConfig has always used: an explicit configFile wins outright;
 // otherwise ~/.dingo/dingo.yaml is used if it exists, else
@@ -2866,9 +2906,8 @@ func resolveConfigFile(configFile string) string {
 			return userPath
 		}
 	}
-	systemPath := "/etc/dingo/dingo.yaml"
-	if _, err := os.Stat(systemPath); err == nil {
-		return systemPath
+	if _, err := os.Stat(systemConfigPath); err == nil {
+		return systemConfigPath
 	}
 	return ""
 }

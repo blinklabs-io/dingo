@@ -92,6 +92,62 @@ func (b *boundedDatabase) IsCanonicalBlock(
 	return b.MidnightDatabase.IsCanonicalBlock(ctx, hash)
 }
 
+// errCandidatesAboveTip marks a candidate snapshot taken at a block the
+// IndexerDB has not reached yet.
+var errCandidatesAboveTip = errors.New(
+	"candidate snapshot is beyond the indexed tip",
+)
+
+// ReadEpochCandidates refuses a candidate snapshot taken at a block above the
+// IndexerDB tip. The Midnight indexer writes the snapshot of epoch e at the
+// first block of a later epoch, independently of the IndexerDB writer, which
+// commits epoch e's stake distribution in the transaction that moves its tip
+// to the boundary into e. The tip is read from the same snapshot as the
+// candidate and stake rows, not through b.tip: a tip read outside it can be
+// restored to the same height by a rollback and replay while the snapshot
+// holds the rolled-back rows. A tip in the snapshot at or above the snapshot
+// block guarantees the snapshot holds those stake rows; below it, an empty
+// distribution would mean "not indexed yet" rather than "no stake".
+func (b *boundedDatabase) ReadEpochCandidates(
+	ctx context.Context,
+	fn func(EpochCandidatesReader) error,
+) error {
+	return b.MidnightDatabase.ReadEpochCandidates(
+		ctx,
+		func(r EpochCandidatesReader) error {
+			return fn(boundedCandidatesReader{r})
+		},
+	)
+}
+
+// boundedCandidatesReader refuses candidate snapshots above the IndexerDB tip
+// of its own snapshot.
+type boundedCandidatesReader struct {
+	EpochCandidatesReader
+}
+
+func (r boundedCandidatesReader) GetMidnightEpochCandidatesByEpoch(
+	epoch uint64,
+) (*models.MidnightEpochCandidates, error) {
+	snapshot, err := r.EpochCandidatesReader.GetMidnightEpochCandidatesByEpoch(
+		epoch,
+	)
+	if err != nil || snapshot == nil {
+		return snapshot, err
+	}
+	number, ok, err := r.IndexedBlockNumber()
+	if err != nil {
+		return nil, err
+	}
+	if !ok || snapshot.BlockNumber > number {
+		return nil, fmt.Errorf(
+			"epoch %d snapshot at block %d: %w",
+			epoch, snapshot.BlockNumber, errCandidatesAboveTip,
+		)
+	}
+	return snapshot, nil
+}
+
 // aboveTip compares the slot as well as the number: a Byron epoch boundary
 // block after the tip shares the tip's number.
 func aboveTip(block models.Block, slot, number uint64) bool {

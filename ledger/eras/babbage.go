@@ -205,7 +205,7 @@ func ValidateTxBabbage(
 	pp lcommon.ProtocolParameters,
 ) error {
 	tmpPparams, ok := pp.(*babbage.BabbageProtocolParameters)
-	if !ok {
+	if !ok || tmpPparams == nil {
 		return ErrIncompatibleProtocolParams
 	}
 	normalizedTx, err := normalizeScriptDataHashCbor(tx)
@@ -215,7 +215,10 @@ func ValidateTxBabbage(
 	tx = normalizedTx
 	errs := []error{}
 	for _, validationRule := range babbageUtxoValidationRules {
-		err = validationRule.validationFunc(tx, slot, ls, pp)
+		err = preConwayRuleFailureDetail(
+			validationRule.validationFunc(tx, slot, ls, pp),
+			tx, slot, ls, pp,
+		)
 		if err != nil {
 			errs = append(
 				errs,
@@ -224,7 +227,7 @@ func ValidateTxBabbage(
 		}
 	}
 	if len(errs) > 0 {
-		return errors.Join(errs...)
+		return errors.Join(preConwayCollectFailures(errs)...)
 	}
 	// Core Babbage transaction validity checks are covered by
 	// babbageUtxoValidationRules, whose size and fee rules use TxSizeForFee.
@@ -232,6 +235,23 @@ func ValidateTxBabbage(
 	// compatibility.
 	if shouldSkipPhase2Validation(ls) {
 		return nil
+	}
+	// Collection looks up every script's cost model before it builds the
+	// script's context or evaluates any script (Alonzo/Plutus/Evaluate.hs,
+	// collectPlutusScriptsWithContext), so a PlutusV2 script under the
+	// synthetic cost model reports NoCostModel even when its context, or
+	// an earlier script's evaluation, would fail.
+	if syntheticV2CostModelInEffect(ls) {
+		failure, ok := babbageCollectFailure(
+			ErrNoCostModelForPlutusV2,
+			tx,
+			ls,
+			tmpPparams.ProtocolMajor,
+		)
+		noCostModel, isNoCostModel := errors.AsType[*NoCostModelError](failure)
+		if ok && isNoCostModel {
+			return noCostModel
+		}
 	}
 	// Resolve inputs
 	resolvedInputs := []lcommon.Utxo{}
@@ -293,7 +313,8 @@ func ValidateTxBabbage(
 	if txHasRedeemers(tx) {
 		txInfoV2, err = txInfos.v2()
 		if err != nil {
-			return err
+			// A Byron output fails this context before any PlutusV1 one.
+			return preConwayRuleFailureDetail(err, tx, slot, ls, pp)
 		}
 		txInfoV2Context = script.NewCachedTxInfo(txInfoV2)
 	}
@@ -318,7 +339,7 @@ func ValidateTxBabbage(
 			// per-redeemer TxInfo rebuild).
 			txInfoV1, err := txInfos.v1Context()
 			if err != nil {
-				return err
+				return preConwayRuleFailureDetail(err, tx, slot, ls, pp)
 			}
 			// Get spent UTxO datum
 			var datum data.PlutusData
@@ -357,7 +378,17 @@ func ValidateTxBabbage(
 						ScriptHash: tmpScript.Hash(),
 						Tag:        redeemer.Tag,
 						Index:      redeemer.Index,
-						Err:        err,
+						Err: newPlutusExecutionFailure(
+							err,
+							tmpPparams.ProtocolMajor,
+							plutusLanguageV1,
+							[]byte(s),
+							legacyPlutusArguments(
+								datum, redeemer.Data, sc.ToPlutusData(),
+							),
+							redeemer.ExUnits,
+							costModel,
+						),
 					},
 				)
 			}
@@ -367,10 +398,13 @@ func ValidateTxBabbage(
 			// cost model yet -- see ErrNoCostModelForPlutusV2.
 			syntheticV2 := syntheticV2CostModelInEffect(ls)
 			if syntheticV2 {
-				return fmt.Errorf(
-					"script %s: %w",
-					tmpScript.Hash(),
-					ErrNoCostModelForPlutusV2,
+				return preConwayRuleFailureDetail(
+					fmt.Errorf(
+						"script %s: %w",
+						tmpScript.Hash(),
+						ErrNoCostModelForPlutusV2,
+					),
+					tx, slot, ls, pp,
 				)
 			}
 			// txInfoV2 is already built above (the .Redeemers this loop
@@ -412,7 +446,17 @@ func ValidateTxBabbage(
 						ScriptHash: tmpScript.Hash(),
 						Tag:        redeemer.Tag,
 						Index:      redeemer.Index,
-						Err:        err,
+						Err: newPlutusExecutionFailure(
+							err,
+							tmpPparams.ProtocolMajor,
+							plutusLanguageV2,
+							[]byte(s),
+							legacyPlutusArguments(
+								datum, redeemer.Data, sc.ToPlutusData(),
+							),
+							redeemer.ExUnits,
+							costModel,
+						),
 					},
 				)
 			}

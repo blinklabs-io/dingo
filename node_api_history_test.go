@@ -15,8 +15,10 @@
 package dingo
 
 import (
+	"context"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/api/mesh"
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/indexerdb"
 	"github.com/blinklabs-io/dingo/database/models"
@@ -95,13 +97,29 @@ func TestAPINodeServesHistoryFromTheIndexerDB(t *testing.T) {
 	require.NoError(t, err)
 
 	meshDB := n.meshDatabase()
-	txs, err := meshDB.GetTransactionsByBlockHash(ctx, lastHash)
-	require.NoError(t, err)
+	var (
+		txs     []models.Transaction
+		balance models.AddressBalance
+	)
+	require.NoError(t, meshDB.ReadSnapshot(ctx, func(
+		ctx context.Context,
+		snap mesh.MeshSnapshot,
+	) error {
+		var err error
+		txs, err = snap.GetTransactionsByBlockHash(ctx, lastHash)
+		if err != nil {
+			return err
+		}
+		balance, err = snap.UtxoBalanceByAddressAtSlot(ctx, addrs[0], lastSlot)
+		return err
+	}))
 	require.Len(t, txs, len(txHashes))
-	utxos, err := meshDB.UtxosByAddress(ctx, addrs[:1])
+	current, currentTip, err := meshDB.UtxoBalanceByAddress(ctx, addrs[0])
 	require.NoError(t, err)
-	require.NotEmpty(t, utxos, "Mesh account balance")
+	require.NotZero(t, current.UtxoCount, "Mesh account balance")
+	require.Equal(t, lastHash, currentTip.Point.Hash)
 	scanned := 0
+	var scannedLovelace uint64
 	_, err = meshDB.ScanUtxosByAddress(
 		ctx,
 		&models.UtxoWithOrderingQuery{
@@ -112,14 +130,16 @@ func TestAPINodeServesHistoryFromTheIndexerDB(t *testing.T) {
 		1<<20,
 		func(page []models.UtxoWithOrdering) error {
 			scanned += len(page)
+			for i := range page {
+				scannedLovelace += uint64(page[i].Amount)
+			}
 			return nil
 		},
 	)
 	require.NoError(t, err)
-	require.Equal(t, len(utxos), scanned, "Mesh account coins")
-	balance, err := meshDB.UtxoBalanceByAddressAtSlot(ctx, addrs[0], lastSlot)
-	require.NoError(t, err)
-	require.EqualValues(t, len(utxos), balance.UtxoCount,
+	require.EqualValues(t, current.UtxoCount, scanned, "Mesh account coins")
+	require.Equal(t, scannedLovelace, current.Lovelace, "Mesh account balance")
+	require.Equal(t, current.UtxoCount, balance.UtxoCount,
 		"Mesh historical account balance")
 
 	queryDB := n.utxorpcQueryDatabase()
@@ -137,7 +157,7 @@ func TestAPINodeServesHistoryFromTheIndexerDB(t *testing.T) {
 		1<<20,
 	)
 	require.NoError(t, err)
-	require.Len(t, page.Utxos, len(utxos), "UTxO RPC SearchUtxos")
+	require.Len(t, page.Utxos, scanned, "UTxO RPC SearchUtxos")
 	tip, err := queryDB.Tip()
 	require.NoError(t, err)
 	require.Equal(t, lastSlot, tip.Point.Slot)

@@ -14,6 +14,7 @@
 package mesh
 
 import (
+	"context"
 	"net/http"
 	"testing"
 
@@ -54,8 +55,11 @@ func TestHandlerGatesIndexerRoutesUntilReady(t *testing.T) {
 
 func TestBoundedDatabaseHidesBlocksAboveTheTip(t *testing.T) {
 	t.Parallel()
-	tip := ochainsync.Tip{Point: ocommon.NewPoint(100, []byte("tip"))}
+	chain := &fakeChain{
+		tip: ochainsync.Tip{Point: ocommon.NewPoint(100, []byte("tip"))},
+	}
 	inner := &fakeDatabase{
+		chain: chain,
 		blockByHash: func([]byte) (models.Block, error) {
 			return models.Block{Slot: 150, Number: 15}, nil
 		},
@@ -63,15 +67,23 @@ func TestBoundedDatabaseHidesBlocksAboveTheTip(t *testing.T) {
 			return models.Block{Slot: idx * 10, Number: idx}, nil
 		},
 	}
-	db := NewBoundedDatabase(inner, func() (ochainsync.Tip, error) {
-		return tip, nil
-	})
+	// The bound is the tip the snapshot was anchored at, so a tip that
+	// moves while the snapshot is read does not change it.
+	inner.afterAnchor = func() {
+		chain.tip = ochainsync.Tip{Point: ocommon.NewPoint(200, []byte("new"))}
+	}
+	db := NewBoundedDatabase(inner)
 
-	_, err := db.BlockByHash(t.Context(), []byte("h"))
-	require.ErrorIs(t, err, models.ErrBlockNotFound)
-	_, err = db.BlockByIndex(t.Context(), 11)
-	require.ErrorIs(t, err, models.ErrBlockNotFound)
-	block, err := db.BlockByIndex(t.Context(), 10)
-	require.NoError(t, err)
-	require.EqualValues(t, 10, block.Number)
+	require.NoError(t, db.ReadSnapshot(t.Context(),
+		func(ctx context.Context, snap MeshSnapshot) error {
+			_, err := snap.BlockByHash(ctx, []byte("h"))
+			require.ErrorIs(t, err, models.ErrBlockNotFound)
+			_, err = snap.BlockByIndex(ctx, 11)
+			require.ErrorIs(t, err, models.ErrBlockNotFound)
+			block, err := snap.BlockByIndex(ctx, 10)
+			require.NoError(t, err)
+			require.EqualValues(t, 10, block.Number)
+			return nil
+		},
+	))
 }

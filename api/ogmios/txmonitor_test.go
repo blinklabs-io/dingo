@@ -96,7 +96,7 @@ func (s monitorSession) call(method, params string) string {
 
 func (s monitorSession) requireResult(method, params, result string) {
 	s.t.Helper()
-	require.JSONEq(
+	requireExactJSON(
 		s.t,
 		`{"jsonrpc":"2.0","method":"`+method+`","result":`+result+`,"id":1}`,
 		s.call(method, params),
@@ -105,11 +105,25 @@ func (s monitorSession) requireResult(method, params, result string) {
 
 func (s monitorSession) requireError(method, params, fault string) {
 	s.t.Helper()
-	require.JSONEq(
+	requireExactJSON(
 		s.t,
 		`{"jsonrpc":"2.0","method":"`+method+`","error":`+fault+`,"id":1}`,
 		s.call(method, params),
 	)
+}
+
+// requireExactJSON is require.JSONEq without its float64 decoding, which
+// cannot tell lovelace or counters apart above 2^53.
+func requireExactJSON(t *testing.T, expected, actual string) {
+	t.Helper()
+	decode := func(text string) any {
+		decoder := json.NewDecoder(strings.NewReader(text))
+		decoder.UseNumber()
+		var value any
+		require.NoError(t, decoder.Decode(&value), text)
+		return value
+	}
+	require.Equal(t, decode(expected), decode(actual))
 }
 
 const mustAcquireFirst = `{"code":4000,"message":"You must acquire a ` +

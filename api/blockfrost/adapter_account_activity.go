@@ -104,11 +104,14 @@ func (a *NodeAdapter) AccountUTXOs(ctx context.Context,
 		)
 	}
 
-	// Block hashes and output CBOR resolve through reads of their own; holding
-	// this snapshot's connection across them lets concurrent requests exhaust
-	// the read pool waiting on each other.
-	txn.Release()
-	txBlockHashes, err := a.addressUtxoBlockHashes(ctx, paged)
+	if a.afterUTXOPage != nil {
+		a.afterUTXOPage()
+	}
+	// Block hashes are read in this snapshot so a rollback cannot leave a row
+	// without one. Output CBOR resolves through reads of its own; holding the
+	// snapshot's connection across them lets concurrent requests exhaust the
+	// read pool waiting on each other.
+	txBlockHashes, err := a.addressUtxoBlockHashes(ctx, paged, txn)
 	if err != nil {
 		return nil, 0, fmt.Errorf(
 			"get block hashes for account UTxOs %q: %w",
@@ -116,6 +119,7 @@ func (a *NodeAdapter) AccountUTXOs(ctx context.Context,
 			err,
 		)
 	}
+	txn.Release()
 	// Inline datum, reference script, and the exact payment address are not
 	// persisted in metadata rows, so resolve each paged UTxO's CBOR (hot
 	// cache -> block LRU -> cold blob extract) and recover them from the
@@ -437,7 +441,7 @@ func (a *NodeAdapter) resolveBlockRangeBound(ctx context.Context,
 	if len(tip.Point.Hash) == 0 {
 		return nil, false, nil
 	}
-	tipID, err := database.BlockIDByPointMetadataTxn(txn, tip.Point)
+	tipID, err := tipBlockID(txn, tip.Point)
 	if err != nil {
 		return nil, false, fmt.Errorf("resolve block range tip: %w", err)
 	}

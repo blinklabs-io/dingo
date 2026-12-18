@@ -989,3 +989,173 @@ func TestPrunerCountsArchivedHeldBlockOnce(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, held)
 }
+
+// A round expires at most roundLimit blocks and reports more only when another
+// block was due, so a backlog drains over bounded rounds.
+func TestPrunerBoundsBlocksPerRound(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	hashes := make(map[uint64][]byte)
+	for slot := uint64(1); slot <= 5; slot++ {
+		hashes[slot] = insertTestBlock(t, db, slot, byte(slot))
+	}
+	pruner := newTestPruner(db, 20, 5)
+	pruner.roundLimit = 2
+
+	expired := func() []uint64 {
+		var ret []uint64
+		for slot := uint64(1); slot <= 5; slot++ {
+			if blockIsExpired(t, db, slot, hashes[slot]) {
+				ret = append(ret, slot)
+			}
+		}
+		return ret
+	}
+
+	assert.True(t, pruner.prune(context.Background()),
+		"a round stopped at its bound with blocks due reports more")
+	assert.Equal(t, []uint64{1, 2}, expired())
+	assert.EqualValues(t, 2, pruner.loadCursor())
+
+	assert.True(t, pruner.prune(context.Background()))
+	assert.Equal(t, []uint64{1, 2, 3, 4}, expired())
+
+	assert.False(t, pruner.prune(context.Background()),
+		"a round that ran out of blocks reports no more")
+	assert.Equal(t, []uint64{1, 2, 3, 4, 5}, expired())
+}
+
+// Expiring a held block whose payloads are no longer in use spends the same
+// budget, and the held blocks it did not reach stay held.
+func TestPrunerBoundsHeldRechecksPerRound(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	first := insertTestBlock(t, db, 1, 0x01)
+	second := insertTestBlock(t, db, 2, 0x02)
+	require.NoError(t, db.SetHistoryExpiryHeld([]database.HeldBlock{
+		{Slot: 1, Hash: first},
+		{Slot: 2, Hash: second},
+	}))
+	require.NoError(t, db.SetChainState(
+		database.HistoryExpiryCursorKey, "3", nil,
+	))
+	pruner := NewPruner(PrunerConfig{
+		LedgerState: testLedgerWindow{currentSlot: 20, stabilityWindow: 5},
+		DB:          db,
+		Frequency:   time.Hour,
+		Held: func(context.Context, uint64, []byte) (bool, error) {
+			return false, nil
+		},
+	})
+	pruner.roundLimit = 1
+
+	assert.True(t, pruner.prune(context.Background()))
+	assert.True(t, blockIsExpired(t, db, 1, first))
+	assert.False(t, blockIsExpired(t, db, 2, second))
+	held, err := db.HistoryExpiryHeld()
+	require.NoError(t, err)
+	require.Len(t, held, 1)
+	assert.EqualValues(t, 2, held[0].Slot)
+
+	assert.False(t, pruner.prune(context.Background()))
+	assert.True(t, blockIsExpired(t, db, 2, second))
+}
+
+// After a round stopped at its bound the next starts after the backlog pause,
+// never later than the frequency; otherwise it waits for the ticker.
+func TestPrunerRoundSchedulesNextRound(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	for slot := uint64(1); slot <= 3; slot++ {
+		insertTestBlock(t, db, slot, byte(slot))
+	}
+	pruner := newTestPruner(db, 20, 5)
+	pruner.roundLimit = 2
+	pruner.backlogDelay = time.Second
+
+	assert.Equal(t, time.Second, pruner.round(context.Background()))
+	assert.Zero(t, pruner.round(context.Background()))
+
+	insertTestBlock(t, db, 4, 0x04)
+	insertTestBlock(t, db, 5, 0x05)
+	insertTestBlock(t, db, 6, 0x06)
+	pruner.config.Frequency = time.Millisecond
+	assert.Equal(t, time.Millisecond, pruner.round(context.Background()),
+		"the backlog pause never exceeds the frequency")
+}
+
+// A held block still in use after the budget ran out is no reason for an
+// early round: only a block that would be expired is.
+func TestPrunerHeldInUseAfterBudgetIsNotBacklog(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	freed := insertTestBlock(t, db, 1, 0x01)
+	stillHeld := insertTestBlock(t, db, 2, 0x02)
+	require.NoError(t, db.SetHistoryExpiryHeld([]database.HeldBlock{
+		{Slot: 1, Hash: freed},
+		{Slot: 2, Hash: stillHeld},
+	}))
+	require.NoError(t, db.SetChainState(
+		database.HistoryExpiryCursorKey, "3", nil,
+	))
+	pruner := NewPruner(PrunerConfig{
+		LedgerState: testLedgerWindow{currentSlot: 20, stabilityWindow: 5},
+		DB:          db,
+		Frequency:   time.Hour,
+		Held: func(_ context.Context, slot uint64, _ []byte) (bool, error) {
+			return slot == 2, nil
+		},
+	})
+	pruner.roundLimit = 1
+
+	assert.False(t, pruner.prune(context.Background()))
+	assert.True(t, blockIsExpired(t, db, 1, freed))
+	assert.False(t, blockIsExpired(t, db, 2, stillHeld))
+}
+
+// Blocks that already expired do not move the cursor, so a bounded round
+// rescans the ones after the last block it expired; every round still expires
+// up to its bound, so the backlog drains.
+func TestPrunerBoundedRoundsPassExpiredBlocks(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	hashes := make(map[uint64][]byte)
+	for slot := uint64(1); slot <= 6; slot++ {
+		hashes[slot] = insertTestBlock(t, db, slot, byte(slot))
+	}
+	for _, slot := range []uint64{2, 3} {
+		_, _, err := db.PruneBlock(context.Background(), slot, hashes[slot])
+		require.NoError(t, err)
+	}
+	pruner := newTestPruner(db, 20, 5)
+	pruner.roundLimit = 1
+
+	rounds := 0
+	for pruner.prune(context.Background()) {
+		rounds++
+		require.Less(t, rounds, 10, "the backlog must drain")
+	}
+	for slot := uint64(1); slot <= 6; slot++ {
+		assert.True(t, blockIsExpired(t, db, slot, hashes[slot]), slot)
+	}
+	assert.Equal(t, 3, rounds,
+		"blocks 1, 4 and 5 each end a round at the bound; 6 ends the last")
+}
+
+// A round an error ended is no backlog: the next waits for the ticker, as
+// before rounds were bounded.
+func TestPrunerFailedRoundWaitsForTicker(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	for slot := uint64(1); slot <= 3; slot++ {
+		insertTestBlock(t, db, slot, byte(slot))
+	}
+	pruner := newTestPruner(db, 20, 5)
+	pruner.roundLimit = 1
+	pruner.backlogDelay = time.Second
+	pruner.config.BeforeExpire = func(context.Context, uint64, []byte) error {
+		return errors.New("transient conflict")
+	}
+
+	assert.Zero(t, pruner.round(context.Background()))
+}

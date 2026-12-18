@@ -16,8 +16,10 @@ package ledger
 
 import (
 	"encoding/hex"
+	"fmt"
 	"math/big"
 	"net"
+	"strings"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -25,6 +27,7 @@ import (
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
+	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	olocalstatequery "github.com/blinklabs-io/gouroboros/protocol/localstatequery"
@@ -245,6 +248,43 @@ func TestQueryPoolState_NodeReplyRetiring(t *testing.T) {
 				t,
 				poolStateNodeRetiring,
 				runPoolStateHex(t, ls, poolStateQuery([][]byte{pool}), at),
+			)
+		})
+	}
+}
+
+// TestQueryPoolState_OwnersSetTagFollowsProtocolVersion pins the owner set
+// encoding to the protocol version. The reply is decoded with the era's own
+// decoder version, so below version 9 the owners must be a plain array: the
+// set tag 258 is refused (cardano-ledger decodeSet, versions 2 to 8). From 9
+// on the tag is written, as in the node reply above. Every other byte is the
+// node reply for the same state.
+func TestQueryPoolState_OwnersSetTagFollowsProtocolVersion(t *testing.T) {
+	t.Parallel()
+	const tagged = "d9010281581c"
+	const plain = "81581c"
+	pool := poolStateDevnetBytes(t, poolStateDevnetPoolHex)
+	for _, tc := range []struct {
+		major uint
+		want  string
+	}{
+		{7, strings.ReplaceAll(poolStateNodeRetiring, tagged, plain)},
+		{8, strings.ReplaceAll(poolStateNodeRetiring, tagged, plain)},
+		{9, poolStateNodeRetiring},
+		{10, poolStateNodeRetiring},
+	} {
+		t.Run(fmt.Sprintf("pv%d", tc.major), func(t *testing.T) {
+			ls := newPoolStateTimeline(t)
+			pp := &conway.ConwayProtocolParameters{}
+			pp.ProtocolVersion.Major = tc.major
+			ls.currentPParams = pp
+			ls.publishSnapshotsLocked()
+			require.Equal(
+				t,
+				tc.want,
+				runPoolStateHex(
+					t, ls, poolStateQuery([][]byte{pool}), QueryPoint{},
+				),
 			)
 		})
 	}

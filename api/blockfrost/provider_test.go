@@ -46,37 +46,35 @@ func freeLoopbackPort(t *testing.T) uint {
 }
 
 // resolveOnFreePortWithConfig resolves the built-in Blockfrost provider on
-// a free loopback port with extra config fields (e.g. "tls")
-// merged alongside "port", retrying on a lost race for the port.
+// a loopback socket that is already bound and handed to it, with extra
+// config fields (e.g. "tls") merged alongside "port".
 func resolveOnFreePortWithConfig(
 	t *testing.T,
 	host *plugin.Host,
 	extra map[string]any,
 ) *Blockfrost {
 	t.Helper()
-	var lastErr error
-	for range testutil.BindAttempts {
-		cfg := map[string]any{"port": freeLoopbackPort(t)}
-		maps.Copy(cfg, extra)
-		srv, err := plugin.Resolve[*Blockfrost](
-			t.Context(),
-			host,
-			plugin.CapabilityAPIBlockfrost,
-			"builtin",
-			cfg,
-			ProviderDependencies{Node: &mockNode{}, Host: "127.0.0.1"},
-		)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		return srv
-	}
-	t.Fatalf(
-		"could not resolve the Blockfrost provider in %d attempts: %v",
-		testutil.BindAttempts, lastErr,
+	addr, listen := testutil.BoundLoopback(t)
+	_, portStr, err := net.SplitHostPort(addr)
+	require.NoError(t, err)
+	port, err := strconv.ParseUint(portStr, 10, 16)
+	require.NoError(t, err)
+	cfg := map[string]any{"port": uint(port)}
+	maps.Copy(cfg, extra)
+	srv, err := plugin.Resolve[*Blockfrost](
+		t.Context(),
+		host,
+		plugin.CapabilityAPIBlockfrost,
+		"builtin",
+		cfg,
+		ProviderDependencies{
+			Node:   &mockNode{},
+			Host:   "127.0.0.1",
+			Listen: listen,
+		},
 	)
-	return nil
+	require.NoError(t, err)
+	return srv
 }
 
 func TestRegisterProviderDescriptor(t *testing.T) {

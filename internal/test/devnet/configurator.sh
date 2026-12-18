@@ -129,15 +129,18 @@ configure_leios_dijkstra() {
     done
     # With k=3 the immutable tip trails the tip by far fewer slots than the
     # default LeiosMinOfferLead of 3600, which would hold back every endorser
-    # block offer. 30 is the lead the reference devnets use. The reference
-    # devnets also run with adaptive endorsements enabled, so producers scale
-    # their endorser blocks by the quorums announcements reach.
+    # block offer. The lead must also stay below the span of k ranking blocks,
+    # or the offer is refused and never retried: k/(10f) = 6 slots at k=3,
+    # f=0.05 leaves under 1% of endorser blocks withheld, where 30 withheld
+    # about a fifth. The reference devnets also run with adaptive endorsements
+    # enabled, so producers scale their endorser blocks by the quorums
+    # announcements reach.
     jq '.DijkstraGenesisFile = "dijkstra-genesis.json"
         | .DijkstraGenesisHash = ""
         | .TestDijkstraHardForkAtEpoch = 1
         | .ExperimentalHardForksEnabled = true
         | .ExperimentalProtocolsEnabled = true
-        | .LeiosMinOfferLead = 30
+        | .LeiosMinOfferLead = 6
         | .LeiosAdaptiveEndorsements = {"Enabled": true}' \
         "${configs_dir}/config.json" \
         | write_file "${configs_dir}/config.json"

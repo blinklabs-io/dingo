@@ -124,6 +124,13 @@ type namedStop struct {
 // manager stops last.
 func (n *Node) quiesceComponentStops() []namedStop {
 	var stops []namedStop
+	// Services read the ledger, so they stop before it can be closed.
+	if n.hasNodeServices() {
+		stops = append(stops, namedStop{
+			name: "node services",
+			stop: func() error { n.stopNodeServices(); return nil },
+		})
+	}
 	// First: a Mithril run holds network ingest, pauses chain ingest and
 	// applies blocks to the ledger about to be closed.
 	if n.mithrilCoordinator != nil {
@@ -1473,6 +1480,10 @@ func (n *Node) reinitializeAndResume(ctx context.Context) error {
 		}},
 		{"API servers", n.reinitializeAPIServers},
 		{"block producer", n.reinitializeBlockProducer},
+		{"node services", func() error {
+			_, err := n.startNodeServices(n.ctx, nil)
+			return err
+		}},
 	}
 	for _, step := range steps {
 		if err := step.fn(); err != nil {
@@ -2154,6 +2165,8 @@ func (n *Node) restoreStorageConfig() lifecycle.RestoreStorageConfig {
 		AlonzoLovelacePerUtxoWord: cardano.AlonzoLovelacePerUtxoWord(
 			n.config.cardanoNodeConfig, "", n.config.network,
 		),
+		UtxoSetBlockCacheSize: n.config.LedgerUtxoBlockCacheSize(),
+		UtxoSetMemTableSize:   n.config.LedgerUtxoMemTableSize(),
 	}
 	if n.hasIndexerDB() && n.config.cfg != nil &&
 		storageadopt.SupportsAPIAdoption(n.config.pluginSelections[plugin.CapabilityStorageMetadata].Provider) {
@@ -2429,6 +2442,10 @@ func (n *Node) Truncate(
 		tmpDB := tmpRuntime.Database
 		setOpts, closeSet, err := dblifecycle.TruncateOptions(
 			n.config.dataDir,
+			dblifecycle.UtxoSetSizes(
+				n.config.LedgerUtxoBlockCacheSize(),
+				n.config.LedgerUtxoMemTableSize(),
+			)...,
 		)
 		if err != nil {
 			return 0, fmt.Errorf(

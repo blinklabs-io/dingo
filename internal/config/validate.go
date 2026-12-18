@@ -47,7 +47,36 @@ const (
 	// slot-aligned forging loop, so it must finish before the next mainnet
 	// slot.
 	maxKESAgentSignTimeout = time.Second
+	// minLedgerUtxoMemTableSize is the smallest memtable the live UTxO set's
+	// Badger store opens with: Badger limits a transaction to 15% of the
+	// memtable and refuses a store whose value threshold, 1 MiB, exceeds that,
+	// so the memtable must be at least ceil(1 MiB / 0.15) bytes.
+	minLedgerUtxoMemTableSize = 6990507
 )
+
+// ValidateLedgerUtxoStorageSizes rejects a negative live UTxO set Badger
+// size, and a non-zero memtable smaller than the store opens with.
+func ValidateLedgerUtxoStorageSizes(
+	blockCacheSize, memTableSize int64,
+) []error {
+	var errs []error
+	if blockCacheSize < 0 {
+		errs = append(errs, errors.New(
+			"ledgerUtxoBlockCacheSize must not be negative",
+		))
+	}
+	if memTableSize < 0 {
+		errs = append(errs, errors.New(
+			"ledgerUtxoMemTableSize must not be negative",
+		))
+	} else if memTableSize != 0 && memTableSize < minLedgerUtxoMemTableSize {
+		errs = append(errs, fmt.Errorf(
+			"ledgerUtxoMemTableSize must be zero or at least %d bytes, got %d",
+			minLedgerUtxoMemTableSize, memTableSize,
+		))
+	}
+	return errs
+}
 
 // ValidateKESKeySources rejects a block producer that names both a local KES
 // signing key file and a KES agent socket: an operator's explicit choice of
@@ -757,6 +786,9 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 			"ledgerUtxoCheckpointKeep must not be negative",
 		))
 	}
+	errs = append(errs, ValidateLedgerUtxoStorageSizes(
+		c.LedgerUtxoBlockCacheSize, c.LedgerUtxoMemTableSize,
+	)...)
 
 	if c.TrustedNtCIdleTimeout < 0 {
 		errs = append(errs, fmt.Errorf(
@@ -1528,6 +1560,11 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 			c.Mithril.DownloadMaxBytes,
 		))
 	}
+	// Only a serving node runs the signer; one-shot commands sharing the
+	// configuration never load its settings.
+	if c.Mithril.Signer.Enabled && effectiveMode.RequiresListeners() {
+		errs = append(errs, c.validateMithrilSigner()...)
+	}
 
 	if c.DelegatorInactivityEnabled &&
 		(c.DelegatorInactivity < 1 || c.DelegatorInactivity > 10000) {
@@ -1559,7 +1596,7 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 		switch {
 		case c.DMQ.SocketPath == "":
 			errs = append(errs, errors.New("dmq.socketPath must be set"))
-		case sameSocketPath(c.DMQ.SocketPath, c.SocketPath):
+		case sameFilePath(c.DMQ.SocketPath, c.SocketPath):
 			errs = append(errs, errors.New(
 				"dmq.socketPath must differ from socketPath",
 			))
@@ -1869,18 +1906,51 @@ func validatePathNoTraversal(setting, path string) error {
 	return nil
 }
 
-// sameSocketPath reports whether two Unix socket paths name the same file,
-// comparing them resolved against the working directory.
-func sameSocketPath(a, b string) bool {
+// sameFilePath reports whether two paths name the same file, comparing them
+// resolved against the working directory and through symbolic links.
+func sameFilePath(a, b string) bool {
 	if a == "" || b == "" {
 		return false
 	}
-	absA, errA := filepath.Abs(a)
-	absB, errB := filepath.Abs(b)
-	if errA != nil || errB != nil {
-		return filepath.Clean(a) == filepath.Clean(b)
+	return resolveFilePath(a) == resolveFilePath(b)
+}
+
+// resolveFilePath returns path made absolute with symbolic links resolved as
+// far as the path exists.
+func resolveFilePath(path string) string {
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return filepath.Clean(path)
 	}
-	return absA == absB
+	// A path that does not exist yet still lies below directories that do, so
+	// resolve the deepest existing ancestor and re-attach the missing tail.
+	// Otherwise a file reached through a symlinked directory compares unequal
+	// to the same file named by the directory's real path.
+	missing := ""
+	current := absolute
+	for {
+		if resolved, err := filepath.EvalSymlinks(current); err == nil {
+			return filepath.Join(resolved, missing)
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return filepath.Clean(absolute)
+		}
+		missing = filepath.Join(filepath.Base(current), missing)
+		current = parent
+	}
+}
+
+// pathInside reports whether path is dir or lies under it.
+func pathInside(path, dir string) bool {
+	if path == "" || dir == "" {
+		return false
+	}
+	rel, err := filepath.Rel(resolveFilePath(dir), resolveFilePath(path))
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // validateDMQTopologyFile checks that a configured DMQ topology file is a
@@ -1945,6 +2015,130 @@ func validateDMQPeers(c DMQConfig) []error {
 				c.ListenIPv6Address,
 			))
 		}
+	}
+	return errs
+}
+
+// validateMithrilSigner checks an enabled Mithril signer: every setting is
+// present, the key files exist, the endpoint is well-formed and, when block
+// production is also enabled, the signer shares its KES key and operational
+// certificate.
+func (c *Config) validateMithrilSigner() []error {
+	signer := c.Mithril.Signer
+	var errs []error
+	var missing []string
+	for _, setting := range []struct{ name, value string }{
+		{"kesKey", signer.KESKey},
+		{"operationalCert", signer.OperationalCert},
+		{"coldVkey", signer.ColdVKey},
+		{"stmKey", signer.STMKey},
+	} {
+		if setting.value == "" {
+			missing = append(missing, setting.name)
+		}
+	}
+	if len(missing) > 0 {
+		errs = append(errs, fmt.Errorf(
+			"mithril.signer enabled but missing required settings: %v",
+			missing,
+		))
+	}
+	for _, setting := range []struct{ name, value string }{
+		{"kesKey", signer.KESKey},
+		{"operationalCert", signer.OperationalCert},
+		{"coldVkey", signer.ColdVKey},
+	} {
+		if setting.value == "" {
+			continue
+		}
+		info, err := os.Stat(setting.value)
+		switch {
+		case err != nil:
+			errs = append(errs, fmt.Errorf(
+				"invalid mithril.signer.%s: %w", setting.name, err,
+			))
+		case !info.Mode().IsRegular():
+			errs = append(errs, fmt.Errorf(
+				"invalid mithril.signer.%s: %q is not a regular file",
+				setting.name, setting.value,
+			))
+		}
+	}
+	// The signer falls back to the bootstrap aggregator, so that URL meets
+	// the signer's rules too when it is the one used.
+	setting := "mithril.signer.aggregatorEndpoint"
+	endpoint := signer.AggregatorEndpoint
+	if endpoint == "" {
+		setting = "mithril.aggregatorUrl"
+		endpoint = c.Mithril.AggregatorURL
+	}
+	if endpoint != "" {
+		parsed, err := url.Parse(endpoint)
+		switch {
+		case err != nil || parsed.Hostname() == "":
+			errs = append(errs, fmt.Errorf(
+				"invalid %s: must be a URL with a host", setting,
+			))
+		case parsed.User != nil || parsed.ForceQuery || parsed.RawQuery != "" ||
+			parsed.Fragment != "" || strings.Contains(endpoint, "#"):
+			errs = append(errs, fmt.Errorf(
+				"invalid %s: must not include userinfo, query, or fragment",
+				setting,
+			))
+		case parsed.Scheme != "https" &&
+			(parsed.Scheme != "http" || !c.Mithril.AllowInsecureHTTP):
+			errs = append(errs, fmt.Errorf(
+				"invalid %s: must use https unless "+
+					"mithril.allowInsecureHttp is set",
+				setting,
+			))
+		}
+	}
+	// A live restore empties the database directory, so a key kept there is
+	// lost, and the STM key cannot be recreated under the same registration.
+	for _, setting := range []struct{ name, value string }{
+		{"kesKey", signer.KESKey},
+		{"operationalCert", signer.OperationalCert},
+		{"coldVkey", signer.ColdVKey},
+		{"stmKey", signer.STMKey},
+	} {
+		if pathInside(setting.value, c.DatabasePath) {
+			errs = append(errs, fmt.Errorf(
+				"mithril.signer.%s must not be inside databasePath: "+
+					"a database restore deletes it",
+				setting.name,
+			))
+		}
+	}
+	// The signer evolves the KES key it shares with the block producer, so it
+	// must use the key and certificate of one pool the node forges for. An
+	// agent-backed pool keeps its key off disk, so it can never match; a pool
+	// missing its paths is reported by the block producer's own validation.
+	var producing, matched bool
+	for _, pool := range chainProducerPools(c) {
+		agent := pool.ShelleyKESAgentSocket != "" ||
+			len(pool.RemoteAgentAddresses()) > 0
+		if pool.ShelleyOperationalCertificate == "" ||
+			(pool.ShelleyKESKey == "" && !agent) {
+			continue
+		}
+		producing = true
+		if pool.ShelleyKESKey != "" &&
+			sameFilePath(signer.KESKey, pool.ShelleyKESKey) &&
+			sameFilePath(
+				signer.OperationalCert,
+				pool.ShelleyOperationalCertificate,
+			) {
+			matched = true
+		}
+	}
+	if producing && !matched && signer.KESKey != "" &&
+		signer.OperationalCert != "" {
+		errs = append(errs, errors.New(
+			"mithril.signer.kesKey and mithril.signer.operationalCert must "+
+				"be the shelleyKesKey and shelleyOperationalCertificate of "+
+				"one block producer pool",
+		))
 	}
 	return errs
 }

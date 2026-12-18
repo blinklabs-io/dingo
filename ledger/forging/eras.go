@@ -73,12 +73,13 @@ func (e eraKind) usesIndefInvalidList() bool {
 // It is filled by extractPParamsLimits via per-era type-switch so the
 // builder does not depend on a single era's pparams struct.
 type pparamsLimits struct {
-	era          eraKind
-	maxTxSize    uint64
-	maxBlockSize uint64
-	maxExUnits   lcommon.ExUnits // zero for pre-Alonzo eras (no Plutus)
-	protoMajor   uint64
-	protoMinor   uint64
+	era              eraKind
+	maxTxSize        uint64
+	maxBlockSize     uint64
+	maxExUnits       lcommon.ExUnits // zero for pre-Alonzo eras (no Plutus)
+	maxRefScriptSize uint64
+	protoMajor       uint64
+	protoMinor       uint64
 }
 
 // headerMajorAtLeast returns the protocol major a forged header announces: the
@@ -109,12 +110,13 @@ func extractPParamsLimits(p lcommon.ProtocolParameters) (pparamsLimits, error) {
 		// Dijkstra shares Conway's Praos header/pparam limits; its
 		// block-body layout is handled later by the era-specific encoder.
 		return pparamsLimits{
-			era:          eraDijkstra,
-			maxTxSize:    uint64(pp.MaxTxSize),
-			maxBlockSize: uint64(pp.MaxBlockBodySize),
-			maxExUnits:   pp.MaxBlockExUnits,
-			protoMajor:   uint64(pp.ProtocolVersion.Major),
-			protoMinor:   uint64(pp.ProtocolVersion.Minor),
+			era:              eraDijkstra,
+			maxTxSize:        uint64(pp.MaxTxSize),
+			maxBlockSize:     uint64(pp.MaxBlockBodySize),
+			maxExUnits:       pp.MaxBlockExUnits,
+			maxRefScriptSize: uint64(pp.MaxRefScriptSizePerBlock),
+			protoMajor:       uint64(pp.ProtocolVersion.Major),
+			protoMinor:       uint64(pp.ProtocolVersion.Minor),
 		}, nil
 	case *conway.ConwayProtocolParameters:
 		return pparamsLimits{

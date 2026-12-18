@@ -1312,6 +1312,8 @@ type txSubmissionRelayHarnessOpts struct {
 	// onBlockingNextTxB runs when node B's RequestTxIds callback starts a
 	// blocking NextTx on the consumer it found.
 	onBlockingNextTxB func()
+	// peerScoreThresholdA lowers node A's peer-score delay threshold.
+	peerScoreThresholdA float64
 }
 
 func newTxSubmissionRelayHarnessWithOpts(
@@ -1401,6 +1403,7 @@ func newTxSubmissionRelayHarnessWithOpts(
 	})
 	setTestMempool(t, nodeA, nodeAMempool)
 	nodeA.txSubmissionRateLimiter = opts.rateLimiterA
+	nodeA.txsubmissionPeerScoreThreshold = opts.peerScoreThresholdA
 	nodeB := newOuroboros(OuroborosConfig{ConnManager: cmB, Logger: logger})
 	nodeBMempool := mempool.Service(mB)
 	if opts.corruptOfferHash != "" || opts.omitOfferHash != "" ||

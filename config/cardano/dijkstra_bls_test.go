@@ -32,6 +32,9 @@ func TestDijkstraPoolBlsProofDomainCanonicalIdentity(t *testing.T) {
 		{name: "canonical", network: "dijkstra", magic: 6, legacy: true},
 		{name: "named", network: "dijkstra", legacy: true},
 		{name: "magic_only", magic: 6, legacy: true},
+		{name: "historical_conway", network: "dijkstra", magic: 6, mutate: func(c *CardanoNodeConfig) {
+			c.ConwayGenesisHash = "e18ab8efc363ad170142706723568f1520a57f0dc05354e1d458041da18a3704"
+		}, legacy: true},
 		{name: "missing_identity"},
 		{name: "conflicting_name", network: "preview", magic: 6},
 		{name: "private_name", network: "private", magic: 6},

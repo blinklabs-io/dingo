@@ -103,11 +103,9 @@ func (s *Store) SetGenesisStakingWithDeposits(
 			models.NewStakeCredentialRef(0, accounts[i].StakingKey),
 		)
 	}
-	db, ctx, err := s.dbFromTxn(txn)
-	if err != nil {
-		return err
-	}
-	return s.refreshRewardLiveStakeRefs(ctx, db, refs, 0)
+	return s.withWriteTransaction(txn, func(db queryer, ctx context.Context) error {
+		return s.refreshRewardLiveStakeRefs(ctx, db, refs, 0)
+	})
 }
 
 func (s *Store) SetGenesisGovernance(
@@ -129,10 +127,18 @@ func (s *Store) SetGenesisGovernance(
 			return fmt.Errorf("create genesis drep: %w", err)
 		}
 	}
-	db, ctx, err := s.dbFromTxn(txn)
-	if err != nil {
-		return err
-	}
+	return s.withWriteTransaction(txn, func(db queryer, ctx context.Context) error {
+		return s.setGenesisDelegations(ctx, db, delegations)
+	})
+}
+
+// setGenesisDelegations runs inside one transaction: refreshRewardLiveStakeRefs
+// takes a savepoint, which only a transaction accepts.
+func (s *Store) setGenesisDelegations(
+	ctx context.Context,
+	db queryer,
+	delegations conway.ConwayGenesisDelegs,
+) error {
 	refs := []models.StakeCredentialRef{}
 	for credential, delegatee := range delegations {
 		if credential == nil {

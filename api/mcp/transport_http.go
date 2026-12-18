@@ -57,6 +57,21 @@ func NewServer(
 	resolvedTLS apiconfig.EffectiveTLS,
 	listenAddress string,
 ) (*Server, error) {
+	return newServer(ctx, cfg, deps, resolvedTLS, listenAddress, nil)
+}
+
+// newServer is NewServer with the socket source made explicit: a non-nil
+// listen acquires the listening socket in place of net.Listen, so a caller
+// that already holds a bound socket can hand it over instead of releasing a
+// port number and having the server bind it again.
+func newServer(
+	ctx context.Context,
+	cfg ProviderConfig,
+	deps ProviderDependencies,
+	resolvedTLS apiconfig.EffectiveTLS,
+	listenAddress string,
+	listen func(string, string) (net.Listener, error),
+) (*Server, error) {
 	if _, _, err := net.SplitHostPort(listenAddress); err != nil {
 		return nil, fmt.Errorf("MCP listen address: %w", err)
 	}
@@ -77,7 +92,7 @@ func NewServer(
 		listenAddress: listenAddress,
 		mcpServer:     mcpServer,
 		openedDB:      openedDB,
-		listener:      apilistener.New("MCP API", logger),
+		listener:      apilistener.NewWithListenerFactory("MCP API", logger, listen),
 		allowedOrigin: deps.CORSAllowedOrigins,
 		ready:         deps.Ready,
 	}, nil

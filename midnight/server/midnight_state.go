@@ -391,6 +391,53 @@ func (s *service) GetUtxoEvents(
 	// reads, since the IndexerDB applies a rollback only after the chain
 	// has, so a tip still canonical now means no replacement preceded the
 	// reads.
+	//
+	// Each resolution is a separate read of the current chain, so a hash
+	// resolved before the tip check can belong to a chain the tip check no
+	// longer sees (B resolves, A is restored and its tip passes), and one
+	// resolved after it can belong to a chain that replaced the tip's. The
+	// hashes are therefore resolved before the tip check and resolved again
+	// after it, and the request fails unless the second pass agrees with
+	// the first. Success then needs each hash canonical on both sides of a
+	// moment at which the tip was canonical.
+	var endBoundary uint64
+	var hasEnd bool
+	if endHash := req.GetEndBlockHash(); len(endHash) > 0 {
+		if s.blockNumberByHash == nil {
+			return nil, status.Error(
+				codes.FailedPrecondition,
+				"end_block_hash requires a configured block resolver",
+			)
+		}
+		// Resolved independently of the fetched event rows: a block with no
+		// Midnight events of its own would never be found by scanning
+		// items, silently letting the response run past the boundary.
+		boundary, found, err := s.blockNumberByHash(ctx, endHash)
+		if err != nil {
+			return nil, s.internalError("resolve end_block_hash", err)
+		}
+		// A block above the IndexerDB tip resolves as not found, like the
+		// block RPCs: no cut would be applied, and the response would run
+		// to the tip instead of stopping at the requested block.
+		if !found {
+			return nil, status.Error(codes.NotFound, "block not found")
+		}
+		endBoundary, hasEnd = boundary, true
+	}
+	cursorHash := req.GetStartPosition().GetBlockHash()
+	if len(cursorHash) > 0 {
+		n, found, err := s.blockNumberByHash(ctx, cursorHash)
+		if err != nil {
+			return nil, s.internalError("resolve start_position block", err)
+		}
+		if !found || n != startBlock {
+			return nil, status.Error(
+				codes.FailedPrecondition,
+				"start_position block is not on the current chain",
+			)
+		}
+	}
+
 	if hashed && s.blockNumberByHash != nil && !snapshotTip.IsZero() {
 		n, found, err := s.blockNumberByHash(ctx, snapshotTip.Hash)
 		if err != nil {
@@ -403,19 +450,29 @@ func (s *service) GetUtxoEvents(
 			)
 		}
 	}
-	if hash := req.GetStartPosition().GetBlockHash(); len(hash) > 0 {
-		n, found, err := s.blockNumberByHash(ctx, hash)
-		if err != nil {
-			return nil, s.internalError("resolve start_position block", err)
+	for _, check := range []struct {
+		hash   []byte
+		number uint64
+		set    bool
+		op     string
+	}{
+		{req.GetEndBlockHash(), endBoundary, hasEnd, "recheck end_block_hash"},
+		{cursorHash, startBlock, len(cursorHash) > 0, "recheck start_position block"},
+	} {
+		if !check.set {
+			continue
 		}
-		if !found || n != startBlock {
+		n, found, err := s.blockNumberByHash(ctx, check.hash)
+		if err != nil {
+			return nil, s.internalError(check.op, err)
+		}
+		if !found || n != check.number {
 			return nil, status.Error(
 				codes.FailedPrecondition,
-				"start_position block is not on the current chain",
+				"indexed chain was replaced during the request",
 			)
 		}
 	}
-
 	items := make(
 		[]utxoEventMergeItem,
 		0,
@@ -510,29 +567,10 @@ func (s *service) GetUtxoEvents(
 		return items[i].kindOrder < items[j].kindOrder
 	})
 
-	if endHash := req.GetEndBlockHash(); len(endHash) > 0 {
-		if s.blockNumberByHash == nil {
-			return nil, status.Error(
-				codes.FailedPrecondition,
-				"end_block_hash requires a configured block resolver",
-			)
-		}
-		// Resolved independently of the fetched event rows: a block with no
-		// Midnight events of its own would never be found by scanning
-		// items, silently letting the response run past the boundary.
-		boundary, found, err := s.blockNumberByHash(ctx, endHash)
-		if err != nil {
-			return nil, s.internalError("resolve end_block_hash", err)
-		}
-		// A block above the IndexerDB tip resolves as not found, like the
-		// block RPCs: no cut would be applied, and the response would run
-		// to the tip instead of stopping at the requested block.
-		if !found {
-			return nil, status.Error(codes.NotFound, "block not found")
-		}
+	if hasEnd {
 		cut := len(items)
 		for i, item := range items {
-			if item.blockNumber > boundary {
+			if item.blockNumber > endBoundary {
 				cut = i
 				break
 			}

@@ -44,6 +44,15 @@ type ConnectionManagerConnClosedFunc func(ouroboros.ConnectionId, bool, error)
 // preserving ownership when a connection ID is reused by a replacement.
 type ConnectionManagerConnClosedOwnerFunc func(*ouroboros.Connection, bool, error)
 
+// ConnectionManagerConnTeardownFunc releases the per-connection state of a
+// node-to-node connection that has left the manager, either closed or
+// evicted by a replacement with the same ConnectionId. The manager calls it
+// synchronously and registers no other connection with that ConnectionId
+// until it returns, so state keyed by ConnectionId that it removes can only
+// belong to the departing connection. It must not wait for a connection with
+// the same ConnectionId to be registered.
+type ConnectionManagerConnTeardownFunc func(ConnectionClosedEvent)
+
 const (
 	// metricNamePrefix is the common prefix for all connection manager metrics
 	metricNamePrefix = "cardano_node_metrics_connectionManager_"
@@ -74,7 +83,13 @@ type connectionInfo struct {
 }
 
 type ConnectionManager struct {
-	connections      map[ouroboros.ConnectionId]*connectionInfo
+	connections map[ouroboros.ConnectionId]*connectionInfo
+	// closeBarriers holds, per ConnectionId, a channel closed once the
+	// connection that last left under that id has finished its close
+	// callbacks. Registration waits on it, so a replacement reusing the id
+	// cannot acquire state that those callbacks are still removing. Guarded
+	// by connectionsMutex.
+	closeBarriers    map[ouroboros.ConnectionId]chan struct{}
 	inboundCount     int // active inbound N2N connections; maintained under connectionsMutex
 	inboundReserved  int // slots reserved by tryReserveInboundSlot but not yet added
 	inboundPeerAddrs map[string]int
@@ -136,6 +151,7 @@ type ConnectionManagerConfig struct {
 	EventBus            *event.EventBus
 	ConnClosedFunc      ConnectionManagerConnClosedFunc
 	ConnClosedOwnerFunc ConnectionManagerConnClosedOwnerFunc
+	ConnTeardownFunc    ConnectionManagerConnTeardownFunc
 	Listeners           []ListenerConfig
 	OutboundConnOpts    []ouroboros.ConnectionOptionFunc
 	// ListenersProvider and OutboundConnOptsProvider supply the two fields
@@ -240,6 +256,7 @@ func NewConnectionManager(cfg ConnectionManagerConfig) *ConnectionManager {
 		connections: make(
 			map[ouroboros.ConnectionId]*connectionInfo,
 		),
+		closeBarriers:    make(map[ouroboros.ConnectionId]chan struct{}),
 		inboundPeerAddrs: make(map[string]int),
 		peerConnectivity: make(map[string]peerConnectionSummary),
 		pendingConns:     make(map[net.Conn]struct{}),
@@ -846,6 +863,32 @@ func (c *ConnectionManager) addConnectionImplWithAdmission(
 	}
 	connId := conn.Id()
 	c.connectionsMutex.Lock()
+	for {
+		barrier := c.closeBarriers[connId]
+		if barrier == nil {
+			break
+		}
+		c.connectionsMutex.Unlock()
+		<-barrier
+		c.listenersMutex.Lock()
+		closing := c.closing
+		c.listenersMutex.Unlock()
+		if closing {
+			if inboundSlotReserved {
+				c.releaseInboundSlot()
+			}
+			c.releaseIPSlot(ipKey)
+			closeConnAndLog(
+				c.config.Logger,
+				OuroborosCloser{Conn: conn},
+				"error closing connection rejected during shutdown",
+				"peer_addr", peerAddr,
+			)
+			c.goroutineWg.Done()
+			return false
+		}
+		c.connectionsMutex.Lock()
+	}
 
 	// Detect ConnectionId collision. When both sides use listen-port
 	// reuse (OutboundSourcePort), the inbound and outbound connections
@@ -905,6 +948,7 @@ func (c *ConnectionManager) addConnectionImplWithAdmission(
 			// error-watcher goroutine cannot double-decrement
 			// metrics via RemoveConnection.
 			delete(c.connections, connId)
+			barrier := c.holdCloseBarrierLocked(connId)
 			c.connectionsMutex.Unlock()
 			closeConnAndLog(
 				c.config.Logger,
@@ -929,7 +973,9 @@ func (c *ConnectionManager) addConnectionImplWithAdmission(
 			// state (and its live chain iterator) would never be released.
 			c.notifyEvictedConnectionClosed(connId, existingIsNtC)
 			c.notifyEvictedConnectionClosedOwner(existingConn, existingIsNtC)
+			c.teardownEvictedConnection(connId, existingConn, existingIsNtC)
 			c.connectionsMutex.Lock()
+			c.releaseCloseBarrierLocked(connId, barrier)
 
 		default:
 			// Same direction — allow overwrite (reconnect/replacement).
@@ -956,6 +1002,7 @@ func (c *ConnectionManager) addConnectionImplWithAdmission(
 			existingIPKey := existing.ipKey
 			existingIsNtC := existing.isNtC
 			delete(c.connections, connId)
+			barrier := c.holdCloseBarrierLocked(connId)
 			c.connectionsMutex.Unlock()
 			closeConnAndLog(
 				c.config.Logger,
@@ -974,7 +1021,9 @@ func (c *ConnectionManager) addConnectionImplWithAdmission(
 			}
 			c.notifyEvictedConnectionClosed(connId, existingIsNtC)
 			c.notifyEvictedConnectionClosedOwner(existingConn, existingIsNtC)
+			c.teardownEvictedConnection(connId, existingConn, existingIsNtC)
 			c.connectionsMutex.Lock()
+			c.releaseCloseBarrierLocked(connId, barrier)
 		}
 	}
 	if inboundSlotReserved {
@@ -1054,8 +1103,23 @@ func (c *ConnectionManager) addConnectionImplWithAdmission(
 			info.ntcBufferTracker.close(c)
 		}
 		// Remove connection (also releases IP slot)
+		// The barrier is taken while conn is still registered and before it
+		// is removed, so no replacement can register in between.
+		barrier := c.holdCloseBarrierFor(connId, conn)
+		if barrier == nil {
+			return
+		}
+		defer c.releaseCloseBarrier(connId, barrier)
 		if !c.RemoveConnection(connId, conn) {
 			return
+		}
+		if c.config.ConnTeardownFunc != nil && !isNtC {
+			c.config.ConnTeardownFunc(ConnectionClosedEvent{
+				ConnectionId:     connId,
+				Connection:       conn,
+				Error:            err,
+				LocalCloseReason: localCloseReason,
+			})
 		}
 		// Generate event, but only for node-to-node connections. Every
 		// subscriber to this event does node-to-node peer management --
@@ -1076,6 +1140,7 @@ func (c *ConnectionManager) addConnectionImplWithAdmission(
 					ConnectionClosedEventType,
 					ConnectionClosedEvent{
 						ConnectionId:     connId,
+						Connection:       conn,
 						Error:            err,
 						LocalCloseReason: localCloseReason,
 					},
@@ -1135,6 +1200,70 @@ func (c *ConnectionManager) notifyEvictedConnectionClosedOwner(
 	if c.config.ConnClosedOwnerFunc != nil {
 		c.config.ConnClosedOwnerFunc(conn, isNtC, errConnectionReplaced)
 	}
+}
+
+// teardownEvictedConnection runs ConnTeardownFunc for a node-to-node
+// connection evicted by a replacement. The evicted connection's own watcher
+// finds the replacement's entry and does nothing, so this is the only
+// teardown its state gets.
+func (c *ConnectionManager) teardownEvictedConnection(
+	connId ouroboros.ConnectionId,
+	conn *ouroboros.Connection,
+	isNtC bool,
+) {
+	if c.config.ConnTeardownFunc == nil || isNtC {
+		return
+	}
+	c.config.ConnTeardownFunc(ConnectionClosedEvent{
+		ConnectionId: connId,
+		Connection:   conn,
+		Error:        errConnectionReplaced,
+	})
+}
+
+// holdCloseBarrierLocked makes registration under connId wait until the
+// returned channel is released. Callers hold connectionsMutex.
+func (c *ConnectionManager) holdCloseBarrierLocked(
+	connId ouroboros.ConnectionId,
+) chan struct{} {
+	barrier := make(chan struct{})
+	c.closeBarriers[connId] = barrier
+	return barrier
+}
+
+func (c *ConnectionManager) releaseCloseBarrierLocked(
+	connId ouroboros.ConnectionId,
+	barrier chan struct{},
+) {
+	if c.closeBarriers[connId] == barrier {
+		delete(c.closeBarriers, connId)
+	}
+	close(barrier)
+}
+
+func (c *ConnectionManager) releaseCloseBarrier(
+	connId ouroboros.ConnectionId,
+	barrier chan struct{},
+) {
+	c.connectionsMutex.Lock()
+	defer c.connectionsMutex.Unlock()
+	c.releaseCloseBarrierLocked(connId, barrier)
+}
+
+// holdCloseBarrierFor holds connId's close barrier if conn is still the
+// connection registered under it, and returns nil otherwise. Registration
+// waits on the barrier before its collision checks, so conn cannot be evicted
+// while it is held.
+func (c *ConnectionManager) holdCloseBarrierFor(
+	connId ouroboros.ConnectionId,
+	conn *ouroboros.Connection,
+) chan struct{} {
+	c.connectionsMutex.Lock()
+	defer c.connectionsMutex.Unlock()
+	if info := c.connections[connId]; info == nil || info.conn != conn {
+		return nil
+	}
+	return c.holdCloseBarrierLocked(connId)
 }
 
 func (c *ConnectionManager) RemoveConnection(
@@ -1241,6 +1370,18 @@ func (c *ConnectionManager) GetConnectionById(
 		return info.conn
 	}
 	return nil // nil indicates connection not found
+}
+
+// IsStaleClose reports whether e describes a connection that has already been
+// replaced by a live connection with the same ConnectionId. Such a close must
+// not tear down state belonging to the replacement. An event with no
+// Connection, or one for an id with no live connection, is not stale.
+func (c *ConnectionManager) IsStaleClose(e ConnectionClosedEvent) bool {
+	if c == nil || e.Connection == nil {
+		return false
+	}
+	current := c.GetConnectionById(e.ConnectionId)
+	return current != nil && current != e.Connection
 }
 
 // GetConnectionWithDone returns the connection and a channel closed once the

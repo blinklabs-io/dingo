@@ -81,24 +81,15 @@ type MidnightDatabase interface {
 		ctx context.Context,
 		epoch uint64,
 	) (*models.MidnightAriadneParams, error)
-	GetMidnightEpochCandidatesByEpoch(
+	// ReadEpochCandidates runs fn against one read snapshot of the candidate
+	// snapshot, registration, and stake snapshot rows, so a response composed
+	// from them cannot mix data from before and after a rollback and replay.
+	// fn must not call back into the database: the snapshot holds a pool
+	// connection until fn returns.
+	ReadEpochCandidates(
 		ctx context.Context,
-		epoch uint64,
-	) (*models.MidnightEpochCandidates, error)
-	// GetMidnightCommitteeCandidateRegistrationsByTxHashes returns the
-	// on-chain provenance (block/slot/tx-index/tx-inputs) for candidate
-	// UTxOs whose creating tx hash is in txHashes, for GetEpochCandidates to
-	// join against the (tx_hash, output_index, datum) membership decoded
-	// from a MidnightEpochCandidates snapshot.
-	GetMidnightCommitteeCandidateRegistrationsByTxHashes(
-		ctx context.Context,
-		txHashes [][]byte,
-	) ([]models.MidnightCommitteeCandidateRegistration, error)
-	GetPoolStakeSnapshotsByEpoch(
-		ctx context.Context,
-		epoch uint64,
-		snapshotType string,
-	) ([]*models.PoolStakeSnapshot, error)
+		fn func(EpochCandidatesReader) error,
+	) error
 	GetEpoch(ctx context.Context, epochId uint64) (*models.Epoch, error)
 	GetEpochBySlot(ctx context.Context, slot uint64) (*models.Epoch, error)
 	BlockByHash(ctx context.Context, hash []byte) (models.Block, error)
@@ -115,6 +106,29 @@ type MidnightDatabase interface {
 	// primary-chain block at its own index. A block a rollback replaced or
 	// deleted is not canonical.
 	IsCanonicalBlock(ctx context.Context, hash []byte) (bool, error)
+}
+
+// EpochCandidatesReader reads the rows behind GetEpochCandidates from the
+// single snapshot opened by MidnightDatabase.ReadEpochCandidates.
+type EpochCandidatesReader interface {
+	GetMidnightEpochCandidatesByEpoch(
+		epoch uint64,
+	) (*models.MidnightEpochCandidates, error)
+	// GetMidnightCommitteeCandidateRegistrationsByTxHashes returns the
+	// on-chain provenance (block/slot/tx-index/tx-inputs) for candidate
+	// UTxOs whose creating tx hash is in txHashes, to join against the
+	// (tx_hash, output_index, datum) membership decoded from a
+	// MidnightEpochCandidates snapshot.
+	GetMidnightCommitteeCandidateRegistrationsByTxHashes(
+		txHashes [][]byte,
+	) ([]models.MidnightCommitteeCandidateRegistration, error)
+	GetPoolStakeSnapshotsByEpoch(
+		epoch uint64,
+		snapshotType string,
+	) ([]*models.PoolStakeSnapshot, error)
+	// IndexedBlockNumber returns the block number of the IndexerDB tip in
+	// this snapshot. ok is false before any block is indexed.
+	IndexedBlockNumber() (number uint64, ok bool, err error)
 }
 
 // Config holds the configuration for the Midnight gRPC server.
@@ -136,9 +150,9 @@ type Config struct {
 	// honored even when the target block has no Midnight events of its
 	// own (found=false for an unknown hash, not an error), and rejects a
 	// start_position whose block_hash no longer resolves to its block
-	// number. For either hash it also resolves the IndexerDB tip the event
-	// reads were taken at, so a request whose rows predate a replacement of
-	// the chain fails. Nil causes GetUtxoEvents to fail requests that set
+	// number. It also resolves the IndexerDB tip the event reads were taken
+	// at, and each hash a second time after that, so a request whose rows
+	// predate a replacement of the chain fails. Nil causes GetUtxoEvents to fail requests that set
 	// end_block_hash or a start_position block_hash.
 	BlockNumberByHash func(ctx context.Context, hash []byte) (blockNumber uint64, found bool, err error)
 	// Host and Port are the gRPC listen address. Defaults to 127.0.0.1:50051.

@@ -27,6 +27,9 @@ func (b *Blockfrost) writeAddressQueryError(
 	address string,
 	what string,
 ) {
+	if b.writeTipUnavailable(w, err) {
+		return
+	}
 	if errors.Is(err, ErrAddressNotFound) || errors.Is(err, ErrAssetNotFound) {
 		writeError(
 			w,

@@ -238,3 +238,79 @@ func TestUtxoSetSizeIsReported(t *testing.T) {
 	require.Equal(t, float64(set.DataBytes()), got["utxoset"])
 	require.Positive(t, got["utxoset"])
 }
+
+func TestUtxoSetConfigCarriesTheStorageSizes(t *testing.T) {
+	t.Parallel()
+	cfg := NewConfig(WithLedgerUtxoStorage(5<<20, 12<<20))
+	n := &Node{config: cfg}
+	got := n.utxoSetConfig()
+	require.Equal(t, int64(5<<20), got.BlockCacheSize)
+	require.Equal(t, int64(12<<20), got.MemTableSize)
+
+	unset := (&Node{config: NewConfig()}).utxoSetConfig()
+	require.Zero(t, unset.BlockCacheSize)
+	require.Zero(t, unset.MemTableSize)
+}
+
+func TestRestoreStorageConfigCarriesTheStorageSizes(t *testing.T) {
+	t.Parallel()
+	n := &Node{config: NewConfig(WithLedgerUtxoStorage(5<<20, 12<<20))}
+	got := n.restoreStorageConfig()
+	require.Equal(t, int64(5<<20), got.UtxoSetBlockCacheSize)
+	require.Equal(t, int64(12<<20), got.UtxoSetMemTableSize)
+}
+
+func TestConfigValidateChecksTheLedgerUtxoStorageSizes(t *testing.T) {
+	t.Parallel()
+	validConfig := func(blockCache, memTable int64) Config {
+		return NewConfig(
+			WithNetworkMagic(1),
+			WithListeners(ListenerConfig{
+				ListenNetwork: "tcp",
+				ListenAddress: "127.0.0.1:0",
+			}),
+			WithLedgerUtxoStorage(blockCache, memTable),
+		)
+	}
+	for _, tc := range []struct {
+		name                 string
+		blockCache, memTable int64
+		wantError            string
+	}{
+		{name: "unset"},
+		{name: "memtable at the minimum", memTable: 6990507},
+		{
+			name: "negative block cache", blockCache: -1,
+			wantError: "ledgerUtxoBlockCacheSize must not be negative",
+		},
+		{
+			name: "negative memtable", memTable: -1,
+			wantError: "ledgerUtxoMemTableSize must not be negative",
+		},
+		{
+			name: "memtable below the minimum", memTable: 6990506,
+			wantError: "ledgerUtxoMemTableSize must be zero or at least",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			n := &Node{config: validConfig(tc.blockCache, tc.memTable)}
+			err := n.configValidate()
+			if tc.wantError == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.wantError)
+		})
+	}
+}
+
+// Bark verifies a snapshot by restoring it, so its lifecycle service opens the
+// live UTxO set with the node's sizes.
+func TestBarkLifecycleServiceCarriesTheStorageSizes(t *testing.T) {
+	t.Parallel()
+	n := &Node{config: NewConfig(WithLedgerUtxoStorage(5<<20, 12<<20))}
+	got := n.barkLifecycleService().RestoreStorageConfig()
+	require.Equal(t, int64(5<<20), got.UtxoSetBlockCacheSize)
+	require.Equal(t, int64(12<<20), got.UtxoSetMemTableSize)
+}
