@@ -91,9 +91,9 @@ them within the 60-minute report step. The Linux release job has a 90-minute
 limit for setup and asset publishing. The turbo report measures every program
 in NDC's curated corpus by default; `TURBO_MAX_PROGRAMS` can select an evenly
 spaced subset for diagnostics. Evaluation time is the mean of the best 30 of
-50 samples per program. Memory is the peak live Go heap added by one further
-untimed evaluation on a new machine, not cumulative allocation. A program that
-cannot
+50 samples per program. Memory is the smallest peak live Go heap added over
+three further untimed evaluations, each on a new machine, not cumulative
+allocation. A program that cannot
 be decoded or evaluated is omitted from measurements, and the generation log
 records the error; NDC counts a missing benchmark as a failure.
 

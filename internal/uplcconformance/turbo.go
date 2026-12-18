@@ -43,6 +43,7 @@ const (
 
 	liveHeapMetric          = "/gc/heap/live:bytes"
 	turboPeakSampleInterval = 50 * time.Microsecond
+	turboPeakRuns           = 3
 )
 
 var turboVersionSuffix = regexp.MustCompile(`(?i)-v([123])(-p([0-9]+))?\.flat$`)
@@ -90,12 +91,12 @@ type turboCase struct {
 	protocolMajor int
 }
 
-// GenerateTurboReport measures flat UPLC programs. Memory is the peak live Go
-// heap added during one extra, untimed evaluation on a new machine (see
-// measureTurboPeakHeap),
-// which excludes Flat decoding, structural preparation and dead intermediate
-// values. Evaluation uses the production ledger path, which
-// does not materialize the resulting closure or data as a standalone term.
+// GenerateTurboReport measures flat UPLC programs. Memory is the smallest of
+// the peak live Go heaps added during three extra, untimed evaluations, each
+// on a new machine (see measureTurboPeakHeap), which excludes Flat decoding,
+// structural preparation and dead intermediate values. Evaluation uses the
+// production ledger path, which does not materialize the resulting closure or
+// data as a standalone term.
 //
 // A positive maxPrograms measures an evenly spaced, name-ordered subset of
 // that size, so the selection is the same on every run; zero measures the
@@ -344,9 +345,22 @@ func measureTurboCase(
 			budget:             initial.Sub(&machine.ExBudget),
 		})
 	}
-	peak, err := measureTurboPeakHeap(tc, programBytes)
-	if err != nil {
-		return nil, err
+	// Most run-to-run variation in a peak is added memory: a cycle that
+	// completes late leaves dead values in the gauge, and the first
+	// evaluation in a process also pays for one-time lazy initialization.
+	// The smallest of several peaks drops those, as the fastest samples do
+	// for time. The cost is the one way timing can lower a peak: a short spike
+	// outside the machine's arenas that one run misses is missed in the
+	// result too.
+	var peak uint64
+	for i := range turboPeakRuns {
+		runPeak, err := measureTurboPeakHeap(tc, programBytes)
+		if err != nil {
+			return nil, err
+		}
+		if i == 0 || runPeak < peak {
+			peak = runPeak
+		}
 	}
 	for i := range measurements {
 		measurements[i].memBytes = peak
