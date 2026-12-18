@@ -25,6 +25,7 @@ import (
 	"maps"
 	"math/big"
 	"slices"
+	"strconv"
 
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/btcsuite/btcd/btcutil/bech32"
@@ -640,7 +641,7 @@ func encodeDelegateRepresentatives(
 }
 
 func drepKey(drep lcommon.Drep) string {
-	return string(rune('0'+drep.Type)) + string(drep.Credential)
+	return strconv.Itoa(drep.Type) + "/" + string(drep.Credential)
 }
 
 // compareDReps follows the ledger's derived Ord DRep, which takes the
