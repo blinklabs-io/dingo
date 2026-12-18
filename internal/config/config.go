@@ -2859,6 +2859,10 @@ func cloneConfig(cfg *Config) *Config {
 	return &clone
 }
 
+// systemConfigPath is the system-wide fallback config file. It is a variable
+// only so this package's TestMain can point it away from a host config.
+var systemConfigPath = "/etc/dingo/dingo.yaml"
+
 // resolveConfigFile applies the same default config file discovery
 // LoadConfig has always used: an explicit configFile wins outright;
 // otherwise ~/.dingo/dingo.yaml is used if it exists, else
@@ -2875,9 +2879,8 @@ func resolveConfigFile(configFile string) string {
 			return userPath
 		}
 	}
-	systemPath := "/etc/dingo/dingo.yaml"
-	if _, err := os.Stat(systemPath); err == nil {
-		return systemPath
+	if _, err := os.Stat(systemConfigPath); err == nil {
+		return systemConfigPath
 	}
 	return ""
 }

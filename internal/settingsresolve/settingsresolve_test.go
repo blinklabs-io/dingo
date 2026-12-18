@@ -50,6 +50,17 @@ func isolateConfigSnapshot(t *testing.T) {
 	})
 }
 
+// emptyConfigFile returns an explicit, empty config file. LoadConfig and
+// RecordSourceProvenance given "" fall back to the host's
+// $HOME/.dingo/dingo.yaml or /etc/dingo/dingo.yaml; passing this path keeps
+// the test independent of the machine it runs on.
+func emptyConfigFile(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "dingo.yaml")
+	require.NoError(t, os.WriteFile(path, []byte("{}\n"), 0o600))
+	return path
+}
+
 func applyConfigFlag(t *testing.T, cfg *config.Config, name, value string) {
 	t.Helper()
 	cmd := &cobra.Command{}
@@ -399,7 +410,7 @@ func TestApplyReDerivesMidnightDefaultsOnResumedNetwork(t *testing.T) {
 	isolateConfigSnapshot(t)
 	dir := seedDatabase(t, map[string]string{"network": "mainnet"})
 
-	cfg, err := config.LoadConfig("")
+	cfg, err := config.LoadConfig(emptyConfigFile(t))
 	require.NoError(t, err)
 	require.Equal(t, "preview", cfg.Network)
 	cfg.Midnight.Enabled = true
@@ -462,7 +473,7 @@ func TestApplyPreservesExplicitMidnightFieldOnResumedNetwork(t *testing.T) {
 	isolateConfigSnapshot(t)
 	dir := seedDatabase(t, map[string]string{"network": "mainnet"})
 
-	baseline, err := config.LoadConfig("")
+	baseline, err := config.LoadConfig(emptyConfigFile(t))
 	require.NoError(t, err)
 	previewPolicy := baseline.Midnight.CNightPolicyID
 	require.NotEmpty(t, previewPolicy)
@@ -536,7 +547,7 @@ func TestApplyAcceptsAnAPINodeRestart(t *testing.T) {
 				applyConfigFlag(t, cfg, "storage-mode", "api")
 			case config.SourceEnv:
 				t.Setenv("DINGO_STORAGE_MODE", "api")
-				require.NoError(t, cfg.RecordSourceProvenance(""))
+				require.NoError(t, cfg.RecordSourceProvenance(emptyConfigFile(t)))
 			case config.SourceDefault:
 				// The API mode represents the default for this case.
 			}
