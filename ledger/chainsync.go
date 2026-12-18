@@ -5740,12 +5740,13 @@ func headerClockSkewError(slot uint64, earlyBy time.Duration) error {
 // when e's header arrived more than the permitted clock skew before its slot
 // onset, and nil otherwise. It only reads: it waits for nothing and changes no
 // state, so the ChainSync client can run it before recording the header
-// anywhere. A header whose slot the ledger cannot place yet, or whose peer
-// chain forks before the local tip and is forecast from there, returns nil
-// because AwaitChainsyncHeaderAdmission applies the same bound once the
-// horizon allows.
+// anywhere. Whenever the slot clock resolves the slot onset the bound applies,
+// including to a header whose peer chain forks before the local tip and is
+// forecast from there. Only a header whose slot the ledger cannot place yet
+// returns nil, because AwaitChainsyncHeaderAdmission and
+// AwaitObserverHeaderHorizon apply the same bound once the horizon allows.
 func (ls *LedgerState) CheckChainsyncHeaderClockSkew(
-	ctx context.Context,
+	_ context.Context,
 	e ChainsyncEvent,
 ) error {
 	if e.ArrivalTime.IsZero() || ls.slotClock == nil || e.BlockHeader == nil {
@@ -5759,9 +5760,6 @@ func (ls *LedgerState) CheckChainsyncHeaderClockSkew(
 	}
 	earlyBy := slotTime.Sub(e.ArrivalTime)
 	if earlyBy <= defaultHeaderClockSkew {
-		return nil
-	}
-	if ls.headerBeyondForecastHorizon(ctx, e) {
 		return nil
 	}
 	return headerClockSkewError(headerSlot, earlyBy)
@@ -5828,7 +5826,12 @@ func (ls *LedgerState) AwaitChainsyncHeaderAdmission(
 		}
 		if beyond {
 			// The slot is in range from the local tip, but the peer's chain
-			// leaves the local chain earlier, and is forecast from there.
+			// leaves the local chain earlier, and is forecast from there. The
+			// onset is already known, so a header beyond the permitted skew
+			// is refused rather than held.
+			if early := slotTime.Sub(e.ArrivalTime); early > defaultHeaderClockSkew {
+				return false, headerClockSkewError(headerSlot, early)
+			}
 			if err := ls.awaitForecastHorizon(ctx, e); err != nil {
 				return false, fmt.Errorf("wait for forecast horizon: %w", err)
 			}
@@ -5901,7 +5904,12 @@ func (ls *LedgerState) AwaitObserverHeaderHorizon(
 		if beyond, _ := ls.headerBeyondForecastHorizonFrom(
 			ctx, e, &anchor,
 		); !beyond && !anchor.disconnected && !ahead {
-			return ctx.Err()
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			// The onset may only have become known during the wait, after
+			// the ingress precheck deferred the header.
+			return ls.CheckChainsyncHeaderClockSkew(ctx, e)
 		}
 		if !parked {
 			parked = true

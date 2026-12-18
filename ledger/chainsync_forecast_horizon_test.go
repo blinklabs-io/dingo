@@ -2760,3 +2760,84 @@ func TestAwaitObserverHeaderHorizonHoldsReadAheadPastHeaderTip(t *testing.T) {
 		t, results, testutil.AsyncWait, "cancellation must end the wait",
 	), context.Canceled)
 }
+
+// A header whose fork is forecast from an earlier intersection is past that
+// horizon, but its slot onset is still known from the slot clock. The skew
+// bound applies to it: refused before anything records it, and by admission
+// without holding it for the horizon.
+func TestChainsyncForkBeyondForecastHorizonEnforcesClockSkew(t *testing.T) {
+	t.Parallel()
+
+	ls, blocks, headerOn := newForecastForkFixture(t)
+	fork := headerOn(blocks[0].Hash(), "fork")
+	require.True(t, ls.headerBeyondForecastHorizon(t.Context(), fork))
+	// headerOn arrives 100000s after the 500000s onset.
+	onsetArrival := fork.ArrivalTime.Add(-100_000 * time.Second)
+
+	atSkew := fork
+	atSkew.ArrivalTime = onsetArrival.Add(-defaultHeaderClockSkew)
+	require.NoError(t, ls.CheckChainsyncHeaderClockSkew(t.Context(), atSkew),
+		"exactly at the permitted skew")
+
+	beyond := fork
+	beyond.ArrivalTime = onsetArrival.Add(-defaultHeaderClockSkew - time.Nanosecond)
+	require.ErrorIs(
+		t,
+		ls.CheckChainsyncHeaderClockSkew(t.Context(), beyond),
+		ErrChainsyncHeaderExceedsClockSkew,
+	)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	got := testutil.RequireReceive(
+		t,
+		awaitAdmissionAsync(ctx, ls, beyond),
+		testutil.AsyncWait,
+		"admission must refuse a known-onset header beyond skew, not hold it",
+	)
+	require.ErrorIs(t, got.err, ErrChainsyncHeaderExceedsClockSkew)
+	require.False(t, got.accepted)
+}
+
+// An observer header whose slot the ledger could not place at the ingress
+// precheck gets its onset once the horizon advances. The skew bound applies
+// then, since observers skip admission.
+func TestAwaitObserverHeaderHorizonEnforcesClockSkewOnceOnsetKnown(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	systemStart := time.Date(2026, time.August, 22, 12, 0, 0, 0, time.UTC)
+	onset := systemStart.Add(90 * time.Second)
+	ls := newFutureHeaderTestLedger(t, systemStart)
+	covered := &atomic.Bool{}
+	ls.slotClock.provider = gatedHorizonSlotTimeProvider{
+		SlotTimeProvider: ls.slotClock.provider,
+		slot:             90,
+		covered:          covered,
+	}
+	require.NoError(t, ls.CheckChainsyncHeaderClockSkew(
+		t.Context(),
+		futureHeaderEvent(90, onset.Add(-time.Hour)),
+	), "an unplaceable slot is deferred")
+
+	covered.Store(true)
+	for _, tc := range []struct {
+		name    string
+		arrival time.Time
+		wantErr bool
+	}{
+		{"exactly at skew", onset.Add(-defaultHeaderClockSkew), false},
+		{"beyond skew", onset.Add(-defaultHeaderClockSkew - time.Nanosecond), true},
+	} {
+		err := ls.AwaitObserverHeaderHorizon(
+			t.Context(),
+			futureHeaderEvent(90, tc.arrival),
+		)
+		if tc.wantErr {
+			require.ErrorIs(t, err, ErrChainsyncHeaderExceedsClockSkew, tc.name)
+		} else {
+			require.NoError(t, err, tc.name)
+		}
+	}
+}
