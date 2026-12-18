@@ -1069,6 +1069,11 @@ func (u *Utxorpc) txOutputPatternMatches(
 	return combineANDBranches(parts)
 }
 
+// addressPatternMatchesOutput matches out's address against every field ap
+// sets. As in cardano-node's matchesAddressPatternBytes, a field whose bytes
+// cannot equal any address component, such as a part that is not 28 bytes or
+// an exact address that does not decode, is a non-match rather than an error,
+// so not() of it matches.
 func (u *Utxorpc) addressPatternMatchesOutput(
 	out gledger.TransactionOutput,
 	ap *cardano.AddressPattern,
@@ -1080,46 +1085,23 @@ func (u *Utxorpc) addressPatternMatchesOutput(
 		return predMatch
 	}
 	addr := out.Address()
-	sawUnevaluable := false
 	if b := ap.GetExactAddress(); len(b) > 0 {
 		patAddr, err := lcommon.NewAddressFromBytes(b)
-		if err != nil {
-			u.config.Logger.Error(
-				"failed to decode exact address",
-				"error",
-				err,
-			)
-			sawUnevaluable = true
-		} else if addr.String() != patAddr.String() {
+		if err != nil || addr.String() != patAddr.String() {
 			return predNoMatch
 		}
 	}
 	if b := ap.GetPaymentPart(); len(b) > 0 {
-		if len(b) != lcommon.AddressHashSize {
-			u.config.Logger.Error(
-				"invalid payment_part length",
-				"length", len(b),
-			)
-			sawUnevaluable = true
-		} else if !addressHasPaymentPart(addr) ||
+		if !addressHasPaymentPart(addr) ||
 			!bytes.Equal(addr.PaymentKeyHash().Bytes(), b) {
 			return predNoMatch
 		}
 	}
 	if b := ap.GetDelegationPart(); len(b) > 0 {
-		if len(b) != lcommon.AddressHashSize {
-			u.config.Logger.Error(
-				"invalid delegation_part length",
-				"length", len(b),
-			)
-			sawUnevaluable = true
-		} else if !addressHasDelegationPart(addr) ||
+		if !addressHasDelegationPart(addr) ||
 			!bytes.Equal(addr.StakeKeyHash().Bytes(), b) {
 			return predNoMatch
 		}
-	}
-	if sawUnevaluable {
-		return predUnevaluable
 	}
 	return predMatch
 }

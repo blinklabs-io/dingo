@@ -2399,3 +2399,69 @@ func TestWaitForTxLooksUpEveryReferenceInOneBatch(t *testing.T) {
 	require.Equal(t, [][][]byte{refs}, ledgerState.batches)
 	require.Equal(t, refs, responses)
 }
+
+// A pattern field whose bytes cannot equal any address component, such as a
+// payment or delegation part that is not 28 bytes or an exact address that
+// does not decode, is a plain non-match as in cardano-node's
+// matchesAddressPatternBytes, so not() of it matches.
+func TestMatchesTxPattern_MalformedAddressBytesDoNotMatch(t *testing.T) {
+	t.Parallel()
+	addrA := txPatternMustAddr(t, txPatternAddrA)
+	u := txPatternTestUtxorpc(t)
+	tx := &txPatternTestTx{
+		outs:     []common.TransactionOutput{&txPatternTestOutput{addr: addrA}},
+		produced: txPatternProduced(common.Blake2b256{}, &txPatternTestOutput{addr: addrA}),
+	}
+	lookup := func(gledger.TransactionInput) (gledger.TransactionOutput, error) {
+		return nil, errors.New("no inputs")
+	}
+	short := bytes.Repeat([]byte{0x01}, common.AddressHashSize-1)
+	long := bytes.Repeat([]byte{0x01}, common.AddressHashSize+1)
+	for _, tt := range []struct {
+		name string
+		ap   *cardano.AddressPattern
+	}{
+		{"payment part 27 bytes", &cardano.AddressPattern{PaymentPart: short}},
+		{"delegation part 29 bytes", &cardano.AddressPattern{DelegationPart: long}},
+		{"undecodable exact address", &cardano.AddressPattern{
+			ExactAddress: bytes.Repeat([]byte{0xff}, 29),
+		}},
+		{"matching exact address with short payment part", &cardano.AddressPattern{
+			ExactAddress: txPatternMustAddrBytes(t, txPatternAddrA),
+			PaymentPart:  short,
+		}},
+	} {
+		for _, pt := range []struct {
+			name    string
+			pattern *cardano.TxPattern
+		}{
+			{"has_address", &cardano.TxPattern{HasAddress: tt.ap}},
+			{"produces", &cardano.TxPattern{
+				Produces: &cardano.TxOutputPattern{Address: tt.ap},
+			}},
+		} {
+			t.Run(tt.name+"/"+pt.name, func(t *testing.T) {
+				t.Parallel()
+				require.Equal(
+					t,
+					predNoMatch,
+					u.matchesTxPatternWithLookup(tx, pt.pattern, lookup),
+				)
+				leaf := func(
+					tx gledger.Transaction,
+					p *cardano.TxPattern,
+				) predOutcome {
+					return u.matchesTxPatternWithLookup(tx, p, lookup)
+				}
+				not := txPredicateFromSubmit(&submit.TxPredicate{
+					Not: []*submit.TxPredicate{matchSubmit(pt.pattern)},
+				})
+				require.Equal(
+					t,
+					predMatch,
+					evalTxPredicateOutcome(tx, not, leaf),
+				)
+			})
+		}
+	}
+}
