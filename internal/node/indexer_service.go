@@ -152,6 +152,7 @@ func newIndexerWriter(
 	).
 		WithDeriver(deriver).
 		WithGenesisSeed(bf.SeedGenesis).
+		WithObserve(metrics.Observe).
 		WithProgress(func(tip indexerdb.Tip, ledgerTip ochainsync.Tip) {
 			metrics.Observe(tip, ledgerTip)
 			if deps.Moved != nil {

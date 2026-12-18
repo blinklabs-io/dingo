@@ -877,3 +877,19 @@ func TestReadAheadPastALedgerRollbackIsReadAgain(t *testing.T) {
 	require.Equal(t, []uint64{4, 6}, tips)
 	requireMatchesChain(t, store, chain)
 }
+
+func TestCatchUpReportsTipsBeforeTheFirstBatchCommits(t *testing.T) {
+	t.Parallel()
+	store := newTestStore(t)
+	chain := newFakeChain(3, "a")
+	idx := &syncRowIndexer{failOnNumber: map[uint64]bool{1: true}}
+	var reported []ochainsync.Tip
+	w := NewWriter(store, chain, idx, nil, 10).
+		WithObserve(func(_ indexerdb.Tip, ledger ochainsync.Tip) {
+			reported = append(reported, ledger)
+		})
+	require.Error(t, w.CatchUp(t.Context()))
+	require.NotEmpty(t, reported,
+		"lag must be reported before any batch has committed")
+	require.Equal(t, chain.canonical[2].Hash, reported[0].Point.Hash)
+}

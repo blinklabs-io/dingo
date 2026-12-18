@@ -5487,7 +5487,9 @@ rows with the new tip in one SQL transaction. It wakes at startup and when the
 ledger tip advances. Failed passes retry after one second, doubling the delay
 up to thirty seconds; a wake can retry sooner, and cancellation interrupts the
 wait. `dingo_indexer_tip_slot`, `dingo_indexer_lag_blocks` and
-`dingo_indexer_lag_seconds` report progress; lag in seconds uses the ledger's
+`dingo_indexer_lag_seconds` report progress, from the start of each pass as well
+as after each commit, so a pass still preparing its first batch reports the
+persisted tip's real lag rather than zero; lag in seconds uses the ledger's
 slot clock, or one second per slot until that clock exists.
 
 The deriver uses the configured genesis, era history and reward/governance
