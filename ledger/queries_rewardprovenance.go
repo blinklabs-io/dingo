@@ -15,9 +15,10 @@
 package ledger
 
 import (
+	"context"
 	"math/big"
 
-	"github.com/blinklabs-io/gouroboros/cbor"
+	"github.com/blinklabs-io/dingo/database/ledgerdb"
 )
 
 // queryShelleyRewardProvenance answers GetRewardProvenance.
@@ -26,10 +27,18 @@ import (
 // answers with the second element of the ledger's getRewardProvenance, which
 // is the default RewardProvenance whatever the chain state. Every scalar is
 // zero, both rationals are 0/1, and the block, pool and desirability maps are
-// empty. The reply is the same constant at every point, so the acquired point
-// does not matter.
-func (ls *LedgerState) queryShelleyRewardProvenance() (any, error) {
-	zeroRat := &cbor.Rat{Rat: big.NewRat(0, 1)}
+// empty. The reply is the same constant at every point; only the encoding of
+// the two rationals follows the protocol version.
+func (ls *LedgerState) queryShelleyRewardProvenance(
+	ctx context.Context,
+	at QueryPoint,
+	txn ledgerdb.Txn,
+) (any, error) {
+	tagged, err := ls.queryRatioTagged(ctx, at, txn)
+	if err != nil {
+		return nil, err
+	}
+	zeroRat := queryRatio{rat: big.NewRat(0, 1), tagged: tagged}
 	return []any{[]any{
 		uint64(0),     // slots per epoch
 		map[any]any{}, // blocks made per pool

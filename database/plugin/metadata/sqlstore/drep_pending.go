@@ -531,6 +531,22 @@ func (s drepPowerOps) trackDRepPending(
 	refs []models.StakeCredentialRef,
 	fn func(context.Context) error,
 ) error {
+	return s.trackDRepPendingKeys(ctx, db, refs, s.readDRepKeyChunk, fn)
+}
+
+// trackDRepPendingKeys is trackDRepPending with the DRep keys of each chunk of
+// refs, which share a credential tag, read by readKeys: it adds to out the key
+// of every account that contributes to a DRep, as readDRepKeyChunk does.
+func (s drepPowerOps) trackDRepPendingKeys(
+	ctx context.Context,
+	db queryer,
+	refs []models.StakeCredentialRef,
+	readKeys func(
+		context.Context, queryer, []models.StakeCredentialRef,
+		map[string]drepPowerKey,
+	) error,
+	fn func(context.Context) error,
+) error {
 	covered, _ := ctx.Value(trackedDRepPowerKey{}).(map[string]struct{})
 	uncovered := make([]models.StakeCredentialRef, 0, len(refs))
 	for _, ref := range uniqueRefs(refs) {
@@ -541,7 +557,7 @@ func (s drepPowerOps) trackDRepPending(
 	keys := map[string]drepPowerKey{}
 	var delegated []models.StakeCredentialRef
 	for _, part := range chunkByTag(uncovered, s.credentialChunk()) {
-		if err := s.readDRepKeyChunk(ctx, db, part, keys); err != nil {
+		if err := readKeys(ctx, db, part, keys); err != nil {
 			return err
 		}
 	}

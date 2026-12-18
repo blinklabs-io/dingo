@@ -17,7 +17,6 @@ package ouroboros
 import (
 	"fmt"
 	"testing"
-	"time"
 
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/gouroboros/cbor"
@@ -89,7 +88,7 @@ func TestLeiosFetchVoteRequestBoundOnWire(t *testing.T) {
 	err = testutil.RequireReceive(
 		t,
 		peer.errChan,
-		5*time.Second,
+		testutil.AsyncWait,
 		"oversized vote request rejected",
 	)
 	require.ErrorContains(t, err, "vote ID request exceeds limit")

@@ -975,6 +975,7 @@ func buildDingoConfig(
 			cfg.BarkEventMaxSubscribers,
 			cfg.BarkEventMaxSubscribersPerClient,
 		),
+		dingo.WithBarkMaxRequestBytes(cfg.BarkMaxRequestBytes),
 		dingo.WithBarkEventNodeID(cfg.BarkEventNodeID),
 		dingo.WithBarkEventSources(cfg.BarkEventSources...),
 		dingo.WithBarkLifecycleEnabled(cfg.BarkLifecycleEnabled),
@@ -1164,7 +1165,7 @@ func buildDingoConfig(
 		dingo.WithStorageMode(storageMode),
 		dingo.WithIndexerWriterFactory(NewIndexerService),
 		dingo.WithIndexerMaxReadyLagBlocks(cfg.Indexer.MaxReadyLagBlocks),
-		// CIP-23 minimum pool margin (consensus-affecting)
+		// Persisted as a gate; the value no longer affects the ledger.
 		dingo.WithMinPoolMargin(cfg.MinPoolMargin),
 		dingo.WithCIP0203(cfg.CIP0203Enabled),
 		// CIP-50 pledge-leverage staking rewards (consensus-affecting)
@@ -1245,6 +1246,9 @@ func buildDingoConfig(
 		dingo.WithLedgerPrefetchAheadEnabled(cfg.LedgerPrefetchAheadEnabled),
 		dingo.WithLedgerUtxoCheckpoint(
 			cfg.LedgerUtxoCheckpointEpochs, cfg.LedgerUtxoCheckpointKeep,
+		),
+		dingo.WithLedgerUtxoStorage(
+			cfg.LedgerUtxoBlockCacheSize, cfg.LedgerUtxoMemTableSize,
 		),
 		dingo.WithLedgerValidateAheadEnabled(cfg.LedgerValidateAheadEnabled),
 		dingo.WithLedgerApplyRowBatchingEnabled(

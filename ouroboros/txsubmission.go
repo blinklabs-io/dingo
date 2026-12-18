@@ -568,6 +568,7 @@ func (o *Ouroboros) txsubmissionServerInit(
 		if conn == nil {
 			return
 		}
+		defer o.beginTxsubmissionServerSession(ctx.ConnectionId)()
 		validationCtx, cancelValidation := context.WithCancel(context.Background())
 		defer cancelValidation()
 		validationCtx = mempool.WithPeerSubmission(validationCtx)
@@ -603,11 +604,20 @@ func (o *Ouroboros) txsubmissionServerInit(
 		var rateLimitTotal int
 		var consecutiveImpossibleOffers int
 		var consecutiveReplyMismatches int
+		peerScore := txsubmissionPeerScore{threshold: o.txsubmissionPeerScoreThreshold}
 		backoffTimer := time.NewTimer(0)
 		backoffTimer.Stop()
 		defer backoffTimer.Stop()
 
 		for {
+			if delay := peerScore.claimDelay(); delay > 0 {
+				backoffTimer.Reset(delay)
+				select {
+				case <-backoffTimer.C:
+				case <-connDone:
+					return
+				}
+			}
 			headroom, limitAdmission := o.mempool.(mempool.AdmissionHeadroom)
 			requestCount := txsubmissionRequestTxIdsCount
 			if limiter := o.txSubmissionRateLimiter; limiter != nil &&
@@ -888,6 +898,7 @@ func (o *Ouroboros) txsubmissionServerInit(
 						hashes,
 					)
 				}
+				var acceptedTxs, rejectedTxs int
 				for _, validatedTx := range validatedTxs {
 					txBody := validatedTx.body
 					tx := validatedTx.tx
@@ -998,6 +1009,7 @@ func (o *Ouroboros) txsubmissionServerInit(
 						o.recordTxsubmissionAdmission(
 							txsubmissionAdmissionTooLarge,
 						)
+						rejectedTxs++
 						continue
 					}
 					if errors.Is(
@@ -1037,6 +1049,9 @@ func (o *Ouroboros) txsubmissionServerInit(
 						o.recordTxsubmissionAdmission(
 							txsubmissionAdmissionRejected,
 						)
+						if txsubmissionRejectionCountsAgainstPeer(err) {
+							rejectedTxs++
+						}
 						o.config.Logger.Error(
 							fmt.Sprintf(
 								"failed to add tx %x to mempool: %s",
@@ -1053,7 +1068,9 @@ func (o *Ouroboros) txsubmissionServerInit(
 					o.recordTxsubmissionAdmission(
 						txsubmissionAdmissionAccepted,
 					)
+					acceptedTxs++
 				}
+				peerScore.observeBatch(acceptedTxs, rejectedTxs)
 				admissionGroup.Finish()
 				admissionGroup = nil
 			}

@@ -204,7 +204,10 @@ func txStatus(valid bool) *string {
 	return &s
 }
 
-// utxoAddress reconstructs a bech32 Cardano address from
+// utxoAddress returns the output's on-chain address when the store
+// recorded it, so Byron and pointer addresses, which the credential
+// columns cannot express, are reported exactly as they appear on chain.
+// Otherwise it reconstructs a bech32 Cardano address from
 // the payment and staking key hashes stored in the
 // metadata DB. The address type is derived from the two
 // credential dimensions stored alongside the UTxO:
@@ -222,6 +225,9 @@ func utxoAddress(
 	utxo *models.Utxo,
 	networkID uint8,
 ) string {
+	if len(utxo.Address) > 0 {
+		return string(utxo.Address)
+	}
 	if len(utxo.PaymentKey) == 0 {
 		// Byron-era or unresolvable — return a
 		// distinguishable placeholder so the address

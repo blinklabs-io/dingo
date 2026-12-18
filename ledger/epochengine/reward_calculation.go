@@ -20,7 +20,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"maps"
 	"math"
 	"math/big"
 	"sort"
@@ -219,6 +218,29 @@ func (e *Engine) rewardEpochIsByron(
 		return false, fmt.Errorf("get reward epoch %d: %w", epoch, err)
 	}
 	return row != nil && row.EraId == eras.ByronEraDesc.Id, nil
+}
+
+// SeedsGenesisStakeSnapshots reports whether the Set/Go stake snapshots of
+// the first epochs hold genesis staking: the network declares Shelley at
+// epoch 0 and epoch 0 is in Conway or later. The reward basis and the
+// stake-snapshot query both read it, so they cannot disagree.
+//
+// The era condition is Dingo's compatibility rule, not a ledger rule. A
+// canonical chain that starts before Conway was produced by nodes that leave
+// Set/Go empty at genesis, as cardano-node 10.1.4 does, so its round into
+// epoch 2 pays nothing. Conway-genesis test networks keep the seeded
+// snapshots of the reference nodes they are tested against.
+func (e *Engine) SeedsGenesisStakeSnapshots(txn ledgerdb.Txn) (bool, error) {
+	cfg := e.config.CardanoNodeConfig
+	if cfg == nil || cfg.TestShelleyHardForkAtEpoch == nil ||
+		*cfg.TestShelleyHardForkAtEpoch != 0 {
+		return false, nil
+	}
+	row, err := e.ledgerDB().GetEpoch(0, txn)
+	if err != nil {
+		return false, fmt.Errorf("get genesis epoch: %w", err)
+	}
+	return row != nil && row.EraId >= eras.ConwayEraDesc.Id, nil
 }
 
 // byronBasisRound reports whether the round applied at the boundary into
@@ -586,79 +608,31 @@ func (e *Engine) recheckRoundEligibility(
 	if _, err := ldb.TakeRewardEligibilityRecheck(txn); err != nil {
 		return 0, 0, err
 	}
-	var restored []models.StakeCredentialRef
 	// With the outputs in the live set, the rollback counter says whether a
 	// rollback restored any registration since the round began, which the
-	// credentials a rollback restored no longer list.
-	var byCredential map[string][]*models.RewardAccountOutput
+	// credentials a rollback restored no longer list. Then every credential
+	// with an output is rechecked, a batch of outputs at a time.
 	seq, err := e.rewardRollbackSeq(txn)
 	if err != nil {
 		return 0, 0, err
-	}
-	if seq != cursorSeq {
-		all, err := ldb.GetRewardAccountOutputs(round.Epochs.Snapshot, txn)
-		if err != nil {
-			return 0, 0, err
-		}
-		byCredential = make(map[string][]*models.RewardAccountOutput)
-		for _, o := range all {
-			ref := models.NewStakeCredentialRef(
-				o.CredentialTag,
-				o.StakingKey,
-			)
-			if _, ok := byCredential[ref.MapKey()]; !ok {
-				restored = append(restored, ref)
-			}
-			byCredential[ref.MapKey()] = append(
-				byCredential[ref.MapKey()],
-				o,
-			)
-		}
-	}
-	refs := make([]models.StakeCredentialRef, 0, len(changed)+len(restored))
-	seen := make(map[string]struct{}, len(changed)+len(restored))
-	for _, ref := range append(changed, restored...) {
-		if _, ok := seen[ref.MapKey()]; ok {
-			continue
-		}
-		seen[ref.MapKey()] = struct{}{}
-		refs = append(refs, ref)
-	}
-	if len(refs) == 0 {
-		return effective, unspendable, nil
-	}
-	active := make(map[string]*models.Account, len(refs))
-	for start := 0; start < len(refs); start += rewardRecheckBatch {
-		batch, err := ldb.GetAccountsByCredential(
-			ctx,
-			refs[start:min(start+rewardRecheckBatch, len(refs))],
-			false,
-			txn,
-		)
-		if err != nil {
-			return 0, 0, fmt.Errorf("get reward account eligibility: %w", err)
-		}
-		maps.Copy(active, batch)
 	}
 	poolByKey := make(map[string]*models.RewardPoolOutput, len(poolOutputs))
 	for _, output := range poolOutputs {
 		poolByKey[string(output.PoolKeyHash)] = output
 	}
-	var changedOutputs []*models.RewardAccountOutput
 	changedPools := make(map[string]*models.RewardPoolOutput)
-	for _, ref := range refs {
-		outputs, ok := byCredential[ref.MapKey()]
-		if !ok {
-			var err error
-			outputs, err = ldb.GetRewardAccountOutputsForEligibility(
-				[]uint64{round.Epochs.Snapshot}, ref.Tag, ref.Key, txn,
-			)
-			if err != nil {
-				return 0, 0, err
-			}
-		}
-		_, spendable := active[ref.MapKey()]
+	// recheck corrects the outputs' flags against active, the accounts
+	// registered among their credentials, and returns the outputs it changed.
+	recheck := func(
+		outputs []*models.RewardAccountOutput,
+		active map[string]*models.Account,
+	) ([]*models.RewardAccountOutput, error) {
+		var changedOutputs []*models.RewardAccountOutput
 		for _, output := range outputs {
+			ref := models.NewStakeCredentialRef(
+				output.CredentialTag, output.StakingKey,
+			)
+			_, spendable := active[ref.MapKey()]
 			if output.Guarded || output.Spendable == spendable {
 				continue
 			}
@@ -670,14 +644,14 @@ func (e *Engine) recheckRoundEligibility(
 				continue
 			}
 			if pool == nil {
-				return 0, 0, fmt.Errorf(
+				return nil, fmt.Errorf(
 					"reward output for pool %x has no pool output",
 					output.PoolKeyHash,
 				)
 			}
 			if spendable {
 				if unspendable < amount || uint64(pool.Unspendable) < amount {
-					return 0, 0, fmt.Errorf(
+					return nil, fmt.Errorf(
 						"unspendable total below output %d", amount,
 					)
 				}
@@ -686,11 +660,11 @@ func (e *Engine) recheckRoundEligibility(
 				if effective, err = addRewardTotalChecked(
 					effective, amount,
 				); err != nil {
-					return 0, 0, err
+					return nil, err
 				}
 			} else {
 				if effective < amount {
-					return 0, 0, fmt.Errorf(
+					return nil, fmt.Errorf(
 						"effective total below output %d", amount,
 					)
 				}
@@ -699,19 +673,127 @@ func (e *Engine) recheckRoundEligibility(
 				if unspendable, err = addRewardTotalChecked(
 					unspendable, amount,
 				); err != nil {
-					return 0, 0, err
+					return nil, err
 				}
 			}
 			output.Spendable = spendable
 			changedOutputs = append(changedOutputs, output)
 			changedPools[string(pool.PoolKeyHash)] = pool
 		}
+		return changedOutputs, nil
 	}
-	if len(changedOutputs) == 0 {
+	// registered reads which of refs hold an active account.
+	registered := func(
+		refs []models.StakeCredentialRef,
+	) (map[string]*models.Account, error) {
+		active, err := ldb.GetAccountsByCredential(ctx, refs, false, txn)
+		if err != nil {
+			return nil, fmt.Errorf("get reward account eligibility: %w", err)
+		}
+		return active, nil
+	}
+	save := func(changedOutputs []*models.RewardAccountOutput) error {
+		if len(changedOutputs) == 0 {
+			return nil
+		}
+		if err := ldb.SaveRewardAccountOutputs(changedOutputs, txn); err != nil {
+			return fmt.Errorf("save rechecked reward outputs: %w", err)
+		}
+		return nil
+	}
+
+	seen := make(map[string]struct{}, len(changed))
+	refs := make([]models.StakeCredentialRef, 0, len(changed))
+	for _, ref := range changed {
+		if _, ok := seen[ref.MapKey()]; ok {
+			continue
+		}
+		seen[ref.MapKey()] = struct{}{}
+		refs = append(refs, ref)
+	}
+	for start := 0; start < len(refs); start += rewardRecheckBatch {
+		batch := refs[start:min(start+rewardRecheckBatch, len(refs))]
+		active, err := registered(batch)
+		if err != nil {
+			return 0, 0, err
+		}
+		var outputs []*models.RewardAccountOutput
+		for _, ref := range batch {
+			rows, err := ldb.GetRewardAccountOutputsForEligibility(
+				[]uint64{round.Epochs.Snapshot}, ref.Tag, ref.Key, txn,
+			)
+			if err != nil {
+				return 0, 0, err
+			}
+			outputs = append(outputs, rows...)
+		}
+		changedOutputs, err := recheck(outputs, active)
+		if err != nil {
+			return 0, 0, err
+		}
+		if err := save(changedOutputs); err != nil {
+			return 0, 0, err
+		}
+	}
+	// recheckBatch rechecks a batch of outputs read from the round, skipping
+	// the credentials the registration events listed, which are done.
+	recheckBatch := func(batch []*models.RewardAccountOutput) error {
+		outputs := make([]*models.RewardAccountOutput, 0, len(batch))
+		batchRefs := make([]models.StakeCredentialRef, 0, len(batch))
+		inBatch := make(map[string]struct{}, len(batch))
+		for _, o := range batch {
+			ref := models.NewStakeCredentialRef(
+				o.CredentialTag, o.StakingKey,
+			)
+			if _, ok := seen[ref.MapKey()]; ok {
+				continue
+			}
+			outputs = append(outputs, o)
+			if _, ok := inBatch[ref.MapKey()]; !ok {
+				inBatch[ref.MapKey()] = struct{}{}
+				batchRefs = append(batchRefs, ref)
+			}
+		}
+		if len(outputs) == 0 {
+			return nil
+		}
+		active, err := registered(batchRefs)
+		if err != nil {
+			return err
+		}
+		changedOutputs, err := recheck(outputs, active)
+		if err != nil {
+			return err
+		}
+		return save(changedOutputs)
+	}
+	if seq != cursorSeq {
+		var after *models.RewardAccountOutput
+		for {
+			page, err := ldb.GetRewardAccountOutputsAfter(
+				round.Epochs.Snapshot, after, rewardRecheckBatch, txn,
+			)
+			if err != nil {
+				return 0, 0, err
+			}
+			if len(page) == 0 {
+				break
+			}
+			after = page[len(page)-1]
+			// A page holds more than a batch when the transaction staged
+			// outputs past the stored ones, as when the round's last pools
+			// ran at this boundary.
+			for start := 0; start < len(page); start += rewardRecheckBatch {
+				if err := recheckBatch(
+					page[start:min(start+rewardRecheckBatch, len(page))],
+				); err != nil {
+					return 0, 0, err
+				}
+			}
+		}
+	}
+	if len(changedPools) == 0 {
 		return effective, unspendable, nil
-	}
-	if err := ldb.SaveRewardAccountOutputs(changedOutputs, txn); err != nil {
-		return 0, 0, fmt.Errorf("save rechecked reward outputs: %w", err)
 	}
 	pools := make([]*models.RewardPoolOutput, 0, len(changedPools))
 	for _, pool := range changedPools {
@@ -1085,13 +1167,12 @@ func (e *Engine) CalculateStakeRewardApplication(
 		)
 	}
 
-	// An explicit Shelley-at-zero bootstrap seeds Set/Go from genesis Mark,
-	// as seedInitialStakeSnapshots does in the reference consensus node.
-	// Version-triggered networks retain the empty bootstrap Go snapshot.
-	genesisConfig := e.config.CardanoNodeConfig
-	warmGenesis := genesisConfig != nil &&
-		genesisConfig.TestShelleyHardForkAtEpoch != nil &&
-		*genesisConfig.TestShelleyHardForkAtEpoch == 0
+	// Without genesis-seeded Set/Go snapshots the bootstrap rounds read an
+	// empty Go snapshot and pay no stake rewards.
+	warmGenesis, err := e.SeedsGenesisStakeSnapshots(txn)
+	if err != nil {
+		return nil, false, err
+	}
 	zeroLeaders := zeroLeaderRewards(snapshot.Pools, result.PoolRewards, params)
 	if epochs.Bootstrap && !warmGenesis {
 		SuppressBootstrapStakeRewards(result)
@@ -3861,39 +3942,24 @@ func (e *Engine) SaveRewardAdaPotsForEpoch(
 	return nil
 }
 
-// MinPoolMarginRat converts a CIP-23 minPoolMargin basis-points value to a
-// rational in [0, 1], returning nil when the value is 0 (feature disabled).
-// 150 bp => 150/10000. Uses SetUint64 (not int64(basisPoints)) to avoid a
-// gosec G115 uint->int64 conversion finding.
-func MinPoolMarginRat(basisPoints uint) *big.Rat {
-	if basisPoints == 0 {
-		return nil
-	}
-	return new(big.Rat).SetFrac(
-		new(big.Int).SetUint64(uint64(basisPoints)),
-		big.NewInt(10_000),
-	)
-}
-
-// ApplyMinPoolMarginConfig overlays the CIP-23 minimum pool margin operator
-// setting onto the reward parameters. It sets params.MinPoolMargin only when the
-// configured value is nonzero AND the calculation is for Dijkstra or later;
-// otherwise it leaves the field nil so pre-Dijkstra reward calculation stays
-// unchanged. This is the reward-path half of the whole-feature Dijkstra+ gate;
-// the certificate half is that checkPoolMarginFloor is wired only into
-// ValidateTxDijkstra.
-func ApplyMinPoolMarginConfig(
+// ApplyPoolMinimaPParams copies the enacted minimum pool margin and minimum
+// pool cost from the reward round's protocol parameters onto the reward
+// parameters, so the split pays each pool as if it declared
+// max(declared, minimum). The reference applies that clamp only when the
+// parameters' protocol major version is at least 12; Conway parameters
+// translated into Dijkstra keep their earlier version and leave both minima
+// unset, as do parameters from every earlier era.
+func ApplyPoolMinimaPParams(
 	params *rewards.Parameters,
-	cfg Config,
-	calculationEraID uint,
+	pparams lcommon.ProtocolParameters,
 ) {
-	if cfg.MinPoolMargin == 0 {
-		return
+	params.MinPoolMargin = nil
+	params.MinPoolCost = 0
+	if pp, ok := pparams.(*dijkstra.DijkstraProtocolParameters); ok &&
+		pp.ProtocolVersion.Major >= dijkstra.MinProtocolVersionDijkstra {
+		params.MinPoolMargin = CloneCBORRat(pp.MinPoolMargin)
+		params.MinPoolCost = pp.MinPoolCost
 	}
-	if calculationEraID < eras.DijkstraEraDesc.Id {
-		return
-	}
-	params.MinPoolMargin = MinPoolMarginRat(cfg.MinPoolMargin)
 }
 
 func (e *Engine) RewardParameters(
@@ -4001,13 +4067,11 @@ func (e *Engine) RewardParameters(
 	if calculationEpochRow.EraId >= eras.BabbageEraDesc.Id {
 		params.Decentralization = new(big.Rat)
 	}
-	// CIP-23: overlay the operator-configured minimum pool margin, gated to
-	// Dijkstra and later. Single chokepoint feeding both the boundary apply and
-	// the async precompute, so both agree.
 	// At the first Dijkstra reward round, the performance epoch still carries
 	// Conway parameters, while the reference's prevPParams has already been
-	// upgraded by Dijkstra enactment. Use the calculation epoch's enacted value
-	// for CIP-50 at that boundary; other reward inputs remain performance-era.
+	// translated to the Dijkstra shape (keeping Conway's protocol version).
+	// Use the calculation epoch's enacted value for CIP-50 at that boundary;
+	// other reward inputs remain performance-era.
 	pledgeLeveragePParams := performancePParams
 	calculationEraDesc, ok := e.host.EraByID(calculationEpochRow.EraId)
 	if !ok || calculationEraDesc == nil {
@@ -4016,7 +4080,6 @@ func (e *Engine) RewardParameters(
 			calculationEpochRow.EraId, calculationEpoch,
 		)
 	}
-	ApplyMinPoolMarginConfig(&params, e.config, calculationEraDesc.Id)
 	if calculationEraDesc.Id == eras.DijkstraEraDesc.Id &&
 		performanceEraDesc.Id != eras.DijkstraEraDesc.Id {
 		pledgeLeveragePParams, err = e.loadPersistedRewardProtocolParameters(
@@ -4038,6 +4101,11 @@ func (e *Engine) RewardParameters(
 	// Before Dijkstra, retain the experimental operator setting. In Dijkstra,
 	// the enacted chain value (including nil) is authoritative.
 	ApplyPledgeLeveragePParams(&params, pledgeLeveragePParams, e.config)
+	// The minima clamp reads prevPParams (startStep's pr) and is gated on its
+	// protocol version. At the first Dijkstra round prevPParams is translated
+	// but keeps Conway's version, so no clamp applies; the minima come from
+	// the performance epoch with no calculation-epoch override.
+	ApplyPoolMinimaPParams(&params, performancePParams)
 	// CIP-0163: overlay the operator-configured full-pot feature gate onto the
 	// on-chain-derived parameters. This is the single chokepoint feeding both
 	// the boundary apply and the async precompute path, so both agree.

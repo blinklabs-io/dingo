@@ -955,6 +955,16 @@ type UtxoStore interface {
 		models.AddressBalanceLimits,
 		types.Txn,
 	) (models.AddressBalance, error)
+	// GetUtxoBalanceByExactAddress aggregates the lovelace, per-asset
+	// balances (ordered by policy id then name) and count of the live
+	// outputs whose utxo_address row holds the given rendered address. It
+	// reads amount columns and asset_holding rows only, never output CBOR,
+	// so it is exact only while utxo_address covers every output; see
+	// Database.UtxoBalanceByExactAddress.
+	GetUtxoBalanceByExactAddress(
+		[]byte,
+		types.Txn,
+	) (models.AddressBalance, error)
 	// GetUtxoBalanceByAddressAtSlot aggregates an exact address balance from
 	// retained UTxOs that existed at the requested slot. It returns
 	// models.ErrTooManyUtxoResults when more than maxResults UTxOs match.
@@ -988,9 +998,11 @@ type UtxoStore interface {
 	// including their producing transaction position and producing/spending
 	// block hashes. Snapshot-imported outputs without a producing transaction
 	// retain AddedSlot as their position and have an empty producing block
-	// hash. Exact-address patterns are coarse-filtered here and completed by
-	// the coordinated Database after it resolves output CBOR. q must be
-	// non-nil.
+	// hash. Exact-address patterns are coarse-filtered here by credential
+	// and completed by the coordinated Database after it resolves output
+	// CBOR, unless q.ExactAddressIndexed is set: then they are matched on the
+	// utxo_address index, which drives the read when the query is a single
+	// exact address. q must be non-nil.
 	GetUtxosWithHistory(
 		*models.UtxoHistoryQuery,
 		types.Txn,
@@ -1023,6 +1035,10 @@ type UtxoStore interface {
 		types.Txn,
 	) ([]models.Utxo, error)
 	SetUtxoAddress(uint, []byte, types.Txn) error
+	// GetUtxoAddresses returns the rendered address the API-mode utxo_address
+	// index holds for each of the utxo row ids, keyed by id. An id without an
+	// index row is absent from the map.
+	GetUtxoAddresses([]uint, types.Txn) (map[uint][]byte, error)
 
 	// SetUtxoDeletedAtSlot marks a UTxO as deleted at the given slot
 	// and records the hash of the transaction that consumed it.
@@ -3588,6 +3604,16 @@ type MetadataStore interface {
 		[]byte, // lo
 		[]byte, // hi
 		types.Txn,
+	) ([]*models.RewardAccountOutput, error)
+
+	// GetRewardAccountOutputsAfter returns up to limit of an epoch's reward
+	// account outputs that follow the given one in pool key hash, credential
+	// tag, staking key and reward type order; nil starts at the first.
+	GetRewardAccountOutputsAfter(
+		epoch uint64,
+		after *models.RewardAccountOutput,
+		limit int,
+		txn types.Txn,
 	) ([]*models.RewardAccountOutput, error)
 
 	// SaveRewardStakeInputs saves per-credential reward snapshot inputs.

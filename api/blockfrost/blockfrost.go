@@ -16,6 +16,7 @@ package blockfrost
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -624,7 +625,37 @@ func (b *Blockfrost) Stop(
 	return b.listener.Stop(ctx, apilistener.Graceful)
 }
 
-// readRequestBody reads the whole request body.
-func readRequestBody(r *http.Request) ([]byte, error) {
-	return io.ReadAll(r.Body)
+// readRequestBody reads the request body. A body longer than the configured
+// MaxRequestBodyBytes fails with *http.MaxBytesError after at most one byte
+// past the limit is read.
+func (b *Blockfrost) readRequestBody(
+	w http.ResponseWriter,
+	r *http.Request,
+) ([]byte, error) {
+	if b.config.MaxRequestBodyBytes <= 0 {
+		return io.ReadAll(r.Body)
+	}
+	return io.ReadAll(
+		http.MaxBytesReader(w, r.Body, b.config.MaxRequestBodyBytes),
+	)
+}
+
+// writeBodyReadError reports a failed request-body read: 413 when the body
+// exceeded MaxRequestBodyBytes, 400 otherwise.
+func writeBodyReadError(w http.ResponseWriter, err error) {
+	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+		writeError(
+			w,
+			http.StatusRequestEntityTooLarge,
+			"Payload Too Large",
+			"request body is too large",
+		)
+		return
+	}
+	writeError(
+		w,
+		http.StatusBadRequest,
+		"Bad Request",
+		"failed to read transaction body",
+	)
 }

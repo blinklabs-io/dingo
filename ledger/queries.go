@@ -450,6 +450,15 @@ func (ls *LedgerState) checkAnnouncedPruneFloors(
 	txn ledgerdb.Txn,
 	at QueryPoint,
 ) error {
+	if floor := ls.announcedUtxoJournalPruneFloor(); at.Slot < floor {
+		return fmt.Errorf(
+			"%w: pinned slot %d is below the UTxO journal prune floor "+
+				"(slot %d) a concurrent prune has already announced",
+			ErrHistoricalStateUnavailable,
+			at.Slot,
+			floor,
+		)
+	}
 	poolFloor := ls.announcedPoolSnapshotPruneFloor()
 	if poolFloor > 0 {
 		targetEpoch, found, err := ls.resolveAsOfEpoch(txn, at)
@@ -606,6 +615,8 @@ func (ls *LedgerState) queryInTxnWithTransition(
 		return ls.queryChainBlockNo(at, txn)
 	case *olocalstatequery.ChainPointQuery:
 		return ls.queryChainPoint(at, txn)
+	case *ChainDepNoncesQuery:
+		return ls.queryChainDepNonces(ctx, at, txn)
 	default:
 		return nil, fmt.Errorf("unsupported query type: %T", q)
 	}
@@ -1457,8 +1468,14 @@ func (ls *LedgerState) queryShelley(ctx context.Context, query *olocalstatequery
 	if queryEra.Id != ledgerEra.Id {
 		return eraMismatchResult(queryEra, ledgerEra), nil
 	}
-	return ls.queryShelleyLeaf(ctx, query.Query, at, txn, protocolVersion)
+	return ls.queryShelleyLeaf(
+		withQueryEra(ctx, ledgerEra), query.Query, at, txn, protocolVersion,
+	)
 }
+
+// errNoLedgerEra is queryLedgerEra's error for a ledger that has published no
+// state, which has no era to report.
+var errNoLedgerEra = errors.New("ledger era unavailable: no state published")
 
 // queryLedgerEra is the era of the ledger state a query at at reads, the
 // era GetCurrentEra reports for it.
@@ -1476,7 +1493,7 @@ func (ls *LedgerState) queryLedgerEra(
 			return nil, err
 		}
 		if row == nil {
-			return nil, errors.New("ledger era unavailable: no state published")
+			return nil, errNoLedgerEra
 		}
 	}
 	current, err := ls.queryHardForkWithTransition(
@@ -1616,15 +1633,18 @@ func eraMismatchResult(queryEra, ledgerEra *eras.EraDesc) any {
 // through the set's state journal (readSetAsOf), and a point the journal no
 // longer reaches is refused with ErrHistoricalStateUnavailable. The proposals
 // are read from their lifecycle slots and the votes as GetProposals reads
-// them. At the current tip the live state answers. ShelleyGetLedgerPeerSnapshotQuery
+// them. At the current tip the live state answers. Before Conway,
+// ShelleyGovStateQuery answers the Shelley governance state instead
+// (queryClassicGovState), read from the stored update proposals and the
+// protocol parameters at the point. ShelleyGetLedgerPeerSnapshotQuery
 // (queryLedgerPeerSnapshot) reports at with the pools active at at.Slot, their
 // registrations effective there and the pool distribution of at's epoch.
 //
 // Not answered, so the call fails with ErrQueryNotAnswered:
 // ShelleyDebugEpochStateQuery and ShelleyDebugNewEpochStateQuery, which return
-// the whole epoch state in the ledger's encoding; ShelleyGovStateQuery when
-// the DRep dormancy streak of its boundary is not known;
-// ShelleySPOStakeDistrQuery and ShelleyGovStateQuery when a
+// the whole epoch state in the ledger's encoding; ShelleyGovStateQuery from
+// Conway on when the DRep dormancy streak of its boundary is not known;
+// ShelleySPOStakeDistrQuery, and ShelleyGovStateQuery from Conway on, when a
 // proposal was pending at a boundary that did not record the pool
 // distribution with its deposit; and the queries reading the
 // governance boundary snapshot when the live UTxO set does not hold it. Also
@@ -1728,7 +1748,7 @@ func (ls *LedgerState) queryShelleyLeaf(ctx context.Context, query any,
 		}
 		return ls.queryShelleyLeiosCommittee(ctx, at, txn)
 	case *olocalstatequery.ShelleyRewardProvenanceQuery:
-		return ls.queryShelleyRewardProvenance()
+		return ls.queryShelleyRewardProvenance(ctx, at, txn)
 	case *olocalstatequery.ShelleyPoolStateQuery:
 		return ledgerMapsReply(ls.queryShelleyPoolState(ctx, q, at, txn))
 	case *olocalstatequery.ShelleyNonMyopicMemberRewardsQuery:
@@ -1899,16 +1919,6 @@ func (ls *LedgerState) queryShelleyStakeSnapshots(
 	epoch = ledgerEpochLabelInCache(epoch, consensus.epochCache)
 	setEpoch, hasSet := priorEpoch(epoch, 1)
 	goEpoch, hasGo := priorEpoch(epoch, 2)
-	// Explicit Shelley-at-zero bootstraps seed Set and Go from genesis Mark.
-	// Those seeded positions keep reading mark[0] until rotation replaces them.
-	if shelleyDeclaredAtGenesis(ls.config.CardanoNodeConfig) {
-		if !hasSet {
-			setEpoch, hasSet = 0, true
-		}
-		if !hasGo {
-			goEpoch, hasGo = 0, true
-		}
-	}
 
 	// From protocol version 11, GetStakeSnapshots omits any pool whose
 	// mark/set/go stake are all zero, regardless of the reason (unregistered,
@@ -1936,6 +1946,21 @@ func (ls *LedgerState) queryShelleyStakeSnapshots(
 	// fires mid-query.
 	txn, release := ls.readTxn(ctx, txn)
 	defer release()
+
+	// Genesis-seeded Set and Go positions keep reading mark[0] until rotation
+	// replaces them, under the rule the reward basis reads them by.
+	seeded, err := ls.engine().SeedsGenesisStakeSnapshots(txn)
+	if err != nil {
+		return nil, err
+	}
+	if seeded {
+		if !hasSet {
+			setEpoch, hasSet = 0, true
+		}
+		if !hasGo {
+			goEpoch, hasGo = 0, true
+		}
+	}
 
 	var poolSnapshots map[ledger.Blake2b224]*olocalstatequery.PoolStakeSnapshot
 	if all {
@@ -2359,13 +2384,14 @@ func (ls *LedgerState) queryShelleyGenesisConfig(ctx context.Context, protocolVe
 	// #2258). The layout is set explicitly; Auto with no extra config would
 	// select the legacy 18-field protocol parameters.
 	//
-	// From version 24 the record keeps its sixteenth field. Neither
-	// gouroboros nor Dingo can negotiate version 24 yet, so that branch is
-	// dormant. Upstream's version 24 (ShelleyNodeToClientVersion16) writes the
-	// field as an empty StrictMaybe (0x80), because compactGenesis sets
-	// sgExtraConfig to SNothing; revisit this branch when version 24 exists.
+	// From version 24 the record keeps its sixteenth field. Upstream's
+	// compactGenesis clears sgExtraConfig, so ShelleyNodeToClientVersion16
+	// writes that field as an empty StrictMaybe (0x80).
 	if protocolVersion < 24+protocol.ProtocolVersionNtCOffset {
 		result.Layout = olocalstatequery.GenesisConfigLayoutNoExtraConfig
+		result.ExtraConfig = nil
+	} else {
+		result.Layout = olocalstatequery.GenesisConfigLayoutCurrent
 		result.ExtraConfig = nil
 	}
 	return []any{result}, nil
@@ -2753,11 +2779,12 @@ func (ls *LedgerState) drepRecordedDeposit(ctx context.Context, drep *models.Dre
 	return *recorded, nil
 }
 
-// allDRepDelegators loads active accounts in batches and groups their voting
-// delegations by DRep. This preserves the unrestricted empty GetDRepState form
-// without issuing one database query for every active DRep.
-// allDRepDelegatorsBatchSize bounds how many active account refs are
-// hydrated into full Account rows at once. GetAccountsByCredential's result
+// allDRepDelegators groups the voting delegations of the active accounts by
+// DRep. When the set serves accounts it reads each account once; otherwise it
+// loads them in batches. This preserves the unrestricted empty GetDRepState
+// form without issuing one database query for every active DRep.
+// allDRepDelegatorsBatchSize bounds how many active account refs the batched
+// path hydrates into full Account rows at once. GetAccountsByCredential's result
 // map retains every hydrated row even though only Drep/DrepType are read
 // here, so folding each batch down before hydrating the next caps retained
 // memory at this batch size instead of growing with the active-account
@@ -2790,11 +2817,27 @@ func (ls *LedgerState) allDRepDelegatorsBatched(
 	}
 	txn, release := ls.readTxn(ctx, txn)
 	defer release()
+	ret := make(map[string][]olocalstatequery.StakeCredential)
+	if _, ok := ls.ledgerDB().(stagingLedgerDB); ok {
+		if src, ok := ls.accountListSource(txn); ok {
+			// The set answers from its accounts and the staged changes in
+			// one pass, loading each account once.
+			err := src.eachActiveAccount(
+				func(ref models.StakeCredentialRef, a *models.Account) error {
+					return addDRepDelegator(ret, ref, a)
+				},
+			)
+			if err != nil {
+				return nil, err
+			}
+			sortDRepDelegators(ret)
+			return ret, nil
+		}
+	}
 	refs, err := ls.ledgerDB().GetActiveAccountCredentials(txn)
 	if err != nil {
 		return nil, err
 	}
-	ret := make(map[string][]olocalstatequery.StakeCredential)
 	for start := 0; start < len(refs); start += batchSize {
 		end := min(start+batchSize, len(refs))
 		batch := refs[start:end]
@@ -2804,28 +2847,51 @@ func (ls *LedgerState) allDRepDelegatorsBatched(
 			return nil, err
 		}
 		for _, ref := range batch {
-			account := accounts[ref.MapKey()]
-			if account == nil || len(account.Drep) == 0 ||
-				account.DrepType > models.DrepTypeScriptHash {
-				continue
+			if err := addDRepDelegator(
+				ret, ref, accounts[ref.MapKey()],
+			); err != nil {
+				return nil, err
 			}
-			drepKey := models.StakeCredentialRef{
-				Tag: uint8(account.DrepType),
-				Key: account.Drep,
-			}.MapKey()
-			credential, err := lcommon.NewBlake2b224Checked(ref.Key)
-			if err != nil {
-				return nil, fmt.Errorf("drep delegator: %w", err)
-			}
-			ret[drepKey] = append(
-				ret[drepKey],
-				olocalstatequery.StakeCredential{
-					Tag:   uint64(ref.Tag),
-					Bytes: credential,
-				},
-			)
 		}
 	}
+	sortDRepDelegators(ret)
+	return ret, nil
+}
+
+// addDRepDelegator records account, the active account of ref, under the DRep
+// it delegates its vote to. An account with no DRep credential adds nothing.
+func addDRepDelegator(
+	ret map[string][]olocalstatequery.StakeCredential,
+	ref models.StakeCredentialRef,
+	account *models.Account,
+) error {
+	if account == nil || len(account.Drep) == 0 ||
+		account.DrepType > models.DrepTypeScriptHash {
+		return nil
+	}
+	drepKey := models.StakeCredentialRef{
+		Tag: uint8(account.DrepType),
+		Key: account.Drep,
+	}.MapKey()
+	credential, err := lcommon.NewBlake2b224Checked(ref.Key)
+	if err != nil {
+		return fmt.Errorf("drep delegator: %w", err)
+	}
+	ret[drepKey] = append(
+		ret[drepKey],
+		olocalstatequery.StakeCredential{
+			Tag:   uint64(ref.Tag),
+			Bytes: credential,
+		},
+	)
+	return nil
+}
+
+// sortDRepDelegators orders each DRep's delegators by credential tag, then
+// hash.
+func sortDRepDelegators(
+	ret map[string][]olocalstatequery.StakeCredential,
+) {
 	for key := range ret {
 		slices.SortFunc(
 			ret[key],
@@ -2840,7 +2906,6 @@ func (ls *LedgerState) allDRepDelegatorsBatched(
 			},
 		)
 	}
-	return ret, nil
 }
 
 // queryShelleyAccountState answers GetAccountState: the chain's treasury and

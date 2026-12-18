@@ -18,7 +18,6 @@ import (
 	"context"
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
-	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	olocalstatequery "github.com/blinklabs-io/gouroboros/protocol/localstatequery"
@@ -64,27 +63,25 @@ func (ls *LedgerState) queryShelleyPoolDistr2(ctx context.Context, q *olocalstat
 		return nil, err
 	}
 
-	result := olocalstatequery.PoolDistr2Result{
-		Pools: make(
-			map[ledger.PoolId]olocalstatequery.PoolDistr2IndividualStake,
-			len(dist.Pools),
-		),
-		TotalActiveStake: dist.TotalActiveStake,
+	tagged, err := ls.queryRatioTagged(ctx, at, txn)
+	if err != nil {
+		return nil, err
 	}
+	pools := make(map[ledger.PoolId]poolStakeEntry, len(dist.Pools))
 	for _, pool := range dist.Pools {
-		result.Pools[ledger.PoolId(pool.PoolKeyHash)] = olocalstatequery.PoolDistr2IndividualStake{
-			StakeFraction:  pool.StakeFraction,
-			TotalPoolStake: pool.Stake,
-			VrfHash:        pool.VrfKeyHash,
+		pools[ledger.PoolId(pool.PoolKeyHash)] = poolStakeEntry{
+			Fraction: queryRatio{rat: pool.StakeFraction.Rat, tagged: tagged},
+			Stake:    pool.Stake,
+			VrfHash:  pool.VrfKeyHash,
 		}
 	}
 	// Client.GetPoolDistr2 decodes the wire reply into a
 	// StakeDistribution2Result, a one-field struct around the distribution,
 	// so the reply is a one-element slice holding the distribution's own two
-	// fields. Returning the PoolDistr2Result struct itself would let its own
-	// StructAsArray encoding nest inside this slice's, producing a spurious
-	// extra array layer that no real NtC client can decode.
-	return []any{[]any{result.Pools, result.TotalActiveStake}}, nil
+	// fields. Returning a struct would let its own StructAsArray encoding
+	// nest inside this slice's, producing a spurious extra array layer that
+	// no real NtC client can decode.
+	return []any{[]any{pools, dist.TotalActiveStake}}, nil
 }
 
 // queryShelleyPoolDistr answers the legacy GetPoolDistr query. Its distribution
@@ -112,17 +109,16 @@ func (ls *LedgerState) queryShelleyPoolDistr(
 	if err != nil {
 		return nil, err
 	}
-	result := make(map[ledger.PoolId]struct {
-		cbor.StructAsArray
-		StakeFraction *cbor.Rat
-		VrfHash       ledger.Blake2b256
-	}, len(dist.Pools))
+	tagged, err := ls.queryRatioTagged(ctx, at, txn)
+	if err != nil {
+		return nil, err
+	}
+	result := make(map[ledger.PoolId]poolFractionEntry, len(dist.Pools))
 	for _, pool := range dist.Pools {
-		result[ledger.PoolId(pool.PoolKeyHash)] = struct {
-			cbor.StructAsArray
-			StakeFraction *cbor.Rat
-			VrfHash       ledger.Blake2b256
-		}{StakeFraction: pool.StakeFraction, VrfHash: pool.VrfKeyHash}
+		result[ledger.PoolId(pool.PoolKeyHash)] = poolFractionEntry{
+			Fraction: queryRatio{rat: pool.StakeFraction.Rat, tagged: tagged},
+			VrfHash:  pool.VrfKeyHash,
+		}
 	}
 	// PoolDistrResult is a one-field StructAsArray in gOuroboros, matching the
 	// result wrapper consumed by the legacy client method.
@@ -149,15 +145,16 @@ func (ls *LedgerState) queryShelleyStakeDistribution2(
 	if err != nil {
 		return nil, err
 	}
-	pools := make(
-		map[ledger.PoolId]olocalstatequery.IndividualPoolStake,
-		len(live.pools),
-	)
+	tagged, err := ls.queryRatioTagged(ctx, at, txn)
+	if err != nil {
+		return nil, err
+	}
+	pools := make(map[ledger.PoolId]poolStakeEntry, len(live.pools))
 	for _, pool := range live.pools {
-		pools[ledger.PoolId(pool.poolKeyHash)] = olocalstatequery.IndividualPoolStake{
-			StakeFraction:  live.fraction(pool.stake),
-			TotalPoolStake: pool.stake,
-			VrfHash:        pool.vrfKeyHash,
+		pools[ledger.PoolId(pool.poolKeyHash)] = poolStakeEntry{
+			Fraction: live.fraction(pool.stake, tagged),
+			Stake:    pool.stake,
+			VrfHash:  pool.vrfKeyHash,
 		}
 	}
 	return []any{[]any{pools, live.totalActiveStake}}, nil

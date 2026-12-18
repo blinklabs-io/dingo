@@ -162,7 +162,9 @@ const (
 	// re-offers the full relay set every round, and a pool that published a
 	// dead hostname usually keeps publishing it, so without this every dead
 	// entry is re-resolved on every round forever. The TTL keeps a hostname
-	// that starts resolving from being pinned as dead.
+	// that starts resolving from being pinned as dead. The inbound topology
+	// re-resolution cache uses the same TTL for a lookup that hit its
+	// deadline.
 	negativeDNSCacheTTL = 15 * time.Minute
 	// negativeDNSCacheMaxEntries bounds the negative cache. Relay hostnames
 	// come from on-chain pool registrations and are untrusted input, so the
@@ -236,11 +238,16 @@ type PeerGovernor struct {
 	// keyed by lowercased hostname, valued by cache expiry. Guarded by
 	// negativeDNSMu rather than mu: resolution happens outside the peer
 	// lock, and must stay that way.
-	negativeDNSMu     sync.Mutex
-	negativeDNS       map[string]time.Time
-	bootstrapExited   bool      // Whether bootstrap peers have been exited
-	lastBootstrapExit time.Time // Timestamp of most recent bootstrap exit
-	inboundPruned     int       // cumulative inbound prunes since start
+	negativeDNSMu sync.Mutex
+	negativeDNS   map[string]time.Time
+	// topologyNegativeDNS caches topology peer hostnames whose inbound
+	// re-resolution hit its deadline, keyed and guarded like negativeDNS.
+	// It is separate so that a failure on either path does not suppress
+	// lookups on the other.
+	topologyNegativeDNS map[string]time.Time
+	bootstrapExited     bool      // Whether bootstrap peers have been exited
+	lastBootstrapExit   time.Time // Timestamp of most recent bootstrap exit
+	inboundPruned       int       // cumulative inbound prunes since start
 	// lastEligibleUpstreamSkipLogged edge-triggers the gossip-churn log
 	// that fires when the node is down to its last eligible upstream. The
 	// condition persists across churn intervals, so the INFO line is
@@ -277,10 +284,14 @@ type PeerGovernorConfig struct {
 	// topology valencies and ledger stake. Nil supplies no additional identities.
 	ControlGroups []topology.PeerControlGroup
 
-	PromRegistry                 prometheus.Registerer
-	Logger                       *slog.Logger
-	EventBus                     *event.EventBus
-	ConnManager                  *connmanager.ConnectionManager
+	PromRegistry prometheus.Registerer
+	Logger       *slog.Logger
+	EventBus     *event.EventBus
+	ConnManager  *connmanager.ConnectionManager
+	// RemoteSessions reports which protocol sessions remotes run against this
+	// node. Nil reports none, so the connection usage metrics count no
+	// follower and no transaction source.
+	RemoteSessions               RemoteSessionProvider
 	PeerRequestFunc              func(peer *Peer) []string
 	PeerTestFunc                 func(address string) error // Custom peer test function
 	ReconcileInterval            time.Duration
@@ -308,7 +319,7 @@ type PeerGovernorConfig struct {
 
 	// Peer targets (0 = use default, -1 = unlimited)
 	// These are goals the system works toward, not hard limits.
-	TargetNumberOfKnownPeers       int // Target count of known (cold) peers
+	TargetNumberOfKnownPeers       int // Target count of known (cold, warm, and hot) peers
 	TargetNumberOfEstablishedPeers int // Target count of established (warm and hot) outbound peers; topology peers count, inbound peers do not
 	TargetNumberOfActivePeers      int // Target count of active (hot) peers
 	TargetNumberOfRootPeers        int // Target count of root peers from topology
@@ -527,6 +538,7 @@ func NewPeerGovernor(cfg PeerGovernorConfig) *PeerGovernor {
 		differentChainDenyList:  make(map[string]time.Time),
 		ledgerKnownAddrs:        make(map[string]string),
 		negativeDNS:             make(map[string]time.Time),
+		topologyNegativeDNS:     make(map[string]time.Time),
 	}
 	if cfg.PromRegistry != nil {
 		p.initMetrics()

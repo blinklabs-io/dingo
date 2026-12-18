@@ -54,42 +54,9 @@ var ErrPreConwaySnapshotUnsupported = errors.New(
 //   - Legacy: [<LedgerState>, <HeaderState>]
 //   - UTxO-HD: [<version>, [<LedgerState>, <HeaderState>]]
 func parseSnapshotData(data []byte) (*RawLedgerState, error) {
-	outer, err := decodeRawArray(data)
+	outer, isUTxOHD, err := decodeExtLedgerState(data)
 	if err != nil {
-		return nil, fmt.Errorf(
-			"decoding outer structure: %w",
-			err,
-		)
-	}
-	if len(outer) < 2 {
-		return nil, fmt.Errorf(
-			"outer structure has %d elements, expected 2",
-			len(outer),
-		)
-	}
-
-	// Detect UTxO-HD format: first element is a small integer
-	// (version number), not an array (the telescope).
-	var version uint64
-	isUTxOHD := false
-	if _, err := cbor.Decode(outer[0], &version); err == nil {
-		isUTxOHD = true
-		// UTxO-HD format: [version, ExtLedgerState]
-		inner, err := decodeRawArray(outer[1])
-		if err != nil {
-			return nil, fmt.Errorf(
-				"decoding ExtLedgerState (UTxO-HD v%d): %w",
-				version,
-				err,
-			)
-		}
-		outer = inner
-		if len(outer) < 2 {
-			return nil, fmt.Errorf(
-				"ExtLedgerState has %d elements, expected 2",
-				len(outer),
-			)
-		}
+		return nil, err
 	}
 
 	// Extract all era boundaries from the telescope before
@@ -167,125 +134,17 @@ func parseCurrentEra(
 	eraIndex int,
 	data []byte,
 ) (*RawLedgerState, error) {
-	// Current = [<Bound>, <ShelleyLedgerState>]
-	current, err := decodeRawArray(data)
-	if err != nil {
-		return nil, fmt.Errorf(
-			"decoding Current wrapper: %w",
-			err,
-		)
-	}
-	if len(current) < 2 {
-		return nil, fmt.Errorf(
-			"current wrapper has %d elements, expected 2",
-			len(current),
-		)
-	}
-
-	// Parse the Bound to get the era start slot and epoch.
-	// Bound = [RelativeTime, SlotNo, EpochNo]
-	eraBoundSlot, eraBoundEpoch, err := parseBound(
-		current[0],
+	eraBoundSlot, eraBoundEpoch, tip, nes, epoch, err := parseNewEpochStateHead(
+		data,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("parsing era bound: %w", err)
-	}
-
-	// ShelleyLedgerState:
-	//   Legacy:  [tip, NewEpochState, transition]
-	//   UTxO-HD: [version, [tip, NewEpochState, transition]]
-	shelleyState, err := decodeRawArray(current[1])
-	if err != nil {
-		return nil, fmt.Errorf(
-			"decoding ShelleyLedgerState: %w",
-			err,
-		)
-	}
-	if len(shelleyState) < 2 {
-		return nil, fmt.Errorf(
-			"ShelleyLedgerState has %d elements, "+
-				"expected at least 2",
-			len(shelleyState),
-		)
-	}
-
-	// Detect UTxO-HD version wrapper(s). The ShelleyLedgerState
-	// may have one or more version prefixes:
-	//   Wrapped:  [version, [tip, NES, transition]]
-	//   Nested:   [version, [version2, [tip, NES, transition]]]
-	//   Flat:     [version, tip, NES, transition]
-	// Loop to peel off all version layers. Cap iterations to
-	// guard against pathological nesting in malformed input.
-	const maxVersionLayers = 5
-	for versionDepth := 0; len(shelleyState) >= 2 &&
-		versionDepth < maxVersionLayers; versionDepth++ {
-		var ssVersion uint64
-		if _, decErr := cbor.Decode(
-			shelleyState[0], &ssVersion,
-		); decErr != nil {
-			break // First element is not an integer
-		}
-		if len(shelleyState) == 2 {
-			// Wrapped: [version, [inner...]]
-			inner, innerErr := decodeRawArray(
-				shelleyState[1],
-			)
-			if innerErr != nil {
-				return nil, fmt.Errorf(
-					"decoding ShelleyLedgerState "+
-						"inner (v%d): %w",
-					ssVersion,
-					innerErr,
-				)
-			}
-			shelleyState = inner
-			continue
-		}
-		// Flat: [version, tip, NES, transition, ...]
-		shelleyState = shelleyState[1:]
-		break
-	}
-
-	if len(shelleyState) < 2 {
-		return nil, fmt.Errorf(
-			"ShelleyLedgerState inner has %d elements, "+
-				"expected at least 2",
-			len(shelleyState),
-		)
-	}
-
-	// Parse the tip (WithOrigin encoding)
-	tip, err := parseTip(cbor.RawMessage(shelleyState[0]))
-	if err != nil {
-		return nil, fmt.Errorf("parsing tip: %w", err)
-	}
-
-	// NewEpochState = [epoch, blocks-prev, blocks-cur, EpochState,
-	//                  reward-update, pool-distr, stashed]
-	nes, err := decodeRawArray(shelleyState[1])
-	if err != nil {
-		return nil, fmt.Errorf(
-			"decoding NewEpochState: %w",
-			err,
-		)
-	}
-	if len(nes) < 4 {
-		return nil, fmt.Errorf(
-			"NewEpochState has %d elements, expected at least 4",
-			len(nes),
-		)
-	}
-
-	// Decode epoch number
-	var epoch uint64
-	if _, err := cbor.Decode(nes[0], &epoch); err != nil {
-		return nil, fmt.Errorf("decoding epoch: %w", err)
+		return nil, err
 	}
 
 	// nesBprev and nesBcur. Both are mandatory strict fields of
-	// NewEpochState, so the length check above already guarantees they are
-	// present, and a map that will not decode means this is not a
-	// NewEpochState rather than a snapshot that omits them.
+	// NewEpochState, so the length check in parseNewEpochStateHead already
+	// guarantees they are present, and a map that will not decode means
+	// this is not a NewEpochState rather than a snapshot that omits them.
 	blocksPrev, err := parseBlocksMade(nes[1])
 	if err != nil {
 		return nil, fmt.Errorf(
@@ -1597,4 +1456,202 @@ func AggregatePoolStake(
 	}
 
 	return snapshots
+}
+
+// parseSnapshotEpoch returns the epoch of the snapshot's ledger state without
+// decoding the era state past its NewEpochState epoch, so it accepts the
+// Shelley through Babbage states that parseSnapshotData refuses by era. Data
+// longer than maxBytes is refused before it is decoded.
+func parseSnapshotEpoch(data []byte, maxBytes int64) (uint64, error) {
+	if err := validateSnapshotSize(int64(len(data)), maxBytes); err != nil {
+		return 0, err
+	}
+	outer, _, err := decodeExtLedgerState(data)
+	if err != nil {
+		return 0, err
+	}
+	eraIndex, currentState, err := navigateTelescope(
+		cbor.RawMessage(outer[0]),
+	)
+	if err != nil {
+		return 0, fmt.Errorf("navigating telescope: %w", err)
+	}
+	if eraIndex == EraByron {
+		return 0, ErrByronSnapshotUnsupported
+	}
+	_, _, _, _, epoch, err := parseNewEpochStateHead(currentState)
+	return epoch, err
+}
+
+// decodeExtLedgerState splits the snapshot CBOR into the ledger telescope and
+// the header state, stripping the UTxO-HD version wrapper when present.
+func decodeExtLedgerState(data []byte) ([][]byte, bool, error) {
+	outer, err := decodeRawArray(data)
+	if err != nil {
+		return nil, false, fmt.Errorf(
+			"decoding outer structure: %w",
+			err,
+		)
+	}
+	if len(outer) < 2 {
+		return nil, false, fmt.Errorf(
+			"outer structure has %d elements, expected 2",
+			len(outer),
+		)
+	}
+
+	// Detect UTxO-HD format: first element is a small integer
+	// (version number), not an array (the telescope).
+	var version uint64
+	isUTxOHD := false
+	if _, err := cbor.Decode(outer[0], &version); err == nil {
+		isUTxOHD = true
+		// UTxO-HD format: [version, ExtLedgerState]
+		inner, err := decodeRawArray(outer[1])
+		if err != nil {
+			return nil, false, fmt.Errorf(
+				"decoding ExtLedgerState (UTxO-HD v%d): %w",
+				version,
+				err,
+			)
+		}
+		outer = inner
+		if len(outer) < 2 {
+			return nil, false, fmt.Errorf(
+				"ExtLedgerState has %d elements, expected 2",
+				len(outer),
+			)
+		}
+	}
+	return outer, isUTxOHD, nil
+}
+
+// parseNewEpochStateHead decodes the current era wrapper down to the epoch of
+// its NewEpochState. It returns the era bound slot and epoch, the ledger tip,
+// the NewEpochState fields and the epoch.
+func parseNewEpochStateHead(
+	data []byte,
+) (uint64, uint64, *SnapshotTip, [][]byte, uint64, error) {
+	// Current = [<Bound>, <ShelleyLedgerState>]
+	current, err := decodeRawArray(data)
+	if err != nil {
+		return 0, 0, nil, nil, 0, fmt.Errorf(
+			"decoding Current wrapper: %w",
+			err,
+		)
+	}
+	if len(current) < 2 {
+		return 0, 0, nil, nil, 0, fmt.Errorf(
+			"current wrapper has %d elements, expected 2",
+			len(current),
+		)
+	}
+
+	// Parse the Bound to get the era start slot and epoch.
+	// Bound = [RelativeTime, SlotNo, EpochNo]
+	eraBoundSlot, eraBoundEpoch, err := parseBound(
+		current[0],
+	)
+	if err != nil {
+		return 0, 0, nil, nil, 0, fmt.Errorf("parsing era bound: %w", err)
+	}
+
+	// ShelleyLedgerState:
+	//   Legacy:  [tip, NewEpochState, transition]
+	//   UTxO-HD: [version, [tip, NewEpochState, transition]]
+	shelleyState, err := decodeRawArray(current[1])
+	if err != nil {
+		return 0, 0, nil, nil, 0, fmt.Errorf(
+			"decoding ShelleyLedgerState: %w",
+			err,
+		)
+	}
+	if len(shelleyState) < 2 {
+		return 0, 0, nil, nil, 0, fmt.Errorf(
+			"ShelleyLedgerState has %d elements, "+
+				"expected at least 2",
+			len(shelleyState),
+		)
+	}
+
+	// Detect UTxO-HD version wrapper(s). The ShelleyLedgerState
+	// may have one or more version prefixes:
+	//   Wrapped:  [version, [tip, NES, transition]]
+	//   Nested:   [version, [version2, [tip, NES, transition]]]
+	//   Flat:     [version, tip, NES, transition]
+	// Loop to peel off all version layers. Cap iterations to
+	// guard against pathological nesting in malformed input.
+	const maxVersionLayers = 5
+	for versionDepth := 0; len(shelleyState) >= 2 &&
+		versionDepth < maxVersionLayers; versionDepth++ {
+		var ssVersion uint64
+		if _, decErr := cbor.Decode(
+			shelleyState[0], &ssVersion,
+		); decErr != nil {
+			break // First element is not an integer
+		}
+		if len(shelleyState) == 2 {
+			// Wrapped: [version, [inner...]]
+			inner, innerErr := decodeRawArray(
+				shelleyState[1],
+			)
+			if innerErr != nil {
+				return 0, 0, nil, nil, 0, fmt.Errorf(
+					"decoding ShelleyLedgerState "+
+						"inner (v%d): %w",
+					ssVersion,
+					innerErr,
+				)
+			}
+			shelleyState = inner
+			continue
+		}
+		// Flat: [version, tip, NES, transition, ...]
+		shelleyState = shelleyState[1:]
+		break
+	}
+
+	if len(shelleyState) < 2 {
+		return 0, 0, nil, nil, 0, fmt.Errorf(
+			"ShelleyLedgerState inner has %d elements, "+
+				"expected at least 2",
+			len(shelleyState),
+		)
+	}
+
+	// Parse the tip (WithOrigin encoding)
+	tip, err := parseTip(cbor.RawMessage(shelleyState[0]))
+	if err != nil {
+		return 0, 0, nil, nil, 0, fmt.Errorf("parsing tip: %w", err)
+	}
+
+	// NewEpochState = [epoch, blocks-prev, blocks-cur, EpochState,
+	//                  reward-update, pool-distr, stashed]
+	nes, err := decodeRawArray(shelleyState[1])
+	if err != nil {
+		return 0, 0, nil, nil, 0, fmt.Errorf(
+			"decoding NewEpochState: %w",
+			err,
+		)
+	}
+	if len(nes) < 4 {
+		return 0, 0, nil, nil, 0, fmt.Errorf(
+			"NewEpochState has %d elements, expected at least 4",
+			len(nes),
+		)
+	}
+
+	// Decode epoch number. A CBOR null or undefined decodes into a uint64
+	// without error and leaves it zero, so the item must be an unsigned
+	// integer (major type 0).
+	if len(nes[0]) == 0 || nes[0][0]>>5 != 0 {
+		return 0, 0, nil, nil, 0, errors.New(
+			"decoding epoch: not an unsigned integer",
+		)
+	}
+	var epoch uint64
+	if _, err := cbor.Decode(nes[0], &epoch); err != nil {
+		return 0, 0, nil, nil, 0, fmt.Errorf("decoding epoch: %w", err)
+	}
+	return eraBoundSlot, eraBoundEpoch, tip, nes, epoch, nil
 }

@@ -154,19 +154,32 @@ type TxRefScriptSizeFunc = func(
 	createdUtxos map[utxoref.Key]lcommon.Utxo,
 ) (uint64, error)
 
+// LeiosSelectionOverlays are the overlays an endorser-block selection pass
+// validates its candidates against and extends with each selected one.
+type LeiosSelectionOverlays struct {
+	Consumed map[utxoref.Key]struct{}
+	Created  map[utxoref.Key]lcommon.Utxo
+	Accounts *utxoref.StateOverlay
+}
+
 // LeiosSelectionSessionProvider opens the validation session endorser-block
 // selection needs: transaction validation plus the reference-script measure
 // of the protocol's per-endorser-block bound. A non-empty parentHash pins the
-// session as ParentPinnedTxValidationSessionProvider does. LedgerState
-// implements it.
+// session as ParentPinnedTxValidationSessionProvider does. closure is the
+// certified closure, in closure order, the announcing ranking block applies;
+// fn receives overlays seeded with the effects of those closure transactions
+// the session's ledger state does not already hold, the set a peer applies.
+// LedgerState implements it.
 type LeiosSelectionSessionProvider interface {
 	WithLeiosSelectionSession(
 		ctx context.Context,
 		parentHash []byte,
+		closure []lcommon.Transaction,
 		fn func(
 			validate TxValidationFunc,
 			refScriptSize TxRefScriptSizeFunc,
 			stillCurrent func() bool,
+			overlays LeiosSelectionOverlays,
 		) error,
 	) error
 }
@@ -229,20 +242,35 @@ var errLeiosRefScriptMeasureUnavailable = errors.New(
 func withLeiosSelectionSession(ctx context.Context,
 	validator TxValidator,
 	parentHash []byte,
+	closure []lcommon.Transaction,
 	needMeasure bool,
-	fn func(TxValidationFunc, TxRefScriptSizeFunc, func() bool) error,
+	fn func(
+		TxValidationFunc,
+		TxRefScriptSizeFunc,
+		func() bool,
+		LeiosSelectionOverlays,
+	) error,
 ) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if provider, ok := validator.(LeiosSelectionSessionProvider); ok {
-		return provider.WithLeiosSelectionSession(ctx, parentHash, fn)
+		return provider.WithLeiosSelectionSession(
+			ctx, parentHash, closure, fn,
+		)
 	}
 	if needMeasure {
 		return errLeiosRefScriptMeasureUnavailable
 	}
 	unmeasured := func(validate TxValidationFunc, current func() bool) error {
-		return fn(validate, nil, current)
+		// A validator without a ledger session cannot tell which closure
+		// transactions the ledger holds, so it applies them all.
+		consumed, created, accounts := LeiosCertifiedClosureOverlays(closure)
+		return fn(validate, nil, current, LeiosSelectionOverlays{
+			Consumed: consumed,
+			Created:  created,
+			Accounts: accounts,
+		})
 	}
 	if len(parentHash) > 0 {
 		if provider, ok := validator.(ParentPinnedTxValidationSessionProvider); ok {
@@ -265,7 +293,9 @@ func withLeiosSelectionSession(ctx context.Context,
 // into block construction. The zero value is the unconstrained build the
 // exported BuildBlock entrypoints have always performed.
 type blockSelectionConstraints struct {
-	// emptyBody builds a block with no mempool transactions at all. The
+	// emptyBody builds a block with no mempool transactions at all, other
+	// than a prepared Leios ranking prefix, which is carried unvalidated
+	// so the announced endorser block stays announceable. The
 	// forge loop sets it as a last resort when no selection pass could
 	// complete against a stable snapshot inside the slot: a
 	// transaction-free block still extends the chain, still counts as
@@ -741,7 +771,19 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 	case constraints.emptyBody:
 		// Empty-body fallback: no selection pass could complete against
 		// a stable snapshot inside the slot, so the block is built from
-		// the current tip with no transactions rather than not at all.
+		// the current tip with no mempool transactions rather than not
+		// at all. A prepared ranking prefix was already selected and
+		// validated together with the announced endorser block, so it is
+		// carried as-is, without re-validation, and the announcement
+		// survives only if the whole prefix does (checked after
+		// selection below).
+		if blockCtx == nil && leiosCert == nil &&
+			leios.Announcement != nil &&
+			leios.rankingTransactions != nil {
+			mempoolTxs = cloneMempoolTransactions(
+				leios.rankingTransactions,
+			)
+		}
 	case blockCtx != nil:
 		// Application can move from the shared parent to the rival during
 		// construction. Keep siblings transaction-free until selection
@@ -750,11 +792,17 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 		// A prototype CertRB carries the Leios certificate and no Dijkstra
 		// transactions; node-to-client later inlines the certified EB txs.
 	case leios.Announcement != nil:
-		// An announcing slot carries either the endorser block or ranking-block
-		// transactions, never both. The two are selected from the mempool
-		// separately, so carrying both could put one transaction in each set,
-		// and the endorser block would then fail closure validation against the
-		// announcing block's state, which already spent its inputs.
+		// The production forger partitions one ordered, revalidated mempool
+		// snapshot: this exact prefix belongs to the ranking block and the
+		// announced endorser block contains the following prefix. A nil slice
+		// means no such partition was supplied, so custom callers retain the
+		// safe transaction-free behavior instead of independently selecting
+		// transactions that may also be in the endorser block.
+		if leios.rankingTransactions != nil {
+			mempoolTxs = cloneMempoolTransactions(
+				leios.rankingTransactions,
+			)
+		}
 	default:
 		mempoolTxs = b.mempool.Transactions()
 	}
@@ -1169,6 +1217,21 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 		// validated against anything -- which cost whole leader slots
 		// on the empty-body fallback path and on genuinely idle
 		// producers.
+	case constraints.emptyBody:
+		// The prepared prefix is not re-validated: running ledger
+		// validation here is the work the slot budget no longer allows.
+		// Size, ExUnits and double-spend screens still apply.
+		selectErr = selectTransactions(
+			func(
+				_ ledger.Transaction,
+				_ map[utxoref.Key]struct{},
+				_ map[utxoref.Key]lcommon.Utxo,
+				_ *utxoref.StateOverlay,
+			) error {
+				return nil
+			},
+			func() bool { return true },
+		)
 	case b.txValidator != nil:
 		endView := beginForgePhase(ctx, "block.forge.ledger_view_session")
 		selectErr = withTxValidationSessionAtSlot(
@@ -1202,6 +1265,24 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 			"failed to select block transactions: %w",
 			selectErr,
 		)
+	}
+	if leios.Announcement != nil && leios.rankingTransactions != nil &&
+		!preparedRankingPrefixMatches(
+			transactions,
+			leios.rankingTransactions,
+		) {
+		// The announced endorser block was selected after applying the
+		// complete prepared ranking prefix. A deadline or a changed limit may
+		// shorten that prefix during the final build; in that case the header
+		// must not announce an endorser block whose prerequisite state it does
+		// not carry.
+		b.logger.Warn(
+			"dropping Leios announcement because its ranking prefix was not retained",
+			"component", "forging",
+			"selected_tx_count", len(transactions),
+			"prepared_tx_count", len(leios.rankingTransactions),
+		)
+		leios.Announcement = nil
 	}
 	if err := b.checkAppliedTipRelation(
 		currentTip,
@@ -2032,6 +2113,22 @@ func dijkstraLeiosCertificateForBlock(
 		return nil, fmt.Errorf("validate Dijkstra Leios certificate: %w", err)
 	}
 	return &decoded, nil
+}
+
+func preparedRankingPrefixMatches(
+	selected []cbor.RawMessage,
+	prepared []MempoolTransaction,
+) bool {
+	if len(selected) != len(prepared) {
+		return false
+	}
+	for i := range prepared {
+		expected, err := leiosBlockTransactionCbor(prepared[i].Cbor)
+		if err != nil || !bytes.Equal(selected[i], expected) {
+			return false
+		}
+	}
+	return true
 }
 
 func dijkstraLeiosAnnouncementForHeader(

@@ -519,11 +519,17 @@ func (s *Store) claimUnfoldedRewardCredits(
 					epochs = unfolded.list
 				}
 			}
+			reads := newFoldReads()
 			var err error
 			ret, err = s.claimUnfoldedRewardCreditsIn(
-				db, ctx, "reward_account_output rao", where, epochs, args...,
+				db, ctx, reads, "reward_account_output rao", where, epochs,
+				args...,
 			)
-			return err
+			if err != nil {
+				return err
+			}
+			s.stashFoldReads(txn, reads)
+			return nil
 		},
 	)
 	return ret, err
@@ -531,10 +537,13 @@ func (s *Store) claimUnfoldedRewardCredits(
 
 // claimUnfoldedRewardCreditsIn claims the unfolded credits of the credited
 // rounds that the where condition selects. from is the source the query reads
-// them from, reward_account_output under the alias rao.
+// them from, reward_account_output under the alias rao. The account and
+// reward_live_stake rows of the claimed credentials are read once and kept in
+// reads, for the credit that follows the claim.
 func (s *Store) claimUnfoldedRewardCreditsIn(
 	db queryer,
 	ctx context.Context,
+	reads *foldReads,
 	from string,
 	where string,
 	epochs []any,
@@ -570,7 +579,7 @@ func (s *Store) claimUnfoldedRewardCreditsIn(
 	// Folding writes reward_account_output only; the claimed amounts reach
 	// account.reward through the caller's own bracketed write.
 	err = s.drepPower().
-		trackDRepPending(ctx, db, refs, func(ctx context.Context) error {
+		trackDRepPendingKeys(ctx, db, refs, s.foldAccountKeys(reads), func(ctx context.Context) error {
 			for start := 0; start < len(ret); start += chunk {
 				end := min(start+chunk, len(ret))
 				ids := make([]any, 0, end-start)
@@ -589,7 +598,7 @@ func (s *Store) claimUnfoldedRewardCreditsIn(
 	if err != nil {
 		return nil, err
 	}
-	if err := s.removeClaimedPendingReward(ctx, db, ret); err != nil {
+	if err := s.removeClaimedPendingReward(ctx, db, ret, reads); err != nil {
 		return nil, err
 	}
 	return ret, nil
@@ -646,10 +655,11 @@ func (s *Store) ClaimUnfoldedRewardCredits(
 				return err
 			}
 			chunk := max(1, s.dialect.ParameterLimit())
+			reads := newFoldReads()
 			for start := 0; start < len(ids); start += chunk {
 				end := min(start+chunk, len(ids))
 				claimed, err := s.claimUnfoldedRewardCreditsIn(
-					db, ctx, s.claimByIDFrom(),
+					db, ctx, reads, s.claimByIDFrom(),
 					"rao.id IN ("+bindPlaceholders(end-start)+")", nil,
 					ids[start:end]...,
 				)
@@ -658,6 +668,7 @@ func (s *Store) ClaimUnfoldedRewardCredits(
 				}
 				ret = append(ret, claimed...)
 			}
+			s.stashFoldReads(txn, reads)
 			return nil
 		},
 	)
@@ -1053,6 +1064,58 @@ ORDER BY pool_key_hash, credential_tag, staking_key, reward_type`),
 	if err != nil {
 		return nil, fmt.Errorf(
 			"get reward account outputs in pool range: %w", err,
+		)
+	}
+	return scanRewardAccountOutputRows(rows)
+}
+
+// GetRewardAccountOutputsAfter returns up to limit of the epoch's reward
+// account outputs that follow after in pool key hash, credential tag, staking
+// key and reward type order; a nil after starts at the first. The order is
+// that of idx_reward_account_output_epoch_pool_cred_type, so each page seeks
+// the index from after instead of sorting the rest of the epoch.
+func (s *Store) GetRewardAccountOutputsAfter(
+	epoch uint64,
+	after *models.RewardAccountOutput,
+	limit int,
+	txn types.Txn,
+) ([]*models.RewardAccountOutput, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	db, ctx, err := s.readDBFromTxn(txn)
+	if err != nil {
+		return nil, err
+	}
+	sqlEpoch, err := checkedInt64(epoch)
+	if err != nil {
+		return nil, err
+	}
+	table := "reward_account_output"
+	if s.dialect.Name() == "sqlite" {
+		table += " INDEXED BY idx_reward_account_output_epoch_pool_cred_type"
+	}
+	query := `
+SELECT ` + rewardAccountOutputColumns + `
+FROM ` + table + `
+WHERE epoch = ?`
+	args := []any{sqlEpoch}
+	if after != nil {
+		query += ` AND (pool_key_hash, credential_tag, staking_key,
+    reward_type) > (?, ?, ?, ?)`
+		args = append(
+			args, after.PoolKeyHash, after.CredentialTag, after.StakingKey,
+			after.RewardType,
+		)
+	}
+	query += `
+ORDER BY pool_key_hash, credential_tag, staking_key, reward_type
+LIMIT ?`
+	args = append(args, limit)
+	rows, err := db.QueryContext(ctx, s.dialect.Rebind(query), args...)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"get reward account outputs after position: %w", err,
 		)
 	}
 	return scanRewardAccountOutputRows(rows)

@@ -148,6 +148,13 @@ func (a *databaseAdapter) BlockByHash(ctx context.Context, hash []byte) (models.
 	return database.BlockByHash(ctx, a.db, hash)
 }
 
+func (a *databaseAdapter) RetainedBlockByHash(
+	ctx context.Context,
+	hash []byte,
+) (models.Block, error) {
+	return database.RetainedBlockByHash(ctx, a.db, hash)
+}
+
 func (a *databaseAdapter) BlockByNumber(ctx context.Context, number uint64) (models.Block, error) {
 	if number > math.MaxUint64-database.BlockInitialIndex {
 		return models.Block{}, fmt.Errorf(
@@ -168,6 +175,13 @@ func (a *databaseAdapter) BlockByNumber(ctx context.Context, number uint64) (mod
 
 func (a *databaseAdapter) BlocksRecent(ctx context.Context, count int) ([]models.Block, error) {
 	return database.BlocksRecent(ctx, a.db, count)
+}
+
+func (a *databaseAdapter) IsCanonicalBlock(
+	ctx context.Context,
+	hash []byte,
+) (bool, error) {
+	return database.IsCanonicalBlock(ctx, a.db, hash)
 }
 
 func (a *databaseAdapter) BlockBeforeSlot(ctx context.Context, slot uint64) (models.Block, error) {

@@ -85,8 +85,8 @@ func requireWriterStarted(
 
 // reserveAPIListeners binds one loopback listener per API port and returns a
 // listener factory that hands each to the server that asks for its address.
-// A port probed and released (freeLoopbackPort) can be taken by another test
-// before the server binds it, which fails the node's startup.
+// A port probed and released can be taken by another test before the server
+// binds it, which fails the node's startup.
 func reserveAPIListeners(
 	t *testing.T,
 	count int,
@@ -112,14 +112,6 @@ func reserveAPIListeners(
 		delete(reserved, address)
 		return l, nil
 	}
-}
-
-func freeLoopbackPort(t *testing.T) uint {
-	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	defer l.Close()
-	return uint(l.Addr().(*net.TCPAddr).Port) // #nosec G115 -- a TCP port
 }
 
 // TestNodeServesEveryAPIFromTheIndexerDB runs a node with the real
@@ -222,6 +214,7 @@ func TestNodeServesEveryAPIFromTheIndexerDB(t *testing.T) {
 
 	// do retries until the listener accepts, then returns the response; a
 	// Run that ended early fails with its own error.
+	client := testutil.NewHTTPClient(t)
 	do := func(method, url, contentType, payload string) (int, string) {
 		t.Helper()
 		deadline := time.Now().Add(30 * time.Second)
@@ -238,7 +231,7 @@ func TestNodeServesEveryAPIFromTheIndexerDB(t *testing.T) {
 			if contentType != "" {
 				req.Header.Set("Content-Type", contentType)
 			}
-			resp, err := http.DefaultClient.Do(req) //nolint:gosec
+			resp, err := client.Do(req) //nolint:gosec
 			if err == nil {
 				b, _ := io.ReadAll(resp.Body)
 				resp.Body.Close()

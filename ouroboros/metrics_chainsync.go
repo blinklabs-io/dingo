@@ -87,6 +87,7 @@ var chainsyncResyncReasons = map[string]struct{}{
 	event.ChainsyncResyncReasonDisconnectedHeaderAdmission:       {},
 	event.ChainsyncResyncReasonEagernessWaitExpired:              {},
 	event.ChainsyncResyncReasonForecastCorroborationRecovery:     {},
+	event.ChainsyncResyncReasonForecastHorizonNoProgress:         {},
 	event.ChainsyncResyncReasonForecastHorizonNoWork:             {},
 	event.ChainsyncResyncReasonForkExtensionRestartFailed:        {},
 	event.ChainsyncResyncReasonForkQueueOverflowRestartFailed:    {},

@@ -247,6 +247,19 @@ func scanLiveStakePrior(row *sql.Row) (liveStakePrior, error) {
 	if err != nil {
 		return liveStakePrior{}, err
 	}
+	return parseLiveStakePrior(raw, pool, version, registered, reward)
+}
+
+// parseLiveStakePrior builds the prior of a stored reward_live_stake row from
+// its utxo_stake, pool_key_hash, calculation_version, registered and
+// reward_stake columns.
+func parseLiveStakePrior(
+	raw sql.NullString,
+	pool []byte,
+	version sql.NullInt64,
+	registered sql.NullBool,
+	reward sql.NullString,
+) (liveStakePrior, error) {
 	prior := liveStakePrior{
 		exists:  true,
 		pool:    pool,
@@ -254,6 +267,7 @@ func scanLiveStakePrior(row *sql.Row) (liveStakePrior, error) {
 	}
 	var storedReward uint64
 	if reward.Valid && reward.String != "" {
+		var err error
 		storedReward, err = parseUint64(
 			"reward live stake reward", reward.String,
 		)
@@ -262,6 +276,7 @@ func scanLiveStakePrior(row *sql.Row) (liveStakePrior, error) {
 		}
 	}
 	if raw.Valid && raw.String != "" {
+		var err error
 		prior.utxo, err = parseUint64(
 			"reward live stake UTxO total", raw.String,
 		)
@@ -274,6 +289,43 @@ func scanLiveStakePrior(row *sql.Row) (liveStakePrior, error) {
 		registered.Bool, pool, prior.utxo, storedReward,
 	)
 	return prior, nil
+}
+
+// priorLiveStakeColumns selects the columns scanPriorLiveStakeRows scans.
+const priorLiveStakeColumns = `credential_tag, staking_key, utxo_stake,
+       pool_key_hash, calculation_version, registered, reward_stake`
+
+// scanPriorLiveStakeRows calls visit for each reward_live_stake row of rows,
+// selected with priorLiveStakeColumns. pool is the pool the row delegates to,
+// derived without its amounts; err is the amounts' parse error, in which case
+// prior is zero.
+func scanPriorLiveStakeRows(
+	rows *sql.Rows,
+	visit func(ref models.StakeCredentialRef, prior liveStakePrior, pool []byte, err error),
+) error {
+	for rows.Next() {
+		var (
+			tag        int64
+			key, pool  []byte
+			raw        sql.NullString
+			reward     sql.NullString
+			version    sql.NullInt64
+			registered sql.NullBool
+		)
+		if err := rows.Scan(
+			&tag, &key, &raw, &pool, &version, &registered, &reward,
+		); err != nil {
+			return fmt.Errorf("scan reward live stake row: %w", err)
+		}
+		prior, err := parseLiveStakePrior(raw, pool, version, registered, reward)
+		visit(
+			models.NewStakeCredentialRef(uint8(tag), key), //nolint:gosec // stored from uint8
+			prior,
+			newLiveStakeShare(registered.Bool, pool, 0, 0).pool,
+			err,
+		)
+	}
+	return rows.Err()
 }
 
 // samePool reports whether writing next over stored leaves the pool column

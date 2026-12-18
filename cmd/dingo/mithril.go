@@ -21,9 +21,12 @@ import (
 	"log/slog"
 	"os"
 	"slices"
+	"sync"
 	"time"
 
 	dingo "github.com/blinklabs-io/dingo"
+	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/immutable"
 	"github.com/blinklabs-io/dingo/internal/config"
 	"github.com/blinklabs-io/dingo/internal/node"
 	"github.com/blinklabs-io/dingo/internal/utxoset"
@@ -345,6 +348,20 @@ func mithrilSyncRunE(
 	)
 }
 
+// openMithrilUtxoSet opens the live UTxO set at the database path, sized as
+// the node sizes it.
+func openMithrilUtxoSet(
+	cfg *config.Config,
+	logger *slog.Logger,
+) (*utxoset.Set, error) {
+	return utxoset.Open(utxoset.Config{
+		Dir:            utxoset.DirFor(cfg.DatabasePath),
+		Logger:         logger,
+		MemTableSize:   cfg.LedgerUtxoMemTableSize,
+		BlockCacheSize: cfg.LedgerUtxoBlockCacheSize,
+	})
+}
+
 // startStandaloneTracing traces a Mithril bootstrap that runs before, or
 // without, a Node, which is otherwise what installs the tracer. A tracing
 // failure never stops the bootstrap. The returned function flushes it.
@@ -603,14 +620,14 @@ func runMithrilSyncWithRepair(
 	if cfg.DatabasePath == "" {
 		return errors.New("mithril sync needs databasePath")
 	}
-	utxoSet, err := utxoset.Open(utxoset.Config{
-		Dir:    utxoset.DirFor(cfg.DatabasePath),
-		Logger: logger,
-	})
+	utxoSet, err := openMithrilUtxoSet(cfg, logger)
 	if err != nil {
 		return fmt.Errorf("open live UTxO set: %w", err)
 	}
-	defer utxoSet.Close()
+	// Closed once: a ledger replay releases the set for the replay's own, and
+	// the deferred close then finds it closed.
+	closeUtxoSet := sync.OnceValue(utxoSet.Close)
+	defer func() { _ = closeUtxoSet() }()
 
 	res, err := mithril.Sync(ctx, mithril.SyncConfig{
 		Network:                 network,
@@ -642,6 +659,7 @@ func runMithrilSyncWithRepair(
 		Logger:          logger,
 		OnProgress:      onProgress,
 		Metrics:         metrics.pipeline,
+		ReplayLedger:    mithrilReplayLedger(cfg, logger, closeUtxoSet),
 	})
 	if err != nil {
 		return err
@@ -650,6 +668,36 @@ func runMithrilSyncWithRepair(
 		metrics.recordSnapshot(res.Snapshot)
 	}
 	return nil
+}
+
+// mithrilReplayLedger is the ledger rebuild a bootstrap falls back to when the
+// snapshot's ledger state cannot be imported: the replay `dingo load` does,
+// over the bootstrap's own database and its history-expiry setting. It reads
+// the blocks from the bootstrap's verified ImmutableDB, not by pathname.
+//
+// The replay opens the live UTxO set at the database's path with the node's
+// checkpointing, so the bootstrap's set, which holds that directory, is
+// released first.
+func mithrilReplayLedger(
+	cfg *config.Config,
+	logger *slog.Logger,
+	releaseUtxoSet func() error,
+) func(
+	context.Context, *database.Database, string, *immutable.ImmutableDb,
+) error {
+	return func(
+		ctx context.Context,
+		db *database.Database,
+		immutableDir string,
+		imm *immutable.ImmutableDb,
+	) error {
+		if err := releaseUtxoSet(); err != nil {
+			return fmt.Errorf("releasing the UTxO set for replay: %w", err)
+		}
+		return node.LoadWithDB(
+			ctx, cfg, logger, immutableDir, db, node.WithLoadImmutableDB(imm),
+		)
+	}
 }
 
 // mithrilSyncIndexerLayout returns the indexer layout a Mithril bootstrap

@@ -208,6 +208,28 @@ the two must be equal. Scrape Dingo and node_exporter under the same host name
 with a different host name, or on a kernel named otherwise, the header keeps
 the standard logo.
 
+## Header peer tiles
+
+The `duplex` tile shows duplex connections out of all connections, with
+the outbound (`out`, we dialed) and inbound (`in`, they dialed) counts below.
+Its colour depends on the node's role, read from
+`cardano_node_metrics_forging_enabled`:
+
+| Role | Green | Orange | Red |
+|------|-------|--------|-----|
+| Block producer | 2 or more duplex connections | 1 | 0 |
+| Relay | 15 or more connections | 5 to 14 | under 5 |
+
+A block producer is judged on duplex connections, not on `in`: its relays
+pull blocks over a duplex connection whichever side dialed it, so a
+producer that dials every relay and accepts no connections is green with 0 in.
+When the duplex count is not available, a block producer's tile stays
+uncoloured.
+
+Hovering the tile shows the rule in use and the current counts. The tiles to
+its right follow peer selection from `known` through `cold` and `warm` to
+`hot`, with established peers under `hot`.
+
 ## Dormant metrics
 
 Some metrics only emit when their feature is active. Panels display "No data"

@@ -33,6 +33,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/securefs"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
@@ -73,7 +74,7 @@ func TestStartListener_UnixSocket_AppliesConfiguredMode(t *testing.T) {
 
 			stopCtx, cancel := context.WithTimeout(
 				context.Background(),
-				2*time.Second,
+				testutil.AsyncWait,
 			)
 			defer cancel()
 			require.NoError(t, cm.Stop(stopCtx))
@@ -99,7 +100,7 @@ func TestCreateUnixSocketListenerPreservesLinuxAbstractAddress(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, listener.Close()) })
 	require.Equal(t, address, listener.Addr().String())
 
-	conn, err := net.DialTimeout("unix", address, time.Second)
+	conn, err := net.DialTimeout("unix", address, testutil.AsyncWait)
 	require.NoError(t, err)
 	require.NoError(t, conn.Close())
 }
@@ -159,12 +160,12 @@ func TestStartListener_UnixSocket_AcceptsStickyMutableParent(t *testing.T) {
 	t.Cleanup(func() {
 		stopCtx, cancel := context.WithTimeout(
 			context.Background(),
-			2*time.Second,
+			testutil.AsyncWait,
 		)
 		defer cancel()
 		require.NoError(t, cm.Stop(stopCtx))
 	})
-	conn, err := net.DialTimeout("unix", socketPath, time.Second)
+	conn, err := net.DialTimeout("unix", socketPath, testutil.AsyncWait)
 	require.NoError(t, err)
 	require.NoError(t, conn.Close())
 }
@@ -217,7 +218,7 @@ func TestStartListener_UnixSocket_ClosePreservesReplacement(t *testing.T) {
 	require.NoError(t, os.Remove(address))
 	require.NoError(t, os.WriteFile(address, []byte("replacement"), 0o600))
 
-	stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	stopCtx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 	require.NoError(t, cm.Stop(stopCtx))
 	contents, err := os.ReadFile(address)
@@ -270,7 +271,7 @@ func TestStartListener_UnixSocket_RemovesStaleSocketFile(t *testing.T) {
 		"Start should succeed when stale socket file is removed",
 	)
 
-	stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	stopCtx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 	err = cm.Stop(stopCtx)
 	require.NoError(t, err)
@@ -405,7 +406,7 @@ func TestStartListener_UnixSocket_ErrorOnLiveSocket(t *testing.T) {
 	if err == nil {
 		stopCtx, cancel := context.WithTimeout(
 			context.Background(),
-			2*time.Second,
+			testutil.AsyncWait,
 		)
 		defer cancel()
 		require.NoError(t, cm.Stop(stopCtx))
@@ -413,7 +414,7 @@ func TestStartListener_UnixSocket_ErrorOnLiveSocket(t *testing.T) {
 	require.Error(t, err, "Start should fail when socket path is live")
 	assert.Contains(t, err.Error(), "live unix socket")
 
-	conn, dialErr := net.DialTimeout("unix", socketPath, time.Second)
+	conn, dialErr := net.DialTimeout("unix", socketPath, testutil.AsyncWait)
 	require.NoError(t, dialErr, "incumbent live socket should remain reachable")
 	require.NoError(t, conn.Close())
 }
@@ -480,7 +481,7 @@ func TestStartListener_UnixSocket_CloseSwapDuringTeardownPreservesReplacement(
 	}
 	t.Cleanup(func() { beforeUnixSocketQuarantine = nil })
 
-	stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	stopCtx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 	require.NoError(t, cm.Stop(stopCtx))
 	contents, err := os.ReadFile(address)
@@ -550,7 +551,7 @@ func TestCreateUnixSocketListenerChecksAddressLength(t *testing.T) {
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, listener.Close()) })
-	conn, err := net.DialTimeout("unix", address, time.Second)
+	conn, err := net.DialTimeout("unix", address, testutil.AsyncWait)
 	require.NoError(t, err)
 	require.NoError(t, conn.Close())
 }
@@ -567,7 +568,7 @@ func TestPublishedUnixListenerReportsPublishedLocalAddr(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, listener.Close()) })
 
-	client, err := net.DialTimeout("unix", address, time.Second)
+	client, err := net.DialTimeout("unix", address, testutil.AsyncWait)
 	require.NoError(t, err)
 	defer client.Close()
 	accepted, err := listener.Accept()
@@ -609,16 +610,16 @@ func TestStartListener_UnixSocket_InboundEventReportsPublishedAddr(
 	t.Cleanup(func() {
 		stopCtx, cancel := context.WithTimeout(
 			context.Background(),
-			2*time.Second,
+			testutil.AsyncWait,
 		)
 		defer cancel()
 		require.NoError(t, cm.Stop(stopCtx))
 	})
 
-	conn, err := net.DialTimeout("unix", address, time.Second)
+	conn, err := net.DialTimeout("unix", address, testutil.AsyncWait)
 	require.NoError(t, err)
 	defer conn.Close()
-	require.NoError(t, conn.SetDeadline(time.Now().Add(2*time.Second)))
+	require.NoError(t, conn.SetDeadline(time.Now().Add(testutil.AsyncWait)))
 	client, err := ouroboros.NewConnection(
 		ouroboros.WithConnection(conn),
 		ouroboros.WithNetworkMagic(1),
@@ -633,7 +634,7 @@ func TestStartListener_UnixSocket_InboundEventReportsPublishedAddr(
 		require.True(t, ok)
 		require.Equal(t, address, inbound.LocalAddr.String())
 		require.Equal(t, address, inbound.ConnectionId.LocalAddr.String())
-	case <-time.After(5 * time.Second):
+	case <-time.After(testutil.AsyncWait):
 		t.Fatal("no inbound connection event")
 	}
 }

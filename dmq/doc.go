@@ -64,11 +64,14 @@
 // backoff for a peer that fails. Inbound connections do not count toward
 // MinPeers and stop short of the room kept for dialed peers (MinPeers, or the
 // local roots' valency if larger), so a flood of them cannot take it. Ledger peers are untrusted and are dialed only
-// through netguard. See PeerConfig.
+// through netguard. Several names for one server count as one peer: a dialed
+// connection that reaches a remote address the manager already holds is
+// closed. See PeerConfig.
 //
 // Local message submission validates a message in order -- already expired,
-// the current KES period when one is configured, expiry beyond the configured
-// message TTL, CIP-0137 authentication -- and then admits it to the pool. It
+// an operational certificate whose KES window has ended by the current period,
+// expiry beyond the configured message TTL, CIP-0137 authentication -- and
+// then admits it to the pool. It
 // replies accept, or rejects with the current CIP-0137 reason: expired,
 // invalid (with the validation error), alreadyReceived for a duplicate ID, or
 // other (with the error) when the current KES period cannot be resolved or the

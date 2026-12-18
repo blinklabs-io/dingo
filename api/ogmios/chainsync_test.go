@@ -137,7 +137,7 @@ const (
 
 func newChainSession(t *testing.T, source ChainSource) monitorSession {
 	t.Helper()
-	return monitorSession{t, newSessionFactory(&txSubmission{}, nil, source)()}
+	return monitorSession{t, newSessionFactory(&txSubmission{}, nil, source, nil)()}
 }
 
 func TestChainSyncFindIntersectionThenRollsBackToIt(t *testing.T) {
@@ -403,7 +403,7 @@ func TestChainSyncClosesCursorsItReplacesAndOnRelease(t *testing.T) {
 	t.Parallel()
 	known := ChainPoint{Slot: 7, ID: hashA}
 	source := &fakeChain{known: map[ChainPoint]struct{}{known: {}}}
-	session := newSessionFactory(&txSubmission{}, nil, source)()
+	session := newSessionFactory(&txSubmission{}, nil, source, nil)()
 	s := monitorSession{t, session}
 	params := `{"points":[{"slot":7,"id":"` + hashA + `"}]}`
 	_ = s.call("findIntersection", params)
@@ -461,7 +461,7 @@ func TestWebSocketChainSyncPipelinedRequestsAnswerInOrder(t *testing.T) {
 	source := &fakeChain{prefill: []ChainEvent{
 		rollbackEvent(1), rollbackEvent(2), rollbackEvent(3),
 	}}
-	_, url := startTestServer(t, newSessionFactory(&txSubmission{}, nil, source))
+	_, url := startTestServer(t, newSessionFactory(&txSubmission{}, nil, source, nil))
 	conn := dialWebSocket(t, url)
 	ids := []string{`"a"`, `2`, `{"k":"v"}`, `null`}
 	for _, id := range ids {
@@ -525,7 +525,7 @@ func waitingNextBlock(
 func TestWebSocketAWaitingNextBlockLeavesOtherMethodsServed(t *testing.T) {
 	t.Parallel()
 	source := &fakeChain{}
-	_, url := startTestServer(t, newSessionFactory(&txSubmission{}, nil, source))
+	_, url := startTestServer(t, newSessionFactory(&txSubmission{}, nil, source, nil))
 	conn := waitingNextBlock(t, source, url)
 	// The chain has nothing to report, yet another protocol still answers.
 	require.NoError(t, conn.WriteMessage(
@@ -545,7 +545,7 @@ func TestWebSocketAWaitingNextBlockLeavesOtherMethodsServed(t *testing.T) {
 func TestWebSocketDisconnectClosesAWaitingCursor(t *testing.T) {
 	t.Parallel()
 	source := &fakeChain{}
-	_, url := startTestServer(t, newSessionFactory(&txSubmission{}, nil, source))
+	_, url := startTestServer(t, newSessionFactory(&txSubmission{}, nil, source, nil))
 	conn := waitingNextBlock(t, source, url)
 	require.NoError(t, conn.Close())
 	testutil.WaitForCondition(
@@ -560,7 +560,7 @@ func TestServerStopClosesAWaitingCursor(t *testing.T) {
 	t.Parallel()
 	source := &fakeChain{}
 	server, url := startTestServer(
-		t, newSessionFactory(&txSubmission{}, nil, source),
+		t, newSessionFactory(&txSubmission{}, nil, source, nil),
 	)
 	_ = waitingNextBlock(t, source, url)
 	ctx, cancel := context.WithTimeout(t.Context(), testutil.AsyncWait)
@@ -578,7 +578,7 @@ func TestWebSocketFindIntersectionDuringNextBlockIsRefused(t *testing.T) {
 		known:   map[ChainPoint]struct{}{known: {}},
 		prefill: []ChainEvent{rollbackEvent(1)},
 	}
-	_, url := startTestServer(t, newSessionFactory(&txSubmission{}, nil, source))
+	_, url := startTestServer(t, newSessionFactory(&txSubmission{}, nil, source, nil))
 	conn := dialWebSocket(t, url)
 	// The first reply is the initial roll-backward; the cursor then has
 	// nothing more, so the second nextBlock waits.
@@ -705,7 +705,7 @@ func TestChainSyncRetriesAnEventItCouldNotRender(t *testing.T) {
 func TestWebSocketFindIntersectionWithABadEnvelopeIsNotRefused(t *testing.T) {
 	t.Parallel()
 	source := &fakeChain{}
-	_, url := startTestServer(t, newSessionFactory(&txSubmission{}, nil, source))
+	_, url := startTestServer(t, newSessionFactory(&txSubmission{}, nil, source, nil))
 	conn := waitingNextBlock(t, source, url)
 	// With a nextBlock pending, a request that dispatch would reject anyway
 	// gets that rejection, as it does on an idle connection, in lane order.
@@ -733,7 +733,7 @@ func TestWebSocketFindIntersectionWithABadEnvelopeIsNotRefused(t *testing.T) {
 func TestWebSocketMalformedNextBlockDoesNotLiftTheInterleaveGuard(t *testing.T) {
 	t.Parallel()
 	source := &fakeChain{}
-	_, url := startTestServer(t, newSessionFactory(&txSubmission{}, nil, source))
+	_, url := startTestServer(t, newSessionFactory(&txSubmission{}, nil, source, nil))
 	conn := waitingNextBlock(t, source, url)
 	// A nextBlock without jsonrpc is never admitted, so answering it must
 	// not count against the pending one. It queues behind that one.
@@ -766,7 +766,7 @@ func TestChainSyncIsNotServedOverHTTP(t *testing.T) {
 	t.Parallel()
 	source := &fakeChain{}
 	transport := &transport{
-		newSession: newSessionFactory(&txSubmission{}, nil, source),
+		newSession: newSessionFactory(&txSubmission{}, nil, source, nil),
 	}
 	for _, method := range []string{"findIntersection", "nextBlock"} {
 		request := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(

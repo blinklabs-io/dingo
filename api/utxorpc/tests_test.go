@@ -312,30 +312,60 @@ func startOnFreePort(
 	opts ...func(*UtxorpcConfig),
 ) (*Utxorpc, string) {
 	t.Helper()
+	addr, listen := testutil.BoundLoopback(t)
+	host, port, err := net.SplitHostPort(addr)
+	require.NoError(t, err)
+	portNum, err := strconv.ParseUint(port, 10, 16)
+	require.NoError(t, err)
+	bus := event.NewEventBus(nil, nil)
+	t.Cleanup(bus.Close)
+	cfg := UtxorpcConfig{
+		Logger:   slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		EventBus: bus,
+		Host:     host,
+		Port:     uint(portNum),
+		TLS:      tlsCfg,
+		Listen:   listen,
+	}
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+	u := NewUtxorpc(cfg)
+	startCtx, cancel := context.WithCancel(ctx)
+	t.Cleanup(cancel)
+	require.NoError(t, u.Start(startCtx))
+	return u, addr
+}
+
+// startOnReleasablePort starts a server on a port FreePort drew from below the
+// host's ephemeral range, retrying on a lost race for it, and returns it with
+// the address it bound. Tests that stop or cancel the server and then rebind or
+// probe the same address use it: a port-0 socket from BoundLoopback returns to
+// the pool every process draws outgoing connections and port-0 listeners from
+// once released, and could be taken before the test looks again. The caller
+// owns shutdown.
+func startOnReleasablePort(
+	t *testing.T,
+	ctx context.Context,
+	tlsCfg apiconfig.EffectiveTLS,
+) (*Utxorpc, string) {
+	t.Helper()
 	var lastErr error
 	for range testutil.BindAttempts {
 		addr := testutil.FreePort(t)
 		host, port, err := net.SplitHostPort(addr)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		portNum, err := strconv.ParseUint(port, 10, 16)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		bus := event.NewEventBus(nil, nil)
 		t.Cleanup(bus.Close)
-		cfg := UtxorpcConfig{
+		u := NewUtxorpc(UtxorpcConfig{
 			Logger:   slog.New(slog.NewJSONHandler(io.Discard, nil)),
 			EventBus: bus,
 			Host:     host,
 			Port:     uint(portNum),
 			TLS:      tlsCfg,
-		}
-		for _, opt := range opts {
-			opt(&cfg)
-		}
-		u := NewUtxorpc(cfg)
+		})
 		attemptCtx, cancel := context.WithCancel(ctx)
 		lastErr = u.Start(attemptCtx)
 		if lastErr == nil {
@@ -374,7 +404,7 @@ func stopUtxorpc(t *testing.T, u *Utxorpc) {
 func TestServerRebindsAfterStop(t *testing.T) {
 	t.Parallel()
 
-	u, addr := startOnFreePort(
+	u, addr := startOnReleasablePort(
 		t, t.Context(),
 		apiconfig.EffectiveTLS{},
 	)
@@ -443,7 +473,7 @@ func TestServerShutdownOnContextCancel(t *testing.T) {
 	t.Parallel()
 
 	ctx, cancel := context.WithCancel(t.Context())
-	_, addr := startOnFreePort(t, ctx, apiconfig.EffectiveTLS{})
+	_, addr := startOnReleasablePort(t, ctx, apiconfig.EffectiveTLS{})
 
 	cancel()
 
@@ -2693,14 +2723,14 @@ func TestUtxorpcAnonymousPlaintextTLSAndCORS(t *testing.T) {
 		url  string
 		cli  *http.Client
 	}{
-		{"plaintext", apiconfig.EffectiveTLS{}, "http://", http.DefaultClient},
+		{"plaintext", apiconfig.EffectiveTLS{}, "http://", testutil.NewHTTPClient(t)},
 		{"tls", apiconfig.EffectiveTLS{Enabled: true, CertFilePath: cert, KeyFilePath: key}, "https://", testutil.InsecureHTTPClient()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			t.Cleanup(cancel)
 			client := *tc.cli
-			client.Timeout = 5 * time.Second
+			client.Timeout = testutil.AsyncWait
 			u, addr := startOnFreePort(
 				t,
 				ctx,

@@ -1319,6 +1319,8 @@ type txSubmissionRelayHarnessOpts struct {
 	// connClosedA receives node A's connection-close callback, which carries
 	// the error that ended the session.
 	connClosedA connmanager.ConnectionManagerConnClosedFunc
+	// peerScoreThresholdA lowers node A's peer-score delay threshold.
+	peerScoreThresholdA float64
 }
 
 func newTxSubmissionRelayHarnessWithOpts(
@@ -1411,6 +1413,7 @@ func newTxSubmissionRelayHarnessWithOpts(
 	})
 	setTestMempool(t, nodeA, nodeAMempool)
 	nodeA.txSubmissionRateLimiter = opts.rateLimiterA
+	nodeA.txsubmissionPeerScoreThreshold = opts.peerScoreThresholdA
 	nodeB := newOuroboros(OuroborosConfig{ConnManager: cmB, Logger: logger})
 	nodeBMempool := mempool.Service(mB)
 	if opts.corruptOfferHash != "" || opts.omitOfferHash != "" ||

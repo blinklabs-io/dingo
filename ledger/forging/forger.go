@@ -594,6 +594,12 @@ type LeiosEndorserBlockAnnouncement struct {
 type LeiosBlockData struct {
 	Announcement *LeiosEndorserBlockAnnouncement
 	Certificate  *lcommon.LeiosEbCertificate
+	// rankingTransactions is the exact prefix selected in the same ledger
+	// session as the announced endorser block. It is package-private so a
+	// custom builder cannot accidentally claim the partition without
+	// consuming it.
+	rankingTransactions []MempoolTransaction
+	rankingBodies       [][]byte
 }
 
 func (d LeiosBlockData) empty() bool {
@@ -2002,6 +2008,9 @@ func (f *BlockForger) checkAndForgeProduction(
 	endLeiosPrepare := beginForgePhase(ctx, "block.forge.leios.prepare")
 	leiosState := forgeLeiosState{}
 	var leiosReceipt LeiosValidationReceipt
+	var leiosClosure *leiosCertifiedClosure
+	var leiosClosureEb lcommon.Blake2b256
+	var leiosClosureEbSlot uint64
 	if altBlockContext == nil {
 		parentRbHash, parentEbHash, parentKnown := f.leiosParentAnnouncement(
 			ctx,
@@ -2034,6 +2043,10 @@ func (f *BlockForger) checkAndForgeProduction(
 			slot:       currentSlot,
 			receipt:    &leiosReceipt,
 		}
+		var rankingTransactions []MempoolTransaction
+		var rankingBodies [][]byte
+		basis.rankingTransactions = &rankingTransactions
+		basis.rankingBlockBodies = &rankingBodies
 		canAnnounce := true
 		if embeddedEb != nil {
 			closure, err := f.certifiedClosureForRebase(
@@ -2053,6 +2066,8 @@ func (f *BlockForger) checkAndForgeProduction(
 				canAnnounce = false
 			}
 			basis.closure = closure
+			leiosClosure = closure
+			leiosClosureEb, leiosClosureEbSlot = *embeddedEb, embeddedEbSlot
 		}
 		endRebase()
 		if canAnnounce {
@@ -2071,6 +2086,8 @@ func (f *BlockForger) checkAndForgeProduction(
 				}
 			} else if announcement != nil {
 				leiosBlockData.Announcement = announcement
+				leiosBlockData.rankingTransactions = rankingTransactions
+				leiosBlockData.rankingBodies = rankingBodies
 			}
 		}
 	}
@@ -2333,14 +2350,37 @@ func (f *BlockForger) checkAndForgeProduction(
 		)
 	}
 	if leiosState.data.Announcement != nil &&
+		blockMayAnnounceLeiosEndorserBlock(block.Header()) &&
 		f.leiosAnnouncementValidator != nil {
 		endAnnouncement := beginForgePhase(
 			ctx,
 			"block.forge.leios.validate_announcement",
 		)
 		announcementCtx := ctx
-		if leiosReceipt != nil && len(block.Transactions()) == 0 {
+		rankingMatches := blockMatchesPreparedRankingTransactions(
+			block,
+			leiosState.data.rankingBodies,
+		)
+		if leiosReceipt != nil && rankingMatches {
 			announcementCtx = WithLeiosValidationReceipt(ctx, leiosReceipt)
+		}
+		if len(leiosState.data.rankingBodies) > 0 && rankingMatches {
+			announcementCtx = WithLeiosRankingBlockTransactions(
+				announcementCtx,
+				leiosState.data.rankingBodies,
+			)
+		}
+		// The endorser block was selected on the parent state rebased onto
+		// the certified closure, so the announcement is validated on the
+		// same state, as a peer validates it after applying the closure.
+		// A rebuild that re-resolved the certificate leaves it behind.
+		if leiosClosure != nil && len(leiosClosure.raw) > 0 &&
+			len(block.Transactions()) == 0 && embeddedEb != nil &&
+			*embeddedEb == leiosClosureEb &&
+			embeddedEbSlot == leiosClosureEbSlot {
+			announcementCtx = WithLeiosCertifiedClosure(
+				announcementCtx, leiosClosure.raw,
+			)
 		}
 		err := f.leiosAnnouncementValidator(announcementCtx, block.Header())
 		endAnnouncement()
@@ -3504,6 +3544,10 @@ func (f *BlockForger) buildBlockForSlot(
 		// is now, so its Leios payload has to be resolved against that
 		// parent too.
 		refreshLeiosForBuild()
+		// The prepared ranking prefix and its announcement are carried
+		// into the fallback unchanged: the builder keeps the announcement
+		// only when the whole prefix fits the block, and drops it
+		// otherwise. A parent change has already cleared both above.
 		block, blockCbor, emptyErr := f.buildBlock(ctx,
 			slot,
 			kesPeriod,
@@ -3743,6 +3787,39 @@ func (f *BlockForger) buildBlock(ctx context.Context,
 		return nil, nil, err
 	}
 	return block, blockCbor, nil
+}
+
+func blockMatchesPreparedRankingTransactions(
+	block ledger.Block,
+	prepared [][]byte,
+) bool {
+	if block == nil || len(block.Transactions()) != len(prepared) {
+		return false
+	}
+	for i, tx := range block.Transactions() {
+		if tx == nil {
+			return false
+		}
+		raw, err := leiosBlockTransactionCbor(tx.Cbor())
+		if err != nil || !bytes.Equal(raw, prepared[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func blockMayAnnounceLeiosEndorserBlock(header ledger.BlockHeader) bool {
+	announcer, ok := header.(interface {
+		LeiosAnnouncement() (lcommon.Blake2b256, uint64, bool)
+	})
+	if !ok {
+		// Custom builders may use an opaque header while supplying their own
+		// announcement validator. Preserve that contract; only a header that
+		// can explicitly report omission suppresses validation.
+		return true
+	}
+	_, _, announced := announcer.LeiosAnnouncement()
+	return announced
 }
 
 // incCouldNotForge increments Forge_could_not_forge. Safe to call
@@ -4894,6 +4971,16 @@ func (f *BlockForger) checkAndForgeLeiosEB(
 					f.metrics.leiosPrebuildTotal.WithLabelValues(reason).Inc()
 				}
 				*basis.receipt = cached.receipt
+				if err == nil && basis.rankingTransactions != nil {
+					*basis.rankingTransactions = cloneMempoolTransactions(
+						cached.rankingTransactions,
+					)
+				}
+				if err == nil && basis.rankingBlockBodies != nil {
+					*basis.rankingBlockBodies = cloneTransactionBodies(
+						cached.rankingBodies,
+					)
+				}
 				return announcement, err
 			}
 			reason = "stale"
@@ -4918,7 +5005,18 @@ func (f *BlockForger) checkAndForgeLeiosEB(
 	if err != nil || prepared == nil {
 		return nil, err
 	}
-	return f.broadcastPreparedLeiosEndorserBlock(ctx, prepared)
+	announcement, err := f.broadcastPreparedLeiosEndorserBlock(ctx, prepared)
+	if err == nil && announcement != nil && basis.rankingTransactions != nil {
+		*basis.rankingTransactions = cloneMempoolTransactions(
+			prepared.rankingTransactions,
+		)
+	}
+	if err == nil && announcement != nil && basis.rankingBlockBodies != nil {
+		*basis.rankingBlockBodies = cloneTransactionBodies(
+			prepared.rankingBodies,
+		)
+	}
+	return announcement, err
 }
 
 func (f *BlockForger) prepareLeiosEndorserBlock(
@@ -4957,18 +5055,38 @@ func (f *BlockForger) prepareLeiosEndorserBlock(
 		deadline: selectionDeadline,
 		caps:     caps,
 	}
+	if f.eraParams != nil && !isNilProtocolParamsProvider(f.eraParams) {
+		rankingLimits, limitsErr := extractPParamsLimits(
+			f.eraParams.ProtocolParamsForSlot(slot),
+		)
+		if limitsErr != nil {
+			return nil, fmt.Errorf(
+				"resolve ranking-block transaction capacity: %w",
+				limitsErr,
+			)
+		}
+		if rankingLimits.era == eraDijkstra {
+			limits.ranking = &rankingLimits
+		}
+	}
 	candidateCount := len(txs)
 	endSelection := beginForgePhase(ctx, "block.forge.leios.select")
 	selectStart := f.now()
 	var validatedTxs []MempoolTransaction
+	var rankingTransactions []MempoolTransaction
 	var preparedBodies [][]byte
+	var rankingBodies [][]byte
 	basis.preparedBodies = &preparedBodies
+	basis.rankingBodies = &rankingBodies
 	var truncated bool
 	if provider, ok := f.leiosValidator.(PreparedLeiosSelectionProvider); ok &&
 		basis.receipt != nil &&
-		len(basis.parentHash) > 0 &&
-		basis.closure == nil {
-		validatedTxs, truncated, *basis.receipt, err = selectPreparedLeiosTransactions(
+		len(basis.parentHash) > 0 {
+		rankingTransactions,
+			validatedTxs,
+			truncated,
+			*basis.receipt,
+			err = selectPreparedLeiosTransactions(
 			ctx,
 			txs,
 			provider,
@@ -5061,6 +5179,8 @@ func (f *BlockForger) prepareLeiosEndorserBlock(
 		slot: slot, parent: append([]byte(nil), basis.parentHash...), caps: caps,
 		raw: ebCbor, hash: ebHash, bodies: bodies, candidates: candidateCount, truncated: truncated,
 		selectDuration: selectDuration, buildDuration: buildDuration, receipt: receipt,
+		rankingTransactions: cloneMempoolTransactions(rankingTransactions),
+		rankingBodies:       cloneTransactionBodies(rankingBodies),
 	}, nil
 }
 
@@ -5127,9 +5247,11 @@ func (f *BlockForger) broadcastPreparedLeiosEndorserBlock(
 //
 // basis.closure is the certified closure the announcing ranking block applies
 // ahead of the endorser block. Its transactions are already applied in the
-// state the endorser block extends, so they are never selected, and the inputs
-// they consume are seeded into the overlay so that no transaction conflicting
-// with them is selected either.
+// state the endorser block extends, so they are never selected, and their
+// effects seed the selection overlays (LeiosCertifiedClosureOverlays): a
+// candidate conflicting with an input they consume is rejected, one spending
+// an output they create is admitted, and candidates see the account state
+// they leave.
 func selectValidLeiosTransactions(ctx context.Context,
 	txs []MempoolTransaction,
 	validator TxValidator,
@@ -5148,15 +5270,16 @@ func selectValidLeiosTransactions(ctx context.Context,
 	err := withLeiosSelectionSession(ctx,
 		validator,
 		basis.parentHash,
+		basis.closure.transactions(),
 		limits.caps.aggregateBounded,
 		func(
 			validate TxValidationFunc,
 			refScriptSize TxRefScriptSizeFunc,
 			stillCurrent func() bool,
+			overlays LeiosSelectionOverlays,
 		) error {
-			consumed := basis.closure.consumedOverlay()
-			created := make(map[utxoref.Key]lcommon.Utxo)
-			accounts := utxoref.NewStateOverlay()
+			consumed, created, accounts :=
+				overlays.Consumed, overlays.Created, overlays.Accounts
 			preparation := newLeiosCandidatePreparation(txs, 0)
 			defer preparation.close()
 			preparation.expired = limits.expired
@@ -5250,10 +5373,13 @@ func selectValidLeiosTransactions(ctx context.Context,
 // closure that ranking block applies. The zero value is an unpinned pass over
 // the current ledger state with no closure.
 type leiosSelectionBasis struct {
-	speculative    bool
-	preparedBodies *[][]byte
-	slot           uint64
-	receipt        *LeiosValidationReceipt
+	speculative         bool
+	preparedBodies      *[][]byte
+	rankingBodies       *[][]byte
+	rankingTransactions *[]MempoolTransaction
+	rankingBlockBodies  *[][]byte
+	slot                uint64
+	receipt             *LeiosValidationReceipt
 	// parentHash, when non-empty, is the hash the validation session's
 	// ledger tip must equal.
 	parentHash []byte
@@ -5263,10 +5389,13 @@ type leiosSelectionBasis struct {
 }
 
 // leiosCertifiedClosure summarizes a certified endorser-block closure for
-// selection: the ids of its transactions and every input they consume.
+// selection: the ids of its transactions, and the transactions themselves in
+// closure order, whose spent inputs, created outputs and account effects are
+// part of the state the new endorser block extends.
 type leiosCertifiedClosure struct {
-	txIDs    map[string]struct{}
-	consumed map[utxoref.Key]struct{}
+	txIDs map[string]struct{}
+	txs   []lcommon.Transaction
+	raw   [][]byte
 }
 
 // newLeiosCertifiedClosure decodes the closure's block_transaction CBOR. The
@@ -5275,8 +5404,8 @@ type leiosCertifiedClosure struct {
 // taken from the decoded transactions, never from the manifest.
 func newLeiosCertifiedClosure(rawTxs [][]byte) (*leiosCertifiedClosure, error) {
 	closure := &leiosCertifiedClosure{
-		txIDs:    make(map[string]struct{}, len(rawTxs)),
-		consumed: make(map[utxoref.Key]struct{}, len(rawTxs)*2),
+		txIDs: make(map[string]struct{}, len(rawTxs)),
+		raw:   rawTxs,
 	}
 	for i, raw := range rawTxs {
 		tx, err := safedecode.DijkstraBlockTransaction(raw)
@@ -5288,9 +5417,7 @@ func newLeiosCertifiedClosure(rawTxs [][]byte) (*leiosCertifiedClosure, error) {
 			)
 		}
 		closure.txIDs[tx.Hash().String()] = struct{}{}
-		for _, input := range tx.Consumed() {
-			closure.consumed[utxoref.ForInput(input)] = struct{}{}
-		}
+		closure.txs = append(closure.txs, tx)
 	}
 	return closure, nil
 }
@@ -5304,17 +5431,45 @@ func (c *leiosCertifiedClosure) applies(txID string) bool {
 	return ok
 }
 
-// consumedOverlay returns a fresh consumed-input overlay seeded with the
-// inputs the closure spends.
-func (c *leiosCertifiedClosure) consumedOverlay() map[utxoref.Key]struct{} {
+// transactions returns the closure's transactions in closure order.
+func (c *leiosCertifiedClosure) transactions() []lcommon.Transaction {
 	if c == nil {
-		return make(map[utxoref.Key]struct{})
+		return nil
 	}
-	overlay := make(map[utxoref.Key]struct{}, len(c.consumed))
-	for key := range c.consumed {
-		overlay[key] = struct{}{}
+	return c.txs
+}
+
+// LeiosCertifiedClosureOverlays returns fresh selection overlays holding the
+// effects of a certified closure's transactions, given in closure order: the
+// inputs they consume, the outputs they create, and their account effects
+// (reward withdrawals, certificates). An endorser block announced by the
+// ranking block that certifies the closure extends its parent's state with
+// these effects, so its candidates are validated against the parent state
+// folded with these overlays.
+func LeiosCertifiedClosureOverlays(txs []lcommon.Transaction) (
+	consumed map[utxoref.Key]struct{},
+	created map[utxoref.Key]lcommon.Utxo,
+	accounts *utxoref.StateOverlay,
+) {
+	consumed = make(map[utxoref.Key]struct{}, len(txs)*2)
+	created = make(map[utxoref.Key]lcommon.Utxo, len(txs)*2)
+	accounts = utxoref.NewStateOverlay()
+	applied := make(map[lcommon.Blake2b256]struct{}, len(txs))
+	for _, tx := range txs {
+		// Closure application records a repeated transaction's effects once.
+		if _, repeated := applied[tx.Hash()]; repeated {
+			continue
+		}
+		applied[tx.Hash()] = struct{}{}
+		for _, input := range tx.Consumed() {
+			consumed[utxoref.ForInput(input)] = struct{}{}
+		}
+		for _, utxo := range tx.Produced() {
+			created[utxoref.ForUtxo(utxo)] = utxo
+		}
+		accounts.Apply(tx)
 	}
-	return overlay
+	return consumed, created, accounts
 }
 
 // leiosEBTxMeasure measures tx against the aggregate bounds. It measures
@@ -5393,6 +5548,10 @@ type leiosSelectionLimits struct {
 	// caps stops selection once the next valid transaction would not fit
 	// the endorser block. The zero value imposes no cap.
 	caps leiosEBCaps
+	// ranking is the Dijkstra ranking-block capacity. When present, the
+	// prepared selection first fills the ranking block, then fills the
+	// endorser block from the remaining ordered prefix.
+	ranking *pparamsLimits
 }
 
 // expired reports whether the selection budget is gone.

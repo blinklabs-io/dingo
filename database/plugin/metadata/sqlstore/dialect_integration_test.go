@@ -20,7 +20,6 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
-	"fmt"
 	"net/url"
 	"os"
 	"testing"
@@ -30,6 +29,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/deferred"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
 	"github.com/blinklabs-io/dingo/database/types"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	mockledger "github.com/blinklabs-io/ouroboros-mock/ledger"
@@ -63,7 +63,7 @@ func newPostgresIntegrationSchema(t *testing.T) (string, string) {
 	admin, err := sql.Open("pgx", dsn)
 	require.NoError(t, err)
 	require.NoError(t, admin.PingContext(context.Background()))
-	schema := fmt.Sprintf("sqlstore_%d", time.Now().UnixNano())
+	schema := testutil.UniqueName("sqlstore")
 	_, err = admin.Exec(`CREATE SCHEMA "` + schema + `"`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
@@ -271,7 +271,7 @@ func newMySQLIntegrationDatabase(t *testing.T) (string, string) {
 	admin, err := sql.Open("mysql", dsn)
 	require.NoError(t, err)
 	require.NoError(t, admin.PingContext(context.Background()))
-	database := fmt.Sprintf("sqlstore_%d", time.Now().UnixNano())
+	database := testutil.UniqueName("sqlstore")
 	_, err = admin.Exec("CREATE DATABASE `" + database + "`")
 	require.NoError(t, err)
 	t.Cleanup(func() {
@@ -791,4 +791,20 @@ func TestMySQLMintedAssetSummary(t *testing.T) {
 			run(t, store)
 		})
 	}
+}
+
+func TestPostgresDRepPowerBatchNeedsTransaction(t *testing.T) {
+	dsn, schema := newPostgresIntegrationSchema(t)
+	requireDRepPowerBatchNeedsTransaction(
+		t,
+		newIntegrationSQLStore(t, "pgx", dsn, "postgres", schema),
+	)
+}
+
+func TestMySQLDRepPowerBatchNeedsTransaction(t *testing.T) {
+	dsn, database := newMySQLIntegrationDatabase(t)
+	requireDRepPowerBatchNeedsTransaction(
+		t,
+		newIntegrationSQLStore(t, "mysql", dsn, "mysql", database),
+	)
 }

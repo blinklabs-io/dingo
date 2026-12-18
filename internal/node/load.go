@@ -312,6 +312,8 @@ func openLoadUtxoSet(
 		Logger:            logger,
 		CardanoNodeConfig: nodeCfg,
 		CheckpointKeep:    cfg.LedgerUtxoCheckpointKeep,
+		BlockCacheSize:    cfg.LedgerUtxoBlockCacheSize,
+		MemTableSize:      cfg.LedgerUtxoMemTableSize,
 	})
 	if err != nil {
 		return nil, "", nil, err
@@ -502,6 +504,27 @@ func prepareLoadLedger(
 	return snapshotMgr, nil
 }
 
+// LoadOption customizes LoadWithDB behavior.
+type LoadOption func(*loadOptions)
+
+type loadOptions struct {
+	immutableDB    *immutable.ImmutableDb
+	immutableDBSet bool
+}
+
+// WithLoadImmutableDB supplies an already-open ImmutableDB to replay from,
+// instead of opening immutableDir by pathname. It is WithImmutableDB for
+// LoadWithDB, on the same terms: a caller that vetted the tree passes the
+// database it vetted, so a tree substituted in the meantime is not read in
+// its place, and a nil argument is an error rather than a fallback to the
+// pathname. The caller keeps ownership.
+func WithLoadImmutableDB(imm *immutable.ImmutableDb) LoadOption {
+	return func(opts *loadOptions) {
+		opts.immutableDB = imm
+		opts.immutableDBSet = true
+	}
+}
+
 // LoadWithDB loads immutable DB blocks into the chain. If db is nil,
 // a new database connection is opened (and closed on return).
 func LoadWithDB(
@@ -510,10 +533,29 @@ func LoadWithDB(
 	logger *slog.Logger,
 	immutableDir string,
 	db *database.Database,
+	options ...LoadOption,
 ) error {
+	opts := loadOptions{}
+	for _, option := range options {
+		if option != nil {
+			option(&opts)
+		}
+	}
+	if opts.immutableDBSet && opts.immutableDB == nil {
+		return errors.New(
+			"WithLoadImmutableDB was given no ImmutableDB; refusing to fall " +
+				"back to opening the directory by pathname",
+		)
+	}
 	remoteImmutable, err := classifyRemoteImmutableSource(immutableDir)
 	if err != nil {
 		return err
+	}
+	if remoteImmutable && opts.immutableDB != nil {
+		return errors.New(
+			"a supplied ImmutableDB cannot be combined with a remote " +
+				"ImmutableDB source",
+		)
 	}
 	if remoteImmutable && cfg.DatabasePath == "" {
 		return errors.New(
@@ -700,6 +742,10 @@ func LoadWithDB(
 				replayCtx, logger, immutableDir,
 				filepath.Join(cfg.DatabasePath, remoteImmutableCacheDir),
 				remoteLimits, c, replayBatches,
+			)
+		} else if opts.immutableDB != nil {
+			blocksCopied, immutableTipSlot, err = copyBlocksFromImmutable(
+				replayCtx, logger, opts.immutableDB, c, replayBatches,
 			)
 		} else {
 			blocksCopied, immutableTipSlot, err = copyBlocksDirect(
@@ -1076,6 +1122,18 @@ func copyBlocksDirect(
 	if err != nil {
 		return 0, 0, fmt.Errorf("failed to read immutable DB: %w", err)
 	}
+	return copyBlocksFromImmutable(ctx, logger, immDB, c, replayBatches)
+}
+
+// copyBlocksFromImmutable is copyBlocksDirect over an already-open
+// ImmutableDB, whose caller decided how its directory was resolved.
+func copyBlocksFromImmutable(
+	ctx context.Context,
+	logger *slog.Logger,
+	immDB *immutable.ImmutableDb,
+	c *chain.Chain,
+	replayBatches chan<- []gledger.Block,
+) (int, uint64, error) {
 	immutableTip, err := immDB.GetTip()
 	if err != nil {
 		return 0, 0, fmt.Errorf("failed to read immutable DB tip: %w", err)

@@ -1171,7 +1171,7 @@ func openPostgresRewardRaceBackend(
 			envOr("POSTGRES_SSLMODE", "disable"),
 		)
 	}
-	schema := fmt.Sprintf("reward_race_%d", time.Now().UnixNano())
+	schema := testutil.UniqueName("reward_race")
 	admin, err := sql.Open("pgx", dsn)
 	require.NoError(t, err)
 	require.NoError(t, admin.PingContext(t.Context()))
@@ -1224,7 +1224,7 @@ func openMySQLRewardRaceBackend(
 		}
 		rootDSN = cfg.FormatDSN()
 	}
-	dbName := fmt.Sprintf("reward_race_%d", time.Now().UnixNano())
+	dbName := testutil.UniqueName("reward_race")
 	admin, err := sql.Open("mysql", rootDSN)
 	require.NoError(t, err)
 	require.NoError(t, admin.PingContext(t.Context()))

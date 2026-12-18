@@ -117,15 +117,6 @@ func checkEvaluationCanceled(ls lcommon.LedgerState) error {
 	return evaluationContext(ls).Err()
 }
 
-// MinPoolMarginProvider is satisfied by the dingo ledger state to expose the
-// CIP-23 minimum pool margin to era validation, mirroring phase2ValidationSkipper.
-// Exported so implementers (e.g. *ledger.LedgerView) can assert conformance at
-// compile time; a signature drift here would otherwise silently disable the
-// CIP-23 pool-margin-floor certificate rule at runtime.
-type MinPoolMarginProvider interface {
-	MinPoolMargin() *big.Rat
-}
-
 // CommitteeCredentialState is the optional ledger-state capability used by
 // Dingo's Conway and Dijkstra validation compositions to preserve key/script
 // credential tags. The legacy hash-only LedgerState committee methods cannot
@@ -160,51 +151,6 @@ func stateCapability[T any](ls lcommon.LedgerState) (T, bool) {
 	}
 	capability, ok := lcommon.UnwrapLedgerState(ls).(T)
 	return capability, ok
-}
-
-// minPoolMarginFromLedgerState returns the CIP-23 minimum pool margin the ledger
-// state enforces, or nil when the state does not provide one (feature disabled).
-func minPoolMarginFromLedgerState(ls lcommon.LedgerState) *big.Rat {
-	provider, ok := stateCapability[MinPoolMarginProvider](ls)
-	if !ok {
-		return nil
-	}
-	return provider.MinPoolMargin()
-}
-
-// checkPoolMarginFloor enforces the CIP-23 rule that each pool registration
-// certificate's margin (variable fee) is at least minMargin. It is a no-op when
-// minMargin is nil (feature disabled). A nil certificate margin is treated as 0.
-// Non-pool-registration certificates are ignored.
-func checkPoolMarginFloor(
-	certs []lcommon.Certificate,
-	minMargin *big.Rat,
-) error {
-	if minMargin == nil {
-		return nil
-	}
-	for _, cert := range certs {
-		reg, ok := cert.(*lcommon.PoolRegistrationCertificate)
-		if !ok {
-			continue
-		}
-		if reg == nil {
-			continue
-		}
-		margin := reg.Margin.Rat
-		if margin == nil {
-			margin = new(big.Rat)
-		}
-		if margin.Cmp(minMargin) < 0 {
-			return fmt.Errorf(
-				"pool %x margin %s below minimum pool margin %s",
-				reg.Operator.Bytes(),
-				margin.RatString(),
-				minMargin.RatString(),
-			)
-		}
-	}
-	return nil
 }
 
 type indexedUtxoValidationRule struct {
@@ -985,7 +931,9 @@ func validatePreAlonzoTx(
 ) error {
 	errs := make([]error, 0, len(rules)+3)
 	for _, rule := range rules {
-		errs = append(errs, rule.validationFunc(tx, slot, ls, pp))
+		errs = append(errs, preConwayRuleFailureDetail(
+			rule.validationFunc(tx, slot, ls, pp), tx, slot, ls, pp,
+		))
 	}
 	errs = append(errs, ValidateTxSize(tx, maxTxSize))
 	errs = append(errs, ValidateTxFee(tx, minFeeA, minFeeB, nil, nil))
