@@ -111,9 +111,8 @@ type MempoolTransaction struct {
 	// outputs of this transaction, which decoding copies out of Cbor.
 	outputBytes int64
 	// Seq numbers the transaction in admission order. It increases with
-	// every admission and is never reused, so a reader that holds the
-	// highest Seq of a snapshot can tell which AddTransactionEvent the
-	// snapshot already holds.
+	// every admission and is never reused, so a reader of a snapshot can
+	// tell by Seq which AddTransactionEvent the snapshot already holds.
 	Seq uint64
 	// addresses are the addresses the pool indexes this transaction under.
 	addresses []string

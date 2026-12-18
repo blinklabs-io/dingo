@@ -438,12 +438,14 @@ func publishMempoolAdd(bus *event.EventBus, e mempool.MempoolTransaction) {
 
 // WatchMempool sends the transactions already in the pool, oldest first, and
 // then each new one. A transaction admitted while the stream reads the pool
-// is in that read and is sent once.
+// is in that read and is sent once; one admitted and removed before the read
+// is not in it and is still sent.
 func TestConnect_WatchMempool_SendsThePoolFirst(t *testing.T) {
 	t.Parallel()
 
-	txs := distinctFixtureTxs(t, 4)
+	txs := distinctFixtureTxs(t, 5)
 	older := mempoolEntry(t, txs[0], 5)
+	removed := mempoolEntry(t, txs[4], 6)
 	during := mempoolEntry(t, txs[1], 7)
 	after := mempoolEntry(t, txs[2], 8)
 	later := mempoolEntry(t, txs[3], 9)
@@ -479,9 +481,10 @@ func TestConnect_WatchMempool_SendsThePoolFirst(t *testing.T) {
 		case <-ctx.Done():
 			return
 		}
-		// Admitted while the stream reads the pool: during is in the read,
-		// after is not.
+		// Admitted after the stream subscribed: during is in the read,
+		// removed left the pool before it, and after came later.
 		publishMempoolAdd(bus, during)
+		publishMempoolAdd(bus, removed)
 		publishMempoolAdd(bus, after)
 		close(mp.release)
 	}()
@@ -492,7 +495,9 @@ func TestConnect_WatchMempool_SendsThePoolFirst(t *testing.T) {
 	)
 	require.NoError(t, err)
 	var got []string
-	for _, want := range []mempool.MempoolTransaction{older, during, after, later} {
+	for _, want := range []mempool.MempoolTransaction{
+		older, during, removed, after, later,
+	} {
 		if want.Hash == later.Hash {
 			// Sent after the others, so a duplicate of during would arrive
 			// before it.
@@ -505,7 +510,9 @@ func TestConnect_WatchMempool_SendsThePoolFirst(t *testing.T) {
 	}
 	require.Equal(
 		t,
-		[]string{older.Hash, during.Hash, after.Hash, later.Hash},
+		[]string{
+			older.Hash, during.Hash, removed.Hash, after.Hash, later.Hash,
+		},
 		got,
 	)
 }

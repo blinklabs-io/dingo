@@ -809,17 +809,18 @@ func (s *submitServiceServer) WatchMempool(
 	// The stream subscribes before it reads the pool, so a transaction
 	// admitted in between is in the read, its event, or both. Events that
 	// arrive before the read are held until it is taken; then an event whose
-	// admission number is at or below the read's highest is one the read
-	// already holds or that left the pool before it, and is dropped.
+	// admission number the read holds is dropped. Admission numbers are never
+	// reused, so each event is checked against the read once, and one for a
+	// transaction that left the pool before the read is still sent.
 	var (
 		gateMu   sync.Mutex
 		gateOpen bool
 		held     []mempool.AddTransactionEvent
-		readTop  uint64
-		readAny  bool
+		inRead   map[uint64]struct{}
 	)
 	admit := func(addEvt mempool.AddTransactionEvent) {
-		if readAny && addEvt.Seq <= readTop {
+		if _, ok := inRead[addEvt.Seq]; ok {
+			delete(inRead, addEvt.Seq)
 			return
 		}
 		txType, err := safedecode.TransactionType(addEvt.Body)
@@ -867,17 +868,24 @@ func (s *submitServiceServer) WatchMempool(
 		return cmp.Compare(a.Seq, b.Seq)
 	})
 	gateMu.Lock()
-	if len(pool) > 0 {
-		readTop, readAny = pool[len(pool)-1].Seq, true
+	inRead = make(map[uint64]struct{}, len(pool))
+	for _, tx := range pool {
+		inRead[tx.Seq] = struct{}{}
 	}
 	gateOpen = true
 	for _, addEvt := range held {
+		if ctx.Err() != nil {
+			break
+		}
 		admit(addEvt)
 	}
 	held = nil
 	gateMu.Unlock()
 	// New transactions queue while the pool is sent, so they follow it.
 	for _, tx := range pool {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		resp := item(tx.Hash, tx.Type, tx.Cbor)
 		if resp == nil {
 			continue
