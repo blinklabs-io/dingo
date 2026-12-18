@@ -39,11 +39,22 @@ type dmqSigner struct {
 
 func newDMQSigner(t *testing.T, seed byte) *dmqSigner {
 	t.Helper()
+	return newDMQSignerWithIssue(t, seed, 1)
+}
+
+// newDMQSignerWithIssue returns a signer whose operational certificate has
+// the given issue number. Signers from one seed share a pool.
+func newDMQSignerWithIssue(
+	t *testing.T,
+	seed byte,
+	issueNumber uint64,
+) *dmqSigner {
+	t.Helper()
 	cold := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{seed}, ed25519.SeedSize))
 	kesSeed := bytes.Repeat([]byte{seed + 1}, 32)
 	_, kesVKey, err := kes.KeyGen(kes.CardanoKesDepth, kesSeed)
 	require.NoError(t, err)
-	const issueNumber, certPeriod = 1, 0
+	const certPeriod = 0
 	// The cold key signs cardano-node's raw OCertSignable bytes.
 	signable := binary.BigEndian.AppendUint64(
 		append([]byte{}, kesVKey...), issueNumber,
@@ -78,10 +89,20 @@ func (s *dmqSigner) messageAtKESPeriod(
 	claimed uint64,
 ) ocommon.DmqMessage {
 	t.Helper()
+	return s.sign(t, body, claimed, soonExpiry())
+}
+
+func (s *dmqSigner) sign(
+	t *testing.T,
+	body string,
+	claimed uint64,
+	expiresAt uint32,
+) ocommon.DmqMessage {
+	t.Helper()
 	payload := ocommon.DmqMessagePayload{
 		MessageBody: testBody(body),
 		KESPeriod:   claimed,
-		ExpiresAt:   soonExpiry(),
+		ExpiresAt:   expiresAt,
 	}
 	payloadCbor, err := cbor.Encode(payload)
 	require.NoError(t, err)
@@ -214,6 +235,78 @@ func TestStackAcceptFromPeerAdmitsNoneOfAReplyWithAForgery(t *testing.T) {
 	)
 }
 
+// dmq-node judges each message of a reply on its own, and drops one too
+// close to its pool's others, or one whose operational certificate counter
+// went backwards, without ending the connection: the order in which messages
+// reached the peer can explain either.
+func TestStackAcceptFromPeerDropsWhatArrivalOrderExplains(t *testing.T) {
+	t.Parallel()
+	expiry := soonExpiry()
+	for _, tc := range []struct {
+		name  string
+		reply func(pool, older *dmqSigner) []ocommon.DmqMessage
+	}{
+		{
+			name: "too close to its pool's other message",
+			reply: func(pool, _ *dmqSigner) []ocommon.DmqMessage {
+				return []ocommon.DmqMessage{
+					pool.sign(t, "first", 0, expiry),
+					pool.sign(t, "too soon", 0, expiry-1),
+				}
+			},
+		},
+		{
+			name: "operational certificate counter went backwards",
+			reply: func(pool, older *dmqSigner) []ocommon.DmqMessage {
+				return []ocommon.DmqMessage{
+					pool.sign(t, "first", 0, expiry),
+					older.sign(t, "older counter", 0, expiry-120),
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			pool := newDMQSignerWithIssue(t, 8, 2)
+			older := newDMQSignerWithIssue(t, 8, 1)
+			other := newDMQSigner(t, 10)
+			lookups := &chainLookups{stake: map[ocommon.PoolKeyHash]uint64{
+				pool.pool():  1_000,
+				other.pool(): 1_000,
+			}}
+			auth, err := ocommon.NewMessageAuthenticator(
+				ocommon.MessageAuthenticatorConfig{
+					StakeAuthority: lookups,
+					CurrentSlot:    func() (uint64, error) { return 0, nil },
+					PoolOpCertIssueNumber: func(
+						ocommon.PoolKeyHash,
+					) (uint64, bool, error) {
+						return 0, false, nil
+					},
+				},
+			)
+			require.NoError(t, err)
+			s, reg := newTestStack(t, StackConfig{Authenticator: auth})
+			reply := append(
+				tc.reply(pool, older),
+				other.sign(t, "other pool", 0, expiry),
+			)
+
+			require.NoError(t, s.acceptFromPeer(reply))
+			require.True(t, s.pool.Has(reply[0].ID()))
+			require.False(t, s.pool.Has(reply[1].ID()))
+			require.True(t, s.pool.Has(reply[2].ID()))
+			require.Equal(
+				t,
+				1.0,
+				metricValue(
+					t, reg, "dingo_dmq_validation_failures_total", reasonInvalid,
+				),
+			)
+		})
+	}
+}
+
 func TestStackAcceptFromPeerSkipsHeldMessagesBeforeAuthenticating(
 	t *testing.T,
 ) {
@@ -241,7 +334,9 @@ func TestStackAcceptFromPeerSkipsHeldMessagesBeforeAuthenticating(
 	)
 }
 
-func TestStackAcceptFromPeerStopsAtUnavailableChainState(t *testing.T) {
+// A message whose pool's stake cannot be read yet is not the peer's doing,
+// so each is dropped as other without ending the connection.
+func TestStackAcceptFromPeerDropsAtUnavailableChainState(t *testing.T) {
 	t.Parallel()
 	signer := newDMQSigner(t, 4)
 	lookups := &chainLookups{
@@ -253,7 +348,6 @@ func TestStackAcceptFromPeerStopsAtUnavailableChainState(t *testing.T) {
 
 	require.NoError(t, s.acceptFromPeer(signer.messages(t, "unavailable", 3)))
 	require.Zero(t, s.pool.Len())
-	require.Equal(t, int64(1), lookups.stakeCalls.Load())
 	require.Equal(
 		t,
 		3.0,

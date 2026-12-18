@@ -164,6 +164,11 @@ type ProtocolParameters struct {
 	PhiF float64 `json:"phi_f"`
 }
 
+// Validate reports whether the parameters can drive a signing lottery.
+func (p ProtocolParameters) Validate() error {
+	return validateSTMParameters(p)
+}
+
 // ComputeHash matches the upstream Mithril protocol-parameters hash.
 func (p ProtocolParameters) ComputeHash() string {
 	hasher := sha256.New()
@@ -1146,20 +1151,35 @@ func (c *Client) doGet(
 	ctx context.Context,
 	reqURL string,
 ) (io.ReadCloser, error) {
+	return c.doRequest(ctx, http.MethodGet, reqURL, nil, http.StatusOK)
+}
+
+// doRequest performs an HTTP request, treating only the listed statuses as
+// success, and returns the response body. A non-nil payload is sent as JSON.
+// The caller is responsible for closing the returned ReadCloser.
+func (c *Client) doRequest(
+	ctx context.Context,
+	method string,
+	reqURL string,
+	payload []byte,
+	okStatuses ...int,
+) (io.ReadCloser, error) {
 	if err := requireSecureURL(reqURL, "mithril aggregator URL", c.allowInsecureHTTP); err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(
-		ctx,
-		http.MethodGet,
-		reqURL,
-		nil,
-	)
+	var reqBody io.Reader
+	if payload != nil {
+		reqBody = bytes.NewReader(payload)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, reqURL, reqBody)
 	if err != nil {
 		return nil, fmt.Errorf("creating request: %w", err)
 	}
 	httpuseragent.Set(req)
 	req.Header.Set("Accept", "application/json")
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 
 	httpClient, err := secureMithrilHTTPClient(
 		c.httpClient,
@@ -1182,14 +1202,14 @@ func (c *Client) doGet(
 		return nil, errors.New("nil response from server")
 	}
 
-	if resp.StatusCode != http.StatusOK {
+	if !slices.Contains(okStatuses, resp.StatusCode) {
 		defer resp.Body.Close()
 		bodyBytes, _ := io.ReadAll(
 			io.LimitReader(resp.Body, 1024),
 		)
-		return nil, redactLocationError(&aggregatorStatusError{
-			code: resp.StatusCode,
-			body: EscapeText(string(bodyBytes)),
+		return nil, redactLocationError(&HTTPStatusError{
+			StatusCode: resp.StatusCode,
+			Body:       EscapeText(string(bodyBytes)),
 		}, reqURL)
 	}
 
@@ -1199,21 +1219,23 @@ func (c *Client) doGet(
 	}, nil
 }
 
-// aggregatorStatusError is an aggregator response other than 200 OK.
-type aggregatorStatusError struct {
-	code int
-	body string
+// HTTPStatusError is an aggregator response with a status the request does
+// not accept.
+type HTTPStatusError struct {
+	StatusCode int
+	// Body is the escaped start of the response body.
+	Body string
 }
 
-func (e *aggregatorStatusError) Error() string {
-	return fmt.Sprintf("unexpected status %d: %s", e.code, e.body)
+func (e *HTTPStatusError) Error() string {
+	return fmt.Sprintf("unexpected status %d: %s", e.StatusCode, e.Body)
 }
 
 // isAggregatorNotFound reports whether err is the aggregator answering 404:
 // it no longer serves, or never served, what was asked for.
 func isAggregatorNotFound(err error) bool {
-	var statusErr *aggregatorStatusError
-	return errors.As(err, &statusErr) && statusErr.code == http.StatusNotFound
+	var statusErr *HTTPStatusError
+	return errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusNotFound
 }
 
 func decodePrimaryEncodedBytes(data string) ([]byte, bool) {
