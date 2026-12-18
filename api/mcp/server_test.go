@@ -19,7 +19,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -534,16 +533,13 @@ func TestServerStartStopLifecycle(t *testing.T) {
 
 	db := newFixtureDB(t)
 
-	occupied, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	addr := occupied.Addr().String()
-	require.NoError(t, occupied.Close())
+	addr, listen := testutil.BoundLoopback(t)
 
 	cfg := DefaultProviderConfig()
-	server, err := NewServer(t.Context(), cfg, ProviderDependencies{
+	server, err := newServer(t.Context(), cfg, ProviderDependencies{
 		SQLDB:   db,
 		Network: "preview",
-	}, apiconfig.EffectiveTLS{}, addr)
+	}, apiconfig.EffectiveTLS{}, addr, listen)
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)

@@ -1633,15 +1633,18 @@ func eraMismatchResult(queryEra, ledgerEra *eras.EraDesc) any {
 // through the set's state journal (readSetAsOf), and a point the journal no
 // longer reaches is refused with ErrHistoricalStateUnavailable. The proposals
 // are read from their lifecycle slots and the votes as GetProposals reads
-// them. At the current tip the live state answers. ShelleyGetLedgerPeerSnapshotQuery
+// them. At the current tip the live state answers. Before Conway,
+// ShelleyGovStateQuery answers the Shelley governance state instead
+// (queryClassicGovState), read from the stored update proposals and the
+// protocol parameters at the point. ShelleyGetLedgerPeerSnapshotQuery
 // (queryLedgerPeerSnapshot) reports at with the pools active at at.Slot, their
 // registrations effective there and the pool distribution of at's epoch.
 //
 // Not answered, so the call fails with ErrQueryNotAnswered:
 // ShelleyDebugEpochStateQuery and ShelleyDebugNewEpochStateQuery, which return
-// the whole epoch state in the ledger's encoding; ShelleyGovStateQuery when
-// the DRep dormancy streak of its boundary is not known;
-// ShelleySPOStakeDistrQuery and ShelleyGovStateQuery when a
+// the whole epoch state in the ledger's encoding; ShelleyGovStateQuery from
+// Conway on when the DRep dormancy streak of its boundary is not known;
+// ShelleySPOStakeDistrQuery, and ShelleyGovStateQuery from Conway on, when a
 // proposal was pending at a boundary that did not record the pool
 // distribution with its deposit; and the queries reading the
 // governance boundary snapshot when the live UTxO set does not hold it. Also

@@ -40,12 +40,39 @@ type preparedLeiosEndorserBlock struct {
 	caps                          leiosEBCaps
 	raw, hash                     []byte
 	bodies                        [][]byte
+	rankingTransactions           []MempoolTransaction
+	rankingBodies                 [][]byte
 	receipt                       LeiosValidationReceipt
 	current                       func(context.Context, []byte, uint64) bool
 	candidates                    int
 	prebuilt                      bool
 	truncated                     bool
 	selectDuration, buildDuration time.Duration
+}
+
+func cloneMempoolTransactions(
+	txs []MempoolTransaction,
+) []MempoolTransaction {
+	if txs == nil {
+		return nil
+	}
+	cloned := make([]MempoolTransaction, len(txs))
+	for i, tx := range txs {
+		cloned[i] = tx
+		cloned[i].Cbor = bytes.Clone(tx.Cbor)
+	}
+	return cloned
+}
+
+func cloneTransactionBodies(txs [][]byte) [][]byte {
+	if txs == nil {
+		return nil
+	}
+	cloned := make([][]byte, len(txs))
+	for i, tx := range txs {
+		cloned[i] = bytes.Clone(tx)
+	}
+	return cloned
 }
 
 func (p *preparedLeiosEndorserBlock) isCurrent(

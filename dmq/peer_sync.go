@@ -375,15 +375,17 @@ func awaitReply[T any](p *PeerConn, replies <-chan T) (T, bool) {
 }
 
 // acceptFromPeer admits one reply's messages through the same checks a local
-// submission gets. A message that is expired, already held, or refused for a
-// reason that is not the peer's doing, such as a full pool, is counted and
-// dropped. An invalid one is a protocol violation: the error ends the
+// submission gets, judging each message on its own as dmq-node does. A
+// message that is expired, already held, too close to its pool's others, has
+// an operational certificate counter below one already seen, or is refused
+// for a reason that is not the peer's doing, such as a full pool, is counted
+// and dropped: the order in which messages reached the peer can explain each.
+// Any other invalid message is a protocol violation: the error ends the
 // connection, and none of the reply is admitted.
 //
 // Signature verification dominates admission cost, so the reply is
-// authenticated as one batch at one current slot, a message already held is
-// dropped before it is verified, and a lookup that fails for want of chain
-// state ends the batch rather than being repeated for every message.
+// authenticated as one batch at one current slot, and a message already held
+// is dropped before it is verified.
 func (s *Stack) acceptFromPeer(msgs []ocommon.DmqMessage) error {
 	// The KES period comes from the same chain state as the slot, so it too
 	// is resolved once, and a failure to resolve it is not retried.
@@ -406,22 +408,24 @@ func (s *Stack) acceptFromPeer(msgs []ocommon.DmqMessage) error {
 		}
 		batch = append(batch, *msg)
 	}
-	commit, err := s.cfg.Authenticator.PrepareMessages(batch)
-	if err == nil {
-		err = commit()
-	}
-	if err != nil {
-		reason := authReason(err)
-		if _, invalid := reason.(ocommon.InvalidReason); invalid {
-			return s.refuseFromPeer(reason)
+	errs, commit := s.cfg.Authenticator.PrepareEach(batch)
+	for _, err := range errs {
+		if err != nil && !droppedFromPeer(err) {
+			if reason := authReason(err); isInvalid(reason) {
+				return s.refuseFromPeer(reason)
+			}
 		}
-		s.failures.WithLabelValues(reasonLabel(reason)).Add(float64(len(batch)))
-		s.logger.Debug(
-			"dmq peer messages refused", "count", len(batch), "reason", reason,
-		)
-		return nil
 	}
+	commitErrs := commit()
 	for i := range batch {
+		err := errs[i]
+		if err == nil {
+			err = commitErrs[i]
+		}
+		if err != nil {
+			s.dropFromPeer(err)
+			continue
+		}
 		if reason := s.addToPool(&batch[i]); reason != nil {
 			if err := s.refuseFromPeer(reason); err != nil {
 				return err
@@ -429,6 +433,27 @@ func (s *Stack) acceptFromPeer(msgs []ocommon.DmqMessage) error {
 		}
 	}
 	return nil
+}
+
+// droppedFromPeer reports whether an authentication failure is one dmq-node
+// drops without ending the connection: a message too close to its pool's
+// others, or one whose operational certificate counter went backwards.
+func droppedFromPeer(err error) bool {
+	return errors.Is(err, ocommon.ErrMessageTooFrequent) ||
+		errors.Is(err, ocommon.ErrOpCertCounterRegressed)
+}
+
+func isInvalid(reason ocommon.RejectReason) bool {
+	_, ok := reason.(ocommon.InvalidReason)
+	return ok
+}
+
+// dropFromPeer counts and logs a message refused by authentication that does
+// not end the connection.
+func (s *Stack) dropFromPeer(err error) {
+	reason := authReason(err)
+	s.failures.WithLabelValues(reasonLabel(reason)).Inc()
+	s.logger.Debug("dmq peer message refused", "reason", reason)
 }
 
 // refuseFromPeer counts a refused message, returning an error only when the

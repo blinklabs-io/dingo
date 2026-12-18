@@ -1034,3 +1034,38 @@ func (s *Store) DropLateMarksAfterForTest(tag byte, between func()) error {
 func (s *Store) BadgerOptionsForTest() badger.Options {
 	return s.db.Opts()
 }
+
+// UpdateForTest runs a write transaction that sets key to value and calls
+// between before it commits.
+func (s *Store) UpdateForTest(key, value []byte, between func()) error {
+	return s.update(func(txn *badger.Txn) error {
+		if err := txn.Set(key, value); err != nil {
+			return err
+		}
+		between()
+		return nil
+	})
+}
+
+// BumpJournalSeqForTest advances the next journal sequence number in its own
+// transaction, as a block apply's journal append does.
+func (s *Store) BumpJournalSeqForTest() error {
+	return s.db.Update(func(txn *badger.Txn) error {
+		seq, err := readJournalSeq(txn)
+		if err != nil {
+			return err
+		}
+		return txn.Set(seqKey, binary.BigEndian.AppendUint64(nil, seq+1))
+	})
+}
+
+// JournalSeqForTest returns the next journal sequence number.
+func (s *Store) JournalSeqForTest() (uint64, error) {
+	var seq uint64
+	err := s.view(func(txn *badger.Txn) error {
+		var err error
+		seq, err = readJournalSeq(txn)
+		return err
+	})
+	return seq, err
+}

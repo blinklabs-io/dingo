@@ -6592,7 +6592,18 @@ rebuilding. `MidnightState.GetEpochCandidates` treats a missing registration
 row for a decoded snapshot entry as a legitimate (if unexpected) partial
 result: it returns that candidate's `full_datum`/`utxo_tx_hash`/`utxo_index`
 with `block_number`/`slot_number`/`tx_index`/`tx_inputs` left at their zero
-values, rather than failing the whole response.
+values, rather than failing the whole response. The handler reads the
+candidate snapshot, its registration rows, and the epoch's `mark` pool stake
+snapshot rows in one read transaction, so a rollback and replay that commits
+between those reads cannot pair candidates from one fork with stake from
+another. That transaction holds a read-pool connection, so nothing inside it
+calls back into the database. The handler answers `Unavailable` while the
+IndexerDB tip (`indexer_tip` sync state), read in that same transaction, is
+below the block the candidate snapshot was taken at: the epoch's stake rows
+commit with the tip that reaches the epoch boundary, so below that block an
+empty distribution may only mean they are not indexed yet. A tip read outside
+the transaction cannot stand in for it, since a rollback and replay can
+restore the same height while the transaction holds the rolled-back rows.
 
 The MidnightState `GetUtxoEvents` RPC has no dedicated store method: the
 `midnight/server` handler calls the four `Find*From` methods above with the
@@ -10079,27 +10090,34 @@ of one `AddAccountRewardByCredential` call per credit, in order: a credit whose
 row exists is skipped, a repeated credit in the batch counts once, every other
 credit is journaled and added to its account's `reward`, and each credited
 credential's `reward_live_stake` row is refreshed. Credits run in batches of
-200: one `tx_hash IN (...)` lookup of existing journal rows, one
-`staking_key IN (...)` lookup per credential tag of the active accounts, one
-multi-row journal insert, then one account update, one read of the stored
-live-stake rows per credential tag and one multi-row upsert of the refreshed
-rows, with the `pool_live_stake` and `drep_voting_power` differences of all
-the batches written once per call. When the call is the next store call on its
-transaction after `ClaimUnfoldedRewardCredits` or
-`ClaimPendingRewardCreditsForCredential`, the account and live-stake rows the
-claim read, which PostgreSQL and MySQL hold locked until the transaction ends,
-are used instead of read again, so the lookups cover the credentials the claim
-did not read. A batch consumes the rows it uses: a credential that a later
-batch of the call repeats is read again, and a credential the claim found no
-live-stake row for takes the per-credential refresh, which reads its row. A missing or inactive account fails the batch with
-`models.ErrAccountNotFound` before anything is written. The epoch-boundary
+200 (or fewer when the dialect's parameter limit requires it). SQLite and
+PostgreSQL identify fresh credits with a multi-row journal insert that returns
+its inserted natural keys; result order is irrelevant. The call is
+all-or-nothing, including within a caller-owned transaction: a savepoint around
+the whole call (every batch and the power flush) rolls back all journal rows and
+balances if any batch fails. MySQL first looks up the complete journal keys,
+then inserts the fresh credits after validating their accounts. Each path uses
+one `staking_key IN (...)` lookup per credential tag of the active accounts,
+one account update, one read of the stored live-stake rows per credential tag
+and one multi-row upsert of the refreshed rows, with the `pool_live_stake` and
+`drep_voting_power` differences of all batches written once per call. When the
+call is the next store call on its transaction after
+`ClaimUnfoldedRewardCredits` or `ClaimPendingRewardCreditsForCredential`, the
+account and live-stake rows the claim read, which PostgreSQL and MySQL hold
+locked until the transaction ends, are used instead of read again, so the
+lookups cover the credentials the claim did not read. A batch consumes the rows
+it uses: a credential that a later batch of the call repeats is read again, and
+a credential the claim found no live-stake row for takes the per-credential
+refresh, which reads its row. A missing or inactive account fails with
+`models.ErrAccountNotFound` and leaves no journal entry for that batch. The
+epoch-boundary
 reward round credits through it when it writes account rows, and a withdrawal
 folds a credited round's credits through it.
 
 ### `RewardCreditsAlreadyApplied`
 
-Reports, per credit, whether its journal row exists, with the same
-`tx_hash IN (...)` lookup.
+Reports, per credit, whether its complete journal key exists, using bounded
+batches of exact-key lookups.
 
 ### `GetRewardAccountOutputsForCredential`, `GetRewardAccountOutputsInPoolKeyHashRange`, `FoldRewardAccountOutputs`
 
@@ -11146,7 +11164,11 @@ eagerly, so the shared `Txn` fixes a single snapshot at that point). Two
 separate implicit transactions would each see whatever was most recently
 committed independently, so a write landing between them (a live node
 adding or spending a UTxO for the same address mid-request) could make the
-reported total and the returned page describe different UTxO sets.
+reported total and the returned page describe different UTxO sets. The
+block-hash lookup for the page's producing transactions
+(`GetTransactionBlockHashes`) runs in the same `Txn`, so a rollback cannot
+leave a returned UTxO without its block hash; the `Txn` is released before
+the output CBOR is resolved, since those reads take connections of their own.
 
 ### `GetTransactionsByMetadataLabel`
 
@@ -13012,6 +13034,23 @@ SELECT *
 FROM tip
 WHERE id = 1;
 ```
+
+### `GetGovState` before Conway
+
+```sql
+-- $1 is the epoch after the query point's.
+SELECT *
+FROM pparam_update
+WHERE epoch IN ($1, $1 - 1)
+ORDER BY id DESC;
+```
+
+Rows for the query point's epoch are its current proposals and rows for the
+next epoch its future ones, limited at a pinned point to rows added by its
+slot. `ClassicProposals` holds one row per genesis key from each set under
+the `selectClassicPParamUpdate` rules above. A row added before the epoch
+began, when that epoch is the first of a new era, is translated to the new
+era's update before it is decoded.
 
 ### `GetDatum` and `GetScript`
 

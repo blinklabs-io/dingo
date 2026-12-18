@@ -94,8 +94,11 @@ func defaultPeerTuning() peerTuning {
 		sigsTimeout:        10 * time.Second,
 		blockingReplyWait:  10 * time.Second,
 		// Version 1 is TxSubmission2's codec under another name, which this
-		// stack does not speak, so only version 2 is offered.
-		versions:           []uint16{protocol.ProtocolVersionDMQNtN2},
+		// stack does not speak, so only versions 2 and 3 are offered.
+		versions: []uint16{
+			protocol.ProtocolVersionDMQNtN2,
+			protocol.ProtocolVersionDMQNtN3,
+		},
 		maxUnacked:         defaultMaxUnacked,
 		outboundMaxUnacked: 1000,
 		idBatch:            20,
@@ -506,6 +509,12 @@ func (p *PeerConn) handshakeFinished(
 	}
 	p.protoMu.Lock()
 	p.version = version
+	// A version 3 peer drops a message too close to its pool's others
+	// rather than ending the connection, so its messages are announced
+	// without pacing, as dmq-node does.
+	if version == protocol.ProtocolVersionDMQNtN3 {
+		p.pace = nil
+	}
 	p.remoteFullDuplex = data.DiffusionMode() ==
 		protocol.DiffusionModeInitiatorAndResponder
 	p.protoMu.Unlock()
