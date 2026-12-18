@@ -161,23 +161,13 @@ func (ls *LedgerState) recordedBoundarySnapshot(
 	epoch models.Epoch,
 	at QueryPoint,
 ) (*models.GovernanceBoundarySnapshot, error) {
-	r := ls.governanceBoundaryReader()
-	if r == nil {
-		return nil, nil
-	}
 	var asOf *uint64
 	if at.pinned() {
 		asOf = &at.Slot
 	}
-	snapshot, ok, err := r.GovernanceBoundarySnapshotAt(epoch.EpochId, asOf)
-	if err != nil {
-		return nil, fmt.Errorf(
-			"read governance boundary snapshot of epoch %d: %w",
-			epoch.EpochId, err,
-		)
-	}
-	if !ok || snapshot == nil || snapshot.Epoch != epoch.EpochId {
-		return nil, nil
+	snapshot, ok, err := ls.boundarySnapshot(epoch, asOf)
+	if err != nil || !ok {
+		return nil, err
 	}
 	return snapshot, nil
 }

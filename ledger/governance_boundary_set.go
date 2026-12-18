@@ -62,6 +62,56 @@ func (ls *LedgerState) saveGovernanceBoundarySnapshot(
 	return nil
 }
 
+// boundarySnapshot returns the boundary snapshot of epoch as a rollback to
+// *asOf would leave it, or as it is now when asOf is nil. ok is false when
+// the live UTxO set does not hold it.
+func (ls *LedgerState) boundarySnapshot(
+	epoch models.Epoch,
+	asOf *uint64,
+) (*models.GovernanceBoundarySnapshot, bool, error) {
+	if r := ls.governanceBoundaryReader(); r != nil {
+		snapshot, ok, err := r.GovernanceBoundarySnapshotAt(epoch.EpochId, asOf)
+		if err != nil {
+			return nil, false, fmt.Errorf(
+				"read governance boundary snapshot of epoch %d: %w",
+				epoch.EpochId, err,
+			)
+		}
+		if ok && snapshot != nil && snapshot.Epoch == epoch.EpochId {
+			return snapshot, true, nil
+		}
+	}
+	if epoch.EpochId == 0 && epoch.StartSlot == 0 {
+		return genesisBoundarySnapshot(epoch), true, nil
+	}
+	return nil, false, nil
+}
+
+// genesisBoundarySnapshot stands in for the boundary the genesis epoch never
+// had. A chain that starts in Conway starts its DRep pulser complete over an
+// empty snapshot, with the genesis enact state: the epoch has no DRep or pool
+// stake, no DRep registrations in the pulser, and nothing ratified, expired
+// or delayed. Nothing is enacted before the first boundary, so the
+// committee, constitution and protocol parameters the queries read live are
+// the genesis ones.
+func genesisBoundarySnapshot(
+	epoch models.Epoch,
+) *models.GovernanceBoundarySnapshot {
+	pools := []models.PoolStakeEntry{}
+	var dormant uint64
+	return &models.GovernanceBoundarySnapshot{
+		Epoch:                    epoch.EpochId,
+		BoundarySlot:             epoch.StartSlot,
+		DRepDistribution:         []models.DRepStakeDistributionEntry{},
+		SPODistribution:          &pools,
+		SPODistributionDelegated: true,
+		DormantDRepEpochs:        &dormant,
+		// The ledger's encoding of no DRep registrations: an empty map.
+		DRepState:     []byte{0xa0},
+		ProposalVotes: []models.GovernanceBoundaryProposalVotes{},
+	}
+}
+
 // GovernanceBoundarySnapshotAtSlot returns the boundary snapshot of the epoch
 // holding slot as the chain stood at slot, which is what a local state query
 // acquired at slot reads. It returns nil for a slot before any epoch or in a
@@ -98,18 +148,11 @@ func (ls *LedgerState) GovernanceBoundarySnapshotAtSlot(
 		// The epoch holding slot has not begun.
 		return nil, notRetained
 	}
-	r := ls.governanceBoundaryReader()
-	if r == nil {
-		return nil, notRetained
-	}
-	snapshot, ok, err := r.GovernanceBoundarySnapshotAt(epoch.EpochId, &slot)
+	snapshot, ok, err := ls.boundarySnapshot(*epoch, &slot)
 	if err != nil {
-		return nil, fmt.Errorf(
-			"read governance boundary snapshot of epoch %d: %w",
-			epoch.EpochId, err,
-		)
+		return nil, err
 	}
-	if !ok || snapshot.Epoch != epoch.EpochId {
+	if !ok {
 		return nil, notRetained
 	}
 	return snapshot, nil
