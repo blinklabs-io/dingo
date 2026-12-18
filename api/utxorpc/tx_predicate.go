@@ -245,21 +245,10 @@ func notOutcome(sub predOutcome) predOutcome {
 	}
 }
 
-func combineNodeParts(parts []predOutcome) predOutcome {
-	if len(parts) == 0 {
-		return predNoMatch
-	}
-	out := predMatch
-	for _, p := range parts {
-		out = andOutcome(out, p)
-	}
-	return out
-}
-
+// combineANDBranches requires every part to hold. No parts hold, as an
+// absent field does in the cardano-node and Dolos matchers, so an empty
+// predicate matches everything.
 func combineANDBranches(parts []predOutcome) predOutcome {
-	if len(parts) == 0 {
-		return predMatch
-	}
 	out := predMatch
 	for _, p := range parts {
 		out = andOutcome(out, p)
@@ -333,5 +322,5 @@ func evalTxPredicateOutcomeWithDepth(
 		}
 		parts = append(parts, combineORBranches(sub))
 	}
-	return combineNodeParts(parts)
+	return combineANDBranches(parts)
 }

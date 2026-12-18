@@ -283,8 +283,40 @@ func TestSearchUtxosEvaluatesCompositePredicates(t *testing.T) {
 			}},
 			want: []string{key(0x12, 0)},
 		},
-		"empty predicate matches nothing": {
+		"empty predicate matches every output": {
 			pred: &query.UtxoPredicate{},
+			want: []string{
+				key(0x10, 0), key(0x10, 1), key(0x11, 0),
+				key(0x12, 0), key(0x13, 0), key(0x13, 1),
+			},
+			fullScan: true,
+		},
+		"all of address and empty": {
+			pred: &query.UtxoPredicate{AllOf: []*query.UtxoPredicate{
+				exactAddressPredicate(t, addrA), {},
+			}},
+			want: []string{key(0x10, 0), key(0x10, 1), key(0x11, 0)},
+		},
+		"match address and all of empty": {
+			pred: &query.UtxoPredicate{
+				Match: exactAddressPredicate(t, addrA).GetMatch(),
+				AllOf: []*query.UtxoPredicate{{}},
+			},
+			want: []string{key(0x10, 0), key(0x10, 1), key(0x11, 0)},
+		},
+		"any of empty matches every output": {
+			pred: &query.UtxoPredicate{AnyOf: []*query.UtxoPredicate{{}}},
+			want: []string{
+				key(0x10, 0), key(0x10, 1), key(0x11, 0),
+				key(0x12, 0), key(0x13, 0), key(0x13, 1),
+			},
+			fullScan: true,
+		},
+		"all of address and not empty": {
+			pred: &query.UtxoPredicate{AllOf: []*query.UtxoPredicate{
+				exactAddressPredicate(t, addrA),
+				{Not: []*query.UtxoPredicate{{}}},
+			}},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

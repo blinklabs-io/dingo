@@ -23,7 +23,7 @@ import (
 
 // utxoPredicateNode is a SearchUtxos UtxoPredicate converted once at the API
 // boundary. As for TxPredicate, its match, not, all_of and any_of parts must
-// all hold, and a node with none of them matches nothing.
+// all hold, and a node with none of them matches every output.
 type utxoPredicateNode struct {
 	match *utxorpcCardano.TxOutputPattern
 	// matchNonCardano is true when the predicate had a match for another
@@ -115,7 +115,7 @@ func (u *Utxorpc) evalUtxoPredicate(
 		}
 		parts = append(parts, combineORBranches(sub))
 	}
-	return combineNodeParts(parts)
+	return combineANDBranches(parts)
 }
 
 // utxoCandidates is a superset of the outputs a predicate can match, in the
@@ -234,7 +234,8 @@ func utxoPredicateCandidates(
 		consider(union)
 	}
 	if bound == nil {
-		return utxoCandidates{}, nil
+		// No part bounds the node, so it matches every output.
+		return utxoCandidates{all: true}, nil
 	}
 	return *bound, nil
 }

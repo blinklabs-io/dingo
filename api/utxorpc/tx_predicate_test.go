@@ -298,14 +298,28 @@ func TestEvalTxPredicate_WatchParity(t *testing.T) {
 	)
 }
 
+// An empty predicate holds, as in the cardano-node and Dolos matchers: every
+// absent field holds.
 func TestEvalTxPredicate_EmptyNode(t *testing.T) {
 	t.Parallel()
 
-	pred := &submit.TxPredicate{}
-	require.False(
-		t,
-		evalSubmit(nil, pred, stubLeaf(&cardano.TxPattern{})),
-	)
+	leaf := stubLeaf(&cardano.TxPattern{})
+	empty := func() *submit.TxPredicate { return &submit.TxPredicate{} }
+	for name, tc := range map[string]struct {
+		pred *submit.TxPredicate
+		want bool
+	}{
+		"empty":            {pred: empty(), want: true},
+		"all of empty":     {pred: &submit.TxPredicate{AllOf: []*submit.TxPredicate{empty()}}, want: true},
+		"any of empty":     {pred: &submit.TxPredicate{AnyOf: []*submit.TxPredicate{empty()}}, want: true},
+		"not empty":        {pred: &submit.TxPredicate{Not: []*submit.TxPredicate{empty()}}, want: false},
+		"not of not empty": {pred: &submit.TxPredicate{Not: []*submit.TxPredicate{{Not: []*submit.TxPredicate{empty()}}}}, want: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tc.want, evalSubmit(nil, tc.pred, leaf))
+		})
+	}
 }
 
 func TestEvalTxPredicate_NilTree(t *testing.T) {
