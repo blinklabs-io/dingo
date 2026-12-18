@@ -897,9 +897,6 @@ func (u *Utxorpc) matchesTxPatternWithLookup(
 	if p := pattern.GetHasCertificate(); p != nil {
 		parts = append(parts, u.txPatternMatchHasCertificate(tx, p))
 	}
-	if len(parts) == 0 {
-		return predUnevaluable
-	}
 	return combineANDBranches(parts)
 }
 
@@ -1015,15 +1012,12 @@ func (u *Utxorpc) addressPatternMatchesOutput(
 	if ap == nil {
 		return predUnevaluable
 	}
-	hasConstraint := ap.GetExactAddress() != nil ||
-		ap.GetPaymentPart() != nil ||
-		ap.GetDelegationPart() != nil
-	if !hasConstraint {
-		return predUnevaluable
+	if !addressPatternHasConstraint(ap) {
+		return predMatch
 	}
 	addr := out.Address()
 	sawUnevaluable := false
-	if b := ap.GetExactAddress(); b != nil {
+	if b := ap.GetExactAddress(); len(b) > 0 {
 		patAddr, err := lcommon.NewAddressFromBytes(b)
 		if err != nil {
 			u.config.Logger.Error(
@@ -1036,7 +1030,7 @@ func (u *Utxorpc) addressPatternMatchesOutput(
 			return predNoMatch
 		}
 	}
-	if b := ap.GetPaymentPart(); b != nil {
+	if b := ap.GetPaymentPart(); len(b) > 0 {
 		if len(b) != lcommon.AddressHashSize {
 			u.config.Logger.Error(
 				"invalid payment_part length",
@@ -1048,7 +1042,7 @@ func (u *Utxorpc) addressPatternMatchesOutput(
 			return predNoMatch
 		}
 	}
-	if b := ap.GetDelegationPart(); b != nil {
+	if b := ap.GetDelegationPart(); len(b) > 0 {
 		if len(b) != lcommon.AddressHashSize {
 			u.config.Logger.Error(
 				"invalid delegation_part length",
@@ -1064,6 +1058,15 @@ func (u *Utxorpc) addressPatternMatchesOutput(
 		return predUnevaluable
 	}
 	return predMatch
+}
+
+// addressPatternHasConstraint reports whether ap sets any field. Empty bytes
+// do not constrain the address, as in the cardano-node matcher, so a pattern
+// with no field set matches every address.
+func addressPatternHasConstraint(ap *cardano.AddressPattern) bool {
+	return len(ap.GetExactAddress()) > 0 ||
+		len(ap.GetPaymentPart()) > 0 ||
+		len(ap.GetDelegationPart()) > 0
 }
 
 // addressHasPaymentPart reports whether a payment-part pattern can match addr.
