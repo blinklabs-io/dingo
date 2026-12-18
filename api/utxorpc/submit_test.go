@@ -1876,33 +1876,54 @@ func TestMatchesTxPattern_HasCertificateAnyStakeCredential(t *testing.T) {
 	require.Equal(t, predMatch, u.matchesTxPattern(tx, p))
 }
 
-func TestMatchesTxPattern_HasCertificateAnyStakeCredentialPoolRewardAccount(
+// A pool registration carries no stake credential, as in the cardano-node and
+// Dolos matchers: neither its reward account nor its owners match
+// any_stake_credential. Its operator still matches by pool key hash.
+func TestMatchesTxPattern_HasCertificateAnyStakeCredentialSkipsPoolRegistration(
 	t *testing.T,
 ) {
 	t.Parallel()
 	u := txPatternTestUtxorpc(t)
-	tx := &txPatternTestTx{
-		certs: []common.Certificate{testCertPoolRegistration(t)},
+	cert := testCertPoolRegistration(t)
+	cert.PoolOwners = []common.AddrKeyHash{
+		common.AddrKeyHash(certPatternHash28(0x24)),
 	}
-	pattern := func(h []byte) *cardano.TxPattern {
-		return &cardano.TxPattern{
-			HasCertificate: &cardano.CertificatePattern{
-				CertificateType: &cardano.CertificatePattern_AnyStakeCredential{
-					AnyStakeCredential: h,
+	tx := &txPatternTestTx{certs: []common.Certificate{cert}}
+	certPattern := func(cp *cardano.CertificatePattern) *cardano.TxPattern {
+		return &cardano.TxPattern{HasCertificate: cp}
+	}
+	anyStake := func(h []byte) *cardano.TxPattern {
+		return certPattern(&cardano.CertificatePattern{
+			CertificateType: &cardano.CertificatePattern_AnyStakeCredential{
+				AnyStakeCredential: h,
+			},
+		})
+	}
+	for name, h := range map[string][]byte{
+		"reward account": certPatternHash28(0x22),
+		"owner":          certPatternHash28(0x24),
+		"operator":       certPatternHash28(0x20),
+	} {
+		require.Equal(
+			t, predNoMatch, u.matchesTxPattern(tx, anyStake(h)), name,
+		)
+	}
+	require.Equal(t, predMatch, u.matchesTxPattern(tx, certPattern(
+		&cardano.CertificatePattern{
+			CertificateType: &cardano.CertificatePattern_AnyPoolKeyhash{
+				AnyPoolKeyhash: certPatternHash28(0x20),
+			},
+		},
+	)), "operator by any_pool_keyhash")
+	require.Equal(t, predMatch, u.matchesTxPattern(tx, certPattern(
+		&cardano.CertificatePattern{
+			CertificateType: &cardano.CertificatePattern_PoolRegistration{
+				PoolRegistration: &cardano.PoolRegistrationPattern{
+					Operator: certPatternHash28(0x20),
 				},
 			},
-		}
-	}
-	require.Equal(
-		t,
-		predMatch,
-		u.matchesTxPattern(tx, pattern(certPatternHash28(0x22))),
-	)
-	require.Equal(
-		t,
-		predNoMatch,
-		u.matchesTxPattern(tx, pattern(certPatternHash28(0x23))),
-	)
+		},
+	)), "operator by pool_registration")
 }
 
 func TestMatchesTxPattern_HasCertificateAnyStakeCredential_IgnoresGenesisDelegation(
