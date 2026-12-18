@@ -21939,3 +21939,34 @@ func TestRecoverAfterLocalRollbackReplaySelectsUnderBlockfetchLock(
 	})
 	assert.True(t, sameConnectionId(ls.selectedBlockfetchConnId, connId))
 }
+
+func TestCheckChainsyncHeaderClockSkewBoundaries(t *testing.T) {
+	t.Parallel()
+
+	systemStart := time.Now().Add(-time.Hour)
+	ls := newFutureHeaderTestLedger(t, systemStart)
+	onset := systemStart.Add(102 * time.Second)
+
+	require.NoError(t, ls.CheckChainsyncHeaderClockSkew(
+		t.Context(),
+		futureHeaderEvent(102, onset.Add(-defaultHeaderClockSkew)),
+	), "exactly at the permitted skew")
+	err := ls.CheckChainsyncHeaderClockSkew(
+		t.Context(),
+		futureHeaderEvent(102, onset.Add(-defaultHeaderClockSkew-time.Nanosecond)),
+	)
+	require.ErrorIs(t, err, ErrChainsyncHeaderExceedsClockSkew)
+	require.NoError(t, ls.CheckChainsyncHeaderClockSkew(
+		t.Context(),
+		futureHeaderEvent(102, time.Time{}),
+	), "synthetic event without arrival")
+
+	ls.slotClock.provider = pastHorizonSlotTimeProvider{
+		SlotTimeProvider: ls.slotClock.provider,
+		rejectedSlot:     102,
+	}
+	require.NoError(t, ls.CheckChainsyncHeaderClockSkew(
+		t.Context(),
+		futureHeaderEvent(102, onset.Add(-time.Hour)),
+	), "a slot past the horizon is left to admission")
+}

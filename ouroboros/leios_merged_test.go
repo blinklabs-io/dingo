@@ -962,6 +962,72 @@ func TestFarFutureLeiosAnnouncementDisconnectsImmediately(t *testing.T) {
 	err := o.acceptLeiosAnnouncementAt(raw, "peer-a", true, nil, arrival)
 	require.ErrorIs(t, err, errLeiosAnnouncementExceedsClockSkew)
 	require.ErrorIs(t, o.handleInvalidLeiosAnnouncement("peer-a", err), err)
+	require.Zero(t, announcementLedger.validated)
+}
+
+// The skew bound applies to every copy of a beyond-window header, however the
+// duplicate bookkeeping would otherwise have dispositioned it, and it leaves
+// that bookkeeping untouched.
+func TestFarFutureLeiosAnnouncementIgnoresDuplicateShortcuts(t *testing.T) {
+	t.Parallel()
+
+	raw := testDijkstraAnnouncementHeaderRaw(t)
+	header, err := decodeLeiosAnnouncementHeader(raw)
+	require.NoError(t, err)
+	ebHash, ebSize, ok := header.LeiosAnnouncement()
+	require.True(t, ok)
+	key := string(header.Hash().Bytes())
+	arrival := time.Now()
+	newFarFuture := func(
+		t *testing.T,
+	) (*Ouroboros, *fakeLeiosAnnouncementLedger) {
+		t.Helper()
+		l := &fakeLeiosAnnouncementLedger{
+			slotTime:  arrival.Add(leiosAnnouncementClockSkew + time.Nanosecond),
+			staleness: ledger.LeiosAnnouncementFreshOCIN,
+		}
+		return newOuroboros(OuroborosConfig{
+			EnableLeios:             true,
+			LeiosAnnouncementLedger: l,
+		}), l
+	}
+	accept := func(o *Ouroboros) error {
+		return o.acceptLeiosAnnouncementAt(raw, "peer-b", true, nil, arrival)
+	}
+
+	t.Run("in flight", func(t *testing.T) {
+		t.Parallel()
+		o, l := newFarFuture(t)
+		_, release, err := o.reserveLeiosAnnouncementValidation(
+			key, ebHash, ebSize, header.Cbor(), time.Time{},
+		)
+		require.NoError(t, err)
+		defer release()
+		require.ErrorIs(t, accept(o), errLeiosAnnouncementExceedsClockSkew)
+		require.True(t, o.leiosAnnouncementInFlight[key].earliest.IsZero())
+		require.Zero(t, l.validated)
+	})
+	t.Run("validation budget full", func(t *testing.T) {
+		t.Parallel()
+		o, l := newFarFuture(t)
+		for i := range leiosMaxAnnouncementValidationInFlight {
+			o.leiosAnnouncementInFlight[fmt.Sprintf("other-%d", i)] =
+				&leiosAnnouncementValidation{}
+		}
+		require.ErrorIs(t, accept(o), errLeiosAnnouncementExceedsClockSkew)
+		require.Zero(t, l.validated)
+	})
+	t.Run("already recorded", func(t *testing.T) {
+		t.Parallel()
+		o, l := newFarFuture(t)
+		o.leiosAnnouncements[key] = leiosAnnouncement{
+			ebHash:    ebHash,
+			ebSize:    ebSize,
+			headerRaw: header.Cbor(),
+		}
+		require.ErrorIs(t, accept(o), errLeiosAnnouncementExceedsClockSkew)
+		require.Zero(t, l.validated)
+	})
 }
 
 func TestNearFutureLeiosAnnouncementWaitsUntilOnset(t *testing.T,
@@ -1003,14 +1069,79 @@ func TestNearFutureLeiosAnnouncementStopsWithConnection(t *testing.T) {
 			LeiosAnnouncementLedger: announcementLedger,
 		})
 		done := make(chan any)
+		result := make(chan error, 1)
+		go func() {
+			result <- o.acceptLeiosAnnouncementAt(
+				raw, "peer-a", true, done, arrival,
+			)
+		}()
+		// The acceptor is now blocked on the onset timer.
+		synctest.Wait()
+		select {
+		case err := <-result:
+			t.Fatalf("returned before the connection closed: %v", err)
+		default:
+		}
 		close(done)
-		err := o.acceptLeiosAnnouncementAt(
-			raw, "peer-a", true, done, arrival,
-		)
+		synctest.Wait()
+		err := <-result
 		require.ErrorIs(t, err, errLeiosAnnouncementLocalState)
 		require.Zero(t, time.Since(arrival))
 		require.Zero(t, announcementLedger.validated)
 	})
+}
+
+// A copy of a header another connection is validating still waits for the
+// slot's onset, so the in-flight shortcut cannot authorize it early.
+func TestNearFutureLeiosAnnouncementInFlightCopyWaitsUntilOnset(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		raw := testDijkstraAnnouncementHeaderRaw(t)
+		header, err := decodeLeiosAnnouncementHeader(raw)
+		require.NoError(t, err)
+		ebHash, ebSize, ok := header.LeiosAnnouncement()
+		require.True(t, ok)
+		arrival := time.Now()
+		announcementLedger := &fakeLeiosAnnouncementLedger{
+			slotTime:  arrival.Add(leiosAnnouncementClockSkew),
+			staleness: ledger.LeiosAnnouncementFreshOCIN,
+		}
+		o := newOuroboros(OuroborosConfig{
+			EnableLeios:             true,
+			LeiosAnnouncementLedger: announcementLedger,
+		})
+		_, release, err := o.reserveLeiosAnnouncementValidation(
+			string(header.Hash().Bytes()),
+			ebHash, ebSize, header.Cbor(), time.Time{},
+		)
+		require.NoError(t, err)
+		defer release()
+		err = o.acceptLeiosAnnouncementAt(raw, "peer-b", true, nil, arrival)
+		require.ErrorIs(t, err, errLeiosAnnouncementInFlight)
+		require.Equal(t, leiosAnnouncementClockSkew, time.Since(arrival))
+	})
+}
+
+// When the onset timer and the connection's done channel are both ready the
+// select may pick either; a closed connection must win every time.
+func TestAwaitLeiosAnnouncementOnsetPrefersClosedConnection(t *testing.T) {
+	t.Parallel()
+
+	for range 64 {
+		onset := make(chan time.Time, 1)
+		onset <- time.Now()
+		done := make(chan any)
+		close(done)
+		require.False(t, awaitLeiosAnnouncementOnset(onset, done))
+	}
+	onset := make(chan time.Time, 1)
+	onset <- time.Now()
+	require.True(t, awaitLeiosAnnouncementOnset(onset, make(chan any)))
+	onset <- time.Now()
+	require.True(t, awaitLeiosAnnouncementOnset(onset, nil))
 }
 
 // The forge loop rebases endorser-block selection onto the certified closure.

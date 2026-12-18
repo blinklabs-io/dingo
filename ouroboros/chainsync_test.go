@@ -1055,7 +1055,9 @@ func TestChainsyncFarFutureDisconnectsBeforeStateMutation(t *testing.T) {
 	cfg.HeaderSyncStrategy = dchainsync.HeaderSyncStrategyParallel
 	state := dchainsync.NewStateWithConfig(bus, nil, cfg)
 	connID := newTestConnId("127.0.0.1:6000", "10.0.0.1:3001")
+	honestConn := newTestConnId("127.0.0.1:6000", "10.0.0.2:3001")
 	require.True(t, state.AddClientConnId(connID))
+	require.True(t, state.AddClientConnId(honestConn))
 
 	o := newOuroboros(OuroborosConfig{
 		EventBus: bus,
@@ -1066,9 +1068,12 @@ func TestChainsyncFarFutureDisconnectsBeforeStateMutation(t *testing.T) {
 	o.chainsyncState = state
 	o.chainsyncHeaderAdmission = func(
 		_ context.Context,
-		_ ledger.ChainsyncEvent,
+		e ledger.ChainsyncEvent,
 	) (bool, error) {
-		return false, ledger.ErrChainsyncHeaderExceedsClockSkew
+		if e.ConnectionId == connID {
+			return false, ledger.ErrChainsyncHeaderExceedsClockSkew
+		}
+		return true, nil
 	}
 
 	header := newTestBlockHeader(100, 1, 0xaa)
@@ -1098,6 +1103,74 @@ func TestChainsyncFarFutureDisconnectsBeforeStateMutation(t *testing.T) {
 		"far-future header must not reach the ledger")
 	testutil.RequireNoReceive(t, resyncCh, 50*time.Millisecond,
 		"far-future header must disconnect instead of re-intersecting")
+
+	// The rejected point must not enter cross-peer dedup: another admitted
+	// peer still publishes the same point as new.
+	require.NoError(t, o.chainsyncClientRollForwardAt(
+		ochainsync.CallbackContext{ConnectionId: honestConn},
+		0,
+		header,
+		tip,
+		time.Now(),
+	))
+	ledgerEvent := testutil.RequireReceive(
+		t,
+		ledgerCh,
+		time.Second,
+		"same point from an admitted peer must not be deduplicated",
+	)
+	require.Equal(t, honestConn,
+		ledgerEvent.Data.(ledger.ChainsyncEvent).ConnectionId)
+}
+
+// The skew check runs before the header is recorded in the session history or
+// reported to the idle-proof observer.
+func TestChainsyncFarFutureHeaderIsRefusedBeforeRecording(t *testing.T) {
+	t.Parallel()
+
+	bus := event.NewEventBus(nil, nil)
+	t.Cleanup(bus.Close)
+	cfg := dchainsync.DefaultConfig()
+	state := dchainsync.NewStateWithConfig(bus, nil, cfg)
+	connID := newTestConnId("127.0.0.1:6000", "10.0.0.1:3001")
+	require.True(t, state.AddClientConnId(connID))
+
+	observed := 0
+	o := newOuroboros(OuroborosConfig{
+		EventBus: bus,
+		ChainsyncIngressEligible: func(ouroboros.ConnectionId) bool {
+			return true
+		},
+		ChainsyncObserveRollForward: func(
+			ouroboros.ConnectionId,
+			ocommon.Point,
+		) {
+			observed++
+		},
+	})
+	o.chainsyncState = state
+	o.chainsyncHeaderClockSkew = func(
+		context.Context,
+		ledger.ChainsyncEvent,
+	) error {
+		return ledger.ErrChainsyncHeaderExceedsClockSkew
+	}
+
+	header := newTestBlockHeader(100, 1, 0xaa)
+	err := o.chainsyncClientRollForwardAt(
+		ochainsync.CallbackContext{ConnectionId: connID},
+		0,
+		header,
+		ochainsync.Tip{
+			Point:       ocommon.NewPoint(100, header.Hash().Bytes()),
+			BlockNumber: 1,
+		},
+		time.Now(),
+	)
+	require.ErrorIs(t, err, ledger.ErrChainsyncHeaderExceedsClockSkew)
+	_, recorded := state.ClientProtocolPoint(connID)
+	require.False(t, recorded, "header was recorded before skew admission")
+	require.Zero(t, observed, "idle-proof observer saw a refused header")
 }
 
 func TestFutureHeaderResyncCoalescesEarliestOnset(t *testing.T) {

@@ -2475,6 +2475,31 @@ func (o *Ouroboros) chainsyncClientRollForwardAt(
 		}
 		blockSlot := v.SlotNumber()
 		blockHash := v.Hash().Bytes()
+		// A header beyond the permitted clock skew ends the connection, so it
+		// is refused before the session history, the idle-proof observer, or
+		// anything else records it.
+		if o.chainsyncHeaderClockSkew != nil {
+			skewCtx, cancelSkew := chainsyncAdmissionContext(ctx)
+			skewErr := o.chainsyncHeaderClockSkew(skewCtx, ledger.ChainsyncEvent{
+				ConnectionId: ctx.ConnectionId,
+				ArrivalTime:  arrivalTime,
+				Point:        ocommon.NewPoint(blockSlot, blockHash),
+				Type:         blockType,
+				BlockHeader:  v,
+				Tip:          tip,
+			})
+			cancelSkew()
+			if skewErr != nil {
+				o.config.Logger.Warn(
+					"chainsync: header exceeds permitted clock skew",
+					"component", "ouroboros",
+					"slot", blockSlot,
+					"connection_id", ctx.ConnectionId.String(),
+					"error", skewErr,
+				)
+				return fmt.Errorf("chainsync: future-header admission: %w", skewErr)
+			}
+		}
 		if o.chainsyncState != nil {
 			// Chain selection compares candidates by the block numbers their
 			// delivered headers claim, so a header continuing the session

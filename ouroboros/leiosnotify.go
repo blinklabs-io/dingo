@@ -3361,6 +3361,45 @@ func (o *Ouroboros) acceptLeiosAnnouncementAt(
 		)
 		return nil
 	}
+	announcementStart, timeErr := o.leiosAnnouncementLedger.SlotToTime(
+		header.SlotNumber(),
+	)
+	if timeErr != nil {
+		announced()
+		return fmt.Errorf(
+			"%w: read announcement slot time: %w",
+			errLeiosAnnouncementLocalState,
+			timeErr,
+		)
+	}
+	arrival := receivedAt
+	if arrival.IsZero() {
+		arrival = time.Now()
+	}
+	earlyBy := announcementStart.Sub(arrival)
+	if earlyBy > leiosAnnouncementClockSkew {
+		return fmt.Errorf(
+			"%w: slot %d arrived %s before onset (maximum %s)",
+			errLeiosAnnouncementExceedsClockSkew,
+			header.SlotNumber(),
+			earlyBy,
+			leiosAnnouncementClockSkew,
+		)
+	}
+	// The onset wait runs before the reservation and the duplicate shortcuts,
+	// so a copy that another connection is already validating, or that is
+	// already recorded, cannot be authorized ahead of the slot's onset.
+	if wait := time.Until(announcementStart); wait > 0 {
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		if !awaitLeiosAnnouncementOnset(timer.C, done) {
+			return fmt.Errorf(
+				"%w: connection closed before announcement slot %d onset",
+				errLeiosAnnouncementLocalState,
+				header.SlotNumber(),
+			)
+		}
+	}
 	announcementKey := string(header.Hash().Bytes())
 	alreadyKnown, releaseValidation, err := o.reserveLeiosAnnouncementValidation(
 		announcementKey,
@@ -3387,48 +3426,6 @@ func (o *Ouroboros) acceptLeiosAnnouncementAt(
 		return nil
 	}
 	defer releaseValidation()
-	announcementStart, timeErr := o.leiosAnnouncementLedger.SlotToTime(
-		header.SlotNumber(),
-	)
-	if timeErr != nil {
-		announced()
-		return fmt.Errorf(
-			"%w: read announcement slot time: %w",
-			errLeiosAnnouncementLocalState,
-			timeErr,
-		)
-	}
-	arrival := receivedAt
-	if arrival.IsZero() {
-		arrival = time.Now()
-	}
-	earlyBy := announcementStart.Sub(arrival)
-	if earlyBy > leiosAnnouncementClockSkew {
-		return fmt.Errorf(
-			"%w: slot %d arrived %s before onset (maximum %s)",
-			errLeiosAnnouncementExceedsClockSkew,
-			header.SlotNumber(),
-			earlyBy,
-			leiosAnnouncementClockSkew,
-		)
-	}
-	if wait := time.Until(announcementStart); wait > 0 {
-		timer := time.NewTimer(wait)
-		defer timer.Stop()
-		if done == nil {
-			<-timer.C
-		} else {
-			select {
-			case <-timer.C:
-			case <-done:
-				return fmt.Errorf(
-					"%w: connection closed before announcement slot %d onset",
-					errLeiosAnnouncementLocalState,
-					header.SlotNumber(),
-				)
-			}
-		}
-	}
 	age := time.Since(announcementStart)
 	if age > leiosNotifyMaxAnnouncementAge {
 		return fmt.Errorf("announcement is stale by %s", age)
@@ -3511,6 +3508,28 @@ func (o *Ouroboros) acceptLeiosAnnouncementAt(
 		)
 	}
 	return err
+}
+
+// awaitLeiosAnnouncementOnset blocks until onset fires and reports true, or
+// until done closes and reports false. A nil done is never cancelled. The
+// connection is checked again after onset fires: when both are ready the
+// select may take either, and an announcement must not be validated and
+// recorded for a connection that has closed.
+func awaitLeiosAnnouncementOnset(
+	onset <-chan time.Time,
+	done <-chan any,
+) bool {
+	select {
+	case <-onset:
+	case <-done:
+		return false
+	}
+	select {
+	case <-done:
+		return false
+	default:
+		return true
+	}
 }
 
 // observeLeiosAnnouncementArrival tells the vote manager when an accepted
