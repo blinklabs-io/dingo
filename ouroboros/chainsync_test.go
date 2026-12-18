@@ -1097,12 +1097,6 @@ func TestChainsyncFarFutureDisconnectsBeforeStateMutation(t *testing.T) {
 		header.Hash().Bytes(),
 	)
 	require.False(t, found)
-	testutil.RequireNoReceive(t, observedCh, 50*time.Millisecond,
-		"far-future header must not update observed tip")
-	testutil.RequireNoReceive(t, ledgerCh, 50*time.Millisecond,
-		"far-future header must not reach the ledger")
-	testutil.RequireNoReceive(t, resyncCh, 50*time.Millisecond,
-		"far-future header must disconnect instead of re-intersecting")
 
 	// The rejected point must not enter cross-peer dedup: another admitted
 	// peer still publishes the same point as new.
@@ -1121,6 +1115,22 @@ func TestChainsyncFarFutureDisconnectsBeforeStateMutation(t *testing.T) {
 	)
 	require.Equal(t, honestConn,
 		ledgerEvent.Data.(ledger.ChainsyncEvent).ConnectionId)
+	// Events on one bus type arrive in publish order, so the first event on
+	// each channel being the admitted peer's shows the rejected header
+	// published nothing earlier.
+	observedEvent := testutil.RequireReceive(
+		t,
+		observedCh,
+		time.Second,
+		"the admitted peer's header must update the observed tip",
+	)
+	require.Equal(t, honestConn,
+		observedEvent.Data.(chainselection.PeerTipUpdateEvent).ConnectionId)
+	select {
+	case ev := <-resyncCh:
+		t.Fatalf("unexpected resync after the exchange: %v", ev)
+	default:
+	}
 }
 
 // The skew check runs before the header is recorded in the session history or
