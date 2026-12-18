@@ -1876,33 +1876,54 @@ func TestMatchesTxPattern_HasCertificateAnyStakeCredential(t *testing.T) {
 	require.Equal(t, predMatch, u.matchesTxPattern(tx, p))
 }
 
-func TestMatchesTxPattern_HasCertificateAnyStakeCredentialPoolRewardAccount(
+// A pool registration carries no stake credential, as in the cardano-node and
+// Dolos matchers: neither its reward account nor its owners match
+// any_stake_credential. Its operator still matches by pool key hash.
+func TestMatchesTxPattern_HasCertificateAnyStakeCredentialSkipsPoolRegistration(
 	t *testing.T,
 ) {
 	t.Parallel()
 	u := txPatternTestUtxorpc(t)
-	tx := &txPatternTestTx{
-		certs: []common.Certificate{testCertPoolRegistration(t)},
+	cert := testCertPoolRegistration(t)
+	cert.PoolOwners = []common.AddrKeyHash{
+		common.AddrKeyHash(certPatternHash28(0x24)),
 	}
-	pattern := func(h []byte) *cardano.TxPattern {
-		return &cardano.TxPattern{
-			HasCertificate: &cardano.CertificatePattern{
-				CertificateType: &cardano.CertificatePattern_AnyStakeCredential{
-					AnyStakeCredential: h,
+	tx := &txPatternTestTx{certs: []common.Certificate{cert}}
+	certPattern := func(cp *cardano.CertificatePattern) *cardano.TxPattern {
+		return &cardano.TxPattern{HasCertificate: cp}
+	}
+	anyStake := func(h []byte) *cardano.TxPattern {
+		return certPattern(&cardano.CertificatePattern{
+			CertificateType: &cardano.CertificatePattern_AnyStakeCredential{
+				AnyStakeCredential: h,
+			},
+		})
+	}
+	for name, h := range map[string][]byte{
+		"reward account": certPatternHash28(0x22),
+		"owner":          certPatternHash28(0x24),
+		"operator":       certPatternHash28(0x20),
+	} {
+		require.Equal(
+			t, predNoMatch, u.matchesTxPattern(tx, anyStake(h)), name,
+		)
+	}
+	require.Equal(t, predMatch, u.matchesTxPattern(tx, certPattern(
+		&cardano.CertificatePattern{
+			CertificateType: &cardano.CertificatePattern_AnyPoolKeyhash{
+				AnyPoolKeyhash: certPatternHash28(0x20),
+			},
+		},
+	)), "operator by any_pool_keyhash")
+	require.Equal(t, predMatch, u.matchesTxPattern(tx, certPattern(
+		&cardano.CertificatePattern{
+			CertificateType: &cardano.CertificatePattern_PoolRegistration{
+				PoolRegistration: &cardano.PoolRegistrationPattern{
+					Operator: certPatternHash28(0x20),
 				},
 			},
-		}
-	}
-	require.Equal(
-		t,
-		predMatch,
-		u.matchesTxPattern(tx, pattern(certPatternHash28(0x22))),
-	)
-	require.Equal(
-		t,
-		predNoMatch,
-		u.matchesTxPattern(tx, pattern(certPatternHash28(0x23))),
-	)
+		},
+	)), "operator by pool_registration")
 }
 
 func TestMatchesTxPattern_HasCertificateAnyStakeCredential_IgnoresGenesisDelegation(
@@ -1967,27 +1988,77 @@ func TestMatchesTxPattern_HasCertificateNoCerts(t *testing.T) {
 	require.Equal(t, predNoMatch, u.matchesTxPattern(tx, p))
 }
 
-func TestMatchesTxPattern_HasCertificateMalformedPatternUnevaluable(
-	t *testing.T,
-) {
+// An empty pattern, or an empty field of one, does not constrain the
+// transaction, as in the cardano-node and Dolos matchers.
+func TestMatchesTxPattern_EmptyPatternsMatch(t *testing.T) {
 	t.Parallel()
 	u := txPatternTestUtxorpc(t)
 	h := certPatternHash28(7)
 	var ch common.CredentialHash
 	copy(ch[:], h)
-	cred := common.Credential{
-		CredType:   common.CredentialTypeAddrKeyHash,
-		Credential: ch,
-	}
 	regCert := &common.StakeRegistrationCertificate{
-		CertType:        uint(common.CertificateTypeStakeRegistration),
-		StakeCredential: cred,
+		CertType: uint(common.CertificateTypeStakeRegistration),
+		StakeCredential: common.Credential{
+			CredType:   common.CredentialTypeAddrKeyHash,
+			Credential: ch,
+		},
 	}
-	tx := &txPatternTestTx{certs: []common.Certificate{regCert}}
-	p := &cardano.TxPattern{
-		HasCertificate: &cardano.CertificatePattern{},
+	withOutput := &txPatternTestTx{
+		outs: []common.TransactionOutput{
+			&txPatternTestOutput{addr: txPatternMustAddr(t, txPatternAddrA)},
+		},
 	}
-	require.Equal(t, predUnevaluable, u.matchesTxPattern(tx, p))
+	withCert := &txPatternTestTx{
+		outs:  withOutput.outs,
+		certs: []common.Certificate{regCert},
+	}
+	for name, tc := range map[string]struct {
+		tx   *txPatternTestTx
+		p    *cardano.TxPattern
+		want predOutcome
+	}{
+		"empty pattern": {
+			tx:   withOutput,
+			p:    &cardano.TxPattern{},
+			want: predMatch,
+		},
+		"has_address {}": {
+			tx:   withOutput,
+			p:    &cardano.TxPattern{HasAddress: &cardano.AddressPattern{}},
+			want: predMatch,
+		},
+		"produces {}": {
+			tx:   withOutput,
+			p:    &cardano.TxPattern{Produces: &cardano.TxOutputPattern{}},
+			want: predMatch,
+		},
+		"produces {address {}}": {
+			tx: withOutput,
+			p: &cardano.TxPattern{Produces: &cardano.TxOutputPattern{
+				Address: &cardano.AddressPattern{},
+			}},
+			want: predMatch,
+		},
+		"has_certificate {} with a certificate": {
+			tx: withCert,
+			p: &cardano.TxPattern{
+				HasCertificate: &cardano.CertificatePattern{},
+			},
+			want: predMatch,
+		},
+		"has_certificate {} without a certificate": {
+			tx: withOutput,
+			p: &cardano.TxPattern{
+				HasCertificate: &cardano.CertificatePattern{},
+			},
+			want: predNoMatch,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tc.want, u.matchesTxPattern(tc.tx, tc.p))
+		})
+	}
 }
 
 func TestMatchesTxPattern_SignedMint(t *testing.T) {

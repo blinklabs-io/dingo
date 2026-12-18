@@ -298,14 +298,43 @@ func TestEvalTxPredicate_WatchParity(t *testing.T) {
 	)
 }
 
+// An empty predicate holds, as in the cardano-node and Dolos matchers: every
+// absent field holds.
 func TestEvalTxPredicate_EmptyNode(t *testing.T) {
 	t.Parallel()
 
-	pred := &submit.TxPredicate{}
-	require.False(
-		t,
-		evalSubmit(nil, pred, stubLeaf(&cardano.TxPattern{})),
-	)
+	leaf := stubLeaf(&cardano.TxPattern{})
+	empty := func() *submit.TxPredicate { return &submit.TxPredicate{} }
+	list := func(p ...*submit.TxPredicate) []*submit.TxPredicate { return p }
+	for name, tc := range map[string]struct {
+		pred *submit.TxPredicate
+		want bool
+	}{
+		"empty": {pred: empty(), want: true},
+		"all of empty": {
+			pred: &submit.TxPredicate{AllOf: list(empty())},
+			want: true,
+		},
+		"any of empty": {
+			pred: &submit.TxPredicate{AnyOf: list(empty())},
+			want: true,
+		},
+		"not empty": {
+			pred: &submit.TxPredicate{Not: list(empty())},
+			want: false,
+		},
+		"not of not empty": {
+			pred: &submit.TxPredicate{
+				Not: list(&submit.TxPredicate{Not: list(empty())}),
+			},
+			want: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tc.want, evalSubmit(nil, tc.pred, leaf))
+		})
+	}
 }
 
 func TestEvalTxPredicate_NilTree(t *testing.T) {
@@ -318,18 +347,18 @@ func TestEvalTxPredicate_NilTree(t *testing.T) {
 	)
 }
 
-func TestTxPredicateFromSubmit_nonCardanoMatchSetsUnevaluable(t *testing.T) {
+// A match with no chain pattern does not constrain the transaction.
+func TestEvalTxPredicate_MatchWithoutChainHolds(t *testing.T) {
 	t.Parallel()
 
-	node := txPredicateFromSubmit(&submit.TxPredicate{
-		Match: &submit.AnyChainTxPattern{},
-	})
-	require.NotNil(t, node)
-	require.True(t, node.matchNonCardano)
-	require.Nil(t, node.match)
+	require.True(t, evalSubmit(
+		nil,
+		&submit.TxPredicate{Match: &submit.AnyChainTxPattern{}},
+		stubLeaf(nil),
+	))
 }
 
-// Regression: not(unsupported chain) must not match every transaction.
+// not of a match with no chain pattern matches nothing.
 func TestMatchTxPredicateNode_Not_nonCardanoInner(t *testing.T) {
 	t.Parallel()
 
@@ -349,7 +378,7 @@ func TestMatchTxPredicateNode_Not_nonCardanoInner(t *testing.T) {
 	))
 }
 
-// Regression: not(address-less Cardano pattern) must not match every tx.
+// not of an empty Cardano pattern matches nothing.
 func TestMatchTxPredicateNode_Not_addresslessCardanoLeaf(t *testing.T) {
 	t.Parallel()
 

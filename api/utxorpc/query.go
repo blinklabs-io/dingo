@@ -78,20 +78,13 @@ func extractSearchPredicatePatterns(
 }
 
 // searchUtxosMatchAllAddresses is true when the query must not filter by
-// payment/stake keys: nil predicate, or Cardano predicate with an asset pattern
-// but no address pattern (asset-only search).
+// payment/stake keys: the predicate sets no address field. An absent or empty
+// address pattern does not constrain the address, with or without an asset
+// pattern.
 func searchUtxosMatchAllAddresses(
-	predicate *query.UtxoPredicate,
 	addressPattern *utxorpcCardano.AddressPattern,
-	assetPattern *utxorpcCardano.AssetPattern,
 ) bool {
-	if predicate == nil {
-		return true
-	}
-	if addressPattern == nil && assetPattern != nil {
-		return true
-	}
-	return false
+	return !addressPatternHasConstraint(addressPattern)
 }
 
 func effectiveSearchUtxosMaxItems(requested, maxAllowed int32) int32 {
@@ -661,16 +654,10 @@ func (s *queryServiceServer) SearchUtxos(
 			predicate,
 		)
 		// Address resolution for a nil predicate or a lone match:
-		// - MatchAllAddresses → scan all live UTxOs (nil predicate, or
-		//   asset-only predicate); still limited by max_items and optional
-		//   asset filter.
-		// - address pattern but no decodable address fields → empty result.
+		// - no address field set → scan all live UTxOs; still limited by
+		//   max_items and the optional asset filter.
 		// - one or more decoded addresses → OR of those constraints.
-		matchAllAddresses = searchUtxosMatchAllAddresses(
-			predicate,
-			addressPattern,
-			assetPattern,
-		)
+		matchAllAddresses = searchUtxosMatchAllAddresses(addressPattern)
 		addressPatterns, err = searchUtxoAddressPatterns(addressPattern)
 		if err != nil {
 			return nil, err

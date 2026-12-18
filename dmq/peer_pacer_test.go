@@ -194,6 +194,8 @@ func TestPeerAnnouncesAHeldMessageOnABlockingRequestWhenItFallsDue(t *testing.T)
 	// The wait for an admission would outlast the test, so only the held
 	// message's own deadline can end it in time.
 	a.peerTune.blockingReplyWait = time.Hour
+	// Only a version 2 peer is paced.
+	a.peerTune.versions = []uint16{2}
 	for _, m := range []ocommon.DmqMessage{
 		poolMessage(t, "a1", 1),
 		poolMessage(t, "a2", 1),
