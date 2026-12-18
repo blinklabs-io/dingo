@@ -1395,9 +1395,10 @@ func TestMatchesTxPattern_MovesAssetSpentAndProducedOnly(t *testing.T) {
 	}
 }
 
-// has_address keeps reading reference inputs, which name the addresses a
-// transaction depends on even though it does not spend them.
-func TestMatchesTxPattern_HasAddressReadsReferenceInputs(t *testing.T) {
+// has_address reads the regular and collateral inputs but not the reference
+// inputs, as cardano-node's txAddresses does, so a transaction that only reads
+// a reference script or datum held at an address does not match it.
+func TestMatchesTxPattern_HasAddressSkipsReferenceInputs(t *testing.T) {
 	t.Parallel()
 	addrA := txPatternMustAddr(t, txPatternAddrA)
 	addrB := txPatternMustAddr(t, txPatternAddrB)
@@ -1412,15 +1413,42 @@ func TestMatchesTxPattern_HasAddressReadsReferenceInputs(t *testing.T) {
 	lookup := func(gledger.TransactionInput) (gledger.TransactionOutput, error) {
 		return &txPatternTestOutput{addr: addrA}, nil
 	}
-	require.Equal(t, predMatch, u.matchesTxPatternWithLookup(
-		tx,
-		&cardano.TxPattern{
-			HasAddress: &cardano.AddressPattern{
-				ExactAddress: txPatternMustAddrBytes(t, txPatternAddrA),
-			},
+	pattern := &cardano.TxPattern{
+		HasAddress: &cardano.AddressPattern{
+			ExactAddress: txPatternMustAddrBytes(t, txPatternAddrA),
 		},
-		lookup,
-	))
+	}
+	require.Equal(
+		t,
+		predNoMatch,
+		u.matchesTxPatternWithLookup(tx, pattern, lookup),
+	)
+
+	in := &txPatternTestInput{id: common.Blake2b256{0x04}, idx: 0}
+	for _, tt := range []struct {
+		name string
+		tx   *txPatternTestTx
+	}{
+		{"regular input", &txPatternTestTx{
+			refInputs: tx.refInputs,
+			inputs:    []common.TransactionInput{in},
+			outs:      tx.outs,
+		}},
+		{"collateral input", &txPatternTestTx{
+			refInputs:  tx.refInputs,
+			collateral: []common.TransactionInput{in},
+			outs:       tx.outs,
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(
+				t,
+				predMatch,
+				u.matchesTxPatternWithLookup(tt.tx, pattern, lookup),
+			)
+		})
+	}
 }
 
 func TestMatchesTxPattern_AssetPatternWithoutNameMatchesAnyName(

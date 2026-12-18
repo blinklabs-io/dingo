@@ -1330,7 +1330,9 @@ func decodeInputRecord(rec *models.Utxo) (gledger.TransactionOutput, error) {
 }
 
 // collectOutputsForHasAddress returns outputs, collateral return, and UTxOs
-// resolved from ordinary, reference, and collateral inputs.
+// resolved from regular and collateral inputs. Reference inputs are left out,
+// as cardano-node's txAddresses leaves them out: reading a reference script or
+// datum held at an address does not involve the transaction with it.
 func (u *Utxorpc) collectOutputsForHasAddress(
 	tx gledger.Transaction,
 	lookup spentOutputLookup,
@@ -1342,15 +1344,13 @@ func (u *Utxorpc) collectOutputsForHasAddress(
 		utxos = append(utxos, cr)
 	}
 	txInputs := tx.Inputs()
-	refInputs := tx.ReferenceInputs()
 	collateral := tx.Collateral()
 	inputs := make(
 		[]gledger.TransactionInput,
 		0,
-		len(txInputs)+len(refInputs)+len(collateral),
+		len(txInputs)+len(collateral),
 	)
 	inputs = append(inputs, txInputs...)
-	inputs = append(inputs, refInputs...)
 	inputs = append(inputs, collateral...)
 	for _, input := range inputs {
 		out, err := lookup(input)
