@@ -150,3 +150,51 @@ func TestAddAccountRewardsByCredentialJournalsInCredentialOrder(t *testing.T) {
 		`SELECT credential_tag, staking_key FROM account_reward_delta ORDER BY id`,
 		len(creds))
 }
+
+func TestAddAccountRewardsByCredentialKeepsACredentialsCreditsInOrder(t *testing.T) {
+	t.Parallel()
+	store, db := newManagementTestStoreWithRawDB(t)
+	creds := shuffledWriteOrderCreds(40)
+	const rounds = 3
+	credits := make([]models.AccountRewardCredit, 0, len(creds)*rounds)
+	for round := range rounds {
+		for _, c := range creds {
+			if round == 0 {
+				require.NoError(t, store.CreateAccount(nil, &models.Account{
+					StakingKey:    c.key,
+					CredentialTag: c.tag,
+					Active:        true,
+				}))
+			}
+			credits = append(credits, models.AccountRewardCredit{
+				StakingKey:    c.key,
+				CredentialTag: c.tag,
+				SourceHash:    bytes.Repeat([]byte{byte(0x50 + round)}, 32),
+				Amount:        uint64(round + 1),
+				Slot:          100,
+			})
+		}
+	}
+	require.NoError(t, store.AddAccountRewardsByCredential(credits, nil))
+
+	rows, err := db.Query(
+		`SELECT credential_tag, staking_key, amount FROM account_reward_delta ORDER BY id`,
+	)
+	require.NoError(t, err)
+	defer rows.Close()
+	last := map[string]uint64{}
+	count := 0
+	for rows.Next() {
+		var tag uint8
+		var key []byte
+		var amount uint64
+		require.NoError(t, rows.Scan(&tag, &key, &amount))
+		id := string(append([]byte{tag}, key...))
+		require.Greaterf(t, amount, last[id],
+			"credential %d/%x journaled amount %d after %d", tag, key, amount, last[id])
+		last[id] = amount
+		count++
+	}
+	require.NoError(t, rows.Err())
+	require.Equal(t, len(creds)*rounds, count)
+}
