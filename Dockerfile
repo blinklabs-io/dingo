@@ -2,6 +2,8 @@ FROM ghcr.io/blinklabs-io/go:1.27.5-1@sha256:db1b40150532f37483a2526f39b1d06c101
 
 ARG VERSION
 ARG COMMIT_HASH
+# Empty for release images; DevNet and test images pass dingo_debug.
+ARG EXTRA_BUILD_TAGS=""
 ENV VERSION=${VERSION}
 ENV COMMIT_HASH=${COMMIT_HASH}
 
@@ -16,7 +18,7 @@ ENV GOPROXY=${GOPROXY}
 COPY go.* .
 RUN go mod download
 COPY . .
-RUN make build
+RUN make EXTRA_BUILD_TAGS="${EXTRA_BUILD_TAGS}" build
 
 FROM build AS antithesis-build
 RUN apk add --no-cache bash

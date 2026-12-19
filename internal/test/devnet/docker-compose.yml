@@ -109,6 +109,8 @@ services:
   dingo-1:
     build:
       context: ../../..
+      args:
+        EXTRA_BUILD_TAGS: dingo_debug
     profiles: ["dingo"]
     depends_on:
       configurator-dingo:
@@ -167,6 +169,8 @@ services:
   dingo-2:
     build:
       context: ../../..
+      args:
+        EXTRA_BUILD_TAGS: dingo_debug
     profiles: ["dingo"]
     depends_on:
       configurator-dingo:
@@ -194,6 +198,8 @@ services:
   dingo-3:
     build:
       context: ../../..
+      args:
+        EXTRA_BUILD_TAGS: dingo_debug
     profiles: ["dingo"]
     depends_on:
       configurator-dingo:
@@ -221,6 +227,8 @@ services:
   dingo-relay:
     build:
       context: ../../..
+      args:
+        EXTRA_BUILD_TAGS: dingo_debug
     profiles: ["dingo"]
     depends_on:
       configurator-dingo:
@@ -306,6 +314,8 @@ services:
   dingo-producer:
     build:
       context: ../../..
+      args:
+        EXTRA_BUILD_TAGS: dingo_debug
     profiles: ["conformance"]
     depends_on:
       configurator:
@@ -514,6 +524,8 @@ services:
   dingo-preview:
     build:
       context: ../../..
+      args:
+        EXTRA_BUILD_TAGS: dingo_debug
     profiles: ["koios-parity"]
     image: ${DINGO_IMAGE:-dingo-koios-parity:local}
     restart: unless-stopped
