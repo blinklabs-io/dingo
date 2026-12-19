@@ -16,11 +16,16 @@ package ledger
 
 import (
 	"testing"
+	"time"
 
+	ouroboros "github.com/blinklabs-io/gouroboros"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 )
 
 // A slot battle leaves the local chain on the preferred block B. The active
@@ -120,4 +125,182 @@ func TestHandleEventChainsyncRollbackStillAppliedForLongerPeer(t *testing.T) {
 		f.ls.chain.Tip().Point,
 		"a rollback toward a longer peer chain must still be applied",
 	)
+}
+
+// The whole revert through the chainsync event path: the active peer, already
+// streaming, rolls back to the common ancestor while its tip is the losing
+// block A, then sends A. The local chain stays on the preferred block. The
+// re-intersect case covers the deferred opening rollback, which is applied
+// when the first header (A) leaves our chain at the intersection.
+func TestChainsyncLosingHeaderAfterPeerRollbackKeepsPreferredFork(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	for _, reintersect := range []bool{false, true} {
+		name := "streaming session"
+		if reintersect {
+			name = "re-intersected session"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newBehindPeerFixture(t)
+			localTip := f.ls.chain.Tip()
+			localHeaderTip := f.ls.chain.HeaderTip()
+			ancestor := f.tipAtDepth(1)
+			losingHash := testHashBytes("losing-block-a")
+			losingTip := ochainsync.Tip{
+				Point: ocommon.NewPoint(
+					localTip.Point.Slot,
+					losingHash,
+				),
+				BlockNumber: localTip.BlockNumber,
+			}
+
+			// The peer has already delivered our preferred tip.
+			f.sendHeader(1, "")
+			require.Equal(t, localTip, f.ls.chain.Tip())
+			if reintersect {
+				f.sendChainsync(ChainsyncEvent{SessionReopened: true})
+			}
+
+			f.sendChainsync(ChainsyncEvent{
+				Rollback: true,
+				Point:    ancestor.Point,
+				Tip:      losingTip,
+			})
+			f.sendChainsync(ChainsyncEvent{
+				Point: losingTip.Point,
+				Tip:   losingTip,
+				BlockHeader: mockHeader{
+					hash:        lcommon.NewBlake2b256(losingHash),
+					prevHash:    lcommon.NewBlake2b256(ancestor.Point.Hash),
+					blockNumber: losingTip.BlockNumber,
+					slot:        losingTip.Point.Slot,
+				},
+				BlockNumber: losingTip.BlockNumber,
+				// Ingress verified the header against the current
+				// consensus generation, so fork resolution judges it.
+				HeaderCryptoVerificationGeneration: f.ls.
+					loadConsensusSnapshot().generation,
+			})
+
+			assert.Equal(
+				t,
+				localTip,
+				f.ls.chain.Tip(),
+				"the losing block must not replace the preferred tip",
+			)
+			assert.Equal(t, localHeaderTip, f.ls.chain.HeaderTip())
+			assert.Empty(t, f.ls.chainsyncOpeningRollbacks)
+		})
+	}
+}
+
+// A peer merely behind us on our own chain, within the security parameter,
+// rolls back on its own chain. Its tip is a prefix of ours, so the rollback
+// must not shrink our chain.
+func TestHandleEventChainsyncRollbackKeepsTipForPeerBehindWithinK(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	f := newBehindPeerFixture(t)
+	localTip := f.ls.chain.Tip()
+
+	err := f.ls.handleEventChainsyncRollback(
+		ChainsyncEvent{
+			ConnectionId: f.connId,
+			Point:        f.pointAtDepth(3),
+			Tip:          f.tipAtDepth(2),
+		},
+		nil,
+	)
+	require.NoError(t, err)
+
+	assert.Equal(t, localTip, f.ls.chain.Tip())
+	assert.Equal(t, SyncingChainsyncState, f.ls.chainsyncState)
+	f.requireNoResyncEvent(t)
+}
+
+// After the skipped rollback the peer extends the losing block A with A2,
+// which is longer than our chain. Fork resolution must still find the fork
+// at the common ancestor through the peer's header history and fetch the
+// bodies of A and A2.
+func TestChainsyncLongerForkAfterSkippedRollbackStillResolves(t *testing.T) {
+	t.Parallel()
+
+	f := newBehindPeerFixture(t)
+	type rangeRequest struct{ start, end ocommon.Point }
+	requests := make(chan rangeRequest, 4)
+	f.ls.config.BlockfetchRequestRangeFunc = func(
+		_ ouroboros.ConnectionId,
+		start, end ocommon.Point,
+	) (uint64, error) {
+		requests <- rangeRequest{start: start, end: end}
+		return 1, nil
+	}
+	localTip := f.ls.chain.Tip()
+	ancestor := f.tipAtDepth(1)
+	losingHash := testHashBytes("losing-block-a")
+	losing := mockHeader{
+		hash:        lcommon.NewBlake2b256(losingHash),
+		prevHash:    lcommon.NewBlake2b256(ancestor.Point.Hash),
+		blockNumber: localTip.BlockNumber,
+		slot:        localTip.Point.Slot,
+	}
+	losingTip := ochainsync.Tip{
+		Point:       ocommon.NewPoint(losing.slot, losingHash),
+		BlockNumber: losing.blockNumber,
+	}
+	extendedHash := testHashBytes("losing-block-a-extended")
+	extended := mockHeader{
+		hash:        lcommon.NewBlake2b256(extendedHash),
+		prevHash:    losing.hash,
+		blockNumber: localTip.BlockNumber + 1,
+		slot:        localTip.Point.Slot + 10,
+	}
+	extendedTip := ochainsync.Tip{
+		Point:       ocommon.NewPoint(extended.slot, extendedHash),
+		BlockNumber: extended.blockNumber,
+	}
+
+	generation := f.ls.loadConsensusSnapshot().generation
+
+	f.sendHeader(1, "")
+	f.sendChainsync(ChainsyncEvent{
+		Rollback: true,
+		Point:    ancestor.Point,
+		Tip:      losingTip,
+	})
+	f.sendChainsync(ChainsyncEvent{
+		Point:       losingTip.Point,
+		Tip:         losingTip,
+		BlockHeader: losing,
+		BlockNumber: losing.blockNumber,
+		// Ingress verified the header's crypto against this consensus
+		// generation, which authorizes its producer for fork resolution.
+		HeaderCryptoVerificationGeneration: generation,
+	})
+	require.Equal(t, localTip, f.ls.chain.Tip())
+	require.Empty(t, requests)
+
+	f.sendChainsync(ChainsyncEvent{
+		Point:       extendedTip.Point,
+		Tip:         extendedTip,
+		BlockHeader: extended,
+		BlockNumber: extended.blockNumber,
+
+		HeaderCryptoVerificationGeneration: generation,
+	})
+
+	select {
+	case req := <-requests:
+		assert.Equal(t, losingTip.Point, req.start)
+		assert.Equal(t, extendedTip.Point, req.end)
+	case <-time.After(testutil.AsyncWait):
+		t.Fatal("a longer fork must start a candidate body fetch")
+	}
+	f.requireNoResyncEvent(t)
 }
