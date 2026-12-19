@@ -150,6 +150,24 @@ func (ls *LedgerState) NextEpochElectingPoolStake(
 		return 0, fmt.Errorf("lookup pool stake: %w", headerStateLookupErr(err))
 	}
 	if row == nil || row.TotalStake == 0 {
+		// The snapshot of the current epoch is never pruned, but it can be
+		// empty, and that is a gap in the ledger rather than a fact about
+		// the pool.
+		total, err := ls.ledgerDB().GetTotalActiveStake(
+			snapshotEpoch,
+			models.PoolStakeSnapshotTypeMark,
+			nil,
+		)
+		if err != nil {
+			return 0, fmt.Errorf("lookup total active stake: %w", err)
+		}
+		if total == 0 {
+			return 0, fmt.Errorf(
+				"%w: epoch %d mark snapshot is empty",
+				ErrLeaderStakeSnapshotUnavailable,
+				snapshotEpoch,
+			)
+		}
 		return 0, fmt.Errorf(
 			"%w: pool has no stake in the mark snapshot of epoch %d",
 			ErrLeaderStakeSnapshotUnavailable,

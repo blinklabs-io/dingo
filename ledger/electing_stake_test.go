@@ -157,6 +157,22 @@ func TestNextEpochElectingPoolStakeReadsTheMarkSnapshotOfTheLedgerEpoch(
 
 	_, err = ls.NextEpochElectingPoolStake(6, electingTestPool(2))
 	require.ErrorIs(t, err, ErrLeaderStakeSnapshotUnavailable)
+	require.ErrorContains(t, err, "pool has no stake")
+}
+
+// An empty mark snapshot is a gap in the ledger, not evidence about the pool,
+// so its error must not read as the pool being absent from it.
+func TestNextEpochElectingPoolStakeReportsAnEmptySnapshot(t *testing.T) {
+	t.Parallel()
+	ls, db := newEligibilityTestLedger(t, nil)
+	pool := electingTestPool(1)
+	seedPoolStakeSnapshotOfType(
+		t, db, 4, models.PoolStakeSnapshotTypeMark, pool[:], 700, 0,
+	)
+
+	_, err := ls.NextEpochElectingPoolStake(6, pool)
+	require.ErrorIs(t, err, ErrLeaderStakeSnapshotUnavailable)
+	require.ErrorContains(t, err, "mark snapshot is empty")
 }
 
 // The caller names the epoch it classified as the next one. A ledger that has
