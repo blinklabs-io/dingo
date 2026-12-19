@@ -28,6 +28,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/internal/safedecode"
+	"github.com/blinklabs-io/dingo/ledger/forging"
 	"github.com/blinklabs-io/dingo/utxoref"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger"
@@ -290,6 +291,7 @@ func (ls *LedgerState) applyEndorserBlockWithReservation(
 	// (the first array element) for the transaction-offset entry.
 	txs := make([]lcommon.Transaction, len(rawTxs))
 	bodyCbors := make([][]byte, len(rawTxs))
+	txSizes := make([]uint64, len(rawTxs))
 	for i, raw := range rawTxs {
 		txCbor, elems, err := decodeEndorserTxEnvelope(raw)
 		if err != nil {
@@ -318,6 +320,7 @@ func (ls *LedgerState) applyEndorserBlockWithReservation(
 		}
 		txs[i] = tx
 		bodyCbors[i] = []byte(elems[0])
+		txSizes[i] = uint64(len(txCbor))
 	}
 	if reserved != nil {
 		*reserved = endorserBlockStorageSpan(txs)
@@ -375,6 +378,7 @@ func (ls *LedgerState) applyEndorserBlockWithReservation(
 		contextSlot,
 		offsets,
 		txs,
+		txSizes,
 		keepIndexes,
 	)
 	if err != nil {
@@ -440,12 +444,16 @@ func (ls *LedgerState) validateAndApplyEndorserBlockTransactions(
 	contextSlot *uint64,
 	offsets *database.BlockIngestionResult,
 	txs []lcommon.Transaction,
+	txSizes []uint64,
 	indexes []int,
 ) (int, uint64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, 0, err
 	}
 	snapshot := ls.txValidationSnapshot()
+	capacity := forging.NewLeiosClosureCapacityValidator(
+		snapshot.currentPParams,
+	)
 	selected := make([]lcommon.Transaction, len(indexes))
 	for i, index := range indexes {
 		selected[i] = txs[index]
@@ -557,6 +565,39 @@ func (ls *LedgerState) validateAndApplyEndorserBlockTransactions(
 					err,
 				)
 			}
+		}
+
+		// The closure is bounded as a whole by the size, execution-unit and
+		// reference-script parameters. The reference measure counts a
+		// reference script per input without distinct, and this view leaves
+		// consumedUtxos unset so an input an earlier closure transaction
+		// spent still resolves from created, as the tolerated cross-closure
+		// double consume requires.
+		measureView := &LedgerView{
+			ctx:             ctx,
+			txn:             txn,
+			ls:              ls,
+			intraBlockUtxos: created,
+		}
+		refScriptBytes, err := lcommon.ConsumedReferenceScriptSize(
+			tx, measureView,
+		)
+		if faultErr := storageFaultOrErr(measureView, err); faultErr != nil {
+			return 0, 0, fmt.Errorf(
+				"measure endorser tx %d reference scripts: %w",
+				idx,
+				faultErr,
+			)
+		}
+		if err := capacity.AddTransaction(
+			txSizes[idx], tx, refScriptBytes,
+		); err != nil {
+			return 0, 0, &leiosEndorserBlockValidationError{err: fmt.Errorf(
+				"%w: endorser tx %d: %w",
+				ErrInvalidLeiosEndorserBlockTransactions,
+				idx,
+				err,
+			)}
 		}
 
 		delta := NewLedgerDelta(

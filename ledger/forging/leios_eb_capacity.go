@@ -320,3 +320,34 @@ func (v *LeiosEBCapacityValidator) AddTransaction(
 	}
 	return nil
 }
+
+// NewLeiosClosureCapacityValidator creates a validator for the closure of a
+// certified endorser block, which is chain data the network already
+// accepted. It enforces maxEndorserBlockTxsSize, maxEndorserBlockExUnits and
+// maxRefScriptSizePerEndorserBlock, memory and steps separately. A bound of
+// zero is not enforced: the parameter structure cannot tell an unset bound
+// from a zero one, and a chain whose parameters omit the endorser-block
+// limits must still apply its certified closures. Parameters that are not
+// Dijkstra's carry no bounds, so nothing is enforced for them.
+func NewLeiosClosureCapacityValidator(
+	pparams lcommon.ProtocolParameters,
+) *LeiosEBCapacityValidator {
+	caps := leiosEBCaps{
+		aggregateBounded:  true,
+		maxExUnits:        lcommon.ExUnits{Memory: math.MaxInt64, Steps: math.MaxInt64},
+		maxRefScriptBytes: math.MaxUint64,
+	}
+	if pp, ok := pparams.(*dijkstra.DijkstraProtocolParameters); ok && pp != nil {
+		caps.maxBytes = uint64(pp.MaxEndorserBlockTxsSize)
+		if pp.MaxEndorserBlockExUnits.Memory > 0 {
+			caps.maxExUnits.Memory = pp.MaxEndorserBlockExUnits.Memory
+		}
+		if pp.MaxEndorserBlockExUnits.Steps > 0 {
+			caps.maxExUnits.Steps = pp.MaxEndorserBlockExUnits.Steps
+		}
+		if pp.MaxRefScriptSizePerEndorserBlock > 0 {
+			caps.maxRefScriptBytes = uint64(pp.MaxRefScriptSizePerEndorserBlock)
+		}
+	}
+	return &LeiosEBCapacityValidator{capacity: leiosEBCapacity{caps: caps}}
+}
