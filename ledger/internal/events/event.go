@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package ledger
+package events
 
 import (
 	"encoding/json"
@@ -126,12 +126,12 @@ type ChainsyncEvent struct {
 	// InvalidatePeerHeaderHistory removes this point and its dependent suffix
 	// from the ingress owner's observed-header ancestry.
 	InvalidatePeerHeaderHistory func()
-	// peerHeaderHistoryReplay identifies a buffered event whose history was
+	// HistoryReplay identifies a buffered event whose history was
 	// recorded before it was detached from the replay queue.
-	peerHeaderHistoryReplay bool
-	BlockNumber             uint64
-	Type                    uint // Block or header type ID
-	Rollback                bool // Set to true for a Rollback event
+	HistoryReplay bool
+	BlockNumber   uint64
+	Type          uint // Block or header type ID
+	Rollback      bool // Set to true for a Rollback event
 	// SessionReopened marks an in-place re-intersect of a live connection. It
 	// carries no header or point: the connection's next rollback opens a new
 	// session, as on a fresh connection, so a rollback to a point our chain
@@ -139,9 +139,9 @@ type ChainsyncEvent struct {
 	SessionReopened bool
 }
 
-// ChainsyncAwaitReplyEvent is emitted when a chainsync peer explicitly reports
+// AwaitReplyEvent is emitted when a chainsync peer explicitly reports
 // it has no additional headers to send right now.
-type ChainsyncAwaitReplyEvent struct {
+type AwaitReplyEvent struct {
 	ConnectionId ouroboros.ConnectionId
 }
 
@@ -152,9 +152,9 @@ type LedgerErrorEvent struct {
 	Point     ocommon.Point // Chain point where the error occurred, if applicable
 }
 
-// PoolStateRestoredEvent is emitted after pool state is restored during a rollback.
+// PoolRestoredEvent is emitted after pool state is restored during a rollback.
 // Subscribers (like peer providers) can use this to invalidate cached pool data.
-type PoolStateRestoredEvent struct {
+type PoolRestoredEvent struct {
 	Slot uint64 // The slot to which pool state was restored
 }
 
@@ -213,18 +213,18 @@ type UtxoEvent struct {
 	EffectiveSlot uint64
 }
 
-// ConnectionClosedEvent is emitted by the node layer when a connection closes.
+// ConnClosedEvent is emitted by the node layer when a connection closes.
 // Ledger subscribes to this ledger-owned event type instead of connmanager directly,
 // so ledger/ does not need to import connmanager/.
-type ConnectionClosedEvent struct {
+type ConnClosedEvent struct {
 	ConnectionId ouroboros.ConnectionId
 	Error        error
 }
 
-// ConnectionRecycleRequestedEvent is emitted by the ledger when a peer
+// RecycleEvent is emitted by the ledger when a peer
 // connection must be replaced. Node wiring translates this to a connmanager
 // recycle request, keeping ledger/ free of connmanager/ imports.
-type ConnectionRecycleRequestedEvent struct {
+type RecycleEvent struct {
 	ConnectionId ouroboros.ConnectionId
 	Reason       string
 }

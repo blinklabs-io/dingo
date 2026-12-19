@@ -3533,7 +3533,7 @@ func (ls *LedgerState) replayBufferedHeaderEvents(
 			ls.rejectBufferedHeaderEvents(events[i:], pending)
 			return nil
 		}
-		evt.peerHeaderHistoryReplay = true
+		evt.HistoryReplay = true
 		if err := ls.handleEventChainsyncBlockHeaderWithPending(evt, pending); err != nil {
 			ls.rejectBufferedHeaderEvents(events[i+1:], pending)
 			return err
@@ -5125,7 +5125,7 @@ func (ls *LedgerState) handleEventChainsyncBlockHeaderWithPending(
 	admissionResolved := false
 	defer func() {
 		if !admissionResolved {
-			if e.peerHeaderHistoryReplay {
+			if e.HistoryReplay {
 				ls.removePeerHeaderHistoryFrom(
 					connIdKey(e.ConnectionId),
 					e.Point,

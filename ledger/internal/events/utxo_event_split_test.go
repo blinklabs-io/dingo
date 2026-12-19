@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package ledger
+package events
 
 import (
 	"bytes"
@@ -44,7 +44,7 @@ func TestSplitUtxoEventBoundsEveryPartAndKeepsEveryOutput(t *testing.T) {
 	}
 	evt.Removed = []models.UtxoId{{Hash: bytes.Repeat([]byte{3}, 32)}}
 
-	parts := splitUtxoEvent(evt)
+	parts := Split(evt)
 	require.Greater(t, len(parts), 3)
 	var added, removed int
 	for _, p := range parts {
@@ -61,5 +61,5 @@ func TestSplitUtxoEventBoundsEveryPartAndKeepsEveryOutput(t *testing.T) {
 	require.Len(t, parts[0].Removed, 1, "removals apply first")
 
 	small := UtxoEvent{Added: evt.Added[len(evt.Added)-3:]}
-	require.Equal(t, []UtxoEvent{small}, splitUtxoEvent(small))
+	require.Equal(t, []UtxoEvent{small}, Split(small))
 }
