@@ -441,6 +441,25 @@ func (w *Writer) CatchUp(ctx context.Context) error {
 	}
 }
 
+// ObserveTips reports the persisted tip against the ledger's to the observer
+// without indexing anything, so work that runs before the first pass shows
+// the lag the pass will close.
+func (w *Writer) ObserveTips(ctx context.Context) error {
+	if w.observe == nil {
+		return nil
+	}
+	tip, err := w.store.Tip(nil)
+	if err != nil {
+		return fmt.Errorf("read indexer tip: %w", err)
+	}
+	target, err := w.src.LedgerTip(ctx)
+	if err != nil {
+		return fmt.Errorf("read ledger tip: %w", err)
+	}
+	w.observe(tip, target)
+	return nil
+}
+
 // step indexes one batch and reports whether the IndexerDB is at the ledger's
 // tip.
 func (w *Writer) step(ctx context.Context) (bool, error) {

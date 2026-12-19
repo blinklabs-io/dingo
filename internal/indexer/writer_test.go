@@ -893,3 +893,24 @@ func TestCatchUpReportsTipsBeforeTheFirstBatchCommits(t *testing.T) {
 		"lag must be reported before any batch has committed")
 	require.Equal(t, chain.canonical[2].Hash, reported[0].Point.Hash)
 }
+
+func TestObserveTipsReportsWithoutIndexing(t *testing.T) {
+	t.Parallel()
+	store := newTestStore(t)
+	chain := newFakeChain(3, "a")
+	idx := &syncRowIndexer{}
+	var tips []indexerdb.Tip
+	var ledgers []ochainsync.Tip
+	w := NewWriter(store, chain, idx, nil, 10).
+		WithObserve(func(tip indexerdb.Tip, ledger ochainsync.Tip) {
+			tips = append(tips, tip)
+			ledgers = append(ledgers, ledger)
+		})
+	require.NoError(t, w.ObserveTips(t.Context()))
+	require.Len(t, tips, 1)
+	require.True(t, tips[0].IsZero())
+	require.Equal(t, chain.canonical[2].Hash, ledgers[0].Point.Hash)
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	require.Empty(t, idx.indexed, "observing must not index a block")
+}
