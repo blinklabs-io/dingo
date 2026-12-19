@@ -384,8 +384,9 @@ func measureTurboCase(
 // machine grew, which an evaluation shorter than a collection cycle would
 // otherwise leave unmeasured.
 //
-// The machine is new because a machine that has already evaluated the
-// program keeps its grown arenas, and reusing them would hide that memory.
+// The machine is new, and holds no pooled env chunks, because a machine
+// that has already evaluated the program keeps its grown arenas, and reusing
+// them would hide that memory.
 //
 // The result is an approximation with known bounds:
 //   - It can over-report by the objects allocated during one cycle's mark
@@ -414,6 +415,12 @@ func measureTurboPeakHeap(tc turboCase, programBytes []byte) (uint64, error) {
 	}
 	previous := debug.SetGCPercent(1)
 	defer debug.SetGCPercent(previous)
+	// The evaluator pools a new machine's env chunks process-wide when its
+	// first run ends, and the next new machine takes them, so this machine
+	// would reuse chunks an earlier evaluation grew without counting them. A
+	// sync.Pool keeps its contents through one collection and drops them at
+	// the second.
+	runtime.GC()
 	runtime.GC()
 
 	baselineSample := []metrics.Sample{{Name: liveHeapMetric}}

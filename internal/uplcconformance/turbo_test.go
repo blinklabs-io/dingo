@@ -16,7 +16,9 @@ package uplcconformance
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -576,6 +578,51 @@ func TestMeasureTurboCaseMemoryCountsMachineArenas(t *testing.T) {
 		t.Fatalf("memory = %d bytes, want the arena memory a fresh evaluation needs", got)
 	}
 	requireSameMemory(t, samples)
+}
+
+func TestMeasureTurboPeakHeapIgnoresPooledArenas(t *testing.T) {
+	// Not t.Parallel: measures process-wide heap and changes the GC percent.
+	// The evaluator returns a new machine's env chunks to a process-wide
+	// pool when its first run ends, and the next new machine takes them. A
+	// measurement that let its machine take chunks pooled by an earlier
+	// evaluation would not count about 400 KiB this program needs.
+	tc := turboCase{version: lang.LanguageVersionV2, protocolMajor: 8}
+	flat := flatForBody(t, recursionBody(1000))
+	unpooled, err := measureTurboPeakHeap(tc, flat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	program, err := syn.Decode[syn.DeBruijn](flat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := cek.PrepareDecodedProgram(program, syn.ProgramContext{
+		LedgerLanguage: tc.version,
+		ProtocolMajor:  uint(tc.protocolMajor),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	machine := newTurboMachine(tc)
+	machine.ExBudget = cek.ExBudget{Cpu: math.MaxInt64, Mem: math.MaxInt64}
+	if _, err := cek.RunPreparedScriptContext(
+		context.Background(),
+		machine,
+		prepared,
+	); err != nil {
+		t.Fatal(err)
+	}
+	afterPooling, err := measureTurboPeakHeap(tc, flat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterPooling*10 < unpooled*9 {
+		t.Fatalf(
+			"memory after an earlier evaluation = %d bytes, want about the %d bytes measured without one",
+			afterPooling,
+			unpooled,
+		)
+	}
 }
 
 func TestMeasureTurboCaseMemoryCountsEvaluationShorterThanCycle(t *testing.T) {
