@@ -15,16 +15,19 @@
 package blockfrost
 
 import (
+	"bytes"
 	"encoding/json"
 	"io/fs"
 	"maps"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/gouroboros/ledger/alonzo"
+	"github.com/blinklabs-io/plutigo/lang"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -76,4 +79,67 @@ func TestProtocolParamsCostModelsNamedByParameter(t *testing.T) {
 	assert.InDelta(t, 197209, plutusV1["addInteger-cpu-arguments-intercept"], 0)
 	assert.InDelta(t, 4, plutusV1["blake2b_256-memory-arguments"], 0)
 	assert.InDelta(t, 3345831, plutusV1["verifyEd25519Signature-cpu-arguments-intercept"], 0)
+}
+
+// TestCostModelsNamedKeepModelOrder requires each named cost model to list its
+// parameters in the order of the ledger's list, as Blockfrost does. Clients
+// such as PyCardano rebuild the PlutusV2 and PlutusV3 lists from the key order
+// of cost_models to compute the script data hash, and alphabetical order
+// differs from model order for both.
+func TestCostModelsNamedKeepModelOrder(t *testing.T) {
+	t.Parallel()
+	models := map[uint][]int64{}
+	for version, names := range map[uint][]string{
+		0: lang.CostModelParamNamesV1,
+		1: lang.CostModelParamNamesV2,
+		2: lang.CostModelParamNamesV3,
+	} {
+		values := make([]int64, len(names)+1)
+		for i := range values {
+			values[i] = int64(i)
+		}
+		models[version] = values
+	}
+	encoded, err := json.Marshal(costModelsNamed(models))
+	require.NoError(t, err)
+
+	dec := json.NewDecoder(bytes.NewReader(encoded))
+	expectDelim := func(want json.Delim) {
+		tok, err := dec.Token()
+		require.NoError(t, err)
+		require.Equal(t, want, tok)
+	}
+	expectDelim('{')
+	var languages []string
+	for dec.More() {
+		tok, err := dec.Token()
+		require.NoError(t, err)
+		language, ok := tok.(string)
+		require.True(t, ok)
+		languages = append(languages, language)
+		expectDelim('{')
+		var keys []string
+		var values []int64
+		for dec.More() {
+			tok, err := dec.Token()
+			require.NoError(t, err)
+			key, ok := tok.(string)
+			require.True(t, ok)
+			var value int64
+			require.NoError(t, dec.Decode(&value))
+			keys = append(keys, key)
+			values = append(values, value)
+		}
+		expectDelim('}')
+		names := costModelParamNames(map[string]uint{
+			"PlutusV1": 0, "PlutusV2": 1, "PlutusV3": 2,
+		}[language])
+		want := append(slices.Clone(names), strconv.Itoa(len(names)))
+		assert.Equal(t, want, keys, "%s parameter order", language)
+		for i, value := range values {
+			assert.Equal(t, int64(i), value, "%s value %d", language, i)
+		}
+	}
+	expectDelim('}')
+	assert.Equal(t, []string{"PlutusV1", "PlutusV2", "PlutusV3"}, languages)
 }
