@@ -789,13 +789,24 @@ func ParseSnapShots(data cbor.RawMessage) (*ParsedSnapShots, error) {
 
 // parseSnapShot decodes a single SnapShot.
 // SnapShot = [Stake, Delegations, PoolParams] or
-// [StakeWithPool, PoolParams].
+// [StakeWithPool, PoolParams], optionally inside the wrapper record the
+// newer ledger uses for each snapshot position.
 func parseSnapShot(
 	data []byte,
 ) (*ParsedSnapShot, error) {
 	snap, err := decodeRawArray(data)
 	if err != nil {
 		return nil, fmt.Errorf("decoding SnapShot: %w", err)
+	}
+	// The newer ledger wraps each snapshot in a record of its own: the
+	// mark, set and go positions carry [SnapShot, ...], where the fields
+	// after the snapshot (epoch, committee) are not stake data. The wrapped
+	// SnapShot is [StakeWithPool, PoolParams], the compact shape below.
+	if len(snap) > 0 && len(snap[0]) > 0 && snap[0][0]>>5 == 4 {
+		snap, err = decodeRawArray(snap[0])
+		if err != nil {
+			return nil, fmt.Errorf("decoding wrapped SnapShot: %w", err)
+		}
 	}
 	if len(snap) < 2 {
 		return nil, fmt.Errorf(

@@ -1004,6 +1004,14 @@ func (s *Store) saveRewardStakeInputDelta(
 	for _, ref := range keys {
 		refs = append(refs, ref)
 	}
+	// Map order scatters the historical credential index's leaf access.
+	// Keep neighboring credentials together for both reads and span writes.
+	slices.SortFunc(refs, func(a, b models.StakeCredentialRef) int {
+		if a.Tag != b.Tag {
+			return int(a.Tag) - int(b.Tag)
+		}
+		return bytes.Compare(a.Key, b.Key)
+	})
 	if err := s.deleteRewardStakeInputEpoch(ctx, db, epoch); err != nil {
 		return err
 	}
