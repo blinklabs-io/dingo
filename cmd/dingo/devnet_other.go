@@ -30,3 +30,8 @@ func prepareDevnetChild(_ *exec.Cmd) {}
 func signalDevnetChild(process *os.Process, _ os.Signal) error {
 	return process.Kill()
 }
+
+// devnetPrivateDirectory reports whether info is a directory. Windows reports
+// every directory as mode 0777 and has no owner UID to compare, so the mode
+// and ownership checks of the Unix build do not apply.
+func devnetPrivateDirectory(info os.FileInfo) bool { return info.IsDir() }

@@ -136,15 +136,28 @@ docker run -d --name "$name" \
   -v "$work/cfg:/etc/dmq" \
   ubuntu:24.04 sleep infinity >/dev/null
 
+# devnet_socket prints the node socket path the devnet command wrote into the
+# configuration of the state directory given as its argument. The socket lives
+# in the state directory, or in a fallback directory when that path is long.
+devnet_socket() {
+  sed -n 's/^socketPath: //p' "$1/dingo.yaml" 2>/dev/null || true
+}
+
 echo "== starting dingo's devnet (network magic $devnet_magic)"
+# The faucet is not under test, and its fixed port would collide with another
+# devnet on the host.
 docker exec -d "$name" sh -c \
-  'mkdir -p /data && cd /data && /opt/bin/dingo devnet --data-dir /data/state > /data/dingo.log 2>&1'
+  'mkdir -p /data && cd /data && /opt/bin/dingo devnet --data-dir /data/state --faucet-address= > /data/dingo.log 2>&1'
+devnet_sock=""
 for _ in $(seq 1 60); do
-  if docker exec "$name" test -S /data/dingo.socket; then break; fi
+  devnet_sock="$(docker exec "$name" sed -n 's/^socketPath: //p' /data/state/dingo.yaml 2>/dev/null || true)"
+  if [ -n "$devnet_sock" ] && docker exec "$name" test -S "$devnet_sock"; then break; fi
   sleep 1
 done
-docker exec "$name" test -S /data/dingo.socket \
-  || { echo "dingo did not open its socket" >&2; exit 1; }
+if [ -z "$devnet_sock" ] || ! docker exec "$name" test -S "$devnet_sock"; then
+  echo "dingo did not open its socket" >&2
+  exit 1
+fi
 docker cp "$name:/data/state/cardano/keys/." "$work/keys/"
 chmod 600 "$work"/keys/*
 docker exec "$name" cp /data/state/cardano/shelley-genesis.json \
@@ -179,7 +192,7 @@ echo "== starting dmq-node (DMQ network magic $dmq_magic)"
 docker exec -d "$name" sh -c \
   "/opt/dmq/dmq-node --host-addr 0.0.0.0 --port 3141 \
      --dmq-network-magic $dmq_magic --cardano-network-magic $devnet_magic \
-     --cardano-node-socket /data/dingo.socket --local-socket /data/dmq.sock \
+     --cardano-node-socket $devnet_sock --local-socket /data/dmq.sock \
      -c /etc/dmq/config.json -t /etc/dmq/topology.json > /data/dmq.log 2>&1"
 for _ in $(seq 1 60); do
   if (echo > "/dev/tcp/127.0.0.1/$node_port") 2>/dev/null; then break; fi
@@ -203,14 +216,19 @@ start_node() {
   # turned on in the written configuration instead, and the node restarted.
   # exec makes the subshell the node, so $! is the node's own process ID.
   (cd "$node_dir" && exec "$work/bin/dingo-host" devnet \
-    --data-dir "$node_dir/state" > "$node_dir/devnet.log" 2>&1) &
+    --data-dir "$node_dir/state" --faucet-address= \
+    > "$node_dir/devnet.log" 2>&1) &
   devnet_pid=$!
+  node_sock=""
   for _ in $(seq 1 60); do
-    if [ -S "$node_dir/dingo.socket" ]; then break; fi
+    node_sock="$(devnet_socket "$node_dir/state")"
+    if [ -n "$node_sock" ] && [ -S "$node_sock" ]; then break; fi
     sleep 1
   done
-  [ -S "$node_dir/dingo.socket" ] \
-    || { echo "the devnet node did not start" >&2; exit 1; }
+  if [ -z "$node_sock" ] || [ ! -S "$node_sock" ]; then
+    echo "the devnet node did not start" >&2
+    exit 1
+  fi
   # A job the shell runs in the background may ignore SIGINT, so it is
   # stopped with SIGTERM; the command waits for its node, then exits.
   kill -TERM "$devnet_pid"

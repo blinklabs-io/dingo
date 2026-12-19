@@ -34,6 +34,7 @@ type leiosValidationReuse struct {
 func newLeiosValidationReuse(
 	header ledger.BlockHeader,
 	basis []byte,
+	rankingTxs [][]byte,
 	txs [][]byte,
 ) *leiosValidationReuse {
 	h := sha256.New()
@@ -47,10 +48,13 @@ func newLeiosValidationReuse(
 	writeBytes(basis)
 	for _, value := range []uint64{
 		header.SlotNumber(), header.BlockNumber(), uint64(header.Era().Id),
-		uint64(len(txs)),
+		uint64(len(rankingTxs)), uint64(len(txs)),
 	} {
 		binary.BigEndian.PutUint64(size[:], value)
 		_, _ = h.Write(size[:])
+	}
+	for _, raw := range rankingTxs {
+		writeBytes(raw)
 	}
 	for _, raw := range txs {
 		writeBytes(raw)

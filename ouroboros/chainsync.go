@@ -100,6 +100,12 @@ const (
 	// rollback we cannot safely follow. This prevents full-duplex reconnects
 	// from immediately re-entering the same rollback loop.
 	chainsyncDivergentPeerCooldown = 2 * time.Minute
+
+	// chainsyncForecastNoWorkMaxRepeats is how many forecast-horizon resyncs
+	// in a row may stop at the same header as the previous one before the peer
+	// is denied. An honest peer's replay moves the stopping header, so this
+	// only bounds a replay that cannot.
+	chainsyncForecastNoWorkMaxRepeats = 3
 )
 
 type chainsyncHeaderAdmissionFunc func(
@@ -187,6 +193,25 @@ func (o *Ouroboros) scheduleHeaderResync(
 	onset time.Time,
 	reason string,
 ) bool {
+	return o.scheduleHeaderResyncChoosing(
+		connId,
+		onset,
+		func() string { return reason },
+	)
+}
+
+// scheduleHeaderResyncChoosing arms a recovery timer like scheduleHeaderResync,
+// but takes the reason from chooseReason, which runs only when this call arms
+// the timer and while the schedule is still protected by futureHeaderResyncMu.
+// A caller whose reason depends on state it advances per resync therefore
+// advances it exactly once per resync that is armed, never for a call that a
+// pending or fired marker or a closed connection turns away. chooseReason must
+// not call back into the schedule.
+func (o *Ouroboros) scheduleHeaderResyncChoosing(
+	connId ouroboros.ConnectionId,
+	onset time.Time,
+	chooseReason func() string,
+) bool {
 	if o.chainsyncScheduleAt == nil || o.eventBus == nil || onset.IsZero() {
 		return false
 	}
@@ -209,7 +234,7 @@ func (o *Ouroboros) scheduleHeaderResync(
 		}
 		current.cancel()
 	}
-	scheduled := &scheduledChainsyncResync{onset: onset, reason: reason}
+	scheduled := &scheduledChainsyncResync{onset: onset}
 	// A timer whose onset is already due may invoke its callback before the
 	// scheduler returns. Arm publication only after the marker and cancel
 	// function are installed, or that callback can observe no current timer and
@@ -260,6 +285,9 @@ func (o *Ouroboros) scheduleHeaderResync(
 		o.futureHeaderResyncMu.Unlock()
 		return false
 	}
+	// The timer callback reads the reason only after armed closes, and
+	// cancelPendingIngressPromotionResync reads it under the same lock.
+	scheduled.reason = chooseReason()
 	close(armed)
 	o.futureHeaderResyncMu.Unlock()
 	return true
@@ -1163,6 +1191,7 @@ func chainsyncResyncDeniesPeer(reason string) bool {
 		event.ChainsyncResyncReasonForkResolutionExceedsK,
 		event.ChainsyncResyncReasonRollbackExceedsMithril,
 		event.ChainsyncResyncReasonDeferredHeaderValidationFailure,
+		event.ChainsyncResyncReasonForecastHorizonNoProgress,
 		event.ChainsyncResyncReasonPeerTipBehindMithril:
 		return true
 	default:
@@ -3738,10 +3767,16 @@ func (o *Ouroboros) admitChainsyncHeader(
 			"slot", blockSlot,
 			"connection_id", ctx.ConnectionId.String(),
 		)
-		o.scheduleHeaderResync(
+		blockNumber := e.BlockHeader.BlockNumber()
+		o.scheduleHeaderResyncChoosing(
 			ctx.ConnectionId,
 			time.Now(),
-			event.ChainsyncResyncReasonForecastHorizonNoWork,
+			func() string {
+				if o.forecastNoWorkStalled(ctx.ConnectionId, blockNumber) {
+					return event.ChainsyncResyncReasonForecastHorizonNoProgress
+				}
+				return event.ChainsyncResyncReasonForecastHorizonNoWork
+			},
 		)
 		return false, nil
 	}
@@ -3803,6 +3838,48 @@ func (o *Ouroboros) admitChainsyncHeader(
 		return false, nil
 	}
 	return true, nil
+}
+
+// forecastNoWorkStalled records one armed forecast-horizon resync for connId
+// whose header at blockNumber hit the horizon with no local work to advance
+// it, and reports whether the resyncs form a replay loop. Each such resync
+// re-intersects the peer at a local point and replays its headers, so the
+// stopping header is the same block again unless the replay made progress. A
+// peer whose chain forks from ours deeper than k can never be adopted, so no
+// number of replays moves that header.
+//
+// Two stops belong to the same stalled run only when they stop at the same
+// block number as the immediately preceding stop. Any other number, higher or
+// lower, starts a new run: a peer that rolls back below an earlier stop and
+// then serves ascending headers is advancing, not replaying one header.
+func (o *Ouroboros) forecastNoWorkStalled(
+	connId ouroboros.ConnectionId,
+	blockNumber uint64,
+) bool {
+	o.chainsyncReintersectMu.Lock()
+	defer o.chainsyncReintersectMu.Unlock()
+	run, ok := o.chainsyncForecastNoWork[connId]
+	if !ok || blockNumber != run.blockNumber {
+		o.chainsyncForecastNoWork[connId] = forecastNoWorkRun{
+			blockNumber: blockNumber,
+		}
+		return false
+	}
+	run.repeats++
+	if run.repeats > chainsyncForecastNoWorkMaxRepeats {
+		delete(o.chainsyncForecastNoWork, connId)
+		return true
+	}
+	o.chainsyncForecastNoWork[connId] = run
+	return false
+}
+
+// forecastNoWorkRun is a connection's forecast-horizon resync history: the
+// block of the latest armed stop and how many armed resyncs in a row have
+// stopped at that same block.
+type forecastNoWorkRun struct {
+	blockNumber uint64
+	repeats     int
 }
 
 // shouldPublishChainsyncToLedger reports whether headers from connId should

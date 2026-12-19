@@ -150,6 +150,18 @@ func ogmiosQueryName(query any) string {
 				return "rewardinfo"
 			case *olocalstatequery.ShelleyDebugChainDepStateQuery:
 				return "chaindep"
+			case *olocalstatequery.ShelleyConstitutionQuery:
+				return "constitution"
+			case *olocalstatequery.ShelleyCommitteeMembersStateQuery:
+				return "committee"
+			case *olocalstatequery.ShelleyGovStateQuery:
+				return "govstate"
+			case *olocalstatequery.ShelleyDRepDelegationsQuery:
+				return "drepdelegs"
+			case *olocalstatequery.ShelleyDRepStateQuery:
+				return "drepstate"
+			case *olocalstatequery.ShelleyDRepStakeDistrQuery:
+				return "drepdistr"
 			}
 			return "epoch"
 		}

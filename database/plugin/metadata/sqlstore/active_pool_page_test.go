@@ -16,6 +16,7 @@ package sqlstore
 
 import (
 	"bytes"
+	"context"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -456,6 +457,11 @@ INSERT INTO vote_delegation (
 			row.certificate, row.certificate*10)
 		require.NoError(t, err)
 	}
+	// Rows written directly skip the store's writers; record each account's
+	// delegation position the way the migration backfill does.
+	require.NoError(t, store.refreshDRepDelegationPositions(
+		context.Background(), store.writeDB, []models.StakeCredentialRef{{Key: early}, {Key: late}},
+	))
 	predefined := uint64(models.DrepTypeAlwaysAbstain)
 	for _, test := range []struct {
 		order string
@@ -511,6 +517,11 @@ INSERT INTO vote_delegation (
 			row.certID, row.slot)
 		require.NoError(t, err)
 	}
+	// Rows written directly skip the store's writers; record each account's
+	// delegation position the way the migration backfill does.
+	require.NoError(t, store.refreshDRepDelegationPositions(
+		context.Background(), store.writeDB, []models.StakeCredentialRef{{Key: first}, {Key: second}, {Key: third}},
+	))
 	predefined := uint64(models.DrepTypeAlwaysNoConfidence)
 	for _, test := range []struct {
 		order string

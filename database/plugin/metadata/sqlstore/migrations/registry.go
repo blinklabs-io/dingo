@@ -134,6 +134,7 @@ const (
 	addressTransactionReferenceOnlySchemaRelease        = "address-transaction-reference-only"
 	assetMintBurnEmptyNameSchemaRelease                 = "asset-mint-burn-empty-name"
 	redeemerDataSchemaRelease                           = "redeemer-data-hash-index"
+	accountDRepDelegationPositionSchemaRelease          = "account-drep-delegation-position"
 )
 
 const mithrilRewardRepairPendingKey = "mithril_reward_repair_pending"
@@ -676,9 +677,14 @@ func registryForDialect(dialect string) ([]Migration, error) {
 			migration.Backfill = appliedTransactionBlockIdentityBackfill(dialect)
 			migration.BatchSize = appliedTransactionBlockIdentityBatchSize
 		}
+		if version.Name == accountDRepDelegationPositionSchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = accountDRepDelegationPositionBackfill
+			migration.BatchSize = accountDRepDelegationPositionBatchSize
+		}
 		if version.Name == assetHoldingDeletedSlotSchemaRelease {
 			migration.BackfillRevision = "1"
-			migration.Backfill = assetHoldingDeletedSlotBackfill
+			migration.Backfill = assetHoldingDeletedSlotBackfill(dialect)
 			migration.BatchSize = assetHoldingDeletedSlotBatchSize
 		}
 		if version.Name == drepVotingPowerSchemaRelease {

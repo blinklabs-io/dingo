@@ -538,7 +538,11 @@ RETURNING id`,
 		db,
 		certificate,
 		certificateID,
-		slot,
+		accountCertificatePosition{
+			slot:       slot,
+			blockIndex: uint64(blockIndex),
+			certIndex:  uint64(certIndex),
+		},
 		deposit,
 		protocolMajor,
 	)
@@ -562,10 +566,11 @@ func (s *Store) applyAccountCertificate(
 	db queryer,
 	certificate lcommon.Certificate,
 	certificateID uint,
-	slot uint64,
+	position accountCertificatePosition,
 	deposit *uint64,
 	protocolMajor uint64,
 ) (uint, *models.StakeCredentialRef, error) {
+	slot := position.slot
 	var (
 		stakeCredential lcommon.Credential
 		table           string
@@ -668,6 +673,15 @@ func (s *Store) applyAccountCertificate(
 		ctx, db, tag, key, slot, state,
 	); err != nil {
 		return 0, nil, err
+	}
+	// Certificates apply in chain order, so this one is the newest
+	// delegation of the account, and it is to the DRep the account is now on.
+	if changesDrepDelegation && isPredefinedDRepType(newDrepType) {
+		if err := s.setDRepDelegationPosition(
+			ctx, db, tag, key, position,
+		); err != nil {
+			return 0, nil, err
+		}
 	}
 	if changesDrepDelegation {
 		removeOld := models.ShouldRemovePriorDrepDelegation(

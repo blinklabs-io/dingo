@@ -26,7 +26,9 @@ import (
 
 	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/event"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	ouroboros "github.com/blinklabs-io/gouroboros"
+	gouroboros_connection "github.com/blinklabs-io/gouroboros/connection"
 	ouroboros_mock "github.com/blinklabs-io/ouroboros-mock"
 	"github.com/stretchr/testify/require"
 )
@@ -55,7 +57,10 @@ func newAddrConn() *addrConn {
 }
 
 func (c *addrConn) id() ouroboros.ConnectionId {
-	return ouroboros.ConnectionId{LocalAddr: c.local, RemoteAddr: c.remote}
+	return gouroboros_connection.NewConnectionId(
+		c.local,
+		c.remote,
+	)
 }
 
 func newAttachTestConnManager(
@@ -634,4 +639,67 @@ func TestCreateOutboundConnection_AttachReleasesReservation(t *testing.T) {
 		close(workersDone)
 	}()
 	waitDone(t, workersDone, "the dial workers")
+}
+
+// A dial worker that attaches over the record of a connection that left the
+// manager under the same ConnectionId restates the peer's priority. The node
+// removed it from the chain selector before the new connection registered,
+// and the old record carried the same priority, so a diff alone sends none.
+func TestCreateOutboundConnection_RestatesPriorityOverPredecessorRecord(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	var pg *PeerGovernor
+	var dials atomic.Int32
+	var target *Peer
+	connMgr := newAttachTestConnManager(
+		t,
+		func(context.Context, string) (net.Conn, error) {
+			if dials.Add(1) > 1 {
+				return nil, io.ErrUnexpectedEOF
+			}
+			c := newAddrConn()
+			pg.mu.Lock()
+			target.Connection = &PeerConnection{Id: c.id()}
+			pg.mu.Unlock()
+			return c, nil
+		},
+		nil,
+	)
+	bus := event.NewEventBus(nil, nil)
+	t.Cleanup(func() { bus.Stop() })
+	_, prioCh := bus.Subscribe(PeerPriorityChangedEventType)
+	pg = NewPeerGovernor(PeerGovernorConfig{
+		Logger:      slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		EventBus:    bus,
+		ConnManager: connMgr,
+	})
+	target = &Peer{
+		Address:           "44.0.0.1:3001",
+		NormalizedAddress: "44.0.0.1:3001",
+		Source:            PeerSourceTopologyLocalRoot,
+		State:             PeerStateCold,
+	}
+	pg.mu.Lock()
+	pg.ctx = t.Context()
+	pg.stopCh = make(chan struct{})
+	pg.peers = []*Peer{target}
+	pg.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pg.createOutboundConnection(target, false)
+	}()
+
+	prio := testutil.RequireReceive(
+		t, prioCh, 10*time.Second, "priority restated",
+	).Data.(PeerPriorityChangedEvent)
+	require.Equal(
+		t,
+		chainSelectionPriority(PeerSourceTopologyLocalRoot),
+		prio.Priority,
+	)
+	waitDone(t, done, "the dial worker")
 }

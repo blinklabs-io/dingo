@@ -25,6 +25,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/ledger/alonzo"
 	"github.com/blinklabs-io/gouroboros/ledger/babbage"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/blinklabs-io/gouroboros/ledger/mary"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 )
@@ -476,13 +477,18 @@ func preConwayNilParams(pp lcommon.ProtocolParameters) bool {
 }
 
 // multiAssetValueNotConservedDetail reconstructs both values of a Mary,
-// Alonzo or Babbage value-conservation failure whose tokens do not balance.
-// gouroboros then reports one token's quantities, or the lovelace alone
-// when that is unbalanced too, so the lovelace is recomputed with the
+// Alonzo, Babbage or Conway value-conservation failure whose tokens do not
+// balance. gouroboros then reports one token's quantities, or the lovelace
+// alone when that is unbalanced too, so the lovelace is recomputed with the
 // rule's own terms: inputs, withdrawals and stake deposit refunds consumed;
 // outputs, the fee and new stake and pool deposits produced
-// (Shelley/Rules/Utxo.hs, validateValueNotConservedUTxO). It returns err
-// unchanged when the ledger state cannot supply a deposit.
+// (Shelley/Rules/Utxo.hs, validateValueNotConservedUTxO). Conway adds the
+// DRep deregistration refunds to the consumed side (Conway/TxCert.hs,
+// conwayDRepRefundsTxCerts) and, to the produced side, the DRep deposits
+// (conwayDRepDepositsTxCerts), a proposal deposit per proposal
+// (Conway/TxBody.hs, conwayProposalsDeposits) and the treasury donation
+// (Conway/UTxO.hs, conwayProducedValue). It returns err unchanged when the
+// ledger state cannot supply a deposit.
 func multiAssetValueNotConservedDetail(
 	err error,
 	tx lcommon.Transaction,
@@ -491,7 +497,14 @@ func multiAssetValueNotConservedDetail(
 	pp lcommon.ProtocolParameters,
 ) error {
 	var keyDeposit, poolDeposit uint64
+	var conwayParams *conway.ConwayProtocolParameters
 	switch p := pp.(type) {
+	case *conway.ConwayProtocolParameters:
+		if p == nil {
+			return err
+		}
+		conwayParams = p
+		keyDeposit, poolDeposit = uint64(p.KeyDeposit), uint64(p.PoolDeposit)
 	case *mary.MaryProtocolParameters:
 		keyDeposit, poolDeposit = uint64(p.KeyDeposit), uint64(p.PoolDeposit)
 	case *alonzo.AlonzoProtocolParameters:
@@ -531,8 +544,10 @@ func multiAssetValueNotConservedDetail(
 	if fee := tx.Fee(); fee != nil {
 		producedCoin.Add(producedCoin, fee)
 	}
-	// A credential registered earlier in the transaction refunds the
-	// deposit it paid; one registered before it refunds its recorded one.
+	// A deregistration refunds the parameter deposit of a registration
+	// earlier in the transaction, which it consumes; otherwise it refunds
+	// the deposit recorded before the transaction, each time it appears
+	// (Shelley/TxCert.hs, shelleyTotalRefundsTxCerts).
 	type credentialKey struct {
 		credType uint
 		hash     lcommon.CredentialHash
@@ -540,37 +555,37 @@ func multiAssetValueNotConservedDetail(
 	keyOf := func(c lcommon.Credential) credentialKey {
 		return credentialKey{c.CredType, c.Credential}
 	}
-	registered := map[credentialKey]bool{}
-	deposits := map[credentialKey]uint64{}
+	registeredInTx := map[credentialKey]struct{}{}
 	pools := map[lcommon.PoolKeyHash]struct{}{}
 	for _, cert := range tx.Certificates() {
-		switch c := cert.(type) {
-		case *lcommon.StakeRegistrationCertificate:
-			registered[keyOf(c.StakeCredential)] = true
-			deposits[keyOf(c.StakeCredential)] = keyDeposit
+		if credential, ok := stakeRegistrationCredential(cert); ok {
+			registeredInTx[keyOf(credential)] = struct{}{}
 			producedCoin.Add(producedCoin, new(big.Int).SetUint64(keyDeposit))
-		case *lcommon.StakeDeregistrationCertificate:
-			key := keyOf(c.StakeCredential)
-			isRegistered, seen := registered[key]
-			if !seen {
-				isRegistered = ls.IsStakeCredentialRegistered(c.StakeCredential)
-				if isRegistered {
-					deposit, depositErr := lcommon.StakeCredentialDepositOrDefault(
-						ls, c.StakeCredential, keyDeposit,
-					)
-					if depositErr != nil {
-						return err
-					}
-					deposits[key] = deposit
-				}
-			}
-			if isRegistered {
+			continue
+		}
+		if credential, ok := stakeDeregistrationCredential(cert); ok {
+			key := keyOf(credential)
+			if _, inTx := registeredInTx[key]; inTx {
+				delete(registeredInTx, key)
 				consumedCoin.Add(
 					consumedCoin,
-					new(big.Int).SetUint64(deposits[key]),
+					new(big.Int).SetUint64(keyDeposit),
 				)
-				registered[key] = false
+				continue
 			}
+			if !ls.IsStakeCredentialRegistered(credential) {
+				continue
+			}
+			deposit, depositErr := lcommon.StakeCredentialDepositOrDefault(
+				ls, credential, keyDeposit,
+			)
+			if depositErr != nil {
+				return err
+			}
+			consumedCoin.Add(consumedCoin, new(big.Int).SetUint64(deposit))
+			continue
+		}
+		switch c := cert.(type) {
 		case *lcommon.PoolRegistrationCertificate:
 			operator := lcommon.PoolKeyHash(c.Operator)
 			if _, seen := pools[operator]; seen {
@@ -584,6 +599,23 @@ func multiAssetValueNotConservedDetail(
 			if due {
 				producedCoin.Add(producedCoin, new(big.Int).SetUint64(poolDeposit))
 			}
+		case *lcommon.RegistrationDrepCertificate:
+			if conwayParams != nil {
+				producedCoin.Add(
+					producedCoin,
+					new(big.Int).SetUint64(conwayParams.DRepDeposit),
+				)
+			}
+		case *lcommon.DeregistrationDrepCertificate:
+			consumedCoin.Add(consumedCoin, new(big.Int).SetUint64(c.Amount))
+		}
+	}
+	if conwayParams != nil {
+		proposals := new(big.Int).SetUint64(conwayParams.GovActionDeposit)
+		proposals.Mul(proposals, big.NewInt(int64(len(tx.ProposalProcedures()))))
+		producedCoin.Add(producedCoin, proposals)
+		if donation := tx.Donation(); donation != nil && donation.Sign() > 0 {
+			producedCoin.Add(producedCoin, donation)
 		}
 	}
 	consumed, produced := transactionAssetTotals(tx, ls)
@@ -592,4 +624,40 @@ func multiAssetValueNotConservedDetail(
 		Produced: TxValue{Coin: producedCoin, Assets: produced.multiAsset()},
 		Err:      err,
 	}
+}
+
+// stakeRegistrationCredential returns the credential a certificate registers
+// with a stake deposit: a stake registration, or a Conway registration, alone
+// or combined with a delegation (Conway/TxCert.hs, lookupRegStakeTxCert).
+func stakeRegistrationCredential(
+	cert lcommon.Certificate,
+) (lcommon.Credential, bool) {
+	switch c := cert.(type) {
+	case *lcommon.StakeRegistrationCertificate:
+		return c.StakeCredential, true
+	case *lcommon.RegistrationCertificate:
+		return c.StakeCredential, true
+	case *lcommon.StakeRegistrationDelegationCertificate:
+		return c.StakeCredential, true
+	case *lcommon.StakeVoteRegistrationDelegationCertificate:
+		return c.StakeCredential, true
+	case *lcommon.VoteRegistrationDelegationCertificate:
+		return c.StakeCredential, true
+	}
+	return lcommon.Credential{}, false
+}
+
+// stakeDeregistrationCredential returns the credential a certificate
+// deregisters, whether or not it names the refund (Conway/TxCert.hs,
+// lookupUnRegStakeTxCert).
+func stakeDeregistrationCredential(
+	cert lcommon.Certificate,
+) (lcommon.Credential, bool) {
+	switch c := cert.(type) {
+	case *lcommon.StakeDeregistrationCertificate:
+		return c.StakeCredential, true
+	case *lcommon.DeregistrationCertificate:
+		return c.StakeCredential, true
+	}
+	return lcommon.Credential{}, false
 }

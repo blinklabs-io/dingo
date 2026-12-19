@@ -27,14 +27,15 @@ import (
 
 	"github.com/blinklabs-io/dingo/topology"
 	ouroboros "github.com/blinklabs-io/gouroboros"
+	gouroboros_connection "github.com/blinklabs-io/gouroboros/connection"
 	"github.com/stretchr/testify/require"
 )
 
 func controlTestConn(n int) ouroboros.ConnectionId {
-	return ouroboros.ConnectionId{
-		LocalAddr:  &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 6000 + n},
-		RemoteAddr: &net.TCPAddr{IP: net.ParseIP("44.0.0.1"), Port: 3001},
-	}
+	return gouroboros_connection.NewConnectionId(
+		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 6000 + n},
+		&net.TCPAddr{IP: net.ParseIP("44.0.0.1"), Port: 3001},
+	)
 }
 
 func TestConfiguredControlGroupsExclusiveAndStable(t *testing.T) {

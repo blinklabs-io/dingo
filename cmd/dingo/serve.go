@@ -32,6 +32,7 @@ import (
 	"github.com/blinklabs-io/dingo/internal/nodestorage"
 	internalplugins "github.com/blinklabs-io/dingo/internal/plugins"
 	"github.com/blinklabs-io/dingo/mithril"
+	"github.com/blinklabs-io/dingo/mithril/signer"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/spf13/cobra"
 )
@@ -81,6 +82,7 @@ func serveRun(
 		cmd.Context(), chains, logger,
 		dingo.WithMithrilCatchUp(nodemithril.New),
 		dingo.WithMithrilLedgerReimport(nodemithril.NewReimporter),
+		dingo.WithNodeService(signer.ServiceForChains(chains)),
 	); err != nil {
 		return err
 	}

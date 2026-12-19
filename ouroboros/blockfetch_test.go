@@ -1408,10 +1408,10 @@ func (s *syncLogBuffer) Reset() {
 
 // testConnId creates a ConnectionId with valid net.Addr values for testing.
 func testConnId() ouroboros_conn.ConnectionId {
-	return ouroboros_conn.ConnectionId{
-		LocalAddr:  &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
-		RemoteAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3002},
-	}
+	return ouroboros_conn.NewConnectionId(
+		&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
+		&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3002},
+	)
 }
 
 type stubBlockfetchBatchServer struct {
@@ -1981,14 +1981,14 @@ func TestBlockfetchRecordNoBlocks_IndependentConns(t *testing.T) {
 		Logger:   logger,
 		EventBus: event.NewEventBus(nil, logger),
 	})
-	connA := ouroboros_conn.ConnectionId{
-		LocalAddr:  &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
-		RemoteAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3002},
-	}
-	connB := ouroboros_conn.ConnectionId{
-		LocalAddr:  &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
-		RemoteAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3003},
-	}
+	connA := ouroboros_conn.NewConnectionId(
+		&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
+		&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3002},
+	)
+	connB := ouroboros_conn.NewConnectionId(
+		&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
+		&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3003},
+	)
 	start := ocommon.NewPoint(100, []byte{0x01})
 
 	for range blockfetchMaxConsecutiveNoBlocks - 1 {

@@ -345,7 +345,11 @@ type BlockfrostNode interface {
 
 	// TransactionEvaluate evaluates script execution units for raw transaction
 	// CBOR without submitting the transaction. Inputs found in the
-	// additional UTxOs resolve to them before the ledger's UTxO set. Shelley
+	// additional UTxOs resolve to them before the ledger's UTxO set, except
+	// that an entry the ledger also holds is dropped when it agrees with the
+	// ledger's output or names no output, so the ledger's own is used; a
+	// disagreeing entry is reported as an overlap, and an entry with no
+	// output that the ledger lacks returns ErrAdditionalUtxoUnresolved. Shelley
 	// through Mary transactions return an *IncompatibleEraError, and Byron
 	// transactions return ErrInvalidTransaction.
 	TransactionEvaluate(

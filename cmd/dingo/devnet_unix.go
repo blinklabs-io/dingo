@@ -40,9 +40,24 @@ func signalDevnetChild(process *os.Process, signal os.Signal) error {
 	if childSignal == syscall.SIGHUP {
 		childSignal = syscall.SIGTERM
 	}
-	if err := syscall.Kill(-process.Pid, childSignal); errors.Is(err, syscall.ESRCH) {
+	if err := syscall.Kill(-process.Pid, childSignal); errors.Is(
+		err,
+		syscall.ESRCH,
+	) {
 		return os.ErrProcessDone
 	} else {
 		return err
 	}
+}
+
+func devnetOwnedByCurrentUser(info os.FileInfo) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && int64(stat.Uid) == int64(os.Geteuid())
+}
+
+// devnetPrivateDirectory reports whether info is a real directory with mode
+// 0700 owned by the current user.
+func devnetPrivateDirectory(info os.FileInfo) bool {
+	return info.IsDir() && info.Mode().Perm() == 0o700 &&
+		devnetOwnedByCurrentUser(info)
 }

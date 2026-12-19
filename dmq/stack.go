@@ -99,9 +99,8 @@ type StackConfig struct {
 	// they cannot answer, so the failure is not reported as invalid.
 	Authenticator *ocommon.MessageAuthenticator
 	// CurrentKESPeriod returns the KES period for the confirmed wall-clock
-	// slot. When set, a message is rejected if it claims a future period or
-	// its operational certificate's KES window does not cover the current
-	// period.
+	// slot. When set, a message whose operational certificate's KES window
+	// has ended by the current period is refused as expired.
 	CurrentKESPeriod func() (uint64, error)
 	// MaxKESEvolutions is the number of KES periods an operational
 	// certificate is valid for. Zero uses the Cardano mainnet value.
@@ -454,19 +453,15 @@ func (s *Stack) precheck(
 		if err != nil {
 			return ocommon.OtherReason{Message: err.Error()}
 		}
-		if msg.Payload.KESPeriod > current {
-			return ocommon.InvalidReason{
-				Message: "message claims a future KES period",
-			}
-		}
-		// The authenticator checks the window against the period the message
-		// claims, which an expired certificate's key can still sign for.
+		// The authenticator checks the claimed period only against the
+		// certificate's window, as dmq-node does, so a key whose certificate
+		// has run out can still sign for a period inside it. dmq-node relays
+		// such a message, so refusing it as invalid would end the connection
+		// to a conforming peer; expired drops it and keeps the peer.
 		certPeriod := msg.OperationalCertificate.KESPeriod
 		if certPeriod <= current &&
 			current-certPeriod >= s.cfg.MaxKESEvolutions {
-			return ocommon.InvalidReason{
-				Message: "operational certificate KES window has ended",
-			}
+			return ocommon.ExpiredReason{}
 		}
 	}
 	if err := s.ttl.ValidateMessageTTLAt(msg, time.Now()); err != nil {

@@ -53,6 +53,12 @@ type fakeLedgerState struct {
 	performances StakePoolsPerformances
 	opcerts      map[lcommon.Blake2b224]uint64
 
+	constitution Constitution
+	committee    ConstitutionalCommittee
+	proposals    []GovernanceProposal
+	dreps        DelegateRepresentatives
+	drepRequests [][]lcommon.Credential
+
 	mu     sync.Mutex
 	closed int
 }
@@ -174,6 +180,34 @@ func (f *fakeLedgerState) OperationalCertificates(
 	context.Context,
 ) (map[lcommon.Blake2b224]uint64, error) {
 	return f.opcerts, f.failed
+}
+
+func (f *fakeLedgerState) Constitution(
+	context.Context,
+) (Constitution, error) {
+	return f.constitution, f.failed
+}
+
+func (f *fakeLedgerState) ConstitutionalCommittee(
+	context.Context,
+) (ConstitutionalCommittee, error) {
+	return f.committee, f.failed
+}
+
+func (f *fakeLedgerState) GovernanceProposals(
+	context.Context,
+) ([]GovernanceProposal, error) {
+	return f.proposals, f.failed
+}
+
+func (f *fakeLedgerState) DelegateRepresentatives(
+	_ context.Context,
+	credentials []lcommon.Credential,
+) (DelegateRepresentatives, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.drepRequests = append(f.drepRequests, credentials)
+	return f.dreps, f.failed
 }
 
 func (f *fakeLedgerState) Close() {
