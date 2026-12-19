@@ -550,6 +550,13 @@ func New(cfg Config) (*Node, error) {
 	// wrapper instead, so a live restore/truncate can unregister and
 	// re-register it without a duplicate-collector panic.
 	if n.config.promRegistry != nil {
+		// External plugins' metrics survive a live rebuild: the plugin
+		// processes are not restarted by it, so their collectors register
+		// against the pre-wrap registry.
+		if err := pluginHost.SetMetrics(n.config.promRegistry); err != nil {
+			metricsRegistration.Rollback()
+			return nil, err
+		}
 		n.rebuildableMetrics = newRebuildableRegisterer(n.config.promRegistry)
 		n.config.promRegistry = n.rebuildableMetrics
 	}

@@ -293,6 +293,36 @@ func TestNewAllowsUnauthenticatedPublicAPI(t *testing.T) {
 	})
 }
 
+func TestNewRegistersExternalPluginMetrics(t *testing.T) {
+	t.Parallel()
+	cardanoCfg := newNodeTestCardanoNodeCfg(t)
+	registry := prometheus.NewRegistry()
+	node, err := New(NewConfig(
+		WithDatabasePath(t.TempDir()),
+		WithCardanoNodeConfig(cardanoCfg),
+		WithNetworkMagic(cardanoCfg.ShelleyGenesis().NetworkMagic),
+		WithPrometheusRegistry(registry),
+		WithListeners(ListenerConfig{
+			ListenNetwork: "tcp",
+			ListenAddress: "127.0.0.1:0",
+		}),
+		WithShutdownTimeout(5*time.Second),
+	))
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, node.Stop()) })
+
+	// The plugin host registered its lifecycle counter on the node's registry,
+	// so a second collector under that name is refused.
+	err = registry.Register(prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "dingo_plugin_lifecycle_events_total",
+			Help: "External plugin lifecycle events by plugin and event.",
+		},
+		[]string{"plugin", "event"},
+	))
+	require.Error(t, err)
+}
+
 // TestChainsyncConfigCarriesLimitOnPatience pins the composition the live
 // restore/truncate rebuild shares with Run: the configured Limit on Patience
 // and the Genesis gate that decides when it applies.

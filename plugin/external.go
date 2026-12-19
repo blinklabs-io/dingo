@@ -74,6 +74,20 @@ type ExternalConfig struct {
 	// in. Empty selects the system temporary directory. The socket path must
 	// stay short: Unix socket paths are limited to about 100 bytes.
 	RuntimeDir string `yaml:"runtimeDir"`
+	// Settings is the plugin's own configuration. The host validates it
+	// against the schema in the plugin's manifest and sends it over the
+	// control channel; the plugin never reads files or variables for it.
+	Settings map[string]any `yaml:"settings"`
+	// SettingsFiles maps a settings field to a file the host reads for its
+	// value, so a secret need not appear in the configuration.
+	SettingsFiles map[string]string `yaml:"settingsFiles"`
+	// SettingsEnv maps a settings field to a variable of the host's own
+	// environment that supplies its value.
+	SettingsEnv map[string]string `yaml:"settingsEnv"`
+	// Permissions narrows what the plugin's manifest allows. Nil grants
+	// everything the manifest declares; a request beyond the manifest refuses
+	// startup.
+	Permissions *Permissions `yaml:"permissions"`
 	// StartTimeout bounds launch plus negotiation.
 	StartTimeout time.Duration `yaml:"startTimeout"`
 	// StopTimeout bounds each of the Stop request and SIGTERM phases. SIGKILL
@@ -232,6 +246,9 @@ type externalInstance struct {
 	cmd      *exec.Cmd
 	stdin    io.Closer
 	stderr   *tailBuffer
+	logs     *stderrLogger
+	ident    atomic.Pointer[pluginIdent]
+	scrape   *scrapeCollector
 	exited   chan struct{}
 	exitErr  error
 	stopping atomic.Bool
@@ -282,6 +299,7 @@ func newExternalInstance(
 		stderr:     &tailBuffer{max: stderrTailBytes},
 		exited:     make(chan struct{}),
 	}
+	i.logs = &stderrLogger{inst: i, ctx: context.Background()}
 	if len(i.socketPath) > maxSocketPathBytes {
 		_ = os.RemoveAll(dir)
 		return nil, fmt.Errorf(
@@ -341,31 +359,49 @@ func (i *externalInstance) name() string {
 	return i.descriptor.Capability.Name() + "/" + i.descriptor.Name
 }
 
-// Start launches the plugin, hands it the handshake and negotiates versions.
-// It fails fast when the process exits first.
+// Start resolves the plugin's settings, launches it, negotiates versions and
+// the manifest, validates the settings against the manifest's schema and
+// hands the plugin its configuration. It fails fast when the process exits
+// first, and counts and logs the failure with its reason.
 func (i *externalInstance) Start(ctx context.Context) error {
+	reason, err := i.start(ctx)
+	if err != nil {
+		i.failed(reason, err)
+	}
+	return err
+}
+
+func (i *externalInstance) start(ctx context.Context) (string, error) {
+	// Host files and variables are read here, before any process exists.
+	settings, err := i.cfg.resolveSettings(os.LookupEnv)
+	if err != nil {
+		return reasonConfig, err
+	}
 	cmd, err := i.opts.command(i.cfg)
 	if err != nil {
-		return fmt.Errorf("build plugin command: %w", err)
+		return reasonLaunch, fmt.Errorf("build plugin command: %w", err)
 	}
 	if cmd == nil {
-		return errors.New("plugin command function returned no command")
+		return reasonLaunch, errors.New("plugin command function returned no command")
 	}
 	if cmd.Stderr == nil {
-		cmd.Stderr = i.stderr
+		i.logs.ctx = context.WithoutCancel(ctx)
+		cmd.Stderr = io.MultiWriter(i.stderr, i.logs)
 	}
 	cmd.WaitDelay = time.Second
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		return fmt.Errorf("open plugin standard input: %w", err)
+		return reasonLaunch, fmt.Errorf("open plugin standard input: %w", err)
 	}
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("launch plugin: %w", err)
+		return reasonLaunch, fmt.Errorf("launch plugin: %w", err)
 	}
 	i.cmd = cmd
 	i.stdin = stdin
+	i.event(eventLaunch)
 	go func() {
 		i.exitErr = cmd.Wait()
+		i.logs.flush()
 		close(i.exited)
 	}()
 
@@ -375,7 +411,7 @@ func (i *externalInstance) Start(ctx context.Context) error {
 		Token           string `json:"token"`
 	}{ExternalProtocolVersion, i.socketPath, i.token})
 	if err != nil {
-		return fmt.Errorf("encode plugin handshake: %w", err)
+		return reasonLaunch, fmt.Errorf("encode plugin handshake: %w", err)
 	}
 	if _, err := stdin.Write(append(hs, '\n')); err != nil {
 		// A broken pipe means the plugin closed its input, usually because it
@@ -384,7 +420,9 @@ func (i *externalInstance) Start(ctx context.Context) error {
 		wctx, cancel := context.WithTimeout(ctx, i.cfg.StartTimeout)
 		i.waitExit(wctx)
 		cancel()
-		return i.startError(fmt.Errorf("write plugin handshake: %w", err))
+		return reasonLaunch, i.startError(
+			fmt.Errorf("write plugin handshake: %w", err),
+		)
 	}
 
 	nctx, cancel := context.WithTimeout(ctx, i.cfg.StartTimeout)
@@ -398,7 +436,7 @@ func (i *externalInstance) Start(ctx context.Context) error {
 	}()
 	nonce := make([]byte, 16)
 	if _, err := rand.Read(nonce); err != nil {
-		return fmt.Errorf("generate negotiation nonce: %w", err)
+		return reasonNegotiate, fmt.Errorf("generate negotiation nonce: %w", err)
 	}
 	resp, err := i.control.Negotiate(
 		nctx,
@@ -410,12 +448,55 @@ func (i *externalInstance) Start(ctx context.Context) error {
 		grpc.WaitForReady(true),
 	)
 	if err != nil {
-		return i.startError(fmt.Errorf("negotiate with plugin: %w", err))
+		return reasonNegotiate, i.startError(
+			fmt.Errorf("negotiate with plugin: %w", err),
+		)
 	}
 	if err := i.verify(resp, nonce); err != nil {
-		return err
+		return reasonNegotiate, err
 	}
 	i.verified.Store(true)
+	manifest := resp.GetManifest()
+	if manifest == nil {
+		manifest = &pluginrpc.Manifest{}
+	}
+	name := manifest.GetName()
+	if name == "" {
+		name = resp.GetPluginName()
+	}
+	version := manifest.GetVersion()
+	if version == "" {
+		version = resp.GetPluginVersion()
+	}
+	i.ident.Store(&pluginIdent{name: name, version: version})
+	i.event(eventNegotiate, "sdk_version", manifest.GetSdkVersion())
+
+	if err := checkManifest(manifest); err != nil {
+		return reasonManifest, err
+	}
+	granted, err := permissionsFromProto(manifest.GetPermissions()).
+		narrow(i.cfg.Permissions)
+	if err != nil {
+		return reasonConfig, err
+	}
+	doc, err := validateSettings(manifest.GetConfigSchema(), settings)
+	if err != nil {
+		return reasonConfig, err
+	}
+	if _, err := i.control.Configure(
+		nctx,
+		&pluginrpc.ConfigureRequest{
+			ConfigJson: doc,
+			Granted:    granted.proto(),
+		},
+	); err != nil {
+		return reasonConfig, i.startError(
+			fmt.Errorf("configure plugin: %w", err),
+		)
+	}
+	if err := i.registerMetrics(); err != nil {
+		return reasonConfig, err
+	}
 
 	watchCtx, watchCancel := context.WithCancel(
 		context.WithoutCancel(ctx),
@@ -423,7 +504,8 @@ func (i *externalInstance) Start(ctx context.Context) error {
 	i.watchCancel = watchCancel
 	i.watchDone = make(chan struct{})
 	go i.watch(watchCtx)
-	return nil
+	i.event(eventReady)
+	return "", nil
 }
 
 // startError explains a startup failure, preferring the process's own exit.
@@ -499,7 +581,7 @@ func (i *externalInstance) watch(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-i.exited:
-			i.fail(fmt.Errorf("plugin process exited: %w", i.exitError()))
+			i.fail(reasonExit, fmt.Errorf("plugin process exited: %w", i.exitError()))
 			return
 		case <-ticker.C:
 			pctx, cancel := context.WithTimeout(ctx, i.cfg.KeepaliveTimeout)
@@ -509,10 +591,11 @@ func (i *externalInstance) watch(ctx context.Context) {
 				select {
 				case <-i.exited:
 					i.fail(
+						reasonExit,
 						fmt.Errorf("plugin process exited: %w", i.exitError()),
 					)
 				default:
-					i.fail(fmt.Errorf("plugin keepalive failed: %w", err))
+					i.fail(reasonKeepalive, fmt.Errorf("plugin keepalive failed: %w", err))
 				}
 				return
 			}
@@ -520,11 +603,12 @@ func (i *externalInstance) watch(ctx context.Context) {
 	}
 }
 
-func (i *externalInstance) fail(err error) {
+func (i *externalInstance) fail(reason string, err error) {
 	i.failOnce.Do(func() {
 		if i.stopping.Load() {
 			return
 		}
+		i.failed(reason, err)
 		i.host.reportFailure(Failure{
 			Capability: i.descriptor.Capability,
 			Provider:   i.descriptor.Name,
@@ -540,6 +624,7 @@ func (i *externalInstance) fail(err error) {
 // plugin. It releases the runtime directory in every case.
 func (i *externalInstance) Stop(ctx context.Context) error {
 	i.stopping.Store(true)
+	i.unregisterMetrics()
 	if i.watchCancel != nil {
 		i.watchCancel()
 		<-i.watchDone
