@@ -678,7 +678,7 @@ func registryForDialect(dialect string) ([]Migration, error) {
 		}
 		if version.Name == assetHoldingDeletedSlotSchemaRelease {
 			migration.BackfillRevision = "1"
-			migration.Backfill = assetHoldingDeletedSlotBackfill
+			migration.Backfill = assetHoldingDeletedSlotBackfill(dialect)
 			migration.BatchSize = assetHoldingDeletedSlotBatchSize
 		}
 		if version.Name == drepVotingPowerSchemaRelease {

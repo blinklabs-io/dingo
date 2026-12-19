@@ -248,10 +248,10 @@ func connectHeldNtCAdmissionClient(
 }
 
 // requireTrustedNtCActivityHeld waits for the listener to register the
-// trusted NtC connection, then requires that its registered activity is still
-// active and that no idle deadline is armed on it. Registration arms the
-// deadline unless an activity is active, so this fails, rather than racing the
-// idle timer, when the hold is not in force.
+// trusted NtC connection with its activity raised, then requires that no idle
+// deadline is armed on it. Registration arms the deadline unless an activity
+// is active, so this fails, rather than racing the idle timer, when the hold
+// is not in force.
 func requireTrustedNtCActivityHeld(t *testing.T, manager *ConnectionManager) {
 	t.Helper()
 	var active int
@@ -272,6 +272,11 @@ func requireTrustedNtCActivityHeld(t *testing.T, manager *ConnectionManager) {
 			if activity.conn == nil {
 				return false
 			}
+			// The listener registers the connection before the hold is
+			// raised, so wait for the hold rather than sampling in between.
+			if activity.active <= 0 {
+				return false
+			}
 			active = activity.active
 			activity.conn.mu.Lock()
 			deadline = activity.conn.deadline
@@ -279,7 +284,7 @@ func requireTrustedNtCActivityHeld(t *testing.T, manager *ConnectionManager) {
 		}
 		return true
 	}, testutil.AsyncWait, 5*time.Millisecond,
-		"trusted NtC connection was not registered")
+		"trusted NtC connection was not registered with a held activity")
 	require.Positive(t, active, "registered trusted NtC activity is not held")
 	require.True(
 		t,
