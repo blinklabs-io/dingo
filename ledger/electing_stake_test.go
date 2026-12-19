@@ -134,3 +134,27 @@ func TestElectingPoolStakeReconstructedMarkFollowsHeaderVerification(
 		require.ErrorIs(t, err, ErrLeaderStakeSnapshotUnavailable)
 	}
 }
+
+// The mark snapshot taken at the current epoch's start elects the next epoch,
+// so it is the stake a registration made now is recorded against.
+func TestNextEpochElectingPoolStakeReadsTheMarkSnapshotOfTheLedgerEpoch(
+	t *testing.T,
+) {
+	t.Parallel()
+	ls, db := newEligibilityTestLedger(t, nil)
+	staked := electingTestPool(1)
+	// The ledger is in epoch 5: mark[4] elects epoch 5, mark[5] elects 6.
+	seedPoolStakeSnapshotOfType(
+		t, db, 4, models.PoolStakeSnapshotTypeMark, staked[:], 700, 0,
+	)
+	seedPoolStakeSnapshotOfType(
+		t, db, 5, models.PoolStakeSnapshotTypeMark, staked[:], 900, 0,
+	)
+
+	stake, err := ls.NextEpochElectingPoolStake(staked)
+	require.NoError(t, err)
+	require.Equal(t, uint64(900), stake)
+
+	_, err = ls.NextEpochElectingPoolStake(electingTestPool(2))
+	require.ErrorIs(t, err, ErrLeaderStakeSnapshotUnavailable)
+}

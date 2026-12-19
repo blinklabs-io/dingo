@@ -111,3 +111,39 @@ func (ls *LedgerState) ElectingPoolStake(
 	}
 	return 0, nil
 }
+
+// NextEpochElectingPoolStake returns the pool's stake in the mark snapshot that
+// elects leaders for the epoch after the ledger's current one. That snapshot is
+// captured at the current epoch's start, so it is readable before the next
+// epoch begins. A pool with no row in it has no stake to bind, so the answer
+// is an error and not zero.
+func (ls *LedgerState) NextEpochElectingPoolStake(
+	poolKeyHash lcommon.PoolKeyHash,
+) (uint64, error) {
+	epochCache := ls.epochCacheSnapshot()
+	if len(epochCache) == 0 {
+		return 0, fmt.Errorf(
+			"%w: the ledger has no epoch",
+			ErrLeaderStakeSnapshotUnavailable,
+		)
+	}
+	next := epochCache[len(epochCache)-1].EpochId + 1
+	snapshotEpoch := leaderStakeSnapshotEpochInCache(next, epochCache)
+	row, err := ls.ledgerDB().GetPoolStakeSnapshot(
+		snapshotEpoch,
+		models.PoolStakeSnapshotTypeMark,
+		poolKeyHash[:],
+		nil,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("lookup pool stake: %w", headerStateLookupErr(err))
+	}
+	if row == nil || row.TotalStake == 0 {
+		return 0, fmt.Errorf(
+			"%w: pool has no stake in the mark snapshot of epoch %d",
+			ErrLeaderStakeSnapshotUnavailable,
+			snapshotEpoch,
+		)
+	}
+	return uint64(row.TotalStake), nil
+}

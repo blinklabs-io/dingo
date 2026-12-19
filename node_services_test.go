@@ -189,6 +189,9 @@ func TestNodeServiceStillDrainingAfterDeadlineStaysTracked(t *testing.T) {
 type fakeElectingStake struct {
 	epochs []models.Epoch
 	stake  map[uint64]uint64
+	// next is the key in stake of the distribution electing the epoch after
+	// the latest.
+	next uint64
 }
 
 func (f fakeElectingStake) GetEpochs() ([]models.Epoch, error) {
@@ -202,6 +205,16 @@ func (f fakeElectingStake) ElectingPoolStake(
 	stake, ok := f.stake[slot]
 	if !ok {
 		return 0, fmt.Errorf("no distribution elects slot %d", slot)
+	}
+	return stake, nil
+}
+
+func (f fakeElectingStake) NextEpochElectingPoolStake(
+	lcommon.PoolKeyHash,
+) (uint64, error) {
+	stake, ok := f.stake[f.next]
+	if !ok {
+		return 0, errors.New("no distribution elects the next epoch")
 	}
 	return stake, nil
 }
@@ -225,6 +238,18 @@ func TestLedgerPoolStakesReadsTheEpochsElectingDistribution(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []uint64{2, 2}, got)
 
-	_, err = stakes(13, pools)
-	require.ErrorContains(t, err, "epoch 13 is not in the ledger")
+	_, err = stakes(14, pools)
+	require.ErrorContains(t, err, "epoch 14 is not in the ledger")
+
+	// The epoch after the latest is the distribution already electing it.
+	reader.stake[4000] = 4
+	reader.next = 4000
+	got, err = ledgerPoolStakes(reader)(13, pools)
+	require.NoError(t, err)
+	assert.Equal(t, []uint64{4, 4}, got)
+
+	// A pool with no stake in it is an error, not a zero.
+	reader.next = 9999
+	_, err = ledgerPoolStakes(reader)(13, pools)
+	require.ErrorContains(t, err, "no distribution elects the next epoch")
 }
