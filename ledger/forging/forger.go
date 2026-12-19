@@ -2660,7 +2660,8 @@ var errBlockConstraintsUnsupported = errors.New(
 // which runs ahead of appliedTip while the ledger pipeline works through
 // admitted blocks it has not applied yet. headerTip is the crypto-verified
 // queued-header frontier. Block production is coherent only when no verified
-// header has advanced beyond the selected parent.
+// header has advanced beyond the selected parent, other than the single
+// in-flight peer block headerFrontierInFlight admits.
 //
 // At entry the gates are decided from evidence read once, before leader
 // selection. Leios endorser-block production, the KES step and each selection
