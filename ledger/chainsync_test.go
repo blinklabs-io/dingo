@@ -12626,11 +12626,13 @@ func TestCaptureEpochBoundarySnapshotStakeHookInvoked(t *testing.T) {
 	txn := db.Transaction(context.Background(), true)
 	require.NoError(t, txn.Do(func(txn *database.Txn) error {
 		return ls.captureEpochBoundarySnapshotStake(
-			txn, models.Epoch{EpochId: 0}, 432000, 0,
+			txn, models.Epoch{EpochId: 0}, 432000, 0, eras.ConwayEraDesc.Id,
 		)
 	}))
 
 	require.True(t, called, "stake hook must be invoked during the rollover")
+	require.NotNil(t, got.IncomingEraID)
+	require.Equal(t, eras.ConwayEraDesc.Id, *got.IncomingEraID)
 	require.Equal(t, uint64(0), got.PreviousEpoch)
 	require.Equal(t, uint64(1), got.NewEpoch)
 	require.Equal(t, uint64(432000), got.BoundarySlot)
@@ -12666,7 +12668,7 @@ func TestCaptureEpochBoundarySnapshotStakeHookFailureFailsRollover(
 	txn := db.Transaction(context.Background(), true)
 	err := txn.Do(func(txn *database.Txn) error {
 		return ls.captureEpochBoundarySnapshotStake(
-			txn, models.Epoch{EpochId: 0}, 432000, 0,
+			txn, models.Epoch{EpochId: 0}, 432000, 0, eras.ConwayEraDesc.Id,
 		)
 	})
 	require.ErrorIs(t, err, errStakeHookBoom)
