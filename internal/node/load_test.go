@@ -1275,6 +1275,21 @@ func TestLoadLedgerStateConfigPropagatesDelegatorInactivity(t *testing.T) {
 	require.False(t, run(false, 0).DelegatorInactivityEnabled)
 }
 
+// TestLoadLedgerStateConfigPropagatesMinPoolMargin verifies that load mode
+// carries the operator minimum pool margin into the ledger config, matching
+// serve mode, since replay with a different floor would write different
+// reward state.
+func TestLoadLedgerStateConfigPropagatesMinPoolMargin(t *testing.T) {
+	t.Parallel()
+	nodeCfg := previewNodeConfig(t)
+	run := func(margin uint) ledger.LedgerStateConfig {
+		cfg := &config.Config{Network: "preview", MinPoolMargin: margin}
+		return loadLedgerStateConfig(cfg, nodeCfg, nil, nil, nil, nil)
+	}
+	require.Equal(t, uint(150), run(150).MinPoolMargin)
+	require.Zero(t, run(0).MinPoolMargin)
+}
+
 // TestLoadCaptureFailureTrackerSurfacesFailures verifies that a recorded capture
 // failure surfaces as an error that preserves the first cause and names every
 // failed epoch. This is the load-mode safety net for the epoch-0 genesis
