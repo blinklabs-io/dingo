@@ -716,9 +716,12 @@ func (s stagingLedgerDB) DeleteRewardOutputsForEpoch(
 // once: they are set entries, not rows, so there is nothing to bound.
 func (s stagingLedgerDB) DeleteRewardAccountOutputBatchForEpoch(
 	epoch uint64,
-	_ int,
+	limit int,
 	txn ledgerdb.Txn,
 ) (int, error) {
+	if limit <= 0 {
+		return 0, fmt.Errorf("reward output batch limit %d is not positive", limit)
+	}
 	return 0, s.DeleteRewardOutputsForEpoch(epoch, txn)
 }
 

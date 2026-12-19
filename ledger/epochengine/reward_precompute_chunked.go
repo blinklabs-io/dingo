@@ -43,8 +43,9 @@ import (
 const rewardPrecomputeChunkPools = 100
 
 // rewardOutputResetRows bounds the reward_account_output rows one transaction
-// deletes while a round clears its epoch's previous outputs. It matches the
-// rows a chunk writes, so the clearing holds the writer no longer than a chunk.
+// deletes while a round clears its epoch's previous outputs. A chunk writes a
+// row per delegator, up to this many, and one leader row per pool on top, so
+// a batch holds the writer for about as long as a chunk.
 const rewardOutputResetRows = rewardPrecomputeChunkDelegators
 
 // rewardPrecomputeChunkDelegators bounds the delegators processed per chunk
@@ -673,7 +674,7 @@ func (e *Engine) StakeRewardPrecomputeChunksInTxn(ctx context.Context,
 // The epoch boundary passes maxChunks 0 and clears in its own transaction:
 // it must apply the round atomically, so it cannot stop part way. That call
 // only clears what no background run has, since background runs reset under
-// a budget. The pool outputs and pending credits that the last call deletes
+// a budget. The pool outputs and DRep pending credits that the last call deletes
 // are bounded by the pool and DRep counts, not by the batch size.
 func (e *Engine) resetRewardOutputsChunked(
 	ldb ledgerdb.LedgerDB,
@@ -719,7 +720,7 @@ func (e *Engine) resetRewardOutputsChunked(
 		}
 		if deleted < rewardOutputResetRows {
 			// What remains is the pool outputs, bounded by the pool count,
-			// and the pending credits.
+			// and the DRep pending credits.
 			if err := ldb.DeleteRewardOutputsForEpoch(epoch, txn); err != nil {
 				return false, fmt.Errorf(
 					"clear reward outputs for epoch %d: %w", epoch, err,

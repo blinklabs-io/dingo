@@ -132,6 +132,9 @@ func TestRewardOutputResetWithoutBudgetClearsInOneCall(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, cleared)
 	require.Zero(t, l.rows)
+	require.Equal(t, []int{
+		rewardOutputResetRows, rewardOutputResetRows, rewardOutputResetRows, 1,
+	}, l.batches, "the unbudgeted clearing still deletes in bounded batches")
 }
 
 func TestRewardOutputResetRefusesACreditedRound(t *testing.T) {

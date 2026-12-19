@@ -3640,7 +3640,8 @@ type MetadataStore interface {
 	DeleteRewardOutputsForEpoch(uint64, types.Txn) error
 	// DeleteRewardAccountOutputBatchForEpoch deletes at most limit
 	// reward_account_output rows of an epoch and returns how many it deleted;
-	// fewer than limit means none remain.
+	// fewer than limit means none remain. A limit that is not positive is an
+	// error.
 	DeleteRewardAccountOutputBatchForEpoch(
 		epoch uint64,
 		limit int,

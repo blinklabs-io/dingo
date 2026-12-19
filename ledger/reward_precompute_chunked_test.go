@@ -1434,3 +1434,25 @@ func TestChunkedRewardPrecomputeClearsOldOutputsAcrossSteps(t *testing.T) {
 	), got)
 	require.Len(t, got.poolOutputs, poolCount)
 }
+
+// A batch limit that is not positive must not turn into a full wipe of the
+// epoch's staged outputs.
+func TestStagedRewardOutputBatchDeleteRejectsANonPositiveLimit(t *testing.T) {
+	t.Parallel()
+	_, db := seedMultiPoolRewardPrecomputeFixture(t, 1, 1, 7)
+	ldb := seedDB(t, db)
+	require.NoError(t, ldb.SaveRewardAccountOutputs(
+		[]*models.RewardAccountOutput{{
+			StakingKey:  chunkedFixtureCredential(0x70, 1),
+			PoolKeyHash: chunkedFixtureCredential(0x40, 1),
+			RewardType:  "member", Epoch: 1, Amount: 1, Spendable: true,
+		}}, nil,
+	))
+	for _, limit := range []int{0, -1} {
+		_, err := ldb.DeleteRewardAccountOutputBatchForEpoch(1, limit, nil)
+		require.Error(t, err)
+	}
+	kept, err := ldb.GetRewardAccountOutputs(1, nil)
+	require.NoError(t, err)
+	require.Len(t, kept, 1)
+}
