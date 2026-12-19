@@ -29,6 +29,7 @@ import (
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/internal/config"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
+	hostplugin "github.com/blinklabs-io/dingo/plugin"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
@@ -218,6 +219,7 @@ func TestSignerEndpoint(t *testing.T) {
 // a stub aggregator: the signer registers once the node's slot clock is
 // usable, and the node stops it on shutdown.
 func TestNodeRunsTheSigner(t *testing.T) {
+	t.Parallel()
 	srv, registrations := registrationAggregator(t)
 	keys := newPoolKeys(t, 0)
 
@@ -240,6 +242,15 @@ func TestNodeRunsTheSigner(t *testing.T) {
 			ListenAddress: "127.0.0.1:0",
 		}),
 		dingo.WithMidnightConfig(dingo.MidnightConfig{Port: 0}),
+		// The built-in UTxO RPC server defaults to a fixed port, which
+		// another node on the host can hold; port 0 takes an ephemeral one.
+		dingo.WithPluginSelection(
+			hostplugin.CapabilityAPIUtxorpc,
+			hostplugin.Selection{
+				Provider: "builtin",
+				Config:   map[string]any{"port": uint(0)},
+			},
+		),
 		dingo.WithShutdownTimeout(5*time.Second),
 		dingo.WithNodeService(Service(serviceConfig(keys, srv.URL))),
 	))
@@ -250,7 +261,16 @@ func TestNodeRunsTheSigner(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- node.Run(ctx) }()
 
-	got := testutil.RequireReceive(t, registrations, testWait, "registration")
+	// Run returning before the signer registers means the node failed to
+	// start; report its error instead of waiting out the registration.
+	var got map[string]any
+	select {
+	case got = <-registrations:
+	case err := <-done:
+		require.FailNow(t, "node stopped before the signer registered", "Run: %v", err)
+	case <-time.After(testutil.AsyncWait):
+		require.FailNow(t, "timeout waiting for registration")
+	}
 	assert.Equal(t, float64(testEpoch+1), got["epoch"])
 	assert.Contains(t, got["party_id"], "pool1")
 
@@ -258,7 +278,7 @@ func TestNodeRunsTheSigner(t *testing.T) {
 	cancel()
 	require.NoError(
 		t,
-		testutil.RequireReceive(t, done, testWait, "Run returns"),
+		testutil.RequireReceive(t, done, testutil.AsyncWait, "Run returns"),
 	)
 }
 

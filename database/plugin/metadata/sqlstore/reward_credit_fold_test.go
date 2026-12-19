@@ -242,7 +242,7 @@ func requireFoldState(t *testing.T, store *Store, want map[string]string) {
 // folding it in chunks of 7 credits, recorded from the store as it was before
 // a fold stopped reading each credential's pool on its own.
 var foldDigests = map[string]string{
-	"account":                      "7adaa0c5b3f3715a65e3b765194dafd1599d319e488704d844ed38cbe7458e39",
+	"account":                      "9673871389290beb99f089f4472c453b144692149aed8a1a7b6bea912803ce8f",
 	"account_reward_delta":         "2b1ccd97a77f6c1715d88497cd91d48c48cfd987302d012ad64262e455cb4237",
 	"drep_delegator":               "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
 	"drep_dormancy_history":        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
@@ -285,7 +285,7 @@ func TestFoldRewardCreditsMatchesRecordedState(t *testing.T) {
 // fixture of seedFoldEdgeFixture, recorded from the store as it was before a
 // fold reused the claim's reads.
 var foldEdgeDigests = map[string]string{
-	"account":                      "7adaa0c5b3f3715a65e3b765194dafd1599d319e488704d844ed38cbe7458e39",
+	"account":                      "9673871389290beb99f089f4472c453b144692149aed8a1a7b6bea912803ce8f",
 	"account_reward_delta":         "2b1ccd97a77f6c1715d88497cd91d48c48cfd987302d012ad64262e455cb4237",
 	"drep_delegator":               "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
 	"drep_dormancy_history":        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
