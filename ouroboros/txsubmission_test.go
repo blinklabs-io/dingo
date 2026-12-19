@@ -1298,6 +1298,10 @@ type txSubmissionRelayHarnessOpts struct {
 	// transformReplyB runs after the real callback consumes requested cache
 	// entries, so a wire-order change cannot alter cache lookup semantics.
 	transformReplyB func([]txsubmission.TxBody)
+	// holdRequestTxsB runs when node B receives a body request, before it
+	// answers. The real client refuses to send a reply gouroboros would
+	// reject, so a test blocks here and writes its own reply to the muxer.
+	holdRequestTxsB func([]txsubmission.TxId)
 	// promRegistryA installs protocol metrics on node A, whose
 	// txsubmission server runs the relay pull loop under test.
 	promRegistryA prometheus.Registerer
@@ -1313,6 +1317,9 @@ type txSubmissionRelayHarnessOpts struct {
 	// onBlockingNextTxB runs when node B's RequestTxIds callback starts a
 	// blocking NextTx on the consumer it found.
 	onBlockingNextTxB func()
+	// connClosedA receives node A's connection-close callback, which carries
+	// the error that ended the session.
+	connClosedA connmanager.ConnectionManagerConnClosedFunc
 	// peerScoreThresholdA lowers node A's peer-score delay threshold.
 	peerScoreThresholdA float64
 }
@@ -1391,7 +1398,10 @@ func newTxSubmissionRelayHarnessWithOpts(
 	require.NoError(t, err)
 
 	cmA := connmanager.NewConnectionManager(
-		connmanager.ConnectionManagerConfig{Logger: logger},
+		connmanager.ConnectionManagerConfig{
+			Logger:         logger,
+			ConnClosedFunc: opts.connClosedA,
+		},
 	)
 	cmB := connmanager.NewConnectionManager(
 		connmanager.ConnectionManagerConfig{Logger: logger},
@@ -1472,6 +1482,21 @@ func newTxSubmissionRelayHarnessWithOpts(
 						opts.transformReplyB(bodies)
 					}
 					return bodies, err
+				}),
+			),
+		)
+	}
+
+	if opts.holdRequestTxsB != nil {
+		nodeBClientOpts = append(
+			nodeBClientOpts,
+			txsubmission.WithRequestTxsFunc(
+				nodeB.instrumentTxsubmissionRequestTxs(func(
+					ctx txsubmission.CallbackContext,
+					ids []txsubmission.TxId,
+				) ([]txsubmission.TxBody, error) {
+					opts.holdRequestTxsB(ids)
+					return nodeB.txsubmissionClientRequestTxs(ctx, ids)
 				}),
 			),
 		)
