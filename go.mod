@@ -21,7 +21,7 @@ require (
 	github.com/blinklabs-io/bursa v0.31.1-0.20261217003456-8421712924e1
 	github.com/blinklabs-io/dingo/sdk v0.1.0
 	github.com/blinklabs-io/go-scls v0.2.0
-	github.com/blinklabs-io/gouroboros v0.227.3-0.20261218150622-21e6ecb575de
+	github.com/blinklabs-io/gouroboros v0.227.3-0.20261219144222-0ae7f28f64b2
 	github.com/blinklabs-io/ouroboros-mock v0.22.1
 	github.com/blinklabs-io/plutigo v0.13.3
 	github.com/blockfrost/blockfrost-go v0.5.0
