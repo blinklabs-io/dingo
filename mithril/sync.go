@@ -1334,7 +1334,7 @@ func Sync(
 		var loadErr error
 		if keepChunks {
 			logger.Info(
-				"adopting ImmutableDB chunks",
+				"attempting ImmutableDB chunk adoption",
 				"component", "mithril",
 				"immutable_dir", bootstrapResult.ImmutableDir,
 			)

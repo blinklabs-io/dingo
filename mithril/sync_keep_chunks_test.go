@@ -38,7 +38,7 @@ import (
 )
 
 const (
-	adoptChunksLog      = `msg="adopting ImmutableDB chunks"`
+	adoptChunksLog      = `msg="attempting ImmutableDB chunk adoption"`
 	copyBlocksLog       = `msg="loading ImmutableDB blocks into blob store"`
 	adoptUnavailableLog = "database already holds block bodies; copying them"
 )
