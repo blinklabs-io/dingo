@@ -41,8 +41,18 @@ func effectiveDumpHistoryMaxItems(requested, defaultItems uint32) uint32 {
 	return defaultItems
 }
 
+// errDumpHistoryRolledBack reports that the chain rolled back under the
+// iterator. A rollback after the page holds blocks leaves blocks of an
+// abandoned fork in it. A rollback before the first block leaves the iterator
+// resuming after the rollback point, which lies below the start block the
+// request named, so that page would begin before its start_token.
+var errDumpHistoryRolledBack = errors.New(
+	"chain rolled back while collecting history page",
+)
+
 // collectDumpHistoryPage reads up to maxItems forward blocks from the iterator
-// using non-blocking Next. Skips rollback markers. next is the first block
+// using non-blocking Next. A rollback marker fails the page with
+// errDumpHistoryRolledBack wherever it falls. next is the first block
 // after the page, the one the following page starts at, and nil when the page
 // reaches the tip: a full page peeks one more forward block for it without
 // including that block in out. Pass requested maxItems and defaultItems; unset
@@ -97,8 +107,8 @@ func collectDumpHistoryPage(
 	return out, next, nil
 }
 
-// nextDumpHistoryBlock returns the next forward block, skipping rollback
-// markers, or nil at the chain tip.
+// nextDumpHistoryBlock returns the next forward block, or nil at the chain
+// tip. A rollback marker is errDumpHistoryRolledBack.
 func nextDumpHistoryBlock(
 	ctx context.Context,
 	iter dumpHistoryIterator,
@@ -114,10 +124,43 @@ func nextDumpHistoryBlock(
 			}
 			return nil, err
 		}
-		if res == nil || res.Rollback {
+		if res != nil && res.Rollback {
+			return nil, errDumpHistoryRolledBack
+		}
+		if res == nil {
 			continue
 		}
 		block := res.Block
 		return &block, nil
+	}
+}
+
+// collectDumpHistoryPageConsistent collects one page against a single chain
+// state. When a rollback lands it discards the page and collects again from a
+// fresh iterator, which sees the chain as it is after the rollback and reports
+// a start_token the rollback removed as not found. The retry is bounded by ctx.
+// open returns the iterator and its release function.
+func collectDumpHistoryPageConsistent(
+	ctx context.Context,
+	open func() (dumpHistoryIterator, func(), error),
+	version wireVersion,
+	maxItems uint32,
+	defaultItems uint32,
+	maxBytes int,
+	timestamp func(slot uint64, hash []byte) (uint64, error),
+) (out []*sync.AnyChainBlock, next *models.Block, err error) {
+	for {
+		iter, release, err := open()
+		if err != nil {
+			return nil, nil, err
+		}
+		out, next, err = collectDumpHistoryPage(
+			version, ctx, iter, maxItems, defaultItems, maxBytes, timestamp,
+		)
+		release()
+		if errors.Is(err, errDumpHistoryRolledBack) {
+			continue
+		}
+		return out, next, err
 	}
 }
