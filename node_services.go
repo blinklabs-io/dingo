@@ -142,7 +142,10 @@ func (n *Node) hasNodeServices() bool {
 type electingStakeReader interface {
 	GetEpochs() ([]models.Epoch, error)
 	ElectingPoolStake(slot uint64, pool lcommon.PoolKeyHash) (uint64, error)
-	NextEpochElectingPoolStake(pool lcommon.PoolKeyHash) (uint64, error)
+	NextEpochElectingPoolStake(
+		epoch uint64,
+		pool lcommon.PoolKeyHash,
+	) (uint64, error)
 }
 
 // ledgerPoolStakes reads pools' leader-election stake in an epoch from the
@@ -167,7 +170,7 @@ func ledgerPoolStakes(
 				return nil, fmt.Errorf("epoch %d is not in the ledger", epoch)
 			}
 			for i, pool := range pools {
-				stakes[i], err = ls.NextEpochElectingPoolStake(pool)
+				stakes[i], err = ls.NextEpochElectingPoolStake(epoch, pool)
 				if err != nil {
 					return nil, fmt.Errorf(
 						"stake of pool %x in epoch %d: %w", pool[:], epoch, err,

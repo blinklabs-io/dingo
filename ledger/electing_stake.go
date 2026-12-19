@@ -113,11 +113,15 @@ func (ls *LedgerState) ElectingPoolStake(
 }
 
 // NextEpochElectingPoolStake returns the pool's stake in the mark snapshot that
-// elects leaders for the epoch after the ledger's current one. That snapshot is
-// captured at the current epoch's start, so it is readable before the next
-// epoch begins. A pool with no row in it has no stake to bind, so the answer
-// is an error and not zero.
+// elects leaders for epoch, which must be the epoch after the ledger's current
+// one. That snapshot is captured at the current epoch's start, so it is
+// readable before the next epoch begins. The epoch is checked against the same
+// epoch cache snapshot that selects the stake snapshot, so a ledger that has
+// since advanced refuses instead of answering for the epoch after. A pool with
+// no row in the snapshot has no stake to bind, so the answer is an error and
+// not zero, and so is a row reconstructed after its boundary.
 func (ls *LedgerState) NextEpochElectingPoolStake(
+	epoch uint64,
 	poolKeyHash lcommon.PoolKeyHash,
 ) (uint64, error) {
 	epochCache := ls.epochCacheSnapshot()
@@ -127,8 +131,15 @@ func (ls *LedgerState) NextEpochElectingPoolStake(
 			ErrLeaderStakeSnapshotUnavailable,
 		)
 	}
-	next := epochCache[len(epochCache)-1].EpochId + 1
-	snapshotEpoch := leaderStakeSnapshotEpochInCache(next, epochCache)
+	if next := epochCache[len(epochCache)-1].EpochId + 1; epoch != next {
+		return 0, fmt.Errorf(
+			"%w: epoch %d is not the epoch after the ledger's (%d)",
+			ErrLeaderStakeSnapshotUnavailable,
+			epoch,
+			next,
+		)
+	}
+	snapshotEpoch := leaderStakeSnapshotEpochInCache(epoch, epochCache)
 	row, err := ls.ledgerDB().GetPoolStakeSnapshot(
 		snapshotEpoch,
 		models.PoolStakeSnapshotTypeMark,
@@ -143,6 +154,18 @@ func (ls *LedgerState) NextEpochElectingPoolStake(
 			"%w: pool has no stake in the mark snapshot of epoch %d",
 			ErrLeaderStakeSnapshotUnavailable,
 			snapshotEpoch,
+		)
+	}
+	if !ls.config.SkipLeaderStakeThresholdCheck &&
+		ls.shouldSkipPostMithrilMarkEligibilityWithCache(
+			row, snapshotEpoch, epochCache,
+		) {
+		return 0, fmt.Errorf(
+			"%w: epoch %d mark snapshot was reconstructed after its "+
+				"boundary (captured slot %d)",
+			ErrLeaderStakeSnapshotUnavailable,
+			snapshotEpoch,
+			row.CapturedSlot,
 		)
 	}
 	return uint64(row.TotalStake), nil
