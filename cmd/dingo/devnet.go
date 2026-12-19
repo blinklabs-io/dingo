@@ -319,6 +319,11 @@ func devnetSocketPathIn(runDir string, tempDirs ...string) (string, error) {
 	sum := sha256.Sum256([]byte(runDir))
 	name := "dingo-devnet-" + hex.EncodeToString(sum[:6])
 	for _, tempDir := range tempDirs {
+		// A temporary directory that does not exist is passed over, as a
+		// TMPDIR naming one would otherwise fail every long state directory.
+		if info, err := os.Stat(tempDir); err != nil || !info.IsDir() {
+			continue
+		}
 		dir := filepath.Join(tempDir, name)
 		if devnetSocketDirFits(dir) {
 			return filepath.Join(dir, devnetSocketName), nil

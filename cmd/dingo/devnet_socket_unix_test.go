@@ -43,7 +43,7 @@ func TestEnsureDevnetSocketDirIsPrivate(t *testing.T) {
 	_, err = ensureDevnetSocketDir(socketPath, runDir)
 	require.NoError(t, err)
 	require.NoError(t, remove())
-	require.NoFileExists(t, dir)
+	require.NoDirExists(t, dir)
 }
 
 func TestEnsureDevnetSocketDirRejectsUnsafeEntries(t *testing.T) {

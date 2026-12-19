@@ -24,13 +24,26 @@ import (
 )
 
 // shortTempDir returns a temporary directory with a path short enough to
-// leave room for socket paths, unlike t.TempDir, which embeds the test name.
+// leave room for a fallback socket directory inside it, unlike t.TempDir,
+// which embeds the test name. A long TMPDIR is passed over for /tmp, and the
+// test is skipped when neither is short enough.
 func shortTempDir(t *testing.T) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("", "dd")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	return dir
+	for _, root := range []string{os.TempDir(), "/tmp"} {
+		dir, err := os.MkdirTemp(root, "dd")
+		if err != nil {
+			continue
+		}
+		if devnetSocketDirFits(
+			filepath.Join(dir, "dingo-devnet-000000000000"),
+		) {
+			t.Cleanup(func() { _ = os.RemoveAll(dir) })
+			return dir
+		}
+		_ = os.RemoveAll(dir)
+	}
+	t.Skip("no temporary directory is short enough for a socket path")
+	return ""
 }
 
 func TestDevnetSocketPathFallsBackWhenRunDirectoryIsTooLong(t *testing.T) {
@@ -51,6 +64,17 @@ func TestDevnetSocketPathFallsBackWhenRunDirectoryIsTooLong(t *testing.T) {
 	other, err := devnetSocketPathIn(runDir+"x", tempDir)
 	require.NoError(t, err)
 	require.NotEqual(t, got, other)
+}
+
+func TestDevnetSocketPathSkipsAMissingTemporaryDirectory(t *testing.T) {
+	t.Parallel()
+
+	tempDir := shortTempDir(t)
+	missing := filepath.Join(tempDir, "missing")
+	runDir := filepath.Join(tempDir, strings.Repeat("d", 120))
+	got, err := devnetSocketPathIn(runDir, missing, tempDir)
+	require.NoError(t, err)
+	require.Equal(t, tempDir, filepath.Dir(filepath.Dir(got)))
 }
 
 func TestDevnetSocketPathReportsWhenNothingFits(t *testing.T) {
