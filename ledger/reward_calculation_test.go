@@ -838,9 +838,157 @@ func TestApplyStakeRewardsUsesDelayedRewardState(t *testing.T) {
 	const (
 		newEpoch            = uint64(4)
 		rewardSnapshotEpoch = uint64(1)
-		performanceEpoch    = uint64(2)
 		potsEpoch           = uint64(3)
 		boundarySlot        = uint64(400)
+	)
+	poolKey, rewardAccount, member := seedDelayedRewardRound(t, db)
+
+	txn := db.Transaction(context.Background(), true)
+	require.NoError(t, txn.Do(func(txn *database.Txn) error {
+		return ls.engine().ApplyStakeRewards(context.Background(), txn, newEpoch, boundarySlot, false)
+	}))
+	settleRewardCredits(t, ls)
+
+	rewardOwner, err := seedDB(t, db).GetAccountByCredential(
+		context.Background(),
+		0,
+		rewardAccount,
+		false,
+		nil,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, rewardOwner)
+	require.Equal(t, uint64(46_283), uint64(rewardOwner.Reward))
+
+	rewardMember, err := seedDB(t, db).GetAccountByCredential(
+		context.Background(),
+		0,
+		member,
+		false,
+		nil,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, rewardMember)
+	require.Equal(t, uint64(37_049), uint64(rewardMember.Reward))
+
+	liveInputs, err := seedDB(t, db).GetLiveStakeInputsForPools(
+		[][]byte{poolKey},
+		0, // gate off
+		nil,
+	)
+	require.NoError(t, err)
+	require.Len(t, liveInputs, 2)
+	liveStakeByKey := make(map[string]uint64, len(liveInputs))
+	for _, input := range liveInputs {
+		liveStakeByKey[string(input.StakingKey)] = uint64(input.Stake)
+	}
+	require.Equal(t, uint64(46_283), liveStakeByKey[string(rewardAccount)])
+	require.Equal(t, uint64(37_049), liveStakeByKey[string(member)])
+
+	state, err := seedDB(t, db).GetNetworkState(nil)
+	require.NoError(t, err)
+	require.NotNil(t, state)
+	require.Equal(t, uint64(99_916_668), uint64(state.Reserves))
+	require.Equal(t, uint64(0), uint64(state.Treasury))
+
+	pots, err := seedDB(t, db).GetRewardAdaPots(potsEpoch, nil)
+	require.NoError(t, err)
+	require.NotNil(t, pots)
+	require.Equal(t, uint64(1_000_000), uint64(pots.Rewards))
+
+	poolOutputs, err := seedDB(t, db).GetRewardPoolOutputs(rewardSnapshotEpoch, nil)
+	require.NoError(t, err)
+	require.Len(t, poolOutputs, 1)
+	require.Equal(t, uint64(83_333), uint64(poolOutputs[0].TotalReward))
+
+	accountOutputs, err := seedDB(t, db).GetRewardAccountOutputs(
+		rewardSnapshotEpoch,
+		nil,
+	)
+	require.NoError(t, err)
+	require.Len(t, accountOutputs, 2)
+	applied, err := seedDB(t, db).HasAppliedRewardCreditRound(
+		rewardSnapshotEpoch, nil,
+	)
+	require.NoError(t, err)
+	require.True(t, applied, "the round must be recorded as applied")
+
+	// Applying the same round again credits nothing more.
+	txn = db.Transaction(context.Background(), true)
+	require.NoError(t, txn.Do(func(txn *database.Txn) error {
+		return ls.engine().ApplyStakeRewards(context.Background(), txn, newEpoch, boundarySlot, false)
+	}))
+	settleRewardCredits(t, ls)
+
+	rewardOwner, err = seedDB(t, db).GetAccountByCredential(
+		context.Background(),
+		0,
+		rewardAccount,
+		false,
+		nil,
+	)
+	require.NoError(t, err)
+	require.Equal(t, uint64(46_283), uint64(rewardOwner.Reward))
+	rewardMember, err = seedDB(t, db).GetAccountByCredential(
+		context.Background(),
+		0,
+		member,
+		false,
+		nil,
+	)
+	require.NoError(t, err)
+	require.Equal(t, uint64(37_049), uint64(rewardMember.Reward))
+	liveInputs, err = seedDB(t, db).GetLiveStakeInputsForPools(
+		[][]byte{poolKey},
+		0, // gate off
+		nil,
+	)
+	require.NoError(t, err)
+	require.Len(t, liveInputs, 2)
+	liveStakeByKey = make(map[string]uint64, len(liveInputs))
+	for _, input := range liveInputs {
+		liveStakeByKey[string(input.StakingKey)] = uint64(input.Stake)
+	}
+	require.Equal(t, uint64(46_283), liveStakeByKey[string(rewardAccount)])
+	require.Equal(t, uint64(37_049), liveStakeByKey[string(member)])
+}
+
+// guardExpiredLeaderResult captures the post-application state a Task 10
+// scenario run produces, so gate-on and gate-off runs can be compared.
+type guardExpiredLeaderResult struct {
+	reserves           uint64
+	treasury           uint64
+	leaderReward       uint64 // credited to the reward (leader) account
+	memberReward       uint64 // credited to the member delegator
+	leaderOutputAmount uint64 // persisted leader account output amount
+	memberOutputAmount uint64 // persisted member account output amount
+}
+
+// applyGuardExpiredLeaderScenario seeds a single-pool reward application in
+// which the pool's reward (leader) account is expired as of the reward's
+// snapshot epoch, runs the application with the delegator-inactivity gate set
+// to gateEnabled, and returns the resulting network state and reward balances.
+//
+// It is the shared harness for the Task 10 reward-crediting guard. newEpoch is
+// 5, so epochengine.StakeRewardEpochsForApplication maps it to snapshot epoch 2: an
+// ExpirationEpoch of 1 is nonzero and strictly before 2 (expired), while an
+// unset (0) expiration is active. This is the same snapshot epoch Task 8 uses
+// to build the reward basis, so the guard and the basis agree on which snapshot
+// an account is judged against.
+
+// seedDelayedRewardRound seeds the round the boundary into epoch 4 applies:
+// one pool that made all ten blocks of epoch 2, delegated to by its owner and
+// one member from the epoch 1 snapshot, with epoch 3's pots. It returns the
+// pool's key hash and the owner's and the member's staking keys.
+func seedDelayedRewardRound(
+	t *testing.T,
+	db *database.Database,
+) ([]byte, []byte, []byte) {
+	t.Helper()
+	const (
+		rewardSnapshotEpoch = uint64(1)
+		performanceEpoch    = uint64(2)
+		potsEpoch           = uint64(3)
 	)
 	poolKey := rewardCalcHash(0x11)
 	rewardAccount := rewardCalcHash(0x22)
@@ -1023,139 +1171,9 @@ func TestApplyStakeRewardsUsesDelayedRewardState(t *testing.T) {
 		250,
 		uint(lcommon.CertificateTypeStakeRegistration),
 	)
-
-	txn := db.Transaction(context.Background(), true)
-	require.NoError(t, txn.Do(func(txn *database.Txn) error {
-		return ls.engine().ApplyStakeRewards(context.Background(), txn, newEpoch, boundarySlot, false)
-	}))
-	settleRewardCredits(t, ls)
-
-	rewardOwner, err := seedDB(t, db).GetAccountByCredential(
-		context.Background(),
-		0,
-		rewardAccount,
-		false,
-		nil,
-	)
-	require.NoError(t, err)
-	require.NotNil(t, rewardOwner)
-	require.Equal(t, uint64(46_283), uint64(rewardOwner.Reward))
-
-	rewardMember, err := seedDB(t, db).GetAccountByCredential(
-		context.Background(),
-		0,
-		member,
-		false,
-		nil,
-	)
-	require.NoError(t, err)
-	require.NotNil(t, rewardMember)
-	require.Equal(t, uint64(37_049), uint64(rewardMember.Reward))
-
-	liveInputs, err := seedDB(t, db).GetLiveStakeInputsForPools(
-		[][]byte{poolKey},
-		0, // gate off
-		nil,
-	)
-	require.NoError(t, err)
-	require.Len(t, liveInputs, 2)
-	liveStakeByKey := make(map[string]uint64, len(liveInputs))
-	for _, input := range liveInputs {
-		liveStakeByKey[string(input.StakingKey)] = uint64(input.Stake)
-	}
-	require.Equal(t, uint64(46_283), liveStakeByKey[string(rewardAccount)])
-	require.Equal(t, uint64(37_049), liveStakeByKey[string(member)])
-
-	state, err := seedDB(t, db).GetNetworkState(nil)
-	require.NoError(t, err)
-	require.NotNil(t, state)
-	require.Equal(t, uint64(99_916_668), uint64(state.Reserves))
-	require.Equal(t, uint64(0), uint64(state.Treasury))
-
-	pots, err := seedDB(t, db).GetRewardAdaPots(potsEpoch, nil)
-	require.NoError(t, err)
-	require.NotNil(t, pots)
-	require.Equal(t, uint64(1_000_000), uint64(pots.Rewards))
-
-	poolOutputs, err := seedDB(t, db).GetRewardPoolOutputs(rewardSnapshotEpoch, nil)
-	require.NoError(t, err)
-	require.Len(t, poolOutputs, 1)
-	require.Equal(t, uint64(83_333), uint64(poolOutputs[0].TotalReward))
-
-	accountOutputs, err := seedDB(t, db).GetRewardAccountOutputs(
-		rewardSnapshotEpoch,
-		nil,
-	)
-	require.NoError(t, err)
-	require.Len(t, accountOutputs, 2)
-	applied, err := seedDB(t, db).HasAppliedRewardCreditRound(
-		rewardSnapshotEpoch, nil,
-	)
-	require.NoError(t, err)
-	require.True(t, applied, "the round must be recorded as applied")
-
-	// Applying the same round again credits nothing more.
-	txn = db.Transaction(context.Background(), true)
-	require.NoError(t, txn.Do(func(txn *database.Txn) error {
-		return ls.engine().ApplyStakeRewards(context.Background(), txn, newEpoch, boundarySlot, false)
-	}))
-	settleRewardCredits(t, ls)
-
-	rewardOwner, err = seedDB(t, db).GetAccountByCredential(
-		context.Background(),
-		0,
-		rewardAccount,
-		false,
-		nil,
-	)
-	require.NoError(t, err)
-	require.Equal(t, uint64(46_283), uint64(rewardOwner.Reward))
-	rewardMember, err = seedDB(t, db).GetAccountByCredential(
-		context.Background(),
-		0,
-		member,
-		false,
-		nil,
-	)
-	require.NoError(t, err)
-	require.Equal(t, uint64(37_049), uint64(rewardMember.Reward))
-	liveInputs, err = seedDB(t, db).GetLiveStakeInputsForPools(
-		[][]byte{poolKey},
-		0, // gate off
-		nil,
-	)
-	require.NoError(t, err)
-	require.Len(t, liveInputs, 2)
-	liveStakeByKey = make(map[string]uint64, len(liveInputs))
-	for _, input := range liveInputs {
-		liveStakeByKey[string(input.StakingKey)] = uint64(input.Stake)
-	}
-	require.Equal(t, uint64(46_283), liveStakeByKey[string(rewardAccount)])
-	require.Equal(t, uint64(37_049), liveStakeByKey[string(member)])
+	return poolKey, rewardAccount, member
 }
 
-// guardExpiredLeaderResult captures the post-application state a Task 10
-// scenario run produces, so gate-on and gate-off runs can be compared.
-type guardExpiredLeaderResult struct {
-	reserves           uint64
-	treasury           uint64
-	leaderReward       uint64 // credited to the reward (leader) account
-	memberReward       uint64 // credited to the member delegator
-	leaderOutputAmount uint64 // persisted leader account output amount
-	memberOutputAmount uint64 // persisted member account output amount
-}
-
-// applyGuardExpiredLeaderScenario seeds a single-pool reward application in
-// which the pool's reward (leader) account is expired as of the reward's
-// snapshot epoch, runs the application with the delegator-inactivity gate set
-// to gateEnabled, and returns the resulting network state and reward balances.
-//
-// It is the shared harness for the Task 10 reward-crediting guard. newEpoch is
-// 5, so epochengine.StakeRewardEpochsForApplication maps it to snapshot epoch 2: an
-// ExpirationEpoch of 1 is nonzero and strictly before 2 (expired), while an
-// unset (0) expiration is active. This is the same snapshot epoch Task 8 uses
-// to build the reward basis, so the guard and the basis agree on which snapshot
-// an account is judged against.
 func applyGuardExpiredLeaderScenario(
 	t *testing.T,
 	gateEnabled bool,
