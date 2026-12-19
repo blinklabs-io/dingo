@@ -428,7 +428,14 @@ carry its pool's operational certificate and KES signature and a valid proof
 of possession, and each stake must equal the leader-election stake the node's
 own ledger gives the pool; a key may appear under one pool only. The signer
 re-reads its key files before each registration, so a KES or operational
-certificate rotation takes effect without a restart. The signer package
+certificate rotation takes effect without a restart. The aggregator's reported
+Mithril era selects the protocol: in Pythagoras the signer registers and signs
+with the STM key alone; in Lagrange it also registers a Jubjub key (beside the
+STM key file, with a `.snark` suffix) bound to the pool, stake and recording
+epoch, commits to the next signers' SNARK aggregate key in a message hashed
+with the rigid scheme, and attaches a Jubjub signature when its SNARK lottery
+wins. The signer verifies the other signers' SNARK keys as it does their STM
+keys. The signer package
 depends on the node, so the command layer supplies it as a node service;
 services start after the block producer and stop before storage closes; a
 service whose stop outlives a live restore's deadline stays on the node's

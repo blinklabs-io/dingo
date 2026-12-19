@@ -1600,6 +1600,8 @@
     # coldVkey: "/path/to/cold.vkey"
     # File holding the signer's own Mithril signing key. It is created on
     # first start; keep it, since the aggregator registers its public key.
+    # In the Mithril Lagrange era a second key is kept beside it, in the file
+    # with ".snark" appended; keep that one too.
     # stmKey: "/path/to/mithril-signer.key"
     # Aggregator to register with and submit to. It must serve the reference
     # Mithril aggregator API, which Dingo's own aggregator does not. If empty,

@@ -16,6 +16,7 @@ package signer
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -43,6 +44,11 @@ func (s *Signer) round(ctx context.Context) error {
 		return err
 	}
 	epoch := settings.Epoch
+	lagrange, err := s.lagrange(ctx)
+	if err != nil {
+		return err
+	}
+	s.lagrangeEra.Store(lagrange)
 	// A failed registration is for the next epoch's signing; it must not
 	// keep the signer from signing this one.
 	var registerErr error
@@ -74,10 +80,46 @@ func (s *Signer) round(ctx context.Context) error {
 	return registerErr
 }
 
+// lagrange reports whether the aggregator runs the Lagrange era, in which
+// signers also register and sign with a SNARK key. The era is the aggregator's
+// own report, Pythagoras when it serves none; an era this signer does not
+// know is an error rather than a guess.
+func (s *Signer) lagrange(ctx context.Context) (bool, error) {
+	status, err := s.cfg.Client.GetStatus(ctx)
+	var statusErr *mithril.HTTPStatusError
+	if errors.As(err, &statusErr) &&
+		statusErr.StatusCode == http.StatusNotFound {
+		// An aggregator that serves no status predates the eras.
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	switch status.MithrilEra {
+	case "", mithril.MithrilEraPythagoras:
+		return false, nil
+	case mithril.MithrilEraLagrange:
+		return true, nil
+	}
+	return false, fmt.Errorf("unsupported mithril era %q", status.MithrilEra)
+}
+
 // registration is the signer's registration at the current KES period: its
 // STM verification key and proof of possession, signed by the pool's KES key,
 // and the operational certificate that binds that key to the pool.
 func (s *Signer) registration() (mithril.AggregatorSigner, error) {
+	return s.buildRegistration(nil)
+}
+
+// snarkRegistration asks buildRegistration to add the SNARK key, bound to the
+// registration recorded at epoch.
+type snarkRegistration struct {
+	epoch uint64
+}
+
+func (s *Signer) buildRegistration(
+	snark *snarkRegistration,
+) (mithril.AggregatorSigner, error) {
 	var none mithril.AggregatorSigner
 	if err := s.reloadCredentials(); err != nil {
 		return none, err
@@ -119,13 +161,66 @@ func (s *Signer) registration() (mithril.AggregatorSigner, error) {
 	if err != nil {
 		return none, err
 	}
-	return mithril.AggregatorSigner{
+	registration := mithril.AggregatorSigner{
 		PartyID:                  s.partyID,
 		VerificationKey:          encodedVK,
 		VerificationKeySignature: encodedKESSignature,
 		OperationalCertificate:   encodedOpCert,
 		KESPeriod:                period - opCert.KESPeriod,
-	}, nil
+	}
+	if snark != nil {
+		if err := s.addSnarkRegistration(
+			&registration, period, snark.epoch,
+		); err != nil {
+			return none, err
+		}
+	}
+	return registration, nil
+}
+
+// addSnarkRegistration adds the Jubjub verification key, its KES signature at
+// period and its proof of bound possession to registration. The proof binds
+// the key to the pool's stake and the epoch the registration is recorded at,
+// so it cannot be replayed under another registration.
+func (s *Signer) addSnarkRegistration(
+	registration *mithril.AggregatorSigner,
+	period uint64,
+	epoch uint64,
+) error {
+	key, err := s.snarkSigningKey()
+	if err != nil {
+		return err
+	}
+	vk := key.VerificationKey()
+	signature, err := s.creds.KESSign(period, vk.Bytes())
+	if err != nil {
+		return fmt.Errorf("sign SNARK verification key: %w", err)
+	}
+	encodedSignature, err := mithril.EncodeKESSignature(signature)
+	if err != nil {
+		return err
+	}
+	encodedVK, err := vk.Encode()
+	if err != nil {
+		return err
+	}
+	registration.VerificationKeySnark = encodedVK
+	registration.VerificationKeySignatureSnark = encodedSignature
+	pool := lcommon.PoolKeyHash(s.creds.GetPoolID())
+	stakes, err := s.cfg.PoolStakes(epoch, []lcommon.PoolKeyHash{pool})
+	if err != nil {
+		return fmt.Errorf("read the pool's stake for epoch %d: %w", epoch, err)
+	}
+	if len(stakes) != 1 {
+		return fmt.Errorf("ledger returned %d stakes for one pool", len(stakes))
+	}
+	prefix := mithril.ProofOfBoundPossessionPrefix(stakes[0], epoch, pool)
+	proof, err := key.ProofOfBoundPossession(prefix)
+	if err != nil {
+		return err
+	}
+	registration.ProofOfBoundPossessionSnark = hex.EncodeToString(proof)
+	return nil
 }
 
 // register submits the signer's STM verification key, bound to the pool by a
@@ -135,7 +230,15 @@ func (s *Signer) registration() (mithril.AggregatorSigner, error) {
 // The aggregator records a registration made in epoch N at epoch N+1, opens
 // its registration round for that epoch, and rejects one naming any other.
 func (s *Signer) register(ctx context.Context, epoch uint64) error {
-	registration, err := s.registration()
+	var registration mithril.AggregatorSigner
+	var err error
+	if s.lagrangeEra.Load() {
+		registration, err = s.buildRegistration(
+			&snarkRegistration{epoch: epoch + 1},
+		)
+	} else {
+		registration, err = s.registration()
+	}
 	if err != nil {
 		return err
 	}
@@ -178,13 +281,33 @@ func (s *Signer) signStakeDistribution(
 		)
 		return false, nil
 	}
+	lagrange := s.lagrangeEra.Load()
+	params, err := s.cfg.Client.GetProtocolConfiguration(ctx, epoch)
+	if err != nil {
+		return false, err
+	}
+	nextParams, err := s.cfg.Client.GetProtocolConfiguration(ctx, epoch+1)
+	if err != nil {
+		return false, err
+	}
+	if err := nextParams.ProtocolParameters.Validate(); err != nil {
+		return false, fmt.Errorf("next protocol parameters: %w", err)
+	}
+	// The SNARK registrations are closed with the parameters of the epoch
+	// they sign in, which set their lottery targets.
+	var currentParams, nextSnarkParams *mithril.ProtocolParameters
+	if lagrange {
+		currentParams = &params.ProtocolParameters
+		nextSnarkParams = &nextParams.ProtocolParameters
+	}
 	// Signers sign two epochs after registering, and the next epoch's
 	// signers registered one epoch ago.
-	current, err := s.closeRegistration(
+	current, currentSnark, err := s.closeRegistration(
 		ctx,
 		epoch-2,
 		epoch,
 		settings.CurrentSigners,
+		currentParams,
 	)
 	if err != nil {
 		return false, err
@@ -198,11 +321,12 @@ func (s *Signer) signStakeDistribution(
 		)
 		return true, nil
 	}
-	next, err := s.closeRegistration(
+	next, nextSnark, err := s.closeRegistration(
 		ctx,
 		epoch-1,
 		epoch+1,
 		settings.NextSigners,
+		nextSnarkParams,
 	)
 	if err != nil {
 		return false, err
@@ -211,31 +335,47 @@ func (s *Signer) signStakeDistribution(
 	if err != nil {
 		return false, err
 	}
-	params, err := s.cfg.Client.GetProtocolConfiguration(ctx, epoch)
-	if err != nil {
-		return false, err
-	}
-	nextParams, err := s.cfg.Client.GetProtocolConfiguration(ctx, epoch+1)
-	if err != nil {
-		return false, err
-	}
-	if err := nextParams.ProtocolParameters.Validate(); err != nil {
-		return false, fmt.Errorf("next protocol parameters: %w", err)
-	}
 	message := mithril.ProtocolMessage{MessageParts: map[string]string{
 		"next_aggregate_verification_key": nextAVK,
 		"next_protocol_parameters":        nextParams.ProtocolParameters.ComputeHash(),
 		"current_epoch":                   strconv.FormatUint(epoch, 10),
-	}}.ComputeHash()
+	}}
+	if lagrange {
+		// The Lagrange era commits to the SNARK registration as well and
+		// hashes the message with the fixed-layout scheme; without a SNARK
+		// commitment there is no valid message to sign.
+		if nextSnark == nil {
+			return false, errors.New(
+				"lagrange era requires a SNARK aggregate verification key, " +
+					"but no next signer registered a SNARK key",
+			)
+		}
+		snarkAVK := nextSnark.AggregateVerificationKey()
+		message.MessageParts[mithril.MessagePartNextSnarkAVK] = snarkAVK
+		message.HashScheme = mithril.HashSchemeRigid
+	}
+	signedMessage := message.ComputeHash()
 
 	// The aggregator verifies the signature over the hash's text form.
 	signature, err := s.stmKey.Sign(
-		[]byte(message),
+		[]byte(signedMessage),
 		current,
 		params.ProtocolParameters,
 	)
 	if err != nil {
 		return false, err
+	}
+	if lagrange && currentSnark != nil && len(signature.Indexes) > 0 {
+		key, err := s.snarkSigningKey()
+		if err != nil {
+			return false, err
+		}
+		signature.Snark, err = key.SignSnark(
+			[]byte(signedMessage), currentSnark, params.ProtocolParameters,
+		)
+		if err != nil {
+			return false, err
+		}
 	}
 	if len(signature.Indexes) == 0 {
 		s.cfg.Logger.Info(
@@ -253,7 +393,7 @@ func (s *Signer) signStakeDistribution(
 			PartyID:       s.partyID,
 			Signature:     encodedSignature,
 			Indexes:       signature.Indexes,
-			SignedMessage: message,
+			SignedMessage: signedMessage,
 		},
 	)
 	var statusErr *mithril.HTTPStatusError
@@ -290,25 +430,29 @@ func (s *Signer) signStakeDistribution(
 // next epoch's closed registration becomes the aggregate verification key
 // the signature certifies, so an aggregator that could choose either could
 // hand the certificate chain to keys of its choosing.
+//
+// With snarkParams, the signers' SNARK keys are verified the same way and
+// closed too; the second result is nil when none of them registered one.
 func (s *Signer) closeRegistration(
 	ctx context.Context,
 	registeredAt uint64,
 	signingAt uint64,
 	signers []mithril.AggregatorSigner,
-) (*mithril.STMClosedRegistration, error) {
+	snarkParams *mithril.ProtocolParameters,
+) (*mithril.STMClosedRegistration, *mithril.SnarkClosedRegistration, error) {
 	registered, err := s.cfg.Client.GetRegisteredSigners(ctx, registeredAt)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if registered.RegisteredAt != registeredAt {
-		return nil, fmt.Errorf(
+		return nil, nil, fmt.Errorf(
 			"signers requested for registration epoch %d registered at epoch %d",
 			registeredAt,
 			registered.RegisteredAt,
 		)
 	}
 	if registered.SigningAt != signingAt {
-		return nil, fmt.Errorf(
+		return nil, nil, fmt.Errorf(
 			"signers registered at epoch %d sign at epoch %d, want %d",
 			registeredAt,
 			registered.SigningAt,
@@ -324,13 +468,13 @@ func (s *Signer) closeRegistration(
 	for i, signer := range signers {
 		pool, err := mithril.VerifySignerRegistration(signer)
 		if err != nil {
-			return nil, fmt.Errorf(
+			return nil, nil, fmt.Errorf(
 				"signer %s registered at epoch %d: %w",
 				signer.PartyID, registeredAt, err,
 			)
 		}
 		if _, dup := seen[pool]; dup {
-			return nil, fmt.Errorf(
+			return nil, nil, fmt.Errorf(
 				"signer %s appears twice at epoch %d",
 				signer.PartyID, registeredAt,
 			)
@@ -342,13 +486,13 @@ func (s *Signer) closeRegistration(
 	// N+1's leaders, the snapshot the pool's stake query reads in epoch N.
 	stakes, err := s.cfg.PoolStakes(registeredAt+1, pools)
 	if err != nil {
-		return nil, fmt.Errorf(
+		return nil, nil, fmt.Errorf(
 			"read stake of signers registered at epoch %d: %w",
 			registeredAt, err,
 		)
 	}
 	if len(stakes) != len(pools) {
-		return nil, fmt.Errorf(
+		return nil, nil, fmt.Errorf(
 			"ledger returned %d stakes for %d signers registered at epoch %d",
 			len(stakes), len(pools), registeredAt,
 		)
@@ -357,14 +501,14 @@ func (s *Signer) closeRegistration(
 	for i, signer := range signers {
 		stake, ok := published[signer.PartyID]
 		if !ok {
-			return nil, fmt.Errorf(
+			return nil, nil, fmt.Errorf(
 				"no stake published for signer %s at epoch %d",
 				signer.PartyID,
 				registeredAt,
 			)
 		}
 		if stake != stakes[i] {
-			return nil, fmt.Errorf(
+			return nil, nil, fmt.Errorf(
 				"%w: signer %s registered at epoch %d has stake %d, "+
 					"the aggregator publishes %d",
 				errStakeMismatch, signer.PartyID, registeredAt,
@@ -377,5 +521,42 @@ func (s *Signer) closeRegistration(
 			VerificationKey: signer.VerificationKey,
 		})
 	}
-	return mithril.NewSTMClosedRegistration(parties)
+	closed, err := mithril.NewSTMClosedRegistration(parties)
+	if err != nil {
+		return nil, nil, err
+	}
+	if snarkParams == nil {
+		return closed, nil, nil
+	}
+	snarkParties := make([]mithril.SnarkRegistrationParty, len(parties))
+	for i, signer := range signers {
+		// The proof of bound possession names the epoch the registration
+		// was recorded at, the one after it was made.
+		vk, err := mithril.VerifySignerSnarkRegistration(
+			signer, stakes[i], registeredAt+1,
+		)
+		if err != nil {
+			return nil, nil, fmt.Errorf(
+				"signer %s registered at epoch %d: %w",
+				signer.PartyID, registeredAt, err,
+			)
+		}
+		snarkParties[i], err = mithril.NewSnarkRegistrationParty(parties[i], vk)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	snark, err := mithril.NewSnarkClosedRegistration(snarkParties, *snarkParams)
+	if err != nil {
+		// No signer registered a SNARK key. The caller decides whether
+		// that is fatal.
+		s.cfg.Logger.Warn(
+			"mithril signer found no SNARK registration",
+			"component", "mithril-signer",
+			"registered_at", registeredAt,
+			"error", err,
+		)
+		return closed, nil, nil
+	}
+	return closed, snark, nil
 }

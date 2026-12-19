@@ -187,6 +187,10 @@ type stubAggregator struct {
 	nextParams        *mithril.ProtocolParameters
 	registeredAtShift uint64
 
+	// era is the Mithril era /status reports; an empty era makes the stub
+	// serve no status, as an aggregator that predates the eras does.
+	era string
+
 	// failEpochSettings is the number of epoch-settings requests to fail.
 	failEpochSettings atomic.Int32
 	// signatureStatus is the status returned for the next signature
@@ -212,6 +216,16 @@ func newStubAggregator(t *testing.T) *stubAggregator {
 		signatures:        make(chan map[string]any, 8),
 	}
 	mux := http.NewServeMux()
+	mux.HandleFunc(
+		"/status",
+		func(w http.ResponseWriter, r *http.Request) {
+			if stub.era == "" {
+				http.NotFound(w, r)
+				return
+			}
+			writeJSON(w, mithril.AggregatorStatus{MithrilEra: stub.era})
+		},
+	)
 	mux.HandleFunc(
 		"/epoch-settings",
 		func(w http.ResponseWriter, _ *http.Request) {

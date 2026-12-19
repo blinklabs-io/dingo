@@ -29,6 +29,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/blinklabs-io/bursa"
@@ -91,7 +92,16 @@ type Signer struct {
 	stmKey  *mithril.STMSigningKey
 	stmVK   *mithril.STMVerificationKey
 	partyID string
-	metrics *metrics
+
+	// snarkKey is the Jubjub key of the Lagrange era, created on first use
+	// so that a signer in an earlier era writes nothing for it.
+	snarkMu  sync.Mutex
+	snarkKey *mithril.SnarkSigningKey
+	metrics  *metrics
+
+	// lagrangeEra is the era the current round found the aggregator in. It
+	// is zero, the Pythagoras behaviour, until a round has read the era.
+	lagrangeEra atomic.Bool
 
 	progress *roundProgress
 }
@@ -222,6 +232,22 @@ func (s *Signer) reloadCredentials() error {
 	return nil
 }
 
+// snarkSigningKey returns the signer's Jubjub key, creating and persisting it
+// beside the STM key on first use.
+func (s *Signer) snarkSigningKey() (*mithril.SnarkSigningKey, error) {
+	s.snarkMu.Lock()
+	defer s.snarkMu.Unlock()
+	if s.snarkKey != nil {
+		return s.snarkKey, nil
+	}
+	key, err := loadOrCreateSnarkKey(snarkKeyPath(s.cfg.STMKeyPath))
+	if err != nil {
+		return nil, err
+	}
+	s.snarkKey = key
+	return key, nil
+}
+
 // PartyID returns the signer's identity on the aggregator, its pool ID.
 func (s *Signer) PartyID() string {
 	return s.partyID
@@ -336,15 +362,43 @@ func (m *epochMark) is(epoch uint64) bool { return m.set && m.epoch == epoch }
 
 func (m *epochMark) mark(epoch uint64) { m.epoch, m.set = epoch, true }
 
+// snarkKeyPath is where the signer's Jubjub key lives, beside the STM key.
+func snarkKeyPath(stmKeyPath string) string { return stmKeyPath + ".snark" }
+
 // loadOrCreateSTMKey reads the hex-encoded STM signing key at path, creating
 // it with owner-only permissions when absent.
 func loadOrCreateSTMKey(path string) (*mithril.STMSigningKey, error) {
+	return loadOrCreateKey(
+		path, "STM key",
+		mithril.STMSigningKeyFromBytes,
+		mithril.NewSTMSigningKey,
+		(*mithril.STMSigningKey).Bytes,
+	)
+}
+
+// loadOrCreateSnarkKey reads the hex-encoded Jubjub signing key at path,
+// creating it with owner-only permissions when absent.
+func loadOrCreateSnarkKey(path string) (*mithril.SnarkSigningKey, error) {
+	return loadOrCreateKey(
+		path, "SNARK key",
+		mithril.SnarkSigningKeyFromBytes,
+		mithril.NewSnarkSigningKey,
+		(*mithril.SnarkSigningKey).Bytes,
+	)
+}
+
+func loadOrCreateKey[K any](
+	path, label string,
+	decode func([]byte) (*K, error),
+	generate func() (*K, error),
+	encode func(*K) []byte,
+) (*K, error) {
 	f, err := keystore.OpenRegularFile(path)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-		return createSTMKey(path)
+		return createKey(path, label, generate, encode)
 	case err != nil:
-		return nil, fmt.Errorf("open STM key: %w", err)
+		return nil, fmt.Errorf("open %s: %w", label, err)
 	}
 	defer f.Close() //nolint:errcheck // read-only handle
 	if err := keystore.CheckOpenFilePermissions(f); err != nil {
@@ -352,17 +406,21 @@ func loadOrCreateSTMKey(path string) (*mithril.STMSigningKey, error) {
 	}
 	data, err := io.ReadAll(io.LimitReader(f, 1024))
 	if err != nil {
-		return nil, fmt.Errorf("read STM key: %w", err)
+		return nil, fmt.Errorf("read %s: %w", label, err)
 	}
 	raw, err := hex.DecodeString(strings.TrimSpace(string(data)))
 	if err != nil {
-		return nil, fmt.Errorf("decode STM key %q: %w", path, err)
+		return nil, fmt.Errorf("decode %s %q: %w", label, path, err)
 	}
-	return mithril.STMSigningKeyFromBytes(raw)
+	return decode(raw)
 }
 
-func createSTMKey(path string) (*mithril.STMSigningKey, error) {
-	key, err := mithril.NewSTMSigningKey()
+func createKey[K any](
+	path, label string,
+	generate func() (*K, error),
+	encode func(*K) []byte,
+) (*K, error) {
+	key, err := generate()
 	if err != nil {
 		return nil, err
 	}
@@ -372,15 +430,15 @@ func createSTMKey(path string) (*mithril.STMSigningKey, error) {
 		0o600,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("create STM key: %w", err)
+		return nil, fmt.Errorf("create %s: %w", label, err)
 	}
-	_, err = f.WriteString(hex.EncodeToString(key.Bytes()) + "\n")
+	_, err = f.WriteString(hex.EncodeToString(encode(key)) + "\n")
 	if closeErr := f.Close(); err == nil {
 		err = closeErr
 	}
 	if err != nil {
 		_ = os.Remove(path)
-		return nil, fmt.Errorf("write STM key: %w", err)
+		return nil, fmt.Errorf("write %s: %w", label, err)
 	}
 	return key, nil
 }
