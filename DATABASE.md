@@ -10109,7 +10109,10 @@ of one `AddAccountRewardByCredential` call per credit, in order: a credit whose
 row exists is skipped, a repeated credit in the batch counts once, every other
 credit is journaled and added to its account's `reward`, and each credited
 credential's `reward_live_stake` row is refreshed. Credits run in batches of
-200 (or fewer when the dialect's parameter limit requires it). SQLite and
+200 (or fewer when the dialect's parameter limit requires it); the credits are
+first stably ordered by credential, so one call touches the credential-leading
+journal and account index pages in key order while each credential's credits
+keep their relative order. SQLite and
 PostgreSQL identify fresh credits with a multi-row journal insert that returns
 its inserted natural keys; result order is irrelevant. The call is
 all-or-nothing, including within a caller-owned transaction: a savepoint around
@@ -10173,8 +10176,11 @@ bytes above `0x7f`.
 
 Outputs repeating a natural key `(epoch, credential_tag, staking_key,
 pool_key_hash, reward_type)` are first collapsed to the latest one, since
-PostgreSQL rejects a multi-row upsert that targets one unique key twice. Each
-chunk of the remaining outputs is one multi-row upsert into
+PostgreSQL rejects a multi-row upsert that targets one unique key twice. The
+remaining outputs are then sorted by `(credential_tag, staking_key, epoch,
+pool_key_hash, reward_type)`, the key order of the credential-leading index, so
+the upserts touch its pages in order. Each chunk of the remaining outputs is one
+multi-row upsert into
 `reward_account_output`, conflicting on that key. Its IDs are
 resolved one of two ways, chosen by the dialect's `SupportsReturning`:
 
