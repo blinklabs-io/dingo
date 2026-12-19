@@ -422,6 +422,13 @@ func loadLedgerStateConfig(
 		// validation and reward split), so replay must honor the same
 		// operator floor as serve mode.
 		MinPoolMargin: cfg.MinPoolMargin,
+		// CIP-50 pledge-leverage reward cap: consensus-affecting, must
+		// match serve mode on replay of the same DB.
+		PledgeLeverageEnabled: cfg.PledgeLeverageEnabled,
+		PledgeLeverage:        cfg.PledgeLeverage,
+		// The start era decides the epoch cache a fresh database is given,
+		// so replay must use the same one as serve mode.
+		StartInDijkstra: cfg.StartEra.IsDijkstra(),
 		DatabaseWorkerPoolConfig: ledger.DatabaseWorkerPoolConfig{
 			WorkerPoolSize: cfg.DatabaseWorkers,
 			TaskQueueSize:  cfg.DatabaseQueueSize,
