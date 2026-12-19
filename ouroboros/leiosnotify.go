@@ -84,6 +84,19 @@ func (e leiosForgedEBEntry) isEndorserBlockOffer() bool {
 	return e.point != nil || e.txOffer != nil
 }
 
+// offeredEndorserBlockSlot returns the slot of the endorser block an offer
+// entry names, or nil for any other kind of entry.
+func (e leiosForgedEBEntry) offeredEndorserBlockSlot() *uint64 {
+	switch {
+	case e.txOffer != nil:
+		return &e.txOffer.Slot
+	case e.point != nil && e.announcement == nil && e.vote == nil:
+		return &e.point.Slot
+	default:
+		return nil
+	}
+}
+
 // prototype-2026w31 accepts announcements for up to ten minutes, and only
 // relays them while they are at most five minutes old. The reference node
 // measures these bounds from the announced slot's wall-clock onset. Dingo
@@ -4179,6 +4192,17 @@ func (o *Ouroboros) leiosnotifyServerRequestNext(
 		if entry != nil {
 			if entry.deliveryError != nil {
 				return nil, entry.deliveryError
+			}
+			// A peer whose immutable tip is this node's disconnects on an
+			// offer below it, so such an offer is dropped rather than sent.
+			// The tip never moves back, so it is never retried. An unknown
+			// tip drops nothing.
+			if offered := entry.offeredEndorserBlockSlot(); offered != nil {
+				if immutable, known := o.leiosPeerPruneSlot(); known &&
+					*offered < immutable {
+					o.leiosEBLog.discardReservation(connKey, ctx.Server)
+					continue
+				}
 			}
 			point := entry.dependencyPoint
 			if point == nil && len(entry.dependencyHeader) > 0 {

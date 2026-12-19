@@ -128,9 +128,11 @@ func offerEntries(point ocommon.Point) map[string]leiosForgedEBEntry {
 	}
 }
 
-// An endorser block is offered whatever its distance above the immutable tip,
-// as the reference node does. On a network whose immutable tip trails the
-// selection by about 2160 slots, a lead requirement withheld every offer.
+// An endorser block at or above the immutable tip is offered whatever its
+// distance above it, as the reference node does. On a network whose immutable
+// tip trails the selection by about 2160 slots, a lead requirement withheld
+// every offer. An offer below the immutable tip is skipped: a peer at the same
+// tip disconnects on it.
 func TestLeiosNotifyOffersNotHeldBackByImmutableTip(t *testing.T) {
 	t.Parallel()
 	const trail = 2160
@@ -141,13 +143,15 @@ func TestLeiosNotifyOffersNotHeldBackByImmutableTip(t *testing.T) {
 		name      string
 		immutable func(context.Context) (uint64, bool, error)
 		slot      uint64
+		skipped   bool
 	}{
-		{"at immutable tip", fixedImmutable(offerTestImmutable, true), offerTestImmutable},
-		{"one above immutable tip", fixedImmutable(offerTestImmutable, true), offerTestImmutable + 1},
-		{"a Musashi trail above", fixedImmutable(offerTestImmutable, true), offerTestImmutable + trail},
-		{"no immutable point", fixedImmutable(0, false), 1},
-		{"lookup failure", lookupFailure, offerTestImmutable + 1},
-		{"no ledger", nil, 1},
+		{"below immutable tip", fixedImmutable(offerTestImmutable, true), offerTestImmutable - 1, true},
+		{"at immutable tip", fixedImmutable(offerTestImmutable, true), offerTestImmutable, false},
+		{"one above immutable tip", fixedImmutable(offerTestImmutable, true), offerTestImmutable + 1, false},
+		{"a Musashi trail above", fixedImmutable(offerTestImmutable, true), offerTestImmutable + trail, false},
+		{"no immutable point", fixedImmutable(0, false), 1, false},
+		{"lookup failure", lookupFailure, offerTestImmutable + 1, false},
+		{"no ledger", nil, 1, false},
 	}
 	for _, tc := range cases {
 		for shape, entry := range offerEntries(offerTestPoint(tc.slot, 1)) {
@@ -155,6 +159,15 @@ func TestLeiosNotifyOffersNotHeldBackByImmutableTip(t *testing.T) {
 				t.Parallel()
 				f := newOfferFixture(t, tc.immutable)
 				msg := f.firstMessage(t, entry)
+				if tc.skipped {
+					require.IsType(
+						t,
+						&leiosnotify.MsgVotesOffer{},
+						msg,
+						"offer below the immutable tip must yield to the vote",
+					)
+					return
+				}
 				if entry.txOffer != nil {
 					require.IsType(
 						t,
