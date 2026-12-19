@@ -77,6 +77,23 @@ type LedgerState interface {
 	OperationalCertificates(
 		ctx context.Context,
 	) (map[lcommon.Blake2b224]uint64, error)
+	// Constitution is the constitution in force. It returns
+	// ErrLedgerUnavailableInEra before Conway.
+	Constitution(ctx context.Context) (Constitution, error)
+	// ConstitutionalCommittee is the committee and each member's standing.
+	// It returns ErrLedgerUnavailableInEra before Conway.
+	ConstitutionalCommittee(ctx context.Context) (ConstitutionalCommittee, error)
+	// GovernanceProposals are the proposals under vote, in the order the
+	// ledger keeps them. It returns ErrLedgerUnavailableInEra before Conway.
+	GovernanceProposals(ctx context.Context) ([]GovernanceProposal, error)
+	// DelegateRepresentatives answers the DRep delegation, state and stake
+	// queries for the given credentials and the two predefined DReps, or for
+	// every DRep when credentials is empty. It returns
+	// ErrLedgerUnavailableInEra before Conway.
+	DelegateRepresentatives(
+		ctx context.Context,
+		credentials []lcommon.Credential,
+	) (DelegateRepresentatives, error)
 	// Close releases the state and everything it holds back.
 	Close()
 }
@@ -174,6 +191,12 @@ func (l *ledgerState) register(
 		"queryLedgerState/stakePools":              l.stakePools,
 		"queryLedgerState/stakePoolsPerformances":  l.stakePoolsPerformances,
 		"queryLedgerState/operationalCertificates": l.operationalCertificates,
+
+		"queryLedgerState/constitution":            l.constitution,
+		"queryLedgerState/constitutionalCommittee": l.constitutionalCommittee,
+		"queryLedgerState/governanceProposals":     l.governanceProposals,
+		"queryLedgerState/delegateRepresentatives": l.delegateRepresentatives,
+		"queryLedgerState/dump":                    l.dump,
 	} {
 		methods[name] = method
 		protocols[name] = ledgerStateProtocol
