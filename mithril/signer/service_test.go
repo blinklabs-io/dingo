@@ -223,9 +223,9 @@ func TestSignerEndpoint(t *testing.T) {
 
 // TestNodeRunsTheSigner starts a node with the signer service enabled against
 // a stub aggregator: the signer reaches the aggregator once the node's slot
-// clock is usable, and the node stops it on shutdown. The pool has no stake,
-// so it registers nothing, as the reference refuses to register a stakeless
-// pool in any era; the first request is what shows the service ran.
+// clock is usable, and the node stops it on shutdown. The stub answers 404 to
+// every request, and the first request, to /epoch-settings, is what shows the
+// service ran.
 func TestNodeRunsTheSigner(t *testing.T) {
 	t.Parallel()
 	requests := make(chan string, 16)

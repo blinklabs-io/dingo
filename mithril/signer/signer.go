@@ -93,8 +93,8 @@ type Signer struct {
 	stmVK   *mithril.STMVerificationKey
 	partyID string
 
-	// snarkKey is the Jubjub key of the Lagrange era, created on first use
-	// so that a signer in an earlier era writes nothing for it.
+	// snarkKey is the Jubjub key, created on the first registration because
+	// every registration carries the SNARK key.
 	snarkMu  sync.Mutex
 	snarkKey *mithril.SnarkSigningKey
 	metrics  *metrics

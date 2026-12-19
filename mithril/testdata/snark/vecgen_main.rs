@@ -155,7 +155,7 @@ fn main() {
             }
             signers.push(json!({
                 "stake": stakes[i],
-                "bls_vk_pop": hex::encode(init.bls_verification_key_proof_of_possession.to_canonical_bytes()),
+                "bls_vk": hex::encode(init.bls_verification_key_proof_of_possession.vk.to_canonical_bytes()),
                 "snark_signing_key": hex::encode(sk.to_canonical_bytes()),
                 "snark_vk_canonical": hex::encode(vk.to_canonical_bytes()),
                 "snark_vk_json": serde_json::to_value(vk).unwrap(),

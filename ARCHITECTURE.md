@@ -436,8 +436,8 @@ ledger cannot give registers nothing. The aggregator's reported
 Mithril era selects what is signed: in Pythagoras the signer signs with the STM
 key alone; in Lagrange it commits to the next signers' SNARK aggregate key in a
 message hashed with the rigid scheme and attaches a Jubjub signature when its
-SNARK lottery wins. The signer verifies the other signers' SNARK keys as it
-does their STM keys. The signer package
+SNARK lottery wins. In Lagrange, the signer verifies the other signers' SNARK
+keys as it does their STM keys. The signer package
 depends on the node, so the command layer supplies it as a node service;
 services start after the block producer and stop before storage closes; a
 service whose stop outlives a live restore's deadline stays on the node's

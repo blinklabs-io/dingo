@@ -32,7 +32,9 @@ type AggregatorSigner struct {
 	OperationalCertificate   string `json:"operational_certificate,omitempty"`
 	KESPeriod                uint64 `json:"kes_period"`
 	// The SNARK key, its KES signature and its proof of bound possession are
-	// registered from the Lagrange era; earlier registrations omit them.
+	// sent with every registration this signer makes, so the key is in place
+	// before the Lagrange era, which is the first to sign with it. A record
+	// from an older signer omits them.
 	VerificationKeySnark          string `json:"verification_key_for_snark,omitempty"`
 	VerificationKeySignatureSnark string `json:"verification_key_signature_for_snark,omitempty"`
 	ProofOfBoundPossessionSnark   string `json:"proof_of_bound_possession_for_snark,omitempty"`
