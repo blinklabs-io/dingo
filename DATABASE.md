@@ -2055,8 +2055,9 @@ either backup follow the same release-and-cleanup path and are not reported as
 `ErrCommitPauseExceeded`. `databaseLifecycle.snapshotMaxCommitPause`
 (`--db-snapshot-max-commit-pause`,
 `DINGO_DB_LIFECYCLE_SNAPSHOT_MAX_COMMIT_PAUSE`) sets `d` for every snapshot the
-node takes: the `dingo database snapshot` CLI, Bark's `CreateSnapshot`, and
-automatic epoch-boundary snapshots. The default, zero, is no bound.
+node takes: the `dingo database snapshot` CLI, Bark's native `CreateSnapshot`, and
+automatic epoch-boundary snapshots. A Bark SCLS export reads one checkpointable
+snapshot of the UTxO set and takes no commit pause. The default, zero, is no bound.
 
 **Storage scale benchmarks.** `make bench-storage-scale` runs
 `BenchmarkStorageScaleUtxo`, `BenchmarkStorageScaleBlobBlocks` and
@@ -2176,7 +2177,9 @@ Records `StorageMode`/`Network`/`BlobPlugin`/`MetadataPlugin` (restore refuses a
 plugin mismatch), `CommitTimestamp` (written as zero and read by nothing; the
 key stays because `checksum()` re-encodes the struct and a v0.94.2 manifest
 carries it), `TipSlot`/`TipHash`/`TipBlockNumber`,
-`DingoVersion`, byte sizes, an optional `Name`/`Description` label, `Gates` (a
+`DingoVersion`, byte sizes, an optional `Name`/`Description` label, an optional
+`Format` with `SCLSBytes`/`SCLSSHA256` for a Bark SCLS export (see
+[SCLS snapshots through Bark](#scls-snapshots-through-bark)), `Gates` (a
 `nodesettings.Values` snapshot of the source database's persisted node settings
 gates — `network_magic`, `start_era`, genesis hashes, ledger-semantics gates,
 etc. — read via `Database.NodeSettingsGates` at backup time, which for the
@@ -2248,7 +2251,7 @@ lets `database.New`'s own `CheckNodeSettings` catch a mismatch. Without
 opens the restored copy using the *manifest's own* recorded plugins — a
 self-consistency check, not a check against what the caller actually intends to
 run it with. A snapshot created by `Snapshot` has empty `Name` and `Description`
-fields. Bark's `CreateSnapshot` RPC passes its name and description to
+fields. Bark's native `CreateSnapshot` RPC passes its name and description to
 `SnapshotToCloud`, which updates the local manifest before any upload. Pass
 an empty cloud destination to create a labeled local snapshot.
 
