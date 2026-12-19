@@ -349,7 +349,7 @@ func (s *stubAggregator) addSigners(
 	t.Helper()
 	// A signer that cannot register yet, or no longer can, still has a key
 	// to list; those tests end before anything is signed.
-	ours, err := own.registration()
+	ours, err := own.registration(testEpoch)
 	if err != nil {
 		encoded, encErr := own.stmVK.Encode()
 		require.NoError(t, encErr)

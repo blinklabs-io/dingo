@@ -104,22 +104,15 @@ func (s *Signer) lagrange(ctx context.Context) (bool, error) {
 	return false, fmt.Errorf("unsupported mithril era %q", status.MithrilEra)
 }
 
-// registration is the signer's registration at the current KES period: its
-// STM verification key and proof of possession, signed by the pool's KES key,
-// and the operational certificate that binds that key to the pool.
-func (s *Signer) registration() (mithril.AggregatorSigner, error) {
-	return s.buildRegistration(nil)
-}
-
-// snarkRegistration asks buildRegistration to add the SNARK key, bound to the
-// registration recorded at epoch.
-type snarkRegistration struct {
-	epoch uint64
-}
-
-func (s *Signer) buildRegistration(
-	snark *snarkRegistration,
-) (mithril.AggregatorSigner, error) {
+// registration is the signer's registration for epoch at the current KES
+// period: its STM verification key and proof of possession, signed by the
+// pool's KES key, the operational certificate that binds that key to the pool,
+// and the SNARK key with its KES signature and proof of bound possession. The
+// reference registers the SNARK key in every era so that it is in place when
+// the aggregator enters Lagrange. Before Lagrange the key is best effort: if
+// the pool's stake for the recording epoch cannot be read, the registration
+// goes without it rather than not at all. In Lagrange it is required.
+func (s *Signer) registration(epoch uint64) (mithril.AggregatorSigner, error) {
 	var none mithril.AggregatorSigner
 	if err := s.reloadCredentials(); err != nil {
 		return none, err
@@ -168,15 +161,26 @@ func (s *Signer) buildRegistration(
 		OperationalCertificate:   encodedOpCert,
 		KESPeriod:                period - opCert.KESPeriod,
 	}
-	if snark != nil {
-		if err := s.addSnarkRegistration(
-			&registration, period, snark.epoch,
-		); err != nil {
-			return none, err
-		}
+	// A registration made in an epoch is recorded in the next one.
+	err = s.addSnarkRegistration(&registration, period, epoch+1)
+	if errors.Is(err, errSnarkStake) && !s.lagrangeEra.Load() {
+		s.cfg.Logger.Warn(
+			"mithril signer registers without a SNARK key",
+			"component", "mithril-signer",
+			"epoch", epoch,
+			"error", err,
+		)
+		return registration, nil
+	}
+	if err != nil {
+		return none, err
 	}
 	return registration, nil
 }
+
+// errSnarkStake marks a failure to read the pool's stake for the SNARK proof
+// of bound possession.
+var errSnarkStake = errors.New("SNARK stake unavailable")
 
 // addSnarkRegistration adds the Jubjub verification key, its KES signature at
 // period and its proof of bound possession to registration. The proof binds
@@ -187,6 +191,14 @@ func (s *Signer) addSnarkRegistration(
 	period uint64,
 	epoch uint64,
 ) error {
+	pool := lcommon.PoolKeyHash(s.creds.GetPoolID())
+	stakes, err := s.cfg.PoolStakes(epoch, []lcommon.PoolKeyHash{pool})
+	if err != nil {
+		return fmt.Errorf("%w: epoch %d: %w", errSnarkStake, epoch, err)
+	}
+	if len(stakes) != 1 {
+		return fmt.Errorf("%w: ledger returned %d stakes for one pool", errSnarkStake, len(stakes))
+	}
 	key, err := s.snarkSigningKey()
 	if err != nil {
 		return err
@@ -206,14 +218,6 @@ func (s *Signer) addSnarkRegistration(
 	}
 	registration.VerificationKeySnark = encodedVK
 	registration.VerificationKeySignatureSnark = encodedSignature
-	pool := lcommon.PoolKeyHash(s.creds.GetPoolID())
-	stakes, err := s.cfg.PoolStakes(epoch, []lcommon.PoolKeyHash{pool})
-	if err != nil {
-		return fmt.Errorf("read the pool's stake for epoch %d: %w", epoch, err)
-	}
-	if len(stakes) != 1 {
-		return fmt.Errorf("ledger returned %d stakes for one pool", len(stakes))
-	}
 	prefix := mithril.ProofOfBoundPossessionPrefix(stakes[0], epoch, pool)
 	proof, err := key.ProofOfBoundPossession(prefix)
 	if err != nil {
@@ -230,15 +234,7 @@ func (s *Signer) addSnarkRegistration(
 // The aggregator records a registration made in epoch N at epoch N+1, opens
 // its registration round for that epoch, and rejects one naming any other.
 func (s *Signer) register(ctx context.Context, epoch uint64) error {
-	var registration mithril.AggregatorSigner
-	var err error
-	if s.lagrangeEra.Load() {
-		registration, err = s.buildRegistration(
-			&snarkRegistration{epoch: epoch + 1},
-		)
-	} else {
-		registration, err = s.registration()
-	}
+	registration, err := s.registration(epoch)
 	if err != nil {
 		return err
 	}

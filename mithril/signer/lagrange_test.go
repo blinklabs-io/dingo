@@ -119,9 +119,7 @@ func newEraSigner(t *testing.T, era string) *testSigner {
 	s.stub.era = era
 	build := func(registeredAt uint64) []mithril.AggregatorSigner {
 		// A registration made in an epoch is recorded in the next one.
-		ours, err := s.buildRegistration(
-			&snarkRegistration{epoch: registeredAt + 1},
-		)
+		ours, err := s.registration(registeredAt)
 		require.NoError(t, err)
 		s.stub.stakes[ours.PartyID] = lagrangeStake
 		signers := []mithril.AggregatorSigner{ours}
@@ -182,9 +180,11 @@ func stmClosedRegistration(
 	return reg
 }
 
-func TestLagrangeRegistrationCarriesVerifiedSnarkKey(t *testing.T) {
-	t.Parallel()
-	s := newEraSigner(t, mithril.MithrilEraLagrange)
+// requireVerifiedSnarkRegistration runs a signer in era and checks that its
+// registration carries a SNARK key the aggregator can verify.
+func requireVerifiedSnarkRegistration(t *testing.T, era string) {
+	t.Helper()
+	s := newEraSigner(t, era)
 	s.start(t)
 
 	got := testutil.RequireReceive(
@@ -221,29 +221,43 @@ func TestLagrangeRegistrationCarriesVerifiedSnarkKey(t *testing.T) {
 	assert.NoError(t, err, "the SNARK key is persisted beside the STM key")
 }
 
-func TestPythagorasRegistrationOmitsSnarkKey(t *testing.T) {
+func TestLagrangeRegistrationCarriesVerifiedSnarkKey(t *testing.T) {
 	t.Parallel()
-	s := newEraSigner(t, mithril.MithrilEraPythagoras)
-	s.start(t)
-
-	got := testutil.RequireReceive(
-		t, s.stub.registrations, testWait, "registration",
-	)
-	assert.NotContains(t, got, "verification_key_for_snark")
-	assert.NotContains(t, got, "verification_key_signature_for_snark")
-	assert.NotContains(t, got, "proof_of_bound_possession_for_snark")
+	requireVerifiedSnarkRegistration(t, mithril.MithrilEraLagrange)
 }
 
-func TestPythagorasSignerCreatesNoSnarkKey(t *testing.T) {
+// The reference registers the SNARK key in every era, so that it is in place
+// when the aggregator enters Lagrange.
+func TestPythagorasRegistrationCarriesVerifiedSnarkKey(t *testing.T) {
+	t.Parallel()
+	requireVerifiedSnarkRegistration(t, mithril.MithrilEraPythagoras)
+}
+
+// Before Lagrange the SNARK key is best effort: a pool whose stake for the
+// recording epoch the ledger cannot give yet still registers its STM key.
+func TestPythagorasRegistrationFallsBackWithoutSnarkStake(t *testing.T) {
 	t.Parallel()
 	s := newTestSigner(t, testOptions{ownIsCurrent: true})
 	s.stub.era = mithril.MithrilEraPythagoras
 	s.start(t)
 
-	testutil.RequireReceive(t, s.stub.signatures, testWait, "signature")
+	got := testutil.RequireReceive(
+		t, s.stub.registrations, testWait, "registration",
+	)
+	assert.Contains(t, got, "verification_key")
+	assert.NotContains(t, got, "verification_key_for_snark")
+	assert.NotContains(t, got, "proof_of_bound_possession_for_snark")
 	_, err := os.Stat(snarkKeyPath(s.keys.stmKey))
-	assert.ErrorIs(t, err, os.ErrNotExist,
-		"a signer that never runs in Lagrange creates no SNARK key")
+	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestLagrangeRegistrationRequiresSnarkStake(t *testing.T) {
+	t.Parallel()
+	s := newTestSigner(t, testOptions{ownIsCurrent: true})
+	s.lagrangeEra.Store(true)
+	err := s.register(t.Context(), testEpoch)
+	require.ErrorIs(t, err, errSnarkStake)
+	assert.Empty(t, s.stub.registrations, "nothing is registered")
 }
 
 func TestLagrangeSignatureCommitsToSnarkAggregateKey(t *testing.T) {
