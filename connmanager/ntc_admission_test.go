@@ -272,8 +272,10 @@ func requireTrustedNtCActivityHeld(t *testing.T, manager *ConnectionManager) {
 			if activity.conn == nil {
 				return false
 			}
-			// The listener registers the connection before the hold is
-			// raised, so wait for the hold rather than sampling in between.
+			// The watcher of the previous connection releases its admission
+			// slot before it unregisters that connection's activity, so the
+			// owner seen here can still be the old one with its hold
+			// released. Wait for a registration whose hold is raised.
 			if activity.active <= 0 {
 				return false
 			}
