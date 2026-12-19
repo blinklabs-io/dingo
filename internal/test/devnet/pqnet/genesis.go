@@ -205,12 +205,18 @@ func writeNodeFiles(cfg config) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	port := func(i int) int { return cfg.basePort + i }
+	pool := func(i int) accessPoint {
+		addr, ok := cfg.hosts[fmt.Sprintf("pool%d", i)]
+		if !ok {
+			addr = "127.0.0.1"
+		}
+		return accessPoint{addr, cfg.basePort + i}
+	}
 	for i := 1; i <= cfg.pools; i++ {
 		var peers []accessPoint
 		for j := 1; j <= cfg.pools; j++ {
 			if j != i {
-				peers = append(peers, accessPoint{"127.0.0.1", port(j)})
+				peers = append(peers, pool(j))
 			}
 		}
 		if err := writeTopology(filepath.Join(dir, fmt.Sprintf("pool%d.json", i)), peers); err != nil {
@@ -219,7 +225,7 @@ func writeNodeFiles(cfg config) error {
 	}
 	var peers []accessPoint
 	for j := 1; j <= cfg.pools; j++ {
-		peers = append(peers, accessPoint{"127.0.0.1", port(j)})
+		peers = append(peers, pool(j))
 	}
 	return writeTopology(filepath.Join(dir, "relay.json"), peers)
 }

@@ -67,6 +67,21 @@
 #           load the nodes from another machine with -nodes NAME=ADDR:PORT;
 #           -r, -W and -N are then only recorded. Without it the private port
 #           listens on loopback.
+#   -H MAP  NAME=ADDR pairs, comma-separated, for a network split across
+#           machines: each node's peers dial it at ADDR and it listens for them
+#           there. Nodes not in MAP stay on loopback.
+#   -O NODES comma-separated nodes this machine runs (default all four:
+#           pool1,pool2,pool3,relay). The pump, when -r starts one here, loads
+#           only these nodes and runs at nice 10, so a node sharing its machine
+#           keeps priority.
+#   -P      prepare only: generate the network into DIR/net, print the
+#           genesis start time and exit, so one network can be copied to
+#           every machine. -S sets how far ahead the genesis starts (default
+#           30 seconds).
+#   -G NETDIR run the network generated into NETDIR by -P instead of
+#           generating one. The run then ends DURATION-30 seconds after the
+#           genesis start on every machine, the same chain time a local run
+#           gets.
 #   -B BINDIR use prebuilt dingo, pqpump and pqnet binaries from BINDIR instead
 #           of building them, for a host without Go. BINDIR/build.env sets
 #           COMMIT, DIRTY and GO_VERSION for run.json. The generator still
@@ -133,11 +148,16 @@ PUMP_WORKERS=1
 PUMP_LANES=32
 MEMPOOL_CAPACITY=0
 NTC_BIND_ADDR=""
+HOST_MAP=""
+LOCAL_NODES="pool1,pool2,pool3,relay"
+PREPARE_ONLY=0
+START_DELAY=30
+NET_DIR=""
 COMPRESS_LOGS=0
 SCRAPE_INTERVAL=10
 SAMPLE_INTERVAL=5
 
-while getopts "d:p:t:q:l:V:r:f:k:e:b:m:B:K:R:C:o:T:X:W:N:Z:M:E:" opt; do
+while getopts "d:p:t:q:l:V:r:f:k:e:b:m:B:K:R:C:o:T:X:W:N:Z:M:E:H:O:PS:G:" opt; do
 	case "${opt}" in
 	d) RUN_DIR="${OPTARG}" ;;
 	p) BASE_PORT="${OPTARG}" ;;
@@ -163,6 +183,11 @@ while getopts "d:p:t:q:l:V:r:f:k:e:b:m:B:K:R:C:o:T:X:W:N:Z:M:E:" opt; do
 	Z) COMPRESS_LOGS="${OPTARG}" ;;
 	M) MEMPOOL_CAPACITY="${OPTARG}" ;;
 	E) NTC_BIND_ADDR="${OPTARG}" ;;
+	H) HOST_MAP="${OPTARG}" ;;
+	O) LOCAL_NODES="${OPTARG}" ;;
+	P) PREPARE_ONLY=1 ;;
+	S) START_DELAY="${OPTARG}" ;;
+	G) NET_DIR="${OPTARG}" ;;
 	*) exit 2 ;;
 	esac
 done
@@ -244,6 +269,32 @@ if [[ -n "${NTC_BIND_ADDR}" && ! "${NTC_BIND_ADDR}" =~ ^[0-9A-Fa-f.:]+$ ]]; then
 	echo "run.sh: -E takes an IP address" >&2
 	exit 2
 fi
+declare -A NODE_ADDR=()
+if [[ -n "${HOST_MAP}" ]]; then
+	IFS=, read -ra pairs <<<"${HOST_MAP}"
+	for pair in "${pairs[@]}"; do
+		if ! [[ "${pair}" =~ ^(relay|pool[1-3])=([0-9A-Fa-f.:]+)$ ]]; then
+			echo "run.sh: -H entry ${pair} is not NODE=ADDR" >&2
+			exit 2
+		fi
+		NODE_ADDR["${BASH_REMATCH[1]}"]="${BASH_REMATCH[2]}"
+	done
+fi
+IFS=, read -ra LOCAL <<<"${LOCAL_NODES}"
+for name in "${LOCAL[@]}"; do
+	if ! [[ "${name}" =~ ^(relay|pool[1-3])$ ]]; then
+		echo "run.sh: -O takes nodes from pool1,pool2,pool3,relay" >&2
+		exit 2
+	fi
+done
+if ! [[ "${START_DELAY}" =~ ^[1-9][0-9]*$ ]]; then
+	echo "run.sh: -S takes a positive number of seconds" >&2
+	exit 2
+fi
+if [[ -n "${NET_DIR}" && ! -r "${NET_DIR}/config/byron-genesis.json" ]]; then
+	echo "run.sh: -G ${NET_DIR} holds no generated network" >&2
+	exit 2
+fi
 if ! [[ "${PUMP_WORKERS}" =~ ^[1-9][0-9]*$ && "${PUMP_LANES}" =~ ^[1-9][0-9]*$ ]]; then
 	echo "run.sh: -W and -N take a positive count" >&2
 	exit 2
@@ -321,25 +372,34 @@ else
 	fi
 	GO_VERSION="$(go env GOVERSION)"
 fi
-(cd "${REPO_ROOT}" &&
-	"${RUN_DIR}/bin/pqnet" \
-		-out "${RUN_DIR}/net" -base-port "${BASE_PORT}" \
-		-pq="$(as_bool "${PQ}")" -leios="$(as_bool "${LEIOS}")" \
-		-leios-votes="${LEIOS_VOTES_FLAG}" -kes="${KES_SCHEME_FLAG}" \
-		-opcert-reuse="$(as_bool "${OPCERT_REUSE}")" \
-		-tachys="${TACHYS_FLAG}" \
-		-active-slots-coeff "${COEFF}" -security-param "${SECURITY_PARAM}" \
-		-epoch-length "${EPOCH_LENGTH}" \
-		-eb-txs-size "${EB_TXS_SIZE}" -eb-references-size "${EB_REFERENCES_SIZE}" \
-		-max-block-body-size "${MAX_BLOCK_BODY_SIZE}" \
-		-slots-per-kes-period "${SLOTS_PER_KES_PERIOD}" \
-		-rotate-kes-period "${ROTATE_KES_PERIOD}")
+if [[ -n "${NET_DIR}" ]]; then
+	cp -a "${NET_DIR}" "${RUN_DIR}/net"
+else
+	(cd "${REPO_ROOT}" &&
+		"${RUN_DIR}/bin/pqnet" \
+			-out "${RUN_DIR}/net" -base-port "${BASE_PORT}" \
+			-start-delay "${START_DELAY}" -hosts "${HOST_MAP}" \
+			-pq="$(as_bool "${PQ}")" -leios="$(as_bool "${LEIOS}")" \
+			-leios-votes="${LEIOS_VOTES_FLAG}" -kes="${KES_SCHEME_FLAG}" \
+			-opcert-reuse="$(as_bool "${OPCERT_REUSE}")" \
+			-tachys="${TACHYS_FLAG}" \
+			-active-slots-coeff "${COEFF}" -security-param "${SECURITY_PARAM}" \
+			-epoch-length "${EPOCH_LENGTH}" \
+			-eb-txs-size "${EB_TXS_SIZE}" -eb-references-size "${EB_REFERENCES_SIZE}" \
+			-max-block-body-size "${MAX_BLOCK_BODY_SIZE}" \
+			-slots-per-kes-period "${SLOTS_PER_KES_PERIOD}" \
+			-rotate-kes-period "${ROTATE_KES_PERIOD}")
+fi
 # Slots are one second, so a KES period begins SLOTS_PER_KES_PERIOD seconds
 # after the previous one, counted from the genesis start.
 SYSTEM_START="$(sed -n 's/^ *"startTime": *\([0-9]*\).*/\1/p' "${RUN_DIR}/net/config/byron-genesis.json")"
 if ! [[ "${SYSTEM_START}" =~ ^[0-9]+$ ]]; then
 	echo "run.sh: no startTime in the generated Byron genesis" >&2
 	exit 1
+fi
+if [[ "${PREPARE_ONLY}" == 1 ]]; then
+	echo "${SYSTEM_START}"
+	exit 0
 fi
 
 start_node() {
@@ -401,7 +461,7 @@ start_node() {
 		config_args=(--config "${RUN_DIR}/dingo.yaml")
 	fi
 	env "${env_args[@]}" "${RUN_DIR}/bin/dingo" "${config_args[@]}" serve "${consensus_args[@]}" \
-		--bind-addr 127.0.0.1 \
+		--bind-addr "${NODE_ADDR[${name}]:-127.0.0.1}" \
 		--private-bind-addr "${NTC_BIND_ADDR:-127.0.0.1}" \
 		--port "${port}" \
 		--private-port "$((BASE_PORT + 20 + index))" \
@@ -434,6 +494,8 @@ write_run_json() {
   "pump_lanes": ${PUMP_LANES},
   "pump_remote": $(if [[ -n "${NTC_BIND_ADDR}" ]]; then echo true; else echo false; fi),
   "mempool_capacity": ${MEMPOOL_CAPACITY},
+  "host_map": "${HOST_MAP}",
+  "local_nodes": "${LOCAL_NODES}",
   "compressed_logs": $(as_bool "${COMPRESS_LOGS}"),
   "slots_per_kes_period": ${SLOTS_PER_KES_PERIOD},
   "rotate_kes_period": ${ROTATE_KES_PERIOD},
@@ -496,19 +558,24 @@ if ((MEMPOOL_CAPACITY > 0)); then
 	printf 'plugins:\n  mempool:\n    config:\n      capacity: %s\n' \
 		"${MEMPOOL_CAPACITY}" >"${RUN_DIR}/dingo.yaml"
 fi
-start_node pool1 1 pool1 true
-start_node pool2 2 pool2 true
-start_node pool3 3 pool3 true
-start_node relay 0 relay false
+for name in "${LOCAL[@]}"; do
+	case "${name}" in
+	relay) start_node relay 0 relay false ;;
+	*) start_node "${name}" "${name#pool}" "${name}" true ;;
+	esac
+done
 
 echo "run directory: ${RUN_DIR}"
 sampler &
 helpers+=("$!")
 PUMP_PID=""
 if [[ -z "${NTC_BIND_ADDR}" && "${RATE}" != 0 && "${RATE}" != 0.0 ]]; then
-	# The pump waits for the first block itself, so start it with the nodes.
-	"${RUN_DIR}/bin/pqpump" -dir "${RUN_DIR}" -rate "${RATE}" \
-		-workers "${PUMP_WORKERS}" -lanes "${PUMP_LANES}" \
+	# The pump waits for the first block itself, so start it with the nodes;
+	# its wait counts from the genesis start, which -G can put minutes away.
+	nice -n "$([[ "${LOCAL_NODES}" == pool1,pool2,pool3,relay ]] && echo 0 || echo 10)" \
+		"${RUN_DIR}/bin/pqpump" -dir "${RUN_DIR}" -rate "${RATE}" \
+		-workers "${PUMP_WORKERS}" -lanes "${PUMP_LANES}" -nodes "${LOCAL_NODES}" \
+		-wait "$((SYSTEM_START - $(date +%s) + 150))s" \
 		>"${RUN_DIR}/logs/pump.log" 2>&1 &
 	PUMP_PID="$!"
 	helpers+=("${PUMP_PID}")
@@ -517,6 +584,9 @@ fi
 # so watch them for the whole duration rather than sleeping through it.
 FAILED=""
 deadline=$(($(date +%s) + DURATION))
+if [[ -n "${NET_DIR}" ]]; then
+	deadline=$((SYSTEM_START + DURATION - 30))
+fi
 ROTATE_AT=0
 if ((ROTATE_KES_PERIOD > 0)); then
 	# A couple of seconds into the period, so no node still sees the last one.

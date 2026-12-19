@@ -18,6 +18,7 @@ package main
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"math"
 	"math/big"
@@ -567,4 +568,34 @@ func TestGenerateTachysEpochMustExceedTheStabilisationWindow(t *testing.T) {
 	cfg = tachysTestConfig(t.TempDir(), true, tachysVRFFree)
 	cfg.securityParam = 50
 	require.ErrorContains(t, generate(cfg), "randomness stabilisation window")
+}
+
+func TestGeneratePointsTopologiesAtTheGivenHosts(t *testing.T) {
+	t.Parallel()
+	out := t.TempDir()
+	cfg := testConfig(out, false, false)
+	cfg.hosts = map[string]string{"relay": "10.0.0.9", "pool1": "10.0.0.1", "pool2": "10.0.0.2"}
+	require.NoError(t, generate(cfg))
+	peers := func(node string) []accessPoint {
+		var topo topology
+		raw, err := os.ReadFile(filepath.Join(out, "topology", node+".json"))
+		require.NoError(t, err)
+		require.NoError(t, json.Unmarshal(raw, &topo))
+		require.Len(t, topo.LocalRoots, 1)
+		return topo.LocalRoots[0].AccessPoints
+	}
+	require.Equal(t, []accessPoint{{"10.0.0.2", 4102}}, peers("pool1"))
+	require.Equal(t, []accessPoint{{"10.0.0.1", 4101}}, peers("pool2"))
+	require.Equal(t, []accessPoint{{"10.0.0.1", 4101}, {"10.0.0.2", 4102}}, peers("relay"))
+}
+
+func TestGenerateTopologiesDefaultToLoopback(t *testing.T) {
+	t.Parallel()
+	out := t.TempDir()
+	require.NoError(t, generate(testConfig(out, false, false)))
+	raw, err := os.ReadFile(filepath.Join(out, "topology", "relay.json"))
+	require.NoError(t, err)
+	var topo topology
+	require.NoError(t, json.Unmarshal(raw, &topo))
+	require.Equal(t, []accessPoint{{"127.0.0.1", 4101}, {"127.0.0.1", 4102}}, topo.LocalRoots[0].AccessPoints)
 }

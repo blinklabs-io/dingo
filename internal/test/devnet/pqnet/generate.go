@@ -55,7 +55,10 @@ const (
 )
 
 type config struct {
-	out               string
+	out string
+	// hosts maps a node name to the address its peers dial; a node missing
+	// from it is dialled on loopback.
+	hosts             map[string]string
 	templates         string
 	pools             int
 	networkMagic      int

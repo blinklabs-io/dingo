@@ -26,6 +26,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 )
 
 func main() {
@@ -102,7 +103,23 @@ func main() {
 		&cfg.tachys, "tachys", "",
 		`consensus: empty for Praos, "vrf" for Tachys with VRF certificates in headers, "vrf-free" for Tachys with none; both need -active-slots-coeff 1`,
 	)
+	var hosts string
+	flag.StringVar(
+		&hosts, "hosts", "",
+		"comma-separated NAME=ADDR pairs: the address peers dial for that node (default loopback)",
+	)
 	flag.Parse()
+	if hosts != "" {
+		cfg.hosts = map[string]string{}
+		for pair := range strings.SplitSeq(hosts, ",") {
+			name, addr, ok := strings.Cut(pair, "=")
+			if !ok || name == "" || addr == "" {
+				fmt.Fprintf(os.Stderr, "pqnet: -hosts entry %q is not NAME=ADDR\n", pair)
+				os.Exit(2)
+			}
+			cfg.hosts[name] = addr
+		}
+	}
 	if cfg.out == "" {
 		fmt.Fprintln(os.Stderr, "pqnet: -out is required")
 		os.Exit(2)
