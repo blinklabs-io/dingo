@@ -28,6 +28,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	ouroboros "github.com/blinklabs-io/gouroboros"
+	"github.com/blinklabs-io/gouroboros/connection"
 	"github.com/prometheus/client_golang/prometheus"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
@@ -189,10 +190,7 @@ func (l *heldNtCListener) Accept() (net.Conn, error) {
 	}
 	if manager := l.manager.Load(); manager != nil {
 		l.releases <- manager.BeginTrustedNtCOneWayActivity(
-			ouroboros.ConnectionId{
-				LocalAddr:  held.local,
-				RemoteAddr: held.remote,
-			},
+			connection.NewConnectionId(held.local, held.remote),
 			0,
 		)
 	}
