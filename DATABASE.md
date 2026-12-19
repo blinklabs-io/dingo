@@ -4944,6 +4944,24 @@ and the comment `profile=parity era=conway namespaces=utxo/v0 bootstrap=false`:
 the file declares its era and namespace coverage and that it is a parity
 export. It is not a bootstrap artifact; no Dingo path restarts a node from it.
 
+#### SCLS snapshots through Bark
+
+Bark's `CreateSnapshot` takes a `format`. Unspecified and `NATIVE` create the
+native snapshot; `SCLS` runs the same export against one checkpointable
+snapshot of the node's own live UTxO set, with the same refusals (an
+unfinished bootstrap, pending rollback, failure mark or non-Conway tip), staging
+and full verification, and any other value is `INVALID_ARGUMENT`. The export is
+written as `utxo.scls` into a new `<snapshot dir>/<id>` directory beside a
+`manifest.json` that carries `format: "scls"`, the file's size and SHA-256, the
+tip and the manifest key authentication. The manifest is written last, and a
+failure removes the directory, so a partial export is never listed. Status and
+`ListSnapshots` report the format (native for a manifest without one). An SCLS
+snapshot stays local: it is not mirrored to a cloud destination. `VerifySnapshot`
+checks the manifest, the declared size and digest and the file's full SCLS
+verification instead of a restore into a scratch directory, and `DeleteSnapshot`
+removes the directory. `Restore` refuses it, both in Bark and in the lifecycle
+restore path, since a parity export is not a database.
+
 ### Ledger state as of a slot
 
 The `k` journal and the rows it covers answer a read as of a past slot as a

@@ -608,6 +608,18 @@ func (s *Set) RollbackTo(point ocommon.Point) error {
 	return err
 }
 
+// WithStore calls fn with the set's store while holding the set open, so a
+// reader outside the ledger's commit path, such as an export, never reads a
+// closed store. fn must not retain the store. It fails when the set is closing.
+func (s *Set) WithStore(fn func(*badgerutxo.Store) error) error {
+	release, ok := s.HoldOpen()
+	if !ok {
+		return errors.New("the live UTxO set is closing")
+	}
+	defer release()
+	return fn(s.store)
+}
+
 // Backup streams a consistent copy of the whole set to w.
 func (s *Set) Backup(ctx context.Context, w io.Writer) error {
 	return s.store.Backup(ctx, w)

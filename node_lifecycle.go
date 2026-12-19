@@ -75,6 +75,7 @@ import (
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/ledgerdb/badgerutxo"
 	"github.com/blinklabs-io/dingo/database/lifecycle"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/nodesettings"
@@ -1578,6 +1579,48 @@ func (n *Node) Snapshot(
 		description,
 		manifestOpts...,
 	)
+	return manifest, err
+}
+
+// SnapshotSCLS exports the live UTxO set as an SCLS snapshot in destDir. It
+// reads one checkpointable read transaction of the set and never quiesces the
+// node. It takes snapshotMu, so it never runs beside a Snapshot, Restore or
+// Truncate.
+func (n *Node) SnapshotSCLS(
+	ctx context.Context,
+	destDir string,
+	name string,
+	description string,
+) (lifecycle.Manifest, error) {
+	n.snapshotMu.Lock()
+	defer n.snapshotMu.Unlock()
+
+	if n.db == nil || n.utxoSet == nil {
+		return lifecycle.Manifest{}, errors.New(
+			"node has no live UTxO set to export",
+		)
+	}
+	manifestOpts, err := dblifecycle.ManifestOptions(n.config.databaseLifecycle)
+	if err != nil {
+		return lifecycle.Manifest{}, err
+	}
+	identity := dblifecycle.SCLSSnapshotIdentity{
+		StorageMode: n.db.Config().StorageMode,
+		Network:     n.db.Config().Network,
+		BlobPlugin: n.config.pluginSelections[plugin.CapabilityStorageBlob].
+			Provider,
+		MetadataPlugin: n.config.pluginSelections[plugin.CapabilityStorageMetadata].
+			Provider,
+	}
+	var manifest lifecycle.Manifest
+	err = n.utxoSet.WithStore(func(store *badgerutxo.Store) error {
+		var exportErr error
+		manifest, exportErr = dblifecycle.WriteSCLSSnapshot(
+			ctx, store, identity, destDir, name, description,
+			manifestOpts...,
+		)
+		return exportErr
+	})
 	return manifest, err
 }
 

@@ -86,6 +86,10 @@ func checkNoDataDirOverride(pluginKind string, cfg map[string]any) error {
 	)
 }
 
+// ErrSnapshotNotRestorable marks a snapshot whose format carries no database,
+// such as an SCLS parity export.
+var ErrSnapshotNotRestorable = errors.New("snapshot is not restorable")
+
 // ErrRestoreRollbackPending means restore mutated an external store and its
 // automatic compensation did not complete. The error includes the retained
 // backup directory. A live caller must not reopen or serve the target until
@@ -641,6 +645,12 @@ func restoreValidated(
 	)
 	if err != nil {
 		return Manifest{}, err
+	}
+	if manifest.IsSCLS() {
+		return Manifest{}, fmt.Errorf(
+			"%w: an SCLS export is a parity file, not a database",
+			ErrSnapshotNotRestorable,
+		)
 	}
 	if validate != nil {
 		if err := validate(manifest); err != nil {
