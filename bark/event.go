@@ -249,8 +249,8 @@ func (h *eventHub) read(
 	return out, next, false, h.wake
 }
 
-// admit reserves a stream slot for the caller, or reports which limit is hit.
-// admitAtHead is admit that also returns the head sequence in the same
+// admitAtHead reserves a stream slot for the caller, or reports which limit is
+// hit. It also returns the head sequence in the same
 // critical section, so a subscription counted as active has a start position
 // that no later event can precede.
 func (h *eventHub) admitAtHead(
@@ -260,12 +260,6 @@ func (h *eventHub) admitAtHead(
 	defer h.mu.Unlock()
 	release, err = h.admitLocked(host)
 	return release, h.last, err
-}
-
-func (h *eventHub) admit(host string) (release func(), err error) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.admitLocked(host)
 }
 
 func (h *eventHub) admitLocked(host string) (release func(), err error) {
@@ -287,27 +281,76 @@ func (h *eventHub) admitLocked(host string) (release func(), err error) {
 	return func() {
 		once.Do(func() {
 			h.mu.Lock()
-			h.active--
-			if h.perHost[host]--; h.perHost[host] <= 0 {
-				delete(h.perHost, host)
-			}
+			h.releaseSlotLocked(host)
 			h.mu.Unlock()
 		})
 	}, nil
 }
 
-func (h *eventHub) claimSubscriberID(id string) (release func(), ok bool) {
+// releaseSlotLocked returns the slot admitLocked reserved. Callers hold h.mu.
+func (h *eventHub) releaseSlotLocked(host string) {
+	h.active--
+	if h.perHost[host]--; h.perHost[host] <= 0 {
+		delete(h.perHost, host)
+	}
+}
+
+// ackAdmission is the state SubscribeWithAck needs from admission.
+type ackAdmission struct {
+	release   func()
+	releaseID func()
+	cursor    uint64
+	head      uint64
+	oldest    uint64
+	runID     string
+	restarted bool
+	joined    bool
+}
+
+// admitAck admits a SubscribeWithAck subscriber, claims its id and fixes its
+// start position under one hold of h.mu. A subscriber counted as active
+// therefore starts at a position no later event can precede.
+func (h *eventHub) admitAck(
+	host, id string,
+	cursor uint64,
+	previousRun string,
+) (adm ackAdmission, err error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	release, err := h.admitLocked(host)
+	if err != nil {
+		return adm, err
+	}
 	if _, taken := h.ackIDs[id]; taken {
-		return nil, false
+		h.releaseSlotLocked(host)
+		return adm, connect.NewError(
+			connect.CodeAlreadyExists,
+			errors.New("subscriber_id already has an open stream"),
+		)
 	}
 	h.ackIDs[id] = struct{}{}
+	adm.release = release
+	adm.releaseID = h.idReleaser(id)
+	adm.head = h.last
+	adm.oldest = h.oldestLocked()
+	adm.runID = h.idPrefix
+	adm.restarted = previousRun != "" && previousRun != adm.runID
+	adm.joined = !adm.restarted && previousRun == "" && cursor == 0
+	adm.cursor = cursor
+	if adm.restarted {
+		adm.cursor = adm.oldest - 1
+	} else if adm.joined {
+		adm.cursor = h.joinPositionLocked(id, adm.head, adm.oldest)
+	}
+	return adm, nil
+}
+
+func (h *eventHub) idReleaser(id string) func() {
 	return func() {
 		h.mu.Lock()
 		delete(h.ackIDs, id)
 		h.mu.Unlock()
-	}, true
+	}
 }
 
 // joinPositionLocked returns where a subscriber joining without a cursor
@@ -469,34 +512,16 @@ func (s *eventServiceHandler) SubscribeWithAck(
 		return err
 	}
 	host := archiveCallerKey(stream.Peer().Addr)
-	release, err := s.hub.admit(host)
+	adm, err := s.hub.admitAck(
+		host, id, start.GetLastAckedSequence(), start.GetLastAckedRunId(),
+	)
 	if err != nil {
 		return err
 	}
-	defer release()
-	releaseID, ok := s.hub.claimSubscriberID(id)
-	if !ok {
-		return connect.NewError(
-			connect.CodeAlreadyExists,
-			errors.New("subscriber_id already has an open stream"),
-		)
-	}
-	defer releaseID()
-
-	cursor := start.GetLastAckedSequence()
-	previousRun := start.GetLastAckedRunId()
-	s.hub.mu.Lock()
-	head := s.hub.last
-	oldest := s.hub.oldestLocked()
-	runID := s.hub.idPrefix
-	restarted := previousRun != "" && previousRun != runID
-	joined := !restarted && previousRun == "" && cursor == 0
-	if restarted {
-		cursor = oldest - 1
-	} else if joined {
-		cursor = s.hub.joinPositionLocked(id, head, oldest)
-	}
-	s.hub.mu.Unlock()
+	defer adm.release()
+	defer adm.releaseID()
+	cursor, head, oldest, runID := adm.cursor, adm.head, adm.oldest, adm.runID
+	restarted, joined := adm.restarted, adm.joined
 	if !restarted &&
 		(cursor > head || (cursor < head && cursor+1 < oldest)) {
 		return connect.NewError(
