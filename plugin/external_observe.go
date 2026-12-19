@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -70,9 +71,23 @@ func (h *Host) SetMetrics(reg prometheus.Registerer) error {
 			Help: "External plugin failures by plugin and reason.",
 		}, []string{"plugin", "reason"}),
 	}
-	for _, c := range []prometheus.Collector{m.events, m.failures} {
-		if err := reg.Register(c); err != nil {
-			return fmt.Errorf("register plugin metrics: %w", err)
+	// A second host on the same registry reuses the first one's collectors,
+	// as the node's other metrics do, so both count into the same series.
+	for _, c := range []**prometheus.CounterVec{&m.events, &m.failures} {
+		if err := reg.Register(*c); err != nil {
+			are, ok := errors.AsType[prometheus.AlreadyRegisteredError](err)
+			if !ok {
+				return fmt.Errorf("register plugin metrics: %w", err)
+			}
+			existing, ok := are.ExistingCollector.(*prometheus.CounterVec)
+			if !ok {
+				return fmt.Errorf(
+					"register plugin metrics: %w: existing collector is %T",
+					err,
+					are.ExistingCollector,
+				)
+			}
+			*c = existing
 		}
 	}
 	h.mu.Lock()
