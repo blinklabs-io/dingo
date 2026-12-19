@@ -2884,6 +2884,28 @@ func (f *BlockForger) readEbEvidence(currentSlot uint64) uint64 {
 	return 0
 }
 
+// headerFrontierInFlight reports that the verified header frontier is exactly
+// one block past the selected tip, at a slot the forger has reached: an
+// ordinary peer block whose body is still being fetched. The leader extends
+// its selected chain at the slot onset and chain selection resolves the
+// resulting same-height fork, as the reference node does. A frontier further
+// ahead, or at a slot not yet reached, means the node is behind the network
+// or its clock is, and still refuses.
+//
+// The same rule gates signing (DefaultBlockBuilder.BuildBlockOnContext) and
+// adoption (chain.AddLocalBlockIfHeaderCurrent, which states it
+// independently because chain and forging do not import each other); keep the
+// three identical.
+func headerFrontierInFlight(
+	tip, headerTip ochainsync.Tip,
+	slot uint64,
+) bool {
+	return len(tip.Point.Hash) > 0 &&
+		headerTip.BlockNumber == tip.BlockNumber+1 &&
+		headerTip.Point.Slot > tip.Point.Slot &&
+		headerTip.Point.Slot <= slot
+}
+
 // evaluateTipGates decides a slot from one reading. It is pure: the entry
 // gates and every later build attempt call it with their own reading, and
 // the caller acts on the verdict, so the two cannot apply different rules.
@@ -2900,10 +2922,22 @@ func (f *BlockForger) evaluateTipGates(r forgeTipReading) forgeTipGates {
 	if r.primaryTip.Slot > g.tipSlot {
 		g.applyGap = r.primaryTip.Slot - g.tipSlot
 	}
+	// A verified header past the selected chain is refused unless it is
+	// exactly one block in flight (see headerFrontierInFlight). Ahead of an
+	// empty primary chain nothing is in flight: there is no selected chain
+	// to extend.
 	g.headerFrontierAhead = (len(r.primaryTip.Hash) == 0 &&
 		len(r.headerTip.Point.Hash) > 0) ||
-		r.headerTip.BlockNumber > r.primaryTipBlockNumber ||
-		r.headerTip.Point.Slot > r.primaryTip.Slot
+		((r.headerTip.BlockNumber > r.primaryTipBlockNumber ||
+			r.headerTip.Point.Slot > r.primaryTip.Slot) &&
+			!headerFrontierInFlight(
+				ochainsync.Tip{
+					Point:       r.primaryTip,
+					BlockNumber: r.primaryTipBlockNumber,
+				},
+				r.headerTip,
+				r.currentSlot,
+			))
 	forgeFrontierSlot := max(g.parentSlot, r.headerTip.Point.Slot)
 	if forgeFrontierSlot > g.tipSlot {
 		g.forgeGap = forgeFrontierSlot - g.tipSlot

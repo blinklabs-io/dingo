@@ -1103,9 +1103,13 @@ func (c *Chain) addLocalBlock(
 }
 
 // AddLocalBlockIfHeaderCurrent adds a locally forged block only while the
-// crypto-verified header frontier still equals the selected block tip. The
-// check and block admission run under the same chain lock, so a peer header
-// cannot arrive between them and then be discarded by the local block.
+// crypto-verified header frontier equals the selected block tip, or is exactly
+// one block past it at a slot the local block has reached: a single peer block
+// whose body is still in flight, which the local block then competes with at
+// the same height. The check and block admission run under the same chain
+// lock, so a further peer header cannot arrive between them and then be
+// discarded by the local block. The rule matches the forger's
+// headerFrontierInFlight, which this package cannot import.
 func (c *Chain) AddLocalBlockIfHeaderCurrent(
 	ctx context.Context,
 	block ledger.Block,
@@ -1114,10 +1118,18 @@ func (c *Chain) AddLocalBlockIfHeaderCurrent(
 		ctx, block,
 		func() bool {
 			headerTip, ok := c.verifiedHeaderTip()
-			return ok &&
-				headerTip.BlockNumber == c.currentTip.BlockNumber &&
+			if !ok {
+				return false
+			}
+			if headerTip.BlockNumber == c.currentTip.BlockNumber &&
 				headerTip.Point.Slot == c.currentTip.Point.Slot &&
-				bytes.Equal(headerTip.Point.Hash, c.currentTip.Point.Hash)
+				bytes.Equal(headerTip.Point.Hash, c.currentTip.Point.Hash) {
+				return true
+			}
+			return len(c.currentTip.Point.Hash) > 0 &&
+				headerTip.BlockNumber == c.currentTip.BlockNumber+1 &&
+				headerTip.Point.Slot > c.currentTip.Point.Slot &&
+				headerTip.Point.Slot <= block.SlotNumber()
 		},
 	)
 }
