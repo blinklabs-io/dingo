@@ -19,6 +19,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"os"
 	"slices"
 	"strconv"
@@ -233,31 +234,29 @@ func TestPythagorasRegistrationCarriesVerifiedSnarkKey(t *testing.T) {
 	requireVerifiedSnarkRegistration(t, mithril.MithrilEraPythagoras)
 }
 
-// Before Lagrange the SNARK key is best effort: a pool whose stake for the
-// recording epoch the ledger cannot give yet still registers its STM key.
-func TestPythagorasRegistrationFallsBackWithoutSnarkStake(t *testing.T) {
+// As in the reference, a pool whose own stake for the recording epoch cannot
+// be read registers nothing, in any era.
+func TestRegistrationFailsWithoutOwnStake(t *testing.T) {
 	t.Parallel()
-	s := newTestSigner(t, testOptions{ownIsCurrent: true})
-	s.stub.era = mithril.MithrilEraPythagoras
-	s.start(t)
-
-	got := testutil.RequireReceive(
-		t, s.stub.registrations, testWait, "registration",
-	)
-	assert.Contains(t, got, "verification_key")
-	assert.NotContains(t, got, "verification_key_for_snark")
-	assert.NotContains(t, got, "proof_of_bound_possession_for_snark")
-	_, err := os.Stat(snarkKeyPath(s.keys.stmKey))
-	assert.ErrorIs(t, err, os.ErrNotExist)
-}
-
-func TestLagrangeRegistrationRequiresSnarkStake(t *testing.T) {
-	t.Parallel()
-	s := newTestSigner(t, testOptions{ownIsCurrent: true})
-	s.lagrangeEra.Store(true)
-	err := s.register(t.Context(), testEpoch)
-	require.ErrorIs(t, err, errSnarkStake)
-	assert.Empty(t, s.stub.registrations, "nothing is registered")
+	for _, era := range []string{
+		mithril.MithrilEraPythagoras, mithril.MithrilEraLagrange,
+	} {
+		t.Run(era, func(t *testing.T) {
+			t.Parallel()
+			s := newTestSigner(t, testOptions{
+				ownIsCurrent: true,
+				poolStakes: func(
+					uint64, []lcommon.PoolKeyHash,
+				) ([]uint64, error) {
+					return nil, errors.New("epoch not in the ledger")
+				},
+			})
+			s.lagrangeEra.Store(era == mithril.MithrilEraLagrange)
+			err := s.register(t.Context(), testEpoch)
+			require.ErrorContains(t, err, "read the pool's stake")
+			assert.Empty(t, s.stub.registrations, "nothing is registered")
+		})
+	}
 }
 
 func TestLagrangeSignatureCommitsToSnarkAggregateKey(t *testing.T) {

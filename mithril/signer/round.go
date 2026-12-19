@@ -104,41 +104,57 @@ func (s *Signer) lagrange(ctx context.Context) (bool, error) {
 	return false, fmt.Errorf("unsupported mithril era %q", status.MithrilEra)
 }
 
-// registration is the signer's registration for epoch at the current KES
-// period: its STM verification key and proof of possession, signed by the
-// pool's KES key, the operational certificate that binds that key to the pool,
+// registration is the signer's registration for epoch: the STM registration
 // and the SNARK key with its KES signature and proof of bound possession. The
 // reference registers the SNARK key in every era so that it is in place when
-// the aggregator enters Lagrange. Before Lagrange the key is best effort: if
-// the pool's stake for the recording epoch cannot be read, the registration
-// goes without it rather than not at all. In Lagrange it is required.
+// the aggregator enters Lagrange. The registration fails when the pool's stake
+// for the recording epoch cannot be read, as in the reference.
 func (s *Signer) registration(epoch uint64) (mithril.AggregatorSigner, error) {
 	var none mithril.AggregatorSigner
-	if err := s.reloadCredentials(); err != nil {
+	registration, period, err := s.stmRegistration()
+	if err != nil {
 		return none, err
+	}
+	// A registration made in an epoch is recorded in the next one.
+	if err := s.addSnarkRegistration(
+		&registration, period, epoch+1,
+	); err != nil {
+		return none, err
+	}
+	return registration, nil
+}
+
+// stmRegistration is the registration at the current KES period: the STM
+// verification key and proof of possession, signed by the pool's KES key, and
+// the operational certificate that binds that key to the pool. It also returns
+// the KES period it was signed at.
+func (s *Signer) stmRegistration() (mithril.AggregatorSigner, uint64, error) {
+	var none mithril.AggregatorSigner
+	if err := s.reloadCredentials(); err != nil {
+		return none, 0, err
 	}
 	slot, err := s.cfg.Slot()
 	if err != nil {
-		return none, fmt.Errorf("compute current slot: %w", err)
+		return none, 0, fmt.Errorf("compute current slot: %w", err)
 	}
 	if err := s.creds.ValidateKESPeriod(s.cfg.Genesis, slot); err != nil {
-		return none, fmt.Errorf("validate KES period: %w", err)
+		return none, 0, fmt.Errorf("validate KES period: %w", err)
 	}
 	period, err := forging.CurrentKESPeriodFromGenesis(s.cfg.Genesis, slot)
 	if err != nil {
-		return none, err
+		return none, 0, err
 	}
 	opCert := s.opCert
 	if err := s.creds.UpdateKESPeriod(period); err != nil {
-		return none, fmt.Errorf("evolve KES key: %w", err)
+		return none, 0, fmt.Errorf("evolve KES key: %w", err)
 	}
 	kesSignature, err := s.creds.KESSign(period, s.stmVK.Bytes())
 	if err != nil {
-		return none, fmt.Errorf("sign verification key: %w", err)
+		return none, 0, fmt.Errorf("sign verification key: %w", err)
 	}
 	encodedKESSignature, err := mithril.EncodeKESSignature(kesSignature)
 	if err != nil {
-		return none, err
+		return none, 0, err
 	}
 	encodedOpCert, err := mithril.EncodeOperationalCertificate(
 		opCert.KESVKey,
@@ -148,11 +164,11 @@ func (s *Signer) registration(epoch uint64) (mithril.AggregatorSigner, error) {
 		opCert.ColdVKey,
 	)
 	if err != nil {
-		return none, err
+		return none, 0, err
 	}
 	encodedVK, err := s.stmVK.Encode()
 	if err != nil {
-		return none, err
+		return none, 0, err
 	}
 	registration := mithril.AggregatorSigner{
 		PartyID:                  s.partyID,
@@ -161,26 +177,8 @@ func (s *Signer) registration(epoch uint64) (mithril.AggregatorSigner, error) {
 		OperationalCertificate:   encodedOpCert,
 		KESPeriod:                period - opCert.KESPeriod,
 	}
-	// A registration made in an epoch is recorded in the next one.
-	err = s.addSnarkRegistration(&registration, period, epoch+1)
-	if errors.Is(err, errSnarkStake) && !s.lagrangeEra.Load() {
-		s.cfg.Logger.Warn(
-			"mithril signer registers without a SNARK key",
-			"component", "mithril-signer",
-			"epoch", epoch,
-			"error", err,
-		)
-		return registration, nil
-	}
-	if err != nil {
-		return none, err
-	}
-	return registration, nil
+	return registration, period, nil
 }
-
-// errSnarkStake marks a failure to read the pool's stake for the SNARK proof
-// of bound possession.
-var errSnarkStake = errors.New("SNARK stake unavailable")
 
 // addSnarkRegistration adds the Jubjub verification key, its KES signature at
 // period and its proof of bound possession to registration. The proof binds
@@ -194,10 +192,13 @@ func (s *Signer) addSnarkRegistration(
 	pool := lcommon.PoolKeyHash(s.creds.GetPoolID())
 	stakes, err := s.cfg.PoolStakes(epoch, []lcommon.PoolKeyHash{pool})
 	if err != nil {
-		return fmt.Errorf("%w: epoch %d: %w", errSnarkStake, epoch, err)
+		return fmt.Errorf("read the pool's stake for epoch %d: %w", epoch, err)
 	}
 	if len(stakes) != 1 {
-		return fmt.Errorf("%w: ledger returned %d stakes for one pool", errSnarkStake, len(stakes))
+		return fmt.Errorf("ledger returned %d stakes for one pool", len(stakes))
+	}
+	if stakes[0] == 0 {
+		return fmt.Errorf("pool has no stake for epoch %d", epoch)
 	}
 	key, err := s.snarkSigningKey()
 	if err != nil {

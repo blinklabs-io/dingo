@@ -62,10 +62,16 @@ func serviceEnv(slot func() (uint64, bool, error)) dingo.NodeServiceEnv {
 		ShelleyGenesis: testGenesis(),
 		LedgerView:     fakeLedger{},
 		WallClockSlot:  slot,
+		// The signer reads its own pool's stake to register; no signer set
+		// is published here, so nothing else is asked.
 		PoolStakes: func(
-			uint64, []lcommon.PoolKeyHash,
+			_ uint64, pools []lcommon.PoolKeyHash,
 		) ([]uint64, error) {
-			return nil, errors.New("no stake in this test")
+			stakes := make([]uint64, len(pools))
+			for i := range stakes {
+				stakes[i] = 1000
+			}
+			return stakes, nil
 		},
 	}
 }
@@ -216,11 +222,23 @@ func TestSignerEndpoint(t *testing.T) {
 }
 
 // TestNodeRunsTheSigner starts a node with the signer service enabled against
-// a stub aggregator: the signer registers once the node's slot clock is
-// usable, and the node stops it on shutdown.
+// a stub aggregator: the signer reaches the aggregator once the node's slot
+// clock is usable, and the node stops it on shutdown. The pool has no stake,
+// so it registers nothing, as the reference refuses to register a stakeless
+// pool in any era; the first request is what shows the service ran.
 func TestNodeRunsTheSigner(t *testing.T) {
 	t.Parallel()
-	srv, registrations := registrationAggregator(t)
+	requests := make(chan string, 16)
+	srv := httptest.NewServer(http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case requests <- r.URL.Path:
+			default:
+			}
+			http.NotFound(w, r)
+		},
+	))
+	t.Cleanup(srv.Close)
 	keys := newPoolKeys(t, 0)
 
 	cardanoCfg, err := cardano.NewCardanoNodeConfigFromFile(
@@ -261,18 +279,16 @@ func TestNodeRunsTheSigner(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- node.Run(ctx) }()
 
-	// Run returning before the signer registers means the node failed to
-	// start; report its error instead of waiting out the registration.
-	var got map[string]any
+	// Run returning before the signer calls the aggregator means the node
+	// failed to start; report its error instead of waiting out the request.
 	select {
-	case got = <-registrations:
+	case path := <-requests:
+		assert.Equal(t, "/epoch-settings", path, "the signer's first request")
 	case err := <-done:
-		require.FailNow(t, "node stopped before the signer registered", "Run: %v", err)
+		require.FailNow(t, "node stopped before the signer called the aggregator", "Run: %v", err)
 	case <-time.After(testutil.AsyncWait):
-		require.FailNow(t, "timeout waiting for registration")
+		require.FailNow(t, "timeout waiting for the signer's first request")
 	}
-	assert.Equal(t, float64(testEpoch+1), got["epoch"])
-	assert.Contains(t, got["party_id"], "pool1")
 
 	require.NoError(t, node.Stop())
 	cancel()
