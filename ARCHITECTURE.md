@@ -431,8 +431,8 @@ re-reads its key files before each registration, so a KES or operational
 certificate rotation takes effect without a restart. A Jubjub key, kept
 beside the STM key file with a `.snark` suffix, is registered in every era,
 bound to the pool, its stake and the recording epoch, so that it is in place
-when the aggregator enters Lagrange; before Lagrange a stake the ledger cannot
-yet give only costs the registration its SNARK key. The aggregator's reported
+when the aggregator enters Lagrange; a pool whose stake for that epoch the
+ledger cannot give registers nothing. The aggregator's reported
 Mithril era selects what is signed: in Pythagoras the signer signs with the STM
 key alone; in Lagrange it commits to the next signers' SNARK aggregate key in a
 message hashed with the rigid scheme and attaches a Jubjub signature when its
