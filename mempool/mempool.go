@@ -2448,6 +2448,20 @@ func (m *Mempool) revalidateAppliedTx(
 	candidate.add(at, tx, tmpTx)
 }
 
+// ErrValidationPanic marks an error that stands in for a panic raised while
+// validating a transaction.
+var ErrValidationPanic = errors.New("mempool: transaction validation panicked")
+
+// recoverValidationPanic converts a panic raised by the validator (a ledger
+// rule or Plutus evaluation bug) into an error, so that a bad transaction
+// is rejected instead of crashing the node. Deferred frames inside the
+// session unwind first, releasing any locks and overlay state they took.
+func recoverValidationPanic(err *error) {
+	if r := recover(); r != nil {
+		*err = fmt.Errorf("%w: %v", ErrValidationPanic, r)
+	}
+}
+
 func (m *Mempool) withTxValidationSession(ctx context.Context,
 	fn func(
 		validate func(
@@ -2460,7 +2474,9 @@ func (m *Mempool) withTxValidationSession(ctx context.Context,
 		commitIfCurrent func(func() error) (bool, error),
 	) error,
 	appliedLookup *func([]byte) (bool, error),
-) error {
+) (err error) {
+	defer recoverValidationPanic(&err)
+
 	if tracing.Complete() {
 		withSession := m.withResolvingTxValidationSession
 		if provider, ok := m.validator.(ResolvingTxRevalidationSessionProvider); ok {
@@ -2538,7 +2554,9 @@ func (m *Mempool) withResolvingTxValidationSession(ctx context.Context,
 		resolve func([]models.UtxoId) ([]models.Utxo, error),
 		isApplied func([]byte) (bool, error),
 	) error,
-) error {
+) (err error) {
+	defer recoverValidationPanic(&err)
+
 	if provider, ok := m.validator.(ResolvingTxValidationSessionProvider); ok {
 		return provider.WithResolvingTxValidationSession(ctx, fn)
 	}
