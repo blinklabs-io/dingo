@@ -35,6 +35,7 @@ import (
 
 	"github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/btcsuite/btcd/btcutil/bech32"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/blake2b"
 )
@@ -56,6 +57,19 @@ type fakeNode struct {
 	onSubmit func() // runs after a transaction is accepted
 	submits  int
 	spends   [][][36]byte
+
+	// submitErr is returned after a transaction is accepted, as when the
+	// node's reply is lost.
+	submitErr error
+	// submitNotReady fails a submission before it reaches the node.
+	submitNotReady bool
+	// dropPayment applies a transaction without its payment output, as when
+	// the recipient spends it before the faucet looks.
+	dropPayment bool
+	// onUTxOs runs after UTxOs has taken its snapshot.
+	onUTxOs func()
+	// held applies the submissions that hold kept out of the ledger.
+	held []func()
 }
 
 type fakeOutput struct {
@@ -99,6 +113,12 @@ func (n *fakeNode) ProtocolParameters(context.Context) (*conway.ConwayProtocolPa
 
 func (n *fakeNode) UTxOs(_ context.Context, addr common.Address) ([]UTxO, error) {
 	n.mu.Lock()
+	hook := n.onUTxOs
+	defer func() {
+		if hook != nil {
+			hook()
+		}
+	}()
 	defer n.mu.Unlock()
 	var out []UTxO
 	for key, o := range n.ledger {
@@ -122,6 +142,12 @@ func (n *fakeNode) OutputExists(_ context.Context, hash [32]byte, index uint32) 
 }
 
 func (n *fakeNode) Submit(_ context.Context, raw []byte) error {
+	n.mu.Lock()
+	notReady := n.submitNotReady
+	n.mu.Unlock()
+	if notReady {
+		return fmt.Errorf("%w: dial failed", ErrNotReady)
+	}
 	var tx conway.ConwayTransaction
 	if err := tx.UnmarshalCBOR(raw); err != nil {
 		return err
@@ -183,12 +209,9 @@ func (n *fakeNode) Submit(_ context.Context, raw []byte) error {
 	for _, key := range spent {
 		n.pending[key] = struct{}{}
 	}
-	if n.hold > 0 {
-		n.hold--
-		return nil
-	}
 	txHash := tx.Hash()
-	time.AfterFunc(n.delay, func() {
+	dropPayment := n.dropPayment
+	apply := func() {
 		n.mu.Lock()
 		defer n.mu.Unlock()
 		for _, key := range spent {
@@ -196,10 +219,30 @@ func (n *fakeNode) Submit(_ context.Context, raw []byte) error {
 			delete(n.pending, key)
 		}
 		for i, o := range created {
+			if i == 0 && dropPayment {
+				continue
+			}
 			n.ledger[outpoint(txHash, uint32(i))] = o //nolint:gosec
 		}
-	})
-	return nil
+	}
+	if n.hold > 0 {
+		n.hold--
+		n.held = append(n.held, apply)
+		return n.submitErr
+	}
+	time.AfterFunc(n.delay, apply)
+	return n.submitErr
+}
+
+// applyHeld applies the submissions that hold kept out of the ledger.
+func (n *fakeNode) applyHeld() {
+	n.mu.Lock()
+	held := n.held
+	n.held = nil
+	n.mu.Unlock()
+	for _, apply := range held {
+		apply()
+	}
 }
 
 func hashBytes(h common.Blake2b256) []byte { return h.Bytes() }
@@ -376,15 +419,26 @@ func TestFundRejectsInvalidRequests(t *testing.T) {
 		{"text lovelace", fundBody(good, `"abc"`), "lovelace"},
 		{"overflowing lovelace", fundBody(good, `18446744073709551616`), "out of range"},
 		{"below minimum UTxO", fundBody(good, `500000`), "minimum UTxO"},
+		{"trailing brace", fundBody(good, `5000000`) + "}", "trailing data"},
+		{"trailing bracket", fundBody(good, `5000000`) + "]", "trailing data"},
+		{
+			"pointer out of range",
+			fmt.Sprintf(`{"address":%q,"lovelace":5000000}`, outOfRangePointer(t)),
+			"pointer",
+		},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			status, body := postFund(t, h, tt.body)
-			require.Equal(t, http.StatusBadRequest, status, body)
-			require.Contains(t, body["error"], tt.want)
-		})
-	}
+	// The group returns only after its parallel subtests finish, so the
+	// submission count below covers every request.
+	t.Run("requests", func(t *testing.T) {
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				t.Parallel()
+				status, body := postFund(t, h, tt.body)
+				require.Equal(t, http.StatusBadRequest, status, body)
+				require.Contains(t, body["error"], tt.want)
+			})
+		}
+	})
 	node.mu.Lock()
 	defer node.mu.Unlock()
 	require.Zero(t, node.submits)
@@ -507,4 +561,174 @@ func TestFundConfirmsPaymentWhoseClientLeft(t *testing.T) {
 	node.mu.Unlock()
 	status, body := postFund(t, f.Handler(), fundBody(to, `5000000`))
 	require.Equal(t, http.StatusOK, status, body)
+}
+
+// outOfRangePointer returns a test-network pointer address whose transaction
+// index, 65536, is wider than a ledger pointer allows.
+func outOfRangePointer(t *testing.T) string {
+	t.Helper()
+	raw := []byte{common.AddressTypeKeyPointer << 4}
+	raw = append(raw, bytes.Repeat([]byte{0x11}, 28)...)
+	// Slot 0, transaction index 65536 as a base-128 varint, certificate 0.
+	raw = append(raw, 0x00, 0x84, 0x80, 0x00, 0x00)
+	data, err := bech32.ConvertBits(raw, 8, 5, true)
+	require.NoError(t, err)
+	encoded, err := bech32.Encode("addr_test", data)
+	require.NoError(t, err)
+	_, err = common.NewAddress(encoded)
+	require.NoError(
+		t,
+		err,
+		"the decoder accepts the address; the faucet must not",
+	)
+	return encoded
+}
+
+func TestFundAcceptsAFeeAboveTheRequiredFee(t *testing.T) {
+	t.Parallel()
+	node := newFakeNode(t)
+	f := newTestFaucet(t, node)
+	to := testAddress(t, common.AddressTypeKeyNone, 0, 80)
+	const lovelace = 5_000_000
+	payment := newOutput(to, lovelace)
+	const wide = uint64(1) << 32 // change at or above this encodes 4 bytes wider
+	// The fee of a transaction whose change encodes narrow.
+	tx, _, err := f.buildPayment(
+		node.pparams,
+		[]UTxO{{Lovelace: lovelace + wide - 1_000_000}},
+		payment,
+		lovelace,
+	)
+	require.NoError(t, err)
+	var decoded conway.ConwayTransaction
+	require.NoError(t, decoded.UnmarshalCBOR(tx.bytes))
+	narrowFee := decoded.Fee().Uint64()
+	// Within one wide-encoding fee step of the boundary, the narrow fee
+	// leaves wide change and the wide fee leaves narrow change.
+	for d := range uint64(200) {
+		total := lovelace + narrowFee + wide + d
+		_, _, err := f.buildPayment(
+			node.pparams,
+			[]UTxO{{Lovelace: total}},
+			payment,
+			lovelace,
+		)
+		require.NoError(t, err, "total %d", total)
+	}
+}
+
+func TestFundConfirmsAPaymentWhoseOutputWasSpent(t *testing.T) {
+	t.Parallel()
+	node := newFakeNode(t)
+	f := newTestFaucet(t, node)
+	f.confirmTimeout = time.Second
+	node.fund(f.address, 900_000_000_000, 1)
+	node.dropPayment = true
+	to := testAddress(t, common.AddressTypeKeyNone, 0, 81)
+
+	status, body := postFund(t, f.Handler(), fundBody(to, `5000000`))
+	require.Equal(t, http.StatusOK, status, body)
+}
+
+func TestFundReconcilesPendingBeforeReadingUTxOs(t *testing.T) {
+	t.Parallel()
+	node := newFakeNode(t)
+	f := newTestFaucet(t, node)
+	f.confirmTimeout = 50 * time.Millisecond
+	node.fund(f.address, 900_000_000_000, 1)
+	node.fund(f.address, 100_000_000_000, 2)
+	to := testAddress(t, common.AddressTypeKeyNone, 0, 82)
+
+	// The first payment spends the larger output and is not applied in time.
+	node.hold = 1
+	status, body := postFund(t, f.Handler(), fundBody(to, `5000000`))
+	require.Equal(t, http.StatusGatewayTimeout, status, body)
+
+	// It is applied right after the next request reads the faucet's UTxOs,
+	// so that snapshot still lists the output it spent.
+	var once sync.Once
+	node.mu.Lock()
+	node.onUTxOs = func() { once.Do(node.applyHeld) }
+	node.mu.Unlock()
+	status, body = postFund(t, f.Handler(), fundBody(to, `5000000`))
+	require.Equal(t, http.StatusOK, status, body)
+}
+
+func TestFundReservesInputsWhenTheSubmissionOutcomeIsUnknown(t *testing.T) {
+	t.Parallel()
+	node := newFakeNode(t)
+	f := newTestFaucet(t, node)
+	f.confirmTimeout = 50 * time.Millisecond
+	node.fund(f.address, 900_000_000_000, 1)
+	node.fund(f.address, 100_000_000_000, 2)
+	to := testAddress(t, common.AddressTypeKeyNone, 0, 83)
+
+	// The node admits the payment but its reply is lost.
+	node.hold = 1
+	node.submitErr = fmt.Errorf(
+		"%w: connection closed",
+		ErrSubmitOutcomeUnknown,
+	)
+	status, body := postFund(t, f.Handler(), fundBody(to, `5000000`))
+	require.Equal(t, http.StatusGatewayTimeout, status, body)
+	require.Contains(t, body["error"], "outcome")
+
+	node.mu.Lock()
+	node.submitErr = nil
+	node.mu.Unlock()
+	status, body = postFund(t, f.Handler(), fundBody(to, `5000000`))
+	require.Equal(t, http.StatusOK, status, body)
+}
+
+func TestFundReportsASubmissionThatNeverReachedTheNode(t *testing.T) {
+	t.Parallel()
+	node := newFakeNode(t)
+	f := newTestFaucet(t, node)
+	node.fund(f.address, 900_000_000_000, 1)
+	node.submitNotReady = true
+	to := testAddress(t, common.AddressTypeKeyNone, 0, 84)
+
+	status, body := postFund(t, f.Handler(), fundBody(to, `5000000`))
+	require.Equal(t, http.StatusServiceUnavailable, status, body)
+}
+
+func TestFundLetsACancelledRequestLeaveTheQueue(t *testing.T) {
+	t.Parallel()
+	node := newFakeNode(t)
+	f := newTestFaucet(t, node)
+	node.fund(f.address, 900_000_000_000, 1)
+	to := testAddress(t, common.AddressTypeKeyNone, 0, 85)
+
+	release := make(chan struct{})
+	submitted := make(chan struct{})
+	node.onSubmit = func() {
+		close(submitted)
+		<-release
+	}
+	first := make(chan error, 1)
+	go func() {
+		_, err := f.Fund(t.Context(), to, 5_000_000)
+		first <- err
+	}()
+	<-submitted
+	defer func() {
+		close(release)
+		require.NoError(t, <-first)
+	}()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := f.Fund(ctx, to, 5_000_000)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		reqErr, ok := errors.AsType[*requestError](err)
+		require.True(t, ok, "%v", err)
+		require.Equal(t, http.StatusServiceUnavailable, reqErr.status)
+	case <-time.After(2 * time.Second):
+		t.Fatal("a cancelled request stayed queued behind the active payment")
+	}
 }

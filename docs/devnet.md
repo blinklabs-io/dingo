@@ -97,7 +97,9 @@ curl -X POST http://127.0.0.1:3010/fund \
 `lovelace` is an integer or a decimal string. The response is sent after the
 payment is in a block, so the address can be queried right away (for example
 through the Blockfrost API on `127.0.0.1:3000`). Requests are served one at a
-time, so back-to-back and concurrent requests all succeed.
+time, so each payment can spend the change of the one before it. Each request
+still gets its own status from the table below; for example, a request the
+remaining funds cannot cover gets 422.
 
 | Status | Meaning |
 | --- | --- |
@@ -105,9 +107,10 @@ time, so back-to-back and concurrent requests all succeed.
 | 400 | `{"error": "..."}`: malformed body, not a payment address for network magic 42, or `lovelace` below the minimum UTxO value |
 | 405 | method other than `POST` |
 | 422 | the faucet cannot cover the payment |
-| 502 | the node rejected the payment |
-| 503 | the node is not ready yet; retry |
-| 504 | the payment was submitted but is not yet in the ledger |
+| 500 | the faucet could not build the payment |
+| 502 | the node rejected the payment, or answered a query with something the faucet cannot use, such as a ledger era other than Conway |
+| 503 | the node is not ready yet, or the request was cancelled while it waited for an earlier one; retry |
+| 504 | the payment was sent but did not reach the ledger in time, or the node's answer to it was lost; it may still land, so its inputs stay reserved |
 
 These keys and this network are for local testing and must not be used with
 real funds.

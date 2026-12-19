@@ -26,6 +26,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	olsq "github.com/blinklabs-io/gouroboros/protocol/localstatequery"
+	"github.com/blinklabs-io/gouroboros/protocol/localtxsubmission"
 )
 
 const dialTimeout = 5 * time.Second
@@ -42,21 +43,38 @@ func NewNodeBackend(socketPath string) *NodeBackend {
 	return &NodeBackend{socketPath: socketPath}
 }
 
-func (b *NodeBackend) connect() (*ouroboros.Connection, error) {
+// connect opens a node-to-client connection bound to ctx, and returns a
+// function that closes it. The node-to-client protocols set no timeouts, so
+// closing the connection when ctx ends is what bounds a wedged node.
+func (b *NodeBackend) connect(
+	ctx context.Context,
+) (*ouroboros.Connection, func(), error) {
 	raw, err := dialNode(b.socketPath, dialTimeout)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrNotReady, err)
+		return nil, nil, fmt.Errorf("%w: %w", ErrNotReady, err)
 	}
+	// ouroboros.New runs the handshake, which only closing the raw
+	// connection interrupts.
+	stopDial := context.AfterFunc(ctx, func() { _ = raw.Close() })
 	conn, err := ouroboros.New(
 		ouroboros.WithConnection(raw),
 		ouroboros.WithNetworkMagic(NetworkMagic),
 		ouroboros.WithNodeToNode(false),
 	)
+	if !stopDial() && err == nil {
+		err = ctx.Err()
+		_ = conn.Close(context.WithoutCancel(ctx))
+	}
 	if err != nil {
 		_ = raw.Close()
-		return nil, fmt.Errorf("%w: %w", ErrNotReady, err)
+		return nil, nil, fmt.Errorf("%w: %w", ErrNotReady, err)
 	}
-	return conn, nil
+	closeConn := func() { _ = conn.Close(context.WithoutCancel(ctx)) }
+	stop := context.AfterFunc(ctx, closeConn)
+	return conn, func() {
+		stop()
+		closeConn()
+	}, nil
 }
 
 func query[T any](
@@ -65,13 +83,11 @@ func query[T any](
 	fn func(*olsq.Client) (T, error),
 ) (T, error) {
 	var zero T
-	conn, err := b.connect()
+	conn, closeConn, err := b.connect(ctx)
 	if err != nil {
 		return zero, err
 	}
-	defer conn.Close(
-		context.WithoutCancel(ctx),
-	) //nolint:errcheck // the query result is authoritative
+	defer closeConn()
 	protocol := conn.LocalStateQuery()
 	if protocol == nil || protocol.Client == nil {
 		return zero, errors.New("node does not offer local state query")
@@ -141,18 +157,25 @@ func (b *NodeBackend) UTxOs(
 
 // Submit implements Backend.
 func (b *NodeBackend) Submit(ctx context.Context, tx []byte) error {
-	conn, err := b.connect()
+	conn, closeConn, err := b.connect(ctx)
 	if err != nil {
 		return err
 	}
-	defer conn.Close(
-		context.WithoutCancel(ctx),
-	) //nolint:errcheck // the submission result is authoritative
+	defer closeConn()
 	protocol := conn.LocalTxSubmission()
 	if protocol == nil || protocol.Client == nil {
 		return errors.New("node does not offer local tx submission")
 	}
-	return protocol.Client.SubmitTx(ledger.EraIdConway, tx)
+	err = protocol.Client.SubmitTx(ledger.EraIdConway, tx)
+	if err == nil {
+		return nil
+	}
+	if _, ok := errors.AsType[localtxsubmission.TransactionRejectedError](
+		err,
+	); ok {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrSubmitOutcomeUnknown, err)
 }
 
 // OutputExists implements Backend.

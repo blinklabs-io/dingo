@@ -26,6 +26,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -33,7 +34,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/blinklabs-io/gouroboros/cbor"
@@ -57,6 +57,10 @@ const (
 // ErrNotReady is returned by a Backend that cannot reach a ready node.
 var ErrNotReady = errors.New("node is not ready")
 
+// ErrSubmitOutcomeUnknown is returned by Backend.Submit when the transaction
+// was sent but the node's answer was not received, so it may be pending.
+var ErrSubmitOutcomeUnknown = errors.New("submission outcome unknown")
+
 // UTxO is an ada-only unspent output.
 type UTxO struct {
 	TxHash   [32]byte
@@ -74,9 +78,13 @@ type Backend interface {
 	// UTxOs returns the ada-only UTxOs at addr in the node's current ledger
 	// state. Failures to reach the node must wrap ErrNotReady.
 	UTxOs(ctx context.Context, addr common.Address) ([]UTxO, error)
-	// Submit sends a signed transaction to the node.
+	// Submit sends a signed transaction to the node. A failure before the
+	// transaction was sent must wrap ErrNotReady, and one after it was sent
+	// whose answer was not received must wrap ErrSubmitOutcomeUnknown. Any
+	// other error is the node's rejection.
 	Submit(ctx context.Context, tx []byte) error
 	// OutputExists reports whether the node's ledger state holds the output.
+	// Failures to reach the node must wrap ErrNotReady.
 	OutputExists(
 		ctx context.Context,
 		txHash [32]byte,
@@ -104,9 +112,10 @@ type Faucet struct {
 	confirmTimeout time.Duration
 	pollInterval   time.Duration
 
-	// mu serializes spends: a payment holds it until the ledger shows its
-	// output, so the next payment always sees the previous change.
-	mu sync.Mutex
+	// gate serializes spends: a payment holds it until the ledger shows the
+	// payment, so the next payment always sees the previous change. It is a
+	// channel so that a queued request can give up.
+	gate chan struct{}
 	// pending holds payments submitted but not yet seen in the ledger after
 	// a wait expired. Their inputs stay excluded from selection.
 	pending []pendingTx
@@ -150,6 +159,7 @@ func New(cfg Config) (*Faucet, error) {
 		address:        addr,
 		confirmTimeout: cfg.ConfirmTimeout,
 		pollInterval:   cfg.PollInterval,
+		gate:           make(chan struct{}, 1),
 	}
 	if f.confirmTimeout <= 0 {
 		f.confirmTimeout = defaultConfirmTimeout
@@ -197,15 +207,16 @@ func (f *Faucet) Fund(
 	addr common.Address,
 	lovelace uint64,
 ) (string, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
+	select {
+	case f.gate <- struct{}{}:
+	case <-ctx.Done():
+		return "", cancelled(ctx.Err())
+	}
+	defer func() { <-f.gate }()
 	// A request that gave up while queued must not spend: nobody would learn
-	// its transaction hash.
+	// its transaction hash. The gate may have opened as it gave up.
 	if err := ctx.Err(); err != nil {
-		return "", &requestError{
-			http.StatusServiceUnavailable,
-			fmt.Sprintf("request cancelled: %v", err),
-		}
+		return "", cancelled(err)
 	}
 
 	pparams, err := f.backend.ProtocolParameters(ctx)
@@ -223,14 +234,21 @@ func (f *Faucet) Fund(
 			lovelace, minPayment,
 		)
 	}
+	// Pending payments are reconciled before the UTxOs are read: one applied
+	// in between is then still reserved, rather than released against a
+	// snapshot that lists the inputs it spent.
+	excluded, err := f.reconcilePending(ctx)
+	if err != nil {
+		return "", err
+	}
 	utxos, err := f.backend.UTxOs(ctx, f.address)
 	if err != nil {
 		return "", notReady(err)
 	}
-	utxos, err = f.excludePending(ctx, utxos)
-	if err != nil {
-		return "", err
-	}
+	utxos = slices.DeleteFunc(utxos, func(u UTxO) bool {
+		_, skip := excluded[outpoint(u.TxHash, u.Index)]
+		return skip
+	})
 	// Largest first keeps the input count, and so the fee, small.
 	slices.SortFunc(utxos, func(a, b UTxO) int {
 		switch {
@@ -247,20 +265,43 @@ func (f *Faucet) Fund(
 	}
 	hash := blake2b.Sum256(tx.body)
 	// Once submitted, the payment is followed to the ledger even if the
-	// client leaves, so the next request can spend its change.
-	ctx = context.WithoutCancel(ctx)
-	if err := f.backend.Submit(ctx, tx.bytes); err != nil {
-		return "", &requestError{
-			http.StatusBadGateway,
-			fmt.Sprintf("node rejected the payment: %v", err),
-		}
-	}
-	if err := f.waitForOutput(ctx, hash); err != nil {
+	// client leaves, so the next request can spend its change. The
+	// confirmation timeout bounds the submission and the wait together.
+	ctx, cancel := context.WithTimeout(
+		context.WithoutCancel(ctx),
+		f.confirmTimeout,
+	)
+	defer cancel()
+	reserve := func() {
 		f.pending = append(f.pending, pendingTx{
 			hash:      hash,
 			inputs:    inputs,
 			submitted: time.Now(),
 		})
+	}
+	if err := f.backend.Submit(ctx, tx.bytes); err != nil {
+		switch {
+		case errors.Is(err, ErrNotReady):
+			return "", notReady(err)
+		case errors.Is(err, ErrSubmitOutcomeUnknown):
+			// The node may hold the payment, so its inputs stay reserved.
+			reserve()
+			return "", &requestError{
+				http.StatusGatewayTimeout,
+				fmt.Sprintf(
+					"payment %x was sent but its outcome is unknown: %v",
+					hash,
+					err,
+				),
+			}
+		}
+		return "", &requestError{
+			http.StatusBadGateway,
+			fmt.Sprintf("node rejected the payment: %v", err),
+		}
+	}
+	if err := f.waitForPayment(ctx, hash); err != nil {
+		reserve()
 		return "", &requestError{
 			http.StatusGatewayTimeout,
 			fmt.Sprintf(
@@ -272,6 +313,19 @@ func (f *Faucet) Fund(
 	}
 	return hex.EncodeToString(hash[:]), nil
 }
+
+func cancelled(err error) error {
+	return &requestError{
+		http.StatusServiceUnavailable,
+		fmt.Sprintf("request cancelled: %v", err),
+	}
+}
+
+// changeIndex is the index of a payment's change output. Only the faucet key
+// spends it, and the faucet spends only what a ledger query has shown, so it
+// witnesses that the payment is in the ledger even after the recipient spends
+// the payment output.
+const changeIndex = 1
 
 func notReady(err error) error {
 	if errors.Is(err, ErrNotReady) {
@@ -287,17 +341,16 @@ func outpoint(hash [32]byte, index uint32) [36]byte {
 	return key
 }
 
-// excludePending drops UTxOs that an unconfirmed earlier payment spends. A
-// payment still missing from the ledger after two wait periods is assumed
-// dropped by the node, which frees its inputs.
-func (f *Faucet) excludePending(
+// reconcilePending drops pending payments now in the ledger and returns the
+// inputs the rest still spend. A payment still missing from the ledger after
+// two wait periods is assumed dropped by the node, which frees its inputs.
+func (f *Faucet) reconcilePending(
 	ctx context.Context,
-	utxos []UTxO,
-) ([]UTxO, error) {
+) (map[[36]byte]struct{}, error) {
 	var kept []pendingTx
 	excluded := map[[36]byte]struct{}{}
 	for _, p := range f.pending {
-		exists, err := f.backend.OutputExists(ctx, p.hash, 0)
+		exists, err := f.backend.OutputExists(ctx, p.hash, changeIndex)
 		if err != nil {
 			return nil, notReady(err)
 		}
@@ -313,19 +366,14 @@ func (f *Faucet) excludePending(
 		}
 	}
 	f.pending = kept
-	return slices.DeleteFunc(utxos, func(u UTxO) bool {
-		_, skip := excluded[outpoint(u.TxHash, u.Index)]
-		return skip
-	}), nil
+	return excluded, nil
 }
 
-func (f *Faucet) waitForOutput(ctx context.Context, hash [32]byte) error {
-	ctx, cancel := context.WithTimeout(ctx, f.confirmTimeout)
-	defer cancel()
+func (f *Faucet) waitForPayment(ctx context.Context, hash [32]byte) error {
 	ticker := time.NewTicker(f.pollInterval)
 	defer ticker.Stop()
 	for {
-		exists, err := f.backend.OutputExists(ctx, hash, 0)
+		exists, err := f.backend.OutputExists(ctx, hash, changeIndex)
 		if err == nil && exists {
 			return nil
 		}
@@ -445,7 +493,10 @@ func (f *Faucet) buildWithFee(
 		if err != nil {
 			return builtTx{}, false, fmt.Errorf("computing fee: %w", err)
 		}
-		if required == fee {
+		// A fee above the requirement is accepted: near a CBOR width
+		// boundary of the change, the requirement alternates between two
+		// values and never equals the fee that produced it.
+		if required <= fee {
 			return tx, change.OutputAmount.Amount >= minChange, nil
 		}
 		fee = required
@@ -531,6 +582,9 @@ func parseAddress(text string) (common.Address, error) {
 		common.AddressTypeNoneScript:
 		return common.Address{}, errors.New("address is not a payment address")
 	}
+	if err := common.CheckAddressPointerInRange(addr); err != nil {
+		return common.Address{}, fmt.Errorf("invalid address: %w", err)
+	}
 	if addr.NetworkId() != 0 {
 		return common.Address{}, fmt.Errorf(
 			"address is not valid for network magic %d", NetworkMagic,
@@ -580,7 +634,7 @@ func (f *Faucet) handleFund(w http.ResponseWriter, r *http.Request) {
 		)
 		return
 	}
-	if decoder.More() {
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
 		writeError(
 			w,
 			http.StatusBadRequest,
