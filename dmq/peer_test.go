@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
+	"github.com/blinklabs-io/gouroboros/connection"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
@@ -793,4 +794,38 @@ func TestIDSetIgnoresMalformedIDs(t *testing.T) {
 	assert.False(t, set.has([]byte("short")))
 	assert.False(t, set.has(nil))
 	assert.Empty(t, set.set)
+}
+
+// freshAddrConn returns newly allocated, equal TCP addresses on every call,
+// as a socket does.
+type freshAddrConn struct {
+	net.Conn
+	local, remote net.TCPAddr
+}
+
+func (c *freshAddrConn) LocalAddr() net.Addr  { a := c.local; return &a }
+func (c *freshAddrConn) RemoteAddr() net.Addr { a := c.remote; return &a }
+
+// A reconnect on the same 4-tuple must have an id equal to the connection it
+// replaces, and to the id of an ouroboros connection on that socket.
+func TestPeerConnectionIDEqualForSameTuple(t *testing.T) {
+	t.Parallel()
+	newConn := func() *freshAddrConn {
+		return &freshAddrConn{
+			local:  net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
+			remote: net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3002},
+		}
+	}
+	first, second := newConn(), newConn()
+	idFirst, idSecond := peerConnectionID(first), peerConnectionID(second)
+	require.True(t, idFirst == idSecond,
+		"same-tuple reconnect id differs: %s vs %s", idFirst, idSecond)
+	require.True(t,
+		idFirst == connection.NewConnectionId(first.LocalAddr(), first.RemoteAddr()),
+		"id differs from the one an ouroboros connection builds")
+
+	other := newConn()
+	other.remote.Port = 3003
+	require.False(t, idFirst == peerConnectionID(other),
+		"different tuples must have different ids")
 }
