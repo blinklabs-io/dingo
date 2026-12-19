@@ -2389,7 +2389,8 @@ Group membership is not trusted: setgid does not stop another member of the
 group from renaming entries. A Kubernetes `fsGroup` volume root is group-writable
 and setgid, so the deployer or operator must set the sticky bit on it. The
 kubelet's `fsGroup` permission change keeps a sticky bit that is already set.
-Windows local restores require the trust key. A restore reads the manifest first and, under a trust key, refuses
+Windows local restores require the trust key, except that an SCLS snapshot is
+refused as `ErrSnapshotNotRestorable` on every platform, keyed or not. A restore reads the manifest first and, under a trust key, refuses
 one whose tag is missing or wrong (`ErrManifestUnauthenticated`) or that
 declares no digests. `FormatVersion` 2 adds `id`, the snapshot ID (the snapshot
 directory name or cloud prefix segment), inside the authenticated bytes. Under a

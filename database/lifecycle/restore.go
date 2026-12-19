@@ -651,10 +651,7 @@ func restoreValidated(
 		return Manifest{}, err
 	}
 	if manifest.IsSCLS() {
-		return Manifest{}, fmt.Errorf(
-			"%w: an SCLS export is a parity file, not a database",
-			ErrSnapshotNotRestorable,
-		)
+		return Manifest{}, errSCLSNotRestorable()
 	}
 	if validate != nil {
 		if err := validate(manifest); err != nil {
@@ -1050,6 +1047,19 @@ func PeekManifest(
 	return resolveManifest(ctx, registry, snapshotDir, "", opts...)
 }
 
+// hasSCLSPayload reports whether snapshotDir holds an SCLS export payload.
+func hasSCLSPayload(snapshotDir string) bool {
+	_, err := os.Lstat(filepath.Join(snapshotDir, SCLSFileName))
+	return err == nil
+}
+
+func errSCLSNotRestorable() error {
+	return fmt.Errorf(
+		"%w: an SCLS export is a parity file, not a database",
+		ErrSnapshotNotRestorable,
+	)
+}
+
 // resolveManifest reads the manifest of the snapshot at snapshotDir, a local
 // directory or a cloud destination URI, authenticating it with opts. A cloud
 // snapshot's manifest.json is fetched on its own into a temporary directory
@@ -1068,6 +1078,11 @@ func resolveManifest(
 	}
 	if !recognizedCloudScheme(registry, snapshotDir) {
 		if len(manifestKey(opts)) == 0 {
+			// An SCLS export is refused whatever its trust, so no platform's
+			// trust check may preempt that outcome.
+			if hasSCLSPayload(snapshotDir) {
+				return Manifest{}, errSCLSNotRestorable()
+			}
 			if err := requirePrivateLocalSnapshot(snapshotDir); err != nil {
 				return Manifest{}, err
 			}

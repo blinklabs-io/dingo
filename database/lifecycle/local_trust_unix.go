@@ -72,12 +72,6 @@ func requirePrivateLocalSnapshot(snapshotDir string) error {
 		LeiosBackupFileName,
 	}
 	if _, err := os.Lstat(
-		filepath.Join(snapshotDir, SCLSFileName),
-	); err == nil {
-		// An SCLS snapshot holds no native files; the restore refuses it on
-		// its manifest once the directory and its files are trusted.
-		names = []string{ManifestFileName, SCLSFileName}
-	} else if _, err := os.Lstat(
 		filepath.Join(snapshotDir, UtxoSetBackupFileName),
 	); err == nil {
 		names = append(names, UtxoSetBackupFileName)
