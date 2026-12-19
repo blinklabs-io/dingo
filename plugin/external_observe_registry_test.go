@@ -28,8 +28,10 @@ func TestSetMetricsReusesCollectorsRegisteredOnTheSameRegistry(t *testing.T) {
 
 	registry := prometheus.NewRegistry()
 	first, second := NewHost(), NewHost()
-	require.NoError(t, first.SetMetrics(registry))
-	require.NoError(t, second.SetMetrics(registry))
+	_, setErr := first.SetMetrics(registry)
+	require.NoError(t, setErr)
+	_, setErr = second.SetMetrics(registry)
+	require.NoError(t, setErr)
 
 	require.Same(t, first.hostMetrics().events, second.hostMetrics().events)
 	require.Same(t, first.hostMetrics().failures, second.hostMetrics().failures)
@@ -47,7 +49,7 @@ func TestSetMetricsRejectsAnIncompatibleRegisteredCollector(t *testing.T) {
 		[]string{"plugin", "event"},
 	)))
 
-	err := NewHost().SetMetrics(registry)
+	_, err := NewHost().SetMetrics(registry)
 	require.ErrorContains(
 		t, err, "existing collector is *prometheus.GaugeVec",
 	)
@@ -67,7 +69,7 @@ func TestSetMetricsFailureLeavesNothingRegistered(t *testing.T) {
 		[]string{"plugin", "reason"},
 	)))
 
-	err := NewHost().SetMetrics(registry)
+	_, err := NewHost().SetMetrics(registry)
 	require.ErrorContains(t, err, "existing collector is *prometheus.GaugeVec")
 
 	require.NoError(t, registry.Register(prometheus.NewCounterVec(
@@ -77,4 +79,33 @@ func TestSetMetricsFailureLeavesNothingRegistered(t *testing.T) {
 		},
 		[]string{"plugin", "event"},
 	)))
+}
+
+// A host's rollback unregisters only the collectors it registered and detaches
+// the host, so a host that reused another's collectors leaves them in place.
+func TestSetMetricsRollbackUnregistersOnlyWhatItRegistered(t *testing.T) {
+	t.Parallel()
+
+	registry := prometheus.NewRegistry()
+	first, second := NewHost(), NewHost()
+	rollbackFirst, err := first.SetMetrics(registry)
+	require.NoError(t, err)
+	rollbackSecond, err := second.SetMetrics(registry)
+	require.NoError(t, err)
+
+	probe := func() error {
+		return registry.Register(prometheus.NewCounterVec(
+			prometheus.CounterOpts{
+				Name: "dingo_plugin_lifecycle_events_total",
+				Help: "External plugin lifecycle events by plugin and event.",
+			},
+			[]string{"plugin", "event"},
+		))
+	}
+	rollbackSecond()
+	require.Nil(t, second.hostMetrics())
+	require.Error(t, probe(), "reusing host removed the owner's collector")
+	rollbackFirst()
+	require.Nil(t, first.hostMetrics())
+	require.NoError(t, probe(), "owner rollback left the collector registered")
 }

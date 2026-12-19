@@ -329,7 +329,8 @@ func TestExternalPluginManifest(t *testing.T) {
 		t.Parallel()
 		h := newExternalHarness(t, binary)
 		reg := prometheus.NewRegistry()
-		require.NoError(t, h.host.SetMetrics(reg))
+		_, setErr := h.host.SetMetrics(reg)
+		require.NoError(t, setErr)
 		for name, settings := range map[string]map[string]any{
 			"wrong type": {"greeting": 5},
 			"missing":    {},
@@ -421,7 +422,8 @@ func TestExternalPluginManifest(t *testing.T) {
 		h := newExternalHarness(t, binary)
 		logs := h.captureLogs()
 		reg := prometheus.NewRegistry()
-		require.NoError(t, h.host.SetMetrics(reg))
+		_, setErr := h.host.SetMetrics(reg)
+		require.NoError(t, setErr)
 		client, err := h.resolve(t, nil, nil)
 		require.NoError(t, err)
 		for range 2 {

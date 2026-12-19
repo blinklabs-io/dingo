@@ -358,6 +358,56 @@ func TestNewDoesNotStartTheEventBusWhenPluginMetricsFail(t *testing.T) {
 	)))
 }
 
+// An EventBus registration failure after the plugin host registered its
+// metrics leaves neither the plugin collectors nor the node's own registered.
+func TestNewEventBusMetricsFailureLeavesPluginMetricsUnregistered(
+	t *testing.T,
+) {
+	t.Parallel()
+	cardanoCfg := newNodeTestCardanoNodeCfg(t)
+	registry := prometheus.NewRegistry()
+	require.NoError(t, registry.Register(prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "event_delivery_blocked_total",
+			Help: "conflicting caller collector",
+		},
+	)))
+	node, err := New(NewConfig(
+		WithDatabasePath(t.TempDir()),
+		WithNetwork("devnet"),
+		WithCardanoNodeConfig(cardanoCfg),
+		WithNetworkMagic(cardanoCfg.ShelleyGenesis().NetworkMagic),
+		WithPrometheusRegistry(registry),
+		WithListeners(ListenerConfig{
+			ListenNetwork: "tcp",
+			ListenAddress: "127.0.0.1:0",
+		}),
+		WithShutdownTimeout(5*time.Second),
+	))
+	require.ErrorContains(t, err, "register event bus metrics")
+	require.Nil(t, node)
+
+	// The node registers under chain and network const labels. The probes
+	// carry the same ones, so a leftover collector collides with them.
+	consts := prometheus.Labels{"chain": "cardano", "network": "devnet"}
+	require.NoError(t, registry.Register(prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			ConstLabels: consts,
+			Name:        "dingo_plugin_lifecycle_events_total",
+			Help:        "External plugin lifecycle events by plugin and event.",
+		},
+		[]string{"plugin", "event"},
+	)), "failed construction left the lifecycle counter registered")
+	require.NoError(t, registry.Register(prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			ConstLabels: consts,
+			Name:        "dingo_plugin_failures_total",
+			Help:        "External plugin failures by plugin and reason.",
+		},
+		[]string{"plugin", "reason"},
+	)), "failed construction left the failures counter registered")
+}
+
 // TestChainsyncConfigCarriesLimitOnPatience pins the composition the live
 // restore/truncate rebuild shares with Run: the configured Limit on Patience
 // and the Genesis gate that decides when it applies.

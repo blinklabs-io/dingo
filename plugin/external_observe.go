@@ -56,9 +56,14 @@ type hostMetrics struct {
 // SetMetrics sets the registerer external plugins' lifecycle metrics and
 // scraped plugin metrics are exported through. Without one a host exports no
 // plugin metrics. Call it before resolving providers.
-func (h *Host) SetMetrics(reg prometheus.Registerer) error {
+//
+// The returned function unregisters the collectors this call newly registered
+// and detaches the host from the registerer, for a caller that fails after
+// SetMetrics succeeded. Collectors reused from another host are left alone.
+// It is never nil.
+func (h *Host) SetMetrics(reg prometheus.Registerer) (func(), error) {
 	if reg == nil {
-		return nil
+		return func() {}, nil
 	}
 	m := &hostMetrics{
 		registerer: reg,
@@ -85,12 +90,12 @@ func (h *Host) SetMetrics(reg prometheus.Registerer) error {
 			are, ok := errors.AsType[prometheus.AlreadyRegisteredError](err)
 			if !ok {
 				rollback()
-				return fmt.Errorf("register plugin metrics: %w", err)
+				return nil, fmt.Errorf("register plugin metrics: %w", err)
 			}
 			existing, ok := are.ExistingCollector.(*prometheus.CounterVec)
 			if !ok {
 				rollback()
-				return fmt.Errorf(
+				return nil, fmt.Errorf(
 					"register plugin metrics: %w: existing collector is %T",
 					err,
 					are.ExistingCollector,
@@ -104,7 +109,14 @@ func (h *Host) SetMetrics(reg prometheus.Registerer) error {
 	h.mu.Lock()
 	h.metrics = m
 	h.mu.Unlock()
-	return nil
+	return func() {
+		h.mu.Lock()
+		if h.metrics == m {
+			h.metrics = nil
+		}
+		h.mu.Unlock()
+		rollback()
+	}, nil
 }
 
 func (h *Host) hostMetrics() *hostMetrics {

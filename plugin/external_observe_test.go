@@ -102,7 +102,8 @@ func TestFailedPluginIsNoLongerScrapedOrRetained(t *testing.T) {
 	i.control = control
 	i.cfg.KeepaliveTimeout = testutil.AsyncWait
 	reg := prometheus.NewRegistry()
-	require.NoError(t, i.host.SetMetrics(reg))
+	_, setErr := i.host.SetMetrics(reg)
+	require.NoError(t, setErr)
 	require.NoError(t, i.registerMetrics())
 
 	_, err := reg.Gather()

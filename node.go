@@ -532,11 +532,14 @@ func New(cfg Config) (*Node, error) {
 	// are not restarted by it, so their collectors register against the
 	// pre-wrap registry. This precedes the EventBus because a failure here
 	// must not leave a started bus behind with no Node to stop it.
+	rollbackPluginMetrics := func() {}
 	if n.config.promRegistry != nil {
-		if err := pluginHost.SetMetrics(n.config.promRegistry); err != nil {
+		rollback, err := pluginHost.SetMetrics(n.config.promRegistry)
+		if err != nil {
 			metricsRegistration.Rollback()
 			return nil, err
 		}
+		rollbackPluginMetrics = rollback
 	}
 	// NewEventBus starts background async-worker goroutines, so create the bus
 	// only after configuration validates. If it were created earlier, a
@@ -547,6 +550,7 @@ func New(cfg Config) (*Node, error) {
 		n.config.logger,
 	)
 	if err != nil {
+		rollbackPluginMetrics()
 		metricsRegistration.Rollback()
 		// TryNewEventBus names the failed registration in its error.
 		return nil, err
