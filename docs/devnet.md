@@ -65,6 +65,50 @@ spent funds. Resuming an older state directory also installs these files without
 resetting the chain. Without `--data-dir`, they live in the temporary directory
 printed at startup and are removed on exit along with the rest of the state.
 
+## Node socket
+
+The node-to-client socket is `dingo.socket` inside the private state
+directory, and the startup message prints its path. Nothing is created in the
+current directory, so `dingo devnet` also starts from a group-writable one. If
+the state directory path is too long for a Unix socket address (104 bytes on
+macOS, 108 on Linux, less room for staging), Dingo uses a private `0700`
+directory named `dingo-devnet-<hash>` under the system temporary directory
+instead, and removes it on exit. It fails with a clear error if no short
+enough path exists; use a shorter `--data-dir`.
+
+On Windows the node listens on a named pipe instead of a Unix socket. The
+pipe is named `\\.\pipe\dingo-devnet-<hash>`, where the hash is derived from
+the state directory, so it is stable across restarts of the same state and
+different for each state directory. The startup message prints the pipe name.
+
+## Faucet
+
+`dingo devnet` serves a faucet that pays from the funded faucet key above, at
+`127.0.0.1:3010` by default. Change the address with `--faucet-address`, or
+pass `--faucet-address ""` to disable it. Only `dingo devnet` serves it; a
+plain `dingo` run never does.
+
+```sh
+curl -X POST http://127.0.0.1:3010/fund \
+  -d '{"address": "addr_test1...", "lovelace": 100000000}'
+# {"tx_hash":"..."}
+```
+
+`lovelace` is an integer or a decimal string. The response is sent after the
+payment is in a block, so the address can be queried right away (for example
+through the Blockfrost API on `127.0.0.1:3000`). Requests are served one at a
+time, so back-to-back and concurrent requests all succeed.
+
+| Status | Meaning |
+| --- | --- |
+| 200 | `{"tx_hash": "<hex>"}`, the payment is in the ledger |
+| 400 | `{"error": "..."}`: malformed body, not a payment address for network magic 42, or `lovelace` below the minimum UTxO value |
+| 405 | method other than `POST` |
+| 422 | the faucet cannot cover the payment |
+| 502 | the node rejected the payment |
+| 503 | the node is not ready yet; retry |
+| 504 | the payment was submitted but is not yet in the ledger |
+
 These keys and this network are for local testing and must not be used with
 real funds.
 
