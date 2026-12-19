@@ -44,11 +44,6 @@ func (s *Signer) round(ctx context.Context) error {
 		return err
 	}
 	epoch := settings.Epoch
-	lagrange, err := s.lagrange(ctx)
-	if err != nil {
-		return err
-	}
-	s.lagrangeEra.Store(lagrange)
 	// A failed registration is for the next epoch's signing; it must not
 	// keep the signer from signing this one.
 	var registerErr error
@@ -70,6 +65,13 @@ func (s *Signer) round(ctx context.Context) error {
 	if s.progress.isSigned(epoch) {
 		return registerErr
 	}
+	// Only signing depends on the era; registration is the same in every
+	// one, so a status the aggregator cannot serve leaves it unaffected.
+	lagrange, err := s.lagrange(ctx)
+	if err != nil {
+		return errors.Join(registerErr, err)
+	}
+	s.lagrangeEra.Store(lagrange)
 	done, err := s.signStakeDistribution(ctx, settings)
 	if err != nil {
 		return errors.Join(registerErr, err)

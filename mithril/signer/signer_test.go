@@ -190,6 +190,8 @@ type stubAggregator struct {
 	// era is the Mithril era /status reports; an empty era makes the stub
 	// serve no status, as an aggregator that predates the eras does.
 	era string
+	// statusUnavailable makes /status fail with a server error.
+	statusUnavailable atomic.Bool
 
 	// failEpochSettings is the number of epoch-settings requests to fail.
 	failEpochSettings atomic.Int32
@@ -219,6 +221,10 @@ func newStubAggregator(t *testing.T) *stubAggregator {
 	mux.HandleFunc(
 		"/status",
 		func(w http.ResponseWriter, r *http.Request) {
+			if stub.statusUnavailable.Load() {
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+				return
+			}
 			if stub.era == "" {
 				http.NotFound(w, r)
 				return
@@ -1112,6 +1118,27 @@ func TestRoundSignsWhenRegistrationFails(t *testing.T) {
 	// Signing is final for the epoch; only the registration is retried.
 	require.NoError(t, s.round(t.Context()))
 	assert.Len(t, s.stub.registrations, 2)
+	assert.Len(t, s.stub.signatures, 1)
+}
+
+// The era only selects what is signed: the registration is the same in every
+// era, so a status the aggregator cannot serve does not keep the signer from
+// registering for the next epoch.
+func TestRoundRegistersWhenStatusIsUnavailable(t *testing.T) {
+	t.Parallel()
+	s := newTestSigner(t, testOptions{ownIsCurrent: true})
+	s.stub.statusUnavailable.Store(true)
+
+	err := s.round(t.Context())
+	require.Error(t, err, "signing needs the era")
+	assert.Len(t, s.stub.registrations, 1)
+	assert.Empty(t, s.stub.signatures)
+
+	// Registration is final for the epoch; signing is retried once the
+	// status is served.
+	s.stub.statusUnavailable.Store(false)
+	require.NoError(t, s.round(t.Context()))
+	assert.Len(t, s.stub.registrations, 1)
 	assert.Len(t, s.stub.signatures, 1)
 }
 
