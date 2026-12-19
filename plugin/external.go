@@ -537,7 +537,8 @@ func (i *externalInstance) fail(err error) {
 // phase but the last bounded by StopTimeout and ctx. A plugin that failed
 // verification is sent signals only. Stop reports an error when the plugin
 // outlived its expected stop: the Stop request, or SIGTERM for an unverified
-// plugin. It releases the runtime directory in every case.
+// plugin. An exit found before the next signal takes effect counts as an exit
+// within the phase. It releases the runtime directory in every case.
 func (i *externalInstance) Stop(ctx context.Context) error {
 	i.stopping.Store(true)
 	if i.watchCancel != nil {
@@ -575,23 +576,34 @@ func (i *externalInstance) terminate(ctx context.Context) error {
 	}
 
 	// A plugin that ignores Stop still gets a signal it can handle before the
-	// one it cannot. Windows has no SIGTERM, so Signal fails and the kill
-	// follows immediately.
+	// one it cannot. Windows has no SIGTERM, so Signal fails for a live
+	// process and the kill follows immediately.
+	sigtermSent := false
 	if err := i.cmd.Process.Signal(syscall.SIGTERM); err == nil {
+		sigtermSent = true
 		phase, cancel := context.WithTimeout(ctx, i.cfg.StopTimeout)
 		exited := i.waitExit(phase)
 		cancel()
 		if exited {
-			if !sentStop {
-				return nil
-			}
-			return fmt.Errorf(
-				"plugin %s ignored Stop and exited after SIGTERM",
-				i.name(),
-			)
+			return i.exitedAfterSigterm(sentStop)
 		}
 	}
-	_ = i.cmd.Process.Kill()
+	if err := i.cmd.Process.Kill(); err != nil {
+		if !i.exitRecorded(ctx) {
+			return fmt.Errorf(
+				"plugin %s ignored %s and could not be killed: %w",
+				i.name(),
+				ignored,
+				err,
+			)
+		}
+		// The plugin exited after the last wait gave up, before the signal or
+		// the kill went out: no escalation was needed.
+		if sigtermSent {
+			return i.exitedAfterSigterm(sentStop)
+		}
+		return nil
+	}
 	killCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), killWait)
 	defer cancel()
 	if !i.waitExit(killCtx) {
@@ -600,12 +612,47 @@ func (i *externalInstance) terminate(ctx context.Context) error {
 	return fmt.Errorf("plugin %s ignored %s and was killed", i.name(), ignored)
 }
 
+// exitedAfterSigterm is the result for a plugin that exited once SIGTERM was
+// sent. Only one that was first asked to Stop has ignored anything.
+func (i *externalInstance) exitedAfterSigterm(sentStop bool) error {
+	if !sentStop {
+		return nil
+	}
+	return fmt.Errorf(
+		"plugin %s ignored Stop and exited after SIGTERM",
+		i.name(),
+	)
+}
+
+// exitRecorded reports whether the plugin exits, within killWait, after a
+// Kill that failed and so sent no SIGKILL. A process that already exited
+// fails it: with os.ErrProcessDone once it is reaped, which can be before
+// cmd.Wait records the exit, and on Windows with a refused termination. Any
+// other failure leaves only the plugin's own exit to end it.
+func (i *externalInstance) exitRecorded(ctx context.Context) bool {
+	wait, cancel := context.WithTimeout(context.WithoutCancel(ctx), killWait)
+	defer cancel()
+	return i.waitExit(wait)
+}
+
+func (i *externalInstance) hasExited() bool {
+	select {
+	case <-i.exited:
+		return true
+	default:
+		return false
+	}
+}
+
+// waitExit reports whether the plugin exited before ctx ended. An exit that is
+// already recorded when ctx ends counts: a select over both ready cases would
+// pick one at random.
 func (i *externalInstance) waitExit(ctx context.Context) bool {
 	select {
 	case <-i.exited:
 		return true
 	case <-ctx.Done():
-		return false
+		return i.hasExited()
 	}
 }
 
