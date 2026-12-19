@@ -135,11 +135,19 @@ INSERT INTO account (staking_key, credential_tag, added_slot, created_slot,
 SELECT randomblob(28), 0, 10, 10, '0', 0, TRUE, 0 FROM n`)
 	require.NoError(t, err)
 	target := []byte("pv9-target-drep")
+	_, err = store.writeDB.ExecContext(ctx,
+		"UPDATE account SET drep = ?, drep_type = 0", []byte("other-drep"))
+	require.NoError(t, err)
+	var member []byte
+	require.NoError(t, store.writeDB.QueryRowContext(ctx,
+		"SELECT staking_key FROM account ORDER BY rowid LIMIT 1").Scan(&member))
 	_, err = store.writeDB.ExecContext(ctx, `
 INSERT INTO drep_delegator (drep_credential_tag, drep_credential,
  stake_credential_tag, stake_credential, added_slot)
 SELECT 0, ?, credential_tag, staking_key, 10 FROM account
 WHERE rowid = (SELECT min(rowid) FROM account)`, target)
+	require.NoError(t, err)
+	_, err = store.writeDB.ExecContext(ctx, "ANALYZE")
 	require.NoError(t, err)
 	var seen []recordedStatement
 	rec := planRecorder{queryer: store.writeDB, seen: &seen}
@@ -158,4 +166,26 @@ WHERE rowid = (SELECT min(rowid) FROM account)`, target)
 			Scan(&cleared),
 	)
 	require.Equal(t, 1, cleared)
+	var clearedTag, clearedSlot int64
+	var clearedKey []byte
+	require.NoError(t, store.writeDB.QueryRowContext(
+		ctx,
+		"SELECT credential_tag, staking_key, added_slot FROM account_drep_clear",
+	).
+		Scan(&clearedTag, &clearedKey, &clearedSlot))
+	require.Equal(t, int64(0), clearedTag)
+	require.Equal(t, member, clearedKey)
+	require.Equal(t, int64(20), clearedSlot)
+	require.NoError(t, store.writeDB.QueryRowContext(
+		ctx,
+		"SELECT count(*) FROM account WHERE credential_tag = 0 AND staking_key = ? AND drep IS NULL AND added_slot = 20",
+		member,
+	).Scan(&cleared))
+	require.Equal(t, 1, cleared)
+	require.NoError(t, store.writeDB.QueryRowContext(
+		ctx,
+		"SELECT count(*) FROM account WHERE staking_key <> ? AND drep IS NULL",
+		member,
+	).Scan(&cleared))
+	require.Zero(t, cleared)
 }
