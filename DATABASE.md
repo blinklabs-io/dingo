@@ -2060,8 +2060,9 @@ either backup follow the same release-and-cleanup path and are not reported as
 `ErrCommitPauseExceeded`. `databaseLifecycle.snapshotMaxCommitPause`
 (`--db-snapshot-max-commit-pause`,
 `DINGO_DB_LIFECYCLE_SNAPSHOT_MAX_COMMIT_PAUSE`) sets `d` for every snapshot the
-node takes: the `dingo database snapshot` CLI, Bark's `CreateSnapshot`, and
-automatic epoch-boundary snapshots. The default, zero, is no bound.
+node takes: the `dingo database snapshot` CLI, Bark's native `CreateSnapshot`, and
+automatic epoch-boundary snapshots. A Bark SCLS export reads one checkpointable
+snapshot of the UTxO set and takes no commit pause. The default, zero, is no bound.
 
 **Storage scale benchmarks.** `make bench-storage-scale` runs
 `BenchmarkStorageScaleUtxo`, `BenchmarkStorageScaleBlobBlocks` and
@@ -2181,7 +2182,9 @@ Records `StorageMode`/`Network`/`BlobPlugin`/`MetadataPlugin` (restore refuses a
 plugin mismatch), `CommitTimestamp` (written as zero and read by nothing; the
 key stays because `checksum()` re-encodes the struct and a v0.94.2 manifest
 carries it), `TipSlot`/`TipHash`/`TipBlockNumber`,
-`DingoVersion`, byte sizes, an optional `Name`/`Description` label, `Gates` (a
+`DingoVersion`, byte sizes, an optional `Name`/`Description` label, an optional
+`Format` with `SCLSBytes`/`SCLSSHA256` for a Bark SCLS export (see
+[SCLS snapshots through Bark](#scls-snapshots-through-bark)), `Gates` (a
 `nodesettings.Values` snapshot of the source database's persisted node settings
 gates — `network_magic`, `start_era`, genesis hashes, ledger-semantics gates,
 etc. — read via `Database.NodeSettingsGates` at backup time, which for the
@@ -2254,7 +2257,7 @@ lets `database.New`'s own `CheckNodeSettings` catch a mismatch. Without
 opens the restored copy using the *manifest's own* recorded plugins — a
 self-consistency check, not a check against what the caller actually intends to
 run it with. A snapshot created by `Snapshot` has empty `Name` and `Description`
-fields. Bark's `CreateSnapshot` RPC passes its name and description to
+fields. Bark's native `CreateSnapshot` RPC passes its name and description to
 `SnapshotToCloud`, which updates the local manifest before any upload. Pass
 an empty cloud destination to create a labeled local snapshot.
 
@@ -2386,7 +2389,8 @@ Group membership is not trusted: setgid does not stop another member of the
 group from renaming entries. A Kubernetes `fsGroup` volume root is group-writable
 and setgid, so the deployer or operator must set the sticky bit on it. The
 kubelet's `fsGroup` permission change keeps a sticky bit that is already set.
-Windows local restores require the trust key. A restore reads the manifest first and, under a trust key, refuses
+Windows local restores require the trust key, except that an SCLS snapshot is
+refused as `ErrSnapshotNotRestorable` on every platform, keyed or not. A restore reads the manifest first and, under a trust key, refuses
 one whose tag is missing or wrong (`ErrManifestUnauthenticated`) or that
 declares no digests. `FormatVersion` 2 adds `id`, the snapshot ID (the snapshot
 directory name or cloud prefix segment), inside the authenticated bytes. Under a
@@ -4949,6 +4953,30 @@ The manifest summary carries the tool (`dingo <version>`), the creation time
 and the comment `profile=parity era=conway namespaces=utxo/v0 bootstrap=false`:
 the file declares its era and namespace coverage and that it is a parity
 export. It is not a bootstrap artifact; no Dingo path restarts a node from it.
+
+#### SCLS snapshots through Bark
+
+Bark's `CreateSnapshot` takes a `format`. Unspecified and `NATIVE` create the
+native snapshot; `SCLS` runs the same export against one checkpointable
+snapshot of the node's own live UTxO set, with the same refusals (an
+unfinished bootstrap, pending rollback, failure mark or non-Conway tip), staging
+and full verification, and any other value is `INVALID_ARGUMENT`. The export is
+written as `utxo.scls` into a new `<snapshot dir>/<id>` directory beside a
+`manifest.json` that carries `format: "scls"`, the file's size and SHA-256, the
+tip and, when a snapshot trust key is configured, the manifest key authentication.
+The directory is created and written through a handle on it, with the export
+staged beside it in a private directory, and the manifest is written last. A
+failure removes the directory, so a partial export is never listed. Status and
+`ListSnapshots` report the format (native for a manifest without one). An SCLS
+snapshot stays local: it is not mirrored to a cloud destination. `VerifySnapshot`
+checks the manifest, the declared size and digest and the file's full SCLS
+verification, read once so the digest and the verification cover the same
+bytes, instead of a restore into a scratch directory, and `DeleteSnapshot`
+removes the directory. `Restore` refuses it, both in Bark and in the lifecycle
+restore path, with or without a manifest key, since a parity export is not a
+database. A manifest naming a format other than native or `scls` is rejected
+when it is read, and mirroring an SCLS snapshot to a cloud destination is
+refused.
 
 ### Ledger state as of a slot
 
