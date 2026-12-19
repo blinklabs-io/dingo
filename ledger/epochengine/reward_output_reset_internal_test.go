@@ -137,6 +137,25 @@ func TestRewardOutputResetWithoutBudgetClearsInOneCall(t *testing.T) {
 	}, l.batches, "the unbudgeted clearing still deletes in bounded batches")
 }
 
+func TestRewardOutputResetResumeAdoptsTheCursorSlot(t *testing.T) {
+	t.Parallel()
+	e, l, round := newResetFixture(rewardOutputResetRows + 1)
+	round.CapturedSlot = 111
+	cleared, err := e.resetRewardOutputsChunked(l, nil, round, nil, 1)
+	require.NoError(t, err)
+	require.False(t, cleared)
+
+	// A later run, as at the boundary or after a restart, resolves the same
+	// round at another slot.
+	later := *round
+	later.CapturedSlot = 222
+	cursor, _, err := e.ResumableRewardPrecomputeCursor(l, nil, &later)
+	require.NoError(t, err)
+	require.NotNil(t, cursor)
+	require.True(t, cursor.Resetting)
+	require.Equal(t, uint64(111), later.CapturedSlot)
+}
+
 func TestRewardOutputResetRefusesACreditedRound(t *testing.T) {
 	t.Parallel()
 	e, l, round := newResetFixture(10)

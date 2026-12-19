@@ -2718,7 +2718,9 @@ continues the clearing while the input fingerprint still matches. The epoch
 boundary applies its round atomically, so its run clears whatever the
 background runs left in its own single transaction. The pool outputs and
 DRep pending credits of the last call are bounded by the pool and DRep counts, not
-by the batch size. A resumed round keeps
+by the batch size. Between batches, readers of reward history, which take every spendable
+unguarded `reward_account_output` row without checking the round's credit, see
+the rows not yet cleared, as they already see a round's committed chunks. A resumed round keeps
 the captured slot the cursor records, whichever slot the background run, the
 epoch boundary or start-up resolved it at, so a round's output rows carry one
 captured slot; a round resumed before rounds adopted the cursor's slot holds

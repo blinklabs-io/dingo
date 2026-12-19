@@ -755,8 +755,13 @@ func (e *Engine) ResumableRewardPrecomputeCursor(
 		return nil, 0, nil
 	}
 	// A round still clearing its previous outputs has computed no pool, and
-	// the outputs left are the ones being deleted.
+	// the outputs left are the ones being deleted. It adopts the cursor's
+	// slot like any other resumed round, so the rows it then writes carry the
+	// slot the round started at.
 	if cursor.Resetting {
+		if cursor.CapturedSlot != 0 {
+			round.CapturedSlot = cursor.CapturedSlot
+		}
 		return cursor, 0, nil
 	}
 	poolOutputs, err := meta.GetRewardPoolOutputs(
