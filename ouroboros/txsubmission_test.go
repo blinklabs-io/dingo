@@ -1853,6 +1853,70 @@ func TestTxSubmissionServerInitKeepsUnfittingIdUnacknowledged(t *testing.T) {
 	)
 }
 
+// TestTxSubmissionServerInitAcknowledgesRejectedOversizedId offers an ID whose
+// advertised size can never fit admission headroom ahead of one that fits.
+// The oversized ID is rejected without being fetched, and the next request
+// must acknowledge it along with the fetched one; a blocking request that
+// leaves it unacknowledged is refused and ends intake.
+func TestTxSubmissionServerInitAcknowledgesRejectedOversizedId(t *testing.T) {
+	t.Parallel()
+
+	fixtures := txsubmissionTestFixtures(t)
+	slices.SortFunc(fixtures, func(a, b txsubmissionTestFixture) int {
+		return len(b.body) - len(a.body)
+	})
+	big, small := fixtures[0], fixtures[len(fixtures)-1]
+	limit := max(
+		txsubmissionRetainedSize(t, small.body),
+		int64(len(small.body))+int64(txsubmissionMaxSizeDiscrepancy),
+	)
+	capacity := limit
+	for int64(float64(capacity)*mempool.DefaultRejectionWatermark) < limit {
+		capacity++
+	}
+	var rec txsubmissionRequestRecorder
+	h := newTxSubmissionRelayHarnessWithOpts(t, txSubmissionRelayHarnessOpts{
+		capacityA:       capacity,
+		dagA:            true,
+		onRequestTxIdsB: rec.recordIds,
+		holdRequestTxsB: rec.recordFetch,
+	})
+	defer h.close(t)
+	require.Greater(
+		t,
+		int64(len(big.body))+int64(txsubmissionMaxSizeDiscrepancy),
+		h.mA.MaxAdmissionHeadroomBytes(),
+		"the oversized ID must never fit admission headroom",
+	)
+
+	addTxSubmissionTestFixtures(t, h.mB, big, small)
+	require.NoError(t, h.nodeB.txsubmissionClientStart(h.connB.Id()))
+
+	require.Eventually(
+		t,
+		func() bool {
+			_, ok := h.mA.GetTransaction(small.hash)
+			return ok
+		},
+		5*time.Second,
+		10*time.Millisecond,
+		"expected the fitting transaction to be admitted",
+	)
+	require.Equal(t, []txsubmission.TxId{small.txId}, rec.fetched())
+	h.mA.RemoveTxsByHash([]string{small.hash})
+	require.Eventually(
+		t,
+		func() bool {
+			requests := rec.idRequests()
+			last := requests[len(requests)-1]
+			return len(requests) > 1 && last.blocking && last.ack == 2
+		},
+		5*time.Second,
+		10*time.Millisecond,
+		"expected the rejected and fetched IDs to be acknowledged together",
+	)
+}
+
 func TestTxSubmissionServerInitRetainsMovedAdmissionSnapshot(t *testing.T) {
 	t.Parallel()
 
