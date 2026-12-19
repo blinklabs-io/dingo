@@ -20,6 +20,7 @@
 package mithril
 
 import (
+	"fmt"
 	"math/big"
 )
 
@@ -36,12 +37,16 @@ type SnarkSingleSignature struct {
 // SignSnark signs message under the SNARK registration reg. It returns nil
 // when the key is not in the registration, the message is not one the
 // reference signs, or no lottery index below params.M wins, in which case the
-// signer submits its STM signature alone.
+// signer submits its STM signature alone. Parameters outside the protocol's
+// bounds are an error, which also bounds the lottery scan.
 func (k *SnarkSigningKey) SignSnark(
 	message []byte,
 	reg *SnarkClosedRegistration,
 	params ProtocolParameters,
 ) (*SnarkSingleSignature, error) {
+	if err := params.Validate(); err != nil {
+		return nil, fmt.Errorf("protocol parameters: %w", err)
+	}
 	nonce, err := randomNonzeroScalar()
 	if err != nil {
 		return nil, err

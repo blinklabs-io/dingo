@@ -356,10 +356,16 @@ func buildSnarkMessage(root, message []byte) ([]fr.Element, error) {
 		return nil, errors.New("merkle tree commitment is not a field element")
 	}
 	var msg [32]byte
-	if len(message) == 32 {
+	// The length is checked before decoding: hex.Decode writes into msg
+	// without regard to its size.
+	switch {
+	case len(message) == 32:
 		copy(msg[:], message)
-	} else if n, err := hex.Decode(msg[:], message); err != nil || n != 32 ||
-		len(message) != 64 {
+	case len(message) == 64:
+		if _, err := hex.Decode(msg[:], message); err != nil {
+			return nil, fmt.Errorf("snark message is not hex: %w", err)
+		}
+	default:
 		return nil, errors.New("snark message must be 32 bytes or 64 hex digits")
 	}
 	var low, high fr.Element

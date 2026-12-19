@@ -15,7 +15,9 @@
 package mithril
 
 import (
+	"bytes"
 	"encoding/hex"
+	"math"
 	"math/big"
 	"testing"
 
@@ -117,4 +119,41 @@ func TestSnarkSignatureEncodingWithoutSnarkIsUnchanged(t *testing.T) {
 	require.Len(t, raw, 8+2*8+48+8)
 	sig.Snark = &SnarkSingleSignature{Signature: make([]byte, 96), SignerIndex: 1}
 	require.Equal(t, raw, encodeSTMSingleSignature(sig)[:len(raw)])
+}
+
+// A message that is neither 32 bytes nor 64 hex digits is one the reference
+// does not sign. Sixty-six hex digits decode to more bytes than the message
+// buffer holds, so the length has to be checked before decoding.
+func TestSignSnarkRefusesUnsupportedMessageLengths(t *testing.T) {
+	t.Parallel()
+	r := loadSnarkVectors(t).Registrations[0]
+	params := ProtocolParameters{K: r.K, M: r.M, PhiF: r.PhiF}
+	reg, err := NewSnarkClosedRegistration(vectorParties(t, &r), params)
+	require.NoError(t, err)
+	sk, err := SnarkSigningKeyFromBytes(mustHex(t, r.Signers[0].SigningKey))
+	require.NoError(t, err)
+
+	for _, n := range []int{0, 31, 33, 63, 65, 66, 128} {
+		message := bytes.Repeat([]byte("0"), n)
+		var sig *SnarkSingleSignature
+		require.NotPanics(t, func() {
+			sig, err = sk.SignSnark(message, reg, params)
+		}, "%d-byte message", n)
+		require.NoError(t, err)
+		require.Nil(t, sig, "%d-byte message", n)
+	}
+}
+
+func TestSignSnarkRejectsInvalidProtocolParameters(t *testing.T) {
+	t.Parallel()
+	r := loadSnarkVectors(t).Registrations[0]
+	params := ProtocolParameters{K: r.K, M: r.M, PhiF: r.PhiF}
+	reg, err := NewSnarkClosedRegistration(vectorParties(t, &r), params)
+	require.NoError(t, err)
+	sk, err := SnarkSigningKeyFromBytes(mustHex(t, r.Signers[0].SigningKey))
+	require.NoError(t, err)
+
+	params.M = math.MaxUint64
+	_, err = sk.SignSnark(make([]byte, 32), reg, params)
+	require.Error(t, err)
 }

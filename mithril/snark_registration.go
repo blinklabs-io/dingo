@@ -65,7 +65,6 @@ type SnarkClosedRegistration struct {
 	entries    []snarkEntry
 	root       []byte
 	totalStake uint64
-	nodes      [][]byte
 }
 
 // NewSnarkClosedRegistration closes the registration of parties for the
@@ -179,7 +178,6 @@ func (r *SnarkClosedRegistration) buildTree() {
 			update(child(2*i + 2)).
 			sum()
 	}
-	r.nodes = nodes
 	r.root = nodes[0]
 }
 
