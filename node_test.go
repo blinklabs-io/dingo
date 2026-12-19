@@ -4733,3 +4733,15 @@ func TestConfigValidateRejectsMagicOutsideGenesis(t *testing.T) {
 	)}
 	require.NoError(t, n.configValidate())
 }
+
+// The operator minimum pool margin must reach the ledger the node builds, or
+// the Dijkstra certificate rule and the reward split silently run without it.
+func TestLedgerStateConfigBaseCarriesMinPoolMargin(t *testing.T) {
+	t.Parallel()
+
+	n := &Node{config: Config{minPoolMargin: 150}}
+	require.Equal(t, uint(150), n.ledgerStateConfigBase().MinPoolMargin)
+
+	unset := &Node{}
+	require.Zero(t, unset.ledgerStateConfigBase().MinPoolMargin)
+}

@@ -104,7 +104,23 @@ func TestValidateTxDijkstraAppliesLocalChecksToChildLevels(t *testing.T) {
 		name    string
 		child   func(*testing.T) gdijkstra.DijkstraSubTransactionBody
 		wantErr string
+		floor   bool
 	}{
+		{
+			name:  "pool margin below floor",
+			floor: true,
+			child: func(t *testing.T) gdijkstra.DijkstraSubTransactionBody {
+				return gdijkstra.DijkstraSubTransactionBody{
+					TxCertificates: []lcommon.CertificateWrapper{{
+						Type: uint(lcommon.CertificateTypePoolRegistration),
+						Certificate: dijkstraPoolMinimaCert(
+							t, operator, 0, big.NewRat(1, 1000), nil,
+						),
+					}},
+				}
+			},
+			wantErr: "below minimum pool margin",
+		},
 		{
 			name: "pool registration with an oversized metadata hash",
 			child: func(t *testing.T) gdijkstra.DijkstraSubTransactionBody {
@@ -147,6 +163,9 @@ func TestValidateTxDijkstraAppliesLocalChecksToChildLevels(t *testing.T) {
 			tx, state, params := newDijkstraChildScopingTx(
 				t, true, tc.child(t),
 			)
+			if tc.floor {
+				state.(*dijkstraScopingState).floor = dijkstraScopingMarginFloor
+			}
 			err := ValidateTxDijkstra(tx, 0, state, params)
 			require.ErrorContains(t, err, tc.wantErr)
 		})
@@ -170,5 +189,23 @@ func TestValidateTxDijkstraSkipsChildPoolRulesWhenInvalid(t *testing.T) {
 			}},
 		},
 	)
+	require.NoError(t, ValidateTxDijkstra(tx, 0, state, params))
+}
+
+// A declared-invalid transaction applies only its collateral, so the margin
+// floor must not reject a sub-transaction's pool registration either.
+func TestValidateTxDijkstraSkipsChildMarginFloorWhenInvalid(t *testing.T) {
+	t.Parallel()
+	tx, state, params := newDijkstraChildScopingTx(
+		t, false, gdijkstra.DijkstraSubTransactionBody{
+			TxCertificates: []lcommon.CertificateWrapper{{
+				Type: uint(lcommon.CertificateTypePoolRegistration),
+				Certificate: dijkstraPoolMinimaCert(
+					t, dijkstraScopingSignerHash(), 0, big.NewRat(1, 1000), nil,
+				),
+			}},
+		},
+	)
+	state.(*dijkstraScopingState).floor = dijkstraScopingMarginFloor
 	require.NoError(t, ValidateTxDijkstra(tx, 0, state, params))
 }
