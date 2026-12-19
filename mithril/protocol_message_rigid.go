@@ -34,6 +34,12 @@ import (
 )
 
 const (
+	// MessagePartNextSnarkAVK is the protocol message part holding the next
+	// epoch's SNARK aggregate verification key.
+	MessagePartNextSnarkAVK = "next_aggregate_verification_key_snark"
+	// HashSchemeRigid is the ProtocolMessage.HashScheme of the Lagrange era.
+	HashSchemeRigid = hashSchemeRigid
+
 	hashSchemeLegacy = "legacy"
 	hashSchemeRigid  = "rigid"
 
@@ -41,7 +47,7 @@ const (
 	rigidParametersBytes = 32
 	rigidEpochBytes      = 8
 
-	partNextSnarkAVK = "next_aggregate_verification_key_snark"
+	partNextSnarkAVK = MessagePartNextSnarkAVK
 	partNextParams   = "next_protocol_parameters"
 	partCurrentEpoch = "current_epoch"
 

@@ -186,9 +186,19 @@ func TestNodeServiceStillDrainingAfterDeadlineStaysTracked(t *testing.T) {
 	)
 }
 
+type electingKey struct {
+	at   uint64
+	pool lcommon.PoolKeyHash
+}
+
+// fakeElectingStake answers per pool: stake is keyed by a slot and pool for
+// the epochs in the ledger, next by the epoch and pool for the epoch after
+// the latest. A key it does not hold is an error, so a lookup that forwards
+// the wrong pool or epoch fails.
 type fakeElectingStake struct {
 	epochs []models.Epoch
-	stake  map[uint64]uint64
+	stake  map[electingKey]uint64
+	next   map[electingKey]uint64
 }
 
 func (f fakeElectingStake) GetEpochs() ([]models.Epoch, error) {
@@ -197,34 +207,63 @@ func (f fakeElectingStake) GetEpochs() ([]models.Epoch, error) {
 
 func (f fakeElectingStake) ElectingPoolStake(
 	slot uint64,
-	_ lcommon.PoolKeyHash,
+	pool lcommon.PoolKeyHash,
 ) (uint64, error) {
-	stake, ok := f.stake[slot]
+	stake, ok := f.stake[electingKey{slot, pool}]
 	if !ok {
 		return 0, fmt.Errorf("no distribution elects slot %d", slot)
 	}
 	return stake, nil
 }
 
+func (f fakeElectingStake) NextEpochElectingPoolStake(
+	epoch uint64,
+	pool lcommon.PoolKeyHash,
+) (uint64, error) {
+	stake, ok := f.next[electingKey{epoch, pool}]
+	if !ok {
+		return 0, fmt.Errorf("no distribution elects epoch %d", epoch)
+	}
+	return stake, nil
+}
+
 // A pool's stake in an epoch is the distribution electing that epoch's first
-// slot, not the one electing any other epoch.
+// slot, not the one electing any other epoch, and each pool has its own.
 func TestLedgerPoolStakesReadsTheEpochsElectingDistribution(t *testing.T) {
 	t.Parallel()
+	poolA, poolB, missing := lcommon.PoolKeyHash{1}, lcommon.PoolKeyHash{2},
+		lcommon.PoolKeyHash{3}
 	reader := fakeElectingStake{
 		epochs: []models.Epoch{
 			{EpochId: 10, StartSlot: 1000},
 			{EpochId: 11, StartSlot: 2000},
 			{EpochId: 12, StartSlot: 3000},
 		},
-		stake: map[uint64]uint64{1000: 1, 2000: 2, 3000: 3},
+		stake: map[electingKey]uint64{
+			{1000, poolA}: 1, {1000, poolB}: 10,
+			{2000, poolA}: 2, {2000, poolB}: 20,
+			{3000, poolA}: 3, {3000, poolB}: 30,
+		},
+		next: map[electingKey]uint64{
+			{13, poolA}: 4, {13, poolB}: 40,
+		},
 	}
 	stakes := ledgerPoolStakes(reader)
-	pools := []lcommon.PoolKeyHash{{1}, {2}}
+	pools := []lcommon.PoolKeyHash{poolA, poolB}
 
 	got, err := stakes(11, pools)
 	require.NoError(t, err)
-	assert.Equal(t, []uint64{2, 2}, got)
+	assert.Equal(t, []uint64{2, 20}, got)
 
-	_, err = stakes(13, pools)
-	require.ErrorContains(t, err, "epoch 13 is not in the ledger")
+	_, err = stakes(14, pools)
+	require.ErrorContains(t, err, "epoch 14 is not in the ledger")
+
+	// The epoch after the latest is the distribution already electing it.
+	got, err = stakes(13, pools)
+	require.NoError(t, err)
+	assert.Equal(t, []uint64{4, 40}, got)
+
+	// A pool with no stake in it is an error, not a zero.
+	_, err = stakes(13, []lcommon.PoolKeyHash{poolA, missing})
+	require.ErrorContains(t, err, "no distribution elects epoch 13")
 }

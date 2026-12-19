@@ -142,10 +142,15 @@ func (n *Node) hasNodeServices() bool {
 type electingStakeReader interface {
 	GetEpochs() ([]models.Epoch, error)
 	ElectingPoolStake(slot uint64, pool lcommon.PoolKeyHash) (uint64, error)
+	NextEpochElectingPoolStake(
+		epoch uint64,
+		pool lcommon.PoolKeyHash,
+	) (uint64, error)
 }
 
 // ledgerPoolStakes reads pools' leader-election stake in an epoch from the
-// stake snapshot that elects that epoch's leaders.
+// stake snapshot that elects that epoch's leaders. The epoch after the ledger's
+// latest is answered from the snapshot that already elects it.
 func ledgerPoolStakes(
 	ls electingStakeReader,
 ) func(uint64, []lcommon.PoolKeyHash) ([]uint64, error) {
@@ -157,10 +162,23 @@ func ledgerPoolStakes(
 		idx := slices.IndexFunc(epochs, func(e models.Epoch) bool {
 			return e.EpochId == epoch
 		})
-		if idx < 0 {
-			return nil, fmt.Errorf("epoch %d is not in the ledger", epoch)
-		}
 		stakes := make([]uint64, len(pools))
+		if idx < 0 {
+			// The epoch after the latest is not a row yet, but the snapshot
+			// that elects it was captured when the latest began.
+			if len(epochs) == 0 || epoch != epochs[len(epochs)-1].EpochId+1 {
+				return nil, fmt.Errorf("epoch %d is not in the ledger", epoch)
+			}
+			for i, pool := range pools {
+				stakes[i], err = ls.NextEpochElectingPoolStake(epoch, pool)
+				if err != nil {
+					return nil, fmt.Errorf(
+						"stake of pool %x in epoch %d: %w", pool[:], epoch, err,
+					)
+				}
+			}
+			return stakes, nil
+		}
 		for i, pool := range pools {
 			stakes[i], err = ls.ElectingPoolStake(epochs[idx].StartSlot, pool)
 			if err != nil {
