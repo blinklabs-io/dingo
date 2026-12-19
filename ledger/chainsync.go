@@ -10149,7 +10149,7 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 	} else if err := timePhase(
 		currentEpoch.EpochId+1, "snap", func() error {
 			return ls.captureEpochBoundarySnapshotStake(
-				txn, currentEpoch, epochStartSlot, 0,
+				txn, currentEpoch, epochStartSlot, 0, currentEra.Id,
 			)
 		},
 	); err != nil {
@@ -10674,7 +10674,7 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 		// Dijkstra EPOCH moves SNAP after POOLREAP, enactment and HARDFORK.
 		// RATIFY must use this same mark distribution for its next pulser.
 		if err := ls.captureEpochBoundarySnapshotStake(
-			txn, currentEpoch, epochStartSlot, lcommon.ProtocolVersionDijkstra,
+			txn, currentEpoch, epochStartSlot, lcommon.ProtocolVersionDijkstra, result.NewCurrentEpoch.EraId,
 		); err != nil {
 			return nil, err
 		}
@@ -10766,6 +10766,7 @@ func (ls *LedgerState) captureEpochBoundarySnapshotStake(
 	prevEpoch models.Epoch,
 	boundarySlot uint64,
 	protocolVersion uint,
+	incomingEraID uint,
 ) error {
 	hook := ls.epochBoundarySnapshotStakeHook()
 	if hook == nil {
@@ -10778,6 +10779,7 @@ func (ls *LedgerState) captureEpochBoundarySnapshotStake(
 		SnapshotSlot:  epochBoundarySnapshotSlot(boundarySlot),
 	}
 	evt.ProtocolVersion = protocolVersion
+	evt.IncomingEraID = &incomingEraID
 
 	dropStaged := ls.markUtxoSetBatch(txn)
 	if err := hook(txn, evt); err != nil {

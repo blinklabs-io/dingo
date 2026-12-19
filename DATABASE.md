@@ -11444,7 +11444,7 @@ live path. `reward_live_stake` never carries pointer-derived UTxO stake, so
 the authoritative SNAP-point
 capture (`ledger/snapshot.Manager.ComputeEpochBoundarySnapshot` or
 `DeferEpochBoundaryCapture`, whose full read is
-`calculateLiveStakeDistributionInTxn` and whose incremental read is
+`calculateAdjustedLiveStakeDistributionInTxn` and whose incremental read is
 `incrementalLiveStakeDistributionInTxn`) would otherwise disagree with the
 historical reconstruction the persist half uses when the SNAP-point read is
 lost (which does resolve pointer stake) for a pool holding pointer stake.
@@ -11471,25 +11471,15 @@ the direction that loosens the Praos leader threshold rather than tightening
 it. A plain "stake at slot" query (`boundarySlot == 0`) is unaffected and keeps
 resolving the era at `slot`.
 
-Only the persist-time capture can resolve that era.
-`ledger/snapshot.Manager.ComputeEpochBoundarySnapshot` runs at
-`processEpochRollover`'s SNAP read, several steps before the incoming epoch's
-row and the enactment that decides its era are written in the same transaction,
-so every era lookup it makes resolves the *outgoing* epoch's era whatever
-`boundarySlot` it passes. `CaptureEpochBoundarySnapshot` therefore discards a
-stashed SNAP-point distribution whenever the pointer-stake gate
-(`models.PointerStakeCountedInEra`) answers differently for the era at
-`BoundarySlot` than for the era at `SnapshotSlot`, and reconstructs the boundary
-with `calculateHistoricalBoundaryStakeDistributionInTxn` instead -- by then the
-incoming epoch's row exists, so the gate resolves the era the mark snapshot is
-actually produced under. Without that, the fast path would count pointer stake
-at the Babbage->Conway boundary while the fallback did not, and the two Mark
-capture routes would persist different stake for the same epoch. An era change
-that leaves the gate unchanged (Shelley->Allegra through Alonzo->Babbage, and
-Conway onward) keeps the stashed read: the historical reconstruction scans
-every delegation and UTxO at the boundary inside the rollover transaction, and
-on mainnet it runs long enough to stall header verification at the last block
-of the outgoing era.
+The authoritative SNAP read receives the already-selected incoming era before
+its epoch row exists, in both full and incremental captures. Conway's read
+excludes pointer stake at that point, matching the translated instant stake.
+The pending distribution records the applied era and can serve governance and
+the final mark persistence without historical reconstruction when their stake
+rules match. A missing capture, different transaction or boundary identity, or
+incompatible stake rules still requires the slot-aware historical fallback.
+The read remains at the original SNAP point: before POOLREAP and enactment
+through Conway, and after enactment and HARDFORK in Dijkstra.
 
 `GetRewardStakeInputsForPools` takes the same `slot`, `expiryEpoch`, and
 `inactivityPeriod` arguments. With the gate off (`expiryEpoch == 0`) it reads
