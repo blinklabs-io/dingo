@@ -927,9 +927,10 @@ func (s *submitServiceServer) WatchMempool(
 }
 
 // matchesTxPattern classifies a tx against a Cardano TxPattern.
-// predUnevaluable is returned when the filter cannot be applied (no usable
-// address constraint, bad address bytes, etc.), so composite not() does not
-// treat it as a definite non-match.
+// predUnevaluable is returned when the filter cannot be applied, such as when
+// an input the pattern reads cannot be resolved, so composite not() does not
+// treat it as a definite non-match. Address bytes that no address can equal
+// are a definite non-match.
 //
 // Set fields are combined with AND: consumes ∧ produces ∧ has_address ∧
 // mints_asset ∧ moves_asset ∧ has_certificate (each present sub-pattern must
@@ -996,6 +997,9 @@ func (u *Utxorpc) matchConsumesWithLookup(
 	pat *cardano.TxOutputPattern,
 	lookup func(gledger.TransactionInput) (gledger.TransactionOutput, error),
 ) predOutcome {
+	if addressPatternUnsatisfiable(pat.GetAddress()) {
+		return predNoMatch
+	}
 	var sawUnevaluable bool
 	for _, in := range tx.Consumed() {
 		out, err := lookup(in)
@@ -1069,6 +1073,11 @@ func (u *Utxorpc) txOutputPatternMatches(
 	return combineANDBranches(parts)
 }
 
+// addressPatternMatchesOutput matches out's address against every field ap
+// sets. As in cardano-node's matchesAddressPatternBytes, a field whose bytes
+// cannot equal any address component, such as a part that is not 28 bytes or
+// an exact address that does not decode, is a non-match rather than an error,
+// so not() of it matches.
 func (u *Utxorpc) addressPatternMatchesOutput(
 	out gledger.TransactionOutput,
 	ap *cardano.AddressPattern,
@@ -1080,46 +1089,23 @@ func (u *Utxorpc) addressPatternMatchesOutput(
 		return predMatch
 	}
 	addr := out.Address()
-	sawUnevaluable := false
 	if b := ap.GetExactAddress(); len(b) > 0 {
 		patAddr, err := lcommon.NewAddressFromBytes(b)
-		if err != nil {
-			u.config.Logger.Error(
-				"failed to decode exact address",
-				"error",
-				err,
-			)
-			sawUnevaluable = true
-		} else if addr.String() != patAddr.String() {
+		if err != nil || addr.String() != patAddr.String() {
 			return predNoMatch
 		}
 	}
 	if b := ap.GetPaymentPart(); len(b) > 0 {
-		if len(b) != lcommon.AddressHashSize {
-			u.config.Logger.Error(
-				"invalid payment_part length",
-				"length", len(b),
-			)
-			sawUnevaluable = true
-		} else if !addressHasPaymentPart(addr) ||
+		if !addressHasPaymentPart(addr) ||
 			!bytes.Equal(addr.PaymentKeyHash().Bytes(), b) {
 			return predNoMatch
 		}
 	}
 	if b := ap.GetDelegationPart(); len(b) > 0 {
-		if len(b) != lcommon.AddressHashSize {
-			u.config.Logger.Error(
-				"invalid delegation_part length",
-				"length", len(b),
-			)
-			sawUnevaluable = true
-		} else if !addressHasDelegationPart(addr) ||
+		if !addressHasDelegationPart(addr) ||
 			!bytes.Equal(addr.StakeKeyHash().Bytes(), b) {
 			return predNoMatch
 		}
-	}
-	if sawUnevaluable {
-		return predUnevaluable
 	}
 	return predMatch
 }
@@ -1131,6 +1117,27 @@ func addressPatternHasConstraint(ap *cardano.AddressPattern) bool {
 	return len(ap.GetExactAddress()) > 0 ||
 		len(ap.GetPaymentPart()) > 0 ||
 		len(ap.GetDelegationPart()) > 0
+}
+
+// addressPatternUnsatisfiable reports whether ap sets a field no address can
+// equal: a part that is not 28 bytes or an exact address that does not
+// decode. Such a pattern is a non-match for every output, so a matcher can
+// decide it without resolving any input.
+func addressPatternUnsatisfiable(ap *cardano.AddressPattern) bool {
+	if b := ap.GetPaymentPart(); len(b) > 0 &&
+		len(b) != lcommon.AddressHashSize {
+		return true
+	}
+	if b := ap.GetDelegationPart(); len(b) > 0 &&
+		len(b) != lcommon.AddressHashSize {
+		return true
+	}
+	if b := ap.GetExactAddress(); len(b) > 0 {
+		if _, err := lcommon.NewAddressFromBytes(b); err != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // addressHasPaymentPart reports whether a payment-part pattern can match addr.
@@ -1330,7 +1337,9 @@ func decodeInputRecord(rec *models.Utxo) (gledger.TransactionOutput, error) {
 }
 
 // collectOutputsForHasAddress returns outputs, collateral return, and UTxOs
-// resolved from ordinary, reference, and collateral inputs.
+// resolved from regular and collateral inputs. Reference inputs are left out,
+// as cardano-node's txAddresses leaves them out: reading a reference script or
+// datum held at an address does not involve the transaction with it.
 func (u *Utxorpc) collectOutputsForHasAddress(
 	tx gledger.Transaction,
 	lookup spentOutputLookup,
@@ -1342,15 +1351,13 @@ func (u *Utxorpc) collectOutputsForHasAddress(
 		utxos = append(utxos, cr)
 	}
 	txInputs := tx.Inputs()
-	refInputs := tx.ReferenceInputs()
 	collateral := tx.Collateral()
 	inputs := make(
 		[]gledger.TransactionInput,
 		0,
-		len(txInputs)+len(refInputs)+len(collateral),
+		len(txInputs)+len(collateral),
 	)
 	inputs = append(inputs, txInputs...)
-	inputs = append(inputs, refInputs...)
 	inputs = append(inputs, collateral...)
 	for _, input := range inputs {
 		out, err := lookup(input)
@@ -1373,6 +1380,9 @@ func (u *Utxorpc) txPatternMatchHasAddress(
 		return predUnevaluable
 	}
 
+	if addressPatternUnsatisfiable(addressPattern) {
+		return predNoMatch
+	}
 	utxos, sawUnevaluable := u.collectOutputsForHasAddress(tx, lookup)
 
 	for _, utxo := range utxos {

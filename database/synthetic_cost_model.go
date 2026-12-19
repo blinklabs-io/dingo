@@ -30,20 +30,16 @@ import (
 const SyntheticV2CostModelSyncKey = "synthetic_v2_cost_model"
 
 // SyntheticV2CostModelClearedEpochSyncKey is the durable sync_state marker
-// key recording the epoch at which real (non-synthetic) PlutusV2 cost-model
-// data was last confirmed written -- either via CIP-1694 governance
-// enactment or a pre-Conway protocol-parameter update. Its value is that
-// epoch, stored as a decimal string; an empty value means no real write has
-// been confirmed since the marker was last reset. This is the provenance
-// signal RecomputeSyntheticV2CostModelMarkerAfterTruncate uses to decide
-// whether a rollback or truncate crossed back before the confirmation, and
-// so must undo it.
+// key recording the earliest confirmed epoch of a real PlutusV2 cost-model
+// write from CIP-1694 governance enactment or a pre-Conway protocol-parameter
+// update. Later confirmations preserve the epoch. The value is stored as a
+// decimal string, and an empty value means no confirmation is recorded.
 const SyntheticV2CostModelClearedEpochSyncKey = "synthetic_v2_cost_model_cleared_epoch"
 
 // SyntheticV2CostModelClearedEpoch reads the durable marker and reports the
-// epoch at which real PlutusV2 cost-model data was last confirmed, whether
-// it has been confirmed at all, and any read/parse error. An empty marker
-// means no real write has been confirmed (cleared == false, epoch 0).
+// earliest confirmed epoch of a real PlutusV2 cost-model write, whether a
+// confirmation is recorded, and any read or parse error. An empty marker
+// returns epoch 0 and cleared false.
 func SyntheticV2CostModelClearedEpoch(
 	d *Database,
 	txn *Txn,
@@ -68,28 +64,14 @@ func SyntheticV2CostModelClearedEpoch(
 
 // RecomputeSyntheticV2CostModelMarkerAfterTruncate clears both
 // SyntheticV2CostModelSyncKey and SyntheticV2CostModelClearedEpochSyncKey
-// when a rollback or truncate to rollbackSlot crosses back before the epoch
-// SyntheticV2CostModelClearedEpochSyncKey recorded, leaving the boolean
-// marker absent rather than forcing it to "true": an absent marker falls
-// back to comparing the live PlutusV2 cost model directly against the
-// known synthetic default (ledger.resolveSyntheticV2CostModel), the same
-// mechanism a database that predates these markers entirely already relies
-// on, which correctly handles a chain whose real model has been in force
-// since before the confirming epoch this function is undoing.
+// when rollbackSlot is before the earliest confirmed epoch. At or after
+// that epoch, both markers survive because the first confirmation still
+// applies. With both keys absent, the ledger compares the surviving PlutusV2
+// cost model with the fabricated default. That fallback also covers a real
+// model that was already in force when the first marker was written.
 //
-// Without this, a rollback past the enactment or protocol-parameter update
-// that confirmed real PlutusV2 cost-model data restores the fabricated
-// default into the surviving pparams (via the normal pparams-row reload
-// truncate already performs correctly) while the marker stays "false" --
-// GetCurrentProtocolParams then reports the fabricated model as real,
-// permanently after a restart, and the same wrong answer survives a re-sync
-// onto a fork that never re-enacts the confirming write. Mirrors the
-// CIP-0163 delegator-inactivity-activation precedent
-// (RecomputeAccountExpirationsAfterTruncate,
-// DelegatorInactivityActivationEpoch). database/lifecycle.Truncate calls it
-// for a store whose protocol parameters are still in SQL; once the LedgerDB
-// set holds them, the set keeps both markers and reverts them in its own
-// rollback.
+// The SQL rewind in lifecycle.RewindMetadata calls this helper. The LedgerDB
+// set reverts its own markers during rollback.
 func RecomputeSyntheticV2CostModelMarkerAfterTruncate(
 	d *Database,
 	txn *Txn,

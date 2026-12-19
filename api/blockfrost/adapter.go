@@ -95,6 +95,12 @@ var (
 	// ErrInvalidTransaction so the evaluation endpoints do not report a
 	// well-formed transaction as malformed CBOR.
 	ErrTransactionEvaluation = errors.New("transaction evaluation failed")
+	// ErrAdditionalUtxoUnresolved reports a supplied UTxO that names an input
+	// without describing its output, and that the ledger does not hold
+	// either, so there is nothing to evaluate against.
+	ErrAdditionalUtxoUnresolved = errors.New(
+		"additionalUtxoSet entry has no usable output and is not on chain",
+	)
 	// ErrLedgerUnavailable reports a submission or evaluation that failed
 	// because the node's own storage could not answer, not because the
 	// transaction was at fault. It is the ledger-side counterpart of
@@ -164,6 +170,11 @@ type transactionEvaluator interface {
 	)
 }
 
+// liveUtxoReader reads a UTxO from the ledger's live UTxO set.
+type liveUtxoReader interface {
+	UtxoByRef(txID []byte, index uint32) (*models.Utxo, error)
+}
+
 // NodeAdapter wraps a real dingo Node's LedgerState to
 // implement the BlockfrostNode interface.
 type NodeAdapter struct {
@@ -178,6 +189,9 @@ type NodeAdapter struct {
 	indexer   *indexerdb.Store
 	submitter TransactionSubmitter
 	evaluator transactionEvaluator
+	// liveUtxos resolves supplied evaluation UTxOs against the ledger. It is
+	// nil in tests that evaluate without a ledger, where nothing is on chain.
+	liveUtxos liveUtxoReader
 	// mempool serves the mempool read endpoints. It is nil when the
 	// submitter does not expose the pool, which those endpoints report as
 	// ErrMempoolUnavailable.
@@ -246,6 +260,7 @@ func NewNodeAdapter(
 		indexer:          indexer,
 		submitter:        submitter,
 		evaluator:        ls,
+		liveUtxos:        ls,
 		mempool:          reader,
 		mempoolAddresses: addresses,
 	}, nil
@@ -4975,7 +4990,7 @@ func (a *NodeAdapter) AddressTransactions(
 	ctx context.Context,
 	address string,
 	params TransactionRangeParams,
-) ([]AddressTransactionInfo, int, error) {
+) (_ []AddressTransactionInfo, _ int, err error) {
 	// A bare payment credential lists the transactions of every address
 	// carrying it, as Blockfrost's paymentCred does.
 	addr, isPaymentCred, err := a.parseQueryAddress(address)
@@ -4983,8 +4998,14 @@ func (a *NodeAdapter) AddressTransactions(
 		return nil, 0, err
 	}
 
+	txn, err := a.openRangeSnapshot(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer txn.Release()
+	defer finishRangeRead(ctx, txn, &err)
 	from, fromSatisfiable, err := a.resolveBlockRangeBound(
-		ctx, params.From, true,
+		ctx, txn, params.From, true,
 	)
 	if err != nil {
 		return nil, 0, fmt.Errorf(
@@ -4996,7 +5017,7 @@ func (a *NodeAdapter) AddressTransactions(
 		return []AddressTransactionInfo{}, 0, nil
 	}
 	to, toSatisfiable, err := a.resolveBlockRangeBound(
-		ctx, params.To, false,
+		ctx, txn, params.To, false,
 	)
 	if err != nil {
 		return nil, 0, fmt.Errorf(
@@ -5009,17 +5030,20 @@ func (a *NodeAdapter) AddressTransactions(
 	}
 
 	if isPaymentCred {
-		return a.paymentCredTransactions(ctx, addr, params.Pagination, from, to)
+		return a.paymentCredTransactions(
+			ctx, txn, addr, params.Pagination, from, to,
+		)
 	}
 	return a.exactAddressTransactions(
-		ctx, address, addr, params.Pagination, from, to,
+		ctx, txn, address, addr, params.Pagination, from, to,
 	)
 }
 
 // exactAddressTransactions pages the transactions of an exact address. Count
-// and page share one read transaction so they agree, and the page query is
-// skipped when the offset is at or past the total, since it can only return
-// no rows.
+// and page run in the caller's read transaction, the one that resolved the
+// range bounds, so they agree with each other and with those bounds. The page
+// query is skipped when the offset is at or past the total, since it can only
+// return no rows.
 //
 // The history is in a strict order, so a page nearer its far end is the same
 // rows as the page counted from that end in the opposite order, reversed.
@@ -5028,6 +5052,7 @@ func (a *NodeAdapter) AddressTransactions(
 // would otherwise read the whole history.
 func (a *NodeAdapter) exactAddressTransactions(
 	ctx context.Context,
+	txn *database.Txn,
 	address string,
 	addr lcommon.Address,
 	params PaginationParams,
@@ -5035,8 +5060,6 @@ func (a *NodeAdapter) exactAddressTransactions(
 	to *models.AddressTransactionPosition,
 ) ([]AddressTransactionInfo, int, error) {
 	db := a.db()
-	txn := db.Transaction(ctx, false)
-	defer txn.Release()
 	total, err := db.CountTransactionsByAddress(ctx, addr, from, to, txn)
 	if err != nil {
 		return nil, 0, fmt.Errorf(
@@ -5080,17 +5103,18 @@ func (a *NodeAdapter) exactAddressTransactions(
 }
 
 // paymentCredTransactions pages the transactions of a bare payment
-// credential. Count and page share one read transaction so they agree.
+// credential. Count and page run in the caller's read transaction, the one
+// that resolved the range bounds, so they agree with each other and with those
+// bounds.
 func (a *NodeAdapter) paymentCredTransactions(
 	ctx context.Context,
+	txn *database.Txn,
 	addr lcommon.Address,
 	params PaginationParams,
 	from *models.AddressTransactionPosition,
 	to *models.AddressTransactionPosition,
 ) ([]AddressTransactionInfo, int, error) {
 	db := a.db()
-	txn := db.Transaction(ctx, false)
-	defer txn.Release()
 	paymentKey := addr.PaymentKeyHash().Bytes()
 	total, err := db.CountTransactionsByPaymentKey(
 		ctx, paymentKey, from, to, txn,
@@ -5536,6 +5560,10 @@ func (a *NodeAdapter) TransactionEvaluate(
 	if a.evaluator == nil {
 		return nil, ErrLedgerUnavailable
 	}
+	additional, err = a.reconcileAdditionalUtxos(additional)
+	if err != nil {
+		return nil, err
+	}
 	_, _, redeemerExUnits, err := a.evaluator.EvaluateTxWithUtxosContext(
 		ctx,
 		tx,
@@ -5585,6 +5613,118 @@ func (a *NodeAdapter) TransactionEvaluate(
 		}
 	}
 	return result, nil
+}
+
+// reconcileAdditionalUtxos drops each supplied UTxO the ledger also holds and
+// that agrees with the ledger's output, so evaluation resolves it from the
+// ledger. Off-chain SDKs pass every UTxO they resolved, on-chain inputs
+// included, and the ledger refuses any supplied entry it also holds. A
+// supplied entry that disagrees with the ledger is kept, so the ledger still
+// reports it as an overlap, and an entry that names no output is an error
+// unless the ledger holds the input.
+func (a *NodeAdapter) reconcileAdditionalUtxos(
+	additional []lcommon.Utxo,
+) ([]lcommon.Utxo, error) {
+	if len(additional) == 0 {
+		return additional, nil
+	}
+	kept := make([]lcommon.Utxo, 0, len(additional))
+	for _, supplied := range additional {
+		var live lcommon.TransactionOutput
+		if a.liveUtxos != nil {
+			stored, err := a.liveUtxos.UtxoByRef(
+				supplied.Id.Id().Bytes(),
+				supplied.Id.Index(),
+			)
+			switch {
+			case err == nil:
+				live, err = stored.Decode()
+				if err != nil {
+					return nil, fmt.Errorf(
+						"%w: decode ledger UTxO %s: %w",
+						ErrLedgerUnavailable,
+						supplied.Id.String(),
+						err,
+					)
+				}
+			case errors.Is(err, database.ErrUtxoNotFound):
+			default:
+				return nil, fmt.Errorf(
+					"%w: read ledger UTxO %s: %w",
+					ErrLedgerUnavailable,
+					supplied.Id.String(),
+					err,
+				)
+			}
+		}
+		if supplied.Output == nil {
+			if live == nil {
+				return nil, fmt.Errorf(
+					"%w: %s",
+					ErrAdditionalUtxoUnresolved,
+					supplied.Id.String(),
+				)
+			}
+			continue
+		}
+		if live != nil && suppliedOutputMatchesLedger(supplied.Output, live) {
+			continue
+		}
+		kept = append(kept, supplied)
+	}
+	return kept, nil
+}
+
+// suppliedOutputMatchesLedger reports whether a supplied output describes
+// the ledger's output for the same input: the same address, lovelace, datum
+// and reference script. The fields are compared individually rather than as
+// CBOR because the supplied output is rebuilt from JSON, so its encoding
+// (map keys, datum wrapping, script tag) need not match the stored bytes, and
+// a script is compared by hash for the same reason. A supplied output with no
+// assets matches whatever the ledger holds: Blaze serializes a multi-asset
+// Map as {}, so an empty set carries no claim. Any assets a client does
+// state must equal the ledger's.
+func suppliedOutputMatchesLedger(
+	supplied, live lcommon.TransactionOutput,
+) bool {
+	suppliedAddr, err := supplied.Address().Bytes()
+	if err != nil {
+		return false
+	}
+	liveAddr, err := live.Address().Bytes()
+	if err != nil || !bytes.Equal(suppliedAddr, liveAddr) {
+		return false
+	}
+	if supplied.Amount().Cmp(live.Amount()) != 0 {
+		return false
+	}
+	if sa := supplied.Assets(); sa != nil && sa.PolicyCount() > 0 {
+		la := live.Assets()
+		if la == nil || !sa.Compare(la) || !la.Compare(sa) {
+			return false
+		}
+	}
+	if !datumHashesEqual(supplied.DatumHash(), live.DatumHash()) {
+		return false
+	}
+	// DatumHash already hashes an inline datum, so only the datum's form is
+	// left to compare: a script sees an inline datum and a datum hash as
+	// different outputs.
+	if (supplied.Datum() == nil) != (live.Datum() == nil) {
+		return false
+	}
+	ss, ls := supplied.ScriptRef(), live.ScriptRef()
+	if ss == nil || ls == nil {
+		return ss == nil && ls == nil
+	}
+	return ss.Hash() == ls.Hash()
+}
+
+func datumHashesEqual(a, b *lcommon.Blake2b256) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 // hasRedeemers reports whether tx, or any of its Dijkstra sub-transactions,

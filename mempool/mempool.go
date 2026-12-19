@@ -154,6 +154,9 @@ type Consumer interface {
 type Service interface {
 	AddTransaction(context.Context, uint, []byte) error
 	GetTransaction(string) (MempoolTransaction, bool)
+	// HasTransaction reports whether the pool holds the transaction without
+	// copying it.
+	HasTransaction(string) bool
 	Transactions() []MempoolTransaction
 	TransactionsBounded(
 		maxItems int,
@@ -2138,6 +2141,22 @@ func (m *Mempool) rebuildOverlayAttempt(
 		stillCurrent func() bool,
 		commitIfCurrent func(func() error) (bool, error),
 	) error {
+		// A validation that fails because the caller's context ended judged
+		// nothing about the transaction, so the attempt must not commit: it
+		// would drop the transaction and every descendant as invalid. The
+		// caller is often one peer's admission, cancelled when that peer
+		// disconnects, while the pool it would empty serves every peer.
+		var cancelled error
+		{
+			judge := validate
+			validate = func(tx gledger.Transaction, consumed map[utxoref.Key]struct{}, created map[utxoref.Key]lcommon.Utxo, accounts *utxoref.StateOverlay) error {
+				err := judge(tx, consumed, created, accounts)
+				if err != nil && cancelled == nil && ctx.Err() != nil {
+					cancelled = context.Cause(ctx)
+				}
+				return err
+			}
+		}
 		if verdict != nil {
 			originalValidate := validate
 			validate = func(tx gledger.Transaction, consumed map[utxoref.Key]struct{}, created map[utxoref.Key]lcommon.Utxo, accounts *utxoref.StateOverlay) error {
@@ -2159,6 +2178,9 @@ func (m *Mempool) rebuildOverlayAttempt(
 		appliedSeq := startSeq
 		catchupRounds := maxRevalidationCatchupRounds
 		for round := 0; round < catchupRounds; round++ {
+			if cancelled != nil {
+				return cancelled
+			}
 			m.mutationMutex.Lock()
 			if m.journalOverflow {
 				m.mutationMutex.Unlock()
@@ -3213,6 +3235,14 @@ func (m *Mempool) GetTransaction(txHash string) (MempoolTransaction, bool) {
 		return MempoolTransaction{}, false
 	}
 	return *cloneMempoolTransaction(ret), true
+}
+
+// HasTransaction reports whether the pool holds the transaction. Unlike
+// GetTransaction it does not clone the transaction bytes.
+func (m *Mempool) HasTransaction(txHash string) bool {
+	m.RLock()
+	defer m.RUnlock()
+	return m.getTransaction(txHash) != nil
 }
 
 // PendingOutput returns the output txId#index produced by a pool

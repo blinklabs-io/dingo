@@ -1395,9 +1395,10 @@ func TestMatchesTxPattern_MovesAssetSpentAndProducedOnly(t *testing.T) {
 	}
 }
 
-// has_address keeps reading reference inputs, which name the addresses a
-// transaction depends on even though it does not spend them.
-func TestMatchesTxPattern_HasAddressReadsReferenceInputs(t *testing.T) {
+// has_address reads the regular and collateral inputs but not the reference
+// inputs, as cardano-node's txAddresses does, so a transaction that only reads
+// a reference script or datum held at an address does not match it.
+func TestMatchesTxPattern_HasAddressSkipsReferenceInputs(t *testing.T) {
 	t.Parallel()
 	addrA := txPatternMustAddr(t, txPatternAddrA)
 	addrB := txPatternMustAddr(t, txPatternAddrB)
@@ -1412,15 +1413,42 @@ func TestMatchesTxPattern_HasAddressReadsReferenceInputs(t *testing.T) {
 	lookup := func(gledger.TransactionInput) (gledger.TransactionOutput, error) {
 		return &txPatternTestOutput{addr: addrA}, nil
 	}
-	require.Equal(t, predMatch, u.matchesTxPatternWithLookup(
-		tx,
-		&cardano.TxPattern{
-			HasAddress: &cardano.AddressPattern{
-				ExactAddress: txPatternMustAddrBytes(t, txPatternAddrA),
-			},
+	pattern := &cardano.TxPattern{
+		HasAddress: &cardano.AddressPattern{
+			ExactAddress: txPatternMustAddrBytes(t, txPatternAddrA),
 		},
-		lookup,
-	))
+	}
+	require.Equal(
+		t,
+		predNoMatch,
+		u.matchesTxPatternWithLookup(tx, pattern, lookup),
+	)
+
+	in := &txPatternTestInput{id: common.Blake2b256{0x04}, idx: 0}
+	for _, tt := range []struct {
+		name string
+		tx   *txPatternTestTx
+	}{
+		{"regular input", &txPatternTestTx{
+			refInputs: tx.refInputs,
+			inputs:    []common.TransactionInput{in},
+			outs:      tx.outs,
+		}},
+		{"collateral input", &txPatternTestTx{
+			refInputs:  tx.refInputs,
+			collateral: []common.TransactionInput{in},
+			outs:       tx.outs,
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(
+				t,
+				predMatch,
+				u.matchesTxPatternWithLookup(tt.tx, pattern, lookup),
+			)
+		})
+	}
 }
 
 func TestMatchesTxPattern_AssetPatternWithoutNameMatchesAnyName(
@@ -2398,4 +2426,79 @@ func TestWaitForTxLooksUpEveryReferenceInOneBatch(t *testing.T) {
 	require.Zero(t, ledgerState.singleLookups)
 	require.Equal(t, [][][]byte{refs}, ledgerState.batches)
 	require.Equal(t, refs, responses)
+}
+
+// A pattern field whose bytes cannot equal any address component, such as a
+// payment or delegation part that is not 28 bytes or an exact address that
+// does not decode, is a plain non-match as in cardano-node's
+// matchesAddressPatternBytes, so not() of it matches. It stays a non-match
+// when an input cannot be resolved, since no output could match it.
+func TestMatchesTxPattern_MalformedAddressBytesDoNotMatch(t *testing.T) {
+	t.Parallel()
+	addrA := txPatternMustAddr(t, txPatternAddrA)
+	u := txPatternTestUtxorpc(t)
+	unresolved := []common.TransactionInput{
+		&txPatternTestInput{id: common.Blake2b256{0x05}, idx: 0},
+	}
+	tx := &txPatternTestTx{
+		inputs:   unresolved,
+		consumed: unresolved,
+		outs:     []common.TransactionOutput{&txPatternTestOutput{addr: addrA}},
+		produced: txPatternProduced(common.Blake2b256{}, &txPatternTestOutput{addr: addrA}),
+	}
+	lookup := func(gledger.TransactionInput) (gledger.TransactionOutput, error) {
+		return nil, errors.New("input not resolved")
+	}
+	short := bytes.Repeat([]byte{0x01}, common.AddressHashSize-1)
+	long := bytes.Repeat([]byte{0x01}, common.AddressHashSize+1)
+	for _, tt := range []struct {
+		name string
+		ap   *cardano.AddressPattern
+	}{
+		{"payment part 27 bytes", &cardano.AddressPattern{PaymentPart: short}},
+		{"delegation part 29 bytes", &cardano.AddressPattern{DelegationPart: long}},
+		{"undecodable exact address", &cardano.AddressPattern{
+			ExactAddress: bytes.Repeat([]byte{0xff}, 29),
+		}},
+		{"matching exact address with short payment part", &cardano.AddressPattern{
+			ExactAddress: txPatternMustAddrBytes(t, txPatternAddrA),
+			PaymentPart:  short,
+		}},
+	} {
+		for _, pt := range []struct {
+			name    string
+			pattern *cardano.TxPattern
+		}{
+			{"has_address", &cardano.TxPattern{HasAddress: tt.ap}},
+			{"produces", &cardano.TxPattern{
+				Produces: &cardano.TxOutputPattern{Address: tt.ap},
+			}},
+			{"consumes", &cardano.TxPattern{
+				Consumes: &cardano.TxOutputPattern{Address: tt.ap},
+			}},
+		} {
+			t.Run(tt.name+"/"+pt.name, func(t *testing.T) {
+				t.Parallel()
+				require.Equal(
+					t,
+					predNoMatch,
+					u.matchesTxPatternWithLookup(tx, pt.pattern, lookup),
+				)
+				leaf := func(
+					tx gledger.Transaction,
+					p *cardano.TxPattern,
+				) predOutcome {
+					return u.matchesTxPatternWithLookup(tx, p, lookup)
+				}
+				not := txPredicateFromSubmit(&submit.TxPredicate{
+					Not: []*submit.TxPredicate{matchSubmit(pt.pattern)},
+				})
+				require.Equal(
+					t,
+					predMatch,
+					evalTxPredicateOutcome(tx, not, leaf),
+				)
+			})
+		}
+	}
 }

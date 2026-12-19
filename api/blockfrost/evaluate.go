@@ -22,10 +22,13 @@ import (
 	"errors"
 	"mime"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/blinklabs-io/dingo/ledger"
+	"github.com/blinklabs-io/dingo/ledger/eras"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/common/script"
 	"github.com/google/uuid"
 )
 
@@ -73,8 +76,8 @@ type TransactionEvaluationResult struct {
 	EvaluationResult TransactionEvaluationResponse `json:"EvaluationResult"`
 }
 
-// transactionEvaluationFailure is the result of an evaluation Ogmios refuses
-// for a reason other than a script failure.
+// transactionEvaluationFailure is the result of an evaluation Ogmios refuses,
+// keyed by the kind of failure.
 type transactionEvaluationFailure struct {
 	EvaluationFailure map[string]any `json:"EvaluationFailure"`
 }
@@ -226,6 +229,11 @@ func (b *Blockfrost) handleTransactionEvaluate(
 // handleTransactionEvaluateUtxos handles
 // POST /api/v0/utils/txs/evaluate/utxos, the JSON form of the evaluation
 // endpoint that off-chain SDKs use when they carry an additional UTxO set.
+//
+// It accepts the shapes Blockfrost clients send rather than only Ogmios's:
+// integers as JSON numbers or decimal strings, the additionalUtxoSet key in
+// any letter case, and a supplied UTxO the ledger also holds when it agrees
+// with the ledger's output. The Ogmios API refuses any such overlap.
 func (b *Blockfrost) handleTransactionEvaluateUtxos(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -314,6 +322,10 @@ func (b *Blockfrost) evaluateTransaction(
 			)
 			return
 		}
+		if errors.Is(err, ErrAdditionalUtxoUnresolved) {
+			writeError(w, http.StatusBadRequest, "Bad Request", err.Error())
+			return
+		}
 		if errors.Is(err, ErrInvalidTransaction) {
 			writeJSON(w, http.StatusOK, newTransactionDecodeFault(err))
 			return
@@ -335,7 +347,7 @@ func (b *Blockfrost) evaluateTransaction(
 		); ok {
 			inputs := make([]ogmiosTxIn, 0, len(overlapErr.Inputs))
 			for _, input := range overlapErr.Inputs {
-				index := input.Index()
+				index := txInIndex(input.Index())
 				inputs = append(inputs, ogmiosTxIn{
 					TxID:  input.Id().String(),
 					Index: &index,
@@ -348,6 +360,18 @@ func (b *Blockfrost) evaluateTransaction(
 					EvaluationFailure: map[string]any{
 						"AdditionalUtxoOverlap": inputs,
 					},
+				}),
+			)
+			return
+		}
+		if failed, ok := errors.AsType[*eras.RedeemerEvaluationError](
+			err,
+		); ok {
+			writeJSON(
+				w,
+				http.StatusOK,
+				newTransactionEvaluationEnvelope(transactionEvaluationFailure{
+					EvaluationFailure: scriptFailures(failed),
 				}),
 			)
 			return
@@ -451,4 +475,60 @@ func (b *Blockfrost) readEvaluationBody(
 		return nil, false
 	}
 	return body, true
+}
+
+// scriptFailures encodes the redeemers that failed evaluation as the Ogmios v5
+// EvaluationFailure Blockfrost relays: ScriptFailures keyed by each failed
+// redeemer's pointer, or CannotCreateEvaluationContext when the script
+// context itself could not be built, which no single redeemer owns.
+func scriptFailures(e *eras.RedeemerEvaluationError) map[string]any {
+	failures := make(map[string]any, len(e.Failures))
+	for _, f := range e.Failures {
+		if _, ok := errors.AsType[lcommon.ScriptContextConstructionError](
+			f.Err,
+		); ok {
+			return map[string]any{
+				"CannotCreateEvaluationContext": map[string]any{
+					"reason": f.Err.Error(),
+				},
+			}
+		}
+		pointer := redeemerPurpose(f.Key.Tag) + ":" +
+			strconv.FormatUint(uint64(f.Key.Index), 10)
+		failures[pointer] = []any{scriptFailure(pointer, f.Err)}
+	}
+	return map[string]any{"ScriptFailures": failures}
+}
+
+func scriptFailure(pointer string, err error) map[string]any {
+	if errors.Is(err, eras.ErrRedeemerScriptMissing) {
+		return map[string]any{
+			"missingRequiredScripts": map[string]any{
+				"missing":  []string{pointer},
+				"resolved": map[string]any{},
+			},
+		}
+	}
+	if e, ok := errors.AsType[eras.RedeemerInputNotScriptLockedError](
+		err,
+	); ok {
+		index := txInIndex(e.Input.Index())
+		return map[string]any{
+			"nonScriptInputReferencedByRedeemer": ogmiosTxIn{
+				TxID:  e.Input.Id().String(),
+				Index: &index,
+			},
+		}
+	}
+	if _, ok := errors.AsType[script.UnmatchedRedeemerError](err); ok {
+		return map[string]any{"extraRedeemers": []string{pointer}}
+	}
+	// Dingo's evaluator keeps no execution traces, so the list is empty
+	// rather than absent, as Ogmios always carries it.
+	return map[string]any{
+		"validatorFailed": map[string]any{
+			"error":  err.Error(),
+			"traces": []string{},
+		},
+	}
 }

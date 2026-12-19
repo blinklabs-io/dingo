@@ -536,11 +536,13 @@ func (d *Deriver) successorEpoch(
 		return fmt.Errorf("apply MIR certs: %w", err)
 	}
 
+	snapshotEraID := currentEra.Id
 	evt := event.EpochTransitionEvent{
 		PreviousEpoch: prev.EpochId,
 		NewEpoch:      newEpoch,
 		BoundarySlot:  boundary,
 		SnapshotSlot:  boundary - 1,
+		IncomingEraID: &snapshotEraID,
 	}
 	// The SNAP-point read, from the live reward-stake aggregate the block
 	// rows maintain: its cost does not grow with the chain's history. The
@@ -679,6 +681,7 @@ func (d *Deriver) successorEpoch(
 	evt.EpochNonce = nonce
 	evt.ProtocolVersion = protocolMajor(newPParams)
 	if afterEnactment {
+		snapshotEraID = currentEra.Id
 		// Dijkstra's SNAP follows POOLREAP, enactment and HARDFORK, so its read
 		// is taken here, replacing the one above, which only a Conway rule
 		// set's SNAP point wants.
