@@ -30,17 +30,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const relayLeadTestImmutable = 10_000
+const offerTestImmutable = 10_000
 
-type relayLeadFixture struct {
+type offerFixture struct {
 	o   *Ouroboros
 	ctx leiosnotify.CallbackContext
 }
 
-func newRelayLeadFixture(
+func newOfferFixture(
 	t *testing.T,
 	immutable func(context.Context) (uint64, bool, error),
-) *relayLeadFixture {
+) *offerFixture {
 	t.Helper()
 	o := newOuroboros(OuroborosConfig{})
 	o.leiosImmutableSlot = immutable
@@ -61,7 +61,7 @@ func newRelayLeadFixture(
 		server,
 		nil,
 	)
-	return &relayLeadFixture{o: o, ctx: ctx}
+	return &offerFixture{o: o, ctx: ctx}
 }
 
 func fixedImmutable(
@@ -73,7 +73,7 @@ func fixedImmutable(
 	}
 }
 
-func relayLeadPoint(slot uint64, id byte) ocommon.Point {
+func offerTestPoint(slot uint64, id byte) ocommon.Point {
 	hash := make([]byte, lcommon.Blake2b256Size)
 	hash[0] = id
 	return ocommon.NewPoint(slot, hash)
@@ -83,7 +83,7 @@ func relayLeadPoint(slot uint64, id byte) ocommon.Point {
 // message the first RequestNext returned. The sentinel's ranking block is
 // marked announced on the connection, so the vote is never gated and is what a
 // suppressed offer yields to.
-func (f *relayLeadFixture) firstMessage(
+func (f *offerFixture) firstMessage(
 	t *testing.T,
 	entry leiosForgedEBEntry,
 ) protocol.Message {
@@ -142,27 +142,67 @@ func TestLeiosNotifyOffersNotHeldBackByImmutableTip(t *testing.T) {
 		immutable func(context.Context) (uint64, bool, error)
 		slot      uint64
 	}{
-		{"at immutable tip", fixedImmutable(relayLeadTestImmutable, true), relayLeadTestImmutable},
-		{"one above immutable tip", fixedImmutable(relayLeadTestImmutable, true), relayLeadTestImmutable + 1},
-		{"a Musashi trail above", fixedImmutable(relayLeadTestImmutable, true), relayLeadTestImmutable + trail},
+		{"at immutable tip", fixedImmutable(offerTestImmutable, true), offerTestImmutable},
+		{"one above immutable tip", fixedImmutable(offerTestImmutable, true), offerTestImmutable + 1},
+		{"a Musashi trail above", fixedImmutable(offerTestImmutable, true), offerTestImmutable + trail},
 		{"no immutable point", fixedImmutable(0, false), 1},
-		{"lookup failure", lookupFailure, relayLeadTestImmutable + 1},
+		{"lookup failure", lookupFailure, offerTestImmutable + 1},
 		{"no ledger", nil, 1},
 	}
 	for _, tc := range cases {
-		for shape, entry := range offerEntries(relayLeadPoint(tc.slot, 1)) {
+		for shape, entry := range offerEntries(offerTestPoint(tc.slot, 1)) {
 			t.Run(tc.name+"/"+shape, func(t *testing.T) {
 				t.Parallel()
-				f := newRelayLeadFixture(t, tc.immutable)
+				f := newOfferFixture(t, tc.immutable)
 				msg := f.firstMessage(t, entry)
-				_, isVote := msg.(*leiosnotify.MsgVotesOffer)
-				require.False(
+				if entry.txOffer != nil {
+					require.IsType(
+						t,
+						&leiosnotify.MsgBlockTxsOffer{},
+						msg,
+						"offer must be sent before the vote",
+					)
+					return
+				}
+				require.IsType(
 					t,
-					isVote,
-					"offer must be sent before the vote, got %T",
+					&leiosnotify.MsgBlockOffer{},
 					msg,
+					"offer must be sent before the vote",
 				)
 			})
 		}
 	}
+}
+
+// An entry carrying a dependency header is preceded by its announcement, and
+// its offer follows the announcement rather than being skipped for the vote.
+func TestLeiosNotifyOfferWithDependencyHeaderFollowsAnnouncement(t *testing.T) {
+	t.Parallel()
+	f := newOfferFixture(t, fixedImmutable(offerTestImmutable, true))
+	point := offerTestPoint(offerTestImmutable, 2)
+	f.o.leiosEndorserBlocks = map[string]*leiosEndorserBlockData{
+		leiosBlockKey(point.Slot, point.Hash): {
+			point:      point,
+			cacheKeys:  []string{leiosBlockKey(point.Slot, point.Hash)},
+			insertedAt: time.Now(),
+			blockRaw:   []byte{1},
+		},
+	}
+	entry := leiosForgedEBEntry{
+		point:            &point,
+		size:             1,
+		dependencyHeader: []byte("header"),
+	}
+	msg := f.firstMessage(t, entry)
+	require.IsType(t, &leiosnotify.MsgBlockAnnouncement{}, msg)
+	f.o.leiosnotifyServerResponseSent(f.ctx, msg, nil)
+	next, err := f.o.leiosnotifyServerRequestNext(f.ctx)
+	require.NoError(t, err)
+	require.IsType(
+		t,
+		&leiosnotify.MsgBlockOffer{},
+		next,
+		"offer must follow its announcement, not yield to the vote",
+	)
 }
