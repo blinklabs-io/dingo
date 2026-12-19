@@ -320,9 +320,15 @@ func VerifySCLSFile(ctx context.Context, path string) (scls.Hash, error) {
 		return scls.Hash{}, err
 	}
 	defer f.Close()
+	return VerifySCLSReader(ctx, f)
+}
+
+// VerifySCLSReader verifies the SCLS stream r in full and returns its root.
+// It stops reading when ctx is cancelled.
+func VerifySCLSReader(ctx context.Context, r io.Reader) (scls.Hash, error) {
 	// scls.Verify reads to EOF without a context, so a cancelled caller would
 	// otherwise scan the whole file before it returned.
-	result, err := scls.Verify(ctxReader{ctx: ctx, r: f}, scls.VerifyFull)
+	result, err := scls.Verify(ctxReader{ctx: ctx, r: r}, scls.VerifyFull)
 	if err != nil {
 		return scls.Hash{}, err
 	}

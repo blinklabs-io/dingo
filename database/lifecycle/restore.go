@@ -90,6 +90,10 @@ func checkNoDataDirOverride(pluginKind string, cfg map[string]any) error {
 // such as an SCLS parity export.
 var ErrSnapshotNotRestorable = errors.New("snapshot is not restorable")
 
+// ErrSnapshotNotMirrorable marks a snapshot that is kept on the local disk
+// only, such as an SCLS parity export.
+var ErrSnapshotNotMirrorable = errors.New("snapshot is not mirrorable")
+
 // ErrRestoreRollbackPending means restore mutated an external store and its
 // automatic compensation did not complete. The error includes the retained
 // backup directory. A live caller must not reopen or serve the target until

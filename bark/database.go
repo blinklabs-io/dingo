@@ -479,20 +479,24 @@ func (h *databaseServiceHandler) acquireBusy() error {
 // do.
 func (h *databaseServiceHandler) startOperation(
 	opType databasev1alpha1.OperationType,
+	init ...func(*operation),
 ) (*operation, context.Context, error) {
 	if err := h.acquireBusy(); err != nil {
 		return nil, nil, err
 	}
-	op, ctx := h.registerOperation(opType)
+	op, ctx := h.registerOperation(opType, init...)
 	return op, ctx, nil
 }
 
 // registerOperation creates and records a new operation, assuming the
 // caller has already claimed the busy flag via acquireBusy. Also prunes
 // old terminal operations (see pruneOperations) so h.operations does not
-// grow without bound over the life of the process.
+// grow without bound over the life of the process. Each init runs before the
+// operation is visible to GetSnapshotStatus or published, so the operation's
+// first event and first status already carry what init sets.
 func (h *databaseServiceHandler) registerOperation(
 	opType databasev1alpha1.OperationType,
+	init ...func(*operation),
 ) (*operation, context.Context) {
 	ctx, cancel := context.WithCancel(context.Background())
 	op := &operation{
@@ -505,6 +509,9 @@ func (h *databaseServiceHandler) registerOperation(
 		message:   "pending",
 		updatedAt: time.Now(),
 		changed:   h.publishOperation,
+	}
+	for _, f := range init {
+		f(op)
 	}
 	h.mu.Lock()
 	h.operations[op.id] = op
@@ -673,17 +680,17 @@ func (h *databaseServiceHandler) CreateSnapshot(
 			fmt.Errorf("unknown snapshot format %d", int32(format)),
 		)
 	}
+	snapshotID := uuid.NewString()
 	op, ctx, err := h.startOperation(
 		databasev1alpha1.OperationType_OPERATION_TYPE_SNAPSHOT,
+		func(op *operation) {
+			op.snapshotID = snapshotID
+			op.snapshotFormat = format
+		},
 	)
 	if err != nil {
 		return nil, err
 	}
-	snapshotID := uuid.NewString()
-	op.mu.Lock()
-	op.snapshotID = snapshotID
-	op.snapshotFormat = format
-	op.mu.Unlock()
 	destDir := filepath.Join(h.bark.config.SnapshotDir, snapshotID)
 	name := req.Msg.GetName()
 	description := req.Msg.GetDescription()

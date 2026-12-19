@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/lifecycle"
@@ -40,6 +41,30 @@ func TestRestoreRefusesAnSCLSSnapshot(t *testing.T) {
 		t.Context(), nil, nil, dir,
 		filepath.Join(t.TempDir(), "target"), nil,
 		lifecycle.RestoreStorageConfig{}, opt,
+	)
+	require.ErrorIs(t, err, lifecycle.ErrSnapshotNotRestorable)
+}
+
+func TestUnkeyedRestoreRefusesAnSCLSSnapshotAsNotRestorable(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("an unkeyed local restore is refused on Windows before any format check")
+	}
+	dir := filepath.Join(t.TempDir(), "snap")
+	require.NoError(t, os.Mkdir(dir, 0o700))
+	require.NoError(t, os.Chmod(dir, 0o700))
+	require.NoError(t, os.WriteFile(
+		filepath.Join(dir, lifecycle.SCLSFileName), []byte("x"), 0o600,
+	))
+	require.NoError(t, lifecycle.WriteManifest(dir, lifecycle.Manifest{
+		Format:     lifecycle.SnapshotFormatSCLS,
+		SCLSBytes:  1,
+		SCLSSHA256: "00",
+	}))
+	_, err := lifecycle.RestoreValidated(
+		t.Context(), nil, nil, dir,
+		filepath.Join(t.TempDir(), "target"), nil,
+		lifecycle.RestoreStorageConfig{},
 	)
 	require.ErrorIs(t, err, lifecycle.ErrSnapshotNotRestorable)
 }

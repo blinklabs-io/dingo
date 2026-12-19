@@ -4962,14 +4962,20 @@ unfinished bootstrap, pending rollback, failure mark or non-Conway tip), staging
 and full verification, and any other value is `INVALID_ARGUMENT`. The export is
 written as `utxo.scls` into a new `<snapshot dir>/<id>` directory beside a
 `manifest.json` that carries `format: "scls"`, the file's size and SHA-256, the
-tip and the manifest key authentication. The manifest is written last, and a
+tip and, when a snapshot trust key is configured, the manifest key authentication.
+The directory is created and written through a handle on it, with the export
+staged beside it in a private directory, and the manifest is written last. A
 failure removes the directory, so a partial export is never listed. Status and
 `ListSnapshots` report the format (native for a manifest without one). An SCLS
 snapshot stays local: it is not mirrored to a cloud destination. `VerifySnapshot`
 checks the manifest, the declared size and digest and the file's full SCLS
-verification instead of a restore into a scratch directory, and `DeleteSnapshot`
+verification, read once so the digest and the verification cover the same
+bytes, instead of a restore into a scratch directory, and `DeleteSnapshot`
 removes the directory. `Restore` refuses it, both in Bark and in the lifecycle
-restore path, since a parity export is not a database.
+restore path, with or without a manifest key, since a parity export is not a
+database. A manifest naming a format other than native or `scls` is rejected
+when it is read, and mirroring an SCLS snapshot to a cloud destination is
+refused.
 
 ### Ledger state as of a slot
 

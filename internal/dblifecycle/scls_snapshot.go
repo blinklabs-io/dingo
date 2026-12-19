@@ -20,6 +20,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"path/filepath"
@@ -54,40 +55,54 @@ func WriteSCLSSnapshot(
 	destDir, name, description string,
 	opts ...lifecycle.ManifestOption,
 ) (m lifecycle.Manifest, err error) {
-	if err := os.MkdirAll(filepath.Dir(destDir), 0o755); err != nil {
-		return lifecycle.Manifest{}, fmt.Errorf(
-			"create snapshot parent directory: %w", err,
-		)
-	}
-	if err := os.Mkdir(destDir, 0o700); err != nil {
-		return lifecycle.Manifest{}, fmt.Errorf(
-			"create snapshot directory: %w", err,
-		)
+	snapDir, err := lifecycle.CreateSnapshotDirectory(ctx, destDir)
+	if err != nil {
+		return lifecycle.Manifest{}, err
 	}
 	defer func() {
-		if err != nil {
-			_ = os.RemoveAll(destDir)
+		if err != nil && !errors.Is(err, lifecycle.ErrSnapshotCatalogUpdate) {
+			snapDir.Discard(ctx)
 		}
+		_ = snapDir.Close()
 	}()
 	src, err := ledgerstate.NewSCLSSource(store)
 	if err != nil {
 		return lifecycle.Manifest{}, err
 	}
 	defer src.Close()
-	path := filepath.Join(destDir, lifecycle.SCLSFileName)
+	// The export is staged in a private directory beside the snapshot and
+	// copied in through the snapshot's handle, so a replaced snapshot path
+	// never receives the export.
+	stageDir, err := os.MkdirTemp(
+		filepath.Dir(destDir), ".dingo-snapshot-scls-*",
+	)
+	if err != nil {
+		return lifecycle.Manifest{}, fmt.Errorf(
+			"create private export staging directory: %w", err,
+		)
+	}
+	defer os.RemoveAll(stageDir) //nolint:errcheck // best-effort removal of private temporary data
 	res, err := ledgerstate.ExportSCLS(ctx, ledgerstate.SCLSExportConfig{
 		Source: src,
-		Output: path,
+		Output: filepath.Join(stageDir, lifecycle.SCLSFileName),
 		Tool:   "dingo " + version.GetVersionString(),
 	})
 	if err != nil {
 		return lifecycle.Manifest{}, err
 	}
-	size, digest, err := hashFile(ctx, path)
+	if err := snapDir.Import(ctx, stageDir, lifecycle.SCLSFileName); err != nil {
+		return lifecycle.Manifest{}, err
+	}
+	file, err := snapDir.Open(lifecycle.SCLSFileName)
 	if err != nil {
 		return lifecycle.Manifest{}, err
 	}
-	m = lifecycle.Manifest{
+	defer file.Close()
+	size, digest, err := verifyAndHash(ctx, file)
+	if err != nil {
+		return lifecycle.Manifest{}, fmt.Errorf("verify exported file: %w", err)
+	}
+	return snapDir.WriteManifest(ctx, lifecycle.Manifest{
 		CreatedAt:      time.Now().UTC(),
 		Trigger:        lifecycle.TriggerManual,
 		Name:           name,
@@ -102,17 +117,13 @@ func WriteSCLSSnapshot(
 		Format:         lifecycle.SnapshotFormatSCLS,
 		SCLSBytes:      size,
 		SCLSSHA256:     digest,
-	}
-	//nolint:contextcheck // WriteManifest has no context variant; the write is local and short
-	if err := lifecycle.WriteManifest(destDir, m, opts...); err != nil {
-		return lifecycle.Manifest{}, err
-	}
-	return lifecycle.ReadManifest(destDir, opts...)
+	}, opts...)
 }
 
 // VerifySCLSSnapshot checks the SCLS snapshot in dir: its manifest, the size
 // and digest the manifest declares for the export, and the export's own
-// full verification.
+// full verification. The digest and the verification read the same stream of
+// one open file, so the bytes the manifest vouches for are the bytes verified.
 func VerifySCLSSnapshot(
 	ctx context.Context,
 	dir string,
@@ -125,10 +136,14 @@ func VerifySCLSSnapshot(
 	if !m.IsSCLS() {
 		return fmt.Errorf("snapshot in %q is not in the SCLS format", dir)
 	}
-	path := filepath.Join(dir, lifecycle.SCLSFileName)
-	size, digest, err := hashFile(ctx, path)
+	file, err := lifecycle.OpenSnapshotFile(dir, lifecycle.SCLSFileName)
 	if err != nil {
 		return err
+	}
+	defer file.Close()
+	size, digest, err := verifyAndHash(ctx, file)
+	if err != nil {
+		return fmt.Errorf("verify snapshot: %w", err)
 	}
 	if size != m.SCLSBytes || digest != m.SCLSSHA256 {
 		return fmt.Errorf(
@@ -136,36 +151,38 @@ func VerifySCLSSnapshot(
 			lifecycle.SCLSFileName,
 		)
 	}
-	if _, err := ledgerstate.VerifySCLSFile(ctx, path); err != nil {
-		return fmt.Errorf("verify snapshot: %w", err)
-	}
 	return nil
 }
 
-func hashFile(ctx context.Context, path string) (int64, string, error) {
-	f, err := os.Open(path) // #nosec G304 -- a file in a snapshot directory
-	if err != nil {
+// verifyAndHash verifies the SCLS stream r in full while computing its size
+// and SHA-256 over the same bytes.
+func verifyAndHash(ctx context.Context, r io.Reader) (int64, string, error) {
+	hr := &hashingReader{ctx: ctx, r: r, h: sha256.New()}
+	if _, err := ledgerstate.VerifySCLSReader(ctx, hr); err != nil {
 		return 0, "", err
 	}
-	defer f.Close()
-	h := sha256.New()
-	buf := make([]byte, 1<<20)
-	var size int64
-	for {
-		if err := ctx.Err(); err != nil {
-			return 0, "", err
-		}
-		n, err := f.Read(buf)
-		h.Write(buf[:n])
-		size += int64(n)
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return 0, "", err
-		}
+	// The digest covers the whole file even when verification stops early.
+	if _, err := io.Copy(io.Discard, hr); err != nil {
+		return 0, "", err
 	}
-	return size, hex.EncodeToString(h.Sum(nil)), nil
+	return hr.n, hex.EncodeToString(hr.h.Sum(nil)), nil
+}
+
+type hashingReader struct {
+	ctx context.Context
+	r   io.Reader
+	h   hash.Hash
+	n   int64
+}
+
+func (r *hashingReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	n, err := r.r.Read(p)
+	r.h.Write(p[:n])
+	r.n += int64(n)
+	return n, err
 }
 
 // SnapshotSCLS exports the live UTxO set as an SCLS snapshot in destDir, which

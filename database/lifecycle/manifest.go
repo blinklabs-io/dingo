@@ -103,6 +103,12 @@ const SnapshotFormatSCLS = "scls"
 // SCLSFileName is the export file of an SCLS-format snapshot.
 const SCLSFileName = "utxo.scls"
 
+// ErrManifestUnsupportedFormat is returned for a manifest whose Format is
+// neither empty (native) nor a format this build knows.
+var ErrManifestUnsupportedFormat = errors.New(
+	"manifest declares an unsupported snapshot format",
+)
+
 // IsSCLS reports whether m describes an SCLS-format snapshot.
 func (m Manifest) IsSCLS() bool { return m.Format == SnapshotFormatSCLS }
 
@@ -919,6 +925,11 @@ func ParseManifest(data []byte, opts ...ManifestOption) (Manifest, error) {
 			"manifest has format version %d, newest supported is %d",
 			m.FormatVersion,
 			ManifestFormatVersionIndexer,
+		)
+	}
+	if m.Format != "" && m.Format != SnapshotFormatSCLS {
+		return Manifest{}, fmt.Errorf(
+			"%w: %q", ErrManifestUnsupportedFormat, m.Format,
 		)
 	}
 	if err := m.validateIndexerPayload(); err != nil {
