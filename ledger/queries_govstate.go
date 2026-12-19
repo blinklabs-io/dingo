@@ -40,8 +40,10 @@ import (
 // withdrawals enacted in that pass change.
 const enactStateTreasury uint64 = 0
 
-// queryShelleyGovState answers GetGovState with the Conway governance state
-// at the query point: the proposals with their votes, the committee,
+// queryShelleyGovState answers GetGovState with the governance state of the
+// era at the query point. Before Conway that is the Shelley governance state
+// (queryClassicGovState). From Conway on it is the Conway governance state:
+// the proposals with their votes, the committee,
 // constitution, roots and protocol parameters, the parameters the next
 // boundary adopts, and the DRep pulser the boundary that opened the epoch
 // started, completed. The pulser's snapshot holds the proposals and votes as
@@ -58,6 +60,15 @@ func (ls *LedgerState) queryShelleyGovState(
 	at, err := ls.stateQueryPoint(txn, at)
 	if err != nil {
 		return nil, err
+	}
+	// Before Conway the governance state is the Shelley one, which holds no
+	// committee, constitution or DRep state.
+	era, err := ls.queryLedgerEra(ctx, at, txn)
+	if err != nil {
+		return nil, err
+	}
+	if isClassicGovStateEra(era.Id) {
+		return ls.queryClassicGovState(ctx, at, txn, era.Id)
 	}
 	epoch, snapshot, err := ls.epochBoundarySnapshot(txn, at, "GetGovState")
 	if err != nil {
@@ -224,6 +235,20 @@ func (ls *LedgerState) govStateFuturePParams(
 			predicted = pparams
 		}
 	}
+	return ls.govStateFuturePParamsReply(txn, at, epoch, predicted)
+}
+
+// govStateFuturePParamsReply encodes the reference's FuturePParams for the
+// parameters the next boundary is predicted to adopt, nil when none: [0] when
+// there is no update, [1, pp] when an update is definite, [2, [] | [pp]] when
+// it is only potential. An update is definite from two stability windows
+// before the next epoch, the slot of no return.
+func (ls *LedgerState) govStateFuturePParamsReply(
+	txn ledgerdb.Txn,
+	at QueryPoint,
+	epoch models.Epoch,
+	predicted cbor.RawMessage,
+) (cbor.RawMessage, error) {
 	var cfg *cardano.CardanoNodeConfig
 	if cfg = ls.config.CardanoNodeConfig; cfg == nil {
 		return nil, queryNotAnswered("GetGovState", missingStabilityWindow)

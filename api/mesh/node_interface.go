@@ -45,6 +45,16 @@ type MeshDatabase interface {
 		maxBytes int64,
 		visit func([]models.UtxoWithOrdering) error,
 	) (ochainsync.Tip, error)
+	// UtxoBalanceByAddress aggregates the live balance held at exactly addr
+	// without materializing its UTxOs or reading their CBOR, and returns the
+	// tip stored in the snapshot it read. It returns
+	// models.ErrExactAddressIndexIncomplete when the exact-address index
+	// that aggregate relies on is unavailable; ScanUtxosByAddress still
+	// answers then.
+	UtxoBalanceByAddress(
+		ctx context.Context,
+		addr lcommon.Address,
+	) (models.AddressBalance, ochainsync.Tip, error)
 	// ReadSnapshot runs fn against one consistent view of the IndexerDB.
 	// Every read made through the view sees the same chain state, so a
 	// rollback that commits while fn runs cannot pair a block with rows

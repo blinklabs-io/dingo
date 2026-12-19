@@ -83,6 +83,8 @@ type AddTransactionEvent struct {
 	Hash string
 	Body []byte
 	Type uint
+	// Seq is the transaction's admission number, MempoolTransaction.Seq.
+	Seq uint64
 }
 
 type RemoveTransactionEvent struct {
@@ -108,10 +110,12 @@ type MempoolTransaction struct {
 	// outputBytes is the CBOR the UTxO overlay retains with the decoded
 	// outputs of this transaction, which decoding copies out of Cbor.
 	outputBytes int64
-	// addresses are the addresses the pool indexes this transaction under,
-	// and seq orders transactions by admission.
+	// Seq numbers the transaction in admission order. It increases with
+	// every admission and is never reused, so a reader of a snapshot can
+	// tell by Seq which AddTransactionEvent the snapshot already holds.
+	Seq uint64
+	// addresses are the addresses the pool indexes this transaction under.
 	addresses []string
-	seq       uint64
 }
 
 // retainedBytes is what the pool charges this transaction against its
@@ -150,6 +154,9 @@ type Consumer interface {
 type Service interface {
 	AddTransaction(context.Context, uint, []byte) error
 	GetTransaction(string) (MempoolTransaction, bool)
+	// HasTransaction reports whether the pool holds the transaction without
+	// copying it.
+	HasTransaction(string) bool
 	Transactions() []MempoolTransaction
 	TransactionsBounded(
 		maxItems int,
@@ -990,6 +997,11 @@ func (o *utxoOverlay) simulateRemoveBatch(
 	}
 	return aggregateApplied(o.settled, remaining, o.accounts)
 }
+
+// ErrAppliedLookup reports that a peer-submitted transaction failed
+// validation and the storage read that tells whether the ledger already
+// applied it also failed, so no verdict was reached on the transaction.
+var ErrAppliedLookup = errors.New("mempool: applied transaction lookup failed")
 
 // ErrNilValidator is returned by runtime mempool operations that require
 // a non-nil validator. The constructor refuses to build a Mempool without
@@ -2129,6 +2141,22 @@ func (m *Mempool) rebuildOverlayAttempt(
 		stillCurrent func() bool,
 		commitIfCurrent func(func() error) (bool, error),
 	) error {
+		// A validation that fails because the caller's context ended judged
+		// nothing about the transaction, so the attempt must not commit: it
+		// would drop the transaction and every descendant as invalid. The
+		// caller is often one peer's admission, cancelled when that peer
+		// disconnects, while the pool it would empty serves every peer.
+		var cancelled error
+		{
+			judge := validate
+			validate = func(tx gledger.Transaction, consumed map[utxoref.Key]struct{}, created map[utxoref.Key]lcommon.Utxo, accounts *utxoref.StateOverlay) error {
+				err := judge(tx, consumed, created, accounts)
+				if err != nil && cancelled == nil && ctx.Err() != nil {
+					cancelled = context.Cause(ctx)
+				}
+				return err
+			}
+		}
 		if verdict != nil {
 			originalValidate := validate
 			validate = func(tx gledger.Transaction, consumed map[utxoref.Key]struct{}, created map[utxoref.Key]lcommon.Utxo, accounts *utxoref.StateOverlay) error {
@@ -2150,6 +2178,9 @@ func (m *Mempool) rebuildOverlayAttempt(
 		appliedSeq := startSeq
 		catchupRounds := maxRevalidationCatchupRounds
 		for round := 0; round < catchupRounds; round++ {
+			if cancelled != nil {
+				return cancelled
+			}
 			m.mutationMutex.Lock()
 			if m.journalOverflow {
 				m.mutationMutex.Unlock()
@@ -3063,7 +3094,8 @@ func (m *Mempool) addTransactionAttempt(
 				applied, appliedErr := isApplied(tmpTx.Hash().Bytes())
 				if appliedErr != nil {
 					return fmt.Errorf(
-						"check applied transaction: %w",
+						"%w: check applied transaction: %w",
+						ErrAppliedLookup,
 						appliedErr,
 					)
 				}
@@ -3133,7 +3165,7 @@ func (m *Mempool) addTransactionAttempt(
 				ReferenceScriptsBytes: measures.referenceScriptsBytes,
 				outputBytes:           outputBytes,
 				addresses:             addresses,
-				seq:                   m.nextSeq,
+				Seq:                   m.nextSeq,
 			}
 			m.nextSeq++
 			m.transactions = append(m.transactions, tx)
@@ -3172,6 +3204,7 @@ func (m *Mempool) addTransactionAttempt(
 						Hash: txHash,
 						Type: txType,
 						Body: slices.Clone(txBytes),
+						Seq:  tx.Seq,
 					},
 				)
 				addEvent = &evt
@@ -3202,6 +3235,14 @@ func (m *Mempool) GetTransaction(txHash string) (MempoolTransaction, bool) {
 		return MempoolTransaction{}, false
 	}
 	return *cloneMempoolTransaction(ret), true
+}
+
+// HasTransaction reports whether the pool holds the transaction. Unlike
+// GetTransaction it does not clone the transaction bytes.
+func (m *Mempool) HasTransaction(txHash string) bool {
+	m.RLock()
+	defer m.RUnlock()
+	return m.getTransaction(txHash) != nil
 }
 
 // PendingOutput returns the output txId#index produced by a pool

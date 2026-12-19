@@ -226,6 +226,11 @@ func (b *Blockfrost) handleTransactionEvaluate(
 // handleTransactionEvaluateUtxos handles
 // POST /api/v0/utils/txs/evaluate/utxos, the JSON form of the evaluation
 // endpoint that off-chain SDKs use when they carry an additional UTxO set.
+//
+// It accepts the shapes Blockfrost clients send rather than only Ogmios's:
+// integers as JSON numbers or decimal strings, the additionalUtxoSet key in
+// any letter case, and a supplied UTxO the ledger also holds when it agrees
+// with the ledger's output. The Ogmios API refuses any such overlap.
 func (b *Blockfrost) handleTransactionEvaluateUtxos(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -314,6 +319,10 @@ func (b *Blockfrost) evaluateTransaction(
 			)
 			return
 		}
+		if errors.Is(err, ErrAdditionalUtxoUnresolved) {
+			writeError(w, http.StatusBadRequest, "Bad Request", err.Error())
+			return
+		}
 		if errors.Is(err, ErrInvalidTransaction) {
 			writeJSON(w, http.StatusOK, newTransactionDecodeFault(err))
 			return
@@ -335,7 +344,7 @@ func (b *Blockfrost) evaluateTransaction(
 		); ok {
 			inputs := make([]ogmiosTxIn, 0, len(overlapErr.Inputs))
 			for _, input := range overlapErr.Inputs {
-				index := input.Index()
+				index := txInIndex(input.Index())
 				inputs = append(inputs, ogmiosTxIn{
 					TxID:  input.Id().String(),
 					Index: &index,

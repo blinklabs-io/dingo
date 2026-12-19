@@ -50,8 +50,17 @@ provides pluggable storage and client interfaces.
   queries (`queryLedgerState/protocolParameters`,
   `queryLedgerState/treasuryAndReserves`, `queryLedgerState/nonces`,
   `queryLedgerState/liveStakeDistribution`,
-  `queryLedgerState/projectedRewards`). Acquiring a ledger state is WebSocket
-  only for the same reason, and a query without one reads the tip. The other
+  `queryLedgerState/projectedRewards`), the stake pool queries
+  (`queryLedgerState/stakePools`, `queryLedgerState/stakePoolsPerformances`,
+  `queryLedgerState/operationalCertificates`), the UTxO and reward account
+  queries (`queryLedgerState/utxo`, `queryLedgerState/rewardAccountSummaries`,
+  `queryLedgerState/rewardsProvenance`), and the governance queries
+  (`queryLedgerState/constitution`, `queryLedgerState/constitutionalCommittee`,
+  `queryLedgerState/governanceProposals`,
+  `queryLedgerState/delegateRepresentatives`), answered from Conway on.
+  Acquiring a ledger state is WebSocket only for the same reason, and a query
+  without one reads the tip. `queryLedgerState/dump` is refused, as Dingo
+  does not keep the ledger's `NewEpochState` in the node's encoding. The other
   ledger-state query methods are not served yet.
 - **Dingo contributors:** [development guide](docs/development.md), [local
   DevNet](docs/devnet.md), [benchmarks and profiling](docs/benchmarks.md),

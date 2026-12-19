@@ -68,7 +68,7 @@ func TestCardanoNodeConfigEnvelopeV2Dijkstra(t *testing.T) {
 		cfg.AlonzoGenesisHash)
 	assert.Equal(t, "conway-genesis.json", cfg.ConwayGenesisFile)
 	assert.Equal(t,
-		"936651ce6cfb3b25e6352ff5be409e9d60dc53a929adeb5b874d41956cb1b937",
+		"e18ab8efc363ad170142706723568f1520a57f0dc05354e1d458041da18a3704",
 		cfg.ConwayGenesisHash)
 
 	// Configuration.Testing

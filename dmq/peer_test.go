@@ -145,8 +145,8 @@ func TestPeerExchangesMessagesBothWays(t *testing.T) {
 	addMessages(t, a, "from-a", 3)
 
 	pa, pb := attachPair(t, a, b)
-	require.Equal(t, uint16(2), pa.Version())
-	require.Equal(t, uint16(2), pb.Version())
+	require.Equal(t, uint16(3), pa.Version())
+	require.Equal(t, uint16(3), pb.Version())
 	waitFor(t, "b receives a's messages", func() bool {
 		return b.pool.Len() == 3
 	})
@@ -171,36 +171,66 @@ func TestPeerExchangesMessagesBothWays(t *testing.T) {
 	require.False(t, closed(pb.Done()))
 }
 
-func TestPeerOffersOnlyVersionTwo(t *testing.T) {
+// Version 3 is offered beside version 2. A version 3 peer drops a message
+// too close to its pool's others rather than ending the connection, so
+// messages are announced to it without pacing; a version 2 peer still gets
+// them paced.
+func TestPeerNegotiatesVersionThreeAndPacesOnlyVersionTwo(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name string
 		a, b []uint16
+		want uint16
 	}{
-		{"both offer the default", nil, nil},
-		{"one side also offers version 1", []uint16{1, 2}, nil},
-		{"the other side also offers version 1", nil, []uint16{1, 2}},
+		{"both offer the default", nil, nil, 3},
+		{"one side offers only version 2", []uint16{2}, nil, 2},
+		{"the other side offers versions 1 and 2", nil, []uint16{1, 2}, 2},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			a, _ := newTestStack(t, StackConfig{})
-			b, _ := newTestStack(t, StackConfig{})
+			cfg := StackConfig{MinPoolMessageInterval: time.Minute}
+			a, _ := newTestStack(t, cfg)
+			b, _ := newTestStack(t, cfg)
 			if tt.a != nil {
 				a.peerTune.versions = tt.a
 			}
 			if tt.b != nil {
 				b.peerTune.versions = tt.b
 			}
-			addMessages(t, a, "m", 2)
+			// Two messages of one pool: only a paced peer holds the second.
+			for _, m := range []ocommon.DmqMessage{
+				poolMessage(t, "m1", 1),
+				poolMessage(t, "m2", 1),
+			} {
+				_, err := a.pool.Add(m)
+				require.NoError(t, err)
+			}
 
 			pa, pb := attachPair(t, a, b)
-			// Version 2 has no Init state; the pull has to work without one.
-			require.Equal(t, uint16(2), pa.Version())
-			require.Equal(t, uint16(2), pb.Version())
-			waitFor(t, "b receives a's messages", func() bool {
-				return b.pool.Len() == 2
-			})
+			// Neither version has an Init state; the pull has to work
+			// without one.
+			require.Equal(t, tt.want, pa.Version())
+			require.Equal(t, tt.want, pb.Version())
+			require.Equal(t, tt.want == 2, pa.pace != nil)
+			require.Equal(t, tt.want == 2, pb.pace != nil)
+			if tt.want == 2 {
+				waitFor(t, "b receives the first message", func() bool {
+					return b.pool.Len() >= 1
+				})
+				// The second message was held in the same pass that
+				// announced the first, so it is already held here and
+				// stays held for the whole interval.
+				_, held := pa.pace.nextRelease(time.Now())
+				require.True(t, held, "version 2 holds the second message")
+				require.Equal(t, 1, b.pool.Len())
+			} else {
+				waitFor(t, "b receives both messages", func() bool {
+					return b.pool.Len() == 2
+				})
+			}
+			require.False(t, closed(pa.Done()))
+			require.False(t, closed(pb.Done()))
 		})
 	}
 }
@@ -684,7 +714,7 @@ func TestPeerPullingSideDoneEndsOneDirectionOnly(t *testing.T) {
 	b.peerTune.pullGate = gate
 
 	pa, pb := attachPair(t, a, b)
-	require.Equal(t, uint16(2), pb.Version())
+	require.Equal(t, uint16(3), pb.Version())
 	// b's pulling loop is held back, so its protocol is still in Idle, which
 	// is the one state the pulling side may end it from.
 	require.NoError(t, pb.puller.Done())

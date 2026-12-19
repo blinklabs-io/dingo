@@ -122,6 +122,27 @@ func TestLeiosValidationReuseRejectsChangedWitness(t *testing.T) {
 	), ErrInvalidLeiosEndorserBlockTransactions)
 }
 
+func TestLeiosValidationReuseBindsRankingPrefix(t *testing.T) {
+	t.Parallel()
+	f := newLeiosCertApplyFixture(t)
+	block, _ := f.block(
+		1, leiosCertApplyAnnouncingSlot, f.originHash, false, true,
+	)
+	first := newLeiosValidationReuse(
+		block.Header(),
+		f.originHash,
+		[][]byte{{0x81, 0x01}},
+		[][]byte{f.ebTxs[0]},
+	)
+	second := newLeiosValidationReuse(
+		block.Header(),
+		f.originHash,
+		[][]byte{{0x81, 0x02}},
+		[][]byte{f.ebTxs[0]},
+	)
+	require.NotEqual(t, first.key, second.key)
+}
+
 func TestLeiosValidationPrefixCacheBoundsAndGenerations(t *testing.T) {
 	t.Parallel()
 	var cache leiosValidationPrefixCache

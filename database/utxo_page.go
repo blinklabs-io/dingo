@@ -21,6 +21,7 @@ import (
 	"math"
 
 	"github.com/blinklabs-io/dingo/database/models"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 )
 
@@ -121,6 +122,54 @@ func (d *Database) ScanUtxosByAddress(
 		}
 		pageQuery.After = page.Next
 	}
+}
+
+// UtxoBalanceByExactAddress aggregates the live lovelace and native-asset
+// balance held at exactly address, and returns the tip stored in the same
+// read transaction, so the balance and tip describe one snapshot. It reads
+// only metadata through the API-mode utxo_address index: no output is
+// materialized and no output CBOR is resolved or decoded, however many the
+// address holds. Outputs at other addresses that share address's
+// credentials are excluded. When that index does not cover every output it
+// returns models.ErrExactAddressIndexIncomplete, and ScanUtxosByAddress, which
+// matches exact addresses against CBOR, remains the way to read the balance.
+func (d *Database) UtxoBalanceByExactAddress(
+	ctx context.Context,
+	address lcommon.Address,
+) (models.AddressBalance, ochainsync.Tip, error) {
+	if ctx == nil {
+		return models.AddressBalance{}, ochainsync.Tip{}, errors.New(
+			"UTxO balance context must not be nil",
+		)
+	}
+	if err := ctx.Err(); err != nil {
+		return models.AddressBalance{}, ochainsync.Tip{}, err
+	}
+	if err := d.requireStore("UtxoBalanceByExactAddress"); err != nil {
+		return models.AddressBalance{}, ochainsync.Tip{}, err
+	}
+	txn := NewTxnContext(ctx, d, false)
+	defer txn.Release()
+	// The first read fixes the snapshot on engines that take it lazily.
+	tip, err := d.GetTip(txn)
+	if err != nil {
+		return models.AddressBalance{}, ochainsync.Tip{}, err
+	}
+	indexed, err := d.ExactAddressIndexComplete(txn)
+	if err != nil {
+		return models.AddressBalance{}, ochainsync.Tip{}, err
+	}
+	if !indexed {
+		return models.AddressBalance{}, ochainsync.Tip{},
+			models.ErrExactAddressIndexIncomplete
+	}
+	balance, err := d.utxoStore().GetUtxoBalanceByExactAddress(
+		[]byte(address.String()), txn.Metadata(),
+	)
+	if err != nil {
+		return models.AddressBalance{}, ochainsync.Tip{}, err
+	}
+	return balance, tip, nil
 }
 
 func (d *Database) utxosByAddressPage(

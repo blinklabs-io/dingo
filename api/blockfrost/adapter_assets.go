@@ -256,13 +256,20 @@ func (a *NodeAdapter) AssetTransactions(
 	policyID string,
 	assetName []byte,
 	params TransactionRangeParams,
-) ([]AssetTransactionInfo, int, error) {
+) (_ []AssetTransactionInfo, _ int, err error) {
 	policy, err := decodePolicyID(policyID)
 	if err != nil {
 		return nil, 0, err
 	}
+	db := a.db()
+	txn, err := a.openRangeSnapshot(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer txn.Release()
+	defer finishRangeRead(ctx, txn, &err)
 	from, fromSatisfiable, err := a.resolveBlockRangeBound(
-		ctx, params.From, true,
+		ctx, txn, params.From, true,
 	)
 	if err != nil {
 		return nil, 0, fmt.Errorf(
@@ -271,7 +278,7 @@ func (a *NodeAdapter) AssetTransactions(
 		)
 	}
 	to, toSatisfiable, err := a.resolveBlockRangeBound(
-		ctx, params.To, false,
+		ctx, txn, params.To, false,
 	)
 	if err != nil {
 		return nil, 0, fmt.Errorf(
@@ -279,9 +286,6 @@ func (a *NodeAdapter) AssetTransactions(
 			err,
 		)
 	}
-	db := a.db()
-	txn := db.Transaction(ctx, false)
-	defer txn.Release()
 	meta := db.Metadata()
 
 	total := 0
@@ -347,16 +351,20 @@ func (a *NodeAdapter) AssetUTXOs(
 	policyID string,
 	assetName []byte,
 	params TransactionRangeParams,
-) ([]AssetUTXOInfo, int, error) {
+) (_ []AssetUTXOInfo, _ int, err error) {
+	db := a.db()
+	txn, err := a.openRangeSnapshot(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer txn.Release()
+	defer finishRangeRead(ctx, txn, &err)
 	query, policy, satisfiable, err := a.assetUTXOQuery(
-		ctx, policyID, assetName, params,
+		ctx, txn, policyID, assetName, params,
 	)
 	if err != nil {
 		return nil, 0, err
 	}
-	db := a.db()
-	txn := db.Transaction(ctx, false)
-	defer txn.Release()
 
 	var (
 		page  []models.UtxoWithOrdering
@@ -384,11 +392,21 @@ func (a *NodeAdapter) AssetUTXOs(
 			return nil, 0, err
 		}
 	}
-	// The response rows resolve block hashes and output CBOR through reads of
-	// their own; holding this snapshot's connection across them lets
-	// concurrent requests exhaust the read pool waiting on each other.
+	if a.afterUTXOPage != nil {
+		a.afterUTXOPage()
+	}
+	// Block hashes are read in this snapshot so a rollback cannot leave a
+	// row without one. Output CBOR is resolved through reads of its own;
+	// holding the snapshot's connection across them lets concurrent
+	// requests exhaust the read pool waiting on each other.
+	blockHashes, err := a.addressUtxoBlockHashes(ctx, page, txn)
+	if err != nil {
+		return nil, 0, fmt.Errorf(
+			"get block hashes for asset UTxOs: %w", err,
+		)
+	}
 	txn.Release()
-	infos, err := a.assetUTXOInfos(ctx, page)
+	infos, err := a.assetUTXOInfos(ctx, page, blockHashes)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -427,16 +445,20 @@ func (a *NodeAdapter) assetSwapUTXOs(
 	assetName []byte,
 	params TransactionRangeParams,
 	batch int,
-) ([]AssetUTXOInfo, int, error) {
+) (_ []AssetUTXOInfo, _ int, err error) {
+	db := a.db()
+	txn, err := a.openRangeSnapshot(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer txn.Release()
+	defer finishRangeRead(ctx, txn, &err)
 	query, policy, satisfiable, err := a.assetUTXOQuery(
-		ctx, policyID, assetName, params,
+		ctx, txn, policyID, assetName, params,
 	)
 	if err != nil {
 		return nil, 0, err
 	}
-	db := a.db()
-	txn := db.Transaction(ctx, false)
-	defer txn.Release()
 
 	type swapCandidate struct {
 		ref        database.UtxoRef
@@ -541,10 +563,19 @@ func (a *NodeAdapter) assetSwapUTXOs(
 			})
 		}
 	}
-	// assetUTXOInfos reads block hashes and output CBOR on connections of its
-	// own; see AssetUTXOs.
+	if a.afterUTXOPage != nil {
+		a.afterUTXOPage()
+	}
+	blockHashes, err := a.addressUtxoBlockHashes(ctx, page, txn)
+	if err != nil {
+		return nil, 0, fmt.Errorf(
+			"get block hashes for asset UTxOs: %w", err,
+		)
+	}
+	// assetUTXOInfos reads output CBOR on a connection of its own; see
+	// AssetUTXOs.
 	txn.Release()
-	infos, err := a.assetUTXOInfos(ctx, page)
+	infos, err := a.assetUTXOInfos(ctx, page, blockHashes)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -556,6 +587,7 @@ func (a *NodeAdapter) assetSwapUTXOs(
 // beyond the chain, so nothing can match.
 func (a *NodeAdapter) assetUTXOQuery(
 	ctx context.Context,
+	txn *database.Txn,
 	policyID string,
 	assetName []byte,
 	params TransactionRangeParams,
@@ -565,7 +597,7 @@ func (a *NodeAdapter) assetUTXOQuery(
 		return models.UtxoWithOrderingQuery{}, policy, false, err
 	}
 	from, fromSatisfiable, err := a.resolveBlockRangeBound(
-		ctx, params.From, true,
+		ctx, txn, params.From, true,
 	)
 	if err != nil {
 		return models.UtxoWithOrderingQuery{}, policy, false, fmt.Errorf(
@@ -574,7 +606,7 @@ func (a *NodeAdapter) assetUTXOQuery(
 		)
 	}
 	to, toSatisfiable, err := a.resolveBlockRangeBound(
-		ctx, params.To, false,
+		ctx, txn, params.To, false,
 	)
 	if err != nil {
 		return models.UtxoWithOrderingQuery{}, policy, false, fmt.Errorf(
@@ -662,18 +694,15 @@ func nonNilAssetName(name []byte) []byte {
 
 // assetUTXOInfos builds the response rows for a page of UTxOs: the output
 // address, datum and reference script come from the decoded output CBOR, the
-// block from the producing transaction.
+// block from blockHashes, which the caller read in the page's snapshot.
 func (a *NodeAdapter) assetUTXOInfos(
 	ctx context.Context,
 	page []models.UtxoWithOrdering,
+	blockHashes map[string]string,
 ) ([]AssetUTXOInfo, error) {
 	ret := make([]AssetUTXOInfo, 0, len(page))
 	if len(page) == 0 {
 		return ret, nil
-	}
-	blockHashes, err := a.addressUtxoBlockHashes(ctx, page)
-	if err != nil {
-		return nil, fmt.Errorf("get block hashes for asset UTxOs: %w", err)
 	}
 	outputCbor, err := a.addressUtxoCbor(page)
 	if err != nil {

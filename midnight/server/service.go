@@ -15,7 +15,6 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -224,31 +223,58 @@ func (s *service) GetEpochCandidates(
 		return nil, err
 	}
 	epoch := req.GetEpoch()
-	snapshot, err := s.db.GetMidnightEpochCandidatesByEpoch(ctx, epoch)
-	if errors.Is(err, errCandidatesAboveTip) {
-		return nil, errStakeNotIndexed
-	}
-	if err != nil {
-		return nil, s.internalError("get epoch candidates", err)
-	}
-	if snapshot == nil {
-		return nil, status.Error(
-			codes.NotFound,
-			"no candidate snapshot for the requested epoch",
-		)
-	}
-	entries, err := midnightindexer.DecodeEpochCandidatesCbor(
-		snapshot.CandidatesCbor,
+	var (
+		entries        []midnightindexer.CandidateEntry
+		registrations  map[candidateRegistrationKey]models.MidnightCommitteeCandidateRegistration
+		stakeSnapshots []*models.PoolStakeSnapshot
+	)
+	err := s.db.ReadEpochCandidates(
+		ctx,
+		func(r EpochCandidatesReader) error {
+			snapshot, err := r.GetMidnightEpochCandidatesByEpoch(epoch)
+			if err != nil {
+				return epochReadError{"get epoch candidates", err}
+			}
+			if snapshot == nil {
+				return errNoCandidateSnapshot
+			}
+			entries, err = midnightindexer.DecodeEpochCandidatesCbor(
+				snapshot.CandidatesCbor,
+			)
+			if err != nil {
+				return epochReadError{"decode candidate snapshot", err}
+			}
+			registrations, err = candidateRegistrationsFor(r, entries)
+			if err != nil {
+				return epochReadError{
+					"get committee candidate registrations",
+					err,
+				}
+			}
+			stakeSnapshots, err = r.GetPoolStakeSnapshotsByEpoch(
+				epoch,
+				models.PoolStakeSnapshotTypeMark,
+			)
+			if err != nil {
+				return epochReadError{"get pool stake snapshots", err}
+			}
+			return nil
+		},
 	)
 	if err != nil {
-		return nil, s.internalError("decode candidate snapshot", err)
-	}
-	registrations, err := s.candidateRegistrationsFor(ctx, entries)
-	if err != nil {
-		return nil, s.internalError(
-			"get committee candidate registrations",
-			err,
-		)
+		if errors.Is(err, errCandidatesAboveTip) {
+			return nil, errStakeNotIndexed
+		}
+		if errors.Is(err, errNoCandidateSnapshot) {
+			return nil, status.Error(
+				codes.NotFound,
+				"no candidate snapshot for the requested epoch",
+			)
+		}
+		if readErr, ok := errors.AsType[epochReadError](err); ok {
+			return nil, s.internalError(readErr.op, readErr.err)
+		}
+		return nil, s.internalError("read epoch candidates", err)
 	}
 	candidates := make([]*midnight.EpochCandidate, len(entries))
 	for i, entry := range entries {
@@ -286,26 +312,6 @@ func (s *service) GetEpochCandidates(
 		candidates[i].TxInputs = txInputs
 	}
 
-	stakeSnapshots, err := s.db.GetPoolStakeSnapshotsByEpoch(
-		ctx,
-		epoch,
-		models.PoolStakeSnapshotTypeMark,
-	)
-	if err != nil {
-		return nil, s.internalError("get pool stake snapshots", err)
-	}
-	// The stake rows are read after the tip check, so a rollback committed
-	// between the two could have removed them. Checking the snapshot again
-	// after the read rejects a response assembled across that rollback.
-	recheck, err := s.db.GetMidnightEpochCandidatesByEpoch(ctx, epoch)
-	if errors.Is(err, errCandidatesAboveTip) || (err == nil &&
-		(recheck == nil || recheck.BlockNumber != snapshot.BlockNumber ||
-			!bytes.Equal(recheck.CandidatesCbor, snapshot.CandidatesCbor))) {
-		return nil, errStakeNotIndexed
-	}
-	if err != nil {
-		return nil, s.internalError("get epoch candidates", err)
-	}
 	// GetPoolStakeSnapshotsByEpoch does not guarantee row order; sort by pool
 	// key hash so the response is deterministic across calls and backends.
 	sort.Slice(stakeSnapshots, func(i, j int) bool {
@@ -326,6 +332,21 @@ func (s *service) GetEpochCandidates(
 	}, nil
 }
 
+// errNoCandidateSnapshot reports that no candidate snapshot exists for the
+// requested epoch.
+var errNoCandidateSnapshot = errors.New("no candidate snapshot")
+
+// epochReadError names the step of the epoch candidates read that failed, so
+// the caller can report it without exposing the cause.
+type epochReadError struct {
+	op  string
+	err error
+}
+
+func (e epochReadError) Error() string { return e.op + ": " + e.err.Error() }
+
+func (e epochReadError) Unwrap() error { return e.err }
+
 // candidateRegistrationKey identifies a committee-candidate UTxO by its
 // creating (tx_hash, output_index), matching how
 // MidnightCommitteeCandidateRegistration rows are keyed.
@@ -338,8 +359,8 @@ type candidateRegistrationKey struct {
 // entry's creating transaction and returns it keyed by (tx_hash,
 // output_index) for O(1) lookup per candidate. A single query regardless of
 // candidate count avoids one round trip per candidate.
-func (s *service) candidateRegistrationsFor(
-	ctx context.Context,
+func candidateRegistrationsFor(
+	r EpochCandidatesReader,
 	entries []midnightindexer.CandidateEntry,
 ) (map[candidateRegistrationKey]models.MidnightCommitteeCandidateRegistration, error) {
 	if len(entries) == 0 {
@@ -355,8 +376,7 @@ func (s *service) candidateRegistrationsFor(
 		seen[key] = struct{}{}
 		txHashes = append(txHashes, entry.TxHash)
 	}
-	rows, err := s.db.GetMidnightCommitteeCandidateRegistrationsByTxHashes(
-		ctx,
+	rows, err := r.GetMidnightCommitteeCandidateRegistrationsByTxHashes(
 		txHashes,
 	)
 	if err != nil {

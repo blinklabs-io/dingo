@@ -284,6 +284,8 @@ func TestLiveLifecycleTeardownAndResumeCoverTheIndexer(t *testing.T) {
 	n, _, writers := newIndexerLifecycleTestNode(t, 6, nil)
 	first := writers.all()[0]
 
+	n.liveLifecycleMu.Lock()
+	defer n.liveLifecycleMu.Unlock()
 	require.NoError(t, n.quiesceForLiveLifecycleOp(t.Context()))
 	require.True(t, first.stopped.Load(), "quiesce stops the writer")
 	require.Nil(t, n.indexerWriter)

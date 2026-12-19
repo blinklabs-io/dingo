@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/blinklabs-io/dingo/internal/safedecode"
@@ -45,6 +46,24 @@ const (
 	txsubmissionMaxConsecutiveReplyMismatches = 3
 )
 
+// What gouroboros reports when a reply arrives with no request pending. The
+// protocol state machine refuses it first, naming the message type and the
+// state; the server's own handler repeats the check as a backstop.
+var (
+	txsubmissionReplyTxIdsNotAllowedErr = fmt.Sprintf(
+		"message %T not allowed in current protocol state",
+		(*txsubmission.MsgReplyTxIds)(nil),
+	)
+	txsubmissionReplyTxsNotAllowedErr = fmt.Sprintf(
+		"message %T not allowed in current protocol state",
+		(*txsubmission.MsgReplyTxs)(nil),
+	)
+	txsubmissionReplyTxIdsNoRequestErr = txsubmission.ProtocolName +
+		": received ReplyTxIds without a pending request"
+	txsubmissionReplyTxsNoRequestErr = txsubmission.ProtocolName +
+		": received ReplyTxs without a pending request"
+)
+
 var (
 	errTxsubmissionMempoolUnavailable = errors.New(
 		"tx-submission: mempool unavailable",
@@ -59,6 +78,100 @@ var (
 		"txsubmission reply size mismatch",
 	)
 )
+
+// txsubmissionReplyRejection tags a reply validation failure with the reason
+// it is counted under while keeping the original message and error chain.
+type txsubmissionReplyRejection struct {
+	reason string
+	err    error
+}
+
+func (e *txsubmissionReplyRejection) Error() string { return e.err.Error() }
+func (e *txsubmissionReplyRejection) Unwrap() error { return e.err }
+
+func rejectTxsubmissionReply(reason string, err error) error {
+	return &txsubmissionReplyRejection{reason: reason, err: err}
+}
+
+// txsubmissionReplyRejectionReason classifies a validateTxsubmissionReply
+// error for the rejected-reply counter.
+func txsubmissionReplyRejectionReason(err error) string {
+	if rejection, ok := errors.AsType[*txsubmissionReplyRejection](err); ok {
+		return rejection.reason
+	}
+	if errors.Is(err, errTxsubmissionReplySizeMismatch) {
+		return txsubmissionRejectSizeMismatch
+	}
+	return txsubmissionRejectOther
+}
+
+// txsubmissionRequestTxsRejection reports whether a RequestTxs error is
+// gouroboros rejecting the peer's reply, and the rejected-reply reason to
+// count it under. gouroboros validates the reply before RequestTxs returns and
+// discards it on failure, with no typed reason, so only a reply carrying more
+// bodies than requested is told apart (count_exceeded). The other peer
+// violations are counted as other. A request this node sent within the limit
+// cannot fail the request-side checks, so a protocol violation error here is
+// the peer's. Transport and shutdown errors are not rejections.
+func txsubmissionRequestTxsRejection(
+	err error,
+	requested int,
+) (string, bool) {
+	switch {
+	case errors.Is(err, protocol.ErrProtocolViolationRequestExceeded):
+		if requested > txsubmission.MaxUnackedTxIds {
+			return "", false
+		}
+		return txsubmissionRejectCountExceeded, true
+	case errors.Is(err, protocol.ErrProtocolViolationInvalidMessage):
+		return txsubmissionRejectOther, true
+	}
+	return "", false
+}
+
+// txsubmissionRejectReason maps the reason gouroboros gave for refusing a
+// reply to the reason label of replies_rejected_total.
+func txsubmissionRejectReason(
+	reason txsubmission.ReplyRejectionReason,
+) string {
+	switch reason {
+	case txsubmission.ReplyRejectionCountExceeded:
+		return txsubmissionRejectCountExceeded
+	case txsubmission.ReplyRejectionBodySize,
+		txsubmission.ReplyRejectionAdvertisedSize:
+		return txsubmissionRejectSizeMismatch
+	case txsubmission.ReplyRejectionDecode:
+		return txsubmissionRejectDecode
+	case txsubmission.ReplyRejectionUnrequested:
+		return txsubmissionRejectHashMismatch
+	case txsubmission.ReplyRejectionDuplicate:
+		return txsubmissionRejectDuplicate
+	}
+	return txsubmissionRejectOther
+}
+
+// classifyTxsubmissionUnsolicitedReply reports which reply a connection was
+// closed over when err says gouroboros received it in a state that does not
+// accept it, and "" for any other close. gouroboros has no typed error for
+// this, and its connection wraps every forwarded mini-protocol error, so the
+// message is matched at any depth of the wrap chain as
+// classifyKeepaliveTimeoutClose does. A reply that arrives after its request
+// was abandoned and one that was never requested are the same violation to
+// the protocol state machine.
+func classifyTxsubmissionUnsolicitedReply(err error) string {
+	for ; err != nil; err = errors.Unwrap(err) {
+		msg := err.Error()
+		switch {
+		case strings.Contains(msg, txsubmissionReplyTxIdsNotAllowedErr),
+			strings.Contains(msg, txsubmissionReplyTxIdsNoRequestErr):
+			return txsubmissionUnsolicitedReplyTxIds
+		case strings.Contains(msg, txsubmissionReplyTxsNotAllowedErr),
+			strings.Contains(msg, txsubmissionReplyTxsNoRequestErr):
+			return txsubmissionUnsolicitedReplyTxs
+		}
+	}
+	return ""
+}
 
 // cborHeadLen returns the encoded length in bytes of a CBOR head (the
 // initial byte plus any following argument bytes) whose argument is v.
@@ -137,10 +250,13 @@ func validateTxsubmissionReply(
 	decode txsubmissionTxDecoder,
 ) ([]validatedTxsubmissionBody, error) {
 	if len(returned) > len(requested) {
-		return nil, fmt.Errorf(
-			"txsubmission reply count exceeds request: requested %d, received %d",
-			len(requested),
-			len(returned),
+		return nil, rejectTxsubmissionReply(
+			txsubmissionRejectCountExceeded,
+			fmt.Errorf(
+				"txsubmission reply count exceeds request: requested %d, received %d",
+				len(requested),
+				len(returned),
+			),
 		)
 	}
 	var requestedBytes uint64
@@ -186,35 +302,47 @@ func validateTxsubmissionReply(
 			return decode(uint(txBody.EraId), txBody.TxBody)
 		})
 		if err != nil {
-			return nil, fmt.Errorf(
-				"txsubmission reply transaction %d decode failed: %w",
-				i,
-				err,
+			return nil, rejectTxsubmissionReply(
+				txsubmissionRejectDecode,
+				fmt.Errorf(
+					"txsubmission reply transaction %d decode failed: %w",
+					i,
+					err,
+				),
 			)
 		}
 		txHash := tx.Hash()
 		matched, found := requestedIndex[[32]byte(txHash)]
 		if !found {
-			return nil, fmt.Errorf(
-				"txsubmission reply hash mismatch at index %d: received %x",
-				i,
-				txHash.Bytes(),
+			return nil, rejectTxsubmissionReply(
+				txsubmissionRejectHashMismatch,
+				fmt.Errorf(
+					"txsubmission reply hash mismatch at index %d: received %x",
+					i,
+					txHash.Bytes(),
+				),
 			)
 		}
 		if _, duplicate := validatedByIndex[matched]; duplicate {
-			return nil, fmt.Errorf(
-				"txsubmission reply duplicate transaction at index %d: received %x",
-				i,
-				txHash.Bytes(),
+			return nil, rejectTxsubmissionReply(
+				txsubmissionRejectDuplicate,
+				fmt.Errorf(
+					"txsubmission reply duplicate transaction at index %d: received %x",
+					i,
+					txHash.Bytes(),
+				),
 			)
 		}
 		want := requested[matched]
 		if txBody.EraId != want.TxId.EraId {
-			return nil, fmt.Errorf(
-				"txsubmission reply era mismatch at index %d: requested %d, received %d",
-				i,
-				want.TxId.EraId,
-				txBody.EraId,
+			return nil, rejectTxsubmissionReply(
+				txsubmissionRejectEraMismatch,
+				fmt.Errorf(
+					"txsubmission reply era mismatch at index %d: requested %d, received %d",
+					i,
+					want.TxId.EraId,
+					txBody.EraId,
+				),
 			)
 		}
 		bodySize := uint64(len(txBody.TxBody))
@@ -280,6 +408,7 @@ func (o *Ouroboros) recordTxsubmissionReplyOutcome(
 	replyBodies int,
 	err error,
 ) {
+	o.recordTxsubmissionReplyRejected(err)
 	if errors.Is(err, errTxsubmissionReplySizeMismatch) {
 		o.recordTxsubmissionReplySize(
 			txsubmissionReplySizeRejected,
@@ -470,6 +599,21 @@ func (o *Ouroboros) txsubmissionServerInit(
 		}
 		var admissionGroup *tracing.AdmissionGroup
 		defer func() { admissionGroup.Finish() }()
+		// The synchronous handoff metric cannot see how this loop ends, so
+		// record the reason here. Anything not set below is the connection
+		// closing under it.
+		exitReason := txsubmissionLoopExitConnectionClosed
+		defer func() { o.recordTxsubmissionLoopExit(exitReason) }()
+		// A headroom wait also ends when the connection closes under it,
+		// which is not a headroom problem.
+		headroomExitReason := func() string {
+			select {
+			case <-connDone:
+				return txsubmissionLoopExitConnectionClosed
+			default:
+				return txsubmissionLoopExitHeadroomUnavailable
+			}
+		}
 		go func() {
 			select {
 			case <-connDone:
@@ -481,11 +625,20 @@ func (o *Ouroboros) txsubmissionServerInit(
 		var rateLimitTotal int
 		var consecutiveImpossibleOffers int
 		var consecutiveReplyMismatches int
+		peerScore := txsubmissionPeerScore{threshold: o.txsubmissionPeerScoreThreshold}
 		backoffTimer := time.NewTimer(0)
 		backoffTimer.Stop()
 		defer backoffTimer.Stop()
 
 		for {
+			if delay := peerScore.claimDelay(); delay > 0 {
+				backoffTimer.Reset(delay)
+				select {
+				case <-backoffTimer.C:
+				case <-connDone:
+					return
+				}
+			}
 			headroom, limitAdmission := o.mempool.(mempool.AdmissionHeadroom)
 			requestCount := txsubmissionRequestTxIdsCount
 			if limiter := o.txSubmissionRateLimiter; limiter != nil &&
@@ -497,6 +650,7 @@ func (o *Ouroboros) txsubmissionServerInit(
 					1,
 					connDone,
 				) {
+					exitReason = headroomExitReason()
 					return
 				}
 				// Request one ID at a time because gouroboros acknowledges every
@@ -525,12 +679,14 @@ func (o *Ouroboros) txsubmissionServerInit(
 			if err != nil {
 				// Peer requested shutdown
 				if errors.Is(err, txsubmission.ErrStopServerProcess) {
+					exitReason = txsubmissionLoopExitPeerDone
 					return
 				}
 				// Don't log on connection close
 				if errors.Is(err, protocol.ErrProtocolShuttingDown) {
 					return
 				}
+				exitReason = txsubmissionLoopExitRequestTxIds
 				o.config.Logger.Error(
 					fmt.Sprintf(
 						"failed to get TxIds: %s",
@@ -543,6 +699,8 @@ func (o *Ouroboros) txsubmissionServerInit(
 				)
 				return
 			}
+			o.recordTxsubmissionTxIdReply(txIds)
+			o.recordTxsubmissionOffer(txIds)
 			if len(txIds) > 0 {
 				if o.txSubmissionRateLimiter != nil {
 					// RequestTxIds acknowledges the previous offer. Keep this
@@ -551,6 +709,7 @@ func (o *Ouroboros) txsubmissionServerInit(
 					for !o.txSubmissionRateLimiter.Allow(ctx.ConnectionId, len(txIds)) {
 						consecutiveRateLimits++
 						rateLimitTotal++
+						o.recordTxsubmissionRateLimitWait()
 						if consecutiveRateLimits == 1 ||
 							rateLimitTotal%txsubmissionLogEvery == 0 {
 							o.config.Logger.Warn(
@@ -621,6 +780,7 @@ func (o *Ouroboros) txsubmissionServerInit(
 						advertisedBytes+maxDiscrepancyBytes,
 						connDone,
 					) {
+						exitReason = headroomExitReason()
 						return
 					}
 					requestedTxs = append(requestedTxs, txIds[0])
@@ -645,8 +805,38 @@ func (o *Ouroboros) txsubmissionServerInit(
 					ctx.ConnectionId,
 					requestTxIds,
 				)
+				o.recordTxsubmissionBodies(
+					txsubmissionBodyRequested,
+					len(requestTxIds),
+				)
 				txs, err := ctx.Server.RequestTxs(requestTxIds)
 				if err != nil {
+					exitReason = txsubmissionLoopExitRequestTxs
+					if errors.Is(err, protocol.ErrProtocolShuttingDown) {
+						exitReason = txsubmissionLoopExitConnectionClosed
+					} else if rejected := (*txsubmission.ReplyRejectedError)(nil); errors.As(err, &rejected) {
+						o.recordTxsubmissionReplyRejected(
+							rejectTxsubmissionReply(
+								txsubmissionRejectReason(rejected.Reason),
+								err,
+							),
+						)
+						o.recordTxsubmissionBodies(
+							txsubmissionBodyReturned,
+							rejected.Bodies,
+						)
+						o.recordTxsubmissionBodies(
+							txsubmissionBodyOmitted,
+							max(len(requestTxIds)-rejected.Bodies, 0),
+						)
+					} else if reason, ok := txsubmissionRequestTxsRejection(
+						err,
+						len(requestTxIds),
+					); ok {
+						o.recordTxsubmissionReplyRejected(
+							rejectTxsubmissionReply(reason, err),
+						)
+					}
 					endTxReply(replyObservation, len(txs), 0, "transport", err)
 					o.config.Logger.Error(
 						fmt.Sprintf(
@@ -660,6 +850,11 @@ func (o *Ouroboros) txsubmissionServerInit(
 					)
 					return
 				}
+				o.recordTxsubmissionBodies(txsubmissionBodyReturned, len(txs))
+				o.recordTxsubmissionBodies(
+					txsubmissionBodyOmitted,
+					len(requestTxIds)-len(txs),
+				)
 				validatedTxs, err := validateTxsubmissionReply(
 					requestedTxs,
 					txs,
@@ -697,6 +892,7 @@ func (o *Ouroboros) txsubmissionServerInit(
 					// valid batch is still not trusted -- and keep pulling,
 					// giving up only on a peer that returns nothing else.
 					if consecutiveReplyMismatches >= txsubmissionMaxConsecutiveReplyMismatches {
+						exitReason = txsubmissionLoopExitReplyMismatches
 						o.config.Logger.Error(
 							"stopping tx ingest after repeated mismatched txsubmission replies",
 							"component",
@@ -738,6 +934,7 @@ func (o *Ouroboros) txsubmissionServerInit(
 						hashes,
 					)
 				}
+				var acceptedTxs, rejectedTxs int
 				for _, validatedTx := range validatedTxs {
 					txBody := validatedTx.body
 					tx := validatedTx.tx
@@ -845,21 +1042,30 @@ func (o *Ouroboros) txsubmissionServerInit(
 					}
 					finishTxAdmission(submission, err)
 					if permanentlyRejected {
+						o.recordTxsubmissionAdmission(
+							txsubmissionAdmissionTooLarge,
+						)
+						rejectedTxs++
 						continue
 					}
 					if errors.Is(
 						err,
 						errTxsubmissionAdmissionStopped,
 					) {
+						exitReason = headroomExitReason()
 						return
 					}
 					if errors.Is(err, mempool.ErrMempoolStopped) {
+						exitReason = txsubmissionLoopExitMempoolStopped
 						return
 					}
 					if errors.Is(
 						err,
 						mempool.ErrTransactionAlreadyApplied,
 					) {
+						o.recordTxsubmissionAdmission(
+							txsubmissionAdmissionAlreadyApplied,
+						)
 						o.config.Logger.Debug(
 							"ignored peer transaction already applied to ledger",
 							"component",
@@ -876,6 +1082,12 @@ func (o *Ouroboros) txsubmissionServerInit(
 						continue
 					}
 					if err != nil {
+						o.recordTxsubmissionAdmission(
+							txsubmissionAdmissionRejected,
+						)
+						if txsubmissionRejectionCountsAgainstPeer(err) {
+							rejectedTxs++
+						}
 						o.config.Logger.Error(
 							fmt.Sprintf(
 								"failed to add tx %x to mempool: %s",
@@ -889,13 +1101,37 @@ func (o *Ouroboros) txsubmissionServerInit(
 						)
 						continue
 					}
+					o.recordTxsubmissionAdmission(
+						txsubmissionAdmissionAccepted,
+					)
+					acceptedTxs++
 				}
+				peerScore.observeBatch(acceptedTxs, rejectedTxs)
 				admissionGroup.Finish()
 				admissionGroup = nil
 			}
 		}
 	}()
 	return nil
+}
+
+// recordTxsubmissionOffer counts offered IDs by whether the mempool already
+// holds the transaction. The bodies of known IDs are still fetched, because
+// no state is shared between peers' loops to skip them.
+func (o *Ouroboros) recordTxsubmissionOffer(txIds []txsubmission.TxIdAndSize) {
+	if o.protocolMetrics == nil || o.mempool == nil {
+		return
+	}
+	var known int
+	for _, txId := range txIds {
+		if o.mempool.HasTransaction(
+			hex.EncodeToString(txId.TxId.TxId[:]),
+		) {
+			known++
+		}
+	}
+	o.recordTxsubmissionTxIdsOffered(txsubmissionOfferKnown, known)
+	o.recordTxsubmissionTxIdsOffered(txsubmissionOfferNew, len(txIds)-known)
 }
 
 // txsubmissionClientRequestTxIds answers a peer's RequestTxIds from the

@@ -48,6 +48,7 @@ import (
 	"github.com/blinklabs-io/dingo/mempool"
 	"github.com/blinklabs-io/dingo/peergov"
 	ouroboros "github.com/blinklabs-io/gouroboros"
+	gouroboros_connection "github.com/blinklabs-io/gouroboros/connection"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/blinklabs-io/gouroboros/ledger/babbage"
 	"github.com/blinklabs-io/gouroboros/protocol"
@@ -7948,6 +7949,7 @@ func TestSubscribeChainsyncResyncClosesConnectionForFreshSyncReasons(
 		event.ChainsyncResyncReasonFutureHeaderAdmissionRecovery,
 		event.ChainsyncResyncReasonDisconnectedHeaderAdmission,
 		event.ChainsyncResyncReasonForecastHorizonNoWork,
+		event.ChainsyncResyncReasonForecastHorizonNoProgress,
 		event.ChainsyncResyncReasonBehindLocalTip,
 	}
 	for _, reason := range reasons {
@@ -8088,10 +8090,10 @@ func TestSubscribeChainsyncResyncDeniesDivergentPeer(t *testing.T) {
 	require.NoError(t, err)
 	remoteAddr, err := net.ResolveTCPAddr("tcp", "10.0.0.1:3001")
 	require.NoError(t, err)
-	connId := ouroboros.ConnectionId{
-		LocalAddr:  localAddr,
-		RemoteAddr: remoteAddr,
-	}
+	connId := gouroboros_connection.NewConnectionId(
+		localAddr,
+		remoteAddr,
+	)
 
 	bus.Publish(
 		event.ChainsyncResyncEventType,
@@ -8108,6 +8110,49 @@ func TestSubscribeChainsyncResyncDeniesDivergentPeer(t *testing.T) {
 		t,
 		func() bool {
 			return peerGov.IsDenied(remoteAddr.String())
+		},
+		2*time.Second,
+		20*time.Millisecond,
+	)
+}
+
+// A forecast-horizon replay that made no progress ends in the same deny as
+// the K paths, so the peer is not redialed straight back into the loop.
+func TestSubscribeChainsyncResyncDeniesForecastNoProgressPeer(t *testing.T) {
+	t.Parallel()
+
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	bus := event.NewEventBus(nil, logger)
+	defer bus.Close()
+
+	peerGov := peergov.NewPeerGovernor(peergov.PeerGovernorConfig{
+		Logger: logger,
+	})
+	o := newOuroboros(OuroborosConfig{
+		EventBus: bus,
+		Logger:   logger,
+	})
+	o.eventBus = bus
+	o.peerGov = peerGov
+	o.SubscribeChainsyncResync(t.Context())
+
+	connId := newTestConnId("127.0.0.1:3001", "10.0.0.2:3001")
+	bus.Publish(
+		event.ChainsyncResyncEventType,
+		event.NewEvent(
+			event.ChainsyncResyncEventType,
+			event.ChainsyncResyncEvent{
+				ConnectionId: connId,
+				Reason: event.
+					ChainsyncResyncReasonForecastHorizonNoProgress,
+			},
+		),
+	)
+
+	require.Eventually(
+		t,
+		func() bool {
+			return peerGov.IsDenied(connId.RemoteAddr.String())
 		},
 		2*time.Second,
 		20*time.Millisecond,
@@ -8136,10 +8181,10 @@ func TestSubscribeChainsyncResyncDoesNotDenyRollbackLoop(t *testing.T) {
 	require.NoError(t, err)
 	remoteAddr, err := net.ResolveTCPAddr("tcp", "10.0.0.1:3001")
 	require.NoError(t, err)
-	connId := ouroboros.ConnectionId{
-		LocalAddr:  localAddr,
-		RemoteAddr: remoteAddr,
-	}
+	connId := gouroboros_connection.NewConnectionId(
+		localAddr,
+		remoteAddr,
+	)
 
 	bus.Publish(
 		event.ChainsyncResyncEventType,

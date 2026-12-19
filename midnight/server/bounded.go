@@ -98,25 +98,44 @@ var errCandidatesAboveTip = errors.New(
 	"candidate snapshot is beyond the indexed tip",
 )
 
-// GetMidnightEpochCandidatesByEpoch refuses a snapshot taken at a block above
-// the tip. The Midnight indexer writes the snapshot of epoch e at the first
-// block of a later epoch, independently of the IndexerDB writer, which
-// commits epoch e's stake distribution with its tip at the boundary into e.
-// A tip at or above the snapshot block therefore guarantees those stake rows
-// are visible to reads that follow; below it, an empty distribution would
-// mean "not indexed yet" rather than "no stake".
-func (b *boundedDatabase) GetMidnightEpochCandidatesByEpoch(
+// ReadEpochCandidates refuses a candidate snapshot taken at a block above the
+// IndexerDB tip. The Midnight indexer writes the snapshot of epoch e at the
+// first block of a later epoch, independently of the IndexerDB writer, which
+// commits epoch e's stake distribution in the transaction that moves its tip
+// to the boundary into e. The tip is read from the same snapshot as the
+// candidate and stake rows, not through b.tip: a tip read outside it can be
+// restored to the same height by a rollback and replay while the snapshot
+// holds the rolled-back rows. A tip in the snapshot at or above the snapshot
+// block guarantees the snapshot holds those stake rows; below it, an empty
+// distribution would mean "not indexed yet" rather than "no stake".
+func (b *boundedDatabase) ReadEpochCandidates(
 	ctx context.Context,
+	fn func(EpochCandidatesReader) error,
+) error {
+	return b.MidnightDatabase.ReadEpochCandidates(
+		ctx,
+		func(r EpochCandidatesReader) error {
+			return fn(boundedCandidatesReader{r})
+		},
+	)
+}
+
+// boundedCandidatesReader refuses candidate snapshots above the IndexerDB tip
+// of its own snapshot.
+type boundedCandidatesReader struct {
+	EpochCandidatesReader
+}
+
+func (r boundedCandidatesReader) GetMidnightEpochCandidatesByEpoch(
 	epoch uint64,
 ) (*models.MidnightEpochCandidates, error) {
-	snapshot, err := b.MidnightDatabase.GetMidnightEpochCandidatesByEpoch(
-		ctx,
+	snapshot, err := r.EpochCandidatesReader.GetMidnightEpochCandidatesByEpoch(
 		epoch,
 	)
 	if err != nil || snapshot == nil {
 		return snapshot, err
 	}
-	_, number, ok, err := b.tip(ctx)
+	number, ok, err := r.IndexedBlockNumber()
 	if err != nil {
 		return nil, err
 	}

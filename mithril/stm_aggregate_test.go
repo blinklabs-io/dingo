@@ -87,11 +87,11 @@ func (s *testSTMSigner) singleSignature(
 	avk *stmAggregateVerificationKey,
 	params ProtocolParameters,
 	signerIndex uint64,
-) (stmSingleSignature, bool) {
+) (STMSingleSignature, bool) {
 	msgp := stmConcatenateWithMessage(avk, msg)
 	sigma := s.sign(msgp)
 	sigmaBytes := sigma.Bytes()
-	out := stmSingleSignature{
+	out := STMSingleSignature{
 		Sigma:       sigmaBytes[:],
 		SignerIndex: signerIndex,
 	}
@@ -231,7 +231,7 @@ func aggregateForTest(
 ) (string, string, error) {
 	t.Helper()
 	reg := closeTestSTMRegistration(t, signers)
-	var singles []stmSingleSignature
+	var singles []STMSingleSignature
 	for idx, signer := range reg.signers {
 		if sig, ok := signer.singleSignature(
 			msg, reg.avk, params, uint64(idx),
@@ -328,13 +328,13 @@ func TestAggregatedSTMSignatureRejectsRedistributedSignatures(t *testing.T) {
 	firstBytes, secondBytes := first.Bytes(), second.Bytes()
 	sigs := []stmSingleSignatureWithRegisteredParty{
 		{
-			Sig: stmSingleSignature{
+			Sig: STMSingleSignature{
 				Sigma: firstBytes[:], Indexes: []uint64{0}, SignerIndex: 0,
 			},
 			RegParty: reg.entries[0],
 		},
 		{
-			Sig: stmSingleSignature{
+			Sig: STMSingleSignature{
 				Sigma: secondBytes[:], Indexes: []uint64{1}, SignerIndex: 1,
 			},
 			RegParty: reg.entries[1],
@@ -374,7 +374,7 @@ func TestAggregatedSTMSignatureRejectsSignerWithoutLotteryIndex(t *testing.T) {
 		sigma := signer.sign(msgp)
 		sigmaBytes := sigma.Bytes()
 		sigs[i] = stmSingleSignatureWithRegisteredParty{
-			Sig: stmSingleSignature{
+			Sig: STMSingleSignature{
 				Sigma: sigmaBytes[:], SignerIndex: uint64(i),
 			},
 			RegParty: reg.entries[i],
@@ -473,22 +473,22 @@ func TestVerifySTMSingleSignature(t *testing.T) {
 
 func TestSelectSTMSignaturesResolvesContestedIndices(t *testing.T) {
 	t.Parallel()
-	small := stmSingleSignature{
+	small := STMSingleSignature{
 		Sigma: []byte{1}, Indexes: []uint64{0, 1, 2}, SignerIndex: 5,
 	}
-	large := stmSingleSignature{
+	large := STMSingleSignature{
 		Sigma: []byte{2}, Indexes: []uint64{2, 3}, SignerIndex: 1,
 	}
 
 	// Index 2 is claimed by both; the smaller sigma keeps it, so the other
 	// signer is left with nothing and drops out.
-	got, err := selectSTMSignatures([]stmSingleSignature{large, small}, 3)
+	got, err := selectSTMSignatures([]STMSingleSignature{large, small}, 3)
 	require.NoError(t, err)
-	require.Equal(t, []stmSingleSignature{small}, got)
+	require.Equal(t, []STMSingleSignature{small}, got)
 
 	// With a fourth index needed the loser contributes only its own index
 	// and the result is ordered by signer index.
-	got, err = selectSTMSignatures([]stmSingleSignature{small, large}, 4)
+	got, err = selectSTMSignatures([]STMSingleSignature{small, large}, 4)
 	require.NoError(t, err)
 	require.Len(t, got, 2)
 	require.Equal(t, uint64(1), got[0].SignerIndex)
