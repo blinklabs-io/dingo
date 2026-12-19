@@ -124,18 +124,19 @@ func TestTxSubmissionServerInitDelaysPeerWithRejectedOffers(t *testing.T) {
 	addTxSubmissionTestFixtures(t, h.mB, fixtures...)
 	require.NoError(t, h.nodeB.txsubmissionClientStart(h.connB.Id()))
 
-	// Two rejected offers reach the threshold, so the third request is the
-	// first one the delay applies to.
+	// All fixtures arrive in the first reply and are rejected together, which
+	// passes the threshold, so the second request is the first one the delay
+	// applies to.
 	require.Eventually(t, func() bool {
 		mu.Lock()
 		defer mu.Unlock()
-		return len(requests) >= 3
+		return len(requests) >= 2
 	}, 10*time.Second, 10*time.Millisecond)
 	mu.Lock()
-	gap := requests[2].Sub(requests[1])
+	gap := requests[1].Sub(requests[0])
 	mu.Unlock()
 	assert.GreaterOrEqual(t, gap, txsubmissionBaseBackoff,
-		"third request must wait out the claim delay")
+		"second request must wait out the claim delay")
 }
 
 type txsubmissionRejectAllValidator struct{}
