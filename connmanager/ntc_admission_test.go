@@ -28,6 +28,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	ouroboros "github.com/blinklabs-io/gouroboros"
+	"github.com/blinklabs-io/gouroboros/connection"
 	"github.com/prometheus/client_golang/prometheus"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
@@ -189,10 +190,7 @@ func (l *heldNtCListener) Accept() (net.Conn, error) {
 	}
 	if manager := l.manager.Load(); manager != nil {
 		l.releases <- manager.BeginTrustedNtCOneWayActivity(
-			ouroboros.ConnectionId{
-				LocalAddr:  held.local,
-				RemoteAddr: held.remote,
-			},
+			connection.NewConnectionId(held.local, held.remote),
 			0,
 		)
 	}
@@ -248,10 +246,10 @@ func connectHeldNtCAdmissionClient(
 }
 
 // requireTrustedNtCActivityHeld waits for the listener to register the
-// trusted NtC connection, then requires that its registered activity is still
-// active and that no idle deadline is armed on it. Registration arms the
-// deadline unless an activity is active, so this fails, rather than racing the
-// idle timer, when the hold is not in force.
+// trusted NtC connection with its activity raised, then requires that no idle
+// deadline is armed on it. Registration arms the deadline unless an activity
+// is active, so this fails, rather than racing the idle timer, when the hold
+// is not in force.
 func requireTrustedNtCActivityHeld(t *testing.T, manager *ConnectionManager) {
 	t.Helper()
 	var active int
@@ -272,6 +270,13 @@ func requireTrustedNtCActivityHeld(t *testing.T, manager *ConnectionManager) {
 			if activity.conn == nil {
 				return false
 			}
+			// The watcher of the previous connection releases its admission
+			// slot before it unregisters that connection's activity, so the
+			// owner seen here can still be the old one with its hold
+			// released. Wait for a registration whose hold is raised.
+			if activity.active <= 0 {
+				return false
+			}
 			active = activity.active
 			activity.conn.mu.Lock()
 			deadline = activity.conn.deadline
@@ -279,7 +284,7 @@ func requireTrustedNtCActivityHeld(t *testing.T, manager *ConnectionManager) {
 		}
 		return true
 	}, testutil.AsyncWait, 5*time.Millisecond,
-		"trusted NtC connection was not registered")
+		"trusted NtC connection was not registered with a held activity")
 	require.Positive(t, active, "registered trusted NtC activity is not held")
 	require.True(
 		t,

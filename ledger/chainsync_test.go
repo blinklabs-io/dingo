@@ -12626,11 +12626,13 @@ func TestCaptureEpochBoundarySnapshotStakeHookInvoked(t *testing.T) {
 	txn := db.Transaction(context.Background(), true)
 	require.NoError(t, txn.Do(func(txn *database.Txn) error {
 		return ls.captureEpochBoundarySnapshotStake(
-			txn, models.Epoch{EpochId: 0}, 432000, 0,
+			txn, models.Epoch{EpochId: 0}, 432000, 0, eras.ConwayEraDesc.Id,
 		)
 	}))
 
 	require.True(t, called, "stake hook must be invoked during the rollover")
+	require.NotNil(t, got.IncomingEraID)
+	require.Equal(t, eras.ConwayEraDesc.Id, *got.IncomingEraID)
 	require.Equal(t, uint64(0), got.PreviousEpoch)
 	require.Equal(t, uint64(1), got.NewEpoch)
 	require.Equal(t, uint64(432000), got.BoundarySlot)
@@ -12666,7 +12668,7 @@ func TestCaptureEpochBoundarySnapshotStakeHookFailureFailsRollover(
 	txn := db.Transaction(context.Background(), true)
 	err := txn.Do(func(txn *database.Txn) error {
 		return ls.captureEpochBoundarySnapshotStake(
-			txn, models.Epoch{EpochId: 0}, 432000, 0,
+			txn, models.Epoch{EpochId: 0}, 432000, 0, eras.ConwayEraDesc.Id,
 		)
 	})
 	require.ErrorIs(t, err, errStakeHookBoom)
@@ -19147,9 +19149,9 @@ func TestPrepareEraTransitionsEnactsClassicUpdateWithSourceDecoder(
 // The Musashi Conway genesis declares three genesis committee members, all
 // key-hash cold credentials, each expiring at epoch 293.
 var musashiGenesisCommitteeColdKeys = []string{
-	"21c0c48654312224293490b698db19726ffdd26802ae11018ba4a49b",
-	"c8ad2efdde0c1e2895c1bfa854a115ecacf853486e63495696e2e7bc",
-	"ffd2e7c70062c071eac91469facf1736e522633da4507a6b8f3dded8",
+	"1c8bd7c75af8766513d4cd5928e2a0f1b0554c4695780ba2aac8f760",
+	"7617c4da00b8889ec1206f7bfd726915cba21b6f13d5dfc36967f549",
+	"e587d1f03f36db17e2e7adc7088a63631e21dd4239c143cdc94555e6",
 }
 
 // TestCreateGenesisBlockSeedsCommitteeOnExistingDatabase covers the upgrade
@@ -19884,11 +19886,11 @@ func committeeMemberRowCount(t *testing.T, db *database.Database) int {
 // treasury-withdrawal proposal's policy hash.
 const (
 	musashiConstitutionURL = "ipfs://" +
-		"bafkreiazhhawe7sjwuthcfgl3mmv2swec7sukvclu3oli7qdyz4uhhuvmy"
-	musashiConstitutionAnchorHash = "2a61e2f4b63442978140c77a70daab396" +
-		"1b22b12b63b13949a390c097214d1c5"
-	musashiConstitutionScriptHash = "fa24fb305126805cf2164c161d852a0e" +
-		"7330cf988f1fe558cf7d4a64"
+		"bafkreigl5aesgduqv4zmx6cl6tmo6bi3d4e322bbzoacy6esldx4n4szmi"
+	musashiConstitutionAnchorHash = "40af0e9af3ab5fc5f10fa36bf4b15a627" +
+		"de186347efa0f420c8c4f96a4062fdd"
+	musashiConstitutionScriptHash = "e623a8691d4dbff81fac6c1c231d0482" +
+		"f1f20a9e6afe4d021b104977"
 )
 
 // genesisConstitutionTestState builds a LedgerState over a file-backed test
@@ -20005,6 +20007,58 @@ func TestCreateGenesisBlockConstitutionSeededOnRestart(t *testing.T) {
 	require.NoError(t, ls.createGenesisBlock(context.Background()))
 
 	requireGenesisConstitution(t, &LedgerView{ls: ls})
+}
+
+// staleGenesisConstitution returns a slot-0 constitution that differs from
+// the Musashi genesis one in every field, as a node seeded from a wrong
+// genesis would have stored.
+func staleGenesisConstitution() *models.Constitution {
+	return &models.Constitution{
+		AnchorURL:  "ipfs://stale",
+		AnchorHash: bytes.Repeat([]byte{0x11}, 32),
+		PolicyHash: bytes.Repeat([]byte{0x22}, 28),
+		AddedSlot:  0,
+	}
+}
+
+// TestEnsureGenesisConstitutionRepairsStaleSlotZeroRow proves a slot-0
+// constitution that differs from the one genesis now declares is replaced in
+// place on startup, and that a second startup writes nothing further.
+func TestEnsureGenesisConstitutionRepairsStaleSlotZeroRow(t *testing.T) {
+	t.Parallel()
+
+	ls, db := genesisConstitutionTestState(t)
+	require.NoError(t, ls.ledgerDB().SetConstitution(
+		staleGenesisConstitution(), nil,
+	))
+
+	require.NoError(t, ls.ensureGenesisConstitution(nil))
+	requireGenesisConstitution(t, &LedgerView{ls: ls})
+	require.Equal(t, 1, constitutionRowCount(t, db))
+
+	require.NoError(t, ls.ensureGenesisConstitution(nil))
+	requireGenesisConstitution(t, &LedgerView{ls: ls})
+	require.Equal(t, 1, constitutionRowCount(t, db))
+}
+
+// TestEnsureGenesisConstitutionKeepsEnactedConstitution proves a constitution
+// added after slot 0 is never replaced by the genesis one, even when it
+// differs from genesis.
+func TestEnsureGenesisConstitutionKeepsEnactedConstitution(t *testing.T) {
+	t.Parallel()
+
+	ls, db := genesisConstitutionTestState(t)
+	enacted := staleGenesisConstitution()
+	enacted.AddedSlot = 5000
+	require.NoError(t, ls.ledgerDB().SetConstitution(enacted, nil))
+
+	require.NoError(t, ls.ensureGenesisConstitution(nil))
+
+	got, err := (&LedgerView{ls: ls}).Constitution()
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Equal(t, "ipfs://stale", got.Anchor.Url)
+	require.Equal(t, 1, constitutionRowCount(t, db))
 }
 
 // constitutionRowCount returns the number of constitution rows db's LedgerDB

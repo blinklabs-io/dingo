@@ -3962,6 +3962,10 @@ func ApplyPoolMinimaPParams(
 	}
 }
 
+// ErrRewardParametersMissing reports that RewardParameters found no epoch row
+// or no persisted protocol parameters for an epoch it reads.
+var ErrRewardParametersMissing = errors.New("reward parameters missing")
+
 func (e *Engine) RewardParameters(
 	txn ledgerdb.Txn,
 	performanceEpoch uint64,
@@ -3980,8 +3984,8 @@ func (e *Engine) RewardParameters(
 	}
 	if performanceEpochRow == nil {
 		return nil, rewards.Parameters{}, fmt.Errorf(
-			"performance epoch %d not found",
-			performanceEpoch,
+			"%w: performance epoch %d not found",
+			ErrRewardParametersMissing, performanceEpoch,
 		)
 	}
 	performanceEraDesc, ok := e.host.EraByID(performanceEpochRow.EraId)
@@ -4004,8 +4008,8 @@ func (e *Engine) RewardParameters(
 	}
 	if performancePParams == nil {
 		return nil, rewards.Parameters{}, fmt.Errorf(
-			"missing pparams for reward performance epoch %d",
-			performanceEpoch,
+			"%w: missing pparams for reward performance epoch %d",
+			ErrRewardParametersMissing, performanceEpoch,
 		)
 	}
 	calculationEpochRow, err := e.ledgerDB().GetEpoch(
@@ -4021,8 +4025,8 @@ func (e *Engine) RewardParameters(
 	}
 	if calculationEpochRow == nil {
 		return nil, rewards.Parameters{}, fmt.Errorf(
-			"reward calculation epoch %d not found",
-			calculationEpoch,
+			"%w: reward calculation epoch %d not found",
+			ErrRewardParametersMissing, calculationEpoch,
 		)
 	}
 	// Most protocol-parameter inputs to the reward calculation come from the

@@ -230,26 +230,23 @@ func (s *syncServiceServer) DumpHistory(
 		)
 	}
 
-	chainIter, err := s.utxorpc.config.LedgerState.GetChainFromPointContext(
+	blocks, next, err := collectDumpHistoryPageConsistent(
 		ctx,
-		startPoint,
-		true,
-	)
-	if err != nil {
-		if errors.Is(err, models.ErrBlockNotFound) {
-			return nil, connect.NewError(
-				connect.CodeNotFound,
-				fmt.Errorf("start_token not on chain: %w", err),
-			)
-		}
-		return nil, s.utxorpc.historyExpiredError(err)
-	}
-	defer chainIter.Cancel()
-
-	blocks, next, err := collectDumpHistoryPage(
+		func() (dumpHistoryIterator, func(), error) {
+			chainIter, err := s.utxorpc.config.LedgerState.
+				GetChainFromPointContext(ctx, startPoint, true)
+			if err != nil {
+				if errors.Is(err, models.ErrBlockNotFound) {
+					return nil, nil, connect.NewError(
+						connect.CodeNotFound,
+						fmt.Errorf("start_token not on chain: %w", err),
+					)
+				}
+				return nil, nil, err
+			}
+			return chainIter, chainIter.Cancel, nil
+		},
 		s.version,
-		ctx,
-		chainIter,
 		maxItems,
 		defaultItems,
 		s.utxorpc.config.MaxHistoryBytes,

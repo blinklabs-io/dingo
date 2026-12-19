@@ -25,6 +25,7 @@ import (
 	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/topology"
 	ouroboros "github.com/blinklabs-io/gouroboros"
+	gouroboros_connection "github.com/blinklabs-io/gouroboros/connection"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
@@ -126,13 +127,15 @@ func (f *usageFixture) addConn(
 	// its client end is the node's side of an outbound one.
 	var conn *ouroboros.Connection
 	if inbound {
-		conn, _ = newGovernorTestConnectionPair(t, ouroboros.ConnectionId{
-			LocalAddr: local, RemoteAddr: remote,
-		}, opts...)
+		conn, _ = newGovernorTestConnectionPair(t, gouroboros_connection.NewConnectionId(
+			local,
+			remote,
+		), opts...)
 	} else {
-		_, conn = newGovernorTestConnectionPair(t, ouroboros.ConnectionId{
-			LocalAddr: remote, RemoteAddr: local,
-		}, opts...)
+		_, conn = newGovernorTestConnectionPair(t, gouroboros_connection.NewConnectionId(
+			remote,
+			local,
+		), opts...)
 	}
 	require.True(t, f.cm.AddConnection(conn, inbound, remoteAddr))
 	return conn.Id()
