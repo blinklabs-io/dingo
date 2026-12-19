@@ -87,8 +87,7 @@ func NewSnarkClosedRegistration(
 	})
 	seen := make(map[string]struct{}, len(all))
 	var kept []SnarkRegistrationParty
-	for i := len(all) - 1; i >= 0; i-- {
-		p := all[i]
+	for _, p := range slices.Backward(all) {
 		if p.SnarkVerificationKey == nil {
 			continue
 		}
