@@ -18,6 +18,7 @@ import (
 	"context"
 	"net"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,7 +31,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const peerDisconnectTestBound = 2 * time.Second
+// peerDisconnectTestBound is a failure bound only: every wait below blocks on
+// an event, and a slow connection close must not fail a correct run.
+const peerDisconnectTestBound = testutil.AsyncWait
 
 func startPeerDisconnectWorkerForTest(t *testing.T, n *Node) {
 	t.Helper()
@@ -51,7 +54,7 @@ func drainPeerDisconnects(t *testing.T, n *Node) {
 		close(done)
 		return nil
 	})
-	testutil.RequireReceive(t, done, 5*time.Second, "queued disconnects to run")
+	testutil.RequireReceive(t, done, peerDisconnectTestBound, "queued disconnects to run")
 }
 
 // requireReturnsOrDump fails with every goroutine's stack when done is not
@@ -74,16 +77,35 @@ func requireReturnsOrDump(t *testing.T, done <-chan struct{}, what string) {
 
 func peerDisconnectManager(t *testing.T, n *Node) <-chan ouroboros.ConnectionId {
 	t.Helper()
+	closed, _ := peerDisconnectManagerChecked(t, n)
+	return closed
+}
+
+// peerDisconnectManagerChecked also reports whether any close ran while
+// networkingCoreMu was held by someone else. A disconnect must run only after
+// the worker has released it, so the close callback finding the lock taken
+// means the close was not deferred.
+func peerDisconnectManagerChecked(
+	t *testing.T,
+	n *Node,
+) (<-chan ouroboros.ConnectionId, *atomic.Bool) {
+	t.Helper()
 	closed := make(chan ouroboros.ConnectionId, 2)
+	closedUnderCoreLock := &atomic.Bool{}
 	n.connManager = connmanager.NewConnectionManager(connmanager.ConnectionManagerConfig{
 		Logger: n.config.logger,
 		ConnClosedOwnerFunc: func(conn *ouroboros.Connection, _ bool, _ error) {
+			if n.networkingCoreMu.TryLock() {
+				n.networkingCoreMu.Unlock()
+			} else {
+				closedUnderCoreLock.Store(true)
+			}
 			closed <- conn.Id()
 		},
 	})
 	t.Cleanup(func() { require.NoError(t, n.connManager.Stop(context.Background())) })
 	startPeerDisconnectWorkerForTest(t, n)
-	return closed
+	return closed, closedUnderCoreLock
 }
 
 func registerPeerDisconnectConnection(
@@ -148,7 +170,7 @@ func requestPeerDisconnectBlock(client *ouroboros.Connection) {
 func TestPeerDisconnectHookDoesNotWaitForNetworkingCoreHolder(t *testing.T) {
 	t.Parallel()
 	n, _ := newMetricsTestNode(t)
-	closed := peerDisconnectManager(t, n)
+	closed, closedUnderCoreLock := peerDisconnectManagerChecked(t, n)
 	connID := newNodeTestConnId(3401)
 	registerPeerDisconnectConnection(t, n, connID, func(ouroboros.ConnectionId) {})
 
@@ -171,17 +193,16 @@ func TestPeerDisconnectHookDoesNotWaitForNetworkingCoreHolder(t *testing.T) {
 		callbackDone,
 		"callback reporting a historic peer while networkingCoreMu is held",
 	)
-	testutil.RequireNoReceive(
-		t,
-		closed,
-		50*time.Millisecond,
-		"disconnect ran while networkingCoreMu was held",
-	)
 
 	locked = false
 	n.networkingCoreMu.Unlock()
-	got := testutil.RequireReceive(t, closed, 5*time.Second, "peer close")
+	got := testutil.RequireReceive(t, closed, peerDisconnectTestBound, "peer close")
 	require.Equal(t, connID, got)
+	require.False(
+		t,
+		closedUnderCoreLock.Load(),
+		"disconnect ran while networkingCoreMu was held",
+	)
 }
 
 // The historicity hook usually reports the connection whose own callback ran
