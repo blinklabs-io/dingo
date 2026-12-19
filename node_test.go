@@ -323,6 +323,41 @@ func TestNewRegistersExternalPluginMetrics(t *testing.T) {
 	require.Error(t, err)
 }
 
+// A plugin metrics registration failure ends New before the EventBus, whose
+// workers nothing could stop, is created.
+func TestNewDoesNotStartTheEventBusWhenPluginMetricsFail(t *testing.T) {
+	t.Parallel()
+	cardanoCfg := newNodeTestCardanoNodeCfg(t)
+	registry := prometheus.NewRegistry()
+	require.NoError(t, registry.Register(prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "dingo_plugin_lifecycle_events_total",
+			Help: "External plugin lifecycle events by plugin and event.",
+		},
+		[]string{"plugin", "event"},
+	)))
+	node, err := New(NewConfig(
+		WithDatabasePath(t.TempDir()),
+		WithCardanoNodeConfig(cardanoCfg),
+		WithNetworkMagic(cardanoCfg.ShelleyGenesis().NetworkMagic),
+		WithPrometheusRegistry(registry),
+		WithListeners(ListenerConfig{
+			ListenNetwork: "tcp",
+			ListenAddress: "127.0.0.1:0",
+		}),
+		WithShutdownTimeout(5*time.Second),
+	))
+	require.ErrorContains(t, err, "register plugin metrics")
+	require.Nil(t, node)
+
+	// The bus registers its collectors when it is created, so a registry
+	// that still accepts one of its names never saw a bus.
+	require.NoError(t, registry.Register(prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{Name: "event_subscribers", Help: "x"},
+		[]string{"type", "kind"},
+	)))
+}
+
 // TestChainsyncConfigCarriesLimitOnPatience pins the composition the live
 // restore/truncate rebuild shares with Run: the configured Limit on Patience
 // and the Genesis gate that decides when it applies.

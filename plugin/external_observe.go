@@ -73,14 +73,23 @@ func (h *Host) SetMetrics(reg prometheus.Registerer) error {
 	}
 	// A second host on the same registry reuses the first one's collectors,
 	// as the node's other metrics do, so both count into the same series.
+	// A failure leaves nothing of this call registered.
+	var registered []prometheus.Collector
+	rollback := func() {
+		for _, c := range registered {
+			reg.Unregister(c)
+		}
+	}
 	for _, c := range []**prometheus.CounterVec{&m.events, &m.failures} {
 		if err := reg.Register(*c); err != nil {
 			are, ok := errors.AsType[prometheus.AlreadyRegisteredError](err)
 			if !ok {
+				rollback()
 				return fmt.Errorf("register plugin metrics: %w", err)
 			}
 			existing, ok := are.ExistingCollector.(*prometheus.CounterVec)
 			if !ok {
+				rollback()
 				return fmt.Errorf(
 					"register plugin metrics: %w: existing collector is %T",
 					err,
@@ -88,7 +97,9 @@ func (h *Host) SetMetrics(reg prometheus.Registerer) error {
 				)
 			}
 			*c = existing
+			continue
 		}
+		registered = append(registered, *c)
 	}
 	h.mu.Lock()
 	h.metrics = m
@@ -154,22 +165,56 @@ type stderrLogger struct {
 	ctx context.Context
 	mu  sync.Mutex
 	buf bytes.Buffer
+	// discard drops the rest of a line already logged truncated.
+	discard bool
 }
+
+// maxStderrLine bounds the partial line held for a plugin that has not yet
+// written its newline. A longer line is logged truncated to this size and the
+// rest of it is dropped, so a plugin cannot grow the host's memory by writing
+// without a newline.
+const maxStderrLine = 64 * 1024
 
 func (l *stderrLogger) Write(p []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.buf.Write(p)
-	for {
-		line, err := l.buf.ReadString('\n')
-		if err != nil {
-			// Keep the partial line for the next write.
-			l.buf.Reset()
-			l.buf.WriteString(line)
-			return len(p), nil
+	rest := p
+	for len(rest) > 0 {
+		nl := bytes.IndexByte(rest, '\n')
+		if l.discard {
+			if nl < 0 {
+				break
+			}
+			l.discard = false
+			rest = rest[nl+1:]
+			continue
 		}
-		l.emit(strings.TrimRight(line, "\r\n"))
+		if nl < 0 {
+			l.discard = !l.hold(rest)
+			break
+		}
+		if l.hold(rest[:nl]) {
+			l.emit(strings.TrimRight(l.buf.String(), "\r\n"))
+			l.buf.Reset()
+		}
+		rest = rest[nl+1:]
 	}
+	return len(p), nil
+}
+
+// hold appends b to the pending line. When the line would exceed
+// maxStderrLine it logs the pending line truncated, clears it and reports
+// false.
+func (l *stderrLogger) hold(b []byte) bool {
+	room := maxStderrLine - l.buf.Len()
+	if len(b) <= room {
+		l.buf.Write(b)
+		return true
+	}
+	l.buf.Write(b[:room])
+	l.emit(strings.TrimRight(l.buf.String(), "\r\n"))
+	l.buf.Reset()
+	return false
 }
 
 // flush logs a final line the plugin wrote without a newline.
@@ -222,20 +267,20 @@ func (l *stderrLogger) emit(line string) {
 // protocol on every collection, with a plugin label. It declares no
 // descriptors because the plugin decides its metrics.
 type scrapeCollector struct {
-	inst *externalInstance
-	// stopped silences the collector once the plugin stops. A collector with
-	// no descriptors is unchecked, and a registry cannot unregister an
-	// unchecked collector, so it stays registered and reports nothing.
-	stopped atomic.Bool
+	// inst is nil once the plugin stops or fails. A collector with no
+	// descriptors is unchecked, and a registry cannot unregister an unchecked
+	// collector, so it stays registered, reports nothing and releases the
+	// instance.
+	inst atomic.Pointer[externalInstance]
 }
 
 func (c *scrapeCollector) Describe(chan<- *prometheus.Desc) {}
 
 func (c *scrapeCollector) Collect(ch chan<- prometheus.Metric) {
-	if c.stopped.Load() {
+	i := c.inst.Load()
+	if i == nil {
 		return
 	}
-	i := c.inst
 	ctx, cancel := context.WithTimeout(context.Background(), i.cfg.KeepaliveTimeout)
 	defer cancel()
 	resp, err := i.control.Metrics(ctx, &pluginrpc.MetricsRequest{})
@@ -280,7 +325,8 @@ func (i *externalInstance) registerMetrics() error {
 	if m == nil {
 		return nil
 	}
-	c := &scrapeCollector{inst: i}
+	c := &scrapeCollector{}
+	c.inst.Store(i)
 	if err := m.registerer.Register(c); err != nil {
 		return fmt.Errorf("register plugin metrics: %w", err)
 	}
@@ -290,6 +336,6 @@ func (i *externalInstance) registerMetrics() error {
 
 func (i *externalInstance) unregisterMetrics() {
 	if i.scrape != nil {
-		i.scrape.stopped.Store(true)
+		i.scrape.inst.Store(nil)
 	}
 }

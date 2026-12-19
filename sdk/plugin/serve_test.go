@@ -328,6 +328,7 @@ func TestNegotiateReturnsManifest(t *testing.T) {
 	}, testImpl("example.widget/v0"))
 	resp, err := sp.client.Negotiate(
 		sp.ctx(t, ""), &pluginrpc.NegotiateRequest{Nonce: []byte("n")},
+		grpc.WaitForReady(true),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -360,7 +361,9 @@ func TestConfigureDeliversConfigAndRequiresToken(t *testing.T) {
 		ConfigJson: []byte(`{"a":1}`),
 		Granted:    &pluginrpc.Permissions{Exec: []string{"/bin/true"}},
 	}
-	_, err := sp.client.Configure(sp.ctx(t, ""), req)
+	_, err := sp.client.Configure(
+		sp.ctx(t, ""), req, grpc.WaitForReady(true),
+	)
 	if status.Code(err) != codes.Unauthenticated {
 		t.Fatalf("Configure without token: %v", err)
 	}
@@ -390,6 +393,7 @@ func TestMetricsRPCReportsCountersAndGauges(t *testing.T) {
 	)
 	resp, err := sp.client.Metrics(
 		sp.ctx(t, sp.token), &pluginrpc.MetricsRequest{},
+		grpc.WaitForReady(true),
 	)
 	if err != nil {
 		t.Fatal(err)

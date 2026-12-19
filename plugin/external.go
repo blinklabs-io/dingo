@@ -609,6 +609,8 @@ func (i *externalInstance) fail(reason string, err error) {
 			return
 		}
 		i.failed(reason, err)
+		// The control connection is dead; stop scraping it before Stop runs.
+		i.unregisterMetrics()
 		i.host.reportFailure(Failure{
 			Capability: i.descriptor.Capability,
 			Provider:   i.descriptor.Name,

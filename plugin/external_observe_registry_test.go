@@ -48,5 +48,33 @@ func TestSetMetricsRejectsAnIncompatibleRegisteredCollector(t *testing.T) {
 	)))
 
 	err := NewHost().SetMetrics(registry)
-	require.ErrorContains(t, err, "register plugin metrics")
+	require.ErrorContains(
+		t, err, "existing collector is *prometheus.GaugeVec",
+	)
+}
+
+// A host that fails to register its second collector leaves its first one
+// unregistered, so the registry is as it was before the call.
+func TestSetMetricsFailureLeavesNothingRegistered(t *testing.T) {
+	t.Parallel()
+
+	registry := prometheus.NewRegistry()
+	require.NoError(t, registry.Register(prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "dingo_plugin_failures_total",
+			Help: "External plugin failures by plugin and reason.",
+		},
+		[]string{"plugin", "reason"},
+	)))
+
+	err := NewHost().SetMetrics(registry)
+	require.ErrorContains(t, err, "existing collector is *prometheus.GaugeVec")
+
+	require.NoError(t, registry.Register(prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "dingo_plugin_lifecycle_events_total",
+			Help: "External plugin lifecycle events by plugin and event.",
+		},
+		[]string{"plugin", "event"},
+	)))
 }

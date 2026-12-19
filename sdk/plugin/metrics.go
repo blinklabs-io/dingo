@@ -41,7 +41,7 @@ type Metrics struct {
 	gauges   map[string]*Gauge
 }
 
-// NewMetrics returns an empty set.
+// NewMetrics returns an empty set. The zero Metrics is also an empty set.
 func NewMetrics() *Metrics {
 	return &Metrics{
 		counters: make(map[string]*Counter),
@@ -89,6 +89,9 @@ func (m *Metrics) Counter(name, help string) *Counter {
 	if _, ok := m.gauges[name]; ok {
 		panic("plugin metric " + name + " is already a gauge")
 	}
+	if m.counters == nil {
+		m.counters = make(map[string]*Counter)
+	}
 	c, ok := m.counters[name]
 	if !ok {
 		c = &Counter{name: name, help: help}
@@ -104,6 +107,9 @@ func (m *Metrics) Gauge(name, help string) *Gauge {
 	defer m.mu.Unlock()
 	if _, ok := m.counters[name]; ok {
 		panic("plugin metric " + name + " is already a counter")
+	}
+	if m.gauges == nil {
+		m.gauges = make(map[string]*Gauge)
 	}
 	g, ok := m.gauges[name]
 	if !ok {

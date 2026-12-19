@@ -525,7 +525,8 @@ listener, and the contract versions must match exactly while the SDK is
 pre-1.0. The host validates the plugin's configuration against its manifest
 schema, narrows its permissions to what the operator allows within the
 manifest, and sends it the result; the plugin's logs and metrics reach the
-node's logger and registry. A plugin that exits or stops answering keepalives is a fatal
+node's logger and registry. The granted permissions are passed to the plugin,
+not enforced: the host does not sandbox the process. A plugin that exits or stops answering keepalives is a fatal
 component failure: the node shuts down through its ordinary path, stopping
 providers in reverse start order. The process is launched through one command
 seam so a sandbox can wrap it. Protocol details are in the

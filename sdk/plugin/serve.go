@@ -18,7 +18,7 @@
 // The node launches the plugin executable and writes one JSON line to its
 // standard input: the control protocol version, the Unix socket path to serve
 // on, and a one-time token. Serve listens on that socket, answers the node's
-// Negotiate, Ping and Stop calls, and rejects any call other than Negotiate
+// Negotiate, Configure, Metrics, Ping and Stop calls, and rejects any call other than Negotiate
 // that does not carry the token. Negotiate is answered without it, because its
 // reply proves to the node that the plugin holds the token. A plugin
 // implements each capability as an ordinary gRPC service defined by that

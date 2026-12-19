@@ -528,6 +528,16 @@ func New(cfg Config) (*Node, error) {
 		metricsRegistration.Rollback()
 		return nil, fmt.Errorf("register metrics: %w", err)
 	}
+	// External plugins' metrics survive a live rebuild: the plugin processes
+	// are not restarted by it, so their collectors register against the
+	// pre-wrap registry. This precedes the EventBus because a failure here
+	// must not leave a started bus behind with no Node to stop it.
+	if n.config.promRegistry != nil {
+		if err := pluginHost.SetMetrics(n.config.promRegistry); err != nil {
+			metricsRegistration.Rollback()
+			return nil, err
+		}
+	}
 	// NewEventBus starts background async-worker goroutines, so create the bus
 	// only after configuration validates. If it were created earlier, a
 	// validation failure would return a nil Node while leaving those goroutines
@@ -550,13 +560,6 @@ func New(cfg Config) (*Node, error) {
 	// wrapper instead, so a live restore/truncate can unregister and
 	// re-register it without a duplicate-collector panic.
 	if n.config.promRegistry != nil {
-		// External plugins' metrics survive a live rebuild: the plugin
-		// processes are not restarted by it, so their collectors register
-		// against the pre-wrap registry.
-		if err := pluginHost.SetMetrics(n.config.promRegistry); err != nil {
-			metricsRegistration.Rollback()
-			return nil, err
-		}
 		n.rebuildableMetrics = newRebuildableRegisterer(n.config.promRegistry)
 		n.config.promRegistry = n.rebuildableMetrics
 	}

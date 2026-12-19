@@ -297,10 +297,12 @@ sandbox the process, which remains the job of the `CommandFunc`.
 
 The host passes the plugin's standard error through its own logger. A JSON
 line with `level` and `msg` keys, as `sdk/plugin.NewLogger` writes, keeps its
-level and attributes; any other line is logged as written. Every record carries
+level and attributes; any other line is logged as written. A line longer than
+64 KiB is logged truncated to that length and the rest of it is dropped. Every record carries
 `plugin`, `plugin_version` and `capability`. A manifest's `Metrics` set
 (`sdk/plugin.NewMetrics`, counters and gauges) is scraped over `Control.Metrics`
-whenever the registry is gathered and re-exported with a `plugin` label
+whenever the registry is gathered, until the plugin stops or fails, and
+re-exported with a `plugin` label
 naming the capability and provider. Call `Host.SetMetrics` to enable this;
 `Node.New` does with the node's registry. The host also counts lifecycle events
 in `dingo_plugin_lifecycle_events_total` (`launch`, `negotiate`, `ready`,
