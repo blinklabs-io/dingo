@@ -16,7 +16,9 @@ package database
 
 import (
 	"context"
+	"math"
 	"testing"
+	"time"
 
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger/alonzo"
@@ -297,4 +299,31 @@ func TestClassicPParamCarriedIntoAlonzoIsTranslated(t *testing.T) {
 		},
 	).(*alonzo.AlonzoProtocolParameters)
 	require.Equal(t, uint(200), got.MinFeeA, "enacted minFeeA")
+}
+
+// Translating into the highest era identifier ends: the era walk must not
+// wrap past it.
+func TestTranslateClassicUpdateToMaxEra(t *testing.T) {
+	t.Parallel()
+	raw := classicUpdate(t, map[uint64]any{15: uint64(1), 17: uint64(34482)})
+	type result struct {
+		out []byte
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		out, err := TranslateClassicUpdate(raw, mary.EraIdMary, math.MaxUint)
+		done <- result{out, err}
+	}()
+	select {
+	case r := <-done:
+		require.NoError(t, r.err)
+		require.Equal(
+			t,
+			classicUpdate(t, map[uint64]any{17: uint64(4310)}),
+			r.out,
+		)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "translation into the highest era did not end")
+	}
 }

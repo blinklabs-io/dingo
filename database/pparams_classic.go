@@ -570,26 +570,25 @@ func TranslateClassicUpdate(raw []byte, from, to uint) ([]byte, error) {
 	if !ok {
 		return raw, nil
 	}
-	for id := from + 1; id <= to; id++ {
-		switch id {
-		case alonzo.EraIdAlonzo:
-			delete(fields, 15)
-		case babbage.EraIdBabbage:
-			delete(fields, 12)
-			delete(fields, 13)
-			if word, ok := fields[17]; ok {
-				var perWord uint64
-				if _, err := cbor.Decode(word, &perWord); err != nil {
-					return nil, fmt.Errorf(
-						"translate coinsPerUTxOWord: %w", err,
-					)
-				}
-				perByte, err := cbor.Encode(perWord / 8)
-				if err != nil {
-					return nil, err
-				}
-				fields[17] = perByte
+	crosses := func(era uint) bool { return from < era && era <= to }
+	if crosses(alonzo.EraIdAlonzo) {
+		delete(fields, 15)
+	}
+	if crosses(babbage.EraIdBabbage) {
+		delete(fields, 12)
+		delete(fields, 13)
+		if word, ok := fields[17]; ok {
+			var perWord uint64
+			if _, err := cbor.Decode(word, &perWord); err != nil {
+				return nil, fmt.Errorf(
+					"translate coinsPerUTxOWord: %w", err,
+				)
 			}
+			perByte, err := cbor.Encode(perWord / 8)
+			if err != nil {
+				return nil, err
+			}
+			fields[17] = perByte
 		}
 	}
 	return cbor.Encode(fields)
