@@ -238,6 +238,37 @@ func TestShutdownClosesAListenerServeNeverRegistered(t *testing.T) {
 	)
 }
 
+// TestShutdownIgnoresAListenerClosedBeforeTheServerShutdown pins the other
+// place an already-closed socket shows up. http.Server.Shutdown closes the
+// listener Serve registered and returns that close error, so a socket closed
+// first (by a teardown racing the bind) makes Shutdown report a closed
+// connection. That is the same expected condition as the listener close that
+// follows it, not a failed stop.
+func TestShutdownIgnoresAListenerClosedBeforeTheServerShutdown(t *testing.T) {
+	t.Parallel()
+	l := newListener()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	srv := &http.Server{ //nolint:gosec // test server
+		Handler: http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}),
+	}
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(ln) }()
+	// A completed request proves Serve has registered the listener, so the
+	// raw close below is what Shutdown's own close then trips over.
+	resp, err := http.Get("http://" + ln.Addr().String() + "/") //nolint:noctx // loopback test request
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	require.NoError(t, ln.Close())
+
+	require.NoError(t, l.shutdownServer(t.Context(), srv, ln, Graceful))
+	// Serve failed its accept on the socket closed under it; only its exit
+	// matters here.
+	<-served
+}
+
 // --- bind ---------------------------------------------------------------
 
 // TestBindReleasesListenerWhenServerAlreadyDetached covers the window between

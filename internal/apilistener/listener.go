@@ -351,6 +351,13 @@ func (l *Listener) shutdownServer(
 	fn ShutdownFunc,
 ) error {
 	err := fn(ctx, srv)
+	// Shutdown returns the close error of the listener Serve registered, so a
+	// socket already closed by a teardown racing the bind surfaces here as
+	// net.ErrClosed. A deadline or cancellation replaces that error instead of
+	// joining it, so this never hides a drain that did not finish.
+	if errors.Is(err, net.ErrClosed) {
+		err = nil
+	}
 	if ln != nil {
 		// Serve closes the listener on its own way out, so an already-closed
 		// listener is the expected case, not a failure.
