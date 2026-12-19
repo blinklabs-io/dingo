@@ -29,6 +29,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/blinklabs-io/plutigo/cek"
@@ -345,28 +346,48 @@ func measureTurboCase(
 			budget:             initial.Sub(&machine.ExBudget),
 		})
 	}
-	// Most run-to-run variation in a peak is added memory: a cycle that
-	// completes late leaves dead values in the gauge, and the first
-	// evaluation in a process also pays for one-time lazy initialization.
-	// The smallest of several peaks drops those, as the fastest samples do
-	// for time. The cost is the one way timing can lower a peak: a short spike
-	// outside the machine's arenas that one run misses is missed in the
-	// result too.
-	var peak uint64
-	for i := range turboPeakRuns {
-		runPeak, err := measureTurboPeakHeap(tc, programBytes)
-		if err != nil {
-			return nil, err
-		}
-		if i == 0 || runPeak < peak {
-			peak = runPeak
-		}
+	peak, err := smallestTurboPeak(turboPeakRuns, func() (uint64, error) {
+		return measureTurboPeakHeap(tc, programBytes)
+	})
+	if err != nil {
+		return nil, err
 	}
 	for i := range measurements {
 		measurements[i].memBytes = peak
 	}
 	return measurements, nil
 }
+
+// smallestTurboPeak returns the smallest of runs peaks from measure, or the
+// first error.
+//
+// Most run-to-run variation in a peak is added memory: a cycle that
+// completes late leaves dead values in the gauge, and the first evaluation
+// in a process also pays for one-time lazy initialization. The smallest of
+// several peaks drops those, as the fastest samples do for time. The cost is
+// the one way timing can lower a peak: a short spike outside the machine's
+// arenas that one run misses is missed in the result too.
+func smallestTurboPeak(
+	runs int,
+	measure func() (uint64, error),
+) (uint64, error) {
+	var peak uint64
+	for i := range runs {
+		runPeak, err := measure()
+		if err != nil {
+			return 0, err
+		}
+		if i == 0 || runPeak < peak {
+			peak = runPeak
+		}
+	}
+	return peak, nil
+}
+
+// turboPeakHeapMu serializes measureTurboPeakHeap. The GC percent and the
+// live heap gauge are process-wide, so two overlapping measurements would
+// restore each other's GC percent and count each other's allocations.
+var turboPeakHeapMu sync.Mutex
 
 // measureTurboPeakHeap evaluates the program once more on a new machine,
 // outside every timed region, and returns the peak live heap the evaluation
@@ -399,8 +420,11 @@ func measureTurboCase(
 //     dead intermediate value to the program.
 //
 // The measurement changes the process GC percent and reads process-wide heap
-// state, so it must not overlap other allocation-heavy work.
+// state. It holds turboPeakHeapMu until the GC percent is restored, but
+// other allocation-heavy work running alongside it still inflates the peak.
 func measureTurboPeakHeap(tc turboCase, programBytes []byte) (uint64, error) {
+	turboPeakHeapMu.Lock()
+	defer turboPeakHeapMu.Unlock()
 	machine := newTurboMachine(tc)
 	program, err := syn.Decode[syn.DeBruijn](programBytes)
 	if err != nil {

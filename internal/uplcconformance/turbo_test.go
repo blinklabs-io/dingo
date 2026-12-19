@@ -18,12 +18,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -34,7 +37,7 @@ import (
 )
 
 func TestMeasureTurboCaseEvaluatesClosureWithoutMaterializingResult(t *testing.T) {
-	t.Parallel()
+	// Not t.Parallel: measures process-wide heap and changes the GC percent.
 	body := "(lam y y)"
 	for range 22 {
 		body = "[(lam x (lam y [x x])) " + body + "]"
@@ -65,7 +68,7 @@ func TestMeasureTurboCaseEvaluatesClosureWithoutMaterializingResult(t *testing.T
 }
 
 func TestGenerateTurboReportMeasuresFlatPrograms(t *testing.T) {
-	t.Parallel()
+	// Not t.Parallel: measures process-wide heap and changes the GC percent.
 	if runtime.GOOS != "linux" {
 		t.Skip("UPLC turbo reports are Linux-only")
 	}
@@ -333,7 +336,7 @@ func TestMakeTurboBenchmarkUsesBestThirtySamples(t *testing.T) {
 }
 
 func TestGenerateTurboReportOmitsFailedBenchmarks(t *testing.T) {
-	t.Parallel()
+	// Not t.Parallel: measures process-wide heap and changes the GC percent.
 	if runtime.GOOS != "linux" {
 		t.Skip("UPLC turbo reports are Linux-only")
 	}
@@ -418,7 +421,7 @@ func writeTurboTestProgram(path string, program []byte) error {
 }
 
 func TestWriteTurboReportOmitsFailedProgramFromPartialReport(t *testing.T) {
-	t.Parallel()
+	// Not t.Parallel: measures process-wide heap and changes the GC percent.
 	if runtime.GOOS != "linux" {
 		t.Skip("UPLC turbo reports are Linux-only")
 	}
@@ -506,17 +509,6 @@ func measureTurboMemory(t *testing.T, body string) []turboSample {
 	return samples
 }
 
-func requireSameMemory(t *testing.T, samples []turboSample) {
-	t.Helper()
-	for _, sample := range samples[1:] {
-		if sample.memBytes != samples[0].memBytes {
-			t.Fatalf("samples disagree on memory: %+v", samples)
-		}
-	}
-}
-
-// The memory metric follows the process heap, which other tests in the
-// package would perturb, so these two tests never run in parallel.
 func TestMeasureTurboCaseMemoryExcludesTransientGarbage(t *testing.T) {
 	// Not t.Parallel: measures process-wide heap and changes the GC percent.
 	// 3^(2^18) is about 52 KiB; each square allocates ~100 KiB that is dead
@@ -533,7 +525,6 @@ func TestMeasureTurboCaseMemoryExcludesTransientGarbage(t *testing.T) {
 	if got > 1<<20 {
 		t.Fatalf("memory = %d bytes, want live heap (< 1 MiB) not cumulative allocation", got)
 	}
-	requireSameMemory(t, samples)
 }
 
 func TestMeasureTurboCaseMemoryCountsLiveData(t *testing.T) {
@@ -554,7 +545,6 @@ func TestMeasureTurboCaseMemoryCountsLiveData(t *testing.T) {
 	if got < 3<<20 {
 		t.Fatalf("memory = %d bytes, want at least the ~4 MiB kept live", got)
 	}
-	requireSameMemory(t, samples)
 }
 
 // recursionBody returns a program body that sums depth..0 by non-tail
@@ -577,7 +567,6 @@ func TestMeasureTurboCaseMemoryCountsMachineArenas(t *testing.T) {
 	if got < 512<<10 {
 		t.Fatalf("memory = %d bytes, want the arena memory a fresh evaluation needs", got)
 	}
-	requireSameMemory(t, samples)
 }
 
 func TestMeasureTurboPeakHeapIgnoresPooledArenas(t *testing.T) {
@@ -635,5 +624,86 @@ func TestMeasureTurboCaseMemoryCountsEvaluationShorterThanCycle(t *testing.T) {
 		if got := samples[0].memBytes; got < 128<<10 {
 			t.Fatalf("memory = %d bytes, want the arenas still held after evaluation", got)
 		}
+	}
+}
+
+func TestSmallestTurboPeak(t *testing.T) {
+	t.Parallel()
+	errMeasure := errors.New("measure failed")
+	tests := []struct {
+		name    string
+		peaks   []uint64
+		errAt   int
+		want    uint64
+		wantErr bool
+	}{
+		{name: "smallest is not first or last", peaks: []uint64{5, 3, 9}, errAt: -1, want: 3},
+		{name: "smallest is last", peaks: []uint64{7, 8, 2}, errAt: -1, want: 2},
+		{name: "all equal", peaks: []uint64{4, 4, 4}, errAt: -1, want: 4},
+		{name: "zero peak", peaks: []uint64{6, 0, 1}, errAt: -1, want: 0},
+		{name: "error stops the runs", peaks: []uint64{5, 3, 9}, errAt: 1, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			calls := 0
+			got, err := smallestTurboPeak(len(tt.peaks), func() (uint64, error) {
+				i := calls
+				calls++
+				if i == tt.errAt {
+					return 0, errMeasure
+				}
+				return tt.peaks[i], nil
+			})
+			if tt.wantErr {
+				if !errors.Is(err, errMeasure) {
+					t.Fatalf("err = %v, want %v", err, errMeasure)
+				}
+				if calls != tt.errAt+1 {
+					t.Fatalf("measured %d times, want to stop after the error", calls)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tt.want {
+				t.Fatalf("smallest peak = %d, want %d", got, tt.want)
+			}
+			if calls != len(tt.peaks) {
+				t.Fatalf("measured %d times, want %d", calls, len(tt.peaks))
+			}
+		})
+	}
+}
+
+func TestMeasureTurboPeakHeapRestoresGCPercentUnderConcurrency(t *testing.T) {
+	// Not t.Parallel: measures process-wide heap and changes the GC percent.
+	// Overlapping measurements each save the GC percent the other set, so the
+	// last to restore leaves the process at 1 unless they are serialized.
+	const want = 137
+	original := debug.SetGCPercent(want)
+	t.Cleanup(func() { debug.SetGCPercent(original) })
+	tc := turboCase{version: lang.LanguageVersionV2, protocolMajor: 8}
+	flat := flatForBody(t, recursionBody(300))
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for range 8 {
+		wg.Go(func() {
+			for range 5 {
+				if _, err := measureTurboPeakHeap(tc, flat); err != nil {
+					errs <- err
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	if got := debug.SetGCPercent(want); got != want {
+		t.Fatalf("GC percent after concurrent measurements = %d, want %d", got, want)
 	}
 }
