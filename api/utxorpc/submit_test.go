@@ -2403,17 +2403,23 @@ func TestWaitForTxLooksUpEveryReferenceInOneBatch(t *testing.T) {
 // A pattern field whose bytes cannot equal any address component, such as a
 // payment or delegation part that is not 28 bytes or an exact address that
 // does not decode, is a plain non-match as in cardano-node's
-// matchesAddressPatternBytes, so not() of it matches.
+// matchesAddressPatternBytes, so not() of it matches. It stays a non-match
+// when an input cannot be resolved, since no output could match it.
 func TestMatchesTxPattern_MalformedAddressBytesDoNotMatch(t *testing.T) {
 	t.Parallel()
 	addrA := txPatternMustAddr(t, txPatternAddrA)
 	u := txPatternTestUtxorpc(t)
+	unresolved := []common.TransactionInput{
+		&txPatternTestInput{id: common.Blake2b256{0x05}, idx: 0},
+	}
 	tx := &txPatternTestTx{
+		inputs:   unresolved,
+		consumed: unresolved,
 		outs:     []common.TransactionOutput{&txPatternTestOutput{addr: addrA}},
 		produced: txPatternProduced(common.Blake2b256{}, &txPatternTestOutput{addr: addrA}),
 	}
 	lookup := func(gledger.TransactionInput) (gledger.TransactionOutput, error) {
-		return nil, errors.New("no inputs")
+		return nil, errors.New("input not resolved")
 	}
 	short := bytes.Repeat([]byte{0x01}, common.AddressHashSize-1)
 	long := bytes.Repeat([]byte{0x01}, common.AddressHashSize+1)
@@ -2438,6 +2444,9 @@ func TestMatchesTxPattern_MalformedAddressBytesDoNotMatch(t *testing.T) {
 			{"has_address", &cardano.TxPattern{HasAddress: tt.ap}},
 			{"produces", &cardano.TxPattern{
 				Produces: &cardano.TxOutputPattern{Address: tt.ap},
+			}},
+			{"consumes", &cardano.TxPattern{
+				Consumes: &cardano.TxOutputPattern{Address: tt.ap},
 			}},
 		} {
 			t.Run(tt.name+"/"+pt.name, func(t *testing.T) {
