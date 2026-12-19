@@ -262,7 +262,9 @@ func (sc *SlotClock) waitUntil(ctx context.Context, target time.Time) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-timer.C:
-		return nil
+		// With both channels ready the select may take the timer; a canceled
+		// wait must not report that the target was reached.
+		return ctx.Err()
 	}
 }
 

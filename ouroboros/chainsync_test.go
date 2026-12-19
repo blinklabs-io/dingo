@@ -1043,24 +1043,23 @@ func TestChainsyncObserverAwaitReplyReachesSelectionOnly(t *testing.T) {
 	)
 }
 
-func TestChainsyncFarFutureDropHasNoStateOrConnectionPenalty(t *testing.T) {
+func TestChainsyncFarFutureDisconnectsBeforeStateMutation(t *testing.T) {
 	t.Parallel()
 
 	bus := event.NewEventBus(nil, nil)
 	t.Cleanup(bus.Close)
 	_, ledgerCh := bus.Subscribe(ledger.ChainsyncEventType)
 	_, observedCh := bus.Subscribe(chainselection.PeerTipUpdateEventType)
-	_, recycleCh := bus.Subscribe(ledger.ConnectionRecycleRequestedEventType)
+	_, resyncCh := bus.Subscribe(event.ChainsyncResyncEventType)
 
 	cfg := dchainsync.DefaultConfig()
 	cfg.HeaderSyncStrategy = dchainsync.HeaderSyncStrategyParallel
 	state := dchainsync.NewStateWithConfig(bus, nil, cfg)
-	droppedConn := newTestConnId("127.0.0.1:6000", "10.0.0.1:3001")
+	connID := newTestConnId("127.0.0.1:6000", "10.0.0.1:3001")
 	honestConn := newTestConnId("127.0.0.1:6000", "10.0.0.2:3001")
-	require.True(t, state.AddClientConnId(droppedConn))
+	require.True(t, state.AddClientConnId(connID))
 	require.True(t, state.AddClientConnId(honestConn))
 
-	onset := time.Now().Add(time.Minute)
 	o := newOuroboros(OuroborosConfig{
 		EventBus: bus,
 		ChainsyncIngressEligible: func(ouroboros.ConnectionId) bool {
@@ -1068,20 +1067,14 @@ func TestChainsyncFarFutureDropHasNoStateOrConnectionPenalty(t *testing.T) {
 		},
 	})
 	o.chainsyncState = state
-	dropFuture := true
 	o.chainsyncHeaderAdmission = func(
 		_ context.Context,
 		e ledger.ChainsyncEvent,
 	) (bool, error) {
-		return e.ConnectionId != droppedConn || !dropFuture, nil
-	}
-	o.chainsyncHeaderSlotTime = func(uint64) (time.Time, error) {
-		return onset, nil
-	}
-	var scheduled func()
-	o.chainsyncScheduleAt = func(_ time.Time, fn func()) func() {
-		scheduled = fn
-		return func() {}
+		if e.ConnectionId == connID {
+			return false, ledger.ErrChainsyncHeaderExceedsClockSkew
+		}
+		return true, nil
 	}
 
 	header := newTestBlockHeader(100, 1, 0xaa)
@@ -1089,31 +1082,25 @@ func TestChainsyncFarFutureDropHasNoStateOrConnectionPenalty(t *testing.T) {
 		Point:       ocommon.NewPoint(100, header.Hash().Bytes()),
 		BlockNumber: 1,
 	}
-	require.NoError(t, o.chainsyncClientRollForwardAt(
-		ochainsync.CallbackContext{ConnectionId: droppedConn},
+	err := o.chainsyncClientRollForwardAt(
+		ochainsync.CallbackContext{ConnectionId: connID},
 		0,
 		header,
 		tip,
 		time.Now(),
-	))
-	droppedClient := state.GetTrackedClient(droppedConn)
-	require.NotNil(t, droppedClient)
-	require.Equal(t, uint64(0), droppedClient.Cursor.Slot)
+	)
+	require.ErrorIs(t, err, ledger.ErrChainsyncHeaderExceedsClockSkew)
+	client := state.GetTrackedClient(connID)
+	require.NotNil(t, client)
+	require.Equal(t, uint64(0), client.Cursor.Slot)
 	_, _, found := state.LookupObservedHeader(
-		droppedConn,
+		connID,
 		header.Hash().Bytes(),
 	)
 	require.False(t, found)
-	testutil.RequireNoReceive(t, observedCh, 50*time.Millisecond,
-		"dropped header must not update observed tip")
-	testutil.RequireNoReceive(t, ledgerCh, 50*time.Millisecond,
-		"dropped header must not reach the ledger")
-	testutil.RequireNoReceive(t, recycleCh, 50*time.Millisecond,
-		"ambiguous clock skew must not recycle the peer")
-	require.NotNil(t, scheduled)
 
-	// The dropped point must not enter cross-peer dedup: another admitted peer
-	// can still publish the same point as new.
+	// The rejected point must not enter cross-peer dedup: another admitted
+	// peer still publishes the same point as new.
 	require.NoError(t, o.chainsyncClientRollForwardAt(
 		ochainsync.CallbackContext{ConnectionId: honestConn},
 		0,
@@ -1125,63 +1112,76 @@ func TestChainsyncFarFutureDropHasNoStateOrConnectionPenalty(t *testing.T) {
 		t,
 		ledgerCh,
 		time.Second,
-		"same point from admitted peer must not be deduplicated",
+		"same point from an admitted peer must not be deduplicated",
 	)
 	require.Equal(t, honestConn,
 		ledgerEvent.Data.(ledger.ChainsyncEvent).ConnectionId)
-
-	// Even after the clock recovers, withhold later headers until the timer's
-	// re-intersection has stopped the old protocol. Otherwise its remote cursor
-	// can advance across the deliberately dropped point and preserve the gap.
-	dropFuture = false
-	header101 := newTestBlockHeader(101, 2, 0xab)
-	require.NoError(t, o.chainsyncClientRollForwardAt(
-		ochainsync.CallbackContext{ConnectionId: droppedConn},
-		0,
-		header101,
-		ochainsync.Tip{},
-		time.Now(),
-	))
-	droppedClient = state.GetTrackedClient(droppedConn)
-	require.NotNil(t, droppedClient)
-	require.Equal(t, uint64(0), droppedClient.Cursor.Slot)
-	scheduled()
-	header102 := newTestBlockHeader(102, 3, 0xac)
-	require.NoError(t, o.chainsyncClientRollForwardAt(
-		ochainsync.CallbackContext{ConnectionId: droppedConn},
-		0,
-		header102,
-		ochainsync.Tip{},
-		time.Now(),
-	))
-	droppedClient = state.GetTrackedClient(droppedConn)
-	require.NotNil(t, droppedClient)
-	require.Equal(t, uint64(0), droppedClient.Cursor.Slot)
-
-	// The production resync handler closes the connection, and connection
-	// teardown clears the marker. Simulate that boundary and prove a
-	// replacement stream can advance.
-	o.cancelFutureHeaderResync(droppedConn)
-	header103 := newTestBlockHeader(103, 4, 0xad)
-	require.NoError(t, o.chainsyncClientRollForwardAt(
-		ochainsync.CallbackContext{ConnectionId: droppedConn},
-		0,
-		header103,
-		ochainsync.Tip{},
-		time.Now(),
-	))
-	acceptedEvent := testutil.RequireReceive(
+	// Events on one bus type arrive in publish order, so the first event on
+	// each channel being the admitted peer's shows the rejected header
+	// published nothing earlier.
+	observedEvent := testutil.RequireReceive(
 		t,
-		ledgerCh,
+		observedCh,
 		time.Second,
-		"restarted stream header admission",
+		"the admitted peer's header must update the observed tip",
 	)
-	acceptedHeader := acceptedEvent.Data.(ledger.ChainsyncEvent)
-	require.NotNil(t, acceptedHeader.PeerTipAdmission)
-	acceptedHeader.PeerTipAdmission(true)
-	droppedClient = state.GetTrackedClient(droppedConn)
-	require.NotNil(t, droppedClient)
-	require.Equal(t, uint64(103), droppedClient.Cursor.Slot)
+	require.Equal(t, honestConn,
+		observedEvent.Data.(chainselection.PeerTipUpdateEvent).ConnectionId)
+	select {
+	case ev := <-resyncCh:
+		t.Fatalf("unexpected resync after the exchange: %v", ev)
+	default:
+	}
+}
+
+// The skew check runs before the header is recorded in the session history or
+// reported to the idle-proof observer.
+func TestChainsyncFarFutureHeaderIsRefusedBeforeRecording(t *testing.T) {
+	t.Parallel()
+
+	bus := event.NewEventBus(nil, nil)
+	t.Cleanup(bus.Close)
+	cfg := dchainsync.DefaultConfig()
+	state := dchainsync.NewStateWithConfig(bus, nil, cfg)
+	connID := newTestConnId("127.0.0.1:6000", "10.0.0.1:3001")
+	require.True(t, state.AddClientConnId(connID))
+
+	observed := 0
+	o := newOuroboros(OuroborosConfig{
+		EventBus: bus,
+		ChainsyncIngressEligible: func(ouroboros.ConnectionId) bool {
+			return true
+		},
+		ChainsyncObserveRollForward: func(
+			ouroboros.ConnectionId,
+			ocommon.Point,
+		) {
+			observed++
+		},
+	})
+	o.chainsyncState = state
+	o.chainsyncHeaderClockSkew = func(
+		context.Context,
+		ledger.ChainsyncEvent,
+	) error {
+		return ledger.ErrChainsyncHeaderExceedsClockSkew
+	}
+
+	header := newTestBlockHeader(100, 1, 0xaa)
+	err := o.chainsyncClientRollForwardAt(
+		ochainsync.CallbackContext{ConnectionId: connID},
+		0,
+		header,
+		ochainsync.Tip{
+			Point:       ocommon.NewPoint(100, header.Hash().Bytes()),
+			BlockNumber: 1,
+		},
+		time.Now(),
+	)
+	require.ErrorIs(t, err, ledger.ErrChainsyncHeaderExceedsClockSkew)
+	_, recorded := state.ClientProtocolPoint(connID)
+	require.False(t, recorded, "header was recorded before skew admission")
+	require.Zero(t, observed, "idle-proof observer saw a refused header")
 }
 
 func TestFutureHeaderResyncCoalescesEarliestOnset(t *testing.T) {
