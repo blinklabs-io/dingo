@@ -109,7 +109,7 @@ func TestBlockNumbersDifferFromStorageIDs(t *testing.T) {
 			{3, false, 30, math.MaxUint32},
 			{99, false, 40, math.MaxUint32},
 		} {
-			bound, ok, err := adapter.resolveBlockRangeBound(
+			bound, ok, err := adapter.resolveBoundInOwnTxn(
 				ctx,
 				&BlockRangePosition{Block: tc.number, Index: &index},
 				tc.lower,
@@ -167,7 +167,7 @@ func TestRangeBoundsStopAtAppliedTipBeforePrefetchedEBB(t *testing.T) {
 		BlockNumber: 1,
 	})
 	for _, number := range []uint64{1, 99} {
-		bound, ok, err := adapter.resolveBlockRangeBound(
+		bound, ok, err := adapter.resolveBoundInOwnTxn(
 			context.Background(),
 			&BlockRangePosition{Block: number},
 			false,
@@ -195,7 +195,7 @@ func TestRangeBoundsRequireAnAppliedTip(t *testing.T) {
 		),
 	)
 	for _, lower := range []bool{false, true} {
-		bound, ok, err := adapter.resolveBlockRangeBound(
+		bound, ok, err := adapter.resolveBoundInOwnTxn(
 			context.Background(),
 			&BlockRangePosition{Block: 0},
 			lower,
@@ -208,7 +208,7 @@ func TestRangeBoundsRequireAnAppliedTip(t *testing.T) {
 		Point:       ocommon.NewPoint(20, fill32(2)),
 		BlockNumber: 0,
 	})
-	_, _, err := adapter.resolveBlockRangeBound(
+	_, _, err := adapter.resolveBoundInOwnTxn(
 		context.Background(),
 		&BlockRangePosition{Block: 0},
 		false,
