@@ -131,9 +131,12 @@ func TestCostModelsNamedKeepModelOrder(t *testing.T) {
 			values = append(values, value)
 		}
 		expectDelim('}')
-		names := costModelParamNames(map[string]uint{
-			"PlutusV1": 0, "PlutusV2": 1, "PlutusV3": 2,
-		}[language])
+		names := map[string][]string{
+			"PlutusV1": lang.CostModelParamNamesV1,
+			"PlutusV2": lang.CostModelParamNamesV2,
+			"PlutusV3": lang.CostModelParamNamesV3,
+		}[language]
+		require.NotEmpty(t, names, "%s has no canonical parameter names", language)
 		want := append(slices.Clone(names), strconv.Itoa(len(names)))
 		assert.Equal(t, want, keys, "%s parameter order", language)
 		for i, value := range values {
