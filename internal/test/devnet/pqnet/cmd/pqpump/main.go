@@ -50,7 +50,7 @@ func main() {
 	flag.IntVar(&cfg.payload, "payload", 0, "bytes of metadata added to every transaction")
 	flag.StringVar(
 		&cfg.nodes, "nodes", "pool1,pool2,pool3,relay",
-		"comma-separated nodes; each is sock/NAME.socket in the run directory",
+		"comma-separated nodes: NAME dials sock/NAME.socket in the run directory, NAME=HOST:PORT dials that node-to-client TCP address",
 	)
 	flag.DurationVar(
 		&cfg.wait, "wait", 150*time.Second,

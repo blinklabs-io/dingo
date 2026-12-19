@@ -59,6 +59,14 @@
 #           zstd to logs/NAME.out.zst (1). Complete tracing writes several
 #           kilobytes of spans per transaction, about 11 MB/s per node at
 #           1,000 tx/s; zstd shrinks that about 35-fold for about 1.5% of a core.
+#   -M BYTES mempool capacity of every node (default 0: Dingo's default, 1 MiB
+#           or 25 MiB with -l 1). Set it to at least twice -X when overloading
+#           large blocks, or the mempool holds less than the next two blocks.
+#   -E ADDR serve each node's node-to-client protocol on ADDR at its private
+#           port (BASE_PORT+20+index) and start no pump here, so pqpump can
+#           load the nodes from another machine with -nodes NAME=ADDR:PORT;
+#           -r, -W and -N are then only recorded. Without it the private port
+#           listens on loopback.
 #   -B BINDIR use prebuilt dingo, pqpump and pqnet binaries from BINDIR instead
 #           of building them, for a host without Go. BINDIR/build.env sets
 #           COMMIT, DIRTY and GO_VERSION for run.json. The generator still
@@ -123,11 +131,13 @@ TACHYS=0
 MAX_BLOCK_BODY_SIZE=0
 PUMP_WORKERS=1
 PUMP_LANES=32
+MEMPOOL_CAPACITY=0
+NTC_BIND_ADDR=""
 COMPRESS_LOGS=0
 SCRAPE_INTERVAL=10
 SAMPLE_INTERVAL=5
 
-while getopts "d:p:t:q:l:V:r:f:k:e:b:m:B:K:R:C:o:T:X:W:N:Z:" opt; do
+while getopts "d:p:t:q:l:V:r:f:k:e:b:m:B:K:R:C:o:T:X:W:N:Z:M:E:" opt; do
 	case "${opt}" in
 	d) RUN_DIR="${OPTARG}" ;;
 	p) BASE_PORT="${OPTARG}" ;;
@@ -151,6 +161,8 @@ while getopts "d:p:t:q:l:V:r:f:k:e:b:m:B:K:R:C:o:T:X:W:N:Z:" opt; do
 	W) PUMP_WORKERS="${OPTARG}" ;;
 	N) PUMP_LANES="${OPTARG}" ;;
 	Z) COMPRESS_LOGS="${OPTARG}" ;;
+	M) MEMPOOL_CAPACITY="${OPTARG}" ;;
+	E) NTC_BIND_ADDR="${OPTARG}" ;;
 	*) exit 2 ;;
 	esac
 done
@@ -222,6 +234,14 @@ if [[ "${COMPRESS_LOGS}" == 1 ]] && ! command -v zstd >/dev/null; then
 fi
 if ! [[ "${MAX_BLOCK_BODY_SIZE}" =~ ^[0-9]+$ ]]; then
 	echo "run.sh: -X takes a size in bytes" >&2
+	exit 2
+fi
+if ! [[ "${MEMPOOL_CAPACITY}" =~ ^[0-9]+$ ]]; then
+	echo "run.sh: -M takes a byte count" >&2
+	exit 2
+fi
+if [[ -n "${NTC_BIND_ADDR}" && ! "${NTC_BIND_ADDR}" =~ ^[0-9A-Fa-f.:]+$ ]]; then
+	echo "run.sh: -E takes an IP address" >&2
 	exit 2
 fi
 if ! [[ "${PUMP_WORKERS}" =~ ^[1-9][0-9]*$ && "${PUMP_LANES}" =~ ^[1-9][0-9]*$ ]]; then
@@ -376,8 +396,13 @@ start_node() {
 		zstd -q -1 -T1 <"${stdout}" >"${RUN_DIR}/logs/${name}.out.zst" &
 		zpids+=("$!")
 	fi
-	env "${env_args[@]}" "${RUN_DIR}/bin/dingo" serve "${consensus_args[@]}" \
+	local config_args=()
+	if ((MEMPOOL_CAPACITY > 0)); then
+		config_args=(--config "${RUN_DIR}/dingo.yaml")
+	fi
+	env "${env_args[@]}" "${RUN_DIR}/bin/dingo" "${config_args[@]}" serve "${consensus_args[@]}" \
 		--bind-addr 127.0.0.1 \
+		--private-bind-addr "${NTC_BIND_ADDR:-127.0.0.1}" \
 		--port "${port}" \
 		--private-port "$((BASE_PORT + 20 + index))" \
 		--metrics-port "$((BASE_PORT + 40 + index))" \
@@ -407,6 +432,8 @@ write_run_json() {
   "max_block_body_size": ${MAX_BLOCK_BODY_SIZE},
   "pump_workers": ${PUMP_WORKERS},
   "pump_lanes": ${PUMP_LANES},
+  "pump_remote": $(if [[ -n "${NTC_BIND_ADDR}" ]]; then echo true; else echo false; fi),
+  "mempool_capacity": ${MEMPOOL_CAPACITY},
   "compressed_logs": $(as_bool "${COMPRESS_LOGS}"),
   "slots_per_kes_period": ${SLOTS_PER_KES_PERIOD},
   "rotate_kes_period": ${ROTATE_KES_PERIOD},
@@ -465,6 +492,10 @@ sampler() {
 START_LOAD="$(cut -d' ' -f1-3 /proc/loadavg)"
 write_run_json ""
 
+if ((MEMPOOL_CAPACITY > 0)); then
+	printf 'plugins:\n  mempool:\n    config:\n      capacity: %s\n' \
+		"${MEMPOOL_CAPACITY}" >"${RUN_DIR}/dingo.yaml"
+fi
 start_node pool1 1 pool1 true
 start_node pool2 2 pool2 true
 start_node pool3 3 pool3 true
@@ -474,7 +505,7 @@ echo "run directory: ${RUN_DIR}"
 sampler &
 helpers+=("$!")
 PUMP_PID=""
-if [[ "${RATE}" != 0 && "${RATE}" != 0.0 ]]; then
+if [[ -z "${NTC_BIND_ADDR}" && "${RATE}" != 0 && "${RATE}" != 0.0 ]]; then
 	# The pump waits for the first block itself, so start it with the nodes.
 	"${RUN_DIR}/bin/pqpump" -dir "${RUN_DIR}" -rate "${RATE}" \
 		-workers "${PUMP_WORKERS}" -lanes "${PUMP_LANES}" \

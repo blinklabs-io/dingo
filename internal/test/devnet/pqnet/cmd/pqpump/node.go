@@ -20,6 +20,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"path/filepath"
+	"strings"
 	"time"
 
 	ouroboros "github.com/blinklabs-io/gouroboros"
@@ -30,9 +32,29 @@ import (
 
 // nodeConn is a node-to-client connection to one node.
 type nodeConn struct {
-	socket string
-	magic  uint32
-	conn   *ouroboros.Connection
+	network string
+	address string
+	magic   uint32
+	conn    *ouroboros.Connection
+}
+
+// nodeEndpoint reads one -nodes entry: NAME dials the node's socket in the
+// run directory, and NAME=HOST:PORT dials its node-to-client TCP port, so the
+// pump can run on another machine than the nodes it loads.
+func nodeEndpoint(dir, spec string, magic uint32) (string, *nodeConn) {
+	if name, addr, ok := strings.Cut(spec, "="); ok {
+		return name, &nodeConn{network: "tcp", address: addr, magic: magic}
+	}
+	return spec, &nodeConn{
+		network: "unix",
+		address: filepath.Join(dir, "sock", spec+".socket"),
+		magic:   magic,
+	}
+}
+
+// clone returns an unconnected connection to the same node.
+func (n *nodeConn) clone() *nodeConn {
+	return &nodeConn{network: n.network, address: n.address, magic: n.magic}
 }
 
 func (n *nodeConn) connect(ctx context.Context) error {
@@ -45,7 +67,7 @@ func (n *nodeConn) connect(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := conn.DialTimeout("unix", n.socket, 5*time.Second); err != nil {
+	if err := conn.DialTimeout(n.network, n.address, 5*time.Second); err != nil {
 		_ = conn.Close(context.WithoutCancel(ctx))
 		return err
 	}

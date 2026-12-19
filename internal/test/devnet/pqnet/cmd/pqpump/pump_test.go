@@ -35,3 +35,22 @@ func TestDistributeLanesKeepsUnchainedOutputsOnTheFirstNode(t *testing.T) {
 		}
 	}
 }
+
+func TestNodeEndpointDialsTheSocketOrTheGivenAddress(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		spec, name, network, address string
+	}{
+		{"pool1", "pool1", "unix", "/run/x/sock/pool1.socket"},
+		{"pool2=192.0.2.7:6222", "pool2", "tcp", "192.0.2.7:6222"},
+	} {
+		name, conn := nodeEndpoint("/run/x", tc.spec, 42)
+		if name != tc.name || conn.network != tc.network ||
+			conn.address != tc.address || conn.magic != 42 {
+			t.Errorf(
+				"%s: got %s %s %s magic %d",
+				tc.spec, name, conn.network, conn.address, conn.magic,
+			)
+		}
+	}
+}

@@ -82,12 +82,10 @@ func run(ctx context.Context, cfg pumpConfig) error {
 		return err
 	}
 	p := &pump{cfg: cfg, net: n, samples: map[string]bool{}}
-	for name := range strings.SplitSeq(cfg.nodes, ",") {
+	for spec := range strings.SplitSeq(cfg.nodes, ",") {
+		name, conn := nodeEndpoint(cfg.dir, spec, n.magic)
 		p.names = append(p.names, name)
-		p.conns = append(p.conns, &nodeConn{
-			socket: filepath.Join(cfg.dir, "sock", name+".socket"),
-			magic:  n.magic,
-		})
+		p.conns = append(p.conns, conn)
 	}
 	p.lanes = make([][]utxo, len(p.conns))
 	defer func() {
@@ -139,7 +137,7 @@ func run(ctx context.Context, cfg pumpConfig) error {
 			// beyond the first needs a connection of its own to overlap them.
 			conn := p.conns[i]
 			if w > 0 {
-				conn = &nodeConn{socket: conn.socket, magic: n.magic}
+				conn = conn.clone()
 				defer conn.close(ctx)
 			}
 			wg.Go(func() { p.worker(ctx, i, conn) })
@@ -335,7 +333,7 @@ func (p *pump) worker(ctx context.Context, idx int, conn *nodeConn) {
 // resyncLoop rebuilds the lanes from the ledger after an input was refused,
 // which means the pump's own view of the outputs drifted from the chain.
 func (p *pump) resyncLoop(ctx context.Context) {
-	conn := &nodeConn{socket: p.conns[0].socket, magic: p.net.magic}
+	conn := p.conns[0].clone()
 	defer conn.close(ctx)
 	for {
 		select {
