@@ -4073,6 +4073,8 @@ func (ls *LedgerState) handleEventChainsyncRollback(
 					// equipped to interpret.
 					return ls.handleMithrilBoundaryRollback(e, pending)
 				}
+				ls.resetChainsyncResyncState(pending)
+
 				return fmt.Errorf(
 					"reconcile primary chain and ledger after over-K rollback: %w",
 					reconcileErr,
@@ -7022,6 +7024,8 @@ func (ls *LedgerState) tryResolveForkPinned(
 				if errors.Is(reconcileErr, ErrRollbackExceedsMithrilBoundary) {
 					return true, ls.handleMithrilBoundaryRollback(e, pending)
 				}
+				ls.resetChainsyncResyncState(pending)
+
 				return false, fmt.Errorf(
 					"reconcile primary chain and ledger after over-K fork resolution: %w",
 					reconcileErr,
