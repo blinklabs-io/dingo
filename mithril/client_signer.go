@@ -31,6 +31,11 @@ type AggregatorSigner struct {
 	VerificationKeySignature string `json:"verification_key_signature,omitempty"`
 	OperationalCertificate   string `json:"operational_certificate,omitempty"`
 	KESPeriod                uint64 `json:"kes_period"`
+	// The SNARK key, its KES signature and its proof of bound possession are
+	// registered from the Lagrange era; earlier registrations omit them.
+	VerificationKeySnark          string `json:"verification_key_for_snark,omitempty"`
+	VerificationKeySignatureSnark string `json:"verification_key_signature_for_snark,omitempty"`
+	ProofOfBoundPossessionSnark   string `json:"proof_of_bound_possession_for_snark,omitempty"`
 }
 
 // EpochSettings holds the aggregator's signer sets for an epoch: the signers
@@ -73,6 +78,27 @@ func MithrilStakeDistributionEntityType(epoch uint64) SignedEntityType {
 				strconv.FormatUint(epoch, 10) + `}`,
 		),
 	}
+}
+
+// AggregatorStatus holds the part of the aggregator's status the signer
+// reads: the Mithril era it runs.
+type AggregatorStatus struct {
+	MithrilEra string `json:"mithril_era"`
+}
+
+// Mithril eras an aggregator reports.
+const (
+	MithrilEraPythagoras = "pythagoras"
+	MithrilEraLagrange   = "lagrange"
+)
+
+// GetStatus retrieves the aggregator's status. Corresponds to GET /status.
+func (c *Client) GetStatus(ctx context.Context) (*AggregatorStatus, error) {
+	var ret AggregatorStatus
+	if err := c.getJSON(ctx, "/status", &ret); err != nil {
+		return nil, fmt.Errorf("getting aggregator status: %w", err)
+	}
+	return &ret, nil
 }
 
 // GetEpochSettings retrieves the aggregator's current epoch settings.

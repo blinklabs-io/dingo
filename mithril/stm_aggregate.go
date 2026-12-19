@@ -215,7 +215,16 @@ func encodeSTMSingleSignature(sig STMSingleSignature) []byte {
 		raw = binary.BigEndian.AppendUint64(raw, idx)
 	}
 	raw = append(raw, sig.Sigma...)
-	return binary.BigEndian.AppendUint64(raw, sig.SignerIndex)
+	raw = binary.BigEndian.AppendUint64(raw, sig.SignerIndex)
+	if sig.Snark == nil {
+		return raw
+	}
+	// The SNARK part follows the signer index: the Schnorr signature, a zero
+	// count of lottery indexes (the aggregator sets them) and the signer's
+	// position in the SNARK registration.
+	raw = append(raw, sig.Snark.Signature...)
+	raw = binary.BigEndian.AppendUint64(raw, 0)
+	return binary.BigEndian.AppendUint64(raw, sig.Snark.SignerIndex)
 }
 
 // encodeSTMAggregateSignature is the inverse of
