@@ -16,6 +16,8 @@
 package sqlstore
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -303,6 +305,16 @@ func (s *Store) insertRewardStakeInputSpans(
 	epoch int64,
 	inputs []*models.RewardStakeInput,
 ) error {
+	// idx_reward_stake_input_span_cred_first leads with the credential and
+	// holds every earlier epoch's spans; inserting in its key order walks its
+	// leaf pages once instead of seeking one random page per row.
+	inputs = slices.Clone(inputs)
+	slices.SortStableFunc(inputs, func(a, b *models.RewardStakeInput) int {
+		return cmp.Or(
+			cmp.Compare(a.CredentialTag, b.CredentialTag),
+			bytes.Compare(a.StakingKey, b.StakingKey),
+		)
+	})
 	chunkSize := min(1000, max(1, s.dialect.ParameterLimit()/8))
 	for start := 0; start < len(inputs); start += chunkSize {
 		chunk := inputs[start:min(start+chunkSize, len(inputs))]

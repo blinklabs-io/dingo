@@ -17,6 +17,7 @@ package sqlstore
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -1979,6 +1980,17 @@ func (s *Store) AddAccountRewardsByCredential(
 	if len(credits) == 0 {
 		return nil
 	}
+	// The journal's unique index leads with the credential and holds every
+	// earlier boundary's credits; applying credits in its key order walks its
+	// leaf pages once. The sort is stable, so a credential's own credits keep
+	// their order across batches.
+	credits = slices.Clone(credits)
+	slices.SortStableFunc(credits, func(a, b models.AccountRewardCredit) int {
+		return cmp.Or(
+			cmp.Compare(a.CredentialTag, b.CredentialTag),
+			bytes.Compare(a.StakingKey, b.StakingKey),
+		)
+	})
 	return s.withWriteTransaction(
 		txn,
 		func(db queryer, ctx context.Context) error {
