@@ -2452,14 +2452,27 @@ func (m *Mempool) revalidateAppliedTx(
 // validating a transaction.
 var ErrValidationPanic = errors.New("mempool: transaction validation panicked")
 
-// recoverValidationPanic converts a panic raised by the validator (a ledger
-// rule or Plutus evaluation bug) into an error, so that a bad transaction
-// is rejected instead of crashing the node. Deferred frames inside the
-// session unwind first, releasing any locks and overlay state they took.
-func recoverValidationPanic(err *error) {
-	if r := recover(); r != nil {
-		*err = fmt.Errorf("%w: %v", ErrValidationPanic, r)
-	}
+// guardValidation runs fn and converts a panic it raises (a ledger rule or
+// Plutus evaluation bug) into an error wrapping ErrValidationPanic, so that a
+// bad transaction is rejected instead of crashing the node. Deferred frames
+// inside fn unwind first, releasing any locks and overlay state they took.
+//
+// completed, not recover()'s result, decides whether fn panicked: recover
+// returns nil for panic(nil) under GODEBUG=panicnil=1, which would otherwise
+// look like a normal return.
+func guardValidation(fn func() error) (err error) {
+	completed := false
+	defer func() {
+		if completed {
+			return
+		}
+		err = fmt.Errorf("%w: %v", ErrValidationPanic, recover())
+	}()
+
+	err = fn()
+	completed = true
+
+	return err
 }
 
 func (m *Mempool) withTxValidationSession(ctx context.Context,
@@ -2474,38 +2487,38 @@ func (m *Mempool) withTxValidationSession(ctx context.Context,
 		commitIfCurrent func(func() error) (bool, error),
 	) error,
 	appliedLookup *func([]byte) (bool, error),
-) (err error) {
-	defer recoverValidationPanic(&err)
-
-	if tracing.Complete() {
-		withSession := m.withResolvingTxValidationSession
-		if provider, ok := m.validator.(ResolvingTxRevalidationSessionProvider); ok {
-			withSession = provider.WithResolvingTxRevalidationSession
+) error {
+	return guardValidation(func() error {
+		if tracing.Complete() {
+			withSession := m.withResolvingTxValidationSession
+			if provider, ok := m.validator.(ResolvingTxRevalidationSessionProvider); ok {
+				withSession = provider.WithResolvingTxRevalidationSession
+			}
+			return withSession(ctx, func(
+				validate func(
+					gledger.Transaction,
+					map[utxoref.Key]struct{},
+					map[utxoref.Key]lcommon.Utxo,
+					*utxoref.StateOverlay,
+				) error,
+				stillCurrent func() bool,
+				commitIfCurrent func(func() error) (bool, error),
+				_ func([]models.UtxoId) ([]models.Utxo, error),
+				isApplied func([]byte) (bool, error),
+			) error {
+				*appliedLookup = isApplied
+				return fn(validate, stillCurrent, commitIfCurrent)
+			})
 		}
-		return withSession(ctx, func(
-			validate func(
-				gledger.Transaction,
-				map[utxoref.Key]struct{},
-				map[utxoref.Key]lcommon.Utxo,
-				*utxoref.StateOverlay,
-			) error,
-			stillCurrent func() bool,
-			commitIfCurrent func(func() error) (bool, error),
-			_ func([]models.UtxoId) ([]models.Utxo, error),
-			isApplied func([]byte) (bool, error),
-		) error {
-			*appliedLookup = isApplied
-			return fn(validate, stillCurrent, commitIfCurrent)
-		})
-	}
-	if withSession := m.plainTxValidationSession(); withSession != nil {
-		return withSession(ctx, fn)
-	}
-	return fn(
-		m.validator.ValidateTxWithOverlay,
-		func() bool { return true },
-		func(commit func() error) (bool, error) { return true, commit() },
-	)
+		if withSession := m.plainTxValidationSession(); withSession != nil {
+			return withSession(ctx, fn)
+		}
+		return fn(
+			m.validator.ValidateTxWithOverlay,
+			func() bool { return true },
+			func(commit func() error) (bool, error) { return true, commit() },
+		)
+	})
 }
 
 // plainTxValidationSession returns the validator's session without a
@@ -2554,38 +2567,38 @@ func (m *Mempool) withResolvingTxValidationSession(ctx context.Context,
 		resolve func([]models.UtxoId) ([]models.Utxo, error),
 		isApplied func([]byte) (bool, error),
 	) error,
-) (err error) {
-	defer recoverValidationPanic(&err)
-
-	if provider, ok := m.validator.(ResolvingTxValidationSessionProvider); ok {
-		return provider.WithResolvingTxValidationSession(ctx, fn)
-	}
-	withSession := m.plainTxValidationSession()
-	if withSession != nil {
-		return withSession(ctx, func(
-			validate func(
-				gledger.Transaction,
-				map[utxoref.Key]struct{},
-				map[utxoref.Key]lcommon.Utxo,
-				*utxoref.StateOverlay,
-			) error,
-			stillCurrent func() bool,
-			commitIfCurrent func(func() error) (bool, error),
-		) error {
-			return fn(validate, stillCurrent, commitIfCurrent, nil, nil)
-		})
-	}
-	var resolve func([]models.UtxoId) ([]models.Utxo, error)
-	if resolver, ok := m.validator.(UtxoResolver); ok {
-		resolve = resolver.UtxosByRefs
-	}
-	return fn(
-		m.validator.ValidateTxWithOverlay,
-		func() bool { return true },
-		func(commit func() error) (bool, error) { return true, commit() },
-		resolve,
-		nil,
-	)
+) error {
+	return guardValidation(func() error {
+		if provider, ok := m.validator.(ResolvingTxValidationSessionProvider); ok {
+			return provider.WithResolvingTxValidationSession(ctx, fn)
+		}
+		withSession := m.plainTxValidationSession()
+		if withSession != nil {
+			return withSession(ctx, func(
+				validate func(
+					gledger.Transaction,
+					map[utxoref.Key]struct{},
+					map[utxoref.Key]lcommon.Utxo,
+					*utxoref.StateOverlay,
+				) error,
+				stillCurrent func() bool,
+				commitIfCurrent func(func() error) (bool, error),
+			) error {
+				return fn(validate, stillCurrent, commitIfCurrent, nil, nil)
+			})
+		}
+		var resolve func([]models.UtxoId) ([]models.Utxo, error)
+		if resolver, ok := m.validator.(UtxoResolver); ok {
+			resolve = resolver.UtxosByRefs
+		}
+		return fn(
+			m.validator.ValidateTxWithOverlay,
+			func() bool { return true },
+			func(commit func() error) (bool, error) { return true, commit() },
+			resolve,
+			nil,
+		)
+	})
 }
 
 // expireTransactions periodically removes transactions that have
@@ -2840,7 +2853,9 @@ func (m *Mempool) AddTransaction(
 		}
 	}
 	if checker, ok := m.validator.(TxExUnitsLimitChecker); ok {
-		if err := checker.CheckTxExUnits(txType, tmpTx); err != nil {
+		if err := guardValidation(func() error {
+			return checker.CheckTxExUnits(txType, tmpTx)
+		}); err != nil {
 			invalidSubmission = true
 			return fmt.Errorf(
 				"validate transaction: %w",
