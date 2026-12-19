@@ -194,7 +194,7 @@ func parseSTMSigWithPartyCBOR(
 func parseSTMSingleSignatureCBOR(
 	raw []byte,
 	maxIndexes uint64,
-) (*stmSingleSignature, error) {
+) (*STMSingleSignature, error) {
 	if len(raw) == 0 || raw[0] != codecVersionCBORV1 {
 		return parseSTMSingleSignatureBytes(raw, maxIndexes)
 	}
@@ -227,7 +227,7 @@ func parseSTMSingleSignatureCBOR(
 	if indexes == nil {
 		indexes = []uint64{}
 	}
-	return &stmSingleSignature{
+	return &STMSingleSignature{
 		Sigma:       *v.Sigma,
 		Indexes:     indexes,
 		SignerIndex: *v.SignerIndex,
