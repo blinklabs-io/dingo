@@ -341,8 +341,7 @@ JOIN utxo
 // held at a pointer address, for pools in poolKeyHashes and credentials
 // resolved and delegated as of slot.
 //
-// It exists for the live snapshot path (calculateLiveStakeDistributionInTxn),
-// which otherwise reads only reward_live_stake. reward_live_stake never
+// The live SNAP-point read needs this overlay because reward_live_stake never
 // carries pointer-derived UTxO stake: attribution is a function of
 // certificate history at the slot being evaluated -- a registration or
 // de-registration anywhere can change which credential an existing pointer

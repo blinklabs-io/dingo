@@ -321,7 +321,7 @@ func TestParseW32SnapshotPoolParamsCarriesLeiosKeyIntoStakeRows(
 // PoolStakeSnapshot row. A real cardano-node reports such a pool in
 // GetStakeDistribution with an explicit zero fraction rather than omitting
 // it (confirmed live against a real Preview cardano-node), and dingo's own live
-// snapshot-rotation path (calculateLiveStakeDistributionInTxn) already does the
+// snapshot-rotation path already does the
 // same. Before the fix, AggregatePoolStake silently dropped this pool's row
 // entirely -- exactly the "pool present on a real node, completely absent from
 // dingo's answer" symptom seen for 36 real Preview pools after a Mithril

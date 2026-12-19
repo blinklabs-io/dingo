@@ -1368,7 +1368,7 @@ func AggregatePoolStake(
 
 		// Every credential delegated to this pool counts as a delegator,
 		// matching the live snapshot-rotation path
-		// (calculateLiveStakeDistributionInTxn in ledger/snapshot/calculator.go),
+		// (ledger/snapshot/calculator.go),
 		// which increments DelegatorCount for every reward_live_stake row it
 		// reads regardless of that row's stake amount. A credential can be
 		// genuinely delegated with zero lovelace behind it at snapshot time
