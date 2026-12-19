@@ -36,12 +36,17 @@ type fakeLedgerState struct {
 	epoch  uint64
 	failed error
 
-	pparams  ProtocolParameters
-	pots     TreasuryAndReserves
-	nonces   Nonces
-	stake    []PoolStake
-	rewards  []ProjectedReward
-	requests []ProjectedRewardsRequest
+	pparams    ProtocolParameters
+	pots       TreasuryAndReserves
+	nonces     Nonces
+	stake      []PoolStake
+	rewards    []ProjectedReward
+	requests   []ProjectedRewardsRequest
+	utxos      []UTxO
+	utxoAsks   []UTxORequest
+	accounts   RewardAccounts
+	accAsks    [][]StakeCredential
+	provenance RewardsProvenance
 
 	pools        []StakePool
 	poolRequests []StakePoolsRequest
@@ -127,6 +132,32 @@ func (f *fakeLedgerState) ProjectedRewards(
 	defer f.mu.Unlock()
 	f.requests = append(f.requests, request)
 	return f.rewards, f.failed
+}
+
+func (f *fakeLedgerState) UTxO(
+	_ context.Context,
+	request UTxORequest,
+) ([]UTxO, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.utxoAsks = append(f.utxoAsks, request)
+	return f.utxos, f.failed
+}
+
+func (f *fakeLedgerState) RewardAccounts(
+	_ context.Context,
+	credentials []StakeCredential,
+) (RewardAccounts, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.accAsks = append(f.accAsks, credentials)
+	return f.accounts, f.failed
+}
+
+func (f *fakeLedgerState) RewardsProvenance(
+	context.Context,
+) (RewardsProvenance, error) {
+	return f.provenance, f.failed
 }
 
 func (f *fakeLedgerState) StakePools(

@@ -483,8 +483,7 @@ func decodeDelegateRepresentativesParams(
 					"expected Array, but encountered " + jsonKind(value),
 			)
 		}
-		items = slices.Clone(items)
-		slices.SortStableFunc(items, compareJSON)
+		items = sortJSONSet(items)
 		for _, item := range items {
 			var text string
 			if jsonKind(item) != "String" ||
