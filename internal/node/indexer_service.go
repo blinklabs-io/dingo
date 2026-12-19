@@ -153,6 +153,7 @@ func newIndexerWriter(
 	).
 		WithDeriver(deriver).
 		WithGenesisSeed(bf.SeedGenesis).
+		WithObserve(metrics.Observe).
 		WithProgress(func(tip indexerdb.Tip, ledgerTip ochainsync.Tip) {
 			metrics.Observe(tip, ledgerTip)
 			if deps.Moved != nil {
@@ -182,6 +183,16 @@ func (s *IndexerService) Start(ctx context.Context) error {
 	s.done = make(chan struct{})
 	go func() {
 		defer close(s.done)
+		// The repair can run for minutes on an older IndexerDB, and the
+		// writer observes the tips only once it starts.
+		if err := s.writer.ObserveTips(runCtx); err != nil &&
+			runCtx.Err() == nil && s.logger != nil {
+			s.logger.Warn(
+				"observing indexer tips failed",
+				"component", "indexer",
+				"error", err,
+			)
+		}
 		// A failed repair leaves the Byron epochs short of blocks but is
 		// retried at the next start; it must not keep the writer from
 		// indexing new blocks.
