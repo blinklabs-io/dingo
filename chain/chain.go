@@ -101,11 +101,13 @@ type Chain struct {
 	// its unlocked storage reads; a token observed mid-withdrawal cannot survive
 	// the completion bump performed before releasing the chain lock.
 	withdrawalGeneration atomic.Uint64
-	// blockWithdrawalGeneration advances alongside withdrawalGeneration, but
-	// only for operations that remove a block from the chain: rollbacks and the
-	// restores that undo a failed add. Clearing queued headers leaves it alone,
-	// so a membership read of a held block is not unsettled by an append that
-	// merely discards the header queue.
+	// blockWithdrawalGeneration advances alongside withdrawalGeneration for
+	// operations that remove a block from the chain: rollbacks and the restores
+	// that undo a failed add. A rollback to a queued header also advances it,
+	// because a trim of the header queue that keeps a stamped header's
+	// announcement must invalidate block stamps taken before the trim. A
+	// header-only append that merely discards the queue does not advance it, so
+	// a membership read of a held block is not unsettled by that append.
 	blockWithdrawalGeneration atomic.Uint64
 	lastCommonBlockIndex      uint64
 	id                        ChainId
@@ -2559,7 +2561,7 @@ func (c *Chain) rollbackWithMutationBarrierHeld(
 			// to void it.
 			discarded := c.queuedHeaderHashes()[idx+1:]
 			dropped := len(discarded)
-			finishWithdrawal := c.beginWithdrawalLocked()
+			finishWithdrawal := c.beginBlockWithdrawalLocked()
 			c.setHeadersLocked(slices.Delete(c.headers, idx+1, len(c.headers)))
 			if dropped > 0 {
 				c.headerMutationGeneration++
@@ -2607,7 +2609,7 @@ func (c *Chain) rollbackWithMutationBarrierHeld(
 			// after it and leave the matched header itself queued.
 			discarded := c.queuedHeaderHashes()[idx+1:]
 			dropped := len(discarded)
-			finishWithdrawal := c.beginWithdrawalLocked()
+			finishWithdrawal := c.beginBlockWithdrawalLocked()
 			defer finishWithdrawal()
 			c.setHeadersLocked(slices.Delete(c.headers, idx+1, len(c.headers)))
 			// Those headers never become blocks, so any announcement
