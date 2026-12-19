@@ -23,7 +23,7 @@ import (
 	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
-	"github.com/blinklabs-io/gouroboros/connection"
+	gouroboros_connection "github.com/blinklabs-io/gouroboros/connection"
 	csmock "github.com/blinklabs-io/ouroboros-mock/chainsync"
 	"github.com/stretchr/testify/require"
 )
@@ -122,7 +122,7 @@ func TestTxsubmissionServerSessionEndKeepsNewerSession(t *testing.T) {
 	t.Parallel()
 
 	o := &Ouroboros{}
-	connId := connection.NewConnectionId(
+	connId := gouroboros_connection.NewConnectionId(
 		&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
 		&net.TCPAddr{IP: net.IPv4(127, 0, 0, 2), Port: 3001},
 	)

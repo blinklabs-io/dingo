@@ -60,6 +60,7 @@ type Pool interface {
 	Stop(ctx context.Context) error
 	AddTransaction(ctx context.Context, txType uint, txBytes []byte) error
 	GetTransaction(txHash string) (MempoolTransaction, bool)
+	HasTransaction(txHash string) bool
 	Transactions() []MempoolTransaction
 	CapacityBytes() int64
 	RemoveTransaction(txHash string)

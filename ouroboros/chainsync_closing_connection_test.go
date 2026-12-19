@@ -27,7 +27,7 @@ import (
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/peergov"
 	ouroboros "github.com/blinklabs-io/gouroboros"
-	"github.com/blinklabs-io/gouroboros/connection"
+	gouroboros_connection "github.com/blinklabs-io/gouroboros/connection"
 	oprotocol "github.com/blinklabs-io/gouroboros/protocol"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -62,13 +62,14 @@ func TestOutboundChainsyncStartOnClosingConnectionIsNotAFault(t *testing.T) {
 		Point:       ocommon.NewPoint(2, ledgerTipHashAbsentFromChain),
 		BlockNumber: 2,
 	})
-	peerId := connection.NewConnectionId(
+	peerId := gouroboros_connection.NewConnectionId(
 		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3001},
 		&net.TCPAddr{IP: net.ParseIP("127.0.0.2"), Port: 3001},
 	)
-	_, conn := newDuplexConnectionPair(t, ouroboros.ConnectionId{
-		LocalAddr: peerId.RemoteAddr, RemoteAddr: peerId.LocalAddr,
-	})
+	_, conn := newDuplexConnectionPair(t, gouroboros_connection.NewConnectionId(
+		peerId.RemoteAddr,
+		peerId.LocalAddr,
+	))
 	connId := conn.Id()
 	require.True(
 		t,
@@ -108,7 +109,7 @@ func TestInboundChainsyncStartOnClosingConnectionIsNotAFault(t *testing.T) {
 		Point:       ocommon.NewPoint(2, ledgerTipHashAbsentFromChain),
 		BlockNumber: 2,
 	})
-	id := connection.NewConnectionId(
+	id := gouroboros_connection.NewConnectionId(
 		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3001},
 		&net.TCPAddr{IP: net.ParseIP("127.0.0.2"), Port: 40123},
 	)
@@ -155,13 +156,14 @@ func TestOutboundClientStartOnClosedConnectionIsNotAFault(t *testing.T) {
 		Point:       ocommon.NewPoint(2, ledgerTipHashAbsentFromChain),
 		BlockNumber: 2,
 	})
-	peerId := connection.NewConnectionId(
+	peerId := gouroboros_connection.NewConnectionId(
 		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3001},
 		&net.TCPAddr{IP: net.ParseIP("127.0.0.2"), Port: 3001},
 	)
-	_, conn := newDuplexConnectionPair(t, ouroboros.ConnectionId{
-		LocalAddr: peerId.RemoteAddr, RemoteAddr: peerId.LocalAddr,
-	})
+	_, conn := newDuplexConnectionPair(t, gouroboros_connection.NewConnectionId(
+		peerId.RemoteAddr,
+		peerId.LocalAddr,
+	))
 	connId := conn.Id()
 	require.True(
 		t,
@@ -190,13 +192,14 @@ func TestClientStartFailedOnClosedConn(t *testing.T) {
 	bus := event.NewEventBus(nil, logger)
 	defer bus.Close()
 	o, connManager, _ := newOutboundStartTestOuroboros(t, logger, bus)
-	peerId := connection.NewConnectionId(
+	peerId := gouroboros_connection.NewConnectionId(
 		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3001},
 		&net.TCPAddr{IP: net.ParseIP("127.0.0.2"), Port: 3001},
 	)
-	_, conn := newDuplexConnectionPair(t, ouroboros.ConnectionId{
-		LocalAddr: peerId.RemoteAddr, RemoteAddr: peerId.LocalAddr,
-	})
+	_, conn := newDuplexConnectionPair(t, gouroboros_connection.NewConnectionId(
+		peerId.RemoteAddr,
+		peerId.LocalAddr,
+	))
 	connId := conn.Id()
 	require.True(
 		t,
@@ -229,13 +232,14 @@ func TestClientStartFailureOnReplacementConnIsAFault(t *testing.T) {
 	bus := event.NewEventBus(nil, logger)
 	defer bus.Close()
 	o, connManager, _ := newOutboundStartTestOuroboros(t, logger, bus)
-	peerId := connection.NewConnectionId(
+	peerId := gouroboros_connection.NewConnectionId(
 		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3001},
 		&net.TCPAddr{IP: net.ParseIP("127.0.0.2"), Port: 3001},
 	)
-	reversed := ouroboros.ConnectionId{
-		LocalAddr: peerId.RemoteAddr, RemoteAddr: peerId.LocalAddr,
-	}
+	reversed := gouroboros_connection.NewConnectionId(
+		peerId.RemoteAddr,
+		peerId.LocalAddr,
+	)
 	_, started := newDuplexConnectionPair(t, reversed)
 	connId := started.Id()
 	require.True(t, connManager.AddConnection(

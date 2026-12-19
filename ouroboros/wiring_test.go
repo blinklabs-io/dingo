@@ -31,7 +31,7 @@ import (
 	"github.com/blinklabs-io/dingo/peergov"
 	sdkcardano "github.com/blinklabs-io/dingo/sdk/cardano"
 	ouroboros "github.com/blinklabs-io/gouroboros"
-	"github.com/blinklabs-io/gouroboros/connection"
+	gouroboros_connection "github.com/blinklabs-io/gouroboros/connection"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	"github.com/prometheus/client_golang/prometheus"
@@ -45,7 +45,7 @@ func wiringTestConnId(t *testing.T) ouroboros.ConnectionId {
 	require.NoError(t, err)
 	remoteAddr, err := net.ResolveTCPAddr("tcp", "127.0.0.1:3002")
 	require.NoError(t, err)
-	return connection.NewConnectionId(
+	return gouroboros_connection.NewConnectionId(
 		localAddr,
 		remoteAddr,
 	)

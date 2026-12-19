@@ -37,7 +37,7 @@ import (
 	"github.com/blinklabs-io/dingo/ledger"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/cbor"
-	"github.com/blinklabs-io/gouroboros/connection"
+	gouroboros_connection "github.com/blinklabs-io/gouroboros/connection"
 	"github.com/blinklabs-io/gouroboros/protocol"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -60,7 +60,7 @@ func TestReleaseLocalStateQueryAcquiredPointOwnerKeepsReplacement(
 ) {
 	t.Parallel()
 
-	connID := connection.NewConnectionId(
+	connID := gouroboros_connection.NewConnectionId(
 		&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
 		&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3002},
 	)

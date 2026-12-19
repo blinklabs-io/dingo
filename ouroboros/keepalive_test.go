@@ -33,7 +33,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	ouroboros "github.com/blinklabs-io/gouroboros"
-	"github.com/blinklabs-io/gouroboros/connection"
+	gouroboros_connection "github.com/blinklabs-io/gouroboros/connection"
 	okeepalive "github.com/blinklabs-io/gouroboros/protocol/keepalive"
 	ouroboros_mock "github.com/blinklabs-io/ouroboros-mock"
 )
@@ -44,7 +44,7 @@ func TestKeepaliveClientResponsePublishesPeerActivity(t *testing.T) {
 	bus := event.NewEventBus(nil, nil)
 	_, evtCh := bus.Subscribe(chainselection.PeerActivityEventType)
 	o := newOuroboros(OuroborosConfig{EventBus: bus})
-	connId := connection.NewConnectionId(
+	connId := gouroboros_connection.NewConnectionId(
 		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 6000},
 		&net.TCPAddr{IP: net.ParseIP("127.0.0.2"), Port: 3001},
 	)
@@ -168,7 +168,7 @@ func TestHandleConnClosedEventRecordsKeepaliveTimeoutOutcome(t *testing.T) {
 
 	reg := prometheus.NewRegistry()
 	o := newOuroboros(OuroborosConfig{PromRegistry: reg})
-	connId := connection.NewConnectionId(
+	connId := gouroboros_connection.NewConnectionId(
 		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 6000},
 		&net.TCPAddr{IP: net.ParseIP("127.0.0.2"), Port: 3001},
 	)
@@ -270,11 +270,10 @@ func TestHandleConnClosedEventCountsRealKeepaliveTimeout(t *testing.T) {
 }
 
 func servedTestConnId(port int) ouroboros.ConnectionId {
-	id := connection.NewConnectionId(
+	return gouroboros_connection.NewConnectionId(
 		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3001},
 		&net.TCPAddr{IP: net.ParseIP("192.0.2.7"), Port: port},
 	)
-	return connection.NewConnectionId(id.LocalAddr, id.RemoteAddr)
 }
 
 func newServedActivityTestGovernor(
@@ -372,7 +371,7 @@ func TestKeepaliveServerPingRecordsServedActivity(t *testing.T) {
 
 func TestRecordServedActivitySkipsNonTCPConnections(t *testing.T) {
 	t.Parallel()
-	unixConn := connection.NewConnectionId(
+	unixConn := gouroboros_connection.NewConnectionId(
 		&net.UnixAddr{Name: "/run/dingo.socket", Net: "unix"},
 		&net.UnixAddr{Name: "192.0.2.7:40000", Net: "unix"},
 	)

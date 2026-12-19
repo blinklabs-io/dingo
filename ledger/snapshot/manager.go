@@ -104,9 +104,9 @@ type pendingBoundarySnapshot struct {
 	snapshotSlot   uint64
 	expiryEpoch    uint64
 	afterEnactment bool
-	// incomingEraApplied means governance reconstructed this distribution with
-	// the incoming era's stake rule before the epoch row was written.
-	incomingEraApplied bool
+	// stakeEraID records explicit stake rules applied before the incoming epoch
+	// row exists. Nil captures retain the slot-derived compatibility check.
+	stakeEraID *uint
 }
 
 func (m *Manager) stashBoundaryDistribution(
@@ -125,22 +125,22 @@ func (m *Manager) takeBoundaryDistribution(
 	txn ledgerdb.Txn,
 	evt event.EpochTransitionEvent,
 	expiryEpoch uint64,
-) (*StakeDistribution, bool) {
+) (*StakeDistribution, *uint) {
 	m.mu.Lock()
 	pending := m.pendingBoundary
 	m.pendingBoundary = nil
 	m.mu.Unlock()
 	if pending == nil || pending.txn != txn ||
 		(evt.ProtocolVersion >= lcommon.ProtocolVersionDijkstra && !pending.afterEnactment) {
-		return nil, false
+		return nil, nil
 	}
 	if pending.newEpoch != evt.NewEpoch ||
 		pending.boundarySlot != evt.BoundarySlot ||
 		pending.snapshotSlot != evt.SnapshotSlot ||
 		pending.expiryEpoch != expiryEpoch {
-		return nil, false
+		return nil, nil
 	}
-	return pending.distribution, pending.incomingEraApplied
+	return pending.distribution, pending.stakeEraID
 }
 
 func (m *Manager) stashIncomingEraDistribution(
@@ -148,6 +148,7 @@ func (m *Manager) stashIncomingEraDistribution(
 	evt event.EpochTransitionEvent,
 	expiryEpoch uint64,
 	distribution *StakeDistribution,
+	incomingEraID uint,
 ) {
 	m.mu.Lock()
 	pending := m.pendingBoundary
@@ -167,7 +168,7 @@ func (m *Manager) stashIncomingEraDistribution(
 		m.pendingBoundary = pending
 	}
 	pending.distribution = distribution
-	pending.incomingEraApplied = true
+	pending.stakeEraID = &incomingEraID
 	m.mu.Unlock()
 }
 
@@ -180,21 +181,21 @@ func (m *Manager) peekBoundaryDistribution(
 	txn ledgerdb.Txn,
 	evt event.EpochTransitionEvent,
 	expiryEpoch uint64,
-) *StakeDistribution {
+) (*StakeDistribution, *uint) {
 	m.mu.Lock()
 	pending := m.pendingBoundary
 	m.mu.Unlock()
 	if pending == nil || pending.txn != txn ||
 		(evt.ProtocolVersion >= lcommon.ProtocolVersionDijkstra && !pending.afterEnactment) {
-		return nil
+		return nil, nil
 	}
 	if pending.newEpoch != evt.NewEpoch ||
 		pending.boundarySlot != evt.BoundarySlot ||
 		pending.snapshotSlot != evt.SnapshotSlot ||
 		pending.expiryEpoch != expiryEpoch {
-		return nil
+		return nil, nil
 	}
-	return pending.distribution
+	return pending.distribution, pending.stakeEraID
 }
 
 // boundaryChangesStakeRules reports whether an era-gated stake rule gives a
@@ -212,20 +213,11 @@ func (m *Manager) peekBoundaryDistribution(
 // `ConwayInstantStake . sisCredentialStake` (Conway/Translation.hs), dropping
 // sisPtrStake, so the mark snapshot at that boundary carries no pointer stake.
 //
-// ComputeEpochBoundarySnapshot runs before the incoming epoch row exists, so
-// its SQL era lookup resolves the outgoing epoch. The governance read receives
-// the already-decided incoming era from the rollover and reconstructs only if
-// that changes a stake rule. It stashes that corrected distribution for the
-// later persist step, avoiding a second mainnet-wide historical scan. If
-// governance does not request the read, persist detects the rule change after
-// the incoming row is written and reconstructs there.
-//
-// An era change that leaves the rule unchanged keeps the SNAP-point read. The
-// historical reconstruction scans every delegation and UTxO at the boundary
-// inside the rollover transaction; on mainnet that takes long enough that
-// header verification, which has no stable ledger context while the rollover
-// is in flight, defers every header and the node stops at the last block of
-// the outgoing era.
+// SNAP captures carry their explicit incoming era even before the epoch row
+// exists. Compare the rules actually applied to the captured distribution, not
+// merely the era of its snapshot slot: a correctly normalized capture remains
+// valid across Babbage-to-Conway. Untagged legacy callers retain the slot-era
+// comparison and historical fallback.
 //
 // Without an explicit incoming era, a missing epoch row is not treated as a
 // change: an era that cannot be resolved is one no era-gated rule acts on.
@@ -233,15 +225,20 @@ func (m *Manager) boundaryChangesStakeRules(
 	txn ledgerdb.Txn,
 	evt event.EpochTransitionEvent,
 	incomingEraID *uint,
+	stakeEraID *uint,
 ) (bool, error) {
-	snapshotEpoch, err := m.db.GetEpochBySlot(evt.SnapshotSlot, txn)
-	if err != nil {
-		return false, fmt.Errorf(
-			"resolve era at snapshot slot %d: %w", evt.SnapshotSlot, err,
-		)
-	}
-	if snapshotEpoch == nil {
-		return false, nil
+	var snapshotEraID uint
+	if stakeEraID != nil {
+		snapshotEraID = *stakeEraID
+	} else {
+		snapshotEpoch, err := m.db.GetEpochBySlot(evt.SnapshotSlot, txn)
+		if err != nil {
+			return false, fmt.Errorf("resolve era at snapshot slot %d: %w", evt.SnapshotSlot, err)
+		}
+		if snapshotEpoch == nil {
+			return false, nil
+		}
+		snapshotEraID = snapshotEpoch.EraId
 	}
 	var boundaryEraID uint
 	if incomingEraID != nil {
@@ -258,7 +255,7 @@ func (m *Manager) boundaryChangesStakeRules(
 		}
 		boundaryEraID = boundaryEpoch.EraId
 	}
-	return models.PointerStakeCountedInEra(snapshotEpoch.EraId) !=
+	return models.PointerStakeCountedInEra(snapshotEraID) !=
 		models.PointerStakeCountedInEra(boundaryEraID), nil
 }
 
@@ -703,6 +700,7 @@ func (m *Manager) ComputeEpochBoundarySnapshot(
 		evt.SnapshotSlot,
 		evt.BoundarySlot,
 		expiryEpoch,
+		evt.IncomingEraID,
 	)
 	if err == nil {
 		m.noteStakeCaptureRead(evt.NewEpoch, distribution)
@@ -725,7 +723,13 @@ func (m *Manager) stashSnapPointDistribution(
 	expiryEpoch uint64,
 	distribution *StakeDistribution,
 ) {
+	var stakeEraID *uint
+	if evt.IncomingEraID != nil {
+		eraID := *evt.IncomingEraID
+		stakeEraID = &eraID
+	}
 	m.stashBoundaryDistribution(&pendingBoundarySnapshot{
+		stakeEraID:     stakeEraID,
 		distribution:   distribution,
 		txn:            txn,
 		newEpoch:       evt.NewEpoch,
@@ -751,8 +755,8 @@ func (m *Manager) stashSnapPointDistribution(
 // epoch's nonce and the post-enactment protocol version.
 //
 // The stake distribution it persists is the SNAP-point read, normalized for
-// the incoming era's stake rules when governance needed that correction before
-// the incoming epoch row existed. Otherwise, when no matching SNAP-point
+// the incoming era's stake rules before the incoming epoch row existed.
+// Otherwise, when no matching SNAP-point
 // distribution exists, it reconstructs the boundary with slot-aware reward
 // semantics. It never falls back to the live aggregate, whose post-SNAP
 // credits would corrupt the Mark snapshot.
@@ -765,11 +769,11 @@ func (m *Manager) CaptureEpochBoundarySnapshot(
 	start := time.Now()
 	expiryEpoch := m.expiryEpoch(evt.NewEpoch)
 
-	distribution, incomingEraApplied := m.takeBoundaryDistribution(
+	distribution, stakeEraID := m.takeBoundaryDistribution(
 		txn, evt, expiryEpoch,
 	)
 	if distribution != nil {
-		crossed, err := m.boundaryChangesStakeRules(txn, evt, nil)
+		crossed, err := m.boundaryChangesStakeRules(txn, evt, nil, stakeEraID)
 		if err != nil {
 			if m.metrics != nil {
 				m.metrics.captureFailureTotal.Inc()
@@ -779,7 +783,7 @@ func (m *Manager) CaptureEpochBoundarySnapshot(
 			}
 			return err
 		}
-		if crossed && !incomingEraApplied {
+		if crossed {
 			m.logger.Info(
 				"discarding snap-point stake distribution across an era "+
 					"change that alters the stake rules; reconstructing at "+
@@ -950,7 +954,7 @@ func (m *Manager) DeferEpochBoundaryCapture(
 		if base != nil {
 			dist, reason := NewCalculator(m.db, m.logger).incrementalSnapPointInTxn(
 				context.Background(), txn, capture, base,
-				evt.NewEpoch, evt.SnapshotSlot, evt.BoundarySlot, expiryEpoch,
+				evt.NewEpoch, evt.SnapshotSlot, evt.BoundarySlot, expiryEpoch, evt.IncomingEraID,
 			)
 			if dist == nil {
 				m.logger.Info(
@@ -1110,6 +1114,7 @@ func (m *Manager) PrepareEpochBoundarySnapshot(
 		evt.SnapshotSlot,
 		evt.BoundarySlot,
 		expiryEpoch,
+		evt.IncomingEraID,
 		func(
 			rows []*models.RewardStakeInput,
 		) ([]*models.RewardStakeInput, error) {
@@ -1197,13 +1202,14 @@ func (m *Manager) currentBoundarySPOStakeRows(
 	expiryEpoch := m.expiryEpoch(evt.NewEpoch)
 
 	var distribution *StakeDistribution
+	var stakeEraID *uint
 	if !validationOnly {
-		distribution = m.peekBoundaryDistribution(txn, evt, expiryEpoch)
+		distribution, stakeEraID = m.peekBoundaryDistribution(txn, evt, expiryEpoch)
 	}
 	usedHistorical := distribution == nil
 	if distribution != nil {
 		crossed, err := m.boundaryChangesStakeRules(
-			txn, evt, &incomingEraID,
+			txn, evt, &incomingEraID, stakeEraID,
 		)
 		if err != nil {
 			return nil, err
@@ -1231,7 +1237,7 @@ func (m *Manager) currentBoundarySPOStakeRows(
 	}
 	if usedHistorical && !validationOnly {
 		m.stashIncomingEraDistribution(
-			txn, evt, expiryEpoch, distribution,
+			txn, evt, expiryEpoch, distribution, incomingEraID,
 		)
 	}
 

@@ -34,16 +34,16 @@ import (
 func testConnIdWithPort(
 	port int,
 ) ouroboros_conn.ConnectionId {
-	return ouroboros_conn.ConnectionId{
-		LocalAddr: &net.TCPAddr{
+	return ouroboros_conn.NewConnectionId(
+		&net.TCPAddr{
 			IP:   net.IPv4(127, 0, 0, 1),
 			Port: 3001,
 		},
-		RemoteAddr: &net.TCPAddr{
+		&net.TCPAddr{
 			IP:   net.IPv4(127, 0, 0, 1),
 			Port: port,
 		},
-	}
+	)
 }
 
 func TestTokenBucket_Refill(t *testing.T) {

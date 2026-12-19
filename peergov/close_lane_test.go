@@ -25,16 +25,15 @@ import (
 	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/event"
 	ouroboros "github.com/blinklabs-io/gouroboros"
-	"github.com/blinklabs-io/gouroboros/connection"
+	gouroboros_connection "github.com/blinklabs-io/gouroboros/connection"
 	"github.com/stretchr/testify/require"
 )
 
 func closeLaneConnId(port int) ouroboros.ConnectionId {
-	id := connection.NewConnectionId(
+	return gouroboros_connection.NewConnectionId(
 		&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
 		&net.TCPAddr{IP: net.IPv4(44, 0, 0, 2), Port: port},
 	)
-	return connection.NewConnectionId(id.LocalAddr, id.RemoteAddr)
 }
 
 // Close events must reach the governor even when they pile up while a

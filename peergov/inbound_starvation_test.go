@@ -23,7 +23,7 @@ import (
 	"time"
 
 	ouroboros "github.com/blinklabs-io/gouroboros"
-	"github.com/blinklabs-io/gouroboros/connection"
+	gouroboros_connection "github.com/blinklabs-io/gouroboros/connection"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
@@ -31,14 +31,13 @@ import (
 )
 
 func starvationConnId(i int) ouroboros.ConnectionId {
-	id := ouroboros.ConnectionId{
-		LocalAddr: &net.TCPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 3001},
-		RemoteAddr: &net.TCPAddr{
+	return gouroboros_connection.NewConnectionId(
+		&net.TCPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 3001},
+		&net.TCPAddr{
 			IP:   net.IPv4(10, 1, byte(i/250), byte(i%250+1)),
 			Port: 3001,
 		},
-	}
-	return connection.NewConnectionId(id.LocalAddr, id.RemoteAddr)
+	)
 }
 
 func starvationPeer(

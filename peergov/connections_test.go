@@ -32,7 +32,7 @@ import (
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	ouroboros "github.com/blinklabs-io/gouroboros"
-	"github.com/blinklabs-io/gouroboros/connection"
+	gouroboros_connection "github.com/blinklabs-io/gouroboros/connection"
 	"github.com/blinklabs-io/gouroboros/protocol/handshake"
 	"github.com/stretchr/testify/require"
 )
@@ -1131,17 +1131,16 @@ func TestStop_WaitsForInFlightOutboundDial(t *testing.T) {
 }
 
 func outboundTestConnId() ouroboros.ConnectionId {
-	id := ouroboros.ConnectionId{
-		LocalAddr: &net.TCPAddr{
+	return gouroboros_connection.NewConnectionId(
+		&net.TCPAddr{
 			IP:   net.ParseIP("192.168.12.201"),
 			Port: 3005,
 		},
-		RemoteAddr: &net.TCPAddr{
+		&net.TCPAddr{
 			IP:   net.ParseIP("192.168.12.101"),
 			Port: 3003,
 		},
-	}
-	return connection.NewConnectionId(id.LocalAddr, id.RemoteAddr)
+	)
 }
 
 // Repeated short-lived sessions must keep escalating the reconnect delay

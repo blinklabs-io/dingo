@@ -336,16 +336,18 @@ func TestSearchUtxosMatchAllAddresses(t *testing.T) {
 	apAsset, assetP := extractSearchPredicatePatterns(assetOnly)
 	require.Nil(t, apAsset)
 	require.NotNil(t, assetP)
-	require.True(t, searchUtxosMatchAllAddresses(assetOnly, apAsset, assetP))
+	require.True(t, searchUtxosMatchAllAddresses(apAsset))
 
 	apBoth, assetBoth := extractSearchPredicatePatterns(addrAndAsset)
 	require.NotNil(t, apBoth)
-	require.False(
-		t,
-		searchUtxosMatchAllAddresses(addrAndAsset, apBoth, assetBoth),
-	)
+	require.NotNil(t, assetBoth)
+	require.False(t, searchUtxosMatchAllAddresses(apBoth))
 
-	require.True(t, searchUtxosMatchAllAddresses(nil, nil, nil))
+	require.True(t, searchUtxosMatchAllAddresses(nil))
+	require.True(
+		t,
+		searchUtxosMatchAllAddresses(&utxorpcCardano.AddressPattern{}),
+	)
 }
 
 func TestSearchUtxoAddressPatternsPreservesMatchIntent(t *testing.T) {

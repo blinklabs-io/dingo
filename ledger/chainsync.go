@@ -8942,13 +8942,16 @@ func (ls *LedgerState) createGenesisBlock(ctx context.Context) error {
 }
 
 // ensureGenesisConstitution records the Conway genesis constitution as the
-// chain's slot-0 constitution when the ledger holds no constitution yet.
+// chain's slot-0 constitution when the ledger holds no constitution yet, and
+// replaces a current slot-0 row whose anchor URL, anchor hash or guardrails
+// hash differs from the genesis values, which repairs a store seeded from a
+// since-corrected genesis.
 //
 // The lookup returns the highest non-deleted added_slot, so a constitution
 // enacted by a later NewConstitution action, or imported from a ledger-state
-// snapshot, is always preferred over this slot-0 row. Re-running against a
-// store that already holds a constitution writes nothing, which keeps
-// restart and genesis replay idempotent.
+// snapshot, is always preferred over the slot-0 row and is never touched. A
+// slot-0 row already equal to genesis writes nothing, which keeps restart and
+// genesis replay idempotent.
 func (ls *LedgerState) ensureGenesisConstitution(txn ledgerdb.Txn) error {
 	genesisConstitution, err := governance.ConstitutionFromGenesis(
 		ls.config.CardanoNodeConfig.ConwayGenesis(),
@@ -8964,7 +8967,12 @@ func (ls *LedgerState) ensureGenesisConstitution(txn ledgerdb.Txn) error {
 		return fmt.Errorf("get existing constitution: %w", err)
 	}
 	if existing != nil {
-		return nil
+		if existing.AddedSlot != 0 ||
+			(existing.AnchorURL == genesisConstitution.AnchorURL &&
+				bytes.Equal(existing.AnchorHash, genesisConstitution.AnchorHash) &&
+				bytes.Equal(existing.PolicyHash, genesisConstitution.PolicyHash)) {
+			return nil
+		}
 	}
 	if err := ls.ledgerDB().SetConstitution(genesisConstitution, txn); err != nil {
 		return fmt.Errorf("set genesis constitution: %w", err)
@@ -10141,7 +10149,7 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 	} else if err := timePhase(
 		currentEpoch.EpochId+1, "snap", func() error {
 			return ls.captureEpochBoundarySnapshotStake(
-				txn, currentEpoch, epochStartSlot, 0,
+				txn, currentEpoch, epochStartSlot, 0, currentEra.Id,
 			)
 		},
 	); err != nil {
@@ -10666,7 +10674,7 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 		// Dijkstra EPOCH moves SNAP after POOLREAP, enactment and HARDFORK.
 		// RATIFY must use this same mark distribution for its next pulser.
 		if err := ls.captureEpochBoundarySnapshotStake(
-			txn, currentEpoch, epochStartSlot, lcommon.ProtocolVersionDijkstra,
+			txn, currentEpoch, epochStartSlot, lcommon.ProtocolVersionDijkstra, result.NewCurrentEpoch.EraId,
 		); err != nil {
 			return nil, err
 		}
@@ -10758,6 +10766,7 @@ func (ls *LedgerState) captureEpochBoundarySnapshotStake(
 	prevEpoch models.Epoch,
 	boundarySlot uint64,
 	protocolVersion uint,
+	incomingEraID uint,
 ) error {
 	hook := ls.epochBoundarySnapshotStakeHook()
 	if hook == nil {
@@ -10770,6 +10779,7 @@ func (ls *LedgerState) captureEpochBoundarySnapshotStake(
 		SnapshotSlot:  epochBoundarySnapshotSlot(boundarySlot),
 	}
 	evt.ProtocolVersion = protocolVersion
+	evt.IncomingEraID = &incomingEraID
 
 	dropStaged := ls.markUtxoSetBatch(txn)
 	if err := hook(txn, evt); err != nil {

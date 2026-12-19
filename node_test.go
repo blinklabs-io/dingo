@@ -2792,17 +2792,16 @@ func TestEffectiveBarkHostDefaultsToLoopbackWhenLifecycleEnabled(t *testing.T) {
 }
 
 func newNodeTestConnId(id uint) ouroboros.ConnectionId {
-	cid := ouroboros.ConnectionId{
-		LocalAddr: &net.TCPAddr{
+	return connection.NewConnectionId(
+		&net.TCPAddr{
 			IP:   net.IPv4(127, 0, 0, 1),
 			Port: 6000,
 		},
-		RemoteAddr: &net.TCPAddr{
+		&net.TCPAddr{
 			IP:   net.IPv4(127, 0, 0, 1),
 			Port: int(id),
 		},
-	}
-	return connection.NewConnectionId(cid.LocalAddr, cid.RemoteAddr)
+	)
 }
 
 type nodeTestSecurityParamLedger struct {

@@ -48,7 +48,7 @@ import (
 	"github.com/blinklabs-io/dingo/mempool"
 	"github.com/blinklabs-io/dingo/peergov"
 	ouroboros "github.com/blinklabs-io/gouroboros"
-	"github.com/blinklabs-io/gouroboros/connection"
+	gouroboros_connection "github.com/blinklabs-io/gouroboros/connection"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/blinklabs-io/gouroboros/ledger/babbage"
 	"github.com/blinklabs-io/gouroboros/protocol"
@@ -8090,7 +8090,7 @@ func TestSubscribeChainsyncResyncDeniesDivergentPeer(t *testing.T) {
 	require.NoError(t, err)
 	remoteAddr, err := net.ResolveTCPAddr("tcp", "10.0.0.1:3001")
 	require.NoError(t, err)
-	connId := connection.NewConnectionId(
+	connId := gouroboros_connection.NewConnectionId(
 		localAddr,
 		remoteAddr,
 	)
@@ -8181,7 +8181,7 @@ func TestSubscribeChainsyncResyncDoesNotDenyRollbackLoop(t *testing.T) {
 	require.NoError(t, err)
 	remoteAddr, err := net.ResolveTCPAddr("tcp", "10.0.0.1:3001")
 	require.NoError(t, err)
-	connId := connection.NewConnectionId(
+	connId := gouroboros_connection.NewConnectionId(
 		localAddr,
 		remoteAddr,
 	)

@@ -36,17 +36,28 @@ type fakeLedgerState struct {
 	epoch  uint64
 	failed error
 
-	pparams  ProtocolParameters
-	pots     TreasuryAndReserves
-	nonces   Nonces
-	stake    []PoolStake
-	rewards  []ProjectedReward
-	requests []ProjectedRewardsRequest
+	pparams    ProtocolParameters
+	pots       TreasuryAndReserves
+	nonces     Nonces
+	stake      []PoolStake
+	rewards    []ProjectedReward
+	requests   []ProjectedRewardsRequest
+	utxos      []UTxO
+	utxoAsks   []UTxORequest
+	accounts   RewardAccounts
+	accAsks    [][]StakeCredential
+	provenance RewardsProvenance
 
 	pools        []StakePool
 	poolRequests []StakePoolsRequest
 	performances StakePoolsPerformances
 	opcerts      map[lcommon.Blake2b224]uint64
+
+	constitution Constitution
+	committee    ConstitutionalCommittee
+	proposals    []GovernanceProposal
+	dreps        DelegateRepresentatives
+	drepRequests [][]lcommon.Credential
 
 	mu     sync.Mutex
 	closed int
@@ -123,6 +134,32 @@ func (f *fakeLedgerState) ProjectedRewards(
 	return f.rewards, f.failed
 }
 
+func (f *fakeLedgerState) UTxO(
+	_ context.Context,
+	request UTxORequest,
+) ([]UTxO, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.utxoAsks = append(f.utxoAsks, request)
+	return f.utxos, f.failed
+}
+
+func (f *fakeLedgerState) RewardAccounts(
+	_ context.Context,
+	credentials []StakeCredential,
+) (RewardAccounts, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.accAsks = append(f.accAsks, credentials)
+	return f.accounts, f.failed
+}
+
+func (f *fakeLedgerState) RewardsProvenance(
+	context.Context,
+) (RewardsProvenance, error) {
+	return f.provenance, f.failed
+}
+
 func (f *fakeLedgerState) StakePools(
 	_ context.Context,
 	request StakePoolsRequest,
@@ -143,6 +180,34 @@ func (f *fakeLedgerState) OperationalCertificates(
 	context.Context,
 ) (map[lcommon.Blake2b224]uint64, error) {
 	return f.opcerts, f.failed
+}
+
+func (f *fakeLedgerState) Constitution(
+	context.Context,
+) (Constitution, error) {
+	return f.constitution, f.failed
+}
+
+func (f *fakeLedgerState) ConstitutionalCommittee(
+	context.Context,
+) (ConstitutionalCommittee, error) {
+	return f.committee, f.failed
+}
+
+func (f *fakeLedgerState) GovernanceProposals(
+	context.Context,
+) ([]GovernanceProposal, error) {
+	return f.proposals, f.failed
+}
+
+func (f *fakeLedgerState) DelegateRepresentatives(
+	_ context.Context,
+	credentials []lcommon.Credential,
+) (DelegateRepresentatives, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.drepRequests = append(f.drepRequests, credentials)
+	return f.dreps, f.failed
 }
 
 func (f *fakeLedgerState) Close() {

@@ -1408,11 +1408,10 @@ func (s *syncLogBuffer) Reset() {
 
 // testConnId creates a ConnectionId with valid net.Addr values for testing.
 func testConnId() ouroboros_conn.ConnectionId {
-	id := ouroboros_conn.NewConnectionId(
+	return ouroboros_conn.NewConnectionId(
 		&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
 		&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3002},
 	)
-	return ouroboros_conn.NewConnectionId(id.LocalAddr, id.RemoteAddr)
 }
 
 type stubBlockfetchBatchServer struct {

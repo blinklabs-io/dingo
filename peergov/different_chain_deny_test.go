@@ -23,7 +23,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/event"
-	"github.com/blinklabs-io/gouroboros/connection"
+	gouroboros_connection "github.com/blinklabs-io/gouroboros/connection"
 	"github.com/blinklabs-io/gouroboros/protocol/handshake"
 	"github.com/stretchr/testify/require"
 )
@@ -173,7 +173,7 @@ func TestDifferentChainDenialSparesTopologyPeerOnSameEndpoint(t *testing.T) {
 	pg := NewPeerGovernor(PeerGovernorConfig{
 		Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
 	})
-	connId := connection.NewConnectionId(
+	connId := gouroboros_connection.NewConnectionId(
 		&net.TCPAddr{IP: net.ParseIP("44.0.0.250"), Port: 3001},
 		&net.TCPAddr{IP: net.ParseIP("44.0.0.1"), Port: 3001},
 	)
@@ -285,7 +285,7 @@ func TestDenyDifferentChainPeerCoversLedgerRelayHostname(t *testing.T) {
 	pg := NewPeerGovernor(PeerGovernorConfig{
 		Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
 	})
-	connId := connection.NewConnectionId(
+	connId := gouroboros_connection.NewConnectionId(
 		&net.TCPAddr{IP: net.ParseIP("44.0.0.250"), Port: 3001},
 		&net.TCPAddr{IP: net.ParseIP("44.0.0.2"), Port: 3001},
 	)

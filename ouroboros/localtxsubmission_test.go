@@ -965,11 +965,10 @@ func (m *blockingLocalTxMempool) AddTransaction(
 }
 
 func localTxSubmissionTestConnId(port int) connection.ConnectionId {
-	id := connection.NewConnectionId(
+	return connection.NewConnectionId(
 		&net.TCPAddr{},
 		&net.TCPAddr{Port: port},
 	)
-	return connection.NewConnectionId(id.LocalAddr, id.RemoteAddr)
 }
 
 // The validation context must end when the connection is torn down.

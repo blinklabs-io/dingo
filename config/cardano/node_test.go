@@ -744,7 +744,7 @@ func TestCardanoNodeConfigConsensusMode(t *testing.T) {
 		praos    bool
 	}{
 		{network: "dijkstra", wantMode: "GenesisMode", praos: false},
-		{network: "musashi", wantMode: "PraosMode", praos: true},
+		{network: "musashi", wantMode: "GenesisMode", praos: false},
 		{network: "preview", wantMode: "GenesisMode"},
 		{network: "preprod", wantMode: "GenesisMode"},
 		{network: "mainnet", wantMode: "GenesisMode"},

@@ -17,6 +17,7 @@ package migrations_test
 import (
 	"context"
 	"database/sql"
+	"slices"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
@@ -33,8 +34,11 @@ func TestPoolRelayPortMetadataPresenceMigration(t *testing.T) {
 	version := migrations.StableVersion("pool-relay-port-metadata-presence")
 	registry, err := migrations.SQLiteRegistry()
 	require.NoError(t, err)
-	require.Equal(t, version, registry[len(registry)-1].Version)
-	db, runTo := migratedPrefixDB(t, len(registry)-1)
+	index := slices.IndexFunc(registry, func(m migrations.Migration) bool {
+		return m.Version == version
+	})
+	require.GreaterOrEqual(t, index, 0)
+	db, runTo := migratedPrefixDB(t, index)
 
 	_, err = db.ExecContext(
 		ctx,

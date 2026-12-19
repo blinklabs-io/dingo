@@ -17,18 +17,23 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
 	"github.com/blinklabs-io/dingo/config/cardano"
+	"github.com/blinklabs-io/dingo/internal/devnetfaucet"
 	"github.com/blinklabs-io/dingo/internal/devnetkeys"
 	"github.com/spf13/cobra"
 	"gopkg.in/yaml.v3"
@@ -39,6 +44,13 @@ const (
 	devnetStateMarker     = ".dingo-devnet-state"
 	devnetStateLock       = ".dingo-devnet.lock"
 	devnetStateVersion    = "dingo-devnet-state-v1\n"
+	devnetSocketName      = "dingo.socket"
+	// devnetPipePrefix is the namespace Windows named pipes live in.
+	devnetPipePrefix = `\\.\pipe\`
+	// devnetSocketStagingReserve covers the "/<random>/s" suffix of the
+	// private staging path the listener binds before publishing the socket;
+	// that path, not the published one, is the longest the platform sees.
+	devnetSocketStagingReserve = 16
 )
 
 var errDevnetStateInUse = errors.New("devnet state is already in use")
@@ -52,8 +64,9 @@ func (cause devnetSignalCause) Error() string {
 }
 
 var devnetOptions struct {
-	dataDir string
-	reset   bool
+	dataDir       string
+	reset         bool
+	faucetAddress string
 }
 
 type localDevnetConfig struct {
@@ -63,6 +76,7 @@ type localDevnetConfig struct {
 	BindAddr                      string `yaml:"bindAddr"`
 	DatabasePath                  string `yaml:"databasePath"`
 	CardanoConfig                 string `yaml:"cardanoConfig"`
+	SocketPath                    string `yaml:"socketPath"`
 	BlockProducer                 bool   `yaml:"blockProducer"`
 	ShelleyVRFKey                 string `yaml:"shelleyVrfKey"`
 	ShelleyKESKey                 string `yaml:"shelleyKesKey"`
@@ -88,6 +102,12 @@ func devnetCommand() *cobra.Command {
 		false,
 		"reset the saved devnet chain before starting",
 	)
+	cmd.Flags().StringVar(
+		&devnetOptions.faucetAddress,
+		"faucet-address",
+		"127.0.0.1:3010",
+		"address serving the devnet faucet (empty disables it)",
+	)
 	return cmd
 }
 
@@ -110,7 +130,10 @@ func devnetRun(cmd *cobra.Command, _ []string) (retErr error) {
 			}
 		}()
 	}
-	startTime := time.Now().UTC().Add(devnetGenesisLeadTime).Truncate(time.Second)
+	startTime := time.Now().
+		UTC().
+		Add(devnetGenesisLeadTime).
+		Truncate(time.Second)
 	releaseStateLock, err := prepareLockedDevnetState(
 		runDir,
 		persistent,
@@ -122,10 +145,26 @@ func devnetRun(cmd *cobra.Command, _ []string) (retErr error) {
 	}
 	defer func() {
 		if err := releaseStateLock(); err != nil {
-			retErr = errors.Join(retErr, fmt.Errorf("releasing devnet state lock: %w", err))
+			retErr = errors.Join(
+				retErr,
+				fmt.Errorf("releasing devnet state lock: %w", err),
+			)
 		}
 	}()
 	configPath := filepath.Join(runDir, "dingo.yaml")
+	socketPath, err := devnetSocketPath(runDir)
+	if err != nil {
+		return err
+	}
+	removeSocketDir, err := ensureDevnetSocketDir(socketPath, runDir)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := removeSocketDir(); err != nil {
+			retErr = errors.Join(retErr, err)
+		}
+	}()
 
 	executable, err := os.Executable()
 	if err != nil {
@@ -144,6 +183,33 @@ func devnetRun(cmd *cobra.Command, _ []string) (retErr error) {
 		case <-signalCtx.Done():
 		}
 	}()
+
+	var faucetListener net.Listener
+	if devnetOptions.faucetAddress != "" {
+		faucetListener, err = net.Listen("tcp", devnetOptions.faucetAddress)
+		if err != nil {
+			return fmt.Errorf("listening for faucet requests: %w", err)
+		}
+		faucet, err := devnetfaucet.New(devnetfaucet.Config{
+			Backend: devnetfaucet.NewNodeBackend(socketPath),
+			KeysDir: filepath.Join(runDir, "cardano", "keys"),
+		})
+		if err != nil {
+			_ = faucetListener.Close()
+			return fmt.Errorf("starting devnet faucet: %w", err)
+		}
+		faucetDone := make(chan error, 1)
+		go func() { faucetDone <- faucet.Serve(signalCtx, faucetListener) }()
+		defer func() {
+			cancelSignal(nil)
+			if err := <-faucetDone; err != nil {
+				retErr = errors.Join(
+					retErr,
+					fmt.Errorf("serving devnet faucet: %w", err),
+				)
+			}
+		}()
+	}
 
 	child := exec.CommandContext(
 		signalCtx,
@@ -180,11 +246,21 @@ func devnetRun(cmd *cobra.Command, _ []string) (retErr error) {
 	}
 	if _, err := fmt.Fprintf(
 		cmd.OutOrStdout(),
-		"Starting single-node devnet (network magic 42). Press Ctrl+C to stop.\n%s: %s\n",
+		"Starting single-node devnet (network magic 42). Press Ctrl+C to stop.\n%s: %s\nNode socket: %s\n",
 		dataKind,
 		runDir,
+		socketPath,
 	); err != nil {
 		return fmt.Errorf("writing devnet startup message: %w", err)
+	}
+	if faucetListener != nil {
+		if _, err := fmt.Fprintf(
+			cmd.OutOrStdout(),
+			"Faucet: http://%s/fund\n",
+			faucetListener.Addr(),
+		); err != nil {
+			return fmt.Errorf("writing devnet startup message: %w", err)
+		}
 	}
 	if globalFlags.debug {
 		child.Args = append(child.Args, "--debug")
@@ -198,11 +274,109 @@ func devnetRun(cmd *cobra.Command, _ []string) (retErr error) {
 	return nil
 }
 
+// devnetSocketLimit is the longest socket path the platform accepts.
+func devnetSocketLimit() int {
+	switch runtime.GOOS {
+	case "darwin", "freebsd", "openbsd", "netbsd", "dragonfly":
+		return 103
+	default:
+		return 107
+	}
+}
+
+func devnetSocketDirFits(dir string) bool {
+	limit := devnetSocketLimit()
+	return len(dir)+1+len(devnetSocketName) <= limit &&
+		len(dir)+devnetSocketStagingReserve <= limit
+}
+
+// devnetSocketPath places the node socket inside the 0700 run directory.
+// When that path is too long for a socket address (macOS temporary
+// directories and deep data directories), it falls back to a directory under
+// the system temporary directory whose name is derived from the run
+// directory, so every run of the same state uses the same path. The
+// fallback directory is created 0700 by ensureDevnetSocketDir.
+func devnetSocketPath(runDir string) (string, error) {
+	if runtime.GOOS == "windows" {
+		return devnetPipePath(runDir), nil
+	}
+	return devnetSocketPathIn(runDir, os.TempDir(), "/tmp")
+}
+
+// devnetPipePath names the Windows named pipe the node listens on. Pipe
+// names cannot contain path separators or a drive colon, so the name is
+// derived from a hash of the run directory: stable across restarts of the
+// same state, distinct between state directories.
+func devnetPipePath(runDir string) string {
+	sum := sha256.Sum256([]byte(runDir))
+	return devnetPipePrefix + "dingo-devnet-" + hex.EncodeToString(sum[:8])
+}
+
+func devnetSocketPathIn(runDir string, tempDirs ...string) (string, error) {
+	if devnetSocketDirFits(runDir) {
+		return filepath.Join(runDir, devnetSocketName), nil
+	}
+	sum := sha256.Sum256([]byte(runDir))
+	name := "dingo-devnet-" + hex.EncodeToString(sum[:6])
+	for _, tempDir := range tempDirs {
+		// A temporary directory that does not exist is passed over, as a
+		// TMPDIR naming one would otherwise fail every long state directory.
+		if info, err := os.Stat(tempDir); err != nil || !info.IsDir() {
+			continue
+		}
+		dir := filepath.Join(tempDir, name)
+		if devnetSocketDirFits(dir) {
+			return filepath.Join(dir, devnetSocketName), nil
+		}
+	}
+	return "", fmt.Errorf(
+		"devnet node socket path under %q exceeds the %d-byte platform limit and no short temporary directory is available; use a shorter --data-dir",
+		runDir,
+		devnetSocketLimit(),
+	)
+}
+
+// ensureDevnetSocketDir prepares the directory of a fallback socket path and
+// returns a function that removes it. The name is predictable and lives in a
+// shared temporary directory, so an existing entry is only reused when it is
+// a real directory owned by this user with mode 0700.
+func ensureDevnetSocketDir(socketPath, runDir string) (func() error, error) {
+	dir := filepath.Dir(socketPath)
+	if dir == runDir || strings.HasPrefix(socketPath, devnetPipePrefix) {
+		return func() error { return nil }, nil
+	}
+	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return nil, fmt.Errorf("creating devnet socket directory: %w", err)
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return nil, fmt.Errorf("checking devnet socket directory: %w", err)
+	}
+	if !devnetPrivateDirectory(info) {
+		return nil, fmt.Errorf(
+			"devnet socket directory %q must be a private directory owned by the current user",
+			dir,
+		)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("restricting devnet socket directory: %w", err)
+	}
+	return func() error {
+		if err := os.RemoveAll(dir); err != nil {
+			return fmt.Errorf("removing devnet socket directory: %w", err)
+		}
+		return nil
+	}, nil
+}
+
 func devnetRunDirectory(dataDir string) (string, error) {
 	if dataDir == "" {
 		runDir, err := os.MkdirTemp("", "dingo-devnet-")
 		if err != nil {
-			return "", fmt.Errorf("creating temporary devnet directory: %w", err)
+			return "", fmt.Errorf(
+				"creating temporary devnet directory: %w",
+				err,
+			)
 		}
 		return resolveExistingPrefix(runDir), nil
 	}
@@ -272,7 +446,10 @@ func prepareLockedDevnetState(
 		startTime,
 	); err != nil {
 		if releaseErr := releaseStateLock(); releaseErr != nil {
-			err = errors.Join(err, fmt.Errorf("releasing devnet state lock: %w", releaseErr))
+			err = errors.Join(
+				err,
+				fmt.Errorf("releasing devnet state lock: %w", releaseErr),
+			)
 		}
 		err = errors.Join(err, root.Close())
 		return nil, err
@@ -282,15 +459,23 @@ func prepareLockedDevnetState(
 	}, nil
 }
 
-func devnetStatePathComponents(runDir string) (string, string, []string, error) {
+func devnetStatePathComponents(
+	runDir string,
+) (string, string, []string, error) {
 	absRunDir, err := filepath.Abs(runDir)
 	if err != nil {
-		return "", "", nil, fmt.Errorf("resolving devnet data directory: %w", err)
+		return "", "", nil, fmt.Errorf(
+			"resolving devnet data directory: %w",
+			err,
+		)
 	}
 	volumeRoot := filepath.VolumeName(absRunDir) + string(filepath.Separator)
 	relRunDir, err := filepath.Rel(volumeRoot, absRunDir)
 	if err != nil {
-		return "", "", nil, fmt.Errorf("resolving devnet data directory: %w", err)
+		return "", "", nil, fmt.Errorf(
+			"resolving devnet data directory: %w",
+			err,
+		)
 	}
 	if relRunDir == "." {
 		return absRunDir, volumeRoot, nil, nil
@@ -426,7 +611,10 @@ func checkDevnetStateDirectory(
 	case errors.Is(err, fs.ErrNotExist):
 		entries, readErr := fs.ReadDir(root.FS(), ".")
 		if readErr != nil {
-			return false, fmt.Errorf("reading devnet data directory: %w", readErr)
+			return false, fmt.Errorf(
+				"reading devnet data directory: %w",
+				readErr,
+			)
 		}
 		for _, entry := range entries {
 			if entry.Name() == devnetStateLock {
@@ -592,17 +780,35 @@ func writeLocalDevnetConfig(
 	root *os.Root,
 	path, configDir, dataDir string,
 ) error {
+	// dataDir is always <run directory>/data.
+	socketPath, err := devnetSocketPath(filepath.Dir(dataDir))
+	if err != nil {
+		return err
+	}
 	config := localDevnetConfig{
-		RunMode:                       "dev",
-		Network:                       "devnet",
-		NetworkMagic:                  42,
-		BindAddr:                      "127.0.0.1",
-		DatabasePath:                  dataDir,
-		CardanoConfig:                 filepath.Join(configDir, "config.json"),
-		BlockProducer:                 true,
-		ShelleyVRFKey:                 filepath.Join(configDir, "keys", "vrf.skey"),
-		ShelleyKESKey:                 filepath.Join(configDir, "keys", "kes.skey"),
-		ShelleyOperationalCertificate: filepath.Join(configDir, "keys", "opcert.cert"),
+		RunMode:       "dev",
+		Network:       "devnet",
+		NetworkMagic:  42,
+		BindAddr:      "127.0.0.1",
+		DatabasePath:  dataDir,
+		CardanoConfig: filepath.Join(configDir, "config.json"),
+		SocketPath:    socketPath,
+		BlockProducer: true,
+		ShelleyVRFKey: filepath.Join(
+			configDir,
+			"keys",
+			"vrf.skey",
+		),
+		ShelleyKESKey: filepath.Join(
+			configDir,
+			"keys",
+			"kes.skey",
+		),
+		ShelleyOperationalCertificate: filepath.Join(
+			configDir,
+			"keys",
+			"opcert.cert",
+		),
 	}
 	data, err := yaml.Marshal(config)
 	if err != nil {
