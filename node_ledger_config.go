@@ -56,7 +56,7 @@ func (n *Node) chainsyncSyncTarget(
 // Truncate rebuilds the ledger, so a field added here reaches both paths.
 // The two were previously written out separately, and every divergence
 // silently disabled operator-configured behavior until the process
-// restarted: the CIP-50/CIP-0163 reward flags, then the block
+// restarted: the CIP-23/CIP-50/CIP-0163 reward flags, then the block
 // pipeline flags, then GenesisSelectionStateFunc, which left
 // a restored or truncated node resolving deep forks by Praos length alone
 // with Ouroboros Genesis density selection switched off. Building the
@@ -277,6 +277,9 @@ func (n *Node) ledgerStateConfigBase() ledger.LedgerStateConfig {
 		// never on the era or a run mode alone: a released node runs Dijkstra
 		// on plain Praos.
 		Praos2ChainDepState: n.config.musashiPrototypeIdentity(),
+		// CIP-23 minimum pool margin (minimum variable fee). Operator-set,
+		// off by default (0), effective only in Dijkstra and later.
+		MinPoolMargin: n.config.minPoolMargin,
 		// CIP-50 pledge-leverage reward cap. Operator-set (not derived from
 		// the network) and off by default; enable only where every node
 		// also enables it.

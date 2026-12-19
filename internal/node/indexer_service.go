@@ -128,6 +128,7 @@ func newIndexerWriter(
 	deriver, err := indexer.NewDeriver(deps.Indexer, indexer.DeriveConfig{
 		Logger:                     deps.Logger,
 		NodeConfig:                 deps.NodeConfig,
+		MinPoolMargin:              deps.MinPoolMargin,
 		PledgeLeverageEnabled:      deps.PledgeLeverageEnabled,
 		PledgeLeverage:             deps.PledgeLeverage,
 		FullPotRewardsEnabled:      deps.FullPotRewardsEnabled,

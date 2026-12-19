@@ -3942,6 +3942,45 @@ func (e *Engine) SaveRewardAdaPotsForEpoch(
 	return nil
 }
 
+// MinPoolMarginRat converts a CIP-23 minPoolMargin basis-points value to a
+// rational in [0, 1], returning nil when the value is 0 (feature disabled).
+// 150 bp => 150/10000. Uses SetUint64 (not int64(basisPoints)) to avoid a
+// gosec G115 uint->int64 conversion finding.
+func MinPoolMarginRat(basisPoints uint) *big.Rat {
+	if basisPoints == 0 {
+		return nil
+	}
+	return new(big.Rat).SetFrac(
+		new(big.Int).SetUint64(uint64(basisPoints)),
+		big.NewInt(10_000),
+	)
+}
+
+// ApplyMinPoolMarginConfig raises params.MinPoolMargin to the CIP-23 minimum
+// pool margin operator setting, so the split pays each pool the greater of its
+// declared margin, the configured floor and any enacted minimum already on
+// params. It does nothing when the configured value is zero or the calculation
+// is for a pre-Dijkstra era, which keeps those reward calculations unchanged.
+// It must run after ApplyPoolMinimaPParams, which resets the field. This is
+// the reward-path half of the whole-feature Dijkstra+ gate; the certificate
+// half is that checkPoolMarginFloor is wired only into ValidateTxDijkstra.
+func ApplyMinPoolMarginConfig(
+	params *rewards.Parameters,
+	cfg Config,
+	calculationEraID uint,
+) {
+	if cfg.MinPoolMargin == 0 {
+		return
+	}
+	if calculationEraID < eras.DijkstraEraDesc.Id {
+		return
+	}
+	floor := MinPoolMarginRat(cfg.MinPoolMargin)
+	if params.MinPoolMargin == nil || params.MinPoolMargin.Cmp(floor) < 0 {
+		params.MinPoolMargin = floor
+	}
+}
+
 // ApplyPoolMinimaPParams copies the enacted minimum pool margin and minimum
 // pool cost from the reward round's protocol parameters onto the reward
 // parameters, so the split pays each pool as if it declared
@@ -4106,6 +4145,10 @@ func (e *Engine) RewardParameters(
 	// but keeps Conway's version, so no clamp applies; the minima come from
 	// the performance epoch with no calculation-epoch override.
 	ApplyPoolMinimaPParams(&params, performancePParams)
+	// CIP-23: overlay the operator-configured minimum pool margin, gated to
+	// Dijkstra and later. Single chokepoint feeding both the boundary apply and
+	// the async precompute, so both agree.
+	ApplyMinPoolMarginConfig(&params, e.config, calculationEraDesc.Id)
 	// CIP-0163: overlay the operator-configured full-pot feature gate onto the
 	// on-chain-derived parameters. This is the single chokepoint feeding both
 	// the boundary apply and the async precompute path, so both agree.

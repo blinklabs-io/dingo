@@ -1187,11 +1187,11 @@ var flagSpecs = []flagSpec{
 		"include the build version in forged block headers (CIP-0203)",
 	),
 
-	// Accepted for compatibility; Dijkstra uses the enacted protocol parameters.
+	// CIP-23 minimum pool margin / minimum variable fee (consensus-affecting; default 0 = off)
 	uintFlag(
 		"MinPoolMargin",
 		"min-pool-margin",
-		"no effect on validation or rewards (Dijkstra uses the enacted minPoolMargin and minPoolCost protocol parameters); still a startup gate, so changing it on an existing database fails startup",
+		"CIP-23 minimum pool margin in basis points [0,10000] (150 = 1.5%); 0 disables (enable only where every node also enables it)",
 	),
 	// CIP-0163 full-pot reward distribution (consensus-affecting; default off)
 	boolFlag(
