@@ -36,7 +36,7 @@ WORKDIR /antithesis/customer
 RUN make CGO_ENABLED=1 BUILD_TAGS="dingo_extra_plugins antithesis" build
 
 FROM ghcr.io/blinklabs-io/cardano-cli:11.4.0.0-2@sha256:a406a55bb9bbf730879c97e2bc8bfe66fbc531afea86115850a7102bb2d46c88 AS cardano-cli
-FROM ghcr.io/blinklabs-io/cardano-configs:20261219-1@sha256:6373ef07ba577aed1222eaeaff8cab88cbbd837e6ef19b5227cc082500574600 AS cardano-configs
+FROM ghcr.io/blinklabs-io/cardano-configs:20261219-2@sha256:f21a0cbaeebadd2ba0a8a606ae18366c3ecb7ed82e6ebc2ce6231986af7473db AS cardano-configs
 FROM ghcr.io/blinklabs-io/nview:0.17.0@sha256:9b3c78702d3074cae7fe410e8594d98dbac7414ffb5512b00877558964a956b8 AS nview
 FROM ghcr.io/blinklabs-io/txtop:0.17.0@sha256:ac64eec8467f579d01a7cf070e9d006b7b509e31cd1d701b5882933f3b8f7b42 AS txtop
 
