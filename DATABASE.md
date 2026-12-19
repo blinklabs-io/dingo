@@ -183,7 +183,12 @@ spends are written, before a restamp, and before any statement on the
 batch's transaction that names `utxo`, a `utxo_` table or `asset_holding`
 (`barrierQueryer`). That barrier also keeps any other `utxo` insert -- a
 transaction applied again or whose identity row was stored, which inserts its
-outputs as before -- from taking an id below a queued one.
+outputs as before -- from taking an id below a queued one. A spend redeemer's
+single-output payment-credential lookup is the exception: it reads a queued
+output's immutable credential from the queue, or queries the stored row without
+flushing unrelated outputs. This view includes only queued entries from successfully applied transactions,
+rolls back with savepoints, and is discarded when those outputs are flushed so
+later stored-row repairs remain visible.
 
 SQLite keeps planner statistics current while the node runs. A node synced from
 genesis never ran `ANALYZE`, and without `sqlite_stat1` the planner picks
