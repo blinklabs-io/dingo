@@ -978,6 +978,48 @@ func (s *Store) DeleteRewardOutputsForEpoch(
 	return nil
 }
 
+// DeleteRewardAccountOutputBatchForEpoch deletes at most limit account output
+// rows of epoch by primary key, in the caller's transaction. A caller that
+// commits between batches bounds the rows, and the index entries they carry,
+// that one write transaction holds the writer for.
+func (s *Store) DeleteRewardAccountOutputBatchForEpoch(
+	epoch uint64,
+	limit int,
+	txn types.Txn,
+) (int, error) {
+	if limit <= 0 {
+		return 0, errors.New("reward output delete batch must be positive")
+	}
+	sqlEpoch, err := checkedInt64(epoch)
+	if err != nil {
+		return 0, err
+	}
+	deleted := 0
+	err = s.withWriteTransaction(
+		txn,
+		func(db queryer, ctx context.Context) error {
+			ids, err := s.selectRewardRowIDs(
+				ctx, db, "reward_account_output", "epoch = ?",
+				0, sqlEpoch, limit,
+			)
+			if err != nil {
+				return err
+			}
+			if err := s.deleteRewardRowsByID(
+				ctx, db, "reward_account_output", ids,
+			); err != nil {
+				return err
+			}
+			deleted = len(ids)
+			return nil
+		},
+	)
+	if err != nil {
+		return 0, fmt.Errorf("delete reward account output batch: %w", err)
+	}
+	return deleted, nil
+}
+
 func (s *Store) SaveRewardPoolOutputs(
 	outputs []*models.RewardPoolOutput,
 	txn types.Txn,
