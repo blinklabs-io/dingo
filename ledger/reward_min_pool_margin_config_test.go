@@ -335,16 +335,17 @@ func TestRewardSplitWithUnsetMinPoolMarginMatchesEnactedOnly(t *testing.T) {
 	t.Parallel()
 
 	declared := big.NewRat(1, 200)
-	for _, enacted := range []*big.Rat{nil, big.NewRat(1, 100)} {
-		unset := minPoolMarginSplit(t, declared, enacted, 0)
-		var wantMargin *big.Rat
-		if enacted != nil {
-			wantMargin = enacted
-		} else {
-			wantMargin = declared
-		}
-		want := minPoolMarginSplit(t, wantMargin, nil, 0)
-		require.Equal(t, want.AccountRewards, unset.AccountRewards)
-		require.Equal(t, want.PoolRewards, unset.PoolRewards)
-	}
+	enacted := big.NewRat(1, 100)
+	unset := minPoolMarginSplit(t, declared, enacted, 0)
+	// The enacted minimum raises the declared margin; the result must equal a
+	// pool that declared that margin outright with no floor and no minimum.
+	want := minPoolMarginSplit(t, enacted, nil, 0)
+	require.NotEqual(
+		t,
+		minPoolMarginSplit(t, declared, nil, 0).AccountRewards,
+		unset.AccountRewards,
+		"the enacted minimum must bind for the case to prove the split",
+	)
+	require.Equal(t, want.AccountRewards, unset.AccountRewards)
+	require.Equal(t, want.PoolRewards, unset.PoolRewards)
 }

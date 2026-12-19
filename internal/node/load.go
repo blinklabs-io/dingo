@@ -418,6 +418,10 @@ func loadLedgerStateConfig(
 		// must match serve mode (node.go) on replay of the same DB.
 		DelegatorInactivityEnabled: cfg.DelegatorInactivityEnabled,
 		DelegatorInactivity:        cfg.DelegatorInactivity,
+		// CIP-23 minimum pool margin: consensus-affecting (registration
+		// validation and reward split), so replay must honor the same
+		// operator floor as serve mode.
+		MinPoolMargin: cfg.MinPoolMargin,
 		DatabaseWorkerPoolConfig: ledger.DatabaseWorkerPoolConfig{
 			WorkerPoolSize: cfg.DatabaseWorkers,
 			TaskQueueSize:  cfg.DatabaseQueueSize,

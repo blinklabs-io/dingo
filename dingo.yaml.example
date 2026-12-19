@@ -1685,7 +1685,8 @@
 # MUST only be enabled (nonzero) on a network where every node also enables the
 # same value (a devnet or custom network). Enabling it off-consensus, e.g. on
 # mainnet or the public testnets, will fork this node. It takes effect only in
-# the Dijkstra era and later. Disabled by default. The value is persisted as a
+# the Dijkstra era and later. The non-myopic reward estimates use only the
+# enacted protocol minimum, not this floor. Disabled by default. The value is persisted as a
 # startup gate: changing it on an existing database fails startup.
 #
 # CLI: --min-pool-margin

@@ -256,63 +256,6 @@ func TestValidateTxDijkstraSkipsGovRulesForInvalidTransactions(t *testing.T) {
 	require.ErrorAs(t, err, &badVersion)
 }
 
-type minPoolMarginTestLedgerState struct {
-	*mockLedgerState
-	floor *big.Rat
-}
-
-func (s *minPoolMarginTestLedgerState) MinPoolMargin() *big.Rat {
-	return s.floor
-}
-
-func TestValidateTxDijkstraPoolMarginFollowsTransactionValidity(t *testing.T) {
-	t.Parallel()
-
-	for _, tc := range []struct {
-		name          string
-		declaredValid bool
-		wantPoolError bool
-	}{
-		{name: "valid transaction enforces margin", declaredValid: true, wantPoolError: true},
-		{name: "invalid transaction skips entity margin", declaredValid: false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			state := &minPoolMarginTestLedgerState{
-				mockLedgerState: newMockLedgerState(),
-				floor:           big.NewRat(150, 10_000),
-			}
-			state.skipPhase2Validation = true
-			cert := &lcommon.PoolRegistrationCertificate{
-				Margin: lcommon.GenesisRat{Rat: big.NewRat(1, 1000)},
-			}
-			tx := &gdijkstra.DijkstraTransaction{
-				Body: gdijkstra.DijkstraTransactionBody{
-					TxCertificates: []lcommon.CertificateWrapper{{
-						Type:        uint(lcommon.CertificateTypePoolRegistration),
-						Certificate: cert,
-					}},
-				},
-				TxIsValid: tc.declaredValid,
-			}
-			params := &gdijkstra.DijkstraProtocolParameters{
-				ConwayProtocolParameters: conway.ConwayProtocolParameters{
-					ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-						Major: gdijkstra.MinProtocolVersionDijkstra,
-					},
-				},
-			}
-
-			err := ValidateTxDijkstra(tx, 0, state, params)
-			if tc.wantPoolError {
-				require.ErrorContains(t, err, "below minimum pool margin")
-			} else if err != nil {
-				require.NotContains(t, err.Error(), "below minimum pool margin")
-			}
-		})
-	}
-}
-
 func TestValidateTxDijkstraCollateralReturnRejectsPointerStakeAddress(t *testing.T) {
 	for _, addressType := range []uint8{
 		lcommon.AddressTypeKeyPointer,

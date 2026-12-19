@@ -307,6 +307,9 @@ func (lv *LedgerView) SkipPhase2Validation() bool {
 // the eras.MinPoolMarginProvider interface. Without this, the Dijkstra
 // pool-margin-floor certificate rule would never see the configured floor.
 func (lv *LedgerView) MinPoolMargin() *big.Rat {
+	if lv == nil || lv.ls == nil {
+		return nil
+	}
 	return lv.ls.MinPoolMargin()
 }
 
