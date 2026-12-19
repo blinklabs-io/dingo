@@ -1,0 +1,59 @@
+//go:build !windows
+
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package migrations_test
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
+	"github.com/stretchr/testify/require"
+)
+
+// TestFileLockerRefusesDanglingSymlink proves Acquire does not hang or
+// succeed when the lock path is a dangling symlink. The lock path must not
+// be created through the symlink, and Acquire must return a refusal, not
+// the context deadline.
+func TestFileLockerRefusesDanglingSymlink(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "metadata.sqlite.migrate.lock")
+	require.NoError(t, os.Symlink(filepath.Join(dir, "missing"), path))
+
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := migrations.NewFileLocker(path).Acquire(ctx, nil)
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		require.Error(t, err)
+		require.False(t, errors.Is(err, context.DeadlineExceeded),
+			"Acquire returned the deadline, not a refusal: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("Acquire ignored its context deadline on a dangling symlink")
+	}
+}

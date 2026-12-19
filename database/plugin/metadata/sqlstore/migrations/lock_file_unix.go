@@ -28,6 +28,13 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// lockFileMode is the permission set of a lock file Acquire creates: owner
+// read and write, group read, none for anyone else. A group shares the data
+// directory, and its members must open the lock file. They only open it
+// read-only, because flock needs no write access, so read access is enough
+// and write is not granted. The process umask can clear bits of it.
+const lockFileMode = 0o640
+
 type fileLocker struct {
 	path string
 }
@@ -41,7 +48,7 @@ func (l *fileLocker) Acquire(
 	ctx context.Context,
 	_ *sql.Conn,
 ) (func() error, error) {
-	file, err := os.OpenFile(l.path, os.O_CREATE|os.O_RDWR, 0o600)
+	file, err := openLockFile(ctx, l.path)
 	if err != nil {
 		return nil, fmt.Errorf("open metadata migration lock: %w", err)
 	}
@@ -74,4 +81,74 @@ func (l *fileLocker) Acquire(
 		})
 		return releaseErr
 	}, nil
+}
+
+// openLockFile opens an existing lock file without O_CREAT and read-only,
+// because flock needs no write access and a kernel with fs.protected_regular
+// refuses an O_CREAT open of a file another uid owns in a sticky directory,
+// whatever its mode. An absent file is created exclusively; the loser of a
+// creation race loops and opens the winner's file. A symlink at the path
+// whose target is missing is refused: O_EXCL refuses it too, so the loop
+// would never end. A symlink to an existing file is followed. A path that
+// is not a regular file, such as a directory, is refused.
+func openLockFile(ctx context.Context, path string) (*os.File, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		// O_NONBLOCK so that a named pipe with no writer fails the type
+		// check below instead of blocking here past the context deadline.
+		// It has no effect on a regular file.
+		file, err := os.OpenFile(path, os.O_RDONLY|unix.O_NONBLOCK, 0)
+		if err == nil {
+			return requireRegular(file, path)
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+
+		file, err = os.OpenFile(
+			path,
+			os.O_CREATE|os.O_EXCL|os.O_RDWR,
+			lockFileMode,
+		)
+		if !errors.Is(err, os.ErrExist) {
+			return file, err
+		}
+
+		info, lerr := os.Lstat(path)
+		if lerr != nil {
+			if errors.Is(lerr, os.ErrNotExist) {
+				continue
+			}
+			return nil, lerr
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf(
+				"metadata migration lock %s is a symlink to a missing file",
+				path,
+			)
+		}
+	}
+}
+
+// requireRegular closes file and returns an error unless it is a regular
+// file, so that Acquire never locks a directory or a device.
+func requireRegular(file *os.File, path string) (*os.File, error) {
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+
+	if !info.Mode().IsRegular() {
+		_ = file.Close()
+		return nil, fmt.Errorf(
+			"metadata migration lock %s is not a regular file",
+			path,
+		)
+	}
+
+	return file, nil
 }
