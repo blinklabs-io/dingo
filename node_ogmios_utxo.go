@@ -93,11 +93,9 @@ func (s *ogmiosLedgerState) UTxO(
 			)
 		}
 		ret = append(ret, ogmios.UTxO{
-			OutputReference: ogmios.OutputReference{
-				Transaction: lcommon.NewBlake2b256(id.Hash[:]),
-				Index:       uint32(id.Idx),
-			},
-			Output: output,
+			Transaction: lcommon.NewBlake2b256(id.Hash[:]),
+			Index:       uint32(id.Idx),
+			Output:      output,
 		})
 	}
 	return ret, nil

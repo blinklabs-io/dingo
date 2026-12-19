@@ -23,7 +23,6 @@ import (
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
-	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	gdijkstra "github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	"github.com/stretchr/testify/require"
 )
@@ -94,16 +93,14 @@ func TestValidateTxDijkstraPlutusV4LegacyKeyHashGuards(t *testing.T) {
 	v4CostModel := cfg.DijkstraGenesis().PlutusV4CostModel
 	require.Len(t, v4CostModel, 369)
 	params := &gdijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-				Major: gdijkstra.MinProtocolVersionDijkstra,
-			},
-			MaxTxExUnits: lcommon.ExUnits{
-				Memory: 16_500_000,
-				Steps:  10_000_000_000,
-			},
-			CostModels: map[uint][]int64{3: v4CostModel},
+		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+			Major: gdijkstra.MinProtocolVersionDijkstra,
 		},
+		MaxTxExUnits: lcommon.ExUnits{
+			Memory: 16_500_000,
+			Steps:  10_000_000_000,
+		},
+		CostModels: map[uint][]int64{3: v4CostModel},
 	}
 
 	// The field observation is a phase-2 behavior. Phase-1 validation is
