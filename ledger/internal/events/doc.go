@@ -22,6 +22,8 @@
 // Package ledger re-exports every name it had before the types moved here, as
 // aliases, constants and forwarding functions, and importers elsewhere use
 // those names. The replay mark on ChainsyncEvent is unexported and is set and
-// read only through Replay and IsReplay, so that no producer outside ledger
-// can set it.
+// read only through Replay and IsReplay. Any package under ledger/ can call
+// them; code outside ledger/ cannot import this package, and reaches
+// ChainsyncEvent only through ledger's alias, which has no field or method
+// for the mark.
 package events

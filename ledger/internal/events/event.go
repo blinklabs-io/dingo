@@ -128,9 +128,10 @@ type ChainsyncEvent struct {
 	InvalidatePeerHeaderHistory func()
 	// historyReplay identifies a buffered event whose history was
 	// recorded before it was detached from the replay queue. It is
-	// unexported so that only ledger, through Replay and IsReplay, can
-	// set or read it: the importers of ledger see the same fields as
-	// before the type moved here.
+	// unexported so that it is set and read only through Replay and
+	// IsReplay, which any package under ledger/ can call. Code outside
+	// ledger/ cannot import this package, and the importers of ledger
+	// see the same fields as before the type moved here.
 	historyReplay bool
 	BlockNumber   uint64
 	Type          uint // Block or header type ID
