@@ -16,6 +16,23 @@ package mempool
 
 import (
 	"sync"
+
+	"github.com/blinklabs-io/dingo/event"
+)
+
+// The kinds of nextTxStep, each what NextTxUntil does after one look at the
+// pool.
+const (
+	// nextTxSkip moves on to the next pool entry.
+	nextTxSkip nextTxKind = iota
+	// nextTxOversized logs the skipped oversized body and moves on.
+	nextTxOversized
+	// nextTxReturn returns the step's transaction, which may be nil.
+	nextTxReturn
+	// nextTxCacheFull waits for a freed cache slot or relay budget.
+	nextTxCacheFull
+	// nextTxAwaitAdd waits on the step's admission subscription.
+	nextTxAwaitAdd
 )
 
 type MempoolConsumer struct {
@@ -123,121 +140,139 @@ func (m *MempoolConsumer) NextTxUntil(
 		default:
 		}
 
-		m.mempool.RLock()
-		m.nextTxIdxMu.Lock()
+		step := m.peek(blocking)
 
-		// Check if we have a transaction available
-		if m.nextTxIdx < len(m.mempool.transactions) {
-			poolTx := m.mempool.transactions[m.nextTxIdx]
-			if poolTx != nil {
-				// A body larger than this consumer's total byte budget can never
-				// become cacheable. Skip it so it cannot permanently pin the
-				// cursor and prevent later transactions from being relayed.
-				if int64(len(poolTx.Cbor)) > m.cacheLimitBytes {
-					hash := poolTx.Hash
-					size := len(poolTx.Cbor)
-					limit := m.cacheLimitBytes
-					m.nextTxIdx++
-					m.nextTxIdxMu.Unlock()
-					m.mempool.RUnlock()
-					m.mempool.metrics.consumerCacheBytesSkipped.Inc()
-					m.mempool.logger.Warn(
-						"skipping transaction that exceeds this consumer's "+
-							"relay cache byte budget; it will never be "+
-							"relayed to this consumer",
-						"component", "mempool",
-						"tx_hash", hash,
-						"tx_size_bytes", size,
-						"cache_limit_bytes", limit,
-					)
-					continue
-				}
-				// The pool can resurface the same hash at a later cursor
-				// position -- a revalidation swap or a remove-then-readmit
-				// -- while an earlier offer of it is still outstanding
-				// (served but not yet acknowledged, or still resident).
-				// Re-offering it would create a second, ambiguous entry in
-				// the peer's FIFO ack window, so advance past it instead of
-				// resending.
-				if m.isOffered(poolTx.Hash) {
-					m.nextTxIdx++
-					m.nextTxIdxMu.Unlock()
-					m.mempool.RUnlock()
-					continue
-				}
-				cached, aggregateChanged := m.cacheTransaction(poolTx)
-				if !cached {
-					m.nextTxIdxMu.Unlock()
-					m.mempool.RUnlock()
-					if !blocking {
-						return nil
-					}
-					select {
-					case <-m.cacheSlot:
-						continue
-					case <-aggregateChanged:
-						continue
-					case <-m.done:
-						return nil
-					case <-m.mempool.done:
-						return nil
-					}
-				}
-				// Clone while holding the pool read lock so neither the caller
-				// nor the consumer cache shares mutable CBOR with pool storage.
-				nextTx := cloneMempoolTransaction(poolTx)
-				// Increment next TX index atomically with reading it
-				m.nextTxIdx++
-				m.nextTxIdxMu.Unlock()
-				m.mempool.RUnlock()
-
-				return nextTx
-			}
-			m.nextTxIdx++
-			m.nextTxIdxMu.Unlock()
-			m.mempool.RUnlock()
+		// Each kind is acted on with both locks released, so that no log
+		// line, metric or wait runs under the pool read lock.
+		switch step.kind {
+		case nextTxSkip:
 			continue
-		}
+		case nextTxOversized:
+			m.mempool.metrics.consumerCacheBytesSkipped.Inc()
+			m.mempool.logger.Warn(
+				"skipping transaction that exceeds this consumer's "+
+					"relay cache byte budget; it will never be "+
+					"relayed to this consumer",
+				"component", "mempool",
+				"tx_hash", step.hash,
+				"tx_size_bytes", step.size,
+				"cache_limit_bytes", step.limit,
+			)
 
-		// No transaction available
-		if !blocking {
-			m.nextTxIdxMu.Unlock()
-			m.mempool.RUnlock()
-			return nil
-		}
-
-		// If eventBus is nil, fall back to non-blocking behavior
-		if m.mempool.eventBus == nil {
-			m.nextTxIdxMu.Unlock()
-			m.mempool.RUnlock()
-			return nil
-		}
-
-		// Wait for a transaction to be added
-		addTxSubId, addTxChan := m.mempool.eventBus.Subscribe(
-			AddTransactionEventType,
-		)
-		m.nextTxIdxMu.Unlock()
-		m.mempool.RUnlock()
-
-		// Block until an event arrives or shutdown is signaled
-		select {
-		case <-addTxChan:
-			m.mempool.eventBus.Unsubscribe(AddTransactionEventType, addTxSubId)
-			// Loop back to check if transaction is available
-			// This naturally handles the case of multiple rapid additions
-		case <-m.done:
-			m.mempool.eventBus.Unsubscribe(AddTransactionEventType, addTxSubId)
-			return nil
-		case <-stop:
-			m.mempool.eventBus.Unsubscribe(AddTransactionEventType, addTxSubId)
-			return nil
-		case <-m.mempool.done:
-			// Mempool is shutting down, unsubscribe and exit
-			m.mempool.eventBus.Unsubscribe(AddTransactionEventType, addTxSubId)
-			return nil
+			continue
+		case nextTxReturn:
+			return step.tx
+		case nextTxCacheFull:
+			select {
+			case <-m.cacheSlot:
+				continue
+			case <-step.aggregateChanged:
+				continue
+			case <-m.done:
+				return nil
+			case <-m.mempool.done:
+				return nil
+			}
+		case nextTxAwaitAdd:
+			// Block until an event arrives or shutdown is signaled. An
+			// arrival loops back to check the pool, which also covers
+			// several rapid additions.
+			select {
+			case <-step.added:
+				m.mempool.eventBus.Unsubscribe(AddTransactionEventType, step.subID)
+			case <-m.done:
+				m.mempool.eventBus.Unsubscribe(AddTransactionEventType, step.subID)
+				return nil
+			case <-stop:
+				m.mempool.eventBus.Unsubscribe(AddTransactionEventType, step.subID)
+				return nil
+			case <-m.mempool.done:
+				m.mempool.eventBus.Unsubscribe(AddTransactionEventType, step.subID)
+				return nil
+			}
 		}
 	}
+}
+
+// peek reads the pool at the cursor under the pool read lock and the cursor
+// lock, advances the cursor where the entry is passed over, and says what
+// NextTxUntil does next once both are released.
+//
+// Both locks are released by defer, so that a panic its caller recovers leaves
+// neither held: a held read lock would stop every pool writer.
+func (m *MempoolConsumer) peek(blocking bool) nextTxStep {
+	m.mempool.RLock()
+	defer m.mempool.RUnlock()
+	m.nextTxIdxMu.Lock()
+	defer m.nextTxIdxMu.Unlock()
+
+	// If the cursor is past the pool's end, then a blocking call subscribes
+	// to admissions under both locks, so that no admission lands between the
+	// check and the subscription unseen. A nil event bus falls back to a
+	// non-blocking call.
+	if m.nextTxIdx >= len(m.mempool.transactions) {
+		if !blocking || m.mempool.eventBus == nil {
+			return nextTxStep{kind: nextTxReturn}
+		}
+
+		subID, added := m.mempool.eventBus.Subscribe(AddTransactionEventType)
+
+		return nextTxStep{
+			kind:  nextTxAwaitAdd,
+			subID: subID,
+			added: added,
+		}
+	}
+
+	poolTx := m.mempool.transactions[m.nextTxIdx]
+	if poolTx == nil {
+		m.nextTxIdx++
+		return nextTxStep{kind: nextTxSkip}
+	}
+
+	// A body larger than this consumer's total byte budget can never become
+	// cacheable. Skip it so it cannot permanently pin the cursor and prevent
+	// later transactions from being relayed.
+	if int64(len(poolTx.Cbor)) > m.cacheLimitBytes {
+		m.nextTxIdx++
+
+		return nextTxStep{
+			kind:  nextTxOversized,
+			hash:  poolTx.Hash,
+			size:  len(poolTx.Cbor),
+			limit: m.cacheLimitBytes,
+		}
+	}
+
+	// The pool can resurface the same hash at a later cursor position -- a
+	// revalidation swap or a remove-then-readmit -- while an earlier offer of
+	// it is still outstanding (served but not yet acknowledged, or still
+	// resident). Re-offering it would create a second, ambiguous entry in the
+	// peer's FIFO ack window, so advance past it instead of resending.
+	if m.isOffered(poolTx.Hash) {
+		m.nextTxIdx++
+		return nextTxStep{kind: nextTxSkip}
+	}
+
+	cached, aggregateChanged := m.cacheTransaction(poolTx)
+	if !cached {
+		if !blocking {
+			return nextTxStep{kind: nextTxReturn}
+		}
+
+		return nextTxStep{
+			kind:             nextTxCacheFull,
+			aggregateChanged: aggregateChanged,
+		}
+	}
+
+	// Clone while holding the pool read lock so neither the caller nor the
+	// consumer cache shares mutable CBOR with pool storage, and advance the
+	// cursor atomically with reading it.
+	nextTx := cloneMempoolTransaction(poolTx)
+	m.nextTxIdx++
+
+	return nextTxStep{kind: nextTxReturn, tx: nextTx}
 }
 
 // isOffered reports whether hash is already advertised to the peer and
@@ -379,4 +414,29 @@ func (m *MempoolConsumer) signalCacheSlotLocked() {
 	case m.cacheSlot <- struct{}{}:
 	default:
 	}
+}
+
+// nextTxKind says what NextTxUntil does after one look at the pool.
+type nextTxKind int
+
+// nextTxStep is what one look at the pool under both of NextTxUntil's locks
+// decided, for NextTxUntil to act on with both released.
+type nextTxStep struct {
+	// kind says what NextTxUntil does next.
+	kind nextTxKind
+	// tx is the transaction nextTxReturn returns, or nil.
+	tx *MempoolTransaction
+	// hash is the oversized transaction's hash, for nextTxOversized's log.
+	hash string
+	// size is the oversized body's length in bytes, for the same log.
+	size int
+	// limit is the consumer's cache byte budget, for the same log.
+	limit int64
+	// aggregateChanged fires when the shared relay budget changes, for
+	// nextTxCacheFull; nil when only a cache slot can free.
+	aggregateChanged <-chan struct{}
+	// subID is the admission subscription nextTxAwaitAdd unsubscribes.
+	subID event.EventSubscriberId
+	// added receives the admission nextTxAwaitAdd waits for.
+	added <-chan event.Event
 }

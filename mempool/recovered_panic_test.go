@@ -189,6 +189,60 @@ func TestMempool_PreSessionPanicDoesNotBlockNextSubmit(t *testing.T) {
 	m.eventBus.Close()
 }
 
+// A panic while NextTxUntil holds the pool read lock and the cursor lock,
+// recovered by its caller, must leave both free: a pool writer and another
+// consumer's next call return.
+//
+// This uses the nil-entry stand-in for a corrupted index that the read-path
+// tests use, one level down: NextTxUntil skips a nil pool entry, so the nil is
+// the consumer's relay cache, which NextTxUntil writes under both locks.
+func TestMempool_NextTxUntilPanicDoesNotStallNextCall(t *testing.T) {
+	t.Parallel()
+
+	m := newTestMempool(t)
+	ctx := context.Background()
+	panicking := mustAddConsumer(t, m, newTestConnectionId(0))
+	other := mustAddConsumer(t, m, newTestConnectionId(1))
+
+	panicking.cache = nil
+	addMockTransactions(t, m, 1)
+
+	recovered := callRecovering(func() { panicking.NextTxUntil(false, nil) })
+	require.NotNil(t, recovered, "write to a nil consumer cache did not panic")
+
+	// If the panic left the pool read lock held, then this admission blocks
+	// on the pool write lock, so that one panicking consumer would stop every
+	// pool writer. Stop is not deferred, because it would block on the same
+	// lock.
+	txBytes := getTestTxBytes(t)
+	written := make(chan error, 1)
+
+	go func() {
+		written <- m.AddTransaction(ctx, uint(conway.EraIdConway), txBytes)
+	}()
+
+	require.NoError(t, dingotestutil.RequireReceive(
+		t, written, recoveredPanicBound,
+		"admission after a recovered NextTxUntil panic: "+
+			"the pool read lock was left held",
+	))
+
+	// If the panic left the pool read lock held behind a queued writer, then
+	// this read blocks too, so that no consumer would relay again.
+	read := make(chan *MempoolTransaction, 1)
+
+	go func() { read <- other.NextTx(false) }()
+
+	dingotestutil.RequireReceive(
+		t, read, recoveredPanicBound,
+		"another consumer's NextTx after a recovered NextTxUntil panic",
+	)
+
+	// The nil cache is replaced before Stop, which releases every cache.
+	panicking.ClearCache()
+	require.NoError(t, m.Stop(ctx))
+}
+
 // requireReadPanicFreesWriter makes read panic while it holds the pool read
 // lock, recovers it as an API handler would, and requires the next admission
 // to return.
