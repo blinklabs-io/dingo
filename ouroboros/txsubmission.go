@@ -640,7 +640,21 @@ func (o *Ouroboros) txsubmissionServerInit(
 		defer backoffTimer.Stop()
 
 		for {
-			if delay := peerScore.claimDelay(); delay > 0 {
+			delay := peerScore.claimDelay()
+			// A peer outside the fast tier is parked between ID requests, not
+			// while the rest of an earlier offer is fetched. The longer of
+			// the two waits applies.
+			if len(pending) == 0 {
+				localRoot := o.peerGov != nil &&
+					o.peerGov.IsLocalRootConnection(ctx.ConnectionId)
+				if tierDelay := o.txsubmissionTiers.delay(
+					ctx.ConnectionId,
+					localRoot,
+				); tierDelay > delay {
+					delay = tierDelay
+				}
+			}
+			if delay > 0 {
 				backoffTimer.Reset(delay)
 				select {
 				case <-backoffTimer.C:
@@ -666,6 +680,7 @@ func (o *Ouroboros) txsubmissionServerInit(
 			}
 			var txIds []txsubmission.TxIdAndSize
 			if fresh {
+				o.txsubmissionTiers.requested(ctx.ConnectionId)
 				done := make(chan struct{})
 				var err error
 				go func() {
@@ -976,7 +991,7 @@ func (o *Ouroboros) txsubmissionServerInit(
 						hashes,
 					)
 				}
-				var acceptedTxs, rejectedTxs int
+				var acceptedTxs, rejectedTxs, novelTxs int
 				for _, validatedTx := range validatedTxs {
 					txBody := validatedTx.body
 					tx := validatedTx.tx
@@ -988,6 +1003,10 @@ func (o *Ouroboros) txsubmissionServerInit(
 							tx.Hash().String(),
 						)
 					}
+					// Admitting a transaction the mempool already holds
+					// succeeds without adding it, so novelty is read first.
+					alreadyHeld := o.mempool != nil &&
+						o.mempool.HasTransaction(tx.Hash().String())
 					o.config.Logger.Debug(
 						"received tx",
 						"tx_hash", tx.Hash(),
@@ -1147,8 +1166,14 @@ func (o *Ouroboros) txsubmissionServerInit(
 						txsubmissionAdmissionAccepted,
 					)
 					acceptedTxs++
+					if !alreadyHeld {
+						novelTxs++
+					}
 				}
 				peerScore.observeBatch(acceptedTxs, rejectedTxs)
+				if novelTxs > 0 {
+					o.txsubmissionTiers.promote(ctx.ConnectionId)
+				}
 				admissionGroup.Finish()
 				admissionGroup = nil
 			}

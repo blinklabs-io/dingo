@@ -1378,6 +1378,20 @@ func (p *PeerGovernor) IsConfiguredRootConnection(
 		chainSelectionEligible(peer.Source, p.selectionConnLocked(peer))
 }
 
+// IsLocalRootConnection reports whether connId belongs to a peer configured
+// as a local root in the topology.
+func (p *PeerGovernor) IsLocalRootConnection(
+	connId ouroboros.ConnectionId,
+) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	peerIdx := p.peerIndexByConnId(connId)
+	if peerIdx == -1 || p.peers[peerIdx] == nil {
+		return false
+	}
+	return p.peers[peerIdx].Source == PeerSourceTopologyLocalRoot
+}
+
 // withholdDeniedUpstreamLocked keeps the peer's new inbound connection open
 // but out of chain selection while the peer is denied or demoted. A denial on
 // a stable identity (a diverged topology peer reconnecting from a new source
