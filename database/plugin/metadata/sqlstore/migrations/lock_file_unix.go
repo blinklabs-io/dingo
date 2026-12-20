@@ -38,6 +38,10 @@ import (
 // The process umask can clear bits of it.
 const lockFileMode = 0o640
 
+// maxSymlinkFollows bounds the retries openLockFile spends on a symlink whose
+// target appeared after the first open found none.
+const maxSymlinkFollows = 8
+
 type fileLocker struct {
 	path string
 }
@@ -100,6 +104,8 @@ func (l *fileLocker) Acquire(
 // to an existing file is followed. A path that is not a regular file, such
 // as a directory, is refused.
 func openLockFile(ctx context.Context, path string) (*os.File, error) {
+	follows := 0
+
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -145,12 +151,45 @@ func openLockFile(ctx context.Context, path string) (*os.File, error) {
 		}
 
 		if info.Mode()&os.ModeSymlink != 0 {
-			return nil, fmt.Errorf(
-				"metadata migration lock %s is a symlink to a missing file",
-				path,
-			)
+			missing, err := symlinkTargetMissing(path)
+			if err != nil {
+				return nil, err
+			}
+
+			if missing {
+				return nil, fmt.Errorf(
+					"metadata migration lock %s is a symlink to a missing file",
+					path,
+				)
+			}
+
+			// The target appeared after the open above failed, so the
+			// next open follows the link. Bounded so that a link that
+			// keeps being replaced cannot hold this loop forever.
+			follows++
+			if follows > maxSymlinkFollows {
+				return nil, fmt.Errorf(
+					"metadata migration lock %s: symlink kept changing",
+					path,
+				)
+			}
 		}
 	}
+}
+
+// symlinkTargetMissing reports whether the symlink at path points at nothing.
+// Any other stat failure is returned unchanged.
+func symlinkTargetMissing(path string) (bool, error) {
+	_, err := os.Stat(path)
+	if err == nil {
+		return false, nil
+	}
+
+	if errors.Is(err, os.ErrNotExist) {
+		return true, nil
+	}
+
+	return false, err
 }
 
 // requireRegular closes file and returns an error unless it is a regular
