@@ -262,6 +262,29 @@ func TestAdmissionPanicOnLastOutputReadEvictsNothing(t *testing.T) {
 	require.NoError(t, m.Stop(ctx))
 }
 
+// A panic in an admission's overlay read, outside the validation guard,
+// must come back from AddTransaction as ErrValidationPanic rather than
+// escape to the caller, so that a malformed transaction cannot crash a
+// submitter that does not recover panics.
+func TestAdmissionOverlayReadPanicReturnsValidationPanic(t *testing.T) {
+	t.Parallel()
+
+	v := &producedPanicValidator{mockValidator: newMockValidator()}
+	m := newTestMempoolWithValidator(t, v)
+	ctx := context.Background()
+
+	v.armed.Store(true)
+
+	var err error
+	recovered := callRecovering(func() {
+		err = m.AddTransaction(ctx, uint(conway.EraIdConway), getTestTxBytes(t))
+	})
+	require.True(t, v.panicked.Load(), "overlay read did not panic")
+	require.Nil(t, recovered, "admission panic escaped AddTransaction")
+	require.ErrorIs(t, err, ErrValidationPanic)
+	require.NoError(t, m.Stop(ctx))
+}
+
 // A CapacityFunc panic, recovered by an API handler as net/http recovers
 // one, must not leave the capacity read held: the next read still runs the
 // function and takes its new value.
