@@ -79,6 +79,12 @@ func (p Permissions) proto() *pluginrpc.Permissions {
 	}
 }
 
+func (p Permissions) isZero() bool {
+	return len(p.FilesystemRead) == 0 && len(p.FilesystemWrite) == 0 &&
+		len(p.NetworkConnect) == 0 && len(p.NetworkListen) == 0 &&
+		len(p.Exec) == 0 && p.MaxMemoryBytes == 0 && p.MaxOpenFiles == 0
+}
+
 // narrow returns the permissions a plugin whose manifest allows p receives
 // under the operator's request. A nil list in the request keeps the
 // manifest's list; a non-nil list, empty included, replaces it and must not

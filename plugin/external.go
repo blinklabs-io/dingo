@@ -40,8 +40,10 @@ import (
 
 	"github.com/blinklabs-io/dingo/plugin/pluginrpc"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -488,13 +490,20 @@ func (i *externalInstance) start(ctx context.Context) (string, error) {
 	if err != nil {
 		return reasonConfig, err
 	}
-	if _, err := i.control.Configure(
+	_, err = i.control.Configure(
 		nctx,
 		&pluginrpc.ConfigureRequest{
 			ConfigJson: doc,
 			Granted:    granted.proto(),
 		},
-	); err != nil {
+	)
+	// A plugin that predates Configure cannot receive anything, so it starts
+	// only when the host has nothing to deliver.
+	if status.Code(err) == codes.Unimplemented &&
+		len(settings) == 0 && granted.isZero() {
+		err = nil
+	}
+	if err != nil {
 		return reasonConfig, i.startError(
 			fmt.Errorf("configure plugin: %w", err),
 		)
