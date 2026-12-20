@@ -102,7 +102,7 @@ func TestFileLockerHoldsAWritableExistingLockForWriting(t *testing.T) {
 	// Only the lock's descriptor refers to this file, whose path is unique
 	// to the test, so a device and inode match identifies it.
 	found := false
-	for fd := 0; fd < 1024; fd++ {
+	for fd := range 1024 {
 		var got unix.Stat_t
 		if unix.Fstat(fd, &got) != nil ||
 			got.Dev != want.Dev || got.Ino != want.Ino {
