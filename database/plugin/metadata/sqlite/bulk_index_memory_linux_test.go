@@ -23,13 +23,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/sys/unix"
 )
 
 const (
@@ -136,9 +137,7 @@ func testSQLiteBulkIndexMemory(t *testing.T, dir, phase string) {
 		require.NoError(t, store.DropDeferredIndexesContext(ctx))
 		require.NoError(t, store.BuildDeferredIndexesContext(ctx))
 	}
-	var usage unix.Rusage
-	require.NoError(t, unix.Getrusage(unix.RUSAGE_SELF, &usage))
-	peakRSSKiB := int64(usage.Maxrss)
+	peakRSSKiB := sqliteBulkIndexPeakRSSKiB(t)
 	t.Logf("%s peak RSS: %d KiB", phase, peakRSSKiB)
 	require.Less(
 		t, peakRSSKiB, int64(192*1024),
@@ -156,4 +155,29 @@ func testSQLiteBulkIndexMemory(t *testing.T, dir, phase string) {
 	`).Scan(&slot, &blockIndex))
 	require.Equal(t, 40, slot)
 	require.Equal(t, 3, blockIndex)
+}
+
+func sqliteBulkIndexPeakRSSKiB(t *testing.T) int64 {
+	t.Helper()
+
+	// VmHWM follows the current address space. getrusage's Maxrss can
+	// include the peak from the parent process image before exec.
+	const path = "/proc/self/status"
+	status, err := os.ReadFile(path)
+	require.NoError(t, err, "read %s for peak RSS", path)
+	for line := range strings.Lines(string(status)) {
+		value, found := strings.CutPrefix(line, "VmHWM:")
+		if !found {
+			continue
+		}
+		fields := strings.Fields(value)
+		require.Len(t, fields, 2, "invalid VmHWM in %s: %q", path, line)
+		require.Equal(t, "kB", fields[1], "invalid VmHWM unit in %s", path)
+		peakRSSKiB, err := strconv.ParseInt(fields[0], 10, 64)
+		require.NoError(t, err, "parse VmHWM in %s", path)
+		require.Positive(t, peakRSSKiB, "invalid VmHWM in %s", path)
+		return peakRSSKiB
+	}
+	t.Fatalf("VmHWM missing from %s", path)
+	return 0
 }
