@@ -256,13 +256,20 @@ func (a *NodeAdapter) AssetTransactions(
 	policyID string,
 	assetName []byte,
 	params TransactionRangeParams,
-) ([]AssetTransactionInfo, int, error) {
+) (_ []AssetTransactionInfo, _ int, err error) {
 	policy, err := decodePolicyID(policyID)
 	if err != nil {
 		return nil, 0, err
 	}
+	db := a.db()
+	txn, err := a.openRangeSnapshot(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer txn.Release()
+	defer finishRangeRead(ctx, txn, &err)
 	from, fromSatisfiable, err := a.resolveBlockRangeBound(
-		ctx, params.From, true,
+		ctx, txn, params.From, true,
 	)
 	if err != nil {
 		return nil, 0, fmt.Errorf(
@@ -271,7 +278,7 @@ func (a *NodeAdapter) AssetTransactions(
 		)
 	}
 	to, toSatisfiable, err := a.resolveBlockRangeBound(
-		ctx, params.To, false,
+		ctx, txn, params.To, false,
 	)
 	if err != nil {
 		return nil, 0, fmt.Errorf(
@@ -279,9 +286,6 @@ func (a *NodeAdapter) AssetTransactions(
 			err,
 		)
 	}
-	db := a.db()
-	txn := db.Transaction(ctx, false)
-	defer txn.Release()
 	meta := db.Metadata()
 
 	total := 0
@@ -347,16 +351,20 @@ func (a *NodeAdapter) AssetUTXOs(
 	policyID string,
 	assetName []byte,
 	params TransactionRangeParams,
-) ([]AssetUTXOInfo, int, error) {
+) (_ []AssetUTXOInfo, _ int, err error) {
+	db := a.db()
+	txn, err := a.openRangeSnapshot(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer txn.Release()
+	defer finishRangeRead(ctx, txn, &err)
 	query, policy, satisfiable, err := a.assetUTXOQuery(
-		ctx, policyID, assetName, params,
+		ctx, txn, policyID, assetName, params,
 	)
 	if err != nil {
 		return nil, 0, err
 	}
-	db := a.db()
-	txn := db.Transaction(ctx, false)
-	defer txn.Release()
 
 	var (
 		page  []models.UtxoWithOrdering
@@ -437,16 +445,20 @@ func (a *NodeAdapter) assetSwapUTXOs(
 	assetName []byte,
 	params TransactionRangeParams,
 	batch int,
-) ([]AssetUTXOInfo, int, error) {
+) (_ []AssetUTXOInfo, _ int, err error) {
+	db := a.db()
+	txn, err := a.openRangeSnapshot(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer txn.Release()
+	defer finishRangeRead(ctx, txn, &err)
 	query, policy, satisfiable, err := a.assetUTXOQuery(
-		ctx, policyID, assetName, params,
+		ctx, txn, policyID, assetName, params,
 	)
 	if err != nil {
 		return nil, 0, err
 	}
-	db := a.db()
-	txn := db.Transaction(ctx, false)
-	defer txn.Release()
 
 	type swapCandidate struct {
 		ref        database.UtxoRef
@@ -575,6 +587,7 @@ func (a *NodeAdapter) assetSwapUTXOs(
 // beyond the chain, so nothing can match.
 func (a *NodeAdapter) assetUTXOQuery(
 	ctx context.Context,
+	txn *database.Txn,
 	policyID string,
 	assetName []byte,
 	params TransactionRangeParams,
@@ -584,7 +597,7 @@ func (a *NodeAdapter) assetUTXOQuery(
 		return models.UtxoWithOrderingQuery{}, policy, false, err
 	}
 	from, fromSatisfiable, err := a.resolveBlockRangeBound(
-		ctx, params.From, true,
+		ctx, txn, params.From, true,
 	)
 	if err != nil {
 		return models.UtxoWithOrderingQuery{}, policy, false, fmt.Errorf(
@@ -593,7 +606,7 @@ func (a *NodeAdapter) assetUTXOQuery(
 		)
 	}
 	to, toSatisfiable, err := a.resolveBlockRangeBound(
-		ctx, params.To, false,
+		ctx, txn, params.To, false,
 	)
 	if err != nil {
 		return models.UtxoWithOrderingQuery{}, policy, false, fmt.Errorf(

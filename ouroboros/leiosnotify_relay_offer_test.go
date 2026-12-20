@@ -30,22 +30,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const (
-	relayLeadTestImmutable = 10_000
-	relayLeadTestLead      = 1_200
-)
+const offerTestImmutable = 10_000
 
-type relayLeadFixture struct {
+type offerFixture struct {
 	o   *Ouroboros
 	ctx leiosnotify.CallbackContext
 }
 
-func newRelayLeadFixture(
+func newOfferFixture(
 	t *testing.T,
 	immutable func(context.Context) (uint64, bool, error),
-) *relayLeadFixture {
+) *offerFixture {
 	t.Helper()
-	o := newOuroboros(OuroborosConfig{LeiosMinOfferLead: relayLeadTestLead})
+	o := newOuroboros(OuroborosConfig{})
 	o.leiosImmutableSlot = immutable
 	server := leiosnotify.NewServer(protocol.ProtocolOptions{}, nil)
 	t.Cleanup(func() { _ = server.Stop(context.Background()) })
@@ -64,7 +61,7 @@ func newRelayLeadFixture(
 		server,
 		nil,
 	)
-	return &relayLeadFixture{o: o, ctx: ctx}
+	return &offerFixture{o: o, ctx: ctx}
 }
 
 func fixedImmutable(
@@ -76,7 +73,7 @@ func fixedImmutable(
 	}
 }
 
-func relayLeadPoint(slot uint64, id byte) ocommon.Point {
+func offerTestPoint(slot uint64, id byte) ocommon.Point {
 	hash := make([]byte, lcommon.Blake2b256Size)
 	hash[0] = id
 	return ocommon.NewPoint(slot, hash)
@@ -86,7 +83,7 @@ func relayLeadPoint(slot uint64, id byte) ocommon.Point {
 // message the first RequestNext returned. The sentinel's ranking block is
 // marked announced on the connection, so the vote is never gated and is what a
 // suppressed offer yields to.
-func (f *relayLeadFixture) firstMessage(
+func (f *offerFixture) firstMessage(
 	t *testing.T,
 	entry leiosForgedEBEntry,
 ) protocol.Message {
@@ -131,54 +128,72 @@ func offerEntries(point ocommon.Point) map[string]leiosForgedEBEntry {
 	}
 }
 
-func TestLeiosNotifyOfferLeadBoundary(t *testing.T) {
+// An endorser block at or above the immutable tip is offered whatever its
+// distance above it, as the reference node does. On a network whose immutable
+// tip trails the selection by about 2160 slots, a lead requirement withheld
+// every offer. An offer below the immutable tip is skipped: a peer at the same
+// tip disconnects on it.
+func TestLeiosNotifyOffersNotHeldBackByImmutableTip(t *testing.T) {
 	t.Parallel()
-	floor := uint64(relayLeadTestImmutable + relayLeadTestLead)
+	const trail = 2160
+	lookupFailure := func(context.Context) (uint64, bool, error) {
+		return 0, false, errors.New("lookup failed")
+	}
 	cases := []struct {
-		name string
-		slot uint64
-		sent bool
+		name      string
+		immutable func(context.Context) (uint64, bool, error)
+		slot      uint64
+		skipped   bool
 	}{
-		{"below immutable tip", relayLeadTestImmutable - 1, false},
-		{"at immutable tip", relayLeadTestImmutable, false},
-		{"one below tip plus lead", floor - 1, false},
-		{"exactly tip plus lead", floor, true},
-		{"one above tip plus lead", floor + 1, true},
+		{"below immutable tip", fixedImmutable(offerTestImmutable, true), offerTestImmutable - 1, true},
+		{"at immutable tip", fixedImmutable(offerTestImmutable, true), offerTestImmutable, false},
+		{"one above immutable tip", fixedImmutable(offerTestImmutable, true), offerTestImmutable + 1, false},
+		{"a Musashi trail above", fixedImmutable(offerTestImmutable, true), offerTestImmutable + trail, false},
+		{"no immutable point", fixedImmutable(0, false), 1, false},
+		{"lookup failure", lookupFailure, offerTestImmutable + 1, false},
+		{"no ledger", nil, 1, false},
 	}
 	for _, tc := range cases {
-		for shape, entry := range offerEntries(relayLeadPoint(tc.slot, 1)) {
+		for shape, entry := range offerEntries(offerTestPoint(tc.slot, 1)) {
 			t.Run(tc.name+"/"+shape, func(t *testing.T) {
 				t.Parallel()
-				f := newRelayLeadFixture(
-					t,
-					fixedImmutable(relayLeadTestImmutable, true),
-				)
+				f := newOfferFixture(t, tc.immutable)
 				msg := f.firstMessage(t, entry)
-				_, isVote := msg.(*leiosnotify.MsgVotesOffer)
-				if tc.sent {
-					require.False(
+				if tc.skipped {
+					require.IsType(
 						t,
-						isVote,
+						&leiosnotify.MsgVotesOffer{},
+						msg,
+						"offer below the immutable tip must yield to the vote",
+					)
+					return
+				}
+				if entry.txOffer != nil {
+					require.IsType(
+						t,
+						&leiosnotify.MsgBlockTxsOffer{},
+						msg,
 						"offer must be sent before the vote",
 					)
 					return
 				}
-				require.True(
+				require.IsType(
 					t,
-					isVote,
-					"offer below the lead must be dropped, got %T",
+					&leiosnotify.MsgBlockOffer{},
 					msg,
+					"offer must be sent before the vote",
 				)
 			})
 		}
 	}
 }
 
-func TestLeiosNotifyOfferLeadDropsWithDependencyHeader(t *testing.T) {
+// An entry carrying a dependency header is preceded by its announcement, and
+// its offer follows the announcement rather than being skipped for the vote.
+func TestLeiosNotifyOfferWithDependencyHeaderFollowsAnnouncement(t *testing.T) {
 	t.Parallel()
-	f := newRelayLeadFixture(t, fixedImmutable(relayLeadTestImmutable, true))
-	slot := uint64(relayLeadTestImmutable)
-	point := relayLeadPoint(slot, 2)
+	f := newOfferFixture(t, fixedImmutable(offerTestImmutable, true))
+	point := offerTestPoint(offerTestImmutable, 2)
 	f.o.leiosEndorserBlocks = map[string]*leiosEndorserBlockData{
 		leiosBlockKey(point.Slot, point.Hash): {
 			point:      point,
@@ -192,8 +207,6 @@ func TestLeiosNotifyOfferLeadDropsWithDependencyHeader(t *testing.T) {
 		size:             1,
 		dependencyHeader: []byte("header"),
 	}
-	// An entry carrying a dependency header is preceded by its announcement,
-	// which is not an endorser-block offer and is always sent.
 	msg := f.firstMessage(t, entry)
 	require.IsType(t, &leiosnotify.MsgBlockAnnouncement{}, msg)
 	f.o.leiosnotifyServerResponseSent(f.ctx, msg, nil)
@@ -201,68 +214,8 @@ func TestLeiosNotifyOfferLeadDropsWithDependencyHeader(t *testing.T) {
 	require.NoError(t, err)
 	require.IsType(
 		t,
-		&leiosnotify.MsgVotesOffer{},
+		&leiosnotify.MsgBlockOffer{},
 		next,
-		"gated offer must yield to the vote",
+		"offer must follow its announcement, not yield to the vote",
 	)
-}
-
-func TestLeiosNotifyOfferLeadDoesNotGateOtherEntries(t *testing.T) {
-	t.Parallel()
-	f := newRelayLeadFixture(t, fixedImmutable(relayLeadTestImmutable, true))
-	msg := f.firstMessage(t, leiosForgedEBEntry{announcement: []byte("hdr")})
-	require.IsType(t, &leiosnotify.MsgBlockAnnouncement{}, msg)
-}
-
-func TestLeiosNotifyOfferLeadNoImmutablePointUsesOrigin(t *testing.T) {
-	t.Parallel()
-	below := relayLeadPoint(relayLeadTestLead-1, 3)
-	f := newRelayLeadFixture(t, fixedImmutable(0, false))
-	_, isVote := f.firstMessage(
-		t,
-		offerEntries(below)["block offer"],
-	).(*leiosnotify.MsgVotesOffer)
-	require.True(t, isVote, "an offer below the lead is dropped at Origin")
-
-	at := relayLeadPoint(relayLeadTestLead, 4)
-	f = newRelayLeadFixture(t, fixedImmutable(0, false))
-	msg := f.firstMessage(t, offerEntries(at)["block offer"])
-	require.IsType(t, &leiosnotify.MsgBlockOffer{}, msg)
-}
-
-// A lookup that finds no immutable point reads as Origin whatever slot it
-// carries alongside found=false.
-func TestLeiosNotifyOfferLeadNotFoundIgnoresReportedSlot(t *testing.T) {
-	t.Parallel()
-	point := relayLeadPoint(relayLeadTestLead, 7)
-	f := newRelayLeadFixture(
-		t,
-		fixedImmutable(relayLeadTestImmutable, false),
-	)
-	msg := f.firstMessage(t, offerEntries(point)["block offer"])
-	require.IsType(t, &leiosnotify.MsgBlockOffer{}, msg)
-}
-
-func TestLeiosNotifyOfferLeadImmutableLookupFailureDrops(t *testing.T) {
-	t.Parallel()
-	f := newRelayLeadFixture(
-		t,
-		func(context.Context) (uint64, bool, error) {
-			return 0, false, errors.New("lookup failed")
-		},
-	)
-	point := relayLeadPoint(1_000_000, 5)
-	_, isVote := f.firstMessage(
-		t,
-		offerEntries(point)["block offer"],
-	).(*leiosnotify.MsgVotesOffer)
-	require.True(t, isVote)
-}
-
-func TestLeiosNotifyOfferLeadDisabledWithoutLedger(t *testing.T) {
-	t.Parallel()
-	f := newRelayLeadFixture(t, nil)
-	point := relayLeadPoint(1, 6)
-	msg := f.firstMessage(t, offerEntries(point)["block offer"])
-	require.IsType(t, &leiosnotify.MsgBlockOffer{}, msg)
 }

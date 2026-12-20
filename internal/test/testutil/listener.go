@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -28,9 +29,14 @@ import (
 //
 // The first call to listen must ask for the returned address and receives the
 // bound listener; it then belongs to the server, which closes it on shutdown.
-// A later call, such as a restart on the same address, binds normally. The
-// listener is also closed on test cleanup, so a test whose server never starts
-// does not leak it.
+// A later call, such as a restart on the same address, binds normally. A
+// listener that was never handed over is closed on test cleanup, so a test
+// whose server never starts does not leak it.
+//
+// A handed-over listener is left alone at cleanup. Cleanups run in reverse
+// order, so one registered here runs before a server stop registered earlier
+// in the test; closing the socket there would make http.Server.Shutdown fail
+// with net.ErrClosed whenever Serve had not yet returned.
 func BoundLoopback(
 	t *testing.T,
 ) (addr string, listen func(string, string) (net.Listener, error)) {
@@ -39,7 +45,12 @@ func BoundLoopback(
 	if err != nil {
 		t.Fatalf("bind loopback listener: %v", err)
 	}
-	t.Cleanup(func() { _ = ln.Close() })
+	var handedOver atomic.Bool
+	t.Cleanup(func() {
+		if !handedOver.Load() {
+			_ = ln.Close()
+		}
+	})
 	addr = ln.Addr().String()
 	var once sync.Once
 	return addr, func(network, address string) (net.Listener, error) {
@@ -54,6 +65,7 @@ func BoundLoopback(
 				addr, network, address,
 			)
 		}
+		handedOver.Store(true)
 		return ln, nil
 	}
 }

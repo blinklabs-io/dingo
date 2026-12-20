@@ -357,6 +357,9 @@ and invalidates work derived from the discarded branch. A fresh iterator must
 resume from the surviving applied point rather than continue a stale read.
 The ledger publishes the restored tip and its evolving nonce together,
 reconstructing a pruned target nonce from a checkpoint before publication.
+Block application advances and publishes the ledger tip before it releases
+that serialization, and the peer, reconciliation and iterator rollbacks hold it
+while truncating, so none observes a committed block whose tip is unpublished.
 
 The operation retains the blocks and journal data needed to undo the applied
 branch even when chain selection has already replaced the primary sequence.
@@ -428,7 +431,16 @@ carry its pool's operational certificate and KES signature and a valid proof
 of possession, and each stake must equal the leader-election stake the node's
 own ledger gives the pool; a key may appear under one pool only. The signer
 re-reads its key files before each registration, so a KES or operational
-certificate rotation takes effect without a restart. The signer package
+certificate rotation takes effect without a restart. A Jubjub key, kept
+beside the STM key file with a `.snark` suffix, is registered in every era,
+bound to the pool, its stake and the recording epoch, so that it is in place
+when the aggregator enters Lagrange; a pool whose stake for that epoch the
+ledger cannot give registers nothing. The aggregator's reported
+Mithril era selects what is signed: in Pythagoras the signer signs with the STM
+key alone; in Lagrange it commits to the next signers' SNARK aggregate key in a
+message hashed with the rigid scheme and attaches a Jubjub signature when its
+SNARK lottery wins. In Lagrange, the signer verifies the other signers' SNARK
+keys as it does their STM keys. The signer package
 depends on the node, so the command layer supplies it as a node service;
 services start after the block producer and stop before storage closes; a
 service whose stop outlives a live restore's deadline stays on the node's
@@ -522,7 +534,11 @@ service a compiled-in provider returns, so consumers do not know where a
 provider runs. The plugin process is untrusted until it proves it holds the
 host's one-time launch token; the host never sends the token to an unproven
 listener, and the contract versions must match exactly while the SDK is
-pre-1.0. A plugin that exits or stops answering keepalives is a fatal
+pre-1.0. The host validates the plugin's configuration against its manifest
+schema, narrows its permissions to what the operator allows within the
+manifest, and sends it the result; the plugin's logs and metrics reach the
+node's logger and registry. The granted permissions are passed to the plugin,
+not enforced: the host does not sandbox the process. A plugin that exits or stops answering keepalives is a fatal
 component failure: the node shuts down through its ordinary path, stopping
 providers in reverse start order. The process is launched through one command
 seam so a sandbox can wrap it. Protocol details are in the
@@ -553,8 +569,11 @@ state rather than infer success from a directory's presence.
 Mithril bootstrap authenticates an imported ledger state and establishes a
 trust boundary. Imported state must be complete for the supported era before
 network execution continues. A partially imported set is marked and cannot
-be served as a completed ledger state. When the snapshot's ledger state
-cannot be imported because its era is before Conway, a fresh
+be served as a completed ledger state. Conway and later states import, and
+so does a Babbage state holding no pending effect the import does not read
+and whose genesis delegates are those of the Shelley genesis.
+When the snapshot's ledger state cannot be imported because it is any other
+pre-Conway state, a fresh
 bootstrap rebuilds the ledger by replaying the snapshot's certified immutable
 files, as an ImmutableDB load does. The replay reads those files through the
 bootstrap's vetted directory handle, checked against their certified digests,

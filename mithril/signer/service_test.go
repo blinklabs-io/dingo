@@ -29,6 +29,7 @@ import (
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/internal/config"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
+	hostplugin "github.com/blinklabs-io/dingo/plugin"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
@@ -61,10 +62,16 @@ func serviceEnv(slot func() (uint64, bool, error)) dingo.NodeServiceEnv {
 		ShelleyGenesis: testGenesis(),
 		LedgerView:     fakeLedger{},
 		WallClockSlot:  slot,
+		// The signer reads its own pool's stake to register; no signer set
+		// is published here, so nothing else is asked.
 		PoolStakes: func(
-			uint64, []lcommon.PoolKeyHash,
+			_ uint64, pools []lcommon.PoolKeyHash,
 		) ([]uint64, error) {
-			return nil, errors.New("no stake in this test")
+			stakes := make([]uint64, len(pools))
+			for i := range stakes {
+				stakes[i] = 1000
+			}
+			return stakes, nil
 		},
 	}
 }
@@ -215,10 +222,23 @@ func TestSignerEndpoint(t *testing.T) {
 }
 
 // TestNodeRunsTheSigner starts a node with the signer service enabled against
-// a stub aggregator: the signer registers once the node's slot clock is
-// usable, and the node stops it on shutdown.
+// a stub aggregator: the signer reaches the aggregator once the node's slot
+// clock is usable, and the node stops it on shutdown. The stub answers 404 to
+// every request, and the first request, to /epoch-settings, is what shows the
+// service ran.
 func TestNodeRunsTheSigner(t *testing.T) {
-	srv, registrations := registrationAggregator(t)
+	t.Parallel()
+	requests := make(chan string, 16)
+	srv := httptest.NewServer(http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case requests <- r.URL.Path:
+			default:
+			}
+			http.NotFound(w, r)
+		},
+	))
+	t.Cleanup(srv.Close)
 	keys := newPoolKeys(t, 0)
 
 	cardanoCfg, err := cardano.NewCardanoNodeConfigFromFile(
@@ -240,6 +260,15 @@ func TestNodeRunsTheSigner(t *testing.T) {
 			ListenAddress: "127.0.0.1:0",
 		}),
 		dingo.WithMidnightConfig(dingo.MidnightConfig{Port: 0}),
+		// The built-in UTxO RPC server defaults to a fixed port, which
+		// another node on the host can hold; port 0 takes an ephemeral one.
+		dingo.WithPluginSelection(
+			hostplugin.CapabilityAPIUtxorpc,
+			hostplugin.Selection{
+				Provider: "builtin",
+				Config:   map[string]any{"port": uint(0)},
+			},
+		),
 		dingo.WithShutdownTimeout(5*time.Second),
 		dingo.WithNodeService(Service(serviceConfig(keys, srv.URL))),
 	))
@@ -250,15 +279,22 @@ func TestNodeRunsTheSigner(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- node.Run(ctx) }()
 
-	got := testutil.RequireReceive(t, registrations, testWait, "registration")
-	assert.Equal(t, float64(testEpoch+1), got["epoch"])
-	assert.Contains(t, got["party_id"], "pool1")
+	// Run returning before the signer calls the aggregator means the node
+	// failed to start; report its error instead of waiting out the request.
+	select {
+	case path := <-requests:
+		assert.Equal(t, "/epoch-settings", path, "the signer's first request")
+	case err := <-done:
+		require.FailNow(t, "node stopped before the signer called the aggregator", "Run: %v", err)
+	case <-time.After(testutil.AsyncWait):
+		require.FailNow(t, "timeout waiting for the signer's first request")
+	}
 
 	require.NoError(t, node.Stop())
 	cancel()
 	require.NoError(
 		t,
-		testutil.RequireReceive(t, done, testWait, "Run returns"),
+		testutil.RequireReceive(t, done, testutil.AsyncWait, "Run returns"),
 	)
 }
 

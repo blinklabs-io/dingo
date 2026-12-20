@@ -45,6 +45,7 @@ import (
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/ledger/governance"
 	"github.com/blinklabs-io/dingo/ledger/hardfork"
+	eventtypes "github.com/blinklabs-io/dingo/ledger/internal/events"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
@@ -3533,7 +3534,7 @@ func (ls *LedgerState) replayBufferedHeaderEvents(
 			ls.rejectBufferedHeaderEvents(events[i:], pending)
 			return nil
 		}
-		evt.peerHeaderHistoryReplay = true
+		evt = eventtypes.Replay(evt)
 		if err := ls.handleEventChainsyncBlockHeaderWithPending(evt, pending); err != nil {
 			ls.rejectBufferedHeaderEvents(events[i+1:], pending)
 			return err
@@ -3820,6 +3821,34 @@ func (ls *LedgerState) clearRollbackHistory() {
 	ls.rollbackCounts = nil
 }
 
+// rollbackOffersNoLongerChain reports whether a peer's rollback is one the
+// local chain should not follow: the target is a block on our primary chain
+// below the header tip, the node can apply the rollback within the security
+// parameter, and the peer advertises a tip whose block number is no higher
+// than ours. The advertised block number is trusted only in this direction;
+// a peer understating it keeps us on our own chain. A rollback the node
+// cannot cross keeps its own handling.
+func (ls *LedgerState) rollbackOffersNoLongerChain(
+	e ChainsyncEvent,
+	localTip ochainsync.Tip,
+) bool {
+	peerTip := e.Tip
+	if peerTip.Point.Slot == 0 && len(peerTip.Point.Hash) == 0 {
+		return false
+	}
+	if len(e.Point.Hash) == 0 || e.Point.Slot >= localTip.Point.Slot {
+		return false
+	}
+	if peerTip.BlockNumber > localTip.BlockNumber {
+		return false
+	}
+	onChain, err := ls.historicalPointOnPrimaryChain(e.Point, localTip)
+	if err != nil || !onChain {
+		return false
+	}
+	return ls.rollbackIsAppliable(e.Point)
+}
+
 func (ls *LedgerState) handleEventChainsyncRollback(
 	e ChainsyncEvent,
 	pending *pendingPublishes,
@@ -3881,6 +3910,25 @@ func (ls *LedgerState) handleEventChainsyncRollback(
 			"rollback to current tip is no-op, skipping",
 			"component", "ledger",
 			"slot", e.Point.Slot,
+			"connection_id", e.ConnectionId.String(),
+		)
+		return nil
+	}
+
+	// Praos never shrinks the selected chain because a peer rolled back. A
+	// peer that rolls back to an ancestor on our chain while advertising a
+	// tip no longer than ours offers nothing better, so applying its rollback
+	// would drop a preferred block (a slot-battle winner) and let a header
+	// replayed for the losing block extend the shortened chain. Keep the
+	// chain; headers the peer sends afterwards that do beat our tip are
+	// resolved as forks by tryResolveFork.
+	if ls.rollbackOffersNoLongerChain(e, localTip) {
+		ls.config.Logger.Debug(
+			"ignoring rollback from peer whose tip is no longer than ours",
+			"component", "ledger",
+			"slot", e.Point.Slot,
+			"local_tip_slot", localTip.Point.Slot,
+			"peer_tip_slot", e.Tip.Point.Slot,
 			"connection_id", e.ConnectionId.String(),
 		)
 		return nil
@@ -4073,6 +4121,13 @@ func (ls *LedgerState) handleEventChainsyncRollback(
 					// equipped to interpret.
 					return ls.handleMithrilBoundaryRollback(e, pending)
 				}
+
+				// If reconciliation failed for another reason, then reset
+				// the resync state, so that the selected connection, queued
+				// headers and fork candidates do not outlive a primary
+				// chain the reconciliation may already have truncated.
+				ls.resetChainsyncResyncState(pending)
+
 				return fmt.Errorf(
 					"reconcile primary chain and ledger after over-K rollback: %w",
 					reconcileErr,
@@ -5125,7 +5180,7 @@ func (ls *LedgerState) handleEventChainsyncBlockHeaderWithPending(
 	admissionResolved := false
 	defer func() {
 		if !admissionResolved {
-			if e.peerHeaderHistoryReplay {
+			if eventtypes.IsReplay(e) {
 				ls.removePeerHeaderHistoryFrom(
 					connIdKey(e.ConnectionId),
 					e.Point,
@@ -7061,6 +7116,13 @@ func (ls *LedgerState) tryResolveForkPinned(
 				if errors.Is(reconcileErr, ErrRollbackExceedsMithrilBoundary) {
 					return true, ls.handleMithrilBoundaryRollback(e, pending)
 				}
+
+				// If reconciliation failed for another reason, then reset
+				// the resync state, so that the selected connection, queued
+				// headers and fork candidates do not outlive a primary
+				// chain the reconciliation may already have truncated.
+				ls.resetChainsyncResyncState(pending)
+
 				return false, fmt.Errorf(
 					"reconcile primary chain and ledger after over-K fork resolution: %w",
 					reconcileErr,
@@ -8981,13 +9043,16 @@ func (ls *LedgerState) createGenesisBlock(ctx context.Context) error {
 }
 
 // ensureGenesisConstitution records the Conway genesis constitution as the
-// chain's slot-0 constitution when the ledger holds no constitution yet.
+// chain's slot-0 constitution when the ledger holds no constitution yet, and
+// replaces a current slot-0 row whose anchor URL, anchor hash or guardrails
+// hash differs from the genesis values, which repairs a store seeded from a
+// since-corrected genesis.
 //
 // The lookup returns the highest non-deleted added_slot, so a constitution
 // enacted by a later NewConstitution action, or imported from a ledger-state
-// snapshot, is always preferred over this slot-0 row. Re-running against a
-// store that already holds a constitution writes nothing, which keeps
-// restart and genesis replay idempotent.
+// snapshot, is always preferred over the slot-0 row and is never touched. A
+// slot-0 row already equal to genesis writes nothing, which keeps restart and
+// genesis replay idempotent.
 func (ls *LedgerState) ensureGenesisConstitution(txn ledgerdb.Txn) error {
 	genesisConstitution, err := governance.ConstitutionFromGenesis(
 		ls.config.CardanoNodeConfig.ConwayGenesis(),
@@ -9003,7 +9068,12 @@ func (ls *LedgerState) ensureGenesisConstitution(txn ledgerdb.Txn) error {
 		return fmt.Errorf("get existing constitution: %w", err)
 	}
 	if existing != nil {
-		return nil
+		if existing.AddedSlot != 0 ||
+			(existing.AnchorURL == genesisConstitution.AnchorURL &&
+				bytes.Equal(existing.AnchorHash, genesisConstitution.AnchorHash) &&
+				bytes.Equal(existing.PolicyHash, genesisConstitution.PolicyHash)) {
+			return nil
+		}
 	}
 	if err := ls.ledgerDB().SetConstitution(genesisConstitution, txn); err != nil {
 		return fmt.Errorf("set genesis constitution: %w", err)
@@ -10180,7 +10250,7 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 	} else if err := timePhase(
 		currentEpoch.EpochId+1, "snap", func() error {
 			return ls.captureEpochBoundarySnapshotStake(
-				txn, currentEpoch, epochStartSlot, 0,
+				txn, currentEpoch, epochStartSlot, 0, currentEra.Id,
 			)
 		},
 	); err != nil {
@@ -10705,7 +10775,7 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 		// Dijkstra EPOCH moves SNAP after POOLREAP, enactment and HARDFORK.
 		// RATIFY must use this same mark distribution for its next pulser.
 		if err := ls.captureEpochBoundarySnapshotStake(
-			txn, currentEpoch, epochStartSlot, lcommon.ProtocolVersionDijkstra,
+			txn, currentEpoch, epochStartSlot, lcommon.ProtocolVersionDijkstra, result.NewCurrentEpoch.EraId,
 		); err != nil {
 			return nil, err
 		}
@@ -10797,6 +10867,7 @@ func (ls *LedgerState) captureEpochBoundarySnapshotStake(
 	prevEpoch models.Epoch,
 	boundarySlot uint64,
 	protocolVersion uint,
+	incomingEraID uint,
 ) error {
 	hook := ls.epochBoundarySnapshotStakeHook()
 	if hook == nil {
@@ -10809,6 +10880,7 @@ func (ls *LedgerState) captureEpochBoundarySnapshotStake(
 		SnapshotSlot:  epochBoundarySnapshotSlot(boundarySlot),
 	}
 	evt.ProtocolVersion = protocolVersion
+	evt.IncomingEraID = &incomingEraID
 
 	dropStaged := ls.markUtxoSetBatch(txn)
 	if err := hook(txn, evt); err != nil {

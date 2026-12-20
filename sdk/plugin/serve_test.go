@@ -48,6 +48,15 @@ type servedPlugin struct {
 // input and returns a client connected to its socket.
 func startServed(t *testing.T, impls ...Implementation) *servedPlugin {
 	t.Helper()
+	return startServedManifest(t, Manifest{Name: "unit", Version: "9"}, impls...)
+}
+
+func startServedManifest(
+	t *testing.T,
+	manifest Manifest,
+	impls ...Implementation,
+) *servedPlugin {
+	t.Helper()
 	// Not under t.TempDir: its path can exceed the Unix socket limit.
 	dir, err := os.MkdirTemp("", "sp")
 	if err != nil {
@@ -58,7 +67,7 @@ func startServed(t *testing.T, impls ...Implementation) *servedPlugin {
 	pr, pw := io.Pipe()
 	sp := &servedPlugin{stdin: pw, done: make(chan error, 1), token: "secret"}
 	go func() {
-		sp.done <- serve(pr, Manifest{Name: "unit", Version: "9"}, impls)
+		sp.done <- serve(pr, manifest, impls)
 	}()
 	t.Cleanup(func() { _ = pw.Close() })
 	line, err := json.Marshal(handshake{
@@ -299,5 +308,108 @@ func TestServeNegotiatesWithoutTokenButGuardsEveryOtherCall(t *testing.T) {
 		&healthpb.HealthCheckRequest{},
 	); err != nil {
 		t.Fatalf("capability call with token: %v", err)
+	}
+}
+
+func TestNegotiateReturnsManifest(t *testing.T) {
+	t.Parallel()
+	sp := startServedManifest(t, Manifest{
+		Name:                 "unit",
+		Version:              "9",
+		RequiredHostServices: []string{"log"},
+		Permissions: Permissions{
+			FilesystemRead: []string{"/data"},
+			MaxOpenFiles:   4,
+		},
+		StorageTier:     "core",
+		StorageFeatures: []string{"bark"},
+		ConfigSchema:    `{"type":"object"}`,
+		Platforms:       []string{"linux/amd64"},
+	}, testImpl("example.widget/v0"))
+	resp, err := sp.client.Negotiate(
+		sp.ctx(t, ""), &pluginrpc.NegotiateRequest{Nonce: []byte("n")},
+		grpc.WaitForReady(true),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := resp.GetManifest()
+	if m.GetName() != "unit" || m.GetVersion() != "9" ||
+		m.GetSdkVersion() == "" ||
+		m.GetStorageTier() != "core" ||
+		m.GetConfigSchema() != `{"type":"object"}` ||
+		m.GetPermissions().GetMaxOpenFiles() != 4 ||
+		strings.Join(m.GetPermissions().GetFilesystemRead(), ",") != "/data" ||
+		strings.Join(m.GetRequiredHostServices(), ",") != "log" ||
+		strings.Join(m.GetStorageFeatures(), ",") != "bark" ||
+		strings.Join(m.GetPlatforms(), ",") != "linux/amd64" {
+		t.Fatalf("unexpected manifest: %v", m)
+	}
+}
+
+func TestConfigureDeliversConfigAndRequiresToken(t *testing.T) {
+	t.Parallel()
+	got := make(chan Config, 1)
+	sp := startServedManifest(t, Manifest{
+		Name: "unit",
+		Configure: func(c Config) error {
+			got <- c
+			return nil
+		},
+	}, testImpl("example.widget/v0"))
+	req := &pluginrpc.ConfigureRequest{
+		ConfigJson: []byte(`{"a":1}`),
+		Granted:    &pluginrpc.Permissions{Exec: []string{"/bin/true"}},
+	}
+	_, err := sp.client.Configure(
+		sp.ctx(t, ""), req, grpc.WaitForReady(true),
+	)
+	if status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("Configure without token: %v", err)
+	}
+	if _, err := sp.client.Configure(sp.ctx(t, sp.token), req); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case c := <-got:
+		if string(c.Settings) != `{"a":1}` ||
+			strings.Join(c.Granted.Exec, ",") != "/bin/true" {
+			t.Fatalf("unexpected config: %+v", c)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("Configure hook was not called")
+	}
+}
+
+func TestMetricsRPCReportsCountersAndGauges(t *testing.T) {
+	t.Parallel()
+	metrics := NewMetrics()
+	metrics.Counter("unit_total", "Things.").Add(2)
+	metrics.Counter("unit_total", "Things.").Inc()
+	metrics.Counter("unit_total", "Things.").Add(-5)
+	metrics.Gauge("unit_level", "Level.").Set(7)
+	sp := startServedManifest(
+		t, Manifest{Name: "unit", Metrics: metrics}, testImpl("example.widget/v0"),
+	)
+	resp, err := sp.client.Metrics(
+		sp.ctx(t, sp.token), &pluginrpc.MetricsRequest{},
+		grpc.WaitForReady(true),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.GetFamilies()) != 2 {
+		t.Fatalf("families: %v", resp.GetFamilies())
+	}
+	level, total := resp.GetFamilies()[0], resp.GetFamilies()[1]
+	if level.GetName() != "unit_level" ||
+		level.GetType() != pluginrpc.MetricFamily_GAUGE ||
+		level.GetSamples()[0].GetValue() != 7 {
+		t.Fatalf("gauge: %v", level)
+	}
+	if total.GetName() != "unit_total" ||
+		total.GetType() != pluginrpc.MetricFamily_COUNTER ||
+		total.GetSamples()[0].GetValue() != 3 {
+		t.Fatalf("counter: %v", total)
 	}
 }

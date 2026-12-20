@@ -168,10 +168,10 @@ func newBlockfetchPeerWithOpts(
 	cfg := blockfetchConfig(opts...)
 	client := oblockfetch.NewClient(
 		protocol.ProtocolOptions{
-			ConnectionId: gconnection.ConnectionId{
-				LocalAddr:  clientConn.LocalAddr(),
-				RemoteAddr: clientConn.RemoteAddr(),
-			},
+			ConnectionId: gconnection.NewConnectionId(
+				clientConn.LocalAddr(),
+				clientConn.RemoteAddr(),
+			),
 			ErrorChan: errChan,
 			Muxer:     m,
 			Mode:      protocol.ProtocolModeNodeToNode,

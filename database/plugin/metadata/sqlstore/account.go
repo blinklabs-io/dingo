@@ -17,6 +17,7 @@ package sqlstore
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -67,6 +68,13 @@ func (s *Store) CreateAccount(
 					}
 					account.ID = uint(id)
 					account.Active = params.Active.Bool
+					if isPredefinedDRepType(account.DrepType) {
+						if err := s.refreshDRepDelegationPositions(
+							ctx, db, []models.StakeCredentialRef{ref},
+						); err != nil {
+							return err
+						}
+					}
 					return s.refreshRewardLiveStakeAggregate(
 						ctx, db, ref, account.AddedSlot,
 					)
@@ -111,7 +119,12 @@ func (s *Store) ImportAccount(
 						return fmt.Errorf("import account: %w", err)
 					}
 					account.ID = uint(id)
-					return nil
+					if !isPredefinedDRepType(account.DrepType) {
+						return nil
+					}
+					return s.refreshDRepDelegationPositions(
+						ctx, db, []models.StakeCredentialRef{ref},
+					)
 				})
 		},
 	)
@@ -1634,6 +1647,11 @@ WHERE credential_tag = ? AND staking_key = ?`,
 DELETE FROM account_drep_clear WHERE added_slot > ?`, slot); err != nil {
 						return err
 					}
+					if err := s.refreshDRepDelegationPositions(
+						ctx, db, refs,
+					); err != nil {
+						return err
+					}
 					if err := s.recordRewardEligibilityRecheck(
 						ctx, db, refs,
 					); err != nil {
@@ -1962,6 +1980,17 @@ func (s *Store) AddAccountRewardsByCredential(
 	if len(credits) == 0 {
 		return nil
 	}
+	// The journal's unique index leads with the credential and holds every
+	// earlier boundary's credits; applying credits in its key order walks its
+	// leaf pages once. The sort is stable, so a credential's own credits keep
+	// their order across batches.
+	credits = slices.Clone(credits)
+	slices.SortStableFunc(credits, func(a, b models.AccountRewardCredit) int {
+		return cmp.Or(
+			cmp.Compare(a.CredentialTag, b.CredentialTag),
+			bytes.Compare(a.StakingKey, b.StakingKey),
+		)
+	})
 	return s.withWriteTransaction(
 		txn,
 		func(db queryer, ctx context.Context) error {

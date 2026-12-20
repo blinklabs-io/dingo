@@ -860,7 +860,7 @@ func readAncillary(root *os.Root) (*ancillaryState, uint64, error) {
 		epoch = state.Epoch
 	case errors.Is(err, ledgerstate.ErrPreConwaySnapshotUnsupported):
 		// A bootstrap replays the immutable files over a state it cannot
-		// import, so only the epoch is needed from a pre-Conway state.
+		// import, so only the epoch is needed from such a pre-Conway state.
 		epoch, err = ledgerstate.ParseSnapshotEpoch(stateData)
 		if err != nil {
 			files.Close()

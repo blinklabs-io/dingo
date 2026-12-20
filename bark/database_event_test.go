@@ -112,3 +112,37 @@ func TestDatabaseOperationWithoutEventBus(t *testing.T) {
 		databasev1alpha1.OperationStatus_OPERATION_STATUS_COMPLETED,
 		op.record().Status)
 }
+
+// TestStartOperationInitRunsBeforeTheOperationIsExposed checks that state an
+// operation starts with is set before a status poll can find it.
+func TestStartOperationInitRunsBeforeTheOperationIsExposed(t *testing.T) {
+	t.Parallel()
+	bus := event.NewEventBus(nil, nil)
+	t.Cleanup(bus.Close)
+	_, ch := bus.Subscribe(DatabaseOperationEventType)
+	h := &databaseServiceHandler{
+		bark:       &Bark{config: BarkConfig{EventBus: bus}},
+		operations: make(map[string]*operation),
+	}
+	var visibleInInit error
+	op, _, err := h.startOperation(
+		databasev1alpha1.OperationType_OPERATION_TYPE_SNAPSHOT,
+		func(op *operation) {
+			_, visibleInInit = h.lookupOperation(op.id)
+			op.snapshotFormat = databasev1alpha1.SnapshotFormat_SNAPSHOT_FORMAT_SCLS
+		},
+	)
+	require.NoError(t, err)
+	require.Error(t, visibleInInit, "operation was visible during init")
+	requireOperationEvent(t, ch, DatabaseOperationEvent{
+		OperationID: op.id,
+		Type:        databasev1alpha1.OperationType_OPERATION_TYPE_SNAPSHOT,
+		Status:      databasev1alpha1.OperationStatus_OPERATION_STATUS_PENDING,
+	})
+	found, err := h.lookupOperation(op.id)
+	require.NoError(t, err)
+	require.Equal(
+		t, databasev1alpha1.SnapshotFormat_SNAPSHOT_FORMAT_SCLS,
+		found.snapshotFormat,
+	)
+}

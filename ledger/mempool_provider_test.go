@@ -34,7 +34,7 @@ func (stubMempoolProvider) RemoveTxsByHash([]string) {}
 func TestSetMempoolLateCallDoesNotRaceReaders(t *testing.T) {
 	t.Parallel()
 
-	ls := &LedgerState{}
+	ls := newTestLedgerState(t)
 	require.Nil(t, ls.mempoolProvider())
 
 	const iterations = 1000

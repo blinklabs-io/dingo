@@ -382,14 +382,19 @@ func ApplyPoolMemberRewards(
 	sort.Slice(delegators, func(i, j int) bool {
 		return delegators[i].Credential.Key() < delegators[j].Credential.Key()
 	})
+	effectiveCost := params.effectiveCost(pool.Cost)
+	var effectiveMargin *big.Rat
 	for _, delegator := range delegators {
 		if _, owner := pool.Owners[delegator.Credential]; owner {
 			continue
 		}
+		if effectiveMargin == nil {
+			effectiveMargin = params.effectiveMargin(pool.Margin)
+		}
 		amount, err := memberRewardChecked(
 			poolReward.PoolReward,
-			params.effectiveCost(pool.Cost),
-			params.effectiveMargin(pool.Margin),
+			effectiveCost,
+			effectiveMargin,
 			delegator.Stake,
 			pool.DelegatedStake,
 		)

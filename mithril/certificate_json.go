@@ -59,19 +59,31 @@ var certificateSerdeShape = serdeField{kind: serdeObject, fields: []serdeField{
 	}},
 	{name: "protocol_message", kind: serdeObject, fields: []serdeField{
 		{name: "message_parts", kind: serdeStringMap},
-		// serde(default): may be absent, but not null. Only the legacy
-		// scheme exists outside Mithril's SNARK builds.
+		// serde(default): may be absent, but not null. "rigid" exists only
+		// in Mithril's SNARK builds.
 		{
 			name:   "hash_scheme",
 			kind:   serdeString,
 			absent: true,
-			values: []string{"legacy"},
+			values: []string{hashSchemeLegacy, hashSchemeRigid},
 		},
 	}},
 	{name: "signed_message", kind: serdeString},
 	{name: "aggregate_verification_key", kind: serdeString},
 	{name: "multi_signature", kind: serdeString},
 	{name: "genesis_signature", kind: serdeString},
+	// SNARK-build fields. Nothing Dingo verifies reads them: it checks
+	// Concatenation multi-signatures and the Ed25519 genesis signature, and
+	// refuses SNARK aggregate signatures. Neither enters the certificate
+	// hash, so they are shape-checked and otherwise ignored.
+	{
+		name:   "aggregate_verification_key_snark",
+		kind:   serdeString,
+		absent: true,
+		null:   true,
+	},
+	// serde(default) String: may be absent, but not null.
+	{name: "genesis_schnorr_signature", kind: serdeString, absent: true},
 	{
 		name:   "ancillary_prover_data",
 		kind:   serdeString,

@@ -30,6 +30,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -39,8 +40,10 @@ import (
 
 	"github.com/blinklabs-io/dingo/plugin/pluginrpc"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -74,6 +77,20 @@ type ExternalConfig struct {
 	// in. Empty selects the system temporary directory. The socket path must
 	// stay short: Unix socket paths are limited to about 100 bytes.
 	RuntimeDir string `yaml:"runtimeDir"`
+	// Settings is the plugin's own configuration. The host validates it
+	// against the schema in the plugin's manifest and sends it over the
+	// control channel; the plugin never reads files or variables for it.
+	Settings map[string]any `yaml:"settings"`
+	// SettingsFiles maps a settings field to a file the host reads for its
+	// value, so a secret need not appear in the configuration.
+	SettingsFiles map[string]string `yaml:"settingsFiles"`
+	// SettingsEnv maps a settings field to a variable of the host's own
+	// environment that supplies its value.
+	SettingsEnv map[string]string `yaml:"settingsEnv"`
+	// Permissions narrows what the plugin's manifest allows. Nil grants
+	// everything the manifest declares; a request beyond the manifest refuses
+	// startup.
+	Permissions *Permissions `yaml:"permissions"`
 	// StartTimeout bounds launch plus negotiation.
 	StartTimeout time.Duration `yaml:"startTimeout"`
 	// StopTimeout bounds each of the Stop request and SIGTERM phases. SIGKILL
@@ -232,12 +249,19 @@ type externalInstance struct {
 	cmd      *exec.Cmd
 	stdin    io.Closer
 	stderr   *tailBuffer
+	logs     *stderrLogger
+	ident    atomic.Pointer[pluginIdent]
+	scrape   *scrapeCollector
 	exited   chan struct{}
 	exitErr  error
 	stopping atomic.Bool
 	// verified is set once the plugin has proved it holds the launch token.
 	// Until then only signals may stop it: Control.Stop carries the token.
 	verified atomic.Bool
+
+	// sigterm sends SIGTERM; nil is Process.Signal. Tests replace it to
+	// stand in for a platform, such as Windows, that cannot send SIGTERM.
+	sigterm func(*os.Process) error
 
 	watchCancel context.CancelFunc
 	watchDone   chan struct{}
@@ -282,6 +306,7 @@ func newExternalInstance(
 		stderr:     &tailBuffer{max: stderrTailBytes},
 		exited:     make(chan struct{}),
 	}
+	i.logs = &stderrLogger{inst: i, ctx: context.Background()}
 	if len(i.socketPath) > maxSocketPathBytes {
 		_ = os.RemoveAll(dir)
 		return nil, fmt.Errorf(
@@ -302,6 +327,9 @@ func newExternalInstance(
 	}
 	i.conn = conn
 	i.control = pluginrpc.NewControlClient(conn)
+	if m := host.hostMetrics(); m != nil {
+		m.materialize(i.name())
+	}
 	return i, nil
 }
 
@@ -341,31 +369,49 @@ func (i *externalInstance) name() string {
 	return i.descriptor.Capability.Name() + "/" + i.descriptor.Name
 }
 
-// Start launches the plugin, hands it the handshake and negotiates versions.
-// It fails fast when the process exits first.
+// Start resolves the plugin's settings, launches it, negotiates versions and
+// the manifest, validates the settings against the manifest's schema and
+// hands the plugin its configuration. It fails fast when the process exits
+// first, and counts and logs the failure with its reason.
 func (i *externalInstance) Start(ctx context.Context) error {
+	reason, err := i.start(ctx)
+	if err != nil {
+		i.failed(reason, err)
+	}
+	return err
+}
+
+func (i *externalInstance) start(ctx context.Context) (string, error) {
+	// Host files and variables are read here, before any process exists.
+	settings, err := i.cfg.resolveSettings(os.LookupEnv)
+	if err != nil {
+		return reasonConfig, err
+	}
 	cmd, err := i.opts.command(i.cfg)
 	if err != nil {
-		return fmt.Errorf("build plugin command: %w", err)
+		return reasonLaunch, fmt.Errorf("build plugin command: %w", err)
 	}
 	if cmd == nil {
-		return errors.New("plugin command function returned no command")
+		return reasonLaunch, errors.New("plugin command function returned no command")
 	}
 	if cmd.Stderr == nil {
-		cmd.Stderr = i.stderr
+		i.logs.ctx = context.WithoutCancel(ctx)
+		cmd.Stderr = io.MultiWriter(i.stderr, i.logs)
 	}
 	cmd.WaitDelay = time.Second
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		return fmt.Errorf("open plugin standard input: %w", err)
+		return reasonLaunch, fmt.Errorf("open plugin standard input: %w", err)
 	}
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("launch plugin: %w", err)
+		return reasonLaunch, fmt.Errorf("launch plugin: %w", err)
 	}
 	i.cmd = cmd
 	i.stdin = stdin
+	i.event(eventLaunch)
 	go func() {
 		i.exitErr = cmd.Wait()
+		i.logs.flush()
 		close(i.exited)
 	}()
 
@@ -375,7 +421,7 @@ func (i *externalInstance) Start(ctx context.Context) error {
 		Token           string `json:"token"`
 	}{ExternalProtocolVersion, i.socketPath, i.token})
 	if err != nil {
-		return fmt.Errorf("encode plugin handshake: %w", err)
+		return reasonLaunch, fmt.Errorf("encode plugin handshake: %w", err)
 	}
 	if _, err := stdin.Write(append(hs, '\n')); err != nil {
 		// A broken pipe means the plugin closed its input, usually because it
@@ -384,7 +430,9 @@ func (i *externalInstance) Start(ctx context.Context) error {
 		wctx, cancel := context.WithTimeout(ctx, i.cfg.StartTimeout)
 		i.waitExit(wctx)
 		cancel()
-		return i.startError(fmt.Errorf("write plugin handshake: %w", err))
+		return reasonLaunch, i.startError(
+			fmt.Errorf("write plugin handshake: %w", err),
+		)
 	}
 
 	nctx, cancel := context.WithTimeout(ctx, i.cfg.StartTimeout)
@@ -398,7 +446,7 @@ func (i *externalInstance) Start(ctx context.Context) error {
 	}()
 	nonce := make([]byte, 16)
 	if _, err := rand.Read(nonce); err != nil {
-		return fmt.Errorf("generate negotiation nonce: %w", err)
+		return reasonNegotiate, fmt.Errorf("generate negotiation nonce: %w", err)
 	}
 	resp, err := i.control.Negotiate(
 		nctx,
@@ -410,12 +458,62 @@ func (i *externalInstance) Start(ctx context.Context) error {
 		grpc.WaitForReady(true),
 	)
 	if err != nil {
-		return i.startError(fmt.Errorf("negotiate with plugin: %w", err))
+		return reasonNegotiate, i.startError(
+			fmt.Errorf("negotiate with plugin: %w", err),
+		)
 	}
 	if err := i.verify(resp, nonce); err != nil {
-		return err
+		return reasonNegotiate, err
 	}
 	i.verified.Store(true)
+	manifest := resp.GetManifest()
+	if manifest == nil {
+		manifest = &pluginrpc.Manifest{}
+	}
+	name := manifest.GetName()
+	if name == "" {
+		name = resp.GetPluginName()
+	}
+	version := manifest.GetVersion()
+	if version == "" {
+		version = resp.GetPluginVersion()
+	}
+	i.ident.Store(&pluginIdent{name: name, version: version})
+	i.event(eventNegotiate, "sdk_version", manifest.GetSdkVersion())
+
+	if err := checkManifest(manifest); err != nil {
+		return reasonManifest, err
+	}
+	granted, err := permissionsFromProto(manifest.GetPermissions()).
+		narrow(i.cfg.Permissions)
+	if err != nil {
+		return reasonConfig, err
+	}
+	doc, err := validateSettings(manifest.GetConfigSchema(), settings)
+	if err != nil {
+		return reasonConfig, err
+	}
+	_, err = i.control.Configure(
+		nctx,
+		&pluginrpc.ConfigureRequest{
+			ConfigJson: doc,
+			Granted:    granted.proto(),
+		},
+	)
+	// A plugin that predates Configure cannot receive anything, so it starts
+	// only when the host has nothing to deliver.
+	if status.Code(err) == codes.Unimplemented &&
+		len(settings) == 0 && granted.isZero() {
+		err = nil
+	}
+	if err != nil {
+		return reasonConfig, i.startError(
+			fmt.Errorf("configure plugin: %w", err),
+		)
+	}
+	if err := i.registerMetrics(); err != nil {
+		return reasonConfig, err
+	}
 
 	watchCtx, watchCancel := context.WithCancel(
 		context.WithoutCancel(ctx),
@@ -423,7 +521,8 @@ func (i *externalInstance) Start(ctx context.Context) error {
 	i.watchCancel = watchCancel
 	i.watchDone = make(chan struct{})
 	go i.watch(watchCtx)
-	return nil
+	i.event(eventReady)
+	return "", nil
 }
 
 // startError explains a startup failure, preferring the process's own exit.
@@ -499,7 +598,7 @@ func (i *externalInstance) watch(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-i.exited:
-			i.fail(fmt.Errorf("plugin process exited: %w", i.exitError()))
+			i.fail(reasonExit, fmt.Errorf("plugin process exited: %w", i.exitError()))
 			return
 		case <-ticker.C:
 			pctx, cancel := context.WithTimeout(ctx, i.cfg.KeepaliveTimeout)
@@ -509,10 +608,11 @@ func (i *externalInstance) watch(ctx context.Context) {
 				select {
 				case <-i.exited:
 					i.fail(
+						reasonExit,
 						fmt.Errorf("plugin process exited: %w", i.exitError()),
 					)
 				default:
-					i.fail(fmt.Errorf("plugin keepalive failed: %w", err))
+					i.fail(reasonKeepalive, fmt.Errorf("plugin keepalive failed: %w", err))
 				}
 				return
 			}
@@ -520,11 +620,14 @@ func (i *externalInstance) watch(ctx context.Context) {
 	}
 }
 
-func (i *externalInstance) fail(err error) {
+func (i *externalInstance) fail(reason string, err error) {
 	i.failOnce.Do(func() {
 		if i.stopping.Load() {
 			return
 		}
+		i.failed(reason, err)
+		// The control connection is dead; stop scraping it before Stop runs.
+		i.unregisterMetrics()
 		i.host.reportFailure(Failure{
 			Capability: i.descriptor.Capability,
 			Provider:   i.descriptor.Name,
@@ -537,9 +640,11 @@ func (i *externalInstance) fail(err error) {
 // phase but the last bounded by StopTimeout and ctx. A plugin that failed
 // verification is sent signals only. Stop reports an error when the plugin
 // outlived its expected stop: the Stop request, or SIGTERM for an unverified
-// plugin. It releases the runtime directory in every case.
+// plugin. An exit found before the next signal takes effect counts as an exit
+// within the phase. It releases the runtime directory in every case.
 func (i *externalInstance) Stop(ctx context.Context) error {
 	i.stopping.Store(true)
+	i.unregisterMetrics()
 	if i.watchCancel != nil {
 		i.watchCancel()
 		<-i.watchDone
@@ -569,43 +674,122 @@ func (i *externalInstance) terminate(ctx context.Context) error {
 			return nil
 		}
 	}
-	ignored := "SIGTERM"
-	if sentStop {
-		ignored = "Stop and SIGTERM"
-	}
-
 	// A plugin that ignores Stop still gets a signal it can handle before the
-	// one it cannot. Windows has no SIGTERM, so Signal fails and the kill
-	// follows immediately.
-	if err := i.cmd.Process.Signal(syscall.SIGTERM); err == nil {
+	// one it cannot. Windows has no SIGTERM, so Signal fails for a live
+	// process and the kill follows immediately.
+	sigtermSent := false
+	if err := i.sendSigterm(); err == nil {
+		sigtermSent = true
 		phase, cancel := context.WithTimeout(ctx, i.cfg.StopTimeout)
 		exited := i.waitExit(phase)
 		cancel()
 		if exited {
-			if !sentStop {
-				return nil
-			}
-			return fmt.Errorf(
-				"plugin %s ignored Stop and exited after SIGTERM",
-				i.name(),
-			)
+			return i.exitedAfterSigterm(sentStop)
 		}
 	}
-	_ = i.cmd.Process.Kill()
+	escalated := i.escalated(sentStop, sigtermSent)
+	if err := i.cmd.Process.Kill(); err != nil {
+		if !i.exitRecorded(ctx) {
+			return fmt.Errorf("%s could not be killed: %w", escalated, err)
+		}
+		// The plugin exited after the last wait gave up, before the signal or
+		// the kill went out: no escalation was needed.
+		if sigtermSent {
+			return i.exitedAfterSigterm(sentStop)
+		}
+		return nil
+	}
 	killCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), killWait)
 	defer cancel()
 	if !i.waitExit(killCtx) {
 		return fmt.Errorf("plugin %s did not exit after SIGKILL", i.name())
 	}
-	return fmt.Errorf("plugin %s ignored %s and was killed", i.name(), ignored)
+	if !i.endedBySigkill() {
+		// The plugin had exited before the kill reached it: a process that
+		// has exited but is not yet reaped accepts every signal.
+		if sigtermSent {
+			return i.exitedAfterSigterm(sentStop)
+		}
+		return nil
+	}
+	return fmt.Errorf("%s was killed", escalated)
 }
 
+// endedBySigkill reports whether the recorded exit is SIGKILL's. Windows does
+// not record the signal that ended a process, so there a kill that went out is
+// taken to have ended it.
+func (i *externalInstance) endedBySigkill() bool {
+	state := i.cmd.ProcessState
+	if runtime.GOOS == "windows" || state == nil {
+		return true
+	}
+	status, ok := state.Sys().(syscall.WaitStatus)
+	return !ok || (status.Signaled() && status.Signal() == syscall.SIGKILL)
+}
+
+// escalated names the plugin and what it ignored before the kill: only the
+// Stop request and the SIGTERM that were actually sent.
+func (i *externalInstance) escalated(sentStop, sigtermSent bool) string {
+	switch {
+	case sentStop && sigtermSent:
+		return "plugin " + i.name() + " ignored Stop and SIGTERM and"
+	case sentStop:
+		return "plugin " + i.name() + " ignored Stop and"
+	case sigtermSent:
+		return "plugin " + i.name() + " ignored SIGTERM and"
+	default:
+		return "plugin " + i.name()
+	}
+}
+
+func (i *externalInstance) sendSigterm() error {
+	if i.sigterm != nil {
+		return i.sigterm(i.cmd.Process)
+	}
+	return i.cmd.Process.Signal(syscall.SIGTERM)
+}
+
+// exitedAfterSigterm is the result for a plugin that exited once SIGTERM was
+// sent. Only one that was first asked to Stop has ignored anything.
+func (i *externalInstance) exitedAfterSigterm(sentStop bool) error {
+	if !sentStop {
+		return nil
+	}
+	return fmt.Errorf(
+		"plugin %s ignored Stop and exited after SIGTERM",
+		i.name(),
+	)
+}
+
+// exitRecorded reports whether the plugin exits, within killWait, after a
+// Kill that failed and so sent no SIGKILL. A process that already exited
+// fails it: with os.ErrProcessDone once it is reaped, which can be before
+// cmd.Wait records the exit, and on Windows with a refused termination. Any
+// other failure leaves only the plugin's own exit to end it.
+func (i *externalInstance) exitRecorded(ctx context.Context) bool {
+	wait, cancel := context.WithTimeout(context.WithoutCancel(ctx), killWait)
+	defer cancel()
+	return i.waitExit(wait)
+}
+
+func (i *externalInstance) hasExited() bool {
+	select {
+	case <-i.exited:
+		return true
+	default:
+		return false
+	}
+}
+
+// waitExit reports whether the plugin exited before ctx ended. An exit that is
+// already recorded when ctx ends counts: a select over both ready cases would
+// pick one at random.
 func (i *externalInstance) waitExit(ctx context.Context) bool {
 	select {
 	case <-i.exited:
 		return true
 	case <-ctx.Done():
-		return false
+		return i.hasExited()
 	}
 }
 

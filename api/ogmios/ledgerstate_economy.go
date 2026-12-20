@@ -339,9 +339,12 @@ func decodeProjectedRewardsParams(
 	if len(raw) == 0 || string(raw) == "null" {
 		return request, nil
 	}
-	params, fault := paramsObject(raw)
-	if fault != nil {
-		return request, fault
+	var params map[string]json.RawMessage
+	if json.Unmarshal(raw, &params) != nil || params == nil {
+		return request, paramsRejected(
+			"Error in $.params: parsing projectedRewards failed, expected " +
+				"Object, but encountered " + jsonKind(raw),
+		)
 	}
 	if value, ok := params["stake"]; ok && string(value) != "null" {
 		var amounts []json.RawMessage
@@ -359,6 +362,20 @@ func decodeProjectedRewardsParams(
 			request.Stake = append(request.Stake, lovelace)
 		}
 	}
+	credentials, fault := decodeCredentialLists(params)
+	if fault != nil {
+		return request, fault
+	}
+	request.Credentials = credentials
+	return request, nil
+}
+
+// decodeCredentialLists reads the scripts and then the keys lists Ogmios
+// accepts wherever a query names stake credentials. Both are optional.
+func decodeCredentialLists(
+	params map[string]json.RawMessage,
+) ([]StakeCredential, *rpcError) {
+	var credentials []StakeCredential
 	for _, field := range []struct {
 		name   string
 		script bool
@@ -369,29 +386,33 @@ func decodeProjectedRewardsParams(
 		}
 		var items []json.RawMessage
 		if json.Unmarshal(value, &items) != nil {
-			return request, paramsRejected(
+			return nil, paramsRejected(
 				"Error in $.params." + field.name + ": parsing [] failed, " +
 					"expected Array, but encountered " + jsonKind(value),
 			)
 		}
+		// Ogmios reads each list into a set of JSON values before decoding
+		// its members, so the first member it rejects is the first in
+		// Aeson's Value order.
+		items = sortJSONSet(items)
 		for _, item := range items {
 			var text string
-			if json.Unmarshal(item, &text) != nil {
-				return request, paramsRejected(
+			if jsonKind(item) != "String" || json.Unmarshal(item, &text) != nil {
+				return nil, paramsRejected(
 					"Error in $.params: parsing StakingCredential failed, " +
 						"expected String, but encountered " + jsonKind(item),
 				)
 			}
 			credential, err := decodeStakeCredential(text, field.script)
 			if err != nil {
-				return request, paramsRejected(
+				return nil, paramsRejected(
 					"Error in $.params: " + err.Error(),
 				)
 			}
-			request.Credentials = append(request.Credentials, credential)
+			credentials = append(credentials, credential)
 		}
 	}
-	return request, nil
+	return credentials, nil
 }
 
 // decodeAdaOnly reads an amount written as {"ada":{"lovelace":N}}, with the
