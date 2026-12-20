@@ -29,11 +29,32 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
+// nativeAttribute is one span or event attribute. The stdout trace exporter
+// writes each attribute as a single-key object mapping its key to its value.
 type nativeAttribute struct {
-	Key   string `json:"Key"`
+	Key   string
 	Value struct {
-		Value json.RawMessage `json:"Value"`
-	} `json:"Value"`
+		Value json.RawMessage
+	}
+}
+
+func (a *nativeAttribute) UnmarshalJSON(data []byte) error {
+	var entry map[string]json.RawMessage
+	if err := json.Unmarshal(data, &entry); err != nil {
+		return err
+	}
+	if len(entry) != 1 {
+		return errors.New("native attribute must hold exactly one key")
+	}
+	for key, value := range entry {
+		a.Key = key
+		a.Value.Value = value
+	}
+	return nil
+}
+
+func (a nativeAttribute) MarshalJSON() ([]byte, error) {
+	return json.Marshal(map[string]json.RawMessage{a.Key: a.Value.Value})
 }
 
 type nativeSpan struct {
