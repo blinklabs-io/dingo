@@ -245,6 +245,13 @@ type Database struct {
 	// deadlocks.
 	destructiveTransitionBarrier cancellableBarrier
 
+	// destructiveTransitionEpoch counts the edges of destructive transitions:
+	// it is incremented when one begins and again when it finishes, so it is
+	// odd while one runs and changes across any that overlapped an interval.
+	// Read snapshots sample it while they hold the shared side of the barrier,
+	// where it is even (see Txn.CheckNoDestructiveTransition).
+	destructiveTransitionEpoch atomic.Uint64
+
 	// utxoAsOfReads are the paged as-of UTxO reads in progress, which a
 	// UTxO rollback below their slot marks disturbed (see noteUtxoRollback).
 	utxoAsOfReadsMu sync.Mutex
@@ -398,7 +405,11 @@ func (d *Database) BeginDestructiveTransitionContext(
 	if err != nil {
 		return nil, err
 	}
-	return func() { d.destructiveTransitionBarrier.Unlock(token) }, nil
+	d.destructiveTransitionEpoch.Add(1)
+	return func() {
+		d.destructiveTransitionEpoch.Add(1)
+		d.destructiveTransitionBarrier.Unlock(token)
+	}, nil
 }
 
 // Config returns the config object used for the database instance

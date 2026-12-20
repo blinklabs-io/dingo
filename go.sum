@@ -123,6 +123,8 @@ github.com/blang/semver v3.5.1+incompatible h1:cQNTCjp13qL8KC3Nbxr/y2Bqb63oX6wdn
 github.com/blang/semver v3.5.1+incompatible/go.mod h1:kRBLl5iJ+tD4TcOOxsy/0fnwebNt5EWlYSAyrTnjyyk=
 github.com/blinklabs-io/bark v0.6.0 h1:q6EUums8u9g8IhLM+LnirbuptviEUwluWQM2W2f9DhM=
 github.com/blinklabs-io/bark v0.6.0/go.mod h1:MF05f5UUMyms7hqRwPh20IMmmHL2XsUzUGUPoAso9mY=
+github.com/blinklabs-io/bark v0.6.1-0.20261125104038-c497112e65a5 h1:KbNEMGzRsxFwLdUV12iFgYO1S+EJnmEnXE8BwDw39Vk=
+github.com/blinklabs-io/bark v0.6.1-0.20261125104038-c497112e65a5/go.mod h1:MF05f5UUMyms7hqRwPh20IMmmHL2XsUzUGUPoAso9mY=
 github.com/blinklabs-io/bursa v0.30.0 h1:6ackhEBzima0JuR6eJdwkuHp2YuwNtU6PoavsIsORXM=
 github.com/blinklabs-io/bursa v0.30.0/go.mod h1:j3IA1Ix+Is4pCI0wLB9yDUTST8Df7j6NxFlQbXJmtqA=
 github.com/blinklabs-io/dingo/sdk v0.1.0 h1:OVdwTuMKnnc6KgDpIAL8Zj9VY4e3jcThZxjbt6/uP4M=

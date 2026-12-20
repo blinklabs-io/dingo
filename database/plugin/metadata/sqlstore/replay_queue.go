@@ -47,7 +47,9 @@ import (
 //     the order the per-row inserts would take them, and are written
 //     together. While outputs are queued, every statement that names utxo or
 //     a table keyed by an output's row id writes them first
-//     (barrierQueryer), so no other insert of the batch's transaction takes
+//     (barrierQueryer), except reference-specific payment-credential reads
+//     resolved from the queued view, so no other insert of the batch's
+//     transaction takes
 //     an id below a queued one and every reader sees them. Reserved ids are
 //     discarded whenever nothing is queued, because an insert since may
 //     have taken a higher one.
@@ -111,6 +113,14 @@ type replayQueue struct {
 type replayOutputs struct {
 	rows      [][]any
 	relations rowBatch
+	// payments describes only queued rows, so immutable payment-credential
+	// reads need not flush unrelated outputs. Flushing clears this view too.
+	payments map[overlayKey]replayPaymentCredential
+}
+
+type replayPaymentCredential struct {
+	key    []byte
+	script bool
 }
 
 // replayUtxoInsertColumns is the bind parameter count of a queued output.
@@ -294,7 +304,10 @@ func (s *Store) stageReplayOutputs(
 	if err != nil {
 		return nil, err
 	}
-	staged := replayOutputs{rows: make([][]any, 0, len(utxos))}
+	staged := replayOutputs{
+		rows:     make([][]any, 0, len(utxos)),
+		payments: make(map[overlayKey]replayPaymentCredential, len(utxos)),
+	}
 	inserted := make([]bool, len(utxos))
 	for i, utxo := range utxos {
 		params, err := createUtxoParams(utxo)
@@ -304,6 +317,10 @@ func (s *Store) stageReplayOutputs(
 		staged.rows = append(
 			staged.rows, append([]any{ids[i]}, params.args()...),
 		)
+		staged.payments[newOverlayKey(utxo.TxId, utxo.OutputIdx)] = replayPaymentCredential{
+			key:    utxo.PaymentKey,
+			script: utxo.PaymentScript,
+		}
 		id := uint(ids[i]) //nolint:gosec // row ids are positive
 		if err := s.queueUtxoRelations(
 			ctx, db, utxo, id, rows, &staged.relations,
@@ -744,6 +761,11 @@ func (b *replayQueue) commit(
 		b.stagedOutputs = replayOutputs{}
 		b.queuedOutputs.rows = append(b.queuedOutputs.rows, outputs.rows...)
 		b.queuedOutputs.relations.merge(&outputs.relations)
+		if b.queuedOutputs.payments == nil {
+			b.queuedOutputs.payments = outputs.payments
+		} else {
+			maps.Copy(b.queuedOutputs.payments, outputs.payments)
+		}
 	}
 	for i := range produced {
 		if i >= len(inserted) || !inserted[i] {
@@ -981,6 +1003,7 @@ func (b *replayQueue) clone() *replayQueue {
 		queuedOutputs: replayOutputs{
 			rows:      slices.Clone(b.queuedOutputs.rows),
 			relations: b.queuedOutputs.relations.clone(),
+			payments:  maps.Clone(b.queuedOutputs.payments),
 		},
 		outputIDs: slices.Clone(b.outputIDs),
 		err:       b.err,

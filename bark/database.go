@@ -312,8 +312,9 @@ type operation struct {
 	hasCompleted       bool
 	completionReserved bool
 	cancelRequested    bool
-	snapshotID         string // CreateSnapshot only
-	blocksRemoved      uint64 // Truncate only
+	snapshotID         string                          // CreateSnapshot only
+	snapshotFormat     databasev1alpha1.SnapshotFormat // CreateSnapshot only
+	blocksRemoved      uint64                          // Truncate only
 
 	// changed is called with each status the operation enters, after mu is
 	// released. Status changes for one operation happen in sequence, so the
@@ -478,20 +479,24 @@ func (h *databaseServiceHandler) acquireBusy() error {
 // do.
 func (h *databaseServiceHandler) startOperation(
 	opType databasev1alpha1.OperationType,
+	init ...func(*operation),
 ) (*operation, context.Context, error) {
 	if err := h.acquireBusy(); err != nil {
 		return nil, nil, err
 	}
-	op, ctx := h.registerOperation(opType)
+	op, ctx := h.registerOperation(opType, init...)
 	return op, ctx, nil
 }
 
 // registerOperation creates and records a new operation, assuming the
 // caller has already claimed the busy flag via acquireBusy. Also prunes
 // old terminal operations (see pruneOperations) so h.operations does not
-// grow without bound over the life of the process.
+// grow without bound over the life of the process. Each init runs before the
+// operation is visible to GetSnapshotStatus or published, so the operation's
+// first event and first status already carry what init sets.
 func (h *databaseServiceHandler) registerOperation(
 	opType databasev1alpha1.OperationType,
+	init ...func(*operation),
 ) (*operation, context.Context) {
 	ctx, cancel := context.WithCancel(context.Background())
 	op := &operation{
@@ -504,6 +509,9 @@ func (h *databaseServiceHandler) registerOperation(
 		message:   "pending",
 		updatedAt: time.Now(),
 		changed:   h.publishOperation,
+	}
+	for _, f := range init {
+		f(op)
 	}
 	h.mu.Lock()
 	h.operations[op.id] = op
@@ -660,16 +668,29 @@ func (h *databaseServiceHandler) CreateSnapshot(
 	_ context.Context,
 	req *connect.Request[databasev1alpha1.CreateSnapshotRequest],
 ) (*connect.Response[databasev1alpha1.CreateSnapshotResponse], error) {
+	format := req.Msg.GetFormat()
+	switch format {
+	case databasev1alpha1.SnapshotFormat_SNAPSHOT_FORMAT_UNSPECIFIED:
+		format = databasev1alpha1.SnapshotFormat_SNAPSHOT_FORMAT_NATIVE
+	case databasev1alpha1.SnapshotFormat_SNAPSHOT_FORMAT_NATIVE,
+		databasev1alpha1.SnapshotFormat_SNAPSHOT_FORMAT_SCLS:
+	default:
+		return nil, connect.NewError(
+			connect.CodeInvalidArgument,
+			fmt.Errorf("unknown snapshot format %d", int32(format)),
+		)
+	}
+	snapshotID := uuid.NewString()
 	op, ctx, err := h.startOperation(
 		databasev1alpha1.OperationType_OPERATION_TYPE_SNAPSHOT,
+		func(op *operation) {
+			op.snapshotID = snapshotID
+			op.snapshotFormat = format
+		},
 	)
 	if err != nil {
 		return nil, err
 	}
-	snapshotID := uuid.NewString()
-	op.mu.Lock()
-	op.snapshotID = snapshotID
-	op.mu.Unlock()
 	destDir := filepath.Join(h.bark.config.SnapshotDir, snapshotID)
 	name := req.Msg.GetName()
 	description := req.Msg.GetDescription()
@@ -677,9 +698,16 @@ func (h *databaseServiceHandler) CreateSnapshot(
 	go func() {
 		op.setRunning()
 		h.completeOperation(op, runProtected(func() error {
-			_, snapErr := h.bark.config.Lifecycle.Snapshot(
-				ctx, destDir, name, description,
-			)
+			var snapErr error
+			if format == databasev1alpha1.SnapshotFormat_SNAPSHOT_FORMAT_SCLS {
+				_, snapErr = h.bark.config.Lifecycle.SnapshotSCLS(
+					ctx, destDir, name, description,
+				)
+			} else {
+				_, snapErr = h.bark.config.Lifecycle.Snapshot(
+					ctx, destDir, name, description,
+				)
+			}
 			return snapErr
 		}), 0)
 	}()
@@ -700,10 +728,12 @@ func (h *databaseServiceHandler) GetSnapshotStatus(
 	}
 	op.mu.Lock()
 	snapshotID := op.snapshotID
+	format := op.snapshotFormat
 	op.mu.Unlock()
 	return connect.NewResponse(&databasev1alpha1.GetSnapshotStatusResponse{
 		Progress:   op.progress(),
 		SnapshotId: snapshotID,
+		Format:     format,
 	}), nil
 }
 
@@ -716,7 +746,12 @@ func snapshotInfoFromEntry(
 	e lifecycle.SnapshotEntry,
 ) *databasev1alpha1.SnapshotInfo {
 	m := e.Manifest
+	format := databasev1alpha1.SnapshotFormat_SNAPSHOT_FORMAT_NATIVE
+	if m.IsSCLS() {
+		format = databasev1alpha1.SnapshotFormat_SNAPSHOT_FORMAT_SCLS
+	}
 	return &databasev1alpha1.SnapshotInfo{
+		Format:      format,
 		SnapshotId:  e.ID,
 		Name:        m.Name,
 		Description: m.Description,
@@ -726,7 +761,8 @@ func snapshotInfoFromEntry(
 			BlockNumber: new(m.TipBlockNumber),
 		},
 		SizeBytes: uint64( //nolint:gosec // G115: file sizes are never negative
-			m.BlobBytes + m.MetadataBytes + m.UtxoSetBytes + m.LeiosBytes,
+			m.BlobBytes + m.MetadataBytes + m.UtxoSetBytes + m.LeiosBytes +
+				m.SCLSBytes,
 		),
 		Checksum:  "sha256:" + m.Checksum,
 		CreatedAt: timestamppb.New(m.CreatedAt),
@@ -1463,6 +1499,17 @@ func verifySnapshotIntegrity(
 	return nil
 }
 
+// isSCLSSnapshot reports whether source is a local snapshot directory whose
+// manifest declares the SCLS format. A cloud source, or a manifest that does
+// not read, is not: only native snapshots are mirrored to a cloud destination.
+func isSCLSSnapshot(
+	source string,
+	manifestOpts []lifecycle.ManifestOption,
+) bool {
+	m, err := lifecycle.ReadManifest(source, manifestOpts...)
+	return err == nil && m.IsSCLS()
+}
+
 func validateSnapshotVerificationPlugins(manifest lifecycle.Manifest) error {
 	if manifest.MetadataPlugin != "sqlite" {
 		return fmt.Errorf(
@@ -1515,6 +1562,11 @@ func (h *databaseServiceHandler) VerifySnapshot(
 	go func() {
 		op.setRunning()
 		h.completeOperation(op, runProtected(func() error {
+			if isSCLSSnapshot(source, manifestOpts) {
+				return dblifecycle.VerifySCLSSnapshot(
+					opCtx, source, manifestOpts...,
+				)
+			}
 			return verifySnapshotIntegrity(
 				opCtx,
 				h.bark.config.DestinationRegistry,
@@ -1556,6 +1608,17 @@ func (h *databaseServiceHandler) Restore(
 	if err != nil {
 		h.finishOperation()
 		return nil, err
+	}
+	if manifestOpts, optsErr := h.bark.config.Lifecycle.ManifestOptions(); optsErr == nil &&
+		isSCLSSnapshot(source, manifestOpts) {
+		h.finishOperation()
+		return nil, connect.NewError(
+			connect.CodeFailedPrecondition,
+			fmt.Errorf(
+				"snapshot %q is an SCLS parity export and cannot be restored",
+				req.Msg.GetSnapshotId(),
+			),
+		)
 	}
 	op, opCtx := h.registerOperation(
 		databasev1alpha1.OperationType_OPERATION_TYPE_RESTORE,
