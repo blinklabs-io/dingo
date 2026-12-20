@@ -238,3 +238,33 @@ func returnsWithin(t *testing.T, what string, call func()) {
 		t.Fatalf("%s blocked for %s: a recovered panic left a lock held", what, lockLeakBound)
 	}
 }
+
+// A pooled transaction whose revalidation panics must be rejected by the
+// rebuild, so that the rebuild goes on and the pool is not revalidated into
+// the same failure again.
+func TestMempool_RebuildRejectsRevalidationPanic(t *testing.T) {
+	t.Parallel()
+	v := &recoveringSessionValidator{}
+	m := newTestMempoolWithValidator(t, v)
+
+	if err := m.AddTransaction(
+		context.Background(),
+		uint(conway.EraIdConway),
+		getTestTxBytes(t),
+	); err != nil {
+		t.Fatalf("AddTransaction error = %v", err)
+	}
+
+	// The same transaction now panics when the rebuild revalidates it.
+	v.panicValidate = true
+
+	for i := range 3 {
+		if err := m.rebuildOverlay(context.Background()); err != nil {
+			t.Fatalf("rebuild %d error = %v, want nil", i, err)
+		}
+	}
+
+	if got := len(m.Transactions()); got != 0 {
+		t.Fatalf("mempool holds %d transactions after revalidation panics", got)
+	}
+}

@@ -2709,12 +2709,16 @@ func (m *Mempool) revalidateAppliedTx(
 		candidate.reject(at, tx, fmt.Errorf("decode transaction: %w", err))
 		return
 	}
-	if err := validate(
-		tmpTx,
-		candidate.overlay.consumed,
-		candidate.overlay.created,
-		candidate.overlay.accounts,
-	); err != nil {
+	// A validation panic rejects this transaction only, so that the rebuild goes
+	// on and a poisoned transaction does not fail every later rebuild.
+	if err := guardValidation(func() error {
+		return validate(
+			tmpTx,
+			candidate.overlay.consumed,
+			candidate.overlay.created,
+			candidate.overlay.accounts,
+		)
+	}); err != nil {
 		candidate.reject(at, tx, err)
 		return
 	}

@@ -313,8 +313,8 @@ func TestMempool_CatchupPanicDoesNotBlockNextSubmit(t *testing.T) {
 	m := newTestMempoolWithValidator(t, v)
 	ctx := context.Background()
 
-	// The session's snapshot check runs only in the catch-up window while
-	// the rebuild holds mutationMutex, so arming it puts the panic there.
+	// The session's snapshot check runs in the rebuild's commit while it holds
+	// mutationMutex, so arming it puts the panic there.
 	v.armed.Store(true)
 	requireRebuildPanicFreesSubmit(t, m, func() bool {
 		return !v.armed.Load()
@@ -566,4 +566,81 @@ func callRecovering(call func()) (recovered any) {
 	call()
 
 	return nil
+}
+
+// A panic in releaseUnsettled, which holds the pool lock, recovered by its
+// caller, must leave it free. The panic comes from the pool's own state: a
+// nil overlay, standing for a corrupted pool.
+func TestMempool_ReleaseUnsettledPanicFreesPool(t *testing.T) {
+	t.Parallel()
+
+	m := newTestMempool(t)
+	m.overlay = nil
+
+	recovered := callRecovering(func() {
+		m.releaseUnsettled(map[string]struct{}{"h": {}})
+	})
+	require.NotNil(t, recovered, "release over a nil overlay did not panic")
+
+	requirePoolLockFree(t, m, "releaseUnsettled")
+}
+
+// A panic in reopenRebuildStart, which holds the pool read lock, recovered
+// by its caller, must leave it free, so that a writer is not blocked.
+func TestMempool_ReopenRebuildStartPanicFreesPool(t *testing.T) {
+	t.Parallel()
+
+	m := newTestMempool(t)
+	m.overlay = nil
+
+	recovered := callRecovering(func() { _, _ = m.reopenRebuildStart() })
+	require.NotNil(t, recovered, "reopen over a nil overlay did not panic")
+
+	requirePoolLockFree(t, m, "reopenRebuildStart")
+}
+
+// A panic in remapCursor, which holds the consumer's cursor lock, recovered
+// by its caller, must leave it free. The panic comes from an empty prefix
+// table, standing for a corrupted live order read.
+func TestMempool_RemapCursorPanicFreesCursorLock(t *testing.T) {
+	t.Parallel()
+
+	m := newTestMempool(t)
+	consumer := mustAddConsumer(t, m, newTestConnectionId(0))
+
+	recovered := callRecovering(func() { consumer.remapCursor(nil) })
+	require.NotNil(t, recovered, "remap over an empty table did not panic")
+
+	locked := make(chan struct{}, 1)
+
+	go func() {
+		consumer.nextTxIdxMu.Lock()
+		consumer.nextTxIdxMu.Unlock() //nolint:staticcheck // only the acquisition is observed
+		locked <- struct{}{}
+	}()
+
+	dingotestutil.RequireReceive(
+		t, locked, recoveredPanicBound,
+		"cursor lock after a recovered remapCursor panic: left held",
+	)
+	require.NoError(t, m.Stop(context.Background()))
+}
+
+// requirePoolLockFree requires that the pool write lock can be taken within
+// the bound after a recovered panic in site.
+func requirePoolLockFree(t *testing.T, m *Mempool, site string) {
+	t.Helper()
+
+	locked := make(chan struct{}, 1)
+
+	go func() {
+		m.Lock()
+		m.Unlock() //nolint:staticcheck // only the acquisition is observed
+		locked <- struct{}{}
+	}()
+
+	dingotestutil.RequireReceive(
+		t, locked, recoveredPanicBound,
+		"pool lock after a recovered "+site+" panic: left held",
+	)
 }
