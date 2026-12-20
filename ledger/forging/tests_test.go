@@ -3502,6 +3502,11 @@ type retryTestSlotClock struct {
 	upstreamTarget      uint64
 	upstreamLive        bool
 	upstreamBlockNumber uint64
+	// headerTip, when headerTipSet, is the crypto-verified queued-header
+	// frontier PrimaryChainTipRelationAndHeader reports. Unset, the frontier
+	// equals the primary chain tip: no peer block in flight.
+	headerTipSet bool
+	headerTip    ochainsync.Tip
 }
 
 func (c *retryTestSlotClock) CurrentSlot() (uint64, error) {
@@ -3587,6 +3592,9 @@ func (c *retryTestSlotClock) PrimaryChainTipRelationAndHeader(
 	point ocommon.Point,
 ) (ochainsync.Tip, ochainsync.Tip, uint64, bool, error) {
 	tip, depth, ancestor, err := c.PrimaryChainTipRelation(point)
+	if c.headerTipSet {
+		return tip, c.headerTip, depth, ancestor, err
+	}
 	return tip, tip, depth, ancestor, err
 }
 

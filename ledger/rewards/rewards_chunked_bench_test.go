@@ -1,0 +1,40 @@
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package rewards
+
+import (
+	"math/big"
+	"math/rand"
+	"testing"
+)
+
+func BenchmarkApplyPoolMemberRewards(b *testing.B) {
+	pool := genChunkedPool(rand.New(rand.NewSource(1)), 1, 1000)
+	poolReward := PoolReward{PoolReward: 1_000_000_000, LeaderReward: 10_000}
+	params := Parameters{
+		ProtocolMajorVersion: 12,
+		MinPoolMargin:        big.NewRat(1, 10),
+	}
+	if _, err := ApplyPoolMemberRewards(pool, poolReward, params); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := ApplyPoolMemberRewards(pool, poolReward, params); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

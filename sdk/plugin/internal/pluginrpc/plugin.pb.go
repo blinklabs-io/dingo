@@ -28,6 +28,55 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+type MetricFamily_Type int32
+
+const (
+	MetricFamily_TYPE_UNSPECIFIED MetricFamily_Type = 0
+	MetricFamily_COUNTER          MetricFamily_Type = 1
+	MetricFamily_GAUGE            MetricFamily_Type = 2
+)
+
+// Enum value maps for MetricFamily_Type.
+var (
+	MetricFamily_Type_name = map[int32]string{
+		0: "TYPE_UNSPECIFIED",
+		1: "COUNTER",
+		2: "GAUGE",
+	}
+	MetricFamily_Type_value = map[string]int32{
+		"TYPE_UNSPECIFIED": 0,
+		"COUNTER":          1,
+		"GAUGE":            2,
+	}
+)
+
+func (x MetricFamily_Type) Enum() *MetricFamily_Type {
+	p := new(MetricFamily_Type)
+	*p = x
+	return p
+}
+
+func (x MetricFamily_Type) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (MetricFamily_Type) Descriptor() protoreflect.EnumDescriptor {
+	return file_sdk_plugin_proto_plugin_proto_enumTypes[0].Descriptor()
+}
+
+func (MetricFamily_Type) Type() protoreflect.EnumType {
+	return &file_sdk_plugin_proto_plugin_proto_enumTypes[0]
+}
+
+func (x MetricFamily_Type) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use MetricFamily_Type.Descriptor instead.
+func (MetricFamily_Type) EnumDescriptor() ([]byte, []int) {
+	return file_sdk_plugin_proto_plugin_proto_rawDescGZIP(), []int{8, 0}
+}
+
 type NegotiateRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Version of this control protocol the node speaks.
@@ -100,7 +149,9 @@ type NegotiateResponse struct {
 	// Capabilities the plugin implements, each written <name>/v<N>.
 	Capabilities []string `protobuf:"bytes,4,rep,name=capabilities,proto3" json:"capabilities,omitempty"`
 	// HMAC-SHA256 of the request nonce keyed by the launch token.
-	Proof         []byte `protobuf:"bytes,5,opt,name=proof,proto3" json:"proof,omitempty"`
+	Proof []byte `protobuf:"bytes,5,opt,name=proof,proto3" json:"proof,omitempty"`
+	// What the plugin declares about itself.
+	Manifest      *Manifest `protobuf:"bytes,6,opt,name=manifest,proto3" json:"manifest,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -170,6 +221,519 @@ func (x *NegotiateResponse) GetProof() []byte {
 	return nil
 }
 
+func (x *NegotiateResponse) GetManifest() *Manifest {
+	if x != nil {
+		return x.Manifest
+	}
+	return nil
+}
+
+// Manifest is a plugin's description of itself. Name and version repeat the
+// NegotiateResponse fields; the node uses the manifest when it is present.
+type Manifest struct {
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	Name    string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	Version string                 `protobuf:"bytes,2,opt,name=version,proto3" json:"version,omitempty"`
+	// Version of the sdk the plugin was built with.
+	SdkVersion string `protobuf:"bytes,3,opt,name=sdk_version,json=sdkVersion,proto3" json:"sdk_version,omitempty"`
+	// Host services the plugin requires, such as "log" and "metrics".
+	RequiredHostServices []string `protobuf:"bytes,4,rep,name=required_host_services,json=requiredHostServices,proto3" json:"required_host_services,omitempty"`
+	// Most the plugin may be granted; operator configuration can only narrow it.
+	Permissions *Permissions `protobuf:"bytes,5,opt,name=permissions,proto3" json:"permissions,omitempty"`
+	// Storage tier name ("core" or "api") of a storage consumer, else empty.
+	StorageTier string `protobuf:"bytes,6,opt,name=storage_tier,json=storageTier,proto3" json:"storage_tier,omitempty"`
+	// Storage feature names the plugin needs from that tier.
+	StorageFeatures []string `protobuf:"bytes,7,rep,name=storage_features,json=storageFeatures,proto3" json:"storage_features,omitempty"`
+	// JSON Schema (draft 2020-12) the plugin's configuration must satisfy.
+	// Empty accepts any configuration.
+	ConfigSchema string `protobuf:"bytes,8,opt,name=config_schema,json=configSchema,proto3" json:"config_schema,omitempty"`
+	// Platforms the plugin runs on, each written <GOOS>/<GOARCH>. Empty means
+	// every platform.
+	Platforms     []string `protobuf:"bytes,9,rep,name=platforms,proto3" json:"platforms,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Manifest) Reset() {
+	*x = Manifest{}
+	mi := &file_sdk_plugin_proto_plugin_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Manifest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Manifest) ProtoMessage() {}
+
+func (x *Manifest) ProtoReflect() protoreflect.Message {
+	mi := &file_sdk_plugin_proto_plugin_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Manifest.ProtoReflect.Descriptor instead.
+func (*Manifest) Descriptor() ([]byte, []int) {
+	return file_sdk_plugin_proto_plugin_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *Manifest) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *Manifest) GetVersion() string {
+	if x != nil {
+		return x.Version
+	}
+	return ""
+}
+
+func (x *Manifest) GetSdkVersion() string {
+	if x != nil {
+		return x.SdkVersion
+	}
+	return ""
+}
+
+func (x *Manifest) GetRequiredHostServices() []string {
+	if x != nil {
+		return x.RequiredHostServices
+	}
+	return nil
+}
+
+func (x *Manifest) GetPermissions() *Permissions {
+	if x != nil {
+		return x.Permissions
+	}
+	return nil
+}
+
+func (x *Manifest) GetStorageTier() string {
+	if x != nil {
+		return x.StorageTier
+	}
+	return ""
+}
+
+func (x *Manifest) GetStorageFeatures() []string {
+	if x != nil {
+		return x.StorageFeatures
+	}
+	return nil
+}
+
+func (x *Manifest) GetConfigSchema() string {
+	if x != nil {
+		return x.ConfigSchema
+	}
+	return ""
+}
+
+func (x *Manifest) GetPlatforms() []string {
+	if x != nil {
+		return x.Platforms
+	}
+	return nil
+}
+
+// Permissions are the privileges beyond the plugin's own data directory.
+type Permissions struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	FilesystemRead  []string               `protobuf:"bytes,1,rep,name=filesystem_read,json=filesystemRead,proto3" json:"filesystem_read,omitempty"`
+	FilesystemWrite []string               `protobuf:"bytes,2,rep,name=filesystem_write,json=filesystemWrite,proto3" json:"filesystem_write,omitempty"`
+	// Network destinations the plugin may connect to, written host:port.
+	NetworkConnect []string `protobuf:"bytes,3,rep,name=network_connect,json=networkConnect,proto3" json:"network_connect,omitempty"`
+	// Addresses the plugin may listen on, written host:port.
+	NetworkListen []string `protobuf:"bytes,4,rep,name=network_listen,json=networkListen,proto3" json:"network_listen,omitempty"`
+	// Executables the plugin may run.
+	Exec []string `protobuf:"bytes,5,rep,name=exec,proto3" json:"exec,omitempty"`
+	// Resource ceilings; zero declares no limit.
+	MaxMemoryBytes uint64 `protobuf:"varint,6,opt,name=max_memory_bytes,json=maxMemoryBytes,proto3" json:"max_memory_bytes,omitempty"`
+	MaxOpenFiles   uint32 `protobuf:"varint,7,opt,name=max_open_files,json=maxOpenFiles,proto3" json:"max_open_files,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *Permissions) Reset() {
+	*x = Permissions{}
+	mi := &file_sdk_plugin_proto_plugin_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Permissions) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Permissions) ProtoMessage() {}
+
+func (x *Permissions) ProtoReflect() protoreflect.Message {
+	mi := &file_sdk_plugin_proto_plugin_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Permissions.ProtoReflect.Descriptor instead.
+func (*Permissions) Descriptor() ([]byte, []int) {
+	return file_sdk_plugin_proto_plugin_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *Permissions) GetFilesystemRead() []string {
+	if x != nil {
+		return x.FilesystemRead
+	}
+	return nil
+}
+
+func (x *Permissions) GetFilesystemWrite() []string {
+	if x != nil {
+		return x.FilesystemWrite
+	}
+	return nil
+}
+
+func (x *Permissions) GetNetworkConnect() []string {
+	if x != nil {
+		return x.NetworkConnect
+	}
+	return nil
+}
+
+func (x *Permissions) GetNetworkListen() []string {
+	if x != nil {
+		return x.NetworkListen
+	}
+	return nil
+}
+
+func (x *Permissions) GetExec() []string {
+	if x != nil {
+		return x.Exec
+	}
+	return nil
+}
+
+func (x *Permissions) GetMaxMemoryBytes() uint64 {
+	if x != nil {
+		return x.MaxMemoryBytes
+	}
+	return 0
+}
+
+func (x *Permissions) GetMaxOpenFiles() uint32 {
+	if x != nil {
+		return x.MaxOpenFiles
+	}
+	return 0
+}
+
+type ConfigureRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The resolved configuration as a JSON document.
+	ConfigJson []byte `protobuf:"bytes,1,opt,name=config_json,json=configJson,proto3" json:"config_json,omitempty"`
+	// The permissions granted after narrowing by the operator.
+	Granted       *Permissions `protobuf:"bytes,2,opt,name=granted,proto3" json:"granted,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ConfigureRequest) Reset() {
+	*x = ConfigureRequest{}
+	mi := &file_sdk_plugin_proto_plugin_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ConfigureRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ConfigureRequest) ProtoMessage() {}
+
+func (x *ConfigureRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_sdk_plugin_proto_plugin_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ConfigureRequest.ProtoReflect.Descriptor instead.
+func (*ConfigureRequest) Descriptor() ([]byte, []int) {
+	return file_sdk_plugin_proto_plugin_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *ConfigureRequest) GetConfigJson() []byte {
+	if x != nil {
+		return x.ConfigJson
+	}
+	return nil
+}
+
+func (x *ConfigureRequest) GetGranted() *Permissions {
+	if x != nil {
+		return x.Granted
+	}
+	return nil
+}
+
+type ConfigureResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ConfigureResponse) Reset() {
+	*x = ConfigureResponse{}
+	mi := &file_sdk_plugin_proto_plugin_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ConfigureResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ConfigureResponse) ProtoMessage() {}
+
+func (x *ConfigureResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_sdk_plugin_proto_plugin_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ConfigureResponse.ProtoReflect.Descriptor instead.
+func (*ConfigureResponse) Descriptor() ([]byte, []int) {
+	return file_sdk_plugin_proto_plugin_proto_rawDescGZIP(), []int{5}
+}
+
+type MetricsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MetricsRequest) Reset() {
+	*x = MetricsRequest{}
+	mi := &file_sdk_plugin_proto_plugin_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MetricsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MetricsRequest) ProtoMessage() {}
+
+func (x *MetricsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_sdk_plugin_proto_plugin_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MetricsRequest.ProtoReflect.Descriptor instead.
+func (*MetricsRequest) Descriptor() ([]byte, []int) {
+	return file_sdk_plugin_proto_plugin_proto_rawDescGZIP(), []int{6}
+}
+
+type MetricsResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Families      []*MetricFamily        `protobuf:"bytes,1,rep,name=families,proto3" json:"families,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MetricsResponse) Reset() {
+	*x = MetricsResponse{}
+	mi := &file_sdk_plugin_proto_plugin_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MetricsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MetricsResponse) ProtoMessage() {}
+
+func (x *MetricsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_sdk_plugin_proto_plugin_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MetricsResponse.ProtoReflect.Descriptor instead.
+func (*MetricsResponse) Descriptor() ([]byte, []int) {
+	return file_sdk_plugin_proto_plugin_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *MetricsResponse) GetFamilies() []*MetricFamily {
+	if x != nil {
+		return x.Families
+	}
+	return nil
+}
+
+type MetricFamily struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	Help          string                 `protobuf:"bytes,2,opt,name=help,proto3" json:"help,omitempty"`
+	Type          MetricFamily_Type      `protobuf:"varint,3,opt,name=type,proto3,enum=dingo.plugin.v0.MetricFamily_Type" json:"type,omitempty"`
+	Samples       []*Sample              `protobuf:"bytes,4,rep,name=samples,proto3" json:"samples,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MetricFamily) Reset() {
+	*x = MetricFamily{}
+	mi := &file_sdk_plugin_proto_plugin_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MetricFamily) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MetricFamily) ProtoMessage() {}
+
+func (x *MetricFamily) ProtoReflect() protoreflect.Message {
+	mi := &file_sdk_plugin_proto_plugin_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MetricFamily.ProtoReflect.Descriptor instead.
+func (*MetricFamily) Descriptor() ([]byte, []int) {
+	return file_sdk_plugin_proto_plugin_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *MetricFamily) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *MetricFamily) GetHelp() string {
+	if x != nil {
+		return x.Help
+	}
+	return ""
+}
+
+func (x *MetricFamily) GetType() MetricFamily_Type {
+	if x != nil {
+		return x.Type
+	}
+	return MetricFamily_TYPE_UNSPECIFIED
+}
+
+func (x *MetricFamily) GetSamples() []*Sample {
+	if x != nil {
+		return x.Samples
+	}
+	return nil
+}
+
+type Sample struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Labels        map[string]string      `protobuf:"bytes,1,rep,name=labels,proto3" json:"labels,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	Value         float64                `protobuf:"fixed64,2,opt,name=value,proto3" json:"value,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Sample) Reset() {
+	*x = Sample{}
+	mi := &file_sdk_plugin_proto_plugin_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Sample) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Sample) ProtoMessage() {}
+
+func (x *Sample) ProtoReflect() protoreflect.Message {
+	mi := &file_sdk_plugin_proto_plugin_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Sample.ProtoReflect.Descriptor instead.
+func (*Sample) Descriptor() ([]byte, []int) {
+	return file_sdk_plugin_proto_plugin_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *Sample) GetLabels() map[string]string {
+	if x != nil {
+		return x.Labels
+	}
+	return nil
+}
+
+func (x *Sample) GetValue() float64 {
+	if x != nil {
+		return x.Value
+	}
+	return 0
+}
+
 type PingRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -178,7 +742,7 @@ type PingRequest struct {
 
 func (x *PingRequest) Reset() {
 	*x = PingRequest{}
-	mi := &file_sdk_plugin_proto_plugin_proto_msgTypes[2]
+	mi := &file_sdk_plugin_proto_plugin_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -190,7 +754,7 @@ func (x *PingRequest) String() string {
 func (*PingRequest) ProtoMessage() {}
 
 func (x *PingRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sdk_plugin_proto_plugin_proto_msgTypes[2]
+	mi := &file_sdk_plugin_proto_plugin_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -203,7 +767,7 @@ func (x *PingRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PingRequest.ProtoReflect.Descriptor instead.
 func (*PingRequest) Descriptor() ([]byte, []int) {
-	return file_sdk_plugin_proto_plugin_proto_rawDescGZIP(), []int{2}
+	return file_sdk_plugin_proto_plugin_proto_rawDescGZIP(), []int{10}
 }
 
 type PingResponse struct {
@@ -214,7 +778,7 @@ type PingResponse struct {
 
 func (x *PingResponse) Reset() {
 	*x = PingResponse{}
-	mi := &file_sdk_plugin_proto_plugin_proto_msgTypes[3]
+	mi := &file_sdk_plugin_proto_plugin_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -226,7 +790,7 @@ func (x *PingResponse) String() string {
 func (*PingResponse) ProtoMessage() {}
 
 func (x *PingResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sdk_plugin_proto_plugin_proto_msgTypes[3]
+	mi := &file_sdk_plugin_proto_plugin_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -239,7 +803,7 @@ func (x *PingResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PingResponse.ProtoReflect.Descriptor instead.
 func (*PingResponse) Descriptor() ([]byte, []int) {
-	return file_sdk_plugin_proto_plugin_proto_rawDescGZIP(), []int{3}
+	return file_sdk_plugin_proto_plugin_proto_rawDescGZIP(), []int{11}
 }
 
 type StopRequest struct {
@@ -250,7 +814,7 @@ type StopRequest struct {
 
 func (x *StopRequest) Reset() {
 	*x = StopRequest{}
-	mi := &file_sdk_plugin_proto_plugin_proto_msgTypes[4]
+	mi := &file_sdk_plugin_proto_plugin_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -262,7 +826,7 @@ func (x *StopRequest) String() string {
 func (*StopRequest) ProtoMessage() {}
 
 func (x *StopRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sdk_plugin_proto_plugin_proto_msgTypes[4]
+	mi := &file_sdk_plugin_proto_plugin_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -275,7 +839,7 @@ func (x *StopRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StopRequest.ProtoReflect.Descriptor instead.
 func (*StopRequest) Descriptor() ([]byte, []int) {
-	return file_sdk_plugin_proto_plugin_proto_rawDescGZIP(), []int{4}
+	return file_sdk_plugin_proto_plugin_proto_rawDescGZIP(), []int{12}
 }
 
 type StopResponse struct {
@@ -286,7 +850,7 @@ type StopResponse struct {
 
 func (x *StopResponse) Reset() {
 	*x = StopResponse{}
-	mi := &file_sdk_plugin_proto_plugin_proto_msgTypes[5]
+	mi := &file_sdk_plugin_proto_plugin_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -298,7 +862,7 @@ func (x *StopResponse) String() string {
 func (*StopResponse) ProtoMessage() {}
 
 func (x *StopResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sdk_plugin_proto_plugin_proto_msgTypes[5]
+	mi := &file_sdk_plugin_proto_plugin_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -311,7 +875,7 @@ func (x *StopResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StopResponse.ProtoReflect.Descriptor instead.
 func (*StopResponse) Descriptor() ([]byte, []int) {
-	return file_sdk_plugin_proto_plugin_proto_rawDescGZIP(), []int{5}
+	return file_sdk_plugin_proto_plugin_proto_rawDescGZIP(), []int{13}
 }
 
 var File_sdk_plugin_proto_plugin_proto protoreflect.FileDescriptor
@@ -324,21 +888,66 @@ const file_sdk_plugin_proto_plugin_proto_rawDesc = "" +
 	"\n" +
 	"capability\x18\x02 \x01(\tR\n" +
 	"capability\x12\x14\n" +
-	"\x05nonce\x18\x03 \x01(\fR\x05nonce\"\xc0\x01\n" +
+	"\x05nonce\x18\x03 \x01(\fR\x05nonce\"\xf7\x01\n" +
 	"\x11NegotiateResponse\x12)\n" +
 	"\x10protocol_version\x18\x01 \x01(\rR\x0fprotocolVersion\x12\x1f\n" +
 	"\vplugin_name\x18\x02 \x01(\tR\n" +
 	"pluginName\x12%\n" +
 	"\x0eplugin_version\x18\x03 \x01(\tR\rpluginVersion\x12\"\n" +
 	"\fcapabilities\x18\x04 \x03(\tR\fcapabilities\x12\x14\n" +
-	"\x05proof\x18\x05 \x01(\fR\x05proof\"\r\n" +
+	"\x05proof\x18\x05 \x01(\fR\x05proof\x125\n" +
+	"\bmanifest\x18\x06 \x01(\v2\x19.dingo.plugin.v0.ManifestR\bmanifest\"\xe0\x02\n" +
+	"\bManifest\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x18\n" +
+	"\aversion\x18\x02 \x01(\tR\aversion\x12\x1f\n" +
+	"\vsdk_version\x18\x03 \x01(\tR\n" +
+	"sdkVersion\x124\n" +
+	"\x16required_host_services\x18\x04 \x03(\tR\x14requiredHostServices\x12>\n" +
+	"\vpermissions\x18\x05 \x01(\v2\x1c.dingo.plugin.v0.PermissionsR\vpermissions\x12!\n" +
+	"\fstorage_tier\x18\x06 \x01(\tR\vstorageTier\x12)\n" +
+	"\x10storage_features\x18\a \x03(\tR\x0fstorageFeatures\x12#\n" +
+	"\rconfig_schema\x18\b \x01(\tR\fconfigSchema\x12\x1c\n" +
+	"\tplatforms\x18\t \x03(\tR\tplatforms\"\x95\x02\n" +
+	"\vPermissions\x12'\n" +
+	"\x0ffilesystem_read\x18\x01 \x03(\tR\x0efilesystemRead\x12)\n" +
+	"\x10filesystem_write\x18\x02 \x03(\tR\x0ffilesystemWrite\x12'\n" +
+	"\x0fnetwork_connect\x18\x03 \x03(\tR\x0enetworkConnect\x12%\n" +
+	"\x0enetwork_listen\x18\x04 \x03(\tR\rnetworkListen\x12\x12\n" +
+	"\x04exec\x18\x05 \x03(\tR\x04exec\x12(\n" +
+	"\x10max_memory_bytes\x18\x06 \x01(\x04R\x0emaxMemoryBytes\x12$\n" +
+	"\x0emax_open_files\x18\a \x01(\rR\fmaxOpenFiles\"k\n" +
+	"\x10ConfigureRequest\x12\x1f\n" +
+	"\vconfig_json\x18\x01 \x01(\fR\n" +
+	"configJson\x126\n" +
+	"\agranted\x18\x02 \x01(\v2\x1c.dingo.plugin.v0.PermissionsR\agranted\"\x13\n" +
+	"\x11ConfigureResponse\"\x10\n" +
+	"\x0eMetricsRequest\"L\n" +
+	"\x0fMetricsResponse\x129\n" +
+	"\bfamilies\x18\x01 \x03(\v2\x1d.dingo.plugin.v0.MetricFamilyR\bfamilies\"\xd7\x01\n" +
+	"\fMetricFamily\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x12\n" +
+	"\x04help\x18\x02 \x01(\tR\x04help\x126\n" +
+	"\x04type\x18\x03 \x01(\x0e2\".dingo.plugin.v0.MetricFamily.TypeR\x04type\x121\n" +
+	"\asamples\x18\x04 \x03(\v2\x17.dingo.plugin.v0.SampleR\asamples\"4\n" +
+	"\x04Type\x12\x14\n" +
+	"\x10TYPE_UNSPECIFIED\x10\x00\x12\v\n" +
+	"\aCOUNTER\x10\x01\x12\t\n" +
+	"\x05GAUGE\x10\x02\"\x96\x01\n" +
+	"\x06Sample\x12;\n" +
+	"\x06labels\x18\x01 \x03(\v2#.dingo.plugin.v0.Sample.LabelsEntryR\x06labels\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\x01R\x05value\x1a9\n" +
+	"\vLabelsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\r\n" +
 	"\vPingRequest\"\x0e\n" +
 	"\fPingResponse\"\r\n" +
 	"\vStopRequest\"\x0e\n" +
-	"\fStopResponse2\xe7\x01\n" +
+	"\fStopResponse2\x89\x03\n" +
 	"\aControl\x12R\n" +
 	"\tNegotiate\x12!.dingo.plugin.v0.NegotiateRequest\x1a\".dingo.plugin.v0.NegotiateResponse\x12C\n" +
-	"\x04Ping\x12\x1c.dingo.plugin.v0.PingRequest\x1a\x1d.dingo.plugin.v0.PingResponse\x12C\n" +
+	"\x04Ping\x12\x1c.dingo.plugin.v0.PingRequest\x1a\x1d.dingo.plugin.v0.PingResponse\x12R\n" +
+	"\tConfigure\x12!.dingo.plugin.v0.ConfigureRequest\x1a\".dingo.plugin.v0.ConfigureResponse\x12L\n" +
+	"\aMetrics\x12\x1f.dingo.plugin.v0.MetricsRequest\x1a .dingo.plugin.v0.MetricsResponse\x12C\n" +
 	"\x04Stop\x12\x1c.dingo.plugin.v0.StopRequest\x1a\x1d.dingo.plugin.v0.StopResponseb\x06proto3"
 
 var (
@@ -353,27 +962,49 @@ func file_sdk_plugin_proto_plugin_proto_rawDescGZIP() []byte {
 	return file_sdk_plugin_proto_plugin_proto_rawDescData
 }
 
-var file_sdk_plugin_proto_plugin_proto_msgTypes = make([]protoimpl.MessageInfo, 6)
+var file_sdk_plugin_proto_plugin_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
+var file_sdk_plugin_proto_plugin_proto_msgTypes = make([]protoimpl.MessageInfo, 15)
 var file_sdk_plugin_proto_plugin_proto_goTypes = []any{
-	(*NegotiateRequest)(nil),  // 0: dingo.plugin.v0.NegotiateRequest
-	(*NegotiateResponse)(nil), // 1: dingo.plugin.v0.NegotiateResponse
-	(*PingRequest)(nil),       // 2: dingo.plugin.v0.PingRequest
-	(*PingResponse)(nil),      // 3: dingo.plugin.v0.PingResponse
-	(*StopRequest)(nil),       // 4: dingo.plugin.v0.StopRequest
-	(*StopResponse)(nil),      // 5: dingo.plugin.v0.StopResponse
+	(MetricFamily_Type)(0),    // 0: dingo.plugin.v0.MetricFamily.Type
+	(*NegotiateRequest)(nil),  // 1: dingo.plugin.v0.NegotiateRequest
+	(*NegotiateResponse)(nil), // 2: dingo.plugin.v0.NegotiateResponse
+	(*Manifest)(nil),          // 3: dingo.plugin.v0.Manifest
+	(*Permissions)(nil),       // 4: dingo.plugin.v0.Permissions
+	(*ConfigureRequest)(nil),  // 5: dingo.plugin.v0.ConfigureRequest
+	(*ConfigureResponse)(nil), // 6: dingo.plugin.v0.ConfigureResponse
+	(*MetricsRequest)(nil),    // 7: dingo.plugin.v0.MetricsRequest
+	(*MetricsResponse)(nil),   // 8: dingo.plugin.v0.MetricsResponse
+	(*MetricFamily)(nil),      // 9: dingo.plugin.v0.MetricFamily
+	(*Sample)(nil),            // 10: dingo.plugin.v0.Sample
+	(*PingRequest)(nil),       // 11: dingo.plugin.v0.PingRequest
+	(*PingResponse)(nil),      // 12: dingo.plugin.v0.PingResponse
+	(*StopRequest)(nil),       // 13: dingo.plugin.v0.StopRequest
+	(*StopResponse)(nil),      // 14: dingo.plugin.v0.StopResponse
+	nil,                       // 15: dingo.plugin.v0.Sample.LabelsEntry
 }
 var file_sdk_plugin_proto_plugin_proto_depIdxs = []int32{
-	0, // 0: dingo.plugin.v0.Control.Negotiate:input_type -> dingo.plugin.v0.NegotiateRequest
-	2, // 1: dingo.plugin.v0.Control.Ping:input_type -> dingo.plugin.v0.PingRequest
-	4, // 2: dingo.plugin.v0.Control.Stop:input_type -> dingo.plugin.v0.StopRequest
-	1, // 3: dingo.plugin.v0.Control.Negotiate:output_type -> dingo.plugin.v0.NegotiateResponse
-	3, // 4: dingo.plugin.v0.Control.Ping:output_type -> dingo.plugin.v0.PingResponse
-	5, // 5: dingo.plugin.v0.Control.Stop:output_type -> dingo.plugin.v0.StopResponse
-	3, // [3:6] is the sub-list for method output_type
-	0, // [0:3] is the sub-list for method input_type
-	0, // [0:0] is the sub-list for extension type_name
-	0, // [0:0] is the sub-list for extension extendee
-	0, // [0:0] is the sub-list for field type_name
+	3,  // 0: dingo.plugin.v0.NegotiateResponse.manifest:type_name -> dingo.plugin.v0.Manifest
+	4,  // 1: dingo.plugin.v0.Manifest.permissions:type_name -> dingo.plugin.v0.Permissions
+	4,  // 2: dingo.plugin.v0.ConfigureRequest.granted:type_name -> dingo.plugin.v0.Permissions
+	9,  // 3: dingo.plugin.v0.MetricsResponse.families:type_name -> dingo.plugin.v0.MetricFamily
+	0,  // 4: dingo.plugin.v0.MetricFamily.type:type_name -> dingo.plugin.v0.MetricFamily.Type
+	10, // 5: dingo.plugin.v0.MetricFamily.samples:type_name -> dingo.plugin.v0.Sample
+	15, // 6: dingo.plugin.v0.Sample.labels:type_name -> dingo.plugin.v0.Sample.LabelsEntry
+	1,  // 7: dingo.plugin.v0.Control.Negotiate:input_type -> dingo.plugin.v0.NegotiateRequest
+	11, // 8: dingo.plugin.v0.Control.Ping:input_type -> dingo.plugin.v0.PingRequest
+	5,  // 9: dingo.plugin.v0.Control.Configure:input_type -> dingo.plugin.v0.ConfigureRequest
+	7,  // 10: dingo.plugin.v0.Control.Metrics:input_type -> dingo.plugin.v0.MetricsRequest
+	13, // 11: dingo.plugin.v0.Control.Stop:input_type -> dingo.plugin.v0.StopRequest
+	2,  // 12: dingo.plugin.v0.Control.Negotiate:output_type -> dingo.plugin.v0.NegotiateResponse
+	12, // 13: dingo.plugin.v0.Control.Ping:output_type -> dingo.plugin.v0.PingResponse
+	6,  // 14: dingo.plugin.v0.Control.Configure:output_type -> dingo.plugin.v0.ConfigureResponse
+	8,  // 15: dingo.plugin.v0.Control.Metrics:output_type -> dingo.plugin.v0.MetricsResponse
+	14, // 16: dingo.plugin.v0.Control.Stop:output_type -> dingo.plugin.v0.StopResponse
+	12, // [12:17] is the sub-list for method output_type
+	7,  // [7:12] is the sub-list for method input_type
+	7,  // [7:7] is the sub-list for extension type_name
+	7,  // [7:7] is the sub-list for extension extendee
+	0,  // [0:7] is the sub-list for field type_name
 }
 
 func init() { file_sdk_plugin_proto_plugin_proto_init() }
@@ -386,13 +1017,14 @@ func file_sdk_plugin_proto_plugin_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_sdk_plugin_proto_plugin_proto_rawDesc), len(file_sdk_plugin_proto_plugin_proto_rawDesc)),
-			NumEnums:      0,
-			NumMessages:   6,
+			NumEnums:      1,
+			NumMessages:   15,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
 		GoTypes:           file_sdk_plugin_proto_plugin_proto_goTypes,
 		DependencyIndexes: file_sdk_plugin_proto_plugin_proto_depIdxs,
+		EnumInfos:         file_sdk_plugin_proto_plugin_proto_enumTypes,
 		MessageInfos:      file_sdk_plugin_proto_plugin_proto_msgTypes,
 	}.Build()
 	File_sdk_plugin_proto_plugin_proto = out.File

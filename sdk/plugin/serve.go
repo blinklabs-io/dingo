@@ -18,7 +18,7 @@
 // The node launches the plugin executable and writes one JSON line to its
 // standard input: the control protocol version, the Unix socket path to serve
 // on, and a one-time token. Serve listens on that socket, answers the node's
-// Negotiate, Ping and Stop calls, and rejects any call other than Negotiate
+// Negotiate, Configure, Metrics, Ping and Stop calls, and rejects any call other than Negotiate
 // that does not carry the token. Negotiate is answered without it, because its
 // reply proves to the node that the plugin holds the token. A plugin
 // implements each capability as an ordinary gRPC service defined by that
@@ -69,6 +69,30 @@ type Manifest struct {
 	Name string
 	// Version is the plugin's build version, informational only.
 	Version string
+	// RequiredHostServices names the node services the plugin needs, such as
+	// "log" and "metrics". The node refuses a plugin that requires one it does
+	// not provide.
+	RequiredHostServices []string
+	// Permissions is the most the plugin may be granted.
+	Permissions Permissions
+	// StorageTier and StorageFeatures name the storage tier and features a
+	// storage consumer needs, using the node's tier and feature names.
+	StorageTier     string
+	StorageFeatures []string
+	// ConfigSchema is a JSON Schema (draft 2020-12) document. The node
+	// validates the operator's configuration against it before the plugin
+	// sees any of it. Empty accepts any configuration.
+	ConfigSchema string
+	// Platforms lists the <GOOS>/<GOARCH> pairs the plugin runs on. Empty
+	// means every platform.
+	Platforms []string
+	// Metrics, when set, is scraped by the node and re-exported with a plugin
+	// label.
+	Metrics *Metrics
+	// Configure, when set, receives the validated configuration and granted
+	// permissions before the node considers the plugin ready. An error fails
+	// the plugin's startup.
+	Configure func(Config) error
 }
 
 // Implementation is one capability a plugin serves.
@@ -266,7 +290,47 @@ func (c *controlServer) Negotiate(
 		PluginVersion:   c.manifest.Version,
 		Capabilities:    c.capabilities,
 		Proof:           mac.Sum(nil),
+		Manifest:        c.manifest.proto(),
 	}, nil
+}
+
+func (c *controlServer) Configure(
+	_ context.Context,
+	req *pluginrpc.ConfigureRequest,
+) (*pluginrpc.ConfigureResponse, error) {
+	if c.manifest.Configure != nil {
+		err := c.manifest.Configure(Config{
+			Settings: req.GetConfigJson(),
+			Granted:  permissionsFromProto(req.GetGranted()),
+		})
+		if err != nil {
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		}
+	}
+	return &pluginrpc.ConfigureResponse{}, nil
+}
+
+func (c *controlServer) Metrics(
+	context.Context,
+	*pluginrpc.MetricsRequest,
+) (*pluginrpc.MetricsResponse, error) {
+	values := c.manifest.Metrics.snapshot()
+	resp := &pluginrpc.MetricsResponse{
+		Families: make([]*pluginrpc.MetricFamily, 0, len(values)),
+	}
+	for _, v := range values {
+		typ := pluginrpc.MetricFamily_GAUGE
+		if v.counter {
+			typ = pluginrpc.MetricFamily_COUNTER
+		}
+		resp.Families = append(resp.Families, &pluginrpc.MetricFamily{
+			Name:    v.name,
+			Help:    v.help,
+			Type:    typ,
+			Samples: []*pluginrpc.Sample{{Value: v.value}},
+		})
+	}
+	return resp, nil
 }
 
 func (c *controlServer) Ping(
