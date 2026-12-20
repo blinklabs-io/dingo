@@ -19,7 +19,9 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"fmt"
+	"sync/atomic"
 
+	"github.com/XSAM/otelsql"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 )
 
@@ -30,7 +32,36 @@ func OpenGuardedDB(
 	tracingEnabled bool,
 	guard metadata.StatementGuard,
 ) (*sql.DB, error) {
-	if guard == nil {
+	return OpenRetirableDB(
+		driverName, dataSourceName, systemName, tracingEnabled, guard, nil,
+	)
+}
+
+// ConnEpoch retires a pool's connections in bulk. Advance marks every
+// connection the pool has opened so far as retired: database/sql closes each
+// one when it is next returned to the pool or checked out of it, instead of
+// reusing it. Connections in use keep working until then.
+type ConnEpoch struct {
+	current atomic.Uint64
+}
+
+// Advance retires every connection opened before this call. A nil epoch
+// retires nothing.
+func (e *ConnEpoch) Advance() {
+	if e != nil {
+		e.current.Add(1)
+	}
+}
+
+// OpenRetirableDB is OpenGuardedDB for a pool whose connections epoch can
+// retire. With a nil guard and a nil epoch it is OpenDB.
+func OpenRetirableDB(
+	driverName, dataSourceName, systemName string,
+	tracingEnabled bool,
+	guard metadata.StatementGuard,
+	epoch *ConnEpoch,
+) (*sql.DB, error) {
+	if guard == nil && epoch == nil {
 		return OpenDB(driverName, dataSourceName, systemName, tracingEnabled)
 	}
 	probe, err := sql.Open(driverName, dataSourceName)
@@ -48,7 +79,13 @@ func OpenGuardedDB(
 			return nil, fmt.Errorf("open connector: %w", err)
 		}
 	}
-	return sql.OpenDB(guardConnector{inner: inner, guard: guard}), nil
+	connector := guardConnector{inner: inner, guard: guard, epoch: epoch}
+	if guard == nil && tracingEnabled {
+		// A guarded pool has never been traced; an unguarded one keeps the
+		// tracing OpenDB would give it.
+		return otelsql.OpenDB(connector, otelOptions(systemName)...), nil
+	}
+	return sql.OpenDB(connector), nil
 }
 
 type dsnConnector struct {
@@ -62,33 +99,56 @@ func (c dsnConnector) Connect(context.Context) (driver.Conn, error) {
 
 func (c dsnConnector) Driver() driver.Driver { return c.drv }
 
+// guardConnector wraps every connection in a guardConn. guard and epoch are
+// each optional.
 type guardConnector struct {
 	inner driver.Connector
 	guard metadata.StatementGuard
+	epoch *ConnEpoch
 }
 
 func (c guardConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	// Read the epoch before connecting: an Advance racing the connect then
+	// retires this connection rather than missing it.
+	var opened uint64
+	if c.epoch != nil {
+		opened = c.epoch.current.Load()
+	}
 	conn, err := c.inner.Connect(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return &guardConn{Conn: conn, guard: c.guard}, nil
+	return &guardConn{Conn: conn, guard: c.guard, epoch: c.epoch, opened: opened}, nil
 }
 
 func (c guardConnector) Driver() driver.Driver { return c.inner.Driver() }
 
 // guardConn vets statement text on every path a statement can take to the
-// driver: prepare, and the direct query and exec shortcuts.
+// driver: prepare, and the direct query and exec shortcuts. It also reports
+// itself invalid once its epoch has advanced past the one it opened in.
 type guardConn struct {
 	driver.Conn
-	guard metadata.StatementGuard
+	guard  metadata.StatementGuard
+	epoch  *ConnEpoch
+	opened uint64
+}
+
+func (c *guardConn) checkStatement(query string) error {
+	if c.guard == nil {
+		return nil
+	}
+	return c.guard.CheckStatement(query)
+}
+
+func (c *guardConn) retired() bool {
+	return c.epoch != nil && c.epoch.current.Load() != c.opened
 }
 
 func (c *guardConn) PrepareContext(
 	ctx context.Context,
 	query string,
 ) (driver.Stmt, error) {
-	if err := c.guard.CheckStatement(query); err != nil {
+	if err := c.checkStatement(query); err != nil {
 		return nil, err
 	}
 	if p, ok := c.Conn.(driver.ConnPrepareContext); ok {
@@ -106,7 +166,7 @@ func (c *guardConn) QueryContext(
 	query string,
 	args []driver.NamedValue,
 ) (driver.Rows, error) {
-	if err := c.guard.CheckStatement(query); err != nil {
+	if err := c.checkStatement(query); err != nil {
 		return nil, err
 	}
 	q, ok := c.Conn.(driver.QueryerContext)
@@ -121,7 +181,7 @@ func (c *guardConn) ExecContext(
 	query string,
 	args []driver.NamedValue,
 ) (driver.Result, error) {
-	if err := c.guard.CheckStatement(query); err != nil {
+	if err := c.checkStatement(query); err != nil {
 		return nil, err
 	}
 	e, ok := c.Conn.(driver.ExecerContext)
@@ -149,6 +209,9 @@ func (c *guardConn) Ping(ctx context.Context) error {
 }
 
 func (c *guardConn) ResetSession(ctx context.Context) error {
+	if c.retired() {
+		return driver.ErrBadConn
+	}
 	if r, ok := c.Conn.(driver.SessionResetter); ok {
 		return r.ResetSession(ctx)
 	}
@@ -156,6 +219,9 @@ func (c *guardConn) ResetSession(ctx context.Context) error {
 }
 
 func (c *guardConn) IsValid() bool {
+	if c.retired() {
+		return false
+	}
 	if v, ok := c.Conn.(driver.Validator); ok {
 		return v.IsValid()
 	}

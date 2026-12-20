@@ -62,8 +62,15 @@ type Config struct {
 	LazyHotStatements bool
 	WriteDB           *sql.DB
 	ReadDB            *sql.DB
-	Dialect           Dialect
-	Logger            *slog.Logger
+	// ReadConnEpoch retires ReadDB's connections when planner statistics
+	// change, so none opened before the change is reused after it. ReadDB
+	// must be opened with OpenRetirableDB and this epoch. Without one, a
+	// separate ReadDB's connections are closed after readConnMaxLifetime
+	// instead, so a connection checked out across a change keeps the old
+	// statistics until then.
+	ReadConnEpoch *ConnEpoch
+	Dialect       Dialect
+	Logger        *slog.Logger
 	// StorageMode controls retention of API-only transaction detail. Empty
 	// selects the consensus-focused core mode.
 	StorageMode string
@@ -173,6 +180,7 @@ type Store struct {
 	sqliteOverlayInsertRows int
 	writeDB                 *sql.DB
 	readDB                  *sql.DB
+	readConnEpoch           *ConnEpoch
 	dialect                 Dialect
 	logger                  *slog.Logger
 	storageMode             string
@@ -288,11 +296,13 @@ type Store struct {
 	readStmts   map[string]*sql.Stmt
 	stmtBorrows map[*sql.Stmt]int
 	stmtRetired map[*sql.Stmt]struct{}
-	// stmtHits counts, per query text, the borrows of a cached statement.
+	// stmtHits counts, per query text, the borrows of a statement in stmts.
 	// It exists for test and benchmark observability: it shows that a
 	// statement was served from the cache rather than merely absent from the
 	// driver's record of uncached calls.
 	stmtHits map[string]uint64
+	// readStmtHits is stmtHits for readStmts.
+	readStmtHits map[string]uint64
 	// stmtFailed holds hot queries whose lazy prepare failed; stmtsInvalidated
 	// is set once closePreparedStatements has emptied the cache for good.
 	stmtFailed       map[string]struct{}
@@ -380,6 +390,7 @@ func New(config Config) (*Store, error) {
 	store := &Store{
 		writeDB:                     config.WriteDB,
 		readDB:                      config.ReadDB,
+		readConnEpoch:               config.ReadConnEpoch,
 		sqlitePath:                  config.SQLitePath,
 		scratchDir:                  config.ScratchDir,
 		sqliteOverlayInsertRows:     config.SQLiteOverlayInsertRows,
@@ -419,7 +430,7 @@ func New(config Config) (*Store, error) {
 			config.PromRegistry,
 		),
 	}
-	if store.readDB != store.writeDB {
+	if store.readDB != store.writeDB && store.readConnEpoch == nil {
 		store.readDB.SetConnMaxLifetime(readConnMaxLifetime)
 	}
 	// Registered against store.WritePoolStats/ReadPoolStats (not

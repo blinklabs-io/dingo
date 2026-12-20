@@ -647,10 +647,17 @@ func (s *Store) borrowFrom(
 		s.stmtBorrows = make(map[*sql.Stmt]int)
 	}
 	s.stmtBorrows[stmt]++
-	if s.stmtHits == nil {
-		s.stmtHits = make(map[string]uint64)
+	if read {
+		if s.readStmtHits == nil {
+			s.readStmtHits = make(map[string]uint64)
+		}
+		s.readStmtHits[query]++
+	} else {
+		if s.stmtHits == nil {
+			s.stmtHits = make(map[string]uint64)
+		}
+		s.stmtHits[query]++
 	}
-	s.stmtHits[query]++
 	return stmt, func() { s.releaseCachedStmt(stmt) }, true
 }
 
