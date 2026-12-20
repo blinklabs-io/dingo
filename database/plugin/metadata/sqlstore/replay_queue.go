@@ -1016,7 +1016,7 @@ func (b *replayQueue) clone() *replayQueue {
 			rows:      slices.Clone(b.queuedOutputs.rows),
 			relations: b.queuedOutputs.relations.clone(),
 			payments:  maps.Clone(b.queuedOutputs.payments),
-			locked:    maps.Clone(b.queuedOutputs.locked),
+			locked:    b.queuedOutputs.locked.clone(),
 		},
 		outputIDs: slices.Clone(b.outputIDs),
 		err:       b.err,

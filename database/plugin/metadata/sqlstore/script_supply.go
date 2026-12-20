@@ -19,6 +19,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 
@@ -78,27 +79,34 @@ WHERE payment_script = TRUE AND ` + liveUtxo
 // scriptLockedDeltas accumulates the signed lovelace change of the script
 // outputs a write inserts or spends, by the slot of the row that changes it.
 // The zero value is empty and ready to use.
-type scriptLockedDeltas map[int64]int64
+type scriptLockedDeltas struct {
+	bySlot map[int64]int64
+}
+
+// clone returns an independent copy.
+func (d scriptLockedDeltas) clone() scriptLockedDeltas {
+	return scriptLockedDeltas{bySlot: maps.Clone(d.bySlot)}
+}
 
 // add records delta at slot.
 func (d *scriptLockedDeltas) add(slot, delta int64) error {
 	if delta == 0 {
 		return nil
 	}
-	if *d == nil {
-		*d = make(scriptLockedDeltas, 1)
+	if d.bySlot == nil {
+		d.bySlot = make(map[int64]int64, 1)
 	}
-	sum, err := checkedSupplyStep((*d)[slot], delta)
+	sum, err := checkedSupplyStep(d.bySlot[slot], delta)
 	if err != nil {
 		return err
 	}
-	(*d)[slot] = sum
+	d.bySlot[slot] = sum
 	return nil
 }
 
 // addAll records every change of other.
 func (d *scriptLockedDeltas) addAll(other scriptLockedDeltas) error {
-	for slot, delta := range other {
+	for slot, delta := range other.bySlot {
 		if err := d.add(slot, delta); err != nil {
 			return err
 		}
@@ -178,8 +186,8 @@ func (s *Store) applyScriptLockedDeltas(
 	db queryer,
 	deltas scriptLockedDeltas,
 ) error {
-	slots := make([]int64, 0, len(deltas))
-	for slot, delta := range deltas {
+	slots := make([]int64, 0, len(deltas.bySlot))
+	for slot, delta := range deltas.bySlot {
 		if delta != 0 {
 			slots = append(slots, slot)
 		}
@@ -226,7 +234,7 @@ func (s *Store) applyScriptLockedDeltas(
 			(di >= len(slots) || tail[ti].slot <= slots[di]):
 			row := tail[ti]
 			if di < len(slots) && slots[di] == row.slot {
-				run, err = checkedSupplyStep(run, deltas[slots[di]])
+				run, err = checkedSupplyStep(run, deltas.bySlot[slots[di]])
 				if err != nil {
 					return err
 				}
@@ -245,7 +253,7 @@ func (s *Store) applyScriptLockedDeltas(
 			ti++
 		default:
 			slot := slots[di]
-			run, err = checkedSupplyStep(run, deltas[slot])
+			run, err = checkedSupplyStep(run, deltas.bySlot[slot])
 			if err != nil {
 				return err
 			}

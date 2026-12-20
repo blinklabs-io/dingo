@@ -50,7 +50,7 @@ func applySupply(t testing.TB, store *Store, deltas map[int64]int64) error {
 		nil,
 		func(db queryer, ctx context.Context) error {
 			return store.applyScriptLockedDeltas(
-				ctx, db, scriptLockedDeltas(deltas),
+				ctx, db, scriptLockedDeltas{bySlot: deltas},
 			)
 		},
 	)
