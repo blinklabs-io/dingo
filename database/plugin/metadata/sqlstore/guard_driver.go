@@ -40,7 +40,8 @@ func OpenGuardedDB(
 // ConnEpoch retires a pool's connections in bulk. Advance marks every
 // connection the pool has opened so far as retired: database/sql closes each
 // one when it is next returned to the pool or checked out of it, instead of
-// reusing it. Connections in use keep working until then.
+// reusing it, and one that has never run a statement is refused at its first.
+// Connections in use keep working until they are returned.
 type ConnEpoch struct {
 	current atomic.Uint64
 }
@@ -131,6 +132,29 @@ type guardConn struct {
 	guard  metadata.StatementGuard
 	epoch  *ConnEpoch
 	opened uint64
+	// used is set by the first statement or transaction. database/sql runs
+	// neither IsValid nor ResetSession when it hands out a connection that
+	// has never been used: a freshly opened one goes straight to its caller,
+	// to a waiting caller, or to the idle list and from there to a later
+	// caller. A connection opened across an Advance may have loaded the old
+	// statistics during its open pragmas, so the epoch is checked again at
+	// first use. database/sql serializes calls on one driver.Conn, so this
+	// needs no lock.
+	used bool
+}
+
+// begin refuses the first statement on a retired connection with
+// driver.ErrBadConn, which makes database/sql close it and retry on another.
+// Nothing has run on the connection, so the retry cannot repeat work.
+func (c *guardConn) begin() error {
+	if c.used {
+		return nil
+	}
+	c.used = true
+	if c.retired() {
+		return driver.ErrBadConn
+	}
+	return nil
 }
 
 func (c *guardConn) checkStatement(query string) error {
@@ -149,6 +173,9 @@ func (c *guardConn) PrepareContext(
 	query string,
 ) (driver.Stmt, error) {
 	if err := c.checkStatement(query); err != nil {
+		return nil, err
+	}
+	if err := c.begin(); err != nil {
 		return nil, err
 	}
 	if p, ok := c.Conn.(driver.ConnPrepareContext); ok {
@@ -173,6 +200,9 @@ func (c *guardConn) QueryContext(
 	if !ok {
 		return nil, driver.ErrSkip
 	}
+	if err := c.begin(); err != nil {
+		return nil, err
+	}
 	return q.QueryContext(ctx, query, args)
 }
 
@@ -188,6 +218,9 @@ func (c *guardConn) ExecContext(
 	if !ok {
 		return nil, driver.ErrSkip
 	}
+	if err := c.begin(); err != nil {
+		return nil, err
+	}
 	return e.ExecContext(ctx, query, args)
 }
 
@@ -195,6 +228,9 @@ func (c *guardConn) BeginTx(
 	ctx context.Context,
 	opts driver.TxOptions,
 ) (driver.Tx, error) {
+	if err := c.begin(); err != nil {
+		return nil, err
+	}
 	if b, ok := c.Conn.(driver.ConnBeginTx); ok {
 		return b.BeginTx(ctx, opts)
 	}

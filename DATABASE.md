@@ -322,7 +322,9 @@ SQLite provider opens the read pool with a `ConnEpoch`, which the refresh
 advances: database/sql then closes every read connection opened before the
 refresh when it is next returned or checked out, so a connection checked out
 during the refresh never rejoins the pool, and the read-pool statements
-re-prepared after it never plan on one. The read pool's idle limit is also set
+re-prepared after it never plan on one. A connection whose open straddles the
+refresh is refused at its first statement, because database/sql validates a
+never-used connection neither when it hands it out nor when it is idle. The read pool's idle limit is also set
 to zero and restored, closing idle connections so the next reader loads the new
 statistics. A separate read pool given no epoch falls back to a five-minute
 `SetConnMaxLifetime`, which database/sql applies only when a connection is idle
