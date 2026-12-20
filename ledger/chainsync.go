@@ -4073,6 +4073,11 @@ func (ls *LedgerState) handleEventChainsyncRollback(
 					// equipped to interpret.
 					return ls.handleMithrilBoundaryRollback(e, pending)
 				}
+
+				// If reconciliation failed for another reason, then reset
+				// the resync state, so that the selected connection, queued
+				// headers and fork candidates do not outlive a primary
+				// chain the reconciliation may already have truncated.
 				ls.resetChainsyncResyncState(pending)
 
 				return fmt.Errorf(
@@ -7024,6 +7029,11 @@ func (ls *LedgerState) tryResolveForkPinned(
 				if errors.Is(reconcileErr, ErrRollbackExceedsMithrilBoundary) {
 					return true, ls.handleMithrilBoundaryRollback(e, pending)
 				}
+
+				// If reconciliation failed for another reason, then reset
+				// the resync state, so that the selected connection, queued
+				// headers and fork candidates do not outlive a primary
+				// chain the reconciliation may already have truncated.
 				ls.resetChainsyncResyncState(pending)
 
 				return false, fmt.Errorf(

@@ -8773,16 +8773,18 @@ func TestHandleEventChainsyncRollbackExceedsKDeclinesReconcilingDivergedLedgerTi
 	)
 }
 
-// ledgerTipReadFailingBlobStore fails the block read for one point, so the
+// tipReadFailStore fails the block read for one point, so the
 // primary-chain membership check on that point reports a lookup error instead
 // of an answer. Every other read passes through to the real store.
-type ledgerTipReadFailingBlobStore struct {
+type tipReadFailStore struct {
 	blob.BlobStore
+	// slot is the slot of the block whose read fails.
 	slot uint64
+	// hash is the hash of the block whose read fails.
 	hash []byte
 }
 
-func (s ledgerTipReadFailingBlobStore) GetBlock(
+func (s tipReadFailStore) GetBlock(
 	txn types.Txn,
 	slot uint64,
 	hash []byte,
@@ -8812,7 +8814,7 @@ func TestHandleEventChainsyncRollbackOverKReconcileErrorResetsResyncState(
 	t.Cleanup(func() { bus.Stop() })
 	fixture.ls.config.EventBus = bus
 
-	fixture.ls.db.SetBlobStore(ledgerTipReadFailingBlobStore{
+	fixture.ls.db.SetBlobStore(tipReadFailStore{
 		BlobStore: fixture.ls.db.Blob(),
 		slot:      fixture.currentTip.Point.Slot,
 		hash:      fixture.currentTip.Point.Hash,
@@ -8837,6 +8839,7 @@ func TestHandleEventChainsyncRollbackOverKReconcileErrorResetsResyncState(
 		err,
 		"reconcile primary chain and ledger after over-K rollback",
 	)
+	require.ErrorContains(t, err, "injected ledger tip block read failure")
 
 	assert.Zero(t, fixture.ls.selectedBlockfetchConnId)
 	assert.Empty(t, fixture.ls.headerMismatchCounts)
@@ -8860,7 +8863,7 @@ func TestTryResolveForkTooDeepReconcileErrorResetsResyncState(
 	t.Cleanup(func() { bus.Stop() })
 	fixture.ls.config.EventBus = bus
 
-	fixture.ls.db.SetBlobStore(ledgerTipReadFailingBlobStore{
+	fixture.ls.db.SetBlobStore(tipReadFailStore{
 		BlobStore: fixture.ls.db.Blob(),
 		slot:      fixture.currentTip.Point.Slot,
 		hash:      fixture.currentTip.Point.Hash,
@@ -8883,8 +8886,11 @@ func TestTryResolveForkTooDeepReconcileErrorResetsResyncState(
 		slot:        localTip.Point.Slot + 10,
 	}
 	err := fixture.ls.chain.AddBlockHeader(context.Background(), header)
+
 	var notFitErr chain.BlockNotFitChainTipError
+
 	require.ErrorAs(t, err, &notFitErr)
+
 	point := ocommon.NewPoint(header.SlotNumber(), header.Hash().Bytes())
 
 	resolved, err := fixture.ls.tryResolveFork(
@@ -8906,6 +8912,7 @@ func TestTryResolveForkTooDeepReconcileErrorResetsResyncState(
 		err,
 		"reconcile primary chain and ledger after over-K fork resolution",
 	)
+	require.ErrorContains(t, err, "injected ledger tip block read failure")
 	assert.False(t, resolved)
 
 	assert.Zero(t, fixture.ls.selectedBlockfetchConnId)
@@ -8918,7 +8925,9 @@ func TestTryResolveForkTooDeepReconcileErrorResetsResyncState(
 // Fork resolution first refuses the over-K rollback at K=2. On the second
 // read of the ledger tip block, which is reconciliation's own, the store
 // raises K to 10 so the rewind is accepted and deletes blocks before the
-// failing tip write.
+// failing tip write. K=2 comes from newChainsyncRollbackFixtureWithBlocks,
+// which installs testSecurityParamLedger{securityParam: 2} on the chain
+// manager.
 type postRewindFailStore struct {
 	blob.BlobStore
 	// tipHash is the ledger tip block whose reads are counted.
@@ -8963,7 +8972,7 @@ func TestTryResolveForkReconcileErrorAfterTruncationResetsResyncState(
 
 	fixture := newChainsyncRollbackFixture(t)
 	putPrimaryChainOnForkBeyondK(t, fixture, "reconcile-error")
-	fixture.ls.config.EventBus = event.NewEventBus(nil, nil)
+	fixture.ls.config.EventBus = newTestEventBus(t, nil)
 
 	// Seed the state resetChainsyncResyncState clears: a rollback record for
 	// the connection and a selected block-fetch connection.
@@ -8973,6 +8982,9 @@ func TestTryResolveForkReconcileErrorAfterTruncationResetsResyncState(
 		time.Unix(1, 0),
 	)
 	fixture.ls.selectedBlockfetchConnId = fixture.connId
+	fixture.ls.headerMismatchCounts = map[string]int{
+		connIdKey(fixture.connId): 7,
+	}
 	require.NotEmpty(t, fixture.ls.rollbackHistory)
 
 	forkTip := fixture.ls.chain.Tip()
@@ -8984,6 +8996,9 @@ func TestTryResolveForkReconcileErrorAfterTruncationResetsResyncState(
 		blockNumber: forkTip.BlockNumber + 1,
 		slot:        forkTip.Point.Slot + 10,
 	}
+
+	// Wrap the blob store so that the reconciliation rewinds the chain and
+	// then fails, which is the state the reset must clean up after.
 	original := fixture.ls.db.Blob()
 	fixture.ls.db.SetBlobStore(&postRewindFailStore{
 		BlobStore: original,
@@ -9007,9 +9022,17 @@ func TestTryResolveForkReconcileErrorAfterTruncationResetsResyncState(
 	require.Equal(t, fixture.ancestorTip.Point, fixture.ls.chain.Tip().Point)
 	require.Equal(t, fixture.currentTip, fixture.ls.currentTip)
 
-	// The reset that the reconciled branch runs: rollback history and the
-	// block-fetch selection are cleared. On the error branch it must run too.
-	assert.NotContains(t, queuedEventTypes(&pending), event.ChainsyncResyncEventType)
+	// The reconciled branch queues a resync event after its reset; the
+	// error branch must not, so that nothing reports a resync that did not
+	// complete.
+	assert.NotContains(
+		t,
+		queuedEventTypes(&pending),
+		event.ChainsyncResyncEventType,
+	)
+
+	// The reset itself: rollback history and the block-fetch selection are
+	// cleared. On the error branch it must run too.
 	assert.Empty(
 		t,
 		fixture.ls.rollbackHistory,
@@ -9019,6 +9042,11 @@ func TestTryResolveForkReconcileErrorAfterTruncationResetsResyncState(
 		t,
 		fixture.ls.selectedBlockfetchConnId,
 		"resetChainsyncResyncState did not run: block-fetch selection survives the reconcile error",
+	)
+	assert.Empty(
+		t,
+		fixture.ls.headerMismatchCounts,
+		"resetChainsyncResyncState did not run: header mismatch counts survive the reconcile error",
 	)
 }
 
@@ -9037,7 +9065,11 @@ func resolveForkFor(
 
 	var notFitErr chain.BlockNotFitChainTipError
 
-	require.ErrorAs(t, fixture.ls.chain.AddBlockHeader(t.Context(), h), &notFitErr)
+	require.ErrorAs(
+		t,
+		fixture.ls.chain.AddBlockHeader(context.Background(), h),
+		&notFitErr,
+	)
 
 	return fixture.ls.tryResolveFork(e, notFitErr, pending, 0)
 }
@@ -9057,12 +9089,12 @@ func headerEvent(connId ouroboros.ConnectionId, h mockHeader) ChainsyncEvent {
 
 // queuedEventTypes lists the event types queued on p, in order.
 func queuedEventTypes(p *pendingPublishes) []event.EventType {
-	types := make([]event.EventType, 0, len(p.events))
+	kinds := make([]event.EventType, 0, len(p.events))
 	for _, q := range p.events {
-		types = append(types, q.eventType)
+		kinds = append(kinds, q.eventType)
 	}
 
-	return types
+	return kinds
 }
 
 // TestHandleEventChainsyncRollbackReconcileFindsMithrilBoundaryAncestor
