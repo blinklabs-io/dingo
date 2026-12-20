@@ -68,7 +68,12 @@ const (
 	// past bound because they can still complete a usable certificate after
 	// local vote production closes. Both bounds keep the forgeable vote-id
 	// space (window x committee size) small.
-	slotWindowFutureTolerance  = 60
+	slotWindowFutureTolerance = 60
+	// voteVerificationMaxPerPeer bounds the signature verifications per
+	// connection and window that did not end in a verified vote; a vote
+	// that verifies returns its unit (see creditVerifiedVote).
+	// voteVerificationMaxProcess bounds every verification, verified or
+	// not, across all connections.
 	voteVerificationWindow     = time.Minute
 	voteVerificationMaxPerPeer = 128
 	voteVerificationMaxProcess = 4096
@@ -388,6 +393,16 @@ type resolvedVote struct {
 	signature []byte
 }
 
+// voteVerificationReservation is one vote id's in-flight signature
+// verification: the endorser block it names, for the equivocation check, and
+// the connection and time its verification budget was admitted, so a vote
+// that verifies can return that connection's per-peer unit.
+type voteVerificationReservation struct {
+	ebHash     lcommon.Blake2b256
+	connKey    string
+	admittedAt time.Time
+}
+
 // storedVote is one retained vote with its serving metadata. wire and raw
 // hold the CIP-0164 form served over leios-votes and leios-fetch; raw is nil
 // for a legacy vote, which has no announcing ranking block to name and whose
@@ -619,7 +634,7 @@ type VoteManager struct {
 	voteWindows               map[lcommon.Blake2b256]*voteWindowRecord
 	nextVoteTimer             uint64
 	voteVerificationBudget    *ratewindow.FixedWindow
-	voteVerificationsInFlight map[lcommon.LeiosVoteId]lcommon.Blake2b256
+	voteVerificationsInFlight map[lcommon.LeiosVoteId]voteVerificationReservation
 	// keylessSeatDrops remembers (slot, voter) ids whose vote was dropped
 	// because the seat has no verified key. Such votes are never stored, so
 	// without this a repeated copy would pass the dedup check and spend the
@@ -805,7 +820,7 @@ func NewVoteManager(cfg VoteManagerConfig) (*VoteManager, error) {
 		),
 		keylessSeatDrops: make(map[lcommon.LeiosVoteId]time.Time),
 		voteVerificationsInFlight: make(
-			map[lcommon.LeiosVoteId]lcommon.Blake2b256,
+			map[lcommon.LeiosVoteId]voteVerificationReservation,
 		),
 		voteInvalidBudget: ratewindow.NewFixedWindow(
 			voteVerificationWindow,
@@ -2092,9 +2107,9 @@ func (m *VoteManager) reserveIncomingVoteVerification(
 		m.mu.Unlock()
 		return false, nil
 	}
-	if inFlightHash, ok := m.voteVerificationsInFlight[id]; ok {
+	if inFlight, ok := m.voteVerificationsInFlight[id]; ok {
 		m.mu.Unlock()
-		if inFlightHash != vote.ebHash {
+		if inFlight.ebHash != vote.ebHash {
 			return false, fmt.Errorf(
 				"%w during verification",
 				errVoteEquivocation,
@@ -2114,9 +2129,42 @@ func (m *VoteManager) reserveIncomingVoteVerification(
 		m.mu.Unlock()
 		return false, errVoteVerificationPeerTrackingBudget
 	}
-	m.voteVerificationsInFlight[id] = vote.ebHash
+	m.voteVerificationsInFlight[id] = voteVerificationReservation{
+		ebHash:     vote.ebHash,
+		connKey:    connKey,
+		admittedAt: now,
+	}
 	m.mu.Unlock()
 	return true, nil
+}
+
+// creditVerifiedVote returns the per-peer verification unit of a vote whose
+// signature has just verified against its committee seat's registered key.
+//
+// The per-peer budget bounds the verification work one connection can make
+// this node waste. A vote that verifies is not waste, and the work it can
+// cause is bounded without the budget: verification is reserved only after
+// the (slot, voter) dedup and in-flight checks above, so each vote id is
+// verified successfully at most once per voteStoreTTL; a prototype or
+// CIP-0164 vote's slot comes from a crypto-verified announcing header; and
+// a valid signature needs the seat's own key. One connection's productive
+// verifications are therefore at most the committee size times the
+// elections whose votes are accepted in the window, which an honest relay
+// reaches by itself: on a 103-seat committee the second endorser block in a
+// minute already exceeds voteVerificationMaxPerPeer. Charging it per message
+// dropped every later vote from the connection and left those endorser
+// blocks short of quorum. The process-wide unit is kept, so
+// voteVerificationMaxProcess still bounds all verification work, verified or
+// not, and the per-peer limit still bounds signatures that fail.
+func (m *VoteManager) creditVerifiedVote(vote resolvedVote) {
+	id := lcommon.LeiosVoteId{SlotNo: vote.slotNo, VoterId: vote.voterId}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	inFlight, ok := m.voteVerificationsInFlight[id]
+	if !ok || inFlight.ebHash != vote.ebHash {
+		return
+	}
+	m.voteVerificationBudget.ReleasePeer(inFlight.connKey, inFlight.admittedAt)
 }
 
 // rejectKeylessSeatVote drops a vote for a seat without a verified key and
@@ -2264,6 +2312,7 @@ func (m *VoteManager) HandleLegacyVote(
 	); err != nil {
 		return m.rejectIncomingVote(connKey, "signature", vote, err)
 	}
+	m.creditVerifiedVote(vote)
 	const verified = true
 	m.insertVote(
 		connKey,
@@ -2375,6 +2424,7 @@ func (m *VoteManager) handleResolvedPrototypeVote(
 	); err != nil {
 		return m.rejectIncomingVote(connKey, "signature", resolved, err)
 	}
+	m.creditVerifiedVote(resolved)
 	const verified = true
 	inserted := m.insertVote(
 		connKey,

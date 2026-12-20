@@ -3259,24 +3259,24 @@ func TestVoteManagerBoundsPrototypeSignatureVerificationPerPeer(t *testing.T) {
 		const voterID = 3
 		fixture := newManagerFixture(t, currentVoteSlot(500), withVoteRejectionMetrics)
 		ebHash := lcommon.NewBlake2b256([]byte("prototype-budget-eb"))
+		// Spend conn-a's budget on verifications that did not end in a
+		// verified vote; a verified vote returns its unit (see
+		// TestVoteManagerAdmitsFullCommitteeVotesForSeveralEndorserBlocksPerWindow).
 		for idx := range voteVerificationMaxPerPeer {
-			slot := uint64(500 + idx/len(fixture.members))
-			seat := uint64(idx % len(fixture.members))
-			rbHash := lcommon.NewBlake2b256(fmt.Appendf(nil, "prototype-rb-%d", slot))
-			fixture.mgr.ObserveAnnouncement(slot, rbHash, ebHash)
-			require.NoError(t, fixture.mgr.HandlePrototypeVote(
-				"conn-a",
-				fixture.makePrototypeVote(t, seat, rbHash),
-			))
-			assert.Len(t, fixture.mgr.VotesByIds([]lcommon.LeiosVoteId{{
-				SlotNo: slot, VoterId: seat,
-			}}), 1)
+			vote := resolvedVote{
+				slotNo: uint64(10_000 + idx), voterId: uint64(idx),
+				ebHash: ebHash,
+			}
+			reserved, err := fixture.mgr.reserveIncomingVoteVerification("conn-a", vote)
+			require.NoError(t, err)
+			require.True(t, reserved)
+			fixture.mgr.releaseIncomingVoteVerification(vote)
 		}
 
 		// A signature for a different block would be rejected by BLS. The
 		// admission limit should discard these first, with no peer strike.
 		wrongBlock := fixture.makePrototypeVote(t, voterID, lcommon.Blake2b256{1})
-		lastSlot := uint64(501 + (voteVerificationMaxPerPeer-1)/len(fixture.members))
+		const lastSlot = uint64(500)
 		for idx := range voteInvalidPeerLimit + 1 {
 			slot := lastSlot + uint64(idx)
 			rbHash := lcommon.NewBlake2b256(
