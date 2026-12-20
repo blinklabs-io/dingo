@@ -311,7 +311,7 @@ var pinnedEmbeddedGenesisHashes = map[string]embeddedGenesisHashes{
 		byron:       "83de1d7302569ad56cf9139a41e2e11346d4cb4a31c00142557b6ab3fa550761",
 		shelley:     "363498d1024f84bb39d3fa9593ce391483cb40d479b87233f868d6e57c3a400d",
 		alonzo:      "7e94a15f55d1e82d10f09203fa1d40f8eede58fd8066542cf6566008068ed874",
-		conway:      "bc6cb085231ed83c97319512750e0e2be9db328a786bdb300cca58f6a0524f25",
+		conway:      "9cc5084f02e27210eacba47af0872e3dba8946ad9460b6072d793e1d2f3987ef",
 		checkpoints: "bb5056ff1ced9d68dd99720695789664f6bf6f0cb02a4010df09b813e225ac51",
 	},
 	"dijkstra": {
