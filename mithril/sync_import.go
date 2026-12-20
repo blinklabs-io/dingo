@@ -175,8 +175,10 @@ func deleteImportProgress(db *database.Database, txn *database.Txn) error {
 // when the tree holds no older one the error is ErrLedgerStateTooRecent. The
 // ancillary signature does not change that: a state is loaded only where the
 // blocks behind it are in the ImmutableDB. When the newest state is a
-// pre-Conway one the error also wraps ErrPreConwaySnapshotUnsupported, since
-// a fresh bootstrap replaces that state by a replay wherever it lies.
+// pre-Conway one the import refuses (Shelley through Alonzo, or a Babbage one
+// with a pending effect), the error also wraps
+// ErrPreConwaySnapshotUnsupported, since a fresh bootstrap replaces that state
+// by a replay wherever it lies.
 func selectLedgerStateSnapshot(
 	logger *slog.Logger,
 	result *BootstrapResult,
@@ -469,6 +471,18 @@ func importPreparedLedgerState(
 	// The prepared object keeps the selected files open from verification
 	// through import, so the UTxO table and state are the checked files.
 	state := prepared.state
+
+	// A pre-Conway state's genesis delegates must be the genesis file's: the
+	// import records no genesis delegation certificate.
+	if state.GenDelegs != nil {
+		var genDelegs map[string]map[string]string
+		if nodeCfg != nil && nodeCfg.ShelleyGenesis() != nil {
+			genDelegs = nodeCfg.ShelleyGenesis().GenDelegs
+		}
+		if err := state.RequireGenesisDelegates(genDelegs); err != nil {
+			return 0, nil, err
+		}
+	}
 
 	// Build import key for resume tracking. A catch-up reconcile must run the
 	// full import pass (so its snapshot key set is complete), so resume is

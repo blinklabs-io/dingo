@@ -40,15 +40,18 @@ var ErrByronSnapshotUnsupported = errors.New(
 
 // ErrPreConwaySnapshotUnsupported is returned for a snapshot that is not
 // importable from before Conway: one in Shelley through Alonzo, or a Babbage
-// one with a pending protocol-parameter update or whose pending-update state
-// cannot be read. The pending classic update proposals and the future
-// parameters of those eras are not read, so the import would drop an update
-// the snapshot's ledger had already agreed on. A Babbage state with neither
-// imports, as do Conway and later states.
+// one with a pending protocol-parameter update, a pending move of
+// instantaneous rewards or a pending genesis delegation, or whose pending
+// state cannot be read, or whose genesis delegates are not the Shelley
+// genesis ones (see RawLedgerState.RequireGenesisDelegates). The import reads
+// none of these, so it would drop an update, a reward or pot transfer, or a
+// delegation the snapshot's ledger had already agreed on. A Babbage state
+// with none of them imports, as do Conway and later states.
 var ErrPreConwaySnapshotUnsupported = errors.New(
 	"snapshot is in a pre-Conway era that cannot be imported: only a " +
-		"Babbage state with no pending protocol-parameter update, and " +
-		"Conway and later states, can be imported",
+		"Babbage state with no pending protocol-parameter update, " +
+		"instantaneous rewards or genesis delegation, and Conway and " +
+		"later states, can be imported",
 )
 
 // parseSnapshotData decodes the snapshot CBOR data. It handles both
@@ -100,11 +103,15 @@ func parseSnapshotData(data []byte) (*RawLedgerState, error) {
 		)
 	}
 	// Babbage is imported only when its ledger state is shown to hold no
-	// pending update proposal and no future parameters.
+	// pending update proposal, no future parameters, no pending move of
+	// instantaneous rewards and no pending genesis delegation.
+	var genDelegs map[string]GenesisDelegate
 	if eraIndex < EraConway {
-		if err := requireNoPendingPParamsUpdate(
-			eraIndex, currentState,
-		); err != nil {
+		err := requireNoPendingPParamsUpdate(eraIndex, currentState)
+		if err == nil {
+			genDelegs, err = preConwayDStateEffects(eraIndex, currentState)
+		}
+		if err != nil {
 			return nil, fmt.Errorf(
 				"%w (current era %s): %w",
 				ErrPreConwaySnapshotUnsupported,
@@ -120,6 +127,7 @@ func parseSnapshotData(data []byte) (*RawLedgerState, error) {
 		return nil, err
 	}
 	result.UTxOHD = isUTxOHD
+	result.GenDelegs = genDelegs
 
 	result.EraBounds = eraBounds
 	result.EraBoundsWarning = boundsWarning

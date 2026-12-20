@@ -199,6 +199,23 @@ func requireNoPendingPParamsUpdate(
 
 // preConwayGovStateData returns the GovState of a NewEpochState's UTxOState.
 func preConwayGovStateData(nes [][]byte) ([]byte, error) {
+	ls, err := preConwayLedgerState(nes)
+	if err != nil {
+		return nil, err
+	}
+	utxoState, err := decodeRawArray(ls[1])
+	if err != nil {
+		return nil, fmt.Errorf("decoding UTxOState: %w", err)
+	}
+	if len(utxoState) < 4 {
+		return nil, fmt.Errorf("UTxOState has %d elements", len(utxoState))
+	}
+	return utxoState[3], nil
+}
+
+// preConwayLedgerState returns the elements of a NewEpochState's inner
+// LedgerState: [CertState, UTxOState, ...].
+func preConwayLedgerState(nes [][]byte) ([][]byte, error) {
 	es, err := decodeRawArray(nes[3])
 	if err != nil {
 		return nil, fmt.Errorf("decoding EpochState: %w", err)
@@ -213,14 +230,7 @@ func preConwayGovStateData(nes [][]byte) ([]byte, error) {
 	if len(ls) < 2 {
 		return nil, fmt.Errorf("inner LedgerState has %d elements", len(ls))
 	}
-	utxoState, err := decodeRawArray(ls[1])
-	if err != nil {
-		return nil, fmt.Errorf("decoding UTxOState: %w", err)
-	}
-	if len(utxoState) < 4 {
-		return nil, fmt.Errorf("UTxOState has %d elements", len(utxoState))
-	}
-	return utxoState[3], nil
+	return ls, nil
 }
 
 func checkNoPendingPParamsUpdate(

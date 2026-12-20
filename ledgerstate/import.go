@@ -76,6 +76,10 @@ type RawLedgerState struct {
 	// boundary moves into the treasury. ImportLedgerState records it as the
 	// epoch's network donations.
 	Donation uint64
+	// GenDelegs is the DState's current genesis delegates, keyed by the hex
+	// genesis key hash, for a pre-Conway state. It is nil for Conway and
+	// later; see RequireGenesisDelegates.
+	GenDelegs map[string]GenesisDelegate
 	// UTxOData is the deferred CBOR for the UTxO map.
 	UTxOData cbor.RawMessage
 	// CertStateData is the deferred CBOR for [VState, PState, DState].

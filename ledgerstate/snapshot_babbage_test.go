@@ -17,6 +17,7 @@ package ledgerstate
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"testing"
 
 	"github.com/blinklabs-io/gouroboros/cbor"
@@ -47,12 +48,27 @@ func babbageTelescope(eraIndex int, current any, nested bool) any {
 // first, with one registered account.
 func babbageCertState(t *testing.T) cbor.RawMessage {
 	t.Helper()
+	return babbageCertStateWith(t, babbageDState(t, babbageDStateParts{}))
+}
+
+// babbageDStateParts overrides the empty DState fields after the accounts.
+type babbageDStateParts struct {
+	futureGenDelegs any
+	genDelegs       any
+	irewards        any
+}
+
+// babbageDState is DState = [UMap, futureGenDelegs, genDelegs,
+// instantaneousRewards] with one registered account; a nil part is empty.
+func babbageDState(t *testing.T, parts babbageDStateParts) []byte {
+	t.Helper()
 	emptyMap := encodeCborMap(t)
-	pState, err := cbor.Encode([]any{
-		cbor.RawMessage(emptyMap), cbor.RawMessage(emptyMap),
-		cbor.RawMessage(emptyMap), cbor.RawMessage(emptyMap),
-	})
-	require.NoError(t, err)
+	orEmpty := func(v any, empty any) any {
+		if v == nil {
+			return empty
+		}
+		return v
+	}
 	credMap := encodeCredentialMapEntry(
 		t,
 		testCredentialKey{Type: 0, Hash: toFixed28(babbageFixtureKey)},
@@ -62,15 +78,26 @@ func babbageCertState(t *testing.T) cbor.RawMessage {
 		cbor.RawMessage(credMap), cbor.RawMessage(emptyMap),
 	})
 	require.NoError(t, err)
-	// DState = [UMap, futureGenDelegs, genDelegs, instantaneousRewards].
 	dState, err := cbor.Encode([]any{
 		cbor.RawMessage(umap),
-		cbor.RawMessage(emptyMap),
-		cbor.RawMessage(emptyMap),
-		[]any{
+		orEmpty(parts.futureGenDelegs, cbor.RawMessage(emptyMap)),
+		orEmpty(parts.genDelegs, cbor.RawMessage(emptyMap)),
+		orEmpty(parts.irewards, []any{
 			cbor.RawMessage(emptyMap), cbor.RawMessage(emptyMap),
 			uint64(0), uint64(0),
-		},
+		}),
+	})
+	require.NoError(t, err)
+	return dState
+}
+
+// babbageCertStateWith wraps a DState in the two-element CertState.
+func babbageCertStateWith(t *testing.T, dState []byte) cbor.RawMessage {
+	t.Helper()
+	emptyMap := encodeCborMap(t)
+	pState, err := cbor.Encode([]any{
+		cbor.RawMessage(emptyMap), cbor.RawMessage(emptyMap),
+		cbor.RawMessage(emptyMap), cbor.RawMessage(emptyMap),
 	})
 	require.NoError(t, err)
 	certState, err := cbor.Encode([]any{
@@ -116,6 +143,19 @@ func babbageSnapshotData(
 	nested, utxoHD bool,
 ) []byte {
 	t.Helper()
+	return babbageSnapshotDataWith(
+		t, govState, babbageCertState(t), nested, utxoHD,
+	)
+}
+
+// babbageSnapshotDataWith is babbageSnapshotData with the given CertState.
+func babbageSnapshotDataWith(
+	t *testing.T,
+	govState []byte,
+	certState cbor.RawMessage,
+	nested, utxoHD bool,
+) []byte {
+	t.Helper()
 	emptyMap := map[uint64]uint64{}
 	tip := []any{[]any{uint64(1000), uint64(7), make([]byte, 32)}}
 	utxoState := []any{
@@ -124,7 +164,7 @@ func babbageSnapshotData(
 	}
 	epochState := []any{
 		[]any{uint64(10), uint64(20)},
-		[]any{cbor.RawMessage(babbageCertState(t)), utxoState},
+		[]any{cbor.RawMessage(certState), utxoState},
 		[]any{[]any{emptyMap, emptyMap}, emptyMap, emptyMap},
 		[]any{emptyMap, []any{uint64(0), uint64(0)}},
 	}
@@ -286,4 +326,194 @@ func TestImportLedgerStateBabbageSnapshot(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
 	require.Equal(t, []byte(state.PParamsData), rows[0].Cbor)
+}
+
+func babbageGenDelegs(t *testing.T, delegate, vrf byte) cbor.RawMessage {
+	t.Helper()
+	return encodeCborMap(
+		t,
+		bytes.Repeat([]byte{0xa1}, 28),
+		[]any{
+			bytes.Repeat([]byte{delegate}, 28),
+			bytes.Repeat([]byte{vrf}, 32),
+		},
+	)
+}
+
+func babbageGenesisDelegates(delegate, vrf byte) map[string]map[string]string {
+	return map[string]map[string]string{
+		hex.EncodeToString(bytes.Repeat([]byte{0xa1}, 28)): {
+			"delegate": hex.EncodeToString(bytes.Repeat([]byte{delegate}, 28)),
+			"vrf":      hex.EncodeToString(bytes.Repeat([]byte{vrf}, 32)),
+		},
+	}
+}
+
+func babbageEmptyGov(t *testing.T) []byte {
+	t.Helper()
+	return babbageGovState(
+		t, map[uint64]uint64{}, map[uint64]uint64{}, []any{uint64(0)},
+	)
+}
+
+// TestParseSnapshotDataRefusesBabbageWithPendingDStateEffect pins that a
+// Babbage state whose DState holds a move of instantaneous rewards or a
+// genesis delegation not yet in force is refused: the import writes neither,
+// so the epoch boundary would never apply them.
+func TestParseSnapshotDataRefusesBabbageWithPendingDStateEffect(t *testing.T) {
+	t.Parallel()
+	empty := map[uint64]uint64{}
+	pending := cbor.RawMessage(encodeCborMap(
+		t, bytes.Repeat([]byte{0xc1}, 28), uint64(5),
+	))
+	cases := map[string]struct {
+		parts babbageDStateParts
+		want  string
+	}{
+		"future genesis delegation": {
+			babbageDStateParts{futureGenDelegs: cbor.RawMessage(encodeCborMap(
+				t, bytes.Repeat([]byte{0xa1}, 28),
+				[]any{
+					bytes.Repeat([]byte{1}, 28), bytes.Repeat([]byte{2}, 32),
+				},
+			))},
+			"future genesis delegations",
+		},
+		"MIR from reserves": {
+			babbageDStateParts{irewards: []any{
+				pending, empty, uint64(0), uint64(0),
+			}},
+			"from reserves",
+		},
+		"MIR from treasury": {
+			babbageDStateParts{irewards: []any{
+				empty, pending, uint64(0), uint64(0),
+			}},
+			"from treasury",
+		},
+		"reserves delta": {
+			babbageDStateParts{irewards: []any{
+				empty, empty, int64(-7), uint64(0),
+			}},
+			"delta for reserves",
+		},
+		"treasury delta": {
+			babbageDStateParts{irewards: []any{
+				empty, empty, uint64(0), uint64(7),
+			}},
+			"delta for treasury",
+		},
+		"MIR not an array": {
+			babbageDStateParts{irewards: uint64(0)},
+			"cannot establish",
+		},
+		"MIR too short": {
+			babbageDStateParts{irewards: []any{empty, empty}},
+			"cannot establish",
+		},
+		"genDelegs not a map": {
+			babbageDStateParts{genDelegs: uint64(0)},
+			"cannot establish",
+		},
+	}
+	for name, c := range cases {
+		certState := babbageCertStateWith(t, babbageDState(t, c.parts))
+		data := babbageSnapshotDataWith(
+			t, babbageEmptyGov(t), certState, true, false,
+		)
+		_, err := ParseSnapshotBytes(data)
+		require.ErrorIs(t, err, ErrPreConwaySnapshotUnsupported, name)
+		require.ErrorContains(t, err, c.want, name)
+	}
+
+	short, err := cbor.Encode([]any{uint64(0), empty, empty})
+	require.NoError(t, err)
+	data := babbageSnapshotDataWith(
+		t, babbageEmptyGov(t), babbageCertStateWith(t, short), true, false,
+	)
+	_, err = ParseSnapshotBytes(data)
+	require.ErrorIs(t, err, ErrPreConwaySnapshotUnsupported)
+	require.ErrorContains(t, err, "DState has 3 elements")
+}
+
+// TestRequireGenesisDelegates pins that a Babbage state imports only with the
+// Shelley genesis delegates, since the import records no delegation
+// certificate, and that Conway state carries no such check.
+func TestRequireGenesisDelegates(t *testing.T) {
+	t.Parallel()
+	parse := func(genDelegs any) *RawLedgerState {
+		parts := babbageDStateParts{genDelegs: genDelegs}
+		data := babbageSnapshotDataWith(
+			t, babbageEmptyGov(t),
+			babbageCertStateWith(t, babbageDState(t, parts)), true, false,
+		)
+		state, err := ParseSnapshotBytes(data)
+		require.NoError(t, err)
+		return state
+	}
+	state := parse(babbageGenDelegs(t, 0xd1, 0xe1))
+	require.Len(t, state.GenDelegs, 1)
+
+	require.NoError(t, state.RequireGenesisDelegates(
+		babbageGenesisDelegates(0xd1, 0xe1),
+	))
+	for name, genesis := range map[string]map[string]map[string]string{
+		"re-delegated delegate": babbageGenesisDelegates(0xd2, 0xe1),
+		"re-delegated vrf":      babbageGenesisDelegates(0xd1, 0xe2),
+		"no genesis delegates":  nil,
+		"extra genesis key": func() map[string]map[string]string {
+			g := babbageGenesisDelegates(0xd1, 0xe1)
+			g["bb"] = map[string]string{"delegate": "00", "vrf": "00"}
+			return g
+		}(),
+	} {
+		err := state.RequireGenesisDelegates(genesis)
+		require.ErrorIs(t, err, ErrPreConwaySnapshotUnsupported, name)
+		require.ErrorContains(t, err, "genesis delegates differ", name)
+	}
+
+	// A state with no genesis delegates at all differs from a genesis that
+	// has some.
+	empty := parse(nil)
+	require.NotNil(t, empty.GenDelegs)
+	require.Error(t, empty.RequireGenesisDelegates(
+		babbageGenesisDelegates(0xd1, 0xe1),
+	))
+
+	// A Conway state has no DState genesis delegates and passes.
+	require.NoError(t, (&RawLedgerState{EraIndex: EraConway}).
+		RequireGenesisDelegates(nil))
+}
+
+// TestParseCertStateBabbageWithRegisteredPool pins that the two-element
+// CertState of a Babbage state carries its registered pool through the pool
+// state: [poolParams, futurePoolParams, retiring, deposits], pool first.
+func TestParseCertStateBabbageWithRegisteredPool(t *testing.T) {
+	t.Parallel()
+	poolHash := bytes.Repeat([]byte{0x11}, 28)
+	retiringAt := uint64(120)
+	pState := encodeTestPState(
+		t,
+		encodeCborMap(t, poolHash, testPoolParams(0x11)),
+		encodeCborMap(t),
+		encodeCborMap(t, poolHash, retiringAt),
+		encodeCborMap(t, poolHash, testPoolDeposit),
+	)
+	dState := babbageDState(t, babbageDStateParts{})
+	certState, err := cbor.Encode([]any{
+		cbor.RawMessage(pState), cbor.RawMessage(dState),
+	})
+	require.NoError(t, err)
+
+	parsed, err := ParseCertState(certState)
+	require.NoError(t, err)
+	require.Len(t, parsed.Pools, 1)
+	pool := poolByHash(parsed.Pools, poolHash)
+	require.NotNil(t, pool)
+	require.Equal(t, bytes.Repeat([]byte{0x13}, 28), pool.RewardAccount)
+	require.Equal(t, testPoolDeposit, pool.Deposit)
+	require.Equal(
+		t, [][]byte{poolHash}, parsed.PendingPoolRetirements[retiringAt],
+	)
+	require.Len(t, parsed.Accounts, 1)
 }
