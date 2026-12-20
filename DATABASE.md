@@ -3728,12 +3728,12 @@ registrations, another type when it has none, and unknown otherwise, and
 each event also keeps an `EffectiveSlot` (the closure's context slot of a Leios
 closure's certificate, zero when it is the applied slot), which the load takes
 from the history query's `COALESCE` over `leios_transaction_context`.
-`ledger.LatestDelegationEffectiveAt` ranks a credential's pool delegations as the
-store's boundary stake queries do: effective slot at or before the slot (`<=`,
-the `COALESCE` effective-slot filter of the delegation events in
+`ledger.LatestDelegationEffectiveAt` ranks a credential's pool delegations as
+the store's boundary stake queries do: effective slot at or before the slot
+(`<=`, the `COALESCE` effective-slot filter of the delegation events in
 `sqlstore/historical_stake.go`), newest by effective slot, applied slot and
-position (the `ranked_delegation` ordering). The SQL-store boundary queries do not
-call it; the Leios boundary path does (`ledger/boundary_stake_leios.go`).
+position (the `ranked_delegation` ordering). The SQL-store boundary queries do
+not call it; the Leios boundary path does (`ledger/boundary_stake_leios.go`).
 `ledger.AdjustStakeSumsEffective` turns the credential stake sums of the outputs
 live at an applied slot, read by `UtxoSetAt`, into the store's sums at that
 slot from the `L` rows applied after it: an output counts when its creating
@@ -9216,14 +9216,14 @@ so retained fork blobs and synthetic endorser blobs are never folded.
 in which same-slot blocks were applied; the block hash is content identity, not
 application order. Because a `block_nonce` row is written in the same metadata
 transaction as its block's UTxO/certificate deltas and the ledger tip
-(`processBlocksFromSource`) and is trimmed from below by retention pruning (and from
-above, including competing same-slot hashes, when rollback removes an abandoned
-fork), that latest row is the authoritative high-water mark of durably applied
-ledger state for the surviving chain. The ledger uses it as the "durable applied
-floor" to detect and repair a slot-based rollback that left the in-memory
-`currentTip` above the applied state, and to anchor replay-recovery rollbacks at
-or below that floor. The row's `nonce` bytes are ignored by that path — only
-`(slot, hash)` are consumed as a rollback point.
+(`processBlocksFromSource`) and is trimmed from below by retention pruning (and
+from above, including competing same-slot hashes, when rollback removes an
+abandoned fork), that latest row is the authoritative high-water mark of
+durably applied ledger state for the surviving chain. The ledger uses it as the
+"durable applied floor" to detect and repair a slot-based rollback that left
+the in-memory `currentTip` above the applied state, and to anchor
+replay-recovery rollbacks at or below that floor. The row's `nonce` bytes are
+ignored by that path — only `(slot, hash)` are consumed as a rollback point.
 
 Only a certified closure reaches the ledger (see the
 [Leios design](ARCHITECTURE.md#leios)): a ranking
@@ -9757,7 +9757,10 @@ expired or not, does not. On a database whose
 index was never backfilled the walk therefore stops at the first pre-index
 block; its callers, the ancestor walks in `ledger/candidate_nonce.go` (the
 `GetChainDepState` nonce fold, which walks only within the acquired block's
-epoch) and `internal/indexer/derive_host.go`, each handle that stop.
+epoch) and `internal/indexer/derive_host.go`, treat it as follows: the first
+walk in `ledger/candidate_nonce.go` returns the `BlockParentPointTxn` error
+unchanged and so propagates the stop, and the other walks break or return
+`ErrBlockNotFound` where the chain has no parent.
 
 A caller that already knows the slot as well as the hash — anything holding a
 point, such as the tip — should use `BlockByPointTxn` rather than
