@@ -225,9 +225,7 @@ func TestDecidedRatificationWaitsForBoundaryWriter(t *testing.T) {
 					settled: make(chan struct{}),
 				}
 				close(job.decided)
-				ls := &LedgerState{
-					ldb: db, publishCtx: publishCtx, ratificationJob: job,
-				}
+				ls := newLedgerStateWithJob(db, publishCtx, job)
 				if tc.retry {
 					ls.rewardInputRollbackActive.Add(1)
 					ls.applyRatificationJob(t.Context(), job)
