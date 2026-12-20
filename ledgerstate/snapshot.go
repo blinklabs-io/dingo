@@ -38,14 +38,20 @@ var ErrByronSnapshotUnsupported = errors.New(
 	"snapshot is in the Byron era: Byron ledger states are not supported",
 )
 
-// ErrPreConwaySnapshotUnsupported is returned for a snapshot whose current era
-// is Shelley through Babbage. Only Conway and later ledger states are
-// importable: the pending classic protocol-parameter update proposals and the
-// future parameters of earlier eras are not read, so the import would drop an
-// update the snapshot's ledger had already agreed on.
+// ErrPreConwaySnapshotUnsupported is returned for a snapshot that is not
+// importable from before Conway: one in Shelley through Alonzo, or a Babbage
+// one with a pending protocol-parameter update, a pending move of
+// instantaneous rewards or a pending genesis delegation, or that cannot be
+// read, or whose genesis delegates are not the Shelley
+// genesis ones (see RawLedgerState.RequireGenesisDelegates). The import reads
+// none of these, so it would drop an update, a reward or pot transfer, or a
+// delegation the snapshot's ledger had already agreed on. A Babbage state
+// with none of them imports, as do Conway and later states.
 var ErrPreConwaySnapshotUnsupported = errors.New(
-	"snapshot is in a pre-Conway era: only Conway and later ledger " +
-		"states can be imported",
+	"snapshot is in a pre-Conway era that cannot be imported: only a " +
+		"Babbage state with no pending protocol-parameter update, " +
+		"instantaneous rewards or genesis delegation, and Conway and " +
+		"later states, can be imported",
 )
 
 // parseSnapshotData decodes the snapshot CBOR data. It handles both
@@ -89,20 +95,47 @@ func parseSnapshotData(data []byte) (*RawLedgerState, error) {
 	if eraIndex == EraByron {
 		return nil, ErrByronSnapshotUnsupported
 	}
-	if eraIndex < EraConway {
+	if eraIndex < EraBabbage {
 		return nil, fmt.Errorf(
 			"%w (current era %s)",
 			ErrPreConwaySnapshotUnsupported,
 			EraName(eraIndex),
 		)
 	}
+	// Babbage is imported only when its ledger state is shown to hold no
+	// pending update proposal, no future parameters, no pending move of
+	// instantaneous rewards and no pending genesis delegation.
+	var genDelegs map[string]GenesisDelegate
+	if eraIndex < EraConway {
+		err := requireNoPendingPParamsUpdate(eraIndex, currentState)
+		if err == nil {
+			genDelegs, err = preConwayDStateEffects(eraIndex, currentState)
+		}
+		if err != nil {
+			return nil, fmt.Errorf(
+				"%w (current era %s): %w",
+				ErrPreConwaySnapshotUnsupported,
+				EraName(eraIndex),
+				err,
+			)
+		}
+	}
 
 	// Parse the current era's state
 	result, err := parseCurrentEra(eraIndex, currentState)
 	if err != nil {
+		// A pre-Conway state the import cannot read is unimportable like
+		// any other, so a bootstrap replays it.
+		if eraIndex < EraConway {
+			return nil, fmt.Errorf(
+				"%w (current era %s): %w",
+				ErrPreConwaySnapshotUnsupported, EraName(eraIndex), err,
+			)
+		}
 		return nil, err
 	}
 	result.UTxOHD = isUTxOHD
+	result.GenDelegs = genDelegs
 
 	result.EraBounds = eraBounds
 	result.EraBoundsWarning = boundsWarning
@@ -111,6 +144,15 @@ func parseSnapshotData(data []byte) (*RawLedgerState, error) {
 	// HeaderState = [WithOrigin AnnTip, ChainDepState telescope]
 	nonces, nonceErr := parsePraosNonces(outer[1])
 	if nonceErr != nil {
+		// Like its era state, a pre-Conway HeaderState the import cannot
+		// read leaves the state unimportable, so a bootstrap replays it.
+		if result.EraIndex >= EraShelley && result.EraIndex < EraConway {
+			return nil, fmt.Errorf(
+				"%w (current era %s): extracting Praos HeaderState: %w",
+				ErrPreConwaySnapshotUnsupported,
+				EraName(result.EraIndex), nonceErr,
+			)
+		}
 		if result.EraIndex >= EraShelley {
 			return nil, fmt.Errorf(
 				"extracting Praos HeaderState: %w", nonceErr,
@@ -125,7 +167,43 @@ func parseSnapshotData(data []byte) (*RawLedgerState, error) {
 		result.OpCertCounters = nonces.OpCertCounters
 	}
 
+	// The import parses the deferred payloads only once a bootstrap has
+	// chosen it over a ledger replay, so a pre-Conway state that would fail
+	// there is refused here, while a bootstrap can still replay it.
+	if result.EraIndex < EraConway {
+		if err := validatePreConwayContents(result); err != nil {
+			return nil, fmt.Errorf(
+				"%w (current era %s): %w",
+				ErrPreConwaySnapshotUnsupported,
+				EraName(result.EraIndex), err,
+			)
+		}
+	}
+
 	return result, nil
+}
+
+// validatePreConwayContents runs the import's checks that need neither the
+// node configuration nor the database, including its refusal of era bounds
+// that could not be extracted, and decodes the NonMyopic the import
+// otherwise reads only after its first write.
+func validatePreConwayContents(state *RawLedgerState) error {
+	if state.EraBoundsWarning != nil {
+		return fmt.Errorf(
+			"extracting era bounds: %w", state.EraBoundsWarning,
+		)
+	}
+	if err := validateStateContents(state); err != nil {
+		return err
+	}
+	if len(state.NonMyopicData) > 0 {
+		if _, _, err := decodeImportedNonMyopic(
+			state.NonMyopicData, state.Epoch,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // parseCurrentEra decodes the current era wrapper and extracts the
@@ -1471,7 +1549,7 @@ func AggregatePoolStake(
 
 // parseSnapshotEpoch returns the epoch of the snapshot's ledger state without
 // decoding the era state past its NewEpochState epoch, so it accepts the
-// Shelley through Babbage states that parseSnapshotData refuses by era. Data
+// Shelley through Babbage states that parseSnapshotData refuses. Data
 // longer than maxBytes is refused before it is decoded.
 func parseSnapshotEpoch(data []byte, maxBytes int64) (uint64, error) {
 	if err := validateSnapshotSize(int64(len(data)), maxBytes); err != nil {
