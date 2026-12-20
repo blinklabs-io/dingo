@@ -514,6 +514,15 @@ var ErrForgedBlockStateChanged = errors.New(
 	"ledger state changed during forged block validation",
 )
 
+// ErrForgedBlockLostSelection is returned, wrapped, by a BlockBroadcaster
+// when chain selection prefers a competing block at the same height over the
+// forged block, so the forged block is not adopted. Like a lost slot battle it
+// is an outcome rather than a failure: the forger logs it and does not count
+// the slot on cardano_node_metrics_Forge_could_not_forge_int.
+var ErrForgedBlockLostSelection = errors.New(
+	"forged block lost chain selection",
+)
+
 // LeiosProduceChecker is the forge-loop seam into the Leios pipeline.
 // It reports whether the slot leader may produce an endorser block for
 // the given slot (respects the single-EB-per-slot rule and produce window).
@@ -2471,6 +2480,16 @@ func (f *BlockForger) checkAndForgeProduction(
 		if yieldedToIdenticalBlock(addErr) {
 			return nil
 		}
+		if errors.Is(addErr, ErrForgedBlockLostSelection) {
+			f.logger.Info(
+				"forged block lost chain selection to the in-flight peer block; the peer block stands",
+				"slot",
+				currentSlot,
+				"hash",
+				hex.EncodeToString(block.Hash().Bytes()),
+			)
+			return nil
+		}
 		f.incCouldNotForge()
 		return fmt.Errorf("failed to add block: %w", addErr)
 	}
@@ -2896,7 +2915,8 @@ func (f *BlockForger) readEbEvidence(currentSlot uint64) uint64 {
 // The same rule gates signing (DefaultBlockBuilder.BuildBlockOnContext) and
 // adoption (chain.AddLocalBlockIfHeaderCurrent, which states it
 // independently because chain and forging do not import each other); keep the
-// three identical.
+// three identical. Adoption additionally hands the in-flight peer header to
+// chain selection and refuses the local block when the peer is preferred.
 func headerFrontierInFlight(
 	tip, headerTip ochainsync.Tip,
 	slot uint64,
