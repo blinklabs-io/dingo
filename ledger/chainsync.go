@@ -45,6 +45,7 @@ import (
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/ledger/governance"
 	"github.com/blinklabs-io/dingo/ledger/hardfork"
+	eventtypes "github.com/blinklabs-io/dingo/ledger/internal/events"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
@@ -3533,7 +3534,7 @@ func (ls *LedgerState) replayBufferedHeaderEvents(
 			ls.rejectBufferedHeaderEvents(events[i:], pending)
 			return nil
 		}
-		evt.peerHeaderHistoryReplay = true
+		evt = eventtypes.Replay(evt)
 		if err := ls.handleEventChainsyncBlockHeaderWithPending(evt, pending); err != nil {
 			ls.rejectBufferedHeaderEvents(events[i+1:], pending)
 			return err
@@ -4120,6 +4121,13 @@ func (ls *LedgerState) handleEventChainsyncRollback(
 					// equipped to interpret.
 					return ls.handleMithrilBoundaryRollback(e, pending)
 				}
+
+				// If reconciliation failed for another reason, then reset
+				// the resync state, so that the selected connection, queued
+				// headers and fork candidates do not outlive a primary
+				// chain the reconciliation may already have truncated.
+				ls.resetChainsyncResyncState(pending)
+
 				return fmt.Errorf(
 					"reconcile primary chain and ledger after over-K rollback: %w",
 					reconcileErr,
@@ -5172,7 +5180,7 @@ func (ls *LedgerState) handleEventChainsyncBlockHeaderWithPending(
 	admissionResolved := false
 	defer func() {
 		if !admissionResolved {
-			if e.peerHeaderHistoryReplay {
+			if eventtypes.IsReplay(e) {
 				ls.removePeerHeaderHistoryFrom(
 					connIdKey(e.ConnectionId),
 					e.Point,
@@ -7069,6 +7077,13 @@ func (ls *LedgerState) tryResolveForkPinned(
 				if errors.Is(reconcileErr, ErrRollbackExceedsMithrilBoundary) {
 					return true, ls.handleMithrilBoundaryRollback(e, pending)
 				}
+
+				// If reconciliation failed for another reason, then reset
+				// the resync state, so that the selected connection, queued
+				// headers and fork candidates do not outlive a primary
+				// chain the reconciliation may already have truncated.
+				ls.resetChainsyncResyncState(pending)
+
 				return false, fmt.Errorf(
 					"reconcile primary chain and ledger after over-K fork resolution: %w",
 					reconcileErr,

@@ -165,6 +165,202 @@ func downgradePParams(from int, params any) (any, error) {
 	}
 }
 
+// requireNoPendingPParamsUpdate returns nil only when the pre-Conway era
+// state shows no protocol-parameter update the ledger has yet to apply: no
+// current or future update proposals and no future parameters. Any state it
+// cannot read is an error, so the import never drops an update it did not see.
+//
+// ShelleyGovState = [proposals, futureProposals, curPParams, prevPParams,
+// futurePParams] (Cardano.Ledger.Shelley.Governance), with the proposals
+// ProposedPPUpdates maps and futurePParams the FuturePParams sum:
+// [0] NoPParamsUpdate, [1, pp] DefinitePParamsUpdate,
+// [2, maybe pp] PotentialPParamsUpdate. A potential update holding nothing is
+// solidified to NoPParamsUpdate by the ledger, so it counts as none.
+func requireNoPendingPParamsUpdate(
+	eraIndex int,
+	currentState []byte,
+) error {
+	_, _, _, nes, _, err := parseNewEpochStateHead(currentState)
+	if err != nil {
+		return fmt.Errorf(
+			"cannot establish that no protocol-parameter update is "+
+				"pending: %w", err,
+		)
+	}
+	govState, err := preConwayGovStateData(nes)
+	if err != nil {
+		return fmt.Errorf(
+			"cannot establish that no protocol-parameter update is "+
+				"pending: %w", err,
+		)
+	}
+	return checkNoPendingPParamsUpdate(eraIndex, govState)
+}
+
+// preConwayGovStateData returns the GovState of a NewEpochState's UTxOState.
+func preConwayGovStateData(nes [][]byte) ([]byte, error) {
+	ls, err := preConwayLedgerState(nes)
+	if err != nil {
+		return nil, err
+	}
+	utxoState, err := decodeRawArray(ls[1])
+	if err != nil {
+		return nil, fmt.Errorf("decoding UTxOState: %w", err)
+	}
+	if len(utxoState) < 4 {
+		return nil, fmt.Errorf("UTxOState has %d elements", len(utxoState))
+	}
+	return utxoState[3], nil
+}
+
+// preConwayLedgerState returns the elements of a NewEpochState's inner
+// LedgerState: [CertState, UTxOState, ...].
+func preConwayLedgerState(nes [][]byte) ([][]byte, error) {
+	es, err := decodeRawArray(nes[3])
+	if err != nil {
+		return nil, fmt.Errorf("decoding EpochState: %w", err)
+	}
+	if len(es) < 2 {
+		return nil, fmt.Errorf("EpochState has %d elements", len(es))
+	}
+	ls, err := decodeRawArray(es[1])
+	if err != nil {
+		return nil, fmt.Errorf("decoding inner LedgerState: %w", err)
+	}
+	if len(ls) < 2 {
+		return nil, fmt.Errorf("inner LedgerState has %d elements", len(ls))
+	}
+	return ls, nil
+}
+
+// decodeStrictRawArray is decodeRawArray for an element that must be a CBOR
+// array: a null or undefined, which decodeRawArray reads as empty, is an
+// error.
+func decodeStrictRawArray(data []byte) ([][]byte, error) {
+	if len(data) == 0 || data[0]>>5 != 4 {
+		return nil, errors.New("not a CBOR array")
+	}
+	return decodeRawArray(data)
+}
+
+// decodeStrictUint decodes an unsigned integer, refusing a null or undefined
+// that would otherwise decode to zero.
+func decodeStrictUint(data []byte, v *uint64) error {
+	if len(data) == 0 || data[0]>>5 != 0 {
+		return errors.New("not a CBOR unsigned integer")
+	}
+	_, err := cbor.Decode(data, v)
+	return err
+}
+
+func checkNoPendingPParamsUpdate(
+	eraIndex int,
+	govStateData []byte,
+) error {
+	const (
+		fieldProposals       = 0
+		fieldFutureProposals = 1
+		fieldFuturePParams   = 4
+	)
+	fields, err := decodeRawElements(govStateData)
+	if err != nil {
+		return fmt.Errorf(
+			"cannot establish that no protocol-parameter update is "+
+				"pending: decoding %s GovState: %w", EraName(eraIndex), err,
+		)
+	}
+	if len(fields) != fieldFuturePParams+1 {
+		return fmt.Errorf(
+			"cannot establish that no protocol-parameter update is "+
+				"pending: %s GovState has %d elements, expected 5",
+			EraName(eraIndex), len(fields),
+		)
+	}
+	for _, field := range []struct {
+		index int
+		name  string
+	}{
+		{fieldProposals, "update proposals"},
+		{fieldFutureProposals, "future update proposals"},
+	} {
+		entries, err := decodeMapEntries(fields[field.index])
+		if err != nil {
+			return fmt.Errorf(
+				"cannot establish that no protocol-parameter update is "+
+					"pending: decoding %s: %w", field.name, err,
+			)
+		}
+		if len(entries) > 0 {
+			return fmt.Errorf(
+				"a protocol-parameter update is pending: %d %s",
+				len(entries), field.name,
+			)
+		}
+	}
+	future, err := decodeStrictRawArray(fields[fieldFuturePParams])
+	if err != nil {
+		return fmt.Errorf(
+			"cannot establish that no protocol-parameter update is "+
+				"pending: decoding future parameters: %w", err,
+		)
+	}
+	if len(future) == 0 {
+		return errors.New(
+			"cannot establish that no protocol-parameter update is " +
+				"pending: future parameters are empty",
+		)
+	}
+	var tag uint64
+	if err := decodeStrictUint(future[0], &tag); err != nil {
+		return fmt.Errorf(
+			"cannot establish that no protocol-parameter update is "+
+				"pending: decoding future parameters tag: %w", err,
+		)
+	}
+	switch tag {
+	case 0:
+		if len(future) != 1 {
+			return fmt.Errorf(
+				"cannot establish that no protocol-parameter update is "+
+					"pending: future parameters tag 0 has %d elements",
+				len(future),
+			)
+		}
+		return nil
+	case 1:
+		return errors.New(
+			"a protocol-parameter update is pending: future parameters",
+		)
+	case 2:
+		if len(future) != 2 {
+			return fmt.Errorf(
+				"cannot establish that no protocol-parameter update is "+
+					"pending: potential future parameters has %d elements",
+				len(future),
+			)
+		}
+		maybe, err := decodeStrictRawArray(future[1])
+		if err != nil {
+			return fmt.Errorf(
+				"cannot establish that no protocol-parameter update is "+
+					"pending: decoding potential future parameters: %w", err,
+			)
+		}
+		if len(maybe) > 0 {
+			return errors.New(
+				"a protocol-parameter update is pending: " +
+					"potential future parameters",
+			)
+		}
+		return nil
+	default:
+		return fmt.Errorf(
+			"cannot establish that no protocol-parameter update is "+
+				"pending: unknown future parameters tag %d", tag,
+		)
+	}
+}
+
 func pparamsFieldIndexes(eraIndex int) (current int, previous int) {
 	if eraIndex >= EraConway {
 		return 3, 4
