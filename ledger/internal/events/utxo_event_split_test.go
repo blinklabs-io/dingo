@@ -23,7 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestSplitUtxoEventBoundsEveryPartAndKeepsEveryOutput(t *testing.T) {
+func TestSplitBoundsEveryPartAndKeepsEveryOutput(t *testing.T) {
 	t.Parallel()
 	evt := UtxoEvent{
 		Point: ocommon.Point{Slot: 7, Hash: bytes.Repeat([]byte{7}, 32)},

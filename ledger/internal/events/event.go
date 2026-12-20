@@ -126,9 +126,12 @@ type ChainsyncEvent struct {
 	// InvalidatePeerHeaderHistory removes this point and its dependent suffix
 	// from the ingress owner's observed-header ancestry.
 	InvalidatePeerHeaderHistory func()
-	// HistoryReplay identifies a buffered event whose history was
-	// recorded before it was detached from the replay queue.
-	HistoryReplay bool
+	// historyReplay identifies a buffered event whose history was
+	// recorded before it was detached from the replay queue. It is
+	// unexported so that only ledger, through Replay and IsReplay, can
+	// set or read it: the importers of ledger see the same fields as
+	// before the type moved here.
+	historyReplay bool
 	BlockNumber   uint64
 	Type          uint // Block or header type ID
 	Rollback      bool // Set to true for a Rollback event
@@ -137,6 +140,19 @@ type ChainsyncEvent struct {
 	// session, as on a fresh connection, so a rollback to a point our chain
 	// already holds moves only the peer's cursor.
 	SessionReopened bool
+}
+
+// Replay returns a copy of evt marked as a buffered header whose peer
+// history was recorded before the event was detached from the replay queue.
+func Replay(evt ChainsyncEvent) ChainsyncEvent {
+	evt.historyReplay = true
+
+	return evt
+}
+
+// IsReplay reports whether evt was marked by Replay.
+func IsReplay(evt ChainsyncEvent) bool {
+	return evt.historyReplay
 }
 
 // AwaitReplyEvent is emitted when a chainsync peer explicitly reports
