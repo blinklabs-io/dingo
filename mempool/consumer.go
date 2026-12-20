@@ -140,7 +140,7 @@ func (m *MempoolConsumer) NextTxUntil(
 		default:
 		}
 
-		step := m.peek(blocking)
+		step := m.stepCursor(blocking)
 
 		// Each kind is acted on with both locks released, so that no log
 		// line, metric or wait runs under the pool read lock.
@@ -194,13 +194,13 @@ func (m *MempoolConsumer) NextTxUntil(
 	}
 }
 
-// peek reads the pool at the cursor under the pool read lock and the cursor
+// stepCursor reads the pool at the cursor under the pool read lock and the cursor
 // lock, advances the cursor where the entry is passed over, and says what
 // NextTxUntil does next once both are released.
 //
 // Both locks are released by defer, so that a panic its caller recovers leaves
 // neither held: a held read lock would stop every pool writer.
-func (m *MempoolConsumer) peek(blocking bool) nextTxStep {
+func (m *MempoolConsumer) stepCursor(blocking bool) nextTxStep {
 	m.mempool.RLock()
 	defer m.mempool.RUnlock()
 	m.nextTxIdxMu.Lock()
@@ -429,27 +429,29 @@ func (m *MempoolConsumer) signalCacheSlotLocked() {
 	}
 }
 
-// nextTxKind says what NextTxUntil does after one look at the pool.
-type nextTxKind int
+type (
+	// nextTxKind says what NextTxUntil does after one look at the pool.
+	nextTxKind int
 
-// nextTxStep is what one look at the pool under both of NextTxUntil's locks
-// decided, for NextTxUntil to act on with both released.
-type nextTxStep struct {
-	// kind says what NextTxUntil does next.
-	kind nextTxKind
-	// tx is the transaction nextTxReturn returns, or nil.
-	tx *MempoolTransaction
-	// hash is the oversized transaction's hash, for nextTxOversized's log.
-	hash string
-	// size is the oversized body's length in bytes, for the same log.
-	size int
-	// limit is the consumer's cache byte budget, for the same log.
-	limit int64
-	// aggregateChanged fires when the shared relay budget changes, for
-	// nextTxCacheFull; nil when only a cache slot can free.
-	aggregateChanged <-chan struct{}
-	// subID is the admission subscription nextTxAwaitAdd unsubscribes.
-	subID event.EventSubscriberId
-	// added receives the admission nextTxAwaitAdd waits for.
-	added <-chan event.Event
-}
+	// nextTxStep is what one look at the pool under both of NextTxUntil's locks
+	// decided, for NextTxUntil to act on with both released.
+	nextTxStep struct {
+		// kind says what NextTxUntil does next.
+		kind nextTxKind
+		// tx is the transaction nextTxReturn returns, or nil.
+		tx *MempoolTransaction
+		// hash is the oversized transaction's hash, for nextTxOversized's log.
+		hash string
+		// size is the oversized body's length in bytes, for the same log.
+		size int
+		// limit is the consumer's cache byte budget, for the same log.
+		limit int64
+		// aggregateChanged fires when the shared relay budget changes, for
+		// nextTxCacheFull; nil when only a cache slot can free.
+		aggregateChanged <-chan struct{}
+		// subID is the admission subscription nextTxAwaitAdd unsubscribes.
+		subID event.EventSubscriberId
+		// added receives the admission nextTxAwaitAdd waits for.
+		added <-chan event.Event
+	}
+)

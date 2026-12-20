@@ -113,6 +113,14 @@ func TestMempool_APISubmitPanicDoesNotBlockNextSubmit(t *testing.T) {
 		t.Fatal("first API submit succeeded, want it rejected by its panic")
 	}
 
+	var held int
+	returnsWithin(t, "pool read after the first submit", func() {
+		held = len(m.Transactions())
+	})
+	if held != 0 {
+		t.Fatalf("pool holds %d transactions after a rejected submit", held)
+	}
+
 	// If the first submit's panic left a lock held, then this submit blocks on
 	// it, so that one bad submission would stop every later one. Stop is not
 	// deferred, because it would block on the same lock.

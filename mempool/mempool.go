@@ -508,9 +508,11 @@ type capacityChange struct {
 // there are none, the live pool order to commit against.
 type catchupWindow struct {
 	// delta is up to the round's cap of mutations recorded after the
-	// sequence number the round started from, and pending how many there
-	// are in all.
-	delta   []mempoolMutation
+	// sequence number the round started from.
+	delta []mempoolMutation
+
+	// pending is how many mutations were recorded after that sequence
+	// number, delta's cap notwithstanding.
 	pending int
 
 	// liveOrder is a copy of the pool's admission order and liveSeq the
@@ -2065,6 +2067,10 @@ const maxRevalidationCatchupRounds = 16
 // because the ledger moved under it.
 const maxAdmissionReconciles = 2
 
+// ErrValidationPanic marks an error that stands in for a panic raised while
+// validating a transaction.
+var ErrValidationPanic = errors.New("mempool: transaction validation panicked")
+
 // ErrPendingStateMoved is returned by AddTransaction when the ledger kept
 // publishing new state while the transaction was being admitted, so no
 // verdict was reached. It is not a rejection: the same transaction may be admitted
@@ -2395,6 +2401,7 @@ func (m *Mempool) rebuildOverlayAttempt(
 					appliedLookup,
 					removalVerdicts,
 				)
+
 				commit := rebuildCommit{
 					candidate:     candidate,
 					liveSeq:       window.liveSeq,
@@ -2515,8 +2522,10 @@ func (m *Mempool) readLiveOrder() ([]*MempoolTransaction, uint64) {
 
 // commitRebuild installs a caught-up rebuild under mutationMutex, if no
 // mutation landed since the catch-up read and the validation snapshot is
-// still current, then closes the mutation journal. mutationMutex is released
-// by defer, so that a panic its caller recovers leaves it free.
+// still current, then closes the mutation journal. When a mutation did land,
+// it returns at once with the journal still open, so that the next round
+// replays that mutation. mutationMutex is released by defer, so that a panic
+// its caller recovers leaves it free.
 func (m *Mempool) commitRebuild(
 	c rebuildCommit,
 	stillCurrent func() bool,
@@ -2723,33 +2732,6 @@ func (m *Mempool) revalidateAppliedTx(
 		return
 	}
 	candidate.add(at, tx, tmpTx)
-}
-
-// ErrValidationPanic marks an error that stands in for a panic raised while
-// validating a transaction.
-var ErrValidationPanic = errors.New("mempool: transaction validation panicked")
-
-// guardValidation runs fn and converts a panic it raises (a ledger rule or
-// Plutus evaluation bug) into an error wrapping ErrValidationPanic, so that a
-// bad transaction is rejected instead of crashing the node. Deferred frames
-// inside fn unwind first, releasing any locks and overlay state they took.
-//
-// completed, not recover()'s result, decides whether fn panicked: recover
-// returns nil for panic(nil) under GODEBUG=panicnil=1, which would otherwise
-// look like a normal return.
-func guardValidation(fn func() error) (err error) {
-	completed := false
-	defer func() {
-		if completed {
-			return
-		}
-		err = fmt.Errorf("%w: %v", ErrValidationPanic, recover())
-	}()
-
-	err = fn()
-	completed = true
-
-	return err
 }
 
 func (m *Mempool) withTxValidationSession(ctx context.Context,
@@ -3506,8 +3488,8 @@ func (m *Mempool) addTransactionAttempt(
 // readAdmission reads what an admission validates against: whether the pool
 // already holds the transaction, whether it fits, and the pending state less
 // any transactions it evicts. It holds the pool lock for its whole body and
-// releases it by defer, so that a panic in a transaction read its caller
-// recovers leaves the pool free.
+// releases it by defer, so that a panic raised while reading the transaction's
+// outputs, which its caller recovers, leaves the pool free.
 func (m *Mempool) readAdmission(
 	ctx context.Context,
 	txHash string,
@@ -3561,13 +3543,7 @@ func (m *Mempool) readAdmission(
 	if m.dag == nil && m.evictionWatermark > 0 &&
 		newSize > evictionThreshold {
 		targetBytes := max(int64(0), evictionThreshold-txSize)
-		evictedHashes := make(map[string]struct{})
-		var evictedBytes int64
-		for i := 0; i < len(m.transactions) &&
-			m.currentSizeBytes-evictedBytes > targetBytes; i++ {
-			evictedBytes += m.transactions[i].retainedBytes()
-			evictedHashes[m.transactions[i].Hash] = struct{}{}
-		}
+		evictedHashes := m.oldestOverTarget(targetBytes)
 
 		consumed, created, accounts := m.overlay.simulateRemoveBatch(
 			evictedHashes,
@@ -3593,6 +3569,22 @@ func (m *Mempool) readAdmission(
 		outputBytes: outputBytes,
 		txSize:      txSize,
 	}, nil
+}
+
+// oldestOverTarget returns the hashes of the oldest transactions whose
+// removal brings the pool down to targetBytes. The caller holds the pool
+// lock.
+func (m *Mempool) oldestOverTarget(targetBytes int64) map[string]struct{} {
+	evictedHashes := make(map[string]struct{})
+
+	var evictedBytes int64
+	for i := 0; i < len(m.transactions) &&
+		m.currentSizeBytes-evictedBytes > targetBytes; i++ {
+		evictedBytes += m.transactions[i].retainedBytes()
+		evictedHashes[m.transactions[i].Hash] = struct{}{}
+	}
+
+	return evictedHashes
 }
 
 func (m *Mempool) GetTransaction(txHash string) (MempoolTransaction, bool) {
@@ -4507,4 +4499,29 @@ func (m *Mempool) evictOldestLocked(
 		"current_size_bytes", m.currentSizeBytes,
 	)
 	return events
+}
+
+// guardValidation runs fn and converts a panic it raises into an error
+// wrapping ErrValidationPanic, so that a bad transaction is rejected instead
+// of crashing the node. The usual cause is a ledger rule or Plutus evaluation
+// bug, but it covers everything fn runs, the pool's own install step in a
+// commit callback included. Deferred frames inside fn unwind first,
+// releasing any locks and overlay state they took.
+//
+// completed, not recover()'s result, decides whether fn panicked: recover
+// returns nil for panic(nil) under GODEBUG=panicnil=1, which would otherwise
+// look like a normal return.
+func guardValidation(fn func() error) (err error) {
+	completed := false
+	defer func() {
+		if completed {
+			return
+		}
+		err = fmt.Errorf("%w: %v", ErrValidationPanic, recover())
+	}()
+
+	err = fn()
+	completed = true
+
+	return err
 }
