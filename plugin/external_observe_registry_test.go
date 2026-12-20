@@ -155,3 +155,46 @@ func TestSetMetricsRollbackKeepsCollectorsAnotherHostAdopted(t *testing.T) {
 	rollbackSecond()
 	require.False(t, registered(), "last host left the collectors registered")
 }
+
+// A counter child exists only once it has been touched, so a plugin that has
+// not failed yet would be absent from a dashboard; creating an instance
+// exports every lifecycle event and failure reason at zero.
+func TestNewExternalInstanceExportsZeroLifecycleSeries(t *testing.T) {
+	t.Parallel()
+
+	registry := prometheus.NewRegistry()
+	host := NewHost()
+	_, err := host.SetMetrics(registry)
+	require.NoError(t, err)
+	cfg := defaultExternalConfig()
+	cfg.Command = "unused"
+	cfg.RuntimeDir = h0(t)
+	inst, err := newExternalInstance(
+		host,
+		Descriptor{Capability: externalTestCapability, Name: "zero"},
+		cfg,
+		externalOptions{command: defaultCommand},
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = inst.cleanup() })
+
+	const name = "example.widget/zero"
+	for _, event := range []string{"launch", "negotiate", "ready", "failed"} {
+		v, ok := gatherValue(
+			t, registry, "dingo_plugin_lifecycle_events_total",
+			map[string]string{"plugin": name, "event": event},
+		)
+		require.True(t, ok, "event %s has no series", event)
+		require.Zero(t, v, event)
+	}
+	for _, reason := range []string{
+		"launch", "negotiate", "manifest", "config", "exit", "keepalive",
+	} {
+		v, ok := gatherValue(
+			t, registry, "dingo_plugin_failures_total",
+			map[string]string{"plugin": name, "reason": reason},
+		)
+		require.True(t, ok, "reason %s has no series", reason)
+		require.Zero(t, v, reason)
+	}
+}

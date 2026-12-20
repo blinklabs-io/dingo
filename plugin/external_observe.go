@@ -47,6 +47,16 @@ const (
 	reasonKeepalive = "keepalive"
 )
 
+var (
+	lifecycleEvents = []string{
+		eventLaunch, eventNegotiate, eventReady, eventFailed,
+	}
+	failureReasons = []string{
+		reasonLaunch, reasonNegotiate, reasonManifest, reasonConfig,
+		reasonExit, reasonKeepalive,
+	}
+)
+
 // hostMetrics are the host's own metrics about external plugins.
 type hostMetrics struct {
 	registerer prometheus.Registerer
@@ -166,6 +176,17 @@ func (h *Host) SetMetrics(reg prometheus.Registerer) (func(), error) {
 		defer shared.mu.Unlock()
 		release()
 	}), nil
+}
+
+// materialize creates the zero-valued series of a plugin, so an event or
+// failure that has not happened yet is exported as 0 instead of being absent.
+func (m *hostMetrics) materialize(plugin string) {
+	for _, event := range lifecycleEvents {
+		m.events.WithLabelValues(plugin, event)
+	}
+	for _, reason := range failureReasons {
+		m.failures.WithLabelValues(plugin, reason)
+	}
 }
 
 func (h *Host) hostMetrics() *hostMetrics {

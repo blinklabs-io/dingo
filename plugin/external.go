@@ -327,6 +327,9 @@ func newExternalInstance(
 	}
 	i.conn = conn
 	i.control = pluginrpc.NewControlClient(conn)
+	if m := host.hostMetrics(); m != nil {
+		m.materialize(i.name())
+	}
 	return i, nil
 }
 
