@@ -18,7 +18,6 @@ package migrations_test
 
 import (
 	"context"
-	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -37,22 +36,24 @@ func TestFileLockerRefusesDanglingSymlink(t *testing.T) {
 
 	dir := t.TempDir()
 	path := filepath.Join(dir, "metadata.sqlite.migrate.lock")
-	require.NoError(t, os.Symlink(filepath.Join(dir, "missing"), path))
+	missing := filepath.Join(dir, "missing")
+	require.NoError(t, os.Symlink(missing, path))
 
 	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 	defer cancel()
 
-	done := make(chan error, 1)
+	errs := make(chan error, 1)
 	go func() {
 		_, err := migrations.NewFileLocker(path).Acquire(ctx, nil)
-		done <- err
+		errs <- err
 	}()
 
 	select {
-	case err := <-done:
+	case err := <-errs:
 		require.Error(t, err)
-		require.False(t, errors.Is(err, context.DeadlineExceeded),
-			"Acquire returned the deadline, not a refusal: %v", err)
+		_, statErr := os.Lstat(missing)
+		require.ErrorIs(t, statErr, os.ErrNotExist)
+		require.NotErrorIs(t, err, context.DeadlineExceeded, "Acquire returned the deadline, not a refusal")
 	case <-time.After(2 * time.Second):
 		t.Fatal("Acquire ignored its context deadline on a dangling symlink")
 	}

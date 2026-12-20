@@ -33,7 +33,7 @@ import (
 // creates. The process umask clears bits of a created file's mode, so the
 // test sets umask 0 around the create. The umask is process-wide, so this
 // test is not parallel: Go holds parallel tests until every serial test has
-// finished, and the deferred restore runs before any of them resumes.
+// finished, and the restore after Acquire runs before any of them resumes.
 func TestFileLockerCreatesLockWithMode0640(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "metadata.sqlite.migrate.lock")
 
@@ -147,7 +147,7 @@ func TestFileLockerRefusesNamedPipe(t *testing.T) {
 }
 
 // TestFileLockerReportsUnreadableLock proves Acquire returns the open error
-// for an existing lock file the process cannot read, and does not recreate it.
+// for an existing lock file the process cannot read.
 func TestFileLockerReportsUnreadableLock(t *testing.T) {
 	t.Parallel()
 

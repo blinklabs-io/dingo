@@ -33,8 +33,9 @@ import (
 // read and write, group read, none for anyone else. A group shares the data
 // directory, and its members must open the lock file. They fall back to a
 // read-only open, because flock needs no write access on a local file system,
-// so read access is enough and write is not granted. The process umask can
-// clear bits of it.
+// so read access is enough and write is not granted.
+//
+// The process umask can clear bits of it.
 const lockFileMode = 0o640
 
 type fileLocker struct {
@@ -136,12 +137,12 @@ func openLockFile(ctx context.Context, path string) (*os.File, error) {
 			return file, err
 		}
 
-		info, lerr := os.Lstat(path)
-		if lerr != nil {
-			if errors.Is(lerr, os.ErrNotExist) {
+		info, statErr := os.Lstat(path)
+		if statErr != nil {
+			if errors.Is(statErr, os.ErrNotExist) {
 				continue
 			}
-			return nil, lerr
+			return nil, statErr
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
 			return nil, fmt.Errorf(
