@@ -924,13 +924,13 @@ func requireWholeLedgerState(state *RawLedgerState) error {
 	return nil
 }
 
-// validateImportState parses and checks the consensus inputs the import
-// phases consume, so that a malformed one fails the import before any phase
-// persists state. It holds nothing it parses: the phases parse again, which
-// trades CPU for not keeping the cert state, stake snapshots and governance
-// state in memory throughout the UTxO import.
-func validateImportState(cfg ImportConfig) error {
-	state := cfg.State
+// validateStateContents parses and checks the inputs of state that need
+// neither the node configuration nor the database: the tip hash, nonces,
+// operational certificate counters, blocks made, certificate state, stake
+// snapshots and active pool distribution. The import runs it before its first
+// write, and parseSnapshotData runs it for a pre-Conway state, where a refusal
+// must be known before a bootstrap chooses import over a ledger replay.
+func validateStateContents(state *RawLedgerState) error {
 	if n := len(state.Tip.BlockHash); n != lcommon.Blake2b256Size {
 		return fmt.Errorf(
 			"tip hash has %d bytes, expected %d", n, lcommon.Blake2b256Size,
@@ -990,6 +990,19 @@ func validateImportState(cfg ImportConfig) error {
 				return fmt.Errorf("parsing active pool distribution: %w", err)
 			}
 		}
+	}
+	return nil
+}
+
+// validateImportState parses and checks the consensus inputs the import
+// phases consume, so that a malformed one fails the import before any phase
+// persists state. It holds nothing it parses: the phases parse again, which
+// trades CPU for not keeping the cert state, stake snapshots and governance
+// state in memory throughout the UTxO import.
+func validateImportState(cfg ImportConfig) error {
+	state := cfg.State
+	if err := validateStateContents(state); err != nil {
+		return err
 	}
 	if state.GovStateData != nil && state.EraIndex >= EraConway {
 		if _, _, err := parseImportedGovState(cfg); err != nil {
@@ -2420,37 +2433,34 @@ func seedImportedRewardBasis(
 	return txn.Commit()
 }
 
-func seedImportedNonMyopicState(
-	cfg ImportConfig,
+// decodeImportedNonMyopic decodes EpochState's NonMyopic, [likelihoods,
+// rewardPot], into the per-pool likelihood rows of epoch and the reward pot.
+func decodeImportedNonMyopic(
+	data cbor.RawMessage,
 	epoch uint64,
-	slot uint64,
-	txn ledgerdb.Txn,
-) error {
-	if len(cfg.State.NonMyopicData) == 0 {
-		return nil
-	}
-	items, err := decodeRawArray(cfg.State.NonMyopicData)
+) ([]*models.RewardPoolLikelihood, uint64, error) {
+	items, err := decodeRawArray(data)
 	if err != nil {
-		return fmt.Errorf("decode imported non-myopic state: %w", err)
+		return nil, 0, fmt.Errorf("decode imported non-myopic state: %w", err)
 	}
 	if len(items) != 2 {
-		return fmt.Errorf(
+		return nil, 0, fmt.Errorf(
 			"decode imported non-myopic state: got %d fields, want 2",
 			len(items),
 		)
 	}
 	var likelihoods map[gledger.Blake2b224][]float32
 	if _, err := cbor.Decode(items[0], &likelihoods); err != nil {
-		return fmt.Errorf("decode imported pool likelihoods: %w", err)
+		return nil, 0, fmt.Errorf("decode imported pool likelihoods: %w", err)
 	}
 	var rewardPot uint64
 	if _, err := cbor.Decode(items[1], &rewardPot); err != nil {
-		return fmt.Errorf("decode imported non-myopic reward pot: %w", err)
+		return nil, 0, fmt.Errorf("decode imported non-myopic reward pot: %w", err)
 	}
 	pools := make([]*models.RewardPoolLikelihood, 0, len(likelihoods))
 	for key, values := range likelihoods {
 		if len(values) != rewardlikelihood.SampleCount {
-			return fmt.Errorf(
+			return nil, 0, fmt.Errorf(
 				"decode imported likelihood for pool %x: got %d samples, want %d",
 				key.Bytes(),
 				len(values),
@@ -2459,7 +2469,7 @@ func seedImportedNonMyopicState(
 		}
 		encoded, err := rewardlikelihood.Encode(values)
 		if err != nil {
-			return fmt.Errorf(
+			return nil, 0, fmt.Errorf(
 				"decode imported likelihood for pool %x: %w",
 				key.Bytes(),
 				err,
@@ -2467,7 +2477,7 @@ func seedImportedNonMyopicState(
 		}
 		performance, err := rewardlikelihood.Performance(values)
 		if err != nil {
-			return fmt.Errorf(
+			return nil, 0, fmt.Errorf(
 				"decode imported likelihood for pool %x: %w",
 				key.Bytes(),
 				err,
@@ -2479,6 +2489,24 @@ func seedImportedNonMyopicState(
 			LogWeights:          encoded,
 			PerformanceEstimate: performance,
 		})
+	}
+	return pools, rewardPot, nil
+}
+
+func seedImportedNonMyopicState(
+	cfg ImportConfig,
+	epoch uint64,
+	slot uint64,
+	txn ledgerdb.Txn,
+) error {
+	if len(cfg.State.NonMyopicData) == 0 {
+		return nil
+	}
+	pools, rewardPot, err := decodeImportedNonMyopic(
+		cfg.State.NonMyopicData, epoch,
+	)
+	if err != nil {
+		return err
 	}
 	if err := cfg.LedgerDB.SaveRewardLikelihoodState(
 		&models.RewardLikelihoodState{

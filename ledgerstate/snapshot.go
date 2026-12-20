@@ -167,7 +167,43 @@ func parseSnapshotData(data []byte) (*RawLedgerState, error) {
 		result.OpCertCounters = nonces.OpCertCounters
 	}
 
+	// The import parses the deferred payloads only once a bootstrap has
+	// chosen it over a ledger replay, so a pre-Conway state that would fail
+	// there is refused here, while a bootstrap can still replay it.
+	if result.EraIndex < EraConway {
+		if err := validatePreConwayContents(result); err != nil {
+			return nil, fmt.Errorf(
+				"%w (current era %s): %w",
+				ErrPreConwaySnapshotUnsupported,
+				EraName(result.EraIndex), err,
+			)
+		}
+	}
+
 	return result, nil
+}
+
+// validatePreConwayContents runs the import's checks that need neither the
+// node configuration nor the database, including its refusal of era bounds
+// that could not be extracted, and decodes the NonMyopic the import
+// otherwise reads only after its first write.
+func validatePreConwayContents(state *RawLedgerState) error {
+	if state.EraBoundsWarning != nil {
+		return fmt.Errorf(
+			"extracting era bounds: %w", state.EraBoundsWarning,
+		)
+	}
+	if err := validateStateContents(state); err != nil {
+		return err
+	}
+	if len(state.NonMyopicData) > 0 {
+		if _, _, err := decodeImportedNonMyopic(
+			state.NonMyopicData, state.Epoch,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // parseCurrentEra decodes the current era wrapper and extracts the

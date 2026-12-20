@@ -171,17 +171,53 @@ func babbageSnapshotDataBlocks(
 	nested, utxoHD bool,
 ) []byte {
 	t.Helper()
+	return babbageSnapshotDataParts(
+		t, govState, certState, blocksPrev, babbageEpochParts{},
+		nested, utxoHD,
+	)
+}
+
+// babbageEpochParts overrides the EpochState's stake snapshots and NonMyopic;
+// a nil part is an empty one in its exact shape.
+type babbageEpochParts struct {
+	snapShots any
+	nonMyopic any
+}
+
+// babbageSnapshotDataParts is babbageSnapshotDataBlocks with the given
+// EpochState parts.
+func babbageSnapshotDataParts(
+	t *testing.T,
+	govState []byte,
+	certState cbor.RawMessage,
+	blocksPrev any,
+	parts babbageEpochParts,
+	nested, utxoHD bool,
+) []byte {
+	t.Helper()
 	emptyMap := map[uint64]uint64{}
 	tip := []any{[]any{uint64(1000), uint64(7), make([]byte, 32)}}
 	utxoState := []any{
 		emptyMap, uint64(2_000_000), uint64(0),
 		cbor.RawMessage(govState), emptyMap,
 	}
+	snapShots := parts.snapShots
+	if snapShots == nil {
+		snapShots = []any{
+			[]any{emptyMap, emptyMap},
+			[]any{emptyMap, emptyMap},
+			[]any{emptyMap, emptyMap},
+		}
+	}
+	nonMyopic := parts.nonMyopic
+	if nonMyopic == nil {
+		nonMyopic = []any{emptyMap, uint64(0)}
+	}
 	epochState := []any{
 		[]any{uint64(10), uint64(20)},
 		[]any{cbor.RawMessage(certState), utxoState},
-		[]any{[]any{emptyMap, emptyMap}, emptyMap, emptyMap},
-		[]any{emptyMap, []any{uint64(0), uint64(0)}},
+		snapShots,
+		nonMyopic,
 	}
 	nes := []any{uint64(77), blocksPrev, emptyMap, epochState}
 	bound := []any{uint64(0), uint64(0), uint64(0)}

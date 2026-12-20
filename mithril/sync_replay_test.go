@@ -520,3 +520,25 @@ func TestSyncReplaysLedgerWhenCleanBabbageStateIsPastTheTip(t *testing.T) {
 	require.Equal(t, 1, calls)
 	require.Equal(t, uint64(1000), result.LedgerSlot)
 }
+
+// A fresh bootstrap of a Babbage state whose certificate state the import
+// cannot read replays the ledger: the state is refused while preparing, before
+// the sync chooses import, rather than by the import itself.
+func TestSyncReplaysLedgerWhenBabbageCertStateIsUnreadable(t *testing.T) {
+	t.Parallel()
+	_, certifiedHash := validImmutableFiles(t, 1000)
+	var calls int
+	var dirs []string
+	// The accounts UMap is an array, but its credential map is not a map.
+	accounts := []any{uint64(5), map[uint64]uint64{}}
+	_, result, err := syncOverRefusedState(t, replayFixtureOptions{
+		state: babbageLedgerStateWith(
+			t, 1000, certifiedHash, false, accounts,
+		),
+		replay: stubReplay(t, &calls, &dirs, 1000),
+	})
+	require.NoError(t, err,
+		"an unreadable Babbage certificate state must fall back to a replay")
+	require.Equal(t, 1, calls)
+	require.Equal(t, uint64(1000), result.LedgerSlot)
+}

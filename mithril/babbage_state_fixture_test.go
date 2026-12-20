@@ -88,7 +88,23 @@ func babbageLedgerState(
 	withGenDelegs bool,
 ) []byte {
 	t.Helper()
+	return babbageLedgerStateWith(t, slot, hash, withGenDelegs, nil)
+}
+
+// babbageLedgerStateWith is babbageLedgerState with the given accounts UMap;
+// nil is an empty one.
+func babbageLedgerStateWith(
+	t *testing.T,
+	slot uint64,
+	hash []byte,
+	withGenDelegs bool,
+	accounts any,
+) []byte {
+	t.Helper()
 	emptyMap := map[uint64]uint64{}
+	if accounts == nil {
+		accounts = []any{emptyMap, emptyMap}
+	}
 	var genDelegs any = emptyMap
 	if withGenDelegs {
 		key, err := cbor.Encode(babbageGenesisKey)
@@ -99,7 +115,7 @@ func babbageLedgerState(
 		genDelegs = cbor.RawMessage(entry)
 	}
 	dState, err := cbor.Encode([]any{
-		[]any{emptyMap, emptyMap},
+		accounts,
 		emptyMap,
 		genDelegs,
 		[]any{emptyMap, emptyMap, uint64(0), uint64(0)},
