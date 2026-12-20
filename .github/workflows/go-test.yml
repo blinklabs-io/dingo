@@ -225,7 +225,7 @@ jobs:
         # POSTGRES_PASSWORD / MYSQL_DSN and friends and t.Skip when unset.
         # gate (services) and gate (race) cover the rest on the merged commit.
         if: steps.detect.outputs.run-ci == 'true'
-        run: go test -tags dingo_extra_plugins -ldflags="-s -w" -timeout 30m ./...
+        run: go test -tags 'dingo_extra_plugins dingo_debug' -ldflags="-s -w" -timeout 30m ./...
       # The root ./... stops at sdk/go.mod.
       - name: go-test (sdk)
         if: steps.detect.outputs.run-ci == 'true'
@@ -349,13 +349,13 @@ jobs:
         # about 11 GiB, so the second command runs them at the default -p.
         # Each package runs once.
         run: >-
-          go test -v -tags dingo_extra_plugins -ldflags="-s -w" -race
+          go test -v -tags 'dingo_extra_plugins dingo_debug' -ldflags="-s -w" -race
           -gcflags='modernc.org/...=-d=checkptr=0'
           -timeout 40m -p 1 ./ledger ./ouroboros ./internal/node
           ./database/ledgerdb/badgerutxo
-          && go list -tags dingo_extra_plugins ./...
+          && go list -tags 'dingo_extra_plugins dingo_debug' ./...
           | grep -vxE 'github.com/blinklabs-io/dingo/(ledger|ouroboros|internal/node|database/ledgerdb/badgerutxo)'
-          | xargs go test -v -tags dingo_extra_plugins -ldflags="-s -w" -race
+          | xargs go test -v -tags 'dingo_extra_plugins dingo_debug' -ldflags="-s -w" -race
           -gcflags='modernc.org/...=-d=checkptr=0' -timeout 60m
       - name: go-test-race (sdk)
         working-directory: sdk
@@ -549,7 +549,7 @@ jobs:
         # The tagged build is a superset of each package's plain tests, so
         # the step below skips these four packages.
         run: >-
-          go test -tags 'dingo_extra_plugins dingo_db_integration'
+          go test -tags 'dingo_extra_plugins dingo_db_integration dingo_debug'
           ./database/plugin/metadata/sqlstore
           ./database/plugin/metadata/postgres
           ./database/plugin/metadata/mysql
@@ -569,7 +569,7 @@ jobs:
             output="$(mktemp)"
             trap 'rm -f "$output"' EXIT
             STORAGE_EMULATOR_HOST="$DINGO_TEST_GCS_ENDPOINT" \
-              go test -json -tags dingo_extra_plugins -timeout 10m \
+              go test -json -tags 'dingo_extra_plugins dingo_debug' -timeout 10m \
               -run "$pattern" "$package" | tee "$output"
             for test_name in "$@"; do
               if ! jq -s -e --arg test "$test_name" \
@@ -608,13 +608,13 @@ jobs:
             if grep -qsE "$pattern" "$dir"/*_test.go; then
               pkgs+=("$pkg")
             fi
-          done < <(go list -tags dingo_extra_plugins -f '{{.ImportPath}} {{.Dir}}' ./...)
+          done < <(go list -tags 'dingo_extra_plugins dingo_debug' -f '{{.ImportPath}} {{.Dir}}' ./...)
           if (( ${#pkgs[@]} == 0 )); then
             echo "no service-backed packages found" >&2
             exit 1
           fi
           printf '%s\n' "${pkgs[@]}"
-          go test -v -tags dingo_extra_plugins -ldflags="-s -w" -timeout 60m "${pkgs[@]}"
+          go test -v -tags 'dingo_extra_plugins dingo_debug' -ldflags="-s -w" -timeout 60m "${pkgs[@]}"
       - name: runner-probe-end
         if: always()
         run: python3 .github/scripts/runner-probe.py end
