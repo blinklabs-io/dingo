@@ -26,6 +26,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/chain"
 	nodeconsensus "github.com/blinklabs-io/dingo/consensus"
+	"github.com/blinklabs-io/dingo/consensus/praos"
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/internal/leiosheader"
@@ -682,8 +683,9 @@ func (n *Node) newPoolForger(
 
 	// Create block broadcaster for synchronous local chain adoption.
 	broadcaster := &blockBroadcaster{
-		chain:  n.chainManager.PrimaryChain(),
-		logger: n.config.logger,
+		chain:     n.chainManager.PrimaryChain(),
+		logger:    n.config.logger,
+		consensus: n.selectedConsensusProvider(),
 	}
 
 	// Create the leader election component
@@ -1033,8 +1035,9 @@ var (
 // local chain admission. Block proposals are requests, not notifications, so
 // they must not wait in the asynchronous EventBus while the chain advances.
 type blockBroadcaster struct {
-	chain  *chain.Chain
-	logger *slog.Logger
+	chain     *chain.Chain
+	logger    *slog.Logger
+	consensus nodeconsensus.Provider
 }
 
 func (b *blockBroadcaster) AddBlock(ctx context.Context,
@@ -1047,7 +1050,18 @@ func (b *blockBroadcaster) AddBlock(ctx context.Context,
 	if b.chain == nil {
 		return errors.New("chain unavailable")
 	}
-	if err := b.chain.AddLocalBlockIfHeaderCurrent(ctx, block); err != nil {
+	if err := b.chain.AddLocalBlockIfHeaderCurrent(
+		ctx,
+		block,
+		b.queuedPeerPreferred,
+	); err != nil {
+		if errors.Is(err, chain.ErrLocalBlockNotPreferred) {
+			return fmt.Errorf(
+				"chain rejected proposed block: %w: %w",
+				forging.ErrForgedBlockLostSelection,
+				err,
+			)
+		}
 		return fmt.Errorf("chain rejected proposed block: %w", err)
 	}
 
@@ -1059,6 +1073,40 @@ func (b *blockBroadcaster) AddBlock(ctx context.Context,
 	)
 
 	return nil
+}
+
+// queuedPeerPreferred reports whether chain selection strictly prefers the
+// in-flight peer block, whose verified header is queued one block past the
+// selected tip, over the locally forged block at the same height. Both select
+// views come from the headers themselves, as in tryResolveFork's comparison,
+// so the decision reads no store and takes no ledger lock (the chain mutex is
+// held). The registered consensus providers (Praos and Tachys) compare in
+// process without I/O. A tie keeps the local block, as the reference node
+// keeps the chain it has already selected.
+func (b *blockBroadcaster) queuedPeerPreferred(
+	peer gledger.BlockHeader,
+	local gledger.Block,
+) bool {
+	provider := b.consensus
+	if provider == nil {
+		provider = nodeconsensus.NewPraosProvider()
+	}
+	peerTip := ochainsync.Tip{
+		Point:       ocommon.NewPoint(peer.SlotNumber(), peer.Hash().Bytes()),
+		BlockNumber: peer.BlockNumber(),
+	}
+	localTip := ochainsync.Tip{
+		Point:       ocommon.NewPoint(local.SlotNumber(), local.Hash().Bytes()),
+		BlockNumber: local.BlockNumber(),
+	}
+	peerView, _ := praos.GetPraosTiebreakerView(peer)
+	localView, _ := praos.GetPraosTiebreakerView(local.Header())
+	return provider.CompareTips(
+		peerTip,
+		localTip,
+		peerView,
+		localView,
+	) == praos.ChainABetter
 }
 
 // stakeDistributionAdapter adapts ledger.LedgerState to leader.StakeDistributionProvider.

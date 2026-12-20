@@ -1103,23 +1103,67 @@ func (c *Chain) addLocalBlock(
 }
 
 // AddLocalBlockIfHeaderCurrent adds a locally forged block only while the
-// crypto-verified header frontier still equals the selected block tip. The
-// check and block admission run under the same chain lock, so a peer header
-// cannot arrive between them and then be discarded by the local block.
+// crypto-verified header frontier equals the selected block tip, or is exactly
+// one block past it at a slot the local block has reached: a single peer block
+// whose body is still in flight, which the local block then competes with at
+// the same height. The check and block admission run under the same chain
+// lock, so a further peer header cannot arrive between them and then be
+// discarded by the local block. The frontier rule matches the forger's
+// headerFrontierInFlight, which this package cannot import.
+//
+// Admitting the local block discards the queued peer header, after which the
+// peer's body no longer fits the tip. The in-flight case therefore hands that
+// header to chain selection first: peerPreferred receives the queued peer
+// header and the local block, and reports whether chain selection strictly
+// prefers the peer. If it does, the local block is refused and the header
+// stays queued, so its body extends the chain when it arrives, and the
+// refusal also matches ErrLocalBlockNotPreferred. A nil peerPreferred refuses
+// the in-flight case. peerPreferred runs under the chain lock, so it must not
+// read the store or take other locks.
 func (c *Chain) AddLocalBlockIfHeaderCurrent(
 	ctx context.Context,
 	block ledger.Block,
+	peerPreferred func(ledger.BlockHeader, ledger.Block) bool,
 ) error {
-	return c.addLocalBlock(
+	// Set only inside the admit predicate, which runs synchronously on this
+	// goroutine under the chain lock.
+	lostSelection := false
+	err := c.addLocalBlock(
 		ctx, block,
 		func() bool {
 			headerTip, ok := c.verifiedHeaderTip()
-			return ok &&
-				headerTip.BlockNumber == c.currentTip.BlockNumber &&
+			if !ok {
+				return false
+			}
+			if headerTip.BlockNumber == c.currentTip.BlockNumber &&
 				headerTip.Point.Slot == c.currentTip.Point.Slot &&
-				bytes.Equal(headerTip.Point.Hash, c.currentTip.Point.Hash)
+				bytes.Equal(headerTip.Point.Hash, c.currentTip.Point.Hash) {
+				return true
+			}
+			if len(c.currentTip.Point.Hash) == 0 ||
+				headerTip.BlockNumber != c.currentTip.BlockNumber+1 ||
+				headerTip.Point.Slot <= c.currentTip.Point.Slot ||
+				headerTip.Point.Slot > block.SlotNumber() {
+				return false
+			}
+			// verifiedHeaderTip walked the queue from the selected tip, so
+			// the frontier one block past it is the first queued header.
+			peer := c.headers[0].header
+			if peerPreferred == nil || peer == nil {
+				return false
+			}
+			lostSelection = peerPreferred(peer, block)
+			return !lostSelection
 		},
 	)
+	if lostSelection && errors.Is(err, ErrBlockAddNotAdmitted) {
+		return fmt.Errorf(
+			"%w: %w",
+			ErrBlockAddNotAdmitted,
+			ErrLocalBlockNotPreferred,
+		)
+	}
+	return err
 }
 
 // AddLocalBlockDeferred adds a locally forged block exactly like AddLocalBlock
