@@ -2776,16 +2776,15 @@ func TestChainsyncForkBeyondForecastHorizonEnforcesClockSkew(t *testing.T) {
 
 	atSkew := fork
 	atSkew.ArrivalTime = onsetArrival.Add(-defaultHeaderClockSkew)
-	require.NoError(t, ls.CheckChainsyncHeaderClockSkew(t.Context(), atSkew),
-		"exactly at the permitted skew")
+	settled, err := ls.CheckChainsyncHeaderClockSkew(t.Context(), atSkew)
+	require.NoError(t, err, "exactly at the permitted skew")
+	require.True(t, settled)
 
 	beyond := fork
 	beyond.ArrivalTime = onsetArrival.Add(-defaultHeaderClockSkew - time.Nanosecond)
-	require.ErrorIs(
-		t,
-		ls.CheckChainsyncHeaderClockSkew(t.Context(), beyond),
-		ErrChainsyncHeaderExceedsClockSkew,
-	)
+	settled, err = ls.CheckChainsyncHeaderClockSkew(t.Context(), beyond)
+	require.ErrorIs(t, err, ErrChainsyncHeaderExceedsClockSkew)
+	require.True(t, settled)
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -2816,10 +2815,12 @@ func TestAwaitObserverHeaderHorizonEnforcesClockSkewOnceOnsetKnown(
 		slot:             90,
 		covered:          covered,
 	}
-	require.NoError(t, ls.CheckChainsyncHeaderClockSkew(
+	settled, err := ls.CheckChainsyncHeaderClockSkew(
 		t.Context(),
 		futureHeaderEvent(90, onset.Add(-time.Hour)),
-	), "an unplaceable slot is deferred")
+	)
+	require.NoError(t, err, "an unplaceable slot is deferred")
+	require.False(t, settled, "an unplaceable slot is not settled")
 
 	covered.Store(true)
 	for _, tc := range []struct {

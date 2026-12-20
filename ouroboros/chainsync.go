@@ -2478,9 +2478,11 @@ func (o *Ouroboros) chainsyncClientRollForwardAt(
 		// A header beyond the permitted clock skew ends the connection, so it
 		// is refused before the session history, the idle-proof observer, or
 		// anything else records it.
+		skewSettled := true
 		if o.chainsyncHeaderClockSkew != nil {
 			skewCtx, cancelSkew := chainsyncAdmissionContext(ctx)
-			skewErr := o.chainsyncHeaderClockSkew(skewCtx, ledger.ChainsyncEvent{
+			var skewErr error
+			skewSettled, skewErr = o.chainsyncHeaderClockSkew(skewCtx, ledger.ChainsyncEvent{
 				ConnectionId: ctx.ConnectionId,
 				ArrivalTime:  arrivalTime,
 				Point:        ocommon.NewPoint(blockSlot, blockHash),
@@ -2519,20 +2521,35 @@ func (o *Ouroboros) chainsyncClientRollForwardAt(
 				)
 				return fmt.Errorf("chainsync: %w", slotErr)
 			}
-			o.chainsyncState.RecordClientRollForward(
-				ctx.ConnectionId,
-				clientSession,
-				ocommon.NewPoint(blockSlot, blockHash),
-				v.Era().Id,
-				chain.IsByronBoundaryHeader(v),
-				o.chainsyncHeaderHistoryLimit,
-			)
 		}
-		if o.config.ChainsyncObserveRollForward != nil {
-			o.config.ChainsyncObserveRollForward(
-				ctx.ConnectionId,
-				ocommon.NewPoint(blockSlot, blockHash),
-			)
+		// A header whose slot the ledger cannot place yet may still turn out to
+		// exceed the permitted skew once admission or the observer horizon wait
+		// learns its onset, so it is recorded only after one of them clears it.
+		recordPending := true
+		recordHeader := func() {
+			if !recordPending {
+				return
+			}
+			recordPending = false
+			if o.chainsyncState != nil {
+				o.chainsyncState.RecordClientRollForward(
+					ctx.ConnectionId,
+					clientSession,
+					ocommon.NewPoint(blockSlot, blockHash),
+					v.Era().Id,
+					chain.IsByronBoundaryHeader(v),
+					o.chainsyncHeaderHistoryLimit,
+				)
+			}
+			if o.config.ChainsyncObserveRollForward != nil {
+				o.config.ChainsyncObserveRollForward(
+					ctx.ConnectionId,
+					ocommon.NewPoint(blockSlot, blockHash),
+				)
+			}
+		}
+		if skewSettled {
+			recordHeader()
 		}
 		defer o.csjObserveHeaderSent(ctx.ConnectionId)()
 		_, span := tracing.StartHeader(
@@ -2782,6 +2799,7 @@ func (o *Ouroboros) chainsyncClientRollForwardAt(
 			if err != nil || !admitted {
 				return err
 			}
+			recordHeader()
 			if o.recordHeldChainsyncTip(ctx.ConnectionId, tip) {
 				return ochainsync.ErrStopSyncProcess
 			}
@@ -2797,10 +2815,14 @@ func (o *Ouroboros) chainsyncClientRollForwardAt(
 				}
 				return err
 			}
+			recordHeader()
 			if o.recordHeldChainsyncTip(ctx.ConnectionId, tip) {
 				return ochainsync.ErrStopSyncProcess
 			}
 		}
+		// Neither wait ran for this connection, so nothing has cleared the
+		// header yet.
+		recordHeader()
 		// Verify header crypto (VRF/KES and, once local state has caught up,
 		// leader eligibility) before this header is allowed to influence
 		// Genesis chain-selection density or corroboration. Without this

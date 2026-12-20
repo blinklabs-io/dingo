@@ -5793,31 +5793,36 @@ func headerClockSkewError(slot uint64, earlyBy time.Duration) error {
 
 // CheckChainsyncHeaderClockSkew returns ErrChainsyncHeaderExceedsClockSkew
 // when e's header arrived more than the permitted clock skew before its slot
-// onset, and nil otherwise. It only reads: it waits for nothing and changes no
-// state, so the ChainSync client can run it before recording the header
-// anywhere. Whenever the slot clock resolves the slot onset the bound applies,
-// including to a header whose peer chain forks before the local tip and is
-// forecast from there. Only a header whose slot the ledger cannot place yet
-// returns nil, because AwaitChainsyncHeaderAdmission and
-// AwaitObserverHeaderHorizon apply the same bound once the horizon allows.
+// onset. It only reads: it waits for nothing and changes no state, so the
+// ChainSync client can run it before recording the header anywhere. Whenever
+// the slot clock resolves the slot onset the bound applies, including to a
+// header whose peer chain forks before the local tip and is forecast from
+// there.
+//
+// The result reports whether the skew question is settled. It is false only
+// for a header whose slot the ledger cannot place yet: AwaitChainsyncHeaderAdmission
+// and AwaitObserverHeaderHorizon apply the same bound once the horizon allows,
+// so the caller must not record the header until one of them has cleared it.
+// An event without an arrival time or slot clock is not subject to the bound
+// and is settled.
 func (ls *LedgerState) CheckChainsyncHeaderClockSkew(
 	_ context.Context,
 	e ChainsyncEvent,
-) error {
+) (bool, error) {
 	if e.ArrivalTime.IsZero() || ls.slotClock == nil || e.BlockHeader == nil {
-		return nil
+		return true, nil
 	}
 	headerSlot := e.BlockHeader.SlotNumber()
 	slotTime, err := ls.slotClock.SlotToTime(headerSlot)
 	if err != nil {
 		//nolint:nilerr // Admission resolves or rejects an unplaceable slot.
-		return nil
+		return false, nil
 	}
 	earlyBy := slotTime.Sub(e.ArrivalTime)
 	if earlyBy <= defaultHeaderClockSkew {
-		return nil
+		return true, nil
 	}
-	return headerClockSkewError(headerSlot, earlyBy)
+	return true, headerClockSkewError(headerSlot, earlyBy)
 }
 
 // AwaitChainsyncHeaderAdmission enforces the Ouroboros ChainSync future-header
@@ -5964,7 +5969,8 @@ func (ls *LedgerState) AwaitObserverHeaderHorizon(
 			}
 			// The onset may only have become known during the wait, after
 			// the ingress precheck deferred the header.
-			return ls.CheckChainsyncHeaderClockSkew(ctx, e)
+			_, err := ls.CheckChainsyncHeaderClockSkew(ctx, e)
+			return err
 		}
 		if !parked {
 			parked = true

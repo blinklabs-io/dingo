@@ -22326,26 +22326,33 @@ func TestCheckChainsyncHeaderClockSkewBoundaries(t *testing.T) {
 	ls := newFutureHeaderTestLedger(t, systemStart)
 	onset := systemStart.Add(102 * time.Second)
 
-	require.NoError(t, ls.CheckChainsyncHeaderClockSkew(
+	settled, err := ls.CheckChainsyncHeaderClockSkew(
 		t.Context(),
 		futureHeaderEvent(102, onset.Add(-defaultHeaderClockSkew)),
-	), "exactly at the permitted skew")
-	err := ls.CheckChainsyncHeaderClockSkew(
+	)
+	require.NoError(t, err, "exactly at the permitted skew")
+	require.True(t, settled)
+	settled, err = ls.CheckChainsyncHeaderClockSkew(
 		t.Context(),
 		futureHeaderEvent(102, onset.Add(-defaultHeaderClockSkew-time.Nanosecond)),
 	)
 	require.ErrorIs(t, err, ErrChainsyncHeaderExceedsClockSkew)
-	require.NoError(t, ls.CheckChainsyncHeaderClockSkew(
+	require.True(t, settled)
+	settled, err = ls.CheckChainsyncHeaderClockSkew(
 		t.Context(),
 		futureHeaderEvent(102, time.Time{}),
-	), "synthetic event without arrival")
+	)
+	require.NoError(t, err, "synthetic event without arrival")
+	require.True(t, settled)
 
 	ls.slotClock.provider = pastHorizonSlotTimeProvider{
 		SlotTimeProvider: ls.slotClock.provider,
 		rejectedSlot:     102,
 	}
-	require.NoError(t, ls.CheckChainsyncHeaderClockSkew(
+	settled, err = ls.CheckChainsyncHeaderClockSkew(
 		t.Context(),
 		futureHeaderEvent(102, onset.Add(-time.Hour)),
-	), "a slot past the horizon is left to admission")
+	)
+	require.NoError(t, err, "a slot past the horizon is left to admission")
+	require.False(t, settled, "a slot past the horizon is not settled")
 }

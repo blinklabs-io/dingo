@@ -1163,8 +1163,8 @@ func TestChainsyncFarFutureHeaderIsRefusedBeforeRecording(t *testing.T) {
 	o.chainsyncHeaderClockSkew = func(
 		context.Context,
 		ledger.ChainsyncEvent,
-	) error {
-		return ledger.ErrChainsyncHeaderExceedsClockSkew
+	) (bool, error) {
+		return true, ledger.ErrChainsyncHeaderExceedsClockSkew
 	}
 
 	header := newTestBlockHeader(100, 1, 0xaa)
@@ -1182,6 +1182,111 @@ func TestChainsyncFarFutureHeaderIsRefusedBeforeRecording(t *testing.T) {
 	_, recorded := state.ClientProtocolPoint(connID)
 	require.False(t, recorded, "header was recorded before skew admission")
 	require.Zero(t, observed, "idle-proof observer saw a refused header")
+}
+
+// A header whose slot the ledger cannot place yet is not recorded in the
+// session history or reported to the idle-proof observer until admission or the
+// observer horizon wait has cleared it, so a refusal there leaves no trace.
+func TestChainsyncUnplacedHeaderRecordedOnlyAfterClearance(t *testing.T) {
+	t.Parallel()
+
+	type fixture struct {
+		o        *Ouroboros
+		state    *dchainsync.State
+		connID   ouroboros.ConnectionId
+		observed *int
+	}
+	newFixture := func(
+		t *testing.T,
+		ingress bool,
+		gate func(context.Context, ledger.ChainsyncEvent) error,
+	) fixture {
+		t.Helper()
+		bus := event.NewEventBus(nil, nil)
+		t.Cleanup(bus.Close)
+		state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
+		connID := newTestConnId("127.0.0.1:6000", "10.0.0.1:3001")
+		require.True(t, state.AddClientConnId(connID))
+		observed := new(int)
+		o := newOuroboros(OuroborosConfig{
+			EventBus: bus,
+			ChainsyncIngressEligible: func(ouroboros.ConnectionId) bool {
+				return ingress
+			},
+			ChainsyncObserveRollForward: func(
+				ouroboros.ConnectionId,
+				ocommon.Point,
+			) {
+				*observed++
+			},
+		})
+		o.chainsyncState = state
+		o.chainsyncHeaderClockSkew = func(
+			context.Context,
+			ledger.ChainsyncEvent,
+		) (bool, error) {
+			return false, nil
+		}
+		if ingress {
+			o.chainsyncHeaderAdmission = func(
+				ctx context.Context,
+				e ledger.ChainsyncEvent,
+			) (bool, error) {
+				return true, gate(ctx, e)
+			}
+		} else {
+			o.chainsyncObserverHorizonWait = gate
+		}
+		return fixture{o: o, state: state, connID: connID, observed: observed}
+	}
+	roll := func(f fixture) error {
+		header := newTestBlockHeader(100, 1, 0xaa)
+		return f.o.chainsyncClientRollForwardAt(
+			ochainsync.CallbackContext{ConnectionId: f.connID},
+			0,
+			header,
+			ochainsync.Tip{
+				Point:       ocommon.NewPoint(100, header.Hash().Bytes()),
+				BlockNumber: 1,
+			},
+			time.Now(),
+		)
+	}
+
+	for _, ingress := range []bool{true, false} {
+		name := "observer"
+		if ingress {
+			name = "ingress"
+		}
+		t.Run(name+" refused leaves no record", func(t *testing.T) {
+			t.Parallel()
+			f := newFixture(t, ingress, func(
+				context.Context,
+				ledger.ChainsyncEvent,
+			) error {
+				return ledger.ErrChainsyncHeaderExceedsClockSkew
+			})
+			require.ErrorIs(
+				t, roll(f), ledger.ErrChainsyncHeaderExceedsClockSkew,
+			)
+			_, recorded := f.state.ClientProtocolPoint(f.connID)
+			require.False(t, recorded, "header recorded before clearance")
+			require.Zero(t, *f.observed, "observer saw an uncleared header")
+		})
+		t.Run(name+" cleared is recorded", func(t *testing.T) {
+			t.Parallel()
+			f := newFixture(t, ingress, func(
+				context.Context,
+				ledger.ChainsyncEvent,
+			) error {
+				return nil
+			})
+			_ = roll(f)
+			_, recorded := f.state.ClientProtocolPoint(f.connID)
+			require.True(t, recorded, "cleared header was not recorded")
+			require.Equal(t, 1, *f.observed)
+		})
+	}
 }
 
 func TestFutureHeaderResyncCoalescesEarliestOnset(t *testing.T) {
