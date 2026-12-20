@@ -563,7 +563,8 @@ Mithril bootstrap authenticates an imported ledger state and establishes a
 trust boundary. Imported state must be complete for the supported era before
 network execution continues. A partially imported set is marked and cannot
 be served as a completed ledger state. Conway and later states import, and
-so does a Babbage state holding no pending effect the import does not read.
+so does a Babbage state holding no pending effect the import does not read
+and whose genesis delegates are those of the Shelley genesis.
 When the snapshot's ledger state cannot be imported because it is any other
 pre-Conway state, a fresh
 bootstrap rebuilds the ledger by replaying the snapshot's certified immutable

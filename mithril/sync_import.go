@@ -174,11 +174,9 @@ func deleteImportProgress(db *database.Database, txn *database.Txn) error {
 // A state later than immutableTipSlot is passed over for an older one, and
 // when the tree holds no older one the error is ErrLedgerStateTooRecent. The
 // ancillary signature does not change that: a state is loaded only where the
-// blocks behind it are in the ImmutableDB. When the newest state is a
-// pre-Conway one the import refuses (Shelley through Alonzo, or a Babbage one
-// with a pending effect), the error also wraps
-// ErrPreConwaySnapshotUnsupported, since a fresh bootstrap replaces that state
-// by a replay wherever it lies.
+// blocks behind it are in the ImmutableDB. When the newest state is any
+// pre-Conway one, the error also wraps ErrPreConwaySnapshotUnsupported, since
+// a fresh bootstrap replaces that state by a replay wherever it lies.
 func selectLedgerStateSnapshot(
 	logger *slog.Logger,
 	result *BootstrapResult,
@@ -295,8 +293,8 @@ func isPreConwayState(
 // requireGenesisDelegates refuses a pre-Conway state whose genesis delegates
 // are not those of the Shelley genesis in nodeCfg: the import records no
 // genesis delegation certificate, so the ledger would take the wrong set. With
-// no node configuration there is nothing to compare with, and a state that
-// has delegates is refused. The error wraps
+// no node configuration there is no genesis delegate either, so only a state
+// with no delegates passes. The error wraps
 // ledgerstate.ErrPreConwaySnapshotUnsupported.
 func requireGenesisDelegates(
 	state *ledgerstate.RawLedgerState,
@@ -306,6 +304,9 @@ func requireGenesisDelegates(
 		return nil
 	}
 	if nodeCfg == nil || nodeCfg.ShelleyGenesis() == nil {
+		if len(state.GenDelegs) == 0 {
+			return nil
+		}
 		return fmt.Errorf(
 			"%w: the genesis delegates differ from the Shelley genesis: "+
 				"no Shelley genesis to compare with",

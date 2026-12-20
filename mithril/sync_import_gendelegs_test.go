@@ -79,3 +79,21 @@ func TestSnapshotBackfillRefusesRedelegatedGenesisKeysBeforeWriting(
 	require.ErrorContains(t, err, "genesis delegates differ")
 	requireEmptyDB(t, db)
 }
+
+// A pre-Conway state with no genesis delegates needs no Shelley genesis to
+// compare with: it is refused without one only when it has delegates.
+func TestRequireGenesisDelegatesEmptyWithoutNodeConfig(t *testing.T) {
+	t.Parallel()
+	state := &ledgerstate.RawLedgerState{
+		EraIndex:  ledgerstate.EraBabbage,
+		GenDelegs: map[string]ledgerstate.GenesisDelegate{},
+	}
+	require.NoError(t, requireGenesisDelegates(state, nil))
+	state.GenDelegs["aa"] = ledgerstate.GenesisDelegate{
+		Delegate: []byte{1}, VRF: []byte{2},
+	}
+	require.ErrorIs(
+		t, requireGenesisDelegates(state, nil),
+		ledgerstate.ErrPreConwaySnapshotUnsupported,
+	)
+}
