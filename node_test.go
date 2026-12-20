@@ -293,6 +293,126 @@ func TestNewAllowsUnauthenticatedPublicAPI(t *testing.T) {
 	})
 }
 
+func TestNewRegistersExternalPluginMetrics(t *testing.T) {
+	t.Parallel()
+	cardanoCfg := newNodeTestCardanoNodeCfg(t)
+	registry := prometheus.NewRegistry()
+	node, err := New(NewConfig(
+		WithDatabasePath(t.TempDir()),
+		WithNetwork("devnet"),
+		WithCardanoNodeConfig(cardanoCfg),
+		WithNetworkMagic(cardanoCfg.ShelleyGenesis().NetworkMagic),
+		WithPrometheusRegistry(registry),
+		WithListeners(ListenerConfig{
+			ListenNetwork: "tcp",
+			ListenAddress: "127.0.0.1:0",
+		}),
+		WithShutdownTimeout(5*time.Second),
+	))
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, node.Stop()) })
+
+	// The plugin host registered its lifecycle counter on the node's registry
+	// under chain and network const labels, so a second collector with the
+	// same descriptor is refused as a duplicate.
+	err = registry.Register(prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			ConstLabels: prometheus.Labels{
+				"chain": "cardano", "network": "devnet",
+			},
+			Name: "dingo_plugin_lifecycle_events_total",
+			Help: "External plugin lifecycle events by plugin and event.",
+		},
+		[]string{"plugin", "event"},
+	))
+	require.ErrorAs(t, err, new(prometheus.AlreadyRegisteredError))
+}
+
+// A plugin metrics registration failure ends New before the EventBus, whose
+// workers nothing could stop, is created.
+func TestNewDoesNotStartTheEventBusWhenPluginMetricsFail(t *testing.T) {
+	t.Parallel()
+	cardanoCfg := newNodeTestCardanoNodeCfg(t)
+	registry := prometheus.NewRegistry()
+	require.NoError(t, registry.Register(prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "dingo_plugin_lifecycle_events_total",
+			Help: "External plugin lifecycle events by plugin and event.",
+		},
+		[]string{"plugin", "event"},
+	)))
+	node, err := New(NewConfig(
+		WithDatabasePath(t.TempDir()),
+		WithCardanoNodeConfig(cardanoCfg),
+		WithNetworkMagic(cardanoCfg.ShelleyGenesis().NetworkMagic),
+		WithPrometheusRegistry(registry),
+		WithListeners(ListenerConfig{
+			ListenNetwork: "tcp",
+			ListenAddress: "127.0.0.1:0",
+		}),
+		WithShutdownTimeout(5*time.Second),
+	))
+	require.ErrorContains(t, err, "register plugin metrics")
+	require.Nil(t, node)
+
+	// The bus registers its collectors when it is created, so a registry
+	// that still accepts one of its names never saw a bus.
+	require.NoError(t, registry.Register(prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{Name: "event_subscribers", Help: "x"},
+		[]string{"type", "kind"},
+	)))
+}
+
+// An EventBus registration failure after the plugin host registered its
+// metrics leaves neither the plugin collectors nor the node's own registered.
+func TestNewEventBusMetricsFailureLeavesPluginMetricsUnregistered(
+	t *testing.T,
+) {
+	t.Parallel()
+	cardanoCfg := newNodeTestCardanoNodeCfg(t)
+	registry := prometheus.NewRegistry()
+	require.NoError(t, registry.Register(prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "event_delivery_blocked_total",
+			Help: "conflicting caller collector",
+		},
+	)))
+	node, err := New(NewConfig(
+		WithDatabasePath(t.TempDir()),
+		WithNetwork("devnet"),
+		WithCardanoNodeConfig(cardanoCfg),
+		WithNetworkMagic(cardanoCfg.ShelleyGenesis().NetworkMagic),
+		WithPrometheusRegistry(registry),
+		WithListeners(ListenerConfig{
+			ListenNetwork: "tcp",
+			ListenAddress: "127.0.0.1:0",
+		}),
+		WithShutdownTimeout(5*time.Second),
+	))
+	require.ErrorContains(t, err, "register event bus metrics")
+	require.Nil(t, node)
+
+	// The node registers under chain and network const labels. The probes
+	// carry the same ones, so a leftover collector collides with them.
+	consts := prometheus.Labels{"chain": "cardano", "network": "devnet"}
+	require.NoError(t, registry.Register(prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			ConstLabels: consts,
+			Name:        "dingo_plugin_lifecycle_events_total",
+			Help:        "External plugin lifecycle events by plugin and event.",
+		},
+		[]string{"plugin", "event"},
+	)), "failed construction left the lifecycle counter registered")
+	require.NoError(t, registry.Register(prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			ConstLabels: consts,
+			Name:        "dingo_plugin_failures_total",
+			Help:        "External plugin failures by plugin and reason.",
+		},
+		[]string{"plugin", "reason"},
+	)), "failed construction left the failures counter registered")
+}
+
 // TestChainsyncConfigCarriesLimitOnPatience pins the composition the live
 // restore/truncate rebuild shares with Run: the configured Limit on Patience
 // and the Genesis gate that decides when it applies.
