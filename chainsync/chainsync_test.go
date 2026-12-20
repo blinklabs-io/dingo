@@ -1994,3 +1994,113 @@ func TestObservedHeader_LateCallbackDoesNotResurrectHistory(t *testing.T) {
 		"a late callback must not recreate observed history after disconnect",
 	)
 }
+
+// A chain-selection decision for a client that has not delivered a header yet
+// is refused, but the client must become active once its first header arrives
+// because the selector will not publish the same selection again.
+func TestPendingSelectionActivatesOnFirstHeader(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		deliver func(s *chainsync.State, c ouroboros.ConnectionId)
+	}{
+		{
+			name: "admitted tip",
+			deliver: func(s *chainsync.State, c ouroboros.ConnectionId) {
+				p := ocommon.NewPoint(10, []byte("h"))
+				s.UpdateClientTipWithoutDedup(
+					c, p, ochainsync.Tip{Point: p},
+				)
+			},
+		},
+		{
+			name: "recorded delivery",
+			deliver: func(s *chainsync.State, c ouroboros.ConnectionId) {
+				s.RecordClientDelivery(c, ocommon.NewPoint(10, []byte("h")))
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s := newTestState(
+				t, newTestEventBus(t), chainsync.DefaultConfig(),
+			)
+			conn := newTestConnId(1)
+			require.True(t, s.AddClientConnId(conn))
+
+			require.False(t, s.TrySetClientConnId(conn))
+			require.Nil(t, s.GetClientConnId())
+
+			tc.deliver(s, conn)
+			active := s.GetClientConnId()
+			require.NotNil(t, active, "first header must activate selection")
+			require.Equal(t, conn, *active)
+		})
+	}
+}
+
+func TestPendingSelectionIsSupersededOrDropped(t *testing.T) {
+	t.Parallel()
+	deliver := func(s *chainsync.State, c ouroboros.ConnectionId) {
+		p := ocommon.NewPoint(10, []byte("h"))
+		s.UpdateClientTipWithoutDedup(c, p, ochainsync.Tip{Point: p})
+	}
+	setup := func(t *testing.T) (
+		*chainsync.State, ouroboros.ConnectionId, ouroboros.ConnectionId,
+	) {
+		s := newTestState(t, newTestEventBus(t), chainsync.DefaultConfig())
+		a, b := newTestConnId(1), newTestConnId(2)
+		require.True(t, s.AddClientConnId(a))
+		require.True(t, s.AddClientConnId(b))
+		require.False(t, s.TrySetClientConnId(a))
+		return s, a, b
+	}
+
+	t.Run("later decision supersedes", func(t *testing.T) {
+		t.Parallel()
+		s, a, b := setup(t)
+		deliver(s, b)
+		require.True(t, s.TrySetClientConnId(b))
+		deliver(s, a)
+		require.Equal(t, &b, s.GetClientConnId())
+	})
+	t.Run("refused later decision drops pending", func(t *testing.T) {
+		t.Parallel()
+		s, a, b := setup(t)
+		require.False(t, s.TrySetClientConnId(b))
+		deliver(s, a)
+		require.Nil(t, s.GetClientConnId())
+		deliver(s, b)
+		require.Equal(t, &b, s.GetClientConnId())
+	})
+	t.Run("removed client", func(t *testing.T) {
+		t.Parallel()
+		s, a, _ := setup(t)
+		s.RemoveClientConnId(a)
+		s.AddClientConnId(a)
+		deliver(s, a)
+		require.Nil(t, s.GetClientConnId())
+	})
+	t.Run("cleared selection", func(t *testing.T) {
+		t.Parallel()
+		s, a, _ := setup(t)
+		s.ClearClientConnId(a)
+		deliver(s, a)
+		require.Nil(t, s.GetClientConnId())
+	})
+	t.Run("observability only", func(t *testing.T) {
+		t.Parallel()
+		s, a, _ := setup(t)
+		s.SetClientObservabilityOnly(a, true)
+		deliver(s, a)
+		require.Nil(t, s.GetClientConnId())
+	})
+	t.Run("does not displace active", func(t *testing.T) {
+		t.Parallel()
+		s, a, b := setup(t)
+		deliver(s, b)
+		s.SetClientConnId(b)
+		deliver(s, a)
+		require.Equal(t, &b, s.GetClientConnId())
+	})
+}
