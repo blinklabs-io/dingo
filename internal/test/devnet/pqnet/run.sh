@@ -21,7 +21,7 @@
 #   ./run.sh [-d DIR] [-p BASE_PORT] [-t SECONDS] [-q 0|1] [-l 0|1] [-V 0|1]
 #            [-r RATE] [-f COEFF] [-k K] [-e SLOTS] [-b BYTES] [-m BYTES]
 #            [-B BINDIR] [-K SLOTS] [-R PERIOD] [-C 0|1] [-o 0|1] [-T 0|1|2]
-#            [-X BYTES] [-W WORKERS] [-N LANES] [-Z 0|1]
+#            [-X BYTES] [-W WORKERS] [-N LANES] [-Z 0|1] [-A LEAF]
 #
 #   -q 1|0  post-quantum (default 1) or classical VRF, KES and OpCert
 #   -l 0|1  Leios off (default 0) or on
@@ -101,6 +101,11 @@
 #           signature) or the hashed compact variant (1, 1755 bytes), which
 #           the genesis selects for every pool, the forged headers and the
 #           rotation keys. 1 needs -q 1.
+#   -A LEAF KES leaf signature scheme: fn-dsa-512 (default) or ml-dsa-44. With
+#           -C 0 the KES is Sum6KES over that leaf (ml-dsa-44: 5364-byte
+#           signature); with -C 1 it is the hashed compact variant (ml-dsa-44:
+#           3924 bytes). The choice is recorded as kes_scheme and kes_leaf in
+#           run.json. ml-dsa-44 needs -q 1.
 #   -o 0|1  operational certificate reuse: off (default 0) or on. On sets the
 #           genesis pqCrypto.opcertReuse flag, so the header issuer is the pool
 #           key hash and a header carries the cold key and signature only when
@@ -144,6 +149,7 @@ BIN_DIR=""
 SLOTS_PER_KES_PERIOD=100
 ROTATE_KES_PERIOD=0
 COMPACT_KES=0
+KES_LEAF=fn-dsa-512
 OPCERT_REUSE=0
 TACHYS=0
 MAX_BLOCK_BODY_SIZE=0
@@ -161,7 +167,7 @@ COMPRESS_LOGS=0
 SCRAPE_INTERVAL=10
 SAMPLE_INTERVAL=5
 
-while getopts "d:p:t:q:l:V:r:f:k:e:b:m:B:K:R:C:o:T:X:W:N:Z:M:L:E:H:O:PS:G:" opt; do
+while getopts "d:p:t:q:l:V:r:f:k:e:b:m:B:K:R:C:A:o:T:X:W:N:Z:M:L:E:H:O:PS:G:" opt; do
 	case "${opt}" in
 	d) RUN_DIR="${OPTARG}" ;;
 	p) BASE_PORT="${OPTARG}" ;;
@@ -179,6 +185,7 @@ while getopts "d:p:t:q:l:V:r:f:k:e:b:m:B:K:R:C:o:T:X:W:N:Z:M:L:E:H:O:PS:G:" opt;
 	K) SLOTS_PER_KES_PERIOD="${OPTARG}" ;;
 	R) ROTATE_KES_PERIOD="${OPTARG}" ;;
 	C) COMPACT_KES="${OPTARG}" ;;
+	A) KES_LEAF="${OPTARG}" ;;
 	o) OPCERT_REUSE="${OPTARG}" ;;
 	T) TACHYS="${OPTARG}" ;;
 	X) MAX_BLOCK_BODY_SIZE="${OPTARG}" ;;
@@ -234,11 +241,23 @@ if [[ "${COMPACT_KES}" == 1 && "${PQ}" != 1 ]]; then
 	echo "run.sh: -C 1 needs -q 1" >&2
 	exit 2
 fi
-KES_SCHEME_NAME=sum6-fn-dsa-512
-KES_SCHEME_FLAG=""
+if [[ "${KES_LEAF}" != fn-dsa-512 && "${KES_LEAF}" != ml-dsa-44 ]]; then
+	echo "run.sh: -A takes fn-dsa-512 or ml-dsa-44" >&2
+	exit 2
+fi
+if [[ "${KES_LEAF}" == ml-dsa-44 && "${PQ}" != 1 ]]; then
+	echo "run.sh: -A ml-dsa-44 needs -q 1" >&2
+	exit 2
+fi
+KES_SCHEME_NAME="sum6-${KES_LEAF}"
 if [[ "${COMPACT_KES}" == 1 ]]; then
-	KES_SCHEME_NAME=hashed-compact-sum6-fn-dsa-512
-	KES_SCHEME_FLAG=hashed-compact-sum6-fn-dsa-512
+	KES_SCHEME_NAME="hashed-compact-${KES_SCHEME_NAME}"
+fi
+# The default scheme is the generator's empty -kes value, which leaves
+# pqCrypto.kes out of the genesis.
+KES_SCHEME_FLAG="${KES_SCHEME_NAME}"
+if [[ "${KES_SCHEME_NAME}" == sum6-fn-dsa-512 ]]; then
+	KES_SCHEME_FLAG=""
 fi
 if [[ "${OPCERT_REUSE}" != 0 && "${OPCERT_REUSE}" != 1 ]]; then
 	echo "run.sh: -o takes 0 or 1" >&2
@@ -494,6 +513,7 @@ write_run_json() {
   "leios": $(as_bool "${LEIOS}"),
   "leios_votes": "${LEIOS_VOTES_NAME}",
   "kes_scheme": "${KES_SCHEME_NAME}",
+  "kes_leaf": "${KES_LEAF}",
   "opcert_reuse": $(as_bool "${OPCERT_REUSE}"),
   "tachys": "${TACHYS_NAME}",
   "tx_rate": ${RATE},

@@ -1145,6 +1145,14 @@ rejected. Without the flag the genesis has no `kes` field and headers are
 unchanged. `run.json` records the scheme as `kes_scheme`, and `pqcompare`
 reports it with the signature size.
 
+`-A ml-dsa-44` replaces the FN-DSA-512 leaf of either KES scheme with an
+ML-DSA-44 leaf (default `fn-dsa-512`), so `-C` keeps its meaning: `-A ml-dsa-44
+-C 0` is Sum6KES with a 5364-byte signature and `-A ml-dsa-44 -C 1` is the
+hashed compact variant with 3924 bytes (a 2420-byte leaf signature, the
+1312-byte leaf key and six 32-byte hashes). The genesis `pqCrypto.kes` value
+is `sum6-ml-dsa-44` or `hashed-compact-sum6-ml-dsa-44`, and `run.json` records
+`kes_scheme` and `kes_leaf`. It needs `-q 1`.
+
 `-T 1|2` runs Tachys, the CIP-0177 public leader schedule, in place of Praos:
 the nodes start with `--consensus tachys` (`-T 1`) or `--consensus
 tachys-vrffree` (`-T 2`), `-f` defaults to 1, and every slot has one leader

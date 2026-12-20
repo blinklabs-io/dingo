@@ -26,9 +26,11 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/blinklabs-io/bursa"
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/ledger/forging"
 	"github.com/blinklabs-io/dingo/ledger/leios"
+	"github.com/blinklabs-io/gouroboros/kes"
 	"github.com/blinklabs-io/gouroboros/pqcrypto"
 	"github.com/stretchr/testify/require"
 )
@@ -458,6 +460,60 @@ func TestGenerateHashedCompactKESWritesGenesisAndKeysNodesCanLoad(t *testing.T) 
 			filepath.Join(dir, "opcert.cert"),
 		), dir)
 		require.NoError(t, creds.ValidateOpCert(), dir)
+	}
+}
+
+func TestGenerateMLDSA44KESWritesGenesisAndKeysNodesCanLoad(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		alg    pqcrypto.AlgID
+		scheme kes.SumScheme
+	}{
+		"sum6-ml-dsa-44": {pqcrypto.AlgSum6KESMLDSA44, kes.Sum6MLDSA44},
+		"hashed-compact-sum6-ml-dsa-44": {
+			pqcrypto.AlgHashedCompactSum6KESMLDSA44, kes.HashedCompactSum6MLDSA44,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			out := t.TempDir()
+			cfg := testConfig(out, true, false)
+			cfg.kesScheme = name
+			cfg.rotateKESPeriod = 40
+			require.NoError(t, generate(cfg))
+
+			shelley, _ := shelleyParams(t, out)
+			gate, ok := shelley["pqCrypto"].(map[string]any)
+			require.True(t, ok)
+			require.Equal(t, name, gate["kes"])
+
+			nodeCfg, err := cardano.NewCardanoNodeConfigFromFile(
+				filepath.Join(out, "config", "config.json"),
+			)
+			require.NoError(t, err)
+			pq := nodeCfg.PQConfig()
+			require.Equal(t, tc.alg, pq.KESAlgorithm())
+
+			keys := filepath.Join(out, "keys", "pool1")
+			for _, dir := range []string{keys, filepath.Join(keys, "rotate")} {
+				creds := forging.NewPoolCredentials()
+				t.Cleanup(creds.Close)
+				require.NoError(t, creds.LoadPQFromFiles(
+					pq,
+					filepath.Join(keys, "vrf.skey"),
+					filepath.Join(dir, "kes.skey"),
+					filepath.Join(dir, "opcert.cert"),
+				), dir)
+				require.NoError(t, creds.ValidateOpCert(), dir)
+			}
+			raw, err := os.ReadFile(filepath.Join(keys, "kes.skey"))
+			require.NoError(t, err)
+			var kf bursa.KeyFile
+			require.NoError(t, json.Unmarshal(raw, &kf))
+			_, data, err := bursa.ParsePQKESSigningKeyFile(kf)
+			require.NoError(t, err)
+			require.Len(t, data, tc.scheme.SecretKeySize())
+		})
 	}
 }
 

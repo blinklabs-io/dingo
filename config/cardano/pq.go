@@ -41,6 +41,8 @@ type pqCryptoGenesis struct {
 const (
 	pqKESSum6FNDSA512        = "sum6-fn-dsa-512"
 	pqKESHashedCompactSum6FN = "hashed-compact-sum6-fn-dsa-512"
+	pqKESSum6MLDSA44         = "sum6-ml-dsa-44"
+	pqKESHashedCompactSum6ML = "hashed-compact-sum6-ml-dsa-44"
 )
 
 func parsePQKES(name string) (pqcrypto.AlgID, error) {
@@ -49,12 +51,18 @@ func parsePQKES(name string) (pqcrypto.AlgID, error) {
 		return pqcrypto.AlgSum6KESFNDSA512, nil
 	case pqKESHashedCompactSum6FN:
 		return pqcrypto.AlgHashedCompactSum6KESFNDSA512, nil
+	case pqKESSum6MLDSA44:
+		return pqcrypto.AlgSum6KESMLDSA44, nil
+	case pqKESHashedCompactSum6ML:
+		return pqcrypto.AlgHashedCompactSum6KESMLDSA44, nil
 	default:
 		return 0, fmt.Errorf(
-			"pqCrypto kes %q is not supported, want %q or %q",
+			"pqCrypto kes %q is not supported, want %q, %q, %q or %q",
 			name,
 			pqKESSum6FNDSA512,
 			pqKESHashedCompactSum6FN,
+			pqKESSum6MLDSA44,
+			pqKESHashedCompactSum6ML,
 		)
 	}
 }

@@ -183,6 +183,18 @@ func TestPQKESSchemeReadFromShelleyGenesis(t *testing.T) {
 	)
 }
 
+func TestPQKESSchemeReadsMLDSA44Names(t *testing.T) {
+	t.Parallel()
+	for name, want := range map[string]pqcrypto.AlgID{
+		"sum6-ml-dsa-44":                pqcrypto.AlgSum6KESMLDSA44,
+		"hashed-compact-sum6-ml-dsa-44": pqcrypto.AlgHashedCompactSum6KESMLDSA44,
+	} {
+		cfg, err := loadConfigWithShelleyOverrides(t, pqGenesisWithKES(name))
+		require.NoError(t, err, name)
+		require.Equal(t, want, cfg.PQConfig().KESAlgorithm(), name)
+	}
+}
+
 func TestPQKESSchemeRejectsUnknownScheme(t *testing.T) {
 	t.Parallel()
 	_, err := loadConfigWithShelleyOverrides(t, pqGenesisWithKES("sum7"))

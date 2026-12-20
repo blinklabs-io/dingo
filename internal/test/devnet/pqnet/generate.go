@@ -100,8 +100,8 @@ type config struct {
 	// in either mode.
 	maxBlockBodySize uint64
 	// kesScheme selects the KES scheme of the pools' hot keys and headers:
-	// empty for Sum6KES-FN-DSA-512, kesHashedCompact for the hashed compact
-	// variant. It needs pq.
+	// empty for Sum6KES-FN-DSA-512, otherwise a key of kesSchemes. It needs
+	// pq.
 	kesScheme string
 	// rotateKESPeriod, when non-zero, also writes each pool a second KES key
 	// and an operational certificate with issue number 1 starting at this
@@ -115,6 +115,15 @@ type config struct {
 // kesHashedCompact is the -kes value, and the genesis pqCrypto.kes value, that
 // selects the hashed compact KES scheme.
 const kesHashedCompact = "hashed-compact-sum6-fn-dsa-512"
+
+// kesSchemes maps the -kes value, which is also the genesis pqCrypto.kes
+// value, to its KES scheme. The empty value is Sum6KES-FN-DSA-512.
+var kesSchemes = map[string]kes.SumScheme{
+	"sum6-fn-dsa-512":               kes.Sum6FNDSA512,
+	kesHashedCompact:                kes.HashedCompactSum6FNDSA512,
+	"sum6-ml-dsa-44":                kes.Sum6MLDSA44,
+	"hashed-compact-sum6-ml-dsa-44": kes.HashedCompactSum6MLDSA44,
+}
 
 // The -tachys values. Both give every slot a leader chosen from the public
 // stake distribution. tachysVRF keeps the VRF certificate in headers as
@@ -140,7 +149,7 @@ func generate(cfg config) error {
 	if cfg.pools < 1 {
 		return errors.New("-pools must be at least 1")
 	}
-	if cfg.kesScheme != "" && cfg.kesScheme != kesHashedCompact {
+	if _, ok := kesSchemes[cfg.kesScheme]; cfg.kesScheme != "" && !ok {
 		return fmt.Errorf("-kes %q is not supported", cfg.kesScheme)
 	}
 	if cfg.kesScheme != "" && !cfg.pq {
@@ -300,8 +309,8 @@ func writeModePoolKeys(
 ) (*poolKeys, error) {
 	if cfg.pq {
 		scheme := kes.Sum6FNDSA512
-		if cfg.kesScheme == kesHashedCompact {
-			scheme = kes.HashedCompactSum6FNDSA512
+		if s, ok := kesSchemes[cfg.kesScheme]; ok {
+			scheme = s
 		}
 		return writePoolKeys(
 			root, paramsSeed, scheme, account, dir, cfg.rotateKESPeriod,

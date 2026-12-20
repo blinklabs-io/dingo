@@ -138,6 +138,10 @@ func (m runMeta) kesScheme() (string, int) {
 	switch {
 	case !m.PQ:
 		return "Sum6KES-Ed25519", kes.CardanoKesSignatureSize
+	case m.KESScheme == "sum6-ml-dsa-44":
+		return "Sum6KES-ML-DSA-44", kes.Sum6MLDSA44.SignatureSize()
+	case m.KESScheme == "hashed-compact-sum6-ml-dsa-44":
+		return "HashedCompactSum6KES-ML-DSA-44", kes.HashedCompactSum6MLDSA44.SignatureSize()
 	case m.KESScheme == "hashed-compact-sum6-fn-dsa-512":
 		return "HashedCompactSum6KES-FN-DSA-512", kes.HashedCompactSum6FNDSA512.SignatureSize()
 	default:

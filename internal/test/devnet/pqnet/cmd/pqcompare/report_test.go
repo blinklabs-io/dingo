@@ -348,6 +348,8 @@ func TestReportShowsTheKESSchemeAndSignatureSize(t *testing.T) {
 		{true, ""},
 		{true, "sum6-fn-dsa-512"},
 		{true, "hashed-compact-sum6-fn-dsa-512"},
+		{true, "sum6-ml-dsa-44"},
+		{true, "hashed-compact-sum6-ml-dsa-44"},
 	} {
 		r, err := loadRun(writeKESRun(t, tc.pq, tc.scheme))
 		require.NoError(t, err)
@@ -357,8 +359,8 @@ func TestReportShowsTheKESSchemeAndSignatureSize(t *testing.T) {
 	writeReport(&out, runs)
 	report := out.String()
 	requireRow(t, report, "| KES scheme |",
-		"| Sum6KES-Ed25519 | Sum6KES-FN-DSA-512 | Sum6KES-FN-DSA-512 | HashedCompactSum6KES-FN-DSA-512 |")
-	requireRow(t, report, "| KES signature (bytes) |", "| 448 | 2780 | 2780 | 1755 |")
+		"| Sum6KES-Ed25519 | Sum6KES-FN-DSA-512 | Sum6KES-FN-DSA-512 | HashedCompactSum6KES-FN-DSA-512 | Sum6KES-ML-DSA-44 | HashedCompactSum6KES-ML-DSA-44 |")
+	requireRow(t, report, "| KES signature (bytes) |", "| 448 | 2780 | 2780 | 1755 | 5364 | 3924 |")
 }
 
 func TestLabelNamesTheConsensus(t *testing.T) {

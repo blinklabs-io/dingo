@@ -53,7 +53,7 @@ func main() {
 	)
 	flag.StringVar(
 		&cfg.kesScheme, "kes", "",
-		`KES scheme under -pq: empty keeps Sum6KES-FN-DSA-512 (2780-byte signature), "hashed-compact-sum6-fn-dsa-512" shrinks the signature to 1755 bytes`,
+		`KES scheme under -pq: empty keeps Sum6KES-FN-DSA-512 (2780-byte signature); "hashed-compact-sum6-fn-dsa-512" (1755 bytes), "sum6-ml-dsa-44" (5364 bytes) and "hashed-compact-sum6-ml-dsa-44" (3924 bytes) select the others`,
 	)
 	flag.IntVar(&cfg.basePort, "base-port", 4100, "first node-to-node port")
 	flag.IntVar(&cfg.securityParam, "security-param", 10, "genesis security parameter k")
