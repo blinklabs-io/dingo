@@ -503,6 +503,35 @@ type capacityChange struct {
 	next int64
 }
 
+// admissionRead is what an admission reads from the pool under the pool
+// lock, before its ledger validation runs without it.
+type admissionRead struct {
+	// duplicate is set when the pool already holds the transaction, whose
+	// last-seen time the read refreshed. The other fields are then unset.
+	duplicate bool
+
+	// seen is the overlay the validation runs against, for the later
+	// check that no rebuild replaced it.
+	seen *utxoOverlay
+
+	// consumed, created and accounts are the pending state the transaction
+	// is validated against: the overlay's, less any transactions the
+	// admission evicts first.
+	consumed map[utxoref.Key]struct{}
+	created  map[utxoref.Key]lcommon.Utxo
+	accounts *utxoref.StateOverlay
+
+	// needsEviction says the commit evicts from the front of the pool down
+	// to targetBytes, in bytes, to make room.
+	needsEviction bool
+	targetBytes   int64
+
+	// outputBytes is the size of the transaction's produced outputs, and
+	// txSize its whole size in the pool, both in bytes.
+	outputBytes int64
+	txSize      int64
+}
+
 type revalidationCandidate struct {
 	overlay      *utxoOverlay
 	transactions []*MempoolTransaction
@@ -3145,71 +3174,32 @@ func (m *Mempool) addTransactionAttempt(
 			return err
 		}
 
-		m.Lock()
-		if m.stopped {
-			m.Unlock()
-			return ErrMempoolStopped
+		read, err := m.readAdmission(ctx, txHash, txBytes, tmpTx)
+		if err != nil {
+			return err
 		}
-		existingTx := m.getTransaction(txHash)
-		if existingTx != nil {
-			existingTx.LastSeen = time.Now()
-			tracing.AdmissionEffect(
-				ctx,
-				"duplicate",
-				txHash,
-				m.observationID,
-				0,
-			)
-			m.Unlock()
+
+		// If the pool already holds the transaction, then the read only
+		// refreshed its last-seen time, so that a resubmission is not
+		// validated again.
+		if read.duplicate {
 			m.logger.Debug(
 				"updated last seen for transaction",
 				"component", "mempool",
 				"tx_hash", txHash,
 			)
+
 			return nil
 		}
-		outputBytes := producedOutputBytes(tmpTx.Produced())
-		txSize := int64(len(txBytes)) + outputBytes
-		newSize := m.currentSizeBytes + txSize
-		rejectionThreshold := m.admissionLimitBytes()
-		if newSize > rejectionThreshold {
-			retErr := &MempoolFullError{
-				CurrentSize: int(m.currentSizeBytes),
-				TxSize:      int(txSize),
-				Capacity:    m.capacity.Load(),
-			}
-			m.Unlock()
-			return retErr
-		}
-		// Settled outputs are read before the ledger, so those of a block
-		// this session's ledger holds would shadow a later spend of them.
-		m.releaseAppliedSettledLocked()
-		seen = m.overlay
-		validConsumed := m.overlay.consumed
-		validCreated := m.overlay.created
-		validAccounts := m.overlay.accounts
-		var needsEviction bool
-		var targetBytes int64
-		evictionThreshold := int64(
-			float64(m.capacity.Load()) * m.evictionWatermark,
-		)
-		if m.dag == nil && m.evictionWatermark > 0 &&
-			newSize > evictionThreshold {
-			needsEviction = true
-			targetBytes = max(int64(0), evictionThreshold-txSize)
-			// Compute which TXs would be evicted from the front
-			evictedHashes := make(map[string]struct{})
-			var evictedBytes int64
-			for i := 0; i < len(m.transactions) &&
-				m.currentSizeBytes-evictedBytes > targetBytes; i++ {
-				evictedBytes += m.transactions[i].retainedBytes()
-				evictedHashes[m.transactions[i].Hash] = struct{}{}
-			}
-			validConsumed, validCreated, validAccounts = m.overlay.simulateRemoveBatch(
-				evictedHashes,
-			)
-		}
-		m.Unlock()
+
+		seen = read.seen
+		validConsumed := read.consumed
+		validCreated := read.created
+		validAccounts := read.accounts
+		needsEviction := read.needsEviction
+		targetBytes := read.targetBytes
+		outputBytes := read.outputBytes
+		txSize := read.txSize
 
 		// The mutation gate keeps this overlay snapshot stable while the
 		// potentially expensive ledger validation runs without the pool locks.
@@ -3360,6 +3350,98 @@ func (m *Mempool) addTransactionAttempt(
 		err = fmt.Errorf("%w: %w", ErrPendingStateMoved, err)
 	}
 	return addEvent, evictedEvents, seen, err
+}
+
+// readAdmission reads what an admission validates against: whether the pool
+// already holds the transaction, whether it fits, and the pending state less
+// any transactions it evicts. It holds the pool lock for its whole body and
+// releases it by defer, so that a panic in a transaction read its caller
+// recovers leaves the pool free.
+func (m *Mempool) readAdmission(
+	ctx context.Context,
+	txHash string,
+	txBytes []byte,
+	tmpTx gledger.Transaction,
+) (admissionRead, error) {
+	m.Lock()
+	defer m.Unlock()
+
+	if m.stopped {
+		return admissionRead{}, ErrMempoolStopped
+	}
+
+	existingTx := m.getTransaction(txHash)
+	if existingTx != nil {
+		existingTx.LastSeen = time.Now()
+		tracing.AdmissionEffect(
+			ctx,
+			"duplicate",
+			txHash,
+			m.observationID,
+			0,
+		)
+
+		return admissionRead{duplicate: true}, nil
+	}
+
+	outputBytes := producedOutputBytes(tmpTx.Produced())
+	txSize := int64(len(txBytes)) + outputBytes
+	newSize := m.currentSizeBytes + txSize
+	rejectionThreshold := m.admissionLimitBytes()
+	if newSize > rejectionThreshold {
+		return admissionRead{}, &MempoolFullError{
+			CurrentSize: int(m.currentSizeBytes),
+			TxSize:      int(txSize),
+			Capacity:    m.capacity.Load(),
+		}
+	}
+
+	// Settled outputs are read before the ledger, so those of a block
+	// this session's ledger holds would shadow a later spend of them.
+	m.releaseAppliedSettledLocked()
+
+	evictionThreshold := int64(
+		float64(m.capacity.Load()) * m.evictionWatermark,
+	)
+
+	// If the transaction takes the pool past its eviction watermark, then it
+	// is validated against the pool less the oldest transactions the commit
+	// evicts, so that it may spend none of their outputs.
+	if m.dag == nil && m.evictionWatermark > 0 &&
+		newSize > evictionThreshold {
+		targetBytes := max(int64(0), evictionThreshold-txSize)
+		evictedHashes := make(map[string]struct{})
+		var evictedBytes int64
+		for i := 0; i < len(m.transactions) &&
+			m.currentSizeBytes-evictedBytes > targetBytes; i++ {
+			evictedBytes += m.transactions[i].retainedBytes()
+			evictedHashes[m.transactions[i].Hash] = struct{}{}
+		}
+
+		consumed, created, accounts := m.overlay.simulateRemoveBatch(
+			evictedHashes,
+		)
+
+		return admissionRead{
+			seen:          m.overlay,
+			consumed:      consumed,
+			created:       created,
+			accounts:      accounts,
+			needsEviction: true,
+			targetBytes:   targetBytes,
+			outputBytes:   outputBytes,
+			txSize:        txSize,
+		}, nil
+	}
+
+	return admissionRead{
+		seen:        m.overlay,
+		consumed:    m.overlay.consumed,
+		created:     m.overlay.created,
+		accounts:    m.overlay.accounts,
+		outputBytes: outputBytes,
+		txSize:      txSize,
+	}, nil
 }
 
 func (m *Mempool) GetTransaction(txHash string) (MempoolTransaction, bool) {

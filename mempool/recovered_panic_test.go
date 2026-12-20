@@ -26,6 +26,7 @@ import (
 	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/event"
 	dingotestutil "github.com/blinklabs-io/dingo/internal/test/testutil"
+	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
@@ -54,6 +55,52 @@ func (v *tipPanicValidator) Tip() ochainsync.Tip {
 	}
 
 	return v.laggingLedgerValidator.Tip()
+}
+
+// producedPanicValidator accepts every transaction and, when armed, hands
+// the pool a translated transaction whose produced-outputs read panics the
+// second time, as a ledger bug in an output decode would. The first read,
+// for the output addresses before the validation session, answers, so the
+// panic lands in the admission's overlay read, under the pool lock.
+type producedPanicValidator struct {
+	*mockValidator
+
+	// armed makes the next translated transaction panic.
+	armed atomic.Bool
+
+	// panicked records that a translated transaction's read panicked.
+	panicked atomic.Bool
+}
+
+func (v *producedPanicValidator) TranslateSubmittedTx(
+	tx gledger.Transaction,
+) (gledger.Transaction, error) {
+	if !v.armed.CompareAndSwap(true, false) {
+		return tx, nil
+	}
+
+	return &producedPanicTx{Transaction: tx, panicked: &v.panicked}, nil
+}
+
+// producedPanicTx is a transaction whose second Produced call panics.
+type producedPanicTx struct {
+	gledger.Transaction
+
+	// panicked is set just before the panic.
+	panicked *atomic.Bool
+
+	// reads counts Produced calls; one admission reads it on one goroutine.
+	reads int
+}
+
+func (tx *producedPanicTx) Produced() []lcommon.Utxo {
+	tx.reads++
+	if tx.reads == 2 {
+		tx.panicked.Store(true)
+		panic("produced outputs read panics")
+	}
+
+	return tx.Transaction.Produced()
 }
 
 // A CapacityFunc panic, recovered by an API handler as net/http recovers
@@ -187,6 +234,36 @@ func TestMempool_PreSessionPanicDoesNotBlockNextSubmit(t *testing.T) {
 	))
 	require.NoError(t, m.Stop(context.Background()))
 	m.eventBus.Close()
+}
+
+// A panic in the admission's overlay read, which holds the pool lock,
+// recovered by its caller as an API handler recovers one, must leave the
+// pool lock free: the next submit returns.
+func TestMempool_OverlayReadPanicFreesPool(t *testing.T) {
+	t.Parallel()
+
+	v := &producedPanicValidator{mockValidator: newMockValidator()}
+	m := newTestMempoolWithValidator(t, v)
+	ctx := context.Background()
+	era := uint(conway.EraIdConway)
+	txBytes := getTestTxBytes(t)
+
+	v.armed.Store(true)
+	callRecovering(func() { _ = m.AddTransaction(ctx, era, txBytes) })
+	require.True(t, v.panicked.Load(), "overlay read did not panic")
+
+	// If the panic left the pool lock held, then this submit blocks on it,
+	// so that one bad transaction would stop every later admission. Stop is
+	// not deferred, because it would block on the same lock.
+	done := make(chan error, 1)
+
+	go func() { done <- m.AddTransaction(ctx, era, txBytes) }()
+
+	require.NoError(t, dingotestutil.RequireReceive(
+		t, done, recoveredPanicBound,
+		"submit after a recovered overlay-read panic: pool lock left held",
+	))
+	require.NoError(t, m.Stop(context.Background()))
 }
 
 // A panic while NextTxUntil holds the pool read lock and the cursor lock,
