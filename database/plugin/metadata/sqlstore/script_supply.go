@@ -84,7 +84,7 @@ type scriptLockedDeltas struct {
 }
 
 // clone returns an independent copy.
-func (d scriptLockedDeltas) clone() scriptLockedDeltas {
+func (d *scriptLockedDeltas) clone() scriptLockedDeltas {
 	return scriptLockedDeltas{bySlot: maps.Clone(d.bySlot)}
 }
 
