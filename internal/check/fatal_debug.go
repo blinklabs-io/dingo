@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	// fatalStackBytes bounds the dump of every goroutine's stack in a fatal
+	// fatalStackBytes bounds the dump of the goroutine stacks in a fatal
 	// report, so that a process with many goroutines still exits promptly.
 	fatalStackBytes = 1 << 20
 
@@ -31,9 +31,10 @@ const (
 	fatalExitCode = 2
 )
 
-// Fatal writes the report and every goroutine's stack to stderr, then ends the
-// process with status 2. It never unwinds, so that no recover can swallow the
-// violation and no lock stays held behind one.
+// Fatal writes the report and the goroutine stacks to stderr, then ends the
+// process with status 2. A dump longer than fatalStackBytes is cut off. It
+// never unwinds, so that no recover can swallow the violation and no lock
+// stays held behind one.
 func Fatal(what, report string) {
 	stacks := make([]byte, fatalStackBytes)
 	stacks = stacks[:runtime.Stack(stacks, true)]
