@@ -9751,14 +9751,15 @@ store keeps blocks rollback abandoned. A parent the index does not hold is
 `ErrAncestorMissing`, unless no block lies below the child at all (a chain's
 first block names the genesis hash), which ends the walk. A history-expired
 block below the child still counts as a block there; a synthetic `ID=0` blob,
-expired or not, does not. On a database whose
-index was never backfilled the walk therefore stops at the first pre-index
-block; its callers, the ancestor walks in `ledger/candidate_nonce.go` (the
-`GetChainDepState` nonce fold, which walks only within the acquired block's
-epoch) and `internal/indexer/derive_host.go`, treat it as follows: the first
-walk in `ledger/candidate_nonce.go` returns the `BlockParentPointTxn` error
-unchanged and so propagates the stop, and the other walks break or return
-`ErrBlockNotFound` where the chain has no parent.
+expired or not, does not. On a database whose index was never backfilled the
+walk therefore fails with `ErrAncestorMissing` at the first block whose parent
+has no index entry. Its callers are `ancestorBeforeSlot` and
+`ancestorPointsFrom` in `ledger/candidate_nonce.go` (the `GetChainDepState`
+nonce fold, which walks only within the acquired block's epoch), and
+`blockBefore` and the epoch nonce fold in `internal/indexer/derive_host.go`. All
+four return that error; the epoch nonce fold wraps it. When the chain has no
+parent, `ancestorBeforeSlot` and `blockBefore` return `ErrBlockNotFound`, and
+the other two use the blocks collected so far.
 
 A caller that already knows the slot as well as the hash — anything holding a
 point, such as the tip — should use `BlockByPointTxn` rather than
