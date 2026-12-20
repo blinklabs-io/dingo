@@ -280,10 +280,13 @@ secret files) and `settingsEnv` maps a field to a variable of the host's
 environment. A field set in more than one place is an error. These are read
 before the process is launched. After negotiation the host validates the
 resolved document against the manifest's schema; a mismatch fails startup
-with the schema error and the plugin never receives any configuration. A
+with the schema location and keyword of each violated rule, never the rejected
+value, and the plugin never receives any configuration. A
 valid document is sent with the granted permissions in `Control.Configure`,
 and the manifest's `Configure` hook runs before the plugin counts as ready. A
-plugin never reads configuration from host files or variables.
+plugin that predates `Control.Configure` still starts when the host has no
+settings or permissions to deliver. A plugin never reads configuration from
+host files or variables.
 
 The manifest permissions are a ceiling. `permissions` in `ExternalConfig`
 narrows them: an omitted list keeps the manifest's, a listed one replaces it
@@ -308,6 +311,8 @@ naming the capability and provider. Call `Host.SetMetrics` to enable this;
 in `dingo_plugin_lifecycle_events_total` (`launch`, `negotiate`, `ready`,
 `failed`) and failures in `dingo_plugin_failures_total` by reason (`launch`,
 `negotiate`, `manifest`, `config`, `exit`, `keepalive`), and logs each event.
+Every series of a configured plugin exists at zero from the moment the host
+creates its instance.
 
 After start the host pings the plugin every `keepaliveInterval` and watches the
 process. An exit or a failed ping is logged with the capability, provider and
