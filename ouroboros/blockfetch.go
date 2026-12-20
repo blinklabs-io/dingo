@@ -110,6 +110,17 @@ var errBlockfetchRangeExceededMaxBlocks = errors.New(
 	"blockfetch range exceeded maximum block count",
 )
 
+// errBlockfetchBatchShortOfEnd is returned by blockfetchServerSendBatch when
+// the chain changed under an in-flight batch and the iterator stopped before
+// the requested end point. BlockFetch has no message for a partial batch and
+// every client treats BatchDone short of the range end as a protocol
+// violation, so the server drops the connection instead. The sentinel marks
+// the condition as already logged and handled, like
+// errBlockfetchRangeExceededMaxBlocks.
+var errBlockfetchBatchShortOfEnd = errors.New(
+	"blockfetch batch ended before the requested range end",
+)
+
 // blockfetchMaxConsecutiveNoBlocks is the number of failed range lookups one
 // connection may make without a successful range between them. The allowance
 // covers the few different unavailable points a healthy tip race can produce,
@@ -998,17 +1009,13 @@ Loop:
 				// surfaced a rollback sentinel with a zero-value Block.
 				// Serving it would stream a [0, null] block that a fetching
 				// peer decodes as a nil-header Byron EBB and crashes
-				// dereferencing it in SlotNumber(). Blockfetch has no
-				// rollback message, so end the batch cleanly; the client
-				// re-requests against its updated chain. Mirrors the
-				// next.Rollback handling in chainsync.
+				// dereferencing it in SlotNumber(). The batch cannot be
+				// completed, so it is abandoned below.
 				break Loop
 			}
 			if next.Block.Slot > end.Slot {
 				// The end point was validated before streaming started, so an
-				// overshoot means the chain changed under the iterator. BlockFetch
-				// has no rollback message; end this batch cleanly and let the peer
-				// request again against the new chain.
+				// overshoot means the chain changed under the iterator.
 				break Loop
 			}
 			if next.Block.Slot == end.Slot &&
@@ -1092,6 +1099,25 @@ Loop:
 			}
 		}
 	}
+	if !reachedEnd {
+		// StartBatch committed the protocol to delivering every block
+		// through end. A short BatchDone is a protocol violation that makes
+		// the peer fail the request and tear the connection down anyway, so
+		// drop the transport here.
+		o.config.Logger.Warn(
+			"blockfetch: chain changed mid-batch, closing connection",
+			"connection_id", connectionID,
+			"start_slot", start.Slot,
+			"end_slot", end.Slot,
+			"blocks_served", blocksServed,
+		)
+		o.closeBlockfetchConnection(
+			conn,
+			connectionID,
+			"chain changed before range end after StartBatch",
+		)
+		return errBlockfetchBatchShortOfEnd
+	}
 	// Signal batch completion
 	if err := server.BatchDone(); err != nil {
 		o.config.Logger.Error(
@@ -1161,7 +1187,8 @@ func (o *Ouroboros) reportBlockfetchServerAsyncError(
 	end ocommon.Point,
 	err error,
 ) {
-	if errors.Is(err, errBlockfetchRangeExceededMaxBlocks) {
+	if errors.Is(err, errBlockfetchRangeExceededMaxBlocks) ||
+		errors.Is(err, errBlockfetchBatchShortOfEnd) {
 		// blockfetchServerSendBatch already logged a WARN and closed the
 		// connection for this expected, peer-triggered condition; an Error
 		// log and a second Close() attempt here would be pure noise.
