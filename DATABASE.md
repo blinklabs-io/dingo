@@ -13145,7 +13145,8 @@ epoch boundary inside the batch adds the epoch-rollover transaction and a second
 block-apply transaction after it. A batch commit that Badger refuses as too big
 is applied in halves, recursively down to one block, each half as its own commit
 with the same tip guard. A block still refused on its own returns the Badger
-error unchanged, with the tip as the failed commit left it.
+error wrapped as `process block batch: %w`, so `errors.Is` still finds it,
+with the tip as the failed commit left it.
 
 A failure between the two steps leaves blocks in the blob store above the
 metadata tip. They are tolerated: a retry from the unchanged metadata tip
