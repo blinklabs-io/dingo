@@ -1331,13 +1331,13 @@ func Sync(
 	copyImmutablePhase := func() error {
 		cfg.emit(SyncProgress{Phase: PhaseImmutableCopy, Active: true})
 		defer cfg.emit(SyncProgress{Phase: PhaseImmutableCopy, Active: false})
-		logger.Info(
-			"loading ImmutableDB blocks into blob store",
-			"component", "mithril",
-			"immutable_dir", bootstrapResult.ImmutableDir,
-		)
 		var loadErr error
 		if keepChunks {
+			logger.Info(
+				"attempting ImmutableDB chunk adoption",
+				"component", "mithril",
+				"immutable_dir", bootstrapResult.ImmutableDir,
+			)
 			loadResult, loadErr = node.AdoptImmutableChunks(
 				ctx, logger, db, node.AdoptChunksConfig{
 					SourceDir: bootstrapResult.ImmutableDir,
@@ -1405,6 +1405,11 @@ func Sync(
 				}),
 			)
 		}
+		logger.Info(
+			"loading ImmutableDB blocks into blob store",
+			"component", "mithril",
+			"immutable_dir", bootstrapResult.ImmutableDir,
+		)
 		loadResult, loadErr = node.LoadBlobsWithDB(
 			ctx, nil, logger, bootstrapResult.ImmutableDir, db,
 			loadOptions...,
