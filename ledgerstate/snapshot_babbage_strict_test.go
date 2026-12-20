@@ -125,3 +125,51 @@ func TestRequireGenesisDelegatesMalformedGenesis(t *testing.T) {
 		})
 	}
 }
+
+// TestParseSnapshotDataRefusesMisshapenBabbageCertState pins that a null MIR
+// delta, which would otherwise decode as zero, and a PState holding no pool
+// map, which would otherwise read as no pools, leave the state unread, so it
+// is refused.
+func TestParseSnapshotDataRefusesMisshapenBabbageCertState(t *testing.T) {
+	t.Parallel()
+	emptyMap := cbor.RawMessage(encodeCborMap(t))
+	noPoolMap := mustEncodeCbor(t, []any{
+		uint64(0), uint64(0), uint64(0), uint64(0),
+	})
+	cases := map[string]struct {
+		certState cbor.RawMessage
+		want      string
+	}{
+		"null reserves delta": {
+			babbageCertStateWith(t, babbageDState(t, babbageDStateParts{
+				irewards: []any{emptyMap, emptyMap, nil, uint64(0)},
+			})),
+			"MIR delta for reserves",
+		},
+		"null treasury delta": {
+			babbageCertStateWith(t, babbageDState(t, babbageDStateParts{
+				irewards: []any{emptyMap, emptyMap, uint64(0), nil},
+			})),
+			"MIR delta for treasury",
+		},
+		"PState with no pool map": {
+			mustEncodeCbor(t, []any{
+				cbor.RawMessage(noPoolMap),
+				cbor.RawMessage(babbageDState(t, babbageDStateParts{})),
+			}),
+			"PState",
+		},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			data := babbageSnapshotDataWith(
+				t, babbageEmptyGov(t), c.certState, true, false,
+			)
+			_, err := ParseSnapshotBytes(data)
+			require.ErrorIs(t, err, ErrPreConwaySnapshotUnsupported)
+			require.ErrorContains(t, err, "cannot establish")
+			require.ErrorContains(t, err, c.want)
+		})
+	}
+}

@@ -68,6 +68,9 @@ func preConwayDStateEffects(
 			"CertState has %d elements, expected 2", len(certState),
 		)
 	}
+	if !pStateHasMap(certState[0]) {
+		return nil, fail("PState holds no pool map")
+	}
 	ds, err := decodeRawArray(certState[1])
 	if err != nil {
 		return nil, fail("decoding DState: %v", err)
@@ -110,7 +113,7 @@ func preConwayDStateEffects(
 	}
 	for i, name := range []string{"reserves", "treasury"} {
 		var delta int64
-		if _, err := cbor.Decode(mir[2+i], &delta); err != nil {
+		if err := decodeStrictInt(mir[2+i], &delta); err != nil {
 			return nil, fail("decoding MIR delta for %s: %v", name, err)
 		}
 		if delta != 0 {
@@ -145,6 +148,31 @@ func preConwayDStateEffects(
 		ret[hex.EncodeToString(key)] = d
 	}
 	return ret, nil
+}
+
+// pStateHasMap reports whether a PState holds at least one CBOR map, as every
+// PState layout does for its pools: one with none would read as no pools.
+func pStateHasMap(data []byte) bool {
+	fields, err := decodeRawElements(data)
+	if err != nil {
+		return false
+	}
+	for _, f := range fields {
+		if len(f) > 0 && (f[0]>>5 == 5 || f[0] == 0xbf) {
+			return true
+		}
+	}
+	return false
+}
+
+// decodeStrictInt decodes a signed integer, refusing a null or undefined that
+// would otherwise decode to zero.
+func decodeStrictInt(data []byte, v *int64) error {
+	if len(data) == 0 || data[0]>>5 > 1 {
+		return errors.New("not a CBOR integer")
+	}
+	_, err := cbor.Decode(data, v)
+	return err
 }
 
 // RequireGenesisDelegates returns nil unless the state's genesis delegates
