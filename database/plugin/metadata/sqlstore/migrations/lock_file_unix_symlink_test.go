@@ -57,3 +57,26 @@ func TestFileLockerRefusesDanglingSymlink(t *testing.T) {
 		t.Fatal("Acquire ignored its context deadline on a dangling symlink")
 	}
 }
+
+// TestFileLockerFollowsSymlinkToExistingFile proves Acquire follows a symlink
+// at the lock path and locks its target: a second locker on the target path
+// cannot take the lock while the first holds it.
+func TestFileLockerFollowsSymlinkToExistingFile(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target.lock")
+	require.NoError(t, os.WriteFile(target, nil, 0o640))
+	link := filepath.Join(dir, "metadata.sqlite.migrate.lock")
+	require.NoError(t, os.Symlink(target, link))
+
+	release, err := migrations.NewFileLocker(link).Acquire(t.Context(), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = release() })
+
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+
+	_, err = migrations.NewFileLocker(target).Acquire(ctx, nil)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+}
