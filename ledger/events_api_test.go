@@ -18,6 +18,8 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+
+	"github.com/blinklabs-io/dingo/database/models"
 )
 
 // TestChainsyncEventExportedSurface pins the API of ChainsyncEvent to what
@@ -59,5 +61,39 @@ func TestChainsyncEventExportedSurface(t *testing.T) {
 	}
 	if n := typ.NumMethod() + reflect.PointerTo(typ).NumMethod(); n != 0 {
 		t.Fatalf("ChainsyncEvent has %d exported methods, want 0", n)
+	}
+}
+
+// TestSplitUtxoEventForwardsToSplit checks the forwarder that the genesis
+// path in chainsync.go calls: an event over the entry bound comes back as
+// bounded parts that keep every output.
+func TestSplitUtxoEventForwardsToSplit(t *testing.T) {
+	t.Parallel()
+
+	evt := UtxoEvent{Cause: UtxoChangeGenesis}
+	for i := range MaxUtxoEventEntries + 1 {
+		evt.Added = append(evt.Added, UtxoOutput{
+			Ref: models.UtxoId{Hash: []byte{byte(i), byte(i >> 8)}, Idx: 0},
+		})
+	}
+
+	parts := splitUtxoEvent(evt)
+
+	if len(parts) < 2 {
+		t.Fatalf("got %d parts, want the event cut into at least 2", len(parts))
+	}
+	total := 0
+	for _, part := range parts {
+		entries, _ := UtxoEventCost(part)
+		if entries > MaxUtxoEventEntries {
+			t.Fatalf("part has %d entries, bound is %d", entries, MaxUtxoEventEntries)
+		}
+		if part.Cause != UtxoChangeGenesis {
+			t.Fatalf("part cause = %v, want genesis", part.Cause)
+		}
+		total += len(part.Added)
+	}
+	if total != len(evt.Added) {
+		t.Fatalf("parts hold %d outputs, want %d", total, len(evt.Added))
 	}
 }
