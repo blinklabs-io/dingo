@@ -2698,7 +2698,7 @@ exists; a rewind beyond the intent's block limit fails start-up.
 
 **Reward precompute chunk cursor.** Key
 `dingo:stake-reward:precompute-cursor:<snapshot epoch>` in `sync_state` holds a
-version-2 JSON record: `format_version`, `snapshot_epoch`, the `generation` the
+version-3 JSON record: `format_version`, `snapshot_epoch`, the `generation` the
 round was resolved under, `input_fingerprint` (a hash of every pool-level input
 the calculation reads -- ADA pots, reward snapshot, pool inputs, reward
 parameters, block counts and prefilter slot), the hex `last_pool_key_hash` and
@@ -2714,7 +2714,8 @@ deletes at most 5,000 `reward_account_output` rows per transaction
 true after each full batch, and the short batch that ends it finishes with
 `DeleteRewardOutputsForEpoch` for the pool outputs and DRep pending credits. A
 cursor with `resetting` has no completed pool, and a run that finds it
-continues the clearing while the input fingerprint still matches. The epoch
+continues the clearing while the input fingerprint still matches. The phase is why the record is version 3: a writer that predates it reads the
+cursor as absent and clears the epoch itself. The epoch
 boundary applies its round atomically, so its run clears whatever the
 background runs left in its own single transaction. The pool outputs and
 DRep pending credits of the last call are bounded by the pool and DRep counts, not

@@ -998,9 +998,11 @@ func (s *Store) DeleteRewardAccountOutputBatchForEpoch(
 	err = s.withWriteTransaction(
 		txn,
 		func(db queryer, ctx context.Context) error {
-			ids, err := s.selectRewardRowIDs(
-				ctx, db, "reward_account_output", "epoch = ?",
-				0, sqlEpoch, limit,
+			// Any rows of the epoch will do, so the batch reads them in index
+			// order of epoch rather than by id, which would walk the ids of
+			// other epochs below the epoch's own on every batch.
+			ids, err := s.selectRewardAccountOutputIDsForEpoch(
+				ctx, db, sqlEpoch, limit,
 			)
 			if err != nil {
 				return err
@@ -1018,6 +1020,35 @@ func (s *Store) DeleteRewardAccountOutputBatchForEpoch(
 		return 0, fmt.Errorf("delete reward account output batch: %w", err)
 	}
 	return deleted, nil
+}
+
+func (s *Store) selectRewardAccountOutputIDsForEpoch(
+	ctx context.Context,
+	db queryer,
+	epoch int64,
+	limit int,
+) ([]int64, error) {
+	rows, err := db.QueryContext(
+		ctx,
+		s.dialect.Rebind(
+			`SELECT id FROM reward_account_output WHERE epoch = ? LIMIT ?`,
+		),
+		epoch,
+		limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ids := make([]int64, 0, limit)
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }
 
 func (s *Store) SaveRewardPoolOutputs(

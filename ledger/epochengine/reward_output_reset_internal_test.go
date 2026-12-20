@@ -156,6 +156,23 @@ func TestRewardOutputResetResumeAdoptsTheCursorSlot(t *testing.T) {
 	require.Equal(t, uint64(111), later.CapturedSlot)
 }
 
+// A writer that predates the resetting phase must not resume its cursor as a
+// round with no completed pool, which would skip the epoch's clearing, so the
+// cursor's version is one such a writer reads as absent.
+func TestRewardOutputResetCursorIsUnknownToEarlierWriters(t *testing.T) {
+	t.Parallel()
+	e, l, round := newResetFixture(rewardOutputResetRows + 1)
+	cleared, err := e.resetRewardOutputsChunked(l, nil, round, nil, 1)
+	require.NoError(t, err)
+	require.False(t, cleared)
+	cursor, err := LoadRewardPrecomputeCursor(l, nil, round.Epochs.Snapshot)
+	require.NoError(t, err)
+	require.NotNil(t, cursor)
+	require.True(t, cursor.Resetting)
+	require.Greater(t, cursor.FormatVersion, 2,
+		"version 2 is the last one that has no resetting phase")
+}
+
 func TestRewardOutputResetRefusesACreditedRound(t *testing.T) {
 	t.Parallel()
 	e, l, round := newResetFixture(10)

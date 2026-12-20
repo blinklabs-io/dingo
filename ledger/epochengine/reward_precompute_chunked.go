@@ -83,8 +83,11 @@ func (e *Engine) RewardPrecomputeChunkSize() int {
 
 // rewardPrecomputeCursorFormatVersion is bumped whenever the cursor's shape
 // changes incompatibly; LoadRewardPrecomputeCursor treats an unknown version
-// as absent, which costs one restart of Pass 2 for the epoch.
-const rewardPrecomputeCursorFormatVersion = 2
+// as absent, which costs one restart of Pass 2 for the epoch. Version 3 added
+// the resetting phase: a writer that predates it reads a resetting cursor as
+// absent rather than as a round with no completed pool, which would skip the
+// clearing of the epoch's previous outputs.
+const rewardPrecomputeCursorFormatVersion = 3
 
 // RewardPrecomputeCursor is the resumable checkpoint for the per-pool member
 // reward split (Pass 2, rewards.ApplyPoolMemberRewards), persisted to
