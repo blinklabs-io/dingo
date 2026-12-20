@@ -244,7 +244,8 @@ You do not need to `make build` Dingo locally — Compose builds the Dingo
 node images (`dingo-1`/`dingo-2`/`dingo-3`/`dingo-relay` in dingo mode,
 `dingo-producer` in conformance mode) directly from the repo by referencing
 the top-level `Dockerfile` (`build.context: ../../..` in
-`docker-compose.yml`). The build runs `make build` inside the Go builder
+`docker-compose.yml`). The build runs `make build`, with the `dingo_debug`
+tag that turns on the `internal/check` contract checks, inside the Go builder
 image pinned by that `Dockerfile` against your working tree, so any
 uncommitted local changes are included.
 
