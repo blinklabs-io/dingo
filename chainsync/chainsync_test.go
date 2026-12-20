@@ -2104,3 +2104,22 @@ func TestPendingSelectionIsSupersededOrDropped(t *testing.T) {
 		require.Equal(t, &b, s.GetClientConnId())
 	})
 }
+
+// A held decision is the latest chain selection, so the client it names
+// replaces the previously selected client on its first header.
+func TestPendingSelectionReplacesPreviousActiveOnFirstHeader(t *testing.T) {
+	t.Parallel()
+	s := newTestState(t, newTestEventBus(t), chainsync.DefaultConfig())
+	prev, next := newTestConnId(1), newTestConnId(2)
+	require.True(t, s.AddClientConnId(prev))
+	require.True(t, s.AddClientConnId(next))
+	p := ocommon.NewPoint(10, []byte("h"))
+	s.UpdateClientTipWithoutDedup(prev, p, ochainsync.Tip{Point: p})
+	require.True(t, s.TrySetClientConnId(prev))
+
+	require.False(t, s.TrySetClientConnId(next))
+	require.Equal(t, &prev, s.GetClientConnId())
+
+	s.UpdateClientTipWithoutDedup(next, p, ochainsync.Tip{Point: p})
+	require.Equal(t, &next, s.GetClientConnId())
+}

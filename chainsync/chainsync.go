@@ -679,8 +679,8 @@ func (s *State) TrySetClientConnId(connId ouroboros.ConnectionId) bool {
 }
 
 // activatePendingClientLocked makes tc the active client when a held
-// chain-selection decision names it and nothing else is active. The caller
-// holds clientConnIdMutex.
+// chain-selection decision names it. The held decision is the latest one, so
+// it replaces any earlier active client. The caller holds clientConnIdMutex.
 func (s *State) activatePendingClientLocked(tc *TrackedClient) {
 	if s.pendingClientConnId == nil ||
 		*s.pendingClientConnId != tc.ConnId ||
@@ -688,10 +688,16 @@ func (s *State) activatePendingClientLocked(tc *TrackedClient) {
 		return
 	}
 	s.pendingClientConnId = nil
-	if s.activeClientConnId == nil {
-		connId := tc.ConnId
-		s.activeClientConnId = &connId
-	}
+	connId := tc.ConnId
+	s.activeClientConnId = &connId
+}
+
+// ClearPendingClientConnId drops any held chain-selection decision, whichever
+// client it names.
+func (s *State) ClearPendingClientConnId() {
+	s.clientConnIdMutex.Lock()
+	defer s.clientConnIdMutex.Unlock()
+	s.pendingClientConnId = nil
 }
 
 // ClearClientConnId clears connId as the active chainsync client. The

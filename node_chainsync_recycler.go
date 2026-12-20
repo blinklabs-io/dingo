@@ -439,9 +439,10 @@ func (n *Node) handleChainSelectedNoneEventLocked(
 	if active := n.chainsyncState.GetClientConnId(); active != nil {
 		n.chainsyncState.ClearClientConnId(*active)
 	}
-	// A switch held for a peer that has not delivered a header names the
-	// selection that just ended; it must not activate on that first header.
-	n.chainsyncState.ClearClientConnId(e.PreviousConnectionId)
+	// A switch held for a peer that has not delivered a header belongs to a
+	// selection that has ended; it must not activate on that first header. As
+	// with the active connection, a coalesced event may name a different peer.
+	n.chainsyncState.ClearPendingClientConnId()
 }
 
 // startChainSelectedNoneWorker starts the one node-owned retry worker before

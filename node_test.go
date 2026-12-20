@@ -4828,3 +4828,47 @@ func TestHandleChainSelectedNoneEventDropsHeldSwitch(t *testing.T) {
 
 	require.Nil(t, state.GetClientConnId())
 }
+
+func TestHandleChainSelectedNoneEventDropsHeldSwitchForOtherPeer(t *testing.T) {
+	t.Parallel()
+
+	state := chainsync.NewStateWithConfig(
+		nil,
+		nil,
+		chainsync.DefaultConfig(),
+	)
+	selector := chainselection.NewChainSelector(
+		chainselection.ChainSelectorConfig{},
+	)
+	held := newNodeTestConnId(3203)
+	other := newNodeTestConnId(3204)
+	require.True(t, state.AddClientConnId(held))
+	tip := ochainsync.Tip{
+		Point:       ocommon.NewPoint(100, []byte("selected")),
+		BlockNumber: 10,
+	}
+	require.True(t, selector.UpdatePeerTip(held, tip, nil))
+	n := &Node{
+		config: Config{
+			logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		},
+		chainsyncState: state,
+		chainSelector:  selector,
+	}
+	n.handleChainSwitchEvent(event.NewEvent(
+		chainselection.ChainSwitchEventType,
+		chainselection.ChainSwitchEvent{NewConnectionId: held, NewTip: tip},
+	))
+	selector.RemovePeer(held)
+	require.Nil(t, selector.GetBestPeer())
+
+	// A coalesced selected-to-none event can name a later previous peer
+	// than the one whose switch is held.
+	n.handleChainSelectedNoneEvent(event.NewEvent(
+		chainselection.ChainSelectedNoneEventType,
+		chainselection.ChainSelectedNoneEvent{PreviousConnectionId: other},
+	))
+	state.UpdateClientTipWithoutDedup(held, tip.Point, tip)
+
+	require.Nil(t, state.GetClientConnId())
+}
