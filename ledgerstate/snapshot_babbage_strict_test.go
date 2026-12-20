@@ -173,3 +173,64 @@ func TestParseSnapshotDataRefusesMisshapenBabbageCertState(t *testing.T) {
 		})
 	}
 }
+
+// TestParseSnapshotDataRefusesBabbageNullAccountsAndExtraTag pins that a
+// Babbage DState whose account map is null, which would read as no accounts,
+// and a NoPParamsUpdate carrying a payload are refused as unread state.
+func TestParseSnapshotDataRefusesBabbageNullAccountsAndExtraTag(t *testing.T) {
+	t.Parallel()
+	pp, err := cbor.Encode(testBabbagePParams())
+	require.NoError(t, err)
+	var fields []cbor.RawMessage
+	_, err = cbor.Decode(babbageDState(t, babbageDStateParts{}), &fields)
+	require.NoError(t, err)
+	fields[0] = cbor.RawMessage{0xf6}
+	nullAccounts, err := cbor.Encode(fields)
+	require.NoError(t, err)
+	empty := map[uint64]uint64{}
+	cases := map[string]struct {
+		data []byte
+		want string
+	}{
+		"null accounts": {
+			babbageSnapshotDataWith(
+				t, babbageEmptyGov(t),
+				babbageCertStateWith(t, nullAccounts), true, false,
+			),
+			"accounts",
+		},
+		"NoPParamsUpdate with payload": {
+			babbageSnapshotData(t, babbageGovState(
+				t, empty, empty, []any{uint64(0), cbor.RawMessage(pp)},
+			), true, false),
+			"tag 0",
+		},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			_, err := ParseSnapshotBytes(c.data)
+			require.ErrorIs(t, err, ErrPreConwaySnapshotUnsupported)
+			require.ErrorContains(t, err, "cannot establish")
+			require.ErrorContains(t, err, c.want)
+		})
+	}
+}
+
+// TestParseSnapshotDataRefusesBabbageUnreadableHeaderState pins that a
+// Babbage state whose HeaderState cannot be read is refused as unimportable,
+// so a bootstrap replays it as it did every Babbage state.
+func TestParseSnapshotDataRefusesBabbageUnreadableHeaderState(t *testing.T) {
+	t.Parallel()
+	var outer []cbor.RawMessage
+	_, err := cbor.Decode(
+		babbageSnapshotData(t, babbageEmptyGov(t), true, false), &outer,
+	)
+	require.NoError(t, err)
+	outer[1] = cbor.RawMessage{0x80}
+	data, err := cbor.Encode(outer)
+	require.NoError(t, err)
+	_, err = ParseSnapshotBytes(data)
+	require.ErrorIs(t, err, ErrPreConwaySnapshotUnsupported)
+	require.ErrorContains(t, err, "HeaderState")
+}

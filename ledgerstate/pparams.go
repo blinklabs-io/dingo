@@ -319,6 +319,13 @@ func checkNoPendingPParamsUpdate(
 	}
 	switch tag {
 	case 0:
+		if len(future) != 1 {
+			return fmt.Errorf(
+				"cannot establish that no protocol-parameter update is "+
+					"pending: future parameters tag 0 has %d elements",
+				len(future),
+			)
+		}
 		return nil
 	case 1:
 		return errors.New(

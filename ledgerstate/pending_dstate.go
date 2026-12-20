@@ -78,6 +78,11 @@ func preConwayDStateEffects(
 	if len(ds) != 4 {
 		return nil, fail("DState has %d elements, expected 4", len(ds))
 	}
+	// The accounts are a [credentials, pointers] UMap; a null would read as
+	// no accounts.
+	if len(ds[0]) == 0 || ds[0][0]>>5 != 4 {
+		return nil, fail("DState accounts are not an array")
+	}
 
 	future, err := decodeMapEntries(ds[1])
 	if err != nil {

@@ -144,6 +144,15 @@ func parseSnapshotData(data []byte) (*RawLedgerState, error) {
 	// HeaderState = [WithOrigin AnnTip, ChainDepState telescope]
 	nonces, nonceErr := parsePraosNonces(outer[1])
 	if nonceErr != nil {
+		// Like its era state, a pre-Conway HeaderState the import cannot
+		// read leaves the state unimportable, so a bootstrap replays it.
+		if result.EraIndex >= EraShelley && result.EraIndex < EraConway {
+			return nil, fmt.Errorf(
+				"%w (current era %s): extracting Praos HeaderState: %w",
+				ErrPreConwaySnapshotUnsupported,
+				EraName(result.EraIndex), nonceErr,
+			)
+		}
 		if result.EraIndex >= EraShelley {
 			return nil, fmt.Errorf(
 				"extracting Praos HeaderState: %w", nonceErr,
