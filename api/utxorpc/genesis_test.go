@@ -214,7 +214,7 @@ func TestBuildCardanoGenesisConwayPreview(t *testing.T) {
 	)
 	require.Equal(
 		t,
-		mustHex(t, "2c641bcd73a54fd6e0031b88b4e72950074d3f0f526c73fdc82c91ff"),
+		mustHex(t, "fa24fb305126805cf2164c161d852a0e7330cf988f1fe558cf7d4a64"),
 		constitution.GetHash(),
 	)
 

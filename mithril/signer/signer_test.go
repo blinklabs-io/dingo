@@ -187,6 +187,12 @@ type stubAggregator struct {
 	nextParams        *mithril.ProtocolParameters
 	registeredAtShift uint64
 
+	// era is the Mithril era /status reports; an empty era makes the stub
+	// serve no status, as an aggregator that predates the eras does.
+	era string
+	// statusUnavailable makes /status fail with a server error.
+	statusUnavailable atomic.Bool
+
 	// failEpochSettings is the number of epoch-settings requests to fail.
 	failEpochSettings atomic.Int32
 	// signatureStatus is the status returned for the next signature
@@ -212,6 +218,20 @@ func newStubAggregator(t *testing.T) *stubAggregator {
 		signatures:        make(chan map[string]any, 8),
 	}
 	mux := http.NewServeMux()
+	mux.HandleFunc(
+		"/status",
+		func(w http.ResponseWriter, r *http.Request) {
+			if stub.statusUnavailable.Load() {
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			if stub.era == "" {
+				http.NotFound(w, r)
+				return
+			}
+			writeJSON(w, mithril.AggregatorStatus{MithrilEra: stub.era})
+		},
+	)
 	mux.HandleFunc(
 		"/epoch-settings",
 		func(w http.ResponseWriter, _ *http.Request) {
@@ -335,7 +355,7 @@ func (s *stubAggregator) addSigners(
 	t.Helper()
 	// A signer that cannot register yet, or no longer can, still has a key
 	// to list; those tests end before anything is signed.
-	ours, err := own.registration()
+	ours, _, err := own.stmRegistration()
 	if err != nil {
 		encoded, encErr := own.stmVK.Encode()
 		require.NoError(t, encErr)
@@ -415,7 +435,9 @@ func (s *stubAggregator) ledgerStakes(
 	switch epoch {
 	case testEpoch - 1:
 		registered = s.current
-	case testEpoch:
+	case testEpoch, testEpoch + 1:
+		// The next epoch's election stake, which the signer's own
+		// registration is recorded against, is already known.
 		registered = s.next
 	default:
 		return nil, fmt.Errorf("no stake distribution for epoch %d", epoch)
@@ -554,6 +576,23 @@ func TestRunRegistersWithKESBoundVerificationKey(t *testing.T) {
 	wantPartyID := lcommon.PoolId(
 		lcommon.Blake2b224Hash(s.keys.coldVKeyBytes),
 	).String()
+	// The SNARK key is registered in every era; its proof of bound
+	// possession is randomised, so it is verified rather than compared.
+	snarkKeys := mithril.AggregatorSigner{
+		PartyID:                       wantPartyID,
+		OperationalCertificate:        wantOpCert,
+		KESPeriod:                     testRelativeKESPeriod,
+		VerificationKeySnark:          got["verification_key_for_snark"].(string),
+		VerificationKeySignatureSnark: got["verification_key_signature_for_snark"].(string),
+		ProofOfBoundPossessionSnark:   got["proof_of_bound_possession_for_snark"].(string),
+	}
+	_, err = mithril.VerifySignerSnarkRegistration(
+		snarkKeys, s.stub.stakes[wantPartyID], testEpoch+1,
+	)
+	require.NoError(t, err)
+	delete(got, "verification_key_for_snark")
+	delete(got, "verification_key_signature_for_snark")
+	delete(got, "proof_of_bound_possession_for_snark")
 	assert.Equal(t, map[string]any{
 		"epoch":                      float64(testEpoch + 1),
 		"party_id":                   wantPartyID,
@@ -1079,6 +1118,27 @@ func TestRoundSignsWhenRegistrationFails(t *testing.T) {
 	// Signing is final for the epoch; only the registration is retried.
 	require.NoError(t, s.round(t.Context()))
 	assert.Len(t, s.stub.registrations, 2)
+	assert.Len(t, s.stub.signatures, 1)
+}
+
+// The era only selects what is signed: the registration is the same in every
+// era, so a status the aggregator cannot serve does not keep the signer from
+// registering for the next epoch.
+func TestRoundRegistersWhenStatusIsUnavailable(t *testing.T) {
+	t.Parallel()
+	s := newTestSigner(t, testOptions{ownIsCurrent: true})
+	s.stub.statusUnavailable.Store(true)
+
+	err := s.round(t.Context())
+	require.Error(t, err, "signing needs the era")
+	assert.Len(t, s.stub.registrations, 1)
+	assert.Empty(t, s.stub.signatures)
+
+	// Registration is final for the epoch; signing is retried once the
+	// status is served.
+	s.stub.statusUnavailable.Store(false)
+	require.NoError(t, s.round(t.Context()))
+	assert.Len(t, s.stub.registrations, 1)
 	assert.Len(t, s.stub.signatures, 1)
 }
 

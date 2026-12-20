@@ -528,6 +528,7 @@ func TestRemoteEventsRefuseOversizedMessage(t *testing.T) {
 	t.Parallel()
 	const maxMessage = 64 << 10
 	nodeA := newEventFixture(t, nil, false)
+	gate := &gateTransport{next: nodeA.srv.Client().Transport}
 	busB := event.NewEventBus(nil, nil)
 	t.Cleanup(busB.Close)
 	got := newRemoteCollector(busB)
@@ -537,7 +538,7 @@ func TestRemoteEventsRefuseOversizedMessage(t *testing.T) {
 		EventBus:        busB,
 		NodeID:          "node-b",
 		Sources:         []RemoteEventSource{{Name: "a", URL: nodeA.srv.URL}},
-		HTTPClient:      nodeA.srv.Client(),
+		HTTPClient:      &http.Client{Transport: gate},
 		InitialBackoff:  10 * time.Millisecond,
 		MaxBackoff:      20 * time.Millisecond,
 		maxMessageBytes: maxMessage,
@@ -553,8 +554,16 @@ func TestRemoteEventsRefuseOversizedMessage(t *testing.T) {
 	waitActive(t, nodeA, 1)
 	nodeA.publishChurn(strings.Repeat("a", maxMessage+1))
 	require.Eventually(t, func() bool {
-		return logs.count("remote event source stream refused") == 1
-	}, eventTestWait, 5*time.Millisecond)
+		return logs.count("remote event source stream refused") >= 1
+	}, eventTestWait, time.Millisecond)
+	// The client retries the refused stream and is refused again each time;
+	// the warning is not repeated, though every retry first receives the
+	// source's ready response. Each retry is a new request, so the count is
+	// read only once several have been made.
+	require.Eventually(t, func() bool {
+		return gate.calls.Load() >= 4
+	}, eventTestWait, time.Millisecond)
+	require.Equal(t, 1, logs.count("remote event source stream refused"))
 	require.Zero(t, got.count())
 }
 

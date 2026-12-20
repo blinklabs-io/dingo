@@ -431,6 +431,12 @@ func (n *Node) handleChainSelectedNoneEventLocked(
 		n.chainsyncState.ClearClientConnId(e.PreviousConnectionId)
 		return
 	}
+	// A switch held for a peer that has not delivered a header belongs to a
+	// selection that has ended; it must not activate on that first header. As
+	// with the active connection, a coalesced event may name a different peer.
+	// Drop it before clearing the active connection, so a first header cannot
+	// install that peer after the active connection was cleared.
+	n.chainsyncState.ClearPendingClientConnId()
 	// When the selector still has no best peer, clear whichever connection the
 	// chainsync registry currently considers active. A coalesced newer event may
 	// name a different previous peer after intervening switch events were

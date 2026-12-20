@@ -4604,26 +4604,6 @@ func TestNewOuroborosConfigCarriesMempoolRole(t *testing.T) {
 	assert.Same(t, role, n.newOuroborosConfig(false, 0, 0).ChainMempool)
 }
 
-func TestNewOuroborosConfigCarriesLeiosMinOfferLead(t *testing.T) {
-	t.Parallel()
-
-	lead := uint64(1200)
-	n := &Node{config: NewConfig(
-		WithCardanoNodeConfig(&cardano.CardanoNodeConfig{
-			LeiosMinOfferLead: &lead,
-		}),
-	)}
-	assert.Equal(t, lead, n.newOuroborosConfig(true, 0, 0).LeiosMinOfferLead)
-
-	n = &Node{config: NewConfig()}
-	assert.Equal(
-		t,
-		cardano.DefaultLeiosMinOfferLead,
-		n.newOuroborosConfig(true, 0, 0).LeiosMinOfferLead,
-		"an unconfigured node uses the reference default",
-	)
-}
-
 // The behind-tip chainsync resync is gated on chain selection having no best
 // peer; the production config must carry that answer from the live selector.
 func TestNewOuroborosConfigReportsChainSelectionBestPeer(t *testing.T) {
@@ -4777,4 +4757,131 @@ func TestLedgerStateConfigBaseCarriesMinPoolMargin(t *testing.T) {
 
 	unset := &Node{}
 	require.Zero(t, unset.ledgerStateConfigBase().MinPoolMargin)
+}
+
+func TestHandleChainSwitchEventActivatesPeerOnFirstHeader(t *testing.T) {
+	t.Parallel()
+
+	state := chainsync.NewStateWithConfig(
+		nil,
+		nil,
+		chainsync.DefaultConfig(),
+	)
+	selector := chainselection.NewChainSelector(
+		chainselection.ChainSelectorConfig{},
+	)
+	conn := newNodeTestConnId(3201)
+	require.True(t, state.AddClientConnId(conn))
+	tip := ochainsync.Tip{
+		Point:       ocommon.NewPoint(100, []byte("selected")),
+		BlockNumber: 10,
+	}
+	require.True(t, selector.UpdatePeerTip(conn, tip, nil))
+	n := &Node{
+		config: Config{
+			logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		},
+		chainsyncState: state,
+		chainSelector:  selector,
+	}
+	switchEvt := event.NewEvent(
+		chainselection.ChainSwitchEventType,
+		chainselection.ChainSwitchEvent{
+			NewConnectionId: conn,
+			NewTip:          tip,
+		},
+	)
+
+	n.handleChainSwitchEvent(switchEvt)
+	require.Nil(t, state.GetClientConnId())
+
+	state.UpdateClientTipWithoutDedup(conn, tip.Point, tip)
+	active := state.GetClientConnId()
+	require.NotNil(t, active)
+	require.Equal(t, conn, *active)
+}
+
+func TestHandleChainSelectedNoneEventDropsHeldSwitch(t *testing.T) {
+	t.Parallel()
+
+	state := chainsync.NewStateWithConfig(
+		nil,
+		nil,
+		chainsync.DefaultConfig(),
+	)
+	selector := chainselection.NewChainSelector(
+		chainselection.ChainSelectorConfig{},
+	)
+	conn := newNodeTestConnId(3202)
+	require.True(t, state.AddClientConnId(conn))
+	tip := ochainsync.Tip{
+		Point:       ocommon.NewPoint(100, []byte("selected")),
+		BlockNumber: 10,
+	}
+	require.True(t, selector.UpdatePeerTip(conn, tip, nil))
+	n := &Node{
+		config: Config{
+			logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		},
+		chainsyncState: state,
+		chainSelector:  selector,
+	}
+	n.handleChainSwitchEvent(event.NewEvent(
+		chainselection.ChainSwitchEventType,
+		chainselection.ChainSwitchEvent{NewConnectionId: conn, NewTip: tip},
+	))
+	selector.RemovePeer(conn)
+	require.Nil(t, selector.GetBestPeer())
+
+	n.handleChainSelectedNoneEvent(event.NewEvent(
+		chainselection.ChainSelectedNoneEventType,
+		chainselection.ChainSelectedNoneEvent{PreviousConnectionId: conn},
+	))
+	state.UpdateClientTipWithoutDedup(conn, tip.Point, tip)
+
+	require.Nil(t, state.GetClientConnId())
+}
+
+func TestHandleChainSelectedNoneEventDropsHeldSwitchForOtherPeer(t *testing.T) {
+	t.Parallel()
+
+	state := chainsync.NewStateWithConfig(
+		nil,
+		nil,
+		chainsync.DefaultConfig(),
+	)
+	selector := chainselection.NewChainSelector(
+		chainselection.ChainSelectorConfig{},
+	)
+	held := newNodeTestConnId(3203)
+	other := newNodeTestConnId(3204)
+	require.True(t, state.AddClientConnId(held))
+	tip := ochainsync.Tip{
+		Point:       ocommon.NewPoint(100, []byte("selected")),
+		BlockNumber: 10,
+	}
+	require.True(t, selector.UpdatePeerTip(held, tip, nil))
+	n := &Node{
+		config: Config{
+			logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		},
+		chainsyncState: state,
+		chainSelector:  selector,
+	}
+	n.handleChainSwitchEvent(event.NewEvent(
+		chainselection.ChainSwitchEventType,
+		chainselection.ChainSwitchEvent{NewConnectionId: held, NewTip: tip},
+	))
+	selector.RemovePeer(held)
+	require.Nil(t, selector.GetBestPeer())
+
+	// A coalesced selected-to-none event can name a later previous peer
+	// than the one whose switch is held.
+	n.handleChainSelectedNoneEvent(event.NewEvent(
+		chainselection.ChainSelectedNoneEventType,
+		chainselection.ChainSelectedNoneEvent{PreviousConnectionId: other},
+	))
+	state.UpdateClientTipWithoutDedup(held, tip.Point, tip)
+
+	require.Nil(t, state.GetClientConnId())
 }

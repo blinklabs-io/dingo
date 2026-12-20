@@ -1290,6 +1290,40 @@ func TestLoadLedgerStateConfigPropagatesMinPoolMargin(t *testing.T) {
 	require.Zero(t, run(0).MinPoolMargin)
 }
 
+// TestLoadLedgerStateConfigPropagatesPledgeLeverage verifies that load mode
+// carries the operator pledge leverage override into the ledger config,
+// matching serve mode, since replay without it computes different rewards.
+func TestLoadLedgerStateConfigPropagatesPledgeLeverage(t *testing.T) {
+	t.Parallel()
+	nodeCfg := previewNodeConfig(t)
+	run := func(enabled bool, leverage uint) ledger.LedgerStateConfig {
+		cfg := &config.Config{
+			Network:               "preview",
+			PledgeLeverageEnabled: enabled,
+			PledgeLeverage:        leverage,
+		}
+		return loadLedgerStateConfig(cfg, nodeCfg, nil, nil, nil, nil)
+	}
+	on := run(true, 250)
+	require.True(t, on.PledgeLeverageEnabled)
+	require.Equal(t, uint(250), on.PledgeLeverage)
+	require.False(t, run(false, 0).PledgeLeverageEnabled)
+}
+
+// TestLoadLedgerStateConfigPropagatesStartEra verifies that load mode tells
+// the ledger the configured start era, matching serve mode, since the era
+// chosen for a fresh database decides the epoch cache replay writes.
+func TestLoadLedgerStateConfigPropagatesStartEra(t *testing.T) {
+	t.Parallel()
+	nodeCfg := previewNodeConfig(t)
+	run := func(era config.StartEra) ledger.LedgerStateConfig {
+		cfg := &config.Config{Network: "preview", StartEra: era}
+		return loadLedgerStateConfig(cfg, nodeCfg, nil, nil, nil, nil)
+	}
+	require.True(t, run(config.StartEraDijkstra).StartInDijkstra)
+	require.False(t, run(config.StartEraDefault).StartInDijkstra)
+}
+
 // TestLoadCaptureFailureTrackerSurfacesFailures verifies that a recorded capture
 // failure surfaces as an error that preserves the first cause and names every
 // failed epoch. This is the load-mode safety net for the epoch-0 genesis
