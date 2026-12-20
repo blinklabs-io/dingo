@@ -759,6 +759,7 @@ func TestTxSubmissionMaxPerSecondSurvivesTheLoadPipeline(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			resetGlobalConfig()
 			t.Cleanup(resetGlobalConfig)
+			unsetEnv(t, "DINGO_TX_SUBMISSION_MAX_PER_SECOND")
 			for k, v := range tc.env {
 				t.Setenv(k, v)
 			}

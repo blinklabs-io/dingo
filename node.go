@@ -819,8 +819,8 @@ func (n *Node) newOuroborosConfig(
 		// dropped. Unset on other networks (fast dead-peer eviction retained).
 		KeepAliveTimeout: keepAliveTimeout,
 		// Per-peer bound on inbound TxSubmission offers. The ouroboros
-		// package leaves the limiter off at zero, so the default must be set
-		// here; zero reaches it only when an operator configures it.
+		// package leaves the limiter off at zero, so the Config default must
+		// stay non-zero; zero reaches here only when an operator sets it.
 		MaxTxSubmissionsPerSecond: n.config.txSubmissionMaxPerSecond,
 	}
 }
