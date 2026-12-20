@@ -5120,7 +5120,11 @@ func (f *BlockForger) prepareLeiosEndorserBlock(
 				limitsErr,
 			)
 		}
-		if rankingLimits.era == eraDijkstra {
+		// If the ranking block certifies a closure, then it gets no ranking
+		// limits, so that no prefix is selected for it: a certifying block
+		// carries no transactions (CIP-0164), and a prefix would make the
+		// builder drop the announcement of the endorser block built after it.
+		if rankingLimits.era == eraDijkstra && basis.closure == nil {
 			limits.ranking = &rankingLimits
 		}
 	}
