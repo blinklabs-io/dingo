@@ -1191,16 +1191,18 @@ func validatePoolDelegators(pool Pool) error {
 	if len(pool.Delegators) == 0 {
 		return nil
 	}
-	seenDelegators := make(map[string]struct{}, len(pool.Delegators))
+	seenDelegators := make(map[Credential]struct{}, len(pool.Delegators))
 	var totalDelegatorStake uint64
 	for _, delegator := range pool.Delegators {
-		if err := validateCredential(
-			delegator.Credential,
-			fmt.Sprintf("pool %s delegator", pool.ID.String()),
-		); err != nil {
-			return err
+		if delegator.Credential.Tag > 1 {
+			return fmt.Errorf(
+				"%w: pool %s delegator has invalid credential tag %d",
+				ErrInvalidParameters,
+				pool.ID.String(),
+				delegator.Credential.Tag,
+			)
 		}
-		key := delegator.Credential.Key()
+		key := delegator.Credential
 		if _, ok := seenDelegators[key]; ok {
 			return fmt.Errorf(
 				"%w: duplicate delegator %x in pool %s",
