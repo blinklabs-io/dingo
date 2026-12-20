@@ -268,10 +268,11 @@ func selectLedgerStateSnapshot(
 }
 
 // isPreConwayState reports whether newest, the state later than the
-// ImmutableDB tip, is a pre-Conway one the import refuses. A state that cannot be read, fails its
-// manifest digest, or is any other era reports false, which leaves the caller's
-// ErrLedgerStateTooRecent in place. A signed tree's state is checked against
-// the manifest before its era is trusted.
+// ImmutableDB tip, is a pre-Conway one: a ledger replay replaces it whether
+// or not the import could read it. A state that cannot be read, fails its
+// manifest digest, or is any other era reports false, which leaves the
+// caller's ErrLedgerStateTooRecent in place. A signed tree's state is checked
+// against the manifest before its era is trusted.
 func isPreConwayState(
 	newest *ledgerstate.SnapshotFiles,
 	signedBy map[string]string,
@@ -284,8 +285,34 @@ func isPreConwayState(
 		verifySignedState(newest.StatePath, stateBytes, signedBy) != nil {
 		return false
 	}
-	_, err = ledgerstate.ParseSnapshotBytes(stateBytes)
-	return errors.Is(err, ledgerstate.ErrPreConwaySnapshotUnsupported)
+	state, err := ledgerstate.ParseSnapshotBytes(stateBytes)
+	if err != nil {
+		return errors.Is(err, ledgerstate.ErrPreConwaySnapshotUnsupported)
+	}
+	return state.EraIndex < ledgerstate.EraConway
+}
+
+// requireGenesisDelegates refuses a pre-Conway state whose genesis delegates
+// are not those of the Shelley genesis in nodeCfg: the import records no
+// genesis delegation certificate, so the ledger would take the wrong set. With
+// no node configuration there is nothing to compare with, and a state that
+// has delegates is refused. The error wraps
+// ledgerstate.ErrPreConwaySnapshotUnsupported.
+func requireGenesisDelegates(
+	state *ledgerstate.RawLedgerState,
+	nodeCfg *cardano.CardanoNodeConfig,
+) error {
+	if state.GenDelegs == nil {
+		return nil
+	}
+	if nodeCfg == nil || nodeCfg.ShelleyGenesis() == nil {
+		return fmt.Errorf(
+			"%w: the genesis delegates differ from the Shelley genesis: "+
+				"no Shelley genesis to compare with",
+			ledgerstate.ErrPreConwaySnapshotUnsupported,
+		)
+	}
+	return state.RequireGenesisDelegates(nodeCfg.ShelleyGenesis().GenDelegs)
 }
 
 // importLedgerState finds, parses, and imports the ledger state
@@ -472,16 +499,10 @@ func importPreparedLedgerState(
 	// through import, so the UTxO table and state are the checked files.
 	state := prepared.state
 
-	// A pre-Conway state's genesis delegates must be the genesis file's: the
-	// import records no genesis delegation certificate.
-	if state.GenDelegs != nil {
-		var genDelegs map[string]map[string]string
-		if nodeCfg != nil && nodeCfg.ShelleyGenesis() != nil {
-			genDelegs = nodeCfg.ShelleyGenesis().GenDelegs
-		}
-		if err := state.RequireGenesisDelegates(genDelegs); err != nil {
-			return 0, nil, err
-		}
+	// The backstop for the callers that have no replay to fall back to: Sync
+	// checks right after preparing, where a refusal can still be replayed.
+	if err := requireGenesisDelegates(state, nodeCfg); err != nil {
+		return 0, nil, err
 	}
 
 	// Build import key for resume tracking. A catch-up reconcile must run the

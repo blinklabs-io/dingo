@@ -152,7 +152,8 @@ func preConwayDStateEffects(
 // from the genesis file plus the certificates it recorded, so a state whose
 // delegates were re-delegated would import with the wrong set. The error
 // wraps ErrPreConwaySnapshotUnsupported. A state with no recorded delegates
-// (Conway and later) always passes.
+// (Conway and later) always passes, and a state whose delegate set is empty
+// matches a genesis with none.
 func (s *RawLedgerState) RequireGenesisDelegates(
 	genesis map[string]map[string]string,
 ) error {
@@ -165,9 +166,6 @@ func (s *RawLedgerState) RequireGenesisDelegates(
 				"Shelley genesis: %s",
 			ErrPreConwaySnapshotUnsupported, EraName(s.EraIndex), reason,
 		)
-	}
-	if len(genesis) == 0 {
-		return mismatch("no Shelley genesis delegates to compare with")
 	}
 	want := make(map[string]map[string]string, len(genesis))
 	for key, v := range genesis {

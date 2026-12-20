@@ -517,3 +517,17 @@ func TestParseCertStateBabbageWithRegisteredPool(t *testing.T) {
 	)
 	require.Len(t, parsed.Accounts, 1)
 }
+
+// TestRequireGenesisDelegatesEmptyMatchesEmpty pins that a state with no
+// genesis delegates matches a genesis file with none, as in a devnet.
+func TestRequireGenesisDelegatesEmptyMatchesEmpty(t *testing.T) {
+	t.Parallel()
+	state := &RawLedgerState{
+		EraIndex:  EraBabbage,
+		GenDelegs: map[string]GenesisDelegate{},
+	}
+	require.NoError(t, state.RequireGenesisDelegates(nil))
+	require.NoError(t, state.RequireGenesisDelegates(
+		map[string]map[string]string{},
+	))
+}

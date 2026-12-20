@@ -15,6 +15,7 @@
 package mithril
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -57,7 +58,10 @@ type replayFixtureOptions struct {
 	// keepChunks selects a database that adopts the chunk files, as a node
 	// without history expiry does.
 	keepChunks bool
-	replay     func(
+	// genDelegs, when set, is the Shelley genesis genDelegs of the node
+	// configuration; the default is none.
+	genDelegs map[string]any
+	replay    func(
 		ctx context.Context,
 		db *database.Database,
 		dir string,
@@ -81,13 +85,25 @@ func syncOverRefusedState(
 		ancillaryLedgerState: opts.state,
 		ancillaryLedgerSlot:  stateSlot,
 	})
+	nodeCfg := testNodeConfigWithMithrilKeys(
+		t, fixture.genesisVKey, fixture.ancillaryVKey,
+	)
+	if opts.genDelegs != nil {
+		require.NoError(t, nodeCfg.LoadShelleyGenesisFromReader(
+			bytes.NewReader(testShelleyGenesisJSON(t, map[string]any{
+				"epochLength":      2000,
+				"slotLength":       1,
+				"activeSlotsCoeff": 0.05,
+				"securityParam":    2160,
+				"genDelegs":        opts.genDelegs,
+			})),
+		))
+	}
 	cfg := SyncConfig{
-		UtxoSet: newSyncTestSet(t),
-		Network: "preprod",
-		DataDir: t.TempDir(),
-		CardanoNodeConfig: testNodeConfigWithMithrilKeys(
-			t, fixture.genesisVKey, fixture.ancillaryVKey,
-		),
+		UtxoSet:           newSyncTestSet(t),
+		Network:           "preprod",
+		DataDir:           t.TempDir(),
+		CardanoNodeConfig: nodeCfg,
 		Backend:           BackendV2,
 		AggregatorURL:     fixture.server.URL,
 		AllowInsecureHTTP: true,
@@ -437,4 +453,70 @@ func TestReplaysLedgerOnlyForAFreshBootstrapOfAPreConwayState(t *testing.T) {
 			require.Equal(t, tc.want, tc.cfg.replaysLedger(tc.catchUp, tc.err))
 		})
 	}
+}
+
+// A Babbage state whose genesis delegates are not the genesis file's cannot
+// be imported, so the ledger is replayed instead of the sync failing.
+func TestSyncReplaysLedgerWhenBabbageGenesisDelegatesDiffer(t *testing.T) {
+	t.Parallel()
+	_, certifiedHash := validImmutableFiles(t, 1000)
+	var calls int
+	var dirs []string
+	_, result, err := syncOverRefusedState(t, replayFixtureOptions{
+		state:     babbageLedgerState(t, 1000, certifiedHash, false),
+		genDelegs: babbageGenesisDelegatesJSON(),
+		replay:    stubReplay(t, &calls, &dirs, 1000),
+	})
+	require.NoError(t, err,
+		"a state with re-delegated genesis keys must fall back to a replay")
+	require.Equal(t, 1, calls)
+	require.Equal(t, uint64(1000), result.LedgerSlot)
+}
+
+// A Babbage state with the genesis file's delegates, including none at all
+// against a genesis with none, is imported, not replayed.
+func TestSyncImportsBabbageStateWithMatchingGenesisDelegates(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		withGenDelegs bool
+		genesis       map[string]any
+	}{
+		"none in both":          {false, nil},
+		"the same delegate set": {true, babbageGenesisDelegatesJSON()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			_, certifiedHash := validImmutableFiles(t, 1000)
+			var calls int
+			var dirs []string
+			_, result, err := syncOverRefusedState(t, replayFixtureOptions{
+				state: babbageLedgerState(
+					t, 1000, certifiedHash, tc.withGenDelegs,
+				),
+				genDelegs: tc.genesis,
+				replay:    stubReplay(t, &calls, &dirs, 1000),
+			})
+			require.NoError(t, err)
+			require.Zero(t, calls, "a matching state is imported")
+			require.Equal(t, uint64(1000), result.LedgerSlot)
+		})
+	}
+}
+
+// A clean Babbage state packaged past the certified tip is replayed, as any
+// pre-Conway state is, and not refused as too recent.
+func TestSyncReplaysLedgerWhenCleanBabbageStateIsPastTheTip(t *testing.T) {
+	t.Parallel()
+	_, certifiedHash := validImmutableFiles(t, 1000)
+	var calls int
+	var dirs []string
+	_, result, err := syncOverRefusedState(t, replayFixtureOptions{
+		state:     babbageLedgerState(t, 1500, certifiedHash, false),
+		stateSlot: 1500,
+		replay:    stubReplay(t, &calls, &dirs, 1000),
+	})
+	require.NoError(t, err,
+		"a clean pre-Conway state past the tip must fall back to a replay")
+	require.Equal(t, 1, calls)
+	require.Equal(t, uint64(1000), result.LedgerSlot)
 }
