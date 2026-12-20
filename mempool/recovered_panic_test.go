@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -466,6 +467,34 @@ func TestMempool_CatchupPanicDoesNotBlockNextSubmit(t *testing.T) {
 	v.armed.Store(true)
 	requireRebuildPanicFreesSubmit(t, m, func() {})
 	require.NoError(t, m.Stop(ctx))
+}
+
+// A panic in readCatchupWindow, recovered by its caller, must leave
+// mutationMutex free.
+//
+// The panic source is the mutationWindow overflow: with an unbounded delta
+// cap and a journal start past its first entry, idx+limit wraps negative and
+// the slice bound panics. When that overflow is fixed, this test stops
+// panicking and must be re-pointed to a real panic source inside the window.
+func TestMempool_CatchupWindowPanicFreesMutationLock(t *testing.T) {
+	t.Parallel()
+
+	m := newTestMempool(t)
+
+	// Two journal entries and a read from past the first put idx at 1, so
+	// that idx+math.MaxInt overflows.
+	m.mutationMutex.Lock()
+	m.revalidationDeltaCap = math.MaxInt
+	m.mutationJournal = []mempoolMutation{{seq: 1}, {seq: 2}}
+	m.mutationMutex.Unlock()
+
+	recovered := callRecovering(func() { _, _ = m.readCatchupWindow(1) })
+	require.NotNil(t, recovered, "readCatchupWindow did not panic; re-point this test")
+	require.True(
+		t, m.mutationMutex.TryLock(), "mutationMutex left held",
+	)
+	m.mutationMutex.Unlock()
+	require.NoError(t, m.Stop(context.Background()))
 }
 
 // A panic in the rebuild's commit, which holds mutationMutex, the pool lock
