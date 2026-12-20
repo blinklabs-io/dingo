@@ -3345,12 +3345,17 @@ func (m *Mempool) addTransactionAttempt(
 
 		// The mutation gate keeps this overlay snapshot stable while the
 		// potentially expensive ledger validation runs without the pool locks.
-		validateErr := validate(
-			tmpTx,
-			validConsumed,
-			validCreated,
-			validAccounts,
-		)
+		// The guard sits inside the session as well as around it, so that a
+		// session that recovers panics itself cannot report a validation
+		// panic as its own failure.
+		validateErr := guardValidation(func() error {
+			return validate(
+				tmpTx,
+				validConsumed,
+				validCreated,
+				validAccounts,
+			)
+		})
 		// Checked before the verdict: a base that already contains some of
 		// the pending transactions yields a wrong verdict either way.
 		if validAccounts.Moved() || !stillCurrent() {
