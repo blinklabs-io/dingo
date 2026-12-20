@@ -3361,12 +3361,6 @@ func (c *Config) MaxConnectionsPerIP() int {
 	return c.cfg.MaxConnectionsPerIP
 }
 
-// TxSubmissionMaxPerSecond returns the per-peer inbound TxSubmission offer
-// rate. 0 means no limit.
-func (c *Config) TxSubmissionMaxPerSecond() int {
-	return c.txSubmissionMaxPerSecond
-}
-
 // MaxInboundConns returns the maximum total inbound connections.
 func (c *Config) MaxInboundConns() int {
 	return c.cfg.MaxInboundConns
