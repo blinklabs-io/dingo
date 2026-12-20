@@ -18,6 +18,7 @@ package migrations_test
 
 import (
 	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -76,6 +77,43 @@ func TestFileLockerRefusesDirectory(t *testing.T) {
 	if err == nil {
 		_ = release()
 	}
+	require.ErrorContains(t, err, "is not a regular file")
+}
+
+// TestFileLockerRefusesCharacterDevice proves Acquire refuses a lock path
+// that is a character device, which opens read-only without error, instead
+// of locking it.
+func TestFileLockerRefusesCharacterDevice(t *testing.T) {
+	t.Parallel()
+
+	release, err := migrations.NewFileLocker("/dev/null").
+		Acquire(t.Context(), nil)
+	if err == nil {
+		_ = release()
+	}
+	require.ErrorContains(t, err, "is not a regular file")
+}
+
+// TestFileLockerRefusesSocket proves Acquire returns an error for a lock path
+// that is a Unix socket, instead of locking it or creating a file over it.
+func TestFileLockerRefusesSocket(t *testing.T) {
+	t.Parallel()
+
+	// A socket path is limited to about 100 bytes, which t.TempDir can
+	// exceed, so the socket lives in a short directory.
+	dir, err := os.MkdirTemp("", "dl")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	path := filepath.Join(dir, "lock.sock")
+
+	ln, err := net.Listen("unix", path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+
+	release, err := migrations.NewFileLocker(path).Acquire(t.Context(), nil)
+	if err == nil {
+		_ = release()
+	}
 	require.Error(t, err)
 }
 
@@ -102,7 +140,7 @@ func TestFileLockerRefusesNamedPipe(t *testing.T) {
 
 	select {
 	case err := <-errs:
-		require.Error(t, err)
+		require.ErrorContains(t, err, "is not a regular file")
 	case <-time.After(10 * time.Second):
 		t.Fatal("Acquire blocked on a named pipe past its context deadline")
 	}
