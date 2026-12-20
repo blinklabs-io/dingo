@@ -133,6 +133,17 @@ func (h engineHost) RewardRollbackSeq(txn ledgerdb.Txn) (uint64, error) {
 	return r.RewardRollbackSeq()
 }
 
+func (h engineHost) RewardRolledBackCredentials(
+	txn ledgerdb.Txn,
+	after uint64,
+) ([]models.StakeCredentialRef, bool, error) {
+	r := h.ls.rewardDerivedReader(txn)
+	if r == nil {
+		return nil, false, nil
+	}
+	return r.RewardRolledBackCredentials(after)
+}
+
 func (h engineHost) AccountInactivityActivationFloors(
 	txn ledgerdb.Txn,
 	refs []models.StakeCredentialRef,

@@ -137,6 +137,13 @@ func (deriveHost) RewardRollbackSeq(ledgerdb.Txn) (uint64, error) {
 	return 0, nil
 }
 
+func (deriveHost) RewardRolledBackCredentials(
+	ledgerdb.Txn,
+	uint64,
+) ([]models.StakeCredentialRef, bool, error) {
+	return nil, false, nil
+}
+
 // AccountInactivityActivationFloors reports the activation epoch for every
 // account the one-time activation stamped, which the reward round clamps the
 // account's expiration to.

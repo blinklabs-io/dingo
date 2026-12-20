@@ -453,6 +453,11 @@ var (
 	// the transaction that makes it, so a reader that recorded the counter
 	// knows whether any rollback has run since.
 	rollbackSeqKey = []byte("mrbseq")
+	// rollbackAccountsPrefix keys, by rollback counter value, the credentials of
+	// the accounts whose rows the rollback that set that value undid. Every
+	// bump of the counter writes the entry in the same transaction, so a value
+	// without one was not written by this code.
+	rollbackAccountsPrefix = []byte("mrbacct:")
 	// drepPowerKey is set once the DRepPowerTag, DRepContribTag,
 	// DRepPendingTag, DRepExpiringTag and DRepExpiringPendingTag rows agree
 	// with the account, stake sum and reward output rows. While it is absent

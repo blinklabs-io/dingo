@@ -386,6 +386,23 @@ func (s *Set) RewardRollbackSeq() (uint64, error) {
 	return s.store.RollbackSeq()
 }
 
+// RewardRolledBackCredentials returns the credentials whose accounts the
+// rollbacks after counter value after undid. It reports false when the list
+// may miss one, and then any account may have changed.
+func (s *Set) RewardRolledBackCredentials(
+	after uint64,
+) ([]models.StakeCredentialRef, bool, error) {
+	got, complete, err := s.store.RolledBackAccounts(after)
+	if err != nil || !complete {
+		return nil, false, err
+	}
+	refs := make([]models.StakeCredentialRef, 0, len(got))
+	for _, c := range got {
+		refs = append(refs, models.NewStakeCredentialRef(c.Tag, c.Key))
+	}
+	return refs, true, nil
+}
+
 // RewardPoolOutputRows returns the epoch's pool outputs ordered by pool.
 func (s *Set) RewardPoolOutputRows(
 	epoch uint64, asOf *uint64,

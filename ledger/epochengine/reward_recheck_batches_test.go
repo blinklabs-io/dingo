@@ -44,6 +44,15 @@ func (h batchRecheckHost) RewardRollbackSeq(ledgerdb.Txn) (uint64, error) {
 	return 1, nil
 }
 
+// RewardRolledBackCredentials lists nothing: the host cannot name the
+// credentials a rollback undid, so the recheck covers every output.
+func (batchRecheckHost) RewardRolledBackCredentials(
+	ledgerdb.Txn,
+	uint64,
+) ([]models.StakeCredentialRef, bool, error) {
+	return nil, false, nil
+}
+
 // batchRecheckDB records how much of the round's outputs and of the account
 // table each read returns.
 type batchRecheckDB struct {
