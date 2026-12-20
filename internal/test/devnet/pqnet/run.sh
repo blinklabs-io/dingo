@@ -62,6 +62,9 @@
 #   -M BYTES mempool capacity of every node (default 0: Dingo's default, 1 MiB
 #           or 25 MiB with -l 1). Set it to at least twice -X when overloading
 #           large blocks, or the mempool holds less than the next two blocks.
+#   -L RATE per-peer inbound tx-submission limit in transactions per second
+#           (default: Dingo's default of 100; 0 disables it). A producer fed
+#           only through a relay takes in no more than this from it.
 #   -E ADDR serve each node's node-to-client protocol on ADDR at its private
 #           port (BASE_PORT+20+index) and start no pump here, so pqpump can
 #           load the nodes from another machine with -nodes NAME=ADDR:PORT;
@@ -147,6 +150,7 @@ MAX_BLOCK_BODY_SIZE=0
 PUMP_WORKERS=1
 PUMP_LANES=32
 MEMPOOL_CAPACITY=0
+TX_PEER_RATE=""
 NTC_BIND_ADDR=""
 HOST_MAP=""
 LOCAL_NODES="pool1,pool2,pool3,relay"
@@ -157,7 +161,7 @@ COMPRESS_LOGS=0
 SCRAPE_INTERVAL=10
 SAMPLE_INTERVAL=5
 
-while getopts "d:p:t:q:l:V:r:f:k:e:b:m:B:K:R:C:o:T:X:W:N:Z:M:E:H:O:PS:G:" opt; do
+while getopts "d:p:t:q:l:V:r:f:k:e:b:m:B:K:R:C:o:T:X:W:N:Z:M:L:E:H:O:PS:G:" opt; do
 	case "${opt}" in
 	d) RUN_DIR="${OPTARG}" ;;
 	p) BASE_PORT="${OPTARG}" ;;
@@ -182,6 +186,7 @@ while getopts "d:p:t:q:l:V:r:f:k:e:b:m:B:K:R:C:o:T:X:W:N:Z:M:E:H:O:PS:G:" opt; d
 	N) PUMP_LANES="${OPTARG}" ;;
 	Z) COMPRESS_LOGS="${OPTARG}" ;;
 	M) MEMPOOL_CAPACITY="${OPTARG}" ;;
+	L) TX_PEER_RATE="${OPTARG}" ;;
 	E) NTC_BIND_ADDR="${OPTARG}" ;;
 	H) HOST_MAP="${OPTARG}" ;;
 	O) LOCAL_NODES="${OPTARG}" ;;
@@ -263,6 +268,10 @@ if ! [[ "${MAX_BLOCK_BODY_SIZE}" =~ ^[0-9]+$ ]]; then
 fi
 if ! [[ "${MEMPOOL_CAPACITY}" =~ ^[0-9]+$ ]]; then
 	echo "run.sh: -M takes a byte count" >&2
+	exit 2
+fi
+if [[ -n "${TX_PEER_RATE}" && ! "${TX_PEER_RATE}" =~ ^[0-9]+$ ]]; then
+	echo "run.sh: -L takes a transaction count" >&2
 	exit 2
 fi
 if [[ -n "${NTC_BIND_ADDR}" && ! "${NTC_BIND_ADDR}" =~ ^[0-9A-Fa-f.:]+$ ]]; then
@@ -457,7 +466,7 @@ start_node() {
 		zpids+=("$!")
 	fi
 	local config_args=()
-	if ((MEMPOOL_CAPACITY > 0)); then
+	if [[ -f "${RUN_DIR}/dingo.yaml" ]]; then
 		config_args=(--config "${RUN_DIR}/dingo.yaml")
 	fi
 	env "${env_args[@]}" "${RUN_DIR}/bin/dingo" "${config_args[@]}" serve "${consensus_args[@]}" \
@@ -494,6 +503,7 @@ write_run_json() {
   "pump_lanes": ${PUMP_LANES},
   "pump_remote": $(if [[ -n "${NTC_BIND_ADDR}" ]]; then echo true; else echo false; fi),
   "mempool_capacity": ${MEMPOOL_CAPACITY},
+  "tx_peer_rate": "${TX_PEER_RATE}",
   "host_map": "${HOST_MAP}",
   "local_nodes": "${LOCAL_NODES}",
   "compressed_logs": $(as_bool "${COMPRESS_LOGS}"),
@@ -557,6 +567,9 @@ write_run_json ""
 if ((MEMPOOL_CAPACITY > 0)); then
 	printf 'plugins:\n  mempool:\n    config:\n      capacity: %s\n' \
 		"${MEMPOOL_CAPACITY}" >"${RUN_DIR}/dingo.yaml"
+fi
+if [[ -n "${TX_PEER_RATE}" ]]; then
+	printf 'txSubmissionMaxPerSecond: %s\n' "${TX_PEER_RATE}" >>"${RUN_DIR}/dingo.yaml"
 fi
 for name in "${LOCAL[@]}"; do
 	case "${name}" in
