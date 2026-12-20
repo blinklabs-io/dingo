@@ -116,6 +116,21 @@ func genChunkedSnapshot(
 	}, pools
 }
 
+func TestValidateSnapshotAllocations(t *testing.T) {
+	snapshot, _ := genChunkedSnapshot(rand.New(rand.NewSource(1)), 1, 1000)
+	if err := validateSnapshot(snapshot); err != nil {
+		t.Fatal(err)
+	}
+	allocations := testing.AllocsPerRun(10, func() {
+		if err := validateSnapshot(snapshot); err != nil {
+			panic(err)
+		}
+	})
+	if allocations > 6500 {
+		t.Fatalf("snapshot validation allocated %.0f times, want at most 6500", allocations)
+	}
+}
+
 // poolSummaryOf strips Delegators/Owners, matching what a caller reading only
 // reward_pool_input rows (no reward_stake_input scan) would have for Pass 1.
 func poolSummaryOf(pool Pool) Pool {
