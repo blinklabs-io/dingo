@@ -156,6 +156,21 @@ func babbageSnapshotDataWith(
 	nested, utxoHD bool,
 ) []byte {
 	t.Helper()
+	return babbageSnapshotDataBlocks(
+		t, govState, certState, map[uint64]uint64{}, nested, utxoHD,
+	)
+}
+
+// babbageSnapshotDataBlocks is babbageSnapshotDataWith with the given
+// blocks-made map of the previous epoch.
+func babbageSnapshotDataBlocks(
+	t *testing.T,
+	govState []byte,
+	certState cbor.RawMessage,
+	blocksPrev any,
+	nested, utxoHD bool,
+) []byte {
+	t.Helper()
 	emptyMap := map[uint64]uint64{}
 	tip := []any{[]any{uint64(1000), uint64(7), make([]byte, 32)}}
 	utxoState := []any{
@@ -168,7 +183,7 @@ func babbageSnapshotDataWith(
 		[]any{[]any{emptyMap, emptyMap}, emptyMap, emptyMap},
 		[]any{emptyMap, []any{uint64(0), uint64(0)}},
 	}
-	nes := []any{uint64(77), emptyMap, emptyMap, epochState}
+	nes := []any{uint64(77), blocksPrev, emptyMap, epochState}
 	bound := []any{uint64(0), uint64(0), uint64(0)}
 	current := []any{bound, []any{tip, nes, []any{}}}
 

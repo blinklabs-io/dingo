@@ -41,8 +41,8 @@ var ErrByronSnapshotUnsupported = errors.New(
 // ErrPreConwaySnapshotUnsupported is returned for a snapshot that is not
 // importable from before Conway: one in Shelley through Alonzo, or a Babbage
 // one with a pending protocol-parameter update, a pending move of
-// instantaneous rewards or a pending genesis delegation, or whose pending
-// state cannot be read, or whose genesis delegates are not the Shelley
+// instantaneous rewards or a pending genesis delegation, or that cannot be
+// read, or whose genesis delegates are not the Shelley
 // genesis ones (see RawLedgerState.RequireGenesisDelegates). The import reads
 // none of these, so it would drop an update, a reward or pot transfer, or a
 // delegation the snapshot's ledger had already agreed on. A Babbage state
@@ -124,6 +124,14 @@ func parseSnapshotData(data []byte) (*RawLedgerState, error) {
 	// Parse the current era's state
 	result, err := parseCurrentEra(eraIndex, currentState)
 	if err != nil {
+		// A pre-Conway state the import cannot read is unimportable like
+		// any other, so a bootstrap replays it.
+		if eraIndex < EraConway {
+			return nil, fmt.Errorf(
+				"%w (current era %s): %w",
+				ErrPreConwaySnapshotUnsupported, EraName(eraIndex), err,
+			)
+		}
 		return nil, err
 	}
 	result.UTxOHD = isUTxOHD

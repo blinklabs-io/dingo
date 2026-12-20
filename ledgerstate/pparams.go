@@ -233,6 +233,26 @@ func preConwayLedgerState(nes [][]byte) ([][]byte, error) {
 	return ls, nil
 }
 
+// decodeStrictRawArray is decodeRawArray for an element that must be a CBOR
+// array: a null or undefined, which decodeRawArray reads as empty, is an
+// error.
+func decodeStrictRawArray(data []byte) ([][]byte, error) {
+	if len(data) == 0 || data[0]>>5 != 4 {
+		return nil, errors.New("not a CBOR array")
+	}
+	return decodeRawArray(data)
+}
+
+// decodeStrictUint decodes an unsigned integer, refusing a null or undefined
+// that would otherwise decode to zero.
+func decodeStrictUint(data []byte, v *uint64) error {
+	if len(data) == 0 || data[0]>>5 != 0 {
+		return errors.New("not a CBOR unsigned integer")
+	}
+	_, err := cbor.Decode(data, v)
+	return err
+}
+
 func checkNoPendingPParamsUpdate(
 	eraIndex int,
 	govStateData []byte,
@@ -249,7 +269,7 @@ func checkNoPendingPParamsUpdate(
 				"pending: decoding %s GovState: %w", EraName(eraIndex), err,
 		)
 	}
-	if len(fields) <= fieldFuturePParams {
+	if len(fields) != fieldFuturePParams+1 {
 		return fmt.Errorf(
 			"cannot establish that no protocol-parameter update is "+
 				"pending: %s GovState has %d elements, expected 5",
@@ -277,15 +297,21 @@ func checkNoPendingPParamsUpdate(
 			)
 		}
 	}
-	future, err := decodeRawArray(fields[fieldFuturePParams])
-	if err != nil || len(future) == 0 {
+	future, err := decodeStrictRawArray(fields[fieldFuturePParams])
+	if err != nil {
 		return fmt.Errorf(
 			"cannot establish that no protocol-parameter update is "+
-				"pending: decoding future parameters: %v", err,
+				"pending: decoding future parameters: %w", err,
+		)
+	}
+	if len(future) == 0 {
+		return errors.New(
+			"cannot establish that no protocol-parameter update is " +
+				"pending: future parameters are empty",
 		)
 	}
 	var tag uint64
-	if _, err := cbor.Decode(future[0], &tag); err != nil {
+	if err := decodeStrictUint(future[0], &tag); err != nil {
 		return fmt.Errorf(
 			"cannot establish that no protocol-parameter update is "+
 				"pending: decoding future parameters tag: %w", err,
@@ -306,7 +332,7 @@ func checkNoPendingPParamsUpdate(
 				len(future),
 			)
 		}
-		maybe, err := decodeRawArray(future[1])
+		maybe, err := decodeStrictRawArray(future[1])
 		if err != nil {
 			return fmt.Errorf(
 				"cannot establish that no protocol-parameter update is "+

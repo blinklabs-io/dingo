@@ -30,8 +30,9 @@ import (
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
 
-// ParseCertState decodes the CertState from raw CBOR.
-// CertState = [VState, PState, DState]
+// ParseCertState decodes the CertState from raw CBOR: the Conway
+// [VState, PState, DState], its flattened form, or the pre-Conway
+// [PState, DState].
 func ParseCertState(data cbor.RawMessage) (*ParsedCertState, error) {
 	certState, err := decodeRawArray(data)
 	if err != nil {

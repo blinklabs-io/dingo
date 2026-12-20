@@ -1,0 +1,127 @@
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package ledgerstate
+
+import (
+	"testing"
+
+	"github.com/blinklabs-io/gouroboros/cbor"
+	"github.com/stretchr/testify/require"
+)
+
+// TestParseSnapshotDataRefusesMisshapenBabbageGovState pins that a Babbage
+// GovState is read only in its exact shape: five fields, a future-parameters
+// tag that is an unsigned integer, and a potential update that is an array.
+// Anything else leaves the pending-update status unknown, so it is refused.
+func TestParseSnapshotDataRefusesMisshapenBabbageGovState(t *testing.T) {
+	t.Parallel()
+	pp, err := cbor.Encode(testBabbagePParams())
+	require.NoError(t, err)
+	empty := map[uint64]uint64{}
+	none := []any{uint64(0)}
+	cases := map[string]struct {
+		gov  []byte
+		want string
+	}{
+		"six fields": {
+			mustEncodeCbor(t, []any{
+				empty, empty, cbor.RawMessage(pp), cbor.RawMessage(pp),
+				none, uint64(0),
+			}),
+			"GovState has 6 elements",
+		},
+		"null future parameters tag": {
+			babbageGovState(t, empty, empty, []any{nil}),
+			"future parameters tag",
+		},
+		"null potential future parameters": {
+			babbageGovState(t, empty, empty, []any{uint64(2), nil}),
+			"potential future parameters",
+		},
+		"empty future parameters": {
+			babbageGovState(t, empty, empty, []any{}),
+			"future parameters are empty",
+		},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			data := babbageSnapshotData(t, c.gov, true, false)
+			_, err := ParseSnapshotBytes(data)
+			require.ErrorIs(t, err, ErrPreConwaySnapshotUnsupported)
+			require.ErrorContains(t, err, "cannot establish")
+			require.ErrorContains(t, err, c.want)
+			require.NotContains(t, err.Error(), "<nil>")
+		})
+	}
+}
+
+// TestParseSnapshotDataRefusesFiveFieldBabbageDState pins that a Babbage
+// DState is read only in its four-field shape: a trailing field the import
+// does not read leaves its pending effects unknown.
+func TestParseSnapshotDataRefusesFiveFieldBabbageDState(t *testing.T) {
+	t.Parallel()
+	var fields []cbor.RawMessage
+	_, err := cbor.Decode(babbageDState(t, babbageDStateParts{}), &fields)
+	require.NoError(t, err)
+	long, err := cbor.Encode(append(fields, cbor.RawMessage{0x00}))
+	require.NoError(t, err)
+	data := babbageSnapshotDataWith(
+		t, babbageEmptyGov(t), babbageCertStateWith(t, long), true, false,
+	)
+	_, err = ParseSnapshotBytes(data)
+	require.ErrorIs(t, err, ErrPreConwaySnapshotUnsupported)
+	require.ErrorContains(t, err, "DState has 5 elements")
+}
+
+// TestParseSnapshotDataRefusesUnreadableBabbageBody pins that a Babbage state
+// holding nothing pending but whose body cannot be read is refused as an
+// unimportable pre-Conway state, as every Babbage state was before, so a
+// bootstrap replays it rather than failing.
+func TestParseSnapshotDataRefusesUnreadableBabbageBody(t *testing.T) {
+	t.Parallel()
+	data := babbageSnapshotDataBlocks(
+		t, babbageEmptyGov(t), babbageCertState(t), uint64(0), true, false,
+	)
+	_, err := ParseSnapshotBytes(data)
+	require.ErrorIs(t, err, ErrPreConwaySnapshotUnsupported)
+	require.ErrorContains(t, err, "blocks made")
+}
+
+// TestRequireGenesisDelegatesMalformedGenesis pins that a genesis delegate
+// that is not hex is reported as malformed, not as a re-delegation.
+func TestRequireGenesisDelegatesMalformedGenesis(t *testing.T) {
+	t.Parallel()
+	state := &RawLedgerState{
+		EraIndex: EraBabbage,
+		GenDelegs: map[string]GenesisDelegate{
+			"aa": {Delegate: []byte{1}, VRF: []byte{2}},
+		},
+	}
+	for name, genesis := range map[string]map[string]string{
+		"delegate": {"delegate": "zz", "vrf": "02"},
+		"vrf":      {"delegate": "01", "vrf": "zz"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			err := state.RequireGenesisDelegates(
+				map[string]map[string]string{"aa": genesis},
+			)
+			require.ErrorIs(t, err, ErrPreConwaySnapshotUnsupported)
+			require.ErrorContains(t, err, "malformed")
+			require.NotContains(t, err.Error(), "re-delegated")
+		})
+	}
+}

@@ -72,7 +72,7 @@ func preConwayDStateEffects(
 	if err != nil {
 		return nil, fail("decoding DState: %v", err)
 	}
-	if len(ds) < 4 {
+	if len(ds) != 4 {
 		return nil, fail("DState has %d elements, expected 4", len(ds))
 	}
 
@@ -186,8 +186,13 @@ func (s *RawLedgerState) RequireGenesisDelegates(
 		}
 		delegate, err1 := hex.DecodeString(w["delegate"])
 		vrf, err2 := hex.DecodeString(w["vrf"])
-		if err := errors.Join(err1, err2); err != nil ||
-			!bytes.Equal(delegate, got.Delegate) ||
+		if err := errors.Join(err1, err2); err != nil {
+			return mismatch(fmt.Sprintf(
+				"genesis key %s has a malformed delegate or VRF in the "+
+					"genesis: %v", key, err,
+			))
+		}
+		if !bytes.Equal(delegate, got.Delegate) ||
 			!bytes.Equal(vrf, got.VRF) {
 			return mismatch("genesis key " + key + " was re-delegated")
 		}
