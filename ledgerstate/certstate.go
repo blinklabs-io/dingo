@@ -50,6 +50,10 @@ func ParseCertState(data cbor.RawMessage) (*ParsedCertState, error) {
 	if len(certState) == 3 {
 		return parseCertState3(certState)
 	}
+	// A pre-Conway CertState has no VState: [PState, DState].
+	if len(certState) == 2 {
+		return parseCertState2(certState)
+	}
 
 	// For 6+ element Conway structure, find PState and DState
 	// by looking for the large structural elements.
@@ -94,6 +98,37 @@ func parseCertState3(
 			return nil, fmt.Errorf(
 				"parsing DState: %w", err,
 			)
+		}
+		warnings = append(warnings, err)
+	}
+	result.Accounts = accounts
+
+	return result, errors.Join(warnings...)
+}
+
+// parseCertState2 handles the pre-Conway 2-element CertState, which has no
+// VState and holds the pool state first: [PState, DState]
+// (Cardano.Ledger.Shelley.State.CertState).
+func parseCertState2(
+	certState [][]byte,
+) (*ParsedCertState, error) {
+	result := &ParsedCertState{}
+	var warnings []error
+
+	pools, retirements, err := parsePStateWithRetirements(certState[0])
+	if err != nil {
+		if pools == nil {
+			return nil, fmt.Errorf("parsing PState: %w", err)
+		}
+		warnings = append(warnings, err)
+	}
+	result.Pools = pools
+	result.PendingPoolRetirements = retirements
+
+	accounts, err := parseDState(certState[1])
+	if err != nil {
+		if accounts == nil {
+			return nil, fmt.Errorf("parsing DState: %w", err)
 		}
 		warnings = append(warnings, err)
 	}

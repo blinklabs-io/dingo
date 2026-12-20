@@ -38,14 +38,17 @@ var ErrByronSnapshotUnsupported = errors.New(
 	"snapshot is in the Byron era: Byron ledger states are not supported",
 )
 
-// ErrPreConwaySnapshotUnsupported is returned for a snapshot whose current era
-// is Shelley through Babbage. Only Conway and later ledger states are
-// importable: the pending classic protocol-parameter update proposals and the
-// future parameters of earlier eras are not read, so the import would drop an
-// update the snapshot's ledger had already agreed on.
+// ErrPreConwaySnapshotUnsupported is returned for a snapshot that is not
+// importable from before Conway: one in Shelley through Alonzo, or a Babbage
+// one with a pending protocol-parameter update or whose pending-update state
+// cannot be read. The pending classic update proposals and the future
+// parameters of those eras are not read, so the import would drop an update
+// the snapshot's ledger had already agreed on. A Babbage state with neither
+// imports, as do Conway and later states.
 var ErrPreConwaySnapshotUnsupported = errors.New(
-	"snapshot is in a pre-Conway era: only Conway and later ledger " +
-		"states can be imported",
+	"snapshot is in a pre-Conway era that cannot be imported: only a " +
+		"Babbage state with no pending protocol-parameter update, and " +
+		"Conway and later states, can be imported",
 )
 
 // parseSnapshotData decodes the snapshot CBOR data. It handles both
@@ -89,12 +92,26 @@ func parseSnapshotData(data []byte) (*RawLedgerState, error) {
 	if eraIndex == EraByron {
 		return nil, ErrByronSnapshotUnsupported
 	}
-	if eraIndex < EraConway {
+	if eraIndex < EraBabbage {
 		return nil, fmt.Errorf(
 			"%w (current era %s)",
 			ErrPreConwaySnapshotUnsupported,
 			EraName(eraIndex),
 		)
+	}
+	// Babbage is imported only when its ledger state is shown to hold no
+	// pending update proposal and no future parameters.
+	if eraIndex < EraConway {
+		if err := requireNoPendingPParamsUpdate(
+			eraIndex, currentState,
+		); err != nil {
+			return nil, fmt.Errorf(
+				"%w (current era %s): %w",
+				ErrPreConwaySnapshotUnsupported,
+				EraName(eraIndex),
+				err,
+			)
+		}
 	}
 
 	// Parse the current era's state
@@ -1471,7 +1488,7 @@ func AggregatePoolStake(
 
 // parseSnapshotEpoch returns the epoch of the snapshot's ledger state without
 // decoding the era state past its NewEpochState epoch, so it accepts the
-// Shelley through Babbage states that parseSnapshotData refuses by era. Data
+// Shelley through Babbage states that parseSnapshotData refuses. Data
 // longer than maxBytes is refused before it is decoded.
 func parseSnapshotEpoch(data []byte, maxBytes int64) (uint64, error) {
 	if err := validateSnapshotSize(int64(len(data)), maxBytes); err != nil {

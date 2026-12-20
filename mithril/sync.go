@@ -1678,7 +1678,8 @@ func (cfg SyncConfig) keepsChunks(catchUp bool) bool {
 }
 
 // replaysLedger reports whether a refused ledger-state import is replaced by a
-// ledger replay: only a pre-Conway state, which Dingo cannot import. The era
+// ledger replay: only a pre-Conway state Dingo cannot import (Shelley through
+// Alonzo, or a Babbage one with a pending protocol-parameter update). The era
 // is read after the import's own preparation checked a signed tree's
 // signature, and the replay trusts nothing from the state. Any other
 // refusal (an unsafe path, a signature mismatch, a state past the ImmutableDB

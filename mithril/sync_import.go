@@ -240,8 +240,8 @@ func selectLedgerStateSnapshot(
 		)
 	}
 	defer newest.Close()
-	// A pre-Conway state is never imported: the bootstrap replays the
-	// immutable files instead, so its position past the tip is irrelevant.
+	// A pre-Conway state that cannot be imported is replaced by a replay of
+	// the immutable files, so its position past the tip is irrelevant.
 	// The era is read from the signature-checked bytes, and the error then
 	// carries both facts so only a fresh bootstrap replays it.
 	if isPreConwayState(newest, result.AncillaryDigests) {
@@ -266,7 +266,7 @@ func selectLedgerStateSnapshot(
 }
 
 // isPreConwayState reports whether newest, the state later than the
-// ImmutableDB tip, is a pre-Conway one. A state that cannot be read, fails its
+// ImmutableDB tip, is a pre-Conway one the import refuses. A state that cannot be read, fails its
 // manifest digest, or is any other era reports false, which leaves the caller's
 // ErrLedgerStateTooRecent in place. A signed tree's state is checked against
 // the manifest before its era is trusted.
