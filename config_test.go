@@ -1514,3 +1514,37 @@ func TestNewConfigBarkMaxRequestBytes(t *testing.T) {
 		t, 4096, NewConfig(WithBarkMaxRequestBytes(4096)).cfg.BarkMaxRequestBytes,
 	)
 }
+
+// TestWithTxSubmissionMaxPerSecondUpdatesRuntimeMirror applies the option to
+// an already-built Config, as internal/node.Run does with its extra options.
+// newOuroborosConfig reads the runtime mirror, so the canonical value alone
+// leaves the limiter at its previous rate.
+func TestWithTxSubmissionMaxPerSecondUpdatesRuntimeMirror(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		rate int
+		want int
+	}{
+		{name: "explicit zero disables", rate: 0, want: 0},
+		{name: "raised", rate: 250, want: 250},
+		{
+			name: "negative ignored",
+			rate: -1,
+			want: internalconfig.DefaultTxSubmissionMaxPerSecond,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := NewConfig()
+			require.Equal(t,
+				internalconfig.DefaultTxSubmissionMaxPerSecond,
+				cfg.txSubmissionMaxPerSecond,
+			)
+			WithTxSubmissionMaxPerSecond(tc.rate)(&cfg)
+			require.Equal(t, tc.want, cfg.txSubmissionMaxPerSecond)
+		})
+	}
+}
