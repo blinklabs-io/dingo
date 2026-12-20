@@ -34,11 +34,18 @@ import (
 )
 
 // dijkstraScopingState wraps the fixture ledger state with the committee
-// credential and pool VRF queries the governance and entity rules read, so
-// those rules have state to reject against when they run.
+// credential, pool VRF and pool-margin queries the governance and entity rules
+// read, so those rules have state to reject against when they run.
 type dijkstraScopingState struct {
 	*taggedCommitteeLedgerState
+	// floor is the CIP-23 minimum pool margin; nil leaves the rule off.
+	floor *big.Rat
 }
+
+// dijkstraScopingMarginFloor is the 1.5% floor the margin cases enable.
+var dijkstraScopingMarginFloor = big.NewRat(150, 10_000)
+
+func (s *dijkstraScopingState) MinPoolMargin() *big.Rat { return s.floor }
 
 func (*dijkstraScopingState) IsFutureVrfKeyInUse(
 	lcommon.Blake2b256,
@@ -195,6 +202,8 @@ func TestValidateTxDijkstraScopesSemanticRulesToDeclaredValidity(t *testing.T) {
 		mutate   func(*testing.T, *gdijkstra.DijkstraTransactionBody)
 		check    func(*testing.T, error)
 		anyPhase bool
+		// floor enables the minimum pool margin on the ledger state.
+		floor bool
 	}{
 		{
 			name: "hard fork that cannot follow",
@@ -277,6 +286,21 @@ func TestValidateTxDijkstraScopesSemanticRulesToDeclaredValidity(t *testing.T) {
 			anyPhase: true,
 		},
 		{
+			name:  "pool registration below the margin floor",
+			floor: true,
+			mutate: func(t *testing.T, b *gdijkstra.DijkstraTransactionBody) {
+				b.TxCertificates = []lcommon.CertificateWrapper{{
+					Type: uint(lcommon.CertificateTypePoolRegistration),
+					Certificate: dijkstraPoolMinimaCert(
+						t, signer, 0, big.NewRat(1, 1000), nil,
+					),
+				}}
+			},
+			check: func(t *testing.T, err error) {
+				require.ErrorContains(t, err, "below minimum pool margin")
+			},
+		},
+		{
 			name: "pool registration with an oversized metadata hash",
 			mutate: func(t *testing.T, b *gdijkstra.DijkstraTransactionBody) {
 				b.TxCertificates = []lcommon.CertificateWrapper{{
@@ -324,6 +348,9 @@ func TestValidateTxDijkstraScopesSemanticRulesToDeclaredValidity(t *testing.T) {
 			validTx, validState, validParams := newDijkstraScopingTx(
 				t, true, apply,
 			)
+			if tc.floor {
+				validState.(*dijkstraScopingState).floor = dijkstraScopingMarginFloor
+			}
 			tc.check(
 				t,
 				ValidateTxDijkstra(validTx, 0, validState, validParams),
@@ -332,6 +359,9 @@ func TestValidateTxDijkstraScopesSemanticRulesToDeclaredValidity(t *testing.T) {
 			invalidTx, invalidState, invalidParams := newDijkstraScopingTx(
 				t, false, apply,
 			)
+			if tc.floor {
+				invalidState.(*dijkstraScopingState).floor = dijkstraScopingMarginFloor
+			}
 			invalidErr := ValidateTxDijkstra(
 				invalidTx, 0, invalidState, invalidParams,
 			)

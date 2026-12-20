@@ -57,3 +57,73 @@ func TestFixedWindowRecordBoundsKeysUntilWindowExpires(t *testing.T) {
 		t.Fatalf("Record after window = (%d, %t), want (1, true)", count, ok)
 	}
 }
+
+func TestFixedWindowReleasePeerKeepsProcessCount(t *testing.T) {
+	start := time.Date(2026, time.December, 20, 12, 0, 0, 0, time.UTC)
+	window := NewFixedWindow(time.Minute, 1, 3, 0)
+	for idx := range 3 {
+		if got := window.Admit("peer-a", start); got != Admitted {
+			t.Fatalf("Admit(peer-a) #%d = %v, want Admitted", idx, got)
+		}
+		window.ReleasePeer("peer-a", start)
+	}
+	if got := window.Admit("peer-a", start); got != ProcessBudgetExceeded {
+		t.Fatalf(
+			"Admit after released units = %v, want ProcessBudgetExceeded",
+			got,
+		)
+	}
+}
+
+func TestFixedWindowReleasePeerReturnsOnlyItsOwnUnit(t *testing.T) {
+	start := time.Date(2026, time.December, 20, 12, 0, 0, 0, time.UTC)
+	window := NewFixedWindow(time.Minute, 2, 0, 0)
+	for _, peer := range []string{"peer-a", "peer-b"} {
+		for range 2 {
+			if got := window.Admit(peer, start); got != Admitted {
+				t.Fatalf("Admit(%s) = %v, want Admitted", peer, got)
+			}
+		}
+	}
+	window.ReleasePeer("peer-a", start)
+	window.ReleasePeer("peer-a", start)
+	window.ReleasePeer("peer-a", start)
+	if got := window.Admit("peer-b", start); got != PeerBudgetExceeded {
+		t.Fatalf(
+			"releasing peer-a credited peer-b: Admit(peer-b) = %v",
+			got,
+		)
+	}
+	for range 2 {
+		if got := window.Admit("peer-a", start); got != Admitted {
+			t.Fatalf("Admit(peer-a) after release = %v, want Admitted", got)
+		}
+	}
+	if got := window.Admit("peer-a", start); got != PeerBudgetExceeded {
+		t.Fatalf(
+			"extra releases must not credit beyond zero: Admit = %v",
+			got,
+		)
+	}
+}
+
+func TestFixedWindowReleasePeerIgnoresEndedWindow(t *testing.T) {
+	start := time.Date(2026, time.December, 20, 12, 0, 0, 0, time.UTC)
+	window := NewFixedWindow(time.Minute, 1, 0, 0)
+	if got := window.Admit("peer-a", start); got != Admitted {
+		t.Fatalf("Admit(peer-a) = %v, want Admitted", got)
+	}
+	next := start.Add(time.Minute)
+	if got := window.Admit("peer-a", next); got != Admitted {
+		t.Fatalf("Admit(peer-a) in next window = %v, want Admitted", got)
+	}
+	// The first unit belonged to the ended window; releasing it must not
+	// credit the unit admitted in the current one.
+	window.ReleasePeer("peer-a", start)
+	if got := window.Admit("peer-a", next); got != PeerBudgetExceeded {
+		t.Fatalf(
+			"release from an ended window credited the current one: Admit = %v",
+			got,
+		)
+	}
+}

@@ -17,13 +17,13 @@ require (
 	github.com/aws/aws-sdk-go-v2/feature/s3/manager v1.23.13
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.114.10
 	github.com/aws/smithy-go v1.29.0
-	github.com/blinklabs-io/bark v0.6.0
+	github.com/blinklabs-io/bark v0.6.1-0.20261125104038-c497112e65a5
 	github.com/blinklabs-io/bursa v0.30.0
 	github.com/blinklabs-io/dingo/sdk v0.1.0
 	github.com/blinklabs-io/go-scls v0.2.0
 	github.com/blinklabs-io/gouroboros v0.227.2
 	github.com/blinklabs-io/ouroboros-mock v0.22.1
-	github.com/blinklabs-io/plutigo v0.13.3
+	github.com/blinklabs-io/plutigo v0.13.4
 	github.com/blockfrost/blockfrost-go v0.5.0
 	github.com/btcsuite/btcd/btcutil v1.2.0
 	github.com/consensys/gnark-crypto v0.22.0

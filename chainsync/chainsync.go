@@ -303,8 +303,13 @@ type State struct {
 	// Tracked outbound clients (node-to-node connections)
 	trackedClients     map[ouroboros.ConnectionId]*TrackedClient
 	activeClientConnId *ouroboros.ConnectionId
-	clientConnIdMutex  sync.RWMutex
-	promotionWaits     promotionWaits
+	// pendingClientConnId is the latest chain-selection decision that named a
+	// tracked client with no header yet. It becomes active on that client's
+	// first header, since the selector does not repeat an unchanged
+	// selection. Guarded by clientConnIdMutex.
+	pendingClientConnId *ouroboros.ConnectionId
+	clientConnIdMutex   sync.RWMutex
+	promotionWaits      promotionWaits
 	// roundRobinIndex is the rotation cursor for the round-robin header-sync
 	// strategy. Guarded by clientConnIdMutex.
 	roundRobinIndex uint64
@@ -648,20 +653,51 @@ func (s *State) GetClientConnId() *ouroboros.ConnectionId {
 func (s *State) SetClientConnId(connId ouroboros.ConnectionId) {
 	s.clientConnIdMutex.Lock()
 	defer s.clientConnIdMutex.Unlock()
+	s.pendingClientConnId = nil
 	s.activeClientConnId = &connId
 }
 
 // TrySetClientConnId sets the active chainsync client after a chain-selection
-// decision and reports whether the client was still tracked and eligible.
+// decision and reports whether the client was still tracked and eligible. A
+// tracked client that has not delivered a header is refused, and the decision
+// is held until its first header arrives. Each call supersedes any held
+// decision.
 func (s *State) TrySetClientConnId(connId ouroboros.ConnectionId) bool {
 	s.clientConnIdMutex.Lock()
 	defer s.clientConnIdMutex.Unlock()
+	s.pendingClientConnId = nil
 	tc, exists := s.trackedClients[connId]
-	if !exists || tc == nil || tc.ObservabilityOnly || tc.HeadersRecv == 0 {
+	if !exists || tc == nil || tc.ObservabilityOnly {
+		return false
+	}
+	if tc.HeadersRecv == 0 {
+		s.pendingClientConnId = &connId
 		return false
 	}
 	s.activeClientConnId = &connId
 	return true
+}
+
+// activatePendingClientLocked makes tc the active client when a held
+// chain-selection decision names it. The held decision is the latest one, so
+// it replaces any earlier active client. The caller holds clientConnIdMutex.
+func (s *State) activatePendingClientLocked(tc *TrackedClient) {
+	if s.pendingClientConnId == nil ||
+		*s.pendingClientConnId != tc.ConnId ||
+		tc.ObservabilityOnly {
+		return
+	}
+	s.pendingClientConnId = nil
+	connId := tc.ConnId
+	s.activeClientConnId = &connId
+}
+
+// ClearPendingClientConnId drops any held chain-selection decision, whichever
+// client it names.
+func (s *State) ClearPendingClientConnId() {
+	s.clientConnIdMutex.Lock()
+	defer s.clientConnIdMutex.Unlock()
+	s.pendingClientConnId = nil
 }
 
 // ClearClientConnId clears connId as the active chainsync client. The
@@ -670,6 +706,9 @@ func (s *State) TrySetClientConnId(connId ouroboros.ConnectionId) bool {
 func (s *State) ClearClientConnId(connId ouroboros.ConnectionId) {
 	s.clientConnIdMutex.Lock()
 	defer s.clientConnIdMutex.Unlock()
+	if s.pendingClientConnId != nil && *s.pendingClientConnId == connId {
+		s.pendingClientConnId = nil
+	}
 	if s.activeClientConnId != nil && *s.activeClientConnId == connId {
 		s.activeClientConnId = nil
 	}
@@ -745,6 +784,9 @@ func (s *State) removeClientConnId(
 		s.ingestHeldClients.Add(-1)
 	}
 	delete(s.trackedClients, connId)
+	if s.pendingClientConnId != nil && *s.pendingClientConnId == connId {
+		s.pendingClientConnId = nil
+	}
 	peer, connectionID := blockfetchLatencyMetricLabels(connId)
 	s.blockfetchLatencyGauge.DeleteLabelValues(peer, connectionID)
 	s.clearObservedHeaderHistory(connId)
@@ -1367,6 +1409,10 @@ func (s *State) setClientObservabilityOnly(
 		if wasPrimary && observabilityOnly {
 			s.activeClientConnId = nil
 		}
+		if observabilityOnly && s.pendingClientConnId != nil &&
+			*s.pendingClientConnId == connId {
+			s.pendingClientConnId = nil
+		}
 
 		if s.eventBus != nil && wasEligible && observabilityOnly {
 			notifyType = ClientRemovedEventType
@@ -1658,6 +1704,7 @@ func (s *State) recordClientDeliveryLocked(
 	point ocommon.Point,
 ) {
 	tc.HeadersRecv++
+	s.activatePendingClientLocked(tc)
 	if tc.deliverySeen && point.Slot <= tc.deliveryWatermark.Slot {
 		return
 	}
@@ -2125,6 +2172,7 @@ func (s *State) updateTrackedClientTip(
 	setDeliveryWatermark(tc, point)
 	tc.LastActivity = s.now()
 	tc.HeadersRecv++
+	s.activatePendingClientLocked(tc)
 	if tc.Status == ClientStatusStalled {
 		tc.Status = ClientStatusSyncing
 	}

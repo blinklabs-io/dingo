@@ -1,0 +1,19 @@
+[package]
+name = "vecgen"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+mithril-stm = { path = "../mithril-stm" }
+mithril-common = { path = "../mithril-common" }
+midnight-circuits = "=7.2.2"
+midnight-curves = "=0.3.1"
+rand_chacha = { workspace = true }
+rand_core = { workspace = true }
+serde_json = { workspace = true }
+serde = { workspace = true }
+hex = { workspace = true }
+sha2 = "0.11.2"
+ff = "0.13.1"
+group = "0.13.0"

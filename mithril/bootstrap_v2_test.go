@@ -365,8 +365,8 @@ func minimalLedgerStateWithUTxOMap(
 	}
 	pparams, err := cbor.Encode(testConwayPParams())
 	require.NoError(t, err)
-	// The import refuses pre-Conway states, and a Conway reconcile needs the
-	// governance state: no proposals, no committee, an empty pulsing state.
+	// The import refuses most pre-Conway states, and a Conway reconcile needs
+	// the governance state: no proposals, no committee, an empty pulsing state.
 	govState, err := cbor.Encode([]any{
 		[]any{
 			[]any{[]any{}, []any{}, []any{}, []any{}},

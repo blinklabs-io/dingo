@@ -63,6 +63,16 @@ type LedgerState interface {
 		ctx context.Context,
 		request ProjectedRewardsRequest,
 	) ([]ProjectedReward, error)
+	// UTxO is the unspent outputs the request selects, in any order.
+	UTxO(ctx context.Context, request UTxORequest) ([]UTxO, error)
+	// RewardAccounts is what the ledger holds for the credentials.
+	RewardAccounts(
+		ctx context.Context,
+		credentials []StakeCredential,
+	) (RewardAccounts, error)
+	// RewardsProvenance is the reward calculation carried out during the
+	// state's epoch.
+	RewardsProvenance(ctx context.Context) (RewardsProvenance, error)
 	// StakePools are the registered pools the request selects. It returns
 	// ErrLedgerUnavailableInEra when stake is asked for before Conway.
 	StakePools(
@@ -192,6 +202,9 @@ func (l *ledgerState) register(
 		"queryLedgerState/stakePoolsPerformances":  l.stakePoolsPerformances,
 		"queryLedgerState/operationalCertificates": l.operationalCertificates,
 
+		"queryLedgerState/utxo":                    l.utxo,
+		"queryLedgerState/rewardAccountSummaries":  l.rewardAccountSummaries,
+		"queryLedgerState/rewardsProvenance":       l.rewardsProvenance,
 		"queryLedgerState/constitution":            l.constitution,
 		"queryLedgerState/constitutionalCommittee": l.constitutionalCommittee,
 		"queryLedgerState/governanceProposals":     l.governanceProposals,

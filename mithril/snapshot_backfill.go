@@ -463,6 +463,13 @@ func RunSnapshotBackfill(
 		return ocommon.Point{}, fmt.Errorf("preparing ledger state: %w", err)
 	}
 	defer prepared.Close()
+	// Refused here, before the first write, like any other state the import
+	// cannot take.
+	if err := requireGenesisDelegates(
+		prepared.state, cfg.CardanoNodeConfig,
+	); err != nil {
+		return ocommon.Point{}, fmt.Errorf("preparing ledger state: %w", err)
+	}
 	ledgerPoint := prepared.point()
 
 	// From the artifact being restored alone: a same-artifact resume

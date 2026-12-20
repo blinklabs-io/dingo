@@ -54,7 +54,7 @@ func TestWriteConformanceReport(t *testing.T) {
 // publishes. It does nothing unless DINGO_CONFORMANCE_OUTPUT is set. A
 // partial report is written before a benchmark error is returned.
 func TestWriteTurboReport(t *testing.T) {
-	t.Parallel()
+	// Not t.Parallel: measures process-wide heap and changes the GC percent.
 	output := os.Getenv("DINGO_CONFORMANCE_OUTPUT")
 	if output == "" {
 		t.Skip("DINGO_CONFORMANCE_OUTPUT is not set")

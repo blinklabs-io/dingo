@@ -311,7 +311,7 @@ var pinnedEmbeddedGenesisHashes = map[string]embeddedGenesisHashes{
 		byron:       "83de1d7302569ad56cf9139a41e2e11346d4cb4a31c00142557b6ab3fa550761",
 		shelley:     "363498d1024f84bb39d3fa9593ce391483cb40d479b87233f868d6e57c3a400d",
 		alonzo:      "7e94a15f55d1e82d10f09203fa1d40f8eede58fd8066542cf6566008068ed874",
-		conway:      "bc6cb085231ed83c97319512750e0e2be9db328a786bdb300cca58f6a0524f25",
+		conway:      "9cc5084f02e27210eacba47af0872e3dba8946ad9460b6072d793e1d2f3987ef",
 		checkpoints: "bb5056ff1ced9d68dd99720695789664f6bf6f0cb02a4010df09b813e225ac51",
 	},
 	"dijkstra": {
@@ -322,11 +322,11 @@ var pinnedEmbeddedGenesisHashes = map[string]embeddedGenesisHashes{
 		dijkstra: "ad58e282eff1f48c241faf6319f88ed54843821627a6be69470f05d7904e4601",
 	},
 	"musashi": {
-		byron:    "10d7ef74da351f6cd10fe0ecc9ba1f47bcc8090546554dc0c6f8b0f21c53dd4a",
-		shelley:  "a0aac062aed85247f04533125d9863e8a1d6c919626b4c8689cde7ca9363a79b",
+		byron:    "b94bef7ee06d12bc00d7cd0de3f456dc112d93d3a5446fbe656feef3d320f011",
+		shelley:  "58871f6880daafd25c786bb39cf837d44ea7f51947684e8740dc1b6cd94a8fec",
 		alonzo:   "a0f11e3609a551b5f6cb8feeeea30cb5b70839ec9dffcd726a5323a1e3f3b12a",
-		conway:   "4eed0a59ce416b2312635588806088fe088d79046b24da37b3e8bd6d9e63c1f1",
-		dijkstra: "62db904f6b629c4958faf8b322e25a273b2da0a176f351924437af7e9f141f23",
+		conway:   "78b7bfd675ae7c9839bc7bd21abd904c4fbbac0dede2cb53eefcdcf280961e6e",
+		dijkstra: "9b64ab35e5d86db3b367cb30e95fa8833f9392dd3eecd3039da07d8d3e247b7e",
 	},
 	"prime-mainnet": {
 		byron:   "6b91f3c3d68ebeaa8dede86ba371a56ae60547dec6a8713d1fca6e403caa4605",

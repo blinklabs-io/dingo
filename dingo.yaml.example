@@ -1305,7 +1305,7 @@
 # Genesis bootstrap configuration
 # Used only for from-origin sync. Default behavior keeps this enabled and
 # exits Genesis mode automatically near the best known peer tip. A Cardano node
-# configuration with ConsensusMode set to PraosMode (for example Musashi) turns
+# configuration with ConsensusMode set to PraosMode turns
 # Genesis mode off whatever this section says, as for the reference node.
 # genesisBootstrap:
   # Enable/disable Genesis bootstrap mode (default: true).
@@ -1600,6 +1600,8 @@
     # coldVkey: "/path/to/cold.vkey"
     # File holding the signer's own Mithril signing key. It is created on
     # first start; keep it, since the aggregator registers its public key.
+    # A second key is kept beside it, in the file with ".snark" appended;
+    # keep that one too.
     # stmKey: "/path/to/mithril-signer.key"
     # Aggregator to register with and submit to. It must serve the reference
     # Mithril aggregator API, which Dingo's own aggregator does not. If empty,
@@ -1671,15 +1673,23 @@
 
 
 # ---
-# Minimum pool margin (accepted for compatibility; no effect on ledger rules)
+# CIP-23 minimum pool margin / minimum variable fee (experimental, consensus-affecting)
 #
-# Dijkstra reward calculation uses the minPoolMargin and minPoolCost protocol
-# parameters enacted on chain, so this setting affects neither validation nor
-# rewards. A pool registration is never rejected for a margin or cost below
-# the minimums. From protocol major version 12 the reward split uses
-# max(declared, minimum) for both; the first Dijkstra round, whose previous
-# parameters are still Conway's, applies neither. The value is still persisted
-# as a startup gate: changing it on an existing database fails startup.
+# Sets a floor on the pool margin (variable fee): a pool's effective margin in
+# the staking-reward split becomes the greatest of its declared margin, this
+# floor, and the enacted minPoolMargin protocol parameter (which applies from
+# protocol major version 12), and pool registration certificates below the
+# floor are rejected. Reward-account registration and eligibility still apply:
+# some or all of a pool allocation can return to reserves when omitted by the
+# reward prefilter, or go to treasury when calculated for an account that
+# cannot receive it. Expressed in basis points (150 = 1.5%), range 0..10000.
+# This changes the ledger reward calculation and certificate validation, so it
+# MUST only be enabled (nonzero) on a network where every node also enables the
+# same value (a devnet or custom network). Enabling it off-consensus, e.g. on
+# mainnet or the public testnets, will fork this node. It takes effect only in
+# the Dijkstra era and later. The non-myopic reward estimates use only the
+# enacted protocol minimum, not this floor. Disabled by default. The value is persisted as a
+# startup gate: changing it on an existing database fails startup.
 #
 # CLI: --min-pool-margin
 # Env: DINGO_MIN_POOL_MARGIN
