@@ -275,6 +275,19 @@ func (m *MempoolConsumer) peek(blocking bool) nextTxStep {
 	return nextTxStep{kind: nextTxReturn, tx: nextTx}
 }
 
+// remapCursor moves the cursor from its place in the live order a rebuild
+// read to the same place in the rebuilt order: prefixValid[n] is the number
+// of rebuilt transactions among the first n of the live order. The cursor
+// lock is released by defer, so that a panic its caller recovers leaves it
+// free.
+func (m *MempoolConsumer) remapCursor(prefixValid []int) {
+	m.nextTxIdxMu.Lock()
+	defer m.nextTxIdxMu.Unlock()
+
+	oldIdx := min(m.nextTxIdx, len(prefixValid)-1)
+	m.nextTxIdx = prefixValid[oldIdx]
+}
+
 // isOffered reports whether hash is already advertised to the peer and
 // outstanding: cached, or served but not yet acknowledged.
 func (m *MempoolConsumer) isOffered(hash string) bool {

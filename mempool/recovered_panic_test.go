@@ -26,6 +26,7 @@ import (
 	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/event"
 	dingotestutil "github.com/blinklabs-io/dingo/internal/test/testutil"
+	"github.com/blinklabs-io/dingo/utxoref"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
@@ -55,6 +56,42 @@ func (v *tipPanicValidator) Tip() ochainsync.Tip {
 	}
 
 	return v.laggingLedgerValidator.Tip()
+}
+
+// stillCurrentPanicValidator accepts every transaction in a validation
+// session whose snapshot check panics once when armed, as a ledger bug in
+// the snapshot read would.
+type stillCurrentPanicValidator struct {
+	*mockValidator
+
+	// armed makes the next snapshot check panic.
+	armed atomic.Bool
+}
+
+func (v *stillCurrentPanicValidator) WithTxValidationSession(
+	_ context.Context,
+	fn func(
+		func(
+			gledger.Transaction,
+			map[utxoref.Key]struct{},
+			map[utxoref.Key]lcommon.Utxo,
+			*utxoref.StateOverlay,
+		) error,
+		func() bool,
+		func(func() error) (bool, error),
+	) error,
+) error {
+	stillCurrent := func() bool {
+		if v.armed.CompareAndSwap(true, false) {
+			panic("snapshot check panics")
+		}
+
+		return true
+	}
+
+	return fn(
+		v.ValidateTxWithOverlay, stillCurrent, testCommitIfCurrent(stillCurrent),
+	)
 }
 
 // producedPanicValidator accepts every transaction and, when armed, hands
@@ -266,6 +303,96 @@ func TestMempool_OverlayReadPanicFreesPool(t *testing.T) {
 	require.NoError(t, m.Stop(context.Background()))
 }
 
+// A panic in the rebuild's catch-up window, which holds mutationMutex,
+// recovered by its caller, must leave it free: the rebuild returns and the
+// next submit returns.
+func TestMempool_CatchupPanicDoesNotBlockNextSubmit(t *testing.T) {
+	t.Parallel()
+
+	v := &stillCurrentPanicValidator{mockValidator: newMockValidator()}
+	m := newTestMempoolWithValidator(t, v)
+	ctx := context.Background()
+
+	// The session's snapshot check runs only in the catch-up window while
+	// the rebuild holds mutationMutex, so arming it puts the panic there.
+	v.armed.Store(true)
+	requireRebuildPanicFreesSubmit(t, m, func() bool {
+		return !v.armed.Load()
+	})
+	require.NoError(t, m.Stop(ctx))
+}
+
+// A panic in the rebuild's commit, which holds mutationMutex, the pool lock
+// and consumersMutex, recovered by its caller, must leave all three free:
+// the rebuild returns and the next submit returns.
+//
+// The panic comes from the pool's own state: a nil consumer, standing for a
+// corrupted consumer index, whose cursor the commit translates.
+func TestMempool_RebuildCommitPanicDoesNotBlockNextSubmit(t *testing.T) {
+	t.Parallel()
+
+	m := newTestMempool(t)
+	ctx := context.Background()
+	corrupt := newTestConnectionId(7)
+
+	m.consumersMutex.Lock()
+	m.consumers[corrupt] = nil
+	m.consumersMutex.Unlock()
+
+	// The nil consumer is removed before the submit, by the goroutine that
+	// submits, so that a consumersMutex left held fails the bound and does
+	// not hang the test.
+	requireRebuildPanicFreesSubmit(t, m, func() bool {
+		m.consumersMutex.Lock()
+		defer m.consumersMutex.Unlock()
+
+		delete(m.consumers, corrupt)
+
+		return true
+	})
+	require.NoError(t, m.Stop(ctx))
+}
+
+// A panic in RemoveTransaction, which holds mutationMutex, the pool lock and
+// consumersMutex, recovered by an API handler, must leave all three free:
+// the next submit returns.
+//
+// The panic comes from the pool's own state: a nil consumer, standing for a
+// corrupted consumer index, whose cursor the removal adjusts.
+func TestMempool_RemoveTransactionPanicDoesNotBlockNextSubmit(t *testing.T) {
+	t.Parallel()
+
+	m := newTestMempool(t)
+	ctx := context.Background()
+	corrupt := newTestConnectionId(8)
+
+	addMockTransactions(t, m, 1)
+	m.consumersMutex.Lock()
+	m.consumers[corrupt] = nil
+	m.consumersMutex.Unlock()
+
+	recovered := callRecovering(func() { m.RemoveTransaction("tx-hash-0") })
+	require.NotNil(t, recovered, "removal past a nil consumer did not panic")
+
+	// The nil consumer is removed by the goroutine that submits, so that a
+	// consumersMutex left held fails the bound and does not hang the test.
+	txBytes := getTestTxBytes(t)
+	done := make(chan error, 1)
+
+	go func() {
+		m.consumersMutex.Lock()
+		delete(m.consumers, corrupt)
+		m.consumersMutex.Unlock()
+		done <- m.AddTransaction(ctx, uint(conway.EraIdConway), txBytes)
+	}()
+
+	require.NoError(t, dingotestutil.RequireReceive(
+		t, done, recoveredPanicBound,
+		"submit after a recovered removal panic: a lock was left held",
+	))
+	require.NoError(t, m.Stop(ctx))
+}
+
 // A panic while NextTxUntil holds the pool read lock and the cursor lock,
 // recovered by its caller, must leave both free: a pool writer and another
 // consumer's next call return.
@@ -366,6 +493,53 @@ func requireReadPanicFreesWriter(t *testing.T, read func(m *Mempool)) {
 	)
 	m.Unlock()
 	require.NoError(t, m.Stop(context.Background()))
+}
+
+// requireRebuildPanicFreesSubmit runs a rebuild that panics, recovering the
+// panic as an API handler would, and requires the rebuild and then the next
+// submit to return within the bound. prepare runs first on the submitting
+// goroutine and reports whether the panic fired.
+func requireRebuildPanicFreesSubmit(
+	t *testing.T,
+	m *Mempool,
+	prepare func() bool,
+) {
+	t.Helper()
+
+	ctx := context.Background()
+	rebuilt := make(chan struct{}, 1)
+
+	// If the panic left a lock held, then the rebuild's own journal close
+	// blocks on mutationMutex after the guard recovers it, so the rebuild
+	// itself must return within the bound.
+	go func() {
+		callRecovering(func() { _ = m.rebuildOverlay(ctx) })
+		rebuilt <- struct{}{}
+	}()
+
+	dingotestutil.RequireReceive(
+		t, rebuilt, recoveredPanicBound,
+		"rebuild after a panic in it: a lock was left held",
+	)
+
+	// If the panic left a lock held, then this submit blocks on it, so that
+	// one panicking rebuild would stop every later admission.
+	txBytes := getTestTxBytes(t)
+	done := make(chan error, 1)
+	fired := make(chan bool, 1)
+
+	go func() {
+		fired <- prepare()
+		done <- m.AddTransaction(ctx, uint(conway.EraIdConway), txBytes)
+	}()
+
+	require.True(t, dingotestutil.RequireReceive(
+		t, fired, recoveredPanicBound, "preparing the submit",
+	), "the rebuild did not panic")
+	require.NoError(t, dingotestutil.RequireReceive(
+		t, done, recoveredPanicBound,
+		"submit after a recovered rebuild panic: a lock was left held",
+	))
 }
 
 // callRecovering runs call and returns the value of any panic it raised,

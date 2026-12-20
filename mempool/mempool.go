@@ -503,6 +503,55 @@ type capacityChange struct {
 	next int64
 }
 
+// catchupWindow is what a rebuild's catch-up round reads under
+// mutationMutex: the mutations recorded since the round's start, or, when
+// there are none, the live pool order to commit against.
+type catchupWindow struct {
+	// delta is up to the round's cap of mutations recorded after the
+	// sequence number the round started from, and pending how many there
+	// are in all.
+	delta   []mempoolMutation
+	pending int
+
+	// liveOrder is a copy of the pool's admission order and liveSeq the
+	// mutation sequence number at the read, both set only when pending is 0.
+	liveOrder []*MempoolTransaction
+	liveSeq   uint64
+}
+
+// rebuildCommit is what a rebuild installs once its candidate is current.
+type rebuildCommit struct {
+	// candidate is the revalidated pool to install.
+	candidate *revalidationCandidate
+
+	// liveSeq is the mutation sequence number the candidate was caught up
+	// to; the commit runs only if no mutation landed since.
+	liveSeq uint64
+
+	// prefixValid[n] is the number of candidate transactions among the
+	// first n of the live order, for translating each consumer's cursor.
+	prefixValid []int
+
+	// invalidHashes are the transactions the candidate drops, newest first,
+	// and removalKinds why each was dropped.
+	invalidHashes []string
+	removalKinds  revalidationRemovals
+
+	// observations collects the commit's mutation observations.
+	observations *[]mutationObservation
+}
+
+// rebuildCommitted is the outcome of a rebuild's commit.
+type rebuildCommitted struct {
+	// committed says the candidate was installed. It is false when a
+	// mutation landed after the catch-up read, and the round runs again.
+	committed bool
+
+	// events are the removal events to publish after the locks are
+	// released.
+	events []event.Event
+}
+
 // admissionRead is what an admission reads from the pool under the pool
 // lock, before its ledger validation runs without it.
 type admissionRead struct {
@@ -2249,10 +2298,11 @@ func (m *Mempool) rebuildOverlayAttempt(
 
 	finishJournal := func() {
 		m.mutationMutex.Lock()
+		defer m.mutationMutex.Unlock()
+
 		m.journalActive = false
 		m.mutationJournal = nil
 		m.journalOverflow = false
-		m.mutationMutex.Unlock()
 	}
 
 	var events []event.Event
@@ -2312,20 +2362,15 @@ func (m *Mempool) rebuildOverlayAttempt(
 			if cancelled != nil {
 				return cancelled
 			}
-			m.mutationMutex.Lock()
-			if m.journalOverflow {
-				m.mutationMutex.Unlock()
-				return errRevalidationJournalOverflow
+			window, err := m.readCatchupWindow(appliedSeq)
+			if err != nil {
+				return err
 			}
-			delta, pending := mutationWindow(
-				m.mutationJournal, appliedSeq, m.revalidationDeltaCap,
-			)
-			if pending == 0 {
-				m.RLock()
-				liveOrder := slices.Clone(m.transactions)
-				liveSeq := m.mutationSeq
-				m.RUnlock()
-				m.mutationMutex.Unlock()
+
+			// If no mutation landed since the last round, then the candidate is
+			// current and is committed, so that the rebuild ends.
+			if window.pending == 0 {
+				liveOrder := window.liveOrder
 
 				// Precompute cursor translations outside both mempool locks.
 				// prefixValid[n] is the number of candidate transactions in
@@ -2337,96 +2382,42 @@ func (m *Mempool) rebuildOverlayAttempt(
 						prefixValid[i+1]++
 					}
 				}
+
 				invalidHashes := make([]string, 0, len(candidate.invalid))
 				for _, tx := range slices.Backward(liveOrder) {
 					if _, invalid := candidate.invalid[tx.Hash]; invalid {
 						invalidHashes = append(invalidHashes, tx.Hash)
 					}
 				}
+
 				removalKinds := classifyRevalidationRemovals(
 					invalidHashes,
 					appliedLookup,
 					removalVerdicts,
 				)
+				commit := rebuildCommit{
+					candidate:     candidate,
+					liveSeq:       window.liveSeq,
+					prefixValid:   prefixValid,
+					invalidHashes: invalidHashes,
+					removalKinds:  removalKinds,
+					observations:  observations,
+				}
 
-				m.mutationMutex.Lock()
-				if m.mutationSeq != liveSeq {
-					m.mutationMutex.Unlock()
+				done, err := m.commitRebuild(
+					commit, stillCurrent, commitIfCurrent,
+				)
+				if err != nil {
+					return err
+				}
+
+				// If a mutation landed between the read and the commit, then
+				// the round runs again, so that it replays that mutation.
+				if !done.committed {
 					continue
 				}
-				if !stillCurrent() {
-					m.journalActive = false
-					m.mutationJournal = nil
-					m.journalOverflow = false
-					m.mutationMutex.Unlock()
-					return errValidationSnapshotChanged
-				}
 
-				committed, err := commitIfCurrent(func() error {
-					m.Lock()
-					if m.stopped {
-						m.Unlock()
-						return ErrMempoolStopped
-					}
-					m.consumersMutex.Lock()
-					for _, consumer := range m.consumers {
-						consumer.nextTxIdxMu.Lock()
-						oldIdx := min(consumer.nextTxIdx, len(liveOrder))
-						consumer.nextTxIdx = prefixValid[oldIdx]
-						consumer.nextTxIdxMu.Unlock()
-					}
-					if m.eventBus != nil {
-						for _, hash := range invalidHashes {
-							events = append(events, event.NewEvent(
-								RemoveTransactionEventType,
-								RemoveTransactionEvent{Hash: hash},
-							))
-						}
-					}
-					m.overlay = candidate.overlay
-					m.transactions = candidate.transactions
-					m.txByHash = candidate.txByHash
-					m.addresses.rebuild(candidate.transactions)
-					m.currentSizeBytes = candidate.sizeBytes
-					m.transactionCborBytes = candidate.cborBytes
-					if m.dag != nil {
-						m.dag.rebuild(candidate.overlay.applied)
-					}
-					m.notifyHeadroomChangedLocked()
-					m.metrics.txsInMempool.Set(
-						float64(len(candidate.transactions)),
-					)
-					m.metrics.mempoolBytes.Set(float64(candidate.sizeBytes))
-					m.captureRevalidationLocked(
-						invalidHashes,
-						removalKinds,
-						observations,
-					)
-					m.consumersMutex.Unlock()
-					m.Unlock()
-					return nil
-				})
-				if !committed || err != nil {
-					m.journalActive = false
-					m.mutationJournal = nil
-					m.journalOverflow = false
-					m.mutationMutex.Unlock()
-					if err != nil {
-						return err
-					}
-					return errValidationSnapshotChanged
-				}
-				m.journalActive = false
-				m.mutationJournal = nil
-				m.journalOverflow = false
-				if len(invalidHashes) > 0 {
-					removed := make(map[string]struct{}, len(invalidHashes))
-					for _, hash := range invalidHashes {
-						removed[hash] = struct{}{}
-					}
-					m.recordMutationLocked(mempoolMutation{removed: removed})
-				}
-				m.mutationMutex.Unlock()
+				events = done.events
 				for _, hash := range invalidHashes {
 					m.logger.Warn(
 						"transaction failed re-validation and was dropped from the mempool",
@@ -2435,9 +2426,11 @@ func (m *Mempool) rebuildOverlayAttempt(
 						"error", candidate.invalid[hash],
 					)
 				}
+
 				return nil
 			}
-			m.mutationMutex.Unlock()
+
+			delta, pending := window.delta, window.pending
 
 			// Scale the total budget to the observed backlog while keeping
 			// each replay round bounded. New mutations can extend this budget
@@ -2479,6 +2472,155 @@ func (m *Mempool) rebuildOverlayAttempt(
 		finishJournal()
 		return nil, err
 	}
+	return events, nil
+}
+
+// readCatchupWindow reads, under mutationMutex, the mutations recorded since
+// appliedSeq, and when there are none the live pool order. It releases
+// mutationMutex and the pool read lock by defer, so that a panic its caller
+// recovers leaves both free.
+func (m *Mempool) readCatchupWindow(appliedSeq uint64) (catchupWindow, error) {
+	m.mutationMutex.Lock()
+	defer m.mutationMutex.Unlock()
+
+	if m.journalOverflow {
+		return catchupWindow{}, errRevalidationJournalOverflow
+	}
+
+	delta, pending := mutationWindow(
+		m.mutationJournal, appliedSeq, m.revalidationDeltaCap,
+	)
+	if pending != 0 {
+		return catchupWindow{delta: delta, pending: pending}, nil
+	}
+
+	liveOrder, liveSeq := m.readLiveOrder()
+
+	return catchupWindow{
+		delta:     delta,
+		liveOrder: liveOrder,
+		liveSeq:   liveSeq,
+	}, nil
+}
+
+// readLiveOrder copies the pool's admission order and reads the mutation
+// sequence number under the pool read lock, released by defer. The caller
+// holds mutationMutex.
+func (m *Mempool) readLiveOrder() ([]*MempoolTransaction, uint64) {
+	m.RLock()
+	defer m.RUnlock()
+
+	return slices.Clone(m.transactions), m.mutationSeq
+}
+
+// commitRebuild installs a caught-up rebuild under mutationMutex, if no
+// mutation landed since the catch-up read and the validation snapshot is
+// still current, then closes the mutation journal. mutationMutex is released
+// by defer, so that a panic its caller recovers leaves it free.
+func (m *Mempool) commitRebuild(
+	c rebuildCommit,
+	stillCurrent func() bool,
+	commitIfCurrent func(func() error) (bool, error),
+) (rebuildCommitted, error) {
+	m.mutationMutex.Lock()
+	defer m.mutationMutex.Unlock()
+
+	if m.mutationSeq != c.liveSeq {
+		return rebuildCommitted{}, nil
+	}
+
+	if !stillCurrent() {
+		m.journalActive = false
+		m.mutationJournal = nil
+		m.journalOverflow = false
+
+		return rebuildCommitted{}, errValidationSnapshotChanged
+	}
+
+	var events []event.Event
+
+	committed, err := commitIfCurrent(func() error {
+		var installErr error
+		events, installErr = m.installRebuild(c)
+
+		return installErr
+	})
+
+	// The journal closes whether or not the commit ran: a rebuild that did
+	// not commit is retried from a fresh read.
+	m.journalActive = false
+	m.mutationJournal = nil
+	m.journalOverflow = false
+	if err != nil {
+		return rebuildCommitted{}, err
+	}
+
+	if !committed {
+		return rebuildCommitted{}, errValidationSnapshotChanged
+	}
+
+	if len(c.invalidHashes) > 0 {
+		removed := make(map[string]struct{}, len(c.invalidHashes))
+		for _, hash := range c.invalidHashes {
+			removed[hash] = struct{}{}
+		}
+
+		m.recordMutationLocked(mempoolMutation{removed: removed})
+	}
+
+	return rebuildCommitted{committed: true, events: events}, nil
+}
+
+// installRebuild replaces the pool with a rebuild's candidate under the pool
+// lock and consumersMutex, translating each consumer's cursor, and returns
+// the removal events to publish. Both locks are released by defer, so that a
+// panic its caller recovers leaves both free. The caller holds
+// mutationMutex.
+func (m *Mempool) installRebuild(c rebuildCommit) ([]event.Event, error) {
+	m.Lock()
+	defer m.Unlock()
+
+	if m.stopped {
+		return nil, ErrMempoolStopped
+	}
+
+	m.consumersMutex.Lock()
+	defer m.consumersMutex.Unlock()
+
+	for _, consumer := range m.consumers {
+		consumer.remapCursor(c.prefixValid)
+	}
+
+	var events []event.Event
+	if m.eventBus != nil {
+		for _, hash := range c.invalidHashes {
+			events = append(events, event.NewEvent(
+				RemoveTransactionEventType,
+				RemoveTransactionEvent{Hash: hash},
+			))
+		}
+	}
+
+	candidate := c.candidate
+	m.overlay = candidate.overlay
+	m.transactions = candidate.transactions
+	m.txByHash = candidate.txByHash
+	m.addresses.rebuild(candidate.transactions)
+	m.currentSizeBytes = candidate.sizeBytes
+	m.transactionCborBytes = candidate.cborBytes
+	if m.dag != nil {
+		m.dag.rebuild(candidate.overlay.applied)
+	}
+
+	m.notifyHeadroomChangedLocked()
+	m.metrics.txsInMempool.Set(float64(len(candidate.transactions)))
+	m.metrics.mempoolBytes.Set(float64(candidate.sizeBytes))
+	m.captureRevalidationLocked(
+		c.invalidHashes,
+		c.removalKinds,
+		c.observations,
+	)
+
 	return events, nil
 }
 
@@ -3900,10 +4042,33 @@ func (m *Mempool) getTransaction(txHash string) *MempoolTransaction {
 func (m *Mempool) RemoveTransaction(txHash string) {
 	var observations []mutationObservation
 	defer func() { emitMutationObservations(context.Background(), observations) }()
-	var events []event.Event
+
+	events := m.removeByHash(txHash, &observations)
+
+	// MEM-03: Publish events outside the lock
+	if m.eventBus != nil {
+		for _, evt := range events {
+			m.eventBus.Publish(RemoveTransactionEventType, evt)
+		}
+	}
+}
+
+// removeByHash removes txHash and its descendants from the pool under
+// mutationMutex, the pool lock and consumersMutex, and returns the removal
+// events to publish. The locks are released by defer, so that a panic its
+// caller recovers leaves them free.
+func (m *Mempool) removeByHash(
+	txHash string,
+	observations *[]mutationObservation,
+) []event.Event {
 	m.mutationMutex.Lock()
+	defer m.mutationMutex.Unlock()
 	m.Lock()
+	defer m.Unlock()
 	m.consumersMutex.Lock()
+	defer m.consumersMutex.Unlock()
+
+	var events []event.Event
 	toRemove := map[string]struct{}{txHash: {}}
 	var pruned []string
 	if m.dag != nil {
@@ -3930,7 +4095,7 @@ func (m *Mempool) RemoveTransaction(txHash string) {
 			if v.Hash != txHash {
 				cause = "invalidated_descendant"
 			}
-			evt := m.removeTransactionByIndexLocked(i, cause, &observations)
+			evt := m.removeTransactionByIndexLocked(i, cause, observations)
 			removed = true
 			if evt != nil {
 				events = append(events, *evt)
@@ -3953,15 +4118,8 @@ func (m *Mempool) RemoveTransaction(txHash string) {
 			"tx_hash", txHash,
 		)
 	}
-	m.consumersMutex.Unlock()
-	m.Unlock()
-	m.mutationMutex.Unlock()
-	// MEM-03: Publish events outside the lock
-	if m.eventBus != nil {
-		for _, evt := range events {
-			m.eventBus.Publish(RemoveTransactionEventType, evt)
-		}
-	}
+
+	return events
 }
 
 // RemoveTxsByHash removes a batch of transactions by hash without cascading to
