@@ -121,10 +121,11 @@ type Parameters struct {
 	// MinPoolMargin is the CIP-23 minimum pool margin (minimum variable fee).
 	// When non-nil, a pool's effective margin in the reward split is
 	// max(pool.Margin, MinPoolMargin), so a pool registered below the floor is
-	// paid out as if it registered at the floor. It is the enacted parameter
-	// of a reward round at protocol major version 12 or later; nil (earlier,
-	// or unset) reproduces the pre-CIP-23 split byte-for-byte. Must be in
-	// [0, 1] when set.
+	// paid out as if it registered at the floor. It is the greater of the
+	// enacted parameter of a reward round at protocol major version 12 or later
+	// and the operator-configured minPoolMargin (Dijkstra and later); nil
+	// (neither applies) reproduces the pre-CIP-23 split byte-for-byte. Must be
+	// in [0, 1] when set.
 	MinPoolMargin *big.Rat
 	// MinPoolCost is the enacted minimum pool cost (minimum fixed fee). A
 	// pool's effective cost in the reward split is max(pool.Cost, MinPoolCost).

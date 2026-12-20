@@ -4032,21 +4032,47 @@ func costModelsNamed(models map[uint][]int64) *any {
 	if len(models) == 0 {
 		return nil
 	}
-	out := make(map[string]map[string]int64, len(models))
+	out := make(map[string]namedCostModel, len(models))
 	for version, model := range models {
-		names := costModelParamNames(version)
-		named := make(map[string]int64, len(model))
-		for i, value := range model {
-			if i < len(names) {
-				named[names[i]] = value
-			} else {
-				named[strconv.Itoa(i)] = value
-			}
+		out[plutusVersionName(version)] = namedCostModel{
+			names:  costModelParamNames(version),
+			values: model,
 		}
-		out[plutusVersionName(version)] = named
 	}
 	var result any = out
 	return &result
+}
+
+// namedCostModel is one language's cost model as a JSON object whose keys
+// keep the list order. A Go map would be encoded with sorted keys, and
+// clients that rebuild the list from the key order, as PyCardano does for
+// PlutusV2 and later when hashing script data, would get a different list.
+type namedCostModel struct {
+	names  []string
+	values []int64
+}
+
+func (m namedCostModel) MarshalJSON() ([]byte, error) {
+	buf := make([]byte, 0, len(m.values)*48)
+	buf = append(buf, '{')
+	for i, value := range m.values {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		name := strconv.Itoa(i)
+		if i < len(m.names) {
+			name = m.names[i]
+		}
+		key, err := json.Marshal(name)
+		if err != nil {
+			return nil, err
+		}
+		buf = append(buf, key...)
+		buf = append(buf, ':')
+		buf = strconv.AppendInt(buf, value, 10)
+	}
+	buf = append(buf, '}')
+	return buf, nil
 }
 
 func costModelParamNames(version uint) []string {
