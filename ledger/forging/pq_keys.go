@@ -478,6 +478,18 @@ func writeFileDurable(path string, data []byte) (retErr error) {
 	return d.Sync()
 }
 
+// CheckReady reports whether the signer can sign. It holds its key in
+// process, so it is ready until closed; the readiness probe calls it on
+// every check, so it does no file I/O or key work.
+func (s *pqKESSigner) CheckReady() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.key == nil {
+		return errors.New("post-quantum KES signer is closed")
+	}
+	return nil
+}
+
 // Close erases the key. It waits for background work to finish.
 func (s *pqKESSigner) Close() error {
 	s.mu.Lock()

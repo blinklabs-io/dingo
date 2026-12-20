@@ -640,3 +640,19 @@ func TestPQKESSignInTheCurrentPeriodDoesNotPersist(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ok)
 }
+
+func TestLoadedPQCredentialsAreUsable(t *testing.T) {
+	t.Parallel()
+	cfg := testutil.NewPQKeys(t).Config
+	paths := writePQKeyFiles(t, cfg, 0)
+	creds := NewPoolCredentials()
+	t.Cleanup(creds.Close)
+	require.NoError(t, creds.LoadPQFromFiles(
+		cfg, paths.vrf, paths.kes, paths.opCert,
+	))
+	require.NoError(t, creds.ValidateOpCert())
+	genesis := synthGenesis(100, 62, time.Second, time.Unix(0, 0))
+	require.NoError(t, creds.ValidateKESPeriod(genesis, 0))
+	require.NoError(t, creds.usableAtKESPeriod(creds.opCertStartKES),
+		"a producer with loaded PQ keys must report itself ready")
+}
