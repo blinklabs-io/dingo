@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -30,9 +31,10 @@ import (
 
 // lockFileMode is the permission set of a lock file Acquire creates: owner
 // read and write, group read, none for anyone else. A group shares the data
-// directory, and its members must open the lock file. They only open it
-// read-only, because flock needs no write access, so read access is enough
-// and write is not granted. The process umask can clear bits of it.
+// directory, and its members must open the lock file. They fall back to a
+// read-only open, because flock needs no write access on a local file system,
+// so read access is enough and write is not granted. The process umask can
+// clear bits of it.
 const lockFileMode = 0o640
 
 type fileLocker struct {
@@ -83,14 +85,19 @@ func (l *fileLocker) Acquire(
 	}, nil
 }
 
-// openLockFile opens an existing lock file without O_CREAT and read-only,
-// because flock needs no write access and a kernel with fs.protected_regular
-// refuses an O_CREAT open of a file another uid owns in a sticky directory,
-// whatever its mode. An absent file is created exclusively; the loser of a
-// creation race loops and opens the winner's file. A symlink at the path
-// whose target is missing is refused: O_EXCL refuses it too, so the loop
-// would never end. A symlink to an existing file is followed. A path that
-// is not a regular file, such as a directory, is refused.
+// openLockFile opens an existing lock file without O_CREAT, read-write when
+// the process may write it and read-only when that open is refused for
+// permission. A kernel with fs.protected_regular refuses an O_CREAT open of a
+// file another uid owns in a sticky directory, whatever its mode, so the open
+// never creates. Read-write is preferred because Linux NFS emulates flock with
+// byte-range locks, and an exclusive one needs a descriptor open for writing;
+// the read-only fallback needs no write access on a local file system.
+//
+// An absent file is created exclusively; the loser of a creation race loops
+// and opens the winner's file. A symlink at the path whose target is missing
+// is refused: O_EXCL refuses it too, so the loop would never end. A symlink
+// to an existing file is followed. A path that is not a regular file, such
+// as a directory, is refused.
 func openLockFile(ctx context.Context, path string) (*os.File, error) {
 	for {
 		if err := ctx.Err(); err != nil {
@@ -100,7 +107,19 @@ func openLockFile(ctx context.Context, path string) (*os.File, error) {
 		// O_NONBLOCK so that a named pipe with no writer fails the type
 		// check below instead of blocking here past the context deadline.
 		// It has no effect on a regular file.
-		file, err := os.OpenFile(path, os.O_RDONLY|unix.O_NONBLOCK, 0)
+		// EISDIR is retried too, because only a read-only open of a
+		// directory succeeds, and requireRegular then refuses it with its
+		// own message.
+		file, err := os.OpenFile(path, os.O_RDWR|unix.O_NONBLOCK, 0)
+		if errors.Is(err, os.ErrPermission) ||
+			errors.Is(err, syscall.EPERM) ||
+			errors.Is(err, syscall.EISDIR) {
+			file, err = os.OpenFile(
+				path,
+				os.O_RDONLY|unix.O_NONBLOCK,
+				0,
+			)
+		}
 		if err == nil {
 			return requireRegular(file, path)
 		}
