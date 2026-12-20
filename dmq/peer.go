@@ -391,11 +391,16 @@ func (p *PeerConn) spawn(fn func()) {
 	p.wg.Go(fn)
 }
 
+// peerConnectionID returns the id of conn, equal to the Id of an
+// ouroboros.Connection on the same socket. The addresses a socket returns are
+// separately allocated, so the id must be built with NewConnectionId for a
+// connection on the same 4-tuple to have an equal id.
+func peerConnectionID(conn net.Conn) connection.ConnectionId {
+	return connection.NewConnectionId(conn.LocalAddr(), conn.RemoteAddr())
+}
+
 func (p *PeerConn) connect(ctx context.Context) error {
-	connID := connection.NewConnectionId(
-		p.conn.LocalAddr(),
-		p.conn.RemoteAddr(),
-	)
+	connID := peerConnectionID(p.conn)
 	role := protocol.ProtocolRoleServer
 	if p.dialed {
 		role = protocol.ProtocolRoleClient

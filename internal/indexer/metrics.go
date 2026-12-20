@@ -106,7 +106,12 @@ func (m *Metrics) NoRollbackAncestor() {
 func (m *Metrics) Observe(tip indexerdb.Tip, ledgerTip ochainsync.Tip) {
 	m.tipSlot.Set(float64(tip.Slot))
 	var blocks uint64
-	if ledgerTip.BlockNumber > tip.BlockNumber {
+	switch {
+	case tip.IsZero() && len(ledgerTip.Point.Hash) > 0:
+		// Nothing is indexed, so every block through the ledger tip is
+		// behind, including block 0.
+		blocks = ledgerTip.BlockNumber + 1
+	case ledgerTip.BlockNumber > tip.BlockNumber:
 		blocks = ledgerTip.BlockNumber - tip.BlockNumber
 	}
 	m.lagBlocks.Set(float64(blocks))

@@ -44,4 +44,11 @@ func TestRewardPrecomputeInputFingerprintCoversPoolMinima(t *testing.T) {
 		base,
 		fingerprint(rewards.Parameters{MinPoolMargin: big.NewRat(1, 100)}),
 	)
+	// A changed operator floor reaches the split through MinPoolMargin, so a
+	// precompute built under another floor must not be reused.
+	require.NotEqual(
+		t,
+		fingerprint(rewards.Parameters{MinPoolMargin: big.NewRat(1, 100)}),
+		fingerprint(rewards.Parameters{MinPoolMargin: big.NewRat(2, 100)}),
+	)
 }

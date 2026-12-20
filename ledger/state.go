@@ -749,6 +749,24 @@ func (ls *LedgerState) submitBlockApplyDBTxn(
 	region string,
 	opFunc func(txn ledgerdb.Txn) error,
 ) error {
+	return ls.submitBlockApplyDBTxnThen(
+		ctx, expectedTip, candidateTip, region, opFunc, nil,
+	)
+}
+
+// submitBlockApplyDBTxnThen is submitBlockApplyDBTxn with a publish step.
+// afterCommit runs only when the transaction committed, still holding
+// transactionEventMutex. A caller that advances the in-memory tip and
+// publishes it there leaves no window in which a rollback sees the durable
+// ledger ahead of currentTip, or publishes its own tip before the chunk's.
+func (ls *LedgerState) submitBlockApplyDBTxnThen(
+	ctx context.Context,
+	expectedTip ochainsync.Tip,
+	candidateTip ocommon.Point,
+	region string,
+	opFunc func(txn ledgerdb.Txn) error,
+	afterCommit func(),
+) error {
 	return func() error {
 		ls.transactionEventMutex.Lock()
 		defer ls.transactionEventMutex.Unlock()
@@ -767,7 +785,7 @@ func (ls *LedgerState) submitBlockApplyDBTxn(
 		if !onChain {
 			return errStaleChainIterator
 		}
-		return ls.submitDBTxnOperation(ctx, func(txn ledgerdb.Txn) error {
+		if err := ls.submitDBTxnOperation(ctx, func(txn ledgerdb.Txn) error {
 			durableTip, err := ls.ledgerDB().GetTip(txn)
 			if err != nil {
 				return fmt.Errorf("check durable block-apply tip: %w", err)
@@ -777,7 +795,13 @@ func (ls *LedgerState) submitBlockApplyDBTxn(
 				return errStaleChainIterator
 			}
 			return opFunc(txn)
-		}, true, region)
+		}, true, region); err != nil {
+			return err
+		}
+		if afterCommit != nil {
+			afterCommit()
+		}
+		return nil
 	}()
 }
 
@@ -1166,6 +1190,12 @@ type LedgerStateConfig struct {
 	// identity check cannot be met by a mainnet, preprod, preview or sancho
 	// configuration.
 	Praos2ChainDepState bool
+	// MinPoolMargin is the CIP-23 minimum pool margin (minimum variable fee) in
+	// basis points, [0, 10000] (150 = 1.5%); 0 disables it. It is a consensus-
+	// affecting operator setting (not derived from the network) that takes
+	// effect only in Dijkstra and later. Enable a nonzero value only on a
+	// network where every node also enables the same value.
+	MinPoolMargin uint
 	// PledgeLeverageEnabled enables the experimental pre-Dijkstra pledge
 	// leverage override. Dijkstra uses the enacted protocol parameter instead.
 	PledgeLeverageEnabled bool
@@ -2270,8 +2300,11 @@ type LedgerState struct {
 	// database AfterCommit Apply publication) against rollback validation,
 	// Undo publication, and primary-chain truncation. Without it, a rollback
 	// can observe a newly committed block before its AfterCommit callback has
-	// reached the ordered lane, publishing Undo before Apply. See
-	// submitBlockApplyDBTxn and rollbackChainAndStateDeferredDepthIf.
+	// reached the ordered lane, publishing Undo before Apply. A chunk also
+	// advances and publishes currentTip before releasing it, and the peer
+	// rollback holds it across its ledger truncation, so no rollback sees a
+	// committed chunk that is not yet published. See
+	// submitBlockApplyDBTxnThen and rollbackChainAndStateDeferredDepthIf.
 	//
 	// Reward-credit compaction also holds it across each fold transaction,
 	// which writes account rows a block's transaction can write. A holder
@@ -5644,9 +5677,25 @@ func (ls *LedgerState) rollbackChainAndStateDeferredDepthIf(
 	// A database commit becomes visible before its AfterCommit callbacks run.
 	// Exclude that window so readBlocksAboveSlot can never publish an Undo for the
 	// new state before the matching Apply reaches the ordered lane.
+	//
+	// transactionEventMutex is held from the chain truncation through the
+	// ledger truncation and its publish, so no block-apply chunk can run
+	// between the two halves: the chunk's tip check and post-commit steps
+	// would otherwise interleave with a rollback that has already removed
+	// the block they publish. chainsyncBlockfetchMutex is only needed for
+	// the chain half and is released as soon as it completes.
+	chainTruncated := false
+	var ledgerErr error
 	err := func() error {
 		ls.chainsyncBlockfetchMutex.Lock()
-		defer ls.chainsyncBlockfetchMutex.Unlock()
+		blockfetchHeld := true
+		releaseBlockfetch := func() {
+			if blockfetchHeld {
+				blockfetchHeld = false
+				ls.chainsyncBlockfetchMutex.Unlock()
+			}
+		}
+		defer releaseBlockfetch()
 		priorGeneration := ls.chainRollbackGeneration.Load()
 		ls.chainRollbackGeneration.Add(1)
 		ls.transactionEventMutex.Lock()
@@ -5679,11 +5728,16 @@ func (ls *LedgerState) rollbackChainAndStateDeferredDepthIf(
 			ls.chainRollbackGeneration.Store(priorGeneration)
 			return rbErr
 		}
+		chainTruncated = true
+		releaseBlockfetch()
 		for _, evt := range events {
 			if rb, ok := evt.Data.(chain.ChainRollbackEvent); ok {
 				removed += uint64(len(rb.RolledBackBlocks))
 			}
 		}
+		ledgerErr = ls.rollbackWithBlocksAndIntentOptions(
+			ctx, point, nil, false, true, false, false, pubs,
+		)
 		return nil
 	}()
 	if err != nil {
@@ -5702,11 +5756,12 @@ func (ls *LedgerState) rollbackChainAndStateDeferredDepthIf(
 	// invalidation on the sequencer even when no block was removed (the
 	// rollback point was a queued header, so only later headers were
 	// dropped and no chain.update is produced at all). drainChain is
-	// idempotent per chain.
-	pubs.drainChain(ls.chain)
-	if err := ls.rollbackWithBlocksAndIntentOptions(
-		ctx, point, nil, false, true, false, false, pubs,
-	); err != nil {
+	// idempotent per chain. It runs after transactionEventMutex is released
+	// so a nil pubs does not publish inline under it.
+	if chainTruncated {
+		pubs.drainChain(ls.chain)
+	}
+	if err := ledgerErr; err != nil {
 		// ls.rollback can fail with the ledger already sitting on the
 		// rollback point: the no-op branch it takes when the tip
 		// already matches returns enforceDurableTipFloor's error
@@ -6387,13 +6442,9 @@ func (ls *LedgerState) persistSyntheticV2CostModel(
 }
 
 // markRealV2CostModelObserved durably records that real (non-synthetic)
-// PlutusV2 cost-model data was confirmed written as of epoch, both the
-// boolean marker (persistSyntheticV2CostModel) and the epoch it happened at
-// (database.SyntheticV2CostModelClearedEpochSyncKey, set through the
-// LedgerDB) -- the latter is what lets a rollback tell whether it crosses
-// back before this confirmation and so must undo it.
-// Both writes share the caller's txn so they commit together with the
-// pparams write they describe.
+// PlutusV2 cost-model data was confirmed written as of epoch. It sets the
+// synthetic marker to false and records the earliest confirmed epoch once.
+// Marker writes share the caller's transaction with the protocol parameters.
 func (ls *LedgerState) markRealV2CostModelObserved(
 	epoch uint64,
 	txn ledgerdb.Txn,
@@ -6401,17 +6452,8 @@ func (ls *LedgerState) markRealV2CostModelObserved(
 	if err := ls.persistSyntheticV2CostModel(false, txn); err != nil {
 		return err
 	}
-	// First-confirmation-wins: only write the cleared-epoch marker if none
-	// is recorded yet. A chain can enact more than one real PlutusV2
-	// cost-model update over its life; overwriting the marker on every
-	// later one would make a rollback
-	// reset the marker to synthetic when it that crosses back past
-	// only the LATEST update but not an EARLIER one -- the earlier real
-	// value still survives on the truncated chain and must not be reported
-	// as synthetic. Keeping the earliest confirmed epoch is correct for
-	// every subsequent comparison: "some real data was confirmed at or
-	// before this epoch" only gets stronger as more updates land, never
-	// weaker.
+	// Keep the first confirmation so a rollback that removes a later
+	// update still recognizes the earlier real model.
 	marker, err := ls.ledgerDB().GetSyncState(
 		database.SyntheticV2CostModelClearedEpochSyncKey, txn,
 	)
@@ -9543,7 +9585,81 @@ func (ls *LedgerState) processBlocksFromSource(
 			var bodyElapsed time.Duration
 			var tracedBlocks []ledger.Block
 			var publishedBlocks []appliedBlockObservation
-			err = ls.submitBlockApplyDBTxn(
+			// publishChunk advances the in-memory tip and publishes it before
+			// submitBlockApplyDBTxnThen releases transactionEventMutex, so a
+			// rollback never observes a committed chunk that is not yet
+			// published.
+			publishChunk := func() {
+				// Only update if blocks were actually processed to avoid resetting tip to zero.
+				if blocksProcessed > 0 {
+					commitElapsed := max(
+						time.Since(submitStart)-bodyElapsed, 0,
+					)
+					tipDensity := ls.chainFragmentDensity(
+						ctx,
+						pendingTip,
+						ls.securityParamForCurrentEraSnapshot(),
+					)
+					// Brief lock to ensure readers see consistent state.
+					ls.Lock()
+					ls.currentTip = pendingTip
+					if pendingByronPBFT {
+						ls.byronPBFT.state = pendingByronPBFTState
+						ls.byronPBFT.tip = pendingByronPBFTTip
+						ls.byronPBFT.initialized = true
+					}
+					if len(pendingNonce) > 0 {
+						ls.currentTipBlockNonce = pendingNonce
+					}
+					// Forward progress past a prior validation-recovery high-water
+					// mark clears its non-convergence hold so a later, unrelated
+					// failure gets a fresh recovery budget.
+					ls.resetAtTipRecoveryDescent(pendingTip.Point.Slot)
+					ls.resetReplayRecoveryNonProgress(pendingTip.Point.Slot)
+					ls.resetDeterministicTxRecovery(pendingTip.Point.Slot)
+					ls.resetMithrilBoundaryRejections(pendingTip.Point.Slot)
+					ls.resetRecoveryRewindRejections(pendingTip.Point.Slot)
+					ls.checkpointWrittenForEpoch = localCheckpointWritten
+					if wantEnableValidation {
+						ls.validationEnabled = true
+						ls.reachedTip.Store(true)
+						tracing.SetNearTipFor(ctx, true)
+						ls.endCatchupTrace()
+					}
+					ls.updateTipMetrics(tipDensity)
+					// This chunk's new tip is now reflected in
+					// cardano_node_metrics_blockNum_int, closing the window
+					// batchApplyStart opened above.
+					ls.metrics.observeBlockApplyBatch(
+						blocksProcessed,
+						time.Since(batchApplyStart),
+					)
+					ls.metrics.observeBlockStage(blockStagePrepare, prepareElapsed)
+					ls.metrics.observeBlockStage(blockStageCommit, commitElapsed)
+					// After advancing the tip, first honor any TestXHardForkAtEpoch
+					// override so queries surface the pinned epoch ahead of time;
+					// then classify an indefinite final era as
+					// TransitionImpossible.
+					ls.evaluateTriggerAtEpoch()
+					ls.evaluateTransitionImpossible()
+					ls.queueProtocolVersionBumpEvaluation(ctx)
+					ls.evaluateHardForkInitiationStability(ctx)
+					// Capture tip for logging while holding the lock
+					tipForLog = ls.currentTip
+					checker = ls.loadForgedBlockChecker()
+					publishedAt := ls.publishCommittedSnapshotsLocked()
+					publishedGeneration := ls.snapshotGeneration
+					ls.Unlock()
+					tracePublishedBlocks(
+						ctx,
+						publishedBlocks,
+						publishedGeneration,
+						publishedAt,
+					)
+					ls.publishTipEvent(ctx, pendingTip, nil)
+				}
+			}
+			err = ls.submitBlockApplyDBTxnThen(
 				ctx,
 				snapshotTip,
 				candidateTip,
@@ -10012,8 +10128,8 @@ func (ls *LedgerState) processBlocksFromSource(
 					// Header verification must settle before the batch commits.
 					return replayWorkers.wait()
 				},
+				publishChunk,
 			)
-			commitElapsed := max(time.Since(submitStart)-bodyElapsed, 0)
 			if err != nil {
 				clear(trustedReplayUtxos)
 				trustedReplayUtxos = nil
@@ -10090,71 +10206,7 @@ func (ls *LedgerState) processBlocksFromSource(
 			transactionOpCertCounters.promote()
 			trustedReplayUtxos = transactionReplayUtxos
 			trimTrustedReplayUtxos(trustedReplayUtxos)
-			// Transaction committed successfully - now update in-memory state.
-			// Only update if blocks were actually processed to avoid resetting tip to zero.
 			if blocksProcessed > 0 {
-				tipDensity := ls.chainFragmentDensity(
-					ctx,
-					pendingTip,
-					ls.securityParamForCurrentEraSnapshot(),
-				)
-				// Brief lock to ensure readers see consistent state.
-				ls.Lock()
-				ls.currentTip = pendingTip
-				if pendingByronPBFT {
-					ls.byronPBFT.state = pendingByronPBFTState
-					ls.byronPBFT.tip = pendingByronPBFTTip
-					ls.byronPBFT.initialized = true
-				}
-				if len(pendingNonce) > 0 {
-					ls.currentTipBlockNonce = pendingNonce
-				}
-				// Forward progress past a prior validation-recovery high-water
-				// mark clears its non-convergence hold so a later, unrelated
-				// failure gets a fresh recovery budget.
-				ls.resetAtTipRecoveryDescent(pendingTip.Point.Slot)
-				ls.resetReplayRecoveryNonProgress(pendingTip.Point.Slot)
-				ls.resetDeterministicTxRecovery(pendingTip.Point.Slot)
-				ls.resetMithrilBoundaryRejections(pendingTip.Point.Slot)
-				ls.resetRecoveryRewindRejections(pendingTip.Point.Slot)
-				ls.checkpointWrittenForEpoch = localCheckpointWritten
-				if wantEnableValidation {
-					ls.validationEnabled = true
-					ls.reachedTip.Store(true)
-					tracing.SetNearTipFor(ctx, true)
-					ls.endCatchupTrace()
-				}
-				ls.updateTipMetrics(tipDensity)
-				// This chunk's new tip is now reflected in
-				// cardano_node_metrics_blockNum_int, closing the window
-				// batchApplyStart opened above.
-				ls.metrics.observeBlockApplyBatch(
-					blocksProcessed,
-					time.Since(batchApplyStart),
-				)
-				ls.metrics.observeBlockStage(blockStagePrepare, prepareElapsed)
-				ls.metrics.observeBlockStage(blockStageCommit, commitElapsed)
-				// After advancing the tip, first honor any TestXHardForkAtEpoch
-				// override so queries surface the pinned epoch ahead of time;
-				// then classify an indefinite final era as
-				// TransitionImpossible.
-				ls.evaluateTriggerAtEpoch()
-				ls.evaluateTransitionImpossible()
-				ls.queueProtocolVersionBumpEvaluation(ctx)
-				ls.evaluateHardForkInitiationStability(ctx)
-				// Capture tip for logging while holding the lock
-				tipForLog = ls.currentTip
-				checker = ls.loadForgedBlockChecker()
-				publishedAt := ls.publishCommittedSnapshotsLocked()
-				publishedGeneration := ls.snapshotGeneration
-				ls.Unlock()
-				tracePublishedBlocks(
-					ctx,
-					publishedBlocks,
-					publishedGeneration,
-					publishedAt,
-				)
-				ls.publishTipEvent(ctx, pendingTip, nil)
 				if !trustedReplay {
 					ls.observeBlockAdoptions(chunkAdopted)
 				}

@@ -773,7 +773,6 @@ func (n *Node) newOuroborosConfig(
 		PostQuantum:                    n.config.cardanoNodeConfig.PQConfig().Active(),
 		EnableLeios:                    enableLeiosNetworking,
 		LeiosPersistenceRetentionSlots: n.config.leiosPersistenceRetentionSlots,
-		LeiosMinOfferLead:              n.config.cardanoNodeConfig.LeiosMinOfferLeadSlots(),
 		// Bounds how long a LocalStateQuery session holds one ledger snapshot.
 		LocalStateQueryViewMaxLifetime: n.config.LocalStateQueryViewMaxLifetimeDuration(),
 		// Current prototype votes sign their announcing ranking-block hash and

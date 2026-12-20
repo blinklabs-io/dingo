@@ -118,7 +118,7 @@ func (d *Database) ApplyPParamUpdates(
 			"get pparam updates for epoch %d: %w", submissionEpoch, err,
 		)
 	}
-	submissionStart, err := d.classicSubmissionEpochStart(
+	submissionStart, pparamUpdates, err := d.classicHeldRows(
 		pparamUpdates, epoch, decodeFunc, txn.Metadata(),
 	)
 	if err != nil {
@@ -244,7 +244,8 @@ func (d *Database) pparamEnactmentPending(
 // enacted update is the one at least quorum genesis keys proposed, with
 // identical values, for epoch-1 (see selectClassicPParamUpdate). The quorum
 // parameter comes from shelley-genesis.json updateQuorum. The epoch-1 record
-// must exist when a proposal for it carries a protocol version update.
+// must exist when a proposal for it carries a protocol version update or
+// coinsPerUTxOWord, or does not decode (see classicHeldRows).
 // Although the interface is passed by value, era-specific update functions may
 // mutate its underlying concrete protocol-parameter pointer in place. Callers
 // that need the original value preserved must pass an independently owned copy;
@@ -398,8 +399,9 @@ type ClassicPParamEnactment struct {
 // enacted. updateFunc may mutate currentPParams in place, so the caller passes
 // parameters it owns. The rows' IDs give their order within a slot, so they
 // must increase in the order the proposals were stored. getEpoch reads the
-// epoch record of the submission epoch, only when a proposal carries a
-// protocol version update. It is the one implementation of enactment: the
+// epoch records of the submission epoch and the epoch before it, only when a
+// proposal carries a protocol version update or coinsPerUTxOWord, or does not
+// decode (see classicHeldRows). It is the one implementation of enactment: the
 // metadata store's write and the live UTxO set's both run it.
 func ComputeClassicPParamEnactmentFromRows(
 	pparamUpdates []models.PParamUpdate,
@@ -417,7 +419,7 @@ func ComputeClassicPParamEnactmentFromRows(
 	if epoch == 0 {
 		return nil, nil
 	}
-	submissionStart, err := classicSubmissionEpochStartFrom(
+	submissionStart, pparamUpdates, err := classicHeldRowsFrom(
 		pparamUpdates, epoch, decodeFunc, getEpoch,
 	)
 	if err != nil {
@@ -517,9 +519,10 @@ func (d *Database) ForecastPParamUpdates(
 // ForecastPParamUpdatesFromRows is ForecastPParamUpdates over the proposals
 // that target epoch-1 or the epoch before it, however read. The rows' IDs
 // give their order within a slot, so they must increase in the order the
-// proposals were stored. getEpoch reads the epoch record of a submission
-// epoch, which is read only when a proposal carries a protocol version
-// update.
+// proposals were stored. getEpoch reads the epoch records of the submission
+// epoch and the epoch before it, only when a proposal carries a protocol
+// version update or coinsPerUTxOWord, or does not decode (see
+// classicHeldRows).
 func ForecastPParamUpdatesFromRows(
 	pparamUpdates []models.PParamUpdate,
 	epoch uint64,
@@ -540,7 +543,7 @@ func ForecastPParamUpdatesFromRows(
 		epoch == 0 {
 		return currentPParams, nil
 	}
-	submissionStart, err := classicSubmissionEpochStartFrom(
+	submissionStart, pparamUpdates, err := classicHeldRowsFrom(
 		pparamUpdates, epoch, decodeFunc, getEpoch,
 	)
 	if err != nil {

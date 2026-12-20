@@ -470,7 +470,17 @@ func ValidateTxDijkstra(
 	if err != nil {
 		return semanticRuleValidationErrorFor(err)
 	}
+	// Pool registration is an ENTITIES transition, so its operator-configured
+	// margin floor applies only when the transaction's body effects are valid.
 	if tx.IsValid() {
+		for _, body := range levelBodies {
+			if err := checkPoolMarginFloor(
+				body.Certificates(),
+				minPoolMarginFromLedgerState(ls),
+			); err != nil {
+				errs = append(errs, semanticRuleValidationErrorFor(err))
+			}
+		}
 		if err := validateDijkstraPoolBlsKeyUniqueness(
 			levelBodies,
 			ls,

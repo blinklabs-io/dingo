@@ -312,6 +312,29 @@ func addSCLSUtxo(w *scls.Writer, txID []byte, index uint32, c []byte) error {
 	return w.AddEntry(sclscardano.UTxOV0Name, key, payload)
 }
 
+// VerifySCLSFile verifies the SCLS file at path in full and returns its root.
+// It stops reading when ctx is cancelled.
+func VerifySCLSFile(ctx context.Context, path string) (scls.Hash, error) {
+	f, err := os.Open(path) // #nosec G304 -- an SCLS file the caller names
+	if err != nil {
+		return scls.Hash{}, err
+	}
+	defer f.Close()
+	return VerifySCLSReader(ctx, f)
+}
+
+// VerifySCLSReader verifies the SCLS stream r in full and returns its root.
+// It stops reading when ctx is cancelled.
+func VerifySCLSReader(ctx context.Context, r io.Reader) (scls.Hash, error) {
+	// scls.Verify reads to EOF without a context, so a cancelled caller would
+	// otherwise scan the whole file before it returned.
+	result, err := scls.Verify(ctxReader{ctx: ctx, r: r}, scls.VerifyFull)
+	if err != nil {
+		return scls.Hash{}, err
+	}
+	return result.RootHash, nil
+}
+
 // verifySCLS verifies the staged file in full and requires its root to be the
 // one the writer reported.
 func verifySCLS(
@@ -319,21 +342,14 @@ func verifySCLS(
 	path string,
 	want scls.Hash,
 ) error {
-	f, err := os.Open(path) // #nosec G304 -- staged by this export
-	if err != nil {
-		return fmt.Errorf("scls export: open staged file: %w", err)
-	}
-	defer f.Close()
-	// scls.Verify reads to EOF without a context, so a cancelled export would
-	// otherwise scan the whole staged file before its cleanup runs.
-	result, err := scls.Verify(ctxReader{ctx: ctx, r: f}, scls.VerifyFull)
+	root, err := VerifySCLSFile(ctx, path)
 	if err != nil {
 		return fmt.Errorf("scls export: verify staged file: %w", err)
 	}
-	if result.RootHash != want {
+	if root != want {
 		return fmt.Errorf(
 			"scls export: verified root %x differs from the written root %x",
-			result.RootHash, want,
+			root, want,
 		)
 	}
 	return nil

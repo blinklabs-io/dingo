@@ -2861,6 +2861,7 @@ type IndexerWriterDeps struct {
 	DelegatorInactivityEnabled bool
 	// The settings the epoch-boundary computation reads, which the ledger
 	// runs with too.
+	MinPoolMargin         uint
 	PledgeLeverageEnabled bool
 	PledgeLeverage        uint
 	FullPotRewardsEnabled bool

@@ -5766,6 +5766,24 @@ func TestLedgerStateEvaluateTxResolvesSuppliedUtxos(t *testing.T) {
 	require.NoError(t, dbtest.CloseDatabase(db))
 }
 
+// TestLedgerViewMinPoolMargin guards the CIP-23 bridge: MinPoolMargin() must
+// forward from the LedgerState embedded via the named ls field, since Go does
+// not promote methods across a named (non-embedded) field. Without this
+// forwarding method, ls.(eras.MinPoolMarginProvider) in ledger/eras always fails
+// for the *LedgerView actually passed to ValidateTx*, silently disabling the
+// pool-margin-floor certificate rule.
+func TestLedgerViewMinPoolMargin(t *testing.T) {
+	t.Parallel()
+
+	ls := &LedgerState{}
+	lv := &LedgerView{ls: ls}
+	require.Nil(t, lv.MinPoolMargin())
+
+	ls.config.MinPoolMargin = 150
+	require.NotNil(t, lv.MinPoolMargin())
+	require.Zero(t, big.NewRat(150, 10_000).Cmp(lv.MinPoolMargin()))
+}
+
 func TestExtractCostModelsFromPParams_Nil(t *testing.T) {
 	t.Parallel()
 

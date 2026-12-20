@@ -81,7 +81,9 @@ type ChainTipSigningProvider interface {
 }
 
 // ChainTipHeaderSigningProvider binds signing to one coherent selected-block
-// and crypto-verified queued-header snapshot.
+// and crypto-verified queued-header snapshot. Signing proceeds when the header
+// frontier equals the selected tip or is one block in flight
+// (headerFrontierInFlight).
 type ChainTipHeaderSigningProvider interface {
 	WithTipAndHeader(func(ochainsync.Tip, ochainsync.Tip) error) error
 }
@@ -1664,7 +1666,8 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 	if provider, ok := b.chainTip.(ChainTipHeaderSigningProvider); ok {
 		err = provider.WithTipAndHeader(
 			func(reTip, headerTip ochainsync.Tip) error {
-				if !tipsEqual(headerTip, reTip) {
+				if !tipsEqual(headerTip, reTip) &&
+					!headerFrontierInFlight(reTip, headerTip, slot) {
 					return fmt.Errorf(
 						"%w: admitted header frontier moved ahead of parent before signing",
 						errParentChangedDuringBuild,

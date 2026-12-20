@@ -71,7 +71,12 @@ const (
 	// past bound because they can still complete a usable certificate after
 	// local vote production closes. Both bounds keep the forgeable vote-id
 	// space (window x committee size) small.
-	slotWindowFutureTolerance  = 60
+	slotWindowFutureTolerance = 60
+	// voteVerificationMaxPerPeer bounds the signature verifications per
+	// connection and window, except that a prototype or CIP-0164 vote
+	// stored after verification returns its unit (see creditVerifiedVote).
+	// voteVerificationMaxProcess bounds every verification across all
+	// connections.
 	voteVerificationWindow     = time.Minute
 	voteVerificationMaxPerPeer = 128
 	voteVerificationMaxProcess = 4096
@@ -395,6 +400,16 @@ type resolvedVote struct {
 	signature []byte
 }
 
+// voteVerificationReservation is one vote id's in-flight signature
+// verification: the endorser block it names, for the equivocation check, and
+// the connection and time its verification budget was admitted, so a vote
+// that verifies can return that connection's per-peer unit.
+type voteVerificationReservation struct {
+	ebHash     lcommon.Blake2b256
+	connKey    string
+	admittedAt time.Time
+}
+
 // storedVote is one retained vote with its serving metadata. wire and raw
 // hold the CIP-0164 form served over leios-votes and leios-fetch; raw is nil
 // for a legacy vote, which has no announcing ranking block to name and whose
@@ -663,7 +678,7 @@ type VoteManager struct {
 	voteWindows               map[lcommon.Blake2b256]*voteWindowRecord
 	nextVoteTimer             uint64
 	voteVerificationBudget    *ratewindow.FixedWindow
-	voteVerificationsInFlight map[lcommon.LeiosVoteId]lcommon.Blake2b256
+	voteVerificationsInFlight map[lcommon.LeiosVoteId]voteVerificationReservation
 	// keylessSeatDrops remembers (slot, voter) ids whose vote was dropped
 	// because the seat has no verified key. Such votes are never stored, so
 	// without this a repeated copy would pass the dedup check and spend the
@@ -856,7 +871,7 @@ func NewVoteManager(cfg VoteManagerConfig) (*VoteManager, error) {
 		),
 		keylessSeatDrops: make(map[lcommon.LeiosVoteId]time.Time),
 		voteVerificationsInFlight: make(
-			map[lcommon.LeiosVoteId]lcommon.Blake2b256,
+			map[lcommon.LeiosVoteId]voteVerificationReservation,
 		),
 		voteInvalidBudget: ratewindow.NewFixedWindow(
 			voteVerificationWindow,
@@ -2294,9 +2309,9 @@ func (m *VoteManager) reserveIncomingVoteVerification(
 		m.mu.Unlock()
 		return false, nil
 	}
-	if inFlightHash, ok := m.voteVerificationsInFlight[id]; ok {
+	if inFlight, ok := m.voteVerificationsInFlight[id]; ok {
 		m.mu.Unlock()
-		if inFlightHash != vote.ebHash {
+		if inFlight.ebHash != vote.ebHash {
 			return false, fmt.Errorf(
 				"%w during verification",
 				errVoteEquivocation,
@@ -2316,9 +2331,30 @@ func (m *VoteManager) reserveIncomingVoteVerification(
 		m.mu.Unlock()
 		return false, errVoteVerificationPeerTrackingBudget
 	}
-	m.voteVerificationsInFlight[id] = vote.ebHash
+	m.voteVerificationsInFlight[id] = voteVerificationReservation{
+		ebHash:     vote.ebHash,
+		connKey:    connKey,
+		admittedAt: now,
+	}
 	m.mu.Unlock()
 	return true, nil
+}
+
+// creditVerifiedVote returns the per-peer verification unit of a prototype
+// or CIP-0164 vote that verified and was stored by insertVote. Such a vote's
+// slot comes from an observed announcement and each vote id is stored at most
+// once per voteStoreTTL, so one connection's refunds are bounded by the
+// committee size times the announcements in the window. The process-wide unit
+// is kept. Legacy votes name their own slot and are never credited.
+func (m *VoteManager) creditVerifiedVote(vote resolvedVote) {
+	id := lcommon.LeiosVoteId{SlotNo: vote.slotNo, VoterId: vote.voterId}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	inFlight, ok := m.voteVerificationsInFlight[id]
+	if !ok || inFlight.ebHash != vote.ebHash {
+		return
+	}
+	m.voteVerificationBudget.ReleasePeer(inFlight.connKey, inFlight.admittedAt)
 }
 
 // rejectKeylessSeatVote drops a vote for a seat without a verified key and
@@ -2621,6 +2657,7 @@ func (m *VoteManager) handleResolvedPrototypeVote(
 	// other peers instead of stopping it at the connection that delivered
 	// it, without re-broadcasting a resubmission or an equivocation attempt.
 	if inserted {
+		m.creditVerifiedVote(resolved)
 		m.eventBus.Publish(VoteReceivedEventType, event.NewEvent(
 			VoteReceivedEventType,
 			VoteReceivedEvent{Vote: vote, OriginConnKey: connKey},

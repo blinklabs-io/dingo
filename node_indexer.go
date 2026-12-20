@@ -201,6 +201,7 @@ func (n *Node) buildIndexerWriter(
 		MaxReadyLagBlocks:          n.config.indexerMaxReadyLagBlocks,
 		DelegatorInactivityEnabled: n.config.delegatorInactivityEnabled,
 		DelegatorInactivity:        n.config.delegatorInactivity,
+		MinPoolMargin:              n.config.minPoolMargin,
 		PledgeLeverageEnabled:      n.config.pledgeLeverageEnabled,
 		PledgeLeverage:             n.config.pledgeLeverage,
 		FullPotRewardsEnabled:      n.config.fullPotRewardsEnabled,
