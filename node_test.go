@@ -299,6 +299,7 @@ func TestNewRegistersExternalPluginMetrics(t *testing.T) {
 	registry := prometheus.NewRegistry()
 	node, err := New(NewConfig(
 		WithDatabasePath(t.TempDir()),
+		WithNetwork("devnet"),
 		WithCardanoNodeConfig(cardanoCfg),
 		WithNetworkMagic(cardanoCfg.ShelleyGenesis().NetworkMagic),
 		WithPrometheusRegistry(registry),
@@ -311,16 +312,20 @@ func TestNewRegistersExternalPluginMetrics(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, node.Stop()) })
 
-	// The plugin host registered its lifecycle counter on the node's registry,
-	// so a second collector under that name is refused.
+	// The plugin host registered its lifecycle counter on the node's registry
+	// under chain and network const labels, so a second collector with the
+	// same descriptor is refused as a duplicate.
 	err = registry.Register(prometheus.NewCounterVec(
 		prometheus.CounterOpts{
+			ConstLabels: prometheus.Labels{
+				"chain": "cardano", "network": "devnet",
+			},
 			Name: "dingo_plugin_lifecycle_events_total",
 			Help: "External plugin lifecycle events by plugin and event.",
 		},
 		[]string{"plugin", "event"},
 	))
-	require.Error(t, err)
+	require.ErrorAs(t, err, new(prometheus.AlreadyRegisteredError))
 }
 
 // A plugin metrics registration failure ends New before the EventBus, whose
