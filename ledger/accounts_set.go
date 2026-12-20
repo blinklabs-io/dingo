@@ -49,6 +49,10 @@ type AccountReader interface {
 	// AccountsByDrep returns the active accounts delegating to the DRep of
 	// typ and drep.
 	AccountsByDrep(typ uint64, drep []byte) ([]models.StakeCredentialRef, error)
+	// AccountsByDreps returns the active accounts delegating to any of
+	// dreps, each listed once. It serves the delegator lists of DRep state;
+	// a DRep's power is not summed from it.
+	AccountsByDreps(dreps []models.StakeCredentialRef) ([]models.StakeCredentialRef, error)
 	// AccountsWithDrep returns every account, active or not, that names a
 	// DRep.
 	AccountsWithDrep() ([]models.StakeCredentialRef, error)

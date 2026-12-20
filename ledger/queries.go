@@ -2562,7 +2562,7 @@ func (ls *LedgerState) queryShelleyDRepState(
 		if err != nil {
 			return nil, err
 		}
-		allDelegators, err = ls.allDRepDelegators(ctx, txn)
+		allDelegators, err = ls.drepDelegatorsOf(ctx, txn, all)
 		if err != nil {
 			return nil, err
 		}
@@ -2781,6 +2781,27 @@ func (ls *LedgerState) drepRecordedDeposit(ctx context.Context, drep *models.Dre
 		return 0, nil
 	}
 	return *recorded, nil
+}
+
+// drepDelegatorsOf groups the voting delegations to dreps by DRep. When the
+// set serves accounts it reads the accounts its DRep index names for dreps,
+// and the staged ones, rather than every active account; otherwise it is
+// allDRepDelegators.
+func (ls *LedgerState) drepDelegatorsOf(
+	ctx context.Context,
+	txn ledgerdb.Txn,
+	dreps []*models.Drep,
+) (map[string][]olocalstatequery.StakeCredential, error) {
+	if _, ok := ls.ledgerDB().(stagingLedgerDB); !ok {
+		return ls.allDRepDelegators(ctx, txn)
+	}
+	txn, release := ls.readTxn(ctx, txn)
+	defer release()
+	src, ok := ls.accountListSource(txn)
+	if !ok {
+		return ls.allDRepDelegators(ctx, txn)
+	}
+	return src.drepDelegatorsOf(dreps)
 }
 
 // allDRepDelegators groups the voting delegations of the active accounts by
