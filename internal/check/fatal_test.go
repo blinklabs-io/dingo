@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/internal/check"
@@ -34,12 +35,20 @@ const (
 
 	// fatalExitCode is the status that Fatal ends the process with.
 	fatalExitCode = 2
+
+	// fatalParked is the number of goroutines the child parks. Their stacks
+	// take more than 1 MiB, so a dump into a fixed buffer of that size would
+	// lose some of them.
+	fatalParked = 10_000
+
+	// fatalShown bounds how much of the child's stderr a failure prints.
+	fatalShown = 4096
 )
 
-// parkedFatalGoroutine is a second goroutine in the child. Its frame must
-// appear in the dump, which pins that Fatal dumps every goroutine.
-func parkedFatalGoroutine(ready chan<- struct{}) {
-	close(ready)
+// parkedFatalGoroutine is one of the goroutines the child parks. Each one's
+// frame must appear in the dump, which pins that Fatal dumps every goroutine.
+func parkedFatalGoroutine(ready *sync.WaitGroup) {
+	ready.Done()
 	select {}
 }
 
@@ -54,9 +63,12 @@ func TestFatalExitsWithReport(t *testing.T) {
 	}
 
 	if os.Getenv(fatalChildEnv) == "1" {
-		ready := make(chan struct{})
-		go parkedFatalGoroutine(ready)
-		<-ready
+		var ready sync.WaitGroup
+		ready.Add(fatalParked)
+		for range fatalParked {
+			go parkedFatalGoroutine(&ready)
+		}
+		ready.Wait()
 		check.Fatal("test", fatalMarker)
 		return
 	}
@@ -81,7 +93,7 @@ func TestFatalExitsWithReport(t *testing.T) {
 
 	if code != fatalExitCode {
 		t.Fatalf("child exit status %d, want %d; stderr:\n%s",
-			code, fatalExitCode, stderr.String())
+			code, fatalExitCode, shown(stderr.String()))
 	}
 
 	if stdout.Len() != 0 {
@@ -92,10 +104,18 @@ func TestFatalExitsWithReport(t *testing.T) {
 	for _, want := range []string{
 		"check: fatal: test: " + fatalMarker,
 		"goroutine ",
-		"parkedFatalGoroutine",
 	} {
 		if !strings.Contains(report, want) {
-			t.Fatalf("child stderr does not contain %q:\n%s", want, report)
+			t.Fatalf("child stderr does not contain %q:\n%s", want, shown(report))
 		}
 	}
+
+	if got := strings.Count(report, "parkedFatalGoroutine("); got != fatalParked {
+		t.Fatalf("dump has %d of %d parked goroutines", got, fatalParked)
+	}
+}
+
+// shown returns the start of the child's stderr, for a failure message.
+func shown(stderr string) string {
+	return stderr[:min(len(stderr), fatalShown)]
 }

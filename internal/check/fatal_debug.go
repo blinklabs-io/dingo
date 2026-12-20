@@ -19,26 +19,21 @@ package check
 import (
 	"fmt"
 	"os"
-	"runtime"
+	"runtime/pprof"
 )
 
-const (
-	// fatalStackBytes bounds the dump of the goroutine stacks in a fatal
-	// report, so that a process with many goroutines still exits promptly.
-	fatalStackBytes = 1 << 20
+// fatalExitCode is the status a fatal check ends the process with.
+const fatalExitCode = 2
 
-	// fatalExitCode is the status a fatal check ends the process with.
-	fatalExitCode = 2
-)
-
-// Fatal writes the report and the goroutine stacks to stderr, then ends the
-// process with status 2. A dump longer than fatalStackBytes is cut off. It
-// never unwinds, so that no recover can swallow the violation and no lock
-// stays held behind one.
+// Fatal writes the report and every goroutine's stack to stderr, then ends the
+// process with status 2. It never unwinds, so that no recover can swallow the
+// violation and no lock stays held behind one.
 func Fatal(what, report string) {
-	stacks := make([]byte, fatalStackBytes)
-	stacks = stacks[:runtime.Stack(stacks, true)]
+	fmt.Fprintf(os.Stderr, "check: fatal: %s: %s\n\n", what, report)
 
-	fmt.Fprintf(os.Stderr, "check: fatal: %s: %s\n\n%s\n", what, report, stacks)
+	// Level 2 prints the stacks as an unrecovered panic does. The profile
+	// grows its own buffer, and cuts the dump off only past 64 MiB.
+	_ = pprof.Lookup("goroutine").WriteTo(os.Stderr, 2)
+
 	os.Exit(fatalExitCode)
 }

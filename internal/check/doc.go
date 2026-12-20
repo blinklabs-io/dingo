@@ -42,10 +42,9 @@
 // HeldTraced is the same check for a lock whose TryLock takes a context.
 //
 // Fatal ends the process, with status 2 and no unwinding, when a violation
-// leaves the state too broken to continue. It writes the report and the
-// goroutine stacks, up to 1 MiB of them, to stderr first. Use it only where a
-// panic would let a recover swallow the violation or leave a lock held behind
-// it.
+// leaves the state too broken to continue. It writes the report and every
+// goroutine's stack to stderr first. Use it only where a panic would let a
+// recover swallow the violation or leave a lock held behind it.
 //
 // Checks never change the state they check: a slow check passed to Slow must
 // be read-only, because release builds skip it. Held and HeldTraced take the
