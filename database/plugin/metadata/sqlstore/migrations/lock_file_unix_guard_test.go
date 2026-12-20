@@ -115,6 +115,11 @@ func TestFileLockerRefusesSocket(t *testing.T) {
 		_ = release()
 	}
 	require.Error(t, err)
+
+	info, statErr := os.Lstat(path)
+	require.NoError(t, statErr)
+	require.True(t, info.Mode()&os.ModeSocket != 0,
+		"Acquire replaced the socket at %s with mode %v", path, info.Mode())
 }
 
 // TestFileLockerRefusesNamedPipe proves Acquire returns an error for a lock
@@ -123,8 +128,14 @@ func TestFileLockerRefusesSocket(t *testing.T) {
 func TestFileLockerRefusesNamedPipe(t *testing.T) {
 	t.Parallel()
 
+	if os.Geteuid() == 0 {
+		t.Skip("root opens the pipe read-write without a permission refusal, so the read-only fallback never runs")
+	}
+
+	// Mode 0o400 makes the read-write open fail with a permission error, so
+	// Acquire reaches the read-only fallback, which blocks without O_NONBLOCK.
 	path := filepath.Join(t.TempDir(), "metadata.sqlite.migrate.lock")
-	require.NoError(t, syscall.Mkfifo(path, 0o600))
+	require.NoError(t, syscall.Mkfifo(path, 0o400))
 
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()

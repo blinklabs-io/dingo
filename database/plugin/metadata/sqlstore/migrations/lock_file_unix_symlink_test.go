@@ -50,7 +50,7 @@ func TestFileLockerRefusesDanglingSymlink(t *testing.T) {
 
 	select {
 	case err := <-errs:
-		require.Error(t, err)
+		require.ErrorContains(t, err, "is a symlink to a missing file")
 		_, statErr := os.Lstat(missing)
 		require.ErrorIs(t, statErr, os.ErrNotExist)
 		require.NotErrorIs(t, err, context.DeadlineExceeded, "Acquire returned the deadline, not a refusal")
