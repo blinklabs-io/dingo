@@ -24,6 +24,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -39,20 +40,30 @@ const blsKeyMinProtocolMajor = 12
 // and refuses the tag.
 const setTagMinProtocolMajor = 9
 
-// poolParamsEncoding derives, from the protocol parameters in force, how the
-// ledger writes StakePoolParams and StakePoolState: whether their sets (the
-// owners and the delegators) carry the set tag and whether the BLS voting key
-// is present. Parameters whose version cannot be read keep the tagged form and
-// omit the key.
-func poolParamsEncoding(
-	pparams lcommon.ProtocolParameters,
-) (tagSets bool, includeBlsKey bool) {
-	pv, err := GetProtocolVersion(pparams)
-	if err != nil {
-		return true, false
+// poolParamsEncodingAt derives, from the era of the ledger state a query at at
+// reads, how the ledger writes StakePoolParams and StakePoolState: whether
+// their sets (the owners and the delegators) carry the set tag and whether the
+// BLS voting key is present. The reference encodes by the era the state is in,
+// at the era's lowest protocol version, so the protocol parameters stored for
+// the epoch, which may be missing or unreadable, play no part. A query that
+// passed the era check uses the era the check accepted, so an era transition
+// after the check cannot change the encoding; a handler called without the
+// check reads the era itself.
+func (ls *LedgerState) poolParamsEncodingAt(
+	ctx context.Context,
+	at QueryPoint,
+	txn ledgerdb.Txn,
+) (tagSets bool, includeBlsKey bool, err error) {
+	era, checked := ctx.Value(queryEraKey{}).(*eras.EraDesc)
+	if !checked {
+		era, err = ls.queryLedgerEra(ctx, at, txn)
+		if err != nil {
+			return false, false, err
+		}
 	}
-	return pv.Major >= setTagMinProtocolMajor,
-		pv.Major >= blsKeyMinProtocolMajor
+	return era.MinMajorVersion >= setTagMinProtocolMajor,
+		era.MinMajorVersion >= blsKeyMinProtocolMajor,
+		nil
 }
 
 // stakePoolParams is the ledger's StakePoolParams record. The owners are in
@@ -198,8 +209,8 @@ func stakePoolParamsFromRegistration(
 // map.
 //
 // A pinned at answers for that block: its epoch, the registrations added at
-// or before it, and the protocol version of its epoch. A point no epoch
-// record covers fails with ErrHistoricalStateUnavailable. An unpinned query
+// or before it, and the era of its epoch. A point no epoch record covers
+// fails with ErrHistoricalStateUnavailable. An unpinned query
 // through a held query view answers for the tip and epoch the view froze, and
 // one without a view answers from the live epoch and tip.
 func (ls *LedgerState) queryShelleyStakePoolParams(
@@ -225,10 +236,14 @@ func (ls *LedgerState) stakePoolParams(
 	if len(poolIds) == 0 {
 		return []any{result}, nil
 	}
+	// The era is the one the dispatcher checked the query in.
+	tagSets, includeBlsKey, err := ls.poolParamsEncodingAt(ctx, at, txn)
+	if err != nil {
+		return nil, err
+	}
 	consensus, live := ls.loadStateSnapshots()
 	epoch := consensus.currentEpoch
 	tipSlot := live.currentTip.Point.Slot
-	var epochRow *models.Epoch
 	if at.pinned() || held {
 		// A pinned point, or a held view's snapshot, answers for its own
 		// tip and the epoch containing it rather than the live ones.
@@ -244,19 +259,13 @@ func (ls *LedgerState) stakePoolParams(
 		} else if at.pinned() {
 			return nil, errEpochNotResolved(at)
 		}
-		epochRow = row
 		tipSlot = tip.Point.Slot
 	} else {
 		var release func()
 		txn, release = ls.readTxn(ctx, txn)
 		defer release()
 	}
-	pparams, err := ls.snapshotProtocolParameters(consensus, epochRow, txn)
-	if err != nil {
-		return nil, err
-	}
 	networkID := uint8(ls.NewView(txn).NetworkId()) // #nosec G115 -- 0 or 1
-	tagSets, includeBlsKey := poolParamsEncoding(pparams)
 	keyHashes := make([]lcommon.PoolKeyHash, 0, len(poolIds))
 	for _, poolId := range poolIds {
 		keyHashes = append(keyHashes, lcommon.PoolKeyHash(poolId))

@@ -111,3 +111,80 @@ func (ls *LedgerState) ElectingPoolStake(
 	}
 	return 0, nil
 }
+
+// NextEpochElectingPoolStake returns the pool's stake in the mark snapshot that
+// elects leaders for epoch, which must be the epoch after the ledger's current
+// one. That snapshot is captured at the current epoch's start, so it is
+// readable before the next epoch begins. The epoch is checked against the same
+// epoch cache snapshot that selects the stake snapshot, so a ledger that has
+// since advanced refuses instead of answering for the epoch after. A pool with
+// no row in the snapshot has no stake to bind, so the answer is an error and
+// not zero, and so is a row reconstructed after its boundary.
+func (ls *LedgerState) NextEpochElectingPoolStake(
+	epoch uint64,
+	poolKeyHash lcommon.PoolKeyHash,
+) (uint64, error) {
+	epochCache := ls.epochCacheSnapshot()
+	if len(epochCache) == 0 {
+		return 0, fmt.Errorf(
+			"%w: the ledger has no epoch",
+			ErrLeaderStakeSnapshotUnavailable,
+		)
+	}
+	if next := epochCache[len(epochCache)-1].EpochId + 1; epoch != next {
+		return 0, fmt.Errorf(
+			"%w: epoch %d is not the epoch after the ledger's (%d)",
+			ErrLeaderStakeSnapshotUnavailable,
+			epoch,
+			next,
+		)
+	}
+	snapshotEpoch := leaderStakeSnapshotEpochInCache(epoch, epochCache)
+	row, err := ls.ledgerDB().GetPoolStakeSnapshot(
+		snapshotEpoch,
+		models.PoolStakeSnapshotTypeMark,
+		poolKeyHash[:],
+		nil,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("lookup pool stake: %w", headerStateLookupErr(err))
+	}
+	if row == nil || row.TotalStake == 0 {
+		// The snapshot of the current epoch is never pruned, but it can be
+		// empty, and that is a gap in the ledger rather than a fact about
+		// the pool.
+		total, err := ls.ledgerDB().GetTotalActiveStake(
+			snapshotEpoch,
+			models.PoolStakeSnapshotTypeMark,
+			nil,
+		)
+		if err != nil {
+			return 0, fmt.Errorf("lookup total active stake: %w", err)
+		}
+		if total == 0 {
+			return 0, fmt.Errorf(
+				"%w: epoch %d mark snapshot is empty",
+				ErrLeaderStakeSnapshotUnavailable,
+				snapshotEpoch,
+			)
+		}
+		return 0, fmt.Errorf(
+			"%w: pool has no stake in the mark snapshot of epoch %d",
+			ErrLeaderStakeSnapshotUnavailable,
+			snapshotEpoch,
+		)
+	}
+	if !ls.config.SkipLeaderStakeThresholdCheck &&
+		ls.shouldSkipPostMithrilMarkEligibilityWithCache(
+			row, snapshotEpoch, epochCache,
+		) {
+		return 0, fmt.Errorf(
+			"%w: epoch %d mark snapshot was reconstructed after its "+
+				"boundary (captured slot %d)",
+			ErrLeaderStakeSnapshotUnavailable,
+			snapshotEpoch,
+			row.CapturedSlot,
+		)
+	}
+	return uint64(row.TotalStake), nil
+}

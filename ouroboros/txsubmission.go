@@ -625,6 +625,15 @@ func (o *Ouroboros) txsubmissionServerInit(
 		var rateLimitTotal int
 		var consecutiveImpossibleOffers int
 		var consecutiveReplyMismatches int
+		// Under admission limits only the prefix of an offer that fits
+		// headroom is fetched. The server holds every offered ID
+		// unacknowledged until a request acknowledges it, so the offer's
+		// remainder stays in pending, oldest first, and is fetched before
+		// anything new is requested. settled counts the IDs at the head of
+		// the server's unacknowledged window that were fetched or rejected,
+		// which is all the next request may acknowledge.
+		var pending []txsubmission.TxIdAndSize
+		var settled int
 		peerScore := txsubmissionPeerScore{threshold: o.txsubmissionPeerScoreThreshold}
 		backoffTimer := time.NewTimer(0)
 		backoffTimer.Stop()
@@ -645,7 +654,8 @@ func (o *Ouroboros) txsubmissionServerInit(
 				limiter.burst >= 1 && limiter.burst < float64(requestCount) {
 				requestCount = int(limiter.burst)
 			}
-			if limitAdmission {
+			fresh := !limitAdmission || len(pending) == 0
+			if limitAdmission && fresh {
 				if !headroom.WaitForAdmissionHeadroom(
 					1,
 					connDone,
@@ -653,57 +663,69 @@ func (o *Ouroboros) txsubmissionServerInit(
 					exitReason = headroomExitReason()
 					return
 				}
-				// Request one ID at a time because gouroboros acknowledges every
-				// ID in a reply on the next request. Requesting a larger batch
-				// and fetching only the prefix that fits would silently discard
-				// the unrequested remainder.
-				// TODO: Restore batched requests when gouroboros can
-				// acknowledge only the fetched prefix.
-				requestCount = 1
 			}
-			done := make(chan struct{})
 			var txIds []txsubmission.TxIdAndSize
-			var err error
-			go func() {
-				defer close(done)
-				txIds, err = ctx.Server.RequestTxIds(
-					true,
-					requestCount,
-				)
-			}()
-			select {
-			case <-done:
-			case <-connDone:
-				return
-			}
-			if err != nil {
-				// Peer requested shutdown
-				if errors.Is(err, txsubmission.ErrStopServerProcess) {
-					exitReason = txsubmissionLoopExitPeerDone
+			if fresh {
+				done := make(chan struct{})
+				var err error
+				go func() {
+					defer close(done)
+					if limitAdmission {
+						// Nothing is left unacknowledged, so the request
+						// blocks.
+						txIds, err = ctx.Server.RequestTxIdsWithAck(
+							true,
+							settled,
+							requestCount,
+						)
+						return
+					}
+					txIds, err = ctx.Server.RequestTxIds(
+						true,
+						requestCount,
+					)
+				}()
+				select {
+				case <-done:
+				case <-connDone:
 					return
 				}
-				// Don't log on connection close
-				if errors.Is(err, protocol.ErrProtocolShuttingDown) {
+				if err != nil {
+					// Peer requested shutdown
+					if errors.Is(err, txsubmission.ErrStopServerProcess) {
+						exitReason = txsubmissionLoopExitPeerDone
+						return
+					}
+					// Don't log on connection close
+					if errors.Is(err, protocol.ErrProtocolShuttingDown) {
+						return
+					}
+					exitReason = txsubmissionLoopExitRequestTxIds
+					o.config.Logger.Error(
+						fmt.Sprintf(
+							"failed to get TxIds: %s",
+							err,
+						),
+						"component", "network",
+						"protocol", "tx-submission",
+						"role", "server",
+						"connection_id", ctx.ConnectionId.String(),
+					)
 					return
 				}
-				exitReason = txsubmissionLoopExitRequestTxIds
-				o.config.Logger.Error(
-					fmt.Sprintf(
-						"failed to get TxIds: %s",
-						err,
-					),
-					"component", "network",
-					"protocol", "tx-submission",
-					"role", "server",
-					"connection_id", ctx.ConnectionId.String(),
-				)
-				return
+				o.recordTxsubmissionTxIdReply(txIds)
+				o.recordTxsubmissionOffer(txIds)
+				if limitAdmission {
+					settled = 0
+					pending = txIds
+				}
 			}
-			o.recordTxsubmissionTxIdReply(txIds)
-			o.recordTxsubmissionOffer(txIds)
+			if limitAdmission {
+				txIds = pending
+			}
 			if len(txIds) > 0 {
-				if o.txSubmissionRateLimiter != nil {
-					// RequestTxIds acknowledges the previous offer. Keep this
+				if fresh && o.txSubmissionRateLimiter != nil {
+					// The request acknowledged the previous offer. Keep this
 					// offer until its bodies can be fetched, or rate limiting
 					// permanently loses transactions and their dependent inputs.
 					for !o.txSubmissionRateLimiter.Allow(ctx.ConnectionId, len(txIds)) {
@@ -745,7 +767,7 @@ func (o *Ouroboros) txsubmissionServerInit(
 					// complete accepted upper bound and reject offers whose
 					// upper bound cannot fit in admission headroom.
 					maxAdmissionBytes := headroom.MaxAdmissionHeadroomBytes()
-					advertisedBytes := int64(txIds[0].Size)
+					advertisedBytes := int64(pending[0].Size)
 					maxDiscrepancyBytes := int64(txsubmissionMaxSizeDiscrepancy)
 					if advertisedBytes >
 						maxAdmissionBytes-maxDiscrepancyBytes {
@@ -761,10 +783,14 @@ func (o *Ouroboros) txsubmissionServerInit(
 							"connection_id",
 							ctx.ConnectionId.String(),
 							"tx_size",
-							txIds[0].Size,
+							pending[0].Size,
 							"max_admission_bytes",
 							headroom.MaxAdmissionHeadroomBytes(),
 						)
+						// Rejecting the ID deliberately settles it, so the
+						// next request acknowledges it.
+						pending = pending[1:]
+						settled++
 						backoffTimer.Reset(txsubmissionBackoffDuration(
 							consecutiveImpossibleOffers,
 						))
@@ -783,7 +809,23 @@ func (o *Ouroboros) txsubmissionServerInit(
 						exitReason = headroomExitReason()
 						return
 					}
-					requestedTxs = append(requestedTxs, txIds[0])
+					// Fetch the oldest-first prefix that fits the headroom
+					// now free; the rest waits in pending, unacknowledged.
+					available := headroom.AdmissionHeadroomBytes()
+					need := advertisedBytes + maxDiscrepancyBytes
+					fetchCount := 1
+					for fetchCount < len(pending) {
+						next := int64(pending[fetchCount].Size) +
+							maxDiscrepancyBytes
+						if need+next > available {
+							break
+						}
+						need += next
+						fetchCount++
+					}
+					requestedTxs = append(requestedTxs, pending[:fetchCount]...)
+					pending = pending[fetchCount:]
+					settled += fetchCount
 				} else {
 					requestedTxs = append(requestedTxs, txIds...)
 				}

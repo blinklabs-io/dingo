@@ -280,6 +280,7 @@ type fakeLiveNode struct {
 	restoreCalled  bool
 	truncateCalled bool
 	snapshotDir    string
+	sclsDir        string
 	restoreDir     string
 	truncateTarget dblifecycle.TruncateTarget
 }
@@ -293,6 +294,16 @@ func (f *fakeLiveNode) Snapshot(
 	f.snapshotCalled = true
 	f.snapshotDir = destDir
 	return lifecycle.Manifest{DingoVersion: "fake-live-snapshot"}, nil
+}
+
+func (f *fakeLiveNode) SnapshotSCLS(
+	_ context.Context,
+	destDir string,
+	_ string,
+	_ string,
+) (lifecycle.Manifest, error) {
+	f.sclsDir = destDir
+	return lifecycle.Manifest{DingoVersion: "fake-live-scls"}, nil
 }
 
 func (f *fakeLiveNode) Restore(
@@ -332,6 +343,13 @@ func TestServiceDelegatesToLiveNodeWhenSet(t *testing.T) {
 	require.True(t, live.snapshotCalled)
 	require.Equal(t, "/some/dest/dir", live.snapshotDir)
 	require.Equal(t, "fake-live-snapshot", snapManifest.DingoVersion)
+
+	sclsManifest, err := svc.SnapshotSCLS(
+		context.Background(), "/some/scls/dir", "", "",
+	)
+	require.NoError(t, err)
+	require.Equal(t, "/some/scls/dir", live.sclsDir)
+	require.Equal(t, "fake-live-scls", sclsManifest.DingoVersion)
 
 	manifest, err := svc.Restore(context.Background(), "/some/snapshot/dir")
 	require.NoError(t, err)

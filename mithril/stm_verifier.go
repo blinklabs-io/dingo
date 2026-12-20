@@ -82,6 +82,9 @@ type STMSingleSignature struct {
 	Sigma       []byte   `json:"sigma"`
 	Indexes     []uint64 `json:"indexes"`
 	SignerIndex uint64   `json:"signer_index"`
+	// Snark is the SNARK signature a signer attaches in the Lagrange era;
+	// nil leaves the encoding that Pythagoras aggregators expect.
+	Snark *SnarkSingleSignature `json:"-"`
 }
 
 type stmClosedRegistrationEntry struct {

@@ -47,7 +47,7 @@ import (
 // the query asks for the list, so a single-pool query without delegators
 // never walks the account table.
 //
-// The epoch, the tip slot and the protocol version all come from the read
+// The epoch, the tip slot and the era all come from the read
 // transaction, like every row, so a QueryView answers for the epoch it froze
 // even after a boundary has moved the live snapshots on.
 //
@@ -56,10 +56,12 @@ import (
 // never recorded is 0.
 //
 // Live-only: pool registrations and delegations carry no per-point history to
-// read back here.
+// read back here. at decides only the encoding, which follows the era the
+// dispatcher answered the query in.
 func (ls *LedgerState) queryShelleyStakePoolState(
 	ctx context.Context,
 	q *olocalstatequery.ShelleyStakePoolStateQuery,
+	at QueryPoint,
 	txn ledgerdb.Txn,
 ) (any, error) {
 	filter, all := q.PoolFilter()
@@ -68,6 +70,11 @@ func (ls *LedgerState) queryShelleyStakePoolState(
 	)
 	if !all && len(filter) == 0 {
 		return []any{result}, nil
+	}
+	// The era is the one the dispatcher checked the query in.
+	tagSets, includeBlsKey, err := ls.poolParamsEncodingAt(ctx, at, txn)
+	if err != nil {
+		return nil, err
 	}
 	txn, release := ls.readTxn(ctx, txn)
 	defer release()
@@ -115,11 +122,6 @@ func (ls *LedgerState) queryShelleyStakePoolState(
 		epoch = *epochRow
 	}
 	tipSlot := tip.Point.Slot
-	pparams, err := ls.snapshotProtocolParameters(consensus, epochRow, txn)
-	if err != nil {
-		return nil, err
-	}
-	tagSets, includeBlsKey := poolParamsEncoding(pparams)
 
 	effective, err := ls.ledgerDB().GetPoolRegistrationsEffectiveForEpoch(
 		keyHashes,

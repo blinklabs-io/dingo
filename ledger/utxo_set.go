@@ -291,6 +291,10 @@ type utxoSetBatch struct {
 	// changes apply.
 	rollbackTo *ocommon.Point
 	changes    []UtxoEvent
+	// changesScanned counts the changes batchRollbackTo has read, and
+	// changesRollbackTo is the lowest rollback slot among them.
+	changesScanned    int
+	changesRollbackTo *uint64
 	// validationOnly keeps rollback-only staging errors on this batch.
 	validationOnly bool
 	// consensus holds the private epoch cache and parameters used while

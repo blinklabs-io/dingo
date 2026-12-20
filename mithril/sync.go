@@ -1175,6 +1175,15 @@ func Sync(
 	prepared, err := prepareLedgerStateImport(
 		logger, bootstrapResult, immutableTip.Slot,
 	)
+	if err == nil {
+		// Checked here, before the first write, so that a refusal replays.
+		if gErr := requireGenesisDelegates(
+			prepared.state, nodeCfg,
+		); gErr != nil {
+			prepared.Close()
+			err = gErr
+		}
+	}
 	if err != nil {
 		if !cfg.replaysLedger(catchUp, err) {
 			return SyncResult{}, fmt.Errorf("preparing ledger state: %w", err)
@@ -1331,13 +1340,13 @@ func Sync(
 	copyImmutablePhase := func() error {
 		cfg.emit(SyncProgress{Phase: PhaseImmutableCopy, Active: true})
 		defer cfg.emit(SyncProgress{Phase: PhaseImmutableCopy, Active: false})
-		logger.Info(
-			"loading ImmutableDB blocks into blob store",
-			"component", "mithril",
-			"immutable_dir", bootstrapResult.ImmutableDir,
-		)
 		var loadErr error
 		if keepChunks {
+			logger.Info(
+				"attempting ImmutableDB chunk adoption",
+				"component", "mithril",
+				"immutable_dir", bootstrapResult.ImmutableDir,
+			)
 			loadResult, loadErr = node.AdoptImmutableChunks(
 				ctx, logger, db, node.AdoptChunksConfig{
 					SourceDir: bootstrapResult.ImmutableDir,
@@ -1405,6 +1414,11 @@ func Sync(
 				}),
 			)
 		}
+		logger.Info(
+			"loading ImmutableDB blocks into blob store",
+			"component", "mithril",
+			"immutable_dir", bootstrapResult.ImmutableDir,
+		)
 		loadResult, loadErr = node.LoadBlobsWithDB(
 			ctx, nil, logger, bootstrapResult.ImmutableDir, db,
 			loadOptions...,
@@ -1678,9 +1692,11 @@ func (cfg SyncConfig) keepsChunks(catchUp bool) bool {
 }
 
 // replaysLedger reports whether a refused ledger-state import is replaced by a
-// ledger replay: only a pre-Conway state, which Dingo cannot import. The era
-// is read after the import's own preparation checked a signed tree's
-// signature, and the replay trusts nothing from the state. Any other
+// ledger replay: only a pre-Conway state Dingo cannot import (Shelley through
+// Alonzo, or a Babbage one with a pending protocol-parameter update, pending
+// instantaneous rewards or genesis delegation, re-delegated genesis keys, or
+// a state that cannot be read). The era is read after the import's own preparation checked a signed
+// tree's signature, and the replay trusts nothing from the state. Any other
 // refusal (an unsafe path, a signature mismatch, a state past the ImmutableDB
 // tip that is not pre-Conway, no state at all) stays a failure, or planted
 // ancillary content could choose to skip its own verification. A catch-up or

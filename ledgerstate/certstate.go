@@ -30,8 +30,9 @@ import (
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
 
-// ParseCertState decodes the CertState from raw CBOR.
-// CertState = [VState, PState, DState]
+// ParseCertState decodes the CertState from raw CBOR: the Conway
+// [VState, PState, DState], its flattened form, or the pre-Conway
+// [PState, DState].
 func ParseCertState(data cbor.RawMessage) (*ParsedCertState, error) {
 	certState, err := decodeRawArray(data)
 	if err != nil {
@@ -49,6 +50,10 @@ func ParseCertState(data cbor.RawMessage) (*ParsedCertState, error) {
 	// directly. Otherwise, find the structural elements.
 	if len(certState) == 3 {
 		return parseCertState3(certState)
+	}
+	// A pre-Conway CertState has no VState: [PState, DState].
+	if len(certState) == 2 {
+		return parseCertState2(certState)
 	}
 
 	// For 6+ element Conway structure, find PState and DState
@@ -94,6 +99,37 @@ func parseCertState3(
 			return nil, fmt.Errorf(
 				"parsing DState: %w", err,
 			)
+		}
+		warnings = append(warnings, err)
+	}
+	result.Accounts = accounts
+
+	return result, errors.Join(warnings...)
+}
+
+// parseCertState2 handles the pre-Conway 2-element CertState, which has no
+// VState and holds the pool state first: [PState, DState]
+// (Cardano.Ledger.Shelley.State.CertState).
+func parseCertState2(
+	certState [][]byte,
+) (*ParsedCertState, error) {
+	result := &ParsedCertState{}
+	var warnings []error
+
+	pools, retirements, err := parsePStateWithRetirements(certState[0])
+	if err != nil {
+		if pools == nil {
+			return nil, fmt.Errorf("parsing PState: %w", err)
+		}
+		warnings = append(warnings, err)
+	}
+	result.Pools = pools
+	result.PendingPoolRetirements = retirements
+
+	accounts, err := parseDState(certState[1])
+	if err != nil {
+		if accounts == nil {
+			return nil, fmt.Errorf("parsing DState: %w", err)
 		}
 		warnings = append(warnings, err)
 	}

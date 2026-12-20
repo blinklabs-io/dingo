@@ -49,21 +49,29 @@ func nonceOpsOf(batch *utxoSetBatch) nonceBatchOps {
 
 // batchRollbackTo is the lowest slot batch rolls the set back to, from its
 // rollback point or a rollback among its UTxO changes, or nil when it rolls
-// nothing back. The caller holds utxoSetMu.
+// nothing back. Each call scans only the changes staged since the previous
+// one: staging appends to the changes, and a savepoint restore replaces the
+// whole batch, so the scan position and its minimum travel with the changes
+// they describe. The caller holds utxoSetMu.
 func batchRollbackTo(batch *utxoSetBatch) *uint64 {
-	var to *uint64
-	lower := func(slot uint64) {
-		if to == nil || slot < *to {
-			to = &slot
+	if batch.changesScanned > len(batch.changes) {
+		batch.changesScanned = 0
+		batch.changesRollbackTo = nil
+	}
+	for _, c := range batch.changes[batch.changesScanned:] {
+		if c.Cause == UtxoChangeRollback &&
+			(batch.changesRollbackTo == nil ||
+				c.Point.Slot < *batch.changesRollbackTo) {
+			slot := c.Point.Slot
+			batch.changesRollbackTo = &slot
 		}
 	}
-	if batch.rollbackTo != nil {
-		lower(batch.rollbackTo.Slot)
-	}
-	for _, c := range batch.changes {
-		if c.Cause == UtxoChangeRollback {
-			lower(c.Point.Slot)
-		}
+	batch.changesScanned = len(batch.changes)
+	to := batch.changesRollbackTo
+	if batch.rollbackTo != nil &&
+		(to == nil || batch.rollbackTo.Slot < *to) {
+		slot := batch.rollbackTo.Slot
+		to = &slot
 	}
 	return to
 }

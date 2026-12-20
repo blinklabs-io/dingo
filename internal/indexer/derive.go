@@ -51,6 +51,7 @@ type DeriveConfig struct {
 	// Eras is the era table the node runs; nil selects the default.
 	Eras []eras.EraDesc
 
+	MinPoolMargin              uint
 	PledgeLeverageEnabled      bool
 	PledgeLeverage             uint
 	FullPotRewardsEnabled      bool
@@ -111,6 +112,7 @@ func NewDeriver(db *database.Database, cfg DeriveConfig) (*Deriver, error) {
 	d.engine = epochengine.New(epochengine.Config{
 		Logger:                     cfg.Logger,
 		CardanoNodeConfig:          cfg.NodeConfig,
+		MinPoolMargin:              cfg.MinPoolMargin,
 		PledgeLeverageEnabled:      cfg.PledgeLeverageEnabled,
 		PledgeLeverage:             cfg.PledgeLeverage,
 		FullPotRewardsEnabled:      cfg.FullPotRewardsEnabled,
