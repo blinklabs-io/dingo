@@ -25,6 +25,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 // TestFileLockerTakesAnExistingLockItCannotWrite proves Acquire locks an
@@ -79,4 +80,40 @@ func TestFileLockerCreatesAbsentLock(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, os.FileMode(0o600), info.Mode().Perm()&0o600)
 	require.NoError(t, release())
+}
+
+// TestFileLockerHoldsAWritableExistingLockForWriting proves Acquire holds an
+// existing lock file the process can write on a descriptor open for reading
+// and writing, because Linux NFS emulates flock with byte-range locks and an
+// exclusive one needs a descriptor open for writing.
+func TestFileLockerHoldsAWritableExistingLockForWriting(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "metadata.sqlite.migrate.lock")
+	require.NoError(t, os.WriteFile(path, nil, 0o600))
+
+	var want unix.Stat_t
+	require.NoError(t, unix.Stat(path, &want))
+
+	release, err := migrations.NewFileLocker(path).Acquire(t.Context(), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = release() })
+
+	// Only the lock's descriptor refers to this file, whose path is unique
+	// to the test, so a device and inode match identifies it.
+	found := false
+	for fd := 0; fd < 1024; fd++ {
+		var got unix.Stat_t
+		if unix.Fstat(fd, &got) != nil ||
+			got.Dev != want.Dev || got.Ino != want.Ino {
+			continue
+		}
+
+		flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0)
+		require.NoError(t, err)
+		require.Equal(t, unix.O_RDWR, flags&unix.O_ACCMODE)
+
+		found = true
+	}
+	require.True(t, found, "no descriptor holds the lock file")
 }
