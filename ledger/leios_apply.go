@@ -451,9 +451,16 @@ func (ls *LedgerState) validateAndApplyEndorserBlockTransactions(
 		return 0, 0, err
 	}
 	snapshot := ls.txValidationSnapshot()
-	capacity := forging.NewLeiosClosureCapacityValidator(
+	capacity, err := forging.NewLeiosClosureCapacityValidator(
 		snapshot.currentPParams,
 	)
+	if err != nil {
+		return 0, 0, &leiosEndorserBlockValidationError{err: fmt.Errorf(
+			"%w: %w",
+			ErrInvalidLeiosEndorserBlockTransactions,
+			err,
+		)}
+	}
 	selected := make([]lcommon.Transaction, len(indexes))
 	for i, index := range indexes {
 		selected[i] = txs[index]
@@ -466,8 +473,78 @@ func (ls *LedgerState) validateAndApplyEndorserBlockTransactions(
 		donation            uint64
 		expandedIndexOffset uint64
 	)
-	for _, idx := range indexes {
+	apply := make([]bool, len(txs))
+	for _, index := range indexes {
+		apply[index] = true
+	}
+	// The closure is bounded as a whole by the size, execution-unit and
+	// reference-script parameters. Every entry counts, including a repeat and
+	// a transaction the ledger already holds, as every entry of the endorser
+	// block takes capacity. The reference measure counts a reference script
+	// per input without distinct.
+	addToCapacity := func(
+		idx int,
+		tx lcommon.Transaction,
+		resolved map[utxoref.Key]lcommon.Utxo,
+	) error {
+		measureView := &LedgerView{
+			ctx:             ctx,
+			txn:             txn,
+			ls:              ls,
+			intraBlockUtxos: resolved,
+		}
+		refScriptBytes, err := lcommon.ConsumedReferenceScriptSize(
+			tx, measureView,
+		)
+		if faultErr := storageFaultOrErr(measureView, err); faultErr != nil {
+			return fmt.Errorf(
+				"measure endorser tx %d reference scripts: %w",
+				idx,
+				faultErr,
+			)
+		}
+		if err := capacity.AddTransaction(
+			txSizes[idx], tx, refScriptBytes,
+		); err != nil {
+			return &leiosEndorserBlockValidationError{err: fmt.Errorf(
+				"%w: endorser tx %d: %w",
+				ErrInvalidLeiosEndorserBlockTransactions,
+				idx,
+				err,
+			)}
+		}
+		return nil
+	}
+	for idx := range txs {
 		tx := txs[idx]
+		if !apply[idx] {
+			// Not applied again, so the inputs it resolves stay out of the
+			// state later transactions validate against.
+			resolved := make(map[utxoref.Key]lcommon.Utxo, len(tx.Consumed()))
+			for _, input := range tx.Consumed() {
+				key := utxoref.ForInput(input)
+				if utxo, ok := created[key]; ok {
+					resolved[key] = utxo
+				}
+			}
+			if err := ls.loadLeiosSpentInputs(
+				ctx,
+				txn,
+				tx,
+				nil,
+				resolved,
+			); err != nil {
+				return 0, 0, fmt.Errorf(
+					"load endorser tx %d input state: %w",
+					idx,
+					err,
+				)
+			}
+			if err := addToCapacity(idx, tx, resolved); err != nil {
+				return 0, 0, err
+			}
+			continue
+		}
 		if err := ls.loadLeiosSpentInputs(
 			ctx,
 			txn,
@@ -567,37 +644,11 @@ func (ls *LedgerState) validateAndApplyEndorserBlockTransactions(
 			}
 		}
 
-		// The closure is bounded as a whole by the size, execution-unit and
-		// reference-script parameters. The reference measure counts a
-		// reference script per input without distinct, and this view leaves
-		// consumedUtxos unset so an input an earlier closure transaction
-		// spent still resolves from created, as the tolerated cross-closure
-		// double consume requires.
-		measureView := &LedgerView{
-			ctx:             ctx,
-			txn:             txn,
-			ls:              ls,
-			intraBlockUtxos: created,
-		}
-		refScriptBytes, err := lcommon.ConsumedReferenceScriptSize(
-			tx, measureView,
-		)
-		if faultErr := storageFaultOrErr(measureView, err); faultErr != nil {
-			return 0, 0, fmt.Errorf(
-				"measure endorser tx %d reference scripts: %w",
-				idx,
-				faultErr,
-			)
-		}
-		if err := capacity.AddTransaction(
-			txSizes[idx], tx, refScriptBytes,
-		); err != nil {
-			return 0, 0, &leiosEndorserBlockValidationError{err: fmt.Errorf(
-				"%w: endorser tx %d: %w",
-				ErrInvalidLeiosEndorserBlockTransactions,
-				idx,
-				err,
-			)}
+		// This view leaves consumedUtxos unset so an input an earlier closure
+		// transaction spent still resolves from created, as the tolerated
+		// cross-closure double consume requires.
+		if err := addToCapacity(idx, tx, created); err != nil {
+			return 0, 0, err
 		}
 
 		delta := NewLedgerDelta(

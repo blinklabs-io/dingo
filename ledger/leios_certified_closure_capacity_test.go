@@ -139,10 +139,11 @@ func TestApplyEndorserBlockRejectsClosureOverCapacity(t *testing.T) {
 	}
 }
 
-// A zero bound is an unset parameter and is not enforced, so a chain whose
-// parameters omit the endorser-block limits still applies its certified
-// closures.
-func TestApplyEndorserBlockUnsetCapacityIsNotEnforced(t *testing.T) {
+// A zero bound is a hard zero, as it is for a received endorser block: a
+// closure with any transaction cannot fit a zero transaction-size bound, and
+// the fixture's transactions declare execution units and resolve reference
+// scripts, so zero bounds in those dimensions admit neither.
+func TestApplyEndorserBlockZeroCapacityAdmitsNothing(t *testing.T) {
 	t.Parallel()
 	for _, dimension := range []string{
 		"transaction bytes", "memory", "steps", "reference scripts",
@@ -160,8 +161,74 @@ func TestApplyEndorserBlockUnsetCapacityIsNotEnforced(t *testing.T) {
 			case "reference scripts":
 				f.pparams.MaxRefScriptSizePerEndorserBlock = 0
 			}
+			err := f.apply()
+			require.ErrorIs(t, err, ErrInvalidLeiosEndorserBlockTransactions)
+			var validationErr *leiosEndorserBlockValidationError
+			require.True(t, errors.As(err, &validationErr))
+			f.requireNoClosureState()
+		})
+	}
+}
+
+// boundOneTransaction sets the dimension's bound to what one of the
+// fixture's two near-identical transactions uses and leaves the others at
+// two transactions' worth, so only that dimension can reject.
+func (f *certifiedClosureCapacityFixture) boundOneTransaction(
+	dimension string,
+	size int,
+) {
+	switch dimension {
+	case "transaction bytes":
+		f.pparams.MaxEndorserBlockTxsSize = uint32(size)
+	case "memory":
+		f.pparams.MaxEndorserBlockExUnits.Memory = pathScriptExUnits
+	case "steps":
+		f.pparams.MaxEndorserBlockExUnits.Steps = pathScriptExUnits
+	case "reference scripts":
+		f.pparams.MaxRefScriptSizePerEndorserBlock /= 2
+	}
+}
+
+var certifiedClosureCapacityDimensions = []string{
+	"transaction bytes", "memory", "steps", "reference scripts",
+}
+
+// A transaction repeated within a closure is applied once but takes capacity
+// at every occurrence, as every entry of the endorser block does.
+func TestApplyEndorserBlockCountsRepeatedClosureTransactions(t *testing.T) {
+	t.Parallel()
+	for _, dimension := range certifiedClosureCapacityDimensions {
+		t.Run(dimension, func(t *testing.T) {
+			t.Parallel()
+			f := newCertifiedClosureCapacityFixture(t)
+			f.boundOneTransaction(dimension, len(f.raw[0]))
+			f.raw = []cbor.RawMessage{f.raw[0], f.raw[0]}
+			err := f.apply()
+			require.ErrorIs(t, err, ErrInvalidLeiosEndorserBlockTransactions)
+			f.requireNoClosureState()
+		})
+	}
+}
+
+// A transaction the ledger already holds is not applied again but still
+// takes capacity in the closure that lists it.
+func TestApplyEndorserBlockCountsAlreadyAppliedClosureTransactions(
+	t *testing.T,
+) {
+	t.Parallel()
+	for _, dimension := range certifiedClosureCapacityDimensions {
+		t.Run(dimension, func(t *testing.T) {
+			t.Parallel()
+			f := newCertifiedClosureCapacityFixture(t)
+			all := f.raw
+			f.raw = all[:1]
 			require.NoError(t, f.apply())
-			f.requireClosureApplied()
+			f.boundOneTransaction(dimension, len(all[1]))
+			_, err := leiosApplyTestApplyEndorserBlock(
+				f.t, f.ls, f.db, f.point(), f.block.BlockNumber(),
+				pathBlockSlot, leiosApplyTestEbHash(0xe2), all...,
+			)
+			require.ErrorIs(t, err, ErrInvalidLeiosEndorserBlockTransactions)
 		})
 	}
 }
