@@ -16,7 +16,14 @@
 
 package main
 
-import "testing"
+import (
+	"context"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
 
 func TestDistributeLanesKeepsUnchainedOutputsOnTheFirstNode(t *testing.T) {
 	t.Parallel()
@@ -53,4 +60,34 @@ func TestNodeEndpointDialsTheSocketOrTheGivenAddress(t *testing.T) {
 			)
 		}
 	}
+}
+
+func TestResyncRecoversFromALedgerReadThatNeverAnswers(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var reads atomic.Int32
+	p := &pump{
+		lanes:         make([][]utxo, 1),
+		samples:       map[string]bool{},
+		resyncEvery:   5 * time.Millisecond,
+		resyncTimeout: 50 * time.Millisecond,
+		readLedger: func(ctx context.Context) ([]utxo, error) {
+			if reads.Add(1) == 1 {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return []utxo{{index: 7, value: 1}}, nil
+		},
+	}
+	p.resync.Store(true)
+	go p.resyncLoop(ctx)
+	// Each refused input sets the flag again; a resync that hangs must not
+	// keep the lanes empty for good.
+	require.Eventually(t, func() bool {
+		p.resync.Store(true)
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return len(p.lanes[0]) == 1
+	}, 5*time.Second, 5*time.Millisecond, "lanes still empty after %d ledger reads", reads.Load())
 }

@@ -26,6 +26,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
 
 // rejectKinds are the columns of pump.csv that count rejections by cause.
@@ -65,6 +67,13 @@ type pump struct {
 	stats stats
 
 	resync atomic.Bool
+	// readLedger lists the pump's outputs in the ledger for a resync. Each
+	// call runs on a connection of its own, and resyncTimeout bounds it: a
+	// node-to-client query has no deadline, and one that never answered
+	// left every lane empty for the rest of a run.
+	readLedger    func(context.Context) ([]utxo, error)
+	resyncEvery   time.Duration
+	resyncTimeout time.Duration
 	// chained is true when the lanes were spread over every node because
 	// each node's ledger held the split. When it is false the split is still
 	// unconfirmed, so every lane lives on the first node, and a rebuild from
@@ -88,6 +97,9 @@ func run(ctx context.Context, cfg pumpConfig) error {
 		p.conns = append(p.conns, conn)
 	}
 	p.lanes = make([][]utxo, len(p.conns))
+	p.readLedger = ledgerReader(p.conns[0], n.addr)
+	p.resyncEvery = 5 * time.Second
+	p.resyncTimeout = 30 * time.Second
 	defer func() {
 		for _, c := range p.conns {
 			c.close(ctx)
@@ -333,29 +345,62 @@ func (p *pump) worker(ctx context.Context, idx int, conn *nodeConn) {
 // resyncLoop rebuilds the lanes from the ledger after an input was refused,
 // which means the pump's own view of the outputs drifted from the chain.
 func (p *pump) resyncLoop(ctx context.Context) {
-	conn := p.conns[0].clone()
-	defer conn.close(ctx)
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(5 * time.Second):
+		case <-time.After(p.resyncEvery):
 		}
 		if !p.resync.Swap(false) {
 			continue
 		}
-		us, err := conn.utxosAt(ctx, p.net.addr)
+		readCtx, cancel := context.WithTimeout(ctx, p.resyncTimeout)
+		us, err := p.readLedger(readCtx)
+		cancel()
 		if err == nil && len(us) == 0 {
 			err = errors.New("the ledger holds no outputs")
 		}
 		if err != nil {
 			p.sample("resync", err)
+			// The refused inputs are gone from the lanes, so try again
+			// rather than wait for a refusal that can no longer come.
+			p.resync.Store(true)
 			continue
 		}
 		p.mu.Lock()
 		p.lanes = distributeLanes(us, len(p.lanes), p.chained)
 		p.mu.Unlock()
 		fmt.Printf("pump: resynced %d outputs from the ledger\n", len(us))
+	}
+}
+
+// ledgerReader reads the outputs at addr from conn's node on a fresh
+// connection per call. The query itself takes no context, so when ctx ends
+// first the connection is closed under it and the call returns ctx's error.
+func ledgerReader(conn *nodeConn, addr lcommon.Address) func(context.Context) ([]utxo, error) {
+	return func(ctx context.Context) ([]utxo, error) {
+		c := conn.clone()
+		if err := c.connect(ctx); err != nil {
+			return nil, err
+		}
+		raw := c.conn
+		type result struct {
+			us  []utxo
+			err error
+		}
+		done := make(chan result, 1)
+		go func() {
+			us, err := c.utxosAt(ctx, addr)
+			done <- result{us, err}
+		}()
+		select {
+		case r := <-done:
+			_ = raw.Close(context.WithoutCancel(ctx))
+			return r.us, r.err
+		case <-ctx.Done():
+			_ = raw.Close(context.WithoutCancel(ctx))
+			return nil, ctx.Err()
+		}
 	}
 }
 
