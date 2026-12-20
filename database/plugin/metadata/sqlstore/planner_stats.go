@@ -793,15 +793,21 @@ func (s *Store) reprepareHotStatements(ctx context.Context) {
 		return
 	}
 	fresh := s.buildHotStatements(ctx)
+	freshRead := s.buildReadStatements(ctx)
 	if ctx.Err() != nil || s.closed.Load() {
 		for _, stmt := range fresh {
+			_ = stmt.Close()
+		}
+		for _, stmt := range freshRead {
 			_ = stmt.Close()
 		}
 		return
 	}
 	s.stmtMu.Lock()
 	idle := s.retireStatementsLocked(s.stmts)
+	idle = append(idle, s.retireStatementsLocked(s.readStmts)...)
 	s.stmts = fresh
+	s.readStmts = freshRead
 	s.stmtMu.Unlock()
 	for _, stmt := range idle {
 		_ = stmt.Close()

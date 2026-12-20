@@ -21,7 +21,9 @@ import (
 	"testing"
 	"time"
 
+	sqlitequery "github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/internal/query/sqlite"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
+	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/stretchr/testify/require"
 )
 
@@ -91,4 +93,38 @@ func TestSyncStatePreparedReadKeepsSeparateReadPool(t *testing.T) {
 	value, err = store.GetSyncState("boundary", readTxn)
 	require.NoError(t, err)
 	require.Equal(t, "before", value)
+}
+
+// TestSplitReadPoolReadsUseTheirOwnPreparedStatements requires reads served
+// by the read-only pool, with and without a read transaction, to run on a
+// statement prepared against that pool rather than re-preparing their SQL.
+func TestSplitReadPoolReadsUseTheirOwnPreparedStatements(t *testing.T) {
+	t.Parallel()
+	store := newSplitReadPoolTestStore(t)
+	require.NoError(t, store.SetSyncState("boundary", "value", nil))
+	query := sqlitequery.GetSyncStateQuery
+	readTxn := store.ReadTransaction(context.Background())
+	t.Cleanup(func() { require.NoError(t, readTxn.Rollback()) })
+
+	reservation, err := store.ReserveRead(context.Background())
+	require.NoError(t, err)
+	reservedTxn := reservation.Begin()
+	t.Cleanup(func() { require.NoError(t, reservedTxn.Rollback()) })
+
+	for name, txn := range map[string]types.Txn{
+		"pool":                 nil,
+		"read transaction":     readTxn,
+		"reserved transaction": reservedTxn,
+	} {
+		before := store.cachedStatementHits()[query]
+		for range 3 {
+			value, err := store.GetSyncState("boundary", txn)
+			require.NoError(t, err, name)
+			require.Equal(t, "value", value, name)
+		}
+		require.Equal(
+			t, before+3, store.cachedStatementHits()[query],
+			"%s reads were not served from a prepared statement", name,
+		)
+	}
 }

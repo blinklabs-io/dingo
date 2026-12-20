@@ -21,7 +21,6 @@ import (
 	"time"
 
 	sqlitequery "github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/internal/query/sqlite"
-	"github.com/blinklabs-io/dingo/database/types"
 )
 
 // hotStatements is the fixed, exhaustive list of query texts Start prepares
@@ -237,8 +236,10 @@ func (s *Store) prepareHotStatements(ctx context.Context) {
 		return
 	}
 	fresh := s.buildHotStatements(ctx)
+	freshRead := s.buildReadStatements(ctx)
 	s.stmtMu.Lock()
 	s.stmts = fresh
+	s.readStmts = freshRead
 	s.stmtMu.Unlock()
 }
 
@@ -246,13 +247,38 @@ func (s *Store) prepareHotStatements(ctx context.Context) {
 // s.writeDB and returns them without installing anything; see
 // prepareHotStatements for the caching rules.
 func (s *Store) buildHotStatements(ctx context.Context) map[string]*sql.Stmt {
+	return s.prepareStatements(ctx, s.writeDB, false)
+}
+
+// buildReadStatements prepares the hot SELECT statements against the
+// read-only pool and returns them without installing anything. It returns
+// nil when the store has no separate read pool. A statement prepared on the
+// write pool cannot run on a read-pool handle, and a one-shot call on the
+// pool re-parses and re-plans its SQL every time.
+func (s *Store) buildReadStatements(ctx context.Context) map[string]*sql.Stmt {
+	if s.readDB == nil || s.readDB == s.writeDB {
+		return nil
+	}
+	return s.prepareStatements(ctx, s.readDB, true)
+}
+
+func (s *Store) prepareStatements(
+	ctx context.Context,
+	db *sql.DB,
+	selectOnly bool,
+) map[string]*sql.Stmt {
 	prepared := make(map[string]*sql.Stmt, len(s.hotList()))
 	// instrumentedQueryer, not newDialectQueryer directly: PrepareContext is
 	// not counted by countingQueryer (see metrics.go), so this only gains
 	// dialect translation here, same as before -- routed through the shared
 	// helper purely for consistency with every other call site.
-	dialectDB := s.instrumentedQueryer(s.writeDB)
+	dialectDB := s.instrumentedQueryer(db)
 	for _, query := range s.hotList() {
+		if selectOnly {
+			if op, _ := classifySQLStatement(query); op != "select" {
+				continue
+			}
+		}
 		if !cacheableForDialect(s.dialect.Name(), query) {
 			// See insertUtxoQuery's doc comment (transaction_write.go): a
 			// RETURNING-id query is never safe to cache on MySQL, because
@@ -304,7 +330,20 @@ func (s *Store) borrowStmt(
 	db queryer,
 	query string,
 ) (*sql.Stmt, func(), bool) {
-	if stmt, release, ok := s.borrowCachedStmt(query); ok {
+	// A handle on the read pool takes statements prepared against that pool
+	// only: database/sql cannot derive a write-pool statement into a read
+	// transaction.
+	var (
+		stmt    *sql.Stmt
+		release func()
+		ok      bool
+	)
+	if s.usesReadPool(db) {
+		stmt, release, ok = s.borrowReadStmt(query)
+	} else {
+		stmt, release, ok = s.borrowCachedStmt(query)
+	}
+	if ok {
 		return stmt, release, true
 	}
 	if tx, ok := unwrapQueryer(db).(*sql.Tx); ok && s.lazyHotStatements {
@@ -315,6 +354,38 @@ func (s *Store) borrowStmt(
 		return nil, func() {}, false
 	}
 	return s.borrowCachedStmt(query)
+}
+
+// usesReadPool reports whether db runs on the read-only pool of a store that
+// has one: the pool itself, or a transaction begun on it.
+func (s *Store) usesReadPool(db queryer) bool {
+	if s.readDB == s.writeDB {
+		return false
+	}
+	switch v := unwrapQueryer(db).(type) {
+	case *sql.DB:
+		return v == s.readDB
+	case *sql.Tx:
+		s.txStmtMu.Lock()
+		defer s.txStmtMu.Unlock()
+		_, ok := s.readTxs[v]
+		return ok
+	default:
+		return false
+	}
+}
+
+// markReadTx records that tx runs on the read pool, until evictTxStmts.
+func (s *Store) markReadTx(tx *sql.Tx) {
+	if tx == nil {
+		return
+	}
+	s.txStmtMu.Lock()
+	defer s.txStmtMu.Unlock()
+	if s.readTxs == nil {
+		s.readTxs = make(map[*sql.Tx]struct{})
+	}
+	s.readTxs[tx] = struct{}{}
 }
 
 // A transaction already owns its connection, so preparing on it avoids the
@@ -548,9 +619,27 @@ func unwrapQueryer(db queryer) queryer {
 func (s *Store) borrowCachedStmt(
 	query string,
 ) (stmt *sql.Stmt, release func(), ok bool) {
+	return s.borrowFrom(false, query)
+}
+
+// borrowReadStmt is borrowCachedStmt for the read-pool cache.
+func (s *Store) borrowReadStmt(
+	query string,
+) (stmt *sql.Stmt, release func(), ok bool) {
+	return s.borrowFrom(true, query)
+}
+
+func (s *Store) borrowFrom(
+	read bool,
+	query string,
+) (stmt *sql.Stmt, release func(), ok bool) {
 	s.stmtMu.Lock()
 	defer s.stmtMu.Unlock()
-	stmt, ok = s.stmts[query]
+	if read {
+		stmt, ok = s.readStmts[query]
+	} else {
+		stmt, ok = s.stmts[query]
+	}
 	if !ok {
 		return nil, func() {}, false
 	}
@@ -608,7 +697,9 @@ func (s *Store) retireStatementsLocked(
 func (s *Store) closePreparedStatements() {
 	s.stmtMu.Lock()
 	idle := s.retireStatementsLocked(s.stmts)
+	idle = append(idle, s.retireStatementsLocked(s.readStmts)...)
 	s.stmts = nil
+	s.readStmts = nil
 	s.stmtFailed = nil
 	s.stmtsInvalidated = true
 	s.stmtMu.Unlock()
@@ -791,6 +882,7 @@ func (s *Store) evictTxStmts(tx *sql.Tx) {
 func (s *Store) evictTxStmtsLocked(tx *sql.Tx) {
 	delete(s.txStmts, tx)
 	delete(s.lazyTxStmts, tx)
+	delete(s.readTxs, tx)
 }
 
 // isClosedStmtErr reports database/sql's "statement is closed" error, which
@@ -923,29 +1015,11 @@ func (c cachedDBTX) QueryRowContext(
 	return c.s.queryRowCached(ctx, c.db, query, args...)
 }
 
-// operationalQueriesCached is operationalQueries for callers that run on the
-// write pool or a write transaction, where the hot-statement cache is usable.
-// Use operationalQueries for reads that may run on a separate read pool.
+// operationalQueriesCached is operationalQueries that runs hot statements on
+// the prepared-statement cache of the pool db belongs to.
 func (s *Store) operationalQueriesCached(db queryer) *sqlitequery.Queries {
 	translated := newDialectQueryer(db, s.dialect.Name())
 	return sqlitequery.New(cachedDBTX{DBTX: translated, s: s, db: translated})
-}
-
-// readCanUseWriteCache reports whether a read issued through readDBFromTxn(txn)
-// runs on a handle the write-pool hot-statement cache is valid for. A file-
-// backed SQLite store has a distinct read-only pool, whose reads cannot use
-// statements prepared against writeDB.
-func (s *Store) readCanUseWriteCache(txn types.Txn) bool {
-	if s.readDB == s.writeDB {
-		return true
-	}
-	if txn == nil {
-		return false
-	}
-	if sqlTxn, ok := txn.(*sqlTxn); ok && sqlTxn.readOnly {
-		return false
-	}
-	return true
 }
 
 func (s *Store) queryRowsCached(
