@@ -109,3 +109,49 @@ func TestSetMetricsRollbackUnregistersOnlyWhatItRegistered(t *testing.T) {
 	require.Nil(t, first.hostMetrics())
 	require.NoError(t, probe(), "owner rollback left the collector registered")
 }
+
+// A host that registered the collectors and rolls back while a later host
+// still uses them leaves them registered; the last host to let go removes
+// them, and a rollback called twice releases only once.
+func TestSetMetricsRollbackKeepsCollectorsAnotherHostAdopted(t *testing.T) {
+	t.Parallel()
+
+	registry := prometheus.NewRegistry()
+	first, second := NewHost(), NewHost()
+	rollbackFirst, err := first.SetMetrics(registry)
+	require.NoError(t, err)
+	rollbackSecond, err := second.SetMetrics(registry)
+	require.NoError(t, err)
+
+	// A probe with the host's own descriptor is refused only while a
+	// collector with that descriptor is registered.
+	registered := func() bool {
+		for _, c := range []*prometheus.CounterVec{
+			prometheus.NewCounterVec(prometheus.CounterOpts{
+				Name: "dingo_plugin_lifecycle_events_total",
+				Help: "External plugin lifecycle events by plugin and event.",
+			}, []string{"plugin", "event"}),
+			prometheus.NewCounterVec(prometheus.CounterOpts{
+				Name: "dingo_plugin_failures_total",
+				Help: "External plugin failures by plugin and reason.",
+			}, []string{"plugin", "reason"}),
+		} {
+			if registry.Register(c) == nil {
+				return false
+			}
+		}
+		return true
+	}
+
+	rollbackFirst()
+	rollbackFirst()
+	require.True(t, registered(), "owner rollback removed an adopted collector")
+	require.NotNil(t, second.hostMetrics())
+	second.hostMetrics().events.WithLabelValues("p", "ready").Inc()
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	require.NotEmpty(t, families, "adopting host no longer exports")
+
+	rollbackSecond()
+	require.False(t, registered(), "last host left the collectors registered")
+}

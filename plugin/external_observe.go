@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -53,14 +54,37 @@ type hostMetrics struct {
 	failures   *prometheus.CounterVec
 }
 
+// collectorKey identifies a collector on one registerer.
+type collectorKey struct {
+	reg prometheus.Registerer
+	c   prometheus.Collector
+}
+
+// sharedCollectors counts the hosts using each collector a host registered, so
+// that the collector is unregistered only when the last of them lets go. mu is
+// held across registration so a second host never sees a collector registered
+// but not yet counted.
+var sharedCollectors = struct {
+	mu   sync.Mutex
+	refs map[collectorKey]int
+}{refs: make(map[collectorKey]int)}
+
+// trackable reports whether reg can key the reference counts. A registerer
+// that cannot is never shared, so its host owns what it registers.
+func trackable(reg prometheus.Registerer) bool {
+	return reflect.TypeOf(reg).Comparable()
+}
+
 // SetMetrics sets the registerer external plugins' lifecycle metrics and
 // scraped plugin metrics are exported through. Without one a host exports no
 // plugin metrics. Call it before resolving providers.
 //
-// The returned function unregisters the collectors this call newly registered
-// and detaches the host from the registerer, for a caller that fails after
-// SetMetrics succeeded. Collectors reused from another host are left alone.
-// It is never nil.
+// The returned function releases the host's hold on the collectors and
+// detaches the host from the registerer, for a caller that fails after
+// SetMetrics succeeded. A collector registered by one host and reused by
+// another is unregistered only when every host using it has released it, and
+// one registered by someone else is never unregistered. Calling the function
+// again does nothing. It is never nil.
 func (h *Host) SetMetrics(reg prometheus.Registerer) (func(), error) {
 	if reg == nil {
 		return func() {}, nil
@@ -76,25 +100,37 @@ func (h *Host) SetMetrics(reg prometheus.Registerer) (func(), error) {
 			Help: "External plugin failures by plugin and reason.",
 		}, []string{"plugin", "reason"}),
 	}
+	shared := &sharedCollectors
+	shared.mu.Lock()
+	defer shared.mu.Unlock()
 	// A second host on the same registry reuses the first one's collectors,
 	// as the node's other metrics do, so both count into the same series.
-	// A failure leaves nothing of this call registered.
-	var registered []prometheus.Collector
-	rollback := func() {
-		for _, c := range registered {
-			reg.Unregister(c)
+	// A failure leaves nothing of this call held.
+	var held []collectorKey
+	release := func() {
+		for _, k := range held {
+			if !trackable(reg) {
+				reg.Unregister(k.c)
+				continue
+			}
+			shared.refs[k]--
+			if shared.refs[k] <= 0 {
+				delete(shared.refs, k)
+				reg.Unregister(k.c)
+			}
 		}
+		held = nil
 	}
 	for _, c := range []**prometheus.CounterVec{&m.events, &m.failures} {
 		if err := reg.Register(*c); err != nil {
 			are, ok := errors.AsType[prometheus.AlreadyRegisteredError](err)
 			if !ok {
-				rollback()
+				release()
 				return nil, fmt.Errorf("register plugin metrics: %w", err)
 			}
 			existing, ok := are.ExistingCollector.(*prometheus.CounterVec)
 			if !ok {
-				rollback()
+				release()
 				return nil, fmt.Errorf(
 					"register plugin metrics: %w: existing collector is %T",
 					err,
@@ -102,21 +138,34 @@ func (h *Host) SetMetrics(reg prometheus.Registerer) (func(), error) {
 				)
 			}
 			*c = existing
+			k := collectorKey{reg: reg, c: existing}
+			if trackable(reg) {
+				if _, counted := shared.refs[k]; counted {
+					shared.refs[k]++
+					held = append(held, k)
+				}
+			}
 			continue
 		}
-		registered = append(registered, *c)
+		k := collectorKey{reg: reg, c: *c}
+		if trackable(reg) {
+			shared.refs[k] = 1
+		}
+		held = append(held, k)
 	}
 	h.mu.Lock()
 	h.metrics = m
 	h.mu.Unlock()
-	return func() {
+	return sync.OnceFunc(func() {
 		h.mu.Lock()
 		if h.metrics == m {
 			h.metrics = nil
 		}
 		h.mu.Unlock()
-		rollback()
-	}, nil
+		shared.mu.Lock()
+		defer shared.mu.Unlock()
+		release()
+	}), nil
 }
 
 func (h *Host) hostMetrics() *hostMetrics {
