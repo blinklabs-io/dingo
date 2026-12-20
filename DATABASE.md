@@ -5855,8 +5855,10 @@ failure rolls back the outer metadata transaction.
 
 SQLite, PostgreSQL and MySQL reuse the prepared statement cache for sync-state
 reads on a write transaction, including absent trust-boundary lookups during
-genesis sync. Reads using a separate read pool keep their ordinary query path,
-so a reader never waits for the single write connection it may already hold.
+genesis sync. A store with a separate read pool prepares the hot `SELECT`
+statements on that pool too, and reads on it, with or without a read
+transaction, use those statements, so a reader never waits for the single
+write connection it may already hold.
 Values are read from the database each time, including changes made in the
 same transaction.
 
@@ -5953,8 +5955,8 @@ verifying cancels it, so its pin is released too.
 Consumed-input recovery uses `metadata.UtxoSpendStateReader` when available to
 read only the deletion slot and spender hash, including unflushed retained
 closure outputs. The SQL store reuses its `GetUtxoSpendState` SQL and prepared
-statements on the write pool. Queries on a separate read pool execute the same
-SQL directly.
+statements on both the write pool and a separate read pool, each running on
+statements prepared against its own pool.
 Providers without this performance capability keep `GetUtxoIncludingSpent`;
 the required metadata provider contract is unchanged. Missing-input recovery,
 same-slot spender repair, and strict conflict detection retain their existing
