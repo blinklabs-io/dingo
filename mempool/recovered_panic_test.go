@@ -557,6 +557,29 @@ func requireRebuildPanicFreesSubmit(
 	))
 }
 
+// clearOverlay stands a nil overlay in for a corrupted pool. The pool's
+// workers are running, so the write takes the pool lock. Its cleanup puts
+// the overlay back before stopping the pool, so that Stop's teardown has an
+// overlay to reset and the workers end with the test.
+func clearOverlay(t *testing.T, m *Mempool) {
+	t.Helper()
+
+	m.Lock()
+	overlay := m.overlay
+	m.overlay = nil
+	m.Unlock()
+
+	t.Cleanup(func() {
+		m.Lock()
+		m.overlay = overlay
+		m.Unlock()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		require.NoError(t, m.Stop(ctx))
+	})
+}
+
 // callRecovering runs call and returns the value of any panic it raised,
 // recovering it the way net/http recovers a handler panic, so that the
 // caller carries on.
@@ -575,7 +598,7 @@ func TestMempool_ReleaseUnsettledPanicFreesPool(t *testing.T) {
 	t.Parallel()
 
 	m := newTestMempool(t)
-	m.overlay = nil
+	clearOverlay(t, m)
 
 	recovered := callRecovering(func() {
 		m.releaseUnsettled(map[string]struct{}{"h": {}})
@@ -591,7 +614,7 @@ func TestMempool_ReopenRebuildStartPanicFreesPool(t *testing.T) {
 	t.Parallel()
 
 	m := newTestMempool(t)
-	m.overlay = nil
+	clearOverlay(t, m)
 
 	recovered := callRecovering(func() { _, _ = m.reopenRebuildStart() })
 	require.NotNil(t, recovered, "reopen over a nil overlay did not panic")

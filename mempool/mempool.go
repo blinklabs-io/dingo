@@ -2333,11 +2333,19 @@ func (m *Mempool) rebuildOverlayAttempt(
 		// would drop the transaction and every descendant as invalid. The
 		// caller is often one peer's admission, cancelled when that peer
 		// disconnects, while the pool it would empty serves every peer.
+		//
+		// The panic guard sits inside this check, so that a validation that
+		// panics after the context ended counts as cancelled too; outside it,
+		// the panic would reject the transaction and the attempt would commit.
+		// A panic under a live context rejects that transaction only, so that
+		// a poisoned transaction does not fail every later rebuild.
 		var cancelled error
 		{
 			judge := validate
 			validate = func(tx gledger.Transaction, consumed map[utxoref.Key]struct{}, created map[utxoref.Key]lcommon.Utxo, accounts *utxoref.StateOverlay) error {
-				err := judge(tx, consumed, created, accounts)
+				err := guardValidation(func() error {
+					return judge(tx, consumed, created, accounts)
+				})
 				if err != nil && cancelled == nil && ctx.Err() != nil {
 					cancelled = context.Cause(ctx)
 				}
@@ -2718,16 +2726,14 @@ func (m *Mempool) revalidateAppliedTx(
 		candidate.reject(at, tx, fmt.Errorf("decode transaction: %w", err))
 		return
 	}
-	// A validation panic rejects this transaction only, so that the rebuild goes
-	// on and a poisoned transaction does not fail every later rebuild.
-	if err := guardValidation(func() error {
-		return validate(
-			tmpTx,
-			candidate.overlay.consumed,
-			candidate.overlay.created,
-			candidate.overlay.accounts,
-		)
-	}); err != nil {
+	// validate converts a panic into an error itself, in rebuildOverlayAttempt,
+	// where it can tell a panic after cancellation from a rejection.
+	if err := validate(
+		tmpTx,
+		candidate.overlay.consumed,
+		candidate.overlay.created,
+		candidate.overlay.accounts,
+	); err != nil {
 		candidate.reject(at, tx, err)
 		return
 	}
