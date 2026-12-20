@@ -739,10 +739,6 @@ func effectiveBarkHost(configuredHost string, lifecycleEnabled bool) string {
 	return ""
 }
 
-// defaultMaxTxSubmissionsPerSecond is the per-peer transaction offer rate the
-// node enforces on inbound TxSubmission.
-const defaultMaxTxSubmissionsPerSecond = 100
-
 // newOuroborosConfig builds the ouroboros configuration from the node's
 // dependencies and settings. Run stores the result in n.ouroborosConfig, and
 // the live restore path rebuilds from that copy, so the settings cannot differ
@@ -825,7 +821,7 @@ func (n *Node) newOuroborosConfig(
 		KeepAliveTimeout: keepAliveTimeout,
 		// Production bound on peer TxSubmission work. The ouroboros package
 		// leaves the limiter off at zero, so the node must set it.
-		MaxTxSubmissionsPerSecond: defaultMaxTxSubmissionsPerSecond,
+		MaxTxSubmissionsPerSecond: n.config.txSubmissionMaxPerSecond,
 	}
 }
 

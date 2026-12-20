@@ -146,6 +146,9 @@ const (
 	// the local chain sits below a slot corroborated for a chain this node
 	// does not adopt.
 	DefaultForgeEndorserBlockStalenessSlots = 0
+	// DefaultTxSubmissionMaxPerSecond is the per-peer inbound TxSubmission
+	// offer rate used when txSubmissionMaxPerSecond is unset.
+	DefaultTxSubmissionMaxPerSecond = 100
 	// Backstops on endorser-block construction. The slot deadline is the
 	// operative bound in normal operation; these cap the manifest when the
 	// slot clock cannot answer, and are deliberately far above the block
@@ -1390,6 +1393,11 @@ type Config struct {
 	MaxNtCConns              int           `yaml:"maxNtCConns"              envconfig:"DINGO_MAX_NTC_CONNS"`
 	MaxNtCConnectionsPerIP   int           `yaml:"maxNtCConnectionsPerIP"   envconfig:"DINGO_MAX_NTC_CONNECTIONS_PER_IP"`
 	MaxTrustedLocalNtCConns  int           `yaml:"maxTrustedLocalNtCConns"  envconfig:"DINGO_MAX_TRUSTED_LOCAL_NTC_CONNS"`
+	// TxSubmissionMaxPerSecond is the per-peer rate of transaction offers
+	// the node accepts on inbound TxSubmission; the limiter's burst is twice
+	// this. Pointer so that unset (nil, take the default) stays distinct from
+	// an explicit 0, which turns the limiter off. Negative is rejected.
+	TxSubmissionMaxPerSecond *int `yaml:"txSubmissionMaxPerSecond" envconfig:"DINGO_TX_SUBMISSION_MAX_PER_SECOND"`
 	// TrustedNtCIdleTimeout closes a trusted local node-to-client connection
 	// that has been idle this long. Zero, the default, means no limit.
 	TrustedNtCIdleTimeout time.Duration `yaml:"trustedNtCIdleTimeout"    envconfig:"DINGO_TRUSTED_NTC_IDLE_TIMEOUT"`
@@ -2687,6 +2695,7 @@ func newDefaultConfig() *Config {
 		ForgeEBMaxBytes: forgeEBCapDefault(
 			DefaultForgeEBMaxBytes,
 		),
+		TxSubmissionMaxPerSecond: new(DefaultTxSubmissionMaxPerSecond),
 		// Fail closed: self-validate locally-forged blocks before adoption and
 		// diffusion unless an operator explicitly opts out.
 		ValidateForgedBlock: true,
@@ -2836,6 +2845,10 @@ func cloneConfig(cfg *Config) *Config {
 	if cfg.ForgeEBMaxBytes != nil {
 		maxBytes := *cfg.ForgeEBMaxBytes
 		clone.ForgeEBMaxBytes = &maxBytes
+	}
+	if cfg.TxSubmissionMaxPerSecond != nil {
+		txRate := *cfg.TxSubmissionMaxPerSecond
+		clone.TxSubmissionMaxPerSecond = &txRate
 	}
 	clone.API.TLS = cloneTLSPolicy(cfg.API.TLS)
 	clone.Plugins.Storage.Backup = clonePluginSelection(cfg.Plugins.Storage.Backup)
@@ -3268,6 +3281,11 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.ForgeEBMaxBytes == nil {
 		c.ForgeEBMaxBytes = forgeEBCapDefault(DefaultForgeEBMaxBytes)
+	}
+	// Only an unset (nil) rate takes the default; an explicit 0 turns the
+	// per-peer limiter off.
+	if c.TxSubmissionMaxPerSecond == nil {
+		c.TxSubmissionMaxPerSecond = new(DefaultTxSubmissionMaxPerSecond)
 	}
 	// Only an unset (zero) frequency takes the default; an explicitly
 	// negative value is preserved so Validate can reject it instead of
