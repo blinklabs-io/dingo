@@ -460,6 +460,49 @@ type mempoolMutation struct {
 	stopped   bool
 }
 
+// rebuildStart is what a revalidation reads from the pool, under
+// mutationMutex and the pool read lock, before its validation session opens.
+type rebuildStart struct {
+	// unsettled holds the settled transactions the applied tip no longer
+	// covers. When it is non-empty the read stopped there: the other fields
+	// are unset and the mutation journal is not open.
+	unsettled map[string]struct{}
+
+	// base is a copy of the overlay's applied transactions to revalidate.
+	base []appliedTx
+
+	// settled is a copy of the overlay's settled transactions.
+	settled []settledTx
+
+	// baseTxs maps each pooled transaction's hash to its entry at the read.
+	baseTxs map[string]*MempoolTransaction
+
+	// startSeq is the mutation sequence number at the read, from which the
+	// journal replays the mutations the rebuild must catch up on.
+	startSeq uint64
+}
+
+// listing is a prefix of the pool read under the pool read lock.
+type listing[T any] struct {
+	// items is the prefix, in the same order as Transactions.
+	items []T
+
+	// total is the number of transactions in the pool at the read.
+	total int
+
+	// dagErr is why the read fell back to admission order, or nil.
+	dagErr error
+}
+
+// capacityChange is a capacity read from CapacityFunc and stored.
+type capacityChange struct {
+	// previous is the capacity in force before the read, in bytes.
+	previous int64
+
+	// next is the capacity read and now in force, in bytes.
+	next int64
+}
+
 type revalidationCandidate struct {
 	overlay      *utxoOverlay
 	transactions []*MempoolTransaction
@@ -2071,50 +2114,109 @@ func (m *Mempool) rebuildOverlayLocked(
 	return errValidationSnapshotChanged
 }
 
+// openRebuild releases the settled transactions the applied tip no longer
+// covers, then reads what the rebuild starts from and opens the mutation
+// journal. It holds mutationMutex for its whole body, so that no mutation
+// lands between the release and the read, and a panic in a ledger read
+// releases it.
+func (m *Mempool) openRebuild() (rebuildStart, error) {
+	m.mutationMutex.Lock()
+	defer m.mutationMutex.Unlock()
+
+	start, err := m.readRebuildStart()
+	if err != nil || len(start.unsettled) == 0 {
+		return start, err
+	}
+
+	// If some settled transactions lost their block, then release them before
+	// the session opens, so that the session holds every block whose settled
+	// transactions are released.
+	m.releaseUnsettled(start.unsettled)
+
+	return m.reopenRebuildStart()
+}
+
+// readRebuildStart reads the applied tip and, if it covers every settled
+// transaction, what the rebuild starts from, all under one read lock. The
+// caller must hold mutationMutex.
+func (m *Mempool) readRebuildStart() (rebuildStart, error) {
+	m.RLock()
+	defer m.RUnlock()
+
+	if m.stopped {
+		return rebuildStart{}, ErrMempoolStopped
+	}
+
+	// Read the applied tip before the validation session opens, so the
+	// session holds every block whose settled transactions are released.
+	if len(m.overlay.settled) > 0 {
+		_, unsettled := m.settledChangeLocked(nil, nil)
+		if len(unsettled) > 0 {
+			return rebuildStart{unsettled: unsettled}, nil
+		}
+	}
+
+	return m.rebuildStartLocked(), nil
+}
+
+// releaseUnsettled removes unsettled from the overlay's settled transactions
+// and records the change, unless the pool has stopped. The caller must hold
+// mutationMutex.
+func (m *Mempool) releaseUnsettled(unsettled map[string]struct{}) {
+	m.Lock()
+	defer m.Unlock()
+
+	if m.stopped {
+		return
+	}
+
+	m.overlay.updateSettled(nil, nil, unsettled)
+	m.recordMutationLocked(mempoolMutation{unsettled: unsettled})
+}
+
+// reopenRebuildStart reads what the rebuild starts from after a release. The
+// caller must hold mutationMutex.
+func (m *Mempool) reopenRebuildStart() (rebuildStart, error) {
+	m.RLock()
+	defer m.RUnlock()
+
+	if m.stopped {
+		return rebuildStart{}, ErrMempoolStopped
+	}
+
+	return m.rebuildStartLocked(), nil
+}
+
+// rebuildStartLocked copies the overlay and the pool index, and opens the
+// mutation journal at the current sequence number. The caller must hold
+// mutationMutex and the pool read lock.
+func (m *Mempool) rebuildStartLocked() rebuildStart {
+	baseTxs := make(map[string]*MempoolTransaction, len(m.txByHash))
+	maps.Copy(baseTxs, m.txByHash)
+
+	m.mutationJournal = nil
+	m.journalActive = true
+	m.journalOverflow = false
+
+	return rebuildStart{
+		base:     slices.Clone(m.overlay.applied),
+		settled:  slices.Clone(m.overlay.settled),
+		baseTxs:  baseTxs,
+		startSeq: m.mutationSeq,
+	}
+}
+
 func (m *Mempool) rebuildOverlayAttempt(
 	ctx context.Context,
 	observations *[]mutationObservation,
 ) ([]event.Event, error) {
-	m.mutationMutex.Lock()
-	m.RLock()
-	if m.stopped {
-		m.RUnlock()
-		m.mutationMutex.Unlock()
-		return nil, ErrMempoolStopped
+	start, openErr := m.openRebuild()
+	if openErr != nil {
+		return nil, openErr
 	}
-	// Read the applied tip before the validation session opens, so the
-	// session holds every block whose settled transactions are released.
-	if len(m.overlay.settled) > 0 {
-		if _, unsettled := m.settledChangeLocked(
-			nil, nil,
-		); len(unsettled) > 0 {
-			m.RUnlock()
-			m.Lock()
-			if !m.stopped {
-				m.overlay.updateSettled(nil, nil, unsettled)
-				m.recordMutationLocked(
-					mempoolMutation{unsettled: unsettled},
-				)
-			}
-			m.Unlock()
-			m.RLock()
-			if m.stopped {
-				m.RUnlock()
-				m.mutationMutex.Unlock()
-				return nil, ErrMempoolStopped
-			}
-		}
-	}
-	base := slices.Clone(m.overlay.applied)
-	settled := slices.Clone(m.overlay.settled)
-	baseTxs := make(map[string]*MempoolTransaction, len(m.txByHash))
-	maps.Copy(baseTxs, m.txByHash)
-	startSeq := m.mutationSeq
-	m.mutationJournal = nil
-	m.journalActive = true
-	m.journalOverflow = false
-	m.RUnlock()
-	m.mutationMutex.Unlock()
+
+	base, settled, baseTxs, startSeq := start.base, start.settled,
+		start.baseTxs, start.startSeq
 
 	finishJournal := func() {
 		m.mutationMutex.Lock()
@@ -3316,22 +3418,8 @@ func (m *Mempool) TransactionsBounded(
 	maxItems int,
 	maxBytes int64,
 ) ([]MempoolTransaction, int) {
-	m.RLock()
-	total := len(m.transactions)
-	var ret []MempoolTransaction
-	var dagErr error
-	if m.dag != nil {
-		ret, dagErr = m.dagSnapshotLocked(maxItems, maxBytes)
-	}
-	if m.dag == nil || dagErr != nil {
-		ret = boundedSnapshot(
-			slices.Values(m.transactions),
-			len(m.transactions),
-			maxItems,
-			maxBytes,
-		)
-	}
-	m.RUnlock()
+	read := m.readBounded(maxItems, maxBytes)
+	ret, total, dagErr := read.items, read.total, read.dagErr
 	if dagErr != nil {
 		m.logger.Error(
 			"falling back to admission order for mempool snapshot",
@@ -3357,32 +3445,85 @@ func (m *Mempool) TransactionsBounded(
 // It reads only the identifiers, so it never clones transaction CBOR and its
 // cost follows the size of the result rather than the size of the pool.
 func (m *Mempool) TransactionHashes(maxItems int) ([]string, int) {
+	read := m.readHashes(maxItems)
+	if read.dagErr != nil {
+		m.logger.Error(
+			"falling back to admission order for mempool hash listing",
+			"component", "mempool",
+			"error", read.dagErr,
+		)
+	}
+
+	return read.items, read.total
+}
+
+// readBounded copies the slice headers of the prefix TransactionsBounded
+// returns. It holds the read lock for its whole body, so that a panic in the
+// walk releases it.
+func (m *Mempool) readBounded(
+	maxItems int,
+	maxBytes int64,
+) listing[MempoolTransaction] {
 	m.RLock()
+	defer m.RUnlock()
+
+	total := len(m.transactions)
+	var ret []MempoolTransaction
+	var dagErr error
+	if m.dag != nil {
+		ret, dagErr = m.dagSnapshotLocked(maxItems, maxBytes)
+	}
+
+	// If the pool has no DAG or its walk failed, then read in admission
+	// order, so that the caller still gets a bounded snapshot.
+	if m.dag == nil || dagErr != nil {
+		ret = boundedSnapshot(
+			slices.Values(m.transactions),
+			len(m.transactions),
+			maxItems,
+			maxBytes,
+		)
+	}
+
+	return listing[MempoolTransaction]{
+		items:  ret,
+		total:  total,
+		dagErr: dagErr,
+	}
+}
+
+// readHashes reads the hashes TransactionHashes returns. It holds the read
+// lock for its whole body, so that a panic in the walk releases it.
+func (m *Mempool) readHashes(maxItems int) listing[string] {
+	m.RLock()
+	defer m.RUnlock()
+
 	total := len(m.transactions)
 	var ret []string
 	var dagErr error
 	if m.dag != nil {
 		ret, dagErr = m.dagHashesLocked(maxItems)
 	}
+
+	// If the pool has no DAG or its walk failed, then read in admission
+	// order, so that the caller still gets the hashes.
 	if m.dag == nil || dagErr != nil {
 		n := total
 		if maxItems > 0 && maxItems < n {
 			n = maxItems
 		}
+
 		ret = make([]string, n)
 		for i := range ret {
 			ret[i] = m.transactions[i].Hash
 		}
 	}
-	m.RUnlock()
-	if dagErr != nil {
-		m.logger.Error(
-			"falling back to admission order for mempool hash listing",
-			"component", "mempool",
-			"error", dagErr,
-		)
+
+	return listing[string]{
+		items:  ret,
+		total:  total,
+		dagErr: dagErr,
 	}
-	return ret, total
 }
 
 // dagHashesLocked is dagSnapshotLocked for identifiers only. It walks the
@@ -3603,16 +3744,13 @@ func (m *Mempool) refreshCapacity() {
 	if m.config.CapacityFunc == nil {
 		return
 	}
-	if !m.capacityMu.TryLock() {
+
+	change, ok := m.swapCapacity()
+	if !ok {
 		return
 	}
-	next := m.config.CapacityFunc()
-	if next <= 0 {
-		m.capacityMu.Unlock()
-		return
-	}
-	previous := m.capacity.Swap(next)
-	m.capacityMu.Unlock()
+
+	previous, next := change.previous, change.next
 	if next == previous {
 		return
 	}
@@ -3627,6 +3765,27 @@ func (m *Mempool) refreshCapacity() {
 		m.notifyHeadroomChangedLocked()
 		m.Unlock()
 	}
+}
+
+// swapCapacity reads CapacityFunc and stores a positive result as the
+// capacity in force. It reports false, and stores nothing, when another read
+// is in progress or the result is not positive. It holds capacityMu for its
+// whole body, so that a panic in CapacityFunc releases it.
+func (m *Mempool) swapCapacity() (capacityChange, bool) {
+	if !m.capacityMu.TryLock() {
+		return capacityChange{}, false
+	}
+	defer m.capacityMu.Unlock()
+
+	next := m.config.CapacityFunc()
+	if next <= 0 {
+		return capacityChange{}, false
+	}
+
+	return capacityChange{
+		previous: m.capacity.Swap(next),
+		next:     next,
+	}, true
 }
 
 // SizeBytes returns the bytes currently retained by pending transactions.

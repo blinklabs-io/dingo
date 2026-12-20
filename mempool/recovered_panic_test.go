@@ -1,0 +1,249 @@
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package mempool
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"slices"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/blinklabs-io/dingo/chain"
+	"github.com/blinklabs-io/dingo/event"
+	dingotestutil "github.com/blinklabs-io/dingo/internal/test/testutil"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/stretchr/testify/require"
+)
+
+// recoveredPanicBound is how long a call after a recovered panic may take
+// before the test reports it as blocked on a lock the panic left held. It
+// only bounds a failure; no step waits on it.
+const recoveredPanicBound = 5 * time.Second
+
+// tipPanicValidator is a lagging ledger whose applied-tip read panics once
+// when armed, as a ledger bug in Tip would. The first read after arming
+// panics and disarms it, so every later read answers normally.
+type tipPanicValidator struct {
+	*laggingLedgerValidator
+
+	// armed makes the next Tip call panic.
+	armed atomic.Bool
+}
+
+func (v *tipPanicValidator) Tip() ochainsync.Tip {
+	if v.armed.CompareAndSwap(true, false) {
+		panic("applied tip read panics")
+	}
+
+	return v.laggingLedgerValidator.Tip()
+}
+
+// A CapacityFunc panic, recovered by an API handler as net/http recovers
+// one, must not leave the capacity read held: the next read still runs the
+// function and takes its new value.
+func TestMempool_CapacityPanicDoesNotStallRefresh(t *testing.T) {
+	t.Parallel()
+
+	var (
+		capacity atomic.Int64
+		armed    atomic.Bool
+	)
+
+	capacity.Store(1 << 20)
+	pool, err := NewFIFO(MempoolConfig{
+		Validator:       newMockValidator(),
+		MempoolCapacity: 1 << 20,
+		CapacityFunc: func() int64 {
+			if armed.CompareAndSwap(true, false) {
+				panic("capacity read panics")
+			}
+
+			return capacity.Load()
+		},
+		PromRegistry: prometheus.NewRegistry(),
+	})
+	require.NoError(t, err)
+	require.NoError(t, pool.Start(context.Background()))
+	t.Cleanup(func() { _ = pool.Stop(context.Background()) })
+	require.Equal(t, int64(1<<20), pool.CapacityBytes())
+
+	// The handler recovers the panic, so the server carries on serving.
+	armed.Store(true)
+	recovered := callRecovering(func() { pool.CapacityBytes() })
+	require.NotNil(t, recovered, "armed CapacityFunc did not panic")
+
+	// If the panic left the capacity read held, then every later refresh
+	// finds it taken and keeps the old capacity, so that the pool never
+	// learns of a capacity change again.
+	capacity.Store(2 << 20)
+	read := make(chan int64, 1)
+
+	go func() { read <- pool.CapacityBytes() }()
+
+	got := dingotestutil.RequireReceive(
+		t, read, recoveredPanicBound, "capacity read after a recovered panic",
+	)
+	require.Equal(
+		t, int64(2<<20), got,
+		"capacity not refreshed after a recovered CapacityFunc panic "+
+			"(panic = %v): the capacity read was left held",
+		recovered,
+	)
+}
+
+// A panic while TransactionsBounded holds the pool read lock, recovered by
+// an API handler, must leave the lock free: the next admission returns.
+func TestMempool_TransactionsBoundedPanicDoesNotBlockWriter(t *testing.T) {
+	t.Parallel()
+	requireReadPanicFreesWriter(t, func(m *Mempool) {
+		m.TransactionsBounded(0, 0)
+	})
+}
+
+// A panic while TransactionHashes holds the pool read lock, recovered by an
+// API handler, must leave the lock free: the next admission returns.
+func TestMempool_TransactionHashesPanicDoesNotBlockWriter(t *testing.T) {
+	t.Parallel()
+	requireReadPanicFreesWriter(t, func(m *Mempool) {
+		m.TransactionHashes(0)
+	})
+}
+
+// A panic in the revalidation's pre-session section, which holds
+// mutationMutex and the pool read lock, recovered by its caller as the event
+// bus recovers a handler panic, must leave both free: the next submit
+// returns.
+func TestMempool_PreSessionPanicDoesNotBlockNextSubmit(t *testing.T) {
+	t.Parallel()
+
+	v := &tipPanicValidator{laggingLedgerValidator: newLaggingLedgerValidator(99)}
+	m, err := newTestFIFOMempool(MempoolConfig{
+		Logger:          slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		EventBus:        event.NewEventBus(nil, nil),
+		PromRegistry:    prometheus.NewRegistry(),
+		Validator:       v,
+		MempoolCapacity: 1024 * 1024,
+	})
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	era := uint(conway.EraIdConway)
+	parentIn := indexTxInput{hash: [32]byte{0xf1}}
+	otherIn := indexTxInput{hash: [32]byte{0xf2}}
+
+	v.fund(parentIn)
+	v.fund(otherIn)
+	parentRaw, _ := buildIndexTx(t, indexTxSpec{
+		inputs:  []indexTxInput{parentIn},
+		outputs: []lcommon.Address{indexTestAddress(t, 1)},
+	})
+	otherRaw, _ := buildIndexTx(t, indexTxSpec{
+		inputs:  []indexTxInput{otherIn},
+		outputs: []lcommon.Address{indexTestAddress(t, 2)},
+	})
+	require.NoError(t, m.AddTransaction(ctx, era, parentRaw))
+
+	// Block 100 confirms the parent while the ledger is at slot 99, so the
+	// parent stays settled and the next revalidation reads the applied tip in
+	// its pre-session section.
+	m.noteChainUpdate(chainUpdate(chain.ChainBlockEvent{
+		Block: blockCarryingTxs(t, 100, parentRaw),
+	}))
+	require.NoError(t, m.rebuildAfterChainUpdate(ctx))
+
+	v.armed.Store(true)
+	recovered := callRecovering(func() { _ = m.rebuildOverlay(ctx) })
+	require.NotNil(t, recovered, "armed Tip did not panic in the rebuild")
+
+	// If the panic left mutationMutex or the pool lock held, then this submit
+	// blocks on it, so that one bad ledger read would stop every later
+	// admission. Stop is not deferred, because it would block on the same
+	// lock.
+	done := make(chan error, 1)
+
+	go func() { done <- m.AddTransaction(ctx, era, otherRaw) }()
+
+	require.NoError(t, dingotestutil.RequireReceive(
+		t, done, recoveredPanicBound,
+		"submit after a recovered pre-session panic: a lock was left held",
+	))
+	require.NoError(t, m.Stop(context.Background()))
+	m.eventBus.Close()
+}
+
+// requireReadPanicFreesWriter makes read panic while it holds the pool read
+// lock, recovers it as an API handler would, and requires the next admission
+// to return.
+//
+// No port runs under that read lock, so the panic comes from the pool's own
+// state: a nil entry in the admission-order slice, which the read
+// dereferences, standing for a corrupted index. The pool has no DAG, so both
+// reads take that slice.
+func requireReadPanicFreesWriter(t *testing.T, read func(m *Mempool)) {
+	t.Helper()
+
+	m := newTestMempool(t)
+	txBytes := getTestTxBytes(t)
+
+	m.Lock()
+	m.transactions = append(m.transactions, nil)
+	m.Unlock()
+
+	recovered := callRecovering(func() { read(m) })
+	require.NotNil(t, recovered, "read of a nil pool entry did not panic")
+
+	// If the panic left the read lock held, then this admission blocks on
+	// the pool write lock, so that one panicking API read would stop every
+	// pool writer. Stop is not deferred, because it would block on the same
+	// lock.
+	done := make(chan error, 1)
+
+	go func() {
+		done <- m.AddTransaction(
+			context.Background(), uint(conway.EraIdConway), txBytes,
+		)
+	}()
+
+	require.NoError(t, dingotestutil.RequireReceive(
+		t, done, recoveredPanicBound,
+		"admission after a recovered read panic: the read lock was left held",
+	))
+
+	// The nil entry is removed before Stop, which walks every entry.
+	m.Lock()
+	m.transactions = slices.DeleteFunc(
+		m.transactions,
+		func(tx *MempoolTransaction) bool { return tx == nil },
+	)
+	m.Unlock()
+	require.NoError(t, m.Stop(context.Background()))
+}
+
+// callRecovering runs call and returns the value of any panic it raised,
+// recovering it the way net/http recovers a handler panic, so that the
+// caller carries on.
+func callRecovering(call func()) (recovered any) {
+	defer func() { recovered = recover() }()
+
+	call()
+
+	return nil
+}
