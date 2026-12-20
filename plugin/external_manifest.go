@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"maps"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -284,8 +285,52 @@ func validateSettings(
 	}
 	if err := resolved.Validate(instance); err != nil {
 		return nil, fmt.Errorf(
-			"plugin config does not satisfy its schema: %w", err,
+			"plugin config does not satisfy its schema: %s",
+			schemaViolations(err),
 		)
 	}
 	return doc, nil
+}
+
+var (
+	// validatingPrefix matches the schema-location prefix the validator puts
+	// before each message.
+	validatingPrefix = regexp.MustCompile(
+		`^validating (<anonymous schema>|\S+): `,
+	)
+	violationKeyword = regexp.MustCompile(`^(\w+)(?:\[[^\]]*\])?:`)
+)
+
+// schemaViolations summarizes a validator error as the schema location and
+// keyword of each violated rule. The validator's own text quotes the rejected
+// value, and a setting read from a file or the environment is frequently a
+// secret, so that text must never reach an error or a log.
+func schemaViolations(err error) string {
+	var out []string
+	for line := range strings.SplitSeq(err.Error(), "\n") {
+		line = strings.TrimSpace(line)
+		location := ""
+		for {
+			m := validatingPrefix.FindStringSubmatch(line)
+			if m == nil {
+				break
+			}
+			location = m[1]
+			line = line[len(m[0]):]
+		}
+		if location == "" {
+			continue
+		}
+		keyword := "constraint"
+		if m := violationKeyword.FindStringSubmatch(line); m != nil {
+			keyword = m[1]
+		} else if strings.HasPrefix(line, "unexpected additional properties") {
+			keyword = "additionalProperties"
+		}
+		out = append(out, location+" violates "+keyword)
+	}
+	if len(out) == 0 {
+		return "a setting is invalid"
+	}
+	return strings.Join(out, "; ")
 }

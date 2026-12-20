@@ -143,6 +143,78 @@ func TestValidateSettings(t *testing.T) {
 	require.NoError(t, err, "an empty schema accepts anything")
 }
 
+// A rejected setting is often a secret read from a file or the environment,
+// so the error names where the schema refused it and why, never the value.
+func TestValidateSettingsErrorOmitsRejectedValues(t *testing.T) {
+	t.Parallel()
+	const secret = "hunter2-SECRET-value"
+	for name, tc := range map[string]struct {
+		schema   string
+		settings map[string]any
+		want     []string
+	}{
+		"type": {
+			schema:   `{"type":"object","properties":{"token":{"type":"integer"}}}`,
+			settings: map[string]any{"token": secret},
+			want:     []string{"/properties/token", "type"},
+		},
+		"enum": {
+			schema:   `{"type":"object","properties":{"token":{"enum":["x"]}}}`,
+			settings: map[string]any{"token": secret},
+			want:     []string{"/properties/token", "enum"},
+		},
+		"minLength": {
+			schema:   `{"type":"object","properties":{"token":{"minLength":99}}}`,
+			settings: map[string]any{"token": secret},
+			want:     []string{"/properties/token", "minLength"},
+		},
+		"pattern": {
+			schema:   `{"type":"object","properties":{"token":{"pattern":"^a$"}}}`,
+			settings: map[string]any{"token": secret},
+			want:     []string{"/properties/token", "pattern"},
+		},
+		"required": {
+			schema:   `{"type":"object","required":["greeting"]}`,
+			settings: map[string]any{"token": secret},
+			want:     []string{"root violates required"},
+		},
+		"additionalProperties": {
+			schema:   `{"type":"object","additionalProperties":false}`,
+			settings: map[string]any{"token": secret},
+			want:     []string{"root violates additionalProperties"},
+		},
+		"nested ref": {
+			schema: `{"type":"object","properties":{"a":{"type":"object",` +
+				`"properties":{"token":{"$ref":"#/$defs/n"}}}},` +
+				`"$defs":{"n":{"type":"integer"}}}`,
+			settings: map[string]any{
+				"a": map[string]any{"token": secret},
+			},
+			want: []string{"/$defs/n", "type"},
+		},
+		"anyOf": {
+			schema: `{"type":"object","properties":{"token":{"anyOf":` +
+				`[{"type":"integer"},{"minLength":99}]}}}`,
+			settings: map[string]any{"token": secret},
+			want: []string{
+				"/properties/token/anyOf/0", "/properties/token/anyOf/1",
+				"type", "minLength",
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			_, err := validateSettings(tc.schema, tc.settings)
+			require.ErrorContains(t, err, "does not satisfy its schema")
+			require.NotContains(t, err.Error(), secret)
+			require.NotContains(t, err.Error(), "SECRET")
+			for _, w := range tc.want {
+				require.ErrorContains(t, err, w)
+			}
+		})
+	}
+}
+
 func TestResolveSettings(t *testing.T) {
 	t.Parallel()
 	dir := privateDir(t)
