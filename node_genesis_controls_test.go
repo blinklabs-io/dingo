@@ -130,3 +130,15 @@ func TestChainsyncGenesisIntersectionDoesNotRequireOperatorQuorum(
 	}
 	require.False(t, (&Node{}).chainsyncIntersectAtLedgerTip())
 }
+
+func TestLedgerPeersOnWithoutATopology(t *testing.T) {
+	t.Parallel()
+	n := &Node{config: NewConfig()}
+	require.Equal(t, int64(0), n.useLedgerAfterSlot())
+
+	n.config.topologyConfig = &topology.TopologyConfig{UseLedgerAfterSlot: -1}
+	require.Equal(t, int64(-1), n.useLedgerAfterSlot(),
+		"a topology that turns ledger peers off keeps them off")
+	n.config.topologyConfig = &topology.TopologyConfig{UseLedgerAfterSlot: 1234}
+	require.Equal(t, int64(1234), n.useLedgerAfterSlot())
+}

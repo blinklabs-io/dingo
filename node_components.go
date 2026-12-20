@@ -92,13 +92,19 @@ func (n *Node) newConnectionManager() *connmanager.ConnectionManager {
 	)
 }
 
+// useLedgerAfterSlot is the slot after which the peer governor discovers
+// peers from pool relays in the ledger. A topology sets it; without one,
+// ledger peers are on from the first slot, so a node that is given only
+// its genesis still finds the network's registered pools.
+func (n *Node) useLedgerAfterSlot() int64 {
+	if n.config.topologyConfig != nil {
+		return n.config.topologyConfig.UseLedgerAfterSlot
+	}
+	return 0
+}
+
 func (n *Node) newPeerGovernor() *peergov.PeerGovernor {
 	ledgerPeerProvider := ledgerpeers.NewProvider(n.poolRelayProvider)
-
-	var useLedgerAfterSlot int64 = -1
-	if n.config.topologyConfig != nil {
-		useLedgerAfterSlot = n.config.topologyConfig.UseLedgerAfterSlot
-	}
 
 	peerGovConfig := peergov.PeerGovernorConfig{
 		ControlGroups:   n.genesisControlGroups(),
@@ -112,7 +118,7 @@ func (n *Node) newPeerGovernor() *peergov.PeerGovernor {
 			return n.ouroboros().RequestPeersFromPeer(peer)
 		},
 		LedgerPeerProvider:                   ledgerPeerProvider,
-		UseLedgerAfterSlot:                   useLedgerAfterSlot,
+		UseLedgerAfterSlot:                   n.useLedgerAfterSlot(),
 		LedgerPeerTarget:                     n.config.ledgerPeerTarget,
 		ActivePeersTopologyQuota:             n.config.activePeersTopologyQuota,
 		ActivePeersGossipQuota:               n.config.activePeersGossipQuota,
