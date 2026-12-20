@@ -29,7 +29,6 @@ import (
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
-	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	gshelley "github.com/blinklabs-io/gouroboros/ledger/shelley"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -199,16 +198,13 @@ func TestQueryStakePoolParams_OwnersSetTagFollowsProtocolVersion(
 		ls := newPoolDistr2Ledger(t, db)
 		ls.config.CardanoNodeConfig = newTestEraHistoryCfg(t)
 		setStakePoolParamsLiveState(ls, 0, 0, 10)
-		pp := &conway.ConwayProtocolParameters{}
-		pp.ProtocolVersion.Major = tc.major
-		ls.currentPParams = pp
-		ls.publishSnapshotsLocked()
+		setProtocolMajorEra(t, ls, tc.major)
 		pool := repeatedBytes(28, 0x11)
 		seedStakePoolParamsPool(t, ls, pool, 0)
 
 		got, err := ls.Query(
 			t.Context(),
-			stakePoolParamsQuery(pool),
+			inLedgerEra(t, ls, stakePoolParamsQuery(pool)),
 			QueryPoint{},
 		)
 		require.NoError(t, err)
@@ -281,7 +277,11 @@ func TestQueryStakePoolParams_ReregistrationIsFuture(t *testing.T) {
 	seedStakePoolParamsRegistration(t, ls, pool, 0, 5, 1_000_000)
 	seedStakePoolParamsRegistration(t, ls, pool, 0, 150, 2_000_000)
 
-	got, err := ls.Query(t.Context(), stakePoolParamsQuery(pool), QueryPoint{})
+	got, err := ls.Query(
+		t.Context(),
+		inLedgerEra(t, ls, stakePoolParamsQuery(pool)),
+		QueryPoint{},
+	)
 	require.NoError(t, err)
 	gotCbor, err := cbor.Encode(got)
 	require.NoError(t, err)
@@ -317,7 +317,11 @@ func TestQueryStakePoolParams_PortlessHostnameIsMultiHost(t *testing.T) {
 		AddedSlot: 1,
 	}))
 
-	got, err := ls.Query(t.Context(), stakePoolParamsQuery(pool), QueryPoint{})
+	got, err := ls.Query(
+		t.Context(),
+		inLedgerEra(t, ls, stakePoolParamsQuery(pool)),
+		QueryPoint{},
+	)
 	require.NoError(t, err)
 	gotCbor, err := cbor.Encode(got)
 	require.NoError(t, err)
@@ -349,7 +353,11 @@ func TestQueryStakePoolParams_PreservesPortlessSingleHostName(t *testing.T) {
 		AddedSlot: 1,
 	}))
 
-	got, err := ls.Query(t.Context(), stakePoolParamsQuery(pool), QueryPoint{})
+	got, err := ls.Query(
+		t.Context(),
+		inLedgerEra(t, ls, stakePoolParamsQuery(pool)),
+		QueryPoint{},
+	)
 	require.NoError(t, err)
 	gotCbor, err := cbor.Encode(got)
 	require.NoError(t, err)
@@ -621,10 +629,7 @@ func TestQueryStakePoolParams_BlsKeyFromProtocolVersion12(t *testing.T) {
 		ls.config.CardanoNodeConfig = newTestEraHistoryCfg(t)
 		setStakePoolParamsLiveState(ls, 0, 0, 10)
 		pool := repeatedBytes(28, 0x11)
-		pp := &conway.ConwayProtocolParameters{}
-		pp.ProtocolVersion.Major = tc.major
-		ls.currentPParams = pp
-		ls.publishSnapshotsLocked()
+		setProtocolMajorEra(t, ls, tc.major)
 		require.NoError(t, fxImportPool(t, ls.db, t.Context(), nil, &models.Pool{
 			PoolKeyHash:             pool,
 			VrfKeyHash:              repeatedBytes(32, 0xAA),
@@ -640,7 +645,11 @@ func TestQueryStakePoolParams_BlsKeyFromProtocolVersion12(t *testing.T) {
 			AddedSlot:               1,
 		}))
 
-		got, err := ls.Query(t.Context(), stakePoolParamsQuery(pool), QueryPoint{})
+		got, err := ls.Query(
+			t.Context(),
+			inLedgerEra(t, ls, stakePoolParamsQuery(pool)),
+			QueryPoint{},
+		)
 		require.NoError(t, err)
 		gotCbor, err := cbor.Encode(got)
 		require.NoError(t, err)
@@ -663,10 +672,7 @@ func TestQueryStakePoolParams_GenesisRelayWireOrderAndBlsKey(t *testing.T) {
 	ls := newPoolDistr2Ledger(t, db)
 	ls.config.CardanoNodeConfig = newTestEraHistoryCfg(t)
 	setStakePoolParamsLiveState(ls, 0, 0, 10)
-	pp := &conway.ConwayProtocolParameters{}
-	pp.ProtocolVersion.Major = 12
-	ls.currentPParams = pp
-	ls.publishSnapshotsLocked()
+	setProtocolMajorEra(t, ls, 12)
 
 	cfg, err := cardano.LoadCardanoNodeConfigWithFallback(
 		"musashi/config.json",
@@ -721,7 +727,11 @@ func TestQueryStakePoolParams_GenesisRelayWireOrderAndBlsKey(t *testing.T) {
 
 	poolHash, err := hex.DecodeString(poolID)
 	require.NoError(t, err)
-	got, err := ls.Query(t.Context(), stakePoolParamsQuery(poolHash), QueryPoint{})
+	got, err := ls.Query(
+		t.Context(),
+		inLedgerEra(t, ls, stakePoolParamsQuery(poolHash)),
+		QueryPoint{},
+	)
 	require.NoError(t, err)
 	gotCbor, err := cbor.Encode(got)
 	require.NoError(t, err)
