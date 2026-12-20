@@ -1,3 +1,17 @@
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 package ledger
 
 import (
@@ -5,49 +19,81 @@ import (
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
 
-// Forwarders for event.go.
+// Constants that ledger forwards from ledger/internal/events/event.go and
+// ledger/internal/events/utxo_event_split.go.
+const (
+	// ChainsyncEventBufferSize forwards events.ChainsyncEventBufferSize.
+	ChainsyncEventBufferSize = events.ChainsyncEventBufferSize
 
-// ChainsyncEventBufferSize forwards events.ChainsyncEventBufferSize.
-const ChainsyncEventBufferSize = events.ChainsyncEventBufferSize
+	// BlockfetchEventType forwards events.BlockfetchEventType.
+	BlockfetchEventType = events.BlockfetchEventType
 
-// BlockfetchEventType forwards events.BlockfetchEventType.
-const BlockfetchEventType = events.BlockfetchEventType
+	// BlockEventType forwards events.BlockEventType.
+	BlockEventType = events.BlockEventType
 
-// BlockEventType forwards events.BlockEventType.
-const BlockEventType = events.BlockEventType
+	// ChainsyncEventType forwards events.ChainsyncEventType.
+	ChainsyncEventType = events.ChainsyncEventType
 
-// ChainsyncEventType forwards events.ChainsyncEventType.
-const ChainsyncEventType = events.ChainsyncEventType
+	// ChainsyncAwaitReplyEventType forwards events.ChainsyncAwaitReplyEventType.
+	ChainsyncAwaitReplyEventType = events.ChainsyncAwaitReplyEventType
 
-// ChainsyncAwaitReplyEventType forwards events.ChainsyncAwaitReplyEventType.
-const ChainsyncAwaitReplyEventType = events.ChainsyncAwaitReplyEventType
+	// ConnectionClosedEventType forwards events.ConnectionClosedEventType.
+	ConnectionClosedEventType = events.ConnectionClosedEventType
 
-// ConnectionClosedEventType forwards events.ConnectionClosedEventType.
-const ConnectionClosedEventType = events.ConnectionClosedEventType
+	// ConnectionRecycleRequestedEventType forwards events.ConnectionRecycleRequestedEventType.
+	ConnectionRecycleRequestedEventType = events.ConnectionRecycleRequestedEventType
 
-// ConnectionRecycleRequestedEventType forwards events.ConnectionRecycleRequestedEventType.
-const ConnectionRecycleRequestedEventType = events.ConnectionRecycleRequestedEventType
+	// LedgerErrorEventType forwards events.LedgerErrorEventType.
+	LedgerErrorEventType = events.LedgerErrorEventType
 
-// LedgerErrorEventType forwards events.LedgerErrorEventType.
-const LedgerErrorEventType = events.LedgerErrorEventType
+	// PoolStateRestoredEventType forwards events.PoolStateRestoredEventType.
+	PoolStateRestoredEventType = events.PoolStateRestoredEventType
 
-// PoolStateRestoredEventType forwards events.PoolStateRestoredEventType.
-const PoolStateRestoredEventType = events.PoolStateRestoredEventType
+	// TransactionEventType forwards events.TransactionEventType.
+	TransactionEventType = events.TransactionEventType
 
-// TransactionEventType forwards events.TransactionEventType.
-const TransactionEventType = events.TransactionEventType
+	// UtxoEventType forwards events.UtxoEventType.
+	UtxoEventType = events.UtxoEventType
 
-// UtxoEventType forwards events.UtxoEventType.
-const UtxoEventType = events.UtxoEventType
+	// BlockActionApply forwards events.BlockActionApply.
+	BlockActionApply = events.BlockActionApply
+
+	// BlockActionUndo forwards events.BlockActionUndo.
+	BlockActionUndo = events.BlockActionUndo
+
+	// UtxoChangeTransaction forwards events.UtxoChangeTransaction.
+	UtxoChangeTransaction = events.UtxoChangeTransaction
+
+	// UtxoChangeGenesis forwards events.UtxoChangeGenesis.
+	UtxoChangeGenesis = events.UtxoChangeGenesis
+
+	// UtxoChangeAvvmRemoval forwards events.UtxoChangeAvvmRemoval.
+	UtxoChangeAvvmRemoval = events.UtxoChangeAvvmRemoval
+
+	// UtxoChangeRollback forwards events.UtxoChangeRollback.
+	UtxoChangeRollback = events.UtxoChangeRollback
+
+	// SyncStateEventType forwards events.SyncStateEventType.
+	SyncStateEventType = events.SyncStateEventType
+
+	// SyncStateSyncing forwards events.SyncStateSyncing.
+	SyncStateSyncing = events.SyncStateSyncing
+
+	// SyncStateCaughtUp forwards events.SyncStateCaughtUp.
+	SyncStateCaughtUp = events.SyncStateCaughtUp
+
+	// ProtocolParamsEventType forwards events.ProtocolParamsEventType.
+	ProtocolParamsEventType = events.ProtocolParamsEventType
+
+	// MaxUtxoEventEntries forwards events.MaxUtxoEventEntries.
+	MaxUtxoEventEntries = events.MaxUtxoEventEntries
+
+	// MaxUtxoEventBytes forwards events.MaxUtxoEventBytes.
+	MaxUtxoEventBytes = events.MaxUtxoEventBytes
+)
 
 // BlockAction is an alias for events.BlockAction.
 type BlockAction = events.BlockAction
-
-// BlockActionApply forwards events.BlockActionApply.
-const BlockActionApply = events.BlockActionApply
-
-// BlockActionUndo forwards events.BlockActionUndo.
-const BlockActionUndo = events.BlockActionUndo
 
 // BlockEvent is an alias for events.BlockEvent.
 type BlockEvent = events.BlockEvent
@@ -73,18 +119,6 @@ type TransactionEvent = events.TransactionEvent
 // UtxoChangeCause is an alias for events.UtxoChangeCause.
 type UtxoChangeCause = events.UtxoChangeCause
 
-// UtxoChangeTransaction forwards events.UtxoChangeTransaction.
-const UtxoChangeTransaction = events.UtxoChangeTransaction
-
-// UtxoChangeGenesis forwards events.UtxoChangeGenesis.
-const UtxoChangeGenesis = events.UtxoChangeGenesis
-
-// UtxoChangeAvvmRemoval forwards events.UtxoChangeAvvmRemoval.
-const UtxoChangeAvvmRemoval = events.UtxoChangeAvvmRemoval
-
-// UtxoChangeRollback forwards events.UtxoChangeRollback.
-const UtxoChangeRollback = events.UtxoChangeRollback
-
 // UtxoOutput is an alias for events.UtxoOutput.
 type UtxoOutput = events.UtxoOutput
 
@@ -97,23 +131,11 @@ type ConnectionClosedEvent = events.ConnClosedEvent
 // ConnectionRecycleRequestedEvent is an alias for events.RecycleEvent.
 type ConnectionRecycleRequestedEvent = events.RecycleEvent
 
-// SyncStateEventType forwards events.SyncStateEventType.
-const SyncStateEventType = events.SyncStateEventType
-
 // SyncState is an alias for events.SyncState.
 type SyncState = events.SyncState
 
-// SyncStateSyncing forwards events.SyncStateSyncing.
-const SyncStateSyncing = events.SyncStateSyncing
-
-// SyncStateCaughtUp forwards events.SyncStateCaughtUp.
-const SyncStateCaughtUp = events.SyncStateCaughtUp
-
 // SyncStateEvent is an alias for events.SyncStateEvent.
 type SyncStateEvent = events.SyncStateEvent
-
-// ProtocolParamsEventType forwards events.ProtocolParamsEventType.
-const ProtocolParamsEventType = events.ProtocolParamsEventType
 
 // ProtocolParamsEvent is an alias for events.ProtocolParamsEvent.
 type ProtocolParamsEvent = events.ProtocolParamsEvent
@@ -122,14 +144,6 @@ type ProtocolParamsEvent = events.ProtocolParamsEvent
 func ProtocolParamsJSON(params lcommon.ProtocolParameters) (out []byte, err error) {
 	return events.ProtocolParamsJSON(params)
 }
-
-// Forwarders for utxo_event_split.go.
-
-// MaxUtxoEventEntries forwards events.MaxUtxoEventEntries.
-const MaxUtxoEventEntries = events.MaxUtxoEventEntries
-
-// MaxUtxoEventBytes forwards events.MaxUtxoEventBytes.
-const MaxUtxoEventBytes = events.MaxUtxoEventBytes
 
 // UtxoEventCost forwards events.UtxoEventCost.
 func UtxoEventCost(evt UtxoEvent) (entries int, bytes int) {
