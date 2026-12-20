@@ -1409,6 +1409,10 @@ func (s *State) setClientObservabilityOnly(
 		if wasPrimary && observabilityOnly {
 			s.activeClientConnId = nil
 		}
+		if observabilityOnly && s.pendingClientConnId != nil &&
+			*s.pendingClientConnId == connId {
+			s.pendingClientConnId = nil
+		}
 
 		if s.eventBus != nil && wasEligible && observabilityOnly {
 			notifyType = ClientRemovedEventType
