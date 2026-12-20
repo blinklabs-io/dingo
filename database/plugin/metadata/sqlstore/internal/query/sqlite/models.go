@@ -555,6 +555,11 @@ type Script struct {
 	Type        sql.NullInt64
 }
 
+type ScriptLockedSupply struct {
+	Slot  int64
+	Total int64
+}
+
 type SyncState struct {
 	SyncKey string
 	Value   string

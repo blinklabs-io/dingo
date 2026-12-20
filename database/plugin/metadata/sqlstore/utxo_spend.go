@@ -59,7 +59,73 @@ func (s *Store) insertUtxoSpends(
 			return fmt.Errorf("insert UTxO spends: %w", err)
 		}
 	}
-	return nil
+	return s.removeSpentScriptLocked(ctx, db, rows)
+}
+
+// scriptLockedSpendLookupChunk is the most outputs one script-locked amount
+// lookup names.
+const scriptLockedSpendLookupChunk = 400
+
+// removeSpentScriptLocked takes the script outputs the spend rows just
+// inserted out of the script-locked total, at each spend's slot. Spends name
+// the output only by id, so the amount and payment credential are read back
+// from utxo, one statement for each chunk of the call's rows. Every spend
+// writer inserts through insertUtxoSpends, which is what keeps the total
+// complete.
+func (s *Store) removeSpentScriptLocked(
+	ctx context.Context,
+	db queryer,
+	rows []utxoSpendRow,
+) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	slots := make(map[int64]int64, len(rows))
+	ids := make([]int64, 0, len(rows))
+	for _, row := range rows {
+		slots[row.utxoID] = row.slot
+		ids = append(ids, row.utxoID)
+	}
+	var deltas scriptLockedDeltas
+	for start := 0; start < len(ids); start += scriptLockedSpendLookupChunk {
+		chunk := ids[start:min(start+scriptLockedSpendLookupChunk, len(ids))]
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		found, err := db.QueryContext(ctx, s.dialect.Rebind(
+			"-- name: GetScriptLockedAmountsByID :many\n"+
+				"SELECT id, amount FROM utxo "+
+				"WHERE payment_script = TRUE AND id IN ("+
+				bindPlaceholders(len(chunk))+")"), args...)
+		if err != nil {
+			return fmt.Errorf("read spent script outputs: %w", err)
+		}
+		err = func() error {
+			defer found.Close()
+			for found.Next() {
+				var (
+					id     int64
+					amount sql.NullString
+				)
+				if err := found.Scan(&id, &amount); err != nil {
+					return err
+				}
+				value, err := scriptLockedAmount(amount.String)
+				if err != nil {
+					return err
+				}
+				if err := deltas.add(slots[id], -value); err != nil {
+					return err
+				}
+			}
+			return found.Err()
+		}()
+		if err != nil {
+			return fmt.Errorf("read spent script outputs: %w", err)
+		}
+	}
+	return s.applyScriptLockedDeltas(ctx, db, deltas)
 }
 
 // persistUtxoSpend records the spend a model that was inserted already spent
