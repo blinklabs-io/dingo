@@ -22,6 +22,7 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 
 	internalconfig "github.com/blinklabs-io/dingo/internal/config"
@@ -38,6 +39,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/resource"
 	"go.opentelemetry.io/otel/sdk/trace"
 	semconv "go.opentelemetry.io/otel/semconv/v1.40.0"
+	oteltrace "go.opentelemetry.io/otel/trace"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
 )
 
@@ -216,14 +218,14 @@ func (n *Node) setupTracing(ctx context.Context) error {
 		tracerProvider = trace.NewTracerProvider(
 			trace.WithSpanProcessor(completion),
 			trace.WithResource(res),
-			trace.WithSampler(trace.AlwaysSample()),
+			trace.WithSampler(completeSampler()),
 			trace.WithRawSpanLimits(tracing.CompleteSpanLimits()),
 		)
 		shutdown := func(ctx context.Context) error {
 			replay := trace.NewTracerProvider(
 				trace.WithSpanProcessor(completion.ReplayProcessor(ctx)),
 				trace.WithResource(res),
-				trace.WithSampler(trace.AlwaysSample()),
+				trace.WithSampler(completeSampler()),
 				trace.WithRawSpanLimits(tracing.CompleteSpanLimits()),
 			)
 			var transportErr error
@@ -327,7 +329,9 @@ func (n *Node) setupTracing(ctx context.Context) error {
 // over HTTP as their default.
 func (n *Node) traceExporter(ctx context.Context) (trace.SpanExporter, error) {
 	if n.config.tracingStdout {
-		return stdouttrace.New(stdouttrace.WithPrettyPrint())
+		// One span per line: pretty printing roughly doubles the encoding
+		// work, and at load the exporter falls behind and drops spans.
+		return stdouttrace.New()
 	}
 	if n.config.tracingEndpoint != "" {
 		endpoint, err := otlpTracesURL(n.config.tracingEndpoint)
@@ -528,4 +532,40 @@ func SetupStandaloneTracing(
 		once.Do(func() { shutdownErr = shutdown(ctx) })
 		return shutdownErr
 	}, nil
+}
+
+// completeSampler records every span except those whose names start with a
+// prefix listed in DINGO_TRACING_DROP_SPANS (comma-separated). A dropped name
+// is never recorded, so completeness accounting covers only the spans kept;
+// this lets a load test skip per-transaction spans its analysis never reads
+// instead of overrunning the exporter.
+func completeSampler() trace.Sampler {
+	var prefixes []string
+	for p := range strings.SplitSeq(os.Getenv("DINGO_TRACING_DROP_SPANS"), ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			prefixes = append(prefixes, p)
+		}
+	}
+	if len(prefixes) == 0 {
+		return trace.AlwaysSample()
+	}
+	return dropByName{prefixes: prefixes}
+}
+
+type dropByName struct{ prefixes []string }
+
+func (d dropByName) ShouldSample(p trace.SamplingParameters) trace.SamplingResult {
+	for _, prefix := range d.prefixes {
+		if strings.HasPrefix(p.Name, prefix) {
+			return trace.SamplingResult{
+				Decision:   trace.Drop,
+				Tracestate: oteltrace.SpanContextFromContext(p.ParentContext).TraceState(),
+			}
+		}
+	}
+	return trace.AlwaysSample().ShouldSample(p)
+}
+
+func (d dropByName) Description() string {
+	return "DropByName{" + strings.Join(d.prefixes, ",") + "}"
 }

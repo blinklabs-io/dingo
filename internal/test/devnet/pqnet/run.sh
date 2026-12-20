@@ -432,6 +432,10 @@ start_node() {
 		# The span export queue defaults to 2048 and drops spans when a burst
 		# outruns the stdout exporter, which leaves the trace incomplete.
 		OTEL_BSP_MAX_QUEUE_SIZE=262144
+		# Per-transaction admission spans are about nine in ten of all spans
+		# at load and pqcompare reads none of them; recording them made the
+		# exporter fall behind and drop spans on classical networks.
+		"DINGO_TRACING_DROP_SPANS=tx.admission.,tx.mempool_add,tx.reply"
 	)
 	if [[ "${LEIOS}" == 1 ]]; then
 		env_args+=(DINGO_RUN_MODE=leios)

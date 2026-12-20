@@ -28,6 +28,7 @@ import (
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
@@ -263,4 +264,39 @@ func TestTracingEndpointEnablesTracing(t *testing.T) {
 		WithTracing(false),
 	)
 	require.True(t, setThenDisabled.Tracing())
+}
+
+// Not t.Parallel: sets a process environment variable.
+func TestCompleteSamplerDropsListedSpanNames(t *testing.T) {
+	t.Setenv("DINGO_TRACING_DROP_SPANS", " tx.admission., tx.reply ")
+	exporter := tracetest.NewInMemoryExporter()
+	provider := sdktrace.NewTracerProvider(
+		sdktrace.WithSyncer(exporter),
+		sdktrace.WithSampler(completeSampler()),
+	)
+	tracer := provider.Tracer("test")
+	for _, name := range []string{
+		"tx.admission.call", "tx.reply", "mempool.mutation", "tx.mempool_add",
+	} {
+		_, span := tracer.Start(context.Background(), name)
+		span.End()
+	}
+	var got []string
+	for _, s := range exporter.GetSpans() {
+		got = append(got, s.Name)
+	}
+	require.Equal(t, []string{"mempool.mutation", "tx.mempool_add"}, got)
+}
+
+// Not t.Parallel: sets a process environment variable.
+func TestCompleteSamplerKeepsEverythingByDefault(t *testing.T) {
+	t.Setenv("DINGO_TRACING_DROP_SPANS", "")
+	exporter := tracetest.NewInMemoryExporter()
+	provider := sdktrace.NewTracerProvider(
+		sdktrace.WithSyncer(exporter),
+		sdktrace.WithSampler(completeSampler()),
+	)
+	_, span := provider.Tracer("test").Start(context.Background(), "tx.reply")
+	span.End()
+	require.Len(t, exporter.GetSpans(), 1)
 }
