@@ -868,6 +868,7 @@ func BenchmarkUtxoLookupByAddressNoData(b *testing.B) {
 	// Set up in-memory database
 	config := &database.Config{
 		DataDir: "", // in-memory
+		Role:    database.RoleIndexer,
 	}
 	db, err := dbtest.NewDatabase(b, config)
 	if err != nil {
@@ -955,6 +956,7 @@ func BenchmarkUtxoLookupByRefNoData(b *testing.B) {
 	// Set up in-memory database
 	config := &database.Config{
 		DataDir: "", // in-memory
+		Role:    database.RoleIndexer,
 	}
 	db, err := dbtest.NewDatabase(b, config)
 	if err != nil {
@@ -1094,6 +1096,7 @@ func BenchmarkTransactionHistoryQueriesNoData(b *testing.B) {
 	// Set up in-memory database
 	config := &database.Config{
 		DataDir: "", // in-memory
+		Role:    database.RoleIndexer,
 	}
 	db, err := dbtest.NewDatabase(b, config)
 	if err != nil {
@@ -1173,6 +1176,7 @@ func BenchmarkAccountLookupByStakeKeyNoData(b *testing.B) {
 	// Set up in-memory database
 	config := &database.Config{
 		DataDir: "", // in-memory
+		Role:    database.RoleIndexer,
 	}
 	db, err := dbtest.NewDatabase(b, config)
 	if err != nil {
@@ -1255,6 +1259,7 @@ func BenchmarkPoolLookupByKeyHashNoData(b *testing.B) {
 	// Set up in-memory database
 	config := &database.Config{
 		DataDir: "", // in-memory
+		Role:    database.RoleIndexer,
 	}
 	db, err := dbtest.NewDatabase(b, config)
 	if err != nil {
@@ -1336,6 +1341,7 @@ func BenchmarkDRepLookupByKeyHashNoData(b *testing.B) {
 	// Set up in-memory database
 	config := &database.Config{
 		DataDir: "", // in-memory
+		Role:    database.RoleIndexer,
 	}
 	db, err := dbtest.NewDatabase(b, config)
 	if err != nil {
@@ -1423,6 +1429,7 @@ func BenchmarkDatumLookupByHashNoData(b *testing.B) {
 	// Set up in-memory database
 	config := &database.Config{
 		DataDir: "", // in-memory
+		Role:    database.RoleIndexer,
 	}
 	db, err := dbtest.NewDatabase(b, config)
 	if err != nil {
@@ -1502,6 +1509,7 @@ func BenchmarkProtocolParametersLookupByEpochNoData(b *testing.B) {
 	// Set up in-memory database
 	config := &database.Config{
 		DataDir: "", // in-memory
+		Role:    database.RoleIndexer,
 	}
 	db, err := dbtest.NewDatabase(b, config)
 	if err != nil {
@@ -1572,6 +1580,7 @@ func BenchmarkBlockNonceLookupNoData(b *testing.B) {
 	// Set up in-memory database
 	config := &database.Config{
 		DataDir: "", // in-memory
+		Role:    database.RoleIndexer,
 	}
 	db, err := dbtest.NewDatabase(b, config)
 	if err != nil {
@@ -1657,6 +1666,7 @@ func BenchmarkStakeRegistrationLookupsNoData(b *testing.B) {
 	// Set up in-memory database
 	config := &database.Config{
 		DataDir: "", // in-memory
+		Role:    database.RoleIndexer,
 	}
 	db, err := dbtest.NewDatabase(b, config)
 	if err != nil {
@@ -1746,6 +1756,7 @@ func BenchmarkPoolRegistrationLookupsNoData(b *testing.B) {
 	// Set up in-memory database
 	config := &database.Config{
 		DataDir: "", // in-memory
+		Role:    database.RoleIndexer,
 	}
 	db, err := dbtest.NewDatabase(b, config)
 	if err != nil {
@@ -3270,6 +3281,7 @@ func BenchmarkConcurrentQueries(b *testing.B) {
 	// Set up database with real data
 	config := &database.Config{
 		DataDir: "", // in-memory
+		Role:    database.RoleIndexer,
 	}
 	db, err := dbtest.NewDatabase(b, config)
 	if err != nil {
