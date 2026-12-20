@@ -113,7 +113,6 @@ func openLockFile(ctx context.Context, path string) (*os.File, error) {
 		// own message.
 		file, err := os.OpenFile(path, os.O_RDWR|unix.O_NONBLOCK, 0)
 		if errors.Is(err, os.ErrPermission) ||
-			errors.Is(err, syscall.EPERM) ||
 			errors.Is(err, syscall.EISDIR) {
 			file, err = os.OpenFile(
 				path,
