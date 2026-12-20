@@ -575,12 +575,13 @@ func TestMeasureTurboPeakHeapIgnoresPooledArenas(t *testing.T) {
 	// pool when its first run ends, and the next new machine takes them. A
 	// measurement that let its machine take chunks pooled by an earlier
 	// evaluation would not count about 400 KiB this program needs.
+	//
+	// A reading can only be inflated by allocation that overlaps a collection
+	// cycle, never deflated by it, so each side takes the smallest of several
+	// measurements to keep one inflated reading from deciding the comparison.
+	const measurements = 12
 	tc := turboCase{version: lang.LanguageVersionV2, protocolMajor: 8}
 	flat := flatForBody(t, recursionBody(1000))
-	unpooled, err := measureTurboPeakHeap(tc, flat)
-	if err != nil {
-		t.Fatal(err)
-	}
 	program, err := syn.Decode[syn.DeBruijn](flat)
 	if err != nil {
 		t.Fatal(err)
@@ -592,18 +593,31 @@ func TestMeasureTurboPeakHeapIgnoresPooledArenas(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	machine := newTurboMachine(tc)
-	machine.ExBudget = cek.ExBudget{Cpu: math.MaxInt64, Mem: math.MaxInt64}
-	if _, err := cek.RunPreparedScriptContext(
-		context.Background(),
-		machine,
-		prepared,
-	); err != nil {
-		t.Fatal(err)
-	}
-	afterPooling, err := measureTurboPeakHeap(tc, flat)
-	if err != nil {
-		t.Fatal(err)
+	var unpooled, afterPooling uint64
+	for i := range measurements {
+		peak, err := measureTurboPeakHeap(tc, flat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 || peak < unpooled {
+			unpooled = peak
+		}
+		machine := newTurboMachine(tc)
+		machine.ExBudget = cek.ExBudget{Cpu: math.MaxInt64, Mem: math.MaxInt64}
+		if _, err := cek.RunPreparedScriptContext(
+			context.Background(),
+			machine,
+			prepared,
+		); err != nil {
+			t.Fatal(err)
+		}
+		peak, err = measureTurboPeakHeap(tc, flat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 || peak < afterPooling {
+			afterPooling = peak
+		}
 	}
 	if afterPooling*10 < unpooled*9 {
 		t.Fatalf(

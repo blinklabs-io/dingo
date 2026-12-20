@@ -479,11 +479,23 @@ func measureTurboPeakHeap(tc turboCase, programBytes []byte) (uint64, error) {
 		}
 	}()
 	machine.ExBudget = cek.ExBudget{Cpu: math.MaxInt64, Mem: math.MaxInt64}
-	_, runErr := cek.RunPreparedScriptContext(
-		context.Background(),
-		machine,
-		prepared,
-	)
+	// A machine's first run hands its env arena to a process-wide pool, where
+	// it survives one collection and is dropped by the next, so whether the
+	// final reading below still counts it would depend on whether an
+	// automatic cycle ran in between. Every later run keeps its arena in the
+	// machine, which the reading holds reachable, so the second run's arena is
+	// what the final reading counts.
+	var runErr error
+	for range 2 {
+		_, runErr = cek.RunPreparedScriptContext(
+			context.Background(),
+			machine,
+			prepared,
+		)
+		if runErr != nil {
+			break
+		}
+	}
 	close(stop)
 	peak := <-result
 	if runErr != nil {
