@@ -357,6 +357,9 @@ and invalidates work derived from the discarded branch. A fresh iterator must
 resume from the surviving applied point rather than continue a stale read.
 The ledger publishes the restored tip and its evolving nonce together,
 reconstructing a pruned target nonce from a checkpoint before publication.
+Block application advances and publishes the ledger tip before it releases
+that serialization, and the peer, reconciliation and iterator rollbacks hold it
+while truncating, so none observes a committed block whose tip is unpublished.
 
 The operation retains the blocks and journal data needed to undo the applied
 branch even when chain selection has already replaced the primary sequence.
