@@ -431,6 +431,21 @@ func TestMempool_NextTxUntilPanicDoesNotStallNextCall(t *testing.T) {
 			"the pool read lock was left held",
 	))
 
+	// If the panic left the panicking consumer's cursor lock held, then this
+	// removal blocks on it while it holds the pool lock, so that every
+	// consumer's next call and every pool writer would wait forever.
+	removed := make(chan struct{}, 1)
+
+	go func() {
+		m.RemoveTransaction("tx-hash-0")
+		removed <- struct{}{}
+	}()
+
+	dingotestutil.RequireReceive(
+		t, removed, recoveredPanicBound,
+		"removal after a recovered NextTxUntil panic: cursor lock left held",
+	)
+
 	// If the panic left the pool read lock held behind a queued writer, then
 	// this read blocks too, so that no consumer would relay again.
 	read := make(chan *MempoolTransaction, 1)
