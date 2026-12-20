@@ -144,6 +144,7 @@ func openLockFile(ctx context.Context, path string) (*os.File, error) {
 			}
 			return nil, statErr
 		}
+
 		if info.Mode()&os.ModeSymlink != 0 {
 			return nil, fmt.Errorf(
 				"metadata migration lock %s is a symlink to a missing file",
