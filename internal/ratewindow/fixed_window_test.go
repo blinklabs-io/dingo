@@ -78,14 +78,22 @@ func TestFixedWindowReleasePeerKeepsProcessCount(t *testing.T) {
 func TestFixedWindowReleasePeerReturnsOnlyItsOwnUnit(t *testing.T) {
 	start := time.Date(2026, time.December, 20, 12, 0, 0, 0, time.UTC)
 	window := NewFixedWindow(time.Minute, 2, 0, 0)
-	for range 2 {
-		if got := window.Admit("peer-a", start); got != Admitted {
-			t.Fatalf("Admit(peer-a) = %v, want Admitted", got)
+	for _, peer := range []string{"peer-a", "peer-b"} {
+		for range 2 {
+			if got := window.Admit(peer, start); got != Admitted {
+				t.Fatalf("Admit(%s) = %v, want Admitted", peer, got)
+			}
 		}
 	}
 	window.ReleasePeer("peer-a", start)
 	window.ReleasePeer("peer-a", start)
 	window.ReleasePeer("peer-a", start)
+	if got := window.Admit("peer-b", start); got != PeerBudgetExceeded {
+		t.Fatalf(
+			"releasing peer-a credited peer-b: Admit(peer-b) = %v",
+			got,
+		)
+	}
 	for range 2 {
 		if got := window.Admit("peer-a", start); got != Admitted {
 			t.Fatalf("Admit(peer-a) after release = %v, want Admitted", got)

@@ -70,10 +70,10 @@ const (
 	// space (window x committee size) small.
 	slotWindowFutureTolerance = 60
 	// voteVerificationMaxPerPeer bounds the signature verifications per
-	// connection and window that did not end in a verified vote; a vote
-	// that verifies returns its unit (see creditVerifiedVote).
-	// voteVerificationMaxProcess bounds every verification, verified or
-	// not, across all connections.
+	// connection and window, except that a prototype or CIP-0164 vote
+	// stored after verification returns its unit (see creditVerifiedVote).
+	// voteVerificationMaxProcess bounds every verification across all
+	// connections.
 	voteVerificationWindow     = time.Minute
 	voteVerificationMaxPerPeer = 128
 	voteVerificationMaxProcess = 4096
@@ -2138,24 +2138,12 @@ func (m *VoteManager) reserveIncomingVoteVerification(
 	return true, nil
 }
 
-// creditVerifiedVote returns the per-peer verification unit of a vote whose
-// signature has just verified against its committee seat's registered key.
-//
-// The per-peer budget bounds the verification work one connection can make
-// this node waste. A vote that verifies is not waste, and the work it can
-// cause is bounded without the budget: verification is reserved only after
-// the (slot, voter) dedup and in-flight checks above, so each vote id is
-// verified successfully at most once per voteStoreTTL; a prototype or
-// CIP-0164 vote's slot comes from a crypto-verified announcing header; and
-// a valid signature needs the seat's own key. One connection's productive
-// verifications are therefore at most the committee size times the
-// elections whose votes are accepted in the window, which an honest relay
-// reaches by itself: on a 103-seat committee the second endorser block in a
-// minute already exceeds voteVerificationMaxPerPeer. Charging it per message
-// dropped every later vote from the connection and left those endorser
-// blocks short of quorum. The process-wide unit is kept, so
-// voteVerificationMaxProcess still bounds all verification work, verified or
-// not, and the per-peer limit still bounds signatures that fail.
+// creditVerifiedVote returns the per-peer verification unit of a prototype
+// or CIP-0164 vote that verified and was stored by insertVote. Such a vote's
+// slot comes from an observed announcement and each vote id is stored at most
+// once per voteStoreTTL, so one connection's refunds are bounded by the
+// committee size times the announcements in the window. The process-wide unit
+// is kept. Legacy votes name their own slot and are never credited.
 func (m *VoteManager) creditVerifiedVote(vote resolvedVote) {
 	id := lcommon.LeiosVoteId{SlotNo: vote.slotNo, VoterId: vote.voterId}
 	m.mu.Lock()
@@ -2312,7 +2300,6 @@ func (m *VoteManager) HandleLegacyVote(
 	); err != nil {
 		return m.rejectIncomingVote(connKey, "signature", vote, err)
 	}
-	m.creditVerifiedVote(vote)
 	const verified = true
 	m.insertVote(
 		connKey,
@@ -2424,7 +2411,6 @@ func (m *VoteManager) handleResolvedPrototypeVote(
 	); err != nil {
 		return m.rejectIncomingVote(connKey, "signature", resolved, err)
 	}
-	m.creditVerifiedVote(resolved)
 	const verified = true
 	inserted := m.insertVote(
 		connKey,
@@ -2443,6 +2429,7 @@ func (m *VoteManager) handleResolvedPrototypeVote(
 	// other peers instead of stopping it at the connection that delivered
 	// it, without re-broadcasting a resubmission or an equivocation attempt.
 	if inserted {
+		m.creditVerifiedVote(resolved)
 		m.eventBus.Publish(VoteReceivedEventType, event.NewEvent(
 			VoteReceivedEventType,
 			VoteReceivedEvent{Vote: vote, OriginConnKey: connKey},

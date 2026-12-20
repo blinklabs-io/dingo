@@ -195,7 +195,7 @@ func TestVoteManagerAdmitsFullCommitteeVotesForSeveralEndorserBlocksPerWindow(
 
 // TestVoteManagerPeerBudgetStillBoundsFailedVerifications proves the per-peer
 // budget still limits the signature checks a hostile connection can cause
-// once its valid votes no longer count against it: after relaying a full
+// once its stored votes no longer count against it: after relaying a full
 // committee's valid votes for four endorser blocks, the connection repeats a
 // vote whose signature fails. Only voteVerificationMaxPerPeer copies reach
 // BLS in the window; the rest are dropped at admission, and another
@@ -220,17 +220,23 @@ func TestVoteManagerPeerBudgetStillBoundsFailedVerifications(t *testing.T) {
 		// The id is never stored, so each copy passes the dedup check and
 		// would be verified again without the budget. The invalid-vote
 		// strikes report ErrPeerMisbehavior after voteInvalidPeerLimit
-		// failures; the loop keeps sending, as a connection would whose
-		// strikes are not tracked (strike map at capacity), to show the
-		// budget is the bound that still holds.
+		// failures. The loop ignores that error and keeps sending, so the
+		// per-peer budget, not the strike limit, bounds the signature checks.
 		target := elections[4]
 		bad := fixture.makePrototypeVote(t, 0, elections[0].rbHash)
 		bad.AnnouncingRbHash = target.rbHash
 		const attempts = 3 * voteVerificationMaxPerPeer
-		for range attempts {
+		for idx := range attempts {
 			err := fixture.mgr.HandlePrototypeVote("hostile", bad)
-			if err != nil {
-				require.ErrorIs(t, err, ErrPeerMisbehavior)
+			switch {
+			case idx < voteInvalidPeerLimit-1:
+				require.NoError(t, err, "failure %d is below the strike limit", idx+1)
+			case idx < voteVerificationMaxPerPeer:
+				require.ErrorIs(t, err, ErrPeerMisbehavior,
+					"failure %d reaches the strike limit", idx+1)
+			default:
+				// An admission drop verifies nothing and adds no strike.
+				require.NoError(t, err, "attempt %d is dropped at admission", idx+1)
 			}
 		}
 		assert.Equal(t, float64(voteVerificationMaxPerPeer),
@@ -248,5 +254,107 @@ func TestVoteManagerPeerBudgetStillBoundsFailedVerifications(t *testing.T) {
 		assert.Equal(t, float64(voteVerificationMaxPerPeer+1),
 			fixture.rejectedSignatures(),
 			"another connection's failed vote still reaches verification")
+	})
+}
+
+// TestVoteManagerChargesLegacyVotesToPeerBudget pins the per-peer bound on
+// legacy votes. A legacy vote names its own slot and endorser block, so it is
+// not tied to an observed announcement and its valid signatures are not
+// bounded by the elections in the window: one connection holding seat keys
+// could otherwise mint distinct verifiable votes for every slot in the
+// acceptance window. Each legacy vote therefore keeps its per-peer unit even
+// when it verifies and is stored; only voteVerificationMaxPerPeer are
+// accepted per window from one connection, and another connection is still
+// admitted.
+func TestVoteManagerChargesLegacyVotesToPeerBudget(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		fixture := newManagerFixture(
+			t,
+			withLargeCommittee(budgetTestCommitteeSize),
+			currentVoteSlot(500),
+			withVoteRejectionMetrics,
+		)
+		ebHash := lcommon.NewBlake2b256([]byte("legacy-budget-eb"))
+		const slots = 3
+		require.Greater(t, slots*budgetTestCommitteeSize,
+			voteVerificationMaxPerPeer,
+			"the scenario must exceed the per-peer budget")
+		ids := make([]lcommon.LeiosVoteId, 0, slots*budgetTestCommitteeSize)
+		for slot := uint64(500); slot < 500+slots; slot++ {
+			for _, member := range fixture.members {
+				require.NoError(t, fixture.mgr.HandleLegacyVote(
+					"seat-holder",
+					fixture.makeVote(t, member.VoterId, slot, ebHash),
+				))
+				ids = append(ids, lcommon.LeiosVoteId{
+					SlotNo: slot, VoterId: member.VoterId,
+				})
+			}
+		}
+		assert.Len(t, fixture.retainedVotes(ids), voteVerificationMaxPerPeer,
+			"one connection's legacy votes stay bounded by the per-peer budget")
+		assert.Equal(t,
+			float64(len(ids)-voteVerificationMaxPerPeer),
+			fixture.rejectedAdmissions())
+		assert.Zero(t, fixture.rejectedSignatures())
+
+		other := lcommon.LeiosVoteId{SlotNo: 500 + slots, VoterId: 0}
+		require.NoError(t, fixture.mgr.HandleLegacyVote(
+			"other",
+			fixture.makeVote(t, other.VoterId, other.SlotNo, ebHash),
+		))
+		assert.Len(t, fixture.retainedVotes([]lcommon.LeiosVoteId{other}), 1,
+			"another connection's legacy vote is still admitted")
+	})
+}
+
+// TestVoteManagerKeepsPeerUnitWhenVerifiedVoteIsNotStored covers a prototype
+// vote whose signature verifies but which insertVote refuses because its
+// announcement was removed after the vote was resolved (as a rollback does
+// while the signature is checked outside the lock). The vote is not stored,
+// so a copy passes the dedup check again; it must keep its per-peer unit, or
+// one connection could repeat the verification without limit. After
+// voteVerificationMaxPerPeer such attempts the connection is dropped at
+// admission.
+func TestVoteManagerKeepsPeerUnitWhenVerifiedVoteIsNotStored(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		fixture := newManagerFixture(
+			t,
+			currentVoteSlot(500),
+			withVoteRejectionMetrics,
+		)
+		rbHash := lcommon.NewBlake2b256([]byte("removed-announcement-rb"))
+		ebHash := lcommon.NewBlake2b256([]byte("removed-announcement-eb"))
+		fixture.mgr.ObserveAnnouncement(500, rbHash, ebHash)
+		fixture.mgr.mu.Lock()
+		record, ok := fixture.mgr.announcements[rbHash]
+		require.True(t, ok)
+		delete(fixture.mgr.announcements, rbHash)
+		fixture.mgr.mu.Unlock()
+
+		voterID := fixture.members[0].VoterId
+		vote := fixture.makePrototypeVote(t, voterID, rbHash)
+		id := lcommon.LeiosVoteId{SlotNo: record.slot, VoterId: voterID}
+		for idx := range voteVerificationMaxPerPeer {
+			require.NoError(t, fixture.mgr.handleResolvedPrototypeVote(
+				"relay", vote, record,
+			))
+			require.Zero(t, fixture.rejectedAdmissions(),
+				"attempt %d is within the per-peer budget", idx+1)
+		}
+		require.Empty(t, fixture.retainedVotes([]lcommon.LeiosVoteId{id}),
+			"insertVote must refuse a vote whose announcement is gone")
+		require.Zero(t, fixture.rejectedSignatures(),
+			"every attempt verified")
+
+		require.NoError(t, fixture.mgr.handleResolvedPrototypeVote(
+			"relay", vote, record,
+		))
+		assert.Equal(t, float64(1), fixture.rejectedAdmissions(),
+			"a verified vote that was not stored must not return its unit")
 	})
 }

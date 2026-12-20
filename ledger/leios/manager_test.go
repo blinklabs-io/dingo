@@ -3259,9 +3259,11 @@ func TestVoteManagerBoundsPrototypeSignatureVerificationPerPeer(t *testing.T) {
 		const voterID = 3
 		fixture := newManagerFixture(t, currentVoteSlot(500), withVoteRejectionMetrics)
 		ebHash := lcommon.NewBlake2b256([]byte("prototype-budget-eb"))
-		// Spend conn-a's budget on verifications that did not end in a
-		// verified vote; a verified vote returns its unit (see
-		// TestVoteManagerAdmitsFullCommitteeVotesForSeveralEndorserBlocksPerWindow).
+		// Consume conn-a's admission units directly: reserve and release
+		// verification without verifying or storing a vote. A stored
+		// prototype vote returns its unit (see
+		// TestVoteManagerAdmitsFullCommitteeVotesForSeveralEndorserBlocksPerWindow),
+		// so stored votes would not fill the budget.
 		for idx := range voteVerificationMaxPerPeer {
 			vote := resolvedVote{
 				slotNo: uint64(10_000 + idx), voterId: uint64(idx),
