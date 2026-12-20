@@ -696,6 +696,53 @@ func cloneAppliedTx(at appliedTx) appliedTx {
 	return ret
 }
 
+// newAppliedTx reads a validated transaction's overlay effects without
+// changing any overlay, and reports whether it has reward-account effects.
+// cbor must be the pool entry's retained CBOR; the record shares it rather
+// than copying.
+func newAppliedTx(
+	hash string,
+	txType uint,
+	tx lcommon.Transaction,
+	cbor []byte,
+) (appliedTx, bool) {
+	changesState := utxoref.ChangesState(tx)
+
+	// Consumed is the consensus spent set: regular inputs for valid
+	// transactions and collateral for phase-2-invalid transactions. Using
+	// Inputs here would incorrectly reserve an input the ledger does not spend.
+	inputs := tx.Consumed()
+	consumed := make([]utxoref.Key, 0, len(inputs))
+	for _, input := range inputs {
+		consumed = append(consumed, utxoref.ForInput(input))
+	}
+
+	created := make(map[utxoref.Key]lcommon.Utxo)
+	for _, utxo := range tx.Produced() {
+		created[utxoref.ForUtxo(utxo)] = utxo
+	}
+
+	// If the transaction changes ledger state beyond UTxOs, then its CBOR is
+	// kept, so that the state overlay can be rebuilt from survivors.
+	var (
+		stateCbor []byte
+		stateType uint
+	)
+	if changesState {
+		stateCbor = cbor
+		stateType = txType
+	}
+
+	return appliedTx{
+		hash:      hash,
+		txType:    txType,
+		consumed:  consumed,
+		created:   created,
+		stateCbor: stateCbor,
+		stateType: stateType,
+	}, changesState
+}
+
 // recordMutationLocked appends an ordered mutation for an active rebuild.
 // The caller must hold mutationMutex and must invoke this only after the live
 // pool and overlay mutation has committed.
@@ -763,29 +810,22 @@ func (o *utxoOverlay) applyTx(
 	tx lcommon.Transaction,
 	cbor []byte,
 ) {
-	at := appliedTx{
-		hash:    hash,
-		txType:  txType,
-		created: make(map[utxoref.Key]lcommon.Utxo),
+	o.addApplied(newAppliedTx(hash, txType, tx, cbor))
+}
+
+// addApplied adds effects that newAppliedTx read to the overlay. It reads
+// nothing from the transaction, so that a commit which reads the effects
+// first cannot panic part-way through its writes on a malformed transaction.
+func (o *utxoOverlay) addApplied(at appliedTx, changesState bool) {
+	if changesState {
+		o.accounts.ApplyEncoded(at.txType, at.stateCbor)
 	}
-	if utxoref.ChangesState(tx) {
-		at.stateCbor = cbor
-		at.stateType = txType
-		o.accounts.ApplyEncoded(txType, cbor)
-	}
-	// Consumed is the consensus spent set: regular inputs for valid
-	// transactions and collateral for phase-2-invalid transactions. Using
-	// Inputs here would incorrectly reserve an input the ledger does not spend.
-	for _, input := range tx.Consumed() {
-		key := utxoref.ForInput(input)
+
+	for _, key := range at.consumed {
 		o.consumed[key] = struct{}{}
-		at.consumed = append(at.consumed, key)
 	}
-	for _, utxo := range tx.Produced() {
-		key := utxoref.ForUtxo(utxo)
-		o.created[key] = utxo
-		at.created[key] = utxo
-	}
+
+	maps.Copy(o.created, at.created)
 	o.applied = append(o.applied, at)
 }
 
@@ -3402,6 +3442,13 @@ func (m *Mempool) addTransactionAttempt(
 			return err
 		}
 
+		// The transaction's effects are read before the commit, so that a
+		// panic in its reads happens before the commit evicts or reserves
+		// anything: a recovered panic then leaves no input reserved and no
+		// transaction evicted for an admission that never happened.
+		txCbor := slices.Clone(txBytes)
+		at, changesState := newAppliedTx(txHash, txType, tmpTx, txCbor)
+
 		committed, err := commitIfCurrent(func() error {
 			m.Lock()
 			m.consumersMutex.Lock()
@@ -3412,8 +3459,7 @@ func (m *Mempool) addTransactionAttempt(
 			if needsEviction {
 				evictedEvents = m.evictOldestLocked(targetBytes, observations)
 			}
-			txCbor := slices.Clone(txBytes)
-			m.overlay.applyTx(txHash, txType, tmpTx, txCbor)
+			m.overlay.addApplied(at, changesState)
 			added := cloneAppliedTx(m.overlay.applied[len(m.overlay.applied)-1])
 			if m.dag != nil {
 				applied := m.overlay.applied[len(m.overlay.applied)-1]
@@ -4512,7 +4558,9 @@ func (m *Mempool) evictOldestLocked(
 // of crashing the node. The usual cause is a ledger rule or Plutus evaluation
 // bug, but it covers everything fn runs, the pool's own install step in a
 // commit callback included. Deferred frames inside fn unwind first,
-// releasing any locks and overlay state they took.
+// releasing any locks they took. Nothing is rolled back: an admission reads
+// everything from the transaction before its commit callback writes, so that
+// a panic in those reads leaves the pool unchanged.
 //
 // completed, not recover()'s result, decides whether fn panicked: recover
 // returns nil for panic(nil) under GODEBUG=panicnil=1, which would otherwise

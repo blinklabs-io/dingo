@@ -16,6 +16,7 @@ package mempool
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"slices"
@@ -138,6 +139,127 @@ func (tx *producedPanicTx) Produced() []lcommon.Utxo {
 	}
 
 	return tx.Transaction.Produced()
+}
+
+// producedReadValidator accepts every transaction and hands the pool a
+// translated transaction that counts its produced-outputs reads, and panics
+// on one of them when panicAt is set, as a ledger bug in an output decode
+// would.
+type producedReadValidator struct {
+	*mockValidator
+
+	// panicAt is the produced-outputs read, counted from 1, that panics; 0
+	// means none does.
+	panicAt atomic.Int32
+
+	// reads counts the produced-outputs reads of the last translated
+	// transaction.
+	reads atomic.Int32
+}
+
+func (v *producedReadValidator) TranslateSubmittedTx(
+	tx gledger.Transaction,
+) (gledger.Transaction, error) {
+	v.reads.Store(0)
+
+	return &countedProducedTx{Transaction: tx, validator: v}, nil
+}
+
+// ValidateTxWithOverlay refuses a transaction spending an input a pending
+// transaction already consumes, as the ledger's double-spend rule does, so
+// that an input the pool left reserved shows as a refused resubmission.
+func (v *producedReadValidator) ValidateTxWithOverlay(
+	tx gledger.Transaction,
+	consumed map[utxoref.Key]struct{},
+	_ map[utxoref.Key]lcommon.Utxo,
+	_ *utxoref.StateOverlay,
+) error {
+	for _, input := range tx.Consumed() {
+		if _, ok := consumed[utxoref.ForInput(input)]; ok {
+			return fmt.Errorf("input %s already spent", input.String())
+		}
+	}
+
+	return v.ValidateTx(tx)
+}
+
+// countedProducedTx is a transaction whose Produced calls its validator
+// counts.
+type countedProducedTx struct {
+	gledger.Transaction
+
+	// validator counts the reads and says which one panics.
+	validator *producedReadValidator
+}
+
+func (tx *countedProducedTx) Produced() []lcommon.Utxo {
+	if tx.validator.reads.Add(1) == tx.validator.panicAt.Load() {
+		panic("produced outputs read panics")
+	}
+
+	return tx.Transaction.Produced()
+}
+
+// A panic on an admission's last produced-outputs read, the one that builds
+// its pool record, must leave the pool as it was: the call returns
+// ErrValidationPanic, nothing is admitted, and the same transaction is
+// admitted when resubmitted, so that its inputs were not left reserved.
+func TestAdmissionPanicOnLastOutputReadLeavesPoolUnchanged(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	era := uint(conway.EraIdConway)
+	txBytes := getTestTxBytes(t)
+	newPool := func(v TxValidator) *Mempool {
+		return newTestMempoolWithValidator(t, v)
+	}
+	probe := admitProbe(t, newPool)
+
+	v := &producedReadValidator{mockValidator: newMockValidator()}
+	v.panicAt.Store(probe.reads)
+	m := newPool(v)
+
+	var err error
+	recovered := callRecovering(func() { err = m.AddTransaction(ctx, era, txBytes) })
+	require.Nil(t, recovered, "admission panic escaped AddTransaction")
+	require.ErrorIs(t, err, ErrValidationPanic)
+	require.Empty(t, m.Transactions(), "a panicking admission was admitted")
+
+	v.panicAt.Store(0)
+	require.NoError(
+		t,
+		m.AddTransaction(ctx, era, txBytes),
+		"resubmit after a recovered admission panic",
+	)
+	require.Len(t, m.Transactions(), 1)
+	require.NoError(t, m.Stop(ctx))
+}
+
+// A panic on the last produced-outputs read of an admission that evicts must
+// evict nothing, so that a transaction the pool never admitted does not cost
+// the pool the transactions it would have displaced.
+func TestAdmissionPanicOnLastOutputReadEvictsNothing(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	newPool := func(v TxValidator) *Mempool {
+		return newEvictingMempool(t, v)
+	}
+	probe := admitProbe(t, newPool)
+	require.Less(t, probe.pooled, 5, "a clean admission did not evict")
+
+	v := &producedReadValidator{mockValidator: newMockValidator()}
+	v.panicAt.Store(probe.reads)
+	m := newPool(v)
+
+	var err error
+	recovered := callRecovering(func() {
+		err = m.AddTransaction(ctx, uint(conway.EraIdConway), getTestTxBytes(t))
+	})
+	require.Nil(t, recovered, "admission panic escaped AddTransaction")
+	require.ErrorIs(t, err, ErrValidationPanic)
+	require.Len(t, m.Transactions(), 4, "a panicking admission evicted")
+	require.NoError(t, m.Stop(ctx))
 }
 
 // A CapacityFunc panic, recovered by an API handler as net/http recovers
@@ -578,6 +700,58 @@ func clearOverlay(t *testing.T, m *Mempool) {
 		defer cancel()
 		require.NoError(t, m.Stop(ctx))
 	})
+}
+
+// probeResult is what one clean admission into a fresh pool shows.
+type probeResult struct {
+	// reads is the number of produced-outputs reads the admission made.
+	reads int32
+
+	// pooled is the number of transactions the pool held afterwards.
+	pooled int
+}
+
+// admitProbe admits the test transaction into a pool newPool builds with a
+// read-counting validator, so that a test can panic on the admission's last
+// produced-outputs read whatever the number of reads before it.
+func admitProbe(t *testing.T, newPool func(TxValidator) *Mempool) probeResult {
+	t.Helper()
+
+	ctx := context.Background()
+	v := &producedReadValidator{mockValidator: newMockValidator()}
+	m := newPool(v)
+	require.NoError(t, m.AddTransaction(ctx, uint(conway.EraIdConway), getTestTxBytes(t)))
+
+	pooled := len(m.Transactions())
+	require.NoError(t, m.Stop(ctx))
+
+	return probeResult{
+		reads:  v.reads.Load(),
+		pooled: pooled,
+	}
+}
+
+// newEvictingMempool builds a pool with validator v holding four 100-byte
+// transactions, 400 of its 1000 bytes with the eviction watermark at half,
+// so that admitting the test transaction evicts from the pool's front.
+func newEvictingMempool(t *testing.T, v TxValidator) *Mempool {
+	t.Helper()
+
+	m, err := newTestFIFOMempool(MempoolConfig{
+		Logger:             slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		EventBus:           event.NewEventBus(nil, nil),
+		PromRegistry:       prometheus.NewRegistry(),
+		Validator:          v,
+		MempoolCapacity:    1000,
+		EvictionWatermark:  0.50,
+		RejectionWatermark: 0.90,
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.Start(context.Background()))
+
+	addMockTransactionsOfSize(t, m, 4, 100)
+
+	return m
 }
 
 // callRecovering runs call and returns the value of any panic it raised,
