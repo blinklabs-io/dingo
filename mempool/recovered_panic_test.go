@@ -448,9 +448,12 @@ func TestMempool_OverlayReadPanicFreesPool(t *testing.T) {
 	require.NoError(t, m.Stop(context.Background()))
 }
 
-// A panic in the rebuild's catch-up window, which holds mutationMutex,
-// recovered by its caller, must leave it free: the rebuild returns and the
-// next submit returns.
+// A panic in the rebuild's snapshot check, which its commit runs while it
+// holds mutationMutex, recovered by its caller, must leave it free: the
+// rebuild returns and the next submit returns.
+//
+// The catch-up read before the commit (readCatchupWindow, readLiveOrder)
+// calls no validator code, so this test does not reach its defers.
 func TestMempool_CatchupPanicDoesNotBlockNextSubmit(t *testing.T) {
 	t.Parallel()
 
