@@ -41,9 +41,41 @@ func TestImportPreparedLedgerStateRefusesRedelegatedGenesisKeys(t *testing.T) {
 	// A nil database and node config: the refusal must come before either is
 	// touched.
 	_, _, err := importPreparedLedgerState(
-		context.Background(), nil, slog.Default(), nil, &BootstrapResult{}, prepared,
-		false, nil, nil,
+		context.Background(), nil, slog.Default(), nil, &BootstrapResult{},
+		prepared, false, nil, nil,
 	)
 	require.ErrorIs(t, err, ledgerstate.ErrPreConwaySnapshotUnsupported)
 	require.ErrorContains(t, err, "genesis delegates differ")
+}
+
+// A node-managed snapshot restore refuses a Babbage state whose genesis
+// delegates are not the Shelley genesis ones before its first write, as it
+// refuses any other unimportable pre-Conway state, so no interrupted restore
+// is left for the next start to resume.
+func TestSnapshotBackfillRefusesRedelegatedGenesisKeysBeforeWriting(
+	t *testing.T,
+) {
+	t.Parallel()
+	opts := v2FixtureOptions{
+		immutableFileNumber: 9,
+		validAllImmutables:  true,
+		chunkSlots:          snapshotChunkSlots,
+	}
+	chain := readStreamChain(t, opts)
+	ledger := chain.last[opts.immutableFileNumber]
+	opts.ancillaryLedgerState = babbageLedgerState(
+		t, ledger.Slot, ledger.Hash, true,
+	)
+	opts.ancillaryLedgerSlot = ledger.Slot
+	f := snapshotFixture{
+		v2Fixture: newV2Fixture(t, opts),
+		chain:     chain,
+		ledger:    ledger,
+	}
+	db := newSyncModeTestDB(t)
+
+	_, err := RunSnapshotBackfill(t.Context(), f.config(t, db, 150))
+	require.ErrorIs(t, err, ledgerstate.ErrPreConwaySnapshotUnsupported)
+	require.ErrorContains(t, err, "genesis delegates differ")
+	requireEmptyDB(t, db)
 }

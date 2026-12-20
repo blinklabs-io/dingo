@@ -236,10 +236,14 @@ func TestParseSnapshotDataRefusesBabbageWithPendingUpdate(t *testing.T) {
 	none := []any{uint64(0)}
 	empty := map[uint64]uint64{}
 	cases := map[string][3]any{
-		"current proposals":  {babbageUpdate(), empty, none},
-		"future proposals":   {empty, babbageUpdate(), none},
-		"definite future":    {empty, empty, []any{uint64(1), cbor.RawMessage(pp)}},
-		"potential future":   {empty, empty, []any{uint64(2), []any{cbor.RawMessage(pp)}}},
+		"current proposals": {babbageUpdate(), empty, none},
+		"future proposals":  {empty, babbageUpdate(), none},
+		"definite future": {
+			empty, empty, []any{uint64(1), cbor.RawMessage(pp)},
+		},
+		"potential future": {
+			empty, empty, []any{uint64(2), []any{cbor.RawMessage(pp)}},
+		},
 		"unknown future tag": {empty, empty, []any{uint64(9)}},
 	}
 	for name, c := range cases {

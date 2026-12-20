@@ -64,7 +64,9 @@ func preConwayDStateEffects(
 		return nil, fail("decoding CertState: %v", err)
 	}
 	if len(certState) != 2 {
-		return nil, fail("CertState has %d elements, expected 2", len(certState))
+		return nil, fail(
+			"CertState has %d elements, expected 2", len(certState),
+		)
 	}
 	ds, err := decodeRawArray(certState[1])
 	if err != nil {

@@ -1690,8 +1690,8 @@ func (cfg SyncConfig) keepsChunks(catchUp bool) bool {
 // ledger replay: only a pre-Conway state Dingo cannot import (Shelley through
 // Alonzo, or a Babbage one with a pending protocol-parameter update, pending
 // instantaneous rewards or genesis delegation, or re-delegated genesis
-// keys). The era is read after the import's own preparation checked a signed tree's
-// signature, and the replay trusts nothing from the state. Any other
+// keys). The era is read after the import's own preparation checked a signed
+// tree's signature, and the replay trusts nothing from the state. Any other
 // refusal (an unsafe path, a signature mismatch, a state past the ImmutableDB
 // tip that is not pre-Conway, no state at all) stays a failure, or planted
 // ancillary content could choose to skip its own verification. A catch-up or

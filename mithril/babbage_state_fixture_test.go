@@ -95,7 +95,8 @@ func babbageLedgerState(
 		require.NoError(t, err)
 		val, err := cbor.Encode([]any{babbageDelegate, babbageVRF})
 		require.NoError(t, err)
-		genDelegs = cbor.RawMessage(append(append([]byte{0xa1}, key...), val...))
+		entry := append(append([]byte{0xa1}, key...), val...)
+		genDelegs = cbor.RawMessage(entry)
 	}
 	dState, err := cbor.Encode([]any{
 		[]any{emptyMap, emptyMap},

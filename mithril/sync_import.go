@@ -499,8 +499,9 @@ func importPreparedLedgerState(
 	// through import, so the UTxO table and state are the checked files.
 	state := prepared.state
 
-	// The backstop for the callers that have no replay to fall back to: Sync
-	// checks right after preparing, where a refusal can still be replayed.
+	// The backstop for the re-import: Sync and the snapshot restore check
+	// right after preparing, before their first write, where a Sync refusal
+	// can still be replayed.
 	if err := requireGenesisDelegates(state, nodeCfg); err != nil {
 		return 0, nil, err
 	}

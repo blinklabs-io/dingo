@@ -562,8 +562,10 @@ state rather than infer success from a directory's presence.
 Mithril bootstrap authenticates an imported ledger state and establishes a
 trust boundary. Imported state must be complete for the supported era before
 network execution continues. A partially imported set is marked and cannot
-be served as a completed ledger state. When the snapshot's ledger state
-cannot be imported because its era is before Conway, a fresh
+be served as a completed ledger state. Conway and later states import, and
+so does a Babbage state holding no pending effect the import does not read.
+When the snapshot's ledger state cannot be imported because it is any other
+pre-Conway state, a fresh
 bootstrap rebuilds the ledger by replaying the snapshot's certified immutable
 files, as an ImmutableDB load does. The replay reads those files through the
 bootstrap's vetted directory handle, checked against their certified digests,
