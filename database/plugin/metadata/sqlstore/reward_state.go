@@ -16,11 +16,14 @@
 package sqlstore
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -1079,6 +1082,11 @@ func (s *Store) SaveRewardAccountOutputs(
 		latestIndex[key] = len(uniqueParams)
 		uniqueParams = append(uniqueParams, value)
 	}
+	// reward_account_output_credential_epoch leads with the credential and
+	// holds every earlier epoch. Inserting in its key order walks its leaf
+	// pages once instead of seeking one random page per row. Row IDs follow
+	// this order; readers that order by ID only need it stable.
+	slices.SortStableFunc(uniqueParams, compareRewardAccountOutputParams)
 	resolvedIDs := make(map[rewardAccountOutputKey]uint, len(uniqueParams))
 	err := s.withWriteTransaction(
 		txn,
@@ -1138,6 +1146,20 @@ func (s *Store) SaveRewardAccountOutputs(
 		outputs[index].ID = id
 	}
 	return nil
+}
+
+// compareRewardAccountOutputParams orders by the key of
+// idx_reward_account_output_credential_epoch.
+func compareRewardAccountOutputParams(
+	a, b sqlitequery.SaveRewardAccountOutputParams,
+) int {
+	return cmp.Or(
+		cmp.Compare(a.CredentialTag, b.CredentialTag),
+		bytes.Compare(a.StakingKey, b.StakingKey),
+		cmp.Compare(a.Epoch, b.Epoch),
+		bytes.Compare(a.PoolKeyHash, b.PoolKeyHash),
+		cmp.Compare(a.RewardType, b.RewardType),
+	)
 }
 
 type rewardAccountOutputKey struct {

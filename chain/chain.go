@@ -101,11 +101,13 @@ type Chain struct {
 	// its unlocked storage reads; a token observed mid-withdrawal cannot survive
 	// the completion bump performed before releasing the chain lock.
 	withdrawalGeneration atomic.Uint64
-	// blockWithdrawalGeneration advances alongside withdrawalGeneration, but
-	// only for operations that remove a block from the chain: rollbacks and the
-	// restores that undo a failed add. Clearing queued headers leaves it alone,
-	// so a membership read of a held block is not unsettled by an append that
-	// merely discards the header queue.
+	// blockWithdrawalGeneration advances alongside withdrawalGeneration for
+	// operations that remove a block from the chain: rollbacks and the restores
+	// that undo a failed add. A rollback to a queued header also advances it,
+	// because a trim of the header queue that keeps a stamped header's
+	// announcement must invalidate block stamps taken before the trim. A
+	// header-only append that merely discards the queue does not advance it, so
+	// a membership read of a held block is not unsettled by that append.
 	blockWithdrawalGeneration atomic.Uint64
 	lastCommonBlockIndex      uint64
 	id                        ChainId
@@ -1101,23 +1103,67 @@ func (c *Chain) addLocalBlock(
 }
 
 // AddLocalBlockIfHeaderCurrent adds a locally forged block only while the
-// crypto-verified header frontier still equals the selected block tip. The
-// check and block admission run under the same chain lock, so a peer header
-// cannot arrive between them and then be discarded by the local block.
+// crypto-verified header frontier equals the selected block tip, or is exactly
+// one block past it at a slot the local block has reached: a single peer block
+// whose body is still in flight, which the local block then competes with at
+// the same height. The check and block admission run under the same chain
+// lock, so a further peer header cannot arrive between them and then be
+// discarded by the local block. The frontier rule matches the forger's
+// headerFrontierInFlight, which this package cannot import.
+//
+// Admitting the local block discards the queued peer header, after which the
+// peer's body no longer fits the tip. The in-flight case therefore hands that
+// header to chain selection first: peerPreferred receives the queued peer
+// header and the local block, and reports whether chain selection strictly
+// prefers the peer. If it does, the local block is refused and the header
+// stays queued, so its body extends the chain when it arrives, and the
+// refusal also matches ErrLocalBlockNotPreferred. A nil peerPreferred refuses
+// the in-flight case. peerPreferred runs under the chain lock, so it must not
+// read the store or take other locks.
 func (c *Chain) AddLocalBlockIfHeaderCurrent(
 	ctx context.Context,
 	block ledger.Block,
+	peerPreferred func(ledger.BlockHeader, ledger.Block) bool,
 ) error {
-	return c.addLocalBlock(
+	// Set only inside the admit predicate, which runs synchronously on this
+	// goroutine under the chain lock.
+	lostSelection := false
+	err := c.addLocalBlock(
 		ctx, block,
 		func() bool {
 			headerTip, ok := c.verifiedHeaderTip()
-			return ok &&
-				headerTip.BlockNumber == c.currentTip.BlockNumber &&
+			if !ok {
+				return false
+			}
+			if headerTip.BlockNumber == c.currentTip.BlockNumber &&
 				headerTip.Point.Slot == c.currentTip.Point.Slot &&
-				bytes.Equal(headerTip.Point.Hash, c.currentTip.Point.Hash)
+				bytes.Equal(headerTip.Point.Hash, c.currentTip.Point.Hash) {
+				return true
+			}
+			if len(c.currentTip.Point.Hash) == 0 ||
+				headerTip.BlockNumber != c.currentTip.BlockNumber+1 ||
+				headerTip.Point.Slot <= c.currentTip.Point.Slot ||
+				headerTip.Point.Slot > block.SlotNumber() {
+				return false
+			}
+			// verifiedHeaderTip walked the queue from the selected tip, so
+			// the frontier one block past it is the first queued header.
+			peer := c.headers[0].header
+			if peerPreferred == nil || peer == nil {
+				return false
+			}
+			lostSelection = peerPreferred(peer, block)
+			return !lostSelection
 		},
 	)
+	if lostSelection && errors.Is(err, ErrBlockAddNotAdmitted) {
+		return fmt.Errorf(
+			"%w: %w",
+			ErrBlockAddNotAdmitted,
+			ErrLocalBlockNotPreferred,
+		)
+	}
+	return err
 }
 
 // AddLocalBlockDeferred adds a locally forged block exactly like AddLocalBlock
@@ -2559,7 +2605,7 @@ func (c *Chain) rollbackWithMutationBarrierHeld(
 			// to void it.
 			discarded := c.queuedHeaderHashes()[idx+1:]
 			dropped := len(discarded)
-			finishWithdrawal := c.beginWithdrawalLocked()
+			finishWithdrawal := c.beginBlockWithdrawalLocked()
 			c.setHeadersLocked(slices.Delete(c.headers, idx+1, len(c.headers)))
 			if dropped > 0 {
 				c.headerMutationGeneration++
@@ -2607,7 +2653,7 @@ func (c *Chain) rollbackWithMutationBarrierHeld(
 			// after it and leave the matched header itself queued.
 			discarded := c.queuedHeaderHashes()[idx+1:]
 			dropped := len(discarded)
-			finishWithdrawal := c.beginWithdrawalLocked()
+			finishWithdrawal := c.beginBlockWithdrawalLocked()
 			defer finishWithdrawal()
 			c.setHeadersLocked(slices.Delete(c.headers, idx+1, len(c.headers)))
 			// Those headers never become blocks, so any announcement

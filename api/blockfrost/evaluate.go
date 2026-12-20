@@ -22,10 +22,13 @@ import (
 	"errors"
 	"mime"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/blinklabs-io/dingo/ledger"
+	"github.com/blinklabs-io/dingo/ledger/eras"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/common/script"
 	"github.com/google/uuid"
 )
 
@@ -73,8 +76,8 @@ type TransactionEvaluationResult struct {
 	EvaluationResult TransactionEvaluationResponse `json:"EvaluationResult"`
 }
 
-// transactionEvaluationFailure is the result of an evaluation Ogmios refuses
-// for a reason other than a script failure.
+// transactionEvaluationFailure is the result of an evaluation Ogmios refuses,
+// keyed by the kind of failure.
 type transactionEvaluationFailure struct {
 	EvaluationFailure map[string]any `json:"EvaluationFailure"`
 }
@@ -361,6 +364,18 @@ func (b *Blockfrost) evaluateTransaction(
 			)
 			return
 		}
+		if failed, ok := errors.AsType[*eras.RedeemerEvaluationError](
+			err,
+		); ok {
+			writeJSON(
+				w,
+				http.StatusOK,
+				newTransactionEvaluationEnvelope(transactionEvaluationFailure{
+					EvaluationFailure: scriptFailures(failed),
+				}),
+			)
+			return
+		}
 		// A transaction that decoded but could not be evaluated is a
 		// different failure, and reporting it as malformed CBOR sends
 		// callers looking in the wrong place. Log the cause: it is the
@@ -460,4 +475,60 @@ func (b *Blockfrost) readEvaluationBody(
 		return nil, false
 	}
 	return body, true
+}
+
+// scriptFailures encodes the redeemers that failed evaluation as the Ogmios v5
+// EvaluationFailure Blockfrost relays: ScriptFailures keyed by each failed
+// redeemer's pointer, or CannotCreateEvaluationContext when the script
+// context itself could not be built, which no single redeemer owns.
+func scriptFailures(e *eras.RedeemerEvaluationError) map[string]any {
+	failures := make(map[string]any, len(e.Failures))
+	for _, f := range e.Failures {
+		if _, ok := errors.AsType[lcommon.ScriptContextConstructionError](
+			f.Err,
+		); ok {
+			return map[string]any{
+				"CannotCreateEvaluationContext": map[string]any{
+					"reason": f.Err.Error(),
+				},
+			}
+		}
+		pointer := redeemerPurpose(f.Key.Tag) + ":" +
+			strconv.FormatUint(uint64(f.Key.Index), 10)
+		failures[pointer] = []any{scriptFailure(pointer, f.Err)}
+	}
+	return map[string]any{"ScriptFailures": failures}
+}
+
+func scriptFailure(pointer string, err error) map[string]any {
+	if errors.Is(err, eras.ErrRedeemerScriptMissing) {
+		return map[string]any{
+			"missingRequiredScripts": map[string]any{
+				"missing":  []string{pointer},
+				"resolved": map[string]any{},
+			},
+		}
+	}
+	if e, ok := errors.AsType[eras.RedeemerInputNotScriptLockedError](
+		err,
+	); ok {
+		index := txInIndex(e.Input.Index())
+		return map[string]any{
+			"nonScriptInputReferencedByRedeemer": ogmiosTxIn{
+				TxID:  e.Input.Id().String(),
+				Index: &index,
+			},
+		}
+	}
+	if _, ok := errors.AsType[script.UnmatchedRedeemerError](err); ok {
+		return map[string]any{"extraRedeemers": []string{pointer}}
+	}
+	// Dingo's evaluator keeps no execution traces, so the list is empty
+	// rather than absent, as Ogmios always carries it.
+	return map[string]any{
+		"validatorFailed": map[string]any{
+			"error":  err.Error(),
+			"traces": []string{},
+		},
+	}
 }

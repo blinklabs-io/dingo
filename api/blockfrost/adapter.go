@@ -4032,21 +4032,47 @@ func costModelsNamed(models map[uint][]int64) *any {
 	if len(models) == 0 {
 		return nil
 	}
-	out := make(map[string]map[string]int64, len(models))
+	out := make(map[string]namedCostModel, len(models))
 	for version, model := range models {
-		names := costModelParamNames(version)
-		named := make(map[string]int64, len(model))
-		for i, value := range model {
-			if i < len(names) {
-				named[names[i]] = value
-			} else {
-				named[strconv.Itoa(i)] = value
-			}
+		out[plutusVersionName(version)] = namedCostModel{
+			names:  costModelParamNames(version),
+			values: model,
 		}
-		out[plutusVersionName(version)] = named
 	}
 	var result any = out
 	return &result
+}
+
+// namedCostModel is one language's cost model as a JSON object whose keys
+// keep the list order. A Go map would be encoded with sorted keys, and
+// clients that rebuild the list from the key order, as PyCardano does for
+// PlutusV2 and later when hashing script data, would get a different list.
+type namedCostModel struct {
+	names  []string
+	values []int64
+}
+
+func (m namedCostModel) MarshalJSON() ([]byte, error) {
+	buf := make([]byte, 0, len(m.values)*48)
+	buf = append(buf, '{')
+	for i, value := range m.values {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		name := strconv.Itoa(i)
+		if i < len(m.names) {
+			name = m.names[i]
+		}
+		key, err := json.Marshal(name)
+		if err != nil {
+			return nil, err
+		}
+		buf = append(buf, key...)
+		buf = append(buf, ':')
+		buf = strconv.AppendInt(buf, value, 10)
+	}
+	buf = append(buf, '}')
+	return buf, nil
 }
 
 func costModelParamNames(version uint) []string {
@@ -4990,7 +5016,7 @@ func (a *NodeAdapter) AddressTransactions(
 	ctx context.Context,
 	address string,
 	params TransactionRangeParams,
-) ([]AddressTransactionInfo, int, error) {
+) (_ []AddressTransactionInfo, _ int, err error) {
 	// A bare payment credential lists the transactions of every address
 	// carrying it, as Blockfrost's paymentCred does.
 	addr, isPaymentCred, err := a.parseQueryAddress(address)
@@ -4998,8 +5024,14 @@ func (a *NodeAdapter) AddressTransactions(
 		return nil, 0, err
 	}
 
+	txn, err := a.openRangeSnapshot(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer txn.Release()
+	defer finishRangeRead(ctx, txn, &err)
 	from, fromSatisfiable, err := a.resolveBlockRangeBound(
-		ctx, params.From, true,
+		ctx, txn, params.From, true,
 	)
 	if err != nil {
 		return nil, 0, fmt.Errorf(
@@ -5011,7 +5043,7 @@ func (a *NodeAdapter) AddressTransactions(
 		return []AddressTransactionInfo{}, 0, nil
 	}
 	to, toSatisfiable, err := a.resolveBlockRangeBound(
-		ctx, params.To, false,
+		ctx, txn, params.To, false,
 	)
 	if err != nil {
 		return nil, 0, fmt.Errorf(
@@ -5024,17 +5056,20 @@ func (a *NodeAdapter) AddressTransactions(
 	}
 
 	if isPaymentCred {
-		return a.paymentCredTransactions(ctx, addr, params.Pagination, from, to)
+		return a.paymentCredTransactions(
+			ctx, txn, addr, params.Pagination, from, to,
+		)
 	}
 	return a.exactAddressTransactions(
-		ctx, address, addr, params.Pagination, from, to,
+		ctx, txn, address, addr, params.Pagination, from, to,
 	)
 }
 
 // exactAddressTransactions pages the transactions of an exact address. Count
-// and page share one read transaction so they agree, and the page query is
-// skipped when the offset is at or past the total, since it can only return
-// no rows.
+// and page run in the caller's read transaction, the one that resolved the
+// range bounds, so they agree with each other and with those bounds. The page
+// query is skipped when the offset is at or past the total, since it can only
+// return no rows.
 //
 // The history is in a strict order, so a page nearer its far end is the same
 // rows as the page counted from that end in the opposite order, reversed.
@@ -5043,6 +5078,7 @@ func (a *NodeAdapter) AddressTransactions(
 // would otherwise read the whole history.
 func (a *NodeAdapter) exactAddressTransactions(
 	ctx context.Context,
+	txn *database.Txn,
 	address string,
 	addr lcommon.Address,
 	params PaginationParams,
@@ -5050,8 +5086,6 @@ func (a *NodeAdapter) exactAddressTransactions(
 	to *models.AddressTransactionPosition,
 ) ([]AddressTransactionInfo, int, error) {
 	db := a.db()
-	txn := db.Transaction(ctx, false)
-	defer txn.Release()
 	total, err := db.CountTransactionsByAddress(ctx, addr, from, to, txn)
 	if err != nil {
 		return nil, 0, fmt.Errorf(
@@ -5095,17 +5129,18 @@ func (a *NodeAdapter) exactAddressTransactions(
 }
 
 // paymentCredTransactions pages the transactions of a bare payment
-// credential. Count and page share one read transaction so they agree.
+// credential. Count and page run in the caller's read transaction, the one
+// that resolved the range bounds, so they agree with each other and with those
+// bounds.
 func (a *NodeAdapter) paymentCredTransactions(
 	ctx context.Context,
+	txn *database.Txn,
 	addr lcommon.Address,
 	params PaginationParams,
 	from *models.AddressTransactionPosition,
 	to *models.AddressTransactionPosition,
 ) ([]AddressTransactionInfo, int, error) {
 	db := a.db()
-	txn := db.Transaction(ctx, false)
-	defer txn.Release()
 	paymentKey := addr.PaymentKeyHash().Bytes()
 	total, err := db.CountTransactionsByPaymentKey(
 		ctx, paymentKey, from, to, txn,

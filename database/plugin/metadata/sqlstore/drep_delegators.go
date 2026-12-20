@@ -105,12 +105,10 @@ func removeAllDrepDelegators(
 	if err != nil {
 		return err
 	}
-	predicate := `EXISTS (
-    SELECT 1 FROM drep_delegator
+	predicate := `(account.credential_tag, account.staking_key) IN (
+    SELECT stake_credential_tag, stake_credential FROM drep_delegator
     WHERE drep_credential_tag = ? AND drep_credential = ?
       AND removed_slot IS NULL
-      AND account.credential_tag = drep_delegator.stake_credential_tag
-      AND account.staking_key = drep_delegator.stake_credential
 )`
 	if protocolMajor >= 10 {
 		// PV10 makes the reverse set equal to current vote delegations. Read
@@ -138,7 +136,13 @@ WHERE ` + predicate
 		return fmt.Errorf("record DRep delegator account clears: %w", err)
 	}
 	power := drepPowerFor(db)
-	affected, err := power.accountRefsWhere(ctx, db, predicate, drepTag, drepCredential)
+	affected, err := power.accountRefsWhere(
+		ctx,
+		db,
+		predicate,
+		drepTag,
+		drepCredential,
+	)
 	if err != nil {
 		return err
 	}

@@ -109,6 +109,8 @@ func ogmiosQueryName(query any) string {
 		return "point"
 	case *ledger.ChainDepNoncesQuery:
 		return "nonces"
+	case *ledger.RewardsProvenanceQuery:
+		return "provenance"
 	case *olocalstatequery.BlockQuery:
 		switch inner := q.Query.(type) {
 		case *olocalstatequery.HardForkQuery:
@@ -128,6 +130,16 @@ func ogmiosQueryName(query any) string {
 				return "pooldistr"
 			case *olocalstatequery.ShelleyNonMyopicMemberRewardsQuery:
 				return "nonmyopic"
+			case *olocalstatequery.ShelleyUtxoWholeQuery,
+				*olocalstatequery.ShelleyUtxoByTxinQuery,
+				*olocalstatequery.ShelleyUtxoByAddressQuery:
+				return "utxo"
+			case *olocalstatequery.ShelleyFilteredDelegationAndRewardAccountsQuery:
+				return "delegations"
+			case *olocalstatequery.ShelleyStakeDelegDepositsQuery:
+				return "deposits"
+			case *olocalstatequery.ShelleyFilteredVoteDelegateesQuery:
+				return "votedelegatees"
 			case *olocalstatequery.ShelleyStakePoolsQuery:
 				return "stakepools"
 			case *olocalstatequery.ShelleyStakePoolParamsQuery:

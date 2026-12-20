@@ -50,9 +50,11 @@ provides pluggable storage and client interfaces.
   queries (`queryLedgerState/protocolParameters`,
   `queryLedgerState/treasuryAndReserves`, `queryLedgerState/nonces`,
   `queryLedgerState/liveStakeDistribution`,
-  `queryLedgerState/projectedRewards`) and the stake pool queries
+  `queryLedgerState/projectedRewards`), the stake pool queries
   (`queryLedgerState/stakePools`, `queryLedgerState/stakePoolsPerformances`,
-  `queryLedgerState/operationalCertificates`) and the governance queries
+  `queryLedgerState/operationalCertificates`), the UTxO and reward account
+  queries (`queryLedgerState/utxo`, `queryLedgerState/rewardAccountSummaries`,
+  `queryLedgerState/rewardsProvenance`), and the governance queries
   (`queryLedgerState/constitution`, `queryLedgerState/constitutionalCommittee`,
   `queryLedgerState/governanceProposals`,
   `queryLedgerState/delegateRepresentatives`), answered from Conway on.

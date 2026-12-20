@@ -26,7 +26,6 @@ import (
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
-	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	olocalstatequery "github.com/blinklabs-io/gouroboros/protocol/localstatequery"
 	"github.com/stretchr/testify/require"
 )
@@ -347,10 +346,7 @@ func TestQueryStakePoolState_MatchesLedgerGolden(t *testing.T) {
 
 			ls := newStakePoolStateLedger(t)
 			placeStakePoolStateTip(t, ls, 160)
-			pp := &conway.ConwayProtocolParameters{}
-			pp.ProtocolVersion.Major = tc.protocolVersion
-			ls.currentPParams = pp
-			ls.publishSnapshotsLocked()
+			setProtocolMajorEra(t, ls, tc.protocolVersion)
 			seedGoldenStakePoolState(t, ls, withDelegators)
 			var pools [][]byte
 			for poolId := range withDelegators.Results {
@@ -371,7 +367,9 @@ func TestQueryStakePoolState_MatchesLedgerGolden(t *testing.T) {
 			} {
 				got, err := ls.Query(
 					t.Context(),
-					stakePoolStateQuery(c.includeDelegators, c.pools),
+					inLedgerEra(t, ls, stakePoolStateQuery(
+						c.includeDelegators, c.pools,
+					)),
 					QueryPoint{},
 				)
 				require.NoError(t, err, c.name)
@@ -419,10 +417,7 @@ func TestQueryStakePoolState_BlsKeyOnlyFromProtocolVersion12(t *testing.T) {
 	} {
 		ls := newStakePoolStateLedger(t)
 		placeStakePoolStateTip(t, ls, 160)
-		pp := &conway.ConwayProtocolParameters{}
-		pp.ProtocolVersion.Major = tc.protocolVersion
-		ls.currentPParams = pp
-		ls.publishSnapshotsLocked()
+		setProtocolMajorEra(t, ls, tc.protocolVersion)
 		seedGoldenStakePoolState(t, ls, golden)
 
 		got := runStakePoolState(

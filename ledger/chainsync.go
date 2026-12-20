@@ -3820,6 +3820,34 @@ func (ls *LedgerState) clearRollbackHistory() {
 	ls.rollbackCounts = nil
 }
 
+// rollbackOffersNoLongerChain reports whether a peer's rollback is one the
+// local chain should not follow: the target is a block on our primary chain
+// below the header tip, the node can apply the rollback within the security
+// parameter, and the peer advertises a tip whose block number is no higher
+// than ours. The advertised block number is trusted only in this direction;
+// a peer understating it keeps us on our own chain. A rollback the node
+// cannot cross keeps its own handling.
+func (ls *LedgerState) rollbackOffersNoLongerChain(
+	e ChainsyncEvent,
+	localTip ochainsync.Tip,
+) bool {
+	peerTip := e.Tip
+	if peerTip.Point.Slot == 0 && len(peerTip.Point.Hash) == 0 {
+		return false
+	}
+	if len(e.Point.Hash) == 0 || e.Point.Slot >= localTip.Point.Slot {
+		return false
+	}
+	if peerTip.BlockNumber > localTip.BlockNumber {
+		return false
+	}
+	onChain, err := ls.historicalPointOnPrimaryChain(e.Point, localTip)
+	if err != nil || !onChain {
+		return false
+	}
+	return ls.rollbackIsAppliable(e.Point)
+}
+
 func (ls *LedgerState) handleEventChainsyncRollback(
 	e ChainsyncEvent,
 	pending *pendingPublishes,
@@ -3881,6 +3909,25 @@ func (ls *LedgerState) handleEventChainsyncRollback(
 			"rollback to current tip is no-op, skipping",
 			"component", "ledger",
 			"slot", e.Point.Slot,
+			"connection_id", e.ConnectionId.String(),
+		)
+		return nil
+	}
+
+	// Praos never shrinks the selected chain because a peer rolled back. A
+	// peer that rolls back to an ancestor on our chain while advertising a
+	// tip no longer than ours offers nothing better, so applying its rollback
+	// would drop a preferred block (a slot-battle winner) and let a header
+	// replayed for the losing block extend the shortened chain. Keep the
+	// chain; headers the peer sends afterwards that do beat our tip are
+	// resolved as forks by tryResolveFork.
+	if ls.rollbackOffersNoLongerChain(e, localTip) {
+		ls.config.Logger.Debug(
+			"ignoring rollback from peer whose tip is no longer than ours",
+			"component", "ledger",
+			"slot", e.Point.Slot,
+			"local_tip_slot", localTip.Point.Slot,
+			"peer_tip_slot", e.Tip.Point.Slot,
 			"connection_id", e.ConnectionId.String(),
 		)
 		return nil

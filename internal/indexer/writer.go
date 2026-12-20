@@ -174,6 +174,7 @@ type Writer struct {
 	wake        chan struct{}
 	runMu       sync.Mutex
 	progress    func(indexerdb.Tip, ochainsync.Tip)
+	observe     func(indexerdb.Tip, ochainsync.Tip)
 	// ancestorLost is called when a rollback is refused with
 	// ErrNoRollbackAncestor.
 	ancestorLost func()
@@ -258,6 +259,15 @@ func (w *Writer) WithDeriver(d *Deriver) *Writer {
 // caught up, for lag reporting.
 func (w *Writer) WithProgress(fn func(indexerdb.Tip, ochainsync.Tip)) *Writer {
 	w.progress = fn
+	return w
+}
+
+// WithObserve sets a function called with the IndexerDB tip and the ledger tip
+// at the start of each step, before any work on a batch. Unlike WithProgress
+// it reports no movement, so it suits gauges that must not read as caught up
+// while the first batch is still being prepared.
+func (w *Writer) WithObserve(fn func(indexerdb.Tip, ochainsync.Tip)) *Writer {
+	w.observe = fn
 	return w
 }
 
@@ -431,6 +441,25 @@ func (w *Writer) CatchUp(ctx context.Context) error {
 	}
 }
 
+// ObserveTips reports the persisted tip against the ledger's to the observer
+// without indexing anything, so work that runs before the first pass shows
+// the lag the pass will close.
+func (w *Writer) ObserveTips(ctx context.Context) error {
+	if w.observe == nil {
+		return nil
+	}
+	tip, err := w.store.Tip(nil)
+	if err != nil {
+		return fmt.Errorf("read indexer tip: %w", err)
+	}
+	target, err := w.src.LedgerTip(ctx)
+	if err != nil {
+		return fmt.Errorf("read ledger tip: %w", err)
+	}
+	w.observe(tip, target)
+	return nil
+}
+
 // step indexes one batch and reports whether the IndexerDB is at the ledger's
 // tip.
 func (w *Writer) step(ctx context.Context) (bool, error) {
@@ -453,6 +482,12 @@ func (w *Writer) step(ctx context.Context) (bool, error) {
 	target, err := w.src.LedgerTip(ctx)
 	if err != nil {
 		return false, fmt.Errorf("read ledger tip: %w", err)
+	}
+	// Observe before any work on the batch: a pass that spends its first
+	// minutes in reward precomputation or an index rebuild would otherwise
+	// leave the lag gauges at their zero defaults, which read as caught up.
+	if w.observe != nil {
+		w.observe(tip, target)
 	}
 	if err := w.manageDeferredIndexes(ctx, tip, target); err != nil {
 		return false, err
