@@ -444,6 +444,11 @@ I tested the replay adapter separately across two real Preview boundaries
 with the bundled Alonzo fixtures. The public command accepts mainnet
 Conway only. A complete mainnet replay comparison remains outstanding.
 
+The [compact Conway experiment](conway-stake-study.md) measures the
+cost of sending only the evidence needed for stake, saving live outputs
+on the client and computing rewards one pool at a time. It explains
+what a smaller client would still have to verify.
+
 ### Standalone historical verifier
 
 Mainnet Shelley marks 209 through 211 have no pool performance reward
