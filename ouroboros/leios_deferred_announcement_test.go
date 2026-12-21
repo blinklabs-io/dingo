@@ -232,7 +232,7 @@ func TestDeferredLeiosAnnouncementRetryReportsFirstReception(t *testing.T) {
 	require.NoError(t, o.SetLeiosVotes(votes))
 	raw := headerFor(1)
 
-	first := time.Now().Add(-time.Hour)
+	first := time.Now().Add(-time.Minute)
 	require.Error(t, o.acceptLeiosAnnouncementAt(raw, "peer-a", true, nil, first))
 	// The same header offered again while deferred keeps the first stamp.
 	require.Error(t, o.acceptLeiosAnnouncementAt(
@@ -269,7 +269,7 @@ func TestLeiosAnnouncementDirectVerificationKeepsEarlierDeferredReception(
 	require.NoError(t, o.SetLeiosVotes(votes))
 	raw := headerFor(1)
 
-	first := time.Now().Add(-time.Hour)
+	first := time.Now().Add(-time.Minute)
 	require.Error(t, o.acceptLeiosAnnouncementAt(raw, "peer-a", true, nil, first))
 	announcementLedger.err = nil
 	require.NoError(t, o.acceptLeiosAnnouncement(raw, "peer-b"))
@@ -311,7 +311,7 @@ func TestDeferredLeiosAnnouncementRetryKeepsEntryWhileCopyValidates(
 			votes := &fakeLeiosVoteHandler{}
 			require.NoError(t, o.SetLeiosVotes(votes))
 			raw := headerFor(1)
-			first := time.Now().Add(-time.Hour)
+			first := time.Now().Add(-time.Minute)
 			require.Error(
 				t,
 				o.acceptLeiosAnnouncementAt(raw, "peer-a", true, nil, first),
@@ -354,7 +354,7 @@ func TestDeferredLeiosAnnouncementRetryReportsWhileArrivalUnreported(
 	votes := &fakeLeiosVoteHandler{}
 	require.NoError(t, o.SetLeiosVotes(votes))
 	raw := headerFor(1)
-	first := time.Now().Add(-time.Hour)
+	first := time.Now().Add(-time.Minute)
 	require.Error(t, o.acceptLeiosAnnouncementAt(raw, "peer-a", true, nil, first))
 	announcementLedger.err = nil
 	require.NoError(t, o.acceptLeiosAnnouncement(raw, "peer-b"))
