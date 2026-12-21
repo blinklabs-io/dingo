@@ -342,6 +342,7 @@ type Config struct {
 	inboundPruneAfter, inboundCooldown                                                  time.Duration
 	inboundDuplexOnlyForHot                                                             bool
 	maxConnectionsPerIP, maxInboundConns, maxNtCConns, maxNtCConnectionsPerIP           int
+	txSubmissionMaxPerSecond                                                            int
 	maxTrustedLocalNtCConns                                                             int
 	trustedNtCIdleTimeout                                                               time.Duration
 	genesisBootstrap                                                                    bool
@@ -1186,6 +1187,10 @@ func (c *Config) syncCompatFields() {
 	c.inboundHotScoreThreshold, c.inboundPruneAfter, c.inboundDuplexOnlyForHot, c.inboundCooldown = c.cfg.InboundHotScoreThreshold, c.cfg.InboundPruneAfter, c.cfg.InboundDuplexOnlyForHot, c.cfg.InboundCooldown
 	c.maxConnectionsPerIP, c.maxInboundConns = c.cfg.MaxConnectionsPerIP, c.cfg.MaxInboundConns
 	c.maxNtCConns, c.maxNtCConnectionsPerIP = c.cfg.MaxNtCConns, c.cfg.MaxNtCConnectionsPerIP
+	c.txSubmissionMaxPerSecond = internalconfig.DefaultTxSubmissionMaxPerSecond
+	if c.cfg.TxSubmissionMaxPerSecond != nil {
+		c.txSubmissionMaxPerSecond = *c.cfg.TxSubmissionMaxPerSecond
+	}
 	c.maxTrustedLocalNtCConns = c.cfg.MaxTrustedLocalNtCConns
 	c.trustedNtCIdleTimeout = c.cfg.TrustedNtCIdleTimeout
 	c.genesisBootstrap, c.genesisWindowSlots, c.genesisCorroborationPeers = c.cfg.GenesisBootstrap.Enabled, c.cfg.GenesisBootstrap.WindowSlots, c.cfg.GenesisBootstrap.CorroborationPeers
@@ -1944,6 +1949,20 @@ func WithMaxConnectionsPerIP(n int) ConfigOptionFunc {
 	return func(c *Config) {
 		if n > 0 {
 			c.cfg.MaxConnectionsPerIP = n
+		}
+	}
+}
+
+// WithTxSubmissionMaxPerSecond sets the per-peer rate of inbound TxSubmission
+// transaction offers; the limiter's burst is twice this. 0 disables the
+// limiter and negative values are ignored. Default: 100.
+func WithTxSubmissionMaxPerSecond(n int) ConfigOptionFunc {
+	return func(c *Config) {
+		if n >= 0 {
+			c.cfg.TxSubmissionMaxPerSecond = &n
+			// The runtime mirror is what newOuroborosConfig reads, and the
+			// option may be applied after NewConfig has synced it.
+			c.txSubmissionMaxPerSecond = n
 		}
 	}
 }

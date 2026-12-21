@@ -1290,6 +1290,43 @@ func TestBuildDingoConfigWiresOutboundSourcePort(t *testing.T) {
 		"the connection manager's source port must be the relay port")
 }
 
+// TestBuildDingoConfigWiresTxSubmissionMaxPerSecond pins the hop from the
+// loaded config to the built dingo.Config: unset takes the default, a set
+// rate is forwarded, and an explicit 0 (limiter off) is kept rather than
+// replaced by the default.
+func TestBuildDingoConfigWiresTxSubmissionMaxPerSecond(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		rate *int
+		want int
+	}{
+		{name: "unset", rate: nil, want: config.DefaultTxSubmissionMaxPerSecond},
+		{name: "set", rate: new(250), want: 250},
+		{name: "explicit zero", rate: new(0), want: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := &config.Config{TxSubmissionMaxPerSecond: tc.rate}
+			logger := slog.New(slog.NewTextHandler(new(bytes.Buffer), nil))
+			built := buildDingoConfig(
+				cfg, logger, nil, nil, false, dingo.StorageModeCore,
+				30*time.Second, chainsync.DefaultStallTimeout,
+				chainsync.HeaderSyncStrategyPrimary,
+			)
+			inner := reflect.ValueOf(built).FieldByName("cfg")
+			require.True(t, inner.IsValid(),
+				"dingo.Config has no cfg field; update this test")
+			got := inner.Elem().FieldByName("TxSubmissionMaxPerSecond")
+			require.False(t, got.IsNil(),
+				"built config must carry a rate")
+			require.Equal(t, int64(tc.want), got.Elem().Int())
+		})
+	}
+}
+
 // TestBuildDingoConfigForwardsScalarConfigFields is recurrence-prevention
 // coverage for the defect class of the block pipeline flags, not just the
 // single field it reported: buildDingoConfig hand-lists roughly 85 individual

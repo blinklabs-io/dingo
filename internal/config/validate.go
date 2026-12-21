@@ -790,6 +790,13 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 		c.LedgerUtxoBlockCacheSize, c.LedgerUtxoMemTableSize,
 	)...)
 
+	if c.TxSubmissionMaxPerSecond != nil && *c.TxSubmissionMaxPerSecond < 0 {
+		errs = append(errs, fmt.Errorf(
+			"invalid txSubmissionMaxPerSecond: %d (must be zero or positive)",
+			*c.TxSubmissionMaxPerSecond,
+		))
+	}
+
 	if c.TrustedNtCIdleTimeout < 0 {
 		errs = append(errs, fmt.Errorf(
 			"invalid trustedNtCIdleTimeout: %s (must be zero or positive)",
