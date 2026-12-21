@@ -176,6 +176,27 @@ func ExportStakeCheckpoint(
 	logger *slog.Logger,
 	w io.Writer,
 ) (stakeproof.CompactReceipt, error) {
+	return exportStake(ctx, cfg, logger, w, false)
+}
+
+// ExportStakeContinuation exports the applied state for consecutive
+// compact Conway transitions without consuming any new blocks.
+func ExportStakeContinuation(
+	ctx context.Context,
+	cfg *config.Config,
+	logger *slog.Logger,
+	w io.Writer,
+) (stakeproof.CompactReceipt, error) {
+	return exportStake(ctx, cfg, logger, w, true)
+}
+
+func exportStake(
+	ctx context.Context,
+	cfg *config.Config,
+	logger *slog.Logger,
+	w io.Writer,
+	continuous bool,
+) (stakeproof.CompactReceipt, error) {
 	var receipt stakeproof.CompactReceipt
 	if cfg.DatabasePath == "" {
 		return receipt, errors.New(
@@ -185,6 +206,10 @@ func ExportStakeCheckpoint(
 	err := LoadWithDB(ctx, cfg, logger, "", nil, func(opts *loadOptions) {
 		opts.exportStake = func(ls *ledger.LedgerState) error {
 			var err error
+			if continuous {
+				receipt, err = ls.WriteStakeContinuation(ctx, w)
+				return err
+			}
 			receipt.CompactPoint, receipt.Digest, err = ls.WriteCompactStakeCheckpoint(
 				ctx,
 				w,

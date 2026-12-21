@@ -84,6 +84,8 @@ const pruneEvery = 1000
 
 // Set is the live UTxO set in Badger. It implements ledger.UtxoSetWriter.
 type Set struct {
+	// A missing spend makes a private verifier's entire result unusable.
+	stakeProjection          bool
 	retainStakeDistributions bool
 	store                    *badgerutxo.Store
 	logger                   *slog.Logger
@@ -257,6 +259,10 @@ func (s *Set) DataBytes() int64 {
 
 // Open opens or creates the set in cfg.Dir.
 func Open(cfg Config) (*Set, error) {
+	return openSet(cfg, ledger.UtxoIndexBodies)
+}
+
+func openSet(cfg Config, indexer badgerutxo.Indexer) (*Set, error) {
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -277,7 +283,7 @@ func Open(cfg Config) (*Set, error) {
 		badgerutxo.WithAggregator(ledger.UtxoStakeOf),
 		badgerutxo.WithStakeKeyCodec(StakeKeyCodec),
 		badgerutxo.WithLogger(logger.With("component", "utxoset")),
-		badgerutxo.WithIndexer(ledger.UtxoIndexBodies),
+		badgerutxo.WithIndexer(indexer),
 		badgerutxo.WithMemTableSize(memTable),
 		badgerutxo.WithBlockCacheSize(blockCache),
 		badgerutxo.WithRetention(badgerutxo.Retention{
@@ -571,6 +577,13 @@ func (s *Set) ApplyLedgerChanges(
 		return nil
 	}
 	if len(res.Missing) > 0 || len(res.Duplicate) > 0 {
+		if s.stakeProjection {
+			return fmt.Errorf(
+				"stake replay: %d missing spends, %d duplicate outputs",
+				len(res.Missing),
+				len(res.Duplicate),
+			)
+		}
 		s.m.missing.Add(float64(len(res.Missing)))
 		s.m.duplicate.Add(float64(len(res.Duplicate)))
 		attrs := []any{

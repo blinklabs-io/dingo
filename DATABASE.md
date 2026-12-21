@@ -3487,6 +3487,22 @@ reconstruct them. Retaining marks alone cannot provide those inputs.
 The receipt binds the exact file bytes. This projection can verify one
 Conway mark and cannot restore a database. It creates no new store keys.
 
+With `--continuous` the export instead writes a versioned continuation.
+It streams live rows from the same pinned set. It replaces output CBOR
+with the coin and address needed to reproduce stake changes. It omits
+rollback journals, address and transaction indexes, historical governance
+query snapshots, old marks and old block nonces. It keeps the current
+epoch's nonce inputs and the last three pool marks. It also retains the
+ledger's reward inputs and block metadata for checking a late first block.
+The receipt hashes the compressed bytes. The client verifies that digest
+before decoding rows and checks the store format version. Use the same
+Dingo layout on both sides. This file cannot restore a node.
+
+`stakeproof compact-follow` loads the projection into a temporary unindexed
+set. The client stores projected blocks only during local replay. It
+exports the next state after the final crossing block. It deletes the
+scratch database on return. No live store keys or retention settings change.
+
 Producing a continuous link requires only retained blocks. The offline
 `dingo database follow-stake` command stages the full uncompressed Conway
 batch in a temporary file before opening the authenticated database copy.

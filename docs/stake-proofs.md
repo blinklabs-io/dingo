@@ -14,7 +14,7 @@ inputs are outside the distribution.
 
 To calculate the next Conway mark including rewards, see
 [the standalone verifier](#verify-one-conway-mark-with-a-compact-checkpoint).
-For multiple epochs see [Follow consecutive boundaries](#follow-consecutive-boundaries).
+For multiple epochs see [continuous compact verification](#continuous-compact-conway-verification).
 The bootstrap below describes the original `v1` proof.
 
 ## What the verifier must already know
@@ -424,10 +424,9 @@ Use standard Conway rules only. The implementation accepts Conway
 header versions 9 through 11 and reward inputs from protocol versions
 8 through 11. On mainnet the checkpoint epoch must be at least 507.
 The compact files are separate from `v1` proofs and full-state links.
-**This output cannot bootstrap another compact interval.** Retirement
-refunds, governance payouts, subsequent reward snapshots and the crossing
-block's effects must first be derived and carried forward. For consecutive
-Conway epochs use the [full-state verifier](#mainnet-conway).
+The single-mark command stops here. To resume from the crossing block
+use a [continuation checkpoint](#continuous-compact-conway-verification)
+from the start.
 
 ### Check the result
 
@@ -491,7 +490,82 @@ hash mismatch. It never needs a fresh trusted ledger digest between
 links. A new batch still requires a canonical end. An old checkpoint
 alone cannot establish chain selection or freshness.
 
-### Publish a link
+### Continuous compact Conway verification
+
+Start with an offline copy of an authenticated ledger. Export the
+checkpoint once with `Node.WriteStakeContinuation` or the command below.
+Keep the receipt locally. A client that already knows the correct digest
+can download the file from anywhere. A digest supplied by the file server
+alone cannot authenticate the bootstrap.
+
+```sh
+dingo database export-stake --continuous --network mainnet --data-dir "$copy" \
+    start.zst > trusted.json
+```
+
+For a checkpoint in epoch `E` the client needs the applied tip, network,
+genesis and protocol rules, live outputs including collateral, stake and
+reward balances, delegations, pools, deposits and pending retirements.
+It needs the reward inputs for future rounds including the marks from
+`E-2` through `E`, issuer counts, fees and pots. It also needs the current
+governance state including votes, pending enactments and return accounts.
+The checkpoint includes block metadata for nonces and the reward timing
+rules. A late first block can cause Dingo to repeat the previous round.
+The export preserves the earlier reward basis for this case. This is a
+sufficient set of inputs. The format also carries some internal Dingo
+history and requires compatible [storage layouts](../DATABASE.md).
+A single-mark checkpoint omits state needed for the next boundary.
+
+Operators serve the same `compact-link` files as above. Start each new
+link immediately after the preceding crossing block. On the client use
+`mainnet` for the bundled configuration or supply a trusted Cardano
+configuration file. Authenticate the last valid canonical crossing
+header of each batch independently. The verifier checks the chain of
+body and header hashes before replay. It relies on that chain for script
+and signature validity. It cannot determine the canonical chain itself.
+
+```sh
+digest=$(jq -r .digest trusted.json)
+./stakeproof compact-follow mainnet "$digest" start.zst "$end" next.zst \
+    first.link second.link > result.json
+jq '.distributions[] | {epoch, total, root}' result.json
+jq '.next' result.json > next.json
+./stakeproof compact-follow mainnet "$(jq -r .digest next.json)" next.zst \
+    "$later_end" later.zst third.link > later.json
+```
+
+The Go entry point is
+`continuous.Verify(ctx, cfg, checkpoint, digest, end, next, links...)`
+in `ledger/stakeproof/continuous`. It returns the ordered distributions
+and a receipt for the new file written to `next`. Each mark includes rewards
+and precedes pool retirement refunds, governance payouts and the crossing
+block's transactions. The returned state includes all of those effects.
+Keep the file and its local receipt together. The receipt's point is
+sufficient for a publisher to construct the next link. The digest
+identifies the exact file bytes. Only the distribution root is a Merkle
+commitment.
+
+The client needs temporary disk for a checked copy of the input, staged
+links and a private replay database. It writes a new checkpoint once per
+batch. The CLI refuses to overwrite an existing file. Discard partial Go
+output on error. Keep the previous state until success and retain an
+earlier checkpoint if a rollback is possible. Stop at an era change.
+
+To reproduce the two saved DevNet transitions from the repository root
+use the following command with a fresh output path. The supplied hashes
+are specific to this captured chain.
+
+```sh
+go build -o stakeproof ./ledger/stakeproof/cmd/stakeproof
+d=ledger/stakeproof/testdata
+digest=ade01acfd37a759479ce1465846b6d56f3aec00eb82f7f59f628460ac201b656
+end=b17a63e088164eafc75961feb4cd702215f6445e1ed42e185930b146500637af
+./stakeproof compact-follow "$d/continuous/config.json" "$digest" \
+    "$d/continuous/start.zst" "$end" next.zst \
+    "$d/devnet-3/link.zst" "$d/continuous/to-4.zst"
+```
+
+### Publish a full-state link
 
 Use `Node.WriteStakeLink(ctx, start, end, writer)` to stream a compressed
 link directly from retained canonical blocks. Discard partial output on
@@ -573,8 +647,8 @@ with the bundled Alonzo fixtures. The public command accepts mainnet
 Conway only. A complete mainnet replay comparison remains outstanding.
 
 The [compact Conway study](conway-stake-study.md) measures block evidence,
-client storage and reward calculation. It describes the additional state
-needed for a client to follow consecutive compact links.
+client storage and reward calculation. It also reports the cost of advancing
+a small DevNet checkpoint through two consecutive compact links.
 
 ### Standalone historical verifier
 

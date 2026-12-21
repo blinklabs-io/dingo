@@ -337,3 +337,31 @@ func TestCompactCommands(t *testing.T) {
 	require.Error(t, run(args, &out))
 	require.Empty(t, out.Bytes())
 }
+
+func TestCompactFollow(t *testing.T) {
+	t.Parallel()
+	const dir = "../../testdata/continuous/"
+	next := filepath.Join(t.TempDir(), "next.zst")
+	args := []string{
+		"compact-follow", dir + "config.json",
+		"ade01acfd37a759479ce1465846b6d56f3aec00eb82f7f59f628460ac201b656",
+		dir + "start.zst",
+		"b17a63e088164eafc75961feb4cd702215f6445e1ed42e185930b146500637af",
+		next, "../../testdata/devnet-3/link.zst", dir + "to-4.zst",
+	}
+	var out bytes.Buffer
+	require.Error(t, run(args[:7], &out))
+	require.NoFileExists(t, next)
+	require.Empty(t, out.Bytes())
+	require.NoError(t, run(args, &out))
+	var result struct {
+		Distributions []stakeproof.Distribution
+		Next          stakeproof.CompactReceipt
+	}
+	require.NoError(t, json.Unmarshal(out.Bytes(), &result))
+	require.Len(t, result.Distributions, 2)
+	require.Equal(t, uint64(5), result.Next.Target)
+	require.Equal(t, args[4], result.Next.Header.String())
+	require.FileExists(t, next)
+	require.Error(t, run(args, &out))
+}

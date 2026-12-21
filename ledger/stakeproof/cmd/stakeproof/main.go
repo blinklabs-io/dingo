@@ -30,6 +30,7 @@ import (
 const usage = `usage:
   stakeproof compact-link POINT.json BLOCKS END_HASH LINK
   stakeproof compact-verify DIGEST CHECKPOINT END_HASH LINK
+  stakeproof compact-follow CONFIG DIGEST CHECKPOINT END_HASH NEXT_CHECKPOINT LINK...
   stakeproof link POINT.json BLOCKS END_HASH LINK
   stakeproof follow BYRON_TIP END_HASH LINK...
   stakeproof checkpoint STATE.json
@@ -41,6 +42,8 @@ const usage = `usage:
 
 Obtain CHECKPOINT, BYRON_TIP and END_HASH independently of the proof provider.
 compact-verify calculates one Conway mark. Authenticate DIGEST independently.
+compact-follow needs an export-stake --continuous checkpoint and a local
+Cardano CONFIG file (or mainnet). Use the resulting next.digest to resume.
 follow handles Shelley marks 209 through 211. For Conway links use dingo database follow-stake.
 Use - for a JSON input on standard input.
 --headers writes separate framed headers on prove and reads them on verify.
@@ -86,6 +89,8 @@ func run(args []string, out io.Writer) error {
 	var expected stakeproof.Hash
 	var d stakeproof.Distribution
 	switch {
+	case len(args) >= 7 && args[0] == "compact-follow":
+		return followCompact(args[1:], out)
 	case len(args) == 5 && (args[0] == "link" || args[0] == "compact-link"):
 		return link(args[1:], args[0] == "compact-link")
 	case len(args) == 5 && args[0] == "compact-verify":

@@ -20,7 +20,9 @@ import (
 	"io"
 	"os"
 
+	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/ledger/stakeproof"
+	"github.com/blinklabs-io/dingo/ledger/stakeproof/continuous"
 )
 
 func link(args []string, compact bool) error {
@@ -122,4 +124,62 @@ func verifyCompact(args []string) (stakeproof.Distribution, error) {
 		end,
 		evidence,
 	)
+}
+
+func followCompact(args []string, out io.Writer) error {
+	var digest, end stakeproof.Hash
+	if err := digest.UnmarshalText([]byte(args[1])); err != nil {
+		return err
+	}
+	if err := end.UnmarshalText([]byte(args[3])); err != nil {
+		return err
+	}
+	var cfg *cardano.CardanoNodeConfig
+	var err error
+	if args[0] == "mainnet" {
+		cfg, err = cardano.NewCardanoNodeConfigFromEmbedFS(
+			cardano.EmbeddedConfigFS,
+			cardano.EmbeddedConfigPath("mainnet"),
+		)
+	} else {
+		cfg, err = cardano.NewCardanoNodeConfigFromFile(args[0])
+	}
+	if err != nil {
+		return err
+	}
+	checkpoint, err := os.Open(args[2]) //nolint:gosec // Local checkpoint path.
+	if err != nil {
+		return err
+	}
+	defer checkpoint.Close()
+	var links []io.Reader
+	for _, path := range args[5:] {
+		f, err := os.Open(path) //nolint:gosec // Local link paths.
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		links = append(links, f)
+	}
+	var result continuous.Result
+	_, err = publish(
+		args[4],
+		"",
+		func(dst, _ io.Writer) (stakeproof.Distribution, error) {
+			var e error
+			result, e = continuous.Verify(
+				context.Background(),
+				cfg,
+				checkpoint,
+				digest,
+				end,
+				dst,
+				links...)
+			return stakeproof.Distribution{}, e
+		},
+	)
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(out).Encode(result)
 }

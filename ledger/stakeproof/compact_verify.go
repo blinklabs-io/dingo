@@ -209,27 +209,7 @@ func readCompactLink(
 	end Hash,
 	visit visitBlock,
 ) error {
-	r, closeLink, err := openStream(contextReader{ctx, link})
-	if err != nil {
-		return err
-	}
-	defer closeLink()
-	var domain [len(compactLinkDomain)]byte
-	if _, err = io.ReadFull(r, domain[:]); err != nil {
-		return err
-	}
-	var at CompactPoint
-	if err = binary.Read(r, order, &at); err != nil {
-		return err
-	}
-	if string(domain[:]) != compactLinkDomain || at != expected {
-		return fmt.Errorf("%w: wrong compact link", ErrInvalid)
-	}
-	profile, err := at.profile()
-	if err != nil {
-		return err
-	}
-	next, err := walkInterval(ctx, r, at.Point, nil, visit, profile)
+	next, err := walkCompactLink(ctx, link, expected, visit)
 	if err != nil {
 		return err
 	}
@@ -237,6 +217,41 @@ func readCompactLink(
 		return fmt.Errorf("%w: wrong compact endpoint", ErrInvalid)
 	}
 	return nil
+}
+
+func walkCompactLink(
+	ctx context.Context,
+	link io.Reader,
+	expected CompactPoint,
+	visit visitBlock,
+) (CompactPoint, error) {
+	r, closeLink, err := openStream(contextReader{ctx, link})
+	if err != nil {
+		return CompactPoint{}, err
+	}
+	defer closeLink()
+	var domain [len(compactLinkDomain)]byte
+	if _, err = io.ReadFull(r, domain[:]); err != nil {
+		return CompactPoint{}, err
+	}
+	var at CompactPoint
+	if err = binary.Read(r, order, &at); err != nil {
+		return CompactPoint{}, err
+	}
+	if string(domain[:]) != compactLinkDomain || at != expected {
+		return CompactPoint{}, fmt.Errorf("%w: wrong compact link", ErrInvalid)
+	}
+	profile, err := at.profile()
+	if err != nil {
+		return CompactPoint{}, err
+	}
+	next, err := walkInterval(ctx, r, at.Point, nil, visit, profile)
+	if err != nil {
+		return CompactPoint{}, err
+	}
+	at.Point = next
+	at.Start += at.Length
+	return at, nil
 }
 
 func eachCompactTx(

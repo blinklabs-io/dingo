@@ -10,12 +10,12 @@ Anyone with the blocks can regenerate it. A mirror can distribute the
 same bytes to every client with the same starting point. This makes it
 possible to offer the service without running a ledger index for proofs.
 
-The [standalone verifier](stake-proofs.md#verify-one-conway-mark-with-a-compact-checkpoint)
-can now calculate one Conway mark from an authenticated compact checkpoint
-and one link. The [full-state verifier](stake-proofs.md#mainnet-conway)
-can follow consecutive epochs on a private Dingo database. The two formats
-are separate. For a compact client to follow consecutive epochs it still
-needs to update the rest of the stake state after each mark.
+The [standalone verifier](stake-proofs.md#continuous-compact-conway-verification)
+can advance a compact checkpoint through consecutive Conway epochs.
+It returns the marks and the state needed to continue. The smaller
+[single-mark checkpoint](stake-proofs.md#verify-one-conway-mark-with-a-compact-checkpoint)
+stops at the first mark. The [full-state verifier](stake-proofs.md#mainnet-conway)
+can also follow the chain on a private copy of a Dingo database.
 
 The mainnet [benchmark](../ledger/stakeproof/conway_carry_test.go) uses the
 same link writer and decoder as the standalone verifier. I had the blocks
@@ -145,7 +145,54 @@ positive opening against a client-authenticated batch, including outputs
 without stake. Otherwise the provider could show absence in a different
 batch and hide a real stake debit.
 
-## What continuous verification still needs
+## Continuous verification
+
+The [replay test](../ledger/stakeproof/continuous/verify_test.go) starts
+from one authenticated DevNet checkpoint at slot 281. The first link ends
+at slot 362 and the second at 480. Both marks match the relay's independently
+recorded roots. Restarting from the first result produces the same second
+mark and final checkpoint on this fixture. Two more controlled intervals
+exercise the reward round that consumes the first locally derived mark.
+Separate tests cover a late first block, collateral returns, pool
+retirement refunds and the return of a governance action deposit.
+
+| Two DevNet boundaries with three pools | Measured |
+| --- | ---: |
+| Starting checkpoint | 9,368 bytes |
+| Two compressed links | 23,696 bytes |
+| Returned checkpoint | 11,466 bytes |
+| Verify both links and write state | 102 ms |
+| Peak CLI process memory | 48 MB |
+
+The time is the median of three single runs of `BenchmarkContinuousDevNet`
+with `GOMAXPROCS=2`. The memory measurement uses the same two links with
+the [CLI example](stake-proofs.md#continuous-compact-conway-verification)
+under `/usr/bin/time -l`. This tiny network tests the sequence of ledger
+effects. It cannot predict the cost of restoring a mainnet ledger.
+
+The operator packages the same compact links. A client stores its latest
+checkpoint locally. A verifier that runs once per epoch rereads and
+rewrites its state every epoch. Batching several epochs amortizes this
+work and increases the space needed for staged blocks. The current
+checkpoint keeps some Dingo history. Its size can grow with chain activity.
+Neither the mainnet checkpoint size nor the peak disk and memory needed
+for mainnet ledger replay has been measured here.
+
+The mainnet test compared all 42,874 projected block hashes against full
+block decoding. The IDs and validity flags matched for all 336,783
+transactions. This checks the input to the epoch engine. Computing and
+checking the resulting mainnet distributions still requires an
+authenticated ledger at the starting point.
+
+```sh
+GOMAXPROCS=2 go test ./ledger/stakeproof/continuous -count=1
+GOMAXPROCS=2 go test ./ledger/stakeproof/continuous -run '^$' \
+    -bench '^BenchmarkContinuousDevNet$' -benchtime=1x -count=3
+# With the mainnet corpus described below
+go test ./ledger/stakeproof -run '^TestMainnetCompactReplay$' -count=1 -v
+```
+
+## What the checkpoint must carry
 
 For a continuing client, bind one checkpoint to the network, rule version,
 slot, header hash and exact position relative to the boundary. Derive the
@@ -207,8 +254,9 @@ whole-round run held the entire result. Neither wrote account updates.
 | Whole round | 1.24 s | 662 MB | 1,489 MB |
 | One pool at a time | 0.45 s | 120 MB | 767 MB |
 
-The standalone verifier uses the per-pool calculation.
-It assumes one delegation per credential in a consistent snapshot. It
+The single-mark verifier uses the per-pool calculation.
+Continuous replay uses the normal ledger engine. The synthetic benchmark
+assumes one delegation per credential in a consistent snapshot. It
 does not measure reading those rows, keeping multiple snapshots, skewed
 pool sizes or applying governance. The next test needs an authenticated
 mainnet checkpoint. Compare every pool and the resulting state against

@@ -67,7 +67,9 @@ func TestStakeProofHandler(t *testing.T) {
 func TestWriteStakeLinkUnavailableLedger(t *testing.T) {
 	t.Parallel()
 	n := new(Node)
-	_, _, err := n.WriteCompactStakeCheckpoint(t.Context(), io.Discard)
+	_, err := n.WriteStakeContinuation(t.Context(), io.Discard)
+	require.Error(t, err)
+	_, _, err = n.WriteCompactStakeCheckpoint(t.Context(), io.Discard)
 	require.Error(t, err)
 	require.Error(
 		t,

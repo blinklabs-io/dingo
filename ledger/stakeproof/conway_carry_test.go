@@ -303,3 +303,65 @@ func BenchmarkConwayOpenings(b *testing.B) {
 		}
 	})
 }
+
+// Compare the blocks handed to the epoch engine against independent
+// decoding of the full blocks, including both crossing transactions.
+func TestMainnetCompactReplay(t *testing.T) {
+	t.Parallel()
+	if _, err := os.Stat(fixturePath(t, nextConway)); os.IsNotExist(err) {
+		t.Skip("fetch the optional Conway links corpus first")
+	}
+	var start CompactPoint
+	var links, originals []io.Reader
+	for _, interval := range []interval{conwayRange, nextConway} {
+		src, point := linkSource(t, interval)
+		if len(links) == 0 {
+			start = mainnetCompact(t, point)
+		}
+		var link bytes.Buffer
+		packCarry(t, src, point, digest(t, interval.end), &link)
+		links = append(links, &link)
+		_, err := src.Seek(0, io.SeekStart)
+		require.NoError(t, err)
+		originals = append(originals, src)
+	}
+	raw := io.MultiReader(originals...)
+	var blocks, txs, invalid, crossings int
+	check := func(got ledger.Block, at *CompactPoint) error {
+		frame, err := readFrame(raw)
+		require.NoError(t, err)
+		want, err := ledger.NewBlockFromCbor(ledger.BlockTypeConway, frame)
+		require.NoError(t, err)
+		require.Equal(t, want.Hash(), got.Hash())
+		blocks++
+		if at != nil {
+			crossings++
+			require.Equal(t, want.SlotNumber(), at.Slot)
+		}
+		full, projected := want.Transactions(), got.Transactions()
+		require.Len(t, projected, len(full))
+		for j, tx := range full {
+			require.Equal(t, tx.Id(), projected[j].Id())
+			require.Equal(t, tx.IsValid(), projected[j].IsValid())
+			txs++
+			if !tx.IsValid() {
+				invalid++
+			}
+		}
+		return nil
+	}
+	require.NoError(
+		t,
+		ReplayCompact(
+			t.Context(),
+			start,
+			digest(t, nextConway.end),
+			links,
+			check,
+		),
+	)
+	require.Equal(t, 2, crossings)
+	_, err := readFrame(raw)
+	require.ErrorIs(t, err, io.EOF)
+	t.Logf("%d blocks, %d transactions, %d invalid", blocks, txs, invalid)
+}

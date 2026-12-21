@@ -217,3 +217,18 @@ func (n *Node) WriteCompactStakeCheckpoint(
 	}
 	return ls.WriteCompactStakeCheckpoint(ctx, w)
 }
+
+// WriteStakeContinuation exports the initial checkpoint for continuous
+// Conway replay. The client must independently authenticate its digest.
+func (n *Node) WriteStakeContinuation(
+	ctx context.Context,
+	w io.Writer,
+) (stakeproof.CompactReceipt, error) {
+	n.snapshotMu.RLock()
+	defer n.snapshotMu.RUnlock()
+	ls := n.wallClockLedger.Load()
+	if ls == nil {
+		return stakeproof.CompactReceipt{}, errors.New("ledger unavailable")
+	}
+	return ls.WriteStakeContinuation(ctx, w)
+}

@@ -223,11 +223,16 @@ locally from frozen inputs. It stops at the mark before retirement refunds,
 governance payouts and the crossing block's transactions. A link publisher
 needs only the retained blocks and the public starting point.
 
-For consecutive Conway boundaries an offline verifier authenticates an
-entire batch of linked block ranges before replaying it on a private copy
-of the starting ledger. The normal ledger engine derives each mark and
-the next state. Consensus never accepts a service commitment as a source
-of ledger state.
+For consecutive Conway boundaries an offline verifier authenticates the
+entire batch of linked block ranges before replay. The full-state verifier
+advances a private database copy. The compact verifier restores its own
+authenticated continuation into a disposable ledger. It uses the same
+epoch engine to rotate snapshots, apply rewards and process retirements
+and governance. It returns each mark and saves state after applying the
+final crossing block. The next batch starts there. The client authenticates
+the canonical endpoint separately. Projected blocks omit witnesses and
+never enter a live node. Consensus never accepts a service commitment as
+a source of ledger state.
 
 Optional consensus features that change the ledger result are network-wide
 choices. They cannot be inferred from a local cache or enabled only on one

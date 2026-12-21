@@ -86,14 +86,17 @@ leave a partial replay. Preserve the original until replay succeeds.`,
 }
 
 func databaseExportStakeCommand() *cobra.Command {
-	return &cobra.Command{
+	var continuous bool
+	cmd := &cobra.Command{
 		Use:   "export-stake CHECKPOINT",
 		Short: "Export a compact checkpoint for verifying the next Conway mark",
 		Long: `Run on an offline copy of a previously authenticated Conway database.
 Write a new checkpoint file and print its point and digest as JSON.
 Keep the digest independently of the file provider. The checkpoint contains
 the live output and account projection plus the frozen reward inputs for
-one boundary. It cannot be used to start a node.`,
+one boundary. With --continuous it also contains the reward rotation,
+governance and pool state needed to follow further compact links.
+Neither file can be used to start a node.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg := config.FromContext(cmd.Context())
@@ -111,7 +114,11 @@ one boundary. It cannot be used to start a node.`,
 				return err
 			}
 			defer os.Remove(dst.Name())
-			receipt, err := node.ExportStakeCheckpoint(
+			export := node.ExportStakeCheckpoint
+			if continuous {
+				export = node.ExportStakeContinuation
+			}
+			receipt, err := export(
 				cmd.Context(),
 				cfg,
 				logger,
@@ -126,4 +133,7 @@ one boundary. It cannot be used to start a node.`,
 			return json.NewEncoder(cmd.OutOrStdout()).Encode(receipt)
 		},
 	}
+	cmd.Flags().
+		BoolVar(&continuous, "continuous", false, "Export a checkpoint for continuous Conway stake verification")
+	return cmd
 }
