@@ -401,6 +401,10 @@ func Calculate(
 	sort.Slice(pools, func(i, j int) bool {
 		return pools[i].ID.String() < pools[j].ID.String()
 	})
+	factors := prepareOptimalPoolRewardFactors(
+		availableRewards, params.OptimalPoolCount, params.PledgeInfluence,
+		totalCirculation,
+	)
 
 	// Pass 1: compute each pool's base reward B_i (the pre-CIP-0163 pool
 	// reward) in canonical pool-ID order, accumulating the base totals used by
@@ -408,13 +412,14 @@ func Calculate(
 	poolRewards := make([]PoolReward, len(pools))
 	baseTotals := make([]uint64, len(pools))
 	for i, pool := range pools {
-		poolReward, err := calculatePoolRewards(
+		poolReward, err := calculatePoolRewardsWithFactors(
 			pool,
 			availableRewards,
 			snapshot.TotalActiveStake,
 			totalCirculation,
 			totalBlocks,
 			params,
+			factors,
 		)
 		if err != nil {
 			return nil, fmt.Errorf(
@@ -1243,6 +1248,21 @@ func calculatePoolRewards(
 	totalBlocks uint64,
 	params Parameters,
 ) (PoolReward, error) {
+	return calculatePoolRewardsWithFactors(
+		pool, availableRewards, totalActiveStake, totalCirculation,
+		totalBlocks, params, nil,
+	)
+}
+
+func calculatePoolRewardsWithFactors(
+	pool Pool,
+	availableRewards uint64,
+	totalActiveStake uint64,
+	totalCirculation uint64,
+	totalBlocks uint64,
+	params Parameters,
+	factors *optimalPoolRewardFactors,
+) (PoolReward, error) {
 	ret := PoolReward{
 		PoolID:     pool.ID,
 		OwnerStake: pool.OwnerStake,
@@ -1268,15 +1288,19 @@ func calculatePoolRewards(
 		pool.BlocksProduced,
 		totalBlocks,
 	)
-	optimalReward := optimalPoolRewardChecked(
-		availableRewards,
-		params.OptimalPoolCount,
-		params.PledgeInfluence,
-		pool.DelegatedStake,
-		pool.Pledge,
-		totalCirculation,
-		params.pledgeLeverageCap(),
-	)
+	var optimalReward *big.Int
+	if factors == nil {
+		optimalReward = optimalPoolRewardChecked(
+			availableRewards, params.OptimalPoolCount, params.PledgeInfluence,
+			pool.DelegatedStake, pool.Pledge, totalCirculation,
+			params.pledgeLeverageCap(),
+		)
+	} else {
+		optimalReward = optimalPoolRewardCheckedWithFactors(
+			factors, params.PledgeInfluence, pool.DelegatedStake,
+			pool.Pledge, totalCirculation, params.pledgeLeverageCap(),
+		)
+	}
 	if optimalReward.Sign() < 0 {
 		// mkPoolRewardInfo keeps a negative maxP: poolR = floor(appPerf *
 		// maxP), and calcStakePoolOperatorReward returns poolR itself since
@@ -1552,13 +1576,51 @@ func optimalPoolRewardChecked(
 	totalStake uint64,
 	pledgeLeverage *big.Rat,
 ) *big.Int {
+	return optimalPoolRewardCheckedWithFactors(
+		prepareOptimalPoolRewardFactors(
+			availableRewards, optimalPoolCount, a0, totalStake,
+		),
+		a0, poolStake, pledge, totalStake, pledgeLeverage,
+	)
+}
+
+type optimalPoolRewardFactors struct {
+	z0   big.Rat
+	left big.Rat
+}
+
+func prepareOptimalPoolRewardFactors(
+	availableRewards, optimalPoolCount uint64,
+	a0 *big.Rat,
+	totalStake uint64,
+) *optimalPoolRewardFactors {
 	if totalStake == 0 || optimalPoolCount == 0 {
-		return new(big.Int)
+		return nil
 	}
-	z0 := new(big.Rat).SetFrac(
+	factors := new(optimalPoolRewardFactors)
+	factors.z0.SetFrac(
 		big.NewInt(1),
 		new(big.Int).SetUint64(optimalPoolCount),
 	)
+	factors.left.Quo(
+		uintRat(availableRewards),
+		new(big.Rat).Add(oneRat(), a0),
+	)
+	return factors
+}
+
+func optimalPoolRewardCheckedWithFactors(
+	factors *optimalPoolRewardFactors,
+	a0 *big.Rat,
+	poolStake uint64,
+	pledge uint64,
+	totalStake uint64,
+	pledgeLeverage *big.Rat,
+) *big.Int {
+	if factors == nil {
+		return new(big.Int)
+	}
+	z0 := &factors.z0
 	sigma := new(big.Rat).SetFrac(
 		new(big.Int).SetUint64(poolStake),
 		new(big.Int).SetUint64(totalStake),
@@ -1580,10 +1642,6 @@ func optimalPoolRewardChecked(
 	}
 	p := minRat(pledgeRatio, z0)
 
-	left := new(big.Rat).Quo(
-		uintRat(availableRewards),
-		new(big.Rat).Add(oneRat(), a0),
-	)
 	z0MinusS := new(big.Rat).Sub(z0, s)
 	pledgeDiscount := new(big.Rat).Quo(
 		new(big.Rat).Mul(p, z0MinusS),
@@ -1595,7 +1653,7 @@ func optimalPoolRewardChecked(
 		s,
 		new(big.Rat).Mul(new(big.Rat).Mul(p, a0), z0Factor),
 	)
-	return floorRat(new(big.Rat).Mul(left, right))
+	return floorRat(new(big.Rat).Mul(&factors.left, right))
 }
 
 func leaderRewardChecked(

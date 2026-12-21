@@ -171,16 +171,21 @@ func CalculateBaseRewards(
 	sort.Slice(pools, func(i, j int) bool {
 		return pools[i].ID.String() < pools[j].ID.String()
 	})
+	factors := prepareOptimalPoolRewardFactors(
+		availableRewards, params.OptimalPoolCount, params.PledgeInfluence,
+		totalCirculation,
+	)
 	poolRewards := make([]PoolReward, len(pools))
 	baseTotals := make([]uint64, len(pools))
 	for i, pool := range pools {
-		poolReward, err := calculatePoolRewards(
+		poolReward, err := calculatePoolRewardsWithFactors(
 			pool,
 			availableRewards,
 			totalActiveStake,
 			totalCirculation,
 			totalBlocksProduced,
 			params,
+			factors,
 		)
 		if err != nil {
 			return RoundTotals{}, nil, fmt.Errorf(
