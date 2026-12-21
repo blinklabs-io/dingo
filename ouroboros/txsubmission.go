@@ -655,9 +655,8 @@ func (o *Ouroboros) txsubmissionServerInit(
 				}
 			}
 			if delay > 0 {
-				backoffTimer.Reset(delay)
 				select {
-				case <-backoffTimer.C:
+				case <-o.txsubmissionTiers.waitChan(delay, backoffTimer):
 				case <-connDone:
 					return
 				}
