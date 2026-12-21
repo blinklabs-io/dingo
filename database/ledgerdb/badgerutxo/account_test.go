@@ -116,8 +116,10 @@ func TestAccountsByCredentialMatchesIndividualReads(t *testing.T) {
 	for _, ref := range refs {
 		row, ok, err := s.Account(ref.Tag, ref.Key)
 		require.NoError(t, err)
+		batched, inBatch := got[ref.Key[0]]
+		require.Equal(t, ok, inBatch, "presence of account %x", ref.Key)
 		if ok {
-			require.Equal(t, row, got[ref.Key[0]])
+			require.Equal(t, row, batched)
 		}
 	}
 }

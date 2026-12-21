@@ -272,8 +272,9 @@ func (ls *LedgerState) accountView(
 	return accountViewFromOps(r, tag, key, ops)
 }
 
-// accountViewFromOps reads an account with the staged operations already
-// captured under utxoSetApplyMu. Batch readers can reuse the same snapshot.
+// accountViewFromOps reads one account with the staged operations already
+// captured under utxoSetApplyMu. It scans every staged account change, so a
+// read of many accounts folds them once with foldAccountOverlay instead.
 func accountViewFromOps(
 	r AccountReader,
 	tag uint8,
@@ -917,8 +918,9 @@ func (s stagingLedgerDB) GetAccountsByCredential(
 				}
 				continue
 			}
+			overlay := foldAccountOverlay(ops)
 			for _, ref := range part {
-				a, err := accountViewFromOps(r, ref.Tag, ref.Key, ops)
+				a, err := overlay.get(r, ref.Tag, ref.Key)
 				if err != nil {
 					s.ls.utxoSetApplyMu.RUnlock()
 					return nil, err
