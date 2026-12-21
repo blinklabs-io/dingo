@@ -370,9 +370,9 @@ type GovernanceStore interface {
 	// DeleteGovernanceVotesForPools removes current votes of the given stake
 	// pools from proposals active in the supplied epoch when the pools retire.
 	DeleteGovernanceVotesForPools(
-		[][]byte,
-		uint64,
-		uint64,
+		[][]byte, // poolKeyHashes
+		uint64, // epoch
+		uint64, // deletedSlot
 		types.Txn,
 	) (int, error)
 

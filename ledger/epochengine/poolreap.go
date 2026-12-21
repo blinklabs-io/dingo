@@ -36,6 +36,11 @@ import (
 // added to the treasury. This reuses the governance refund helpers so deposit
 // returns follow identical registered-vs-unclaimed accounting.
 //
+// eraID is the era whose rules run at this boundary: after any era hop at it,
+// not the era the ended epoch began in. From the Dijkstra era the reap also
+// removes the retiring pools' votes from the proposals open in the ended epoch
+// (Dijkstra/Rules/PoolReap.hs); earlier eras leave proposals untouched.
+//
 // The reward account comes from the pool's latest registration; the amount is
 // that registration's persisted held deposit
 // (`pool_registration.deposit_held`), not what the current protocol parameters
@@ -75,8 +80,9 @@ func (e *Engine) ApplyPoolRetirements(ctx context.Context,
 }
 
 // ApplyPoolReapRefunds refunds the deposits of the pools retiring at
-// newEpoch and clears their delegations. From the Dijkstra era (eraID) it also
-// removes their votes from the open proposals.
+// newEpoch and clears their delegations. From the Dijkstra era (eraID, the era
+// whose rules run at the boundary) it also soft-deletes their stake pool votes
+// on the proposals open in the ended epoch, at boundarySlot.
 func (e *Engine) ApplyPoolReapRefunds(ctx context.Context,
 	txn ledgerdb.Txn,
 	newEpoch uint64,

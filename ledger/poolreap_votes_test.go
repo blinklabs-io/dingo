@@ -127,8 +127,10 @@ func TestApplyPoolRetirements_RetiredPoolVotesByEra(t *testing.T) {
 			_, retiredVoteLive := got[reapVoterKey(models.VoterTypeSPO, retiring)]
 			require.Equal(t, !tc.wantRemoved, retiredVoteLive,
 				"retired pool's vote on an open proposal")
-			require.Equal(t, uint8(models.VoteNo),
-				got[reapVoterKey(models.VoterTypeSPO, staying)],
+			stayingKey := reapVoterKey(models.VoterTypeSPO, staying)
+			require.Contains(t, got, stayingKey,
+				"a pool that stays keeps its vote")
+			require.Equal(t, uint8(models.VoteNo), got[stayingKey],
 				"a pool that stays keeps its vote")
 			require.Contains(t, got,
 				reapVoterKey(models.VoterTypeDRep, retiring),
@@ -144,4 +146,64 @@ func TestApplyPoolRetirements_RetiredPoolVotesByEra(t *testing.T) {
 				"rollback restores the removed vote")
 		})
 	}
+}
+
+// TestApplyPoolRetirements_RetiredPoolVotesExpiryBoundary: the Dijkstra reap
+// selects the proposals open in the ended epoch. One expiring in that epoch is
+// still open and loses the retired pool's vote; one that expired in the epoch
+// before is closed and keeps it.
+func TestApplyPoolRetirements_RetiredPoolVotesExpiryBoundary(t *testing.T) {
+	t.Parallel()
+	const (
+		newEpoch     = uint64(5)
+		endedEpoch   = newEpoch - 1
+		boundarySlot = uint64(1_000)
+		preBoundary  = uint64(500)
+	)
+	retiring := reapCred28(0xAA)
+	ls, db, _ := newPoolreapTestLedger(t)
+	fxRetiringPool(
+		t, db, retiring, reapCred28(0x11), 500, 100, newEpoch, 200,
+	)
+	proposal := func(id uint, hashByte byte, expires uint64) models.GovernanceProposal {
+		return models.GovernanceProposal{
+			ID:            id,
+			TxHash:        bytes.Repeat([]byte{hashByte}, 32),
+			ExpiresEpoch:  expires,
+			AnchorURL:     "https://example.invalid/a.json",
+			AnchorHash:    bytes.Repeat([]byte{0x72}, 32),
+			ReturnAddress: append([]byte{0xe0}, make([]byte, 28)...),
+			GovActionCbor: []byte{0x80},
+			AddedSlot:     10,
+		}
+	}
+	atBoundary := proposal(1, 0x81, endedEpoch)
+	expired := proposal(2, 0x82, endedEpoch-1)
+	var votes []VoteChange
+	for _, p := range []models.GovernanceProposal{atBoundary, expired} {
+		votes = append(votes, VoteChange{
+			Slot: 20, TxHash: p.TxHash,
+			Vote: models.GovernanceVote{
+				ID: p.ID, ProposalID: p.ID,
+				VoterType: models.VoterTypeSPO, VoterCredential: retiring,
+				Vote: models.VoteYes, AddedSlot: 20,
+			},
+		})
+	}
+	fxSeed(t, db, LedgerChanges{
+		Proposals: []ProposalChange{
+			{Slot: 10, Proposal: atBoundary},
+			{Slot: 10, Proposal: expired},
+		},
+		Votes: votes,
+	})
+	fxTip(t, ls, fxPoint(preBoundary))
+
+	fxReapBlockInEra(t, ls, newEpoch, boundarySlot, eras.DijkstraEraDesc.Id)
+
+	key := reapVoterKey(models.VoterTypeSPO, retiring)
+	require.NotContains(t, votersOn(t, ls, 1), key,
+		"a proposal expiring in the ended epoch is still open")
+	require.Contains(t, votersOn(t, ls, 2), key,
+		"a proposal that expired before the ended epoch keeps its votes")
 }

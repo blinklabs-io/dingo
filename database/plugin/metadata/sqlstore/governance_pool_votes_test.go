@@ -37,6 +37,10 @@ func TestDeleteGovernanceVotesForPoolsRollback(t *testing.T) {
 		{TxHash: bytes.Repeat([]byte{0x51}, 32), ExpiresEpoch: 10, AddedSlot: 5},
 		{TxHash: bytes.Repeat([]byte{0x52}, 32), ExpiresEpoch: 10, EnactedEpoch: &enactedEpoch, EnactedSlot: &enactedSlot, AddedSlot: 6},
 		{TxHash: bytes.Repeat([]byte{0x53}, 32), ExpiresEpoch: 3, AddedSlot: 7},
+		// Expires in the ended epoch itself: still open, so its vote goes.
+		{TxHash: bytes.Repeat([]byte{0x54}, 32), ExpiresEpoch: 5, AddedSlot: 8},
+		// Expired one epoch before: closed, so its vote stays.
+		{TxHash: bytes.Repeat([]byte{0x55}, 32), ExpiresEpoch: 4, AddedSlot: 9},
 	}
 	for _, p := range proposals {
 		require.NoError(t, store.SetGovernanceProposal(p, nil))
@@ -61,7 +65,7 @@ func TestDeleteGovernanceVotesForPoolsRollback(t *testing.T) {
 		[][]byte{retiring}, 5, 100, nil,
 	)
 	require.NoError(t, err)
-	require.Equal(t, 1, deleted, "only the open proposal's retiring-pool vote")
+	require.Equal(t, 2, deleted, "only the open proposals' retiring-pool votes")
 
 	open, err := store.GetGovernanceVotes(proposals[0].ID, nil)
 	require.NoError(t, err)
@@ -71,8 +75,12 @@ func TestDeleteGovernanceVotesForPoolsRollback(t *testing.T) {
 			require.Equal(t, staying, v.VoterCredential)
 		}
 	}
-	for _, p := range proposals[1:] {
-		votes, err := store.GetGovernanceVotes(p.ID, nil)
+	atBoundary, err := store.GetGovernanceVotes(proposals[3].ID, nil)
+	require.NoError(t, err)
+	require.Empty(t, atBoundary,
+		"a proposal expiring in the ended epoch is still open")
+	for _, i := range []int{1, 2, 4} {
+		votes, err := store.GetGovernanceVotes(proposals[i].ID, nil)
 		require.NoError(t, err)
 		require.Len(t, votes, 1, "closed proposals keep their votes")
 	}
@@ -81,4 +89,7 @@ func TestDeleteGovernanceVotesForPoolsRollback(t *testing.T) {
 	restored, err := store.GetGovernanceVotes(proposals[0].ID, nil)
 	require.NoError(t, err)
 	require.Len(t, restored, 3, "rollback below the boundary restores the vote")
+	restoredBoundary, err := store.GetGovernanceVotes(proposals[3].ID, nil)
+	require.NoError(t, err)
+	require.Len(t, restoredBoundary, 1, "rollback restores the boundary vote")
 }
