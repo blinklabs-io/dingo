@@ -148,12 +148,39 @@ func (e *Election) gaugeEpoch() (epoch, lastSlot uint64, observed bool) {
 // cached schedule of the current epoch, when there is one, and the
 // next-leader-slot gauge when the slot clock has been read. The schedule
 // gauges keep their last values until the current epoch's schedule is cached.
+//
+// ObserveSlot and the background schedule store both publish, so the gauges
+// are set under gaugeMu only after the slot clock is re-read there. A
+// publisher whose reading was overtaken while it worked starts over from the
+// newer reading instead of overwriting the newer publisher's values. The
+// epoch provider is consulted outside the lock, so a slow or panicking
+// provider never holds it.
 func (e *Election) publishScheduleGauges() {
 	m := e.metrics
 	if m == nil {
 		return
 	}
-	epoch, lastSlot, observed := e.gaugeEpoch()
+	for {
+		epoch, lastSlot, observed := e.gaugeEpoch()
+		if e.setScheduleGauges(m, epoch, lastSlot, observed) {
+			return
+		}
+	}
+}
+
+// setScheduleGauges sets the gauges for the given reading of the slot clock
+// and reports false, setting nothing, when the clock has moved on since.
+func (e *Election) setScheduleGauges(
+	m *electionMetrics,
+	epoch, lastSlot uint64,
+	observed bool,
+) bool {
+	e.gaugeMu.Lock()
+	defer e.gaugeMu.Unlock()
+	if nowObserved, nowLast := e.observedLast(); nowObserved != observed ||
+		nowLast != lastSlot {
+		return false
+	}
 	e.mu.RLock()
 	schedule := e.schedules[epoch]
 	e.mu.RUnlock()
@@ -165,4 +192,5 @@ func (e *Election) publishScheduleGauges() {
 		next, _ := e.NextLeaderSlot(lastSlot + 1)
 		m.nextLeaderSlot.Set(float64(next))
 	}
+	return true
 }

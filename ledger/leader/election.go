@@ -299,6 +299,10 @@ type Election struct {
 	obsMu sync.Mutex
 	obs   slotObservation
 
+	// gaugeMu serializes setting the schedule gauges. Lock order is gaugeMu
+	// then obsMu or mu; nothing takes gaugeMu while holding either.
+	gaugeMu sync.Mutex
+
 	// wg owns only the worker loops. The cancellation coordinator joins
 	// them before closing lifecycleDone; it must never join itself. Start
 	// cannot reuse this group until the previous generation has drained.

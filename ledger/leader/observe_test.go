@@ -18,6 +18,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -127,10 +128,7 @@ func (f *observeFixture) load(t *testing.T, epoch uint64) {
 }
 
 // runWith persists nothing more: it starts the election and loads each epoch.
-// It parks the startup computation, whose background store and gauge
-// publication would otherwise race the test's own ObserveSlot calls: a
-// publisher that read the slot clock before a later reading can set the
-// next-leader-slot gauge after that reading did, leaving it stale.
+// It parks the startup computation so it cannot replace a persisted schedule.
 func (f *observeFixture) runWith(t *testing.T, epochs ...uint64) {
 	t.Helper()
 	f.runWithoutStartupCompute(t)
@@ -499,6 +497,87 @@ func TestObserveSlotReleasesItsLockWhenTheEpochProviderPanics(t *testing.T) {
 	go func() {
 		defer close(done)
 		f.election.ObserveSlot(101)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("ObserveSlot blocked after a recovered panic")
+	}
+}
+
+// A publisher that read the slot clock before a newer reading must not
+// overwrite the gauges the newer reading set. The publisher is parked inside
+// the epoch provider after it read slot 100, while 104 is observed and
+// published in full; releasing it then must leave the gauge on 104's value.
+func TestScheduleGaugesIgnoreAPublisherThatReadAnOlderSlot(t *testing.T) {
+	t.Parallel()
+	f := newObserveFixture(t)
+	f.persist(t, observeEpochA, 104)
+	f.persist(t, observeEpochB, 112)
+	f.runWith(t, observeEpochA, observeEpochB)
+	gauge := f.election.metrics.nextLeaderSlot
+	f.election.ObserveSlot(100)
+	require.Equal(t, float64(104), value(gauge))
+
+	parked := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releasePublisher := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releasePublisher()
+	var armed atomic.Bool
+	f.epochs.epochForSlot = func(slot uint64) (uint64, error) {
+		if slot == 100 && armed.CompareAndSwap(true, false) {
+			close(parked)
+			<-release
+		}
+		return slot / electionSlotsPerEpoch, nil
+	}
+	armed.Store(true)
+	published := make(chan struct{})
+	go func() {
+		defer close(published)
+		f.election.publishScheduleGauges()
+	}()
+	<-parked
+
+	f.election.ObserveSlot(104)
+	require.Equal(t, float64(112), value(gauge))
+
+	releasePublisher()
+	<-published
+	require.Equal(
+		t,
+		float64(112),
+		value(gauge),
+		"a publisher that read slot 100 overwrote the reading at 104",
+	)
+}
+
+// A panic out of the epoch provider while the gauges are being set, which the
+// forger recovers, does not leave the gauge lock held.
+func TestScheduleGaugesReleaseTheirLockWhenTheEpochProviderPanics(
+	t *testing.T,
+) {
+	t.Parallel()
+	f := newObserveFixture(t)
+	f.persist(t, observeEpochA, 104)
+	f.runWith(t, observeEpochA)
+	f.election.ObserveSlot(100)
+
+	var panicked atomic.Bool
+	f.epochs.epochForSlot = func(slot uint64) (uint64, error) {
+		// NextLeaderSlot asks about the slot after the last reading, from
+		// inside the gauge lock.
+		if slot == 101 && panicked.CompareAndSwap(false, true) {
+			panic("epoch provider fault")
+		}
+		return slot / electionSlotsPerEpoch, nil
+	}
+	require.Panics(t, f.election.publishScheduleGauges)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f.election.ObserveSlot(105)
 	}()
 	select {
 	case <-done:
