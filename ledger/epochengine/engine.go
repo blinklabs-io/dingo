@@ -122,9 +122,10 @@ type Host interface {
 	// RewardRollbackSeq returns the durable rollback counter of the derived
 	// reward rows, zero when the host keeps none.
 	RewardRollbackSeq(txn ledgerdb.Txn) (uint64, error)
-	// RewardRolledBackCredentials returns the credentials whose accounts the
-	// rollbacks after counter value after undid; complete is false when the
-	// host cannot list them all, and then any account may have changed.
+	// RewardRolledBackCredentials returns the credentials whose accounts were
+	// undone by the rollbacks that moved the counter past after; complete is
+	// false when the host cannot list them all, and then any account may have
+	// changed.
 	RewardRolledBackCredentials(
 		txn ledgerdb.Txn,
 		after uint64,

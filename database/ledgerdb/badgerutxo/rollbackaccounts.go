@@ -98,9 +98,9 @@ func noteRolledBackAccounts(txn *badger.Txn, undone [][]byte) error {
 	return txn.Set(key, value)
 }
 
-// RolledBackAccounts returns the credentials whose account rows the
-// rollbacks after counter value after undid, and whether the list covers
-// every one of those rollbacks. It is incomplete when a rollback has no
+// RolledBackAccounts returns the credentials whose account rows were undone
+// by the rollbacks that moved the counter past after, and whether the list
+// covers every one of those rollbacks. It is incomplete when a rollback has no
 // entry or one it could not attribute, and then any account may have
 // changed.
 func (s *Store) RolledBackAccounts(

@@ -85,9 +85,9 @@ type RewardDerivedReader interface {
 	RewardCursorRow(epoch uint64, asOf *uint64) ([]byte, bool, error)
 	// RewardRollbackSeq returns the durable rollback counter.
 	RewardRollbackSeq() (uint64, error)
-	// RewardRolledBackCredentials returns the credentials whose accounts the
-	// rollbacks after counter value after undid, false when the list may
-	// miss one.
+	// RewardRolledBackCredentials returns the credentials whose accounts were
+	// undone by the rollbacks that moved the counter past after, false when
+	// the list may miss one.
 	RewardRolledBackCredentials(
 		after uint64,
 	) ([]models.StakeCredentialRef, bool, error)

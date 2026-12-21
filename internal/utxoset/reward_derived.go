@@ -386,9 +386,9 @@ func (s *Set) RewardRollbackSeq() (uint64, error) {
 	return s.store.RollbackSeq()
 }
 
-// RewardRolledBackCredentials returns the credentials whose accounts the
-// rollbacks after counter value after undid. It reports false when the list
-// may miss one, and then any account may have changed.
+// RewardRolledBackCredentials returns the credentials whose accounts were
+// undone by the rollbacks that moved the counter past after. It reports false
+// when the list may miss one, and then any account may have changed.
 func (s *Set) RewardRolledBackCredentials(
 	after uint64,
 ) ([]models.StakeCredentialRef, bool, error) {
