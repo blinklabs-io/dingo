@@ -109,7 +109,14 @@ func TestFetchMainnet(t *testing.T) {
 		start := common.NewPoint(i.startSlot, digest(t, i.start).Bytes())
 		end := common.NewPoint(i.endSlot, digest(t, i.end).Bytes())
 		for !bytes.Equal(start.Hash, end.Hash) {
-			start = fetchBatch(t, f, peer, start, end, start.Slot != i.startSlot)
+			start = fetchBatch(
+				t,
+				f,
+				peer,
+				start,
+				end,
+				start.Slot != i.startSlot,
+			)
 		}
 		require.NoError(t, f.Close())
 		corpus(t, i)
@@ -313,6 +320,47 @@ func BenchmarkMainnetConwayBlocks(b *testing.B) {
 		}
 		b.ReportMetric(float64(info.Size()), "evidence-B")
 	})
+	for _, name := range []string{"zstd", "detached"} {
+		b.Run(name, func(b *testing.B) {
+			var data, headers bytes.Buffer
+			enc := Encoding{Zstd: true}
+			for b.Loop() {
+				data.Reset()
+				headers.Reset()
+				w, err := enc.writer(&data)
+				require.NoError(b, err)
+				stream := blockStream{out: w}
+				var side io.WriteCloser
+				if name == "detached" {
+					side, err = enc.writer(&headers)
+					require.NoError(b, err)
+					stream.headersOut = side
+				}
+				require.NoError(b, stream.walk(source(), start, end))
+				require.NoError(b, w.Close())
+				if side != nil {
+					require.NoError(b, side.Close())
+				}
+			}
+			b.ReportMetric(float64(data.Len()), "evidence-B")
+			b.ReportMetric(float64(headers.Len()), "headers-B")
+			r, closeBody, err := openStream(&data)
+			require.NoError(b, err)
+			defer closeBody()
+			verify := blockStream{compact: true}
+			if name == "detached" {
+				h, closeHeaders, err := openStream(&headers)
+				require.NoError(b, err)
+				defer closeHeaders()
+				verify.headersIn = h
+			}
+			require.NoError(b, verify.walk(r, start, end))
+			require.NoError(b, endOfFile(r))
+			if verify.headersIn != nil {
+				require.NoError(b, endOfFile(verify.headersIn))
+			}
+		})
+	}
 	b.Run("authenticate", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {

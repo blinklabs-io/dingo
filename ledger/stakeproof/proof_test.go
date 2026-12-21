@@ -17,8 +17,11 @@ package stakeproof
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"io"
 	"math"
 	"slices"
+	"sync"
 	"testing"
 
 	"github.com/blinklabs-io/gouroboros/cbor"
@@ -41,12 +44,20 @@ func TestMerkle(t *testing.T) {
 		canonical, err := Commit(mark, reversed)
 		require.NoError(t, err)
 		require.Equal(t, d, canonical)
+		cached, err := NewTree(mark, reversed)
+		require.NoError(t, err)
+		require.Equal(t, d, cached.Distribution())
+		_, err = cached.Prove(PoolID{99})
+		require.ErrorIs(t, err, ErrPoolAbsent)
 		_, err = d.Prove(PoolID{99})
 		require.ErrorIs(t, err, ErrPoolAbsent)
 		for _, e := range rows {
 			p, err := d.Prove(e.Pool)
 			require.NoError(t, err)
 			require.NoError(t, p.Verify(d.Root, e.Pool))
+			opening, err := cached.Prove(e.Pool)
+			require.NoError(t, err)
+			require.Equal(t, p, opening)
 			require.Error(t, p.Verify(d.Root, PoolID{99}))
 			for _, mutate := range []func(*Proof){
 				func(p *Proof) { p.Network++ }, func(p *Proof) { p.Epoch++ },
@@ -85,7 +96,7 @@ func TestAuthenticatedLookups(t *testing.T) {
 			record{Key: Hash{0, byte(2 * i)}, Value: [37]byte{byte(i + 1)}},
 		)
 	}
-	tree, err := makeTrie(rows)
+	tree, err := makeTrie(rows, nil)
 	require.NoError(t, err)
 	for _, i := range []byte{0, 1, 40, 41, 255} {
 		_, err := tree.lookup(Hash{0, i})
@@ -185,6 +196,70 @@ func TestConwayTransition(t *testing.T) {
 	var result Distribution
 	require.NoError(t, json.Unmarshal(buf, &result))
 	require.NoError(t, result.Verify(verified.Root))
+	prepared, err := boot.Prepare()
+	require.NoError(t, err)
+	var wg sync.WaitGroup
+	failures := make(chan error, 4)
+	for range 4 {
+		wg.Go(func() {
+			var buf bytes.Buffer
+			_, err := prepared.Generate(
+				bytes.NewReader(src.Bytes()),
+				next.Hash(),
+				&buf,
+			)
+			if err != nil || !bytes.Equal(wire.Bytes(), buf.Bytes()) {
+				failures <- fmt.Errorf("unstable proof: %v", err)
+			}
+		})
+	}
+	wg.Wait()
+	close(failures)
+	for failure := range failures {
+		t.Error(failure)
+	}
+	for _, z := range []bool{false, true} {
+		var body, headers bytes.Buffer
+		enc := Encoding{Headers: &headers, Zstd: z}
+		_, err = prepared.WriteProof(
+			bytes.NewReader(src.Bytes()),
+			next.Hash(),
+			&body,
+			enc,
+		)
+		require.NoError(t, err)
+		check := func(h []byte) (Distribution, error) {
+			return VerifyWithHeaders(
+				bytes.NewReader(body.Bytes()),
+				bytes.NewReader(h),
+				trusted,
+				next.Hash(),
+			)
+		}
+		got, err := check(headers.Bytes())
+		require.NoError(t, err)
+		require.Equal(t, d, got)
+		_, err = VerifyTransition(
+			bytes.NewReader(body.Bytes()),
+			trusted,
+			next.Hash(),
+		)
+		require.Error(t, err)
+		_, err = check(headers.Bytes()[:headers.Len()-1])
+		require.Error(t, err)
+		_, err = check(append(bytes.Clone(headers.Bytes()), 1))
+		require.Error(t, err)
+		headers.Bytes()[headers.Len()/2] ^= 1
+		_, err = check(headers.Bytes())
+		require.Error(t, err)
+	}
+	_, err = prepared.WriteProof(
+		bytes.NewReader(src.Bytes()),
+		next.Hash(),
+		io.Discard,
+		Encoding{Zstd: true, Headers: failWriter{}},
+	)
+	require.ErrorIs(t, err, io.ErrClosedPipe)
 	boot.Accounts[0].Pending++
 	different, err := boot.Checkpoint()
 	require.NoError(t, err)
@@ -223,5 +298,59 @@ func TestConwayTransition(t *testing.T) {
 		next.Hash(),
 		&wire,
 	)
+	require.Error(t, err)
+}
+
+type failWriter struct{}
+
+func (failWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+func TestProjectionRefresh(t *testing.T) {
+	t.Parallel()
+	b := projectionFixture(50000)
+	p, err := b.Prepare()
+	require.NoError(t, err)
+	original := p.Checkpoint()
+	b.Slot++
+	b.Header = Hash{7}
+	b.Accounts[1].Pending++
+	b.Outputs[0].Coin++
+	b.Outputs[100].Tx = Hash{3}
+	b.Outputs = b.Outputs[1:]
+	refreshed, err := p.Refresh(b)
+	require.NoError(t, err)
+	fresh, err := b.Checkpoint()
+	require.NoError(t, err)
+	require.Equal(t, fresh, refreshed.Checkpoint())
+	require.NotEqual(t, original, fresh)
+	require.Equal(t, original, p.Checkpoint())
+
+	// A failed refresh cannot poison the previous checkpoint.
+	b.Outputs = append(b.Outputs, b.Outputs[0])
+	_, err = p.Refresh(b)
+	require.Error(t, err)
+	require.Equal(t, original, p.Checkpoint())
+}
+
+func TestBuilder(t *testing.T) {
+	t.Parallel()
+	b := projectionFixture(800)
+	want, err := b.Checkpoint()
+	require.NoError(t, err)
+	stream := NewBuilder(0, 0)
+	for _, o := range b.Outputs {
+		require.NoError(t, stream.AddOutput(o))
+	}
+	for _, a := range b.Accounts {
+		require.NoError(t, stream.AddAccount(a))
+	}
+	p, err := stream.Prepare(b.Point, b.Pools, nil)
+	require.NoError(t, err)
+	require.Equal(t, want, p.Checkpoint())
+	require.Error(t, stream.AddOutput(b.Outputs[0]))
+	_, err = stream.Prepare(b.Point, nil, nil)
+	require.Error(t, err)
+	b.Accounts = append(b.Accounts, b.Accounts[0])
+	_, err = b.Prepare()
 	require.Error(t, err)
 }

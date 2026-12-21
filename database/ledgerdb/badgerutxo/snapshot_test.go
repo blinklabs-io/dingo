@@ -266,3 +266,35 @@ func TestCheckpointableSnapshotRefusesAnUnrestorableSet(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, plain.Close())
 }
+
+func TestSnapshotVersion(t *testing.T) {
+	t.Parallel()
+	s := open(t, t.TempDir())
+	t.Cleanup(func() { _ = s.Close() })
+	id, _ := s.SnapshotVersion()
+	require.Nil(t, id)
+	bootstrap(t, s, point(10, 1), out(1, 0))
+	version := func() (*byte, uint64) {
+		v, err := s.Snapshot()
+		require.NoError(t, err)
+		id, ts := v.SnapshotVersion()
+		require.NotNil(t, id)
+		require.NoError(t, v.Close())
+		released, _ := v.SnapshotVersion()
+		require.Nil(t, released)
+		return id, ts
+	}
+	first, ts := version()
+	again, at := version()
+	require.Same(t, first, again)
+	require.Equal(t, ts, at)
+	_, err := s.Apply(point(11, 2), []badgerutxo.Output{out(2, 0)}, nil)
+	require.NoError(t, err)
+	same, later := version()
+	require.Same(t, first, same)
+	require.Greater(t, later, at)
+	require.NoError(t, s.Reset())
+	bootstrap(t, s, point(10, 1), out(3, 0))
+	other, _ := version()
+	require.NotSame(t, first, other)
+}

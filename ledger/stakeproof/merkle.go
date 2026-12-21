@@ -111,19 +111,66 @@ func branch(left, right Hash) Hash {
 // duplicated leaves, and the verifier derives the shape from the count.
 func split(n uint64) uint64 { return uint64(1) << (bits.Len64(n-1) - 1) }
 
-func tree(rows []Entry) Hash {
+// Tree caches the hashes of one immutable distribution in preorder.
+// The left subtree of k leaves occupies exactly 2*k-1 positions.
+type Tree struct {
+	d      Distribution
+	hashes []Hash
+}
+
+// NewTree commits the entries and keeps the hashes for repeated openings.
+func NewTree(mark Mark, entries []Entry) (*Tree, error) {
+	t := &Tree{hashes: make([]Hash, max(1, len(entries)*2-1))}
+	d, err := commit(mark, entries, t.hashes)
+	if err != nil {
+		return nil, err
+	}
+	t.d = d
+	return t, nil
+}
+
+// Distribution returns a private copy so callers cannot mutate the tree.
+func (t *Tree) Distribution() Distribution {
+	d := t.d
+	d.Entries = slices.Clone(d.Entries)
+	return d
+}
+
+// Total returns the stake committed by the tree.
+func (t *Tree) Total() uint64 { return t.d.Total }
+
+// Prove looks up a pool and its siblings in logarithmic time.
+func (t *Tree) Prove(pool PoolID) (Proof, error) {
+	return t.d.prove(pool, t.hashes)
+}
+
+func tree(rows []Entry, hashes []Hash, pos int) Hash {
+	var h Hash
 	switch len(rows) {
 	case 0:
-		return blake2b.Sum256([]byte{2})
+		h = blake2b.Sum256([]byte{2})
 	case 1:
-		return leaf(rows[0])
+		h = leaf(rows[0])
+	default:
+		//nolint:gosec // The split is strictly below len(rows).
+		k := int(split(uint64(len(rows))))
+		h = branch(
+			tree(rows[:k], hashes, pos+1),
+			tree(rows[k:], hashes, pos+2*k),
+		)
 	}
-	k := split(uint64(len(rows)))
-	return branch(tree(rows[:k]), tree(rows[k:]))
+	if hashes != nil {
+		hashes[pos] = h
+	}
+	return h
 }
 
 // Commit sorts a copy of the entries and rejects duplicate pool IDs.
 func Commit(mark Mark, entries []Entry) (Distribution, error) {
+	return commit(mark, entries, nil)
+}
+
+func commit(mark Mark, entries []Entry, hashes []Hash) (Distribution, error) {
 	d := Distribution{Mark: mark, Entries: slices.Clone(entries)}
 	slices.SortFunc(
 		d.Entries,
@@ -139,7 +186,11 @@ func Commit(mark Mark, entries []Entry) (Distribution, error) {
 			return Distribution{}, err
 		}
 	}
-	d.Root = mark.commitment(uint64(len(entries)), d.Total, tree(d.Entries))
+	d.Root = mark.commitment(
+		uint64(len(entries)),
+		d.Total,
+		tree(d.Entries, hashes, 0),
+	)
 	return d, nil
 }
 
@@ -158,6 +209,17 @@ func (d Distribution) Verify(root Hash) error {
 
 // Prove returns siblings in root-to-leaf order.
 func (d Distribution) Prove(pool PoolID) (Proof, error) {
+	return d.prove(pool, nil)
+}
+
+func (d Distribution) prove(pool PoolID, hashes []Hash) (Proof, error) {
+	sibling := func(entries []Entry, pos int) Hash {
+		if hashes != nil {
+			return hashes[pos]
+		}
+		return tree(entries, nil, 0)
+	}
+	pos := 0
 	rows := d.Entries
 	i, ok := slices.BinarySearchFunc(
 		rows,
@@ -172,14 +234,19 @@ func (d Distribution) Prove(pool PoolID) (Proof, error) {
 		Index: uint64(i), //nolint:gosec // BinarySearchFunc found an entry.
 		Entry: rows[i],
 	}
+	if len(rows) > 1 {
+		p.Siblings = make([]Hash, 0, bits.Len(uint(len(rows)-1)))
+	}
 	for len(rows) > 1 {
 		//nolint:gosec // The split is strictly below len(rows).
 		k := int(split(uint64(len(rows))))
 		if i < k {
-			p.Siblings = append(p.Siblings, tree(rows[k:]))
+			p.Siblings = append(p.Siblings, sibling(rows[k:], pos+2*k))
+			pos++
 			rows = rows[:k]
 		} else {
-			p.Siblings = append(p.Siblings, tree(rows[:k]))
+			p.Siblings = append(p.Siblings, sibling(rows[:k], pos+1))
+			pos += 2 * k
 			rows = rows[k:]
 			i -= k
 		}

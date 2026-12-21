@@ -17,6 +17,7 @@ package ledger
 import (
 	"context"
 	"errors"
+	"math"
 
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/internal/safedecode"
@@ -31,8 +32,31 @@ import (
 func (ls *LedgerState) StakeProofBootstrap(
 	ctx context.Context,
 ) (*stakeproof.Bootstrap, error) {
+	return ls.stakeProofProjection(ctx, nil)
+}
+
+// PrepareStakeProver streams the live projection directly into a prover.
+// The pinned ledger view is released before sorting and hashing the index.
+// Passing an earlier prover permits reuse of unchanged subtree hashes.
+func (ls *LedgerState) PrepareStakeProver(
+	ctx context.Context,
+	previous *stakeproof.Prover,
+) (*stakeproof.Prover, error) {
+	builder := stakeproof.NewBuilder(0, 0)
+	b, err := ls.stakeProofProjection(ctx, builder)
+	if err != nil {
+		return nil, err
+	}
+	return builder.Prepare(b.Point, b.Pools, previous)
+}
+
+func (ls *LedgerState) stakeProofProjection(
+	ctx context.Context,
+	builder *stakeproof.Builder,
+) (*stakeproof.Bootstrap, error) {
 	cfg := ls.config.CardanoNodeConfig
-	if cfg == nil || cfg.ShelleyGenesis() == nil || cfg.ShelleyGenesis().NetworkMagic != 764824073 ||
+	if cfg == nil || cfg.ShelleyGenesis() == nil ||
+		cfg.ShelleyGenesis().NetworkMagic != 764824073 ||
 		ls.config.DelegatorInactivityEnabled ||
 		ls.config.PledgeLeverageEnabled ||
 		ls.config.FullPotRewardsEnabled {
@@ -112,6 +136,13 @@ func (ls *LedgerState) StakeProofBootstrap(
 	if !ok || ls.pinOf(txn) == nil {
 		return nil, errors.New("ledger checkpoint unavailable")
 	}
+	account := func(row stakeproof.Account) error {
+		if builder != nil {
+			return builder.AddAccount(row)
+		}
+		b.Accounts = append(b.Accounts, row)
+		return nil
+	}
 	err = set.Accounts(func(a *models.Account) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -155,17 +186,26 @@ func (ls *LedgerState) StakeProofBootstrap(
 			pool := stakeproof.PoolID(a.Pool)
 			row.Pool = &pool
 		}
-		b.Accounts = append(b.Accounts, row)
-		return nil
+		return account(row)
 	})
 	if err != nil {
 		return nil, err
 	}
 	for key, amount := range pending {
-		b.Accounts = append(
-			b.Accounts,
-			stakeproof.Account{Owner: key, Pending: amount},
-		)
+		if err := account(stakeproof.Account{Owner: key, Pending: amount}); err != nil {
+			return nil, err
+		}
+	}
+	if counter, ok := set.(interface{ Count() (uint64, error) }); builder != nil &&
+		ok {
+		n, err := counter.Count()
+		if err != nil {
+			return nil, err
+		}
+		if n > math.MaxInt {
+			return nil, errors.New("invalid output count")
+		}
+		builder.ReserveOutputs(int(n))
 	}
 	err = set.EachUtxo(func(id []byte, index uint32, raw []byte) error {
 		if err := ctx.Err(); err != nil {
@@ -188,13 +228,17 @@ func (ls *LedgerState) StakeProofBootstrap(
 			return errors.New("invalid live output")
 		}
 		if amount.Sign() != 0 {
-			b.Outputs = append(b.Outputs, stakeproof.Output{
+			output := stakeproof.Output{
 				Tx: stakeproof.Hash(id), Index: index, Coin: amount.Uint64(),
 				Owner: stakeproof.Credential{
 					Tag:  uint8(c.CredType),
 					Hash: c.Credential,
 				},
-			})
+			}
+			if builder != nil {
+				return builder.AddOutput(output)
+			}
+			b.Outputs = append(b.Outputs, output)
 		}
 		return nil
 	})

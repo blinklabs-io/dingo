@@ -1585,6 +1585,7 @@ type blockDecodePipeline interface {
 }
 
 type LedgerState struct {
+	markCache atomic.Pointer[cachedMark]
 	// A single successful-decode receipt retains only a manifest hash. Count
 	// readers still reload and hash every body before reusing that proof.
 	certifiedClosureReceipt atomic.Pointer[lcommon.Blake2b256]

@@ -118,9 +118,14 @@ func endOfFile(r *bufio.Reader) error {
 	return err
 }
 
-// walk authenticates the entire interval, including empty blocks and the
-// boundary crossing. A chain of otherwise valid blocks is not canonical
-// unless it terminates at the independently supplied header hash.
+type blockStream struct {
+	compact    bool
+	out        io.Writer
+	headersIn  *bufio.Reader
+	headersOut io.Writer
+	apply      *replay
+}
+
 func walk(
 	r *bufio.Reader,
 	point Point,
@@ -129,6 +134,22 @@ func walk(
 	out io.Writer,
 	apply *replay,
 ) error {
+	return (blockStream{compact: compact, out: out, apply: apply}).walk(
+		r,
+		point,
+		end,
+	)
+}
+
+// walk authenticates the entire interval, including empty blocks and the
+// boundary crossing. A chain of otherwise valid blocks is not canonical
+// unless it terminates at the independently supplied header hash.
+func (s blockStream) walk(
+	r *bufio.Reader,
+	point Point,
+	end Hash,
+) error {
+	compact, out, apply := s.compact, s.out, s.apply
 	typ, mark, err := point.profile()
 	if err != nil {
 		return err
@@ -142,6 +163,15 @@ func walk(
 		var b blockProof
 		if err := b.decode(frame, typ, compact); err != nil {
 			return err
+		}
+		if s.headersIn != nil {
+			if len(b.Header) != 0 {
+				return ErrInvalid
+			}
+			b.Header, err = readFrame(s.headersIn)
+			if err != nil {
+				return fmt.Errorf("detached header: %w", err)
+			}
 		}
 		h, err := safedecode.Guard(func() (ledger.BlockHeader, error) {
 			return ledger.NewBlockHeaderFromCbor(typ, b.Header)
@@ -189,6 +219,12 @@ func walk(
 			if last {
 				b = blockProof{Header: b.Header}
 			}
+			if s.headersOut != nil {
+				if err := WriteBlock(s.headersOut, b.Header); err != nil {
+					return err
+				}
+				b.Header = nil
+			}
 			raw, err := cbor.Encode(b)
 			if err != nil {
 				return err
@@ -212,15 +248,35 @@ func Generate(
 	end Hash,
 	w io.Writer,
 ) (Distribution, error) {
-	cp, err := b.prepare()
+	p, err := b.Prepare()
 	if err != nil {
 		return Distribution{}, err
 	}
+	return p.Generate(blocks, end, w)
+}
+
+// Generate writes a v1 proof using the precomputed state index.
+func (p *Prover) Generate(
+	blocks io.ReadSeeker,
+	end Hash,
+	w io.Writer,
+) (Distribution, error) {
+	return p.generate(blocks, end, w, nil)
+}
+
+func (p *Prover) generate(
+	blocks io.ReadSeeker,
+	end Hash,
+	w, headers io.Writer,
+) (Distribution, error) {
+	cp := *p.cp
+	root := *cp.state
+	cp.state = &root
 	_, m, err := cp.point.profile()
 	if err != nil {
 		return Distribution{}, err
 	}
-	state := newReplay(cp, m)
+	state := newReplay(&cp, m)
 	src := bufio.NewReader(blocks)
 	if err := walk(src, cp.point, end, false, nil, state); err != nil {
 		return Distribution{}, err
@@ -237,13 +293,18 @@ func Generate(
 	}
 	src.Reset(blocks)
 	dst := bufio.NewWriter(w)
-	if _, err := dst.Write(cp.metadata()); err != nil {
+	meta := cp.metadata()
+	if headers != nil {
+		copy(meta, detachedDomain)
+	}
+	if _, err := dst.Write(meta); err != nil {
 		return Distribution{}, err
 	}
 	if err := cp.state.write(dst); err != nil {
 		return Distribution{}, err
 	}
-	if err := walk(src, cp.point, end, false, dst, nil); err != nil {
+	pass := blockStream{out: dst, headersOut: headers}
+	if err := pass.walk(src, cp.point, end); err != nil {
 		return Distribution{}, err
 	}
 	if _, err := dst.Write(d.Root[:]); err != nil {
@@ -259,10 +320,17 @@ func VerifyTransition(
 	proof io.Reader,
 	trusted, end Hash,
 ) (Distribution, error) {
-	r := bufio.NewReader(proof)
-	prefix := make([]byte, len(domain))
+	return VerifyWithHeaders(proof, nil, trusted, end)
+}
+
+func verify(r, headers *bufio.Reader, trusted, end Hash) (Distribution, error) {
+	expected := domain
+	if headers != nil {
+		expected = detachedDomain
+	}
+	prefix := make([]byte, len(expected))
 	if _, err := io.ReadFull(r, prefix); err != nil ||
-		!bytes.Equal(prefix, []byte(domain)) {
+		!bytes.Equal(prefix, []byte(expected)) {
 		return Distribution{}, ErrInvalid
 	}
 	cp, err := readCheckpoint(r, trusted)
@@ -274,7 +342,8 @@ func VerifyTransition(
 		return Distribution{}, err
 	}
 	state := newReplay(cp, m)
-	if err := walk(r, cp.point, end, true, nil, state); err != nil {
+	pass := blockStream{compact: true, apply: state, headersIn: headers}
+	if err := pass.walk(r, cp.point, end); err != nil {
 		return Distribution{}, err
 	}
 	d, err := state.finish()
@@ -290,6 +359,11 @@ func VerifyTransition(
 			"%w: derived root mismatch",
 			ErrInvalid,
 		)
+	}
+	if headers != nil {
+		if err := endOfFile(headers); err != nil {
+			return Distribution{}, err
+		}
 	}
 	if err := endOfFile(r); err != nil {
 		return Distribution{}, err

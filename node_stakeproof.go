@@ -30,22 +30,22 @@ import (
 // openings. Roots returned here still need independent authentication.
 func (n *Node) StakeProofHandler() http.Handler {
 	return stakeHandler(
-		func(ctx context.Context, epoch uint64) (stakeproof.Distribution, error) {
+		func(ctx context.Context, epoch uint64) (*stakeproof.Tree, error) {
 			n.snapshotMu.RLock()
 			defer n.snapshotMu.RUnlock()
 			ls := n.wallClockLedger.Load()
 			if ls == nil {
-				return stakeproof.Distribution{}, errors.New(
+				return nil, errors.New(
 					"ledger unavailable",
 				)
 			}
-			return ls.MarkDistribution(ctx, epoch)
+			return ls.MarkTree(ctx, epoch)
 		},
 	)
 }
 
 func stakeHandler(
-	read func(context.Context, uint64) (stakeproof.Distribution, error),
+	read func(context.Context, uint64) (*stakeproof.Tree, error),
 ) http.Handler {
 	mux := http.NewServeMux()
 	serve := func(w http.ResponseWriter, r *http.Request) {
@@ -73,7 +73,7 @@ func stakeHandler(
 			)
 			return
 		}
-		var response any = d
+		var response any
 		if id != "" {
 			p, err := d.Prove(pool)
 			if err != nil {
@@ -81,6 +81,8 @@ func stakeHandler(
 				return
 			}
 			response = p
+		} else {
+			response = d.Distribution()
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
@@ -112,6 +114,21 @@ func (n *Node) StakeProofBootstrap(
 		return nil, errors.New("ledger unavailable")
 	}
 	return ls.StakeProofBootstrap(ctx)
+}
+
+// PrepareStakeProver indexes the pinned projection without first building
+// a second copy of every account and output. The previous index is optional.
+func (n *Node) PrepareStakeProver(
+	ctx context.Context,
+	previous *stakeproof.Prover,
+) (*stakeproof.Prover, error) {
+	n.snapshotMu.RLock()
+	defer n.snapshotMu.RUnlock()
+	ls := n.wallClockLedger.Load()
+	if ls == nil {
+		return nil, errors.New("ledger unavailable")
+	}
+	return ls.PrepareStakeProver(ctx, previous)
 }
 
 // WriteStakeProofBlocks writes the source file for stakeproof.Generate.

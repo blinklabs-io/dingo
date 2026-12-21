@@ -32,18 +32,61 @@ func (ls *LedgerState) MarkDistribution(
 	ctx context.Context,
 	epoch uint64,
 ) (stakeproof.Distribution, error) {
-	view, err := ls.AcquireQueryView(ctx, QueryPoint{})
+	tree, err := ls.MarkTree(ctx, epoch)
 	if err != nil {
 		return stakeproof.Distribution{}, err
 	}
+	return tree.Distribution(), nil
+}
+
+type markKey struct {
+	generation *byte
+	version    uint64
+	epoch      uint64
+	network    uint32
+}
+
+type cachedMark struct {
+	key  markKey
+	tree *stakeproof.Tree
+}
+
+// MarkTree returns an immutable tree for a completed mark. Only the most
+// recent request is cached. A new write or store replacement forces a miss.
+func (ls *LedgerState) MarkTree(
+	ctx context.Context,
+	epoch uint64,
+) (*stakeproof.Tree, error) {
+	view, err := ls.AcquireQueryView(ctx, QueryPoint{})
+	if err != nil {
+		return nil, err
+	}
 	defer view.Close()
+	if ls.config.CardanoNodeConfig == nil ||
+		ls.config.CardanoNodeConfig.ShelleyGenesis() == nil {
+		return nil, errors.New("missing network magic")
+	}
+	network := ls.config.CardanoNodeConfig.ShelleyGenesis().NetworkMagic
+	key := markKey{network: network, epoch: epoch}
+	// A read timestamp covers only persisted rows. Staged changes could
+	// alter either the summary or any pool at the very same timestamp.
+	if pin := ls.pinOf(view.txn); pin != nil && len(pin.batches) == 0 {
+		if versioned, ok := pin.set.(interface{ SnapshotVersion() (*byte, uint64) }); ok {
+			key.generation, key.version = versioned.SnapshotVersion()
+			if hit := ls.markCache.Load(); key.generation != nil &&
+				hit != nil &&
+				hit.key == key {
+				return hit.tree, nil
+			}
+		}
+	}
 	db := ls.ledgerDBContext(ctx)
 	summary, err := db.GetEpochSummary(epoch, view.txn)
 	if err != nil {
-		return stakeproof.Distribution{}, err
+		return nil, err
 	}
 	if summary == nil || !summary.SnapshotReady || summary.Epoch != epoch {
-		return stakeproof.Distribution{}, ErrHistoricalStateUnavailable
+		return nil, ErrHistoricalStateUnavailable
 	}
 	rows, err := db.GetPoolStakeSnapshotsByEpoch(
 		epoch,
@@ -51,27 +94,23 @@ func (ls *LedgerState) MarkDistribution(
 		view.txn,
 	)
 	if err != nil {
-		return stakeproof.Distribution{}, err
+		return nil, err
 	}
-	if ls.config.CardanoNodeConfig == nil ||
-		ls.config.CardanoNodeConfig.ShelleyGenesis() == nil {
-		return stakeproof.Distribution{}, errors.New("missing network magic")
+	tree, err := commitMark(network, summary, rows)
+	if err == nil && key.generation != nil {
+		ls.markCache.Store(&cachedMark{key: key, tree: tree})
 	}
-	return commitMark(
-		ls.config.CardanoNodeConfig.ShelleyGenesis().NetworkMagic,
-		summary,
-		rows,
-	)
+	return tree, err
 }
 
 func commitMark(
 	network uint32,
 	summary *models.EpochSummary,
 	rows []*models.PoolStakeSnapshot,
-) (stakeproof.Distribution, error) {
+) (*stakeproof.Tree, error) {
 	// The summary survives ordinary pruning, including for empty epochs.
 	if uint64(len(rows)) != summary.TotalPoolCount {
-		return stakeproof.Distribution{}, ErrHistoricalStateUnavailable
+		return nil, ErrHistoricalStateUnavailable
 	}
 	entries := make([]stakeproof.Entry, len(rows))
 	for i, row := range rows {
@@ -79,7 +118,7 @@ func commitMark(
 			row.SnapshotType != models.PoolStakeSnapshotTypeMark ||
 			len(row.PoolKeyHash) != len(stakeproof.PoolID{}) ||
 			row.CalculationVersion != models.RewardStakeCalculationVersion {
-			return stakeproof.Distribution{}, errors.New(
+			return nil, errors.New(
 				"invalid stake snapshot row",
 			)
 		}
@@ -88,7 +127,7 @@ func commitMark(
 			Stake: uint64(row.TotalStake),
 		}
 	}
-	d, err := stakeproof.Commit(
+	d, err := stakeproof.NewTree(
 		stakeproof.Mark{
 			Network:  network,
 			Epoch:    summary.Epoch,
@@ -97,10 +136,10 @@ func commitMark(
 		entries,
 	)
 	if err != nil {
-		return stakeproof.Distribution{}, err
+		return nil, err
 	}
-	if d.Total != uint64(summary.TotalActiveStake) {
-		return stakeproof.Distribution{}, errors.New(
+	if d.Total() != uint64(summary.TotalActiveStake) {
+		return nil, errors.New(
 			"inconsistent stake snapshot total",
 		)
 	}

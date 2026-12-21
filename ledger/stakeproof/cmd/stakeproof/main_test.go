@@ -77,12 +77,98 @@ func TestOfflineVerification(t *testing.T) {
 	got := runCLI("verify", checkpoint.String(), end, path)
 	require.Equal(t, generated, got)
 
+	headers := filepath.Join(dir, "headers.zst")
+	packed := filepath.Join(dir, "packed.zst")
+	require.Equal(
+		t,
+		got,
+		runCLI(
+			"prove",
+			"--reuse",
+			checkpoint.String(),
+			"--zstd",
+			"--headers",
+			headers,
+			state,
+			src,
+			end,
+			packed,
+		),
+	)
+	require.Equal(
+		t,
+		got,
+		runCLI(
+			"verify",
+			"--headers",
+			headers,
+			checkpoint.String(),
+			end,
+			packed,
+		),
+	)
+	// A hit cannot require archived source files. It must still authenticate both anchors.
+	reuse := []string{
+		"prove",
+		"--reuse",
+		checkpoint.String(),
+		"--headers",
+		headers,
+		"missing",
+		"missing",
+		end,
+		packed,
+	}
+	require.Equal(t, got, runCLI(reuse...))
+	reuse[2] = end
+	require.Error(t, run(reuse, &output))
+	reuse[2] = checkpoint.String()
+	reuse[7] = checkpoint.String()
+	require.Error(t, run(reuse, &output))
+	reuse[7] = end
+	raw, err := os.ReadFile(packed)
+	require.NoError(t, err)
+	raw[len(raw)-1] ^= 1
+	require.NoError(t, os.WriteFile(packed, raw, 0o600))
+	require.Error(t, run(reuse, &output))
+	fail := filepath.Join(dir, "no-proof")
+	require.Error(
+		t,
+		run([]string{"prove", "--reuse", end, state, src, end, fail}, &output),
+	)
+	require.NoFileExists(t, fail)
+	require.Error(
+		t,
+		run(
+			[]string{"prove", "--headers", headers, state, src, end, fail},
+			&output,
+		),
+	)
+	require.NoFileExists(t, fail)
+	require.Empty(t, output.Bytes())
+
 	var d stakeproof.Distribution
 	require.NoError(t, json.Unmarshal([]byte(got), &d))
 	root := d.Root.String()
 	require.Equal(t, got, runCLI("distribution", root, writeJSON("mark", d)))
 	p, err := d.Prove(pool)
 	require.NoError(t, err)
+	var opened stakeproof.Proof
+	encoded := runCLI(
+		"opening",
+		root,
+		pool.String(),
+		filepath.Join(dir, "mark"),
+	)
+	require.NoError(t, json.Unmarshal([]byte(encoded), &opened))
+	require.Equal(t, p, opened)
+	require.Error(
+		t,
+		run(
+			[]string{"opening", end, pool.String(), filepath.Join(dir, "mark")},
+			&output,
+		),
+	)
 	opening := writeJSON("opening", p)
 	var e stakeproof.Entry
 	entry := runCLI("member", root, pool.String(), opening)
@@ -93,4 +179,33 @@ func TestOfflineVerification(t *testing.T) {
 		t,
 		run([]string{"member", root, wrong.String(), opening}, &output),
 	)
+}
+
+func TestReadProver(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	name := filepath.Join(dir, "projection")
+	b := stakeproof.Bootstrap{
+		Point: stakeproof.Point{
+			Target: 556,
+			Slot:   154828799,
+			Header: stakeproof.Hash{2},
+		},
+		Pools: []stakeproof.PoolID{{1}},
+	}
+	b.Outputs = []stakeproof.Output{{Tx: stakeproof.Hash{3}, Coin: 5}}
+	b.Accounts = []stakeproof.Account{{Pool: &b.Pools[0], Pending: 7}}
+	raw, err := json.Marshal(b)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(name, raw, 0o600))
+	got, err := readProver(name)
+	require.NoError(t, err)
+	want, err := b.Checkpoint()
+	require.NoError(t, err)
+	require.Equal(t, want, got.Checkpoint())
+	for _, bad := range []string{"[]", string(raw) + "{}", string(raw[:len(raw)-1]), `{"unknown":[]}`, `{"accounts":{}}`, `{"outputs":[],"outputs":[]}`, `{"accounts":[{"extra":5}]}`} {
+		require.NoError(t, os.WriteFile(name, []byte(bad), 0o600))
+		_, err = readProver(name)
+		require.Error(t, err)
+	}
 }

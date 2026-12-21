@@ -36,7 +36,7 @@ type record struct {
 type trie struct {
 	hash   Hash
 	bit    int
-	row    *record
+	rows   []record
 	child  [2]*trie
 	opened bool
 }
@@ -50,78 +50,135 @@ const (
 
 func bitAt(k Hash, i int) byte { return (k[i/8] >> (7 - i%8)) & 1 }
 
-func makeTrie(rows []record) (*trie, error) {
+// The prover keeps sorted records at the bottom of the tree. Materializing
+// a pair of heap objects per record costs more than the input projection.
+// The wire tree is unchanged, including its discriminating bits.
+func makeTrie(rows []record, prior *trie) (*trie, error) {
 	slices.SortFunc(
 		rows,
 		func(a, b record) int { return bytes.Compare(a.Key[:], b.Key[:]) },
 	)
-	return build(rows)
-}
-
-func build(rows []record) (*trie, error) {
-	t := &trie{bit: -1}
-	switch len(rows) {
-	case 0:
-		t.hash = blake2b.Sum256([]byte{empty})
-	case 1:
-		t.row = &rows[0]
-		t.hash = t.leafHash()
-	default:
-		first, last := rows[0].Key, rows[len(rows)-1].Key
-		for i, v := range first {
-			if v != last[i] {
-				t.bit = i*8 + bits.LeadingZeros8(v^last[i])
-				break
-			}
-		}
-		if t.bit < 0 {
+	for i := 1; i < len(rows); i++ {
+		if rows[i-1].Key == rows[i].Key {
 			return nil, errors.New("duplicate state key")
 		}
-		i, _ := slices.BinarySearchFunc(
-			rows,
-			byte(1),
-			func(r record, b byte) int { return int(bitAt(r.Key, t.bit)) - int(b) },
-		)
-		left, err := build(rows[:i])
-		if err != nil {
-			return nil, err
-		}
-		right, err := build(rows[i:])
-		if err != nil {
-			return nil, err
-		}
-		t.child = [2]*trie{left, right}
-		t.hash = t.forkHash()
 	}
-	return t, nil
+	return build(rows, prior), nil
 }
 
-func (t *trie) leafHash() Hash {
-	b := append([]byte{terminal}, t.row.Key[:]...)
-	return blake2b.Sum256(append(b, t.row.Value[:]...))
+// Sorted, distinct endpoints determine the first bit that divides the range.
+func partition(rows []record) (int, int) {
+	first, last := rows[0].Key, rows[len(rows)-1].Key
+	for i, v := range first {
+		if v != last[i] {
+			bit := i*8 + bits.LeadingZeros8(v^last[i])
+			n, _ := slices.BinarySearchFunc(
+				rows,
+				byte(1),
+				func(r record, b byte) int {
+					return int(bitAt(r.Key, bit)) - int(b)
+				},
+			)
+			return bit, n
+		}
+	}
+	panic("duplicate state key after sort")
 }
 
-func (t *trie) splitBit() byte {
-	return byte(t.bit) //nolint:gosec // Key bits are in [0, 255].
+func leafHash(row *record) Hash {
+	var b [70]byte
+	b[0] = terminal
+	copy(b[1:], row.Key[:])
+	copy(b[33:], row.Value[:])
+	return blake2b.Sum256(b[:])
+}
+
+func forkHash(bit int, left, right Hash) Hash {
+	var b [66]byte
+	b[0] = fork
+	b[1] = byte(bit) //nolint:gosec // A bit within a 256-bit key.
+	copy(b[2:], left[:])
+	copy(b[34:], right[:])
+	return blake2b.Sum256(b[:])
+}
+
+func rangeHash(rows []record) Hash {
+	switch len(rows) {
+	case 0:
+		return blake2b.Sum256([]byte{empty})
+	case 1:
+		return leafHash(&rows[0])
+	}
+	bit, n := partition(rows)
+	return forkHash(bit, rangeHash(rows[:n]), rangeHash(rows[n:]))
+}
+
+func build(rows []record, prior *trie) *trie {
+	// Small pages bound the work of opening a path. Matching only complete
+	// records permits reuse even when the new snapshot is on a different fork.
+	if len(rows) <= 64 {
+		t := &trie{bit: -1, rows: rows}
+		if prior != nil && prior.bit < 0 && slices.Equal(prior.rows, rows) {
+			t.hash = prior.hash
+		} else {
+			t.hash = rangeHash(rows)
+		}
+		return t
+	}
+	bit, n := partition(rows)
+	old := previousChildren(prior, bit)
+	return newFork(bit, build(rows[:n], old[0]), build(rows[n:], old[1]))
+}
+
+func previousChildren(prior *trie, bit int) [2]*trie {
+	if prior != nil && prior.bit == bit {
+		return prior.child
+	}
+	return [2]*trie{}
+}
+
+func newFork(bit int, left, right *trie) *trie {
+	return &trie{
+		bit:   bit,
+		child: [2]*trie{left, right},
+		hash:  forkHash(bit, left.hash, right.hash),
+	}
 }
 
 func (t *trie) forkHash() Hash {
-	b := append([]byte{fork, t.splitBit()}, t.child[0].hash[:]...)
-	return blake2b.Sum256(append(b, t.child[1].hash[:]...))
+	return forkHash(t.bit, t.child[0].hash, t.child[1].hash)
 }
 
+// A proof begins with a private copy of the root. Copy only the paths it
+// opens. Siblings in the frozen index can be read by multiple provers.
 func (t *trie) lookup(key Hash) ([37]byte, error) {
-	for t.bit >= 0 {
+	for {
+		if len(t.rows) > 1 {
+			bit, n := partition(t.rows)
+			t.bit = bit
+			t.child = [2]*trie{
+				{bit: -1, rows: t.rows[:n]},
+				{bit: -1, rows: t.rows[n:]},
+			}
+			t.rows = nil
+		} else if !t.opened && t.bit >= 0 {
+			for i, c := range t.child {
+				cp := *c
+				t.child[i] = &cp
+			}
+		}
 		t.opened = true
+		if t.bit < 0 {
+			break
+		}
 		t = t.child[bitAt(key, t.bit)]
 	}
-	t.opened = true
-	if t.row == nil {
+	if len(t.rows) == 0 {
 		if t.hash != blake2b.Sum256([]byte{empty}) {
 			return [37]byte{}, errors.New("missing state opening")
 		}
-	} else if t.row.Key == key {
-		return t.row.Value, nil
+	} else if t.rows[0].Key == key {
+		return t.rows[0].Value, nil
 	}
 	return [37]byte{}, nil
 }
@@ -130,10 +187,19 @@ var order = binary.BigEndian
 
 func (t *trie) write(w io.Writer) error {
 	if !t.opened {
-		return binary.Write(w, order, append([]byte{hidden}, t.hash[:]...))
+		h := t.hash
+		if len(t.rows) > 0 && h == (Hash{}) {
+			h = rangeHash(t.rows)
+		}
+		var b [33]byte
+		b[0] = hidden
+		copy(b[1:], h[:])
+		_, err := w.Write(b[:])
+		return err
 	}
 	if t.bit >= 0 {
-		if _, err := w.Write([]byte{fork, t.splitBit()}); err != nil {
+		//nolint:gosec // A discriminating bit in a 256-bit key.
+		if _, err := w.Write([]byte{fork, byte(t.bit)}); err != nil {
 			return err
 		}
 		if err := t.child[0].write(w); err != nil {
@@ -141,14 +207,14 @@ func (t *trie) write(w io.Writer) error {
 		}
 		return t.child[1].write(w)
 	}
-	if t.row == nil {
+	if len(t.rows) == 0 {
 		_, err := w.Write([]byte{empty})
 		return err
 	}
 	if _, err := w.Write([]byte{terminal}); err != nil {
 		return err
 	}
-	return binary.Write(w, order, t.row)
+	return binary.Write(w, order, &t.rows[0])
 }
 
 func readTrie(r io.Reader, parent int) (*trie, error) {
@@ -156,7 +222,7 @@ func readTrie(r io.Reader, parent int) (*trie, error) {
 	if err := binary.Read(r, order, &tag); err != nil {
 		return nil, err
 	}
-	t := &trie{bit: -1}
+	t := &trie{bit: -1, opened: true}
 	switch tag {
 	case hidden:
 		if _, err := io.ReadFull(r, t.hash[:]); err != nil {
@@ -165,11 +231,11 @@ func readTrie(r io.Reader, parent int) (*trie, error) {
 	case empty:
 		t.hash = blake2b.Sum256([]byte{empty})
 	case terminal:
-		t.row = new(record)
-		if err := binary.Read(r, order, t.row); err != nil {
+		t.rows = make([]record, 1)
+		if err := binary.Read(r, order, &t.rows[0]); err != nil {
 			return nil, err
 		}
-		t.hash = t.leafHash()
+		t.hash = leafHash(&t.rows[0])
 	case fork:
 		var bit byte
 		if err := binary.Read(r, order, &bit); err != nil {

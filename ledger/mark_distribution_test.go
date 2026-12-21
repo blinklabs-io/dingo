@@ -16,9 +16,13 @@ package ledger
 
 import (
 	"bytes"
+	"encoding/json"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/types"
+	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/ledger/stakeproof"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
@@ -43,7 +47,7 @@ func TestCommitMarkRejectsIncompleteCapture(t *testing.T) {
 	rows := []*models.PoolStakeSnapshot{row}
 	d, err := commitMark(42, s, rows)
 	require.NoError(t, err)
-	require.Equal(t, s.BoundarySlot, d.Boundary)
+	require.Equal(t, s.BoundarySlot, d.Distribution().Boundary)
 	row.TotalStake++
 	_, err = commitMark(42, s, rows)
 	require.Error(t, err)
@@ -85,6 +89,25 @@ func TestMarkDistribution(t *testing.T) {
 	require.Len(t, d.Entries, 1)
 	require.Equal(t, oneTrillion, d.Entries[0].Stake)
 	require.NoError(t, d.Verify(d.Root))
+	tree, err := ls.MarkTree(t.Context(), 2)
+	require.NoError(t, err)
+	cached, err := ls.MarkTree(t.Context(), 2)
+	require.NoError(t, err)
+	require.Same(t, tree, cached)
+	d.Entries[0].Stake++
+	require.Equal(t, oneTrillion, tree.Total())
+	require.Equal(t, oneTrillion, tree.Distribution().Entries[0].Stake)
+	// A same-height replacement must invalidate the cached distribution.
+	row.TotalStake++
+	require.NoError(
+		t,
+		seedDB(
+			t,
+			db,
+		).SavePoolStakeSnapshots([]*models.PoolStakeSnapshot{row}, nil),
+	)
+	_, err = ls.MarkTree(t.Context(), 2)
+	require.ErrorContains(t, err, "inconsistent stake snapshot total")
 	_, err = ls.MarkDistribution(t.Context(), 3)
 	require.ErrorIs(t, err, ErrHistoricalStateUnavailable)
 }
@@ -133,4 +156,66 @@ func TestWriteStakeProofBlocks(t *testing.T) {
 	require.Error(t, ls.WriteStakeProofBlocks(
 		t.Context(), previous, boot.Header, &src,
 	))
+}
+
+// Cache misses read and validate all pool rows. Each hit still acquires a
+// pinned query view. Both paths include JSON encoding but exclude HTTP.
+func BenchmarkMarkOpening(b *testing.B) {
+	db, err := dbtest.NewDatabase(b, &database.Config{DataDir: b.TempDir()})
+	require.NoError(b, err)
+	ls := &LedgerState{
+		db:         db,
+		currentEra: eras.ConwayEraDesc,
+		config: LedgerStateConfig{
+			CardanoNodeConfig: newTestShelleyGenesisCfg(b),
+		},
+	}
+	fxAttachLedgerDB(b, ls)
+	ls.consensus.Store(
+		&consensusSnapshot{
+			currentEpoch: models.Epoch{EpochId: 301},
+			currentEra:   eras.ConwayEraDesc,
+		},
+	)
+	const n = 3000
+	rows := make([]*models.PoolStakeSnapshot, n)
+	for i := range rows {
+		id := stakeproof.PoolID{byte(i >> 8), byte(i)}
+		rows[i] = &models.PoolStakeSnapshot{
+			Epoch:              209,
+			SnapshotType:       models.PoolStakeSnapshotTypeMark,
+			PoolKeyHash:        id[:],
+			TotalStake:         types.Uint64(oneTrillion),
+			CapturedSlot:       4924799,
+			CalculationVersion: models.RewardStakeCalculationVersion,
+		}
+	}
+	require.NoError(b, seedDB(b, db).SavePoolStakeSnapshots(rows, nil))
+	sm := epochSummary(209, n*oneTrillion)
+	sm.TotalPoolCount = n
+	sm.BoundarySlot = 4924800
+	require.NoError(b, seedDB(b, db).SaveEpochSummary(sm, nil))
+	pool := stakeproof.PoolID(rows[n/2].PoolKeyHash)
+	for _, name := range []string{"miss", "hit"} {
+		b.Run(name, func(b *testing.B) {
+			_, err := ls.MarkTree(b.Context(), 209)
+			require.NoError(b, err)
+			for b.Loop() {
+				if name == "miss" {
+					ls.markCache.Store(nil)
+				}
+				tree, err := ls.MarkTree(b.Context(), 209)
+				if err != nil {
+					b.Fatal(err)
+				}
+				proof, err := tree.Prove(pool)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if _, err := json.Marshal(proof); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }

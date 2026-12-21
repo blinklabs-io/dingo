@@ -3478,6 +3478,14 @@ The [stake proof API](docs/stake-proofs.md) derives roots from the existing
 mark rows and epoch summaries. Regenerating a transition also requires an
 archived starting state and the intervening blocks.
 
+The mark service caches the last tree by epoch and pinned Badger read
+version. Staged views bypass this cache. A store generation distinguishes
+timestamps reused by a reset or restore. The cache holds no open read
+transaction. The prepared prover index lives in memory. Proof files and
+exported marks can be kept outside the database with retention disabled.
+Enabling retention still includes the extra historical rows in each live
+set recovery checkpoint.
+
 `GetPoolStakeSnapshot` reads one pool's row by its `s` key, under the batches
 the transaction sees, without reading the epoch's other rows. Header
 verification makes that read for every header it checks, so its cost must not

@@ -297,3 +297,8 @@ func (s *Set) PoolStakeSnapshot(
 	}
 	return decodeSnapshot(*row)
 }
+
+// SnapshotVersion identifies the commit of a pinned ledger view.
+func (s *Set) SnapshotVersion() (*byte, uint64) {
+	return s.store.SnapshotVersion()
+}

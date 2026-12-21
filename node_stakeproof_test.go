@@ -29,15 +29,15 @@ import (
 func TestStakeProofHandler(t *testing.T) {
 	t.Parallel()
 	pool := stakeproof.PoolID{1}
-	d, err := stakeproof.Commit(
+	d, err := stakeproof.NewTree(
 		stakeproof.Mark{Epoch: 42},
 		[]stakeproof.Entry{{Pool: pool, Stake: 17}},
 	)
 	require.NoError(t, err)
 	h := stakeHandler(
-		func(_ context.Context, n uint64) (stakeproof.Distribution, error) {
+		func(_ context.Context, n uint64) (*stakeproof.Tree, error) {
 			if n != 42 {
-				return stakeproof.Distribution{}, ledger.ErrHistoricalStateUnavailable
+				return nil, ledger.ErrHistoricalStateUnavailable
 			}
 			return d, nil
 		},
@@ -53,10 +53,10 @@ func TestStakeProofHandler(t *testing.T) {
 	}
 	var dist stakeproof.Distribution
 	require.NoError(t, json.Unmarshal(get("42", 200), &dist))
-	require.NoError(t, dist.Verify(d.Root))
+	require.NoError(t, dist.Verify(d.Distribution().Root))
 	var p stakeproof.Proof
 	require.NoError(t, json.Unmarshal(get("42/pools/"+pool.String(), 200), &p))
-	require.NoError(t, p.Verify(d.Root, pool))
+	require.NoError(t, p.Verify(d.Distribution().Root, pool))
 	get("41", 404)
 	get("42/pools/"+stakeproof.PoolID{2}.String(), 404)
 	get("-1", 400)

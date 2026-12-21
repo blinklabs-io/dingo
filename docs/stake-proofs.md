@@ -124,7 +124,9 @@ extend block retention or archive the starting projection. See
 
 The anonymous HTTP service reads completed mark rows and their summary
 in one query view. It checks the calculation version, count and total.
-It builds the root on demand. The endpoints work on any network with
+It caches one immutable tree for the last requested epoch and pinned database
+version. A write or store replacement forces a miss. Views with staged
+changes bypass the cache. The endpoints work on any network with
 these snapshots. Pool IDs are 56 hex digits. Amounts are decimal strings.
 
 ```sh
@@ -201,9 +203,141 @@ wc -c "$d/209.proof" "$d/verified.json"
 The CLI refuses to overwrite an existing proof. Prefix the two proof commands
 with `/usr/bin/time -l` on macOS or `/usr/bin/time -v` on Linux for peak RSS.
 
+### Reduce prover costs
+
+If 1,000 clients ask for the same transition, produce one file and serve
+copies. Give each checkpoint and canonical endpoint its own path. Wait for
+a stable boundary before advertising it. Withdraw the path if its chain
+becomes orphaned. A client must still authenticate both anchors.
+
+The following commands continue the example above. They use the existing Go
+binary and write files outside the node database. The output directory must
+support hard links. The CLI writes private temporary files and links the
+finished proof into place last. An interrupted two-file publication can
+leave a header file without a proof. Use a fresh path in that case.
+
+```sh
+stakeproof prove --zstd --reuse "$checkpoint" "$d/state.json" "$d/208.bin" "$end" "$d/209.zst" > "$d/mark-zstd.json"
+stakeproof verify "$checkpoint" "$end" "$d/209.zst" > "$d/checked.json"
+cmp "$d/verified.json" "$d/checked.json"
+pool=00000036d515e12e18cd3c88c74f09a67984c2c279a5296aa96efe89
+stakeproof opening "$root" "$pool" "$d/checked.json" > "$d/pool.json"
+stakeproof member "$root" "$pool" "$d/pool.json"
+```
+
+On a miss `--reuse` checks the projection digest before proving. On a hit it
+verifies the existing proof against both arguments and skips the state and
+block files. A corrupt or mismatched file fails the command. Reuse preserves
+the existing encoding. It still pays for verification, so a static file
+server should serve the finished artifact directly. Neither retention nor
+the HTTP service needs to be enabled for an offline publisher. A verified
+mark suffices to regenerate membership proofs. A transition needs the saved
+proof or its complete inputs.
+
+Clients that already hold the exact original headers can skip downloading
+a second copy. Keep both files available for other clients.
+
+```sh
+stakeproof prove --zstd --headers "$d/209.headers" "$d/state.json" "$d/208.bin" "$end" "$d/209.body" > "$d/split-mark.json"
+stakeproof verify --headers "$d/209.headers" "$checkpoint" "$end" "$d/209.body" > "$d/split-check.json"
+cmp "$d/verified.json" "$d/split-check.json"
+```
+
+The separate stream contains one `WriteBlock` frame per original header
+including the boundary. The proof uses `dingo/mainnet/stake/h1` in place of
+the transport prefix and leaves each header field empty. The checkpoint
+digest remains in the `v1` domain. Verification consumes both streams to EOF.
+Missing or extra headers fail verification. The verifier still checks every
+parent link, slot, body hash and endpoint. A list of header hashes alone
+is insufficient.
+
+`--zstd` uses the existing Go Zstandard encoder with one worker per stream
+and a 4 MiB window. The verifier detects compression separately for each
+stream and accepts windows up to 8 MiB. This bounds the decoder window.
+It does not bound total replay work. Normal single-file proofs decompress
+to the original v1 bytes.
+
+### Reuse a prepared checkpoint
+
+For a prover embedded in a node, call `Node.PrepareStakeProver(ctx, nil)`.
+The call adds rows directly to the index builder. It releases the ledger
+view before sorting and hashing. Use `p.Point().Header` as the start for
+`Node.WriteStakeProofBlocks`. Use `p.Checkpoint()` for the digest that
+clients must authenticate independently. `p.WriteProof` accepts
+`stakeproof.Encoding{Zstd: true}` and an optional `Headers` writer.
+Use `stakeproof.VerifyWithHeaders` for the two-stream variant.
+
+For an existing export call `Bootstrap.Prepare()`. The index stores sorted
+pages of up to 64 records and the hashes of the upper branches. It expands
+only the paths used by each proof. Concurrent generations use private paths.
+Pass the previous prover to the next node export or call `p.Refresh(next)`
+on a fresh bootstrap to reuse hashes of byte-identical pages. Refresh still
+reads and sorts the new projection and recomputes balances and pool totals.
+It requires both indexes in memory during construction. No proof index is
+written on the consensus path or saved in recovery checkpoints. Restarting
+a prover requires rebuilding its index if a finished artifact is unavailable.
+
+### Measurements after optimization
+
+I used the same M5 and mainnet files as the baseline below. Sizes are bytes.
+The headers column is the extra download for clients without a header cache.
+
+| Input | Raw | Zstandard | Separate body | Separate headers |
+| --- | ---: | ---: | ---: | ---: |
+| Shelley 208 to mark 209 | 42,100,680 | 21,652,010 | 11,889,351 | 9,447,262 |
+| Same mark from slot 4562600 | 34,631,532 | 18,033,129 | 9,866,059 | 7,904,355 |
+| Conway 555 block evidence only | 142,007,682 | 42,811,960 | 31,949,755 | 7,137,889 |
+
+The full Shelley proof matched the previous CLI output byte for byte after
+decompression. Both header modes returned the same distribution. Generating
+from the prepared later checkpoint took 0.95 s raw, 1.23 s compressed or
+1.38 s with two compressed streams. These are medians of three runs of two
+operations. Packaging compressed Conway block evidence took 1.91 s or
+1.96 s with separate headers over three single runs. It excludes stake
+openings and transaction replay. A complete Conway cost remains unknown.
+
+For an isolated synthetic test I used 5 million outputs, 1.25 million
+credentials and 3,000 pools. The following values are medians of three
+fresh processes. Peak RSS includes all resident input data. The first row
+uses the pre-change implementation at `fdf02e8` and the same generated rows.
+
+| Operation | Time | Peak RSS |
+| --- | ---: | ---: |
+| Previous in-memory build | 9.37 s | 2.30 GB |
+| Compact in-memory build | 7.56 s | 1.15 GB |
+| Refresh after changing one in 1,000 output values | 4.82 s | 1.77 GB |
+| Stream rows with output count hint | 10.19 s | 0.75 GB |
+
+The streaming timer includes synthetic row generation. The other timers
+start with the rows prepared. None measures the running node, ledger scan,
+reward calculation or subsequent replay. A 3,000-pool synthetic ledger
+query took 7.19 ms on a cache miss versus 14.1 microseconds on a hit.
+Allocations fell from 3.44 MB to 7.53 KB per request. Both include the pinned
+read and JSON encoding. They exclude HTTP. This is one repeatedly requested
+epoch with no interleaved writes.
+
+```sh
+go test ./ledger -run '^$' -bench '^BenchmarkMarkOpening$' -benchmem -count=3
+go test ./ledger/stakeproof -run '^$' -bench '^BenchmarkMainnetProver$' -benchtime=2x -count=3
+go test ./ledger/stakeproof -run '^$' -bench '^BenchmarkMainnetConwayBlocks/(zstd|detached)$' -benchtime=1x -count=3
+go test -c -o "$d/prover.test" ./ledger/stakeproof
+export DINGO_STAKE_OUTPUTS=5000000
+for op in build refresh stream
+do
+  for run in 1 2 3
+  do
+    /usr/bin/time -l "$d/prover.test" -test.run '^$' -test.bench "^BenchmarkProverProjection/$op$" -test.benchtime=1x -test.benchmem
+  done
+done
+```
+
+Use `/usr/bin/time -v` on Linux. The standalone CLI streams its JSON input.
+Its allocator behavior can differ from the streaming fixture because JSON
+has no row count hint.
+
 ## Mainnet measurements
 
-These are local results on an Apple M5 with 16 GB of memory, macOS arm64
+These baseline measurements predate the optimization. They ran on an Apple M5 with 16 GB of memory, macOS arm64
 and Go 1.26.12. Each benchmark ran separately after the integration tests
 and linters had finished. Transition times are medians of three benchmark runs of
 three operations each. Generation reads local framed blocks and writes to
@@ -295,16 +429,14 @@ go test ./internal/utxoset -run '^$' -bench '^BenchmarkStakeSync$' -benchtime=1x
 ### Production limits
 
 Historical pool lookups are practical at this scale. The node does no
-per-block proving or Merkle maintenance. It reads all pools to regenerate
-an opening. A client can reuse a verified root for many pool requests.
+per-block proving or Merkle maintenance. It reads all pools on a cache miss. A client can reuse a verified root for many pool requests.
 
 Transition verification still processes every intervening header and
 transaction body. A single proof already costs tens of megabytes in the
-first Shelley epoch. The prover also builds the entire initial tree in
-memory. Retaining a distribution alone cannot regenerate a transition.
+first Shelley epoch. The prover keeps the projected state in memory. Retaining a distribution alone cannot regenerate a transition.
 Archive either the proof itself or the starting projection and complete
-block range. Full Conway exports, peak memory with millions of outputs,
-long-term compaction, and the cost of reconstructing lost checkpoints
+block range. Full Conway exports, live node peak memory,
+long-term compaction and the cost of reconstructing lost checkpoints
 remain unmeasured. Treat this as an offline prototype. A production light
 client would need independently authenticated anchors, more era coverage,
 differential tests against full ledger snapshots and resource testing on

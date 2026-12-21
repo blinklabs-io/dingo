@@ -326,6 +326,7 @@ func (s *Store) Restore(ctx context.Context, r io.Reader) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	s.generation.Store(new(byte))
 	if err := s.db.Load(r, 256); err != nil {
 		return err
 	}
@@ -504,5 +505,6 @@ func (s *Store) Reset() error {
 	if s.snap != nil {
 		return ErrSnapshotReadOnly
 	}
+	s.generation.Store(new(byte))
 	return s.db.DropAll()
 }
