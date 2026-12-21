@@ -141,6 +141,14 @@ func (h engineHost) RewardRolledBackCredentials(
 	if r == nil {
 		return nil, false, nil
 	}
+	// The set lists the accounts of the rollbacks it applied. A rollback
+	// txn sees staged has not reached it, and the accounts that rollback
+	// restores are not listed.
+	for _, o := range h.ls.stagedOps(txn) {
+		if o.rollbackTo != nil {
+			return nil, false, nil
+		}
+	}
 	return r.RewardRolledBackCredentials(after)
 }
 
