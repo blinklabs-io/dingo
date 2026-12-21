@@ -4493,7 +4493,12 @@ func (ls *LedgerState) resolveRollbackTarget(
 	point ocommon.Point,
 	currentTip ochainsync.Tip,
 ) (ocommon.Point, error) {
-	sameSlotCompetitor := point.Slot == currentTip.Point.Slot &&
+	// Origin shares slot 0 with a real slot-0 block but is not a competitor
+	// at that slot: nothing lies below it to redirect to, and rolling back to
+	// it already undoes the slot-0 block.
+	isOrigin := point.Slot == 0 && len(point.Hash) == 0
+	sameSlotCompetitor := !isOrigin &&
+		point.Slot == currentTip.Point.Slot &&
 		!bytes.Equal(point.Hash, currentTip.Point.Hash)
 	if sameSlotCompetitor {
 		durableTip, tipErr := ls.ledgerDB().GetTip(nil)
