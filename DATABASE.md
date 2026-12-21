@@ -2719,9 +2719,11 @@ cursor as absent and clears the epoch itself. The epoch
 boundary applies its round atomically, so its run clears whatever the
 background runs left in its own single transaction. The pool outputs and
 DRep pending credits of the last call are bounded by the pool and DRep counts, not
-by the batch size. Between batches, readers of reward history, which take every spendable
-unguarded `reward_account_output` row without checking the round's credit, see
-the rows not yet cleared, as they already see a round's committed chunks. A resumed round keeps
+by the batch size. Reward history reads skip the `reward_account_output` rows of an epoch whose
+cursor has `resetting` set, so a clearing interrupted between batches never
+shows a partly deleted epoch; they return the rows again once the clearing
+ends. They still take every spendable unguarded row of other epochs without
+checking the round's credit, so they see a round's committed chunks. A resumed round keeps
 the captured slot the cursor records, whichever slot the background run, the
 epoch boundary or start-up resolved it at, so a round's output rows carry one
 captured slot; a round resumed before rounds adopted the cursor's slot holds
