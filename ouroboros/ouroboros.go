@@ -378,6 +378,10 @@ type Ouroboros struct {
 	acceptedHeaderTips map[ouroboros.ConnectionId][]byte
 	// Per-peer rate limiter for TxSubmission server
 	txSubmissionRateLimiter *txSubmissionRateLimiter
+	// txsubmissionClaims keeps the tx-submission loops of different
+	// connections from fetching the same transaction body at once. Nil
+	// disables the coordination.
+	txsubmissionClaims *txsubmissionClaims
 	// txsubmissionPeerScoreThreshold overrides the score at which a peer's
 	// claim priority starts to drop; zero keeps the default. Tests only.
 	txsubmissionPeerScoreThreshold float64
@@ -1085,6 +1089,8 @@ func newOuroboros(cfg OuroborosConfig) *Ouroboros {
 			burst,
 		)
 	}
+	o.txsubmissionClaims = newTxsubmissionClaims()
+	o.txsubmissionClaims.observe = o.recordTxsubmissionClaim
 	if cfg.PromRegistry != nil {
 		o.initBlockfetchMetrics()
 		o.initHeaderArrivalMetrics()

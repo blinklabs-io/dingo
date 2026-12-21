@@ -604,6 +604,8 @@ func (o *Ouroboros) txsubmissionServerInit(
 		// closing under it.
 		exitReason := txsubmissionLoopExitConnectionClosed
 		defer func() { o.recordTxsubmissionLoopExit(exitReason) }()
+		// No claim may outlive the loop that holds it.
+		defer o.txsubmissionClaims.releaseConn(ctx.ConnectionId)
 		// A headroom wait also ends when the connection closes under it,
 		// which is not a headroom problem.
 		headroomExitReason := func() string {
@@ -634,6 +636,10 @@ func (o *Ouroboros) txsubmissionServerInit(
 		// which is all the next request may acknowledge.
 		var pending []txsubmission.TxIdAndSize
 		var settled int
+		// Offered IDs another peer is fetching. They stay unfetched and
+		// unacknowledged until that peer settles or loses its claim, so a
+		// peer that fails cannot take the transaction with it.
+		var deferred []txsubmission.TxIdAndSize
 		peerScore := txsubmissionPeerScore{threshold: o.txsubmissionPeerScoreThreshold}
 		backoffTimer := time.NewTimer(0)
 		backoffTimer.Stop()
@@ -649,12 +655,33 @@ func (o *Ouroboros) txsubmissionServerInit(
 				}
 			}
 			headroom, limitAdmission := o.mempool.(mempool.AdmissionHeadroom)
+			var carry []txsubmission.TxIdAndSize
+			if len(deferred) > 0 {
+				var ok bool
+				carry, ok = o.awaitTxsubmissionClaims(
+					ctx.ConnectionId,
+					deferred,
+					connDone,
+				)
+				if !ok {
+					return
+				}
+				if limitAdmission {
+					// Deferring took these IDs out of settled. Those that
+					// need no fetch are settled again here; the ones to
+					// fetch rejoin pending and are counted when selected.
+					settled += len(deferred) - len(carry)
+					pending = append(carry, pending...)
+					carry = nil
+				}
+				deferred = nil
+			}
 			requestCount := txsubmissionRequestTxIdsCount
 			if limiter := o.txSubmissionRateLimiter; limiter != nil &&
 				limiter.burst >= 1 && limiter.burst < float64(requestCount) {
 				requestCount = int(limiter.burst)
 			}
-			fresh := !limitAdmission || len(pending) == 0
+			fresh := (!limitAdmission || len(pending) == 0) && len(carry) == 0
 			if limitAdmission && fresh {
 				if !headroom.WaitForAdmissionHeadroom(
 					1,
@@ -722,6 +749,8 @@ func (o *Ouroboros) txsubmissionServerInit(
 			}
 			if limitAdmission {
 				txIds = pending
+			} else if len(carry) > 0 {
+				txIds = carry
 			}
 			if len(txIds) > 0 {
 				if fresh && o.txSubmissionRateLimiter != nil {
@@ -829,6 +858,17 @@ func (o *Ouroboros) txsubmissionServerInit(
 				} else {
 					requestedTxs = append(requestedTxs, txIds...)
 				}
+				var held []txsubmission.TxIdAndSize
+				requestedTxs, held = o.claimTxsubmissionBodies(
+					ctx.ConnectionId,
+					requestedTxs,
+				)
+				if len(held) > 0 {
+					deferred = append(deferred, held...)
+					if limitAdmission {
+						settled -= len(held)
+					}
+				}
 				if len(requestedTxs) == 0 {
 					continue
 				}
@@ -919,6 +959,7 @@ func (o *Ouroboros) txsubmissionServerInit(
 					err,
 				)
 				if err != nil {
+					o.releaseTxsubmissionClaims(ctx.ConnectionId, requestedTxs)
 					consecutiveReplyMismatches++
 					o.config.Logger.Error(
 						"rejected mismatched txsubmission reply",
@@ -1088,6 +1129,11 @@ func (o *Ouroboros) txsubmissionServerInit(
 							txsubmissionAdmissionTooLarge,
 						)
 						rejectedTxs++
+						o.txsubmissionClaims.settle(
+							[32]byte(tx.Hash()),
+							ctx.ConnectionId,
+							txsubmissionClaimOutcomeRejected,
+						)
 						continue
 					}
 					if errors.Is(
@@ -1107,6 +1153,11 @@ func (o *Ouroboros) txsubmissionServerInit(
 					) {
 						o.recordTxsubmissionAdmission(
 							txsubmissionAdmissionAlreadyApplied,
+						)
+						o.txsubmissionClaims.settle(
+							[32]byte(tx.Hash()),
+							ctx.ConnectionId,
+							txsubmissionClaimOutcomeAccepted,
 						)
 						o.config.Logger.Debug(
 							"ignored peer transaction already applied to ledger",
@@ -1129,6 +1180,11 @@ func (o *Ouroboros) txsubmissionServerInit(
 						)
 						if txsubmissionRejectionCountsAgainstPeer(err) {
 							rejectedTxs++
+							o.txsubmissionClaims.settle(
+								[32]byte(tx.Hash()),
+								ctx.ConnectionId,
+								txsubmissionClaimOutcomeRejected,
+							)
 						}
 						o.config.Logger.Error(
 							fmt.Sprintf(
@@ -1147,7 +1203,15 @@ func (o *Ouroboros) txsubmissionServerInit(
 						txsubmissionAdmissionAccepted,
 					)
 					acceptedTxs++
+					o.txsubmissionClaims.settle(
+						[32]byte(tx.Hash()),
+						ctx.ConnectionId,
+						txsubmissionClaimOutcomeAccepted,
+					)
 				}
+				// A body the peer left out, or one that failed for a reason
+				// that says nothing about the transaction, is still claimed.
+				o.releaseTxsubmissionClaims(ctx.ConnectionId, requestedTxs)
 				peerScore.observeBatch(acceptedTxs, rejectedTxs)
 				admissionGroup.Finish()
 				admissionGroup = nil
@@ -1158,8 +1222,7 @@ func (o *Ouroboros) txsubmissionServerInit(
 }
 
 // recordTxsubmissionOffer counts offered IDs by whether the mempool already
-// holds the transaction. The bodies of known IDs are still fetched, because
-// no state is shared between peers' loops to skip them.
+// holds the transaction.
 func (o *Ouroboros) recordTxsubmissionOffer(txIds []txsubmission.TxIdAndSize) {
 	if o.protocolMetrics == nil || o.mempool == nil {
 		return
