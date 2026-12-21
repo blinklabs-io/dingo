@@ -19,60 +19,20 @@ import (
 	"github.com/blinklabs-io/dingo/database/models"
 )
 
-// The deriver's LedgerDB hands the snapshot manager the metadata store's
-// stake capture, so the epoch-boundary capture reads the changed credentials.
-var _ ledgerdb.RewardStakeCapture = indexedTipDB{}
-
-func (db indexedTipDB) BeginRewardStakeCapture(
-	epoch uint64,
-	expiryEpoch uint64,
-	txn ledgerdb.Txn,
-) (*models.RewardStakeCaptureBase, error) {
-	return db.d.adapter.BeginRewardStakeCapture(epoch, expiryEpoch, txn)
-}
-
-func (db indexedTipDB) GetLiveStakeInputsForCredentials(
-	refs []models.StakeCredentialRef,
-	expiryEpoch uint64,
-	txn ledgerdb.Txn,
-) ([]*models.RewardStakeInput, error) {
-	return db.d.adapter.GetLiveStakeInputsForCredentials(refs, expiryEpoch, txn)
-}
-
-func (db indexedTipDB) GetLivePoolDelegators(
-	pools [][]byte,
-	txn ledgerdb.Txn,
-) ([]models.StakeCredentialRef, error) {
-	return db.d.adapter.GetLivePoolDelegators(pools, txn)
-}
-
-func (db indexedTipDB) GetOpenRewardStakeInputs(
-	refs []models.StakeCredentialRef,
-	txn ledgerdb.Txn,
-) ([]*models.RewardStakeInput, error) {
-	return db.d.adapter.GetOpenRewardStakeInputs(refs, txn)
-}
-
-func (db indexedTipDB) SaveRewardStakeInputDelta(
-	epoch uint64,
-	capturedSlot uint64,
-	boundarySlot uint64,
+// SaveRewardStakeInputSet stores the epoch's stake inputs as full
+// reward_stake_input rows. On mainnet nearly every delegator's stake changes
+// every epoch, so spans compress nothing while each one maintains six span
+// indexes and closes a scattered row. The snapshot manager has already
+// deleted the epoch's inputs when it saves the set, so adding the rows
+// replaces it.
+//
+// indexedTipDB deliberately does not implement ledgerdb.RewardStakeCapture:
+// an incremental capture needs the preceding set stored as spans, and a
+// capture without a base reads every credential and saves through here.
+func (db indexedTipDB) SaveRewardStakeInputSet(
+	_ uint64,
 	inputs []*models.RewardStakeInput,
-	candidates []models.StakeCredentialRef,
-	excludedPools [][]byte,
 	txn ledgerdb.Txn,
 ) error {
-	return db.d.adapter.SaveRewardStakeInputDelta(
-		epoch, capturedSlot, boundarySlot, inputs, candidates,
-		excludedPools, txn,
-	)
-}
-
-func (db indexedTipDB) FinalizeRewardStakeCapture(
-	epoch uint64,
-	valid bool,
-	sticky []models.StakeCredentialRef,
-	txn ledgerdb.Txn,
-) error {
-	return db.d.adapter.FinalizeRewardStakeCapture(epoch, valid, sticky, txn)
+	return db.d.adapter.SaveRewardStakeInputs(inputs, txn)
 }

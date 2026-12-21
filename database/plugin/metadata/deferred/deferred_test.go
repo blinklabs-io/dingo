@@ -83,10 +83,18 @@ func TestManifestKeepsImportIdempotencyIndexes(t *testing.T) {
 	}
 	for name, table := range want {
 		if manifest[name] {
-			t.Errorf("%s is deferred despite being used by import cleanup", name)
+			t.Errorf(
+				"%s is deferred despite being used by import cleanup",
+				name,
+			)
 		}
 		if retained[name] != table {
-			t.Errorf("%s retained table = %q, want %q", name, retained[name], table)
+			t.Errorf(
+				"%s retained table = %q, want %q",
+				name,
+				retained[name],
+				table,
+			)
 		}
 	}
 }
@@ -132,4 +140,25 @@ func TestRetainedEntriesAreResolvable(t *testing.T) {
 		}
 		seen[idx.Name] = i
 	}
+}
+
+// The credential-leading index of reward_stake_input serves only the per-account
+// stake history API; its rows arrive in epoch order during replay, so keeping
+// it resident makes every epoch's rows a scattered write.
+func TestManifestDefersRewardStakeInputCredentialIndex(t *testing.T) {
+	t.Parallel()
+	for _, idx := range Manifest {
+		if idx.Name != "idx_reward_stake_input_cred_epoch" {
+			continue
+		}
+		if idx.Table != "reward_stake_input" {
+			t.Fatalf("table = %q", idx.Table)
+		}
+		want := []string{"credential_tag", "staking_key", "epoch"}
+		if fmt.Sprint(idx.Columns) != fmt.Sprint(want) {
+			t.Fatalf("columns = %v, want %v", idx.Columns, want)
+		}
+		return
+	}
+	t.Fatal("idx_reward_stake_input_cred_epoch is not in the manifest")
 }
