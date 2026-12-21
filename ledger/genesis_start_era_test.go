@@ -56,40 +56,105 @@ func TestGenesisStartEraHonoursScheduledDijkstraFork(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			cfg, err := cardano.NewCardanoNodeConfigFromFile(
-				"../config/cardano/preview/config.json",
-			)
-			require.NoError(t, err)
+			cfg := previewConfigForStartEra(t)
 			cfg.ShelleyGenesis().ProtocolParameters.ProtocolVersion.Major =
 				gdijkstra.MinProtocolVersionDijkstra
 			cfg.ShelleyGenesis().ProtocolParameters.ProtocolVersion.Minor = 0
 			cfg.ExperimentalHardForksEnabled = &tc.experimental
 			cfg.TestDijkstraHardForkAtEpoch = tc.dijkstraAt
 
-			db := newTestDB(t)
-			cm, err := chain.NewManager(context.Background(), db, nil)
-			require.NoError(t, err)
-			ls, err := NewLedgerState(LedgerStateConfig{
-				Database:              db,
-				UtxoSet:               OpenLiveSetForTest(t, db),
-				ChainManager:          cm,
-				CardanoNodeConfig:     cfg,
-				Logger:                slog.New(slog.NewTextHandler(io.Discard, nil)),
-				PromRegistry:          prometheus.NewRegistry(),
-				ManualBlockProcessing: true,
-				EnableDijkstra:        true,
-			})
-			require.NoError(t, err)
-			t.Cleanup(func() { require.NoError(t, ls.Close()) })
-
-			txn := db.Transaction(context.Background(), true)
-			require.NoError(t, txn.Do(func(txn *database.Txn) error {
-				return ls.setEpochCache(context.Background(), txn, nil)
-			}))
+			ls := startFreshLedger(t, cfg, true)
 
 			assert.Equal(t, uint64(0), ls.currentEpoch.EpochId)
 			assert.Equal(t, tc.wantEra.Id, ls.currentEpoch.EraId)
 			assert.Equal(t, tc.wantEra.Id, ls.currentEra.Id)
 		})
 	}
+}
+
+// TestGenesisStartEraHonoursScheduledForks pins the start era for forks
+// before Dijkstra. The configured schedule decides it over the genesis major
+// in both directions, as the reference node's hard-fork combinator does: an
+// era scheduled after epoch 0 keeps the epochs before it in the previous era,
+// and every era scheduled at epoch 0 is entered.
+func TestGenesisStartEraHonoursScheduledForks(t *testing.T) {
+	t.Parallel()
+
+	at := func(epoch uint64) *uint64 { return &epoch }
+	tests := []struct {
+		name             string
+		major            uint
+		allegra, babbage *uint64
+		conway           *uint64
+		wantEra          eras.EraDesc
+	}{
+		{"conway scheduled at epoch 1", 10, nil, at(0), at(1), eras.BabbageEraDesc},
+		{"conway scheduled at epoch 0", 10, nil, at(0), at(0), eras.ConwayEraDesc},
+		{"babbage scheduled at epoch 2", 10, nil, at(2), at(3), eras.AlonzoEraDesc},
+		{"allegra scheduled at epoch 1", 10, at(1), at(1), at(1), eras.ShelleyEraDesc},
+		{"no fork scheduled after genesis", 10, nil, nil, nil, eras.ConwayEraDesc},
+		{"babbage major, conway at epoch 0", 8, nil, at(0), at(0), eras.ConwayEraDesc},
+		{"alonzo major, babbage and conway at epoch 0", 6, nil, at(0), at(0), eras.ConwayEraDesc},
+		{"alonzo major, babbage at epoch 0, conway at 1", 6, nil, at(0), at(1), eras.BabbageEraDesc},
+		{"babbage major, conway unscheduled", 8, nil, at(0), nil, eras.BabbageEraDesc},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := previewConfigForStartEra(t)
+			cfg.ShelleyGenesis().ProtocolParameters.ProtocolVersion.Major = tc.major
+			cfg.ShelleyGenesis().ProtocolParameters.ProtocolVersion.Minor = 0
+			if tc.allegra != nil {
+				cfg.TestAllegraHardForkAtEpoch = tc.allegra
+			}
+			cfg.TestBabbageHardForkAtEpoch = tc.babbage
+			cfg.TestConwayHardForkAtEpoch = tc.conway
+
+			ls := startFreshLedger(t, cfg, false)
+
+			assert.Equal(t, uint64(0), ls.currentEpoch.EpochId)
+			assert.Equal(t, tc.wantEra.Id, ls.currentEpoch.EraId)
+			assert.Equal(t, tc.wantEra.Id, ls.currentEra.Id)
+		})
+	}
+}
+
+func previewConfigForStartEra(t *testing.T) *cardano.CardanoNodeConfig {
+	t.Helper()
+	cfg, err := cardano.NewCardanoNodeConfigFromFile(
+		"../config/cardano/preview/config.json",
+	)
+	require.NoError(t, err)
+	return cfg
+}
+
+// startFreshLedger runs setEpochCache on an empty database, as a node's
+// first start does.
+func startFreshLedger(
+	t *testing.T,
+	cfg *cardano.CardanoNodeConfig,
+	enableDijkstra bool,
+) *LedgerState {
+	t.Helper()
+	db := newTestDB(t)
+	cm, err := chain.NewManager(context.Background(), db, nil)
+	require.NoError(t, err)
+	ls, err := NewLedgerState(LedgerStateConfig{
+		Database:              db,
+		UtxoSet:               OpenLiveSetForTest(t, db),
+		ChainManager:          cm,
+		CardanoNodeConfig:     cfg,
+		Logger:                slog.New(slog.NewTextHandler(io.Discard, nil)),
+		PromRegistry:          prometheus.NewRegistry(),
+		ManualBlockProcessing: true,
+		EnableDijkstra:        enableDijkstra,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, ls.Close()) })
+
+	txn := db.Transaction(context.Background(), true)
+	require.NoError(t, txn.Do(func(txn *database.Txn) error {
+		return ls.setEpochCache(context.Background(), txn, nil)
+	}))
+	return ls
 }
