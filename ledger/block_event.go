@@ -898,7 +898,10 @@ func (ls *LedgerState) reconciliationUndoBlocks(
 		!ls.config.EventBus.HasSubscribers(LedgerErrorEventType) {
 		return nil
 	}
-	if ledgerTipSlot <= ancestor.Slot {
+	// Origin shares slot 0 with a slot-0 block but keeps nothing: a rollback
+	// to it undoes the block at slot 0 too.
+	toOrigin := ancestor.Slot == 0 && len(ancestor.Hash) == 0
+	if ledgerTipSlot <= ancestor.Slot && !toOrigin {
 		return nil
 	}
 	nonceTxn := ls.ledgerDB().BeginLedgerOnly(ctx, false)
@@ -925,7 +928,7 @@ func (ls *LedgerState) reconciliationUndoBlocks(
 	blocks := make([]models.Block, 0, len(nonceRows))
 	accountedRows := 0
 	for _, row := range slices.Backward(nonceRows) {
-		if row.Slot <= ancestor.Slot {
+		if row.Slot <= ancestor.Slot && !toOrigin {
 			// The ancestor's own row: it is being kept, not undone.
 			continue
 		}
