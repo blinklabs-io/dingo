@@ -279,17 +279,16 @@ func (ls *LedgerState) boundaryProposalVotes(
 	if len(proposals) == 0 {
 		return nil, nil
 	}
+	byProposal, err := ls.governanceVoteRowsByProposal(txn, proposals)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]models.GovernanceBoundaryProposalVotes, 0, len(proposals))
 	for _, proposal := range proposals {
 		if proposal == nil {
 			continue
 		}
-		rows, err := ls.governanceVoteRows(
-			txn, proposal.TxHash, proposal.ActionIndex,
-		)
-		if err != nil {
-			return nil, err
-		}
+		rows := byProposal[govKey(proposal.TxHash, proposal.ActionIndex)]
 		// Not nil, so a proposal without votes reads back the same.
 		votes := make([]models.GovernanceBoundaryVote, 0, len(rows))
 		for _, vote := range rows {
