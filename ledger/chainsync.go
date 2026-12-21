@@ -10348,7 +10348,7 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 	if err := timePhase(
 		currentEpoch.EpochId+1, "pool_reap", func() error {
 			return ls.engine().ApplyPoolRetirements(ctx,
-				txn, currentEpoch.EpochId+1, epochStartSlot,
+				txn, currentEpoch.EpochId+1, epochStartSlot, currentEra.Id,
 			)
 		},
 	); err != nil {

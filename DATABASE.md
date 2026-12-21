@@ -3977,7 +3977,8 @@ which the MCP governance state reads through the ledger's `LedgerDB`.
 
 Governance proposals and votes are computed from the writes
 `SetGovernanceProposal`, `ClearGovernanceProposalRatification`,
-`SetGovernanceVote` and `DeleteGovernanceVotesForDrep` make. A proposal write
+`SetGovernanceVote`, `DeleteGovernanceVotesForDrep` and
+`DeleteGovernanceVotesForPools` make. A proposal write
 merges into the existing row as the upsert does: the base fields and a
 non-empty action CBOR replace the stored ones, a lifecycle field the write
 sets replaces the stored one and one it leaves unset is kept, and the added
@@ -12240,6 +12241,9 @@ no such entry predates the v22 journal: it is returned with its row's values whe
 effect at or before `slot`, and left out otherwise, since a vote replaced
 before the journal after `slot` has no record of its value there.
 
+`DeleteGovernanceVotesForPools` soft-deletes the votes of the pools a Dijkstra
+boundary reaps from the proposals still open in the ended epoch, with the
+entries described next.
 `DeleteGovernanceVotesForDrep` journals a deletion entry (`deleted` true, the
 deleted vote's value, `transition_slot` the deletion slot, no `tx_hash`) for
 each vote it soft-deletes. Deletion entries are not casts: the restore of a

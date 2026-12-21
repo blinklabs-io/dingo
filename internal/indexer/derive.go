@@ -577,7 +577,7 @@ func (d *Deriver) successorEpoch(
 			return fmt.Errorf("apply pparam updates: %w", err)
 		}
 	}
-	if err := eng.ApplyPoolRetirements(ctx, txn, newEpoch, boundary); err != nil {
+	if err := eng.ApplyPoolRetirements(ctx, txn, newEpoch, boundary, currentEra.Id); err != nil {
 		return fmt.Errorf("apply pool retirements: %w", err)
 	}
 	if err := d.activateDelegatorInactivity(ctx, txn, newEpoch); err != nil {

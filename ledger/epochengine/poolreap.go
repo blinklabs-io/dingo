@@ -20,6 +20,7 @@ import (
 	"fmt"
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
+	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/ledger/governance"
 )
 
@@ -58,8 +59,11 @@ func (e *Engine) ApplyPoolRetirements(ctx context.Context,
 	txn ledgerdb.Txn,
 	newEpoch uint64,
 	boundarySlot uint64,
+	eraID uint,
 ) error {
-	if err := e.ApplyPoolReapRefunds(ctx, txn, newEpoch, boundarySlot); err != nil {
+	if err := e.ApplyPoolReapRefunds(
+		ctx, txn, newEpoch, boundarySlot, eraID,
+	); err != nil {
 		return err
 	}
 	e.host.StagePoolBoundary(
@@ -71,11 +75,13 @@ func (e *Engine) ApplyPoolRetirements(ctx context.Context,
 }
 
 // ApplyPoolReapRefunds refunds the deposits of the pools retiring at
-// newEpoch and clears their delegations.
+// newEpoch and clears their delegations. From the Dijkstra era (eraID) it also
+// removes their votes from the open proposals.
 func (e *Engine) ApplyPoolReapRefunds(ctx context.Context,
 	txn ledgerdb.Txn,
 	newEpoch uint64,
 	boundarySlot uint64,
+	eraID uint,
 ) error {
 	refunds, err := e.ledgerDB().GetPoolsRetiringAtEpoch(
 		ctx,
@@ -152,6 +158,24 @@ func (e *Engine) ApplyPoolReapRefunds(ctx context.Context,
 			"credited_reward_account", credited,
 			"component", "ledger",
 		)
+	}
+	if eraID >= eras.DijkstraEraDesc.Id {
+		// Dijkstra POOLREAP also removes the retiring pools from the stake
+		// pool votes of every proposal (Dijkstra/Rules/PoolReap.hs). RATIFY
+		// at this boundary still evaluates proposals active in the ended
+		// epoch, so that epoch selects them, as governance.ProcessEpoch does.
+		// The votes are soft-deleted at the boundary slot, so a rollback below
+		// it restores them. Earlier eras keep them: Shelley POOLREAP leaves
+		// proposals untouched.
+		retired := make([][]byte, len(refunds))
+		for i, refund := range refunds {
+			retired[i] = refund.PoolKeyHash
+		}
+		if _, err := e.ledgerDB().DeleteGovernanceVotesForPools(
+			ctx, retired, newEpoch-1, boundarySlot, txn,
+		); err != nil {
+			return fmt.Errorf("delete votes of retired pools: %w", err)
+		}
 	}
 	return nil
 }
