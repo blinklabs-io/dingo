@@ -644,9 +644,9 @@ func (o *Ouroboros) txsubmissionServerInit(
 			// A peer outside the fast tier is parked between ID requests, not
 			// while the rest of an earlier offer is fetched. The longer of
 			// the two waits applies.
+			localRoot := o.peerGov != nil &&
+				o.peerGov.IsLocalRootConnection(ctx.ConnectionId)
 			if len(pending) == 0 {
-				localRoot := o.peerGov != nil &&
-					o.peerGov.IsLocalRootConnection(ctx.ConnectionId)
 				if tierDelay := o.txsubmissionTiers.delay(
 					ctx.ConnectionId,
 					localRoot,
@@ -1172,7 +1172,7 @@ func (o *Ouroboros) txsubmissionServerInit(
 				}
 				peerScore.observeBatch(acceptedTxs, rejectedTxs)
 				if novelTxs > 0 {
-					o.txsubmissionTiers.promote(ctx.ConnectionId)
+					o.txsubmissionTiers.promote(ctx.ConnectionId, localRoot)
 				}
 				admissionGroup.Finish()
 				admissionGroup = nil

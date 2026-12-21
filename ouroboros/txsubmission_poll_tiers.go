@@ -125,11 +125,15 @@ func (t *txsubmissionPollTiers) requested(connId ouroboros.ConnectionId) {
 }
 
 // promote gives connId a fast slot after it supplied a transaction the mempool
-// accepted. It reports whether the peer holds a slot afterward. A peer that
-// already holds one keeps its lease: only a lapse and a new acceptance renew
-// it, which is what rotates the set. A full tier leaves the peer slow.
-func (t *txsubmissionPollTiers) promote(connId ouroboros.ConnectionId) bool {
-	if t == nil {
+// accepted. It reports whether the peer holds a slot afterward. A local root
+// never waits, so it takes no slot from the bounded set. A peer that already
+// holds a slot keeps its lease: only a lapse and a new acceptance renew it,
+// which is what rotates the set. A full tier leaves the peer slow.
+func (t *txsubmissionPollTiers) promote(
+	connId ouroboros.ConnectionId,
+	localRoot bool,
+) bool {
+	if t == nil || localRoot {
 		return false
 	}
 	t.mu.Lock()

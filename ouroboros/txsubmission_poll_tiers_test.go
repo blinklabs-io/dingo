@@ -103,9 +103,18 @@ func TestTxsubmissionPollTiersLocalRootAndNilNeverWait(t *testing.T) {
 	var none *txsubmissionPollTiers
 	none.requested(id)
 	assert.Zero(t, none.delay(id, false))
-	assert.False(t, none.promote(id))
+	assert.False(t, none.promote(id, false))
 	assert.False(t, isFast(none, id))
 	none.removePeer(id)
+}
+
+func TestTxsubmissionPollTiersLocalRootTakesNoSlot(t *testing.T) {
+	t.Parallel()
+	tiers, _ := newTestTiers(1)
+	local, other := tiersConn(1), tiersConn(2)
+	assert.False(t, tiers.promote(local, true))
+	assert.True(t, tiers.promote(other, false),
+		"the local root left the bounded slot free")
 }
 
 func TestTxsubmissionPollTiersPromotedPeerPollsFreely(t *testing.T) {
@@ -113,7 +122,7 @@ func TestTxsubmissionPollTiersPromotedPeerPollsFreely(t *testing.T) {
 	tiers, _ := newTestTiers(1)
 	id := tiersConn(1)
 	tiers.requested(id)
-	require.True(t, tiers.promote(id))
+	require.True(t, tiers.promote(id, false))
 	assert.True(t, isFast(tiers, id))
 	assert.Zero(t, tiers.delay(id, false))
 }
@@ -122,8 +131,8 @@ func TestTxsubmissionPollTiersFastTierIsBounded(t *testing.T) {
 	t.Parallel()
 	tiers, _ := newTestTiers(1)
 	a, b := tiersConn(1), tiersConn(2)
-	require.True(t, tiers.promote(a))
-	assert.False(t, tiers.promote(b), "no slot left")
+	require.True(t, tiers.promote(a, false))
+	assert.False(t, tiers.promote(b, false), "no slot left")
 	assert.False(t, isFast(tiers, b))
 	tiers.requested(b)
 	assert.Equal(t, 2*time.Second, tiers.delay(b, false))
@@ -133,30 +142,30 @@ func TestTxsubmissionPollTiersLeaseExpiresAndRotates(t *testing.T) {
 	t.Parallel()
 	tiers, clock := newTestTiers(1)
 	a, b := tiersConn(1), tiersConn(2)
-	require.True(t, tiers.promote(a))
+	require.True(t, tiers.promote(a, false))
 
 	// A repeat acceptance inside the lease does not extend it.
 	clock.advance(9 * time.Second)
-	require.True(t, tiers.promote(a))
-	assert.False(t, tiers.promote(b))
+	require.True(t, tiers.promote(a, false))
+	assert.False(t, tiers.promote(b, false))
 
 	// The lease is leaseMin plus the drawn offset: 10s+9.999...s.
 	clock.advance(11 * time.Second)
 	assert.False(t, isFast(tiers, a), "lease lapsed")
-	require.True(t, tiers.promote(b), "slot is free for another peer")
-	assert.False(t, tiers.promote(a), "a must earn a slot again")
+	require.True(t, tiers.promote(b, false), "slot is free for another peer")
+	assert.False(t, tiers.promote(a, false), "a must earn a slot again")
 }
 
 func TestTxsubmissionPollTiersRemovePeerFreesSlot(t *testing.T) {
 	t.Parallel()
 	tiers, _ := newTestTiers(1)
 	a, b := tiersConn(1), tiersConn(2)
-	require.True(t, tiers.promote(a))
+	require.True(t, tiers.promote(a, false))
 	tiers.requested(a)
 	tiers.removePeer(a)
 	assert.False(t, isFast(tiers, a))
 	assert.Zero(t, tiers.delay(a, false), "request history is gone")
-	assert.True(t, tiers.promote(b))
+	assert.True(t, tiers.promote(b, false))
 }
 
 // TestTxSubmissionServerInitParksSlowPeer drives the pull loop over a real
