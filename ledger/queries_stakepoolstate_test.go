@@ -315,11 +315,66 @@ func TestQueryStakePoolState_FutureParamsAndBlsKey(t *testing.T) {
 	entry := got[gledger.PoolId(pool)]
 	require.Equal(t, uint64(1_000_000), entry.Pledge, "in effect")
 	require.NotNil(t, entry.BlsKey)
-	require.Equal(t, repeatedBytes(96, 0x66), entry.BlsKey.Key.PublicKey)
+	require.Equal(t, repeatedBytes(96, 0x66), entry.BlsKey.Key)
 	require.Equal(t, uint64(0), entry.BlsKey.RegisteredIn)
 	require.NotNil(t, entry.FutureStakePoolParams)
 	require.Equal(t, uint64(2_000_000), entry.FutureStakePoolParams.Pledge)
 	require.Equal(t, pool, entry.FutureStakePoolParams.Id[:])
+}
+
+// TestQueryStakePoolState_BlsKeyStateIsKeyBytesAndEpoch checks the BLS key in
+// the entry byte for byte, as cardano-cli decodes it. The ledger's
+// QueryResultBlsKeyState is a two-element array of the verification key, as
+// one fixed-size byte string, and the registration epoch. The possession proof
+// is not part of the pool state, so a nested [key, proof] array in the key's
+// place fails the client's decoder with "expected bytes".
+func TestQueryStakePoolState_BlsKeyStateIsKeyBytesAndEpoch(t *testing.T) {
+	t.Parallel()
+	ls := newStakePoolStateLedger(t)
+	placeStakePoolStateTip(t, ls, 160)
+	setProtocolMajorEra(t, ls, 12)
+	pool := repeatedBytes(28, 0x11)
+	publicKey := repeatedBytes(192, 0x66)
+	epoch := uint64(7)
+	require.NoError(t, fxImportPool(t, ls.db, t.Context(), nil, &models.Pool{
+		PoolKeyHash:   pool,
+		VrfKeyHash:    repeatedBytes(32, 0xAA),
+		RewardAccount: repeatedBytes(28, 0x22),
+	}, &models.PoolRegistration{
+		PoolKeyHash:               pool,
+		VrfKeyHash:                repeatedBytes(32, 0xAA),
+		RewardAccount:             repeatedBytes(28, 0x22),
+		Pledge:                    dbtypes.Uint64(1_000_000),
+		Cost:                      dbtypes.Uint64(5),
+		AddedSlot:                 5,
+		LeiosKeyPublic:            publicKey,
+		LeiosKeyPossessionProof:   repeatedBytes(96, 0x77),
+		LeiosKeyRegistrationEpoch: &epoch,
+	}))
+
+	got, err := ls.Query(
+		t.Context(),
+		inLedgerEra(t, ls, stakePoolStateQuery(false, [][]byte{pool})),
+		QueryPoint{},
+	)
+	require.NoError(t, err)
+	wire, err := cbor.Encode(got)
+	require.NoError(t, err)
+	var reply []map[gledger.PoolId]cbor.RawMessage
+	_, err = cbor.Decode(wire, &reply)
+	require.NoError(t, err)
+	require.Len(t, reply, 1)
+	raw, ok := reply[0][gledger.PoolId(pool)]
+	require.True(t, ok)
+	var fields []cbor.RawMessage
+	_, err = cbor.Decode(raw, &fields)
+	require.NoError(t, err)
+	require.Len(t, fields, 14)
+
+	// 82 (two elements), 58 c0 <192-byte key>, 07 (epoch 7).
+	want := append([]byte{0x82, 0x58, 0xc0}, publicKey...)
+	want = append(want, 0x07)
+	require.Equal(t, hex.EncodeToString(want), hex.EncodeToString(fields[1]))
 }
 
 // The ledger's BlsKeyState always carries the epoch the key was registered in,

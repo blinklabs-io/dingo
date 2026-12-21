@@ -15,6 +15,7 @@
 package ledger
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"math"
@@ -216,13 +217,12 @@ func (ls *LedgerState) queryShelleyStakePoolState(
 		// of unknown age, which rotation treats as not eligible, or a row
 		// whose slot the epoch history cannot place, where rotation's own
 		// fallback cannot place it either. It is left out rather than
-		// reported with an invented epoch.
+		// reported with an invented epoch. The state holds the verification
+		// key alone, as one byte string; the possession proof is only in the
+		// pending registration's parameters.
 		if params.BlsKey != nil && reg.LeiosKeyRegistrationEpoch != nil {
 			entry.BlsKey = &olocalstatequery.BlsKeyState{
-				Key: olocalstatequery.BlsKey{
-					PublicKey:       params.BlsKey.PublicKey,
-					PossessionProof: params.BlsKey.PossessionProof,
-				},
+				Key:          bytes.Clone(params.BlsKey.PublicKey),
 				RegisteredIn: *reg.LeiosKeyRegistrationEpoch,
 			}
 		}
