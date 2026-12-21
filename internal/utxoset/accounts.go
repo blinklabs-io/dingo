@@ -214,6 +214,26 @@ func (s *Set) Account(tag uint8, key []byte) (*models.Account, error) {
 	return accountModel(r), nil
 }
 
+// AccountsByCredential reads accounts from one set view.
+func (s *Set) AccountsByCredential(
+	refs []models.StakeCredentialRef,
+) (map[string]*models.Account, error) {
+	keys := make([]badgerutxo.AccountRef, len(refs))
+	for i, ref := range refs {
+		keys[i] = badgerutxo.AccountRef{Tag: ref.Tag, Key: ref.Key}
+	}
+	accounts := make(map[string]*models.Account, len(refs))
+	err := s.store.AccountsByCredential(keys, func(row badgerutxo.AccountRow) error {
+		ref := models.NewStakeCredentialRef(row.Tag, row.Key)
+		accounts[ref.MapKey()] = accountModel(row)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return accounts, nil
+}
+
 // AccountAt returns the account of (tag, key) as a rollback to slot would
 // leave it, or nil.
 func (s *Set) AccountAt(tag uint8, key []byte, slot uint64) (*models.Account, error) {
