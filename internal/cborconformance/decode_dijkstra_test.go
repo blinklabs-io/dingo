@@ -545,3 +545,71 @@ func TestDijkstraBootstrapWitnessChainCodeIs32Bytes(t *testing.T) {
 		t.Error("Dijkstra accepted a 33-byte chain code")
 	}
 }
+
+// TestDijkstraRecordsAcceptIndefiniteArrays covers the records the Dijkstra
+// reference reads with decodeRecordNamed, which accepts an indefinite-length
+// array from protocol version 12. Conway reads them with Coders' RecD, which
+// refuses one.
+func TestDijkstraRecordsAcceptIndefiniteArrays(t *testing.T) {
+	t.Parallel()
+	join := func(parts ...[]byte) []byte {
+		return bytes.Join(parts, nil)
+	}
+	zeros := func(n int) []byte {
+		return make([]byte, n)
+	}
+	rational := []byte{0xd8, 0x1e, 0x82, 0x01, 0x02}
+	for _, test := range []struct {
+		rule string
+		raw  []byte
+	}{
+		{
+			rule: "anchor",
+			raw: join(
+				[]byte{0x9f, 0x61, 0x61, 0x58, 0x20},
+				zeros(32),
+				[]byte{0xff},
+			),
+		},
+		{
+			rule: "gov-action-id",
+			raw:  join([]byte{0x9f, 0x58, 0x20}, zeros(32), []byte{0x00, 0xff}),
+		},
+		{rule: "ex-units", raw: []byte{0x9f, 0x01, 0x02, 0xff}},
+		{
+			rule: "ex-unit-prices",
+			raw:  join([]byte{0x9f}, rational, rational, []byte{0xff}),
+		},
+		{rule: "voting-procedure", raw: []byte{0x9f, 0x01, 0xf6, 0xff}},
+		{
+			rule: "value",
+			raw: join(
+				[]byte{0x9f, 0x01, 0xa1, 0x58, 0x1c},
+				zeros(28),
+				[]byte{0xa1, 0x41, 0x61, 0x01, 0xff},
+			),
+		},
+	} {
+		t.Run(test.rule, func(t *testing.T) {
+			t.Parallel()
+			encoded, err := reencode(EraDijkstra, test.rule, test.raw)
+			if err != nil {
+				t.Fatalf("rejected in Dijkstra: %v", err)
+			}
+			if bytes.Contains(encoded, []byte{0x9f}) {
+				t.Errorf("re-encoding %x keeps the indefinite array", encoded)
+			}
+			if _, err := reencode(EraConway, test.rule, test.raw); err == nil {
+				t.Fatal("accepted in Conway")
+			}
+		})
+	}
+	// The length still has to match: an anchor with one field is refused.
+	if _, err := reencode(
+		EraDijkstra,
+		"anchor",
+		[]byte{0x9f, 0x61, 0x61, 0xff},
+	); err == nil {
+		t.Fatal("accepted an indefinite anchor with one field")
+	}
+}
