@@ -81,7 +81,7 @@ func addCaptureUtxo(
 	i int,
 	slot uint64,
 	amount uint64,
-) {
+) types.UtxoKey {
 	t.Helper()
 	txID := bytes.Repeat([]byte{byte(i + 1)}, 32)
 	txID[0], txID[1] = byte(slot), byte(slot>>8)
@@ -90,6 +90,7 @@ func addCaptureUtxo(
 		Address: []byte("addr_test1capture"),
 		Amount:  types.Uint64(amount), AddedSlot: slot,
 	}))
+	return types.UtxoKey{TxId: txID, OutputIdx: uint32(i)}
 }
 
 // captureBoundary runs the SNAP read and the persist of epoch's mark
@@ -215,4 +216,115 @@ func TestIndexerCapturesStakeInputsAsFullRows(t *testing.T) {
 	require.Equal(t, uint64(8_000_000), byKey[string(captureCred(0))])
 	require.Equal(t, uint64(2_500_000), byKey[string(captureCred(1))])
 	require.Equal(t, uint64(3_000_000), byKey[string(captureCred(2))])
+}
+
+// runSwitchScenario captures epochs 2 and 3 with early and epochs 4 and 5
+// with late over one database. Between the captures one credential leaves,
+// one is new and one changes stake, and another changes in epoch 5.
+func runSwitchScenario(
+	t *testing.T,
+	db *database.Database,
+	early, late *snapshot.Manager,
+) {
+	t.Helper()
+	seed := seedCaptureDB(t, db)
+	captureBoundary(t, db, early, 2)
+	captureBoundary(t, db, early, 3)
+	// Credential 5 leaves, 1 gains stake, 6 delegates for the first time.
+	leaving := types.UtxoKey{
+		TxId:      bytes.Repeat([]byte{byte(5 + 1)}, 32),
+		OutputIdx: 5,
+	}
+	leaving.TxId[0], leaving.TxId[1] = 30, 0
+	require.NoError(t, db.MarkUtxosDeletedAtSlot(
+		context.Background(), nil, []types.UtxoKey{leaving}, 3_100,
+	))
+	addCaptureUtxo(t, db, 1, 3_100, 500_000)
+	require.NoError(t, db.CreateAccount(
+		context.Background(), nil, &models.Account{
+			StakingKey: captureCred(6), AddedSlot: 3_100, Active: true,
+			Pool: seed.pool,
+		},
+	))
+	addCaptureUtxo(t, db, 6, 3_100, 4_000_000)
+	captureBoundary(t, db, late, 4)
+	addCaptureUtxo(t, db, 2, 4_100, 250_000)
+	captureBoundary(t, db, late, 5)
+}
+
+// An IndexerDB that stored earlier epochs as spans keeps every reader exact
+// once later epochs are stored as full rows: the span still open from epoch 3
+// adds nothing to the epochs after it.
+func TestIndexerSwitchFromSpansToFullRows(t *testing.T) {
+	t.Parallel()
+	indexer, mixed := newRewardDeriver(t)
+	runSwitchScenario(t, mixed, snapshot.NewManager(
+		dbadapter.New(mixed), nil, nil,
+	), indexer.snap)
+
+	control, err := dbtest.NewReleasedDatabase(t, &database.Config{
+		DataDir: t.TempDir(),
+	})
+	require.NoError(t, err)
+	plain := snapshot.NewManager(dbadapter.New(control), nil, nil)
+	runSwitchScenario(t, control, plain, plain)
+
+	require.True(t, stakeSetIsDelta(t, mixed, 3), "epoch 3 is not spans")
+	require.False(t, stakeSetIsDelta(t, mixed, 4), "epoch 4 is not full rows")
+	require.False(t, stakeSetIsDelta(t, mixed, 5), "epoch 5 is not full rows")
+
+	pool := bytes.Repeat([]byte{0x70}, 28)
+	delegators := map[uint64]int{2: 6, 3: 6, 4: 6, 5: 6}
+	for epoch := uint64(2); epoch <= 5; epoch++ {
+		want := readStakeInputs(t, control, epoch)
+		require.Len(t, want, delegators[epoch], "epoch %d", epoch)
+		require.Equalf(t, want, readStakeInputs(t, mixed, epoch),
+			"epoch %d stake inputs", epoch)
+		ranged, err := mixed.Metadata().GetRewardStakeInputsInPoolKeyHashRange(
+			epoch, pool, pool, nil,
+		)
+		require.NoError(t, err)
+		require.Len(t, ranged, delegators[epoch], "epoch %d pool range", epoch)
+	}
+	history, ok := mixed.Metadata().(metadata.HistoryStore)
+	require.True(t, ok)
+	for epoch := uint64(4); epoch <= 5; epoch++ {
+		_, total, err := history.GetEpochStakes(epoch, nil, 100, 0, nil)
+		require.NoError(t, err)
+		require.Equal(t, delegators[epoch], total, "epoch %d stakes", epoch)
+		_, total, err = history.GetEpochStakes(epoch, pool, 100, 0, nil)
+		require.NoError(t, err)
+		require.Equal(
+			t,
+			delegators[epoch],
+			total,
+			"epoch %d pool stakes",
+			epoch,
+		)
+	}
+	// Epochs each credential is delegated in.
+	delegatedIn := map[int][]uint64{
+		0: {2, 3, 4, 5}, 1: {2, 3, 4, 5}, 2: {2, 3, 4, 5},
+		3: {2, 3, 4, 5}, 4: {2, 3, 4, 5}, 5: {2, 3}, 6: {4, 5},
+	}
+	controlHistory, ok := control.Metadata().(metadata.HistoryStore)
+	require.True(t, ok)
+	for i, epochs := range delegatedIn {
+		got, total, err := history.GetAccountStakeHistory(
+			0, captureCred(i), 6, 100, 0, "asc", nil,
+		)
+		require.NoError(t, err)
+		want, _, err := controlHistory.GetAccountStakeHistory(
+			0, captureCred(i), 6, 100, 0, "asc", nil,
+		)
+		require.NoError(t, err)
+		require.Equalf(t, want, got, "credential %d history", i)
+		require.Equalf(t, len(epochs), total, "credential %d total", i)
+		seen := make([]uint64, 0, len(got))
+		for _, row := range got {
+			require.Equal(t, pool, row.PoolKeyHash)
+			seen = append(seen, row.Epoch)
+		}
+		require.Equalf(t, epochs, seen, "credential %d epochs", i)
+	}
 }
