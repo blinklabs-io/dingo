@@ -986,8 +986,8 @@ func validatePoolRewardParameters(params Parameters) error {
 
 func validateSnapshot(snapshot Snapshot) error {
 	seenPools := make(map[PoolID]struct{}, len(snapshot.Pools))
-	seenDelegators := make(map[string]PoolID)
-	credentialEligibility := make(map[string]bool)
+	seenDelegators := make(map[Credential]PoolID)
+	credentialEligibility := make(map[Credential]bool)
 	var totalDelegated uint64
 	for _, pool := range snapshot.Pools {
 		if _, ok := seenPools[pool.ID]; ok {
@@ -1082,7 +1082,7 @@ func validateSnapshot(snapshot Snapshot) error {
 			); err != nil {
 				return err
 			}
-			key := delegator.Credential.Key()
+			key := delegator.Credential
 			if existingPool, ok := seenDelegators[key]; ok {
 				return fmt.Errorf(
 					"%w: duplicate delegator %x in pools %s and %s",
@@ -1147,11 +1147,11 @@ func validateSnapshot(snapshot Snapshot) error {
 }
 
 func validateCredentialEligibility(
-	eligibility map[string]bool,
+	eligibility map[Credential]bool,
 	credential Credential,
 	eligible bool,
 ) error {
-	key := credential.Key()
+	key := credential
 	if existing, ok := eligibility[key]; ok && existing != eligible {
 		return fmt.Errorf(
 			"%w: credential %x has conflicting reward eligibility",
