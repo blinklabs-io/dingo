@@ -481,6 +481,13 @@ CREATE TABLE utxo_spend (
 CREATE INDEX idx_utxo_spend_spender_tx_id ON utxo_spend(spender_tx_id);
 CREATE INDEX idx_utxo_spend_slot ON utxo_spend(slot);
 
+-- The running total of live script-locked lovelace: one row per slot whose
+-- commit changed it, holding the total after that slot.
+CREATE TABLE script_locked_supply (
+    slot INTEGER PRIMARY KEY,
+    total INTEGER NOT NULL
+);
+
 CREATE TABLE asset_identity (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     policy_id BLOB NOT NULL,

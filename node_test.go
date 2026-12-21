@@ -4674,6 +4674,39 @@ func TestNewOuroborosConfigDoesNotInitiateLegacyLeiosVotes(t *testing.T) {
 		"prototype nodes must diffuse votes over leios-notify")
 }
 
+func TestNewOuroborosConfigCarriesTxSubmissionRate(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		opts []ConfigOptionFunc
+		want int
+	}{
+		{name: "unset takes the default", want: 100},
+		{
+			name: "configured value",
+			opts: []ConfigOptionFunc{WithTxSubmissionMaxPerSecond(250)},
+			want: 250,
+		},
+		{
+			name: "explicit zero disables the limiter",
+			opts: []ConfigOptionFunc{WithTxSubmissionMaxPerSecond(0)},
+			want: 0,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			n := &Node{config: NewConfig(tc.opts...)}
+			assert.Equal(
+				t,
+				tc.want,
+				n.newOuroborosConfig(false, 0, 0).MaxTxSubmissionsPerSecond,
+			)
+		})
+	}
+}
+
 type configTestMempoolRole struct{}
 
 func (*configTestMempoolRole) AddTx(context.Context, sdkchain.Tx) error {

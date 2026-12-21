@@ -116,6 +116,9 @@ type replayOutputs struct {
 	// payments describes only queued rows, so immutable payment-credential
 	// reads need not flush unrelated outputs. Flushing clears this view too.
 	payments map[overlayKey]replayPaymentCredential
+	// locked is the change the queued script outputs make to the
+	// script-locked supply, written with the rows.
+	locked scriptLockedDeltas
 }
 
 type replayPaymentCredential struct {
@@ -317,6 +320,9 @@ func (s *Store) stageReplayOutputs(
 		staged.rows = append(
 			staged.rows, append([]any{ids[i]}, params.args()...),
 		)
+		if err := staged.locked.addInsertedOutput(params); err != nil {
+			return nil, err
+		}
 		staged.payments[newOverlayKey(utxo.TxId, utxo.OutputIdx)] = replayPaymentCredential{
 			key:    utxo.PaymentKey,
 			script: utxo.PaymentScript,
@@ -370,6 +376,9 @@ func (s *Store) writeReplayOutputs(
 			if err := s.execBatch(ctx, db, query, args...); err != nil {
 				return fmt.Errorf("insert replay outputs: %w", err)
 			}
+		}
+		if err := s.applyScriptLockedDeltas(ctx, db, queued.locked); err != nil {
+			return err
 		}
 		return queued.relations.flush(ctx, db, s, s.dialect.ParameterLimit())
 	}()
@@ -761,6 +770,9 @@ func (b *replayQueue) commit(
 		b.stagedOutputs = replayOutputs{}
 		b.queuedOutputs.rows = append(b.queuedOutputs.rows, outputs.rows...)
 		b.queuedOutputs.relations.merge(&outputs.relations)
+		if err := b.queuedOutputs.locked.addAll(outputs.locked); err != nil {
+			b.err = err
+		}
 		if b.queuedOutputs.payments == nil {
 			b.queuedOutputs.payments = outputs.payments
 		} else {
@@ -1004,6 +1016,7 @@ func (b *replayQueue) clone() *replayQueue {
 			rows:      slices.Clone(b.queuedOutputs.rows),
 			relations: b.queuedOutputs.relations.clone(),
 			payments:  maps.Clone(b.queuedOutputs.payments),
+			locked:    b.queuedOutputs.locked.clone(),
 		},
 		outputIDs: slices.Clone(b.outputIDs),
 		err:       b.err,

@@ -74,13 +74,8 @@ type Index struct {
 	Columns []string
 	// Where, when set, makes the index partial: a predicate over plain
 	// column names that the rebuild appends as the index's WHERE clause.
-	// MySQL has no partial indexes and builds the full index instead, over
-	// MySQLColumns when that is set.
+	// MySQL has no partial indexes and builds the full index instead.
 	Where string
-	// MySQLColumns, when set, replaces Columns on MySQL. It is for an entry
-	// whose partial form MySQL cannot hold and whose full multi-column form
-	// would cost every live row an unrelated leaf.
-	MySQLColumns []string
 	// Notes documents why this index is safe to defer. Surfaces
 	// in the manifest test failure message when the
 	// classification is questioned.
@@ -167,16 +162,6 @@ var Manifest = []Index{
 	// RebuildRewardLiveStake at the end of ledger-state import tolerates a
 	// missing index (single full scan), but the per-batch incremental
 	// refresh cannot.
-	{
-		Name: "idx_utxo_payment_script_amount", Table: "utxo",
-		Columns: []string{"amount"},
-		// Script outputs only, so the exact-address lookups, which bind
-		// payment_script, are never offered an index over it. MySQL has no
-		// partial indexes and keeps the leading column.
-		Where:        "payment_script = TRUE",
-		MySQLColumns: []string{"payment_script", "amount"},
-		Notes:        "Script-locked supply", Critical: true,
-	},
 	{
 		Name: "idx_applied_transaction_block_id", Table: "applied_transaction",
 		Columns: []string{"block_id", "block_index"},

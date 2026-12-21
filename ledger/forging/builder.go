@@ -17,8 +17,10 @@ package forging
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash"
 	"log/slog"
 	"math"
 	"time"
@@ -1786,26 +1788,57 @@ func (b *DefaultBlockBuilder) checkAppliedTipRelation(
 	return nil
 }
 
+// hashRawCBORArray hashes the same definite-length array that cbor.Encode
+// writes for []cbor.RawMessage without materializing the complete array.
+func hashRawCBORArray(items []cbor.RawMessage) ([32]byte, uint64, error) {
+	h, err := blake2b.New256(nil)
+	if err != nil {
+		return [32]byte{}, 0, err
+	}
+	size := writeRawCBORArray(h, items)
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum, size, nil
+}
+
+func writeRawCBORArray(h hash.Hash, items []cbor.RawMessage) uint64 {
+	var header [9]byte
+	var headerLen int
+	switch n := uint64(len(items)); {
+	case n < 24:
+		header[0], headerLen = 0x80|byte(n), 1
+	case n <= math.MaxUint8:
+		header[0], header[1], headerLen = 0x98, byte(n), 2
+	case n <= math.MaxUint16:
+		header[0], headerLen = 0x99, 3
+		binary.BigEndian.PutUint16(header[1:], uint16(n))
+	case n <= math.MaxUint32:
+		header[0], headerLen = 0x9a, 5
+		binary.BigEndian.PutUint32(header[1:], uint32(n))
+	default:
+		header[0], headerLen = 0x9b, 9
+		binary.BigEndian.PutUint64(header[1:], n)
+	}
+	_, _ = h.Write(header[:headerLen])
+	size := uint64(headerLen)
+	for _, item := range items {
+		// RawMessage.MarshalCBOR encodes an empty value as CBOR null.
+		if len(item) == 0 {
+			_, _ = h.Write([]byte{0xf6})
+			size++
+			continue
+		}
+		_, _ = h.Write(item)
+		size += uint64(len(item))
+	}
+	return size
+}
+
 // computeBlockBodyHash computes the block body hash as per Cardano spec.
-//
-// Pre-Alonzo (Shelley/Allegra/Mary) hash three components:
-//
-//	blake2b_256(hash_tx || hash_wit || hash_aux)
-//
-// Alonzo through Conway add a fourth, the invalid_transactions list:
-//
-//	blake2b_256(hash_tx || hash_wit || hash_aux || hash_invalid)
-//
-// Dijkstra hashes the encoded block_body CBOR directly.
-//
-// Each component is the blake2b_256 hash of its CBOR-encoded data.
-// Returns the body hash and the total body size (sum of all
-// component encoding sizes, or the Dijkstra block_body size), which the header
-// records.
-//
-// txBodies and witnessSets are raw, era-specific transaction-CBOR
-// slices; the slice envelopes themselves encode identically across
-// eras.
+// Pre-Alonzo hashes three CBOR-encoded components; Alonzo through Conway add
+// the invalid-transactions component. Dijkstra hashes the encoded block_body
+// CBOR directly. The size is the sum of component sizes, or the Dijkstra body
+// size. txBodies and witnessSets hold raw, era-specific transaction CBOR.
 func computeBlockBodyHash(
 	era eraKind,
 	transactions []cbor.RawMessage,
@@ -1816,14 +1849,26 @@ func computeBlockBodyHash(
 	leiosCert *dijkstra.DijkstraLeiosCertificate,
 ) (lcommon.Blake2b256, uint64, error) {
 	if era == eraDijkstra {
-		bodyCbor, err := encodeDijkstraBlockBodyCbor(
+		body, err := rawDijkstraBlockBodyForEncoding(
 			transactions,
 			leiosCert,
 		)
 		if err != nil {
 			return lcommon.Blake2b256{}, 0, err
 		}
-		return lcommon.Blake2b256Hash(bodyCbor), uint64(len(bodyCbor)), nil
+		h, err := blake2b.New256(nil)
+		if err != nil {
+			return lcommon.Blake2b256{}, 0, err
+		}
+		_, _ = h.Write([]byte{0x83}) // [transactions, leios, peras]
+		size := 1 + writeRawCBORArray(h, body.Transactions)
+		_, _ = h.Write(body.LeiosCertificate)
+		size += uint64(len(body.LeiosCertificate))
+		_, _ = h.Write(body.PerasCertificate)
+		size += uint64(len(body.PerasCertificate))
+		var sum [32]byte
+		h.Sum(sum[:0])
+		return lcommon.NewBlake2b256(sum[:]), size, nil
 	}
 
 	// Normalize nil slices to empty so CBOR encodes as 0x80 (empty
@@ -1844,36 +1889,36 @@ func computeBlockBodyHash(
 	var totalSize uint64
 
 	// Hash transaction bodies
-	txBodiesCbor, err := cbor.Encode(txBodies)
+	txBodiesHash, txBodiesSize, err := hashRawCBORArray(txBodies)
 	if err != nil {
 		return lcommon.Blake2b256{}, 0, fmt.Errorf(
-			"failed to encode transaction bodies: %w",
-			err,
+			"failed to hash transaction bodies: %w", err,
 		)
 	}
-	txBodiesHash := blake2b.Sum256(txBodiesCbor)
 	bodyHashes = append(bodyHashes, txBodiesHash[:]...)
-	totalSize += uint64(len(txBodiesCbor))
+	totalSize += txBodiesSize
 
 	// Hash witness sets
-	witnessesCbor, err := cbor.Encode(witnessSets)
+	witnessesHash, witnessesSize, err := hashRawCBORArray(witnessSets)
 	if err != nil {
 		return lcommon.Blake2b256{}, 0, fmt.Errorf(
-			"failed to encode witness sets: %w",
-			err,
+			"failed to hash witness sets: %w", err,
 		)
 	}
-	witnessesHash := blake2b.Sum256(witnessesCbor)
 	bodyHashes = append(bodyHashes, witnessesHash[:]...)
-	totalSize += uint64(len(witnessesCbor))
+	totalSize += witnessesSize
 
 	// Hash metadata set
-	metadataCbor, err := cbor.Encode(metadataSet)
-	if err != nil {
-		return lcommon.Blake2b256{}, 0, fmt.Errorf(
-			"failed to encode metadata set: %w",
-			err,
-		)
+	metadataCbor := metadataSet.Cbor()
+	if len(metadataCbor) == 0 {
+		var err error
+		metadataCbor, err = cbor.Encode(metadataSet)
+		if err != nil {
+			return lcommon.Blake2b256{}, 0, fmt.Errorf(
+				"failed to encode metadata set: %w",
+				err,
+			)
+		}
 	}
 	metadataHash := blake2b.Sum256(metadataCbor)
 	bodyHashes = append(bodyHashes, metadataHash[:]...)

@@ -837,6 +837,15 @@ func applyRootPeerTargetFallback(cfg *config.Config, target int) {
 	}
 }
 
+// txSubmissionRate returns the configured per-peer TxSubmission offer rate.
+// Unset takes the default; an explicit 0 is kept and disables the limiter.
+func txSubmissionRate(cfg *config.Config) int {
+	if cfg.TxSubmissionMaxPerSecond == nil {
+		return config.DefaultTxSubmissionMaxPerSecond
+	}
+	return *cfg.TxSubmissionMaxPerSecond
+}
+
 // forgeEBCap resolves an optional endorser-block cap. Load applies the
 // defaults, so nil here means the Config was built directly rather than
 // loaded; an explicit 0 is preserved and disables the cap.
@@ -1140,6 +1149,7 @@ func buildDingoConfig(
 		dingo.WithMaxConnectionsPerIP(cfg.MaxConnectionsPerIP),
 		dingo.WithMaxInboundConns(cfg.MaxInboundConns),
 		dingo.WithMaxNtCConns(cfg.MaxNtCConns),
+		dingo.WithTxSubmissionMaxPerSecond(txSubmissionRate(cfg)),
 		dingo.WithMaxNtCConnectionsPerIP(cfg.MaxNtCConnectionsPerIP),
 		dingo.WithMaxTrustedLocalNtCConns(cfg.MaxTrustedLocalNtCConns),
 		dingo.WithTrustedNtCIdleTimeout(cfg.TrustedNtCIdleTimeout),

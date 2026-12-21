@@ -45,6 +45,7 @@ type ProtocolLedger interface {
 		ledger.ChainsyncEvent,
 	) (bool, error)
 	AwaitChainsyncHeaderCapacity(context.Context, int) error
+	CheckChainsyncHeaderClockSkew(context.Context, ledger.ChainsyncEvent) (bool, error)
 	AwaitObserverHeaderHorizon(context.Context, ledger.ChainsyncEvent) error
 	BlockByHash(context.Context, []byte) (models.Block, error)
 	BlockfetchRangeExpectedBytes(ocommon.Point, ocommon.Point) uint64
