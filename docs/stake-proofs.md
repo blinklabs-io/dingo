@@ -1,0 +1,311 @@
+# Verifying an epoch stake distribution
+
+A pool has 100 ada in a snapshot. Alice delegates to another pool. The old
+pool total and the delegation certificate alone cannot tell a client whether
+to move 1 ada or 100 ada. The client needs authenticated evidence of Alice's
+balance. If a transaction spends an older output it also needs to know whose
+stake that output carried.
+
+This experiment proves one transition to the **mark** captured at the start
+of epoch `E`. In Praos this becomes the **set** for leadership in `E+1`.
+Amounts are lovelace. Every registered pool has an entry, including pools
+with zero stake. Pool keys, VRFs, circulating supply and reward calculation
+inputs are outside the distribution.
+
+## What the verifier must already know
+
+For the supported mainnet rules the client supplies two independent 32-byte
+values. They must be authenticated outside the proof service.
+
+1. A checkpoint digest for the previous ledger point. It binds the target
+   epoch, start slot and header hash to the stake projection described below.
+   A client that has validated the starting ledger can compute the digest
+   locally and discard the projection.
+2. The hash of the **first valid canonical header** in the target epoch.
+   This can come from the client's own validated chain, including ancestry
+   from a later authenticated point. A server can invent a suffix if the
+   client accepts the server's choice of endpoint.
+
+Cardano headers bind the block bodies and ancestry. They contain no root
+of the ledger's stake projection. A previous block hash, a previous pool
+distribution or a Merkle path from the responding node alone is insufficient.
+If all the client knows is a digest of an arbitrary serialized ledger, it
+must first authenticate the projection against that state. This implementation
+does not prove that conversion or establish which chain is valid.
+
+The starting projection for this single boundary contains the following
+information, derived from one consistent ledger view.
+
+* The registered pool IDs and baseline balances by pool. Keep delegations
+  to absent pools separately in case the pool registers again.
+* Each live stake-bearing output's transaction ID, index, credential and
+  coin. A missing entry means zero stake. A credential includes its key or
+  script tag. Conway drops pointer stake.
+* Each credential's delegation and combined balance from those outputs,
+  spendable rewards including unfolded credits, and the pending reward
+  update determined by the earlier frozen reward basis. Include pending
+  amounts even for credentials that may register again. Only a credential
+  delegated at capture contributes to its pool.
+
+The balances and pool totals are computed from the exported rows. Committing
+to the derived totals lets the verifier avoid reading untouched credentials.
+The minimum client state here is specific to a valid chain and a single mark.
+A client starting before the reward update is known must authenticate its
+calculation from the earlier snapshots, pool performance, pots and protocol
+parameters or wait for a checkpoint that includes it. The output root cannot
+serve as the next input checkpoint.
+
+## How the proof works
+
+A Merkle path answers a membership question once a root is trusted. A
+signature over the root would introduce a signer assumption. A succinct
+execution proof could reduce verification work but would require an audited
+implementation of the relevant era rules and Cardano encodings in a proving
+system. This version uses authenticated partial replay. It uses the existing
+Go decoders and BLAKE2b-256 and has no signer or Mithril dependency.
+
+`Bootstrap.Checkpoint` commits to the mainnet profile
+`dingo/mainnet/stake/v1`, ledger point, sorted pool totals and registration
+flags, and a binary Patricia tree of output and credential records. Generation
+replays the interval to discover the paths needed by the verifier. It outputs
+the shared paths once. A lookup must reach a matching leaf, a different leaf
+proving absence or an empty tree. A hidden subtree cannot stand in for
+absence. The proof carries the pool totals and only the opened part of the
+tree.
+
+The prover reads the blocks again to emit the headers and raw transaction
+body sequences. It replaces the witness and auxiliary data sequences with
+their hashes. The verifier hashes the concatenated component hashes in
+Cardano order, including the invalid transaction indices for Conway, and
+compares each result to the header. Parent hashes bind the exact sequence,
+including empty blocks. The first header crossing the boundary proves where
+to stop. Its transactions are excluded.
+
+For each touched credential the verifier removes its old contribution once.
+It processes spends, outputs, withdrawals, delegation and pool changes.
+A failed script consumes collateral and can produce collateral return.
+At the boundary it adds each final delegated balance to its final pool.
+The supported profiles take the snapshot before pool reaping and governance
+enactment. See the ledger rules for [SNAP](https://raw.githubusercontent.com/IntersectMBO/cardano-ledger/master/eras/shelley/impl/src/Cardano/Ledger/Shelley/Rules/Snap.hs),
+[Shelley MIR](https://raw.githubusercontent.com/IntersectMBO/cardano-ledger/master/eras/shelley/impl/src/Cardano/Ledger/Shelley/Rules/Mir.hs)
+and [Conway NEWEPOCH](https://raw.githubusercontent.com/IntersectMBO/cardano-ledger/master/eras/conway/impl/src/Cardano/Ledger/Conway/Rules/NewEpoch.hs).
+
+The verifier checks the resulting root against the proof and returns the
+whole derived distribution. It assumes the anchored blocks already satisfy
+consensus and transaction validity. It does no chain selection, KES, VRF,
+signature or script validation.
+
+The mainnet transition profiles cover a checkpoint in a Conway epoch
+starting with epoch 507 and a next boundary still under Conway rules
+(header major versions 9 through 11), plus the first Shelley epoch from
+the Byron tip or a checkpoint before slot 4563840. The latter interval
+starts before any mainnet MIR or live pointer and has no prior reward
+update. Replay resolves pointer registrations and reserve MIRs there.
+Do not use this for other eras, a change of stake rules, alternative reward
+rules or a sequence of recursive proofs. Header versions alone cannot
+establish the active ledger rules. The client must know the applicable era.
+
+## Retain and query marks
+
+Both switches are off by default and work independently.
+
+```yaml
+retainStakeDistributions: true
+stakeProofAddress: "127.0.0.1:8099"
+```
+
+The CLI equivalents are `--retain-stake-distributions` and
+`--stake-proof-address`. The environment variables are
+`DINGO_RETAIN_STAKE_DISTRIBUTIONS` and `DINGO_STAKE_PROOF_ADDRESS`.
+Retention keeps surviving and future pool rows across age-based pruning.
+Rollback and replacement still apply. It does not backfill missing history,
+extend block retention or archive the starting projection. See
+[storage behavior](../DATABASE.md).
+
+The anonymous HTTP service reads completed mark rows and their summary
+in one query view. It checks the calculation version, count and total.
+It builds the root on demand. The endpoints work on any network with
+these snapshots. Pool IDs are 56 hex digits. Amounts are decimal strings.
+
+```sh
+base=http://127.0.0.1:8099/v1/marks/209
+pool=00000036d515e12e18cd3c88c74f09a67984c2c279a5296aa96efe89
+curl -fsS "$base" > distribution.json
+curl -fsS "$base/pools/$pool" > opening.json
+stakeproof distribution "$root" distribution.json
+stakeproof member "$root" "$pool" opening.json
+```
+
+Use the root from successful transition verification or another
+independently authenticated commitment. The opening binds the requested
+pool. A 404 means history or a pool was unavailable and proves no absence.
+Malformed IDs return 400. Unavailable ledger reads return 503.
+
+The mark format sorts unique pool IDs by unsigned byte order. Integers
+are big endian. Let `H` denote BLAKE2b-256. Each leaf is
+`H(0x00 || pool[28] || stake_u64)`. Each node is
+`H(0x01 || left || right)`. Split at the largest power of two strictly
+smaller than the leaf count. The empty tree is `H(0x02)`. The final root
+is `H("dingo/mark/v1" || networkMagic_u32 || epoch_u64 || boundarySlot_u64 || count_u64 || total_u64 || tree)`.
+An opening carries its index and siblings in root-to-leaf order.
+
+## Produce and verify offline
+
+An embedding application can call `Node.StakeProofBootstrap(ctx)` on an
+already trusted running mainnet Conway node and JSON-encode the result.
+The call pins a view, computes the pending reward update and scans the live
+accounts and UTxOs. Database snapshots, restore and shutdown wait for live
+proof reads to release the store. Keep the file if later regeneration
+matters. Once the boundary is stable, call
+`Node.WriteStakeProofBlocks(ctx, start, end, w)`
+with the exported header hash and boundary header hash. A block archive can
+also supply `stakeproof.WriteBlock` frames, each a four-byte big-endian length
+followed by the original block CBOR without the era wrapper. Include the
+first block after the checkpoint through the first block of the next epoch.
+
+The Go entry points are `stakeproof.Generate` and
+`stakeproof.VerifyTransition`. The latter only needs a proof reader and
+the two authenticated hashes. The CLI uses the same package without a
+running node or database. Transition files are generated offline. The HTTP
+service only serves distributions and membership proofs.
+
+The following example uses fixed historical mainnet points as test vectors.
+Verify the provenance of both anchors independently for any real use.
+Run from the repository root. Set `DINGO_STAKE_PEER` to a mainnet relay
+that serves historical node-to-node BlockFetch ranges. The fixture test
+downloads roughly 273 MB and checks both files against pinned SHA-256
+digests. An existing verified corpus can be reused without a peer.
+
+```sh
+export DINGO_STAKE_DATA="$(mktemp -d)"
+export DINGO_STAKE_PEER=backbone.mainnet.cardanofoundation.org:3001
+go test ./ledger/stakeproof -run '^TestFetchMainnet$' -count=1 -timeout=25m
+unset DINGO_STAKE_PEER
+d="$DINGO_STAKE_DATA"
+go build -o "$d/stakeproof" ./ledger/stakeproof/cmd/stakeproof
+export PATH="$d:$PATH"
+cat > "$d/state.json" <<'JSON'
+{"target":209,"slot":4492799,"header":"f8084c61b6a238acec985b59310b6ecec49c0ab8352249afd7268da5cff2a457"}
+JSON
+checkpoint=a5c5f9096d50d51cde4589c271eafbf0ba19a7511e8da3e72c511a7c6c0c5f2f
+end=cf8c63a909d91776e27f7d05457e823a9dba606a7ab499ac435e7904ee70d7c8
+test "$(stakeproof checkpoint "$d/state.json")" = "$checkpoint"
+stakeproof prove "$d/state.json" "$d/208.bin" "$end" "$d/209.proof" > "$d/mark.json"
+stakeproof verify "$checkpoint" "$end" "$d/209.proof" > "$d/verified.json"
+cmp "$d/mark.json" "$d/verified.json"
+root=50600486dc6df75791abfa091d64ad9360ffa2412ea242cc231c1636c51b3270
+stakeproof distribution "$root" "$d/verified.json" > /dev/null
+wc -c "$d/209.proof" "$d/verified.json"
+```
+
+The CLI refuses to overwrite an existing proof. Prefix the two proof commands
+with `/usr/bin/time -l` on macOS or `/usr/bin/time -v` on Linux for peak RSS.
+
+## Mainnet measurements
+
+These are local results on an Apple M5 with 16 GB of memory, macOS arm64
+and Go 1.26.12. Each benchmark ran separately after the integration tests
+and linters had finished. Transition times are medians of three benchmark runs of
+three operations each. Generation reads local framed blocks and writes to
+a discard sink. Verification reads the generated proof from memory. The
+standalone command streams files. Cumulative allocations from Go include
+reused and collected memory over the operation. Peak RSS is the high-water
+mark of a separate CLI process.
+
+| Workload | Generated bytes | Generate | Verify | Cumulative allocation, generate / verify |
+| --- | ---: | ---: | ---: | ---: |
+| Mainnet 208 to mark 209, full transition | 42,100,680 | 1.228 s | 0.827 s | 812 / 512 MB |
+| Regenerate mark 209 from slot 4562600 | 34,631,532 | 0.990 s | 0.670 s | 619 / 386 MB |
+| Mainnet 555, block evidence only | 142,007,682 | 1.014 s | 0.449 s | 799 / 439 MB |
+
+The Shelley corpus contains 56,273,548 bytes including framing and the
+first block of epoch 209. The proof covers all [21,556 blocks and 53,708
+transactions of epoch 208](https://api.koios.rest/api/v1/epoch_info?_epoch_no=208).
+The CLI peaked at 59,408,384 bytes generating and 59,441,152 bytes verifying.
+The derived JSON was 67,169 bytes including its newline. The 737 pools
+sum to 6,057,875,150,904,311 lovelace, matching [epoch 210 active
+stake](https://api.koios.rest/api/v1/epoch_info?_epoch_no=210).
+The [first](https://api.koios.rest/api/v1/pool_history?_pool_bech32=pool1qqqqqdk4zhsjuxxd8jyvwncf5eucfskz0xjjj64fdmlgj735lr9&_epoch_no=210),
+[middle](https://api.koios.rest/api/v1/pool_history?_pool_bech32=pool10jn0wjlh9y3w2ygq84u2llvlnxfz3lc4g0ssqlmpp3w3y2d2lw5&_epoch_no=210)
+and [last](https://api.koios.rest/api/v1/pool_history?_pool_bech32=pool1lllmq2jgcqrag5c77lpc5m34fsqn63leadyx9tzx842n66ly3ql&_epoch_no=210)
+pool balances in key order also matched Koios. These are independent
+spot checks. The pinned root is a regression vector from this implementation.
+
+The Byron checkpoint starts empty. For the second row the benchmark first
+reconstructs a nonempty checkpoint by replaying 3,490 blocks to height
+4494000, whose header is pinned in the [mainnet checkpoints](../config/cardano/mainnet/checkpoints.json).
+It has 381 pools, 5,593 delegations and 42,950 stake-bearing outputs.
+Regeneration rebuilds the tree from these in-memory rows and replays the
+remaining 18,066 blocks. It excludes reconstructing the checkpoint itself.
+The checkpoint portion occupies 3,259,769 bytes including the format prefix.
+The shorter suffix explains the smaller proof. Both histories return the
+same root.
+
+The 217,014,974-byte Conway corpus includes [epoch 555](https://api.koios.rest/api/v1/epoch_info?_epoch_no=555)
+and the first block of epoch 556. The block benchmark starts after the
+first block of 555 and checks the next 21,272 blocks and the closing header.
+No authenticated historical Conway starting ledger was available. This row
+measures packaging and authenticating block data only. It excludes state
+openings and transaction replay. The Conway stake tests use constructed
+transactions, including failed script collateral. These figures cannot
+predict the total cost of a modern transition.
+
+For the middle pool the JSON opening was 886 bytes. Rebuilding the root
+and generating that opening from retained entries took 0.609 ms. Verifying
+it took 2.445 microseconds. Both are medians of three one-second runs. The
+timings exclude the database read, JSON and HTTP.
+
+### Synchronization and storage
+
+The retention benchmark repeats the measured mark's pool IDs and balances
+at 32 boundaries in Badger. It commits each capture, asks for age cleanup
+and reopens the store to count live keys and values. Without retention the
+four surviving epochs contained 2,948 rows and 1,009,420 bytes. With
+retention there were 23,584 rows and 8,075,360 bytes, or 252,355 bytes per
+epoch at this pool count. The median capture and cleanup cost over three
+runs was 5.560 ms with pruning and 1.170 ms with retention. Skipping deletes
+saves work in this test. These are logical row sizes, excluding compaction,
+journals, checkpoints and filesystem overhead.
+
+The synchronization benchmark replays epoch 208 into the live UTxO store
+with one commit per block. Both runs start with a copy of the measured mark
+due for deletion. They apply the outputs and in-epoch spends, save the new
+mark and request cleanup. The three-run median was 1.915 s with pruning
+(range 1.910 to 1.955 s) and 1.944 s with retention (1.897 to 2.021 s).
+The difference is smaller than the run-to-run variation.
+The benchmark excludes spends of pre-Shelley
+outputs, decoding, networking, validation and other ledger families. It
+measures storage overhead during sync. Whole-node catch-up time remains
+unmeasured.
+
+### Reproduce the measurements
+
+Use the files from the offline example. The fixtures are opt-in. Ordinary
+tests require no external relay.
+
+```sh
+export DINGO_STAKE_MARK="$DINGO_STAKE_DATA/mark.json"
+go test ./ledger/stakeproof -run '^TestMainnetMark209$' -count=1
+go test ./ledger/stakeproof -run '^$' -bench '^BenchmarkMainnet' -benchtime=3x -count=3
+go test ./ledger/stakeproof -run '^$' -bench '^BenchmarkMainnetTransition/.*opening' -benchtime=1s -count=3
+go test ./internal/utxoset -run '^$' -bench '^BenchmarkStakeRetention$' -benchtime=32x -count=3
+go test ./internal/utxoset -run '^$' -bench '^BenchmarkStakeSync$' -benchtime=1x -count=3
+```
+
+### Production limits
+
+Historical pool lookups are practical at this scale. The node does no
+per-block proving or Merkle maintenance. It reads all pools to regenerate
+an opening. A client can reuse a verified root for many pool requests.
+
+Transition verification still processes every intervening header and
+transaction body. A single proof already costs tens of megabytes in the
+first Shelley epoch. The prover also builds the entire initial tree in
+memory. Retaining a distribution alone cannot regenerate a transition.
+Archive either the proof itself or the starting projection and complete
+block range. Full Conway exports, peak memory with millions of outputs,
+long-term compaction, and the cost of reconstructing lost checkpoints
+remain unmeasured. Treat this as an offline prototype. A production light
+client would need independently authenticated anchors, more era coverage,
+differential tests against full ledger snapshots and resource testing on
+untrusted inputs before relying on it.

@@ -355,10 +355,11 @@ func openMithrilUtxoSet(
 	logger *slog.Logger,
 ) (*utxoset.Set, error) {
 	return utxoset.Open(utxoset.Config{
-		Dir:            utxoset.DirFor(cfg.DatabasePath),
-		Logger:         logger,
-		MemTableSize:   cfg.LedgerUtxoMemTableSize,
-		BlockCacheSize: cfg.LedgerUtxoBlockCacheSize,
+		Dir:                      utxoset.DirFor(cfg.DatabasePath),
+		RetainStakeDistributions: cfg.RetainStakeDistributions,
+		Logger:                   logger,
+		MemTableSize:             cfg.LedgerUtxoMemTableSize,
+		BlockCacheSize:           cfg.LedgerUtxoBlockCacheSize,
 	})
 }
 

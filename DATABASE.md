@@ -3468,6 +3468,16 @@ finishes, so an interrupted migration resumes safely.
 Snapshot prefix wipes and range-tombstone rollbacks delete snapshot rows in
 transactions bounded by the store's batch size, so a large prefix uses several.
 
+`retainStakeDistributions` disables age-based deletion of the live set's
+pool snapshots at epoch cleanup and during layout migration. The default is
+false. Enabling it preserves surviving and future rows. It cannot recover
+pruned epochs. Replacements, rollback and database resets still remove rows.
+Turning the option off allows cleanup to reclaim old rows again. Reward
+inputs, journals and block bodies still follow their own retention rules.
+The [stake proof API](docs/stake-proofs.md) derives roots from the existing
+mark rows and epoch summaries. Regenerating a transition also requires an
+archived starting state and the intervening blocks.
+
 `GetPoolStakeSnapshot` reads one pool's row by its `s` key, under the batches
 the transaction sees, without reading the epoch's other rows. Header
 verification makes that read for every header it checks, so its cost must not

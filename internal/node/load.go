@@ -308,12 +308,13 @@ func openLoadUtxoSet(
 	// own database decides where its state lives.
 	dataDir := db.DataDir()
 	set, tempDir, err := nodestorage.OpenUtxoSet(nodestorage.UtxoSetConfig{
-		DataDir:           dataDir,
-		Logger:            logger,
-		CardanoNodeConfig: nodeCfg,
-		CheckpointKeep:    cfg.LedgerUtxoCheckpointKeep,
-		BlockCacheSize:    cfg.LedgerUtxoBlockCacheSize,
-		MemTableSize:      cfg.LedgerUtxoMemTableSize,
+		DataDir:                  dataDir,
+		Logger:                   logger,
+		CardanoNodeConfig:        nodeCfg,
+		RetainStakeDistributions: cfg.RetainStakeDistributions,
+		CheckpointKeep:           cfg.LedgerUtxoCheckpointKeep,
+		BlockCacheSize:           cfg.LedgerUtxoBlockCacheSize,
+		MemTableSize:             cfg.LedgerUtxoMemTableSize,
 	})
 	if err != nil {
 		return nil, "", nil, err

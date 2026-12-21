@@ -1341,6 +1341,10 @@ type Config struct {
 	// writes none. The set is the only copy of the ledger state, so an
 	// on-disk database writes them.
 	LedgerUtxoCheckpointEpochs int `yaml:"ledgerUtxoCheckpointEpochs"    envconfig:"DINGO_LEDGER_UTXO_CHECKPOINT_EPOCHS"`
+	// RetainStakeDistributions keeps pool snapshots across epoch cleanup.
+	RetainStakeDistributions bool `yaml:"retainStakeDistributions"      envconfig:"DINGO_RETAIN_STAKE_DISTRIBUTIONS"`
+	// StakeProofAddress enables the read-only stake proof listener.
+	StakeProofAddress string `yaml:"stakeProofAddress"             envconfig:"DINGO_STAKE_PROOF_ADDRESS"`
 	// LedgerUtxoCheckpointKeep is how many checkpoints are retained.
 	LedgerUtxoCheckpointKeep int `yaml:"ledgerUtxoCheckpointKeep"      envconfig:"DINGO_LEDGER_UTXO_CHECKPOINT_KEEP"`
 	// LedgerUtxoBlockCacheSize is the live UTxO set Badger store's block cache

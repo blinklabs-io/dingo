@@ -210,6 +210,13 @@ must use the ledger's epoch conversions rather than infer an offset from a
 name. Era-specific rules and storage representations are documented with the
 [ledger](ledger/doc.go) and in [database design](DATABASE.md).
 
+The optional [stake proof service](docs/stake-proofs.md) reads a completed
+mark snapshot from a pinned ledger view. It computes commitments on demand.
+Proof generation runs outside block application. An external verifier derives
+the same commitment from an independently authenticated stake checkpoint and
+the blocks ending at an authenticated boundary header. Consensus never reads
+these proofs or accepts a service commitment as a source of ledger state.
+
 Optional consensus features that change the ledger result are network-wide
 choices. They cannot be inferred from a local cache or enabled only on one
 peer without a compatibility mechanism. A bootstrap format that lacks

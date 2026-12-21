@@ -1005,6 +1005,17 @@ var flagSpecs = []flagSpec{
 		"ledger-utxo-checkpoint-epochs",
 		"write a checkpoint of the live UTxO set at an epoch boundary every this many epochs, for recovery when its journal cannot bring it to the ledger; 0 writes none (default 1)",
 	),
+	boolFlag(
+		"RetainStakeDistributions",
+		"retain-stake-distributions",
+		"keep historical pool stake snapshots indefinitely",
+	),
+	stringFlag(
+		"StakeProofAddress",
+		"stake-proof-address",
+		"",
+		"listen for historical stake distributions and pool proofs on host:port (disabled when empty)",
+	),
 	intFlag(
 		"LedgerUtxoCheckpointKeep",
 		"ledger-utxo-checkpoint-keep",

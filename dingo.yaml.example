@@ -1152,6 +1152,16 @@
 # CLI: --ledger-utxo-checkpoint-keep
 # ledgerUtxoCheckpointKeep: 2
 
+# Keep pool distributions from each capture until rollback or replacement.
+# Env: DINGO_RETAIN_STAKE_DISTRIBUTIONS
+# CLI: --retain-stake-distributions
+# retainStakeDistributions: false
+
+# Optional anonymous HTTP listener for mark snapshots and inclusion proofs.
+# Env: DINGO_STAKE_PROOF_ADDRESS
+# CLI: --stake-proof-address
+# stakeProofAddress: "127.0.0.1:8099"
+
 # Badger block cache size, in bytes, of the live UTxO set's store. 0 keeps
 # Badger's default of 256 MiB (default: 0). The cache is held in memory for the
 # life of the process, so lower it on a host with little memory.

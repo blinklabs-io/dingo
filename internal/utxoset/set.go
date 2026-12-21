@@ -41,9 +41,10 @@ import (
 // Config configures a Set.
 type Config struct {
 	// Dir is the Badger directory.
-	Dir        string
-	Logger     *slog.Logger
-	Registerer prometheus.Registerer
+	Dir                      string
+	Logger                   *slog.Logger
+	Registerer               prometheus.Registerer
+	RetainStakeDistributions bool
 	// HistorySlots is how far behind the tip the rollback journal reaches:
 	// the stability window, past which no rollback goes. Zero keeps the
 	// whole journal.
@@ -83,9 +84,10 @@ const pruneEvery = 1000
 
 // Set is the live UTxO set in Badger. It implements ledger.UtxoSetWriter.
 type Set struct {
-	store  *badgerutxo.Store
-	logger *slog.Logger
-	m      *metrics
+	retainStakeDistributions bool
+	store                    *badgerutxo.Store
+	logger                   *slog.Logger
+	m                        *metrics
 	// unregister releases the metrics Open registered. A snapshot view
 	// shares them and has none.
 	unregister func()
@@ -267,6 +269,10 @@ func Open(cfg Config) (*Set, error) {
 	if blockCache == 0 {
 		blockCache = DefaultBlockCacheSize
 	}
+	snapshotEpochs := ledgerdb.PoolSnapshotRetentionBackstopEpochs
+	if cfg.RetainStakeDistributions {
+		snapshotEpochs = 0
+	}
 	storeOpts := []badgerutxo.Option{
 		badgerutxo.WithAggregator(ledger.UtxoStakeOf),
 		badgerutxo.WithStakeKeyCodec(StakeKeyCodec),
@@ -276,7 +282,7 @@ func Open(cfg Config) (*Set, error) {
 		badgerutxo.WithBlockCacheSize(blockCache),
 		badgerutxo.WithRetention(badgerutxo.Retention{
 			RewardEpochs:   uint64(ledger.RewardInputEpochWindow),
-			SnapshotEpochs: ledgerdb.PoolSnapshotRetentionBackstopEpochs,
+			SnapshotEpochs: snapshotEpochs,
 		}),
 	}
 	store, err := badgerutxo.Open(cfg.Dir, storeOpts...)
@@ -285,15 +291,16 @@ func Open(cfg Config) (*Set, error) {
 	}
 	m, unregister := newMetrics(cfg.Registerer)
 	set := &Set{
-		store:          store,
-		dir:            cfg.Dir,
-		logger:         logger.With("component", "utxoset"),
-		m:              m,
-		unregister:     unregister,
-		history:        cfg.HistorySlots,
-		memTableSize:   memTable,
-		blockCacheSize: blockCache,
-		poolMemo:       newPoolHistoryMemo(),
+		store:                    store,
+		dir:                      cfg.Dir,
+		logger:                   logger.With("component", "utxoset"),
+		m:                        m,
+		unregister:               unregister,
+		retainStakeDistributions: cfg.RetainStakeDistributions,
+		history:                  cfg.HistorySlots,
+		memTableSize:             memTable,
+		blockCacheSize:           blockCache,
+		poolMemo:                 newPoolHistoryMemo(),
 	}
 	set.SetCheckpointDir(cfg.CheckpointDir, cfg.CheckpointKeep)
 	return set, nil
@@ -397,6 +404,16 @@ func (s *Set) ApplyLedgerChanges(
 	epochs, snapOps, err := epochStateBatch(lc)
 	if err != nil {
 		return fmt.Errorf("utxoset: %w", err)
+	}
+	// Keep replacements and rollback deletions. Only age-based pruning
+	// would discard an older distribution on the current chain.
+	if s.retainStakeDistributions {
+		snapOps = slices.DeleteFunc(
+			snapOps,
+			func(op badgerutxo.SnapshotOp) bool {
+				return op.Kind == badgerutxo.SnapshotDeleteBefore
+			},
+		)
 	}
 	summaries, err := summaryBatch(lc)
 	if err != nil {
