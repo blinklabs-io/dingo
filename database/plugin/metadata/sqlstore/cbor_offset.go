@@ -195,12 +195,7 @@ func (s *Store) readCborOffset(
 	if err != nil {
 		return nil, false, fmt.Errorf("get cbor offset: %w", err)
 	}
-	var row *sql.Row
-	if s.readCanUseWriteCache(txn) {
-		row = s.queryRowCached(ctx, db, query, args...)
-	} else {
-		row = db.QueryRowContext(ctx, s.dialect.Rebind(query), args...)
-	}
+	row := s.queryRowCached(ctx, db, query, args...)
 	var data []byte
 	if err := row.Scan(&data); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {

@@ -1582,12 +1582,7 @@ func (s *Store) GetUtxoSpendState(
 	u := s.utxoSQL()
 	args := u.refArgs(txID, sql.NullInt64{Int64: int64(index), Valid: true})
 	query := u.getSpendState
-	var row *sql.Row
-	if s.readCanUseWriteCache(txn) {
-		row = s.queryRowCached(ctx, db, query, args...)
-	} else {
-		row = db.QueryRowContext(ctx, s.dialect.Rebind(query), args...)
-	}
+	row := s.queryRowCached(ctx, db, query, args...)
 	var state models.UtxoSpendState
 	var deletedSlot sql.NullInt64
 	var spentByID sql.NullInt64
@@ -1638,18 +1633,8 @@ func (s *Store) getUtxo(
 	if includeSpent {
 		query = u.getIncludingSpent
 	}
-	queryerCanUseWriteCache := s.readCanUseWriteCache(txn)
 	args := u.refArgs(txID, sql.NullInt64{Int64: int64(index), Valid: true})
-	var sqlRow *sql.Row
-	if queryerCanUseWriteCache {
-		sqlRow = s.queryRowCached(ctx, db, query, args...)
-	} else {
-		// Start prepares hot statements against writeDB before writes begin.
-		// A file-backed SQLite store has a distinct read-only pool, whose
-		// statements cannot use that write-pool cache; keep those reads on the
-		// instrumented, dialect-aware queryer instead.
-		sqlRow = db.QueryRowContext(ctx, query, args...)
-	}
+	sqlRow := s.queryRowCached(ctx, db, query, args...)
 	row, err := scanUtxoRow(sqlRow)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil

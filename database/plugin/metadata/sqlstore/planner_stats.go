@@ -55,10 +55,11 @@ const (
 	plannerStatsGrowthDenominator = 4
 	plannerStatsMinGrowthRows     = 1000
 
-	// readConnMaxLifetime bounds how long a pooled read connection keeps the
-	// statistics it loaded when a refresh could not reach it, for example a
-	// connection checked out across the refresh. database/sql only retires an
-	// expired connection when it is idle or returned, never mid-use.
+	// readConnMaxLifetime bounds how long a pooled read connection of a store
+	// without Config.ReadConnEpoch keeps the statistics it loaded when a
+	// refresh could not reach it, for example a connection checked out across
+	// the refresh. database/sql only retires an expired connection when it is
+	// idle or returned, never mid-use.
 	readConnMaxLifetime = 5 * time.Minute
 )
 
@@ -740,15 +741,19 @@ func (s *Store) plannerStatsFingerprint(
 // and only the creation of sqlite_stat1 invalidates other connections'
 // schemas, so later updates are otherwise invisible to them.
 //
-// A file-backed store has a separate read pool: dropping its idle connections
-// makes the next reader open one that loads the new statistics. Connections
-// checked out right now are retired when returned. When readDB is writeDB
+// A file-backed store has a separate read pool. Advancing its connection
+// epoch retires every connection opened so far: one checked out now is closed
+// when returned rather than rejoining the pool with the old statistics, where
+// the read-pool statements reprepared next would plan on it. Dropping the idle
+// connections makes the next reader open one that loads the new statistics.
+// When readDB is writeDB
 // (in-memory, shared-cache) idle connections must never reach zero, because
 // the database is destroyed when its last connection closes; there the
 // statistics are reloaded in place through a held connection, and the shared
 // cache hands the reloaded schema to the others.
 func (s *Store) refreshReadPool(ctx context.Context) error {
 	if s.readDB != s.writeDB {
+		s.readConnEpoch.Advance()
 		idle := s.readDB.Stats().MaxOpenConnections
 		if idle <= 0 {
 			idle = 2
@@ -793,15 +798,21 @@ func (s *Store) reprepareHotStatements(ctx context.Context) {
 		return
 	}
 	fresh := s.buildHotStatements(ctx)
+	freshRead := s.buildReadStatements(ctx)
 	if ctx.Err() != nil || s.closed.Load() {
 		for _, stmt := range fresh {
+			_ = stmt.Close()
+		}
+		for _, stmt := range freshRead {
 			_ = stmt.Close()
 		}
 		return
 	}
 	s.stmtMu.Lock()
 	idle := s.retireStatementsLocked(s.stmts)
+	idle = append(idle, s.retireStatementsLocked(s.readStmts)...)
 	s.stmts = fresh
+	s.readStmts = freshRead
 	s.stmtMu.Unlock()
 	for _, stmt := range idle {
 		_ = stmt.Close()

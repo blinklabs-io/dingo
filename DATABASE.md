@@ -317,11 +317,18 @@ A run counts as having changed statistics when a 64-bit FNV-1a hash of every
 `sqlite_stat1` row (`tbl`, `idx` and `stat`, in order) differs before and
 after. Only then does the store refresh state that keeps the old
 numbers. Pooled connections load statistics when they open, and later updates
-do not invalidate other connections' schemas, so for a file-backed store the
-read pool's idle limit is set to zero and restored, closing idle connections so
-the next reader loads the new statistics; a connection checked out during the
-refresh is covered by a five-minute `SetConnMaxLifetime`, which database/sql
-applies only when a connection is idle or returned. When the read and write
+do not invalidate other connections' schemas. For a file-backed store the
+SQLite provider opens the read pool with a `ConnEpoch`, which the refresh
+advances: database/sql then closes every read connection opened before the
+refresh when it is next returned or checked out, so a connection checked out
+during the refresh never rejoins the pool, and the read-pool statements
+re-prepared after it never plan on one. A connection whose open straddles the
+refresh is refused at its first statement, because database/sql validates a
+never-used connection neither when it hands it out nor when it is idle. The read pool's idle limit is also set
+to zero and restored, closing idle connections so the next reader loads the new
+statistics. A separate read pool given no epoch falls back to a five-minute
+`SetConnMaxLifetime`, which database/sql applies only when a connection is idle
+or returned. When the read and write
 pools are the same (in-memory shared-cache), idle connections are never
 dropped to zero because the database is destroyed with its last connection;
 `ANALYZE sqlite_schema` runs on a held connection instead. The cached hot
@@ -5864,8 +5871,11 @@ failure rolls back the outer metadata transaction.
 
 SQLite, PostgreSQL and MySQL reuse the prepared statement cache for sync-state
 reads on a write transaction, including absent trust-boundary lookups during
-genesis sync. Reads using a separate read pool keep their ordinary query path,
-so a reader never waits for the single write connection it may already hold.
+genesis sync. A store with a separate read pool prepares the hot `SELECT`
+statements on that pool too, and reads on it, with or without a read
+transaction, use those statements, so a reader never waits for the single
+write connection it may already hold. A restricted indexer profile prepares no
+hot statements on either pool, so its sync-state reads run their SQL directly.
 Values are read from the database each time, including changes made in the
 same transaction.
 
@@ -5962,8 +5972,8 @@ verifying cancels it, so its pin is released too.
 Consumed-input recovery uses `metadata.UtxoSpendStateReader` when available to
 read only the deletion slot and spender hash, including unflushed retained
 closure outputs. The SQL store reuses its `GetUtxoSpendState` SQL and prepared
-statements on the write pool. Queries on a separate read pool execute the same
-SQL directly.
+statements on both the write pool and a separate read pool, each running on
+statements prepared against its own pool.
 Providers without this performance capability keep `GetUtxoIncludingSpent`;
 the required metadata provider contract is unchanged. Missing-input recovery,
 same-slot spender repair, and strict conflict detection retain their existing

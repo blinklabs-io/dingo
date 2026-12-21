@@ -769,6 +769,7 @@ func openSQLStoreWithDialectProfile(
 		backupTo            func(context.Context, string) error
 		restoreFrom         func(context.Context, string) error
 		databasePath        string
+		readConnEpoch       *sqlstore.ConnEpoch
 	)
 	if dataDir == "" {
 		dsn := fmt.Sprintf(
@@ -815,7 +816,8 @@ func openSQLStoreWithDialectProfile(
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		readDB, err = sqlstore.OpenGuardedDB(
+		readConnEpoch = &sqlstore.ConnEpoch{}
+		readDB, err = sqlstore.OpenRetirableDB(
 			"sqlite",
 			fmt.Sprintf(
 				"%s?mode=ro%s%s%s",
@@ -827,6 +829,7 @@ func openSQLStoreWithDialectProfile(
 			"sqlite",
 			dependencies.TracingEnabled,
 			dependencies.StatementGuard,
+			readConnEpoch,
 		)
 		if err != nil {
 			_ = writeDB.Close()
@@ -875,6 +878,7 @@ func openSQLStoreWithDialectProfile(
 		SQLiteOverlayInsertRows: sqlstore.MaxSQLiteOverlayInsertRows,
 		WriteDB:                 writeDB,
 		ReadDB:                  readDB,
+		ReadConnEpoch:           readConnEpoch,
 		Dialect:                 dialect,
 		Logger:                  dependencies.Logger,
 		StorageMode:             dependencies.StorageMode,
