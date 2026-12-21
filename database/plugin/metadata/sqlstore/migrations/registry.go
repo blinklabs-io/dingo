@@ -122,6 +122,7 @@ const (
 	indexerOffsetsSchemaRelease                         = "indexer-cbor-offsets"
 	activePayloadIndexSchemaRelease                     = "active-payload-indexes"
 	appliedTransactionBlockIdentitySchemaRelease        = "applied-transaction-block-identity"
+	scriptLockedSupplySchemaRelease                     = "script-locked-supply-aggregate"
 	assetHoldingDeletedSlotSchemaRelease                = "asset-holding-deleted-slot"
 	drepVotingPowerSchemaRelease                        = "drep-voting-power"
 	drepPendingTotalsSchemaRelease                      = "drep-pending-credit"
@@ -630,6 +631,10 @@ func registryForDialect(dialect string) ([]Migration, error) {
 			migration.BackfillRevision = "1"
 			migration.BatchSize = poolCurrentStateBatchPools
 			migration.Backfill = poolCurrentStateBackfill
+		}
+		if version.Name == scriptLockedSupplySchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = scriptLockedSupplyBackfill
 		}
 		if version.Name == poolDepositHeldSchemaRelease {
 			migration.BackfillRevision = "1"

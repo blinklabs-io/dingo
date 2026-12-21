@@ -3093,3 +3093,50 @@ func TestPathInsideResolvesMissingFileBelowSymlinkedDirectory(t *testing.T) {
 	assert.True(t, sameFilePath(missing, filepath.Join(realDir, "not-created-yet.key")))
 	assert.False(t, pathInside(missing, filepath.Join(root, "elsewhere")))
 }
+
+func TestValidateTxSubmissionMaxPerSecond(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name    string
+		rate    *int
+		wantErr bool
+	}{
+		{name: "unset", rate: nil},
+		{name: "zero disables the limiter", rate: new(0)},
+		{name: "positive", rate: new(250)},
+		{name: "negative", rate: new(-1), wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := validTestConfig()
+			cfg.TxSubmissionMaxPerSecond = tc.rate
+			err := cfg.validate(cfg.RunMode, minUnprivilegedPort)
+			if tc.wantErr {
+				assert.ErrorContains(t, err, "invalid txSubmissionMaxPerSecond")
+				return
+			}
+			assert.NoError(t, err)
+		})
+	}
+}
+
+func TestTxSubmissionMaxPerSecondUnsetTakesTheDefault(t *testing.T) {
+	t.Parallel()
+
+	unset := &Config{}
+	unset.ApplyDefaults()
+	require.NotNil(t, unset.TxSubmissionMaxPerSecond)
+	assert.Equal(
+		t,
+		DefaultTxSubmissionMaxPerSecond,
+		*unset.TxSubmissionMaxPerSecond,
+	)
+
+	zero := &Config{TxSubmissionMaxPerSecond: new(0)}
+	zero.ApplyDefaults()
+	require.NotNil(t, zero.TxSubmissionMaxPerSecond)
+	assert.Zero(t, *zero.TxSubmissionMaxPerSecond,
+		"an explicit 0 must survive defaulting")
+}

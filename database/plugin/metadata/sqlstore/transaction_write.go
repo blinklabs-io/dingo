@@ -307,15 +307,18 @@ func (s *Store) insertUtxoModelsChecked(
 	if err := s.resolveUtxoIdentities(ctx, db, utxos); err != nil {
 		return nil, err
 	}
+	var locked scriptLockedDeltas
 	for start := 0; start < len(utxos); start += utxoInsertBatchSize {
 		end := min(start+utxoInsertBatchSize, len(utxos))
 		chunk := utxos[start:end]
 		args := make([]any, 0, len(chunk)*15)
-		for _, utxo := range chunk {
+		chunkParams := make([]utxoInsertParams, len(chunk))
+		for i, utxo := range chunk {
 			params, err := createUtxoParams(utxo)
 			if err != nil {
 				return nil, err
 			}
+			chunkParams[i] = params
 			args = append(args, params.args()...)
 		}
 		rows, err := s.queryRowsCached(
@@ -365,6 +368,9 @@ func (s *Store) insertUtxoModelsChecked(
 			}
 			utxo.ID = id
 			inserted[start+i] = true
+			if err := locked.addInsertedOutput(chunkParams[i]); err != nil {
+				return nil, err
+			}
 			if err := s.persistUtxoSpend(ctx, db, int64(id), utxo); err != nil {
 				return nil, err
 			}
@@ -380,6 +386,9 @@ func (s *Store) insertUtxoModelsChecked(
 				return nil, err
 			}
 		}
+	}
+	if err := s.applyScriptLockedDeltas(ctx, db, locked); err != nil {
+		return nil, err
 	}
 	return inserted, nil
 }
@@ -1873,6 +1882,10 @@ func (s *Store) DeleteTransactionsAfterSlot(
 	slot uint64,
 	txn types.Txn,
 ) error {
+	slotValue, err := checkedInt64(slot)
+	if err != nil {
+		return err
+	}
 	return s.withWriteTransaction(
 		txn,
 		func(db queryer, ctx context.Context) error {
@@ -1939,6 +1952,11 @@ SELECT tx_id FROM applied_transaction WHERE slot > ?`,
 						"scan affected stake credentials for rollback: %w",
 						err,
 					)
+				}
+				if err := s.removeScriptLockedOfTransactions(
+					ctx, db, idArgs, slotValue,
+				); err != nil {
+					return err
 				}
 				if _, err := db.ExecContext(ctx, `
 DELETE FROM utxo_spend WHERE spender_tx_id IN (`+bindPlaceholders(len(idArgs))+`)`,
@@ -2162,6 +2180,13 @@ WHERE id = ?`,
 	}
 	utxo.ID = uint(id)
 	if inserted {
+		var locked scriptLockedDeltas
+		if err := locked.addInsertedOutput(params); err != nil {
+			return false, err
+		}
+		if err := s.applyScriptLockedDeltas(ctx, db, locked); err != nil {
+			return false, err
+		}
 		if err := s.persistUtxoSpend(ctx, db, id, &resolved); err != nil {
 			return false, err
 		}

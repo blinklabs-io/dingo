@@ -974,12 +974,6 @@ FROM utxo
 WHERE credential_tag = ? AND staking_key = ?
   AND NOT EXISTS (SELECT 1 FROM utxo_spend s WHERE s.utxo_id = utxo.id);
 
--- name: GetScriptLockedSupply :many
-SELECT amount
-FROM utxo
-WHERE payment_script = TRUE
-  AND NOT EXISTS (SELECT 1 FROM utxo_spend s WHERE s.utxo_id = utxo.id);
-
 -- AssetHeld reports whether any retained holding, live or spent and not yet
 -- pruned, exists for the asset. An identity with no holding does not count.
 -- name: AssetHeld :one
