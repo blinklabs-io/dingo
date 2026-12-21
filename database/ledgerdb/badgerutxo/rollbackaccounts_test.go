@@ -132,3 +132,29 @@ func TestRolledBackAccountsReportsAMissingListIncomplete(t *testing.T) {
 	_, complete = rolledBackKeys(t, s, now-1)
 	require.True(t, complete)
 }
+
+// Credentials that share a leading key byte, or a key under another tag, are
+// listed apart, each with its tag and whole key.
+func TestRolledBackAccountsKeepWholeCredentials(t *testing.T) {
+	t.Parallel()
+	s := open(t, t.TempDir())
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	bootstrap(t, s, point(1, 0x01))
+	applyAccounts(t, s, point(10, 0x10), acct(9, 'p', 0, true, 0))
+	start, err := s.RollbackSeq()
+	require.NoError(t, err)
+	longer := acct(1, 'p', 0, true, 5)
+	longer.Key = []byte{1, 2, 3}
+	script := acct(1, 'p', 0, true, 5)
+	script.Tag = 1
+	applyAccounts(t, s, point(20, 0x20), acct(1, 'q', 0, true, 7), longer, script)
+	_, err = s.Rollback(point(10, 0x10))
+	require.NoError(t, err)
+	got, complete := rolledBackKeys(t, s, start)
+	require.True(t, complete)
+	require.ElementsMatch(t, []badgerutxo.AccountCredential{
+		{Tag: 0, Key: []byte{1, 1}},
+		{Tag: 0, Key: []byte{1, 2, 3}},
+		{Tag: 1, Key: []byte{1, 1}},
+	}, got)
+}
