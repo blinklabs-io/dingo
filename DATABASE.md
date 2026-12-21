@@ -8454,9 +8454,13 @@ two tables of a planner-statistics pass, rather than waiting for a gap. PASSIVE 
 hold, so frames committed since can be waiting when the attempt holds the
 connection. Once it holds the connection the attempt runs a non-copying
 `PRAGMA wal_checkpoint(NOOP)` and defers the truncate to the next truncate
-tick, reporting it as busy, when the result is busy or unknown or more than
-`maxLateWALFrames` (64) frames are uncheckpointed. A smaller tail is still
-truncated, so back-to-back small transactions cannot starve the reset. The
+tick, reporting it as busy, when the result is busy or unknown or more
+frames than the limit (64 for the first attempt) are uncheckpointed. A
+smaller tail is still truncated, so back-to-back small transactions cannot
+starve the reset. Each consecutive deferral multiplies the limit by four, up
+to 4096 frames (`lateTruncateGate`), and an attempt that is not deferred
+resets it, so a writer whose tail stays above 64 frames still gets a reset
+once the limit reaches the tail, while the copy stays bounded by the ceiling. The
 bound limits the frame copying done while writes wait, not the latency of the
 database fsync that follows it. A reader that uses
 the WAL at that instant still makes the attempt busy, and a busy attempt is

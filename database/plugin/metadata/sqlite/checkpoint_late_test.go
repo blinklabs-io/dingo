@@ -147,7 +147,7 @@ func TestLateWALTailAllowsTruncate(t *testing.T) {
 				t,
 				tc.want,
 				lateWALTailAllowsTruncate(
-					tc.busy, tc.walLog, tc.checkpointed,
+					tc.busy, tc.walLog, tc.checkpointed, maxLateWALFrames,
 				),
 			)
 		})
@@ -171,7 +171,9 @@ func lateCommitTick(
 		func(ctx context.Context, mode string) (int, int, int, error) {
 			if mode == "TRUNCATE" {
 				f.commit(t, lateRows)
-				return truncateHoldingWriter(ctx, f.ckDB, f.writeDB)
+				return truncateHoldingWriter(
+					ctx, f.ckDB, f.writeDB, &lateTruncateGate{},
+				)
 			}
 			return walCheckpoint(ctx, f.ckDB, mode)
 		},
@@ -210,7 +212,9 @@ func TestTruncateHoldingWriterReleasesWriterConnection(t *testing.T) {
 		_, _, _, err := walCheckpoint(t.Context(), f.ckDB, "PASSIVE")
 		require.NoError(t, err)
 		f.commit(t, rows)
-		_, _, _, err = truncateHoldingWriter(t.Context(), f.ckDB, f.writeDB)
+		_, _, _, err = truncateHoldingWriter(
+			t.Context(), f.ckDB, f.writeDB, &lateTruncateGate{},
+		)
 		require.NoError(t, err)
 		// The sole write connection is free again. A leaked reservation
 		// fails here at the deadline instead of hanging the package.
@@ -220,4 +224,56 @@ func TestTruncateHoldingWriterReleasesWriterConnection(t *testing.T) {
 		require.NoError(t, err, "writer reservation was not released")
 		require.NoError(t, conn.Close())
 	}
+}
+
+func TestLateTruncateGateLimit(t *testing.T) {
+	t.Parallel()
+	var g lateTruncateGate
+	require.Equal(t, maxLateWALFrames, g.limit())
+	g.record(true)
+	require.Equal(t, maxLateWALFrames*lateWALGrowth, g.limit())
+	for range 10 {
+		g.record(true)
+	}
+	require.Equal(t, maxLateWALFramesCeiling, g.limit())
+	g.record(false)
+	require.Equal(t, maxLateWALFrames, g.limit())
+}
+
+// TestTruncateResetsWALUnderPersistentLateCommits commits more than
+// maxLateWALFrames frames between PASSIVE and the reservation on every tick,
+// as a saturated writer does. The first attempt is deferred; the escalating
+// limit must let a later one reset the WAL.
+func TestTruncateResetsWALUnderPersistentLateCommits(t *testing.T) {
+	t.Parallel()
+	f := newLateCheckpointFixture(t)
+	f.commit(t, 4)
+	var gate lateTruncateGate
+	logger := slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))
+	const maxTicks = 8
+	deferred := 0
+	reset := false
+	for range maxTicks {
+		err := checkpointWALWith(
+			t.Context(),
+			logger,
+			func(ctx context.Context, mode string) (int, int, int, error) {
+				if mode == "TRUNCATE" {
+					f.commit(t, 2*maxLateWALFrames)
+					return truncateHoldingWriter(
+						ctx, f.ckDB, f.writeDB, &gate,
+					)
+				}
+				return walCheckpoint(ctx, f.ckDB, mode)
+			},
+		)
+		require.NoError(t, err)
+		if f.walSize(t) == 0 {
+			reset = true
+			break
+		}
+		deferred++
+	}
+	require.Positive(t, deferred, "the first attempt must honor the limit")
+	require.True(t, reset, "WAL never reset under persistent late commits")
 }
