@@ -53,6 +53,19 @@ type observeFixture struct {
 
 func newObserveFixture(t *testing.T) *observeFixture {
 	t.Helper()
+	return newObserveFixtureWith(
+		t,
+		func(p *mockEpochProvider) EpochInfoProvider { return p },
+	)
+}
+
+// newObserveFixtureWith builds the fixture over the provider wrap returns, so
+// a test can intercept calls the mock provider has no hook for.
+func newObserveFixtureWith(
+	t *testing.T,
+	wrap func(*mockEpochProvider) EpochInfoProvider,
+) *observeFixture {
+	t.Helper()
 	f := &observeFixture{
 		reg:    prometheus.NewRegistry(),
 		epochs: newMockEpochProvider(),
@@ -68,7 +81,7 @@ func newObserveFixture(t *testing.T) *observeFixture {
 		f.poolId,
 		vrfSeedSource(electionTestVRFSeed),
 		stake,
-		f.epochs,
+		wrap(f.epochs),
 		f.bus,
 		slog.New(slog.NewTextHandler(io.Discard, nil)),
 	)
@@ -538,13 +551,18 @@ func TestScheduleGaugesIgnoreAPublisherThatReadAnOlderSlot(t *testing.T) {
 		defer close(published)
 		f.election.publishScheduleGauges()
 	}()
-	<-parked
+	requireClosed(t, parked, "the publisher never reached the epoch provider")
 
-	f.election.ObserveSlot(104)
+	observed := make(chan struct{})
+	go func() {
+		defer close(observed)
+		f.election.ObserveSlot(104)
+	}()
+	requireClosed(t, observed, "ObserveSlot blocked behind a parked publisher")
 	require.Equal(t, float64(112), value(gauge))
 
 	releasePublisher()
-	<-published
+	requireClosed(t, published, "the released publisher never finished")
 	require.Equal(
 		t,
 		float64(112),
@@ -566,8 +584,7 @@ func TestScheduleGaugesReleaseTheirLockWhenTheEpochProviderPanics(
 
 	var panicked atomic.Bool
 	f.epochs.epochForSlot = func(slot uint64) (uint64, error) {
-		// NextLeaderSlot asks about the slot after the last reading, from
-		// inside the gauge lock.
+		// NextLeaderSlot asks about the slot after the last reading.
 		if slot == 101 && panicked.CompareAndSwap(false, true) {
 			panic("epoch provider fault")
 		}
@@ -584,4 +601,158 @@ func TestScheduleGaugesReleaseTheirLockWhenTheEpochProviderPanics(
 	case <-time.After(5 * time.Second):
 		t.Fatal("ObserveSlot blocked after a recovered panic")
 	}
+}
+
+// requireClosed fails the test with msg when done is not closed. The deadline
+// only bounds the failure path, so a regression that blocks reports itself
+// instead of hanging the package; a passing run waits on the event alone.
+func requireClosed(t *testing.T, done <-chan struct{}, msg string) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal(msg)
+	}
+}
+
+// A publisher parked inside the epoch provider while it works out the next
+// leader slot must not hold anything ObserveSlot needs: the forger calls
+// ObserveSlot every slot, and a slow provider must not stall it.
+func TestObserveSlotIsNotBlockedByAPublisherParkedInTheProvider(
+	t *testing.T,
+) {
+	t.Parallel()
+	f := newObserveFixture(t)
+	f.persist(t, observeEpochA, 104)
+	f.persist(t, observeEpochB, 112)
+	f.runWith(t, observeEpochA, observeEpochB)
+	gauge := f.election.metrics.nextLeaderSlot
+	f.election.ObserveSlot(100)
+	require.Equal(t, float64(104), value(gauge))
+
+	parked := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releasePublisher := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releasePublisher()
+	var armed atomic.Bool
+	f.epochs.epochForSlot = func(slot uint64) (uint64, error) {
+		// The next leader slot is looked up from the slot after the last
+		// reading.
+		if slot == 101 && armed.CompareAndSwap(true, false) {
+			close(parked)
+			<-release
+		}
+		return slot / electionSlotsPerEpoch, nil
+	}
+	armed.Store(true)
+	published := make(chan struct{})
+	go func() {
+		defer close(published)
+		f.election.publishScheduleGauges()
+	}()
+	requireClosed(t, parked, "the publisher never reached the epoch provider")
+
+	observed := make(chan struct{})
+	go func() {
+		defer close(observed)
+		f.election.ObserveSlot(104)
+	}()
+	requireClosed(t, observed, "ObserveSlot blocked behind a parked publisher")
+	require.Equal(t, float64(112), value(gauge))
+
+	releasePublisher()
+	requireClosed(t, published, "the released publisher never finished")
+	require.Equal(
+		t,
+		float64(112),
+		value(gauge),
+		"a publisher parked at slot 100 overwrote the reading at 104",
+	)
+}
+
+// currentEpochHook reports every CurrentEpoch answer to after, so a test can
+// hold a publisher between reading the epoch and setting the gauges.
+type currentEpochHook struct {
+	*mockEpochProvider
+	after func(epoch uint64)
+}
+
+func (h *currentEpochHook) CurrentEpoch() uint64 {
+	epoch := h.mockEpochProvider.CurrentEpoch()
+	if h.after != nil {
+		h.after(epoch)
+	}
+	return epoch
+}
+
+// With no slot observed, the slot clock cannot tell an older publisher from a
+// newer one, so an epoch transition must. A publisher that read epoch A and
+// is parked while the transition to B publishes its gauges must not restore
+// A when it resumes.
+func TestScheduleGaugesIgnoreAPublisherThatReadAnOlderEpoch(t *testing.T) {
+	t.Parallel()
+	parked := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releasePublisher := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releasePublisher()
+	var armed atomic.Bool
+	hook := &currentEpochHook{}
+	f := newObserveFixtureWith(
+		t,
+		func(p *mockEpochProvider) EpochInfoProvider {
+			hook.mockEpochProvider = p
+			return hook
+		},
+	)
+	hook.after = func(epoch uint64) {
+		if epoch == observeEpochA && armed.CompareAndSwap(true, false) {
+			close(parked)
+			<-release
+		}
+	}
+	f.persist(t, observeEpochA, 101, 104, 107)
+	f.persist(t, observeEpochB, 112, 115)
+	f.runWith(t, observeEpochA, observeEpochB)
+	require.Equal(t, float64(observeEpochA), value(f.election.metrics.scheduleEpoch))
+
+	armed.Store(true)
+	published := make(chan struct{})
+	go func() {
+		defer close(published)
+		f.election.publishScheduleGauges()
+	}()
+	requireClosed(t, parked, "the publisher never read the current epoch")
+
+	// With no nonce the refresh the transition triggers stores nothing, so
+	// only the transition's own publication can move the gauges.
+	f.epochs.SetEpochNonceForEpoch(observeEpochB, nil)
+	f.epochs.currentEpoch.Store(observeEpochB)
+	f.bus.Publish(
+		event.EpochTransitionEventType,
+		event.NewEvent(
+			event.EpochTransitionEventType,
+			event.EpochTransitionEvent{
+				PreviousEpoch: observeEpochA,
+				NewEpoch:      observeEpochB,
+				BoundarySlot:  110,
+			},
+		),
+	)
+	require.Eventually(t, func() bool {
+		return value(f.election.metrics.scheduleEpoch) ==
+			float64(observeEpochB) &&
+			value(f.election.metrics.scheduleLeaderSlots) == 2
+	}, 30*time.Second, 5*time.Millisecond)
+
+	releasePublisher()
+	requireClosed(t, published, "the released publisher never finished")
+	require.Equal(
+		t,
+		float64(observeEpochB),
+		value(f.election.metrics.scheduleEpoch),
+		"a publisher that read epoch A restored it after the transition to B",
+	)
+	require.Equal(t, float64(2), value(f.election.metrics.scheduleLeaderSlots))
 }
