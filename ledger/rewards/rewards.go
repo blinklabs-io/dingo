@@ -492,17 +492,22 @@ func Calculate(
 			return delegators[i].Credential.Key() <
 				delegators[j].Credential.Key()
 		})
+		var calculator memberRewardCalculator
+		calculatorReady := false
 		for _, delegator := range delegators {
 			if _, owner := pool.Owners[delegator.Credential]; owner {
 				continue
 			}
-			amount, err := memberRewardChecked(
-				poolReward.PoolReward,
-				params.effectiveCost(pool.Cost),
-				params.effectiveMargin(pool.Margin),
-				delegator.Stake,
-				pool.DelegatedStake,
-			)
+			if !calculatorReady {
+				calculator = memberRewardCalculator{
+					poolReward: poolReward.PoolReward,
+					cost:       params.effectiveCost(pool.Cost),
+					margin:     params.effectiveMargin(pool.Margin),
+					poolStake:  pool.DelegatedStake,
+				}
+				calculatorReady = true
+			}
+			amount, err := calculator.reward(delegator.Stake)
 			if err != nil {
 				return nil, fmt.Errorf(
 					"calculate member reward for pool %s: %w",
@@ -1711,6 +1716,59 @@ func memberRewardChecked(
 		)
 	}
 	return numerator.Uint64(), nil
+}
+
+// memberRewardCalculator reuses exact integer factors and scratch space across
+// one pool's members. A calculator belongs to one sequential reward split.
+type memberRewardCalculator struct {
+	poolReward  uint64
+	cost        uint64
+	margin      *big.Rat
+	poolStake   uint64
+	prepared    bool
+	noShare     bool
+	base        big.Int
+	denominator big.Int
+	stake       big.Int
+	product     big.Int
+	quotient    big.Int
+}
+
+func (c *memberRewardCalculator) reward(memberStake uint64) (uint64, error) {
+	if c.poolReward <= c.cost || c.poolStake == 0 || memberStake == 0 {
+		return 0, nil
+	}
+	if !c.prepared {
+		c.prepare()
+	}
+	if c.noShare {
+		return 0, nil
+	}
+	c.stake.SetUint64(memberStake)
+	c.product.Mul(&c.base, &c.stake)
+	c.quotient.Quo(&c.product, &c.denominator)
+	if !c.quotient.IsUint64() {
+		return 0, fmt.Errorf(
+			"%w: floor %s",
+			ErrRewardAmountOverflow,
+			c.quotient.String(),
+		)
+	}
+	return c.quotient.Uint64(), nil
+}
+
+func (c *memberRewardCalculator) prepare() {
+	c.prepared = true
+	var complement, totalStake big.Int
+	complement.Sub(c.margin.Denom(), c.margin.Num())
+	if complement.Sign() <= 0 {
+		c.noShare = true
+		return
+	}
+	c.base.SetUint64(c.poolReward - c.cost)
+	c.base.Mul(&c.base, &complement)
+	totalStake.SetUint64(c.poolStake)
+	c.denominator.Mul(c.margin.Denom(), &totalStake)
 }
 
 func normalizedMargin(margin *big.Rat) *big.Rat {

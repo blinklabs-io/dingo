@@ -83,3 +83,54 @@ func TestMemberRewardCheckedIntegerArithmetic(t *testing.T) {
 		t.Fatalf("member reward allocations = %.0f, want at most 8", allocations)
 	}
 }
+
+func TestPreparedMemberRewardMatchesChecked(t *testing.T) {
+	rng := rand.New(rand.NewSource(2))
+	for i := range 1000 {
+		poolReward := rng.Uint64()
+		cost := rng.Uint64()
+		poolStake := rng.Uint64()
+		margin := big.NewRat(int64(rng.Intn(151)-25), 100)
+		calculator := memberRewardCalculator{
+			poolReward: poolReward,
+			cost:       cost,
+			margin:     margin,
+			poolStake:  poolStake,
+		}
+		for _, memberStake := range []uint64{
+			rng.Uint64(), 0, math.MaxUint64, rng.Uint64(),
+		} {
+			got, gotErr := calculator.reward(memberStake)
+			want, wantErr := memberRewardChecked(
+				poolReward, cost, margin, memberStake, poolStake,
+			)
+			if got != want || (gotErr == nil) != (wantErr == nil) ||
+				(gotErr != nil && gotErr.Error() != wantErr.Error()) {
+				t.Fatalf(
+					"case %d stake %d: prepared (%d, %v), checked (%d, %v)",
+					i, memberStake, got, gotErr, want, wantErr,
+				)
+			}
+		}
+	}
+
+	calculator := memberRewardCalculator{
+		poolReward: 10_000_000_000,
+		cost:       340_000_000,
+		margin:     big.NewRat(1, 20),
+		poolStake:  10_000_000_000,
+	}
+	if _, err := calculator.reward(1_500_000); err != nil {
+		t.Fatal(err)
+	}
+	allocations := testing.AllocsPerRun(100, func() {
+		var err error
+		memberRewardBenchmarkSink, err = calculator.reward(1_500_000)
+		if err != nil {
+			panic(err)
+		}
+	})
+	if allocations > 1 {
+		t.Fatalf("prepared member reward allocations = %.0f, want at most 1", allocations)
+	}
+}
