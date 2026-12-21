@@ -95,3 +95,68 @@ func TestRevalidationCancelledByItsCallerKeepsThePool(t *testing.T) {
 	require.NoError(t, pool.rebuildOverlay(t.Context()))
 	require.Len(t, pool.Transactions(), 1)
 }
+
+// cancelPanicValidator validates through a session whose lookups panic once
+// the context it was opened with has ended, as a ledger read of a cancelled
+// session could. The panic says nothing about the transaction.
+type cancelPanicValidator struct {
+	sessionContextValidator
+}
+
+func (cancelPanicValidator) WithTxValidationSession(
+	ctx context.Context,
+	fn func(
+		func(
+			gledger.Transaction,
+			map[utxoref.Key]struct{},
+			map[utxoref.Key]common.Utxo,
+			*utxoref.StateOverlay,
+		) error,
+		func() bool,
+		func(func() error) (bool, error),
+	) error,
+) error {
+	return fn(
+		func(
+			gledger.Transaction,
+			map[utxoref.Key]struct{},
+			map[utxoref.Key]common.Utxo,
+			*utxoref.StateOverlay,
+		) error {
+			if ctx.Err() != nil {
+				panic("read in a cancelled session")
+			}
+
+			return nil
+		},
+		func() bool { return true },
+		func(commit func() error) (bool, error) { return true, commit() },
+	)
+}
+
+// A validation that panics after its caller gave up judged nothing about
+// the transaction either, so the revalidation must keep it as well.
+func TestRevalidationPanicAfterCancelKeepsThePool(t *testing.T) {
+	t.Parallel()
+
+	pool := newTestMempoolWithValidator(t, cancelPanicValidator{})
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		require.NoError(t, pool.Stop(ctx))
+	})
+	require.NoError(t, pool.AddTransaction(
+		t.Context(), uint(conway.EraIdConway), getTestTxBytes(t),
+	))
+	require.Len(t, pool.Transactions(), 1)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	err := pool.rebuildOverlay(ctx)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Len(t, pool.Transactions(), 1,
+		"a revalidation that panicked after cancellation dropped a transaction")
+
+	require.NoError(t, pool.rebuildOverlay(t.Context()))
+	require.Len(t, pool.Transactions(), 1)
+}

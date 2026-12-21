@@ -44,6 +44,7 @@ import (
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/plugin/blob"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
@@ -8762,6 +8763,330 @@ func TestHandleEventChainsyncRollbackExceedsKDeclinesReconcilingDivergedLedgerTi
 		t, txCh, 250*time.Millisecond,
 		"a declined over-K reconciliation must not publish undo events",
 	)
+}
+
+// tipReadFailStore fails the block read for one point, so the
+// primary-chain membership check on that point reports a lookup error instead
+// of an answer. Every other read passes through to the real store.
+type tipReadFailStore struct {
+	blob.BlobStore
+	// slot is the slot of the block whose read fails.
+	slot uint64
+	// hash is the hash of the block whose read fails.
+	hash []byte
+}
+
+func (s tipReadFailStore) GetBlock(
+	txn types.Txn,
+	slot uint64,
+	hash []byte,
+) ([]byte, types.BlockMetadata, error) {
+	if slot == s.slot && bytes.Equal(hash, s.hash) {
+		return nil, types.BlockMetadata{}, errors.New(
+			"injected ledger tip block read failure",
+		)
+	}
+	return s.BlobStore.GetBlock(txn, slot, hash)
+}
+
+// TestHandleEventChainsyncRollbackOverKReconcileErrorResetsResyncState covers
+// the over-K reconciliation branch that returns a generic reconcile error.
+// The ledger tip's primary-chain lookup fails, so reconciliation returns an
+// error that is neither the Mithril boundary nor a rollback refusal. The
+// branch must still reset the chainsync resync state before it returns.
+func TestHandleEventChainsyncRollbackOverKReconcileErrorResetsResyncState(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	fixture := newChainsyncRollbackFixture(t)
+	putPrimaryChainOnForkBeyondK(t, fixture, "live-rollback")
+
+	bus := newTestEventBus(t, nil)
+	t.Cleanup(func() { bus.Stop() })
+	fixture.ls.config.EventBus = bus
+
+	fixture.ls.db.SetBlobStore(tipReadFailStore{
+		BlobStore: fixture.ls.db.Blob(),
+		slot:      fixture.currentTip.Point.Slot,
+		hash:      fixture.currentTip.Point.Hash,
+	})
+
+	// Resync state the reset must clear: the selected blockfetch connection
+	// and a header-mismatch count recorded for it.
+	fixture.ls.selectedBlockfetchConnId = fixture.connId
+	fixture.ls.headerMismatchCounts = map[string]int{
+		connIdKey(fixture.connId): 7,
+	}
+
+	err := fixture.ls.handleEventChainsyncRollback(
+		ChainsyncEvent{
+			ConnectionId: fixture.connId,
+			Point:        ocommon.Point{},
+		},
+		nil,
+	)
+	require.ErrorContains(
+		t,
+		err,
+		"reconcile primary chain and ledger after over-K rollback",
+	)
+	require.ErrorContains(t, err, "injected ledger tip block read failure")
+
+	assert.Zero(t, fixture.ls.selectedBlockfetchConnId)
+	assert.Empty(t, fixture.ls.headerMismatchCounts)
+}
+
+// TestTryResolveForkTooDeepReconcileErrorResetsResyncState covers the
+// fork-resolution branch where ValidateRollback refuses the fork ancestor as
+// too deep and reconcileLivePrimaryChainLedgerDivergence then fails with a
+// generic error. The ledger tip's primary-chain lookup fails, as in the
+// over-K handler test. The branch must still reset the chainsync resync state
+// before it returns the error.
+func TestTryResolveForkTooDeepReconcileErrorResetsResyncState(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	fixture := newChainsyncRollbackFixture(t)
+	putPrimaryChainOnForkBeyondK(t, fixture, "too-deep-reconcile-error")
+
+	bus := newTestEventBus(t, nil)
+	t.Cleanup(func() { bus.Stop() })
+	fixture.ls.config.EventBus = bus
+
+	fixture.ls.db.SetBlobStore(tipReadFailStore{
+		BlobStore: fixture.ls.db.Blob(),
+		slot:      fixture.currentTip.Point.Slot,
+		hash:      fixture.currentTip.Point.Hash,
+	})
+
+	// Resync state the reset must clear: the selected blockfetch connection
+	// and a header-mismatch count recorded for it.
+	fixture.ls.selectedBlockfetchConnId = fixture.connId
+	fixture.ls.headerMismatchCounts = map[string]int{
+		connIdKey(fixture.connId): 7,
+	}
+
+	localTip := fixture.ls.chain.Tip()
+	header := mockHeader{
+		hash: lcommon.NewBlake2b256(
+			testHashBytes("too-deep-reconcile-error-block"),
+		),
+		prevHash:    lcommon.NewBlake2b256(fixture.ancestorTip.Point.Hash),
+		blockNumber: localTip.BlockNumber + 1,
+		slot:        localTip.Point.Slot + 10,
+	}
+	err := fixture.ls.chain.AddBlockHeader(context.Background(), header)
+
+	var notFitErr chain.BlockNotFitChainTipError
+
+	require.ErrorAs(t, err, &notFitErr)
+
+	point := ocommon.NewPoint(header.SlotNumber(), header.Hash().Bytes())
+
+	resolved, err := fixture.ls.tryResolveFork(
+		ChainsyncEvent{
+			ConnectionId: fixture.connId,
+			Point:        point,
+			BlockHeader:  header,
+			Tip: ochainsync.Tip{
+				Point:       point,
+				BlockNumber: header.BlockNumber(),
+			},
+		},
+		notFitErr,
+		nil,
+		0,
+	)
+	require.ErrorContains(
+		t,
+		err,
+		"reconcile primary chain and ledger after over-K fork resolution",
+	)
+	require.ErrorContains(t, err, "injected ledger tip block read failure")
+	assert.False(t, resolved)
+
+	assert.Zero(t, fixture.ls.selectedBlockfetchConnId)
+	assert.Empty(t, fixture.ls.headerMismatchCounts)
+}
+
+// postRewindFailStore lets the reconciliation rewind delete the fork blocks
+// and then fails the write of the chain tip that finishes it.
+//
+// Fork resolution first refuses the over-K rollback at K=2. On the second
+// read of the ledger tip block, which is reconciliation's own, the store
+// raises K to 10 so the rewind is accepted and deletes blocks before the
+// failing tip write. K=2 comes from newChainsyncRollbackFixtureWithBlocks,
+// which installs testSecurityParamLedger{securityParam: 2} on the chain
+// manager.
+type postRewindFailStore struct {
+	blob.BlobStore
+	// tipHash is the ledger tip block whose reads are counted.
+	tipHash []byte
+	// reads counts reads of the ledger tip block.
+	reads atomic.Int64
+	// manager is raised to K=10 on the second read.
+	manager *chain.ChainManager
+}
+
+// GetBlock counts reads of the ledger tip block and raises K on the second.
+func (s *postRewindFailStore) GetBlock(
+	txn types.Txn,
+	slot uint64,
+	hash []byte,
+) ([]byte, types.BlockMetadata, error) {
+	if bytes.Equal(hash, s.tipHash) && s.reads.Add(1) == 2 {
+		_ = s.manager.SetLedger(testSecurityParamLedger{securityParam: 10})
+	}
+
+	return s.BlobStore.GetBlock(txn, slot, hash)
+}
+
+// Set fails the chain tip write that finishes the reconciliation.
+func (s *postRewindFailStore) Set(txn types.Txn, key, val []byte) error {
+	if string(key) == types.ChainStateKeyPrefix+"tip" {
+		return errors.New("injected tip write failure")
+	}
+
+	return s.BlobStore.Set(txn, key, val)
+}
+
+// TestTryResolveForkReconcileErrorAfterTruncationResetsResyncState covers an
+// over-K fork resolution whose reconciliation truncates the primary chain and
+// then fails. The too-deep branch must reset the chainsync resync state, as
+// the reconciled branch of the same call does, because the truncation already
+// changed the chain it guards.
+func TestTryResolveForkReconcileErrorAfterTruncationResetsResyncState(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	fixture := newChainsyncRollbackFixture(t)
+	putPrimaryChainOnForkBeyondK(t, fixture, "reconcile-error")
+	fixture.ls.config.EventBus = newTestEventBus(t, nil)
+
+	// Seed the state resetChainsyncResyncState clears: a rollback record for
+	// the connection and a selected block-fetch connection.
+	fixture.ls.recordRollback(
+		connIdKey(fixture.connId),
+		fixture.ancestorTip.Point,
+		time.Unix(1, 0),
+	)
+	fixture.ls.selectedBlockfetchConnId = fixture.connId
+	fixture.ls.headerMismatchCounts = map[string]int{
+		connIdKey(fixture.connId): 7,
+	}
+	require.NotEmpty(t, fixture.ls.rollbackHistory)
+
+	forkTip := fixture.ls.chain.Tip()
+	header := mockHeader{
+		hash: lcommon.NewBlake2b256(
+			testHashBytes("reconcile-error-block"),
+		),
+		prevHash:    lcommon.NewBlake2b256(fixture.ancestorTip.Point.Hash),
+		blockNumber: forkTip.BlockNumber + 1,
+		slot:        forkTip.Point.Slot + 10,
+	}
+
+	// Wrap the blob store so that the reconciliation rewinds the chain and
+	// then fails, which is the state the reset must clean up after.
+	original := fixture.ls.db.Blob()
+	fixture.ls.db.SetBlobStore(&postRewindFailStore{
+		BlobStore: original,
+		tipHash:   fixture.currentTip.Point.Hash,
+		manager:   fixture.ls.config.ChainManager,
+	})
+
+	var pending pendingPublishes
+
+	resolved, err := resolveForkFor(t, fixture, header, &pending)
+	require.ErrorContains(t, err, "injected tip write failure")
+	require.ErrorContains(
+		t,
+		err,
+		"reconcile primary chain and ledger after over-K fork resolution",
+	)
+	require.False(t, resolved)
+
+	// The reconciliation truncated the primary chain to the ancestor before
+	// it failed, and left the ledger on the abandoned tip.
+	require.Equal(t, fixture.ancestorTip.Point, fixture.ls.chain.Tip().Point)
+	require.Equal(t, fixture.currentTip, fixture.ls.currentTip)
+
+	// The reconciled branch queues a resync event after its reset; the
+	// error branch must not, so that nothing reports a resync that did not
+	// complete.
+	assert.NotContains(
+		t,
+		queuedEventTypes(&pending),
+		event.ChainsyncResyncEventType,
+	)
+
+	// The reset itself: rollback history and the block-fetch selection are
+	// cleared. On the error branch it must run too.
+	assert.Empty(
+		t,
+		fixture.ls.rollbackHistory,
+		"resetChainsyncResyncState did not run: rollback history survives the reconcile error",
+	)
+	assert.Zero(
+		t,
+		fixture.ls.selectedBlockfetchConnId,
+		"resetChainsyncResyncState did not run: block-fetch selection survives the reconcile error",
+	)
+	assert.Empty(
+		t,
+		fixture.ls.headerMismatchCounts,
+		"resetChainsyncResyncState did not run: header mismatch counts survive the reconcile error",
+	)
+}
+
+// resolveForkFor records h in the fixture peer's header history, checks that
+// h does not fit the primary chain, and runs fork resolution for it.
+func resolveForkFor(
+	t *testing.T,
+	fixture *chainsyncRollbackFixture,
+	h mockHeader,
+	pending *pendingPublishes,
+) (bool, error) {
+	t.Helper()
+
+	e := headerEvent(fixture.connId, h)
+	fixture.ls.recordPeerHeaderHistory(e)
+
+	var notFitErr chain.BlockNotFitChainTipError
+
+	require.ErrorAs(
+		t,
+		fixture.ls.chain.AddBlockHeader(context.Background(), h),
+		&notFitErr,
+	)
+
+	return fixture.ls.tryResolveFork(e, notFitErr, pending, 0)
+}
+
+// headerEvent is a roll-forward chainsync event for h from connId, whose peer
+// reports h as its tip.
+func headerEvent(connId ouroboros.ConnectionId, h mockHeader) ChainsyncEvent {
+	point := ocommon.NewPoint(h.SlotNumber(), h.Hash().Bytes())
+
+	return ChainsyncEvent{
+		ConnectionId: connId,
+		Point:        point,
+		BlockHeader:  h,
+		Tip:          ochainsync.Tip{Point: point, BlockNumber: h.BlockNumber()},
+	}
+}
+
+// queuedEventTypes lists the event types queued on p, in order.
+func queuedEventTypes(p *pendingPublishes) []event.EventType {
+	kinds := make([]event.EventType, 0, len(p.events))
+	for _, q := range p.events {
+		kinds = append(kinds, q.eventType)
+	}
+
+	return kinds
 }
 
 // TestHandleEventChainsyncRollbackReconcileFindsMithrilBoundaryAncestor

@@ -1691,15 +1691,26 @@ func memberRewardChecked(
 	if poolReward <= cost || poolStake == 0 || memberStake == 0 {
 		return 0, nil
 	}
-	memberStakeRatio := new(big.Rat).SetFrac(
-		new(big.Int).SetUint64(memberStake),
-		new(big.Int).SetUint64(poolStake),
-	)
-	return floorMulChecked(
-		new(big.Rat).Sub(oneRat(), margin),
-		uintRat(poolReward-cost),
-		memberStakeRatio,
-	)
+	var marginComplement, numerator, denominator, stake, totalStake big.Int
+	marginComplement.Sub(margin.Denom(), margin.Num())
+	if marginComplement.Sign() <= 0 {
+		return 0, nil
+	}
+	numerator.SetUint64(poolReward - cost)
+	numerator.Mul(&numerator, &marginComplement)
+	stake.SetUint64(memberStake)
+	numerator.Mul(&numerator, &stake)
+	totalStake.SetUint64(poolStake)
+	denominator.Mul(margin.Denom(), &totalStake)
+	numerator.Quo(&numerator, &denominator)
+	if !numerator.IsUint64() {
+		return 0, fmt.Errorf(
+			"%w: floor %s",
+			ErrRewardAmountOverflow,
+			numerator.String(),
+		)
+	}
+	return numerator.Uint64(), nil
 }
 
 func normalizedMargin(margin *big.Rat) *big.Rat {

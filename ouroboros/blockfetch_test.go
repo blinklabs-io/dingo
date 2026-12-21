@@ -337,7 +337,7 @@ func TestBlockfetchServerSendBatch_ExactEndpointContract(t *testing.T) {
 				{result: &chain.ChainIteratorResult{Rollback: true}},
 			},
 			wantBlocks: 1,
-			wantDone:   true,
+			wantDone:   false,
 		},
 		{
 			name: "nil result after partial delivery",
@@ -346,7 +346,7 @@ func TestBlockfetchServerSendBatch_ExactEndpointContract(t *testing.T) {
 				{},
 			},
 			wantBlocks: 1,
-			wantDone:   true,
+			wantDone:   false,
 		},
 		{
 			name: "overshoots endpoint",
@@ -355,7 +355,7 @@ func TestBlockfetchServerSendBatch_ExactEndpointContract(t *testing.T) {
 				{result: testBlockfetchIteratorBlock(201)},
 			},
 			wantBlocks: 1,
-			wantDone:   true,
+			wantDone:   false,
 		},
 	}
 	for _, test := range tests {
@@ -392,6 +392,63 @@ func TestBlockfetchServerSendBatch_ExactEndpointContract(t *testing.T) {
 			require.Equal(t, 1, iter.cancelCalls)
 		})
 	}
+}
+
+// rollbackOnFirstBlockServer rolls the primary chain back after the first
+// block is handed to the peer, the way a competing fork switch lands while a
+// batch is streaming.
+type rollbackOnFirstBlockServer struct {
+	stubBlockfetchBatchServer
+	t        *testing.T
+	chain    *chain.Chain
+	rollback ocommon.Point
+}
+
+func (s *rollbackOnFirstBlockServer) Block(typ uint, cbor []byte) error {
+	if s.blockCalls == 0 {
+		require.NoError(
+			s.t,
+			s.chain.Rollback(context.Background(), s.rollback),
+		)
+	}
+	return s.stubBlockfetchBatchServer.Block(typ, cbor)
+}
+
+func TestBlockfetchServerSendBatch_RollbackMidBatchDropsConnection(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	f := newBlockfetchRangeFixtureWithSlots(t, []uint64{0, 20, 40, 60})
+	primary := testLedgerState(t, f.o).Chain()
+	start, end := f.point(1), f.point(3)
+	iter, err := primary.FromPoint(start, true)
+	require.NoError(t, err)
+
+	server := &rollbackOnFirstBlockServer{
+		t:        t,
+		chain:    primary,
+		rollback: start,
+	}
+	conn := &stubBlockfetchConnection{done: make(chan struct{})}
+	err = f.o.blockfetchServerSendBatch(
+		testConnId().String(),
+		start,
+		end,
+		iter,
+		server,
+		conn,
+		testMaxBlocksUnbounded,
+	)
+
+	require.Error(t, err)
+	require.Equal(t, 1, server.startBatchCalls)
+	require.Equal(t, 1, server.blockCalls)
+	require.Zero(
+		t, server.batchDoneCalls,
+		"BatchDone sent before the requested end point was delivered",
+	)
+	require.Equal(t, 1, conn.closeCalls)
 }
 
 // capturingRangeRequester records the RangeRequest it is handed.
@@ -1556,7 +1613,7 @@ func TestBlockfetchServerSendBatch_ClosesConnectionOnIteratorError(
 	assert.Equal(t, 1, iter.cancelCalls)
 }
 
-func TestBlockfetchServerSendBatch_BatchDoneAtChainTip(t *testing.T) {
+func TestBlockfetchServerSendBatch_ClosesConnectionAtChainTipShortOfEnd(t *testing.T) {
 	t.Parallel()
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 	o := newOuroboros(OuroborosConfig{
@@ -1581,10 +1638,10 @@ func TestBlockfetchServerSendBatch_BatchDoneAtChainTip(t *testing.T) {
 		testMaxBlocksUnbounded,
 	)
 
-	assert.NoError(t, err)
+	assert.ErrorIs(t, err, errBlockfetchBatchShortOfEnd)
 	assert.Equal(t, 1, server.startBatchCalls)
-	assert.Equal(t, 1, server.batchDoneCalls)
-	assert.Equal(t, 0, conn.closeCalls)
+	assert.Equal(t, 0, server.batchDoneCalls)
+	assert.Equal(t, 1, conn.closeCalls)
 	assert.Equal(t, 1, iter.cancelCalls)
 }
 
