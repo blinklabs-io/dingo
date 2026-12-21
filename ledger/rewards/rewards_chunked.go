@@ -168,9 +168,7 @@ func CalculateBaseRewards(
 	}
 
 	pools := append([]Pool(nil), poolSummaries...)
-	sort.Slice(pools, func(i, j int) bool {
-		return pools[i].ID.String() < pools[j].ID.String()
-	})
+	sortPoolsByID(pools)
 	poolRewards := make([]PoolReward, len(pools))
 	baseTotals := make([]uint64, len(pools))
 	for i, pool := range pools {

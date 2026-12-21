@@ -21,6 +21,7 @@
 package rewards
 
 import (
+	"bytes"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -91,6 +92,13 @@ func NewPoolID(hash []byte) (PoolID, error) {
 
 func (p PoolID) String() string {
 	return hex.EncodeToString(p[:])
+}
+
+func sortPoolsByID(pools []Pool) {
+	// Fixed-width hex encodings have the same order as the raw bytes.
+	sort.Slice(pools, func(i, j int) bool {
+		return bytes.Compare(pools[i].ID[:], pools[j].ID[:]) < 0
+	})
 }
 
 // Parameters contains the protocol and network parameters used for one reward
@@ -398,9 +406,7 @@ func Calculate(
 	}
 
 	pools := append([]Pool(nil), snapshot.Pools...)
-	sort.Slice(pools, func(i, j int) bool {
-		return pools[i].ID.String() < pools[j].ID.String()
-	})
+	sortPoolsByID(pools)
 
 	// Pass 1: compute each pool's base reward B_i (the pre-CIP-0163 pool
 	// reward) in canonical pool-ID order, accumulating the base totals used by
