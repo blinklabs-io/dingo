@@ -378,6 +378,9 @@ type Ouroboros struct {
 	acceptedHeaderTips map[ouroboros.ConnectionId][]byte
 	// Per-peer rate limiter for TxSubmission server
 	txSubmissionRateLimiter *txSubmissionRateLimiter
+	// txsubmissionTiers sets the pause between transaction ID requests per
+	// connection. Nil disables tiering.
+	txsubmissionTiers *txsubmissionPollTiers
 	// txsubmissionPeerScoreThreshold overrides the score at which a peer's
 	// claim priority starts to drop; zero keeps the default. Tests only.
 	txsubmissionPeerScoreThreshold float64
@@ -1085,6 +1088,7 @@ func newOuroboros(cfg OuroborosConfig) *Ouroboros {
 			burst,
 		)
 	}
+	o.txsubmissionTiers = newTxsubmissionPollTiers()
 	if cfg.PromRegistry != nil {
 		o.initBlockfetchMetrics()
 		o.initHeaderArrivalMetrics()
@@ -1554,6 +1558,7 @@ func (o *Ouroboros) HandleConnClosedEvent(evt event.Event) {
 	if o.txSubmissionRateLimiter != nil {
 		o.txSubmissionRateLimiter.RemovePeer(connId)
 	}
+	o.txsubmissionTiers.removePeer(connId)
 	// Clean up Leios vote serving state
 	if o.leiosVotes != nil {
 		o.leiosVotes.RemoveConnection(leiosConnectionIdString(connId))

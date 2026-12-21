@@ -834,6 +834,11 @@ var flagSpecs = []flagSpec{
 		"max simultaneous connections per IP",
 	),
 	intFlag("MaxInboundConns", "max-inbound-conns", "max inbound connections"),
+	intPtrFlag(
+		"TxSubmissionMaxPerSecond",
+		"tx-submission-max-per-second",
+		"max transaction offers per second accepted from each peer (0 = no limit)",
+	),
 	intFlag(
 		"MaxNtCConns",
 		"max-ntc-conns",
@@ -1820,6 +1825,32 @@ func uint64PtrFlag(field, name, help string) flagSpec {
 		},
 		apply: func(f *pflag.FlagSet, cfg *Config) error {
 			v, err := f.GetUint64(name)
+			if err != nil {
+				return err
+			}
+			configFieldValue(cfg, field).Set(reflect.ValueOf(&v))
+			return nil
+		},
+	}
+}
+
+// intPtrFlag binds a CLI flag to a *int field. The pointer keeps an explicit
+// 0 -- which disables the limit it controls -- distinct from never passing
+// the flag at all, which takes the default. Only an explicitly passed flag
+// writes to the field, matching uint64PtrFlag's contract.
+func intPtrFlag(field, name, help string) flagSpec {
+	return flagSpec{
+		field: field,
+		name:  name,
+		register: func(f *pflag.FlagSet, defaults *Config) {
+			var def int
+			if v := configFieldValue(defaults, field); !v.IsNil() {
+				def = int(v.Elem().Int())
+			}
+			f.Int(name, def, help)
+		},
+		apply: func(f *pflag.FlagSet, cfg *Config) error {
+			v, err := f.GetInt(name)
 			if err != nil {
 				return err
 			}
