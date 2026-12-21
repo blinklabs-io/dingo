@@ -198,8 +198,8 @@ func decodeMempoolTx(mempoolTx MempoolTransaction) (ledger.Transaction, error) {
 // 4-element arrays ([body, witnesses, isValid, auxData]). We accept
 // both and always pull positions 0 and 1.
 func splitTxCbor(txCbor []byte) (body, witnesses cbor.RawMessage, err error) {
-	var parts []cbor.RawMessage
-	if _, decErr := cbor.Decode(txCbor, &parts); decErr != nil {
+	parts, decErr := decodeTxCBORParts(txCbor)
+	if decErr != nil {
 		return nil, nil, fmt.Errorf("decode tx as array: %w", decErr)
 	}
 	if len(parts) < 2 || len(parts) > 4 {
@@ -207,7 +207,7 @@ func splitTxCbor(txCbor []byte) (body, witnesses cbor.RawMessage, err error) {
 			"expected 2-4 element tx array, got %d", len(parts),
 		)
 	}
-	return parts[0], parts[1], nil
+	return cbor.RawMessage(parts[0]), cbor.RawMessage(parts[1]), nil
 }
 
 // dijkstraBlockTransactionCbor returns the Dijkstra block-body form of a
@@ -219,21 +219,15 @@ func splitTxCbor(txCbor []byte) (body, witnesses cbor.RawMessage, err error) {
 func dijkstraBlockTransactionCbor(
 	txCbor []byte,
 ) (cbor.RawMessage, error) {
-	var parts []cbor.RawMessage
-	if _, decErr := cbor.Decode(txCbor, &parts); decErr != nil {
+	parts, decErr := decodeTxCBORParts(txCbor)
+	if decErr != nil {
 		return nil, fmt.Errorf("decode Dijkstra tx as array: %w", decErr)
 	}
 	switch len(parts) {
 	case 3:
-		blockTxCbor, err := cbor.Encode([]cbor.RawMessage{
-			parts[0], parts[1], parts[2], {0xf5},
-		})
-		if err != nil {
-			return nil, fmt.Errorf(
-				"encode Dijkstra block transaction: %w", err,
-			)
-		}
-		return cbor.RawMessage(blockTxCbor), nil
+		return encodeFourRawCBORParts(
+			parts[0], parts[1], parts[2], []byte{0xf5},
+		), nil
 	case 4:
 		var isValid bool
 		if _, decErr := cbor.Decode(parts[2], &isValid); decErr != nil {
@@ -244,18 +238,9 @@ func dijkstraBlockTransactionCbor(
 				"dijkstra admitted transaction has is_valid=false",
 			)
 		}
-		blockTxCbor, err := cbor.Encode([]cbor.RawMessage{
-			parts[0],
-			parts[1],
-			parts[3],
-			parts[2],
-		})
-		if err != nil {
-			return nil, fmt.Errorf(
-				"encode Dijkstra block transaction: %w", err,
-			)
-		}
-		return cbor.RawMessage(blockTxCbor), nil
+		return encodeFourRawCBORParts(
+			parts[0], parts[1], parts[3], parts[2],
+		), nil
 	default:
 		return nil, fmt.Errorf(
 			"expected 3 or 4 element mempool transaction, got %d",
