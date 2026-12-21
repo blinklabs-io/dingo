@@ -12218,10 +12218,11 @@ func (ls *LedgerState) warnOnPreByronPrefixEpochCache() {
 // combinator enters exactly the eras whose hard fork fires at epoch 0, so the
 // configured schedule wins over the major in both directions: the start stops
 // before the first era, from Allegra up to startEraId, scheduled after epoch
-// 0, and moves on through each following era scheduled at epoch 0. An era
-// past startEraId with no schedule ends the walk. Shelley is left to the Byron
-// prefix check. HardForkEpoch is what the era shape turns into at-epoch
-// triggers, so the start era and the later transitions always agree.
+// 0, and moves on through each following era scheduled at epoch 0, Shelley
+// included when the major is Byron's. An era past startEraId with no schedule
+// ends the walk. A Shelley fork after epoch 0 is left to the Byron prefix
+// check. HardForkEpoch is what the era shape turns into at-epoch triggers, so
+// the start era and the later transitions always agree.
 func scheduledStartEra(
 	cfg *cardano.CardanoNodeConfig,
 	eraList []eras.EraDesc,
@@ -12232,12 +12233,12 @@ func scheduledStartEra(
 	}
 	start := startEraId
 	for _, era := range eraList {
-		if era.Id <= eras.ShelleyEraDesc.Id {
+		if era.Id == eras.ByronEraDesc.Id {
 			continue
 		}
 		epoch, scheduled := cfg.HardForkEpoch(strings.ToLower(era.Name))
 		if era.Id <= startEraId {
-			if scheduled && epoch > 0 {
+			if era.Id > eras.ShelleyEraDesc.Id && scheduled && epoch > 0 {
 				return era.Id - 1
 			}
 			continue

@@ -119,6 +119,40 @@ func TestGenesisStartEraHonoursScheduledForks(t *testing.T) {
 	}
 }
 
+// TestGenesisStartEraFromByronMajorFollowsShelleySchedule pins the start era
+// when the genesis major is Byron's. A Shelley fork scheduled at epoch 0 is
+// entered, and the walk carries on through the eras after it, as the
+// reference node does; without a Shelley schedule the network starts in Byron.
+func TestGenesisStartEraFromByronMajorFollowsShelleySchedule(t *testing.T) {
+	t.Parallel()
+
+	epochZero := uint64(0)
+	tests := []struct {
+		name    string
+		shelley *uint64
+		wantEra eras.EraDesc
+	}{
+		{"shelley through alonzo at epoch 0", &epochZero, eras.AlonzoEraDesc},
+		{"no shelley schedule", nil, eras.ByronEraDesc},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := previewConfigForStartEra(t)
+			cfg.ShelleyGenesis().ProtocolParameters.ProtocolVersion.Major =
+				eras.ByronEraDesc.MaxMajorVersion
+			cfg.ShelleyGenesis().ProtocolParameters.ProtocolVersion.Minor = 0
+			cfg.TestShelleyHardForkAtEpoch = tc.shelley
+
+			ls := startFreshLedger(t, cfg, false)
+
+			assert.Equal(t, uint64(0), ls.currentEpoch.EpochId)
+			assert.Equal(t, tc.wantEra.Id, ls.currentEpoch.EraId)
+			assert.Equal(t, tc.wantEra.Id, ls.currentEra.Id)
+		})
+	}
+}
+
 func previewConfigForStartEra(t *testing.T) *cardano.CardanoNodeConfig {
 	t.Helper()
 	cfg, err := cardano.NewCardanoNodeConfigFromFile(
