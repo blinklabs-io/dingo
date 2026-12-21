@@ -108,11 +108,17 @@ func TestGenesisConfigurationOfAnUnconfiguredEra(t *testing.T) {
 	)
 	// The earlier eras' genesis files are read with a failing IO action, so
 	// Ogmios answers an internal error instead.
-	s.requireError(
-		"queryNetwork/genesisConfiguration", `{"era":"byron"}`,
-		`{"code":-32603,"message":"user error (Missing 'ByronGenesisFile' `+
-			`from node's configuration.)"}`,
-	)
+	for era, key := range map[string]string{
+		"byron":   "ByronGenesisFile",
+		"shelley": "ShelleyGenesisFile",
+		"alonzo":  "AlonzoGenesisFile",
+	} {
+		s.requireError(
+			"queryNetwork/genesisConfiguration", `{"era":"`+era+`"}`,
+			`{"code":-32603,"message":"user error (Missing '`+key+`' `+
+				`from node's configuration.)"}`,
+		)
+	}
 }
 
 func TestGenesisConfigurationOfByron(t *testing.T) {
@@ -380,7 +386,7 @@ func TestGenesisConfigurationOfConway(t *testing.T) {
 			"delegateRepresentativeDeposit":{"ada":{"lovelace":500000000}},
 			"delegateRepresentativeMaxIdleTime":20,
 			"plutusCostModels":{"plutus:v3":[100788,420]},
-			"minFeeReferenceScripts":{"base":15,"range":25600,"multiplier":1.2}}}`)
+			"minFeeReferenceScripts":{"base":15.0,"range":25600,"multiplier":1.2}}}`)
 }
 
 func TestGenesisConfigurationOfDijkstra(t *testing.T) {

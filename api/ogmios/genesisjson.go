@@ -48,8 +48,9 @@ type GenesisSource interface {
 // Ogmios hard-codes the Conway reference script fee tiers: the genesis holds
 // only the base price.
 const (
-	conwayRefScriptCostStride     = 25600
-	conwayRefScriptCostMultiplier = 1.2
+	conwayRefScriptCostStride        = 25600
+	conwayRefScriptCostMultiplierNum = 12
+	conwayRefScriptCostMultiplierDen = 10
 )
 
 func encodeByronGenesis(g *byron.ByronGenesis) (map[string]any, error) {
@@ -444,7 +445,6 @@ func encodeConwayGenesisParameters(g *conway.ConwayGenesis) (map[string]any, err
 		g.MinFeeRefScriptCostPerByte.Rat == nil {
 		return nil, errors.New("missing reference script cost per byte")
 	}
-	base, _ := g.MinFeeRefScriptCostPerByte.Float64()
 	return map[string]any{
 		"stakePoolVotingThresholds": map[string]any{
 			"noConfidence": values["pool noConfidence"],
@@ -483,9 +483,12 @@ func encodeConwayGenesisParameters(g *conway.ConwayGenesis) (map[string]any, err
 			"plutus:v3": g.PlutusV3CostModel,
 		},
 		"minFeeReferenceScripts": map[string]any{
-			"base":       base,
-			"range":      conwayRefScriptCostStride,
-			"multiplier": conwayRefScriptCostMultiplier,
+			"base":  haskellDouble{g.MinFeeRefScriptCostPerByte.Rat},
+			"range": conwayRefScriptCostStride,
+			"multiplier": haskellDouble{big.NewRat(
+				conwayRefScriptCostMultiplierNum,
+				conwayRefScriptCostMultiplierDen,
+			)},
 		},
 	}, nil
 }
@@ -494,7 +497,6 @@ func encodeDijkstraGenesis(g *dijkstra.DijkstraGenesis) (map[string]any, error) 
 	if g.RefScriptCostMultiplier == nil || g.RefScriptCostMultiplier.Rat == nil {
 		return nil, errors.New("missing reference script cost multiplier")
 	}
-	multiplier, _ := g.RefScriptCostMultiplier.Float64()
 	return map[string]any{
 		"era": "dijkstra",
 		"maxReferenceScriptsSizePerTransaction": map[string]any{
@@ -505,7 +507,7 @@ func encodeDijkstraGenesis(g *dijkstra.DijkstraGenesis) (map[string]any, error) 
 		},
 		"minFeeReferenceScripts": map[string]any{
 			"range":      g.RefScriptCostStride,
-			"multiplier": multiplier,
+			"multiplier": haskellDouble{g.RefScriptCostMultiplier.Rat},
 		},
 	}, nil
 }
