@@ -2793,7 +2793,8 @@ outputs ignores the list: the cursor's `rollback_seq` and `captured_slot`
 fields (additive to the version-2 record) tell the boundary whether a rollback
 ran since the round began. When one did, the boundary rechecks the credentials
 the set's `mrbacct:` lists name for the rollbacks since, or every credential
-with an output when a list is missing.
+with an output when a list is missing or the boundary's transaction sees a
+staged rollback, whose accounts no list names yet.
 
 **Pending reward stake inputs.** An `S` row of kind 2 marks a mark snapshot
 whose `reward_stake_input` rows the set holds only in part, and is valued with
