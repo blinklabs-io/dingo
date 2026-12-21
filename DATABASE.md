@@ -8432,8 +8432,9 @@ next tick retries. The checkpoint statements never run on `writeDB`, so a
 checkpoint blocked by a reader never waits out a busy timeout while holding
 the write pool's sole connection. The truncate attempt does hold that
 connection while it runs (described below), so writes wait for the attempt:
-briefly when a reader makes it busy, and for the copy of the frames committed
-since PASSIVE plus the database fsync when it succeeds. SQLite
+briefly when a reader makes it busy or late frames defer it, and for the copy
+of a bounded tail of frames committed since PASSIVE plus the database fsync
+when it succeeds. SQLite
 tracks WAL locks at the shared-memory and file level rather than per
 `database/sql` connection, so the dedicated connection still observes a
 snapshot held open through `readDB`.
@@ -8450,7 +8451,14 @@ connection no transaction is open on it, and the writer's next transaction
 begins after the attempt. The pool hands a released connection to a randomly
 chosen waiter, so the attempt is granted after a few transactions, or between
 two tables of a planner-statistics pass, rather than waiting for a gap. PASSIVE still runs before the
-hold, so the hold covers only the frames committed since. A reader that uses
+hold, so frames committed since can be waiting when the attempt holds the
+connection. Once it holds the connection the attempt runs a non-copying
+`PRAGMA wal_checkpoint(NOOP)` and defers the truncate to the next truncate
+tick, reporting it as busy, when the result is busy or unknown or more than
+`maxLateWALFrames` (64) frames are uncheckpointed. A smaller tail is still
+truncated, so back-to-back small transactions cannot starve the reset. The
+bound limits the frame copying done while writes wait, not the latency of the
+database fsync that follows it. A reader that uses
 the WAL at that instant still makes the attempt busy, and a busy attempt is
 retried at the next truncate tick.
 TRUNCATE, not the safer-sounding RESTART, is deliberate: as shown above,

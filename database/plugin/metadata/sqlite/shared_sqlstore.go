@@ -397,6 +397,7 @@ const checkpointBusyTimeout = 0 * time.Millisecond
 // pool is open when it asks SQLite for the writer lock. It issues no statement
 // on that connection, but writes wait for the attempt to finish: briefly when
 // it is busy, and for the frame copy and database fsync when it succeeds.
+// The copy is bounded by maxLateWALFrames; the fsync is not.
 func checkpointWAL(
 	databaseURI string,
 	writeDB *sql.DB,
@@ -439,6 +440,8 @@ func checkpointWALRunner(
 // ANALYZE holds the connection for minutes, so an attempt that merely tries
 // finds the writer lock held at every tick and the WAL is never reset. Holding
 // the connection queues the attempt ahead of the writer's next transaction.
+// Frames committed between the PASSIVE checkpoint and the reservation are
+// revalidated once the connection is held; see truncateHoldingWriter.
 func checkpointWALRunnerHoldingWriter(
 	databaseURI string,
 	writeDB *sql.DB,
@@ -459,24 +462,78 @@ func checkpointWALRunnerHoldingWriter(
 			truncate,
 			func(ctx context.Context, mode string) (int, int, int, error) {
 				if mode == "TRUNCATE" && writeDB != nil {
-					release, err := holdWriteConnection(ctx, writeDB)
-					if err != nil {
-						return 0, 0, 0, err
-					}
-					defer release()
+					return truncateHoldingWriter(ctx, db, writeDB)
 				}
-				var busy, walLog, checkpointed int
-				row := db.QueryRowContext(
-					ctx,
-					fmt.Sprintf("PRAGMA wal_checkpoint(%s)", mode),
-				)
-				if err := row.Scan(&busy, &walLog, &checkpointed); err != nil {
-					return 0, 0, 0, err
-				}
-				return busy, walLog, checkpointed, nil
+				return walCheckpoint(ctx, db, mode)
 			},
 		)
 	}
+}
+
+// walCheckpoint runs PRAGMA wal_checkpoint(mode) on db and returns SQLite's
+// (busy, log, checkpointed) result row.
+func walCheckpoint(
+	ctx context.Context,
+	db *sql.DB,
+	mode string,
+) (int, int, int, error) {
+	var busy, walLog, checkpointed int
+	row := db.QueryRowContext(
+		ctx,
+		fmt.Sprintf("PRAGMA wal_checkpoint(%s)", mode),
+	)
+	if err := row.Scan(&busy, &walLog, &checkpointed); err != nil {
+		return 0, 0, 0, err
+	}
+	return busy, walLog, checkpointed, nil
+}
+
+// maxLateWALFrames is the most uncheckpointed WAL frames a TRUNCATE attempt
+// accepts after it has reserved the write connection. The PASSIVE checkpoint
+// that gated the attempt ran before the reservation, so a writer can have
+// committed frames in between; TRUNCATE would copy and fsync them while the
+// reservation excludes every application writer. Past this bound the attempt
+// is deferred to the next truncate tick. A small tail is still accepted,
+// because rejecting every late frame would starve the reset under a writer
+// that commits continuously.
+//
+// This bounds the frame copying a reserved attempt may do, not the latency of
+// the database fsync that follows it.
+const maxLateWALFrames = 64
+
+// truncateHoldingWriter reserves writeDB's connection, revalidates how many
+// frames are still uncheckpointed with a non-copying NOOP checkpoint, and
+// runs TRUNCATE only when that tail is at most maxLateWALFrames. A deferral
+// is reported as busy so the caller logs it and retries on the next tick.
+func truncateHoldingWriter(
+	ctx context.Context,
+	db *sql.DB,
+	writeDB *sql.DB,
+) (int, int, int, error) {
+	release, err := holdWriteConnection(ctx, writeDB)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	defer release()
+	busy, walLog, checkpointed, err := walCheckpoint(ctx, db, "NOOP")
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	if !lateWALTailAllowsTruncate(busy, walLog, checkpointed) {
+		return 1, walLog, checkpointed, nil
+	}
+	return walCheckpoint(ctx, db, "TRUNCATE")
+}
+
+// lateWALTailAllowsTruncate reports whether a NOOP checkpoint result shows an
+// uncheckpointed tail small enough to truncate. A busy or inconsistent result
+// (negative counts, or more checkpointed frames than the log holds) is
+// treated as unknown and does not allow it.
+func lateWALTailAllowsTruncate(busy, walLog, checkpointed int) bool {
+	if busy != 0 || walLog < 0 || checkpointed < 0 || checkpointed > walLog {
+		return false
+	}
+	return walLog-checkpointed <= maxLateWALFrames
 }
 
 // holdWriteConnection takes writeDB's only connection and returns the
