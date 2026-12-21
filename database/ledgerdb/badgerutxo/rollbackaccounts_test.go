@@ -25,16 +25,21 @@ func rolledBackKeys(
 	t *testing.T,
 	s *badgerutxo.Store,
 	after uint64,
-) ([]byte, bool) {
+) ([]badgerutxo.AccountCredential, bool) {
 	t.Helper()
 	got, complete, err := s.RolledBackAccounts(after)
 	require.NoError(t, err)
-	var keys []byte
-	for _, c := range got {
-		require.Equal(t, uint8(0), c.Tag)
-		keys = append(keys, c.Key[0])
+	return got, complete
+}
+
+// rolledBackCreds returns the credentials of the accounts acct builds for keys.
+func rolledBackCreds(keys ...byte) []badgerutxo.AccountCredential {
+	out := make([]badgerutxo.AccountCredential, 0, len(keys))
+	for _, k := range keys {
+		r := acct(k, 0, 0, false, 0)
+		out = append(out, badgerutxo.AccountCredential{Tag: r.Tag, Key: r.Key})
 	}
-	return keys, complete
+	return out
 }
 
 // A rollback lists the credentials of the accounts whose rows it undid, in
@@ -70,7 +75,7 @@ func TestRolledBackAccountsListsTheUndoneAccounts(t *testing.T) {
 		rollTo(20, 0x20)
 		keys, complete := rolledBackKeys(t, s, start)
 		require.True(t, complete, "journal=%t", viaJournal)
-		require.Equal(t, []byte{3}, keys, "journal=%t", viaJournal)
+		require.Equal(t, rolledBackCreds(3), keys, "journal=%t", viaJournal)
 
 		// A rollback past slot 30 with no account change after 20.
 		mid, err := s.RollbackSeq()
@@ -84,7 +89,7 @@ func TestRolledBackAccountsListsTheUndoneAccounts(t *testing.T) {
 		rollTo(10, 0x10)
 		keys, complete = rolledBackKeys(t, s, start)
 		require.True(t, complete, "journal=%t", viaJournal)
-		require.ElementsMatch(t, []byte{1, 2, 3}, keys, "journal=%t", viaJournal)
+		require.ElementsMatch(t, rolledBackCreds(1, 2, 3), keys, "journal=%t", viaJournal)
 
 		// Nothing has rolled back since the current value.
 		now, err := s.RollbackSeq()
