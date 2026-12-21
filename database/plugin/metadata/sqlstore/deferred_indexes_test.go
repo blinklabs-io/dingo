@@ -321,3 +321,43 @@ func TestEpochBlockCountSeeksResidentIndexWithManifestDropped(t *testing.T) {
 		require.NotRegexp(t, `SCAN pool_opcert_sequence\b`, plan, statement)
 	}
 }
+
+// MySQL rejects an index on a BLOB or TEXT column without a key prefix, and
+// the deferred rebuild goes through CreateIndexSQL rather than the schema
+// translator, so every such manifest column must be in the prefix map.
+func TestMySQLDeferredIndexDDLPrefixesEveryBlobColumn(t *testing.T) {
+	t.Parallel()
+	store := newMigratedSQLiteStore(t)
+	mysql := MySQLDialect()
+	for _, idx := range deferred.Manifest {
+		rows, err := store.writeDB.QueryContext(
+			t.Context(),
+			`SELECT name, type FROM pragma_table_info(?)`,
+			idx.Table,
+		)
+		require.NoError(t, err)
+		types := make(map[string]string)
+		for rows.Next() {
+			var name, colType string
+			require.NoError(t, rows.Scan(&name, &colType))
+			types[name] = strings.ToUpper(colType)
+		}
+		require.NoError(t, rows.Err())
+		require.NoError(t, rows.Close())
+		ddl := mysql.CreateIndexSQL(idx.Name, idx.Table, idx.Columns)
+		for _, column := range idx.Columns {
+			colType, ok := types[column]
+			require.True(t, ok, "%s.%s not in schema", idx.Table, column)
+			if colType != "BLOB" && colType != "TEXT" {
+				continue
+			}
+			require.Contains(
+				t,
+				ddl,
+				"`"+column+"`(255)",
+				"%s: %s column %s.%s needs a MySQL key prefix",
+				idx.Name, colType, idx.Table, column,
+			)
+		}
+	}
+}
