@@ -552,14 +552,9 @@ func (s *Store) GetPool(
 	if err != nil {
 		return nil, err
 	}
-	var pool *models.Pool
-	if s.readCanUseWriteCache(txn) {
-		pool, err = scanPoolOrNil(scanPool(s.queryRowCached(
-			ctx, db, poolByKeyHashQuery, poolKeyHash.Bytes(),
-		)))
-	} else {
-		pool, err = queryPool(ctx, db, poolByKeyHashQuery, poolKeyHash.Bytes())
-	}
+	pool, err := scanPoolOrNil(scanPool(s.queryRowCached(
+		ctx, db, poolByKeyHashQuery, poolKeyHash.Bytes(),
+	)))
 	if err != nil || pool == nil {
 		return pool, err
 	}

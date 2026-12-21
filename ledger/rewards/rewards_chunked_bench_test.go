@@ -38,3 +38,17 @@ func BenchmarkApplyPoolMemberRewards(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkValidateSnapshot(b *testing.B) {
+	snapshot, _ := genChunkedSnapshot(rand.New(rand.NewSource(1)), 1, 1000)
+	if err := validateSnapshot(snapshot); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if err := validateSnapshot(snapshot); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

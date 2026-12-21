@@ -21,6 +21,7 @@
 package rewards
 
 import (
+	"bytes"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -91,6 +92,13 @@ func NewPoolID(hash []byte) (PoolID, error) {
 
 func (p PoolID) String() string {
 	return hex.EncodeToString(p[:])
+}
+
+func sortPoolsByID(pools []Pool) {
+	// Fixed-width hex encodings have the same order as the raw bytes.
+	sort.Slice(pools, func(i, j int) bool {
+		return bytes.Compare(pools[i].ID[:], pools[j].ID[:]) < 0
+	})
 }
 
 // Parameters contains the protocol and network parameters used for one reward
@@ -398,9 +406,7 @@ func Calculate(
 	}
 
 	pools := append([]Pool(nil), snapshot.Pools...)
-	sort.Slice(pools, func(i, j int) bool {
-		return pools[i].ID.String() < pools[j].ID.String()
-	})
+	sortPoolsByID(pools)
 	factors := prepareOptimalPoolRewardFactors(
 		availableRewards, params.OptimalPoolCount, params.PledgeInfluence,
 		totalCirculation,
@@ -991,8 +997,8 @@ func validatePoolRewardParameters(params Parameters) error {
 
 func validateSnapshot(snapshot Snapshot) error {
 	seenPools := make(map[PoolID]struct{}, len(snapshot.Pools))
-	seenDelegators := make(map[string]PoolID)
-	credentialEligibility := make(map[string]bool)
+	seenDelegators := make(map[Credential]PoolID)
+	credentialEligibility := make(map[Credential]bool)
 	var totalDelegated uint64
 	for _, pool := range snapshot.Pools {
 		if _, ok := seenPools[pool.ID]; ok {
@@ -1087,7 +1093,7 @@ func validateSnapshot(snapshot Snapshot) error {
 			); err != nil {
 				return err
 			}
-			key := delegator.Credential.Key()
+			key := delegator.Credential
 			if existingPool, ok := seenDelegators[key]; ok {
 				return fmt.Errorf(
 					"%w: duplicate delegator %x in pools %s and %s",
@@ -1152,11 +1158,11 @@ func validateSnapshot(snapshot Snapshot) error {
 }
 
 func validateCredentialEligibility(
-	eligibility map[string]bool,
+	eligibility map[Credential]bool,
 	credential Credential,
 	eligible bool,
 ) error {
-	key := credential.Key()
+	key := credential
 	if existing, ok := eligibility[key]; ok && existing != eligible {
 		return fmt.Errorf(
 			"%w: credential %x has conflicting reward eligibility",
@@ -1196,16 +1202,18 @@ func validatePoolDelegators(pool Pool) error {
 	if len(pool.Delegators) == 0 {
 		return nil
 	}
-	seenDelegators := make(map[string]struct{}, len(pool.Delegators))
+	seenDelegators := make(map[Credential]struct{}, len(pool.Delegators))
 	var totalDelegatorStake uint64
 	for _, delegator := range pool.Delegators {
-		if err := validateCredential(
-			delegator.Credential,
-			fmt.Sprintf("pool %s delegator", pool.ID.String()),
-		); err != nil {
-			return err
+		if delegator.Credential.Tag > 1 {
+			return fmt.Errorf(
+				"%w: pool %s delegator has invalid credential tag %d",
+				ErrInvalidParameters,
+				pool.ID.String(),
+				delegator.Credential.Tag,
+			)
 		}
-		key := delegator.Credential.Key()
+		key := delegator.Credential
 		if _, ok := seenDelegators[key]; ok {
 			return fmt.Errorf(
 				"%w: duplicate delegator %x in pool %s",

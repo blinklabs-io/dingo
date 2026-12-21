@@ -232,10 +232,7 @@ func (s *Store) GetSyncState(key string, txn types.Txn) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("get sync state: %w", err)
 	}
-	queries := s.operationalQueries(db)
-	if s.readCanUseWriteCache(txn) {
-		queries = s.operationalQueriesCached(db)
-	}
+	queries := s.operationalQueriesCached(db)
 	value, err := queries.GetSyncState(ctx, key)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
