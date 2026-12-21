@@ -169,16 +169,21 @@ func CalculateBaseRewards(
 
 	pools := append([]Pool(nil), poolSummaries...)
 	sortPoolsByID(pools)
+	factors := prepareOptimalPoolRewardFactors(
+		availableRewards, params.OptimalPoolCount, params.PledgeInfluence,
+		totalCirculation,
+	)
 	poolRewards := make([]PoolReward, len(pools))
 	baseTotals := make([]uint64, len(pools))
 	for i, pool := range pools {
-		poolReward, err := calculatePoolRewards(
+		poolReward, err := calculatePoolRewardsWithFactors(
 			pool,
 			availableRewards,
 			totalActiveStake,
 			totalCirculation,
 			totalBlocksProduced,
 			params,
+			factors,
 		)
 		if err != nil {
 			return RoundTotals{}, nil, fmt.Errorf(
