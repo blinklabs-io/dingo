@@ -23,6 +23,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/ledger/stakeproof"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	"github.com/blinklabs-io/ouroboros-mock/fixtures"
 	"github.com/stretchr/testify/require"
 )
@@ -208,4 +209,48 @@ func TestReadProver(t *testing.T) {
 		_, err = readProver(name)
 		require.Error(t, err)
 	}
+}
+
+func TestOfflineLinks(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	start := stakeproof.Point{
+		Target: 209,
+		Slot:   4492799,
+		Header: stakeproof.Hash{1},
+	}
+	point := filepath.Join(dir, "point")
+	raw, err := json.Marshal(start)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(point, raw, 0o600))
+	block, err := fixtures.NewBlockBuilder(shelley.EraShelley).
+		WithPreviousHash(start.Header).
+		WithBlockNumber(1).
+		WithSlot(4924800).
+		Build()
+	require.NoError(t, err)
+	var src, out bytes.Buffer
+	require.NoError(t, stakeproof.WriteBlock(&src, block.Cbor()))
+	input, artifact := filepath.Join(dir, "source"), filepath.Join(dir, "link")
+	require.NoError(t, os.WriteFile(input, src.Bytes(), 0o600))
+	startHash, end := start.Header.String(), block.Hash().String()
+	require.Error(
+		t,
+		run([]string{"link", point, input, startHash, artifact}, &out),
+	)
+	require.NoFileExists(t, artifact)
+	args := []string{"link", point, input, end, artifact}
+	require.NoError(t, run(args, &out))
+	require.Error(t, run(args, &out))
+	require.Error(
+		t,
+		run([]string{"follow", startHash, startHash, artifact}, &out),
+	)
+	require.Empty(t, out.Bytes())
+	require.NoError(t, run([]string{"follow", startHash, end, artifact}, &out))
+	var d []stakeproof.Distribution
+	require.NoError(t, json.Unmarshal(out.Bytes(), &d))
+	require.Len(t, d, 1)
+	require.Equal(t, uint64(209), d[0].Epoch)
+	require.NoError(t, d[0].Verify(d[0].Root))
 }

@@ -17,6 +17,7 @@ package dingo
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -61,4 +62,18 @@ func TestStakeProofHandler(t *testing.T) {
 	get("42/pools/"+stakeproof.PoolID{2}.String(), 404)
 	get("-1", 400)
 	get("42/pools/bad", 400)
+}
+
+func TestWriteStakeLinkUnavailableLedger(t *testing.T) {
+	t.Parallel()
+	n := new(Node)
+	for _, p := range []stakeproof.Point{
+		{},
+		{Target: 556, Slot: 154396838, Header: stakeproof.Hash{7}},
+	} {
+		require.Error(
+			t,
+			n.WriteStakeLink(t.Context(), p, stakeproof.Hash{8}, io.Discard),
+		)
+	}
 }

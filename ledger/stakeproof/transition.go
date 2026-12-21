@@ -73,7 +73,7 @@ func (b *blockProof) decode(raw []byte, typ uint, compact bool) error {
 		return err
 	}
 	var fields []cbor.RawMessage
-	if _, err := cbor.DecodeExact(raw, &fields); err != nil {
+	if _, err := cbor.DecodeUntrustedExact(raw, &fields); err != nil {
 		return err
 	}
 	want := 4
@@ -91,6 +91,33 @@ func (b *blockProof) decode(raw []byte, typ uint, compact bool) error {
 		b.Invalid = fields[4]
 	}
 	return nil
+}
+
+func (b *blockProof) extends(
+	typ uint,
+	prev Hash,
+	slot uint64,
+) (ledger.BlockHeader, error) {
+	h, err := safedecode.Guard(func() (ledger.BlockHeader, error) {
+		return ledger.NewBlockHeaderFromCbor(typ, b.Header)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if h.PrevHash() != prev || h.SlotNumber() <= slot {
+		return nil, fmt.Errorf(
+			"%w: disconnected header after %d",
+			ErrInvalid,
+			slot,
+		)
+	}
+	if ch, ok := h.(*ledger.ConwayBlockHeader); ok {
+		major := ch.Body.ProtoVersion.Major
+		if major < 9 || major > 11 {
+			return nil, errors.New("unsupported protocol version")
+		}
+	}
+	return h, nil
 }
 
 func (b *blockProof) bodyHash() Hash {
@@ -173,24 +200,9 @@ func (s blockStream) walk(
 				return fmt.Errorf("detached header: %w", err)
 			}
 		}
-		h, err := safedecode.Guard(func() (ledger.BlockHeader, error) {
-			return ledger.NewBlockHeaderFromCbor(typ, b.Header)
-		})
+		h, err := b.extends(typ, prev, slot)
 		if err != nil {
 			return err
-		}
-		if h.PrevHash() != prev || h.SlotNumber() <= slot {
-			return fmt.Errorf(
-				"%w: disconnected header after %d",
-				ErrInvalid,
-				slot,
-			)
-		}
-		if ch, ok := h.(*ledger.ConwayBlockHeader); ok {
-			major := ch.Body.ProtoVersion.Major
-			if major < 9 || major > 11 {
-				return errors.New("unsupported protocol version")
-			}
 		}
 		prev = blake2b.Sum256(b.Header)
 		slot = h.SlotNumber()

@@ -6,11 +6,15 @@ to move 1 ada or 100 ada. The client needs authenticated evidence of Alice's
 balance. If a transaction spends an older output it also needs to know whose
 stake that output carried.
 
-This experiment proves one transition to the **mark** captured at the start
+The original `v1` proof covers one transition to the **mark** at the start
 of epoch `E`. In Praos this becomes the **set** for leadership in `E+1`.
 Amounts are lovelace. Every registered pool has an entry, including pools
 with zero stake. Pool keys, VRFs, circulating supply and reward calculation
 inputs are outside the distribution.
+
+For multiple epochs see [Follow consecutive boundaries](#follow-consecutive-boundaries).
+The compact historical verifier and the full-state Conway verifier have
+different bootstrap and storage requirements.
 
 ## What the verifier must already know
 
@@ -53,7 +57,7 @@ The minimum client state here is specific to a valid chain and a single mark.
 A client starting before the reward update is known must authenticate its
 calculation from the earlier snapshots, pool performance, pots and protocol
 parameters or wait for a checkpoint that includes it. The output root cannot
-serve as the next input checkpoint.
+serve as the next input checkpoint for a `v1` proof.
 
 ## How the proof works
 
@@ -335,6 +339,161 @@ Use `/usr/bin/time -v` on Linux. The standalone CLI streams its JSON input.
 Its allocator behavior can differ from the streaming fixture because JSON
 has no row count hint.
 
+## Follow consecutive boundaries
+
+A mark tells us the amount delegated to each pool. It cannot tell us
+which outputs will be spent or which rewards are due at the next
+boundary. Verifying one `v1` proof cannot authenticate the next starting
+projection. The continuous verifier starts with state it has authenticated
+once. It never accepts a replacement state
+from a proof provider.
+
+Each operator can publish a separate file called a link. A link covers
+the blocks **after** the start point through the **entire first block**
+of the next epoch. That block triggers the mark before its transactions
+take effect. Those transactions must be applied exactly once before
+continuing. The next link starts after that block.
+
+The client authenticates the final boundary header hash for the whole
+batch independently of the providers. It can use ancestry from a later
+validated header. Parent hashes then authenticate every intermediate
+header. The verifier checks the body commitments, slots, starting point,
+epoch order and end of every file. It rejects gaps, overlap and a final
+hash mismatch. It never needs a fresh trusted ledger digest between
+links. A new batch still requires a canonical end. An old checkpoint
+alone cannot establish chain selection or freshness.
+
+### Publish a link
+
+Use `Node.WriteStakeLink(ctx, start, end, writer)` to stream a compressed
+link directly from retained canonical blocks. Discard partial output on
+error. A node need not retain historical marks or build a stake index.
+An archive with the same blocks can produce an interchangeable link.
+For an existing `Node.WriteStakeProofBlocks` export run the following.
+
+```sh
+stakeproof link point.json blocks.bin "$end" next.link
+```
+
+The point JSON contains `target` (the epoch of the next mark), `slot` and
+`header` (the hash of the last applied block). The uncompressed format is
+the literal prefix `dingo/mainnet/stake/link/v1`, the target and slot as
+big-endian 64-bit integers, the 32-byte header hash and one length-prefixed
+frame per block. The mainnet target determines the supported profile.
+The CLI publishes only a complete file and refuses to overwrite it.
+Publish the file once alongside its start and end points through a static
+file server. The live mark API does no on-demand replay.
+
+### Mainnet Conway
+
+Use a private offline copy of a **previously authenticated Dingo database**.
+The chain and ledger tips must both equal the point in `point.json`.
+The [Conway epoch rule](https://github.com/IntersectMBO/cardano-ledger/blob/master/eras/conway/impl/src/Cardano/Ledger/Conway/Rules/Epoch.hs)
+captures the mark before pool retirement refunds. Those refunds can affect
+a later mark. The copy needs the normal replay inputs including UTxOs,
+account and pool state, pending retirements, reward snapshots, block
+counts, fees, reserves, protocol parameters, governance and consensus
+state. This is a sufficient
+bootstrap. It is larger than the minimum for a single mark. Authenticating
+only the tip hash of a database supplied by a stranger is unsafe.
+
+For example, start after the first block of epoch 555. Accept a link
+to 556 from one operator and another to 557 from a different operator.
+Independently authenticate the last hash before using this example.
+
+```sh
+cat > point.json <<'JSON'
+{"target":556,"slot":154396838,"header":"ecac82aefcbb0cd76277e92b976f11a04abfab66ccd4cca24194dc141cba5725"}
+JSON
+end=589c21d8cf21dfc7119a46d51b1d279ad59fabdd12162011301e49ae09e4dfb7
+dingo database follow-stake --network mainnet --data-dir "$copy" \
+    point.json "$end" 556.link 557.link > marks.json
+```
+
+The command verifies **all** links into a private temporary file before
+opening the database. It then uses the normal offline Dingo replay and
+snapshot hooks for each boundary. The output is an ordered JSON array
+of distributions. The copy advances in place. For the next batch use
+that same copy and a point with the new tip hash, its slot and the next
+target epoch. No intermediate mark or checkpoint from a server enters
+the ledger. A local replay or storage failure can leave a committed prefix.
+Keep the original until success. Resume from a known good copy on failure
+or if the authenticated chain changes.
+
+Conway links retain full block CBOR so Dingo has the same inputs it would
+have during ordinary replay. They support consecutive Conway boundaries
+from epoch 507, under the existing mainnet profile. Stop at an era change.
+The client needs space for its ledger, its growing chain and the
+uncompressed batch. This is a full-state reference verifier. A wallet
+with just the `v1` checkpoint digest cannot do this today.
+
+I authenticated 42,874 mainnet blocks from the first block of epoch 555
+(excluded) to the first block of 557 (included). After staging both links
+together I compared each block with the original bytes. The temporary file
+was 456,836,268 bytes. The two compressed links totaled 144,598,682 bytes.
+
+| Mainnet block range | Compressed bytes | Package | Authenticate and stage |
+| --- | ---: | ---: | ---: |
+| 555 to 556 | 68,420,007 | 2.63 s | 1.51 s |
+| 556 to 557 | 76,178,675 | 2.69 s | 1.67 s |
+
+These are medians of three single operations on the same M5. Both ranges
+ran in the same benchmark invocation. Neither timing includes ledger
+replay. I had no authenticated mainnet database at this point.
+I tested the replay adapter separately across two real Preview boundaries
+with the bundled Alonzo fixtures. The public command accepts mainnet
+Conway only. A complete mainnet replay comparison remains outstanding.
+
+### Standalone historical verifier
+
+Mainnet Shelley marks 209 through 211 have no pool performance reward
+credits. Starting at the authenticated Byron tip gives an empty staking
+state. The standalone Go verifier can follow this interval with the compact
+transaction body evidence used by `v1`. It retains live stake outputs,
+accounts, pointer registrations, pool refund accounts and retirements in
+memory. It applies instantaneous rewards to registered accounts and
+processes refunds and delegation removal after each mark. It refuses
+mark 212 because the next reward calculation needs further ledger state.
+
+In Go, `NewShelleyChain(byronTip).Follow(ctx, end, links...)` returns a
+new chain and all derived marks. The previous chain remains usable after
+a failed or successful call. The CLI starts from the Byron tip on each run.
+
+The following commands continue the offline example. The additional
+fixtures for epochs 209, 210 and 556 require about 322 MB. BlockFetch includes
+the first block of each requested range. For the two pinned files the
+first frames are 1,828 and 2,542 bytes including the length. Skip those
+frames because the preceding link already includes each crossing block.
+
+```sh
+export DINGO_STAKE_PEER=backbone.mainnet.cardanofoundation.org:3001
+go test ./ledger/stakeproof -run '^TestFetchMainnetLinks$' -count=1 -timeout=40m
+unset DINGO_STAKE_PEER
+go test ./ledger/stakeproof -run '^TestMainnet(Shelley|Conway)Links$' -count=1
+go test ./ledger/stakeproof -run '^$' -bench '^BenchmarkStakeLinks$' -benchtime=1x -count=3
+byron=f8084c61b6a238acec985b59310b6ecec49c0ab8352249afd7268da5cff2a457
+h209=cf8c63a909d91776e27f7d05457e823a9dba606a7ab499ac435e7904ee70d7c8
+h210=08ee1bf259bfcef72a3a65ff5bf147ae8937503b1c9ff93018ba027947412395
+h211=33a28456a44277cbfb3457082467e56f16554932eb2a9eb7ceca97740bd4f4db
+printf '{"target":210,"slot":4924800,"header":"%s"}\n' "$h209" > "$d/209.point"
+printf '{"target":211,"slot":5356800,"header":"%s"}\n' "$h210" > "$d/210.point"
+tail -c +1829 "$d/209.bin" > "$d/209.range"
+tail -c +2543 "$d/210.bin" > "$d/210.range"
+stakeproof link "$d/state.json" "$d/208.bin" "$h209" "$d/209.link"
+stakeproof link "$d/209.point" "$d/209.range" "$h210" "$d/210.link"
+stakeproof link "$d/210.point" "$d/210.range" "$h211" "$d/211.link"
+stakeproof follow "$byron" "$h211" "$d/209.link" "$d/210.link" "$d/211.link" > "$d/marks.json"
+```
+
+On the M5 the three compressed links totaled 54,066,594 bytes. A single
+CLI run took 2.04 s to verify all three with peak RSS of 112 MB. The
+derived totals matched the active stake reported by Koios for epochs
+[210](https://api.koios.rest/api/v1/epoch_info?_epoch_no=210),
+[211](https://api.koios.rest/api/v1/epoch_info?_epoch_no=211) and
+[212](https://api.koios.rest/api/v1/epoch_info?_epoch_no=212).
+These are aggregate cross-checks. The regression roots for the latter
+two marks come from this implementation.
+
 ## Mainnet measurements
 
 These baseline measurements predate the optimization. They ran on an Apple M5 with 16 GB of memory, macOS arm64
@@ -429,11 +588,13 @@ go test ./internal/utxoset -run '^$' -bench '^BenchmarkStakeSync$' -benchtime=1x
 ### Production limits
 
 Historical pool lookups are practical at this scale. The node does no
-per-block proving or Merkle maintenance. It reads all pools on a cache miss. A client can reuse a verified root for many pool requests.
+per-block proving or Merkle maintenance. It reads all pools on a cache miss.
+A client can reuse a verified root for many pool requests.
 
 Transition verification still processes every intervening header and
 transaction body. A single proof already costs tens of megabytes in the
-first Shelley epoch. The prover keeps the projected state in memory. Retaining a distribution alone cannot regenerate a transition.
+first Shelley epoch. The `v1` prover keeps the projected state in memory.
+Retaining a distribution alone cannot regenerate a transition.
 Archive either the proof itself or the starting projection and complete
 block range. Full Conway exports, live node peak memory,
 long-term compaction and the cost of reconstructing lost checkpoints

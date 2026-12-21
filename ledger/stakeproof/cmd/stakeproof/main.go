@@ -28,6 +28,8 @@ import (
 )
 
 const usage = `usage:
+  stakeproof link POINT.json BLOCKS END_HASH LINK
+  stakeproof follow BYRON_TIP END_HASH LINK...
   stakeproof checkpoint STATE.json
   stakeproof prove [--zstd] [--headers FILE] [--reuse CHECKPOINT] STATE.json BLOCKS END_HASH PROOF
   stakeproof verify [--headers FILE] CHECKPOINT END_HASH PROOF
@@ -35,7 +37,8 @@ const usage = `usage:
   stakeproof opening ROOT POOL_HEX DISTRIBUTION.json
   stakeproof member ROOT POOL_HEX OPENING.json
 
-Obtain CHECKPOINT and END_HASH independently of the proof provider.
+Obtain CHECKPOINT, BYRON_TIP and END_HASH independently of the proof provider.
+follow handles Shelley marks 209 through 211. For Conway links use dingo database follow-stake.
 Use - for a JSON input on standard input.
 --headers writes separate framed headers on prove and reads them on verify.
 --reuse verifies a completed file before skipping generation`
@@ -80,6 +83,10 @@ func run(args []string, out io.Writer) error {
 	var expected stakeproof.Hash
 	var d stakeproof.Distribution
 	switch {
+	case len(args) == 5 && args[0] == "link":
+		return link(args[1:])
+	case len(args) >= 4 && args[0] == "follow":
+		return follow(args[1:], out)
 	case len(args) == 2 && args[0] == "checkpoint":
 		p, err := readProver(args[1])
 		if err != nil {

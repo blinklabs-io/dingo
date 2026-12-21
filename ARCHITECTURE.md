@@ -217,8 +217,11 @@ stream a pinned ledger projection into a reusable in-memory index. Proof
 generation and publication run outside block application. An external
 verifier derives the same commitment from an independently authenticated
 stake checkpoint and the blocks ending at an authenticated boundary header.
-Consensus never reads these proofs or accepts a service commitment as a
-source of ledger state.
+For consecutive Conway boundaries an offline verifier authenticates an
+entire batch of linked block ranges before replaying it on a private copy
+of the starting ledger. The normal ledger engine derives each mark and
+the next state. Consensus never accepts a service commitment as a source
+of ledger state.
 
 Optional consensus features that change the ledger result are network-wide
 choices. They cannot be inferred from a local cache or enabled only on one

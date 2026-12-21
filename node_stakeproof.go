@@ -143,3 +143,26 @@ func (n *Node) WriteStakeProofBlocks(
 	}
 	return ls.WriteStakeProofBlocks(ctx, start, end, w)
 }
+
+// WriteStakeLink streams a compressed link from retained canonical blocks.
+// The start point must identify the block that the client has already
+// applied. Publish the artifact only on success.
+func (n *Node) WriteStakeLink(
+	ctx context.Context,
+	start stakeproof.Point,
+	end stakeproof.Hash,
+	w io.Writer,
+) error {
+	src, sink := io.Pipe()
+	// Closing the reader unblocks a pending database export if compression
+	// or validation fails. Join it before returning to release the read view.
+	done := make(chan error, 1)
+	go func() {
+		err := n.WriteStakeProofBlocks(ctx, start.Header, end, sink)
+		_ = sink.CloseWithError(err)
+		done <- err
+	}()
+	err := stakeproof.WriteLink(ctx, w, src, start, end, true)
+	_ = src.CloseWithError(err)
+	return errors.Join(err, <-done)
+}

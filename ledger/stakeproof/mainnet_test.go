@@ -87,11 +87,16 @@ func corpus(t testing.TB, i interval) *os.File {
 // hash and skip the overlap.
 func TestFetchMainnet(t *testing.T) {
 	t.Parallel()
+	fetchIntervals(t, shelley, conwayRange)
+}
+
+func fetchIntervals(t *testing.T, intervals ...interval) {
+	t.Helper()
 	peer := os.Getenv("DINGO_STAKE_PEER")
 	if peer == "" {
 		t.Skip("set DINGO_STAKE_PEER to a mainnet relay host:port")
 	}
-	for _, i := range []interval{shelley, conwayRange} {
+	for _, i := range intervals {
 		path := fixturePath(t, i)
 		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if os.IsExist(err) {

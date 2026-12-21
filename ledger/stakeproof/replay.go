@@ -32,6 +32,7 @@ type output struct {
 }
 
 type replay struct {
+	history  *shelleyHistory
 	mark     Mark
 	state    *trie
 	pools    map[PoolID]bucket
@@ -123,6 +124,10 @@ func (r *replay) spend(in common.TransactionInput) error {
 	return r.change(Credential{v[8], PoolID(v[9:])}, coin, false)
 }
 
+func (r *replay) isShelley() bool {
+	return r.mark.Epoch == 209 || r.history != nil
+}
+
 func (r *replay) produce(k ref, o common.TransactionOutput) error {
 	addr := o.Address()
 	amount := o.Amount()
@@ -136,7 +141,7 @@ func (r *replay) produce(k ref, o common.TransactionOutput) error {
 		return r.change(owner, coin, true)
 	}
 	if ptr, ok := addr.StakingPayload().(common.AddressPayloadPointer); ok &&
-		r.mark.Epoch == 209 {
+		r.isShelley() {
 		// A pointer may precede its registration. Resolve live pointers at SNAP.
 		r.created[k] = output{pointer: &ptr, coin: coin}
 	}
@@ -161,9 +166,12 @@ func (r *replay) certificate(
 	cert common.Certificate,
 	pos common.AddressPayloadPointer,
 ) error {
+	if r.history != nil {
+		r.history.observe(cert)
+	}
 	switch c := cert.(type) {
 	case *common.StakeRegistrationCertificate:
-		if r.mark.Epoch == 209 {
+		if r.isShelley() {
 			r.pointers[pos] = credential(c.StakeCredential)
 		}
 	case *common.StakeDeregistrationCertificate:
@@ -196,7 +204,7 @@ func (r *replay) certificate(
 	case *common.MoveInstantaneousRewardsCertificate:
 		// In epoch 208 all MIRs are funded from reserves. Pre-Alonzo a
 		// later certificate replaces an earlier amount for the credential.
-		if r.mark.Epoch != 209 || c.Reward.Source != 0 || c.Reward.Rewards == nil {
+		if !r.isShelley() || c.Reward.Source != 0 || c.Reward.Rewards == nil {
 			return errors.New("unsupported MIR")
 		}
 		for key, v := range c.Reward.Rewards {
@@ -270,14 +278,14 @@ func (r *replay) apply(
 
 func (r *replay) block(slot uint64, bodies, invalid []byte) error {
 	var txs []cbor.RawMessage
-	if _, err := cbor.DecodeExact(bodies, &txs); err != nil {
+	if _, err := cbor.DecodeUntrustedExact(bodies, &txs); err != nil {
 		return err
 	}
 	typ := uint(ledger.TxTypeShelley)
 	var indices []uint
-	if r.mark.Epoch != 209 {
+	if !r.isShelley() {
 		typ = ledger.TxTypeConway
-		if _, err := cbor.DecodeExact(invalid, &indices); err != nil {
+		if _, err := cbor.DecodeUntrustedExact(invalid, &indices); err != nil {
 			return err
 		}
 	}
@@ -334,6 +342,10 @@ func (r *replay) finish() (Distribution, error) {
 		}
 		r.pools[a.pool] = p
 	}
+	return r.distribution()
+}
+
+func (r *replay) distribution() (Distribution, error) {
 	rows := make([]Entry, 0, len(r.pools))
 	for id, p := range r.pools {
 		if p.Active == 1 {

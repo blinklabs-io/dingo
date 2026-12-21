@@ -3475,8 +3475,15 @@ pruned epochs. Replacements, rollback and database resets still remove rows.
 Turning the option off allows cleanup to reclaim old rows again. Reward
 inputs, journals and block bodies still follow their own retention rules.
 The [stake proof API](docs/stake-proofs.md) derives roots from the existing
-mark rows and epoch summaries. Regenerating a transition also requires an
-archived starting state and the intervening blocks.
+mark rows and epoch summaries. Regenerating a `v1` transition also requires
+an archived starting state and the intervening blocks.
+
+Producing a continuous link requires only retained blocks. The offline
+`dingo database follow-stake` command stages the full uncompressed Conway
+batch in a temporary file before opening the authenticated database copy.
+It advances that copy using ordinary chain and ledger writes. Each mark
+is read before the next replay begins. A local failure can leave an applied
+prefix. Preserve the original checkpoint until the command succeeds.
 
 The mark service caches the last tree by epoch and pinned Badger read
 version. Staged views bypass this cache. A store generation distinguishes

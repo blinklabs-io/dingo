@@ -520,6 +520,7 @@ func prepareLoadLedger(
 type LoadOption func(*loadOptions)
 
 type loadOptions struct {
+	stake          *stakeReplay
 	immutableDB    *immutable.ImmutableDb
 	immutableDBSet bool
 }
@@ -578,6 +579,10 @@ func LoadWithDB(
 	nodeCfg, err := nodestorage.LoadNodeConfig(cfg)
 	if err != nil {
 		return err
+	}
+	if opts.stake != nil &&
+		(nodeCfg.ShelleyGenesis() == nil || nodeCfg.ShelleyGenesis().NetworkMagic != opts.stake.network) {
+		return errors.New("stake replay requires mainnet genesis")
 	}
 	if cfg.FullPotRewardsEnabled &&
 		!cfg.UnsafeFullPotRewardsOnStandardNetworks {
@@ -719,6 +724,11 @@ func LoadWithDB(
 		return err
 	}
 
+	if opts.stake != nil {
+		if err := opts.stake.checkStart(ls, c); err != nil {
+			return err
+		}
+	}
 	replayCtx, cancelReplay := context.WithCancel(ctx)
 	defer cancelReplay()
 	replayBatches := make(chan []gledger.Block, 1)
@@ -749,7 +759,11 @@ func LoadWithDB(
 				"chain_tip_slot", c.Tip().Point.Slot,
 			)
 		}
-		if remoteImmutable {
+		if opts.stake != nil {
+			blocksCopied, immutableTipSlot, err = opts.stake.copyBlocks(
+				replayCtx, c, replayBatches,
+			)
+		} else if remoteImmutable {
 			blocksCopied, immutableTipSlot, err = copyBlocksRemote(
 				replayCtx, logger, immutableDir,
 				filepath.Join(cfg.DatabasePath, remoteImmutableCacheDir),
@@ -808,6 +822,9 @@ func LoadWithDB(
 	// the database missing mark/reward snapshots for those epochs.
 	if err := captureFailures.err(); err != nil {
 		return err
+	}
+	if opts.stake != nil {
+		return opts.stake.capture(ctx, ls)
 	}
 	return nil
 }

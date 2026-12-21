@@ -111,6 +111,7 @@ func databaseCommand() *cobra.Command {
 		Short: "Database snapshot, restore, and truncate maintenance commands",
 	}
 	cmd.AddCommand(databaseSnapshotCommand())
+	cmd.AddCommand(databaseFollowStakeCommand())
 	cmd.AddCommand(databaseRestoreCommand())
 	cmd.AddCommand(databaseTruncateCommand())
 	return cmd
