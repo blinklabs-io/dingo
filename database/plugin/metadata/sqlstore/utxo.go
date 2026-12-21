@@ -81,6 +81,13 @@ func (s *Store) CreateUtxo(txn types.Txn, utxo *models.Utxo) error {
 			).Scan(&id); err != nil {
 				return s.utxoInsertConflict(ctx, db, err, utxo)
 			}
+			var locked scriptLockedDeltas
+			if err := locked.addInsertedOutput(params); err != nil {
+				return err
+			}
+			if err := s.applyScriptLockedDeltas(ctx, db, locked); err != nil {
+				return err
+			}
 			utxo.ID = uint(id)
 			if err := s.persistUtxoSpend(ctx, db, id, &resolved); err != nil {
 				return err
@@ -154,6 +161,11 @@ func (s *Store) DeleteUtxos(
 			u := s.utxoSQL()
 			refs, err := queryUtxoStakeRefs(ctx, db, u, utxoIDs, true)
 			if err != nil {
+				return err
+			}
+			if err := s.removeScriptLockedByRef(
+				ctx, db, utxoIDs,
+			); err != nil {
 				return err
 			}
 			chunkSize := u.deleteRefsChunk(s.dialect.ParameterLimit())
@@ -435,6 +447,13 @@ func (s *Store) SetUtxosNotDeletedAfterSlot(
 				ctx,
 				utxoUnspendAfterSlotQuery,
 				slotValue,
+			); err != nil {
+				return err
+			}
+			// Last step of the rollback sweep, so the utxo rows are final
+			// and a rebuilt total reads the restored state.
+			if err := s.rollbackScriptLockedSupply(
+				ctx, db, slotValue,
 			); err != nil {
 				return err
 			}
@@ -857,6 +876,20 @@ func (s *Store) importUtxos(
 			// work on a copy and leave the caller's slice untouched.
 			owned := slices.Clone(utxos)
 			linked := make([]bool, len(owned))
+			// Inserted script outputs are credited once per slot rather than
+			// once per output. The pending credits are applied before
+			// anything that reads or moves the aggregate on its own: a
+			// spend, which removes an amount credited at an earlier slot,
+			// and a re-import of a stored output.
+			var locked scriptLockedDeltas
+			flushLocked := func() error {
+				if len(locked.bySlot) == 0 {
+					return nil
+				}
+				pending := locked
+				locked = scriptLockedDeltas{}
+				return s.applyScriptLockedDeltas(ctx, db, pending)
+			}
 			for i := range owned {
 				if i%importIdentityChunk == 0 {
 					chunk := make([]*models.Utxo, 0, importIdentityChunk)
@@ -892,6 +925,9 @@ func (s *Store) importUtxos(
 						)
 					}
 					if hydrateProvenance {
+						if err := flushLocked(); err != nil {
+							return err
+						}
 						if err := s.hydrateImportedUtxo(
 							ctx,
 							db,
@@ -903,8 +939,20 @@ func (s *Store) importUtxos(
 					}
 				} else if err != nil {
 					return fmt.Errorf("import UTxO: %w", err)
-				} else if err := s.persistUtxoSpend(ctx, db, id, &item); err != nil {
-					return err
+				} else {
+					if err := locked.addInsertedOutput(params); err != nil {
+						return err
+					}
+					if item.DeletedSlot != 0 {
+						if err := flushLocked(); err != nil {
+							return err
+						}
+						if err := s.persistUtxoSpend(
+							ctx, db, id, &item,
+						); err != nil {
+							return err
+						}
+					}
 				}
 				// See CreateUtxo: the pointer position is a separate
 				// row, and persistUtxoPointer converges, so an output
@@ -946,6 +994,9 @@ func (s *Store) importUtxos(
 						slots[ref.MapKey()] = item.AddedSlot
 					}
 				}
+			}
+			if err := flushLocked(); err != nil {
+				return err
 			}
 			if refreshRewardLiveStake {
 				for key, ref := range refs {
@@ -1073,6 +1124,11 @@ func (s *Store) hydrateImportedUtxo(
 	// certified snapshot's own declaration" apart from "a locally
 	// reconstructed row that merely happens to declare DeletedSlot == 0".
 	if utxo.DeletedSlot == 0 {
+		if err := s.restoreStaleScriptLocked(
+			ctx, db, u, utxo.TxId, utxo.OutputIdx,
+		); err != nil {
+			return err
+		}
 		if _, err := s.execCached(
 			ctx, db,
 			u.clearStaleSpend,
@@ -2894,63 +2950,6 @@ WHERE credential_tag = ? AND staking_key = ?
 		}
 	}
 	return ret, nil
-}
-
-func (s *Store) GetScriptLockedSupply(txn types.Txn) (uint64, error) {
-	db, ctx, err := s.readDBFromTxn(txn)
-	if err != nil {
-		return 0, err
-	}
-	return sumUint64Rows(ctx, db, s.dialect.Rebind(`
-SELECT amount FROM utxo
-WHERE payment_script = TRUE AND `+liveUtxo))
-}
-
-// GetScriptLockedSupplyChange reads the outputs a slot range added to and
-// spent from the script-locked supply through idx_utxo_added_slot and
-// idx_utxo_spend_slot, so it costs the range's outputs and spends rather than
-// every script-addressed output ever created. A spend with no recorded slot,
-// which GetScriptLockedSupply counts as spent, falls in no range, so an
-// output carrying one is left out of the added side too.
-func (s *Store) GetScriptLockedSupplyChange(
-	afterSlot uint64,
-	throughSlot uint64,
-	txn types.Txn,
-) (uint64, uint64, error) {
-	if throughSlot <= afterSlot {
-		return 0, 0, nil
-	}
-	db, ctx, err := s.readDBFromTxn(txn)
-	if err != nil {
-		return 0, 0, err
-	}
-	after, err := checkedInt64(afterSlot)
-	if err != nil {
-		return 0, 0, err
-	}
-	through := int64(math.MaxInt64)
-	if throughSlot < math.MaxInt64 {
-		through = int64(throughSlot)
-	}
-	added, err := sumUint64Rows(ctx, db, s.dialect.Rebind(`
-SELECT amount FROM utxo
-WHERE payment_script = TRUE AND added_slot > ? AND added_slot <= ?
-  AND NOT EXISTS (
-    SELECT 1 FROM utxo_spend s WHERE s.utxo_id = utxo.id AND s.slot IS NULL
-  )`),
-		after, through)
-	if err != nil {
-		return 0, 0, fmt.Errorf("sum script outputs added: %w", err)
-	}
-	spent, err := sumUint64Rows(ctx, db, s.dialect.Rebind(`
-SELECT u.amount FROM utxo_spend s
-JOIN utxo u ON u.id = s.utxo_id
-WHERE s.slot > ? AND s.slot <= ? AND u.payment_script = TRUE`),
-		after, through)
-	if err != nil {
-		return 0, 0, fmt.Errorf("sum script outputs spent: %w", err)
-	}
-	return added, spent, nil
 }
 
 func liveUtxosByAssetPolicyQuery() string {
