@@ -26,9 +26,10 @@ import (
 // scriptLockedSupplyBackfill seeds script_locked_supply with the sum of the
 // live script-locked outputs: the amount of every output whose payment
 // credential is a script and that has no utxo_spend row. It runs before the
-// contract statement drops the index that serves the scan. A store with no
-// live script-locked lovelace gets no row, which reads as zero; so does a
-// store that keeps no utxo rows.
+// contract statement drops the index that serves the scan. The row is written
+// even when the total is zero: a rollback below its slot restores outputs that
+// were spent before the migration, and it rebuilds the total by scan only if
+// it deletes a row, so without the row it would read them as zero.
 //
 // The row sits at the newest slot the store's tip and utxo rows record: a
 // rollback below that slot drops the seed and rebuilds by scan, whereas a seed
@@ -81,9 +82,6 @@ func scriptLockedSupplyBackfill(
 	); err != nil {
 		return BatchResult{}, fmt.Errorf("clear script-locked supply: %w", err)
 	}
-	if total == 0 {
-		return BatchResult{Cursor: batch.Cursor, Done: true}, nil
-	}
 	var added, spent, tip sql.NullInt64
 	if err := batch.Tx.QueryRowContext(
 		ctx, "SELECT MAX(added_slot) FROM utxo",
@@ -99,6 +97,11 @@ func scriptLockedSupplyBackfill(
 		Scan(&tip)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return BatchResult{}, fmt.Errorf("read tip slot: %w", err)
+	}
+	if !added.Valid && !spent.Valid && !tip.Valid {
+		// A store that records no slot has nothing to roll back; the empty
+		// table already reads as zero.
+		return BatchResult{Cursor: batch.Cursor, Done: true}, nil
 	}
 	slot := max(added.Int64, spent.Int64, tip.Int64)
 	if _, err := batch.Tx.ExecContext(ctx, batch.Rebind(

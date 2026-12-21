@@ -386,3 +386,125 @@ func TestScriptLockedSupplyOverlayInsertCreditsScriptOutputs(t *testing.T) {
 	require.Equal(t, map[int64]int64{10: 100, 12: 150}, supplyRows(t, store))
 	require.EqualValues(t, 150, fullScanScriptLockedSupply(t, store))
 }
+
+// A rollback below a zero seed (the migration's row when every script output
+// was spent before it ran) restores the outputs spent above the slot and
+// rebuilds their total, rather than leaving the zero in place.
+func TestRollbackBelowZeroSeedRebuildsFromRestoredRows(t *testing.T) {
+	t.Parallel()
+	store := newMigratedSQLiteStore(t)
+	insertRawScriptUtxo(t, store, 1, 10, 60, "400", true)
+	insertRawScriptUtxo(t, store, 2, 20, 70, "250", true)
+	insertSupplyRows(t, store, map[int64]int64{100: 0})
+
+	require.NoError(t, store.DeleteUtxosAfterSlot(50, nil))
+	require.NoError(t, store.DeleteTransactionsAfterSlot(50, nil))
+	require.NoError(t, store.SetUtxosNotDeletedAfterSlot(50, nil))
+
+	require.Equal(t, map[int64]int64{50: 650}, supplyRows(t, store))
+	got, err := store.GetScriptLockedSupply(nil)
+	require.NoError(t, err)
+	require.EqualValues(t, 650, got)
+}
+
+// A slot can equal math.MaxInt64, so a live output has no end slot to compare
+// against: deleting one leaves every row from its slot on, the row at
+// math.MaxInt64 included.
+func TestScriptLockedSupplyDeleteLiveOutputsAtMaxSlot(t *testing.T) {
+	t.Parallel()
+	store := newMigratedSQLiteStore(t)
+	require.NoError(t, store.SetTip(ochainsync.Tip{
+		Point: ocommon.Point{Slot: 30, Hash: hash32(0xEE)}, BlockNumber: 3,
+	}, nil))
+	require.NoError(t, store.CreateUtxo(nil, scriptModel(1, 10, 100, true)))
+	require.NoError(
+		t,
+		store.CreateUtxo(nil, scriptModel(2, math.MaxInt64, 50, true)),
+	)
+	require.Equal(
+		t, map[int64]int64{10: 100, math.MaxInt64: 150}, supplyRows(t, store),
+	)
+
+	require.NoError(t, store.DeleteUtxos(
+		[]models.UtxoId{{Hash: hash32(2), Idx: 0}}, nil,
+	))
+	require.Equal(
+		t, map[int64]int64{10: 100, math.MaxInt64: 100}, supplyRows(t, store),
+	)
+	require.NoError(t, store.DeleteUtxos(
+		[]models.UtxoId{{Hash: hash32(1), Idx: 0}}, nil,
+	))
+	require.Equal(
+		t, map[int64]int64{10: 0, math.MaxInt64: 0}, supplyRows(t, store),
+	)
+	require.Zero(t, fullScanScriptLockedSupply(t, store))
+}
+
+// An import applies the aggregate once for the outputs it inserts at a slot,
+// not once for each output.
+func TestScriptLockedSupplyImportWritesAggregateOncePerSlot(t *testing.T) {
+	t.Parallel()
+	store := newMigratedSQLiteStore(t)
+	for _, statement := range []string{
+		`CREATE TABLE supply_writes (slot INTEGER)`,
+		`CREATE TRIGGER supply_insert AFTER INSERT ON script_locked_supply
+BEGIN INSERT INTO supply_writes VALUES (NEW.slot); END`,
+		`CREATE TRIGGER supply_update AFTER UPDATE ON script_locked_supply
+BEGIN INSERT INTO supply_writes VALUES (NEW.slot); END`,
+	} {
+		_, err := store.writeDB.Exec(statement)
+		require.NoError(t, err, statement)
+	}
+	var batch []models.Utxo
+	for i := range 6 {
+		batch = append(batch, models.Utxo{
+			TxId: hash32(byte(0xb0 + i)), OutputIdx: 0, AddedSlot: 100,
+			Amount: types.Uint64(1000 + i), PaymentScript: true,
+		})
+	}
+	// A key output and an output at another slot ride in the same batch.
+	batch = append(batch,
+		models.Utxo{
+			TxId: hash32(0xc0), OutputIdx: 0, AddedSlot: 100, Amount: 9,
+		},
+		models.Utxo{
+			TxId: hash32(0xc1), OutputIdx: 0, AddedSlot: 120, Amount: 7,
+			PaymentScript: true,
+		},
+	)
+	require.NoError(t, store.ImportUtxos(batch, nil))
+
+	require.Equal(
+		t, map[int64]int64{100: 6015, 120: 6022}, supplyRows(t, store),
+	)
+	var writes int
+	require.NoError(t, store.writeDB.QueryRow(
+		`SELECT COUNT(*) FROM supply_writes`,
+	).Scan(&writes))
+	require.Equal(t, 2, writes, "one write for each distinct slot")
+	require.EqualValues(t, 6022, fullScanScriptLockedSupply(t, store))
+}
+
+// A rebuild that finds no live script output still leaves its zero row at the
+// rollback slot, so a deeper rollback that restores outputs spent in between
+// deletes a row and rebuilds again.
+func TestRollbackRebuildOfZeroTotalLeavesRowForDeeperRollback(t *testing.T) {
+	t.Parallel()
+	store := newMigratedSQLiteStore(t)
+	insertRawScriptUtxo(t, store, 1, 10, 20, "400", true)
+	insertRawScriptUtxo(t, store, 2, 10, 40, "250", true)
+	insertSupplyRows(t, store, map[int64]int64{100: 0})
+	rollback := func(slot uint64) {
+		t.Helper()
+		require.NoError(t, store.DeleteUtxosAfterSlot(slot, nil))
+		require.NoError(t, store.DeleteTransactionsAfterSlot(slot, nil))
+		require.NoError(t, store.SetUtxosNotDeletedAfterSlot(slot, nil))
+	}
+
+	rollback(50)
+	require.Equal(t, map[int64]int64{50: 0}, supplyRows(t, store))
+
+	rollback(30)
+	require.Equal(t, map[int64]int64{30: 250}, supplyRows(t, store))
+	require.EqualValues(t, 250, fullScanScriptLockedSupply(t, store))
+}

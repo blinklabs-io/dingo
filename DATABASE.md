@@ -6416,7 +6416,7 @@ that keeps them. The body-reading lookups (`BlockBeforeSlot`, `BlockByIndex`,
 | `leios_transaction_context` | `transaction_id`, `slot` | PK and FK `transaction_id -> transaction.id` `ON DELETE CASCADE`; index `idx_leios_transaction_context_slot` on `slot` | Records the parent-ledger execution slot for Musashi closure transactions whose physical transaction slot remains the certifying ranking block's slot. The cascade removes context during rollback with its transaction. |
 | `utxo` | `id`, `tx_id`, `output_idx`, `collateral_return_for_tx_id`, `payment_key`, `staking_key`, `credential_tag`, `datum_hash`, `amount`, `payment_script`, `added_slot`, `created_slot`, `created_block_index`, `cbor_offset` | PK `id`; unique `(tx_id, output_idx)` (`idx_utxo_tx_id_output_idx`); `idx_utxo_created_position` (`created_slot`, `created_block_index`, `output_idx`, `tx_id`); unique `collateral_return_for_tx_id` (`idx_utxo_collateral_return_for_tx_id`, partial except on MySQL); `payment_key`, `staking_key` (partial), `added_slot`, `datum_hash` (`idx_utxo_datum_hash`, partial except on MySQL); composite `idx_utxo_staking_amount` (`credential_tag`, `staking_key`, `amount`; partial except on MySQL) | `tx_id` is `NOT NULL` and names the producing transaction for every output, a collateral return included, as `tx_id -> transaction.id`; `collateral_return_for_tx_id -> transaction.id` (equal to `tx_id`) marks the collateral return, so readers of regular outputs filter `collateral_return_for_tx_id IS NULL`. Reference and collateral inputs are rows of `utxo_reference_edge` and `utxo_collateral_edge` keyed by `(utxo_id, tx_id)`. The foreign keys carry no `ON DELETE` action: rollback deletes outputs explicitly. An imported output names its producer's identity row, which has no `applied_transaction` row until the producer is applied. The producer's hash is not stored on the row; readers project it from `transaction`. `credential_tag`: 0 key hash, 1 script hash for stake-bearing outputs. `created_slot` and `created_block_index` are the output's creation position, the order of Kupo match history. The spend of an output is not a column: an output is live while it has no `utxo_spend` row, and its `slot` and `spender_tx_id` identify a spent output and back Kupo's spent-output history. The `(credential_tag, staking_key, amount)` composite backs stake-credential live UTxO sums such as DRep voting-power tallying. `payment_script` is a bool set at index time from the output address type (true when the payment credential is a script hash); the writers of `script_locked_supply` read it to keep the network script-locked supply (blockfrost `/network` `supply.locked`). It is derived only at write time, so a database synced before this column existed reports script-locked supply only for UTxOs created after the upgrade until it is rebuilt from chain data. `cbor_offset` is IndexerDB only: the CBOR entry of the output, a 52-byte `DOFF` offset into a block or endorser block the ledger stored, or the output's raw CBOR once something rewrote it; it is written in the statement that writes the row, and a conflicting insert of an output an import stored first sets it when the replay carries one. NULL means no entry, and the read of the output then recovers its CBOR from the block. A row that is deleted takes its entry with it. The consensus namespace copy carries the column with the rest of the row. |
 | `utxo_spend` | `utxo_id`, `spender_tx_id`, `slot` | PK `utxo_id`; FK `utxo_id -> utxo.id` `ON DELETE CASCADE`; FK `spender_tx_id -> transaction.id` with no `ON DELETE` action; indexes `idx_utxo_spend_spender_tx_id` (`spender_tx_id`) and `idx_utxo_spend_slot` (`slot`) | One row per spent output; an output with no row is live. Written once when the output is spent and deleted by the rollback of its spend slot, by the rollback or prune of its output (the cascade), or when a snapshot import declares the output live again. `spender_tx_id` is NULL for an output marked spent without a known spender. `idx_utxo_spend_spender_tx_id` is a critical deferred index. The primary key refuses a second spend of an output, which the writers report as `ErrUtxoConflict`. Spent outputs keep their `utxo` row and holdings for history. |
-| `script_locked_supply` | `slot`, `total` | PK `slot` | The running total of lovelace in live outputs whose `payment_script` is true: one row for each slot whose commit changed the total, holding the total after that slot, so a row is the sum of every change at or below its slot and the newest row is the supply. An empty table is a total of zero. Every writer that inserts `utxo` or `utxo_spend` rows maintains it in the transaction that writes them (see `GetScriptLockedSupply`). A rollback to a slot deletes the rows above it and rebuilds the total from `utxo` only when no row at or below the slot remains. |
+| `script_locked_supply` | `slot`, `total` | PK `slot` | The running total of lovelace in live outputs whose `payment_script` is true: cumulative checkpoint rows, each the sum of every change at or below its slot, so the newest row is the supply; a change below the newest row moves the rows from its slot on and creates a row of its own only when a row exists below it. An empty table is a total of zero. Every writer that inserts `utxo` or `utxo_spend` rows maintains it in the transaction that writes them (see `GetScriptLockedSupply`). A rollback to a slot deletes the rows above it and rebuilds the total from `utxo` only when no row at or below the slot remains. |
 | `utxo_collateral_edge` | `utxo_id`, `tx_id` | PK `(utxo_id, tx_id)`; FK `utxo_id -> utxo.id` `ON DELETE CASCADE`; index `idx_utxo_collateral_edge_tx_id` (`tx_id`) | Authoritative many-to-many collateral relationship, keyed by the naming transaction's row id. Apply and rollback maintain edges independently; rollback deletes by transaction id. |
 | `utxo_reference_edge` | `utxo_id`, `tx_id` | PK `(utxo_id, tx_id)`; FK `utxo_id -> utxo.id` `ON DELETE CASCADE`; index `idx_utxo_reference_edge_tx_id` (`tx_id`) | Authoritative many-to-many reference-input relationship, same shape as the collateral edge table. |
 | `utxo_pointer` | `utxo_id`, `ptr_slot`, `ptr_tx_index`, `ptr_cert_index` | PK `utxo_id`; FK `utxo_id -> utxo.id` `ON DELETE CASCADE`; index `idx_utxo_pointer_target` (`ptr_slot`, `ptr_tx_index`, `ptr_cert_index`) | One row per output at a pointer address (address types 4 and 5). Such an address names the position of a stake registration certificate -- `(slot, transaction index in block, certificate index in transaction)` -- instead of carrying a stake credential, so the `utxo` row has no `staking_key` and the position is recorded here. The credential is resolved when stake is computed, not at write time, because it is a function of the certificate history at the slot being evaluated: a pointer may name a position no certificate occupies yet, de-registration removes the reference permanently, and Conway stops counting pointer stake altogether. The cascade is how rollback reaches these rows. Nothing validates an address's pointer payload, so a component above `int64` is dropped rather than stored or raised: no certificate can occupy such a position, and failing the write would stall ingestion of a block the network accepted. |
@@ -7680,7 +7680,13 @@ after `account-drep-delegation-position`, declared in `migration-manifests/`)
 creates `script_locked_supply` (`slot`, `total`, both integers, `slot` the
 primary key; native SQL on all three engines), seeds it in one backfill batch
 from a scan of the live script outputs, replacing any row a resumed run left,
-and drops `idx_utxo_payment_script_amount` in the contract phase.
+and drops `idx_utxo_payment_script_amount` in the contract phase. On MySQL the
+contract statement is `DROP INDEX ... ON utxo`, which fails with error 1091
+when the index is already absent (an interrupted deferred-index cycle can leave
+it so); `execDDL` confirms in `information_schema.statistics` that the index is
+gone and continues.
+`TestScriptLockedSupplyContractToleratesMissingIndexOnMySQL` pins that on a
+MySQL server.
 `TestScriptLockedSupplyMigrationSeedsAggregate` pins the seed and its slot on
 SQLite and `TestScriptLockedSupplyMigrationRunsLast` that no migration runs
 after it.
@@ -10754,9 +10760,10 @@ SELECT total FROM script_locked_supply ORDER BY slot DESC LIMIT 1;
 
 No row reads as zero. A negative total is an error.
 
-Each row holds the total after its slot, so the total changes in three ways,
-each written in the transaction that makes it, at the slot of the row that
-changes it:
+Each row is a cumulative checkpoint: the sum of every change at or below its
+slot. Rows exist only at slots where a write created one, so a change that
+landed out of order may have no row of its own. The total changes in three
+ways, each written in the transaction that makes it, at the slot of the change:
 
 - A script output is inserted: its amount is added at its `added_slot`. Every
   insert path does this, whether it writes the row alone (`CreateUtxo`, the
@@ -10774,34 +10781,42 @@ changes it:
 - A change is reversed outside a rollback: re-importing an output as live
   clears its spend row, which adds the amount back from the spend's slot, and
   `DeleteUtxos` or the rollback of a transaction removes a script output from
-  the rows it was live in (`[added_slot, spend slot)`, without an end while it
-  is live). A spend with no slot never counted the output and is ignored.
+  the rows it was live in (`[added_slot, spend slot)`, or every row from
+  `added_slot` on while it is live: a live output has no end slot, because
+  `math.MaxInt64` is a valid slot). A spend with no slot never counted the output and is ignored.
 
-A flush with several slots writes them in ascending order. A change at a slot
-below the newest row (an output an import or recovery stores after later
-slots were written) also moves every row from that slot on, because each row
-is cumulative. With no row below the slot the change moves only the rows
-above it, and a later rollback into that range rebuilds by scan.
+A flush with several slots writes them in ascending order, and the bulk
+import path collects the credits of the outputs it inserts and writes them once
+per slot (before any spend it records, and at the end of the batch). A change
+at a slot below the newest row (an output an import or recovery stores after
+later slots were written) also moves every row from that slot on, because each
+row is cumulative; it creates a row at its own slot only when a row exists
+below it to count from. With no row below the slot the change creates no row
+and moves only the rows above it, and a later rollback into that range
+rebuilds by scan.
 
 Rollback deletes the outputs and spends above its slot, and keeps the rows at
 or below it. `SetUtxosNotDeletedAfterSlot` runs last in the sweep and deletes
 the rows above the slot; when that leaves no row although rows were deleted
 (the only row was a seed or a rebuild stamped at a later slot), it rebuilds the
-total by one scan of the restored rows and stamps it at the rollback slot. No
+total by one scan of the restored rows and stamps it at the rollback slot, a
+total of zero included, so a deeper rollback again finds a row to delete. No
 other path scans. `DeleteTransactionsAfterSlot` first takes the script outputs
 of the rolled-back transactions that carry an `added_slot` at or below the
 slot out of the rows they were live at; the outputs above the slot go with
 the rows above it.
 
 The `script-locked-supply-aggregate` migration creates the table, seeds one row
-from a scan of the live script outputs (none when the total is zero),
-stamped at the newest of the tip slot, the newest output `added_slot` and the
-newest spend slot, and then drops `idx_utxo_payment_script_amount`. A
+from a scan of the live script outputs, stamped at the newest of the tip slot,
+the newest output `added_slot` and the newest spend slot, and then drops `idx_utxo_payment_script_amount`. A
 spend with no slot is not live and is not counted. The scan runs before the
 index is dropped. A database indexed from genesis after the upgrade is
 credited by the writers as it replays.
 
-The table keeps one row for each slot that changed the total and is not pruned.
+The table is not pruned. A store that records no slot at all (no tip, output
+or spend row) is seeded with no row, which reads as zero; any other store is
+seeded with a row, a zero total included, so a rollback below the seed slot
+rebuilds the outputs spent before the migration.
 
 ### `GetActiveAccountDepositTotal`
 

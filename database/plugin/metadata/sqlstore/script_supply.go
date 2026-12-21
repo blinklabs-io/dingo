@@ -28,11 +28,11 @@ import (
 )
 
 // script_locked_supply is the running total of lovelace held in live
-// script-addressed outputs: one row per slot whose commit changed the total,
-// holding the total after that slot. A row is therefore the sum of every
-// change at or below its slot, which is what lets a rollback to a slot keep
-// the rows at or below it and drop the rest without looking at the outputs it
-// removes.
+// script-addressed outputs, kept as cumulative checkpoint rows: a row is the
+// sum of every change at or below its slot, which is what lets a rollback to a
+// slot keep the rows at or below it and drop the rest without looking at the
+// outputs it removes. A change at a slot below the newest row moves the rows
+// from its slot on and gets a row of its own only if a row exists below it.
 //
 // An output is live while it has no utxo_spend row, so the total changes in
 // exactly three ways, each recorded in the transaction that makes it, at the
@@ -67,6 +67,8 @@ UPDATE script_locked_supply SET total = ? WHERE slot = ?`
 	scriptSupplyRangeQuery = `-- name: SubtractScriptLockedSupplyInRange :exec
 UPDATE script_locked_supply SET total = total - ?
 WHERE slot >= ? AND slot < ?`
+	scriptSupplyOpenRangeQuery = `-- name: SubtractScriptLockedSupplyFromSlot :exec
+UPDATE script_locked_supply SET total = total - ? WHERE slot >= ?`
 	scriptSupplyTrimQuery = `-- name: DeleteScriptLockedSupplyAfterSlot :execrows
 DELETE FROM script_locked_supply WHERE slot > ?`
 	scriptSupplyCountQuery = `-- name: CountScriptLockedSupply :one
@@ -341,7 +343,8 @@ func (s *Store) trimScriptLockedSupply(
 // restored the utxo rows to that slot. When that leaves no row although rows
 // existed above it -- the only row was a seed or rebuild written at a later
 // slot -- the base is gone, so the total is rebuilt by a scan of the restored
-// rows and stamped at slot, rather than read as zero.
+// rows and stamped at slot, rather than read as zero. A rebuilt total of zero
+// is stamped too: a deeper rollback only rebuilds when it deletes a row.
 func (s *Store) rollbackScriptLockedSupply(
 	ctx context.Context,
 	db queryer,
@@ -366,9 +369,6 @@ func (s *Store) rollbackScriptLockedSupply(
 	if err != nil {
 		return fmt.Errorf("scan script-locked supply: %w", err)
 	}
-	if total == 0 {
-		return nil
-	}
 	if total > math.MaxInt64 {
 		return fmt.Errorf("script-locked supply exceeds int64: %d", total)
 	}
@@ -381,10 +381,13 @@ func (s *Store) rollbackScriptLockedSupply(
 }
 
 // scriptLockedLifetime is a deleted script output's interval of liveness:
-// from its slot until its spend's, or without end while it is live.
+// from its slot until its spend's, or without end while it is live. A live
+// output carries no end slot, because every int64 is a valid slot and none can
+// stand for "never".
 type scriptLockedLifetime struct {
 	added int64
 	until int64
+	live  bool
 }
 
 // removeScriptLockedLifetimes takes outputs that are about to be deleted out
@@ -396,12 +399,17 @@ func (s *Store) removeScriptLockedLifetimes(
 	lifetimes map[scriptLockedLifetime]int64,
 ) error {
 	for life, amount := range lifetimes {
-		if amount == 0 || life.until <= life.added {
+		if amount == 0 || (!life.live && life.until <= life.added) {
 			continue
 		}
-		if _, err := db.ExecContext(
-			ctx, s.dialect.Rebind(scriptSupplyRangeQuery),
+		query, args := scriptSupplyRangeQuery, []any{
 			amount, life.added, life.until,
+		}
+		if life.live {
+			query, args = scriptSupplyOpenRangeQuery, args[:2]
+		}
+		if _, err := db.ExecContext(
+			ctx, s.dialect.Rebind(query), args...,
 		); err != nil {
 			return fmt.Errorf("remove script-locked outputs: %w", err)
 		}
@@ -435,7 +443,7 @@ func scanScriptLockedLifetimes(
 		if err != nil {
 			return nil, err
 		}
-		life := scriptLockedLifetime{added: added.Int64, until: math.MaxInt64}
+		life := scriptLockedLifetime{added: added.Int64, live: !spent.Valid}
 		if spent.Valid {
 			life.until = spent.Int64
 		}

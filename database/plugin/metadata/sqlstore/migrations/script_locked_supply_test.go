@@ -44,7 +44,7 @@ func TestScriptLockedSupplyMigrationRunsLast(t *testing.T) {
 }
 
 // The migration seeds the aggregate with the lovelace of the live script
-// outputs, at the newest slot the store's tip, outputs and spends record,
+// outputs (a zero total included), at the newest slot the store's tip, outputs and spends record,
 // leaves every utxo and utxo_spend row alone, and drops the index the scan
 // used.
 func TestScriptLockedSupplyMigrationSeedsAggregate(t *testing.T) {
@@ -62,7 +62,7 @@ func TestScriptLockedSupplyMigrationSeedsAggregate(t *testing.T) {
 			require.NoError(t, err)
 			last := len(registry) - 1
 			path := filepath.Join(t.TempDir(), "metadata.sqlite")
-			migrations.SeedMigratedPrefix(t, path, last-1)
+			migrations.SeedMigratedPrefix(t, path, last)
 			db, err := sql.Open("sqlite", "file:"+path+"?"+testDBPragmas)
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, db.Close()) })
@@ -123,23 +123,23 @@ VALUES (12, 2, 90), (13, NULL, NULL)`,
 			require.NoError(t, db.QueryRowContext(
 				ctx, "SELECT COUNT(*) FROM script_locked_supply",
 			).Scan(&count))
-			if want == 0 {
-				require.Zero(t, count)
+			// A total of zero is seeded too: with no row, a rollback below
+			// the seed slot would trim nothing and skip the rebuild, and
+			// outputs spent before the migration would read as zero after
+			// being restored.
+			require.Equal(t, 1, count)
+			var slot, total int64
+			require.NoError(t, db.QueryRowContext(
+				ctx, "SELECT slot, total FROM script_locked_supply",
+			).Scan(&slot, &total))
+			require.Equal(t, want, uint64(total))
+			if tc.withTip {
+				require.EqualValues(t, 4242, slot)
 			} else {
-				var slot, total int64
-				require.NoError(t, db.QueryRowContext(
-					ctx, "SELECT slot, total FROM script_locked_supply",
-				).Scan(&slot, &total))
-				require.Equal(t, 1, count)
-				require.Equal(t, want, uint64(total))
-				if tc.withTip {
-					require.EqualValues(t, 4242, slot)
-				} else {
-					// With no tip row the seed sits at the newest slot any
-					// utxo or spend row records, so a rollback below it
-					// drops the seed and rebuilds by scan.
-					require.EqualValues(t, 90, slot)
-				}
+				// With no tip row the seed sits at the newest slot any
+				// utxo or spend row records, so a rollback below it
+				// drops the seed and rebuilds by scan.
+				require.EqualValues(t, 90, slot)
 			}
 			_, ok = indexSQL(t, db, "idx_utxo_payment_script_amount")
 			require.False(t, ok)

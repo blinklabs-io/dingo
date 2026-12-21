@@ -876,6 +876,20 @@ func (s *Store) importUtxos(
 			// work on a copy and leave the caller's slice untouched.
 			owned := slices.Clone(utxos)
 			linked := make([]bool, len(owned))
+			// Inserted script outputs are credited once per slot rather than
+			// once per output. The pending credits are applied before
+			// anything that reads or moves the aggregate on its own: a
+			// spend, which removes an amount credited at an earlier slot,
+			// and a re-import of a stored output.
+			var locked scriptLockedDeltas
+			flushLocked := func() error {
+				if len(locked.bySlot) == 0 {
+					return nil
+				}
+				pending := locked
+				locked = scriptLockedDeltas{}
+				return s.applyScriptLockedDeltas(ctx, db, pending)
+			}
 			for i := range owned {
 				if i%importIdentityChunk == 0 {
 					chunk := make([]*models.Utxo, 0, importIdentityChunk)
@@ -911,6 +925,9 @@ func (s *Store) importUtxos(
 						)
 					}
 					if hydrateProvenance {
+						if err := flushLocked(); err != nil {
+							return err
+						}
 						if err := s.hydrateImportedUtxo(
 							ctx,
 							db,
@@ -923,17 +940,18 @@ func (s *Store) importUtxos(
 				} else if err != nil {
 					return fmt.Errorf("import UTxO: %w", err)
 				} else {
-					var locked scriptLockedDeltas
 					if err := locked.addInsertedOutput(params); err != nil {
 						return err
 					}
-					if err := s.applyScriptLockedDeltas(
-						ctx, db, locked,
-					); err != nil {
-						return err
-					}
-					if err := s.persistUtxoSpend(ctx, db, id, &item); err != nil {
-						return err
+					if item.DeletedSlot != 0 {
+						if err := flushLocked(); err != nil {
+							return err
+						}
+						if err := s.persistUtxoSpend(
+							ctx, db, id, &item,
+						); err != nil {
+							return err
+						}
 					}
 				}
 				// See CreateUtxo: the pointer position is a separate
@@ -976,6 +994,9 @@ func (s *Store) importUtxos(
 						slots[ref.MapKey()] = item.AddedSlot
 					}
 				}
+			}
+			if err := flushLocked(); err != nil {
+				return err
 			}
 			if refreshRewardLiveStake {
 				for key, ref := range refs {
