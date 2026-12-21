@@ -127,9 +127,13 @@ func (f *observeFixture) load(t *testing.T, epoch uint64) {
 }
 
 // runWith persists nothing more: it starts the election and loads each epoch.
+// It parks the startup computation, whose background store and gauge
+// publication would otherwise race the test's own ObserveSlot calls: a
+// publisher that read the slot clock before a later reading can set the
+// next-leader-slot gauge after that reading did, leaving it stale.
 func (f *observeFixture) runWith(t *testing.T, epochs ...uint64) {
 	t.Helper()
-	f.run(t)
+	f.runWithoutStartupCompute(t)
 	for _, epoch := range epochs {
 		f.load(t, epoch)
 	}
