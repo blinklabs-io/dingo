@@ -31,7 +31,7 @@ import (
 )
 
 func linkBlock(
-	t *testing.T,
+	t testing.TB,
 	era common.Era,
 	p Point,
 	txs ...ledger.Transaction,

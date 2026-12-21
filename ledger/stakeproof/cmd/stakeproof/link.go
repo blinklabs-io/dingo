@@ -23,9 +23,13 @@ import (
 	"github.com/blinklabs-io/dingo/ledger/stakeproof"
 )
 
-func link(args []string) error {
-	var start stakeproof.Point
-	if err := readJSON(args[0], &start); err != nil {
+func link(args []string, compact bool) error {
+	var start stakeproof.CompactReceipt
+	var point any = &start.Point
+	if compact {
+		point = &start
+	}
+	if err := readJSON(args[0], point); err != nil {
 		return err
 	}
 	var end stakeproof.Hash
@@ -42,11 +46,20 @@ func link(args []string) error {
 		args[3],
 		"",
 		func(w, _ io.Writer) (stakeproof.Distribution, error) {
+			if compact {
+				return stakeproof.Distribution{}, stakeproof.WriteCompactLink(
+					context.Background(),
+					w,
+					f,
+					start.CompactPoint,
+					end,
+				)
+			}
 			return stakeproof.Distribution{}, stakeproof.WriteLink(
 				context.Background(),
 				w,
 				f,
-				start,
+				start.Point,
 				end,
 				true,
 			)
@@ -79,4 +92,34 @@ func follow(args []string, out io.Writer) error {
 		return err
 	}
 	return json.NewEncoder(out).Encode(marks)
+}
+
+func verifyCompact(args []string) (stakeproof.Distribution, error) {
+	var digest, end stakeproof.Hash
+	var empty stakeproof.Distribution
+	if err := digest.UnmarshalText([]byte(args[0])); err != nil {
+		return empty, err
+	}
+	if err := end.UnmarshalText([]byte(args[2])); err != nil {
+		return empty, err
+	}
+	//nolint:gosec // Local paths selected by the caller.
+	checkpoint, err := os.Open(args[1])
+	if err != nil {
+		return empty, err
+	}
+	defer checkpoint.Close()
+	//nolint:gosec // Local paths selected by the caller.
+	evidence, err := os.Open(args[3])
+	if err != nil {
+		return empty, err
+	}
+	defer evidence.Close()
+	return stakeproof.VerifyCompact(
+		context.Background(),
+		checkpoint,
+		digest,
+		end,
+		evidence,
+	)
 }

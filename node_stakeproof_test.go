@@ -67,6 +67,17 @@ func TestStakeProofHandler(t *testing.T) {
 func TestWriteStakeLinkUnavailableLedger(t *testing.T) {
 	t.Parallel()
 	n := new(Node)
+	_, _, err := n.WriteCompactStakeCheckpoint(t.Context(), io.Discard)
+	require.Error(t, err)
+	require.Error(
+		t,
+		n.WriteCompactStakeLink(
+			t.Context(),
+			stakeproof.CompactPoint{},
+			stakeproof.Hash{8},
+			io.Discard,
+		),
+	)
 	for _, p := range []stakeproof.Point{
 		{},
 		{Target: 556, Slot: 154396838, Header: stakeproof.Hash{7}},

@@ -180,6 +180,7 @@ func TestConwayTransition(t *testing.T) {
 	var src, wire bytes.Buffer
 	require.NoError(t, WriteBlock(&src, block.Cbor()))
 	require.NoError(t, WriteBlock(&src, next.Cbor()))
+	checkCompactTransactions(t, boot, src.Bytes(), next.Hash())
 	d, err := Generate(bytes.NewReader(src.Bytes()), &boot, next.Hash(), &wire)
 	require.NoError(t, err)
 	// 90 change + 17 collateral return + 7 key reward + 2 script reward.

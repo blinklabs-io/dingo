@@ -19,6 +19,7 @@ import (
 	"errors"
 	"math"
 
+	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/internal/safedecode"
 	"github.com/blinklabs-io/dingo/ledger/epochengine"
@@ -129,10 +130,7 @@ func (ls *LedgerState) stakeProofProjection(
 		}
 		b.Pools = append(b.Pools, stakeproof.PoolID(id))
 	}
-	set, ok := ls.readSet(txn).(interface {
-		UtxoSetIterator
-		Accounts(func(*models.Account) error) error
-	})
+	set, ok := ls.readSet(txn).(stakeProjectionSet)
 	if !ok || ls.pinOf(txn) == nil {
 		return nil, errors.New("ledger checkpoint unavailable")
 	}
@@ -143,7 +141,65 @@ func (ls *LedgerState) stakeProofProjection(
 		b.Accounts = append(b.Accounts, row)
 		return nil
 	}
-	err = set.Accounts(func(a *models.Account) error {
+	err = ls.eachStakeAccount(
+		ctx,
+		txn,
+		set,
+		func(row stakeproof.Account) error {
+			row.Pending = pending[row.Owner]
+			delete(pending, row.Owner)
+			return account(row)
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+	for key, amount := range pending {
+		if err := account(stakeproof.Account{Owner: key, Pending: amount}); err != nil {
+			return nil, err
+		}
+	}
+	if counter, ok := set.(interface{ Count() (uint64, error) }); builder != nil &&
+		ok {
+		n, err := counter.Count()
+		if err != nil {
+			return nil, err
+		}
+		if n > math.MaxInt {
+			return nil, errors.New("invalid output count")
+		}
+		builder.ReserveOutputs(int(n))
+	}
+	err = eachStakeOutput(
+		ctx,
+		set,
+		false,
+		func(output stakeproof.Output) error {
+			if builder != nil {
+				return builder.AddOutput(output)
+			}
+			b.Outputs = append(b.Outputs, output)
+			return nil
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+type stakeProjectionSet interface {
+	UtxoSetIterator
+	Accounts(func(*models.Account) error) error
+}
+
+func (ls *LedgerState) eachStakeAccount(
+	ctx context.Context,
+	txn ledgerdb.Txn,
+	set stakeProjectionSet,
+	account func(stakeproof.Account) error,
+) error {
+	return set.Accounts(func(a *models.Account) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -176,9 +232,7 @@ func (ls *LedgerState) stakeProofProjection(
 		row := stakeproof.Account{
 			Owner:   key,
 			Rewards: rewards,
-			Pending: pending[key],
 		}
-		delete(pending, key)
 		if len(a.Pool) != 0 {
 			if len(a.Pool) != 28 {
 				return errors.New("invalid delegated pool")
@@ -188,26 +242,15 @@ func (ls *LedgerState) stakeProofProjection(
 		}
 		return account(row)
 	})
-	if err != nil {
-		return nil, err
-	}
-	for key, amount := range pending {
-		if err := account(stakeproof.Account{Owner: key, Pending: amount}); err != nil {
-			return nil, err
-		}
-	}
-	if counter, ok := set.(interface{ Count() (uint64, error) }); builder != nil &&
-		ok {
-		n, err := counter.Count()
-		if err != nil {
-			return nil, err
-		}
-		if n > math.MaxInt {
-			return nil, errors.New("invalid output count")
-		}
-		builder.ReserveOutputs(int(n))
-	}
-	err = set.EachUtxo(func(id []byte, index uint32, raw []byte) error {
+}
+
+func eachStakeOutput(
+	ctx context.Context,
+	set stakeProjectionSet,
+	includeAll bool,
+	yield func(stakeproof.Output) error,
+) error {
+	return set.EachUtxo(func(id []byte, index uint32, raw []byte) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -219,31 +262,34 @@ func (ls *LedgerState) stakeProofProjection(
 		}
 		addr := o.Address()
 		c, ok := addr.StakeCredential()
-		if !ok {
+		if !ok && !includeAll {
 			return nil
 		}
 		amount := o.Amount()
-		if c.CredType > 1 || len(id) != 32 || amount == nil ||
+		if len(id) != 32 || amount == nil ||
 			!amount.IsUint64() {
 			return errors.New("invalid live output")
 		}
-		if amount.Sign() != 0 {
-			output := stakeproof.Output{
-				Tx: stakeproof.Hash(id), Index: index, Coin: amount.Uint64(),
-				Owner: stakeproof.Credential{
-					Tag:  uint8(c.CredType),
-					Hash: c.Credential,
-				},
-			}
-			if builder != nil {
-				return builder.AddOutput(output)
-			}
-			b.Outputs = append(b.Outputs, output)
+		if amount.Sign() == 0 && !includeAll {
+			return nil
 		}
-		return nil
+		owner := stakeproof.Credential{Tag: stakeproof.NoStake}
+		if ok {
+			if c.CredType > 1 {
+				return errors.New("invalid stake credential")
+			}
+			owner = stakeproof.Credential{
+				Tag:  uint8(c.CredType),
+				Hash: c.Credential,
+			}
+		}
+		return yield(
+			stakeproof.Output{
+				Tx:    stakeproof.Hash(id),
+				Index: index,
+				Coin:  amount.Uint64(),
+				Owner: owner,
+			},
+		)
 	})
-	if err != nil {
-		return nil, err
-	}
-	return b, nil
 }

@@ -5,20 +5,23 @@ If it saved the coin and stake credential it can debit the right account
 without asking anyone. If it saved only a Merkle root it needs an opening.
 Neither option tells it how much that account earned in rewards.
 
-I would have ordinary operators publish one compressed file per settled
-interval. Clients would start with an authenticated snapshot of the data
-needed for stake and keep it up to date locally. This makes the same file
-useful to every client. Anyone with the blocks can regenerate a file
-without keeping a historical proof index. The client pays for local
-storage and replay.
+An operator can publish one compressed link per settled interval.
+Anyone with the blocks can regenerate it. A mirror can distribute the
+same bytes to every client with the same starting point. This makes it
+possible to offer the service without running a ledger index for proofs.
 
-I tested the design in a [Go benchmark](../ledger/stakeproof/conway_carry_test.go).
-The [existing Conway verifier](stake-proofs.md#mainnet-conway) still uses
-full blocks and an authenticated Dingo database. It cannot read the
-experimental files. I had no authenticated mainnet ledger at the starting
-point. I could test the cost of carrying newly observed outputs and
-checking block evidence. I could not derive or compare the two mainnet
-marks or measure a complete client.
+The [standalone verifier](stake-proofs.md#verify-one-conway-mark-with-a-compact-checkpoint)
+can now calculate one Conway mark from an authenticated compact checkpoint
+and one link. The [full-state verifier](stake-proofs.md#mainnet-conway)
+can follow consecutive epochs on a private Dingo database. The two formats
+are separate. For a compact client to follow consecutive epochs it still
+needs to update the rest of the stake state after each mark.
+
+The mainnet [benchmark](../ledger/stakeproof/conway_carry_test.go) uses the
+same link writer and decoder as the standalone verifier. I had the blocks
+but no authenticated starting ledger. The mainnet measurements therefore
+cover packaging, checking evidence and carrying observed outputs across
+two intervals. I did not derive the two mainnet marks.
 
 ## Operator cost
 
@@ -29,15 +32,20 @@ effects so the file includes the body of that block.
 
 | Interval | Full link bytes | Compact bytes | Compact generation |
 | --- | ---: | ---: | ---: |
-| 555 to 556 | 68,420,007 | 42,816,093 | 1.96 s |
-| 556 to 557 | 76,178,675 | 47,573,604 | 2.17 s |
+| 555 to 556 | 68,420,007 | 42,816,489 | 1.98 s |
+| 556 to 557 | 76,178,675 | 47,573,326 | 2.17 s |
 
 Both formats use Zstandard. Sending the transaction bodies, invalid
 transaction indices, headers and hashes of the witness and auxiliary data
 saved 37.5% across the two files. Peak process memory for compact generation
-was 43.7 MB. The timings include local file reads and compressed writes.
+was 44.3 MB. The timings include local file reads and compressed writes.
 They exclude exporting blocks from a live node, serving downloads and
 saving a bootstrap snapshot.
+
+With the DevNet suite running in a VM and other checks sharing the host,
+the same jobs took 4.98 s and 5.30 s. I used the runs after shutdown
+in the table. The two runs illustrate timing variability. Neither measures
+the impact on a syncing mainnet node.
 
 At this sample mean, retaining 73 files would cost 3.30 GB per year.
 Serving 1,000 clients one file each would transfer 45.2 GB per interval.
@@ -50,17 +58,47 @@ A relay could keep serving ordinary Cardano blocks. A separate publisher
 could fetch them through BlockFetch as the fixture downloader does. The
 relay bears the cost of serving the original blocks. The publisher
 pays for packaging and downloads. Neither needs a signing key or special
-hardware for this step. This experiment adds no work to block processing.
+hardware for this step. Packaging runs outside block processing.
 Contention with a running node during packaging remains unmeasured.
+
+## Checkpoint cost
+
+A link publisher never has to run the checkpoint exporter. A client
+can use any copy of the checkpoint once it has independently authenticated
+the file digest. A publisher offering both downloads should budget for
+the larger file separately. With the single-mark verifier a new interval
+still requires a fresh authenticated checkpoint.
+
+The [synthetic benchmark](../ledger/stakeproof/compact_test.go) streams
+four million outputs, one million registered accounts and one million
+frozen reward inputs across 2,000 pools. Each account owns four equal
+outputs. The compressed checkpoint was 302,333,499 bytes. Sending it
+to 1,000 clients would add 302 GB of traffic at this size.
+
+| Operation | Time | Peak process memory |
+| --- | ---: | ---: |
+| Generate rows and export checkpoint | 5.90 s | 44.7 MB |
+| Authenticate file and derive mark | 3.3 s | 378 MB |
+
+Export includes generating deterministic identifiers, packing rows,
+compression and writing a local file. The benchmark omits live database
+reads, output CBOR decoding and any historical reconstruction. Verification
+includes the initial digest pass, a second pass decoding the file, reward
+calculation and a single crossing block with no transactions. Peak memory
+includes setup. The measured size depends on the generated data. A full
+interval also needs memory for spent references and new outputs. Adding
+these timings to the block scan below would not measure end-to-end
+mainnet verification.
 
 ## What clients can resolve
 
 The scan checked each header's parent and body hash and compared the last
 header hash with the pinned endpoint of each file. It decoded 336,783
-transactions across both files in 11.00 s. Peak process memory was
-121 MB including setup. The scan started with no outputs and counted
-every missing input. Missing inputs must stop a real verifier unless it
-can recover their authenticated values.
+transactions across both files in 11.55 s. Peak process memory was
+121 MB including setup. This scan includes both crossing bodies. It
+started with no outputs and counted every missing input. The standalone
+verifier stops before applying the crossing body and rejects any
+unresolved spend.
 
 | Source of consumed output | 555 to 556 | 556 to 557 |
 | --- | ---: | ---: |
@@ -73,8 +111,11 @@ second file from 72.2% to 81.9%. They take 8,367,354 bytes packed. After both
 files, 214,457 observed outputs remained, or 14,797,533 bytes packed. Each
 row uses 32 bytes for the hash of the transaction ID and output index, eight
 for lovelace and 29 for the stake credential or an explicit no-stake tag.
-This is 69 MB per million outputs before database overhead. For example,
-a snapshot with 10 million outputs would need 690 MB for these rows alone.
+These experimental rows use 69 MB per million outputs before database
+overhead. The standalone checkpoint stores the full transaction ID and
+index for streaming in order. It uses 73 bytes for a staking output and
+45 bytes otherwise before compression. Ten million staking outputs
+would use 730 MB for those checkpoint rows before compression.
 The measured counts exclude older outputs and all account and snapshot
 data. The client deletes spent rows so these observations cannot predict
 annual growth.
@@ -89,7 +130,7 @@ projection against the original blocks within the same implementation.
 I also committed the first batch with the existing Patricia tree and
 generated one shared Merkle proof for those 47,403 later spends. Building
 the index from unordered rows took 90 ms. From that index the proof took
-144 ms to produce, 3,901,106 bytes compressed and 94 ms to verify. The
+133 ms to produce, 3,901,106 bytes compressed and 90 ms to verify. The
 verifier checked the root and every returned value against the local scan.
 This measures only the known overlap. It excludes identifying the source
 batch and proving the 88,817 older spends. A verifier with just the root
@@ -104,9 +145,9 @@ positive opening against a client-authenticated batch, including outputs
 without stake. Otherwise the provider could show absence in a different
 batch and hide a real stake debit.
 
-## What must be authenticated once
+## What continuous verification still needs
 
-For the proposed client, bind one checkpoint to the network, rule version,
+For a continuing client, bind one checkpoint to the network, rule version,
 slot, header hash and exact position relative to the boundary. Derive the
 checkpoint digest from a previously verified ledger. The client can then
 download the snapshot from anyone and check it against the digest.
@@ -166,7 +207,7 @@ whole-round run held the entire result. Neither wrote account updates.
 | Whole round | 1.24 s | 662 MB | 1,489 MB |
 | One pool at a time | 0.45 s | 120 MB | 767 MB |
 
-This makes a pool-at-a-time calculation worth testing with real balances.
+The standalone verifier uses the per-pool calculation.
 It assumes one delegation per credential in a consistent snapshot. It
 does not measure reading those rows, keeping multiple snapshots, skewed
 pool sizes or applying governance. The next test needs an authenticated
@@ -181,7 +222,7 @@ I used Go 1.26.12 on macOS arm64 with an Apple M5 and 16 GB of RAM. The
 benchmarks ran separately with `GOMAXPROCS=2`. Times are medians
 of three single operations. Peak RSS is the high water mark of each test
 process including setup. The [fixture download](../ledger/stakeproof/link_mainnet_test.go)
-also fetches the Shelley samples. The benchmarks check the pinned SHA-256
+also fetches the Shelley samples. Block benchmarks check the pinned SHA-256
 digests before timing. A local corpus needs only `555.bin` and `556.bin`.
 
 ```sh
@@ -203,6 +244,12 @@ for op in Compact Carry Openings
 do
     /usr/bin/time -l "$d/proof.test" -test.run '^$' \
         -test.bench "^BenchmarkConway$op$" \
+        -test.benchtime=1x -test.benchmem -test.count=3
+done
+for op in export verify
+do
+    /usr/bin/time -l "$d/proof.test" -test.run '^$' \
+        -test.bench "^BenchmarkCompactCheckpoint$/^$op$" \
         -test.benchtime=1x -test.benchmem -test.count=3
 done
 for op in whole by-pool

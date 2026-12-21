@@ -257,7 +257,12 @@ func ensureDB(
 			MaxConnections: cfg.DatabaseWorkers,
 			Logger:         logger, TracingEnabled: cfg.Tracing,
 			GenesisStakingEmpty: genesisStakingEmpty,
-			MigrateReleased:     nodestorage.MigrateReleased(cfg, dbConfig, nodeCfg, logger),
+			MigrateReleased: nodestorage.MigrateReleased(
+				cfg,
+				dbConfig,
+				nodeCfg,
+				logger,
+			),
 		},
 	)
 	if err != nil {
@@ -520,6 +525,7 @@ func prepareLoadLedger(
 type LoadOption func(*loadOptions)
 
 type loadOptions struct {
+	exportStake    func(*ledger.LedgerState) error
 	stake          *stakeReplay
 	immutableDB    *immutable.ImmutableDb
 	immutableDBSet bool
@@ -703,7 +709,13 @@ func LoadWithDB(
 		return fmt.Errorf("failed to load state: %w", err)
 	}
 	captureFailures := &loadCaptureFailureTracker{}
-	snapshotMgr, err := prepareLoadLedger(ctx, ls, ledgerCfg, utxoSet, captureFailures)
+	snapshotMgr, err := prepareLoadLedger(
+		ctx,
+		ls,
+		ledgerCfg,
+		utxoSet,
+		captureFailures,
+	)
 	if err != nil {
 		return err
 	}
@@ -711,6 +723,9 @@ func LoadWithDB(
 		return fmt.Errorf("failed to load state: %w", err)
 	}
 	defer ls.Close() //nolint:contextcheck // Close has no caller context; it bounds its own waits.
+	if opts.exportStake != nil {
+		return opts.exportStake(ls)
+	}
 	defer startLoadAnchorUpdater(ctx, ls, utxoSet)()
 
 	// Capture the genesis stake snapshot (epoch 0) now that ls.Start has

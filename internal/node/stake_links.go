@@ -167,3 +167,30 @@ func (j *stakeReplay) capture(
 	j.marks = append(j.marks, d)
 	return nil
 }
+
+// ExportStakeCheckpoint opens an offline ledger through the normal load
+// path and exports the applied tip without feeding new blocks.
+func ExportStakeCheckpoint(
+	ctx context.Context,
+	cfg *config.Config,
+	logger *slog.Logger,
+	w io.Writer,
+) (stakeproof.CompactReceipt, error) {
+	var receipt stakeproof.CompactReceipt
+	if cfg.DatabasePath == "" {
+		return receipt, errors.New(
+			"compact export requires an offline database",
+		)
+	}
+	err := LoadWithDB(ctx, cfg, logger, "", nil, func(opts *loadOptions) {
+		opts.exportStake = func(ls *ledger.LedgerState) error {
+			var err error
+			receipt.CompactPoint, receipt.Digest, err = ls.WriteCompactStakeCheckpoint(
+				ctx,
+				w,
+			)
+			return err
+		}
+	})
+	return receipt, err
+}

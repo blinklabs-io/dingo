@@ -17,6 +17,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"math/big"
 	"os"
 	"path/filepath"
 	"testing"
@@ -253,4 +254,86 @@ func TestOfflineLinks(t *testing.T) {
 	require.Len(t, d, 1)
 	require.Equal(t, uint64(209), d[0].Epoch)
 	require.NoError(t, d[0].Verify(d[0].Root))
+}
+
+func TestCompactCommands(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	file := func(name string, data []byte) string {
+		path := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(path, data, 0o600))
+		return path
+	}
+	point := stakeproof.CompactPoint{
+		Point: stakeproof.Point{
+			Target: 556,
+			Slot:   154828799,
+			Header: stakeproof.Hash{3},
+		},
+		Start: 154396800, Length: 432000, Network: 764824073,
+	}
+	key := stakeproof.Credential{Hash: stakeproof.PoolID{2}}
+	pool := stakeproof.PoolID{1}
+	src := stakeproof.CompactSource{
+		Basis: stakeproof.CompactBasis{
+			At: point, Window: 172800, Snapshot: 553, Pools: []stakeproof.PoolID{pool},
+
+			MonetaryExpansion: big.NewRat(0, 1),
+			TreasuryExpansion: big.NewRat(0, 1),
+			Decentralization:  big.NewRat(0, 1),
+			PledgeInfluence:   big.NewRat(0, 1),
+			ActiveSlotsCoeff:  big.NewRat(1, 20),
+			OptimalPoolCount:  500, ProtocolMajorVersion: 10,
+			MaxLovelaceSupply: 45_000_000_000_000_000,
+		},
+		Accounts: func(emit func(stakeproof.Account) error) error {
+			return emit(stakeproof.Account{Owner: key, Pool: &pool, Rewards: 9})
+		},
+		Outputs: func(emit func(stakeproof.Output) error) error {
+			return emit(
+				stakeproof.Output{Tx: stakeproof.Hash{4}, Coin: 15, Owner: key},
+			)
+		},
+		Members: func(stakeproof.PoolID, func(stakeproof.Credential, uint64, bool) error) error { return nil },
+	}
+	var state, blocks, out bytes.Buffer
+	digest, err := stakeproof.WriteCompactCheckpoint(&state, src)
+	require.NoError(t, err)
+	receipt, err := json.Marshal(
+		stakeproof.CompactReceipt{CompactPoint: point, Digest: digest},
+	)
+	require.NoError(t, err)
+	b, err := fixtures.NewBlockBuilder(conway.EraConway).
+		WithSlot(154828800).
+		WithPreviousHash(point.Header).
+		WithBlockNumber(2).
+		Build()
+	require.NoError(t, err)
+	require.NoError(t, stakeproof.WriteBlock(&blocks, b.Cbor()))
+	link := filepath.Join(dir, "link")
+	pack := []string{
+		"compact-link",
+		file("point", receipt),
+		file("blocks", blocks.Bytes()),
+		b.Hash().String(),
+		link,
+	}
+	require.NoError(t, run(pack, &out))
+	require.Error(t, run(pack, &out))
+	args := []string{
+		"compact-verify",
+		digest.String(),
+		file("state", state.Bytes()),
+		b.Hash().String(),
+		link,
+	}
+	require.NoError(t, run(args, &out))
+	var d stakeproof.Distribution
+	require.NoError(t, json.Unmarshal(out.Bytes(), &d))
+	require.Equal(t, uint64(24), d.Total)
+	require.NoError(t, d.Verify(d.Root))
+	args[1] = b.Hash().String()
+	out.Reset()
+	require.Error(t, run(args, &out))
+	require.Empty(t, out.Bytes())
 }

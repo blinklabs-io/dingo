@@ -12,9 +12,10 @@ Amounts are lovelace. Every registered pool has an entry, including pools
 with zero stake. Pool keys, VRFs, circulating supply and reward calculation
 inputs are outside the distribution.
 
+To calculate the next Conway mark including rewards, see
+[the standalone verifier](#verify-one-conway-mark-with-a-compact-checkpoint).
 For multiple epochs see [Follow consecutive boundaries](#follow-consecutive-boundaries).
-The compact historical verifier and the full-state Conway verifier have
-different bootstrap and storage requirements.
+The bootstrap below describes the original `v1` proof.
 
 ## What the verifier must already know
 
@@ -339,6 +340,133 @@ Use `/usr/bin/time -v` on Linux. The standalone CLI streams its JSON input.
 Its allocator behavior can differ from the streaming fixture because JSON
 has no row count hint.
 
+## Verify one Conway mark with a compact checkpoint
+
+A pool member can withdraw rewards and deregister after the checkpoint.
+The client needs the old spendable balance to process the withdrawal.
+It also needs the frozen reward inputs to calculate what to credit at
+the boundary. It checks registration again before counting those credits.
+
+This experimental path computes one mark on a CPU. A client keeps a
+seekable checkpoint file and needs no Dingo database. Anyone with the
+retained blocks can publish the same link for all clients starting at
+that point. Publishing a link requires no checkpoint scan, reward
+calculation, signing key or proof index.
+
+### Establish the checkpoint
+
+Use an offline **copy** of a previously authenticated Conway database.
+Opening it uses Dingo's normal startup path including any needed migration
+or recovery. The export stops at the applied ledger tip. Use a new output
+path. The command writes the receipt to standard output on success.
+
+```sh
+go build -o stakeproof ./ledger/stakeproof/cmd/stakeproof
+dingo database export-stake --network mainnet --data-dir "$copy" \
+    checkpoint.zst > receipt.json
+```
+
+A running node can call `Node.WriteCompactStakeCheckpoint` instead. It
+holds a pinned read view while scanning all accounts and live outputs.
+It reads frozen members one pool at a time when the rows are retained.
+Reconstructing a pruned snapshot can require all the member rows in
+memory. Missing or incomplete reward inputs can prevent export.
+
+Keep the receipt from the trusted export. Its `digest` is BLAKE2b-256 of
+the exact compressed file. Recompressing the file changes the digest.
+A client that already knows this digest can download the file from any
+mirror. Taking the digest and the file from the same untrusted provider
+would let that provider invent the starting balances. A Cardano header
+alone does not authenticate this projection.
+
+For the next mark in epoch `E` the authenticated file binds the network,
+epoch schedule, reward stability window, tip slot and hash, registered
+pools, and registered key and script credentials with their spendable
+balances and pool delegations. Each live output supplies its transaction
+ID, index, coin and stake credential or a flag for no stake. Even an
+output with no stake can be spent as collateral. The reward calculation
+uses the frozen `E-3` stake snapshot with pool terms, owners, reward
+accounts and member stakes, performance counts, ADA pots and the
+applicable reward parameters. The file contains no list of promised
+reward credits. This is a sufficient projection for the supported rules.
+It omits the state needed to advance beyond the mark.
+
+### Package and verify
+
+The publisher needs only the public point fields of the receipt and the
+blocks after that point through the first block of epoch `E`. Use
+`Node.WriteCompactStakeLink` or start with a `Node.WriteStakeProofBlocks`
+export. The client must independently authenticate `end`, the hash of the
+first **valid canonical** header in `E`. Both hashes are 64 hex digits.
+
+```sh
+./stakeproof compact-link receipt.json blocks.bin "$end" next.zst
+digest=$(jq -r .digest trusted-receipt.json)
+./stakeproof compact-verify "$digest" checkpoint.zst "$end" next.zst > mark.json
+```
+
+Here `trusted-receipt.json` is the client's copy of the original receipt.
+The Go API is `stakeproof.VerifyCompact`. It authenticates the checkpoint
+before decoding it and checks the digest again during use. It verifies
+header ancestry and body commitments including the invalid transaction
+indices. The link carries witness and auxiliary data hashes. The client
+relies on the authenticated chain for transaction validity and chain
+selection. No operator signature or Mithril certificate is involved.
+
+The verifier tracks spends and new outputs while applying transactions.
+It scans old outputs once against the final delegations and rejects
+unresolved inputs. Memory depends on registered accounts, changes since
+the checkpoint and the largest reward pool. After calculating rewards it
+returns the complete mark and its Merkle root. The crossing block is
+authenticated but its transactions occur after the mark.
+
+Use standard Conway rules only. The implementation accepts Conway
+header versions 9 through 11 and reward inputs from protocol versions
+8 through 11. On mainnet the checkpoint epoch must be at least 507.
+The compact files are separate from `v1` proofs and full-state links.
+**This output cannot bootstrap another compact interval.** Retirement
+refunds, governance payouts, subsequent reward snapshots and the crossing
+block's effects must first be derived and carried forward. For consecutive
+Conway epochs use the [full-state verifier](#mainnet-conway).
+
+### Check the result
+
+On the accelerated all-Dingo DevNet I stopped a separate relay to take
+a private copy at slot 281. I exported the checkpoint and let the relay
+resume. After the boundary I compared the standalone result to
+`LedgerState.MarkDistribution` on a later copy. I repeated this from
+slot 401. The entries including a zero-stake pool, totals and roots all
+matched. These were separate checks with fresh starting states.
+
+| Target epoch | Blocks | Checkpoint bytes | Link bytes | Total lovelace |
+| --- | ---: | ---: | ---: | ---: |
+| 3 | 27 | 1,386 | 8,799 | 2,100,119,073,393 |
+| 4 | 32 | 1,385 | 10,071 | 2,100,184,082,656 |
+
+The [captured files](../ledger/stakeproof/testdata) run offline. The
+second test below exports a new checkpoint from a controlled ledger.
+It compares the verifier with normal epoch rollover after a withdrawal
+and deregistration.
+
+```sh
+go test ./ledger/stakeproof -run '^TestCompactDevNetMarks$' -count=1
+go test ./ledger -run '^TestCompactStakeCheckpointMatchesRollover$' -count=1
+```
+
+To check the CLI directly, run this from the repository root after
+building `stakeproof`. These hashes belong only to the saved DevNet run.
+
+```sh
+d=ledger/stakeproof/testdata/devnet-3
+digest=46b982f4bc6571276339695c2adda162a25e143341460c0f387f15e63df57ab8
+end=199daa8a784e9af13a6053de9627a2bb7a9b952682cf41e9df20716ff20ebe98
+./stakeproof compact-verify "$digest" "$d/checkpoint.zst" "$end" "$d/link.zst"
+```
+
+The [cost study](conway-stake-study.md) separates mainnet block work
+from a synthetic checkpoint with a million accounts. A matching mainnet
+ledger at the starting point is still needed for a full comparison.
+
 ## Follow consecutive boundaries
 
 A mark tells us the amount delegated to each pool. It cannot tell us
@@ -444,10 +572,9 @@ I tested the replay adapter separately across two real Preview boundaries
 with the bundled Alonzo fixtures. The public command accepts mainnet
 Conway only. A complete mainnet replay comparison remains outstanding.
 
-The [compact Conway experiment](conway-stake-study.md) measures the
-cost of sending only the evidence needed for stake, saving live outputs
-on the client and computing rewards one pool at a time. It explains
-what a smaller client would still have to verify.
+The [compact Conway study](conway-stake-study.md) measures block evidence,
+client storage and reward calculation. It describes the additional state
+needed for a client to follow consecutive compact links.
 
 ### Standalone historical verifier
 

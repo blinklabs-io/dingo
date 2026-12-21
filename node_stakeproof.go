@@ -153,16 +153,67 @@ func (n *Node) WriteStakeLink(
 	end stakeproof.Hash,
 	w io.Writer,
 ) error {
+	return n.streamStakeBlocks(
+		ctx,
+		start.Header,
+		end,
+		func(src io.Reader) error {
+			return stakeproof.WriteLink(ctx, w, src, start, end, true)
+		},
+	)
+}
+
+// WriteCompactStakeLink packages retained blocks for the standalone
+// verifier without reading a client's checkpoint or computing rewards.
+func (n *Node) WriteCompactStakeLink(
+	ctx context.Context,
+	start stakeproof.CompactPoint,
+	end stakeproof.Hash,
+	w io.Writer,
+) error {
+	return n.streamStakeBlocks(
+		ctx,
+		start.Header,
+		end,
+		func(src io.Reader) error {
+			return stakeproof.WriteCompactLink(ctx, w, src, start, end)
+		},
+	)
+}
+
+func (n *Node) streamStakeBlocks(
+	ctx context.Context,
+	start, end stakeproof.Hash,
+	write func(io.Reader) error,
+) error {
 	src, sink := io.Pipe()
 	// Closing the reader unblocks a pending database export if compression
 	// or validation fails. Join it before returning to release the read view.
 	done := make(chan error, 1)
 	go func() {
-		err := n.WriteStakeProofBlocks(ctx, start.Header, end, sink)
+		err := n.WriteStakeProofBlocks(ctx, start, end, sink)
 		_ = sink.CloseWithError(err)
 		done <- err
 	}()
-	err := stakeproof.WriteLink(ctx, w, src, start, end, true)
+	err := write(src)
 	_ = src.CloseWithError(err)
 	return errors.Join(err, <-done)
+}
+
+// WriteCompactStakeCheckpoint exports a trusted starting view for a
+// standalone Conway mark verification. Authenticate the returned digest
+// separately from any subsequent distribution of the file.
+func (n *Node) WriteCompactStakeCheckpoint(
+	ctx context.Context,
+	w io.Writer,
+) (stakeproof.CompactPoint, stakeproof.Hash, error) {
+	n.snapshotMu.RLock()
+	defer n.snapshotMu.RUnlock()
+	ls := n.wallClockLedger.Load()
+	if ls == nil {
+		return stakeproof.CompactPoint{}, stakeproof.Hash{}, errors.New(
+			"ledger unavailable",
+		)
+	}
+	return ls.WriteCompactStakeCheckpoint(ctx, w)
 }

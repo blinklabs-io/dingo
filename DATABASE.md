@@ -3478,6 +3478,15 @@ The [stake proof API](docs/stake-proofs.md) derives roots from the existing
 mark rows and epoch summaries. Regenerating a `v1` transition also requires
 an archived starting state and the intervening blocks.
 
+The optional `dingo database export-stake` command opens an offline copy
+through normal ledger startup. It writes a separate compressed file from
+one pinned tip. It reads registered pools, accounts including unfolded
+reward credits, every live output and the frozen inputs for the next
+reward calculation. It needs complete reward inputs or enough history to
+reconstruct them. Retaining marks alone cannot provide those inputs.
+The receipt binds the exact file bytes. This projection can verify one
+Conway mark and cannot restore a database. It creates no new store keys.
+
 Producing a continuous link requires only retained blocks. The offline
 `dingo database follow-stake` command stages the full uncompressed Conway
 batch in a temporary file before opening the authenticated database copy.

@@ -19,6 +19,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 
 	"github.com/blinklabs-io/dingo/internal/config"
 	"github.com/blinklabs-io/dingo/internal/node"
@@ -80,6 +81,49 @@ leave a partial replay. Preserve the original until replay succeeds.`,
 				return err
 			}
 			return json.NewEncoder(cmd.OutOrStdout()).Encode(marks)
+		},
+	}
+}
+
+func databaseExportStakeCommand() *cobra.Command {
+	return &cobra.Command{
+		Use:   "export-stake CHECKPOINT",
+		Short: "Export a compact checkpoint for verifying the next Conway mark",
+		Long: `Run on an offline copy of a previously authenticated Conway database.
+Write a new checkpoint file and print its point and digest as JSON.
+Keep the digest independently of the file provider. The checkpoint contains
+the live output and account projection plus the frozen reward inputs for
+one boundary. It cannot be used to start a node.`,
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg := config.FromContext(cmd.Context())
+			if cfg == nil {
+				return errors.New("no config found in context")
+			}
+			logger, _, _ := newLogger(
+				cmd.ErrOrStderr(),
+				cfg.Logging.Format,
+				cfg.Logging.Level,
+				globalFlags.debug,
+			)
+			dst, err := os.CreateTemp(filepath.Dir(args[0]), ".stake-export-*")
+			if err != nil {
+				return err
+			}
+			defer os.Remove(dst.Name())
+			receipt, err := node.ExportStakeCheckpoint(
+				cmd.Context(),
+				cfg,
+				logger,
+				dst,
+			)
+			if err = errors.Join(err, dst.Close()); err != nil {
+				return err
+			}
+			if err = os.Link(dst.Name(), args[0]); err != nil {
+				return err
+			}
+			return json.NewEncoder(cmd.OutOrStdout()).Encode(receipt)
 		},
 	}
 }

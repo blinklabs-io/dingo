@@ -217,6 +217,12 @@ stream a pinned ledger projection into a reusable in-memory index. Proof
 generation and publication run outside block application. An external
 verifier derives the same commitment from an independently authenticated
 stake checkpoint and the blocks ending at an authenticated boundary header.
+For one Conway mark the standalone verifier can start from a compact
+export of the pinned ledger. It replays stake changes and computes rewards
+locally from frozen inputs. It stops at the mark before retirement refunds,
+governance payouts and the crossing block's transactions. A link publisher
+needs only the retained blocks and the public starting point.
+
 For consecutive Conway boundaries an offline verifier authenticates an
 entire batch of linked block ranges before replaying it on a private copy
 of the starting ledger. The normal ledger engine derives each mark and

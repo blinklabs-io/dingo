@@ -24,7 +24,6 @@ import (
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/crypto/blake2b"
 )
 
 // This experiment measures only the output component of continuous
@@ -86,7 +85,18 @@ func (s *carrySample) observe(
 	return nil
 }
 
-// Unlike a single mark, the next interval needs the crossing body's effects.
+func mainnetCompact(t testing.TB, p Point) CompactPoint {
+	t.Helper()
+	_, mark, err := p.linkProfile()
+	require.NoError(t, err)
+	return CompactPoint{
+		Point:   p,
+		Network: mainnet,
+		Start:   mark.Boundary - epochLength,
+		Length:  epochLength,
+	}
+}
+
 func packCarry(
 	t testing.TB,
 	src *io.SectionReader,
@@ -97,19 +107,10 @@ func packCarry(
 	t.Helper()
 	_, err := src.Seek(0, io.SeekStart)
 	require.NoError(t, err)
-	w, err := (Encoding{Zstd: true}).writer(dst)
-	require.NoError(t, err)
-	visit := func(_ uint64, _ bool, b *blockProof, _ []byte) error {
-		encoded, err := cbor.Encode(b)
-		if err != nil {
-			return err
-		}
-		return WriteBlock(w, encoded)
-	}
-	next, err := walkLink(t.Context(), src, start, nil, visit)
-	require.NoError(t, err)
-	require.Equal(t, end, next.Header)
-	require.NoError(t, w.Close())
+	require.NoError(
+		t,
+		WriteCompactLink(t.Context(), dst, src, mainnetCompact(t, start), end),
+	)
 }
 
 func TestCarryCollateral(t *testing.T) {
@@ -191,50 +192,24 @@ func prepareCarry(t testing.TB, i interval) carryFile {
 func (f carryFile) scan(t testing.TB, prior map[Hash][37]byte) carrySample {
 	t.Helper()
 	rewind(t, f.file)
-	r, closeStream, err := openStream(f.file)
-	require.NoError(t, err)
-	defer closeStream()
-	typ, mark, err := f.start.linkProfile()
-	require.NoError(t, err)
 	s := carrySample{live: make(map[Hash][37]byte)}
-	prev, slot := f.start.Header, f.start.Slot
-	for slot < mark.Boundary {
-		frame, err := readFrame(r)
-		require.NoError(t, err)
-		var block blockProof
-		require.NoError(t, block.decode(frame, typ, true))
-		h, err := block.extends(typ, prev, slot)
-		require.NoError(t, err)
-		if len(block.Invalid) == 0 || block.bodyHash() != h.BlockBodyHash() {
-			t.Fatal(ErrInvalid)
-		}
-		prev, slot = blake2b.Sum256(block.Header), h.SlotNumber()
+	// A continuing client also applies the crossing body after SNAP.
+	visit := func(_ uint64, _ bool, block *blockProof, _ []byte) error {
 		s.blocks++
-		var bodies []ledger.ConwayTransactionBody
-		var invalid []uint
-		_, err = cbor.DecodeUntrustedExact(block.Bodies, &bodies)
-		require.NoError(t, err)
-		_, err = cbor.DecodeUntrustedExact(block.Invalid, &invalid)
-		require.NoError(t, err)
-		failed := make([]bool, len(bodies))
-		for _, j := range invalid {
-			if j >= uint(len(failed)) || failed[j] {
-				t.Fatal(ErrInvalid)
-			}
-			failed[j] = true
-		}
-		for j := range bodies {
-			tx := ledger.ConwayTransaction{
-				Body:      bodies[j],
-				TxIsValid: !failed[j],
-			}
-			if err := s.observe(&tx, prior); err != nil {
-				t.Fatal(err)
-			}
-		}
+		return eachCompactTx(block, func(tx *ledger.ConwayTransaction) error {
+			return s.observe(tx, prior)
+		})
 	}
-	require.NoError(t, endOfFile(r))
-	require.Equal(t, f.end, prev)
+	require.NoError(
+		t,
+		readCompactLink(
+			t.Context(),
+			f.file,
+			mainnetCompact(t, f.start),
+			f.end,
+			visit,
+		),
+	)
 	require.Equal(t, s.created, s.local+len(s.live))
 	return s
 }

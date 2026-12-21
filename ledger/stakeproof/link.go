@@ -132,7 +132,26 @@ func walkLink(
 	if err != nil {
 		return Point{}, err
 	}
-	compact := typ == ledger.BlockTypeShelley
+	return walkInterval(ctx, r, start, out, visit, intervalProfile{
+		typ: typ, boundary: m.Boundary, length: epochLength, compact: typ == ledger.BlockTypeShelley,
+	})
+}
+
+type intervalProfile struct {
+	typ              uint
+	boundary, length uint64
+	compact          bool
+}
+
+func walkInterval(
+	ctx context.Context,
+	r io.Reader,
+	start Point,
+	out io.Writer,
+	visit visitBlock,
+	profile intervalProfile,
+) (Point, error) {
+	typ, compact := profile.typ, profile.compact
 	prev, slot := start.Header, start.Slot
 	for {
 		if err := ctx.Err(); err != nil {
@@ -150,8 +169,8 @@ func walkLink(
 		if err != nil {
 			return Point{}, err
 		}
-		if h.SlotNumber() >= m.Boundary+epochLength ||
-			(len(b.Invalid) == 0) != compact || b.bodyHash() != h.BlockBodyHash() {
+		if h.SlotNumber() >= profile.boundary+profile.length ||
+			(len(b.Invalid) == 0) != (typ == ledger.BlockTypeShelley) || b.bodyHash() != h.BlockBodyHash() {
 			return Point{}, fmt.Errorf(
 				"%w: invalid link after slot %d",
 				ErrInvalid,
@@ -159,7 +178,7 @@ func walkLink(
 			)
 		}
 		prev, slot = blake2b.Sum256(b.Header), h.SlotNumber()
-		crossing := slot >= m.Boundary
+		crossing := slot >= profile.boundary
 		if out != nil {
 			if compact {
 				raw, err = cbor.Encode(b)
