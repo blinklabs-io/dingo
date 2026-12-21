@@ -1302,6 +1302,13 @@
 # Env: DINGO_TRUSTED_NTC_IDLE_TIMEOUT
 # trustedNtCIdleTimeout: 0s
 
+# Maximum transaction offers per second accepted from each inbound peer on
+# TxSubmission. The limiter allows a burst of twice this rate. 0 disables the
+# limiter; negative values are rejected.
+# CLI: --tx-submission-max-per-second
+# Env: DINGO_TX_SUBMISSION_MAX_PER_SECOND
+# txSubmissionMaxPerSecond: 100
+
 # Genesis bootstrap configuration
 # Used only for from-origin sync. Default behavior keeps this enabled and
 # exits Genesis mode automatically near the best known peer tip. A Cardano node

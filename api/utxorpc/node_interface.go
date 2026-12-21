@@ -82,7 +82,7 @@ type UtxorpcLedgerState interface {
 		ochainsync.Tip,
 	)
 	GetEpochs() ([]models.Epoch, error)
-	GetIntersectPoint(
+	GetFirstIntersectPoint(
 		ctx context.Context,
 		points []ocommon.Point,
 	) (*ocommon.Point, error)
