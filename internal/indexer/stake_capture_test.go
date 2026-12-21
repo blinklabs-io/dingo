@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/indexerdb"
 	"github.com/blinklabs-io/dingo/database/ledgerdb/dbadapter"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
@@ -30,6 +31,7 @@ import (
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/ledger/snapshot"
+	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	"github.com/stretchr/testify/require"
 )
 
@@ -182,11 +184,13 @@ func stakeSetIsDelta(
 	return set.Delta
 }
 
-// The IndexerDB stores each epoch's stake inputs as full rows, not as spans,
-// and every reader returns the distribution the span storage returns.
-func TestIndexerCapturesStakeInputsAsFullRows(t *testing.T) {
+// While the deferred-index cycle is open the IndexerDB stores each epoch's
+// stake inputs as full rows, not as spans, and every reader returns the
+// distribution the span storage returns.
+func TestIndexerCapturesStakeInputsAsFullRowsWhileCycleOpen(t *testing.T) {
 	t.Parallel()
 	indexer, indexerDB := newRewardDeriver(t)
+	indexer.fullRowStakeInputs.Store(true)
 	runCaptureScenario(t, indexerDB, indexer.snap)
 
 	// The node's own storage of the same history, as the baseline.
@@ -219,12 +223,13 @@ func TestIndexerCapturesStakeInputsAsFullRows(t *testing.T) {
 }
 
 // runSwitchScenario captures epochs 2 and 3 with early and epochs 4 and 5
-// with late over one database. Between the captures one credential leaves,
+// with late over one database, calling switchOver between the two. Between the captures one credential leaves,
 // one is new and one changes stake, and another changes in epoch 5.
 func runSwitchScenario(
 	t *testing.T,
 	db *database.Database,
 	early, late *snapshot.Manager,
+	switchOver func(),
 ) {
 	t.Helper()
 	seed := seedCaptureDB(t, db)
@@ -247,6 +252,7 @@ func runSwitchScenario(
 		},
 	))
 	addCaptureUtxo(t, db, 6, 3_100, 4_000_000)
+	switchOver()
 	captureBoundary(t, db, late, 4)
 	addCaptureUtxo(t, db, 2, 4_100, 250_000)
 	captureBoundary(t, db, late, 5)
@@ -260,14 +266,14 @@ func TestIndexerSwitchFromSpansToFullRows(t *testing.T) {
 	indexer, mixed := newRewardDeriver(t)
 	runSwitchScenario(t, mixed, snapshot.NewManager(
 		dbadapter.New(mixed), nil, nil,
-	), indexer.snap)
+	), indexer.snap, func() { indexer.fullRowStakeInputs.Store(true) })
 
 	control, err := dbtest.NewReleasedDatabase(t, &database.Config{
 		DataDir: t.TempDir(),
 	})
 	require.NoError(t, err)
 	plain := snapshot.NewManager(dbadapter.New(control), nil, nil)
-	runSwitchScenario(t, control, plain, plain)
+	runSwitchScenario(t, control, plain, plain, func() {})
 
 	require.True(t, stakeSetIsDelta(t, mixed, 3), "epoch 3 is not spans")
 	require.False(t, stakeSetIsDelta(t, mixed, 4), "epoch 4 is not full rows")
@@ -327,4 +333,159 @@ func TestIndexerSwitchFromSpansToFullRows(t *testing.T) {
 		}
 		require.Equalf(t, epochs, seen, "credential %d epochs", i)
 	}
+}
+
+// requireSwitchReadersMatch compares every reader of the stake inputs of mixed
+// with control.
+func requireSwitchReadersMatch(
+	t *testing.T,
+	mixed, control *database.Database,
+) {
+	t.Helper()
+	pool := bytes.Repeat([]byte{0x70}, 28)
+	history, ok := mixed.Metadata().(metadata.HistoryStore)
+	require.True(t, ok)
+	controlHistory, ok := control.Metadata().(metadata.HistoryStore)
+	require.True(t, ok)
+	for epoch := uint64(2); epoch <= 5; epoch++ {
+		want := readStakeInputs(t, control, epoch)
+		require.Len(t, want, 6, "epoch %d", epoch)
+		require.Equalf(t, want, readStakeInputs(t, mixed, epoch),
+			"epoch %d stake inputs", epoch)
+		ranged, err := mixed.Metadata().GetRewardStakeInputsInPoolKeyHashRange(
+			epoch, pool, pool, nil,
+		)
+		require.NoError(t, err)
+		require.Len(t, ranged, 6, "epoch %d pool range", epoch)
+		_, total, err := history.GetEpochStakes(epoch, nil, 100, 0, nil)
+		require.NoError(t, err)
+		require.Equal(t, 6, total, "epoch %d stakes", epoch)
+		_, total, err = history.GetEpochStakes(epoch, pool, 100, 0, nil)
+		require.NoError(t, err)
+		require.Equal(t, 6, total, "epoch %d pool stakes", epoch)
+	}
+	for i := range 7 {
+		got, gotTotal, err := history.GetAccountStakeHistory(
+			0, captureCred(i), 6, 100, 0, "asc", nil,
+		)
+		require.NoError(t, err)
+		want, wantTotal, err := controlHistory.GetAccountStakeHistory(
+			0, captureCred(i), 6, 100, 0, "asc", nil,
+		)
+		require.NoError(t, err)
+		require.NotEmpty(t, want, "credential %d has no history", i)
+		require.Equalf(t, want, got, "credential %d history", i)
+		require.Equalf(t, wantTotal, gotTotal, "credential %d total", i)
+	}
+}
+
+// Epochs saved as full rows while the cycle was open and as spans once it
+// closed keep every reader exact.
+func TestIndexerSwitchFromFullRowsToSpans(t *testing.T) {
+	t.Parallel()
+	indexer, mixed := newRewardDeriver(t)
+	indexer.fullRowStakeInputs.Store(true)
+	runSwitchScenario(t, mixed, indexer.snap, indexer.snap, func() {
+		indexer.fullRowStakeInputs.Store(false)
+	})
+
+	control, err := dbtest.NewReleasedDatabase(t, &database.Config{
+		DataDir: t.TempDir(),
+	})
+	require.NoError(t, err)
+	plain := snapshot.NewManager(dbadapter.New(control), nil, nil)
+	runSwitchScenario(t, control, plain, plain, func() {})
+
+	require.False(t, stakeSetIsDelta(t, mixed, 2), "epoch 2 is not full rows")
+	require.False(t, stakeSetIsDelta(t, mixed, 3), "epoch 3 is not full rows")
+	require.True(t, stakeSetIsDelta(t, mixed, 4), "epoch 4 is not spans")
+	require.True(t, stakeSetIsDelta(t, mixed, 5), "epoch 5 is not spans")
+	requireSwitchReadersMatch(t, mixed, control)
+}
+
+// A capture saves spans while the cycle is closed and full rows while it is
+// open, and no epoch holds both.
+func TestIndexerStakeInputStorageFollowsTheCycle(t *testing.T) {
+	t.Parallel()
+	indexer, db := newRewardDeriver(t)
+	raw, err := dbtest.RawSQLiteMetadata(t, db)
+	require.NoError(t, err)
+	count := func(query string, epoch uint64) int {
+		t.Helper()
+		var n int
+		require.NoError(t, raw.QueryRow(query, epoch).Scan(&n))
+		return n
+	}
+	const fullRows = "SELECT COUNT(*) FROM reward_stake_input WHERE epoch = ?"
+	const marks = "SELECT COUNT(*) FROM reward_stake_input_epoch WHERE epoch = ?"
+	seedCaptureDB(t, db)
+
+	captureBoundary(t, db, indexer.snap, 2)
+	require.Zero(t, count(fullRows, 2), "closed cycle wrote full rows")
+	require.Equal(t, 1, count(marks, 2), "closed cycle wrote no span mark")
+
+	indexer.fullRowStakeInputs.Store(true)
+	captureBoundary(t, db, indexer.snap, 3)
+	require.Equal(t, 6, count(fullRows, 3), "open cycle wrote no full rows")
+	require.Zero(t, count(marks, 3), "open cycle wrote a span mark")
+	captureBoundary(t, db, indexer.snap, 4)
+	require.Equal(t, 6, count(fullRows, 4), "open cycle wrote no full rows")
+	require.Zero(t, count(marks, 4), "open cycle wrote a span mark")
+
+	indexer.fullRowStakeInputs.Store(false)
+	captureBoundary(t, db, indexer.snap, 5)
+	require.Zero(t, count(fullRows, 5), "closed cycle wrote full rows")
+	require.Equal(t, 1, count(marks, 5), "closed cycle wrote no span mark")
+}
+
+// Every capture empties the dirty set, whichever way it stores the inputs,
+// and an open cycle leaves no usable base for the next capture.
+func TestIndexerCaptureClearsDirtyCredentials(t *testing.T) {
+	t.Parallel()
+	for _, open := range []bool{false, true} {
+		t.Run(
+			map[bool]string{false: "closed", true: "open"}[open],
+			func(t *testing.T) {
+				t.Parallel()
+				indexer, db := newRewardDeriver(t)
+				raw, err := dbtest.RawSQLiteMetadata(t, db)
+				require.NoError(t, err)
+				dirty := func() int {
+					t.Helper()
+					var n int
+					require.NoError(t, raw.QueryRow(
+						"SELECT COUNT(*) FROM reward_stake_dirty",
+					).Scan(&n))
+					return n
+				}
+				seedCaptureDB(t, db)
+				require.NotZero(t, dirty(), "seeding marked nothing dirty")
+				indexer.fullRowStakeInputs.Store(open)
+				captureBoundary(t, db, indexer.snap, 2)
+				require.Zero(t, dirty(), "the capture left dirty credentials")
+			},
+		)
+	}
+}
+
+// The writer tells the deriver whether the cycle is open when it opens and
+// closes it.
+func TestWriterTellsTheDeriverTheCycleState(t *testing.T) {
+	t.Parallel()
+	d, _ := newRewardDeriver(t)
+	store := newTestStore(t)
+	w := NewWriter(store, newFakeChain(30, "a"), &syncRowIndexer{}, nil, 5).
+		WithDeferredIndexes(12, 6).WithDeriver(d)
+	require.False(t, d.fullRowStakeInputs.Load())
+
+	require.NoError(t, w.manageDeferredIndexes(
+		t.Context(), indexerdb.Tip{}, ochainsync.Tip{BlockNumber: 30},
+	))
+	require.True(t, d.fullRowStakeInputs.Load(), "cycle opened")
+
+	require.NoError(t, w.manageDeferredIndexes(
+		t.Context(), indexerdb.Tip{Hash: []byte{1}, BlockNumber: 28},
+		ochainsync.Tip{BlockNumber: 30},
+	))
+	require.False(t, d.fullRowStakeInputs.Load(), "cycle closed")
 }
