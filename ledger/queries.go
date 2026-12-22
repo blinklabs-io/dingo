@@ -670,6 +670,28 @@ func (ls *LedgerState) querySystemStart(ctx context.Context) (any, error) {
 	return ret, nil
 }
 
+// QueryDebugLedgerConfig answers the top-level Debug Ledger Config local
+// state query with the hard fork combinator ledger config in cardano-node's
+// encoding. The reply depends only on the node configuration, not on the
+// acquired point.
+func (ls *LedgerState) QueryDebugLedgerConfig(
+	ctx context.Context,
+) (cbor.RawMessage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if ls.config.CardanoNodeConfig == nil {
+		return nil, errors.New(
+			"unable to answer debug ledger config without a node configuration",
+		)
+	}
+	ret, err := ls.config.CardanoNodeConfig.DebugLedgerConfigCBOR()
+	if err != nil {
+		return nil, err
+	}
+	return cbor.RawMessage(ret), nil
+}
+
 func (ls *LedgerState) queryChainBlockNo(
 	at QueryPoint,
 	txn ledgerdb.Txn,
