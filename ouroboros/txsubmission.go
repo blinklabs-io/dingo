@@ -640,6 +640,9 @@ func (o *Ouroboros) txsubmissionServerInit(
 		// unacknowledged until that peer settles or loses its claim, so a
 		// peer that fails cannot take the transaction with it.
 		var deferred []txsubmission.TxIdAndSize
+		// IDs this peer waited out and will fetch whatever other peers
+		// claim, so a later claim check cannot defer them again.
+		decided := make(map[[32]byte]struct{})
 		peerScore := txsubmissionPeerScore{threshold: o.txsubmissionPeerScoreThreshold}
 		backoffTimer := time.NewTimer(0)
 		backoffTimer.Stop()
@@ -678,6 +681,9 @@ func (o *Ouroboros) txsubmissionServerInit(
 				)
 				if !ok {
 					return
+				}
+				for _, offer := range carry {
+					decided[offer.TxId.TxId] = struct{}{}
 				}
 				if limitAdmission {
 					// Deferring took these IDs out of settled. Those that
@@ -876,6 +882,7 @@ func (o *Ouroboros) txsubmissionServerInit(
 				requestedTxs, held = o.claimTxsubmissionBodies(
 					ctx.ConnectionId,
 					requestedTxs,
+					decided,
 				)
 				if len(held) > 0 {
 					deferred = append(deferred, held...)
@@ -1147,11 +1154,6 @@ func (o *Ouroboros) txsubmissionServerInit(
 							txsubmissionAdmissionTooLarge,
 						)
 						rejectedTxs++
-						o.txsubmissionClaims.settle(
-							[32]byte(tx.Hash()),
-							ctx.ConnectionId,
-							txsubmissionClaimOutcomeRejected,
-						)
 						continue
 					}
 					if errors.Is(
@@ -1175,7 +1177,6 @@ func (o *Ouroboros) txsubmissionServerInit(
 						o.txsubmissionClaims.settle(
 							[32]byte(tx.Hash()),
 							ctx.ConnectionId,
-							txsubmissionClaimOutcomeAccepted,
 						)
 						o.config.Logger.Debug(
 							"ignored peer transaction already applied to ledger",
@@ -1198,11 +1199,6 @@ func (o *Ouroboros) txsubmissionServerInit(
 						)
 						if txsubmissionRejectionCountsAgainstPeer(err) {
 							rejectedTxs++
-							o.txsubmissionClaims.settle(
-								[32]byte(tx.Hash()),
-								ctx.ConnectionId,
-								txsubmissionClaimOutcomeRejected,
-							)
 						}
 						o.config.Logger.Error(
 							fmt.Sprintf(
@@ -1224,14 +1220,15 @@ func (o *Ouroboros) txsubmissionServerInit(
 					o.txsubmissionClaims.settle(
 						[32]byte(tx.Hash()),
 						ctx.ConnectionId,
-						txsubmissionClaimOutcomeAccepted,
 					)
 					if !alreadyHeld {
 						novelTxs++
 					}
 				}
-				// A body the peer left out, or one that failed for a reason
-				// that says nothing about the transaction, is still claimed.
+				// Only an accepted or already applied transaction stays
+				// settled. A rejection may be this copy's fault (the ID
+				// does not cover the witnesses), as may a body the peer
+				// left out, so those claims are released for other peers.
 				o.releaseTxsubmissionClaims(ctx.ConnectionId, requestedTxs)
 				peerScore.observeBatch(acceptedTxs, rejectedTxs)
 				if novelTxs > 0 {

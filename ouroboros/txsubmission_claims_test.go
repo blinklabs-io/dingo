@@ -63,8 +63,7 @@ func newTestClaims(maxEntries int) (*txsubmissionClaims, *claimsTestClock) {
 	c.now = clock.Now
 	c.maxEntries = maxEntries
 	c.lease = 5 * time.Second
-	c.acceptedRetention = time.Minute
-	c.rejectedRetention = 15 * time.Second
+	c.retention = time.Minute
 	return c, clock
 }
 
@@ -102,7 +101,7 @@ func TestTxsubmissionClaimsSettleWakesWaiterAndIsRetained(t *testing.T) {
 	c.claim(id, a)
 	_, done, _ := c.claim(id, b)
 
-	c.settle(id, a, txsubmissionClaimOutcomeAccepted)
+	c.settle(id, a)
 	requireClosed(t, done)
 	state, _, _ := c.claim(id, b)
 	assert.Equal(t, txsubmissionClaimStateRetained, state)
@@ -129,7 +128,7 @@ func TestTxsubmissionClaimsReleaseIgnoresOtherHoldersAndSettled(t *testing.T) {
 	held, settled := claimsTestID(1), claimsTestID(2)
 	c.claim(held, a)
 	c.claim(settled, a)
-	c.settle(settled, a, txsubmissionClaimOutcomeAccepted)
+	c.settle(settled, a)
 
 	c.release(b, held, settled)
 	c.release(a, settled)
@@ -153,31 +152,9 @@ func TestTxsubmissionClaimsLeaseExpiryHandsClaimOver(t *testing.T) {
 	requireClosed(t, done)
 
 	// The stalled holder's late outcome must not overwrite the new holder's.
-	c.settle(id, a, txsubmissionClaimOutcomeRejected)
+	c.settle(id, a)
 	state, _, _ = c.claim(id, claimsTestConn(3))
 	assert.Equal(t, txsubmissionClaimStateHeld, state)
-}
-
-func TestTxsubmissionClaimsRetentionDiffersByOutcome(t *testing.T) {
-	t.Parallel()
-	c, clock := newTestClaims(10)
-	a := claimsTestConn(1)
-	ok, bad := claimsTestID(1), claimsTestID(2)
-	c.claim(ok, a)
-	c.claim(bad, a)
-	c.settle(ok, a, txsubmissionClaimOutcomeAccepted)
-	c.settle(bad, a, txsubmissionClaimOutcomeRejected)
-
-	clock.advance(14 * time.Second)
-	state, _, _ := c.claim(bad, a)
-	assert.Equal(t, txsubmissionClaimStateRetained, state)
-	clock.advance(2 * time.Second)
-	state, _, _ = c.claim(bad, a)
-	assert.Equal(t, txsubmissionClaimStateGranted, state,
-		"a rejection is retried once its short retention ends")
-	state, _, _ = c.claim(ok, a)
-	assert.Equal(t, txsubmissionClaimStateRetained, state,
-		"an accepted transaction is remembered longer")
 }
 
 func TestTxsubmissionClaimsReleaseConnDropsOnlyThatPeersInFlight(t *testing.T) {
@@ -187,7 +164,7 @@ func TestTxsubmissionClaimsReleaseConnDropsOnlyThatPeersInFlight(t *testing.T) {
 	mine, settled, theirs := claimsTestID(1), claimsTestID(2), claimsTestID(3)
 	c.claim(mine, a)
 	c.claim(settled, a)
-	c.settle(settled, a, txsubmissionClaimOutcomeAccepted)
+	c.settle(settled, a)
 	c.claim(theirs, b)
 	_, done, _ := c.claim(mine, b)
 
@@ -211,10 +188,10 @@ func TestTxsubmissionClaimsStayBounded(t *testing.T) {
 	// Two retained outcomes fill the registry; the oldest makes room.
 	first, second, third := claimsTestID(1), claimsTestID(2), claimsTestID(3)
 	c.claim(first, a)
-	c.settle(first, a, txsubmissionClaimOutcomeAccepted)
+	c.settle(first, a)
 	clock.advance(time.Second)
 	c.claim(second, a)
-	c.settle(second, a, txsubmissionClaimOutcomeAccepted)
+	c.settle(second, a)
 	state, _, _ := c.claim(third, a)
 	assert.Equal(t, txsubmissionClaimStateGranted, state)
 	assert.Contains(t, events, txsubmissionClaimEvicted)
@@ -244,22 +221,67 @@ func claimsTestOffers(ids ...[32]byte) []txsubmission.TxIdAndSize {
 	return offers
 }
 
-func TestClaimTxsubmissionBodiesSplitsOfferByClaimState(t *testing.T) {
+func TestClaimTxsubmissionBodiesDefersHeldIDAndEverythingAfterIt(
+	t *testing.T,
+) {
 	t.Parallel()
 	c, _ := newTestClaims(10)
 	o := &Ouroboros{txsubmissionClaims: c}
 	me, other := claimsTestConn(1), claimsTestConn(2)
-	fresh, held, settled := claimsTestID(1), claimsTestID(2), claimsTestID(3)
-	c.claim(held, other)
-	c.claim(settled, other)
-	c.settle(settled, other, txsubmissionClaimOutcomeAccepted)
+	first, parent, child := claimsTestID(1), claimsTestID(2), claimsTestID(3)
+	c.claim(parent, other)
 
 	fetch, deferred := o.claimTxsubmissionBodies(
 		me,
-		claimsTestOffers(fresh, held, settled),
+		claimsTestOffers(first, parent, child),
+		nil,
+	)
+	assert.Equal(t, claimsTestOffers(first), fetch)
+	assert.Equal(t, claimsTestOffers(parent, child), deferred,
+		"a dependent must not be admitted ahead of its held parent")
+}
+
+func TestClaimTxsubmissionBodiesSkipsWhatAnotherPeerSettled(t *testing.T) {
+	t.Parallel()
+	c, _ := newTestClaims(10)
+	o := &Ouroboros{txsubmissionClaims: c}
+	me, other := claimsTestConn(1), claimsTestConn(2)
+	settled, fresh := claimsTestID(1), claimsTestID(2)
+	c.claim(settled, other)
+	c.settle(settled, other)
+
+	fetch, deferred := o.claimTxsubmissionBodies(
+		me,
+		claimsTestOffers(settled, fresh),
+		nil,
 	)
 	assert.Equal(t, claimsTestOffers(fresh), fetch)
-	assert.Equal(t, claimsTestOffers(held), deferred)
+	assert.Empty(t, deferred)
+}
+
+func TestClaimTxsubmissionBodiesFetchesDecidedIDsAnotherPeerHolds(
+	t *testing.T,
+) {
+	t.Parallel()
+	c, _ := newTestClaims(10)
+	o := &Ouroboros{txsubmissionClaims: c}
+	me, other := claimsTestConn(1), claimsTestConn(2)
+	id := claimsTestID(1)
+	c.claim(id, other)
+	decided := map[[32]byte]struct{}{id: {}}
+
+	fetch, deferred := o.claimTxsubmissionBodies(
+		me,
+		claimsTestOffers(id),
+		decided,
+	)
+	assert.Equal(t, claimsTestOffers(id), fetch,
+		"a peer that waited its rounds must not be deferred again")
+	assert.Empty(t, deferred)
+	assert.Empty(t, decided)
+	state, _, _ := c.claim(id, claimsTestConn(3))
+	assert.Equal(t, txsubmissionClaimStateHeld, state,
+		"the forced fetch now holds the claim")
 }
 
 func TestAwaitTxsubmissionClaimsFetchesWhatTheHolderDropped(t *testing.T) {
@@ -273,7 +295,7 @@ func TestAwaitTxsubmissionClaimsFetchesWhatTheHolderDropped(t *testing.T) {
 
 	go func() {
 		c.release(holder, dropped)
-		c.settle(settled, holder, txsubmissionClaimOutcomeAccepted)
+		c.settle(settled, holder)
 	}()
 	carry, ok := o.awaitTxsubmissionClaims(
 		me,
@@ -364,7 +386,7 @@ func TestTxSubmissionServerInitSkipsTransactionAnotherPeerSettled(
 	for _, fixture := range fixtures {
 		id := fixture.txId.TxId
 		claims.claim(id, holder)
-		claims.settle(id, holder, txsubmissionClaimOutcomeRejected)
+		claims.settle(id, holder)
 	}
 	var blockingWaits atomic.Int32
 	h := newTxSubmissionRelayHarnessWithOpts(t, txSubmissionRelayHarnessOpts{
@@ -384,4 +406,41 @@ func TestTxSubmissionServerInitSkipsTransactionAnotherPeerSettled(
 	for _, fixture := range fixtures {
 		assert.False(t, h.mA.HasTransaction(fixture.hash))
 	}
+}
+
+// TestTxSubmissionServerInitRefreshesRetainedTransactionInMempool checks that
+// an offer of a transaction another peer settled is still fetched while the
+// mempool holds it: the duplicate admission is what refreshes its expiry.
+func TestTxSubmissionServerInitRefreshesRetainedTransactionInMempool(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	claims := newTxsubmissionClaims()
+	holder := claimsTestConn(9)
+	fixtures := txsubmissionTestFixtures(t)
+	for _, fixture := range fixtures {
+		id := fixture.txId.TxId
+		claims.claim(id, holder)
+		claims.settle(id, holder)
+	}
+	h := newTxSubmissionRelayHarnessWithOpts(t, txSubmissionRelayHarnessOpts{
+		claimsA: claims,
+	})
+	defer h.close(t)
+
+	addTxSubmissionTestFixtures(t, h.mA, fixtures...)
+	seeded := time.Now()
+	addTxSubmissionTestFixtures(t, h.mB, fixtures...)
+	require.NoError(t, h.nodeB.txsubmissionClientStart(h.connB.Id()))
+
+	require.Eventually(t, func() bool {
+		for _, fixture := range fixtures {
+			tx, ok := h.mA.GetTransaction(fixture.hash)
+			if !ok || !tx.LastSeen.After(seeded) {
+				return false
+			}
+		}
+		return true
+	}, 10*time.Second, 10*time.Millisecond)
 }

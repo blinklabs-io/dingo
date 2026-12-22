@@ -15,6 +15,7 @@
 package ouroboros
 
 import (
+	"encoding/hex"
 	"sync"
 	"time"
 
@@ -27,14 +28,12 @@ const (
 	// fetch a transaction body. A peer that stalls or vanishes without
 	// releasing it cannot keep the transaction from the others for longer.
 	txsubmissionClaimLease = 5 * time.Second
-	// txsubmissionClaimAcceptedRetention is how long an accepted or already
-	// applied transaction is remembered, so later offers of it are skipped
-	// even after the mempool no longer holds it.
-	txsubmissionClaimAcceptedRetention = time.Minute
-	// txsubmissionClaimRejectedRetention is shorter because a rejection can
-	// stop applying: a transaction not yet valid at its first rejection may
-	// be valid a moment later.
-	txsubmissionClaimRejectedRetention = 15 * time.Second
+	// txsubmissionClaimRetention is how long an accepted or already applied
+	// transaction is remembered, so later offers of it are skipped once the
+	// mempool no longer holds it. Rejections are never remembered: a
+	// transaction ID covers the body only, so a copy with bad witnesses must
+	// not hide a valid copy another peer offers.
+	txsubmissionClaimRetention = time.Minute
 	// txsubmissionClaimMaxEntries bounds the registry. Past it the oldest
 	// retained outcomes are evicted, and a claim that finds no room is
 	// granted untracked.
@@ -70,18 +69,6 @@ var txsubmissionClaimEvents = []string{
 	txsubmissionClaimForced,
 }
 
-// txsubmissionClaimOutcome is what a claim holder learned about a transaction.
-type txsubmissionClaimOutcome uint8
-
-const (
-	// txsubmissionClaimOutcomeAccepted covers a transaction the mempool took
-	// and one the ledger already applied. Neither needs fetching again.
-	txsubmissionClaimOutcomeAccepted txsubmissionClaimOutcome = iota + 1
-	// txsubmissionClaimOutcomeRejected is a permanent rejection of the
-	// transaction itself.
-	txsubmissionClaimOutcomeRejected
-)
-
 // txsubmissionClaimState is the answer to a claim attempt.
 type txsubmissionClaimState uint8
 
@@ -115,23 +102,21 @@ type txsubmissionClaims struct {
 	mu      sync.Mutex
 	entries map[[32]byte]*txsubmissionClaimEntry
 
-	lease             time.Duration
-	acceptedRetention time.Duration
-	rejectedRetention time.Duration
-	maxEntries        int
-	now               func() time.Time
+	lease      time.Duration
+	retention  time.Duration
+	maxEntries int
+	now        func() time.Time
 	// observe, when set, receives one event per registry decision.
 	observe func(event string, count int)
 }
 
 func newTxsubmissionClaims() *txsubmissionClaims {
 	return &txsubmissionClaims{
-		entries:           make(map[[32]byte]*txsubmissionClaimEntry),
-		lease:             txsubmissionClaimLease,
-		acceptedRetention: txsubmissionClaimAcceptedRetention,
-		rejectedRetention: txsubmissionClaimRejectedRetention,
-		maxEntries:        txsubmissionClaimMaxEntries,
-		now:               time.Now,
+		entries:    make(map[[32]byte]*txsubmissionClaimEntry),
+		lease:      txsubmissionClaimLease,
+		retention:  txsubmissionClaimRetention,
+		maxEntries: txsubmissionClaimMaxEntries,
+		now:        time.Now,
 	}
 }
 
@@ -190,7 +175,7 @@ func (c *txsubmissionClaims) claim(
 }
 
 // makeRoomLocked frees at least one entry and reports whether it did. Expired
-// entries go first, then the retained outcome closest to expiry. In-flight
+// entries go first, then the oldest retained outcome. In-flight
 // claims are never evicted, so a registry full of them frees nothing. Must be
 // called with c.mu held.
 func (c *txsubmissionClaims) makeRoomLocked(now time.Time) bool {
@@ -224,13 +209,53 @@ func (c *txsubmissionClaims) makeRoomLocked(now time.Time) bool {
 	return false
 }
 
-// settle records the outcome of a fetch that conn held the claim for and wakes
-// the peers waiting on it. A claim that expired and was taken over is left
-// alone: the new holder will report its own outcome.
+// take gives conn the claim on id even while another peer holds it. A peer
+// that has waited out its rounds uses it so the forced fetch cannot be
+// deferred again. The displaced holder's waiters are woken, and its late
+// settle is ignored.
+func (c *txsubmissionClaims) take(
+	id [32]byte,
+	conn ouroboros.ConnectionId,
+) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.entries[id]
+	if ok && c.now().Before(entry.expiry) {
+		switch {
+		case entry.done == nil, entry.owner == conn:
+			return
+		}
+	}
+	if ok {
+		if entry.done != nil {
+			close(entry.done)
+			if entry.owner != conn {
+				c.emit(txsubmissionClaimForced, 1)
+			}
+		}
+		delete(c.entries, id)
+	}
+	if len(c.entries) >= c.maxEntries && !c.makeRoomLocked(c.now()) {
+		c.emit(txsubmissionClaimUntracked, 1)
+		return
+	}
+	c.entries[id] = &txsubmissionClaimEntry{
+		owner:  conn,
+		expiry: c.now().Add(c.lease),
+		done:   make(chan struct{}),
+	}
+}
+
+// settle records that conn, which held the claim, got the transaction
+// accepted or found it already applied, and wakes the peers waiting on it. A
+// claim that expired and was taken over is left alone: the new holder will
+// report its own outcome.
 func (c *txsubmissionClaims) settle(
 	id [32]byte,
 	conn ouroboros.ConnectionId,
-	outcome txsubmissionClaimOutcome,
 ) {
 	if c == nil {
 		return
@@ -241,11 +266,7 @@ func (c *txsubmissionClaims) settle(
 	if !ok || entry.done == nil || entry.owner != conn {
 		return
 	}
-	retention := c.acceptedRetention
-	if outcome == txsubmissionClaimOutcomeRejected {
-		retention = c.rejectedRetention
-	}
-	entry.expiry = c.now().Add(retention)
+	entry.expiry = c.now().Add(c.retention)
 	close(entry.done)
 	entry.done = nil
 }
@@ -295,38 +316,51 @@ func (c *txsubmissionClaims) releaseConn(conn ouroboros.ConnectionId) {
 }
 
 // claimTxsubmissionBodies decides which of the offered IDs conn fetches now.
-// An ID that an earlier fetch settled needs no body. An ID another peer is
-// fetching comes back as held so the caller can wait for that peer's outcome
-// rather than drop it. An ID the mempool already holds is still fetched:
-// re-offering a transaction is what keeps it from expiring there.
+// An ID that an earlier fetch settled needs no body, unless the mempool still
+// holds it: re-offering a transaction is what keeps it from expiring there. An
+// ID another peer is fetching comes back as held so the caller can wait for
+// that peer's outcome rather than drop it, and so does every ID after it,
+// because bodies must reach admission in offer order for a dependent to find
+// its parent. IDs in decided are fetched regardless of other claims.
 func (o *Ouroboros) claimTxsubmissionBodies(
 	conn ouroboros.ConnectionId,
 	offered []txsubmission.TxIdAndSize,
+	decided map[[32]byte]struct{},
 ) (fetch, held []txsubmission.TxIdAndSize) {
 	fetch = make([]txsubmission.TxIdAndSize, 0, len(offered))
-	for _, offer := range offered {
-		switch state, _, _ := o.txsubmissionClaims.claim(
-			offer.TxId.TxId,
-			conn,
-		); state {
+	for i, offer := range offered {
+		id := offer.TxId.TxId
+		if _, ok := decided[id]; ok {
+			delete(decided, id)
+			o.txsubmissionClaims.take(id, conn)
+			fetch = append(fetch, offer)
+			continue
+		}
+		state, _, _ := o.txsubmissionClaims.claim(id, conn)
+		switch state {
 		case txsubmissionClaimStateGranted:
 			fetch = append(fetch, offer)
-		case txsubmissionClaimStateHeld:
-			held = append(held, offer)
 		case txsubmissionClaimStateRetained:
-			// Settled by an earlier fetch: nothing to download.
+			if o.mempool != nil &&
+				o.mempool.HasTransaction(hex.EncodeToString(id[:])) {
+				fetch = append(fetch, offer)
+			}
+		case txsubmissionClaimStateHeld:
+			held = append(held, offered[i:]...)
+			o.txsubmissionClaims.emit(txsubmissionClaimDeferred, len(held))
+			return fetch, held
 		}
 	}
-	o.txsubmissionClaims.emit(txsubmissionClaimDeferred, len(held))
-	return fetch, held
+	return fetch, nil
 }
 
 // awaitTxsubmissionClaims waits for the claims other peers hold on deferred
-// IDs and returns those conn must now fetch itself: the holder released its
-// claim, disconnected or ran out its lease. IDs the holder settled are
-// dropped. A peer never waits more than txsubmissionClaimMaxWaitRounds leases
-// on one ID; after that it fetches the body regardless. It reports false when
-// the connection closed first.
+// IDs and returns those conn must now fetch itself, in offer order: the holder
+// released its claim, disconnected or ran out its lease. IDs the holder
+// settled are dropped. An ID after one still being waited on waits with it, to
+// keep offer order. A peer never waits more than
+// txsubmissionClaimMaxWaitRounds leases on one ID; after that it fetches the
+// body regardless. It reports false when the connection closed first.
 func (o *Ouroboros) awaitTxsubmissionClaims(
 	conn ouroboros.ConnectionId,
 	deferred []txsubmission.TxIdAndSize,
@@ -334,35 +368,35 @@ func (o *Ouroboros) awaitTxsubmissionClaims(
 ) (carry []txsubmission.TxIdAndSize, ok bool) {
 	remaining := deferred
 	for round := 0; len(remaining) > 0; round++ {
+		if round >= txsubmissionClaimMaxWaitRounds {
+			return append(carry, remaining...), true
+		}
 		var still []txsubmission.TxIdAndSize
-		for _, offer := range remaining {
-			if round >= txsubmissionClaimMaxWaitRounds {
-				o.txsubmissionClaims.emit(txsubmissionClaimForced, 1)
-				carry = append(carry, offer)
-				continue
-			}
+		for i, offer := range remaining {
 			state, done, wait := o.txsubmissionClaims.claim(
 				offer.TxId.TxId,
 				conn,
 			)
-			switch state {
-			case txsubmissionClaimStateGranted:
+			if state == txsubmissionClaimStateGranted {
 				o.txsubmissionClaims.emit(txsubmissionClaimReclaimed, 1)
 				carry = append(carry, offer)
-			case txsubmissionClaimStateHeld:
-				timer := time.NewTimer(wait)
-				select {
-				case <-done:
-				case <-timer.C:
-				case <-connDone:
-					timer.Stop()
-					return nil, false
-				}
-				timer.Stop()
-				still = append(still, offer)
-			case txsubmissionClaimStateRetained:
-				// The holder settled it while this peer waited.
+				continue
 			}
+			if state == txsubmissionClaimStateRetained {
+				// The holder settled it while this peer waited.
+				continue
+			}
+			timer := time.NewTimer(wait)
+			select {
+			case <-done:
+			case <-timer.C:
+			case <-connDone:
+				timer.Stop()
+				return nil, false
+			}
+			timer.Stop()
+			still = remaining[i:]
+			break
 		}
 		remaining = still
 	}
