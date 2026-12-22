@@ -405,6 +405,22 @@ func utxoRefKey(hash []byte, idx uint32) string {
 	return string(hash) + ":" + strconv.FormatUint(uint64(idx), 10)
 }
 
+// uniqueTxoRefs returns keys without repeats, keeping each key's first
+// position.
+func uniqueTxoRefs(keys []*query.TxoRef) []*query.TxoRef {
+	seen := make(map[string]struct{}, len(keys))
+	out := make([]*query.TxoRef, 0, len(keys))
+	for _, txo := range keys {
+		k := utxoRefKey(txo.GetHash(), txo.GetIndex())
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		out = append(out, txo)
+	}
+	return out
+}
+
 // ReadUtxos
 func (s *queryServiceServer) ReadUtxos(
 	ctx context.Context,
@@ -448,6 +464,9 @@ func (s *queryServiceServer) ReadUtxos(
 	budget := byteBudget{limit: s.utxorpc.config.MaxResponseBytes}
 	resp := &query.ReadUtxosResponse{}
 
+	// The keys name a set of outputs, as in cardano-node's UTxO map query:
+	// a repeated key returns its output once, at its first position.
+	keys = uniqueTxoRefs(keys)
 	// Resolve all requested refs in a single batch, then correlate results
 	// back to each requested key below.
 	refs := make([]models.UtxoId, len(keys))
