@@ -51,6 +51,8 @@ var benchmarkDiscardLogger = slog.New(slog.NewTextHandler(io.Discard, nil))
 
 const storageModeBenchmarkStartSlot = 10000
 
+const storageModeBenchmarkMemTableSize = 256 << 20
+
 const storageModeBenchmarkSkippedInputHash = "e3ca57e8f323265742a8f4e79ff9af884c9ff8719bd4f7788adaea4c33ba07b6"
 
 const storageModeBenchmarkSkippedInputIndex = 3
@@ -2953,14 +2955,16 @@ func BenchmarkBlockBatchProcessingThroughput(b *testing.B) {
 	processedBlocks := 0
 	for b.Loop() {
 		b.StopTimer()
-		db, ledgerState := newBatchBenchmarkLedgerState(b, seedModels)
+		ledgerState, teardown := newIterationBatchBenchmarkLedgerState(
+			b, seedModels,
+		)
 		b.StartTimer()
 		if err := ledgerState.Chain().AddBlocks(context.Background(), batchBlocks); err != nil {
-			_ = dbtest.CloseDatabase(db)
+			_ = teardown()
 			b.Fatal(err)
 		}
 		b.StopTimer()
-		if err := dbtest.CloseDatabase(db); err != nil {
+		if err := teardown(); err != nil {
 			b.Fatal(err)
 		}
 		b.StartTimer()
@@ -2981,14 +2985,16 @@ func BenchmarkRawBlockBatchProcessingThroughput(b *testing.B) {
 	processedBlocks := 0
 	for b.Loop() {
 		b.StopTimer()
-		db, ledgerState := newBatchBenchmarkLedgerState(b, seedModels)
+		ledgerState, teardown := newIterationBatchBenchmarkLedgerState(
+			b, seedModels,
+		)
 		b.StartTimer()
 		if err := ledgerState.Chain().AddRawBlocks(context.Background(), rawBlocks); err != nil {
-			_ = dbtest.CloseDatabase(db)
+			_ = teardown()
 			b.Fatal(err)
 		}
 		b.StopTimer()
-		if err := dbtest.CloseDatabase(db); err != nil {
+		if err := teardown(); err != nil {
 			b.Fatal(err)
 		}
 		b.StartTimer()
@@ -3030,7 +3036,7 @@ func loadBatchProcessingFixture(
 			ID:       uint64(len(seedModels) + 1),
 			Slot:     block.Slot,
 			Hash:     slices.Clone(block.Hash),
-			Number:   0,
+			Number:   ledgerBlock.BlockNumber(),
 			Type:     uint(ledgerBlock.Type()),
 			PrevHash: ledgerBlock.PrevHash().Bytes(),
 			Cbor:     slices.Clone(block.Cbor),
@@ -3205,6 +3211,55 @@ func newBatchBenchmarkLedgerState(
 ) (*database.Database, *LedgerState) {
 	b.Helper()
 
+	return openBatchBenchmarkLedgerState(
+		b, seedModels,
+		func(db *database.Database) UtxoSetWriter {
+			return OpenLiveSetForTest(b, db)
+		},
+	)
+}
+
+// newIterationBatchBenchmarkLedgerState is newBatchBenchmarkLedgerState for a
+// benchmark that builds a fresh ledger every iteration. The testing package
+// keeps a benchmark's temp directories and cleanups until the benchmark ends,
+// and the untimed setup lets b.N grow without bound, so each iteration's set
+// directory and open set would otherwise accumulate on disk and in memory.
+// teardown closes the set and database and removes the directory.
+func newIterationBatchBenchmarkLedgerState(
+	b *testing.B,
+	seedModels []models.Block,
+) (*LedgerState, func() error) {
+	b.Helper()
+
+	dataDir, err := os.MkdirTemp("", "dingo-batch-benchmark-")
+	if err != nil {
+		b.Fatal(err)
+	}
+	var closeSet func() error
+	db, ledgerState := openBatchBenchmarkLedgerState(
+		b, seedModels,
+		func(db *database.Database) UtxoSetWriter {
+			var set UtxoSetWriter
+			set, closeSet = OpenLiveSetAtForTest(b, db, dataDir)
+			return set
+		},
+	)
+	return ledgerState, func() error {
+		return errors.Join(
+			closeSet(),
+			dbtest.CloseDatabase(db),
+			os.RemoveAll(dataDir),
+		)
+	}
+}
+
+func openBatchBenchmarkLedgerState(
+	b *testing.B,
+	seedModels []models.Block,
+	openSet func(*database.Database) UtxoSetWriter,
+) (*database.Database, *LedgerState) {
+	b.Helper()
+
 	db, err := dbtest.NewDatabase(b, &database.Config{DataDir: ""})
 	if err != nil {
 		b.Fatal(err)
@@ -3223,7 +3278,7 @@ func newBatchBenchmarkLedgerState(
 	}
 	ledgerState, err := NewLedgerState(LedgerStateConfig{
 		Database:     db,
-		UtxoSet:      OpenLiveSetForTest(b, db),
+		UtxoSet:      openSet(db),
 		ChainManager: chainManager,
 	})
 	if err != nil {
@@ -3515,11 +3570,7 @@ func loadStorageModeBenchmarkFixture(
 		seedBlocks:    make([]storageModeBenchmarkBlock, 0, maxBlocks),
 		measureBlocks: make([]storageModeBenchmarkBlock, 0, maxBlocks),
 	}
-	fixtureDb, err := dbtest.NewDatabase(b, &database.Config{
-		DataDir:     "",
-		Logger:      benchmarkDiscardLogger,
-		StorageMode: types.StorageModeCore,
-	})
+	fixtureDb, err := newStorageModeBenchmarkDatabase(b, types.StorageModeCore)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -3637,6 +3688,30 @@ func loadStorageModeBenchmarkFixture(
 	return ret
 }
 
+// newStorageModeBenchmarkDatabase opens an in-memory indexer-role database for
+// the storage-mode benchmarks. The fixture is ingested in one transaction, so
+// the blob store needs a memtable larger than dbtest's bounded test default,
+// which caps a single transaction near 2 MiB.
+func newStorageModeBenchmarkDatabase(
+	b *testing.B,
+	mode string,
+) (*database.Database, error) {
+	b.Helper()
+	return dbtest.NewDatabaseWithOptions(b, dbtest.Options{
+		Config: &database.Config{
+			DataDir:     "",
+			Role:        database.RoleIndexer,
+			Logger:      benchmarkDiscardLogger,
+			StorageMode: mode,
+		},
+		Blob: dbtest.StorageProvider{
+			Config: map[string]any{
+				"memTableSize": uint64(storageModeBenchmarkMemTableSize),
+			},
+		},
+	})
+}
+
 func ingestStorageModeBenchmarkBlocks(
 	db *database.Database,
 	blocks []storageModeBenchmarkBlock,
@@ -3693,11 +3768,7 @@ func BenchmarkStorageModeIngest(b *testing.B) {
 			totalTxs := 0
 			for b.Loop() {
 				b.StopTimer()
-				db, err := dbtest.NewDatabase(b, &database.Config{
-					DataDir:     "",
-					Logger:      benchmarkDiscardLogger,
-					StorageMode: mode,
-				})
+				db, err := newStorageModeBenchmarkDatabase(b, mode)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -3752,11 +3823,7 @@ func BenchmarkStorageModeIngestSteadyState(b *testing.B) {
 		b.Run(mode, func(b *testing.B) {
 			b.ReportAllocs()
 
-			db, err := dbtest.NewDatabase(b, &database.Config{
-				DataDir:     "",
-				Logger:      benchmarkDiscardLogger,
-				StorageMode: mode,
-			})
+			db, err := newStorageModeBenchmarkDatabase(b, mode)
 			if err != nil {
 				b.Fatal(err)
 			}
