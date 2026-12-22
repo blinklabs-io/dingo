@@ -652,13 +652,23 @@ func TestBetaResponseLimitChargesOriginalCbor(t *testing.T) {
 		env := newBetaTestEnv(t)
 		out := env.richTx.Outputs()[0].Cbor()
 		require.NotEmpty(t, out)
-		env.h.U.config.MaxResponseBytes = int64(2 * len(out))
 		hash := env.richTx.Hash().Bytes()
+		// A repeated key names one output, so the second item is an output
+		// of the first block.
+		first, err := gledger.NewBlockFromCbor(
+			env.blocks[0].Type, env.blocks[0].Cbor,
+		)
+		require.NoError(t, err)
+		firstTx := first.Transactions()[0]
+		other := firstTx.Hash().Bytes()
+		otherOut := firstTx.Outputs()[0].Cbor()
+		require.NotEmpty(t, otherOut)
+		env.h.U.config.MaxResponseBytes = int64(len(out) + len(otherOut))
 
 		alpha, err := queryconnect.NewQueryServiceClient(
 			env.h.Client, env.url, connect.WithGRPC(),
 		).ReadUtxos(betaCtx(t), connect.NewRequest(&query.ReadUtxosRequest{
-			Keys: []*query.TxoRef{{Hash: hash}, {Hash: hash}},
+			Keys: []*query.TxoRef{{Hash: hash}, {Hash: other}},
 		}))
 		require.NoError(t, err)
 		require.Len(t, alpha.Msg.GetItems(), 2)
@@ -666,7 +676,7 @@ func TestBetaResponseLimitChargesOriginalCbor(t *testing.T) {
 		_, err = betaqueryconnect.NewQueryServiceClient(
 			env.h.Client, env.url, connect.WithGRPC(),
 		).ReadUtxos(betaCtx(t), connect.NewRequest(&betaquery.ReadUtxosRequest{
-			Keys: []*betaquery.TxoRef{{Hash: hash}, {Hash: hash}},
+			Keys: []*betaquery.TxoRef{{Hash: hash}, {Hash: other}},
 		}))
 		require.Equal(t, connect.CodeResourceExhausted, connect.CodeOf(err))
 	})

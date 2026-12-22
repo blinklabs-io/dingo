@@ -60,6 +60,9 @@ func (n *Node) startOgmiosAPI() (bool, error) {
 			lifetime: n.config.LocalStateQueryViewMaxLifetimeDuration(),
 		}
 	}
+	if n.config.cardanoNodeConfig != nil {
+		deps.Genesis = n.config.cardanoNodeConfig
+	}
 	if n.mempool != nil && n.ledgerState != nil && n.eventBus != nil {
 		deps.MempoolMonitor = ogmiosMempool{
 			mempool: n.mempool,

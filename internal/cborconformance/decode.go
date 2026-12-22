@@ -358,6 +358,11 @@ func reencode(era Era, rule string, raw []byte) ([]byte, error) {
 // It returns errUnsupportedRule when there is none.
 func decodeRule(era Era, rule string, raw []byte) ([]byte, error) {
 	if era == EraDijkstra {
+		normalized, err := dijkstraRecordForm(rule, raw)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", rule, err)
+		}
+		raw = normalized
 		if encoded, handled, err := reencodeDijkstra(rule, raw); handled {
 			return encoded, err
 		}

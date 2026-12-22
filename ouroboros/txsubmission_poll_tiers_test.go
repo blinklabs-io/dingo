@@ -169,40 +169,70 @@ func TestTxsubmissionPollTiersRemovePeerFreesSlot(t *testing.T) {
 }
 
 // TestTxSubmissionServerInitParksSlowPeer drives the pull loop over a real
-// session: a peer outside the fast tier must wait out the slow interval
-// between transaction ID requests.
+// session: a peer outside the fast tier must park for the slow interval
+// between transaction ID requests, and the next request must not be sent
+// until that park ends. The clock is frozen so the requested park is exactly
+// the slow interval. Request, park and release events share one ordered
+// channel. The park channel is unbuffered and the test ends the park by
+// sending on it, which completes only when the loop is waiting on it, so a
+// request that arrives instead of the send proves the loop did not wait.
 func TestTxSubmissionServerInitParksSlowPeer(t *testing.T) {
 	t.Parallel()
+
+	type event struct {
+		kind string
+		d    time.Duration
+	}
+	events := make(chan event, 32)
+	next := func(want string) event {
+		t.Helper()
+		// The deadline only turns a hang into a failure; it never decides a
+		// passing outcome.
+		select {
+		case ev := <-events:
+			require.Equal(t, want, ev.kind, "events out of order")
+			return ev
+		case <-time.After(30 * time.Second):
+			t.Fatalf("no %q event", want)
+		}
+		return event{}
+	}
 
 	tiers := newTxsubmissionPollTiers()
 	tiers.slowInterval = 300 * time.Millisecond
 	tiers.maxFast = 0
-	var (
-		mu       sync.Mutex
-		requests []time.Time
-	)
+	tiers.now = (&tiersClock{now: time.Unix(1_000_000, 0)}).Now
+	releasePark := make(chan time.Time) // unbuffered: a send needs a waiting loop
+	var parks atomic.Int32
+	tiers.park = func(d time.Duration) <-chan time.Time {
+		events <- event{kind: "park", d: d}
+		if parks.Add(1) == 1 {
+			return releasePark
+		}
+		// Later parks never end, so the loop stops after the second request.
+		return nil
+	}
 	h := newTxSubmissionRelayHarnessWithOpts(t, txSubmissionRelayHarnessOpts{
-		pollTiersA: tiers,
-		onBlockingNextTxB: func() {
-			mu.Lock()
-			defer mu.Unlock()
-			requests = append(requests, time.Now())
-		},
+		pollTiersA:        tiers,
+		onBlockingNextTxB: func() { events <- event{kind: "request"} },
 	})
 	defer h.close(t)
 
 	addTxSubmissionTestFixtures(t, h.mB, txsubmissionTestFixtures(t)...)
 	require.NoError(t, h.nodeB.txsubmissionClientStart(h.connB.Id()))
 
-	require.Eventually(t, func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		return len(requests) >= 2
-	}, 10*time.Second, 10*time.Millisecond)
-	mu.Lock()
-	gap := requests[1].Sub(requests[0])
-	mu.Unlock()
-	assert.GreaterOrEqual(t, gap, tiers.slowInterval)
+	next("request")
+	park := next("park")
+	assert.Equal(t, tiers.slowInterval, park.d)
+
+	select {
+	case releasePark <- time.Time{}:
+	case ev := <-events:
+		t.Fatalf("%q event before the park was released", ev.kind)
+	case <-time.After(30 * time.Second):
+		t.Fatal("loop is not waiting on the park")
+	}
+	next("request")
 }
 
 // TestTxSubmissionServerInitPromotesPeerThatSuppliesTransactions checks that
