@@ -34,6 +34,37 @@ func TestSplitTxCborViewsDoNotOverwriteAdjacentParts(t *testing.T) {
 	require.Equal(t, []byte{0x41, 0x22}, []byte(witnesses))
 }
 
+func TestSplitTxCborPreservesShortAndIndefiniteArrays(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		input []byte
+	}{
+		{"two parts", []byte{0x82, 0xa0, 0xa0}},
+		{"indefinite", []byte{0x9f, 0xa0, 0xa0, 0xf6, 0xff}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			body, witnesses, err := splitTxCbor(tc.input)
+			require.NoError(t, err)
+			require.Equal(t, []byte{0xa0}, []byte(body))
+			require.Equal(t, []byte{0xa0}, []byte(witnesses))
+		})
+	}
+}
+
+func TestSplitTxCborRejectsMoreThanFourParts(t *testing.T) {
+	t.Parallel()
+	_, _, err := splitTxCbor([]byte{0x85, 0xa0, 0xa0, 0xf5, 0xf6, 0xf6})
+	require.ErrorContains(t, err, "expected 2-4 element tx array, got 5")
+}
+
+func TestSplitTxCborRejectsTruncatedFourPartArray(t *testing.T) {
+	t.Parallel()
+	_, _, err := splitTxCbor([]byte{0x84, 0xa0, 0xa0, 0xf5})
+	require.ErrorContains(t, err, "decode tx as array")
+}
+
 func TestDijkstraBlockTransactionCborPreservesComponents(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
