@@ -1608,14 +1608,15 @@ func (ls *LedgerState) liveUtxosByAddress(
 	addrs []gledger.Address,
 	txn ledgerdb.Txn,
 ) ([]models.Utxo, error) {
-	bodies := make([][]byte, 0, len(addrs))
+	collected := newIndexBodies(len(addrs))
 	for _, addr := range addrs {
 		body, err := addressIndexBody(addr)
 		if err != nil {
 			return nil, fmt.Errorf("address index body: %w", err)
 		}
-		bodies = addIndexBody(bodies, body)
+		collected.add(body)
 	}
+	bodies := collected.bodies
 	utxos, err := utxosByAddressFrom(
 		addrs, 0,
 		func(fn func(*models.Utxo) error) error {
@@ -1781,14 +1782,15 @@ func utxosByAddressInView(
 	v UtxoSetView,
 ) ([]models.Utxo, error) {
 	if idx, ok := v.(UtxoSetIndexedView); ok {
-		bodies := make([][]byte, 0, len(addrs))
+		collected := newIndexBodies(len(addrs))
 		for _, addr := range addrs {
 			body, err := addressIndexBody(addr)
 			if err != nil {
 				return nil, fmt.Errorf("address index body: %w", err)
 			}
-			bodies = addIndexBody(bodies, body)
+			collected.add(body)
 		}
+		bodies := collected.bodies
 		utxos, err := utxosByAddressFrom(
 			addrs, 0,
 			func(fn func(*models.Utxo) error) error {
