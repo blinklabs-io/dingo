@@ -492,82 +492,68 @@ func TestProviderScopesObjectsToDataDirNamespace(t *testing.T) {
 	dataDir := t.TempDir()
 	namespace := "0123456789abcdef0123456789abcdef"
 	require.NoError(t, blob.WriteNamespace(dataDir, namespace))
-	for _, configured := range []string{"configured", "configured/"} {
-		prefix, err := objectPrefix(configured, dataDir)
-		require.NoError(t, err)
-		require.Equal(
-			t,
-			"configured/.dingo-namespaces/"+namespace+"/",
-			prefix,
-		)
-	}
+	prefix, err := objectPrefix("configured/", dataDir)
+	require.NoError(t, err)
+	require.Equal(
+		t,
+		"configured/.dingo-namespaces/"+namespace+"/",
+		prefix,
+	)
 }
 
-func TestIteratorsSkipObjectsNestedBelowPrefix(t *testing.T) {
+func TestProviderRejectsConfiguredPrefixWithoutTrailingSlash(t *testing.T) {
 	t.Parallel()
-	for _, prefix := range []string{"foo", "foo/"} {
-		t.Run(prefix, func(t *testing.T) {
+	namespaced := t.TempDir()
+	require.NoError(t, blob.WriteNamespace(
+		namespaced, "0123456789abcdef0123456789abcdef",
+	))
+	for name, dataDir := range map[string]string{
+		"without namespace": t.TempDir(),
+		"with namespace":    namespaced,
+	} {
+		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			ownKey := []byte("own-key")
-			fake := &fakeS3List{keys: []string{
-				prefix + hex.EncodeToString(ownKey),
-				"fooab/not-hex",
-				"fooab/" + hex.EncodeToString([]byte("sibling")),
-				"foo/nested/" + hex.EncodeToString([]byte("nested")),
-			}}
-			sort.Strings(fake.keys)
-			srv := httptest.NewServer(http.HandlerFunc(fake.handler))
-			defer srv.Close()
-			store := storeOnFake(t, srv)
-			store.prefix = prefix
+			_, err := objectPrefix("configured", dataDir)
+			require.ErrorContains(t, err, `must end in "/"`)
+			require.ErrorContains(t, err, `"configured/"`)
 
-			txn := store.NewTransaction(false)
-			it := store.NewIterator(txn, types.BlobIteratorOptions{})
-			require.NotNil(t, it)
-			it.Rewind()
-			require.True(t, it.Valid())
-			require.Equal(t, ownKey, it.Item().Key())
-			it.Next()
-			require.NoError(t, it.Err())
-			require.False(t, it.Valid())
-			it.Close()
-			require.NoError(t, txn.Rollback())
-
-			keys, err := store.listKeysToFile(types.BlobIteratorOptions{})
+			prefix, err := objectPrefix("", dataDir)
 			require.NoError(t, err)
-			t.Cleanup(func() { keys.Close() })
-			got, valid, err := keys.NextReverse()
+			_, err = NewWithOptions(WithPrefix(prefix))
 			require.NoError(t, err)
-			require.True(t, valid)
-			require.Equal(t, string(ownKey), got)
-			_, valid, err = keys.NextReverse()
-			require.NoError(t, err)
-			require.False(t, valid)
 		})
 	}
 }
 
-func TestIteratorsSkipFlatSiblingObjectsThatAreNotStoreKeys(t *testing.T) {
-	t.Parallel()
-	ownKey := []byte("own-key")
-	fake := &fakeS3List{keys: []string{
-		"foo" + hex.EncodeToString(ownKey),
-		"foo-old" + hex.EncodeToString([]byte("sibling")),
-		"foob" + hex.EncodeToString([]byte("odd")),
-	}}
+// fakeStoreAt serves keys from a fake listing to a store whose prefix comes
+// through WithPrefix, as every construction path sets it.
+func fakeStoreAt(t *testing.T, prefix string, keys ...string) *BlobStoreS3 {
+	t.Helper()
+	fake := &fakeS3List{keys: keys}
 	sort.Strings(fake.keys)
 	srv := httptest.NewServer(http.HandlerFunc(fake.handler))
-	defer srv.Close()
-	store := storeOnFake(t, srv)
-	store.prefix = "foo"
+	t.Cleanup(srv.Close)
+	base := storeOnFake(t, srv)
+	store, err := NewWithOptions(
+		WithBucket(base.bucket),
+		WithPrefix(prefix),
+	)
+	require.NoError(t, err)
+	store.client = base.client
+	return store
+}
 
+// requireOnlyKey asserts that forward iteration and the reverse key listing
+// both yield exactly want.
+func requireOnlyKey(t *testing.T, store *BlobStoreS3, want string) {
+	t.Helper()
 	txn := store.NewTransaction(false)
 	it := store.NewIterator(txn, types.BlobIteratorOptions{})
 	require.NotNil(t, it)
 	it.Rewind()
 	require.NoError(t, it.Err())
 	require.True(t, it.Valid())
-	require.Equal(t, ownKey, it.Item().Key())
+	require.Equal(t, []byte(want), it.Item().Key())
 	it.Next()
 	require.NoError(t, it.Err())
 	require.False(t, it.Valid())
@@ -580,10 +566,59 @@ func TestIteratorsSkipFlatSiblingObjectsThatAreNotStoreKeys(t *testing.T) {
 	got, valid, err := keys.NextReverse()
 	require.NoError(t, err)
 	require.True(t, valid)
-	require.Equal(t, string(ownKey), got)
+	require.Equal(t, want, got)
 	_, valid, err = keys.NextReverse()
 	require.NoError(t, err)
 	require.False(t, valid)
+}
+
+func hexKey(key string) string { return hex.EncodeToString([]byte(key)) }
+
+func TestSegmentPrefixExcludesSiblingAndNestedObjects(t *testing.T) {
+	t.Parallel()
+	store := fakeStoreAt(t, "foo/",
+		"foo/"+hexKey("own-key"),
+		"foo/"+hexKey(immutableObjectPrefix+"own-chunk"),
+		"foo/nested/"+hexKey("nested"),
+		"fooab/not-hex",
+		"fooab/"+hexKey("sibling"),
+		"fooab/"+hexKey(immutableObjectPrefix+"sibling-chunk"),
+		"fooab"+hexKey("flat-sibling"),
+		"foo"+hexKey(immutableObjectPrefix+"flat-chunk"),
+	)
+	requireOnlyKey(t, store, "own-key")
+
+	files, err := store.ListImmutableFiles(context.Background())
+	require.NoError(t, err)
+	require.Equal(
+		t,
+		[]blob.ImmutableObject{{Name: "own-chunk", Size: 1}},
+		files,
+	)
+}
+
+func TestListingsSkipNonCanonicalHexObjectNames(t *testing.T) {
+	t.Parallel()
+	upperKey := strings.ToUpper(hexKey("upper-key"))
+	upperChunk := hexKey(immutableObjectPrefix) +
+		strings.ToUpper(hexKey("upper-chunk"))
+	require.NotEqual(t, hexKey("upper-key"), upperKey)
+	store := fakeStoreAt(t, "foo/",
+		"foo/"+hexKey("own-key"),
+		"foo/"+hexKey(immutableObjectPrefix+"own-chunk"),
+		"foo/"+upperKey,
+		"foo/"+upperChunk,
+		"foo/"+hexKey("odd")+"0",
+	)
+	requireOnlyKey(t, store, "own-key")
+
+	files, err := store.ListImmutableFiles(context.Background())
+	require.NoError(t, err)
+	require.Equal(
+		t,
+		[]blob.ImmutableObject{{Name: "own-chunk", Size: 1}},
+		files,
+	)
 }
 
 func TestLegacyPrefixExcludesNamespacedObjectsFromIterators(t *testing.T) {

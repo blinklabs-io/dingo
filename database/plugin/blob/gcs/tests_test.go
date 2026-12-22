@@ -563,6 +563,37 @@ func TestObjectPrefixScopesKeysToDataDirNamespace(t *testing.T) {
 	require.Equal(t, string(key), decoded)
 }
 
+func TestNewWithOptionsRejectsPrefixWithoutTrailingSlash(t *testing.T) {
+	t.Parallel()
+	for _, prefix := range []string{"foo", "foo/bar"} {
+		store, err := NewWithOptions(WithPrefix(prefix))
+		require.ErrorContains(t, err, `must end in "/"`)
+		require.ErrorContains(t, err, prefix+"/")
+		require.Nil(t, store)
+	}
+	for _, prefix := range []string{"", "foo/"} {
+		_, err := NewWithOptions(WithPrefix(prefix))
+		require.NoError(t, err)
+	}
+}
+
+func TestExternalKeyRejectsUppercaseHex(t *testing.T) {
+	t.Parallel()
+	store, err := NewWithOptions(WithPrefix("foo/"))
+	require.NoError(t, err)
+	lower := hex.EncodeToString([]byte("upper-key"))
+	key, err := store.externalKey("foo/" + lower)
+	require.NoError(t, err)
+	require.Equal(t, "upper-key", key)
+	_, err = store.externalKey("foo/" + strings.ToUpper(lower))
+	require.Error(t, err)
+	require.False(t, store.isImmutableObject(
+		"foo/" + strings.ToUpper(
+			hex.EncodeToString([]byte(immutableObjectPrefix+"chunk")),
+		),
+	))
+}
+
 func TestLegacyPrefixExcludesNamespacedObjects(t *testing.T) {
 	t.Parallel()
 	store, err := NewWithOptions()

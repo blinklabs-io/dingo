@@ -8713,20 +8713,21 @@ usage. Reverse readers validate that each record fits the remaining spool and
 that its prefix and trailer lengths agree before allocating the key. Malformed
 spool records terminate iteration with an error instead of yielding a key.
 
-S3 has two prefix input forms with deliberately different compatibility
-contracts. `New` normalizes a non-empty prefix parsed from
+Cloud object names are the store prefix followed by the lowercase hex of the
+key, so a non-empty prefix must be a path segment ending in `/`. With a bare
+prefix `foo`, the object `fooab0c...` would be both key `ab0c...` of that store
+and key `0c...` of a store at `fooab`. S3 `New` normalizes a prefix parsed from
 `s3://<bucket>/<prefix>` to end in `/`, so `s3://bucket/foo` produces object
-names such as `foo/<hex-key>`. `WithPrefix`, used by the `plugins.storage`
-config `prefix` field, preserves the configured value verbatim: `foo` produces
-`foo<hex-key>`, while `foo/` produces `foo/<hex-key>`. An empty prefix in either
-form adds nothing. Keeping the option form literal preserves the object-key
-layout of existing deployments.
-Iterators and key listings skip any object whose name is not even-length hex
-after the store prefix, so a literal prefix `foo` never reads or fails on a
-sibling `fooab/...` or `foo-old...` object. A flat sibling prefix whose
-remainder is valid hex, such as `fooab<hex-key>` beside `foo`, names the same
-object as a `foo` key and cannot be told apart; give stores sharing a bucket
-prefixes that end in `/`.
+names such as `foo/<hex-key>`. `WithPrefix` on S3 and GCS, which the S3
+`plugins.storage` config `prefix` field uses, does not normalize: a non-empty
+value without a trailing `/` fails store construction with an error asking for
+the `/`, because appending it silently would hide objects already written under
+the bare prefix. An empty prefix adds nothing.
+Iterators, key listings, and ImmutableDB object listings skip any object whose
+name after the store prefix is not lowercase even-length hex, such as a
+namespace directory below the prefix. An uppercase-hex name decodes to a key
+whose lookup would address a different object, so it is skipped too on S3; on
+GCS a name that is not a lowercase hex key fails the listing.
 
 ```mermaid
 flowchart LR

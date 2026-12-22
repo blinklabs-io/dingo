@@ -83,20 +83,35 @@ func readBlobBodyWithLimit(r io.Reader, maxBytes int64) ([]byte, error) {
 }
 
 // storeKey returns the store key encoded in an object name. This store only
-// writes even-length hex after its prefix, so any other name belongs to
-// something else sharing the bucket -- a namespace directory, or a sibling
-// prefix that merely starts with this one, such as fooab/ beside foo -- and
-// reports false rather than failing the listing.
+// writes lowercase hex after its prefix, so any other name, such as a
+// namespace directory below the prefix, belongs to something else sharing the
+// bucket and reports false rather than failing the listing. Uppercase hex
+// decodes to the same key but is not the object fullKey names for it, so a
+// lookup of the decoded key would miss it.
 func (d *BlobStoreS3) storeKey(fullObjectKey string) (string, bool) {
 	encoded, ok := strings.CutPrefix(fullObjectKey, d.prefix)
 	if !ok {
 		return "", false
 	}
 	raw, err := hex.DecodeString(encoded)
-	if err != nil {
+	if err != nil || hex.EncodeToString(raw) != encoded {
 		return "", false
 	}
 	return string(raw), true
+}
+
+// validatePrefix rejects a non-empty object prefix that does not end in "/".
+// Object names are the prefix followed by hex, so a bare prefix "foo" cannot
+// tell its own key "ab0c..." from key "0c..." of a store at "fooab".
+func validatePrefix(prefix string) error {
+	if prefix != "" && !strings.HasSuffix(prefix, "/") {
+		return fmt.Errorf(
+			"s3 blob: object prefix %q must end in \"/\"; use %q",
+			prefix,
+			prefix+"/",
+		)
+	}
+	return nil
 }
 
 // s3Txn stages S3 operations until commit. Commit applies the staged object
@@ -161,6 +176,9 @@ func NewWithOptions(opts ...BlobStoreS3OptionFunc) (*BlobStoreS3, error) {
 	// Apply options
 	for _, opt := range opts {
 		opt(db)
+	}
+	if err := validatePrefix(db.prefix); err != nil {
+		return nil, err
 	}
 
 	// Set defaults (no side effects)
