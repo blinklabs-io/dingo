@@ -21,6 +21,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/ledgerdb/dbadapter"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/ledger/eras"
+	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	olocalstatequery "github.com/blinklabs-io/gouroboros/protocol/localstatequery"
 	"github.com/stretchr/testify/require"
@@ -167,4 +168,66 @@ func TestQueryShelleyGetProposalsReadsOnlyTheSelectedProposalsVotes(
 	require.Len(t, proposals, 1)
 	require.Equal(t, id, proposals[0].Id)
 	require.Equal(t, drepVoteMap(voter, models.VoteYes), proposals[0].DRepVotes)
+}
+
+// GetProposals writes its proposal list with the ledger's length rule: a
+// definite header up to 23 proposals and an indefinite one above, as
+// cardano-node does.
+func TestQueryShelleyGetProposalsListUsesLedgerLengthHeader(t *testing.T) {
+	t.Parallel()
+	for _, n := range []int{ledgerLengthThreshold, ledgerLengthThreshold + 1} {
+		db := newTestDB(t)
+		ls := newPoolDistr2Ledger(t, db)
+		require.NoError(t, seedDB(t, db).SetEpoch(
+			200, 2, nil, nil, nil, nil, eras.ConwayEraDesc.Id, 1, 100, nil,
+		))
+		ls.currentEpoch = models.Epoch{EpochId: 2, StartSlot: 200}
+		ls.publishSnapshotsLocked()
+		var first *models.GovernanceProposal
+		for i := range n {
+			proposal := seedProposalAt(t, db, byte(0x10+i), 100)
+			if first == nil {
+				first = proposal
+			}
+		}
+
+		got, err := ls.Query(t.Context(), shelleyLeafQuery(
+			&olocalstatequery.ShelleyGetProposalsQuery{
+				ActionIds: cbor.NewSetType([]lcommon.GovActionId{}, true),
+			},
+		), QueryPoint{})
+		require.NoError(t, err)
+		wire := encodeReply(t, got)
+		require.Equal(t, byte(0x81), wire[0])
+		if n > ledgerLengthThreshold {
+			require.Equalf(t, byte(0x9f), wire[1],
+				"%d proposals need an indefinite header", n)
+			require.Equal(t, byte(0xff), wire[len(wire)-1])
+		} else {
+			require.Equalf(t, byte(0x80|n), wire[1],
+				"%d proposals keep a definite header", n)
+		}
+		// ProposalsResult decodes the reply's one-element wrapper itself.
+		var decoded olocalstatequery.ProposalsResult
+		_, err = cbor.Decode(wire, &decoded)
+		require.NoError(t, err)
+		require.Len(t, decoded, n)
+
+		// A filter naming one proposal answers a one-element list, as the
+		// gouroboros result encodes it.
+		id, err := lcommon.NewGovActionId(first.TxHash, first.ActionIndex)
+		require.NoError(t, err)
+		filter := []lcommon.GovActionId{id}
+		got, err = ls.Query(t.Context(), shelleyLeafQuery(
+			&olocalstatequery.ShelleyGetProposalsQuery{
+				ActionIds: cbor.NewSetType(filter, true),
+			},
+		), QueryPoint{})
+		require.NoError(t, err)
+		direct, err := ls.queryShelleyGetProposals(
+			t.Context(), filter, QueryPoint{}, nil,
+		)
+		require.NoError(t, err)
+		require.Equal(t, encodeReply(t, direct), encodeReply(t, got))
+	}
 }
