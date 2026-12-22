@@ -1598,6 +1598,42 @@ func (ls *LedgerState) utxosByAddress(
 	)
 }
 
+// liveUtxosByAddress returns the outputs paid to any of addrs as txn sees the
+// live UTxO set. It reads the set's output index, so its cost follows the
+// outputs filed under the addresses' index bodies, not the size of the set,
+// and walks every live output only while the set has no complete index.
+// Both reads see txn's set snapshot under the batches committed at its pin,
+// so the answer is one state of the set whichever read serves it.
+func (ls *LedgerState) liveUtxosByAddress(
+	addrs []gledger.Address,
+	txn ledgerdb.Txn,
+) ([]models.Utxo, error) {
+	bodies := make([][]byte, 0, len(addrs))
+	for _, addr := range addrs {
+		body, err := addressIndexBody(addr)
+		if err != nil {
+			return nil, fmt.Errorf("address index body: %w", err)
+		}
+		bodies = addIndexBody(bodies, body)
+	}
+	utxos, err := utxosByAddressFrom(
+		addrs, 0,
+		func(fn func(*models.Utxo) error) error {
+			return ls.scanLive(
+				txn, bodies, false, nil,
+				func(u models.Utxo) (bool, error) {
+					return false, fn(&u)
+				},
+			)
+		},
+	)
+	if !errors.Is(err, ErrUtxoSetNotIndexed) &&
+		!errors.Is(err, ErrUtxoSetUnserved) {
+		return utxos, err
+	}
+	return ls.utxosByAddress(addrs, 0, txn)
+}
+
 // utxosByAddressFrom returns up to limit outputs each yields that pay to one
 // of addrs.
 func utxosByAddressFrom(

@@ -4539,7 +4539,11 @@ the same snapshot, skipping each output the point changed and matching its
 restored CBOR against the bodies instead, so a pinned `GetUTxOByAddress` reads
 only the outputs filed under each address's index body rather than every
 output of the set. A store without a complete index returns
-`ErrAddressIndexUnavailable` and the query walks the view instead.
+`ErrAddressIndexUnavailable` and the query walks the view instead. An
+unpinned `GetUTxOByAddress`, including one on a session acquired at the
+volatile tip, reads the same index from the set snapshot its transaction
+pins, under the batches committed at that pin, and walks every live output
+only while the index is incomplete.
 
 ### Ledger state in the LedgerDB
 

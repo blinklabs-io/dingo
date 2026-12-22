@@ -3086,11 +3086,7 @@ func (ls *LedgerState) queryShelleyUtxoByAddress(
 	} else if at.pinned() {
 		return nil, ErrUtxoAsOfUnavailable
 	} else {
-		utxos, err = ls.utxosByAddress(
-			addrs,
-			0,
-			txn,
-		)
+		utxos, err = ls.liveUtxosByAddress(addrs, txn)
 	}
 	if err != nil {
 		return nil, err
