@@ -3981,7 +3981,8 @@ which the MCP governance state reads through the ledger's `LedgerDB`.
 
 Governance proposals and votes are computed from the writes
 `SetGovernanceProposal`, `ClearGovernanceProposalRatification`,
-`SetGovernanceVote` and `DeleteGovernanceVotesForDrep` make. A proposal write
+`SetGovernanceVote`, `DeleteGovernanceVotesForDrep` and
+`DeleteGovernanceVotesForPools` make. A proposal write
 merges into the existing row as the upsert does: the base fields and a
 non-empty action CBOR replace the stored ones, a lifecycle field the write
 sets replaces the stored one and one it leaves unset is kept, and the added
@@ -4192,6 +4193,7 @@ its live votes' voter type, credential tag, credential and value), for the same
 reason: a vote changed within the epoch keeps only its latest value, so
 GetGovState, GetProposals and GetRatifyState take its boundary value from this
 list and read it as of the slot before the boundary only for a row without one.
+The snapshot is read after the boundary's pool reap, so a vote the Dijkstra reap soft-deleted at the boundary slot is absent from it; GetProposals applies the same rule to an SPO vote row it reads directly and omits one whose `deleted_slot` is at or before the epoch's start slot. Any other vote is omitted only when its `deleted_slot` is before the start slot, since a ledger-state import or a DRep deregistration in the block at the start slot stamps the start slot on a vote the epoch began with.
 The proposal action bodies complete the staged enact state. A ledger-state
 import writes the imported pulser's DRep and pool distributions (the pool
 distribution marked `spo_distribution_delegated`, as the ledger's), its DRep
@@ -12323,6 +12325,9 @@ no such entry predates the v22 journal: it is returned with its row's values whe
 effect at or before `slot`, and left out otherwise, since a vote replaced
 before the journal after `slot` has no record of its value there.
 
+`DeleteGovernanceVotesForPools` soft-deletes the votes of the pools a Dijkstra
+boundary reaps from the proposals still open in the ended epoch, with the
+entries described next.
 `DeleteGovernanceVotesForDrep` journals a deletion entry (`deleted` true, the
 deleted vote's value, `transition_slot` the deletion slot, no `tx_hash`) for
 each vote it soft-deletes. Deletion entries are not casts: the restore of a
