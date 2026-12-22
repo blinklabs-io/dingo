@@ -1119,6 +1119,8 @@ type AsOf struct {
 	changed map[Ref][]byte
 	// indexer is the store's, for matching restored outputs to index bodies.
 	indexer Indexer
+	// agg is the store's, for moving its running sums back to the point.
+	agg Aggregator
 }
 
 // AsOf opens a view of the set as of point. A point at or past the tip sees
@@ -1148,7 +1150,7 @@ func (s *Store) AsOf(point ocommon.Point) (*AsOf, error) {
 			release()
 		}
 	}()
-	a, err := asOfIn(txn, point, s.indexer)
+	a, err := asOfIn(txn, point, s.indexer, s.agg)
 	if err != nil {
 		return nil, err
 	}
@@ -1162,6 +1164,7 @@ func asOfIn(
 	txn *badger.Txn,
 	point ocommon.Point,
 	indexer Indexer,
+	agg Aggregator,
 ) (*AsOf, error) {
 	if err := checkBootstrapComplete(txn); err != nil {
 		return nil, err
@@ -1181,6 +1184,7 @@ func asOfIn(
 		txn:     txn,
 		changed: changed,
 		indexer: indexer,
+		agg:     agg,
 		release: txn.Discard,
 	}, nil
 }
@@ -1287,6 +1291,83 @@ func (a *AsOf) EachIndexed(bodies [][]byte, fn func(Output) error) error {
 	}
 	for _, o := range restored {
 		if err := fn(o); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ErrNoAggregator reports a read of running sums from a store that keeps
+// none.
+var ErrNoAggregator = errors.New("badgerutxo: the store keeps no running sums")
+
+// EachSum calls fn for every non-zero running sum as of the view's point, in
+// key order, until fn returns an error. The snapshot's sums describe its own
+// outputs, so each output the point changed moves them back: the snapshot's
+// state of it is taken out and the restored one put in. Its cost follows the
+// number of sums and of outputs changed since the point, not the size of the
+// set. It returns ErrNoAggregator when the store keeps no running sums.
+func (a *AsOf) EachSum(fn func(key []byte, amount uint64) error) error {
+	if a.agg == nil {
+		return ErrNoAggregator
+	}
+	sums := make(map[string]int64)
+	opts := badger.DefaultIteratorOptions
+	opts.Prefix = []byte{AggTag}
+	it := a.txn.NewIterator(opts)
+	for it.Rewind(); it.Valid(); it.Next() {
+		item := it.Item()
+		var n uint64
+		if err := item.Value(func(v []byte) error {
+			n = binary.BigEndian.Uint64(v)
+			return nil
+		}); err != nil {
+			it.Close()
+			return err
+		}
+		//nolint:gosec // lovelace fits in int64
+		sums[string(item.Key()[1:])] = int64(n)
+	}
+	it.Close()
+	move := func(cbor []byte, sign int64) {
+		key, amount, ok := a.agg(cbor)
+		if !ok || amount == 0 {
+			return
+		}
+		//nolint:gosec // lovelace fits in int64
+		sums[string(key)] += sign * int64(amount)
+	}
+	for r, past := range a.changed {
+		item, err := a.txn.Get(utxoKey(r))
+		switch {
+		case errors.Is(err, badger.ErrKeyNotFound):
+		case err != nil:
+			return err
+		default:
+			if err := item.Value(func(v []byte) error {
+				move(v, -1)
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
+		if past != nil {
+			move(past, 1)
+		}
+	}
+	keys := make([]string, 0, len(sums))
+	for k, n := range sums {
+		if n < 0 {
+			return fmt.Errorf("badgerutxo: sum %x is negative at the point", k)
+		}
+		if n > 0 {
+			keys = append(keys, k)
+		}
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		n := uint64(sums[k]) //nolint:gosec // checked non-negative
+		if err := fn([]byte(k), n); err != nil {
 			return err
 		}
 	}

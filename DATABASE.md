@@ -4062,7 +4062,12 @@ sums and reward rows, as the transaction sees them while the set's tip is at
 or before the snapshot slot. Once the set has moved past it, they are answered
 from the journals: accounts, pools, pending credits and the post-snapshot
 credits as a rollback to the snapshot slot would leave them, and UTxO stake
-and pointer sums from the outputs `Store.AsOf` shows live there. A credential
+and pointer sums as the outputs `Store.AsOf` shows live there hold them.
+`AsOf.EachSum` reads those sums from the view's snapshot of the running sums,
+taking out each output changed after the slot and putting back its state at
+the slot, so the read costs the number of sums and of changed outputs rather
+than a walk of every live output; a store without running sums falls back to
+that walk. A credential
 counts when its account is active and delegated at the snapshot slot (less the
 delegations to a pool reaped at the boundary when SNAP follows enactment, so a
 pool reaped there has no delegators), and its stake is its UTxO stake, the stake at pointer addresses

@@ -1598,6 +1598,15 @@ func (a asOfView) EachIndexedUtxo(
 	return err
 }
 
+// EachSum implements ledger.UtxoSetSums as of the view's point.
+func (a asOfView) EachSum(fn func(key []byte, lovelace uint64) error) error {
+	err := a.v.EachSum(fn)
+	if errors.Is(err, badgerutxo.ErrNoAggregator) {
+		return fmt.Errorf("%w: %w", ledger.ErrUtxoSetUnserved, err)
+	}
+	return err
+}
+
 func (a asOfView) Close() { a.v.Close() }
 
 // EachSum implements ledger.UtxoSetSums.

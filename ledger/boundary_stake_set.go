@@ -75,8 +75,8 @@ type boundaryStake struct {
 	// outputs take effect at their context slot.
 	leios  bool
 	epochs []models.Epoch
-	// sums holds every stake sum as of slot, read from the outputs live
-	// then, for a past boundary.
+	// sums holds every stake sum as of slot, as the outputs live
+	// then hold it, for a past boundary.
 	sums     map[string]uint64
 	postSnap map[string]uint64
 	// pastReads holds readPast's reads by slot, for a past boundary.
@@ -464,7 +464,7 @@ func (b *boundaryStake) delegations() ([]boundaryDelegation, error) {
 	return out, nil
 }
 
-// pastSums reads every stake sum as of slot from the outputs live then.
+// pastSums reads every stake sum as of slot, as the outputs live then hold it.
 func (b *boundaryStake) pastSums() (map[string]uint64, error) {
 	if b.sums != nil {
 		return b.sums, nil
@@ -483,8 +483,38 @@ func (b *boundaryStake) pastSums() (map[string]uint64, error) {
 		return nil, err
 	}
 	defer view.Close()
+	sums, err := b.pastSumsOf(view)
+	if err != nil {
+		return nil, err
+	}
+	if b.leios {
+		if err := b.adjustSums(sums); err != nil {
+			return nil, err
+		}
+	}
+	b.sums = sums
+	return sums, nil
+}
+
+// pastSumsOf reads every stake sum of view. A view that keeps the set's
+// running sums answers from them, which costs the number of sums and of
+// outputs changed since its point; walking every output it holds, the
+// fallback, costs the size of the set.
+func (b *boundaryStake) pastSumsOf(
+	view UtxoSetView,
+) (map[string]uint64, error) {
 	sums := make(map[string]uint64)
-	err = view.EachUtxo(func(_ []byte, _ uint32, cbor []byte) error {
+	if s, ok := view.(UtxoSetSums); ok {
+		err := s.EachSum(func(key []byte, lovelace uint64) error {
+			sums[string(key)] = lovelace
+			return nil
+		})
+		if !errors.Is(err, ErrUtxoSetUnserved) {
+			return sums, err
+		}
+		clear(sums)
+	}
+	err := view.EachUtxo(func(_ []byte, _ uint32, cbor []byte) error {
 		if err := b.ctx.Err(); err != nil {
 			return err
 		}
@@ -498,16 +528,7 @@ func (b *boundaryStake) pastSums() (map[string]uint64, error) {
 		sums[string(key)] += lovelace
 		return nil
 	})
-	if err != nil {
-		return nil, err
-	}
-	if b.leios {
-		if err := b.adjustSums(sums); err != nil {
-			return nil, err
-		}
-	}
-	b.sums = sums
-	return sums, nil
+	return sums, err
 }
 
 func (b *boundaryStake) utxoStake(

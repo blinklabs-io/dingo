@@ -99,3 +99,74 @@ func TestSumsFollowEveryChangeRollbackAndRebuild(t *testing.T) {
 	bootstrap(t, s, point(5, 5), out(4, 4), out(5, 5))
 	requireSums(t, s)
 }
+
+// TestAsOfEachSumMatchesTheOutputsAtThePoint keeps the running sums a view
+// as of an earlier point reports equal to a recomputation over the outputs
+// live at that point, through random batches that add, spend and replace
+// outputs after it.
+func TestAsOfEachSumMatchesTheOutputsAtThePoint(t *testing.T) {
+	t.Parallel()
+	rng := rand.New(rand.NewPCG(11, 3))
+	s, err := badgerutxo.Open(t.TempDir(), badgerutxo.WithAggregator(testAgg))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	bootstrap(t, s, point(1, 1), out(1, 0), out(2, 1), out(4, 2))
+	points := []ocommon.Point{point(1, 1)}
+	for i := 2; i <= 20; i++ {
+		var live []badgerutxo.Ref
+		require.NoError(t, s.Each(func(o badgerutxo.Output) error {
+			live = append(live, o.Ref)
+			return nil
+		}))
+		var c badgerutxo.Change
+		for _, r := range live {
+			if rng.IntN(3) == 0 {
+				c.Removed = append(c.Removed, r)
+			}
+		}
+		c.Added = append(c.Added, out(byte(i), uint32(rng.IntN(5))))
+		if len(live) > 0 {
+			c.Added = append(c.Added, badgerutxo.Output{
+				Ref: live[0], Cbor: []byte{byte(rng.IntN(256)), byte(i)},
+			})
+		}
+		tip := point(uint64(i*10), byte(i))
+		c.Point = tip
+		_, err := s.ApplyBatch(&tip, []badgerutxo.Change{c})
+		require.NoError(t, err)
+		points = append(points, tip)
+	}
+	for _, p := range points {
+		v, err := s.AsOf(p)
+		require.NoError(t, err)
+		want := map[string]uint64{}
+		require.NoError(t, v.Each(func(o badgerutxo.Output) error {
+			if k, n, ok := testAgg(o.Cbor); ok {
+				want[string(k)] += n
+			}
+			return nil
+		}))
+		got := map[string]uint64{}
+		var keys []string
+		require.NoError(t, v.EachSum(func(k []byte, n uint64) error {
+			got[string(k)] = n
+			keys = append(keys, string(k))
+			return nil
+		}))
+		v.Close()
+		require.Equal(t, want, got, "sums as of slot %d", p.Slot)
+		require.IsIncreasing(t, keys)
+	}
+}
+
+func TestAsOfEachSumWithoutAnAggregator(t *testing.T) {
+	t.Parallel()
+	s := open(t, t.TempDir())
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	bootstrap(t, s, point(10, 0x01), out(0xAA, 0))
+	v, err := s.AsOf(point(10, 0x01))
+	require.NoError(t, err)
+	defer v.Close()
+	err = v.EachSum(func([]byte, uint64) error { return nil })
+	require.ErrorIs(t, err, badgerutxo.ErrNoAggregator)
+}
