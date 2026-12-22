@@ -610,15 +610,17 @@ func (e *Engine) recheckRoundEligibility(
 	}
 	// With the outputs in the live set, the rollback counter says whether a
 	// rollback ran since the round began, and the credentials a rollback
-	// restored no longer appear among the registration events. The host
-	// lists the accounts those rollbacks undid, and they are rechecked with
-	// the credentials of the events. When it cannot list them all, every
-	// credential with an output is rechecked, a batch of outputs at a time.
+	// restored no longer appear among the registration events. A rollback
+	// txn sees staged has not moved the counter yet, so it counts as well.
+	// The host lists the accounts those rollbacks undid, and they are
+	// rechecked with the credentials of the events. When it cannot list them
+	// all, which it cannot while a rollback is staged, every credential with
+	// an output is rechecked, a batch of outputs at a time.
 	seq, err := e.rewardRollbackSeq(txn)
 	if err != nil {
 		return 0, 0, err
 	}
-	fullPass := seq != cursorSeq
+	fullPass := seq != cursorSeq || e.host.RewardRollbackStaged(txn)
 	if fullPass {
 		// The host may name the credentials whose accounts the rollbacks
 		// undid, which are the only ones a rollback can have changed.

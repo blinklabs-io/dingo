@@ -2791,10 +2791,11 @@ per-pool round it applies, whether or not a rollback ran, and the set's
 registration history answers it. A node whose live set serves the
 outputs ignores the list: the cursor's `rollback_seq` and `captured_slot`
 fields (additive to the version-2 record) tell the boundary whether a rollback
-ran since the round began. When one did, the boundary rechecks the credentials
-the set's `mrbacct:` lists name for the rollbacks since, or every credential
-with an output when a list is missing or the boundary's transaction sees a
-staged rollback, whose accounts no list names yet.
+ran since the round began. A rollback the boundary's transaction sees staged
+has not moved `mrbseq` yet and counts as one too. When one did, the boundary
+rechecks the credentials the set's `mrbacct:` lists name for the rollbacks
+since, or every credential with an output when a list is missing or a rollback
+is staged, whose accounts no list names yet.
 
 **Pending reward stake inputs.** An `S` row of kind 2 marks a mark snapshot
 whose `reward_stake_input` rows the set holds only in part, and is valued with

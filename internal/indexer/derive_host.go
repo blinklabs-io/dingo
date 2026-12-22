@@ -137,6 +137,10 @@ func (deriveHost) RewardRollbackSeq(ledgerdb.Txn) (uint64, error) {
 	return 0, nil
 }
 
+func (deriveHost) RewardRollbackStaged(ledgerdb.Txn) bool {
+	return false
+}
+
 func (deriveHost) RewardRolledBackCredentials(
 	ledgerdb.Txn,
 	uint64,

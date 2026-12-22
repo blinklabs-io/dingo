@@ -77,11 +77,8 @@ func (h engineHost) StagePoolBoundary(
 	txn ledgerdb.Txn,
 	newEpoch, boundarySlot uint64,
 ) {
-	h.ls.stagePoolBoundary(
-		txn,
-		newEpoch,
-		boundarySlot,
-	) //nolint:contextcheck // the set applies after commit, under the ledger lifecycle context
+	// The set applies after commit, under the ledger lifecycle context.
+	h.ls.stagePoolBoundary(txn, newEpoch, boundarySlot) //nolint:contextcheck
 }
 
 func (h engineHost) QueueRewardCreditCompaction(ctx context.Context) {
@@ -133,6 +130,17 @@ func (h engineHost) RewardRollbackSeq(txn ledgerdb.Txn) (uint64, error) {
 	return r.RewardRollbackSeq()
 }
 
+// RewardRollbackStaged reports whether any batch txn sees staged a rollback,
+// which moves the set's counter only once the set applies it.
+func (h engineHost) RewardRollbackStaged(txn ledgerdb.Txn) bool {
+	for _, o := range h.ls.stagedOps(txn) {
+		if o.rollbackTo != nil {
+			return true
+		}
+	}
+	return false
+}
+
 func (h engineHost) RewardRolledBackCredentials(
 	txn ledgerdb.Txn,
 	after uint64,
@@ -144,10 +152,8 @@ func (h engineHost) RewardRolledBackCredentials(
 	// The set lists the accounts of the rollbacks it applied. A rollback
 	// txn sees staged has not reached it, and the accounts that rollback
 	// restores are not listed.
-	for _, o := range h.ls.stagedOps(txn) {
-		if o.rollbackTo != nil {
-			return nil, false, nil
-		}
+	if h.RewardRollbackStaged(txn) {
+		return nil, false, nil
 	}
 	return r.RewardRolledBackCredentials(after)
 }
