@@ -19,10 +19,10 @@ import (
 	"fmt"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/event"
-	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	"github.com/stretchr/testify/require"
@@ -88,6 +88,48 @@ func awaitBand(
 	return done
 }
 
+// The tests that park a waiter run inside a synctest bubble. synctest.Wait
+// returns only once every goroutine in the bubble is durably blocked, so the
+// waiter is then known to be parked in its poll loop rather than not yet
+// scheduled, and a result channel that is still empty is empty because the
+// wait has not returned. The bubble's clock moves only when everything is
+// blocked, so settleBand advances it past a poll interval and the waiter is
+// guaranteed to have re-evaluated the hold against the state set before it.
+
+// settleBand lets the waiter park and then run at least one poll after the
+// caller's last state change.
+func settleBand() {
+	synctest.Wait()
+	time.Sleep(2 * eagernessPollInterval)
+	synctest.Wait()
+}
+
+// requireBandHeld fails unless the waiter has polled the current state and
+// is still parked.
+func requireBandHeld(t *testing.T, done <-chan error, msg string) {
+	t.Helper()
+	settleBand()
+	select {
+	case err := <-done:
+		t.Fatalf("%s: wait returned %v", msg, err)
+	default:
+	}
+}
+
+// requireBandReleased returns the wait's result once it has polled the
+// current state, failing if it is still parked.
+func requireBandReleased(t *testing.T, done <-chan error, msg string) error {
+	t.Helper()
+	settleBand()
+	select {
+	case err := <-done:
+		return err
+	default:
+		t.Fatal(msg)
+		return nil
+	}
+}
+
 // The hold must agree with the plausibility bound the admission path applies,
 // or a released header would still be rejected (or pended) and the wait would
 // only have delayed the disconnect.
@@ -131,39 +173,45 @@ func TestCatchUpBandHoldMatchesPlausibilityBound(t *testing.T) {
 func TestAwaitCatchUpBandParksUntilHeaderAdmissible(t *testing.T) {
 	t.Parallel()
 
-	var applied atomic.Uint64
-	applied.Store(bandLocal)
-	reference := uint64(bandLocal + 2)
-	cs := newBandSelector(t, reference, &applied)
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-	conn := newTestConnectionId(2)
-	const block = bandLocal + 2*bandK + 4 // past reference+K
+	synctest.Test(t, func(t *testing.T) {
+		var applied atomic.Uint64
+		applied.Store(bandLocal)
+		reference := uint64(bandLocal + 2)
+		cs := newBandSelector(t, reference, &applied)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		conn := newTestConnectionId(2)
+		const block = bandLocal + 2*bandK + 4 // past reference+K
 
-	done := awaitBand(cs, ctx, conn, block)
-	testutil.RequireNoReceive(t, done, 350*time.Millisecond,
-		"a header past reference+K must wait for the applied tip")
+		done := awaitBand(cs, ctx, conn, block)
+		requireBandHeld(t, done,
+			"a header past reference+K must wait for the applied tip")
 
-	// A selector call that takes the write lock must not queue behind the wait.
-	setDone := make(chan struct{})
-	go func() {
-		cs.SetLocalTip(bandChain().tip(bandLocal))
-		close(setDone)
-	}()
-	testutil.RequireReceive(t, setDone, 5*time.Second,
-		"the wait must not hold the selector lock")
+		// A selector call that takes the write lock must not queue behind the wait.
+		setDone := make(chan struct{})
+		go func() {
+			cs.SetLocalTip(bandChain().tip(bandLocal))
+			close(setDone)
+		}()
+		synctest.Wait()
+		select {
+		case <-setDone:
+		default:
+			t.Fatal("the wait must not hold the selector lock")
+		}
 
-	// The reference is now stale, but the header is still past localTip+2K.
-	applied.Store(bandLocal + 3)
-	testutil.RequireNoReceive(t, done, 350*time.Millisecond,
-		"a held connection must stay held after its reference goes stale")
+		// The reference is now stale, but the header is still past localTip+2K.
+		applied.Store(bandLocal + 3)
+		requireBandHeld(t, done,
+			"a held connection must stay held after its reference goes stale")
 
-	applied.Store(block - 2*bandK)
-	require.NoError(t, testutil.RequireReceive(t, done, 10*time.Second,
-		"the wait must end once the header is admissible"))
-	require.Equal(t, PeerTipUpdateAccepted,
-		cs.PreparePeerTipAdmissionDisposition(bandUpdate(block)),
-		"the released header must meet the ordinary bound")
+		applied.Store(block - 2*bandK)
+		require.NoError(t, requireBandReleased(t, done,
+			"the wait must end once the header is admissible"))
+		require.Equal(t, PeerTipUpdateAccepted,
+			cs.PreparePeerTipAdmissionDisposition(bandUpdate(block)),
+			"the released header must meet the ordinary bound")
+	})
 }
 
 func TestAwaitCatchUpBandReturnsAtOnceWhenNotHeld(t *testing.T) {
@@ -203,14 +251,22 @@ func TestAwaitCatchUpBandReturnsAtOnceWhenNotHeld(t *testing.T) {
 func TestAwaitCatchUpBandStopsOnCancel(t *testing.T) {
 	t.Parallel()
 
-	cs := newBandSelector(t, bandLocal+2, nil)
-	ctx, cancel := context.WithCancel(t.Context())
-	done := awaitBand(cs, ctx, newTestConnectionId(2), bandLocal+2*bandK+4)
-	testutil.RequireNoReceive(t, done, 250*time.Millisecond,
-		"the connection must be parked before it is cancelled")
-	cancel()
-	require.ErrorIs(t, testutil.RequireReceive(t, done, 5*time.Second,
-		"cancel must release the wait"), context.Canceled)
+	synctest.Test(t, func(t *testing.T) {
+		cs := newBandSelector(t, bandLocal+2, nil)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := awaitBand(cs, ctx, newTestConnectionId(2), bandLocal+2*bandK+4)
+		requireBandHeld(t, done,
+			"the connection must be parked before it is cancelled")
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			require.ErrorIs(t, err, context.Canceled)
+		default:
+			t.Fatal("cancel must release the wait")
+		}
+	})
 }
 
 // A fabricated chain far past the band is never adopted: waiting records
@@ -320,15 +376,17 @@ func bandReferencePeer(t *testing.T, cs *ChainSelector) ouroboros.ConnectionId {
 func TestAwaitCatchUpBandReleasesWhenReferencePeerLeaves(t *testing.T) {
 	t.Parallel()
 
-	cs := newBandSelector(t, bandLocal+2, nil)
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-	done := awaitBand(cs, ctx, newTestConnectionId(2), bandLocal+2*bandK+4)
-	testutil.RequireNoReceive(t, done, 250*time.Millisecond,
-		"the connection must be parked before its reference leaves")
-	cs.RemovePeer(bandReferencePeer(t, cs))
-	require.NoError(t, testutil.RequireReceive(t, done, 5*time.Second,
-		"the wait must re-derive the reference and release"))
+	synctest.Test(t, func(t *testing.T) {
+		cs := newBandSelector(t, bandLocal+2, nil)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := awaitBand(cs, ctx, newTestConnectionId(2), bandLocal+2*bandK+4)
+		requireBandHeld(t, done,
+			"the connection must be parked before its reference leaves")
+		cs.RemovePeer(bandReferencePeer(t, cs))
+		require.NoError(t, requireBandReleased(t, done,
+			"the wait must re-derive the reference and release"))
+	})
 }
 
 // A rollback on the reference connection while another connection is parked
@@ -337,31 +395,33 @@ func TestAwaitCatchUpBandReleasesWhenReferencePeerLeaves(t *testing.T) {
 func TestAwaitCatchUpBandHeldAcrossReferenceRollback(t *testing.T) {
 	t.Parallel()
 
-	var applied atomic.Uint64
-	applied.Store(bandLocal)
-	cs := newBandSelector(t, bandLocal+2, &applied)
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-	const block = bandLocal + 2*bandK + 4
-	done := awaitBand(cs, ctx, newTestConnectionId(2), block)
-	testutil.RequireNoReceive(t, done, 250*time.Millisecond,
-		"the connection must be parked before the rollback")
+	synctest.Test(t, func(t *testing.T) {
+		var applied atomic.Uint64
+		applied.Store(bandLocal)
+		cs := newBandSelector(t, bandLocal+2, &applied)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		const block = bandLocal + 2*bandK + 4
+		done := awaitBand(cs, ctx, newTestConnectionId(2), block)
+		requireBandHeld(t, done,
+			"the connection must be parked before the rollback")
 
-	rollback := bandChain().tip(bandLocal - 2)
-	cs.HandlePeerRollbackEvent(event.Event{Data: PeerRollbackEvent{
-		ConnectionId: bandReferencePeer(t, cs),
-		Point:        rollback.Point,
-		Tip:          rollback,
-	}})
-	testutil.RequireNoReceive(t, done, 350*time.Millisecond,
-		"a header past localTip+2K must stay parked after the rollback")
+		rollback := bandChain().tip(bandLocal - 2)
+		cs.HandlePeerRollbackEvent(event.Event{Data: PeerRollbackEvent{
+			ConnectionId: bandReferencePeer(t, cs),
+			Point:        rollback.Point,
+			Tip:          rollback,
+		}})
+		requireBandHeld(t, done,
+			"a header past localTip+2K must stay parked after the rollback")
 
-	applied.Store(block - 2*bandK)
-	require.NoError(t, testutil.RequireReceive(t, done, 10*time.Second,
-		"the wait must end once the header is admissible"))
-	require.Equal(t, PeerTipUpdateAccepted,
-		cs.PreparePeerTipAdmissionDisposition(bandUpdate(block)),
-		"the released header must meet the ordinary bound")
+		applied.Store(block - 2*bandK)
+		require.NoError(t, requireBandReleased(t, done,
+			"the wait must end once the header is admissible"))
+		require.Equal(t, PeerTipUpdateAccepted,
+			cs.PreparePeerTipAdmissionDisposition(bandUpdate(block)),
+			"the released header must meet the ordinary bound")
+	})
 }
 
 // A local rollback while a connection is parked moves its reference past the
@@ -370,24 +430,26 @@ func TestAwaitCatchUpBandHeldAcrossReferenceRollback(t *testing.T) {
 func TestAwaitCatchUpBandHeldAcrossLocalRollback(t *testing.T) {
 	t.Parallel()
 
-	var applied atomic.Uint64
-	applied.Store(bandLocal)
-	cs := newBandSelector(t, bandLocal+2, &applied)
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-	const block = bandLocal + 2*bandK + 4
-	done := awaitBand(cs, ctx, newTestConnectionId(2), block)
-	testutil.RequireNoReceive(t, done, 250*time.Millisecond,
-		"the connection must be parked before the local rollback")
+	synctest.Test(t, func(t *testing.T) {
+		var applied atomic.Uint64
+		applied.Store(bandLocal)
+		cs := newBandSelector(t, bandLocal+2, &applied)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		const block = bandLocal + 2*bandK + 4
+		done := awaitBand(cs, ctx, newTestConnectionId(2), block)
+		requireBandHeld(t, done,
+			"the connection must be parked before the local rollback")
 
-	applied.Store(bandLocal - bandK - 1)
-	testutil.RequireNoReceive(t, done, 350*time.Millisecond,
-		"a header past the catch-up bound must stay parked after a local rollback")
+		applied.Store(bandLocal - bandK - 1)
+		requireBandHeld(t, done,
+			"a header past the catch-up bound must stay parked after a local rollback")
 
-	applied.Store(block - 2*bandK)
-	require.NoError(t, testutil.RequireReceive(t, done, 10*time.Second,
-		"the wait must end once the header is admissible"))
-	require.Equal(t, PeerTipUpdateAccepted,
-		cs.PreparePeerTipAdmissionDisposition(bandUpdate(block)),
-		"the released header must meet the ordinary bound")
+		applied.Store(block - 2*bandK)
+		require.NoError(t, requireBandReleased(t, done,
+			"the wait must end once the header is admissible"))
+		require.Equal(t, PeerTipUpdateAccepted,
+			cs.PreparePeerTipAdmissionDisposition(bandUpdate(block)),
+			"the released header must meet the ordinary bound")
+	})
 }
