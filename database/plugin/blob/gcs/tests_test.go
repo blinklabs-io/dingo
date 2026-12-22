@@ -568,6 +568,7 @@ func TestNewWithOptionsRejectsPrefixWithoutTrailingSlash(t *testing.T) {
 	for _, prefix := range []string{"foo", "foo/bar"} {
 		store, err := NewWithOptions(WithPrefix(prefix))
 		require.ErrorContains(t, err, `must end in "/"`)
+		require.ErrorContains(t, err, "after renaming any objects")
 		require.ErrorContains(t, err, prefix+"/")
 		require.Nil(t, store)
 	}

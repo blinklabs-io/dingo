@@ -106,7 +106,11 @@ func (d *BlobStoreS3) storeKey(fullObjectKey string) (string, bool) {
 func validatePrefix(prefix string) error {
 	if prefix != "" && !strings.HasSuffix(prefix, "/") {
 		return fmt.Errorf(
-			"s3 blob: object prefix %q must end in \"/\"; use %q",
+			"s3 blob: object prefix %q must end in \"/\"; use %q, "+
+				"after renaming any objects already stored as %s<hex-key> "+
+				"to %s<hex-key>",
+			prefix,
+			prefix+"/",
 			prefix,
 			prefix+"/",
 		)

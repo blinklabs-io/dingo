@@ -515,6 +515,7 @@ func TestProviderRejectsConfiguredPrefixWithoutTrailingSlash(t *testing.T) {
 			t.Parallel()
 			_, err := objectPrefix("configured", dataDir)
 			require.ErrorContains(t, err, `must end in "/"`)
+			require.ErrorContains(t, err, "after renaming any objects")
 			require.ErrorContains(t, err, `"configured/"`)
 
 			prefix, err := objectPrefix("", dataDir)

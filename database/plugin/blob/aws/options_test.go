@@ -48,6 +48,7 @@ func TestNewWithOptionsRejectsPrefixWithoutTrailingSlash(t *testing.T) {
 			require.Error(t, err)
 			require.Nil(t, store)
 			require.ErrorContains(t, err, `must end in "/"`)
+			require.ErrorContains(t, err, "after renaming any objects")
 			require.ErrorContains(t, err, prefix+"/")
 		})
 	}

@@ -8722,7 +8722,10 @@ names such as `foo/<hex-key>`. `WithPrefix` on S3 and GCS, which the S3
 `plugins.storage` config `prefix` field uses, does not normalize: a non-empty
 value without a trailing `/` fails store construction with an error asking for
 the `/`, because appending it silently would hide objects already written under
-the bare prefix. An empty prefix adds nothing.
+the bare prefix. A store configured without a blob namespace wrote objects as
+`foo<hex-key>`; before setting `foo/`, rename each of them to `foo/<hex-key>`,
+or the store opens empty. Namespaced stores already use `foo/`. An empty prefix
+adds nothing.
 Iterators, key listings, and ImmutableDB object listings skip any object whose
 name after the store prefix is not lowercase even-length hex, such as a
 namespace directory below the prefix. An uppercase-hex name decodes to a key

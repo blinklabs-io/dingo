@@ -163,7 +163,11 @@ func (d *BlobStoreGCS) externalKey(key string) (string, error) {
 func validatePrefix(prefix string) error {
 	if prefix != "" && !strings.HasSuffix(prefix, "/") {
 		return fmt.Errorf(
-			"gcs blob: object prefix %q must end in \"/\"; use %q",
+			"gcs blob: object prefix %q must end in \"/\"; use %q, "+
+				"after renaming any objects already stored as %s<hex-key> "+
+				"to %s<hex-key>",
+			prefix,
+			prefix+"/",
 			prefix,
 			prefix+"/",
 		)
