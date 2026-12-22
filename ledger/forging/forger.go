@@ -5736,8 +5736,13 @@ func buildLeiosEB(
 }
 
 func validLeiosTransactionHash(hash string) bool {
-	raw, err := hex.DecodeString(hash)
-	return err == nil && len(raw) == 32
+	if len(hash) != 64 {
+		return false
+	}
+	// The decoded bytes are discarded; keep them on the stack.
+	var raw [32]byte
+	_, err := hex.Decode(raw[:], []byte(hash))
+	return err == nil
 }
 
 func validLeiosTransactionReference(tx MempoolTransaction) bool {
