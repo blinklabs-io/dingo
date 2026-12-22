@@ -36,6 +36,9 @@ type Server struct {
 	tls        apiconfig.EffectiveTLS
 	origins    []string
 	newSession func() session
+	// health answers GET /health and counts the sessions it reports. Nil
+	// answers 404.
+	health *health
 	// heartbeat delivers the WebSocket ping ticks; nil selects a ticker at
 	// the default interval.
 	heartbeat <-chan time.Time
@@ -62,6 +65,7 @@ func (s *Server) Start(ctx context.Context) error {
 		cancel:          cancel,
 		drained:         make(chan struct{}),
 		newSession:      s.newSession,
+		health:          s.health,
 		heartbeat:       s.heartbeat,
 		maxRequestBytes: s.maxRequestBytes,
 
@@ -106,6 +110,7 @@ type transport struct {
 	handler    http.Handler
 	cancel     context.CancelFunc
 	newSession func() session
+	health     *health
 	heartbeat  <-chan time.Time
 	// maxRequestBytes is Server.maxRequestBytes.
 	maxRequestBytes int64
@@ -124,6 +129,18 @@ func (t *transport) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (t *transport) serve(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/health" && t.health != nil {
+		switch r.Method {
+		case http.MethodGet:
+			t.health.serve(w, r)
+		case http.MethodOptions:
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.Header().Set("Allow", "GET, OPTIONS")
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+		return
+	}
 	if r.URL.Path != "/" {
 		http.NotFound(w, r)
 		return
@@ -159,7 +176,10 @@ func (t *transport) serveHTTPRPC(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
+	defer t.health.sessionStarted()()
+	t.health.messageReceived()
 	s := t.newSession().forHTTP()
+	s.unrouted = t.health.messageUnrouted
 	if s.release != nil {
 		defer s.release()
 	}

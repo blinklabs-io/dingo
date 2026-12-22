@@ -64,7 +64,10 @@ provides pluggable storage and client interfaces.
   network queries (`queryNetwork/tip`, `queryNetwork/blockHeight`,
   `queryNetwork/startTime`) answer from the same ledger state, and
   `queryNetwork/genesisConfiguration` from the node's genesis files for
-  `byron`, `shelley`, `alonzo`, `conway` and `dijkstra`.
+  `byron`, `shelley`, `alonzo`, `conway` and `dijkstra`. `GET /health`
+  returns the Ogmios health report for the ledger tip: `200` when the tip was
+  within a minute of the wall clock as it arrived, `202` while syncing, and
+  `500` when the ledger cannot be read. Its `version` is Dingo's.
 - **Dingo contributors:** [development guide](docs/development.md), [local
   DevNet](docs/devnet.md), [benchmarks and profiling](docs/benchmarks.md),
   [architecture](ARCHITECTURE.md), [database design](DATABASE.md), and [plugin
