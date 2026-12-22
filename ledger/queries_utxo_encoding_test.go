@@ -54,6 +54,23 @@ func utxoEncodingCases() []utxoEncodingCase {
 			p1 + "a1416103"
 		ledgerValue = "821a000f4240a2" + p1 + "a1416103" + p2 +
 			"a2426130024162" + "01"
+		// Byte string heads one size longer than needed. The ledger keeps
+		// the address, datum hash and Plutus script as bytes and writes them
+		// with minimal heads; the inline datum and the native script inside
+		// a reference keep their bytes.
+		longAddr = "59001d60" + strings.Repeat("aa", lcommon.AddressHashSize)
+		longHash = "590020" + strings.Repeat("dd", 32)
+		// The inline datum 42 in a tag 24 byte string, with long heads on
+		// the option's kind and the byte string.
+		longInlineDatum = "821801d818590002182a"
+		// A native script whose key hash has a long head inside a reference
+		// script whose own tag and byte string heads are long.
+		longNativeScript = "82008200" + "59001c" + strings.Repeat("33", 28)
+		longScript       = "d90018590023" + longNativeScript
+		longScriptWant   = "d8185823" + longNativeScript
+		// A Plutus V2 script reference whose script bytes have a long head.
+		longPlutusScript = "d81848" + "8202590003" + "4e4d01"
+		plutusScript     = "d81846" + "8202434e4d01"
 	)
 	return []utxoEncodingCase{
 		{
@@ -90,6 +107,28 @@ func utxoEncodingCases() []utxoEncodingCase {
 			name:   "map form with reference script",
 			stored: "a300" + addr + "011a000f424003" + script,
 			want:   "a300" + addr + "011a000f424003" + script,
+		},
+		{
+			name:   "array with long address and datum hash heads",
+			stored: "83" + longAddr + "1a000f4240" + longHash,
+			want:   "83" + addr + "1a000f4240" + hash,
+		},
+		{
+			name:   "map form with long address and datum hash heads",
+			stored: "a300" + longAddr + "011a000f4240028200" + longHash,
+			want:   "83" + addr + "1a000f4240" + hash,
+		},
+		{
+			name: "map form with long inline datum and script heads",
+			stored: "a400" + longAddr + "011a000f424002" + longInlineDatum +
+				"03" + longScript,
+			want: "a400" + addr + "011a000f424002" + inlineDatum + "03" +
+				longScriptWant,
+		},
+		{
+			name:   "map form with long plutus script head",
+			stored: "a300" + longAddr + "011a000f424003" + longPlutusScript,
+			want:   "a300" + addr + "011a000f424003" + plutusScript,
 		},
 		{
 			name:   "shelley output",
