@@ -38,10 +38,11 @@ const (
 	// retained outcomes are evicted, and a claim that finds no room is
 	// granted untracked.
 	txsubmissionClaimMaxEntries = 16384
-	// txsubmissionClaimMaxWaitRounds bounds how many times a peer waits out
-	// other peers' claims on the same transaction before it fetches the body
-	// anyway.
-	txsubmissionClaimMaxWaitRounds = 3
+	// txsubmissionClaimMaxWait bounds how long a peer waits for other peers'
+	// claims on the transactions it offered before it fetches the bodies
+	// anyway. It is a deadline, not a count of wake-ups: a holder that settles
+	// claims one by one is making progress and must not trip it.
+	txsubmissionClaimMaxWait = 3 * txsubmissionClaimLease
 )
 
 // Events the registry reports to the claims counter.
@@ -104,6 +105,7 @@ type txsubmissionClaims struct {
 
 	lease      time.Duration
 	retention  time.Duration
+	maxWait    time.Duration
 	maxEntries int
 	now        func() time.Time
 	// observe, when set, receives one event per registry decision.
@@ -115,6 +117,7 @@ func newTxsubmissionClaims() *txsubmissionClaims {
 		entries:    make(map[[32]byte]*txsubmissionClaimEntry),
 		lease:      txsubmissionClaimLease,
 		retention:  txsubmissionClaimRetention,
+		maxWait:    txsubmissionClaimMaxWait,
 		maxEntries: txsubmissionClaimMaxEntries,
 		now:        time.Now,
 	}
@@ -358,45 +361,48 @@ func (o *Ouroboros) claimTxsubmissionBodies(
 // IDs and returns those conn must now fetch itself, in offer order: the holder
 // released its claim, disconnected or ran out its lease. IDs the holder
 // settled are dropped. An ID after one still being waited on waits with it, to
-// keep offer order. A peer never waits more than
-// txsubmissionClaimMaxWaitRounds leases on one ID; after that it fetches the
-// body regardless. It reports false when the connection closed first.
+// keep offer order. Once the registry's wait budget is spent, every ID still
+// held is returned regardless, and one already settled is still dropped. It
+// reports false when the connection closed first.
 func (o *Ouroboros) awaitTxsubmissionClaims(
 	conn ouroboros.ConnectionId,
 	deferred []txsubmission.TxIdAndSize,
 	connDone <-chan struct{},
 ) (carry []txsubmission.TxIdAndSize, ok bool) {
+	claims := o.txsubmissionClaims
+	if claims == nil {
+		return deferred, true
+	}
+	deadline := time.Now().Add(claims.maxWait)
 	remaining := deferred
-	for round := 0; len(remaining) > 0; round++ {
-		if round >= txsubmissionClaimMaxWaitRounds {
-			return append(carry, remaining...), true
-		}
+	for len(remaining) > 0 {
+		left := time.Until(deadline)
 		var still []txsubmission.TxIdAndSize
 		for i, offer := range remaining {
-			state, done, wait := o.txsubmissionClaims.claim(
-				offer.TxId.TxId,
-				conn,
-			)
-			if state == txsubmissionClaimStateGranted {
-				o.txsubmissionClaims.emit(txsubmissionClaimReclaimed, 1)
+			state, done, wait := claims.claim(offer.TxId.TxId, conn)
+			switch {
+			case state == txsubmissionClaimStateGranted:
+				claims.emit(txsubmissionClaimReclaimed, 1)
 				carry = append(carry, offer)
-				continue
-			}
-			if state == txsubmissionClaimStateRetained {
+			case state == txsubmissionClaimStateRetained:
 				// The holder settled it while this peer waited.
-				continue
-			}
-			timer := time.NewTimer(wait)
-			select {
-			case <-done:
-			case <-timer.C:
-			case <-connDone:
+			case left <= 0:
+				carry = append(carry, offer)
+			default:
+				timer := time.NewTimer(min(wait, left))
+				select {
+				case <-done:
+				case <-timer.C:
+				case <-connDone:
+					timer.Stop()
+					return nil, false
+				}
 				timer.Stop()
-				return nil, false
+				still = remaining[i:]
 			}
-			timer.Stop()
-			still = remaining[i:]
-			break
+			if still != nil {
+				break
+			}
 		}
 		remaining = still
 	}

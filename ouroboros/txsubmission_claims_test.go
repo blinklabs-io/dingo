@@ -15,7 +15,9 @@
 package ouroboros
 
 import (
+	"log/slog"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -443,4 +445,94 @@ func TestTxSubmissionServerInitRefreshesRetainedTransactionInMempool(
 		}
 		return true
 	}, 10*time.Second, 10*time.Millisecond)
+}
+
+func TestAwaitTxsubmissionClaimsKeepsWaitingWhileHolderSettles(t *testing.T) {
+	t.Parallel()
+	c, _ := newTestClaims(20)
+	c.maxWait = 5 * time.Second
+	o := &Ouroboros{txsubmissionClaims: c}
+	me, holder := claimsTestConn(1), claimsTestConn(2)
+	ids := make([][32]byte, 8)
+	for i := range ids {
+		ids[i] = claimsTestID(byte(i + 1))
+		c.claim(ids[i], holder)
+	}
+	go func() {
+		for _, id := range ids {
+			time.Sleep(20 * time.Millisecond)
+			c.settle(id, holder)
+		}
+	}()
+
+	carry, ok := o.awaitTxsubmissionClaims(
+		me,
+		claimsTestOffers(ids...),
+		make(chan struct{}),
+	)
+	require.True(t, ok)
+	assert.Empty(t, carry,
+		"a holder settling one by one is progress, not a reason to force")
+}
+
+func TestAwaitTxsubmissionClaimsForcesWhatIsStillHeldAfterTheBudget(
+	t *testing.T,
+) {
+	t.Parallel()
+	c, _ := newTestClaims(10)
+	c.maxWait = 100 * time.Millisecond
+	o := &Ouroboros{txsubmissionClaims: c}
+	me, holder := claimsTestConn(1), claimsTestConn(2)
+	stuck, settled := claimsTestID(1), claimsTestID(2)
+	c.claim(stuck, holder)
+	c.claim(settled, holder)
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		c.settle(settled, holder)
+	}()
+
+	carry, ok := o.awaitTxsubmissionClaims(
+		me,
+		claimsTestOffers(stuck, settled),
+		make(chan struct{}),
+	)
+	require.True(t, ok)
+	assert.Equal(t, claimsTestOffers(stuck), carry,
+		"the stuck ID is forced; the settled one is not fetched")
+}
+
+// TestTxSubmissionServerInitReleasesRejectedTransactionForOtherPeers checks
+// that a rejected copy does not hide the transaction from other peers: its ID
+// does not cover the witnesses, so another peer's copy may be valid.
+func TestTxSubmissionServerInitReleasesRejectedTransactionForOtherPeers(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	claims := newTxsubmissionClaims()
+	fixtures := txsubmissionTestFixtures(t)
+	rejected := fixtures[0]
+	logBuf := &lockedBuffer{}
+	logger := slog.New(slog.NewJSONHandler(logBuf, nil))
+	h := newTxSubmissionRelayHarnessWithOpts(t, txSubmissionRelayHarnessOpts{
+		logger: logger,
+		validatorA: txsubmissionSelectiveRejectingValidator{
+			rejectedHash: rejected.hash,
+		},
+		claimsA: claims,
+	})
+	defer h.close(t)
+
+	addTxSubmissionTestFixtures(t, h.mB, rejected)
+	require.NoError(t, h.nodeB.txsubmissionClientStart(h.connB.Id()))
+
+	require.Eventually(t, func() bool {
+		return strings.Contains(logBuf.String(), "failed to add tx")
+	}, 10*time.Second, 10*time.Millisecond)
+	other := claimsTestConn(9)
+	require.Eventually(t, func() bool {
+		state, _, _ := claims.claim(rejected.txId.TxId, other)
+		return state == txsubmissionClaimStateGranted
+	}, 10*time.Second, 10*time.Millisecond,
+		"another peer must be able to fetch its own copy of the transaction")
 }
