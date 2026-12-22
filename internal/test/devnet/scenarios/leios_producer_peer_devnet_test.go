@@ -62,7 +62,13 @@ func TestLeiosEndorserBlockProducerToPeer(t *testing.T) {
 	ctl, err := devnet.NewNodeControl(t.Logf)
 	require.NoError(t, err)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	// An endorser block exists only when a txpump burst overflows the ranking
+	// block, and its certificate can be included only by the next ranking
+	// block, at least the protocol's minimum gap after the announcement. At
+	// this spec's active-slot coefficient that successor is late enough for
+	// roughly one endorser block in three, so the scenario needs several of
+	// them after txpump starts.
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 	defer cancel()
 	observers := devnet.StartObservers(
 		ctx,

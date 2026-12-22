@@ -92,7 +92,11 @@ the configurator. On `--accelerated` all-Dingo runs, `run-tests.sh` sets
 `TXPUMP_USERS` so txpump skips `genesis.1`, which funds the Conway governance
 scenario's deposits and fees. Limiting each round to one transaction prevents txpump from
 immediately building an unconfirmed dependency chain that can be invalidated by
-an early fork. txpump starts only after every node in the active profile is
+an early fork. `--leios` is the exception: it submits 20 transactions per round
+(`DEVNET_TXPUMP_TX_COUNT`), holds outputs for 60 slots, and its spec limits
+ranking-block bodies to 2048 bytes. The forger fills a ranking block before an
+endorser block, so only a burst that overflows the ranking block makes a
+producer build an endorser block. txpump starts only after every node in the active profile is
 healthy. Outputs created by a submitted transaction remain unavailable to txpump
 for 600 slots on canonical runs. `--accelerated` selects 100 slots (50 seconds
 at the accelerated slot length), allowing further rounds within the scenario
