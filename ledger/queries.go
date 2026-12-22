@@ -878,13 +878,22 @@ type eraBoundData struct {
 }
 
 // queryAnytime answers the hard-fork combinator's QueryAnytime, which asks
-// about one era whatever the current one is.
+// about one era whatever the current one is. The era index must name an era
+// in the network's era list: the reference node decodes it against that list
+// and closes the connection for any other index, as for an era-tagged block
+// query, so it is an error here rather than an era not yet entered.
 func (ls *LedgerState) queryAnytime(
 	ctx context.Context,
 	query *olocalstatequery.AnytimeQuery,
 	txn ledgerdb.Txn,
 	transitionInfo *hardfork.TransitionInfo,
 ) (any, error) {
+	if eras.GetEraById(query.Era) == nil {
+		return nil, fmt.Errorf(
+			"anytime query for era index %d, which is not in the era list",
+			query.Era,
+		)
+	}
 	switch q := query.Query.(type) {
 	case *olocalstatequery.AnytimeEraStartQuery:
 		return ls.queryEraStart(ctx, query.Era, txn, transitionInfo)
