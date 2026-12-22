@@ -315,7 +315,7 @@ func TestQueryStakePoolState_FutureParamsAndBlsKey(t *testing.T) {
 	entry := got[gledger.PoolId(pool)]
 	require.Equal(t, uint64(1_000_000), entry.Pledge, "in effect")
 	require.NotNil(t, entry.BlsKey)
-	require.Equal(t, repeatedBytes(96, 0x66), entry.BlsKey.Key.PublicKey)
+	require.Equal(t, repeatedBytes(96, 0x66), entry.BlsKey.Key)
 	require.Equal(t, uint64(0), entry.BlsKey.RegisteredIn)
 	require.NotNil(t, entry.FutureStakePoolParams)
 	require.Equal(t, uint64(2_000_000), entry.FutureStakePoolParams.Pledge)
