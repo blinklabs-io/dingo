@@ -398,14 +398,15 @@ func (v walkCountingView) EachUtxo(
 	return v.UtxoSetView.EachUtxo(fn)
 }
 
-func (v walkCountingView) EachSum(
+func (v walkCountingView) EachSumContext(
+	ctx context.Context,
 	fn func(key []byte, lovelace uint64) error,
 ) error {
-	s, ok := v.UtxoSetView.(UtxoSetSums)
+	s, ok := v.UtxoSetView.(UtxoSetPastSums)
 	if !ok {
 		return fmt.Errorf("view keeps no sums: %w", ErrUtxoSetUnserved)
 	}
-	return s.EachSum(fn)
+	return s.EachSumContext(ctx, fn)
 }
 
 // TestBoundaryStakePastSlotReadsTheSetsSums checks that the UTxO stake of a

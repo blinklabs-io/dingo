@@ -16,6 +16,7 @@ package badgerutxo
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -1306,8 +1307,13 @@ var ErrNoAggregator = errors.New("badgerutxo: the store keeps no running sums")
 // outputs, so each output the point changed moves them back: the snapshot's
 // state of it is taken out and the restored one put in. Its cost follows the
 // number of sums and of outputs changed since the point, not the size of the
-// set. It returns ErrNoAggregator when the store keeps no running sums.
-func (a *AsOf) EachSum(fn func(key []byte, amount uint64) error) error {
+// set. It returns ErrNoAggregator when the store keeps no running sums, and
+// ctx's error once ctx is cancelled, whether it is still reconstructing the
+// sums or handing them out.
+func (a *AsOf) EachSum(
+	ctx context.Context,
+	fn func(key []byte, amount uint64) error,
+) error {
 	if a.agg == nil {
 		return ErrNoAggregator
 	}
@@ -1316,6 +1322,10 @@ func (a *AsOf) EachSum(fn func(key []byte, amount uint64) error) error {
 	opts.Prefix = []byte{AggTag}
 	it := a.txn.NewIterator(opts)
 	for it.Rewind(); it.Valid(); it.Next() {
+		if err := ctx.Err(); err != nil {
+			it.Close()
+			return err
+		}
 		item := it.Item()
 		var n uint64
 		if err := item.Value(func(v []byte) error {
@@ -1338,6 +1348,9 @@ func (a *AsOf) EachSum(fn func(key []byte, amount uint64) error) error {
 		sums[string(key)] += sign * int64(amount)
 	}
 	for r, past := range a.changed {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		item, err := a.txn.Get(utxoKey(r))
 		switch {
 		case errors.Is(err, badger.ErrKeyNotFound):
@@ -1355,6 +1368,9 @@ func (a *AsOf) EachSum(fn func(key []byte, amount uint64) error) error {
 			move(past, 1)
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	keys := make([]string, 0, len(sums))
 	for k, n := range sums {
 		if n < 0 {
@@ -1366,6 +1382,9 @@ func (a *AsOf) EachSum(fn func(key []byte, amount uint64) error) error {
 	}
 	slices.Sort(keys)
 	for _, k := range keys {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		n := uint64(sums[k]) //nolint:gosec // checked non-negative
 		if err := fn([]byte(k), n); err != nil {
 			return err

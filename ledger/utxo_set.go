@@ -1681,6 +1681,18 @@ type UtxoSetSums interface {
 	EachSum(fn func(key []byte, lovelace uint64) error) error
 }
 
+// UtxoSetPastSums is implemented by a view of the set at a past point that
+// can move the set's running sums back to that point. EachSumContext calls fn
+// for every non-zero sum as of the point, in key order, and stops once ctx is
+// cancelled, including while it reconstructs the sums before the first call.
+// A view whose set keeps no sums returns ErrUtxoSetUnserved.
+type UtxoSetPastSums interface {
+	EachSumContext(
+		ctx context.Context,
+		fn func(key []byte, lovelace uint64) error,
+	) error
+}
+
 // LivePointerStakes implements types.LiveUtxoSource: the lovelace at each
 // pointer position as the ledger transaction writing in meta sees the live
 // UTxO set.

@@ -507,8 +507,8 @@ func (b *boundaryStake) pastSumsOf(
 		return nil, err
 	}
 	sums := make(map[string]uint64)
-	if s, ok := view.(UtxoSetSums); ok {
-		err := s.EachSum(func(key []byte, lovelace uint64) error {
+	if s, ok := view.(UtxoSetPastSums); ok {
+		err := s.EachSumContext(b.ctx, func(key []byte, lovelace uint64) error {
 			if err := b.ctx.Err(); err != nil {
 				return err
 			}

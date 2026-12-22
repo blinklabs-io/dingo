@@ -15,6 +15,7 @@
 package badgerutxo_test
 
 import (
+	"context"
 	"math/rand/v2"
 	"testing"
 
@@ -148,7 +149,7 @@ func TestAsOfEachSumMatchesTheOutputsAtThePoint(t *testing.T) {
 		}))
 		got := map[string]uint64{}
 		var keys []string
-		require.NoError(t, v.EachSum(func(k []byte, n uint64) error {
+		require.NoError(t, v.EachSum(t.Context(), func(k []byte, n uint64) error {
 			got[string(k)] = n
 			keys = append(keys, string(k))
 			return nil
@@ -167,6 +168,45 @@ func TestAsOfEachSumWithoutAnAggregator(t *testing.T) {
 	v, err := s.AsOf(point(10, 0x01))
 	require.NoError(t, err)
 	defer v.Close()
-	err = v.EachSum(func([]byte, uint64) error { return nil })
+	err = v.EachSum(t.Context(), func([]byte, uint64) error { return nil })
 	require.ErrorIs(t, err, badgerutxo.ErrNoAggregator)
+}
+
+// cancelAfter reports itself cancelled once Err has been called more than n
+// times, so a read can be cancelled partway through.
+type cancelAfter struct {
+	context.Context
+	n     int
+	calls int
+}
+
+func (c *cancelAfter) Err() error {
+	c.calls++
+	if c.calls > c.n {
+		return context.Canceled
+	}
+	return nil
+}
+
+// A read of the sums as of a point stops when its context is cancelled
+// partway through, before it hands any sum to the caller, rather than
+// reconstructing every sum first.
+func TestAsOfEachSumStopsWhenCancelledMidRead(t *testing.T) {
+	t.Parallel()
+	s, err := badgerutxo.Open(t.TempDir(), badgerutxo.WithAggregator(testAgg))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	bootstrap(t, s, point(10, 0x01), out(1, 0), out(2, 1), out(4, 2))
+	v, err := s.AsOf(point(10, 0x01))
+	require.NoError(t, err)
+	defer v.Close()
+	ctx := &cancelAfter{Context: t.Context(), n: 1}
+	called := 0
+	err = v.EachSum(ctx, func([]byte, uint64) error {
+		called++
+		return nil
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Zero(t, called, "sums were handed out after the read was cancelled")
+	require.Greater(t, ctx.calls, 1, "the read never checked its context")
 }
