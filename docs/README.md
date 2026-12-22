@@ -27,6 +27,7 @@ current branch.
 | What belongs in the published container image? | [Container image policy](container-image.md) |
 | How do I run conformance tests? | [Conformance tests](../internal/test/conformance/README.md) |
 | How do I exercise archive and history-expiry behavior? | [Dingo archive node demo](https://github.com/blinklabs-io/cardano-compose-stacks/tree/main/dingo-archive-demo) |
+| Which node-to-client queries does Dingo not answer, and what do clients see? | [Node-to-client local state queries](node-to-client.md) |
 | How do I connect AI assistants (Claude, Cursor, Codex) to Dingo via MCP? | [MCP Guide](mcp/README.md) |
 | How do natural-language questions map to MCP tools & requests? | [MCP Tool Intent Mapping](mcp/README.md#4-semantic-architecture--intent-mapping-taxonomy) |
 | How is the MCP server structured? | [MCP Architecture Manual](mcp/architecture.md) |
