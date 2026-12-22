@@ -39,9 +39,9 @@ import (
 //
 // The cache holds two generations of at most generationSize entries each. A
 // lookup that hits the older generation moves the entry to the newer one, and
-// filling the newer one discards the older. A generation holds at least as
-// many transactions as the mempool can, so a pending transaction stays cached
-// between revalidations.
+// filling the newer one discards the older. A generation holds as many
+// transactions as a mempool of small signed transactions can, so a pending
+// transaction stays cached between revalidations.
 type SignatureResultCache struct {
 	mu sync.Mutex
 	// generationSize below minSignatureResultCacheGeneration, including zero,
@@ -55,10 +55,12 @@ const (
 	// minSignatureResultCacheGeneration is the smallest generation, which
 	// also covers the blocks a node applies outside its mempool.
 	minSignatureResultCacheGeneration = 4096
-	// minPendingTxBytes is a floor on what one signed transaction and the
-	// outputs it creates take of the mempool's capacity, so capacity divided
-	// by it bounds how many transactions the mempool holds.
-	minPendingTxBytes = 200
+	// smallSignedTxBytes sits below the roughly 230 bytes of mempool
+	// capacity, CBOR plus the output the overlay retains, that a transaction
+	// with one input, one enterprise-address output and one vkey witness
+	// takes. It is not a floor: a pool of smaller transactions holds more
+	// than a generation, and that excess is verified again on each pass.
+	smallSignedTxBytes = 200
 )
 
 // NewSignatureResultCache returns an empty cache for a mempool of
@@ -71,7 +73,7 @@ const (
 func NewSignatureResultCache(mempoolBytes int64) *SignatureResultCache {
 	return &SignatureResultCache{
 		generationSize: int(
-			max(0, min(mempoolBytes/minPendingTxBytes, math.MaxInt32)),
+			max(0, min(mempoolBytes/smallSignedTxBytes, math.MaxInt32)),
 		),
 		current: make(map[lcommon.Blake2b256]*lcommon.PreverifiedSignatures),
 	}
