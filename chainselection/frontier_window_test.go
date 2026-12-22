@@ -379,7 +379,7 @@ func TestRebuildEagernessDeliveryEqualsFullCopyAndOwnsHashes(t *testing.T) {
 			}
 			want := cloneObservedPoints(tc.base.points)
 			got := rebuildEagernessDelivery(
-				previous, windowRef[ocommon.Point]{}, tc.base,
+				eagernessDelivery{fragment: previous}, tc.base,
 			)
 			require.Equal(t, tc.base.baseBlock, got.fragment.baseBlock)
 			require.Equal(t, want, got.fragment.points)
@@ -392,4 +392,33 @@ func TestRebuildEagernessDeliveryEqualsFullCopyAndOwnsHashes(t *testing.T) {
 				"rebuilt entry must not alias the admitted fragment's hashes")
 		})
 	}
+}
+
+// A verified prefix can be reused while both windows slide, but a rollback
+// onto another fork at the same heights must discard the cached comparison.
+func TestRebuildEagernessDeliveryInvalidatesCachedFork(t *testing.T) {
+	t.Parallel()
+	var base matchTestFrontier
+	base.base = 1
+	for _, point := range deliveryTestPoints(1, 50, 'a') {
+		base.append(point)
+	}
+	entry := rebuildEagernessDelivery(eagernessDelivery{}, base.fragment())
+	entry.join = &eagernessJoin{}
+	for _, point := range deliveryTestPoints(51, 100, 'a') {
+		base.append(point)
+		base.trimFront(1)
+		entry = rebuildEagernessDelivery(entry, base.fragment())
+		require.Equal(t, base.fragment(), entry.fragment)
+	}
+	entry = rebuildEagernessDelivery(entry, base.fragment())
+	require.Equal(t, base.fragment(), entry.fragment)
+
+	base.rollback(25)
+	for _, point := range deliveryTestPoints(76, 100, 'b') {
+		base.append(point)
+	}
+	entry = rebuildEagernessDelivery(entry, base.fragment())
+	require.Equal(t, base.fragment(), entry.fragment)
+	require.Nil(t, entry.join, "a different fork must discard the joined view")
 }
