@@ -763,6 +763,8 @@ case "${1:-}" in
     printf 'REFERENCE_IMAGE=%s\nDIJKSTRA_GENESIS=%s\n' \
       "${DEVNET_CARDANO_NODE_IMAGE:-}" "${DEVNET_NODE_DIJKSTRA_GENESIS:-}" >>"${FAKE_DOCKER_LOG}"
     printf 'TXPUMP_WINDOW=%s\n' "${DEVNET_TXPUMP_CONFIRMATION_SLOTS:-600}" >>"${FAKE_DOCKER_LOG}"
+    printf 'TX_COUNT_MIN=%s\nTX_COUNT_MAX=%s\n' \
+      "${DEVNET_TXPUMP_TX_COUNT:-1}" "${DEVNET_TXPUMP_TX_COUNT:-1}" >>"${FAKE_DOCKER_LOG}"
     printf 'DINGO_SPEC=%s\nLEIOS_ENABLED=%s\nLEIOS_KEY_FILE=%s\n' \
       "${DEVNET_DINGO_SPEC:-}" "${DEVNET_LEIOS_ENABLED:-}" \
       "${DEVNET_LEIOS_VOTE_SIGNING_KEY_FILE:-}" >>"${FAKE_DOCKER_LOG}"
@@ -913,10 +915,12 @@ func TestRunTestsLeiosSelectsItsFullDijkstraScenario(t *testing.T) {
 	require.Contains(t, result.dockerLog, "DINGO_RUN_MODE=leios\n")
 	require.Contains(t, result.dockerLog, "DINGO_START_ERA=\n")
 	require.Contains(t, result.dockerLog, "TXPUMP_TRANSACTION_ERA=dijkstra\n")
-	require.Contains(t, result.dockerLog, "TXPUMP_WINDOW=1000\n")
+	require.Contains(t, result.dockerLog, "TXPUMP_WINDOW=60\n")
+	require.Contains(t, result.dockerLog, "TX_COUNT_MIN=20\n")
+	require.Contains(t, result.dockerLog, "TX_COUNT_MAX=20\n")
 	require.Contains(t, result.dockerLog, "TXPUMP_START_DELAY=330\n")
 	require.Contains(t, result.dockerLog, "GO_ARGS=test -tags devnet")
-	require.Contains(t, result.dockerLog, "-timeout 12m")
+	require.Contains(t, result.dockerLog, "-timeout 22m")
 	require.Contains(t, result.dockerLog,
 		"TestLeiosEndorserBlockProducerToPeer")
 	require.Contains(t, result.dockerLog, "./internal/test/devnet/...")
@@ -969,8 +973,11 @@ func TestRunTestsDefaultClearsDijkstraOverrides(t *testing.T) {
 		"DEVNET_DINGO_RUN_MODE":         "leios",
 		"DEVNET_DINGO_START_ERA":        "dijkstra",
 		"DEVNET_TXPUMP_TRANSACTION_ERA": "dijkstra",
+		"DEVNET_TXPUMP_TX_COUNT":        "20",
 	}, "--keep-up")
 	require.Zero(t, result.exitCode, result.output)
+	require.Contains(t, result.dockerLog, "TX_COUNT_MIN=1\n")
+	require.Contains(t, result.dockerLog, "TX_COUNT_MAX=1\n")
 	require.Contains(t, result.dockerLog, "DINGO_RUN_MODE=\n")
 	require.Contains(t, result.dockerLog, "DINGO_START_ERA=\n")
 	require.Contains(t, result.dockerLog, "TXPUMP_TRANSACTION_ERA=\n")

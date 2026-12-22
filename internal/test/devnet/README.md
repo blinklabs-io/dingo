@@ -94,7 +94,10 @@ scenario's deposits and fees. Limiting each round to one transaction prevents tx
 immediately building an unconfirmed dependency chain that can be invalidated by
 an early fork. `--leios` is the exception: it submits 20 transactions per round
 (`DEVNET_TXPUMP_TX_COUNT`), holds outputs for 60 slots, and its spec limits
-ranking-block bodies to 2048 bytes. The forger fills a ranking block before an
+ranking-block bodies to 2048 bytes. The 60-slot hold is shorter than the Leios
+spec's `3k/f` early-fork window (180 slots), so a transaction can spend an
+output from a block that is later rolled back; this exposure is accepted for
+the devnet run. The forger fills a ranking block before an
 endorser block, so only a burst that overflows the ranking block makes a
 producer build an endorser block. txpump starts only after every node in the active profile is
 healthy. Outputs created by a submitted transaction remain unavailable to txpump
@@ -119,7 +122,7 @@ specs or the `--accelerated` timeline.
 
 The Leios spec uses 300-slot, 150-second epochs with `f: 0.05` and `k: 3`.
 Its 240-slot nonce stability window contains 12 expected blocks, which keeps
-the finite era horizon advancing while leaving half of the ten-minute scenario
+the finite era horizon advancing while leaving half of the twenty-minute scenario
 after voting registrations become usable in epoch 2.
 The configurator also enables `LeiosAdaptiveEndorsements`, as the reference
 devnets do, so the producers scale their endorser blocks by the quorums the
@@ -519,7 +522,7 @@ starts each Dingo node in explicit `leios` run mode. The generated chain
 produces Conway blocks in epoch 0 and schedules the Dijkstra hard fork at epoch
 1. Its transaction pump submits signed Dijkstra payments after the transition
 so the endorser block contains ledger-valid transactions. The pump keeps their
-outputs unavailable for 1000 slots so it cannot spend them before the scenario
+outputs unavailable for 60 slots so it cannot spend them before the scenario
 queries the relay ledger; this wallet delay is not confirmation evidence. The
 test observes Conway and Dijkstra headers on every node, then follows an
 endorser-block offer over LeiosNotify, fetches its manifest and every

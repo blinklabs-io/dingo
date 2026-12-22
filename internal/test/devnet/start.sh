@@ -151,7 +151,7 @@ elif [[ "${LEIOS}" == "true" ]]; then
   echo "  DEVNET_DINGO_RELAY_ADDR=localhost:${DINGO_RELAY_PORT} \\"
   echo "  DEVNET_DINGO_RELAY_NTC_ADDR=localhost:${DEVNET_DINGO_RELAY_NTC_PORT:-3023} \\"
   echo "  go test -tags devnet -run '^TestLeiosEndorserBlockProducerToPeer$' \\"
-  echo "    -timeout 12m ./internal/test/devnet/scenarios/"
+  echo "    -timeout 22m ./internal/test/devnet/scenarios/"
 elif [[ "${ACCELERATED}" == "true" ]]; then
   unset DEVNET_TXPUMP_START_DELAY_SECONDS
   export DEVNET_TXPUMP_CONFIRMATION_SLOTS=100
