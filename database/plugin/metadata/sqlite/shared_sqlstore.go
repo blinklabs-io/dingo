@@ -295,6 +295,75 @@ func sqliteMemoryPragmas(cacheMb, mmapMb uint64) string {
 	)
 }
 
+// reportSQLiteMemory logs the cache and memory map sizes requested for each
+// pool beside the sizes SQLite applied, read back from a connection of that
+// pool. SQLite clamps mmap_size to the maximum compiled into the library,
+// which is below the largest accepted mmapSizeMb, so the requested and
+// applied values can differ.
+func reportSQLiteMemory(
+	ctx context.Context,
+	logger *slog.Logger,
+	writeDB *sql.DB,
+	readDB *sql.DB,
+	sizes sqliteMemorySizes,
+) error {
+	writeMmap, writeCacheKiB, err := readSQLiteMemory(ctx, writeDB)
+	if err != nil {
+		return fmt.Errorf("write connection: %w", err)
+	}
+	readMmap, readCacheKiB, err := readSQLiteMemory(ctx, readDB)
+	if err != nil {
+		return fmt.Errorf("read connection: %w", err)
+	}
+	// Every size is at most maxSQLiteMemorySizeMb, so these fit an int64.
+	requestedMmap := int64(sizes.mmapMb << 20)              //nolint:gosec
+	requestedWriteCache := int64(sizes.writeCacheMb * 1024) //nolint:gosec
+	requestedReadCache := int64(sizes.readCacheMb * 1024)   //nolint:gosec
+	clamped := writeMmap < requestedMmap || readMmap < requestedMmap
+	level := slog.LevelInfo
+	if clamped {
+		level = slog.LevelWarn
+	}
+	logger.Log(
+		ctx,
+		level,
+		"SQLite memory map and page cache",
+		"requested_mmap_bytes", requestedMmap,
+		"write_mmap_bytes", writeMmap,
+		"read_mmap_bytes", readMmap,
+		"clamped", clamped,
+		"requested_write_cache_kib", requestedWriteCache,
+		"write_cache_kib", writeCacheKiB,
+		"requested_read_cache_kib", requestedReadCache,
+		"read_cache_kib", readCacheKiB,
+	)
+	return nil
+}
+
+// readSQLiteMemory returns a connection's applied mmap_size in bytes and
+// cache_size in KiB. cache_size is negative when it is a size rather than a
+// page count.
+func readSQLiteMemory(
+	ctx context.Context,
+	db *sql.DB,
+) (mmapBytes int64, cacheKiB int64, err error) {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer func() { _ = conn.Close() }()
+	if err := conn.QueryRowContext(ctx, "PRAGMA mmap_size").Scan(&mmapBytes); err != nil {
+		return 0, 0, err
+	}
+	if err := conn.QueryRowContext(ctx, "PRAGMA cache_size").Scan(&cacheKiB); err != nil {
+		return 0, 0, err
+	}
+	if cacheKiB < 0 {
+		cacheKiB = -cacheKiB
+	}
+	return mmapBytes, cacheKiB, nil
+}
+
 // sqliteWritePragmas is appended to the write pool's DSN only.
 //
 // wal_autocheckpoint(0) keeps SQLite from running an automatic checkpoint
@@ -397,6 +466,7 @@ const checkpointBusyTimeout = 0 * time.Millisecond
 // pool is open when it asks SQLite for the writer lock. It issues no statement
 // on that connection, but writes wait for the attempt to finish: briefly when
 // it is busy, and for the frame copy and database fsync when it succeeds.
+// The copy is bounded by lateTruncateGate; the fsync is not.
 func checkpointWAL(
 	databaseURI string,
 	writeDB *sql.DB,
@@ -439,11 +509,14 @@ func checkpointWALRunner(
 // ANALYZE holds the connection for minutes, so an attempt that merely tries
 // finds the writer lock held at every tick and the WAL is never reset. Holding
 // the connection queues the attempt ahead of the writer's next transaction.
+// Frames committed between the PASSIVE checkpoint and the reservation are
+// revalidated once the connection is held; see truncateHoldingWriter.
 func checkpointWALRunnerHoldingWriter(
 	databaseURI string,
 	writeDB *sql.DB,
 	logger *slog.Logger,
 ) func(context.Context, bool) error {
+	var gate lateTruncateGate
 	return func(ctx context.Context, truncate bool) error {
 		db, err := openMaintenanceDB(databaseURI, checkpointBusyTimeout)
 		if err != nil {
@@ -459,24 +532,120 @@ func checkpointWALRunnerHoldingWriter(
 			truncate,
 			func(ctx context.Context, mode string) (int, int, int, error) {
 				if mode == "TRUNCATE" && writeDB != nil {
-					release, err := holdWriteConnection(ctx, writeDB)
-					if err != nil {
-						return 0, 0, 0, err
-					}
-					defer release()
+					return truncateHoldingWriter(ctx, db, writeDB, &gate)
 				}
-				var busy, walLog, checkpointed int
-				row := db.QueryRowContext(
-					ctx,
-					fmt.Sprintf("PRAGMA wal_checkpoint(%s)", mode),
-				)
-				if err := row.Scan(&busy, &walLog, &checkpointed); err != nil {
-					return 0, 0, 0, err
-				}
-				return busy, walLog, checkpointed, nil
+				return walCheckpoint(ctx, db, mode)
 			},
 		)
 	}
+}
+
+// walCheckpoint runs PRAGMA wal_checkpoint(mode) on db and returns SQLite's
+// (busy, log, checkpointed) result row.
+func walCheckpoint(
+	ctx context.Context,
+	db *sql.DB,
+	mode string,
+) (int, int, int, error) {
+	var busy, walLog, checkpointed int
+	row := db.QueryRowContext(
+		ctx,
+		fmt.Sprintf("PRAGMA wal_checkpoint(%s)", mode),
+	)
+	if err := row.Scan(&busy, &walLog, &checkpointed); err != nil {
+		return 0, 0, 0, err
+	}
+	return busy, walLog, checkpointed, nil
+}
+
+// maxLateWALFrames is the most uncheckpointed WAL frames the first TRUNCATE
+// attempt accepts after it has reserved the write connection. The PASSIVE
+// checkpoint that gated the attempt ran before the reservation, so a writer
+// can have committed frames in between; TRUNCATE would copy and fsync them
+// while the reservation excludes every application writer. Past the limit the
+// attempt is deferred to the next truncate tick. A small tail is still
+// accepted, because rejecting every late frame would starve the reset under a
+// writer that commits continuously.
+//
+// This bounds the frame copying a reserved attempt may do, not the latency of
+// the database fsync that follows it.
+const maxLateWALFrames = 64
+
+const (
+	// lateWALGrowth multiplies the accepted tail after each consecutive
+	// deferral.
+	lateWALGrowth = 4
+	// maxLateWALFramesCeiling is the largest tail any attempt accepts.
+	maxLateWALFramesCeiling = 4096
+)
+
+// lateTruncateGate chooses the tail limit of each reserved TRUNCATE attempt.
+// Under a writer that commits continuously the tail left by the wait for the
+// write connection can stay above maxLateWALFrames at every attempt, and a
+// fixed limit would then never reset the WAL. Each consecutive deferral
+// therefore raises the next attempt's limit by lateWALGrowth, up to
+// maxLateWALFramesCeiling, and any attempt that is not deferred starts the
+// sequence over.
+type lateTruncateGate struct {
+	deferrals atomic.Int64
+}
+
+func (g *lateTruncateGate) limit() int {
+	limit := maxLateWALFrames
+	for range g.deferrals.Load() {
+		limit *= lateWALGrowth
+		if limit >= maxLateWALFramesCeiling {
+			return maxLateWALFramesCeiling
+		}
+	}
+	return limit
+}
+
+func (g *lateTruncateGate) record(deferred bool) {
+	if deferred {
+		g.deferrals.Add(1)
+		return
+	}
+	g.deferrals.Store(0)
+}
+
+// truncateHoldingWriter reserves writeDB's connection, revalidates how many
+// frames are still uncheckpointed with a non-copying NOOP checkpoint, and
+// runs TRUNCATE only when that tail is within the gate's current limit. A
+// deferral is reported as busy so the caller logs it and retries on the next
+// tick.
+func truncateHoldingWriter(
+	ctx context.Context,
+	db *sql.DB,
+	writeDB *sql.DB,
+	gate *lateTruncateGate,
+) (int, int, int, error) {
+	release, err := holdWriteConnection(ctx, writeDB)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	defer release()
+	busy, walLog, checkpointed, err := walCheckpoint(ctx, db, "NOOP")
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	if !lateWALTailAllowsTruncate(busy, walLog, checkpointed, gate.limit()) {
+		gate.record(true)
+		return 1, walLog, checkpointed, nil
+	}
+	gate.record(false)
+	return walCheckpoint(ctx, db, "TRUNCATE")
+}
+
+// lateWALTailAllowsTruncate reports whether a NOOP checkpoint result shows an
+// uncheckpointed tail of at most limit frames. A busy or inconsistent result
+// (negative counts, or more checkpointed frames than the log holds) is
+// treated as unknown and does not allow it.
+func lateWALTailAllowsTruncate(busy, walLog, checkpointed, limit int) bool {
+	if busy != 0 || walLog < 0 || checkpointed < 0 || checkpointed > walLog {
+		return false
+	}
+	return walLog-checkpointed <= limit
 }
 
 // holdWriteConnection takes writeDB's only connection and returns the
@@ -839,8 +1008,25 @@ func openSQLStoreWithDialectProfile(
 		writeDB.SetMaxIdleConns(1)
 		readDB.SetMaxOpenConns(maxConnections)
 		readDB.SetMaxIdleConns(maxConnections)
+		memoryLogger := dependencies.Logger
+		if memoryLogger == nil {
+			memoryLogger = slog.Default()
+		}
 		prepare = func(ctx context.Context) error {
-			return ensureWALJournalMode(ctx, databaseURI)
+			if err := ensureWALJournalMode(ctx, databaseURI); err != nil {
+				return err
+			}
+			// The database file exists now, so the read-only pool can open.
+			// A failed read-back must not stop the node from starting.
+			if err := reportSQLiteMemory(
+				ctx, memoryLogger, writeDB, readDB, memorySizes,
+			); err != nil {
+				memoryLogger.Warn(
+					"could not read back SQLite memory settings",
+					"error", err,
+				)
+			}
+			return nil
 		}
 		locker = migrations.NewFileLocker(databasePath + ".migrate.lock")
 		diskSizeFunc = sqliteDiskSize(databaseURI, databasePath)

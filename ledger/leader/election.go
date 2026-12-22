@@ -23,6 +23,7 @@ import (
 	"log/slog"
 	"math/big"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	nodeconsensus "github.com/blinklabs-io/dingo/consensus"
@@ -303,6 +304,13 @@ type Election struct {
 	// then mu; nothing takes obsMu while holding mu.
 	obsMu sync.Mutex
 	obs   slotObservation
+
+	// gaugeMu serializes setting the schedule gauges and takes nothing but
+	// gaugeVersion while held. gaugeVersion changes whenever a publisher's
+	// reading of what the gauges show can have gone stale: a slot reading, a
+	// cached schedule or an epoch transition.
+	gaugeMu      sync.Mutex
+	gaugeVersion atomic.Uint64
 
 	// wg owns only the worker loops. The cancellation coordinator joins
 	// them before closing lifecycleDone; it must never join itself. Start
@@ -630,6 +638,9 @@ func (e *Election) epochTransitionLoop(
 			"component", "leader",
 			"new_epoch", epochEvent.NewEpoch,
 		)
+		// The provider's epoch changed before this event arrived, so a
+		// publisher still holding the old epoch must not set its gauges.
+		e.gaugeVersion.Add(1)
 		e.invalidateTachysSchedules()
 		if err := e.RefreshScheduleForEpoch(
 			ctx,
@@ -1377,6 +1388,7 @@ func (e *Election) cacheSchedule(
 		schedule.adoptVRFProofs(e.vrfProofs[epoch])
 	}
 	e.schedules[epoch] = schedule
+	e.gaugeVersion.Add(1)
 
 	// Prune old schedules to bound memory usage
 	for ep := range e.schedules {
@@ -1504,15 +1516,17 @@ func (e *Election) ScheduleForEpoch(epoch uint64) *Schedule {
 // NextLeaderSlot returns the next slot where this pool is leader, starting from
 // the given slot. Returns 0 and false if no leader slot is found.
 func (e *Election) NextLeaderSlot(fromSlot uint64) (uint64, bool) {
+	// The provider is outside this package, so it is asked before e.mu is
+	// held, and a slow one delays no schedule reader or writer.
+	epoch, err := e.epochProvider.EpochForSlot(fromSlot)
+	if err != nil {
+		return 0, false
+	}
+
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
 	if e.schedules == nil {
-		return 0, false
-	}
-
-	epoch, err := e.epochProvider.EpochForSlot(fromSlot)
-	if err != nil {
 		return 0, false
 	}
 	schedule := e.schedules[epoch]

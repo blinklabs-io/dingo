@@ -1960,6 +1960,9 @@ func WithTxSubmissionMaxPerSecond(n int) ConfigOptionFunc {
 	return func(c *Config) {
 		if n >= 0 {
 			c.cfg.TxSubmissionMaxPerSecond = &n
+			// The runtime mirror is what newOuroborosConfig reads, and the
+			// option may be applied after NewConfig has synced it.
+			c.txSubmissionMaxPerSecond = n
 		}
 	}
 }

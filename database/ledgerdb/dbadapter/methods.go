@@ -1485,6 +1485,22 @@ func (a Adapter) DeleteGovernanceVotesForDrep(
 	)
 }
 
+func (a Adapter) DeleteGovernanceVotesForPools(
+	ctx context.Context,
+	poolKeyHashes [][]byte,
+	epoch uint64,
+	deletedSlot uint64,
+	txn ledgerdb.Txn,
+) (int, error) {
+	return a.db.DeleteGovernanceVotesForPools(
+		ctx,
+		poolKeyHashes,
+		epoch,
+		deletedSlot,
+		dbTxn(txn),
+	)
+}
+
 func (a Adapter) GetActiveCommitteeMembers(
 	ctx context.Context,
 	txn ledgerdb.Txn,

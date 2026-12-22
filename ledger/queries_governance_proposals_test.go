@@ -102,6 +102,107 @@ func TestQueryShelleyGetProposalsAnswersAsTheEpochBegan(t *testing.T) {
 	)
 }
 
+// seedDeletedVote stores a vote cast at slot 150 and soft-deleted at deleted.
+func seedDeletedVote(
+	t *testing.T,
+	db *database.Database,
+	proposal *models.GovernanceProposal,
+	voterType uint8,
+	voter []byte,
+	deleted uint64,
+) {
+	t.Helper()
+	slot := uint64(150)
+	require.NoError(t, seedDB(t, db).SetGovernanceVote(
+		t.Context(),
+		&models.GovernanceVote{
+			ProposalID:      proposal.ID,
+			VoterType:       voterType,
+			VoterCredential: voter,
+			Vote:            models.VoteYes,
+			AddedSlot:       slot,
+			VoteUpdatedSlot: &slot,
+			DeletedSlot:     &deleted,
+		},
+		nil,
+	))
+}
+
+func startEpochTwo(
+	t *testing.T,
+	db *database.Database,
+	ls *LedgerState,
+) {
+	t.Helper()
+	require.NoError(t, seedDB(t, db).SetEpoch(
+		200, 2, nil, nil, nil, nil, eras.ConwayEraDesc.Id, 1, 100, nil,
+	))
+	ls.currentEpoch = models.Epoch{EpochId: 2, StartSlot: 200}
+	ls.publishSnapshotsLocked()
+}
+
+func proposalStateAt(
+	t *testing.T,
+	ls *LedgerState,
+) olocalstatequery.GovActionState {
+	t.Helper()
+	seedBlockAtSlot(t, ls, 280, repeatedBytes(32, 0x5a))
+	result, err := ls.queryShelleyGetProposals(
+		t.Context(), nil, QueryPoint{}, nil,
+	)
+	require.NoError(t, err)
+	proposals, ok := result.([]any)[0].(olocalstatequery.ProposalsResult)
+	require.True(t, ok)
+	require.Len(t, proposals, 1)
+	return proposals[0]
+}
+
+// TestQueryShelleyGetProposalsDropsAnSPOVoteDeletedAtTheEpochStart pins that
+// an SPO vote soft-deleted at the epoch's first slot, as the Dijkstra pool
+// reap deletes a retiring pool's vote, is not in the epoch's answer, while
+// one deleted in the slot before the next boundary still is.
+func TestQueryShelleyGetProposalsDropsAnSPOVoteDeletedAtTheEpochStart(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	db := newTestDB(t)
+	ls := newPoolDistr2Ledger(t, db)
+	startEpochTwo(t, db, ls)
+	before := seedProposalAt(t, db, 0x41, 100)
+	atStart := repeatedBytes(28, 0x62)
+	inEpoch := repeatedBytes(28, 0x63)
+	seedDeletedVote(t, db, before, models.VoterTypeSPO, atStart, 200)
+	seedDeletedVote(t, db, before, models.VoterTypeSPO, inEpoch, 250)
+
+	got := proposalStateAt(t, ls).SPOVotes
+	require.Equal(t, map[lcommon.Blake2b224]lcommon.Vote{
+		lcommon.NewBlake2b224(inEpoch): lcommon.Vote(models.VoteYes),
+	}, got)
+}
+
+// TestQueryShelleyGetProposalsKeepsADRepVoteDeletedAtTheEpochStart pins that
+// a DRep vote stamped with the epoch's first slot, as a ledger-state import
+// or a deregistration in the block at that slot leaves one, was held when the
+// epoch began and stays in its answer, while one deleted before it does not.
+func TestQueryShelleyGetProposalsKeepsADRepVoteDeletedAtTheEpochStart(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	db := newTestDB(t)
+	ls := newPoolDistr2Ledger(t, db)
+	startEpochTwo(t, db, ls)
+	before := seedProposalAt(t, db, 0x41, 100)
+	atStart := repeatedBytes(28, 0x62)
+	earlier := repeatedBytes(28, 0x63)
+	seedDeletedVote(t, db, before, models.VoterTypeDRep, atStart, 200)
+	seedDeletedVote(t, db, before, models.VoterTypeDRep, earlier, 199)
+
+	got := proposalStateAt(t, ls).DRepVotes
+	require.Equal(t, drepVoteMap(atStart, models.VoteYes), got)
+}
+
 // TestQueryShelleyGetProposalsRefusesAVoteWithoutItsBoundaryValue pins that a
 // vote cast before the epoch and changed within it, whose value at the
 // epoch's start the state journal does not hold, fails the query rather than

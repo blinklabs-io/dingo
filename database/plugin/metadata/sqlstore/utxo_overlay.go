@@ -590,12 +590,16 @@ func (s *Store) insertOverlayUtxos(
 		return err
 	}
 	row := "(?, " + overlayUtxoInsertValues + ")"
+	var locked scriptLockedDeltas
 	for start := 0; start < len(outputs); start += perStatement {
 		end := min(start+perStatement, len(outputs))
 		args := make([]any, 0, (end-start)*overlayUtxoInsertColumns)
 		for _, out := range outputs[start:end] {
 			params, err := createUtxoParams(&out.model)
 			if err != nil {
+				return err
+			}
+			if err := locked.addInsertedOutput(params); err != nil {
 				return err
 			}
 			args = append(args, out.id)
@@ -609,7 +613,7 @@ INSERT INTO utxo (id,` + utxoInsertColumns + `
 			return overlayWriteError("insert batch UTxO rows", err)
 		}
 	}
-	return nil
+	return s.applyScriptLockedDeltas(ctx, db, locked)
 }
 
 func insertOverlayPointers(

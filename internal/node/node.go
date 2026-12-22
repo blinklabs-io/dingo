@@ -837,9 +837,6 @@ func applyRootPeerTargetFallback(cfg *config.Config, target int) {
 	}
 }
 
-// forgeEBCap resolves an optional endorser-block cap. Load applies the
-// defaults, so nil here means the Config was built directly rather than
-// loaded; an explicit 0 is preserved and disables the cap.
 // txSubmissionRate returns the configured per-peer TxSubmission offer rate.
 // Unset takes the default; an explicit 0 is kept and disables the limiter.
 func txSubmissionRate(cfg *config.Config) int {
@@ -849,6 +846,9 @@ func txSubmissionRate(cfg *config.Config) int {
 	return *cfg.TxSubmissionMaxPerSecond
 }
 
+// forgeEBCap resolves an optional endorser-block cap. Load applies the
+// defaults, so nil here means the Config was built directly rather than
+// loaded; an explicit 0 is preserved and disables the cap.
 func forgeEBCap(v *uint64, fallback uint64) uint64 {
 	if v == nil {
 		return fallback

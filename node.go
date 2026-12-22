@@ -832,8 +832,9 @@ func (n *Node) newOuroborosConfig(
 		// keep-alive server timeout there so a slow-but-alive relay is not
 		// dropped. Unset on other networks (fast dead-peer eviction retained).
 		KeepAliveTimeout: keepAliveTimeout,
-		// Production bound on peer TxSubmission work. The ouroboros package
-		// leaves the limiter off at zero, so the node must set it.
+		// Per-peer bound on inbound TxSubmission offers. The ouroboros
+		// package leaves the limiter off at zero, so the Config default must
+		// stay non-zero; zero reaches here only when an operator sets it.
 		MaxTxSubmissionsPerSecond: n.config.txSubmissionMaxPerSecond,
 	}
 }

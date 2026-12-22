@@ -58,6 +58,12 @@ type AccountPut struct {
 	Row  AccountRow
 }
 
+// AccountRef identifies an account for a batch read.
+type AccountRef struct {
+	Tag uint8
+	Key []byte
+}
+
 func credKey(tag uint8, key []byte) []byte {
 	return append([]byte{tag}, key...)
 }
@@ -307,6 +313,27 @@ func (s *Store) Account(tag uint8, key []byte) (AccountRow, bool, error) {
 		return err
 	})
 	return r, ok, err
+}
+
+// AccountsByCredential reads the requested accounts in one consistent view.
+func (s *Store) AccountsByCredential(
+	refs []AccountRef,
+	visit func(AccountRow) error,
+) error {
+	return s.view(func(txn *badger.Txn) error {
+		for _, ref := range refs {
+			row, ok, err := getAccount(txn, ref.Tag, ref.Key)
+			if err != nil {
+				return err
+			}
+			if ok {
+				if err := visit(row); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
 }
 
 // AccountAt returns the account of (tag, key) as a rollback to slot would

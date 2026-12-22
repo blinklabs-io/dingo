@@ -171,9 +171,9 @@ func defaultChainsyncScheduleAt(onset time.Time, fn func()) func() {
 	}
 }
 
-// scheduleFutureHeaderResync keeps at most one recovery timer per connection.
-// The earliest resolvable onset wins: every later dropped header is already
-// covered by re-intersecting from the last ledger-accepted point at that time.
+// scheduleFutureHeaderResync re-intersects after a header was withheld for a
+// local validation or forecast condition. Far-future admission errors bypass
+// this recovery path and terminate the peer connection.
 func (o *Ouroboros) scheduleFutureHeaderResync(
 	connId ouroboros.ConnectionId,
 	onset time.Time,
@@ -185,9 +185,9 @@ func (o *Ouroboros) scheduleFutureHeaderResync(
 	)
 }
 
-// scheduleHeaderResync is scheduleFutureHeaderResync with the reason the
-// recovery event carries. The winning schedule's reason is the one published.
-// It reports whether this call armed a timer.
+// scheduleHeaderResync arms a recovery event for the connection. The winning
+// schedule's reason is the one published. It reports whether this call armed a
+// timer.
 func (o *Ouroboros) scheduleHeaderResync(
 	connId ouroboros.ConnectionId,
 	onset time.Time,
@@ -2479,6 +2479,33 @@ func (o *Ouroboros) chainsyncClientRollForwardAt(
 		}
 		blockSlot := v.SlotNumber()
 		blockHash := v.Hash().Bytes()
+		// A header beyond the permitted clock skew ends the connection, so it
+		// is refused before the session history, the idle-proof observer, or
+		// anything else records it.
+		skewSettled := true
+		if o.chainsyncHeaderClockSkew != nil {
+			skewCtx, cancelSkew := chainsyncAdmissionContext(ctx)
+			var skewErr error
+			skewSettled, skewErr = o.chainsyncHeaderClockSkew(skewCtx, ledger.ChainsyncEvent{
+				ConnectionId: ctx.ConnectionId,
+				ArrivalTime:  arrivalTime,
+				Point:        ocommon.NewPoint(blockSlot, blockHash),
+				Type:         blockType,
+				BlockHeader:  v,
+				Tip:          tip,
+			})
+			cancelSkew()
+			if skewErr != nil {
+				o.config.Logger.Warn(
+					"chainsync: header exceeds permitted clock skew",
+					"component", "ouroboros",
+					"slot", blockSlot,
+					"connection_id", ctx.ConnectionId.String(),
+					"error", skewErr,
+				)
+				return fmt.Errorf("chainsync: future-header admission: %w", skewErr)
+			}
+		}
 		if o.chainsyncState != nil {
 			// Chain selection compares candidates by the block numbers their
 			// delivered headers claim, so a header continuing the session
@@ -2498,20 +2525,35 @@ func (o *Ouroboros) chainsyncClientRollForwardAt(
 				)
 				return fmt.Errorf("chainsync: %w", slotErr)
 			}
-			o.chainsyncState.RecordClientRollForward(
-				ctx.ConnectionId,
-				clientSession,
-				ocommon.NewPoint(blockSlot, blockHash),
-				v.Era().Id,
-				chain.IsByronBoundaryHeader(v),
-				o.chainsyncHeaderHistoryLimit,
-			)
 		}
-		if o.config.ChainsyncObserveRollForward != nil {
-			o.config.ChainsyncObserveRollForward(
-				ctx.ConnectionId,
-				ocommon.NewPoint(blockSlot, blockHash),
-			)
+		// A header whose slot the ledger cannot place yet may still turn out to
+		// exceed the permitted skew once admission or the observer horizon wait
+		// learns its onset, so it is recorded only after one of them clears it.
+		recordPending := true
+		recordHeader := func() {
+			if !recordPending {
+				return
+			}
+			recordPending = false
+			if o.chainsyncState != nil {
+				o.chainsyncState.RecordClientRollForward(
+					ctx.ConnectionId,
+					clientSession,
+					ocommon.NewPoint(blockSlot, blockHash),
+					v.Era().Id,
+					chain.IsByronBoundaryHeader(v),
+					o.chainsyncHeaderHistoryLimit,
+				)
+			}
+			if o.config.ChainsyncObserveRollForward != nil {
+				o.config.ChainsyncObserveRollForward(
+					ctx.ConnectionId,
+					ocommon.NewPoint(blockSlot, blockHash),
+				)
+			}
+		}
+		if skewSettled {
+			recordHeader()
 		}
 		defer o.csjObserveHeaderSent(ctx.ConnectionId)()
 		_, span := tracing.StartHeader(
@@ -2761,6 +2803,7 @@ func (o *Ouroboros) chainsyncClientRollForwardAt(
 			if err != nil || !admitted {
 				return err
 			}
+			recordHeader()
 			if o.recordHeldChainsyncTip(ctx.ConnectionId, tip) {
 				return ochainsync.ErrStopSyncProcess
 			}
@@ -2776,10 +2819,14 @@ func (o *Ouroboros) chainsyncClientRollForwardAt(
 				}
 				return err
 			}
+			recordHeader()
 			if o.recordHeldChainsyncTip(ctx.ConnectionId, tip) {
 				return ochainsync.ErrStopSyncProcess
 			}
 		}
+		// Neither wait ran for this connection, so nothing has cleared the
+		// header yet.
+		recordHeader()
 		// Verify header crypto (VRF/KES and, once local state has caught up,
 		// leader eligibility) before this header is allowed to influence
 		// Genesis chain-selection density or corroboration. Without this
@@ -3812,24 +3859,9 @@ func (o *Ouroboros) admitChainsyncHeader(
 		return false, fmt.Errorf("chainsync: future-header admission: %w", err)
 	}
 	if !accepted {
-		// Dropping the header without turning ambiguous local/remote clock
-		// skew into a connection penalty. Re-intersect at the earliest dropped
-		// header's onset so the protocol cursor cannot permanently strand the
-		// accepted chain.
-		if o.chainsyncHeaderSlotTime != nil {
-			onset, onsetErr := o.chainsyncHeaderSlotTime(blockSlot)
-			if onsetErr == nil {
-				o.scheduleFutureHeaderResync(ctx.ConnectionId, onset)
-			} else {
-				o.config.Logger.Error(
-					"chainsync: failed to schedule future-header recovery",
-					"component", "ouroboros",
-					"slot", blockSlot,
-					"connection_id", ctx.ConnectionId.String(),
-					"error", onsetErr,
-				)
-			}
-		}
+		// Admission implementations may withhold a header without an error for
+		// local reasons. Far-future headers are errors and returned above so the
+		// protocol terminates the peer connection.
 		return false, nil
 	}
 	if o.futureHeaderResyncPending(ctx.ConnectionId) {

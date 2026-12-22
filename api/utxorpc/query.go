@@ -190,53 +190,23 @@ func searchUtxoModelToAnyData(
 	return &aud, nil
 }
 
+// searchUtxoAddressPatterns is the query form of an address pattern: none
+// for a pattern that sets no field or that no address can satisfy, else the
+// pattern itself. A part that is not 28 bytes or an exact address that does
+// not decode equals no address component, so, as in cardano-node's address
+// matcher, the pattern matches nothing rather than failing the request.
 func searchUtxoAddressPatterns(
 	addressPattern *utxorpcCardano.AddressPattern,
-) ([]models.UtxoAddressPattern, error) {
-	if addressPattern == nil {
-		return nil, nil
+) []models.UtxoAddressPattern {
+	if !addressPatternHasConstraint(addressPattern) ||
+		addressPatternUnsatisfiable(addressPattern) {
+		return nil
 	}
-	pattern := models.UtxoAddressPattern{
+	return []models.UtxoAddressPattern{{
 		ExactAddress:   addressPattern.GetExactAddress(),
 		PaymentPart:    addressPattern.GetPaymentPart(),
 		DelegationPart: addressPattern.GetDelegationPart(),
-	}
-	if len(pattern.ExactAddress) > 0 {
-		if _, err := lcommon.NewAddressFromBytes(
-			pattern.ExactAddress,
-		); err != nil {
-			return nil, connect.NewError(
-				connect.CodeInvalidArgument,
-				fmt.Errorf("failed to decode exact address: %w", err),
-			)
-		}
-	}
-	if len(pattern.PaymentPart) > 0 &&
-		len(pattern.PaymentPart) != lcommon.AddressHashSize {
-		return nil, connect.NewError(
-			connect.CodeInvalidArgument,
-			fmt.Errorf(
-				"invalid payment part length %d",
-				len(pattern.PaymentPart),
-			),
-		)
-	}
-	if len(pattern.DelegationPart) > 0 &&
-		len(pattern.DelegationPart) != lcommon.AddressHashSize {
-		return nil, connect.NewError(
-			connect.CodeInvalidArgument,
-			fmt.Errorf(
-				"invalid delegation part length %d",
-				len(pattern.DelegationPart),
-			),
-		)
-	}
-	if len(pattern.ExactAddress) == 0 &&
-		len(pattern.PaymentPart) == 0 &&
-		len(pattern.DelegationPart) == 0 {
-		return nil, nil
-	}
-	return []models.UtxoAddressPattern{pattern}, nil
+	}}
 }
 
 // ReadParams
@@ -435,6 +405,22 @@ func utxoRefKey(hash []byte, idx uint32) string {
 	return string(hash) + ":" + strconv.FormatUint(uint64(idx), 10)
 }
 
+// uniqueTxoRefs returns keys without repeats, keeping each key's first
+// position.
+func uniqueTxoRefs(keys []*query.TxoRef) []*query.TxoRef {
+	seen := make(map[string]struct{}, len(keys))
+	out := make([]*query.TxoRef, 0, len(keys))
+	for _, txo := range keys {
+		k := utxoRefKey(txo.GetHash(), txo.GetIndex())
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		out = append(out, txo)
+	}
+	return out
+}
+
 // ReadUtxos
 func (s *queryServiceServer) ReadUtxos(
 	ctx context.Context,
@@ -478,6 +464,9 @@ func (s *queryServiceServer) ReadUtxos(
 	budget := byteBudget{limit: s.utxorpc.config.MaxResponseBytes}
 	resp := &query.ReadUtxosResponse{}
 
+	// The keys name a set of outputs, as in cardano-node's UTxO map query:
+	// a repeated key returns its output once, at its first position.
+	keys = uniqueTxoRefs(keys)
 	// Resolve all requested refs in a single batch, then correlate results
 	// back to each requested key below.
 	refs := make([]models.UtxoId, len(keys))
@@ -637,10 +626,7 @@ func (s *queryServiceServer) SearchUtxos(
 		// not, all_of and any_of have no query form: read a superset of the
 		// outputs the predicate can match through the query's address and
 		// asset fields, and evaluate the predicate on each one.
-		candidates, err := utxoPredicateCandidates(node, 0)
-		if err != nil {
-			return nil, err
-		}
+		candidates := utxoPredicateCandidates(node, 0)
 		matchAllAddresses = candidates.all
 		addressPatterns = candidates.patterns
 		anyAsset = candidates.assets
@@ -658,10 +644,7 @@ func (s *queryServiceServer) SearchUtxos(
 		//   max_items and the optional asset filter.
 		// - one or more decoded addresses → OR of those constraints.
 		matchAllAddresses = searchUtxosMatchAllAddresses(addressPattern)
-		addressPatterns, err = searchUtxoAddressPatterns(addressPattern)
-		if err != nil {
-			return nil, err
-		}
+		addressPatterns = searchUtxoAddressPatterns(addressPattern)
 		if len(addressPattern.GetPaymentPart()) > 0 {
 			// The payment index keys a Byron output by its root, which
 			// exact-address reads rely on, so the read returns Byron

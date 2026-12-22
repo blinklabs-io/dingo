@@ -123,7 +123,9 @@ type PipelineTiming struct {
 	// certificate must be observed; past it an uncertified EB expires.
 	CertifyByDeadlineSlots uint64
 	// RbInclusionWindowSlots is the cumulative offset past which a
-	// certified EB is no longer eligible for ranking-block inclusion.
+	// certified EB is no longer eligible for ranking-block inclusion,
+	// except one announced by the chain tip, which stays eligible until the
+	// tip has a successor (see EligibleCertifiedEbs).
 	RbInclusionWindowSlots uint64
 	// InstanceTTLSlots is the cumulative offset at which a pipeline
 	// instance is dropped entirely.
@@ -327,6 +329,15 @@ type PipelineManager struct {
 	// past InstanceTTLSlots by pruneExpiredLocked, which bounds the map
 	// to the canonical blocks of one instance-TTL window.
 	canonicalRbs map[lcommon.Blake2b256]uint64
+	// tipRb and tipRbSlot are the newest ranking block added to the chain,
+	// valid when hasTipRb is set. Only the block that directly follows an
+	// announcing ranking block can certify its endorser block, and the
+	// ledger sets no upper bound on that gap, so a certified endorser block
+	// announced by the tip stays offered for inclusion and is not pruned for
+	// as long as the tip has no successor.
+	tipRb     lcommon.Blake2b256
+	tipRbSlot uint64
+	hasTipRb  bool
 }
 
 // NewPipelineManager creates a pipeline manager.
@@ -678,8 +689,11 @@ func (m *PipelineManager) MayProduceEndorserBlock(
 
 // EligibleCertifiedEbs returns the certified, non-equivocated, not-yet-
 // embedded endorser blocks currently within their ranking-block inclusion
-// window, sorted by slot. The actual embedding is the caller's
-// responsibility (RB CDDL work is out of scope here).
+// window, sorted by slot, together with the one announced by the chain tip
+// whatever its age: the block that follows the tip may certify it however
+// late it comes, and the forger's ledger timing check is the authority on
+// whether it may. The actual embedding is the caller's responsibility (RB
+// CDDL work is out of scope here).
 func (m *PipelineManager) EligibleCertifiedEbs() []EligibleEb {
 	cur := m.slotProvider.CurrentOrTipSlot()
 	m.mu.Lock()
@@ -698,6 +712,15 @@ func (m *PipelineManager) EligibleCertifiedEbs() []EligibleEb {
 				m.timing,
 				true,
 			) != StageEligible {
+				if cert, ok := m.tipCertificateLocked(eb); ok {
+					out = append(out, EligibleEb{
+						SlotNo:            inst.produceSlot,
+						EndorserBlockHash: eb.hash,
+						Certificate:       cert,
+						Epoch:             inst.epoch,
+						AnnouncingRbHash:  m.tipRb,
+					})
+				}
 				continue
 			}
 			for rbHash, cert := range eb.certificates {
@@ -785,15 +808,45 @@ func (m *PipelineManager) markEquivocationLocked(inst *pipelineInstance) {
 	)
 }
 
+// tipCertificateLocked returns the certificate of eb whose signing context is
+// the chain tip, when eb is certified, unequivocated and not yet embedded.
+// Callers must hold m.mu.
+func (m *PipelineManager) tipCertificateLocked(
+	eb *ebState,
+) (*lcommon.LeiosEbCertificate, bool) {
+	if !m.hasTipRb || !eb.certified || eb.equivocated || eb.embedded {
+		return nil, false
+	}
+	cert, ok := eb.certificates[m.tipRb]
+	return cert, ok && cert != nil
+}
+
+// awaitsTipInclusionLocked reports whether inst holds an endorser block the
+// next ranking block may still certify. Callers must hold m.mu.
+func (m *PipelineManager) awaitsTipInclusionLocked(
+	inst *pipelineInstance,
+) bool {
+	for _, eb := range inst.ebs {
+		if _, ok := m.tipCertificateLocked(eb); ok {
+			return true
+		}
+	}
+	return false
+}
+
 // pruneExpiredLocked drops pipeline instances whose produce slot is more
-// than InstanceTTLSlots behind the current slot, along with the canonical
-// ranking-block hashes that far behind. Callers must hold m.mu.
+// than InstanceTTLSlots behind the current slot, except one whose certified
+// endorser block awaits inclusion after the chain tip, along with the
+// canonical ranking-block hashes that far behind. Callers must hold m.mu.
 func (m *PipelineManager) pruneExpiredLocked(cur uint64) {
 	for slot, inst := range m.instances {
 		if cur < inst.produceSlot {
 			continue
 		}
 		if cur-inst.produceSlot < m.timing.InstanceTTLSlots {
+			continue
+		}
+		if m.awaitsTipInclusionLocked(inst) {
 			continue
 		}
 		delete(m.instances, slot)
@@ -837,6 +890,11 @@ func (m *PipelineManager) handleChainBlock(evt chain.ChainBlockEvent) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.canonicalRbs[rbHash] = evt.Point.Slot
+	if !m.hasTipRb || evt.Point.Slot >= m.tipRbSlot {
+		m.tipRb = rbHash
+		m.tipRbSlot = evt.Point.Slot
+		m.hasTipRb = true
+	}
 	m.pruneExpiredLocked(cur)
 }
 
@@ -888,6 +946,12 @@ func (m *PipelineManager) handleRollback(evt chain.ChainRollbackEvent) {
 		if slot > evt.Point.Slot {
 			delete(m.canonicalRbs, rbHash)
 		}
+	}
+	// The rollback point is the new tip.
+	m.hasTipRb = len(evt.Point.Hash) == len(lcommon.Blake2b256{})
+	if m.hasTipRb {
+		m.tipRb = lcommon.NewBlake2b256(evt.Point.Hash)
+		m.tipRbSlot = evt.Point.Slot
 	}
 	m.updateGaugesLocked(cur)
 	m.logger.Debug(

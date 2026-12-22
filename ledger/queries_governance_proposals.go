@@ -206,8 +206,7 @@ func (ls *LedgerState) boundaryVotes(
 				// First cast within the epoch.
 			case last >= start:
 				changed[key] = proposal
-			case vote.DeletedSlot != nil && *vote.DeletedSlot < start:
-				// Removed before the epoch began.
+			case deletedBeforeEpoch(vote, start):
 			default:
 				out[key] = append(out[key], vote)
 			}
@@ -242,6 +241,22 @@ func (ls *LedgerState) boundaryVotes(
 		out[key] = votes
 	}
 	return out, nil
+}
+
+// deletedBeforeEpoch reports whether vote was removed before the epoch
+// beginning at slot start held it. The pool reap soft-deletes a retired
+// pool's vote at start itself, before the epoch's view is taken, so an SPO
+// vote deleted at start is gone; any other vote deleted at start, as a ledger
+// state import or a DRep deregistration in the block at start leaves one, was
+// still held when the epoch began.
+func deletedBeforeEpoch(vote *models.GovernanceVote, start uint64) bool {
+	if vote.DeletedSlot == nil {
+		return false
+	}
+	if vote.VoterType == models.VoterTypeSPO {
+		return *vote.DeletedSlot <= start
+	}
+	return *vote.DeletedSlot < start
 }
 
 // recordedProposalVotes keys the votes a boundary snapshot recorded by
@@ -279,17 +294,16 @@ func (ls *LedgerState) boundaryProposalVotes(
 	if len(proposals) == 0 {
 		return nil, nil
 	}
+	byProposal, err := ls.governanceVoteRowsByProposal(txn, proposals)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]models.GovernanceBoundaryProposalVotes, 0, len(proposals))
 	for _, proposal := range proposals {
 		if proposal == nil {
 			continue
 		}
-		rows, err := ls.governanceVoteRows(
-			txn, proposal.TxHash, proposal.ActionIndex,
-		)
-		if err != nil {
-			return nil, err
-		}
+		rows := byProposal[govKey(proposal.TxHash, proposal.ActionIndex)]
 		// Not nil, so a proposal without votes reads back the same.
 		votes := make([]models.GovernanceBoundaryVote, 0, len(rows))
 		for _, vote := range rows {

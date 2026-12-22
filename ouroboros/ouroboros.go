@@ -259,15 +259,19 @@ type Ouroboros struct {
 	chainsyncStats map[ouroboros.ConnectionId]*chainsyncPeerStats
 	chainsyncMutex sync.Mutex
 	// Future-header admission runs on the per-peer ChainSync callback before
-	// any observed-tip, dedup, or ledger mutation. Resync timers recover the
-	// protocol cursor after a deliberate beyond-skew drop without recycling
-	// the connection; one earliest-onset timer is retained per connection.
+	// any observed-tip, dedup, or ledger mutation. Headers beyond the permitted
+	// skew terminate the peer; local validation holds may still schedule a
+	// re-intersection, with one earliest timer retained per connection.
 	chainsyncHeaderBackpressure func(context.Context, int) error
 	chainsyncHeaderAdmission    chainsyncHeaderAdmissionFunc
+	// chainsyncHeaderClockSkew refuses a beyond-skew header before any
+	// per-session or chain-selection state records it. Its bool reports
+	// whether the skew question is settled; an unsettled header is recorded
+	// only after admission or the observer horizon wait clears it.
+	chainsyncHeaderClockSkew func(context.Context, ledger.ChainsyncEvent) (bool, error)
 	// chainsyncObserverHorizonWait blocks an observer's header until the
 	// ledger can forecast its slot.
 	chainsyncObserverHorizonWait func(context.Context, ledger.ChainsyncEvent) error
-	chainsyncHeaderSlotTime      func(uint64) (time.Time, error)
 	// decodeLimits reports the bounds applied to peer bytes before the ledger
 	// decoder runs. Nil derives them from ledgerState. Tests override it
 	// without a LedgerState.
@@ -374,6 +378,9 @@ type Ouroboros struct {
 	acceptedHeaderTips map[ouroboros.ConnectionId][]byte
 	// Per-peer rate limiter for TxSubmission server
 	txSubmissionRateLimiter *txSubmissionRateLimiter
+	// txsubmissionTiers sets the pause between transaction ID requests per
+	// connection. Nil disables tiering.
+	txsubmissionTiers *txsubmissionPollTiers
 	// txsubmissionPeerScoreThreshold overrides the score at which a peer's
 	// claim priority starts to drop; zero keeps the default. Tests only.
 	txsubmissionPeerScoreThreshold float64
@@ -1055,8 +1062,8 @@ func newOuroboros(cfg OuroborosConfig) *Ouroboros {
 		o.chainLedger = cfg.ChainLedger
 		o.chainsyncHeaderBackpressure = o.ledgerState.AwaitChainsyncHeaderCapacity
 		o.chainsyncHeaderAdmission = o.ledgerState.AwaitChainsyncHeaderAdmission
+		o.chainsyncHeaderClockSkew = o.ledgerState.CheckChainsyncHeaderClockSkew
 		o.chainsyncObserverHorizonWait = o.ledgerState.AwaitObserverHeaderHorizon
-		o.chainsyncHeaderSlotTime = o.ledgerState.SlotToTime
 		o.leiosImmutableSlot = func(
 			ctx context.Context,
 		) (uint64, bool, error) {
@@ -1086,6 +1093,7 @@ func newOuroboros(cfg OuroborosConfig) *Ouroboros {
 			burst,
 		)
 	}
+	o.txsubmissionTiers = newTxsubmissionPollTiers()
 	if cfg.PromRegistry != nil {
 		o.initBlockfetchMetrics()
 		o.initHeaderArrivalMetrics()
@@ -1555,6 +1563,7 @@ func (o *Ouroboros) HandleConnClosedEvent(evt event.Event) {
 	if o.txSubmissionRateLimiter != nil {
 		o.txSubmissionRateLimiter.RemovePeer(connId)
 	}
+	o.txsubmissionTiers.removePeer(connId)
 	// Clean up Leios vote serving state
 	if o.leiosVotes != nil {
 		o.leiosVotes.RemoveConnection(leiosConnectionIdString(connId))

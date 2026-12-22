@@ -296,16 +296,29 @@ func overlayAfter(k utxoref.Key, after *models.UtxoId) bool {
 	return compareUtxoKeys(k, utxoSetKey(after.Hash, after.Idx)) > 0
 }
 
-// addIndexBody appends body to bodies unless it is there already. Distinct
-// addresses can share a body, base addresses with one payment credential, and
-// an indexed read opens a cursor over the rows of every body it is given.
-func addIndexBody(bodies [][]byte, body []byte) [][]byte {
-	if slices.ContainsFunc(bodies, func(b []byte) bool {
-		return bytes.Equal(b, body)
-	}) {
-		return bodies
+// indexBodies collects index bodies without repeats, in first-seen order.
+// Distinct addresses can share a body, base addresses with one payment
+// credential, and an indexed read opens a cursor over the rows of every body
+// it is given. A query can name thousands of addresses, so membership is a
+// map lookup rather than a scan of the bodies collected so far.
+type indexBodies struct {
+	bodies [][]byte
+	seen   map[string]struct{}
+}
+
+func newIndexBodies(capacity int) *indexBodies {
+	return &indexBodies{
+		bodies: make([][]byte, 0, capacity),
+		seen:   make(map[string]struct{}, capacity),
 	}
-	return append(bodies, body)
+}
+
+func (b *indexBodies) add(body []byte) {
+	if _, ok := b.seen[string(body)]; ok {
+		return
+	}
+	b.seen[string(body)] = struct{}{}
+	b.bodies = append(b.bodies, body)
 }
 
 func hasAnyBody(have, want [][]byte) bool {
@@ -395,13 +408,15 @@ func (ls *LedgerState) utxosByAddressBoundedPage(
 	}
 	var bodies [][]byte
 	if !q.MatchAllAddresses {
+		collected := newIndexBodies(len(q.AddressPatterns))
 		for _, p := range q.AddressPatterns {
 			body, err := patternIndexBody(p)
 			if err != nil {
 				return page, err
 			}
-			bodies = addIndexBody(bodies, body)
+			collected.add(body)
 		}
+		bodies = collected.bodies
 	}
 	var after *models.UtxoId
 	if q.After != nil {

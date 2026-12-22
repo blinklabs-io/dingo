@@ -365,12 +365,11 @@ func TestSearchUtxoAddressPatternsPreservesMatchIntent(t *testing.T) {
 	addrBytes, err := addr.Bytes()
 	require.NoError(t, err)
 
-	got, err := searchUtxoAddressPatterns(&utxorpcCardano.AddressPattern{
+	got := searchUtxoAddressPatterns(&utxorpcCardano.AddressPattern{
 		ExactAddress:   addrBytes,
 		PaymentPart:    payment,
 		DelegationPart: stake,
 	})
-	require.NoError(t, err)
 	require.Equal(t, []models.UtxoAddressPattern{{
 		ExactAddress:   addrBytes,
 		PaymentPart:    payment,
@@ -378,41 +377,22 @@ func TestSearchUtxoAddressPatternsPreservesMatchIntent(t *testing.T) {
 	}}, got)
 }
 
-func TestSearchUtxoAddressPatternsRejectsInvalidCredentialLength(t *testing.T) {
+// A pattern no address can satisfy has no query form: the search reads no
+// candidates for it instead of failing the request.
+func TestSearchUtxoAddressPatternsUnsatisfiableMatchesNothing(t *testing.T) {
 	t.Parallel()
 
-	tests := []struct {
-		name    string
-		pattern *utxorpcCardano.AddressPattern
-		message string
-	}{
-		{
-			name: "exact address",
-			pattern: &utxorpcCardano.AddressPattern{
-				ExactAddress: []byte{0x01},
-			},
-			message: "failed to decode exact address",
-		},
-		{
-			name: "payment part",
-			pattern: &utxorpcCardano.AddressPattern{
-				PaymentPart: []byte{0x01},
-			},
-			message: "invalid payment part length",
-		},
-		{
-			name: "delegation part",
-			pattern: &utxorpcCardano.AddressPattern{
-				DelegationPart: []byte{0x01},
-			},
-			message: "invalid delegation part length",
+	tests := map[string]*utxorpcCardano.AddressPattern{
+		"exact address": {ExactAddress: []byte{0x01}},
+		"payment part":  {PaymentPart: []byte{0x01}},
+		"delegation part": {
+			DelegationPart: bytes.Repeat([]byte{0x01}, 29),
 		},
 	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			_, err := searchUtxoAddressPatterns(tc.pattern)
-			require.ErrorContains(t, err, tc.message)
-			require.Equal(t, connect.CodeInvalidArgument, connect.CodeOf(err))
+	for name, pattern := range tests {
+		t.Run(name, func(t *testing.T) {
+			require.True(t, addressPatternHasConstraint(pattern))
+			require.Empty(t, searchUtxoAddressPatterns(pattern))
 		})
 	}
 }

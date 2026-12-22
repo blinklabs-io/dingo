@@ -39,7 +39,7 @@ type intersectionLimitLedger struct {
 	err    error
 }
 
-func (l *intersectionLimitLedger) GetIntersectPoint(
+func (l *intersectionLimitLedger) GetFirstIntersectPoint(
 	_ context.Context,
 	points []ocommon.Point,
 ) (*ocommon.Point, error) {

@@ -878,13 +878,23 @@ type eraBoundData struct {
 }
 
 // queryAnytime answers the hard-fork combinator's QueryAnytime, which asks
-// about one era whatever the current one is.
+// about one era whatever the current one is. The era index must name an era
+// the node knows: the reference node decodes it against its compiled era
+// list, which holds Dijkstra whether or not the network has enabled it, and
+// closes the connection for any other index, as for an era-tagged block
+// query, so it is an error here rather than an era not yet entered.
 func (ls *LedgerState) queryAnytime(
 	ctx context.Context,
 	query *olocalstatequery.AnytimeQuery,
 	txn ledgerdb.Txn,
 	transitionInfo *hardfork.TransitionInfo,
 ) (any, error) {
+	if eras.GetEraById(query.Era) == nil {
+		return nil, fmt.Errorf(
+			"anytime query for era index %d, which is not in the era list",
+			query.Era,
+		)
+	}
 	switch q := query.Query.(type) {
 	case *olocalstatequery.AnytimeEraStartQuery:
 		return ls.queryEraStart(ctx, query.Era, txn, transitionInfo)
@@ -2562,7 +2572,7 @@ func (ls *LedgerState) queryShelleyDRepState(
 		if err != nil {
 			return nil, err
 		}
-		allDelegators, err = ls.allDRepDelegators(ctx, txn)
+		allDelegators, err = ls.drepDelegatorsOf(ctx, txn, all)
 		if err != nil {
 			return nil, err
 		}
@@ -2781,6 +2791,27 @@ func (ls *LedgerState) drepRecordedDeposit(ctx context.Context, drep *models.Dre
 		return 0, nil
 	}
 	return *recorded, nil
+}
+
+// drepDelegatorsOf groups the voting delegations to dreps by DRep. When the
+// set serves accounts it reads the accounts its DRep index names for dreps,
+// and the staged ones, rather than every active account; otherwise it is
+// allDRepDelegators.
+func (ls *LedgerState) drepDelegatorsOf(
+	ctx context.Context,
+	txn ledgerdb.Txn,
+	dreps []*models.Drep,
+) (map[string][]olocalstatequery.StakeCredential, error) {
+	if _, ok := ls.ledgerDB().(stagingLedgerDB); !ok {
+		return ls.allDRepDelegators(ctx, txn)
+	}
+	txn, release := ls.readTxn(ctx, txn)
+	defer release()
+	src, ok := ls.accountListSource(txn)
+	if !ok {
+		return ls.allDRepDelegators(ctx, txn)
+	}
+	return src.drepDelegatorsOf(dreps)
 }
 
 // allDRepDelegators groups the voting delegations of the active accounts by
@@ -3077,11 +3108,7 @@ func (ls *LedgerState) queryShelleyUtxoByAddress(
 	} else if at.pinned() {
 		return nil, ErrUtxoAsOfUnavailable
 	} else {
-		utxos, err = ls.utxosByAddress(
-			addrs,
-			0,
-			txn,
-		)
+		utxos, err = ls.liveUtxosByAddress(addrs, txn)
 	}
 	if err != nil {
 		return nil, err
