@@ -143,12 +143,6 @@ func (d *BlobStoreS3) DeleteImmutableFile(
 	return nil
 }
 
-func (d *BlobStoreS3) isImmutableObject(fullObjectKey string) bool {
-	encoded := strings.TrimPrefix(fullObjectKey, d.prefix)
-	raw, err := hex.DecodeString(encoded)
-	return err == nil && strings.HasPrefix(string(raw), immutableObjectPrefix)
-}
-
 func (d *BlobStoreS3) ResetImmutableFiles(ctx context.Context) error {
 	files, err := d.ListImmutableFiles(ctx)
 	if err != nil {

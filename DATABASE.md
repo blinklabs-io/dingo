@@ -8721,6 +8721,12 @@ config `prefix` field, preserves the configured value verbatim: `foo` produces
 `foo<hex-key>`, while `foo/` produces `foo/<hex-key>`. An empty prefix in either
 form adds nothing. Keeping the option form literal preserves the object-key
 layout of existing deployments.
+Iterators and key listings skip any object whose name is not even-length hex
+after the store prefix, so a literal prefix `foo` never reads or fails on a
+sibling `fooab/...` or `foo-old...` object. A flat sibling prefix whose
+remainder is valid hex, such as `fooab<hex-key>` beside `foo`, names the same
+object as a `foo` key and cannot be told apart; give stores sharing a bucket
+prefixes that end in `/`.
 
 ```mermaid
 flowchart LR

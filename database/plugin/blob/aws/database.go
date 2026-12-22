@@ -82,12 +82,21 @@ func readBlobBodyWithLimit(r io.Reader, maxBytes int64) ([]byte, error) {
 	return data, nil
 }
 
-func (d *BlobStoreS3) isNamespacedObject(key string) bool {
-	namespacePrefix := strings.TrimSuffix(d.prefix, "/")
-	if namespacePrefix != "" {
-		namespacePrefix += "/"
+// storeKey returns the store key encoded in an object name. This store only
+// writes even-length hex after its prefix, so any other name belongs to
+// something else sharing the bucket -- a namespace directory, or a sibling
+// prefix that merely starts with this one, such as fooab/ beside foo -- and
+// reports false rather than failing the listing.
+func (d *BlobStoreS3) storeKey(fullObjectKey string) (string, bool) {
+	encoded, ok := strings.CutPrefix(fullObjectKey, d.prefix)
+	if !ok {
+		return "", false
 	}
-	return strings.HasPrefix(key, namespacePrefix+".dingo-namespaces/")
+	raw, err := hex.DecodeString(encoded)
+	if err != nil {
+		return "", false
+	}
+	return string(raw), true
 }
 
 // s3Txn stages S3 operations until commit. Commit applies the staged object
@@ -552,18 +561,11 @@ func (it *s3StreamIterator) advance(ctx context.Context) {
 		}
 		fullObjectKey := aws.ToString(it.page[it.pageIdx].Key)
 		it.pageIdx++
-		if it.store.isNamespacedObject(fullObjectKey) ||
-			it.store.isImmutableObject(fullObjectKey) {
+		externalKey, ok := it.store.storeKey(fullObjectKey)
+		if !ok || strings.HasPrefix(externalKey, immutableObjectPrefix) {
 			continue
 		}
-		objectKey := strings.TrimPrefix(fullObjectKey, it.store.prefix)
-		externalKey, err := hex.DecodeString(objectKey)
-		if err != nil {
-			it.err = fmt.Errorf("error decoding s3 key: %w", err)
-			it.valid = false
-			return
-		}
-		it.key = string(externalKey)
+		it.key = externalKey
 		if it.seek != "" && it.key < it.seek {
 			continue
 		}
@@ -1275,18 +1277,11 @@ func (d *BlobStoreS3) listKeysToFile(
 		}
 		for _, obj := range page.Contents {
 			fullObjectKey := aws.ToString(obj.Key)
-			if d.isNamespacedObject(fullObjectKey) ||
-				d.isImmutableObject(fullObjectKey) {
+			externalKey, ok := d.storeKey(fullObjectKey)
+			if !ok || strings.HasPrefix(externalKey, immutableObjectPrefix) {
 				continue
 			}
-			key := strings.TrimPrefix(fullObjectKey, d.prefix)
-			externalKey, err := hex.DecodeString(key)
-			if err != nil {
-				return nil, cleanup(
-					fmt.Errorf("error decoding s3 key: %w", err),
-				)
-			}
-			if err := reversekey.Write(file, string(externalKey)); err != nil {
+			if err := reversekey.Write(file, externalKey); err != nil {
 				return nil, cleanup(err)
 			}
 		}

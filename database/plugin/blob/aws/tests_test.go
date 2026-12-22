@@ -503,6 +503,89 @@ func TestProviderScopesObjectsToDataDirNamespace(t *testing.T) {
 	}
 }
 
+func TestIteratorsSkipObjectsNestedBelowPrefix(t *testing.T) {
+	t.Parallel()
+	for _, prefix := range []string{"foo", "foo/"} {
+		t.Run(prefix, func(t *testing.T) {
+			t.Parallel()
+			ownKey := []byte("own-key")
+			fake := &fakeS3List{keys: []string{
+				prefix + hex.EncodeToString(ownKey),
+				"fooab/not-hex",
+				"fooab/" + hex.EncodeToString([]byte("sibling")),
+				"foo/nested/" + hex.EncodeToString([]byte("nested")),
+			}}
+			sort.Strings(fake.keys)
+			srv := httptest.NewServer(http.HandlerFunc(fake.handler))
+			defer srv.Close()
+			store := storeOnFake(t, srv)
+			store.prefix = prefix
+
+			txn := store.NewTransaction(false)
+			it := store.NewIterator(txn, types.BlobIteratorOptions{})
+			require.NotNil(t, it)
+			it.Rewind()
+			require.True(t, it.Valid())
+			require.Equal(t, ownKey, it.Item().Key())
+			it.Next()
+			require.NoError(t, it.Err())
+			require.False(t, it.Valid())
+			it.Close()
+			require.NoError(t, txn.Rollback())
+
+			keys, err := store.listKeysToFile(types.BlobIteratorOptions{})
+			require.NoError(t, err)
+			t.Cleanup(func() { keys.Close() })
+			got, valid, err := keys.NextReverse()
+			require.NoError(t, err)
+			require.True(t, valid)
+			require.Equal(t, string(ownKey), got)
+			_, valid, err = keys.NextReverse()
+			require.NoError(t, err)
+			require.False(t, valid)
+		})
+	}
+}
+
+func TestIteratorsSkipFlatSiblingObjectsThatAreNotStoreKeys(t *testing.T) {
+	t.Parallel()
+	ownKey := []byte("own-key")
+	fake := &fakeS3List{keys: []string{
+		"foo" + hex.EncodeToString(ownKey),
+		"foo-old" + hex.EncodeToString([]byte("sibling")),
+		"foob" + hex.EncodeToString([]byte("odd")),
+	}}
+	sort.Strings(fake.keys)
+	srv := httptest.NewServer(http.HandlerFunc(fake.handler))
+	defer srv.Close()
+	store := storeOnFake(t, srv)
+	store.prefix = "foo"
+
+	txn := store.NewTransaction(false)
+	it := store.NewIterator(txn, types.BlobIteratorOptions{})
+	require.NotNil(t, it)
+	it.Rewind()
+	require.NoError(t, it.Err())
+	require.True(t, it.Valid())
+	require.Equal(t, ownKey, it.Item().Key())
+	it.Next()
+	require.NoError(t, it.Err())
+	require.False(t, it.Valid())
+	it.Close()
+	require.NoError(t, txn.Rollback())
+
+	keys, err := store.listKeysToFile(types.BlobIteratorOptions{})
+	require.NoError(t, err)
+	t.Cleanup(func() { keys.Close() })
+	got, valid, err := keys.NextReverse()
+	require.NoError(t, err)
+	require.True(t, valid)
+	require.Equal(t, string(ownKey), got)
+	_, valid, err = keys.NextReverse()
+	require.NoError(t, err)
+	require.False(t, valid)
+}
+
 func TestLegacyPrefixExcludesNamespacedObjectsFromIterators(t *testing.T) {
 	t.Parallel()
 	for _, prefix := range []string{"", "dingo"} {
