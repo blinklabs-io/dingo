@@ -46,8 +46,15 @@ Genesis assumes at least one honest, caught-up, available upstream peer. Peer
 discovery must make that peer reachable; endpoint or operator labels cannot
 prove this assumption. Limit on Eagerness constrains progress past competing
 candidates' intersection, while density disconnection and patience remove
-unsuitable peers. The fully fetched local and peer fork paths are compared from
-their exact common intersection. See the [reference Genesis
+unsuitable peers. Dingo keeps only a bounded window of each peer's recent
+headers, so two peers on the same chain can share no retained point, for
+example one a few blocks behind and one re-intersected at the local tip. A
+point found on the node's own chain joins such windows: the intersection is
+then the head of the peer behind, as in the reference, whose candidate
+fragments all run back to the immutable tip. Windows that cannot be joined this
+way keep the limit at k past the last point every candidate shared. The fully
+fetched local and peer fork paths are compared from their exact common
+intersection. See the [reference Genesis
 design](https://ouroboros-consensus.cardano.intersectmbo.org/docs/references/miscellaneous/genesis_design/).
 
 A positive `corroborationPeers` adds a separate policy: peers in distinct

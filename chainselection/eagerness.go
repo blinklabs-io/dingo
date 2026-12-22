@@ -135,8 +135,10 @@ func (cs *ChainSelector) TryEagernessLimit() (EagernessLimit, bool) {
 //
 // With a single candidate the intersection is that candidate's own head, so
 // the cap never holds back a lone peer. Retained fragments are bounded, so
-// candidates can stop sharing a retained point; the limit then stays k past
-// the last common point recorded. Whichever point the limit is measured from,
+// candidates on one chain can stop sharing a retained point. A fragment that
+// ends on the local chain at or below a local-chain point another holds still
+// intersects it at its head (see localChainJoins); otherwise the limit stays k
+// past the last common point recorded. Whichever point the limit is measured from,
 // it is never below k past the immutable tip (localTip less k), as the
 // reference's limit fragment never falls below the immutable tip. A fragment whose head is below the immutable tip cannot be
 // switched to without a rollback past k, and the reference disconnects such a
@@ -276,6 +278,9 @@ func (cs *ChainSelector) computeEagernessLimitFromPeersLocked(
 	for _, other := range fragments[1:] {
 		tip, ok := fragments[0].intersectTip(other)
 		if !ok {
+			tip, ok = cs.localChainIntersect(fragments[0], other, localTip)
+		}
+		if !ok {
 			return fallback()
 		}
 		if tip.BlockNumber < common.BlockNumber {
@@ -283,7 +288,7 @@ func (cs *ChainSelector) computeEagernessLimitFromPeersLocked(
 		}
 	}
 	for _, fragment := range fragments[1:] {
-		if !fragment.containsPoint(common.Point) {
+		if !cs.fragmentHolds(fragment, common, localTip) {
 			return fallback()
 		}
 	}
@@ -620,17 +625,40 @@ func (cs *ChainSelector) eagernessAdmissionStatus(
 		return false, true
 	}
 	defer releaseGeneration()
+	within, tracked, applied = cs.eagernessAdmissionStatusOnce(
+		connId, blockNumber, appliedTip != nil, applied,
+	)
+	// A held header may be held only because windows on one chain share no
+	// retained point; once the points the computation asked about have been
+	// looked up on the local chain, the limit is measured again.
+	if tracked && !within && cs.resolveLocalJoins(applied) {
+		within, tracked, _ = cs.eagernessAdmissionStatusOnce(
+			connId, blockNumber, true, applied,
+		)
+	}
+	return within, tracked
+}
+
+// eagernessAdmissionStatusOnce measures the limit once under the read lock.
+// Without a supplied applied tip it measures from the selector's own local
+// tip, which it returns so a second measurement uses the same one.
+func (cs *ChainSelector) eagernessAdmissionStatusOnce(
+	connId ouroboros.ConnectionId,
+	blockNumber uint64,
+	haveApplied bool,
+	applied ochainsync.Tip,
+) (within, tracked bool, measuredFrom ochainsync.Tip) {
 	cs.mutex.RLock()
 	defer cs.mutex.RUnlock()
-	if appliedTip == nil {
+	if !haveApplied {
 		applied = cs.localTip
 	}
 	limit := cs.computeEagernessLimitLocked(&connId, applied)
 	if !limit.Active {
-		return true, true
+		return true, true, applied
 	}
 	if _, tracked := cs.admissionPeerTipLocked(connId); !tracked {
-		return false, false
+		return false, false, applied
 	}
-	return blockNumber <= limit.BlockNumber, true
+	return blockNumber <= limit.BlockNumber, true, applied
 }

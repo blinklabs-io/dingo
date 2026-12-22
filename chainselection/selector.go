@@ -510,6 +510,12 @@ type ChainSelector struct {
 	// has its own lock: the comparisons run under the selector's read lock.
 	witnessMatches  witnessMatches
 	eagernessAnchor *eagernessAnchor
+	// localJoins records which candidate fragment points are on the node's
+	// own chain, so the Limit on Eagerness can join bounded windows that
+	// share no retained point. It has its own lock: the limit reads it under
+	// the read lock and the lookups that fill it run without the selector
+	// lock.
+	localJoins localChainJoins
 
 	// jumpRecords holds the candidate fragments ChainSync Jumping assigns to
 	// peers that do not stream (see jumping.go). Guarded by mutex.
