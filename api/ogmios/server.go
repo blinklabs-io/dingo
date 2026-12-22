@@ -72,6 +72,14 @@ func (s *Server) Start(ctx context.Context) error {
 		maxQueuedRequests: s.maxQueuedRequests,
 		maxQueuedBytes:    s.maxQueuedBytes,
 	}
+	if s.health != nil && s.health.chain != nil {
+		watched := make(chan struct{})
+		transport.healthWatched = watched
+		go func() {
+			defer close(watched)
+			s.health.watch(runCtx)
+		}()
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", transport.serve)
 	transport.handler = apitracing.Handler(mux, httpcors.Handler(
@@ -111,7 +119,9 @@ type transport struct {
 	cancel     context.CancelFunc
 	newSession func() session
 	health     *health
-	heartbeat  <-chan time.Time
+	// healthWatched closes when the health tip watcher has stopped.
+	healthWatched <-chan struct{}
+	heartbeat     <-chan time.Time
 	// maxRequestBytes is Server.maxRequestBytes.
 	maxRequestBytes int64
 	// maxQueuedRequests and maxQueuedBytes are the Server fields.
@@ -226,8 +236,15 @@ func shutdown(ctx context.Context, srv *http.Server) error {
 	}
 	select {
 	case <-t.drained:
-		return err
 	case <-ctx.Done():
 		return errors.Join(err, ctx.Err())
 	}
+	if t.healthWatched != nil {
+		select {
+		case <-t.healthWatched:
+		case <-ctx.Done():
+			return errors.Join(err, ctx.Err())
+		}
+	}
+	return err
 }

@@ -44,12 +44,18 @@ var healthEraNames = []string{
 	"dijkstra",
 }
 
+// healthRetryDelay is how long the tip watcher waits before following the
+// chain again after losing it, as Ogmios waits to reconnect to its node.
+const healthRetryDelay = 5 * time.Second
+
 // health answers GET /health and keeps the connection metrics it reports.
 type health struct {
+	chain   ChainSource
 	source  LedgerStateSource
 	network string
 	started time.Time
 	now     func() time.Time
+	retry   time.Duration
 
 	mu              sync.Mutex
 	active          int64
@@ -61,23 +67,96 @@ type health struct {
 	sessionMinMs    float64
 	sessionMaxMs    float64
 	maxLiveHeapByte uint64
-	// lastTip and lastTipSeen are the tip the previous report found and
-	// when a report first found it. Ogmios measures synchronization when
-	// a new tip arrives, so a chain that stops growing keeps the
+	// tip is the chain tip the watcher last received, arrived when it
+	// arrived, and arrivals counts the tips received. Ogmios measures
+	// synchronization at arrival, so a chain that stops growing keeps the
 	// synchronization it had rather than falling behind the clock.
-	lastTip     ChainPoint
-	lastTipSeen time.Time
-	// last is the most recent report that read the ledger.
-	last *healthTip
+	tip      ChainTip
+	arrived  time.Time
+	arrivals uint64
+	// following is whether the watcher holds a cursor at the tip.
+	following bool
+	// placed is the latest tip a report placed in the era history.
+	placed *healthPlacement
 }
 
-func newHealth(source LedgerStateSource, networkMagic uint32) *health {
+// healthPlacement is a tip's place in the era history, for the arrival it
+// was computed for.
+type healthPlacement struct {
+	arrival      uint64
+	era          string
+	epoch        uint64
+	slotInEpoch  uint64
+	synchronized int64
+}
+
+func newHealth(
+	chain ChainSource,
+	source LedgerStateSource,
+	networkMagic uint32,
+) *health {
 	return &health{
+		chain:   chain,
 		source:  source,
 		network: healthNetworkName(networkMagic),
 		started: time.Now(),
 		now:     time.Now,
+		retry:   healthRetryDelay,
 	}
+}
+
+// watch follows the chain from its tip and records each tip as it arrives,
+// as Ogmios's health client does, until ctx ends.
+func (h *health) watch(ctx context.Context) {
+	for {
+		h.follow(ctx)
+		h.mu.Lock()
+		h.following = false
+		h.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(h.retry):
+		}
+	}
+}
+
+// follow records the tip and every tip after it until the cursor fails.
+func (h *health) follow(ctx context.Context) {
+	tip := h.chain.Tip(ctx)
+	var cursor ChainCursor
+	var err error
+	if tip.Origin {
+		cursor, err = h.chain.FromOrigin(ctx)
+	} else {
+		cursor, _, tip, err = h.chain.Intersect(
+			ctx, []ChainPoint{{Slot: tip.Slot, ID: tip.ID}},
+		)
+	}
+	if err != nil {
+		return
+	}
+	defer cursor.Close()
+	h.arrive(tip)
+	for {
+		event, err := cursor.Next(ctx)
+		if err != nil {
+			return
+		}
+		h.arrive(event.Tip)
+	}
+}
+
+func (h *health) arrive(tip ChainTip) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.following = true
+	if h.arrivals > 0 && tip == h.tip {
+		return
+	}
+	h.tip = tip
+	h.arrived = h.now()
+	h.arrivals++
 }
 
 // healthNetworkName names the network the way Ogmios does.
@@ -194,20 +273,11 @@ type healthLastTip struct {
 	Height uint64 `json:"height"`
 }
 
-// healthTip is what the report says about the chain's tip.
-type healthTip struct {
-	tip          ChainTip
-	era          string
-	epoch        uint64
-	slotInEpoch  uint64
-	synchronized int64
-	// seen is when a report first found this tip.
-	seen time.Time
-}
-
 var errHealthSlotOutsideEras = errors.New(
 	"tip slot is outside every known era",
 )
+
+var errHealthNotFollowing = errors.New("not following the chain")
 
 func (h *health) serve(w http.ResponseWriter, r *http.Request) {
 	report := healthReport{
@@ -218,38 +288,51 @@ func (h *health) serve(w http.ResponseWriter, r *http.Request) {
 		ConnectionStatus:       "disconnected",
 		Version:                version.GetVersionString(),
 	}
+	h.mu.Lock()
+	tip, arrived, arrival, following := h.tip, h.arrived, h.arrivals, h.following
+	h.mu.Unlock()
+
 	status := http.StatusInternalServerError
-	tip, err := h.observe(r.Context())
+	var placement healthPlacement
+	err := errHealthNotFollowing
+	if following && arrival > 0 {
+		placement, err = h.place(r.Context(), tip, arrived)
+		placement.arrival = arrival
+	}
 	if err == nil {
 		report.NetworkSynchronization = json.RawMessage(
-			formatHealthSync(tip.synchronized),
+			formatHealthSync(placement.synchronized),
 		)
-		report.CurrentEra = &tip.era
+		report.CurrentEra = &placement.era
 		report.ConnectionStatus = "connected"
 		status = http.StatusAccepted
-		if tip.synchronized == healthSyncScale {
+		if placement.synchronized == healthSyncScale {
 			status = http.StatusOK
 		}
 	}
-	// Like Ogmios, a report that cannot read the ledger still names the
-	// last tip it knew, clearing only the era and the synchronization.
+	// A report placing an older tip than one already placed, by finishing
+	// after a later request, keeps the later one. Like Ogmios, a report that
+	// cannot read the ledger still gives the last tip, epoch and slot it
+	// knew, clearing only the era and the synchronization.
 	h.mu.Lock()
-	if err == nil {
-		h.last = &tip
+	if err == nil && (h.placed == nil || h.placed.arrival <= arrival) {
+		h.placed = &placement
 	}
-	last := h.last
+	placed := h.placed
 	h.mu.Unlock()
-	if last != nil {
-		seen := encodeUTCTime(last.seen)
-		if !last.tip.Origin {
+	if arrival > 0 {
+		update := encodeUTCTime(arrived)
+		if !tip.Origin {
 			report.LastKnownTip = healthLastTip{
-				Slot: last.tip.Slot, ID: last.tip.ID, Height: last.tip.Height,
+				Slot: tip.Slot, ID: tip.ID, Height: tip.Height,
 			}
 		}
-		report.LastTipUpdate = &seen
-		report.CurrentEpoch = &last.epoch
-		report.SlotInEpoch = &last.slotInEpoch
+		report.LastTipUpdate = &update
 		report.Network = &h.network
+	}
+	if placed != nil {
+		report.CurrentEpoch = &placed.epoch
+		report.SlotInEpoch = &placed.slotInEpoch
 	}
 	body, err := json.Marshal(report)
 	if err != nil {
@@ -261,52 +344,41 @@ func (h *health) serve(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(body)
 }
 
-// observe reads the tip and its place in the era history from one ledger
-// state, so every field describes the same point.
-func (h *health) observe(ctx context.Context) (healthTip, error) {
+// place finds tip's era, epoch and slot in epoch in the ledger's era
+// history, and how synchronized the tip was when it arrived.
+func (h *health) place(
+	ctx context.Context,
+	tip ChainTip,
+	arrived time.Time,
+) (healthPlacement, error) {
 	if h.source == nil {
-		return healthTip{}, errors.New("no ledger state source")
+		return healthPlacement{}, errors.New("no ledger state source")
 	}
 	state, err := h.source.Acquire(ctx, nil)
 	if err != nil {
-		return healthTip{}, err
+		return healthPlacement{}, err
 	}
 	defer state.Close()
-	point, err := state.Point(ctx)
-	if err != nil {
-		return healthTip{}, err
-	}
-	height, _, err := state.BlockHeight(ctx)
-	if err != nil {
-		return healthTip{}, err
-	}
 	systemStart, err := state.StartTime(ctx)
 	if err != nil {
-		return healthTip{}, err
+		return healthPlacement{}, err
 	}
 	summaries, err := state.EraSummaries(ctx)
 	if err != nil {
-		return healthTip{}, err
+		return healthPlacement{}, err
 	}
 	// Ogmios places the origin at slot 0.
-	slot := point.Slot
-	if point.Origin {
+	slot := tip.Slot
+	if tip.Origin {
 		slot = 0
 	}
 	index, summary, ok := healthEraAt(summaries, slot)
 	if !ok || index >= len(healthEraNames) ||
 		summary.Parameters.EpochLength == 0 {
-		return healthTip{}, errHealthSlotOutsideEras
+		return healthPlacement{}, errHealthSlotOutsideEras
 	}
 	sinceEraStart := slot - summary.Start.Slot
-	seen := h.tipSeen(point)
-	return healthTip{
-		tip: ChainTip{
-			Origin: point.Origin,
-			Slot:   point.Slot,
-			ID:     point.ID,
-			Height: height,
-		},
+	return healthPlacement{
 		era: healthEraNames[index],
 		epoch: summary.Start.Epoch +
 			sinceEraStart/summary.Parameters.EpochLength,
@@ -314,23 +386,11 @@ func (h *health) observe(ctx context.Context) (healthTip, error) {
 		synchronized: healthSynchronization(
 			healthSlotSeconds(summary, sinceEraStart),
 			roundHalfEvenSeconds(
-				big.NewInt(seen.Sub(systemStart).Nanoseconds()),
+				big.NewInt(arrived.Sub(systemStart).Nanoseconds()),
 				big.NewInt(int64(time.Second)),
 			),
 		),
-		seen: seen,
 	}, nil
-}
-
-// tipSeen returns when a report first found point as the tip.
-func (h *health) tipSeen(point ChainPoint) time.Time {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.lastTipSeen.IsZero() || point != h.lastTip {
-		h.lastTip = point
-		h.lastTipSeen = h.now()
-	}
-	return h.lastTipSeen
 }
 
 // healthEraAt finds the era whose slots include slot.

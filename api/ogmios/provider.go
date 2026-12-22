@@ -140,7 +140,9 @@ func RegisterProvider(host *plugin.Host) error {
 				maxRequestBytes:   cfg.MaxRequestBytes,
 				maxQueuedRequests: cfg.MaxQueuedRequests,
 				maxQueuedBytes:    cfg.MaxQueuedBytes,
-				health:            newHealth(deps.LedgerState, deps.NetworkMagic),
+				health: newHealth(
+					deps.Chain, deps.LedgerState, deps.NetworkMagic,
+				),
 				newSession: newSessionFactory(
 					&txSubmission{mempool: deps.Mempool, ledger: deps.Ledger},
 					deps.MempoolMonitor,

@@ -21,7 +21,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -34,19 +36,52 @@ import (
 
 var healthStarted = time.Date(2026, time.December, 1, 8, 30, 0, 500_000_000, time.UTC)
 
-func newTestHealth(source LedgerStateSource, now time.Time) *health {
+// testTip is at slot 10, 6 slots into the fake ledger's second era, which
+// starts at slot 4 and 1.5s after the system start with 1s slots: 7.5s,
+// which rounds half to even to 8s.
+var testTip = ChainTip{Slot: 10, ID: "ab", Height: 100}
+
+// testClock is a settable clock for a health.
+type testClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *testClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *testClock) Set(now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = now
+}
+
+func newTestHealth(source LedgerStateSource, clock *testClock) *health {
 	return &health{
 		source:  source,
 		network: "preview",
 		started: healthStarted,
-		now:     func() time.Time { return now },
+		now:     clock.Now,
 	}
+}
+
+// arriveAt records tip as arriving at the given time since the fake ledger's
+// system start.
+func arriveAt(h *health, clock *testClock, tip ChainTip, at time.Duration) {
+	clock.Set(fakeStartTime.Add(at))
+	h.arrive(tip)
 }
 
 // getHealth answers GET /health and returns the status and the report with
 // the runtime figures, which vary from run to run, checked and removed.
 func getHealth(t *testing.T, h *health) (int, map[string]any) {
 	t.Helper()
+	// The live heap is measured at the end of a collection, so it reads 0
+	// until the first one.
+	runtime.GC()
 	recorder := httptest.NewRecorder()
 	h.serve(recorder, httptest.NewRequest(http.MethodGet, "/health", nil))
 	require.Equal(
@@ -76,13 +111,13 @@ func keysOf(m map[string]any) []string {
 	return keys
 }
 
-func TestHealthReportsTheTipFromTheLedger(t *testing.T) {
+func TestHealthReportsTheTipAsItArrived(t *testing.T) {
 	t.Parallel()
-	// Slot 10 is 6 slots into the second era, which starts at slot 4 and 1.5s
-	// after the system start with 1s slots: 7.5s, rounded half to even to 8s.
-	source := &fakeLedger{tip: ChainPoint{Slot: 10, ID: "ab"}}
-	now := fakeStartTime.Add(8 * time.Second)
-	status, report := getHealth(t, newTestHealth(source, now))
+	clock := &testClock{}
+	source := &fakeLedger{}
+	h := newTestHealth(source, clock)
+	arriveAt(h, clock, testTip, 8*time.Second)
+	status, report := getHealth(t, h)
 
 	require.Equal(t, http.StatusOK, status)
 	require.Equal(t, map[string]any{
@@ -109,8 +144,9 @@ func TestHealthReportsTheTipFromTheLedger(t *testing.T) {
 
 func TestHealthWritesTheSynchronizationWithFiveDecimals(t *testing.T) {
 	t.Parallel()
-	source := &fakeLedger{tip: ChainPoint{Slot: 10, ID: "ab"}}
-	h := newTestHealth(source, fakeStartTime.Add(1000*time.Second))
+	clock := &testClock{}
+	h := newTestHealth(&fakeLedger{}, clock)
+	arriveAt(h, clock, testTip, 1000*time.Second)
 	recorder := httptest.NewRecorder()
 	h.serve(recorder, httptest.NewRequest(http.MethodGet, "/health", nil))
 	require.Equal(t, http.StatusAccepted, recorder.Code)
@@ -127,9 +163,10 @@ func TestHealthCountsATipWithinAMinuteAsSynchronized(t *testing.T) {
 		{behind: 60 * time.Second, status: http.StatusOK, sync: 1},
 		{behind: 61 * time.Second, status: http.StatusAccepted, sync: 0.11594},
 	} {
-		source := &fakeLedger{tip: ChainPoint{Slot: 10, ID: "ab"}}
-		now := fakeStartTime.Add(8*time.Second + tc.behind)
-		status, report := getHealth(t, newTestHealth(source, now))
+		clock := &testClock{}
+		h := newTestHealth(&fakeLedger{}, clock)
+		arriveAt(h, clock, testTip, 8*time.Second+tc.behind)
+		status, report := getHealth(t, h)
 		require.Equal(t, tc.status, status, tc.behind)
 		require.Equal(t, tc.sync, report["networkSynchronization"], tc.behind)
 	}
@@ -137,10 +174,10 @@ func TestHealthCountsATipWithinAMinuteAsSynchronized(t *testing.T) {
 
 func TestHealthAtTheOriginIsTheFirstEra(t *testing.T) {
 	t.Parallel()
-	source := &fakeLedger{tip: ChainPoint{Origin: true}}
-	status, report := getHealth(
-		t, newTestHealth(source, fakeStartTime.Add(30*time.Second)),
-	)
+	clock := &testClock{}
+	h := newTestHealth(&fakeLedger{}, clock)
+	arriveAt(h, clock, ChainTip{Origin: true}, 30*time.Second)
+	status, report := getHealth(t, h)
 	require.Equal(t, http.StatusOK, status)
 	require.Equal(t, "origin", report["lastKnownTip"])
 	require.Equal(t, "byron", report["currentEra"])
@@ -148,27 +185,247 @@ func TestHealthAtTheOriginIsTheFirstEra(t *testing.T) {
 	require.Equal(t, 0.0, report["slotInEpoch"])
 }
 
-func TestHealthIsDisconnectedWhenTheLedgerFails(t *testing.T) {
+func TestHealthBeforeAnyTipIsDisconnected(t *testing.T) {
 	t.Parallel()
-	for name, source := range map[string]LedgerStateSource{
-		"acquire": &fakeLedger{fail: errors.New("closed")},
-		"query":   &failingLedger{err: errors.New("closed")},
-		"none":    nil,
+	status, report := getHealth(t, newTestHealth(&fakeLedger{}, &testClock{}))
+	require.Equal(t, http.StatusInternalServerError, status)
+	require.Equal(t, "disconnected", report["connectionStatus"])
+	require.Equal(t, "origin", report["lastKnownTip"])
+	for _, field := range []string{
+		"lastTipUpdate", "networkSynchronization", "currentEra",
+		"currentEpoch", "slotInEpoch", "network",
 	} {
-		status, report := getHealth(
-			t, newTestHealth(source, fakeStartTime.Add(time.Hour)),
-		)
+		require.Contains(t, report, field)
+		require.Nil(t, report[field], field)
+	}
+}
+
+func TestHealthKeepsTheLastTipWhenTheLedgerFails(t *testing.T) {
+	t.Parallel()
+	for name, failing := range map[string]func(*fakeLedger, *health){
+		"acquire": func(l *fakeLedger, _ *health) {
+			l.mu.Lock()
+			l.fail = errors.New("closed")
+			l.mu.Unlock()
+		},
+		"query": func(_ *fakeLedger, h *health) {
+			h.source = &failingLedger{err: errors.New("closed")}
+		},
+		"none": func(_ *fakeLedger, h *health) { h.source = nil },
+		"lost chain": func(_ *fakeLedger, h *health) {
+			h.mu.Lock()
+			h.following = false
+			h.mu.Unlock()
+		},
+	} {
+		clock := &testClock{}
+		source := &fakeLedger{}
+		h := newTestHealth(source, clock)
+		arriveAt(h, clock, testTip, 8*time.Second)
+		status, connected := getHealth(t, h)
+		require.Equal(t, http.StatusOK, status, name)
+
+		failing(source, h)
+		status, report := getHealth(t, h)
 		require.Equal(t, http.StatusInternalServerError, status, name)
 		require.Equal(t, "disconnected", report["connectionStatus"], name)
-		require.Equal(t, "origin", report["lastKnownTip"], name)
-		for _, field := range []string{
-			"lastTipUpdate", "networkSynchronization", "currentEra",
-			"currentEpoch", "slotInEpoch", "network",
-		} {
+		for _, field := range []string{"networkSynchronization", "currentEra"} {
 			require.Contains(t, report, field, name)
 			require.Nil(t, report[field], name+" "+field)
 		}
+		for _, field := range []string{
+			"lastKnownTip", "lastTipUpdate", "currentEpoch", "slotInEpoch",
+			"network",
+		} {
+			require.Equal(t, connected[field], report[field], name+" "+field)
+		}
 	}
+}
+
+func TestHealthMeasuresSynchronizationWhenTheTipArrives(t *testing.T) {
+	t.Parallel()
+	// The tip arrives 8s after the system start, synchronized, but is first
+	// asked about an hour later: it stays synchronized, stamped at arrival.
+	clock := &testClock{}
+	h := newTestHealth(&fakeLedger{}, clock)
+	arriveAt(h, clock, testTip, 8*time.Second)
+	clock.Set(fakeStartTime.Add(time.Hour))
+
+	status, report := getHealth(t, h)
+	require.Equal(t, http.StatusOK, status)
+	require.Equal(t, 1.0, report["networkSynchronization"])
+	require.Equal(t, "2022-10-25T00:00:08Z", report["lastTipUpdate"])
+
+	// A tip that arrives late is measured then: slot 11 is 8.5s, which
+	// rounds half to even to 8s, against 3608s.
+	arriveAt(h, clock, ChainTip{Slot: 11, ID: "cd", Height: 101}, time.Hour+8*time.Second)
+	status, report = getHealth(t, h)
+	require.Equal(t, http.StatusAccepted, status)
+	require.Equal(t, "2022-10-25T01:00:08Z", report["lastTipUpdate"])
+	require.Equal(t, 0.00221, report["networkSynchronization"])
+}
+
+// gatedLedger holds its first Acquire until open is closed.
+type gatedLedger struct {
+	LedgerStateSource
+	entered chan struct{}
+	open    chan struct{}
+	once    sync.Once
+}
+
+func (g *gatedLedger) Acquire(
+	ctx context.Context,
+	point *ChainPoint,
+) (LedgerState, error) {
+	first := false
+	g.once.Do(func() { first = true })
+	if first {
+		close(g.entered)
+		<-g.open
+	}
+	return g.LedgerStateSource.Acquire(ctx, point)
+}
+
+func TestHealthKeepsTheLaterTipWhenAnEarlierReportFinishesLast(t *testing.T) {
+	t.Parallel()
+	clock := &testClock{}
+	source := &fakeLedger{}
+	gate := &gatedLedger{
+		LedgerStateSource: source,
+		entered:           make(chan struct{}),
+		open:              make(chan struct{}),
+	}
+	h := newTestHealth(gate, clock)
+	arriveAt(h, clock, testTip, 8*time.Second)
+	slow := make(chan struct{})
+	go func() {
+		defer close(slow)
+		h.serve(
+			httptest.NewRecorder(),
+			httptest.NewRequest(http.MethodGet, "/health", nil),
+		)
+	}()
+	testutil.RequireReceive(t, gate.entered, testutil.AsyncWait, "slow report")
+
+	// Slot 432010 is in epoch 2 of the second era.
+	arriveAt(h, clock, ChainTip{Slot: 432010, ID: "cd", Height: 200}, 432008*time.Second)
+	status, _ := getHealth(t, h)
+	require.Equal(t, http.StatusOK, status)
+	close(gate.open)
+	testutil.RequireReceive(t, slow, testutil.AsyncWait, "slow report")
+
+	source.mu.Lock()
+	source.fail = errors.New("closed")
+	source.mu.Unlock()
+	status, report := getHealth(t, h)
+	require.Equal(t, http.StatusInternalServerError, status)
+	require.Equal(t, 2.0, report["currentEpoch"])
+	require.Equal(t, 6.0, report["slotInEpoch"])
+}
+
+func TestHealthWatcherRecordsEachTipAsItArrives(t *testing.T) {
+	t.Parallel()
+	start := ChainTip{Slot: 10, ID: hashA, Height: 100}
+	chain := &fakeChain{
+		tip:   start,
+		known: map[ChainPoint]struct{}{{Slot: 10, ID: hashA}: {}},
+	}
+	clock := &testClock{now: fakeStartTime.Add(8 * time.Second)}
+	h := newTestHealth(&fakeLedger{}, clock)
+	h.chain = chain
+	ctx, cancel := context.WithCancel(t.Context())
+	watched := make(chan struct{})
+	go func() {
+		defer close(watched)
+		h.watch(ctx)
+	}()
+	defer func() {
+		cancel()
+		testutil.RequireReceive(t, watched, testutil.AsyncWait, "watcher")
+	}()
+	arrived := func(tip ChainTip, at time.Time) func() bool {
+		return func() bool {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			return h.following && h.tip == tip && h.arrived.Equal(at)
+		}
+	}
+	testutil.WaitForCondition(
+		t, arrived(start, clock.Now()), testutil.AsyncWait, "first tip",
+	)
+
+	next := ChainTip{Slot: 11, ID: hashB, Height: 101}
+	clock.Set(fakeStartTime.Add(9 * time.Second))
+	chain.cursor(0).events <- ChainEvent{Tip: next}
+	testutil.WaitForCondition(
+		t, arrived(next, clock.Now()), testutil.AsyncWait, "next tip",
+	)
+	// The same tip arriving again keeps its first arrival time.
+	clock.Set(fakeStartTime.Add(time.Hour))
+	chain.cursor(0).events <- ChainEvent{Tip: next}
+	testutil.WaitForCondition(t, func() bool {
+		return chain.cursor(0).hasWaited() && len(chain.cursor(0).events) == 0
+	}, testutil.AsyncWait, "repeat delivered")
+	require.True(t, arrived(next, fakeStartTime.Add(9*time.Second))())
+}
+
+func TestHealthWatcherFollowsAgainAfterLosingTheChain(t *testing.T) {
+	t.Parallel()
+	chain := &fakeChain{
+		tip:   ChainTip{Slot: 10, ID: hashA, Height: 100},
+		known: map[ChainPoint]struct{}{{Slot: 10, ID: hashA}: {}},
+	}
+	h := newTestHealth(&fakeLedger{}, &testClock{})
+	h.chain = chain
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go h.watch(ctx)
+	testutil.WaitForCondition(t, func() bool {
+		return chain.cursorCount() == 1
+	}, testutil.AsyncWait, "first cursor")
+
+	chain.cursor(0).Close()
+	testutil.WaitForCondition(t, func() bool {
+		return chain.cursorCount() == 2
+	}, testutil.AsyncWait, "second cursor")
+	testutil.WaitForCondition(t, func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return h.following
+	}, testutil.AsyncWait, "following again")
+}
+
+func TestHealthWatcherFollowsFromTheOrigin(t *testing.T) {
+	t.Parallel()
+	chain := &fakeChain{tip: ChainTip{Origin: true}}
+	h := newTestHealth(&fakeLedger{}, &testClock{})
+	h.chain = chain
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go h.watch(ctx)
+	testutil.WaitForCondition(t, func() bool {
+		chain.mu.Lock()
+		defer chain.mu.Unlock()
+		return chain.origins == 1
+	}, testutil.AsyncWait, "cursor from the origin")
+}
+
+func TestHealthWatcherStopsWithTheServer(t *testing.T) {
+	t.Parallel()
+	chain := &fakeChain{
+		tip:   ChainTip{Slot: 10, ID: hashA, Height: 100},
+		known: map[ChainPoint]struct{}{{Slot: 10, ID: hashA}: {}},
+	}
+	h := newTestHealth(&fakeLedger{}, &testClock{})
+	h.chain = chain
+	server, _ := startHealthServer(t, h)
+	testutil.WaitForCondition(t, func() bool {
+		return chain.cursorCount() == 1
+	}, testutil.AsyncWait, "watcher cursor")
+	ctx, cancel := context.WithTimeout(t.Context(), testutil.AsyncWait)
+	defer cancel()
+	require.NoError(t, server.Stop(ctx))
+	require.True(t, chain.cursor(0).isClosed())
 }
 
 func TestHealthNamesTheNetworkAsOgmiosDoes(t *testing.T) {
@@ -188,12 +445,11 @@ func TestHealthNamesTheNetworkAsOgmiosDoes(t *testing.T) {
 
 func TestHealthSessionDurationsAreMeanMinAndMax(t *testing.T) {
 	t.Parallel()
-	clock := healthStarted
+	clock := &testClock{now: healthStarted}
 	h := newTestHealth(nil, clock)
-	h.now = func() time.Time { return clock }
 	for _, length := range []time.Duration{10, 30, 20} {
 		done := h.sessionStarted()
-		clock = clock.Add(length * time.Millisecond)
+		clock.Set(clock.Now().Add(length * time.Millisecond))
 		done()
 	}
 	metrics := h.metrics()
@@ -206,7 +462,7 @@ func TestHealthSessionDurationsAreMeanMinAndMax(t *testing.T) {
 
 func TestHealthCountsConnectionsAndMessages(t *testing.T) {
 	t.Parallel()
-	h := newTestHealth(&fakeLedger{}, healthStarted)
+	h := newTestHealth(&fakeLedger{}, &testClock{now: healthStarted})
 	url := startTestServerWithHealth(t, h)
 
 	conn := dialWebSocket(t, url)
@@ -241,10 +497,9 @@ func TestHealthCountsConnectionsAndMessages(t *testing.T) {
 
 func TestHealthIsServedBesideTheRPCPath(t *testing.T) {
 	t.Parallel()
-	h := newTestHealth(
-		&fakeLedger{tip: ChainPoint{Slot: 10, ID: "ab"}},
-		fakeStartTime.Add(8*time.Second),
-	)
+	clock := &testClock{}
+	h := newTestHealth(&fakeLedger{}, clock)
+	arriveAt(h, clock, testTip, 8*time.Second)
 	url := startTestServerWithHealth(t, h)
 	base := strings.Replace(url, "ws://", "http://", 1)
 
@@ -265,8 +520,23 @@ func TestHealthIsServedBesideTheRPCPath(t *testing.T) {
 }
 
 // startTestServerWithHealth serves h beside sessions that answer from h's
-// ledger, and returns the WebSocket URL.
+// ledger until the test ends, and returns the WebSocket URL.
 func startTestServerWithHealth(t *testing.T, h *health) string {
+	t.Helper()
+	server, url := startHealthServer(t, h)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(
+			context.Background(), testutil.AsyncWait,
+		)
+		defer cancel()
+		require.NoError(t, server.Stop(ctx))
+	})
+	return url
+}
+
+// startHealthServer serves h beside sessions that answer from h's ledger;
+// the caller stops the server.
+func startHealthServer(t *testing.T, h *health) (*Server, string) {
 	t.Helper()
 	var address string
 	server := &Server{
@@ -288,20 +558,14 @@ func startTestServerWithHealth(t *testing.T, h *health) string {
 		health: h,
 	}
 	require.NoError(t, server.Start(t.Context()))
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(
-			context.Background(), testutil.AsyncWait,
-		)
-		defer cancel()
-		require.NoError(t, server.Stop(ctx))
-	})
-	return "ws://" + address + "/"
+	return server, "ws://" + address + "/"
 }
 
 func TestHealthWritesKeysInOgmiosOrder(t *testing.T) {
 	t.Parallel()
-	source := &fakeLedger{tip: ChainPoint{Slot: 10, ID: "ab"}}
-	h := newTestHealth(source, fakeStartTime.Add(8*time.Second))
+	clock := &testClock{}
+	h := newTestHealth(&fakeLedger{}, clock)
+	arriveAt(h, clock, testTip, 8*time.Second)
 	recorder := httptest.NewRecorder()
 	h.serve(recorder, httptest.NewRequest(http.MethodGet, "/health", nil))
 	body := recorder.Body.String()
@@ -312,59 +576,5 @@ func TestHealthWritesKeysInOgmiosOrder(t *testing.T) {
 			`"totalMessages":0,"totalUnrouted":0},`,
 	} {
 		require.Contains(t, body, ordered)
-	}
-}
-
-func TestHealthMeasuresSynchronizationWhenTheTipArrives(t *testing.T) {
-	t.Parallel()
-	// The tip at slot 10 is 8s after the system start. Seen at 8s it is
-	// synchronized, and stays so while no new tip arrives, however late the
-	// report; a new tip found late is measured then: slot 11 is 8.5s, which
-	// rounds half to even to 8s, against 3608s.
-	source := &fakeLedger{tip: ChainPoint{Slot: 10, ID: "ab"}}
-	clock := fakeStartTime.Add(8 * time.Second)
-	h := newTestHealth(source, clock)
-	h.now = func() time.Time { return clock }
-
-	status, report := getHealth(t, h)
-	require.Equal(t, http.StatusOK, status)
-	require.Equal(t, "2022-10-25T00:00:08Z", report["lastTipUpdate"])
-
-	clock = clock.Add(time.Hour)
-	status, report = getHealth(t, h)
-	require.Equal(t, http.StatusOK, status)
-	require.Equal(t, 1.0, report["networkSynchronization"])
-	require.Equal(t, "2022-10-25T00:00:08Z", report["lastTipUpdate"])
-
-	source.mu.Lock()
-	source.tip = ChainPoint{Slot: 11, ID: "cd"}
-	source.mu.Unlock()
-	status, report = getHealth(t, h)
-	require.Equal(t, http.StatusAccepted, status)
-	require.Equal(t, "2022-10-25T01:00:08Z", report["lastTipUpdate"])
-	require.Equal(t, 0.00221, report["networkSynchronization"])
-}
-
-func TestHealthKeepsTheLastTipWhenTheLedgerFails(t *testing.T) {
-	t.Parallel()
-	source := &fakeLedger{tip: ChainPoint{Slot: 10, ID: "ab"}}
-	h := newTestHealth(source, fakeStartTime.Add(8*time.Second))
-	status, connected := getHealth(t, h)
-	require.Equal(t, http.StatusOK, status)
-
-	source.mu.Lock()
-	source.fail = errors.New("closed")
-	source.mu.Unlock()
-	status, report := getHealth(t, h)
-	require.Equal(t, http.StatusInternalServerError, status)
-	require.Equal(t, "disconnected", report["connectionStatus"])
-	for _, field := range []string{"networkSynchronization", "currentEra"} {
-		require.Contains(t, report, field)
-		require.Nil(t, report[field], field)
-	}
-	for _, field := range []string{
-		"lastKnownTip", "lastTipUpdate", "currentEpoch", "slotInEpoch", "network",
-	} {
-		require.Equal(t, connected[field], report[field], field)
 	}
 }
