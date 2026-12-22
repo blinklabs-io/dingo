@@ -519,7 +519,7 @@ func (cs *ChainSelector) AwaitEagernessLimit(
 	appliedTip func() ochainsync.Tip,
 ) error {
 	within, tracked := cs.eagernessAdmissionStatus(
-		connId, blockNumber, appliedTip,
+		ctx, connId, blockNumber, appliedTip,
 	)
 	if !tracked {
 		return ErrEagernessPeerUntracked
@@ -536,7 +536,7 @@ func (cs *ChainSelector) AwaitEagernessLimit(
 			return ctx.Err()
 		case <-ticker.C:
 			within, tracked := cs.eagernessAdmissionStatus(
-				connId, blockNumber, appliedTip,
+				ctx, connId, blockNumber, appliedTip,
 			)
 			if !tracked {
 				return ErrEagernessPeerUntracked
@@ -611,6 +611,7 @@ func (cs *ChainSelector) EagernessPaused(connId ouroboros.ConnectionId) bool {
 }
 
 func (cs *ChainSelector) eagernessAdmissionStatus(
+	ctx context.Context,
 	connId ouroboros.ConnectionId,
 	blockNumber uint64,
 	appliedTip func() ochainsync.Tip,
@@ -620,34 +621,51 @@ func (cs *ChainSelector) eagernessAdmissionStatus(
 	if appliedTip != nil {
 		applied = appliedTip()
 	}
-	releaseGeneration, generationCurrent := cs.pinCurrentHeaderCryptoGeneration()
-	if !generationCurrent {
-		return false, true
-	}
-	defer releaseGeneration()
-	within, tracked, applied = cs.eagernessAdmissionStatusOnce(
+	within, tracked, applied, current := cs.eagernessAdmissionStatusOnce(
 		connId, blockNumber, appliedTip != nil, applied,
 	)
+	if !current {
+		return false, true
+	}
 	// A held header may be held only because windows on one chain share no
 	// retained point; once the points the computation asked about have been
-	// looked up on the local chain, the limit is measured again.
-	if tracked && !within && cs.resolveLocalJoins(applied) {
-		within, tracked, _ = cs.eagernessAdmissionStatusOnce(
+	// looked up on the local chain, the limit is measured again. The lookups
+	// read the ledger, so they run with no generation pinned.
+	if tracked && !within && cs.resolveLocalJoins(ctx, applied) {
+		// The answers hold for the tip they were looked up at; if the
+		// applied tip moved meanwhile, the next poll measures afresh.
+		if appliedTip != nil {
+			if now := appliedTip(); now.BlockNumber != applied.BlockNumber ||
+				!pointsEqual(now.Point, applied.Point) {
+				return within, tracked
+			}
+		}
+		within, tracked, _, current = cs.eagernessAdmissionStatusOnce(
 			connId, blockNumber, true, applied,
 		)
+		if !current {
+			return false, true
+		}
 	}
 	return within, tracked
 }
 
-// eagernessAdmissionStatusOnce measures the limit once under the read lock.
-// Without a supplied applied tip it measures from the selector's own local
-// tip, which it returns so a second measurement uses the same one.
+// eagernessAdmissionStatusOnce measures the limit once under the read lock,
+// with the current header-crypto generation pinned; current is false when no
+// generation could be pinned. Without a supplied applied tip it measures from
+// the selector's own local tip, which it returns so a second measurement uses
+// the same one.
 func (cs *ChainSelector) eagernessAdmissionStatusOnce(
 	connId ouroboros.ConnectionId,
 	blockNumber uint64,
 	haveApplied bool,
 	applied ochainsync.Tip,
-) (within, tracked bool, measuredFrom ochainsync.Tip) {
+) (within, tracked bool, measuredFrom ochainsync.Tip, current bool) {
+	releaseGeneration, generationCurrent := cs.pinCurrentHeaderCryptoGeneration()
+	if !generationCurrent {
+		return false, true, applied, false
+	}
+	defer releaseGeneration()
 	cs.mutex.RLock()
 	defer cs.mutex.RUnlock()
 	if !haveApplied {
@@ -655,10 +673,10 @@ func (cs *ChainSelector) eagernessAdmissionStatusOnce(
 	}
 	limit := cs.computeEagernessLimitLocked(&connId, applied)
 	if !limit.Active {
-		return true, true, applied
+		return true, true, applied, true
 	}
 	if _, tracked := cs.admissionPeerTipLocked(connId); !tracked {
-		return false, false, applied
+		return false, false, applied, true
 	}
-	return blockNumber <= limit.BlockNumber, true, applied
+	return blockNumber <= limit.BlockNumber, true, applied, true
 }

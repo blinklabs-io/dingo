@@ -5113,22 +5113,29 @@ func (cs *ChainSelector) HandlePeerRollbackEvent(evt event.Event) {
 // through LocalPointBlockNumber, returning 0 when it is unknown. Must be called
 // without cs.mutex held.
 func (cs *ChainSelector) localPointBlockNumber(point ocommon.Point) uint64 {
-	if point.Slot == 0 && len(point.Hash) == 0 {
-		return 0
-	}
-	var blockNumber uint64
-	var ok bool
-	if cs.config.LocalChainPointBlockNumber != nil {
-		blockNumber, ok = cs.config.LocalChainPointBlockNumber(
-			toChainPoint(point),
-		)
-	} else if cs.config.LocalPointBlockNumber != nil {
-		blockNumber, ok = cs.config.LocalPointBlockNumber(point)
-	}
+	blockNumber, ok := cs.localPointBlockNumberFound(point)
 	if !ok {
 		return 0
 	}
 	return blockNumber
+}
+
+// localPointBlockNumberFound resolves point's block number on the node's own
+// chain and reports whether it was found there, so that block 0 is told apart
+// from an unknown point. Must be called without cs.mutex held.
+func (cs *ChainSelector) localPointBlockNumberFound(
+	point ocommon.Point,
+) (uint64, bool) {
+	if point.Slot == 0 && len(point.Hash) == 0 {
+		return 0, false
+	}
+	if cs.config.LocalChainPointBlockNumber != nil {
+		return cs.config.LocalChainPointBlockNumber(toChainPoint(point))
+	}
+	if cs.config.LocalPointBlockNumber != nil {
+		return cs.config.LocalPointBlockNumber(point)
+	}
+	return 0, false
 }
 
 // applyRollbackToTrackedPeer applies a rollback to an already-tracked peer and

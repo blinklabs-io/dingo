@@ -16,7 +16,9 @@ package chainselection
 
 import (
 	"bytes"
+	"context"
 	"sync"
+	"time"
 
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -25,6 +27,11 @@ import (
 // maxLocalJoinQueries bounds the points queued for lookup at one local tip.
 // Each candidate contributes at most its first and last retained point.
 const maxLocalJoinQueries = 256
+
+// localJoinRetryAfter is how long a point not found on the local chain stays
+// unknown before it is looked up again. The lookup cannot tell a point off the
+// chain from a failed read.
+const localJoinRetryAfter = 2 * time.Second
 
 // localChainJoins records, for one local tip, which fragment points were
 // found on the node's own chain and at what block number.
@@ -53,6 +60,7 @@ type localChainJoins struct {
 type localChainBlock struct {
 	number uint64
 	onLoc  bool
+	at     time.Time
 }
 
 func localJoinKey(point ocommon.Point) string {
@@ -75,12 +83,20 @@ func (j *localChainJoins) lookup(
 	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if !pointsEqual(j.tip, localTip.Point) {
+	if j.blocks == nil || !pointsEqual(j.tip, localTip.Point) {
 		j.resetLocked(localTip.Point)
 	}
 	key := localJoinKey(point)
+	if answer, ok := j.blocks[key]; ok &&
+		!answer.onLoc && time.Since(answer.at) >= localJoinRetryAfter {
+		delete(j.blocks, key)
+	}
 	if answer, ok := j.blocks[key]; ok {
-		return answer.number, answer.onLoc
+		// The lookup also answers for queued headers, which a new queue can
+		// replace while the applied tip stays put. Only applied blocks are
+		// fixed for as long as the tip is.
+		return answer.number,
+			answer.onLoc && answer.number <= localTip.BlockNumber
 	}
 	if _, queued := j.wantKey[key]; !queued &&
 		len(j.wanted) < maxLocalJoinQueries {
@@ -101,7 +117,7 @@ func (j *localChainJoins) resetLocked(tip ocommon.Point) {
 func (j *localChainJoins) takeWanted(tip ocommon.Point) []ocommon.Point {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if !pointsEqual(j.tip, tip) {
+	if j.blocks == nil || !pointsEqual(j.tip, tip) {
 		return nil
 	}
 	wanted := j.wanted
@@ -110,22 +126,26 @@ func (j *localChainJoins) takeWanted(tip ocommon.Point) []ocommon.Point {
 	return wanted
 }
 
-// record stores the answers looked up at tip. Answers for a tip that has
-// since been replaced are dropped.
+// record stores the answers looked up at tip: each point's block number and
+// whether it was found on the local chain. Answers for a tip that has since
+// been replaced are dropped.
 func (j *localChainJoins) record(
 	tip ocommon.Point,
 	points []ocommon.Point,
 	numbers []uint64,
+	found []bool,
 ) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if !pointsEqual(j.tip, tip) {
+	if j.blocks == nil || !pointsEqual(j.tip, tip) {
 		return
 	}
+	now := time.Now()
 	for i, point := range points {
 		j.blocks[localJoinKey(point)] = localChainBlock{
 			number: numbers[i],
-			onLoc:  numbers[i] > 0,
+			onLoc:  found[i],
+			at:     now,
 		}
 	}
 }
@@ -141,17 +161,18 @@ func (cs *ChainSelector) localChainReach(
 		return 0, false
 	}
 	head := fragmentHeadBlock(fragment)
-	if number, ok := cs.localJoins.lookup(
+	// Both ends are looked up before either answer is used, so one pass
+	// queues every point a later pass needs.
+	headNumber, headOK := cs.localJoins.lookup(
 		fragment.points[len(fragment.points)-1],
 		localTip,
-	); ok && number == head {
+	)
+	baseNumber, baseOK := cs.localJoins.lookup(fragment.points[0], localTip)
+	if headOK && headNumber == head {
 		return head, true
 	}
-	if number, ok := cs.localJoins.lookup(
-		fragment.points[0],
-		localTip,
-	); ok && number == fragment.baseBlock {
-		return number, true
+	if baseOK && baseNumber == fragment.baseBlock {
+		return baseNumber, true
 	}
 	return 0, false
 }
@@ -176,11 +197,8 @@ func (cs *ChainSelector) localChainIntersect(
 		}
 		headPoint := lower.points[len(lower.points)-1]
 		number, ok := cs.localJoins.lookup(headPoint, localTip)
-		if !ok || number != head {
-			continue
-		}
-		reach, ok := cs.localChainReach(other, localTip)
-		if !ok || reach < head {
+		reach, reachOK := cs.localChainReach(other, localTip)
+		if !ok || number != head || !reachOK || reach < head {
 			continue
 		}
 		return ochainsync.Tip{
@@ -211,11 +229,18 @@ func (cs *ChainSelector) fragmentHolds(
 }
 
 // resolveLocalJoins looks up the points the last limit computation at
-// localTip asked about and reports whether it recorded any. It must be called
-// without cs.mutex held: the lookup reads the ledger.
-func (cs *ChainSelector) resolveLocalJoins(localTip ochainsync.Tip) bool {
+// localTip asked about and reports whether it recorded any. It looks nothing
+// up once ctx is cancelled. It must be called without cs.mutex held: the
+// lookup reads the ledger.
+func (cs *ChainSelector) resolveLocalJoins(
+	ctx context.Context,
+	localTip ochainsync.Tip,
+) bool {
 	if cs.config.LocalChainPointBlockNumber == nil &&
 		cs.config.LocalPointBlockNumber == nil {
+		return false
+	}
+	if ctx.Err() != nil {
 		return false
 	}
 	wanted := cs.localJoins.takeWanted(localTip.Point)
@@ -223,9 +248,19 @@ func (cs *ChainSelector) resolveLocalJoins(localTip ochainsync.Tip) bool {
 		return false
 	}
 	numbers := make([]uint64, len(wanted))
+	found := make([]bool, len(wanted))
+	// The resolver takes no context, so a cancelled wait stops between
+	// lookups; points not looked up are queued again by the next measurement.
+	done := 0
 	for i, point := range wanted {
-		numbers[i] = cs.localPointBlockNumber(point)
+		if ctx.Err() != nil {
+			break
+		}
+		numbers[i], found[i] = cs.localPointBlockNumberFound(point)
+		done++
 	}
-	cs.localJoins.record(localTip.Point, wanted, numbers)
-	return true
+	cs.localJoins.record(
+		localTip.Point, wanted[:done], numbers[:done], found[:done],
+	)
+	return done > 0
 }

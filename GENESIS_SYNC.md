@@ -48,11 +48,14 @@ prove this assumption. Limit on Eagerness constrains progress past competing
 candidates' intersection, while density disconnection and patience remove
 unsuitable peers. Dingo keeps only a bounded window of each peer's recent
 headers, so two peers on the same chain can share no retained point, for
-example one a few blocks behind and one re-intersected at the local tip. A
-point found on the node's own chain joins such windows: the intersection is
-then the head of the peer behind, as in the reference, whose candidate
-fragments all run back to the immutable tip. Windows that cannot be joined this
-way keep the limit at k past the last point every candidate shared. The fully
+example one a few blocks behind and one re-intersected at the local tip. Such
+windows are joined when one window's head is an applied block on the node's
+own chain and the other window holds an applied local-chain block at or above
+it: their intersection is then that head, as in the reference, whose candidate
+fragments all run back to the immutable tip. A fork whose head is off the local
+chain is never joined this way. Windows that cannot be joined keep the limit at
+k past the last point every candidate shared, or k past the local tip if they
+have never shared one, and never below k past the immutable tip. The fully
 fetched local and peer fork paths are compared from their exact common
 intersection. See the [reference Genesis
 design](https://ouroboros-consensus.cardano.intersectmbo.org/docs/references/miscellaneous/genesis_design/).
