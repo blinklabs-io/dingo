@@ -7351,10 +7351,9 @@ backfill: each batch takes the next pools in key order that a registered
 `reward_live_stake` row delegates to (cursor: hex of the last pool key hash,
 200 pools per batch), sums their rows and their credentials' pending credits in
 Go, and replaces each pool's row, so a repeated batch is idempotent. A batch's
-cost follows its pools' delegators. The pending credits are read only for the
-credited rounds that still hold an unfolded credit (on SQLite one seek per
-`reward_credit_round` row on the then-current full pending index); each
-such round drives a search of `idx_reward_account_output_credential_epoch` on
+cost follows its pools' delegators. The backfill checks which credited rounds
+still hold an unfolded credit; each such round drives a search of
+`idx_reward_account_output_credential_epoch` on
 `(credential, epoch)`, so a batch does not read its delegators' folded reward
 history. `TestPoolLiveStakeBackfillSumsExistingRows` pins the backfill,
 `TestPoolLiveStakeBackfillPendingRewardSeeksCreditedEpochs` its plan and
