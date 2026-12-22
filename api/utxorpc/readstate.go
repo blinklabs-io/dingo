@@ -286,8 +286,8 @@ func maxStakePoolsForResponse(maxBytes int64) int {
 // "every pool" differently: the proto documents an empty pool_keyhashes as
 // "return the distribution for every pool", while the ledger reads an empty
 // non-nil filter as a request for no pools at all (that spelling exists for
-// GetPoolDistr2, whose wire form can carry an explicit empty set). Passing the
-// request's empty slice straight through would return nothing.
+// the legacy GetPoolDistr, which reads an explicit empty set that way).
+// Passing the request's empty slice straight through would return nothing.
 func poolKeyHashFilter(
 	poolKeyHashes [][]byte,
 	maxPoolFilter int,
