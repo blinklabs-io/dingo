@@ -3097,7 +3097,10 @@ func (ls *LedgerState) queryShelleyUtxoByAddress(
 		if err != nil {
 			return nil, err
 		}
-		txOut = localStateQueryTransactionOutput(txOut)
+		txOut, err = localStateQueryTransactionOutput(txOut)
+		if err != nil {
+			return nil, err
+		}
 		txId, err := lcommon.NewBlake2b256Checked(utxo.TxId)
 		if err != nil {
 			return nil, fmt.Errorf("utxo by address tx id: %w", err)
@@ -3546,7 +3549,10 @@ func (ls *LedgerState) queryShelleyUtxoByTxIn(
 		if err != nil {
 			return nil, err
 		}
-		txOut = localStateQueryTransactionOutput(txOut)
+		txOut, err = localStateQueryTransactionOutput(txOut)
+		if err != nil {
+			return nil, err
+		}
 		txId, err := lcommon.NewBlake2b256Checked(utxo.TxId)
 		if err != nil {
 			return nil, fmt.Errorf("utxo by tx in tx id: %w", err)

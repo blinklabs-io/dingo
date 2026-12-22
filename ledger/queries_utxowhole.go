@@ -88,10 +88,10 @@ func encodeUtxoWholeResult(
 		if err != nil {
 			return nil, fmt.Errorf("encode whole UTxO key: %w", err)
 		}
-		// The stored bytes are the transaction's, which may write a large
-		// multi-asset map definite-length where the ledger does not.
+		// decodeUtxoWholeCbor's outputs carry the ledger's serialization as
+		// their stored bytes.
 		value := txOut.Cbor()
-		if len(value) == 0 || hasLedgerIndefiniteAssets(txOut) {
+		if len(value) == 0 {
 			value, err = cbor.Encode(txOut)
 			if err != nil {
 				return nil, fmt.Errorf("encode whole UTxO output: %w", err)
@@ -224,7 +224,7 @@ func decodeUtxoWholeCbor(
 			err,
 		)
 	}
-	return localStateQueryTransactionOutput(txOut), nil
+	return localStateQueryTransactionOutput(txOut)
 }
 
 // liveUtxoWhole decodes and encodes the GetUTxOWhole reply for the outputs

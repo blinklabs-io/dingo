@@ -1,0 +1,163 @@
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package ledger
+
+import (
+	"bytes"
+	"encoding/hex"
+	"strings"
+	"testing"
+
+	"github.com/blinklabs-io/gouroboros/cbor"
+	"github.com/blinklabs-io/gouroboros/ledger"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	olocalstatequery "github.com/blinklabs-io/gouroboros/protocol/localstatequery"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// utxoEncodingCase is a stored output and the bytes cardano-node writes for
+// it in a UTxO query reply.
+type utxoEncodingCase struct {
+	name   string
+	stored string
+	want   string
+}
+
+func utxoEncodingCases() []utxoEncodingCase {
+	var (
+		addr = "581d60" + strings.Repeat("aa", lcommon.AddressHashSize)
+		p1   = "581c" + strings.Repeat("11", 28)
+		p2   = "581c" + strings.Repeat("22", 28)
+		hash = "5820" + strings.Repeat("dd", 32)
+		// A tag 24 script reference holding a native script that requires
+		// one key hash's signature.
+		script      = "d818582282008200581c" + strings.Repeat("33", 28)
+		inlineDatum = "8201d81842182a"
+		// "b" (41 62) is shorter than "a0" (42 6130), so deterministic CBOR,
+		// which sorts keys by encoded length first, puts it first; the
+		// ledger sorts asset names by their bytes alone. The stored value
+		// also writes policy 2 before policy 1.
+		storedValue = "821a000f4240a2" + p2 + "a2416201426130" + "02" +
+			p1 + "a1416103"
+		ledgerValue = "821a000f4240a2" + p1 + "a1416103" + p2 +
+			"a2426130024162" + "01"
+	)
+	return []utxoEncodingCase{
+		{
+			name:   "map form with tokens",
+			stored: "a200" + addr + "01" + storedValue,
+			want:   "82" + addr + ledgerValue,
+		},
+		{
+			name:   "map form with datum hash",
+			stored: "a300" + addr + "011a000f4240028200" + hash,
+			want:   "83" + addr + "1a000f4240" + hash,
+		},
+		{
+			name:   "map form with tokens and datum hash",
+			stored: "a300" + addr + "01" + storedValue + "028200" + hash,
+			want:   "83" + addr + ledgerValue + hash,
+		},
+		{
+			name:   "array with tokens in transaction order",
+			stored: "82" + addr + storedValue,
+			want:   "82" + addr + ledgerValue,
+		},
+		{
+			name:   "array with tokens and datum hash",
+			stored: "83" + addr + storedValue + hash,
+			want:   "83" + addr + ledgerValue + hash,
+		},
+		{
+			name:   "map form with inline datum and tokens",
+			stored: "a300" + addr + "01" + storedValue + "02" + inlineDatum,
+			want:   "a300" + addr + "01" + ledgerValue + "02" + inlineDatum,
+		},
+		{
+			name:   "map form with reference script",
+			stored: "a300" + addr + "011a000f424003" + script,
+			want:   "a300" + addr + "011a000f424003" + script,
+		},
+		{
+			name:   "shelley output",
+			stored: "82" + addr + "1a000f4240",
+			want:   "82" + addr + "1a000f4240",
+		},
+	}
+}
+
+// UTxO query replies write every output as the ledger serializes it from its
+// UTxO state, whatever form the transaction or a snapshot import stored: the
+// legacy array without an inline datum or reference script, the map
+// otherwise, and the multi-asset value in the ledger map's key order.
+func TestUtxoQueriesWriteLedgerOutputSerialization(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	cases := utxoEncodingCases()
+	txIns := make([]ledger.ShelleyTransactionInput, 0, len(cases))
+	ids := make([]olocalstatequery.UtxoId, 0, len(cases))
+	for i, tc := range cases {
+		stored := mustHex(t, tc.stored)
+		_, err := ledger.NewTransactionOutputFromCbor(stored)
+		require.NoError(t, err, tc.name)
+		txID := bytes.Repeat([]byte{byte(0x70 + i)}, 32)
+		fxSeedOutput(t, db, txID, 0, 100, stored)
+		txIn, err := ledger.NewShelleyTransactionInput(
+			hex.EncodeToString(txID), 0,
+		)
+		require.NoError(t, err)
+		txIns = append(txIns, txIn)
+		ids = append(ids, olocalstatequery.UtxoId{
+			Hash: ledger.NewBlake2b256(txID),
+		})
+	}
+	addr, err := lcommon.NewAddressFromBytes(
+		mustHex(t, "60"+strings.Repeat("aa", lcommon.AddressHashSize)),
+	)
+	require.NoError(t, err)
+	ls := newPoolDistr2Ledger(t, db)
+
+	replies := map[string]*olocalstatequery.BlockQuery{
+		"GetUTxOWhole": utxoWholeQuery(),
+		"GetUTxOByTxIn": shelleyBlockQuery(
+			&olocalstatequery.ShelleyUtxoByTxinQuery{
+				Type:  olocalstatequery.QueryTypeShelleyUtxoByTxin,
+				TxIns: txIns,
+			},
+		),
+		"GetUTxOByAddress": shelleyBlockQuery(
+			&olocalstatequery.ShelleyUtxoByAddressQuery{
+				Type:  olocalstatequery.QueryTypeShelleyUtxoByAddress,
+				Addrs: []lcommon.Address{addr},
+			},
+		),
+	}
+	for query, q := range replies {
+		got, err := ls.Query(t.Context(), q, QueryPoint{})
+		require.NoError(t, err, query)
+		var wire []map[olocalstatequery.UtxoId]cbor.RawMessage
+		_, err = cbor.Decode(encodeReply(t, got), &wire)
+		require.NoError(t, err, query)
+		require.Len(t, wire, 1, query)
+		require.Len(t, wire[0], len(cases), query)
+		for i, tc := range cases {
+			assert.Equal(
+				t, tc.want, hex.EncodeToString(wire[0][ids[i]]),
+				"%s: %s", query, tc.name,
+			)
+		}
+	}
+}
