@@ -867,7 +867,12 @@ set through YAML or the generic plugin environment variables, such as
 `DINGO_PLUGINS_STORAGE_METADATA_CONFIG_WRITE_CACHE_SIZE_MB`. A SQLite IndexerDB
 derives its configuration from the metadata selection, so it inherits any
 value set there. SQLite allocates cache pages as it uses them, so a small
-database does not reach these sizes. The in-memory database used without a
+database does not reach these sizes. SQLite caps `mmap_size` at the maximum
+compiled into the library (2147418112 bytes, just under 2 GiB, on the platforms
+Dingo ships), so a larger `mmapSizeMb` is accepted but applied clamped. At
+startup the store logs the requested sizes beside the `mmap_size` and
+`cache_size` read back from a write and a read connection, at warning level
+when the map size was clamped. The in-memory database used without a
 data directory does not apply them.
 
 File-backed SQLite supports an optional

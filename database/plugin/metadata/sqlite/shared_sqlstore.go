@@ -295,6 +295,75 @@ func sqliteMemoryPragmas(cacheMb, mmapMb uint64) string {
 	)
 }
 
+// reportSQLiteMemory logs the cache and memory map sizes requested for each
+// pool beside the sizes SQLite applied, read back from a connection of that
+// pool. SQLite clamps mmap_size to the maximum compiled into the library,
+// which is below the largest accepted mmapSizeMb, so the requested and
+// applied values can differ.
+func reportSQLiteMemory(
+	ctx context.Context,
+	logger *slog.Logger,
+	writeDB *sql.DB,
+	readDB *sql.DB,
+	sizes sqliteMemorySizes,
+) error {
+	writeMmap, writeCacheKiB, err := readSQLiteMemory(ctx, writeDB)
+	if err != nil {
+		return fmt.Errorf("write connection: %w", err)
+	}
+	readMmap, readCacheKiB, err := readSQLiteMemory(ctx, readDB)
+	if err != nil {
+		return fmt.Errorf("read connection: %w", err)
+	}
+	// Every size is at most maxSQLiteMemorySizeMb, so these fit an int64.
+	requestedMmap := int64(sizes.mmapMb << 20)              //nolint:gosec
+	requestedWriteCache := int64(sizes.writeCacheMb * 1024) //nolint:gosec
+	requestedReadCache := int64(sizes.readCacheMb * 1024)   //nolint:gosec
+	clamped := writeMmap < requestedMmap || readMmap < requestedMmap
+	level := slog.LevelInfo
+	if clamped {
+		level = slog.LevelWarn
+	}
+	logger.Log(
+		ctx,
+		level,
+		"SQLite memory map and page cache",
+		"requested_mmap_bytes", requestedMmap,
+		"write_mmap_bytes", writeMmap,
+		"read_mmap_bytes", readMmap,
+		"clamped", clamped,
+		"requested_write_cache_kib", requestedWriteCache,
+		"write_cache_kib", writeCacheKiB,
+		"requested_read_cache_kib", requestedReadCache,
+		"read_cache_kib", readCacheKiB,
+	)
+	return nil
+}
+
+// readSQLiteMemory returns a connection's applied mmap_size in bytes and
+// cache_size in KiB. cache_size is negative when it is a size rather than a
+// page count.
+func readSQLiteMemory(
+	ctx context.Context,
+	db *sql.DB,
+) (mmapBytes int64, cacheKiB int64, err error) {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer func() { _ = conn.Close() }()
+	if err := conn.QueryRowContext(ctx, "PRAGMA mmap_size").Scan(&mmapBytes); err != nil {
+		return 0, 0, err
+	}
+	if err := conn.QueryRowContext(ctx, "PRAGMA cache_size").Scan(&cacheKiB); err != nil {
+		return 0, 0, err
+	}
+	if cacheKiB < 0 {
+		cacheKiB = -cacheKiB
+	}
+	return mmapBytes, cacheKiB, nil
+}
+
 // sqliteWritePragmas is appended to the write pool's DSN only.
 //
 // wal_autocheckpoint(0) keeps SQLite from running an automatic checkpoint
@@ -939,8 +1008,25 @@ func openSQLStoreWithDialectProfile(
 		writeDB.SetMaxIdleConns(1)
 		readDB.SetMaxOpenConns(maxConnections)
 		readDB.SetMaxIdleConns(maxConnections)
+		memoryLogger := dependencies.Logger
+		if memoryLogger == nil {
+			memoryLogger = slog.Default()
+		}
 		prepare = func(ctx context.Context) error {
-			return ensureWALJournalMode(ctx, databaseURI)
+			if err := ensureWALJournalMode(ctx, databaseURI); err != nil {
+				return err
+			}
+			// The database file exists now, so the read-only pool can open.
+			// A failed read-back must not stop the node from starting.
+			if err := reportSQLiteMemory(
+				ctx, memoryLogger, writeDB, readDB, memorySizes,
+			); err != nil {
+				memoryLogger.Warn(
+					"could not read back SQLite memory settings",
+					"error", err,
+				)
+			}
+			return nil
 		}
 		locker = migrations.NewFileLocker(databasePath + ".migrate.lock")
 		diskSizeFunc = sqliteDiskSize(databaseURI, databasePath)
