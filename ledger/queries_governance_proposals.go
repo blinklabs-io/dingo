@@ -206,8 +206,10 @@ func (ls *LedgerState) boundaryVotes(
 				// First cast within the epoch.
 			case last >= start:
 				changed[key] = proposal
-			case vote.DeletedSlot != nil && *vote.DeletedSlot < start:
-				// Removed before the epoch began.
+			case vote.DeletedSlot != nil && *vote.DeletedSlot <= start:
+				// Removed by the boundary that began the epoch or before
+				// it, as the boundary snapshot, which is read after the
+				// boundary's own deletions, records it.
 			default:
 				out[key] = append(out[key], vote)
 			}
