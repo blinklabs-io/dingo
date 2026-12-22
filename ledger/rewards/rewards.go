@@ -22,6 +22,7 @@ package rewards
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -72,6 +73,24 @@ func NewCredential(tag uint8, hash []byte) (Credential, error) {
 
 func (c Credential) Key() string {
 	return string([]byte{c.Tag}) + string(c.Hash[:])
+}
+
+// compareCredentials orders credentials as their Key strings compare: by tag,
+// then hash bytes. It does not allocate, unlike comparing Key values.
+func compareCredentials(a, b Credential) int {
+	if a.Tag != b.Tag {
+		return cmp.Compare(a.Tag, b.Tag)
+	}
+	return bytes.Compare(a.Hash[:], b.Hash[:])
+}
+
+// sortDelegatorsByCredential orders delegators by credential.
+func sortDelegatorsByCredential(delegators []Delegator) {
+	sort.Slice(delegators, func(i, j int) bool {
+		return compareCredentials(
+			delegators[i].Credential, delegators[j].Credential,
+		) < 0
+	})
 }
 
 // PoolID identifies a stake pool by key hash.
@@ -500,10 +519,7 @@ func Calculate(
 		}
 
 		delegators := append([]Delegator(nil), pool.Delegators...)
-		sort.Slice(delegators, func(i, j int) bool {
-			return delegators[i].Credential.Key() <
-				delegators[j].Credential.Key()
-		})
+		sortDelegatorsByCredential(delegators)
 		var calculator memberRewardCalculator
 		calculatorReady := false
 		for _, delegator := range delegators {
@@ -811,7 +827,7 @@ func pendingRewardComesBefore(a, b pendingReward) bool {
 	if rewardComesBefore(b.reward, a.reward) {
 		return false
 	}
-	return a.reward.Credential.Key() < b.reward.Credential.Key()
+	return compareCredentials(a.reward.Credential, b.reward.Credential) < 0
 }
 
 func rewardComesBefore(a, b AccountReward) bool {
