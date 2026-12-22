@@ -111,6 +111,7 @@ func captureBoundary(
 		SnapshotSlot: slot - 1,
 	}
 	txn := db.Transaction(context.Background(), true)
+	defer txn.Release()
 	require.NoError(t, mgr.ComputeEpochBoundarySnapshot(
 		context.Background(), txn, evt,
 	))
