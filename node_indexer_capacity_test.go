@@ -101,6 +101,28 @@ func TestMainnetIndexerCapacityWarningSkipsCompletedReplay(t *testing.T) {
 	require.Empty(t, logs.String())
 }
 
+func TestMainnetIndexerCapacitySkipsVector(t *testing.T) {
+	t.Parallel()
+	cfg, err := cardano.NewCardanoNodeConfigFromEmbedFS(
+		cardano.EmbeddedConfigFS, cardano.EmbeddedConfigPath("mainnet"),
+	)
+	require.NoError(t, err)
+	cfg.ShelleyGenesisHash = "2dc036ec7f13994762414806fd83efe6e04086b8b978d0f8093cfa33e5668eea"
+	n := &Node{config: Config{
+		cardanoNodeConfig: cfg,
+		cfg: &internalconfig.Config{
+			Network:      "vector-mainnet",
+			NetworkMagic: cfg.ShelleyGenesis().NetworkMagic,
+		},
+	}}
+	store, err := indexerdb.NewStore(nil, capacityState{}, 0)
+	require.NoError(t, err)
+	n.warnMainnetIndexerCapacity(store, func(string) (uint64, uint64, error) {
+		t.Fatal("Cardano capacity estimate applied to Vector")
+		return 0, 0, nil
+	})
+}
+
 func TestMainnetIndexerCapacitySkipsPrime(t *testing.T) {
 	t.Parallel()
 	cfg, err := cardano.NewCardanoNodeConfigFromEmbedFS(
