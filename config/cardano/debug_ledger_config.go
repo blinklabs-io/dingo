@@ -421,6 +421,19 @@ func (w *cborWriter) text(s string) {
 	w.WriteString(s)
 }
 
+// variableList writes a list of n items as cardano-ledger-binary's encodeList
+// does: definite-length up to 23 items, indefinite-length past that.
+func (w *cborWriter) variableList(n int, items func()) {
+	if n > 23 {
+		w.WriteByte(0x9f)
+		items()
+		w.WriteByte(0xff)
+		return
+	}
+	w.array(uint64(n)) // #nosec G115 -- n is a slice length
+	items()
+}
+
 func (w *cborWriter) array(n uint64)     { w.head(4, n) }
 func (w *cborWriter) mapHeader(n uint64) { w.head(5, n) }
 func (w *cborWriter) tag(n uint64)       { w.head(6, n) }

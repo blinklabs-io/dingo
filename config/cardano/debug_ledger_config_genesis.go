@@ -19,6 +19,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
@@ -28,6 +29,7 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/gouroboros/cbor"
+	"github.com/blinklabs-io/gouroboros/ledger/alonzo"
 	"github.com/blinklabs-io/gouroboros/ledger/byron"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
@@ -35,13 +37,11 @@ import (
 )
 
 // encodeCompactShelleyGenesis encodes the ShelleyGenesis held by a
-// CompactGenesis: the genesis with its initial funds and staking emptied.
+// CompactGenesis: the genesis with its initial funds, staking and
+// extraConfig emptied (compactGenesis in
+// Ouroboros.Consensus.Shelley.Ledger.Config), so a genesis extraConfig never
+// reaches the encoding.
 func encodeCompactShelleyGenesis(sg *shelley.ShelleyGenesis) ([]byte, error) {
-	if sg.ExtraConfig != nil {
-		return nil, errors.New(
-			"debug ledger config: Shelley genesis extraConfig is not supported",
-		)
-	}
 	slotMicros, err := ratToInteger(sg.SlotLength.Rat, 1_000_000)
 	if err != nil {
 		return nil, fmt.Errorf(
@@ -336,11 +336,6 @@ func writeByronAvvmBalances(w *cborWriter, distr map[string]string) error {
 
 func writeAlonzoGenesis(w *cborWriter, c *CardanoNodeConfig) error {
 	ag := c.alonzoGenesis
-	if ag.ExtraConfig != nil {
-		return errors.New(
-			"debug ledger config: Alonzo genesis extraConfig is not supported",
-		)
-	}
 	v1, ok := ag.CostModels["PlutusV1"]
 	if !ok {
 		return errors.New(
@@ -366,8 +361,59 @@ func writeAlonzoGenesis(w *cborWriter, c *CardanoNodeConfig) error {
 	w.uint(uint64(ag.MaxValueSize))
 	w.uint(uint64(ag.CollateralPercentage))
 	w.uint(uint64(ag.MaxCollateralInputs))
-	w.array(0)
+	writeAlonzoExtraConfig(w, ag.ExtraConfig)
 	return nil
+}
+
+// alonzoCostModelLanguages maps a genesis cost model key to the ledger's
+// language number, in the order the ledger's Map writes them.
+var alonzoCostModelLanguages = []struct {
+	key  string
+	lang uint64
+}{
+	{"PlutusV1", 0},
+	{"PlutusV2", 1},
+	{"PlutusV3", 2},
+}
+
+// writeAlonzoExtraConfig writes agExtraConfig, a StrictMaybe
+// AlonzoExtraConfig: the one-field record holding its cost models, null when
+// the extraConfig has none. CostModels is a Map from language number to the
+// parameter list, which encCBOR writes indefinite-length past 23 entries
+// (encodeList in Cardano.Ledger.Binary.Encoding.Encoder).
+func writeAlonzoExtraConfig(
+	w *cborWriter,
+	ec *alonzo.AlonzoGenesisExtraConfig,
+) {
+	if ec == nil {
+		w.array(0)
+		return
+	}
+	w.array(1)
+	w.array(1)
+	if ec.CostModels == nil {
+		w.null()
+		return
+	}
+	var count uint64
+	for _, l := range alonzoCostModelLanguages {
+		if _, ok := ec.CostModels[l.key]; ok {
+			count++
+		}
+	}
+	w.mapHeader(count)
+	for _, l := range alonzoCostModelLanguages {
+		values, ok := ec.CostModels[l.key]
+		if !ok {
+			continue
+		}
+		w.uint(l.lang)
+		w.variableList(len(values), func() {
+			for _, v := range values {
+				w.int(v)
+			}
+		})
+	}
 }
 
 func writeConwayGenesis(w *cborWriter, c *CardanoNodeConfig) error {
@@ -376,12 +422,6 @@ func writeConwayGenesis(w *cborWriter, c *CardanoNodeConfig) error {
 		return errors.New(
 			"debug ledger config: Conway genesis delegs and " +
 				"initialDReps are not supported",
-		)
-	}
-	if extra := strings.TrimSpace(string(cg.ExtraConfig)); extra != "" &&
-		extra != "null" {
-		return errors.New(
-			"debug ledger config: Conway genesis extraConfig is not supported",
 		)
 	}
 	w.array(6)
@@ -446,10 +486,93 @@ func writeConwayGenesis(w *cborWriter, c *CardanoNodeConfig) error {
 		return err
 	}
 
-	// No initial delegations or DReps, and no extraConfig.
+	// No initial delegations or DReps.
 	w.mapHeader(0)
 	w.mapHeader(0)
-	w.array(0)
+	return writeConwayExtraConfig(w, cg.ExtraConfig)
+}
+
+// writeConwayExtraConfig writes cgExtraConfig, a StrictMaybe
+// ConwayExtraConfig: the record of the delegation and DRep InjectionData,
+// each NoInjection when its key is absent.
+func writeConwayExtraConfig(w *cborWriter, raw json.RawMessage) error {
+	if extra := strings.TrimSpace(string(raw)); extra == "" || extra == "null" {
+		w.array(0)
+		return nil
+	}
+	var ec struct {
+		Delegs       json.RawMessage `json:"delegs"`
+		InitialDReps json.RawMessage `json:"initialDReps"`
+	}
+	if err := json.Unmarshal(raw, &ec); err != nil {
+		return fmt.Errorf("decode Conway genesis extraConfig: %w", err)
+	}
+	w.array(1)
+	w.array(2)
+	if err := writeInjectionData(w, ec.Delegs, "delegs"); err != nil {
+		return err
+	}
+	return writeInjectionData(w, ec.InitialDReps, "initialDReps")
+}
+
+// writeInjectionData writes an InjectionData (Cardano.Ledger.Shelley.Genesis):
+// [0] for NoInjection, [1, path segments, hash] for a file and [2, ListMap]
+// for embedded data. Only empty embedded data is supported: writing entries
+// needs the Delegatee and DRepState encodings in the JSON object's order.
+func writeInjectionData(w *cborWriter, raw json.RawMessage, name string) error {
+	if extra := strings.TrimSpace(string(raw)); extra == "" || extra == "null" {
+		w.array(1)
+		w.uint(0)
+		return nil
+	}
+	var inj struct {
+		File *[]string                   `json:"file"`
+		Hash string                      `json:"hash"`
+		Data *map[string]json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &inj); err != nil {
+		return fmt.Errorf("decode Conway genesis extraConfig %s: %w", name, err)
+	}
+	switch {
+	case inj.File != nil && inj.Data != nil:
+		return fmt.Errorf(
+			"debug ledger config: Conway genesis extraConfig %s has both "+
+				"file and data",
+			name,
+		)
+	case inj.File != nil:
+		hash, err := hex.DecodeString(inj.Hash)
+		if err != nil || len(hash) != 32 {
+			return fmt.Errorf(
+				"debug ledger config: Conway genesis extraConfig %s hash %q",
+				name,
+				inj.Hash,
+			)
+		}
+		w.array(3)
+		w.uint(1)
+		segments := *inj.File
+		w.variableList(len(segments), func() {
+			for _, s := range segments {
+				w.text(s)
+			}
+		})
+		w.bytes(hash)
+	case inj.Data != nil:
+		if len(*inj.Data) != 0 {
+			return fmt.Errorf(
+				"debug ledger config: Conway genesis extraConfig %s data "+
+					"is not supported",
+				name,
+			)
+		}
+		w.array(2)
+		w.uint(2)
+		w.mapHeader(0)
+	default:
+		w.array(1)
+		w.uint(0)
+	}
 	return nil
 }
 
@@ -514,6 +637,7 @@ type dijkstraUpgradePParams struct {
 	maxRefScriptSizePerTx            uint64
 	refScriptCostStride              uint64
 	refScriptCostMultiplier          *big.Rat
+	maxPledgeLeverage                *big.Rat
 	minPoolMargin                    *big.Rat
 	plutusV4CostModel                []int64
 	leiosAnnouncementPeriodLength    uint64
@@ -561,14 +685,9 @@ func emptyDijkstraUpgradePParams() dijkstraUpgradePParams {
 func dijkstraUpgradePParamsFromGenesis(
 	g *dijkstra.DijkstraGenesis,
 ) (dijkstraUpgradePParams, error) {
-	if g.MaxPledgeLeverage != nil || g.CommitteeStakeCoverage != nil ||
-		g.QuorumStakeThreshold != nil {
-		return dijkstraUpgradePParams{}, errors.New(
-			"debug ledger config: Dijkstra genesis maxPledgeLeverage, " +
-				"committeeStakeCoverage and quorumStakeThreshold " +
-				"are not supported",
-		)
-	}
+	// committeeStakeCoverage and quorumStakeThreshold are not fields of
+	// cardano-node 11.2.1's UpgradeDijkstraPParams, whose FromJSON ignores
+	// them.
 	rat := func(r *cbor.Rat) *big.Rat {
 		if r == nil || r.Rat == nil {
 			return new(big.Rat)
@@ -618,6 +737,9 @@ func dijkstraUpgradePParamsFromGenesis(
 		refInputsCostPerMultiAssetPolicy: g.RefInputsCostPerMultiAssetByte,
 		refInputsCostPerDatumByte:        g.RefInputsCostPerDatumByte,
 	}
+	if g.MaxPledgeLeverage != nil && g.MaxPledgeLeverage.Rat != nil {
+		p.maxPledgeLeverage = g.MaxPledgeLeverage.Rat
+	}
 	if g.PerasBootstrapRound != nil {
 		round := uint64(*g.PerasBootstrapRound)
 		p.perasBootstrapRound = &round
@@ -643,8 +765,12 @@ func writeDijkstraGenesis(w *cborWriter, g *dijkstra.DijkstraGenesis) error {
 	if err := w.rat(p.refScriptCostMultiplier, true); err != nil {
 		return err
 	}
-	// MaxPledgeLeverage SNothing.
-	w.null()
+	// MaxPledgeLeverage is a NonNegativeInterval, null when SNothing.
+	if p.maxPledgeLeverage == nil {
+		w.null()
+	} else if err := w.rat(p.maxPledgeLeverage, true); err != nil {
+		return err
+	}
 	if err := w.rat(p.minPoolMargin, true); err != nil {
 		return err
 	}
