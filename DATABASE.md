@@ -7353,7 +7353,7 @@ backfill: each batch takes the next pools in key order that a registered
 Go, and replaces each pool's row, so a repeated batch is idempotent. A batch's
 cost follows its pools' delegators. The pending credits are read only for the
 credited rounds that still hold an unfolded credit (on SQLite one seek per
-`reward_credit_round` row on `idx_reward_account_output_pending_round`); each
+`reward_credit_round` row on the then-current full pending index); each
 such round drives a search of `idx_reward_account_output_credential_epoch` on
 `(credential, epoch)`, so a batch does not read its delegators' folded reward
 history. `TestPoolLiveStakeBackfillSumsExistingRows` pins the backfill,
@@ -7614,7 +7614,7 @@ slice starts: on Preview a pool's page of epoch 520 fell from about 1.4 s to
 The per-epoch pending-credit read of the DRep power batch
 (`readPendingByEpoch`) adds no index. It first finds the epochs holding an
 unfolded credit with one `MIN(epoch) ... AND epoch > ?` seek per epoch on
-`idx_reward_account_output_pending_round` (the flags as equalities, so they are
+`idx_reward_account_output_pending_unfolded` (the flags as equalities, so they are
 the index prefix), and then names those epochs, so
 `idx_reward_account_output_credential_epoch` is searched on
 `(credential, epoch)` instead of returning each credential's folded history.
@@ -11801,7 +11801,7 @@ over the same range walks the epoch table once per DRep. Amount
 ordering reads the maintained `reward_live_stake` aggregate and falls back to
 an indexed per-account UTxO sum only when that account has no current
 aggregate row. Pending reward credits are totalled once per credential
-from `idx_reward_account_output_pending_round` and joined, rather than
+through the pending output index and joined, rather than
 probed per account, and each DRep joins its account-power row by equality
 on the credential or on the predefined type, rather than through one OR
 join over every account-power row. The adapter enriches only
