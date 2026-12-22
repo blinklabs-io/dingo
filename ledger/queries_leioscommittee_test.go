@@ -26,6 +26,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// zeroPool is the pool id of a seat with no pool: 28 zero bytes.
+const zeroPool = "581c" + "00000000000000000000000000000000000000000000000000000000"
+
 func leiosCommitteeQuery() *olocalstatequery.BlockQuery {
 	return shelleyBlockQuery(&olocalstatequery.ShelleyLeiosCommitteeQuery{})
 }
@@ -147,10 +150,11 @@ func TestQueryLeiosCommittee_DirectReplyBytes(t *testing.T) {
 	require.NoError(t, err)
 	wire, err := cbor.Encode(got)
 	require.NoError(t, err)
-	// [ [ [seat], [ [seat] ] ] ], weight as tag 30 [1, 2], no key.
+	// [ [ [seat], [ [seat] ] ] ], a seat being [weight, key, pool]: weight as
+	// tag 30 [1, 2], no key, and the all-zero pool the seat has no pool for.
 	require.Equal(
 		t,
-		"81"+"82"+"81"+"82d81e82010280"+"81"+"81"+"82d81e82010280",
+		"81"+"82"+"81"+"83d81e82010280"+zeroPool+"81"+"81"+"83d81e82010280"+zeroPool,
 		hex.EncodeToString(wire),
 	)
 }
@@ -188,7 +192,7 @@ func TestQueryLeiosCommittee_ViaGetCBOR(t *testing.T) {
 	require.True(t, ok, "tag content must be CBOR bytes, got %T", tag.Content)
 	require.Equal(
 		t,
-		"82"+"81"+"82d81e82010280"+"81"+"81"+"82d81e82010280",
+		"82"+"81"+"83d81e82010280"+zeroPool+"81"+"81"+"83d81e82010280"+zeroPool,
 		hex.EncodeToString(content),
 	)
 }
