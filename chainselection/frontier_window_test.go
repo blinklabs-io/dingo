@@ -422,3 +422,35 @@ func TestRebuildEagernessDeliveryInvalidatesCachedFork(t *testing.T) {
 	require.Equal(t, base.fragment(), entry.fragment)
 	require.Nil(t, entry.join, "a different fork must discard the joined view")
 }
+
+// Each new admitted header should advance the verified comparison by one
+// point. Rebuilding the delivery must retain both that comparison and the
+// joined read view while the two frontiers stay on the same chain.
+func TestRebuildEagernessDeliveryReusesVerifiedPrefix(t *testing.T) {
+	t.Parallel()
+	base := CandidateFragment{
+		points:    make([]ocommon.Point, 20, 40),
+		baseBlock: 1,
+	}
+	copy(base.points, deliveryTestPoints(1, 20, 'a'))
+	entry := rebuildEagernessDelivery(eagernessDelivery{}, base)
+	join := &eagernessJoin{}
+	entry.join = join
+	var first *ocommon.Point
+	for block := uint64(21); block <= 30; block++ {
+		base.points = append(base.points, deliveryTestPoints(block, block, 'a')[0])
+		entry = rebuildEagernessDelivery(entry, base)
+		require.Equal(t, base, entry.fragment)
+		if first == nil {
+			first = &entry.fragment.points[0]
+		} else {
+			require.Same(t, first, &entry.fragment.points[0],
+				"rebuild must retain the owned prefix")
+		}
+		require.Same(t, join, entry.join,
+			"rebuild must retain the joined read view")
+		require.Equal(t, uint64(1), entry.rebuildMatch.lo,
+			"the verified prefix must survive repeated rebuilds")
+		require.Equal(t, block-1, entry.rebuildMatch.hi)
+	}
+}
