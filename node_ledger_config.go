@@ -529,14 +529,28 @@ func (n *Node) leiosCommitteeQuery() func(
 		if err != nil {
 			return nil, leiosCommitteeQueryError(err)
 		}
-		// Never nil, so a committee with no seats is not read as absent.
-		out := make([]olocalstatequery.LeiosCommitteeSeat, 0, len(seats))
-		for _, seat := range seats {
-			out = append(out, olocalstatequery.LeiosCommitteeSeat{
-				Weight: seat.Weight,
-				VKey:   seat.PublicKey,
-			})
-		}
-		return out, nil
+		return leiosCommitteeReplySeats(seats), nil
 	}
+}
+
+// leiosCommitteeReplySeats maps the manager's seats to the query reply. A seat
+// with no resolved key keeps a nil VKey, which encodes as StrictMaybe Nothing;
+// an empty byte string would be rejected as a key of the wrong size.
+func leiosCommitteeReplySeats(
+	seats []leios.CommitteeSeat,
+) []olocalstatequery.LeiosCommitteeSeat {
+	// Never nil, so a committee with no seats is not read as absent.
+	out := make([]olocalstatequery.LeiosCommitteeSeat, 0, len(seats))
+	for _, seat := range seats {
+		var vkey []byte
+		if len(seat.PublicKey) > 0 {
+			vkey = seat.PublicKey
+		}
+		out = append(out, olocalstatequery.LeiosCommitteeSeat{
+			Weight: seat.Weight,
+			VKey:   vkey,
+			PoolId: seat.PoolKeyHash,
+		})
+	}
+	return out
 }

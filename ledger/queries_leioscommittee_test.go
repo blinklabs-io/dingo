@@ -19,12 +19,20 @@ import (
 	"encoding/hex"
 	"errors"
 	"math/big"
+	"strings"
 	"testing"
 
 	"github.com/blinklabs-io/gouroboros/cbor"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	olocalstatequery "github.com/blinklabs-io/gouroboros/protocol/localstatequery"
 	"github.com/stretchr/testify/require"
 )
+
+var leiosTestPool = lcommon.NewBlake2b224(bytes.Repeat([]byte{0x0c}, 28))
+
+// leiosTestSeatHex is a seat of weight 1/2 with no key and leiosTestPool.
+var leiosTestSeatHex = "83" + "d81e8201" + "02" + "80" + "581c" +
+	strings.Repeat("0c", 28)
 
 func leiosCommitteeQuery() *olocalstatequery.BlockQuery {
 	return shelleyBlockQuery(&olocalstatequery.ShelleyLeiosCommitteeQuery{})
@@ -70,14 +78,20 @@ func TestQueryLeiosCommittee_CurrentAndNextEpoch(t *testing.T) {
 	t.Parallel()
 	ls := newStakePoolStateLedger(t)
 	key := bytes.Repeat([]byte{0xaa}, 96)
+	poolA := lcommon.NewBlake2b224(bytes.Repeat([]byte{0x0a}, 28))
+	poolB := lcommon.NewBlake2b224(bytes.Repeat([]byte{0x0b}, 28))
 	var asked []uint64
 	ls.config.LeiosCommittee = func(
 		epoch uint64,
 	) ([]olocalstatequery.LeiosCommitteeSeat, error) {
 		asked = append(asked, epoch)
 		return []olocalstatequery.LeiosCommitteeSeat{
-			{Weight: big.NewRat(int64(epoch)+1, 4), VKey: key},
-			{Weight: big.NewRat(1, 8)},
+			{
+				Weight: big.NewRat(int64(epoch)+1, 4),
+				VKey:   key,
+				PoolId: poolA,
+			},
+			{Weight: big.NewRat(1, 8), PoolId: poolB},
 		}, nil
 	}
 
@@ -88,8 +102,12 @@ func TestQueryLeiosCommittee_CurrentAndNextEpoch(t *testing.T) {
 	require.Len(t, result.Current, 2)
 	require.Zero(t, big.NewRat(1, 4).Cmp(result.Current[0].Weight))
 	require.Equal(t, key, result.Current[0].VKey)
+	require.Equal(t, poolA, result.Current[0].PoolId)
 	require.Nil(t, result.Current[1].VKey)
+	require.Equal(t, poolB, result.Current[1].PoolId)
 	require.Len(t, result.Next, 2)
+	require.Equal(t, poolA, result.Next[0].PoolId)
+	require.Equal(t, poolB, result.Next[1].PoolId)
 	require.Zero(t, big.NewRat(2, 4).Cmp(result.Next[0].Weight))
 }
 
@@ -139,7 +157,7 @@ func TestQueryLeiosCommittee_DirectReplyBytes(t *testing.T) {
 		uint64,
 	) ([]olocalstatequery.LeiosCommitteeSeat, error) {
 		return []olocalstatequery.LeiosCommitteeSeat{
-			{Weight: big.NewRat(1, 2)},
+			{Weight: big.NewRat(1, 2), PoolId: leiosTestPool},
 		}, nil
 	}
 
@@ -147,10 +165,11 @@ func TestQueryLeiosCommittee_DirectReplyBytes(t *testing.T) {
 	require.NoError(t, err)
 	wire, err := cbor.Encode(got)
 	require.NoError(t, err)
-	// [ [ [seat], [ [seat] ] ] ], weight as tag 30 [1, 2], no key.
+	// [ [ [seat], [ [seat] ] ] ], seat [weight as tag 30 [1, 2], no key,
+	// pool id].
 	require.Equal(
 		t,
-		"81"+"82"+"81"+"82d81e82010280"+"81"+"81"+"82d81e82010280",
+		"81"+"82"+"81"+leiosTestSeatHex+"81"+"81"+leiosTestSeatHex,
 		hex.EncodeToString(wire),
 	)
 }
@@ -164,7 +183,7 @@ func TestQueryLeiosCommittee_ViaGetCBOR(t *testing.T) {
 		uint64,
 	) ([]olocalstatequery.LeiosCommitteeSeat, error) {
 		return []olocalstatequery.LeiosCommitteeSeat{
-			{Weight: big.NewRat(1, 2)},
+			{Weight: big.NewRat(1, 2), PoolId: leiosTestPool},
 		}, nil
 	}
 	query := &olocalstatequery.BlockQuery{
@@ -188,7 +207,7 @@ func TestQueryLeiosCommittee_ViaGetCBOR(t *testing.T) {
 	require.True(t, ok, "tag content must be CBOR bytes, got %T", tag.Content)
 	require.Equal(
 		t,
-		"82"+"81"+"82d81e82010280"+"81"+"81"+"82d81e82010280",
+		"82"+"81"+leiosTestSeatHex+"81"+"81"+leiosTestSeatHex,
 		hex.EncodeToString(content),
 	)
 }
