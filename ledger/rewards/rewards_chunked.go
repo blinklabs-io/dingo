@@ -17,7 +17,6 @@ package rewards
 import (
 	"fmt"
 	"math/big"
-	"sort"
 )
 
 // RoundTotals holds the reward round's pot-level scalars: the values Calculate
@@ -382,9 +381,7 @@ func ApplyPoolMemberRewards(
 	}
 
 	delegators := append([]Delegator(nil), pool.Delegators...)
-	sort.Slice(delegators, func(i, j int) bool {
-		return delegators[i].Credential.Key() < delegators[j].Credential.Key()
-	})
+	sortDelegatorsByCredential(delegators)
 	effectiveCost := params.effectiveCost(pool.Cost)
 	var effectiveMargin *big.Rat
 	var calculator memberRewardCalculator
