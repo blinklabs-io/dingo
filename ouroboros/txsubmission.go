@@ -107,12 +107,12 @@ func txsubmissionReplyRejectionReason(err error) string {
 
 // txsubmissionRequestTxsRejection reports whether a RequestTxs error is
 // gouroboros rejecting the peer's reply, and the rejected-reply reason to
-// count it under. gouroboros validates the reply before RequestTxs returns and
-// discards it on failure, with no typed reason, so only a reply carrying more
-// bodies than requested is told apart (count_exceeded). The other peer
-// violations are counted as other. A request this node sent within the limit
-// cannot fail the request-side checks, so a protocol violation error here is
-// the peer's. Transport and shutdown errors are not rejections.
+// count it under. It covers the refusals that carry no typed
+// ReplyRejectedError, which the caller handles first: a count over the
+// protocol limit is count_exceeded and any other protocol violation is other.
+// A request this node sent within the limit cannot fail the request-side
+// checks, so a protocol violation error here is the peer's. Transport and
+// shutdown errors are not rejections.
 func txsubmissionRequestTxsRejection(
 	err error,
 	requested int,
