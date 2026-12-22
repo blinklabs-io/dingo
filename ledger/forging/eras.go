@@ -198,13 +198,13 @@ func decodeMempoolTx(mempoolTx MempoolTransaction) (ledger.Transaction, error) {
 // 4-element arrays ([body, witnesses, isValid, auxData]). We accept
 // both and always pull positions 0 and 1.
 func splitTxCbor(txCbor []byte) (body, witnesses cbor.RawMessage, err error) {
-	parts, decErr := decodeTxCBORParts(txCbor)
+	parts, count, decErr := decodeTxCBORParts(txCbor)
 	if decErr != nil {
 		return nil, nil, fmt.Errorf("decode tx as array: %w", decErr)
 	}
-	if len(parts) < 2 || len(parts) > 4 {
+	if count < 2 || count > 4 {
 		return nil, nil, fmt.Errorf(
-			"expected 2-4 element tx array, got %d", len(parts),
+			"expected 2-4 element tx array, got %d", count,
 		)
 	}
 	return cbor.RawMessage(parts[0]), cbor.RawMessage(parts[1]), nil
@@ -219,11 +219,11 @@ func splitTxCbor(txCbor []byte) (body, witnesses cbor.RawMessage, err error) {
 func dijkstraBlockTransactionCbor(
 	txCbor []byte,
 ) (cbor.RawMessage, error) {
-	parts, decErr := decodeTxCBORParts(txCbor)
+	parts, count, decErr := decodeTxCBORParts(txCbor)
 	if decErr != nil {
 		return nil, fmt.Errorf("decode Dijkstra tx as array: %w", decErr)
 	}
-	switch len(parts) {
+	switch count {
 	case 3:
 		return encodeFourRawCBORParts(
 			parts[0], parts[1], parts[2], []byte{0xf5},
@@ -244,7 +244,7 @@ func dijkstraBlockTransactionCbor(
 	default:
 		return nil, fmt.Errorf(
 			"expected 3 or 4 element mempool transaction, got %d",
-			len(parts),
+			count,
 		)
 	}
 }
