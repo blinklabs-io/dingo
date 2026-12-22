@@ -110,9 +110,11 @@ type RewardPrecomputeCursor struct {
 	// the live set rolls the epoch's outputs back by.
 	CapturedSlot uint64 `json:"captured_slot,omitempty"`
 	// RollbackSeq is the live set's durable rollback counter when the round
-	// began. A boundary that finds it changed re-reads the registration of
-	// every credential with an output, as a rollback may have restored any
-	// of them after its chunk read it.
+	// began. A boundary that finds it changed, or whose transaction sees a
+	// staged rollback, re-reads the registration of the credentials those
+	// rollbacks undid, or of every credential with an output when the host
+	// cannot list them, as a rollback may have restored any of them after
+	// its chunk read it.
 	RollbackSeq uint64 `json:"rollback_seq,omitempty"`
 }
 

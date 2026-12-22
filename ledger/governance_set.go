@@ -252,6 +252,48 @@ func (ls *LedgerState) votesView(
 	actionIndex uint32,
 ) ([]models.GovernanceVote, error) {
 	ceiling, _, staged := ls.govStaged(txn)
+	return mergeVotes(r, ceiling, staged, txHash, actionIndex)
+}
+
+// votesViewByProposal returns votesView for each of proposals, keyed by
+// govKey. It folds the staged batches once, however many proposals it reads.
+func (ls *LedgerState) votesViewByProposal(
+	r GovernanceReader,
+	txn ledgerdb.Txn,
+	proposals []*models.GovernanceProposal,
+) (map[string][]models.GovernanceVote, error) {
+	ceiling, _, staged := ls.govStaged(txn)
+	byProposal := make(map[string][]VoteChange)
+	for _, c := range staged {
+		key := govKey(c.TxHash, c.ActionIndex)
+		byProposal[key] = append(byProposal[key], c)
+	}
+	out := make(map[string][]models.GovernanceVote, len(proposals))
+	for _, p := range proposals {
+		if p == nil {
+			continue
+		}
+		key := govKey(p.TxHash, p.ActionIndex)
+		rows, err := mergeVotes(
+			r, ceiling, byProposal[key], p.TxHash, p.ActionIndex,
+		)
+		if err != nil {
+			return nil, err
+		}
+		out[key] = rows
+	}
+	return out, nil
+}
+
+// mergeVotes reads a proposal's vote rows from r and lays the staged votes
+// on it, in order. Staged votes on other proposals are ignored.
+func mergeVotes(
+	r GovernanceReader,
+	ceiling *uint64,
+	staged []VoteChange,
+	txHash []byte,
+	actionIndex uint32,
+) ([]models.GovernanceVote, error) {
 	rows, err := r.VotesAt(txHash, actionIndex, ceiling)
 	if err != nil {
 		return nil, err
