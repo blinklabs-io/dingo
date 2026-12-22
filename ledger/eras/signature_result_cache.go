@@ -47,8 +47,11 @@ type SignatureResultCache struct {
 	// generationSize below minSignatureResultCacheGeneration, including zero,
 	// means that minimum.
 	generationSize int
-	current        map[lcommon.Blake2b256]*lcommon.PreverifiedSignatures
-	previous       map[lcommon.Blake2b256]*lcommon.PreverifiedSignatures
+	// postQuantum verifies under the post-quantum witness rules, which a
+	// network that enables post-quantum cryptography validates against.
+	postQuantum bool
+	current     map[lcommon.Blake2b256]*lcommon.PreverifiedSignatures
+	previous    map[lcommon.Blake2b256]*lcommon.PreverifiedSignatures
 }
 
 const (
@@ -71,11 +74,22 @@ const (
 // two generations fill as transactions are seen, so a full cache takes about
 // 1.5 bytes per byte of mempool capacity: about 40 MB for a 25 MiB mempool.
 func NewSignatureResultCache(mempoolBytes int64) *SignatureResultCache {
+	return NewSignatureResultCacheFor(mempoolBytes, false)
+}
+
+// NewSignatureResultCacheFor is NewSignatureResultCache for a network whose
+// witnesses follow the post-quantum rules when postQuantum is set, so the
+// outcomes it records are the ones validation on that network uses.
+func NewSignatureResultCacheFor(
+	mempoolBytes int64,
+	postQuantum bool,
+) *SignatureResultCache {
 	return &SignatureResultCache{
 		generationSize: int(
 			max(0, min(mempoolBytes/smallSignedTxBytes, math.MaxInt32)),
 		),
-		current: make(map[lcommon.Blake2b256]*lcommon.PreverifiedSignatures),
+		postQuantum: postQuantum,
+		current:     make(map[lcommon.Blake2b256]*lcommon.PreverifiedSignatures),
 	}
 }
 
@@ -126,7 +140,11 @@ func (c *SignatureResultCache) Verify(
 	}
 	// Verify outside the lock: concurrent callers for one transaction may
 	// both verify it, and both store the same outcome.
-	result = lcommon.PreverifySignatures(tx)
+	if c.postQuantum {
+		result = lcommon.PreverifyPQSignatures(tx)
+	} else {
+		result = lcommon.PreverifySignatures(tx)
+	}
 	c.mu.Lock()
 	c.addLocked(key, result)
 	c.mu.Unlock()

@@ -188,3 +188,14 @@ func TestSignatureResultCacheHoldsAMempoolsTransactions(t *testing.T) {
 	}
 	require.Zero(t, reverified, "pending transactions verified a second time")
 }
+
+// On a post-quantum network the cache must record outcomes under the
+// post-quantum witness rules, or validation ignores every cached outcome and
+// verifies each witness again.
+func TestSignatureResultCacheVerifiesUnderTheNetworksWitnessRules(t *testing.T) {
+	t.Parallel()
+	tx := signedConwayTestTransaction(t, 6, 1, false)
+	require.True(t, NewSignatureResultCacheFor(0, true).Verify(tx).PostQuantum())
+	require.False(t, NewSignatureResultCacheFor(0, false).Verify(tx).PostQuantum())
+	require.False(t, NewSignatureResultCache(0).Verify(tx).PostQuantum())
+}

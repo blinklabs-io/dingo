@@ -2593,12 +2593,15 @@ func NewLedgerState(cfg LedgerStateConfig) (*LedgerState, error) {
 		db:                 cfg.Database,
 		chain:              cfg.ChainManager.PrimaryChain(),
 		epochNonceHexCache: make(map[uint64]epochNonceHexCacheEntry),
-		sigResults:         eras.NewSignatureResultCache(cfg.MempoolCapacity),
 		validationEnabled:  cfg.ValidateHistorical,
 		plutusEvalCtxCache: eras.NewPlutusEvalContextCache(),
 		phase2Results:      eras.NewPhase2ResultCache(),
 		byronPBFT:          byronPBFT,
 	}
+	ls.sigResults = eras.NewSignatureResultCacheFor(
+		cfg.MempoolCapacity,
+		ls.PQConfig().Active(),
+	)
 	if cfg.MaxConcurrentEvaluations > 0 {
 		ls.evalAdmission = newEvaluationLimiter(cfg.MaxConcurrentEvaluations)
 	}
