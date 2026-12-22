@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"math/bits"
 	"sort"
 )
 
@@ -1793,6 +1794,8 @@ type memberRewardCalculator struct {
 	poolStake   uint64
 	prepared    bool
 	noShare     bool
+	fastBase    uint64
+	fastDenom   uint64
 	base        big.Int
 	denominator big.Int
 	stake       big.Int
@@ -1809,6 +1812,14 @@ func (c *memberRewardCalculator) reward(memberStake uint64) (uint64, error) {
 	}
 	if c.noShare {
 		return 0, nil
+	}
+	if c.fastDenom != 0 {
+		hi, lo := bits.Mul64(c.fastBase, memberStake)
+		if hi < c.fastDenom {
+			quotient, _ := bits.Div64(hi, lo, c.fastDenom)
+			return quotient, nil
+		}
+		// The quotient exceeds uint64; retain the exact error amount below.
 	}
 	c.stake.SetUint64(memberStake)
 	c.product.Mul(&c.base, &c.stake)
@@ -1835,6 +1846,10 @@ func (c *memberRewardCalculator) prepare() {
 	c.base.Mul(&c.base, &complement)
 	totalStake.SetUint64(c.poolStake)
 	c.denominator.Mul(c.margin.Denom(), &totalStake)
+	if c.base.IsUint64() && c.denominator.IsUint64() {
+		c.fastBase = c.base.Uint64()
+		c.fastDenom = c.denominator.Uint64()
+	}
 }
 
 func normalizedMargin(margin *big.Rat) *big.Rat {
