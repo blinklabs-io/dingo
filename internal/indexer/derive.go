@@ -23,6 +23,7 @@ import (
 	"math/big"
 	"slices"
 	"strconv"
+	"sync/atomic"
 
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database"
@@ -94,6 +95,9 @@ type Deriver struct {
 	// precompute is the reward round being computed ahead of the boundary
 	// that applies it.
 	precompute rewardPrecompute
+	// fullRowStakeInputs is whether the writer's deferred-index cycle is
+	// open, which makes the epoch's stake inputs save as full rows.
+	fullRowStakeInputs atomic.Bool
 }
 
 // NewDeriver builds the deriver over the IndexerDB.

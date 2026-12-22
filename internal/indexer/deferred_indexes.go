@@ -63,6 +63,15 @@ func indexLag(tip indexerdb.Tip, target ochainsync.Tip) uint64 {
 	return target.BlockNumber - tip.BlockNumber
 }
 
+// setDeferring records whether the cycle is open and tells the deriver, which
+// stores stake inputs as full rows only while the indexes are dropped.
+func (w *Writer) setDeferring(open bool) {
+	w.deferring = open
+	if w.derive != nil {
+		w.derive.fullRowStakeInputs.Store(open)
+	}
+}
+
 // manageDeferredIndexes runs the deferred-index cycle at the start of a step.
 //
 // The cycle is open while the durable recovery marker is set. Dropping sets
@@ -96,7 +105,8 @@ func (w *Writer) manageDeferredIndexes(
 				}
 			}
 		}
-		w.deferring, w.deferringSet = pending, true
+		w.setDeferring(pending)
+		w.deferringSet = true
 	}
 	lag := indexLag(tip, target)
 	if !w.deferring {
@@ -116,7 +126,7 @@ func (w *Writer) manageDeferredIndexes(
 		if err != nil {
 			return fmt.Errorf("drop deferred indexes: %w", err)
 		}
-		w.deferring = true
+		w.setDeferring(true)
 		return nil
 	}
 	if lag > w.deferRebuildLag {
@@ -150,7 +160,7 @@ func (w *Writer) manageDeferredIndexes(
 	if err != nil {
 		return fmt.Errorf("rebuild deferred indexes: %w", err)
 	}
-	w.deferring = false
+	w.setDeferring(false)
 	w.logger.Info(
 		"indexer rebuilt deferred indexes", "duration", time.Since(start),
 	)
