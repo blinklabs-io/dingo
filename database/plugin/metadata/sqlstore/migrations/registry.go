@@ -74,6 +74,7 @@ const (
 	leiosSnapshotRegistrationEpochBackfillSchemaRelease = "leios-snapshot-registration-epoch-backfill"
 	rewardOutputFoldedSchemaRelease                     = "reward-account-output-folded"
 	rewardCreditRoundTableSchemaRelease                 = "reward-credit-round-table"
+	rewardPendingRoundPartialIndexSchemaRelease         = "reward-pending-round-partial-index"
 	rewardLeaderDeficitSchemaRelease                    = "reward-pool-leader-deficit"
 	drepExpiryHistorySchemaRelease                      = "drep-expiry-history"
 	drepDormancyStateSchemaRelease                      = "drep-dormancy-state"
@@ -583,6 +584,11 @@ func registryForDialect(dialect string) ([]Migration, error) {
 		// MySQL has no partial indexes, so its open-span read stays on the
 		// credential index.
 		if version.Name == boundaryReadPartialIndexesSchemaRelease &&
+			dialect == "mysql" {
+			migration.SQL[dialect] = SQL{}
+		}
+		// MySQL has no partial indexes and retains the full pending index.
+		if version.Name == rewardPendingRoundPartialIndexSchemaRelease &&
 			dialect == "mysql" {
 			migration.SQL[dialect] = SQL{}
 		}

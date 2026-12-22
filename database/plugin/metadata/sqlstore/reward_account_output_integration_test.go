@@ -120,12 +120,16 @@ func exerciseRewardAccountOutput(
 	}
 	require.NoError(t, rows.Err())
 	require.NoError(t, rows.Close())
+	pendingIndex := "idx_reward_account_output_pending_unfolded"
+	if dialectName == "mysql" {
+		pendingIndex = "idx_reward_account_output_pending_round"
+	}
 	require.ElementsMatch(t, []string{
 		primary,
 		"idx_reward_account_output_captured_slot",
 		"idx_reward_account_output_credential_epoch",
 		"idx_reward_account_output_epoch_pool_cred_type",
-		"idx_reward_account_output_pending_round",
+		pendingIndex,
 	}, names)
 
 	require.Equal(t, rewardAccountOutputReaderDigest,

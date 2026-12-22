@@ -309,7 +309,7 @@ WHERE epoch = 2 AND folded`,
 	// columns, and in id order without a sort; the row step must then read
 	// each claimed row by primary key.
 	idSeek := regexp.MustCompile(
-		`SEARCH o USING COVERING INDEX idx_reward_account_output_pending_round ` +
+		`SEARCH o USING COVERING INDEX idx_reward_account_output_pending_unfolded ` +
 			`\(spendable=\? AND guarded=\? AND folded=\? AND epoch=\?\)`,
 	)
 	rowSeek := regexp.MustCompile(`SEARCH rao USING INTEGER PRIMARY KEY`)
@@ -338,7 +338,7 @@ WHERE epoch = 2 AND folded`,
 		`^SELECT MIN\(epoch\) FROM reward_account_output`,
 	)
 	epochSeek := regexp.MustCompile(
-		`idx_reward_account_output_pending_round .*epoch>\?`,
+		`idx_reward_account_output_pending_unfolded .*epoch>\?`,
 	)
 	var idStatements, rowStatements, maintenanceStatements int
 	for _, statement := range claimSQL {
@@ -404,7 +404,7 @@ func TestClaimByIDReadsByPrimaryKeyUnderStaleStatistics(t *testing.T) {
 		`INSERT INTO sqlite_stat1 (tbl, idx, stat) VALUES
  ('reward_account_output', 'idx_reward_account_output_epoch_pool_cred_type', '3426181 3 1 1 1 1'),
  ('reward_account_output', 'idx_reward_account_output_credential_epoch', '3426181 12 12 3 1 1'),
- ('reward_account_output', 'idx_reward_account_output_pending_round', '3426181 12 12 12 3'),
+ ('reward_account_output', 'idx_reward_account_output_pending_unfolded', '3426181 12 12 12 3'),
  ('reward_account_output', 'idx_reward_account_output_captured_slot', '3426181 3')`,
 		"ANALYZE sqlite_schema",
 	} {

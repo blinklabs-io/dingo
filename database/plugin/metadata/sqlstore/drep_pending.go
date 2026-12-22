@@ -86,7 +86,7 @@ type unfoldedCreditEpochs struct {
 func (e unfoldedCreditEpochs) none() bool { return !e.all && len(e.list) == 0 }
 
 // readUnfoldedCreditEpochs finds the distinct epochs holding an unfolded
-// credit by seeking idx_reward_account_output_pending_round for the next
+// credit by seeking idx_reward_account_output_pending_unfolded for the next
 // epoch above the last, one seek per epoch. The equality form of the flags
 // makes them the index prefix; reading the range instead would visit every
 // unfolded credit.

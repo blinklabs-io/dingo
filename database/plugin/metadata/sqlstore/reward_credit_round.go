@@ -843,7 +843,7 @@ func (s *Store) pendingRewardCreditTotals(
 
 // pendingRewardCreditRowsSQL selects the unfolded credits of the credited
 // rounds. The flag equalities and the epoch IN list are the four columns of
-// idx_reward_account_output_pending_round, so only the credited rounds'
+// idx_reward_account_output_pending_unfolded, so only the credited rounds'
 // unfolded rows are visited, in row-id order, and no credential-keyed index
 // is involved. Totalling in Go avoids a sort for GROUP BY. With current
 // planner statistics SQLite judges the low-cardinality flag columns useless
@@ -851,7 +851,7 @@ func (s *Store) pendingRewardCreditTotals(
 func (s *Store) pendingRewardCreditRowsSQL() string {
 	table := "reward_account_output"
 	if s.dialect.Name() == "sqlite" {
-		table += " INDEXED BY idx_reward_account_output_pending_round"
+		table += " INDEXED BY idx_reward_account_output_pending_unfolded"
 	}
 	return `
 SELECT credential_tag, staking_key, amount

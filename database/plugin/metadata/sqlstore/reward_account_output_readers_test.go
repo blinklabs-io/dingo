@@ -206,7 +206,7 @@ FROM (SELECT 0 AS credential_tag, x'11' AS staking_key) a`)
 					// before its credential read names them.
 					if strings.HasPrefix(trimmed, unfoldedEpochProbeSQL[:30]) {
 						require.Regexp(t,
-							`idx_reward_account_output_pending_round .*epoch>\?`,
+							`idx_reward_account_output_pending_unfolded .*epoch>\?`,
 							plan, "%s: statement %s\nplan %s",
 							step.name, statement, plan)
 						continue

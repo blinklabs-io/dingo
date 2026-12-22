@@ -154,7 +154,7 @@ ORDER BY rls.pool_key_hash ASC, rls.credential_tag ASC,
 // TestPendingRewardCreditTotalsReadTheCoveringIndex is the regression for the
 // boundary stake read: totalling every credential's unfolded credits must
 // visit only the credited rounds' unfolded rows, through the four columns of
-// idx_reward_account_output_pending_round, with no scan of the table and no
+// idx_reward_account_output_pending_unfolded, with no scan of the table and no
 // sort, whether or not sqlite_stat1 has been populated: a node runs ANALYZE
 // only around an import, so the boundary read normally runs without current
 // stats. No credential-keyed index serves it, so folding a credit moves no
@@ -192,7 +192,7 @@ func TestPendingRewardCreditTotalsReadTheCoveringIndex(t *testing.T) {
 			}
 			plan := queryPlan(t, store.readDB, store.pendingRewardCreditRowsSQL())
 			require.Contains(t, plan,
-				"idx_reward_account_output_pending_round "+
+				"idx_reward_account_output_pending_unfolded "+
 					"(spendable=? AND guarded=? AND folded=? AND epoch=?)",
 				"plan %s", plan)
 			require.NotContains(t, plan, "SCAN reward_account_output",

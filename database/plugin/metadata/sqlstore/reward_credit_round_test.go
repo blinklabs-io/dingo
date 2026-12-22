@@ -263,7 +263,7 @@ WHERE credential_tag = 0 AND staking_key = x'00'
 		joined := strings.Join(plan, "; ")
 		require.Contains(t, joined, "idx_reward_account_output_credential",
 			"%s: plan %s", name, joined)
-		require.NotContains(t, joined, "pending_round",
+		require.NotContains(t, joined, "pending_unfolded",
 			"%s: plan %s", name, joined)
 	}
 }

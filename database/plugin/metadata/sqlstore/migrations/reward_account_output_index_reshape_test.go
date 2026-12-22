@@ -135,7 +135,7 @@ INSERT INTO reward_account_output (
 		"idx_reward_account_output_captured_slot",
 		"idx_reward_account_output_credential_epoch",
 		"idx_reward_account_output_epoch_pool_cred_type",
-		"idx_reward_account_output_pending_round",
+		"idx_reward_account_output_pending_unfolded",
 	}, rewardOutputIndexNames(t, db))
 	definition, ok := indexSQL(t, db,
 		"idx_reward_account_output_epoch_pool_cred_type")

@@ -55,7 +55,7 @@ func TestUnfoldedCreditEpochsSeekThePendingRoundIndex(t *testing.T) {
 	store := newManagementTestStore(t)
 	plan := queryPlan(t, store.readDB,
 		store.dialect.Rebind(unfoldedEpochProbeSQL), int64(-1))
-	require.Contains(t, plan, "idx_reward_account_output_pending_round", plan)
+	require.Contains(t, plan, "idx_reward_account_output_pending_unfolded", plan)
 	require.Contains(t, plan, "epoch>?", plan)
 }
 
@@ -92,7 +92,7 @@ func TestPendingCreditsByEpochSeekTheEpochsUnderStaleStatistics(t *testing.T) {
 		`INSERT INTO sqlite_stat1 (tbl, idx, stat) VALUES
  ('reward_account_output', 'idx_reward_account_output_epoch_pool_cred_type', '3622447 434 3 3 1 1'),
  ('reward_account_output', 'idx_reward_account_output_credential_epoch', '3622447 1810282 6 1 1 1'),
- ('reward_account_output', 'idx_reward_account_output_pending_round', '3622447 1810282 1810282 1204877 30'),
+ ('reward_account_output', 'idx_reward_account_output_pending_unfolded', '3622447 1810282 1810282 1204877 30'),
  ('reward_account_output', 'idx_reward_account_output_captured_slot', '3622447 434')`,
 		"ANALYZE sqlite_schema",
 	} {
