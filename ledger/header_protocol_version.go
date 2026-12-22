@@ -213,6 +213,12 @@ func ValidateHeaderProtocolVersion(
 // back to the networkId-only check, preserving prior behavior for every
 // caller that predates this field.
 //
+// Apex Fusion's Vector mainnet and Vector testnet are the same identity-reuse
+// case, but gouroboros registers neither, so no configured name can select
+// the override for them. The hash of the loaded Shelley genesis does, whatever
+// name dingo was started with: it is the chain's initial nonce, so a genesis
+// carrying it cannot follow real Cardano mainnet.
+//
 // Fails closed: when CardanoNodeConfig or Shelley genesis is missing,
 // or the networkId field carries an unrecognized value, returns
 // errUnknownNetwork rather than silently picking a default. Callers
@@ -229,6 +235,9 @@ func (ls *LedgerState) isMainnet() (bool, error) {
 	}
 	switch sg.NetworkId {
 	case shelleyGenesisMainnetNetworkId:
+		if _, ok := ls.config.CardanoNodeConfig.VectorNetwork(); ok {
+			return false, nil
+		}
 		if ls.config.Network != "" &&
 			sg.NetworkMagic == ouroboros.NetworkCardanoMainnet.NetworkMagic {
 			if known, ok := ouroboros.NetworkByName(ls.config.Network); ok &&

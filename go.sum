@@ -121,8 +121,8 @@ github.com/bits-and-blooms/bitset v1.25.0 h1:0Ro0qF4abCkM6SqWPVj29sFhAbMPAZpaDD7
 github.com/bits-and-blooms/bitset v1.25.0/go.mod h1:7hO7Gc7Pp1vODcmWvKMRA9BNmbv6a/7QIWpPxHddWR8=
 github.com/blang/semver v3.5.1+incompatible h1:cQNTCjp13qL8KC3Nbxr/y2Bqb63oX6wdnnjpJbkM4JQ=
 github.com/blang/semver v3.5.1+incompatible/go.mod h1:kRBLl5iJ+tD4TcOOxsy/0fnwebNt5EWlYSAyrTnjyyk=
-github.com/blinklabs-io/bark v0.6.1-0.20261125104038-c497112e65a5 h1:KbNEMGzRsxFwLdUV12iFgYO1S+EJnmEnXE8BwDw39Vk=
-github.com/blinklabs-io/bark v0.6.1-0.20261125104038-c497112e65a5/go.mod h1:MF05f5UUMyms7hqRwPh20IMmmHL2XsUzUGUPoAso9mY=
+github.com/blinklabs-io/bark v0.7.0 h1:RABTOV5+xrMn139mFXYgFTtoA4qwf0dsttyGywEN0vk=
+github.com/blinklabs-io/bark v0.7.0/go.mod h1:MF05f5UUMyms7hqRwPh20IMmmHL2XsUzUGUPoAso9mY=
 github.com/blinklabs-io/bursa v0.31.1-0.20261220182946-83c39ea122db h1:z7wm9NghfsH3Omz9feu0S8tYrSi2oUXHE7BbmZhM3N0=
 github.com/blinklabs-io/bursa v0.31.1-0.20261220182946-83c39ea122db/go.mod h1:jXwAtU80VlfmsyaMXohaxO+USdCIr7EMn7Y3Mwj6WJ4=
 github.com/blinklabs-io/dingo/sdk v0.1.0 h1:OVdwTuMKnnc6KgDpIAL8Zj9VY4e3jcThZxjbt6/uP4M=
@@ -135,8 +135,8 @@ github.com/blinklabs-io/gouroboros v0.227.4-0.20261222175140-30d54e0c51e9 h1:wEq
 github.com/blinklabs-io/gouroboros v0.227.4-0.20261222175140-30d54e0c51e9/go.mod h1:/AWXukK1QTOVGSzE7nMYVqIZ+qBhZC34kdp6oY85obM=
 github.com/blinklabs-io/ouroboros-mock v0.22.1 h1:YUMF1SnFcd0qC0TBX7pB0lsyizNgQtGqUWXFG7JhkzI=
 github.com/blinklabs-io/ouroboros-mock v0.22.1/go.mod h1:wIZO4zBZejn2er5smfv3Ttx7Dhmj2Ioy7KDSjErV65I=
-github.com/blinklabs-io/plutigo v0.13.4 h1:dXkloRb6zrSMkcv1bTg1PiJ4XdHvbtBBmHEFZ9Izuws=
-github.com/blinklabs-io/plutigo v0.13.4/go.mod h1:sp/s911Nfka3i+CFiX8H3qed7Bf7I2iDZ/0oWCQqeRs=
+github.com/blinklabs-io/plutigo v0.13.5 h1:9AonO9wxdpwcLUigoGhqN7edYztU8eUeDoHKqLHLZ1E=
+github.com/blinklabs-io/plutigo v0.13.5/go.mod h1:wIJM02m5JkC6csXayIcOX8dYgsRoR7WbqZ0pwVRAzuQ=
 github.com/blockfrost/blockfrost-go v0.5.0 h1:I+qEQw5Re9UHolKZGJE0FtuQL3a7L0WqEYkEO4GisIw=
 github.com/blockfrost/blockfrost-go v0.5.0/go.mod h1:XdD+mryM/Rd/MqW1MfSQ0+Xfu2YnOGuwqMpLQa0jHvM=
 github.com/btcsuite/btcd/btcec/v2 v2.5.1 h1:zDnj4h0PTlFz69xIhoGGXYkkkYxPgTv/AfjBxQQLlnE=

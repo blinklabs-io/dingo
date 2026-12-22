@@ -819,6 +819,27 @@ func (c *CardanoNodeConfig) IsPrimeMainnet() bool {
 		c.ShelleyGenesisHash == primeShelleyHash
 }
 
+// vectorNetworks names the Apex Fusion Vector networks by the hash of their
+// Shelley genesis.
+var vectorNetworks = map[string]string{
+	"2dc036ec7f13994762414806fd83efe6e04086b8b978d0f8093cfa33e5668eea": "vector-mainnet",
+	"e0cee684c016ea3bb360b48878f48c2cc5961939bca0943be9e5162b186c039c": "vector-testnet",
+}
+
+// VectorNetwork returns the name of the Apex Fusion Vector network c
+// configures, identified by its verified Shelley genesis, and false for any
+// other network. Vector mainnet and Vector testnet both share their network
+// magic and address network ID with Cardano mainnet.
+func (c *CardanoNodeConfig) VectorNetwork() (string, bool) {
+	if c == nil || c.shelleyGenesis == nil ||
+		c.shelleyGenesis.NetworkMagic !=
+			ouroboros.NetworkCardanoMainnet.NetworkMagic {
+		return "", false
+	}
+	name, ok := vectorNetworks[c.ShelleyGenesisHash]
+	return name, ok
+}
+
 // LoadShelleyGenesisFromReader loads a Shelley genesis config from an io.Reader
 // This is useful mostly for tests
 func (c *CardanoNodeConfig) LoadShelleyGenesisFromReader(r io.Reader) error {

@@ -22,11 +22,13 @@ package rewards
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
 	"math/big"
+	"math/bits"
 	"sort"
 )
 
@@ -71,6 +73,24 @@ func NewCredential(tag uint8, hash []byte) (Credential, error) {
 
 func (c Credential) Key() string {
 	return string([]byte{c.Tag}) + string(c.Hash[:])
+}
+
+// compareCredentials orders credentials as their Key strings compare: by tag,
+// then hash bytes. It does not allocate, unlike comparing Key values.
+func compareCredentials(a, b Credential) int {
+	if a.Tag != b.Tag {
+		return cmp.Compare(a.Tag, b.Tag)
+	}
+	return bytes.Compare(a.Hash[:], b.Hash[:])
+}
+
+// sortDelegatorsByCredential orders delegators by credential.
+func sortDelegatorsByCredential(delegators []Delegator) {
+	sort.Slice(delegators, func(i, j int) bool {
+		return compareCredentials(
+			delegators[i].Credential, delegators[j].Credential,
+		) < 0
+	})
 }
 
 // PoolID identifies a stake pool by key hash.
@@ -499,10 +519,7 @@ func Calculate(
 		}
 
 		delegators := append([]Delegator(nil), pool.Delegators...)
-		sort.Slice(delegators, func(i, j int) bool {
-			return delegators[i].Credential.Key() <
-				delegators[j].Credential.Key()
-		})
+		sortDelegatorsByCredential(delegators)
 		var calculator memberRewardCalculator
 		calculatorReady := false
 		for _, delegator := range delegators {
@@ -810,7 +827,7 @@ func pendingRewardComesBefore(a, b pendingReward) bool {
 	if rewardComesBefore(b.reward, a.reward) {
 		return false
 	}
-	return a.reward.Credential.Key() < b.reward.Credential.Key()
+	return compareCredentials(a.reward.Credential, b.reward.Credential) < 0
 }
 
 func rewardComesBefore(a, b AccountReward) bool {
@@ -1793,6 +1810,8 @@ type memberRewardCalculator struct {
 	poolStake   uint64
 	prepared    bool
 	noShare     bool
+	fastBase    uint64
+	fastDenom   uint64
 	base        big.Int
 	denominator big.Int
 	stake       big.Int
@@ -1809,6 +1828,14 @@ func (c *memberRewardCalculator) reward(memberStake uint64) (uint64, error) {
 	}
 	if c.noShare {
 		return 0, nil
+	}
+	if c.fastDenom != 0 {
+		hi, lo := bits.Mul64(c.fastBase, memberStake)
+		if hi < c.fastDenom {
+			quotient, _ := bits.Div64(hi, lo, c.fastDenom)
+			return quotient, nil
+		}
+		// The quotient exceeds uint64; retain the exact error amount below.
 	}
 	c.stake.SetUint64(memberStake)
 	c.product.Mul(&c.base, &c.stake)
@@ -1835,6 +1862,10 @@ func (c *memberRewardCalculator) prepare() {
 	c.base.Mul(&c.base, &complement)
 	totalStake.SetUint64(c.poolStake)
 	c.denominator.Mul(c.margin.Denom(), &totalStake)
+	if c.base.IsUint64() && c.denominator.IsUint64() {
+		c.fastBase = c.base.Uint64()
+		c.fastDenom = c.denominator.Uint64()
+	}
 }
 
 func normalizedMargin(margin *big.Rat) *big.Rat {
