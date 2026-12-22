@@ -486,4 +486,18 @@ func TestBoundaryStakePastSlotReadsTheSetsSums(t *testing.T) {
 		t, walks.Load(),
 		"a stake read behind the tip walked every output live at its slot",
 	)
+
+	// A cancelled query stops before reading the sums, as the walk does.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	b := &boundaryStake{
+		liveStakeSource: liveStakeSource{
+			accountSource: accountSource{ls: ls},
+		},
+		ctx:  ctx,
+		slot: 300,
+		past: true,
+	}
+	_, err := b.pastSums()
+	require.ErrorIs(t, err, context.Canceled)
 }

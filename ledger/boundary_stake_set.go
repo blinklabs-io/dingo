@@ -503,9 +503,15 @@ func (b *boundaryStake) pastSums() (map[string]uint64, error) {
 func (b *boundaryStake) pastSumsOf(
 	view UtxoSetView,
 ) (map[string]uint64, error) {
+	if err := b.ctx.Err(); err != nil {
+		return nil, err
+	}
 	sums := make(map[string]uint64)
 	if s, ok := view.(UtxoSetSums); ok {
 		err := s.EachSum(func(key []byte, lovelace uint64) error {
+			if err := b.ctx.Err(); err != nil {
+				return err
+			}
 			sums[string(key)] = lovelace
 			return nil
 		})
