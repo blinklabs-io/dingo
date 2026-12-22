@@ -609,12 +609,31 @@ func (e *Engine) recheckRoundEligibility(
 		return 0, 0, err
 	}
 	// With the outputs in the live set, the rollback counter says whether a
-	// rollback restored any registration since the round began, which the
-	// credentials a rollback restored no longer list. Then every credential
-	// with an output is rechecked, a batch of outputs at a time.
+	// rollback ran since the round began, and the credentials a rollback
+	// restored no longer appear among the registration events. A rollback
+	// txn sees staged has not moved the counter yet, so it counts as well.
+	// The host lists the accounts those rollbacks undid, and they are
+	// rechecked with the credentials of the events. When it cannot list them
+	// all, which it cannot while a rollback is staged, every credential with
+	// an output is rechecked, a batch of outputs at a time.
 	seq, err := e.rewardRollbackSeq(txn)
 	if err != nil {
 		return 0, 0, err
+	}
+	fullPass := seq != cursorSeq || e.host.RewardRollbackStaged(txn)
+	if fullPass {
+		// The host may name the credentials whose accounts the rollbacks
+		// undid, which are the only ones a rollback can have changed.
+		rolledBack, listed, err := e.host.RewardRolledBackCredentials(
+			txn, cursorSeq,
+		)
+		if err != nil {
+			return 0, 0, err
+		}
+		if listed {
+			changed = append(changed, rolledBack...)
+			fullPass = false
+		}
 	}
 	poolByKey := make(map[string]*models.RewardPoolOutput, len(poolOutputs))
 	for _, output := range poolOutputs {
@@ -767,7 +786,7 @@ func (e *Engine) recheckRoundEligibility(
 		}
 		return save(changedOutputs)
 	}
-	if seq != cursorSeq {
+	if fullPass {
 		var after *models.RewardAccountOutput
 		for {
 			page, err := ldb.GetRewardAccountOutputsAfter(

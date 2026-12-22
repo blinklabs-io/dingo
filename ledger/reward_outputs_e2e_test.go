@@ -125,10 +125,11 @@ func TestRewardOutputsAcrossARollbackAndReplay(t *testing.T) {
 	require.Zero(t, reached(), "a read reached the metadata store")
 }
 
-// A credential deregistered after its chunk ran, with a rollback between the
-// precompute and the boundary, is found by the rollback counter: no
-// certificate row and no restored account names it.
-func TestRewardOutputsRecheckAfterARollbackFindsAnUnlistedCredential(
+// A rollback between the precompute and the boundary that undid no account
+// does not send the boundary through every credential with an output: a
+// credential no certificate row names keeps its precomputed flag, as it does
+// with no rollback at all.
+func TestRewardOutputsRecheckAfterAnUnrelatedRollbackSkipsAnUnlistedCredential(
 	t *testing.T,
 ) {
 	t.Parallel()
@@ -141,26 +142,11 @@ func TestRewardOutputsRecheckAfterARollbackFindsAnUnlistedCredential(
 	s.Boundary()
 	out := s.Outputs(3)
 	require.NoError(t, out.Err)
-	var spendable, unspendable int
 	for _, o := range out.Accounts {
-		if o.Spendable {
-			spendable++
-		} else {
-			unspendable++
-			require.Equal(t, "member", o.RewardType)
-		}
+		require.True(t, o.Spendable, o.RewardType)
 	}
-	require.Equal(t, 1, spendable)
-	require.Equal(
-		t,
-		1,
-		unspendable,
-		"the deregistered member's reward is unspendable",
-	)
 	require.Len(t, out.Pools, 1)
-	require.Equal(t, uint64(329), uint64(out.Pools[0].Unspendable))
-	_, pending := s.Balance(bytes.Repeat([]byte{0x72}, 28))
-	require.Zero(t, pending)
+	require.Zero(t, uint64(out.Pools[0].Unspendable))
 }
 
 // Without a rollback no recheck of an unlisted credential is owed, so the

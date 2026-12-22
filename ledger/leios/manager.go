@@ -1499,8 +1499,8 @@ func (m *VoteManager) CommitteeForEpoch(epoch uint64) (*Committee, error) {
 }
 
 // CommitteeSeat is one seat of an epoch's voting committee as served over
-// local state query: the seat's share of the active stake and the BLS key
-// that votes for it.
+// local state query: the seat's share of the active stake, the BLS key that
+// votes for it, and the pool holding it.
 type CommitteeSeat struct {
 	// Weight is the member's stake over the total active stake, the same
 	// fraction certificate quorum is measured against.
@@ -1508,6 +1508,8 @@ type CommitteeSeat struct {
 	// PublicKey is the compressed BLS verification key, nil while the seat
 	// has no resolved key.
 	PublicKey []byte
+	// PoolKeyHash is the key hash of the pool holding the seat.
+	PoolKeyHash lcommon.PoolKeyHash
 }
 
 // CommitteeSeatsForEpoch returns the seats of an epoch's voting committee in
@@ -1531,11 +1533,20 @@ func (m *VoteManager) CommitteeSeatsForEpoch(
 	}
 	seats := make([]CommitteeSeat, 0, len(committee.Members))
 	for _, member := range committee.Members {
+		poolKeyHash, err := lcommon.NewBlake2b224Checked(member.PoolKeyHash)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"leios committee voter %d pool key hash: %w",
+				member.VoterId,
+				err,
+			)
+		}
 		seat := CommitteeSeat{
 			Weight: new(big.Rat).SetFrac(
 				new(big.Int).SetUint64(member.Stake),
 				new(big.Int).SetUint64(committee.TotalActiveStake),
 			),
+			PoolKeyHash: poolKeyHash,
 		}
 		if pub, ok := m.resolveVoterKey(entry, member.PoolKeyHash); ok &&
 			pub != nil {

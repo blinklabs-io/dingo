@@ -33,45 +33,19 @@ provides pluggable storage and client interfaces.
   services](https://docs.blinklabs.io/guides/dingo/006-apis-and-archive/) and
   [using Dingo with Cardano
   CLI](https://docs.blinklabs.io/guides/dingo/004-using-dingo-with-cardano-cli/).
-- The Kupo-compatible API is disabled by default. To enable it, configure
-  `DINGO_PLUGINS_API_KUPO_CONFIG_PORT` and use API storage mode.
-- The Ogmios v7 JSON-RPC transport is disabled by default. Set
-  `DINGO_PLUGINS_API_OGMIOS_CONFIG_PORT=1337` to enable WebSocket and HTTP
-  JSON-RPC at `/`. The transport is available in both storage modes and
-  uses the shared API TLS configuration. It serves transaction submission
-  and evaluation (`submitTransaction`, `evaluateTransaction`) and mempool
-  monitoring (`acquireMempool`, `nextTransaction`, `hasTransaction`,
-  `sizeOfMempool`, `releaseMempool`) and chain synchronization
-  (`findIntersection`, `nextBlock`, WebSocket only because a cursor needs a
-  connection to live in) and the first ledger-state queries
-  (`acquireLedgerState`, `releaseLedgerState`, `queryLedgerState/tip`,
-  `queryLedgerState/epoch`, `queryLedgerState/eraStart`,
-  `queryLedgerState/eraSummaries`) and the protocol parameter and economy
-  queries (`queryLedgerState/protocolParameters`,
-  `queryLedgerState/treasuryAndReserves`, `queryLedgerState/nonces`,
-  `queryLedgerState/liveStakeDistribution`,
-  `queryLedgerState/projectedRewards`), the stake pool queries
-  (`queryLedgerState/stakePools`, `queryLedgerState/stakePoolsPerformances`,
-  `queryLedgerState/operationalCertificates`), the UTxO and reward account
-  queries (`queryLedgerState/utxo`, `queryLedgerState/rewardAccountSummaries`,
-  `queryLedgerState/rewardsProvenance`), and the governance queries
-  (`queryLedgerState/constitution`, `queryLedgerState/constitutionalCommittee`,
-  `queryLedgerState/governanceProposals`,
-  `queryLedgerState/delegateRepresentatives`), answered from Conway on.
-  Acquiring a ledger state is WebSocket only for the same reason, and a query
-  without one reads the tip. `queryLedgerState/dump` is refused, as Dingo
-  does not keep the ledger's `NewEpochState` in the node's encoding. The
-  network queries (`queryNetwork/tip`, `queryNetwork/blockHeight`,
-  `queryNetwork/startTime`) answer from the same ledger state, and
-  `queryNetwork/genesisConfiguration` from the node's genesis files for
-  `byron`, `shelley`, `alonzo`, `conway` and `dijkstra`. `GET /health`
-  returns the Ogmios health report for the ledger tip: `200` when the tip was
-  within a minute of the wall clock as it arrived, `202` while syncing, and
-  `500` when the ledger cannot be read. Its `version` is Dingo's.
 - **Dingo contributors:** [development guide](docs/development.md), [local
   DevNet](docs/devnet.md), [benchmarks and profiling](docs/benchmarks.md),
   [architecture](ARCHITECTURE.md), [database design](DATABASE.md), and [plugin
   development](database/plugin/PLUGIN_DEVELOPMENT.md).
+
+## Client APIs
+
+Both client APIs are disabled by default.
+
+| API | Enable with | Notes |
+| --- | --- | --- |
+| Kupo-compatible | `DINGO_PLUGINS_API_KUPO_CONFIG_PORT` | Requires API storage mode. |
+| Ogmios v7 JSON-RPC | `DINGO_PLUGINS_API_OGMIOS_CONFIG_PORT=1337` | WebSocket and HTTP at `/`, in both storage modes, using the shared API TLS configuration. See the [Ogmios method reference](docs/ogmios.md). |
 
 ## Network sync and runtime usage
 
@@ -153,6 +127,7 @@ start](https://docs.blinklabs.io/guides/dingo/002-quick-start-overview/).
 - [Development](docs/development.md)
 - [Architecture](ARCHITECTURE.md)
 - [Database](DATABASE.md)
+- [Ogmios methods](docs/ogmios.md)
 - [MCP integration](docs/mcp/README.md)
 - [Local DevNet](docs/devnet.md)
 - [Benchmarks and profiling](docs/benchmarks.md)

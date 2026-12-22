@@ -1065,6 +1065,8 @@ func (s *queryServiceServer) ReadGenesis(
 	chainID := caip2FromNetworkMagic(cardanoGenesis.GetNetworkMagic())
 	if nodeConfig.IsPrimeMainnet() {
 		chainID = "cardano:" + ouroboros.NetworkPrimeMainnet.Name
+	} else if name, ok := nodeConfig.VectorNetwork(); ok {
+		chainID = "cardano:" + name
 	}
 	resp := &query.ReadGenesisResponse{
 		Config: &query.ReadGenesisResponse_Cardano{
