@@ -4063,7 +4063,12 @@ sums and reward rows, as the transaction sees them while the set's tip is at
 or before the snapshot slot. Once the set has moved past it, they are answered
 from the journals: accounts, pools, pending credits and the post-snapshot
 credits as a rollback to the snapshot slot would leave them, and UTxO stake
-and pointer sums from the outputs `Store.AsOf` shows live there. A credential
+and pointer sums as the outputs `Store.AsOf` shows live there hold them.
+`AsOf.EachSum` reads those sums from the view's snapshot of the running sums,
+taking out each output changed after the slot and putting back its state at
+the slot, so the read costs the number of sums and of changed outputs rather
+than a walk of every live output; a store without running sums falls back to
+that walk. A credential
 counts when its account is active and delegated at the snapshot slot (less the
 delegations to a pool reaped at the boundary when SNAP follows enactment, so a
 pool reaped there has no delegators), and its stake is its UTxO stake, the stake at pointer addresses
@@ -4540,7 +4545,11 @@ the same snapshot, skipping each output the point changed and matching its
 restored CBOR against the bodies instead, so a pinned `GetUTxOByAddress` reads
 only the outputs filed under each address's index body rather than every
 output of the set. A store without a complete index returns
-`ErrAddressIndexUnavailable` and the query walks the view instead.
+`ErrAddressIndexUnavailable` and the query walks the view instead. An
+unpinned `GetUTxOByAddress`, including one on a session acquired at the
+volatile tip, reads the same index from the set snapshot its transaction
+pins, under the batches committed at that pin, and walks every live output
+only while the index is incomplete.
 
 ### Ledger state in the LedgerDB
 
@@ -8449,8 +8458,9 @@ next tick retries. The checkpoint statements never run on `writeDB`, so a
 checkpoint blocked by a reader never waits out a busy timeout while holding
 the write pool's sole connection. The truncate attempt does hold that
 connection while it runs (described below), so writes wait for the attempt:
-briefly when a reader makes it busy, and for the copy of the frames committed
-since PASSIVE plus the database fsync when it succeeds. SQLite
+briefly when a reader makes it busy or late frames defer it, and for the copy
+of a bounded tail of frames committed since PASSIVE plus the database fsync
+when it succeeds. SQLite
 tracks WAL locks at the shared-memory and file level rather than per
 `database/sql` connection, so the dedicated connection still observes a
 snapshot held open through `readDB`.
@@ -8467,7 +8477,18 @@ connection no transaction is open on it, and the writer's next transaction
 begins after the attempt. The pool hands a released connection to a randomly
 chosen waiter, so the attempt is granted after a few transactions, or between
 two tables of a planner-statistics pass, rather than waiting for a gap. PASSIVE still runs before the
-hold, so the hold covers only the frames committed since. A reader that uses
+hold, so frames committed since can be waiting when the attempt holds the
+connection. Once it holds the connection the attempt runs a non-copying
+`PRAGMA wal_checkpoint(NOOP)` and defers the truncate to the next truncate
+tick, reporting it as busy, when the result is busy or unknown or more
+frames than the limit (64 for the first attempt) are uncheckpointed. A
+smaller tail is still truncated, so back-to-back small transactions cannot
+starve the reset. Each consecutive deferral multiplies the limit by four, up
+to 4096 frames (`lateTruncateGate`), and an attempt that is not deferred
+resets it, so a writer whose tail stays above 64 frames still gets a reset
+once the limit reaches the tail, while the copy stays bounded by the ceiling. The
+bound limits the frame copying done while writes wait, not the latency of the
+database fsync that follows it. A reader that uses
 the WAL at that instant still makes the attempt busy, and a busy attempt is
 retried at the next truncate tick.
 TRUNCATE, not the safer-sounding RESTART, is deliberate: as shown above,

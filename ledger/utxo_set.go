@@ -1598,6 +1598,43 @@ func (ls *LedgerState) utxosByAddress(
 	)
 }
 
+// liveUtxosByAddress returns the outputs paid to any of addrs as txn sees the
+// live UTxO set. It reads the set's output index, so its cost follows the
+// outputs filed under the addresses' index bodies, not the size of the set,
+// and walks every live output only while the set has no complete index.
+// Both reads see txn's set snapshot under the batches committed at its pin,
+// so the answer is one state of the set whichever read serves it.
+func (ls *LedgerState) liveUtxosByAddress(
+	addrs []gledger.Address,
+	txn ledgerdb.Txn,
+) ([]models.Utxo, error) {
+	collected := newIndexBodies(len(addrs))
+	for _, addr := range addrs {
+		body, err := addressIndexBody(addr)
+		if err != nil {
+			return nil, fmt.Errorf("address index body: %w", err)
+		}
+		collected.add(body)
+	}
+	bodies := collected.bodies
+	utxos, err := utxosByAddressFrom(
+		addrs, 0,
+		func(fn func(*models.Utxo) error) error {
+			return ls.scanLive(
+				txn, bodies, false, nil,
+				func(u models.Utxo) (bool, error) {
+					return false, fn(&u)
+				},
+			)
+		},
+	)
+	if !errors.Is(err, ErrUtxoSetNotIndexed) &&
+		!errors.Is(err, ErrUtxoSetUnserved) {
+		return utxos, err
+	}
+	return ls.utxosByAddress(addrs, 0, txn)
+}
+
 // utxosByAddressFrom returns up to limit outputs each yields that pay to one
 // of addrs.
 func utxosByAddressFrom(
@@ -1642,6 +1679,18 @@ func utxosByAddressFrom(
 // UtxoSetSums walks a live UTxO set's committed stake sums.
 type UtxoSetSums interface {
 	EachSum(fn func(key []byte, lovelace uint64) error) error
+}
+
+// UtxoSetPastSums is implemented by a view of the set at a past point that
+// can move the set's running sums back to that point. EachSumContext calls fn
+// for every non-zero sum as of the point, in key order, and stops once ctx is
+// cancelled, including while it reconstructs the sums before the first call.
+// A view whose set keeps no sums returns ErrUtxoSetUnserved.
+type UtxoSetPastSums interface {
+	EachSumContext(
+		ctx context.Context,
+		fn func(key []byte, lovelace uint64) error,
+	) error
 }
 
 // LivePointerStakes implements types.LiveUtxoSource: the lovelace at each
@@ -1745,14 +1794,15 @@ func utxosByAddressInView(
 	v UtxoSetView,
 ) ([]models.Utxo, error) {
 	if idx, ok := v.(UtxoSetIndexedView); ok {
-		bodies := make([][]byte, 0, len(addrs))
+		collected := newIndexBodies(len(addrs))
 		for _, addr := range addrs {
 			body, err := addressIndexBody(addr)
 			if err != nil {
 				return nil, fmt.Errorf("address index body: %w", err)
 			}
-			bodies = addIndexBody(bodies, body)
+			collected.add(body)
 		}
+		bodies := collected.bodies
 		utxos, err := utxosByAddressFrom(
 			addrs, 0,
 			func(fn func(*models.Utxo) error) error {

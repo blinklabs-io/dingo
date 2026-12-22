@@ -53,6 +53,9 @@ type txsubmissionPollTiers struct {
 	leaseMin     time.Duration
 	leaseMax     time.Duration
 	now          func() time.Time
+	// park, when set, replaces the timer that waits out a delay. It returns
+	// a channel that fires when the wait is over. Nil uses a real timer.
+	park func(d time.Duration) <-chan time.Time
 	// randDuration returns a duration in [0, n).
 	randDuration func(n time.Duration) time.Duration
 }
@@ -112,6 +115,19 @@ func (t *txsubmissionPollTiers) delay(
 		return wait
 	}
 	return 0
+}
+
+// waitChan returns the channel that fires once d has elapsed. Without a park
+// override it resets and returns timer's channel, which the caller owns.
+func (t *txsubmissionPollTiers) waitChan(
+	d time.Duration,
+	timer *time.Timer,
+) <-chan time.Time {
+	if t != nil && t.park != nil {
+		return t.park(d)
+	}
+	timer.Reset(d)
+	return timer.C
 }
 
 // requested records that a transaction ID request to connId is being issued.

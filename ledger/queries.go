@@ -878,13 +878,23 @@ type eraBoundData struct {
 }
 
 // queryAnytime answers the hard-fork combinator's QueryAnytime, which asks
-// about one era whatever the current one is.
+// about one era whatever the current one is. The era index must name an era
+// the node knows: the reference node decodes it against its compiled era
+// list, which holds Dijkstra whether or not the network has enabled it, and
+// closes the connection for any other index, as for an era-tagged block
+// query, so it is an error here rather than an era not yet entered.
 func (ls *LedgerState) queryAnytime(
 	ctx context.Context,
 	query *olocalstatequery.AnytimeQuery,
 	txn ledgerdb.Txn,
 	transitionInfo *hardfork.TransitionInfo,
 ) (any, error) {
+	if eras.GetEraById(query.Era) == nil {
+		return nil, fmt.Errorf(
+			"anytime query for era index %d, which is not in the era list",
+			query.Era,
+		)
+	}
 	switch q := query.Query.(type) {
 	case *olocalstatequery.AnytimeEraStartQuery:
 		return ls.queryEraStart(ctx, query.Era, txn, transitionInfo)
@@ -3077,11 +3087,7 @@ func (ls *LedgerState) queryShelleyUtxoByAddress(
 	} else if at.pinned() {
 		return nil, ErrUtxoAsOfUnavailable
 	} else {
-		utxos, err = ls.utxosByAddress(
-			addrs,
-			0,
-			txn,
-		)
+		utxos, err = ls.liveUtxosByAddress(addrs, txn)
 	}
 	if err != nil {
 		return nil, err
