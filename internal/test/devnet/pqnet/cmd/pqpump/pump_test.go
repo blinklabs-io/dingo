@@ -91,3 +91,24 @@ func TestResyncRecoversFromALedgerReadThatNeverAnswers(t *testing.T) {
 		return len(p.lanes[0]) == 1
 	}, 5*time.Second, 5*time.Millisecond, "lanes still empty after %d ledger reads", reads.Load())
 }
+
+func TestPlanLedgerStartSplitsTheLargestOutputOrReusesEnoughLanes(t *testing.T) {
+	t.Parallel()
+	_, _, err := planLedgerStart(nil, 4)
+	require.Error(t, err, "no outputs at the address means no funds")
+
+	// A faucet payment and some change: split the largest, keep the rest.
+	us := []utxo{{index: 0, value: 5}, {index: 1, value: 900}, {index: 2, value: 7}}
+	split, keep, err := planLedgerStart(us, 4)
+	require.NoError(t, err)
+	require.NotNil(t, split)
+	require.Equal(t, uint64(900), split.value)
+	require.ElementsMatch(t, []utxo{us[0], us[2]}, keep)
+
+	// A restart finds the lanes it split before: reuse them as they are.
+	lanes := []utxo{{index: 0, value: 1}, {index: 1, value: 1}, {index: 2, value: 1}, {index: 3, value: 1}}
+	split, keep, err = planLedgerStart(lanes, 4)
+	require.NoError(t, err)
+	require.Nil(t, split)
+	require.Equal(t, lanes, keep)
+}

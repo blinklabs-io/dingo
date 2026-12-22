@@ -125,7 +125,7 @@ func run(ctx context.Context, cfg pumpConfig) error {
 	if err := p.waitForChain(ctx); err != nil {
 		return err
 	}
-	if err := p.split(ctx); err != nil {
+	if err := p.start(ctx); err != nil {
 		return err
 	}
 
@@ -204,16 +204,69 @@ func (p *pump) waitForChain(ctx context.Context) error {
 	}
 }
 
-// split turns the faucet's genesis output into one output per lane. Lanes
+// start gives the lanes their first outputs: the split of the faucet's
+// genesis output, or on a network whose genesis does not fund the faucet,
+// what the ledger holds at its address.
+func (p *pump) start(ctx context.Context) error {
+	if !p.net.fromLedger {
+		return p.split(ctx, p.net.funds)
+	}
+	readCtx, cancel := context.WithTimeout(ctx, p.resyncTimeout)
+	us, err := p.readLedger(readCtx)
+	cancel()
+	if err != nil {
+		return fmt.Errorf("read the faucet's outputs: %w", err)
+	}
+	fund, keep, err := planLedgerStart(us, p.cfg.lanes)
+	if err != nil {
+		return err
+	}
+	if fund == nil {
+		// Outputs in the ledger are on every node that follows it.
+		p.chained = true
+		p.lanes = distributeLanes(keep, len(p.lanes), true)
+		fmt.Printf("pump: reusing %d outputs from the ledger\n", len(keep))
+		return nil
+	}
+	fmt.Printf("pump: splitting a ledger output of %d lovelace\n", fund.value)
+	if err := p.split(ctx, *fund); err != nil {
+		return err
+	}
+	p.lanes[0] = append(p.lanes[0], keep...)
+	return nil
+}
+
+// planLedgerStart picks how the pump starts from the outputs at its address.
+// With at least one output per lane, as after a restart, it reuses them all;
+// otherwise it splits the largest and keeps the rest as extra lane outputs.
+func planLedgerStart(us []utxo, lanes int) (*utxo, []utxo, error) {
+	if len(us) == 0 {
+		return nil, nil, errors.New("the ledger holds no outputs at the faucet address")
+	}
+	if len(us) >= lanes {
+		return nil, us, nil
+	}
+	largest := 0
+	for i, u := range us {
+		if u.value > us[largest].value {
+			largest = i
+		}
+	}
+	fund := us[largest]
+	keep := append(append([]utxo{}, us[:largest]...), us[largest+1:]...)
+	return &fund, keep, nil
+}
+
+// split turns one funding output into one output per lane. Lanes
 // chain on these outputs, and a node can only chain on an output its mempool
 // or ledger holds, so the pump waits for the split to reach every node's
 // ledger and gives up after splitWait. Then every lane stays on the first
 // node, whose mempool holds the split.
-func (p *pump) split(ctx context.Context) error {
+func (p *pump) split(ctx context.Context, fund utxo) error {
 	var lastErr error
 	for range 20 {
 		tx, err := buildSpend(
-			p.net.signer, p.net.fee, p.net.funds, p.net.addrRaw, p.cfg.lanes, 0,
+			p.net.signer, p.net.fee, fund, p.net.addrRaw, p.cfg.lanes, 0,
 		)
 		if err != nil {
 			return err

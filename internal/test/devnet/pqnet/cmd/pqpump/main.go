@@ -24,7 +24,6 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -97,6 +96,10 @@ type network struct {
 	addr    lcommon.Address
 	addrRaw []byte
 	funds   utxo
+	// fromLedger is true when genesis does not fund the faucet address, as
+	// on a live network funded from a faucet: the pump then starts from the
+	// outputs the ledger holds at the address.
+	fromLedger bool
 }
 
 func loadNetwork(dir string) (*network, error) {
@@ -138,14 +141,14 @@ func loadNetwork(dir string) (*network, error) {
 	if err != nil {
 		return nil, err
 	}
-	value, ok := genesis.InitialFunds[hex.EncodeToString(n.addrRaw)]
-	if !ok {
-		return nil, errors.New("genesis does not fund the faucet address")
-	}
-	// Genesis funds become outputs of a transaction whose id is the hash of
-	// the address bytes.
-	n.funds = utxo{
-		txID: lcommon.Blake2b256Hash(n.addrRaw), value: value,
+	if value, ok := genesis.InitialFunds[hex.EncodeToString(n.addrRaw)]; ok {
+		// Genesis funds become outputs of a transaction whose id is the
+		// hash of the address bytes.
+		n.funds = utxo{
+			txID: lcommon.Blake2b256Hash(n.addrRaw), value: value,
+		}
+	} else {
+		n.fromLedger = true
 	}
 	skey := filepath.Join(faucet, "payment.skey")
 	if n.pq {
