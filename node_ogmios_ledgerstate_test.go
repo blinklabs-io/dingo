@@ -878,3 +878,57 @@ func TestOgmiosLedgerStateCachedEraSummariesExpireWithTheOrigin(
 	_, err = state.EraSummaries(t.Context())
 	require.ErrorIs(t, err, ogmios.ErrLedgerStateExpired)
 }
+
+func TestOgmiosBlockHeightReadsTheLedgersWithOriginBlockNumber(t *testing.T) {
+	t.Parallel()
+	height, ok, err := ogmiosBlockHeight([]any{0})
+	require.NoError(t, err)
+	require.False(t, ok, "[0] is the origin")
+	require.Zero(t, height)
+
+	height, ok, err = ogmiosBlockHeight([]any{1, uint64(42)})
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, uint64(42), height)
+
+	for _, reply := range []any{
+		nil, []any{}, []any{1}, []any{0, uint64(3)}, []any{2, uint64(3)},
+		[]any{1, "42"},
+	} {
+		_, _, err := ogmiosBlockHeight(reply)
+		require.Error(t, err, "%v is not a block number", reply)
+	}
+}
+
+func TestOgmiosSystemStartReadsYearDayAndPicoseconds(t *testing.T) {
+	t.Parallel()
+	picos := func(h, m, s int64, fraction int64) *big.Int {
+		return big.NewInt((h*3600+m*60+s)*1_000_000_000_000 + fraction)
+	}
+	for _, tc := range []struct {
+		year  int64
+		day   int64
+		picos *big.Int
+		want  time.Time
+	}{
+		// The first day of a year is day 1.
+		{2022, 1, picos(0, 0, 0, 0),
+			time.Date(2022, time.January, 1, 0, 0, 0, 0, time.UTC)},
+		{2022, 298, picos(0, 0, 0, 0),
+			time.Date(2022, time.October, 25, 0, 0, 0, 0, time.UTC)},
+		// 2024 is a leap year, so day 366 is the last of it.
+		{2024, 366, picos(13, 45, 30, 500_000_000_000),
+			time.Date(2024, time.December, 31, 13, 45, 30, 500_000_000, time.UTC)},
+	} {
+		got, err := ogmiosSystemStart(olocalstatequery.SystemStartResult{
+			Year: *big.NewInt(tc.year), Day: tc.day, Picoseconds: *tc.picos,
+		})
+		require.NoError(t, err)
+		require.True(t, tc.want.Equal(got), "want %s, got %s", tc.want, got)
+	}
+
+	_, err := ogmiosSystemStart(olocalstatequery.SystemStartResult{
+		Year: *big.NewInt(2022), Day: 0,
+	})
+	require.Error(t, err, "days are counted from 1")
+}

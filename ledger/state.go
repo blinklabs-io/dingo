@@ -34,6 +34,7 @@ import (
 	rtrace "runtime/trace"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -4493,7 +4494,12 @@ func (ls *LedgerState) resolveRollbackTarget(
 	point ocommon.Point,
 	currentTip ochainsync.Tip,
 ) (ocommon.Point, error) {
-	sameSlotCompetitor := point.Slot == currentTip.Point.Slot &&
+	// Origin shares slot 0 with a real slot-0 block but is not a competitor
+	// at that slot: nothing lies below it to redirect to, and rolling back to
+	// it already undoes the slot-0 block.
+	isOrigin := point.Slot == 0 && len(point.Hash) == 0
+	sameSlotCompetitor := !isOrigin &&
+		point.Slot == currentTip.Point.Slot &&
 		!bytes.Equal(point.Hash, currentTip.Point.Hash)
 	if sameSlotCompetitor {
 		durableTip, tipErr := ls.ledgerDB().GetTip(nil)
@@ -12212,16 +12218,42 @@ func (ls *LedgerState) warnOnPreByronPrefixEpochCache() {
 	)
 }
 
-// dijkstraScheduledAfterGenesis reports whether the configuration schedules
-// the Dijkstra hard fork at an epoch after genesis. HardForkEpoch ignores the
-// override unless ExperimentalHardForksEnabled is set, as the era shape does,
-// so the start era and the transition trigger always agree.
-func dijkstraScheduledAfterGenesis(cfg *cardano.CardanoNodeConfig) bool {
+// scheduledStartEra returns the era a fresh database starts in when the
+// genesis protocol major names startEraId. The reference node's hard-fork
+// combinator enters exactly the eras whose hard fork fires at epoch 0, so the
+// configured schedule wins over the major in both directions: the start stops
+// before the first era, from Allegra up to startEraId, scheduled after epoch
+// 0, and moves on through each following era scheduled at epoch 0, Shelley
+// included when the major is Byron's. An era past startEraId with no schedule
+// ends the walk. A Shelley fork after epoch 0 is left to the Byron prefix
+// check. HardForkEpoch is what the era shape turns into at-epoch triggers, so
+// the start era and the later transitions always agree.
+func scheduledStartEra(
+	cfg *cardano.CardanoNodeConfig,
+	eraList []eras.EraDesc,
+	startEraId uint,
+) uint {
 	if cfg == nil {
-		return false
+		return startEraId
 	}
-	epoch, scheduled := cfg.HardForkEpoch("dijkstra")
-	return scheduled && epoch > 0
+	start := startEraId
+	for _, era := range eraList {
+		if era.Id == eras.ByronEraDesc.Id {
+			continue
+		}
+		epoch, scheduled := cfg.HardForkEpoch(strings.ToLower(era.Name))
+		if era.Id <= startEraId {
+			if era.Id > eras.ShelleyEraDesc.Id && scheduled && epoch > 0 {
+				return era.Id - 1
+			}
+			continue
+		}
+		if era.Id != start+1 || !scheduled || epoch > 0 {
+			break
+		}
+		start = era.Id
+	}
+	return start
 }
 
 // shelleyDeclaredAtGenesis reports whether the configuration declares that
@@ -12309,14 +12341,16 @@ func (ls *LedgerState) setEpochCache(
 		!shelleyDeclaredAtGenesis(ls.config.CardanoNodeConfig) {
 		startEraId = eras.ByronEraDesc.Id
 	}
-	// A Shelley genesis protocol major of 12 identifies Dijkstra, but a
-	// configuration that schedules the Dijkstra hard fork at a later epoch
-	// keeps the earlier epochs in Conway. Starting in Dijkstra would forge
-	// Dijkstra blocks before the fork, which a reference node rejects.
-	if startEraId == eras.DijkstraEraDesc.Id &&
-		!ls.config.StartInDijkstra &&
-		dijkstraScheduledAfterGenesis(ls.config.CardanoNodeConfig) {
-		startEraId = eras.ConwayEraDesc.Id
+	// A configured hard-fork schedule decides the start era, as it does for a
+	// reference node. Starting in a later era would forge blocks of an era the
+	// network has not reached, and starting in an earlier one blocks of an
+	// era it has left; a reference node rejects both.
+	if !ls.config.StartInDijkstra {
+		startEraId = scheduledStartEra(
+			ls.config.CardanoNodeConfig,
+			ls.eraList(),
+			startEraId,
+		)
 	}
 	if ls.config.StartInDijkstra {
 		startEraId = eras.DijkstraEraDesc.Id

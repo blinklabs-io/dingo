@@ -228,6 +228,7 @@ var mysqlDeferredIndexPrefixColumns = map[string]map[string]bool{
 		"payment_key": true, "staking_key": true, "amount": true,
 	},
 	"pool_opcert_sequence": {"pool_key_hash": true},
+	"reward_stake_input":   {"staking_key": true},
 	"asset_mint_burn": {
 		"policy_id": true, "name": true, "fingerprint": true,
 	},

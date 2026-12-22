@@ -358,6 +358,67 @@ func (s *ogmiosLedgerState) Point(
 	return ogmiosPoint(point), nil
 }
 
+func (s *ogmiosLedgerState) BlockHeight(
+	ctx context.Context,
+) (uint64, bool, error) {
+	result, err := s.query(ctx, &olocalstatequery.ChainBlockNoQuery{})
+	if err != nil {
+		return 0, false, err
+	}
+	return ogmiosBlockHeight(result)
+}
+
+// ogmiosBlockHeight reads a chain block number reply, the ledger's
+// WithOrigin BlockNo: [0] at the origin, [1, blockNo] after it.
+func ogmiosBlockHeight(result any) (uint64, bool, error) {
+	reply, ok := result.([]any)
+	if !ok || len(reply) == 0 {
+		return 0, false, fmt.Errorf("block height query answered %T", result)
+	}
+	switch tag := reply[0].(type) {
+	case int:
+		if tag == 0 && len(reply) == 1 {
+			return 0, false, nil
+		}
+		if tag == 1 && len(reply) == 2 {
+			if height, ok := reply[1].(uint64); ok {
+				return height, true, nil
+			}
+		}
+	}
+	return 0, false, fmt.Errorf("block height query answered %v", reply)
+}
+
+func (s *ogmiosLedgerState) StartTime(ctx context.Context) (time.Time, error) {
+	result, err := s.query(ctx, &olocalstatequery.SystemStartQuery{})
+	if err != nil {
+		return time.Time{}, err
+	}
+	start, ok := result.(olocalstatequery.SystemStartResult)
+	if !ok {
+		return time.Time{}, fmt.Errorf(
+			"system start query answered %T", result,
+		)
+	}
+	return ogmiosSystemStart(start)
+}
+
+// ogmiosSystemStart reads the ledger's system start: a year, a day of that
+// year counted from 1, and the picoseconds into that day.
+func ogmiosSystemStart(
+	start olocalstatequery.SystemStartResult,
+) (time.Time, error) {
+	if !start.Year.IsInt64() || !start.Picoseconds.IsInt64() ||
+		start.Day < 1 {
+		return time.Time{}, fmt.Errorf("system start %v is out of range", start)
+	}
+	picos := start.Picoseconds.Int64()
+	day := time.Date(
+		int(start.Year.Int64()), time.January, 1, 0, 0, 0, 0, time.UTC,
+	).AddDate(0, 0, int(start.Day-1))
+	return day.Add(time.Duration(picos / 1000)), nil
+}
+
 // currentEra is the era of the state's ledger.
 func (s *ogmiosLedgerState) currentEra(ctx context.Context) (uint, error) {
 	result, err := s.query(ctx, &olocalstatequery.BlockQuery{

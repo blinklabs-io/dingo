@@ -290,6 +290,7 @@ var logPlainConfigFields = []string{
 	"MaxInboundConns",
 	"MaxNtCConns",
 	"MaxTrustedLocalNtCConns",
+	"TxSubmissionMaxPerSecond",
 	"TrustedNtCIdleTimeout",
 	"MaxNtCConnectionsPerIP",
 	"MaxKESEvolutions",

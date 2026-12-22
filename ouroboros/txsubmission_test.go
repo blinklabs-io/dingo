@@ -1327,6 +1327,8 @@ type txSubmissionRelayHarnessOpts struct {
 	peerScoreThresholdA float64
 	// claimsA installs a claim registry on node A.
 	claimsA *txsubmissionClaims
+	// pollTiersA installs poll tiers on node A.
+	pollTiersA *txsubmissionPollTiers
 }
 
 func newTxSubmissionRelayHarnessWithOpts(
@@ -1421,6 +1423,7 @@ func newTxSubmissionRelayHarnessWithOpts(
 	nodeA.txSubmissionRateLimiter = opts.rateLimiterA
 	nodeA.txsubmissionPeerScoreThreshold = opts.peerScoreThresholdA
 	nodeA.txsubmissionClaims = opts.claimsA
+	nodeA.txsubmissionTiers = opts.pollTiersA
 	nodeB := newOuroboros(OuroborosConfig{ConnManager: cmB, Logger: logger})
 	nodeBMempool := mempool.Service(mB)
 	if opts.corruptOfferHash != "" || opts.omitOfferHash != "" ||

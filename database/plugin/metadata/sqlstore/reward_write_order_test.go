@@ -100,9 +100,12 @@ func TestSaveRewardAccountOutputsInsertsInCredentialOrder(t *testing.T) {
 	for _, o := range outputs {
 		require.NotZero(t, o.ID)
 	}
-	requireIDOrderIsCredentialOrder(t, db,
+	requireIDOrderIsCredentialOrder(
+		t,
+		db,
 		`SELECT credential_tag, staking_key FROM reward_account_output ORDER BY id`,
-		len(creds))
+		len(creds),
+	)
 }
 
 func TestSaveRewardStakeInputSetInsertsInCredentialOrder(t *testing.T) {
@@ -121,9 +124,54 @@ func TestSaveRewardStakeInputSetInsertsInCredentialOrder(t *testing.T) {
 		})
 	}
 	require.NoError(t, store.SaveRewardStakeInputSet(9, inputs, nil))
-	requireIDOrderIsCredentialOrder(t, db,
+	requireIDOrderIsCredentialOrder(
+		t,
+		db,
 		`SELECT credential_tag, staking_key FROM reward_stake_input_span ORDER BY id`,
-		len(creds))
+		len(creds),
+	)
+}
+
+func TestSaveRewardStakeInputsInsertsInCredentialOrder(t *testing.T) {
+	t.Parallel()
+	store, db := newManagementTestStoreWithRawDB(t)
+	creds := shuffledWriteOrderCreds(300)
+	inputs := make([]*models.RewardStakeInput, 0, len(creds)+1)
+	for _, c := range creds {
+		inputs = append(inputs, &models.RewardStakeInput{
+			PoolKeyHash:   bytes.Repeat([]byte{0x42}, 28),
+			StakingKey:    c.key,
+			CredentialTag: c.tag,
+			Epoch:         9,
+			Stake:         types.Uint64(7),
+			Registered:    true,
+		})
+	}
+	// A repeated credential keeps its last row and one position.
+	inputs = append(inputs, &models.RewardStakeInput{
+		PoolKeyHash:   bytes.Repeat([]byte{0x42}, 28),
+		StakingKey:    creds[0].key,
+		CredentialTag: creds[0].tag,
+		Epoch:         9,
+		Stake:         types.Uint64(99),
+		Registered:    true,
+	})
+	require.NoError(t, store.SaveRewardStakeInputs(inputs, nil))
+	for _, in := range inputs {
+		require.NotZero(t, in.ID)
+	}
+	require.Equal(t, inputs[0].ID, inputs[len(inputs)-1].ID)
+	requireIDOrderIsCredentialOrder(
+		t,
+		db,
+		`SELECT credential_tag, staking_key FROM reward_stake_input ORDER BY id`,
+		len(creds),
+	)
+	var stake string
+	require.NoError(t, db.QueryRow(
+		`SELECT stake FROM reward_stake_input WHERE id = ?`, inputs[0].ID,
+	).Scan(&stake))
+	require.Equal(t, "99", stake)
 }
 
 func TestAddAccountRewardsByCredentialJournalsInCredentialOrder(t *testing.T) {
@@ -146,12 +194,17 @@ func TestAddAccountRewardsByCredentialJournalsInCredentialOrder(t *testing.T) {
 		})
 	}
 	require.NoError(t, store.AddAccountRewardsByCredential(credits, nil))
-	requireIDOrderIsCredentialOrder(t, db,
+	requireIDOrderIsCredentialOrder(
+		t,
+		db,
 		`SELECT credential_tag, staking_key FROM account_reward_delta ORDER BY id`,
-		len(creds))
+		len(creds),
+	)
 }
 
-func TestAddAccountRewardsByCredentialKeepsACredentialsCreditsInOrder(t *testing.T) {
+func TestAddAccountRewardsByCredentialKeepsACredentialsCreditsInOrder(
+	t *testing.T,
+) {
 	t.Parallel()
 	store, db := newManagementTestStoreWithRawDB(t)
 	creds := shuffledWriteOrderCreds(40)
@@ -190,8 +243,16 @@ func TestAddAccountRewardsByCredentialKeepsACredentialsCreditsInOrder(t *testing
 		var amount uint64
 		require.NoError(t, rows.Scan(&tag, &key, &amount))
 		id := string(append([]byte{tag}, key...))
-		require.Greaterf(t, amount, last[id],
-			"credential %d/%x journaled amount %d after %d", tag, key, amount, last[id])
+		require.Greaterf(
+			t,
+			amount,
+			last[id],
+			"credential %d/%x journaled amount %d after %d",
+			tag,
+			key,
+			amount,
+			last[id],
+		)
 		last[id] = amount
 		count++
 	}
