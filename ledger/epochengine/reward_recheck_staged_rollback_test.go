@@ -77,8 +77,8 @@ func runStagedRecheck(t *testing.T, staged bool) stagedRecheckResult {
 	base := dbadapter.New(idx)
 	ldb := &batchRecheckDB{LedgerDB: base}
 	host := stagedRecheckHost{
-		batchRecheckHost: batchRecheckHost{ldb: ldb},
-		staged:           staged,
+		ldb:    ldb,
+		staged: staged,
 	}
 	cursorSeq, err := host.RewardRollbackSeq(nil)
 	require.NoError(t, err)

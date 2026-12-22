@@ -81,7 +81,7 @@ func TestRecheckAfterARollbackReadsOnlyTheListedCredentials(t *testing.T) {
 	eng := New(
 		Config{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))},
 		listedRecheckHost{
-			batchRecheckHost: batchRecheckHost{ldb: ldb},
+			ldb: ldb,
 			listed: []models.StakeCredentialRef{
 				models.NewStakeCredentialRef(0, keyOf(restored)),
 				models.NewStakeCredentialRef(0, keyOf(undone)),

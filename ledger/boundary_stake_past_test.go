@@ -470,9 +470,7 @@ func TestBoundaryStakePastSlotReadsTheSetsSums(t *testing.T) {
 		},
 	} {
 		b := &boundaryStake{
-			liveStakeSource: liveStakeSource{
-				accountSource: accountSource{ls: ls},
-			},
+			ls:   ls,
 			ctx:  t.Context(),
 			slot: slot,
 			past: true,
@@ -490,9 +488,7 @@ func TestBoundaryStakePastSlotReadsTheSetsSums(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	b := &boundaryStake{
-		liveStakeSource: liveStakeSource{
-			accountSource: accountSource{ls: ls},
-		},
+		ls:   ls,
 		ctx:  ctx,
 		slot: 300,
 		past: true,
