@@ -80,10 +80,13 @@ type health struct {
 	placed *healthPlacement
 }
 
-// healthPlacement is a tip's place in the era history, for the arrival it
-// was computed for.
+// healthPlacement is a tip, when it arrived, and its place in the era
+// history: everything a report says about the tip, taken together as Ogmios
+// takes it in one health tick.
 type healthPlacement struct {
 	arrival      uint64
+	tip          ChainTip
+	arrived      time.Time
 	era          string
 	epoch        uint64
 	slotInEpoch  uint64
@@ -297,9 +300,19 @@ func (h *health) serve(w http.ResponseWriter, r *http.Request) {
 	err := errHealthNotFollowing
 	if following && arrival > 0 {
 		placement, err = h.place(r.Context(), tip, arrived)
-		placement.arrival = arrival
+		placement.arrival, placement.tip, placement.arrived = arrival, tip, arrived
 	}
+	// A report placing an older tip than one already placed, by finishing
+	// after a later request, keeps the later one for later failures but
+	// answers with its own.
+	h.mu.Lock()
+	if err == nil && (h.placed == nil || h.placed.arrival <= arrival) {
+		h.placed = &placement
+	}
+	shown := h.placed
+	h.mu.Unlock()
 	if err == nil {
+		shown = &placement
 		report.NetworkSynchronization = json.RawMessage(
 			formatHealthSync(placement.synchronized),
 		)
@@ -310,29 +323,21 @@ func (h *health) serve(w http.ResponseWriter, r *http.Request) {
 			status = http.StatusOK
 		}
 	}
-	// A report placing an older tip than one already placed, by finishing
-	// after a later request, keeps the later one. Like Ogmios, a report that
-	// cannot read the ledger still gives the last tip, epoch and slot it
-	// knew, clearing only the era and the synchronization.
-	h.mu.Lock()
-	if err == nil && (h.placed == nil || h.placed.arrival <= arrival) {
-		h.placed = &placement
-	}
-	placed := h.placed
-	h.mu.Unlock()
-	if arrival > 0 {
-		update := encodeUTCTime(arrived)
-		if !tip.Origin {
+	// Like Ogmios, a report that cannot place the tip gives the last one
+	// placed, clearing only the era and the synchronization.
+	if shown != nil {
+		update := encodeUTCTime(shown.arrived)
+		if !shown.tip.Origin {
 			report.LastKnownTip = healthLastTip{
-				Slot: tip.Slot, ID: tip.ID, Height: tip.Height,
+				Slot:   shown.tip.Slot,
+				ID:     shown.tip.ID,
+				Height: shown.tip.Height,
 			}
 		}
 		report.LastTipUpdate = &update
+		report.CurrentEpoch = &shown.epoch
+		report.SlotInEpoch = &shown.slotInEpoch
 		report.Network = &h.network
-	}
-	if placed != nil {
-		report.CurrentEpoch = &placed.epoch
-		report.SlotInEpoch = &placed.slotInEpoch
 	}
 	body, err := json.Marshal(report)
 	if err != nil {

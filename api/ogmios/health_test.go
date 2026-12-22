@@ -217,6 +217,14 @@ func TestHealthKeepsTheLastTipWhenTheLedgerFails(t *testing.T) {
 			h.following = false
 			h.mu.Unlock()
 		},
+		// A tip that arrives but cannot be placed is not reported: the
+		// report gives the last tip placed, with its own epoch and slot.
+		"new tip unplaced": func(l *fakeLedger, h *health) {
+			h.arrive(ChainTip{Slot: 432010, ID: "cd", Height: 200})
+			l.mu.Lock()
+			l.fail = errors.New("closed")
+			l.mu.Unlock()
+		},
 	} {
 		clock := &testClock{}
 		source := &fakeLedger{}
@@ -298,12 +306,10 @@ func TestHealthKeepsTheLaterTipWhenAnEarlierReportFinishesLast(t *testing.T) {
 	h := newTestHealth(gate, clock)
 	arriveAt(h, clock, testTip, 8*time.Second)
 	slow := make(chan struct{})
+	slowReply := httptest.NewRecorder()
 	go func() {
 		defer close(slow)
-		h.serve(
-			httptest.NewRecorder(),
-			httptest.NewRequest(http.MethodGet, "/health", nil),
-		)
+		h.serve(slowReply, httptest.NewRequest(http.MethodGet, "/health", nil))
 	}()
 	testutil.RequireReceive(t, gate.entered, testutil.AsyncWait, "slow report")
 
@@ -313,12 +319,20 @@ func TestHealthKeepsTheLaterTipWhenAnEarlierReportFinishesLast(t *testing.T) {
 	require.Equal(t, http.StatusOK, status)
 	close(gate.open)
 	testutil.RequireReceive(t, slow, testutil.AsyncWait, "slow report")
+	// The slow report answers for its own tip throughout.
+	var slowReport map[string]any
+	require.NoError(t, json.Unmarshal(slowReply.Body.Bytes(), &slowReport))
+	require.Equal(t, 10.0, slowReport["lastKnownTip"].(map[string]any)["slot"])
+	require.Equal(t, 1.0, slowReport["currentEpoch"])
+	require.Equal(t, 6.0, slowReport["slotInEpoch"])
+	require.Equal(t, "2022-10-25T00:00:08Z", slowReport["lastTipUpdate"])
 
 	source.mu.Lock()
 	source.fail = errors.New("closed")
 	source.mu.Unlock()
 	status, report := getHealth(t, h)
 	require.Equal(t, http.StatusInternalServerError, status)
+	require.Equal(t, 432010.0, report["lastKnownTip"].(map[string]any)["slot"])
 	require.Equal(t, 2.0, report["currentEpoch"])
 	require.Equal(t, 6.0, report["slotInEpoch"])
 }
@@ -577,4 +591,40 @@ func TestHealthWritesKeysInOgmiosOrder(t *testing.T) {
 	} {
 		require.Contains(t, body, ordered)
 	}
+}
+
+// tipCountingChain reports each call of Tip, which a watcher makes first.
+type tipCountingChain struct {
+	*fakeChain
+	tips chan struct{}
+}
+
+func (c *tipCountingChain) Tip(ctx context.Context) ChainTip {
+	c.tips <- struct{}{}
+	return c.fakeChain.Tip(ctx)
+}
+
+func TestHealthWatcherIsNotStartedByARejectedStart(t *testing.T) {
+	t.Parallel()
+	chain := &tipCountingChain{
+		fakeChain: &fakeChain{
+			tip:   ChainTip{Slot: 10, ID: hashA, Height: 100},
+			known: map[ChainPoint]struct{}{{Slot: 10, ID: hashA}: {}},
+		},
+		tips: make(chan struct{}, 4),
+	}
+	h := newTestHealth(&fakeLedger{}, &testClock{})
+	h.chain = chain
+	server, _ := startHealthServer(t, h)
+	defer func() {
+		ctx, cancel := context.WithTimeout(t.Context(), testutil.AsyncWait)
+		defer cancel()
+		require.NoError(t, server.Stop(ctx))
+	}()
+	testutil.RequireReceive(t, chain.tips, testutil.AsyncWait, "first watcher")
+
+	require.Error(t, server.Start(t.Context()))
+	testutil.RequireNoReceive(
+		t, chain.tips, 100*time.Millisecond, "watcher of a rejected Start",
+	)
 }

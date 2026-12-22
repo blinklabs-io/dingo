@@ -72,13 +72,13 @@ func (s *Server) Start(ctx context.Context) error {
 		maxQueuedRequests: s.maxQueuedRequests,
 		maxQueuedBytes:    s.maxQueuedBytes,
 	}
+	// The watcher starts only once this server is bound: a Start that loses
+	// to a running server must not touch the health state that server
+	// reports.
+	var watched chan struct{}
 	if s.health != nil && s.health.chain != nil {
-		watched := make(chan struct{})
+		watched = make(chan struct{})
 		transport.healthWatched = watched
-		go func() {
-			defer close(watched)
-			s.health.watch(runCtx)
-		}()
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", transport.serve)
@@ -105,8 +105,18 @@ func (s *Server) Start(ctx context.Context) error {
 	if err != nil {
 		s.listener.Unpublish(server)
 		cancel()
+		if watched != nil {
+			close(watched)
+		}
+		return err
 	}
-	return err
+	if watched != nil {
+		go func() {
+			defer close(watched)
+			s.health.watch(runCtx)
+		}()
+	}
+	return nil
 }
 
 // Stop cancels active sessions and waits for them to release their state.
