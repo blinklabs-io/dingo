@@ -867,7 +867,12 @@ set through YAML or the generic plugin environment variables, such as
 `DINGO_PLUGINS_STORAGE_METADATA_CONFIG_WRITE_CACHE_SIZE_MB`. A SQLite IndexerDB
 derives its configuration from the metadata selection, so it inherits any
 value set there. SQLite allocates cache pages as it uses them, so a small
-database does not reach these sizes. The in-memory database used without a
+database does not reach these sizes. SQLite caps `mmap_size` at the maximum
+compiled into the library (2147418112 bytes, just under 2 GiB, on the platforms
+Dingo ships), so a larger `mmapSizeMb` is accepted but applied clamped. At
+startup the store logs the requested sizes beside the `mmap_size` and
+`cache_size` read back from a write and a read connection, at warning level
+when the map size was clamped. The in-memory database used without a
 data directory does not apply them.
 
 File-backed SQLite supports an optional
@@ -2797,7 +2802,11 @@ per-pool round it applies, whether or not a rollback ran, and the set's
 registration history answers it. A node whose live set serves the
 outputs ignores the list: the cursor's `rollback_seq` and `captured_slot`
 fields (additive to the version-2 record) tell the boundary whether a rollback
-ran since the round began.
+ran since the round began. A rollback the boundary's transaction sees staged
+has not moved `mrbseq` yet and counts as one too. When one did, the boundary
+rechecks the credentials the set's `mrbacct:` lists name for the rollbacks
+since, or every credential with an output when a list is missing or a rollback
+is staged, whose accounts no list names yet.
 
 **Pending reward stake inputs.** An `S` row of kind 2 marks a mark snapshot
 whose `reward_stake_input` rows the set holds only in part, and is valued with
@@ -3451,6 +3460,7 @@ UTxO changes. Their tags and markers are declared in
 | `mroutputs` | set once the `U` and `Z` rows of every epoch reward calculation can still read are loaded |
 | `#` + epoch (8 bytes, big-endian) | the governance snapshot of the Conway boundary that opens that epoch: the boundary slot (8 bytes, big-endian), then `models.GovernanceBoundarySnapshot` as JSON. See [Governance boundary snapshots](#governance-boundary-snapshots) |
 | `mrbseq` | a big-endian `uint64` every rollback increments in the transaction that makes it; it differs from a value read earlier exactly when a rollback has run in between (a rollback that undoes several batches increments it several times) |
+| `mrbacct:` + counter value (8 bytes, big-endian) | written in the transaction that sets that counter value: a list marker byte, then the credential tag, key length and key of each account row the rollback undid, or an unknown marker when a row could not be attributed to a credential. The reward recheck reads the lists after the counter value its round recorded, so it rechecks only those accounts; a value with no list (older than the last 4096 values, or set by an earlier version) makes it recheck every account with an output. The list of the value 4096 below the one being set is deleted with it |
 | `mrbpend` | the point a rollback in more than one transaction is restoring, set before its first transaction that leaves the set between two states it held and cleared by its last. A store that starts with it finishes the rollback (`Store.ResumeRollback`, which `Set.Reconcile` calls before it rewinds a failure mark), and `ApplyLedgerBatch` refuses with `ErrRollbackPending` until then |
 | `mimport` | a ledger-state import in progress: the snapshot point, then a byte that is `1` once the snapshot's outputs are all in the set. It is written before the import changes a row and removed by the import's last write (`Store.EndImport`); a store that holds it refuses to be reconciled (`ErrImportPending`) or checkpointed |
 | `mdropping` | the key ranges that opening the store is dropping, each as a length byte and a key prefix. `PruneJournal` deletes the UTxO journal (`j`), the state journal (`k`), the reward records (`r`) and the closure output effects (`L`) from their lowest keys upward, and Badger keeps each delete marker and the version under it until a compaction rewrites their table, which a key range nothing writes to again never gets. `Open` therefore drops, with `DB.DropPrefix`, every range of those families that lies wholly below the family's lowest live key, a range being 65,536 slots, or 256 batches of the UTxO journal; a family with no live key is left alone. `DropPrefix` skips a prefix no live key carries, so each range gets a placeholder key, the bare prefix. This record is written before the first placeholder, the placeholders are written in transactions of at most half of Badger's batch count, and the record is deleted after the drop. `DropPrefix` reports success when its level 0 compaction fails, so a placeholder still live after the drop is deleted and its range is left for a later open. A store that stops in between drops the recorded ranges first when it next opens, before anything reads those families, so a placeholder is never read as a row. The key is absent from a store that is open. |
@@ -3976,7 +3986,8 @@ which the MCP governance state reads through the ledger's `LedgerDB`.
 
 Governance proposals and votes are computed from the writes
 `SetGovernanceProposal`, `ClearGovernanceProposalRatification`,
-`SetGovernanceVote` and `DeleteGovernanceVotesForDrep` make. A proposal write
+`SetGovernanceVote`, `DeleteGovernanceVotesForDrep` and
+`DeleteGovernanceVotesForPools` make. A proposal write
 merges into the existing row as the upsert does: the base fields and a
 non-empty action CBOR replace the stored ones, a lifecycle field the write
 sets replaces the stored one and one it leaves unset is kept, and the added
@@ -4187,6 +4198,7 @@ its live votes' voter type, credential tag, credential and value), for the same
 reason: a vote changed within the epoch keeps only its latest value, so
 GetGovState, GetProposals and GetRatifyState take its boundary value from this
 list and read it as of the slot before the boundary only for a row without one.
+The snapshot is read after the boundary's pool reap, so a vote the Dijkstra reap soft-deleted at the boundary slot is absent from it; GetProposals applies the same rule to an SPO vote row it reads directly and omits one whose `deleted_slot` is at or before the epoch's start slot. Any other vote is omitted only when its `deleted_slot` is before the start slot, since a ledger-state import or a DRep deregistration in the block at the start slot stamps the start slot on a vote the epoch began with.
 The proposal action bodies complete the staged enact state. A ledger-state
 import writes the imported pulser's DRep and pool distributions (the pool
 distribution marked `spo_distribution_delegated`, as the ledger's), its DRep
@@ -12318,6 +12330,9 @@ no such entry predates the v22 journal: it is returned with its row's values whe
 effect at or before `slot`, and left out otherwise, since a vote replaced
 before the journal after `slot` has no record of its value there.
 
+`DeleteGovernanceVotesForPools` soft-deletes the votes of the pools a Dijkstra
+boundary reaps from the proposals still open in the ended epoch, with the
+entries described next.
 `DeleteGovernanceVotesForDrep` journals a deletion entry (`deleted` true, the
 deleted vote's value, `transition_slot` the deletion slot, no `tx_hash`) for
 each vote it soft-deletes. Deletion entries are not casts: the restore of a

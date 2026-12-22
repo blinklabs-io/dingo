@@ -263,10 +263,9 @@ func seedGoldenStakePoolState(
 		if entry.BlsKey != nil {
 			registeredIn := entry.BlsKey.RegisteredIn
 			reg.LeiosKeyPublic = bytes.Clone(entry.BlsKey.Key)
-			// A stored registration always carries its possession proof, but
-			// the ledger's pool state omits it, so the golden has none to
-			// seed and the reply must not depend on this one.
-			reg.LeiosKeyPossessionProof = repeatedBytes(48, 0x5a)
+			// The reply carries the verification key alone; the stored
+			// registration still needs a proof for the key to be served.
+			reg.LeiosKeyPossessionProof = bytes.Repeat([]byte{0x5a}, 48)
 			reg.LeiosKeyRegistrationEpoch = &registeredIn
 		}
 		importGoldenRegistration(t, ls, reg)

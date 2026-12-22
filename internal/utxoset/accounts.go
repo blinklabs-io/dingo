@@ -331,6 +331,31 @@ func (s *Set) AccountsByDrep(typ uint64, drep []byte) ([]models.StakeCredentialR
 	return refs, err
 }
 
+// AccountsByDreps returns the active accounts delegating to any of dreps,
+// each listed once.
+func (s *Set) AccountsByDreps(
+	dreps []models.StakeCredentialRef,
+) ([]models.StakeCredentialRef, error) {
+	var refs []models.StakeCredentialRef
+	seen := make(map[string]struct{})
+	for _, drep := range dreps {
+		err := s.store.AccountsByDrep(
+			drep.Tag, drep.Key, func(r badgerutxo.AccountRow) error {
+				ref := models.NewStakeCredentialRef(r.Tag, r.Key)
+				if _, ok := seen[ref.MapKey()]; !ok {
+					seen[ref.MapKey()] = struct{}{}
+					refs = append(refs, ref)
+				}
+				return nil
+			},
+		)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return refs, nil
+}
+
 // AccountsWithDrep returns every account, active or not, that names a DRep.
 func (s *Set) AccountsWithDrep() ([]models.StakeCredentialRef, error) {
 	var refs []models.StakeCredentialRef

@@ -252,6 +252,48 @@ func (ls *LedgerState) votesView(
 	actionIndex uint32,
 ) ([]models.GovernanceVote, error) {
 	ceiling, _, staged := ls.govStaged(txn)
+	return mergeVotes(r, ceiling, staged, txHash, actionIndex)
+}
+
+// votesViewByProposal returns votesView for each of proposals, keyed by
+// govKey. It folds the staged batches once, however many proposals it reads.
+func (ls *LedgerState) votesViewByProposal(
+	r GovernanceReader,
+	txn ledgerdb.Txn,
+	proposals []*models.GovernanceProposal,
+) (map[string][]models.GovernanceVote, error) {
+	ceiling, _, staged := ls.govStaged(txn)
+	byProposal := make(map[string][]VoteChange)
+	for _, c := range staged {
+		key := govKey(c.TxHash, c.ActionIndex)
+		byProposal[key] = append(byProposal[key], c)
+	}
+	out := make(map[string][]models.GovernanceVote, len(proposals))
+	for _, p := range proposals {
+		if p == nil {
+			continue
+		}
+		key := govKey(p.TxHash, p.ActionIndex)
+		rows, err := mergeVotes(
+			r, ceiling, byProposal[key], p.TxHash, p.ActionIndex,
+		)
+		if err != nil {
+			return nil, err
+		}
+		out[key] = rows
+	}
+	return out, nil
+}
+
+// mergeVotes reads a proposal's vote rows from r and lays the staged votes
+// on it, in order. Staged votes on other proposals are ignored.
+func mergeVotes(
+	r GovernanceReader,
+	ceiling *uint64,
+	staged []VoteChange,
+	txHash []byte,
+	actionIndex uint32,
+) ([]models.GovernanceVote, error) {
 	rows, err := r.VotesAt(txHash, actionIndex, ceiling)
 	if err != nil {
 		return nil, err
@@ -592,6 +634,80 @@ func (s stagingLedgerDB) DeleteGovernanceVotesForDrep(
 		s.ls.stageGovernance(txn, LedgerChanges{Votes: changes}) //nolint:contextcheck // the set applies after commit, under the ledger lifecycle context
 	}
 	return len(changes), nil
+}
+
+func (s stagingLedgerDB) DeleteGovernanceVotesForPools(
+	ctx context.Context,
+	poolKeyHashes [][]byte,
+	epoch uint64,
+	deletedSlot uint64,
+	txn ledgerdb.Txn,
+) (int, error) {
+	r := s.ls.governanceReader(txn)
+	if r == nil {
+		return 0, s.ls.setFamilyUnserved(nodesettings.FamilyGovernance)
+	}
+	loaded, err := r.GovernanceLoaded()
+	if err != nil {
+		return 0, err
+	}
+	if !loaded {
+		return 0, s.ls.setFamilyUnserved(nodesettings.FamilyGovernance)
+	}
+	changes, err := s.ls.poolVoteDeletions(
+		r, txn, poolKeyHashes, epoch, deletedSlot,
+	)
+	if err != nil {
+		return 0, err
+	}
+	if len(changes) > 0 {
+		s.ls.stageGovernance(txn, LedgerChanges{Votes: changes}) //nolint:contextcheck // the set applies after commit, under the ledger lifecycle context
+	}
+	return len(changes), nil
+}
+
+// poolVoteDeletions returns the soft deletions of the live votes of the given
+// pools on the proposals still open at epoch, as the metadata store's update
+// selects them.
+func (ls *LedgerState) poolVoteDeletions(
+	r GovernanceReader,
+	txn ledgerdb.Txn,
+	poolKeyHashes [][]byte,
+	epoch uint64,
+	deletedSlot uint64,
+) ([]VoteChange, error) {
+	proposals, err := ls.proposalsView(r, txn)
+	var changes []VoteChange
+	for i := 0; err == nil && i < len(proposals); i++ {
+		p := proposals[i]
+		if p.ExpiresEpoch < epoch || p.EnactedEpoch != nil ||
+			p.ExpiredEpoch != nil || p.DeletedSlot != nil {
+			continue
+		}
+		var votes []models.GovernanceVote
+		votes, err = ls.votesView(r, txn, p.TxHash, p.ActionIndex)
+		for _, v := range votes {
+			if v.VoterType != models.VoterTypeSPO || v.DeletedSlot != nil ||
+				!containsBytes(poolKeyHashes, v.VoterCredential) {
+				continue
+			}
+			v.DeletedSlot = &deletedSlot
+			changes = append(changes, VoteChange{
+				Slot: deletedSlot, TxHash: bytes.Clone(p.TxHash),
+				ActionIndex: p.ActionIndex, Vote: cleanVote(v),
+			})
+		}
+	}
+	return changes, err
+}
+
+func containsBytes(set [][]byte, b []byte) bool {
+	for _, s := range set {
+		if bytes.Equal(s, b) {
+			return true
+		}
+	}
+	return false
 }
 
 // drepVoteDeletions returns the soft deletions of a DRep's live votes on the
