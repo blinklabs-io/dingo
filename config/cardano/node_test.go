@@ -788,3 +788,61 @@ func TestGenesisHashMismatch(t *testing.T) {
 		})
 	}
 }
+
+// TestVectorNetwork identifies the Apex Fusion Vector networks from the Shelley
+// genesis files their chains started from. The vector-mainnet file without its
+// final newline parses to the same genesis but has another hash, and so another
+// initial nonce: the network's first Shelley block fails the VRF check with it.
+func TestVectorNetwork(t *testing.T) {
+	t.Parallel()
+
+	read := func(name string) []byte {
+		data, err := os.ReadFile(filepath.Join("testdata-vector", name))
+		require.NoError(t, err)
+		return data
+	}
+	mainnet := read("mainnet-shelley-genesis.json")
+	for _, tc := range []struct {
+		name    string
+		genesis []byte
+		want    string
+	}{
+		{"mainnet", mainnet, "vector-mainnet"},
+		{
+			"testnet",
+			read("testnet-shelley-genesis.json"),
+			"vector-testnet",
+		},
+		{
+			"mainnet without final newline",
+			bytes.TrimSuffix(mainnet, []byte("\n")),
+			"",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			require.NoError(t, os.WriteFile(
+				filepath.Join(dir, "shelley.json"), tc.genesis, 0o600,
+			))
+			config := filepath.Join(dir, "config.json")
+			require.NoError(t, os.WriteFile(
+				config, []byte(`{"ShelleyGenesisFile": "shelley.json"}`), 0o600,
+			))
+			cfg, err := NewCardanoNodeConfigFromFile(config)
+			require.NoError(t, err)
+			got, ok := cfg.VectorNetwork()
+			assert.Equal(t, tc.want, got)
+			assert.Equal(t, tc.want != "", ok)
+		})
+	}
+	for _, network := range []string{"mainnet", "prime-mainnet", "preview"} {
+		cfg, err := NewCardanoNodeConfigFromEmbedFS(
+			EmbeddedConfigFS, EmbeddedConfigPath(network),
+		)
+		require.NoError(t, err)
+		_, ok := cfg.VectorNetwork()
+		assert.False(t, ok, network)
+	}
+}

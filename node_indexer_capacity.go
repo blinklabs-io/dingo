@@ -68,6 +68,9 @@ func (n *Node) warnMainnetIndexerCapacity(
 		n.config.CardanoNodeConfig().IsPrimeMainnet() {
 		return
 	}
+	if _, ok := n.config.CardanoNodeConfig().VectorNetwork(); ok {
+		return
+	}
 	provider := n.storageSelections().Metadata.Provider
 	if provider != "" && provider != "sqlite" {
 		return

@@ -448,6 +448,55 @@ func TestLedgerStateIsMainnet_PrimeMainnetNotRealMainnet(t *testing.T) {
 	assert.False(t, got)
 }
 
+// TestLedgerStateIsMainnet_VectorNotRealMainnet pins the fix for the same
+// wedge on Apex Fusion's Vector networks. Their first Shelley block carries
+// protocol version 9.1 while the protocol parameters are at 2.0. gouroboros
+// registers neither network, so the Shelley genesis hash decides and the
+// configured name does not.
+func TestLedgerStateIsMainnet_VectorNotRealMainnet(t *testing.T) {
+	t.Parallel()
+
+	const (
+		vectorMainnet  = "2dc036ec7f13994762414806fd83efe6e04086b8b978d0f8093cfa33e5668eea"
+		vectorTestnet  = "e0cee684c016ea3bb360b48878f48c2cc5961939bca0943be9e5162b186c039c"
+		cardanoMainnet = "1a3be38bcbb7911969283716ad7aa550250226b76a61fc51cc9a9a35d9276d81"
+	)
+	for _, tc := range []struct {
+		name        string
+		genesisHash string
+		network     string
+		mainnet     bool
+	}{
+		{"vector mainnet", vectorMainnet, "vector-mainnet", false},
+		{"vector testnet", vectorTestnet, "vector-testnet", false},
+		{"vector mainnet by magic only", vectorMainnet, "", false},
+		{"name on the Cardano genesis", cardanoMainnet, "vector-mainnet", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ls := newLedgerStateForNetworkNamed(
+				t, "Mainnet", byron.MainnetProtocolMagic, tc.network,
+			)
+			ls.config.CardanoNodeConfig.ShelleyGenesisHash = tc.genesisHash
+			got, err := ls.isMainnet()
+			require.NoError(t, err)
+			assert.Equal(t, tc.mainnet, got)
+
+			err = ls.validateBlockHeaderProtocolVersion(
+				shelleyHeaderWithMajor(t, 9),
+				&shelley.ShelleyProtocolParameters{ProtocolMajor: 2},
+			)
+			if !tc.mainnet {
+				require.NoError(t, err)
+				return
+			}
+			var tooHigh *HeaderProtocolVersionTooHighError
+			require.ErrorAs(t, err, &tooHigh)
+		})
+	}
+}
+
 // TestLedgerStateIsMainnet_NamedMainnetStillTrue confirms the Network
 // selector doesn't just default to relaxing the check: an explicit
 // Network="mainnet" alongside a Mainnet-identity genesis must still
