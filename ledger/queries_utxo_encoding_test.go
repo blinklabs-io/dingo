@@ -71,6 +71,16 @@ func utxoEncodingCases() []utxoEncodingCase {
 		// A Plutus V2 script reference whose script bytes have a long head.
 		longPlutusScript = "d81848" + "8202590003" + "4e4d01"
 		plutusScript     = "d81846" + "8202434e4d01"
+		// A pointer address whose slot, 2^33, is out of Word32 range, and
+		// the address the ledger holds for it: mkPtrNormalized
+		// (Credential.hs) zeroes every pointer component.
+		ptrPayment = "40" + strings.Repeat("aa", lcommon.AddressHashSize)
+		badPtrAddr = "5824" + ptrPayment + "a080808000" + "00" + "00"
+		ptrAddr    = "5820" + ptrPayment + "000000"
+		// An enterprise address followed by a byte the address does not
+		// consume. Before Babbage fromCborBackwardsBothAddr (Address.hs)
+		// keeps only the consumed prefix.
+		trailingAddr = "581e" + strings.TrimPrefix(addr, "581d") + "ff"
 	)
 	return []utxoEncodingCase{
 		{
@@ -131,6 +141,26 @@ func utxoEncodingCases() []utxoEncodingCase {
 			want:   "a300" + addr + "011a000f424003" + plutusScript,
 		},
 		{
+			name:   "map form with out-of-range pointer",
+			stored: "a200" + badPtrAddr + "011a000f4240",
+			want:   "82" + ptrAddr + "1a000f4240",
+		},
+		{
+			name:   "map form with out-of-range pointer and inline datum",
+			stored: "a300" + badPtrAddr + "011a000f424002" + inlineDatum,
+			want:   "a300" + ptrAddr + "011a000f424002" + inlineDatum,
+		},
+		{
+			name:   "array with out-of-range pointer",
+			stored: "82" + badPtrAddr + "1a000f4240",
+			want:   "82" + ptrAddr + "1a000f4240",
+		},
+		{
+			name:   "array with trailing address bytes",
+			stored: "82" + trailingAddr + "1a000f4240",
+			want:   "82" + addr + "1a000f4240",
+		},
+		{
 			name:   "shelley output",
 			stored: "82" + addr + "1a000f4240",
 			want:   "82" + addr + "1a000f4240",
@@ -167,6 +197,10 @@ func TestUtxoQueriesWriteLedgerOutputSerialization(t *testing.T) {
 		mustHex(t, "60"+strings.Repeat("aa", lcommon.AddressHashSize)),
 	)
 	require.NoError(t, err)
+	ptrAddr, err := lcommon.NewAddressFromBytes(
+		mustHex(t, "40"+strings.Repeat("aa", lcommon.AddressHashSize)+"000000"),
+	)
+	require.NoError(t, err)
 	ls := newPoolDistr2Ledger(t, db)
 
 	replies := map[string]*olocalstatequery.BlockQuery{
@@ -180,7 +214,7 @@ func TestUtxoQueriesWriteLedgerOutputSerialization(t *testing.T) {
 		"GetUTxOByAddress": shelleyBlockQuery(
 			&olocalstatequery.ShelleyUtxoByAddressQuery{
 				Type:  olocalstatequery.QueryTypeShelleyUtxoByAddress,
-				Addrs: []lcommon.Address{addr},
+				Addrs: []lcommon.Address{addr, ptrAddr},
 			},
 		),
 	}

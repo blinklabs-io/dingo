@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/blinklabs-io/gouroboros/ledger/byron"
@@ -68,6 +69,8 @@ func (o *ledgerTransactionOutput) MarshalCBOR() ([]byte, error) {
 // transaction used (EncCBOR CompactAddr, Datum and AlonzoScript; the
 // reference script is encodeNestedCbor in Cardano.Ledger.Babbage.TxOut). An
 // inline datum and a native script are memoized, so their bytes are kept.
+// The address bytes are those eras.LedgerAddress derives, not the
+// transaction's.
 //
 // A Byron output is stored in its Byron encoding, where the address is the
 // CBOR structure itself. Every post-Byron era carries it as a Shelley output
@@ -156,7 +159,7 @@ func legacyLedgerOutput(
 	if len(address) == 0 {
 		return nil, errors.New("output has no address")
 	}
-	address, err := minimalByteString(address)
+	address, err := ledgerAddressField(address)
 	if err != nil {
 		return nil, fmt.Errorf("output address: %w", err)
 	}
@@ -178,7 +181,7 @@ func ledgerOutputMapFields(fields map[uint]cbor.RawMessage) error {
 	if !ok {
 		return errors.New("output has no address")
 	}
-	address, err := minimalByteString(address)
+	address, err := ledgerAddressField(address)
 	if err != nil {
 		return fmt.Errorf("output address: %w", err)
 	}
@@ -273,6 +276,22 @@ func minimalByteString(raw []byte) ([]byte, error) {
 	}
 	ret := appendCborHead(nil, 2, uint64(len(payload)))
 	return append(ret, payload...), nil
+}
+
+// ledgerAddressField re-encodes an output's address byte string with the
+// bytes the ledger holds for it, which drop what a pre-Babbage decoder left
+// unconsumed and normalize an out-of-range pointer.
+func ledgerAddressField(raw []byte) ([]byte, error) {
+	var stored []byte
+	if _, err := cbor.Decode(raw, &stored); err != nil {
+		return nil, err
+	}
+	address, err := eras.LedgerAddress(stored)
+	if err != nil {
+		return nil, err
+	}
+	ret := appendCborHead(nil, 2, uint64(len(address)))
+	return append(ret, address...), nil
 }
 
 // nestedCborPayload returns the bytes inside tag 24.
