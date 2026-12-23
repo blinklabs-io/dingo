@@ -8492,9 +8492,9 @@ next tick retries. The checkpoint statements never run on `writeDB`, so a
 checkpoint blocked by a reader never waits out a busy timeout while holding
 the write pool's sole connection. The truncate attempt does hold that
 connection while it runs (described below), so writes wait for the attempt:
-briefly when a reader makes it busy or late frames defer it, and for the copy
-of a bounded tail of frames committed since PASSIVE plus the database fsync
-when it succeeds. SQLite
+briefly when the attempt is deferred, and for the copy of the frames committed
+since PASSIVE plus the database fsync when it runs; that copy is bounded
+except as described below. SQLite
 tracks WAL locks at the shared-memory and file level rather than per
 `database/sql` connection, so the dedicated connection still observes a
 snapshot held open through `readDB`.
@@ -8518,16 +8518,17 @@ tick, reporting it as busy, when the result is busy or unknown or more
 frames than the limit (64 for the first attempt) are uncheckpointed. A
 smaller tail is still truncated, so back-to-back small transactions cannot
 starve the reset. Each consecutive deferral multiplies the limit by four, up
-to 4096 frames (`lateTruncateGate`), and an attempt that is not deferred
+to 4096 frames (`lateTruncateGate`), and an attempt that resets the WAL
 resets it, so a writer whose tail stays above 64 frames still gets a reset
 once the limit reaches the tail. After eight consecutive deferrals the next
 attempt truncates whatever the tail is: a writer whose every transaction
 leaves more than 4096 frames, as an IndexerDB catch-up batch does, would
 otherwise never let the WAL reset. That attempt copies the whole tail while
-writes wait. The limit bounds the frame copying done while writes
-wait, not the latency of the database fsync that follows it. A reader that uses
-the WAL at that instant still makes the attempt busy, and a busy attempt is
-retried at the next truncate tick.
+writes wait. Below that bound the limit bounds the frame copying done while
+writes wait, not the latency of the database fsync that follows it. A reader
+that uses the WAL at that instant still makes the attempt busy, after the tail
+has been copied, and a busy attempt leaves the deferral count unchanged, so
+the next truncate tick retries it with the same limit.
 TRUNCATE, not the safer-sounding RESTART, is deliberate: as shown above,
 RESTART does not shrink the file, so it cannot make the gauge move.
 
