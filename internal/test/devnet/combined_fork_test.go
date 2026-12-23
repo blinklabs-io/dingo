@@ -83,3 +83,20 @@ func TestAssessCombinedForkRejectsEraBoundaryViolations(t *testing.T) {
 		})
 	}
 }
+
+func TestAssessCombinedForkIgnoresEmptyBlockBodies(t *testing.T) {
+	t.Parallel()
+	// An empty block body still encodes to a few bytes, so a small
+	// non-zero BodySize must not count as carrying a transaction.
+	snap := ChainSnapshot{Node: "dingo-1", Headers: []ObservedHeader{
+		eraHdr("Dijkstra", 320, 1, 1),
+		eraHdr("Dijkstra", 340, 2, minTxBearingBodySize),
+		eraHdr("Dijkstra", 360, 3, minTxBearingBodySize+1),
+	}}
+
+	got, err := AssessCombinedFork(snap, 300)
+
+	require.NoError(t, err)
+	require.Equal(t, 3, got.DijkstraBlocks)
+	require.Equal(t, 1, got.DijkstraBlocksWithBody)
+}

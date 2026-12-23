@@ -18,6 +18,13 @@ package devnet
 
 import "fmt"
 
+// minTxBearingBodySize is the block body size above which a block is taken
+// to be carrying transactions. An empty block body is a CBOR array of empty
+// arrays, a handful of bytes, while the smallest transaction txpump submits
+// is well over 200 bytes. It mirrors the threshold of the accelerated
+// timeline scenario, which this package cannot import.
+const minTxBearingBodySize = 128
+
 // CombinedForkAssessment summarises the Dijkstra blocks one node observed
 // around a scheduled Conway-to-Dijkstra hard fork.
 type CombinedForkAssessment struct {
@@ -25,8 +32,8 @@ type CombinedForkAssessment struct {
 	FirstDijkstraSlot uint64
 	// DijkstraBlocks counts Dijkstra headers.
 	DijkstraBlocks int
-	// DijkstraBlocksWithBody counts Dijkstra headers declaring a non-empty
-	// body, which are blocks carrying transactions.
+	// DijkstraBlocksWithBody counts Dijkstra headers declaring a body larger
+	// than minTxBearingBodySize, which are blocks carrying transactions.
 	DijkstraBlocksWithBody int
 	// ConwayBlocks counts Conway headers.
 	ConwayBlocks int
@@ -66,7 +73,7 @@ func AssessCombinedFork(
 				out.FirstDijkstraSlot = h.Slot
 			}
 			out.DijkstraBlocks++
-			if h.BodySize > 0 {
+			if h.BodySize > minTxBearingBodySize {
 				out.DijkstraBlocksWithBody++
 			}
 			if h.LeiosAnnouncementSize > 0 {
