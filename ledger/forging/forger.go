@@ -834,7 +834,8 @@ type ForgerConfig struct {
 	// the built-in default, so a forger built without node configuration
 	// is still bounded; a non-nil 0 disables the cap. These are
 	// backstops: the slot deadline is the operative bound whenever the
-	// slot clock can answer.
+	// slot clock can answer. The protocol parameters and the endorser
+	// block encoding's own limits bound the block whatever these say.
 	ForgeEBMaxTxRefs *uint64
 	ForgeEBMaxBytes  *uint64
 

@@ -27,6 +27,7 @@ import (
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
+	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
@@ -162,7 +163,8 @@ func TestEffectiveLeiosEBCaps(t *testing.T) {
 	)
 	require.True(t, ok)
 	require.Equal(t, leiosEBCaps{
-		maxRefs:          20000,
+		// The encoding accepts fewer references than the operator default.
+		maxRefs:          lcommon.LeiosMaxTxsPerEndorserBlock,
 		maxBytes:         260000,
 		maxManifestBytes: 40000,
 		// The fixture leaves the aggregate limits at zero, which bound
@@ -186,6 +188,7 @@ func TestEffectiveLeiosEBCaps(t *testing.T) {
 		&conway.ConwayProtocolParameters{},
 	)
 	require.True(t, ok)
+	operator.maxManifestBytes = ocommon.MaxLeiosEndorserBlockSize
 	require.Equal(t, operator, caps)
 
 }
@@ -418,5 +421,50 @@ func TestLeiosPeerCapacityRequiresDijkstraParameters(t *testing.T) {
 			_, err := NewLeiosEBCapacityValidator(tc.pparams)
 			require.ErrorIs(t, err, eras.ErrIncompatibleProtocolParams)
 		})
+	}
+}
+
+// Selection must never admit a reference set the endorser block encoding
+// rejects. Operator caps and protocol parameters can both allow more
+// references, or a larger manifest, than the encoding accepts; a background
+// build that selects past those limits fails at encoding and the slot falls
+// back to the short in-slot selection.
+func TestEffectiveLeiosEBCapsBoundedByEncoding(t *testing.T) {
+	t.Parallel()
+	pparams := &dijkstra.DijkstraProtocolParameters{
+		MaxEndorserBlockTxsSize:        12500000,
+		MaxEndorserBlockReferencesSize: 2500000,
+	}
+	for _, params := range []lcommon.ProtocolParameters{
+		pparams,
+		&conway.ConwayProtocolParameters{},
+	} {
+		for _, operator := range []leiosEBCaps{
+			{maxRefs: defaultForgeEBMaxTxRefs, maxBytes: defaultForgeEBMaxBytes},
+			{},
+		} {
+			caps, ok := effectiveLeiosEBCaps(operator, params)
+			require.True(t, ok)
+			// Small transactions reach the reference limits first.
+			for _, size := range []uint64{24, 199, 300} {
+				capacity := leiosEBCapacity{caps: caps}
+				refs := make([]lcommon.LeiosTransactionReference, 0, 1024)
+				for capacity.admit(size) {
+					hash := make([]byte, 32)
+					n := len(refs)
+					hash[0], hash[1], hash[2] = byte(n), byte(n>>8), byte(n>>16)
+					refs = append(refs, lcommon.LeiosTransactionReference{
+						TransactionHash: lcommon.NewBlake2b256(hash),
+						TransactionSize: uint32(size),
+					})
+					require.LessOrEqual(t, len(refs), 1<<20, "unbounded admission")
+				}
+				_, err := (lcommon.LeiosEndorserBlock{
+					TransactionReferences: refs,
+				}).MarshalCBOR()
+				require.NoError(t, err,
+					"%T operator %+v size %d: %d refs", params, operator, size, len(refs))
+			}
+		}
 	}
 }

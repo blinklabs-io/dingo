@@ -23,6 +23,7 @@ import (
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
+	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 )
 
 // leiosEBReferenceHashBytes is the encoded size of a manifest reference's
@@ -80,7 +81,7 @@ func effectiveLeiosEBCapsScaled(
 	}
 	pp, ok := pparams.(*dijkstra.DijkstraProtocolParameters)
 	if !ok {
-		return operator, true
+		return boundByLeiosEncoding(operator), true
 	}
 	// Zero is a protocol bound, not the operator's unlimited sentinel. No
 	// nonempty EB can fit either zero limit.
@@ -105,7 +106,23 @@ func effectiveLeiosEBCapsScaled(
 	)
 	caps.maxBytes = minNonZeroCap(caps.maxBytes, txsSize)
 	caps.maxManifestBytes = minNonZeroCap(caps.maxManifestBytes, manifest)
-	return caps, true
+	return boundByLeiosEncoding(caps), true
+}
+
+// boundByLeiosEncoding bounds caps by what the endorser block encoding
+// accepts. Neither the operator caps nor the protocol's manifest bound is
+// tied to those limits, and a selection past them is one the forger cannot
+// encode and no peer can decode.
+func boundByLeiosEncoding(caps leiosEBCaps) leiosEBCaps {
+	caps.maxRefs = minNonZeroCap(
+		caps.maxRefs,
+		lcommon.LeiosMaxTxsPerEndorserBlock,
+	)
+	caps.maxManifestBytes = minNonZeroCap(
+		caps.maxManifestBytes,
+		ocommon.MaxLeiosEndorserBlockSize,
+	)
+	return caps
 }
 
 // leiosEBMaxFramingBytes is the widest map head the manifest's framing can
