@@ -145,6 +145,11 @@ func (d *BlobStoreGCS) externalKey(key string) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("object key %q is outside configured prefix", key)
 	}
+	// An object named exactly the prefix, such as a console-created folder
+	// marker, decodes as empty hex but is not a storable key.
+	if key == "" {
+		return "", fmt.Errorf("object key is empty after prefix %q", d.prefix)
+	}
 	b, err := hex.DecodeString(key)
 	if err != nil {
 		return "", fmt.Errorf("failed decoding hex key %q: %w", key, err)

@@ -627,3 +627,11 @@ func TestTombstoneBlockRetainsMetadata(t *testing.T) {
 	require.ErrorIs(t, err, types.ErrHistoryExpired)
 	require.Equal(t, uint64(7), metadata.ID)
 }
+
+func TestExternalKeyRejectsEmptyKeyAfterPrefix(t *testing.T) {
+	t.Parallel()
+	store, err := NewWithOptions(WithPrefix("foo/"))
+	require.NoError(t, err)
+	_, err = store.externalKey("foo/")
+	require.ErrorContains(t, err, "empty")
+}

@@ -994,3 +994,13 @@ func TestTombstoneBlockRetainsMetadata(t *testing.T) {
 	require.ErrorIs(t, err, types.ErrHistoryExpired)
 	require.Equal(t, uint64(7), metadata.ID)
 }
+
+func TestStoreKeyRejectsEmptyKeyAfterPrefix(t *testing.T) {
+	t.Parallel()
+	store := &BlobStoreS3{prefix: "foo/"}
+	_, ok := store.storeKey("foo/")
+	require.False(t, ok)
+	key, ok := store.storeKey("foo/" + hex.EncodeToString([]byte("k")))
+	require.True(t, ok)
+	require.Equal(t, "k", key)
+}

@@ -93,6 +93,12 @@ func (d *BlobStoreS3) storeKey(fullObjectKey string) (string, bool) {
 	if !ok {
 		return "", false
 	}
+	// A zero-byte folder marker named exactly the prefix leaves nothing
+	// after it. Empty hex decodes without error, but an empty key is not a
+	// storable key.
+	if encoded == "" {
+		return "", false
+	}
 	raw, err := hex.DecodeString(encoded)
 	if err != nil || hex.EncodeToString(raw) != encoded {
 		return "", false
