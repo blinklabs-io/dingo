@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
@@ -79,7 +80,8 @@ func TestRestoreTargetIsMountPointResolvesSpelling(t *testing.T) {
 	require.NoError(t, err)
 
 	mounted := func() (string, error) {
-		return fmt.Sprintf("1 2 0:3 / %s rw - ext4 dev rw\n", target), nil
+		escaped := strings.ReplaceAll(target, " ", `\040`)
+		return fmt.Sprintf("1 2 0:3 / %s rw - ext4 dev rw\n", escaped), nil
 	}
 	unmounted := func() (string, error) {
 		return "1 2 0:3 / /elsewhere rw - ext4 dev rw\n", nil

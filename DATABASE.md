@@ -2857,8 +2857,13 @@ mount check is skipped on Windows). The container image meets this by declaring
 `VOLUME /data` with the database at `/data/db` inside it. A deployment that
 mounts a volume directly at `/data/db` must mount it at `/data` instead: stop
 the node, create `db` inside the volume, move the existing database files into
-it, and remount the volume at `/data`. A snapshot directory bind-mounted from
-the host must still be owned by UID:GID 1000:1000.
+it, give `db` and everything in it to UID:GID 1000:1000 (the image runs as that
+user and changes no ownership at startup), and remount the volume at `/data`. A
+snapshot directory bind-mounted from the host must also be owned by UID:GID
+1000:1000. If a live restore is interrupted between its two renames, the old
+database is left at `<database path>.pre-restore` with no database directory;
+while that path exists the image's entrypoint neither creates the database
+directory nor starts a Mithril bootstrap, so the node can roll back on start.
 Bark snapshot verification authenticates and inspects the manifest before
 resolving storage providers and supports only Badger plus SQLite, whose complete
 restore fits inside the temporary local target. It rejects PostgreSQL/MySQL
