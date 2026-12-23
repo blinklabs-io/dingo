@@ -77,6 +77,7 @@ var expectedCardanoNodeConfig = &CardanoNodeConfig{
 	MithrilGenesisVerificationKeyFile:          "genesis.vkey",
 	MithrilGenesisAncillaryVerificationKey:     "5b3138392c3139322c3231362c3135302c3131342c3231362c3233372c3231302c34352c31382c32312c3139362c3230382c3234362c3134362c322c3235322c3234332c3235312c3139372c32382c3135372c3230342c3134352c33302c31342c3232382c3136382c3132392c38332c3133362c33365d",
 	MithrilGenesisAncillaryVerificationKeyFile: "ancillary.vkey",
+	RequiresNetworkMagic:                       "RequiresMagic",
 	ShelleyGenesisFile:                         "shelley-genesis.json",
 	ShelleyGenesisHash:                         "363498d1024f84bb39d3fa9593ce391483cb40d479b87233f868d6e57c3a400d",
 	CheckpointsFile:                            "checkpoints.json",
