@@ -109,15 +109,13 @@ func effectiveLeiosEBCapsScaled(
 	return boundByLeiosEncoding(caps), true
 }
 
-// boundByLeiosEncoding bounds caps by what the endorser block encoding
-// accepts. Neither the operator caps nor the protocol's manifest bound is
-// tied to those limits, and a selection past them is one the forger cannot
-// encode and no peer can decode.
+// boundByLeiosEncoding bounds the manifest by the endorser block encoding's
+// byte ceiling, which the protocol's manifest bound is not tied to. A
+// selection past it is one the forger cannot encode and no peer can decode.
+// The ceiling also keeps the reference count within the encoding's: every
+// reference takes at least 36 bytes, so a manifest under the ceiling holds
+// fewer references than the encoding accepts.
 func boundByLeiosEncoding(caps leiosEBCaps) leiosEBCaps {
-	caps.maxRefs = minNonZeroCap(
-		caps.maxRefs,
-		lcommon.LeiosMaxTxsPerEndorserBlock,
-	)
 	caps.maxManifestBytes = minNonZeroCap(
 		caps.maxManifestBytes,
 		ocommon.MaxLeiosEndorserBlockSize,

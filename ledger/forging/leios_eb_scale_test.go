@@ -43,12 +43,12 @@ func scaleTestPParams() *dijkstra.DijkstraProtocolParameters {
 // the product up to a whole number.
 func TestEffectiveLeiosEBCapsScalesProtocolBounds(t *testing.T) {
 	t.Parallel()
-	operator := leiosEBCaps{maxRefs: 1000}
+	operator := leiosEBCaps{maxRefs: 20000}
 
 	caps, ok := effectiveLeiosEBCapsScaled(operator, scaleTestPParams(), 0.5)
 	require.True(t, ok)
 	require.Equal(t, leiosEBCaps{
-		maxRefs:           1000,
+		maxRefs:           20000,
 		maxBytes:          500,
 		maxManifestBytes:  5 + 20000,
 		aggregateBounded:  true,
@@ -80,7 +80,7 @@ func TestEffectiveLeiosEBCapsScaleLeavesOperatorCaps(t *testing.T) {
 		t,
 		uint64(7),
 		caps.maxRefs,
-		"the scale leaves the operator's reference cap",
+		"references have no protocol bound",
 	)
 	require.Equal(t, uint64(300), caps.maxBytes, "300 is below the scaled 500")
 	require.Equal(t, uint64(9), caps.maxManifestBytes)

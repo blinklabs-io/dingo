@@ -163,8 +163,7 @@ func TestEffectiveLeiosEBCaps(t *testing.T) {
 	)
 	require.True(t, ok)
 	require.Equal(t, leiosEBCaps{
-		// The encoding accepts fewer references than the operator default.
-		maxRefs:          lcommon.LeiosMaxTxsPerEndorserBlock,
+		maxRefs:          20000,
 		maxBytes:         260000,
 		maxManifestBytes: 40000,
 		// The fixture leaves the aggregate limits at zero, which bound
