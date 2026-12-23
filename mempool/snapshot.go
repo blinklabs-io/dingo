@@ -40,7 +40,9 @@ type Snapshot struct {
 	HaveTip bool
 	// Changed is closed when the snapshot changes without an
 	// AddTransactionEvent or RemoveTransactionEvent: when its tip moves, or
-	// when the snapshot held across a chain update is released.
+	// when the snapshot held across a chain update is released. An empty
+	// pool reports the ledger's applied tip as it moves, and its Changed is
+	// closed when the pool is next judged against a newer tip.
 	Changed <-chan struct{}
 }
 
@@ -250,7 +252,13 @@ func (m *Mempool) noteSyncedTipLocked() bool {
 	if !ok {
 		return false
 	}
+	// An empty pool's snapshot reads the ledger's live tip, which may have
+	// moved since the pool was last judged, so the recorded tip is the one
+	// a reader may hold.
 	before, _ := m.snapshotTipLocked()
+	if m.held == nil && m.haveSyncedTip {
+		before = m.syncedTip
+	}
 	m.syncedTip = provider.Tip()
 	m.haveSyncedTip = true
 	released := false

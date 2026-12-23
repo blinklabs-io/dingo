@@ -127,3 +127,26 @@ func TestSnapshotAdmissionAfterLedgerAdvanceMovesTip(t *testing.T) {
 		)
 	})
 }
+
+// An empty pool reports the ledger's applied tip; a rebuild that judges it
+// against a tip newer than the one last recorded closes Changed, though the
+// ledger moved before the rebuild read it.
+func TestSnapshotEmptyPoolRebuildSignalsTipMove(t *testing.T) {
+	t.Parallel()
+	forBothPools(t, func(t *testing.T, useDAG bool) {
+		f := newLedgerLagFixture(t, useDAG, nil)
+		f.m.RemoveTransaction(f.child.Hash().String())
+		f.m.RemoveTransaction(f.parent.Hash().String())
+		snapshot, hashes := f.m.SnapshotHashes()
+		require.Empty(t, hashes)
+		require.Equal(t, uint64(99), snapshot.Tip.Point.Slot)
+		changed := snapshot.Changed
+
+		f.v.applyBlock(100)
+		require.NoError(t, f.m.rebuildOverlay(context.Background()))
+		testutil.RequireReceive(
+			t, changed, testutil.AsyncWait,
+			"judging the pool at a newer tip must signal a change",
+		)
+	})
+}
