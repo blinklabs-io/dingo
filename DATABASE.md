@@ -7123,9 +7123,10 @@ interval.
 | `reward_credit_round` | `snapshot_epoch`, `boundary_slot` | PK `snapshot_epoch`; index `boundary_slot` | One row for a reward round applied at an epoch boundary while its per-account credits remain in `reward_account_output`. Bounded relational membership lets balance readers include all pending rounds without generating a growing SQL parameter list. Rollback removes rows by `boundary_slot`; migration 31 imports the previous `sync_state` JSON list. `Database.DeleteRewardStateAfterSlot` removes rows the same way (unfolding any already-folded `reward_account_output` row for the removed round first). |
 
 On SQLite and PostgreSQL, `idx_reward_account_output_pending_unfolded`
-contains only spendable, unguarded, unfolded outputs. It retains the
-`(spendable, guarded, folded, epoch)` columns so the epoch and ID probes stay
-covered. Folding a credit removes its entry. MySQL retains the full
+contains only spendable, unguarded, unfolded outputs. Its
+`(spendable, guarded, folded, epoch)` keys support epoch probes. SQLite also
+stores each row ID in the index, so its ID probe remains covered. Folding a
+credit removes its entry. MySQL retains the full
 `idx_reward_account_output_pending_round` index because it cannot omit rows
 from a secondary index with a predicate.
 
