@@ -17027,7 +17027,7 @@ func (ls *LedgerState) withReusableResolvingTxValidationSession(
 				ctx, txn, lv, tx, createdUtxos,
 			)
 			if err != nil {
-				return 0, err
+				return 0, storageFaultOrErr(lv, err)
 			}
 			size, err := lcommon.ConsumedReferenceScriptSize(tx, measured)
 			return size, storageFaultOrErr(lv, err)

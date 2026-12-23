@@ -352,3 +352,57 @@ func TestLeiosSelectionSessionMeasuresSpentInputsOfInvalidTransaction(
 	require.NoError(t, err)
 	require.Error(t, capacity.AddTransaction(1, tx, measured))
 }
+
+// A read or decode fault while resolving the regular inputs of a transaction
+// that fails script validation must surface as ErrLedgerViewStorageFault, so
+// announcement validation reports the forge unavailable instead of rejected.
+func TestLeiosSelectionSessionMeasureInputFaultIsStorageFault(
+	t *testing.T,
+) {
+	t.Parallel()
+	db := newStorageFaultTestDB(t)
+	ls := newFakeEraLedgerState(db, func(
+		lcommon.Transaction,
+		uint64,
+		lcommon.LedgerState,
+		lcommon.ProtocolParameters,
+	) error {
+		return nil
+	}, nil)
+
+	id := bytes.Repeat([]byte{0xe3}, 32)
+	// Not a decodable transaction output.
+	fxSeedOutput(t, db, id, 0, 0, []byte{0xff})
+	input := shelley.MustNewShelleyTransactionInput(hex.EncodeToString(id), 0)
+	collateral := shelley.MustNewShelleyTransactionInput(
+		"f228b482a1aae768e4a796380f49e021d9c21f70d3c12cb186b188dedfc0ee55", 0,
+	)
+	tx := &conway.ConwayTransaction{
+		Body: conway.ConwayTransactionBody{
+			TxInputs: conway.NewConwayTransactionInputSet(
+				[]shelley.ShelleyTransactionInput{input},
+			),
+			TxCollateral: cbor.NewSetType(
+				[]shelley.ShelleyTransactionInput{collateral}, false,
+			),
+		},
+		TxIsValid: false,
+	}
+
+	attachQueryLiveUtxoSet(t, ls, db)
+	err := ls.WithLeiosSelectionSession(
+		t.Context(),
+		nil,
+		nil,
+		func(
+			_ forging.TxValidationFunc,
+			refScriptSize forging.TxRefScriptSizeFunc,
+			_ func() bool,
+			_ forging.LeiosSelectionOverlays,
+		) error {
+			_, err := refScriptSize(tx, nil, nil)
+			return err
+		},
+	)
+	require.ErrorIs(t, err, ErrLedgerViewStorageFault)
+}

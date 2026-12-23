@@ -17,7 +17,6 @@ package ledger
 import (
 	"context"
 	"errors"
-	"fmt"
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/utxoref"
@@ -48,6 +47,7 @@ func (s *leiosRefScriptState) UtxoById(
 
 // newLeiosRefScriptState resolves tx's regular inputs. An input that exists
 // nowhere is left out, as the measure skips an unresolvable regular input.
+// A read or decode fault is recorded on view as a storage fault.
 func (ls *LedgerState) newLeiosRefScriptState(
 	ctx context.Context,
 	txn ledgerdb.Txn,
@@ -73,17 +73,19 @@ func (ls *LedgerState) newLeiosRefScriptState(
 			ctx, txn, input.Id().Bytes(), input.Index(),
 		)
 		if err != nil {
-			return nil, fmt.Errorf("load input state: %w", err)
+			return nil, view.storageFault("load input state: %w", err)
 		}
 		if stored == nil {
 			continue
 		}
 		output, err := stored.Decode()
 		if err != nil {
-			return nil, fmt.Errorf("decode input state: %w", err)
+			return nil, view.storageFault("decode input state: %w", err)
 		}
 		if output == nil {
-			return nil, errors.New("decode input state: nil output")
+			return nil, view.storageFault(
+				"decode input state: %w", errors.New("nil output"),
+			)
 		}
 		state.spent[key] = lcommon.Utxo{Id: input, Output: output}
 	}
