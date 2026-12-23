@@ -1019,8 +1019,7 @@ func validatePoolRewardParameters(params Parameters) error {
 
 func validateSnapshot(snapshot Snapshot) error {
 	seenPools := make(map[PoolID]struct{}, len(snapshot.Pools))
-	seenDelegators := make(map[Credential]PoolID)
-	credentialEligibility := make(map[Credential]bool)
+	seenCredentials := make(map[Credential]snapshotCredentialState)
 	var totalDelegated uint64
 	for _, pool := range snapshot.Pools {
 		if _, ok := seenPools[pool.ID]; ok {
@@ -1037,13 +1036,15 @@ func validateSnapshot(snapshot Snapshot) error {
 		); err != nil {
 			return err
 		}
-		if err := validateCredentialEligibility(
-			credentialEligibility,
+		rewardAccountState, err := checkSnapshotCredentialEligibility(
+			seenCredentials,
 			pool.RewardAccount,
 			pool.RewardAccountEligible,
-		); err != nil {
+		)
+		if err != nil {
 			return err
 		}
+		seenCredentials[pool.RewardAccount] = rewardAccountState
 		if pool.Margin != nil {
 			if pool.Margin.Sign() < 0 || pool.Margin.Cmp(oneRat()) > 0 {
 				return fmt.Errorf(
@@ -1108,24 +1109,27 @@ func validateSnapshot(snapshot Snapshot) error {
 			)
 		}
 		for _, delegator := range pool.Delegators {
-			if err := validateCredentialEligibility(
-				credentialEligibility,
+			key := delegator.Credential
+			state, err := checkSnapshotCredentialEligibility(
+				seenCredentials,
 				delegator.Credential,
 				delegator.Eligible,
-			); err != nil {
+			)
+			if err != nil {
 				return err
 			}
-			key := delegator.Credential
-			if existingPool, ok := seenDelegators[key]; ok {
+			if state.delegatorPresent {
 				return fmt.Errorf(
 					"%w: duplicate delegator %x in pools %s and %s",
 					ErrInvalidParameters,
 					delegator.Credential.Hash,
-					existingPool.String(),
+					state.delegatorPool.String(),
 					pool.ID.String(),
 				)
 			}
-			seenDelegators[key] = pool.ID
+			state.delegatorPresent = true
+			state.delegatorPool = pool.ID
+			seenCredentials[key] = state
 		}
 		var overflow bool
 		totalDelegated, overflow = addUint64(
@@ -1179,21 +1183,27 @@ func validateSnapshot(snapshot Snapshot) error {
 	return nil
 }
 
-func validateCredentialEligibility(
-	eligibility map[Credential]bool,
+type snapshotCredentialState struct {
+	eligible         bool
+	delegatorPresent bool
+	delegatorPool    PoolID
+}
+
+func checkSnapshotCredentialEligibility(
+	seen map[Credential]snapshotCredentialState,
 	credential Credential,
 	eligible bool,
-) error {
-	key := credential
-	if existing, ok := eligibility[key]; ok && existing != eligible {
-		return fmt.Errorf(
+) (snapshotCredentialState, error) {
+	state, ok := seen[credential]
+	if ok && state.eligible != eligible {
+		return snapshotCredentialState{}, fmt.Errorf(
 			"%w: credential %x has conflicting reward eligibility",
 			ErrInvalidParameters,
 			credential.Hash,
 		)
 	}
-	eligibility[key] = eligible
-	return nil
+	state.eligible = eligible
+	return state, nil
 }
 
 func poolDelegatorStake(
