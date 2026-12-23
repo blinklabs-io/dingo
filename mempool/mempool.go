@@ -167,6 +167,7 @@ type Service interface {
 	TransactionHashes(maxItems int) ([]string, int)
 	RemoveTransaction(string)
 	RemoveTxsByHash([]string)
+	RemoveTxsConfirmedAt(slot uint64, hashes []string)
 	NewConsumer(ouroboros.ConnectionId) Consumer
 	RemoveConsumer(ouroboros.ConnectionId)
 	FindConsumer(ouroboros.ConnectionId) Consumer
@@ -4311,16 +4312,29 @@ func (m *Mempool) removeByHash(
 // evicted. The block is taken to be at the current slot; until the ledger
 // applies it, the removed transactions stay settled (see settledTx).
 func (m *Mempool) RemoveTxsByHash(hashes []string) {
-	m.removeTxsByHash(context.Background(), hashes)
-}
-
-func (m *Mempool) removeTxsByHash(ctx context.Context, hashes []string) {
-	if len(hashes) == 0 {
-		return
-	}
 	var slot uint64
 	if m.config.CurrentSlotFunc != nil {
 		slot = m.config.CurrentSlotFunc()
+	}
+	m.removeTxsConfirmedAt(context.Background(), slot, hashes)
+}
+
+// RemoveTxsConfirmedAt is RemoveTxsByHash for a confirming block whose slot
+// the caller knows, such as a block this node forged. The removed
+// transactions stay settled, and the snapshot from before their removal is
+// reported, until the ledger applies a block at that slot; the current slot
+// can be past the block's, and would hold them until a later block.
+func (m *Mempool) RemoveTxsConfirmedAt(slot uint64, hashes []string) {
+	m.removeTxsConfirmedAt(context.Background(), slot, hashes)
+}
+
+func (m *Mempool) removeTxsConfirmedAt(
+	ctx context.Context,
+	slot uint64,
+	hashes []string,
+) {
+	if len(hashes) == 0 {
+		return
 	}
 	slots := make(map[string]uint64, len(hashes))
 	for _, h := range hashes {

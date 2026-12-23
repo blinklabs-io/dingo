@@ -273,3 +273,33 @@ func TestSnapshotEmptyPoolLedgerPublicationSignalsTipMove(t *testing.T) {
 		}
 	})
 }
+
+// A forged block is removed from the pool at its own slot, not the current
+// one: once the ledger applies it, the held snapshot is released, though
+// the clock has moved past the block's slot.
+func TestSnapshotForgedBlockReleasedAtItsSlot(t *testing.T) {
+	t.Parallel()
+	forBothPools(t, func(t *testing.T, useDAG bool) {
+		f := newLedgerLagFixture(t, useDAG, func() uint64 { return 101 })
+		ctx := context.Background()
+		parentHash := f.parent.Hash().String()
+		childHash := f.child.Hash().String()
+		block := blockCarryingTxs(t, 100, f.parentRaw)
+
+		f.m.RemoveTxsConfirmedAt(100, []string{parentHash})
+		snapshot, hashes := f.m.SnapshotHashes()
+		require.Equal(t, uint64(99), snapshot.Tip.Point.Slot)
+		require.Equal(t, []string{parentHash, childHash}, hashes)
+
+		f.m.noteChainUpdate(chainUpdate(chain.ChainBlockEvent{
+			Point: ocommon.Point{Slot: 100},
+			Block: block,
+		}))
+		f.v.applyBlock(100, f.parent)
+		require.NoError(t, f.m.rebuildAfterChainUpdate(ctx))
+		require.False(t, f.m.chainSyncPending())
+		snapshot, hashes = f.m.SnapshotHashes()
+		require.Equal(t, uint64(100), snapshot.Tip.Point.Slot)
+		require.Equal(t, []string{childHash}, hashes)
+	})
+}
