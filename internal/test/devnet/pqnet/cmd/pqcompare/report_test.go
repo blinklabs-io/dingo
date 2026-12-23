@@ -409,3 +409,34 @@ func TestReportShowsConsensusAndVRFBytes(t *testing.T) {
 	requireRow(t, report, "| consensus |", "vrf-free", "vrf")
 	requireRow(t, report, "| VRF bytes in header (key, output, proof) |", "| 0 | 20270 |")
 }
+
+// stdouttrace 1.48 writes each attribute as a one-key object rather than a
+// Key/Value pair; a run traced by either exporter must load the same way.
+func TestLoadRunReadsSingleKeySpanAttributes(t *testing.T) {
+	t.Parallel()
+	dir := writeRun(t, false, 800)
+	t0 := time.Date(2026, 1, 1, 0, 1, 0, 0, time.UTC)
+	data, err := json.Marshal(map[string]any{
+		"Name":      "observation.finalize",
+		"StartTime": t0.Format(time.RFC3339Nano),
+		"EndTime":   t0.Format(time.RFC3339Nano),
+		"Attributes": []map[string]any{
+			{"observation.complete": true},
+			{"observation.recording_failures": "0"},
+			{"observation.export_failures": "0"},
+		},
+	})
+	require.NoError(t, err)
+	path := filepath.Join(dir, "logs", "pool1.out")
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
+	require.NoError(t, err)
+	_, err = f.Write(append(data, '\n'))
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+
+	r, err := loadRun(dir)
+	require.NoError(t, err)
+	for _, n := range r.nodes {
+		require.Truef(t, traceComplete(n), "%s trace not complete", n.name)
+	}
+}

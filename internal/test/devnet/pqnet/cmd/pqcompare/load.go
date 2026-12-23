@@ -248,17 +248,12 @@ type record struct {
 	Name       string    `json:"Name"`
 	StartTime  time.Time `json:"StartTime"`
 	EndTime    time.Time `json:"EndTime"`
-	Attributes []struct {
-		Key   string `json:"Key"`
-		Value struct {
-			Value any `json:"Value"`
-		} `json:"Value"`
-	} `json:"Attributes"`
-	Msg   string `json:"msg"`
-	Level string `json:"level"`
-	Time  string `json:"time"`
-	Slot  any    `json:"slot"`
-	EbTxs any    `json:"eb_txs"`
+	Attributes spanAttrs `json:"Attributes"`
+	Msg        string    `json:"msg"`
+	Level      string    `json:"level"`
+	Time       string    `json:"time"`
+	Slot       any       `json:"slot"`
+	EbTxs      any       `json:"eb_txs"`
 	// CertificateBytes is on the quorum log line.
 	CertificateBytes any `json:"certificate_bytes"`
 }
@@ -293,6 +288,40 @@ var keptSpans = map[string]bool{
 	"block.body.send_call": true, "block.apply": true, "block.commit": true,
 	"block.rollback.send_call": true, "ledger.rollback.attempt": true,
 	"observation.finalize": true, "mempool.mutation": true,
+}
+
+// spanAttrs reads a span's attribute list in either stdouttrace layout:
+// {"Key":k,"Value":{"Type":t,"Value":v}} before 1.48, {k:v} from 1.48.
+type spanAttrs map[string]any
+
+func (a *spanAttrs) UnmarshalJSON(data []byte) error {
+	var list []map[string]json.RawMessage
+	if err := json.Unmarshal(data, &list); err != nil {
+		return err
+	}
+	out := make(spanAttrs, len(list))
+	for _, item := range list {
+		if rawKey, ok := item["Key"]; ok && len(item) == 2 {
+			var key string
+			var val struct {
+				Value any `json:"Value"`
+			}
+			if json.Unmarshal(rawKey, &key) == nil &&
+				json.Unmarshal(item["Value"], &val) == nil {
+				out[key] = val.Value
+				continue
+			}
+		}
+		for k, raw := range item {
+			var v any
+			if err := json.Unmarshal(raw, &v); err != nil {
+				return err
+			}
+			out[k] = v
+		}
+	}
+	*a = out
+	return nil
 }
 
 func attrString(v any) string {
@@ -383,8 +412,8 @@ func loadNode(root *os.Root, name, path string) (*node, error) {
 			name: rec.Name, start: rec.StartTime, end: rec.EndTime,
 			attrs: make(map[string]string, len(rec.Attributes)),
 		}
-		for _, a := range rec.Attributes {
-			s.attrs[a.Key] = attrString(a.Value.Value)
+		for k, v := range rec.Attributes {
+			s.attrs[k] = attrString(v)
 		}
 		if rec.Name == "observation.finalize" {
 			n.finalize = &s
