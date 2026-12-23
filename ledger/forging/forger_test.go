@@ -3521,10 +3521,15 @@ type forgerTestLeiosChecker struct {
 }
 
 type forgerTestConfirmedTxRemover struct {
+	slots  []uint64
 	hashes []string
 }
 
-func (r *forgerTestConfirmedTxRemover) RemoveTxsByHash(hashes []string) {
+func (r *forgerTestConfirmedTxRemover) RemoveTxsConfirmedAt(
+	slot uint64,
+	hashes []string,
+) {
+	r.slots = append(r.slots, slot)
 	r.hashes = append(r.hashes, hashes...)
 }
 
@@ -3557,6 +3562,7 @@ func TestCheckAndForgeProductionRemovesConfirmedTransactions(t *testing.T) {
 
 	require.NoError(t, forger.checkAndForgeProduction(context.Background()))
 	require.Equal(t, []string{tx.Hash().String()}, remover.hashes)
+	require.Equal(t, []uint64{block.SlotNumber()}, remover.slots)
 }
 
 func TestCheckAndForgeProductionUsesRetainedReconnectFrontier(t *testing.T) {

@@ -65,6 +65,7 @@ type Pool interface {
 	CapacityBytes() int64
 	RemoveTransaction(txHash string)
 	RemoveTxsByHash(hashes []string)
+	RemoveTxsConfirmedAt(slot uint64, hashes []string)
 	AddConsumer(connId ouroboros.ConnectionId) RelayConsumer
 	RemoveConsumer(connId ouroboros.ConnectionId)
 	Consumer(connId ouroboros.ConnectionId) RelayConsumer

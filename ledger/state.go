@@ -1508,9 +1508,10 @@ type PendingTransaction struct {
 // MempoolProvider provides pending transactions without exposing mempool DTOs.
 type MempoolProvider interface {
 	Transactions() []PendingTransaction
-	// RemoveTxsByHash removes confirmed transactions without cascading to
-	// chained descendants, which remain valid against the updated ledger.
-	RemoveTxsByHash(hashes []string)
+	// RemoveTxsConfirmedAt removes the transactions a block at slot
+	// confirmed, without cascading to chained descendants, which remain
+	// valid against the updated ledger.
+	RemoveTxsConfirmedAt(slot uint64, hashes []string)
 }
 
 // resyncCoalesceRecord tracks when a connection's resync request was last
@@ -18372,7 +18373,10 @@ func (ls *LedgerState) forgeBlock() {
 	// rebuild cycle.
 	if mempool := ls.mempoolProvider(); mempool != nil &&
 		len(includedTxHashes) > 0 {
-		mempool.RemoveTxsByHash(includedTxHashes)
+		mempool.RemoveTxsConfirmedAt(
+			ledgerBlock.SlotNumber(),
+			includedTxHashes,
+		)
 	}
 
 	// Wake chainsync server iterators so connected peers discover
