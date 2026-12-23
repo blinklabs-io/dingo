@@ -112,6 +112,33 @@ func (ls *LedgerState) queryShelleyGetProposals(
 	return []any{ret}, nil
 }
 
+// ledgerProposalsReply re-encodes queryShelleyGetProposals' reply with the
+// ledger's list header rule: ProposalsResult encodes as a Go slice, with a
+// definite-length header at any size, where the ledger writes more than 23
+// proposals indefinite-length.
+func ledgerProposalsReply(reply any, err error) (any, error) {
+	if err != nil {
+		return nil, err
+	}
+	wrapped, ok := reply.([]any)
+	if !ok || len(wrapped) != 1 {
+		return nil, fmt.Errorf("GetProposals answered %T", reply)
+	}
+	proposals, ok := wrapped[0].(olocalstatequery.ProposalsResult)
+	if !ok {
+		return nil, fmt.Errorf("GetProposals answered %T", wrapped[0])
+	}
+	items := make([][]byte, 0, len(proposals))
+	for _, proposal := range proposals {
+		enc, err := proposal.MarshalCBOR()
+		if err != nil {
+			return nil, fmt.Errorf("encode governance action state: %w", err)
+		}
+		items = append(items, enc)
+	}
+	return []any{cbor.RawMessage(encodeLedgerList(items))}, nil
+}
+
 // proposalsEpoch returns the epoch holding the query point: the epoch of the
 // pinned slot, or the epoch at the tip of the read transaction.
 func (ls *LedgerState) proposalsEpoch(

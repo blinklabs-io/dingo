@@ -1019,11 +1019,15 @@ type LedgerStateConfig struct {
 	// MaxConcurrentEvaluations bounds transaction evaluations running at
 	// once across every API front end. Zero, the default, is unlimited.
 	MaxConcurrentEvaluations int
-	PromRegistry             prometheus.Registerer
-	Logger                   *slog.Logger
-	Database                 *database.Database
-	ChainManager             *chain.ChainManager
-	EventBus                 *event.EventBus
+	// MempoolCapacity is the mempool's configured capacity in bytes. It sizes
+	// the signature result cache so that pending transactions stay cached;
+	// zero keeps the minimum size.
+	MempoolCapacity int64
+	PromRegistry    prometheus.Registerer
+	Logger          *slog.Logger
+	Database        *database.Database
+	ChainManager    *chain.ChainManager
+	EventBus        *event.EventBus
 	// UtxoSet is the live UTxO set, the only copy of it: the metadata store
 	// keeps no utxo rows, validation reads only the set, rollbacks roll the
 	// set back from its own journal, and UTxO stake is read from the set.
@@ -2585,7 +2589,7 @@ func NewLedgerState(cfg LedgerStateConfig) (*LedgerState, error) {
 		db:                 cfg.Database,
 		chain:              cfg.ChainManager.PrimaryChain(),
 		epochNonceHexCache: make(map[uint64]epochNonceHexCacheEntry),
-		sigResults:         eras.NewSignatureResultCache(),
+		sigResults:         eras.NewSignatureResultCache(cfg.MempoolCapacity),
 		validationEnabled:  cfg.ValidateHistorical,
 		plutusEvalCtxCache: eras.NewPlutusEvalContextCache(),
 		phase2Results:      eras.NewPhase2ResultCache(),
@@ -14641,6 +14645,16 @@ func (ls *LedgerState) persistedMaxBlockSize() uint64 {
 	ls.persistedBlockSize = size
 	ls.persistedBlockSizeLoaded = true
 	return size
+}
+
+// PreverifyTransactionSignatures verifies tx's witness signatures into the
+// signature result cache, so that a later validation of tx only looks the
+// outcome up. It reads no ledger state, rejects nothing, and is safe to call
+// concurrently, including during a validation session.
+func (ls *LedgerState) PreverifyTransactionSignatures(tx lcommon.Transaction) {
+	if ls.sigResults != nil {
+		ls.sigResults.Verify(tx)
+	}
 }
 
 // SignatureResultCache returns the cache of witness signature verification

@@ -25,6 +25,7 @@ import (
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/ledger/leios"
+	hostplugin "github.com/blinklabs-io/dingo/plugin"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -114,9 +115,14 @@ func (n *Node) ledgerStateConfigBase() ledger.LedgerStateConfig {
 		),
 		PromRegistry:       n.config.promRegistry,
 		ValidateHistorical: n.config.validateHistorical,
-		EnableDijkstra:     n.config.experimentalDijkstraEnabled(),
-		LeiosStorage:       n.config.leiosRuntimeEnabled(),
-		StartInDijkstra:    n.config.startEra.IsDijkstra(),
+		// The configured capacity, which a quorum-gated Leios mempool can
+		// grow to.
+		MempoolCapacity: pluginInt64(
+			n.config.pluginSelections[hostplugin.CapabilityMempool].Config["capacity"],
+		),
+		EnableDijkstra:  n.config.experimentalDijkstraEnabled(),
+		LeiosStorage:    n.config.leiosRuntimeEnabled(),
+		StartInDijkstra: n.config.startEra.IsDijkstra(),
 		// Parallel block-decode pipeline for the chainsync replay loop
 		// (phase 1 of the pipeline). Not consensus-affecting; off by default.
 		BlockPipelineEnabled: n.config.blockPipelineEnabled,
