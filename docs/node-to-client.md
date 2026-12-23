@@ -23,6 +23,12 @@ monitoring and other queries too.
 | `DebugNewEpochState` | Returns the whole ledger state in the node's encoding, which Dingo does not keep. |
 | `DebugEpochState` | Same. |
 
+These are unsupported by design. Answering them would mean rebuilding the
+node's whole in-memory ledger state from Dingo's database and keeping that
+encoding in step with every cardano-node release; on mainnet the reply runs to
+gigabytes. Clients that need ledger data should use the specific queries
+instead.
+
 Ogmios v7 sends `DebugNewEpochState` for `queryLedgerState/dump` and
 `queryLedgerState/rewardsProvenance`. With Ogmios attached to Dingo over
 node-to-client, either method closes Ogmios's connection to Dingo, and the
