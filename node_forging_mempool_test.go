@@ -18,6 +18,8 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/dingo/mempool"
+	gledger "github.com/blinklabs-io/gouroboros/ledger"
+	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/stretchr/testify/require"
 )
 
@@ -38,6 +40,15 @@ func (s *orderedMempoolSource) BlockCandidates() []mempool.MempoolTransaction {
 
 func (s *orderedMempoolSource) RemoveTxsConfirmedAt(uint64, []string) {}
 
+type decodedMempoolSource struct {
+	orderedMempoolSource
+	decoded gledger.Transaction
+}
+
+func (s *decodedMempoolSource) BlockCandidatesForForging() ([]mempool.MempoolTransaction, []gledger.Transaction) {
+	return s.candidates, []gledger.Transaction{s.decoded}
+}
+
 func TestForgingAdaptersUseBlockCandidateOrder(t *testing.T) {
 	t.Parallel()
 	first := mempool.MempoolTransaction{Hash: "aa", Cbor: []byte{0x01}, Type: 6}
@@ -54,4 +65,18 @@ func TestForgingAdaptersUseBlockCandidateOrder(t *testing.T) {
 	ledgerTxs := (&ledgerMempoolAdapter{source: source}).Transactions()
 	require.Len(t, ledgerTxs, 2)
 	require.Equal(t, []string{"bb", "aa"}, []string{ledgerTxs[0].Hash, ledgerTxs[1].Hash})
+}
+
+func TestForgingAdapterCarriesFeeDensityDecode(t *testing.T) {
+	t.Parallel()
+	decoded := &conway.ConwayTransaction{}
+	source := &decodedMempoolSource{
+		orderedMempoolSource: orderedMempoolSource{
+			candidates: []mempool.MempoolTransaction{{Hash: "aa", Cbor: []byte{0x01}, Type: 6}},
+		},
+		decoded: decoded,
+	}
+	txs := (&forgingMempoolAdapter{source: source}).Transactions()
+	require.Len(t, txs, 1)
+	require.Same(t, decoded, txs[0].Decoded)
 }

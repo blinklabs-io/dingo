@@ -328,6 +328,20 @@ func TestBlockCandidatesFollowSelectionPolicy(t *testing.T) {
 				t, tc.want, selectionHashes(candidates),
 				"%s selection %q", name, tc.selection,
 			)
+			forgeCandidates, decoded := pool.(interface {
+				BlockCandidatesForForging() ([]MempoolTransaction, []gledger.Transaction)
+			}).BlockCandidatesForForging()
+			require.Equal(t, selectionHashes(candidates), selectionHashes(forgeCandidates))
+			if tc.selection == SelectionFeeDensity {
+				require.Len(t, decoded, len(forgeCandidates))
+				for i := range decoded {
+					require.NotNil(t, decoded[i])
+					require.Equal(t, forgeCandidates[i].Cbor, decoded[i].Cbor())
+					require.Equal(t, int(forgeCandidates[i].Type), decoded[i].Type())
+				}
+			} else {
+				require.Nil(t, decoded)
+			}
 		}
 	}
 }

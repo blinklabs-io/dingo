@@ -681,6 +681,49 @@ func bodyBudgetEncodedSize(
 	return size
 }
 
+func TestBuildBlockReusesDecodedCandidateWithoutChangingBytes(t *testing.T) {
+	t.Parallel()
+	credentials := setupTestCredentials(t)
+	tx := bodyBudgetTransaction(t, eraConway, 0, true)
+	build := func(candidate MempoolTransaction) []byte {
+		t.Helper()
+		builder := setupCredentialValidationBuilder(t, credentials)
+		builder.mempool = &mockMempool{transactions: []MempoolTransaction{candidate}}
+		_, encoded, err := builder.BuildBlock(context.Background(), 1001, 0)
+		require.NoError(t, err)
+		return encoded
+	}
+	baseline := build(tx)
+	decoded, err := decodeMempoolTx(tx)
+	require.NoError(t, err)
+	tx.Decoded = decoded
+	validator := &mockTxValidator{}
+	builder := setupCredentialValidationBuilder(t, credentials)
+	builder.txValidator = validator
+	builder.mempool = &mockMempool{transactions: []MempoolTransaction{tx}}
+	_, encoded, err := builder.BuildBlock(context.Background(), 1001, 0)
+	require.NoError(t, err)
+	require.Same(t, decoded, validator.seen)
+	require.Equal(t, baseline, encoded)
+	other := bodyBudgetTransaction(t, eraConway, 1, true)
+	tx.Decoded, err = decodeMempoolTx(other)
+	require.NoError(t, err)
+	validator = &mockTxValidator{}
+	builder = setupCredentialValidationBuilder(t, credentials)
+	builder.txValidator = validator
+	builder.mempool = &mockMempool{transactions: []MempoolTransaction{tx}}
+	_, encoded, err = builder.BuildBlock(context.Background(), 1001, 0)
+	require.NoError(t, err)
+	require.NotSame(t, tx.Decoded, validator.seen)
+	require.Equal(t, baseline, encoded)
+	wrongType := tx
+	wrongType.Type = uint(ledger.TxTypeShelley)
+	wrongType.Decoded = decoded
+	withoutDecoded := wrongType
+	withoutDecoded.Decoded = nil
+	require.Equal(t, build(withoutDecoded), build(wrongType))
+}
+
 func TestBuildBlockEncodedBodyBudget(t *testing.T) {
 	credentials := setupTestCredentials(t)
 	for _, era := range []eraKind{
@@ -3436,9 +3479,11 @@ func TestBuildBlockExcludesTransactionWhoseExactAssembledBodyExceedsLimit(
 // transactions whose hashes appear in the rejectHashes set.
 type mockTxValidator struct {
 	rejectHashes map[string]struct{}
+	seen         ledger.Transaction
 }
 
 func (v *mockTxValidator) ValidateTx(tx ledger.Transaction) error {
+	v.seen = tx
 	if _, reject := v.rejectHashes[tx.Hash().String()]; reject {
 		return errors.New("transaction no longer valid")
 	}
