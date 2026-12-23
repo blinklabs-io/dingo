@@ -312,13 +312,15 @@ func (u *Utxorpc) rolledBackBlocks(
 	hash := append([]byte(nil), startHash...)
 	var blocks []models.Block
 	// A rollback is at most k blocks deep, so the point sits at depth <= k:
-	// k+1 blocks are read counting the tip, and none beyond that.
+	// k blocks are read, and the pass after them meets the point.
 	maxWalkBlocks := max(u.config.LedgerState.SecurityParam(), 0) + 1
 	for range maxWalkBlocks {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if len(hash) == 0 {
+		// The rollback point's own block is not undone, so it is not read:
+		// its body may have expired while the orphaned blocks have not.
+		if len(hash) == 0 || bytes.Equal(hash, rollbackPoint.Hash) {
 			return blocks, nil
 		}
 		// The blocks being undone were just rolled back, so they are no

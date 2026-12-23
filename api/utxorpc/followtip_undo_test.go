@@ -21,6 +21,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/types"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
@@ -205,4 +206,34 @@ func TestConnect_FollowTipUnavailableOrphanResets(t *testing.T) {
 	require.NotNil(t, reset, "expected reset, got %T", msg.GetAction())
 	require.Equal(t, blocks[last-2].Hash, reset.GetHash())
 	requireFollowTipApply(t, stream, blocks[last-1])
+}
+
+// The rollback point's own block is never read: a point whose body has
+// expired still has its orphaned blocks undone.
+func TestConnect_FollowTipUndoesWithExpiredRollbackPoint(t *testing.T) {
+	t.Parallel()
+
+	blocks := loadTestChainBlocks(t, followTipUndoBlocks)
+	h := newUtxorpcConnectHarness(t, utxorpcHarnessOptions{blocks: blocks})
+	last := len(blocks) - 1
+	h.U.config.LedgerState = &watchTxLedgerStateProbe{
+		UtxorpcLedgerState: h.LS,
+		blockByHash: func(hash []byte) (models.Block, error) {
+			if string(hash) == string(blocks[last-1].Hash) {
+				return models.Block{}, types.ErrHistoryExpired
+			}
+			return h.LS.BlockByHashIncludingRolledBack(
+				context.Background(), hash,
+			)
+		},
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	stream := followTipUndoStream(t, ctx, h, blocks[last-2])
+	requireFollowTipApply(t, stream, blocks[last-1])
+	requireFollowTipApply(t, stream, blocks[last])
+
+	rollbackAndReadd(t, h, blocks[last-1], blocks[last])
+	requireFollowTipUndo(t, stream, blocks[last])
+	requireFollowTipApply(t, stream, blocks[last])
 }
