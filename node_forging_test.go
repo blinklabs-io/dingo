@@ -1058,7 +1058,7 @@ func (s testMempoolTransactionSource) Transactions() []mempool.MempoolTransactio
 	return s.txs
 }
 
-func (s testMempoolTransactionSource) RemoveTxsByHash(_ []string) {}
+func (s testMempoolTransactionSource) RemoveTxsConfirmedAt(uint64, []string) {}
 
 type testLeiosParentChain struct {
 	tip   ochainsync.Tip

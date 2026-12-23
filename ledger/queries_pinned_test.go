@@ -1888,8 +1888,9 @@ func TestQuery_PinnedPointReachesDRepStateAndProposals(t *testing.T) {
 		at,
 	)
 	require.NoError(t, err)
-	proposals, ok := result.([]any)[0].(olocalstatequery.ProposalsResult)
-	require.True(t, ok)
+	var proposals olocalstatequery.ProposalsResult
+	_, err = cbor.Decode(encodeReply(t, result), &proposals)
+	require.NoError(t, err)
 	require.Empty(t, proposals)
 }
 

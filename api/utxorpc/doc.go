@@ -36,6 +36,18 @@
 // output encoding, never a re-encoding. Because a v1beta response carries
 // stored bytes twice, MaxResponseBytes charges them twice for v1beta.
 //
+// # FollowTip
+//
+// FollowTip opens with a reset to the point it follows from, then sends an
+// apply per block, as cardano-node does. A rollback is an undo per orphaned
+// block, newest first, each carrying the block as its apply did, then the
+// applies of the new chain. The orphaned blocks are read back as WatchTx reads
+// them, so a rollback deeper than the security parameter, or one whose blocks
+// are no longer retained, cannot be undone: it is then a single reset to the
+// rollback point, with no undo before it. A rollback below the stream's start,
+// or to the client's current position, is also a reset, since there is no
+// block the client holds to undo.
+//
 // # Plutus data
 //
 // Every method that returns parsed Plutus data (datums, redeemer payloads)

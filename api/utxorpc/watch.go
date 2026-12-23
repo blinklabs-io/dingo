@@ -255,7 +255,7 @@ func (s *watchServiceServer) watchTxFetchRollbackUndoFromBlocks(
 		}
 	}()
 
-	blocks, err := s.watchTxRollbackBlocks(ctx, startHash, rollbackPoint)
+	blocks, err := s.utxorpc.rolledBackBlocks(ctx, startHash, rollbackPoint)
 	if err != nil {
 		return nil, err
 	}
@@ -265,7 +265,10 @@ func (s *watchServiceServer) watchTxFetchRollbackUndoFromBlocks(
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		transactions, err := s.utxorpc.config.LedgerState.BlockTransactions(ctx, block)
+		transactions, err := s.utxorpc.config.LedgerState.BlockTransactions(
+			ctx,
+			block,
+		)
 		if err != nil {
 			return nil, s.utxorpc.historyExpiredError(err)
 		}
@@ -292,9 +295,16 @@ func (s *watchServiceServer) watchTxFetchRollbackUndoFromBlocks(
 	return out, nil
 }
 
-// watchTxRollbackBlocks returns the blocks from startHash back to, and not
-// including, rollbackPoint, newest first.
-func (s *watchServiceServer) watchTxRollbackBlocks(
+// errRollbackWalkExceeded reports a rollback walk that read more blocks than
+// a rollback can undo without reaching its point.
+var errRollbackWalkExceeded = errors.New("rollback fetch exceeded")
+
+// rolledBackBlocks returns the blocks from startHash back to, and not
+// including, rollbackPoint, newest first. The walk also ends, without an
+// error, at the first block at or before the rollback slot that is not the
+// rollback point, so a caller that needs the walk to have reached the point
+// must check the oldest block's PrevHash.
+func (u *Utxorpc) rolledBackBlocks(
 	ctx context.Context,
 	startHash []byte,
 	rollbackPoint ocommon.Point,
@@ -302,19 +312,21 @@ func (s *watchServiceServer) watchTxRollbackBlocks(
 	hash := append([]byte(nil), startHash...)
 	var blocks []models.Block
 	// A rollback is at most k blocks deep, so the point sits at depth <= k:
-	// k+1 blocks are read counting the tip, and none beyond that.
-	maxWalkBlocks := max(s.utxorpc.config.LedgerState.SecurityParam(), 0) + 1
+	// k blocks are read, and the pass after them meets the point.
+	maxWalkBlocks := max(u.config.LedgerState.SecurityParam(), 0) + 1
 	for range maxWalkBlocks {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if len(hash) == 0 {
+		// The rollback point's own block is not undone, so it is not read:
+		// its body may have expired while the orphaned blocks have not.
+		if len(hash) == 0 || bytes.Equal(hash, rollbackPoint.Hash) {
 			return blocks, nil
 		}
 		// The blocks being undone were just rolled back, so they are no
 		// longer in the database; the lookup also reads the chain
 		// manager's cache of rolled-back blocks.
-		block, err := s.utxorpc.config.LedgerState.BlockByHashIncludingRolledBack(
+		block, err := u.config.LedgerState.BlockByHashIncludingRolledBack(
 			ctx,
 			hash,
 		)
@@ -330,7 +342,7 @@ func (s *watchServiceServer) watchTxRollbackBlocks(
 					err,
 				)
 			}
-			return nil, s.utxorpc.historyExpiredError(err)
+			return nil, u.historyExpiredError(err)
 		}
 		if pointsEqual(
 			ocommon.NewPoint(block.Slot, block.Hash),
@@ -349,7 +361,11 @@ func (s *watchServiceServer) watchTxRollbackBlocks(
 		blocks = append(blocks, block)
 		hash = append([]byte(nil), block.PrevHash...)
 	}
-	return nil, fmt.Errorf("rollback fetch exceeded %d blocks", maxWalkBlocks)
+	return nil, fmt.Errorf(
+		"%w %d blocks",
+		errRollbackWalkExceeded,
+		maxWalkBlocks,
+	)
 }
 
 // watchServiceServer implements the WatchService API
@@ -405,7 +421,12 @@ func (s *watchServiceServer) WatchTx(
 	var predTree *txPredicateNode
 	if predicate != nil {
 		remaining := s.utxorpc.predicateNodeBudget()
-		if !predicateProtoWithinBudget(predicate, isNilPtr[watch.TxPredicate], &remaining, 0) {
+		if !predicateProtoWithinBudget(
+			predicate,
+			isNilPtr[watch.TxPredicate],
+			&remaining,
+			0,
+		) {
 			return predicateBudgetError(s.utxorpc.config.MaxPredicateNodes)
 		}
 		predTree = txPredicateFromWatch(predicate)

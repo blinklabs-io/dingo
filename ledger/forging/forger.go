@@ -480,7 +480,9 @@ type SiblingBlockAdopter interface {
 // ConfirmedTxRemover removes transactions after the block containing them has
 // been adopted locally.
 type ConfirmedTxRemover interface {
-	RemoveTxsByHash(hashes []string)
+	// RemoveTxsConfirmedAt removes the transactions the block at slot
+	// confirmed.
+	RemoveTxsConfirmedAt(slot uint64, hashes []string)
 }
 
 // BlockForgedObserver observes blocks after they are successfully built and
@@ -2546,7 +2548,7 @@ func (f *BlockForger) checkAndForgeProduction(
 			hashes = append(hashes, tx.Hash().String())
 		}
 		if len(hashes) > 0 {
-			f.confirmedTxs.RemoveTxsByHash(hashes)
+			f.confirmedTxs.RemoveTxsConfirmedAt(block.SlotNumber(), hashes)
 		}
 	}
 
@@ -5736,8 +5738,13 @@ func buildLeiosEB(
 }
 
 func validLeiosTransactionHash(hash string) bool {
-	raw, err := hex.DecodeString(hash)
-	return err == nil && len(raw) == 32
+	if len(hash) != 64 {
+		return false
+	}
+	// The decoded bytes are discarded; keep them on the stack.
+	var raw [32]byte
+	_, err := hex.Decode(raw[:], []byte(hash))
+	return err == nil
 }
 
 func validLeiosTransactionReference(tx MempoolTransaction) bool {

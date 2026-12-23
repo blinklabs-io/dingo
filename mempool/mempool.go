@@ -22,6 +22,7 @@ import (
 	"iter"
 	"log/slog"
 	"maps"
+	"runtime"
 	"slices"
 	"sort"
 	"sync"
@@ -42,6 +43,7 @@ import (
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
+	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"go.opentelemetry.io/otel/attribute"
@@ -165,6 +167,7 @@ type Service interface {
 	TransactionHashes(maxItems int) ([]string, int)
 	RemoveTransaction(string)
 	RemoveTxsByHash([]string)
+	RemoveTxsConfirmedAt(slot uint64, hashes []string)
 	NewConsumer(ouroboros.ConnectionId) Consumer
 	RemoveConsumer(ouroboros.ConnectionId)
 	FindConsumer(ouroboros.ConnectionId) Consumer
@@ -281,6 +284,13 @@ type MempoolTxValidationSessionProvider interface {
 		stillCurrent func() bool,
 		commitIfCurrent func(func() error) (bool, error),
 	) error) error
+}
+
+// SignaturePreverifier optionally verifies a transaction's witness signatures
+// ahead of its ledger validation and remembers the outcome, which validation
+// then applies. It reads no ledger state and is safe for concurrent use.
+type SignaturePreverifier interface {
+	PreverifyTransactionSignatures(gledger.Transaction)
 }
 
 // TxSizeLimitProvider optionally reports the MaxTxSize ledger validation
@@ -446,6 +456,18 @@ type Mempool struct {
 	mutationJournal []mempoolMutation
 	journalActive   bool
 	journalOverflow bool
+
+	// syncedTip is the applied tip the pool was last judged against, and
+	// chainTarget the point of the latest chain update. held is the snapshot
+	// reported while a chain update's confirmations wait for the ledger. All
+	// are guarded by the pool lock; see snapshot.go.
+	syncedTip       ochainsync.Tip
+	haveSyncedTip   bool
+	chainTarget     ocommon.Point
+	haveChainTarget bool
+	held            *heldSnapshot
+	snapshotMu      sync.Mutex
+	snapshotChanged chan struct{}
 }
 
 type mempoolMutation struct {
@@ -1445,7 +1467,14 @@ func (m *Mempool) Start(ctx context.Context) error {
 				event.EventQueueSize,
 			)
 		}
-		m.workerWG.Add(2)
+		// Recorded before the worker that follows the ledger starts, so a tip
+		// the ledger publishes before that worker runs is still a move.
+		m.noteEmptyPoolTipLocked()
+		published, _ := m.validator.(TxValidationSettledProvider)
+		if _, ok := m.validator.(AppliedTipProvider); !ok {
+			published = nil
+		}
+		m.workerWG.Add(3)
 		go func() {
 			defer m.workerWG.Done()
 			m.processChainEvents(workerCtx, chainUpdateSubId, chainUpdateChan)
@@ -1453,6 +1482,10 @@ func (m *Mempool) Start(ctx context.Context) error {
 		go func() {
 			defer m.workerWG.Done()
 			m.expireTransactions(workerCtx)
+		}()
+		go func() {
+			defer m.workerWG.Done()
+			m.followAppliedTip(workerCtx, published)
 		}()
 	})
 	return nil
@@ -1769,7 +1802,13 @@ func (m *Mempool) processChainEvents(
 			m.evictConfirmed(ctx)
 		},
 		func() error {
-			return m.rebuildAfterChainUpdate(ctx)
+			if err := m.rebuildAfterChainUpdate(ctx); err != nil {
+				return err
+			}
+			if m.chainSyncPending() {
+				return errChainSyncPending
+			}
+			return nil
 		},
 		func(err error) {
 			if isLedgerSupersededError(err) {
@@ -1806,6 +1845,7 @@ func (m *Mempool) txValidationSettledChan() <-chan struct{} {
 func (m *Mempool) noteChainUpdateContext(ctx context.Context, evt event.Event) {
 	switch data := evt.Data.(type) {
 	case chain.ChainBlockEvent:
+		m.noteChainTarget(data.Point, false)
 		transactions := m.blockTransactions(ctx, data.Block)
 		if len(transactions) == 0 {
 			return
@@ -1824,6 +1864,7 @@ func (m *Mempool) noteChainUpdateContext(ctx context.Context, evt event.Event) {
 			delete(m.pendingUnsettled, hash)
 		}
 	case chain.ChainRollbackEvent:
+		m.noteChainTarget(data.Point, true)
 		var transactions []MempoolTransaction
 		for _, block := range slices.Backward(data.RolledBackBlocks) {
 			for _, tx := range m.blockTransactions(ctx, block) {
@@ -2005,6 +2046,7 @@ func (m *Mempool) rebuildAfterChainUpdate(ctx context.Context) error {
 func isLedgerSupersededError(err error) bool {
 	return errors.Is(err, errValidationSnapshotChanged) ||
 		errors.Is(err, ErrPendingStateMoved) ||
+		errors.Is(err, errChainSyncPending) ||
 		isValidationSuperseded(err)
 }
 
@@ -2406,8 +2448,13 @@ func (m *Mempool) rebuildOverlayAttempt(
 		candidate := newSettledRevalidationCandidate(
 			m.unappliedSettled(settled),
 		)
-		for _, at := range base {
-			m.revalidateAppliedTx(candidate, at, baseTxs[at.hash], validate)
+		for window := range slices.Chunk(base, preverifyWindow) {
+			decoded := m.preverifySignatures(ctx, window, baseTxs)
+			for i, at := range window {
+				m.revalidateDecodedTx(
+					candidate, at, baseTxs[at.hash], decoded[i], validate,
+				)
+			}
 		}
 
 		appliedSeq := startSeq
@@ -2669,6 +2716,9 @@ func (m *Mempool) installRebuild(c rebuildCommit) ([]event.Event, error) {
 		m.dag.rebuild(candidate.overlay.applied)
 	}
 
+	if m.noteSyncedTipLocked() {
+		m.notifySnapshotChanged()
+	}
 	m.notifyHeadroomChangedLocked()
 	m.metrics.txsInMempool.Set(float64(len(candidate.transactions)))
 	m.metrics.mempoolBytes.Set(float64(candidate.sizeBytes))
@@ -2735,10 +2785,81 @@ func catchupBudget(round, pending, deltaCap int) int {
 	return round + (pending+deltaCap-1)/deltaCap + maxRevalidationCatchupRounds
 }
 
+const (
+	// preverifyWindow bounds how many decoded transactions a rebuild holds
+	// ahead of its ordered validation.
+	preverifyWindow = 256
+	// maxPreverifyWorkers matches the bound on Leios candidate preparation.
+	maxPreverifyWorkers = 8
+)
+
+// preverifySignatures decodes the window's transactions and verifies their
+// signatures concurrently, ahead of the ordered validation. It returns the
+// decoded transactions by position, leaving nil where there is none: without a
+// SignaturePreverifier, or for a transaction revalidateDecodedTx must report
+// as missing or undecodable.
+func (m *Mempool) preverifySignatures(
+	ctx context.Context,
+	window []appliedTx,
+	txs map[string]*MempoolTransaction,
+) []gledger.Transaction {
+	decoded := make([]gledger.Transaction, len(window))
+	preverifier, ok := m.validator.(SignaturePreverifier)
+	if !ok {
+		return decoded
+	}
+	var next atomic.Int64
+	var workers sync.WaitGroup
+	for range min(runtime.GOMAXPROCS(0), maxPreverifyWorkers, len(window)) {
+		workers.Go(func() {
+			for ctx.Err() == nil {
+				i := int(next.Add(1) - 1)
+				if i >= len(window) {
+					return
+				}
+				tx := txs[window[i].hash]
+				if tx == nil {
+					continue
+				}
+				// A panic here would end the process. Validation meets the
+				// same transaction and rejects it under its own guard.
+				_ = guardValidation(func() error {
+					tmpTx, err := safedecode.Transaction(window[i].txType, tx.Cbor)
+					if err != nil {
+						return err
+					}
+					decoded[i] = tmpTx
+					preverifier.PreverifyTransactionSignatures(tmpTx)
+					return nil
+				})
+			}
+		})
+	}
+	workers.Wait()
+	return decoded
+}
+
 func (m *Mempool) revalidateAppliedTx(
 	candidate *revalidationCandidate,
 	at appliedTx,
 	tx *MempoolTransaction,
+	validate func(
+		gledger.Transaction,
+		map[utxoref.Key]struct{},
+		map[utxoref.Key]lcommon.Utxo,
+		*utxoref.StateOverlay,
+	) error,
+) {
+	m.revalidateDecodedTx(candidate, at, tx, nil, validate)
+}
+
+// revalidateDecodedTx is revalidateAppliedTx for a transaction that may
+// already be decoded; a nil tmpTx is decoded here.
+func (m *Mempool) revalidateDecodedTx(
+	candidate *revalidationCandidate,
+	at appliedTx,
+	tx *MempoolTransaction,
+	tmpTx gledger.Transaction,
 	validate func(
 		gledger.Transaction,
 		map[utxoref.Key]struct{},
@@ -2761,10 +2882,13 @@ func (m *Mempool) revalidateAppliedTx(
 		)
 		return
 	}
-	tmpTx, err := safedecode.Transaction(at.txType, tx.Cbor)
-	if err != nil {
-		candidate.reject(at, tx, fmt.Errorf("decode transaction: %w", err))
-		return
+	if tmpTx == nil {
+		var err error
+		tmpTx, err = safedecode.Transaction(at.txType, tx.Cbor)
+		if err != nil {
+			candidate.reject(at, tx, fmt.Errorf("decode transaction: %w", err))
+			return
+		}
 	}
 	// validate converts a panic into an error itself, in rebuildOverlayAttempt,
 	// where it can tell a panic after cancellation from a rejection.
@@ -3456,6 +3580,9 @@ func (m *Mempool) addTransactionAttempt(
 				m.consumersMutex.Unlock()
 				m.Unlock()
 			}()
+			if m.syncedTipStaleLocked() {
+				return ErrPendingStateMoved
+			}
 			if needsEviction {
 				evictedEvents = m.evictOldestLocked(targetBytes, observations)
 			}
@@ -3478,6 +3605,10 @@ func (m *Mempool) addTransactionAttempt(
 				Seq:                   m.nextSeq,
 			}
 			m.nextSeq++
+			if len(m.transactions) == 0 && m.held == nil &&
+				m.noteSyncedTipLocked() {
+				m.notifySnapshotChanged()
+			}
 			m.transactions = append(m.transactions, tx)
 			m.txByHash[txHash] = tx
 			m.addresses.add(tx)
@@ -4181,16 +4312,29 @@ func (m *Mempool) removeByHash(
 // evicted. The block is taken to be at the current slot; until the ledger
 // applies it, the removed transactions stay settled (see settledTx).
 func (m *Mempool) RemoveTxsByHash(hashes []string) {
-	m.removeTxsByHash(context.Background(), hashes)
-}
-
-func (m *Mempool) removeTxsByHash(ctx context.Context, hashes []string) {
-	if len(hashes) == 0 {
-		return
-	}
 	var slot uint64
 	if m.config.CurrentSlotFunc != nil {
 		slot = m.config.CurrentSlotFunc()
+	}
+	m.removeTxsConfirmedAt(context.Background(), slot, hashes)
+}
+
+// RemoveTxsConfirmedAt is RemoveTxsByHash for a confirming block whose slot
+// the caller knows, such as a block this node forged. The removed
+// transactions stay settled, and the snapshot from before their removal is
+// reported, until the ledger applies a block at that slot; the current slot
+// can be past the block's, and would hold them until a later block.
+func (m *Mempool) RemoveTxsConfirmedAt(slot uint64, hashes []string) {
+	m.removeTxsConfirmedAt(context.Background(), slot, hashes)
+}
+
+func (m *Mempool) removeTxsConfirmedAt(
+	ctx context.Context,
+	slot uint64,
+	hashes []string,
+) {
+	if len(hashes) == 0 {
+		return
 	}
 	slots := make(map[string]uint64, len(hashes))
 	for _, h := range hashes {
@@ -4337,6 +4481,7 @@ func (m *Mempool) removeConfirmed(
 	)
 	if !m.stopped {
 		settled, unsettled = m.settledChangeLocked(slots, unsettle)
+		m.holdSnapshotForConfirmedLocked(slots)
 	}
 	m.overlay.updateSettled(hashSet, settled, unsettled)
 	removedHashes := make(map[string]struct{}, len(hashSet))

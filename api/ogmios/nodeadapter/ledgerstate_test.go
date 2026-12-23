@@ -318,6 +318,56 @@ func TestOgmiosLedgerStateAcquireAtTheTipOpensLiveAndPinsWhatItFroze(
 	require.Equal(t, ogmios.ChainPoint{Slot: 42, ID: ogmiosTestHash}, point)
 }
 
+// forkedTipBackend has lost the block at slot lost, as after a slot battle.
+type forkedTipBackend struct {
+	*ogmiosTestBackend
+	lost uint64
+}
+
+func (b *forkedTipBackend) AcquireQueryView(
+	ctx context.Context,
+	at ledger.QueryPoint,
+) (ogmiosQueryView, error) {
+	if at.Slot == b.lost {
+		return nil, ledger.ErrPointNotOnChain
+	}
+	return b.ogmiosTestBackend.AcquireQueryView(ctx, at)
+}
+
+// A tip that a rollback takes before it is pinned is not a point the caller
+// asked for, so the state is acquired at the tip that replaced it.
+func TestOgmiosLedgerStateAcquireAtTheTipFollowsARollback(t *testing.T) {
+	t.Parallel()
+	hash := bytesOf(t, ogmiosTestHash)
+	tips := []ocommon.Point{
+		ocommon.NewPoint(42, hash), // read before the rollback
+		ocommon.NewPoint(43, hash),
+		ocommon.NewPoint(43, hash), // the view at the pinned point
+	}
+	backend := newOgmiosTestBackend(nil)
+	backend.newView = func() *ogmiosTestView {
+		tip := tips[0]
+		tips = tips[1:]
+		return &ogmiosTestView{replies: map[string]any{"point": tip}}
+	}
+	states := ogmiosLedgerStates{
+		backend: &forkedTipBackend{ogmiosTestBackend: backend, lost: 42},
+	}
+
+	state, err := states.Acquire(t.Context(), nil)
+	require.NoError(t, err)
+	point, err := state.Point(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, ogmios.ChainPoint{Slot: 43, ID: ogmiosTestHash}, point)
+	state.Close()
+	pinned, released := backend.pins()
+	require.Equal(t, 2, pinned)
+	require.Equal(t, 2, released, "the pin of the lost tip is released too")
+	for i := range 3 {
+		require.Equal(t, 1, backend.view(i).closes(), "view %d", i)
+	}
+}
+
 func TestOgmiosLedgerStateAcquireFailuresAreMappedAndUnpinned(t *testing.T) {
 	t.Parallel()
 	for name, tc := range map[string]struct {

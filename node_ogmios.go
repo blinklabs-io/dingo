@@ -36,6 +36,7 @@ func (n *Node) startOgmiosAPI() (bool, error) {
 		Logger:             n.config.logger,
 		CORSAllowedOrigins: n.config.corsAllowedOrigins,
 		Listen:             n.config.apiListenerFactory,
+		NetworkMagic:       n.config.networkMagic,
 	}
 	// Typed nils would reach the API as non-nil interfaces.
 	if n.mempool != nil {

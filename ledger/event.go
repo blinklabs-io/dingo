@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package events
+package ledger
 
 import (
 	"encoding/json"
@@ -126,16 +126,12 @@ type ChainsyncEvent struct {
 	// InvalidatePeerHeaderHistory removes this point and its dependent suffix
 	// from the ingress owner's observed-header ancestry.
 	InvalidatePeerHeaderHistory func()
-	// historyReplay identifies a buffered event whose history was
-	// recorded before it was detached from the replay queue. It is
-	// unexported so that it is set and read only through Replay and
-	// IsReplay, which any package under ledger/ can call. Code outside
-	// ledger/ cannot import this package, and the importers of ledger
-	// see the same fields as before the type moved here.
-	historyReplay bool
-	BlockNumber   uint64
-	Type          uint // Block or header type ID
-	Rollback      bool // Set to true for a Rollback event
+	// peerHeaderHistoryReplay identifies a buffered event whose history was
+	// recorded before it was detached from the replay queue.
+	peerHeaderHistoryReplay bool
+	BlockNumber             uint64
+	Type                    uint // Block or header type ID
+	Rollback                bool // Set to true for a Rollback event
 	// SessionReopened marks an in-place re-intersect of a live connection. It
 	// carries no header or point: the connection's next rollback opens a new
 	// session, as on a fresh connection, so a rollback to a point our chain
@@ -143,22 +139,9 @@ type ChainsyncEvent struct {
 	SessionReopened bool
 }
 
-// Replay returns a copy of evt marked as a buffered header whose peer
-// history was recorded before the event was detached from the replay queue.
-func Replay(evt ChainsyncEvent) ChainsyncEvent {
-	evt.historyReplay = true
-
-	return evt
-}
-
-// IsReplay reports whether evt was marked by Replay.
-func IsReplay(evt ChainsyncEvent) bool {
-	return evt.historyReplay
-}
-
-// AwaitReplyEvent is emitted when a chainsync peer explicitly reports
+// ChainsyncAwaitReplyEvent is emitted when a chainsync peer explicitly reports
 // it has no additional headers to send right now.
-type AwaitReplyEvent struct {
+type ChainsyncAwaitReplyEvent struct {
 	ConnectionId ouroboros.ConnectionId
 }
 
@@ -169,9 +152,9 @@ type LedgerErrorEvent struct {
 	Point     ocommon.Point // Chain point where the error occurred, if applicable
 }
 
-// PoolRestoredEvent is emitted after pool state is restored during a rollback.
+// PoolStateRestoredEvent is emitted after pool state is restored during a rollback.
 // Subscribers (like peer providers) can use this to invalidate cached pool data.
-type PoolRestoredEvent struct {
+type PoolStateRestoredEvent struct {
 	Slot uint64 // The slot to which pool state was restored
 }
 
@@ -230,18 +213,18 @@ type UtxoEvent struct {
 	EffectiveSlot uint64
 }
 
-// ConnClosedEvent is emitted by the node layer when a connection closes.
+// ConnectionClosedEvent is emitted by the node layer when a connection closes.
 // Ledger subscribes to this ledger-owned event type instead of connmanager directly,
 // so ledger/ does not need to import connmanager/.
-type ConnClosedEvent struct {
+type ConnectionClosedEvent struct {
 	ConnectionId ouroboros.ConnectionId
 	Error        error
 }
 
-// RecycleEvent is emitted by the ledger when a peer
+// ConnectionRecycleRequestedEvent is emitted by the ledger when a peer
 // connection must be replaced. Node wiring translates this to a connmanager
 // recycle request, keeping ledger/ free of connmanager/ imports.
-type RecycleEvent struct {
+type ConnectionRecycleRequestedEvent struct {
 	ConnectionId ouroboros.ConnectionId
 	Reason       string
 }

@@ -200,6 +200,9 @@ func (ls *LedgerState) prepareLeiosSelectionTransaction(
 	if err := validateTransactionOutputIndexes([]lcommon.Transaction{tx}); err != nil {
 		return nil, err
 	}
+	// Preparation runs concurrently and ordered validation does not, so verify
+	// here; validation rejects a bad witness from the cached outcome.
+	ls.PreverifyTransactionSignatures(tx)
 	return &preparedLeiosSelectionTransaction{owner: ls, raw: raw, tx: tx}, nil
 }
 
