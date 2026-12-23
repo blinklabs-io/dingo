@@ -2636,17 +2636,26 @@ func (s *Store) GetUtxosWithHistory(
 				models.ErrEmptyAssetPolicyID,
 			)
 		}
-		predicate += `
- AND EXISTS (
-     SELECT 1 FROM asset_holding h
-     JOIN asset_identity i ON i.id = h.asset_id
-     WHERE h.utxo_id = utxo.id AND i.policy_id = ?`
+		identityFilter := "i.policy_id = ?"
 		args = append(args, query.AssetPolicyID)
 		if query.AssetName != nil {
-			predicate += " AND i.name = ?"
+			identityFilter += " AND i.name = ?"
 			args = append(args, query.AssetName)
 		}
-		predicate += ")"
+		if query.MatchAllAddresses {
+			// No address narrows the outputs, so resolve the asset's
+			// holdings from idx_asset_holding_asset_id and reach utxo by
+			// primary key. Probing the holdings of each output while
+			// walking the creation order visits every output ever created
+			// before a rare asset's first match.
+			predicate += " AND utxo.id IN (SELECT h.utxo_id FROM " +
+				"asset_holding h WHERE h.asset_id IN (SELECT i.id FROM " +
+				"asset_identity i WHERE " + identityFilter + "))"
+		} else {
+			predicate += " AND EXISTS (SELECT 1 FROM asset_holding h " +
+				"JOIN asset_identity i ON i.id = h.asset_id " +
+				"WHERE h.utxo_id = utxo.id AND " + identityFilter + ")"
+		}
 	}
 	if len(query.TransactionID) > 0 {
 		u := s.utxoSQL()

@@ -1,0 +1,220 @@
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package sqlstore
+
+import (
+	"fmt"
+	"regexp"
+	"strings"
+	"testing"
+
+	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/stretchr/testify/require"
+)
+
+const historyAssetUtxos = 20_000
+
+// seedHistoryAssetUtxos inserts n outputs created at slot i, every fifth one
+// spent, and two assets: asset 1 (policy p1, name n1) held by outputs 7 and
+// 9, asset 2 (policy p1, name n2) held by output 11, and asset 3 (policy p2)
+// held by every output.
+func seedHistoryAssetUtxos(t *testing.T, store *Store, n int, analyze bool) {
+	t.Helper()
+	for _, statement := range []string{
+		fmt.Sprintf(`
+WITH RECURSIVE n(i) AS (
+    SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < %d
+)
+INSERT INTO "transaction" (id, hash) SELECT i, randomblob(32) FROM n`, n),
+		fmt.Sprintf(`
+WITH RECURSIVE n(i) AS (
+    SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < %d
+)
+INSERT INTO utxo
+    (id, tx_id, output_idx, credential_tag, staking_key, added_slot,
+     created_slot, created_block_index, amount)
+SELECT i, i, 0, 0, randomblob(28), i, i, 0, '1' FROM n`, n),
+		fmt.Sprintf(`
+WITH RECURSIVE n(i) AS (
+    SELECT 5 UNION ALL SELECT i + 5 FROM n WHERE i + 5 <= %d
+)
+INSERT INTO utxo_spend (utxo_id, slot) SELECT i, i + 1 FROM n`, n),
+		`INSERT INTO asset_identity (id, policy_id, name) VALUES
+    (1, x'7031', x'6e31'), (2, x'7031', x'6e32'), (3, x'7032', x'6e31')`,
+		`INSERT INTO asset_holding (utxo_id, asset_id, amount) VALUES
+    (7, 1, '1'), (9, 1, '1'), (10, 1, '1'), (11, 2, '1')`,
+		fmt.Sprintf(`
+WITH RECURSIVE n(i) AS (
+    SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < %d
+)
+INSERT INTO asset_holding (utxo_id, asset_id, amount)
+SELECT i, 3, '1' FROM n`, n),
+	} {
+		_, err := store.writeDB.Exec(statement)
+		require.NoError(t, err, statement)
+	}
+	if analyze {
+		_, err := store.writeDB.Exec("ANALYZE")
+		require.NoError(t, err)
+	}
+	require.NoError(t, store.refreshReadPool(t.Context()))
+}
+
+// Kupo reads an asset pattern as a history query over every address. The
+// asset's holdings are a handful among all outputs ever created, so the read
+// must start from the asset's rows in idx_asset_holding_asset_id and reach
+// utxo by primary key; walking the creation order and probing the holdings of
+// each output visits every output before the first match.
+func TestUtxoHistoryAssetFilterDrivesFromAssetHoldings(t *testing.T) {
+	t.Parallel()
+	skipPlanTestUnderRace(t)
+	for _, analyze := range []bool{false, true} {
+		t.Run(fmt.Sprintf("analyze=%t", analyze), func(t *testing.T) {
+			t.Parallel()
+			assertHistoryAssetPlans(t, analyze)
+		})
+	}
+}
+
+func assertHistoryAssetPlans(t *testing.T, analyze bool) {
+	store, recorder := newRecordingSQLiteStore(t)
+	seedHistoryAssetUtxos(t, store, historyAssetUtxos, analyze)
+	utxoStatement := regexp.MustCompile(`\bFROM utxo\b`)
+	before := uint64(historyAssetUtxos)
+	name := []byte("n1")
+	for label, query := range map[string]models.UtxoHistoryQuery{
+		"exact name unspent": {
+			AssetName: name, Status: models.UtxoHistoryStatusUnspent,
+		},
+		"wildcard unspent": {Status: models.UtxoHistoryStatusUnspent},
+		"wildcard all":     {Status: models.UtxoHistoryStatusAll},
+		"exact name created_before newest first": {
+			AssetName: name, CreatedBefore: &before, Descending: true,
+		},
+	} {
+		query.MatchAllAddresses = true
+		query.FilterByAsset = true
+		query.AssetPolicyID = []byte("p1")
+		query.Limit = 100
+		mark := len(recorder.snapshot())
+		_, err := store.GetUtxosWithHistory(&query, nil)
+		require.NoError(t, err)
+		var statement string
+		var args []any
+		for _, recorded := range recorder.snapshot()[mark:] {
+			if utxoStatement.MatchString(recorded) &&
+				strings.Contains(recorded, "created_transaction") {
+				statement = recorded
+			}
+		}
+		require.NotEmpty(t, statement, label)
+		args = make([]any, strings.Count(statement, "?"))
+		for i := range args {
+			args[i] = []byte("p1")
+		}
+		plan := queryPlan(t, store.writeDB, statement, args...)
+		require.Contains(t, plan, "idx_asset_holding_asset_id",
+			"%s must start from the asset's holdings.\nplan: %s", label, plan)
+		require.NotRegexp(t, utxoTableScan, plan,
+			"%s scans utxo.\nplan: %s", label, plan)
+		require.NotContains(t, plan, "idx_utxo_created_position",
+			"%s walks the creation order.\nplan: %s", label, plan)
+	}
+}
+
+// The asset filter admits an output holding any asset of the policy, or only
+// the named one, and composes with status, a creation bound, order and paging.
+func TestUtxoHistoryAssetFilterResults(t *testing.T) {
+	t.Parallel()
+	store, _ := newRecordingSQLiteStore(t)
+	seedHistoryAssetUtxos(t, store, 20, false)
+	slots := func(rows []models.UtxoWithHistory) []uint64 {
+		out := make([]uint64, len(rows))
+		for i := range rows {
+			out[i] = rows[i].TxSlot
+		}
+		return out
+	}
+	before := uint64(9)
+	name := []byte("n1")
+	for _, tc := range []struct {
+		label  string
+		policy string
+		name   []byte
+		query  models.UtxoHistoryQuery
+		want   []uint64
+	}{
+		{"exact name any status", "p1", name,
+			models.UtxoHistoryQuery{Descending: true}, []uint64{10, 9, 7}},
+		{"exact name unspent", "p1", name,
+			models.UtxoHistoryQuery{
+				Status: models.UtxoHistoryStatusUnspent, Descending: true,
+			}, []uint64{9, 7}},
+		{"exact name spent", "p1", name,
+			models.UtxoHistoryQuery{Status: models.UtxoHistoryStatusSpent},
+			[]uint64{10}},
+		{"wildcard any status", "p1", nil,
+			models.UtxoHistoryQuery{Descending: true}, []uint64{11, 10, 9, 7}},
+		{"wildcard unspent", "p1", nil,
+			models.UtxoHistoryQuery{
+				Status: models.UtxoHistoryStatusUnspent, Descending: true,
+			}, []uint64{11, 9, 7}},
+		{"wildcard oldest first", "p1", nil,
+			models.UtxoHistoryQuery{},
+			[]uint64{7, 9, 10, 11}},
+		{"wildcard created_before", "p1", nil,
+			models.UtxoHistoryQuery{CreatedBefore: &before, Descending: true},
+			[]uint64{9, 7}},
+		{"name absent under policy", "p2", []byte("n2"),
+			models.UtxoHistoryQuery{}, []uint64{}},
+		{"unheld policy", "p3", nil,
+			models.UtxoHistoryQuery{}, []uint64{}},
+	} {
+		query := tc.query
+		query.MatchAllAddresses = true
+		query.FilterByAsset = true
+		query.AssetPolicyID = []byte(tc.policy)
+		query.AssetName = tc.name
+		rows, err := store.GetUtxosWithHistory(&query, nil)
+		require.NoError(t, err, tc.label)
+		require.Equal(t, tc.want, slots(rows), tc.label)
+	}
+
+	// Pages of one resume after each page's last row and cover every holder
+	// once.
+	query := models.UtxoHistoryQuery{
+		MatchAllAddresses: true,
+		FilterByAsset:     true,
+		AssetPolicyID:     []byte("p1"),
+		Limit:             3,
+	}
+	var paged []uint64
+	for {
+		rows, err := store.GetUtxosWithHistory(&query, nil)
+		require.NoError(t, err)
+		paged = append(paged, slots(rows)...)
+		if len(rows) < query.Limit {
+			break
+		}
+		last := rows[len(rows)-1]
+		query.After = &models.UtxoOrderingCursor{
+			Slot:       last.TxSlot,
+			BlockIndex: last.TxBlockIndex,
+			OutputIdx:  last.OutputIdx,
+			TxId:       last.TxId,
+		}
+	}
+	require.Equal(t, []uint64{7, 9, 10, 11}, paged)
+}
