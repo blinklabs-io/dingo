@@ -344,3 +344,50 @@ func TestRollbackToSlotZeroBlockReappliesFromItsNonce(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, want, got)
 }
+
+// Origin has slot 0 and an empty hash, so a peer's roll backward to origin
+// while the tip is a real slot-0 block shares the tip's slot but not its
+// hash. The handler must undo the slot-0 block rather than take origin for a
+// competing block at slot 0, which has no applied ancestor below it and would
+// fail the rollback fatally.
+func TestChainsyncRollbackToOriginFromSlotZeroBlockTip(t *testing.T) {
+	t.Parallel()
+
+	db := newTestDB(t)
+	OpenLiveSetForTest(t, db)
+	slotZero := chain.RawBlock{
+		Slot: 0, Hash: testHashBytes("slot-zero-block"), BlockNumber: 0,
+		Type: 1, Cbor: chainsyncFixtureBlockCbor,
+	}
+	f := newChainsyncRollbackFixtureWithBlocks(t, db, slotZero,
+		chain.RawBlock{
+			Slot: 5, Hash: testHashBytes("slot-five-block"), BlockNumber: 1,
+			Type: 1, PrevHash: slotZero.Hash, Cbor: chainsyncFixtureBlockCbor,
+		},
+		func() {
+			fxCommitAt(t, db, ocommon.NewPoint(0, slotZero.Hash),
+				LedgerChanges{})
+		},
+	)
+	rollBack := func(point ocommon.Point) {
+		t.Helper()
+		require.NoError(t, f.ls.handleEventChainsyncRollback(
+			ChainsyncEvent{
+				ConnectionId: f.connId,
+				Point:        point,
+				// A peer ahead of us, as a peer whose own chain is
+				// better is when the handler rolls back at all.
+				Tip: ochainsync.Tip{Point: f.forkPoint, BlockNumber: 10},
+			},
+			nil,
+		))
+	}
+
+	rollBack(f.ancestorTip.Point)
+	require.Equal(t, f.ancestorTip.Point, f.ls.Tip().Point)
+
+	rollBack(ocommon.NewPointOrigin())
+	require.Equal(t, ocommon.NewPointOrigin(), f.ls.Tip().Point)
+	require.Equal(t, ocommon.NewPointOrigin(), f.ls.chain.Tip().Point)
+	require.Empty(t, f.ls.currentTipBlockNonce)
+}

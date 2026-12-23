@@ -20,10 +20,10 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/blinklabs-io/dingo/ledger/eras"
 	sclscardano "github.com/blinklabs-io/go-scls/cardano"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger/byron"
-	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
 
 // CBOR major types, shifted into the initial byte.
@@ -50,9 +50,9 @@ const (
 //     (variableMapLenEncoding in Encoder.hs).
 //   - Inline datums and native scripts keep their stored bytes, which the
 //     ledger memoizes; Plutus scripts are re-encoded as [language, bytes].
-//   - Addresses go through ledgerAddress.
+//   - Addresses go through eras.LedgerAddress.
 func ledgerTxOut(out sclscardano.TxOut) ([]byte, error) {
-	address, err := ledgerAddress(out.Address)
+	address, err := eras.LedgerAddress(out.Address)
 	if err != nil {
 		return nil, err
 	}
@@ -137,25 +137,6 @@ func shelleyFormTxOut(stored []byte) ([]byte, error) {
 	res := appendHead(nil, cborArray, 2)
 	res = appendBytes(res, items[0])
 	return append(res, items[1]...), nil
-}
-
-// ledgerAddress returns the address bytes the ledger holds for an output.
-// Decoding a pre-Babbage output, fromCborBothAddr (Address.hs) keeps only the
-// consumed prefix of the address and rebuilds a pointer through
-// mkPtrNormalized, which zeroes every component when one is out of range; the
-// stored bytes are the transaction's and keep both. The lenient gouroboros
-// decoder reproduces that crop and normalization. A Byron address is kept
-// as stored: the ledger holds its original serialization, which re-encoding
-// the decoded attributes need not reproduce.
-func ledgerAddress(stored []byte) ([]byte, error) {
-	if len(stored) == 0 || stored[0]>>4 == lcommon.AddressTypeByron {
-		return stored, nil
-	}
-	addr, err := lcommon.NewAddressFromBytesLenient(stored)
-	if err != nil {
-		return nil, fmt.Errorf("address: %w", err)
-	}
-	return addr.Bytes()
 }
 
 func appendLedgerValue(b []byte, v sclscardano.TxValue) []byte {

@@ -17,7 +17,6 @@ package rewards
 import (
 	"fmt"
 	"math/big"
-	"sort"
 )
 
 // RoundTotals holds the reward round's pot-level scalars: the values Calculate
@@ -168,19 +167,22 @@ func CalculateBaseRewards(
 	}
 
 	pools := append([]Pool(nil), poolSummaries...)
-	sort.Slice(pools, func(i, j int) bool {
-		return pools[i].ID.String() < pools[j].ID.String()
-	})
+	sortPoolsByID(pools)
+	factors := prepareOptimalPoolRewardFactors(
+		availableRewards, params.OptimalPoolCount, params.PledgeInfluence,
+		totalCirculation,
+	)
 	poolRewards := make([]PoolReward, len(pools))
 	baseTotals := make([]uint64, len(pools))
 	for i, pool := range pools {
-		poolReward, err := calculatePoolRewards(
+		poolReward, err := calculatePoolRewardsWithFactors(
 			pool,
 			availableRewards,
 			totalActiveStake,
 			totalCirculation,
 			totalBlocksProduced,
 			params,
+			factors,
 		)
 		if err != nil {
 			return RoundTotals{}, nil, fmt.Errorf(
@@ -379,25 +381,24 @@ func ApplyPoolMemberRewards(
 	}
 
 	delegators := append([]Delegator(nil), pool.Delegators...)
-	sort.Slice(delegators, func(i, j int) bool {
-		return delegators[i].Credential.Key() < delegators[j].Credential.Key()
-	})
+	sortDelegatorsByCredential(delegators)
 	effectiveCost := params.effectiveCost(pool.Cost)
 	var effectiveMargin *big.Rat
+	var calculator memberRewardCalculator
 	for _, delegator := range delegators {
 		if _, owner := pool.Owners[delegator.Credential]; owner {
 			continue
 		}
 		if effectiveMargin == nil {
 			effectiveMargin = params.effectiveMargin(pool.Margin)
+			calculator = memberRewardCalculator{
+				poolReward: poolReward.PoolReward,
+				cost:       effectiveCost,
+				margin:     effectiveMargin,
+				poolStake:  pool.DelegatedStake,
+			}
 		}
-		amount, err := memberRewardChecked(
-			poolReward.PoolReward,
-			effectiveCost,
-			effectiveMargin,
-			delegator.Stake,
-			pool.DelegatedStake,
-		)
+		amount, err := calculator.reward(delegator.Stake)
 		if err != nil {
 			return PoolMemberRewardsResult{}, fmt.Errorf(
 				"calculate member reward for pool %s: %w",

@@ -62,8 +62,15 @@ type Config struct {
 	LazyHotStatements bool
 	WriteDB           *sql.DB
 	ReadDB            *sql.DB
-	Dialect           Dialect
-	Logger            *slog.Logger
+	// ReadConnEpoch retires ReadDB's connections when planner statistics
+	// change, so none opened before the change is reused after it. ReadDB
+	// must be opened with OpenRetirableDB and this epoch. Without one, a
+	// separate ReadDB's connections are closed after readConnMaxLifetime
+	// instead, so a connection checked out across a change keeps the old
+	// statistics until then.
+	ReadConnEpoch *ConnEpoch
+	Dialect       Dialect
+	Logger        *slog.Logger
 	// StorageMode controls retention of API-only transaction detail. Empty
 	// selects the consensus-focused core mode.
 	StorageMode string
@@ -173,6 +180,7 @@ type Store struct {
 	sqliteOverlayInsertRows int
 	writeDB                 *sql.DB
 	readDB                  *sql.DB
+	readConnEpoch           *ConnEpoch
 	dialect                 Dialect
 	logger                  *slog.Logger
 	storageMode             string
@@ -281,15 +289,20 @@ type Store struct {
 	// stmtMu guards stmts, the prepared-statement cache, and the borrow
 	// state that keeps a retired statement open until its callers finish;
 	// see prepared_stmt.go for the mechanism and correctness argument.
-	stmtMu      sync.Mutex
-	stmts       map[string]*sql.Stmt
+	stmtMu sync.Mutex
+	stmts  map[string]*sql.Stmt
+	// readStmts holds the hot SELECT statements prepared against readDB, for
+	// a store whose read pool is separate from its write pool.
+	readStmts   map[string]*sql.Stmt
 	stmtBorrows map[*sql.Stmt]int
 	stmtRetired map[*sql.Stmt]struct{}
-	// stmtHits counts, per query text, the borrows of a cached statement.
+	// stmtHits counts, per query text, the borrows of a statement in stmts.
 	// It exists for test and benchmark observability: it shows that a
 	// statement was served from the cache rather than merely absent from the
 	// driver's record of uncached calls.
 	stmtHits map[string]uint64
+	// readStmtHits is stmtHits for readStmts.
+	readStmtHits map[string]uint64
 	// stmtFailed holds hot queries whose lazy prepare failed; stmtsInvalidated
 	// is set once closePreparedStatements has emptied the cache for good.
 	stmtFailed       map[string]struct{}
@@ -316,8 +329,10 @@ type Store struct {
 	// txStmtMu and txStmts back the per-transaction Tx-scoped statement
 	// cache; see prepared_stmt.go's txScopedStmt/evictTxStmts for the
 	// mechanism and correctness argument.
-	txStmtMu    sync.Mutex
-	txStmts     map[*sql.Tx]map[*sql.Stmt]*sql.Stmt
+	txStmtMu sync.Mutex
+	txStmts  map[*sql.Tx]map[*sql.Stmt]*sql.Stmt
+	// readTxs holds the open transactions begun on the read pool.
+	readTxs     map[*sql.Tx]struct{}
 	lazyTxStmts map[*sql.Tx]map[string]*sql.Stmt
 }
 
@@ -375,6 +390,7 @@ func New(config Config) (*Store, error) {
 	store := &Store{
 		writeDB:                     config.WriteDB,
 		readDB:                      config.ReadDB,
+		readConnEpoch:               config.ReadConnEpoch,
 		sqlitePath:                  config.SQLitePath,
 		scratchDir:                  config.ScratchDir,
 		sqliteOverlayInsertRows:     config.SQLiteOverlayInsertRows,
@@ -414,7 +430,7 @@ func New(config Config) (*Store, error) {
 			config.PromRegistry,
 		),
 	}
-	if store.readDB != store.writeDB {
+	if store.readDB != store.writeDB && store.readConnEpoch == nil {
 		store.readDB.SetConnMaxLifetime(readConnMaxLifetime)
 	}
 	// Registered against store.WritePoolStats/ReadPoolStats (not
@@ -658,6 +674,9 @@ func (s *Store) transaction(
 		tx, err = s.readDB.BeginTx(ctx, s.dialect.BeginOptions(true))
 	} else {
 		tx, err = s.beginWriteTx(ctx)
+	}
+	if readOnly {
+		s.markReadTx(tx)
 	}
 	return &sqlTxn{
 		owner:    s,
@@ -1215,9 +1234,10 @@ func (r *readReservation) Begin() types.Txn {
 		r.releaseConn()
 		return &sqlTxn{owner: r.owner, ctx: r.ctx, beginErr: err}
 	}
-	// readOnly marks tx as running on the read pool, which
-	// readCanUseWriteCache relies on: statements prepared on the write pool
-	// cannot be derived into it.
+	// readOnly marks tx as running on the read pool, whose statements come
+	// from the read-pool cache: statements prepared on the write pool cannot
+	// be derived into it.
+	r.owner.markReadTx(tx)
 	return &sqlTxn{
 		owner:    r.owner,
 		tx:       tx,

@@ -66,6 +66,10 @@ type CardanoNodeConfig struct {
 	ShelleyGenesisHash                         string `yaml:"ShelleyGenesisHash"`
 	CheckpointsFile                            string `yaml:"CheckpointsFile"`
 	CheckpointsFileHash                        string `yaml:"CheckpointsFileHash"`
+	// RequiresNetworkMagic is the cardano-node Byron network magic setting,
+	// "RequiresMagic" or "RequiresNoMagic"; the node treats an absent value as
+	// RequiresNoMagic.
+	RequiresNetworkMagic string `yaml:"RequiresNetworkMagic"`
 	// PBftSignatureThreshold is the optional Byron PBFT signature threshold,
 	// the maximum share of the last k blocks one genesis key may sign.
 	PBftSignatureThreshold *CardanoNodeDouble `yaml:"PBftSignatureThreshold"`
@@ -804,6 +808,27 @@ func (c *CardanoNodeConfig) IsPrimeMainnet() bool {
 	return c != nil && c.shelleyGenesis != nil &&
 		c.shelleyGenesis.NetworkMagic == ouroboros.NetworkPrimeMainnet.NetworkMagic &&
 		c.ShelleyGenesisHash == primeShelleyHash
+}
+
+// vectorNetworks names the Apex Fusion Vector networks by the hash of their
+// Shelley genesis.
+var vectorNetworks = map[string]string{
+	"2dc036ec7f13994762414806fd83efe6e04086b8b978d0f8093cfa33e5668eea": "vector-mainnet",
+	"e0cee684c016ea3bb360b48878f48c2cc5961939bca0943be9e5162b186c039c": "vector-testnet",
+}
+
+// VectorNetwork returns the name of the Apex Fusion Vector network c
+// configures, identified by its verified Shelley genesis, and false for any
+// other network. Vector mainnet and Vector testnet both share their network
+// magic and address network ID with Cardano mainnet.
+func (c *CardanoNodeConfig) VectorNetwork() (string, bool) {
+	if c == nil || c.shelleyGenesis == nil ||
+		c.shelleyGenesis.NetworkMagic !=
+			ouroboros.NetworkCardanoMainnet.NetworkMagic {
+		return "", false
+	}
+	name, ok := vectorNetworks[c.ShelleyGenesisHash]
+	return name, ok
 }
 
 // LoadShelleyGenesisFromReader loads a Shelley genesis config from an io.Reader

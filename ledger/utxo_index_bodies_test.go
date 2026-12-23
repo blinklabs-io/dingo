@@ -12,26 +12,24 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package events
+package ledger
 
-import "testing"
+import (
+	"testing"
 
-func TestReplayMarksACopy(t *testing.T) {
+	"github.com/stretchr/testify/assert"
+)
+
+// Index bodies are kept once each, in the order they were first added.
+func TestIndexBodiesKeepsFirstOccurrenceOrder(t *testing.T) {
 	t.Parallel()
-
-	orig := ChainsyncEvent{BlockNumber: 7}
-	if IsReplay(orig) {
-		t.Fatal("a new event is marked as a replay")
+	b := newIndexBodies(0)
+	for _, body := range []string{"b", "a", "b", "c", "a"} {
+		b.add([]byte(body))
 	}
-
-	marked := Replay(orig)
-	if !IsReplay(marked) {
-		t.Fatal("Replay did not mark the event")
-	}
-	if IsReplay(orig) {
-		t.Fatal("Replay marked its argument")
-	}
-	if marked.BlockNumber != 7 {
-		t.Fatalf("Replay changed BlockNumber to %d, want 7", marked.BlockNumber)
-	}
+	assert.Equal(
+		t,
+		[][]byte{[]byte("b"), []byte("a"), []byte("c")},
+		b.bodies,
+	)
 }

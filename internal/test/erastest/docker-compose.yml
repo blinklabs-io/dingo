@@ -47,6 +47,8 @@ services:
   dingo-producer:
     build:
       context: ../../..
+      args:
+        EXTRA_BUILD_TAGS: dingo_debug
     container_name: eras-dingo-producer
     depends_on:
       configurator:

@@ -15,6 +15,7 @@
 package ogmios
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -152,7 +153,7 @@ func call(
 		"id":      1,
 	})
 	require.NoError(t, err)
-	wire, _ := newSessionFactory(txs, nil, nil, nil)().dispatch(t.Context(), body)
+	wire, _ := newSessionFactory(txs, nil, nil, nil, nil)().dispatch(t.Context(), body)
 	var ret response
 	require.NoError(t, json.Unmarshal(wire, &ret))
 	return ret
@@ -939,7 +940,7 @@ func TestCancelledRequestStopsAdmissionAndEvaluation(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan []byte, 1)
 		go func() {
-			wire, _ := newSessionFactory(txs, nil, nil, nil)().dispatch(ctx, body)
+			wire, _ := newSessionFactory(txs, nil, nil, nil, nil)().dispatch(ctx, body)
 			done <- wire
 		}()
 		var nodeCtx context.Context
@@ -1153,4 +1154,79 @@ func mustHex(t *testing.T, s string) []byte {
 	ret, err := hex.DecodeString(s)
 	require.NoError(t, err)
 	return ret
+}
+
+// sizeCheckingMempool applies a MaxTxSize to submitted bytes as the node's
+// mempool does, recording the bytes it measured.
+type sizeCheckingMempool struct {
+	stubMempool
+	maxSize uint
+	checked [][]byte
+}
+
+func (m *sizeCheckingMempool) CheckSubmittedTxSize(txBytes []byte) error {
+	m.checked = append(m.checked, txBytes)
+	if uint(len(txBytes)) <= m.maxSize {
+		return nil
+	}
+	return fmt.Errorf("validate transaction: %w", shelley.MaxTxSizeUtxoError{
+		TxSize:    uint(len(txBytes)),
+		MaxTxSize: m.maxSize,
+	})
+}
+
+func TestSubmitTransactionRefusesAnOversizedTransactionBeforeDecoding(
+	t *testing.T,
+) {
+	t.Parallel()
+	// Bytes no era decoder accepts: a decode would answer -32602, so the
+	// size refusal shows the size was checked first.
+	oversized := hex.EncodeToString(bytes.Repeat([]byte{0xff}, 200))
+	pool := &sizeCheckingMempool{maxSize: 100}
+	got := call(t, &txSubmission{mempool: pool}, "submitTransaction",
+		txParams(oversized))
+
+	require.NotNil(t, got.Error)
+	assert.Equal(t, 3119, got.Error.Code)
+	assert.JSONEq(t,
+		`{"measuredTransactionSize":{"bytes":200},"maximumTransactionSize":{"bytes":100}}`,
+		string(got.Error.Data))
+	assert.Zero(t, pool.calls, "an oversized transaction reached the mempool")
+}
+
+func TestSubmitTransactionMeasuresTheTransactionInsideTag24(t *testing.T) {
+	t.Parallel()
+	txCbor, err := hex.DecodeString(testTxHex)
+	require.NoError(t, err)
+	wrapped := append([]byte{
+		0xd8, 0x18, 0x59, byte(len(txCbor) >> 8), byte(len(txCbor)),
+	}, txCbor...)
+	// The limit admits the transaction but not its wrapper, which the
+	// ledger never sees.
+	pool := &sizeCheckingMempool{maxSize: uint(len(txCbor))}
+	got := call(t, &txSubmission{mempool: pool}, "submitTransaction",
+		txParams(hex.EncodeToString(wrapped)))
+
+	require.Nil(t, got.Error)
+	assert.Equal(t, [][]byte{txCbor}, pool.checked)
+	assert.Equal(t, 1, pool.calls)
+	assert.Equal(t, txCbor, pool.txBytes)
+}
+
+func TestSubmitTransactionOpensOnlyOneTag24Wrapper(t *testing.T) {
+	t.Parallel()
+	txCbor, err := hex.DecodeString(testTxHex)
+	require.NoError(t, err)
+	wrap := func(inner []byte) []byte {
+		return append([]byte{
+			0xd8, 0x18, 0x59, byte(len(inner) >> 8), byte(len(inner)),
+		}, inner...)
+	}
+	pool := &sizeCheckingMempool{maxSize: 1 << 16}
+	got := call(t, &txSubmission{mempool: pool}, "submitTransaction",
+		txParams(hex.EncodeToString(wrap(wrap(txCbor)))))
+
+	require.NotNil(t, got.Error)
+	assert.Equal(t, -32602, got.Error.Code)
+	assert.Zero(t, pool.calls)
 }

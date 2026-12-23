@@ -109,6 +109,39 @@ func (d *Database) DeleteGovernanceVotesForDrep(
 	return n, nil
 }
 
+// DeleteGovernanceVotesForPools soft-deletes the votes of the given stake pools
+// on proposals active in epoch at the slot of the boundary that retires them,
+// so rollback can restore them.
+func (d *Database) DeleteGovernanceVotesForPools(
+	ctx context.Context,
+	poolKeyHashes [][]byte,
+	epoch uint64,
+	deletedSlot uint64,
+	txn *Txn,
+) (int, error) {
+	if d.metadata == nil {
+		return 0, errNoMetadataStore(nodesettings.FamilyGovernance)
+	}
+	var n int
+	err := d.withMetadataWriteTxn(ctx, txn, func(txn *Txn) error {
+		deleted, err := d.governanceStore().DeleteGovernanceVotesForPools(
+			poolKeyHashes,
+			epoch,
+			deletedSlot,
+			txn.Metadata(),
+		)
+		if err != nil {
+			return fmt.Errorf("delete governance votes for pools: %w", err)
+		}
+		n = deleted
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
 // GetGovernanceProposal returns a governance proposal by transaction hash and action index
 func (d *Database) GetGovernanceProposal(
 	ctx context.Context,

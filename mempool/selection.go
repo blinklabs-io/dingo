@@ -17,6 +17,7 @@ package mempool
 import (
 	"container/heap"
 	"math/big"
+	"math/bits"
 
 	"github.com/blinklabs-io/dingo/utxoref"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
@@ -171,6 +172,18 @@ func (h *feeDensityHeap) Len() int { return len(h.items) }
 func (h *feeDensityHeap) Less(i, j int) bool {
 	a := h.candidates[h.items[i]]
 	b := h.candidates[h.items[j]]
+	if a.fee.IsUint64() && b.fee.IsUint64() &&
+		a.size.IsUint64() && b.size.IsUint64() {
+		leftHi, leftLo := bits.Mul64(a.fee.Uint64(), b.size.Uint64())
+		rightHi, rightLo := bits.Mul64(b.fee.Uint64(), a.size.Uint64())
+		if leftHi != rightHi {
+			return leftHi > rightHi
+		}
+		if leftLo != rightLo {
+			return leftLo > rightLo
+		}
+		return a.index < b.index
+	}
 	left := new(big.Int).Mul(a.fee, b.size)
 	right := new(big.Int).Mul(b.fee, a.size)
 	if cmp := left.Cmp(right); cmp != 0 {

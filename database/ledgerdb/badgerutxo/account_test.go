@@ -92,6 +92,38 @@ func TestAccountSecondaryKeysFollowTheAccount(t *testing.T) {
 	require.False(t, r.Active)
 }
 
+func TestAccountsByCredentialMatchesIndividualReads(t *testing.T) {
+	t.Parallel()
+	s := open(t, t.TempDir())
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	bootstrap(t, s, point(1, 0x01))
+	applyAccounts(t, s, point(10, 0x10),
+		acct(1, 'p', 0, true, 5),
+		acct(2, 'q', 0, false, 7),
+	)
+	refs := []badgerutxo.AccountRef{
+		{Tag: 0, Key: []byte{2, 2}},
+		{Tag: 0, Key: []byte{3, 3}},
+		{Tag: 0, Key: []byte{1, 1}},
+	}
+	got := make(map[byte]badgerutxo.AccountRow)
+	err := s.AccountsByCredential(refs, func(row badgerutxo.AccountRow) error {
+		got[row.Key[0]] = row
+		return nil
+	})
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+	for _, ref := range refs {
+		row, ok, err := s.Account(ref.Tag, ref.Key)
+		require.NoError(t, err)
+		batched, inBatch := got[ref.Key[0]]
+		require.Equal(t, ok, inBatch, "presence of account %x", ref.Key)
+		if ok {
+			require.Equal(t, row, batched)
+		}
+	}
+}
+
 // Activation provenance survives restart, while an account encoded by the
 // previous format remains readable with no invented membership.
 func TestAccountInactivityActivationEncoding(t *testing.T) {

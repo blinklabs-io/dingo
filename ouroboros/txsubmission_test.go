@@ -1325,6 +1325,10 @@ type txSubmissionRelayHarnessOpts struct {
 	connClosedA connmanager.ConnectionManagerConnClosedFunc
 	// peerScoreThresholdA lowers node A's peer-score delay threshold.
 	peerScoreThresholdA float64
+	// claimsA installs a claim registry on node A.
+	claimsA *txsubmissionClaims
+	// pollTiersA installs poll tiers on node A.
+	pollTiersA *txsubmissionPollTiers
 }
 
 func newTxSubmissionRelayHarnessWithOpts(
@@ -1418,6 +1422,8 @@ func newTxSubmissionRelayHarnessWithOpts(
 	setTestMempool(t, nodeA, nodeAMempool)
 	nodeA.txSubmissionRateLimiter = opts.rateLimiterA
 	nodeA.txsubmissionPeerScoreThreshold = opts.peerScoreThresholdA
+	nodeA.txsubmissionClaims = opts.claimsA
+	nodeA.txsubmissionTiers = opts.pollTiersA
 	nodeB := newOuroboros(OuroborosConfig{ConnManager: cmB, Logger: logger})
 	nodeBMempool := mempool.Service(mB)
 	if opts.corruptOfferHash != "" || opts.omitOfferHash != "" ||

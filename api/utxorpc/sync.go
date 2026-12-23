@@ -326,8 +326,12 @@ func (s *syncServiceServer) FollowTip(
 		points = append(points, point)
 	}
 
-	// Get our starting point matching our chain
-	point, err := s.utxorpc.config.LedgerState.GetIntersectPoint(ctx, points)
+	// The points are in order of preference: start from the first one on the
+	// chain, as ChainSync FindIntersect does, not from the highest.
+	point, err := s.utxorpc.config.LedgerState.GetFirstIntersectPoint(
+		ctx,
+		points,
+	)
 	if err != nil {
 		s.utxorpc.config.Logger.Error(
 			"failed to get points",

@@ -42,6 +42,9 @@ type session struct {
 	// HTTP POST ends its session with the response, so these are not served
 	// over HTTP rather than reporting state the next request would not find.
 	websocketOnly []string
+	// unrouted, when set, counts a request that names no method the session
+	// serves or whose envelope or params do not decode.
+	unrouted func()
 }
 
 // forHTTP removes the methods that need a connection to keep their state.
@@ -130,6 +133,7 @@ func (s session) dispatch(ctx context.Context, body []byte) ([]byte, bool) {
 	if !utf8.Valid(body) || json.Unmarshal(body, &fields) != nil ||
 		fields == nil {
 		reply.Error = invalidRequest("must be a well-formed JSON object")
+		s.countUnrouted()
 		return encodeResponse(reply, id)
 	}
 	if value, ok := fields["id"]; ok {
@@ -139,6 +143,7 @@ func (s session) dispatch(ctx context.Context, body []byte) ([]byte, bool) {
 	method, fault := s.resolve(fields)
 	if fault != nil {
 		reply.Error = fault
+		s.countUnrouted()
 		return encodeResponse(reply, id)
 	}
 	span.SetName("ogmios " + method)
@@ -148,6 +153,7 @@ func (s session) dispatch(ctx context.Context, body []byte) ([]byte, bool) {
 	if fault != nil {
 		if fault.unmatched {
 			reply.Method = ""
+			s.countUnrouted()
 		}
 		reply.Error = fault
 		return encodeResponse(reply, id)
@@ -157,6 +163,12 @@ func (s session) dispatch(ctx context.Context, body []byte) ([]byte, bool) {
 	}
 	reply.Result = result
 	return encodeResponse(reply, id)
+}
+
+func (s session) countUnrouted() {
+	if s.unrouted != nil {
+		s.unrouted()
+	}
 }
 
 func (s session) resolve(

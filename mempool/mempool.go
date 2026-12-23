@@ -22,6 +22,7 @@ import (
 	"iter"
 	"log/slog"
 	"maps"
+	"runtime"
 	"slices"
 	"sort"
 	"sync"
@@ -283,6 +284,13 @@ type MempoolTxValidationSessionProvider interface {
 	) error) error
 }
 
+// SignaturePreverifier optionally verifies a transaction's witness signatures
+// ahead of its ledger validation and remembers the outcome, which validation
+// then applies. It reads no ledger state and is safe for concurrent use.
+type SignaturePreverifier interface {
+	PreverifyTransactionSignatures(gledger.Transaction)
+}
+
 // TxSizeLimitProvider optionally reports the MaxTxSize ledger validation
 // applies to a transaction of a given era, so admission can refuse an
 // oversized submission before constructing the ledger transaction, taking the
@@ -460,6 +468,129 @@ type mempoolMutation struct {
 	stopped   bool
 }
 
+// rebuildStart is what a revalidation reads from the pool, under
+// mutationMutex and the pool read lock, before its validation session opens.
+type rebuildStart struct {
+	// unsettled holds the settled transactions the applied tip no longer
+	// covers. When it is non-empty the read stopped there: the other fields
+	// are unset and the mutation journal is not open.
+	unsettled map[string]struct{}
+
+	// base is a copy of the overlay's applied transactions to revalidate.
+	base []appliedTx
+
+	// settled is a copy of the overlay's settled transactions.
+	settled []settledTx
+
+	// baseTxs maps each pooled transaction's hash to its entry at the read.
+	baseTxs map[string]*MempoolTransaction
+
+	// startSeq is the mutation sequence number at the read, from which the
+	// journal replays the mutations the rebuild must catch up on.
+	startSeq uint64
+}
+
+// listing is a prefix of the pool read under the pool read lock.
+type listing[T any] struct {
+	// items is the prefix, in the same order as Transactions.
+	items []T
+
+	// total is the number of transactions in the pool at the read.
+	total int
+
+	// dagErr is why the read fell back to admission order, or nil.
+	dagErr error
+}
+
+// capacityChange is a capacity read from CapacityFunc and stored.
+type capacityChange struct {
+	// previous is the capacity in force before the read, in bytes.
+	previous int64
+
+	// next is the capacity read and now in force, in bytes.
+	next int64
+}
+
+// catchupWindow is what a rebuild's catch-up round reads under
+// mutationMutex: the mutations recorded since the round's start, or, when
+// there are none, the live pool order to commit against.
+type catchupWindow struct {
+	// delta is up to the round's cap of mutations recorded after the
+	// sequence number the round started from.
+	delta []mempoolMutation
+
+	// pending is how many mutations were recorded after that sequence
+	// number, delta's cap notwithstanding.
+	pending int
+
+	// liveOrder is a copy of the pool's admission order and liveSeq the
+	// mutation sequence number at the read, both set only when pending is 0.
+	liveOrder []*MempoolTransaction
+	liveSeq   uint64
+}
+
+// rebuildCommit is what a rebuild installs once its candidate is current.
+type rebuildCommit struct {
+	// candidate is the revalidated pool to install.
+	candidate *revalidationCandidate
+
+	// liveSeq is the mutation sequence number the candidate was caught up
+	// to; the commit runs only if no mutation landed since.
+	liveSeq uint64
+
+	// prefixValid[n] is the number of candidate transactions among the
+	// first n of the live order, for translating each consumer's cursor.
+	prefixValid []int
+
+	// invalidHashes are the transactions the candidate drops, newest first,
+	// and removalKinds why each was dropped.
+	invalidHashes []string
+	removalKinds  revalidationRemovals
+
+	// observations collects the commit's mutation observations.
+	observations *[]mutationObservation
+}
+
+// rebuildCommitted is the outcome of a rebuild's commit.
+type rebuildCommitted struct {
+	// committed says the candidate was installed. It is false when a
+	// mutation landed after the catch-up read, and the round runs again.
+	committed bool
+
+	// events are the removal events to publish after the locks are
+	// released.
+	events []event.Event
+}
+
+// admissionRead is what an admission reads from the pool under the pool
+// lock, before its ledger validation runs without it.
+type admissionRead struct {
+	// duplicate is set when the pool already holds the transaction, whose
+	// last-seen time the read refreshed. The other fields are then unset.
+	duplicate bool
+
+	// seen is the overlay the validation runs against, for the later
+	// check that no rebuild replaced it.
+	seen *utxoOverlay
+
+	// consumed, created and accounts are the pending state the transaction
+	// is validated against: the overlay's, less any transactions the
+	// admission evicts first.
+	consumed map[utxoref.Key]struct{}
+	created  map[utxoref.Key]lcommon.Utxo
+	accounts *utxoref.StateOverlay
+
+	// needsEviction says the commit evicts from the front of the pool down
+	// to targetBytes, in bytes, to make room.
+	needsEviction bool
+	targetBytes   int64
+
+	// outputBytes is the size of the transaction's produced outputs, and
+	// txSize its whole size in the pool, both in bytes.
+	outputBytes int64
+	txSize      int64
+}
+
 type revalidationCandidate struct {
 	overlay      *utxoOverlay
 	transactions []*MempoolTransaction
@@ -573,6 +704,53 @@ func cloneAppliedTx(at appliedTx) appliedTx {
 	return ret
 }
 
+// newAppliedTx reads a validated transaction's overlay effects without
+// changing any overlay, and reports whether it has reward-account effects.
+// cbor must be the pool entry's retained CBOR; the record shares it rather
+// than copying.
+func newAppliedTx(
+	hash string,
+	txType uint,
+	tx lcommon.Transaction,
+	cbor []byte,
+) (appliedTx, bool) {
+	changesState := utxoref.ChangesState(tx)
+
+	// Consumed is the consensus spent set: regular inputs for valid
+	// transactions and collateral for phase-2-invalid transactions. Using
+	// Inputs here would incorrectly reserve an input the ledger does not spend.
+	inputs := tx.Consumed()
+	consumed := make([]utxoref.Key, 0, len(inputs))
+	for _, input := range inputs {
+		consumed = append(consumed, utxoref.ForInput(input))
+	}
+
+	created := make(map[utxoref.Key]lcommon.Utxo)
+	for _, utxo := range tx.Produced() {
+		created[utxoref.ForUtxo(utxo)] = utxo
+	}
+
+	// If the transaction changes ledger state beyond UTxOs, then its CBOR is
+	// kept, so that the state overlay can be rebuilt from survivors.
+	var (
+		stateCbor []byte
+		stateType uint
+	)
+	if changesState {
+		stateCbor = cbor
+		stateType = txType
+	}
+
+	return appliedTx{
+		hash:      hash,
+		txType:    txType,
+		consumed:  consumed,
+		created:   created,
+		stateCbor: stateCbor,
+		stateType: stateType,
+	}, changesState
+}
+
 // recordMutationLocked appends an ordered mutation for an active rebuild.
 // The caller must hold mutationMutex and must invoke this only after the live
 // pool and overlay mutation has committed.
@@ -640,29 +818,22 @@ func (o *utxoOverlay) applyTx(
 	tx lcommon.Transaction,
 	cbor []byte,
 ) {
-	at := appliedTx{
-		hash:    hash,
-		txType:  txType,
-		created: make(map[utxoref.Key]lcommon.Utxo),
+	o.addApplied(newAppliedTx(hash, txType, tx, cbor))
+}
+
+// addApplied adds effects that newAppliedTx read to the overlay. It reads
+// nothing from the transaction, so that a commit which reads the effects
+// first cannot panic part-way through its writes on a malformed transaction.
+func (o *utxoOverlay) addApplied(at appliedTx, changesState bool) {
+	if changesState {
+		o.accounts.ApplyEncoded(at.txType, at.stateCbor)
 	}
-	if utxoref.ChangesState(tx) {
-		at.stateCbor = cbor
-		at.stateType = txType
-		o.accounts.ApplyEncoded(txType, cbor)
-	}
-	// Consumed is the consensus spent set: regular inputs for valid
-	// transactions and collateral for phase-2-invalid transactions. Using
-	// Inputs here would incorrectly reserve an input the ledger does not spend.
-	for _, input := range tx.Consumed() {
-		key := utxoref.ForInput(input)
+
+	for _, key := range at.consumed {
 		o.consumed[key] = struct{}{}
-		at.consumed = append(at.consumed, key)
 	}
-	for _, utxo := range tx.Produced() {
-		key := utxoref.ForUtxo(utxo)
-		o.created[key] = utxo
-		at.created[key] = utxo
-	}
+
+	maps.Copy(o.created, at.created)
 	o.applied = append(o.applied, at)
 }
 
@@ -1944,6 +2115,10 @@ const maxRevalidationCatchupRounds = 16
 // because the ledger moved under it.
 const maxAdmissionReconciles = 2
 
+// ErrValidationPanic marks an error that stands in for a panic raised while
+// validating a transaction.
+var ErrValidationPanic = errors.New("mempool: transaction validation panicked")
+
 // ErrPendingStateMoved is returned by AddTransaction when the ledger kept
 // publishing new state while the transaction was being admitted, so no
 // verdict was reached. It is not a rejection: the same transaction may be admitted
@@ -2071,57 +2246,117 @@ func (m *Mempool) rebuildOverlayLocked(
 	return errValidationSnapshotChanged
 }
 
+// openRebuild releases the settled transactions the applied tip no longer
+// covers, then reads what the rebuild starts from and opens the mutation
+// journal. It holds mutationMutex for its whole body, so that no mutation
+// lands between the release and the read, and a panic in a ledger read
+// releases it.
+func (m *Mempool) openRebuild() (rebuildStart, error) {
+	m.mutationMutex.Lock()
+	defer m.mutationMutex.Unlock()
+
+	start, err := m.readRebuildStart()
+	if err != nil || len(start.unsettled) == 0 {
+		return start, err
+	}
+
+	// If some settled transactions lost their block, then release them before
+	// the session opens, so that the session holds every block whose settled
+	// transactions are released.
+	m.releaseUnsettled(start.unsettled)
+
+	return m.reopenRebuildStart()
+}
+
+// readRebuildStart reads the applied tip and, if it covers every settled
+// transaction, what the rebuild starts from, all under one read lock. The
+// caller must hold mutationMutex.
+func (m *Mempool) readRebuildStart() (rebuildStart, error) {
+	m.RLock()
+	defer m.RUnlock()
+
+	if m.stopped {
+		return rebuildStart{}, ErrMempoolStopped
+	}
+
+	// Read the applied tip before the validation session opens, so the
+	// session holds every block whose settled transactions are released.
+	if len(m.overlay.settled) > 0 {
+		_, unsettled := m.settledChangeLocked(nil, nil)
+		if len(unsettled) > 0 {
+			return rebuildStart{unsettled: unsettled}, nil
+		}
+	}
+
+	return m.rebuildStartLocked(), nil
+}
+
+// releaseUnsettled removes unsettled from the overlay's settled transactions
+// and records the change, unless the pool has stopped. The caller must hold
+// mutationMutex.
+func (m *Mempool) releaseUnsettled(unsettled map[string]struct{}) {
+	m.Lock()
+	defer m.Unlock()
+
+	if m.stopped {
+		return
+	}
+
+	m.overlay.updateSettled(nil, nil, unsettled)
+	m.recordMutationLocked(mempoolMutation{unsettled: unsettled})
+}
+
+// reopenRebuildStart reads what the rebuild starts from after a release. The
+// caller must hold mutationMutex.
+func (m *Mempool) reopenRebuildStart() (rebuildStart, error) {
+	m.RLock()
+	defer m.RUnlock()
+
+	if m.stopped {
+		return rebuildStart{}, ErrMempoolStopped
+	}
+
+	return m.rebuildStartLocked(), nil
+}
+
+// rebuildStartLocked copies the overlay and the pool index, and opens the
+// mutation journal at the current sequence number. The caller must hold
+// mutationMutex and the pool read lock.
+func (m *Mempool) rebuildStartLocked() rebuildStart {
+	baseTxs := make(map[string]*MempoolTransaction, len(m.txByHash))
+	maps.Copy(baseTxs, m.txByHash)
+
+	m.mutationJournal = nil
+	m.journalActive = true
+	m.journalOverflow = false
+
+	return rebuildStart{
+		base:     slices.Clone(m.overlay.applied),
+		settled:  slices.Clone(m.overlay.settled),
+		baseTxs:  baseTxs,
+		startSeq: m.mutationSeq,
+	}
+}
+
 func (m *Mempool) rebuildOverlayAttempt(
 	ctx context.Context,
 	observations *[]mutationObservation,
 ) ([]event.Event, error) {
-	m.mutationMutex.Lock()
-	m.RLock()
-	if m.stopped {
-		m.RUnlock()
-		m.mutationMutex.Unlock()
-		return nil, ErrMempoolStopped
+	start, openErr := m.openRebuild()
+	if openErr != nil {
+		return nil, openErr
 	}
-	// Read the applied tip before the validation session opens, so the
-	// session holds every block whose settled transactions are released.
-	if len(m.overlay.settled) > 0 {
-		if _, unsettled := m.settledChangeLocked(
-			nil, nil,
-		); len(unsettled) > 0 {
-			m.RUnlock()
-			m.Lock()
-			if !m.stopped {
-				m.overlay.updateSettled(nil, nil, unsettled)
-				m.recordMutationLocked(
-					mempoolMutation{unsettled: unsettled},
-				)
-			}
-			m.Unlock()
-			m.RLock()
-			if m.stopped {
-				m.RUnlock()
-				m.mutationMutex.Unlock()
-				return nil, ErrMempoolStopped
-			}
-		}
-	}
-	base := slices.Clone(m.overlay.applied)
-	settled := slices.Clone(m.overlay.settled)
-	baseTxs := make(map[string]*MempoolTransaction, len(m.txByHash))
-	maps.Copy(baseTxs, m.txByHash)
-	startSeq := m.mutationSeq
-	m.mutationJournal = nil
-	m.journalActive = true
-	m.journalOverflow = false
-	m.RUnlock()
-	m.mutationMutex.Unlock()
+
+	base, settled, baseTxs, startSeq := start.base, start.settled,
+		start.baseTxs, start.startSeq
 
 	finishJournal := func() {
 		m.mutationMutex.Lock()
+		defer m.mutationMutex.Unlock()
+
 		m.journalActive = false
 		m.mutationJournal = nil
 		m.journalOverflow = false
-		m.mutationMutex.Unlock()
 	}
 
 	var events []event.Event
@@ -2146,11 +2381,19 @@ func (m *Mempool) rebuildOverlayAttempt(
 		// would drop the transaction and every descendant as invalid. The
 		// caller is often one peer's admission, cancelled when that peer
 		// disconnects, while the pool it would empty serves every peer.
+		//
+		// The panic guard sits inside this check, so that a validation that
+		// panics after the context ended counts as cancelled too; outside it,
+		// the panic would reject the transaction and the attempt would commit.
+		// A panic under a live context rejects that transaction only, so that
+		// a poisoned transaction does not fail every later rebuild.
 		var cancelled error
 		{
 			judge := validate
 			validate = func(tx gledger.Transaction, consumed map[utxoref.Key]struct{}, created map[utxoref.Key]lcommon.Utxo, accounts *utxoref.StateOverlay) error {
-				err := judge(tx, consumed, created, accounts)
+				err := guardValidation(func() error {
+					return judge(tx, consumed, created, accounts)
+				})
 				if err != nil && cancelled == nil && ctx.Err() != nil {
 					cancelled = context.Cause(ctx)
 				}
@@ -2171,8 +2414,13 @@ func (m *Mempool) rebuildOverlayAttempt(
 		candidate := newSettledRevalidationCandidate(
 			m.unappliedSettled(settled),
 		)
-		for _, at := range base {
-			m.revalidateAppliedTx(candidate, at, baseTxs[at.hash], validate)
+		for window := range slices.Chunk(base, preverifyWindow) {
+			decoded := m.preverifySignatures(ctx, window, baseTxs)
+			for i, at := range window {
+				m.revalidateDecodedTx(
+					candidate, at, baseTxs[at.hash], decoded[i], validate,
+				)
+			}
 		}
 
 		appliedSeq := startSeq
@@ -2181,20 +2429,15 @@ func (m *Mempool) rebuildOverlayAttempt(
 			if cancelled != nil {
 				return cancelled
 			}
-			m.mutationMutex.Lock()
-			if m.journalOverflow {
-				m.mutationMutex.Unlock()
-				return errRevalidationJournalOverflow
+			window, err := m.readCatchupWindow(appliedSeq)
+			if err != nil {
+				return err
 			}
-			delta, pending := mutationWindow(
-				m.mutationJournal, appliedSeq, m.revalidationDeltaCap,
-			)
-			if pending == 0 {
-				m.RLock()
-				liveOrder := slices.Clone(m.transactions)
-				liveSeq := m.mutationSeq
-				m.RUnlock()
-				m.mutationMutex.Unlock()
+
+			// If no mutation landed since the last round, then the candidate is
+			// current and is committed, so that the rebuild ends.
+			if window.pending == 0 {
+				liveOrder := window.liveOrder
 
 				// Precompute cursor translations outside both mempool locks.
 				// prefixValid[n] is the number of candidate transactions in
@@ -2206,96 +2449,43 @@ func (m *Mempool) rebuildOverlayAttempt(
 						prefixValid[i+1]++
 					}
 				}
+
 				invalidHashes := make([]string, 0, len(candidate.invalid))
 				for _, tx := range slices.Backward(liveOrder) {
 					if _, invalid := candidate.invalid[tx.Hash]; invalid {
 						invalidHashes = append(invalidHashes, tx.Hash)
 					}
 				}
+
 				removalKinds := classifyRevalidationRemovals(
 					invalidHashes,
 					appliedLookup,
 					removalVerdicts,
 				)
 
-				m.mutationMutex.Lock()
-				if m.mutationSeq != liveSeq {
-					m.mutationMutex.Unlock()
-					continue
-				}
-				if !stillCurrent() {
-					m.journalActive = false
-					m.mutationJournal = nil
-					m.journalOverflow = false
-					m.mutationMutex.Unlock()
-					return errValidationSnapshotChanged
+				commit := rebuildCommit{
+					candidate:     candidate,
+					liveSeq:       window.liveSeq,
+					prefixValid:   prefixValid,
+					invalidHashes: invalidHashes,
+					removalKinds:  removalKinds,
+					observations:  observations,
 				}
 
-				committed, err := commitIfCurrent(func() error {
-					m.Lock()
-					if m.stopped {
-						m.Unlock()
-						return ErrMempoolStopped
-					}
-					m.consumersMutex.Lock()
-					for _, consumer := range m.consumers {
-						consumer.nextTxIdxMu.Lock()
-						oldIdx := min(consumer.nextTxIdx, len(liveOrder))
-						consumer.nextTxIdx = prefixValid[oldIdx]
-						consumer.nextTxIdxMu.Unlock()
-					}
-					if m.eventBus != nil {
-						for _, hash := range invalidHashes {
-							events = append(events, event.NewEvent(
-								RemoveTransactionEventType,
-								RemoveTransactionEvent{Hash: hash},
-							))
-						}
-					}
-					m.overlay = candidate.overlay
-					m.transactions = candidate.transactions
-					m.txByHash = candidate.txByHash
-					m.addresses.rebuild(candidate.transactions)
-					m.currentSizeBytes = candidate.sizeBytes
-					m.transactionCborBytes = candidate.cborBytes
-					if m.dag != nil {
-						m.dag.rebuild(candidate.overlay.applied)
-					}
-					m.notifyHeadroomChangedLocked()
-					m.metrics.txsInMempool.Set(
-						float64(len(candidate.transactions)),
-					)
-					m.metrics.mempoolBytes.Set(float64(candidate.sizeBytes))
-					m.captureRevalidationLocked(
-						invalidHashes,
-						removalKinds,
-						observations,
-					)
-					m.consumersMutex.Unlock()
-					m.Unlock()
-					return nil
-				})
-				if !committed || err != nil {
-					m.journalActive = false
-					m.mutationJournal = nil
-					m.journalOverflow = false
-					m.mutationMutex.Unlock()
-					if err != nil {
-						return err
-					}
-					return errValidationSnapshotChanged
+				done, err := m.commitRebuild(
+					commit, stillCurrent, commitIfCurrent,
+				)
+				if err != nil {
+					return err
 				}
-				m.journalActive = false
-				m.mutationJournal = nil
-				m.journalOverflow = false
-				if len(invalidHashes) > 0 {
-					removed := make(map[string]struct{}, len(invalidHashes))
-					for _, hash := range invalidHashes {
-						removed[hash] = struct{}{}
-					}
-					m.recordMutationLocked(mempoolMutation{removed: removed})
+
+				// If a mutation landed between the read and the commit, then
+				// the round runs again, so that it replays that mutation.
+				if !done.committed {
+					continue
 				}
-				m.mutationMutex.Unlock()
+
+				events = done.events
 				for _, hash := range invalidHashes {
 					m.logger.Warn(
 						"transaction failed re-validation and was dropped from the mempool",
@@ -2304,9 +2494,11 @@ func (m *Mempool) rebuildOverlayAttempt(
 						"error", candidate.invalid[hash],
 					)
 				}
+
 				return nil
 			}
-			m.mutationMutex.Unlock()
+
+			delta, pending := window.delta, window.pending
 
 			// Scale the total budget to the observed backlog while keeping
 			// each replay round bounded. New mutations can extend this budget
@@ -2348,6 +2540,157 @@ func (m *Mempool) rebuildOverlayAttempt(
 		finishJournal()
 		return nil, err
 	}
+	return events, nil
+}
+
+// readCatchupWindow reads, under mutationMutex, the mutations recorded since
+// appliedSeq, and when there are none the live pool order. It releases
+// mutationMutex and the pool read lock by defer, so that a panic its caller
+// recovers leaves both free.
+func (m *Mempool) readCatchupWindow(appliedSeq uint64) (catchupWindow, error) {
+	m.mutationMutex.Lock()
+	defer m.mutationMutex.Unlock()
+
+	if m.journalOverflow {
+		return catchupWindow{}, errRevalidationJournalOverflow
+	}
+
+	delta, pending := mutationWindow(
+		m.mutationJournal, appliedSeq, m.revalidationDeltaCap,
+	)
+	if pending != 0 {
+		return catchupWindow{delta: delta, pending: pending}, nil
+	}
+
+	liveOrder, liveSeq := m.readLiveOrder()
+
+	return catchupWindow{
+		delta:     delta,
+		liveOrder: liveOrder,
+		liveSeq:   liveSeq,
+	}, nil
+}
+
+// readLiveOrder copies the pool's admission order and reads the mutation
+// sequence number under the pool read lock, released by defer. The caller
+// holds mutationMutex.
+func (m *Mempool) readLiveOrder() ([]*MempoolTransaction, uint64) {
+	m.RLock()
+	defer m.RUnlock()
+
+	return slices.Clone(m.transactions), m.mutationSeq
+}
+
+// commitRebuild installs a caught-up rebuild under mutationMutex, if no
+// mutation landed since the catch-up read and the validation snapshot is
+// still current, then closes the mutation journal. When a mutation did land,
+// it returns at once with the journal still open, so that the next round
+// replays that mutation. mutationMutex is released by defer, so that a panic
+// its caller recovers leaves it free.
+func (m *Mempool) commitRebuild(
+	c rebuildCommit,
+	stillCurrent func() bool,
+	commitIfCurrent func(func() error) (bool, error),
+) (rebuildCommitted, error) {
+	m.mutationMutex.Lock()
+	defer m.mutationMutex.Unlock()
+
+	if m.mutationSeq != c.liveSeq {
+		return rebuildCommitted{}, nil
+	}
+
+	if !stillCurrent() {
+		m.journalActive = false
+		m.mutationJournal = nil
+		m.journalOverflow = false
+
+		return rebuildCommitted{}, errValidationSnapshotChanged
+	}
+
+	var events []event.Event
+
+	committed, err := commitIfCurrent(func() error {
+		var installErr error
+		events, installErr = m.installRebuild(c)
+
+		return installErr
+	})
+
+	// The journal closes whether or not the commit ran: a rebuild that did
+	// not commit is retried from a fresh read.
+	m.journalActive = false
+	m.mutationJournal = nil
+	m.journalOverflow = false
+	if err != nil {
+		return rebuildCommitted{}, err
+	}
+
+	if !committed {
+		return rebuildCommitted{}, errValidationSnapshotChanged
+	}
+
+	if len(c.invalidHashes) > 0 {
+		removed := make(map[string]struct{}, len(c.invalidHashes))
+		for _, hash := range c.invalidHashes {
+			removed[hash] = struct{}{}
+		}
+
+		m.recordMutationLocked(mempoolMutation{removed: removed})
+	}
+
+	return rebuildCommitted{committed: true, events: events}, nil
+}
+
+// installRebuild replaces the pool with a rebuild's candidate under the pool
+// lock and consumersMutex, translating each consumer's cursor, and returns
+// the removal events to publish. Both locks are released by defer, so that a
+// panic its caller recovers leaves both free. The caller holds
+// mutationMutex.
+func (m *Mempool) installRebuild(c rebuildCommit) ([]event.Event, error) {
+	m.Lock()
+	defer m.Unlock()
+
+	if m.stopped {
+		return nil, ErrMempoolStopped
+	}
+
+	m.consumersMutex.Lock()
+	defer m.consumersMutex.Unlock()
+
+	for _, consumer := range m.consumers {
+		consumer.remapCursor(c.prefixValid)
+	}
+
+	var events []event.Event
+	if m.eventBus != nil {
+		for _, hash := range c.invalidHashes {
+			events = append(events, event.NewEvent(
+				RemoveTransactionEventType,
+				RemoveTransactionEvent{Hash: hash},
+			))
+		}
+	}
+
+	candidate := c.candidate
+	m.overlay = candidate.overlay
+	m.transactions = candidate.transactions
+	m.txByHash = candidate.txByHash
+	m.addresses.rebuild(candidate.transactions)
+	m.currentSizeBytes = candidate.sizeBytes
+	m.transactionCborBytes = candidate.cborBytes
+	if m.dag != nil {
+		m.dag.rebuild(candidate.overlay.applied)
+	}
+
+	m.notifyHeadroomChangedLocked()
+	m.metrics.txsInMempool.Set(float64(len(candidate.transactions)))
+	m.metrics.mempoolBytes.Set(float64(candidate.sizeBytes))
+	m.captureRevalidationLocked(
+		c.invalidHashes,
+		c.removalKinds,
+		c.observations,
+	)
+
 	return events, nil
 }
 
@@ -2405,10 +2748,81 @@ func catchupBudget(round, pending, deltaCap int) int {
 	return round + (pending+deltaCap-1)/deltaCap + maxRevalidationCatchupRounds
 }
 
+const (
+	// preverifyWindow bounds how many decoded transactions a rebuild holds
+	// ahead of its ordered validation.
+	preverifyWindow = 256
+	// maxPreverifyWorkers matches the bound on Leios candidate preparation.
+	maxPreverifyWorkers = 8
+)
+
+// preverifySignatures decodes the window's transactions and verifies their
+// signatures concurrently, ahead of the ordered validation. It returns the
+// decoded transactions by position, leaving nil where there is none: without a
+// SignaturePreverifier, or for a transaction revalidateDecodedTx must report
+// as missing or undecodable.
+func (m *Mempool) preverifySignatures(
+	ctx context.Context,
+	window []appliedTx,
+	txs map[string]*MempoolTransaction,
+) []gledger.Transaction {
+	decoded := make([]gledger.Transaction, len(window))
+	preverifier, ok := m.validator.(SignaturePreverifier)
+	if !ok {
+		return decoded
+	}
+	var next atomic.Int64
+	var workers sync.WaitGroup
+	for range min(runtime.GOMAXPROCS(0), maxPreverifyWorkers, len(window)) {
+		workers.Go(func() {
+			for ctx.Err() == nil {
+				i := int(next.Add(1) - 1)
+				if i >= len(window) {
+					return
+				}
+				tx := txs[window[i].hash]
+				if tx == nil {
+					continue
+				}
+				// A panic here would end the process. Validation meets the
+				// same transaction and rejects it under its own guard.
+				_ = guardValidation(func() error {
+					tmpTx, err := safedecode.Transaction(window[i].txType, tx.Cbor)
+					if err != nil {
+						return err
+					}
+					decoded[i] = tmpTx
+					preverifier.PreverifyTransactionSignatures(tmpTx)
+					return nil
+				})
+			}
+		})
+	}
+	workers.Wait()
+	return decoded
+}
+
 func (m *Mempool) revalidateAppliedTx(
 	candidate *revalidationCandidate,
 	at appliedTx,
 	tx *MempoolTransaction,
+	validate func(
+		gledger.Transaction,
+		map[utxoref.Key]struct{},
+		map[utxoref.Key]lcommon.Utxo,
+		*utxoref.StateOverlay,
+	) error,
+) {
+	m.revalidateDecodedTx(candidate, at, tx, nil, validate)
+}
+
+// revalidateDecodedTx is revalidateAppliedTx for a transaction that may
+// already be decoded; a nil tmpTx is decoded here.
+func (m *Mempool) revalidateDecodedTx(
+	candidate *revalidationCandidate,
+	at appliedTx,
+	tx *MempoolTransaction,
+	tmpTx gledger.Transaction,
 	validate func(
 		gledger.Transaction,
 		map[utxoref.Key]struct{},
@@ -2431,11 +2845,16 @@ func (m *Mempool) revalidateAppliedTx(
 		)
 		return
 	}
-	tmpTx, err := safedecode.Transaction(at.txType, tx.Cbor)
-	if err != nil {
-		candidate.reject(at, tx, fmt.Errorf("decode transaction: %w", err))
-		return
+	if tmpTx == nil {
+		var err error
+		tmpTx, err = safedecode.Transaction(at.txType, tx.Cbor)
+		if err != nil {
+			candidate.reject(at, tx, fmt.Errorf("decode transaction: %w", err))
+			return
+		}
 	}
+	// validate converts a panic into an error itself, in rebuildOverlayAttempt,
+	// where it can tell a panic after cancellation from a rejection.
 	if err := validate(
 		tmpTx,
 		candidate.overlay.consumed,
@@ -2461,35 +2880,37 @@ func (m *Mempool) withTxValidationSession(ctx context.Context,
 	) error,
 	appliedLookup *func([]byte) (bool, error),
 ) error {
-	if tracing.Complete() {
-		withSession := m.withResolvingTxValidationSession
-		if provider, ok := m.validator.(ResolvingTxRevalidationSessionProvider); ok {
-			withSession = provider.WithResolvingTxRevalidationSession
+	return guardValidation(func() error {
+		if tracing.Complete() {
+			withSession := m.withResolvingTxValidationSession
+			if provider, ok := m.validator.(ResolvingTxRevalidationSessionProvider); ok {
+				withSession = provider.WithResolvingTxRevalidationSession
+			}
+			return withSession(ctx, func(
+				validate func(
+					gledger.Transaction,
+					map[utxoref.Key]struct{},
+					map[utxoref.Key]lcommon.Utxo,
+					*utxoref.StateOverlay,
+				) error,
+				stillCurrent func() bool,
+				commitIfCurrent func(func() error) (bool, error),
+				_ func([]models.UtxoId) ([]models.Utxo, error),
+				isApplied func([]byte) (bool, error),
+			) error {
+				*appliedLookup = isApplied
+				return fn(validate, stillCurrent, commitIfCurrent)
+			})
 		}
-		return withSession(ctx, func(
-			validate func(
-				gledger.Transaction,
-				map[utxoref.Key]struct{},
-				map[utxoref.Key]lcommon.Utxo,
-				*utxoref.StateOverlay,
-			) error,
-			stillCurrent func() bool,
-			commitIfCurrent func(func() error) (bool, error),
-			_ func([]models.UtxoId) ([]models.Utxo, error),
-			isApplied func([]byte) (bool, error),
-		) error {
-			*appliedLookup = isApplied
-			return fn(validate, stillCurrent, commitIfCurrent)
-		})
-	}
-	if withSession := m.plainTxValidationSession(); withSession != nil {
-		return withSession(ctx, fn)
-	}
-	return fn(
-		m.validator.ValidateTxWithOverlay,
-		func() bool { return true },
-		func(commit func() error) (bool, error) { return true, commit() },
-	)
+		if withSession := m.plainTxValidationSession(); withSession != nil {
+			return withSession(ctx, fn)
+		}
+		return fn(
+			m.validator.ValidateTxWithOverlay,
+			func() bool { return true },
+			func(commit func() error) (bool, error) { return true, commit() },
+		)
+	})
 }
 
 // plainTxValidationSession returns the validator's session without a
@@ -2539,35 +2960,37 @@ func (m *Mempool) withResolvingTxValidationSession(ctx context.Context,
 		isApplied func([]byte) (bool, error),
 	) error,
 ) error {
-	if provider, ok := m.validator.(ResolvingTxValidationSessionProvider); ok {
-		return provider.WithResolvingTxValidationSession(ctx, fn)
-	}
-	withSession := m.plainTxValidationSession()
-	if withSession != nil {
-		return withSession(ctx, func(
-			validate func(
-				gledger.Transaction,
-				map[utxoref.Key]struct{},
-				map[utxoref.Key]lcommon.Utxo,
-				*utxoref.StateOverlay,
-			) error,
-			stillCurrent func() bool,
-			commitIfCurrent func(func() error) (bool, error),
-		) error {
-			return fn(validate, stillCurrent, commitIfCurrent, nil, nil)
-		})
-	}
-	var resolve func([]models.UtxoId) ([]models.Utxo, error)
-	if resolver, ok := m.validator.(UtxoResolver); ok {
-		resolve = resolver.UtxosByRefs
-	}
-	return fn(
-		m.validator.ValidateTxWithOverlay,
-		func() bool { return true },
-		func(commit func() error) (bool, error) { return true, commit() },
-		resolve,
-		nil,
-	)
+	return guardValidation(func() error {
+		if provider, ok := m.validator.(ResolvingTxValidationSessionProvider); ok {
+			return provider.WithResolvingTxValidationSession(ctx, fn)
+		}
+		withSession := m.plainTxValidationSession()
+		if withSession != nil {
+			return withSession(ctx, func(
+				validate func(
+					gledger.Transaction,
+					map[utxoref.Key]struct{},
+					map[utxoref.Key]lcommon.Utxo,
+					*utxoref.StateOverlay,
+				) error,
+				stillCurrent func() bool,
+				commitIfCurrent func(func() error) (bool, error),
+			) error {
+				return fn(validate, stillCurrent, commitIfCurrent, nil, nil)
+			})
+		}
+		var resolve func([]models.UtxoId) ([]models.Utxo, error)
+		if resolver, ok := m.validator.(UtxoResolver); ok {
+			resolve = resolver.UtxosByRefs
+		}
+		return fn(
+			m.validator.ValidateTxWithOverlay,
+			func() bool { return true },
+			func(commit func() error) (bool, error) { return true, commit() },
+			resolve,
+			nil,
+		)
+	})
 }
 
 // expireTransactions periodically removes transactions that have
@@ -2822,7 +3245,9 @@ func (m *Mempool) AddTransaction(
 		}
 	}
 	if checker, ok := m.validator.(TxExUnitsLimitChecker); ok {
-		if err := checker.CheckTxExUnits(txType, tmpTx); err != nil {
+		if err := guardValidation(func() error {
+			return checker.CheckTxExUnits(txType, tmpTx)
+		}); err != nil {
 			invalidSubmission = true
 			return fmt.Errorf(
 				"validate transaction: %w",
@@ -3010,80 +3435,46 @@ func (m *Mempool) addTransactionAttempt(
 			return err
 		}
 
-		m.Lock()
-		if m.stopped {
-			m.Unlock()
-			return ErrMempoolStopped
+		read, err := m.readAdmission(ctx, txHash, txBytes, tmpTx)
+		if err != nil {
+			return err
 		}
-		existingTx := m.getTransaction(txHash)
-		if existingTx != nil {
-			existingTx.LastSeen = time.Now()
-			tracing.AdmissionEffect(
-				ctx,
-				"duplicate",
-				txHash,
-				m.observationID,
-				0,
-			)
-			m.Unlock()
+
+		// If the pool already holds the transaction, then the read only
+		// refreshed its last-seen time, so that a resubmission is not
+		// validated again.
+		if read.duplicate {
 			m.logger.Debug(
 				"updated last seen for transaction",
 				"component", "mempool",
 				"tx_hash", txHash,
 			)
+
 			return nil
 		}
-		outputBytes := producedOutputBytes(tmpTx.Produced())
-		txSize := int64(len(txBytes)) + outputBytes
-		newSize := m.currentSizeBytes + txSize
-		rejectionThreshold := m.admissionLimitBytes()
-		if newSize > rejectionThreshold {
-			retErr := &MempoolFullError{
-				CurrentSize: int(m.currentSizeBytes),
-				TxSize:      int(txSize),
-				Capacity:    m.capacity.Load(),
-			}
-			m.Unlock()
-			return retErr
-		}
-		// Settled outputs are read before the ledger, so those of a block
-		// this session's ledger holds would shadow a later spend of them.
-		m.releaseAppliedSettledLocked()
-		seen = m.overlay
-		validConsumed := m.overlay.consumed
-		validCreated := m.overlay.created
-		validAccounts := m.overlay.accounts
-		var needsEviction bool
-		var targetBytes int64
-		evictionThreshold := int64(
-			float64(m.capacity.Load()) * m.evictionWatermark,
-		)
-		if m.dag == nil && m.evictionWatermark > 0 &&
-			newSize > evictionThreshold {
-			needsEviction = true
-			targetBytes = max(int64(0), evictionThreshold-txSize)
-			// Compute which TXs would be evicted from the front
-			evictedHashes := make(map[string]struct{})
-			var evictedBytes int64
-			for i := 0; i < len(m.transactions) &&
-				m.currentSizeBytes-evictedBytes > targetBytes; i++ {
-				evictedBytes += m.transactions[i].retainedBytes()
-				evictedHashes[m.transactions[i].Hash] = struct{}{}
-			}
-			validConsumed, validCreated, validAccounts = m.overlay.simulateRemoveBatch(
-				evictedHashes,
-			)
-		}
-		m.Unlock()
+
+		seen = read.seen
+		validConsumed := read.consumed
+		validCreated := read.created
+		validAccounts := read.accounts
+		needsEviction := read.needsEviction
+		targetBytes := read.targetBytes
+		outputBytes := read.outputBytes
+		txSize := read.txSize
 
 		// The mutation gate keeps this overlay snapshot stable while the
 		// potentially expensive ledger validation runs without the pool locks.
-		validateErr := validate(
-			tmpTx,
-			validConsumed,
-			validCreated,
-			validAccounts,
-		)
+		// The guard sits inside the session as well as around it, so that a
+		// session that recovers panics itself cannot report a validation
+		// panic as its own failure.
+		validateErr := guardValidation(func() error {
+			return validate(
+				tmpTx,
+				validConsumed,
+				validCreated,
+				validAccounts,
+			)
+		})
 		// Checked before the verdict: a base that already contains some of
 		// the pending transactions yields a wrong verdict either way.
 		if validAccounts.Moved() || !stillCurrent() {
@@ -3138,6 +3529,13 @@ func (m *Mempool) addTransactionAttempt(
 			return err
 		}
 
+		// The transaction's effects are read before the commit, so that a
+		// panic in its reads happens before the commit evicts or reserves
+		// anything: a recovered panic then leaves no input reserved and no
+		// transaction evicted for an admission that never happened.
+		txCbor := slices.Clone(txBytes)
+		at, changesState := newAppliedTx(txHash, txType, tmpTx, txCbor)
+
 		committed, err := commitIfCurrent(func() error {
 			m.Lock()
 			m.consumersMutex.Lock()
@@ -3148,8 +3546,7 @@ func (m *Mempool) addTransactionAttempt(
 			if needsEviction {
 				evictedEvents = m.evictOldestLocked(targetBytes, observations)
 			}
-			txCbor := slices.Clone(txBytes)
-			m.overlay.applyTx(txHash, txType, tmpTx, txCbor)
+			m.overlay.addApplied(at, changesState)
 			added := cloneAppliedTx(m.overlay.applied[len(m.overlay.applied)-1])
 			if m.dag != nil {
 				applied := m.overlay.applied[len(m.overlay.applied)-1]
@@ -3227,6 +3624,108 @@ func (m *Mempool) addTransactionAttempt(
 	return addEvent, evictedEvents, seen, err
 }
 
+// readAdmission reads what an admission validates against: whether the pool
+// already holds the transaction, whether it fits, and the pending state less
+// any transactions it evicts. It holds the pool lock for its whole body and
+// releases it by defer, so that a panic raised while reading the transaction's
+// outputs, which its caller recovers, leaves the pool free.
+func (m *Mempool) readAdmission(
+	ctx context.Context,
+	txHash string,
+	txBytes []byte,
+	tmpTx gledger.Transaction,
+) (admissionRead, error) {
+	m.Lock()
+	defer m.Unlock()
+
+	if m.stopped {
+		return admissionRead{}, ErrMempoolStopped
+	}
+
+	existingTx := m.getTransaction(txHash)
+	if existingTx != nil {
+		existingTx.LastSeen = time.Now()
+		tracing.AdmissionEffect(
+			ctx,
+			"duplicate",
+			txHash,
+			m.observationID,
+			0,
+		)
+
+		return admissionRead{duplicate: true}, nil
+	}
+
+	outputBytes := producedOutputBytes(tmpTx.Produced())
+	txSize := int64(len(txBytes)) + outputBytes
+	newSize := m.currentSizeBytes + txSize
+	rejectionThreshold := m.admissionLimitBytes()
+	if newSize > rejectionThreshold {
+		return admissionRead{}, &MempoolFullError{
+			CurrentSize: int(m.currentSizeBytes),
+			TxSize:      int(txSize),
+			Capacity:    m.capacity.Load(),
+		}
+	}
+
+	// Settled outputs are read before the ledger, so those of a block
+	// this session's ledger holds would shadow a later spend of them.
+	m.releaseAppliedSettledLocked()
+
+	evictionThreshold := int64(
+		float64(m.capacity.Load()) * m.evictionWatermark,
+	)
+
+	// If the transaction takes the pool past its eviction watermark, then it
+	// is validated against the pool less the oldest transactions the commit
+	// evicts, so that it may spend none of their outputs.
+	if m.dag == nil && m.evictionWatermark > 0 &&
+		newSize > evictionThreshold {
+		targetBytes := max(int64(0), evictionThreshold-txSize)
+		evictedHashes := m.oldestOverTarget(targetBytes)
+
+		consumed, created, accounts := m.overlay.simulateRemoveBatch(
+			evictedHashes,
+		)
+
+		return admissionRead{
+			seen:          m.overlay,
+			consumed:      consumed,
+			created:       created,
+			accounts:      accounts,
+			needsEviction: true,
+			targetBytes:   targetBytes,
+			outputBytes:   outputBytes,
+			txSize:        txSize,
+		}, nil
+	}
+
+	return admissionRead{
+		seen:        m.overlay,
+		consumed:    m.overlay.consumed,
+		created:     m.overlay.created,
+		accounts:    m.overlay.accounts,
+		outputBytes: outputBytes,
+		txSize:      txSize,
+	}, nil
+}
+
+// oldestOverTarget returns the hashes of the oldest transactions whose
+// removal brings the pool down to targetBytes. The caller holds the pool
+// lock.
+func (m *Mempool) oldestOverTarget(targetBytes int64) map[string]struct{} {
+	evictedHashes := make(map[string]struct{})
+
+	var evictedBytes int64
+	for i := 0; i < len(m.transactions) &&
+		m.currentSizeBytes-evictedBytes > targetBytes; i++ {
+		evictedBytes += m.transactions[i].retainedBytes()
+		evictedHashes[m.transactions[i].Hash] = struct{}{}
+	}
+
+	return evictedHashes
+}
+
 func (m *Mempool) GetTransaction(txHash string) (MempoolTransaction, bool) {
 	m.RLock()
 	defer m.RUnlock()
@@ -3283,22 +3782,8 @@ func (m *Mempool) TransactionsBounded(
 	maxItems int,
 	maxBytes int64,
 ) ([]MempoolTransaction, int) {
-	m.RLock()
-	total := len(m.transactions)
-	var ret []MempoolTransaction
-	var dagErr error
-	if m.dag != nil {
-		ret, dagErr = m.dagSnapshotLocked(maxItems, maxBytes)
-	}
-	if m.dag == nil || dagErr != nil {
-		ret = boundedSnapshot(
-			slices.Values(m.transactions),
-			len(m.transactions),
-			maxItems,
-			maxBytes,
-		)
-	}
-	m.RUnlock()
+	read := m.readBounded(maxItems, maxBytes)
+	ret, total, dagErr := read.items, read.total, read.dagErr
 	if dagErr != nil {
 		m.logger.Error(
 			"falling back to admission order for mempool snapshot",
@@ -3324,32 +3809,85 @@ func (m *Mempool) TransactionsBounded(
 // It reads only the identifiers, so it never clones transaction CBOR and its
 // cost follows the size of the result rather than the size of the pool.
 func (m *Mempool) TransactionHashes(maxItems int) ([]string, int) {
+	read := m.readHashes(maxItems)
+	if read.dagErr != nil {
+		m.logger.Error(
+			"falling back to admission order for mempool hash listing",
+			"component", "mempool",
+			"error", read.dagErr,
+		)
+	}
+
+	return read.items, read.total
+}
+
+// readBounded copies the slice headers of the prefix TransactionsBounded
+// returns. It holds the read lock for its whole body, so that a panic in the
+// walk releases it.
+func (m *Mempool) readBounded(
+	maxItems int,
+	maxBytes int64,
+) listing[MempoolTransaction] {
 	m.RLock()
+	defer m.RUnlock()
+
+	total := len(m.transactions)
+	var ret []MempoolTransaction
+	var dagErr error
+	if m.dag != nil {
+		ret, dagErr = m.dagSnapshotLocked(maxItems, maxBytes)
+	}
+
+	// If the pool has no DAG or its walk failed, then read in admission
+	// order, so that the caller still gets a bounded snapshot.
+	if m.dag == nil || dagErr != nil {
+		ret = boundedSnapshot(
+			slices.Values(m.transactions),
+			len(m.transactions),
+			maxItems,
+			maxBytes,
+		)
+	}
+
+	return listing[MempoolTransaction]{
+		items:  ret,
+		total:  total,
+		dagErr: dagErr,
+	}
+}
+
+// readHashes reads the hashes TransactionHashes returns. It holds the read
+// lock for its whole body, so that a panic in the walk releases it.
+func (m *Mempool) readHashes(maxItems int) listing[string] {
+	m.RLock()
+	defer m.RUnlock()
+
 	total := len(m.transactions)
 	var ret []string
 	var dagErr error
 	if m.dag != nil {
 		ret, dagErr = m.dagHashesLocked(maxItems)
 	}
+
+	// If the pool has no DAG or its walk failed, then read in admission
+	// order, so that the caller still gets the hashes.
 	if m.dag == nil || dagErr != nil {
 		n := total
 		if maxItems > 0 && maxItems < n {
 			n = maxItems
 		}
+
 		ret = make([]string, n)
 		for i := range ret {
 			ret[i] = m.transactions[i].Hash
 		}
 	}
-	m.RUnlock()
-	if dagErr != nil {
-		m.logger.Error(
-			"falling back to admission order for mempool hash listing",
-			"component", "mempool",
-			"error", dagErr,
-		)
+
+	return listing[string]{
+		items:  ret,
+		total:  total,
+		dagErr: dagErr,
 	}
-	return ret, total
 }
 
 // dagHashesLocked is dagSnapshotLocked for identifiers only. It walks the
@@ -3570,16 +4108,13 @@ func (m *Mempool) refreshCapacity() {
 	if m.config.CapacityFunc == nil {
 		return
 	}
-	if !m.capacityMu.TryLock() {
+
+	change, ok := m.swapCapacity()
+	if !ok {
 		return
 	}
-	next := m.config.CapacityFunc()
-	if next <= 0 {
-		m.capacityMu.Unlock()
-		return
-	}
-	previous := m.capacity.Swap(next)
-	m.capacityMu.Unlock()
+
+	previous, next := change.previous, change.next
 	if next == previous {
 		return
 	}
@@ -3594,6 +4129,27 @@ func (m *Mempool) refreshCapacity() {
 		m.notifyHeadroomChangedLocked()
 		m.Unlock()
 	}
+}
+
+// swapCapacity reads CapacityFunc and stores a positive result as the
+// capacity in force. It reports false, and stores nothing, when another read
+// is in progress or the result is not positive. It holds capacityMu for its
+// whole body, so that a panic in CapacityFunc releases it.
+func (m *Mempool) swapCapacity() (capacityChange, bool) {
+	if !m.capacityMu.TryLock() {
+		return capacityChange{}, false
+	}
+	defer m.capacityMu.Unlock()
+
+	next := m.config.CapacityFunc()
+	if next <= 0 {
+		return capacityChange{}, false
+	}
+
+	return capacityChange{
+		previous: m.capacity.Swap(next),
+		next:     next,
+	}, true
 }
 
 // SizeBytes returns the bytes currently retained by pending transactions.
@@ -3626,10 +4182,33 @@ func (m *Mempool) getTransaction(txHash string) *MempoolTransaction {
 func (m *Mempool) RemoveTransaction(txHash string) {
 	var observations []mutationObservation
 	defer func() { emitMutationObservations(context.Background(), observations) }()
-	var events []event.Event
+
+	events := m.removeByHash(txHash, &observations)
+
+	// MEM-03: Publish events outside the lock
+	if m.eventBus != nil {
+		for _, evt := range events {
+			m.eventBus.Publish(RemoveTransactionEventType, evt)
+		}
+	}
+}
+
+// removeByHash removes txHash and its descendants from the pool under
+// mutationMutex, the pool lock and consumersMutex, and returns the removal
+// events to publish. The locks are released by defer, so that a panic its
+// caller recovers leaves them free.
+func (m *Mempool) removeByHash(
+	txHash string,
+	observations *[]mutationObservation,
+) []event.Event {
 	m.mutationMutex.Lock()
+	defer m.mutationMutex.Unlock()
 	m.Lock()
+	defer m.Unlock()
 	m.consumersMutex.Lock()
+	defer m.consumersMutex.Unlock()
+
+	var events []event.Event
 	toRemove := map[string]struct{}{txHash: {}}
 	var pruned []string
 	if m.dag != nil {
@@ -3656,7 +4235,7 @@ func (m *Mempool) RemoveTransaction(txHash string) {
 			if v.Hash != txHash {
 				cause = "invalidated_descendant"
 			}
-			evt := m.removeTransactionByIndexLocked(i, cause, &observations)
+			evt := m.removeTransactionByIndexLocked(i, cause, observations)
 			removed = true
 			if evt != nil {
 				events = append(events, *evt)
@@ -3679,15 +4258,8 @@ func (m *Mempool) RemoveTransaction(txHash string) {
 			"tx_hash", txHash,
 		)
 	}
-	m.consumersMutex.Unlock()
-	m.Unlock()
-	m.mutationMutex.Unlock()
-	// MEM-03: Publish events outside the lock
-	if m.eventBus != nil {
-		for _, evt := range events {
-			m.eventBus.Publish(RemoveTransactionEventType, evt)
-		}
-	}
+
+	return events
 }
 
 // RemoveTxsByHash removes a batch of transactions by hash without cascading to
@@ -4066,4 +4638,31 @@ func (m *Mempool) evictOldestLocked(
 		"current_size_bytes", m.currentSizeBytes,
 	)
 	return events
+}
+
+// guardValidation runs fn and converts a panic it raises into an error
+// wrapping ErrValidationPanic, so that a bad transaction is rejected instead
+// of crashing the node. The usual cause is a ledger rule or Plutus evaluation
+// bug, but it covers everything fn runs, the pool's own install step in a
+// commit callback included. Deferred frames inside fn unwind first,
+// releasing any locks they took. Nothing is rolled back: an admission reads
+// everything from the transaction before its commit callback writes, so that
+// a panic in those reads leaves the pool unchanged.
+//
+// completed, not recover()'s result, decides whether fn panicked: recover
+// returns nil for panic(nil) under GODEBUG=panicnil=1, which would otherwise
+// look like a normal return.
+func guardValidation(fn func() error) (err error) {
+	completed := false
+	defer func() {
+		if completed {
+			return
+		}
+		err = fmt.Errorf("%w: %v", ErrValidationPanic, recover())
+	}()
+
+	err = fn()
+	completed = true
+
+	return err
 }

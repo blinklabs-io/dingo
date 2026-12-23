@@ -15,14 +15,17 @@
 package ledger
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
+	"sync/atomic"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/models"
 	dbtypes "github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/ledger/eras"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -366,4 +369,136 @@ func TestBoundaryActivePoolsPastSlotNeedsPoolStatesAt(t *testing.T) {
 		_, err := ls.ledgerDB().GetEpochBoundaryActivePoolKeyHashes(100, 0, nil)
 		require.ErrorIs(t, err, ErrLedgerStateAsOfUnavailable)
 	})
+}
+
+// walkCountingSet passes a live set's history through, counting the walks of
+// every output its views make. Its views keep the set's running sums.
+type walkCountingSet struct {
+	UtxoSetWriter
+	walks *atomic.Int32
+}
+
+func (s walkCountingSet) UtxoSetAt(point ocommon.Point) (UtxoSetView, error) {
+	v, err := s.UtxoSetWriter.(UtxoSetHistory).UtxoSetAt(point)
+	if err != nil {
+		return nil, err
+	}
+	return walkCountingView{UtxoSetView: v, walks: s.walks}, nil
+}
+
+type walkCountingView struct {
+	UtxoSetView
+	walks *atomic.Int32
+}
+
+func (v walkCountingView) EachUtxo(
+	fn func(txID []byte, index uint32, cbor []byte) error,
+) error {
+	v.walks.Add(1)
+	return v.UtxoSetView.EachUtxo(fn)
+}
+
+func (v walkCountingView) EachSumContext(
+	ctx context.Context,
+	fn func(key []byte, lovelace uint64) error,
+) error {
+	s, ok := v.UtxoSetView.(UtxoSetPastSums)
+	if !ok {
+		return fmt.Errorf("view keeps no sums: %w", ErrUtxoSetUnserved)
+	}
+	return s.EachSumContext(ctx, fn)
+}
+
+// TestBoundaryStakePastSlotReadsTheSetsSums checks that the UTxO stake of a
+// slot behind the tip, which GetStakeDistribution2 and GetRewardInfoPools
+// read there, comes from the set's running sums moved back to the slot by the
+// outputs changed since, not from a walk of every output live at the slot,
+// and that it equals the stake of those outputs.
+func TestBoundaryStakePastSlotReadsTheSetsSums(t *testing.T) {
+	t.Parallel()
+
+	db := newTestDB(t)
+	ls := newPoolDistr2Ledger(t, db)
+	require.NoError(t, db.SetTip(ochainsync.Tip{
+		Point: ocommon.NewPoint(1_000, repeatedBytes(32, 0x0B)),
+	}, nil))
+	addr := func(payment, stake byte) lcommon.Address {
+		a, err := lcommon.NewAddressFromParts(
+			lcommon.AddressTypeKeyKey,
+			lcommon.AddressNetworkTestnet,
+			bytes.Repeat([]byte{payment}, lcommon.AddressHashSize),
+			bytes.Repeat([]byte{stake}, lcommon.AddressHashSize),
+		)
+		require.NoError(t, err)
+		return a
+	}
+	output := func(a lcommon.Address, txByte byte, amount uint64) UtxoOutput {
+		txID := seedAddressUtxoAt(t, db, a, txByte, amount)
+		return UtxoOutput{
+			Ref:  models.UtxoId{Hash: txID},
+			Cbor: queryTestOutputCBOR(t, db, txID, 0),
+		}
+	}
+	spent := output(addr(0xB1, 0xC1), 0x63, 4_000_000)
+	set := attachQueryUtxoHistory(t, ls, map[uint64][]UtxoEvent{
+		100: {{Added: []UtxoOutput{
+			output(addr(0xB1, 0xC1), 0x61, 1_000_000),
+			output(addr(0xB2, 0xC2), 0x62, 2_000_000),
+			spent,
+		}}},
+		500: {{
+			Removed: []models.UtxoId{spent.Ref},
+			Added: []UtxoOutput{
+				output(addr(0xB3, 0xC2), 0x64, 8_000_000),
+				output(addr(0xB4, 0xC3), 0x65, 16_000_000),
+			},
+		}},
+	})
+	var walks atomic.Int32
+	ls.config.UtxoSet = walkCountingSet{UtxoSetWriter: set, walks: &walks}
+	t.Cleanup(func() { ls.config.UtxoSet = set })
+
+	stake := func(b byte) string {
+		return string(CredentialStakeKey(
+			0, bytes.Repeat([]byte{b}, lcommon.AddressHashSize),
+		))
+	}
+	for slot, want := range map[uint64]map[string]uint64{
+		300: {stake(0xC1): 5_000_000, stake(0xC2): 2_000_000},
+		700: {
+			stake(0xC1): 1_000_000,
+			stake(0xC2): 10_000_000,
+			stake(0xC3): 16_000_000,
+		},
+	} {
+		b := &boundaryStake{
+			liveStakeSource: liveStakeSource{
+				accountSource: accountSource{ls: ls},
+			},
+			ctx:  t.Context(),
+			slot: slot,
+			past: true,
+		}
+		got, err := b.pastSums()
+		require.NoError(t, err)
+		require.Equal(t, want, got, "stake sums at slot %d", slot)
+	}
+	require.Zero(
+		t, walks.Load(),
+		"a stake read behind the tip walked every output live at its slot",
+	)
+
+	// A cancelled query stops before reading the sums, as the walk does.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	b := &boundaryStake{
+		liveStakeSource: liveStakeSource{
+			accountSource: accountSource{ls: ls},
+		},
+		ctx:  ctx,
+		slot: 300,
+		past: true,
+	}
+	_, err := b.pastSums()
+	require.ErrorIs(t, err, context.Canceled)
 }

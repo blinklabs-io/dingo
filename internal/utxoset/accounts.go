@@ -214,6 +214,26 @@ func (s *Set) Account(tag uint8, key []byte) (*models.Account, error) {
 	return accountModel(r), nil
 }
 
+// AccountsByCredential reads accounts from one set view.
+func (s *Set) AccountsByCredential(
+	refs []models.StakeCredentialRef,
+) (map[string]*models.Account, error) {
+	keys := make([]badgerutxo.AccountRef, len(refs))
+	for i, ref := range refs {
+		keys[i] = badgerutxo.AccountRef{Tag: ref.Tag, Key: ref.Key}
+	}
+	accounts := make(map[string]*models.Account, len(refs))
+	err := s.store.AccountsByCredential(keys, func(row badgerutxo.AccountRow) error {
+		ref := models.NewStakeCredentialRef(row.Tag, row.Key)
+		accounts[ref.MapKey()] = accountModel(row)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return accounts, nil
+}
+
 // AccountAt returns the account of (tag, key) as a rollback to slot would
 // leave it, or nil.
 func (s *Set) AccountAt(tag uint8, key []byte, slot uint64) (*models.Account, error) {
@@ -309,6 +329,31 @@ func (s *Set) AccountsByDrep(typ uint64, drep []byte) ([]models.StakeCredentialR
 		return nil
 	})
 	return refs, err
+}
+
+// AccountsByDreps returns the active accounts delegating to any of dreps,
+// each listed once.
+func (s *Set) AccountsByDreps(
+	dreps []models.StakeCredentialRef,
+) ([]models.StakeCredentialRef, error) {
+	var refs []models.StakeCredentialRef
+	seen := make(map[string]struct{})
+	for _, drep := range dreps {
+		err := s.store.AccountsByDrep(
+			drep.Tag, drep.Key, func(r badgerutxo.AccountRow) error {
+				ref := models.NewStakeCredentialRef(r.Tag, r.Key)
+				if _, ok := seen[ref.MapKey()]; !ok {
+					seen[ref.MapKey()] = struct{}{}
+					refs = append(refs, ref)
+				}
+				return nil
+			},
+		)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return refs, nil
 }
 
 // AccountsWithDrep returns every account, active or not, that names a DRep.
