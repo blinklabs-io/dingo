@@ -123,7 +123,7 @@ if [[ "${LEIOS}" == "true" && "${ACCELERATED}" == "true" ]]; then
   exit 1
 fi
 if [[ "${LEIOS}" == "true" && "${USER_RUN_FILTER}" == "true" ]]; then
-  echo "[run-tests] ERROR: --leios runs TestLeiosEndorserBlockProducerToPeer and TestDijkstraLeiosCombinedFork; do not combine it with -run" >&2
+  echo "[run-tests] ERROR: --leios selects its own scenarios; do not combine it with -run" >&2
   exit 1
 fi
 if [[ "${LEIOS_REFERENCE}" != "true" ]]; then
@@ -568,7 +568,9 @@ elif [[ "${ACCELERATED}" == "true" ]]; then
 else
   if [[ "${LEIOS}" == "true" ]]; then
     # The producer-to-peer scenario's own deadline is 20 minutes and the
-    # combined-fork scenario adds up to 15 minutes plus its soak window.
+    # combined-fork scenario adds up to 15 minutes plus its soak window. The
+    # reference scenario runs after the combined-fork one and syncs from
+    # origin, so on a healthy run it adds only the wait for one agreed block.
     TEST_TIMEOUT="${TEST_TIMEOUT:-40m}"
     LEIOS_TESTS='TestLeiosEndorserBlockProducerToPeer|TestDijkstraLeiosCombinedFork'
     if [[ "${LEIOS_REFERENCE}" == "true" ]]; then
