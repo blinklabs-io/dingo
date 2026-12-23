@@ -88,6 +88,50 @@ func TestUtxoHistoryAssetFilterDrivesFromAssetHoldings(t *testing.T) {
 	}
 }
 
+// A policy held by most outputs is read in creation order from the cursor,
+// stopping at the page limit. Reading all of its holdings first would cost
+// every page a read and sort of every holder, and Kupo pages 512 rows at a
+// time, so paging the asset would be quadratic in its holders.
+func TestUtxoHistoryCommonAssetPagesFromCursor(t *testing.T) {
+	t.Parallel()
+	skipPlanTestUnderRace(t)
+	store, recorder := newRecordingSQLiteStore(t)
+	seedHistoryAssetUtxos(t, store, historyAssetUtxos, true)
+	for label, descending := range map[string]bool{
+		"oldest first": false, "newest first": true,
+	} {
+		query := models.UtxoHistoryQuery{
+			MatchAllAddresses: true,
+			FilterByAsset:     true,
+			AssetPolicyID:     []byte("p2"),
+			Limit:             512,
+			Descending:        descending,
+			After: &models.UtxoOrderingCursor{
+				Slot: historyAssetUtxos / 2, TxId: make([]byte, 32),
+			},
+		}
+		mark := len(recorder.snapshot())
+		_, err := store.GetUtxosWithHistory(&query, nil)
+		require.NoError(t, err)
+		var statement string
+		for _, recorded := range recorder.snapshot()[mark:] {
+			if strings.Contains(recorded, "created_transaction") {
+				statement = recorded
+			}
+		}
+		require.NotEmpty(t, statement, label)
+		args := make([]any, strings.Count(statement, "?"))
+		for i := range args {
+			args[i] = []byte("p2")
+		}
+		plan := queryPlan(t, store.writeDB, statement, args...)
+		require.NotContains(t, plan, "LIST SUBQUERY",
+			"%s reads every holding of the asset.\nplan: %s", label, plan)
+		require.Contains(t, plan, "idx_utxo_created_position",
+			"%s must read the creation order.\nplan: %s", label, plan)
+	}
+}
+
 func assertHistoryAssetPlans(t *testing.T, analyze bool) {
 	store, recorder := newRecordingSQLiteStore(t)
 	seedHistoryAssetUtxos(t, store, historyAssetUtxos, analyze)
