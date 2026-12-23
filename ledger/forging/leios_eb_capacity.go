@@ -335,3 +335,18 @@ func (v *LeiosEBCapacityValidator) AddTransaction(
 	}
 	return nil
 }
+
+// NewLeiosClosureCapacityValidator creates a validator for the closure of a
+// certified endorser block. Dijkstra parameters yield the capacity a received
+// endorser block is held to, zero bounds included: a closure cannot exceed a
+// zero execution-unit or reference-script bound or fit a zero transaction-size
+// bound. Parameters that are not Dijkstra's carry no endorser-block bounds, so
+// nothing is enforced for them.
+func NewLeiosClosureCapacityValidator(
+	pparams lcommon.ProtocolParameters,
+) (*LeiosEBCapacityValidator, error) {
+	if _, ok := pparams.(*dijkstra.DijkstraProtocolParameters); !ok {
+		return &LeiosEBCapacityValidator{}, nil
+	}
+	return NewLeiosEBCapacityValidator(pparams)
+}
