@@ -1150,6 +1150,16 @@ type GovernanceStore interface {
 		deletedSlot uint64,
 		txn Txn,
 	) (int, error)
+	// DeleteGovernanceVotesForPools soft-deletes the votes of the given stake
+	// pools on proposals active in epoch at the boundary slot that retires
+	// them, so rollback can restore them.
+	DeleteGovernanceVotesForPools(
+		ctx context.Context,
+		poolKeyHashes [][]byte,
+		epoch uint64,
+		deletedSlot uint64,
+		txn Txn,
+	) (int, error)
 	// GetActiveCommitteeMembers returns all active committee members
 	GetActiveCommitteeMembers(
 		ctx context.Context,

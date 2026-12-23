@@ -312,6 +312,14 @@ var Manifest = []Index{
 		Notes:   "Metadata label page order", Critical: true,
 	},
 	{
+		Name:    "idx_reward_stake_input_cred_epoch",
+		Table:   "reward_stake_input",
+		Columns: []string{"credential_tag", "staking_key", "epoch"},
+		Notes: "Per-account stake history API only; no import, replay or " +
+			"rollback path filters on it",
+		Critical: true,
+	},
+	{
 		Name:    "idx_script_type",
 		Table:   "script",
 		Columns: []string{"type"},

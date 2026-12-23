@@ -17,6 +17,8 @@ package mempool
 import (
 	"bytes"
 	"context"
+	"math"
+	"math/big"
 	"testing"
 
 	"github.com/blinklabs-io/gouroboros/cbor"
@@ -41,7 +43,7 @@ type selectionTxSpec struct {
 }
 
 func selectionTestInput(
-	t *testing.T,
+	t testing.TB,
 	seed byte,
 ) shelley.ShelleyTransactionInput {
 	t.Helper()
@@ -64,7 +66,7 @@ func selectionOutputOf(
 	return input
 }
 
-func newSelectionTx(t *testing.T, spec selectionTxSpec) MempoolTransaction {
+func newSelectionTx(t testing.TB, spec selectionTxSpec) MempoolTransaction {
 	t.Helper()
 	address, err := lcommon.NewAddressFromParts(
 		lcommon.AddressTypeKeyNone,
@@ -164,13 +166,17 @@ func TestOrderByFeeDensityKeepsParentsFirst(t *testing.T) {
 	})
 	referencer := newSelectionTx(t, selectionTxSpec{
 		fee: 800_000, outputs: 1,
-		inputs:     []shelley.ShelleyTransactionInput{selectionTestInput(t, 3)},
-		references: []shelley.ShelleyTransactionInput{selectionOutputOf(t, parent, 1)},
+		inputs: []shelley.ShelleyTransactionInput{selectionTestInput(t, 3)},
+		references: []shelley.ShelleyTransactionInput{
+			selectionOutputOf(t, parent, 1),
+		},
 	})
 	collateralUser := newSelectionTx(t, selectionTxSpec{
 		fee: 700_000, outputs: 1,
-		inputs:     []shelley.ShelleyTransactionInput{selectionTestInput(t, 4)},
-		collateral: []shelley.ShelleyTransactionInput{selectionOutputOf(t, parent, 2)},
+		inputs: []shelley.ShelleyTransactionInput{selectionTestInput(t, 4)},
+		collateral: []shelley.ShelleyTransactionInput{
+			selectionOutputOf(t, parent, 2),
+		},
 	})
 	grandchild := newSelectionTx(t, selectionTxSpec{
 		fee: 990_000, outputs: 1,
@@ -210,7 +216,56 @@ func TestOrderByFeeDensityTiesKeepAdmissionOrder(t *testing.T) {
 		require.Len(t, txs[i].Cbor, len(txs[0].Cbor))
 	}
 
-	require.Equal(t, selectionHashes(txs), selectionHashes(OrderByFeeDensity(txs)))
+	require.Equal(
+		t,
+		selectionHashes(txs),
+		selectionHashes(OrderByFeeDensity(txs)),
+	)
+}
+
+func TestFeeDensityHeapComparisonMatchesWideProducts(t *testing.T) {
+	t.Parallel()
+	max := new(big.Int).SetUint64(math.MaxUint64)
+	nearMax := new(big.Int).SetUint64(math.MaxUint64 - 1)
+	tooWide := new(big.Int).Lsh(big.NewInt(1), 65)
+	for _, tc := range []struct {
+		name string
+		a, b feeDensityCandidate
+	}{
+		{
+			name: "wide products",
+			a:    feeDensityCandidate{fee: max, size: max, index: 0},
+			b:    feeDensityCandidate{fee: nearMax, size: max, index: 1},
+		},
+		{
+			name: "equal densities",
+			a:    feeDensityCandidate{fee: big.NewInt(2), size: big.NewInt(4), index: 1},
+			b:    feeDensityCandidate{fee: big.NewInt(1), size: big.NewInt(2), index: 0},
+		},
+		{
+			name: "fee beyond uint64",
+			a:    feeDensityCandidate{fee: tooWide, size: big.NewInt(2), index: 0},
+			b:    feeDensityCandidate{fee: max, size: big.NewInt(1), index: 1},
+		},
+		{
+			name: "size beyond uint64",
+			a:    feeDensityCandidate{fee: big.NewInt(2), size: tooWide, index: 0},
+			b:    feeDensityCandidate{fee: big.NewInt(1), size: big.NewInt(2), index: 1},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			left := new(big.Int).Mul(tc.a.fee, tc.b.size)
+			right := new(big.Int).Mul(tc.b.fee, tc.a.size)
+			cmp := left.Cmp(right)
+			want := cmp > 0 || (cmp == 0 && tc.a.index < tc.b.index)
+			h := feeDensityHeap{
+				candidates: []feeDensityCandidate{tc.a, tc.b},
+				items:      []int{0, 1},
+			}
+			require.Equal(t, want, h.Less(0, 1))
+		})
+	}
 }
 
 func TestOrderByFeeDensityKeepsUndecodableTransactions(t *testing.T) {

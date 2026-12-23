@@ -59,7 +59,9 @@ func (t *transport) runWebSocket(
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer t.health.sessionStarted()()
 	s := t.newSession()
+	s.unrouted = t.health.messageUnrouted
 	if s.release != nil {
 		defer s.release()
 	}
@@ -128,6 +130,7 @@ func (t *transport) runWebSocket(
 				return
 			}
 			unanswered.Store(0)
+			t.health.messageReceived()
 			method := requestMethod(body)
 			if s.admit != nil && s.wellFormed(body) {
 				writeMu.Lock()

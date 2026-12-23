@@ -109,6 +109,18 @@ func (ls *LedgerState) deferBoundaryJob(ctx context.Context,
 			err = ls.pinSetReadsResult(snapshot, false)
 		}
 		ls.ratificationMu.Lock()
+		// A rollback that commits between this boundary's commit and here
+		// removes its record. The check runs under the lock so that a
+		// rollback committing after it finds the published job and drops
+		// it.
+		if ls.ratificationRemoved(jobCtx) {
+			ls.ratificationMu.Unlock()
+			stopClose()
+			cancelJob()
+			snapshot.Release()
+			job.settle()
+			return
+		}
 		if previous := ls.ratificationJob; previous != nil {
 			previous.settle()
 		}
@@ -132,6 +144,17 @@ func (ls *LedgerState) deferBoundaryJob(ctx context.Context,
 		}()
 	})
 	return nil
+}
+
+// ratificationRemoved reports whether the committed state holds no pending
+// ratification record. At the point a boundary publishes its job that means a
+// rollback removed the boundary: the next boundary and the job's own write
+// both come after the job is published.
+func (ls *LedgerState) ratificationRemoved(ctx context.Context) bool {
+	txn := ls.ledgerDB().Begin(ctx, false)
+	defer txn.Release()
+	current, err := loadPendingRatification(ls.ledgerDB(), txn)
+	return err == nil && current == nil
 }
 
 func (ls *LedgerState) runRatificationJob(ctx context.Context,
@@ -392,15 +415,12 @@ func (ls *LedgerState) discardPendingRatificationAfterSlot(
 	txn ledgerdb.Txn,
 	slot uint64,
 ) {
-	ls.ratificationMu.Lock()
-	job := ls.ratificationJob
-	ls.ratificationMu.Unlock()
-	if job == nil || job.record.BoundarySlot <= slot {
-		return
-	}
+	// The job is read once the rollback commits: a boundary can publish its
+	// job between building this transaction and committing it.
 	txn.AfterCommit(func() {
 		ls.ratificationMu.Lock()
-		if ls.ratificationJob == job {
+		if job := ls.ratificationJob; job != nil &&
+			job.record.BoundarySlot > slot {
 			ls.ratificationJob = nil
 			job.settle()
 		}

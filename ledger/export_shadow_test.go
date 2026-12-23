@@ -1869,7 +1869,7 @@ func NewSeededBoundaryEpochStateScenarioForTest(
 			txn = ldb.Begin(t.Context(), true)
 			defer txn.Release()
 			require.NoError(t, h.ls.engine().ApplyPoolReapRefunds(
-				t.Context(), txn, epoch, boundarySlot,
+				t.Context(), txn, epoch, boundarySlot, eras.ConwayEraDesc.Id,
 			))
 			require.NoError(t, txn.Commit())
 			out.SetFailed = h.ls.utxoSetFailed.Load()

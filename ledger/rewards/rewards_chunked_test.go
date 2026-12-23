@@ -131,6 +131,24 @@ func TestValidateSnapshotAllocations(t *testing.T) {
 	}
 }
 
+// Not t.Parallel: testing.AllocsPerRun measures process-wide allocations.
+func TestApplyPoolMemberRewardsAllocations(t *testing.T) {
+	pool := genChunkedPool(rand.New(rand.NewSource(1)), 1, 1000)
+	poolReward := PoolReward{PoolReward: 1_000_000_000, LeaderReward: 10_000}
+	params := Parameters{
+		ProtocolMajorVersion: 12,
+		MinPoolMargin:        big.NewRat(1, 10),
+	}
+	allocations := testing.AllocsPerRun(10, func() {
+		if _, err := ApplyPoolMemberRewards(pool, poolReward, params); err != nil {
+			panic(err)
+		}
+	})
+	if allocations > 50 {
+		t.Fatalf("pool member rewards allocated %.0f times, want at most 50", allocations)
+	}
+}
+
 // poolSummaryOf strips Delegators/Owners, matching what a caller reading only
 // reward_pool_input rows (no reward_stake_input scan) would have for Pass 1.
 func poolSummaryOf(pool Pool) Pool {

@@ -34,6 +34,7 @@ import (
 	rtrace "runtime/trace"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1018,11 +1019,15 @@ type LedgerStateConfig struct {
 	// MaxConcurrentEvaluations bounds transaction evaluations running at
 	// once across every API front end. Zero, the default, is unlimited.
 	MaxConcurrentEvaluations int
-	PromRegistry             prometheus.Registerer
-	Logger                   *slog.Logger
-	Database                 *database.Database
-	ChainManager             *chain.ChainManager
-	EventBus                 *event.EventBus
+	// MempoolCapacity is the mempool's configured capacity in bytes. It sizes
+	// the signature result cache so that pending transactions stay cached;
+	// zero keeps the minimum size.
+	MempoolCapacity int64
+	PromRegistry    prometheus.Registerer
+	Logger          *slog.Logger
+	Database        *database.Database
+	ChainManager    *chain.ChainManager
+	EventBus        *event.EventBus
 	// UtxoSet is the live UTxO set, the only copy of it: the metadata store
 	// keeps no utxo rows, validation reads only the set, rollbacks roll the
 	// set back from its own journal, and UTxO stake is read from the set.
@@ -2584,7 +2589,7 @@ func NewLedgerState(cfg LedgerStateConfig) (*LedgerState, error) {
 		db:                 cfg.Database,
 		chain:              cfg.ChainManager.PrimaryChain(),
 		epochNonceHexCache: make(map[uint64]epochNonceHexCacheEntry),
-		sigResults:         eras.NewSignatureResultCache(),
+		sigResults:         eras.NewSignatureResultCache(cfg.MempoolCapacity),
 		validationEnabled:  cfg.ValidateHistorical,
 		plutusEvalCtxCache: eras.NewPlutusEvalContextCache(),
 		phase2Results:      eras.NewPhase2ResultCache(),
@@ -12217,16 +12222,42 @@ func (ls *LedgerState) warnOnPreByronPrefixEpochCache() {
 	)
 }
 
-// dijkstraScheduledAfterGenesis reports whether the configuration schedules
-// the Dijkstra hard fork at an epoch after genesis. HardForkEpoch ignores the
-// override unless ExperimentalHardForksEnabled is set, as the era shape does,
-// so the start era and the transition trigger always agree.
-func dijkstraScheduledAfterGenesis(cfg *cardano.CardanoNodeConfig) bool {
+// scheduledStartEra returns the era a fresh database starts in when the
+// genesis protocol major names startEraId. The reference node's hard-fork
+// combinator enters exactly the eras whose hard fork fires at epoch 0, so the
+// configured schedule wins over the major in both directions: the start stops
+// before the first era, from Allegra up to startEraId, scheduled after epoch
+// 0, and moves on through each following era scheduled at epoch 0, Shelley
+// included when the major is Byron's. An era past startEraId with no schedule
+// ends the walk. A Shelley fork after epoch 0 is left to the Byron prefix
+// check. HardForkEpoch is what the era shape turns into at-epoch triggers, so
+// the start era and the later transitions always agree.
+func scheduledStartEra(
+	cfg *cardano.CardanoNodeConfig,
+	eraList []eras.EraDesc,
+	startEraId uint,
+) uint {
 	if cfg == nil {
-		return false
+		return startEraId
 	}
-	epoch, scheduled := cfg.HardForkEpoch("dijkstra")
-	return scheduled && epoch > 0
+	start := startEraId
+	for _, era := range eraList {
+		if era.Id == eras.ByronEraDesc.Id {
+			continue
+		}
+		epoch, scheduled := cfg.HardForkEpoch(strings.ToLower(era.Name))
+		if era.Id <= startEraId {
+			if era.Id > eras.ShelleyEraDesc.Id && scheduled && epoch > 0 {
+				return era.Id - 1
+			}
+			continue
+		}
+		if era.Id != start+1 || !scheduled || epoch > 0 {
+			break
+		}
+		start = era.Id
+	}
+	return start
 }
 
 // shelleyDeclaredAtGenesis reports whether the configuration declares that
@@ -12314,14 +12345,16 @@ func (ls *LedgerState) setEpochCache(
 		!shelleyDeclaredAtGenesis(ls.config.CardanoNodeConfig) {
 		startEraId = eras.ByronEraDesc.Id
 	}
-	// A Shelley genesis protocol major of 12 identifies Dijkstra, but a
-	// configuration that schedules the Dijkstra hard fork at a later epoch
-	// keeps the earlier epochs in Conway. Starting in Dijkstra would forge
-	// Dijkstra blocks before the fork, which a reference node rejects.
-	if startEraId == eras.DijkstraEraDesc.Id &&
-		!ls.config.StartInDijkstra &&
-		dijkstraScheduledAfterGenesis(ls.config.CardanoNodeConfig) {
-		startEraId = eras.ConwayEraDesc.Id
+	// A configured hard-fork schedule decides the start era, as it does for a
+	// reference node. Starting in a later era would forge blocks of an era the
+	// network has not reached, and starting in an earlier one blocks of an
+	// era it has left; a reference node rejects both.
+	if !ls.config.StartInDijkstra {
+		startEraId = scheduledStartEra(
+			ls.config.CardanoNodeConfig,
+			ls.eraList(),
+			startEraId,
+		)
 	}
 	if ls.config.StartInDijkstra {
 		startEraId = eras.DijkstraEraDesc.Id
@@ -14612,6 +14645,16 @@ func (ls *LedgerState) persistedMaxBlockSize() uint64 {
 	ls.persistedBlockSize = size
 	ls.persistedBlockSizeLoaded = true
 	return size
+}
+
+// PreverifyTransactionSignatures verifies tx's witness signatures into the
+// signature result cache, so that a later validation of tx only looks the
+// outcome up. It reads no ledger state, rejects nothing, and is safe to call
+// concurrently, including during a validation session.
+func (ls *LedgerState) PreverifyTransactionSignatures(tx lcommon.Transaction) {
+	if ls.sigResults != nil {
+		ls.sigResults.Verify(tx)
+	}
 }
 
 // SignatureResultCache returns the cache of witness signature verification
