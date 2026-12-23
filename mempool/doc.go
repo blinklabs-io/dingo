@@ -62,6 +62,19 @@
 // invalidates leaves the pool (with a remove event) without waiting for the
 // failure cooldown. A validator without it, and any other revalidation
 // failure, waits out the cooldown, during which chain updates do not rebuild.
+// A rebuild that commits before the ledger has applied the latest update is
+// retried the same way while the pool holds transactions.
+//
+// # Snapshots
+//
+// SnapshotTransactions and SnapshotHashes report the pool together with the
+// applied ledger tip it was judged against, as LocalTxMonitor serves it. A
+// chain update evicts the transactions its block confirmed at once, before the
+// ledger applies the block; the snapshot from before the eviction is reported
+// until a rebuild judges the pool against a ledger that has applied the
+// update. The reference mempool syncs with a new ledger state in one step, so
+// the tip moves and the confirmed and invalidated transactions leave the
+// snapshot in one change.
 //
 // # Eviction and watermarks
 //
