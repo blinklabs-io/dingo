@@ -18,6 +18,7 @@ package lifecycle
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -58,4 +59,45 @@ func TestMountInfoHasMountPoint(t *testing.T) {
 	require.True(t, mountInfoHasMountPoint(table, "/data/db"))
 	require.True(t, mountInfoHasMountPoint(table, "/data/my db"))
 	require.False(t, mountInfoHasMountPoint(table, "/data/other"))
+}
+
+// The mount table spells mount points as absolute paths with symlinks
+// resolved, so a relative or symlinked spelling of the data directory must
+// still match its entry.
+func TestRestoreTargetIsMountPointResolvesSpelling(t *testing.T) {
+	t.Parallel()
+
+	real, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	target := filepath.Join(real, "db")
+	require.NoError(t, os.Mkdir(target, 0o700))
+	link := filepath.Join(t.TempDir(), "link")
+	require.NoError(t, os.Symlink(real, link))
+	cwd, err := os.Getwd()
+	require.NoError(t, err)
+	relative, err := filepath.Rel(cwd, target)
+	require.NoError(t, err)
+
+	mounted := func() (string, error) {
+		return fmt.Sprintf("1 2 0:3 / %s rw - ext4 dev rw\n", target), nil
+	}
+	unmounted := func() (string, error) {
+		return "1 2 0:3 / /elsewhere rw - ext4 dev rw\n", nil
+	}
+	for name, spelling := range map[string]string{
+		"absolute": target,
+		"relative": relative,
+		"symlink":  filepath.Join(link, "db"),
+	} {
+		got, err := restoreTargetIsMountPointIn(
+			filepath.Dir(spelling), spelling, mounted,
+		)
+		require.NoError(t, err, name)
+		require.True(t, got, name)
+		got, err = restoreTargetIsMountPointIn(
+			filepath.Dir(spelling), spelling, unmounted,
+		)
+		require.NoError(t, err, name)
+		require.False(t, got, name)
+	}
 }

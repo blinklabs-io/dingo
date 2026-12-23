@@ -30,6 +30,18 @@ import (
 // enough: on Linux the mount table is consulted too. An absent target is not a
 // mount point.
 func restoreTargetIsMountPoint(parent, target string) (bool, error) {
+	return restoreTargetIsMountPointIn(parent, target, readMountTable)
+}
+
+func readMountTable() (string, error) {
+	table, err := os.ReadFile("/proc/self/mountinfo")
+	return string(table), err
+}
+
+func restoreTargetIsMountPointIn(
+	parent, target string,
+	readTable func() (string, error),
+) (bool, error) {
 	targetInfo, err := os.Lstat(target)
 	if os.IsNotExist(err) {
 		return false, nil
@@ -46,11 +58,30 @@ func restoreTargetIsMountPoint(parent, target string) (bool, error) {
 	if ok && parentOK && targetStat.Dev != parentStat.Dev {
 		return true, nil
 	}
-	table, err := os.ReadFile("/proc/self/mountinfo")
+	table, err := readTable()
 	if err != nil {
 		return false, nil //nolint:nilerr // no mount table on this platform
 	}
-	return mountInfoHasMountPoint(string(table), filepath.Clean(target)), nil
+	resolved, err := resolveRestoreTarget(target)
+	if err != nil {
+		return false, err
+	}
+	return mountInfoHasMountPoint(table, resolved), nil
+}
+
+// resolveRestoreTarget returns target as the mount table spells it: absolute,
+// with symlinks resolved in every component but the last. The last element is
+// kept because a symlinked data directory is renamed, not followed.
+func resolveRestoreTarget(target string) (string, error) {
+	abs, err := filepath.Abs(target)
+	if err != nil {
+		return "", fmt.Errorf("resolve restore target %q: %w", target, err)
+	}
+	dir, err := filepath.EvalSymlinks(filepath.Dir(abs))
+	if err != nil {
+		return "", fmt.Errorf("resolve restore target %q: %w", target, err)
+	}
+	return filepath.Join(dir, filepath.Base(abs)), nil
 }
 
 // mountInfoHasMountPoint reports whether a /proc/self/mountinfo table lists
