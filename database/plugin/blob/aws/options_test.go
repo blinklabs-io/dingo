@@ -29,7 +29,6 @@ func TestWithPrefixPreservesObjectKeyLayout(t *testing.T) {
 		prefix string
 	}{
 		{name: "empty", prefix: ""},
-		{name: "without trailing slash", prefix: "foo"},
 		{name: "with trailing slash", prefix: "foo/"},
 	}
 
@@ -38,6 +37,19 @@ func TestWithPrefixPreservesObjectKeyLayout(t *testing.T) {
 			store, err := NewWithOptions(WithPrefix(testCase.prefix))
 			require.NoError(t, err)
 			require.Equal(t, testCase.prefix+"6b6579", store.fullKey("key"))
+		})
+	}
+}
+
+func TestNewWithOptionsRejectsPrefixWithoutTrailingSlash(t *testing.T) {
+	for _, prefix := range []string{"foo", "foo/bar", "dingo"} {
+		t.Run(prefix, func(t *testing.T) {
+			store, err := NewWithOptions(WithPrefix(prefix))
+			require.Error(t, err)
+			require.Nil(t, store)
+			require.ErrorContains(t, err, `must end in "/"`)
+			require.ErrorContains(t, err, "after renaming any objects")
+			require.ErrorContains(t, err, prefix+"/")
 		})
 	}
 }
@@ -73,7 +85,7 @@ func TestNewNormalizesDataDirPrefix(t *testing.T) {
 func TestWithPrefixOptionCanBeReusedConcurrently(t *testing.T) {
 	const workerCount = 16
 
-	option := WithPrefix("foo")
+	option := WithPrefix("foo/")
 	stores := make([]BlobStoreS3, workerCount)
 	var wg sync.WaitGroup
 	for i := range workerCount {
@@ -86,6 +98,6 @@ func TestWithPrefixOptionCanBeReusedConcurrently(t *testing.T) {
 	wg.Wait()
 
 	for i := range workerCount {
-		require.Equal(t, "foo6b6579", stores[i].fullKey("key"))
+		require.Equal(t, "foo/6b6579", stores[i].fullKey("key"))
 	}
 }
