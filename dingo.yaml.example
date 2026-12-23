@@ -933,7 +933,7 @@
 #         config:
 #           bucket: "dingo-archive"
 #           region: "us-east-1"
-#           prefix: "preview"
+#           prefix: "preview/" # must end in "/"
 #   barkPort: 9091
 #
 # History-expiry node (local blobs plus remote archive fallback):

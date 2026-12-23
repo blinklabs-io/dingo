@@ -124,6 +124,9 @@ func NewWithOptions(opts ...BlobStoreGCSOptionFunc) (*BlobStoreGCS, error) {
 	for _, opt := range opts {
 		opt(db)
 	}
+	if err := validatePrefix(db.prefix); err != nil {
+		return nil, err
+	}
 
 	// Set defaults
 	if db.logger == nil {
@@ -142,11 +145,39 @@ func (d *BlobStoreGCS) externalKey(key string) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("object key %q is outside configured prefix", key)
 	}
+	// An object named exactly the prefix, such as a console-created folder
+	// marker, decodes as empty hex but is not a storable key.
+	if key == "" {
+		return "", fmt.Errorf("object key is empty after prefix %q", d.prefix)
+	}
 	b, err := hex.DecodeString(key)
 	if err != nil {
 		return "", fmt.Errorf("failed decoding hex key %q: %w", key, err)
 	}
+	// Uppercase hex decodes to the same key but is not the object fullKey
+	// names for it, so a lookup of the decoded key would miss it.
+	if hex.EncodeToString(b) != key {
+		return "", fmt.Errorf("hex key %q is not lowercase", key)
+	}
 	return string(b), nil
+}
+
+// validatePrefix rejects a non-empty object prefix that does not end in "/".
+// Object names are the prefix followed by hex, so a bare prefix "foo" cannot
+// tell its own key "ab0c..." from key "0c..." of a store at "fooab".
+func validatePrefix(prefix string) error {
+	if prefix != "" && !strings.HasSuffix(prefix, "/") {
+		return fmt.Errorf(
+			"gcs blob: object prefix %q must end in \"/\"; use %q, "+
+				"after renaming any objects already stored as %s<hex-key> "+
+				"to %s<hex-key>",
+			prefix,
+			prefix+"/",
+			prefix,
+			prefix+"/",
+		)
+	}
+	return nil
 }
 
 func (d *BlobStoreGCS) isNamespacedObject(key string) bool {
