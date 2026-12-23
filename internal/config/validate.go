@@ -1666,7 +1666,7 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 			errs = append(errs, fmt.Errorf(
 				"databaseLifecycle.snapshotDir %q is not usable: %w (if "+
 					"running the official Docker image, a directory outside "+
-					"/data/db must be pre-chowned on the host to the "+
+					"/data must be pre-chowned on the host to the "+
 					"container's UID:GID, 1000:1000)",
 				c.DatabaseLifecycle.SnapshotDir, err,
 			))

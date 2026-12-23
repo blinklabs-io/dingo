@@ -2847,6 +2847,18 @@ without cleaning up is removed at once, since no process holds its lock. Windows
 directory handles take no such lock, so there only the seven-day cutoff applies.
 On Unix, a matching directory owned by another user is skipped rather than
 opened or removed.
+
+Because the work directories are siblings of the restore target and the restored
+directory is activated by renaming it into place, the target's parent must be
+writable by the node and on the same filesystem as the target, and the target
+must not itself be a mount point. Restore checks both before resolving the
+snapshot and fails with a message naming the parent directory otherwise (the
+mount check is skipped on Windows). The container image meets this by declaring
+`VOLUME /data` with the database at `/data/db` inside it. A deployment that
+mounts a volume directly at `/data/db` must mount it at `/data` instead: stop
+the node, create `db` inside the volume, move the existing database files into
+it, and remount the volume at `/data`. A snapshot directory bind-mounted from
+the host must still be owned by UID:GID 1000:1000.
 Bark snapshot verification authenticates and inspects the manifest before
 resolving storage providers and supports only Badger plus SQLite, whose complete
 restore fits inside the temporary local target. It rejects PostgreSQL/MySQL

@@ -22,6 +22,10 @@
 #   - Signal forwarding for graceful shutdown
 #   - Debug mode with verbose logging
 #
+# The image declares VOLUME /data and keeps the database at /data/db inside it,
+# so a live restore can create its work directories beside the database on the
+# same volume.
+#
 # Environment variables:
 #   CARDANO_NETWORK       - Named network: mainnet, preprod, preview, dijkstra, devnet (default: preview)
 #   CARDANO_CONFIG        - Path to cardano node config.json (auto-set from network)

@@ -1801,8 +1801,10 @@
   #
   # Docker image note: the container always runs as a non-root user with a
   # pinned UID:GID of 1000:1000 (see Dockerfile) and never chowns anything
-  # at startup. /data/db is chowned to 1000:1000 at image build time, so a
-  # snapshotDir left under /data/db works with no extra steps. A
+  # at startup. /data is chowned to 1000:1000 at image build time, so a
+  # snapshotDir such as /data/snapshots works with no extra steps. Keep it
+  # outside the database directory (/data/db): a restore replaces that whole
+  # directory, snapshots included. A
   # snapshotDir bind-mounted from a separate host directory must be
   # pre-chowned to 1000:1000 on the host before mounting, or dingo will
   # fail to start with a clear "not writable" error instead of a raw
