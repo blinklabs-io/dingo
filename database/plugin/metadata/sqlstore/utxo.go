@@ -2220,34 +2220,40 @@ func appendUtxoAnyAssetPredicate(
 const utxoHoldsAnyAssetPredicate = " AND EXISTS (SELECT 1 FROM asset_holding h " +
 	"WHERE h.utxo_id = utxo.id)"
 
-// historyAssetHoldingsBound is the most holdings an asset may have for a
-// history page to read them all. Holdings carry no creation position, so
-// resolving them first reads and sorts every one on every page whatever the
-// cursor, and Kupo pages 512 rows at a time. Up to this bound that costs a
-// constant per page; past it the asset is common enough that the creation
-// order reaches a page's rows after a few probes, and a cursor starts that
-// walk where the previous page ended.
+// historyAssetHoldingsBound is the most holdings of an asset that satisfy a
+// history query's status and creation filters for the page to read them all.
+// Holdings carry no creation position, so resolving them first reads and
+// sorts every matching one on every page whatever the cursor, and Kupo pages
+// 512 rows at a time. Up to this bound that costs a constant per page; past
+// it the matches are dense enough that the creation order reaches a page's
+// rows after a few probes, and a cursor starts that walk where the previous
+// page ended.
 const historyAssetHoldingsBound = 8192
 
-// assetHoldingsWithin reports whether the asset_identity rows that
-// identityFilter (a condition on alias i, bound to args) admits have at most
-// bound holdings in total. It reads at most bound+1 entries of
-// idx_asset_holding_asset_id.
+// assetHoldingsWithin reports whether the holdings of the asset_identity rows
+// that identityFilter (a condition on alias i, bound to identityArgs) admits,
+// restricted to outputs satisfying outputFilter (a condition on utxo and the
+// spend alias s, bound to outputArgs), number at most bound. It reads at most
+// bound+1 matching holdings.
 func (s *Store) assetHoldingsWithin(
 	ctx context.Context,
 	db queryer,
 	identityFilter string,
-	args []any,
+	identityArgs []any,
+	outputFilter string,
+	outputArgs []any,
 	bound int,
 ) (bool, error) {
+	args := append(append([]any{}, identityArgs...), outputArgs...)
 	var holdings int
 	err := db.QueryRowContext(
 		ctx,
 		s.dialect.Rebind(
 			"SELECT COUNT(*) FROM (SELECT 1 FROM asset_holding h "+
-				"WHERE h.asset_id IN (SELECT i.id FROM asset_identity i "+
-				"WHERE "+identityFilter+") LIMIT "+strconv.Itoa(bound+1)+
-				") AS bounded",
+				"JOIN utxo ON utxo.id = h.utxo_id"+utxoSpendJoin+
+				" WHERE h.asset_id IN (SELECT i.id FROM asset_identity i "+
+				"WHERE "+identityFilter+") AND "+outputFilter+
+				" LIMIT "+strconv.Itoa(bound+1)+") AS bounded",
 		),
 		args...,
 	).Scan(&holdings)
@@ -2683,9 +2689,26 @@ func (s *Store) GetUtxosWithHistory(
 		}
 		rareAsset := false
 		if query.MatchAllAddresses {
+			outputFilter := "1 = 1"
+			outputArgs := []any{}
+			switch query.Status {
+			case models.UtxoHistoryStatusAll:
+			case models.UtxoHistoryStatusUnspent:
+				outputFilter += " AND " + liveJoined
+			case models.UtxoHistoryStatusSpent:
+				outputFilter += " AND s.slot IS NOT NULL"
+			}
+			if query.CreatedAfter != nil {
+				outputFilter += " AND utxo.created_slot >= ?"
+				outputArgs = append(outputArgs, *query.CreatedAfter)
+			}
+			if query.CreatedBefore != nil {
+				outputFilter += " AND utxo.created_slot <= ?"
+				outputArgs = append(outputArgs, *query.CreatedBefore)
+			}
 			rareAsset, err = s.assetHoldingsWithin(
 				ctx, db, identityFilter, args[len(args)-identityArgs:],
-				historyAssetHoldingsBound,
+				outputFilter, outputArgs, historyAssetHoldingsBound,
 			)
 			if err != nil {
 				return nil, err

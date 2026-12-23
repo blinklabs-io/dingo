@@ -132,6 +132,96 @@ func TestUtxoHistoryCommonAssetPagesFromCursor(t *testing.T) {
 	}
 }
 
+// seedSparseLiveAsset adds asset 4 (policy p4) held by outputs 1 through
+// holders, every one spent except output live, so its holdings exceed
+// historyAssetHoldingsBound while only one holding is live.
+func seedSparseLiveAsset(t *testing.T, store *Store, holders, live int) {
+	t.Helper()
+	for _, statement := range []string{
+		`INSERT INTO asset_identity (id, policy_id, name) VALUES
+    (4, x'7034', x'6e31')`,
+		fmt.Sprintf(`
+WITH RECURSIVE n(i) AS (
+    SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < %d
+)
+INSERT INTO asset_holding (utxo_id, asset_id, amount)
+SELECT i, 4, '1' FROM n`, holders),
+		fmt.Sprintf(`
+WITH RECURSIVE n(i) AS (
+    SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < %d
+)
+INSERT INTO utxo_spend (utxo_id, slot)
+SELECT i, i + 1 FROM n
+WHERE i <> %d AND i NOT IN (SELECT utxo_id FROM utxo_spend)`,
+			holders, live),
+		"ANALYZE",
+	} {
+		_, err := store.writeDB.Exec(statement)
+		require.NoError(t, err, statement)
+	}
+	require.NoError(t, store.refreshReadPool(t.Context()))
+}
+
+// An asset with more holdings than historyAssetHoldingsBound but one live
+// holder is a rare match for an unspent read: the creation order would visit
+// every output to reach it, so the read starts from the holdings. The same
+// asset read over every status is dense and pages in creation order.
+func TestUtxoHistorySparseLiveAssetDrivesFromHoldings(t *testing.T) {
+	t.Parallel()
+	skipPlanTestUnderRace(t)
+	holders := historyAssetHoldingsBound + 1808
+	live := holders/2 + 1
+	store, recorder := newRecordingSQLiteStore(t)
+	seedHistoryAssetUtxos(t, store, historyAssetUtxos, true)
+	seedSparseLiveAsset(t, store, holders, live)
+	utxoStatement := regexp.MustCompile(`\bFROM utxo\b`)
+	for _, tc := range []struct {
+		label  string
+		status models.UtxoHistoryStatus
+		sparse bool
+		rows   int
+	}{
+		{"unspent", models.UtxoHistoryStatusUnspent, true, 1},
+		{"spent", models.UtxoHistoryStatusSpent, false, holders - 1},
+		{"all", models.UtxoHistoryStatusAll, false, holders},
+	} {
+		query := models.UtxoHistoryQuery{
+			MatchAllAddresses: true,
+			FilterByAsset:     true,
+			AssetPolicyID:     []byte("p4"),
+			Status:            tc.status,
+			Limit:             holders + 1,
+		}
+		mark := len(recorder.snapshot())
+		rows, err := store.GetUtxosWithHistory(&query, nil)
+		require.NoError(t, err)
+		require.Len(t, rows, tc.rows, tc.label)
+		var statement string
+		for _, recorded := range recorder.snapshot()[mark:] {
+			if utxoStatement.MatchString(recorded) &&
+				strings.Contains(recorded, "created_transaction") {
+				statement = recorded
+			}
+		}
+		require.NotEmpty(t, statement, tc.label)
+		args := make([]any, strings.Count(statement, "?"))
+		for i := range args {
+			args[i] = []byte("p4")
+		}
+		plan := queryPlan(t, store.writeDB, statement, args...)
+		if tc.sparse {
+			require.Contains(t, plan, "idx_asset_holding_asset_id",
+				"%s must start from the asset's holdings.\nplan: %s",
+				tc.label, plan)
+			require.NotContains(t, plan, "idx_utxo_created_position",
+				"%s walks the creation order.\nplan: %s", tc.label, plan)
+		} else {
+			require.Contains(t, plan, "idx_utxo_created_position",
+				"%s must read the creation order.\nplan: %s", tc.label, plan)
+		}
+	}
+}
+
 func assertHistoryAssetPlans(t *testing.T, analyze bool) {
 	store, recorder := newRecordingSQLiteStore(t)
 	seedHistoryAssetUtxos(t, store, historyAssetUtxos, analyze)

@@ -11287,15 +11287,17 @@ per holding. With an address filter the asset filter
 remains a per-row `EXISTS` over the already narrowed set.
 `GetUtxosWithHistory` (the Kupo `/matches` asset patterns) takes the same
 holdings-first form for `FilterByAsset` with `MatchAllAddresses`, whatever the
-status, when the asset has at most 8192 holdings (counted by a bounded probe of
-`idx_asset_holding_asset_id` before the page): its creation-order read would
-otherwise walk `idx_utxo_created_position` over every output ever created,
-probing the holdings of each, before reaching a rare asset's holders.
+status, when at most 8192 holdings of the asset satisfy the query's status and
+creation bounds (counted by a bounded probe of `idx_asset_holding_asset_id`
+joined to `utxo` and `utxo_spend` before the page): its creation-order read
+would otherwise walk `idx_utxo_created_position` over every output ever
+created, probing the holdings of each, before reaching a sparse set of
+matches, such as the live holders of an asset mostly spent.
 Holdings carry no creation position, so the keyset cursor cannot bound that
 read, and every page would read and sort all of them; Kupo pages 512 rows at a
-time, so an asset with more holdings than the bound, or any asset with an
-address pattern, stays a per-row `EXISTS` read in creation order from the
-cursor, where a common asset meets the page limit after a few probes.
+time, so an asset with more matching holdings than the bound, or any asset
+with an address pattern, stays a per-row `EXISTS` read in creation order from
+the cursor, where dense matches meet the page limit after a few probes.
 `UtxoWithOrderingQuery.AnyAsset` admits a UTxO holding any of several
 `(optional policy, optional name)` patterns, ANDed with `FilterByAsset`, and
 takes the same two forms with the identity conditions ORed. A name without a
