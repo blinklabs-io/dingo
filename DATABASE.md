@@ -2852,14 +2852,19 @@ Because the work directories are siblings of the restore target and the restored
 directory is activated by renaming it into place, the target's parent must be
 writable by the node and on the same filesystem as the target, and the target
 must not itself be a mount point. Restore checks both before resolving the
-snapshot and fails with a message naming the parent directory otherwise (the
-mount check is skipped on Windows). The container image meets this by declaring
-`VOLUME /data` with the database at `/data/db` inside it. A deployment that
-mounts a volume directly at `/data/db` must mount it at `/data` instead: stop
-the node, create `db` inside the volume, move the existing database files into
-it, give `db` and everything in it to UID:GID 1000:1000 (the image runs as that
-user and changes no ownership at startup), and remount the volume at `/data`. A
-snapshot directory bind-mounted from the host must also be owned by UID:GID
+snapshot and fails with a message naming the problem otherwise (the mount check
+is skipped on Windows). The container image declares `VOLUME /data/db` and
+defaults the database path to `/data/db`, which is that mount point, so live
+restore does not work with the default layout. Setting
+`CARDANO_DATABASE_PATH=/data/db/current` puts the database in a subdirectory of
+the volume, whose root the node owns and which shares its filesystem, and
+restore then works with the unchanged image. To move an existing deployment:
+stop the node, create `current` inside the volume owned by UID:GID 1000:1000
+(the image runs as that user and changes no ownership at startup), move the
+database files into it, give them to 1000:1000, set the variable, and start the
+node. A `snapshotDir` must be outside the database directory, for example
+`/data/db/snapshots`, because a restore replaces the whole database directory.
+A snapshot directory bind-mounted from the host must be owned by UID:GID
 1000:1000. If a live restore is interrupted between its two renames, the old
 database is left at `<database path>.pre-restore` with no database directory;
 while that path exists the image's entrypoint neither creates the database

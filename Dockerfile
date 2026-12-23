@@ -93,10 +93,8 @@ COPY --from=txtop /bin/txtop /usr/local/bin/
 COPY --chmod=0755 bin/entrypoint.sh /bin/entrypoint.sh
 ENV CARDANO_NODE_BINARY=dingo
 ENV CARDANO_NETWORK=preview
-# The volume is /data, not /data/db: a live restore builds its work directories
-# beside the database directory and activates them by rename, so the database
-# directory's parent must be writable and on the same volume.
-VOLUME /data
+# Create database dir owned by container user
+VOLUME /data/db
 ENV CARDANO_DATABASE_PATH=/data/db
 # Create socket dir owned by container user
 VOLUME /ipc
@@ -133,22 +131,22 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
 # UID/GID are pinned (not left to adduser's dynamic system-UID allocation)
 # so they're stable and documentable across image rebuilds: this container
 # never runs as root, so a custom --db-snapshot-dir (or any other data path)
-# bind-mounted from outside /data must be pre-chowned by the operator to
+# bind-mounted from outside /data/db must be pre-chowned by the operator to
 # this UID:GID on the host before mounting -- see dingo.yaml.example's
 # snapshotDir entry.
 RUN addgroup --system --gid 1000 dingo && \
   adduser --system --uid 1000 --no-create-home --ingroup dingo dingo
-RUN mkdir -p /data/db /ipc && chown -R dingo:dingo /data /ipc
+RUN mkdir -p /data/db /ipc && chown -R dingo:dingo /data/db /ipc
 USER dingo
 ENTRYPOINT ["/bin/entrypoint.sh"]
 CMD ["serve"]
 
 FROM dingo AS antithesis
 USER root
-# This stage runs as root, but the base image chowned /data and /ipc to
+# This stage runs as root, but the base image chowned /data/db and /ipc to
 # dingo. The listener refuses a socket directory owned by neither the current
 # user nor root, so hand both directories to root to match the user.
-RUN chown -R root:root /data /ipc
+RUN chown -R root:root /data/db /ipc
 RUN apt-get update -y && \
   apt-get install -y \
     curl \

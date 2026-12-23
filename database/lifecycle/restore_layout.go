@@ -36,7 +36,9 @@ func CheckRestoreLayout(targetDataDir string) error {
 			"restore needs to create work directories beside %q but cannot "+
 				"write to %q: %w; the data directory's parent must be "+
 				"writable by the node and on the same filesystem as the "+
-				"data directory",
+				"data directory; put the database in a subdirectory of its "+
+				"volume (for the container image, set CARDANO_DATABASE_PATH "+
+				"to /data/db/current)",
 			targetDataDir, workParent, err,
 		)
 	}
@@ -51,8 +53,9 @@ func CheckRestoreLayout(targetDataDir string) error {
 		return errors.New(
 			"data directory " + targetDataDir + " is a mount point: restore " +
 				"activates by renaming a staging directory into place, which " +
-				"cannot replace a mount; mount the volume at " + workParent +
-				" and keep the database in a subdirectory of it",
+				"cannot replace a mount; use a subdirectory of the mounted " +
+				"volume as the database path, for example " +
+				filepath.Join(targetDataDir, "current"),
 		)
 	}
 	return nil

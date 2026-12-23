@@ -93,7 +93,7 @@ services:
     volumes:
       - p1-configs:/configs:ro
       - ./topology/dingo-producer.json:/topology/topology.json:ro
-      - dingo-producer-data:/data
+      - dingo-producer-data:/data/db
       - dingo-producer-ipc:/ipc
     ports:
       - "${ERASTEST_DINGO_PORT:-3020}:3001"

@@ -151,7 +151,7 @@ services:
     volumes:
       - p1-configs:/configs:ro
       - ${DEVNET_TOPOLOGY_DIR:-./topology}/dingo-1.json:/topology/topology.json:ro
-      - dingo-1-data:/data
+      - dingo-1-data:/data/db
       - dingo-1-ipc:/ipc
     ports:
       - "${DEVNET_DINGO1_PORT:-3010}:3001"
@@ -180,7 +180,7 @@ services:
     volumes:
       - p2-configs:/configs:ro
       - ${DEVNET_TOPOLOGY_DIR:-./topology}/dingo-2.json:/topology/topology.json:ro
-      - dingo-2-data:/data
+      - dingo-2-data:/data/db
       - dingo-2-ipc:/ipc
     ports:
       - "${DEVNET_DINGO2_PORT:-3013}:3001"
@@ -209,7 +209,7 @@ services:
     volumes:
       - p3-configs:/configs:ro
       - ${DEVNET_TOPOLOGY_DIR:-./topology}/dingo-3.json:/topology/topology.json:ro
-      - dingo-3-data:/data
+      - dingo-3-data:/data/db
       - dingo-3-ipc:/ipc
     ports:
       - "${DEVNET_DINGO3_PORT:-3014}:3001"
@@ -239,7 +239,7 @@ services:
     volumes:
       - p1-configs:/configs:ro
       - ${DEVNET_TOPOLOGY_DIR:-./topology}/dingo-relay.json:/topology/topology.json:ro
-      - dingo-relay-data:/data
+      - dingo-relay-data:/data/db
       - dingo-relay-ipc:/ipc
     ports:
       - "${DEVNET_DINGO_RELAY_PORT:-3015}:3001"
@@ -349,7 +349,7 @@ services:
     volumes:
       - p1-configs:/configs:ro
       - ${DEVNET_TOPOLOGY_DIR:-./topology}/dingo-producer.json:/topology/topology.json:ro
-      - dingo-producer-data:/data
+      - dingo-producer-data:/data/db
       - dingo-producer-ipc:/ipc
     ports:
       - "${DEVNET_DINGO_PORT:-3010}:3001"
@@ -540,7 +540,7 @@ services:
       KOIOS_PARITY_ENABLED: "${DEVNET_KOIOS_PARITY_ENABLED:-false}"
       KOIOS_PARITY_BASE_URL: "${DEVNET_KOIOS_PARITY_BASE_URL:-https://preview-koios.tosidrop.me/api/v1}"
     volumes:
-      - koios-parity-dingo-data:/data
+      - koios-parity-dingo-data:/data/db
       - koios-parity-dingo-ipc:/ipc
       - ./koios-parity/entrypoint-wrapper.sh:/koios-parity/entrypoint-wrapper.sh:ro
     ports:
