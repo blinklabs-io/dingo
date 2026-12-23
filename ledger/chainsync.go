@@ -45,7 +45,6 @@ import (
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/ledger/governance"
 	"github.com/blinklabs-io/dingo/ledger/hardfork"
-	eventtypes "github.com/blinklabs-io/dingo/ledger/internal/events"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
@@ -3534,7 +3533,7 @@ func (ls *LedgerState) replayBufferedHeaderEvents(
 			ls.rejectBufferedHeaderEvents(events[i:], pending)
 			return nil
 		}
-		evt = eventtypes.Replay(evt)
+		evt.peerHeaderHistoryReplay = true
 		if err := ls.handleEventChainsyncBlockHeaderWithPending(evt, pending); err != nil {
 			ls.rejectBufferedHeaderEvents(events[i+1:], pending)
 			return err
@@ -5180,7 +5179,7 @@ func (ls *LedgerState) handleEventChainsyncBlockHeaderWithPending(
 	admissionResolved := false
 	defer func() {
 		if !admissionResolved {
-			if eventtypes.IsReplay(e) {
+			if e.peerHeaderHistoryReplay {
 				ls.removePeerHeaderHistoryFrom(
 					connIdKey(e.ConnectionId),
 					e.Point,

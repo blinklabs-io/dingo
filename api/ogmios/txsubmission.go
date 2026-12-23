@@ -147,6 +147,22 @@ var eraDecodeOrder = []struct {
 	{gledger.TxTypeDijkstra, "dijkstra"},
 }
 
+// unwrapTransaction returns the transaction inside a CBOR-in-CBOR wrapper, or
+// txCbor itself when it has none. Opening the wrapper reads one byte string
+// and decodes nothing of the transaction.
+func unwrapTransaction(txCbor []byte) []byte {
+	if !bytes.HasPrefix(txCbor, tag24) {
+		return txCbor
+	}
+	var inner cbor.WrappedCbor
+	// A wrapper followed by more data is left whole, so decoding it fails on
+	// the trailing bytes as unwrapped CBOR does.
+	if n, err := cbor.Decode(txCbor, &inner); err == nil && n == len(txCbor) {
+		return inner.Bytes()
+	}
+	return txCbor
+}
+
 // decodeTransaction decodes a submitted transaction in the first era that
 // accepts it, returning the bytes the transaction was decoded from.
 // A transaction that only Dijkstra can represent skips the earlier eras,
@@ -154,15 +170,7 @@ var eraDecodeOrder = []struct {
 func decodeTransaction(
 	txCbor []byte,
 ) (lcommon.Transaction, uint, []byte, error) {
-	if bytes.HasPrefix(txCbor, tag24) {
-		var inner cbor.WrappedCbor
-		// A wrapper followed by more data is left whole, so decoding it
-		// fails on the trailing bytes as unwrapped CBOR does.
-		if n, err := cbor.Decode(txCbor, &inner); err == nil &&
-			n == len(txCbor) {
-			txCbor = inner.Bytes()
-		}
-	}
+	txCbor = unwrapTransaction(txCbor)
 	detected, detectErr := safedecode.TransactionType(txCbor)
 	failures := make(map[string]string, len(eraDecodeOrder))
 	for _, era := range eraDecodeOrder {
@@ -196,6 +204,15 @@ func (t *txSubmission) submitTransaction(
 	_, txCbor, fault := decodeTransactionParams(raw)
 	if fault != nil {
 		return nil, fault
+	}
+	// The ledger's size limit is checked on the raw bytes before any era
+	// decoder runs: a request may carry far more than MaxTxSize, and decoding
+	// it in up to four eras would cost far more than refusing it. The wrapper
+	// is opened only to measure; decodeTransaction opens it again itself, so
+	// a wrapper is still removed exactly once.
+	err := mempool.CheckSubmittedTxSize(t.mempool, unwrapTransaction(txCbor))
+	if err != nil {
+		return nil, submitError(err, submitContext{resolve: t.resolver(ctx)})
 	}
 	tx, txType, txCbor, err := decodeTransaction(txCbor)
 	if err != nil {

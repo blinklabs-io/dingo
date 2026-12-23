@@ -36,6 +36,9 @@ type Server struct {
 	tls        apiconfig.EffectiveTLS
 	origins    []string
 	newSession func() session
+	// health answers GET /health and counts the sessions it reports. Nil
+	// answers 404.
+	health *health
 	// heartbeat delivers the WebSocket ping ticks; nil selects a ticker at
 	// the default interval.
 	heartbeat <-chan time.Time
@@ -62,11 +65,20 @@ func (s *Server) Start(ctx context.Context) error {
 		cancel:          cancel,
 		drained:         make(chan struct{}),
 		newSession:      s.newSession,
+		health:          s.health,
 		heartbeat:       s.heartbeat,
 		maxRequestBytes: s.maxRequestBytes,
 
 		maxQueuedRequests: s.maxQueuedRequests,
 		maxQueuedBytes:    s.maxQueuedBytes,
+	}
+	// The watcher starts only once this server is bound: a Start that loses
+	// to a running server must not touch the health state that server
+	// reports.
+	var watched chan struct{}
+	if s.health != nil && s.health.chain != nil {
+		watched = make(chan struct{})
+		transport.healthWatched = watched
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", transport.serve)
@@ -93,8 +105,18 @@ func (s *Server) Start(ctx context.Context) error {
 	if err != nil {
 		s.listener.Unpublish(server)
 		cancel()
+		if watched != nil {
+			close(watched)
+		}
+		return err
 	}
-	return err
+	if watched != nil {
+		go func() {
+			defer close(watched)
+			s.health.watch(runCtx)
+		}()
+	}
+	return nil
 }
 
 // Stop cancels active sessions and waits for them to release their state.
@@ -106,7 +128,10 @@ type transport struct {
 	handler    http.Handler
 	cancel     context.CancelFunc
 	newSession func() session
-	heartbeat  <-chan time.Time
+	health     *health
+	// healthWatched closes when the health tip watcher has stopped.
+	healthWatched <-chan struct{}
+	heartbeat     <-chan time.Time
 	// maxRequestBytes is Server.maxRequestBytes.
 	maxRequestBytes int64
 	// maxQueuedRequests and maxQueuedBytes are the Server fields.
@@ -124,6 +149,18 @@ func (t *transport) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (t *transport) serve(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/health" && t.health != nil {
+		switch r.Method {
+		case http.MethodGet:
+			t.health.serve(w, r)
+		case http.MethodOptions:
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.Header().Set("Allow", "GET, OPTIONS")
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+		return
+	}
 	if r.URL.Path != "/" {
 		http.NotFound(w, r)
 		return
@@ -159,7 +196,10 @@ func (t *transport) serveHTTPRPC(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
+	defer t.health.sessionStarted()()
+	t.health.messageReceived()
 	s := t.newSession().forHTTP()
+	s.unrouted = t.health.messageUnrouted
 	if s.release != nil {
 		defer s.release()
 	}
@@ -206,8 +246,15 @@ func shutdown(ctx context.Context, srv *http.Server) error {
 	}
 	select {
 	case <-t.drained:
-		return err
 	case <-ctx.Done():
 		return errors.Join(err, ctx.Err())
 	}
+	if t.healthWatched != nil {
+		select {
+		case <-t.healthWatched:
+		case <-ctx.Done():
+			return errors.Join(err, ctx.Err())
+		}
+	}
+	return err
 }

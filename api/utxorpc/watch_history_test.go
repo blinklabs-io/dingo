@@ -293,10 +293,24 @@ func TestConnect_WatchTx_UnavailableRolledBackBlockFailsStream(t *testing.T) {
 	t.Parallel()
 
 	scan := loadTestChainBlocksWithPeriodicTransactions(t, 80)
-	start := findEmptyFixtureRun(t, scan, 2)
-	blocks := scan[:start+2]
+	txIdx := -1
+	for idx := 2; idx < len(scan); idx++ {
+		block, err := gledger.NewBlockFromCbor(
+			scan[idx].Type,
+			scan[idx].Cbor,
+		)
+		require.NoError(t, err)
+		if len(block.Transactions()) > 0 {
+			txIdx = idx
+			break
+		}
+	}
+	require.GreaterOrEqual(t, txIdx, 2, "fixture has no transaction block")
+	blocks := scan[:txIdx+1]
+	applyCount := requireFixtureWatchTxAppliedCount(t, blocks[txIdx])
 	h := newUtxorpcConnectHarness(t, utxorpcHarnessOptions{blocks: blocks})
-	// No entry is retained, so the rollback needs the rebuild path.
+	// The block's entry exceeds the budget, so the rollback has to read the
+	// orphaned block back.
 	h.U.config.MaxWatchHistoryBytes = 1
 	h.U.config.LedgerState = &watchTxLedgerStateProbe{
 		UtxorpcLedgerState: h.LS,
@@ -307,15 +321,16 @@ func TestConnect_WatchTx_UnavailableRolledBackBlockFailsStream(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	stream := startWatchTxAt(t, ctx, h, blocks[start-1])
-	requireWatchTxIdle(t, stream)
-	requireWatchTxIdle(t, stream)
+	stream := startWatchTxAt(t, ctx, h, blocks[txIdx-1])
+	for range applyCount {
+		require.True(t, stream.Receive(), "stream ended: %v", stream.Err())
+	}
 
 	require.NoError(
 		t,
 		h.LS.Chain().Rollback(context.Background(), ocommon.NewPoint(
-			blocks[start-1].Slot,
-			blocks[start-1].Hash,
+			blocks[txIdx-1].Slot,
+			blocks[txIdx-1].Hash,
 		)),
 	)
 	require.False(t, stream.Receive())

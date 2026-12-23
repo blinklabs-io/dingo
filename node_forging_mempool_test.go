@@ -36,7 +36,7 @@ func (s *orderedMempoolSource) BlockCandidates() []mempool.MempoolTransaction {
 	return s.candidates
 }
 
-func (s *orderedMempoolSource) RemoveTxsByHash([]string) {}
+func (s *orderedMempoolSource) RemoveTxsConfirmedAt(uint64, []string) {}
 
 func TestForgingAdaptersUseBlockCandidateOrder(t *testing.T) {
 	t.Parallel()

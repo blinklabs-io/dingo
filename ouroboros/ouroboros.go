@@ -378,6 +378,10 @@ type Ouroboros struct {
 	acceptedHeaderTips map[ouroboros.ConnectionId][]byte
 	// Per-peer rate limiter for TxSubmission server
 	txSubmissionRateLimiter *txSubmissionRateLimiter
+	// txsubmissionClaims keeps the tx-submission loops of different
+	// connections from fetching the same transaction body at once. Nil
+	// disables the coordination.
+	txsubmissionClaims *txsubmissionClaims
 	// txsubmissionTiers sets the pause between transaction ID requests per
 	// connection. Nil disables tiering.
 	txsubmissionTiers *txsubmissionPollTiers
@@ -1093,6 +1097,8 @@ func newOuroboros(cfg OuroborosConfig) *Ouroboros {
 			burst,
 		)
 	}
+	o.txsubmissionClaims = newTxsubmissionClaims()
+	o.txsubmissionClaims.observe = o.recordTxsubmissionClaim
 	o.txsubmissionTiers = newTxsubmissionPollTiers()
 	if cfg.PromRegistry != nil {
 		o.initBlockfetchMetrics()

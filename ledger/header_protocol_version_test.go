@@ -450,9 +450,9 @@ func TestLedgerStateIsMainnet_PrimeMainnetNotRealMainnet(t *testing.T) {
 
 // TestLedgerStateIsMainnet_VectorNotRealMainnet pins the fix for the same
 // wedge on Apex Fusion's Vector networks. Their first Shelley block carries
-// protocol version 9.1 while the protocol parameters are at 2.0. gouroboros
-// registers neither network, so the Shelley genesis hash decides and the
-// configured name does not.
+// protocol version 9.1 while the protocol parameters are at 2.0. The Shelley
+// genesis hash decides and the configured name does not, also when gouroboros
+// registers that name with mainnet's magic.
 func TestLedgerStateIsMainnet_VectorNotRealMainnet(t *testing.T) {
 	t.Parallel()
 
@@ -531,8 +531,7 @@ func TestLedgerStateIsMainnet_UnknownNetworkNameFallsBackToGenesis(
 }
 
 // TestLedgerStateIsMainnet_NamedNetworkMagicMismatchStaysMainnet pins that
-// the override must be restricted to a network gouroboros itself registers as
-// sharing mainnet's magic (currently only prime-mainnet), not any registered
+// the override by name must be restricted to prime-mainnet, not any registered
 // name that simply isn't "mainnet". A node started with Network="preview"
 // against a genesis that (incorrectly, e.g. from a misconfiguration) declares
 // Mainnet must still enforce mainnet's BBODY strictness rather than have it

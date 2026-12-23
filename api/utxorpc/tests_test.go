@@ -1895,15 +1895,17 @@ func followTipStreamErr(
 	return "stream closed without error"
 }
 
-func TestConnect_FollowTip_RollbackEmitsReset(t *testing.T) {
+// A rollback below the stream's start has no block the client was sent to
+// undo, so it is a reset naming the rollback point.
+func TestConnect_FollowTip_RollbackBelowStartEmitsReset(t *testing.T) {
 	t.Parallel()
 
 	const n = 8
 	h := newUtxorpcConnectHarness(t, utxorpcHarnessOptions{numBlocks: n})
 	blocks := loadTestChainBlocks(t, n)
 	require.Len(t, blocks, n)
-	inter := blocks[5]
-	roll := ocommon.NewPoint(inter.Slot, inter.Hash)
+	inter := blocks[6]
+	roll := ocommon.NewPoint(blocks[5].Slot, blocks[5].Hash)
 	require.NoError(
 		t,
 		h.LS.Chain().ValidateRollback(context.Background(), roll),
@@ -1929,22 +1931,18 @@ func TestConnect_FollowTip_RollbackEmitsReset(t *testing.T) {
 	require.NoError(t, err)
 	requireFollowTipOpeningReset(t, stream, inter)
 
-	for i := range 2 {
-		require.True(
-			t,
-			stream.Receive(),
-			"expected two Apply frames before rollback: %s",
-			followTipStreamErr(t, stream),
-		)
-		apply, ok := stream.Msg().Action.(*sync.FollowTipResponse_Apply)
-		require.True(t, ok, "expected Apply, got %T", stream.Msg().Action)
-		require.NotNil(t, apply.Apply)
-		require.NotEmpty(t, apply.Apply.GetNativeBytes())
-		requireNativeBlockEnvelope(
-			t, blocks[6+i], apply.Apply.GetNativeBytes(),
-		)
-		require.NotNil(t, stream.Msg().GetTip())
-	}
+	require.True(
+		t,
+		stream.Receive(),
+		"expected an Apply frame before rollback: %s",
+		followTipStreamErr(t, stream),
+	)
+	apply, ok := stream.Msg().Action.(*sync.FollowTipResponse_Apply)
+	require.True(t, ok, "expected Apply, got %T", stream.Msg().Action)
+	require.NotNil(t, apply.Apply)
+	require.NotEmpty(t, apply.Apply.GetNativeBytes())
+	requireNativeBlockEnvelope(t, blocks[7], apply.Apply.GetNativeBytes())
+	require.NotNil(t, stream.Msg().GetTip())
 
 	require.NoError(t, h.LS.Chain().Rollback(context.Background(), roll))
 

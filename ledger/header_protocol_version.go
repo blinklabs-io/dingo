@@ -192,17 +192,13 @@ func ValidateHeaderProtocolVersion(
 // cardano-ledger's mainnet-only BBODY strictness there rejects headers a
 // chain's own nodes have already built on top of.
 //
-// A Mainnet-tagged genesis is only overridden to non-mainnet when both the
-// genesis actually loaded carries mainnet's network magic AND
-// ls.config.Network names a network gouroboros itself registers as
-// sharing that magic (currently just prime-mainnet) — the narrow, known
-// identity-reuse case this function exists to handle. Checking only the
-// registry's canonical magic for the configured name, without also
-// checking sg.NetworkMagic, would let Network="prime-mainnet" disable the
-// BBODY check for a genesis whose own magic doesn't actually match either
-// network — a misconfigured or corrupted genesis file, not the identity-
-// reuse case being handled. Any
-// other named network paired with a Mainnet-tagged genesis is a
+// A Mainnet-tagged genesis is only overridden to non-mainnet for the known
+// chains with this identity reuse. Prime mainnet is selected when
+// ls.config.Network names it AND the genesis actually loaded carries its
+// network magic. Checking only the name would let Network="prime-mainnet"
+// disable the BBODY check for a genesis whose own magic doesn't match — a
+// misconfigured or corrupted genesis file, not the identity-reuse case being
+// handled. Any other named network paired with a Mainnet-tagged genesis is a
 // configuration mismatch, not a recognized alias, and falls through to
 // the genesis-only answer (true) rather than silently relaxing the BBODY
 // check for a misconfigured node: a node started with, say, Network=
@@ -214,10 +210,10 @@ func ValidateHeaderProtocolVersion(
 // caller that predates this field.
 //
 // Apex Fusion's Vector mainnet and Vector testnet are the same identity-reuse
-// case, but gouroboros registers neither, so no configured name can select
-// the override for them. The hash of the loaded Shelley genesis does, whatever
-// name dingo was started with: it is the chain's initial nonce, so a genesis
-// carrying it cannot follow real Cardano mainnet.
+// case. The hash of the loaded Shelley genesis selects them, whatever name
+// dingo was started with: it is the chain's initial nonce, so a genesis
+// carrying it cannot follow real Cardano mainnet. Their names select nothing,
+// also when gouroboros registers them with mainnet's magic.
 //
 // Fails closed: when CardanoNodeConfig or Shelley genesis is missing,
 // or the networkId field carries an unrecognized value, returns
@@ -238,30 +234,9 @@ func (ls *LedgerState) isMainnet() (bool, error) {
 		if _, ok := ls.config.CardanoNodeConfig.VectorNetwork(); ok {
 			return false, nil
 		}
-		if ls.config.Network != "" &&
-			sg.NetworkMagic == ouroboros.NetworkCardanoMainnet.NetworkMagic {
-			if known, ok := ouroboros.NetworkByName(ls.config.Network); ok &&
-				known.Name != ouroboros.NetworkCardanoMainnet.Name &&
-				known.NetworkMagic == ouroboros.NetworkCardanoMainnet.NetworkMagic {
-				// Only a network gouroboros itself registers as sharing
-				// mainnet's magic (currently just prime-mainnet) may
-				// override a Mainnet-tagged genesis to non-mainnet, and
-				// only when the genesis actually loaded also carries
-				// mainnet's magic — not merely the registry's canonical
-				// value for the configured name. Without the sg.NetworkMagic
-				// check, Network="prime-mainnet" paired with a loaded
-				// genesis whose own magic is neither real mainnet's nor
-				// prime-mainnet's (e.g. a misconfigured or corrupted
-				// genesis file) would still disable the BBODY check, since
-				// the registry lookup only reflects prime-mainnet's known
-				// magic, not what was actually loaded. Any other named
-				// network paired with a Mainnet-tagged genesis is a
-				// configuration mismatch, not a known identity-reuse case,
-				// and falls through to the genesis-only answer (true)
-				// rather than silently relaxing the BBODY check for a
-				// misconfigured node.
-				return false, nil
-			}
+		if ls.config.Network == ouroboros.NetworkPrimeMainnet.Name &&
+			sg.NetworkMagic == ouroboros.NetworkPrimeMainnet.NetworkMagic {
+			return false, nil
 		}
 		return true, nil
 	case shelleyGenesisTestnetNetworkId:

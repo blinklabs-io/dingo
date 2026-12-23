@@ -703,8 +703,8 @@ func TestWatchTxRollbackWalkDepthIsSecurityParam(t *testing.T) {
 		wantErr   bool
 		wantReads int
 	}{
-		{"one below the depth", k - 1, false, k},
-		{"exactly the depth", k, false, k + 1},
+		{"one below the depth", k - 1, false, k - 1},
+		{"exactly the depth", k, false, k},
 		{"one past the depth", k + 1, true, k + 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

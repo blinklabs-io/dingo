@@ -170,6 +170,8 @@ func (m *MempoolConsumer) NextTxUntil(
 				continue
 			case <-m.done:
 				return nil
+			case <-stop:
+				return nil
 			case <-m.mempool.done:
 				return nil
 			}
