@@ -136,6 +136,7 @@ const (
 	assetMintBurnEmptyNameSchemaRelease                 = "asset-mint-burn-empty-name"
 	redeemerDataSchemaRelease                           = "redeemer-data-hash-index"
 	accountDRepDelegationPositionSchemaRelease          = "account-drep-delegation-position"
+	rewardOutputPendingRoundPartialSchemaRelease        = "reward-account-output-pending-round-partial-index"
 )
 
 const mithrilRewardRepairPendingKey = "mithril_reward_repair_pending"
@@ -583,6 +584,12 @@ func registryForDialect(dialect string) ([]Migration, error) {
 		// MySQL has no partial indexes, so its open-span read stays on the
 		// credential index.
 		if version.Name == boundaryReadPartialIndexesSchemaRelease &&
+			dialect == "mysql" {
+			migration.SQL[dialect] = SQL{}
+		}
+		// MySQL has no partial indexes, so it keeps the pending-round index
+		// over every reward output.
+		if version.Name == rewardOutputPendingRoundPartialSchemaRelease &&
 			dialect == "mysql" {
 			migration.SQL[dialect] = SQL{}
 		}

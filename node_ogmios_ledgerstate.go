@@ -82,7 +82,30 @@ type ogmiosLedgerStates struct {
 	lifetime time.Duration
 }
 
+// ogmiosTipAcquireAttempts bounds how often Acquire follows a tip that a
+// rollback takes before it is pinned.
+const ogmiosTipAcquireAttempts = 5
+
 func (s ogmiosLedgerStates) Acquire(
+	ctx context.Context,
+	point *ogmios.ChainPoint,
+) (ogmios.LedgerState, error) {
+	state, err := s.acquire(ctx, point)
+	if point != nil {
+		return state, err
+	}
+	// The caller named no point, so the new tip answers when a rollback takes
+	// the one the state froze before it is pinned.
+	for range ogmiosTipAcquireAttempts - 1 {
+		if !errors.Is(err, ogmios.ErrLedgerPointNotOnChain) {
+			break
+		}
+		state, err = s.acquire(ctx, nil)
+	}
+	return state, err
+}
+
+func (s ogmiosLedgerStates) acquire(
 	ctx context.Context,
 	point *ogmios.ChainPoint,
 ) (ogmios.LedgerState, error) {

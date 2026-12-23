@@ -3472,6 +3472,75 @@ func TestMempoolConsumer_BlockingNextTxReleasedOnStop(t *testing.T) {
 	), "shutdown returns nil rather than a transaction")
 }
 
+// A protocol callback's stop channel must release a full-cache wait, whether
+// the consumer's own offered slots or the shared relay byte budget is
+// exhausted: the connection's close waits for the callback, and the consumer
+// is only removed after that close completes.
+func TestMempoolConsumer_FullCacheNextTxUntilReleasedOnProtocolStop(
+	t *testing.T,
+) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		// sharedBudget parks a second consumer on the bytes the first
+		// retains; otherwise the first parks on its own single slot.
+		sharedBudget bool
+	}{
+		{name: "offered slots"},
+		{name: "shared relay bytes", sharedBudget: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				bus := event.NewEventBus(nil, nil)
+				defer bus.Close()
+				m, err := newTestFIFOMempool(MempoolConfig{
+					Logger:             slog.New(slog.DiscardHandler),
+					EventBus:           bus,
+					PromRegistry:       prometheus.NewRegistry(),
+					Validator:          newMockValidator(),
+					MempoolCapacity:    10,
+					ConsumerCacheSize:  1,
+					ConsumerCacheBytes: 10,
+				})
+				require.NoError(t, err)
+				defer func() {
+					require.NoError(t, m.Stop(context.Background()))
+				}()
+				m.transactions = append(
+					m.transactions,
+					&MempoolTransaction{Hash: "a", Cbor: make([]byte, 6)},
+					&MempoolTransaction{Hash: "b", Cbor: make([]byte, 6)},
+				)
+				holder := mustAddConsumer(t, m, newTestConnectionId(1))
+				require.NotNil(t, holder.NextTx(false))
+				waiter := holder
+				if tc.sharedBudget {
+					waiter = mustAddConsumer(t, m, newTestConnectionId(2))
+				}
+
+				stop := make(chan struct{})
+				got := make(chan *MempoolTransaction, 1)
+				go func() { got <- waiter.NextTxUntil(true, stop) }()
+				synctest.Wait()
+				require.Empty(t, got, "NextTxUntil waits on the full cache")
+
+				close(stop)
+				synctest.Wait()
+				released := len(got) == 1
+				if !released {
+					// Unpark the waiter so the bubble can exit and report
+					// the assertion below.
+					waiter.cancel()
+					synctest.Wait()
+				}
+				require.True(t, released, "protocol stop releases the wait")
+				assert.Nil(t, <-got)
+			})
+		})
+	}
+}
+
 // Removing a connection-owned consumer must release a blocking NextTx. The
 // TxSubmission callback owns no goroutine beyond this wait, so retaining it
 // after a connection closes would leak the callback indefinitely.
