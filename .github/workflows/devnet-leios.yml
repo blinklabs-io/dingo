@@ -39,8 +39,8 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - name: Run Leios devnet scenarios
-        run: ./internal/test/devnet/run-tests.sh --leios
+      - name: Run Leios devnet scenarios with the cardano-node reference
+        run: ./internal/test/devnet/run-tests.sh --leios --conformance
       # run-tests.sh keeps DEVNET_ARTIFACT_DIR only when the run fails.
       - name: Upload failure artifacts
         if: failure()

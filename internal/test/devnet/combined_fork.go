@@ -16,7 +16,10 @@
 
 package devnet
 
-import "fmt"
+import (
+	"bytes"
+	"fmt"
+)
 
 // minTxBearingBodySize is the block body size above which a block is taken
 // to be carrying transactions. An empty block body is a CBOR array of empty
@@ -90,4 +93,37 @@ func AssessCombinedFork(
 		}
 	}
 	return out, nil
+}
+
+// AgreedCertifyingHeader returns the highest header on ref that certifies an
+// endorser block and that every other snapshot observed with the same hash at
+// the same slot. The reference node serves only blocks it validated, so such
+// a header is a certifying block the reference accepted and the others
+// adopted too.
+func AgreedCertifyingHeader(
+	ref ChainSnapshot,
+	others []ChainSnapshot,
+) (ObservedHeader, bool) {
+	var best ObservedHeader
+	found := false
+	for _, h := range ref.Headers {
+		if h.Era != "Dijkstra" || !h.LeiosCertified {
+			continue
+		}
+		if found && h.Slot <= best.Slot {
+			continue
+		}
+		agreed := true
+		for _, other := range others {
+			hash, ok := other.HashAt(h.Slot)
+			if !ok || !bytes.Equal(hash, h.Hash) {
+				agreed = false
+				break
+			}
+		}
+		if agreed {
+			best, found = h, true
+		}
+	}
+	return best, found
 }

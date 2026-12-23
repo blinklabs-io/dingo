@@ -586,7 +586,7 @@ func TestRenderTopologyRewritesAddressesWithoutMutatingSource(t *testing.T) {
 
 	entries, err := os.ReadDir(renderedDir)
 	require.NoError(t, err)
-	require.Len(t, entries, 7,
+	require.Len(t, entries, 8,
 		"every checked-in topology file must be rendered")
 }
 
@@ -769,6 +769,9 @@ case "${1:-}" in
       "${DEVNET_DINGO_SPEC:-}" "${DEVNET_LEIOS_ENABLED:-}" \
       "${DEVNET_LEIOS_VOTE_SIGNING_KEY_FILE:-}" >>"${FAKE_DOCKER_LOG}"
     printf 'DINGO_RUN_MODE=%s\n' "${DEVNET_DINGO_RUN_MODE:-}" >>"${FAKE_DOCKER_LOG}"
+    printf 'COMPOSE_PROFILES=%s\nLEIOS_REFERENCE=%s\nLEIOS_REFERENCE_ADDR=%s\n' \
+      "${COMPOSE_PROFILES:-}" "${DEVNET_LEIOS_REFERENCE_ENABLED:-}" \
+      "${DEVNET_LEIOS_REFERENCE_ADDR:-}" >>"${FAKE_DOCKER_LOG}"
     printf 'DINGO_START_ERA=%s\n' "${DEVNET_DINGO_START_ERA:-}" >>"${FAKE_DOCKER_LOG}"
     printf 'TXPUMP_TRANSACTION_ERA=%s\n' "${DEVNET_TXPUMP_TRANSACTION_ERA:-}" >>"${FAKE_DOCKER_LOG}"
     printf 'NETWORK_MAGIC=%s\n' "${DEVNET_NETWORK_MAGIC:-}" >>"${FAKE_DOCKER_LOG}"
@@ -927,6 +930,36 @@ func TestRunTestsLeiosSelectsItsFullDijkstraScenario(t *testing.T) {
 	require.Contains(t, result.dockerLog, "./internal/test/devnet/...")
 }
 
+// --leios --conformance keeps the all-Dingo Leios network and adds the
+// cardano-node 11.3.0 reference service and its scenario; --leios alone must
+// add neither, even when stale reference variables are inherited.
+func TestRunTestsLeiosConformanceAddsReferenceNode(t *testing.T) {
+	t.Parallel()
+	result := runFakeDevnetWithEnv(t, 0, false, map[string]string{
+		"DEVNET_CARDANO_NODE_IMAGE": "caller/oracle:version",
+	}, "--leios", "--conformance")
+	require.Zero(t, result.exitCode, result.output)
+	require.Contains(t, result.dockerLog,
+		"DINGO_SPEC=./testnet-dingo-leios.yaml\n")
+	require.Contains(t, result.dockerLog, "LEIOS_ENABLED=1\n")
+	require.Contains(t, result.dockerLog,
+		"COMPOSE_PROFILES=dingo,leios-reference\n")
+	require.Contains(t, result.dockerLog, "LEIOS_REFERENCE=1\n")
+	require.Regexp(t, `LEIOS_REFERENCE_ADDR=localhost:\d+\n`, result.dockerLog)
+	require.Contains(t, result.dockerLog, "TestDijkstraLeiosCombinedForkReference")
+
+	plain := runFakeDevnetWithEnv(t, 0, false, map[string]string{
+		"DEVNET_LEIOS_REFERENCE_ENABLED": "1",
+		"DEVNET_LEIOS_REFERENCE_ADDR":    "localhost:1",
+	}, "--leios")
+	require.Zero(t, plain.exitCode, plain.output)
+	require.Contains(t, plain.dockerLog, "COMPOSE_PROFILES=dingo\n")
+	require.Contains(t, plain.dockerLog, "LEIOS_REFERENCE=\n")
+	require.Contains(t, plain.dockerLog, "LEIOS_REFERENCE_ADDR=\n")
+	require.NotContains(t, plain.dockerLog,
+		"TestDijkstraLeiosCombinedForkReference")
+}
+
 func TestRunTestsTachysSelectsSupportedTxPumpEra(t *testing.T) {
 	t.Parallel()
 	result := runFakeDevnetWithEnv(t, 0, false, map[string]string{
@@ -987,8 +1020,8 @@ func TestRunTestsDefaultClearsDijkstraOverrides(t *testing.T) {
 func TestRunTestsLeiosRejectsIncompatibleModes(t *testing.T) {
 	t.Parallel()
 	for _, args := range [][]string{
-		{"--leios", "--conformance"},
 		{"--leios", "--accelerated"},
+		{"--leios", "--tachys"},
 		{"--leios", "-run", "TestAnything"},
 	} {
 		t.Run(strings.Join(args, "_"), func(t *testing.T) {

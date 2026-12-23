@@ -61,6 +61,13 @@ if [[ "${TACHYS}" == "true" && "${LEIOS}" == "true" ]]; then
   echo "--tachys selects its own network spec" >&2
   exit 1
 fi
+# --leios --conformance adds a cardano-node 11.3.0 follower to the all-Dingo
+# Leios network.
+LEIOS_REFERENCE=false
+if [[ "${LEIOS}" == "true" && "${MODE}" == "conformance" ]]; then
+  LEIOS_REFERENCE=true
+  MODE="dingo"
+fi
 if [[ "${LEIOS}" == "true" && "${MODE}" != "dingo" ]]; then
   echo "--leios requires the all-Dingo profile" >&2
   exit 1
@@ -88,6 +95,9 @@ case "${MODE}" in
     exit 1
     ;;
 esac
+if [[ "${LEIOS_REFERENCE}" == "true" ]]; then
+  export COMPOSE_PROFILES="dingo,leios-reference"
+fi
 
 # Mirror docker-compose.yml's host-port defaults so anything printed below
 # matches the actual mappings, whether devnet_ports derived a worktree
@@ -101,6 +111,8 @@ else
   DINGO2_PORT="${DEVNET_DINGO2_PORT:-3013}"
   DINGO3_PORT="${DEVNET_DINGO3_PORT:-3014}"
   DINGO_RELAY_PORT="${DEVNET_DINGO_RELAY_PORT:-3015}"
+  LEIOS_REFERENCE_PORT="${DEVNET_LEIOS_REFERENCE_PORT:-3016}"
+  LEIOS_REFERENCE_NTC_PORT="${DEVNET_LEIOS_REFERENCE_NTC_PORT:-3032}"
 fi
 
 # Pick the network spec the configurator generates genesis from. The
@@ -150,7 +162,14 @@ elif [[ "${LEIOS}" == "true" ]]; then
   echo "  DEVNET_DINGO3_ADDR=localhost:${DINGO3_PORT} \\"
   echo "  DEVNET_DINGO_RELAY_ADDR=localhost:${DINGO_RELAY_PORT} \\"
   echo "  DEVNET_DINGO_RELAY_NTC_ADDR=localhost:${DEVNET_DINGO_RELAY_NTC_PORT:-3023} \\"
-  echo "  go test -tags devnet -run '^(TestLeiosEndorserBlockProducerToPeer|TestDijkstraLeiosCombinedFork)$' \\"
+  if [[ "${LEIOS_REFERENCE}" == "true" ]]; then
+    echo "  DEVNET_LEIOS_REFERENCE_ENABLED=1 \\"
+    echo "  DEVNET_LEIOS_REFERENCE_ADDR=localhost:${LEIOS_REFERENCE_PORT} \\"
+    echo "  DEVNET_LEIOS_REFERENCE_NTC_ADDR=localhost:${LEIOS_REFERENCE_NTC_PORT} \\"
+    echo "  go test -tags devnet -run '^(TestLeiosEndorserBlockProducerToPeer|TestDijkstraLeiosCombinedFork|TestDijkstraLeiosCombinedForkReference)$' \\"
+  else
+    echo "  go test -tags devnet -run '^(TestLeiosEndorserBlockProducerToPeer|TestDijkstraLeiosCombinedFork)$' \\"
+  fi
   echo "    -timeout 40m ./internal/test/devnet/scenarios/"
 elif [[ "${ACCELERATED}" == "true" ]]; then
   unset DEVNET_TXPUMP_START_DELAY_SECONDS

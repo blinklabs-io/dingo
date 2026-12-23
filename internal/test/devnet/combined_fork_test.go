@@ -100,3 +100,59 @@ func TestAssessCombinedForkIgnoresEmptyBlockBodies(t *testing.T) {
 	require.Equal(t, 3, got.DijkstraBlocks)
 	require.Equal(t, 1, got.DijkstraBlocksWithBody)
 }
+
+func certHdr(slot, block uint64, hash byte) ObservedHeader {
+	h := eraHdr("Dijkstra", slot, block, 0)
+	h.Hash = []byte{hash}
+	h.LeiosCertified = true
+	return h
+}
+
+func TestAgreedCertifyingHeaderRequiresEveryNodeToHoldTheSameBlock(t *testing.T) {
+	t.Parallel()
+	ref := ChainSnapshot{Node: "reference", Headers: []ObservedHeader{
+		certHdr(320, 1, 0xa1),
+		certHdr(360, 2, 0xa2),
+		eraHdr("Dijkstra", 380, 3, 0),
+	}}
+	dingo := ChainSnapshot{Node: "dingo-1", Headers: []ObservedHeader{
+		certHdr(320, 1, 0xa1),
+		certHdr(360, 2, 0xb2), // same slot, different block
+	}}
+
+	got, ok := AgreedCertifyingHeader(ref, []ChainSnapshot{dingo})
+
+	require.True(t, ok)
+	require.Equal(t, uint64(320), got.Slot)
+}
+
+func TestAgreedCertifyingHeaderPicksTheHighestAgreedSlot(t *testing.T) {
+	t.Parallel()
+	ref := ChainSnapshot{Node: "reference", Headers: []ObservedHeader{
+		certHdr(320, 1, 0xa1),
+		certHdr(360, 2, 0xa2),
+	}}
+	dingo := ChainSnapshot{Node: "dingo-1", Headers: ref.Headers}
+
+	got, ok := AgreedCertifyingHeader(ref, []ChainSnapshot{dingo})
+
+	require.True(t, ok)
+	require.Equal(t, uint64(360), got.Slot)
+}
+
+func TestAgreedCertifyingHeaderIgnoresUncertifiedAndAbsentBlocks(t *testing.T) {
+	t.Parallel()
+	uncertified := eraHdr("Dijkstra", 320, 1, 0)
+	uncertified.Hash = []byte{0xa1}
+	ref := ChainSnapshot{Node: "reference", Headers: []ObservedHeader{
+		uncertified,
+		certHdr(360, 2, 0xa2),
+	}}
+	dingo := ChainSnapshot{Node: "dingo-1", Headers: []ObservedHeader{
+		uncertified,
+	}}
+
+	_, ok := AgreedCertifyingHeader(ref, []ChainSnapshot{dingo})
+
+	require.False(t, ok)
+}
