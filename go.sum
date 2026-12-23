@@ -123,8 +123,8 @@ github.com/blang/semver v3.5.1+incompatible h1:cQNTCjp13qL8KC3Nbxr/y2Bqb63oX6wdn
 github.com/blang/semver v3.5.1+incompatible/go.mod h1:kRBLl5iJ+tD4TcOOxsy/0fnwebNt5EWlYSAyrTnjyyk=
 github.com/blinklabs-io/bark v0.7.0 h1:RABTOV5+xrMn139mFXYgFTtoA4qwf0dsttyGywEN0vk=
 github.com/blinklabs-io/bark v0.7.0/go.mod h1:MF05f5UUMyms7hqRwPh20IMmmHL2XsUzUGUPoAso9mY=
-github.com/blinklabs-io/bursa v0.31.1-0.20261220182946-83c39ea122db h1:z7wm9NghfsH3Omz9feu0S8tYrSi2oUXHE7BbmZhM3N0=
-github.com/blinklabs-io/bursa v0.31.1-0.20261220182946-83c39ea122db/go.mod h1:jXwAtU80VlfmsyaMXohaxO+USdCIr7EMn7Y3Mwj6WJ4=
+github.com/blinklabs-io/bursa v0.32.1-0.20261223155746-5278661e5dcb h1:IeKacjLsniP+u64Kirjt7urAQ/Quu0lvzoLQbLB0egw=
+github.com/blinklabs-io/bursa v0.32.1-0.20261223155746-5278661e5dcb/go.mod h1:SFS4O8H45uvWj+NeBPk5y1QzgsN1alBWSbBAScJtGiE=
 github.com/blinklabs-io/dingo/sdk v0.1.0 h1:OVdwTuMKnnc6KgDpIAL8Zj9VY4e3jcThZxjbt6/uP4M=
 github.com/blinklabs-io/dingo/sdk v0.1.0/go.mod h1:dXjB+6p+rY+4pL1Q/GEqfCjN672NRXXwQhBp00I00nc=
 github.com/blinklabs-io/go-bip39 v0.2.1 h1:kE44ZAhBJ75ITHFpKT+LS+Sg4iXwo2xENRdW+y2/sLo=
@@ -239,8 +239,8 @@ github.com/go-viper/mapstructure/v2 v2.5.0/go.mod h1:oJDH3BJKyqBA2TXFhDsKDGDTlnd
 github.com/goccy/go-yaml v1.9.8/go.mod h1:JubOolP3gh0HpiBc4BLRD4YmjEjHAmIIB2aaXKkTfoE=
 github.com/goccy/go-yaml v1.19.2 h1:PmFC1S6h8ljIz6gMRBopkjP1TVT7xuwrButHID66PoM=
 github.com/goccy/go-yaml v1.19.2/go.mod h1:XBurs7gK8ATbW4ZPGKgcbrY1Br56PdM69F7LkFRi1kA=
-github.com/golang-jwt/jwt/v5 v5.3.1 h1:kYf81DTWFe7t+1VvL7eS+jKFVWaUnK9cB1qbwn63YCY=
-github.com/golang-jwt/jwt/v5 v5.3.1/go.mod h1:fxCRLWMO43lRc8nhHWY6LGqRcf+1gQWArsqaEUEa5bE=
+github.com/golang-jwt/jwt/v5 v5.4.0 h1:jJN4zDEjOuLrf58D7fEGYMrWDiGczMt+IavHmCc8lvM=
+github.com/golang-jwt/jwt/v5 v5.4.0/go.mod h1:fxCRLWMO43lRc8nhHWY6LGqRcf+1gQWArsqaEUEa5bE=
 github.com/golang/glog v0.0.0-20160126235308-23def4e6c14b/go.mod h1:SBH7ygxi8pfUlaOkMMuAQtPIUF8ecWP5IEl/CR7VP2Q=
 github.com/golang/mock v1.1.1/go.mod h1:oTYuIxOrZwtPieC+H1uAHpcLFnEyAGVDL/k47Jfbm0A=
 github.com/golang/protobuf v1.2.0/go.mod h1:6lQm79b+lXiMfvg/cZm0SGofjICqVBUtrP5yJMmIC1U=
