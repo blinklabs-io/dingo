@@ -16,6 +16,7 @@ package mempool
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"slices"
 
@@ -41,8 +42,10 @@ type Snapshot struct {
 	// Changed is closed when the snapshot changes without an
 	// AddTransactionEvent or RemoveTransactionEvent: when its tip moves, or
 	// when the snapshot held across a chain update is released. An empty
-	// pool reports the ledger's applied tip as it moves, and its Changed is
-	// closed when the pool is next judged against a newer tip.
+	// pool reports the ledger's applied tip, so its Changed is closed when
+	// the ledger publishes a new tip, which needs a validator that also
+	// implements TxValidationSettledProvider, or when the pool is next judged
+	// against a newer tip.
 	Changed <-chan struct{}
 }
 
@@ -286,6 +289,51 @@ func (m *Mempool) syncedTipStaleLocked() bool {
 		return false
 	}
 	return !samePoint(provider.Tip().Point, m.syncedTip.Point)
+}
+
+// followAppliedTip records each tip the ledger publishes through published
+// while the pool is empty: an empty pool's snapshot reports the ledger's
+// applied tip, and its Changed must close when that tip moves, with or
+// without a rebuild. Start passes the validator when it implements both
+// AppliedTipProvider and TxValidationSettledProvider, and nil otherwise. It
+// returns when ctx is done or the pool stops.
+func (m *Mempool) followAppliedTip(
+	ctx context.Context,
+	published TxValidationSettledProvider,
+) {
+	if published == nil {
+		return
+	}
+	for {
+		next := published.TxValidationSettledChan()
+		m.noteEmptyPoolTip()
+		select {
+		case <-next:
+		case <-ctx.Done():
+			return
+		case <-m.done:
+			return
+		}
+	}
+}
+
+// noteEmptyPoolTip records the ledger's applied tip as the tip an empty pool
+// was judged against, which holds nothing the tip could contradict, and
+// signals the move when it differs from the recorded one.
+func (m *Mempool) noteEmptyPoolTip() {
+	m.Lock()
+	defer m.Unlock()
+	m.noteEmptyPoolTipLocked()
+}
+
+// noteEmptyPoolTipLocked is noteEmptyPoolTip with the pool write lock held.
+func (m *Mempool) noteEmptyPoolTipLocked() {
+	if m.stopped || m.held != nil || len(m.transactions) > 0 {
+		return
+	}
+	if m.noteSyncedTipLocked() {
+		m.notifySnapshotChanged()
+	}
 }
 
 // chainSyncedLocked reports whether the pool was last judged at or past the

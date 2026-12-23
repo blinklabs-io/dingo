@@ -1466,7 +1466,14 @@ func (m *Mempool) Start(ctx context.Context) error {
 				event.EventQueueSize,
 			)
 		}
-		m.workerWG.Add(2)
+		// Recorded before the worker that follows the ledger starts, so a tip
+		// the ledger publishes before that worker runs is still a move.
+		m.noteEmptyPoolTipLocked()
+		published, _ := m.validator.(TxValidationSettledProvider)
+		if _, ok := m.validator.(AppliedTipProvider); !ok {
+			published = nil
+		}
+		m.workerWG.Add(3)
 		go func() {
 			defer m.workerWG.Done()
 			m.processChainEvents(workerCtx, chainUpdateSubId, chainUpdateChan)
@@ -1474,6 +1481,10 @@ func (m *Mempool) Start(ctx context.Context) error {
 		go func() {
 			defer m.workerWG.Done()
 			m.expireTransactions(workerCtx)
+		}()
+		go func() {
+			defer m.workerWG.Done()
+			m.followAppliedTip(workerCtx, published)
 		}()
 	})
 	return nil

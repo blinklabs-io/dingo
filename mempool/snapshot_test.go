@@ -16,13 +16,18 @@ package mempool
 
 import (
 	"context"
+	"io"
+	"log/slog"
+	"sync"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
 
@@ -196,5 +201,75 @@ func TestSnapshotHeldAcrossForkPastConfirmingSlot(t *testing.T) {
 		require.Contains(t, hashes, parentHash)
 		live, _ := f.m.TransactionHashes(0)
 		require.Equal(t, live, hashes)
+	})
+}
+
+// publishingLedgerValidator is a laggingLedgerValidator whose applied blocks
+// are published, as LedgerState publishes a new state, through
+// TxValidationSettledChan.
+type publishingLedgerValidator struct {
+	*laggingLedgerValidator
+	settledMu sync.Mutex
+	settled   chan struct{}
+}
+
+func (v *publishingLedgerValidator) TxValidationSettledChan() <-chan struct{} {
+	v.settledMu.Lock()
+	defer v.settledMu.Unlock()
+	return v.settled
+}
+
+func (v *publishingLedgerValidator) publishBlock(slot uint64) {
+	v.applyBlock(slot)
+	v.settledMu.Lock()
+	defer v.settledMu.Unlock()
+	close(v.settled)
+	v.settled = make(chan struct{})
+}
+
+// An empty pool reports the ledger's applied tip, so a tip the ledger
+// publishes closes Changed though no chain update or rebuild follows.
+func TestSnapshotEmptyPoolLedgerPublicationSignalsTipMove(t *testing.T) {
+	t.Parallel()
+	forBothPools(t, func(t *testing.T, useDAG bool) {
+		v := &publishingLedgerValidator{
+			laggingLedgerValidator: newLaggingLedgerValidator(99),
+			settled:                make(chan struct{}),
+		}
+		cfg := MempoolConfig{
+			Logger:          slog.New(slog.NewJSONHandler(io.Discard, nil)),
+			EventBus:        event.NewEventBus(nil, nil),
+			PromRegistry:    prometheus.NewRegistry(),
+			Validator:       v,
+			MempoolCapacity: 1024 * 1024,
+		}
+		var m *Mempool
+		if useDAG {
+			pool, err := NewDAG(cfg)
+			require.NoError(t, err)
+			m = pool.Mempool
+		} else {
+			var err error
+			m, err = newTestFIFOMempool(cfg)
+			require.NoError(t, err)
+		}
+		t.Cleanup(func() {
+			require.NoError(t, m.Stop(context.Background()))
+			cfg.EventBus.Close()
+		})
+		require.NoError(t, m.Start(context.Background()))
+
+		for _, slot := range []uint64{100, 101} {
+			snapshot, hashes := m.SnapshotHashes()
+			require.Empty(t, hashes)
+			require.Equal(t, slot-1, snapshot.Tip.Point.Slot)
+			v.publishBlock(slot)
+			testutil.RequireReceive(
+				t, snapshot.Changed, testutil.AsyncWait,
+				"a published tip must signal a change",
+			)
+			snapshot, _ = m.SnapshotHashes()
+			require.Equal(t, slot, snapshot.Tip.Point.Slot)
+		}
 	})
 }

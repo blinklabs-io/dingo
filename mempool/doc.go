@@ -78,7 +78,10 @@
 // the tip moves and the confirmed and invalidated transactions leave the
 // snapshot in one change. An admission into a pool judged against an older
 // tip than the ledger's applied one judges the pool again first, so every
-// listed transaction was judged against the snapshot's tip.
+// listed transaction was judged against the snapshot's tip. An empty pool
+// reports the ledger's applied tip, and a validator that also implements
+// TxValidationSettledProvider lets the pool signal each tip the ledger
+// publishes as a snapshot change.
 //
 // # Eviction and watermarks
 //
