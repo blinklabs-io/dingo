@@ -72,6 +72,12 @@ upstream_only=(
 	"preprod/db-sync-config.json"
 	"preprod/tracer-config.json"
 	"musashi/tracer-config.json"
+	"vector-testnet/db-sync-config.json"
+# The Vector networks publish cardano-node's legacy "Producers" topology. Dingo
+# reads it as an empty topology, so their peers come from the gouroboros
+# network registry instead.
+	"vector-mainnet/topology.json"
+	"vector-testnet/topology.json"
 )
 
 configs_dir="${CARDANO_CONFIGS_DIR:-}"
