@@ -2863,7 +2863,8 @@ snapshot directory bind-mounted from the host must also be owned by UID:GID
 1000:1000. If a live restore is interrupted between its two renames, the old
 database is left at `<database path>.pre-restore` with no database directory;
 while that path exists the image's entrypoint neither creates the database
-directory nor starts a Mithril bootstrap, so the node can roll back on start.
+directory nor starts a Mithril bootstrap, and config validation does not create
+a `snapshotDir` inside the database path, so the node can roll back on start.
 Bark snapshot verification authenticates and inspects the manifest before
 resolving storage providers and supports only Badger plus SQLite, whose complete
 restore fits inside the temporary local target. It rejects PostgreSQL/MySQL
