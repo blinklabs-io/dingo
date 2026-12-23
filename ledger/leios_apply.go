@@ -520,11 +520,13 @@ func (ls *LedgerState) validateAndApplyEndorserBlockTransactions(
 		if !apply[idx] {
 			// Not applied again, so the inputs it resolves stay out of the
 			// state later transactions validate against.
-			// Reference inputs resolve here as well: an earlier closure
-			// transaction may have spent an output this one references,
-			// and the live set no longer holds it.
-			measured := append(
-				slices.Clone(tx.Consumed()), tx.ReferenceInputs()...,
+			// The measure reads the transaction's regular inputs and its
+			// reference inputs, not what it consumes: a transaction that
+			// failed phase-2 validation consumes only its collateral. An
+			// earlier closure transaction may have spent either kind of
+			// output, and the live set no longer holds it.
+			measured := slices.Concat(
+				tx.Consumed(), tx.Inputs(), tx.ReferenceInputs(),
 			)
 			resolved := make(map[utxoref.Key]lcommon.Utxo, len(measured))
 			for _, input := range measured {
