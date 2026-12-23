@@ -185,6 +185,29 @@ func TestLeiosEndorserBlockProducerToPeer(t *testing.T) {
 	require.NoError(t, err,
 		"devnet did not cross the configured Conway-to-Dijkstra boundary")
 
+	// Fail fast when no endorser block is ever announced: without one the
+	// certification retry below could only end in the scenario deadline.
+	announceCtx, cancelAnnounce := context.WithTimeout(
+		ctx, leiosAnnouncementWindow,
+	)
+	err = awaitLeiosCanonicalTriple(
+		announceCtx,
+		group,
+		producerErrors,
+		"a producer offers an endorser block that a ranking block announces",
+		func(snapshots []devnet.ChainSnapshot) bool {
+			return producerObservations.offerCount() > 0 &&
+				leiosAnnouncementObserved(snapshots, relay.Name)
+		},
+	)
+	cancelAnnounce()
+	require.NoErrorf(t, err,
+		"no endorser block was offered and announced within %s of the "+
+			"hard fork (%d producer offers observed); the txpump burst may "+
+			"not be overflowing the ranking block",
+		leiosAnnouncementWindow, producerObservations.offerCount(),
+	)
+
 	var announcingHeader devnet.ObservedHeader
 	var certifyingHeader devnet.ObservedHeader
 	var offeringProducer string
@@ -292,6 +315,38 @@ type leiosProducerObservations struct {
 	votes      map[lcommon.Blake2b256]map[string]struct{}
 	voteOrder  []lcommon.Blake2b256
 	voteNext   int
+}
+
+// leiosAnnouncementWindow bounds how long after the hard fork the scenario
+// waits for the first endorser block announcement. It covers the txpump start
+// delay with room for the first post-fork leader and a burst, and is well
+// inside the scenario deadline.
+const leiosAnnouncementWindow = 10 * time.Minute
+
+func (o *leiosProducerObservations) offerCount() int {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	return len(o.offers)
+}
+
+// leiosAnnouncementObserved reports whether the relay's chain holds a ranking
+// block header carrying a sized endorser block announcement.
+func leiosAnnouncementObserved(
+	snapshots []devnet.ChainSnapshot,
+	relayName string,
+) bool {
+	for _, snapshot := range snapshots {
+		if snapshot.Node != relayName {
+			continue
+		}
+		for _, header := range snapshot.Headers {
+			if header.LeiosAnnouncementSize > 0 &&
+				len(header.LeiosAnnouncementHash) == lcommon.Blake2b256Size {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func newLeiosProducerObservations() *leiosProducerObservations {
