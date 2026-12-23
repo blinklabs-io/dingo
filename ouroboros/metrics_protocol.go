@@ -144,6 +144,7 @@ type protocolMetrics struct {
 	txsubmissionTxIdReplySize     prometheus.Histogram
 	txsubmissionTxIdBytes         prometheus.Counter
 	txsubmissionBodies            *prometheus.CounterVec
+	txsubmissionClaims            *prometheus.CounterVec
 	txsubmissionTxIdsOffered      *prometheus.CounterVec
 	txsubmissionUnsolicited       *prometheus.CounterVec
 	txsubmissionRepliesRejected   *prometheus.CounterVec
@@ -221,6 +222,13 @@ func (o *Ouroboros) initProtocolMetrics() {
 			},
 			[]string{"outcome"},
 		),
+		txsubmissionClaims: factory.NewCounterVec(
+			prometheus.CounterOpts{
+				Name: "dingo_txsubmission_claims_total",
+				Help: "decisions of the registry that keeps peers from fetching the same transaction body at once: granted, skipped because already settled, deferred behind another peer's claim, reclaimed after waiting, released, expired, evicted, untracked and forced",
+			},
+			[]string{"event"},
+		),
 		txsubmissionTxIdsOffered: factory.NewCounterVec(
 			prometheus.CounterOpts{
 				Name: "dingo_txsubmission_txids_offered_total",
@@ -277,6 +285,9 @@ func (o *Ouroboros) initProtocolMetrics() {
 		WithLabelValues(txsubmissionReplySizeRejected).Add(0)
 	for _, outcome := range txsubmissionBodyOutcomes {
 		o.protocolMetrics.txsubmissionBodies.WithLabelValues(outcome).Add(0)
+	}
+	for _, event := range txsubmissionClaimEvents {
+		o.protocolMetrics.txsubmissionClaims.WithLabelValues(event).Add(0)
 	}
 	for _, state := range txsubmissionOfferStates {
 		o.protocolMetrics.txsubmissionTxIdsOffered.
@@ -371,6 +382,17 @@ func (o *Ouroboros) recordTxsubmissionBodies(outcome string, count int) {
 	}
 	o.protocolMetrics.txsubmissionBodies.
 		WithLabelValues(outcome).
+		Add(float64(count))
+}
+
+// recordTxsubmissionClaim adds count to a claim registry event. Safe to call
+// when metrics are not initialized.
+func (o *Ouroboros) recordTxsubmissionClaim(event string, count int) {
+	if o.protocolMetrics == nil || count <= 0 {
+		return
+	}
+	o.protocolMetrics.txsubmissionClaims.
+		WithLabelValues(event).
 		Add(float64(count))
 }
 

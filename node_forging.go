@@ -945,7 +945,7 @@ type mempoolTxView struct {
 
 type mempoolTransactionSource interface {
 	Transactions() []mempool.MempoolTransaction
-	RemoveTxsByHash(hashes []string)
+	RemoveTxsConfirmedAt(slot uint64, hashes []string)
 }
 
 // blockCandidateSource is implemented by mempools that order transactions for
@@ -993,8 +993,11 @@ func (a *ledgerMempoolAdapter) Transactions() []ledger.PendingTransaction {
 	return result
 }
 
-func (a *ledgerMempoolAdapter) RemoveTxsByHash(hashes []string) {
-	a.source.RemoveTxsByHash(hashes)
+func (a *ledgerMempoolAdapter) RemoveTxsConfirmedAt(
+	slot uint64,
+	hashes []string,
+) {
+	a.source.RemoveTxsConfirmedAt(slot, hashes)
 }
 
 // forgingMempoolAdapter adapts mempool.Mempool to forging.MempoolProvider.
@@ -1015,8 +1018,11 @@ func (a *forgingMempoolAdapter) Transactions() []forging.MempoolTransaction {
 	return result
 }
 
-func (a *forgingMempoolAdapter) RemoveTxsByHash(hashes []string) {
-	a.source.RemoveTxsByHash(hashes)
+func (a *forgingMempoolAdapter) RemoveTxsConfirmedAt(
+	slot uint64,
+	hashes []string,
+) {
+	a.source.RemoveTxsConfirmedAt(slot, hashes)
 }
 
 // The equal-slot alternative path is wired from two existing components

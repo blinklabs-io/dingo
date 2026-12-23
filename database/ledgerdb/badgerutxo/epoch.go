@@ -581,7 +581,12 @@ func bumpRollbackSeq(txn *badger.Txn) error {
 	if err != nil {
 		return err
 	}
-	return txn.Set(rollbackSeqKey, binary.BigEndian.AppendUint64(nil, seq+1))
+	if err := txn.Set(
+		rollbackSeqKey, binary.BigEndian.AppendUint64(nil, seq+1),
+	); err != nil {
+		return err
+	}
+	return startRollbackAccounts(txn, seq+1)
 }
 
 func readRollbackSeq(txn *badger.Txn) (uint64, error) {

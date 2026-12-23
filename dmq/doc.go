@@ -69,13 +69,13 @@
 // closed. See PeerConfig.
 //
 // Local message submission validates a message in order -- already expired,
-// an operational certificate whose KES window has ended by the current period,
-// expiry beyond the configured message TTL, CIP-0137 authentication -- and
-// then admits it to the pool. It
-// replies accept, or rejects with the current CIP-0137 reason: expired,
-// invalid (with the validation error), alreadyReceived for a duplicate ID, or
-// other (with the error) when the current KES period cannot be resolved or the
-// pool is full.
+// an operational certificate whose KES window has ended by the current period
+// (only when StackConfig.CurrentKESPeriod is set), expiry beyond the
+// configured message TTL, CIP-0137 authentication -- and then admits it to
+// the pool. It replies accept, or rejects with the current CIP-0137 reason:
+// expired, invalid (with the validation error), alreadyReceived for a
+// duplicate ID, or other (with the error) when the current KES period cannot
+// be resolved or the pool is full.
 //
 // # Node-to-node exchange
 //

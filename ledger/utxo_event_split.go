@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package events
+package ledger
 
 const (
 	// MaxUtxoEventEntries bounds the outputs and spent references one UTxO
@@ -39,12 +39,12 @@ func UtxoEventCost(evt UtxoEvent) (entries int, bytes int) {
 	return entries, bytes
 }
 
-// Split cuts evt into events that each stay within
+// splitUtxoEvent cuts evt into events that each stay within
 // MaxUtxoEventEntries and MaxUtxoEventBytes, keeping its point, cause and
 // transaction index. Removed references come first, matching the order a
 // single event applies them in. A single output over the byte bound is
 // alone in its event.
-func Split(evt UtxoEvent) []UtxoEvent {
+func splitUtxoEvent(evt UtxoEvent) []UtxoEvent {
 	if entries, bytes := UtxoEventCost(evt); entries <= MaxUtxoEventEntries &&
 		bytes <= MaxUtxoEventBytes {
 		return []UtxoEvent{evt}

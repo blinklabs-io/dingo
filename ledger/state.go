@@ -1019,11 +1019,15 @@ type LedgerStateConfig struct {
 	// MaxConcurrentEvaluations bounds transaction evaluations running at
 	// once across every API front end. Zero, the default, is unlimited.
 	MaxConcurrentEvaluations int
-	PromRegistry             prometheus.Registerer
-	Logger                   *slog.Logger
-	Database                 *database.Database
-	ChainManager             *chain.ChainManager
-	EventBus                 *event.EventBus
+	// MempoolCapacity is the mempool's configured capacity in bytes. It sizes
+	// the signature result cache so that pending transactions stay cached;
+	// zero keeps the minimum size.
+	MempoolCapacity int64
+	PromRegistry    prometheus.Registerer
+	Logger          *slog.Logger
+	Database        *database.Database
+	ChainManager    *chain.ChainManager
+	EventBus        *event.EventBus
 	// UtxoSet is the live UTxO set, the only copy of it: the metadata store
 	// keeps no utxo rows, validation reads only the set, rollbacks roll the
 	// set back from its own journal, and UTxO stake is read from the set.
@@ -1504,9 +1508,10 @@ type PendingTransaction struct {
 // MempoolProvider provides pending transactions without exposing mempool DTOs.
 type MempoolProvider interface {
 	Transactions() []PendingTransaction
-	// RemoveTxsByHash removes confirmed transactions without cascading to
-	// chained descendants, which remain valid against the updated ledger.
-	RemoveTxsByHash(hashes []string)
+	// RemoveTxsConfirmedAt removes the transactions a block at slot
+	// confirmed, without cascading to chained descendants, which remain
+	// valid against the updated ledger.
+	RemoveTxsConfirmedAt(slot uint64, hashes []string)
 }
 
 // resyncCoalesceRecord tracks when a connection's resync request was last
@@ -2585,7 +2590,7 @@ func NewLedgerState(cfg LedgerStateConfig) (*LedgerState, error) {
 		db:                 cfg.Database,
 		chain:              cfg.ChainManager.PrimaryChain(),
 		epochNonceHexCache: make(map[uint64]epochNonceHexCacheEntry),
-		sigResults:         eras.NewSignatureResultCache(),
+		sigResults:         eras.NewSignatureResultCache(cfg.MempoolCapacity),
 		validationEnabled:  cfg.ValidateHistorical,
 		plutusEvalCtxCache: eras.NewPlutusEvalContextCache(),
 		phase2Results:      eras.NewPhase2ResultCache(),
@@ -14643,6 +14648,16 @@ func (ls *LedgerState) persistedMaxBlockSize() uint64 {
 	return size
 }
 
+// PreverifyTransactionSignatures verifies tx's witness signatures into the
+// signature result cache, so that a later validation of tx only looks the
+// outcome up. It reads no ledger state, rejects nothing, and is safe to call
+// concurrently, including during a validation session.
+func (ls *LedgerState) PreverifyTransactionSignatures(tx lcommon.Transaction) {
+	if ls.sigResults != nil {
+		ls.sigResults.Verify(tx)
+	}
+}
+
 // SignatureResultCache returns the cache of witness signature verification
 // outcomes. Returns nil for a bare-constructed LedgerState that skipped
 // NewLedgerState (test-only), which validation treats as no cache.
@@ -18358,7 +18373,10 @@ func (ls *LedgerState) forgeBlock() {
 	// rebuild cycle.
 	if mempool := ls.mempoolProvider(); mempool != nil &&
 		len(includedTxHashes) > 0 {
-		mempool.RemoveTxsByHash(includedTxHashes)
+		mempool.RemoveTxsConfirmedAt(
+			ledgerBlock.SlotNumber(),
+			includedTxHashes,
+		)
 	}
 
 	// Wake chainsync server iterators so connected peers discover

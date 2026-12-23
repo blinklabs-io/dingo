@@ -266,6 +266,32 @@ func (ls *LedgerState) governanceVoteRows(
 	return out, nil
 }
 
+// governanceVoteRowsByProposal returns governanceVoteRows for each of
+// proposals, keyed by govKey, folding the staged batches once.
+func (ls *LedgerState) governanceVoteRowsByProposal(
+	txn ledgerdb.Txn,
+	proposals []*models.GovernanceProposal,
+) (map[string][]*models.GovernanceVote, error) {
+	r, err := ls.setGovernanceReader(txn)
+	if err != nil {
+		return nil, err
+	}
+	views, err := ls.votesViewByProposal(r, txn, proposals)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string][]*models.GovernanceVote, len(views))
+	for key, rows := range views {
+		cleaned := make([]*models.GovernanceVote, len(rows))
+		for i := range rows {
+			c := cleanVote(rows[i])
+			cleaned[i] = &c
+		}
+		out[key] = cleaned
+	}
+	return out, nil
+}
+
 // GetAllGovernanceVotes lists the set's votes, soft deleted ones included,
 // from the set.
 func (s stagingLedgerDB) GetAllGovernanceVotes(

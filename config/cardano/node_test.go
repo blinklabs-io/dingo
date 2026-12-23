@@ -77,6 +77,7 @@ var expectedCardanoNodeConfig = &CardanoNodeConfig{
 	MithrilGenesisVerificationKeyFile:          "genesis.vkey",
 	MithrilGenesisAncillaryVerificationKey:     "5b3138392c3139322c3231362c3135302c3131342c3231362c3233372c3231302c34352c31382c32312c3139362c3230382c3234362c3134362c322c3235322c3234332c3235312c3139372c32382c3135372c3230342c3134352c33302c31342c3232382c3136382c3132392c38332c3133362c33365d",
 	MithrilGenesisAncillaryVerificationKeyFile: "ancillary.vkey",
+	RequiresNetworkMagic:                       "RequiresMagic",
 	ShelleyGenesisFile:                         "shelley-genesis.json",
 	ShelleyGenesisHash:                         "363498d1024f84bb39d3fa9593ce391483cb40d479b87233f868d6e57c3a400d",
 	CheckpointsFile:                            "checkpoints.json",
@@ -786,5 +787,63 @@ func TestGenesisHashMismatch(t *testing.T) {
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), era+" genesis hash mismatch")
 		})
+	}
+}
+
+// TestVectorNetwork identifies the Apex Fusion Vector networks from the Shelley
+// genesis files their chains started from. The vector-mainnet file without its
+// final newline parses to the same genesis but has another hash, and so another
+// initial nonce: the network's first Shelley block fails the VRF check with it.
+func TestVectorNetwork(t *testing.T) {
+	t.Parallel()
+
+	read := func(name string) []byte {
+		data, err := os.ReadFile(filepath.Join("testdata-vector", name))
+		require.NoError(t, err)
+		return data
+	}
+	mainnet := read("mainnet-shelley-genesis.json")
+	for _, tc := range []struct {
+		name    string
+		genesis []byte
+		want    string
+	}{
+		{"mainnet", mainnet, "vector-mainnet"},
+		{
+			"testnet",
+			read("testnet-shelley-genesis.json"),
+			"vector-testnet",
+		},
+		{
+			"mainnet without final newline",
+			bytes.TrimSuffix(mainnet, []byte("\n")),
+			"",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			require.NoError(t, os.WriteFile(
+				filepath.Join(dir, "shelley.json"), tc.genesis, 0o600,
+			))
+			config := filepath.Join(dir, "config.json")
+			require.NoError(t, os.WriteFile(
+				config, []byte(`{"ShelleyGenesisFile": "shelley.json"}`), 0o600,
+			))
+			cfg, err := NewCardanoNodeConfigFromFile(config)
+			require.NoError(t, err)
+			got, ok := cfg.VectorNetwork()
+			assert.Equal(t, tc.want, got)
+			assert.Equal(t, tc.want != "", ok)
+		})
+	}
+	for _, network := range []string{"mainnet", "prime-mainnet", "preview"} {
+		cfg, err := NewCardanoNodeConfigFromEmbedFS(
+			EmbeddedConfigFS, EmbeddedConfigPath(network),
+		)
+		require.NoError(t, err)
+		_, ok := cfg.VectorNetwork()
+		assert.False(t, ok, network)
 	}
 }

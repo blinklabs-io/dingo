@@ -524,11 +524,8 @@ func (s stagingLedgerDB) GetEpoch(
 	epochId uint64,
 	txn ledgerdb.Txn,
 ) (*models.Epoch, error) {
-	return s.epochOne(txn, func(view map[uint64]models.Epoch) *models.Epoch {
-		if e, ok := view[epochId]; ok {
-			return &e
-		}
-		return nil
+	return s.epochWhere(txn, func(e *models.Epoch) bool {
+		return e.EpochId == epochId
 	})
 }
 
@@ -536,11 +533,29 @@ func (s stagingLedgerDB) GetEpochBySlot(
 	slot uint64,
 	txn ledgerdb.Txn,
 ) (*models.Epoch, error) {
+	return s.epochWhere(txn, func(e *models.Epoch) bool {
+		return e.StartSlot <= slot && slot < e.StartSlot+uint64(e.LengthInSlots)
+	})
+}
+
+// epochWhere returns the last epoch that match accepts, nil when it accepts
+// none. A query at the tip looks up the newest epoch several times, so that row
+// is tried alone before every row is read.
+func (s stagingLedgerDB) epochWhere(
+	txn ledgerdb.Txn,
+	match func(*models.Epoch) bool,
+) (*models.Epoch, error) {
+	newest, ok, err := s.latestEpochFromSet(txn)
+	if err != nil {
+		return nil, err
+	}
+	if ok && newest != nil && match(newest) {
+		return newest, nil
+	}
 	return s.epochOne(txn, func(view map[uint64]models.Epoch) *models.Epoch {
 		var best *models.Epoch
 		for _, e := range view {
-			if e.StartSlot <= slot && slot < e.StartSlot+uint64(e.LengthInSlots) &&
-				(best == nil || e.StartSlot > best.StartSlot) {
+			if match(&e) && (best == nil || e.StartSlot > best.StartSlot) {
 				c := e
 				best = &c
 			}
