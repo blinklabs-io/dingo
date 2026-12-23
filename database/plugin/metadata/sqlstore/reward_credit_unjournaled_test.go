@@ -375,6 +375,51 @@ func TestHistoricalAccountRewardOfJournalFreeFoldMatchesJournaledFold(
 	require.Positive(t, after[key])
 }
 
+// TestBoundaryRewardsOfJournalFreeFoldMatchJournaledFold reconstructs every
+// credential's reward at epoch boundaries around a round's boundary and its
+// withdrawals, as the reward stake inputs read them, from two stores, one
+// folded through the journal and one not. The snapshot slot is below every
+// boundary, so a credit that is judged by it and not by the boundary differs.
+func TestBoundaryRewardsOfJournalFreeFoldMatchJournaledFold(t *testing.T) {
+	t.Parallel()
+	stores := map[journalMode]*Store{}
+	var w *stakeWorkload
+	var boundary uint64
+	for _, mode := range []journalMode{journalLegacy, journalFree} {
+		store := newMigratedSQLiteStore(t)
+		if mode == journalFree {
+			require.Zero(t, ensureWatermark(t, store))
+		}
+		w = seedFoldFixture(t, store, 40)
+		boundary = roundBoundary(t, store, foldEpoch)
+		foldEpochRound(t, store, foldEpoch, mode)
+		withdrawals(t, store, w, boundary)
+		stores[mode] = store
+	}
+	require.Zero(t, journalCredits(t, stores[journalFree]))
+	selected := make(map[historicalRewardKey]struct{}, len(w.creds))
+	for _, c := range w.creds {
+		selected[historicalRewardKey{tag: 0, key: string(c.stake.Bytes())}] = struct{}{}
+	}
+	at := func(store *Store, edge uint64) map[historicalRewardKey]uint64 {
+		t.Helper()
+		ret, err := store.historicalRewardsAtBoundary(
+			context.Background(), store.writeDB, boundary-2, edge, selected,
+		)
+		require.NoError(t, err)
+		return ret
+	}
+	for _, offset := range []int64{-1, 0, 1, 2, 10, 11, 100} {
+		edge := uint64(int64(boundary) + offset)
+		require.Equal(t, at(stores[journalLegacy], edge),
+			at(stores[journalFree], edge),
+			"rewards at boundary%+d differ", offset)
+	}
+	key := historicalRewardKey{tag: 0, key: string(w.creds[3].stake.Bytes())}
+	require.Zero(t, at(stores[journalFree], boundary-1)[key])
+	require.Positive(t, at(stores[journalFree], boundary)[key])
+}
+
 // TestMixedJournalAndJournalFreeRoundsReadAndRollBackExactly folds a round
 // older than the watermark through the journal and a later one without it,
 // then reads and rolls back across both, against a store that journaled both.
