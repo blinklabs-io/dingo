@@ -271,7 +271,13 @@ func (l genesisLedger) CardanoNodeConfig() *cardano.CardanoNodeConfig {
 
 func TestReadGenesisChainIdentity(t *testing.T) {
 	t.Parallel()
-	for _, name := range []string{"mainnet", "prime-mainnet", "prime-testnet"} {
+	for _, name := range []string{
+		"mainnet",
+		"prime-mainnet",
+		"prime-testnet",
+		"vector-mainnet",
+		"vector-testnet",
+	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			cfg, err := cardano.NewCardanoNodeConfigFromEmbedFS(
@@ -289,31 +295,6 @@ func TestReadGenesisChainIdentity(t *testing.T) {
 				mustHex(t, cfg.ShelleyGenesisHash),
 				resp.Msg.GetGenesis(),
 			)
-		})
-	}
-}
-
-// TestReadGenesisVectorChainIdentity covers the networks that share Cardano
-// mainnet's magic and that gouroboros does not register.
-func TestReadGenesisVectorChainIdentity(t *testing.T) {
-	t.Parallel()
-	for name, hash := range map[string]string{
-		"vector-mainnet": "2dc036ec7f13994762414806fd83efe6e04086b8b978d0f8093cfa33e5668eea",
-		"vector-testnet": "e0cee684c016ea3bb360b48878f48c2cc5961939bca0943be9e5162b186c039c",
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			cfg, err := cardano.NewCardanoNodeConfigFromEmbedFS(
-				cardano.EmbeddedConfigFS, cardano.EmbeddedConfigPath("mainnet"),
-			)
-			require.NoError(t, err)
-			cfg.ShelleyGenesisHash = hash
-			srv := newByronQueryServer(t, genesisLedger{cfg: cfg})
-			resp, err := srv.ReadGenesis(
-				t.Context(), connect.NewRequest(&query.ReadGenesisRequest{}),
-			)
-			require.NoError(t, err)
-			require.Equal(t, "cardano:"+name, resp.Msg.GetCaip2())
 		})
 	}
 }

@@ -9044,9 +9044,10 @@ func (ls *LedgerState) processBlocksFromSource(
 				// Always emit block-based epoch transitions. Even if the
 				// slot clock already emitted an event for this epoch, the
 				// block-based event is needed because it fires AFTER the
-				// epoch nonce has been computed. Subscribers (leader
-				// election, snapshot manager) use drain logic to handle
-				// duplicates, keeping only the latest event.
+				// epoch nonce has been computed. Subscribers must tolerate
+				// the repeat: the leader election keeps only the latest
+				// event, and the snapshot manager, planner statistics and
+				// reward precompute each skip or collapse the duplicate.
 				if ls.slotClock != nil {
 					ls.slotClock.MarkEpochEmitted(newEpochId)
 				}

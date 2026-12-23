@@ -804,6 +804,10 @@ releases and
 acquires again. Disconnecting or stopping the listener cancels
 in-flight requests and releases the session.
 
+The Ogmios transport depends only on provider interfaces. The package
+`api/ogmios/nodeadapter` implements them over the ledger state and mempool, and
+`Node.startOgmiosAPI` is the only code in the root package that wires them in.
+
 ### API restrictions
 
 Dingo implements upstream API contracts. Client-facing APIs support anonymous

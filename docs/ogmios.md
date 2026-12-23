@@ -48,7 +48,9 @@ reason. A `queryLedgerState` call made without an acquired state reads the tip.
 | Governance, answered from Conway on | `queryLedgerState/constitution`, `queryLedgerState/constitutionalCommittee`, `queryLedgerState/governanceProposals`, `queryLedgerState/delegateRepresentatives` |
 
 `queryLedgerState/dump` is refused. Dingo does not keep the ledger's
-`NewEpochState` in the node's encoding.
+`NewEpochState` in the node's encoding. Ogmios itself, attached to Dingo over
+node-to-client, loses its connection on `dump` and `rewardsProvenance`; see
+[node-to-client local state queries](node-to-client.md).
 
 ## Network
 

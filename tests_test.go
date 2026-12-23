@@ -192,6 +192,8 @@ func TestNetworkProfilesDoNotRelaxLedgerValidation(t *testing.T) {
 		ouroboros.NetworkCardanoMusashi,
 		ouroboros.NetworkPrimeMainnet,
 		ouroboros.NetworkPrimeTestnet,
+		ouroboros.NetworkVectorMainnet,
+		ouroboros.NetworkVectorTestnet,
 		ouroboros.NetworkDevnet,
 	} {
 		n := &Node{config: Config{
