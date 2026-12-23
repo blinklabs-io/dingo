@@ -644,6 +644,43 @@ func TestTxSubmissionFlowMetricsMempoolStopped(t *testing.T) {
 	require.Zero(t, txsubmissionCounter(m.txsubmissionAdmissions, txsubmissionAdmissionAccepted))
 }
 
+// TestTxSubmissionFlowMetricsRequestTxIdsFailed sends an empty reply to a
+// blocking request for transaction IDs, a protocol violation that fails the
+// request and closes the connection. The loop must report the failed request,
+// not the close that follows it.
+func TestTxSubmissionFlowMetricsRequestTxIdsFailed(t *testing.T) {
+	t.Parallel()
+
+	var blockingWaits atomic.Int32
+	h := newTxSubmissionRelayHarnessWithOpts(t, txSubmissionRelayHarnessOpts{
+		promRegistryA:     prometheus.NewRegistry(),
+		onBlockingNextTxB: func() { blockingWaits.Add(1) },
+	})
+	defer h.close(t)
+	require.NoError(t, h.nodeB.txsubmissionClientStart(h.connB.Id()))
+	require.Eventually(
+		t,
+		func() bool { return blockingWaits.Load() >= 1 },
+		5*time.Second,
+		10*time.Millisecond,
+	)
+	payload, err := cbor.Encode(txsubmission.NewMsgReplyTxIds(nil))
+	require.NoError(t, err)
+	require.NoError(t, h.connB.Muxer().Send(&muxer.Segment{
+		SegmentHeader: muxer.SegmentHeader{
+			ProtocolId:    txsubmission.ProtocolId,
+			PayloadLength: uint16(len(payload)), // #nosec G115 -- tiny message
+		},
+		Payload: payload,
+	}))
+
+	m := h.nodeA.protocolMetrics
+	requireTxsubmissionCounterEventually(
+		t, m.txsubmissionLoopExits, txsubmissionLoopExitRequestTxIds, 1,
+	)
+	require.Zero(t, txsubmissionCounter(m.txsubmissionLoopExits, txsubmissionLoopExitConnectionClosed))
+}
+
 // TestTxSubmissionFlowMetricsTooLargeAdmission checks a body the mempool can
 // never hold is counted as too_large and does not stop intake of the next one.
 func TestTxSubmissionFlowMetricsTooLargeAdmission(t *testing.T) {

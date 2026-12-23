@@ -702,7 +702,11 @@ func (o *Ouroboros) txsubmissionServerInit(
 				select {
 				case <-done:
 				case <-connDone:
-					return
+					// A failed request ends the connection, so both channels
+					// can be ready and select picks one at random. The
+					// request returns once the protocol shuts down; read its
+					// outcome rather than reporting its failure as a close.
+					<-done
 				}
 				if err != nil {
 					// Peer requested shutdown
