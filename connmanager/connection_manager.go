@@ -174,7 +174,14 @@ type ConnectionManagerConfig struct {
 	// MaxConnectionsPerIP limits the number of concurrent inbound
 	// connections from the same IP address. IPv6 addresses are grouped
 	// by /64 prefix. A value of 0 means use DefaultMaxConnectionsPerIP.
+	// Connections from IsLocalRootAddr addresses are exempt.
 	MaxConnectionsPerIP int
+	// IsLocalRootAddr reports whether a remote address belongs to a
+	// configured local root. Inbound node-to-node connections from such an
+	// address are exempt from MaxConnectionsPerIP, because several local
+	// roots can share one NAT address or IPv6 /64. They still count against
+	// MaxInboundConns. Nil exempts nothing.
+	IsLocalRootAddr func(net.Addr) bool
 	// MaxNtCConns, MaxNtCConnectionsPerIP and MaxTrustedLocalNtCConns are
 	// optional node-to-client connection caps. Zero means unlimited.
 	MaxNtCConns             int

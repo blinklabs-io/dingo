@@ -1392,6 +1392,41 @@ func (p *PeerGovernor) IsLocalRootConnection(
 	return p.peers[peerIdx].Source == PeerSourceTopologyLocalRoot
 }
 
+// IsLocalRootAddr reports whether addr's IP matches the resolved address of a
+// peer configured as a local root. The port is ignored because an inbound
+// connection arrives from an ephemeral source port. Only the exact IP
+// matches, so other hosts in the same IPv6 /64 are not local roots.
+func (p *PeerGovernor) IsLocalRootAddr(addr net.Addr) bool {
+	var ip net.IP
+	switch a := addr.(type) {
+	case *net.TCPAddr:
+		ip = a.IP
+	case *net.UDPAddr:
+		ip = a.IP
+	default:
+		return false
+	}
+	if ip == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, peer := range p.peers {
+		if peer == nil || peer.Source != PeerSourceTopologyLocalRoot {
+			continue
+		}
+		host, _, err := net.SplitHostPort(peer.NormalizedAddress)
+		if err != nil {
+			continue
+		}
+		rootIP, _, ok := parseIPLiteral(host)
+		if ok && rootIP.Equal(ip) {
+			return true
+		}
+	}
+	return false
+}
+
 // withholdDeniedUpstreamLocked keeps the peer's new inbound connection open
 // but out of chain selection while the peer is denied or demoted. A denial on
 // a stable identity (a diverged topology peer reconnecting from a new source
