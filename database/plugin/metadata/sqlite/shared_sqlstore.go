@@ -586,7 +586,7 @@ const (
 	// transaction leaves more than maxLateWALFramesCeiling frames, as an
 	// IndexerDB catch-up batch does, would otherwise never let the WAL reset,
 	// and it would grow for as long as that writer runs.
-	maxTruncateDeferrals = 8
+	maxTruncateDeferrals = 4
 )
 
 // lateTruncateGate chooses the tail limit of each reserved TRUNCATE attempt.

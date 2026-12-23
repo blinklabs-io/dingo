@@ -375,3 +375,16 @@ func TestTruncateKeepsDeferralsWhenReaderMakesTruncateBusy(t *testing.T) {
 		"a busy TRUNCATE must not restart the deferral escalation",
 	)
 }
+
+// TestLateTruncateGateLiftsLimitAfterCeilingAttempt pins the deferral bound
+// to the first attempt past the one that reaches maxLateWALFramesCeiling, so
+// a tail above the ceiling waits for one ceiling attempt and no more.
+func TestLateTruncateGateLiftsLimitAfterCeilingAttempt(t *testing.T) {
+	t.Parallel()
+	var g lateTruncateGate
+	g.deferrals.Store(3)
+	require.Equal(t, maxLateWALFramesCeiling, g.limit())
+	g.deferrals.Store(4)
+	require.Equal(t, math.MaxInt, g.limit(),
+		"the attempt after the ceiling attempt must accept any tail")
+}
