@@ -64,3 +64,10 @@ The tip, block height and start time answer from the same ledger state.
 | `queryNetwork/blockHeight` |
 | `queryNetwork/startTime` |
 | `queryNetwork/genesisConfiguration` |
+
+## Health
+
+`GET /health` on the same port returns the Ogmios health report for the ledger
+tip, with Ogmios's status codes: `200` when the tip was within a minute of the
+wall clock as it arrived, `202` while syncing, and `500` when the ledger cannot
+be read. Its `version` is Dingo's.

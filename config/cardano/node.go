@@ -66,6 +66,10 @@ type CardanoNodeConfig struct {
 	ShelleyGenesisHash                         string `yaml:"ShelleyGenesisHash"`
 	CheckpointsFile                            string `yaml:"CheckpointsFile"`
 	CheckpointsFileHash                        string `yaml:"CheckpointsFileHash"`
+	// RequiresNetworkMagic is the cardano-node Byron network magic setting,
+	// "RequiresMagic" or "RequiresNoMagic"; the node treats an absent value as
+	// RequiresNoMagic.
+	RequiresNetworkMagic string `yaml:"RequiresNetworkMagic"`
 	// PBftSignatureThreshold is the optional Byron PBFT signature threshold,
 	// the maximum share of the last k blocks one genesis key may sign.
 	PBftSignatureThreshold *CardanoNodeDouble `yaml:"PBftSignatureThreshold"`

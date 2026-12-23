@@ -379,7 +379,7 @@ func TestRebuildEagernessDeliveryEqualsFullCopyAndOwnsHashes(t *testing.T) {
 			}
 			want := cloneObservedPoints(tc.base.points)
 			got := rebuildEagernessDelivery(
-				previous, windowRef[ocommon.Point]{}, tc.base,
+				eagernessDelivery{fragment: previous}, tc.base,
 			)
 			require.Equal(t, tc.base.baseBlock, got.fragment.baseBlock)
 			require.Equal(t, want, got.fragment.points)
@@ -391,5 +391,66 @@ func TestRebuildEagernessDeliveryEqualsFullCopyAndOwnsHashes(t *testing.T) {
 			require.Equal(t, want, got.fragment.points,
 				"rebuilt entry must not alias the admitted fragment's hashes")
 		})
+	}
+}
+
+// A verified prefix can be reused while both windows slide, but a rollback
+// onto another fork at the same heights must discard the cached comparison.
+func TestRebuildEagernessDeliveryInvalidatesCachedFork(t *testing.T) {
+	t.Parallel()
+	var base matchTestFrontier
+	base.base = 1
+	for _, point := range deliveryTestPoints(1, 50, 'a') {
+		base.append(point)
+	}
+	entry := rebuildEagernessDelivery(eagernessDelivery{}, base.fragment())
+	entry.join = &eagernessJoin{}
+	for _, point := range deliveryTestPoints(51, 100, 'a') {
+		base.append(point)
+		base.trimFront(1)
+		entry = rebuildEagernessDelivery(entry, base.fragment())
+		require.Equal(t, base.fragment(), entry.fragment)
+	}
+	entry = rebuildEagernessDelivery(entry, base.fragment())
+	require.Equal(t, base.fragment(), entry.fragment)
+
+	base.rollback(25)
+	for _, point := range deliveryTestPoints(76, 100, 'b') {
+		base.append(point)
+	}
+	entry = rebuildEagernessDelivery(entry, base.fragment())
+	require.Equal(t, base.fragment(), entry.fragment)
+	require.Nil(t, entry.join, "a different fork must discard the joined view")
+}
+
+// Each new admitted header should advance the verified comparison by one
+// point. Rebuilding the delivery must retain both that comparison and the
+// joined read view while the two frontiers stay on the same chain.
+func TestRebuildEagernessDeliveryReusesVerifiedPrefix(t *testing.T) {
+	t.Parallel()
+	base := CandidateFragment{
+		points:    make([]ocommon.Point, 20, 40),
+		baseBlock: 1,
+	}
+	copy(base.points, deliveryTestPoints(1, 20, 'a'))
+	entry := rebuildEagernessDelivery(eagernessDelivery{}, base)
+	join := &eagernessJoin{}
+	entry.join = join
+	var first *ocommon.Point
+	for block := uint64(21); block <= 30; block++ {
+		base.points = append(base.points, deliveryTestPoints(block, block, 'a')[0])
+		entry = rebuildEagernessDelivery(entry, base)
+		require.Equal(t, base, entry.fragment)
+		if first == nil {
+			first = &entry.fragment.points[0]
+		} else {
+			require.Same(t, first, &entry.fragment.points[0],
+				"rebuild must retain the owned prefix")
+		}
+		require.Same(t, join, entry.join,
+			"rebuild must retain the joined read view")
+		require.Equal(t, uint64(1), entry.rebuildMatch.lo,
+			"the verified prefix must survive repeated rebuilds")
+		require.Equal(t, block-1, entry.rebuildMatch.hi)
 	}
 }

@@ -615,6 +615,8 @@ func (ls *LedgerState) queryInTxnWithTransition(
 		return ls.queryChainBlockNo(at, txn)
 	case *olocalstatequery.ChainPointQuery:
 		return ls.queryChainPoint(at, txn)
+	case *olocalstatequery.DebugLedgerConfigQuery:
+		return ls.queryDebugLedgerConfig(ctx)
 	case *ChainDepNoncesQuery:
 		return ls.queryChainDepNonces(ctx, at, txn)
 	case *RewardsProvenanceQuery:
@@ -668,6 +670,28 @@ func (ls *LedgerState) querySystemStart(ctx context.Context) (any, error) {
 		Picoseconds: *big.NewInt(dayPicoseconds),
 	}
 	return ret, nil
+}
+
+// queryDebugLedgerConfig answers the top-level Debug Ledger Config local
+// state query with the hard fork combinator ledger config in cardano-node's
+// encoding. The reply depends only on the node configuration, not on the
+// acquired point.
+func (ls *LedgerState) queryDebugLedgerConfig(
+	ctx context.Context,
+) (cbor.RawMessage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if ls.config.CardanoNodeConfig == nil {
+		return nil, errors.New(
+			"unable to answer debug ledger config without a node configuration",
+		)
+	}
+	ret, err := ls.config.CardanoNodeConfig.DebugLedgerConfigCBOR()
+	if err != nil {
+		return nil, err
+	}
+	return cbor.RawMessage(ret), nil
 }
 
 func (ls *LedgerState) queryChainBlockNo(
@@ -1719,7 +1743,9 @@ func (ls *LedgerState) queryShelleyLeaf(ctx context.Context, query any,
 			),
 		)
 	case *olocalstatequery.ShelleyGetProposalsQuery:
-		return ls.queryShelleyGetProposals(ctx, q.ActionIds.Items(), at, txn)
+		return ledgerProposalsReply(
+			ls.queryShelleyGetProposals(ctx, q.ActionIds.Items(), at, txn),
+		)
 	case *olocalstatequery.ShelleyGovStateQuery:
 		return ls.queryShelleyGovState(ctx, at, txn)
 	case *olocalstatequery.ShelleyDebugChainDepStateQuery:
@@ -3118,7 +3144,10 @@ func (ls *LedgerState) queryShelleyUtxoByAddress(
 		if err != nil {
 			return nil, err
 		}
-		txOut = localStateQueryTransactionOutput(txOut)
+		txOut, err = localStateQueryTransactionOutput(txOut)
+		if err != nil {
+			return nil, err
+		}
 		txId, err := lcommon.NewBlake2b256Checked(utxo.TxId)
 		if err != nil {
 			return nil, fmt.Errorf("utxo by address tx id: %w", err)
@@ -3567,7 +3596,10 @@ func (ls *LedgerState) queryShelleyUtxoByTxIn(
 		if err != nil {
 			return nil, err
 		}
-		txOut = localStateQueryTransactionOutput(txOut)
+		txOut, err = localStateQueryTransactionOutput(txOut)
+		if err != nil {
+			return nil, err
+		}
 		txId, err := lcommon.NewBlake2b256Checked(utxo.TxId)
 		if err != nil {
 			return nil, fmt.Errorf("utxo by tx in tx id: %w", err)
