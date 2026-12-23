@@ -1,0 +1,86 @@
+//go:build linux
+
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package devnet
+
+import "fmt"
+
+// CombinedForkAssessment summarises the Dijkstra blocks one node observed
+// around a scheduled Conway-to-Dijkstra hard fork.
+type CombinedForkAssessment struct {
+	// FirstDijkstraSlot is the slot of the first Dijkstra header.
+	FirstDijkstraSlot uint64
+	// DijkstraBlocks counts Dijkstra headers.
+	DijkstraBlocks int
+	// DijkstraBlocksWithBody counts Dijkstra headers declaring a non-empty
+	// body, which are blocks carrying transactions.
+	DijkstraBlocksWithBody int
+	// ConwayBlocks counts Conway headers.
+	ConwayBlocks int
+	// Announcements counts Dijkstra headers announcing an endorser block.
+	Announcements int
+	// Certifications counts Dijkstra headers certifying an endorser block.
+	Certifications int
+}
+
+// AssessCombinedFork checks one node's observed headers against a hard fork
+// scheduled at forkSlot. The era changes only at an epoch boundary, so every
+// header before forkSlot must be Conway, every header from forkSlot on must
+// be Dijkstra.
+func AssessCombinedFork(
+	snap ChainSnapshot,
+	forkSlot uint64,
+) (CombinedForkAssessment, error) {
+	var out CombinedForkAssessment
+	for _, h := range snap.Headers {
+		switch h.Era {
+		case "Conway":
+			if h.Slot >= forkSlot {
+				return out, fmt.Errorf(
+					"%s: Conway header at slot %d on or after fork slot %d",
+					snap.Node, h.Slot, forkSlot,
+				)
+			}
+			out.ConwayBlocks++
+		case "Dijkstra":
+			if h.Slot < forkSlot {
+				return out, fmt.Errorf(
+					"%s: Dijkstra header at slot %d before fork slot %d",
+					snap.Node, h.Slot, forkSlot,
+				)
+			}
+			if out.DijkstraBlocks == 0 {
+				out.FirstDijkstraSlot = h.Slot
+			}
+			out.DijkstraBlocks++
+			if h.BodySize > 0 {
+				out.DijkstraBlocksWithBody++
+			}
+			if h.LeiosAnnouncementSize > 0 {
+				out.Announcements++
+			}
+			if h.LeiosCertified {
+				out.Certifications++
+			}
+		default:
+			return out, fmt.Errorf(
+				"%s: header at slot %d has era %q, want Conway or Dijkstra",
+				snap.Node, h.Slot, h.Era,
+			)
+		}
+	}
+	return out, nil
+}

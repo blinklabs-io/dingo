@@ -537,7 +537,25 @@ Run the complete scenario with:
 ./run-tests.sh --leios
 ```
 
-The `devnet-leios` workflow runs this scenario daily and on manual dispatch,
+`--leios` also runs `TestDijkstraLeiosCombinedFork`, which treats the epoch-1
+boundary as the combined Dijkstra and Leios hard fork. On every Dingo node it
+requires Conway headers only before the fork slot and Dijkstra headers only
+from it, at least three Dijkstra blocks that carry transactions, and Dijkstra
+headers that announce and certify endorser blocks. It then observes the
+network for a soak window and requires that no node violates the era boundary,
+that every node stays connected and rolls back no deeper than `k`, and that
+all nodes agree on a block produced during the window. The window defaults to
+2 minutes; set `DEVNET_COMBINED_FORK_SOAK` to a Go duration (for example
+`30s`) to shorten or lengthen it.
+
+This scenario compares Dingo nodes with each other only. It runs no
+`cardano-node` beside Dingo: the Leios reference node
+(`input-output-hk/ouroboros-leios`, release `rc-2026w51a`) is published as
+`cardano-node-leios` binary tarballs and no container image, and the
+`--conformance` profile has no Leios-capable reference service, so
+Dingo-versus-Haskell agreement across the combined fork is not covered.
+
+The `devnet-leios` workflow runs the `--leios` scenarios daily and on manual dispatch,
 and uploads the failure artifacts described below when it fails.
 
 For a manually started network, `./start.sh --leios` prints the environment
@@ -815,6 +833,7 @@ dingo mode — no `cardano-node` reference exists for this feature:
 | Test | What it verifies |
 |------|-------------------|
 | `TestCIP50PledgeLeverageRewardEffect` | With `poolPledge: 0`, compares a leverage-off baseline (member rewards greater than zero by epoch 4) against a leveraged pass (member rewards exactly zero for every delegated stake credential). Skipped unless `DEVNET_CIP50_TEST=1` is set; requires two separately launched networks to run both passes (see above). |
+| `TestDijkstraLeiosCombinedFork` | On the Leios network, requires Conway-only headers before the scheduled epoch-1 fork slot and Dijkstra-only headers from it on every node, Dijkstra blocks carrying transactions, Dijkstra headers announcing and certifying endorser blocks, then a soak (`DEVNET_COMBINED_FORK_SOAK`, default 2m) with no era-boundary violation, no disconnect, rollbacks within `k`, and node agreement on a block produced during the soak. Runs only via `run-tests.sh --leios`. |
 | `TestLeiosEndorserBlockProducerToPeer` | On the dedicated network, observes Conway headers before the scheduled epoch-1 Dijkstra hard fork and Dijkstra headers afterward on every node, then follows a producer EB offer through LeiosNotify, relay LeiosFetch, a Dijkstra ranking-header reference, and presence of a fetched transaction output in the relay ledger. Runs only via `run-tests.sh --leios`. |
 
 ## Port and address overrides

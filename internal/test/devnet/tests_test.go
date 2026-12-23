@@ -920,9 +920,10 @@ func TestRunTestsLeiosSelectsItsFullDijkstraScenario(t *testing.T) {
 	require.Contains(t, result.dockerLog, "TX_COUNT_MAX=20\n")
 	require.Contains(t, result.dockerLog, "TXPUMP_START_DELAY=330\n")
 	require.Contains(t, result.dockerLog, "GO_ARGS=test -tags devnet")
-	require.Contains(t, result.dockerLog, "-timeout 22m")
+	require.Contains(t, result.dockerLog, "-timeout 40m")
 	require.Contains(t, result.dockerLog,
 		"TestLeiosEndorserBlockProducerToPeer")
+	require.Contains(t, result.dockerLog, "TestDijkstraLeiosCombinedFork")
 	require.Contains(t, result.dockerLog, "./internal/test/devnet/...")
 }
 

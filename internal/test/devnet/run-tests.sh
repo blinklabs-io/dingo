@@ -115,7 +115,7 @@ if [[ "${LEIOS}" == "true" && "${ACCELERATED}" == "true" ]]; then
   exit 1
 fi
 if [[ "${LEIOS}" == "true" && "${USER_RUN_FILTER}" == "true" ]]; then
-  echo "[run-tests] ERROR: --leios runs TestLeiosEndorserBlockProducerToPeer; do not combine it with -run" >&2
+  echo "[run-tests] ERROR: --leios runs TestLeiosEndorserBlockProducerToPeer and TestDijkstraLeiosCombinedFork; do not combine it with -run" >&2
   exit 1
 fi
 if [[ "${LEIOS}" != "true" ]]; then
@@ -546,9 +546,10 @@ elif [[ "${ACCELERATED}" == "true" ]]; then
   fi
 else
   if [[ "${LEIOS}" == "true" ]]; then
-    # The scenario's own deadline is 20 minutes; leave room for its teardown.
-    TEST_TIMEOUT="${TEST_TIMEOUT:-22m}"
-    TEST_ARGS+=(-run '^TestLeiosEndorserBlockProducerToPeer$')
+    # The producer-to-peer scenario's own deadline is 20 minutes and the
+    # combined-fork scenario adds up to 15 minutes plus its soak window.
+    TEST_TIMEOUT="${TEST_TIMEOUT:-40m}"
+    TEST_ARGS+=(-run '^(TestLeiosEndorserBlockProducerToPeer|TestDijkstraLeiosCombinedFork)$')
   else
     TEST_TIMEOUT="${TEST_TIMEOUT:-20m}"
   fi
