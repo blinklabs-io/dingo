@@ -92,6 +92,14 @@ func dijkstraTestProtocolParameters() *gdijkstra.DijkstraProtocolParameters {
 		MaxValueSize:         5_000,
 		CollateralPercentage: 150,
 		MaxCollateralInputs:  3,
+		// A certified closure is held to the endorser-block bounds, and a
+		// zero bound admits nothing.
+		MaxEndorserBlockReferencesSize: 100_000,
+		MaxEndorserBlockTxsSize:        1_000_000,
+		MaxEndorserBlockExUnits: lcommon.ExUnits{
+			Memory: 50_000_000, Steps: 50_000_000,
+		},
+		MaxRefScriptSizePerEndorserBlock: 1_000_000,
 		PerasHealingFactor: &cbor.Rat{
 			Rat: new(big.Rat).SetFrac(
 				big.NewInt(1),

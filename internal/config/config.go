@@ -150,11 +150,12 @@ const (
 	// offer rate used when txSubmissionMaxPerSecond is unset.
 	DefaultTxSubmissionMaxPerSecond = 100
 	// Backstops on endorser-block construction. The slot deadline is the
-	// operative bound in normal operation; these cap the manifest when the
-	// slot clock cannot answer, and are deliberately far above the block
-	// sizes seen in practice so they never become the binding constraint
-	// on throughput.
-	DefaultForgeEBMaxTxRefs = 20000
+	// operative bound in normal operation. An endorser block is bounded by
+	// its size and execution units, never by how many transactions it
+	// references, so the reference cap is off unless an operator sets one.
+	// The byte cap is a runaway backstop above any endorser block size the
+	// protocol allows, so it never binds before the chain's own limit.
+	DefaultForgeEBMaxTxRefs = 0
 	DefaultForgeEBMaxBytes  = 25165824 // 24 MiB, just under the Leios mempool default
 	// DefaultForgeEBSelectionReserve is what endorser-block selection
 	// leaves of the slot for ranking-block assembly, signing, adoption
