@@ -71,8 +71,10 @@
 // applied ledger tip it was judged against, as LocalTxMonitor serves it. A
 // chain update evicts the transactions its block confirmed at once, before the
 // ledger applies the block; the snapshot from before the eviction is reported
-// until a rebuild judges the pool against a ledger that has applied the
-// update. The reference mempool syncs with a new ledger state in one step, so
+// until a rebuild judges the pool against a ledger whose tip is the point of
+// the latest update the pool has seen: a ledger past it may have switched to
+// a fork without the confirming block, whose rollback the pool has yet to
+// see. The reference mempool syncs with a new ledger state in one step, so
 // the tip moves and the confirmed and invalidated transactions leave the
 // snapshot in one change. An admission into a pool judged against an older
 // tip than the ledger's applied one judges the pool again first, so every

@@ -262,7 +262,7 @@ func (m *Mempool) noteSyncedTipLocked() bool {
 	m.syncedTip = provider.Tip()
 	m.haveSyncedTip = true
 	released := false
-	if m.held != nil && m.chainSyncedLocked() &&
+	if m.held != nil && m.chainAppliedLocked() &&
 		m.syncedTip.Point.Slot >= m.held.untilSlot {
 		m.held = nil
 		released = true
@@ -301,6 +301,18 @@ func (m *Mempool) chainSyncedLocked() bool {
 	}
 	return m.syncedTip.Point.Slot > m.chainTarget.Slot ||
 		samePoint(m.syncedTip.Point, m.chainTarget)
+}
+
+// chainAppliedLocked reports whether the pool was last judged at exactly the
+// point of the latest chain update it has seen. Only then is the ledger's
+// chain the one whose confirmations the pool evicted: a tip past that point
+// may be on a fork whose rollback of the confirming block the pool has yet
+// to see. The caller must hold the pool lock.
+func (m *Mempool) chainAppliedLocked() bool {
+	if !m.haveChainTarget {
+		return true
+	}
+	return m.haveSyncedTip && samePoint(m.syncedTip.Point, m.chainTarget)
 }
 
 // chainSyncPending reports whether the pool's snapshot still waits for a

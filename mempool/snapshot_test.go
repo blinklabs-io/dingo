@@ -150,3 +150,51 @@ func TestSnapshotEmptyPoolRebuildSignalsTipMove(t *testing.T) {
 		)
 	})
 }
+
+// A ledger that switched to a fork past the confirming block's slot has not
+// applied that block, so the held snapshot stays until the pool sees the
+// rollback; the snapshot then reports the pool, with the confirmed
+// transaction back in it.
+func TestSnapshotHeldAcrossForkPastConfirmingSlot(t *testing.T) {
+	t.Parallel()
+	forBothPools(t, func(t *testing.T, useDAG bool) {
+		f := newLedgerLagFixture(t, useDAG, nil)
+		ctx := context.Background()
+		parentHash := f.parent.Hash().String()
+		childHash := f.child.Hash().String()
+		block := blockCarryingTxs(t, 100, f.parentRaw)
+		block.Hash = []byte{0xb1}
+
+		f.m.noteChainUpdate(chainUpdate(chain.ChainBlockEvent{
+			Point: ocommon.Point{Slot: 100, Hash: block.Hash},
+			Block: block,
+		}))
+		require.NoError(t, f.m.rebuildAfterChainUpdate(ctx))
+		require.False(t, f.has(parentHash), "confirmed parent is evicted")
+
+		// The ledger applies a fork block at slot 101 that does not carry
+		// the parent, before the pool sees the rollback.
+		f.v.applyBlock(101)
+		require.NoError(t, f.m.rebuildAfterChainUpdate(ctx))
+		require.True(t, f.m.chainSyncPending())
+		snapshot, hashes := f.m.SnapshotHashes()
+		require.Equal(t, uint64(99), snapshot.Tip.Point.Slot)
+		require.Equal(t, []string{parentHash, childHash}, hashes)
+
+		f.m.noteChainUpdate(chainUpdate(chain.ChainRollbackEvent{
+			Point:            ocommon.Point{Slot: 99},
+			RolledBackBlocks: []models.Block{block},
+		}))
+		f.m.noteChainUpdate(chainUpdate(chain.ChainBlockEvent{
+			Point: ocommon.Point{Slot: 101},
+			Block: blockCarryingTxs(t, 101),
+		}))
+		require.NoError(t, f.m.rebuildAfterChainUpdate(ctx))
+		require.False(t, f.m.chainSyncPending())
+		snapshot, hashes = f.m.SnapshotHashes()
+		require.Equal(t, uint64(101), snapshot.Tip.Point.Slot)
+		require.Contains(t, hashes, parentHash)
+		live, _ := f.m.TransactionHashes(0)
+		require.Equal(t, live, hashes)
+	})
+}
