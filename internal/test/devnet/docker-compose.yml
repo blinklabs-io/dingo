@@ -536,7 +536,7 @@ services:
   # nothing: it follows the Dingo producers and so validates every block
   # they forge, including the ones that announce and certify endorser blocks.
   cardano-leios-reference:
-    image: ${DEVNET_LEIOS_REFERENCE_IMAGE:-ghcr.io/intersectmbo/cardano-node:11.3.0}
+    image: ${DEVNET_LEIOS_REFERENCE_IMAGE:-ghcr.io/intersectmbo/cardano-node:11.3.0@sha256:254add84f31c550de17991d0ce9d797f0d1b59468fac763b6fcdc4a334841964}
     profiles: ["leios-reference"]
     depends_on:
       configurator-dingo:
