@@ -17023,7 +17023,13 @@ func (ls *LedgerState) withReusableResolvingTxValidationSession(
 			// transaction's inputs and reference inputs only. The
 			// sub-transaction-inclusive sum is the per-transaction
 			// ledger limit, not the endorser-block measure.
-			size, err := lcommon.ConsumedReferenceScriptSize(tx, lv)
+			measured, err := ls.newLeiosRefScriptState(
+				ctx, txn, lv, tx, createdUtxos,
+			)
+			if err != nil {
+				return 0, err
+			}
+			size, err := lcommon.ConsumedReferenceScriptSize(tx, measured)
 			return size, storageFaultOrErr(lv, err)
 		}
 		if err := fn(
