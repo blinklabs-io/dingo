@@ -21,6 +21,7 @@ import (
 	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
+	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
 )
@@ -99,5 +100,30 @@ func TestSnapshotReleasedByRollbackOfConfirmingBlock(t *testing.T) {
 		require.Contains(t, hashes, f.parent.Hash().String())
 		live, _ := f.m.TransactionHashes(0)
 		require.Equal(t, live, hashes)
+	})
+}
+
+// An admission into a pool judged against an older tip than the ledger's
+// re-judges the pool first, so the snapshot's tip is the one every listed
+// transaction, the new one included, was judged against.
+func TestSnapshotAdmissionAfterLedgerAdvanceMovesTip(t *testing.T) {
+	t.Parallel()
+	forBothPools(t, func(t *testing.T, useDAG bool) {
+		f := newLedgerLagFixture(t, useDAG, nil)
+		snapshot, _ := f.m.SnapshotHashes()
+		require.Equal(t, uint64(99), snapshot.Tip.Point.Slot)
+		changed := snapshot.Changed
+
+		f.v.applyBlock(100)
+		require.NoError(t, f.m.AddTransaction(
+			context.Background(), uint(conway.EraIdConway), f.siblingRaw,
+		))
+		snapshot, hashes := f.m.SnapshotHashes()
+		require.Contains(t, hashes, f.sibling.Hash().String())
+		require.Equal(t, uint64(100), snapshot.Tip.Point.Slot)
+		testutil.RequireReceive(
+			t, changed, testutil.AsyncWait,
+			"moving the snapshot tip must signal a change",
+		)
 	})
 }

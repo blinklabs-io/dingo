@@ -74,7 +74,9 @@
 // until a rebuild judges the pool against a ledger that has applied the
 // update. The reference mempool syncs with a new ledger state in one step, so
 // the tip moves and the confirmed and invalidated transactions leave the
-// snapshot in one change.
+// snapshot in one change. An admission into a pool judged against an older
+// tip than the ledger's applied one judges the pool again first, so every
+// listed transaction was judged against the snapshot's tip.
 //
 // # Eviction and watermarks
 //

@@ -263,6 +263,23 @@ func (m *Mempool) noteSyncedTipLocked() bool {
 	return released || !samePoint(before.Point, after.Point)
 }
 
+// syncedTipStaleLocked reports whether the pool's transactions were judged
+// against an older tip than the ledger's applied one, while the snapshot
+// reports them at that older tip. A transaction admitted now would be judged
+// at the newer tip and listed under the older one, so the pool is judged
+// again first. Called inside the validation session's commit, the applied
+// tip is the session's. The caller must hold the pool lock.
+func (m *Mempool) syncedTipStaleLocked() bool {
+	if m.held != nil || !m.haveSyncedTip || len(m.transactions) == 0 {
+		return false
+	}
+	provider, ok := m.validator.(AppliedTipProvider)
+	if !ok {
+		return false
+	}
+	return !samePoint(provider.Tip().Point, m.syncedTip.Point)
+}
+
 // chainSyncedLocked reports whether the pool was last judged at or past the
 // latest chain update. A tip past it means the ledger applied updates the
 // pool has yet to see, which arrive as further chain updates. The caller

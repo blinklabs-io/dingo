@@ -3568,6 +3568,9 @@ func (m *Mempool) addTransactionAttempt(
 				m.consumersMutex.Unlock()
 				m.Unlock()
 			}()
+			if m.syncedTipStaleLocked() {
+				return ErrPendingStateMoved
+			}
 			if needsEviction {
 				evictedEvents = m.evictOldestLocked(targetBytes, observations)
 			}
