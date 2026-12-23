@@ -520,17 +520,23 @@ func (ls *LedgerState) validateAndApplyEndorserBlockTransactions(
 		if !apply[idx] {
 			// Not applied again, so the inputs it resolves stay out of the
 			// state later transactions validate against.
-			resolved := make(map[utxoref.Key]lcommon.Utxo, len(tx.Consumed()))
-			for _, input := range tx.Consumed() {
+			// Reference inputs resolve here as well: an earlier closure
+			// transaction may have spent an output this one references,
+			// and the live set no longer holds it.
+			measured := append(
+				slices.Clone(tx.Consumed()), tx.ReferenceInputs()...,
+			)
+			resolved := make(map[utxoref.Key]lcommon.Utxo, len(measured))
+			for _, input := range measured {
 				key := utxoref.ForInput(input)
 				if utxo, ok := created[key]; ok {
 					resolved[key] = utxo
 				}
 			}
-			if err := ls.loadLeiosSpentInputs(
+			if err := ls.loadLeiosInputs(
 				ctx,
 				txn,
-				tx,
+				measured,
 				nil,
 				resolved,
 			); err != nil {
@@ -729,7 +735,20 @@ func (ls *LedgerState) loadLeiosSpentInputs(
 	consumed map[utxoref.Key]struct{},
 	created map[utxoref.Key]lcommon.Utxo,
 ) error {
-	for _, input := range tx.Consumed() {
+	return ls.loadLeiosInputs(ctx, txn, tx.Consumed(), consumed, created)
+}
+
+// loadLeiosInputs adds to created the stored state of each input that neither
+// consumed nor created already holds, including an output that has since been
+// spent.
+func (ls *LedgerState) loadLeiosInputs(
+	ctx context.Context,
+	txn ledgerdb.Txn,
+	inputs []lcommon.TransactionInput,
+	consumed map[utxoref.Key]struct{},
+	created map[utxoref.Key]lcommon.Utxo,
+) error {
+	for _, input := range inputs {
 		key := utxoref.ForInput(input)
 		if _, alreadyConsumed := consumed[key]; alreadyConsumed {
 			continue
