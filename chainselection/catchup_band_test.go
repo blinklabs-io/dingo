@@ -187,18 +187,13 @@ func TestAwaitCatchUpBandParksUntilHeaderAdmissible(t *testing.T) {
 		requireBandHeld(t, done,
 			"a header past reference+K must wait for the applied tip")
 
-		// A selector call that takes the write lock must not queue behind the wait.
-		setDone := make(chan struct{})
-		go func() {
-			cs.SetLocalTip(bandChain().tip(bandLocal))
-			close(setDone)
-		}()
-		synctest.Wait()
-		select {
-		case <-setDone:
-		default:
-			t.Fatal("the wait must not hold the selector lock")
-		}
+		// A waiter holding the selector lock would block the write lock, and a
+		// goroutine blocked on a mutex is not durably blocked, so synctest.Wait
+		// would never return. Probe the lock directly instead.
+		require.True(t, cs.mutex.TryLock(),
+			"the wait must not hold the selector lock")
+		cs.mutex.Unlock()
+		cs.SetLocalTip(bandChain().tip(bandLocal))
 
 		// The reference is now stale, but the header is still past localTip+2K.
 		applied.Store(bandLocal + 3)
