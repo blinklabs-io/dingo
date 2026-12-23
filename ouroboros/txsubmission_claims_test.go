@@ -510,6 +510,9 @@ func TestTxSubmissionServerInitReleasesRejectedTransactionForOtherPeers(
 	t.Parallel()
 
 	claims := newTxsubmissionClaims()
+	// An hour-long lease means only an explicit release can free the claim;
+	// letting it expire would pass even without one.
+	claims.lease = time.Hour
 	fixtures := txsubmissionTestFixtures(t)
 	rejected := fixtures[0]
 	logBuf := &lockedBuffer{}
