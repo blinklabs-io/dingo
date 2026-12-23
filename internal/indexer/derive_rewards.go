@@ -113,7 +113,7 @@ const rewardCreditFoldChunk = 5_000
 // rewardCreditRoundsKeptUnfolded is how many of the newest credited rounds
 // compaction leaves unfolded. A rollback within the stability window can
 // reach the boundary of a recent round, and undoing a folded credit reverts
-// its journal row as well as its flag.
+// its balance and its flag.
 const rewardCreditRoundsKeptUnfolded = 2
 
 // compactRewardCredits folds every credit of the credited rounds older than
@@ -234,9 +234,10 @@ func (d *Deriver) FoldWithdrawalCredits(
 	return nil
 }
 
-// writeClaimedCredits writes claimed credits to their accounts with the
-// journal rows a boundary credit writes: each at its round's boundary slot,
-// under its source hash.
+// writeClaimedCredits writes claimed credits to their accounts, each at its
+// round's boundary slot under its source hash. Each credit names its round's
+// epoch, so the store journals it only for a round older than its journal
+// watermark; a newer round's folded output is its record.
 func (d *Deriver) writeClaimedCredits(
 	ctx context.Context,
 	txn ledgerdb.Txn,
@@ -253,6 +254,10 @@ func (d *Deriver) writeClaimedCredits(
 		)
 		if err != nil {
 			return err
+		}
+		for i := range roundCredits {
+			epoch := output.Epoch
+			roundCredits[i].FoldedRoundEpoch = &epoch
 		}
 		credits = append(credits, roundCredits...)
 	}

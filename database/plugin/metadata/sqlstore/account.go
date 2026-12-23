@@ -2042,9 +2042,14 @@ func (s *Store) applyAccountRewardCreditBatch(
 	type pendingCredit struct {
 		key    rewardCreditJournalKey
 		credit models.AccountRewardCredit
+		// unjournaled marks a credit the folded reward_account_output row
+		// records, so no journal row is written or probed for it.
+		unjournaled bool
 	}
 	pending := make([]pendingCredit, 0, len(credits))
 	seen := make(map[rewardCreditJournalKey]struct{}, len(credits))
+	var journalFreeFrom uint64
+	haveWatermark := false
 	for _, credit := range credits {
 		if credit.Amount == 0 {
 			continue
@@ -2063,7 +2068,23 @@ func (s *Store) applyAccountRewardCreditBatch(
 			continue
 		}
 		seen[key] = struct{}{}
-		pending = append(pending, pendingCredit{key: key, credit: credit})
+		unjournaled := false
+		if credit.FoldedRoundEpoch != nil {
+			if !haveWatermark {
+				var err error
+				journalFreeFrom, err = s.ensureRewardCreditJournalWatermark(
+					ctx, db,
+				)
+				if err != nil {
+					return err
+				}
+				haveWatermark = true
+			}
+			unjournaled = *credit.FoldedRoundEpoch >= journalFreeFrom
+		}
+		pending = append(pending, pendingCredit{
+			key: key, credit: credit, unjournaled: unjournaled,
+		})
 	}
 	if len(pending) == 0 {
 		return nil
@@ -2071,7 +2092,9 @@ func (s *Store) applyAccountRewardCreditBatch(
 
 	candidates := make([]models.AccountRewardCredit, 0, len(pending))
 	for _, item := range pending {
-		candidates = append(candidates, item.credit)
+		if !item.unjournaled {
+			candidates = append(candidates, item.credit)
+		}
 	}
 	// RETURNING identifies only newly journaled credits, avoiding a second
 	// lookup of every key in the history-sized journal index. MySQL retains
@@ -2079,13 +2102,15 @@ func (s *Store) applyAccountRewardCreditBatch(
 	returning := s.dialect.SupportsReturning()
 	var selected map[rewardCreditJournalKey]struct{}
 	var err error
-	if returning {
-		selected, err = s.journalRewardCredits(ctx, db, candidates, true)
-	} else {
-		selected, err = s.appliedRewardCreditKeys(ctx, db, candidates)
-	}
-	if err != nil {
-		return fmt.Errorf("identify fresh reward credits: %w", err)
+	if len(candidates) > 0 {
+		if returning {
+			selected, err = s.journalRewardCredits(ctx, db, candidates, true)
+		} else {
+			selected, err = s.appliedRewardCreditKeys(ctx, db, candidates)
+		}
+		if err != nil {
+			return fmt.Errorf("identify fresh reward credits: %w", err)
+		}
 	}
 
 	type accountCredit struct {
@@ -2100,7 +2125,7 @@ func (s *Store) applyAccountRewardCreditBatch(
 		// With RETURNING, selected holds the keys the insert journaled (the
 		// fresh credits); otherwise it holds the keys already journaled.
 		_, inSelected := selected[item.key]
-		isFresh := inSelected == returning
+		isFresh := item.unjournaled || inSelected == returning
 		if !isFresh {
 			continue
 		}
@@ -2159,10 +2184,16 @@ func (s *Store) applyAccountRewardCreditBatch(
 	if !returning {
 		freshCredits := make([]models.AccountRewardCredit, 0, len(fresh))
 		for _, item := range fresh {
-			freshCredits = append(freshCredits, item.credit)
+			if !item.unjournaled {
+				freshCredits = append(freshCredits, item.credit)
+			}
 		}
-		if _, err := s.journalRewardCredits(ctx, db, freshCredits, false); err != nil {
-			return err
+		if len(freshCredits) > 0 {
+			if _, err := s.journalRewardCredits(
+				ctx, db, freshCredits, false,
+			); err != nil {
+				return err
+			}
 		}
 	}
 	updates := make([]rewardCreditAccountUpdate, 0, len(order))
@@ -2576,6 +2607,12 @@ ON CONFLICT (
 	)
 }
 
+// DeleteAccountRewardsAfterSlot reverts every reward balance change after slot:
+// the journal rows, and the credits of folded outputs whose journal row was
+// omitted (see unjournaledRewardCreditsAfter), at their round's boundary slot.
+// The unjournaled credits are read from reward_account_output and
+// reward_credit_round, which DeleteRewardStateAfterSlot unfolds and deletes,
+// so this must run before it, as Database.Truncate does.
 func (s *Store) DeleteAccountRewardsAfterSlot(
 	slot uint64,
 	txn types.Txn,
@@ -2588,7 +2625,8 @@ func (s *Store) DeleteAccountRewardsAfterSlot(
 		txn,
 		func(db queryer, ctx context.Context) error {
 			rows, err := db.QueryContext(ctx, `
-SELECT staking_key, credential_tag, amount, previous_reward, withdrawal
+SELECT staking_key, credential_tag, amount, previous_reward, withdrawal,
+       added_slot
 FROM account_reward_delta
 WHERE added_slot > ?
 ORDER BY added_slot DESC, id DESC`,
@@ -2603,6 +2641,7 @@ ORDER BY added_slot DESC, id DESC`,
 				amount     uint64
 				previous   uint64
 				withdrawal bool
+				slot       uint64
 			}
 			deltas := []delta{}
 			for rows.Next() {
@@ -2610,17 +2649,20 @@ ORDER BY added_slot DESC, id DESC`,
 				var tag int64
 				var amount string
 				var previous sql.NullString
+				var addedSlot int64
 				if err := rows.Scan(
 					&item.key,
 					&tag,
 					&amount,
 					&previous,
 					&item.withdrawal,
+					&addedSlot,
 				); err != nil {
 					rows.Close()
 					return err
 				}
 				item.tag = uint8(tag)
+				item.slot = uint64(addedSlot) //nolint:gosec // stored from uint64
 				item.amount, err = parseUint64("reward delta amount", amount)
 				if err != nil {
 					rows.Close()
@@ -2641,6 +2683,28 @@ ORDER BY added_slot DESC, id DESC`,
 			}
 			if err := rows.Err(); err != nil {
 				return err
+			}
+			// An unjournaled credit follows every journal row at its slot: the
+			// fold that wrote it ran before any withdrawal at that slot, so
+			// the withdrawal's restore comes first, as its higher id puts it
+			// before a journaled credit's. The stable sort keeps the journal's
+			// own order within a slot.
+			unjournaled, err := s.unjournaledRewardCreditsAfter(
+				ctx, db, slot, "", nil,
+			)
+			if err != nil {
+				return err
+			}
+			for _, credit := range unjournaled {
+				deltas = append(deltas, delta{
+					key: credit.key, tag: credit.tag,
+					amount: credit.amount, slot: credit.slot,
+				})
+			}
+			if len(unjournaled) > 0 {
+				slices.SortStableFunc(deltas, func(a, b delta) int {
+					return cmp.Compare(b.slot, a.slot)
+				})
 			}
 			affected := make(map[string]models.StakeCredentialRef)
 			for _, item := range deltas {

@@ -274,6 +274,13 @@ func StakeRewardSourceHash(
 // the reward_credit_round table.
 const PendingRewardCreditRoundsKey = "dingo:reward-credit:pending-rounds" //nolint:gosec // a sync_state key, not a credential
 
+// RewardCreditJournalWatermarkKey is the sync_state key holding the first
+// reward round snapshot epoch whose folded credits write no account_reward_delta
+// row, as a decimal string. The folded reward_account_output row records such a
+// credit. The key is written once, by the first fold that omits a journal row,
+// and a store without it journals every credit.
+const RewardCreditJournalWatermarkKey = "dingo:reward-credit:journal-free-from-epoch" //nolint:gosec // a sync_state key, not a credential
+
 // RewardEligibilityRecheckKey is the sync_state key holding the credentials
 // whose account registration a rollback restored, as a JSON list of
 // StakeCredentialRef. A reward round precomputed before that rollback read
