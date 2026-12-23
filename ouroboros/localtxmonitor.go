@@ -31,6 +31,7 @@ import (
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
+	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	olocaltxmonitor "github.com/blinklabs-io/gouroboros/protocol/localtxmonitor"
 )
 
@@ -123,7 +124,6 @@ func (o *Ouroboros) localtxmonitorServerGetMempool(
 	if o.ledgerState == nil || o.mempool == nil {
 		return 0, 0, nil, errLocalTxMonitorUnavailable
 	}
-	slot := o.localtxmonitorSnapshotSlot()
 	capacity := o.mempool.CapacityBytes()
 	if capacity < 0 || capacity > math.MaxUint32 {
 		return 0, 0, nil, fmt.Errorf(
@@ -131,7 +131,7 @@ func (o *Ouroboros) localtxmonitorServerGetMempool(
 			capacity,
 		)
 	}
-	mempoolTxs := o.mempool.Transactions()
+	slot, mempoolTxs, _ := o.localtxmonitorSnapshot()
 	retTxs := make([]olocaltxmonitor.TxAndEraId, len(mempoolTxs))
 	for i := range mempoolTxs {
 		retTxs[i] = olocaltxmonitor.TxAndEraId{
@@ -147,12 +147,67 @@ func (o *Ouroboros) localtxmonitorServerGetMempool(
 	), retTxs, nil // #nosec G115 -- range checked above
 }
 
-// localtxmonitorSnapshotSlot returns the slot a snapshot is taken at: the slot
-// after the ledger tip, or 0 at origin. The reference node reports the slot
-// its mempool ledger state is ticked to, which is this slot, and Dingo's
-// mempool validates transactions at it too.
+// localtxmonitorSnapshotProvider is implemented by a mempool that reports its
+// transactions together with the ledger tip they were judged against, as the
+// built-in mempools do.
+type localtxmonitorSnapshotProvider interface {
+	SnapshotTransactions() (mempool.Snapshot, []mempool.MempoolTransaction)
+	SnapshotHashes() (mempool.Snapshot, []string)
+}
+
+var _ localtxmonitorSnapshotProvider = (*mempool.Mempool)(nil)
+
+// localtxmonitorSnapshot returns the slot and transactions of the snapshot
+// GetMempool takes, and a channel closed when the snapshot changes without a
+// mempool transaction event, or nil. The slot comes from the mempool's own
+// snapshot when it has one: the ledger tip read separately may already include
+// a block whose confirmed and invalidated transactions the pool has yet to
+// drop, or lag one whose confirmed transactions it already dropped.
+func (o *Ouroboros) localtxmonitorSnapshot() (
+	uint64,
+	[]mempool.MempoolTransaction,
+	<-chan struct{},
+) {
+	if provider, ok := o.mempool.(localtxmonitorSnapshotProvider); ok {
+		snapshot, txs := provider.SnapshotTransactions()
+		if snapshot.HaveTip {
+			return localtxmonitorSlotAfter(snapshot.Tip), txs, snapshot.Changed
+		}
+		return o.localtxmonitorSnapshotSlot(), txs, snapshot.Changed
+	}
+	return o.localtxmonitorSnapshotSlot(), o.mempool.Transactions(), nil
+}
+
+// localtxmonitorSnapshotHashes is localtxmonitorSnapshot for the transaction
+// hashes alone.
+func (o *Ouroboros) localtxmonitorSnapshotHashes() (
+	uint64,
+	[]string,
+	<-chan struct{},
+) {
+	if provider, ok := o.mempool.(localtxmonitorSnapshotProvider); ok {
+		snapshot, hashes := provider.SnapshotHashes()
+		if snapshot.HaveTip {
+			return localtxmonitorSlotAfter(
+				snapshot.Tip,
+			), hashes, snapshot.Changed
+		}
+		return o.localtxmonitorSnapshotSlot(), hashes, snapshot.Changed
+	}
+	hashes, _ := o.mempool.TransactionHashes(0)
+	return o.localtxmonitorSnapshotSlot(), hashes, nil
+}
+
+// localtxmonitorSnapshotSlot returns the slot a snapshot is taken at when the
+// mempool reports no tip of its own: the slot after the ledger tip.
 func (o *Ouroboros) localtxmonitorSnapshotSlot() uint64 {
-	tip := o.ledgerTip()
+	return localtxmonitorSlotAfter(o.ledgerTip())
+}
+
+// localtxmonitorSlotAfter returns the slot after tip, or 0 at origin. The
+// reference node reports the slot its mempool ledger state is ticked to,
+// which is this slot, and Dingo's mempool validates transactions at it too.
+func localtxmonitorSlotAfter(tip ochainsync.Tip) uint64 {
 	if tip.Point.Slot == 0 && len(tip.Point.Hash) == 0 {
 		return 0
 	}
@@ -165,12 +220,14 @@ func (o *Ouroboros) localtxmonitorSnapshotSlot() uint64 {
 // reference node does. There is no time limit; ctx ends the wait when the
 // connection closes.
 //
-// The subscriptions are made before the first comparison, so a change that
-// lands between the comparison and the wait still wakes the waiter. The
-// handlers only mark a pending wake, never block, and coalesce bursts, so a
-// slow comparison neither holds up publishers nor lets the bus detach the
-// waiter. A wake that leaves the snapshot as held, such as a tip event for
-// the same slot, keeps waiting.
+// The subscriptions are made before the first comparison, and each
+// comparison reads the mempool's change channel together with the snapshot,
+// so a change that lands between the comparison and the wait still wakes the
+// waiter. The handlers only mark a pending wake, never block, and coalesce
+// bursts, so a slow comparison neither holds up publishers nor lets the bus
+// detach the waiter. A wake that leaves the snapshot as held, such as a tip
+// event for the same slot or a transaction event while the mempool holds its
+// snapshot across a chain update, keeps waiting.
 func (o *Ouroboros) localtxmonitorServerAwaitMempool(
 	ctx context.Context,
 	_ olocaltxmonitor.CallbackContext,
@@ -201,46 +258,48 @@ func (o *Ouroboros) localtxmonitorServerAwaitMempool(
 		}
 		defer o.eventBus.Unsubscribe(eventType, subId)
 	}
-	heldHashes, changed := o.localtxmonitorHeldHashes(slotNo, txs)
+	heldHashes, changed, snapshotChanged := o.localtxmonitorHeldHashes(
+		slotNo, txs,
+	)
 	for !changed {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-wake:
+		case <-snapshotChanged:
 		}
-		changed = o.localtxmonitorSnapshotSlot() != slotNo
-		if !changed {
-			current, _ := o.mempool.TransactionHashes(0)
-			changed = !slices.Equal(current, heldHashes)
-		}
+		var (
+			slot    uint64
+			current []string
+		)
+		slot, current, snapshotChanged = o.localtxmonitorSnapshotHashes()
+		changed = slot != slotNo || !slices.Equal(current, heldHashes)
 	}
 	return nil
 }
 
-// localtxmonitorHeldHashes compares the held snapshot with the mempool once,
+// localtxmonitorHeldHashes compares the held snapshot with the mempool's once,
 // by slot and transaction bytes, and returns the hashes of the held
-// transactions in mempool order. Later comparisons use the hashes alone,
-// which identify a pooled transaction without copying its bytes.
+// transactions in mempool order and the snapshot's change channel. Later
+// comparisons use the hashes alone, which identify a pooled transaction
+// without copying its bytes.
 func (o *Ouroboros) localtxmonitorHeldHashes(
 	slotNo uint64,
 	held []olocaltxmonitor.TxAndEraId,
-) ([]string, bool) {
-	if o.localtxmonitorSnapshotSlot() != slotNo {
-		return nil, true
-	}
-	current := o.mempool.Transactions()
-	if len(current) != len(held) {
-		return nil, true
+) ([]string, bool, <-chan struct{}) {
+	slot, current, snapshotChanged := o.localtxmonitorSnapshot()
+	if slot != slotNo || len(current) != len(held) {
+		return nil, true, snapshotChanged
 	}
 	hashes := make([]string, len(current))
 	for i := range current {
 		if current[i].Type != held[i].EraId ||
 			!bytes.Equal(current[i].Cbor, held[i].Tx) {
-			return nil, true
+			return nil, true, snapshotChanged
 		}
 		hashes[i] = current[i].Hash
 	}
-	return hashes, false
+	return hashes, false, snapshotChanged
 }
 
 // localtxmonitorServerGetMempoolCapacity answers the mempool's capacity in

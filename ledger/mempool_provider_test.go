@@ -25,7 +25,7 @@ type stubMempoolProvider struct{}
 
 func (stubMempoolProvider) Transactions() []PendingTransaction { return nil }
 
-func (stubMempoolProvider) RemoveTxsByHash([]string) {}
+func (stubMempoolProvider) RemoveTxsConfirmedAt(uint64, []string) {}
 
 // SetMempool is a startup call, but the forger reads the provider on its own
 // goroutine, so a late or repeated call must not race those reads. The race

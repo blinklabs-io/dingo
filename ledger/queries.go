@@ -615,6 +615,8 @@ func (ls *LedgerState) queryInTxnWithTransition(
 		return ls.queryChainBlockNo(at, txn)
 	case *olocalstatequery.ChainPointQuery:
 		return ls.queryChainPoint(at, txn)
+	case *olocalstatequery.DebugLedgerConfigQuery:
+		return ls.queryDebugLedgerConfig(ctx)
 	case *ChainDepNoncesQuery:
 		return ls.queryChainDepNonces(ctx, at, txn)
 	case *RewardsProvenanceQuery:
@@ -670,11 +672,11 @@ func (ls *LedgerState) querySystemStart(ctx context.Context) (any, error) {
 	return ret, nil
 }
 
-// QueryDebugLedgerConfig answers the top-level Debug Ledger Config local
+// queryDebugLedgerConfig answers the top-level Debug Ledger Config local
 // state query with the hard fork combinator ledger config in cardano-node's
 // encoding. The reply depends only on the node configuration, not on the
 // acquired point.
-func (ls *LedgerState) QueryDebugLedgerConfig(
+func (ls *LedgerState) queryDebugLedgerConfig(
 	ctx context.Context,
 ) (cbor.RawMessage, error) {
 	if err := ctx.Err(); err != nil {
