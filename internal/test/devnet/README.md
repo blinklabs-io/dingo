@@ -884,6 +884,9 @@ Dingo mode:
 | `DEVNET_DINGO_RELAY_NTC_PORT` | `3023`  | docker-compose host port for `dingo-relay` NtC |
 | `DEVNET_DINGO{1,2,3}_ADDR`, `DEVNET_DINGO_RELAY_ADDR` | `localhost:<port above>` | `run-tests.sh`-derived NtN addresses for the Go harness |
 | `DEVNET_DINGO{1,2,3}_NTC_ADDR`, `DEVNET_DINGO_RELAY_NTC_ADDR` | `localhost:<port above>` | NtC addresses for `DingoNtcAddrs()` |
+| `DEVNET_LEIOS_REFERENCE_PORT` | `3016` | docker-compose host port for `cardano-leios-reference` NtN (`--leios --conformance`) |
+| `DEVNET_LEIOS_REFERENCE_NTC_PORT` | `3032` | docker-compose host port for `cardano-leios-reference` NtC (bridged by `cardano-leios-reference-ntc-bridge`) |
+| `DEVNET_LEIOS_REFERENCE_ENABLED`, `DEVNET_LEIOS_REFERENCE_ADDR`, `DEVNET_LEIOS_REFERENCE_NTC_ADDR` | set by `run-tests.sh --leios --conformance`, cleared otherwise | `LoadLeiosReferenceEndpoint()` and `LeiosReferenceNtcAddr()` |
 | `TEST_TIMEOUT`                | `20m`   | `go test -timeout` in `run-tests.sh` |
 
 Conformance mode:
