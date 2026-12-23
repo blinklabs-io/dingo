@@ -6261,7 +6261,9 @@ slot, and an output whose producer sits there was added there too, so it is
 removed with it. `GetUtxosWithHistory`, which serves Kupo matches, orders by
 the stored position through `idx_utxo_created_position`, so a creation bound,
 a page cursor and either direction read an index range in order and stop at
-the page limit. Once the API-mode `utxo_address` backfill is complete the
+the page limit, except that an asset filter over every address with at most
+8192 matching holdings reads and sorts those holdings instead
+(`UtxoHistoryQuery.AssetPath`). Once the API-mode `utxo_address` backfill is complete the
 coordinated `Database` sets `UtxoHistoryQuery.ExactAddressIndexed` on a query
 with an exact-address pattern. When the query is one bare exact address the
 read drives from `utxo_address` instead: `idx_utxo_address_order` supplies the
@@ -11289,7 +11291,9 @@ remains a per-row `EXISTS` over the already narrowed set.
 holdings-first form for `FilterByAsset` with `MatchAllAddresses`, whatever the
 status, when at most 8192 holdings of the asset satisfy the query's status and
 creation bounds (counted by a bounded probe of `idx_asset_holding_asset_id`
-joined to `utxo` and `utxo_spend` before the page): its creation-order read
+joined to `utxo` and `utxo_spend` before the first page; the store records the
+choice in the query's `AssetPath`, so later pages of the same query keep that
+path without counting again): its creation-order read
 would otherwise walk `idx_utxo_created_position` over every output ever
 created, probing the holdings of each, before reaching a sparse set of
 matches, such as the live holders of an asset mostly spent.

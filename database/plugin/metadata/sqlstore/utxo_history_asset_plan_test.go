@@ -352,3 +352,72 @@ func TestUtxoHistoryAssetFilterResults(t *testing.T) {
 	}
 	require.Equal(t, []uint64{7, 9, 10, 11}, paged)
 }
+
+// A caller paging with one query counts the asset's holdings on the first
+// page only: the store records the access path on the query and later pages
+// keep it, so a common asset pays the count once rather than once per page.
+func TestUtxoHistoryAssetPathCountedOncePerQuery(t *testing.T) {
+	t.Parallel()
+	store, recorder := newRecordingSQLiteStore(t)
+	seedHistoryAssetUtxos(t, store, historyAssetHoldingsBound+808, false)
+	counts := func(mark int) int {
+		n := 0
+		for _, recorded := range recorder.snapshot()[mark:] {
+			if strings.Contains(recorded, "AS bounded") {
+				n++
+			}
+		}
+		return n
+	}
+	for _, tc := range []struct {
+		label  string
+		policy string
+		want   models.UtxoHistoryAssetPath
+	}{
+		{"rare", "p1", models.UtxoHistoryAssetPathHoldings},
+		{"common", "p2", models.UtxoHistoryAssetPathCreationOrder},
+	} {
+		query := models.UtxoHistoryQuery{
+			MatchAllAddresses: true,
+			FilterByAsset:     true,
+			AssetPolicyID:     []byte(tc.policy),
+			Limit:             2,
+		}
+		mark := len(recorder.snapshot())
+		pages := 0
+		for {
+			rows, err := store.GetUtxosWithHistory(&query, nil)
+			require.NoError(t, err, tc.label)
+			pages++
+			require.Equal(t, tc.want, query.AssetPath, tc.label)
+			if len(rows) < query.Limit || pages == 3 {
+				break
+			}
+			last := rows[len(rows)-1]
+			query.After = &models.UtxoOrderingCursor{
+				Slot:       last.TxSlot,
+				BlockIndex: last.TxBlockIndex,
+				OutputIdx:  last.OutputIdx,
+				TxId:       last.TxId,
+			}
+		}
+		require.Greater(t, pages, 1, tc.label)
+		require.Equal(t, 1, counts(mark), tc.label)
+	}
+
+	// With an address pattern the asset is always probed per row, so the
+	// store neither counts nor records a path.
+	query := models.UtxoHistoryQuery{
+		AddressPatterns: []models.UtxoAddressPattern{
+			{PaymentPart: make([]byte, 28)},
+		},
+		FilterByAsset: true,
+		AssetPolicyID: []byte("p1"),
+		Limit:         2,
+	}
+	mark := len(recorder.snapshot())
+	_, err := store.GetUtxosWithHistory(&query, nil)
+	require.NoError(t, err)
+	require.Zero(t, counts(mark))
+	require.Equal(t, models.UtxoHistoryAssetPathUnset, query.AssetPath)
+}

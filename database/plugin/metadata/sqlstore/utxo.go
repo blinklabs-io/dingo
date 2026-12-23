@@ -2665,12 +2665,26 @@ func (s *Store) GetUtxosWithHistory(
 		}
 	}
 
+	// The status and the creation bounds also restrict the count that
+	// chooses the asset access path, so each is built once.
+	statusFilter := ""
 	switch query.Status {
 	case models.UtxoHistoryStatusAll:
 	case models.UtxoHistoryStatusUnspent:
-		predicate += " AND " + liveJoined
+		statusFilter = " AND " + liveJoined
 	case models.UtxoHistoryStatusSpent:
-		predicate += " AND s.slot IS NOT NULL"
+		statusFilter = " AND s.slot IS NOT NULL"
+	}
+	predicate += statusFilter
+	createdFilter := ""
+	createdArgs := []any{}
+	if query.CreatedAfter != nil {
+		createdFilter += " AND " + createdSlotExpr + " >= ?"
+		createdArgs = append(createdArgs, *query.CreatedAfter)
+	}
+	if query.CreatedBefore != nil {
+		createdFilter += " AND " + createdSlotExpr + " <= ?"
+		createdArgs = append(createdArgs, *query.CreatedBefore)
 	}
 	if query.FilterByAsset {
 		if len(query.AssetPolicyID) == 0 {
@@ -2680,41 +2694,33 @@ func (s *Store) GetUtxosWithHistory(
 			)
 		}
 		identityFilter := "i.policy_id = ?"
-		identityArgs := 1
-		args = append(args, query.AssetPolicyID)
+		identityArgs := []any{query.AssetPolicyID}
 		if query.AssetName != nil {
 			identityFilter += " AND i.name = ?"
-			identityArgs++
-			args = append(args, query.AssetName)
+			identityArgs = append(identityArgs, query.AssetName)
 		}
-		rareAsset := false
-		if query.MatchAllAddresses {
-			outputFilter := "1 = 1"
-			outputArgs := []any{}
-			switch query.Status {
-			case models.UtxoHistoryStatusAll:
-			case models.UtxoHistoryStatusUnspent:
-				outputFilter += " AND " + liveJoined
-			case models.UtxoHistoryStatusSpent:
-				outputFilter += " AND s.slot IS NOT NULL"
-			}
-			if query.CreatedAfter != nil {
-				outputFilter += " AND utxo.created_slot >= ?"
-				outputArgs = append(outputArgs, *query.CreatedAfter)
-			}
-			if query.CreatedBefore != nil {
-				outputFilter += " AND utxo.created_slot <= ?"
-				outputArgs = append(outputArgs, *query.CreatedBefore)
-			}
-			rareAsset, err = s.assetHoldingsWithin(
-				ctx, db, identityFilter, args[len(args)-identityArgs:],
-				outputFilter, outputArgs, historyAssetHoldingsBound,
+		args = append(args, identityArgs...)
+		if query.MatchAllAddresses &&
+			query.AssetPath == models.UtxoHistoryAssetPathUnset {
+			// Without an address createdSlotExpr is utxo.created_slot,
+			// which the count joins. The remaining filters only narrow the
+			// rows further, so leaving them out can overstate the count
+			// but never change which rows the page returns.
+			rare, err := s.assetHoldingsWithin(
+				ctx, db, identityFilter, identityArgs,
+				"1 = 1"+statusFilter+createdFilter, createdArgs,
+				historyAssetHoldingsBound,
 			)
 			if err != nil {
 				return nil, err
 			}
+			query.AssetPath = models.UtxoHistoryAssetPathCreationOrder
+			if rare {
+				query.AssetPath = models.UtxoHistoryAssetPathHoldings
+			}
 		}
-		if rareAsset {
+		if query.MatchAllAddresses &&
+			query.AssetPath == models.UtxoHistoryAssetPathHoldings {
 			// No address narrows the outputs and few hold the asset, so
 			// resolve its holdings from idx_asset_holding_asset_id and
 			// reach utxo by primary key. Probing the holdings of each
@@ -2747,14 +2753,8 @@ func (s *Store) GetUtxosWithHistory(
  )`
 		args = append(args, strconv.FormatUint(*query.MetadataLabel, 10))
 	}
-	if query.CreatedAfter != nil {
-		predicate += " AND " + createdSlotExpr + " >= ?"
-		args = append(args, *query.CreatedAfter)
-	}
-	if query.CreatedBefore != nil {
-		predicate += " AND " + createdSlotExpr + " <= ?"
-		args = append(args, *query.CreatedBefore)
-	}
+	predicate += createdFilter
+	args = append(args, createdArgs...)
 	if query.SpentAfter != nil || query.SpentBefore != nil {
 		// A live output has no spend row and must not match an inclusive
 		// spent bound at slot zero.
