@@ -131,8 +131,8 @@ github.com/blinklabs-io/go-bip39 v0.2.1 h1:kE44ZAhBJ75ITHFpKT+LS+Sg4iXwo2xENRdW+
 github.com/blinklabs-io/go-bip39 v0.2.1/go.mod h1:QvidBC8rXEWuylfpTNA2WbbeIDJmYvq9D6xdjFmK/Io=
 github.com/blinklabs-io/go-scls v0.2.0 h1:qvkB7RiVPi597quvPheqF6NA4jibHTTMUMD2bTKye84=
 github.com/blinklabs-io/go-scls v0.2.0/go.mod h1:fc/UToxDGnde6tp1+EKUQ036VLHZkfr1ihqWCorOFDA=
-github.com/blinklabs-io/gouroboros v0.229.1-0.20261223211336-a11a36a227da h1:36/dXlzGU44dP07r1W4MYfOPLY59DNEt8EmknYcGwuA=
-github.com/blinklabs-io/gouroboros v0.229.1-0.20261223211336-a11a36a227da/go.mod h1:/AWXukK1QTOVGSzE7nMYVqIZ+qBhZC34kdp6oY85obM=
+github.com/blinklabs-io/gouroboros v0.229.1-0.20261223225026-30c41160dd48 h1:930d1hevaebvNb7bvaXpq1ymTuX6LrkOTaHh+5S5CA4=
+github.com/blinklabs-io/gouroboros v0.229.1-0.20261223225026-30c41160dd48/go.mod h1:/AWXukK1QTOVGSzE7nMYVqIZ+qBhZC34kdp6oY85obM=
 github.com/blinklabs-io/ouroboros-mock v0.22.1 h1:YUMF1SnFcd0qC0TBX7pB0lsyizNgQtGqUWXFG7JhkzI=
 github.com/blinklabs-io/ouroboros-mock v0.22.1/go.mod h1:wIZO4zBZejn2er5smfv3Ttx7Dhmj2Ioy7KDSjErV65I=
 github.com/blinklabs-io/plutigo v0.13.5 h1:9AonO9wxdpwcLUigoGhqN7edYztU8eUeDoHKqLHLZ1E=
