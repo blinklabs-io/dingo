@@ -439,6 +439,15 @@ type registerSignerRequest struct {
 	// Stake is accepted for compatibility with existing signers and ignored:
 	// the stake comes from AggregatorConfig.SignerOf.
 	Stake uint64 `json:"stake"`
+	// The remaining fields are what a Mithril signer also sends. The
+	// aggregator takes the stake and key binding from its own configuration,
+	// so they are accepted and ignored; RawMessage takes any JSON value.
+	VerificationKeySignature      json.RawMessage `json:"verification_key_signature,omitempty"`
+	OperationalCertificate        json.RawMessage `json:"operational_certificate,omitempty"`
+	KESPeriod                     json.RawMessage `json:"kes_period,omitempty"`
+	VerificationKeySnark          json.RawMessage `json:"verification_key_for_snark,omitempty"`
+	VerificationKeySignatureSnark json.RawMessage `json:"verification_key_signature_for_snark,omitempty"`
+	ProofOfBoundPossessionSnark   json.RawMessage `json:"proof_of_bound_possession_for_snark,omitempty"`
 }
 
 func (a *Aggregator) handleRegisterSigner(
@@ -874,6 +883,11 @@ type registerSignatureRequest struct {
 	// the signer index) or in Mithril's JSON-hex form: the hex of
 	// {"sigma": [...], "indexes": [...], "signer_index": n}.
 	Signature string `json:"signature"`
+	// EntityType and Indexes are sent by Mithril signers alongside the
+	// signature. The aggregator takes both from the signature itself and
+	// ignores these.
+	EntityType json.RawMessage `json:"entity_type,omitempty"`
+	Indexes    json.RawMessage `json:"indexes,omitempty"`
 }
 
 // maxSignatureIndexes is the most lottery indices one signature can carry
