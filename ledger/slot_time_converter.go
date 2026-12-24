@@ -251,6 +251,18 @@ func (c *SlotTimeConverter) SlotToTimeWithHorizonFrom(
 // lies, so a validity interval's upper bound is never refused for being past
 // the horizon. Only a basis the underlying epoch info cannot translate fails.
 //
+// Only an Alonzo view converts through this (LedgerView.extendForecastFrom).
+// From Babbage on the reference's OutsideForecast check still extends, so it
+// cannot fail, but the Plutus script context is built through the bounded
+// epoch info: an upper bound at the horizon, which is exclusive, fails
+// translation and the UTXOS rule rejects the transaction with a
+// BadTranslation (TimeTranslationPastHorizon), while a bound one slot earlier
+// translates. Later views stay bounded, so they reject and accept the same
+// transactions, but they report the rejection as OutsideForecast, which is
+// also what the Amaru ledger conformance corpus expects. The node's
+// TimeTranslationPastHorizon carries the text of the HFC PastHorizonException,
+// call stack included, so that report could not be reproduced.
+//
 // The reference computes in unbounded precision, and a Plutus POSIXTime is an
 // unbounded Integer of milliseconds. The script context receives this time as
 // time.Time.UnixMilli, an int64, so a result whose POSIX milliseconds do not
