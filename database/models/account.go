@@ -41,6 +41,12 @@ type AccountRewardCredit struct {
 	Amount        uint64
 	Slot          uint64
 	CredentialTag uint8
+	// FoldedRoundEpoch is the snapshot epoch of the credited reward round
+	// whose claimed reward_account_output this credit writes to the account,
+	// or nil for every other credit. A store holding the journal watermark
+	// (RewardCreditJournalWatermarkKey) writes no journal row for such a
+	// credit from that epoch on: the folded output records it.
+	FoldedRoundEpoch *uint64
 }
 
 // AccountCreatedSlotUnset is the sentinel the account create helpers stamp on a
