@@ -5541,7 +5541,10 @@ continues the replay with the indexes dropped and rebuilds at the same lag
 threshold, a restart after the replay but before the rebuild finished rebuilds
 on its first pass, and a restart outside the cycle does neither. A resumed
 cycle first recreates any retained index a prior binary had dropped, so the
-replay never runs without them. A pass that
+replay never runs without them, then, while the lag is still above the rebuild
+lag, repeats the drop, which skips indexes already gone and so removes only
+those added to the manifest since the cycle opened (an upgrade mid-catch-up).
+Within the rebuild lag the rebuild comes next and no drop runs. A pass that
 starts within the drop lag, as at the tip, never drops. A rollback during the
 cycle runs its range deletes without the indexes. While the marker is set,
 `Store.Ready` is false for current-state and history endpoints alike.
