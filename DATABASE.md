@@ -1295,9 +1295,20 @@ the identity exists and otherwise inserts the identity (`ON CONFLICT DO
 NOTHING`) and retries once; a batched flush selects the distinct assets,
 inserts the missing identities in `(policy_id, name)` order, selects them again
 (locking, on PostgreSQL and MySQL, so a concurrent writer's committed row is
-seen), then inserts the holdings in `(utxo_id, asset_id)` order. No identity id
-is cached between statements, since a rolled-back transaction would leave a
-cached id naming a row that was never committed. Concurrent writers that create
+seen), then inserts the holdings in `(utxo_id, asset_id)` order. The mint and
+burn flush resolves identities the same way. The select is one statement text
+for every batch: it asks about 64 assets, padding the unused pairs with `NULL`,
+which matches nothing, so the store prepares it once (it is a hot statement)
+instead of parsing a new text for each distinct-asset count. The store keeps a
+bounded cache of resolved ids (131,072 entries, an eighth dropped when full), so
+a flush selects only the assets it has not resolved before; on a mainnet
+catch-up the lookup had been 8.2 s of a 120 s CPU profile. Rows are never
+updated or deleted, so a committed id stays right, but a transaction may roll
+back the identities it inserted: ids a transaction resolves are visible to that
+transaction alone, published to the cache only when its commit succeeds, and
+dropped on rollback, on a failed commit, and on `ROLLBACK TO SAVEPOINT`. A
+restore, reset or core-copy replacement of the table empties the cache. The
+address, credential and datum dictionaries keep no such cache. Concurrent writers that create
 the same identity converge on PostgreSQL; on MySQL InnoDB aborts one of them
 with a deadlock that only a retry of the whole transaction recovers from. The
 node runs one metadata writer.

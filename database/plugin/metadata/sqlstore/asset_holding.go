@@ -17,6 +17,7 @@ package sqlstore
 import (
 	"cmp"
 	"context"
+	"database/sql"
 	"fmt"
 	"slices"
 	"strings"
@@ -29,9 +30,11 @@ import (
 // never deleted: a rollback or prune removes holdings only, so every read
 // joins holdings and an identity with none is invisible.
 //
-// No identity id is cached across statements. The store has no hook for a
-// rolled-back transaction or savepoint, so a cached id could name an identity
-// that was never committed.
+// Resolved ids are cached on the Store (asset_identity_cache.go). An id is
+// published to other transactions only once its own transaction commits, and
+// a rollback or a rollback to a savepoint drops what that transaction
+// resolved, so the cache never names an identity that was not committed.
+// Misses are looked up by assetIdentityLookupQuery, one text for every batch.
 
 // insertAssetHoldingQuery stores one holding when the asset's identity
 // already exists. It affects no row when the identity is missing or the
@@ -149,14 +152,27 @@ func ensureAssetIdentities(
 			keys = append(keys, key)
 		}
 	}
+	tx, _ := unwrapQueryer(db).(*sql.Tx)
+	_, plainDB := unwrapQueryer(db).(*sql.DB)
+	cacheable := s != nil && (tx != nil || plainDB)
 	ids := make(map[assetIdentityKey]int64, len(keys))
+	var uncached []assetIdentityKey
+	for _, key := range keys {
+		if cacheable {
+			if id, ok := s.assetIDs.get(tx, key); ok {
+				ids[key] = id
+				continue
+			}
+		}
+		uncached = append(uncached, key)
+	}
 	if err := resolveAssetIdentities(
-		ctx, db, keys, ids, parameterLimit, false,
+		ctx, db, s, uncached, ids, parameterLimit, false,
 	); err != nil {
 		return nil, err
 	}
 	var missing []assetIdentityKey
-	for _, key := range keys {
+	for _, key := range uncached {
 		if _, ok := ids[key]; !ok {
 			missing = append(missing, key)
 		}
@@ -181,9 +197,16 @@ func ensureAssetIdentities(
 		wrapped, wrappedOK := unwrapDialectQueryer(db)
 		lock := wrappedOK && wrapped.dialect != "sqlite"
 		if err := resolveAssetIdentities(
-			ctx, db, missing, ids, parameterLimit, lock,
+			ctx, db, s, missing, ids, parameterLimit, lock,
 		); err != nil {
 			return nil, err
+		}
+	}
+	if cacheable {
+		for _, key := range uncached {
+			if id, ok := ids[key]; ok {
+				s.assetIDs.stage(tx, key, id)
+			}
 		}
 	}
 	return ids, nil
@@ -365,35 +388,66 @@ func flushAssetHoldings(
 	return nil
 }
 
-// resolveAssetIdentities adds the id of each key that exists to ids. With lock
-// set the select reads the latest committed identities, not the transaction's
-// snapshot.
+// assetIdentityLookupSize is the number of assets one identity lookup asks
+// about. Every lookup binds exactly this many pairs, padded with NULLs that
+// match nothing, so the statement text is the same for every batch and the
+// store prepares it once.
+const assetIdentityLookupSize = 64
+
+func assetIdentityLookupRows(parameterLimit int) int {
+	return max(1, min(assetIdentityLookupSize, parameterLimit/2))
+}
+
+// assetIdentityLookupQuery returns the lookup of rows assets, which with lock
+// set reads the latest committed identities, not the transaction's snapshot.
+func assetIdentityLookupQuery(rows int, lock bool) string {
+	query := "-- name: ResolveAssetIdentityBatch :many\n" +
+		"SELECT id, policy_id, name FROM asset_identity WHERE " +
+		strings.TrimSuffix(
+			strings.Repeat("(policy_id = ? AND name = ?) OR ", rows),
+			" OR ",
+		)
+	if lock {
+		query += "\nFOR SHARE"
+	}
+	return query
+}
+
+// resolveAssetIdentities adds the id of each key that exists to ids, in
+// lookups of a fixed size.
 func resolveAssetIdentities(
 	ctx context.Context,
 	db queryer,
+	s *Store,
 	keys []assetIdentityKey,
 	ids map[assetIdentityKey]int64,
 	parameterLimit int,
 	lock bool,
 ) error {
-	perStatement := max(1, parameterLimit/2)
+	perStatement := assetIdentityLookupRows(parameterLimit)
+	query := assetIdentityLookupQuery(perStatement, lock)
 	for start := 0; start < len(keys); start += perStatement {
 		end := min(start+perStatement, len(keys))
-		args := make([]any, 0, (end-start)*2)
+		args := make([]any, 0, perStatement*2)
 		for _, key := range keys[start:end] {
 			args = append(args, []byte(key.policy), []byte(key.name))
 		}
-		query := "-- name: ResolveAssetIdentityBatch :many\n" +
-			"SELECT id, policy_id, name FROM asset_identity WHERE " +
-			strings.TrimSuffix(
-				strings.Repeat("(policy_id = ? AND name = ?) OR ", end-start),
-				" OR ",
-			)
-		if lock {
-			query += "\nFOR SHARE"
+		for len(args) < perStatement*2 {
+			args = append(args, nil)
 		}
 		if err := func() error {
-			rows, err := db.QueryContext(ctx, query, args...)
+			var (
+				rows *sql.Rows
+				err  error
+			)
+			switch {
+			case s == nil:
+				rows, err = db.QueryContext(ctx, query, args...)
+			case lock:
+				rows, err = s.queryBatch(ctx, db, query, args...)
+			default:
+				rows, err = s.queryRowsCached(ctx, db, query, args...)
+			}
 			if err != nil {
 				return fmt.Errorf("resolve asset identities: %w", err)
 			}
