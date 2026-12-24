@@ -41,6 +41,7 @@ type transitionValidator struct {
 	*mockValidator
 	inTransition atomic.Bool
 	sessions     atomic.Int64
+	afterSession func(int64)
 	// staleSessions counts sessions that finished after seeing the
 	// transition, so a test can tell a rejected attempt from one still
 	// running.
@@ -83,7 +84,7 @@ func (v *transitionValidator) WithTxValidationSession(
 		func(func() error) (bool, error),
 	) error,
 ) error {
-	v.sessions.Add(1)
+	n := v.sessions.Add(1)
 	var sawStale atomic.Bool
 	stillCurrent := func() bool {
 		if v.inTransition.Load() {
@@ -104,6 +105,9 @@ func (v *transitionValidator) WithTxValidationSession(
 	)
 	if sawStale.Load() {
 		v.staleSessions.Add(1)
+	}
+	if v.afterSession != nil {
+		v.afterSession(n)
 	}
 	return err
 }
@@ -340,6 +344,44 @@ func TestAPISubmissionDoesNotWaitForAPastPublication(t *testing.T) {
 	})
 }
 
+// A stale admission and its rebuild share one retry deadline. Once the
+// ledger settles, the next attempt would admit the transaction.
+func TestAPISubmissionStopsRetryingAtSettleLimit(t *testing.T) {
+	t.Parallel()
+	for name, slow := range map[string]int64{"admission": 1, "rebuild": 2} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			txBytes := getTestTxBytes(t)
+			synctest.Test(t, func(t *testing.T) {
+				v := newTransitionValidator()
+				v.inTransition.Store(true)
+				v.afterSession = func(n int64) {
+					if n == slow {
+						<-time.After(apiSettleWait)
+					}
+					if n == 1 {
+						v.endTransition()
+					}
+				}
+				m := newTestMempoolWithValidator(t, v)
+				t.Cleanup(func() {
+					require.NoError(t, m.Stop(context.Background()))
+					m.eventBus.Close()
+				})
+
+				err := m.AddTransaction(
+					WithAPISubmission(t.Context()),
+					uint(conway.EraIdConway),
+					txBytes,
+				)
+				require.ErrorIs(t, err, ErrPendingStateMoved)
+				require.Equal(t, slow, v.sessions.Load())
+				require.Empty(t, m.Transactions())
+			})
+		})
+	}
+}
+
 // A fired limit ends the wait even when the ledger has settled as well.
 func TestWaitLedgerSettledPrefersTheLimit(t *testing.T) {
 	t.Parallel()
@@ -350,13 +392,9 @@ func TestWaitLedgerSettledPrefersTheLimit(t *testing.T) {
 	})
 	settled := make(chan struct{})
 	close(settled)
-	for range 20 {
-		limit := make(chan time.Time, 1)
-		limit <- time.Time{}
-		require.ErrorIs(t, m.waitLedgerSettled(
-			t.Context(), settled, limit, ErrPendingStateMoved,
-		), ErrPendingStateMoved)
-	}
+	require.ErrorIs(t, m.waitLedgerSettled(
+		t.Context(), settled, time.Now(), ErrPendingStateMoved,
+	), ErrPendingStateMoved)
 }
 
 // Only a rebuild the ledger superseded waits for it to settle; any other
