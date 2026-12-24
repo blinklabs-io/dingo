@@ -1580,12 +1580,13 @@ type tipSnapshot struct {
 	currentTipBlockNonce []byte
 }
 
-// A cached view is tied to one tip publication. A rollback or any other
-// publication makes the next lookup read storage again.
+// A cached view is tied to one tip publication and primary-chain block
+// withdrawal generation. Some primary rollbacks leave the ledger tip unchanged.
 type localTipPraosViewCacheEntry struct {
-	snapshot *tipSnapshot
-	hash     []byte
-	view     praos.PraosTiebreakerView
+	snapshot    *tipSnapshot
+	withdrawals uint64
+	hash        []byte
+	view        praos.PraosTiebreakerView
 }
 
 type localTipPraosViewCache struct {

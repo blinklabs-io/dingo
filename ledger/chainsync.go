@@ -4431,11 +4431,12 @@ func (ls *LedgerState) localTipPraosViewOK(ctx context.Context,
 		return praos.PraosTiebreakerView{}, false
 	}
 	snapshot := ls.tip.Load()
+	withdrawals := ls.chain.BlockWithdrawalGeneration()
 	if cached := ls.localTipPraosViewCache.Load(); cached != nil {
-		if cached.newest.matches(snapshot, localTip.Point.Hash) {
+		if cached.newest.matches(snapshot, withdrawals, localTip.Point.Hash) {
 			return cloneLocalTipPraosView(cached.newest.view), true
 		}
-		if cached.previous.matches(snapshot, localTip.Point.Hash) {
+		if cached.previous.matches(snapshot, withdrawals, localTip.Point.Hash) {
 			return cloneLocalTipPraosView(cached.previous.view), true
 		}
 	}
@@ -4474,13 +4475,15 @@ func (ls *LedgerState) localTipPraosViewOK(ctx context.Context,
 	}
 	view, _ := praos.GetPraosTiebreakerView(decoded.Header())
 	entry := localTipPraosViewCacheEntry{
-		snapshot: snapshot,
-		hash:     bytes.Clone(localTip.Point.Hash),
-		view:     cloneLocalTipPraosView(view),
+		snapshot:    snapshot,
+		withdrawals: withdrawals,
+		hash:        bytes.Clone(localTip.Point.Hash),
+		view:        cloneLocalTipPraosView(view),
 	}
 	next := &localTipPraosViewCache{newest: entry}
 	if cached := ls.localTipPraosViewCache.Load(); cached != nil &&
-		cached.newest.snapshot == snapshot {
+		cached.newest.snapshot == snapshot &&
+		cached.newest.withdrawals == withdrawals {
 		next.previous = cached.newest
 	}
 	ls.localTipPraosViewCache.Store(next)
@@ -4489,9 +4492,11 @@ func (ls *LedgerState) localTipPraosViewOK(ctx context.Context,
 
 func (entry localTipPraosViewCacheEntry) matches(
 	snapshot *tipSnapshot,
+	withdrawals uint64,
 	hash []byte,
 ) bool {
 	return len(entry.hash) != 0 && entry.snapshot == snapshot &&
+		entry.withdrawals == withdrawals &&
 		bytes.Equal(entry.hash, hash)
 }
 

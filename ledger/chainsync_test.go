@@ -6004,6 +6004,31 @@ func TestLocalTipPraosViewReusesUnchangedBlock(t *testing.T) {
 	require.EqualValues(t, 3, store.reads.Load())
 }
 
+func TestLocalTipPraosViewInvalidatedByPrimaryRollback(t *testing.T) {
+	t.Parallel()
+	db, err := dbtest.NewDatabase(t, &database.Config{DataDir: ""})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, dbtest.CloseDatabase(db)) })
+	manager, err := chain.NewManager(t.Context(), db, nil)
+	require.NoError(t, err)
+	raw := testutil.BuildDecodableConwayBlockBytes(t, 42, 1)
+	block, err := gledger.NewBlockFromCbor(gledger.BlockTypeConway, raw)
+	require.NoError(t, err)
+	primary := manager.PrimaryChain()
+	require.NoError(t, primary.AddLocalBlock(t.Context(), block))
+	tip := primary.Tip()
+	ls := &LedgerState{db: db, chain: primary}
+	_, ok := ls.LocalTipPraosView(tip)
+	require.True(t, ok)
+	snapshot := ls.tip.Load()
+	withdrawals := primary.BlockWithdrawalGeneration()
+	require.NoError(t, primary.RollbackUnbounded(t.Context(), ocommon.Point{}))
+	require.Greater(t, primary.BlockWithdrawalGeneration(), withdrawals)
+	require.Same(t, snapshot, ls.tip.Load())
+	_, ok = ls.LocalTipPraosView(tip)
+	require.False(t, ok)
+}
+
 // TestCompareIncomingHeaderToLocalTip_Dijkstra exercises the actual
 // chain-selection caller (ledger/chainsync.go's compareIncomingHeaderToLocalTip,
 // the mechanism identified as reachable from
