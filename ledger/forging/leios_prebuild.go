@@ -60,7 +60,6 @@ func cloneMempoolTransactions(
 	for i, tx := range txs {
 		cloned[i] = tx
 		cloned[i].Cbor = bytes.Clone(tx.Cbor)
-		cloned[i].Decoded = nil
 	}
 	return cloned
 }
