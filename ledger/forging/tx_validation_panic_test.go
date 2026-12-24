@@ -349,6 +349,12 @@ func TestBuilderAloneLogsAValidationPanicWithItsStack(t *testing.T) {
 	require.Empty(t, block.Transactions())
 	require.Contains(t, logs.String(), "validation rule panicked")
 	require.Contains(t, logs.String(), "tx_validation_panic_test.go")
+
+	// The panic names the transaction it came from, so the log must carry
+	// that transaction's hash, the same hash panickingPoolBuilder poisons.
+	tx, err := conway.NewConwayTransactionFromCbor(makeMinimalTxCbor(t, 0x01, 0))
+	require.NoError(t, err)
+	require.Contains(t, logs.String(), tx.Hash().String())
 }
 
 func TestForgerCountsAPanicInBlockRevalidation(t *testing.T) {
