@@ -144,7 +144,7 @@ WHERE rao.epoch IN (
 
 // rewardCredentialEpochIndex is the full credential index of
 // reward_account_output. The deferred-index cycle of a catch-up drops it.
-const rewardCredentialEpochIndex = "idx_reward_account_output_credential_epoch"
+const rewardCredentialEpochIndex = "idx_reward_account_output_credential_epoch" //nolint:gosec // an index name, not a credential
 
 // unjournaledRewardCreditsAfter lists the credits of folded outputs of
 // credited rounds at or above the watermark whose round's boundary slot is
