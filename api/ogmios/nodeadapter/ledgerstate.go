@@ -49,6 +49,11 @@ type ogmiosLedgerBackend interface {
 		context.Context,
 		ledger.QueryPoint,
 	) (ogmiosQueryView, error)
+	// AcquireTipQueryView opens a view that answers for the live tip and
+	// returns that tip, the zero point for a chain with no block.
+	AcquireTipQueryView(
+		context.Context,
+	) (ogmiosQueryView, ledger.QueryPoint, error)
 	// PinAcquiredPoint keeps pruning off slot until the returned function
 	// runs.
 	PinAcquiredPoint(slot uint64) func()
@@ -70,6 +75,16 @@ func (v ogmiosLedgerViews) AcquireQueryView(
 	return view, nil
 }
 
+func (v ogmiosLedgerViews) AcquireTipQueryView(
+	ctx context.Context,
+) (ogmiosQueryView, ledger.QueryPoint, error) {
+	view, at, err := v.state.AcquireTipQueryView(ctx)
+	if err != nil {
+		return nil, ledger.QueryPoint{}, err
+	}
+	return view, at, nil
+}
+
 func (v ogmiosLedgerViews) PinAcquiredPoint(slot uint64) func() {
 	return v.state.PinAcquiredPoint(slot)
 }
@@ -82,58 +97,55 @@ type ogmiosLedgerStates struct {
 	lifetime time.Duration
 }
 
-// ogmiosTipAcquireAttempts bounds how often Acquire follows a tip that a
-// rollback takes before it is pinned.
-const ogmiosTipAcquireAttempts = 5
-
 func (s ogmiosLedgerStates) Acquire(
 	ctx context.Context,
 	point *ogmios.ChainPoint,
 ) (ogmios.LedgerState, error) {
-	state, err := s.acquire(ctx, point)
-	if point != nil {
-		return state, err
-	}
-	// The caller named no point, so the new tip answers when a rollback takes
-	// the one the state froze before it is pinned.
-	for range ogmiosTipAcquireAttempts - 1 {
-		if !errors.Is(err, ogmios.ErrLedgerPointNotOnChain) {
-			break
-		}
-		state, err = s.acquire(ctx, nil)
-	}
-	return state, err
-}
-
-func (s ogmiosLedgerStates) acquire(
-	ctx context.Context,
-	point *ogmios.ChainPoint,
-) (ogmios.LedgerState, error) {
-	var at ledger.QueryPoint
-	var releasePin func()
-	if point != nil {
-		if point.Origin {
-			return nil, fmt.Errorf(
-				"%w: the chain's origin cannot be queried",
-				ogmios.ErrLedgerStateTooOld,
-			)
-		}
-		hash, err := hex.DecodeString(point.ID)
+	if point == nil {
+		view, at, err := s.backend.AcquireTipQueryView(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("decode point id: %w", err)
+			return nil, err
 		}
-		at = ledger.QueryPoint{Slot: point.Slot, Hash: hash}
-		// Pinned before the view verifies the point, so pruning that is
-		// already past it makes the verification fail rather than the view.
-		releasePin = s.backend.PinAcquiredPoint(point.Slot)
+		// The pin keeps pruning off the tip the view froze, so the state can
+		// open it again after the view's lifetime. That open checks the point,
+		// so the pin does not have to precede the view.
+		var releasePin func()
+		if len(at.Hash) > 0 {
+			releasePin = s.backend.PinAcquiredPoint(at.Slot)
+		}
+		return s.newState(view, at, releasePin), nil
 	}
+	if point.Origin {
+		return nil, fmt.Errorf(
+			"%w: the chain's origin cannot be queried",
+			ogmios.ErrLedgerStateTooOld,
+		)
+	}
+	hash, err := hex.DecodeString(point.ID)
+	if err != nil {
+		return nil, fmt.Errorf("decode point id: %w", err)
+	}
+	at := ledger.QueryPoint{Slot: point.Slot, Hash: hash}
+	// Pinned before the view verifies the point, so pruning that is
+	// already past it makes the verification fail rather than the view.
+	releasePin := s.backend.PinAcquiredPoint(point.Slot)
 	view, err := s.backend.AcquireQueryView(ctx, at)
 	if err != nil {
-		if releasePin != nil {
-			releasePin()
+		releasePin()
+		if refusal := acquireRefusal(err); refusal != nil {
+			return nil, refusal
 		}
-		return nil, mapAcquireError(point != nil, err)
+		return nil, err
 	}
+	return s.newState(view, at, releasePin), nil
+}
+
+// newState holds view, which answers for at, until its lifetime ends.
+func (s ogmiosLedgerStates) newState(
+	view ogmiosQueryView,
+	at ledger.QueryPoint,
+	releasePin func(),
+) *ogmiosLedgerState {
 	state := &ogmiosLedgerState{
 		backend:    s.backend,
 		view:       view,
@@ -144,37 +156,10 @@ func (s ogmiosLedgerStates) acquire(
 	if state.lifetime <= 0 {
 		state.lifetime = defaultOgmiosLedgerStateLifetime
 	}
-	if point == nil {
-		// A state acquired at the tip answers for the tip it froze, so a
-		// reopened view answers the same. The tip is pinned like any
-		// acquired point, or pruning could take it before the lifetime ends.
-		tip, err := state.tipPoint(ctx)
-		if err != nil {
-			view.Close()
-			return nil, fmt.Errorf("read the tip a state froze: %w", err)
-		}
-		state.at = tip
-		if len(tip.Hash) > 0 {
-			// The first view skipped the retention checks a specific point
-			// gets, and pruning may have announced a floor past the tip
-			// before the pin landed. Opening the frozen point again, pinned,
-			// applies them, and that view is the one the state keeps.
-			releasePin := s.backend.PinAcquiredPoint(tip.Slot)
-			pinned, err := s.backend.AcquireQueryView(ctx, tip)
-			if err != nil {
-				releasePin()
-				view.Close()
-				return nil, mapAcquireError(true, err)
-			}
-			view.Close()
-			state.view = pinned
-			state.releasePin = releasePin
-		}
-	}
 	state.mu.Lock()
 	state.startTimer()
 	state.mu.Unlock()
-	return state, nil
+	return state
 }
 
 // acquireRefusal is the Ogmios form of an acquisition the ledger refused for
@@ -187,17 +172,6 @@ func acquireRefusal(err error) error {
 		return fmt.Errorf("%w: %w", ogmios.ErrLedgerStateTooOld, err)
 	}
 	return nil
-}
-
-// mapAcquireError turns the ledger's acquisition failures into the ones the
-// Ogmios API answers with. Only a specific point can be refused.
-func mapAcquireError(specific bool, err error) error {
-	if specific {
-		if refusal := acquireRefusal(err); refusal != nil {
-			return refusal
-		}
-	}
-	return err
 }
 
 // ogmiosLedgerState is one acquired ledger state: a database snapshot pinned
@@ -222,14 +196,6 @@ type ogmiosLedgerState struct {
 	// view forecasts afresh, so later answers reuse it to stay the same for
 	// the whole acquisition.
 	eraSummaries []ogmios.EraSummary
-}
-
-// tipPoint reads the chain point a view at the tip froze. The origin, for a
-// chain with no block, is the unpinned point.
-func (s *ogmiosLedgerState) tipPoint(
-	ctx context.Context,
-) (ledger.QueryPoint, error) {
-	return viewTipPoint(ctx, s.view)
 }
 
 // viewTipPoint reads the chain point view answers for as the tip.

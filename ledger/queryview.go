@@ -86,6 +86,35 @@ func (ls *LedgerState) AcquireQueryView(
 	ctx context.Context,
 	at QueryPoint,
 ) (*QueryView, error) {
+	view, _, err := ls.acquireQueryView(ctx, at)
+	return view, err
+}
+
+// AcquireTipQueryView opens a view of the live tip that answers as of the block
+// at that tip, and returns the block. The block is the tip of the view's own
+// snapshot, so it needs none of the checks AcquireQueryView makes on a point
+// the caller names: the live tip is inside every retention window (see
+// VerifyPointQueryable).
+//
+// While the chain has no block, the view is unpinned and the returned point is
+// the zero QueryPoint.
+func (ls *LedgerState) AcquireTipQueryView(
+	ctx context.Context,
+) (*QueryView, QueryPoint, error) {
+	view, tip, err := ls.acquireQueryView(ctx, QueryPoint{})
+	if err != nil {
+		return nil, QueryPoint{}, err
+	}
+	view.at = tip
+	return view, tip, nil
+}
+
+// acquireQueryView is AcquireQueryView, and also returns the live tip of the
+// view's snapshot.
+func (ls *LedgerState) acquireQueryView(
+	ctx context.Context,
+	at QueryPoint,
+) (*QueryView, QueryPoint, error) {
 	for {
 		// The latest boundary's mark snapshot and RATIFY marks may still be
 		// written by its background job; open the snapshot only after it has
@@ -93,15 +122,15 @@ func (ls *LedgerState) AcquireQueryView(
 		// wait sits inside ctx so a slow job cannot outlast the caller's
 		// deadline.
 		if err := ls.WaitEpochBoundaryJob(ctx); err != nil {
-			return nil, err
+			return nil, QueryPoint{}, err
 		}
-		txn, cancelView, err := ls.openQueryViewSnapshot(ctx)
+		txn, tip, cancelView, err := ls.openQueryViewSnapshot(ctx)
 		if errors.Is(err, errQueryViewSetPending) {
 			// Historical views need the journal entries as well as the
 			// outputs, so an overlay of pending changes is insufficient.
 			select {
 			case <-ctx.Done():
-				return nil, fmt.Errorf(
+				return nil, QueryPoint{}, fmt.Errorf(
 					"wait for live ledger changes: %w",
 					ctx.Err(),
 				)
@@ -110,7 +139,7 @@ func (ls *LedgerState) AcquireQueryView(
 			}
 		}
 		if err != nil {
-			return nil, err
+			return nil, QueryPoint{}, err
 		}
 		// A boundary can commit before its AfterCommit callback publishes
 		// the job, so the wait above may have seen no job. The pending
@@ -121,20 +150,20 @@ func (ls *LedgerState) AcquireQueryView(
 		if err != nil {
 			txn.Release()
 			cancelView()
-			return nil, err
+			return nil, QueryPoint{}, err
 		}
 		if pending != nil {
 			txn.Release()
 			cancelView()
 			if err := ls.waitPendingBoundaryJob(ctx, *pending); err != nil {
-				return nil, err
+				return nil, QueryPoint{}, err
 			}
 			continue
 		}
 		if err := ls.VerifyPointQueryable(ctx, txn, at); err != nil {
 			txn.Release()
 			cancelView()
-			return nil, err
+			return nil, QueryPoint{}, err
 		}
 		transitionInfo := ls.loadConsensusSnapshot().transitionInfo
 		return &QueryView{
@@ -143,7 +172,7 @@ func (ls *LedgerState) AcquireQueryView(
 			txn:            txn,
 			cancel:         cancelView,
 			transitionInfo: transitionInfo,
-		}, nil
+		}, tip, nil
 	}
 }
 
@@ -179,14 +208,16 @@ func (ls *LedgerState) waitPendingBoundaryJob(
 	}
 }
 
-// openQueryViewSnapshot opens the read snapshot a view holds. ctx bounds
-// only the open.
+// openQueryViewSnapshot opens the read snapshot a view holds, and returns its
+// live tip. That tip is read before another commit can land: a blob store
+// without snapshot reads would answer a later read with a block the snapshot
+// does not hold. ctx bounds only the open.
 func (ls *LedgerState) openQueryViewSnapshot(
 	ctx context.Context,
-) (ledgerdb.Txn, context.CancelFunc, error) {
+) (ledgerdb.Txn, QueryPoint, context.CancelFunc, error) {
 	viewCtx, cancelView := context.WithCancel(context.WithoutCancel(ctx))
 	stopWatch := context.AfterFunc(ctx, cancelView)
-	txn, _, err := database.NewReadSnapshotWithAnchorContext(
+	txn, tip, err := database.NewReadSnapshotWithAnchorContext(
 		viewCtx, ls.db, func(txn *database.Txn) error {
 			return ls.pinSetReadsResult(txn, true)
 		},
@@ -199,29 +230,34 @@ func (ls *LedgerState) openQueryViewSnapshot(
 		if err == nil {
 			txn.Release()
 			cancelView()
-			return nil, nil, fmt.Errorf("open ledger snapshot: %w", ctx.Err())
+			return nil, QueryPoint{}, nil, fmt.Errorf(
+				"open ledger snapshot: %w", ctx.Err(),
+			)
 		}
 		cancelView()
-		return nil, nil, fmt.Errorf(
+		return nil, QueryPoint{}, nil, fmt.Errorf(
 			"open ledger snapshot: %w: %w", ctx.Err(), err,
 		)
 	}
 	if err != nil {
 		cancelView()
-		return nil, nil, err
+		return nil, QueryPoint{}, nil, err
 	}
 	if pin := ls.pinOf(txn); pin != nil && len(pin.batches) > 0 {
 		err := txn.Rollback()
 		cancelView()
 		if err != nil {
-			return nil, nil, fmt.Errorf(
+			return nil, QueryPoint{}, nil, fmt.Errorf(
 				"release pending live ledger snapshot: %w",
 				err,
 			)
 		}
-		return nil, nil, errQueryViewSetPending
+		return nil, QueryPoint{}, nil, errQueryViewSetPending
 	}
-	return txn, cancelView, nil
+	return txn, QueryPoint{
+		Slot: tip.Point.Slot,
+		Hash: tip.Point.Hash,
+	}, cancelView, nil
 }
 
 // Query answers a decoded LocalStateQuery message from the view's snapshot.
