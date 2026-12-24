@@ -15,6 +15,7 @@
 package leader
 
 import (
+	"context"
 	"math"
 	"math/big"
 	"slices"
@@ -55,6 +56,7 @@ func TestCalculateScheduleFloatFallbackPreservesConversion(t *testing.T) {
 	require.Equal(t, new(big.Rat).SetFloat64(0.05), got)
 	// Binary64 conversion is not rounded into the node domain.
 	_, err = NewCalculator(1e-20).CalculateSchedule(
+		context.Background(),
 		10, EpochSlotRange{StartSlot: 100, SlotCount: 4},
 		coeffTestPoolID, coeffTestVRFSeed, 1, 3, coeffTestNonce,
 		consensus.ConsensusModeCPraos,
@@ -80,6 +82,7 @@ func TestCalculateScheduleRejectsOutOfRangeRationalActiveSlotCoeff(
 			calc := NewCalculator(0.05)
 			calc.ActiveSlotCoeffRat = coeff
 			_, err := calc.CalculateSchedule(
+				context.Background(),
 				10,
 				EpochSlotRange{StartSlot: 100, SlotCount: 2},
 				coeffTestPoolID,
@@ -177,6 +180,7 @@ func TestCalculateScheduleInvalidActiveSlotCoeff(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			calc := NewCalculator(tt.activeSlotCoeff)
 			_, err := calc.CalculateSchedule(
+				context.Background(),
 				5, testEpochSlotRange(5, 20),
 				poolId, testVRFSeed, 1000, 10000, testEpochNonce,
 				consensus.ConsensusModeCPraos,
@@ -193,6 +197,7 @@ func TestCalculateScheduleZeroTotalStake(t *testing.T) {
 	poolId := lcommon.PoolKeyHash{}
 
 	_, err := calc.CalculateSchedule(
+		context.Background(),
 		10, // epoch
 		testEpochSlotRange(10, 432000),
 		poolId,         // pool ID
@@ -213,6 +218,7 @@ func TestCalculateScheduleZeroPoolStakeGetsNoSlots(t *testing.T) {
 	poolId := lcommon.PoolKeyHash{}
 
 	schedule, err := calc.CalculateSchedule(
+		context.Background(),
 		5, // epoch
 		testEpochSlotRange(5, 20),
 		poolId,         // pool ID
@@ -235,6 +241,7 @@ func TestCalculateScheduleFullStakeUnitCoefficient(t *testing.T) {
 	t.Parallel()
 	calc := NewCalculator(1)
 	schedule, err := calc.CalculateSchedule(
+		context.Background(),
 		3, EpochSlotRange{StartSlot: 60, SlotCount: 4},
 		coeffTestPoolID, testVRFSeed, 10_000_000, 10_000_000,
 		testEpochNonce, consensus.ConsensusModeCPraos,
@@ -257,6 +264,7 @@ func TestCalculateScheduleUsesExplicitEpochSlotRange(t *testing.T) {
 	copy(poolId[:], []byte("testpool1234567890123"))
 
 	schedule, err := calc.CalculateSchedule(
+		context.Background(),
 		epoch,
 		EpochSlotRange{
 			StartSlot: preprodEpochStart,
@@ -289,6 +297,7 @@ func TestCalculateScheduleInvalidVRFKey(t *testing.T) {
 	t.Run("nil key", func(t *testing.T) {
 		// A nil VRF key should cause an error from the VRF signer creation
 		_, err := calc.CalculateSchedule(
+			context.Background(),
 			5, testEpochSlotRange(5, 10),
 			poolId, nil, 1000, 10000, testEpochNonce,
 			consensus.ConsensusModeCPraos,
@@ -301,6 +310,7 @@ func TestCalculateScheduleInvalidVRFKey(t *testing.T) {
 		// A 16-byte key is too short (must be 32 bytes)
 		shortKey := make([]byte, 16)
 		_, err := calc.CalculateSchedule(
+			context.Background(),
 			5, testEpochSlotRange(5, 10),
 			poolId, shortKey, 1000, 10000, testEpochNonce,
 			consensus.ConsensusModeCPraos,
@@ -358,6 +368,7 @@ func TestCalculateScheduleProducesSortedSlots(t *testing.T) {
 	copy(poolId[:], []byte("testpool1234567890123"))
 
 	schedule, err := calc.CalculateSchedule(
+		context.Background(),
 		7,
 		testEpochSlotRange(7, 30),
 		poolId,

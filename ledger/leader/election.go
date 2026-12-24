@@ -21,7 +21,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math/big"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -224,6 +226,13 @@ func (e *Election) leaderStakeSnapshotEpoch(epoch uint64) uint64 {
 	return praos.StakeSnapshotEpoch(epoch)
 }
 
+// CurrentSlotProvider resolves the wall-clock slot. A provider that does not
+// implement it has every leader slot of a restored schedule proved, including
+// the ones already past.
+type CurrentSlotProvider interface {
+	CurrentSlot() (uint64, error)
+}
+
 // ScheduleStore persists computed schedules for later reuse.
 type ScheduleStore interface {
 	LoadSchedule(epoch uint64, poolId lcommon.PoolKeyHash) (*Schedule, error)
@@ -291,10 +300,17 @@ type Election struct {
 	subscriptionId     event.EventSubscriberId
 	nonceReadySub      event.EventSubscriberId
 	scheduleGeneration uint64
-	metrics            *electionMetrics
-	consensusIdentity  string
-	pq                 *pqcrypto.Config
-	tachysProvider     TachysDistributionProvider
+	// generationCtx is cancelled when scheduleGeneration moves on, which
+	// stops post-quantum proving whose result would be discarded.
+	generationCtx    context.Context
+	cancelGeneration context.CancelFunc
+	// proofCh wakes proofLoop when a cached schedule may be missing
+	// post-quantum VRF proofs.
+	proofCh           chan struct{}
+	metrics           *electionMetrics
+	consensusIdentity string
+	pq                *pqcrypto.Config
+	tachysProvider    TachysDistributionProvider
 	// computeGate, when set, is a semaphore shared with the elections of the
 	// node's other pools, so an epoch boundary does not run every pool's
 	// schedule computation at once.
@@ -457,8 +473,9 @@ func (e *Election) Start(ctx context.Context) error {
 	e.lifecycleDone = make(chan struct{})
 	e.schedules = make(map[uint64]*Schedule)
 	e.vrfProofs = nil
-	e.scheduleGeneration++
+	e.advanceGenerationLocked()
 	e.computeCh = make(chan uint64, 4)
+	e.proofCh = make(chan struct{}, 1)
 
 	// Subscribe to epoch transitions using a channel so we can drain
 	// stale events during rapid sync (e.g., devnet with 500ms epochs).
@@ -504,6 +521,10 @@ func (e *Election) Start(ctx context.Context) error {
 	e.wg.Go(func() {
 		e.scheduleComputeLoop(ctx, computeCh)
 	})
+	proofCh := e.proofCh
+	e.wg.Go(func() {
+		e.proofLoop(ctx, proofCh)
+	})
 
 	// Kick off initial schedule computation for the current epoch.
 	currentEpoch := e.epochProvider.CurrentEpoch()
@@ -545,13 +566,25 @@ func (e *Election) Start(ctx context.Context) error {
 	return nil
 }
 
+// advanceGenerationLocked invalidates everything computed under the current
+// generation, cancelling the proving still in flight for it. e.mu must be held.
+func (e *Election) advanceGenerationLocked() {
+	e.scheduleGeneration++
+	if e.cancelGeneration != nil {
+		e.cancelGeneration()
+	}
+	e.generationCtx, e.cancelGeneration = context.WithCancel(
+		context.Background(),
+	)
+}
+
 func (e *Election) invalidateTachysSchedules() {
 	if e.tachysProvider == nil {
 		return
 	}
 	e.mu.Lock()
 	e.schedules = make(map[uint64]*Schedule)
-	e.scheduleGeneration++
+	e.advanceGenerationLocked()
 	e.mu.Unlock()
 }
 
@@ -565,8 +598,11 @@ func (e *Election) invalidatePraosFutureSchedules(currentEpoch uint64) {
 			delete(e.schedules, epoch)
 		}
 	}
-	e.scheduleGeneration++
+	e.advanceGenerationLocked()
 	e.mu.Unlock()
+	// The schedules kept here may still be missing proofs the cancelled
+	// proving was computing.
+	e.queueProofs()
 }
 
 // invalidateTachysSchedule drops one epoch's schedule. The generation bump
@@ -578,7 +614,7 @@ func (e *Election) invalidateTachysSchedule(epoch uint64) {
 	}
 	e.mu.Lock()
 	delete(e.schedules, epoch)
-	e.scheduleGeneration++
+	e.advanceGenerationLocked()
 	e.mu.Unlock()
 }
 
@@ -756,6 +792,7 @@ func (e *Election) Stop() error {
 	if done != nil {
 		e.running = false
 		e.computeCh = nil
+		e.proofCh = nil
 		e.schedules = nil
 		e.cancel()
 	}
@@ -772,7 +809,11 @@ func (e *Election) finishStop(done chan struct{}) {
 	e.mu.Lock()
 	e.running = false
 	e.computeCh = nil
+	e.proofCh = nil
 	e.schedules = nil
+	if e.cancelGeneration != nil {
+		e.cancelGeneration()
+	}
 	subscriptionId := e.subscriptionId
 	nonceReadySub := e.nonceReadySub
 	e.subscriptionId = 0
@@ -818,6 +859,7 @@ func (e *Election) RefreshScheduleForEpoch(
 	e.mu.RLock()
 	running := e.running
 	generation := e.scheduleGeneration
+	generationCtx := e.generationCtx
 	e.mu.RUnlock()
 	if !running {
 		return nil
@@ -840,8 +882,8 @@ func (e *Election) RefreshScheduleForEpoch(
 				"error", err,
 			)
 		} else if valid {
-			if !e.storeSchedule(epoch, schedule, generation) {
-				return nil
+			if e.storeSchedule(epoch, schedule, generation) {
+				e.queueProofs()
 			}
 			return nil
 		} else {
@@ -866,9 +908,16 @@ func (e *Election) RefreshScheduleForEpoch(
 		release()
 		return nil
 	}
-	schedule, err := e.computeSchedule(ctx, epoch)
+	computeCtx, stopCompute := e.proofContext(ctx, generationCtx)
+	schedule, err := e.computeSchedule(computeCtx, epoch)
+	stopCompute()
 	if err != nil {
 		release()
+		if errors.Is(err, context.Canceled) && ctx.Err() == nil &&
+			generationCtx.Err() != nil {
+			//nolint:nilerr // superseded; the result would be discarded
+			return nil
+		}
 		return err
 	}
 	if schedule == nil {
@@ -884,6 +933,183 @@ func (e *Election) RefreshScheduleForEpoch(
 	}
 	e.persistSchedule(schedule)
 	return nil
+}
+
+// proofContext derives the context a post-quantum computation runs under,
+// which is also cancelled with generationCtx. Other computations get ctx
+// unchanged.
+func (e *Election) proofContext(
+	ctx, generationCtx context.Context,
+) (context.Context, func()) {
+	e.mu.RLock()
+	pq := e.tachysProvider == nil && e.pq.Active()
+	e.mu.RUnlock()
+	if !pq || generationCtx == nil {
+		return ctx, func() {}
+	}
+	derived, cancel := context.WithCancel(ctx)
+	stopAfter := context.AfterFunc(generationCtx, cancel)
+	return derived, func() { stopAfter(); cancel() }
+}
+
+func (e *Election) queueProofs() {
+	e.mu.RLock()
+	proofCh := e.proofCh
+	e.mu.RUnlock()
+	if proofCh == nil {
+		return
+	}
+	select {
+	case proofCh <- struct{}{}:
+	default:
+	}
+}
+
+// proofLoop proves the leader slots of cached schedules that have no
+// post-quantum VRF proof, which is every slot of a schedule restored from the
+// store. It runs apart from scheduleComputeLoop so that proving delays neither
+// the next epoch's schedule nor an epoch transition.
+func (e *Election) proofLoop(ctx context.Context, proofCh <-chan struct{}) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-proofCh:
+			if err := e.proveMissingProofs(ctx); err != nil &&
+				!errors.Is(err, context.Canceled) {
+				e.logger.Warn(
+					"failed to precompute post-quantum VRF proofs",
+					"component", "leader",
+					"error", err,
+				)
+			}
+		}
+	}
+}
+
+// proveMissingProofs proves, for each cached epoch in order, the leader slots
+// at or after the current slot that lack a proof.
+func (e *Election) proveMissingProofs(ctx context.Context) error {
+	e.mu.RLock()
+	calc := &Calculator{PQ: e.pq}
+	generation := e.scheduleGeneration
+	generationCtx := e.generationCtx
+	epochs := slices.Sorted(maps.Keys(e.schedules))
+	e.mu.RUnlock()
+	if e.tachysProvider != nil || !calc.PQ.Active() || len(epochs) == 0 {
+		return nil
+	}
+	ctx, stop := e.proofContext(ctx, generationCtx)
+	defer stop()
+	var currentSlot uint64
+	if p, ok := e.epochProvider.(CurrentSlotProvider); ok {
+		slot, err := p.CurrentSlot()
+		if err != nil {
+			e.logger.Warn(
+				"current slot unavailable, proving every leader slot",
+				"component", "leader",
+				"error", err,
+			)
+		} else {
+			currentSlot = slot
+		}
+	}
+
+	release, _, err := e.acquireComputeGate(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+
+	for _, epoch := range epochs {
+		if err := e.proveEpochProofs(
+			ctx, calc, epoch, currentSlot, generation,
+		); err != nil {
+			return fmt.Errorf("epoch %d: %w", epoch, err)
+		}
+	}
+	return nil
+}
+
+func (e *Election) proveEpochProofs(
+	ctx context.Context,
+	calc *Calculator,
+	epoch, currentSlot, generation uint64,
+) error {
+	e.mu.RLock()
+	schedule := e.schedules[epoch]
+	e.mu.RUnlock()
+	if schedule == nil {
+		return nil
+	}
+	mode, err := e.epochProvider.ConsensusModeForEpoch(epoch)
+	if err != nil {
+		return fmt.Errorf("resolve consensus mode: %w", err)
+	}
+	var missing []uint64
+	for _, slot := range schedule.LeaderSlotsSnapshot() {
+		if slot < currentSlot {
+			continue
+		}
+		input, err := vrfInputForMode(mode, slot, schedule.EpochNonce)
+		if err != nil {
+			return fmt.Errorf("check slot %d: %w", slot, err)
+		}
+		if _, _, ok := schedule.PrecomputedVRF(slot, input); !ok {
+			missing = append(missing, slot)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	if e.vrfSeed == nil {
+		return errors.New("pool VRF seed is unavailable")
+	}
+	seed := e.vrfSeed()
+	defer clear(seed)
+	prove, err := calc.newProver(seed, mode)
+	if err != nil {
+		return err
+	}
+	e.logger.Info(
+		"precomputing post-quantum VRF proofs for restored leader slots",
+		"component", "leader",
+		"epoch", epoch,
+		"leader_slots", len(missing),
+	)
+	return proveSlotsParallel(
+		ctx, prove, mode, slices.Values(missing), schedule.EpochNonce,
+		func(slot uint64, p PrecomputedVRF) error {
+			e.adoptProof(epoch, slot, p, generation)
+			return nil
+		},
+	)
+}
+
+// adoptProof makes one proof available as soon as it is computed, unless the
+// generation it was computed for has passed.
+func (e *Election) adoptProof(
+	epoch, slot uint64,
+	p PrecomputedVRF,
+	generation uint64,
+) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.running || generation != e.scheduleGeneration {
+		return
+	}
+	schedule := e.schedules[epoch]
+	if schedule == nil || !schedule.IsLeaderForSlot(slot) {
+		return
+	}
+	if e.vrfProofs == nil {
+		e.vrfProofs = make(map[uint64]map[uint64]PrecomputedVRF)
+	}
+	if e.vrfProofs[epoch] == nil {
+		e.vrfProofs[epoch] = make(map[uint64]PrecomputedVRF)
+	}
+	e.vrfProofs[epoch][slot] = p
+	schedule.addVRFProof(slot, p)
 }
 
 // hasSchedule reports whether a schedule for epoch is cached at generation.
@@ -1201,6 +1427,7 @@ func (e *Election) computeSchedule(
 	}
 	vrfEvalStart := time.Now()
 	schedule, err := calc.CalculateSchedule(
+		ctx,
 		currentEpoch,
 		epochRange,
 		e.poolId,

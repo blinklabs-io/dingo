@@ -185,6 +185,7 @@ func TestLeaderEligibilityNodeSchedules(t *testing.T) {
 				) // Exact genesis value must override invalid float.
 				calc.ActiveSlotCoeffRat = f
 				schedule, err := calc.CalculateSchedule(
+					context.Background(),
 					11,
 					window,
 					coeffTestPoolID,
@@ -228,6 +229,7 @@ func TestLeaderEligibilityExactDomain(t *testing.T) {
 			big.Rat,
 		).SetFrac(big.NewInt(1), new(big.Int).Exp(big.NewInt(10), big.NewInt(20), nil))
 		_, err := calc.CalculateSchedule(
+			context.Background(),
 			11,
 			EpochSlotRange{100, 2},
 			coeffTestPoolID,
@@ -397,6 +399,7 @@ func TestLeaderEligibilityZeroPoolValidatesInputs(t *testing.T) {
 				slotRange.StartSlot = math.MaxInt64
 			}
 			_, err := NewCalculator(1).CalculateSchedule(
+				context.Background(),
 				11, slotRange, coeffTestPoolID, seed, 0, 3, nonce, mode,
 			)
 			require.Error(t, err)

@@ -16,6 +16,7 @@ package leader
 
 import (
 	"bytes"
+	"context"
 	"math/big"
 	"slices"
 	"testing"
@@ -54,6 +55,7 @@ func TestCalculateSchedulePQMatchesLaVLeaderRule(t *testing.T) {
 
 	calc := &Calculator{ActiveSlotCoeffRat: coeff, PQ: cfg}
 	schedule, err := calc.CalculateSchedule(
+		context.Background(),
 		0,
 		EpochSlotRange{StartSlot: 0, SlotCount: slots},
 		lcommon.PoolKeyHash{},
@@ -79,6 +81,7 @@ func TestCalculateSchedulePQKeepsLeaderSlotProofs(t *testing.T) {
 
 	calc := &Calculator{ActiveSlotCoeffRat: big.NewRat(1, 2), PQ: cfg}
 	schedule, err := calc.CalculateSchedule(
+		context.Background(),
 		0,
 		EpochSlotRange{StartSlot: 0, SlotCount: slots},
 		lcommon.PoolKeyHash{},

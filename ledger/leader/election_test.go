@@ -1801,6 +1801,7 @@ func TestElectionConsensusRestoreRecomputesNextPraosSchedule(t *testing.T) {
 	epochRange, err := epochProvider.EpochSlotRange(11)
 	require.NoError(t, err)
 	expected, err := NewCalculator(epochProvider.activeSlotCoeff).CalculateSchedule(
+		context.Background(),
 		11,
 		epochRange,
 		poolId,

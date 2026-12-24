@@ -1267,6 +1267,14 @@ type epochInfoAdapter struct {
 	ledgerState *ledger.LedgerState
 }
 
+// A restored schedule is proved from the current slot on; without this the
+// election would also prove the slots already past.
+var _ leader.CurrentSlotProvider = (*epochInfoAdapter)(nil)
+
+func (a *epochInfoAdapter) CurrentSlot() (uint64, error) {
+	return a.ledgerState.CurrentSlot()
+}
+
 // computeSchedule discovers the exact-rational coefficient with a runtime type
 // assertion and silently falls back to the float64 accessor when it fails,
 // which yields a strictly larger leadership threshold than the reference

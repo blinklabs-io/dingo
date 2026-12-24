@@ -15,12 +15,15 @@
 package leader
 
 import (
+	"context"
 	"errors"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/gouroboros/consensus"
 	"github.com/stretchr/testify/require"
 )
@@ -51,18 +54,71 @@ func TestProveSlotsParallelRunsConcurrentlyAndKeepsSlotOrder(t *testing.T) {
 		return append([]byte{0xAA}, input...), input, nil
 	}
 	nonce := make([]byte, 32)
-	outputs, proofs, inputs, err := proveSlotsParallel(
-		prove, consensus.ConsensusModeCPraos, 10, 14, nonce,
+	got := make(map[uint64]PrecomputedVRF)
+	err := proveSlotsParallel(
+		context.Background(), prove, consensus.ConsensusModeCPraos,
+		slotRange(10, 14), nonce,
+		func(slot uint64, p PrecomputedVRF) error {
+			mu.Lock()
+			defer mu.Unlock()
+			got[slot] = p
+			return nil
+		},
 	)
 	require.NoError(t, err)
-	require.Len(t, outputs, 4)
+	require.Len(t, got, 4)
 	for slot := uint64(10); slot < 14; slot++ {
 		want, err := vrfInputForMode(consensus.ConsensusModeCPraos, slot, nonce)
 		require.NoError(t, err)
-		require.Equal(t, want, outputs[slot-10], "slot %d output", slot)
-		require.Equal(t, want, inputs[slot-10], "slot %d input", slot)
-		require.Equal(t, append([]byte{0xAA}, want...), proofs[slot-10])
+		require.Equal(t, want, got[slot].Output, "slot %d output", slot)
+		require.Equal(t, want, got[slot].Input, "slot %d input", slot)
+		require.Equal(t, append([]byte{0xAA}, want...), got[slot].Proof)
 	}
+}
+
+// Cancellation starts no further proofs and returns only once the ones in
+// flight have finished.
+func TestProveSlotsParallelStopsOnCancel(t *testing.T) {
+	t.Parallel()
+	limit := runtime.GOMAXPROCS(0)
+	started := make(chan struct{}, limit+1)
+	release := make(chan struct{})
+	var calls, finished atomic.Int64
+	prove := func(input []byte) ([]byte, []byte, error) {
+		calls.Add(1)
+		started <- struct{}{}
+		<-release
+		finished.Add(1)
+		return input, input, nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- proveSlotsParallel(
+			ctx, prove, consensus.ConsensusModeCPraos,
+			slotRange(0, uint64(limit)*4), make([]byte, 32),
+			func(uint64, PrecomputedVRF) error { return nil },
+		)
+	}()
+	for range limit {
+		testutil.RequireReceive(
+			t,
+			started,
+			testutil.AsyncWait,
+			"proof not started",
+		)
+	}
+	cancel()
+	testutil.RequireNoReceive(
+		t, done, 100*time.Millisecond, "returned with proofs still in flight",
+	)
+	close(release)
+	require.ErrorIs(t, testutil.RequireReceive(
+		t, done, testutil.AsyncWait, "did not return after cancel",
+	), context.Canceled)
+	require.Equal(t, int64(limit), calls.Load(), "no proof starts after cancel")
+	require.Equal(t, int64(limit), finished.Load())
 }
 
 var errNotConcurrent = errors.New("prove calls did not overlap")
