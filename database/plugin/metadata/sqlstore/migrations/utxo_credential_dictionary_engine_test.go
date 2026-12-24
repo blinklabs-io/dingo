@@ -49,7 +49,7 @@ VALUES (?, ?, 0, ?, ?, ?, ?, ?, '5', ?)`,
 				row.ID, row.DeletedAt)
 		}
 		address := []byte(fmt.Sprintf("addr_%d", row.ID))
-		exec(`INSERT INTO address (address) VALUES (?)`, address)
+		exec(e.insertAddressSQL(), e.insertAddressArgs(address)...)
 		exec(`
 INSERT INTO utxo_address (utxo_id, address_id)
 SELECT ?, id FROM address WHERE address = ?`, row.ID, address)

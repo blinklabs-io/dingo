@@ -17,6 +17,7 @@ package sqlstore
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"slices"
 	"strings"
@@ -35,12 +36,17 @@ type dictionary struct {
 	insertColumns string
 	insertRow     string
 	extraArgs     []any
+	// mysqlHashColumn, when set, is a column MySQL's table carries beside
+	// the key holding the SHA-256 of the whole key, on which its unique key
+	// is: MySQL keys a BLOB only by a prefix. The writer fills it.
+	mysqlHashColumn string
 }
 
 var (
 	addressDictionary = dictionary{
 		name: "Address", table: "address", column: "address",
 		insertColumns: "address", insertRow: "(?)",
+		mysqlHashColumn: "address_hash",
 	}
 	credentialDictionary = dictionary{
 		name: "Credential", table: "credential", column: "hash",
@@ -190,7 +196,14 @@ func (d dictionary) insert(
 	keys [][]byte,
 	parameterLimit int,
 ) error {
+	columns, row := d.insertColumns, d.insertRow
+	hashed := d.mysqlHashColumn != "" && queryerDialect(db) == "mysql"
 	width := 1 + len(d.extraArgs)
+	if hashed {
+		columns += ", " + d.mysqlHashColumn
+		row = strings.TrimSuffix(row, ")") + ", ?)"
+		width++
+	}
 	perStatement := max(1, parameterLimit/width)
 	for start := 0; start < len(keys); start += perStatement {
 		end := min(start+perStatement, len(keys))
@@ -198,11 +211,15 @@ func (d dictionary) insert(
 		for _, key := range keys[start:end] {
 			args = append(args, key)
 			args = append(args, d.extraArgs...)
+			if hashed {
+				sum := sha256.Sum256(key)
+				args = append(args, sum[:])
+			}
 		}
 		query := "-- name: Insert" + d.name + "Batch :exec\n" +
-			"INSERT INTO " + d.table + " (" + d.insertColumns + ") VALUES " +
+			"INSERT INTO " + d.table + " (" + columns + ") VALUES " +
 			strings.TrimSuffix(
-				strings.Repeat(d.insertRow+", ", end-start),
+				strings.Repeat(row+", ", end-start),
 				", ",
 			) +
 			"\nON CONFLICT (" + d.column + ") DO NOTHING"

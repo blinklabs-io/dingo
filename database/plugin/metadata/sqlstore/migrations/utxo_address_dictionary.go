@@ -48,9 +48,11 @@ FROM utxo_address AS u
 WHERE u.utxo_id > ? AND u.utxo_id <= ?
 ON CONFLICT (address) DO NOTHING`
 	if dialect == "mysql" {
+		// MySQL keys the dictionary on address_hash, the SHA-256 of the
+		// whole address, which every writer fills (see the mysql expand).
 		insertAddresses = `
-INSERT IGNORE INTO address (address)
-SELECT DISTINCT u.address
+INSERT IGNORE INTO address (address, address_hash)
+SELECT DISTINCT u.address, UNHEX(SHA2(u.address, 256))
 FROM utxo_address AS u
 WHERE u.utxo_id > ? AND u.utxo_id <= ?`
 	}

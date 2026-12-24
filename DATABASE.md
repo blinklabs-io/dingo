@@ -6543,7 +6543,7 @@ that keeps them. The body-reading lookups (`BlockBeforeSlot`, `BlockByIndex`,
 | `utxo_collateral_edge` | `tx_id`, `utxo_id` | Clustered PK `(tx_id, utxo_id)`; FK `utxo_id -> utxo.id` `ON DELETE CASCADE`; index `idx_utxo_collateral_edge_utxo_id` (`utxo_id`) | Authoritative many-to-many collateral relationship, keyed by the naming transaction's row id. Apply and rollback maintain edges independently; rollback deletes by transaction id. |
 | `utxo_reference_edge` | `tx_id`, `utxo_id` | Clustered PK `(tx_id, utxo_id)`; FK `utxo_id -> utxo.id` `ON DELETE CASCADE`; index `idx_utxo_reference_edge_utxo_id` (`utxo_id`) | Authoritative many-to-many reference-input relationship, same shape as the collateral edge table. |
 | `utxo_pointer` | `utxo_id`, `ptr_slot`, `ptr_tx_index`, `ptr_cert_index` | PK `utxo_id`; FK `utxo_id -> utxo.id` `ON DELETE CASCADE`; index `idx_utxo_pointer_target` (`ptr_slot`, `ptr_tx_index`, `ptr_cert_index`) | One row per output at a pointer address (address types 4 and 5). Such an address names the position of a stake registration certificate -- `(slot, transaction index in block, certificate index in transaction)` -- instead of carrying a stake credential, so the `utxo` row has no `staking_key` and the position is recorded here. The credential is resolved when stake is computed, not at write time, because it is a function of the certificate history at the slot being evaluated: a pointer may name a position no certificate occupies yet, de-registration removes the reference permanently, and Conway stops counting pointer stake altogether. The cascade is how rollback reaches these rows. Nothing validates an address's pointer payload, so a component above `int64` is dropped rather than stored or raised: no certificate can occupy such a position, and failing the write would stall ingestion of a block the network accepted. |
-| `address` | `id`, `address` (MySQL adds the generated `address_hash`) | PK `id` (`AUTOINCREMENT`); unique `address` (MySQL: unique `address_hash`, the SHA-256 of the whole address, plus the prefix index `idx_address_address_prefix`) | One row per distinct rendered output address, in API storage mode. `id` is a node-local surrogate: it differs between nodes, is never reused, and is not part of any API. Rows are never deleted, by rollback or pruning; every read drives from `utxo_address`, so an address with no output is invisible. |
+| `address` | `id`, `address` (MySQL adds `address_hash`) | PK `id` (`AUTOINCREMENT`); unique `address` (MySQL: unique `address_hash`, the SHA-256 of the whole address, plus the prefix index `idx_address_address_prefix`) | One row per distinct rendered output address, in API storage mode. `id` is a node-local surrogate: it differs between nodes, is never reused, and is not part of any API. Rows are never deleted, by rollback or pruning; every read drives from `utxo_address`, so an address with no output is invisible. |
 | `utxo_address` | `utxo_id`, `address_id`, `tx_id`, `output_idx`, `slot`, `block_index` | PK `utxo_id`; FK `utxo_id -> utxo.id` `ON DELETE CASCADE`; FK `address_id -> address.id`; index `idx_utxo_address_order` (`address_id`, `slot`, `block_index`, `output_idx`, `tx_id`) | API-mode address index, one row per output. `address_id` names the rendered address in `address`. `tx_id`, `output_idx`, `slot` and `block_index` copy the output's page position so an address page reads `idx_utxo_address_order` in order; every writer and the migration `v71` backfill fill them. The page order index is deferred during bulk import and rebuilt before the API reports ready. |
 | `utxo_reference_script` | `utxo_id`, `script_hash` | PK `utxo_id`; FK `utxo_id -> utxo.id` `ON DELETE CASCADE`; index `idx_utxo_reference_script_hash` (`script_hash`) | API-mode index of the script an output carries as a reference script, written when the output is created from its decoded `script_ref`, and when it is imported from a ledger-state snapshot, recovered as a consumed input, or created through `CreateUtxo`. The script is a property of the output, so re-applying it overwrites the row. Spent outputs keep their row; listings keep the outputs with no `utxo_spend` row. The cascade is how rollback reaches these rows. Outputs created before migration `v45` have no row. |
 | `asset_identity` | `id`, `policy_id`, `name` | PK `id` (`AUTOINCREMENT`); unique `(policy_id, name)`; index `idx_asset_identity_name` (`name`) | One row per distinct native asset. `policy_id` and `name` are `NOT NULL`; the empty name is a zero-length value. `id` is a node-local surrogate: it differs between nodes, is never reused, and is not part of any API. Identity rows are never deleted, by rollback or by pruning, so an identity may have no holdings; every read joins `asset_holding`, and an identity with none is invisible. The CIP-14 fingerprint is not stored; it is computed from `policy_id` and `name` where it is returned. |
@@ -7653,18 +7653,26 @@ On MySQL, which indexes a `BLOB` column only by a prefix, a unique key on
 on them would be one dictionary row: `INSERT IGNORE` drops the second, and the
 backfill's join on the full address then finds no row for it. MySQL therefore
 runs its own DDL for this migration (`v7929496988403039790/mysql/`). `address`
-carries `address_hash`, a stored generated column `UNHEX(SHA2(address, 256))`
-of the whole address, and the unique key `uni_address_address_hash` is on that
-column; a non-unique `idx_address_address_prefix` (`address(255)`) serves the
-lookup by value, which compares the full value after the prefix. SQLite and
+carries `address_hash` (`BINARY(32)`), the SHA-256 of the whole address, and
+the unique key `uni_address_address_hash` is on that column; a non-unique
+`idx_address_address_prefix` (`address(255)`) serves the lookup by value, which
+compares the full value after the prefix. `address_hash` is an ordinary column
+that every writer fills: the dictionary writer binds the hash it computes, and
+the backfill computes `UNHEX(SHA2(address, 256))`. A generated column would
+refuse the explicit value that the consensus storage copy (which inserts every
+column it reads) and a restored `mysqldump` archive (which lists the column)
+both write, so it is not one. SQLite and
 PostgreSQL key `address` itself. The other dictionaries hold values of at most
 32 bytes, so their 255-byte prefix keys identify them in full. `ensure` also
 fails, rather than return a map without the value, when a value it inserted
 has no row afterwards.
 `TestUtxoAddressDictionaryMySQLKeyCoversTheFullAddress` pins the DDL,
-`TestEnsureFailsWhenTheDictionaryKeyMergesTwoValues` the writer, and the
+`TestEnsureFailsWhenTheDictionaryKeyMergesTwoValues` the writer, the
 engine test `TestUtxoAddressDictionaryKeepsLongAddressesApartOnMySQL` the
-upgrade of rows whose addresses share a prefix.
+upgrade of rows whose addresses share a prefix,
+`TestMySQLConsensusCopyCarriesAddressDictionary` the consensus storage copy, and
+the MySQL `TestBackupToRestoreFromIntegration` a dump and restore with an
+address row.
 
 Migration `utxo-credential-dictionary` (identifier derived from its name,
 declared in `migration-manifests/`) holds each

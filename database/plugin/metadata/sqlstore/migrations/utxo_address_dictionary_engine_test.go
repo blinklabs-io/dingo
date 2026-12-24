@@ -74,12 +74,12 @@ WHERE ua.utxo_id = ?`), i+1).Scan(&got))
 	require.NoError(t, e.db.QueryRow(e.query(
 		`SELECT id FROM address WHERE address = ?`), addresses[2]).Scan(&id))
 	extra := append(bytes.Repeat([]byte{0x61}, 255), 'z', 9)
-	exec(`INSERT INTO address (address) VALUES (?)`, extra)
+	_, err := e.db.Exec(e.query(e.insertAddressSQL()), e.insertAddressArgs(extra)...)
+	require.NoError(t, err)
 	require.NoError(t, e.db.QueryRow(
 		`SELECT COUNT(*) FROM address`).Scan(&held))
 	require.Equal(t, len(addresses)+1, held)
-	_, err := e.db.Exec(e.query(`INSERT INTO address (address) VALUES (?)`),
-		extra)
+	_, err = e.db.Exec(e.query(e.insertAddressSQL()), e.insertAddressArgs(extra)...)
 	require.Error(t, err, "an address already held is still refused")
 }
 
@@ -95,4 +95,20 @@ func TestUtxoAddressDictionaryKeepsLongAddressesApartOnMySQL(t *testing.T) {
 	exerciseAddressDictionaryLongAddresses(
 		t, newMySQLAssetSplitEngine(t, "dingo_address_dictionary_long"),
 	)
+}
+
+// insertAddressSQL adds one address dictionary row. MySQL's table also holds
+// address_hash, the SHA-256 of the whole address, which every writer fills.
+func (e *assetSplitEngine) insertAddressSQL() string {
+	if e.dialect == "mysql" {
+		return `INSERT INTO address (address, address_hash) VALUES (?, UNHEX(SHA2(?, 256)))`
+	}
+	return `INSERT INTO address (address) VALUES (?)`
+}
+
+func (e *assetSplitEngine) insertAddressArgs(address []byte) []any {
+	if e.dialect == "mysql" {
+		return []any{address, address}
+	}
+	return []any{address}
 }
