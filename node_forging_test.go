@@ -1060,6 +1060,33 @@ func (s testMempoolTransactionSource) Transactions() []mempool.MempoolTransactio
 
 func (s testMempoolTransactionSource) RemoveTxsConfirmedAt(uint64, []string) {}
 
+type testBorrowedMempoolTransactionSource struct {
+	testMempoolTransactionSource
+	borrowed []mempool.MempoolTransaction
+}
+
+func (s testBorrowedMempoolTransactionSource) BlockCandidatesForForging() ([]mempool.MempoolTransaction, []gledger.Transaction) {
+	return s.borrowed, nil
+}
+
+func TestForgingMempoolAdapterUsesBorrowedCandidates(t *testing.T) {
+	t.Parallel()
+	bytes := []byte{0x82, 0x01}
+	source := testBorrowedMempoolTransactionSource{
+		testMempoolTransactionSource: testMempoolTransactionSource{
+			txs: []mempool.MempoolTransaction{{Hash: "public", Cbor: []byte{0xff}}},
+		},
+		borrowed: []mempool.MempoolTransaction{{Hash: "borrowed", Cbor: bytes}},
+	}
+	got := (&forgingMempoolAdapter{source: source}).Transactions()
+	require.Len(t, got, 1)
+	require.Equal(t, "borrowed", got[0].Hash)
+	require.Same(t, &bytes[0], &got[0].Cbor[0])
+	ledgerGot := (&ledgerMempoolAdapter{source: source}).Transactions()
+	require.Len(t, ledgerGot, 1)
+	require.Equal(t, "public", ledgerGot[0].Hash)
+}
+
 type testLeiosParentChain struct {
 	tip   ochainsync.Tip
 	block models.Block

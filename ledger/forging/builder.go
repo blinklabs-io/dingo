@@ -48,6 +48,9 @@ type MempoolTransaction struct {
 	Hash string
 	Cbor []byte
 	Type uint
+	// Decoded may carry the transaction parsed while ordering a forging snapshot.
+	// Its CBOR must match Cbor; otherwise the builder decodes Cbor itself.
+	Decoded ledger.Transaction
 }
 
 // MempoolProvider provides access to mempool transactions.
@@ -914,12 +917,20 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 				continue
 			}
 
-			// Decode the transaction CBOR into a typed era-specific
-			// transaction via the mempool's tx-type tag. The decoded
+			// Use the transaction parsed during fee-density ordering when it
+			// belongs to these bytes; otherwise decode via the mempool's tag. The typed
 			// instance is used only for in-memory inspection (Inputs,
 			// Witnesses, AuxiliaryData) — its raw body / witness CBOR
 			// is what gets stitched into the block below.
-			fullTx, err := decodeMempoolTx(mempoolTx)
+			fullTx := mempoolTx.Decoded
+			var err error
+			if fullTx != nil && (fullTx.Type() != int(mempoolTx.Type) ||
+				!bytes.Equal(fullTx.Cbor(), mempoolTx.Cbor)) {
+				fullTx = nil
+			}
+			if fullTx == nil {
+				fullTx, err = decodeMempoolTx(mempoolTx)
+			}
 			if err != nil {
 				b.logger.Debug(
 					"failed to decode full transaction, skipping",

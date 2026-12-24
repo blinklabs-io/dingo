@@ -58,6 +58,26 @@ func (m *Mempool) BlockCandidates() []MempoolTransaction {
 	return OrderByFeeDensity(txs)
 }
 
+// BlockCandidatesForForging returns an ordered snapshot backed by immutable
+// admission CBOR, with decoded transactions when fee-density selection already
+// parsed them. Callers must never modify the borrowed bytes. Copied headers
+// keep the buffers alive after eviction.
+func (m *Mempool) BlockCandidatesForForging() ([]MempoolTransaction, []gledger.Transaction) {
+	read := m.readBounded(0, 0)
+	if read.dagErr != nil {
+		m.logger.Error(
+			"falling back to admission order for mempool snapshot",
+			"component", "mempool",
+			"error", read.dagErr,
+		)
+	}
+	txs := read.items
+	if m.config.Selection != SelectionFeeDensity {
+		return txs, nil
+	}
+	return orderByFeeDensity(txs, true)
+}
+
 // OrderByFeeDensity reorders txs, given in admission order, so that among the
 // transactions whose pending parents are already placed, the one paying the
 // most fee per CBOR byte comes next. Equal densities keep admission order.
@@ -72,8 +92,13 @@ func (m *Mempool) BlockCandidates() []MempoolTransaction {
 // A transaction that cannot be decoded ranks as paying no fee and depending on
 // nothing. The block builder skips it either way.
 func OrderByFeeDensity(txs []MempoolTransaction) []MempoolTransaction {
+	ordered, _ := orderByFeeDensity(txs, false)
+	return ordered
+}
+
+func orderByFeeDensity(txs []MempoolTransaction, keepDecoded bool) ([]MempoolTransaction, []gledger.Transaction) {
 	if len(txs) < 2 {
-		return txs
+		return txs, nil
 	}
 	candidates := make([]feeDensityCandidate, len(txs))
 	producer := make(map[utxoref.Key]int)
@@ -131,10 +156,17 @@ func OrderByFeeDensity(txs []MempoolTransaction) []MempoolTransaction {
 		}
 	}
 	ordered := make([]MempoolTransaction, 0, len(txs))
+	var orderedDecoded []gledger.Transaction
+	if keepDecoded {
+		orderedDecoded = make([]gledger.Transaction, 0, len(txs))
+	}
 	placed := make([]bool, len(txs))
 	for ready.Len() > 0 {
 		i := heap.Pop(ready).(int)
 		ordered = append(ordered, txs[i])
+		if keepDecoded {
+			orderedDecoded = append(orderedDecoded, decoded[i])
+		}
 		placed[i] = true
 		for _, child := range children[i] {
 			pendingParents[child]--
@@ -148,9 +180,12 @@ func OrderByFeeDensity(txs []MempoolTransaction) []MempoolTransaction {
 	for i, tx := range txs {
 		if !placed[i] {
 			ordered = append(ordered, tx)
+			if keepDecoded {
+				orderedDecoded = append(orderedDecoded, decoded[i])
+			}
 		}
 	}
-	return ordered
+	return ordered, orderedDecoded
 }
 
 type feeDensityCandidate struct {
