@@ -157,9 +157,11 @@ func (s drepPowerOps) nextUnfoldedCreditEpoch(
 // pendingByEpochQuery sums the unfolded credits of the credentials predicate
 // names by round epoch, and returns the query with its arguments. With epochs
 // it also names each epoch that holds an unfolded credit, so
-// idx_reward_account_output_credential_epoch is searched on (credential, epoch)
-// instead of returning each credential's whole history of folded credits to
-// be fetched and discarded.
+// idx_reward_account_output_credential_unfolded is searched on (credential,
+// epoch) instead of returning each credential's unfolded credits of every
+// epoch to be filtered. The partial index holds only unfolded rows, which is
+// all this read wants, and it stays resident while the full credential index
+// is deferred, so the read names it.
 //
 // SQLite searches the index on (credential, epoch) only while its statistics
 // count a credential's history as long. Statistics taken early in a sync
@@ -186,7 +188,7 @@ GROUP BY credential_tag, staking_key, epoch`
 			strings.TrimSuffix(strings.Repeat("(?),", len(epochs)), ",") + `)
 ` + sum + `
 FROM unfolded_round CROSS JOIN reward_account_output
-    INDEXED BY idx_reward_account_output_credential_epoch
+    INDEXED BY idx_reward_account_output_credential_unfolded
 WHERE ` + predicate + ` AND ` + credentialUnfoldedRewardCreditPredicate + `
   AND epoch = round_epoch` + group, args
 	}

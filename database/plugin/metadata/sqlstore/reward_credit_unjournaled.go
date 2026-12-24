@@ -118,8 +118,10 @@ type unjournaledRewardCredit struct {
 // Without a credential it is driven from the rounds after the slot, each
 // probing the epoch-leading unique index, as rollbackUnfoldRewardAccountOutputsSQL
 // does; SQLite is told the index because its statistics, taken while the table
-// was small, can choose a scan. With credentials it searches the credential
-// index, which is the one the other credential reads use.
+// was small, can choose a scan. With credentials it searches the full
+// credential index, which reads folded rows; the partial index holds only
+// unfolded ones. A catch-up drops that index, and historicalRewardsAtBoundary
+// then reads without credentials once (unjournaledRewardCreditsOf).
 func (s *Store) unjournaledRewardCreditsSQL(credentialPredicate string) string {
 	table := "reward_account_output rao"
 	where := ""
@@ -139,6 +141,10 @@ WHERE rao.epoch IN (
   )
   AND rao.spendable AND NOT rao.guarded AND rao.folded` + where
 }
+
+// rewardCredentialEpochIndex is the full credential index of
+// reward_account_output. The deferred-index cycle of a catch-up drops it.
+const rewardCredentialEpochIndex = "idx_reward_account_output_credential_epoch"
 
 // unjournaledRewardCreditsAfter lists the credits of folded outputs of
 // credited rounds at or above the watermark whose round's boundary slot is
@@ -176,23 +182,83 @@ func (s *Store) unjournaledRewardCreditsAfter(
 	}
 	defer rows.Close()
 	var ret []unjournaledRewardCredit
+	err = scanUnjournaledRewardCredits(rows, nil, func(item unjournaledRewardCredit) {
+		ret = append(ret, item)
+	})
+	return ret, err
+}
+
+// unjournaledRewardCreditsOf lists, by credential, the credits
+// unjournaledRewardCreditsAfter would return for the selected credentials. It
+// reads every credited round after slot once, through the epoch-leading unique
+// index, and keeps only the selected credentials' rows, so it does not depend
+// on a credential index and its cost does not grow with the number of
+// credentials. The map is never nil.
+func (s *Store) unjournaledRewardCreditsOf(
+	ctx context.Context,
+	db queryer,
+	slot uint64,
+	selected map[historicalRewardKey]struct{},
+) (map[historicalRewardKey][]unjournaledRewardCredit, error) {
+	ret := make(map[historicalRewardKey][]unjournaledRewardCredit)
+	watermark, ok, err := s.rewardCreditJournalWatermark(ctx, db)
+	if err != nil || !ok {
+		return ret, err
+	}
+	sqlSlot, err := checkedInt64(slot)
+	if err != nil {
+		return nil, err
+	}
+	sqlWatermark, err := checkedInt64(watermark)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx, s.dialect.Rebind(
+		s.unjournaledRewardCreditsSQL(""),
+	), sqlWatermark, sqlSlot)
+	if err != nil {
+		return nil, fmt.Errorf("read unjournaled reward credits: %w", err)
+	}
+	defer rows.Close()
+	err = scanUnjournaledRewardCredits(rows, selected, func(item unjournaledRewardCredit) {
+		ref := historicalRewardKey{tag: item.tag, key: string(item.key)}
+		ret[ref] = append(ret[ref], item)
+	})
+	return ret, err
+}
+
+// scanUnjournaledRewardCredits passes each nonzero credit of rows to add, only
+// those of a selected credential unless selected is nil.
+func scanUnjournaledRewardCredits(
+	rows *sql.Rows,
+	selected map[historicalRewardKey]struct{},
+	add func(unjournaledRewardCredit),
+) error {
 	for rows.Next() {
 		var item unjournaledRewardCredit
 		var tag, boundary int64
 		var amount sql.NullString
 		if err := rows.Scan(&tag, &item.key, &amount, &boundary); err != nil {
-			return nil, err
+			return err
 		}
 		item.tag = uint8(tag)        //nolint:gosec // stored from uint8
 		item.slot = uint64(boundary) //nolint:gosec // read back from an int64 column
+		if selected != nil {
+			if _, ok := selected[historicalRewardKey{
+				tag: item.tag, key: string(item.key),
+			}]; !ok {
+				continue
+			}
+		}
+		var err error
 		item.amount, err = parseNullUint64("unjournaled reward credit", amount)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if item.amount == 0 {
 			continue
 		}
-		ret = append(ret, item)
+		add(item)
 	}
-	return ret, rows.Err()
+	return rows.Err()
 }

@@ -867,7 +867,7 @@ func pendingRewardCreditKey(tag uint8, stakingKey []byte) string {
 // pendingRewardCreditSubquery is a scalar subquery totalling the pending
 // rounds' spendable, unguarded outputs for the credential named by tagCol and
 // keyCol. It is driven from the credited rounds, each probing
-// idx_reward_account_output_credential_epoch on (credential, epoch), so its
+// idx_reward_account_output_credential_unfolded on (credential, epoch), so its
 // cost does not grow with the credential's reward history and its bind count
 // is independent of how many rounds remain unfolded.
 func (s *Store) pendingRewardCreditSubquery(

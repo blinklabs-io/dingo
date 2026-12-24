@@ -26,6 +26,7 @@ import (
 	"strings"
 
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/plugin/metadata/deferred"
 	"github.com/blinklabs-io/dingo/database/types"
 	gcbor "github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -138,6 +139,26 @@ func (s *Store) historicalRewardsAtBoundary(
 		}
 		return keys[i].key < keys[j].key
 	})
+	// With the full credential index dropped, a credential-keyed read of the
+	// folded credits would search each credited round's epoch for every batch
+	// of credentials. The rounds are read once instead and filtered here.
+	var unjournaled map[historicalRewardKey][]unjournaledRewardCredit
+	if len(keys) > 0 {
+		resident, err := s.deferredIndexExists(ctx, db, deferred.Index{
+			Name: rewardCredentialEpochIndex, Table: "reward_account_output",
+		})
+		if err != nil {
+			return nil, err
+		}
+		if !resident {
+			unjournaled, err = s.unjournaledRewardCreditsOf(
+				ctx, db, visibleAt, selected,
+			)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
 	ret := make(map[historicalRewardKey]uint64, len(selected))
 	for start := 0; start < len(keys); start += 400 {
 		end := min(start+400, len(keys))
@@ -151,6 +172,7 @@ func (s *Store) historicalRewardsAtBoundary(
 			slot,
 			boundarySlot,
 			batchSelected,
+			unjournaled,
 		)
 		if err != nil {
 			return nil, err
@@ -183,6 +205,7 @@ func (s *Store) historicalRewardsBatch(
 	slot uint64,
 	boundarySlot uint64,
 	selected map[historicalRewardKey]struct{},
+	preloaded map[historicalRewardKey][]unjournaledRewardCredit,
 ) (map[historicalRewardKey]uint64, error) {
 	slotValue, err := checkedInt64(slot)
 	if err != nil {
@@ -369,11 +392,18 @@ func (s *Store) historicalRewardsBatch(
 	if boundarySlot > 0 {
 		threshold = boundarySlot
 	}
-	unjournaled, err := s.unjournaledRewardCreditsAfter(
-		ctx, db, threshold, outputPredicate, outputPredicateArgs,
-	)
-	if err != nil {
-		return nil, err
+	var unjournaled []unjournaledRewardCredit
+	if preloaded != nil {
+		for ref := range selected {
+			unjournaled = append(unjournaled, preloaded[ref]...)
+		}
+	} else {
+		unjournaled, err = s.unjournaledRewardCreditsAfter(
+			ctx, db, threshold, outputPredicate, outputPredicateArgs,
+		)
+		if err != nil {
+			return nil, err
+		}
 	}
 	for _, credit := range unjournaled {
 		ref := historicalRewardKey{tag: credit.tag, key: string(credit.key)}

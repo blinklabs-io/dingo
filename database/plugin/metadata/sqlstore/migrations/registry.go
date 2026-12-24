@@ -137,6 +137,7 @@ const (
 	redeemerDataSchemaRelease                           = "redeemer-data-hash-index"
 	accountDRepDelegationPositionSchemaRelease          = "account-drep-delegation-position"
 	rewardOutputPendingRoundPartialSchemaRelease        = "reward-account-output-pending-round-partial-index"
+	rewardOutputCredentialUnfoldedSchemaRelease         = "reward-account-output-credential-unfolded-index"
 )
 
 const mithrilRewardRepairPendingKey = "mithril_reward_repair_pending"
@@ -590,6 +591,12 @@ func registryForDialect(dialect string) ([]Migration, error) {
 		// MySQL has no partial indexes, so it keeps the pending-round index
 		// over every reward output.
 		if version.Name == rewardOutputPendingRoundPartialSchemaRelease &&
+			dialect == "mysql" {
+			migration.SQL[dialect] = SQL{}
+		}
+		// MySQL has no partial indexes. It keeps the one credential index
+		// over every reward output and never defers it.
+		if version.Name == rewardOutputCredentialUnfoldedSchemaRelease &&
 			dialect == "mysql" {
 			migration.SQL[dialect] = SQL{}
 		}
