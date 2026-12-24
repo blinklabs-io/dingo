@@ -708,26 +708,25 @@ func TestWebSocketFindIntersectionWithABadEnvelopeIsNotRefused(t *testing.T) {
 	_, url := startTestServer(t, newSessionFactory(&txSubmission{}, nil, source, nil, nil))
 	conn := waitingNextBlock(t, source, url)
 	// With a nextBlock pending, a request that dispatch would reject anyway
-	// gets that rejection, as it does on an idle connection, in lane order.
+	// gets that rejection, not the interleave refusal, and gets it at once,
+	// ahead of the pending nextBlock, as official Ogmios answers it.
 	require.NoError(t, conn.WriteMessage(
 		websocket.TextMessage,
 		[]byte(`{"method":"findIntersection","params":{"points":[]},"id":9}`),
 	))
-	// The reader handles messages in order, so once the next method's reply
-	// is back, a refusal of the request above would already be on the wire.
 	require.NoError(t, conn.WriteMessage(
 		websocket.TextMessage,
 		[]byte(`{"jsonrpc":"2.0","method":"sizeOfMempool","id":3}`),
 	))
 	reply := readReply(t, conn)
-	require.JSONEq(t, `3`, string(reply["id"]), "no refusal ahead of it")
-	source.cursor(0).events <- rollbackEvent(4)
-	reply = readReply(t, conn)
-	require.JSONEq(t, `2`, string(reply["id"]))
-	reply = readReply(t, conn)
 	require.JSONEq(t, `9`, string(reply["id"]))
 	require.Contains(t, string(reply["error"]), "-32600")
 	require.NotContains(t, string(reply["error"]), "1001")
+	reply = readReply(t, conn)
+	require.JSONEq(t, `3`, string(reply["id"]))
+	source.cursor(0).events <- rollbackEvent(4)
+	reply = readReply(t, conn)
+	require.JSONEq(t, `2`, string(reply["id"]))
 }
 
 func TestWebSocketMalformedNextBlockDoesNotLiftTheInterleaveGuard(t *testing.T) {
@@ -736,16 +735,17 @@ func TestWebSocketMalformedNextBlockDoesNotLiftTheInterleaveGuard(t *testing.T) 
 	_, url := startTestServer(t, newSessionFactory(&txSubmission{}, nil, source, nil, nil))
 	conn := waitingNextBlock(t, source, url)
 	// A nextBlock without jsonrpc is never admitted, so answering it must
-	// not count against the pending one. It queues behind that one.
+	// not count against the pending one. It is answered at once, ahead of
+	// that one, as official Ogmios answers it.
 	require.NoError(t, conn.WriteMessage(
 		websocket.TextMessage, []byte(`{"method":"nextBlock","id":7}`),
 	))
-	source.cursor(0).events <- rollbackEvent(4)
 	reply := readReply(t, conn)
-	require.JSONEq(t, `2`, string(reply["id"]))
-	reply = readReply(t, conn)
 	require.JSONEq(t, `7`, string(reply["id"]))
 	require.Contains(t, string(reply["error"]), "-32600")
+	source.cursor(0).events <- rollbackEvent(4)
+	reply = readReply(t, conn)
+	require.JSONEq(t, `2`, string(reply["id"]))
 	// A genuine nextBlock is pending again; the malformed one is answered.
 	require.NoError(t, conn.WriteMessage(
 		websocket.TextMessage, []byte(`{"jsonrpc":"2.0","method":"nextBlock","id":8}`),
