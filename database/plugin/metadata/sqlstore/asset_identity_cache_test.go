@@ -16,6 +16,7 @@ package sqlstore
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -141,6 +142,34 @@ func TestEnsureAssetIdentitiesKeepsNoIdsFromRolledBackSavepoint(t *testing.T) {
 	require.NoError(t, txn.Commit())
 
 	require.Len(t, ids, len(kept)+len(undone))
+	requireIdentityRowsExist(t, store, ids)
+}
+
+// The DRep power batch issues its own SAVEPOINT on the transaction, and the
+// overlay or replay rows it flushes may insert identities.
+func TestEnsureAssetIdentitiesKeepsNoIdsFromRolledBackDRepPowerBatch(
+	t *testing.T,
+) {
+	t.Parallel()
+	store, _ := newRecordingSQLiteStore(t)
+	keys := identityKeys(0x35, 3)
+	errBatch := errors.New("batch failed")
+
+	txn := store.Transaction(context.Background())
+	db, ctx, err := store.dbFromTxn(txn)
+	require.NoError(t, err)
+	err = store.withDRepPowerBatch(ctx, db, func(ctx context.Context) error {
+		_, err := ensureAssetIdentities(
+			ctx, db, store, keys, store.dialect.ParameterLimit(),
+		)
+		require.NoError(t, err)
+		return errBatch
+	})
+	require.ErrorIs(t, err, errBatch)
+	ids := ensureInTxn(t, store, txn, keys)
+	require.NoError(t, txn.Commit())
+
+	require.Len(t, ids, len(keys))
 	requireIdentityRowsExist(t, store, ids)
 }
 
