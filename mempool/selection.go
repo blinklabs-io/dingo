@@ -59,9 +59,10 @@ func (m *Mempool) BlockCandidates() []MempoolTransaction {
 }
 
 // BlockCandidatesForForging returns an ordered snapshot backed by immutable
-// admission CBOR, with decoded transactions when fee-density selection already
-// parsed them. Callers must never modify the borrowed bytes. Copied headers
-// keep the buffers alive after eviction.
+// admission CBOR. The parallel decoded slice contains transactions only when
+// selection had to parse an entry without admission metadata. Callers must
+// never modify the borrowed bytes. Copied headers keep the buffers alive after
+// eviction.
 func (m *Mempool) BlockCandidatesForForging() ([]MempoolTransaction, []gledger.Transaction) {
 	read := m.readBounded(0, 0)
 	if read.dagErr != nil {
@@ -75,7 +76,7 @@ func (m *Mempool) BlockCandidatesForForging() ([]MempoolTransaction, []gledger.T
 	if m.config.Selection != SelectionFeeDensity {
 		return txs, nil
 	}
-	return orderByFeeDensity(txs, true)
+	return orderByFeeDensity(txs, true, true)
 }
 
 // OrderByFeeDensity reorders txs, given in admission order, so that among the
@@ -92,11 +93,38 @@ func (m *Mempool) BlockCandidatesForForging() ([]MempoolTransaction, []gledger.T
 // A transaction that cannot be decoded ranks as paying no fee and depending on
 // nothing. The block builder skips it either way.
 func OrderByFeeDensity(txs []MempoolTransaction) []MempoolTransaction {
-	ordered, _ := orderByFeeDensity(txs, false)
+	ordered, _ := orderByFeeDensity(txs, false, false)
 	return ordered
 }
 
-func orderByFeeDensity(txs []MempoolTransaction, keepDecoded bool) ([]MempoolTransaction, []gledger.Transaction) {
+type feeDensityMetadata struct {
+	fee      *big.Int
+	produced []utxoref.Key
+	depends  []utxoref.Key
+}
+
+func newFeeDensityMetadata(tx gledger.Transaction) *feeDensityMetadata {
+	ret := &feeDensityMetadata{fee: new(big.Int)}
+	if fee := tx.Fee(); fee != nil && fee.Sign() > 0 {
+		ret.fee.Set(fee)
+	}
+	for _, produced := range tx.Produced() {
+		ret.produced = append(ret.produced, utxoref.ForInput(produced.Id))
+	}
+	for _, inputs := range [][]lcommon.TransactionInput{
+		tx.Inputs(), tx.ReferenceInputs(), tx.Collateral(),
+	} {
+		for _, input := range inputs {
+			ret.depends = append(ret.depends, utxoref.ForInput(input))
+		}
+	}
+	return ret
+}
+
+func orderByFeeDensity(
+	txs []MempoolTransaction,
+	keepDecoded, useMetadata bool,
+) ([]MempoolTransaction, []gledger.Transaction) {
 	if len(txs) < 2 {
 		return txs, nil
 	}
@@ -104,10 +132,22 @@ func orderByFeeDensity(txs []MempoolTransaction, keepDecoded bool) ([]MempoolTra
 	producer := make(map[utxoref.Key]int)
 	decoded := make([]gledger.Transaction, len(txs))
 	for i, tx := range txs {
+		var fee *big.Int
+		if useMetadata && tx.selection != nil {
+			fee = tx.selection.fee
+		} else {
+			fee = new(big.Int)
+		}
 		candidates[i] = feeDensityCandidate{
 			index: i,
-			fee:   new(big.Int),
+			fee:   fee,
 			size:  big.NewInt(int64(max(len(tx.Cbor), 1))),
+		}
+		if useMetadata && tx.selection != nil {
+			for _, key := range tx.selection.produced {
+				producer[key] = i
+			}
+			continue
 		}
 		ledgerTx, err := gledger.NewTransactionFromCbor(tx.Type, tx.Cbor)
 		if err != nil {
@@ -125,26 +165,34 @@ func orderByFeeDensity(txs []MempoolTransaction, keepDecoded bool) ([]MempoolTra
 	children := make([][]int, len(txs))
 	pendingParents := make([]int, len(txs))
 	for i, ledgerTx := range decoded {
-		if ledgerTx == nil {
+		metadata := txs[i].selection
+		if ledgerTx == nil && (!useMetadata || metadata == nil) {
 			continue
 		}
 		parents := make(map[int]struct{})
-		for _, inputs := range [][]lcommon.TransactionInput{
-			ledgerTx.Inputs(),
-			ledgerTx.ReferenceInputs(),
-			ledgerTx.Collateral(),
-		} {
-			for _, input := range inputs {
-				parent, ok := producer[utxoref.ForInput(input)]
-				if !ok || parent == i {
-					continue
+		addParent := func(key utxoref.Key) {
+			parent, ok := producer[key]
+			if !ok || parent == i {
+				return
+			}
+			if _, seen := parents[parent]; seen {
+				return
+			}
+			parents[parent] = struct{}{}
+			children[parent] = append(children[parent], i)
+			pendingParents[i]++
+		}
+		if ledgerTx == nil {
+			for _, key := range metadata.depends {
+				addParent(key)
+			}
+		} else {
+			for _, inputs := range [][]lcommon.TransactionInput{
+				ledgerTx.Inputs(), ledgerTx.ReferenceInputs(), ledgerTx.Collateral(),
+			} {
+				for _, input := range inputs {
+					addParent(utxoref.ForInput(input))
 				}
-				if _, seen := parents[parent]; seen {
-					continue
-				}
-				parents[parent] = struct{}{}
-				children[parent] = append(children[parent], i)
-				pendingParents[i]++
 			}
 		}
 	}

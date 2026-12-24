@@ -28,6 +28,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/blinklabs-io/gouroboros/ledger/mary"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
 
@@ -283,6 +284,12 @@ func TestOrderByFeeDensityKeepsUndecodableTransactions(t *testing.T) {
 	ordered := OrderByFeeDensity([]MempoolTransaction{garbage, paying})
 
 	require.Equal(t, []string{paying.Hash, "garbage"}, selectionHashes(ordered))
+	internal, decoded := orderByFeeDensity(
+		[]MempoolTransaction{garbage, paying}, true, true,
+	)
+	require.Equal(t, selectionHashes(ordered), selectionHashes(internal))
+	require.NotNil(t, decoded[0])
+	require.Nil(t, decoded[1])
 }
 
 func TestBlockCandidatesFollowSelectionPolicy(t *testing.T) {
@@ -331,17 +338,114 @@ func TestBlockCandidatesFollowSelectionPolicy(t *testing.T) {
 			forgeCandidates, decoded := pool.(interface {
 				BlockCandidatesForForging() ([]MempoolTransaction, []gledger.Transaction)
 			}).BlockCandidatesForForging()
-			require.Equal(t, selectionHashes(candidates), selectionHashes(forgeCandidates))
+			require.Equal(
+				t,
+				selectionHashes(candidates),
+				selectionHashes(forgeCandidates),
+			)
 			if tc.selection == SelectionFeeDensity {
 				require.Len(t, decoded, len(forgeCandidates))
 				for i := range decoded {
-					require.NotNil(t, decoded[i])
-					require.Equal(t, forgeCandidates[i].Cbor, decoded[i].Cbor())
-					require.Equal(t, int(forgeCandidates[i].Type), decoded[i].Type())
+					require.Nil(t, decoded[i])
+					parsed, err := gledger.NewTransactionFromCbor(
+						forgeCandidates[i].Type, forgeCandidates[i].Cbor,
+					)
+					require.NoError(t, err)
+					require.Equal(
+						t,
+						forgeCandidates[i].Hash,
+						parsed.Hash().String(),
+					)
 				}
 			} else {
 				require.Nil(t, decoded)
 			}
 		}
+	}
+}
+
+func TestAdmittedFeeDensitySelectionSurvivesRebuild(t *testing.T) {
+	t.Parallel()
+	parent := newSelectionTx(t, selectionTxSpec{
+		fee: 170_000, outputs: 3,
+		inputs: []shelley.ShelleyTransactionInput{selectionTestInput(t, 1)},
+	})
+	independent := newSelectionTx(t, selectionTxSpec{
+		fee: 250_000, outputs: 1,
+		inputs: []shelley.ShelleyTransactionInput{selectionTestInput(t, 2)},
+	})
+	spender := newSelectionTx(t, selectionTxSpec{
+		fee: 900_000, outputs: 1,
+		inputs: []shelley.ShelleyTransactionInput{
+			selectionOutputOf(t, parent, 0),
+		},
+	})
+	referencer := newSelectionTx(t, selectionTxSpec{
+		fee: 800_000, outputs: 1,
+		inputs: []shelley.ShelleyTransactionInput{selectionTestInput(t, 3)},
+		references: []shelley.ShelleyTransactionInput{
+			selectionOutputOf(t, parent, 1),
+		},
+	})
+	collateralUser := newSelectionTx(t, selectionTxSpec{
+		fee: 700_000, outputs: 1,
+		inputs: []shelley.ShelleyTransactionInput{selectionTestInput(t, 4)},
+		collateral: []shelley.ShelleyTransactionInput{
+			selectionOutputOf(t, parent, 2),
+		},
+	})
+	for name, construct := range map[string]func(MempoolConfig) (*Mempool, error){
+		"fifo": func(c MempoolConfig) (*Mempool, error) {
+			pool, err := NewFIFO(c)
+			if err != nil {
+				return nil, err
+			}
+			return pool.Mempool, nil
+		},
+		"dag": func(c MempoolConfig) (*Mempool, error) {
+			pool, err := NewDAG(c)
+			if err != nil {
+				return nil, err
+			}
+			return pool.Mempool, nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			pool, err := construct(MempoolConfig{
+				Validator: newMockValidator(), MempoolCapacity: 1 << 20,
+				Selection: SelectionFeeDensity, PromRegistry: prometheus.NewRegistry(),
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = pool.Stop(context.Background()) })
+			for _, tx := range []MempoolTransaction{parent, independent, spender, referencer, collateralUser} {
+				require.NoError(
+					t,
+					pool.AddTransaction(t.Context(), tx.Type, tx.Cbor),
+				)
+			}
+			check := func() {
+				t.Helper()
+				want := OrderByFeeDensity(pool.Transactions())
+				got, decoded := pool.BlockCandidatesForForging()
+				require.Equal(t, selectionHashes(want), selectionHashes(got))
+				require.Len(t, decoded, len(got))
+				for i, tx := range got {
+					require.Equal(t, want[i].Cbor, tx.Cbor)
+					require.Nil(t, decoded[i])
+					parsed, err := gledger.NewTransactionFromCbor(
+						tx.Type,
+						tx.Cbor,
+					)
+					require.NoError(t, err)
+					require.Equal(t, tx.Hash, parsed.Hash().String())
+				}
+			}
+			check()
+			require.NoError(t, pool.rebuildOverlay(t.Context()))
+			check()
+			pool.RemoveTransaction(independent.Hash)
+			check()
+		})
 	}
 }
