@@ -178,8 +178,22 @@ const (
 // grouped into sections under "Configuration". The cardano-config v2 schema
 // describes Version as "currently 2"; a parser of version N reads every
 // version up to N, so a later version may carry keys or a layout this loader
-// does not know and is refused rather than read partially.
-const envelopeConfigVersion = 2
+// does not know and is refused rather than read partially. Versions 2 to 5 are
+// read: version 3 renames no key, version 4 replaces the Network
+// TxSubmissionLogicVersion key with TxSubmissionLogic, and version 5 moves the
+// Dijkstra genesis keys from Testing to Protocol and makes them mandatory.
+const (
+	minEnvelopeConfigVersion = 2
+	envelopeConfigVersion    = 5
+)
+
+// envelopeProtocolDijkstraVersion is the first version that names the Dijkstra
+// genesis under Protocol and requires it.
+const envelopeProtocolDijkstraVersion = 5
+
+// envelopeTxSubmissionLogicVersion is the first version that names the
+// tx-submission logic with Network.TxSubmissionLogic.
+const envelopeTxSubmissionLogicVersion = 4
 
 // envelopeV2Sections lists the "Configuration" sections of a version 2
 // envelope whose keys keep their flat-format names, in the order they are
@@ -261,13 +275,33 @@ func rejectDuplicateKeys(m *yaml.Node, path string) error {
 	return nil
 }
 
-// envelopeV2FieldKey maps a key of a version 2 section to the flat-format key
+// envelopeV2FieldKey maps a key of an envelope section to the flat-format key
 // it sets, so that two keys setting the same field are detected.
-func envelopeV2FieldKey(section, key string) string {
+func envelopeV2FieldKey(version int, section, key string) string {
 	if section == "Network" && strings.HasPrefix(key, "DeadlineTargetNumberOf") {
 		return strings.TrimPrefix(key, "Deadline")
 	}
+	if section == "Network" && key == "TxSubmissionLogic" &&
+		version >= envelopeTxSubmissionLogicVersion {
+		return "TxSubmissionLogicVersion"
+	}
 	return key
+}
+
+// decodeTxSubmissionLogic reads the version 4 Network.TxSubmissionLogic value,
+// either "V1" or an object with a single "V2" key holding the V2 settings,
+// which Dingo does not use.
+func decodeTxSubmissionLogic(n *yaml.Node) (TxSubmissionLogicVersion, error) {
+	if n.Kind == yaml.ScalarNode && n.Tag == "!!str" && n.Value == "V1" {
+		return TxSubmissionLogicV1, nil
+	}
+	if n.Kind == yaml.MappingNode && len(n.Content) == 2 &&
+		n.Content[0].Value == "V2" && n.Content[1].Kind == yaml.MappingNode {
+		return TxSubmissionLogicV2, nil
+	}
+	return "", errors.New(
+		`cardano node config: Configuration.Network.TxSubmissionLogic must be "V1" or an object with a "V2" object`,
+	)
 }
 
 func (c *CardanoNodeConfig) decodeEnvelope(root *yaml.Node) error {
@@ -288,7 +322,7 @@ func (c *CardanoNodeConfig) decodeEnvelope(root *yaml.Node) error {
 			versionNode.Value,
 		)
 	}
-	if version != envelopeConfigVersion {
+	if version < minEnvelopeConfigVersion || version > envelopeConfigVersion {
 		return fmt.Errorf(
 			"cardano node config: unsupported config Version %d (supported: %d)",
 			version,
@@ -326,7 +360,7 @@ func (c *CardanoNodeConfig) decodeEnvelope(root *yaml.Node) error {
 		for i := 0; i+1 < len(section.Content); i += 2 {
 			k := section.Content[i]
 			where := "Configuration." + name + "." + k.Value
-			field := envelopeV2FieldKey(name, k.Value)
+			field := envelopeV2FieldKey(version, name, k.Value)
 			if prev, ok := setBy[field]; ok {
 				return fmt.Errorf(
 					"cardano node config: duplicate key %s at line %d sets the same setting as %s",
@@ -341,7 +375,28 @@ func (c *CardanoNodeConfig) decodeEnvelope(root *yaml.Node) error {
 			)
 		}
 	}
+	if version >= envelopeProtocolDijkstraVersion {
+		protocol := mappingValue(cfg, "Protocol")
+		for _, key := range []string{
+			"DijkstraGenesisFile", "DijkstraGenesisHash",
+		} {
+			if protocol == nil || mappingValue(protocol, key) == nil {
+				return fmt.Errorf(
+					"cardano node config: Configuration.Protocol.%s is required by Version %d",
+					key, version,
+				)
+			}
+		}
+	}
 	if network := mappingValue(cfg, "Network"); network != nil {
+		if logic := mappingValue(network, "TxSubmissionLogic"); logic != nil &&
+			version >= envelopeTxSubmissionLogicVersion {
+			v, err := decodeTxSubmissionLogic(logic)
+			if err != nil {
+				return err
+			}
+			c.TxSubmissionLogicVersion = v
+		}
 		var n envelopeV2Network
 		if err := network.Decode(&n); err != nil {
 			return fmt.Errorf(
