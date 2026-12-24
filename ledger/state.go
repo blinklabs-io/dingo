@@ -2081,6 +2081,12 @@ type LedgerState struct {
 	// deliveries for other ranges and header-queue churn; discarded when
 	// the tracked range itself is delivered.
 	blockfetchRangeFailure blockfetchRangeFailureState
+	// nearTipTimeoutEscalation counts first-block timeouts of one near-tip
+	// range, keyed by its start point rather than by connection because a
+	// timeout recycles the connection. It lengthens that range's next
+	// first-block bound up to blockfetchBusyTimeout and is discarded when
+	// the range delivers. Guarded by chainsyncBlockfetchMutex.
+	nearTipTimeoutEscalation nearTipTimeoutEscalationState
 	// nonExtendingBlockRejections counts, per connection (keyed by
 	// connIdKey), recent "block does not fit chain tip" rejections inside
 	// nonExtendingBlockRejectionWindow. Guarded by chainsyncBlockfetchMutex,

@@ -7330,7 +7330,8 @@ func (ls *LedgerState) handleEventBlockfetchBlockDeferredInternal(
 			)
 		}
 		if ls.chainsyncBlockfetchTimeoutTimer != nil &&
-			ls.activeBlockfetchTimeout == blockfetchNearTipTimeout {
+			ls.activeBlockfetchTimeout > 0 &&
+			ls.activeBlockfetchTimeout < blockfetchBusyTimeout {
 			ls.armBlockfetchTimeoutForLocked(
 				ls.activeBlockfetchConnId,
 				blockfetchBusyTimeout,
@@ -7879,6 +7880,9 @@ func (s blockfetchRangeFailureState) matches(point ocommon.Point) bool {
 func (ls *LedgerState) noteBlockfetchRangeProgress(point ocommon.Point) {
 	if ls.blockfetchRangeFailure.matches(point) {
 		ls.blockfetchRangeFailure = blockfetchRangeFailureState{}
+	}
+	if ls.nearTipTimeoutEscalation.matches(point) {
+		ls.nearTipTimeoutEscalation = nearTipTimeoutEscalationState{}
 	}
 }
 
@@ -11307,6 +11311,71 @@ func blockfetchTimeout(headerCount int) time.Duration {
 	return blockfetchBusyTimeout
 }
 
+// nearTipTimeoutEscalationState counts first-block timeouts of one near-tip
+// range, identified by its start point. Each miss doubles that range's
+// first-block bound, capped at blockfetchBusyTimeout, so a link whose latency
+// exceeds the base bound is eventually given time to answer instead of being
+// recycled at the same bound forever. Unlike blockfetchRangeFailureState this
+// counts timeouts, and it never drops the queue or forces a re-sync: it only
+// lengthens the wait.
+type nearTipTimeoutEscalationState struct {
+	slot   uint64
+	hash   string
+	misses int
+}
+
+func (s nearTipTimeoutEscalationState) matches(point ocommon.Point) bool {
+	return s.misses > 0 &&
+		s.slot == point.Slot &&
+		s.hash == string(point.Hash)
+}
+
+// nearTipFirstBlockTimeout returns the first-block bound after the given
+// number of timeouts of the same range: the base bound doubled per miss,
+// never above blockfetchBusyTimeout.
+func nearTipFirstBlockTimeout(misses int) time.Duration {
+	timeout := blockfetchNearTipTimeout
+	for i := 0; i < misses && timeout < blockfetchBusyTimeout; i++ {
+		timeout *= 2
+	}
+	return min(timeout, blockfetchBusyTimeout)
+}
+
+// blockfetchTimeoutLocked is blockfetchTimeout for the queued header range,
+// applying the escalation recorded for that range.
+//
+// The caller must hold chainsyncBlockfetchMutex.
+func (ls *LedgerState) blockfetchTimeoutLocked() time.Duration {
+	headerCount := ls.chain.HeaderCount()
+	timeout := blockfetchTimeout(headerCount)
+	if timeout != blockfetchNearTipTimeout {
+		return timeout
+	}
+	start, _ := ls.chain.HeaderRange(BlockfetchBatchSize)
+	if ls.nearTipTimeoutEscalation.matches(start) {
+		return nearTipFirstBlockTimeout(ls.nearTipTimeoutEscalation.misses)
+	}
+	return timeout
+}
+
+// noteNearTipFirstBlockTimeoutLocked records a first-block timeout of the
+// near-tip range starting at start.
+//
+// The caller must hold chainsyncBlockfetchMutex.
+func (ls *LedgerState) noteNearTipFirstBlockTimeoutLocked(
+	start ocommon.Point,
+) {
+	if ls.nearTipTimeoutEscalation.matches(start) {
+		ls.nearTipTimeoutEscalation.misses++
+		return
+	}
+	ls.nearTipTimeoutEscalation = nearTipTimeoutEscalationState{
+		slot:   start.Slot,
+		hash:   string(start.Hash),
+		misses: 1,
+	}
+}
+
 // armBlockfetchTimeoutLocked arms the timeout before the request leaves the
 // blockfetch mutex. A peer can send StartBatch and blocks immediately, so the
 // timer must exist before the external request is allowed to run.
@@ -11317,7 +11386,7 @@ func (ls *LedgerState) armBlockfetchTimeoutLocked(
 ) {
 	ls.armBlockfetchTimeoutForLocked(
 		connId,
-		blockfetchTimeout(ls.chain.HeaderCount()),
+		ls.blockfetchTimeoutLocked(),
 	)
 }
 
@@ -11376,7 +11445,7 @@ func (ls *LedgerState) activeBlockfetchWatchdog() time.Duration {
 	if ls.activeBlockfetchTimeout > 0 {
 		return ls.activeBlockfetchTimeout
 	}
-	return blockfetchTimeout(ls.chain.HeaderCount())
+	return ls.blockfetchTimeoutLocked()
 }
 
 // waitForBlockfetchRequestLocked drains a previous request before allowing
@@ -11895,6 +11964,10 @@ func (ls *LedgerState) handleBlockfetchTimeoutLocked(
 		BlockfetchBatchSize,
 		BlockfetchMaxRangeBytes,
 	)
+	if !ls.firstBlockReceived &&
+		headerCount <= shadowBlockfetchMaxHeaders {
+		ls.noteNearTipFirstBlockTimeoutLocked(headerStart)
+	}
 	excluded := []ouroboros.ConnectionId{currentConnId}
 	shadowConnId := ls.shadowBlockfetchConnId
 	if connIdKey(shadowConnId) != "" &&
