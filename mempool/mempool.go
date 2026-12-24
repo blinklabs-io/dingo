@@ -2149,6 +2149,10 @@ const maxRevalidationCatchupRounds = 16
 // because the ledger moved under it.
 const maxAdmissionReconciles = 2
 
+// apiSettleWait bounds how long an API submission waits for a ledger that
+// keeps moving while the transaction is being admitted.
+const apiSettleWait = 5 * time.Second
+
 // ErrValidationPanic marks an error that stands in for a panic raised while
 // validating a transaction.
 var ErrValidationPanic = errors.New("mempool: transaction validation panicked")
@@ -2156,7 +2160,7 @@ var ErrValidationPanic = errors.New("mempool: transaction validation panicked")
 // ErrPendingStateMoved is returned by AddTransaction when the ledger kept
 // publishing new state while the transaction was being admitted, so no
 // verdict was reached. It is not a rejection: the same transaction may be admitted
-// once the ledger settles.
+// once the ledger settles. An API submission gets it only after apiSettleWait.
 var ErrPendingStateMoved = errors.New(
 	"mempool: ledger moved since pending transactions were validated",
 )
@@ -3302,10 +3306,23 @@ func (m *Mempool) AddTransaction(
 	txHash := txHashRaw.String()
 	var addEvent *event.Event
 	var evictedEvents []event.Event
+	// An API client takes an error for the answer to its transaction, so its
+	// submission waits for a moving ledger to settle. Other callers get
+	// ErrPendingStateMoved at once; peer relay retries it itself.
+	var settleLimit <-chan time.Time
+	if isAPISubmission(ctx) {
+		timer := time.NewTimer(apiSettleWait)
+		defer timer.Stop()
+		settleLimit = timer.C
+	}
 	// Each attempt validates against the pool's state overlay. When the ledger
 	// has moved since that overlay's transactions were validated, some may
 	// already be in the ledger, so the pool is rebuilt and the attempt repeats.
-	for attempt := 0; ; attempt++ {
+	reconciles := 0
+	for {
+		// Obtained before the attempt, so a ledger publication during it
+		// closes the channel waited on below and cannot be missed.
+		settled := m.txValidationSettledChan()
 		var seen *utxoOverlay
 		var attemptedAt time.Time
 		if admission != nil {
@@ -3326,19 +3343,27 @@ func (m *Mempool) AddTransaction(
 		if !errors.Is(err, ErrPendingStateMoved) {
 			break
 		}
-		if attempt == maxAdmissionReconciles {
-			return fmt.Errorf("validate transaction: %w", ErrPendingStateMoved)
-		}
-		if err := m.reconcileOverlay(ctx, seen); err != nil {
-			if errors.Is(err, errValidationSnapshotChanged) ||
-				isValidationSuperseded(err) {
-				return fmt.Errorf(
-					"reconcile pending transactions: %w: %w",
-					ErrPendingStateMoved, err,
-				)
+		if reconciles == maxAdmissionReconciles {
+			err = fmt.Errorf("validate transaction: %w", ErrPendingStateMoved)
+		} else {
+			err = m.reconcileOverlay(ctx, seen)
+			if err == nil {
+				reconciles++
+				continue
 			}
-			return fmt.Errorf("reconcile pending transactions: %w", err)
+			if !errors.Is(err, errValidationSnapshotChanged) &&
+				!isValidationSuperseded(err) {
+				return fmt.Errorf("reconcile pending transactions: %w", err)
+			}
+			err = fmt.Errorf(
+				"reconcile pending transactions: %w: %w",
+				ErrPendingStateMoved, err,
+			)
 		}
+		if !m.waitLedgerSettled(ctx, settled, settleLimit) {
+			return err
+		}
+		reconciles = 0
 	}
 	if err != nil {
 		return err
@@ -3353,6 +3378,27 @@ func (m *Mempool) AddTransaction(
 		}
 	}
 	return nil
+}
+
+// waitLedgerSettled waits for the ledger publication that closes settled, and
+// reports whether it came before limit fired. It does not wait when limit is
+// nil or the validator does not report publications.
+func (m *Mempool) waitLedgerSettled(
+	ctx context.Context,
+	settled <-chan struct{},
+	limit <-chan time.Time,
+) bool {
+	if settled == nil || limit == nil {
+		return false
+	}
+	select {
+	case <-settled:
+		return true
+	case <-limit:
+	case <-ctx.Done():
+	case <-m.done:
+	}
+	return false
 }
 
 // waitSubmissionSlot reserves a validation slot from slots. Submissions wait

@@ -65,6 +65,11 @@
 // A rebuild that commits before the ledger has applied the latest update is
 // retried the same way while the pool holds transactions.
 //
+// The ledger can also move while a transaction is being admitted. A submission
+// through an API (see WithAPISubmission) then waits a few seconds at most for
+// the ledger to publish the new state and is judged against it. Every other
+// caller of AddTransaction gets ErrPendingStateMoved at once.
+//
 // # Snapshots
 //
 // SnapshotTransactions and SnapshotHashes report the pool together with the

@@ -21,6 +21,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/chain"
@@ -157,6 +158,73 @@ func TestChainUpdateRebuildRetriesWhenLedgerSettles(t *testing.T) {
 		"settled ledger retries the deferred rebuild")
 	require.Equal(t, hash, got)
 	require.Empty(t, m.Transactions())
+}
+
+// An API client takes an error for the answer to its transaction, so a ledger
+// that applies a block during the admission delays the answer instead.
+func TestAPISubmissionWaitsForLedgerToSettle(t *testing.T) {
+	t.Parallel()
+	v := newTransitionValidator()
+	m := newTestMempoolWithValidator(t, v)
+	t.Cleanup(func() {
+		require.NoError(t, m.Stop(context.Background()))
+		m.eventBus.Close()
+	})
+	txBytes := getTestTxBytes(t)
+	ctx := WithAPISubmission(t.Context())
+	v.inTransition.Store(true)
+	admitted := make(chan error, 1)
+	go func() {
+		admitted <- m.AddTransaction(ctx, uint(conway.EraIdConway), txBytes)
+	}()
+	// The admission and both attempts of its rebuild must have finished
+	// stale before the transition ends, or one of them could succeed without
+	// a wait.
+	testutil.WaitForCondition(t, func() bool {
+		return v.staleSessions.Load() >= 3
+	}, 2*time.Second, "admission is superseded during the transition")
+
+	v.endTransition()
+	require.NoError(t, testutil.RequireReceive(t, admitted, 2*time.Second,
+		"settled ledger admits the submission"))
+	require.Len(t, m.Transactions(), 1)
+}
+
+// Only an API submission waits for the ledger, and only for apiSettleWait.
+func TestSubmissionWaitForLedgerIsBounded(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		mark func(context.Context) context.Context
+		wait time.Duration
+	}{
+		"api":  {mark: WithAPISubmission, wait: apiSettleWait},
+		"peer": {mark: WithPeerSubmission},
+		"local": {mark: func(ctx context.Context) context.Context {
+			return ctx
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			txBytes := getTestTxBytes(t)
+			synctest.Test(t, func(t *testing.T) {
+				v := newTransitionValidator()
+				m := newTestMempoolWithValidator(t, v)
+				t.Cleanup(func() {
+					require.NoError(t, m.Stop(context.Background()))
+					m.eventBus.Close()
+				})
+				v.inTransition.Store(true)
+
+				start := time.Now()
+				err := m.AddTransaction(
+					tc.mark(t.Context()), uint(conway.EraIdConway), txBytes,
+				)
+				require.ErrorIs(t, err, ErrPendingStateMoved)
+				require.Equal(t, tc.wait, time.Since(start))
+				require.Empty(t, m.Transactions())
+			})
+		})
+	}
 }
 
 // Only a rebuild the ledger superseded waits for it to settle; any other
