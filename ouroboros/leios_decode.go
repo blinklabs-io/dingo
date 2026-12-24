@@ -137,10 +137,9 @@ func decodeLeiosEndorserBlock(
 // hashDecodeInput(blockType, bytes), identifies the input and not the decoder,
 // while the cache is populated by decodeChainsyncHeader -- whose choice of
 // decoder depends on o.config.NetworkMagic and the block type, and which
-// additionally warms header.Hash(). Leios networking is enabled by
-// --run-mode leios or a Dijkstra start era on any network, not only on
-// Musashi, so on those networks the identical header bytes would be decoded by
-// two different decoders under one key and either path could be served the
+// additionally warms header.Hash(). Leios networking runs on every network
+// that reaches Dijkstra, not only on Musashi, so there the identical header
+// bytes would be decoded by two different decoders under one key and either path could be served the
 // other's value.
 func decodeLeiosAnnouncementHeader(
 	raw []byte,

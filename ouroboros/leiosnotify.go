@@ -1835,6 +1835,14 @@ func (o *Ouroboros) cancelLeiosTxFetchWaiters(
 func (o *Ouroboros) leiosnotifyClientStart(
 	connId ouroboros.ConnectionId,
 ) error {
+	if o.config.LeiosFollowsChain && !o.leiosLedgerActive() {
+		return nil
+	}
+	return o.startLeiosnotify(connId)
+}
+
+// startLeiosnotify starts leios-notify on connId once, if the peer speaks it.
+func (o *Ouroboros) startLeiosnotify(connId ouroboros.ConnectionId) error {
 	conn := o.connManager.GetConnectionById(connId)
 	if conn == nil {
 		return fmt.Errorf(
@@ -1842,8 +1850,13 @@ func (o *Ouroboros) leiosnotifyClientStart(
 			leiosConnectionIdString(connId),
 		)
 	}
-	if conn.LeiosNotify() == nil {
+	if conn.LeiosNotify() == nil || !o.leiosPeerSpeaks(conn) {
 		// Peer does not support LeiosNotify; skip cursor registration.
+		return nil
+	}
+	o.leiosNotifyStartedMu.Lock()
+	defer o.leiosNotifyStartedMu.Unlock()
+	if o.leiosNotifyStarted[connId] == conn {
 		return nil
 	}
 	connKey := leiosConnectionIdString(connId)
@@ -1857,7 +1870,25 @@ func (o *Ouroboros) leiosnotifyClientStart(
 		o.leiosEBLog.removeConnOwned(connKey, conn.LeiosNotify().Server)
 		return err
 	}
+	if o.leiosNotifyStarted == nil {
+		o.leiosNotifyStarted = make(
+			map[ouroboros.ConnectionId]*ouroboros.Connection,
+		)
+	}
+	o.leiosNotifyStarted[connId] = conn
 	return nil
+}
+
+// forgetLeiosNotifyStarted drops the record of a closed connection, keeping
+// that of a replacement which reused its id.
+func (o *Ouroboros) forgetLeiosNotifyStarted(connId ouroboros.ConnectionId) {
+	o.leiosNotifyStartedMu.Lock()
+	defer o.leiosNotifyStartedMu.Unlock()
+	started := o.leiosNotifyStarted[connId]
+	if o.connManager == nil ||
+		o.connManager.GetConnectionById(connId) != started {
+		delete(o.leiosNotifyStarted, connId)
+	}
 }
 
 func leiosConnectionIdString(connId ouroboros.ConnectionId) string {

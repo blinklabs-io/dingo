@@ -614,19 +614,13 @@ func (c *Config) musashiPrototypeIdentity() bool {
 	)
 }
 
-// experimentalLeiosNetworkingEnabled reports whether the Leios node-to-node
-// mini-protocols (leios-fetch / leios-notify) should be offered on outbound
-// and inbound connections.
-//
-// This is enabled on the Musashi testnet (so `dingo -n musashi` fetches
-// endorser blocks and follows the Leios overlay) as well as via explicit
-// opt-in (leios run mode or a Dijkstra start era). Earlier prototype relays
-// reset any connection that opened the standalone leios-votes mini-protocol
-// (protocol 20), which the prototype does not run; that protocol is now gated
-// off for the prototype network (see EnableLeiosVotes wiring in node.go), and
-// the leios-notify / leios-fetch codecs decode the prototype's wire dialect,
-// so the Leios protocols can stay active on the Musashi testnet.
-func (c *Config) experimentalLeiosNetworkingEnabled() bool {
+// leiosNetworkingUnconditional reports whether leios-notify and leios-fetch
+// requests start on every connection, without waiting for the peer and the
+// chain to show Leios. Prototype relays on Musashi may negotiate an older
+// node-to-node version, and a leios run mode or Dijkstra start era opts in
+// explicitly. Every other node follows the chain: see
+// ouroboros.OuroborosConfig.LeiosFollowsChain.
+func (c *Config) leiosNetworkingUnconditional() bool {
 	if c.cfg == nil {
 		return false
 	}
@@ -654,22 +648,10 @@ func (c *Config) leiosForgingEnabled() bool {
 // active. It is active on every network: a node that serves a chain carrying
 // Dijkstra's hard fork, or a private network that schedules it, must know the
 // era, and without a Dijkstra block or an enacted hard fork the era is never
-// entered. Leios runtime components stay gated by leiosRuntimeEnabled.
+// entered. Linear Leios is part of that era, so its runtime components run on
+// every network too and stay idle until the chain carries Dijkstra blocks.
 func (*Config) experimentalDijkstraEnabled() bool {
 	return true
-}
-
-// leiosRuntimeEnabled reports whether the Leios vote and pipeline managers
-// run. Beyond the explicit opt-ins, the Musashi and Dijkstra testnets
-// hard-fork into Dijkstra and run them. DijkstraNet keeps the base Ouroboros
-// protocols unless Leios is explicitly enabled.
-func (c *Config) leiosRuntimeEnabled() bool {
-	if c.cfg == nil {
-		return false
-	}
-	return c.experimentalLeiosNetworkingEnabled() ||
-		c.cfg.Network == ouroboros.NetworkCardanoDijkstra.Name ||
-		c.cfg.NetworkMagic == ouroboros.NetworkCardanoDijkstra.NetworkMagic
 }
 
 func (n *Node) configValidate() error {

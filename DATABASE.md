@@ -8870,7 +8870,7 @@ plugin as the shared store with a different subdirectory, so Badger's
 per-transaction bounds apply to it as they do there. With an empty data
 directory the store is in memory even when the shared blob store is persistent
 (a cloud blob plugin), so certified closures do not survive a restart there;
-such a node needs a data directory to run in Leios mode.
+such a node needs a data directory on a chain that carries Leios.
 
 Keys lead with a partition byte and the occurrence's slot as eight big-endian
 bytes, so a partition iterates in slot order and a slot range is one

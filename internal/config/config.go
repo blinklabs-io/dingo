@@ -181,7 +181,7 @@ const (
 	RunModeLoad  RunMode = "load"  // Batch import from ImmutableDB
 	// Development mode is isolated and requires API storage and block production.
 	RunModeDev   RunMode = "dev"
-	RunModeLeios RunMode = "leios" // Full node with experimental Leios capabilities
+	RunModeLeios RunMode = "leios" // Full node that forges and fetches Leios from the start
 
 	// RunModeSync, RunModeMithril, RunModeMithrilServe, and
 	// RunModeDatabase are effective run modes used only for validation,
