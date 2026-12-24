@@ -484,3 +484,51 @@ func TestMixedJournalAndJournalFreeRoundsReadAndRollBackExactly(t *testing.T) {
 		})
 	}
 }
+
+// TestEpochBoundaryStakeOfJournalFreeFoldMatchesJournaledFold reads the pool
+// stake GetEpochBoundaryStakeByPools reports for a snapshot slot below a
+// round's boundary and an epoch boundary around it, from two stores, one
+// folded through the journal and one not. At the round's boundary slot the
+// credits are visible to the snapshot, so a journal-free credit judged by the
+// snapshot slot and not by the boundary shows as a difference.
+func TestEpochBoundaryStakeOfJournalFreeFoldMatchesJournaledFold(t *testing.T) {
+	t.Parallel()
+	stores := map[journalMode]*Store{}
+	var w *stakeWorkload
+	var boundary uint64
+	for _, mode := range []journalMode{journalLegacy, journalFree} {
+		store := newMigratedSQLiteStore(t)
+		if mode == journalFree {
+			require.Zero(t, ensureWatermark(t, store))
+		}
+		w = seedFoldFixture(t, store, 40)
+		boundary = roundBoundary(t, store, foldEpoch)
+		foldEpochRound(t, store, foldEpoch, mode)
+		withdrawals(t, store, w, boundary)
+		stores[mode] = store
+	}
+	require.Zero(t, journalCredits(t, stores[journalFree]))
+	stakeAt := func(store *Store, edge uint64) (map[string]uint64, map[string]uint64) {
+		t.Helper()
+		stakes, delegators, err := store.GetEpochBoundaryStakeByPools(
+			w.pools, boundary-2, edge, nil, 0, 0, nil,
+		)
+		require.NoError(t, err)
+		return stakes, delegators
+	}
+	for _, offset := range []int64{-1, 0, 1, 2, 10, 11, 100} {
+		edge := uint64(int64(boundary) + offset)
+		wantStakes, wantDelegators := stakeAt(stores[journalLegacy], edge)
+		gotStakes, gotDelegators := stakeAt(stores[journalFree], edge)
+		require.Equal(t, wantDelegators, gotDelegators,
+			"delegators at boundary%+d differ", offset)
+		require.Equal(t, wantStakes, gotStakes,
+			"stake at boundary%+d differs", offset)
+	}
+	// The credits do show: every pool's stake grows at the round's boundary.
+	before, _ := stakeAt(stores[journalFree], boundary-1)
+	after, _ := stakeAt(stores[journalFree], boundary)
+	for _, pool := range w.pools {
+		require.Greater(t, after[string(pool)], before[string(pool)])
+	}
+}
