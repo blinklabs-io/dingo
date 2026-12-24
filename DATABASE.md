@@ -10376,8 +10376,8 @@ Outputs repeating a natural key `(epoch, credential_tag, staking_key,
 pool_key_hash, reward_type)` are first collapsed to the latest one, since
 PostgreSQL rejects a multi-row upsert that targets one unique key twice. The
 remaining outputs are then sorted by `(credential_tag, staking_key, epoch,
-pool_key_hash, reward_type)`, the key order of the credential-leading index, so
-the upserts touch its pages in order. Each chunk of the remaining outputs is one
+pool_key_hash, reward_type)`, the key order of the credential-leading indexes, so
+the upserts touch their pages in order. Each chunk of the remaining outputs is one
 multi-row upsert into
 `reward_account_output`, conflicting on that key. Its IDs are
 resolved one of two ways, chosen by the dialect's `SupportsReturning`:
