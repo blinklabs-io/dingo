@@ -130,6 +130,12 @@ func TestUnroutedWebSocketRequestIsAnsweredInReadOrder(t *testing.T) {
 			`{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid ` +
 				`request: must be a well-formed JSON object."},"id":null}`,
 		},
+		// A served method on the held lane: queued, it would wait there.
+		"invalid UTF-8": {
+			"{\"jsonrpc\":\"2.0\",\"method\":\"hold\",\"id\":\"\xff\"}",
+			`{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid ` +
+				`request: must be a well-formed JSON object."},"id":null}`,
+		},
 		"unknown method": {
 			`{"jsonrpc":"2.0","method":"nope","id":2}`,
 			`{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid ` +
