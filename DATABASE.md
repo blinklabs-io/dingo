@@ -7950,8 +7950,8 @@ gone and continues.
 `TestScriptLockedSupplyContractToleratesMissingIndexOnMySQL` pins that on a
 MySQL server.
 `TestScriptLockedSupplyMigrationSeedsAggregate` pins the seed and its slot on
-SQLite and `TestScriptLockedSupplyMigrationRunsLast` that no migration runs
-after it.
+SQLite and `TestScriptLockedSupplyMigrationRunsAfterTheUtxoShapingMigrations`
+that only the dictionary migrations run after it.
 
 Migration `address-transaction-payment-position-index` (identifier derived from
 its name, after `minted-asset-summary`, declared in `migration-manifests/`)
