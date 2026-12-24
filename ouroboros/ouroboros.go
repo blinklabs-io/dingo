@@ -1115,6 +1115,7 @@ func newOuroboros(cfg OuroborosConfig) *Ouroboros {
 	o.subscribeLeiosAnnouncementRetries()
 	o.subscribeTracked(ledger.BlockEventType, o.signalLeiosGC)
 	o.subscribeDeferredHeaderRecovery()
+	o.subscribeLeiosActivation()
 	o.restoreLeiosVerifiedEbSlot()
 	return o
 }

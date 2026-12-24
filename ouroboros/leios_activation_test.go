@@ -212,3 +212,40 @@ func TestLeiosRequestsSkipPeerWithoutLeios(t *testing.T) {
 	require.Error(t, err)
 	require.False(t, requested)
 }
+
+// A connection opened before the fork starts leios-notify when the applied
+// ledger enters Dijkstra, even if its peer delivers no Dijkstra header.
+func TestLeiosNotifyStartsOnLedgerHardFork(t *testing.T) {
+	t.Parallel()
+
+	o, conn := newNegotiatedLeiosConn(
+		t, &gconway.ConwayProtocolParameters{},
+	)
+	require.NoError(t, o.leiosnotifyClientStart(conn.Id()))
+	require.False(t, leiosNotifyStarted(o, conn))
+	o.subscribeLeiosActivation()
+
+	// A hard fork into an era without Leios starts nothing.
+	o.startLeiosOnHardFork(event.NewEvent(
+		event.HardForkEventType,
+		event.HardForkEvent{
+			FromEra: gconway.EraIdConway - 1,
+			ToEra:   gconway.EraIdConway,
+		},
+	))
+	require.False(t, leiosNotifyStarted(o, conn))
+
+	o.eventBus.Publish(
+		event.HardForkEventType,
+		event.NewEvent(
+			event.HardForkEventType,
+			event.HardForkEvent{
+				FromEra: gconway.EraIdConway,
+				ToEra:   gdijkstra.EraIdDijkstra,
+			},
+		),
+	)
+	require.Eventually(t, func() bool {
+		return leiosNotifyStarted(o, conn)
+	}, testutil.AsyncWait, 5*time.Millisecond)
+}

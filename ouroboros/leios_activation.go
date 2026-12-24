@@ -15,6 +15,7 @@
 package ouroboros
 
 import (
+	"github.com/blinklabs-io/dingo/event"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	gdijkstra "github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 )
@@ -45,9 +46,36 @@ func (o *Ouroboros) leiosLedgerActive() bool {
 	return ok
 }
 
-// startLeiosForDijkstraPeer starts leios-notify on a connection that has
-// delivered a Dijkstra header. It covers connections opened before the chain
-// forked, and a ledger still behind the fork.
+// subscribeLeiosActivation starts leios-notify on open connections when the
+// applied ledger forks into Dijkstra.
+func (o *Ouroboros) subscribeLeiosActivation() {
+	if !o.config.EnableLeios || !o.config.LeiosFollowsChain {
+		return
+	}
+	o.subscribeTracked(event.HardForkEventType, o.startLeiosOnHardFork)
+}
+
+// startLeiosOnHardFork starts leios-notify on every connection running client
+// protocols once the applied ledger enters an era with Linear Leios. It covers
+// connections opened before the fork whose peers deliver no Dijkstra header.
+func (o *Ouroboros) startLeiosOnHardFork(evt event.Event) {
+	hf, ok := evt.Data.(event.HardForkEvent)
+	if !ok || hf.ToEra < gdijkstra.EraIdDijkstra || o.connManager == nil {
+		return
+	}
+	for _, peer := range o.connManager.PeerConnections() {
+		// An inbound connection that is not full duplex runs no clients.
+		if peer.Inbound && !peer.FullDuplex {
+			continue
+		}
+		o.startLeiosForDijkstraPeer(peer.Id)
+	}
+}
+
+// startLeiosForDijkstraPeer starts leios-notify on a connection once the chain
+// reached Dijkstra, by a header from that peer or the applied ledger. It
+// covers connections opened before the chain forked, and a ledger still
+// behind the fork.
 func (o *Ouroboros) startLeiosForDijkstraPeer(connId ouroboros.ConnectionId) {
 	if !o.config.EnableLeios || !o.config.LeiosFollowsChain ||
 		o.connManager == nil {
