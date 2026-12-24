@@ -181,7 +181,9 @@ const (
 // does not know and is refused rather than read partially. Versions 2 to 5 are
 // read: version 3 renames no key, version 4 replaces the Network
 // TxSubmissionLogicVersion key with TxSubmissionLogic, and version 5 moves the
-// Dijkstra genesis keys from Testing to Protocol and makes them mandatory.
+// Dijkstra genesis keys from Testing to Protocol and makes them mandatory. Like
+// the reference, which migrates every document to the current names before it
+// reads it, the old and new names are read in every version.
 const (
 	minEnvelopeConfigVersion = 2
 	envelopeConfigVersion    = 5
@@ -191,15 +193,12 @@ const (
 // genesis under Protocol and requires it.
 const envelopeProtocolDijkstraVersion = 5
 
-// envelopeTxSubmissionLogicVersion is the first version that names the
-// tx-submission logic with Network.TxSubmissionLogic.
-const envelopeTxSubmissionLogicVersion = 4
-
 // envelopeV2Sections lists the "Configuration" sections of a version 2
 // envelope whose keys keep their flat-format names, in the order they are
 // applied. Protocol carries the Byron to Conway genesis files and hashes and
-// the checkpoints file, Testing the Dijkstra genesis and the hard fork
-// overrides, Consensus the consensus mode, and Network peer sharing.
+// the checkpoints file and, from version 5, the Dijkstra genesis, Testing the
+// hard fork overrides and the Dijkstra genesis as versions 2 to 4 name it,
+// Consensus the consensus mode, and Network peer sharing.
 var envelopeV2Sections = []string{"Protocol", "Testing", "Consensus", "Network"}
 
 // envelopeV2Network holds the version 2 Network keys whose names differ from
@@ -277,18 +276,17 @@ func rejectDuplicateKeys(m *yaml.Node, path string) error {
 
 // envelopeV2FieldKey maps a key of an envelope section to the flat-format key
 // it sets, so that two keys setting the same field are detected.
-func envelopeV2FieldKey(version int, section, key string) string {
+func envelopeV2FieldKey(section, key string) string {
 	if section == "Network" && strings.HasPrefix(key, "DeadlineTargetNumberOf") {
 		return strings.TrimPrefix(key, "Deadline")
 	}
-	if section == "Network" && key == "TxSubmissionLogic" &&
-		version >= envelopeTxSubmissionLogicVersion {
+	if section == "Network" && key == "TxSubmissionLogic" {
 		return "TxSubmissionLogicVersion"
 	}
 	return key
 }
 
-// decodeTxSubmissionLogic reads the version 4 Network.TxSubmissionLogic value,
+// decodeTxSubmissionLogic reads the Network.TxSubmissionLogic value,
 // either "V1" or an object with a single "V2" key holding the V2 settings,
 // which Dingo does not use.
 func decodeTxSubmissionLogic(n *yaml.Node) (TxSubmissionLogicVersion, error) {
@@ -324,8 +322,9 @@ func (c *CardanoNodeConfig) decodeEnvelope(root *yaml.Node) error {
 	}
 	if version < minEnvelopeConfigVersion || version > envelopeConfigVersion {
 		return fmt.Errorf(
-			"cardano node config: unsupported config Version %d (supported: %d)",
+			"cardano node config: unsupported config Version %d (supported: %d to %d)",
 			version,
+			minEnvelopeConfigVersion,
 			envelopeConfigVersion,
 		)
 	}
@@ -360,7 +359,7 @@ func (c *CardanoNodeConfig) decodeEnvelope(root *yaml.Node) error {
 		for i := 0; i+1 < len(section.Content); i += 2 {
 			k := section.Content[i]
 			where := "Configuration." + name + "." + k.Value
-			field := envelopeV2FieldKey(version, name, k.Value)
+			field := envelopeV2FieldKey(name, k.Value)
 			if prev, ok := setBy[field]; ok {
 				return fmt.Errorf(
 					"cardano node config: duplicate key %s at line %d sets the same setting as %s",
@@ -376,11 +375,16 @@ func (c *CardanoNodeConfig) decodeEnvelope(root *yaml.Node) error {
 		}
 	}
 	if version >= envelopeProtocolDijkstraVersion {
-		protocol := mappingValue(cfg, "Protocol")
-		for _, key := range []string{
-			"DijkstraGenesisFile", "DijkstraGenesisHash",
-		} {
-			if protocol == nil || mappingValue(protocol, key) == nil {
+		// The reference moves the pair from Testing to Protocol unless
+		// Protocol names either key, in which case Protocol keeps only what it
+		// names, and then requires both under Protocol.
+		dijkstraKeys := []string{"DijkstraGenesisFile", "DijkstraGenesisHash"}
+		source := mappingValue(cfg, "Protocol")
+		if !namesAnyKey(source, dijkstraKeys) {
+			source = mappingValue(cfg, "Testing")
+		}
+		for _, key := range dijkstraKeys {
+			if source == nil || mappingValue(source, key) == nil {
 				return fmt.Errorf(
 					"cardano node config: Configuration.Protocol.%s is required by Version %d",
 					key, version,
@@ -389,8 +393,7 @@ func (c *CardanoNodeConfig) decodeEnvelope(root *yaml.Node) error {
 		}
 	}
 	if network := mappingValue(cfg, "Network"); network != nil {
-		if logic := mappingValue(network, "TxSubmissionLogic"); logic != nil &&
-			version >= envelopeTxSubmissionLogicVersion {
+		if logic := mappingValue(network, "TxSubmissionLogic"); logic != nil {
 			v, err := decodeTxSubmissionLogic(logic)
 			if err != nil {
 				return err
@@ -412,6 +415,19 @@ func (c *CardanoNodeConfig) decodeEnvelope(root *yaml.Node) error {
 		setIfPresent(&c.TargetNumberOfActivePeers, n.DeadlineTargetNumberOfActivePeers)
 	}
 	return nil
+}
+
+// namesAnyKey reports whether mapping m names any of keys. A nil m names none.
+func namesAnyKey(m *yaml.Node, keys []string) bool {
+	if m == nil {
+		return false
+	}
+	for _, key := range keys {
+		if mappingValue(m, key) != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func setIfPresent(dst *int, src *int) {

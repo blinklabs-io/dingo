@@ -78,46 +78,85 @@ func TestCardanoNodeConfigShippedMainnetVersions(t *testing.T) {
 			require.NoError(t, err)
 
 			assert.Equal(t, "mainnet-byron-genesis.json", cfg.ByronGenesisFile)
-			assert.Equal(t,
+			assert.Equal(
+				t,
 				"5f20df933584822601f9e3f8c024eb5eb252fe8cefb24d1317dc3d432e940ebb",
-				cfg.ByronGenesisHash)
-			assert.Equal(t, "mainnet-shelley-genesis.json", cfg.ShelleyGenesisFile)
-			assert.Equal(t,
+				cfg.ByronGenesisHash,
+			)
+			assert.Equal(
+				t,
+				"mainnet-shelley-genesis.json",
+				cfg.ShelleyGenesisFile,
+			)
+			assert.Equal(
+				t,
 				"1a3be38bcbb7911969283716ad7aa550250226b76a61fc51cc9a9a35d9276d81",
-				cfg.ShelleyGenesisHash)
-			assert.Equal(t, "mainnet-alonzo-genesis.json", cfg.AlonzoGenesisFile)
-			assert.Equal(t,
+				cfg.ShelleyGenesisHash,
+			)
+			assert.Equal(
+				t,
+				"mainnet-alonzo-genesis.json",
+				cfg.AlonzoGenesisFile,
+			)
+			assert.Equal(
+				t,
 				"7e94a15f55d1e82d10f09203fa1d40f8eede58fd8066542cf6566008068ed874",
-				cfg.AlonzoGenesisHash)
-			assert.Equal(t, "mainnet-conway-genesis.json", cfg.ConwayGenesisFile)
-			assert.Equal(t,
+				cfg.AlonzoGenesisHash,
+			)
+			assert.Equal(
+				t,
+				"mainnet-conway-genesis.json",
+				cfg.ConwayGenesisFile,
+			)
+			assert.Equal(
+				t,
 				"15a199f895e461ec0ffc6dd4e4028af28a492ab4e806d39cb674c88f7643ef62",
-				cfg.ConwayGenesisHash)
+				cfg.ConwayGenesisHash,
+			)
 			assert.Equal(t, "mainnet-checkpoints.json", cfg.CheckpointsFile)
-			assert.Equal(t,
+			assert.Equal(
+				t,
 				"3e6dee5bae7acc6d870187e72674b37c929be8c66e62a552cf6a876b1af31ade",
-				cfg.CheckpointsFileHash)
+				cfg.CheckpointsFileHash,
+			)
 			assert.Equal(t, "RequiresNoMagic", cfg.RequiresNetworkMagic)
 			assert.Equal(t, "GenesisMode", cfg.ConsensusMode)
 			assert.Equal(t, TxSubmissionLogicV1, cfg.TxSubmissionLogicVersion)
 			assert.Equal(t, flat.ConsensusMode, cfg.ConsensusMode)
 			assert.Equal(t, flat.Checkpoints(), cfg.Checkpoints())
 			assert.NotEmpty(t, cfg.Checkpoints())
-			assert.Equal(t, flat.TargetNumberOfRootPeers, cfg.TargetNumberOfRootPeers)
-			assert.Equal(t, flat.TargetNumberOfActivePeers, cfg.TargetNumberOfActivePeers)
+			assert.Equal(
+				t,
+				flat.TargetNumberOfRootPeers,
+				cfg.TargetNumberOfRootPeers,
+			)
+			assert.Equal(
+				t,
+				flat.TargetNumberOfActivePeers,
+				cfg.TargetNumberOfActivePeers,
+			)
 			assert.Equal(t, flat.PeerSharing, cfg.PeerSharing)
-			assert.Equal(t,
-				flat.ShelleyGenesis().NetworkMagic, cfg.ShelleyGenesis().NetworkMagic)
+			assert.Equal(
+				t,
+				flat.ShelleyGenesis().NetworkMagic,
+				cfg.ShelleyGenesis().NetworkMagic,
+			)
 			assert.Equal(t,
 				flat.ConwayGenesis().PoolVotingThresholds,
 				cfg.ConwayGenesis().PoolVotingThresholds)
 			assert.Nil(t, cfg.ExperimentalHardForksEnabled)
 
 			if tc.dijkstra {
-				assert.Equal(t, "mainnet-dijkstra-genesis.json", cfg.DijkstraGenesisFile)
-				assert.Equal(t,
+				assert.Equal(
+					t,
+					"mainnet-dijkstra-genesis.json",
+					cfg.DijkstraGenesisFile,
+				)
+				assert.Equal(
+					t,
 					"079b78337d60d2a6b384fda58d1a5bf30582996ffb1f40b75a9d346b6ce654b2",
-					cfg.DijkstraGenesisHash)
+					cfg.DijkstraGenesisHash,
+				)
 				assert.NotNil(t, cfg.DijkstraGenesis())
 			} else {
 				assert.Empty(t, cfg.DijkstraGenesisFile)
@@ -182,11 +221,15 @@ func TestCardanoNodeConfigEnvelopeV4TxSubmissionLogic(t *testing.T) {
 			assert.Contains(t, err.Error(), "cardano node config")
 		})
 	}
-	// Before version 4 the key does not exist, so it is not read.
-	cfg, err := NewCardanoNodeConfigFromReader(strings.NewReader(
-		`{"Version": 3, "Configuration": {"Network": {"TxSubmissionLogic": {"V2": {}}}}}`))
-	require.NoError(t, err)
-	assert.Equal(t, TxSubmissionLogicV1, cfg.TxSubmissionLogicVersion)
+	// The reference parses every version with the current key names, so an
+	// earlier version naming TxSubmissionLogic runs the logic it names.
+	for _, v := range []string{"2", "3"} {
+		cfg, err := NewCardanoNodeConfigFromReader(strings.NewReader(
+			`{"Version": ` + v + `, "Configuration": {"Network": {"TxSubmissionLogic": {"V2": {}}}}}`,
+		))
+		require.NoError(t, err, v)
+		assert.Equal(t, TxSubmissionLogicV2, cfg.TxSubmissionLogicVersion, v)
+	}
 }
 
 // A version 4 document names the Dijkstra genesis under Testing; versions 2 to
@@ -217,14 +260,25 @@ func TestCardanoNodeConfigEnvelopeV5Dijkstra(t *testing.T) {
 	assert.Equal(t, "d.json", cfg.DijkstraGenesisFile)
 	assert.Equal(t, "abc", cfg.DijkstraGenesisHash)
 
-	// The reference rejects a version 5 document without the mandatory keys,
-	// including one that still names them under Testing.
+	// The reference moves a pair named only under Testing to Protocol before
+	// it reads any version.
+	cfg, err = NewCardanoNodeConfigFromReader(strings.NewReader(`{"Version": 5,
+  "Configuration": {"Testing": {"DijkstraGenesisFile": "d.json",
+    "DijkstraGenesisHash": "abc"}}}`))
+	require.NoError(t, err)
+	assert.Equal(t, "d.json", cfg.DijkstraGenesisFile)
+	assert.Equal(t, "abc", cfg.DijkstraGenesisHash)
+
+	// The reference rejects a version 5 document without the mandatory keys.
+	// A Protocol section naming either key keeps only what it names, so a
+	// Testing key does not complete it.
 	for name, body := range map[string]string{
-		"none":           `{"Version": 5, "Configuration": {}}`,
-		"empty protocol": `{"Version": 5, "Configuration": {"Protocol": {}}}`,
-		"file only":      `{"Version": 5, "Configuration": {"Protocol": {"DijkstraGenesisFile": "d.json"}}}`,
-		"hash only":      `{"Version": 5, "Configuration": {"Protocol": {"DijkstraGenesisHash": "abc"}}}`,
-		"under Testing":  `{"Version": 5, "Configuration": {"Testing": {"DijkstraGenesisFile": "d.json", "DijkstraGenesisHash": "abc"}}}`,
+		"none":              `{"Version": 5, "Configuration": {}}`,
+		"empty protocol":    `{"Version": 5, "Configuration": {"Protocol": {}}}`,
+		"file only":         `{"Version": 5, "Configuration": {"Protocol": {"DijkstraGenesisFile": "d.json"}}}`,
+		"hash only":         `{"Version": 5, "Configuration": {"Protocol": {"DijkstraGenesisHash": "abc"}}}`,
+		"Testing file only": `{"Version": 5, "Configuration": {"Testing": {"DijkstraGenesisFile": "d.json"}}}`,
+		"split":             `{"Version": 5, "Configuration": {"Protocol": {"DijkstraGenesisFile": "d.json"}, "Testing": {"DijkstraGenesisHash": "abc"}}}`,
 	} {
 		_, err := NewCardanoNodeConfigFromReader(strings.NewReader(body))
 		require.Error(t, err, name)
@@ -247,6 +301,13 @@ func TestCardanoNodeConfigEnvelopeVersionAboveSupportedRejected(t *testing.T) {
 			`{"Version": ` + v + `, "Configuration": {}}`))
 		require.Error(t, err, v)
 		assert.Contains(t, err.Error(), "unsupported config Version "+v)
-		assert.Contains(t, err.Error(), "(supported: 5)")
+		assert.Contains(t, err.Error(), "(supported: 2 to 5)")
 	}
+	_, err := NewCardanoNodeConfigFromReader(
+		strings.NewReader(`{"Version": 1, "Configuration": {}}`))
+	require.ErrorContains(
+		t,
+		err,
+		"unsupported config Version 1 (supported: 2 to 5)",
+	)
 }
