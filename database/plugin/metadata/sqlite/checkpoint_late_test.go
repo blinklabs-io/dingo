@@ -19,6 +19,7 @@ import (
 	"context"
 	"database/sql"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -232,10 +233,13 @@ func TestLateTruncateGateLimit(t *testing.T) {
 	require.Equal(t, maxLateWALFrames, g.limit())
 	g.record(true)
 	require.Equal(t, maxLateWALFrames*lateWALGrowth, g.limit())
-	for range 10 {
+	for g.deferrals.Load() < maxTruncateDeferrals-1 {
 		g.record(true)
 	}
 	require.Equal(t, maxLateWALFramesCeiling, g.limit())
+	g.record(true)
+	require.Equal(t, math.MaxInt, g.limit(),
+		"the deferral bound must accept any tail")
 	g.record(false)
 	require.Equal(t, maxLateWALFrames, g.limit())
 }
@@ -276,4 +280,45 @@ func TestTruncateResetsWALUnderPersistentLateCommits(t *testing.T) {
 	}
 	require.Positive(t, deferred, "the first attempt must honor the limit")
 	require.True(t, reset, "WAL never reset under persistent late commits")
+}
+
+// TestTruncateResetsWALWhenEveryLateTailExceedsCeiling commits more than
+// maxLateWALFramesCeiling frames between PASSIVE and the reservation on every
+// tick, as an IndexerDB catch-up batch does. Escalation alone never reaches
+// such a tail; the bounded deferral count must still let an attempt reset the
+// WAL.
+func TestTruncateResetsWALWhenEveryLateTailExceedsCeiling(t *testing.T) {
+	t.Parallel()
+	f := newLateCheckpointFixture(t)
+	f.commit(t, 4)
+	var gate lateTruncateGate
+	logger := slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))
+	deferred := 0
+	reset := false
+	for range maxTruncateDeferrals + 1 {
+		err := checkpointWALWith(
+			t.Context(),
+			logger,
+			func(ctx context.Context, mode string) (int, int, int, error) {
+				if mode == "TRUNCATE" {
+					f.commit(t, maxLateWALFramesCeiling+1)
+					return truncateHoldingWriter(
+						ctx, f.ckDB, f.writeDB, &gate,
+					)
+				}
+				return walCheckpoint(ctx, f.ckDB, mode)
+			},
+		)
+		require.NoError(t, err)
+		if f.walSize(t) == 0 {
+			reset = true
+			break
+		}
+		deferred++
+	}
+	require.Equal(
+		t, maxTruncateDeferrals, deferred,
+		"attempts below the deferral bound must honor the ceiling",
+	)
+	require.True(t, reset, "WAL never reset under ceiling-sized late commits")
 }

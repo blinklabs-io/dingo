@@ -2847,6 +2847,29 @@ without cleaning up is removed at once, since no process holds its lock. Windows
 directory handles take no such lock, so there only the seven-day cutoff applies.
 On Unix, a matching directory owned by another user is skipped rather than
 opened or removed.
+
+Because the work directories are siblings of the restore target and the restored
+directory is activated by renaming it into place, the target's parent must be
+writable by the node and on the same filesystem as the target, and the target
+must not itself be a mount point. Restore checks both before resolving the
+snapshot and fails with a message naming the problem otherwise (the mount check
+is skipped on Windows). The container image declares `VOLUME /data/db` and
+defaults the database path to `/data/db`, which is that mount point, so live
+restore does not work with the default layout. Setting
+`CARDANO_DATABASE_PATH=/data/db/current` puts the database in a subdirectory of
+the volume, whose root the node owns and which shares its filesystem, and
+restore then works with the unchanged image. To move an existing deployment:
+stop the node, create `current` inside the volume owned by UID:GID 1000:1000
+(the image runs as that user and changes no ownership at startup), move the
+database files into it, give them to 1000:1000, set the variable, and start the
+node. A `snapshotDir` must be outside the database directory, for example
+`/data/db/snapshots`, because a restore replaces the whole database directory.
+A snapshot directory bind-mounted from the host must be owned by UID:GID
+1000:1000. If a live restore is interrupted between its two renames, the old
+database is left at `<database path>.pre-restore` with no database directory;
+while that path exists the image's entrypoint neither creates the database
+directory nor starts a Mithril bootstrap, and config validation does not create
+a `snapshotDir` inside the database path, so the node can roll back on start.
 Bark snapshot verification authenticates and inspects the manifest before
 resolving storage providers and supports only Badger plus SQLite, whose complete
 restore fits inside the temporary local target. It rejects PostgreSQL/MySQL
@@ -8497,9 +8520,12 @@ smaller tail is still truncated, so back-to-back small transactions cannot
 starve the reset. Each consecutive deferral multiplies the limit by four, up
 to 4096 frames (`lateTruncateGate`), and an attempt that is not deferred
 resets it, so a writer whose tail stays above 64 frames still gets a reset
-once the limit reaches the tail, while the copy stays bounded by the ceiling. The
-bound limits the frame copying done while writes wait, not the latency of the
-database fsync that follows it. A reader that uses
+once the limit reaches the tail. After eight consecutive deferrals the next
+attempt truncates whatever the tail is: a writer whose every transaction
+leaves more than 4096 frames, as an IndexerDB catch-up batch does, would
+otherwise never let the WAL reset. That attempt copies the whole tail while
+writes wait. The limit bounds the frame copying done while writes
+wait, not the latency of the database fsync that follows it. A reader that uses
 the WAL at that instant still makes the attempt busy, and a busy attempt is
 retried at the next truncate tick.
 TRUNCATE, not the safer-sounding RESTART, is deliberate: as shown above,
