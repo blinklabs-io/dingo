@@ -385,7 +385,11 @@ func (c *CardanoNodeConfig) decodeEnvelope(root *yaml.Node) error {
 			source = mappingValue(cfg, "Testing")
 		}
 		for _, key := range dijkstraKeys {
-			if source == nil || mappingValue(source, key) == nil {
+			var v *yaml.Node
+			if source != nil {
+				v = mappingValue(source, key)
+			}
+			if v == nil {
 				return fmt.Errorf(
 					"cardano node config: Configuration.Protocol.%s is required by Version %d",
 					key, version,
@@ -393,8 +397,8 @@ func (c *CardanoNodeConfig) decodeEnvelope(root *yaml.Node) error {
 			}
 			// The reference reads a path string and a Blake2b-256 hash
 			// string, so null, "" and non-strings do not satisfy it.
-			if v := mappingValue(source, key); v.Kind != yaml.ScalarNode ||
-				v.Tag != "!!str" || v.Value == "" {
+			if v.Kind != yaml.ScalarNode || v.Tag != "!!str" ||
+				v.Value == "" {
 				return fmt.Errorf(
 					"cardano node config: Configuration.Protocol.%s must be a non-empty string in Version %d",
 					key, version,
