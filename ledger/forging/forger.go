@@ -1099,6 +1099,13 @@ func NewBlockForger(cfg ForgerConfig) (*BlockForger, error) {
 		generation.release()
 	}
 
+	// If the builder re-validates transactions, then its panics are counted
+	// beside the forger's own, so that an operator sees a pooled transaction
+	// that keeps panicking.
+	if builder, ok := cfg.BlockBuilder.(txPanicReportingBuilder); ok {
+		builder.setTxValidationPanicReporter(f.reportTxValidationPanic)
+	}
+
 	return f, nil
 }
 
@@ -4610,6 +4617,20 @@ func (f *BlockForger) addBlockSafe(ctx context.Context,
 	return f.blockBroadcaster.AddBlock(ctx, block, blockCbor)
 }
 
+// txPanicReportingBuilder is a BlockBuilder that recovers panics from
+// transaction re-validation and lets the forger report them.
+type txPanicReportingBuilder interface {
+	// setTxValidationPanicReporter replaces the builder's reporter. It is
+	// called once, during forger construction.
+	setTxValidationPanicReporter(report func(recovered any))
+}
+
+// reportTxValidationPanic logs and counts a panic from re-validating one
+// transaction.
+func (f *BlockForger) reportTxValidationPanic(recovered any) {
+	f.reportForgeCallbackPanic(forgePanicPhaseTxValidation, recovered)
+}
+
 // reportForgeCallbackPanic logs and records metrics for a panic
 // recovered from a pluggable forging callback. Safe to call when
 // metrics are nil.
@@ -5142,6 +5163,7 @@ func (f *BlockForger) prepareLeiosEndorserBlock(
 	var rankingBodies [][]byte
 	basis.preparedBodies = &preparedBodies
 	basis.rankingBodies = &rankingBodies
+	basis.onTxValidationPanic = f.reportTxValidationPanic
 	var truncated bool
 	if provider, ok := f.leiosValidator.(PreparedLeiosSelectionProvider); ok &&
 		basis.receipt != nil &&
@@ -5390,7 +5412,13 @@ func selectValidLeiosTransactions(ctx context.Context,
 					continue
 				}
 				tx, blockTx := candidate.tx, candidate.blockTx
-				if validate(tx, consumed, created, accounts) != nil {
+				if guardTxValidation(
+					mempoolTx.Hash,
+					basis.onTxValidationPanic,
+					func() error {
+						return validate(tx, consumed, created, accounts)
+					},
+				) != nil {
 					continue
 				}
 				measure, err := leiosEBTxMeasure(
@@ -5450,6 +5478,9 @@ type leiosSelectionBasis struct {
 	// closure is the certified closure applied by the announcing ranking
 	// block, or nil when it certifies nothing.
 	closure *leiosCertifiedClosure
+	// onTxValidationPanic, when non-nil, receives a panic recovered from
+	// validating one candidate.
+	onTxValidationPanic func(recovered any)
 }
 
 // leiosCertifiedClosure summarizes a certified endorser-block closure for
