@@ -361,7 +361,8 @@ type MempoolConfig struct {
 	// MaxAPISubmissions sizes the validation-slot pool reserved for
 	// transactions submitted through an API (see WithAPISubmission). It is
 	// separate from the pool used by peer relay, so API load never takes
-	// capacity from relay. Zero uses the size of the peer pool.
+	// capacity from relay. A submission that waits for a moving ledger keeps
+	// its slot. Zero uses the size of the peer pool.
 	MaxAPISubmissions int
 	// Selection is the order BlockCandidates offers transactions to block
 	// production. Empty means SelectionAdmission.
@@ -2149,8 +2150,8 @@ const maxRevalidationCatchupRounds = 16
 // because the ledger moved under it.
 const maxAdmissionReconciles = 2
 
-// apiSettleWait bounds how long an API submission waits for a ledger that
-// keeps moving while the transaction is being admitted.
+// apiSettleWait bounds how long an API submission keeps retrying while the
+// ledger moves under its admission.
 const apiSettleWait = 5 * time.Second
 
 // ErrValidationPanic marks an error that stands in for a panic raised while
@@ -2160,7 +2161,8 @@ var ErrValidationPanic = errors.New("mempool: transaction validation panicked")
 // ErrPendingStateMoved is returned by AddTransaction when the ledger kept
 // publishing new state while the transaction was being admitted, so no
 // verdict was reached. It is not a rejection: the same transaction may be admitted
-// once the ledger settles. An API submission gets it only after apiSettleWait.
+// once the ledger settles. An API submission is retried for apiSettleWait
+// before it gets this error, if the validator is a TxValidationSettledProvider.
 var ErrPendingStateMoved = errors.New(
 	"mempool: ledger moved since pending transactions were validated",
 )
@@ -3318,11 +3320,8 @@ func (m *Mempool) AddTransaction(
 	// Each attempt validates against the pool's state overlay. When the ledger
 	// has moved since that overlay's transactions were validated, some may
 	// already be in the ledger, so the pool is rebuilt and the attempt repeats.
-	reconciles := 0
-	for {
-		// Obtained before the attempt, so a ledger publication during it
-		// closes the channel waited on below and cannot be missed.
-		settled := m.txValidationSettledChan()
+	var settled <-chan struct{}
+	for reconciles := 0; ; {
 		var seen *utxoOverlay
 		var attemptedAt time.Time
 		if admission != nil {
@@ -3346,6 +3345,9 @@ func (m *Mempool) AddTransaction(
 		if reconciles == maxAdmissionReconciles {
 			err = fmt.Errorf("validate transaction: %w", ErrPendingStateMoved)
 		} else {
+			// Obtained before the rebuild, so a ledger publication that the
+			// rebuilt pool does not cover closes it and cannot be missed.
+			settled = m.txValidationSettledChan()
 			err = m.reconcileOverlay(ctx, seen)
 			if err == nil {
 				reconciles++
@@ -3360,7 +3362,8 @@ func (m *Mempool) AddTransaction(
 				ErrPendingStateMoved, err,
 			)
 		}
-		if !m.waitLedgerSettled(ctx, settled, settleLimit) {
+		err = m.waitLedgerSettled(ctx, settled, settleLimit, err)
+		if err != nil {
 			return err
 		}
 		reconciles = 0
@@ -3380,25 +3383,34 @@ func (m *Mempool) AddTransaction(
 	return nil
 }
 
-// waitLedgerSettled waits for the ledger publication that closes settled, and
-// reports whether it came before limit fired. It does not wait when limit is
-// nil or the validator does not report publications.
+// waitLedgerSettled waits for the ledger publication that closes settled. It
+// returns moved, the failure of the admission, when limit fires, and at once
+// when limit is nil or the validator does not report publications.
 func (m *Mempool) waitLedgerSettled(
 	ctx context.Context,
 	settled <-chan struct{},
 	limit <-chan time.Time,
-) bool {
+	moved error,
+) error {
 	if settled == nil || limit == nil {
-		return false
+		return moved
+	}
+	// A limit that has fired ends the wait even if the ledger has settled.
+	select {
+	case <-limit:
+		return moved
+	default:
 	}
 	select {
 	case <-settled:
-		return true
+		return nil
 	case <-limit:
+		return moved
 	case <-ctx.Done():
+		return ctx.Err()
 	case <-m.done:
+		return ErrMempoolStopped
 	}
-	return false
 }
 
 // waitSubmissionSlot reserves a validation slot from slots. Submissions wait

@@ -227,6 +227,138 @@ func TestSubmissionWaitForLedgerIsBounded(t *testing.T) {
 	}
 }
 
+// A submission that stops waiting for another reason reports that reason.
+func TestAPISubmissionWaitReportsItsEnd(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		end  func(*Mempool, context.CancelFunc) error
+		want error
+	}{
+		"cancelled": {
+			end: func(_ *Mempool, cancel context.CancelFunc) error {
+				cancel()
+				return nil
+			},
+			want: context.Canceled,
+		},
+		"stopped": {
+			end: func(m *Mempool, _ context.CancelFunc) error {
+				return m.Stop(context.Background())
+			},
+			want: ErrMempoolStopped,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			txBytes := getTestTxBytes(t)
+			synctest.Test(t, func(t *testing.T) {
+				v := newTransitionValidator()
+				m := newTestMempoolWithValidator(t, v)
+				t.Cleanup(func() {
+					require.NoError(t, m.Stop(context.Background()))
+					m.eventBus.Close()
+				})
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				v.inTransition.Store(true)
+				admitted := make(chan error, 1)
+				go func() {
+					admitted <- m.AddTransaction(
+						WithAPISubmission(ctx),
+						uint(conway.EraIdConway),
+						txBytes,
+					)
+				}()
+				synctest.Wait()
+				require.NoError(t, tc.end(m, cancel))
+				err := <-admitted
+				require.ErrorIs(t, err, tc.want)
+				require.NotErrorIs(t, err, ErrPendingStateMoved)
+			})
+		})
+	}
+}
+
+// overtakingValidator models a ledger that publishes a new state right after
+// each of the first two rebuilds, so that the admission after each of them
+// finds the rebuilt pool behind the ledger.
+type overtakingValidator struct {
+	*transitionValidator
+}
+
+func (v overtakingValidator) WithTxValidationSession(
+	_ context.Context,
+	fn func(
+		func(
+			gledger.Transaction,
+			map[utxoref.Key]struct{},
+			map[utxoref.Key]lcommon.Utxo,
+			*utxoref.StateOverlay,
+		) error,
+		func() bool,
+		func(func() error) (bool, error),
+	) error,
+) error {
+	// Sessions 1, 3 and 5 are admissions, 2 and 4 are rebuilds.
+	n := v.sessions.Add(1)
+	current := n%2 == 0 || n > 5
+	err := fn(
+		v.ValidateTxWithOverlay,
+		func() bool { return current },
+		func(commit func() error) (bool, error) {
+			if !current {
+				return false, nil
+			}
+			return true, commit()
+		},
+	)
+	if n == 2 || n == 4 {
+		v.endTransition()
+	}
+	return err
+}
+
+// The publication that overtakes the last rebuild has already happened when
+// the submission runs out of reconcile attempts, so there is nothing to wait
+// for.
+func TestAPISubmissionDoesNotWaitForAPastPublication(t *testing.T) {
+	t.Parallel()
+	txBytes := getTestTxBytes(t)
+	synctest.Test(t, func(t *testing.T) {
+		v := overtakingValidator{newTransitionValidator()}
+		m := newTestMempoolWithValidator(t, v)
+		t.Cleanup(func() {
+			require.NoError(t, m.Stop(context.Background()))
+			m.eventBus.Close()
+		})
+		start := time.Now()
+		require.NoError(t, m.AddTransaction(
+			WithAPISubmission(t.Context()), uint(conway.EraIdConway), txBytes,
+		))
+		require.Zero(t, time.Since(start))
+		require.EqualValues(t, 6, v.sessions.Load())
+	})
+}
+
+// A fired limit ends the wait even when the ledger has settled as well.
+func TestWaitLedgerSettledPrefersTheLimit(t *testing.T) {
+	t.Parallel()
+	m := newTestMempoolWithValidator(t, newTransitionValidator())
+	t.Cleanup(func() {
+		require.NoError(t, m.Stop(context.Background()))
+		m.eventBus.Close()
+	})
+	settled := make(chan struct{})
+	close(settled)
+	for range 20 {
+		limit := make(chan time.Time, 1)
+		limit <- time.Time{}
+		require.ErrorIs(t, m.waitLedgerSettled(
+			t.Context(), settled, limit, ErrPendingStateMoved,
+		), ErrPendingStateMoved)
+	}
+}
+
 // Only a rebuild the ledger superseded waits for it to settle; any other
 // failure keeps the cooldown, however often the ledger publishes.
 func TestChainUpdateWorkerSettleRetryOnlyForSupersededRebuild(t *testing.T) {
