@@ -1988,6 +1988,11 @@ func (s *Store) AddAccountRewardsByCredential(
 			bytes.Compare(a.StakingKey, b.StakingKey),
 		)
 	})
+	// A repeated credit counts once in the whole call. A batch drops the
+	// repeats it holds and the journal those of an earlier batch, but a
+	// credit written without a journal row has none to find, so the repeats
+	// go before the call is split into batches.
+	credits = dedupeRewardCredits(credits)
 	return s.withWriteTransaction(
 		txn,
 		func(db queryer, ctx context.Context) error {
@@ -2017,6 +2022,37 @@ func (s *Store) AddAccountRewardsByCredential(
 			})
 		},
 	)
+}
+
+// rewardCreditKey is the journal's natural key of a credit.
+func rewardCreditKey(credit models.AccountRewardCredit) rewardCreditJournalKey {
+	return rewardCreditJournalKey{
+		sourceHash:    string(credit.SourceHash),
+		credentialTag: credit.CredentialTag,
+		stakingKey:    string(credit.StakingKey),
+		slot:          credit.Slot,
+	}
+}
+
+// dedupeRewardCredits keeps the first credit of each journal key, in order.
+// A nil source hash is the empty one, as the journal stores it. A zero credit
+// is kept and claims no key: the batch skips it, so a later credit of the key
+// still applies.
+func dedupeRewardCredits(
+	credits []models.AccountRewardCredit,
+) []models.AccountRewardCredit {
+	seen := make(map[rewardCreditJournalKey]struct{}, len(credits))
+	return slices.DeleteFunc(credits, func(credit models.AccountRewardCredit) bool {
+		if credit.Amount == 0 {
+			return false
+		}
+		key := rewardCreditKey(credit)
+		if _, dup := seen[key]; dup {
+			return true
+		}
+		seen[key] = struct{}{}
+		return false
+	})
 }
 
 // addAccountRewardCreditBatch is AddAccountRewardByCredential for a bounded
@@ -2057,12 +2093,7 @@ func (s *Store) applyAccountRewardCreditBatch(
 		if credit.SourceHash == nil {
 			credit.SourceHash = []byte{}
 		}
-		key := rewardCreditJournalKey{
-			sourceHash:    string(credit.SourceHash),
-			credentialTag: credit.CredentialTag,
-			stakingKey:    string(credit.StakingKey),
-			slot:          credit.Slot,
-		}
+		key := rewardCreditKey(credit)
 		// The journal's unique key makes a repeated credit a no-op.
 		if _, dup := seen[key]; dup {
 			continue

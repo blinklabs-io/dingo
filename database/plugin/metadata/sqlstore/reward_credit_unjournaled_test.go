@@ -532,3 +532,36 @@ func TestEpochBoundaryStakeOfJournalFreeFoldMatchesJournaledFold(t *testing.T) {
 		require.Greater(t, after[string(pool)], before[string(pool)])
 	}
 }
+
+// TestJournalFreeCreditRepeatedAcrossChunksCountsOnce passes one journal-free
+// credit more times than a credit batch holds, so its copies span two
+// batches, and requires the balance of a call that passes it once.
+func TestJournalFreeCreditRepeatedAcrossChunksCountsOnce(t *testing.T) {
+	t.Parallel()
+	build := func(t *testing.T, copies int) *Store {
+		t.Helper()
+		store := newMigratedSQLiteStore(t)
+		require.Zero(t, ensureWatermark(t, store))
+		seedFoldFixture(t, store, 5)
+		txn := store.Transaction(context.Background())
+		claimed, err := store.ClaimUnfoldedRewardCredits(foldEpoch, 100, txn)
+		require.NoError(t, err)
+		require.NotEmpty(t, claimed)
+		credits := foldCredits(claimed)
+		for i := range credits {
+			epoch := claimed[i].Epoch
+			credits[i].FoldedRoundEpoch = &epoch
+		}
+		for range copies - 1 {
+			credits = append(credits, credits[0])
+		}
+		require.NoError(t, store.AddAccountRewardsByCredential(credits, txn))
+		require.NoError(t, txn.Commit())
+		return store
+	}
+	once := build(t, 1)
+	repeated := build(t, maxRewardCreditBatchSize+1)
+	require.Zero(t, journalCredits(t, repeated))
+	require.Equal(t, restState(t, once), restState(t, repeated))
+	requirePoolLiveStakeMatchesRows(t, repeated)
+}
