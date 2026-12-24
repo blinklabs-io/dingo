@@ -19,15 +19,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/consensus"
+	"github.com/blinklabs-io/dingo/consensus/praos"
+	"github.com/blinklabs-io/dingo/event"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	"github.com/blinklabs-io/dingo/event"
-	"github.com/blinklabs-io/dingo/internal/test/testutil"
 )
 
 // A slot battle leaves the local chain on the preferred block B. The active
@@ -444,6 +445,110 @@ func TestChainsyncPeerForkPastKIsRefusedOnceLonger(t *testing.T) {
 				e.Reason,
 			)
 			assert.Equal(t, localTip, f.ls.chain.Tip())
+		})
+	}
+}
+
+// equalLengthWinsProvider decides the tie-break of a tip exactly as long as
+// the local one in the incoming tip's favour, and leaves every other
+// comparison to the real Praos provider.
+type equalLengthWinsProvider struct {
+	consensus.Provider
+}
+
+func (p equalLengthWinsProvider) CompareTips(
+	incoming ochainsync.Tip,
+	local ochainsync.Tip,
+	incomingView praos.PraosTiebreakerView,
+	localView praos.PraosTiebreakerView,
+) praos.ChainComparisonResult {
+	if incoming.BlockNumber == local.BlockNumber {
+		return praos.ChainABetter
+	}
+	return p.Provider.CompareTips(incoming, local, incomingView, localView)
+}
+
+// A fork past the security parameter whose tip is exactly as long as ours but
+// wins the tie-break is a chain Praos would switch to, so it is refused the
+// same way a longer one is: the peer is rejected at the equal-length header,
+// without waiting for a longer one, and the local chain stays.
+func TestChainsyncEqualLengthWinningForkPastKIsRefused(t *testing.T) {
+	t.Parallel()
+
+	const forkDepth = 12
+	for _, reintersect := range []bool{false, true} {
+		name := "streaming session"
+		if reintersect {
+			name = "re-intersected session"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newBehindPeerFixture(t)
+			f.ls.config.Consensus = equalLengthWinsProvider{
+				Provider: consensus.NewPraosProvider(),
+			}
+			localTip := f.ls.chain.Tip()
+			localHeaderTip := f.ls.chain.HeaderTip()
+			ancestor := f.tipAtDepth(forkDepth)
+			generation := f.ls.loadConsensusSnapshot().generation
+			parentHash := ancestor.Point.Hash
+			sendForkHeader := func(n int) {
+				hash := testHashBytes(fmt.Sprintf("equal-win-fork-%d", n))
+				header := mockHeader{
+					hash:        lcommon.NewBlake2b256(hash),
+					prevHash:    lcommon.NewBlake2b256(parentHash),
+					blockNumber: ancestor.BlockNumber + uint64(n),
+					slot:        ancestor.Point.Slot + uint64(n)*10,
+				}
+				parentHash = hash
+				point := ocommon.NewPoint(header.slot, hash)
+				f.sendChainsync(ChainsyncEvent{
+					Point: point,
+					Tip: ochainsync.Tip{
+						Point:       point,
+						BlockNumber: header.blockNumber,
+					},
+					BlockHeader: header,
+					BlockNumber: header.blockNumber,
+
+					HeaderCryptoVerificationGeneration: generation,
+				})
+			}
+
+			if reintersect {
+				f.sendChainsync(ChainsyncEvent{SessionReopened: true})
+			} else {
+				f.sendHeader(1, "")
+			}
+			f.sendChainsync(ChainsyncEvent{
+				Rollback: true,
+				Point:    ancestor.Point,
+				Tip:      f.competingTip(-3),
+			})
+			// Shorter headers lose the comparison and are not refused.
+			for n := 1; n < forkDepth; n++ {
+				sendForkHeader(n)
+			}
+			require.Equal(t, localTip, f.ls.chain.Tip())
+			f.requireNoResyncEvent(t)
+
+			// The equal-length header wins the tie-break.
+			sendForkHeader(forkDepth)
+
+			e := testutil.RequireReceive(
+				t,
+				f.resyncCh,
+				testutil.AsyncWait,
+				"an equal-length winning fork past K must be refused",
+			)
+			assert.Equal(
+				t,
+				event.ChainsyncResyncReasonForkResolutionExceedsK,
+				e.Reason,
+			)
+			assert.Equal(t, localTip, f.ls.chain.Tip())
+			assert.Equal(t, localHeaderTip, f.ls.chain.HeaderTip())
 		})
 	}
 }
