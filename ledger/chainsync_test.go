@@ -5917,6 +5917,93 @@ func TestLocalTipPraosView(t *testing.T) {
 	assert.False(t, ok, "a missing block has no view")
 }
 
+type localTipCountingBlockStore struct {
+	blob.BlobStore
+	reads atomic.Int64
+}
+
+func (s *localTipCountingBlockStore) GetBlock(
+	txn types.Txn,
+	slot uint64,
+	hash []byte,
+) ([]byte, types.BlockMetadata, error) {
+	s.reads.Add(1)
+	return s.BlobStore.GetBlock(txn, slot, hash)
+}
+
+func TestLocalTipPraosViewReusesUnchangedBlock(t *testing.T) {
+	t.Parallel()
+	db, err := dbtest.NewDatabase(t, &database.Config{DataDir: ""})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, dbtest.CloseDatabase(db)) })
+	ls := &LedgerState{db: db}
+	firstHash := bytes.Repeat([]byte{0x51}, 32)
+	secondHash := bytes.Repeat([]byte{0x52}, 32)
+	insertTestDijkstraBlock(
+		t, db, 300, 60, firstHash, 0x07, 3,
+		make64ByteVRFFirstByteLedger(0x10),
+	)
+	insertTestDijkstraBlock(
+		t, db, 301, 61, secondHash, 0x08, 4,
+		make64ByteVRFFirstByteLedger(0x11),
+	)
+	store := &localTipCountingBlockStore{BlobStore: db.Blob()}
+	db.SetBlobStore(store)
+	first := ochainsync.Tip{Point: ocommon.NewPoint(300, firstHash)}
+	second := ochainsync.Tip{Point: ocommon.NewPoint(301, secondHash)}
+
+	view, ok := ls.LocalTipPraosView(first)
+	require.True(t, ok)
+	require.NotEmpty(t, view.Issuer)
+	require.NotEmpty(t, view.TieBreakVRF)
+	originalIssuer := view.Issuer[0]
+	originalVRF := view.TieBreakVRF[0]
+	view.Issuer[0] = 0xff
+	view.TieBreakVRF[0] = 0xff
+	view, ok = ls.LocalTipPraosView(first)
+	require.True(t, ok)
+	require.Equal(t, originalIssuer, view.Issuer[0])
+	require.Equal(t, originalVRF, view.TieBreakVRF[0])
+	require.EqualValues(t, 1, store.reads.Load())
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, ok = ls.localTipPraosViewOK(cancelled, first)
+	require.False(t, ok)
+
+	ls.tip.Store(&tipSnapshot{generation: 1})
+	_, ok = ls.LocalTipPraosView(first)
+	require.True(t, ok)
+	require.EqualValues(t, 2, store.reads.Load())
+	_, ok = ls.LocalTipPraosView(second)
+	require.True(t, ok)
+	require.EqualValues(t, 3, store.reads.Load())
+	_, ok = ls.LocalTipPraosView(first)
+	require.True(t, ok)
+	require.EqualValues(t, 3, store.reads.Load())
+
+	var workers sync.WaitGroup
+	var failures atomic.Int64
+	for i := range 16 {
+		workers.Go(func() {
+			for j := range 100 {
+				tip := first
+				if (i+j)&1 != 0 {
+					tip = second
+				}
+				view, ok := ls.LocalTipPraosView(tip)
+				if !ok || len(view.Issuer) == 0 {
+					failures.Add(1)
+					return
+				}
+				view.Issuer[0] = 0xff
+			}
+		})
+	}
+	workers.Wait()
+	require.Zero(t, failures.Load())
+	require.EqualValues(t, 3, store.reads.Load())
+}
+
 // TestCompareIncomingHeaderToLocalTip_Dijkstra exercises the actual
 // chain-selection caller (ledger/chainsync.go's compareIncomingHeaderToLocalTip,
 // the mechanism identified as reachable from

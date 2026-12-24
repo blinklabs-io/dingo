@@ -43,6 +43,7 @@ import (
 	"github.com/blinklabs-io/dingo/chainselection"
 	"github.com/blinklabs-io/dingo/config/cardano"
 	nodeconsensus "github.com/blinklabs-io/dingo/consensus"
+	"github.com/blinklabs-io/dingo/consensus/praos"
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/ledgerdb/dbadapter"
@@ -1579,6 +1580,19 @@ type tipSnapshot struct {
 	currentTipBlockNonce []byte
 }
 
+// A cached view is tied to one tip publication. A rollback or any other
+// publication makes the next lookup read storage again.
+type localTipPraosViewCacheEntry struct {
+	snapshot *tipSnapshot
+	hash     []byte
+	view     praos.PraosTiebreakerView
+}
+
+type localTipPraosViewCache struct {
+	newest   localTipPraosViewCacheEntry
+	previous localTipPraosViewCacheEntry
+}
+
 type blockDecodePipeline interface {
 	Start(context.Context) error
 	Stop(context.Context) error
@@ -1591,6 +1605,7 @@ type blockDecodePipeline interface {
 }
 
 type LedgerState struct {
+	localTipPraosViewCache atomic.Pointer[localTipPraosViewCache]
 	// A single successful-decode receipt retains only a manifest hash. Count
 	// readers still reload and hash every body before reusing that proof.
 	certifiedClosureReceipt atomic.Pointer[lcommon.Blake2b256]
