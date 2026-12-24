@@ -705,6 +705,16 @@ func TestBuildBlockReusesDecodedCandidateWithoutChangingBytes(t *testing.T) {
 	require.NoError(t, err)
 	require.Same(t, decoded, validator.seen)
 	require.Equal(t, baseline, encoded)
+	cloned := cloneMempoolTransactions([]MempoolTransaction{tx})
+	require.NotSame(t, &tx.Cbor[0], &cloned[0].Cbor[0])
+	validator = &mockTxValidator{}
+	builder = setupCredentialValidationBuilder(t, credentials)
+	builder.txValidator = validator
+	builder.mempool = &mockMempool{transactions: cloned}
+	_, encoded, err = builder.BuildBlock(context.Background(), 1001, 0)
+	require.NoError(t, err)
+	require.Same(t, decoded, validator.seen)
+	require.Equal(t, baseline, encoded)
 	other := bodyBudgetTransaction(t, eraConway, 1, true)
 	tx.Decoded, err = decodeMempoolTx(other)
 	require.NoError(t, err)
