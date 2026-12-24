@@ -127,7 +127,10 @@ func TestValidateSnapshotAllocations(t *testing.T) {
 		}
 	})
 	if allocations > 6500 {
-		t.Fatalf("snapshot validation allocated %.0f times, want at most 6500", allocations)
+		t.Fatalf(
+			"snapshot validation allocated %.0f times, want at most 6500",
+			allocations,
+		)
 	}
 }
 
@@ -144,8 +147,11 @@ func TestApplyPoolMemberRewardsAllocations(t *testing.T) {
 			panic(err)
 		}
 	})
-	if allocations > 50 {
-		t.Fatalf("pool member rewards allocated %.0f times, want at most 50", allocations)
+	if allocations > 30 {
+		t.Fatalf(
+			"pool member rewards allocated %.0f times, want at most 30",
+			allocations,
+		)
 	}
 }
 
