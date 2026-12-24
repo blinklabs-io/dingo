@@ -22,6 +22,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math/big"
 	"strconv"
 	"testing"
 	"time"
@@ -132,8 +133,8 @@ func seedLegacyAssetUtxosWithoutAddress(
 		binary.BigEndian.PutUint64(txID[24:], uint64(i+1))
 		result, err := metadataTxn.Exec(`
 INSERT INTO utxo (
-    tx_id, added_slot, deleted_slot, amount, output_idx, payment_script
-) VALUES (?, 1, 0, '1', 0, FALSE)`, testutil.TransactionID(t, metadataTxn, txID))
+    tx_id, added_slot, amount, output_idx, payment_script
+) VALUES (?, 1, '1', 0, FALSE)`, testutil.TransactionID(t, metadataTxn, txID))
 		require.NoError(t, err)
 		utxoID, err := result.LastInsertId()
 		require.NoError(t, err)
@@ -265,11 +266,11 @@ INSERT INTO "transaction" (hash, slot, block_index) VALUES (?, 20, 0)`,
 			)
 			require.NoError(t, err)
 			_, err = raw.Exec(`
-UPDATE utxo SET deleted_slot = 20, spent_at_tx_id = (SELECT id FROM "transaction" WHERE hash = ?)`, spenderHash)
+INSERT INTO utxo_spend (utxo_id, spender_tx_id, slot)
+SELECT id, (SELECT id FROM "transaction" WHERE hash = ?), 20 FROM utxo`, spenderHash)
 			require.NoError(t, err)
 
 			if tc.metadataOnly {
-				db.cborCache = nil
 				txn := NewMetadataOnlyTxn(t.Context(), db, true)
 				t.Cleanup(txn.Release)
 				err = db.TransactionsDeleteRolledback(t.Context(), 10, txn)
@@ -289,7 +290,7 @@ UPDATE utxo SET deleted_slot = 20, spent_at_tx_id = (SELECT id FROM "transaction
 				var addressRows int
 				var transactionRows int
 				require.NoError(t, raw.QueryRow(
-					`SELECT deleted_slot FROM utxo`,
+					`SELECT COALESCE(MAX(slot), 0) FROM utxo_spend`,
 				).Scan(&deletedSlot))
 				assert.Equal(t, uint64(20), deletedSlot)
 				require.NoError(t, raw.QueryRow(
@@ -307,7 +308,7 @@ UPDATE utxo SET deleted_slot = 20, spent_at_tx_id = (SELECT id FROM "transaction
 			var deletedSlot uint64
 			var addressRows int
 			require.NoError(t, raw.QueryRow(
-				`SELECT deleted_slot FROM utxo`,
+				`SELECT COALESCE(MAX(slot), 0) FROM utxo_spend`,
 			).Scan(&deletedSlot))
 			require.Zero(t, deletedSlot)
 			require.NoError(t, raw.QueryRow(
@@ -499,8 +500,8 @@ INSERT INTO "transaction" (
 	_, err = raw.Exec(`
 INSERT INTO utxo (
     tx_id, payment_key_id, staking_key_id, credential_tag,
-    added_slot, deleted_slot, amount, output_idx, payment_script
-) VALUES (?, ?, ?, ?, ?, 0, ?, ?, FALSE)`,
+    added_slot, amount, output_idx, payment_script
+) VALUES (?, ?, ?, ?, ?, ?, ?, FALSE)`,
 		txID,
 		testutil.CredentialID(t, raw, paymentKey),
 		testutil.CredentialID(t, raw, row.StakingKey),
@@ -536,6 +537,7 @@ INSERT INTO address_transaction (
 			encoded,
 		)
 	}))
+	testutil.StampUtxoCreatedPositions(t, raw)
 	return row
 }
 
@@ -610,7 +612,7 @@ func TestHistoricalAddressBalanceUsesExactIdentityAndSlot(t *testing.T) {
 	seedExactAddressUtxo(t, db, raw, enterprise, 10, 0x44)
 	second := seedExactAddressUtxo(t, db, raw, enterprise, 11, 0x45)
 	seedExactAddressUtxo(t, db, raw, base, 9, 0x46)
-	_, err = raw.Exec(`UPDATE utxo SET deleted_slot = 12 WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?)`, second.TxId)
+	_, err = raw.Exec(`INSERT INTO utxo_spend (utxo_id, slot) SELECT id, 12 FROM utxo WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?)`, second.TxId)
 	require.NoError(t, err)
 	require.NoError(t, db.SetSyncState(utxoAddressBackfillSyncKey, "", nil))
 	require.NoError(t, db.backfillUtxoAddresses(context.Background()))
@@ -649,8 +651,8 @@ func TestHistoricalAddressBalanceAggregatesLargeResultSet(t *testing.T) {
 		txID := make([]byte, 32)
 		binary.BigEndian.PutUint64(txID[24:], uint64(i))
 		result, err := txn.Exec(`
-INSERT INTO utxo (tx_id, added_slot, deleted_slot, amount, output_idx, payment_script)
-VALUES (?, 1, 0, '1', 0, FALSE)`, testutil.TransactionID(t, txn, txID))
+INSERT INTO utxo (tx_id, added_slot, amount, output_idx, payment_script)
+VALUES (?, 1, '1', 0, FALSE)`, testutil.TransactionID(t, txn, txID))
 		require.NoError(t, err)
 		utxoID, err := result.LastInsertId()
 		require.NoError(t, err)
@@ -680,8 +682,35 @@ VALUES (?, 1, 0, '1', 0, FALSE)`, testutil.TransactionID(t, txn, txID))
 	require.Equal(t, []models.AssetBalance{{
 		PolicyId: bytes.Repeat([]byte{0x48}, 28),
 		Name:     []byte{0x01},
-		Amount:   5,
+		Amount:   big.NewInt(5),
 	}}, got.Assets)
+}
+
+// TestCurrentAddressBalanceRequiresAddressIndex covers the gate that keeps the
+// current balance off utxo_address while that index does not hold every
+// output: a core-mode store, and an API-mode store whose backfill has not
+// finished.
+func TestCurrentAddressBalanceRequiresAddressIndex(t *testing.T) {
+	t.Parallel()
+
+	addr, err := lcommon.NewAddressFromParts(
+		lcommon.AddressTypeKeyNone,
+		lcommon.AddressNetworkTestnet,
+		bytes.Repeat([]byte{0x5a}, lcommon.AddressHashSize),
+		nil,
+	)
+	require.NoError(t, err)
+
+	core := openTestDBWithStorageMode(t, types.StorageModeCore)
+	_, _, err = core.UtxoBalanceByExactAddress(t.Context(), addr)
+	require.ErrorIs(t, err, models.ErrExactAddressIndexIncomplete, "core")
+
+	api := openTestDBWithStorageMode(t, types.StorageModeAPI)
+	require.NoError(t, api.SetSyncState(utxoAddressBackfillSyncKey, "", nil))
+	_, _, err = api.UtxoBalanceByExactAddress(t.Context(), addr)
+	require.ErrorIs(
+		t, err, models.ErrExactAddressIndexIncomplete, "backfill unfinished",
+	)
 }
 
 func TestHistoricalAddressBalanceEnforcesAssetRowLimit(t *testing.T) {
@@ -691,8 +720,8 @@ func TestHistoricalAddressBalanceEnforcesAssetRowLimit(t *testing.T) {
 	raw := rawSQLiteMetadataFixture(t, db)
 	address := []byte("addr_test1_asset_budget")
 	result, err := raw.Exec(`
-INSERT INTO utxo (tx_id, added_slot, deleted_slot, amount, output_idx, payment_script)
-VALUES (?, 1, 0, '1', 0, FALSE)`,
+INSERT INTO utxo (tx_id, added_slot, amount, output_idx, payment_script)
+VALUES (?, 1, '1', 0, FALSE)`,
 		testutil.TransactionID(t, raw, bytes.Repeat([]byte{0x49}, 32)))
 	require.NoError(t, err)
 	utxoID, err := result.LastInsertId()
@@ -958,7 +987,8 @@ INSERT INTO "transaction" (
 	)
 	require.NoError(t, err)
 	_, err = raw.Exec(`
-UPDATE utxo SET spent_at_tx_id = (SELECT id FROM "transaction" WHERE hash = ?), deleted_slot = 30 WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?)`,
+INSERT INTO utxo_spend (utxo_id, spender_tx_id, slot)
+SELECT id, (SELECT id FROM "transaction" WHERE hash = ?), 30 FROM utxo WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?)`,
 		spenderHash,
 		enterpriseUtxo.TxId,
 	)
@@ -1116,8 +1146,8 @@ func TestUtxosWithHistoryExactAddressHasNoTotalCandidateCap(t *testing.T) {
 			if _, err := metadataTxn.Exec(`
 INSERT INTO utxo (
     tx_id, payment_key_id, staking_key_id, credential_tag,
-    added_slot, deleted_slot, amount, output_idx, payment_script
-) VALUES (?, ?, NULL, 0, ?, 0, '1000000', 0, FALSE)`,
+    added_slot, amount, output_idx, payment_script
+) VALUES (?, ?, NULL, 0, ?, '1000000', 0, FALSE)`,
 				testutil.TransactionID(t, metadataTxn, txHash),
 				testutil.CredentialID(t, metadataTxn, payment),
 				slot,
@@ -1133,6 +1163,7 @@ INSERT INTO utxo (
 				return err
 			}
 		}
+		testutil.StampUtxoCreatedPositions(t, metadataTxn)
 		return metadataTxn.Commit()
 	}))
 
@@ -1607,8 +1638,8 @@ func seedExactAddressImportedUtxo(
 	_, err := raw.Exec(`
 INSERT INTO utxo (
     tx_id, payment_key_id, staking_key_id, credential_tag,
-    added_slot, deleted_slot, amount, output_idx, payment_script
-) VALUES (?, ?, ?, 0, ?, 0, ?, ?, FALSE)`,
+    added_slot, amount, output_idx, payment_script
+) VALUES (?, ?, ?, 0, ?, ?, ?, FALSE)`,
 		testutil.TransactionID(t, raw, txHash),
 		testutil.CredentialID(t, raw, paymentKey),
 		testutil.CredentialID(t, raw, stakingKey),
@@ -1903,8 +1934,8 @@ INSERT INTO "transaction" (
 			if _, err := raw.Exec(`
 INSERT INTO utxo (
     tx_id, payment_key_id, staking_key_id, credential_tag,
-    added_slot, deleted_slot, amount, output_idx, payment_script
-) VALUES (?, ?, ?, 0, ?, 0, ?, 0, FALSE)`,
+    added_slot, amount, output_idx, payment_script
+) VALUES (?, ?, ?, 0, ?, ?, 0, FALSE)`,
 				txID,
 				testutil.CredentialID(t, raw, paymentKey),
 				testutil.CredentialID(t, raw, stakingKey), uint64(i+1),
@@ -2741,7 +2772,8 @@ INSERT INTO "transaction" (hash, slot, valid) VALUES (?, 10, TRUE)`,
 				consumerHash)
 			require.NoError(t, err)
 			_, err = raw.Exec(`
-UPDATE utxo SET deleted_slot = 10, spent_at_tx_id = (SELECT id FROM "transaction" WHERE hash = ?)`, consumerHash)
+INSERT INTO utxo_spend (utxo_id, spender_tx_id, slot)
+SELECT id, (SELECT id FROM "transaction" WHERE hash = ?), 10 FROM utxo`, consumerHash)
 			require.NoError(t, err)
 
 			err = db.Transaction(context.Background(), true).Do(func(txn *Txn) error {
@@ -2756,7 +2788,7 @@ UPDATE utxo SET deleted_slot = 10, spent_at_tx_id = (SELECT id FROM "transaction
 				require.Error(t, err)
 				var deletedSlot uint64
 				require.NoError(t, raw.QueryRow(
-					`SELECT deleted_slot FROM utxo`,
+					`SELECT COALESCE(MAX(slot), 0) FROM utxo_spend`,
 				).Scan(&deletedSlot))
 				require.Equal(t, uint64(10), deletedSlot)
 				var txCount int
@@ -2775,7 +2807,7 @@ JOIN address a ON a.id = ua.address_id`,
 			require.Equal(t, wantAddress, string(gotAddress))
 			var deletedSlot uint64
 			require.NoError(t, raw.QueryRow(
-				`SELECT deleted_slot FROM utxo`,
+				`SELECT COALESCE(MAX(slot), 0) FROM utxo_spend`,
 			).Scan(&deletedSlot))
 			require.Zero(t, deletedSlot)
 		})

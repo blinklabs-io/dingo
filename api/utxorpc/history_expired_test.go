@@ -89,7 +89,7 @@ func (l *expiredHistoryLedger) GetChainFromPointContext(
 	return nil, l.expired
 }
 
-func (l *expiredHistoryLedger) GetIntersectPoint(
+func (l *expiredHistoryLedger) GetFirstIntersectPoint(
 	_ context.Context,
 	points []ocommon.Point,
 ) (*ocommon.Point, error) {
@@ -446,7 +446,7 @@ func TestWatchTxRollbackUndo_ExpiredHistoryNamesOldestRetainedSlot(
 				t.Context(),
 				expiredHash(),
 				ocommon.NewPoint(5, bytes.Repeat([]byte{0xcc}, 32)),
-				func(lcommon.Transaction) bool { return true },
+				nil,
 			)
 			requireHistoryExpired(t, err)
 			require.ErrorContains(t, err, "oldest retained slot=777")

@@ -175,27 +175,20 @@ func (s *Store) rollbackContentRows(
 
 // datumNamedByOutput reports whether an output names a datum row by id. A
 // spent output still reports its datum hash, so it counts as well as a live
-// one. idx_utxo_live_datum_hash serves the live lookup; a spent output is
-// found by a scan of utxo, of the same order as the carrier lookup that
-// precedes it, and paid only for a datum row no live output names.
+// one. idx_utxo_datum_hash holds every output that names a datum, spent or
+// live, so one lookup by id answers both.
 func datumNamedByOutput(
 	ctx context.Context,
 	db queryer,
 	id int64,
 ) (bool, error) {
 	var named bool
-	for _, query := range []string{
-		"SELECT EXISTS (SELECT 1 FROM utxo WHERE datum_id = ? AND deleted_slot = 0)",
-		"SELECT EXISTS (SELECT 1 FROM utxo WHERE datum_id = ?)",
-	} {
-		if err := db.QueryRowContext(ctx, query, id).Scan(&named); err != nil {
-			return false, err
-		}
-		if named {
-			return true, nil
-		}
+	if err := db.QueryRowContext(
+		ctx, "SELECT EXISTS (SELECT 1 FROM utxo WHERE datum_id = ?)", id,
+	).Scan(&named); err != nil {
+		return false, err
 	}
-	return false, nil
+	return named, nil
 }
 
 type carrierMarker struct {

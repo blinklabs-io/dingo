@@ -15,24 +15,28 @@
 package blob
 
 import (
-	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
 
-func TestWriteNamespaceReportsPublishedMarkerAfterSyncFailure(t *testing.T) {
-	wantErr := errors.New("injected namespace sync failure")
-	originalSync := syncNamespaceDir
-	syncNamespaceDir = func(string) error { return wantErr }
-	t.Cleanup(func() { syncNamespaceDir = originalSync })
-
-	dir := t.TempDir()
+func TestNamespaceReportsPublishedMarkerAfterSyncFailure(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	dir := filepath.Join(base, "active")
+	moved := filepath.Join(base, "moved")
 	namespace := "0123456789abcdef0123456789abcdef"
-	err := WriteNamespace(dir, namespace)
-	require.ErrorIs(t, err, wantErr)
+	require.NoError(t, WriteNamespace(dir, namespace))
+	// The marker has been installed. If the directory moves out from under
+	// a publisher before the directory sync, its failed confirmation must
+	// still report that the marker was installed.
+	require.NoError(t, os.Rename(dir, moved))
+	err := syncPublishedNamespace(dir)
+	require.ErrorIs(t, err, os.ErrNotExist)
 	require.True(t, NamespacePublished(err))
-	got, readErr := ReadNamespace(dir)
+	got, readErr := ReadNamespace(moved)
 	require.NoError(t, readErr)
 	require.Equal(t, namespace, got)
 }

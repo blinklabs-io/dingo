@@ -32,8 +32,10 @@ import (
 	"connectrpc.com/connect"
 	eventv1alpha1 "github.com/blinklabs-io/bark/proto/v1alpha1/event"
 	eventconnect "github.com/blinklabs-io/bark/proto/v1alpha1/event/eventv1alpha1connect"
-	"github.com/blinklabs-io/dingo/event"
 	"github.com/stretchr/testify/require"
+
+	"github.com/blinklabs-io/dingo/event"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 )
 
 // remoteCollector records the RemoteEvents that reach a node's EventBus.
@@ -100,7 +102,7 @@ func TestRemoteEventsRepublishWithSourceAndSurviveDisconnect(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, remote.Start(context.Background()))
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), eventTestWait)
 		defer cancel()
 		require.NoError(t, remote.Stop(ctx))
 	})
@@ -109,13 +111,13 @@ func TestRemoteEventsRepublishWithSourceAndSurviveDisconnect(t *testing.T) {
 	nodeA.publishChurn("a:1")
 	nodeA.publishChurn("b:1")
 	require.Eventually(t, func() bool { return collected.count() == 2 },
-		5*time.Second, 5*time.Millisecond)
+		eventTestWait, 5*time.Millisecond)
 
 	nodeA.srv.CloseClientConnections()
 	nodeA.publishChurn("c:1")
 	nodeA.publishChurn("d:1")
 	require.Eventually(t, func() bool { return collected.count() == 4 },
-		10*time.Second, 5*time.Millisecond)
+		eventTestWait, 5*time.Millisecond)
 
 	require.Equal(t,
 		[]string{"a:1", "b:1", "c:1", "d:1"}, collected.addresses(t))
@@ -152,6 +154,36 @@ func TestNewRemoteEventsRejectsBadSources(t *testing.T) {
 		EventBus: bus, NodeID: "n", Sources: []RemoteEventSource{good},
 	})
 	require.NoError(t, err)
+}
+
+// TestNewRemoteEventsErrorOmitsSourceURL covers a rejected source whose URL
+// carries credentials: the error names the source, not its URL.
+func TestNewRemoteEventsErrorOmitsSourceURL(t *testing.T) {
+	t.Parallel()
+	bus := event.NewEventBus(nil, nil)
+	t.Cleanup(bus.Close)
+	const (
+		user   = "SENTINEL-EVENT-USER"
+		secret = "SENTINEL-EVENT-SECRET"
+	)
+	for name, raw := range map[string]string{
+		"scheme":       "ftp://" + user + ":" + secret + "@host",
+		"schemeless":   user + ":" + secret + "@host/events",
+		"slash in pwd": "ftp://" + user + ":70000/x@host",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			_, err := NewRemoteEvents(RemoteEventsConfig{
+				EventBus: bus, NodeID: "n",
+				Sources: []RemoteEventSource{{Name: "a", URL: raw}},
+			})
+			require.Error(t, err)
+			message := strings.ToLower(err.Error())
+			require.NotContains(t, message, strings.ToLower(user))
+			require.NotContains(t, message, strings.ToLower(secret))
+			require.NotContains(t, message, "70000")
+		})
+	}
 }
 
 // gateTransport counts requests and can refuse them, which holds a
@@ -268,7 +300,7 @@ func startRemote(
 	require.NoError(t, err)
 	require.NoError(t, remote.Start(context.Background()))
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), eventTestWait)
 		defer cancel()
 		require.NoError(t, remote.Stop(ctx))
 	})
@@ -299,17 +331,17 @@ func TestRemoteEventsResumeBufferedEventsAfterSourceRestart(t *testing.T) {
 
 	oldRun.publishChurn("old:1")
 	require.Eventually(t, func() bool { return collected.count() == 1 },
-		5*time.Second, 5*time.Millisecond)
+		eventTestWait, 5*time.Millisecond)
 	newRun.publishChurn("new:1")
 	newRun.publishChurn("new:2")
 	require.Eventually(t, func() bool { return eventPosition(newRun.hub) == 2 },
-		5*time.Second, 5*time.Millisecond)
+		eventTestWait, 5*time.Millisecond)
 
 	service.use(newRun)
 	oldRun.hub.close()
 	oldRun.srv.CloseClientConnections()
 	require.Eventually(t, func() bool { return collected.count() == 3 },
-		10*time.Second, 5*time.Millisecond)
+		eventTestWait, 5*time.Millisecond)
 	require.Equal(t,
 		[]string{"old:1", "new:1", "new:2"},
 		collected.addresses(t),
@@ -334,11 +366,11 @@ func TestRemoteEventsKeepInitialPositionAcrossReconnect(t *testing.T) {
 	source.publishChurn("a:1")
 	source.publishChurn("b:1")
 	require.Eventually(t, func() bool { return eventPosition(source.hub) == 2 },
-		5*time.Second, 5*time.Millisecond)
+		eventTestWait, 5*time.Millisecond)
 	gate.blocked.Store(false)
 
 	require.Eventually(t, func() bool { return collected.count() == 2 },
-		10*time.Second, 5*time.Millisecond)
+		eventTestWait, 5*time.Millisecond)
 	require.Equal(t, []string{"a:1", "b:1"}, collected.addresses(t))
 }
 
@@ -363,7 +395,7 @@ func TestRemoteEventsCarryRunAcrossOuterRetry(t *testing.T) {
 	case cursor := <-service.resumed:
 		require.Equal(t, "run-1", cursor.runID)
 		require.Equal(t, uint64(1), cursor.sequence)
-	case <-time.After(5 * time.Second):
+	case <-time.After(eventTestWait):
 		t.Fatal("remote source did not retry after the terminal response")
 	}
 }
@@ -387,7 +419,7 @@ func TestRemoteEventsRestartFromHeadWhenPositionIsGone(t *testing.T) {
 	nodeA.publishChurn("a:1")
 	nodeA.publishChurn("b:1")
 	require.Eventually(t, func() bool { return collected.count() == 2 },
-		5*time.Second, 5*time.Millisecond)
+		eventTestWait, 5*time.Millisecond)
 
 	gate.blocked.Store(true)
 	nodeA.srv.CloseClientConnections()
@@ -397,7 +429,7 @@ func TestRemoteEventsRestartFromHeadWhenPositionIsGone(t *testing.T) {
 	}
 	require.Eventually(t, func() bool {
 		return eventPosition(nodeA.hub) == 6
-	}, 5*time.Second, 5*time.Millisecond)
+	}, eventTestWait, 5*time.Millisecond)
 	gate.blocked.Store(false)
 
 	// Published until one arrives: the subscription may still be
@@ -405,7 +437,7 @@ func TestRemoteEventsRestartFromHeadWhenPositionIsGone(t *testing.T) {
 	require.Eventually(t, func() bool {
 		nodeA.publishChurn("z:1")
 		return collected.has(t, "z:1")
-	}, 10*time.Second, 20*time.Millisecond)
+	}, eventTestWait, 20*time.Millisecond)
 	for _, lost := range []string{"c:1", "d:1", "e:1", "f:1"} {
 		require.False(t, collected.has(t, lost), lost)
 	}
@@ -425,7 +457,7 @@ func TestRemoteEventsKeepRetryingAfterTerminalError(t *testing.T) {
 	})
 	require.Eventually(t, func() bool {
 		return gate.calls.Load() >= 3
-	}, 5*time.Second, 5*time.Millisecond)
+	}, eventTestWait, 5*time.Millisecond)
 }
 
 // syncBuffer is a log sink the source goroutines can write while the test
@@ -470,14 +502,14 @@ func TestRemoteEventsLogUnreachableSourceOncePerOutage(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, remote.Start(context.Background()))
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), eventTestWait)
 		defer cancel()
 		require.NoError(t, remote.Stop(ctx))
 	})
 
 	require.Eventually(t, func() bool {
 		return gate.calls.Load() >= 3
-	}, 5*time.Second, 5*time.Millisecond)
+	}, eventTestWait, 5*time.Millisecond)
 	require.Equal(t, 1, logs.count("remote event source unreachable"))
 
 	gate.blocked.Store(false)
@@ -485,7 +517,7 @@ func TestRemoteEventsLogUnreachableSourceOncePerOutage(t *testing.T) {
 	require.Eventually(t, func() bool {
 		nodeA.publishChurn("a:1")
 		return logs.count("remote event source reachable again") == 1
-	}, 5*time.Second, 20*time.Millisecond)
+	}, eventTestWait, 20*time.Millisecond)
 	require.Equal(t, 1, logs.count("remote event source unreachable"))
 }
 
@@ -496,6 +528,7 @@ func TestRemoteEventsRefuseOversizedMessage(t *testing.T) {
 	t.Parallel()
 	const maxMessage = 64 << 10
 	nodeA := newEventFixture(t, nil, false)
+	gate := &gateTransport{next: nodeA.srv.Client().Transport}
 	busB := event.NewEventBus(nil, nil)
 	t.Cleanup(busB.Close)
 	got := newRemoteCollector(busB)
@@ -505,7 +538,7 @@ func TestRemoteEventsRefuseOversizedMessage(t *testing.T) {
 		EventBus:        busB,
 		NodeID:          "node-b",
 		Sources:         []RemoteEventSource{{Name: "a", URL: nodeA.srv.URL}},
-		HTTPClient:      nodeA.srv.Client(),
+		HTTPClient:      &http.Client{Transport: gate},
 		InitialBackoff:  10 * time.Millisecond,
 		MaxBackoff:      20 * time.Millisecond,
 		maxMessageBytes: maxMessage,
@@ -513,7 +546,7 @@ func TestRemoteEventsRefuseOversizedMessage(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, remote.Start(context.Background()))
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), eventTestWait)
 		defer cancel()
 		require.NoError(t, remote.Stop(ctx))
 	})
@@ -521,8 +554,16 @@ func TestRemoteEventsRefuseOversizedMessage(t *testing.T) {
 	waitActive(t, nodeA, 1)
 	nodeA.publishChurn(strings.Repeat("a", maxMessage+1))
 	require.Eventually(t, func() bool {
-		return logs.count("remote event source stream refused") == 1
-	}, 5*time.Second, 5*time.Millisecond)
+		return logs.count("remote event source stream refused") >= 1
+	}, eventTestWait, time.Millisecond)
+	// The client retries the refused stream and is refused again each time;
+	// the warning is not repeated, though every retry first receives the
+	// source's ready response. Each retry is a new request, so the count is
+	// read only once several have been made.
+	require.Eventually(t, func() bool {
+		return gate.calls.Load() >= 4
+	}, eventTestWait, time.Millisecond)
+	require.Equal(t, 1, logs.count("remote event source stream refused"))
 	require.Zero(t, got.count())
 }
 
@@ -565,7 +606,9 @@ func TestRemoteEventsKeepRedirectsOnSourceOrigin(t *testing.T) {
 	require.True(t, ok)
 	// The default client speaks h2c to plaintext sources; the test servers
 	// speak HTTP/1.1, so only the redirect policy is kept.
-	client = &http.Client{CheckRedirect: client.CheckRedirect}
+	redirects := client.CheckRedirect
+	client = testutil.NewHTTPClient(t)
+	client.CheckRedirect = redirects
 
 	resp, err := client.Get(source.URL + "/to-same")
 	require.NoError(t, err)

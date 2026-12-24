@@ -25,6 +25,7 @@ import (
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/ledger/leios"
+	hostplugin "github.com/blinklabs-io/dingo/plugin"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -102,12 +103,26 @@ func (n *Node) ledgerStateConfigBase() ledger.LedgerStateConfig {
 			n.config.network,
 			n.config.networkMagic,
 		),
+		DijkstraBlsKeyEncoding: cardano.DijkstraPoolBlsKeyEncoding(
+			n.config.cardanoNodeConfig,
+			n.config.network,
+			n.config.networkMagic,
+		),
+		DijkstraHeaderHashEncoding: cardano.DijkstraBlockHeaderHashEncoding(
+			n.config.cardanoNodeConfig,
+			n.config.network,
+			n.config.networkMagic,
+		),
 		PromRegistry:       n.config.promRegistry,
 		ValidateHistorical: n.config.validateHistorical,
-		EnableDijkstra:     n.config.experimentalDijkstraEnabled(),
-		WarmGenesisStake:   n.config.leiosRuntimeEnabled(),
-		LeiosStorage:       n.config.leiosRuntimeEnabled(),
-		StartInDijkstra:    n.config.startEra.IsDijkstra(),
+		// The configured capacity, which a quorum-gated Leios mempool can
+		// grow to.
+		MempoolCapacity: pluginInt64(
+			n.config.pluginSelections[hostplugin.CapabilityMempool].Config["capacity"],
+		),
+		EnableDijkstra:  n.config.experimentalDijkstraEnabled(),
+		LeiosStorage:    n.config.leiosRuntimeEnabled(),
+		StartInDijkstra: n.config.startEra.IsDijkstra(),
 		// Parallel block-decode pipeline for the chainsync replay loop
 		// (phase 1 of the pipeline). Not consensus-affecting; off by default.
 		BlockPipelineEnabled: n.config.blockPipelineEnabled,
@@ -153,12 +168,13 @@ func (n *Node) ledgerStateConfigBase() ledger.LedgerStateConfig {
 		EndorserBlockValidation: func(
 			ebHash []byte,
 			ebSlot uint64,
+			basis []byte,
 		) ledger.EndorserBlockValidationStatus {
 			o := n.ouroboros()
 			if o == nil {
 				return ledger.EndorserBlockValidationUnknown
 			}
-			return o.EndorserBlockValidation(ebHash, ebSlot)
+			return o.EndorserBlockValidation(ebHash, ebSlot, basis)
 		},
 		// Actively fetches a referenced endorser block by point and caches
 		// it. Used during historical catch-up: the prototype relay serves
@@ -198,6 +214,20 @@ func (n *Node) ledgerStateConfigBase() ledger.LedgerStateConfig {
 				ledger.LeiosEndorserBlockBasisHash(header),
 			)
 		},
+		ValidateAvailableLeiosAnnouncement: func(
+			ctx context.Context,
+			header lcommon.BlockHeader,
+		) error {
+			o := n.ouroboros()
+			if o == nil {
+				return errOuroborosNotStarted
+			}
+			return o.ValidateAvailableLeiosEndorserBlockForHeader(
+				ctx,
+				header,
+				ledger.LeiosEndorserBlockBasisHash(header),
+			)
+		},
 		LeiosAnnouncementAtTip: func(lcommon.BlockHeader) {
 			if o := n.ouroboros(); o != nil {
 				o.RetryLeiosEndorserBlockValidations()
@@ -224,14 +254,14 @@ func (n *Node) ledgerStateConfigBase() ledger.LedgerStateConfig {
 			if voteManager == nil {
 				return errors.New("leios vote manager is unavailable")
 			}
-			message := leios.PrototypeVoteMessageBytes(
+			messages := leios.PrototypeCertificateMessages(
 				lcommon.Blake2b256(announcingBlockHash),
 			)
 			err := voteManager.ValidateDijkstraCertificate(
 				epoch,
 				signers,
 				aggregatedSignature,
-				message,
+				messages...,
 			)
 			if errors.Is(err, leios.ErrInvalidCertificate) {
 				return fmt.Errorf(
@@ -242,13 +272,11 @@ func (n *Node) ledgerStateConfigBase() ledger.LedgerStateConfig {
 			}
 			return err
 		},
-		// GetStakePoolState is not part of released nodes' query set, so it
-		// is answered only on the Leios prototype network, identified
-		// strictly.
+		// GetStakePoolState is answered only on the Leios prototype network,
+		// identified strictly.
 		StakePoolStateQuery: n.config.musashiPrototypeIdentity(),
-		// GetLeiosCommittee is likewise a prototype extension, answered
-		// only on the Leios prototype network and only while a vote manager
-		// is running.
+		// GetLeiosCommittee is answered only on the Leios prototype network
+		// and only while a vote manager is running.
 		LeiosCommittee: n.leiosCommitteeQuery(),
 		// The Leios prototype's Dijkstra era runs Praos2, whose chain-dependent
 		// state has a ninth field. Gated on the strict prototype identity,
@@ -507,14 +535,28 @@ func (n *Node) leiosCommitteeQuery() func(
 		if err != nil {
 			return nil, leiosCommitteeQueryError(err)
 		}
-		// Never nil, so a committee with no seats is not read as absent.
-		out := make([]olocalstatequery.LeiosCommitteeSeat, 0, len(seats))
-		for _, seat := range seats {
-			out = append(out, olocalstatequery.LeiosCommitteeSeat{
-				Weight: seat.Weight,
-				VKey:   seat.PublicKey,
-			})
-		}
-		return out, nil
+		return leiosCommitteeReplySeats(seats), nil
 	}
+}
+
+// leiosCommitteeReplySeats maps the manager's seats to the query reply. A seat
+// with no resolved key keeps a nil VKey, which encodes as StrictMaybe Nothing;
+// an empty byte string would be rejected as a key of the wrong size.
+func leiosCommitteeReplySeats(
+	seats []leios.CommitteeSeat,
+) []olocalstatequery.LeiosCommitteeSeat {
+	// Never nil, so a committee with no seats is not read as absent.
+	out := make([]olocalstatequery.LeiosCommitteeSeat, 0, len(seats))
+	for _, seat := range seats {
+		var vkey []byte
+		if len(seat.PublicKey) > 0 {
+			vkey = seat.PublicKey
+		}
+		out = append(out, olocalstatequery.LeiosCommitteeSeat{
+			Weight: seat.Weight,
+			VKey:   vkey,
+			PoolId: seat.PoolKeyHash,
+		})
+	}
+	return out
 }

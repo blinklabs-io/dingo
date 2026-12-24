@@ -98,6 +98,10 @@ func (ls *LedgerState) epochLabNonce(
 	return cloneNonce(prevHash), nil
 }
 
+// canonicalBlockBeforeSlot returns the last block before slot on the canonical
+// chain. Its callers read only slot, hash, number, and previous hash, so a
+// block whose body history expiry has removed is returned from its retained
+// metadata with an empty Cbor.
 func (ls *LedgerState) canonicalBlockBeforeSlot(
 	ctx context.Context,
 	txn ledgerdb.Txn,
@@ -107,7 +111,7 @@ func (ls *LedgerState) canonicalBlockBeforeSlot(
 		return models.Block{}, errors.New("ledger state is nil")
 	}
 	if ls.chain != nil {
-		return ls.chain.BlockBeforeSlot(ctx, slot)
+		return ls.chain.RetainedBlockBeforeSlot(ctx, slot)
 	}
 	if ls.db == nil && txn == nil {
 		return models.Block{}, models.ErrBlockNotFound

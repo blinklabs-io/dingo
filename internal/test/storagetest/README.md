@@ -1,11 +1,9 @@
 # Storage Plugin Conformance Tests
 
-This package is a shared conformance suite for `blob.BlobStore` and
-`metadata.MetadataStore` implementations. Every storage plugin (`badger`,
-`aws`, `gcs` for blob; `sqlite`, `mysql`, `postgres` for metadata) runs the
-same suite against its own store instead of inventing its own CRUD test
-shape, so a change to one plugin's behavior that breaks the shared contract
-is caught the same way regardless of which plugin it happens in.
+This package provides shared conformance tests for `blob.BlobStore` and
+`metadata.MetadataStore` implementations. Badger and GCS run the blob
+conformance suite. SQLite, MySQL, and PostgreSQL run the metadata suite.
+The AWS plugin uses the shared cloud commit, prune, and restore tests.
 
 ## What the suite covers
 
@@ -53,7 +51,7 @@ implementation file it exercises:
 ```go
 func TestBlobStoreConformance(t *testing.T) {
     storagetest.RunBlobStoreConformance(t, func(t *testing.T) blob.BlobStore {
-        store, err := New(WithBucket(bucket))
+        store, err := NewWithOptions(WithBucket(bucket))
         require.NoError(t, err)
         require.NoError(t, store.Start())
         t.Cleanup(func() { require.NoError(t, store.Stop()) })

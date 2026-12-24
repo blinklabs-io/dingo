@@ -419,10 +419,12 @@ FROM account WHERE added_slot > ?`
 		}
 		add(account.tag, account.key, drepType, drep)
 	}
+	// The ledger's Credential Ord puts script hashes (tag 1) before key
+	// hashes (tag 0), then orders by hash.
 	for key := range ret {
 		slices.SortFunc(ret[key], func(a, b models.StakeCredentialRef) int {
 			if a.Tag != b.Tag {
-				return int(a.Tag) - int(b.Tag)
+				return int(b.Tag) - int(a.Tag)
 			}
 			return bytes.Compare(a.Key, b.Key)
 		})

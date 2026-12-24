@@ -15,6 +15,9 @@
 package ouroboros
 
 import (
+	"context"
+	"time"
+
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
@@ -34,6 +37,15 @@ type LeiosVoteHandler interface {
 	HandleLegacyVote(connKey string, vote lcommon.LeiosLegacyVote) error
 	HandlePrototypeVote(connKey string, vote lcommon.LeiosPrototypeVote) error
 	ObserveAnnouncement(slot uint64, rbHash, ebHash lcommon.Blake2b256)
+	// ObserveAnnouncementArrival records when a ranking-block header whose
+	// cryptography this node verified reached it on LeiosNotify, so the
+	// vote gate times L_hdr from the earliest authenticated arrival. It
+	// never arms a vote.
+	ObserveAnnouncementArrival(
+		slot uint64,
+		rbHash, ebHash lcommon.Blake2b256,
+		arrivedAt time.Time,
+	)
 	// NextVotes blocks until count votes not originating from connKey
 	// are available and returns exactly count votes. done aborts the
 	// wait (e.g. protocol shutdown).
@@ -53,4 +65,12 @@ type LeiosVoteHandler interface {
 	)
 	// RemoveConnection drops per-connection vote serving state.
 	RemoveConnection(connKey string)
+}
+
+// LeiosVoteValidationProvider optionally bounds background vote validation.
+// Synchronous certificate and ledger application validation do not use it.
+type LeiosVoteValidationProvider interface {
+	VoteValidationContext(context.Context, uint64, lcommon.Blake2b256) (
+		context.Context, context.CancelFunc, error,
+	)
 }

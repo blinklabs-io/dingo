@@ -95,7 +95,7 @@ func (s *Store) transactionIdentityIDs(
 		if _, ok := ids[string(hash)]; ok {
 			continue
 		}
-		id, err := insertIdentityRow(s.dialect.Name(), ops, hash)
+		id, _, err := insertIdentityRow(s.dialect.Name(), ops, hash)
 		if err != nil {
 			return nil, err
 		}

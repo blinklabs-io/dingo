@@ -107,14 +107,24 @@ func (startupLeiosEpochProvider) EpochForSlot(uint64) (uint64, error) {
 	return 5, nil
 }
 
+type startupLeiosSlotProvider uint64
+
+func (p startupLeiosSlotProvider) CurrentOrTipSlot() uint64 {
+	return uint64(p)
+}
+
 type startupLeiosParamsProvider struct{}
 
-func (startupLeiosParamsProvider) LeiosCommitteeParameters(uint64) (
-	uint16,
-	*big.Rat,
-	error,
-) {
-	return 900, big.NewRat(3, 4), nil
+func (startupLeiosParamsProvider) LeiosCommitteeSize(
+	uint64,
+) (uint16, error) {
+	return 900, nil
+}
+
+func (startupLeiosParamsProvider) LeiosQuorumThreshold(
+	uint64,
+) (*big.Rat, error) {
+	return big.NewRat(3, 4), nil
 }
 
 type startupLeiosKeyProvider struct{}
@@ -167,6 +177,7 @@ type startupLeiosReplayProvider struct {
 	keyCalls  int
 	poolHash  string
 	key       *lcommon.LeiosKey
+	slotOnset time.Time
 }
 
 func (p *startupLeiosReplayProvider) GetStakeDistribution(
@@ -175,12 +186,28 @@ func (p *startupLeiosReplayProvider) GetStakeDistribution(
 	return map[string]uint64{p.poolHash: 100}, 100, nil
 }
 
-func (p *startupLeiosReplayProvider) LeiosCommitteeParameters(uint64) (
-	uint16,
-	*big.Rat,
-	error,
-) {
-	return 1, big.NewRat(3, 4), nil
+func (p *startupLeiosReplayProvider) LeiosCommitteeSize(
+	uint64,
+) (uint16, error) {
+	return 1, nil
+}
+
+func (p *startupLeiosReplayProvider) LeiosQuorumThreshold(
+	uint64,
+) (*big.Rat, error) {
+	return big.NewRat(3, 4), nil
+}
+
+func (*startupLeiosReplayProvider) CurrentOrTipSlot() uint64 {
+	return 501
+}
+
+func (p *startupLeiosReplayProvider) SlotToTime(uint64) (time.Time, error) {
+	return p.slotOnset, nil
+}
+
+func (*startupLeiosReplayProvider) LeiosVotingParameters(uint64) (time.Duration, time.Duration, error) {
+	return 100 * time.Millisecond, 5 * time.Second, nil
 }
 
 func (p *startupLeiosReplayProvider) GetLeiosKeys(
@@ -209,9 +236,11 @@ func TestLeiosCommitteeParamsFromPParamsUsesDijkstraFields(t *testing.T) {
 		LeiosCommitteeSize:        900,
 		LeiosQuorumStakeThreshold: &cbor.Rat{Rat: big.NewRat(3, 4)},
 	}
-	size, tau, err := leiosCommitteeParamsFromPParams(pp)
+	size, err := leiosCommitteeSizeFromPParams(pp)
 	require.NoError(t, err)
 	assert.Equal(t, uint16(900), size)
+	tau, err := leiosQuorumThresholdFromPParams(pp)
+	require.NoError(t, err)
 	assert.Equal(t, 0, tau.Cmp(big.NewRat(3, 4)))
 }
 
@@ -330,11 +359,11 @@ func testLeiosPParamRat() cbor.Rat {
 func TestLeiosCommitteeParamsFromPParamsRejectsMissingValues(t *testing.T) {
 	t.Parallel()
 
-	_, _, err := leiosCommitteeParamsFromPParams(
+	_, err := leiosCommitteeSizeFromPParams(
 		&gdijkstra.DijkstraProtocolParameters{},
 	)
 	require.ErrorContains(t, err, "committee size")
-	_, _, err = leiosCommitteeParamsFromPParams(
+	_, err = leiosQuorumThresholdFromPParams(
 		&gdijkstra.DijkstraProtocolParameters{
 			LeiosCommitteeSize: 900,
 		},
@@ -349,7 +378,7 @@ func TestLeiosCommitteeParamsFromPParamsRejectsInvalidQuorum(t *testing.T) {
 		big.NewRat(-1, 10),
 		big.NewRat(11, 10),
 	} {
-		_, _, err := leiosCommitteeParamsFromPParams(
+		_, err := leiosQuorumThresholdFromPParams(
 			&gdijkstra.DijkstraProtocolParameters{
 				LeiosCommitteeSize:        900,
 				LeiosQuorumStakeThreshold: &cbor.Rat{Rat: threshold},
@@ -391,6 +420,7 @@ func TestEnableLeiosVotingDefersUntilOnChainKeyAvailable(t *testing.T) {
 		EpochProvider:  startupLeiosEpochProvider{},
 		ParamsProvider: startupLeiosParamsProvider{},
 		KeyProvider:    startupLeiosKeyProvider{},
+		SlotProvider:   startupLeiosSlotProvider(501),
 	})
 	require.NoError(t, err)
 
@@ -452,6 +482,7 @@ func startLeiosVotingWithKeyFile(
 		EpochProvider:  startupLeiosEpochProvider{},
 		ParamsProvider: startupLeiosParamsProvider{},
 		KeyProvider:    startupLeiosKeyProvider{},
+		SlotProvider:   startupLeiosSlotProvider(501),
 	})
 	require.NoError(t, err)
 
@@ -523,8 +554,10 @@ func TestEnableLeiosVotingReportsSupersededConfiguration(t *testing.T) {
 			0o600,
 		),
 	)
-	key, err := leios.LoadVoteSigningKeyFile(voteKeyPath)
+	keys, err := leios.LoadVoteSigningKeysFile(voteKeyPath)
 	require.NoError(t, err)
+	require.Len(t, keys, 1)
+	key := keys[0]
 
 	provider := newStartupBlockingFirstLeiosKeyProvider()
 	defer provider.releaseFirstLookup()
@@ -537,6 +570,7 @@ func TestEnableLeiosVotingReportsSupersededConfiguration(t *testing.T) {
 		EpochProvider:  startupLeiosEpochProvider{},
 		ParamsProvider: startupLeiosParamsProvider{},
 		KeyProvider:    provider,
+		SlotProvider:   startupLeiosSlotProvider(501),
 	})
 	require.NoError(t, err)
 
@@ -610,8 +644,10 @@ func TestEnableLeiosVotingRetriesFailedImmediateReplay(t *testing.T) {
 			0o600,
 		),
 	)
-	key, err := leios.LoadVoteSigningKeyFile(voteKeyPath)
+	keys, err := leios.LoadVoteSigningKeysFile(voteKeyPath)
 	require.NoError(t, err)
+	require.Len(t, keys, 1)
+	key := keys[0]
 	proof, err := leios.SignLeiosKeyProofOfPossession(key)
 	require.NoError(t, err)
 
@@ -627,12 +663,14 @@ func TestEnableLeiosVotingRetriesFailedImmediateReplay(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(&logs, nil))
 	eventBus := event.NewEventBus(nil, logger)
 	voteManager, err := leios.NewVoteManager(leios.VoteManagerConfig{
-		Logger:         logger,
-		EventBus:       eventBus,
-		StakeProvider:  provider,
-		EpochProvider:  startupLeiosEpochProvider{},
-		ParamsProvider: provider,
-		KeyProvider:    provider,
+		Logger:               logger,
+		EventBus:             eventBus,
+		StakeProvider:        provider,
+		EpochProvider:        startupLeiosEpochProvider{},
+		ParamsProvider:       provider,
+		KeyProvider:          provider,
+		SlotProvider:         provider,
+		VotingParamsProvider: provider,
 	})
 	require.NoError(t, err)
 	require.NoError(t, voteManager.Start(t.Context()))
@@ -642,6 +680,7 @@ func TestEnableLeiosVotingRetriesFailedImmediateReplay(t *testing.T) {
 	defer eventBus.Unsubscribe(leios.VoteEmittedEventType, subID)
 	ebHash := lcommon.NewBlake2b256([]byte("startup-replay-eb"))
 	rbHash := lcommon.NewBlake2b256([]byte("startup-replay-rb"))
+	provider.slotOnset = time.Now()
 	voteManager.HandleValidatedEndorserBlock(501, rbHash, ebHash)
 	voteManager.ObserveAnnouncement(501, rbHash, ebHash)
 

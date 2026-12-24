@@ -288,7 +288,7 @@ var swapCrashCases = []swapCrashCase{
 		contents: append(tableQuery("utxo_address", "utxo_reference_edge"),
 			`SELECT u.id, u.tx_id, u.output_idx, pc.hash, sc.hash, d.hash,
        u.credential_tag, u.amount, u.payment_script, u.added_slot,
-       u.deleted_slot
+       u.created_slot, u.created_block_index
 FROM utxo u
 LEFT JOIN credential pc ON pc.id = u.payment_key_id
 LEFT JOIN credential sc ON sc.id = u.staking_key_id

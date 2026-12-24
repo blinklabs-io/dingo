@@ -23,6 +23,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -78,8 +79,9 @@ func atSlot(slot uint64) olocalstatequery.WithOriginSlot {
 func TestQueryLedgerPeerSnapshotDispatch(t *testing.T) {
 	t.Parallel()
 
-	ls := &LedgerState{db: newTestDB(t)}
+	ls := &LedgerState{db: newTestDB(t), currentEra: eras.ConwayEraDesc}
 	fxAttachLedgerDB(t, ls)
+	ls.publishSnapshotsLocked()
 	// The handler reads the snapshot slot from the same DB transaction as the
 	// pool data, so seed the tip in the database rather than in-memory state.
 	require.NoError(t, ls.db.SetTip(
@@ -89,6 +91,7 @@ func TestQueryLedgerPeerSnapshotDispatch(t *testing.T) {
 
 	query := &olocalstatequery.BlockQuery{
 		Query: &olocalstatequery.ShelleyQuery{
+			Era: testQueryEra,
 			Query: &olocalstatequery.ShelleyGetLedgerPeerSnapshotQuery{
 				PeerKind: olocalstatequery.LedgerPeerKindAll,
 			},
@@ -119,6 +122,7 @@ func TestQueryLedgerPeerSnapshotEmptyAtOrigin(t *testing.T) {
 		&olocalstatequery.ShelleyGetLedgerPeerSnapshotQuery{
 			PeerKind: olocalstatequery.LedgerPeerKindAll,
 		},
+		QueryPoint{},
 		nil,
 	)
 	require.NoError(t, err)
@@ -145,6 +149,7 @@ func TestQueryLedgerPeerSnapshotRealSlotZero(t *testing.T) {
 		&olocalstatequery.ShelleyGetLedgerPeerSnapshotQuery{
 			PeerKind: olocalstatequery.LedgerPeerKindAll,
 		},
+		QueryPoint{},
 		nil,
 	)
 	require.NoError(t, err)
@@ -508,16 +513,19 @@ func peerSnapshotV23Ledger(t *testing.T) *LedgerState {
 	require.NoError(t, err)
 	require.EqualValues(t, 2, cfg.ShelleyGenesis().NetworkMagic)
 	ls := &LedgerState{
-		db:     newTestDB(t),
-		config: LedgerStateConfig{CardanoNodeConfig: cfg},
+		db:         newTestDB(t),
+		currentEra: eras.ConwayEraDesc,
+		config:     LedgerStateConfig{CardanoNodeConfig: cfg},
 	}
 	fxAttachLedgerDB(t, ls)
+	ls.publishSnapshotsLocked()
 	return ls
 }
 
 func peerSnapshotV23Query(kind olocalstatequery.LedgerPeerKind) *olocalstatequery.BlockQuery {
 	return &olocalstatequery.BlockQuery{
 		Query: &olocalstatequery.ShelleyQuery{
+			Era: testQueryEra,
 			Query: &olocalstatequery.ShelleyGetLedgerPeerSnapshotQuery{
 				Type:         olocalstatequery.QueryTypeShelleyGetLedgerPeerSnapshot,
 				PeerKind:     kind,
@@ -658,8 +666,9 @@ func TestLedgerPeerSnapshotV23RejectsMalformedTipHash(t *testing.T) {
 func TestQueryLedgerPeerSnapshotV23RequiresNetworkMagic(t *testing.T) {
 	t.Parallel()
 
-	ls := &LedgerState{db: newTestDB(t)}
+	ls := &LedgerState{db: newTestDB(t), currentEra: eras.ConwayEraDesc}
 	fxAttachLedgerDB(t, ls)
+	ls.publishSnapshotsLocked()
 	_, err := ls.Query(
 		t.Context(),
 		peerSnapshotV23Query(olocalstatequery.LedgerPeerKindBig),
@@ -670,6 +679,7 @@ func TestQueryLedgerPeerSnapshotV23RequiresNetworkMagic(t *testing.T) {
 
 	legacy := &olocalstatequery.BlockQuery{
 		Query: &olocalstatequery.ShelleyQuery{
+			Era: testQueryEra,
 			Query: &olocalstatequery.ShelleyGetLedgerPeerSnapshotQuery{
 				Type:     olocalstatequery.QueryTypeShelleyGetLedgerPeerSnapshot,
 				PeerKind: olocalstatequery.LedgerPeerKindBig,
@@ -702,10 +712,79 @@ func TestLedgerPeerSnapshotExportedMatchesTheQuery(t *testing.T) {
 		&olocalstatequery.ShelleyGetLedgerPeerSnapshotQuery{
 			PeerKind: olocalstatequery.LedgerPeerKindAll,
 		},
+		QueryPoint{},
 		nil,
 	)
 	require.NoError(t, err)
 	assert.Equal(t, want, any(got))
 	assert.True(t, got.Slot.HasSlot)
 	assert.Equal(t, uint64(4242), got.Slot.Slot)
+}
+
+// TestQueryLedgerPeerSnapshotViaGetCBOR pins GetLedgerPeerSnapshot wrapped in
+// GetCBOR to cardano-node's reply: the era result wrapper holding tag 24 over
+// the bare snapshot bytes, the direct reply's snapshot without its wrapper.
+func TestQueryLedgerPeerSnapshotViaGetCBOR(t *testing.T) {
+	t.Parallel()
+
+	tipHash := bytes.Repeat([]byte{0xEF}, 32)
+	hashHex := hex.EncodeToString(tipHash)
+	viaGetCBOR := func(q *olocalstatequery.BlockQuery) *olocalstatequery.BlockQuery {
+		inner := q.Query.(*olocalstatequery.ShelleyQuery)
+		return &olocalstatequery.BlockQuery{Query: &olocalstatequery.ShelleyQuery{
+			Era:   inner.Era,
+			Query: &olocalstatequery.ShelleyCborQuery{Query: inner.Query},
+		}}
+	}
+	tests := []struct {
+		name    string
+		query   *olocalstatequery.BlockQuery
+		wantHex string
+	}{
+		{"big", peerSnapshotV23Query(olocalstatequery.LedgerPeerKindBig),
+			"81" + "d818" + "582d" + "820283" + "8301191092" + "5820" +
+				hashHex + "02" + "9fff"},
+		{"all", peerSnapshotV23Query(olocalstatequery.LedgerPeerKindAll),
+			"81" + "d818" + "582d" + "820383" + "8301191092" + "5820" +
+				hashHex + "02" + "9fff"},
+		{"legacy form", &olocalstatequery.BlockQuery{
+			Query: &olocalstatequery.ShelleyQuery{
+				Era: testQueryEra,
+				Query: &olocalstatequery.ShelleyGetLedgerPeerSnapshotQuery{
+					Type: olocalstatequery.QueryTypeShelleyGetLedgerPeerSnapshot,
+				},
+			},
+		}, ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ls := peerSnapshotV23Ledger(t)
+			require.NoError(t, ls.db.SetTip(
+				ochainsync.Tip{Point: ocommon.NewPoint(4242, tipHash)},
+				nil,
+			))
+			direct, err := ls.Query(t.Context(), tc.query, QueryPoint{})
+			require.NoError(t, err)
+			snapshotHex := encodePeerSnapshotReply(t, direct)
+
+			result, err := ls.Query(t.Context(), viaGetCBOR(tc.query), QueryPoint{})
+			require.NoError(t, err, "GetCBOR-wrapped GetLedgerPeerSnapshot must not error")
+			encoded, err := cbor.Encode(result)
+			require.NoError(t, err)
+
+			arr, ok := result.([]any)
+			require.True(t, ok, "expected the []any result wrapper, got %T", result)
+			require.Len(t, arr, 1)
+			tag, ok := arr[0].(cbor.Tag)
+			require.True(t, ok, "expected a tag-24 cbor.Tag, got %T", arr[0])
+			require.EqualValues(t, cbor.CborTagCbor, tag.Number)
+			content, ok := tag.Content.([]byte)
+			require.True(t, ok, "tag content must be raw CBOR bytes, got %T", tag.Content)
+			assert.Equal(t, snapshotHex, hex.EncodeToString(content))
+			if tc.wantHex != "" {
+				assert.Equal(t, tc.wantHex, hex.EncodeToString(encoded))
+			}
+		})
+	}
 }

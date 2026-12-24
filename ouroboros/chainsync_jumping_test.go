@@ -25,6 +25,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/chainselection"
@@ -62,6 +63,9 @@ type csjAgreement struct {
 	jumper ouroboros.ConnectionId
 	dynamo ouroboros.ConnectionId
 	point  ocommon.Point
+	// stored reports whether the jumper's agreed point was already recorded
+	// when the agreement was published.
+	stored bool
 }
 
 // csjPeer is one remote peer: a real gouroboros ChainSync server over a pipe
@@ -125,7 +129,6 @@ type csjHarness struct {
 	delayNextDelivery atomic.Bool
 	agreements        chan csjAgreement
 	rejections        chan ouroboros.ConnectionId
-	stopped           chan ouroboros.ConnectionId
 	// unidentified holds connections without a corroboration identity.
 	unidentified sync.Map // ouroboros.ConnectionId -> struct{}
 	peers        int
@@ -154,19 +157,15 @@ func newCsjHarness(t *testing.T, enabled bool) *csjHarness {
 	// their connections close and before the ledger closes: it stops the
 	// refresh loop and waits for in-flight jump work, which reads the ledger.
 	t.Cleanup(o.outboundChainsyncLifecycle.close)
-	o.chainsyncState = dchainsync.NewState(bus, nil)
+	o.chainsyncState = dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 	h := &csjHarness{
 		t:          t,
 		o:          o,
 		cm:         cm,
 		agreements: make(chan csjAgreement, 64),
 		rejections: make(chan ouroboros.ConnectionId, 64),
-		stopped:    make(chan ouroboros.ConnectionId, 64),
 	}
 	h.active.Store(true)
-	o.chainsyncClientStoppedHook = func(id ouroboros.ConnectionId) {
-		h.stopped <- id
-	}
 	o.config.ChainsyncRecordDeliveredPeerTip = func(
 		chainselection.PeerTipUpdateEvent,
 	) {
@@ -201,10 +200,16 @@ func newCsjHarness(t *testing.T, enabled bool) *csjHarness {
 			point ocommon.Point,
 			_ ochainsync.Tip,
 		) bool {
+			j := h.o.csj
+			j.mu.Lock()
+			state, ok := j.jumpers[jumper]
+			stored := ok && state.agreed && pointsEqual(state.lastAgreed, point)
+			j.mu.Unlock()
 			h.agreements <- csjAgreement{
 				jumper: jumper,
 				dynamo: dynamo,
 				point:  point,
+				stored: stored,
 			}
 			return true
 		},
@@ -398,6 +403,11 @@ func (h *csjHarness) requireAgreement(
 	require.Equal(h.t, jumper, got.jumper)
 	require.Equal(h.t, dynamo, got.dynamo)
 	require.Equal(h.t, point, got.point)
+	require.True(
+		h.t,
+		got.stored,
+		"agreement published before the jumper's agreed point was stored",
+	)
 }
 
 // requireAgreements receives one agreement per jumper, in any order.
@@ -495,6 +505,10 @@ func (h *csjHarness) startDynamoAndJumpers(
 		require.True(t, observer, "a jumper holds no ingress slot")
 		jumpers = append(jumpers, jumper)
 	}
+	// The agreement callback runs before a jump clears its jumper's jumping
+	// flag, and a round skips a jumper that is still jumping, so a test that
+	// delivers next must not start until the first jumps have finished.
+	h.awaitJumps()
 	return dynamo, jumpers
 }
 
@@ -959,28 +973,63 @@ func TestChainsyncJumpingUnidentifiedPeerJumpsButIsNeverDynamo(t *testing.T) {
 // and it is jumped from then on.
 func TestChainsyncJumpingRefreshAdoptsUnidentifiedStreamer(t *testing.T) {
 	t.Parallel()
-	h := newCsjHarness(t, true)
-	h.o.demotionTimeout = 200 * time.Millisecond
-	other := h.addPeer("unidentified", 100)
-	h.unidentified.Store(other.connId, struct{}{})
-	h.promote(other)
-	other.requireStreams(t, "unidentified streamer before any dynamo")
+	synctest.Test(t, func(t *testing.T) {
+		h := newCsjHarness(t, true)
+		other := h.addPeer("unidentified", 100)
+		h.unidentified.Store(other.connId, struct{}{})
+		h.promote(other)
+		other.requireStreams(t, "unidentified streamer before any dynamo")
 
-	h.o.csjRefresh()
-	require.True(t, h.o.chainsyncState.HasClientConnId(other.connId),
-		"without a dynamo there is nothing to jump to")
+		h.o.csjRefresh()
+		require.True(t, h.o.chainsyncState.HasClientConnId(other.connId),
+			"without a dynamo there is nothing to jump to")
 
-	dynamo := h.addPeer("dynamo", 100)
-	h.promote(dynamo)
-	dynamo.requireStreams(t, "dynamo")
-	h.fragment.Store(10)
-	h.o.csjRefresh()
-	testutil.RequireReceive(t, h.stopped, 5*time.Second, "stopped streamer")
-	require.Eventually(t, func() bool {
-		return h.o.csjIsJumper(other.connId) ||
-			!h.o.chainsyncState.HasClientConnId(other.connId)
-	}, 5*time.Second, 5*time.Millisecond,
-		"the unidentified peer no longer streams outside CSJ")
+		dynamo := h.addPeer("dynamo", 100)
+		h.promote(dynamo)
+		dynamo.requireStreams(t, "dynamo")
+		h.fragment.Store(10)
+		h.o.csjRefresh()
+		synctest.Wait()
+		server := testutil.RequireReceive(t, other.requestNexts, 5*time.Second, "streamer RequestNext")
+		lsTip := testLedgerState(t, h.o).PrimaryChainTip()
+		require.NoError(t, server.RollBackward(lsTip.Point, lsTip))
+		other.requireMessage(t, ochainsync.MessageTypeDone, "drained streamer")
+		other.requireJump(t, "the former streamer becomes a jumper")
+		h.requireAgreement(other.connId, dynamo.connId, csjPoint(10))
+		require.True(t, h.o.csjIsJumper(other.connId))
+	})
+}
+
+func TestStopOutboundChainsyncClosesAtDrainDeadline(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		h := newCsjHarness(t, true)
+		peer := h.addPeer("unidentified", 100)
+		h.unidentified.Store(peer.connId, struct{}{})
+		h.promote(peer)
+		peer.requireStreams(t, "undrained streamer")
+		conn := h.cm.GetConnectionById(peer.connId)
+		require.NotNil(t, conn)
+		stopped := make(chan struct{})
+		go func() {
+			h.o.stopOutboundChainsync(t.Context(), peer.connId, conn)
+			close(stopped)
+		}()
+
+		time.Sleep(defaultChainsyncDemotionTimeout - time.Nanosecond)
+		synctest.Wait()
+		require.Equal(t, conn, h.cm.GetConnectionById(peer.connId))
+		require.True(t, h.o.chainsyncState.HasClientConnId(peer.connId))
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		select {
+		case <-stopped:
+		default:
+			t.Fatal("the drain deadline did not stop ChainSync")
+		}
+		require.Nil(t, h.cm.GetConnectionById(peer.connId))
+		require.False(t, h.o.chainsyncState.HasClientConnId(peer.connId))
+	})
 }
 
 // jumps_sent counts every jump sent, answered or not, and an answer is
@@ -1032,9 +1081,13 @@ func TestChainsyncJumpingDynamoRestartJumpsAtOnce(t *testing.T) {
 	h.fragment.Store(15)
 	h.deliver(dynamo.connId, 15)
 	h.awaitRound()
+	// The round ends before its jump request does, and a jumper still
+	// jumping is skipped by the next round.
+	h.awaitJumps()
 	h.fragment.Store(11)
 	h.deliver(dynamo.connId, 12)
 	h.awaitRound()
+	h.awaitJumps()
 	h.fragment.Store(12)
 	h.deliver(dynamo.connId, 12)
 	points := jumper.requireJump(t, "jump after the dynamo restarted")

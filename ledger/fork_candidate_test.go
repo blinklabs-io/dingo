@@ -173,6 +173,36 @@ func newForkCandidateFixture(
 	return fixture
 }
 
+// authorizeForkProducers registers each fork block's producer pool with its
+// header's VRF key, and gives it the epoch-zero stake that elects it, at or
+// before the fixture's ancestor. Candidate validation checks a header that
+// carries an admission verdict against the ledger view of the fork's
+// intersection, where the producer must already be authorized.
+func authorizeForkProducers(
+	t *testing.T,
+	fixture *chainsyncRollbackFixture,
+	blocks []gledger.Block,
+) {
+	t.Helper()
+	seen := make(map[lcommon.Blake2b224]bool)
+	for _, block := range blocks {
+		pool := block.IssuerVkey().Hash()
+		if seen[pool] {
+			continue
+		}
+		seen[pool] = true
+		vrfKey, ok, err := headerVrfKeyFromBodyCbor(block.Header())
+		require.NoError(t, err)
+		require.True(t, ok)
+		seedPoolRegistrationAtSlot(
+			t, fixture.ls.db, pool[:],
+			lcommon.Blake2b256Hash(vrfKey).Bytes(),
+			fixture.ancestorTip.Point.Slot,
+		)
+		seedPoolStakeSnapshot(t, fixture.ls.db, 0, pool[:], 1_000_000_000)
+	}
+}
+
 // runLedgerPipeline applies the blocks the primary chain gains, as the
 // running node's block pipeline does, until the test ends.
 func runLedgerPipeline(t *testing.T, fixture *chainsyncRollbackFixture) {
@@ -230,6 +260,7 @@ func TestForkCandidateValidBodiesSwitchSelectedChain(t *testing.T) {
 		2,
 	)
 	require.NoError(t, err)
+	authorizeForkProducers(t, fixture, blocks)
 
 	runLedgerPipeline(t, fixture)
 	deliverForkCandidate(t, fixture, blocks)
@@ -256,6 +287,7 @@ func TestForkCandidateCrossingEpochBoundarySwitchesSelectedChain(t *testing.T) {
 	require.Less(t, blocks[0].SlotNumber(), uint64(epochLength))
 	require.GreaterOrEqual(t, blocks[1].SlotNumber(), uint64(epochLength))
 	require.Len(t, fixture.ls.loadConsensusSnapshot().epochCache, 1)
+	authorizeForkProducers(t, fixture, blocks)
 
 	runLedgerPipeline(t, fixture)
 	deliverForkCandidate(t, fixture, blocks)

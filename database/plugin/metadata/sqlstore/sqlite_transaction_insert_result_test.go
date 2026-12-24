@@ -68,6 +68,7 @@ func TestSQLiteTransactionInsertKeepsConflictIdentity(t *testing.T) {
 				"5",
 				6,
 				true,
+				nil,
 			}
 			id, fresh, err := insert(ctx, db, args...)
 			require.NoError(t, err)

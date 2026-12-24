@@ -87,7 +87,8 @@ type forgingMetrics struct {
 	forgeValidationFailed   prometheus.Counter
 
 	// Panics recovered from pluggable forging callbacks (leader
-	// selection, validation, publication), by phase.
+	// selection, validation, publication) and from re-validating one pooled
+	// transaction (tx_validation), by phase.
 	forgePanicRecovered *prometheus.CounterVec
 
 	// Outcomes of forge attempts whose first transaction selection was
@@ -318,7 +319,7 @@ func initForgingMetrics(
 	m.forgePanicRecovered = factory.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "dingo_forge_panic_recovered_total",
-			Help: "panics recovered from pluggable forging callbacks, by phase",
+			Help: "panics recovered from pluggable forging callbacks and transaction re-validation, by phase",
 		},
 		[]string{"phase"},
 	)

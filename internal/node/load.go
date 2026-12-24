@@ -25,7 +25,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -36,7 +35,6 @@ import (
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/plugin/blob"
-	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	datatypes "github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/config"
@@ -75,18 +73,6 @@ func loadDecodeWorkerCount() int {
 		return loadDecodeMaxWorkers
 	}
 	return n
-}
-
-// newLedgerStateForLoad is replaceable in tests so load-mode composition can
-// be verified without replaying a full ImmutableDB fixture.
-var newLedgerStateForLoad = ledger.NewLedgerState
-
-var processTrustedBlockBatchesForLoad = func(
-	ls *ledger.LedgerState,
-	ctx context.Context,
-	batches <-chan []gledger.Block,
-) error {
-	return ls.ProcessTrustedBlockBatches(ctx, batches)
 }
 
 type loadSecurityParam int
@@ -161,16 +147,6 @@ func loadSecurityParamForConfig(
 		)
 	}
 	return byronGenesis.ProtocolConsts.K, nil
-}
-
-// installEpochBoundarySnapshotHookForLoad is replaceable in tests so load-mode
-// composition can verify the hook is installed without starting ledger workers.
-var installEpochBoundarySnapshotHookForLoad = func(
-	ls *ledger.LedgerState,
-	fn func(ledgerdb.Txn, event.EpochTransitionEvent) error,
-) error {
-	ls.SetEpochBoundarySnapshotHook(fn)
-	return nil
 }
 
 // loadCaptureFailureTracker records authoritative epoch-boundary snapshot
@@ -260,7 +236,7 @@ func ensureDB(
 		BlobPlugin:     cfg.Plugins.Storage.Blob.Provider,
 		MetadataPlugin: cfg.Plugins.Storage.Metadata.Provider,
 		AlonzoLovelacePerUtxoWord: cardano.AlonzoLovelacePerUtxoWord(
-			nil, cfg.CardanoConfig, cfg.Network,
+			nodeCfg, cfg.CardanoConfig, cfg.Network,
 		),
 	}
 	// A blob-only copy resolves no node config and so has no chunk geometry
@@ -317,154 +293,6 @@ func captureLoadGenesisSnapshot(
 	)
 }
 
-// DeferredIndexRebuilder owns the drop/rebuild pairing for a single
-// bulk-load run: the IndexerDB writer drops the deferred indexes before it
-// replays to a Mithril anchor and rebuilds the full manifest, clearing the
-// pending marker, once the anchor is reached.
-type DeferredIndexRebuilder struct {
-	manager metadata.DeferredIndexManager
-	logger  *slog.Logger
-	ctx     context.Context
-}
-
-func (r *DeferredIndexRebuilder) BuildAll() error {
-	if r == nil || r.manager == nil {
-		return nil
-	}
-	logger := r.logger
-	if logger == nil {
-		logger = slog.New(slog.DiscardHandler)
-	}
-	if err := ensureAllDeferredIndexes(
-		r.ctx, r.manager, logger,
-	); err != nil {
-		return fmt.Errorf("rebuilding deferred indexes: %w", err)
-	}
-	return nil
-}
-
-// NewDeferredIndexRebuilder returns a rebuilder for db's deferred-index
-// manifest without dropping anything. Building skips the indexes that exist.
-func NewDeferredIndexRebuilder(
-	ctx context.Context,
-	db *database.Database,
-	logger *slog.Logger,
-) *DeferredIndexRebuilder {
-	manager, ok := db.Metadata().(metadata.DeferredIndexManager)
-	if !ok {
-		return &DeferredIndexRebuilder{}
-	}
-	return &DeferredIndexRebuilder{manager: manager, logger: logger, ctx: ctx}
-}
-
-// Drop drops the deferred-index manifest again; dropping what is already
-// gone is a no-op.
-func (r *DeferredIndexRebuilder) Drop() { r.drop() }
-
-func (r *DeferredIndexRebuilder) drop() {
-	if r == nil || r.manager == nil {
-		return
-	}
-	var err error
-	if dropper, ok := r.manager.(metadata.ContextDeferredIndexDropper); ok {
-		err = dropper.DropDeferredIndexesContext(r.ctx)
-	} else {
-		err = r.manager.DropDeferredIndexes()
-	}
-	if err != nil {
-		logger := r.logger
-		if logger == nil {
-			logger = slog.New(slog.DiscardHandler)
-		}
-		logger.Warn(
-			"failed to drop deferred metadata indexes; "+
-				"continuing and repairing during rebuild phases",
-			"error", err,
-		)
-	}
-}
-
-// deferredIndexCheckLogThreshold is how long the deferred-index check may
-// take before it is reported even though nothing in the manifest was
-// missing. A complete manifest costs one catalog lookup per entry and
-// stays well under it; anything slower did work an operator watching a
-// startup should see attributed.
-const deferredIndexCheckLogThreshold = time.Second
-
-// ensureAllDeferredIndexes rebuilds the complete manifest, naming the entries
-// it is about to build and reporting how long the build took.
-//
-// BuildDeferredIndexes emits nothing while it runs and has the whole manifest
-// to get through, so without this an operator sees nothing at all for however
-// long the entries take on a multi-million-row table.
-func ensureAllDeferredIndexes(
-	ctx context.Context,
-	manager metadata.DeferredIndexManager,
-	logger *slog.Logger,
-) error {
-	missing, listed := missingDeferredIndexes(ctx, manager, logger)
-	if listed && len(missing) > 0 {
-		logger.Info(
-			"rebuilding missing deferred metadata indexes",
-			"indexes", strings.Join(missing, ","),
-			"count", len(missing),
-		)
-	}
-	start := time.Now()
-	var err error
-	if builder, ok := manager.(metadata.ContextDeferredIndexBuilder); ok {
-		err = builder.BuildDeferredIndexesContext(ctx)
-	} else {
-		err = manager.BuildDeferredIndexes()
-	}
-	if err != nil {
-		return err
-	}
-	elapsed := time.Since(start)
-	if (listed && len(missing) > 0) ||
-		elapsed >= deferredIndexCheckLogThreshold {
-		attrs := []any{"duration", elapsed}
-		if listed {
-			indexes := "none"
-			if len(missing) > 0 {
-				indexes = strings.Join(missing, ",")
-			}
-			attrs = append(attrs, "deferred_indexes_built", indexes)
-		}
-		logger.Info("deferred metadata index check complete", attrs...)
-	}
-	return nil
-}
-
-// missingDeferredIndexes names the manifest entries absent from the schema.
-// The second return reports whether the store could answer: stores that do
-// not implement the lister, and read errors on the catalog query, fall back to
-// logging after the rebuild rather than failing over a log line.
-func missingDeferredIndexes(
-	ctx context.Context,
-	manager metadata.DeferredIndexManager,
-	logger *slog.Logger,
-) ([]string, bool) {
-	var missing []string
-	var err error
-	if lister, ok := manager.(metadata.ContextMissingDeferredIndexLister); ok {
-		missing, err = lister.MissingDeferredIndexesContext(ctx)
-	} else if lister, ok := manager.(metadata.MissingDeferredIndexLister); ok {
-		missing, err = lister.MissingDeferredIndexes()
-	} else {
-		return nil, false
-	}
-	if err != nil {
-		logger.Warn(
-			"could not list missing deferred metadata indexes; "+
-				"rebuilding without naming them",
-			"error", err,
-		)
-		return nil, false
-	}
-	return missing, true
-}
-
 // openLoadUtxoSet opens the live UTxO set of the database a load replays
 // into, as a node over that database does, so the replay reads and writes the
 // ledger state where the node will look for it. It returns the directory the
@@ -484,6 +312,8 @@ func openLoadUtxoSet(
 		Logger:            logger,
 		CardanoNodeConfig: nodeCfg,
 		CheckpointKeep:    cfg.LedgerUtxoCheckpointKeep,
+		BlockCacheSize:    cfg.LedgerUtxoBlockCacheSize,
+		MemTableSize:      cfg.LedgerUtxoMemTableSize,
 	})
 	if err != nil {
 		return nil, "", nil, err
@@ -531,6 +361,181 @@ func startLoadAnchorUpdater(
 	}
 }
 
+// loadLedgerStateConfig composes the ledger that replays an immutable source.
+func loadLedgerStateConfig(
+	cfg *config.Config,
+	nodeCfg *cardano.CardanoNodeConfig,
+	db *database.Database,
+	utxoSet ledger.UtxoSetWriter,
+	cm *chain.ChainManager,
+	logger *slog.Logger,
+) ledger.LedgerStateConfig {
+	return ledger.LedgerStateConfig{
+		Database:          db,
+		UtxoSet:           utxoSet,
+		ChainManager:      cm,
+		Logger:            logger,
+		CardanoNodeConfig: nodeCfg,
+		Network:           cfg.Network,
+		CIP0203Enabled:    cfg.CIP0203Enabled,
+		DijkstraBlsProofDomain: cardano.DijkstraPoolBlsProofDomain(
+			nodeCfg,
+			cfg.Network,
+			cfg.NetworkMagic,
+		),
+		DijkstraBlsKeyEncoding: cardano.DijkstraPoolBlsKeyEncoding(
+			nodeCfg,
+			cfg.Network,
+			cfg.NetworkMagic,
+		),
+		DijkstraHeaderHashEncoding: cardano.DijkstraBlockHeaderHashEncoding(
+			nodeCfg,
+			cfg.Network,
+			cfg.NetworkMagic,
+		),
+		ValidateHistorical: cfg.ValidateHistorical,
+		EnableDijkstra:     true,
+		// CIP-0163 full-pot reward distribution is consensus-affecting and
+		// deterministically changes the reward state written during replay,
+		// so load must honor the same operator flag as serve mode; otherwise
+		// an import with the feature enabled would persist legacy
+		// residual-to-reserves reward state that disagrees with an enabled
+		// serve node.
+		FullPotRewardsEnabled: cfg.FullPotRewardsEnabled,
+		TrustedReplay:         true,
+		// Imported blocks never passed admission, so apply must verify
+		// each Praos header before the block reaches ledger state.
+		VerifyReplayHeaders: true,
+		// Immutable load replays blocks already accepted into the trusted
+		// database. Structural Leios certificate checks still run;
+		// cryptographic verification belongs to live admission, where the
+		// vote manager is available.
+		ValidateLeiosCertificate: func(uint64, []byte, []byte, []byte) error {
+			return nil
+		},
+		ManualBlockProcessing: true,
+		// CIP-0163 reward-account inactivity expiry: consensus-affecting,
+		// must match serve mode (node.go) on replay of the same DB.
+		DelegatorInactivityEnabled: cfg.DelegatorInactivityEnabled,
+		DelegatorInactivity:        cfg.DelegatorInactivity,
+		// CIP-23 minimum pool margin: consensus-affecting (registration
+		// validation and reward split), so replay must honor the same
+		// operator floor as serve mode.
+		MinPoolMargin: cfg.MinPoolMargin,
+		// CIP-50 pledge-leverage reward cap: consensus-affecting, must
+		// match serve mode on replay of the same DB.
+		PledgeLeverageEnabled: cfg.PledgeLeverageEnabled,
+		PledgeLeverage:        cfg.PledgeLeverage,
+		// The start era decides the epoch cache a fresh database is given,
+		// so replay must use the same one as serve mode.
+		StartInDijkstra: cfg.StartEra.IsDijkstra(),
+		DatabaseWorkerPoolConfig: ledger.DatabaseWorkerPoolConfig{
+			WorkerPoolSize: cfg.DatabaseWorkers,
+			TaskQueueSize:  cfg.DatabaseQueueSize,
+			Disabled:       false,
+		},
+	}
+}
+
+// prepareLoadLedger installs the boundary snapshots and reconciles the live
+// set before the ledger can apply genesis or consume immutable blocks.
+func prepareLoadLedger(
+	ctx context.Context,
+	ls *ledger.LedgerState,
+	cfg ledger.LedgerStateConfig,
+	utxoSet *utxoset.Set,
+	captureFailures *loadCaptureFailureTracker,
+) (*snapshot.Manager, error) {
+	// The snapshot manager writes through the ledger's LedgerDB, so its
+	// snapshot rows reach the live UTxO set, where the reward-input families
+	// live.
+	snapshotMgr := snapshot.NewManager(ls.LedgerDB(), nil, cfg.Logger)
+	// Mirror the CIP-0163 reward-account inactivity gate into snapshot capture
+	// so replay matches serve mode (node.go) on the same DB.
+	if err := snapshotMgr.SetDelegatorInactivity(
+		cfg.DelegatorInactivityEnabled,
+		cfg.DelegatorInactivity,
+	); err != nil {
+		return nil, fmt.Errorf("configuring snapshot manager: %w", err)
+	}
+	if err := configureLoadChainSecurityParam(cfg.ChainManager, cfg.CardanoNodeConfig); err != nil {
+		return nil, err
+	}
+	// SNAP-point stake read: runs after MIR and before POOLREAP/enactment so the
+	// mark snapshot includes pre-SNAP credits but excludes post-SNAP credits. If
+	// that read fails, the persist hook uses boundary-aware historical
+	// reconstruction; the tracker reports only failure of the complete capture.
+	ls.SetEpochBoundarySnapshotStakeHook(
+		func(txn ledgerdb.Txn, evt event.EpochTransitionEvent) error {
+			return snapshotMgr.ComputeEpochBoundarySnapshot(ctx, txn, evt)
+		},
+	)
+	// Governance's same-boundary SPO stake read: RATIFY tallies
+	// mark[NewEpoch] -- this same boundary's own mark snapshot -- which is not
+	// durably written until the capture hook below runs, later in the same
+	// rollover. Load replays the exact same governance.ProcessEpoch path as
+	// serve mode, so it needs this wired too; without it, every SPO-gated
+	// action would silently see zero stake at every replayed boundary.
+	ls.SetCurrentBoundarySPOStakeHook(
+		func(
+			txn ledgerdb.Txn,
+			evt event.EpochTransitionEvent,
+			incomingEraID uint,
+		) ([]*models.PoolStakeSnapshot, error) {
+			return snapshotMgr.CurrentBoundarySPOStakeRows(
+				ctx, txn, evt, incomingEraID,
+			)
+		},
+	)
+	ls.SetEpochBoundarySnapshotHook(
+		func(txn ledgerdb.Txn, evt event.EpochTransitionEvent) error {
+			// Record the failure so LoadWithDB can name the epoch whose
+			// mark/reward snapshot is missing.
+			if err := snapshotMgr.CaptureEpochBoundarySnapshot(
+				ctx, txn, evt,
+			); err != nil {
+				captureFailures.record(evt.NewEpoch, err)
+				return err
+			}
+			return nil
+		},
+	)
+	// The node's startup sequence: the set is made equal to the ledger
+	// before the ledger writes its genesis or applies a block. A set that
+	// cannot be brought to the database's ledger tip stops the load here.
+	if err := (nodestorage.Reconcile{
+		DB:                cfg.Database,
+		Set:               utxoSet,
+		Logger:            cfg.Logger,
+		Resume:            ls.ResumeUtxoSetFrom,
+		CardanoNodeConfig: cfg.CardanoNodeConfig,
+	}).Run(ctx); err != nil {
+		return nil, fmt.Errorf("failed to prepare the live UTxO set: %w", err)
+	}
+	return snapshotMgr, nil
+}
+
+// LoadOption customizes LoadWithDB behavior.
+type LoadOption func(*loadOptions)
+
+type loadOptions struct {
+	immutableDB    *immutable.ImmutableDb
+	immutableDBSet bool
+}
+
+// WithLoadImmutableDB supplies an already-open ImmutableDB to replay from,
+// instead of opening immutableDir by pathname. It is WithImmutableDB for
+// LoadWithDB, on the same terms: a caller that vetted the tree passes the
+// database it vetted, so a tree substituted in the meantime is not read in
+// its place, and a nil argument is an error rather than a fallback to the
+// pathname. The caller keeps ownership.
+func WithLoadImmutableDB(imm *immutable.ImmutableDb) LoadOption {
+	return func(opts *loadOptions) {
+		opts.immutableDB = imm
+		opts.immutableDBSet = true
+	}
+}
+
 // LoadWithDB loads immutable DB blocks into the chain. If db is nil,
 // a new database connection is opened (and closed on return).
 func LoadWithDB(
@@ -539,21 +544,35 @@ func LoadWithDB(
 	logger *slog.Logger,
 	immutableDir string,
 	db *database.Database,
+	options ...LoadOption,
 ) error {
+	opts := loadOptions{}
+	for _, option := range options {
+		if option != nil {
+			option(&opts)
+		}
+	}
+	if opts.immutableDBSet && opts.immutableDB == nil {
+		return errors.New(
+			"WithLoadImmutableDB was given no ImmutableDB; refusing to fall " +
+				"back to opening the directory by pathname",
+		)
+	}
 	remoteImmutable, err := classifyRemoteImmutableSource(immutableDir)
 	if err != nil {
 		return err
+	}
+	if remoteImmutable && opts.immutableDB != nil {
+		return errors.New(
+			"a supplied ImmutableDB cannot be combined with a remote " +
+				"ImmutableDB source",
+		)
 	}
 	if remoteImmutable && cfg.DatabasePath == "" {
 		return errors.New(
 			"loading from a remote ImmutableDB requires databasePath " +
 				"for its download cache",
 		)
-	}
-	// Derive default config path from cfg.Network when cfg.CardanoConfig is empty
-	network := cfg.Network
-	if cfg.CardanoConfig == "" && network == "" {
-		network = "preview"
 	}
 	nodeCfg, err := nodestorage.LoadNodeConfig(cfg)
 	if err != nil {
@@ -565,13 +584,14 @@ func LoadWithDB(
 		if shelleyGenesis := nodeCfg.ShelleyGenesis(); shelleyGenesis != nil {
 			genesisNetworkMagic = shelleyGenesis.NetworkMagic
 		}
-		if network == "" && cfg.NetworkMagic == 0 && genesisNetworkMagic == 0 {
+		if cfg.Network == "" && cfg.NetworkMagic == 0 &&
+			genesisNetworkMagic == 0 {
 			return errors.New(
 				"fullPotRewardsEnabled requires a resolvable network identity",
 			)
 		}
 		if networkName, ok := config.FullPotRewardsStandardNetwork(
-			network,
+			cfg.Network,
 			cfg.NetworkMagic,
 		); ok {
 			return fmt.Errorf(
@@ -671,124 +691,15 @@ func LoadWithDB(
 	if err := refuseBehindImmutableTip(db, c); err != nil {
 		return err
 	}
-	// Load state
-	ls, err := newLedgerStateForLoad(
-		ledger.LedgerStateConfig{
-			Database:          db,
-			UtxoSet:           utxoSet,
-			ChainManager:      cm,
-			Logger:            logger,
-			CardanoNodeConfig: nodeCfg,
-			Network:           cfg.Network,
-			CIP0203Enabled:    cfg.CIP0203Enabled,
-			DijkstraBlsProofDomain: cardano.DijkstraPoolBlsProofDomain(
-				nodeCfg,
-				cfg.Network,
-				cfg.NetworkMagic,
-			),
-			ValidateHistorical: cfg.ValidateHistorical,
-			// CIP-0163 full-pot reward distribution is consensus-affecting and
-			// deterministically changes the reward state written during replay,
-			// so load must honor the same operator flag as serve mode; otherwise
-			// an import with the feature enabled would persist legacy
-			// residual-to-reserves reward state that disagrees with an enabled
-			// serve node.
-			FullPotRewardsEnabled: cfg.FullPotRewardsEnabled,
-			TrustedReplay:         true,
-			// Imported blocks never passed admission, so apply must verify
-			// each Praos header before the block reaches ledger state.
-			VerifyReplayHeaders: true,
-			// Immutable load replays blocks already accepted into the trusted
-			// database. Structural Leios certificate checks still run;
-			// cryptographic verification belongs to live admission, where the
-			// vote manager is available.
-			ValidateLeiosCertificate: func(uint64, []byte, []byte, []byte) error {
-				return nil
-			},
-			ManualBlockProcessing: true,
-			// CIP-0163 reward-account inactivity expiry: consensus-affecting,
-			// must match serve mode (node.go) on replay of the same DB.
-			DelegatorInactivityEnabled: cfg.DelegatorInactivityEnabled,
-			DelegatorInactivity:        cfg.DelegatorInactivity,
-			DatabaseWorkerPoolConfig: ledger.DatabaseWorkerPoolConfig{
-				WorkerPoolSize: cfg.DatabaseWorkers,
-				TaskQueueSize:  cfg.DatabaseQueueSize,
-				Disabled:       false,
-			},
-		},
-	)
+	ledgerCfg := loadLedgerStateConfig(cfg, nodeCfg, db, utxoSet, cm, logger)
+	ls, err := ledger.NewLedgerState(ledgerCfg)
 	if err != nil {
 		return fmt.Errorf("failed to load state: %w", err)
 	}
-	// The snapshot manager writes through the ledger's LedgerDB, so its
-	// snapshot rows reach the live UTxO set, where the reward-input families
-	// live.
-	snapshotMgr := snapshot.NewManager(ls.LedgerDB(), nil, logger)
-	// Mirror the CIP-0163 reward-account inactivity gate into snapshot capture
-	// so replay matches serve mode (node.go) on the same DB.
-	if err := snapshotMgr.SetDelegatorInactivity(
-		cfg.DelegatorInactivityEnabled,
-		cfg.DelegatorInactivity,
-	); err != nil {
-		return fmt.Errorf("configuring snapshot manager: %w", err)
-	}
-	if err := configureLoadChainSecurityParam(cm, nodeCfg); err != nil {
-		return err
-	}
 	captureFailures := &loadCaptureFailureTracker{}
-	// SNAP-point stake read: runs after MIR and before POOLREAP/enactment so the
-	// mark snapshot includes pre-SNAP credits but excludes post-SNAP credits. If
-	// that read fails, the persist hook uses boundary-aware historical
-	// reconstruction; the tracker reports only failure of the complete capture.
-	ls.SetEpochBoundarySnapshotStakeHook(
-		func(txn ledgerdb.Txn, evt event.EpochTransitionEvent) error {
-			return snapshotMgr.ComputeEpochBoundarySnapshot(ctx, txn, evt)
-		},
-	)
-	// Governance's same-boundary SPO stake read: RATIFY tallies
-	// mark[NewEpoch] -- this same boundary's own mark snapshot -- which is not
-	// durably written until the capture hook below runs, later in the same
-	// rollover. Load replays the exact same governance.ProcessEpoch path as
-	// serve mode, so it needs this wired too; without it, every SPO-gated
-	// action would silently see zero stake at every replayed boundary.
-	ls.SetCurrentBoundarySPOStakeHook(
-		func(
-			txn ledgerdb.Txn,
-			evt event.EpochTransitionEvent,
-			incomingEraID uint,
-		) ([]*models.PoolStakeSnapshot, error) {
-			return snapshotMgr.CurrentBoundarySPOStakeRows(
-				ctx, txn, evt, incomingEraID,
-			)
-		},
-	)
-	if err := installEpochBoundarySnapshotHookForLoad(
-		ls,
-		func(txn ledgerdb.Txn, evt event.EpochTransitionEvent) error {
-			// Record the failure so LoadWithDB can name the epoch whose
-			// mark/reward snapshot is missing.
-			if err := snapshotMgr.CaptureEpochBoundarySnapshot(
-				ctx, txn, evt,
-			); err != nil {
-				captureFailures.record(evt.NewEpoch, err)
-				return err
-			}
-			return nil
-		},
-	); err != nil {
-		return fmt.Errorf("installing epoch-boundary snapshot hook: %w", err)
-	}
-	// The node's startup sequence: the set is made equal to the ledger
-	// before the ledger writes its genesis or applies a block. A set that
-	// cannot be brought to the database's ledger tip stops the load here.
-	if err := (nodestorage.Reconcile{
-		DB:                db,
-		Set:               utxoSet,
-		Logger:            logger,
-		Resume:            ls.ResumeUtxoSetFrom,
-		CardanoNodeConfig: nodeCfg,
-	}).Run(ctx); err != nil {
-		return fmt.Errorf("failed to prepare the live UTxO set: %w", err)
+	snapshotMgr, err := prepareLoadLedger(ctx, ls, ledgerCfg, utxoSet, captureFailures)
+	if err != nil {
+		return err
 	}
 	if err := ls.Start(context.WithoutCancel(ctx)); err != nil {
 		return fmt.Errorf("failed to load state: %w", err)
@@ -812,11 +723,7 @@ func LoadWithDB(
 	replayBatches := make(chan []gledger.Block, 1)
 	replayErrCh := make(chan error, 1)
 	go func() {
-		err := processTrustedBlockBatchesForLoad(
-			ls,
-			replayCtx,
-			replayBatches,
-		)
+		err := ls.ProcessTrustedBlockBatches(replayCtx, replayBatches)
 		if err != nil && !errors.Is(err, context.Canceled) {
 			// Cancel immediately so copyBlocksDirect and the
 			// forwarding goroutine inside ProcessTrustedBlockBatches
@@ -846,6 +753,10 @@ func LoadWithDB(
 				replayCtx, logger, immutableDir,
 				filepath.Join(cfg.DatabasePath, remoteImmutableCacheDir),
 				remoteLimits, c, replayBatches,
+			)
+		} else if opts.immutableDB != nil {
+			blocksCopied, immutableTipSlot, err = copyBlocksFromImmutable(
+				replayCtx, logger, opts.immutableDB, c, replayBatches,
 			)
 		} else {
 			blocksCopied, immutableTipSlot, err = copyBlocksDirect(
@@ -1222,6 +1133,18 @@ func copyBlocksDirect(
 	if err != nil {
 		return 0, 0, fmt.Errorf("failed to read immutable DB: %w", err)
 	}
+	return copyBlocksFromImmutable(ctx, logger, immDB, c, replayBatches)
+}
+
+// copyBlocksFromImmutable is copyBlocksDirect over an already-open
+// ImmutableDB, whose caller decided how its directory was resolved.
+func copyBlocksFromImmutable(
+	ctx context.Context,
+	logger *slog.Logger,
+	immDB *immutable.ImmutableDb,
+	c *chain.Chain,
+	replayBatches chan<- []gledger.Block,
+) (int, uint64, error) {
 	immutableTip, err := immDB.GetTip()
 	if err != nil {
 		return 0, 0, fmt.Errorf("failed to read immutable DB tip: %w", err)
@@ -1342,25 +1265,6 @@ type immutableDecodeJob struct {
 	block immutable.Block
 }
 
-// immutableBlockDecoder is a test seam: production decoding ignores the
-// context and index, while tests can fail a selected job and observe the
-// derived cancellation context. NewBlockFromCbor itself is not cancellable.
-type immutableBlockDecoder func(
-	context.Context,
-	int,
-	immutable.Block,
-	lcommon.VerifyConfig,
-) (gledger.Block, error)
-
-func decodeImmutableBlock(
-	_ context.Context,
-	_ int,
-	block immutable.Block,
-	verifyCfg lcommon.VerifyConfig,
-) (gledger.Block, error) {
-	return models.DecodeBlockCbor(block.Type, block.Cbor, verifyCfg)
-}
-
 // decodeImmutableBlockBatch decodes a bounded batch with ordered results.
 // Sending jobs through a small buffered channel provides backpressure, while
 // the result index prevents completion order from changing chain order. A
@@ -1371,18 +1275,6 @@ func decodeImmutableBlockBatch(
 	rawBlocks []immutable.Block,
 	verifyCfg lcommon.VerifyConfig,
 	workerCount int,
-) ([]gledger.Block, error) {
-	return decodeImmutableBlockBatchWithDecoder(
-		ctx, rawBlocks, verifyCfg, workerCount, decodeImmutableBlock,
-	)
-}
-
-func decodeImmutableBlockBatchWithDecoder(
-	ctx context.Context,
-	rawBlocks []immutable.Block,
-	verifyCfg lcommon.VerifyConfig,
-	workerCount int,
-	decoder immutableBlockDecoder,
 ) ([]gledger.Block, error) {
 	if len(rawBlocks) == 0 {
 		return nil, nil
@@ -1411,8 +1303,8 @@ func decodeImmutableBlockBatchWithDecoder(
 					if !ok {
 						return
 					}
-					block, err := decoder(
-						decodeCtx, job.index, job.block, verifyCfg,
+					block, err := models.DecodeBlockCbor(
+						job.block.Type, job.block.Cbor, verifyCfg,
 					)
 					select {
 					case results <- immutableDecodeResult{
@@ -1440,13 +1332,24 @@ func decodeImmutableBlockBatchWithDecoder(
 		close(results)
 	}()
 
-	decoded := make([]gledger.Block, len(rawBlocks))
+	return collectImmutableDecodeResults(ctx, cancel, len(rawBlocks), results)
+}
+
+// collectImmutableDecodeResults cancels dispatch and worker reads on the
+// first decode error but drains the results until all workers have exited.
+func collectImmutableDecodeResults(
+	ctx context.Context,
+	cancelWorkers context.CancelFunc,
+	count int,
+	results <-chan immutableDecodeResult,
+) ([]gledger.Block, error) {
+	decoded := make([]gledger.Block, count)
 	seen := 0
 	var firstErr error
 	for result := range results {
 		if result.err != nil && firstErr == nil {
 			firstErr = result.err
-			cancel()
+			cancelWorkers()
 			continue
 		}
 		if result.err == nil {
@@ -1460,7 +1363,7 @@ func decodeImmutableBlockBatchWithDecoder(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if seen != len(rawBlocks) {
+	if seen != count {
 		return nil, errors.New("parallel immutable block decode ended early")
 	}
 	return decoded, nil
@@ -1492,7 +1395,7 @@ func CopyImmutableBlobsBounded(
 
 // CopyImmutableBlobsBoundedWithoutUtxoOffsets copies immutable blocks without
 // materializing API UTxO offset references. Callers must leave the completion
-// marker unset so a later API backfill rebuilds those references.
+// marker unset: it claims every block has its offset references.
 func CopyImmutableBlobsBoundedWithoutUtxoOffsets(
 	ctx context.Context,
 	logger *slog.Logger,
@@ -2063,6 +1966,12 @@ func storeRawBlockUtxoOffsets(
 	blob := txn.BlobStore()
 	if blob == nil {
 		return 0, errors.New("blob store not available")
+	}
+	if txn.DB().IsIndexer() {
+		// An IndexerDB keeps each entry in the row it describes, which a
+		// write here would reach before the row exists; the replay writes
+		// the entry with the row.
+		return 0, nil
 	}
 	if block.Type == gledger.BlockTypeDijkstra {
 		return storeDijkstraRawBlockUtxoOffsets(txn, blob, block)

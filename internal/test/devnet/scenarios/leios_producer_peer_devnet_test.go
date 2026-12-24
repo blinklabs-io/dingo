@@ -62,7 +62,12 @@ func TestLeiosEndorserBlockProducerToPeer(t *testing.T) {
 	ctl, err := devnet.NewNodeControl(t.Logf)
 	require.NoError(t, err)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	// An endorser block exists only when a txpump burst overflows the ranking
+	// block, and its certificate can be included only by the next ranking
+	// block, at least the protocol's minimum gap after the announcement. Not
+	// every endorser block is certified by the next ranking block, so the
+	// scenario needs several of them after txpump starts.
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 	defer cancel()
 	observers := devnet.StartObservers(
 		ctx,
@@ -180,78 +185,108 @@ func TestLeiosEndorserBlockProducerToPeer(t *testing.T) {
 	require.NoError(t, err,
 		"devnet did not cross the configured Conway-to-Dijkstra boundary")
 
+	// Fail fast when no endorser block is ever announced: without one the
+	// certification retry below could only end in the scenario deadline.
+	announceCtx, cancelAnnounce := context.WithTimeout(
+		ctx, leiosAnnouncementWindow,
+	)
+	err = awaitLeiosCanonicalTriple(
+		announceCtx,
+		group,
+		producerErrors,
+		"a producer offers an endorser block that a ranking block announces",
+		func(snapshots []devnet.ChainSnapshot) bool {
+			return producerObservations.offerCount() > 0 &&
+				leiosAnnouncementObserved(snapshots, relay.Name)
+		},
+	)
+	cancelAnnounce()
+	require.NoErrorf(t, err,
+		"no endorser block was offered and announced within %s of the "+
+			"hard fork (%d producer offers observed); the txpump burst may "+
+			"not be overflowing the ranking block",
+		leiosAnnouncementWindow, producerObservations.offerCount(),
+	)
+
 	var announcingHeader devnet.ObservedHeader
 	var certifyingHeader devnet.ObservedHeader
 	var offeringProducer string
-	err = awaitLeiosCanonicalTriple(
-		ctx,
-		group,
-		producerErrors,
-		"relay adopts a certifying ranking block for an offered and voted endorser block",
-		func(snapshots []devnet.ChainSnapshot) bool {
-			var found bool
-			announcingHeader, certifyingHeader, offeringProducer, found =
-				producerObservations.canonicalCertifiedTriple(
-					snapshots,
-					relay.Name,
-				)
-			return found
-		},
-	)
-	require.NoError(t, err,
-		"relay never adopted a CertRB for an EB offered and voted by producers")
-	require.Positive(t, announcingHeader.LeiosAnnouncementSize,
-		"announcing ranking header must carry a sized Leios announcement")
-	point := pcommon.Point{
-		Slot: announcingHeader.Slot,
-		Hash: append([]byte(nil), announcingHeader.LeiosAnnouncementHash...),
-	}
-
-	t.Logf("producer %s offered voted EB %x at slot %d",
-		offeringProducer, point.Hash, point.Slot)
-
-	txOfferCtx, cancelTxOffer := context.WithTimeout(ctx, 2*time.Minute)
-	referenceCurrent := func() bool {
-		return leiosReferenceOnCanonicalChain(
-			group.Snapshots(),
-			relay.Name,
-			certifyingHeader,
-		)
-	}
+	var point pcommon.Point
+	var bodies [][]byte
 	transactionOffers := leiosTransactionOfferMatcher{}
-	err = transactionOffers.await(
-		txOfferCtx,
-		transactions.TransactionOffers,
-		transactions.Errors,
-		point,
-		referenceCurrent,
-	)
-	cancelTxOffer()
-	require.NoError(t, err,
-		"relay did not offer the EB transactions before the fetch request")
-
-	bodies, err := devnet.FetchLeiosEndorserBlock(
-		ctx,
-		relay.Address,
-		cfg.NetworkMagic,
-		point,
-	)
-	require.NoError(t, err,
-		"relay did not serve the announced EB manifest and bodies")
-	require.NotEmpty(t, bodies,
-		"relay served an EB without transaction bodies")
-
-	applyCtx, cancelApply := context.WithTimeout(ctx, 2*time.Minute)
-	err = awaitLeiosTransactionOutputsApplied(
-		applyCtx,
-		relayNtcAddr,
-		cfg.NetworkMagic,
-		bodies,
-		referenceCurrent,
-	)
-	cancelApply()
-	require.NoError(t, err,
-		"relay did not apply any certified EB transaction output")
+	rejected := make(map[string]struct{})
+	err = retryLeiosCanonicalCandidate(ctx, func() (attemptErr error) {
+		err := awaitLeiosCanonicalTriple(
+			ctx,
+			group,
+			producerErrors,
+			"relay adopts a certifying ranking block for an offered "+
+				"and voted endorser block",
+			func(snapshots []devnet.ChainSnapshot) bool {
+				var found bool
+				announcingHeader, certifyingHeader, offeringProducer, found =
+					producerObservations.canonicalCertifiedTripleExcept(
+						snapshots, relay.Name, rejected,
+					)
+				return found
+			},
+		)
+		if err != nil {
+			return fmt.Errorf("select canonical EB certification: %w", err)
+		}
+		defer func() {
+			if errors.Is(attemptErr, errLeiosReferenceRolledBack) {
+				rejected[string(certifyingHeader.Hash)] = struct{}{}
+			}
+		}()
+		if announcingHeader.LeiosAnnouncementSize == 0 {
+			return errors.New(
+				"announcing header has no sized Leios announcement",
+			)
+		}
+		point = pcommon.Point{
+			Slot: announcingHeader.Slot,
+			Hash: bytes.Clone(announcingHeader.LeiosAnnouncementHash),
+		}
+		t.Logf("producer %s offered voted EB %x at slot %d",
+			offeringProducer, point.Hash, point.Slot)
+		referenceCurrent := func() bool {
+			return leiosReferenceOnCanonicalChain(
+				group.Snapshots(), relay.Name, certifyingHeader,
+			)
+		}
+		txOfferCtx, cancelTxOffer := context.WithTimeout(ctx, 2*time.Minute)
+		err = transactionOffers.await(
+			txOfferCtx, transactions.TransactionOffers, transactions.Errors,
+			point, referenceCurrent,
+		)
+		cancelTxOffer()
+		if err != nil {
+			return fmt.Errorf("await EB transaction offer: %w", err)
+		}
+		bodies, err = devnet.FetchLeiosEndorserBlock(
+			ctx, relay.Address, cfg.NetworkMagic, point,
+		)
+		if err != nil {
+			return fmt.Errorf("fetch EB manifest and bodies: %w", err)
+		}
+		if !referenceCurrent() {
+			return errLeiosReferenceRolledBack
+		}
+		if len(bodies) == 0 {
+			return errors.New("relay served an EB without transaction bodies")
+		}
+		applyCtx, cancelApply := context.WithTimeout(ctx, 2*time.Minute)
+		err = awaitLeiosTransactionOutputsApplied(
+			applyCtx, relayNtcAddr, cfg.NetworkMagic, bodies, referenceCurrent,
+		)
+		cancelApply()
+		if err != nil {
+			return fmt.Errorf("apply canonical certified EB: %w", err)
+		}
+		return nil
+	})
+	require.NoError(t, err, "relay did not complete a canonical EB application")
 	t.Logf(
 		"all nodes crossed Conway-to-Dijkstra at slot %d; producer %s offered EB %x at slot %d; relay %s certified it in ranking block %x at slot %d, served %d bodies, and applied their outputs",
 		forkSlot,
@@ -280,6 +315,38 @@ type leiosProducerObservations struct {
 	votes      map[lcommon.Blake2b256]map[string]struct{}
 	voteOrder  []lcommon.Blake2b256
 	voteNext   int
+}
+
+// leiosAnnouncementWindow bounds how long after the hard fork the scenario
+// waits for the first endorser block announcement. It covers the txpump start
+// delay with room for the first post-fork leader and a burst, and is well
+// inside the scenario deadline.
+const leiosAnnouncementWindow = 10 * time.Minute
+
+func (o *leiosProducerObservations) offerCount() int {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	return len(o.offers)
+}
+
+// leiosAnnouncementObserved reports whether the relay's chain holds a ranking
+// block header carrying a sized endorser block announcement.
+func leiosAnnouncementObserved(
+	snapshots []devnet.ChainSnapshot,
+	relayName string,
+) bool {
+	for _, snapshot := range snapshots {
+		if snapshot.Node != relayName {
+			continue
+		}
+		for _, header := range snapshot.Headers {
+			if header.LeiosAnnouncementSize > 0 &&
+				len(header.LeiosAnnouncementHash) == lcommon.Blake2b256Size {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func newLeiosProducerObservations() *leiosProducerObservations {
@@ -341,6 +408,14 @@ func (o *leiosProducerObservations) canonicalCertifiedTriple(
 	snapshots []devnet.ChainSnapshot,
 	relayName string,
 ) (devnet.ObservedHeader, devnet.ObservedHeader, string, bool) {
+	return o.canonicalCertifiedTripleExcept(snapshots, relayName, nil)
+}
+
+func (o *leiosProducerObservations) canonicalCertifiedTripleExcept(
+	snapshots []devnet.ChainSnapshot,
+	relayName string,
+	rejected map[string]struct{},
+) (devnet.ObservedHeader, devnet.ObservedHeader, string, bool) {
 	o.mu.RLock()
 	defer o.mu.RUnlock()
 	for _, snapshot := range snapshots {
@@ -349,6 +424,9 @@ func (o *leiosProducerObservations) canonicalCertifiedTriple(
 		}
 		for certIndex := len(snapshot.Headers) - 1; certIndex > 0; certIndex-- {
 			certifying := snapshot.Headers[certIndex]
+			if _, skip := rejected[string(certifying.Hash)]; skip {
+				continue
+			}
 			if !certifying.LeiosCertified {
 				continue
 			}
@@ -539,6 +617,23 @@ func leiosScenarioError(ctx context.Context, err error) error {
 		return cause
 	}
 	return err
+}
+
+// Abandoning one fork does not disprove the producer-to-peer path. Retry
+// only that condition; malformed payloads and broken streams still fail.
+func retryLeiosCanonicalCandidate(
+	ctx context.Context,
+	attempt func() error,
+) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := attempt()
+		if !errors.Is(err, errLeiosReferenceRolledBack) {
+			return err
+		}
+	}
 }
 
 var errLeiosReferenceRolledBack = errors.New(

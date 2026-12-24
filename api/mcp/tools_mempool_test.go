@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/mempool"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
@@ -99,14 +100,12 @@ func TestGetMempoolInfo(t *testing.T) {
 	t.Parallel()
 
 	// 1. Nil Mempool
-	serverNil := mcp.NewServer(
-		&mcp.Implementation{Name: "test-nil", Version: "1.0"},
-		nil,
+	serverNil := newTestMCPServer(
+		t, DefaultProviderConfig(), ProviderDependencies{Network: "preview"},
 	)
-	RegisterCardanoTools(serverNil, nil, nil, nil, "preview", 5*time.Second)
 
 	clTrNil, srvTrNil := mcp.NewInMemoryTransports()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 
 	_, err := serverNil.Connect(ctx, srvTrNil, nil)
@@ -146,16 +145,15 @@ func TestGetMempoolInfo(t *testing.T) {
 				Hash:     "bbbbccccddddeeee0000111122223333444455556666777788889999bbbbcccc",
 				Type:     6,
 				Cbor:     make([]byte, 1024),
-				LastSeen: time.Now().Add(-5 * time.Second),
+				LastSeen: time.Now().Add(-testutil.AsyncWait),
 			},
 		},
 	}
 
-	server := mcp.NewServer(
-		&mcp.Implementation{Name: "test-mp", Version: "1.0"},
-		nil,
+	server := newTestMCPServer(
+		t, DefaultProviderConfig(),
+		ProviderDependencies{Mempool: mockMP, Network: "preview"},
 	)
-	RegisterCardanoTools(server, nil, nil, mockMP, "preview", 5*time.Second)
 
 	clTr, srvTr := mcp.NewInMemoryTransports()
 	_, err = server.Connect(ctx, srvTr, nil)
@@ -251,13 +249,13 @@ func TestGetMempoolInfoSummaryIsBounded(t *testing.T) {
 				sizeBytes: aggregateBytes,
 			}
 			ctx, cancel := context.WithTimeout(
-				context.Background(), 5*time.Second,
+				context.Background(), testutil.AsyncWait,
 			)
 			defer cancel()
-			server := mcp.NewServer(
-				&mcp.Implementation{Name: "test-mp", Version: "1.0"}, nil,
+			server := newTestMCPServer(
+				t, DefaultProviderConfig(),
+				ProviderDependencies{Mempool: mp, Network: "preview"},
 			)
-			RegisterCardanoTools(server, nil, nil, mp, "preview", 5*time.Second)
 			clTr, srvTr := mcp.NewInMemoryTransports()
 			_, err := server.Connect(ctx, srvTr, nil)
 			require.NoError(t, err)

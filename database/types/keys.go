@@ -205,16 +205,6 @@ func LeiosEBTxsKey(hash []byte, slot uint64) []byte {
 	return key
 }
 
-// LeiosEBCertifiedKey builds the blob key of the certification marker for one
-// occurrence of a Leios endorser block, identified by its slot and hash
-// together.
-func LeiosEBCertifiedKey(hash []byte, slot uint64) []byte {
-	key := make([]byte, 0, len(LeiosEBCertifiedKeyPrefix)+8+len(hash))
-	key = append(key, LeiosEBCertifiedSlotPrefix(slot)...)
-	key = append(key, hash...)
-	return key
-}
-
 // LeiosEBCertifiedSlotPrefix builds the leading part of every certification
 // marker key at slot, the seek target of a scan from that slot onward.
 func LeiosEBCertifiedSlotPrefix(slot uint64) []byte {

@@ -55,10 +55,11 @@ func TestTokenRegistryMetadataValueShape(t *testing.T) {
 	}`, string(encoded))
 }
 
-// TestTokenRegistryMetadataValueOmitsAbsentProperties keeps a registry entry
-// that declares only some properties from advertising empty strings for the
-// rest: a consumer must be able to tell "no ticker" from "empty ticker".
-func TestTokenRegistryMetadataValueOmitsAbsentProperties(t *testing.T) {
+// TestTokenRegistryMetadataValueNullsAbsentProperties pins how Blockfrost
+// serves a registry entry that declares only some properties: ticker, url,
+// logo and decimals are null, while an absent name or description is left
+// out, as Preprod asset 7ec46775...726f64 shows for its url and logo.
+func TestTokenRegistryMetadataValueNullsAbsentProperties(t *testing.T) {
 	t.Parallel()
 
 	entry := &models.TokenRegistryEntry{
@@ -71,7 +72,13 @@ func TestTokenRegistryMetadataValueOmitsAbsentProperties(t *testing.T) {
 	require.NotNil(t, value)
 	encoded, err := json.Marshal(value)
 	require.NoError(t, err)
-	require.JSONEq(t, `{"name":"nutcoin"}`, string(encoded))
+	require.JSONEq(t, `{
+		"name": "nutcoin",
+		"ticker": null,
+		"url": null,
+		"logo": null,
+		"decimals": null
+	}`, string(encoded))
 }
 
 // TestTokenRegistryMetadataValueKeepsZeroDecimals guards the one property
@@ -90,7 +97,10 @@ func TestTokenRegistryMetadataValueKeepsZeroDecimals(t *testing.T) {
 	require.NotNil(t, value)
 	encoded, err := json.Marshal(value)
 	require.NoError(t, err)
-	require.JSONEq(t, `{"decimals":0}`, string(encoded))
+	require.JSONEq(t,
+		`{"ticker":null,"url":null,"logo":null,"decimals":0}`,
+		string(encoded),
+	)
 }
 
 func TestTokenRegistryMetadataValueNilForNilEntry(t *testing.T) {
@@ -164,7 +174,7 @@ func TestAssetPopulatesRegistryMetadata(t *testing.T) {
 	require.NoError(t, err)
 	require.JSONEq(
 		t,
-		`{"name":"nutcoin","ticker":"NUT","decimals":6}`,
+		`{"name":"nutcoin","ticker":"NUT","url":null,"logo":null,"decimals":6}`,
 		string(encoded),
 	)
 }

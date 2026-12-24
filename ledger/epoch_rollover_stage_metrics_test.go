@@ -16,10 +16,10 @@ package ledger
 
 import (
 	"context"
+	"errors"
 	"math"
 	"testing"
 
-	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/stretchr/testify/assert"
@@ -82,46 +82,21 @@ func TestEpochRolloverStageRecordsFailedRollover(t *testing.T) {
 	}
 	close(results)
 
-	passReached := make(chan struct{})
-	releasePass := make(chan struct{})
-	ls.beforeReadResultDoneSignal = func() {
-		passReached <- struct{}{}
-		<-releasePass
+	injected := errors.New("failed to store the next epoch")
+	ls.ldb = observedBoundaryStore{
+		LedgerDB: ls.ledgerDB(),
+		beforeEpochWrite: func() error {
+			count, _ := blockStageSampleCount(t, &ls.metrics, blockStageEpochRollover)
+			assert.Zero(t, count, "rollover must still be in progress when its epoch is written")
+			return injected
+		},
 	}
 
-	processDone := make(chan error, 1)
-	go func() {
-		processDone <- ls.ledgerProcessBlocksFromSource(
-			context.Background(),
-			results,
-		)
-	}()
-
-	testutil.RequireReceive(
-		t, passReached, testutil.AsyncWait,
-		"pass 1 (boundary discovery) never reached the done-signal hook",
-	)
-	count, _ := blockStageSampleCount(
-		t,
-		&ls.metrics,
-		blockStageEpochRollover,
-	)
-	require.Zero(
-		t,
-		count,
-		"no rollover has run before the boundary pass is released",
-	)
-	ls.config.CardanoNodeConfig = nil
-	releasePass <- struct{}{}
-
-	err := testutil.RequireReceive(
-		t, processDone, testutil.AsyncWait,
-		"ledgerProcessBlocksFromSource never returned after the forced "+
-			"epoch-rollover failure",
-	)
+	err := ls.ledgerProcessBlocksFromSource(t.Context(), results)
+	require.ErrorIs(t, err, injected)
 	require.ErrorContains(t, err, "process epoch rollover")
 
-	count, _ = blockStageSampleCount(
+	count, _ := blockStageSampleCount(
 		t,
 		&ls.metrics,
 		blockStageEpochRollover,

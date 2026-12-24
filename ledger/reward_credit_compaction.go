@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
+	"github.com/blinklabs-io/dingo/database/models"
 )
 
 // rewardCreditRoundsKeptUnfolded is how many of the newest credited rounds
@@ -31,7 +32,7 @@ import (
 const rewardCreditRoundsKeptUnfolded = 2
 
 // rewardCreditCompactionChunk bounds the credits each compaction transaction
-// writes, and with it how long the job holds the metadata write lock.
+// writes, and with it how long the job holds block apply off.
 const rewardCreditCompactionChunk = 1_000
 
 const (
@@ -136,8 +137,16 @@ func (ls *LedgerState) compactRewardCreditChunk(
 	ctx context.Context,
 	limit int,
 ) (bool, error) {
-	ls.rewardPrecomputeWriteMu.Lock()
-	defer ls.rewardPrecomputeWriteMu.Unlock()
+	// A fold stages whole account rows from this transaction's view, as a
+	// block's transaction does, and the set applies both after commit with no
+	// conflict check: whichever commits last would undo the other's change to
+	// an account both wrote. Block apply holds transactionEventMutex across
+	// its transaction, so holding it here keeps the two apart.
+	unlock, ok := ls.lockRewardCreditFold()
+	if !ok {
+		return true, nil
+	}
+	defer unlock()
 	if ls.rewardInputRollbackActive.Load() != 0 {
 		return true, nil
 	}
@@ -148,9 +157,6 @@ func (ls *LedgerState) compactRewardCreditChunk(
 		return true, nil
 	}
 	defer release()
-	if ls.rewardCreditCompactionHook != nil {
-		ls.rewardCreditCompactionHook()
-	}
 	// This job runs at start and after each credited round, so it opens a
 	// write transaction only when a round is due.
 	due, err := ls.rewardCreditRoundDue(ctx)
@@ -168,9 +174,15 @@ func (ls *LedgerState) compactRewardCreditChunk(
 		if len(rounds) <= rewardCreditRoundsKeptUnfolded {
 			return nil
 		}
+		foldSlot, err := ls.rewardCreditFoldSlot(
+			txn, rounds[len(rounds)-1].BoundarySlot,
+		)
+		if err != nil {
+			return fmt.Errorf("reward credit fold slot: %w", err)
+		}
 		for _, round := range rounds[:len(rounds)-rewardCreditRoundsKeptUnfolded] {
-			outputs, err := ldb.ClaimUnfoldedRewardCredits(
-				round.SnapshotEpoch, limit, txn,
+			outputs, err := ls.claimUnfoldedRewardCreditsAt( //nolint:contextcheck // the set applies after commit, under the ledger lifecycle context
+				txn, round.SnapshotEpoch, limit, foldSlot,
 			)
 			if err != nil {
 				return err
@@ -179,7 +191,9 @@ func (ls *LedgerState) compactRewardCreditChunk(
 				continue
 			}
 			done = false
-			if err := ls.writeClaimedRewardCredits(ctx, txn, outputs); err != nil {
+			if err := ls.writeClaimedRewardCreditsAt(
+				ctx, txn, outputs, foldSlot,
+			); err != nil {
 				return fmt.Errorf(
 					"compact reward round %d: %w", round.SnapshotEpoch, err,
 				)
@@ -189,6 +203,64 @@ func (ls *LedgerState) compactRewardCreditChunk(
 		return nil
 	})
 	return done, err
+}
+
+// rewardCreditFoldSlot is the slot a compaction fold is journaled at: the
+// highest slot the set holds or is about to hold rows at, as txn sees it. The
+// fold runs after those writes, so a rollback to or above that slot keeps it,
+// and a rollback below undoes it together with every account write journaled
+// above the target, whose pre-images lack the credit. Journaled lower, the
+// fold would stay below such a target while the account is restored without
+// the credit. That slot is the highest of
+//   - the set's tip;
+//   - the tip of a batch that has committed but not reached the set, which a
+//     block commit leaves between its commit and its apply; and
+//   - newestBoundary, the boundary slot of the newest credited round: an epoch
+//     boundary writes accounts (POOLREAP) at its own slot, which no block has
+//     advanced the tip to yet.
+//
+// A tip that cannot be read fails the read: without it the slot could fall
+// below the set's writes.
+func (ls *LedgerState) rewardCreditFoldSlot(
+	txn ledgerdb.Txn,
+	newestBoundary uint64,
+) (uint64, error) {
+	slot := newestBoundary
+	ls.utxoSetApplyMu.RLock()
+	defer ls.utxoSetApplyMu.RUnlock()
+	var own *utxoSetBatch
+	ls.utxoSetMu.Lock()
+	own = ls.utxoSetBatches[txn]
+	ls.utxoSetMu.Unlock()
+	for _, b := range ls.utxoSetBatchesSeenBy(ls.pinOf(txn), own) {
+		if b.tip != nil {
+			slot = max(slot, b.tip.Slot)
+		}
+	}
+	if tr, ok := ls.readSet(txn).(UtxoSetTipReader); ok {
+		tip, has, err := tr.Tip()
+		if err != nil {
+			return 0, fmt.Errorf("read the set tip: %w", err)
+		}
+		if has {
+			slot = max(slot, tip.Slot)
+		}
+	}
+	return slot, nil
+}
+
+// claimUnfoldedRewardCreditsAt claims up to limit unfolded credits of one
+// round, journaling the removal of their outputs at slot.
+func (ls *LedgerState) claimUnfoldedRewardCreditsAt(
+	txn ledgerdb.Txn,
+	snapshotEpoch uint64,
+	limit int,
+	slot uint64,
+) ([]*models.RewardAccountOutput, error) {
+	if s, ok := ls.ledgerDB().(stagingLedgerDB); ok {
+		return s.claimUnfoldedFromSetAt(txn, snapshotEpoch, limit, slot)
+	}
+	return ls.ledgerDB().ClaimUnfoldedRewardCredits(snapshotEpoch, limit, txn)
 }
 
 // utxoSetHolder is a set whose Close waits for the readers holding it open.
@@ -223,4 +295,53 @@ func (ls *LedgerState) rewardCreditRoundDue(ctx context.Context) (bool, error) {
 		rounds[len(rounds)-rewardCreditRoundsKeptUnfolded-1].SnapshotEpoch,
 		txn,
 	)
+}
+
+// lockRewardCreditFold takes transactionEventMutex and
+// rewardPrecomputeWriteMu for one fold transaction and returns their release.
+// It waits for either only while holding neither. A reward or ratification
+// writer holds rewardPrecomputeWriteMu across its transaction, and a block
+// must not queue behind a fold that is waiting for that writer. Whichever
+// lock the wait did not take is taken with TryLock, so the only order
+// anything waits in stays the one a rollback uses: transactionEventMutex,
+// then rewardPrecomputeWriteMu.
+//
+// ok is false when the ledger began to close before the fold held both
+// locks; the caller must not fold. Close waits for the job, which checks the
+// closed flag only between folds, so a fold that waited out a block or a
+// reward writer while Close began does not start another transaction.
+func (ls *LedgerState) lockRewardCreditFold() (release func(), ok bool) {
+	release = func() {
+		ls.rewardPrecomputeWriteMu.Unlock()
+		ls.transactionEventMutex.Unlock()
+	}
+	held := func() (func(), bool) {
+		if ls.closed.Load() {
+			release()
+			return nil, false
+		}
+		return release, true
+	}
+	for {
+		if !ls.lockTransactionEventsUntilClosed() {
+			return nil, false
+		}
+		if ls.rewardPrecomputeWriteMu.TryLock() {
+			return held()
+		}
+		ls.transactionEventMutex.Unlock()
+		ls.rewardPrecomputeWriteMu.Lock()
+		if ls.transactionEventMutex.TryLock() {
+			return held()
+		}
+		ls.rewardPrecomputeWriteMu.Unlock()
+	}
+}
+
+// lockTransactionEventsUntilClosed takes transactionEventMutex, or reports
+// false when the ledger begins to close first. Close waits for the compaction
+// job after its bounded wait for block apply, so the job must not wait on a
+// block transaction that outlived that bound.
+func (ls *LedgerState) lockTransactionEventsUntilClosed() bool {
+	return ls.transactionEventMutex.LockUntil(ls.closeCh())
 }

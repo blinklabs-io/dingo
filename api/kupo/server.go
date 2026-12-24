@@ -24,6 +24,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/internal/apilistener"
 	"github.com/blinklabs-io/dingo/internal/apiready"
+	"github.com/blinklabs-io/dingo/internal/apitracing"
 	"github.com/blinklabs-io/dingo/internal/httpcors"
 )
 
@@ -32,9 +33,11 @@ const (
 	// client that has stopped reading. It is refreshed before every write, so
 	// a steadily read stream of any length is unaffected.
 	responseWriteTimeout = 2 * time.Minute
-	// maxRequestBodyBytes bounds a request body; pattern-mutation bodies are
-	// far smaller.
-	maxRequestBodyBytes int64 = 4 << 20
+	// DefaultMaxRequestBodyBytes is the default request body bound: 4 MiB.
+	// The only request bodies are pattern mutations, a JSON list of patterns
+	// of at most about 140 bytes each (a bech32 address is at most 103
+	// characters), so 4 MiB holds about 29000 patterns.
+	DefaultMaxRequestBodyBytes int64 = 4 << 20
 )
 
 // Server is a Kupo-compatible HTTP API backed by Dingo's complete index.
@@ -81,13 +84,17 @@ var corsExposeHeaders = []string{
 	"X-Most-Recent-Checkpoint",
 }
 
-func (s *Server) handler() http.Handler {
+func (s *Server) buildMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	for _, prefix := range []string{"", "/v1"} {
 		registerRoutes(mux, prefix, s)
 	}
 	mux.HandleFunc("/", s.handleNotFound)
+	return mux
+}
 
+func (s *Server) handler() http.Handler {
+	mux := s.buildMux()
 	gated := apiready.Middleware(
 		s.ready, classifyRoute,
 		func(w http.ResponseWriter, status int, message string) {
@@ -95,11 +102,14 @@ func (s *Server) handler() http.Handler {
 		},
 		mux,
 	)
-	limited := http.MaxBytesHandler(s.boundWrites(gated), maxRequestBodyBytes)
-	return httpcors.Handler(limited, httpcors.Config{
+	limited := s.boundWrites(gated)
+	if s.config.MaxRequestBodyBytes > 0 {
+		limited = http.MaxBytesHandler(limited, s.config.MaxRequestBodyBytes)
+	}
+	return apitracing.Handler(mux, httpcors.Handler(limited, httpcors.Config{
 		AllowedOrigins: s.config.CORSAllowedOrigins,
 		ExposeHeaders:  corsExposeHeaders,
-	})
+	}), "kupo")
 }
 
 func (s *Server) boundWrites(next http.Handler) http.Handler {
@@ -138,24 +148,6 @@ func (w *progressResponseWriter) Write(p []byte) (int, error) {
 		w.logger.Debug("could not bound Kupo response write", "error", err)
 	}
 	return w.ResponseWriter.Write(p)
-}
-
-// RoutePatterns returns every method-and-path pattern the API registers.
-func RoutePatterns() []string {
-	rec := &patternRecorder{}
-	for _, prefix := range []string{"", "/v1"} {
-		registerRoutes(rec, prefix, &Server{})
-	}
-	return rec.patterns
-}
-
-type patternRecorder struct{ patterns []string }
-
-func (r *patternRecorder) HandleFunc(
-	pattern string,
-	_ func(http.ResponseWriter, *http.Request),
-) {
-	r.patterns = append(r.patterns, pattern)
 }
 
 func registerRoutes(mux interface {
@@ -218,6 +210,7 @@ func (s *Server) Start(ctx context.Context) error {
 
 	server, bindDone, err := s.listener.Publish(func() *http.Server {
 		return &http.Server{
+			BaseContext:       apitracing.BaseContext(ctx),
 			Addr:              s.config.ListenAddress,
 			Handler:           s.handler(),
 			ReadHeaderTimeout: 60 * time.Second,

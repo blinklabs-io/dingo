@@ -110,8 +110,12 @@ func TestElectingVrfKeyHashUsesTheCaptureSlotInDijkstra(t *testing.T) {
 	newKey := bytes.Repeat([]byte{0x44}, 32)
 	seedMusashiRotation(t, ls, pool, oldKey, newKey)
 
-	cutoff, captured, ok, err := ls.electingPoolParamsCutoffSlot(
-		tb.block, musashiFailingEpoch, pool,
+	epochCache := ls.epochCacheSnapshot()
+	snap := ls.resolveElectingSnapshot(
+		tb.block, musashiFailingEpoch, pool, epochCache,
+	)
+	cutoff, captured, ok, err := ls.electingPoolParamsCutoffSlotFromSnapshot(
+		snap, epochCache,
 	)
 	require.NoError(t, err)
 	require.True(t, ok)
@@ -196,8 +200,12 @@ func TestElectingVrfKeyHashStillLagsPoolParamsBeforeDijkstra(t *testing.T) {
 	newKey := bytes.Repeat([]byte{0x44}, 32)
 	seedMusashiRotation(t, ls, pool, oldKey, newKey)
 
-	cutoff, captured, ok, err := ls.electingPoolParamsCutoffSlot(
-		tb.block, musashiFailingEpoch, pool,
+	epochCache := ls.epochCacheSnapshot()
+	snap := ls.resolveElectingSnapshot(
+		tb.block, musashiFailingEpoch, pool, epochCache,
+	)
+	cutoff, captured, ok, err := ls.electingPoolParamsCutoffSlotFromSnapshot(
+		snap, epochCache,
 	)
 	require.NoError(t, err)
 	require.True(t, ok)
@@ -243,8 +251,12 @@ func TestElectingPoolParamsCutoffSlotUsesTheSnapshotEpochsEra(t *testing.T) {
 	newKey := bytes.Repeat([]byte{0x44}, 32)
 	seedMusashiRotation(t, ls, pool, oldKey, newKey)
 
-	cutoff, _, ok, err := ls.electingPoolParamsCutoffSlot(
-		tb.block, musashiFailingEpoch, pool,
+	epochCache := ls.epochCacheSnapshot()
+	snap := ls.resolveElectingSnapshot(
+		tb.block, musashiFailingEpoch, pool, epochCache,
+	)
+	cutoff, _, ok, err := ls.electingPoolParamsCutoffSlotFromSnapshot(
+		snap, epochCache,
 	)
 	require.NoError(t, err)
 	require.True(t, ok)
@@ -355,8 +367,12 @@ func TestElectingVrfKeyHashLagsPoolParamsByOneEpoch(t *testing.T) {
 		{"epoch 39 elected by mark(38)", 39, 3_196_799},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			gotCutoff, _, ok, err := ls.electingPoolParamsCutoffSlot(
-				tb.block, tc.epoch, pool,
+			epochCache := ls.epochCacheSnapshot()
+			snap := ls.resolveElectingSnapshot(
+				tb.block, tc.epoch, pool, epochCache,
+			)
+			gotCutoff, _, ok, err := ls.electingPoolParamsCutoffSlotFromSnapshot(
+				snap, epochCache,
 			)
 			require.NoError(t, err)
 			require.True(t, ok)
@@ -387,7 +403,7 @@ func TestElectingVrfKeyHashLagsPoolParamsByOneEpoch(t *testing.T) {
 }
 
 // blockEpochId resolves the epoch a block falls in, the way
-// verifyBlockHeaderState resolves it before calling verifyRegisteredVrfKey.
+// header verification resolves it before calling verifyRegisteredVrfKey.
 // Tests use it rather than a literal so they keep matching the harness's epoch
 // cache if that changes.
 func blockEpochId(
@@ -495,8 +511,9 @@ func TestElectingPoolParamsCutoffSlotUsesTheSuppliedEpochCache(t *testing.T) {
 	seedPoolStakeSnapshotOfTypeAtSlot(t, db, 37,
 		models.PoolStakeSnapshotTypeMark, pool[:], 1_000, 10_000, 3_196_799)
 
-	cutoff, captured, ok, err := ls.electingPoolParamsCutoffSlotWithCache(
-		tb.block, 38, pool, supplied,
+	snap := ls.resolveElectingSnapshot(tb.block, 38, pool, supplied)
+	cutoff, captured, ok, err := ls.electingPoolParamsCutoffSlotFromSnapshot(
+		snap, supplied,
 	)
 	require.NoError(t, err,
 		"the boundary must be resolved against the supplied cache")
@@ -543,7 +560,10 @@ func TestLeaderEligibilityStakeUsesTheSuppliedEpochCache(t *testing.T) {
 		models.PoolStakeSnapshotTypeActive, pool[:], 1_000, 10_000)
 
 	poolStake, totalStake, snapshotEpoch, snapshotType, skip, err :=
-		ls.leaderEligibilityStakeWithCache(tb.block, 38, pool, supplied)
+		ls.leaderEligibilityStakeFromSnapshot(
+			tb.block, 38, pool,
+			ls.resolveElectingSnapshot(tb.block, 38, pool, supplied),
+		)
 	require.NoError(t, err,
 		"the electing snapshot must be selected from the supplied cache")
 	assert.False(t, skip)
@@ -554,10 +574,10 @@ func TestLeaderEligibilityStakeUsesTheSuppliedEpochCache(t *testing.T) {
 }
 
 // TestLeaderEligibilityStakeSkipDecisionUsesTheSuppliedEpochCache completes the
-// pairing. shouldSkipPostMithrilMarkEligibility decides whether to bypass the
-// leader-eligibility threshold entirely for a mark snapshot reconstructed after
-// its own boundary, and it read ls.epochCache directly -- a third generation,
-// and the mutable field rather than a published snapshot.
+// pairing. The mark-snapshot check decides whether to bypass the
+// leader-eligibility threshold for a snapshot reconstructed after its own
+// boundary. It previously read the mutable epoch cache directly, introducing
+// another cache generation into the decision.
 //
 // A bypass is the most consequential of the three decisions in this path: it
 // admits a block whose stake eligibility nothing checked. It must be taken
@@ -613,7 +633,10 @@ func TestLeaderEligibilityStakeSkipDecisionUsesTheSuppliedEpochCache(
 		models.PoolStakeSnapshotTypeMark, other[:], 9_000, 0, 3_290_000)
 
 	poolStake, totalStake, _, _, skip, err :=
-		ls.leaderEligibilityStakeWithCache(tb.block, 39, pool, supplied)
+		ls.leaderEligibilityStakeFromSnapshot(
+			tb.block, 39, pool,
+			ls.resolveElectingSnapshot(tb.block, 39, pool, supplied),
+		)
 	require.NoError(t, err)
 	assert.False(t, skip,
 		"the bypass must be decided on the supplied cache, which places the "+
@@ -664,8 +687,12 @@ func TestElectingVrfKeyHashUsesFrozenMithrilSnapshotKey(t *testing.T) {
 		models.PoolStakeSnapshotTypeMark, pool[:], electedKey,
 		1_000, 10_000, 3_196_799)
 
-	cutoff, captured, ok, err := ls.electingPoolParamsCutoffSlot(
-		tb.block, 38, pool,
+	epochCache := ls.epochCacheSnapshot()
+	snap := ls.resolveElectingSnapshot(
+		tb.block, 38, pool, epochCache,
+	)
+	cutoff, captured, ok, err := ls.electingPoolParamsCutoffSlotFromSnapshot(
+		snap, epochCache,
 	)
 	require.NoError(t, err)
 	require.True(t, ok)
@@ -765,8 +792,12 @@ func TestElectingVrfKeyHashDefersImportedRotationInDijkstra(t *testing.T) {
 		anchorSlot)
 	tb := createTestBlock(t, [32]byte{60}, 60, tamperNone)
 	tb.block.slot = anchorSlot + 1
-	cutoff, captured, ok, err := ls.electingPoolParamsCutoffSlot(
-		tb.block, 31, pool,
+	epochCache := ls.epochCacheSnapshot()
+	snap := ls.resolveElectingSnapshot(
+		tb.block, 31, pool, epochCache,
+	)
+	cutoff, captured, ok, err := ls.electingPoolParamsCutoffSlotFromSnapshot(
+		snap, epochCache,
 	)
 	require.NoError(t, err)
 	require.True(t, ok)

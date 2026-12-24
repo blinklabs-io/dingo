@@ -15,6 +15,7 @@
 package ledger
 
 import (
+	"bytes"
 	"fmt"
 	"sync"
 	"testing"
@@ -23,21 +24,65 @@ import (
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
+	"github.com/blinklabs-io/ouroboros-mock/fixtures"
 	"github.com/stretchr/testify/require"
 
 	"github.com/blinklabs-io/dingo/chain"
-	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/plugin/blob"
+	dbtypes "github.com/blinklabs-io/dingo/database/types"
 )
+
+type observedBlockHashIndex struct {
+	blob.BlobStore
+	afterGet func([]byte) error
+}
+
+func (s observedBlockHashIndex) Get(txn dbtypes.Txn, key []byte) ([]byte, error) {
+	value, err := s.BlobStore.Get(txn, key)
+	if hash, ok := bytes.CutPrefix(key, []byte(dbtypes.BlockHashIndexKeyPrefix)); ok {
+		if fault := s.afterGet(hash); fault != nil {
+			return nil, fault
+		}
+	}
+	return value, err
+}
+
+func observeBlockHashIndex(t *testing.T, ls *LedgerState, afterGet func([]byte) error) {
+	t.Helper()
+	store := observedBlockHashIndex{BlobStore: ls.db.Blob(), afterGet: afterGet}
+	_, drain := ls.db.SetBlobStore(store)
+	drain()
+	t.Cleanup(func() {
+		_, drain := ls.db.SetBlobStore(store.BlobStore)
+		drain()
+	})
+}
 
 type saturatedForkPathScenario struct {
 	fixture *chainsyncRollbackFixture
 	headers []mockHeader
 	mu      sync.Mutex
-	stored  map[string]models.Block
 	known   map[string]mockHeader
 	// blockReads and peerReads count block-store and peer-record lookups.
 	blockReads int
 	peerReads  int
+}
+
+func newBabbageForkPathFixture(t *testing.T) *chainsyncRollbackFixture {
+	t.Helper()
+	blocks, err := fixtures.GenerateBabbageChain(1, lcommon.Blake2b256{}, 10, 10, 2)
+	require.NoError(t, err)
+	raw := func(block gledger.Block) chain.RawBlock {
+		return chain.RawBlock{
+			Slot:        block.SlotNumber(),
+			Hash:        block.Hash().Bytes(),
+			BlockNumber: block.BlockNumber(),
+			Type:        uint(block.Type()),
+			PrevHash:    block.PrevHash().Bytes(),
+			Cbor:        block.Cbor(),
+		}
+	}
+	return newChainsyncRollbackFixtureWithBlocks(t, newTestDB(t), raw(blocks[0]), raw(blocks[1]), nil)
 }
 
 // newSaturatedForkPathScenario builds a peer chain of limit+extra headers
@@ -48,27 +93,17 @@ func newSaturatedForkPathScenario(
 	extra int,
 ) *saturatedForkPathScenario {
 	t.Helper()
-	fixture := newChainsyncRollbackFixture(t)
+	fixture := newBabbageForkPathFixture(t)
 	s := &saturatedForkPathScenario{
 		fixture: fixture,
-		stored:  make(map[string]models.Block),
 		known:   make(map[string]mockHeader),
 	}
-	s.stored[string(fixture.currentTip.Point.Hash)] = models.Block{
-		Hash:   fixture.currentTip.Point.Hash,
-		Slot:   fixture.currentTip.Point.Slot,
-		Number: fixture.currentTip.BlockNumber,
-		Type:   uint(gledger.BlockTypeBabbage),
-	}
-	fixture.ls.lookupBlockByHash = func(hash []byte) (models.Block, error) {
+	observeBlockHashIndex(t, fixture.ls, func([]byte) error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		s.blockReads++
-		if block, ok := s.stored[string(hash)]; ok {
-			return block, nil
-		}
-		return models.Block{}, models.ErrBlockNotFound
-	}
+		return nil
+	})
 	s.headers = make([]mockHeader, fixture.ls.peerHeaderHistoryLimit()+extra)
 	prevHash := fixture.currentTip.Point.Hash
 	for i := range s.headers {
@@ -142,7 +177,6 @@ func (s *saturatedForkPathScenario) resetReads() {
 func (s *saturatedForkPathScenario) adopt(t *testing.T, headers []mockHeader) {
 	t.Helper()
 	raw := make([]chain.RawBlock, 0, len(headers))
-	s.mu.Lock()
 	for _, header := range headers {
 		raw = append(raw, chain.RawBlock{
 			Slot:        header.slot,
@@ -152,14 +186,7 @@ func (s *saturatedForkPathScenario) adopt(t *testing.T, headers []mockHeader) {
 			PrevHash:    header.PrevHash().Bytes(),
 			Cbor:        []byte{0x80},
 		})
-		s.stored[string(header.Hash().Bytes())] = models.Block{
-			Hash:   header.Hash().Bytes(),
-			Slot:   header.slot,
-			Number: header.blockNumber,
-			Type:   uint(gledger.BlockTypeBabbage),
-		}
 	}
-	s.mu.Unlock()
 	require.NoError(t, s.fixture.ls.chain.AddRawBlocks(t.Context(), raw))
 }
 

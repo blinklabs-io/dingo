@@ -16,7 +16,6 @@ package mithril
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 )
@@ -27,76 +26,6 @@ type ResolvedStakeDistribution struct {
 	Kind                     string
 	MithrilStakeDistribution *MithrilStakeDistribution
 	CardanoStakeDistribution *CardanoStakeDistribution
-}
-
-// ResolveStakeDistributionForCertificate locates the stake-distribution
-// artifact referenced by a verified certificate chain result.
-func ResolveStakeDistributionForCertificate(
-	ctx context.Context,
-	client *Client,
-	verification *CertificateChainVerificationResult,
-) (*ResolvedStakeDistribution, error) {
-	if client == nil {
-		return nil, errors.New("mithril client is nil")
-	}
-	if verification == nil || verification.LeafCertificate == nil {
-		return nil, errors.New("certificate verification result is incomplete")
-	}
-	certificate := verification.LeafCertificate
-	kind := verification.SignedEntityKind
-	source := "leaf"
-	if kind != signedEntityTypeMithrilStakeDistribution &&
-		kind != signedEntityTypeCardanoStakeDistribution {
-		source = "chain"
-		certificate = certificateForSignedEntityKind(verification,
-			signedEntityTypeMithrilStakeDistribution)
-		kind = signedEntityTypeMithrilStakeDistribution
-		if certificate == nil {
-			certificate = certificateForSignedEntityKind(verification,
-				signedEntityTypeCardanoStakeDistribution)
-			kind = signedEntityTypeCardanoStakeDistribution
-		}
-		if certificate == nil {
-			return nil, fmt.Errorf(
-				"no stake distribution artifact found for signed entity kind %q",
-				verification.SignedEntityKind,
-			)
-		}
-	}
-	result := &ResolvedStakeDistribution{Kind: kind}
-	switch kind {
-	case signedEntityTypeMithrilStakeDistribution:
-		artifact, err := resolveMithrilStakeDistribution(
-			ctx,
-			client,
-			certificate,
-			true,
-		)
-		if err != nil {
-			return nil, fmt.Errorf(
-				"resolving Mithril stake distribution for %s certificate: %w",
-				source,
-				err,
-			)
-		}
-		result.MithrilStakeDistribution = artifact
-	case signedEntityTypeCardanoStakeDistribution:
-		artifact, err := resolveCardanoStakeDistribution(
-			ctx,
-			client,
-			certificate,
-			true,
-		)
-		if err != nil {
-			return nil, fmt.Errorf(
-				"resolving Cardano stake distribution for %s certificate: %w",
-				source,
-				err,
-			)
-		}
-		result.CardanoStakeDistribution = artifact
-	}
-	return result, nil
 }
 
 // resolveMithrilStakeDistribution looks up the Mithril stake distribution

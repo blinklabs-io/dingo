@@ -130,7 +130,7 @@ func TestManifestConfiguredLimit(t *testing.T) {
 		_, readErr := lifecycle.ReadManifest(dir, opts...)
 		_, parseErr := lifecycle.ParseManifest(data, opts...)
 		_, peekErr := lifecycle.PeekManifest(context.Background(), nil, dir, opts...)
-		entries, listErr := lifecycle.ListSnapshots(base, opts...)
+		entries, listErr := lifecycle.ListSnapshotsContext(t.Context(), base, opts...)
 		writeErr := lifecycle.WriteManifest(dir, m, opts...)
 		for _, err := range []error{readErr, parseErr, peekErr, listErr, writeErr} {
 			if maxBytes < int64(len(data)) {
@@ -151,9 +151,19 @@ func TestManifestConfiguredLimit(t *testing.T) {
 	}
 	// A label that exceeds the exact input limit must fail without replacing
 	// the valid manifest. Raising that same per-call limit permits the update.
-	err = lifecycle.LabelSnapshot(dir, "longer label", "", lifecycle.WithManifestMaxBytes(int64(len(data))))
+	err = lifecycle.LabelSnapshotForTest(
+		t.Context(), dir, "longer label", "",
+		lifecycle.WithManifestMaxBytes(int64(len(data))),
+	)
+	require.ErrorIs(t, err, lifecycle.ErrManifestTooLarge)
 	require.ErrorContains(t, err, "exceeds maximum")
-	require.NoError(t, lifecycle.LabelSnapshot(dir, "longer label", "", lifecycle.WithManifestMaxBytes(int64(len(data)+100))))
+	current, err := os.ReadFile(filepath.Join(dir, lifecycle.ManifestFileName))
+	require.NoError(t, err)
+	require.Equal(t, data, current, "a rejected label must preserve the original manifest")
+	require.NoError(t, lifecycle.LabelSnapshotForTest(
+		t.Context(), dir, "longer label", "",
+		lifecycle.WithManifestMaxBytes(int64(len(data)+100)),
+	))
 }
 
 func TestManifestNegativeLimit(t *testing.T) {
@@ -233,7 +243,7 @@ func TestWriteManifestLeavesNoLeftoverTempFile(t *testing.T) {
 // a real gap: WriteManifest used to write directly to
 // manifest.json (truncating any existing content first), so an
 // interruption partway through could leave a corrupt, partially-written
-// file in its place -- most dangerous for LabelSnapshot, which rewrites
+// file in its place when labeling an existing snapshot, which rewrites
 // the manifest of an already-complete snapshot. This forces the failure
 // mode a truncating write can't ever produce cleanly: something already
 // occupies manifest.json's path in a way the final atomic rename cannot
@@ -276,8 +286,8 @@ func TestCheckPluginMatch(t *testing.T) {
 	require.Error(t, m.CheckPluginMatch("badger", "postgres"))
 }
 
-// TestLabelSnapshotSetsNameAndDescription verifies that LabelSnapshot
-// sets Name/Description and rewrites the manifest with all else unchanged.
+// TestLabelSnapshotSetsNameAndDescription checks that labeling rewrites the
+// manifest with the new name and description and preserves its tip.
 func TestLabelSnapshotSetsNameAndDescription(t *testing.T) {
 	t.Parallel()
 
@@ -286,7 +296,9 @@ func TestLabelSnapshotSetsNameAndDescription(t *testing.T) {
 
 	require.NoError(
 		t,
-		lifecycle.LabelSnapshot(dir, "nightly", "pre-hardfork backup"),
+		lifecycle.LabelSnapshotForTest(
+			t.Context(), dir, "nightly", "pre-hardfork backup",
+		),
 	)
 
 	got, err := lifecycle.ReadManifest(dir)
@@ -303,7 +315,7 @@ func TestLabelSnapshotMissingManifestErrors(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	err := lifecycle.LabelSnapshot(dir, "name", "description")
+	err := lifecycle.LabelSnapshotForTest(t.Context(), dir, "name", "description")
 	require.Error(t, err)
 }
 

@@ -108,6 +108,7 @@ func TestEnvironmentPrefixesUnchangedForBuiltIns(t *testing.T) {
 		CapabilityStorageBlob:      "DINGO_PLUGINS_STORAGE_BLOB_",
 		CapabilityStorageMetadata:  "DINGO_PLUGINS_STORAGE_METADATA_",
 		CapabilityStorageImmutable: "DINGO_PLUGINS_STORAGE_IMMUTABLE_",
+		CapabilityStorageBackup:    "DINGO_PLUGINS_STORAGE_BACKUP_",
 		CapabilityConsensus:        "DINGO_PLUGINS_CONSENSUS_",
 		CapabilityMempool:          "DINGO_PLUGINS_MEMPOOL_",
 		CapabilityAPIBlockfrost:    "DINGO_PLUGINS_API_BLOCKFROST_",
@@ -115,6 +116,7 @@ func TestEnvironmentPrefixesUnchangedForBuiltIns(t *testing.T) {
 		CapabilityAPIMesh:          "DINGO_PLUGINS_API_MESH_",
 		CapabilityAPIUtxorpc:       "DINGO_PLUGINS_API_UTXORPC_",
 		CapabilityAPIMcp:           "DINGO_PLUGINS_API_MCP_",
+		CapabilityAPIOgmios:        "DINGO_PLUGINS_API_OGMIOS_",
 	}
 	require.Len(t, want, len(AllCapabilities()))
 	for _, capability := range AllCapabilities() {

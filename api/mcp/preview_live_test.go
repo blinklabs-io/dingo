@@ -93,7 +93,7 @@ func TestPreviewLiveEvaluation(t *testing.T) {
 	err = db.QueryRowContext(ctx, `
 SELECT tx_id, output_idx, payment_key, amount
 FROM utxo u
-WHERE deleted_slot=0 AND payment_script=0 AND length(payment_key)=28
+WHERE NOT EXISTS (SELECT 1 FROM utxo_spend s WHERE s.utxo_id=u.id) AND payment_script=0 AND length(payment_key)=28
   AND (datum_hash IS NULL OR length(datum_hash)=0)
   AND CAST(amount AS INTEGER)>5000000
   AND NOT EXISTS (SELECT 1 FROM asset_holding WHERE utxo_id=u.id)

@@ -296,7 +296,7 @@ func TestFetchEndorserBlockByPointDoesNotFailOverOnLocalWriteFailure(
 ) {
 	t.Parallel()
 	cm, peers := newLeiosBackfillSelectorPeers(t, "one", "two")
-	state := chainsync.NewState(nil, nil)
+	state := chainsync.NewStateWithConfig(nil, nil, chainsync.DefaultConfig())
 	state.SetClientConnId(peers[0].Id())
 	o := newOuroboros(OuroborosConfig{ConnManager: cm, ChainsyncState: state})
 	point := ocommon.NewPoint(200, []byte{1, 2})

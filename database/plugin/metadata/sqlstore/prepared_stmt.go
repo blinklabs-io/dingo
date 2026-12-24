@@ -21,7 +21,6 @@ import (
 	"time"
 
 	sqlitequery "github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/internal/query/sqlite"
-	"github.com/blinklabs-io/dingo/database/types"
 )
 
 // hotStatements is the fixed, exhaustive list of query texts Start prepares
@@ -40,6 +39,9 @@ var (
 
 // hotList returns the hot statements of the store's dialect.
 func (s *Store) hotList() []string {
+	if s.indexerProfile != "" {
+		return nil
+	}
 	if s.dialect.Name() == "sqlite" {
 		return hotStatements
 	}
@@ -53,6 +55,7 @@ func hotStatementsFor(u *utxoSQL) []string {
 		rewardLiveStakeUpsertQuery,
 		rewardLiveStakeUpsertKeepPoolQuery,
 		rewardLiveStakeUtxoStakeQuery,
+		poolLiveStakeAddQuery,
 		insertUtxoQuery,
 		u.insertIgnore,
 		u.repairConflicted,
@@ -74,7 +77,6 @@ func hotStatementsFor(u *utxoSQL) []string {
 		appliedTransactionUpdateSQL,
 		committeeHotAuthorizationDeleteIDQuery,
 		u.getSpendState,
-		u.getSpendStateHash,
 		poolOpCertSequenceInsertSQL,
 		poolOpCertSequenceBySlotSQL,
 		poolUpdateLatestOpCertSequenceSQL,
@@ -110,7 +112,7 @@ func hotStatementsFor(u *utxoSQL) []string {
 	}
 	queries = append(queries, upsertAccountChangedSQLs[:]...)
 	for _, size := range sqliteInListSizes {
-		queries = append(queries, u.stakeConsumedDeltaQuery(size))
+		queries = append(queries, u.spendLookupQuery(size))
 	}
 	for _, table := range transactionWitnessTables {
 		queries = append(queries, TransactionWitnessCleanupSQL(table))
@@ -127,22 +129,17 @@ func hotStatementsFor(u *utxoSQL) []string {
 			queries = append(queries, u.edgeInsertQuery(table, size))
 		}
 	}
-	for n := 1; n <= utxoSpendBatchSize; n++ {
-		queries = append(queries, consumeUtxosByIDQuery(n))
+	for n := 1; n <= utxoInsertBatchSize; n++ {
+		queries = append(queries, u.spendInsert(n))
 	}
 	if !u.sqlite {
-		return append(queries, consumeUtxoSQL)
+		return queries
 	}
-	queries = append(queries, u.insertResult, u.insertResultIgnore,
-		consumeUtxoSQLiteReturningSQL)
+	queries = append(
+		queries, u.insertResult, u.insertResultIgnore, utxoSequenceSQL,
+	)
 	for rowCount := 2; rowCount <= utxoInsertBatchSize; rowCount++ {
 		queries = append(queries, insertUtxoBatchQuery(rowCount))
-	}
-	for rowCount := 2; rowCount <= utxoSpendBatchSize; rowCount++ {
-		queries = append(queries,
-			consumeUtxosBatchQuery(rowCount, false),
-			consumeUtxosBatchQuery(rowCount, true),
-		)
 	}
 	return queries
 }
@@ -171,7 +168,6 @@ var hotStatementSet = func() map[string]struct{} {
 func cacheableForDialect(dialect, query string) bool {
 	if dialect != "sqlite" && (isSQLiteBatchQuery(query) ||
 		query == transactionIdentityInsertSQL ||
-		query == consumeUtxoSQLiteReturningSQL ||
 		query == sqliteUtxoSQL.insertResult ||
 		query == sqliteUtxoSQL.insertResultIgnore) {
 		return false
@@ -180,8 +176,7 @@ func cacheableForDialect(dialect, query string) bool {
 }
 
 func isSQLiteBatchQuery(query string) bool {
-	return strings.HasPrefix(query, "-- name: InsertUtxoBatch ") ||
-		strings.HasPrefix(query, "-- name: ConsumeUtxosBatch")
+	return strings.HasPrefix(query, "-- name: InsertUtxoBatch ")
 }
 
 // prepareHotStatements prepares every entry in hotStatements once against
@@ -241,8 +236,10 @@ func (s *Store) prepareHotStatements(ctx context.Context) {
 		return
 	}
 	fresh := s.buildHotStatements(ctx)
+	freshRead := s.buildReadStatements(ctx)
 	s.stmtMu.Lock()
 	s.stmts = fresh
+	s.readStmts = freshRead
 	s.stmtMu.Unlock()
 }
 
@@ -250,13 +247,38 @@ func (s *Store) prepareHotStatements(ctx context.Context) {
 // s.writeDB and returns them without installing anything; see
 // prepareHotStatements for the caching rules.
 func (s *Store) buildHotStatements(ctx context.Context) map[string]*sql.Stmt {
+	return s.prepareStatements(ctx, s.writeDB, false)
+}
+
+// buildReadStatements prepares the hot SELECT statements against the
+// read-only pool and returns them without installing anything. It returns
+// nil when the store has no separate read pool. A statement prepared on the
+// write pool cannot run on a read-pool handle, and a one-shot call on the
+// pool re-parses and re-plans its SQL every time.
+func (s *Store) buildReadStatements(ctx context.Context) map[string]*sql.Stmt {
+	if s.readDB == nil || s.readDB == s.writeDB {
+		return nil
+	}
+	return s.prepareStatements(ctx, s.readDB, true)
+}
+
+func (s *Store) prepareStatements(
+	ctx context.Context,
+	db *sql.DB,
+	selectOnly bool,
+) map[string]*sql.Stmt {
 	prepared := make(map[string]*sql.Stmt, len(s.hotList()))
 	// instrumentedQueryer, not newDialectQueryer directly: PrepareContext is
 	// not counted by countingQueryer (see metrics.go), so this only gains
 	// dialect translation here, same as before -- routed through the shared
 	// helper purely for consistency with every other call site.
-	dialectDB := s.instrumentedQueryer(s.writeDB)
+	dialectDB := s.instrumentedQueryer(db)
 	for _, query := range s.hotList() {
+		if selectOnly {
+			if op, _ := classifySQLStatement(query); op != "select" {
+				continue
+			}
+		}
 		if !cacheableForDialect(s.dialect.Name(), query) {
 			// See insertUtxoQuery's doc comment (transaction_write.go): a
 			// RETURNING-id query is never safe to cache on MySQL, because
@@ -308,7 +330,20 @@ func (s *Store) borrowStmt(
 	db queryer,
 	query string,
 ) (*sql.Stmt, func(), bool) {
-	if stmt, release, ok := s.borrowCachedStmt(query); ok {
+	// A handle on the read pool takes statements prepared against that pool
+	// only: database/sql cannot derive a write-pool statement into a read
+	// transaction.
+	var (
+		stmt    *sql.Stmt
+		release func()
+		ok      bool
+	)
+	if s.usesReadPool(db) {
+		stmt, release, ok = s.borrowReadStmt(query)
+	} else {
+		stmt, release, ok = s.borrowCachedStmt(query)
+	}
+	if ok {
 		return stmt, release, true
 	}
 	if tx, ok := unwrapQueryer(db).(*sql.Tx); ok && s.lazyHotStatements {
@@ -319,6 +354,38 @@ func (s *Store) borrowStmt(
 		return nil, func() {}, false
 	}
 	return s.borrowCachedStmt(query)
+}
+
+// usesReadPool reports whether db runs on the read-only pool of a store that
+// has one: the pool itself, or a transaction begun on it.
+func (s *Store) usesReadPool(db queryer) bool {
+	if s.readDB == s.writeDB {
+		return false
+	}
+	switch v := unwrapQueryer(db).(type) {
+	case *sql.DB:
+		return v == s.readDB
+	case *sql.Tx:
+		s.txStmtMu.Lock()
+		defer s.txStmtMu.Unlock()
+		_, ok := s.readTxs[v]
+		return ok
+	default:
+		return false
+	}
+}
+
+// markReadTx records that tx runs on the read pool, until evictTxStmts.
+func (s *Store) markReadTx(tx *sql.Tx) {
+	if tx == nil {
+		return
+	}
+	s.txStmtMu.Lock()
+	defer s.txStmtMu.Unlock()
+	if s.readTxs == nil {
+		s.readTxs = make(map[*sql.Tx]struct{})
+	}
+	s.readTxs[tx] = struct{}{}
 }
 
 // A transaction already owns its connection, so preparing on it avoids the
@@ -380,21 +447,65 @@ func (s *Store) transactionStmt(
 
 // execBatch runs a row-batch INSERT. Inside a write transaction the statement
 // is prepared once per distinct text on that transaction and reused by every
-// later flush in it; each shape has one text per row count, bounded by the
-// dialect's parameter limit, and the cache dies with the transaction. Outside
-// a transaction, or with a nil Store, it is a plain ExecContext, because
-// preparing on the pool while a transaction holds its only connection would
-// deadlock.
+// later flush in it; each shape has a bounded set of texts, one per row
+// count, and the cache dies with the transaction. Outside a transaction, or
+// with a nil Store, it is a plain ExecContext, because preparing on the pool
+// while a transaction holds its only connection would deadlock.
 func (s *Store) execBatch(
 	ctx context.Context,
 	db queryer,
 	query string,
 	args ...any,
 ) error {
+	_, err := runTransactionStmt(
+		ctx, s, db, query,
+		func(stmt *sql.Stmt) (sql.Result, error) {
+			return stmt.ExecContext(ctx, args...)
+		},
+		func() (sql.Result, error) {
+			return db.ExecContext(ctx, query, args...)
+		},
+	)
+	return err
+}
+
+// queryBatch is execBatch for a query that returns rows: a statement a write
+// transaction runs many times, over lists padded to a bounded set of sizes,
+// is parsed once per text in the transaction.
+func (s *Store) queryBatch(
+	ctx context.Context,
+	db queryer,
+	query string,
+	args ...any,
+) (*sql.Rows, error) {
+	return runTransactionStmt(
+		ctx, s, db, query,
+		func(stmt *sql.Stmt) (*sql.Rows, error) {
+			return stmt.QueryContext(ctx, args...)
+		},
+		func() (*sql.Rows, error) {
+			return db.QueryContext(ctx, query, args...)
+		},
+	)
+}
+
+// runTransactionStmt runs query through run on db's transaction's own
+// prepared statement, after db's read barrier, and through plain otherwise:
+// outside a transaction, with a nil Store, when the statement cannot be
+// prepared, or when database/sql closed it with a cancelled transaction.
+func runTransactionStmt[T any](
+	ctx context.Context,
+	s *Store,
+	db queryer,
+	query string,
+	run func(*sql.Stmt) (T, error),
+	plain func() (T, error),
+) (T, error) {
 	if s != nil {
 		if tx, ok := unwrapQueryer(db).(*sql.Tx); ok {
 			if err := overlayReadBarrier(ctx, db, query); err != nil {
-				return err
+				var zero T
+				return zero, err
 			}
 			// The statement is tx's own; database/sql closes it with tx.
 			if stmt, ok := s.transactionStmt(ctx, tx, query); ok { //nolint:sqlclosecheck
@@ -403,25 +514,20 @@ func (s *Store) execBatch(
 					s.sqlOperations.WithLabelValues(op).Inc()
 				}
 				start := time.Now()
-				_, err := inStatementRegion(
-					ctx,
-					query,
-					func() (sql.Result, error) {
-						return stmt.ExecContext(ctx, args...)
-					},
+				result, err := inStatementRegion(
+					ctx, query, func() (T, error) { return run(stmt) },
 				)
 				if s.sqlQueryDuration != nil {
 					s.sqlQueryDuration.WithLabelValues(op, name).
 						Observe(time.Since(start).Seconds())
 				}
 				if !isClosedStmtErr(err) {
-					return err
+					return result, err
 				}
 			}
 		}
 	}
-	_, err := db.ExecContext(ctx, query, args...)
-	return err
+	return plain()
 }
 
 // prepareLazily prepares and caches query if it is a cacheable hot statement
@@ -513,9 +619,27 @@ func unwrapQueryer(db queryer) queryer {
 func (s *Store) borrowCachedStmt(
 	query string,
 ) (stmt *sql.Stmt, release func(), ok bool) {
+	return s.borrowFrom(false, query)
+}
+
+// borrowReadStmt is borrowCachedStmt for the read-pool cache.
+func (s *Store) borrowReadStmt(
+	query string,
+) (stmt *sql.Stmt, release func(), ok bool) {
+	return s.borrowFrom(true, query)
+}
+
+func (s *Store) borrowFrom(
+	read bool,
+	query string,
+) (stmt *sql.Stmt, release func(), ok bool) {
 	s.stmtMu.Lock()
 	defer s.stmtMu.Unlock()
-	stmt, ok = s.stmts[query]
+	if read {
+		stmt, ok = s.readStmts[query]
+	} else {
+		stmt, ok = s.stmts[query]
+	}
 	if !ok {
 		return nil, func() {}, false
 	}
@@ -523,10 +647,17 @@ func (s *Store) borrowCachedStmt(
 		s.stmtBorrows = make(map[*sql.Stmt]int)
 	}
 	s.stmtBorrows[stmt]++
-	if s.stmtHits == nil {
-		s.stmtHits = make(map[string]uint64)
+	if read {
+		if s.readStmtHits == nil {
+			s.readStmtHits = make(map[string]uint64)
+		}
+		s.readStmtHits[query]++
+	} else {
+		if s.stmtHits == nil {
+			s.stmtHits = make(map[string]uint64)
+		}
+		s.stmtHits[query]++
 	}
-	s.stmtHits[query]++
 	return stmt, func() { s.releaseCachedStmt(stmt) }, true
 }
 
@@ -573,7 +704,9 @@ func (s *Store) retireStatementsLocked(
 func (s *Store) closePreparedStatements() {
 	s.stmtMu.Lock()
 	idle := s.retireStatementsLocked(s.stmts)
+	idle = append(idle, s.retireStatementsLocked(s.readStmts)...)
 	s.stmts = nil
+	s.readStmts = nil
 	s.stmtFailed = nil
 	s.stmtsInvalidated = true
 	s.stmtMu.Unlock()
@@ -646,14 +779,6 @@ func (s *Store) stmtForQueryer(
 	}
 }
 
-// txScopedStmtAfterDerive, when non-nil, runs synchronously inside
-// txScopedStmt immediately after tx.StmtContext returns and before the
-// derived statement is (re-)inserted into s.txStmts. Production code never
-// sets this -- it exists only so a test can force the eviction race window
-// between derivation and insertion deterministically instead of relying on
-// scheduler timing (see TestTxScopedStmtDoesNotLeakAcrossConcurrentEviction).
-var txScopedStmtAfterDerive func()
-
 // txScopedStmt returns the *sql.Stmt tx should use for cached, deriving it
 // with (*sql.Tx).StmtContext only on the first call for this (tx, cached)
 // pair within the transaction's lifetime and returning the same derived
@@ -698,10 +823,10 @@ var txScopedStmtAfterDerive func()
 // run releaseConnection/evictTxStmts in that window and have this call's own
 // insert below recreate the now-evicted entry afterward, retaining a *sql.Stmt
 // tied to an already-finished transaction for the Store's lifetime
-// (TestTxScopedStmtDoesNotLeakAcrossConcurrentEviction reproduces this
-// directly, by calling txScopedStmt and evictTxStmts concurrently against one
-// tx). dingo's real write path never creates that window: withWriteTransaction
-// and database.Txn.Do both run the caller's callback to completion,
+// (TestTxScopedStmtDoesNotLeakAcrossConcurrentEviction reproduces this by
+// deriving a statement while another goroutine commits and evicts its
+// transaction). Dingo's real write path never creates that window:
+// withWriteTransaction and database.Txn.Do both run the caller's callback to completion,
 // synchronously, in the same goroutine that then calls Commit/Rollback, and
 // the one place in the ledger that fans a single logical read out across
 // goroutines against a shared *database.Txn -- queryShelleyUtxoWhole's
@@ -729,9 +854,6 @@ func (s *Store) txScopedStmt(
 	// discards the loser rather than leaking it, so the map never disagrees
 	// with which one is "the" cached derivative even under that race.
 	derived := tx.StmtContext(ctx, cached)
-	if txScopedStmtAfterDerive != nil {
-		txScopedStmtAfterDerive()
-	}
 
 	s.txStmtMu.Lock()
 	defer s.txStmtMu.Unlock()
@@ -759,9 +881,15 @@ func (s *Store) txScopedStmt(
 // this.
 func (s *Store) evictTxStmts(tx *sql.Tx) {
 	s.txStmtMu.Lock()
+	s.evictTxStmtsLocked(tx)
+	s.txStmtMu.Unlock()
+}
+
+// evictTxStmtsLocked requires txStmtMu to be held.
+func (s *Store) evictTxStmtsLocked(tx *sql.Tx) {
 	delete(s.txStmts, tx)
 	delete(s.lazyTxStmts, tx)
-	s.txStmtMu.Unlock()
+	delete(s.readTxs, tx)
 }
 
 // isClosedStmtErr reports database/sql's "statement is closed" error, which
@@ -894,29 +1022,11 @@ func (c cachedDBTX) QueryRowContext(
 	return c.s.queryRowCached(ctx, c.db, query, args...)
 }
 
-// operationalQueriesCached is operationalQueries for callers that run on the
-// write pool or a write transaction, where the hot-statement cache is usable.
-// Use operationalQueries for reads that may run on a separate read pool.
+// operationalQueriesCached is operationalQueries that runs hot statements on
+// the prepared-statement cache of the pool db belongs to.
 func (s *Store) operationalQueriesCached(db queryer) *sqlitequery.Queries {
 	translated := newDialectQueryer(db, s.dialect.Name())
 	return sqlitequery.New(cachedDBTX{DBTX: translated, s: s, db: translated})
-}
-
-// readCanUseWriteCache reports whether a read issued through readDBFromTxn(txn)
-// runs on a handle the write-pool hot-statement cache is valid for. A file-
-// backed SQLite store has a distinct read-only pool, whose reads cannot use
-// statements prepared against writeDB.
-func (s *Store) readCanUseWriteCache(txn types.Txn) bool {
-	if s.readDB == s.writeDB {
-		return true
-	}
-	if txn == nil {
-		return false
-	}
-	if sqlTxn, ok := txn.(*sqlTxn); ok && sqlTxn.readOnly {
-		return false
-	}
-	return true
 }
 
 func (s *Store) queryRowsCached(

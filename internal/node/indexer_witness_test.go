@@ -96,7 +96,7 @@ func TestIndexedWitnessesRenewAccountExpirations(t *testing.T) {
 		require.NoError(t, bf.processBlockTxsBatched(
 			ctx, []lcommon.Transaction{built},
 			ocommon.Point{Slot: slot, Hash: bytes.Repeat([]byte{byte(slot)}, 32)},
-			epoch, eras.ConwayEraDesc.Id, nil, offsets, acc, txn, nil, true,
+			epoch, eras.ConwayEraDesc.Id, nil, offsets, acc, txn, true,
 		))
 	}
 	registration := func(key []byte) lcommon.Certificate {

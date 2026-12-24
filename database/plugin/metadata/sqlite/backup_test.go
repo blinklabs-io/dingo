@@ -17,15 +17,16 @@ package sqlite
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/stretchr/testify/require"
+	"modernc.org/sqlite"
 )
 
 func newBackupStore(t *testing.T, dataDir string) interface {
@@ -142,23 +143,58 @@ func TestCopyReaderToFileRemovesPartialDestinationOnCancellation(t *testing.T) {
 	require.True(t, os.IsNotExist(err))
 }
 
+// interruptedBackups holds the destination for a dedicated backup
+// connection whose staging file should already contain a partial copy.
+var interruptedBackups sync.Map
+
+func init() {
+	sqlite.RegisterConnectionHook(func(_ sqlite.ExecQuerierContext, dsn string) error {
+		value, ok := interruptedBackups.Load(dsn)
+		if !ok {
+			return nil
+		}
+		return occupyBackupFiles(value.(string))
+	})
+}
+
+func occupyBackupFiles(dst string) error {
+	// The source connection opens after the publisher creates its private
+	// staging directory. A nonempty staging file makes SQLite itself reject
+	// VACUUM INTO. The destination represents a concurrent publisher.
+	paths, err := filepath.Glob(filepath.Join(filepath.Dir(dst), ".backup-tmp-*"))
+	if err != nil {
+		return err
+	}
+	if len(paths) != 1 {
+		return errors.New("expected one private backup directory")
+	}
+	staged := filepath.Join(paths[0], filepath.Base(dst))
+	if err := os.WriteFile(staged, []byte("partial"), 0o600); err != nil {
+		return err
+	}
+	return os.WriteFile(dst, []byte("concurrent"), 0o600)
+}
+
 func TestBackupFailureDoesNotTouchDestination(t *testing.T) {
-	store := newBackupStore(t, t.TempDir())
+	dataDir := t.TempDir()
+	store := newBackupStore(t, dataDir)
 	require.NoError(t, store.Start(context.Background()))
 	defer store.Close() //nolint:errcheck
 
 	dst := filepath.Join(t.TempDir(), "backup.sqlite")
-	original := runVacuumInto
-	t.Cleanup(func() { runVacuumInto = original })
-	runVacuumInto = func(_ context.Context, _ *sql.DB, staged string) error {
-		require.NoError(t, os.WriteFile(staged, []byte("partial"), 0o600))
-		require.NoError(t, os.WriteFile(dst, []byte("concurrent"), 0o600))
-		return errors.New("simulated vacuum failure")
-	}
-	require.Error(t, store.BackupTo(context.Background(), dst))
+	dsn := backupSourceDSN(filepath.Join(dataDir, "metadata.sqlite"))
+	interruptedBackups.Store(dsn, dst)
+	t.Cleanup(func() { interruptedBackups.Delete(dsn) })
+
+	err := store.BackupTo(context.Background(), dst)
+	require.ErrorContains(t, err, "VACUUM INTO")
+	require.ErrorContains(t, err, "file is not a database")
 	data, err := os.ReadFile(dst)
 	require.NoError(t, err)
 	require.Equal(t, []byte("concurrent"), data)
+	entries, err := os.ReadDir(filepath.Dir(dst))
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
 }
 
 var _ io.Reader = &contextReader{}

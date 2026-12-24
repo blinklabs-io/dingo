@@ -863,7 +863,9 @@ const apiIndexesUnavailable = "this tool reads API indexes and " +
 	needsIndexerDB + ", which this node does not have"
 
 // accountFromLedger reads the account (tag, cred) through ldb, inactive or
-// not, or nil when the ledger holds none.
+// not, or nil when the ledger holds none. Its reward is the balance a reader
+// sees: the stored reward with the credits of the credited rounds that are
+// not folded into it.
 func accountFromLedger(
 	ctx context.Context,
 	ldb ledgerdb.LedgerDB,
@@ -876,7 +878,26 @@ func accountFromLedger(
 	if errors.Is(err, models.ErrAccountNotFound) {
 		return nil, nil
 	}
-	return a, err
+	if err != nil {
+		return nil, err
+	}
+	outputs, err := ldb.GetPendingRewardAccountOutputsForCredential(
+		tag, cred, txn,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("read pending reward credits: %w", err)
+	}
+	balance := a.Reward
+	for _, output := range outputs {
+		next := balance + output.Amount
+		if next < balance {
+			return nil, errors.New("account reward balance overflows")
+		}
+		balance = next
+	}
+	withPending := *a
+	withPending.Reward = balance
+	return &withPending, nil
 }
 
 // renderAccount prints a as get_account prints a row of the account table.
@@ -1217,4 +1238,103 @@ func renderPoolPerformance(
 		FormatMarkdownTable(poolPerformanceColumns, rows),
 		source,
 	)
+}
+
+// addPendingRewardToRow sets the reward column of an account row read from the
+// SQLite database to the balance a reader sees: the stored reward with the
+// credits of the credited rounds that are not folded into it.
+func addPendingRewardToRow(
+	ctx context.Context,
+	db *sql.DB,
+	cols []string,
+	vals []any,
+	rowStr []string,
+) error {
+	rewardIdx, keyIdx, tagIdx := -1, -1, -1
+	for i, c := range cols {
+		switch c {
+		case "reward":
+			rewardIdx = i
+		case "staking_key":
+			keyIdx = i
+		case "credential_tag":
+			tagIdx = i
+		}
+	}
+	if rewardIdx < 0 || keyIdx < 0 || tagIdx < 0 {
+		return nil
+	}
+	// Rounds are credited only in a database that has the table, which a
+	// migration creates.
+	var tables int
+	if err := db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM sqlite_master WHERE name = 'reward_credit_round'`,
+	).Scan(&tables); err != nil {
+		return fmt.Errorf("look up credited rounds: %w", err)
+	}
+	if tables == 0 {
+		return nil
+	}
+	// One statement reads the stored reward and the pending credits, so a
+	// concurrent withdrawal cannot fold credits between two reads. Amounts are
+	// decimal text of the uint64 reward domain and are summed here, not by a
+	// signed SQL aggregate.
+	rows, err := db.QueryContext(ctx, `
+SELECT a.reward, o.amount
+FROM account a
+LEFT JOIN reward_account_output o
+  ON o.credential_tag = a.credential_tag AND o.staking_key = a.staking_key
+ AND o.spendable AND NOT o.guarded AND NOT o.folded
+ AND o.epoch IN (SELECT snapshot_epoch FROM reward_credit_round)
+WHERE a.credential_tag = ? AND a.staking_key = ?`,
+		vals[tagIdx], vals[keyIdx],
+	)
+	if err != nil {
+		return fmt.Errorf("read pending reward credits: %w", err)
+	}
+	defer rows.Close()
+	var (
+		stored  uint64
+		pending uint64
+		seen    bool
+	)
+	for rows.Next() {
+		var reward, amount sql.NullString
+		if err := rows.Scan(&reward, &amount); err != nil {
+			return fmt.Errorf("read pending reward credits: %w", err)
+		}
+		if !seen {
+			seen = true
+			if reward.Valid && reward.String != "" {
+				parsed, err := strconv.ParseUint(reward.String, 10, 64)
+				if err != nil {
+					return fmt.Errorf("parse stored reward: %w", err)
+				}
+				stored = parsed
+			}
+		}
+		if !amount.Valid || amount.String == "" {
+			continue
+		}
+		credit, err := strconv.ParseUint(amount.String, 10, 64)
+		if err != nil {
+			return fmt.Errorf("parse pending reward credit: %w", err)
+		}
+		if pending+credit < pending {
+			return errors.New("account pending reward credits overflow")
+		}
+		pending += credit
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("read pending reward credits: %w", err)
+	}
+	if pending == 0 {
+		return nil
+	}
+	total := stored + pending
+	if total < stored {
+		return errors.New("account reward balance overflows")
+	}
+	rowStr[rewardIdx] = strconv.FormatUint(total, 10)
+	return nil
 }

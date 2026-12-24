@@ -32,10 +32,23 @@ import (
 func TestListSnapshotsMissingBaseDirReturnsEmpty(t *testing.T) {
 	t.Parallel()
 
-	entries, err := lifecycle.ListSnapshots(
+	entries, err := lifecycle.ListSnapshotsContext(
+		t.Context(),
 		filepath.Join(t.TempDir(), "does-not-exist"),
 	)
 	require.NoError(t, err)
+	require.Empty(t, entries)
+}
+
+func TestListSnapshotsContextHonorsCancellation(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	entries, err := lifecycle.ListSnapshotsContext(
+		ctx, filepath.Join(t.TempDir(), "does-not-exist"),
+	)
+	require.ErrorIs(t, err, context.Canceled)
 	require.Empty(t, entries)
 }
 
@@ -66,7 +79,7 @@ func TestListSnapshotsSkipsEntriesWithoutValidManifest(t *testing.T) {
 		os.WriteFile(filepath.Join(base, "not-a-dir"), []byte("x"), 0o644),
 	)
 
-	entries, err := lifecycle.ListSnapshots(base)
+	entries, err := lifecycle.ListSnapshotsContext(t.Context(), base)
 	require.NoError(t, err)
 	require.Len(t, entries, 1)
 	require.Equal(t, "snap-good", entries[0].ID)
@@ -127,7 +140,7 @@ func TestListSnapshotsSurfacesCorruptedManifestWithoutHidingGoodEntries(
 	// Still an expected in-progress snapshot: must remain silently skipped.
 	require.NoError(t, os.MkdirAll(filepath.Join(base, "snap-partial"), 0o755))
 
-	entries, err := lifecycle.ListSnapshots(base)
+	entries, err := lifecycle.ListSnapshotsContext(t.Context(), base)
 	require.Error(t, err, "a corrupted manifest must be reported, not hidden")
 	require.ErrorIs(t, err, lifecycle.ErrManifestCorrupted)
 	require.Len(t, entries, 1, "the good snapshot must still be listed")
@@ -157,7 +170,7 @@ func TestListSnapshotsOrdersNewestFirst(t *testing.T) {
 		lifecycle.WriteManifest(filepath.Join(base, "snap-newer"), newer),
 	)
 
-	entries, err := lifecycle.ListSnapshots(base)
+	entries, err := lifecycle.ListSnapshotsContext(t.Context(), base)
 	require.NoError(t, err)
 	require.Len(t, entries, 2)
 	require.Equal(t, "snap-newer", entries[0].ID)
@@ -176,7 +189,7 @@ func TestListSnapshotPageBoundsManifestReads(t *testing.T) {
 		manifest.CreatedAt = manifest.CreatedAt.Add(time.Duration(i) * time.Second)
 		require.NoError(t, lifecycle.WriteManifest(dir, manifest))
 	}
-	require.NoError(t, lifecycle.EnsureSnapshotCatalog(base))
+	require.NoError(t, lifecycle.EnsureSnapshotCatalogContext(t.Context(), base))
 	for i := range catalogSize - 4 {
 		dir := filepath.Join(base, fmt.Sprintf("snapshot-%04d", i))
 		require.NoError(t, os.WriteFile(
@@ -186,14 +199,14 @@ func TestListSnapshotPageBoundsManifestReads(t *testing.T) {
 		))
 	}
 
-	entries, next, err := lifecycle.ListSnapshotPage(base, 3, nil)
+	entries, next, err := lifecycle.ListSnapshotPageContext(t.Context(), base, 3, nil)
 	require.NoError(t, err)
 	require.Equal(t, []string{
 		"snapshot-0007", "snapshot-0006", "snapshot-0005",
 	}, []string{entries[0].ID, entries[1].ID, entries[2].ID})
 	require.NotNil(t, next)
 
-	entries, next, err = lifecycle.ListSnapshotPage(base, 1, next)
+	entries, next, err = lifecycle.ListSnapshotPageContext(t.Context(), base, 1, next)
 	require.NoError(t, err)
 	require.Len(t, entries, 1)
 	require.Equal(t, "snapshot-0004", entries[0].ID)
@@ -202,8 +215,8 @@ func TestListSnapshotPageBoundsManifestReads(t *testing.T) {
 
 func TestListSnapshotPageRejectsOversizedPage(t *testing.T) {
 	t.Parallel()
-	_, _, err := lifecycle.ListSnapshotPage(
-		t.TempDir(), lifecycle.SnapshotCatalogPageLimit+1, nil,
+	_, _, err := lifecycle.ListSnapshotPageContext(
+		t.Context(), t.TempDir(), lifecycle.SnapshotCatalogPageLimit+1, nil,
 	)
 	require.ErrorContains(t, err, "invalid snapshot page size")
 }
@@ -211,7 +224,7 @@ func TestListSnapshotPageRejectsOversizedPage(t *testing.T) {
 func TestSnapshotCatalogTracksWritesDeletesAndGeneration(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()
-	require.NoError(t, lifecycle.EnsureSnapshotCatalog(base))
+	require.NoError(t, lifecycle.EnsureSnapshotCatalogContext(t.Context(), base))
 
 	write := func(id string, createdAt time.Time) {
 		dir := filepath.Join(base, id)
@@ -224,17 +237,17 @@ func TestSnapshotCatalogTracksWritesDeletesAndGeneration(t *testing.T) {
 	write("older", createdAt)
 	write("newer", createdAt.Add(time.Minute))
 
-	entries, cursor, err := lifecycle.ListSnapshotPage(base, 1, nil)
+	entries, cursor, err := lifecycle.ListSnapshotPageContext(t.Context(), base, 1, nil)
 	require.NoError(t, err)
 	require.Equal(t, "newer", entries[0].ID)
 	require.NotNil(t, cursor)
 
 	write("newest", createdAt.Add(2*time.Minute))
-	_, _, err = lifecycle.ListSnapshotPage(base, 1, cursor)
+	_, _, err = lifecycle.ListSnapshotPageContext(t.Context(), base, 1, cursor)
 	require.ErrorIs(t, err, lifecycle.ErrSnapshotCatalogChanged)
 
-	require.NoError(t, lifecycle.RemoveSnapshot(filepath.Join(base, "newest")))
-	entries, _, err = lifecycle.ListSnapshotPage(base, 10, nil)
+	require.NoError(t, lifecycle.RemoveSnapshotContext(t.Context(), filepath.Join(base, "newest")))
+	entries, _, err = lifecycle.ListSnapshotPageContext(t.Context(), base, 10, nil)
 	require.NoError(t, err)
 	require.Equal(t, []string{"newer", "older"}, []string{
 		entries[0].ID, entries[1].ID,
@@ -254,9 +267,9 @@ func TestRemoveSnapshotRejectsCancellationBeforeDeletion(t *testing.T) {
 	require.NoError(t, lifecycle.WriteManifest(newerDir, lifecycle.Manifest{
 		CreatedAt: time.Unix(1_700_000_001, 0).UTC(),
 	}))
-	require.NoError(t, lifecycle.EnsureSnapshotCatalog(base))
+	require.NoError(t, lifecycle.EnsureSnapshotCatalogContext(t.Context(), base))
 
-	entries, cursor, err := lifecycle.ListSnapshotPage(base, 1, nil)
+	entries, cursor, err := lifecycle.ListSnapshotPageContext(t.Context(), base, 1, nil)
 	require.NoError(t, err)
 	require.Len(t, entries, 1)
 	require.Equal(t, "newer", entries[0].ID)
@@ -271,7 +284,7 @@ func TestRemoveSnapshotRejectsCancellationBeforeDeletion(t *testing.T) {
 	)
 	require.DirExists(t, newerDir)
 
-	entries, cursor, err = lifecycle.ListSnapshotPage(base, 1, cursor)
+	entries, cursor, err = lifecycle.ListSnapshotPageContext(t.Context(), base, 1, cursor)
 	require.NoError(t, err)
 	require.Nil(t, cursor)
 	require.Len(t, entries, 1)
@@ -288,8 +301,8 @@ func TestEnsureSnapshotCatalogCancellationKeepsGeneration(t *testing.T) {
 			CreatedAt: time.Unix(1_700_000_000+int64(i), 0).UTC(),
 		}))
 	}
-	require.NoError(t, lifecycle.EnsureSnapshotCatalog(base))
-	_, cursor, err := lifecycle.ListSnapshotPage(base, 1, nil)
+	require.NoError(t, lifecycle.EnsureSnapshotCatalogContext(t.Context(), base))
+	_, cursor, err := lifecycle.ListSnapshotPageContext(t.Context(), base, 1, nil)
 	require.NoError(t, err)
 	require.NotNil(t, cursor)
 
@@ -302,7 +315,7 @@ func TestEnsureSnapshotCatalogCancellationKeepsGeneration(t *testing.T) {
 		),
 		context.Canceled,
 	)
-	entries, _, err := lifecycle.ListSnapshotPage(base, 1, cursor)
+	entries, _, err := lifecycle.ListSnapshotPageContext(t.Context(), base, 1, cursor)
 	require.NoError(t, err)
 	require.Len(t, entries, 1)
 	require.Equal(t, "older", entries[0].ID)

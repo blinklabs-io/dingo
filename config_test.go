@@ -38,6 +38,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func withBuiltinAPIPort(capability plugin.Capability, port uint) ConfigOptionFunc {
+	return WithPluginSelection(capability, plugin.Selection{
+		Provider: "builtin",
+		Config:   map[string]any{"port": port},
+	})
+}
+
 // TestForgeStalenessBoundsAreOperatorTunable covers the config plumbing for
 // the three opt-in forge staleness bounds.
 //
@@ -413,7 +420,7 @@ func TestNewConfigMempoolCapacityDefaultsOnMusashi(t *testing.T) {
 			name: "musashi explicit capacity wins",
 			opts: []ConfigOptionFunc{
 				WithNetwork(ouroboros.NetworkCardanoMusashi.Name),
-				WithMempoolCapacity(5242880),
+				withConfiguredMempoolCapacity(5242880),
 			},
 			expected: 5242880,
 		},
@@ -421,7 +428,7 @@ func TestNewConfigMempoolCapacityDefaultsOnMusashi(t *testing.T) {
 			name: "musashi explicit praos-sized capacity is kept",
 			opts: []ConfigOptionFunc{
 				WithNetwork(ouroboros.NetworkCardanoMusashi.Name),
-				WithMempoolCapacity(praos),
+				withConfiguredMempoolCapacity(praos),
 			},
 			expected: praos,
 		},
@@ -443,7 +450,7 @@ func TestNewConfigMempoolCapacityDefaultsOnMusashi(t *testing.T) {
 			name: "musashi plugin selection without capacity takes leios default",
 			opts: []ConfigOptionFunc{
 				WithNetwork(ouroboros.NetworkCardanoMusashi.Name),
-				WithMempoolCapacity(praos),
+				withConfiguredMempoolCapacity(praos),
 				WithPluginSelection(
 					hostplugin.CapabilityMempool,
 					hostplugin.Selection{Provider: "fifo"},
@@ -1358,36 +1365,6 @@ func TestGenesisSelectionModeHonorsConsensusMode(t *testing.T) {
 	}
 }
 
-// TestLedgerStateConfigWarmsGenesisStakeOnPrototypeNetworks pins the
-// production wiring: every network knows the Dijkstra era, but only a network
-// that runs the Leios prototype warms genesis staking, because a standard
-// cardano-node leaves the bootstrap reward rounds empty.
-func TestLedgerStateConfigWarmsGenesisStakeOnPrototypeNetworks(t *testing.T) {
-	t.Parallel()
-
-	for _, tt := range []struct {
-		name string
-		cfg  *internalconfig.Config
-		warm bool
-	}{
-		{"preview", &internalconfig.Config{Network: "preview"}, false},
-		{"mainnet", &internalconfig.Config{Network: "mainnet"}, false},
-		{"musashi", &internalconfig.Config{Network: "musashi"}, true},
-		{
-			"leios run mode",
-			&internalconfig.Config{RunMode: internalconfig.RunModeLeios},
-			true,
-		},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			n := &Node{config: Config{cfg: tt.cfg}}
-			cfg := n.ledgerStateConfig()
-			assert.True(t, cfg.EnableDijkstra)
-			assert.Equal(t, tt.warm, cfg.WarmGenesisStake)
-		})
-	}
-}
-
 func TestBlockProducerPoolsIsNilForAnEmptyList(t *testing.T) {
 	t.Parallel()
 	cfg := NewConfig(WithBlockProducerPools([]BlockProducerPool{}...))
@@ -1521,5 +1498,53 @@ func TestConfigValidateAcceptsSharedKESSignMode(t *testing.T) {
 	} {
 		n := &Node{config: cfg}
 		require.NoError(t, n.configValidate())
+	}
+}
+
+func TestNewConfigBarkMaxRequestBytes(t *testing.T) {
+	t.Parallel()
+
+	require.Equal(
+		t,
+		internalconfig.DefaultBarkMaxRequestBytes,
+		NewConfig().cfg.BarkMaxRequestBytes,
+	)
+	require.Zero(t, NewConfig(WithBarkMaxRequestBytes(0)).cfg.BarkMaxRequestBytes)
+	require.Equal(
+		t, 4096, NewConfig(WithBarkMaxRequestBytes(4096)).cfg.BarkMaxRequestBytes,
+	)
+}
+
+// TestWithTxSubmissionMaxPerSecondUpdatesRuntimeMirror applies the option to
+// an already-built Config, as internal/node.Run does with its extra options.
+// newOuroborosConfig reads the runtime mirror, so the canonical value alone
+// leaves the limiter at its previous rate.
+func TestWithTxSubmissionMaxPerSecondUpdatesRuntimeMirror(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		rate int
+		want int
+	}{
+		{name: "explicit zero disables", rate: 0, want: 0},
+		{name: "raised", rate: 250, want: 250},
+		{
+			name: "negative ignored",
+			rate: -1,
+			want: internalconfig.DefaultTxSubmissionMaxPerSecond,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := NewConfig()
+			require.Equal(t,
+				internalconfig.DefaultTxSubmissionMaxPerSecond,
+				cfg.txSubmissionMaxPerSecond,
+			)
+			WithTxSubmissionMaxPerSecond(tc.rate)(&cfg)
+			require.Equal(t, tc.want, cfg.txSubmissionMaxPerSecond)
+		})
 	}
 }

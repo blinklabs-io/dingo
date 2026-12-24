@@ -46,9 +46,9 @@ func TestAddressTransactionsByCredentialBreakTiesByPaymentKeyHash(
 	for _, paymentID := range []any{highID, lowID} {
 		_, err := store.writeDB.ExecContext(t.Context(), `
 INSERT INTO address_transaction
-    (payment_key_id, staking_key_id, credential_tag, transaction_id, slot,
-     tx_index)
-VALUES (?, ?, 0, ?, 500, 0)`, paymentID, stakeID, txID)
+    (payment_key_id, payment_script, staking_key_id, credential_tag,
+     transaction_id, slot, tx_index)
+VALUES (?, FALSE, ?, 0, ?, 500, 0)`, paymentID, stakeID, txID)
 		require.NoError(t, err)
 	}
 
@@ -89,9 +89,9 @@ func TestAddressTransactionsByCredentialReturnBlockHash(t *testing.T) {
 		})
 	_, err := store.writeDB.ExecContext(t.Context(), `
 INSERT INTO address_transaction
-    (payment_key_id, staking_key_id, credential_tag, transaction_id, slot,
-     tx_index)
-VALUES (?, ?, 0, ?, 600, 0)`, paymentID, stakeID, txID)
+    (payment_key_id, payment_script, staking_key_id, credential_tag,
+     transaction_id, slot, tx_index)
+VALUES (?, FALSE, ?, 0, ?, 600, 0)`, paymentID, stakeID, txID)
 	require.NoError(t, err)
 
 	rows, err := store.GetAddressTransactionsByCredential(

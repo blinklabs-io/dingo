@@ -21,7 +21,6 @@ import (
 	"regexp"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
@@ -45,7 +44,7 @@ func TestMCPPromptsGet(t *testing.T) {
 	RegisterPrompts(server, nil, nil, "preview")
 
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 
 	_, err := server.Connect(ctx, serverTransport, nil)
@@ -108,7 +107,7 @@ func TestMCPPromptsGet(t *testing.T) {
 	assert.Contains(
 		t,
 		errSimMissing.Error(),
-		"missing required argument 'tx_cbor'",
+		`missing required argument "tx_cbor"`,
 	)
 
 	// 3. audit_pool_rewards (success & missing pool_id)
@@ -136,7 +135,7 @@ func TestMCPPromptsGet(t *testing.T) {
 	assert.Contains(
 		t,
 		errAuditMissing.Error(),
-		"missing required argument 'pool_id'",
+		`missing required argument "pool_id"`,
 	)
 
 	// 4. track_asset_portfolio (success & missing policy_id)
@@ -164,6 +163,17 @@ func TestMCPPromptsGet(t *testing.T) {
 	assert.Contains(
 		t,
 		errAssetMissing.Error(),
+		`missing required argument "policy_id"`,
+	)
+
+	_, errAssetInvalid := cs.GetPrompt(ctx, &mcp.GetPromptParams{
+		Name:      "track_asset_portfolio",
+		Arguments: map[string]string{"policy_id": "not-hex"},
+	})
+	assert.Error(t, errAssetInvalid)
+	assert.Contains(
+		t,
+		errAssetInvalid.Error(),
 		"policy_id' must be a 56-character hex policy ID",
 	)
 
@@ -220,21 +230,19 @@ func TestMCPPromptsGet(t *testing.T) {
 	assert.Contains(
 		t,
 		errAddrMissing.Error(),
-		"missing required argument 'address'",
+		`missing required argument "address"`,
 	)
 }
 
-func TestRegisterResourcesNilDB(t *testing.T) {
+func TestMCPResourcesWithoutDatabase(t *testing.T) {
 	t.Parallel()
 
-	server := mcp.NewServer(
-		&mcp.Implementation{Name: "test", Version: "1.0"},
-		nil,
+	server := newTestMCPServer(
+		t, DefaultProviderConfig(), ProviderDependencies{Network: "preview"},
 	)
-	RegisterResources(server, nil, nil, "preview")
 
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 
 	_, err := server.Connect(ctx, serverTransport, nil)
@@ -326,8 +334,9 @@ VALUES (zeroblob(32), ?, 123, 0, '170001')`,
 	)
 	require.NoError(t, err)
 	_, err = db.Exec(`
-INSERT INTO utxo (tx_id, output_idx, amount, deleted_slot)
-VALUES (1, 0, '1000001', 0), (1, 1, '2000002', 124);
+INSERT INTO utxo (id, tx_id, output_idx, amount)
+VALUES (1, 1, 0, '1000001'), (2, 1, 1, '2000002');
+INSERT INTO utxo_spend (utxo_id, slot) VALUES (2, 124);
 INSERT INTO account (staking_key, credential_tag, reward, active)
 VALUES (zeroblob(28), 0, '111', 1), (zeroblob(28), 1, '222', 1),
        (X'01', 0, '333', 0);

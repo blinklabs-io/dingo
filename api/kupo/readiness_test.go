@@ -18,7 +18,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"regexp"
-	"strings"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/indexerdb"
@@ -72,16 +71,18 @@ func TestHandlerGatesOnReadiness(t *testing.T) {
 
 func TestEveryRegisteredRouteIsClassified(t *testing.T) {
 	t.Parallel()
-	patterns := RoutePatterns()
-	require.NotEmpty(t, patterns)
+	mux := New(Config{}, nil, nil).buildMux()
 	wildcard := regexp.MustCompile(`\{[^}]*\}`)
-	for _, pattern := range patterns {
-		method, path, ok := strings.Cut(pattern, " ")
-		require.True(t, ok, pattern)
-		_, _, known := classifyPath(
-			method,
-			wildcard.ReplaceAllString(path, "x"),
-		)
+	for _, route := range kupoRoutes() {
+		path := route.RuntimePath
+		if path == "" {
+			path = route.Path
+		}
+		pattern := route.Method + " " + path
+		path = wildcard.ReplaceAllString(path, "x")
+		_, matched := mux.Handler(httptest.NewRequest(route.Method, path, nil))
+		require.Equal(t, pattern, matched, "%s %s", route.Method, path)
+		_, _, known := classifyPath(route.Method, path)
 		assert.True(
 			t,
 			known,

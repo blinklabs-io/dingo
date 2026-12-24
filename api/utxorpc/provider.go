@@ -16,6 +16,7 @@ package utxorpc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -25,10 +26,23 @@ import (
 )
 
 type ProviderConfig struct {
-	Port uint                `yaml:"port"`
-	Host string              `yaml:"host"`
-	TLS  apiconfig.TLSPolicy `yaml:"tls"`
+	Port       uint                `yaml:"port"`
+	Host       string              `yaml:"host"`
+	TLS        apiconfig.TLSPolicy `yaml:"tls"`
+	DatumIndex bool                `yaml:"datumIndex"`
+	// MaxRequestBody caps each Connect request message, compressed and
+	// decompressed. The default is DefaultMaxRequestBody, zero is unlimited
+	// and a negative value is rejected.
+	MaxRequestBody int `yaml:"maxRequestBody"`
 }
+
+// DefaultMaxRequestBody is the default bound on one Connect request message:
+// 8 MiB. SubmitTx and EvalTx carry one transaction of at most 16384 bytes
+// (the mainnet maxTxSize). The largest legitimate message is ReadUtxos, which
+// lists TxoRefs of about 42 bytes each, so 8 MiB holds about 190000 of them,
+// far more than the 455 UTxOs one transaction can spend. Decompression is
+// bounded by the same value.
+const DefaultMaxRequestBody = 8 << 20
 
 type ProviderDependencies struct {
 	// Listen transfers a socket to the server. Nil uses net.Listen.
@@ -50,14 +64,29 @@ func RegisterProvider(host *plugin.Host) error {
 			Name:        "builtin",
 			Description: "built-in UTxO RPC Connect server",
 			Storage: plugin.StorageRequirements{
-				Tier:     plugin.StorageTierCore,
-				Features: []plugin.StorageFeature{plugin.StorageFeatureUtxorpc},
+				Tier: plugin.StorageTierCore,
+				Features: []plugin.StorageFeature{
+					plugin.StorageFeatureTxHistoryBackfill,
+					plugin.StorageFeatureUtxorpc,
+				},
+				OptionalFeatures: []plugin.OptionalStorageFeature{{
+					Feature:   plugin.StorageFeatureDatumIndex,
+					ConfigKey: "datumIndex",
+				}},
 			},
 		},
 		func() ProviderConfig {
-			return ProviderConfig{Port: 9090, Host: defaultListenHost}
+			return ProviderConfig{
+				Port: 9090, Host: defaultListenHost,
+				MaxRequestBody: DefaultMaxRequestBody,
+			}
 		},
 		func(_ context.Context, cfg ProviderConfig, deps ProviderDependencies) (*Utxorpc, plugin.Instance, error) {
+			if cfg.MaxRequestBody < 0 {
+				return nil, nil, errors.New(
+					"utxorpc: plugins.api.utxorpc.config.maxRequestBody must not be negative",
+				)
+			}
 			tls, err := cfg.TLS.Resolve("plugins.api.utxorpc.config.tls")
 			if err != nil {
 				return nil, nil, fmt.Errorf("utxorpc: %w", err)
@@ -73,6 +102,7 @@ func RegisterProvider(host *plugin.Host) error {
 				QueryDatabase: deps.QueryDatabase,
 				Host:          listenHost, Port: cfg.Port,
 				TLS:                tls,
+				MaxRequestBody:     cfg.MaxRequestBody,
 				CORSAllowedOrigins: deps.CORSAllowedOrigins,
 			})
 			return server, server, nil

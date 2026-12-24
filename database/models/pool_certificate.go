@@ -16,6 +16,7 @@ package models
 
 import (
 	"fmt"
+	"math"
 
 	"github.com/blinklabs-io/dingo/database/types"
 	gcbor "github.com/blinklabs-io/gouroboros/cbor"
@@ -127,7 +128,9 @@ func PoolRegistrationFromCertificate(
 		Cost:                       types.Uint64(cert.Cost),
 		AddedSlot:                  slot,
 	}
-	if cert.PoolMetadata != nil {
+	metadataPresent := cert.PoolMetadata != nil
+	reg.MetadataPresent = &metadataPresent
+	if metadataPresent {
 		reg.MetadataUrl = cert.PoolMetadata.Url
 		reg.MetadataHash = cert.PoolMetadata.Hash[:]
 	}
@@ -142,8 +145,9 @@ func PoolRegistrationFromCertificate(
 	}
 	for _, relay := range cert.Relays {
 		relayType := relay.Type
-		r := PoolRegistrationRelay{Type: &relayType}
-		if relay.Port != nil {
+		portPresent := relay.Port != nil
+		r := PoolRegistrationRelay{Type: &relayType, PortPresent: &portPresent}
+		if portPresent {
 			r.Port = uint(*relay.Port)
 		}
 		if relay.Hostname != nil {
@@ -154,4 +158,51 @@ func PoolRegistrationFromCertificate(
 		reg.Relays = append(reg.Relays, r)
 	}
 	return reg, nil
+}
+
+// LedgerRelay returns the relay as the registration certificate stated it.
+// The stored type decides the constructor: a SingleHostName registered
+// without a port has exactly the fields of a MultiHostName. Only a row with
+// no stored type has its constructor inferred from which fields are set.
+func (r PoolRegistrationRelay) LedgerRelay() (lcommon.PoolRelay, error) {
+	ret := lcommon.PoolRelay{}
+	// The ledger's port may be 0, so the stored presence flag, not the
+	// value, tells a port 0 from none.
+	if r.HasPort() {
+		if r.Port > math.MaxUint32 {
+			return ret, fmt.Errorf("pool relay port out of range: %d", r.Port)
+		}
+		port := uint32(r.Port)
+		ret.Port = &port
+	}
+	// A row written before the relay-type migration has no type and infers
+	// it: an address relay from an address, else a name relay from a
+	// non-empty hostname, SingleHostName with a port and MultiHostName
+	// otherwise, which never carries one (multi_host_name = (2, dns_name)).
+	// A SingleHostName with a null port (port / nil) wrote the same untyped
+	// row, so PortPresenceKnown reports that row as unknown.
+	switch {
+	case r.Type != nil:
+		ret.Type = *r.Type
+	case r.Ipv4 != nil || r.Ipv6 != nil:
+		ret.Type = lcommon.PoolRelayTypeSingleHostAddress
+	case r.Hostname != "" && r.HasPort():
+		ret.Type = lcommon.PoolRelayTypeSingleHostName
+	case r.Hostname != "":
+		ret.Type = lcommon.PoolRelayTypeMultiHostName
+	}
+	// A name constructor always carries its name: the ledger's DnsName may be
+	// empty, and it still encodes as the empty text string.
+	hostname := r.Hostname
+	switch ret.Type {
+	case lcommon.PoolRelayTypeSingleHostAddress:
+		ret.Ipv4 = r.Ipv4
+		ret.Ipv6 = r.Ipv6
+	case lcommon.PoolRelayTypeSingleHostName:
+		ret.Hostname = &hostname
+	case lcommon.PoolRelayTypeMultiHostName:
+		ret.Port = nil
+		ret.Hostname = &hostname
+	}
+	return ret, nil
 }

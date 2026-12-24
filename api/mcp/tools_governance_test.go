@@ -21,10 +21,10 @@ import (
 	"encoding/hex"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -103,14 +103,13 @@ func TestGetGovernanceState(t *testing.T) {
 	`, drepCred, constHash)
 	require.NoError(t, err)
 
-	server := mcp.NewServer(
-		&mcp.Implementation{Name: "test-server", Version: "1.0"},
-		nil,
+	server := newTestMCPServer(
+		t, DefaultProviderConfig(),
+		ProviderDependencies{SQLDB: db, Network: "preview"},
 	)
-	RegisterCardanoTools(server, db, nil, nil, "preview", 5*time.Second)
 
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 
 	_, err = server.Connect(ctx, serverTransport, nil)
@@ -169,11 +168,9 @@ func TestGetGovernanceState(t *testing.T) {
 	)
 
 	// 4. Nil DB
-	serverNil := mcp.NewServer(
-		&mcp.Implementation{Name: "nil-server", Version: "1.0"},
-		nil,
+	serverNil := newTestMCPServer(
+		t, DefaultProviderConfig(), ProviderDependencies{Network: "preview"},
 	)
-	RegisterCardanoTools(serverNil, nil, nil, nil, "preview", 5*time.Second)
 	ctNil, stNil := mcp.NewInMemoryTransports()
 	_, _ = serverNil.Connect(ctx, stNil, nil)
 	csNil, _ := client.Connect(ctx, ctNil, nil)

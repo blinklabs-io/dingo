@@ -86,6 +86,11 @@ func applyAggDeltas(txn *badger.Txn, d aggDeltas) error {
 		if next < 0 {
 			return fmt.Errorf("badgerutxo: sum %x would go negative", key)
 		}
+		if pt := powerOf(txn); pt != nil {
+			if err := pt.sum(txn, []byte(key), uint64(next)); err != nil {
+				return err
+			}
+		}
 		if next == 0 {
 			if err := txn.Delete(k); err != nil {
 				return err

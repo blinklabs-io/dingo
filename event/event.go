@@ -59,38 +59,11 @@ var errChannelSubscriberClosed = errors.New("channel subscriber closed")
 // in-memory subscriber stays full past the delivery bound and is detached.
 var ErrEventSubscriberStalled = errors.New("event subscriber stalled")
 
-// channelDeliveryTimeoutNanos bounds how long an in-memory subscriber may keep
-// a publisher parked after its buffer fills. The ordinary policy detaches a
-// subscriber that cannot drain in this interval, so it cannot indefinitely
-// stall the remaining subscribers of that event type. Production uses the same
-// bound as remote delivery. It is atomic because delivery goroutines read it
-// while a test may be changing it.
-var channelDeliveryTimeoutNanos atomic.Int64
-
-func init() {
-	channelDeliveryTimeoutNanos.Store(int64(RemoteDeliverTimeout))
-}
-
-func channelDeliveryTimeout() time.Duration {
-	return time.Duration(channelDeliveryTimeoutNanos.Load())
-}
-
-// SetChannelDeliveryTimeoutForTesting shortens the in-memory subscriber
-// delivery bound for tests that must observe behavior past it without waiting
-// RemoteDeliverTimeout. It returns a function restoring the previous value.
-// The bound is process-wide, so a test that calls it must not run in parallel
-// with tests whose delivery timing it would change.
-func SetChannelDeliveryTimeoutForTesting(d time.Duration) (restore func()) {
-	previous := channelDeliveryTimeoutNanos.Swap(int64(d))
-	return func() { channelDeliveryTimeoutNanos.Store(previous) }
-}
-
 // deliveryStallWarnInterval is how long a single delivery may wait for
 // subscriber capacity before the subscriber is reported as stalled, and how
 // often that report repeats while the wait continues. Backpressure is normal
 // under load, so this deliberately reports a stall rather than each wait.
-// Overridden in tests.
-var deliveryStallWarnInterval = 30 * time.Second
+const deliveryStallWarnInterval = 30 * time.Second
 
 type EventType string
 
@@ -195,11 +168,6 @@ type EventBus struct {
 	stopSeq         uint64
 	stopMu          sync.RWMutex
 	stopOpMu        sync.Mutex // Serializes Stop() calls to prevent duplicate worker pools
-
-	// handlerProgressInterval is this bus's snapshot of
-	// handlerProgressWarnInterval, taken once at construction. See
-	// handler_progress.go.
-	handlerProgressInterval time.Duration
 }
 
 // NewEventBus creates a new EventBus with async worker pool. It panics if
@@ -231,8 +199,6 @@ func TryNewEventBus(
 		Logger:              logger,
 		asyncQueue:          make(chan asyncEvent, AsyncQueueSize),
 		stopCh:              make(chan struct{}),
-
-		handlerProgressInterval: handlerProgressWarnInterval,
 	}
 	if promRegistry != nil {
 		if err := e.initMetrics(promRegistry); err != nil {
@@ -514,7 +480,7 @@ func (c *channelSubscriber) deliverWait(evt Event) (err error) {
 	var deliveryTimeout <-chan time.Time
 	var stopDeliveryTimeout func()
 	if c.backpressurePolicy == SubscriberBackpressureDetach {
-		timeout := time.NewTimer(channelDeliveryTimeout())
+		timeout := time.NewTimer(RemoteDeliverTimeout)
 		deliveryTimeout = timeout.C
 		stopDeliveryTimeout = func() { timeout.Stop() }
 	}
@@ -563,7 +529,7 @@ func (c *channelSubscriber) reportStalled(eventType EventType) {
 		"event subscriber detached after delivery timeout",
 		"type", eventType,
 		"buffer", cap(c.ch),
-		"timeout", channelDeliveryTimeout(),
+		"timeout", RemoteDeliverTimeout,
 		"blocked_publishers", c.stallWaiters.Load(),
 	)
 }

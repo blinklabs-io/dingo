@@ -173,7 +173,7 @@ func ValidateTxAlonzo(
 	pp lcommon.ProtocolParameters,
 ) error {
 	tmpPparams, ok := pp.(*alonzo.AlonzoProtocolParameters)
-	if !ok {
+	if !ok || tmpPparams == nil {
 		return ErrIncompatibleProtocolParams
 	}
 	normalizedTx, err := normalizeScriptDataHashCbor(tx)
@@ -183,7 +183,10 @@ func ValidateTxAlonzo(
 	tx = normalizedTx
 	errs := []error{}
 	for _, validationRule := range alonzoUtxoValidationRules {
-		err = validationRule.validationFunc(tx, slot, ls, pp)
+		err = preConwayRuleFailureDetail(
+			validationRule.validationFunc(tx, slot, ls, pp),
+			tx, slot, ls, pp,
+		)
 		if err != nil {
 			errs = append(
 				errs,
@@ -192,7 +195,7 @@ func ValidateTxAlonzo(
 		}
 	}
 	if len(errs) > 0 {
-		return errors.Join(errs...)
+		return errors.Join(preConwayCollectFailures(errs)...)
 	}
 	// The max-size and minimum-fee rules, the latter including declared
 	// execution units, run from alonzoUtxoValidationRules on TxSizeForFee.
@@ -297,14 +300,11 @@ func ValidateTxAlonzo(
 			if err != nil {
 				return fmt.Errorf("build evaluation context: %w", err)
 			}
-			usedBudget, err := s.Evaluate(
+			_, err = s.Evaluate(
 				datum,
 				redeemer.Data,
 				sc.ToPlutusData(),
-				lcommon.ExUnits{
-					Steps:  tmpPparams.MaxTxExUnits.Steps,
-					Memory: tmpPparams.MaxTxExUnits.Memory,
-				},
+				redeemer.ExUnits,
 				evalContext,
 			)
 			if err != nil {
@@ -314,21 +314,16 @@ func ValidateTxAlonzo(
 						ScriptHash: tmpScript.Hash(),
 						Tag:        redeemer.Tag,
 						Index:      redeemer.Index,
-						Err:        err,
-					},
-				)
-			}
-			if usedBudget.Steps > redeemer.ExUnits.Steps || usedBudget.Memory > redeemer.ExUnits.Memory {
-				return validatePlutusOutcome(
-					tx,
-					conway.PlutusScriptFailedError{
-						ScriptHash: tmpScript.Hash(),
-						Tag:        redeemer.Tag,
-						Index:      redeemer.Index,
-						Err: fmt.Errorf(
-							"script exceeded declared budget: used (%d cpu, %d mem), declared (%d cpu, %d mem)",
-							usedBudget.Steps, usedBudget.Memory,
-							redeemer.ExUnits.Steps, redeemer.ExUnits.Memory,
+						Err: newPlutusExecutionFailure(
+							err,
+							tmpPparams.ProtocolMajor,
+							plutusLanguageV1,
+							[]byte(s),
+							legacyPlutusArguments(
+								datum, redeemer.Data, sc.ToPlutusData(),
+							),
+							redeemer.ExUnits,
+							costModel,
 						),
 					},
 				)
@@ -426,6 +421,9 @@ func EvaluateTxAlonzo(
 	// Evaluate scripts
 	var retTotalExUnits lcommon.ExUnits
 	retRedeemerExUnits := make(map[lcommon.RedeemerKey]lcommon.ExUnits)
+	// Like cardano-node, a failed redeemer does not stop the others, so the
+	// caller learns every failure and every redeemer that did evaluate.
+	var failures redeemerFailures
 	var err error
 	var txInfoV1 script.TxInfoV1
 	// Every redeemer's script context embeds the same TxInfo; convert it to
@@ -455,12 +453,19 @@ func EvaluateTxAlonzo(
 			)
 		}
 		redeemer := redeemerPair.Value
+		if err := keyLockedSpendError(purpose); err != nil {
+			failures.add(redeemer.Tag, redeemer.Index, err)
+			continue
+		}
 		// Lookup script from redeemer purpose
-		tmpScript := scripts[purpose.ScriptHash()]
+		tmpScript := redeemerScript(scripts, purpose.ScriptHash())
 		if tmpScript == nil {
-			return 0, lcommon.ExUnits{}, nil, errors.New(
-				"could not find needed script",
+			failures.add(
+				redeemer.Tag,
+				redeemer.Index,
+				ErrRedeemerScriptMissing,
 			)
+			continue
 		}
 		switch s := tmpScript.(type) {
 		case lcommon.PlutusV1Script:
@@ -487,7 +492,7 @@ func EvaluateTxAlonzo(
 			if err != nil {
 				return 0, lcommon.ExUnits{}, nil, fmt.Errorf("build evaluation context: %w", err)
 			}
-			usedBudget, err := s.EvaluateContext(
+			usedBudget, logs, err := s.EvaluateContextWithLogs(
 				evaluationContext(ls),
 				datum,
 				redeemer.Data,
@@ -495,11 +500,26 @@ func EvaluateTxAlonzo(
 				remainingExUnits(tmpPparams.MaxTxExUnits, retTotalExUnits),
 				evalContext,
 			)
+			RecordScriptTraces(
+				evaluationContext(ls),
+				lcommon.RedeemerKey{Tag: redeemer.Tag, Index: redeemer.Index},
+				logs,
+			)
 			if cancelErr := checkEvaluationCanceled(ls); cancelErr != nil {
 				return 0, lcommon.ExUnits{}, nil, cancelErr
 			}
 			if err != nil {
-				return 0, lcommon.ExUnits{}, nil, err
+				retTotalExUnits, err = failures.addExecuted(
+					retTotalExUnits,
+					usedBudget,
+					redeemer.Tag,
+					redeemer.Index,
+					err,
+				)
+				if err != nil {
+					return 0, lcommon.ExUnits{}, nil, fmt.Errorf("aggregate execution units: %w", err)
+				}
+				continue
 			}
 			retTotalExUnits, err = SafeAddExUnits(retTotalExUnits, usedBudget)
 			if err != nil {
@@ -513,8 +533,7 @@ func EvaluateTxAlonzo(
 			return 0, lcommon.ExUnits{}, nil, fmt.Errorf("unimplemented script type: %T", tmpScript)
 		}
 	}
-	// Calculate fee based on TX size and calculated ExUnits
-	txSize := TxSizeForFee(tx)
+	txSize := evaluatedTxSizeForFee(tx, retRedeemerExUnits)
 	var pricesMem, pricesSteps *big.Rat
 	if tmpPparams.ExecutionCosts.MemPrice != nil {
 		pricesMem = tmpPparams.ExecutionCosts.MemPrice.ToBigRat()
@@ -522,13 +541,18 @@ func EvaluateTxAlonzo(
 	if tmpPparams.ExecutionCosts.StepPrice != nil {
 		pricesSteps = tmpPparams.ExecutionCosts.StepPrice.ToBigRat()
 	}
-	fee := CalculateMinFee(
-		txSize,
-		retTotalExUnits,
-		tmpPparams.MinFeeA,
-		tmpPparams.MinFeeB,
-		pricesMem,
-		pricesSteps,
-	)
-	return fee, retTotalExUnits, retRedeemerExUnits, nil
+	minFee := func(exUnits lcommon.ExUnits) uint64 {
+		return CalculateMinFee(
+			txSize,
+			exUnits,
+			tmpPparams.MinFeeA,
+			tmpPparams.MinFeeB,
+			pricesMem,
+			pricesSteps,
+		)
+	}
+	if err := failures.result(tx, retRedeemerExUnits, minFee); err != nil {
+		return 0, lcommon.ExUnits{}, nil, err
+	}
+	return minFee(retTotalExUnits), retTotalExUnits, retRedeemerExUnits, nil
 }

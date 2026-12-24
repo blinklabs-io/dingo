@@ -593,6 +593,20 @@ func (a Adapter) IterateUnfoldedRewardAccountOutputs(
 	return a.db.Metadata().IterateUnfoldedRewardAccountOutputs(metaTxn(txn), fn)
 }
 
+// FoldUncreditedRewardOutputsBefore folds the outputs of the epochs below
+// beforeEpoch that were credited without a recorded round. The IndexerDB's
+// compaction calls it; the ledger's reward output set keeps its own outputs.
+func (a Adapter) FoldUncreditedRewardOutputsBefore(
+	beforeEpoch uint64,
+	txn ledgerdb.Txn,
+) (int, error) {
+	if err := a.requireMetadata(nodesettings.FamilyRewardOutputs); err != nil {
+		return 0, err
+	}
+	return a.db.Metadata().
+		FoldUncreditedRewardOutputsBefore(beforeEpoch, metaTxn(txn))
+}
+
 func (a Adapter) GetPendingRewardCreditRounds(
 	txn ledgerdb.Txn,
 ) ([]models.RewardCreditRound, error) {
@@ -620,6 +634,20 @@ func (a Adapter) GetRewardAccountOutputs(
 		return nil, err
 	}
 	return a.db.Metadata().GetRewardAccountOutputs(epoch, metaTxn(txn))
+}
+
+func (a Adapter) GetRewardAccountOutputsAfter(
+	epoch uint64,
+	after *models.RewardAccountOutput,
+	limit int,
+	txn ledgerdb.Txn,
+) ([]*models.RewardAccountOutput, error) {
+	if err := a.requireMetadata(nodesettings.FamilyRewardOutputs); err != nil {
+		return nil, err
+	}
+	return a.db.Metadata().GetRewardAccountOutputsAfter(
+		epoch, after, limit, metaTxn(txn),
+	)
 }
 
 func (a Adapter) GetRewardAccountOutputsForEligibility(
@@ -819,6 +847,25 @@ func (a Adapter) SaveRewardStakeInputs(
 	return a.db.Metadata().SaveRewardStakeInputs(inputs, metaTxn(txn))
 }
 
+func (a Adapter) SaveRewardStakeInputSet(
+	epoch uint64,
+	inputs []*models.RewardStakeInput,
+	txn ledgerdb.Txn,
+) error {
+	if err := a.requireMetadata(nodesettings.FamilyRewardInputs); err != nil {
+		return err
+	}
+	// SaveRewardStakeInputs only adds rows, so a store without the set
+	// capability cannot replace an epoch's set.
+	store, ok := a.db.Metadata().(metadata.RewardStakeInputSetStore)
+	if !ok {
+		return errors.New(
+			"dbadapter: metadata store cannot replace a reward stake input set",
+		)
+	}
+	return store.SaveRewardStakeInputSet(epoch, inputs, metaTxn(txn))
+}
+
 func (a Adapter) TakeRewardEligibilityRecheck(
 	txn ledgerdb.Txn,
 ) ([]models.StakeCredentialRef, error) {
@@ -912,7 +959,8 @@ func (a Adapter) GetActivePoolKeyHashesAtSlot(
 	if err := a.requireMetadata(nodesettings.FamilyPoolsHistory); err != nil {
 		return nil, err
 	}
-	return a.db.Metadata().GetActivePoolKeyHashesAtSlot(slot, metaTxn(txn))
+	return a.db.Metadata().
+		GetActivePoolKeyHashesAppliedAtSlot(slot, metaTxn(txn))
 }
 
 func (a Adapter) GetActivePoolRelays(
@@ -1098,7 +1146,7 @@ func (a Adapter) GetPoolRegistrationsAtSlot(
 		return nil, err
 	}
 	return a.db.Metadata().
-		GetPoolRegistrationsAtSlot(poolKeyHashes, slot, metaTxn(txn))
+		GetPoolRegistrationsAppliedAtSlot(poolKeyHashes, slot, slot, metaTxn(txn))
 }
 
 func (a Adapter) GetPoolRegistrationsEffectiveForEpoch(
@@ -1113,6 +1161,20 @@ func (a Adapter) GetPoolRegistrationsEffectiveForEpoch(
 	}
 	return a.db.Metadata().
 		GetPoolRegistrationsEffectiveForEpoch(poolKeyHashes, epochStartSlot, endedEpoch, snapshotSlot, metaTxn(txn))
+}
+
+func (a Adapter) GetPoolRegistrationsAppliedEffectiveForEpoch(
+	poolKeyHashes []lcommon.PoolKeyHash,
+	epochStartSlot uint64,
+	endedEpoch uint64,
+	snapshotSlot uint64,
+	txn ledgerdb.Txn,
+) ([]models.PoolRegistration, error) {
+	if err := a.requireMetadata(nodesettings.FamilyPoolsHistory); err != nil {
+		return nil, err
+	}
+	return a.db.Metadata().
+		GetPoolRegistrationsAppliedEffectiveForEpoch(poolKeyHashes, epochStartSlot, endedEpoch, snapshotSlot, metaTxn(txn))
 }
 
 func (a Adapter) GetPoolVrfKeyHashAtSlot(
@@ -1417,6 +1479,22 @@ func (a Adapter) DeleteGovernanceVotesForDrep(
 		ctx,
 		credentialTag,
 		credential,
+		epoch,
+		deletedSlot,
+		dbTxn(txn),
+	)
+}
+
+func (a Adapter) DeleteGovernanceVotesForPools(
+	ctx context.Context,
+	poolKeyHashes [][]byte,
+	epoch uint64,
+	deletedSlot uint64,
+	txn ledgerdb.Txn,
+) (int, error) {
+	return a.db.DeleteGovernanceVotesForPools(
+		ctx,
+		poolKeyHashes,
 		epoch,
 		deletedSlot,
 		dbTxn(txn),
@@ -1830,22 +1908,6 @@ func (a Adapter) IsCommitteeMemberResigned(
 	)
 }
 
-func (a Adapter) RecordDRepActivityEpoch(
-	ctx context.Context,
-	credentialTag uint8,
-	drepCredential []byte,
-	activityEpoch uint64,
-	txn ledgerdb.Txn,
-) error {
-	return a.db.RecordDRepActivityEpoch(
-		ctx,
-		credentialTag,
-		drepCredential,
-		activityEpoch,
-		dbTxn(txn),
-	)
-}
-
 func (a Adapter) ResetDormantDRepEpochs(
 	ctx context.Context,
 	slot uint64,
@@ -2082,6 +2144,10 @@ func (a Adapter) GetEpochs(txn ledgerdb.Txn) ([]models.Epoch, error) {
 	return a.db.GetEpochs(dbTxn(txn))
 }
 
+func (a Adapter) GetLatestEpoch(txn ledgerdb.Txn) (*models.Epoch, error) {
+	return a.db.GetLatestEpoch(dbTxn(txn))
+}
+
 func (a Adapter) GetEpochsByEra(
 	eraId uint,
 	txn ledgerdb.Txn,
@@ -2286,7 +2352,7 @@ func (a Adapter) BlockAtOrAfterIndex(
 	return a.db.BlockAtOrAfterIndex(blockIndex, dbTxn(txn))
 }
 
-func (a Adapter) FirstBlockAtOrAfterSlot(
+func (a Adapter) RetainedFirstBlockAtOrAfterSlot(
 	slot uint64,
 	txn ledgerdb.Txn,
 ) (models.Block, error) {
@@ -2295,7 +2361,7 @@ func (a Adapter) FirstBlockAtOrAfterSlot(
 		t = a.db.BlobTxn(false)
 		defer t.Rollback() //nolint:errcheck
 	}
-	return database.FirstBlockAtOrAfterSlotTxn(t, slot)
+	return database.RetainedFirstBlockAtOrAfterSlotTxn(t, slot)
 }
 
 func (a Adapter) BlockByIndex(
@@ -2458,9 +2524,8 @@ func (a Adapter) PersistTransactionOffsets(
 	txn ledgerdb.Txn,
 	txs []lcommon.Transaction,
 	offsets *database.BlockIngestionResult,
-	afterBatch func() error,
 ) error {
-	return a.db.PersistTransactionOffsets(dbTxn(txn), txs, offsets, afterBatch)
+	return a.db.PersistTransactionOffsets(dbTxn(txn), txs, offsets)
 }
 
 func (a Adapter) SetTransactionWithOpts(
@@ -2856,3 +2921,95 @@ func factFlag(v any) bool {
 	}
 	return factUint(v) != 0
 }
+
+// metadataCapture returns the metadata store's stake capture, or false when
+// it keeps none.
+func (a Adapter) metadataCapture() (metadata.RewardStakeCaptureStore, bool) {
+	if err := a.requireMetadata(nodesettings.FamilyAccounts); err != nil {
+		return nil, false
+	}
+	store, ok := a.db.Metadata().(metadata.RewardStakeCaptureStore)
+	return store, ok
+}
+
+var errNoStakeCapture = errors.New("metadata store keeps no stake capture")
+
+func (a Adapter) BeginRewardStakeCapture(
+	epoch uint64,
+	expiryEpoch uint64,
+	txn ledgerdb.Txn,
+) (*models.RewardStakeCaptureBase, error) {
+	store, ok := a.metadataCapture()
+	if !ok {
+		return nil, nil
+	}
+	return store.BeginRewardStakeCapture(epoch, expiryEpoch, metaTxn(txn))
+}
+
+func (a Adapter) GetLiveStakeInputsForCredentials(
+	refs []models.StakeCredentialRef,
+	expiryEpoch uint64,
+	txn ledgerdb.Txn,
+) ([]*models.RewardStakeInput, error) {
+	store, ok := a.metadataCapture()
+	if !ok {
+		return nil, errNoStakeCapture
+	}
+	return store.GetLiveStakeInputsForCredentials(refs, expiryEpoch, metaTxn(txn))
+}
+
+func (a Adapter) GetLivePoolDelegators(
+	pools [][]byte,
+	txn ledgerdb.Txn,
+) ([]models.StakeCredentialRef, error) {
+	store, ok := a.metadataCapture()
+	if !ok {
+		return nil, errNoStakeCapture
+	}
+	return store.GetLivePoolDelegators(pools, metaTxn(txn))
+}
+
+func (a Adapter) GetOpenRewardStakeInputs(
+	refs []models.StakeCredentialRef,
+	txn ledgerdb.Txn,
+) ([]*models.RewardStakeInput, error) {
+	store, ok := a.metadataCapture()
+	if !ok {
+		return nil, errNoStakeCapture
+	}
+	return store.GetOpenRewardStakeInputs(refs, metaTxn(txn))
+}
+
+func (a Adapter) SaveRewardStakeInputDelta(
+	epoch uint64,
+	capturedSlot uint64,
+	boundarySlot uint64,
+	inputs []*models.RewardStakeInput,
+	candidates []models.StakeCredentialRef,
+	excludedPools [][]byte,
+	txn ledgerdb.Txn,
+) error {
+	store, ok := a.metadataCapture()
+	if !ok {
+		return errNoStakeCapture
+	}
+	return store.SaveRewardStakeInputDelta(
+		epoch, capturedSlot, boundarySlot, inputs, candidates,
+		excludedPools, metaTxn(txn),
+	)
+}
+
+func (a Adapter) FinalizeRewardStakeCapture(
+	epoch uint64,
+	valid bool,
+	sticky []models.StakeCredentialRef,
+	txn ledgerdb.Txn,
+) error {
+	store, ok := a.metadataCapture()
+	if !ok {
+		return nil
+	}
+	return store.FinalizeRewardStakeCapture(epoch, valid, sticky, metaTxn(txn))
+}
+
+var _ ledgerdb.RewardStakeCapture = Adapter{}

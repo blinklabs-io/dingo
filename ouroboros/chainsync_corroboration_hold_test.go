@@ -196,7 +196,7 @@ func TestChainsyncCorroborationHoldExpiresWithoutResync(t *testing.T) {
 		SecurityParam:         3,
 		MinCorroboratingPeers: 1,
 	})
-	state := dchainsync.NewState(bus, nil)
+	state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 	conn := newTestConnId("127.0.0.1:6000", "10.0.0.1:3001")
 	require.True(t, state.AddClientConnId(conn))
 	o := newOuroboros(OuroborosConfig{

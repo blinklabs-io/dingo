@@ -96,6 +96,7 @@ const (
 	backfillCheckpointIdentitySchemaRelease             = "backfill-checkpoint-identity"
 	utxoStakingPartialIndexSchemaRelease                = "utxo-staking-partial-indexes"
 	rewardOutputCredentialPendingIndexSchemaRelease     = "reward-account-output-credential-pending-index"
+	boundaryReadPartialIndexesSchemaRelease             = "boundary-read-partial-indexes"
 	poolSnapshotVrfKeySchemaRelease                     = "pool-snapshot-vrf-key"
 	blockNonceSlotIndexSchemaRelease                    = "block-nonce-slot-leading-index"
 	rewardOutputIndexReshapeSchemaRelease               = "reward-account-output-index-reshape"
@@ -113,6 +114,8 @@ const (
 	ledgerStateDrainSchemaRelease                       = "ledger-state-drain-latch"
 	immutableDBSchemaRelease                            = "immutable-db"
 	utxoAddressOrderSchemaRelease                       = "utxo-address-order-index"
+	utxoCreatedPositionSchemaRelease                    = "utxo-created-position"
+	poolLiveStakeSchemaRelease                          = "pool-live-stake"
 	rewardJournalCredentialIndexSchemaRelease           = "reward-journal-credential-index"
 	assetIdentityHoldingsSchemaRelease                  = "asset-identity-holdings"
 	utxoAddressPrefixIndexDropSchemaRelease             = "utxo-address-prefix-index-drop"
@@ -125,6 +128,21 @@ const (
 	blockNonceClusteredSchemaRelease                    = "block-nonce-clustered"
 	utxoCredentialDictionarySchemaRelease               = "utxo-credential-dictionary" //nolint:gosec // a migration name, not a credential
 	poolOpCertClusteredSchemaRelease                    = "pool-opcert-clustered"
+	scriptLockedSupplySchemaRelease                     = "script-locked-supply-aggregate"
+	assetHoldingDeletedSlotSchemaRelease                = "asset-holding-deleted-slot"
+	drepVotingPowerSchemaRelease                        = "drep-voting-power"
+	drepPendingTotalsSchemaRelease                      = "drep-pending-credit"
+	poolLiveStakeFundedSchemaRelease                    = "pool-live-stake-funded"
+	indexerCborOffsetColumnsSchemaRelease               = "indexer-cbor-offset-columns"
+	utxoSpendRowsSchemaRelease                          = "utxo-spend-rows"
+	drepExpiringPowerSchemaRelease                      = "drep-expiring-power"
+	poolExpiringStakeSchemaRelease                      = "pool-expiring-stake"
+	mintedAssetSummarySchemaRelease                     = "minted-asset-summary"
+	addressTransactionReferenceOnlySchemaRelease        = "address-transaction-reference-only"
+	assetMintBurnEmptyNameSchemaRelease                 = "asset-mint-burn-empty-name"
+	redeemerDataSchemaRelease                           = "redeemer-data-hash-index"
+	accountDRepDelegationPositionSchemaRelease          = "account-drep-delegation-position"
+	rewardOutputPendingRoundPartialSchemaRelease        = "reward-account-output-pending-round-partial-index"
 )
 
 const mithrilRewardRepairPendingKey = "mithril_reward_repair_pending"
@@ -525,32 +543,25 @@ func registryForDialect(dialect string) ([]Migration, error) {
 			if nativeContractErr != nil {
 				return nil, nativeContractErr
 			}
+			// Native SQL replaces only the translated statements; the
+			// migration still takes its backfill below.
 			if nativeExpand != nil || nativeContract != nil {
 				sqlForDialect = SQL{
 					Expand:   nativeExpand,
 					Contract: nativeContract,
 				}
-				ret = append(ret, Migration{
-					Version:          version.Version,
-					After:            version.After,
-					Name:             version.Name,
-					BackfillRevision: "none",
-					SQL: map[string]SQL{
-						dialect: sqlForDialect,
-					},
-				})
-				continue
+			} else {
+				sqlForDialect.Expand = translateSchemaSQLInSchema(
+					loaded[index].Expand,
+					dialect,
+					wholeSchema,
+				)
+				sqlForDialect.Contract = translateSchemaSQLInSchema(
+					loaded[index].Contract,
+					dialect,
+					wholeSchema,
+				)
 			}
-			sqlForDialect.Expand = translateSchemaSQLInSchema(
-				loaded[index].Expand,
-				dialect,
-				wholeSchema,
-			)
-			sqlForDialect.Contract = translateSchemaSQLInSchema(
-				loaded[index].Contract,
-				dialect,
-				wholeSchema,
-			)
 		}
 		migration := Migration{
 			Version:          version.Version,
@@ -573,6 +584,18 @@ func registryForDialect(dialect string) ([]Migration, error) {
 		// never covers its column, so the pending-credit covering index would
 		// cost every reward output write there and save no table fetch.
 		if version.Name == rewardOutputCredentialPendingIndexSchemaRelease &&
+			dialect == "mysql" {
+			migration.SQL[dialect] = SQL{}
+		}
+		// MySQL has no partial indexes, so its open-span read stays on the
+		// credential index.
+		if version.Name == boundaryReadPartialIndexesSchemaRelease &&
+			dialect == "mysql" {
+			migration.SQL[dialect] = SQL{}
+		}
+		// MySQL has no partial indexes, so it keeps the pending-round index
+		// over every reward output.
+		if version.Name == rewardOutputPendingRoundPartialSchemaRelease &&
 			dialect == "mysql" {
 			migration.SQL[dialect] = SQL{}
 		}
@@ -599,6 +622,15 @@ func registryForDialect(dialect string) ([]Migration, error) {
 			migration.BackfillRevision = "1"
 			migration.Backfill = utxoAddressOrderBackfill
 		}
+		if version.Name == utxoCreatedPositionSchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = utxoCreatedPositionBackfill
+		}
+		if version.Name == poolLiveStakeSchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = poolLiveStakeBackfill
+			migration.BatchSize = poolLiveStakeBatchPools
+		}
 		if version.Name == utxoTransactionIdentitySchemaRelease {
 			migration.BackfillRevision = "1"
 			migration.BatchSize = utxoIdentityBatchSize
@@ -612,6 +644,10 @@ func registryForDialect(dialect string) ([]Migration, error) {
 			migration.BackfillRevision = "1"
 			migration.BatchSize = poolCurrentStateBatchPools
 			migration.Backfill = poolCurrentStateBackfill
+		}
+		if version.Name == scriptLockedSupplySchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = scriptLockedSupplyBackfill
 		}
 		if version.Name == poolDepositHeldSchemaRelease {
 			migration.BackfillRevision = "1"
@@ -688,6 +724,67 @@ func registryForDialect(dialect string) ([]Migration, error) {
 			migration.BackfillRevision = "1"
 			migration.Backfill = poolOpCertClusteredBackfill(dialect)
 			migration.BatchSize = poolOpCertClusteredBatchSize
+		}
+		if version.Name == accountDRepDelegationPositionSchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = accountDRepDelegationPositionBackfill
+			migration.BatchSize = accountDRepDelegationPositionBatchSize
+		}
+		if version.Name == assetHoldingDeletedSlotSchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = assetHoldingDeletedSlotBackfill(dialect)
+			migration.BatchSize = assetHoldingDeletedSlotBatchSize
+		}
+		if version.Name == drepVotingPowerSchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = drepVotingPowerBackfill(dialect)
+		}
+		if version.Name == drepPendingTotalsSchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = drepPendingCreditBackfill(dialect)
+		}
+		if version.Name == poolLiveStakeFundedSchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = poolLiveStakeFundedBackfill
+			migration.BatchSize = poolLiveStakeBatchPools
+		}
+		if version.Name == indexerCborOffsetColumnsSchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = indexerCborOffsetBackfill(dialect)
+			migration.BatchSize = indexerCborOffsetBatchSize
+		}
+		if version.Name == utxoSpendRowsSchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = utxoSpendRowsBackfill(dialect)
+			migration.BatchSize = utxoSpendRowsBatchSize
+		}
+		if version.Name == drepExpiringPowerSchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = drepExpiringPowerBackfill(dialect)
+		}
+		if version.Name == poolExpiringStakeSchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = poolExpiringStakeBackfill
+		}
+		if version.Name == mintedAssetSummarySchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = mintedAssetSummaryBackfill
+			migration.BatchSize = mintedAssetSummaryBatchPolicies
+		}
+		if version.Name == addressTransactionReferenceOnlySchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = addressTransactionReferenceOnlyBackfill
+			migration.BatchSize = addressTransactionReferenceOnlyBatchSize
+		}
+		if version.Name == assetMintBurnEmptyNameSchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = assetMintBurnEmptyNameBackfill
+			migration.BatchSize = assetMintBurnEmptyNameBatchSize
+		}
+		if version.Name == redeemerDataSchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = redeemerDataBackfill(dialect)
+			migration.BatchSize = redeemerDataBatchSize
 		}
 		ret = append(ret, migration)
 	}
@@ -2351,14 +2448,17 @@ func translateSchemaSQLInSchema(
 				"DROP INDEX `idx_asset_fingerprint` ON `asset`",
 			)
 			for index, table := range map[string]string{
-				"idx_reward_live_stake_updated_slot":  "reward_live_stake",
-				"idx_account_reward_delta_tx_hash":    "account_reward_delta",
-				"idx_account_reward_delta_withdrawal": "account_reward_delta",
-				"idx_account_drep":                    "account",
-				"idx_datum_hash":                      "datum",
-				"idx_script_hash":                     "script",
-				"idx_applied_transaction_block_hash":  "applied_transaction",
-				"idx_utxo_address_address":            "utxo_address",
+				"idx_reward_live_stake_updated_slot":     "reward_live_stake",
+				"idx_account_reward_delta_tx_hash":       "account_reward_delta",
+				"idx_account_reward_delta_withdrawal":    "account_reward_delta",
+				"idx_account_drep":                       "account",
+				"idx_datum_hash":                         "datum",
+				"idx_script_hash":                        "script",
+				"idx_applied_transaction_block_hash":     "applied_transaction",
+				"idx_utxo_address_address":               "utxo_address",
+				"idx_asset_holding_asset_id":             "asset_holding",
+				"idx_addr_tx_payment":                    "address_transaction",
+				"idx_reward_stake_input_span_last_first": "reward_stake_input_span",
 			} {
 				value = strings.ReplaceAll(
 					value,
@@ -2755,6 +2855,58 @@ UPDATE utxo_address SET
 WHERE utxo_id > ? AND utxo_id <= ?`), lastID, upper.Int64)
 	if err != nil {
 		return BatchResult{}, fmt.Errorf("fill UTxO address order: %w", err)
+	}
+	rows, _ := result.RowsAffected()
+	return BatchResult{
+		Cursor: strconv.FormatInt(upper.Int64, 10),
+		Rows:   rows,
+	}, nil
+}
+
+// utxoCreatedPositionBackfill stamps each existing output with its creation
+// position, the producer's application slot and block index or added_slot
+// and 0 while the producer is unapplied, in utxo id ranges. The cursor is the
+// last utxo id covered.
+func utxoCreatedPositionBackfill(
+	ctx context.Context,
+	batch Batch,
+) (BatchResult, error) {
+	lastID := int64(0)
+	if batch.Cursor != "" {
+		parsed, err := strconv.ParseInt(batch.Cursor, 10, 64)
+		if err != nil {
+			return BatchResult{}, fmt.Errorf(
+				"parse UTxO creation position cursor: %w", err,
+			)
+		}
+		lastID = parsed
+	}
+	var upper sql.NullInt64
+	if err := batch.Tx.QueryRowContext(ctx, batch.Rebind(`
+SELECT MAX(id) FROM (
+    SELECT id FROM utxo WHERE id > ? ORDER BY id LIMIT ?
+) AS page`), lastID, batch.Limit).Scan(&upper); err != nil {
+		return BatchResult{}, fmt.Errorf(
+			"read UTxO creation position range: %w", err,
+		)
+	}
+	if !upper.Valid {
+		return BatchResult{Cursor: batch.Cursor, Done: true}, nil
+	}
+	result, err := batch.Tx.ExecContext(ctx, batch.Rebind(`
+UPDATE utxo SET
+    created_slot = COALESCE(
+        (SELECT a.slot FROM applied_transaction a WHERE a.tx_id = utxo.tx_id),
+        added_slot
+    ),
+    created_block_index = COALESCE(
+        (SELECT a.block_index FROM applied_transaction a
+         WHERE a.tx_id = utxo.tx_id),
+        0
+    )
+WHERE id > ? AND id <= ?`), lastID, upper.Int64)
+	if err != nil {
+		return BatchResult{}, fmt.Errorf("fill UTxO creation position: %w", err)
 	}
 	rows, _ := result.RowsAffected()
 	return BatchResult{

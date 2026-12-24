@@ -27,7 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestLoadVoteSigningKeyFileRejectsFIFOWithoutWriter(t *testing.T) {
+func TestLoadVoteSigningKeysFileRejectsFIFOWithoutWriter(t *testing.T) {
 	t.Parallel()
 
 	path := filepath.Join(t.TempDir(), "vote.fifo")
@@ -37,7 +37,7 @@ func TestLoadVoteSigningKeyFileRejectsFIFOWithoutWriter(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_, err := LoadVoteSigningKeyFile(path)
+		_, err := LoadVoteSigningKeysFile(path)
 		result <- err
 	}()
 	t.Cleanup(func() {

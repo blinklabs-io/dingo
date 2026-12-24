@@ -30,12 +30,14 @@ import (
 	"connectrpc.com/connect"
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database"
-	"github.com/blinklabs-io/dingo/database/indexerdb"
 	"github.com/blinklabs-io/dingo/database/models"
+	dledger "github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	ouroboros "github.com/blinklabs-io/gouroboros"
+	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
+	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	utxorpcCardano "github.com/utxorpc/go-codegen/utxorpc/v1alpha/cardano"
 	query "github.com/utxorpc/go-codegen/utxorpc/v1alpha/query"
 	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/query/queryconnect"
@@ -45,6 +47,8 @@ import (
 type queryServiceServer struct {
 	queryconnect.UnimplementedQueryServiceHandler
 	utxorpc *Utxorpc
+	// version is the schema version the service answers in.
+	version wireVersion
 }
 
 // ErrByronProtocolParams reports that the ledger holds no current protocol
@@ -74,20 +78,13 @@ func extractSearchPredicatePatterns(
 }
 
 // searchUtxosMatchAllAddresses is true when the query must not filter by
-// payment/stake keys: nil predicate, or Cardano predicate with an asset pattern
-// but no address pattern (asset-only search).
+// payment/stake keys: the predicate sets no address field. An absent or empty
+// address pattern does not constrain the address, with or without an asset
+// pattern.
 func searchUtxosMatchAllAddresses(
-	predicate *query.UtxoPredicate,
 	addressPattern *utxorpcCardano.AddressPattern,
-	assetPattern *utxorpcCardano.AssetPattern,
 ) bool {
-	if predicate == nil {
-		return true
-	}
-	if addressPattern == nil && assetPattern != nil {
-		return true
-	}
-	return false
+	return !addressPatternHasConstraint(addressPattern)
 }
 
 func effectiveSearchUtxosMaxItems(requested, maxAllowed int32) int32 {
@@ -154,6 +151,7 @@ func parseSearchUtxosStartToken(
 }
 
 func searchUtxoModelToAnyData(
+	version wireVersion,
 	utxo *models.UtxoWithOrdering,
 ) (*query.AnyUtxoData, error) {
 	var aud query.AnyUtxoData
@@ -164,11 +162,10 @@ func searchUtxoModelToAnyData(
 	if ret == nil {
 		return nil, errors.New("decode returned empty utxo")
 	}
-	tmpUtxo, err := ret.Utxorpc()
+	tmpUtxo, err := version.cardanoOutput(ret)
 	if err != nil {
 		return nil, fmt.Errorf("failed to convert UTxO: %w", err)
 	}
-	canonicalizeOutputAssets(tmpUtxo)
 	audc := query.AnyUtxoData_Cardano{
 		Cardano: tmpUtxo,
 	}
@@ -193,53 +190,23 @@ func searchUtxoModelToAnyData(
 	return &aud, nil
 }
 
+// searchUtxoAddressPatterns is the query form of an address pattern: none
+// for a pattern that sets no field or that no address can satisfy, else the
+// pattern itself. A part that is not 28 bytes or an exact address that does
+// not decode equals no address component, so, as in cardano-node's address
+// matcher, the pattern matches nothing rather than failing the request.
 func searchUtxoAddressPatterns(
 	addressPattern *utxorpcCardano.AddressPattern,
-) ([]models.UtxoAddressPattern, error) {
-	if addressPattern == nil {
-		return nil, nil
+) []models.UtxoAddressPattern {
+	if !addressPatternHasConstraint(addressPattern) ||
+		addressPatternUnsatisfiable(addressPattern) {
+		return nil
 	}
-	pattern := models.UtxoAddressPattern{
+	return []models.UtxoAddressPattern{{
 		ExactAddress:   addressPattern.GetExactAddress(),
 		PaymentPart:    addressPattern.GetPaymentPart(),
 		DelegationPart: addressPattern.GetDelegationPart(),
-	}
-	if len(pattern.ExactAddress) > 0 {
-		if _, err := lcommon.NewAddressFromBytes(
-			pattern.ExactAddress,
-		); err != nil {
-			return nil, connect.NewError(
-				connect.CodeInvalidArgument,
-				fmt.Errorf("failed to decode exact address: %w", err),
-			)
-		}
-	}
-	if len(pattern.PaymentPart) > 0 &&
-		len(pattern.PaymentPart) != lcommon.AddressHashSize {
-		return nil, connect.NewError(
-			connect.CodeInvalidArgument,
-			fmt.Errorf(
-				"invalid payment part length %d",
-				len(pattern.PaymentPart),
-			),
-		)
-	}
-	if len(pattern.DelegationPart) > 0 &&
-		len(pattern.DelegationPart) != lcommon.AddressHashSize {
-		return nil, connect.NewError(
-			connect.CodeInvalidArgument,
-			fmt.Errorf(
-				"invalid delegation part length %d",
-				len(pattern.DelegationPart),
-			),
-		)
-	}
-	if len(pattern.ExactAddress) == 0 &&
-		len(pattern.PaymentPart) == 0 &&
-		len(pattern.DelegationPart) == 0 {
-		return nil, nil
-	}
-	return []models.UtxoAddressPattern{pattern}, nil
+	}}
 }
 
 // ReadParams
@@ -247,23 +214,31 @@ func (s *queryServiceServer) ReadParams(
 	ctx context.Context,
 	req *connect.Request[query.ReadParamsRequest],
 ) (*connect.Response[query.ReadParamsResponse], error) {
+	mask, err := newResponseMask(
+		req.Msg.GetFieldMask(),
+		&query.ReadParamsResponse{},
+		s.version,
+	)
+	if err != nil {
+		return nil, err
+	}
 	s.utxorpc.config.Logger.Info(
 		"Got a ReadParams request",
 		"field_mask_paths", len(req.Msg.GetFieldMask().GetPaths()),
 	)
 	resp := &query.ReadParamsResponse{}
 
-	// GetCurrentPParamsForReporting omits any synthetic (not-yet-real)
-	// PlutusV2 cost model from this reporting reply, matching what a real
-	// cardano-node reports.
-	protoParams := s.utxorpc.config.LedgerState.GetCurrentPParamsForReporting()
+	// The reporting parameters omit any synthetic (not-yet-real) PlutusV2
+	// cost model, matching what a real cardano-node reports. The tip comes
+	// from the same snapshot, so it names the epoch they are current in.
+	protoParams, tip := s.utxorpc.config.LedgerState.CurrentPParamsForReportingAndTip()
 	if protoParams == nil {
 		// Byron carries no protocol-parameter CBOR, so a genuine Byron
 		// prefix reaches this during a from-genesis sync. FailedPrecondition
 		// tells the caller the chain is not yet in a state that can answer,
 		// which is the truth; Unavailable would invite a retry loop across
-		// what can be days of synchronization. Return before the tip lookup:
-		// there is no useful tip to pair with an absent parameter set.
+		// what can be days of synchronization. Report no tip: there is no
+		// useful tip to pair with an absent parameter set.
 		return nil, connect.NewError(
 			connect.CodeFailedPrecondition,
 			ErrByronProtocolParams,
@@ -271,7 +246,10 @@ func (s *queryServiceServer) ReadParams(
 	}
 
 	// Get chain point (slot, hash, and height)
-	br := blockRefFromTip(s.utxorpc.config.LedgerState.Tip())
+	br, err := s.utxorpc.blockRefFromTip(tip)
+	if err != nil {
+		return nil, err
+	}
 
 	// Set up response parameters
 	tmpPparams, err := protoParams.Utxorpc()
@@ -282,13 +260,15 @@ func (s *queryServiceServer) ReadParams(
 		Cardano: tmpPparams,
 	}
 	resp.LedgerTip = &query.ChainPoint{
-		Slot:   br.Slot,
-		Hash:   br.Hash,
-		Height: br.Height,
+		Slot:      br.Slot,
+		Hash:      br.Hash,
+		Height:    br.Height,
+		Timestamp: br.Timestamp,
 	}
 	resp.Values = &query.AnyChainParams{
 		Params: acpc,
 	}
+	mask.apply(resp)
 	return connect.NewResponse(resp), nil
 }
 
@@ -297,6 +277,14 @@ func (s *queryServiceServer) ReadEraSummary(
 	ctx context.Context,
 	req *connect.Request[query.ReadEraSummaryRequest],
 ) (*connect.Response[query.ReadEraSummaryResponse], error) {
+	mask, err := newResponseMask(
+		req.Msg.GetFieldMask(),
+		&query.ReadEraSummaryResponse{},
+		s.version,
+	)
+	if err != nil {
+		return nil, err
+	}
 	s.utxorpc.config.Logger.Info(
 		"Got a ReadEraSummary request",
 		"field_mask_paths", len(req.Msg.GetFieldMask().GetPaths()),
@@ -345,8 +333,9 @@ func (s *queryServiceServer) ReadEraSummary(
 				Epoch: epoch.EpochId,
 			}
 			// Create a new era summary when era changes
+			// cardano-node reports era names in lower case.
 			summary := &utxorpcCardano.EraSummary{
-				Name:  eraDescriptor.Name,
+				Name:  strings.ToLower(eraDescriptor.Name),
 				Start: startBoundary,
 			}
 			// Get the protocol params for the era epoch
@@ -405,6 +394,7 @@ func (s *queryServiceServer) ReadEraSummary(
 			},
 		},
 	}
+	mask.apply(resp)
 	return connect.NewResponse(resp), nil
 }
 
@@ -415,11 +405,35 @@ func utxoRefKey(hash []byte, idx uint32) string {
 	return string(hash) + ":" + strconv.FormatUint(uint64(idx), 10)
 }
 
+// uniqueTxoRefs returns keys without repeats, keeping each key's first
+// position.
+func uniqueTxoRefs(keys []*query.TxoRef) []*query.TxoRef {
+	seen := make(map[string]struct{}, len(keys))
+	out := make([]*query.TxoRef, 0, len(keys))
+	for _, txo := range keys {
+		k := utxoRefKey(txo.GetHash(), txo.GetIndex())
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		out = append(out, txo)
+	}
+	return out
+}
+
 // ReadUtxos
 func (s *queryServiceServer) ReadUtxos(
 	ctx context.Context,
 	req *connect.Request[query.ReadUtxosRequest],
 ) (*connect.Response[query.ReadUtxosResponse], error) {
+	mask, err := newResponseMask(
+		req.Msg.GetFieldMask(),
+		&query.AnyUtxoData{},
+		s.version,
+	)
+	if err != nil {
+		return nil, err
+	}
 	keys := req.Msg.GetKeys() // []*TxoRef
 
 	// Enforce request size limit
@@ -439,7 +453,15 @@ func (s *queryServiceServer) ReadUtxos(
 		"Got a ReadUtxos request",
 		"keys", len(keys),
 	)
-	if err := s.requireReady(indexerdb.KindCurrent); err != nil {
+	for _, txo := range keys {
+		if len(txo.GetHash()) != 32 {
+			return nil, connect.NewError(
+				connect.CodeInvalidArgument,
+				errors.New("transaction hash must be 32 bytes"),
+			)
+		}
+	}
+	if err := s.requireReadyRefs(); err != nil {
 		return nil, err
 	}
 	release, err := s.utxorpc.acquireBulk(ctx)
@@ -450,16 +472,19 @@ func (s *queryServiceServer) ReadUtxos(
 	budget := byteBudget{limit: s.utxorpc.config.MaxResponseBytes}
 	resp := &query.ReadUtxosResponse{}
 
+	// The keys name a set of outputs, as in cardano-node's UTxO map query:
+	// a repeated key returns its output once, at its first position.
+	keys = uniqueTxoRefs(keys)
 	// Resolve all requested refs in a single batch, then correlate results
 	// back to each requested key below.
 	refs := make([]models.UtxoId, len(keys))
 	for i, txo := range keys {
 		refs[i] = models.UtxoId{Hash: txo.GetHash(), Idx: txo.GetIndex()}
 	}
-	utxos, err := s.utxorpc.queryDB().UtxosByRefsBounded(
+	utxos, tip, err := s.utxorpc.queryDB().UtxosByRefsBounded(
 		ctx,
 		refs,
-		budget.limit,
+		s.version.storedBytesLimit(budget.limit),
 	)
 	if err != nil {
 		if errors.Is(err, database.ErrUtxoBytesExceeded) {
@@ -468,23 +493,28 @@ func (s *queryServiceServer) ReadUtxos(
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, readStateContextError(ctxErr)
 		}
-		return nil, err
+		if _, ok := errors.AsType[*connect.Error](err); ok {
+			return nil, err
+		}
+		return nil, connect.NewError(connect.CodeInternal, err)
 	}
 	utxoByRef := make(map[string]*models.Utxo, len(utxos))
 	for i := range utxos {
 		utxoByRef[utxoRefKey(utxos[i].TxId, utxos[i].OutputIdx)] = &utxos[i]
 	}
 
-	// Get UTxOs from ledger
+	// A spent or unknown output is left out of the response rather than
+	// failing the request, as cardano-node and Dolos do.
 	for _, txo := range keys {
 		utxo, ok := utxoByRef[utxoRefKey(txo.GetHash(), txo.GetIndex())]
 		if !ok {
-			return nil, database.ErrUtxoNotFound
+			continue
 		}
-		if !budget.fits(len(utxo.Cbor)) {
+		charge := s.version.storedBytesCharge(len(utxo.Cbor))
+		if !budget.fits(charge) {
 			return nil, budget.exceeded()
 		}
-		budget.add(len(utxo.Cbor))
+		budget.add(charge)
 		var aud query.AnyUtxoData
 		ret, err := utxo.Decode()
 		if err != nil {
@@ -493,11 +523,10 @@ func (s *queryServiceServer) ReadUtxos(
 		if ret == nil {
 			return nil, errors.New("decode returned empty utxo")
 		}
-		tmpUtxo, err := ret.Utxorpc()
+		tmpUtxo, err := s.version.cardanoOutput(ret)
 		if err != nil {
 			return nil, fmt.Errorf("failed to convert UTxO: %w", err)
 		}
-		canonicalizeOutputAssets(tmpUtxo)
 		audc := query.AnyUtxoData_Cardano{
 			Cardano: tmpUtxo,
 		}
@@ -522,20 +551,12 @@ func (s *queryServiceServer) ReadUtxos(
 		resp.Items = append(resp.Items, &aud)
 	}
 
-	// Get chain point (slot, hash, and height)
-	tip, err := s.queryTip()
+	resp.LedgerTip, err = s.ledgerTipPoint(tip)
 	if err != nil {
 		return nil, err
 	}
-	br := blockRefFromTip(tip)
 
-	// Set up response utxos
-	resp.LedgerTip = &query.ChainPoint{
-		Slot:   br.Slot,
-		Hash:   br.Hash,
-		Height: br.Height,
-	}
-
+	applyEach(mask, resp.GetItems())
 	return connect.NewResponse(resp), nil
 }
 
@@ -545,11 +566,22 @@ func (s *queryServiceServer) searchUtxosLedgerTip() (*query.ChainPoint, error) {
 	if err != nil {
 		return nil, err
 	}
-	br := blockRefFromTip(tip)
+	return s.ledgerTipPoint(tip)
+}
+
+// ledgerTipPoint is tip as the ledger_tip of a query response.
+func (s *queryServiceServer) ledgerTipPoint(
+	tip ochainsync.Tip,
+) (*query.ChainPoint, error) {
+	br, err := s.utxorpc.blockRefFromTip(tip)
+	if err != nil {
+		return nil, err
+	}
 	return &query.ChainPoint{
-		Slot:   br.Slot,
-		Hash:   br.Hash,
-		Height: br.Height,
+		Slot:      br.Slot,
+		Hash:      br.Hash,
+		Height:    br.Height,
+		Timestamp: br.Timestamp,
 	}, nil
 }
 
@@ -558,6 +590,14 @@ func (s *queryServiceServer) SearchUtxos(
 	ctx context.Context,
 	req *connect.Request[query.SearchUtxosRequest],
 ) (*connect.Response[query.SearchUtxosResponse], error) {
+	mask, err := newResponseMask(
+		req.Msg.GetFieldMask(),
+		&query.AnyUtxoData{},
+		s.version,
+	)
+	if err != nil {
+		return nil, err
+	}
 	predicate := req.Msg.GetPredicate()   // *UtxoPredicate
 	startToken := req.Msg.GetStartToken() // string
 	maxItems := req.Msg.GetMaxItems()     // int32
@@ -583,36 +623,63 @@ func (s *queryServiceServer) SearchUtxos(
 	}
 	effectiveMax := effectiveSearchUtxosMaxItems(maxItems, maxAllowed)
 
-	addressPattern, assetPattern := extractSearchPredicatePatterns(predicate)
-
-	// Address resolution for the query:
-	// - MatchAllAddresses → scan all live UTxOs (nil predicate, or asset-only predicate);
-	//   still limited by max_items and optional asset filter.
-	// - predicate != nil with address pattern but no decodable address fields → empty result.
-	// - predicate != nil with one or more decoded addresses → OR of those constraints.
-	matchAllAddresses := searchUtxosMatchAllAddresses(
-		predicate,
-		addressPattern,
-		assetPattern,
+	var (
+		matchAllAddresses bool
+		addressPatterns   []models.UtxoAddressPattern
+		filterByAsset     bool
+		assetPolicy       []byte
+		assetName         []byte
+		anyAsset          []models.UtxoAssetPattern
+		outputFilter      func(gledger.TransactionOutput) bool
 	)
-
-	addressPatterns, err := searchUtxoAddressPatterns(addressPattern)
-	if err != nil {
-		return nil, err
-	}
-
-	filterByAsset := assetPattern != nil
-	var assetPolicy []byte
-	var assetName []byte
-	if filterByAsset {
-		assetPolicy = assetPattern.GetPolicyId()
-		if len(assetPolicy) == 0 {
-			return nil, connect.NewError(
-				connect.CodeInvalidArgument,
-				errors.New("asset pattern requires non-empty policy id"),
-			)
+	if node := utxoPredicateFromProto(predicate); node != nil &&
+		!node.plainMatch() {
+		// not, all_of and any_of have no query form: read a superset of the
+		// outputs the predicate can match through the query's address and
+		// asset fields, and evaluate the predicate on each one.
+		candidates := utxoPredicateCandidates(node, 0)
+		matchAllAddresses = candidates.all
+		addressPatterns = candidates.patterns
+		anyAsset = candidates.assets
+		if !candidates.none() {
+			outputFilter = func(out gledger.TransactionOutput) bool {
+				return s.utxorpc.evalUtxoPredicate(out, node, 0) == predMatch
+			}
 		}
-		assetName = assetPattern.GetAssetName()
+	} else {
+		addressPattern, assetPattern := extractSearchPredicatePatterns(
+			predicate,
+		)
+		// Address resolution for a nil predicate or a lone match:
+		// - no address field set → scan all live UTxOs; still limited by
+		//   max_items and the optional asset filter.
+		// - one or more decoded addresses → OR of those constraints.
+		matchAllAddresses = searchUtxosMatchAllAddresses(addressPattern)
+		addressPatterns = searchUtxoAddressPatterns(addressPattern)
+		if len(addressPattern.GetPaymentPart()) > 0 {
+			// The payment index keys a Byron output by its root, which
+			// exact-address reads rely on, so the read returns Byron
+			// candidates that a payment part must not match. Filtering
+			// them per candidate keeps pages full and cursors advancing.
+			// No index keys an output by a zero stake key hash, so a
+			// delegation part needs no such filter.
+			outputFilter = func(out gledger.TransactionOutput) bool {
+				return addressHasPaymentPart(out.Address())
+			}
+		}
+		switch {
+		case assetPattern == nil:
+		case len(assetPattern.GetPolicyId()) == 0:
+			// A name alone, or no field, matches under every policy; the
+			// holdings of the matching identities still bound the read.
+			anyAsset = []models.UtxoAssetPattern{
+				utxoAssetPattern(assetPattern),
+			}
+		default:
+			filterByAsset = true
+			assetPolicy = assetPattern.GetPolicyId()
+			assetName = assetPattern.GetAssetName()
+		}
 	}
 
 	after, err := parseSearchUtxosStartToken(startToken)
@@ -629,7 +696,7 @@ func (s *queryServiceServer) SearchUtxos(
 	)
 	resp := &query.SearchUtxosResponse{}
 
-	if err := s.requireReady(indexerdb.KindCurrent); err != nil {
+	if err := s.requireReady(ReadinessCurrent); err != nil {
 		return nil, err
 	}
 
@@ -655,13 +722,15 @@ func (s *queryServiceServer) SearchUtxos(
 		FilterByAsset:     filterByAsset,
 		AssetPolicyID:     assetPolicy,
 		AssetName:         assetName,
+		AnyAsset:          anyAsset,
+		OutputFilter:      outputFilter,
 	}
 
-	page, err := s.utxorpc.queryDB().UtxosByAddressBoundedPage(
+	page, tip, err := s.utxorpc.queryDB().UtxosByAddressBoundedPage(
 		ctx,
 		utxoQ,
 		int(maxAllowed)+1,
-		s.utxorpc.responseByteLimit(),
+		s.version.storedBytesLimit(s.utxorpc.responseByteLimit()),
 	)
 	if err != nil {
 		return nil, err
@@ -671,7 +740,7 @@ func (s *queryServiceServer) SearchUtxos(
 	utxos, cursor := trimSearchUtxoPage(page, pageCap)
 	items := make([]*query.AnyUtxoData, 0, len(utxos))
 	for i := range utxos {
-		aud, err := searchUtxoModelToAnyData(&utxos[i])
+		aud, err := searchUtxoModelToAnyData(s.version, &utxos[i])
 		if err != nil {
 			return nil, err
 		}
@@ -688,10 +757,11 @@ func (s *queryServiceServer) SearchUtxos(
 		)
 	}
 
-	resp.LedgerTip, err = s.searchUtxosLedgerTip()
+	resp.LedgerTip, err = s.ledgerTipPoint(tip)
 	if err != nil {
 		return nil, err
 	}
+	applyEach(mask, resp.GetItems())
 	return connect.NewResponse(resp), nil
 }
 
@@ -715,6 +785,14 @@ func (s *queryServiceServer) ReadData(
 	ctx context.Context,
 	req *connect.Request[query.ReadDataRequest],
 ) (*connect.Response[query.ReadDataResponse], error) {
+	mask, err := newResponseMask(
+		req.Msg.GetFieldMask(),
+		&query.AnyChainDatum{},
+		s.version,
+	)
+	if err != nil {
+		return nil, err
+	}
 	keys := req.Msg.GetKeys() // [][]byte
 
 	// Enforce request size limit
@@ -748,7 +826,7 @@ func (s *queryServiceServer) ReadData(
 		"Got a ReadData request",
 		"keys", len(keys),
 	)
-	if err := s.requireReady(indexerdb.KindHistory); err != nil {
+	if err := s.requireReady(ReadinessDatumIndex); err != nil {
 		return nil, err
 	}
 	release, err := s.utxorpc.acquireBulk(ctx)
@@ -770,26 +848,31 @@ func (s *queryServiceServer) ReadData(
 		seen[string(key)] = struct{}{}
 		unique = append(unique, key)
 	}
-	datums := []*models.Datum{}
-	if len(unique) > 0 {
-		found, err := s.utxorpc.queryDB().Datums(ctx, unique)
+	var datums []*models.Datum
+	var tip ochainsync.Tip
+	if len(unique) == 0 {
+		tip, err = s.queryTip()
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		datums, tip, err = s.utxorpc.queryDB().Datums(ctx, unique)
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return nil, readStateContextError(ctxErr)
 			}
 			return nil, fmt.Errorf("get datums: %w", err)
 		}
-		if len(found) != len(unique) {
+		if len(datums) != len(unique) {
 			return nil, fmt.Errorf(
 				"get datums: got %d results for %d hashes",
-				len(found),
+				len(datums),
 				len(unique),
 			)
 		}
-		datums = found
 	}
-	for i, key := range unique {
-		datum := datums[i]
+	for i, datum := range datums {
+		key := unique[i]
 		if datum == nil {
 			return nil, connect.NewError(
 				connect.CodeNotFound,
@@ -817,20 +900,12 @@ func (s *queryServiceServer) ReadData(
 		resp.Values = append(resp.Values, acd)
 	}
 
-	// Get chain point (slot, hash, and height)
-	tip, err := s.queryTip()
+	resp.LedgerTip, err = s.ledgerTipPoint(tip)
 	if err != nil {
 		return nil, err
 	}
-	br := blockRefFromTip(tip)
 
-	// Set up response utxos
-	resp.LedgerTip = &query.ChainPoint{
-		Slot:   br.Slot,
-		Hash:   br.Hash,
-		Height: br.Height,
-	}
-
+	applyEach(mask, resp.GetValues())
 	return connect.NewResponse(resp), nil
 }
 
@@ -839,6 +914,14 @@ func (s *queryServiceServer) ReadTx(
 	ctx context.Context,
 	req *connect.Request[query.ReadTxRequest],
 ) (*connect.Response[query.ReadTxResponse], error) {
+	mask, err := newResponseMask(
+		req.Msg.GetFieldMask(),
+		&query.ReadTxResponse{},
+		s.version,
+	)
+	if err != nil {
+		return nil, err
+	}
 	hash := req.Msg.GetHash()
 
 	if len(hash) != 32 {
@@ -851,7 +934,7 @@ func (s *queryServiceServer) ReadTx(
 		"Got a ReadTx request",
 		"hash_bytes", len(hash),
 	)
-	if err := s.requireReady(indexerdb.KindHistory); err != nil {
+	if err := s.requireReady(ReadinessTxHistory); err != nil {
 		return nil, err
 	}
 	release, err := s.utxorpc.acquireBulk(ctx)
@@ -860,8 +943,7 @@ func (s *queryServiceServer) ReadTx(
 	}
 	defer release()
 
-	// Resolve the transaction metadata to find it's containing block.
-	txRecord, err := s.utxorpc.queryDB().TransactionByHash(ctx, hash)
+	txRecord, tip, err := s.utxorpc.queryDB().TransactionByHash(ctx, hash)
 	if err != nil {
 		return nil, fmt.Errorf("lookup transaction: %w", err)
 	}
@@ -889,23 +971,34 @@ func (s *queryServiceServer) ReadTx(
 		)
 	}
 
-	transactions, err := s.utxorpc.config.LedgerState.BlockTransactions(ctx, block)
+	transactions, err := s.utxorpc.config.LedgerState.BlockTransactions(
+		ctx,
+		block,
+	)
 	if err != nil {
 		return nil, s.utxorpc.historyExpiredError(
 			fmt.Errorf("get block transactions: %w", err),
 		)
 	}
 
-	// Find the transaction by index first, then fall back to a hash scan.
+	// Find the transaction in ledger application order, which expands
+	// Dijkstra child levels before their enclosing transaction.
+	expanded := make([]lcommon.Transaction, 0, len(transactions))
+	for _, candidate := range transactions {
+		expanded = append(
+			expanded,
+			dledger.TransactionLevelsForApply(candidate)...,
+		)
+	}
 	var tx lcommon.Transaction
-	if int(txRecord.BlockIndex) < len(transactions) {
-		value := transactions[txRecord.BlockIndex]
+	if int(txRecord.BlockIndex) < len(expanded) {
+		value := expanded[txRecord.BlockIndex]
 		if bytes.Equal(value.Hash().Bytes(), hash) {
 			tx = value
 		}
 	}
 	if tx == nil {
-		for _, candidate := range transactions {
+		for _, candidate := range expanded {
 			if bytes.Equal(candidate.Hash().Bytes(), hash) {
 				tx = candidate
 				break
@@ -919,42 +1012,35 @@ func (s *queryServiceServer) ReadTx(
 		)
 	}
 
-	tmpTx, err := tx.Utxorpc()
+	tmpTx, err := s.version.cardanoTx(tx)
 	if err != nil {
 		return nil, fmt.Errorf("convert transaction: %w", err)
 	}
-	canonicalizeTxAssets(tmpTx)
 
-	brForTx := blockRefFromModel(block)
+	brForTx, err := s.utxorpc.blockRefFromModel(block)
+	if err != nil {
+		return nil, err
+	}
 	anyTx := &query.AnyChainTx{
 		NativeBytes: tx.Cbor(),
 		Chain: &query.AnyChainTx_Cardano{
 			Cardano: tmpTx,
 		},
 		BlockRef: &query.ChainPoint{
-			Slot:   brForTx.Slot,
-			Hash:   brForTx.Hash,
-			Height: brForTx.Height,
+			Slot:      brForTx.Slot,
+			Hash:      brForTx.Hash,
+			Height:    brForTx.Height,
+			Timestamp: brForTx.Timestamp,
 		},
 	}
 
-	// Get chain point (slot, hash, and height)
-	tip, err := s.queryTip()
+	point, err := s.ledgerTipPoint(tip)
 	if err != nil {
 		return nil, err
 	}
-	br := blockRefFromTip(tip)
+	resp := &query.ReadTxResponse{Tx: anyTx, LedgerTip: point}
 
-	// Set up response utxos
-	resp := &query.ReadTxResponse{
-		Tx: anyTx,
-		LedgerTip: &query.ChainPoint{
-			Slot:   br.Slot,
-			Hash:   br.Hash,
-			Height: br.Height,
-		},
-	}
-
+	mask.apply(resp)
 	return connect.NewResponse(resp), nil
 }
 
@@ -963,6 +1049,14 @@ func (s *queryServiceServer) ReadGenesis(
 	ctx context.Context,
 	req *connect.Request[query.ReadGenesisRequest],
 ) (*connect.Response[query.ReadGenesisResponse], error) {
+	mask, err := newResponseMask(
+		req.Msg.GetFieldMask(),
+		&query.ReadGenesisResponse{},
+		s.version,
+	)
+	if err != nil {
+		return nil, err
+	}
 	s.utxorpc.config.Logger.Info(
 		"Got a ReadGenesis request",
 		"field_mask_paths", len(req.Msg.GetFieldMask().GetPaths()),
@@ -979,11 +1073,17 @@ func (s *queryServiceServer) ReadGenesis(
 		return nil, err
 	}
 
+	chainID := caip2FromNetworkMagic(cardanoGenesis.GetNetworkMagic())
+	if nodeConfig.IsPrimeMainnet() {
+		chainID = "cardano:" + ouroboros.NetworkPrimeMainnet.Name
+	} else if name, ok := nodeConfig.VectorNetwork(); ok {
+		chainID = "cardano:" + name
+	}
 	resp := &query.ReadGenesisResponse{
 		Config: &query.ReadGenesisResponse_Cardano{
 			Cardano: cardanoGenesis,
 		},
-		Caip2: caip2FromNetworkMagic(cardanoGenesis.GetNetworkMagic()),
+		Caip2: chainID,
 	}
 
 	// Decode the hex if shelley genesis hash is configured
@@ -995,6 +1095,7 @@ func (s *queryServiceServer) ReadGenesis(
 		resp.Genesis = hashBytes
 	}
 
+	mask.apply(resp)
 	return connect.NewResponse(resp), nil
 }
 
@@ -1135,6 +1236,22 @@ func buildCardanoGenesis(
 		)
 		for k, v := range shelleyGenesis.InitialFunds {
 			ret.InitialFunds[k] = lcommon.ToUtxorpcBigInt(v)
+		}
+	}
+
+	if byronGenesis := nodeConfig.ByronGenesis(); byronGenesis != nil {
+		if err := addByronGenesis(ret, byronGenesis); err != nil {
+			return nil, fmt.Errorf("byron genesis: %w", err)
+		}
+	}
+	if alonzoGenesis := nodeConfig.AlonzoGenesis(); alonzoGenesis != nil {
+		if err := addAlonzoGenesis(ret, alonzoGenesis); err != nil {
+			return nil, fmt.Errorf("alonzo genesis: %w", err)
+		}
+	}
+	if conwayGenesis := nodeConfig.ConwayGenesis(); conwayGenesis != nil {
+		if err := addConwayGenesis(ret, conwayGenesis); err != nil {
+			return nil, fmt.Errorf("conway genesis: %w", err)
 		}
 	}
 

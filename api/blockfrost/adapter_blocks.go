@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"slices"
 	"time"
 
@@ -57,6 +58,18 @@ func (a *NodeAdapter) tipBlock(ctx context.Context) (models.Block, error) {
 			return a.ledgerState.BlockByHash(ctx, hash)
 		},
 	)
+}
+
+// tipBlockID resolves the stored ID of the IndexerDB tip block within txn. A
+// tip the block store no longer holds is the window a rollback leaves before
+// the indexer publishes the lower tip, so it wraps ErrTipBlockUnavailable
+// rather than reading as a block the caller named that does not exist.
+func tipBlockID(txn *database.Txn, tip ocommon.Point) (uint64, error) {
+	id, err := database.BlockIDByPointMetadataTxn(txn, tip)
+	if errors.Is(err, models.ErrBlockNotFound) {
+		return 0, fmt.Errorf("%w: %w", ErrTipBlockUnavailable, err)
+	}
+	return id, err
 }
 
 func retryTipBlock(
@@ -108,6 +121,30 @@ func (a *NodeAdapter) neighborBlocks(
 	if err != nil {
 		return nil, 0, err
 	}
+	offset, ok := paginationOffset(params)
+	ret, total, err := a.neighborsOf(
+		ctx, origin, offset, ok, params.Count, forward,
+	)
+	if err != nil {
+		return nil, 0, err
+	}
+	if params.Order == PaginationOrderDesc {
+		slices.Reverse(ret)
+	}
+	return ret, total, nil
+}
+
+// neighborsOf returns, in ascending chain order, up to count entries on one
+// side of origin after skipping the offset entries nearest to it. A false
+// inRange yields no entries. The total is that of neighborBlocks.
+func (a *NodeAdapter) neighborsOf(
+	ctx context.Context,
+	origin models.Block,
+	offset int,
+	inRange bool,
+	count int,
+	forward bool,
+) ([]models.Block, int, error) {
 	db := a.db()
 	txn := db.Transaction(ctx, false)
 	defer txn.Rollback() //nolint:errcheck
@@ -121,7 +158,7 @@ func (a *NodeAdapter) neighborBlocks(
 		if len(tip.Point.Hash) == 0 {
 			return []models.Block{}, 0, nil
 		}
-		tipID, err = database.BlockIDByPointMetadataTxn(txn, tip.Point)
+		tipID, err = tipBlockID(txn, tip.Point)
 		if err != nil {
 			return nil, 0, fmt.Errorf("resolve chain tip: %w", err)
 		}
@@ -133,8 +170,7 @@ func (a *NodeAdapter) neighborBlocks(
 	}
 	// #nosec G115 -- clamped to MaxInt
 	total := int(min(available, uint64(math.MaxInt)))
-	offset, ok := paginationOffset(params)
-	if !ok {
+	if !inRange {
 		return []models.Block{}, total, nil
 	}
 	// Distinct entries have distinct IDs, so the ID span bounds how many
@@ -163,8 +199,8 @@ func (a *NodeAdapter) neighborBlocks(
 		}
 		cursor = start
 	}
-	ret := make([]models.Block, 0, params.Count)
-	for i := 0; i < params.Count; i++ {
+	ret := make([]models.Block, 0, count)
+	for range count {
 		if err := ctx.Err(); err != nil {
 			return nil, 0, err
 		}
@@ -199,16 +235,27 @@ func (a *NodeAdapter) neighborBlocks(
 		}
 		ret = append(ret, block)
 	}
-	if forward == (params.Order == PaginationOrderDesc) {
+	if !forward {
 		slices.Reverse(ret)
 	}
 	return ret, total, nil
 }
 
 func (a *NodeAdapter) blockInfos(ctx context.Context, blocks []models.Block) ([]BlockInfo, error) {
+	// A page's genesis delegates are resolved once for all its blocks.
+	var slots []uint64
+	for _, block := range blocks {
+		if genesisDelegateEra(block.Type) {
+			slots = append(slots, block.Slot)
+		}
+	}
+	delegates, err := a.genesisDelegates(slots)
+	if err != nil {
+		return nil, err
+	}
 	ret := make([]BlockInfo, 0, len(blocks))
 	for _, block := range blocks {
-		info, err := a.blockInfoFromBlock(ctx, block)
+		info, err := a.blockInfoWithDelegates(ctx, block, delegates)
 		if err != nil {
 			return nil, err
 		}
@@ -217,13 +264,23 @@ func (a *NodeAdapter) blockInfos(ctx context.Context, blocks []models.Block) ([]
 	return ret, nil
 }
 
-// BlockNext returns the blocks that follow the identified block.
+// BlockNext returns the blocks that follow the identified block. The genesis
+// pseudo-block is followed by the whole chain, from its first block.
 func (a *NodeAdapter) BlockNext(
 	ctx context.Context,
 	id string,
 	params PaginationParams,
 ) ([]BlockInfo, int, error) {
-	blocks, total, err := a.neighborBlocks(ctx, id, params, true)
+	var (
+		blocks []models.Block
+		total  int
+		err    error
+	)
+	if a.isGenesisHash(id) {
+		blocks, total, err = a.blocksAfterGenesis(ctx, params)
+	} else {
+		blocks, total, err = a.neighborBlocks(ctx, id, params, true)
+	}
 	if err != nil {
 		return nil, 0, err
 	}
@@ -234,12 +291,59 @@ func (a *NodeAdapter) BlockNext(
 	return infos, total, nil
 }
 
-// BlockPrevious returns the blocks that precede the identified block.
+// blocksAfterGenesis pages the blocks that follow the genesis pseudo-block:
+// the chain's first block, then the blocks that follow it.
+func (a *NodeAdapter) blocksAfterGenesis(
+	ctx context.Context,
+	params PaginationParams,
+) ([]models.Block, int, error) {
+	first, err := a.resolveBlock(ctx, "0")
+	if err != nil {
+		if errors.Is(err, ErrBlockNotFound) {
+			return []models.Block{}, 0, nil
+		}
+		return nil, 0, err
+	}
+	if !a.isChainFirstBlock(first) {
+		return []models.Block{}, 0, nil
+	}
+	offset, inRange := paginationOffset(params)
+	var page []models.Block
+	count := params.Count
+	if inRange && offset == 0 && count > 0 {
+		page = append(page, first)
+		count--
+	} else if offset > 0 {
+		offset--
+	}
+	rest, total, err := a.neighborsOf(
+		ctx, first, offset, inRange, count, true,
+	)
+	if err != nil {
+		return nil, 0, err
+	}
+	page = append(page, rest...)
+	if total < math.MaxInt {
+		total++
+	}
+	if params.Order == PaginationOrderDesc {
+		slices.Reverse(page)
+	}
+	return page, total, nil
+}
+
+// BlockPrevious returns the blocks that precede the identified block. Past
+// the chain's first block it lists the genesis pseudo-block, as db-sync does.
 func (a *NodeAdapter) BlockPrevious(
 	ctx context.Context,
 	id string,
 	params PaginationParams,
 ) ([]BlockInfo, int, error) {
+	// The genesis pseudo-block is the origin of the chain, so nothing
+	// precedes it.
+	if a.isGenesisHash(id) {
+		return []BlockInfo{}, 0, nil
+	}
 	blocks, total, err := a.neighborBlocks(ctx, id, params, false)
 	if err != nil {
 		return nil, 0, err
@@ -248,7 +352,188 @@ func (a *NodeAdapter) BlockPrevious(
 	if err != nil {
 		return nil, 0, err
 	}
-	return infos, total, nil
+	genesis, ok, err := a.genesisBlockInfo()
+	if err != nil {
+		return nil, 0, err
+	}
+	if !ok {
+		return infos, total, nil
+	}
+	if total < math.MaxInt {
+		total++
+	}
+	if len(blocks) >= params.Count {
+		return infos, total, nil
+	}
+	first, found, err := a.firstBlockBeforePage(ctx, id, params, blocks)
+	if err != nil {
+		return nil, 0, err
+	}
+	if !found {
+		return infos, total, nil
+	}
+	if err := a.linkGenesisBlock(&genesis, &first); err != nil {
+		return nil, 0, err
+	}
+	// The genesis pseudo-block is the farthest entry, so it leads an
+	// ascending page and ends a descending one.
+	if params.Order == PaginationOrderDesc {
+		return append(infos, genesis), total, nil
+	}
+	return append([]BlockInfo{genesis}, infos...), total, nil
+}
+
+// firstBlockBeforePage reports whether the genesis pseudo-block belongs on a
+// page of the blocks preceding id that was not filled by stored blocks, and
+// returns the chain's first block, which the pseudo-block precedes. It
+// belongs there when the farthest stored entry at or before the page start is
+// the chain's first block.
+func (a *NodeAdapter) firstBlockBeforePage(
+	ctx context.Context,
+	id string,
+	params PaginationParams,
+	page []models.Block,
+) (models.Block, bool, error) {
+	var farthest models.Block
+	switch {
+	case len(page) > 0:
+		farthest = page[0]
+		for _, block := range page[1:] {
+			if block.ID < farthest.ID {
+				farthest = block
+			}
+		}
+	default:
+		offset, ok := paginationOffset(params)
+		if !ok {
+			return models.Block{}, false, nil
+		}
+		if offset == 0 {
+			origin, err := a.resolveBlock(ctx, id)
+			if err != nil {
+				return models.Block{}, false, err
+			}
+			farthest = origin
+			break
+		}
+		// The page is empty: the genesis pseudo-block starts it only when the
+		// entry just before the page is the chain's first block.
+		prior, _, err := a.neighborBlocks(
+			ctx, id, PaginationParams{Count: 1, Page: offset}, false,
+		)
+		if err != nil {
+			return models.Block{}, false, err
+		}
+		if len(prior) == 0 {
+			return models.Block{}, false, nil
+		}
+		farthest = prior[0]
+	}
+	return farthest, a.isChainFirstBlock(farthest), nil
+}
+
+// isChainFirstBlock reports whether block is the chain's first block: its
+// header names no predecessor, or names the Byron genesis, as a Byron chain's
+// first epoch boundary block does.
+func (a *NodeAdapter) isChainFirstBlock(block models.Block) bool {
+	prev := blockHashString(block.PrevHash)
+	return prev == "" || prev == a.byronGenesisHash()
+}
+
+// isGenesisHash reports whether id names the genesis pseudo-block by hash. No
+// stored block carries the Byron genesis hash, but db-sync stores the
+// pseudo-block under it and Blockfrost serves it by that hash. The match is
+// exact: the API is case sensitive with lower-case hex, so the hash in upper
+// or mixed case must fall through to resolveBlock and be not found.
+func (a *NodeAdapter) isGenesisHash(id string) bool {
+	hash := a.byronGenesisHash()
+	return len(id) == 64 && hash != "" && id == hash
+}
+
+// genesisBlockByHash returns the genesis pseudo-block, linked to the chain's
+// first block when that block is within the data tip.
+func (a *NodeAdapter) genesisBlockByHash(
+	ctx context.Context,
+	id string,
+) (BlockInfo, error) {
+	genesis, ok, err := a.genesisBlockInfo()
+	if err != nil {
+		return BlockInfo{}, err
+	}
+	if !ok {
+		return BlockInfo{}, fmt.Errorf("block %s: %w", id, ErrBlockNotFound)
+	}
+	var first *models.Block
+	block, err := a.resolveBlock(ctx, "0")
+	switch {
+	case err == nil && a.isChainFirstBlock(block):
+		first = &block
+	case err != nil && !errors.Is(err, ErrBlockNotFound):
+		return BlockInfo{}, err
+	}
+	if err := a.linkGenesisBlock(&genesis, first); err != nil {
+		return BlockInfo{}, err
+	}
+	return genesis, nil
+}
+
+// linkGenesisBlock sets the genesis pseudo-block's next_block to first, when
+// known, and its confirmations to the data tip's height.
+func (a *NodeAdapter) linkGenesisBlock(
+	genesis *BlockInfo,
+	first *models.Block,
+) error {
+	tip, err := a.dataTip()
+	if err != nil {
+		return err
+	}
+	if first != nil {
+		next := hex.EncodeToString(first.Hash)
+		genesis.NextBlock = &next
+	}
+	genesis.Confirmations = tip.BlockNumber
+	return nil
+}
+
+// genesisSlotLeader is the slot_leader db-sync gives the genesis pseudo-block.
+const genesisSlotLeader = "Genesis slot leader"
+
+// genesisBlockInfo describes the pseudo-block db-sync records for the Byron
+// genesis distribution: one transaction per AVVM and non-AVVM balance, timed
+// at the system start. NextBlock and Confirmations are left to the caller.
+// False means no Byron genesis is configured.
+func (a *NodeAdapter) genesisBlockInfo() (BlockInfo, bool, error) {
+	cfg := a.ledgerState.CardanoNodeConfig()
+	if cfg == nil || cfg.ByronGenesis() == nil || cfg.ByronGenesisHash == "" {
+		return BlockInfo{}, false, nil
+	}
+	genesis := cfg.ByronGenesis()
+	output := new(big.Int)
+	for _, balances := range []map[string]string{
+		genesis.AvvmDistr,
+		genesis.NonAvvmBalances,
+	} {
+		for address, balance := range balances {
+			amount, ok := new(big.Int).SetString(balance, 10)
+			if !ok {
+				return BlockInfo{}, false, fmt.Errorf(
+					"parse Byron genesis balance %q of %s",
+					balance,
+					address,
+				)
+			}
+			output.Add(output, amount)
+		}
+	}
+	return BlockInfo{
+		Hash:       cfg.ByronGenesisHash,
+		Time:       int64(genesis.StartTime),
+		TxCount:    len(genesis.AvvmDistr) + len(genesis.NonAvvmBalances),
+		SlotLeader: genesisSlotLeader,
+		Output:     output.String(),
+		Fees:       "0",
+		IsGenesis:  true,
+	}, true, nil
 }
 
 func (a *NodeAdapter) blockAtSlot(

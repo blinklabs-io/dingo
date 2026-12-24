@@ -84,11 +84,8 @@ func TestUtxoAndAddressTransactionReferenceDictionariesByID(t *testing.T) {
 	require.Contains(t, addressColumns, "staking_key_id")
 
 	require.Equal(t,
-		[]string{"credential_tag", "staking_key_id", "deleted_slot", "amount"},
-		indexColumnNames(t, store, "idx_utxo_staking_deleted_amount"))
-	require.Equal(t,
-		[]string{"deleted_slot", "credential_tag", "staking_key_id", "amount"},
-		indexColumnNames(t, store, "idx_utxo_deleted_staking_amount"))
+		[]string{"credential_tag", "staking_key_id", "amount"},
+		indexColumnNames(t, store, "idx_utxo_staking_amount"))
 	require.Equal(t, []string{"payment_key_id"},
 		indexColumnNames(t, store, "idx_utxo_payment_key"))
 	require.Equal(t, []string{"staking_key_id"},
@@ -99,8 +96,9 @@ func TestUtxoAndAddressTransactionReferenceDictionariesByID(t *testing.T) {
 			"payment_key_id",
 		},
 		indexColumnNames(t, store, "idx_addr_tx_stake_position"))
-	require.Equal(t, []string{"payment_key_id"},
-		indexColumnNames(t, store, "idx_addr_tx_payment"))
+	require.Equal(t,
+		[]string{"payment_key_id", "slot", "tx_index", "transaction_id"},
+		indexColumnNames(t, store, "idx_addr_tx_payment_position"))
 }
 
 // TestUtxoWritesHoldEachCredentialAndDatumOnce writes outputs that repeat the
@@ -313,8 +311,8 @@ func seedLiveStakeCredentials(
 	for i, key := range keys {
 		_, err := store.writeDB.Exec(`
 INSERT INTO utxo (tx_id, output_idx, staking_key_id, credential_tag,
-    added_slot, deleted_slot, amount)
-VALUES (?, 0, ?, ?, 1, 0, ?)`,
+    added_slot, amount)
+VALUES (?, 0, ?, ?, 1, ?)`,
 			testutil.TransactionID(t, store.writeDB, []byte{byte(i + 1)}),
 			testutil.CredentialID(t, store.writeDB, key.key),
 			int64(key.tag), fmt.Sprint(10*(i+1)))
@@ -337,13 +335,14 @@ func TestLiveStakeKeysAreReadInHashOrderNotDictionaryOrder(t *testing.T) {
 	}
 	seedLiveStakeCredentials(t, store, keys)
 	// A spent output holds no live stake.
-	_, err := store.writeDB.Exec(`
+	result, err := store.writeDB.Exec(`
 INSERT INTO utxo (tx_id, output_idx, staking_key_id, credential_tag,
-    added_slot, deleted_slot, amount)
-VALUES (?, 0, ?, 0, 1, 9, '5')`,
+    added_slot, amount)
+VALUES (?, 0, ?, 0, 1, '5')`,
 		testutil.TransactionID(t, store.writeDB, []byte{0x77}),
 		testutil.CredentialID(t, store.writeDB, dictionaryHash(0x05)))
 	require.NoError(t, err)
+	seedSpend(t, store.writeDB, result, 9)
 
 	want := slices.Clone(keys)
 	slices.SortFunc(want, func(a, b stakeKeyBound) int {
@@ -451,6 +450,9 @@ func TestCredentialQueriesUseDictionaryIndexes(t *testing.T) {
 	t.Parallel()
 	store := newMigratedSQLiteStore(t)
 	hash := dictionaryHash(0x11)
+	accountQuery, accountArgs := accountTransactionsQuery(
+		0, hash, "desc", nil, nil,
+	)
 	for name, tc := range map[string]struct {
 		query string
 		args  []any
@@ -458,7 +460,7 @@ func TestCredentialQueriesUseDictionaryIndexes(t *testing.T) {
 	}{
 		"live stake sum": {
 			sumCredentialUtxoStakeQuery, []any{0, hash},
-			[]string{"idx_utxo_staking_deleted_amount", "staking_key_id=?"},
+			[]string{"idx_utxo_staking_amount", "staking_key_id=?"},
 		},
 		"payment credential lookup": {
 			"SELECT COUNT(*) FROM utxo WHERE payment_key_id = " +
@@ -466,15 +468,12 @@ func TestCredentialQueriesUseDictionaryIndexes(t *testing.T) {
 			[]string{"idx_utxo_payment_key"},
 		},
 		"address history by stake credential": {
-			func() string {
-				query, _ := addressTransactionRangeQuery(0, hash, nil, nil)
-				return query + addressTransactionOrder("desc")
-			}(), []any{0, hash},
+			accountQuery, accountArgs,
 			[]string{"idx_addr_tx_stake_position"},
 		},
 		"payment credential transaction count": {
 			countTransactionsByPaymentCredSQL, []any{hash, false},
-			[]string{"idx_addr_tx_payment"},
+			[]string{"idx_addr_tx_payment_position"},
 		},
 	} {
 		plan := queryPlan(t, store.writeDB, tc.query, tc.args...)
@@ -504,7 +503,7 @@ func TestCredentialQueriesUseDictionaryIndexes(t *testing.T) {
 		if i == 0 {
 			require.Contains(t, plan, "sqlite_autoindex_credential_1", plan)
 		}
-		require.Contains(t, plan, "idx_utxo_staking_deleted_amount", plan)
+		require.Contains(t, plan, "idx_utxo_staking_amount", plan)
 		require.NotContains(t, plan, "SCAN utxo", plan)
 	}
 }

@@ -128,10 +128,6 @@ func (n *Node) runPeerDisconnectWorker(
 // nil when there is nothing to close. A non-empty reason is recorded as the
 // connection's local close reason. The caller holds networkingCoreMu.
 func (n *Node) peerConnCloser(id ouroboros.ConnectionId, reason string) func() {
-	if n.closePeerConnOverride != nil {
-		closeConn := n.closePeerConnOverride
-		return func() { closeConn(id, reason) }
-	}
 	cm := n.connManager
 	if cm == nil {
 		return nil

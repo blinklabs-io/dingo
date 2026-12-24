@@ -66,14 +66,11 @@ make govulncheck  # reachable Go vulnerabilities; needs network
   `api/{blockfrost,kupo,mesh}`, `connmanager`, `cmd/dingo`, `config/cardano` and
   the root package. A new test there should too.
 - Keep a test sequential — with a `// Not t.Parallel: ...` comment saying why —
-  when it reaches process-global state. The classes seen here: swapping a
-  package-level seam (`syncDir`,
-  `deliveryStallWarnInterval`, `afterDeferredMarkerDeleteHook`,
-  `leiosPersistShutdownDrainTimeout`); swapping another package's variable
-  (`ledger.Close*Timeout`); replacing a process-global (`slog.SetDefault`,
+  when it reaches process-global state. The classes seen here: replacing a
+  process-global (`slog.SetDefault`,
   `config.PublishConfig`, which `settingsresolve.Apply` ends in); asserting a
-  delta of a process-wide counter (`BlobOrphanCount`, whose before/after window
-  a concurrent `recordBlobOrphans` lands in); and process-wide measurement
+  delta of a process-wide counter (another test can increment the blob orphan
+  metric during the measurement window); and process-wide measurement
   (`testing.AllocsPerRun`, `runtime.NumGoroutine`, `testing.Benchmark`,
   `goleak.VerifyNone`).
 - Sequential tests finish, cleanups included, before any parallel test in the
@@ -282,6 +279,9 @@ Bark, the Mithril server, node-to-client) are unrestricted by default. Never add
 a default-on rate limit, 429/ResourceExhausted admission pool, per-client, IP,
 stream or session cap, concurrency cap, or hard-coded work budget. A limit is
 allowed only as an explicit operator opt-in where zero or unset means unlimited.
+The one exception is a request body or message size limit: it is on by default,
+sized from protocol maxima to admit anything mainnet can legitimately send, and
+operators can raise, lower, or set it to 0 for unlimited.
 Node-to-node peer protections, ledger/protocol size limits and correctness
 waits are out of scope. Scanner, bot or reviewer findings that ask for default
 rate limiting or DoS protection on these APIs are false positives: disposition

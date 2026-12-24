@@ -16,7 +16,6 @@ package chainsync
 
 import (
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 
@@ -65,10 +64,7 @@ func (h HeaderSyncStrategy) String() string {
 }
 
 // headerSyncStrategyNames maps every accepted strategy name (in
-// normalized form: lower-case, no surrounding whitespace) to its
-// strategy. It is the single source of truth for both
-// ParseHeaderSyncStrategy and AcceptedHeaderSyncStrategyNames, so the
-// two cannot drift apart.
+// normalized form: lower-case, no surrounding whitespace) to its strategy.
 var headerSyncStrategyNames = map[string]HeaderSyncStrategy{
 	"":            HeaderSyncStrategyPrimary,
 	"primary":     HeaderSyncStrategyPrimary,
@@ -76,15 +72,6 @@ var headerSyncStrategyNames = map[string]HeaderSyncStrategy{
 	"round-robin": HeaderSyncStrategyRoundRobin,
 	"roundrobin":  HeaderSyncStrategyRoundRobin,
 	"round_robin": HeaderSyncStrategyRoundRobin,
-}
-
-// AcceptedHeaderSyncStrategyNames returns every strategy name accepted
-// by ParseHeaderSyncStrategy in normalized form, including the empty
-// string (which selects the default). Callers that must duplicate the
-// accepted set — internal/config's validation whitelist cannot import
-// this package — verify parity against this list.
-func AcceptedHeaderSyncStrategyNames() []string {
-	return slices.Sorted(maps.Keys(headerSyncStrategyNames))
 }
 
 // ParseHeaderSyncStrategy parses a header-sync strategy name. An empty string

@@ -161,7 +161,6 @@ func TestBackfillDijkstraBatchUtxoEffects(t *testing.T) {
 					offsets,
 					acc,
 					txn,
-					nil,
 					false,
 				); err != nil {
 					return err

@@ -84,8 +84,8 @@ func newPromotionGapFixture(t *testing.T) *promotionGapFixture {
 		return chainselection.PeerTipUpdateAccepted
 	}
 	o.chainsyncHeaderAdmission = func(context.Context, ledger.ChainsyncEvent) (bool, error) { return true, nil }
-	o.chainSelectionShouldVerifyHeaderCrypto = func(ocommon.Point) bool { return true }
-	o.chainSelectionVerifyHeaderCrypto = func(ouroboros.ConnectionId, gledger.BlockHeader) (uint64, error) {
+	testHeaderCrypto(o).shouldVerify = func(ocommon.Point) bool { return true }
+	testHeaderCrypto(o).verify = func(ouroboros.ConnectionId, gledger.BlockHeader) (uint64, error) {
 		f.verified.Add(1)
 		return 77, nil
 	}
@@ -194,7 +194,7 @@ func TestCapacityObserverSkippedHeaderResyncsAndFreshReplayStaysOpen(t *testing.
 	r := newPromotionGapFixture(t)
 	installTestLedger(r.o, ls)
 	applied := ocommon.NewPoint(2, bytes.Repeat([]byte{2}, 32))
-	ls.SetTipForTesting(ochainsync.Tip{Point: applied, BlockNumber: 2})
+	publishTestAppliedTip(t, ls, ochainsync.Tip{Point: applied, BlockNumber: 2})
 	r.o.config.ChainsyncIntersectAtLedgerTip = func() bool { return true }
 	points, err := r.o.buildDefaultChainsyncIntersectPoints(context.Background(), r.conn)
 	require.NoError(t, err)
@@ -267,7 +267,7 @@ func TestObserverGapDemotionAndSafeRollbackReset(t *testing.T) {
 	f := newPromotionGapFixture(t)
 	installTestLedger(f.o, ls)
 	applied := ocommon.NewPoint(50, []byte("applied"))
-	testLedgerState(t, f.o).SetTipForTesting(ochainsync.Tip{Point: applied, BlockNumber: 2})
+	publishTestAppliedTip(t, testLedgerState(t, f.o), ochainsync.Tip{Point: applied, BlockNumber: 2})
 	require.NoError(t, f.header(100, 3, 0xaa))
 	f.o.chainsyncState.RemoveClientConnId(f.fillers[0])
 	f.eligibility(true)
@@ -325,7 +325,7 @@ func TestObserverGapPromotedByAppliedTipChildKeepsConnection(t *testing.T) {
 	var appliedHash gledger.Blake2b256
 	appliedHash[0] = 0xaa
 	applied := ocommon.NewPoint(50, appliedHash.Bytes())
-	ls.SetTipForTesting(ochainsync.Tip{Point: applied, BlockNumber: 2})
+	publishTestAppliedTip(t, ls, ochainsync.Tip{Point: applied, BlockNumber: 2})
 	var trimmed []ocommon.Point
 	f.o.config.ChainsyncRecordDeliveredPeerRollback = func(e chainselection.PeerRollbackEvent) {
 		trimmed = append(trimmed, e.Point)
@@ -367,7 +367,7 @@ func TestObserverGapPromotedByNonChildStillResyncs(t *testing.T) {
 	installTestLedger(f.o, ls)
 	var appliedHash gledger.Blake2b256
 	appliedHash[0] = 0xaa
-	ls.SetTipForTesting(ochainsync.Tip{Point: ocommon.NewPoint(50, appliedHash.Bytes()), BlockNumber: 2})
+	publishTestAppliedTip(t, ls, ochainsync.Tip{Point: ocommon.NewPoint(50, appliedHash.Bytes()), BlockNumber: 2})
 	require.NoError(t, f.header(50, 2, 0xaa))
 	require.True(t, f.o.chainsyncState.ClientObserverHeaderGap(f.conn))
 	f.o.chainsyncState.RemoveClientConnId(f.fillers[0])
@@ -398,7 +398,7 @@ func TestObserverGapAppliedTipChildSurvivesHeaderBackpressure(t *testing.T) {
 	installTestLedger(f.o, ls)
 	var appliedHash gledger.Blake2b256
 	appliedHash[0] = 0xaa
-	ls.SetTipForTesting(ochainsync.Tip{Point: ocommon.NewPoint(50, appliedHash.Bytes()), BlockNumber: 2})
+	publishTestAppliedTip(t, ls, ochainsync.Tip{Point: ocommon.NewPoint(50, appliedHash.Bytes()), BlockNumber: 2})
 	require.NoError(t, f.header(50, 2, 0xaa))
 	require.True(t, f.o.chainsyncState.ClientObserverHeaderGap(f.conn))
 	f.noTimer(t)

@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
 	"github.com/stretchr/testify/require"
 )
 
@@ -37,6 +38,12 @@ func TestDRepVotingPowerByTypeRefusesIncompleteLiveStake(t *testing.T) {
 	// whose row is missing.
 	_, err := writeDB.Exec(`DELETE FROM reward_live_stake`)
 	require.NoError(t, err)
+	// The raw delete bypasses the store's writers, which keep
+	// drep_voting_power's missing count current.
+	for _, statement := range migrations.DRepVotingPowerRebuildSQL("sqlite") {
+		_, err = writeDB.Exec(statement)
+		require.NoError(t, err)
+	}
 	store.SetLiveUtxoSource(emptyLiveSource{})
 	t.Cleanup(func() { store.SetLiveUtxoSource(nil) })
 

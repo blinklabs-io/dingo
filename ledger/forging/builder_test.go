@@ -84,6 +84,8 @@ func newBlockContextTestBuilder(
 type alternativeRelationChainTip struct {
 	tip         ochainsync.Tip
 	predecessor ocommon.Point
+	// grandparent, when set, is the predecessor's own parent.
+	grandparent *ocommon.Point
 }
 
 func (m *alternativeRelationChainTip) Tip() ochainsync.Tip {
@@ -98,6 +100,8 @@ func (m *alternativeRelationChainTip) TipRelation(
 		return m.tip, 0, true, nil
 	case pointsEqual(point, m.predecessor):
 		return m.tip, 1, true, nil
+	case m.grandparent != nil && pointsEqual(point, *m.grandparent):
+		return m.tip, 2, true, nil
 	default:
 		return m.tip, 0, false, nil
 	}
@@ -149,11 +153,72 @@ func TestBuildBlockOnContextForgesAnAlternativeToTheTip(t *testing.T) {
 		Point:       ocommon.Point{Slot: contestedSlot, Hash: rivalHash},
 		BlockNumber: rivalBlockNumbr,
 	}
-	builder := newBlockContextTestBuilder(t, rival)
 	parent := ocommon.Point{Slot: parentSlot, Hash: parentHash}
-	configureAlternativeTipRelation(builder, rival, parent)
+	for _, tc := range []struct {
+		name string
+		tip  ochainsync.Tip
+	}{
+		{
+			name: "the parent is applied",
+			tip: ochainsync.Tip{
+				Point: parent, BlockNumber: rivalBlockNumbr - 1,
+			},
+		},
+		{"the rival is applied", rival},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			builder := newBlockContextTestBuilder(t, rival)
+			configureAlternativeTipRelation(builder, rival, parent)
+			builder.txValidator.(*alternativeAppliedTipValidator).tip = tc.tip
 
-	block, blockCbor, err := builder.BuildBlockOnContext(context.Background(),
+			block, blockCbor, err := builder.BuildBlockOnContext(
+				t.Context(),
+				contestedSlot,
+				0,
+				LeiosBlockData{},
+				BlockContext{
+					Parent:      parent,
+					BlockNumber: rivalBlockNumbr,
+					Rival:       rival,
+				},
+			)
+			require.NoError(t, err)
+			require.NotNil(t, block)
+			assert.NotEmpty(t, blockCbor)
+
+			assert.Equal(t, contestedSlot, block.SlotNumber())
+			assert.Equal(t, rivalBlockNumbr, block.BlockNumber())
+			assert.Equal(t, parentHash, block.PrevHash().Bytes())
+			assert.NotEqual(t, rivalHash, block.PrevHash().Bytes())
+			assert.Empty(t, block.Transactions())
+		})
+	}
+}
+
+// The applied ledger tip must be the alternative's parent or its rival: a
+// tip further back means the parent is not applied, so signing on it would
+// forge on state the ledger has not reached.
+func TestBuildBlockOnContextRejectsAnAppliedTipBehindTheParent(t *testing.T) {
+	const (
+		contestedSlot   = uint64(1000)
+		rivalBlockNumbr = uint64(100)
+	)
+	rival := ochainsync.Tip{
+		Point:       ocommon.Point{Slot: contestedSlot, Hash: testHash32(0xAA)},
+		BlockNumber: rivalBlockNumbr,
+	}
+	parent := ocommon.Point{Slot: 999, Hash: testHash32(0xBB)}
+	builder := newBlockContextTestBuilder(t, rival)
+	configureAlternativeTipRelation(builder, rival, parent)
+	grandparent := ocommon.Point{Slot: 998, Hash: testHash32(0xCC)}
+	builder.chainTip.(*alternativeRelationChainTip).grandparent = &grandparent
+	builder.txValidator.(*alternativeAppliedTipValidator).tip = ochainsync.Tip{
+		Point:       grandparent,
+		BlockNumber: rivalBlockNumbr - 2,
+	}
+
+	block, blockCbor, err := builder.BuildBlockOnContext(
+		t.Context(),
 		contestedSlot,
 		0,
 		LeiosBlockData{},
@@ -163,26 +228,9 @@ func TestBuildBlockOnContextForgesAnAlternativeToTheTip(t *testing.T) {
 			Rival:       rival,
 		},
 	)
-	require.NoError(t, err)
-	require.NotNil(t, block)
-	assert.NotEmpty(t, blockCbor)
-
-	assert.Equal(t, contestedSlot, block.SlotNumber())
-	// Same block number as the rival, not the rival's plus one: the
-	// alternative competes with it, it does not extend it.
-	assert.Equal(t, rivalBlockNumbr, block.BlockNumber())
-	assert.Equal(
-		t,
-		parentHash,
-		block.PrevHash().Bytes(),
-		"alternative must name the rival's predecessor as parent",
-	)
-	assert.NotEqual(
-		t,
-		rivalHash,
-		block.PrevHash().Bytes(),
-		"alternative must not name the rival itself as parent",
-	)
+	require.ErrorIs(t, err, errParentChangedDuringBuild)
+	assert.Nil(t, block)
+	assert.Nil(t, blockCbor)
 }
 
 func TestBuildBlockOnContextRejectsNonPredecessorParent(t *testing.T) {
@@ -599,12 +647,16 @@ func bodyBudgetEncodedSize(
 	bodies := []cbor.RawMessage{}
 	witnesses := []cbor.RawMessage{}
 	metadata := map[uint]cbor.RawMessage{}
+	invalid := []uint{}
 	for index, transaction := range transactions {
 		var parts []cbor.RawMessage
 		_, err := cbor.Decode(transaction.Cbor, &parts)
 		require.NoError(t, err)
 		bodies = append(bodies, parts[0])
 		witnesses = append(witnesses, parts[1])
+		if era >= eraAlonzo && bytes.Equal(parts[2], []byte{0xf4}) {
+			invalid = append(invalid, uint(index))
+		}
 		auxiliary := parts[len(parts)-1]
 		if !bytes.Equal(auxiliary, []byte{0xf6}) {
 			metadata[uint(index)] = auxiliary
@@ -612,9 +664,13 @@ func bodyBudgetEncodedSize(
 	}
 	components := []any{bodies, witnesses, metadata}
 	if era == eraAlonzo {
-		components = append(components, cbor.IndefLengthList{})
+		list := make(cbor.IndefLengthList, len(invalid))
+		for i, index := range invalid {
+			list[i] = index
+		}
+		components = append(components, list)
 	} else if era > eraAlonzo {
-		components = append(components, []uint{})
+		components = append(components, invalid)
 	}
 	var size uint64
 	for _, component := range components {
@@ -623,6 +679,59 @@ func bodyBudgetEncodedSize(
 		size += uint64(len(encoded))
 	}
 	return size
+}
+
+func TestBuildBlockReusesDecodedCandidateWithoutChangingBytes(t *testing.T) {
+	t.Parallel()
+	credentials := setupTestCredentials(t)
+	tx := bodyBudgetTransaction(t, eraConway, 0, true)
+	build := func(candidate MempoolTransaction) []byte {
+		t.Helper()
+		builder := setupCredentialValidationBuilder(t, credentials)
+		builder.mempool = &mockMempool{transactions: []MempoolTransaction{candidate}}
+		_, encoded, err := builder.BuildBlock(context.Background(), 1001, 0)
+		require.NoError(t, err)
+		return encoded
+	}
+	baseline := build(tx)
+	decoded, err := decodeMempoolTx(tx)
+	require.NoError(t, err)
+	tx.Decoded = decoded
+	validator := &mockTxValidator{}
+	builder := setupCredentialValidationBuilder(t, credentials)
+	builder.txValidator = validator
+	builder.mempool = &mockMempool{transactions: []MempoolTransaction{tx}}
+	_, encoded, err := builder.BuildBlock(context.Background(), 1001, 0)
+	require.NoError(t, err)
+	require.Same(t, decoded, validator.seen)
+	require.Equal(t, baseline, encoded)
+	cloned := cloneMempoolTransactions([]MempoolTransaction{tx})
+	require.NotSame(t, &tx.Cbor[0], &cloned[0].Cbor[0])
+	validator = &mockTxValidator{}
+	builder = setupCredentialValidationBuilder(t, credentials)
+	builder.txValidator = validator
+	builder.mempool = &mockMempool{transactions: cloned}
+	_, encoded, err = builder.BuildBlock(context.Background(), 1001, 0)
+	require.NoError(t, err)
+	require.Same(t, decoded, validator.seen)
+	require.Equal(t, baseline, encoded)
+	other := bodyBudgetTransaction(t, eraConway, 1, true)
+	tx.Decoded, err = decodeMempoolTx(other)
+	require.NoError(t, err)
+	validator = &mockTxValidator{}
+	builder = setupCredentialValidationBuilder(t, credentials)
+	builder.txValidator = validator
+	builder.mempool = &mockMempool{transactions: []MempoolTransaction{tx}}
+	_, encoded, err = builder.BuildBlock(context.Background(), 1001, 0)
+	require.NoError(t, err)
+	require.NotSame(t, tx.Decoded, validator.seen)
+	require.Equal(t, baseline, encoded)
+	wrongType := tx
+	wrongType.Type = uint(ledger.TxTypeShelley)
+	wrongType.Decoded = decoded
+	withoutDecoded := wrongType
+	withoutDecoded.Decoded = nil
+	require.Equal(t, build(withoutDecoded), build(wrongType))
 }
 
 func TestBuildBlockEncodedBodyBudget(t *testing.T) {
@@ -1148,6 +1257,167 @@ func TestBuildBlockDijkstraDoesNotMixAnnouncedEndorserTransactions(
 	)
 	require.NoError(t, err)
 	require.Empty(t, block.Transactions())
+
+	block, _, err = builder.BuildBlockWithLeios(
+		context.Background(),
+		1001,
+		0,
+		LeiosBlockData{
+			Announcement: &LeiosEndorserBlockAnnouncement{
+				Hash: lcommon.NewBlake2b256(
+					make([]byte, lcommon.Blake2b256Size),
+				),
+				Size: 1234,
+			},
+			rankingTransactions: []MempoolTransaction{{
+				Hash: "ranking-tx",
+				Cbor: rankingTxCbor,
+				Type: dijkstra.TxTypeDijkstra,
+			}},
+		},
+	)
+	require.NoError(t, err)
+	require.Len(
+		t,
+		block.Transactions(),
+		1,
+		"the prepared ranking prefix must be carried with its announcement",
+	)
+	rankingTx, err := dijkstra.NewDijkstraTransactionFromCbor(rankingTxCbor)
+	require.NoError(t, err)
+	assert.Equal(t, rankingTx.Hash(), block.Transactions()[0].Hash())
+
+	generation := builder.creds.acquireCredentialGeneration()
+	defer generation.release()
+	start := time.Now()
+	block, _, err = builder.buildBlockWithCredentialGeneration(
+		context.Background(),
+		1001,
+		0,
+		LeiosBlockData{
+			Announcement: &LeiosEndorserBlockAnnouncement{
+				Hash: lcommon.NewBlake2b256(
+					make([]byte, lcommon.Blake2b256Size),
+				),
+				Size: 1234,
+			},
+			rankingTransactions: []MempoolTransaction{{
+				Hash: "ranking-tx",
+				Cbor: rankingTxCbor,
+				Type: dijkstra.TxTypeDijkstra,
+			}},
+		},
+		generation,
+		blockSelectionConstraints{
+			deadline: start,
+			now:      func() time.Time { return start },
+		},
+		nil,
+	)
+	require.NoError(t, err)
+	require.Empty(t, block.Transactions())
+	_, _, announced := block.(*dijkstra.DijkstraBlock).
+		BlockHeader.LeiosAnnouncement()
+	assert.False(
+		t,
+		announced,
+		"a truncated ranking prefix must not retain its announcement",
+	)
+}
+
+func TestBuildBlockEmptyBodyCarriesPreparedRankingPrefix(t *testing.T) {
+	t.Parallel()
+	creds := setupTestCredentials(t)
+	rankingTxCbor := makeMinimalTxCbor(t, 0x32, 0)
+	pparams := &dijkstra.DijkstraProtocolParameters{
+		ConwayProtocolParameters: conway.ConwayProtocolParameters{
+			MaxTxSize:        16384,
+			MaxBlockBodySize: 90112,
+			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+				Major: 12,
+			},
+			MaxBlockExUnits: lcommon.ExUnits{
+				Memory: 62000000,
+				Steps:  20000000000,
+			},
+		},
+	}
+	rankingTx := MempoolTransaction{
+		Hash: "ranking-tx",
+		Cbor: rankingTxCbor,
+		Type: dijkstra.TxTypeDijkstra,
+	}
+	otherTx := MempoolTransaction{
+		Hash: "mempool-tx",
+		Cbor: makeMinimalTxCbor(t, 0x33, 0),
+		Type: dijkstra.TxTypeDijkstra,
+	}
+	rankingDecoded, err := dijkstra.NewDijkstraTransactionFromCbor(rankingTxCbor)
+	require.NoError(t, err)
+	// The validator rejects the prepared transaction: a fallback that
+	// re-validated the prefix would lose it.
+	builder, err := NewDefaultBlockBuilder(BlockBuilderConfig{
+		Mempool: &mockMempool{
+			transactions: []MempoolTransaction{otherTx},
+		},
+		PParamsProvider: &mockPParamsProvider{pparams: pparams},
+		ChainTip: &mockChainTip{tip: ochainsync.Tip{
+			Point:       ocommon.Point{Slot: 1000, Hash: make([]byte, 32)},
+			BlockNumber: 100,
+		}},
+		EpochNonce:  &mockEpochNonceProvider{epoch: 1, nonce: make([]byte, 32)},
+		Credentials: creds,
+		TxValidator: &mockTxValidator{rejectHashes: map[string]struct{}{
+			rankingDecoded.Hash().String(): {},
+		}},
+	})
+	require.NoError(t, err)
+	generation := builder.creds.acquireCredentialGeneration()
+	defer generation.release()
+	leios := LeiosBlockData{
+		Announcement: &LeiosEndorserBlockAnnouncement{
+			Hash: lcommon.NewBlake2b256(
+				make([]byte, lcommon.Blake2b256Size),
+			),
+			Size: 1234,
+		},
+		rankingTransactions: []MempoolTransaction{rankingTx},
+	}
+
+	block, _, err := builder.buildBlockWithCredentialGeneration(
+		context.Background(), 1001, 0, leios, generation,
+		blockSelectionConstraints{emptyBody: true}, nil,
+	)
+	require.NoError(t, err)
+	require.Len(t, block.Transactions(), 1)
+	assert.Equal(t, rankingDecoded.Hash(), block.Transactions()[0].Hash())
+	_, _, announced := block.(*dijkstra.DijkstraBlock).
+		BlockHeader.LeiosAnnouncement()
+	assert.True(t, announced, "the whole prefix is carried: keep the announcement")
+
+	// A prefix that cannot be retained whole must drop the announcement.
+	now := time.Unix(1, 0)
+	block, _, err = builder.buildBlockWithCredentialGeneration(
+		context.Background(), 1001, 0, leios, generation,
+		blockSelectionConstraints{
+			emptyBody: true,
+			deadline:  now,
+			now:       func() time.Time { return now },
+		}, nil,
+	)
+	require.NoError(t, err)
+	require.Empty(t, block.Transactions())
+	_, _, announced = block.(*dijkstra.DijkstraBlock).
+		BlockHeader.LeiosAnnouncement()
+	assert.False(t, announced, "a partial prefix must not keep the announcement")
+
+	// Without an announcement or a prefix, the body stays empty.
+	block, _, err = builder.buildBlockWithCredentialGeneration(
+		context.Background(), 1001, 0, LeiosBlockData{}, generation,
+		blockSelectionConstraints{emptyBody: true}, nil,
+	)
+	require.NoError(t, err)
+	assert.Empty(t, block.Transactions())
 }
 
 func TestBuildBlockDijkstraRejectsOversizeLeiosAnnouncement(t *testing.T) {
@@ -1474,7 +1744,6 @@ func TestSelectionStopsAtTheSlotDeadline(t *testing.T) {
 		selectionTestChainTip(),
 		validator,
 	)
-	builder.now = func() time.Time { return fakeNow }
 
 	generation := builder.creds.acquireCredentialGeneration()
 	defer generation.release()
@@ -1484,7 +1753,10 @@ func TestSelectionStopsAtTheSlotDeadline(t *testing.T) {
 		0,
 		LeiosBlockData{},
 		generation,
-		blockSelectionConstraints{deadline: start.Add(selectionTime)},
+		blockSelectionConstraints{
+			deadline: start.Add(selectionTime),
+			now:      func() time.Time { return fakeNow },
+		},
 		nil,
 	)
 	require.NoError(t, err)
@@ -1498,6 +1770,42 @@ func TestSelectionStopsAtTheSlotDeadline(t *testing.T) {
 		fakeNow.After(start.Add(selectionTime).Add(perTxCost)),
 		"selection must not run past the deadline by more than one candidate",
 	)
+}
+
+// TestSelectionDeadlineReadsTheConstraintClock pins the builder to the clock
+// the forge loop hands it. The fake time is decades away from the wall clock,
+// so a builder that compared the deadline against its own wall clock would
+// see the deadline as long past and stop before the first candidate.
+func TestSelectionDeadlineReadsTheConstraintClock(t *testing.T) {
+	t.Parallel()
+	const perTxCost = 10 * time.Millisecond
+	start := time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC)
+	fakeNow := start
+	validator := &sessionMockTxValidator{}
+	validator.onValidate = func(int) { fakeNow = fakeNow.Add(perTxCost) }
+	builder := newSelectionTestBuilder(
+		t,
+		mempoolOfSize(t, 10),
+		selectionTestChainTip(),
+		validator,
+	)
+
+	generation := builder.creds.acquireCredentialGeneration()
+	defer generation.release()
+	block, _, err := builder.buildBlockWithCredentialGeneration(
+		context.Background(),
+		1001,
+		0,
+		LeiosBlockData{},
+		generation,
+		blockSelectionConstraints{
+			deadline: start.Add(55 * time.Millisecond),
+			now:      func() time.Time { return fakeNow },
+		},
+		nil,
+	)
+	require.NoError(t, err)
+	require.Len(t, block.Transactions(), 6)
 }
 
 // TestSelectionAbortsAsSoonAsTheSnapshotChanges is the wasted-work half of
@@ -1626,7 +1934,7 @@ func TestBuildDingoForgeHandsTheSlotDeadlineToSelection(t *testing.T) {
 	const selectionMargin = 400 * time.Millisecond
 	block := newForgerTestBlock(10, 2)
 	builder := &constraintRecordingBuilder{block: block, cbor: block.cbor}
-	slotEnd := time.Now().Add(2 * time.Second)
+	slotEnd := retryTestNow.Add(2 * time.Second)
 	clock := &retryTestSlotClock{
 		currentSlot:       10,
 		chainTipSlot:      9,
@@ -1640,6 +1948,7 @@ func TestBuildDingoForgeHandsTheSlotDeadlineToSelection(t *testing.T) {
 		&forgerTestBroadcaster{},
 		withSelectionDeadlineMargin(selectionMargin),
 	)
+	pinForgeClock(forger)
 
 	require.NoError(t, forger.checkAndForgeProduction(context.Background()))
 	require.Len(t, builder.constraints, 1)
@@ -3180,9 +3489,11 @@ func TestBuildBlockExcludesTransactionWhoseExactAssembledBodyExceedsLimit(
 // transactions whose hashes appear in the rejectHashes set.
 type mockTxValidator struct {
 	rejectHashes map[string]struct{}
+	seen         ledger.Transaction
 }
 
 func (v *mockTxValidator) ValidateTx(tx ledger.Transaction) error {
+	v.seen = tx
 	if _, reject := v.rejectHashes[tx.Hash().String()]; reject {
 		return errors.New("transaction no longer valid")
 	}

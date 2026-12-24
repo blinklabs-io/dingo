@@ -589,6 +589,7 @@ func TestLedgerViewMemoizedUtxosUnchangedByValidation(t *testing.T) {
 	var lv *LedgerView
 	require.NoError(t, fx.dingoLS.validateTxCore(
 		fx.tx,
+		fx.dingoLS.txValidationSnapshot(),
 		func(txn ledgerdb.Txn) *LedgerView {
 			lv = &LedgerView{txn: txn, ls: fx.dingoLS}
 			return lv

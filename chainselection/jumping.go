@@ -15,6 +15,8 @@
 package chainselection
 
 import (
+	"time"
+
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -105,8 +107,7 @@ func (cs *ChainSelector) RecordJumpAgreement(
 					fragment.points[:retained],
 				),
 				observedPointBaseBlock: fragment.baseBlock,
-				LastUpdated:            cs.nowFn(),
-				nowFn:                  cs.nowFn,
+				LastUpdated:            time.Now(),
 				jumpRecord:             true,
 			},
 		}

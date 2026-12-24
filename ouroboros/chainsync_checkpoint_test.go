@@ -59,7 +59,7 @@ func newCheckpointRollForwardFixture(
 	_, ledgerCh := bus.Subscribe(ledger.ChainsyncEventType)
 	_, observedCh := bus.Subscribe(chainselection.PeerTipUpdateEventType)
 	_, recycleCh := bus.Subscribe(ledger.ConnectionRecycleRequestedEventType)
-	state := dchainsync.NewState(bus, nil)
+	state := dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 	connId := newTestConnId("127.0.0.1:6000", "10.0.0.1:3001")
 	require.True(t, state.AddClientConnId(connId))
 	o := newOuroboros(OuroborosConfig{

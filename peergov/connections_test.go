@@ -32,6 +32,7 @@ import (
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	ouroboros "github.com/blinklabs-io/gouroboros"
+	gouroboros_connection "github.com/blinklabs-io/gouroboros/connection"
 	"github.com/blinklabs-io/gouroboros/protocol/handshake"
 	"github.com/stretchr/testify/require"
 )
@@ -418,7 +419,7 @@ func TestNetworkMismatchDenialSurvivesTransientExpiryUntilDuration(
 		)
 	}
 
-	if pg.addLedgerPeer(address) {
+	if pg.addLedgerPeerContext(t.Context(), address, 0, false, "") {
 		t.Fatal("ledger discovery reported adding a still-denied peer")
 	}
 	pg.mu.Lock()
@@ -429,7 +430,7 @@ func TestNetworkMismatchDenialSurvivesTransientExpiryUntilDuration(
 	}
 
 	restarted := NewPeerGovernor(PeerGovernorConfig{Logger: logger})
-	if !restarted.addLedgerPeer(address) {
+	if !restarted.addLedgerPeerContext(t.Context(), address, 0, false, "") {
 		t.Fatal("ledger discovery did not add peer after restart")
 	}
 	restarted.mu.Lock()
@@ -575,7 +576,7 @@ func TestNetworkMismatchDenialAllowsRealRediscoveryAfterExpiry(t *testing.T) {
 	}
 
 	// Still within the bounded duration: rediscovery must be blocked.
-	if pg.addLedgerPeer(address) {
+	if pg.addLedgerPeerContext(t.Context(), address, 0, false, "") {
 		t.Fatal(
 			"ledger discovery re-added a peer still within its denial window",
 		)
@@ -592,7 +593,7 @@ func TestNetworkMismatchDenialAllowsRealRediscoveryAfterExpiry(t *testing.T) {
 	// Without any restart, a real peer must now be rediscoverable at the
 	// same address: this is the actual point of making the denial bounded
 	// instead of permanent.
-	if !pg.addLedgerPeer(address) {
+	if !pg.addLedgerPeerContext(t.Context(), address, 0, false, "") {
 		t.Fatal(
 			"ledger discovery did not re-add the peer after its denial expired",
 		)
@@ -651,7 +652,7 @@ func TestNetworkMagicMismatchDeniesPeerRemovedDuringHandshake(
 			normalizedDenied,
 		)
 	}
-	if pg.addLedgerPeer(dialAddress) {
+	if pg.addLedgerPeerContext(t.Context(), dialAddress, 0, false, "") {
 		t.Fatal("ledger discovery re-added peer removed during its handshake")
 	}
 }
@@ -1130,16 +1131,16 @@ func TestStop_WaitsForInFlightOutboundDial(t *testing.T) {
 }
 
 func outboundTestConnId() ouroboros.ConnectionId {
-	return ouroboros.ConnectionId{
-		LocalAddr: &net.TCPAddr{
+	return gouroboros_connection.NewConnectionId(
+		&net.TCPAddr{
 			IP:   net.ParseIP("192.168.12.201"),
 			Port: 3005,
 		},
-		RemoteAddr: &net.TCPAddr{
+		&net.TCPAddr{
 			IP:   net.ParseIP("192.168.12.101"),
 			Port: 3003,
 		},
-	}
+	)
 }
 
 // Repeated short-lived sessions must keep escalating the reconnect delay

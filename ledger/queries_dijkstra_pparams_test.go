@@ -145,7 +145,7 @@ func TestQueryShelleyCurrentProtocolParams_DijkstraLive(t *testing.T) {
 	ls.publishSnapshotsLocked()
 
 	result, err := ls.Query(
-		context.Background(), protocolParamsQuery(), QueryPoint{},
+		context.Background(), inLedgerEra(t, ls, protocolParamsQuery()), QueryPoint{},
 	)
 	require.NoError(t, err)
 	requireDijkstraQueryReply(t, result, 25600)

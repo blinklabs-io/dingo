@@ -18,8 +18,8 @@ import (
 	"context"
 	"strings"
 	"testing"
-	"time"
 
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -220,14 +220,14 @@ func TestSQLiteToolsErrorBranches(t *testing.T) {
 	_, err := db.Exec("CREATE INDEX idx_blocks_slot ON blocks(slot);")
 	require.NoError(t, err)
 
-	server := mcp.NewServer(
-		&mcp.Implementation{Name: "test", Version: "1.0"},
-		nil,
+	cfg := DefaultProviderConfig()
+	cfg.MaxRows = 300
+	server := newTestMCPServer(
+		t, cfg, ProviderDependencies{SQLDB: db},
 	)
-	RegisterSQLiteTools(server, db, 5*time.Second, 300)
 
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 
 	_, err = server.Connect(ctx, serverTransport, nil)
@@ -331,14 +331,12 @@ func TestSQLiteToolsErrorBranches(t *testing.T) {
 func TestSQLiteToolsNilDB(t *testing.T) {
 	t.Parallel()
 
-	server := mcp.NewServer(
-		&mcp.Implementation{Name: "test", Version: "1.0"},
-		nil,
+	server := newTestMCPServer(
+		t, DefaultProviderConfig(), ProviderDependencies{},
 	)
-	RegisterSQLiteTools(server, nil, 5*time.Second, 100)
 
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 
 	_, err := server.Connect(ctx, serverTransport, nil)

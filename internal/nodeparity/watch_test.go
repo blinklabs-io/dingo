@@ -394,13 +394,6 @@ func requireReconnectsQuicklyAfterEstablishedDrop(
 ) {
 	t.Helper()
 
-	// Shrink the reconnect delays; parallel tests only resume after every
-	// serial test has restored them. The minimum must stay distinguishable
-	// by string from every grown value, which the doubling from 5ms keeps.
-	prevMin, prevMax := watcherMinBackoff, watcherMaxBackoff
-	watcherMinBackoff, watcherMaxBackoff = 5*time.Millisecond, 80*time.Millisecond
-	t.Cleanup(func() { watcherMinBackoff, watcherMaxBackoff = prevMin, prevMax })
-
 	const magic = 42
 
 	// The gated listener drops every connection until it is opened, so each
@@ -740,11 +733,7 @@ func TestWatchBlocks_RetriesOnUnreachableAddr(t *testing.T) {
 func TestWatchBlocks_StalledHandshakeTriggersReconnectWithinDialTimeout(
 	t *testing.T,
 ) {
-	// Not t.Parallel: shortens the package-wide dialTimeout; parallel tests
-	// only resume after every serial test has restored it.
-	prev := dialTimeout
-	dialTimeout = 300 * time.Millisecond
-	t.Cleanup(func() { dialTimeout = prev })
+	t.Parallel()
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)

@@ -81,40 +81,74 @@ func RegisterProvider(host *plugin.Host) error {
 			DurableClose: true,
 		},
 		defaultConfig,
-		func(
-			ctx context.Context,
-			cfg Config,
-			deps metadata.ProviderDependencies,
-		) (*sqlstore.Store, plugin.Instance, error) {
-			namespace := ""
-			if deps.CoreNamespace {
-				var err error
-				cfg, namespace, err = prepareCoreNamespace(ctx, cfg)
-				if err != nil {
-					return nil, nil, err
-				}
-			}
-			store, err := openScopedStore(cfg, deps, namespace)
-			if err != nil {
-				return nil, nil, err
-			}
-			return store, plugin.Lifecycle{
-				StartFunc: store.Start,
-				StopFunc: func(ctx context.Context) error {
-					return store.CloseContext(ctx)
-				},
-			}, nil
-		},
+		openProvider,
 	)
 }
 
-// openScopedStore opens the store at cfg. namespace names the consensus
-// schema cfg selects, empty for the configured schema itself; whole-database
-// operations (backup, restore, reset) stay within the store's own schemas.
-func openScopedStore(
+// openProvider opens the store and keeps the DSN out of every error it or
+// the returned instance's Start reports.
+func openProvider(
+	ctx context.Context,
+	cfg Config,
+	deps metadata.ProviderDependencies,
+) (*sqlstore.Store, plugin.Instance, error) {
+	store, inst, err := openProviderInstance(ctx, cfg, deps)
+	if err != nil {
+		return nil, nil, redactDSNError(err)
+	}
+	return store, inst, nil
+}
+
+func openProviderInstance(
+	ctx context.Context,
+	cfg Config,
+	deps metadata.ProviderDependencies,
+) (*sqlstore.Store, plugin.Instance, error) {
+	profile := metadata.IndexerProfile(ctx)
+	if deps.CoreNamespace && profile != "" {
+		return nil, nil, errors.New(
+			"PostgreSQL metadata store cannot select both core and IndexerDB profile namespaces",
+		)
+	}
+	namespace := ""
+	if deps.CoreNamespace {
+		var err error
+		cfg, namespace, err = prepareCoreNamespace(ctx, cfg)
+		if err != nil {
+			return nil, nil, err
+		}
+	} else if profile != "" {
+		var err error
+		cfg, namespace, err = prepareIndexerProfileNamespace(
+			ctx,
+			cfg,
+			profile,
+		)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	store, err := openScopedStoreProfile(cfg, deps, namespace, profile)
+	if err != nil {
+		return nil, nil, err
+	}
+	return store, plugin.Lifecycle{
+		StartFunc: func(ctx context.Context) error {
+			// The pgx driver parses the DSN on first connect, which for
+			// the configured path is here rather than at open.
+			return redactDSNError(store.Start(ctx))
+		},
+		StopFunc: func(ctx context.Context) error {
+			return store.CloseContext(ctx)
+		},
+	}, nil
+}
+
+func openScopedStoreProfile(
 	cfg Config,
 	deps metadata.ProviderDependencies,
 	namespace string,
+	profile string,
 ) (*sqlstore.Store, error) {
 	if cfg.PoolMaxOpenConns < 0 ||
 		cfg.PoolMaxIdleConns < 0 ||
@@ -155,6 +189,9 @@ func openScopedStore(
 	db.SetConnMaxLifetime(connMaxLifetime)
 	scope := pgScope{schema: namespace}
 	registry, err := migrations.PostgresRegistry()
+	if profile != "" {
+		registry, err = migrations.IndexerProfileRegistry(profile, "postgres")
+	}
 	if err != nil {
 		_ = db.Close()
 		return nil, err
@@ -167,6 +204,7 @@ func openScopedStore(
 		Dialect:             sqlstore.PostgresDialect(),
 		Logger:              deps.Logger,
 		StorageMode:         deps.StorageMode,
+		IndexerProfile:      profile,
 		Namespace:           namespace,
 		Migrations:          registry,
 		MigrationLocker: migrations.NewAdvisoryLocker(
@@ -188,7 +226,9 @@ func openScopedStore(
 			if err != nil && namespace != "" {
 				return fmt.Errorf(
 					"the consensus schema %q beside the IndexerDB is not empty; drop it with DROP SCHEMA %s CASCADE to restore into it: %w",
-					namespace, pgQuoteIdentifier(namespace), err,
+					namespace,
+					pgQuoteIdentifier(namespace),
+					err,
 				)
 			}
 			return err

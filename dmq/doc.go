@@ -64,26 +64,33 @@
 // backoff for a peer that fails. Inbound connections do not count toward
 // MinPeers and stop short of the room kept for dialed peers (MinPeers, or the
 // local roots' valency if larger), so a flood of them cannot take it. Ledger peers are untrusted and are dialed only
-// through netguard. See PeerConfig.
+// through netguard. Several names for one server count as one peer: a dialed
+// connection that reaches a remote address the manager already holds is
+// closed. See PeerConfig.
 //
 // Local message submission validates a message in order -- already expired,
-// the current KES period when one is configured, expiry beyond the configured
-// message TTL, CIP-0137 authentication -- and then admits it to the pool. It
-// replies accept, or rejects with the current CIP-0137 reason: expired,
-// invalid (with the validation error), alreadyReceived for a duplicate ID, or
-// other (with the error) when the current KES period cannot be resolved or the
-// pool is full.
+// an operational certificate whose KES window has ended by the current period
+// (only when StackConfig.CurrentKESPeriod is set), expiry beyond the
+// configured message TTL, CIP-0137 authentication -- and then admits it to
+// the pool. It replies accept, or rejects with the current CIP-0137 reason:
+// expired, invalid (with the validation error), alreadyReceived for a
+// duplicate ID, or other (with the error) when the current KES period cannot
+// be resolved or the pool is full.
 //
 // # Node-to-node exchange
 //
-// Stack.AttachPeer runs CIP-0137's node-to-node message submission, version 2
-// as dmq-node encodes it, over a connection the caller supplies. Both sides can
+// Stack.AttachPeer runs CIP-0137's node-to-node message submission, versions 2
+// and 3 as dmq-node encodes them, over a connection the caller supplies. A
+// version 2 peer gets each pool's messages paced; a version 3 peer does not.
+// Both sides can
 // serve and pull: the serving side announces pooled message IDs and sizes from a
 // per-peer cursor and returns bodies on request, and the pulling side, which is
 // the connection's initiator, fetches the IDs it lacks and admits them through
 // the same checks a local submission gets, including the size limits CIP-0137
-// fixes. Each reply is authenticated as one batch at one current slot, and
-// none of it is admitted if any message in it is invalid. The connection also
+// fixes. Each reply is authenticated at one current slot, judging each message
+// on its own: one too close to its pool's others, or whose operational
+// certificate counter went backwards, is dropped, and any other invalid
+// message ends the connection with none of the reply admitted. The connection also
 // runs keep-alive on dmq-node's mini-protocol number 12.
 // internal/test/dmqinterop runs it against a real dmq-node.
 //

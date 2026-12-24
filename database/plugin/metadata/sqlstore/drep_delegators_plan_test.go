@@ -20,7 +20,6 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/models"
-	"github.com/blinklabs-io/dingo/database/plugin/metadata/internal/drepquery"
 	sqlitequery "github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/internal/query/sqlite"
 	"github.com/stretchr/testify/require"
 )
@@ -103,15 +102,6 @@ UPDATE account SET drep = ? WHERE rowid = (SELECT min(rowid) FROM account)`,
 		requireDrepIndex(t, "GetDRepDelegatorsAtSlot", plan)
 	})
 
-	t.Run("GetDRepVotingPower", func(t *testing.T) {
-		query, args := drepquery.VotingPowerSQL("sqlite", drepType, target, 0)
-		plan := queryPlan(t, store.writeDB, query, args...)
-		require.NotContains(t, plan, drepTypeIndex,
-			"GetDRepVotingPower plan:\n%s", plan)
-		require.Contains(t, plan, "SEARCH a USING INDEX "+drepIndex,
-			"GetDRepVotingPower plan:\n%s", plan)
-	})
-
 	t.Run("removeAllDrepDelegatorsPV10", func(t *testing.T) {
 		var seen []recordedStatement
 		rec := planRecorder{queryer: store.writeDB, seen: &seen}
@@ -132,4 +122,70 @@ UPDATE account SET drep = ? WHERE rowid = (SELECT min(rowid) FROM account)`,
 			"SELECT count(*) FROM account WHERE drep IS NULL").Scan(&cleared))
 		require.Equal(t, 1, cleared)
 	})
+}
+
+func TestPV9DrepClearSeeksReverseMembers(t *testing.T) {
+	t.Parallel()
+	store, _ := newWALSQLiteStore(t)
+	ctx := context.Background()
+	_, err := store.writeDB.ExecContext(ctx, `
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000)
+INSERT INTO account (staking_key, credential_tag, added_slot, created_slot,
+ reward, drep_type, active, expiration_epoch)
+SELECT randomblob(28), 0, 10, 10, '0', 0, TRUE, 0 FROM n`)
+	require.NoError(t, err)
+	target := []byte("pv9-target-drep")
+	_, err = store.writeDB.ExecContext(ctx,
+		"UPDATE account SET drep = ?, drep_type = 0", []byte("other-drep"))
+	require.NoError(t, err)
+	var member []byte
+	require.NoError(t, store.writeDB.QueryRowContext(ctx,
+		"SELECT staking_key FROM account ORDER BY rowid LIMIT 1").Scan(&member))
+	_, err = store.writeDB.ExecContext(ctx, `
+INSERT INTO drep_delegator (drep_credential_tag, drep_credential,
+ stake_credential_tag, stake_credential, added_slot)
+SELECT 0, ?, credential_tag, staking_key, 10 FROM account
+WHERE rowid = (SELECT min(rowid) FROM account)`, target)
+	require.NoError(t, err)
+	_, err = store.writeDB.ExecContext(ctx, "ANALYZE")
+	require.NoError(t, err)
+	var seen []recordedStatement
+	rec := planRecorder{queryer: store.writeDB, seen: &seen}
+	require.NoError(t, removeAllDrepDelegators(ctx, rec, 0, target, 20, 9))
+	for _, name := range []string{"InsertAccountDrepClearForDrep", "ClearAccountDrepDelegationsForDrep"} {
+		stmt := namedStatement(t, seen, name)
+		plan := queryPlan(t, store.writeDB, stmt.query, stmt.args...)
+		require.NotContains(t, plan, "SCAN account", "%s plan:\n%s", name, plan)
+		require.NotContains(t, plan, "CORRELATED", "%s plan:\n%s", name, plan)
+		require.Contains(t, plan, "SEARCH account", "%s plan:\n%s", name, plan)
+	}
+	var cleared int
+	require.NoError(
+		t,
+		store.writeDB.QueryRowContext(ctx, "SELECT count(*) FROM account_drep_clear").
+			Scan(&cleared),
+	)
+	require.Equal(t, 1, cleared)
+	var clearedTag, clearedSlot int64
+	var clearedKey []byte
+	require.NoError(t, store.writeDB.QueryRowContext(
+		ctx,
+		"SELECT credential_tag, staking_key, added_slot FROM account_drep_clear",
+	).
+		Scan(&clearedTag, &clearedKey, &clearedSlot))
+	require.Equal(t, int64(0), clearedTag)
+	require.Equal(t, member, clearedKey)
+	require.Equal(t, int64(20), clearedSlot)
+	require.NoError(t, store.writeDB.QueryRowContext(
+		ctx,
+		"SELECT count(*) FROM account WHERE credential_tag = 0 AND staking_key = ? AND drep IS NULL AND added_slot = 20",
+		member,
+	).Scan(&cleared))
+	require.Equal(t, 1, cleared)
+	require.NoError(t, store.writeDB.QueryRowContext(
+		ctx,
+		"SELECT count(*) FROM account WHERE staking_key <> ? AND drep IS NULL",
+		member,
+	).Scan(&cleared))
+	require.Zero(t, cleared)
 }

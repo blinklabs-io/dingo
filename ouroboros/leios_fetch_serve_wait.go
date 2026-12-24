@@ -117,11 +117,7 @@ func (o *Ouroboros) lookupLeiosFetchServingData(
 	if current != conn || current.LeiosFetch() == nil || current.LeiosFetch().Server != ctx.Server {
 		return nil, false
 	}
-	timeout := leiosFetchServeTimeout
-	if o.leiosFetchServeTimeoutOverride > 0 {
-		timeout = o.leiosFetchServeTimeoutOverride
-	}
-	deadline := time.NewTimer(timeout)
+	deadline := time.NewTimer(leiosFetchServeTimeout)
 	defer deadline.Stop()
 	// Partial transaction batches are published independently of the owning
 	// attempt's completion. Poll their immutable cache snapshots without adding

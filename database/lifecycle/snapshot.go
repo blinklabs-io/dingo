@@ -31,13 +31,10 @@ import (
 	"github.com/blinklabs-io/dingo/database/nodesettings"
 	"github.com/blinklabs-io/dingo/database/plugin/blob"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
+	"github.com/blinklabs-io/dingo/internal/fsyncdir"
 	"github.com/blinklabs-io/dingo/internal/tracing"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 )
-
-// File synchronization failures cannot be induced reliably on a healthy
-// filesystem. Keep this seam so publication failure tests exercise Snapshot.
-var syncSnapshotFile = (*os.File).Sync
 
 // BlobBackupFileName and MetadataBackupFileName are the fixed file names
 // Snapshot writes a backup's blob and metadata stores under, inside the
@@ -94,7 +91,7 @@ func Snapshot(
 	if _, err := manifestByteLimit(opts); err != nil {
 		return Manifest{}, err
 	}
-	maxPause, pauseNow, pauseContext, pauseDeadline, err := commitPauseConfig(opts)
+	maxPause, err := commitPauseConfig(opts)
 	if err != nil {
 		return Manifest{}, err
 	}
@@ -309,31 +306,27 @@ func Snapshot(
 	// can block for as long as any currently open write transaction takes
 	// to commit, and this ctx is exactly what a caller cancels to give up
 	// on a Snapshot call that's stuck waiting behind one.
-	pauseCtx := ctx
-	if pauseContext != nil {
-		pauseCtx = pauseContext(ctx)
-	}
 	// Promotion waits on a blob commit while holding the ImmutableDB lock, so
 	// the lock is taken before the barrier, never after it.
-	unlockImmutable, err := db.LockImmutable(pauseCtx)
+	unlockImmutable, err := db.LockImmutable(ctx)
 	if err != nil {
 		return Manifest{}, fmt.Errorf("lock immutable database: %w", err)
 	}
 	var unlockImmutableOnce sync.Once
 	releaseImmutable := func() { unlockImmutableOnce.Do(unlockImmutable) }
 	defer releaseImmutable()
-	resume, err := db.PauseCommitsContext(pauseCtx)
+	resume, err := db.PauseCommitsContext(ctx)
 	if err != nil {
 		return Manifest{}, fmt.Errorf("pause commits: %w", err)
 	}
-	pauseStart := pauseNow()
+	pauseStart := time.Now()
 	var pauseDuration time.Duration
 	pauseExceeded := false
 	barrierHeld := true
 	releaseBarrier := func() {
 		if barrierHeld {
 			resume()
-			pauseDuration = pauseNow().Sub(pauseStart)
+			pauseDuration = time.Since(pauseStart)
 			barrierHeld = false
 		}
 	}
@@ -389,7 +382,7 @@ func Snapshot(
 	// the caller's ctx as well, so cancellation behaves as before.
 	backupCtx, cancelBackup := context.WithCancel(ctx)
 	if maxPause > 0 {
-		timeoutCtx, cancelTimeout := pauseDeadline(backupCtx, maxPause)
+		timeoutCtx, cancelTimeout := context.WithTimeout(backupCtx, maxPause)
 		cancelParent := cancelBackup
 		cancelBackup = func() {
 			cancelTimeout()
@@ -605,29 +598,13 @@ func Snapshot(
 	// complete, so making their files durable needs no further writer pause.
 	// Blob Backuper only writes to our io.Writer; neither backup interface
 	// requires the provider to synchronize its output.
-	if err := syncSnapshotFile(blobFile); err != nil {
-		return Manifest{}, fmt.Errorf("sync %q: %w", blobPath, err)
-	}
-	if err := blobFile.Close(); err != nil {
-		return Manifest{}, fmt.Errorf("close %q: %w", blobPath, err)
-	}
-	if utxoSetFile != nil {
-		utxoSetPath := filepath.Join(dir, UtxoSetBackupFileName)
-		if err := syncSnapshotFile(utxoSetFile); err != nil {
-			return Manifest{}, fmt.Errorf("sync %q: %w", utxoSetPath, err)
-		}
-		if err := utxoSetFile.Close(); err != nil {
-			return Manifest{}, fmt.Errorf("close %q: %w", utxoSetPath, err)
-		}
-	}
 	var leiosBytes int64
 	var leiosDigest string
-	if leiosFile != nil {
-		if err := syncSnapshotFile(leiosFile); err != nil {
-			return Manifest{}, fmt.Errorf("sync %q: %w", LeiosBackupFileName, err)
-		}
-		if err := leiosFile.Close(); err != nil {
-			return Manifest{}, fmt.Errorf("close %q: %w", LeiosBackupFileName, err)
+	for _, file := range []*os.File{blobFile, utxoSetFile, leiosFile} {
+		if file != nil {
+			if err := syncSnapshotBackup(file); err != nil {
+				return Manifest{}, err
+			}
 		}
 	}
 	if metadataBackuper != nil {
@@ -640,31 +617,13 @@ func Snapshot(
 		if err != nil {
 			return Manifest{}, fmt.Errorf("open %q for sync: %w", metadataPath, err)
 		}
-		metadataSyncErr := syncSnapshotFile(metadataFile)
-		metadataCloseErr := metadataFile.Close()
-		if err := errors.Join(metadataSyncErr, metadataCloseErr); err != nil {
-			return Manifest{}, fmt.Errorf(
-				"sync and close %q: %w",
-				metadataPath,
-				err,
-			)
+		if err := syncSnapshotBackup(metadataFile); err != nil {
+			return Manifest{}, err
 		}
 	}
 	// Persist the backup names before a manifest can make them discoverable.
-	if err := syncDir(dir); err != nil {
-		return Manifest{}, fmt.Errorf("sync snapshot directory: %w", err)
-	}
-	if err := syncDir(filepath.Dir(dir)); err != nil {
-		return Manifest{}, fmt.Errorf("sync snapshot parent: %w", err)
-	}
-	for _, parent := range newParents {
-		if err := syncDir(filepath.Dir(parent)); err != nil {
-			return Manifest{}, fmt.Errorf(
-				"sync snapshot ancestor %q: %w",
-				parent,
-				err,
-			)
-		}
+	if err := syncSnapshotDirectories(dir, newParents); err != nil {
+		return Manifest{}, err
 	}
 
 	blobInfo, err := snapshotRoot.Stat(BlobBackupFileName)
@@ -718,7 +677,7 @@ func Snapshot(
 		if err != nil {
 			return Manifest{}, err
 		}
-		if err := syncDir(dir); err != nil {
+		if err := fsyncdir.Sync(dir); err != nil {
 			return Manifest{}, fmt.Errorf("sync snapshot directory: %w", err)
 		}
 	}
@@ -776,6 +735,35 @@ func Snapshot(
 		return Manifest{}, err
 	}
 	return written, nil
+}
+
+func syncSnapshotBackup(file *os.File) error {
+	if err := file.Sync(); err != nil {
+		closeErr := file.Close()
+		return fmt.Errorf("sync %q: %w", file.Name(), errors.Join(err, closeErr))
+	}
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("close %q: %w", file.Name(), err)
+	}
+	return nil
+}
+
+func syncSnapshotDirectories(dir string, newParents []string) error {
+	for _, path := range snapshotDurabilityPaths(dir, newParents) {
+		if err := fsyncdir.Sync(path); err != nil {
+			return fmt.Errorf("sync snapshot directory %q: %w", path, err)
+		}
+	}
+	return nil
+}
+
+func snapshotDurabilityPaths(dir string, newParents []string) []string {
+	paths := make([]string, 0, len(newParents)+2)
+	paths = append(paths, dir, filepath.Dir(dir))
+	for _, parent := range newParents {
+		paths = append(paths, filepath.Dir(parent))
+	}
+	return paths
 }
 
 func snapshotRootMatchesPath(root *os.Root, dir string) error {

@@ -17,6 +17,7 @@ package ledger
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/chain"
@@ -26,10 +27,8 @@ import (
 )
 
 func TestLedgerReadChainIteratorFlushesDrainedNetworkFrontier(t *testing.T) {
-	// Not t.Parallel: changes the shared gather coalescing interval.
-	// A regressed reader waits minutes; the receive deadline is only a failure
-	// bound, not a scheduler-sensitive performance assertion.
-	shrinkGatherCoalesceRetryInterval(t, 10*time.Minute, 1)
+	t.Parallel()
+
 	block, point := buildDecodableTestBlock(t, 10, 1)
 	cm, err := chain.NewManager(t.Context(), newTestDB(t), nil)
 	require.NoError(t, err)
@@ -38,59 +37,54 @@ func TestLedgerReadChainIteratorFlushesDrainedNetworkFrontier(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, pc.AddBlockHeader(t.Context(), decoded.Header()))
 	require.Equal(t, 1, pc.HeaderCount())
-	ls := &LedgerState{chain: pc}
-	probe := &gatherSpanLockProbe{}
-	ls.config = LedgerStateConfig{
-		Logger: testLogger(), GetActiveConnectionFunc: func() *ouroboros.ConnectionId {
-			probe.record(ls, true)
-			return nil
-		},
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	iter := &pausingGapLedgerReadIterator{
-		ctx:        ctx,
-		first:      &chain.ChainIteratorResult{Point: point, Block: block},
-		gapEntered: make(chan struct{}),
-		resume:     make(chan struct{}),
-	}
-	results := make(chan readChainResult, 1)
-	done := make(chan struct{})
-	go func() { defer close(done); ls.ledgerReadChainIterator(ctx, iter, results) }()
-	t.Cleanup(
-		func() { cancel(); testutil.RequireReceive(t, done, testutil.AsyncWait, "reader did not stop") },
-	)
-	testutil.RequireReceive(
-		t,
-		iter.gapEntered,
-		testutil.AsyncWait,
-		"reader never reached gap",
-	)
-	require.False(
-		t,
-		tryLockGatherMutex(ls),
-		"rollback must remain excluded while a body is gathered",
-	)
-	// The body has exhausted its admitted network frontier. The next header may
-	// depend on applying this body and publishing its validation state.
-	pc.ClearHeaders()
-	close(iter.resume)
-	result := testutil.RequireReceive(
-		t,
-		results,
-		10*time.Second,
-		"empty network frontier waited for an impossible next body",
-	)
-	require.NoError(t, result.err)
-	require.Len(t, result.blocks, 1)
-	close(result.done)
-	activeCalls, _, insideSpan := probe.counts()
-	require.Positive(t, activeCalls)
-	require.Zero(t, insideSpan, "peer selection must stay outside the gather lock")
+	synctest.Test(t, func(t *testing.T) {
+		ls := &LedgerState{chain: pc}
+		probe := &gatherSpanLockProbe{}
+		ls.config = LedgerStateConfig{
+			Logger: testLogger(), GetActiveConnectionFunc: func() *ouroboros.ConnectionId {
+				probe.record(ls, true)
+				return nil
+			},
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		iter := &pausingGapLedgerReadIterator{
+			ctx:        ctx,
+			first:      &chain.ChainIteratorResult{Point: point, Block: block},
+			gapEntered: make(chan struct{}),
+			resume:     make(chan struct{}),
+		}
+		results := make(chan readChainResult, 1)
+		runReaderUntilCleanup(t, cancel, func() {
+			ls.ledgerReadChainIterator(ctx, iter, results)
+		})
+		testutil.RequireReceive(
+			t,
+			iter.gapEntered,
+			testutil.AsyncWait,
+			"reader never reached gap",
+		)
+		require.False(
+			t,
+			tryLockGatherMutex(ls),
+			"rollback must remain excluded while a body is gathered",
+		)
+		// The body has exhausted its admitted network frontier. The next header may
+		// depend on applying this body and publishing its validation state.
+		pc.ClearHeaders()
+		close(iter.resume)
+		result := receiveGatherResult(t, results, "empty network frontier waited for an impossible next body")
+		require.NoError(t, result.err)
+		require.Len(t, result.blocks, 1)
+		close(result.done)
+		activeCalls, _, insideSpan := probe.counts()
+		require.Positive(t, activeCalls)
+		require.Zero(t, insideSpan, "peer selection must stay outside the gather lock")
+	})
 }
 
 func TestLedgerReadChainIteratorKeepsAuthorizedNetworkCoalescing(t *testing.T) {
-	// Not t.Parallel: changes the shared gather coalescing interval.
-	shrinkGatherCoalesceRetryInterval(t, time.Millisecond, 2)
+	t.Parallel()
+
 	block1, point1 := buildDecodableTestBlock(t, 10, 1)
 	block2, point2 := buildDecodableTestBlock(t, 20, 2)
 	cm, err := chain.NewManager(t.Context(), newTestDB(t), nil)
@@ -99,44 +93,40 @@ func TestLedgerReadChainIteratorKeepsAuthorizedNetworkCoalescing(t *testing.T) {
 	decoded, err := block2.Decode()
 	require.NoError(t, err)
 	require.NoError(t, pc.AddBlockHeader(t.Context(), decoded.Header()))
-	ls := &LedgerState{chain: pc}
-	probe := &gatherSpanLockProbe{}
-	ls.config = LedgerStateConfig{
-		Logger: testLogger(), GetActiveConnectionFunc: func() *ouroboros.ConnectionId {
-			probe.record(ls, true)
-			return nil
-		},
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	iter := &scriptedGapLedgerReadIterator{
-		ctx: ctx,
-		script: []*chain.ChainIteratorResult{
-			{Point: point1, Block: block1},
-			nil,
-			{Point: point2, Block: block2},
-		},
-	}
-	results := make(chan readChainResult, 1)
-	done := make(chan struct{})
-	go func() { defer close(done); ls.ledgerReadChainIterator(ctx, iter, results) }()
-	t.Cleanup(
-		func() { cancel(); testutil.RequireReceive(t, done, testutil.AsyncWait, "reader did not stop") },
-	)
-	result := testutil.RequireReceive(
-		t,
-		results,
-		testutil.AsyncWait,
-		"authorized bodies did not coalesce",
-	)
-	require.NoError(t, result.err)
-	require.Len(
-		t,
-		result.blocks,
-		2,
-		"an admitted header still justifies waiting across a brief body gap",
-	)
-	close(result.done)
-	activeCalls, _, insideSpan := probe.counts()
-	require.Positive(t, activeCalls)
-	require.Zero(t, insideSpan, "peer selection must stay outside the gather lock")
+	synctest.Test(t, func(t *testing.T) {
+		ls := &LedgerState{chain: pc}
+		probe := &gatherSpanLockProbe{}
+		ls.config = LedgerStateConfig{
+			Logger: testLogger(), GetActiveConnectionFunc: func() *ouroboros.ConnectionId {
+				probe.record(ls, true)
+				return nil
+			},
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		iter := &scriptedGapLedgerReadIterator{
+			ctx: ctx,
+			script: []*chain.ChainIteratorResult{
+				{Point: point1, Block: block1},
+				nil,
+				{Point: point2, Block: block2},
+			},
+		}
+		results := make(chan readChainResult, 1)
+		runReaderUntilCleanup(t, cancel, func() {
+			ls.ledgerReadChainIterator(ctx, iter, results)
+		})
+		time.Sleep(gatherCoalesceGapWait + gatherCoalesceRetryInterval)
+		result := receiveGatherResult(t, results, "authorized bodies did not coalesce")
+		require.NoError(t, result.err)
+		require.Len(
+			t,
+			result.blocks,
+			2,
+			"an admitted header still justifies waiting across a brief body gap",
+		)
+		close(result.done)
+		activeCalls, _, insideSpan := probe.counts()
+		require.Positive(t, activeCalls)
+		require.Zero(t, insideSpan, "peer selection must stay outside the gather lock")
+	})
 }

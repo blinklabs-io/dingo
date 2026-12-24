@@ -16,6 +16,7 @@ package dmq
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"math/rand/v2"
 	"net"
@@ -56,6 +57,8 @@ type peerEntry struct {
 	failures int
 	retryAt  time.Time
 	since    time.Time
+	// endpoint is the remote address the live connection reached.
+	endpoint string
 }
 
 func (e *peerEntry) busy() bool { return e.conn != nil || e.dialing }
@@ -86,6 +89,10 @@ type peerManager struct {
 	entries  map[string]*peerEntry
 	inflight int
 	ledger   ledgerCache
+	// endpoints maps the remote address of each outbound connection the
+	// manager holds to the peer that reached it, so that a second name for
+	// the same server is recognised once it is dialed.
+	endpoints map[string]string
 }
 
 func newPeerManager(
@@ -94,12 +101,13 @@ func newPeerManager(
 	listeners []net.Listener,
 ) *peerManager {
 	m := &peerManager{
-		s:       s,
-		cfg:     cfg,
-		logger:  s.logger,
-		wake:    make(chan struct{}, 1),
-		self:    newSelfCheck(listeners),
-		entries: make(map[string]*peerEntry),
+		s:         s,
+		cfg:       cfg,
+		logger:    s.logger,
+		wake:      make(chan struct{}, 1),
+		self:      newSelfCheck(listeners),
+		entries:   make(map[string]*peerEntry),
+		endpoints: make(map[string]string),
 		// #nosec G404 -- picking peers and spreading retries need no secrecy
 		rng: rand.New(rand.NewPCG(
 			uint64(time.Now().UnixNano()), 0x9e3779b97f4a7c15,
@@ -164,7 +172,7 @@ func (m *peerManager) run(ctx context.Context) {
 // before the next one.
 func (m *peerManager) reconcile(ctx context.Context) time.Duration {
 	m.mu.Lock()
-	now := m.cfg.now()
+	now := time.Now()
 	m.prune(now)
 	picked, dueAt, ledgerWanted := m.plan(now)
 	for _, c := range picked {
@@ -337,8 +345,15 @@ func (m *peerManager) dial(ctx context.Context, c candidate) {
 		m.dialFailed(ctx, c.peer, err)
 		return
 	}
+	endpoint, ok := m.claimEndpoint(c.peer, conn)
+	if !ok {
+		_ = conn.Close()
+		m.dialFailed(ctx, c.peer, errDuplicateEndpoint)
+		return
+	}
 	peer, err := m.s.AttachPeer(ctx, conn, true)
 	if err != nil {
+		m.releaseEndpoint(endpoint)
 		m.dialFailed(ctx, c.peer, err)
 		return
 	}
@@ -346,12 +361,62 @@ func (m *peerManager) dial(ctx context.Context, c candidate) {
 	m.mu.Lock()
 	e := m.entryLocked(c.peer)
 	e.conn = peer
+	e.endpoint = endpoint
 	e.dialing = false
-	e.since = m.cfg.now()
+	e.since = time.Now()
 	m.inflight--
 	m.mu.Unlock()
 	m.logger.Info("dmq peer connected", "peer", c.peer.Address())
 	m.wg.Go(func() { m.watch(ctx, c.peer, peer) })
+}
+
+// errDuplicateEndpoint is why a dialed connection is dropped: its remote
+// address is one the manager is already connected to under another name.
+var errDuplicateEndpoint = errors.New(
+	"dmq: peer is another name for a connected server",
+)
+
+// endpointKey names the remote end of conn, with an IPv4-mapped IPv6 address
+// written as IPv4. It is empty when the address cannot be told.
+func endpointKey(conn net.Conn) string {
+	addr := conn.RemoteAddr()
+	if addr == nil {
+		return ""
+	}
+	if tcp, ok := addr.(*net.TCPAddr); ok {
+		if ap := tcp.AddrPort(); ap.Addr().IsValid() {
+			return addrPortKey(ap.Addr(), uint(ap.Port()))
+		}
+	}
+	return addr.String()
+}
+
+// claimEndpoint records the remote address conn reached for p. It reports
+// false when another peer already holds a connection to that address: the
+// names differ but the server is the same, and counting it twice would let
+// one server fill MinPeers. This runs after the dial, so it sees where a name
+// resolved now, and it covers peers from every source.
+func (m *peerManager) claimEndpoint(p Peer, conn net.Conn) (string, bool) {
+	key := endpointKey(conn)
+	if key == "" {
+		return "", true
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if owner, held := m.endpoints[key]; held && owner != p.key() {
+		return "", false
+	}
+	m.endpoints[key] = p.key()
+	return key, true
+}
+
+func (m *peerManager) releaseEndpoint(key string) {
+	if key == "" {
+		return
+	}
+	m.mu.Lock()
+	delete(m.endpoints, key)
+	m.mu.Unlock()
 }
 
 func (m *peerManager) dialFailed(ctx context.Context, p Peer, err error) {
@@ -366,7 +431,7 @@ func (m *peerManager) dialFailed(ctx context.Context, p Peer, err error) {
 	e.dialing = false
 	m.inflight--
 	e.failures++
-	e.retryAt = m.cfg.now().Add(m.backoffLocked(e.failures))
+	e.retryAt = time.Now().Add(m.backoffLocked(e.failures))
 	m.mu.Unlock()
 	m.kick()
 }
@@ -381,8 +446,12 @@ func (m *peerManager) watch(ctx context.Context, p Peer, conn *PeerConn) {
 	}
 	m.mu.Lock()
 	e := m.entryLocked(p)
-	now := m.cfg.now()
+	now := time.Now()
 	e.conn = nil
+	if e.endpoint != "" {
+		delete(m.endpoints, e.endpoint)
+		e.endpoint = ""
+	}
 	if now.Sub(e.since) < stableAfter {
 		e.failures++
 	} else {
@@ -425,9 +494,9 @@ func (m *peerManager) refreshLedgerLocked(ctx context.Context, now time.Time) {
 		peers, err := m.cfg.LedgerPeers(ctx)
 		m.mu.Lock()
 		l.refreshing = false
-		done := m.cfg.now()
+		done := time.Now()
 		if err != nil {
-			l.nextTry = done.Add(m.cfg.ledgerRetry)
+			l.nextTry = done.Add(ledgerRetry)
 			m.mu.Unlock()
 			if ctx.Err() == nil {
 				m.logger.Debug("dmq ledger peer lookup failed", "error", err)

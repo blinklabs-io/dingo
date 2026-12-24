@@ -16,6 +16,8 @@ package sqlstore
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -173,4 +175,83 @@ func TestClosureWithdrawalFollowsTheReplayDebitChoice(t *testing.T) {
 	require.Equal(t, "3000000", closure(true))
 	require.Equal(t, "5000000", closure(false),
 		"a replay that trusts the imported balance does not debit a closure either")
+}
+
+// liveStakeRowPool reads the pool and registration the stake credential's
+// reward_live_stake row carries, or none when it has no row.
+func liveStakeRowPool(
+	t *testing.T,
+	store *Store,
+	txn types.Txn,
+) ([]byte, bool) {
+	t.Helper()
+	db, ctx, err := store.dbFromTxn(txn)
+	require.NoError(t, err)
+	var (
+		pool       []byte
+		registered bool
+	)
+	err = db.QueryRowContext(
+		ctx, `SELECT pool_key_hash, registered FROM reward_live_stake`,
+	).Scan(&pool, &registered)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false
+	}
+	require.NoError(t, err)
+	return pool, registered
+}
+
+// A replay that applies account state as it goes keeps the pool of each
+// delegation on the credential's reward_live_stake row, which the epoch
+// boundaries it crosses read. One that leaves account state to a final
+// rebuild does not.
+func TestHistoricalDelegationReachesLiveStakeOnlyWhenReplayingAccounts(
+	t *testing.T,
+) {
+	t.Parallel()
+	pool := lcommon.PoolKeyHash{0xb1, 0xb2}
+	run := func(debit bool) ([]byte, bool) {
+		store := newAPIModeSQLiteStore(t, nil)
+		txn := store.Transaction(context.Background())
+		t.Cleanup(func() { _ = txn.Rollback() })
+		reg, regPoint := withdrawalDebitRegistration(t)
+		delegateID := make([]byte, 32)
+		delegateID[0] = 0x33
+		delegate := mockledger.NewTransactionBuilder().WithCertificates(
+			&lcommon.StakeDelegationCertificate{
+				CertType: uint(lcommon.CertificateTypeStakeDelegation),
+				StakeCredential: &lcommon.Credential{
+					CredType:   lcommon.CredentialTypeAddrKeyHash,
+					Credential: withdrawalDebitStakeKey,
+				},
+				PoolKeyHash: pool,
+			},
+		)
+		delegate.WithId(delegateID)
+		delegate.WithValid(true)
+		for i, step := range []struct {
+			tx    lcommon.Transaction
+			point ocommon.Point
+		}{
+			{reg, regPoint},
+			{delegate, ocommon.Point{Slot: 200, Hash: delegateID}},
+		} {
+			acc := store.NewBatchAccumulator()
+			setter, ok := acc.(interface{ SetDebitWithdrawals(bool) })
+			require.True(t, ok)
+			setter.SetDebitWithdrawals(debit)
+			require.NoError(t, store.SetTransactionBatchedHistorical(
+				step.tx, step.point, uint32(i), map[int]uint64{0: 2_000_000},
+				false, true, acc, txn, 0,
+			))
+			require.NoError(t, store.FlushBatch(acc, txn))
+			acc.Reset()
+		}
+		return liveStakeRowPool(t, store, txn)
+	}
+	gotPool, registered := run(true)
+	require.Equal(t, pool.Bytes(), gotPool)
+	require.True(t, registered)
+	gotPool, _ = run(false)
+	require.Empty(t, gotPool, "a replay over an imported state defers to its rebuild")
 }

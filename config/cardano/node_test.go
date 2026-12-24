@@ -77,6 +77,7 @@ var expectedCardanoNodeConfig = &CardanoNodeConfig{
 	MithrilGenesisVerificationKeyFile:          "genesis.vkey",
 	MithrilGenesisAncillaryVerificationKey:     "5b3138392c3139322c3231362c3135302c3131342c3231362c3233372c3231302c34352c31382c32312c3139362c3230382c3234362c3134362c322c3235322c3234332c3235312c3139372c32382c3135372c3230342c3134352c33302c31342c3232382c3136382c3132392c38332c3133362c33365d",
 	MithrilGenesisAncillaryVerificationKeyFile: "ancillary.vkey",
+	RequiresNetworkMagic:                       "RequiresMagic",
 	ShelleyGenesisFile:                         "shelley-genesis.json",
 	ShelleyGenesisHash:                         "363498d1024f84bb39d3fa9593ce391483cb40d479b87233f868d6e57c3a400d",
 	CheckpointsFile:                            "checkpoints.json",
@@ -744,7 +745,7 @@ func TestCardanoNodeConfigConsensusMode(t *testing.T) {
 		praos    bool
 	}{
 		{network: "dijkstra", wantMode: "GenesisMode", praos: false},
-		{network: "musashi", wantMode: "PraosMode", praos: true},
+		{network: "musashi", wantMode: "GenesisMode", praos: false},
 		{network: "preview", wantMode: "GenesisMode"},
 		{network: "preprod", wantMode: "GenesisMode"},
 		{network: "mainnet", wantMode: "GenesisMode"},
@@ -785,6 +786,31 @@ func TestGenesisHashMismatch(t *testing.T) {
 			err = cfg.loadGenesisConfigs()
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), era+" genesis hash mismatch")
+		})
+	}
+}
+
+// TestVectorNetwork identifies the Apex Fusion Vector networks from their
+// Shelley genesis, and no other network that has Cardano mainnet's magic.
+func TestVectorNetwork(t *testing.T) {
+	t.Parallel()
+
+	for network, want := range map[string]string{
+		"vector-mainnet": "vector-mainnet",
+		"vector-testnet": "vector-testnet",
+		"mainnet":        "",
+		"prime-mainnet":  "",
+	} {
+		t.Run(network, func(t *testing.T) {
+			t.Parallel()
+
+			cfg, err := NewCardanoNodeConfigFromEmbedFS(
+				EmbeddedConfigFS, EmbeddedConfigPath(network),
+			)
+			require.NoError(t, err)
+			got, ok := cfg.VectorNetwork()
+			assert.Equal(t, want, got)
+			assert.Equal(t, want != "", ok)
 		})
 	}
 }

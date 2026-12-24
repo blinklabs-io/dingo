@@ -20,14 +20,18 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/blinklabs-io/bursa"
+	"github.com/blinklabs-io/bursa/kesagent/wire"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/kesagent"
 	"github.com/blinklabs-io/dingo/ledger/forging"
@@ -37,87 +41,135 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// fakeSignClient stands in for a sign-mode KES agent client: a reload only
-// prepares it and installs it, and never signs through it.
-type fakeSignClient struct {
-	mu         sync.Mutex
-	opCert     []byte
-	prepareErr error
-	onPrepare  func()
-	prepared   bool
-	closed     bool
+// reloadSignAgent serves the fixture certificate through the real remote
+// admission exchange. Keep admitted connections open so tests can observe
+// their lifetime at the peer.
+type reloadSignAgent struct {
+	ctx       context.Context
+	mu        sync.Mutex
+	response  wire.AttestationResponse
+	onRequest func()
+	hits      atomic.Int32
+	sessions  chan (<-chan struct{})
 }
 
-func (f *fakeSignClient) Sign(uint64, []byte) ([]byte, error) {
-	return nil, errors.New("fake sign client does not sign")
-}
-
-func (f *fakeSignClient) Prepare() error {
-	if f.onPrepare != nil {
-		f.onPrepare()
+func (a *reloadSignAgent) serve(conn net.Conn, request wire.AttestationRequest) {
+	a.mu.Lock()
+	response := a.response
+	onRequest := a.onRequest
+	a.mu.Unlock()
+	if onRequest != nil {
+		onRequest()
 	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.prepared = true
-	return f.prepareErr
+	response.Nonce = request.Nonce
+	a.hits.Add(1)
+	closed := make(chan struct{})
+	defer close(closed)
+	select {
+	case a.sessions <- closed:
+	case <-a.ctx.Done():
+		return
+	}
+	if err := wire.WriteFrameLimit(conn, wire.MaxSignFrameLen, response); err != nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, conn)
 }
 
-func (f *fakeSignClient) Close() error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.closed = true
-	return nil
+func (a *reloadSignAgent) serveCertificate(t *testing.T, raw []byte) {
+	t.Helper()
+	cert, err := bursa.DecodeOpCert(raw)
+	require.NoError(t, err)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.response = wire.AttestationResponse{
+		Type:     "attestation_response",
+		Protocol: wire.AttestedProtocolID,
+		Provider: wire.NoEvidenceProvider,
+		KESVKey:  cert.KESVKey,
+		OpCert:   raw,
+		Period:   cert.KESPeriod,
+	}
 }
 
-func (f *fakeSignClient) state() (prepared, closed bool) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.prepared, f.closed
+func (a *reloadSignAgent) observeGate(n *Node) <-chan bool {
+	observed := make(chan bool, 1)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.onRequest = func() {
+		free := n.liveLifecycleMu.TryLock()
+		if free {
+			n.liveLifecycleMu.Unlock()
+		}
+		select {
+		case observed <- free:
+		default:
+		}
+	}
+	return observed
 }
 
-// signModeReloadNode is a reloadTestNode configured for KES agent sign mode,
-// whose reloads build fakeSignClients.
+func (a *reloadSignAgent) nextSession(t *testing.T) <-chan struct{} {
+	t.Helper()
+	return testutil.RequireReceive(t, a.sessions, time.Second, "remote admission")
+}
+
 type signModeReloadNode struct {
 	*reloadTestNode
-	mu         sync.Mutex
-	built      []*fakeSignClient
-	prepareErr error
-	onPrepare  func()
-	initial    *fakeSignClient
+	agent   *reloadSignAgent
+	initial *kesagent.RemoteClient
 }
 
 func newSignModeReloadNode(t *testing.T, counter uint64) *signModeReloadNode {
 	t.Helper()
 	s := &signModeReloadNode{reloadTestNode: newReloadTestNode(t, counter)}
-	s.config.shelleyKESAgentSocket = "/run/kes-agent.sock"
+	s.agent = &reloadSignAgent{ctx: t.Context(), sessions: make(chan (<-chan struct{}), 8)}
+	s.agent.serveCertificate(t, s.opCertCBOR(t, counter+1))
+	s.config.shelleyKESAgentAddress = listenForKESAdmissions(t, s.agent.serve)
+	s.config.shelleyKESAgentPlaintext = true
 	s.config.shelleyKESAgentMode = kesagent.ModeSign
-	s.initial = &fakeSignClient{}
+	s.initial = s.clientForCurrentCertificate(t)
 	s.kesAgentClient = s.initial
-	s.keyReload.signClientFactory = func(
-		key *bursa.LoadedKey,
-	) (kesAgentSignClient, error) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		c := &fakeSignClient{
-			opCert:     append([]byte(nil), key.RawCBOR...),
-			prepareErr: s.prepareErr,
-			onPrepare:  s.onPrepare,
-		}
-		s.built = append(s.built, c)
-		return c, nil
-	}
+	t.Cleanup(s.closeKESAgentClient)
 	return s
 }
 
-func (s *signModeReloadNode) builtClients() []*fakeSignClient {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return append([]*fakeSignClient(nil), s.built...)
+func (s *signModeReloadNode) clientForCurrentCertificate(t *testing.T) *kesagent.RemoteClient {
+	t.Helper()
+	key, err := forging.LoadOperationalCertificateFile(s.opcertPath)
+	require.NoError(t, err)
+	client, err := s.primaryKeySource().newKESAgentSignClient(key)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	require.IsType(t, &kesagent.RemoteClient{}, client)
+	return client.(*kesagent.RemoteClient)
+}
+
+func (s *signModeReloadNode) requireInstalledClient(
+	t *testing.T,
+	current io.Closer,
+	admissions int32,
+) {
+	t.Helper()
+	require.IsType(t, &kesagent.RemoteClient{}, current)
+	require.NotSame(t, s.initial, current)
+	require.Equal(t, admissions, s.agent.hits.Load(), "reload must admit the new certificate")
+	require.NoError(t, current.(*kesagent.RemoteClient).CheckReady())
+	session := s.agent.nextSession(t)
+	require.NoError(t, current.Close())
+	testutil.RequireReceive(t, session, time.Second, "the installed client owns the admitted session")
+}
+
+func (s *signModeReloadNode) requireNoReloadAdmission(t *testing.T) {
+	t.Helper()
+	require.Zero(t, s.agent.hits.Load(), "reload must refuse before contacting the agent")
+	require.Equal(t, 1, strings.Count(s.logs.String(), `"msg":"KES agent link:`),
+		"only the initial client should have been built")
 }
 
 // opCertCBOR returns the CBOR of a certificate for the node's pool with
 // counter, as an agent presents it at admission.
-func (s *signModeReloadNode) opCertCBOR(t *testing.T, counter uint64) []byte {
+func (s *reloadTestNode) opCertCBOR(t *testing.T, counter uint64) []byte {
 	t.Helper()
 	path := opCertFixtureForColdKey(t, s.coldVKey, s.coldSKey, counter, nil)
 	key, err := forging.LoadOperationalCertificateFile(path)
@@ -130,20 +182,20 @@ func noLedgerCheck(*forging.PoolCredentials) error { return nil }
 func TestAgentSignReloadInstallsTheNewCertificateAndClient(t *testing.T) {
 	t.Parallel()
 	s := newSignModeReloadNode(t, 1)
+	s.agent.serveCertificate(t, s.opCertCBOR(t, 1))
+	require.NoError(t, s.initial.Prepare())
+	oldSession := s.agent.nextSession(t)
+	s.agent.serveCertificate(t, s.opCertCBOR(t, 2))
 	s.rotateTo(t, 2, nil)
 
 	require.NoError(t, s.reload(nil))
 
 	s.requireLiveCounter(t, 2)
-	built := s.builtClients()
-	require.Len(t, built, 1)
-	prepared, closed := built[0].state()
-	require.True(t, prepared, "the agent must admit the new certificate first")
-	require.False(t, closed)
-	require.Same(t, built[0], s.kesAgentClient)
-	// The replaced client stays open for a forge attempt still holding it.
-	_, initialClosed := s.initial.state()
-	require.False(t, initialClosed)
+	s.requireInstalledClient(t, s.kesAgentClient, 2)
+	// A forge attempt can still hold the replaced client while it finishes.
+	require.NoError(t, s.initial.CheckReady())
+	require.EqualValues(t, 2, s.agent.hits.Load())
+	testutil.RequireNoReceive(t, oldSession, 10*time.Millisecond, "the old session closes only after its grace period")
 	require.Contains(t, s.logs.String(), "credentials reloaded")
 }
 
@@ -157,10 +209,9 @@ func TestAgentSignReloadWithTheAgentsNewerCertificate(t *testing.T) {
 	))
 
 	s.requireLiveCounter(t, 2)
-	built := s.builtClients()
-	require.Len(t, built, 1)
-	require.Equal(t, agentOpCert, built[0].opCert,
-		"the new client must expect the agent's certificate")
+	// The agent presents certificate 2 while the file still has 1. The
+	// real admission would refuse unless the new client expected 2 exactly.
+	s.requireInstalledClient(t, s.kesAgentClient, 1)
 	require.Contains(t, s.logs.String(), `"source":"kes agent"`)
 }
 
@@ -175,7 +226,7 @@ func TestAgentSignReloadLeavesTheLiveCredentialsOnRefusal(t *testing.T) {
 			s.reloadAgentSignCredentials(0, true, noLedgerCheck, nil),
 			errCredentialsUnchanged,
 		)
-		require.Empty(t, s.builtClients())
+		s.requireNoReloadAdmission(t)
 		s.requireLiveCounter(t, 1)
 	})
 
@@ -185,7 +236,7 @@ func TestAgentSignReloadLeavesTheLiveCredentialsOnRefusal(t *testing.T) {
 		period := uint64(1)
 		s.rotateTo(t, 2, &period)
 		require.ErrorContains(t, s.reload(nil), "not above the loaded counter")
-		require.Empty(t, s.builtClients())
+		s.requireNoReloadAdmission(t)
 		s.requireLiveCounter(t, 2)
 	})
 
@@ -200,7 +251,7 @@ func TestAgentSignReloadLeavesTheLiveCredentialsOnRefusal(t *testing.T) {
 	t.Run("agent does not serve the certificate", func(t *testing.T) {
 		t.Parallel()
 		s := newSignModeReloadNode(t, 1)
-		s.prepareErr = errors.New("admission refused")
+		s.agent.serveCertificate(t, s.opCertCBOR(t, 1))
 		s.rotateTo(t, 2, nil)
 		require.ErrorContains(
 			t,
@@ -208,11 +259,15 @@ func TestAgentSignReloadLeavesTheLiveCredentialsOnRefusal(t *testing.T) {
 			"does not serve the new certificate",
 		)
 		s.requireLiveCounter(t, 1)
-		built := s.builtClients()
-		require.Len(t, built, 1)
-		_, closed := built[0].state()
-		require.True(t, closed, "a refused client must be closed")
+		testutil.RequireReceive(t, s.agent.nextSession(t), time.Second, "refused admission connection closes")
 		require.Same(t, s.initial, s.kesAgentClient)
+
+		// A refusal itself also closes the wire connection. Check that the
+		// preparation path disposes of the actual client as well.
+		refused := s.clientForCurrentCertificate(t)
+		require.ErrorIs(t, prepareKESAgentSignClient(refused), kesagent.ErrRemoteAdmission)
+		require.ErrorIs(t, refused.CheckReady(), kesagent.ErrClosed,
+			"a refused client must be closed")
 	})
 
 	t.Run("ledger check fails", func(t *testing.T) {
@@ -223,6 +278,7 @@ func TestAgentSignReloadLeavesTheLiveCredentialsOnRefusal(t *testing.T) {
 			return errors.New("counter gap")
 		})
 		require.ErrorContains(t, err, "ledger check")
+		testutil.RequireReceive(t, s.agent.nextSession(t), time.Second, "a refused reload closes its prepared session")
 		s.requireLiveCounter(t, 1)
 		require.Same(t, s.initial, s.kesAgentClient)
 	})
@@ -230,10 +286,10 @@ func TestAgentSignReloadLeavesTheLiveCredentialsOnRefusal(t *testing.T) {
 	t.Run("agent certificate for another pool", func(t *testing.T) {
 		t.Parallel()
 		s := newSignModeReloadNode(t, 1)
-		other := newSignModeReloadNode(t, 1)
-		err := s.reloadAgentSignCredentials(
-			0, true, noLedgerCheck, other.opCertCBOR(t, 2),
-		)
+		other := newReloadTestNode(t, 1)
+		otherCert := other.opCertCBOR(t, 2)
+		s.agent.serveCertificate(t, otherCert)
+		err := s.reloadAgentSignCredentials(0, true, noLedgerCheck, otherCert)
 		require.ErrorContains(t, err, "cannot change pool or VRF identity")
 		s.requireLiveCounter(t, 1)
 		require.Same(t, s.initial, s.kesAgentClient)
@@ -268,7 +324,7 @@ func TestAgentSignReloadRefusesAChangedVRFKey(t *testing.T) {
 		err := s.reloadAgentSignCredentials(0, true, noLedgerCheck, nil)
 		require.ErrorContains(t, err, "VRF key file no longer matches")
 		require.NotErrorIs(t, err, errCredentialsUnchanged)
-		require.Empty(t, s.builtClients())
+		s.requireNoReloadAdmission(t)
 		s.requireLiveCounter(t, 1)
 	})
 
@@ -278,8 +334,7 @@ func TestAgentSignReloadRefusesAChangedVRFKey(t *testing.T) {
 		s.rotateTo(t, 2, nil)
 		writeFreshVRFKey(t, s.config.shelleyVRFKey)
 		require.ErrorContains(t, s.reload(nil), "VRF key file no longer matches")
-		require.Empty(t, s.builtClients(),
-			"a VRF change must be refused before the agent is contacted")
+		s.requireNoReloadAdmission(t)
 		s.requireLiveCounter(t, 1)
 		require.Same(t, s.initial, s.kesAgentClient)
 	})
@@ -294,28 +349,22 @@ func TestAgentSignReloadContactsTheAgentOutsideTheLifecycleGates(t *testing.T) {
 	started := newStartupCleanupProducerNodeWithGenesisStart(t, &start)
 	s := newSignModeReloadNode(t, 1)
 	s.ledgerState = started.ledgerState
-	gateFree := false
-	s.onPrepare = func() {
-		if s.liveLifecycleMu.TryLock() {
-			gateFree = true
-			s.liveLifecycleMu.Unlock()
-		}
-	}
+	gate := s.agent.observeGate(s.Node)
 	s.rotateTo(t, 2, nil)
 
 	require.NoError(t, s.reloadCredentials(reloadTriggerSignal, nil))
 
 	s.requireLiveCounter(t, 2)
-	built := s.builtClients()
-	require.Len(t, built, 1)
-	require.Same(t, built[0], s.kesAgentClient)
-	require.True(t, gateFree,
+	s.requireInstalledClient(t, s.kesAgentClient, 1)
+	require.True(t, testutil.RequireReceive(t, gate, time.Second, "gate state during admission"),
 		"the agent must be checked before the lifecycle gates are taken")
 }
 
 func TestReloadInServeKeyModeIsRefused(t *testing.T) {
 	t.Parallel()
 	s := newSignModeReloadNode(t, 1)
+	s.config.shelleyKESAgentAddress = ""
+	s.config.shelleyKESAgentSocket = "/run/kes-agent.sock"
 	s.config.shelleyKESAgentMode = kesagent.ModeServeKey
 	s.rotateTo(t, 2, nil)
 	require.ErrorContains(t, s.reload(nil), "serve-key mode")
@@ -325,6 +374,8 @@ func TestReloadInServeKeyModeIsRefused(t *testing.T) {
 func TestKeyWatchIsSkippedInServeKeyMode(t *testing.T) {
 	t.Parallel()
 	s := newSignModeReloadNode(t, 1)
+	s.config.shelleyKESAgentAddress = ""
+	s.config.shelleyKESAgentSocket = "/run/kes-agent.sock"
 	s.config.shelleyKESAgentMode = kesagent.ModeServeKey
 	s.config.shelleyKeyWatchInterval = time.Millisecond
 	s.startKeyReloadLoops(s.credentialWatchBaseline())

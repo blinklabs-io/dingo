@@ -157,6 +157,9 @@ func TestNodeAdapterBlockOutputAndFeesRetainsOutputHistory(t *testing.T) {
 					Hash: id, BlockHash: hash, Valid: valid, Fee: 7,
 					Outputs: []models.Utxo{{TxId: id, Amount: 11}},
 				}
+				if !valid {
+					tx.CollateralFee = 5
+				}
 				if i < 2 {
 					tx.CollateralReturn = &models.Utxo{
 						TxId: fill32(byte(i + 21)), Amount: 19,
@@ -169,12 +172,12 @@ func TestNodeAdapterBlockOutputAndFeesRetainsOutputHistory(t *testing.T) {
 				Outputs: []models.Utxo{{TxId: fill32(40), Amount: 99}},
 			})
 			// Block totals retain produced outputs after they have been spent.
-			_, err := raw.Exec(`UPDATE utxo SET deleted_slot = 100`)
+			_, err := raw.Exec(`INSERT INTO utxo_spend (utxo_id, slot) SELECT id, 100 FROM utxo`)
 			require.NoError(t, err)
 			output, fees, err := adapter.blockOutputAndFees(t.Context(), hash)
 			require.NoError(t, err)
 			require.Equal(t, "41", output)
-			require.Equal(t, "21", fees)
+			require.Equal(t, "17", fees)
 			// Legacy nullable validity is decoded as false by the hydrated path.
 			_, err = raw.Exec(`UPDATE applied_transaction SET valid = NULL
 WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?)`, fill32(2))
@@ -182,7 +185,7 @@ WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?)`, fill32(2))
 			output, fees, err = adapter.blockOutputAndFees(t.Context(), hash)
 			require.NoError(t, err)
 			require.Equal(t, "41", output)
-			require.Equal(t, "21", fees)
+			require.Equal(t, "17", fees)
 			if projected {
 				require.Equal(t, uint64(2), projection.reads.Load())
 				require.Zero(t, legacy.hydratedReads.Load())

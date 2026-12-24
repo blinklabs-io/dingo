@@ -15,6 +15,7 @@
 package mithril
 
 import (
+	"encoding/hex"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -34,7 +35,7 @@ func TestParseVerificationKeyTextEnvelope(t *testing.T) {
 	require.Equal(
 		t,
 		"ce13cd433cdcb3dfb00c04e216956aeb622dcd7f282b03304d9fc9de804723b2",
-		key.RawKeyBytesHex(),
+		hex.EncodeToString(key.RawKeyBytes),
 	)
 }
 
@@ -48,7 +49,7 @@ func TestParseVerificationKeyRawHex(t *testing.T) {
 	require.Equal(
 		t,
 		"ce13cd433cdcb3dfb00c04e216956aeb622dcd7f282b03304d9fc9de804723b2",
-		key.RawKeyBytesHex(),
+		hex.EncodeToString(key.RawKeyBytes),
 	)
 }
 
@@ -70,7 +71,7 @@ func TestParseVerificationKeyMithrilJSONHex(t *testing.T) {
 		t,
 		"ce13cd433cdcb3dfb00c04e216956aeb"+
 			"622dcd7f282b03304d9fc9de804723b2",
-		key.RawKeyBytesHex(),
+		hex.EncodeToString(key.RawKeyBytes),
 	)
 }
 

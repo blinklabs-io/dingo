@@ -18,9 +18,11 @@ import (
 	"context"
 	"errors"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/database"
@@ -313,30 +315,71 @@ func TestLeiosPersistManifestThenCompleteWritesTransactions(t *testing.T) {
 	require.Equal(t, txsRaw, gotTxs)
 }
 
+// withLeiosDrainTestStore runs the shutdown and the real in-memory Leios
+// store in one bubble so the database's write workers share its clock.
+func withLeiosDrainTestStore(
+	t *testing.T,
+	run func(*testing.T, *Ouroboros),
+) {
+	t.Helper()
+	o := newTestOuroborosWithLeiosDB(t)
+	db := o.leiosDatabase()
+	synctest.Test(t, func(t *testing.T) {
+		t.Helper()
+		store, err := leiosdb.Open(leiosdb.Options{})
+		require.NoError(t, err)
+		db.SetLeiosDB(store)
+		t.Cleanup(func() { require.NoError(t, store.Close()) })
+		run(t, o)
+	})
+}
+
+func requireLeiosDrainTimeout(
+	t *testing.T,
+	budget time.Duration,
+	drain func() error,
+) {
+	t.Helper()
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() { done <- drain() }()
+	err := testutil.RequireReceive(
+		t, done, budget+testutil.AsyncWait, "drain did not finish",
+	)
+	require.ErrorIs(t, err, ErrLeiosPersistDrainUnconfirmed)
+	require.Equal(t, budget, time.Since(start))
+}
+
 // The bounded wait in Close covers a write the store never finishes, and Close
 // says so instead of reporting a clean shutdown.
-// Not t.Parallel: swaps the package-level leiosPersistShutdownDrainTimeout.
 func TestCloseReportsUnconfirmedLeiosPersistWrite(t *testing.T) {
-	origTimeout := leiosPersistShutdownDrainTimeout
-	leiosPersistShutdownDrainTimeout = 20 * time.Millisecond
-	t.Cleanup(func() { leiosPersistShutdownDrainTimeout = origTimeout })
+	t.Parallel()
 
-	o := newTestOuroborosWithLeiosDB(t)
-	entered, release := blockLeiosStoreWrites(t, o.leiosDatabase())
-	point, raw, data := leiosPersistTestEntry(t, 50, 1, 4)
-	written := make(chan error, 1)
-	go func() {
-		_, err := o.persistLeiosEndorserBlock(point, raw, data)
-		written <- err
-	}()
-	testutil.RequireReceive(t, entered, 5*time.Second, "write did not start")
+	withLeiosDrainTestStore(t, func(t *testing.T, o *Ouroboros) {
+		db := o.leiosDatabase()
+		entered, release := blockLeiosStoreWrites(t, db)
+		defer release()
+		point, raw, data := leiosPersistTestEntry(t, 50, 1, 4)
+		written := make(chan error, 1)
+		go func() {
+			_, err := o.persistLeiosEndorserBlock(point, raw, data)
+			written <- err
+		}()
+		testutil.RequireReceive(t, entered, testutil.AsyncWait, "write did not start")
 
-	require.ErrorIs(t, o.Close(), ErrLeiosPersistDrainUnconfirmed)
-	release()
-	require.NoError(t, testutil.RequireReceive(
-		t, written, 5*time.Second, "write did not finish",
-	))
-	require.NoError(t, o.Close())
+		requireLeiosDrainTimeout(
+			t, leiosPersistShutdownDrainTimeout, o.Close,
+		)
+
+		release()
+		require.NoError(t, testutil.RequireReceive(
+			t, written, testutil.AsyncWait, "write did not finish",
+		))
+		require.NoError(t, o.Close())
+		persisted, err := db.GetLeiosEBManifest(point.Hash, point.Slot)
+		require.NoError(t, err)
+		require.Equal(t, []byte(raw), persisted)
+	})
 }
 
 func TestClosePreventsLeiosPersistence(t *testing.T) {
@@ -357,38 +400,38 @@ func TestClosePreventsLeiosPersistence(t *testing.T) {
 	})
 
 	t.Run("write in flight before close", func(t *testing.T) {
-		o := newTestOuroborosWithLeiosDB(t)
-		db := o.leiosDatabase()
-		entered, release := blockLeiosStoreWrites(t, db)
-		point, blockRaw, data := leiosPersistTestEntry(t, 1, 1, 4)
-		written := make(chan error, 1)
-		go func() {
-			_, err := o.persistLeiosEndorserBlock(point, blockRaw, data)
-			written <- err
-		}()
-		testutil.RequireReceive(
-			t,
-			entered,
-			5*time.Second,
-			"write did not start",
-		)
+		// The bubble's clock stands still while the write is blocked, so
+		// Close cannot reach its drain timeout, and synctest.Wait shows Close
+		// parked behind the write rather than merely not finished yet.
+		withLeiosDrainTestStore(t, func(t *testing.T, o *Ouroboros) {
+			db := o.leiosDatabase()
+			entered, release := blockLeiosStoreWrites(t, db)
+			point, blockRaw, data := leiosPersistTestEntry(t, 1, 1, 4)
+			written := make(chan error, 1)
+			go func() {
+				_, err := o.persistLeiosEndorserBlock(point, blockRaw, data)
+				written <- err
+			}()
+			testutil.RequireReceive(
+				t, entered, testutil.AsyncWait, "write did not start",
+			)
 
-		closeDone := make(chan error, 1)
-		go func() { closeDone <- o.Close() }()
-		testutil.RequireNoReceive(
-			t, closeDone, 50*time.Millisecond,
-			"Close returned while a write was in flight",
-		)
-		release()
-		require.NoError(t, testutil.RequireReceive(
-			t, closeDone, 5*time.Second, "Close did not finish",
-		))
-		require.NoError(t, testutil.RequireReceive(
-			t, written, 5*time.Second, "write did not finish",
-		))
-		got, err := db.GetLeiosEBManifest(point.Hash, point.Slot)
-		require.NoError(t, err)
-		require.Equal(t, []byte(blockRaw), got)
+			closeDone := make(chan error, 1)
+			go func() { closeDone <- o.Close() }()
+			synctest.Wait()
+			require.Empty(t, closeDone,
+				"Close returned while a write was in flight")
+			release()
+			require.NoError(t, testutil.RequireReceive(
+				t, closeDone, testutil.AsyncWait, "Close did not finish",
+			))
+			require.NoError(t, testutil.RequireReceive(
+				t, written, testutil.AsyncWait, "write did not finish",
+			))
+			got, err := db.GetLeiosEBManifest(point.Hash, point.Slot)
+			require.NoError(t, err)
+			require.Equal(t, []byte(blockRaw), got)
+		})
 	})
 }
 
@@ -445,37 +488,38 @@ func TestLeiosPersistenceGCStopCancelsWorkerContextSynchronously(t *testing.T) {
 
 func TestLeiosPersistPauseWaitsForInFlightWrite(t *testing.T) {
 	t.Parallel()
-	o := newTestOuroborosWithLeiosDB(t)
-	db := o.leiosDatabase()
-	entered, release := blockLeiosStoreWrites(t, db)
-	point, raw, data := leiosPersistTestEntry(t, 71, 4, 512)
-	written := make(chan error, 1)
-	go func() {
-		_, err := o.persistLeiosEndorserBlock(point, raw, data)
-		written <- err
-	}()
-	testutil.RequireReceive(t, entered, 5*time.Second, "write did not start")
+	// As in TestClosePreventsLeiosPersistence, the bubble keeps the drain
+	// timeout from firing and synctest.Wait shows the pause parked.
+	withLeiosDrainTestStore(t, func(t *testing.T, o *Ouroboros) {
+		db := o.leiosDatabase()
+		entered, release := blockLeiosStoreWrites(t, db)
+		point, raw, data := leiosPersistTestEntry(t, 71, 1, 4)
+		written := make(chan error, 1)
+		go func() {
+			_, err := o.persistLeiosEndorserBlock(point, raw, data)
+			written <- err
+		}()
+		testutil.RequireReceive(t, entered, testutil.AsyncWait, "write did not start")
 
-	paused := make(chan error, 1)
-	go func() { paused <- o.PauseLeiosPersistWriterForLiveLifecycleOp() }()
-	testutil.RequireNoReceive(
-		t, paused, 50*time.Millisecond,
-		"pause returned while a write was in flight",
-	)
-	release()
-	require.NoError(t, testutil.RequireReceive(
-		t, written, 5*time.Second, "write did not finish",
-	))
-	require.NoError(t, testutil.RequireReceive(
-		t, paused, 5*time.Second, "pause did not finish",
-	))
-	manifest, err := db.GetLeiosEBManifest(point.Hash, point.Slot)
-	require.NoError(t, err)
-	require.Equal(t, []byte(raw), manifest)
+		paused := make(chan error, 1)
+		go func() { paused <- o.PauseLeiosPersistWriterForLiveLifecycleOp() }()
+		synctest.Wait()
+		require.Empty(t, paused, "pause returned while a write was in flight")
+		release()
+		require.NoError(t, testutil.RequireReceive(
+			t, written, testutil.AsyncWait, "write did not finish",
+		))
+		require.NoError(t, testutil.RequireReceive(
+			t, paused, testutil.AsyncWait, "pause did not finish",
+		))
+		manifest, err := db.GetLeiosEBManifest(point.Hash, point.Slot)
+		require.NoError(t, err)
+		require.Equal(t, []byte(raw), manifest)
 
-	nextPoint, nextRaw, nextData := leiosPersistTestEntry(t, 72, 4, 512)
-	_, err = o.persistLeiosEndorserBlock(nextPoint, nextRaw, nextData)
-	require.ErrorIs(t, err, errLeiosPersistStopped)
+		nextPoint, nextRaw, nextData := leiosPersistTestEntry(t, 72, 1, 4)
+		_, err = o.persistLeiosEndorserBlock(nextPoint, nextRaw, nextData)
+		require.ErrorIs(t, err, errLeiosPersistStopped)
+	})
 }
 
 // A live Restore/Truncate pauses persistence and then discards this
@@ -519,41 +563,42 @@ func TestLeiosPersistPauseForLiveLifecycleOpRefusesWritesForGood(
 // A pause that cannot confirm an in-flight write must leave persistence
 // stopped: the caller escalates to a supervised restart, and a write accepted
 // meanwhile could land in a store that is about to be closed or replaced.
-// Not t.Parallel: swaps the package-level leiosPersistShutdownDrainTimeout.
 func TestLeiosPersistPauseForLiveLifecycleOpFailsClosedOnUnconfirmedDrain(
 	t *testing.T,
 ) {
-	origTimeout := leiosPersistShutdownDrainTimeout
-	leiosPersistShutdownDrainTimeout = 20 * time.Millisecond
-	t.Cleanup(func() { leiosPersistShutdownDrainTimeout = origTimeout })
+	t.Parallel()
 
-	o := newTestOuroborosWithLeiosDB(t)
-	db := o.leiosDatabase()
-	entered, release := blockLeiosStoreWrites(t, db)
-	point, raw, data := leiosPersistTestEntry(t, 30, 1, 4)
-	written := make(chan error, 1)
-	go func() {
-		_, err := o.persistLeiosEndorserBlock(point, raw, data)
-		written <- err
-	}()
-	testutil.RequireReceive(t, entered, 5*time.Second, "write did not start")
+	withLeiosDrainTestStore(t, func(t *testing.T, o *Ouroboros) {
+		db := o.leiosDatabase()
+		entered, release := blockLeiosStoreWrites(t, db)
+		defer release()
+		point, raw, data := leiosPersistTestEntry(t, 30, 1, 4)
+		written := make(chan error, 1)
+		go func() {
+			_, err := o.persistLeiosEndorserBlock(point, raw, data)
+			written <- err
+		}()
+		testutil.RequireReceive(t, entered, testutil.AsyncWait, "write did not start")
 
-	require.ErrorIs(
-		t,
-		o.PauseLeiosPersistWriterForLiveLifecycleOp(),
-		ErrLeiosPersistDrainUnconfirmed,
-	)
-	next, nextRaw, nextData := leiosPersistTestEntry(t, 31, 1, 4)
-	_, err := o.persistLeiosEndorserBlock(next, nextRaw, nextData)
-	require.ErrorIs(t, err, errLeiosPersistStopped)
+		requireLeiosDrainTimeout(
+			t, leiosPersistShutdownDrainTimeout, o.PauseLeiosPersistWriterForLiveLifecycleOp,
+		)
 
-	release()
-	require.NoError(t, testutil.RequireReceive(
-		t, written, 5*time.Second, "write did not finish",
-	))
-	require.NoError(t, o.PauseLeiosPersistWriterForLiveLifecycleOp())
-	_, err = o.persistLeiosEndorserBlock(next, nextRaw, nextData)
-	require.ErrorIs(t, err, errLeiosPersistStopped)
+		next, nextRaw, nextData := leiosPersistTestEntry(t, 31, 1, 4)
+		_, err := o.persistLeiosEndorserBlock(next, nextRaw, nextData)
+		require.ErrorIs(t, err, errLeiosPersistStopped)
+
+		release()
+		require.NoError(t, testutil.RequireReceive(
+			t, written, testutil.AsyncWait, "write did not finish",
+		))
+		require.NoError(t, o.PauseLeiosPersistWriterForLiveLifecycleOp())
+		_, err = o.persistLeiosEndorserBlock(next, nextRaw, nextData)
+		require.ErrorIs(t, err, errLeiosPersistStopped)
+		persisted, err := db.GetLeiosEBManifest(point.Hash, point.Slot)
+		require.NoError(t, err)
+		require.Equal(t, []byte(raw), persisted)
+	})
 }
 
 func TestLeiosPersistPauseAfterConcurrentWrites(t *testing.T) {
@@ -634,7 +679,7 @@ func TestLeiosPersistenceWriterRunsDuringSlowGCScan(t *testing.T) {
 
 	o.startLeiosPersistenceGC(0, false)
 	testutil.RequireReceive(
-		t, started, time.Second, "GC did not begin its max-slot scan",
+		t, started, testutil.AsyncWait, "GC did not begin its max-slot scan",
 	)
 
 	point, blockRaw, data := leiosPersistTestEntry(t, 40, 1, 4)
@@ -644,7 +689,7 @@ func TestLeiosPersistenceWriterRunsDuringSlowGCScan(t *testing.T) {
 		written <- err
 	}()
 	require.NoError(t, testutil.RequireReceive(
-		t, written, time.Second,
+		t, written, testutil.AsyncWait,
 		"persistence write stalled behind the GC's slow scan",
 	))
 	_, err := db.GetLeiosEBManifest(point.Hash, point.Slot)
@@ -689,7 +734,7 @@ func TestLeiosPersistSignalsCollectionAfterPersist(t *testing.T) {
 	require.NoError(t, err)
 
 	testutil.RequireReceive(
-		t, o.leiosGCSignal, 2*time.Second,
+		t, o.leiosGCSignal, testutil.AsyncWait,
 		"collection must be signalled after an endorser block persists",
 	)
 }
@@ -912,23 +957,43 @@ func TestLeiosPersistTwoOccurrencesOfSameHashPersistIndependently(
 	require.Equal(t, txs2, gotTxs2)
 }
 
-// Not t.Parallel: swaps the package-global leiosPersistShutdownDrainTimeout.
 func TestCloseReportsUnconfirmedLeiosPersistenceGCDrain(t *testing.T) {
-	o := newTestOuroborosWithLeiosDB(t)
+	t.Parallel()
 
-	originalTimeout := leiosPersistShutdownDrainTimeout
-	leiosPersistShutdownDrainTimeout = 10 * time.Millisecond
-	t.Cleanup(func() { leiosPersistShutdownDrainTimeout = originalTimeout })
+	withLeiosDrainTestStore(t, func(t *testing.T, o *Ouroboros) {
+		db := o.leiosDatabase()
+		o.config.LeiosPersistenceRetentionSlots = 10
+		point, raw := testLeiosEndorserBlockRawWithRefs(t, 30, 1)
+		require.NoError(t, db.SetLeiosEB(point.Slot, point.Hash, raw, nil))
 
-	o.leiosPersistGCMu.Lock()
-	o.leiosPersistGCStop = make(chan struct{})
-	o.leiosPersistGCDone = make(chan struct{})
-	o.leiosPersistGCMu.Unlock()
-	o.leiosPersistGCStarted.Store(true)
+		entered := make(chan struct{})
+		gate := make(chan struct{})
+		var once sync.Once
+		release := func() { once.Do(func() { close(gate) }) }
+		defer release()
+		var base leiosdb.Store
+		base = hookLeiosStore(t, db, &leiosStoreHooks{
+			maxSlot: func() (uint64, bool, error) {
+				close(entered)
+				<-gate
+				return base.MaxSlot()
+			},
+		})
+		o.startLeiosPersistenceGC(0, false)
+		testutil.RequireReceive(t, entered, testutil.AsyncWait, "GC did not start")
 
-	require.ErrorIs(t, o.Close(), ErrLeiosPersistDrainUnconfirmed)
-	close(o.leiosPersistGCDone)
-	require.NoError(t, o.Close())
+		requireLeiosDrainTimeout(
+			t, leiosPersistShutdownDrainTimeout, o.Close,
+		)
+		require.True(t, o.leiosPersistGCStarted.Load())
+
+		release()
+		require.NoError(t, o.Close())
+		require.False(t, o.leiosPersistGCStarted.Load())
+		persisted, err := db.GetLeiosEBManifest(point.Hash, point.Slot)
+		require.NoError(t, err)
+		require.Equal(t, []byte(raw), persisted)
+	})
 }
 
 func TestLeiosPersistenceLifecycleOperationsSerialize(t *testing.T) {
@@ -961,34 +1026,63 @@ func TestLeiosPersistenceLifecycleOperationsSerialize(t *testing.T) {
 	<-closeReady
 	<-pauseReady
 	close(start)
-	runtime.Gosched()
 
-	select {
-	case err := <-closeDone:
-		t.Fatalf("Close bypassed the persistence lifecycle lock: %v", err)
-	case err := <-pauseDone:
-		t.Fatalf("Pause bypassed the persistence lifecycle lock: %v", err)
-	case <-time.After(20 * time.Millisecond):
-	}
+	// Both are parked on the lock this test holds, or one returned without
+	// taking it. Either ends the wait; only the second leaves a result.
+	const creator = "ouroboros.TestLeiosPersistenceLifecycleOperationsSerialize"
+	testutil.WaitForCondition(t, func() bool {
+		if len(closeDone) > 0 || len(pauseDone) > 0 {
+			return true
+		}
+		return goroutineParkedOnLock(creator, "(*Ouroboros).close(") &&
+			goroutineParkedOnLock(
+				creator,
+				"(*Ouroboros).PauseLeiosPersistWriterForLiveLifecycleOp(",
+			)
+	}, testutil.AsyncWait, "Close and Pause did not reach the lifecycle lock")
+	require.Empty(t, closeDone,
+		"Close bypassed the persistence lifecycle lock")
+	require.Empty(t, pauseDone,
+		"Pause bypassed the persistence lifecycle lock")
 
 	o.leiosPersistLifecycleMu.Unlock()
 	locked = false
-	select {
-	case err := <-closeDone:
-		require.NoError(t, err)
-	case <-time.After(5 * time.Second):
-		t.Fatal(
-			"Close did not finish after the persistence lifecycle lock was released",
-		)
+	require.NoError(t, testutil.RequireReceive(
+		t, closeDone, testutil.AsyncWait,
+		"Close did not finish after the persistence lifecycle lock was released",
+	))
+	require.NoError(t, testutil.RequireReceive(
+		t, pauseDone, testutil.AsyncWait,
+		"Pause did not finish after the persistence lifecycle lock was released",
+	))
+}
+
+// goroutineParkedOnLock reports whether a goroutine started by the test
+// function creator is parked acquiring a sync.Mutex or sync.RWMutex with frame
+// on its stack. The runtime records the wait reason only once the goroutine
+// has queued on the lock, so a match proves it is blocked there.
+func goroutineParkedOnLock(creator, frame string) bool {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
 	}
-	select {
-	case err := <-pauseDone:
-		require.NoError(t, err)
-	case <-time.After(5 * time.Second):
-		t.Fatal(
-			"Pause did not finish after the persistence lifecycle lock was released",
-		)
+	for g := range strings.SplitSeq(string(buf), "\n\n") {
+		header, _, _ := strings.Cut(g, "\n")
+		if !strings.Contains(header, "[sync.Mutex.Lock") &&
+			!strings.Contains(header, "[sync.RWMutex.Lock") {
+			continue
+		}
+		if strings.Contains(g, frame) &&
+			strings.Contains(g, "created by github.com/blinklabs-io/dingo/"+creator+" ") {
+			return true
+		}
 	}
+	return false
 }
 
 func TestLeiosPersistenceConstructorStartsGC(t *testing.T) {
@@ -1016,7 +1110,7 @@ func TestLeiosPersistenceConstructorStartsGC(t *testing.T) {
 	require.Eventually(t, func() bool {
 		_, err := db.GetLeiosEBManifest(old.Hash, old.Slot)
 		return errors.Is(err, databaseTypes.ErrBlobKeyNotFound)
-	}, time.Second, time.Millisecond)
+	}, testutil.AsyncWait, time.Millisecond)
 	_, err := db.GetLeiosEBManifest(latest.Hash, latest.Slot)
 	require.NoError(t, err)
 }
@@ -1048,7 +1142,7 @@ func TestCloseDoesNotDeadlockOnHandlerRegisteringWrite(t *testing.T) {
 		leiosPersistTestEventType,
 		event.NewEvent(leiosPersistTestEventType, nil),
 	)
-	testutil.RequireReceive(t, entered, 5*time.Second, "handler did not start")
+	testutil.RequireReceive(t, entered, testutil.AsyncWait, "handler did not start")
 
 	closeDone := make(chan error, 1)
 	go func() { closeDone <- o.Close() }()
@@ -1058,47 +1152,52 @@ func TestCloseDoesNotDeadlockOnHandlerRegisteringWrite(t *testing.T) {
 		o.leiosPersistMu.Lock()
 		defer o.leiosPersistMu.Unlock()
 		return o.leiosPersistClosed
-	}, 5*time.Second, "Close did not start")
+	}, testutil.AsyncWait, "Close did not start")
 	release()
 
 	require.NoError(t, testutil.RequireReceive(
-		t, closeDone, 5*time.Second, "Close deadlocked on an in-flight handler",
+		t, closeDone, testutil.AsyncWait, "Close deadlocked on an in-flight handler",
 	))
 	require.ErrorIs(t, testutil.RequireReceive(
-		t, writeErr, 5*time.Second, "handler did not finish",
+		t, writeErr, testutil.AsyncWait, "handler did not finish",
 	), errLeiosPersistStopped)
 }
 
-// A handler stuck in a store write must not hang Close past the drain bound.
-// Not t.Parallel: swaps the package-level leiosPersistShutdownDrainTimeout.
+// Shutdown bounds both the handler wait and the subsequent write drain.
 func TestCloseBoundsHandlerStuckInPersistWrite(t *testing.T) {
-	origTimeout := leiosPersistShutdownDrainTimeout
-	leiosPersistShutdownDrainTimeout = 50 * time.Millisecond
-	t.Cleanup(func() { leiosPersistShutdownDrainTimeout = origTimeout })
+	t.Parallel()
 
-	o := newTestOuroborosWithLeiosDB(t)
-	bus := newWiringTestEventBus(t)
-	o.eventBus = bus
-	entered, release := blockLeiosStoreWrites(t, o.leiosDatabase())
-	point, raw, data := leiosPersistTestEntry(t, 61, 1, 4)
-	handlerDone := make(chan struct{})
-	o.subscribeTracked(leiosPersistTestEventType, func(event.Event) {
-		defer close(handlerDone)
-		_, _ = o.persistLeiosEndorserBlock(point, raw, data)
+	withLeiosDrainTestStore(t, func(t *testing.T, o *Ouroboros) {
+		db := o.leiosDatabase()
+		bus := newWiringTestEventBus(t)
+		o.eventBus = bus
+		entered, release := blockLeiosStoreWrites(t, db)
+		defer release()
+		point, raw, data := leiosPersistTestEntry(t, 61, 1, 4)
+		handlerDone := make(chan struct{})
+		var writeErr error
+		o.subscribeTracked(leiosPersistTestEventType, func(event.Event) {
+			defer close(handlerDone)
+			_, writeErr = o.persistLeiosEndorserBlock(point, raw, data)
+		})
+		bus.Publish(
+			leiosPersistTestEventType,
+			event.NewEvent(leiosPersistTestEventType, nil),
+		)
+		testutil.RequireReceive(t, entered, testutil.AsyncWait, "write did not start")
+
+		requireLeiosDrainTimeout(
+			t, 2*leiosPersistShutdownDrainTimeout, o.Close,
+		)
+
+		release()
+		testutil.RequireReceive(
+			t, handlerDone, testutil.AsyncWait, "handler did not finish",
+		)
+		require.NoError(t, writeErr)
+		require.NoError(t, o.Close())
+		persisted, err := db.GetLeiosEBManifest(point.Hash, point.Slot)
+		require.NoError(t, err)
+		require.Equal(t, []byte(raw), persisted)
 	})
-	bus.Publish(
-		leiosPersistTestEventType,
-		event.NewEvent(leiosPersistTestEventType, nil),
-	)
-	testutil.RequireReceive(t, entered, 5*time.Second, "write did not start")
-
-	closeDone := make(chan error, 1)
-	go func() { closeDone <- o.Close() }()
-	require.ErrorIs(t, testutil.RequireReceive(
-		t, closeDone, 5*time.Second, "Close hung on a stuck handler",
-	), ErrLeiosPersistDrainUnconfirmed)
-	release()
-	testutil.RequireReceive(
-		t, handlerDone, 5*time.Second, "handler did not finish",
-	)
 }

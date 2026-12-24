@@ -16,22 +16,27 @@ package badgerutxo_test
 
 import (
 	"bytes"
-	"errors"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb/badgerutxo"
 	"github.com/stretchr/testify/require"
 )
 
+const familyMemtable = 8 << 20
+
 // smallTxnStore is a store with an 8 MiB memtable, whose Badger
 // transactions hold far fewer entries than the batches below write.
 func smallTxnStore(t *testing.T) *badgerutxo.Store {
 	t.Helper()
-	s, err := badgerutxo.Open(
-		t.TempDir(), badgerutxo.WithMemTableSize(8<<20),
-	)
-	require.NoError(t, err)
+	s := openFamilyStore(t, t.TempDir())
 	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	return s
+}
+
+func openFamilyStore(t *testing.T, dir string) *badgerutxo.Store {
+	t.Helper()
+	s, err := badgerutxo.Open(dir, badgerutxo.WithMemTableSize(familyMemtable))
+	require.NoError(t, err)
 	return s
 }
 
@@ -143,12 +148,7 @@ func TestRewardBlockOpsStoppedBetweenTransactionsReplay(t *testing.T) {
 	t.Parallel()
 	for _, withChange := range []bool{true, false} {
 		dir := t.TempDir()
-		openSmall := func() *badgerutxo.Store {
-			s, err := badgerutxo.Open(dir, badgerutxo.WithMemTableSize(8<<20))
-			require.NoError(t, err)
-			return s
-		}
-		s := openSmall()
+		s := openFamilyStore(t, dir)
 		bootstrap(t, s, point(1, 0x01))
 		pool := bytes.Repeat([]byte{0xa1}, 28)
 		ops := []badgerutxo.RewardBlockOp{
@@ -167,17 +167,19 @@ func TestRewardBlockOpsStoppedBetweenTransactionsReplay(t *testing.T) {
 				Point: point(8, 0x08), Added: []badgerutxo.Output{out(2, 0)},
 			}}
 		}
-		errStop := errors.New("stopped")
-		s.SetAfterChunkForTest(func(int) error { return errStop })
-		_, err := s.ApplyLedgerBatch(&tip, batch)
-		require.ErrorIs(t, err, errStop)
 		require.NoError(t, s.Close())
+		crashChunkBatch(t, dir, familyMemtable, 1, &tip, batch)
 
-		s = openSmall()
+		s = openFamilyStore(t, dir)
 		t.Cleanup(func() { require.NoError(t, s.Close()) })
 		mark, failed, err := s.Failed()
 		require.NoError(t, err)
 		require.True(t, failed)
+		requireTip(t, s, point(1, 0x01))
+		partial := readBlockRows(t, s, 1, nil)
+		require.Equal(t, uint64(7), partial.fees)
+		require.Positive(t, partial.total)
+		require.Less(t, partial.total, uint64(familyOps))
 		// As the live set's startup rewinds a failure mark.
 		before, found, err := s.PointBefore(mark)
 		require.NoError(t, err)
@@ -203,7 +205,8 @@ func TestRewardBlockOpsStoppedBetweenTransactionsReplay(t *testing.T) {
 // cannot rewind, nor one that undoes a commit already applied.
 func TestTiplessSnapshotDeleteStoppedLeavesRecoverableMark(t *testing.T) {
 	t.Parallel()
-	s := smallTxnStore(t)
+	dir := t.TempDir()
+	s := openFamilyStore(t, dir)
 	bootstrap(t, s, point(1, 0x01))
 	slot := uint64(2)
 	const pools = 20000
@@ -228,21 +231,19 @@ func TestTiplessSnapshotDeleteStoppedLeavesRecoverableMark(t *testing.T) {
 	}
 	tip := point(slot-1, byte(slot-1))
 
-	errStop := errors.New("stopped")
-	s.SetAfterChunkForTest(func(done int) error {
-		if done > 1 {
-			return errStop
-		}
-		return nil
-	})
-	_, err := s.ApplyLedgerBatch(nil, badgerutxo.LedgerBatch{
+	require.NoError(t, s.Close())
+	crashChunkBatch(t, dir, familyMemtable, 2, nil, badgerutxo.LedgerBatch{
 		SnapshotOps: []badgerutxo.SnapshotOp{{
 			Kind: badgerutxo.SnapshotDeleteBefore,
 			Row:  badgerutxo.SnapshotRow{Epoch: 2},
 		}},
 	})
-	require.ErrorIs(t, err, errStop)
-	s.SetAfterChunkForTest(nil)
+	s = openFamilyStore(t, dir)
+	defer s.Close()
+	partial, err := s.Snapshots(1, "mark", 0)
+	require.NoError(t, err)
+	require.NotEmpty(t, partial)
+	require.Less(t, len(partial), pools)
 
 	mark, failed, err := s.Failed()
 	require.NoError(t, err)
@@ -362,25 +363,22 @@ func TestRewardBlockOpsBeyondOneTransactionFollowRows(t *testing.T) {
 func TestOverBudgetBatchWithoutOpsKeepsRollback(t *testing.T) {
 	t.Parallel()
 	for _, withChange := range []bool{true, false} {
-		s, err := badgerutxo.Open(t.TempDir())
-		require.NoError(t, err)
+		s := chunkedStore(t, t.TempDir())
 		bootstrap(t, s, point(1, 0x01))
 		stale := point(15, 0x0f)
 		tip1 := point(20, 0x14)
-		_, err = s.ApplyLedgerBatch(&tip1, badgerutxo.LedgerBatch{
+		_, err := s.ApplyLedgerBatch(&tip1, badgerutxo.LedgerBatch{
 			Nonces: []badgerutxo.Nonce{{Point: stale, Nonce: []byte{0xaa}}},
 		})
 		require.NoError(t, err)
 
-		const rows = 10
+		const rows = 30
 		puts := make([]badgerutxo.RowPut, 0, rows)
 		for i := range rows {
 			puts = append(puts, badgerutxo.RowPut{
 				Slot: 12, Key: []byte{0xf0, byte(i)}, Value: []byte{1},
 			})
 		}
-		// The rows alone fill the budget; the family estimate adds to them.
-		s.SetBudgetForTest(2*3*rows, 1<<30)
 		rollbackTo := uint64(10)
 		tip := point(12, 0x0c)
 		batch := badgerutxo.LedgerBatch{DeleteNoncesAfter: &rollbackTo, Rows: puts}

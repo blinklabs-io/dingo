@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
@@ -135,86 +136,76 @@ func TestDiffusionOfABurstAcrossThreeNodes(t *testing.T) {
 // the same capacity-to-traffic ratio and the same plateau shape.
 func TestMempoolStaysBoundedAtMainnetSignerScale(t *testing.T) {
 	t.Parallel()
-	const (
-		signers  = 155
-		ttl      = 30 * time.Minute
-		capacity = int64(128) << 20 / 10
-		minBody  = 90
-		maxBody  = 2000
-	)
-	var mu sync.Mutex
-	now := time.Unix(2_000_000_000, 0)
-	clock := func() time.Time {
-		mu.Lock()
-		defer mu.Unlock()
-		return now
-	}
-	advance := func(d time.Duration) {
-		mu.Lock()
-		defer mu.Unlock()
-		now = now.Add(d)
-	}
-	pool := NewMessageMempool(Config{Capacity: capacity, Now: clock})
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			signers  = 155
+			ttl      = 30 * time.Minute
+			capacity = int64(128) << 20 / 10
+			minBody  = 90
+			maxBody  = 2000
+		)
+		pool := NewMessageMempool(Config{Capacity: capacity})
 
-	publish := func(body int, round int) (admitted, full int) {
-		for signer := range signers {
-			prefix := fmt.Sprintf("s%04d-r%04d-", signer, round)
-			payload := prefix + strings.Repeat("x", body-len(prefix))
-			// #nosec G115 -- fixed test timestamp
-			expires := uint32(clock().Add(ttl).Unix())
-			ok, err := pool.Add(newTestMessage([]byte(payload), expires))
-			switch {
-			case err == nil && ok:
-				admitted++
-			case err != nil && assert.ErrorIs(t, err, ErrFull):
-				full++
+		publish := func(body int, round int) (admitted, full int) {
+			for signer := range signers {
+				prefix := fmt.Sprintf("s%04d-r%04d-", signer, round)
+				payload := prefix + strings.Repeat("x", body-len(prefix))
+				// #nosec G115 -- fixed test timestamp
+				expires := uint32(time.Now().Add(ttl).Unix())
+				ok, err := pool.Add(newTestMessage([]byte(payload), expires))
+				switch {
+				case err == nil && ok:
+					admitted++
+				case err != nil && assert.ErrorIs(t, err, ErrFull):
+					full++
+				}
+				require.LessOrEqual(t, pool.SizeBytes(), capacity)
 			}
-			require.LessOrEqual(t, pool.SizeBytes(), capacity)
+			return admitted, full
 		}
-		return admitted, full
-	}
 
-	// Every signer publishes once a minute for two TTL windows at the
-	// smallest body, expiring as it goes: the pool plateaus at one TTL's
-	// worth of traffic rather than growing with time.
-	var peak int
-	for round := range 60 {
-		admitted, full := publish(minBody, round)
-		require.Equal(t, signers, admitted)
-		require.Zero(t, full)
-		advance(time.Minute)
+		// Every signer publishes once a minute for two TTL windows at the
+		// smallest body, expiring as it goes: the pool plateaus at one TTL's
+		// worth of traffic rather than growing with time.
+		var peak int
+		for round := range 60 {
+			admitted, full := publish(minBody, round)
+			require.Equal(t, signers, admitted)
+			require.Zero(t, full)
+			time.Sleep(time.Minute)
+			pool.removeExpired()
+			peak = max(peak, pool.Len())
+		}
+		t.Logf("one message a minute at %d bytes: peak %d messages, %d bytes",
+			minBody, peak, pool.SizeBytes())
+		// A message expires once its expiry is reached (expiresAt <= now), as in
+		// dmq-node's mempool, so the round published a full TTL earlier is gone
+		// when the peak is taken.
+		assert.Equal(t, signers*(int(ttl/time.Minute)-1), peak)
+
+		time.Sleep(ttl + time.Minute)
 		pool.removeExpired()
-		peak = max(peak, pool.Len())
-	}
-	t.Logf("one message a minute at %d bytes: peak %d messages, %d bytes",
-		minBody, peak, pool.SizeBytes())
-	// A message expires once its expiry is reached (expiresAt <= now), as in
-	// dmq-node's mempool, so the round published a full TTL earlier is gone
-	// when the peak is taken.
-	assert.Equal(t, signers*(int(ttl/time.Minute)-1), peak)
+		require.Zero(t, pool.Len())
+		require.Zero(t, pool.SizeBytes())
 
-	advance(ttl + time.Minute)
-	pool.removeExpired()
-	require.Zero(t, pool.Len())
-	require.Zero(t, pool.SizeBytes())
+		// At the largest body the plateau is about 12.2 MB of CBOR-encoded
+		// messages (the body plus its envelope), which fits in the 12.8 MiB
+		// capacity with a small margin, so nothing is refused.
+		var refused int
+		for round := range 30 {
+			_, full := publish(maxBody, round)
+			refused += full
+			time.Sleep(time.Minute)
+			pool.removeExpired()
+		}
+		t.Logf("one message a minute at %d bytes: %d refused, %d bytes held",
+			maxBody, refused, pool.SizeBytes())
+		assert.Zero(t, refused)
+		assert.LessOrEqual(t, pool.SizeBytes(), capacity)
 
-	// At the largest body the plateau is about 12.2 MB of CBOR-encoded
-	// messages (the body plus its envelope), which fits in the 12.8 MiB
-	// capacity with a small margin, so nothing is refused.
-	var refused int
-	for round := range 30 {
-		_, full := publish(maxBody, round)
-		refused += full
-		advance(time.Minute)
+		time.Sleep(ttl + time.Minute)
 		pool.removeExpired()
-	}
-	t.Logf("one message a minute at %d bytes: %d refused, %d bytes held",
-		maxBody, refused, pool.SizeBytes())
-	assert.Zero(t, refused)
-	assert.LessOrEqual(t, pool.SizeBytes(), capacity)
-
-	advance(ttl + time.Minute)
-	pool.removeExpired()
-	assert.Zero(t, pool.Len())
-	assert.Zero(t, pool.SizeBytes())
+		assert.Zero(t, pool.Len())
+		assert.Zero(t, pool.SizeBytes())
+	})
 }

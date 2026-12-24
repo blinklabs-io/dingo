@@ -168,10 +168,10 @@ func newBlockfetchPeerWithOpts(
 	cfg := blockfetchConfig(opts...)
 	client := oblockfetch.NewClient(
 		protocol.ProtocolOptions{
-			ConnectionId: gconnection.ConnectionId{
-				LocalAddr:  clientConn.LocalAddr(),
-				RemoteAddr: clientConn.RemoteAddr(),
-			},
+			ConnectionId: gconnection.NewConnectionId(
+				clientConn.LocalAddr(),
+				clientConn.RemoteAddr(),
+			),
 			ErrorChan: errChan,
 			Muxer:     m,
 			Mode:      protocol.ProtocolModeNodeToNode,
@@ -548,4 +548,20 @@ func TestMusashiDispatchEraAgreement(t *testing.T) {
 			require.Equal(t, header.Hash().String(), block.Hash().String())
 		})
 	}
+}
+
+func TestMusashiHistoricalHeaderIdentityUsesFullCborHash(t *testing.T) {
+	raw := readHexFixture(t, musashiType7HeaderFixture)
+	header, err := dijkstra.NewDijkstraBlockHeaderFromCbor(raw)
+	require.NoError(t, err)
+
+	selected := dijkstraHeaderWithHashEncoding(
+		header,
+		gcommon.DijkstraHeaderHashFullCbor,
+	)
+	require.Equal(t, header.LegacyHash(), selected.Hash())
+	require.NotEqual(t, header.Hash(), selected.Hash())
+	underlying, ok := underlyingDijkstraHeader(selected)
+	require.True(t, ok)
+	require.Same(t, header, underlying)
 }

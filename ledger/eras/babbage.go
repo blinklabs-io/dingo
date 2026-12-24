@@ -205,7 +205,7 @@ func ValidateTxBabbage(
 	pp lcommon.ProtocolParameters,
 ) error {
 	tmpPparams, ok := pp.(*babbage.BabbageProtocolParameters)
-	if !ok {
+	if !ok || tmpPparams == nil {
 		return ErrIncompatibleProtocolParams
 	}
 	normalizedTx, err := normalizeScriptDataHashCbor(tx)
@@ -215,7 +215,10 @@ func ValidateTxBabbage(
 	tx = normalizedTx
 	errs := []error{}
 	for _, validationRule := range babbageUtxoValidationRules {
-		err = validationRule.validationFunc(tx, slot, ls, pp)
+		err = preConwayRuleFailureDetail(
+			validationRule.validationFunc(tx, slot, ls, pp),
+			tx, slot, ls, pp,
+		)
 		if err != nil {
 			errs = append(
 				errs,
@@ -224,7 +227,7 @@ func ValidateTxBabbage(
 		}
 	}
 	if len(errs) > 0 {
-		return errors.Join(errs...)
+		return errors.Join(preConwayCollectFailures(errs)...)
 	}
 	// Core Babbage transaction validity checks are covered by
 	// babbageUtxoValidationRules, whose size and fee rules use TxSizeForFee.
@@ -232,6 +235,23 @@ func ValidateTxBabbage(
 	// compatibility.
 	if shouldSkipPhase2Validation(ls) {
 		return nil
+	}
+	// Collection looks up every script's cost model before it builds the
+	// script's context or evaluates any script (Alonzo/Plutus/Evaluate.hs,
+	// collectPlutusScriptsWithContext), so a PlutusV2 script under the
+	// synthetic cost model reports NoCostModel even when its context, or
+	// an earlier script's evaluation, would fail.
+	if syntheticV2CostModelInEffect(ls) {
+		failure, ok := babbageCollectFailure(
+			ErrNoCostModelForPlutusV2,
+			tx,
+			ls,
+			tmpPparams.ProtocolMajor,
+		)
+		noCostModel, isNoCostModel := errors.AsType[*NoCostModelError](failure)
+		if ok && isNoCostModel {
+			return noCostModel
+		}
 	}
 	// Resolve inputs
 	resolvedInputs := []lcommon.Utxo{}
@@ -293,7 +313,8 @@ func ValidateTxBabbage(
 	if txHasRedeemers(tx) {
 		txInfoV2, err = txInfos.v2()
 		if err != nil {
-			return err
+			// A Byron output fails this context before any PlutusV1 one.
+			return preConwayRuleFailureDetail(err, tx, slot, ls, pp)
 		}
 		txInfoV2Context = script.NewCachedTxInfo(txInfoV2)
 	}
@@ -318,7 +339,7 @@ func ValidateTxBabbage(
 			// per-redeemer TxInfo rebuild).
 			txInfoV1, err := txInfos.v1Context()
 			if err != nil {
-				return err
+				return preConwayRuleFailureDetail(err, tx, slot, ls, pp)
 			}
 			// Get spent UTxO datum
 			var datum data.PlutusData
@@ -343,14 +364,11 @@ func ValidateTxBabbage(
 			if err != nil {
 				return fmt.Errorf("build evaluation context: %w", err)
 			}
-			usedBudgetV1, err := s.Evaluate(
+			_, err = s.Evaluate(
 				datum,
 				redeemer.Data,
 				sc.ToPlutusData(),
-				lcommon.ExUnits{
-					Steps:  tmpPparams.MaxTxExUnits.Steps,
-					Memory: tmpPparams.MaxTxExUnits.Memory,
-				},
+				redeemer.ExUnits,
 				evalContext,
 			)
 			if err != nil {
@@ -360,21 +378,16 @@ func ValidateTxBabbage(
 						ScriptHash: tmpScript.Hash(),
 						Tag:        redeemer.Tag,
 						Index:      redeemer.Index,
-						Err:        err,
-					},
-				)
-			}
-			if usedBudgetV1.Steps > redeemer.ExUnits.Steps || usedBudgetV1.Memory > redeemer.ExUnits.Memory {
-				return validatePlutusOutcome(
-					tx,
-					conway.PlutusScriptFailedError{
-						ScriptHash: tmpScript.Hash(),
-						Tag:        redeemer.Tag,
-						Index:      redeemer.Index,
-						Err: fmt.Errorf(
-							"script exceeded declared budget: used (%d cpu, %d mem), declared (%d cpu, %d mem)",
-							usedBudgetV1.Steps, usedBudgetV1.Memory,
-							redeemer.ExUnits.Steps, redeemer.ExUnits.Memory,
+						Err: newPlutusExecutionFailure(
+							err,
+							tmpPparams.ProtocolMajor,
+							plutusLanguageV1,
+							[]byte(s),
+							legacyPlutusArguments(
+								datum, redeemer.Data, sc.ToPlutusData(),
+							),
+							redeemer.ExUnits,
+							costModel,
 						),
 					},
 				)
@@ -385,10 +398,13 @@ func ValidateTxBabbage(
 			// cost model yet -- see ErrNoCostModelForPlutusV2.
 			syntheticV2 := syntheticV2CostModelInEffect(ls)
 			if syntheticV2 {
-				return fmt.Errorf(
-					"script %s: %w",
-					tmpScript.Hash(),
-					ErrNoCostModelForPlutusV2,
+				return preConwayRuleFailureDetail(
+					fmt.Errorf(
+						"script %s: %w",
+						tmpScript.Hash(),
+						ErrNoCostModelForPlutusV2,
+					),
+					tx, slot, ls, pp,
 				)
 			}
 			// txInfoV2 is already built above (the .Redeemers this loop
@@ -416,14 +432,11 @@ func ValidateTxBabbage(
 			if err != nil {
 				return fmt.Errorf("build evaluation context: %w", err)
 			}
-			usedBudgetV2, err := s.Evaluate(
+			_, err = s.Evaluate(
 				datum,
 				redeemer.Data,
 				sc.ToPlutusData(),
-				lcommon.ExUnits{
-					Steps:  tmpPparams.MaxTxExUnits.Steps,
-					Memory: tmpPparams.MaxTxExUnits.Memory,
-				},
+				redeemer.ExUnits,
 				evalContext,
 			)
 			if err != nil {
@@ -433,21 +446,16 @@ func ValidateTxBabbage(
 						ScriptHash: tmpScript.Hash(),
 						Tag:        redeemer.Tag,
 						Index:      redeemer.Index,
-						Err:        err,
-					},
-				)
-			}
-			if usedBudgetV2.Steps > redeemer.ExUnits.Steps || usedBudgetV2.Memory > redeemer.ExUnits.Memory {
-				return validatePlutusOutcome(
-					tx,
-					conway.PlutusScriptFailedError{
-						ScriptHash: tmpScript.Hash(),
-						Tag:        redeemer.Tag,
-						Index:      redeemer.Index,
-						Err: fmt.Errorf(
-							"script exceeded declared budget: used (%d cpu, %d mem), declared (%d cpu, %d mem)",
-							usedBudgetV2.Steps, usedBudgetV2.Memory,
-							redeemer.ExUnits.Steps, redeemer.ExUnits.Memory,
+						Err: newPlutusExecutionFailure(
+							err,
+							tmpPparams.ProtocolMajor,
+							plutusLanguageV2,
+							[]byte(s),
+							legacyPlutusArguments(
+								datum, redeemer.Data, sc.ToPlutusData(),
+							),
+							redeemer.ExUnits,
+							costModel,
 						),
 					},
 				)
@@ -549,48 +557,75 @@ func EvaluateTxBabbage(
 	// Evaluate scripts
 	var retTotalExUnits lcommon.ExUnits
 	retRedeemerExUnits := make(map[lcommon.RedeemerKey]lcommon.ExUnits)
-	var err error
-	var txInfoV2 script.TxInfoV2
+	// Like cardano-node, a failed redeemer does not stop the others, so the
+	// caller learns every failure and every redeemer that did evaluate.
+	var failures redeemerFailures
 	txInfos := newTxInfoCache(
 		ls,
 		tx,
 		slices.Concat(resolvedInputs, resolvedRefInputs),
 		tmpPparams.ProtocolMajor,
 	)
-	// Every PlutusV2 redeemer's script context embeds the same TxInfo;
-	// convert it to PlutusData once. A transaction without redeemers needs
-	// neither.
-	var txInfoV2Context *script.CachedTxInfo
-	if txHasRedeemers(tx) {
-		txInfoV2, err = txInfos.v2()
-		if err != nil {
-			return 0, lcommon.ExUnits{}, nil, err
-		}
-		txInfoV2Context = script.NewCachedTxInfo(txInfoV2)
+	resolvedInputsMap := make(
+		map[string]lcommon.Utxo,
+		len(resolvedInputs)+len(resolvedRefInputs),
+	)
+	// resolvedInputs and resolvedRefInputs follow the transaction's order.
+	for i, input := range tx.Inputs() {
+		resolvedInputsMap[input.String()] = resolvedInputs[i]
 	}
-	for _, redeemerPair := range txInfoV2.Redeemers {
+	for i, input := range tx.ReferenceInputs() {
+		resolvedInputsMap[input.String()] = resolvedRefInputs[i]
+	}
+	for _, evalRedeemer := range evaluationRedeemers(
+		tx,
+		resolvedInputsMap,
+		tmpPparams.ProtocolMajor,
+	) {
 		if err := checkEvaluationCanceled(ls); err != nil {
 			return 0, lcommon.ExUnits{}, nil, err
 		}
-		purpose := redeemerPair.Key
+		purpose := evalRedeemer.purpose
+		redeemer := evalRedeemer.redeemer
 		if purpose == nil {
-			return 0, lcommon.ExUnits{}, nil, errors.New(
-				"script purpose is nil",
-			)
+			failures.addUnmatched(redeemer)
+			continue
 		}
-		redeemer := redeemerPair.Value
+		if err := keyLockedSpendError(purpose); err != nil {
+			failures.add(redeemer.Tag, redeemer.Index, err)
+			continue
+		}
 		// Lookup script from redeemer purpose
-		tmpScript := scripts[purpose.ScriptHash()]
+		tmpScript := redeemerScript(scripts, purpose.ScriptHash())
 		if tmpScript == nil {
-			return 0, lcommon.ExUnits{}, nil, errors.New(
-				"could not find needed script",
+			failures.add(
+				redeemer.Tag,
+				redeemer.Index,
+				ErrRedeemerScriptMissing,
 			)
+			continue
 		}
 		switch s := tmpScript.(type) {
 		case lcommon.PlutusV1Script:
+			if err := plutusV1TranslationError(
+				tx,
+				resolvedInputs,
+				resolvedRefInputs,
+				s,
+			); err != nil {
+				failures.add(
+					redeemer.Tag,
+					redeemer.Index,
+					lcommon.ScriptContextConstructionError{Err: err},
+				)
+				continue
+			}
 			// Built at most once per transaction via txInfos, regardless of
 			// how many PlutusV1 redeemers share it.
 			txInfoV1, err := txInfos.v1Context()
+			if failures.addContextError(redeemer, err) {
+				continue
+			}
 			if err != nil {
 				return 0, lcommon.ExUnits{}, nil, err
 			}
@@ -617,7 +652,7 @@ func EvaluateTxBabbage(
 			if err != nil {
 				return 0, lcommon.ExUnits{}, nil, fmt.Errorf("build evaluation context: %w", err)
 			}
-			usedBudget, err := s.EvaluateContext(
+			usedBudget, logs, err := s.EvaluateContextWithLogs(
 				evaluationContext(ls),
 				datum,
 				redeemer.Data,
@@ -625,11 +660,26 @@ func EvaluateTxBabbage(
 				remainingExUnits(tmpPparams.MaxTxExUnits, retTotalExUnits),
 				evalContext,
 			)
+			RecordScriptTraces(
+				evaluationContext(ls),
+				lcommon.RedeemerKey{Tag: redeemer.Tag, Index: redeemer.Index},
+				logs,
+			)
 			if cancelErr := checkEvaluationCanceled(ls); cancelErr != nil {
 				return 0, lcommon.ExUnits{}, nil, cancelErr
 			}
 			if err != nil {
-				return 0, lcommon.ExUnits{}, nil, err
+				retTotalExUnits, err = failures.addExecuted(
+					retTotalExUnits,
+					usedBudget,
+					redeemer.Tag,
+					redeemer.Index,
+					err,
+				)
+				if err != nil {
+					return 0, lcommon.ExUnits{}, nil, fmt.Errorf("aggregate execution units: %w", err)
+				}
+				continue
 			}
 			retTotalExUnits, err = SafeAddExUnits(retTotalExUnits, usedBudget)
 			if err != nil {
@@ -651,8 +701,13 @@ func EvaluateTxBabbage(
 					ErrNoCostModelForPlutusV2,
 				)
 			}
-			// txInfoV2 is already built above (the .Redeemers this loop
-			// ranges over came from it); its cached context is reused here.
+			txInfoV2Context, err := txInfos.v2Context()
+			if failures.addContextError(redeemer, err) {
+				continue
+			}
+			if err != nil {
+				return 0, lcommon.ExUnits{}, nil, err
+			}
 			// Get spent UTxO datum
 			var datum data.PlutusData
 			if tmp, ok := purpose.(script.ScriptPurposeSpending); ok {
@@ -676,7 +731,7 @@ func EvaluateTxBabbage(
 			if err != nil {
 				return 0, lcommon.ExUnits{}, nil, fmt.Errorf("build evaluation context: %w", err)
 			}
-			usedBudget, err := s.EvaluateContext(
+			usedBudget, logs, err := s.EvaluateContextWithLogs(
 				evaluationContext(ls),
 				datum,
 				redeemer.Data,
@@ -684,11 +739,26 @@ func EvaluateTxBabbage(
 				remainingExUnits(tmpPparams.MaxTxExUnits, retTotalExUnits),
 				evalContext,
 			)
+			RecordScriptTraces(
+				evaluationContext(ls),
+				lcommon.RedeemerKey{Tag: redeemer.Tag, Index: redeemer.Index},
+				logs,
+			)
 			if cancelErr := checkEvaluationCanceled(ls); cancelErr != nil {
 				return 0, lcommon.ExUnits{}, nil, cancelErr
 			}
 			if err != nil {
-				return 0, lcommon.ExUnits{}, nil, err
+				retTotalExUnits, err = failures.addExecuted(
+					retTotalExUnits,
+					usedBudget,
+					redeemer.Tag,
+					redeemer.Index,
+					err,
+				)
+				if err != nil {
+					return 0, lcommon.ExUnits{}, nil, fmt.Errorf("aggregate execution units: %w", err)
+				}
+				continue
 			}
 			retTotalExUnits, err = SafeAddExUnits(retTotalExUnits, usedBudget)
 			if err != nil {
@@ -702,8 +772,7 @@ func EvaluateTxBabbage(
 			return 0, lcommon.ExUnits{}, nil, fmt.Errorf("unimplemented script type: %T", tmpScript)
 		}
 	}
-	// Calculate fee based on TX size and calculated ExUnits
-	txSize := TxSizeForFee(tx)
+	txSize := evaluatedTxSizeForFee(tx, retRedeemerExUnits)
 	var pricesMem, pricesSteps *big.Rat
 	if tmpPparams.ExecutionCosts.MemPrice != nil {
 		pricesMem = tmpPparams.ExecutionCosts.MemPrice.ToBigRat()
@@ -711,13 +780,18 @@ func EvaluateTxBabbage(
 	if tmpPparams.ExecutionCosts.StepPrice != nil {
 		pricesSteps = tmpPparams.ExecutionCosts.StepPrice.ToBigRat()
 	}
-	fee := CalculateMinFee(
-		txSize,
-		retTotalExUnits,
-		tmpPparams.MinFeeA,
-		tmpPparams.MinFeeB,
-		pricesMem,
-		pricesSteps,
-	)
-	return fee, retTotalExUnits, retRedeemerExUnits, nil
+	minFee := func(exUnits lcommon.ExUnits) uint64 {
+		return CalculateMinFee(
+			txSize,
+			exUnits,
+			tmpPparams.MinFeeA,
+			tmpPparams.MinFeeB,
+			pricesMem,
+			pricesSteps,
+		)
+	}
+	if err := failures.result(tx, retRedeemerExUnits, minFee); err != nil {
+		return 0, lcommon.ExUnits{}, nil, err
+	}
+	return minFee(retTotalExUnits), retTotalExUnits, retRedeemerExUnits, nil
 }

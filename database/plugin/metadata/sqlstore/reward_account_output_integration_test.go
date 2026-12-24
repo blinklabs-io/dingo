@@ -19,12 +19,11 @@ package sqlstore
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"os"
 	"testing"
-	"time"
 
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -36,7 +35,7 @@ func TestPostgresRewardAccountOutputIntegration(t *testing.T) {
 	admin, err := sql.Open("pgx", dsn)
 	require.NoError(t, err)
 	require.NoError(t, admin.PingContext(context.Background()))
-	schema := fmt.Sprintf("rao_%d", time.Now().UnixNano())
+	schema := testutil.UniqueName("rao")
 	_, err = admin.Exec(`CREATE SCHEMA "` + schema + `"`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
@@ -60,7 +59,7 @@ func TestMySQLRewardAccountOutputIntegration(t *testing.T) {
 	admin, err := sql.Open("mysql", dsn)
 	require.NoError(t, err)
 	require.NoError(t, admin.PingContext(context.Background()))
-	database := fmt.Sprintf("rao_%d", time.Now().UnixNano())
+	database := testutil.UniqueName("rao")
 	_, err = admin.Exec("CREATE DATABASE `" + database + "`")
 	require.NoError(t, err)
 	t.Cleanup(func() {

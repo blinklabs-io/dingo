@@ -48,10 +48,6 @@ type replayLimiter struct {
 	mu                sync.Mutex
 	clients           map[string]*replayClient
 	nextSweep         time.Time
-
-	// now and sleep are seams for tests; production uses the wall clock.
-	now   func() time.Time
-	sleep func(ctx context.Context, d time.Duration) error
 }
 
 // replayClient is one client's rate bucket and window block count. tokens may
@@ -85,8 +81,6 @@ func newReplayLimiter(
 		budget:            budget,
 		window:            window,
 		clients:           make(map[string]*replayClient),
-		now:               time.Now,
-		sleep:             sleepContext,
 	}
 }
 
@@ -147,7 +141,7 @@ func (l *replayLimiter) charge(ctx context.Context, peerAddr string) error {
 	}
 	key := clientKey(peerAddr)
 	l.mu.Lock()
-	now := l.now()
+	now := time.Now()
 	l.sweepLocked(now)
 	c := l.clients[key]
 	if c == nil {
@@ -183,7 +177,7 @@ func (l *replayLimiter) charge(ctx context.Context, peerAddr string) error {
 	if wait <= 0 {
 		return nil
 	}
-	return l.sleep(ctx, wait)
+	return sleepContext(ctx, wait)
 }
 
 // sweepLocked drops clients whose window has lapsed and whose rate bucket has

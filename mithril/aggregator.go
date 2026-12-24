@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/big"
 	"net/http"
 	"path"
 	"regexp"
@@ -33,10 +34,41 @@ import (
 	"time"
 )
 
+// maxAggregatorStateBytes bounds the persisted aggregator state, on both the
+// write that seals a signer set and the read that restores it. A persisted
+// signer is about 600 bytes (a party id of up to 64 characters, a 192-hex
+// verification key, a 192-hex proof of possession and the stake), so 16 MiB
+// holds roughly 28,000 signers, several times a mainnet roster. Writing and
+// reading must share one bound: a state sealed past it could not be decoded on
+// the next start. A variable so tests can lower it.
+var maxAggregatorStateBytes int64 = 16 << 20
+
+// maxSealedSigners bounds the signers a close may seal. Clients reject
+// certificate metadata listing more than stmMaxSigners signers, so a larger
+// set would seal and then yield only certificates no client can decode. A
+// variable so tests can lower it.
+var maxSealedSigners = stmMaxSigners
+
 const (
 	aggregatorStateKey      = "aggregator.json"
 	certificateVersion      = "0.1.0"
 	stmVerificationKeyBytes = 96
+
+	// stmSingleSignatureFixedBytes is the part of an encoded single signature
+	// that does not grow with its lottery indices: the index count, the
+	// 48-byte BLS signature and the signer index.
+	stmSingleSignatureFixedBytes = 8 + 48 + 8
+
+	// jsonFramingBytes bounds a request body's JSON framing around its hex
+	// fields: the remaining fields, which are themselves bounded, plus
+	// generous room for whitespace.
+	jsonFramingBytes = 64 << 10
+
+	// registerSignerBodyLimit is the largest body a protocol-valid signer
+	// registration can need. A body beyond it cannot hold a valid key, so it
+	// is refused before it is buffered. Signature registration has the
+	// equivalent bound in Aggregator.signatureBodyLimit.
+	registerSignerBodyLimit = 2*2*stmVerificationKeyBytes + jsonFramingBytes
 )
 
 var (
@@ -58,6 +90,23 @@ type AggregatorConfig struct {
 	GenesisSigningKey ed25519.PrivateKey
 	// Store holds the snapshots to certify and receives the certificates.
 	Store ArtifactStore
+	// SignerOf returns a party's entry in the epoch's trusted stake
+	// distribution, and false for a party outside it. A signer's stake comes
+	// from here, never from its registration request, so a caller cannot
+	// choose the stake that certificates are checked against; and a party
+	// can register only the verification key its entry pins.
+	SignerOf func(partyID string) (TrustedSigner, bool)
+	// TotalStake is the sum of every stake in the trusted distribution, in
+	// lovelace. It must be positive; closing the signer set requires the
+	// registered stake to reach CloseStakeFraction of it.
+	TotalStake uint64
+	// CloseStakeFraction is the share of TotalStake that registered signers
+	// must hold before the signer set can be closed. Zero selects
+	// the default, exactly 2/3; any other value must be in
+	// (0, 1]. A non-zero value is taken as the exact binary value of the
+	// float64, so 0.9 is a hair over nine tenths; only the default is an
+	// exact rational.
+	CloseStakeFraction float64
 	// OperatorToken is unused. Aggregator HTTP endpoints accept anonymous requests.
 	OperatorToken string
 }
@@ -69,6 +118,9 @@ type AggregatorConfig struct {
 // key and issues the genesis certificate.
 type Aggregator struct {
 	cfg AggregatorConfig
+	// closeFraction is the exact fraction of cfg.TotalStake that registered
+	// stake must reach (inclusive) before closing.
+	closeFraction *big.Rat
 
 	mu      sync.Mutex
 	regs    map[string]stmRegistration
@@ -116,7 +168,7 @@ type openMessage struct {
 	protocol      ProtocolMessage
 	signedMessage string
 	initiatedAt   time.Time
-	sigs          map[string]stmSingleSignature
+	sigs          map[string]STMSingleSignature
 }
 
 // NewAggregator validates cfg and restores the signer set and chain head a
@@ -128,6 +180,10 @@ func NewAggregator(
 	switch {
 	case cfg.Store == nil:
 		return nil, errors.New("aggregator requires an artifact store")
+	case cfg.SignerOf == nil:
+		return nil, errors.New("aggregator requires a stake distribution")
+	case cfg.TotalStake == 0:
+		return nil, errors.New("aggregator total stake must be positive")
 	case !networkNamePattern.MatchString(cfg.Network):
 		return nil, fmt.Errorf("invalid network name %q", cfg.Network)
 	case cfg.Epoch == 0:
@@ -139,17 +195,28 @@ func NewAggregator(
 		return nil, errors.New(
 			"aggregator parameters k and m must be positive and k must not exceed m",
 		)
+	case cfg.Parameters.M > MaxSTMLotteryCount:
+		return nil, fmt.Errorf(
+			"aggregator parameter m=%d exceeds the maximum %d",
+			cfg.Parameters.M,
+			MaxSTMLotteryCount,
+		)
 	case !(cfg.Parameters.PhiF > 0 && cfg.Parameters.PhiF <= 1):
 		return nil, fmt.Errorf(
 			"aggregator parameter phi_f=%v must be in (0, 1]",
 			cfg.Parameters.PhiF,
 		)
 	}
+	closeFraction, err := closeStakeFraction(cfg.CloseStakeFraction)
+	if err != nil {
+		return nil, err
+	}
 	a := &Aggregator{
-		cfg:     cfg,
-		regs:    make(map[string]stmRegistration),
-		now:     time.Now,
-		catalog: newSnapshotCatalog(cfg.Store),
+		cfg:           cfg,
+		closeFraction: closeFraction,
+		regs:          make(map[string]stmRegistration),
+		now:           time.Now,
+		catalog:       newSnapshotCatalog(cfg.Store),
 	}
 	found, err := getJSON(ctx, cfg.Store, aggregatorStateKey, &a.state)
 	if err != nil {
@@ -177,6 +244,24 @@ func NewAggregator(
 				"decoding stored proof of possession: %w", err,
 			)
 		}
+		// A signer set closed under a different distribution, or before
+		// stake and keys came from one, would keep certifying with stake or
+		// keys the distribution does not grant.
+		signer, ok := cfg.SignerOf(p.PartyID)
+		if !ok || signer.Stake != p.Stake {
+			return nil, fmt.Errorf(
+				"closed registration gives party %q stake %d, which the "+
+					"stake distribution does not",
+				p.PartyID, p.Stake,
+			)
+		}
+		if !bytes.Equal(signer.VerificationKey, vk) {
+			return nil, fmt.Errorf(
+				"closed registration binds party %q to a verification key "+
+					"the stake distribution does not",
+				p.PartyID,
+			)
+		}
 		regs = append(regs, stmRegistration{
 			PartyID: p.PartyID, VerificationKey: vk,
 			ProofOfPossession: pop, Stake: p.Stake,
@@ -184,6 +269,20 @@ func NewAggregator(
 	}
 	a.sealed = closeRegistrations(regs)
 	return a, nil
+}
+
+// closeStakeFraction returns the exact fraction for a configured value, with
+// zero meaning the default 2/3.
+func closeStakeFraction(v float64) (*big.Rat, error) {
+	if v == 0 {
+		return big.NewRat(2, 3), nil
+	}
+	if !(v > 0 && v <= 1) {
+		return nil, fmt.Errorf(
+			"aggregator close stake fraction %v must be in (0, 1]", v,
+		)
+	}
+	return new(big.Rat).SetFloat64(v), nil
 }
 
 func closeRegistrations(regs []stmRegistration) *sealedRegistration {
@@ -242,6 +341,13 @@ type apiError struct {
 
 func (e *apiError) Error() string { return e.msg }
 
+func tooLarge(limit int64) *apiError {
+	return &apiError{
+		http.StatusRequestEntityTooLarge,
+		fmt.Sprintf("request body exceeds %d bytes", limit),
+	}
+}
+
 func badRequest(format string, args ...any) *apiError {
 	return &apiError{http.StatusBadRequest, fmt.Sprintf(format, args...)}
 }
@@ -258,17 +364,30 @@ func writeAPIError(w http.ResponseWriter, err error) {
 	http.Error(w, "internal server error", http.StatusInternalServerError)
 }
 
-func decodeJSONBody(r *http.Request, v any) error {
-	dec := json.NewDecoder(r.Body)
+// decodeJSONBody decodes the request body into v, refusing a body longer
+// than limit before the decoder buffers it.
+func decodeJSONBody(
+	w http.ResponseWriter,
+	r *http.Request,
+	v any,
+	limit int64,
+) error {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(v); err != nil {
+	bodyErr := func(err error) error {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+			return tooLarge(limit)
+		}
 		return badRequest("invalid request body: %v", err)
+	}
+	if err := dec.Decode(v); err != nil {
+		return bodyErr(err)
 	}
 	if err := dec.Decode(&struct{}{}); err != io.EOF {
 		if err == nil {
 			return badRequest("invalid request body: multiple JSON values")
 		}
-		return badRequest("invalid request body: %v", err)
+		return bodyErr(err)
 	}
 	return nil
 }
@@ -289,7 +408,9 @@ func getJSON(
 		return false, err
 	}
 	defer r.Close()
-	if err := json.NewDecoder(io.LimitReader(r, 1<<20)).Decode(v); err != nil {
+	if err := json.NewDecoder(
+		io.LimitReader(r, maxAggregatorStateBytes),
+	).Decode(v); err != nil {
 		return false, fmt.Errorf("decoding %s: %w", key, err)
 	}
 	return true, nil
@@ -311,10 +432,22 @@ func putJSON(
 type registerSignerRequest struct {
 	Epoch   uint64 `json:"epoch"`
 	PartyID string `json:"party_id"`
-	// VerificationKey is the hex of the 96-byte BLS verification key followed
-	// by its 96-byte proof of possession.
+	// VerificationKey is either the hex of the 96-byte BLS verification key
+	// followed by its 96-byte proof of possession, or Mithril's JSON-hex
+	// form: the hex of {"vk": [...], "pop": [...]} with both as byte arrays.
 	VerificationKey string `json:"verification_key"`
-	Stake           uint64 `json:"stake"`
+	// Stake is accepted for compatibility with existing signers and ignored:
+	// the stake comes from AggregatorConfig.SignerOf.
+	Stake uint64 `json:"stake"`
+	// The remaining fields are what a Mithril signer also sends. The
+	// aggregator takes the stake and key binding from its own configuration,
+	// so they are accepted and ignored; RawMessage takes any JSON value.
+	VerificationKeySignature      json.RawMessage `json:"verification_key_signature,omitempty"`
+	OperationalCertificate        json.RawMessage `json:"operational_certificate,omitempty"`
+	KESPeriod                     json.RawMessage `json:"kes_period,omitempty"`
+	VerificationKeySnark          json.RawMessage `json:"verification_key_for_snark,omitempty"`
+	VerificationKeySignatureSnark json.RawMessage `json:"verification_key_signature_for_snark,omitempty"`
+	ProofOfBoundPossessionSnark   json.RawMessage `json:"proof_of_bound_possession_for_snark,omitempty"`
 }
 
 func (a *Aggregator) handleRegisterSigner(
@@ -322,7 +455,7 @@ func (a *Aggregator) handleRegisterSigner(
 	r *http.Request,
 ) {
 	var req registerSignerRequest
-	if err := decodeJSONBody(r, &req); err != nil {
+	if err := decodeJSONBody(w, r, &req, registerSignerBodyLimit); err != nil {
 		writeAPIError(w, err)
 		return
 	}
@@ -373,17 +506,25 @@ func (a *Aggregator) registerSigner(req registerSignerRequest) error {
 	if !partyIDPattern.MatchString(req.PartyID) {
 		return badRequest("invalid party_id")
 	}
-	if req.Stake == 0 {
-		return badRequest("stake must be positive")
-	}
-	raw, err := hex.DecodeString(req.VerificationKey)
-	if err != nil || len(raw) != 2*stmVerificationKeyBytes {
+	signer, ok := a.cfg.SignerOf(req.PartyID)
+	stake := signer.Stake
+	if !ok || stake == 0 {
 		return badRequest(
-			"verification_key must be %d hex-encoded bytes",
-			2*stmVerificationKeyBytes,
+			"party %q has no stake in the epoch's stake distribution",
+			req.PartyID,
 		)
 	}
-	vk, pop := raw[:stmVerificationKeyBytes], raw[stmVerificationKeyBytes:]
+	vk, pop, err := decodeRegistrationKey(req.VerificationKey)
+	if err != nil {
+		return badRequest("verification_key %v", err)
+	}
+	if !bytes.Equal(vk, signer.VerificationKey) {
+		return badRequest(
+			"verification key is not the one the stake distribution binds "+
+				"to party %q",
+			req.PartyID,
+		)
+	}
 	if err := verifySTMProofOfPossession(vk, pop); err != nil {
 		return badRequest("invalid verification key: %v", err)
 	}
@@ -404,14 +545,14 @@ func (a *Aggregator) registerSigner(req registerSignerRequest) error {
 			others += r.Stake
 		}
 	}
-	if others > math.MaxUint64-req.Stake {
+	if others > math.MaxUint64-stake {
 		return badRequest("total stake overflows")
 	}
 	a.regs[req.PartyID] = stmRegistration{
 		PartyID:           req.PartyID,
 		VerificationKey:   vk,
 		ProofOfPossession: pop,
-		Stake:             req.Stake,
+		Stake:             stake,
 	}
 	return nil
 }
@@ -524,6 +665,9 @@ func (a *Aggregator) closeRegistrations(
 	if len(a.regs) == 0 {
 		return conflict("no signers are registered")
 	}
+	if err := a.checkStakeThreshold(); err != nil {
+		return err
+	}
 	snapshot := a.oldestUncertified(snapshots)
 	if snapshot == nil {
 		return conflict("no snapshot is awaiting a certificate")
@@ -535,6 +679,28 @@ func (a *Aggregator) closeRegistrations(
 	return nil
 }
 
+// checkStakeThreshold refuses to close while the registered stake is below
+// the configured share of the trusted total. The comparison is exact and
+// inclusive, so registered stake exactly at the threshold may close.
+func (a *Aggregator) checkStakeThreshold() error {
+	registered := new(big.Int)
+	for _, r := range a.regs {
+		registered.Add(registered, new(big.Int).SetUint64(r.Stake))
+	}
+	required := new(big.Rat).Mul(
+		a.closeFraction,
+		new(big.Rat).SetInt(new(big.Int).SetUint64(a.cfg.TotalStake)),
+	)
+	if new(big.Rat).SetInt(registered).Cmp(required) >= 0 {
+		return nil
+	}
+	return conflict(fmt.Sprintf(
+		"registered stake %s is below the close threshold: total stake %d, "+
+			"required fraction %s",
+		registered, a.cfg.TotalStake, a.closeFraction.FloatString(6),
+	))
+}
+
 func (a *Aggregator) newOpenMessage(
 	snapshot CardanoDatabaseSnapshot,
 ) *openMessage {
@@ -544,7 +710,7 @@ func (a *Aggregator) newOpenMessage(
 		protocol:      protocol,
 		signedMessage: protocol.ComputeHash(),
 		initiatedAt:   a.now().UTC(),
-		sigs:          make(map[string]stmSingleSignature),
+		sigs:          make(map[string]STMSingleSignature),
 	}
 }
 
@@ -581,6 +747,14 @@ func (a *Aggregator) protocolMessage(
 // seal closes registration, persists the signer set and issues the genesis
 // certificate at the previous epoch, whose next-epoch key is the closed set's.
 func (a *Aggregator) seal(ctx context.Context) error {
+	// 409, as for an oversize state: the operator must shrink the signer
+	// set, and registration stays open meanwhile.
+	if len(a.regs) > maxSealedSigners {
+		return conflict(fmt.Sprintf(
+			"%d signers registered, over the %d signer limit clients accept",
+			len(a.regs), maxSealedSigners,
+		))
+	}
 	regs := make([]stmRegistration, 0, len(a.regs))
 	for _, r := range a.regs {
 		regs = append(regs, r)
@@ -588,10 +762,6 @@ func (a *Aggregator) seal(ctx context.Context) error {
 	a.sealed = closeRegistrations(regs)
 	genesis, err := a.newGenesisCertificate()
 	if err != nil {
-		a.sealed = nil
-		return err
-	}
-	if err := putJSON(ctx, a.cfg.Store, certificateKey(genesis.Hash), genesis); err != nil {
 		a.sealed = nil
 		return err
 	}
@@ -612,7 +782,31 @@ func (a *Aggregator) seal(ctx context.Context) error {
 		GenesisCreatedAt:    genesis.Metadata.SealedAt,
 		LastCertificateHash: genesis.Hash,
 	}
-	if err := putJSON(ctx, a.cfg.Store, aggregatorStateKey, state); err != nil {
+	// The size is checked before anything is written: a state past the
+	// restore bound would commit and then keep the aggregator from starting.
+	// Certifying rewrites the state with only LastCertificateHash changed, a
+	// fixed-length hash, so every later write is the same size.
+	stateData, err := json.Marshal(state)
+	if err != nil {
+		a.sealed = nil
+		return fmt.Errorf("encoding %s: %w", aggregatorStateKey, err)
+	}
+	if int64(len(stateData)) > maxAggregatorStateBytes {
+		a.sealed = nil
+		// 409: the operator must shrink the stake distribution, and
+		// registration stays open meanwhile.
+		return conflict(fmt.Sprintf(
+			"signer set encodes to %d bytes, over the %d byte limit",
+			len(stateData), maxAggregatorStateBytes,
+		))
+	}
+	if err := putJSON(ctx, a.cfg.Store, certificateKey(genesis.Hash), genesis); err != nil {
+		a.sealed = nil
+		return err
+	}
+	if err := a.cfg.Store.Put(
+		ctx, aggregatorStateKey, bytes.NewReader(stateData),
+	); err != nil {
 		a.sealed = nil
 		return err
 	}
@@ -684,9 +878,31 @@ func (a *Aggregator) newGenesisCertificate() (*Certificate, error) {
 type registerSignatureRequest struct {
 	PartyID       string `json:"party_id"`
 	SignedMessage string `json:"signed_message"`
-	// Signature is the hex of the signer's single signature: the won lottery
-	// indices, the 48-byte BLS signature and the signer index.
+	// Signature is the hex of the signer's single signature, either in its
+	// binary layout (the won lottery indices, the 48-byte BLS signature and
+	// the signer index) or in Mithril's JSON-hex form: the hex of
+	// {"sigma": [...], "indexes": [...], "signer_index": n}.
 	Signature string `json:"signature"`
+	// EntityType and Indexes are sent by Mithril signers alongside the
+	// signature. The aggregator takes both from the signature itself and
+	// ignores these.
+	EntityType json.RawMessage `json:"entity_type,omitempty"`
+	Indexes    json.RawMessage `json:"indexes,omitempty"`
+}
+
+// maxSignatureIndexes is the most lottery indices one signature can carry
+// under this aggregator's parameters.
+func (a *Aggregator) maxSignatureIndexes() uint64 {
+	return min(a.cfg.Parameters.M, uint64(stmMaxLotteryIndices))
+}
+
+// signatureBodyLimit is the largest body a protocol-valid signature
+// registration can need under this aggregator's parameters: a signature
+// carrying every lottery index, hex-encoded, plus JSON framing.
+func (a *Aggregator) signatureBodyLimit() int64 {
+	maxBytes := stmSingleSignatureFixedBytes + 8*a.maxSignatureIndexes()
+	// #nosec G115 -- maxSignatureIndexes is at most stmMaxLotteryIndices.
+	return int64(2*maxBytes) + jsonFramingBytes
 }
 
 func (a *Aggregator) handleRegisterSignatures(
@@ -729,16 +945,11 @@ func (a *Aggregator) registerSignature(
 	}
 	a.mu.Unlock()
 
-	raw, err := hex.DecodeString(req.Signature)
-	if err != nil {
-		return badRequest("signature is not hex")
-	}
-	sig, err := parseSTMSingleSignatureBytes(
-		raw,
-		min(a.cfg.Parameters.M, uint64(stmMaxLotteryIndices)),
+	sig, err := decodeRegistrationSignature(
+		req.Signature, a.maxSignatureIndexes(), a.signatureBodyLimit(),
 	)
-	if err != nil || len(encodeSTMSingleSignature(*sig)) != len(raw) {
-		return badRequest("malformed signature")
+	if err != nil {
+		return err
 	}
 
 	for {
@@ -791,7 +1002,7 @@ func (a *Aggregator) tryCertify(
 	ctx context.Context,
 	open *openMessage,
 ) error {
-	sigs := make([]stmSingleSignature, 0, len(open.sigs))
+	sigs := make([]STMSingleSignature, 0, len(open.sigs))
 	for _, s := range open.sigs {
 		sigs = append(sigs, s)
 	}
@@ -954,4 +1165,81 @@ func (a *Aggregator) invalidateCatalogs() {
 	for _, c := range a.publicCatalogs {
 		c.invalidate()
 	}
+}
+
+// decodeRegistrationKey splits a registered verification key into the key and
+// its proof of possession. It accepts the hex of the two concatenated byte
+// strings and Mithril's JSON-hex form; the binary form is recognised by its
+// fixed length.
+func decodeRegistrationKey(encoded string) ([]byte, []byte, error) {
+	errInvalid := fmt.Errorf(
+		"must be %d hex-encoded bytes or Mithril JSON-hex",
+		2*stmVerificationKeyBytes,
+	)
+	if len(encoded) > registerSignerBodyLimit {
+		return nil, nil, errInvalid
+	}
+	raw, err := hex.DecodeString(encoded)
+	if err != nil {
+		return nil, nil, errInvalid
+	}
+	if len(raw) == 2*stmVerificationKeyBytes {
+		return raw[:stmVerificationKeyBytes], raw[stmVerificationKeyBytes:], nil
+	}
+	var key stmSignerVerificationKey
+	if err := decodeStrictJSON(raw, &key); err != nil ||
+		len(key.VK) != stmVerificationKeyBytes ||
+		len(key.Pop) != stmVerificationKeyBytes {
+		return nil, nil, errInvalid
+	}
+	return key.VK, key.Pop, nil
+}
+
+// decodeRegistrationSignature parses a signature in its binary layout or in
+// Mithril's JSON-hex form. A JSON payload starts with an opening brace, which
+// the binary layout cannot: its first byte is the high byte of the index
+// count, which maxIndexes bounds far below that.
+func decodeRegistrationSignature(
+	encoded string,
+	maxIndexes uint64,
+	maxEncodedBytes int64,
+) (*STMSingleSignature, error) {
+	if int64(len(encoded)) > maxEncodedBytes {
+		return nil, badRequest("malformed signature")
+	}
+	raw, err := hex.DecodeString(encoded)
+	if err != nil {
+		return nil, badRequest("signature is not hex")
+	}
+	if len(raw) > 0 && raw[0] == '{' {
+		var sig STMSingleSignature
+		if err := decodeStrictJSON(raw, &sig); err != nil ||
+			len(sig.Sigma) != 48 ||
+			uint64(len(sig.Indexes)) > maxIndexes {
+			return nil, badRequest("malformed signature")
+		}
+		return &sig, nil
+	}
+	if uint64(len(encoded)) > 2*(stmSingleSignatureFixedBytes+8*maxIndexes) {
+		return nil, badRequest("malformed signature")
+	}
+	sig, err := parseSTMSingleSignatureBytes(raw, maxIndexes)
+	if err != nil || len(encodeSTMSingleSignature(*sig)) != len(raw) {
+		return nil, badRequest("malformed signature")
+	}
+	return sig, nil
+}
+
+// decodeStrictJSON decodes exactly one JSON value into v, refusing unknown
+// fields and trailing data.
+func decodeStrictJSON(raw []byte, v any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("trailing data")
+	}
+	return nil
 }

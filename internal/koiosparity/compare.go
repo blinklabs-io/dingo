@@ -496,7 +496,7 @@ func CompareEpochTotals(
 //     unverified; adding them unverified is the failure mode this exclusion
 //     list exists to avoid.
 //
-// All three are classified in koiosCoverageMatrix so a report never implies
+// All three are documented as unsupported so a report never implies
 // they were checked. Cost models ARE compared; see compareCostModels.
 //
 // epochEndTime is the actual epoch close time (KoiosEpochInfo.EpochEndTime);
@@ -1252,7 +1252,7 @@ func CompareMemberRewards(
 }
 
 // rewardTypeLeader is the operator's reward row; rewardTypeMember is declared
-// beside DingoDB.
+// beside DatabaseSource.
 //
 // rewardTypeProposalRefund is the Koios /account_reward_history type for a
 // governance proposal deposit returned to its return account. It is also the

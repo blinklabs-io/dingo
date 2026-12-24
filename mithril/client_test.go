@@ -105,9 +105,10 @@ func TestGetCertificate(t *testing.T) {
 	})
 
 	client := NewClient(server.URL, WithAllowInsecureHTTP())
-	cert, err := client.GetCertificate(
+	cert, _, err := client.getCertificateWithLimit(
 		context.Background(),
 		"certhash123",
+		maxCertificateBytes,
 	)
 	require.NoError(t, err)
 	require.NotNil(t, cert)
@@ -153,9 +154,10 @@ func TestGetCertificateGenesis(t *testing.T) {
 	})
 
 	client := NewClient(server.URL, WithAllowInsecureHTTP())
-	cert, err := client.GetCertificate(
+	cert, _, err := client.getCertificateWithLimit(
 		context.Background(),
 		"genesis_cert_hash",
+		maxCertificateBytes,
 	)
 	require.NoError(t, err)
 	require.NotNil(t, cert)
@@ -305,9 +307,10 @@ func TestClientErrorHandling(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "404")
 
-	_, err = client.GetCertificate(
+	_, _, err = client.getCertificateWithLimit(
 		context.Background(),
 		"nonexistent",
+		maxCertificateBytes,
 	)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "404")
@@ -601,11 +604,8 @@ func TestDoGetRedactsCredentialURLFromTransportError(t *testing.T) {
 			)
 		}),
 	}
-	client := NewClient(
-		"https://aggregator.example/aggregator",
-		WithHTTPClient(httpClient),
-		WithAllowInsecureHTTP(),
-	)
+	client := NewClient("https://aggregator.example/aggregator", WithAllowInsecureHTTP())
+	client.httpClient = httpClient
 
 	_, err := client.doGet(context.Background(), credentialURL)
 	require.Error(t, err)
@@ -640,11 +640,8 @@ func TestDoGetRedactsCredentialURLFromErrorResponse(t *testing.T) {
 			}, nil
 		}),
 	}
-	client := NewClient(
-		"https://aggregator.example/aggregator",
-		WithHTTPClient(httpClient),
-		WithAllowInsecureHTTP(),
-	)
+	client := NewClient("https://aggregator.example/aggregator", WithAllowInsecureHTTP())
+	client.httpClient = httpClient
 
 	_, err := client.doGet(context.Background(), credentialURL)
 	require.Error(t, err)
@@ -678,11 +675,8 @@ func TestClientRedactsMalformedRedirectLocation(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 	httpClient := server.Client()
-	client := NewClient(
-		server.URL,
-		WithHTTPClient(httpClient),
-		WithAllowInsecureHTTP(),
-	)
+	client := NewClient(server.URL, WithAllowInsecureHTTP())
+	client.httpClient = httpClient
 
 	_, err := client.ListCardanoDatabaseSnapshots(context.Background())
 	require.Error(t, err)
@@ -721,11 +715,8 @@ func TestClientRejectsRedirectWithUserinfo(t *testing.T) {
 		1,
 	) + "/target"
 	httpClient := server.Client()
-	client := NewClient(
-		server.URL,
-		WithHTTPClient(httpClient),
-		WithAllowInsecureHTTP(),
-	)
+	client := NewClient(server.URL, WithAllowInsecureHTTP())
+	client.httpClient = httpClient
 
 	_, err := client.ListCardanoDatabaseSnapshots(context.Background())
 	require.Error(t, err)
@@ -800,20 +791,18 @@ func TestClientRejectsPrivateAggregatorByDefault(t *testing.T) {
 	t.Parallel()
 
 	called := false
-	client := NewClient(
-		"https://127.0.0.1",
-		WithHTTPClient(&http.Client{Transport: roundTripFunc(func(
-			*http.Request,
-		) (*http.Response, error) {
-			called = true
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Body: io.NopCloser(strings.NewReader(
-					`[]`,
-				)),
-			}, nil
-		})}),
-	)
+	client := NewClient("https://127.0.0.1")
+	client.httpClient = &http.Client{Transport: roundTripFunc(func(
+		*http.Request,
+	) (*http.Response, error) {
+		called = true
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body: io.NopCloser(strings.NewReader(
+				`[]`,
+			)),
+		}, nil
+	})}
 
 	_, err := client.ListCardanoDatabaseSnapshots(context.Background())
 	require.ErrorContains(t, err, "not allowed")
@@ -824,20 +813,18 @@ func TestClientRejectsUnrestrictedCustomTransport(t *testing.T) {
 	t.Parallel()
 
 	called := false
-	client := NewClient(
-		"https://aggregator.example",
-		WithHTTPClient(&http.Client{Transport: roundTripFunc(func(
-			*http.Request,
-		) (*http.Response, error) {
-			called = true
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Body: io.NopCloser(strings.NewReader(
-					`[]`,
-				)),
-			}, nil
-		})}),
-	)
+	client := NewClient("https://aggregator.example")
+	client.httpClient = &http.Client{Transport: roundTripFunc(func(
+		*http.Request,
+	) (*http.Response, error) {
+		called = true
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body: io.NopCloser(strings.NewReader(
+				`[]`,
+			)),
+		}, nil
+	})}
 
 	_, err := client.ListCardanoDatabaseSnapshots(context.Background())
 	require.ErrorContains(
@@ -880,10 +867,13 @@ func TestVerifyCertChainGenesis(t *testing.T) {
 	t.Cleanup(server.Close)
 
 	client := NewClient(server.URL, WithAllowInsecureHTTP())
-	err := VerifyCertificateChain(
+	_, err := verifyCertificateChainAnchored(
 		context.Background(),
 		client,
 		cert.Hash,
+		VerificationModeStructural,
+		newCertificateChainBudget(),
+		nil,
 	)
 	require.NoError(t, err)
 }
@@ -973,10 +963,13 @@ func TestVerifyCertChainThreeDeep(t *testing.T) {
 	t.Cleanup(server.Close)
 
 	client := NewClient(server.URL, WithAllowInsecureHTTP())
-	err := VerifyCertificateChain(
+	_, err := verifyCertificateChainAnchored(
 		context.Background(),
 		client,
 		leaf.Hash,
+		VerificationModeStructural,
+		newCertificateChainBudget(),
+		nil,
 	)
 	require.NoError(t, err)
 }
@@ -1031,10 +1024,13 @@ func TestVerifyCertChainMissingCert(t *testing.T) {
 	t.Cleanup(server.Close)
 
 	client := NewClient(server.URL, WithAllowInsecureHTTP())
-	err := VerifyCertificateChain(
+	_, err := verifyCertificateChainAnchored(
 		context.Background(),
 		client,
 		leaf.Hash,
+		VerificationModeStructural,
+		newCertificateChainBudget(),
+		nil,
 	)
 	require.Error(t, err)
 	require.Contains(
@@ -1075,10 +1071,13 @@ func TestVerifyCertChainEmptyPreviousHash(t *testing.T) {
 	t.Cleanup(server.Close)
 
 	client := NewClient(server.URL, WithAllowInsecureHTTP())
-	err := VerifyCertificateChain(
+	_, err := verifyCertificateChainAnchored(
 		context.Background(),
 		client,
 		cert.Hash,
+		VerificationModeStructural,
+		newCertificateChainBudget(),
+		nil,
 	)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "empty previous_hash")
@@ -1087,10 +1086,13 @@ func TestVerifyCertChainEmptyPreviousHash(t *testing.T) {
 func TestVerifyCertChainNilClient(t *testing.T) {
 	t.Parallel()
 
-	err := VerifyCertificateChain(
+	_, err := verifyCertificateChainAnchored(
 		context.Background(),
 		nil,
 		"some_hash",
+		VerificationModeStructural,
+		newCertificateChainBudget(),
+		nil,
 	)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "client is nil")
@@ -1100,10 +1102,13 @@ func TestVerifyCertChainEmptyHash(t *testing.T) {
 	t.Parallel()
 
 	client := NewClient("http://example.com")
-	err := VerifyCertificateChain(
+	_, err := verifyCertificateChainAnchored(
 		context.Background(),
 		client,
 		"",
+		VerificationModeStructural,
+		newCertificateChainBudget(),
+		nil,
 	)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "empty")

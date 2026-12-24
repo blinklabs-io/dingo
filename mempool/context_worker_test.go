@@ -82,6 +82,7 @@ func TestChainUpdateWorkerRateLimitsFailedRebuilds(t *testing.T) {
 			updates,
 			revalidationInterval,
 			nil,
+			nil,
 			func() error {
 				calls++
 				select {

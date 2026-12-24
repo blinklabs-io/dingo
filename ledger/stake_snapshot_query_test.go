@@ -16,8 +16,11 @@ package ledger
 
 import (
 	"encoding/hex"
+	"fmt"
+	"github.com/blinklabs-io/dingo/ledger/eras"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/gouroboros/cbor"
@@ -148,10 +151,13 @@ func TestQueryStakeSnapshotSpecificPool(t *testing.T) {
 	// no data, so their totals are 0 and must be reported as the NonZero
 	// minimum 1 -- matching cardano-node -- giving totals [2e12, 1, 1].
 	require.NoError(t, seedDB(t, db).SaveEpochSummary(epochSummary(2, twoTrillion), nil))
-	ls := &LedgerState{db: db}
+	ls := &LedgerState{db: db, currentEra: eras.ConwayEraDesc}
 	fxAttachLedgerDB(t, ls)
 	ls.consensus.Store(
-		&consensusSnapshot{currentEpoch: models.Epoch{EpochId: 2}},
+		&consensusSnapshot{
+			currentEpoch: models.Epoch{EpochId: 2},
+			currentEra:   eras.ConwayEraDesc,
+		},
 	)
 
 	inner := serialisedInner(t, ls, ssQueryOnePoolHex)
@@ -185,10 +191,13 @@ func TestQueryStakeSnapshotAllPools(t *testing.T) {
 	// clamped to the NonZero minimum 1, giving totals [2e12, 2e12, 1].
 	require.NoError(t, seedDB(t, db).SaveEpochSummary(epochSummary(2, twoTrillion), nil))
 	require.NoError(t, seedDB(t, db).SaveEpochSummary(epochSummary(1, twoTrillion), nil))
-	ls := &LedgerState{db: db}
+	ls := &LedgerState{db: db, currentEra: eras.ConwayEraDesc}
 	fxAttachLedgerDB(t, ls)
 	ls.consensus.Store(
-		&consensusSnapshot{currentEpoch: models.Epoch{EpochId: 2}},
+		&consensusSnapshot{
+			currentEpoch: models.Epoch{EpochId: 2},
+			currentEra:   eras.ConwayEraDesc,
+		},
 	)
 
 	inner := serialisedInner(t, ls, ssQueryAllPoolsHex)
@@ -216,10 +225,13 @@ func TestQueryStakeSnapshotEarlyEpochsNonZeroTotals(t *testing.T) {
 		nil,
 	))
 	require.NoError(t, seedDB(t, db).SaveEpochSummary(epochSummary(0, oneTrillion), nil))
-	ls := &LedgerState{db: db}
+	ls := &LedgerState{db: db, currentEra: eras.ConwayEraDesc}
 	fxAttachLedgerDB(t, ls)
 	ls.consensus.Store(
-		&consensusSnapshot{currentEpoch: models.Epoch{EpochId: 0}},
+		&consensusSnapshot{
+			currentEpoch: models.Epoch{EpochId: 0},
+			currentEra:   eras.ConwayEraDesc,
+		},
 	)
 
 	inner := serialisedInner(t, ls, ssQueryOnePoolHex)
@@ -272,10 +284,13 @@ func TestQueryStakeSnapshotAllPoolsIncludesRetiredPool(t *testing.T) {
 	))
 	require.NoError(t, seedDB(t, db).SaveEpochSummary(epochSummary(2, twoTrillion), nil))
 	require.NoError(t, seedDB(t, db).SaveEpochSummary(epochSummary(1, oneTrillion), nil))
-	ls := &LedgerState{db: db}
+	ls := &LedgerState{db: db, currentEra: eras.ConwayEraDesc}
 	fxAttachLedgerDB(t, ls)
 	ls.consensus.Store(
-		&consensusSnapshot{currentEpoch: models.Epoch{EpochId: 2}},
+		&consensusSnapshot{
+			currentEpoch: models.Epoch{EpochId: 2},
+			currentEra:   eras.ConwayEraDesc,
+		},
 	)
 
 	inner := serialisedInner(t, ls, ssQueryAllPoolsHex)
@@ -309,6 +324,7 @@ func TestQueryStakeSnapshotAllPoolsIncludesRetiredPool(t *testing.T) {
 func consensusAtVersion(epoch uint64, major uint) *consensusSnapshot {
 	return &consensusSnapshot{
 		currentEpoch: models.Epoch{EpochId: epoch},
+		currentEra:   eras.ConwayEraDesc,
 		currentPParams: &conway.ConwayProtocolParameters{
 			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
 				Major: major,
@@ -324,7 +340,7 @@ func TestQueryStakeSnapshotNonexistentPoolPV10(t *testing.T) {
 	t.Parallel()
 
 	db := fxOpenDB(t)
-	ls := &LedgerState{db: db}
+	ls := &LedgerState{db: db, currentEra: eras.ConwayEraDesc}
 	fxAttachLedgerDB(t, ls)
 	ls.consensus.Store(consensusAtVersion(2, 10))
 
@@ -352,7 +368,7 @@ func TestQueryStakeSnapshotNonexistentPoolPV11(t *testing.T) {
 	t.Parallel()
 
 	db := fxOpenDB(t)
-	ls := &LedgerState{db: db}
+	ls := &LedgerState{db: db, currentEra: eras.ConwayEraDesc}
 	fxAttachLedgerDB(t, ls)
 	ls.consensus.Store(consensusAtVersion(2, 11))
 
@@ -386,7 +402,7 @@ func TestQueryStakeSnapshotAllPoolsPV11OmitsZeroStake(t *testing.T) {
 		nil,
 	))
 	require.NoError(t, seedDB(t, db).SaveEpochSummary(epochSummary(2, oneTrillion), nil))
-	ls := &LedgerState{db: db}
+	ls := &LedgerState{db: db, currentEra: eras.ConwayEraDesc}
 	fxAttachLedgerDB(t, ls)
 	ls.consensus.Store(consensusAtVersion(2, 11))
 
@@ -405,4 +421,101 @@ func TestQueryStakeSnapshotAllPoolsPV11OmitsZeroStake(t *testing.T) {
 		),
 		"all-zero pool is omitted",
 	)
+}
+
+// A Shelley-at-zero network seeds the Set/Go positions from genesis Mark only
+// when epoch 0 is in Conway or later, the rule the reward basis follows; a
+// network that starts before Conway reports them empty.
+func TestQueryStakeSnapshotsEpochZeroGenesisWarming(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		genesisEra eras.EraDesc
+		early      bool
+	}{
+		{eras.ConwayEraDesc, false},
+		{eras.ConwayEraDesc, true},
+		{eras.BabbageEraDesc, true},
+	} {
+		genesisEra, early := tc.genesisEra, tc.early
+		for epoch := range uint64(3) {
+			for _, query := range []string{ssQueryOnePoolHex, ssQueryAllPoolsHex} {
+				t.Run(
+					fmt.Sprintf(
+						"genesis=%s/early=%t/epoch=%d/query=%s",
+						genesisEra.Name,
+						early,
+						epoch,
+						query[len(query)-2:],
+					),
+					func(t *testing.T) {
+						t.Parallel()
+						db := fxOpenDB(t)
+						for snapshotEpoch := range uint64(3) {
+							require.NoError(t, seedDB(t, db).SetEpoch(
+								snapshotEpoch*500, snapshotEpoch, nil, nil, nil, nil,
+								genesisEra.Id, 1, 500, nil,
+							))
+							stake := (2*snapshotEpoch + 1) * oneTrillion
+							require.NoError(
+								t,
+								seedDB(
+									t,
+									db,
+								).SavePoolStakeSnapshots([]*models.PoolStakeSnapshot{markSnapshot(t, snapshotEpoch, ssPool1Hex, stake)}, nil),
+							)
+							require.NoError(
+								t,
+								seedDB(
+									t,
+									db,
+								).SaveEpochSummary(epochSummary(snapshotEpoch, stake), nil),
+							)
+						}
+						ls := &LedgerState{db: db, currentEra: eras.ConwayEraDesc}
+						fxAttachLedgerDB(t, ls)
+						if early {
+							zero := uint64(0)
+							ls.config.CardanoNodeConfig = &cardano.CardanoNodeConfig{
+								TestShelleyHardForkAtEpoch: &zero,
+							}
+						}
+						ls.consensus.Store(
+							&consensusSnapshot{
+								currentEpoch: models.Epoch{EpochId: epoch},
+								currentEra:   eras.ConwayEraDesc,
+							},
+						)
+						inner := serialisedInner(t, ls, query)
+						var got olocalstatequery.StakeSnapshotsResult
+						_, err := cbor.Decode(inner, &got)
+						require.NoError(t, err)
+						seeded := early && genesisEra.Id >= eras.ConwayEraDesc.Id
+						mark := (2*epoch + 1) * oneTrillion
+						var set, goStake uint64
+						if epoch > 0 {
+							set = (2*epoch - 1) * oneTrillion
+						} else if seeded {
+							set = oneTrillion
+						}
+						if epoch >= 2 || seeded {
+							goStake = oneTrillion
+						}
+						require.Len(t, got.PoolSnapshots, 1)
+						pool := got.PoolSnapshots[ledger.NewBlake2b224(mustHex(t, ssPool1Hex))]
+						require.NotNil(t, pool)
+						require.EqualValues(t, mark, pool.StakeMark)
+						require.EqualValues(t, set, pool.StakeSet)
+						require.EqualValues(t, goStake, pool.StakeGo)
+						require.Equal(t, mark, got.TotalStakeMark)
+						require.Equal(t, max(uint64(1), set), got.TotalStakeSet)
+						require.Equal(
+							t,
+							max(uint64(1), goStake),
+							got.TotalStakeGo,
+						)
+					},
+				)
+			}
+		}
+	}
 }

@@ -15,19 +15,12 @@
 package ledgerstate
 
 import (
-	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"hash/crc32"
-	"io"
 	"log/slog"
 	"math/big"
-	"os"
-	"path/filepath"
 	"slices"
-	"strconv"
-	"strings"
 
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
@@ -45,297 +38,21 @@ var ErrByronSnapshotUnsupported = errors.New(
 	"snapshot is in the Byron era: Byron ledger states are not supported",
 )
 
-// ErrPreConwaySnapshotUnsupported is returned for a snapshot whose current era
-// is Shelley through Babbage. Only Conway and later ledger states are
-// importable: the pending classic protocol-parameter update proposals and the
-// future parameters of earlier eras are not read, so the import would drop an
-// update the snapshot's ledger had already agreed on.
+// ErrPreConwaySnapshotUnsupported is returned for a snapshot that is not
+// importable from before Conway: one in Shelley through Alonzo, or a Babbage
+// one with a pending protocol-parameter update, a pending move of
+// instantaneous rewards or a pending genesis delegation, or that cannot be
+// read, or whose genesis delegates are not the Shelley
+// genesis ones (see RawLedgerState.RequireGenesisDelegates). The import reads
+// none of these, so it would drop an update, a reward or pot transfer, or a
+// delegation the snapshot's ledger had already agreed on. A Babbage state
+// with none of them imports, as do Conway and later states.
 var ErrPreConwaySnapshotUnsupported = errors.New(
-	"snapshot is in a pre-Conway era: only Conway and later ledger " +
-		"states can be imported",
+	"snapshot is in a pre-Conway era that cannot be imported: only a " +
+		"Babbage state with no pending protocol-parameter update, " +
+		"instantaneous rewards or genesis delegation, and Conway and " +
+		"later states, can be imported",
 )
-
-// FindLedgerStateFile searches the extracted snapshot directory for
-// the ledger state file. It supports two formats:
-//   - Legacy: ledger/<slot>.lstate or ledger/<slot>
-//   - UTxO-HD: ledger/<slot>/state
-//
-// Returns the path to the state file.
-//
-// For trees the caller controls. It resolves pathnames and follows symlinks, so
-// what it returns describes the tree only for as long as nobody else can write
-// to it — and the name is resolved again by whoever opens it. Use
-// OpenSnapshotAtOrBefore for a tree that was vetted, or that lives anywhere a
-// concurrent writer might reach; it discovers through a directory handle and
-// hands back the files already open. Mithril bootstrap uses that one.
-func FindLedgerStateFile(extractedDir string) (string, error) {
-	return FindLedgerStateFileAtOrBefore(extractedDir, ^uint64(0))
-}
-
-// FindLedgerStateFileAtOrBefore searches the extracted snapshot directory for
-// the newest ledger state whose filename slot is at or before maxSlot. Mithril
-// ancillary archives can contain a newer ledger state from the node's volatile
-// database in addition to states anchored by certified ImmutableDB content.
-// Callers that use a ledger state as a trust anchor must cap selection at the
-// certified immutable tip.
-func FindLedgerStateFileAtOrBefore(
-	extractedDir string,
-	maxSlot uint64,
-) (string, error) {
-	ledgerDir, err := findLedgerDir(extractedDir)
-	if err != nil {
-		return "", err
-	}
-
-	entries, err := os.ReadDir(ledgerDir)
-	if err != nil {
-		return "", fmt.Errorf(
-			"reading ledger directory: %w",
-			err,
-		)
-	}
-
-	// Check for UTxO-HD directory format: ledger/<slot>/state
-	var utxoHDDirs []string
-	var legacyFiles []string
-
-	for _, e := range entries {
-		name := e.Name()
-		slot, parseErr := strconv.ParseUint(
-			stripLedgerSuffix(name),
-			10,
-			64,
-		)
-		if parseErr != nil || slot > maxSlot {
-			continue
-		}
-		if e.IsDir() {
-			// UTxO-HD format: directory named by slot number
-			statePath := filepath.Join(
-				ledgerDir, name, "state",
-			)
-			if _, err := os.Stat(statePath); err == nil {
-				utxoHDDirs = append(utxoHDDirs, name)
-			}
-			continue
-		}
-		// Legacy format: .lstate files or numeric slot filenames
-		if strings.HasSuffix(name, ".lstate") ||
-			strings.HasSuffix(name, "_snapshot") ||
-			isLedgerStateFile(name) {
-			legacyFiles = append(legacyFiles, name)
-		}
-	}
-
-	// Prefer UTxO-HD format (newer)
-	utxoHDDirs = sortNumericDesc(utxoHDDirs)
-	if len(utxoHDDirs) > 0 {
-		return filepath.Join(
-			ledgerDir, utxoHDDirs[0], "state",
-		), nil
-	}
-
-	legacyFiles = sortNumericSuffixDesc(legacyFiles)
-	if len(legacyFiles) > 0 {
-		return filepath.Join(ledgerDir, legacyFiles[0]), nil
-	}
-
-	return "", fmt.Errorf(
-		"no ledger state files at or before slot %d found in %s",
-		maxSlot,
-		ledgerDir,
-	)
-}
-
-// stripLedgerSuffix removes known ledger state file suffixes
-// (.lstate, _snapshot) so the numeric slot can be parsed.
-func stripLedgerSuffix(name string) string {
-	for _, suffix := range []string{".lstate", "_snapshot"} {
-		name = strings.TrimSuffix(name, suffix)
-	}
-	return name
-}
-
-// FindUTxOTableFile searches for the UTxO table file in UTxO-HD
-// format. Current snapshots store the table as ledger/<slot>/tables,
-// while older exports used ledger/<slot>/tables/tvar. Returns an
-// empty string if not found (legacy format).
-func FindUTxOTableFile(extractedDir string) string {
-	ledgerDir, err := findLedgerDir(extractedDir)
-	if err != nil {
-		return ""
-	}
-
-	entries, err := os.ReadDir(ledgerDir)
-	if err != nil {
-		return ""
-	}
-
-	// Find the most recent slot directory with tables/tvar
-	var dirs []string
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
-		}
-		if _, ok := findUTxOTableInSlot(
-			filepath.Join(ledgerDir, e.Name()),
-		); ok {
-			dirs = append(dirs, e.Name())
-		}
-	}
-
-	dirs = sortNumericDesc(dirs)
-	if len(dirs) == 0 {
-		return ""
-	}
-
-	path, _ := findUTxOTableInSlot(
-		filepath.Join(ledgerDir, dirs[0]),
-	)
-	return path
-}
-
-// FindUTxOTableFileForState returns the UTxO-HD table that belongs to the
-// selected ledger state. Legacy ledger-state files embed their UTxO table and
-// return an empty path.
-func FindUTxOTableFileForState(statePath string) string {
-	if filepath.Base(statePath) != "state" {
-		return ""
-	}
-	path, _ := findUTxOTableInSlot(filepath.Dir(statePath))
-	return path
-}
-
-func findUTxOTableInSlot(slotDir string) (string, bool) {
-	candidates := []string{
-		filepath.Join(slotDir, "tables"),
-		filepath.Join(slotDir, "tables", "tvar"),
-	}
-	for _, path := range candidates {
-		info, err := os.Stat(path)
-		if err == nil && !info.IsDir() {
-			return path, true
-		}
-	}
-	return "", false
-}
-
-// findLedgerDir locates the ledger directory within an extracted
-// snapshot.
-func findLedgerDir(extractedDir string) (string, error) {
-	candidates := []string{
-		filepath.Join(extractedDir, "ledger"),
-		filepath.Join(extractedDir, "db", "ledger"),
-	}
-
-	for _, c := range candidates {
-		info, err := os.Stat(c)
-		if err == nil && info.IsDir() {
-			return c, nil
-		}
-	}
-
-	return "", fmt.Errorf(
-		"%w in %s (checked ledger/ and db/ledger/)",
-		ErrLedgerDirNotFound,
-		extractedDir,
-	)
-}
-
-// sortNumericDesc filters names to only those that parse as uint64
-// and sorts them in descending numeric order. Non-numeric names are
-// silently excluded.
-func sortNumericDesc(names []string) []string {
-	var numeric []string
-	for _, n := range names {
-		if _, err := strconv.ParseUint(n, 10, 64); err == nil {
-			numeric = append(numeric, n)
-		}
-	}
-	slices.SortFunc(numeric, func(a, b string) int {
-		na, _ := strconv.ParseUint(a, 10, 64)
-		nb, _ := strconv.ParseUint(b, 10, 64)
-		if na > nb {
-			return -1
-		}
-		if na < nb {
-			return 1
-		}
-		return 0
-	})
-	return numeric
-}
-
-// sortNumericSuffixDesc filters names to only those whose stripped
-// suffix parses as uint64, and sorts descending by that numeric
-// value. Non-numeric names (after stripping) are excluded.
-func sortNumericSuffixDesc(names []string) []string {
-	var numeric []string
-	for _, n := range names {
-		if _, err := strconv.ParseUint(
-			stripLedgerSuffix(n), 10, 64,
-		); err == nil {
-			numeric = append(numeric, n)
-		}
-	}
-	slices.SortFunc(numeric, func(a, b string) int {
-		na, _ := strconv.ParseUint(
-			stripLedgerSuffix(a), 10, 64,
-		)
-		nb, _ := strconv.ParseUint(
-			stripLedgerSuffix(b), 10, 64,
-		)
-		if na > nb {
-			return -1
-		}
-		if na < nb {
-			return 1
-		}
-		return 0
-	})
-	return numeric
-}
-
-// isLedgerStateFile checks if a filename looks like a Cardano node
-// ledger state file. These are typically named with slot numbers.
-func isLedgerStateFile(name string) bool {
-	// Skip known non-ledger files
-	if strings.HasSuffix(name, ".checksum") ||
-		strings.HasSuffix(name, ".lock") ||
-		strings.HasSuffix(name, ".tmp") {
-		return false
-	}
-	// Legacy format: just a number (the slot number)
-	for _, c := range name {
-		if c < '0' || c > '9' {
-			return false
-		}
-	}
-	return len(name) > 0
-}
-
-// ParseSnapshot reads and partially decodes a Cardano node ledger
-// state snapshot file. The UTxO map, cert state, and stake snapshots
-// are kept as raw CBOR for streaming decode later.
-//
-// Note: The entire file is read into memory because the CBOR parsing
-// pipeline (decodeRawArray, cbor.Decode) requires a contiguous byte
-// slice and does not support io.Reader streaming. For legacy-format
-// mainnet snapshots the embedded UTxO map can be hundreds of MB. Files
-// larger than MaxLedgerStateSnapshotBytes are rejected before allocation.
-// A future optimization could use mmap (syscall.Mmap) to avoid
-// copying the file contents into Go heap memory, which would keep
-// the OS page cache as the backing store rather than allocating a
-// separate heap buffer.
-func ParseSnapshot(path string) (*RawLedgerState, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, fmt.Errorf("reading snapshot file: %w", err)
-	}
-	defer f.Close()
-
-	return ParseSnapshotFile(f)
-}
 
 // parseSnapshotData decodes the snapshot CBOR data. It handles both
 // the legacy format (ExtLedgerState directly) and the UTxO-HD format
@@ -343,42 +60,9 @@ func ParseSnapshot(path string) (*RawLedgerState, error) {
 //   - Legacy: [<LedgerState>, <HeaderState>]
 //   - UTxO-HD: [<version>, [<LedgerState>, <HeaderState>]]
 func parseSnapshotData(data []byte) (*RawLedgerState, error) {
-	outer, err := decodeRawArray(data)
+	outer, isUTxOHD, err := decodeExtLedgerState(data)
 	if err != nil {
-		return nil, fmt.Errorf(
-			"decoding outer structure: %w",
-			err,
-		)
-	}
-	if len(outer) < 2 {
-		return nil, fmt.Errorf(
-			"outer structure has %d elements, expected 2",
-			len(outer),
-		)
-	}
-
-	// Detect UTxO-HD format: first element is a small integer
-	// (version number), not an array (the telescope).
-	var version uint64
-	isUTxOHD := false
-	if _, err := cbor.Decode(outer[0], &version); err == nil {
-		isUTxOHD = true
-		// UTxO-HD format: [version, ExtLedgerState]
-		inner, err := decodeRawArray(outer[1])
-		if err != nil {
-			return nil, fmt.Errorf(
-				"decoding ExtLedgerState (UTxO-HD v%d): %w",
-				version,
-				err,
-			)
-		}
-		outer = inner
-		if len(outer) < 2 {
-			return nil, fmt.Errorf(
-				"ExtLedgerState has %d elements, expected 2",
-				len(outer),
-			)
-		}
+		return nil, err
 	}
 
 	// Extract all era boundaries from the telescope before
@@ -411,20 +95,47 @@ func parseSnapshotData(data []byte) (*RawLedgerState, error) {
 	if eraIndex == EraByron {
 		return nil, ErrByronSnapshotUnsupported
 	}
-	if eraIndex < EraConway {
+	if eraIndex < EraBabbage {
 		return nil, fmt.Errorf(
 			"%w (current era %s)",
 			ErrPreConwaySnapshotUnsupported,
 			EraName(eraIndex),
 		)
 	}
+	// Babbage is imported only when its ledger state is shown to hold no
+	// pending update proposal, no future parameters, no pending move of
+	// instantaneous rewards and no pending genesis delegation.
+	var genDelegs map[string]GenesisDelegate
+	if eraIndex < EraConway {
+		err := requireNoPendingPParamsUpdate(eraIndex, currentState)
+		if err == nil {
+			genDelegs, err = preConwayDStateEffects(eraIndex, currentState)
+		}
+		if err != nil {
+			return nil, fmt.Errorf(
+				"%w (current era %s): %w",
+				ErrPreConwaySnapshotUnsupported,
+				EraName(eraIndex),
+				err,
+			)
+		}
+	}
 
 	// Parse the current era's state
 	result, err := parseCurrentEra(eraIndex, currentState)
 	if err != nil {
+		// A pre-Conway state the import cannot read is unimportable like
+		// any other, so a bootstrap replays it.
+		if eraIndex < EraConway {
+			return nil, fmt.Errorf(
+				"%w (current era %s): %w",
+				ErrPreConwaySnapshotUnsupported, EraName(eraIndex), err,
+			)
+		}
 		return nil, err
 	}
 	result.UTxOHD = isUTxOHD
+	result.GenDelegs = genDelegs
 
 	result.EraBounds = eraBounds
 	result.EraBoundsWarning = boundsWarning
@@ -433,6 +144,15 @@ func parseSnapshotData(data []byte) (*RawLedgerState, error) {
 	// HeaderState = [WithOrigin AnnTip, ChainDepState telescope]
 	nonces, nonceErr := parsePraosNonces(outer[1])
 	if nonceErr != nil {
+		// Like its era state, a pre-Conway HeaderState the import cannot
+		// read leaves the state unimportable, so a bootstrap replays it.
+		if result.EraIndex >= EraShelley && result.EraIndex < EraConway {
+			return nil, fmt.Errorf(
+				"%w (current era %s): extracting Praos HeaderState: %w",
+				ErrPreConwaySnapshotUnsupported,
+				EraName(result.EraIndex), nonceErr,
+			)
+		}
 		if result.EraIndex >= EraShelley {
 			return nil, fmt.Errorf(
 				"extracting Praos HeaderState: %w", nonceErr,
@@ -447,7 +167,43 @@ func parseSnapshotData(data []byte) (*RawLedgerState, error) {
 		result.OpCertCounters = nonces.OpCertCounters
 	}
 
+	// The import parses the deferred payloads only once a bootstrap has
+	// chosen it over a ledger replay, so a pre-Conway state that would fail
+	// there is refused here, while a bootstrap can still replay it.
+	if result.EraIndex < EraConway {
+		if err := validatePreConwayContents(result); err != nil {
+			return nil, fmt.Errorf(
+				"%w (current era %s): %w",
+				ErrPreConwaySnapshotUnsupported,
+				EraName(result.EraIndex), err,
+			)
+		}
+	}
+
 	return result, nil
+}
+
+// validatePreConwayContents runs the import's checks that need neither the
+// node configuration nor the database, including its refusal of era bounds
+// that could not be extracted, and decodes the NonMyopic the import
+// otherwise reads only after its first write.
+func validatePreConwayContents(state *RawLedgerState) error {
+	if state.EraBoundsWarning != nil {
+		return fmt.Errorf(
+			"extracting era bounds: %w", state.EraBoundsWarning,
+		)
+	}
+	if err := validateStateContents(state); err != nil {
+		return err
+	}
+	if len(state.NonMyopicData) > 0 {
+		if _, _, err := decodeImportedNonMyopic(
+			state.NonMyopicData, state.Epoch,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // parseCurrentEra decodes the current era wrapper and extracts the
@@ -456,125 +212,17 @@ func parseCurrentEra(
 	eraIndex int,
 	data []byte,
 ) (*RawLedgerState, error) {
-	// Current = [<Bound>, <ShelleyLedgerState>]
-	current, err := decodeRawArray(data)
-	if err != nil {
-		return nil, fmt.Errorf(
-			"decoding Current wrapper: %w",
-			err,
-		)
-	}
-	if len(current) < 2 {
-		return nil, fmt.Errorf(
-			"current wrapper has %d elements, expected 2",
-			len(current),
-		)
-	}
-
-	// Parse the Bound to get the era start slot and epoch.
-	// Bound = [RelativeTime, SlotNo, EpochNo]
-	eraBoundSlot, eraBoundEpoch, err := parseBound(
-		current[0],
+	eraBoundSlot, eraBoundEpoch, tip, nes, epoch, err := parseNewEpochStateHead(
+		data,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("parsing era bound: %w", err)
-	}
-
-	// ShelleyLedgerState:
-	//   Legacy:  [tip, NewEpochState, transition]
-	//   UTxO-HD: [version, [tip, NewEpochState, transition]]
-	shelleyState, err := decodeRawArray(current[1])
-	if err != nil {
-		return nil, fmt.Errorf(
-			"decoding ShelleyLedgerState: %w",
-			err,
-		)
-	}
-	if len(shelleyState) < 2 {
-		return nil, fmt.Errorf(
-			"ShelleyLedgerState has %d elements, "+
-				"expected at least 2",
-			len(shelleyState),
-		)
-	}
-
-	// Detect UTxO-HD version wrapper(s). The ShelleyLedgerState
-	// may have one or more version prefixes:
-	//   Wrapped:  [version, [tip, NES, transition]]
-	//   Nested:   [version, [version2, [tip, NES, transition]]]
-	//   Flat:     [version, tip, NES, transition]
-	// Loop to peel off all version layers. Cap iterations to
-	// guard against pathological nesting in malformed input.
-	const maxVersionLayers = 5
-	for versionDepth := 0; len(shelleyState) >= 2 &&
-		versionDepth < maxVersionLayers; versionDepth++ {
-		var ssVersion uint64
-		if _, decErr := cbor.Decode(
-			shelleyState[0], &ssVersion,
-		); decErr != nil {
-			break // First element is not an integer
-		}
-		if len(shelleyState) == 2 {
-			// Wrapped: [version, [inner...]]
-			inner, innerErr := decodeRawArray(
-				shelleyState[1],
-			)
-			if innerErr != nil {
-				return nil, fmt.Errorf(
-					"decoding ShelleyLedgerState "+
-						"inner (v%d): %w",
-					ssVersion,
-					innerErr,
-				)
-			}
-			shelleyState = inner
-			continue
-		}
-		// Flat: [version, tip, NES, transition, ...]
-		shelleyState = shelleyState[1:]
-		break
-	}
-
-	if len(shelleyState) < 2 {
-		return nil, fmt.Errorf(
-			"ShelleyLedgerState inner has %d elements, "+
-				"expected at least 2",
-			len(shelleyState),
-		)
-	}
-
-	// Parse the tip (WithOrigin encoding)
-	tip, err := parseTip(cbor.RawMessage(shelleyState[0]))
-	if err != nil {
-		return nil, fmt.Errorf("parsing tip: %w", err)
-	}
-
-	// NewEpochState = [epoch, blocks-prev, blocks-cur, EpochState,
-	//                  reward-update, pool-distr, stashed]
-	nes, err := decodeRawArray(shelleyState[1])
-	if err != nil {
-		return nil, fmt.Errorf(
-			"decoding NewEpochState: %w",
-			err,
-		)
-	}
-	if len(nes) < 4 {
-		return nil, fmt.Errorf(
-			"NewEpochState has %d elements, expected at least 4",
-			len(nes),
-		)
-	}
-
-	// Decode epoch number
-	var epoch uint64
-	if _, err := cbor.Decode(nes[0], &epoch); err != nil {
-		return nil, fmt.Errorf("decoding epoch: %w", err)
+		return nil, err
 	}
 
 	// nesBprev and nesBcur. Both are mandatory strict fields of
-	// NewEpochState, so the length check above already guarantees they are
-	// present, and a map that will not decode means this is not a
-	// NewEpochState rather than a snapshot that omits them.
+	// NewEpochState, so the length check in parseNewEpochStateHead already
+	// guarantees they are present, and a map that will not decode means
+	// this is not a NewEpochState rather than a snapshot that omits them.
 	blocksPrev, err := parseBlocksMade(nes[1])
 	if err != nil {
 		return nil, fmt.Errorf(
@@ -1219,13 +867,24 @@ func ParseSnapShots(data cbor.RawMessage) (*ParsedSnapShots, error) {
 
 // parseSnapShot decodes a single SnapShot.
 // SnapShot = [Stake, Delegations, PoolParams] or
-// [StakeWithPool, PoolParams].
+// [StakeWithPool, PoolParams], optionally inside the wrapper record the
+// newer ledger uses for each snapshot position.
 func parseSnapShot(
 	data []byte,
 ) (*ParsedSnapShot, error) {
 	snap, err := decodeRawArray(data)
 	if err != nil {
 		return nil, fmt.Errorf("decoding SnapShot: %w", err)
+	}
+	// The newer ledger wraps each snapshot in a record of its own: the
+	// mark, set and go positions carry [SnapShot, ...], where the fields
+	// after the snapshot (epoch, committee) are not stake data. The wrapped
+	// SnapShot is [StakeWithPool, PoolParams], the compact shape below.
+	if len(snap) > 0 && len(snap[0]) > 0 && snap[0][0]>>5 == 4 {
+		snap, err = decodeRawArray(snap[0])
+		if err != nil {
+			return nil, fmt.Errorf("decoding wrapped SnapShot: %w", err)
+		}
 	}
 	if len(snap) < 2 {
 		return nil, fmt.Errorf(
@@ -1815,6 +1474,23 @@ func AggregatePoolStake(
 			agg.totalStake += stake
 		}
 	}
+	// The UTxO-HD snapshot lists only credentials with nonzero stake, so the
+	// loop above misses every zero-stake delegator: a pool whose delegators
+	// all hold nothing has no credential there at all. The record's delegator
+	// count covers both kinds, so it replaces the count above and is what
+	// still makes such a pool part of the distribution, as calculatePoolDistr
+	// requires.
+	for poolHex, pool := range snap.PoolParams {
+		if pool == nil || pool.NumDelegators == nil ||
+			*pool.NumDelegators == 0 {
+			continue
+		}
+		if agg, ok := poolMap[poolHex]; ok {
+			agg.delegatorCount = *pool.NumDelegators
+			continue
+		}
+		poolMap[poolHex] = &poolAgg{delegatorCount: *pool.NumDelegators}
+	}
 
 	// Convert to models. Every pool with at least one delegator gets a row,
 	// including one whose aggregated stake is zero -- dropping those rows (as
@@ -1871,102 +1547,200 @@ func AggregatePoolStake(
 	return snapshots
 }
 
-// VerifySnapshotDigest computes the SHA-256 digest of a snapshot
-// archive file and compares it against the expected digest from the
-// Mithril aggregator.
-func VerifySnapshotDigest(
-	archivePath string,
-	expectedDigest string,
-) error {
-	f, err := os.Open(archivePath)
+// parseSnapshotEpoch returns the epoch of the snapshot's ledger state without
+// decoding the era state past its NewEpochState epoch, so it accepts the
+// Shelley through Babbage states that parseSnapshotData refuses. Data
+// longer than maxBytes is refused before it is decoded.
+func parseSnapshotEpoch(data []byte, maxBytes int64) (uint64, error) {
+	if err := validateSnapshotSize(int64(len(data)), maxBytes); err != nil {
+		return 0, err
+	}
+	outer, _, err := decodeExtLedgerState(data)
 	if err != nil {
-		return fmt.Errorf(
-			"opening archive for digest verification: %w",
-			err,
-		)
+		return 0, err
 	}
-	defer f.Close()
-
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return fmt.Errorf(
-			"computing archive digest: %w",
-			err,
-		)
+	eraIndex, currentState, err := navigateTelescope(
+		cbor.RawMessage(outer[0]),
+	)
+	if err != nil {
+		return 0, fmt.Errorf("navigating telescope: %w", err)
 	}
-
-	actualDigest := hex.EncodeToString(h.Sum(nil))
-	if !strings.EqualFold(actualDigest, expectedDigest) {
-		return fmt.Errorf(
-			"snapshot digest mismatch: expected %s, got %s",
-			expectedDigest,
-			actualDigest,
-		)
+	if eraIndex == EraByron {
+		return 0, ErrByronSnapshotUnsupported
 	}
-
-	return nil
+	_, _, _, _, epoch, err := parseNewEpochStateHead(currentState)
+	return epoch, err
 }
 
-// VerifyChecksumFile verifies the CRC32 checksum of a ledger state
-// file against its companion .checksum file.
-func VerifyChecksumFile(lstatePath string) error {
-	checksumPath := lstatePath + ".checksum"
-
-	// Read expected checksum
-	checksumData, err := os.ReadFile(checksumPath)
+// decodeExtLedgerState splits the snapshot CBOR into the ledger telescope and
+// the header state, stripping the UTxO-HD version wrapper when present.
+func decodeExtLedgerState(data []byte) ([][]byte, bool, error) {
+	outer, err := decodeRawArray(data)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			// No checksum file is not an error - older snapshots
-			// may not have one
-			return nil
+		return nil, false, fmt.Errorf(
+			"decoding outer structure: %w",
+			err,
+		)
+	}
+	if len(outer) < 2 {
+		return nil, false, fmt.Errorf(
+			"outer structure has %d elements, expected 2",
+			len(outer),
+		)
+	}
+
+	// Detect UTxO-HD format: first element is a small integer
+	// (version number), not an array (the telescope).
+	var version uint64
+	isUTxOHD := false
+	if _, err := cbor.Decode(outer[0], &version); err == nil {
+		isUTxOHD = true
+		// UTxO-HD format: [version, ExtLedgerState]
+		inner, err := decodeRawArray(outer[1])
+		if err != nil {
+			return nil, false, fmt.Errorf(
+				"decoding ExtLedgerState (UTxO-HD v%d): %w",
+				version,
+				err,
+			)
 		}
-		return fmt.Errorf(
-			"reading checksum file: %w",
+		outer = inner
+		if len(outer) < 2 {
+			return nil, false, fmt.Errorf(
+				"ExtLedgerState has %d elements, expected 2",
+				len(outer),
+			)
+		}
+	}
+	return outer, isUTxOHD, nil
+}
+
+// parseNewEpochStateHead decodes the current era wrapper down to the epoch of
+// its NewEpochState. It returns the era bound slot and epoch, the ledger tip,
+// the NewEpochState fields and the epoch.
+func parseNewEpochStateHead(
+	data []byte,
+) (uint64, uint64, *SnapshotTip, [][]byte, uint64, error) {
+	// Current = [<Bound>, <ShelleyLedgerState>]
+	current, err := decodeRawArray(data)
+	if err != nil {
+		return 0, 0, nil, nil, 0, fmt.Errorf(
+			"decoding Current wrapper: %w",
 			err,
 		)
 	}
-
-	expectedHex := strings.TrimSpace(string(checksumData))
-	if expectedHex == "" {
-		return nil // Empty checksum file, skip verification
-	}
-	decoded, err := hex.DecodeString(expectedHex)
-	if err != nil {
-		return fmt.Errorf(
-			"invalid hex in checksum file %s: %w",
-			checksumPath, err,
-		)
-	}
-	if len(decoded) != 4 {
-		return fmt.Errorf(
-			"checksum file %s has %d hex chars, expected 8 (CRC32)",
-			checksumPath, len(expectedHex),
+	if len(current) < 2 {
+		return 0, 0, nil, nil, 0, fmt.Errorf(
+			"current wrapper has %d elements, expected 2",
+			len(current),
 		)
 	}
 
-	// Compute actual CRC32
-	f, err := os.Open(lstatePath)
+	// Parse the Bound to get the era start slot and epoch.
+	// Bound = [RelativeTime, SlotNo, EpochNo]
+	eraBoundSlot, eraBoundEpoch, err := parseBound(
+		current[0],
+	)
 	if err != nil {
-		return fmt.Errorf(
-			"opening lstate for checksum: %w",
+		return 0, 0, nil, nil, 0, fmt.Errorf("parsing era bound: %w", err)
+	}
+
+	// ShelleyLedgerState:
+	//   Legacy:  [tip, NewEpochState, transition]
+	//   UTxO-HD: [version, [tip, NewEpochState, transition]]
+	shelleyState, err := decodeRawArray(current[1])
+	if err != nil {
+		return 0, 0, nil, nil, 0, fmt.Errorf(
+			"decoding ShelleyLedgerState: %w",
 			err,
 		)
 	}
-	defer f.Close()
-
-	h := crc32.NewIEEE()
-	if _, err := io.Copy(h, f); err != nil {
-		return fmt.Errorf("computing CRC32: %w", err)
-	}
-
-	actualHex := fmt.Sprintf("%08x", h.Sum32())
-	if !strings.EqualFold(actualHex, expectedHex) {
-		return fmt.Errorf(
-			"lstate CRC32 mismatch: expected %s, got %s",
-			expectedHex,
-			actualHex,
+	if len(shelleyState) < 2 {
+		return 0, 0, nil, nil, 0, fmt.Errorf(
+			"ShelleyLedgerState has %d elements, "+
+				"expected at least 2",
+			len(shelleyState),
 		)
 	}
 
-	return nil
+	// Detect UTxO-HD version wrapper(s). The ShelleyLedgerState
+	// may have one or more version prefixes:
+	//   Wrapped:  [version, [tip, NES, transition]]
+	//   Nested:   [version, [version2, [tip, NES, transition]]]
+	//   Flat:     [version, tip, NES, transition]
+	// Loop to peel off all version layers. Cap iterations to
+	// guard against pathological nesting in malformed input.
+	const maxVersionLayers = 5
+	for versionDepth := 0; len(shelleyState) >= 2 &&
+		versionDepth < maxVersionLayers; versionDepth++ {
+		var ssVersion uint64
+		if _, decErr := cbor.Decode(
+			shelleyState[0], &ssVersion,
+		); decErr != nil {
+			break // First element is not an integer
+		}
+		if len(shelleyState) == 2 {
+			// Wrapped: [version, [inner...]]
+			inner, innerErr := decodeRawArray(
+				shelleyState[1],
+			)
+			if innerErr != nil {
+				return 0, 0, nil, nil, 0, fmt.Errorf(
+					"decoding ShelleyLedgerState "+
+						"inner (v%d): %w",
+					ssVersion,
+					innerErr,
+				)
+			}
+			shelleyState = inner
+			continue
+		}
+		// Flat: [version, tip, NES, transition, ...]
+		shelleyState = shelleyState[1:]
+		break
+	}
+
+	if len(shelleyState) < 2 {
+		return 0, 0, nil, nil, 0, fmt.Errorf(
+			"ShelleyLedgerState inner has %d elements, "+
+				"expected at least 2",
+			len(shelleyState),
+		)
+	}
+
+	// Parse the tip (WithOrigin encoding)
+	tip, err := parseTip(cbor.RawMessage(shelleyState[0]))
+	if err != nil {
+		return 0, 0, nil, nil, 0, fmt.Errorf("parsing tip: %w", err)
+	}
+
+	// NewEpochState = [epoch, blocks-prev, blocks-cur, EpochState,
+	//                  reward-update, pool-distr, stashed]
+	nes, err := decodeRawArray(shelleyState[1])
+	if err != nil {
+		return 0, 0, nil, nil, 0, fmt.Errorf(
+			"decoding NewEpochState: %w",
+			err,
+		)
+	}
+	if len(nes) < 4 {
+		return 0, 0, nil, nil, 0, fmt.Errorf(
+			"NewEpochState has %d elements, expected at least 4",
+			len(nes),
+		)
+	}
+
+	// Decode epoch number. A CBOR null or undefined decodes into a uint64
+	// without error and leaves it zero, so the item must be an unsigned
+	// integer (major type 0).
+	if len(nes[0]) == 0 || nes[0][0]>>5 != 0 {
+		return 0, 0, nil, nil, 0, errors.New(
+			"decoding epoch: not an unsigned integer",
+		)
+	}
+	var epoch uint64
+	if _, err := cbor.Decode(nes[0], &epoch); err != nil {
+		return 0, 0, nil, nil, 0, fmt.Errorf("decoding epoch: %w", err)
+	}
+	return eraBoundSlot, eraBoundEpoch, tip, nes, epoch, nil
 }

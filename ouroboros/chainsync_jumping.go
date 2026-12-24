@@ -573,8 +573,8 @@ func (o *Ouroboros) csjRotateDynamo() {
 // it did. A disengaged peer has streamed to its tip, and an observer's await
 // still counts as idle for the Genesis exit; but a jumper that cannot claim a
 // slot is never elected, never streams, and so never becomes idle. Each call
-// demotes at most one peer, so the retry that follows is bounded by their
-// number.
+// demotes at most one peer and the freed slot is not handed to another root,
+// so the retry that follows is bounded by their number.
 func (o *Ouroboros) csjYieldDisengagedSlot() bool {
 	j := o.csj
 	if o.chainsyncState == nil {
@@ -596,7 +596,7 @@ func (o *Ouroboros) csjYieldDisengagedSlot() bool {
 		if !tracked || observer {
 			continue
 		}
-		if !o.chainsyncState.SetClientObservabilityOnly(id, true) {
+		if !o.chainsyncState.YieldClientSlot(id) {
 			continue
 		}
 		o.config.Logger.Info(
@@ -1213,6 +1213,15 @@ func (o *Ouroboros) csjJump(
 	// agreement. An earlier dynamo point it holds is still recorded, so its
 	// frozen record keeps the highest point it shares with the dynamo.
 	agreedHead := found && pointsEqual(point, points[0])
+	// The point is stored before the agreement is published: a dynamo that
+	// drops as soon as the agreement is observed must find this jumper's
+	// agreed point when the jumper is promoted in its place.
+	j.mu.Lock()
+	if state, ok := j.jumpers[jumper]; ok && found {
+		state.lastAgreed = point
+		state.agreed = true
+	}
+	j.mu.Unlock()
 	if found && j.cfg.RecordAgreement(jumper, dynamo, point, tip) &&
 		agreedHead {
 		j.count(func(m *csjMetrics) prometheus.Counter { return m.agreed })
@@ -1223,6 +1232,7 @@ func (o *Ouroboros) csjJump(
 		j.mu.Unlock()
 		return
 	}
+	// A reconnect may have replaced the state during the callback.
 	if found {
 		state.lastAgreed = point
 		state.agreed = true

@@ -126,28 +126,46 @@ func (ls *LedgerState) PendingRewardCredit(
 // foldRewardCreditFor writes one credential's unfolded credits to its account
 // in txn, before a write that reads its stored balance, and marks them folded
 // so no balance read counts them again.
+//
+// The fold is part of the block at slot and is journaled there. Journaled at
+// the round's boundary slot instead, a rollback that stays above the boundary
+// would keep the outputs removed, and an earlier write to the account in the
+// same block, journaled at slot with the balance from before the credit,
+// would take the credit back.
 func (ls *LedgerState) foldRewardCreditFor(
 	ctx context.Context,
 	txn ledgerdb.Txn,
 	credentialTag uint8,
 	stakingKey []byte,
+	slot uint64,
 ) error {
-	outputs, err := ls.ledgerDB().ClaimPendingRewardCreditsForCredential(
-		credentialTag, stakingKey, txn,
+	var (
+		outputs []*models.RewardAccountOutput
+		err     error
 	)
+	if s, ok := ls.ledgerDB().(stagingLedgerDB); ok {
+		outputs, err = s.claimPendingFromSetAt( //nolint:contextcheck // the set applies after commit, under the ledger lifecycle context
+			txn, credentialTag, stakingKey, slot,
+		)
+	} else {
+		outputs, err = ls.ledgerDB().ClaimPendingRewardCreditsForCredential(
+			credentialTag, stakingKey, txn,
+		)
+	}
 	if err != nil {
 		return err
 	}
-	return ls.writeClaimedRewardCredits(ctx, txn, outputs)
+	return ls.writeClaimedRewardCreditsAt(ctx, txn, outputs, slot)
 }
 
-// writeClaimedRewardCredits writes claimed credits to their accounts with the
-// journal rows the boundary would have written: each at its round's boundary
-// slot, under its source hash.
-func (ls *LedgerState) writeClaimedRewardCredits(
+// writeClaimedRewardCreditsAt writes claimed credits to their accounts, each
+// under its source hash and journaled at slot, or at its round's boundary
+// slot when slot is 0.
+func (ls *LedgerState) writeClaimedRewardCreditsAt(
 	ctx context.Context,
 	txn ledgerdb.Txn,
 	outputs []*models.RewardAccountOutput,
+	slot uint64,
 ) error {
 	var credits []models.AccountRewardCredit
 	for _, output := range outputs {
@@ -160,6 +178,11 @@ func (ls *LedgerState) writeClaimedRewardCredits(
 		)
 		if err != nil {
 			return err
+		}
+		if slot != 0 {
+			for i := range roundCredits {
+				roundCredits[i].Slot = slot
+			}
 		}
 		credits = append(credits, roundCredits...)
 	}
@@ -174,6 +197,7 @@ func (ls *LedgerState) writeClaimedRewardCredits(
 func (ls *LedgerState) foldRewardCreditsForWithdrawals(
 	ctx context.Context,
 	tx lcommon.Transaction,
+	slot uint64,
 	txn ledgerdb.Txn,
 ) error {
 	withdrawals := tx.Withdrawals()
@@ -193,7 +217,9 @@ func (ls *LedgerState) foldRewardCreditsForWithdrawals(
 			continue
 		}
 		stakeKey := address.StakeKeyHash()
-		if err := ls.foldRewardCreditFor(ctx, txn, tag, stakeKey.Bytes()); err != nil {
+		if err := ls.foldRewardCreditFor(
+			ctx, txn, tag, stakeKey.Bytes(), slot,
+		); err != nil {
 			return fmt.Errorf(
 				"credit pending rewards before withdrawal: %w",
 				err,

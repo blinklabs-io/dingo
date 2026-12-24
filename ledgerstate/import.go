@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math/big"
 	"net"
 	"os"
@@ -75,6 +76,10 @@ type RawLedgerState struct {
 	// boundary moves into the treasury. ImportLedgerState records it as the
 	// epoch's network donations.
 	Donation uint64
+	// GenDelegs is the DState's current genesis delegates, keyed by the hex
+	// genesis key hash, for a pre-Conway state. It is nil for Conway and
+	// later; see RequireGenesisDelegates.
+	GenDelegs map[string]GenesisDelegate
 	// UTxOData is the deferred CBOR for the UTxO map.
 	UTxOData cbor.RawMessage
 	// CertStateData is the deferred CBOR for [VState, PState, DState].
@@ -247,6 +252,21 @@ type ParsedCertState struct {
 	DormantEpochs          uint64
 	CommitteeHotKeys       []ParsedCommitteeHotKey
 	CommitteeResignations  []Credential
+	// CommitteeResignationAnchors holds the anchor each resignation that
+	// carries one names, keyed by committeeCredentialKey.
+	CommitteeResignationAnchors map[string]ParsedAnchor
+}
+
+// ParsedAnchor is a governance anchor: a URL and its 32-byte data hash.
+type ParsedAnchor struct {
+	URL  string
+	Hash []byte
+}
+
+// committeeCredentialKey identifies a committee credential by its type and
+// hash.
+func committeeCredentialKey(cred Credential) string {
+	return string(append([]byte{byte(cred.Type & 1)}, cred.Hash...))
 }
 
 type ParsedCommitteeHotKey struct {
@@ -316,7 +336,12 @@ type ParsedPool struct {
 	Relays                     []ParsedRelay
 	MetadataUrl                string
 	MetadataHash               []byte // 32 bytes
-	Deposit                    uint64
+	// MetadataPresent reports whether the pool params carry metadata, which
+	// the ledger allows with an empty URL and an empty hash. It is nil when
+	// the source shape has no metadata field, as the compact PoolDistr and
+	// UTxO-HD snapshot shapes do not, so the presence is not known.
+	MetadataPresent *bool
+	Deposit         uint64
 	// RetiringEpoch is the epoch this pool is scheduled to retire at, from
 	// the PState `retiring` map, or nil when no retirement is pending. The
 	// pool is still live: it keeps its deposit, earns rewards and leads
@@ -336,13 +361,21 @@ type ParsedPool struct {
 	LeiosKeyPublic            []byte // 96 bytes
 	LeiosKeyPossessionProof   []byte // 48 bytes
 	LeiosKeyRegistrationEpoch *uint64
+	// NumDelegators is the ledger's count of the accounts delegated to the
+	// pool in a stake snapshot (spssNumDelegators), zero-stake ones
+	// included, or nil when the record does not carry it: a plain pool
+	// registration, as a cert state and the three-element
+	// [Stake, Delegations, PoolParams] snapshot layout hold, or a pool
+	// distribution entry.
+	NumDelegators *uint64
 }
 
 // ParsedRelay represents a pool relay from the stake pool
 // registration certificate.
 type ParsedRelay struct {
-	Type     uint8  // 0=SingleHostAddr, 1=SingleHostName, 2=MultiHostName
-	Port     uint16 // 0 if not specified
+	Type uint8 // 0=SingleHostAddr, 1=SingleHostName, 2=MultiHostName
+	// Port is nil when the relay carries no port. The ledger allows 0.
+	Port     *uint16
 	IPv4     []byte // 4 bytes, nil if not specified
 	IPv6     []byte // 16 bytes, nil if not specified
 	Hostname string // for SingleHostName and MultiHostName
@@ -443,13 +476,6 @@ type ImportConfig struct {
 	// when Reconcile is set. It is populated by the import phases and consumed
 	// by reconcileStaleLedgerState. Not caller-settable.
 	reconcileKeys *reconcileKeys
-	// afterPhase, when non-nil, is called after each import phase with its
-	// name; an error it returns stops the import there, as a crash would.
-	// Tests use it to stop between phases.
-	afterPhase func(phase string) error
-	// rewardCreditFoldBatchSize overrides how many covered reward credits one
-	// transaction folds. Zero selects defaultRewardCreditFoldBatchSize.
-	rewardCreditFoldBatchSize int
 	// UtxoSet is the live UTxO set, the only copy of it, and is required. It
 	// receives the snapshot's UTxO set: the import writes no utxo rows or
 	// output CBOR to the metadata and blob stores, and reads UTxO stake from
@@ -776,7 +802,7 @@ func ImportLedgerState(
 	if err := setCheckpoint(ctx, cfg, models.ImportPhaseUTxO); err != nil {
 		return err
 	}
-	if err := cfg.stopAfter(models.ImportPhaseUTxO); err != nil {
+	if err := cfg.checkPhaseWrites(models.ImportPhaseUTxO); err != nil {
 		return err
 	}
 	if err := cfg.LedgerDB.Run(nil, func(txn ledgerdb.Txn) error {
@@ -798,7 +824,7 @@ func ImportLedgerState(
 	); err != nil {
 		return err
 	}
-	if err := cfg.stopAfter(models.ImportPhaseCertState); err != nil {
+	if err := cfg.checkPhaseWrites(models.ImportPhaseCertState); err != nil {
 		return err
 	}
 
@@ -815,7 +841,7 @@ func ImportLedgerState(
 	); err != nil {
 		return err
 	}
-	if err := cfg.stopAfter(models.ImportPhaseSnapshots); err != nil {
+	if err := cfg.checkPhaseWrites(models.ImportPhaseSnapshots); err != nil {
 		return err
 	}
 
@@ -826,7 +852,7 @@ func ImportLedgerState(
 	if err := setCheckpoint(ctx, cfg, models.ImportPhasePParams); err != nil {
 		return err
 	}
-	if err := cfg.stopAfter(models.ImportPhasePParams); err != nil {
+	if err := cfg.checkPhaseWrites(models.ImportPhasePParams); err != nil {
 		return err
 	}
 
@@ -839,7 +865,7 @@ func ImportLedgerState(
 	if err := setCheckpoint(ctx, cfg, models.ImportPhaseGovState); err != nil {
 		return err
 	}
-	if err := cfg.stopAfter(models.ImportPhaseGovState); err != nil {
+	if err := cfg.checkPhaseWrites(models.ImportPhaseGovState); err != nil {
 		return err
 	}
 
@@ -865,7 +891,7 @@ func ImportLedgerState(
 	if err := setCheckpoint(ctx, cfg, models.ImportPhaseTip); err != nil {
 		return err
 	}
-	if err := cfg.stopAfter(models.ImportPhaseTip); err != nil {
+	if err := cfg.checkPhaseWrites(models.ImportPhaseTip); err != nil {
 		return err
 	}
 	// The last write: until it, the set refuses to be opened.
@@ -898,13 +924,13 @@ func requireWholeLedgerState(state *RawLedgerState) error {
 	return nil
 }
 
-// validateImportState parses and checks the consensus inputs the import
-// phases consume, so that a malformed one fails the import before any phase
-// persists state. It holds nothing it parses: the phases parse again, which
-// trades CPU for not keeping the cert state, stake snapshots and governance
-// state in memory throughout the UTxO import.
-func validateImportState(cfg ImportConfig) error {
-	state := cfg.State
+// validateStateContents parses and checks the inputs of state that need
+// neither the node configuration nor the database: the tip hash, nonces,
+// operational certificate counters, blocks made, certificate state, stake
+// snapshots and active pool distribution. The import runs it before its first
+// write, and parseSnapshotData runs it for a pre-Conway state, where a refusal
+// must be known before a bootstrap chooses import over a ledger replay.
+func validateStateContents(state *RawLedgerState) error {
 	if n := len(state.Tip.BlockHash); n != lcommon.Blake2b256Size {
 		return fmt.Errorf(
 			"tip hash has %d bytes, expected %d", n, lcommon.Blake2b256Size,
@@ -964,6 +990,19 @@ func validateImportState(cfg ImportConfig) error {
 				return fmt.Errorf("parsing active pool distribution: %w", err)
 			}
 		}
+	}
+	return nil
+}
+
+// validateImportState parses and checks the consensus inputs the import
+// phases consume, so that a malformed one fails the import before any phase
+// persists state. It holds nothing it parses: the phases parse again, which
+// trades CPU for not keeping the cert state, stake snapshots and governance
+// state in memory throughout the UTxO import.
+func validateImportState(cfg ImportConfig) error {
+	state := cfg.State
+	if err := validateStateContents(state); err != nil {
+		return err
 	}
 	if state.GovStateData != nil && state.EraIndex >= EraConway {
 		if _, _, err := parseImportedGovState(cfg); err != nil {
@@ -1124,16 +1163,12 @@ func validateReconcileImportConfig(cfg ImportConfig) error {
 	return nil
 }
 
-// stopAfter ends the import after phase when the LedgerDB set refused one of
-// its writes, or when afterPhase says to.
-func (cfg ImportConfig) stopAfter(phase string) error {
+// checkPhaseWrites reports a write failure retained by the import LedgerDB.
+func (cfg ImportConfig) checkPhaseWrites(phase string) error {
 	if err := cfg.LedgerDB.Err(); err != nil {
 		return fmt.Errorf("writing the %s phase into the LedgerDB set: %w", phase, err)
 	}
-	if cfg.afterPhase == nil {
-		return nil
-	}
-	return cfg.afterPhase(phase)
+	return nil
 }
 
 // setCheckpoint records the phase the import has written when ImportKey is
@@ -1625,11 +1660,22 @@ func poolImportModels(
 		)
 	}
 
+	var metadataPresent *bool
+	if pool.MetadataPresent != nil {
+		present := *pool.MetadataPresent
+		metadataPresent = &present
+	}
 	relays := make([]models.PoolRegistrationRelay, 0, len(pool.Relays))
 	for _, r := range pool.Relays {
+		relayType := int(r.Type)
+		portPresent := r.Port != nil
 		relay := models.PoolRegistrationRelay{
-			Port:     uint(r.Port),
-			Hostname: r.Hostname,
+			Type:        &relayType,
+			PortPresent: &portPresent,
+			Hostname:    r.Hostname,
+		}
+		if portPresent {
+			relay.Port = uint(*r.Port)
 		}
 		if r.IPv4 != nil {
 			ip := net.IP(r.IPv4)
@@ -1662,6 +1708,7 @@ func poolImportModels(
 		Relays:                    relays,
 		MetadataUrl:               pool.MetadataUrl,
 		MetadataHash:              pool.MetadataHash,
+		MetadataPresent:           metadataPresent,
 	}
 
 	return model, reg
@@ -2386,37 +2433,34 @@ func seedImportedRewardBasis(
 	return txn.Commit()
 }
 
-func seedImportedNonMyopicState(
-	cfg ImportConfig,
+// decodeImportedNonMyopic decodes EpochState's NonMyopic, [likelihoods,
+// rewardPot], into the per-pool likelihood rows of epoch and the reward pot.
+func decodeImportedNonMyopic(
+	data cbor.RawMessage,
 	epoch uint64,
-	slot uint64,
-	txn ledgerdb.Txn,
-) error {
-	if len(cfg.State.NonMyopicData) == 0 {
-		return nil
-	}
-	items, err := decodeRawArray(cfg.State.NonMyopicData)
+) ([]*models.RewardPoolLikelihood, uint64, error) {
+	items, err := decodeRawArray(data)
 	if err != nil {
-		return fmt.Errorf("decode imported non-myopic state: %w", err)
+		return nil, 0, fmt.Errorf("decode imported non-myopic state: %w", err)
 	}
 	if len(items) != 2 {
-		return fmt.Errorf(
+		return nil, 0, fmt.Errorf(
 			"decode imported non-myopic state: got %d fields, want 2",
 			len(items),
 		)
 	}
 	var likelihoods map[gledger.Blake2b224][]float32
 	if _, err := cbor.Decode(items[0], &likelihoods); err != nil {
-		return fmt.Errorf("decode imported pool likelihoods: %w", err)
+		return nil, 0, fmt.Errorf("decode imported pool likelihoods: %w", err)
 	}
 	var rewardPot uint64
 	if _, err := cbor.Decode(items[1], &rewardPot); err != nil {
-		return fmt.Errorf("decode imported non-myopic reward pot: %w", err)
+		return nil, 0, fmt.Errorf("decode imported non-myopic reward pot: %w", err)
 	}
 	pools := make([]*models.RewardPoolLikelihood, 0, len(likelihoods))
 	for key, values := range likelihoods {
 		if len(values) != rewardlikelihood.SampleCount {
-			return fmt.Errorf(
+			return nil, 0, fmt.Errorf(
 				"decode imported likelihood for pool %x: got %d samples, want %d",
 				key.Bytes(),
 				len(values),
@@ -2425,7 +2469,7 @@ func seedImportedNonMyopicState(
 		}
 		encoded, err := rewardlikelihood.Encode(values)
 		if err != nil {
-			return fmt.Errorf(
+			return nil, 0, fmt.Errorf(
 				"decode imported likelihood for pool %x: %w",
 				key.Bytes(),
 				err,
@@ -2433,7 +2477,7 @@ func seedImportedNonMyopicState(
 		}
 		performance, err := rewardlikelihood.Performance(values)
 		if err != nil {
-			return fmt.Errorf(
+			return nil, 0, fmt.Errorf(
 				"decode imported likelihood for pool %x: %w",
 				key.Bytes(),
 				err,
@@ -2445,6 +2489,24 @@ func seedImportedNonMyopicState(
 			LogWeights:          encoded,
 			PerformanceEstimate: performance,
 		})
+	}
+	return pools, rewardPot, nil
+}
+
+func seedImportedNonMyopicState(
+	cfg ImportConfig,
+	epoch uint64,
+	slot uint64,
+	txn ledgerdb.Txn,
+) error {
+	if len(cfg.State.NonMyopicData) == 0 {
+		return nil
+	}
+	pools, rewardPot, err := decodeImportedNonMyopic(
+		cfg.State.NonMyopicData, epoch,
+	)
+	if err != nil {
+		return err
 	}
 	if err := cfg.LedgerDB.SaveRewardLikelihoodState(
 		&models.RewardLikelihoodState{
@@ -2819,7 +2881,10 @@ func ActivePoolDistributionSnapshots(
 ) []*models.PoolStakeSnapshot {
 	snapshots := make([]*models.PoolStakeSnapshot, 0, len(pools))
 	for _, pool := range pools {
-		if pool.StakeNumerator == 0 || pool.StakeDenominator == 0 {
+		// The ledger's calculatePoolDistr keeps every pool with a
+		// delegator, so a zero numerator is a pool whose delegators hold
+		// nothing and stays; only a ratio without a divisor is unusable.
+		if pool.StakeDenominator == 0 {
 			continue
 		}
 		snapshots = append(snapshots, &models.PoolStakeSnapshot{
@@ -4047,6 +4112,11 @@ func importGovState(
 				cfg.State.Epoch,
 			)
 		}
+		boundaryVotes := boundaryVoteValues(govState.BoundaryProposals)
+		tipSlot := currentEpochSlot
+		if cfg.State.Tip != nil {
+			tipSlot = max(tipSlot, cfg.State.Tip.Slot)
+		}
 		ratifiedCommitteeActions := 0
 		if err := func() error {
 			txn := cfg.LedgerDB.Begin(ctx, true)
@@ -4104,7 +4174,7 @@ func importGovState(
 					enactedEpoch = &ee
 					enactedSlot = &es
 				}
-				if err := store.SetGovernanceProposal(ctx, &models.GovernanceProposal{
+				row := &models.GovernanceProposal{
 					TxHash:          prop.TxHash,
 					ActionIndex:     prop.ActionIndex,
 					ActionType:      prop.ActionType,
@@ -4129,13 +4199,26 @@ func importGovState(
 					// order RATIFY needs.
 					TxIndex:   &orderIndex,
 					AddedSlot: proposedSlot,
-				},
-					metaTxn,
+				}
+				if err := store.SetGovernanceProposal(
+					ctx, row, metaTxn,
 				); err != nil {
 					return fmt.Errorf(
 						"importing governance proposal: %w",
 						err,
 					)
+				}
+				if err := importGovernanceVotes(
+					ctx,
+					store,
+					metaTxn,
+					row,
+					prop.Votes,
+					boundaryVotes[propKey],
+					currentEpochSlot,
+					tipSlot,
+				); err != nil {
+					return err
 				}
 			}
 			if err := txn.Commit(); err != nil {
@@ -4310,6 +4393,11 @@ func importGovernanceBoundarySnapshot(
 		RatificationTreasury: treasury,
 		Delayed:              delayed,
 		ImportedRatifyState:  append([]byte(nil), pulsingFields[1]...),
+		// DormantDRepEpochs stays nil: the snapshot's dormancy counter is
+		// the streak at its tip, which a proposal submitted after the
+		// boundary resets, so it cannot name the boundary's streak. The
+		// pulser's own DRep registrations stand in for it.
+		ImportedDRepState: append([]byte(nil), snapshotFields[2]...),
 		DRepDistribution: make(
 			[]models.DRepStakeDistributionEntry,
 			0,
@@ -4341,6 +4429,23 @@ func importGovernanceBoundarySnapshot(
 			},
 		)
 	}
+	pools, err := decodeMapEntries(snapshotFields[3])
+	if err != nil {
+		return fmt.Errorf("decode imported pulser pool distribution: %w", err)
+	}
+	spoDistribution := make([]models.PoolStakeEntry, 0, len(pools))
+	for _, pool := range pools {
+		var entry models.PoolStakeEntry
+		if _, err := cbor.DecodeExact(pool.KeyRaw, &entry.PoolKeyHash); err != nil {
+			return fmt.Errorf("decode imported pulser pool: %w", err)
+		}
+		if _, err := cbor.DecodeExact(pool.ValueRaw, &entry.Stake); err != nil {
+			return fmt.Errorf("decode imported pulser pool stake: %w", err)
+		}
+		spoDistribution = append(spoDistribution, entry)
+	}
+	snapshot.SPODistribution = &spoDistribution
+	snapshot.SPODistributionDelegated = true
 	for _, action := range parsed.RatifiedGovActionIds {
 		snapshot.Ratified = append(snapshot.Ratified, models.GovernanceActionRef{
 			TxHash:      append([]byte(nil), action.TxHash...),
@@ -4456,12 +4561,17 @@ func persistImportedCommitteeCertificates(
 		}
 		var coldHash lcommon.Blake2b224
 		copy(coldHash[:], cold.Hash)
-		certs = append(certs, &lcommon.ResignCommitteeColdCertificate{
+		cert := &lcommon.ResignCommitteeColdCertificate{
 			CertType: uint(lcommon.CertificateTypeResignCommitteeCold),
 			ColdCredential: lcommon.Credential{
 				CredType: uint(cold.Type), Credential: coldHash,
 			},
-		})
+		}
+		if anchor, ok := certState.CommitteeResignationAnchors[committeeCredentialKey(cold)]; ok {
+			cert.Anchor = &lcommon.GovAnchor{Url: anchor.URL}
+			copy(cert.Anchor.DataHash[:], anchor.Hash)
+		}
+		certs = append(certs, cert)
 	}
 	slotBytes := make([]byte, 8)
 	binary.BigEndian.PutUint64(slotBytes, slot)
@@ -4551,6 +4661,128 @@ func importedEnactedUpdateCommitteeIds(
 
 func govActionIdKey(txHash []byte, actionIdx uint32) string {
 	return fmt.Sprintf("%s#%d", hex.EncodeToString(txHash), actionIdx)
+}
+
+// boundaryVoteValues indexes the votes of the DRep pulser's epoch-start
+// snapshot by proposal and voter.
+func boundaryVoteValues(
+	proposals []ParsedGovProposal,
+) map[string]map[string]ParsedGovVote {
+	out := make(map[string]map[string]ParsedGovVote, len(proposals))
+	for _, prop := range proposals {
+		votes := make(map[string]ParsedGovVote, len(prop.Votes))
+		for _, vote := range prop.Votes {
+			votes[govVoterKey(vote)] = vote
+		}
+		out[govActionIdKey(prop.TxHash, prop.ActionIndex)] = votes
+	}
+	return out
+}
+
+func govVoterKey(vote ParsedGovVote) string {
+	return string(
+		append([]byte{vote.VoterType, vote.CredentialTag}, vote.Credential...),
+	)
+}
+
+// importGovernanceVotes writes a proposal's votes. The snapshot does not say
+// when a vote was cast, only whether the epoch-start snapshot of the DRep
+// pulser already held it. A vote held there with the same value took effect
+// before the epoch began and is dated with the proposal; any other was cast
+// or changed within the epoch and is dated at the epoch's start, so a read of
+// the votes as the epoch began does not take its value for the boundary's. A
+// vote the epoch-start snapshot holds that the proposal no longer does was
+// removed within the epoch, by its DRep's deregistration, and is written as
+// deleted at the epoch's start.
+//
+// A catch-up import finds the votes an earlier import or sync stored. One
+// that neither the proposal nor the epoch-start snapshot holds was removed
+// before the snapshot's tip. Dated before the epoch began, it was already
+// gone from the epoch-start snapshot, so it is deleted at the last slot
+// before the epoch: a vote deleted at the epoch's first slot was still held
+// at its start. Dated within the epoch, it is deleted at the tip.
+func importGovernanceVotes(
+	ctx context.Context,
+	store ImportLedgerDB,
+	txn ledgerdb.Txn,
+	proposal *models.GovernanceProposal,
+	votes []ParsedGovVote,
+	atBoundary map[string]ParsedGovVote,
+	epochStartSlot uint64,
+	tipSlot uint64,
+) error {
+	stored, err := store.GetGovernanceVotes(ctx, proposal.ID, txn)
+	if err != nil {
+		return fmt.Errorf("reading stored governance votes: %w", err)
+	}
+	write := func(vote ParsedGovVote, added, updated uint64, deleted *uint64) error {
+		if err := store.SetGovernanceVote(ctx, &models.GovernanceVote{
+			ProposalID:         proposal.ID,
+			VoterType:          vote.VoterType,
+			VoterCredentialTag: vote.CredentialTag,
+			VoterCredential:    append([]byte(nil), vote.Credential...),
+			Vote:               vote.Vote,
+			AddedSlot:          added,
+			VoteUpdatedSlot:    &updated,
+			DeletedSlot:        deleted,
+		}, txn); err != nil {
+			return fmt.Errorf("importing governance vote: %w", err)
+		}
+		return nil
+	}
+	current := make(map[string]struct{}, len(votes))
+	for _, vote := range votes {
+		key := govVoterKey(vote)
+		current[key] = struct{}{}
+		added, updated := epochStartSlot, epochStartSlot
+		if prev, ok := atBoundary[key]; ok {
+			added = proposal.AddedSlot
+			if prev.Vote == vote.Vote {
+				updated = added
+			}
+		}
+		if err := write(vote, added, updated, nil); err != nil {
+			return err
+		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(atBoundary)) {
+		if _, ok := current[key]; ok {
+			continue
+		}
+		vote := atBoundary[key]
+		deleted := epochStartSlot
+		err := write(vote, proposal.AddedSlot, proposal.AddedSlot, &deleted)
+		if err != nil {
+			return err
+		}
+	}
+	for _, prev := range stored {
+		key := govVoterKey(ParsedGovVote{
+			VoterType:     prev.VoterType,
+			CredentialTag: prev.VoterCredentialTag,
+			Credential:    prev.VoterCredential,
+		})
+		if _, ok := current[key]; ok {
+			continue
+		}
+		if _, ok := atBoundary[key]; ok {
+			continue
+		}
+		last := prev.AddedSlot
+		if prev.VoteUpdatedSlot != nil {
+			last = max(last, *prev.VoteUpdatedSlot)
+		}
+		deleted := max(tipSlot, last)
+		if last < epochStartSlot {
+			deleted = epochStartSlot - 1
+		}
+		removed := *prev
+		removed.DeletedSlot = &deleted
+		if err := store.SetGovernanceVote(ctx, &removed, txn); err != nil {
+			return fmt.Errorf("removing governance vote: %w", err)
+		}
+	}
+	return nil
 }
 
 // seedPrevGovActionIds writes synthetic enacted GovernanceProposal

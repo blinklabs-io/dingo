@@ -61,7 +61,8 @@ func seedEpochs(
 	t.Helper()
 	for startSlot, epoch := range startSlotByEpoch {
 		require.NoError(t, seedDB(t, ls.db).SetEpoch(
-			startSlot, epoch, nil, nil, nil, nil, 0, 1, 100, nil,
+			startSlot, epoch, nil, nil, nil, nil,
+			eras.ConwayEraDesc.Id, 1, 100, nil,
 		))
 	}
 }
@@ -104,7 +105,7 @@ func TestPoolStakeDistribution_AsOfSlot_ReadsHistoricalEpochSnapshot(
 		fxSeedSnapshot(t, db, &models.PoolStakeSnapshot{
 			Epoch: 3, SnapshotType: snapshotTypeMark,
 			PoolKeyHash: pkh.Bytes(), TotalStake: dbtypes.Uint64(1_000_000),
-			CapturedSlot: 1,
+			CapturedSlot: 1, DelegatorCount: 1,
 		}),
 	)
 	// Epoch 6's mark snapshot (praos.StakeSnapshotEpoch(6) == 5) -- live.
@@ -113,11 +114,11 @@ func TestPoolStakeDistribution_AsOfSlot_ReadsHistoricalEpochSnapshot(
 		fxSeedSnapshot(t, db, &models.PoolStakeSnapshot{
 			Epoch: 5, SnapshotType: snapshotTypeMark,
 			PoolKeyHash: pkh.Bytes(), TotalStake: dbtypes.Uint64(9_000_000),
-			CapturedSlot: 1,
+			CapturedSlot: 1, DelegatorCount: 1,
 		}),
 	)
 
-	seedEpochs(t, ls, map[uint64]uint64{300: 3, 400: 4, 600: 6})
+	seedEpochs(t, ls, map[uint64]uint64{300: 3, 400: 4, 500: 5, 600: 6})
 	ls.currentEpoch = models.Epoch{EpochId: 6}
 	ls.publishSnapshotsLocked()
 	require.NoError(t, db.SetTip(ochainsync.Tip{
@@ -633,11 +634,11 @@ func TestQueryHardForkEraHistory_OmitsAbsentEras(t *testing.T) {
 
 		start, ok := era[0].([]any)
 		require.True(t, ok, "entry %d start is not []any", i)
-		require.Len(t, start, 3, "entry %d start must be 3-tuple", i)
+		require.Len(t, start, 4, "entry %d start must be 4-tuple", i)
 
 		end, ok := era[1].([]any)
 		require.True(t, ok, "entry %d end is not []any", i)
-		require.Len(t, end, 3, "entry %d end must be 3-tuple", i)
+		require.Len(t, end, 4, "entry %d end must be 4-tuple", i)
 
 		params, ok := era[2].([]any)
 		require.True(t, ok, "entry %d params is not []any", i)
@@ -816,7 +817,7 @@ func testQueryHardForkEraHistoryAtEpochOverride(
 	require.Len(t, byronEra, 3)
 	byronEnd, ok := byronEra[1].([]any)
 	require.True(t, ok)
-	require.Len(t, byronEnd, 3, "EraEnd is [relTime, slot, epoch]")
+	require.Len(t, byronEnd, 4, "EraEnd is [relTime, slot, epoch, perasRound]")
 
 	endEpoch, ok := byronEnd[2].(uint64)
 	require.True(t, ok, "EraEnd epoch must be uint64, got %T", byronEnd[2])
@@ -1009,7 +1010,7 @@ func TestQueryHardForkEraHistory_TransitionImpossibleReturnsConfirmedEpochEnd(
 	))
 
 	cfg := newTestEraHistoryCfg(t)
-	shape, err := eras.BuildShape(cfg)
+	shape, err := eras.BuildShapeWithDijkstra(cfg, false)
 	require.NoError(t, err)
 	shape.Eras[len(shape.Eras)-1].Params.SafeZoneSlots = 0
 	ls := &LedgerState{
@@ -1037,7 +1038,7 @@ func TestQueryHardForkEraHistory_TransitionImpossibleReturnsConfirmedEpochEnd(
 	era := eraList[0].([]any)
 	end, ok := era[1].([]any)
 	require.True(t, ok, "confirmed current-epoch end must be finite")
-	require.Len(t, end, 3)
+	require.Len(t, end, 4)
 	expectedEndTime := new(big.Int).SetUint64(
 		uint64(epochLen) * uint64(slotLenMs) * 1_000_000_000,
 	)
@@ -1056,6 +1057,7 @@ func TestQueryHardForkEraHistory_TransitionImpossibleReturnsConfirmedEpochEnd(
 		expectedEndTime.Uint64(),
 		uint64(epochStartSlot + uint64(epochLen)),
 		uint64(epochId + 1),
+		uint64(0),
 	}, decodedEra[1],
 		"confirmed current-epoch end must encode as a finite bound")
 }
@@ -1085,6 +1087,7 @@ func TestQuery_PinnedPointOnChain_Succeeds(t *testing.T) {
 
 	db := newTestDB(t)
 	ls := newPoolDistr2Ledger(t, db)
+	seedQueryEraEpoch(t, ls)
 
 	hash := bytes.Repeat([]byte{0xAB}, 32)
 	seedBlockAtSlot(t, ls, 100, hash)
@@ -1204,6 +1207,7 @@ func TestQuery_SlotZeroWithHashIsPinned_Rejected(t *testing.T) {
 func epochNoQuery() *olocalstatequery.BlockQuery {
 	return &olocalstatequery.BlockQuery{
 		Query: &olocalstatequery.ShelleyQuery{
+			Era:   testQueryEra,
 			Query: &olocalstatequery.ShelleyEpochNoQuery{},
 		},
 	}
@@ -1481,6 +1485,7 @@ func TestQuery_UtxoByTxIn_WiredThroughDispatch(t *testing.T) {
 
 	db := fxOpenDB(t)
 	ls := newPoolDistr2Ledger(t, db)
+	seedQueryEraEpoch(t, ls)
 
 	addr, err := lcommon.NewAddressFromParts(
 		lcommon.AddressTypeKeyNone,
@@ -1511,6 +1516,7 @@ func TestQuery_UtxoByTxIn_WiredThroughDispatch(t *testing.T) {
 	txIn := ledger.MustNewShelleyTransactionInput(hex.EncodeToString(txId), 0)
 	query := &olocalstatequery.BlockQuery{
 		Query: &olocalstatequery.ShelleyQuery{
+			Era: testQueryEra,
 			Query: &olocalstatequery.ShelleyUtxoByTxinQuery{
 				TxIns: []ledger.ShelleyTransactionInput{txIn},
 			},
@@ -1522,8 +1528,7 @@ func TestQuery_UtxoByTxIn_WiredThroughDispatch(t *testing.T) {
 	arr, ok := result.([]any)
 	require.True(t, ok)
 	require.Len(t, arr, 1)
-	m, ok := arr[0].(map[olocalstatequery.UtxoId]ledger.TransactionOutput)
-	require.True(t, ok)
+	m := decodeReplyItem[map[olocalstatequery.UtxoId]cbor.RawMessage](t, arr[0])
 	require.Len(
 		t, m, 1,
 		"utxo created at slot 100 and spent at slot 500 must be live as "+
@@ -1579,7 +1584,11 @@ func TestGenesisConfigResultUsesNegotiatedLayout(t *testing.T) {
 	require.NoError(t, err)
 	genesis := cfg.ShelleyGenesis()
 	require.NotNil(t, genesis.ExtraConfig)
-	ls := &LedgerState{config: LedgerStateConfig{CardanoNodeConfig: cfg}}
+	ls := &LedgerState{
+		currentEra: eras.ConwayEraDesc,
+		config:     LedgerStateConfig{CardanoNodeConfig: cfg},
+	}
+	ls.publishSnapshotsLocked()
 	legacyResult, err := ls.queryShelleyGenesisConfig(t.Context(), 20+protocol.ProtocolVersionNtCOffset)
 	require.NoError(t, err)
 	legacyValues, ok := legacyResult.([]any)
@@ -1603,6 +1612,7 @@ func TestGenesisConfigResultUsesNegotiatedLayout(t *testing.T) {
 	// treated as a regression (ouroboros-consensus #2251, #2258).
 	query := &olocalstatequery.BlockQuery{
 		Query: &olocalstatequery.ShelleyQuery{
+			Era:   testQueryEra,
 			Query: &olocalstatequery.ShelleyGenesisConfigQuery{},
 		},
 	}
@@ -1668,11 +1678,8 @@ func TestGenesisConfigResultUsesNegotiatedLayout(t *testing.T) {
 		}
 	}
 
-	// Version 24 is the 16-field record with the extra config. It is dormant:
-	// neither gouroboros nor Dingo negotiates it yet. Upstream's version 24
-	// writes the sixteenth field as an empty StrictMaybe because
-	// compactGenesis sets sgExtraConfig to SNothing, so this branch has to be
-	// revisited when version 24 exists.
+	// Version 24 is the 16-field record with an empty StrictMaybe in its final
+	// field. Upstream compactGenesis clears sgExtraConfig before encoding it.
 	currentResult, err := ls.queryShelleyGenesisConfig(t.Context(), 24+protocol.ProtocolVersionNtCOffset)
 	require.NoError(t, err)
 	currentValues, ok := currentResult.([]any)
@@ -1680,7 +1687,15 @@ func TestGenesisConfigResultUsesNegotiatedLayout(t *testing.T) {
 	require.Len(t, currentValues, 1)
 	currentGenesis, ok := currentValues[0].(olocalstatequery.GenesisConfigResult)
 	require.True(t, ok)
-	require.NotNil(t, currentGenesis.ExtraConfig)
+	require.Equal(t, olocalstatequery.GenesisConfigLayoutCurrent, currentGenesis.Layout)
+	require.Nil(t, currentGenesis.ExtraConfig)
+	currentWire, err := cbor.Encode(currentGenesis)
+	require.NoError(t, err)
+	var currentWireFields []cbor.RawMessage
+	_, err = cbor.Decode(currentWire, &currentWireFields)
+	require.NoError(t, err)
+	require.Len(t, currentWireFields, 16)
+	require.Equal(t, "80", hex.EncodeToString(currentWireFields[15]))
 
 	legacy, err := genesis.MarshalCBOR()
 	require.NoError(t, err)
@@ -2569,6 +2584,8 @@ func TestQueryShelleyGetProposalsReturnsDepositProcedure(t *testing.T) {
 	}, nil))
 	ls := &LedgerState{db: db}
 	fxAttachLedgerDB(t, ls)
+	// The proposal and vote precede the boundary that opened the epoch.
+	ls.currentEpoch = models.Epoch{EpochId: 1, StartSlot: 200}
 	ls.publishSnapshotsLocked()
 
 	result, err := ls.queryShelleyGetProposals(context.Background(), nil, QueryPoint{}, nil)
@@ -2746,7 +2763,7 @@ func TestQueryHardForkEraHistory_TransitionKnown(t *testing.T) {
 
 	eraEnd, ok := lastEra[1].([]any)
 	require.True(t, ok, "EraEnd should be []any")
-	require.Len(t, eraEnd, 3, "EraEnd should be [relTime, slot, epoch]")
+	require.Len(t, eraEnd, 4, "EraEnd should be [relTime, slot, epoch, perasRound]")
 
 	actualSlot, ok := eraEnd[1].(uint64)
 	require.True(t, ok, "EraEnd slot should be uint64")
@@ -3681,6 +3698,7 @@ func TestQueryChainBlockNoAtFirstBlock(t *testing.T) {
 func protocolParamsQuery() *olocalstatequery.BlockQuery {
 	return &olocalstatequery.BlockQuery{
 		Query: &olocalstatequery.ShelleyQuery{
+			Era:   testQueryEra,
 			Query: &olocalstatequery.ShelleyCurrentProtocolParamsQuery{},
 		},
 	}
@@ -4161,9 +4179,10 @@ func TestQueryHardForkEraHistory_ScheduledDijkstraForkKeepsConwayEpoch(
 	result, err := ls.queryHardForkEraHistory(context.Background(), nil)
 	require.NoError(t, err)
 	eraList := result.(cbor.IndefLengthList)
-	// Eras with no epochs are omitted, so Conway leads the list.
-	require.Len(t, eraList, 2)
-	conwayEra := eraList[0].([]any)
+	// Byron through Babbage are zero-length eras ahead of Conway's epoch 0,
+	// and the scheduled Dijkstra era follows Conway.
+	require.Len(t, eraList, 8)
+	conwayEra := eraList[6].([]any)
 	conwayEnd := conwayEra[1].([]any)
 	assert.Equal(t, uint64(epochLen), conwayEnd[1],
 		"Conway must run through its whole epoch 0")
@@ -4299,8 +4318,8 @@ func TestQueryHardForkEraHistory_ScheduledForkEndsEraAtStoredBoundaryEpoch(
 	result, err := ls.queryHardForkEraHistory(context.Background(), nil)
 	require.NoError(t, err)
 	eraList := result.(cbor.IndefLengthList)
-	require.Len(t, eraList, 2)
-	conwayEnd := eraList[0].([]any)[1].([]any)
+	require.Len(t, eraList, 8)
+	conwayEnd := eraList[6].([]any)[1].([]any)
 	assert.Equal(t, uint64(epochLen), conwayEnd[1],
 		"Conway ends where the scheduled epoch starts")
 	assert.Equal(t, uint64(1), conwayEnd[2])

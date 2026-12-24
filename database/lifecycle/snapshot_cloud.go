@@ -321,8 +321,8 @@ func mirrorToCloud(
 }
 
 // SnapshotToCloud calls Snapshot to produce the local copy at dir exactly
-// as before, then — if name or description is non-empty — labels it (see
-// LabelSnapshot), then — if cloudDest is non-empty — additionally uploads
+// as before, then applies any name and description to its manifest. If
+// cloudDest is non-empty, it uploads
 // dir's contents to that destination (a base URI like "s3://bucket/prefix"
 // or "gcs://bucket/prefix"; see DestinationRegistry), nested one level
 // under this snapshot's own ID (dir's base name), mirroring the local

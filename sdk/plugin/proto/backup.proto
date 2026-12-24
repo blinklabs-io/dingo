@@ -1,0 +1,69 @@
+// Storage contract for lifecycle snapshot destinations.
+syntax = "proto3";
+
+package dingo.storage.backup.v0;
+
+// BackupDestination stores opaque snapshot objects. The node owns the
+// snapshot format, manifest authentication, and local filesystem paths.
+service BackupDestination {
+  // PutObject replaces an object only after receiving its complete stream.
+  // A successful response acknowledges durable publication of the object.
+  // The node publishes manifest.json after all payload uploads finish.
+  rpc PutObject (stream PutObjectRequest) returns (PutObjectResponse);
+  // GetObject reads one exact name. Return NotFound only for a confirmed
+  // missing object, and OutOfRange if its size exceeds max_bytes.
+  rpc GetObject (GetObjectRequest) returns (stream ObjectChunk);
+  // ListSnapshots lists immediate child prefixes of a base destination.
+  rpc ListSnapshots (ListSnapshotsRequest) returns (ListSnapshotsResponse);
+  // DeleteSnapshot removes objects under one exact snapshot prefix.
+  // It is idempotent and must refuse a bucket root.
+  rpc DeleteSnapshot (DeleteSnapshotRequest) returns (DeleteSnapshotResponse);
+}
+
+message Object {
+  string uri = 1;
+  string name = 2;
+}
+
+message PutObjectRequest {
+  // Send exactly one object header first, then zero or more data chunks.
+  // Data chunks are at most 64 KiB.
+  oneof part {
+    Object object = 1;
+    bytes data = 2;
+  }
+}
+
+message PutObjectResponse {}
+
+message GetObjectRequest {
+  Object object = 1;
+  // Inclusive limit, including zero for an empty object.
+  int64 max_bytes = 2;
+}
+
+message ObjectChunk {
+  // Nonempty payload of at most 64 KiB. EOF completes the object.
+  bytes data = 1;
+}
+
+message ListSnapshotsRequest {
+  string uri = 1;
+  string page_token = 2;
+  // Maximum total number of child prefixes and direct objects to inspect
+  // for this page. Direct objects are counted even though they aren't returned.
+  uint32 page_size = 3;
+}
+
+message ListSnapshotsResponse {
+  repeated string snapshot_ids = 1;
+  uint32 direct_object_count = 2;
+  // Empty on the final page. Otherwise pass back unchanged.
+  string next_page_token = 3;
+}
+
+message DeleteSnapshotRequest {
+  string uri = 1;
+}
+
+message DeleteSnapshotResponse {}

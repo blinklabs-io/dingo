@@ -209,7 +209,7 @@ func LoadConfig() (*Config, error) {
 // StartingMajorVersion. Returns (nil, false) when the major version maps
 // to no known era (which would indicate a misconfigured testnet.yaml).
 func (c *Config) StartingEra() (*eras.EraDesc, bool) {
-	return eras.EraForVersion(c.StartingMajorVersion)
+	return eras.EraForVersionIn(eras.Eras, c.StartingMajorVersion)
 }
 
 // HardForkEpoch returns the scheduled epoch at which the chain

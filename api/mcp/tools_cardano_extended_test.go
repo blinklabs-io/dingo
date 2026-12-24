@@ -23,8 +23,8 @@ import (
 	"math/big"
 	"strings"
 	"testing"
-	"time"
 
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger/allegra"
 	"github.com/blinklabs-io/gouroboros/ledger/alonzo"
@@ -42,14 +42,12 @@ import (
 func TestGetProtocolParameters(t *testing.T) {
 	t.Parallel()
 
-	server := mcp.NewServer(
-		&mcp.Implementation{Name: "test-server", Version: "1.0"},
-		nil,
+	server := newTestMCPServer(
+		t, DefaultProviderConfig(), ProviderDependencies{Network: "preview"},
 	)
-	RegisterCardanoTools(server, nil, nil, nil, "preview", 5*time.Second)
 
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 
 	_, err := server.Connect(ctx, serverTransport, nil)
@@ -78,14 +76,12 @@ func TestGetProtocolParameters(t *testing.T) {
 func TestDecodeAddress(t *testing.T) {
 	t.Parallel()
 
-	server := mcp.NewServer(
-		&mcp.Implementation{Name: "test-server", Version: "1.0"},
-		nil,
+	server := newTestMCPServer(
+		t, DefaultProviderConfig(), ProviderDependencies{Network: "preview"},
 	)
-	RegisterCardanoTools(server, nil, nil, nil, "preview", 5*time.Second)
 
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 
 	_, err := server.Connect(ctx, serverTransport, nil)
@@ -146,14 +142,12 @@ func TestDecodeAddress(t *testing.T) {
 func TestCalculateMinUtxo(t *testing.T) {
 	t.Parallel()
 
-	server := mcp.NewServer(
-		&mcp.Implementation{Name: "test-server", Version: "1.0"},
-		nil,
+	server := newTestMCPServer(
+		t, DefaultProviderConfig(), ProviderDependencies{Network: "preview"},
 	)
-	RegisterCardanoTools(server, nil, nil, nil, "preview", 5*time.Second)
 
 	clTr, srvTr := mcp.NewInMemoryTransports()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 
 	_, err := server.Connect(ctx, srvTr, nil)

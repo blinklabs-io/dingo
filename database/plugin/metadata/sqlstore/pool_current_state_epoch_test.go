@@ -46,8 +46,8 @@ func (w *poolCurrentWorkload) answer(
 	history = w.store.poolCurrentHistoryPools.Load() - history0
 	require.Equal(
 		w.t,
-		w.effective(true, start, ended, snapshot),
-		w.effective(false, start, ended, snapshot),
+		w.effective(true, start, ended, snapshot, noAppliedBound),
+		w.effective(false, start, ended, snapshot, noAppliedBound),
 	)
 	slots = map[string]uint64{}
 	for _, reg := range regs {
@@ -348,10 +348,12 @@ func TestPoolCurrentStateWritersRefresh(t *testing.T) {
 	)
 	// Each statement and the function that refreshes the pools it touches.
 	want := []string{
+		"cbor_offset.go UPDATE applied_transaction: the CBOR entry column, which no pool certificate or ranking key reads",
 		"certificates.go DELETE FROM certs: DeleteCertificatesAfterSlot",
 		"genesis_remove.go DELETE FROM applied_transaction: genesis transaction, which carries no certificate",
 		"pool.go INSERT INTO pool_registration: insertPoolRegistration callers ImportPool, applyPoolRegistrationCertificate",
 		"pool.go INSERT INTO pool_retirement: RetirePools",
+		"pool.go UPDATE pool_registration: metadata_present on an existing row whose flag is NULL, not a ranking key",
 		"transaction_certificates.go INSERT INTO certs: certificate rows hold no pool ranking key until a registration or retirement row refers to them",
 		"transaction_certificates.go INSERT INTO pool_retirement: applyPoolRetirementCertificate",
 		"transaction_certificates.go UPDATE certs: certificate_id back-reference, not a ranking key",

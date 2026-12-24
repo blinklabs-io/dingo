@@ -322,11 +322,11 @@ var pinnedEmbeddedGenesisHashes = map[string]embeddedGenesisHashes{
 		dijkstra: "ad58e282eff1f48c241faf6319f88ed54843821627a6be69470f05d7904e4601",
 	},
 	"musashi": {
-		byron:    "3cbc289e3855d93a54877d5106743e1a77cdee3aaed675e62f19c2a373d698a2",
-		shelley:  "d1b19e006c1198fb7ac9d53073c1a9f77acb1a9474c92310006ae4418290cda3",
+		byron:    "b94bef7ee06d12bc00d7cd0de3f456dc112d93d3a5446fbe656feef3d320f011",
+		shelley:  "58871f6880daafd25c786bb39cf837d44ea7f51947684e8740dc1b6cd94a8fec",
 		alonzo:   "a0f11e3609a551b5f6cb8feeeea30cb5b70839ec9dffcd726a5323a1e3f3b12a",
-		conway:   "7e237f0c935539f5571297e3171946dd83929719496cbf51d0dab814a47ae0de",
-		dijkstra: "868a465b7115ae653ec532f46eca1a31a89211a96e810d78f82d6e60e3cdca87",
+		conway:   "78b7bfd675ae7c9839bc7bd21abd904c4fbbac0dede2cb53eefcdcf280961e6e",
+		dijkstra: "9b64ab35e5d86db3b367cb30e95fa8833f9392dd3eecd3039da07d8d3e247b7e",
 	},
 	"prime-mainnet": {
 		byron:   "6b91f3c3d68ebeaa8dede86ba371a56ae60547dec6a8713d1fca6e403caa4605",
@@ -339,6 +339,18 @@ var pinnedEmbeddedGenesisHashes = map[string]embeddedGenesisHashes{
 		shelley: "0b67b0cb16e973478888efb1c7f69fca8e80489369afed94624a588e94a94f2b",
 		alonzo:  "0f715ff78fcab739c6cb2cc1073eb87d0ffe3514218bfa0337d416f6fbaf7886",
 		conway:  "01649daebfc1ae5646c6aab2bf07533cdf626fd49e270ac4258be7fe253c3cc1",
+	},
+	"vector-mainnet": {
+		byron:   "4f0f35eb49562354c5b686e381ff6159d651616e6b83efee2f6d8bcc60d0cded",
+		shelley: "2dc036ec7f13994762414806fd83efe6e04086b8b978d0f8093cfa33e5668eea",
+		alonzo:  "501e2702bddac606c398acf9733af26857de5c0424f6e421ea524cf7a0c30f99",
+		conway:  "94f5a0eaa77b789bdae334137413b4729fa04926410d4394c2c41fd3754cfb73",
+	},
+	"vector-testnet": {
+		byron:   "c0629408cdd5e92063e217cb0ec9c3d663203fd4a62fa4569b8d9adb80d82d9b",
+		shelley: "e0cee684c016ea3bb360b48878f48c2cc5961939bca0943be9e5162b186c039c",
+		alonzo:  "501e2702bddac606c398acf9733af26857de5c0424f6e421ea524cf7a0c30f99",
+		conway:  "08eba59c8a725375761de7d8a690a6a6d3e14c82020b18f6014dacaca7b4445e",
 	},
 }
 

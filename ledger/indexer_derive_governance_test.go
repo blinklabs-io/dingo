@@ -15,6 +15,7 @@
 package ledger
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -23,6 +24,7 @@ import (
 	"math/big"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database"
@@ -76,6 +78,8 @@ type governanceChain struct {
 	// postEnactmentSPO makes the Dijkstra ratification branch observable: the
 	// no-vote pool retires at the boundary, moving the yes stake over threshold.
 	postEnactmentSPO bool
+	// deriverLog, when set, receives the deriver's debug log.
+	deriverLog io.Writer
 }
 
 func newGovernanceChain(epoch models.Epoch, major uint) *governanceChain {
@@ -90,6 +94,15 @@ func newGovernanceChain(epoch models.Epoch, major uint) *governanceChain {
 			StakingKey: repeatByte(28, byte(0xe1+i)), Drep: credential,
 			AddedSlot: 1, Active: true,
 			Reward: types.Uint64((30 - 10*uint64(i)) * governanceAda),
+		})
+	}
+	for i, drepType := range []uint64{
+		models.DrepTypeAlwaysAbstain, models.DrepTypeAlwaysNoConfidence,
+	} {
+		c.accts = append(c.accts, &models.Account{
+			StakingKey: repeatByte(28, byte(0xe5+i)), DrepType: drepType,
+			AddedSlot: 1, Active: true,
+			Reward: types.Uint64((3 + uint64(i)) * governanceAda),
 		})
 	}
 	action := func(a any) []byte {
@@ -270,7 +283,7 @@ func (c *governanceChain) seedBasis(
 // LedgerDB keeps no DRep history.
 var governanceHistoryTables = []string{
 	"drep_expiry_history", "drep_dormancy_history", "drep_expiry_epoch_event",
-	"account_drep_clear",
+	"account_drep_clear", "governance_ratify_tally",
 }
 
 func optEpoch(v *uint64) string {
@@ -469,8 +482,12 @@ func requireGovernanceEquality(
 	// two boundaries from a block of each new epoch.
 	idx := newIndexerDBForDerive(t)
 	chain.seedIndexer(t, idx, f)
+	var deriverLog io.Writer = io.Discard
+	if chain.deriverLog != nil {
+		deriverLog = chain.deriverLog
+	}
 	d, err := indexer.NewDeriver(idx, indexer.DeriveConfig{
-		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Logger:     slog.New(slog.NewTextHandler(deriverLog, &slog.HandlerOptions{Level: slog.LevelDebug})),
 		NodeConfig: f.ls.config.CardanoNodeConfig,
 	})
 	require.NoError(t, err)
@@ -524,7 +541,53 @@ func requireGovernanceEquality(
 			return store.ReadFactRows(t.Context(), table, boundaries[0], math.MaxInt64, cursor, 100, txn.Metadata())
 		}, name)
 	}
+	requireDRepStakeSnapshots(t, f, store, idx,
+		[]models.Epoch{first.NewCurrentEpoch, second.NewCurrentEpoch})
 	return facts
+}
+
+// requireDRepStakeSnapshots checks that the IndexerDB records, for each
+// boundary, the DRep stake distribution the ledger's RATIFY read there.
+func requireDRepStakeSnapshots(
+	t *testing.T,
+	f *treasuryRolloverFixture,
+	store metadata.FactRowStore,
+	idx *database.Database,
+	epochs []models.Epoch,
+) {
+	t.Helper()
+	var want []string
+	for _, epoch := range epochs {
+		snapshot, err := f.ls.GovernanceBoundarySnapshotAtSlot(epoch.StartSlot)
+		require.NoError(t, err)
+		require.NotNil(t, snapshot, "epoch %d", epoch.EpochId)
+		require.NotEmpty(t, snapshot.DRepDistribution, "epoch %d", epoch.EpochId)
+		predefined := map[uint8]bool{}
+		for _, e := range snapshot.DRepDistribution {
+			if uint64(e.DRepType) > models.DrepTypeScriptHash {
+				require.Empty(t, e.Credential, "epoch %d", epoch.EpochId)
+				predefined[e.DRepType] = true
+			}
+			want = append(want, fmt.Sprintf(
+				"amount=%d boundary_slot=%d drep=%x drep_type=%d epoch=%d",
+				e.Stake, snapshot.BoundarySlot, e.Credential, e.DRepType,
+				snapshot.Epoch,
+			))
+		}
+		require.Equal(t, map[uint8]bool{
+			uint8(models.DrepTypeAlwaysAbstain):      true,
+			uint8(models.DrepTypeAlwaysNoConfidence): true,
+		}, predefined, "epoch %d", epoch.EpochId)
+	}
+	slices.Sort(want)
+	got := readFactTable(t, func(
+		table metadata.FactTable, cursor int64,
+	) (metadata.FactRows, int64, error) {
+		txn := idx.MetadataTxn(t.Context(), false)
+		defer txn.Release()
+		return store.ReadFactRows(t.Context(), table, 0, math.MaxInt64, cursor, 100, txn.Metadata())
+	}, "drep_stake_snapshot")
+	require.Equal(t, want, got)
 }
 
 func TestDerivedGovernanceEqualsTheLedgers(t *testing.T) {
@@ -540,6 +603,24 @@ func TestDerivedGovernanceEqualsTheLedgers(t *testing.T) {
 	require.Len(t, facts["network_donation"], 1)
 	require.Len(t, facts["drep_expiry_history"], 2)
 	require.NotEmpty(t, facts["drep_dormancy_history"])
+	// RATIFY accepts the motion of no confidence, a delaying action, and so
+	// evaluates nothing after it: the info action is tallied but has no
+	// threshold or verdict. AlwaysNoConfidence's stake is yes on the motion
+	// and no on the info action, AlwaysAbstain's leaves both denominators,
+	// and the motion has no committee threshold.
+	require.Equal(t, []string{
+		"accepted=0 boundary_slot=600 " +
+			"cc_abstain=0 cc_denominator=0 cc_met=<nil> cc_no=0 cc_threshold=<nil> cc_yes=0 " +
+			"drep_abstain=3000000 drep_denominator=54000000 drep_met=<nil> drep_no=4000000 drep_threshold=<nil> drep_yes=0 " +
+			"epoch=6 evaluated=0 evaluation_order=1 proposal_id=2 " +
+			"reason=delayed by an action accepted earlier at this boundary " +
+			"spo_abstain=0 spo_denominator=0 spo_met=<nil> spo_no=0 spo_threshold=<nil> spo_yes=0",
+		"accepted=1 boundary_slot=600 " +
+			"cc_abstain=0 cc_denominator=0 cc_met=1 cc_no=0 cc_threshold=<nil> cc_yes=0 " +
+			"drep_abstain=3000000 drep_denominator=54000000 drep_met=1 drep_no=0 drep_threshold=0 drep_yes=54000000 " +
+			"epoch=6 evaluated=1 evaluation_order=0 proposal_id=1 reason= " +
+			"spo_abstain=0 spo_denominator=0 spo_met=1 spo_no=0 spo_threshold=0 spo_yes=0",
+	}, facts["governance_ratify_tally"])
 }
 
 // Enacting protocol version 10 clears the delegations to DReps that are not
@@ -777,11 +858,46 @@ func TestDerivedMIREqualsTheLedgers(t *testing.T) {
 // ledger.
 func TestDerivedPostEnactmentRatificationEqualsTheLedgers(t *testing.T) {
 	t.Parallel()
+	var log syncBuffer
 	facts := requireGovernanceEquality(t, 11, func(c *governanceChain) {
 		c.postEnactmentSPO = true
+		c.deriverLog = &log
 		c.withHardForkTo(12)
 	})
+	// The boundary that enacts Dijkstra takes its distribution from the live
+	// aggregate after enactment; reconstructing it from history is the cost
+	// that grows with the chain.
+	require.Contains(t, log.String(), "computed snap-point stake distribution")
+	require.NotContains(t, log.String(), "no snap-point stake distribution")
 	proposals := strings.Join(facts["governance_proposal"], "\n")
 	require.Contains(t, proposals, "ratified_epoch=6")
 	require.Contains(t, proposals, "enacted_epoch=7")
+	// The tally records the thresholds the post-enactment parameters set
+	// and the pool stake left once the no-vote pool retired.
+	require.Len(t, facts["governance_ratify_tally"], 2)
+	tally := facts["governance_ratify_tally"][1]
+	for _, want := range []string{
+		"accepted=1 ", "evaluated=1 ", "drep_threshold=1/2 ", "spo_threshold=7/10 ",
+		"spo_yes=6000000000", "spo_denominator=6000000000 ", "spo_met=1 ",
+	} {
+		require.Contains(t, tally, want)
+	}
+}
+
+// syncBuffer is a bytes.Buffer safe for concurrent writes.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }

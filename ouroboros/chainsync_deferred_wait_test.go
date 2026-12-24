@@ -41,7 +41,7 @@ import (
 func TestChainsyncMissingAncestryRecoversWithoutPublicationWait(t *testing.T) {
 	t.Parallel()
 	f := newDeferredHeaderRecoveryFixture(t, "127.0.0.1:6049")
-	f.o.chainSelectionVerifyHeaderCrypto = func(
+	testHeaderCrypto(f.o).verify = func(
 		ouroboros.ConnectionId, gledger.BlockHeader,
 	) (uint64, error) {
 		return 0, ledger.ErrHeaderAncestryUnavailable
@@ -52,7 +52,7 @@ func TestChainsyncMissingAncestryRecoversWithoutPublicationWait(t *testing.T) {
 func TestChainsyncIdleDeferralRecoversWithoutPublicationWait(t *testing.T) {
 	t.Parallel()
 	f := newDeferredHeaderRecoveryFixture(t, "127.0.0.1:6050")
-	_, err := f.o.chainSelectionVerifyHeaderCrypto(f.conn, nil)
+	_, err := testHeaderCrypto(f.o).verify(f.conn, nil)
 	require.True(t, ledger.IsHeaderVerificationDeferred(err))
 	require.False(t, ledger.IsHeaderVerificationContextTransient(err))
 	setTestLedgerTip(t, f.o, ochainsync.Tip{
@@ -75,13 +75,12 @@ func requirePromptDeferredRecovery(
 	)
 	f.o.catchUpBandWaitTimeout = time.Minute
 	f.o.config.ChainsyncHeaderVerificationSettled = newSettleSignal().current
-	f.o.chainsyncLocalChainTips = func() ([]byte, []byte) {
-		hash := gledger.Blake2b256{0xa0}.Bytes()
-		return hash, hash
-	}
+	appendTestChainTip(t, f.o.ledgerState.Chain(),
+		testChainTip(100, 1, gledger.Blake2b256{0xa0}),
+	)
 	var attempts atomic.Int32
-	verify := f.o.chainSelectionVerifyHeaderCrypto
-	f.o.chainSelectionVerifyHeaderCrypto = func(
+	verify := testHeaderCrypto(f.o).verify
+	testHeaderCrypto(f.o).verify = func(
 		conn ouroboros.ConnectionId, header gledger.BlockHeader,
 	) (uint64, error) {
 		attempts.Add(1)
@@ -132,22 +131,21 @@ func TestChainsyncDeferredPublicationWaitPreservesPendingWork(t *testing.T) {
 			t.Parallel()
 			f := newForecastHorizonFixture(t, "10.0.0.50:3001")
 			installTestLedger(f.o, newTestLedgerState(t))
-			applied := gledger.Blake2b256{0xa0}.Bytes()
-			pending := gledger.Blake2b256{0xb0}.Bytes()
-			setTestLedgerTip(t, f.o, ochainsync.Tip{
-				Point: ocommon.NewPoint(100, applied), BlockNumber: 1,
-			})
-			f.o.chainsyncLocalChainTips = func() ([]byte, []byte) {
-				switch name {
-				case "queued-header":
-					return applied, pending
-				case "unapplied-block":
-					return pending, pending
-				case "transient-idle":
-					return applied, applied
-				default:
-					return nil, nil
-				}
+			applied := gledger.Blake2b256{0xa0}
+			pending := gledger.Blake2b256{0xb0}
+			appliedTip := testChainTip(100, 1, applied)
+			setTestLedgerTip(t, f.o, appliedTip)
+			c := f.o.ledgerState.Chain()
+			if name != "unknown-tips" {
+				appendTestChainTip(t, c, appliedTip)
+			}
+			switch name {
+			case "queued-header":
+				require.NoError(t, c.AddBlockHeader(t.Context(), &testBlockHeader{
+					hash: pending, prevHash: applied, slotNumber: 200, blockNumber: 2,
+				}))
+			case "unapplied-block":
+				appendTestChainTip(t, c, testChainTip(200, 2, pending))
 			}
 			deferred := deferredVerificationErr(t)
 			if name == "transient-idle" {
@@ -158,7 +156,7 @@ func TestChainsyncDeferredPublicationWaitPreservesPendingWork(t *testing.T) {
 			f.o.catchUpBandWaitTimeout = time.Minute
 			attempted := make(chan struct{}, 1)
 			var attempts atomic.Int32
-			f.o.chainSelectionVerifyHeaderCrypto = func(
+			testHeaderCrypto(f.o).verify = func(
 				ouroboros.ConnectionId, gledger.BlockHeader,
 			) (uint64, error) {
 				if attempts.Add(1) == 1 {
@@ -255,7 +253,7 @@ func TestChainsyncClientRollForwardWaitsOutDeferredVerification(t *testing.T) {
 	f.o.config.ChainsyncHeaderVerificationSettled = settle.current
 	var attempts atomic.Int32
 	attempted := make(chan struct{}, 4)
-	f.o.chainSelectionVerifyHeaderCrypto = func(
+	testHeaderCrypto(f.o).verify = func(
 		ouroboros.ConnectionId,
 		gledger.BlockHeader,
 	) (uint64, error) {
@@ -359,21 +357,15 @@ func TestChainsyncDeferredCompetingForkReachesSelection(t *testing.T) {
 	producerConn := newTestConnId("127.0.0.1:6091", "10.0.0.1:3001")
 	competitorConn := newTestConnId("127.0.0.1:6092", "10.0.0.2:3001")
 
-	var localTipMu sync.Mutex
-	localTipHash := ancestorHash.Bytes()
-	o.chainsyncLocalChainTips = func() ([]byte, []byte) {
-		localTipMu.Lock()
-		defer localTipMu.Unlock()
-		return append([]byte(nil), localTipHash...),
-			append([]byte(nil), localTipHash...)
-	}
-	o.chainSelectionShouldVerifyHeaderCrypto = func(ocommon.Point) bool {
+	ancestorTip := testChainTip(990, 99, ancestorHash)
+	appendTestChainTip(t, ls.Chain(), ancestorTip)
+	testHeaderCrypto(o).shouldVerify = func(ocommon.Point) bool {
 		return true
 	}
 	transientErr := transientContextErr(t)
 	var competitorAttempts atomic.Int32
 	competitorAttempted := make(chan struct{}, 1)
-	o.chainSelectionVerifyHeaderCrypto = func(
+	testHeaderCrypto(o).verify = func(
 		conn ouroboros.ConnectionId,
 		header gledger.BlockHeader,
 	) (uint64, error) {
@@ -424,19 +416,14 @@ func TestChainsyncDeferredCompetingForkReachesSelection(t *testing.T) {
 		),
 		BlockNumber: producer.BlockNumber(),
 	}
-	selector.SetLocalTip(ochainsync.Tip{
-		Point:       ocommon.NewPoint(990, ancestorHash.Bytes()),
-		BlockNumber: 99,
-	})
+	selector.SetLocalTip(ancestorTip)
 	deliver(producerConn, producer, producerTip)
 	best := selector.GetBestPeer()
 	require.NotNil(t, best)
 	require.Equal(t, producerConn.String(), best.String())
 
-	localTipMu.Lock()
-	localTipHash = producerHash.Bytes()
-	localTipMu.Unlock()
-	ls.SetTipForTesting(producerTip)
+	appendTestChainTip(t, ls.Chain(), producerTip)
+	publishTestAppliedTip(t, ls, producerTip)
 	selector.SetLocalTip(producerTip)
 
 	competitor := nonByronTestHeader{&testBlockHeader{
@@ -547,7 +534,7 @@ func TestChainsyncClientRollForwardParksHeaderDeferredPastWaitBound(
 	f.o.catchUpBandWaitTimeout = 50 * time.Millisecond
 	f.o.config.ChainsyncHeaderVerificationSettled = newSettleSignal().current
 	var attempts atomic.Int32
-	f.o.chainSelectionVerifyHeaderCrypto = func(
+	testHeaderCrypto(f.o).verify = func(
 		ouroboros.ConnectionId,
 		gledger.BlockHeader,
 	) (uint64, error) {
@@ -584,7 +571,7 @@ func TestChainsyncClientRollForwardRejectsInvalidHeaderWithoutWaiting(
 	settle := newSettleSignal()
 	f.o.config.ChainsyncHeaderVerificationSettled = settle.current
 	var attempts atomic.Int32
-	f.o.chainSelectionVerifyHeaderCrypto = func(
+	testHeaderCrypto(f.o).verify = func(
 		ouroboros.ConnectionId,
 		gledger.BlockHeader,
 	) (uint64, error) {
@@ -613,39 +600,63 @@ func TestChainsyncClientRollForwardForwardsDeferredLocalExtensionWithoutWaiting(
 ) {
 	t.Parallel()
 
-	f := newForecastHorizonFixture(t, "10.0.0.43:3001")
-	deferredErr := deferredVerificationErr(t)
-	f.o.catchUpBandWaitTimeout = time.Minute
-	f.o.config.ChainsyncHeaderVerificationSettled = newSettleSignal().current
-	header := newTestBlockHeader(400, 1, 0xb4)
-	header.(*testBlockHeader).prevHash[0] = 0xb0
-	parent := header.PrevHash().Bytes()
-	f.o.chainsyncLocalChainTips = func() ([]byte, []byte) {
-		return parent, parent
-	}
-	var attempts atomic.Int32
-	f.o.chainSelectionVerifyHeaderCrypto = func(
-		ouroboros.ConnectionId,
-		gledger.BlockHeader,
-	) (uint64, error) {
-		attempts.Add(1)
-		return 0, deferredErr
-	}
+	for _, tc := range []struct {
+		name        string
+		parent      gledger.Blake2b256
+		blockNumber uint64
+	}{
+		{"queued parent", gledger.Blake2b256{0xb0}, 2},
+		{"stored parent behind the queued tip", gledger.Blake2b256{0xa0}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		f.rollForward(t, header)
-	}()
-	testutil.RequireReceive(
-		t, done, 5*time.Second,
-		"a deferred local extension must not wait for a settle signal",
-	)
-	require.EqualValues(t, 1, attempts.Load())
-	testutil.RequireReceive(
-		t, f.ledgerCh, testutil.AsyncWait,
-		"a deferred local extension must reach the ledger queue",
-	)
+			f := newForecastHorizonFixture(t, "10.0.0.43:3001")
+			deferredErr := deferredVerificationErr(t)
+			f.o.catchUpBandWaitTimeout = time.Minute
+			f.o.config.ChainsyncHeaderVerificationSettled = newSettleSignal().current
+			header := newTestBlockHeader(400, tc.blockNumber, 0xb4)
+			header.(*testBlockHeader).prevHash = tc.parent
+			installTestQueuedChainParent(t, f.o, gledger.Blake2b256{0xb0})
+			var attempts atomic.Int32
+			testHeaderCrypto(f.o).verify = func(
+				ouroboros.ConnectionId,
+				gledger.BlockHeader,
+			) (uint64, error) {
+				attempts.Add(1)
+				return 0, deferredErr
+			}
+
+			connDone := make(chan any)
+			finished := make(chan struct{})
+			result := make(chan error, 1)
+			t.Cleanup(func() {
+				close(connDone)
+				testutil.RequireReceive(t, finished, testutil.AsyncWait,
+					"the callback must exit after connection close")
+			})
+			go func() {
+				defer close(finished)
+				result <- f.o.chainsyncClientRollForward(
+					ochainsync.CallbackContext{
+						ConnectionId: f.conn, ConnectionDoneChan: connDone,
+					},
+					0, header,
+					testChainTip(
+						header.SlotNumber(), header.BlockNumber(), header.Hash(),
+					),
+				)
+			}()
+			require.NoError(t, testutil.RequireReceive(t, result, 5*time.Second,
+				"a deferred local extension must not wait for a settle signal"))
+			require.EqualValues(t, 1, attempts.Load())
+			evt := testutil.RequireReceive(t, f.ledgerCh, testutil.AsyncWait,
+				"a deferred local extension must reach the ledger queue")
+			data, ok := evt.Data.(ledger.ChainsyncEvent)
+			require.True(t, ok)
+			require.Equal(t, header.Hash().Bytes(), data.Point.Hash)
+		})
+	}
 }
 
 // The wait budget covers the whole roll-forward: a header re-admitted past
@@ -667,7 +678,7 @@ func TestChainsyncClientRollForwardSharesDeferredWaitBudgetAcrossReadmission(
 		return true, nil
 	}
 	var attempts atomic.Int32
-	f.o.chainSelectionVerifyHeaderCrypto = func(
+	testHeaderCrypto(f.o).verify = func(
 		ouroboros.ConnectionId,
 		gledger.BlockHeader,
 	) (uint64, error) {
@@ -708,7 +719,7 @@ func TestChainsyncClientRollForwardReleasesDeferredWaitOnReadmissionReturn(
 		return admissions.Add(1) == 1, nil
 	}
 	var attempts atomic.Int32
-	f.o.chainSelectionVerifyHeaderCrypto = func(
+	testHeaderCrypto(f.o).verify = func(
 		ouroboros.ConnectionId,
 		gledger.BlockHeader,
 	) (uint64, error) {
@@ -747,15 +758,16 @@ func TestChainsyncClientRollForwardReleasesDeferredWaitOnReadmissionReturn(
 func TestChainsyncDeferredVerificationEndsOnRealTransportClose(t *testing.T) {
 	t.Parallel()
 	f := newPatienceRollForwardFixture(t, true)
-	f.o.chainSelectionShouldVerifyHeaderCrypto = func(ocommon.Point) bool { return true }
+	testHeaderCrypto(f.o).shouldVerify = func(ocommon.Point) bool { return true }
 	settle := newSettleSignal()
 	f.o.config.ChainsyncHeaderVerificationSettled = settle.current
 	f.o.catchUpBandWaitTimeout = time.Minute
 	deferred := transientContextErr(t)
 	var cleanupRelease atomic.Bool
 	entered := make(chan struct{}, 1)
-	returned := make(chan error, 1)
-	f.o.chainSelectionVerifyHeaderCrypto = func(ouroboros.ConnectionId, gledger.BlockHeader) (uint64, error) {
+	returned := make(chan struct{})
+	var signalReturned sync.Once
+	testHeaderCrypto(f.o).verify = func(ouroboros.ConnectionId, gledger.BlockHeader) (uint64, error) {
 		select {
 		case entered <- struct{}{}:
 		default:
@@ -796,7 +808,8 @@ func TestChainsyncDeferredVerificationEndsOnRealTransportClose(t *testing.T) {
 	}()
 	clientConfig := ochainsync.NewConfig(ochainsync.WithPipelineLimit(1), ochainsync.WithRollForwardFunc(func(cb ochainsync.CallbackContext, typ uint, v any, tip ochainsync.Tip) error {
 		err := f.o.chainsyncClientRollForward(cb, typ, v, tip)
-		returned <- err
+		// Observe the first callback without blocking any subsequent delivery.
+		signalReturned.Do(func() { close(returned) })
 		return err
 	},
 	),
@@ -805,11 +818,21 @@ func TestChainsyncDeferredVerificationEndsOnRealTransportClose(t *testing.T) {
 	require.NoError(t, err)
 	server := testutil.RequireReceive(t, serverReady, 5*time.Second, "server handshake")
 	require.NoError(t, server.err)
+	// Close joins the protocol callbacks, so bound it: a callback that never
+	// returns fails the test instead of stalling the package.
+	closeBounded := func(c *ouroboros.Connection) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return c.Close(ctx)
+	}
 	t.Cleanup(func() {
 		cleanupRelease.Store(true)
 		settle.publish()
-		_ = client.Close(context.Background())
-		_ = server.conn.Close(context.Background())
+		for _, c := range []*ouroboros.Connection{client, server.conn} {
+			if err := closeBounded(c); errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("connection close did not finish: %v", err)
+			}
+		}
 	})
 	require.True(t, f.state.AddClientConnId(client.Id()))
 	f.state.SetClientConnId(client.Id())
@@ -825,8 +848,8 @@ func TestChainsyncDeferredVerificationEndsOnRealTransportClose(t *testing.T) {
 	}
 	testutil.RequireNoReceive(t, returned, 100*time.Millisecond, "callback must really be parked before disconnect")
 	closed := make(chan error, 1)
-	go func() { closed <- client.Close(context.Background()) }()
+	go func() { closed <- closeBounded(client) }()
 	testutil.RequireReceive(t, returned, 5*time.Second, "connection shutdown must release verification before protocol completion")
-	require.NoError(t, testutil.RequireReceive(t, closed, 5*time.Second, "connection close must join the protocol callback"))
+	require.NoError(t, testutil.RequireReceive(t, closed, 10*time.Second, "connection close must join the protocol callback"), "connection close must join the protocol callback")
 	testutil.RequireNoReceive(t, ledgerCh, 100*time.Millisecond, "a disconnected unverified header must not reach the ledger")
 }

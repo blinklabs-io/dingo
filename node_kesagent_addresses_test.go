@@ -16,8 +16,10 @@ package dingo
 
 import (
 	"bytes"
+	"context"
 	"log/slog"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -90,23 +92,34 @@ func TestNodeRemoteAgentAddresses(t *testing.T) {
 	require.True(t, ks.kesAgentConfigured())
 }
 
-// admissionProfiles listens on plain TCP as a remote KES agent would, and
-// sends the profile of every admission request it reads to the returned
-// channel. It admits nobody: the connection closes after the request.
-func admissionProfiles(t *testing.T) (string, <-chan string) {
+// listenForKESAdmissions serves the Hello and admission request on a
+// loopback connection before passing the session to its handler.
+func listenForKESAdmissions(
+	t *testing.T,
+	handler func(net.Conn, wire.AttestationRequest),
+) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = ln.Close() })
-	profiles := make(chan string, 8)
+	ctx := t.Context()
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		_ = ln.Close()
+		<-done
+	})
 	go func() {
+		defer close(done)
+		var sessions sync.WaitGroup
+		defer sessions.Wait()
 		for {
 			conn, err := ln.Accept()
 			if err != nil {
 				return
 			}
-			func() {
+			sessions.Go(func() {
 				defer conn.Close()
+				stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+				defer stop()
 				if err := wire.WriteFrameLimit(conn, wire.MaxSignFrameLen, wire.Hello{
 					Protocol: wire.AttestedProtocolID, Mode: wire.ModeSign,
 				}); err != nil {
@@ -118,11 +131,26 @@ func admissionProfiles(t *testing.T) (string, <-chan string) {
 				); err != nil {
 					return
 				}
-				profiles <- req.Profile
-			}()
+				handler(conn, req)
+			})
 		}
 	}()
-	return ln.Addr().String(), profiles
+	return ln.Addr().String()
+}
+
+// admissionProfiles receives the profiles requested by clients and closes
+// each connection without admitting the client.
+func admissionProfiles(t *testing.T) (string, <-chan string) {
+	t.Helper()
+	profiles := make(chan string, 8)
+	ctx := t.Context()
+	addr := listenForKESAdmissions(t, func(_ net.Conn, req wire.AttestationRequest) {
+		select {
+		case profiles <- req.Profile:
+		case <-ctx.Done():
+		}
+	})
+	return addr, profiles
 }
 
 func TestPoolKeySourceSendsTheAgentProfileAtAdmission(t *testing.T) {

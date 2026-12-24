@@ -138,20 +138,13 @@ func BuildEraParams(
 		// #nosec G115
 		SlotLength:    time.Duration(slotLenMs) * time.Millisecond,
 		SafeZoneSlots: safeZone,
-		// GenesisWindow is not yet tracked per era in dingo; defaulting to
-		// the safe-zone value mirrors the Haskell default for Shelley.
+		// Consensus gives every era a genesis window equal to its safe
+		// zone: 2k for Byron, the stability window ceil(3k/f) after it.
 		GenesisWindow: safeZone,
 	}, nil
 }
 
-// BuildShape constructs a hardfork.Shape from dingo's static era table.
-// The shape's SystemStart comes from the Shelley genesis; each entry's
-// EraParams are built via BuildEraParams; the protocol-version range
-// is read directly from EraDesc.MinMajorVersion / MaxMajorVersion.
-func BuildShape(cfg *cardano.CardanoNodeConfig) (hardfork.Shape, error) {
-	return BuildShapeForEras(cfg, Eras)
-}
-
+// BuildShapeWithDijkstra builds the hardfork shape for the active eras.
 func BuildShapeWithDijkstra(
 	cfg *cardano.CardanoNodeConfig,
 	enableDijkstra bool,
@@ -159,6 +152,8 @@ func BuildShapeWithDijkstra(
 	return BuildShapeForEras(cfg, ActiveEras(enableDijkstra))
 }
 
+// BuildShapeForEras combines the Shelley genesis system start with the
+// timing and protocol version ranges of the supplied eras.
 func BuildShapeForEras(
 	cfg *cardano.CardanoNodeConfig,
 	eraList []EraDesc,

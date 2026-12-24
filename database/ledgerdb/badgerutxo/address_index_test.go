@@ -17,10 +17,10 @@ package badgerutxo_test
 import (
 	"bytes"
 	"context"
-	"errors"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb/badgerutxo"
+	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
 )
 
@@ -111,25 +111,56 @@ func TestIndexBuildResumesAfterAStop(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	plain := open(t, dir)
-	const total = 1300
+	const (
+		total      = 1300
+		firstBatch = 500
+	)
 	outs := make([]badgerutxo.Output, 0, total)
+	wantRefs := make([]badgerutxo.Ref, 0, total)
 	for i := range total {
-		outs = append(outs, out(0xAA, uint32(i))) //nolint:gosec // small test value
+		o := out(0xAA, uint32(i)) //nolint:gosec // small test value
+		outs = append(outs, o)
+		wantRefs = append(wantRefs, o.Ref)
 	}
 	bootstrap(t, plain, point(1, 0x01), outs...)
 	require.NoError(t, plain.Close())
 
-	stop := errors.New("stopped")
-	_, err := openIndexed(t, dir, badgerutxo.StopIndexBuildAfterForTest(1, stop))
-	require.ErrorIs(t, err, stop)
+	// Stage an alternate index row in the second transaction, then make
+	// Badger reject the next key. Both writes in that batch should abort.
+	attempted := 0
+	_, err := openIndexed(t, dir, badgerutxo.WithIndexer(func(cbor []byte) [][]byte {
+		attempted++
+		switch attempted {
+		case firstBatch + 1:
+			return [][]byte{{'t', 0xBB}}
+		case firstBatch + 2:
+			return [][]byte{make([]byte, 64<<10)}
+		default:
+			return byFirstByte(cbor)
+		}
+	}))
+	require.ErrorContains(t, err, "badgerutxo: index outputs: Key with size")
+	require.Equal(t, firstBatch+2, attempted)
 
-	s, err := openIndexed(t, dir)
+	plain = open(t, dir)
+	ok, statusErr := plain.AddressIndexed()
+	require.NoError(t, plain.Close())
+	require.NoError(t, statusErr)
+	require.False(t, ok, "partial index published as complete")
+
+	resumed := 0
+	s, err := openIndexed(t, dir, badgerutxo.WithIndexer(func(cbor []byte) [][]byte {
+		resumed++
+		return byFirstByte(cbor)
+	}))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, s.Close()) })
-	ok, err := s.AddressIndexed()
+	require.Equal(t, total-firstBatch, resumed, "resume must skip the committed rows")
+	ok, err = s.AddressIndexed()
 	require.NoError(t, err)
 	require.True(t, ok)
-	require.Len(t, indexed(t, s, 0xAA, nil), total)
+	require.Equal(t, wantRefs, indexed(t, s, 0xAA, nil))
+	require.Empty(t, indexed(t, s, 0xBB, nil), "aborted index row survived retry")
 }
 
 func TestIndexReadRefusedWithoutAnIndexer(t *testing.T) {
@@ -163,4 +194,59 @@ func TestRestoreBuildsTheIndex(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, []badgerutxo.Ref{ref(0xAA, 0)}, indexed(t, s, 0xAA, nil))
 	require.Equal(t, []badgerutxo.Ref{ref(0xBB, 0)}, indexed(t, s, 0xBB, nil))
+}
+
+// A view as of an earlier point reads the output index too: the snapshot's
+// indexed outputs the point left alone, merged in reference order with the
+// ones the journal restored, and none created after the point.
+func TestAsOfEachIndexedReadsTheSetAtThePoint(t *testing.T) {
+	t.Parallel()
+	s, err := openIndexed(t, t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	bootstrap(t, s, point(10, 0x01), out(0xAA, 0), out(0xAA, 2), out(0xBB, 0))
+	tip := point(20, 0x02)
+	_, err = s.ApplyBatch(&tip, []badgerutxo.Change{{
+		Point:   tip,
+		Added:   []badgerutxo.Output{out(0xAA, 1), out(0xAA, 3)},
+		Removed: []badgerutxo.Ref{ref(0xAA, 0), ref(0xBB, 0)},
+	}})
+	require.NoError(t, err)
+
+	asOf := func(p ocommon.Point, bodies ...[]byte) []badgerutxo.Ref {
+		t.Helper()
+		v, err := s.AsOf(p)
+		require.NoError(t, err)
+		defer v.Close()
+		var got []badgerutxo.Ref
+		require.NoError(t, v.EachIndexed(bodies, func(o badgerutxo.Output) error {
+			got = append(got, o.Ref)
+			return nil
+		}))
+		return got
+	}
+	require.Equal(t, []badgerutxo.Ref{ref(0xAA, 0), ref(0xAA, 2)},
+		asOf(point(10, 0x01), []byte{'t', 0xAA}))
+	require.Equal(
+		t,
+		[]badgerutxo.Ref{ref(0xAA, 0), ref(0xAA, 2), ref(0xBB, 0)},
+		asOf(point(10, 0x01), []byte{'t', 0xAA}, []byte{'t', 0xBB}),
+	)
+	require.Equal(t, []badgerutxo.Ref{ref(0xAA, 1), ref(0xAA, 2), ref(0xAA, 3)},
+		asOf(tip, []byte{'t', 0xAA}))
+	require.Empty(t, asOf(tip, []byte{'t', 0xBB}))
+}
+
+func TestAsOfEachIndexedWithoutAnIndex(t *testing.T) {
+	t.Parallel()
+	s := open(t, t.TempDir())
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	bootstrap(t, s, point(10, 0x01), out(0xAA, 0))
+	v, err := s.AsOf(point(10, 0x01))
+	require.NoError(t, err)
+	defer v.Close()
+	err = v.EachIndexed([][]byte{{'t', 0xAA}}, func(badgerutxo.Output) error {
+		return nil
+	})
+	require.ErrorIs(t, err, badgerutxo.ErrAddressIndexUnavailable)
 }

@@ -45,12 +45,13 @@ func (n *Node) startIndexerPlannerStatsManager(
 	ctx context.Context,
 	withStartup bool,
 ) error {
-	n.indexerPlannerStatsMgr = n.newPlannerStatsManager(n.indexerDB)
-	if n.indexerPlannerStatsMgr == nil {
+	mgr := n.newPlannerStatsManager(n.indexerDB)
+	n.indexerPlannerStatsMgr.Store(mgr)
+	if mgr == nil {
 		return nil
 	}
 	if withStartup {
-		return n.indexerPlannerStatsMgr.StartWithStartup(ctx)
+		return mgr.StartWithStartup(ctx)
 	}
-	return n.indexerPlannerStatsMgr.Start(ctx)
+	return mgr.Start(ctx)
 }

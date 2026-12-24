@@ -19,6 +19,7 @@ import (
 	"math/big"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/event"
@@ -29,12 +30,11 @@ import (
 )
 
 // gddFixture drives a Genesis-mode selector with k=40, a configured 120-slot
-// window and a fake clock. Peers share a block at slot 10; the window under
+// window. Peers share a block at slot 10; the window under
 // comparison is therefore (10, 130].
 type gddFixture struct {
 	cs          *ChainSelector
 	mu          sync.Mutex
-	now         time.Time
 	disconnects []GenesisDensityDisconnect
 }
 
@@ -51,7 +51,7 @@ func newGDDFixtureWindow(
 	windowSlots uint64,
 ) *gddFixture {
 	t.Helper()
-	f := &gddFixture{now: time.Unix(1_700_000_000, 0)}
+	f := &gddFixture{}
 	f.cs = NewChainSelector(ChainSelectorConfig{
 		GenesisMode:        genesis,
 		SecurityParam:      40,
@@ -62,25 +62,14 @@ func newGDDFixtureWindow(
 			f.disconnects = append(f.disconnects, d)
 		},
 	})
-	f.cs.nowFn = func() time.Time {
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		return f.now
-	}
 	return f
-}
-
-func (f *gddFixture) advance(d time.Duration) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.now = f.now.Add(d)
 }
 
 // evaluate runs one selector evaluation after the rate-limit interval has
 // elapsed. Header delivery can itself trigger an evaluation, which would
 // otherwise leave the explicit one inside the interval.
 func (f *gddFixture) evaluate() {
-	f.advance(2 * GenesisDensityEvaluationInterval)
+	time.Sleep(2 * GenesisDensityEvaluationInterval)
 	f.cs.EvaluateAndSwitch()
 }
 
@@ -178,17 +167,20 @@ func slotRange(from, to uint64) []uint64 {
 
 func TestGDDDisconnectsProvablySparserPeer(t *testing.T) {
 	t.Parallel()
-	f := newGDDFixture(t, true)
-	dense, sparse := corrConn(1), corrConn(2)
-	f.deliver(t, dense, 0, append([]uint64{10}, slotRange(11, 50)...)...)
-	// Sparse peer: 2 blocks in (10,130], head past the window end, so its
-	// window is complete and cannot gain density. Its blocks sit after the
-	// dense peer's, so the intersection stays at slot 10.
-	f.deliver(t, sparse, 0, 10, 60, 100, 200)
 
-	f.evaluate()
+	synctest.Test(t, func(t *testing.T) {
+		f := newGDDFixture(t, true)
+		dense, sparse := corrConn(1), corrConn(2)
+		f.deliver(t, dense, 0, append([]uint64{10}, slotRange(11, 50)...)...)
+		// Sparse peer: 2 blocks in (10,130], head past the window end, so its
+		// window is complete and cannot gain density. Its blocks sit after the
+		// dense peer's, so the intersection stays at slot 10.
+		f.deliver(t, sparse, 0, 10, 60, 100, 200)
 
-	assert.Equal(t, []ouroboros.ConnectionId{sparse}, f.disconnected())
+		f.evaluate()
+
+		assert.Equal(t, []ouroboros.ConnectionId{sparse}, f.disconnected())
+	})
 }
 
 // Forks that branch exactly where each peer's chainsync session intersected
@@ -196,18 +188,21 @@ func TestGDDDisconnectsProvablySparserPeer(t *testing.T) {
 // fragments, so the sparser fork is provably sparser.
 func TestGDDDisconnectsSparserForkBranchingAtSessionIntersection(t *testing.T) {
 	t.Parallel()
-	f := newGDDFixture(t, true)
-	dense, sparse := corrConn(1), corrConn(2)
-	intersection := genesisTip(10, "h10", 10)
-	advertised := genesisTip(1_000_000, "adv", 1_000)
-	intersectSession(f.cs, dense, intersection, advertised)
-	intersectSession(f.cs, sparse, intersection, advertised)
-	f.deliverFrom(t, dense, intersection, slotRange(11, 50)...)
-	f.deliverFrom(t, sparse, intersection, 60, 100, 200)
 
-	f.evaluate()
+	synctest.Test(t, func(t *testing.T) {
+		f := newGDDFixture(t, true)
+		dense, sparse := corrConn(1), corrConn(2)
+		intersection := genesisTip(10, "h10", 10)
+		advertised := genesisTip(1_000_000, "adv", 1_000)
+		intersectSession(f.cs, dense, intersection, advertised)
+		intersectSession(f.cs, sparse, intersection, advertised)
+		f.deliverFrom(t, dense, intersection, slotRange(11, 50)...)
+		f.deliverFrom(t, sparse, intersection, 60, 100, 200)
 
-	assert.Equal(t, []ouroboros.ConnectionId{sparse}, f.disconnected())
+		f.evaluate()
+
+		assert.Equal(t, []ouroboros.ConnectionId{sparse}, f.disconnected())
+	})
 }
 
 // The session intersection is placed one block below the first header, so it
@@ -252,33 +247,36 @@ func TestSessionAnchorRequiresFirstHeaderToNameIt(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			f := newGDDFixture(t, true)
-			conn := corrConn(1)
-			advertised := genesisTip(1_000_000, "adv", 1_000)
-			intersectSession(f.cs, conn, intersection, advertised)
-			require.True(t, f.cs.updatePeerTipObservedLinked(
-				conn,
-				advertised,
-				tc.observed,
-				nil,
-				PraosTiebreakerViewFromTip(
+
+			synctest.Test(t, func(t *testing.T) {
+				f := newGDDFixture(t, true)
+				conn := corrConn(1)
+				advertised := genesisTip(1_000_000, "adv", 1_000)
+				intersectSession(f.cs, conn, intersection, advertised)
+				require.True(t, f.cs.updatePeerTipObservedLinked(
+					conn,
+					advertised,
 					tc.observed,
 					nil,
-					PraosTiebreakerConfigUnknown(),
-				),
-				tc.link,
-			))
-			f.cs.mutex.RLock()
-			defer f.cs.mutex.RUnlock()
-			peerTip := f.cs.peerTips[conn]
-			require.NotNil(t, peerTip)
-			require.NotEmpty(t, peerTip.observedPoints)
-			assert.Equal(t, tc.wantBase, peerTip.observedPointBaseBlock)
-			assert.Equal(
-				t,
-				tc.wantFirst,
-				string(peerTip.observedPoints[0].Hash),
-			)
+					PraosTiebreakerViewFromTip(
+						tc.observed,
+						nil,
+						PraosTiebreakerConfigUnknown(),
+					),
+					tc.link,
+				))
+				f.cs.mutex.RLock()
+				defer f.cs.mutex.RUnlock()
+				peerTip := f.cs.peerTips[conn]
+				require.NotNil(t, peerTip)
+				require.NotEmpty(t, peerTip.observedPoints)
+				assert.Equal(t, tc.wantBase, peerTip.observedPointBaseBlock)
+				assert.Equal(
+					t,
+					tc.wantFirst,
+					string(peerTip.observedPoints[0].Hash),
+				)
+			})
 		})
 	}
 }
@@ -287,63 +285,72 @@ func TestSessionAnchorRequiresFirstHeaderToNameIt(t *testing.T) {
 // rollback point anchors the frontier the next header starts.
 func TestSessionAnchorAfterTrackedRollbackOutsideFrontier(t *testing.T) {
 	t.Parallel()
-	f := newGDDFixture(t, true)
-	conn := corrConn(1)
-	intersection := genesisTip(10, "h10", 10)
-	advertised := genesisTip(1_000_000, "adv", 1_000)
-	intersectSession(f.cs, conn, intersection, advertised)
-	f.deliverFrom(t, conn, intersection, slotRange(11, 20)...)
 
-	rollback := genesisTip(5, "h5", 5)
-	intersectSession(f.cs, conn, rollback, advertised)
-	f.deliverFrom(t, conn, rollback, 6)
+	synctest.Test(t, func(t *testing.T) {
+		f := newGDDFixture(t, true)
+		conn := corrConn(1)
+		intersection := genesisTip(10, "h10", 10)
+		advertised := genesisTip(1_000_000, "adv", 1_000)
+		intersectSession(f.cs, conn, intersection, advertised)
+		f.deliverFrom(t, conn, intersection, slotRange(11, 20)...)
 
-	f.cs.mutex.RLock()
-	defer f.cs.mutex.RUnlock()
-	peerTip := f.cs.peerTips[conn]
-	require.NotNil(t, peerTip)
-	require.Len(t, peerTip.observedPoints, 2)
-	assert.Equal(t, uint64(5), peerTip.observedPointBaseBlock)
-	assert.Equal(t, "h5", string(peerTip.observedPoints[0].Hash))
-	assert.Equal(t, "h6", string(peerTip.observedPoints[1].Hash))
+		rollback := genesisTip(5, "h5", 5)
+		intersectSession(f.cs, conn, rollback, advertised)
+		f.deliverFrom(t, conn, rollback, 6)
+
+		f.cs.mutex.RLock()
+		defer f.cs.mutex.RUnlock()
+		peerTip := f.cs.peerTips[conn]
+		require.NotNil(t, peerTip)
+		require.Len(t, peerTip.observedPoints, 2)
+		assert.Equal(t, uint64(5), peerTip.observedPointBaseBlock)
+		assert.Equal(t, "h5", string(peerTip.observedPoints[0].Hash))
+		assert.Equal(t, "h6", string(peerTip.observedPoints[1].Hash))
+	})
 }
 
 // The origin carries no hash, so a session that intersects there has no
 // anchor and its frontier starts at the first delivered header.
 func TestSessionAnchorSkipsOrigin(t *testing.T) {
 	t.Parallel()
-	f := newGDDFixture(t, true)
-	conn := corrConn(1)
-	advertised := genesisTip(1_000_000, "adv", 1_000)
-	intersectSession(f.cs, conn, ochainsync.Tip{}, advertised)
-	f.cs.mutex.RLock()
-	peerTip := f.cs.peerTips[conn]
-	require.NotNil(t, peerTip)
-	assert.False(t, peerTip.sessionAnchorSet)
-	f.cs.mutex.RUnlock()
 
-	f.deliverFrom(t, conn, genesisTip(0, "genesis", 0), 1)
+	synctest.Test(t, func(t *testing.T) {
+		f := newGDDFixture(t, true)
+		conn := corrConn(1)
+		advertised := genesisTip(1_000_000, "adv", 1_000)
+		intersectSession(f.cs, conn, ochainsync.Tip{}, advertised)
+		f.cs.mutex.RLock()
+		peerTip := f.cs.peerTips[conn]
+		require.NotNil(t, peerTip)
+		assert.False(t, peerTip.sessionAnchorSet)
+		f.cs.mutex.RUnlock()
 
-	f.cs.mutex.RLock()
-	defer f.cs.mutex.RUnlock()
-	require.Len(t, peerTip.observedPoints, 1)
-	assert.Equal(t, uint64(1), peerTip.observedPointBaseBlock)
-	assert.Equal(t, "h1", string(peerTip.observedPoints[0].Hash))
+		f.deliverFrom(t, conn, genesisTip(0, "genesis", 0), 1)
+
+		f.cs.mutex.RLock()
+		defer f.cs.mutex.RUnlock()
+		require.Len(t, peerTip.observedPoints, 1)
+		assert.Equal(t, uint64(1), peerTip.observedPointBaseBlock)
+		assert.Equal(t, "h1", string(peerTip.observedPoints[0].Hash))
+	})
 }
 
 func TestGDDKeepsPeerWithIncompleteWindow(t *testing.T) {
 	t.Parallel()
-	f := newGDDFixture(t, true)
-	dense, slow := corrConn(1), corrConn(2)
-	f.deliver(t, dense, 0, append([]uint64{10}, slotRange(11, 50)...)...)
-	// One block in the window so far, but its head (60) is short of the
-	// window end (130) and it advertises a tip far ahead: up to 70 more blocks
-	// may still arrive, so it is not provably sparser than 40.
-	f.deliver(t, slow, 0, 10, 60)
 
-	f.evaluate()
+	synctest.Test(t, func(t *testing.T) {
+		f := newGDDFixture(t, true)
+		dense, slow := corrConn(1), corrConn(2)
+		f.deliver(t, dense, 0, append([]uint64{10}, slotRange(11, 50)...)...)
+		// One block in the window so far, but its head (60) is short of the
+		// window end (130) and it advertises a tip far ahead: up to 70 more blocks
+		// may still arrive, so it is not provably sparser than 40.
+		f.deliver(t, slow, 0, 10, 60)
 
-	assert.Empty(t, f.disconnected())
+		f.evaluate()
+
+		assert.Empty(t, f.disconnected())
+	})
 }
 
 // A peer whose window is incomplete is only disconnected for a rival offering
@@ -353,26 +360,32 @@ func TestGDDKeepsPeerWithIncompleteWindow(t *testing.T) {
 // but 40 headers is not more than k=40.
 func TestGDDKeepsIncompletePeerAgainstRivalWithinK(t *testing.T) {
 	t.Parallel()
-	f := newGDDFixture(t, true)
-	dense, slow := corrConn(1), corrConn(2)
-	f.deliver(t, dense, 0, append([]uint64{10}, slotRange(11, 50)...)...)
-	f.deliver(t, slow, 0, 10, 125)
 
-	f.evaluate()
+	synctest.Test(t, func(t *testing.T) {
+		f := newGDDFixture(t, true)
+		dense, slow := corrConn(1), corrConn(2)
+		f.deliver(t, dense, 0, append([]uint64{10}, slotRange(11, 50)...)...)
+		f.deliver(t, slow, 0, 10, 125)
 
-	assert.Empty(t, f.disconnected())
+		f.evaluate()
+
+		assert.Empty(t, f.disconnected())
+	})
 }
 
 func TestGDDDisconnectsIncompletePeerAgainstRivalBeyondK(t *testing.T) {
 	t.Parallel()
-	f := newGDDFixture(t, true)
-	dense, slow := corrConn(1), corrConn(2)
-	f.deliver(t, dense, 0, append([]uint64{10}, slotRange(11, 51)...)...)
-	f.deliver(t, slow, 0, 10, 125)
 
-	f.evaluate()
+	synctest.Test(t, func(t *testing.T) {
+		f := newGDDFixture(t, true)
+		dense, slow := corrConn(1), corrConn(2)
+		f.deliver(t, dense, 0, append([]uint64{10}, slotRange(11, 51)...)...)
+		f.deliver(t, slow, 0, 10, 125)
 
-	assert.Equal(t, []ouroboros.ConnectionId{slow}, f.disconnected())
+		f.evaluate()
+
+		assert.Equal(t, []ouroboros.ConnectionId{slow}, f.disconnected())
+	})
 }
 
 // Without a configured window the selector falls back to 3k slots, not 3k/f.
@@ -381,15 +394,18 @@ func TestGDDDisconnectsIncompletePeerAgainstRivalBeyondK(t *testing.T) {
 // Genesis window makes that comparison meaningful.
 func TestGDDInactiveWithoutConfiguredWindow(t *testing.T) {
 	t.Parallel()
-	f := newGDDFixtureWindow(t, true, 0)
-	rival, peer := corrConn(1), corrConn(2)
-	f.deliver(t, rival, 0, 10, 11, 12)
-	// 1 block in (10,130], head past the window end: complete.
-	f.deliver(t, peer, 0, 10, 60, 200)
 
-	f.evaluate()
+	synctest.Test(t, func(t *testing.T) {
+		f := newGDDFixtureWindow(t, true, 0)
+		rival, peer := corrConn(1), corrConn(2)
+		f.deliver(t, rival, 0, 10, 11, 12)
+		// 1 block in (10,130], head past the window end: complete.
+		f.deliver(t, peer, 0, 10, 60, 200)
 
-	assert.Empty(t, f.disconnected())
+		f.evaluate()
+
+		assert.Empty(t, f.disconnected())
+	})
 }
 
 // The same 1-versus-2 shape over a full 3k/f window, where the peer's head
@@ -397,17 +413,20 @@ func TestGDDInactiveWithoutConfiguredWindow(t *testing.T) {
 // disconnects.
 func TestGDDDisconnectsCompleteSparsePeerOverGenesisWindow(t *testing.T) {
 	t.Parallel()
-	window := GenesisWindowSlotsForParams(40, big.NewRat(1, 20))
-	require.Equal(t, uint64(2400), window)
-	f := newGDDFixtureWindow(t, true, window)
-	rival, peer := corrConn(1), corrConn(2)
-	f.deliver(t, rival, 0, 10, 11, 12)
-	// 1 block in (10,2410], head past the window end: complete.
-	f.deliver(t, peer, 0, 10, 60, 2500)
 
-	f.evaluate()
+	synctest.Test(t, func(t *testing.T) {
+		window := GenesisWindowSlotsForParams(40, big.NewRat(1, 20))
+		require.Equal(t, uint64(2400), window)
+		f := newGDDFixtureWindow(t, true, window)
+		rival, peer := corrConn(1), corrConn(2)
+		f.deliver(t, rival, 0, 10, 11, 12)
+		// 1 block in (10,2410], head past the window end: complete.
+		f.deliver(t, peer, 0, 10, 60, 2500)
 
-	assert.Equal(t, []ouroboros.ConnectionId{peer}, f.disconnected())
+		f.evaluate()
+
+		assert.Equal(t, []ouroboros.ConnectionId{peer}, f.disconnected())
+	})
 }
 
 // A window derived without k or without a positive f is no Genesis window,
@@ -423,94 +442,112 @@ func TestGDDInactiveWithoutGenesisParams(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			f := newGDDFixtureWindow(t, true, window)
-			dense, sparse := corrConn(1), corrConn(2)
-			f.deliver(
-				t, dense, 0, append([]uint64{10}, slotRange(11, 50)...)...,
-			)
-			// 2 blocks, head past any window up to 6990 slots: complete.
-			f.deliver(t, sparse, 0, 10, 60, 100, 7000)
 
-			f.evaluate()
+			synctest.Test(t, func(t *testing.T) {
+				f := newGDDFixtureWindow(t, true, window)
+				dense, sparse := corrConn(1), corrConn(2)
+				f.deliver(
+					t, dense, 0, append([]uint64{10}, slotRange(11, 50)...)...,
+				)
+				// 2 blocks, head past any window up to 6990 slots: complete.
+				f.deliver(t, sparse, 0, 10, 60, 100, 7000)
 
-			assert.Empty(t, f.disconnected())
+				f.evaluate()
+
+				assert.Empty(t, f.disconnected())
+			})
 		})
 	}
 }
 
 func TestGDDNeverDisconnectsLastPeer(t *testing.T) {
 	t.Parallel()
-	f := newGDDFixture(t, true)
-	only := corrConn(1)
-	f.deliver(t, only, 0, 10, 60, 100, 200)
 
-	f.evaluate()
+	synctest.Test(t, func(t *testing.T) {
+		f := newGDDFixture(t, true)
+		only := corrConn(1)
+		f.deliver(t, only, 0, 10, 60, 100, 200)
 
-	assert.Empty(t, f.disconnected())
+		f.evaluate()
+
+		assert.Empty(t, f.disconnected())
+	})
 }
 
 func TestGDDKeepsLaggingPeerOnSameChain(t *testing.T) {
 	t.Parallel()
-	f := newGDDFixture(t, true)
-	ahead, behind := corrConn(1), corrConn(2)
-	f.deliver(t, ahead, 0, append([]uint64{1000}, slotRange(1001, 1040)...)...)
-	// The lagging peer is a strict prefix of the other chain and sits at its
-	// own tip (it advertises its head): it forks nowhere, so although it can
-	// gain no further density it must not be treated as sparse.
-	f.deliver(t, behind, 1002, 1000, 1001, 1002)
 
-	f.evaluate()
+	synctest.Test(t, func(t *testing.T) {
+		f := newGDDFixture(t, true)
+		ahead, behind := corrConn(1), corrConn(2)
+		f.deliver(t, ahead, 0, append([]uint64{1000}, slotRange(1001, 1040)...)...)
+		// The lagging peer is a strict prefix of the other chain and sits at its
+		// own tip (it advertises its head): it forks nowhere, so although it can
+		// gain no further density it must not be treated as sparse.
+		f.deliver(t, behind, 1002, 1000, 1001, 1002)
 
-	assert.Empty(t, f.disconnected())
+		f.evaluate()
+
+		assert.Empty(t, f.disconnected())
+	})
 }
 
 func TestGDDInactiveOutsideGenesisMode(t *testing.T) {
 	t.Parallel()
-	f := newGDDFixture(t, false)
-	dense, sparse := corrConn(1), corrConn(2)
-	f.deliver(t, dense, 0, append([]uint64{10}, slotRange(11, 50)...)...)
-	f.deliver(t, sparse, 0, 10, 60, 100, 200)
 
-	f.evaluate()
+	synctest.Test(t, func(t *testing.T) {
+		f := newGDDFixture(t, false)
+		dense, sparse := corrConn(1), corrConn(2)
+		f.deliver(t, dense, 0, append([]uint64{10}, slotRange(11, 50)...)...)
+		f.deliver(t, sparse, 0, 10, 60, 100, 200)
 
-	assert.Empty(t, f.disconnected())
+		f.evaluate()
+
+		assert.Empty(t, f.disconnected())
+	})
 }
 
 func TestGDDReportsEachPeerOnce(t *testing.T) {
 	t.Parallel()
-	f := newGDDFixture(t, true)
-	dense, sparse := corrConn(1), corrConn(2)
-	f.deliver(t, dense, 0, append([]uint64{10}, slotRange(11, 50)...)...)
-	f.deliver(t, sparse, 0, 10, 60, 100, 200)
 
-	f.evaluate()
-	f.evaluate()
+	synctest.Test(t, func(t *testing.T) {
+		f := newGDDFixture(t, true)
+		dense, sparse := corrConn(1), corrConn(2)
+		f.deliver(t, dense, 0, append([]uint64{10}, slotRange(11, 50)...)...)
+		f.deliver(t, sparse, 0, 10, 60, 100, 200)
 
-	assert.Len(t, f.disconnected(), 1)
+		f.evaluate()
+		f.evaluate()
+
+		assert.Len(t, f.disconnected(), 1)
+	})
 }
 
 // Evaluation is rate limited: a peer that becomes provably sparser inside the
 // rate-limit interval is only reported once the interval has elapsed.
 func TestGDDEvaluationIsRateLimited(t *testing.T) {
 	t.Parallel()
-	f := newGDDFixture(t, true)
-	dense, late := corrConn(1), corrConn(2)
-	f.deliver(t, dense, 0, append([]uint64{10}, slotRange(11, 50)...)...)
-	f.deliver(t, late, 0, 10, 60)
 
-	// First evaluation runs (late is undecidable) and starts the interval.
-	f.cs.EvaluateAndSwitch()
-	require.Empty(t, f.disconnected())
+	synctest.Test(t, func(t *testing.T) {
+		f := newGDDFixture(t, true)
+		dense, late := corrConn(1), corrConn(2)
+		f.deliver(t, dense, 0, append([]uint64{10}, slotRange(11, 50)...)...)
+		f.deliver(t, late, 0, 10, 60)
 
-	// late's window completes; the interval has not elapsed.
-	f.deliver(t, late, 0, 200)
-	f.advance(GenesisDensityEvaluationInterval / 2)
-	f.cs.EvaluateAndSwitch()
-	assert.Empty(t, f.disconnected(), "evaluated again inside the interval")
+		// First evaluation runs (late is undecidable) and starts the interval.
+		f.cs.EvaluateAndSwitch()
+		require.Empty(t, f.disconnected())
 
-	f.advance(GenesisDensityEvaluationInterval)
-	f.cs.EvaluateAndSwitch()
-	assert.Equal(t, []ouroboros.ConnectionId{late}, f.disconnected())
+		// late's window completes; the interval has not elapsed.
+		f.deliver(t, late, 0, 200)
+		time.Sleep(GenesisDensityEvaluationInterval / 2)
+		f.cs.EvaluateAndSwitch()
+		assert.Empty(t, f.disconnected(), "evaluated again inside the interval")
+
+		time.Sleep(GenesisDensityEvaluationInterval)
+		f.cs.EvaluateAndSwitch()
+		assert.Equal(t, []ouroboros.ConnectionId{late}, f.disconnected())
+	})
 }
 
 // A peer that has delivered everything up to its advertised tip is not
@@ -520,17 +557,20 @@ func TestGDDEvaluationIsRateLimited(t *testing.T) {
 // tip on a short fork.
 func TestGDDKeepsPeerAtAdvertisedTipOnShortFork(t *testing.T) {
 	t.Parallel()
-	f := newGDDFixture(t, true)
-	dense, waiting := corrConn(1), corrConn(2)
-	f.deliver(t, dense, 0, append([]uint64{1000}, slotRange(1001, 1040)...)...)
-	// One block in (1000,1120], at its advertised tip (1050), but no
-	// MsgAwaitReply has arrived. Slots start at 1000 so the advertised tip does
-	// not end Genesis mode.
-	f.deliver(t, waiting, 1050, 1000, 1050)
 
-	f.evaluate()
+	synctest.Test(t, func(t *testing.T) {
+		f := newGDDFixture(t, true)
+		dense, waiting := corrConn(1), corrConn(2)
+		f.deliver(t, dense, 0, append([]uint64{1000}, slotRange(1001, 1040)...)...)
+		// One block in (1000,1120], at its advertised tip (1050), but no
+		// MsgAwaitReply has arrived. Slots start at 1000 so the advertised tip does
+		// not end Genesis mode.
+		f.deliver(t, waiting, 1050, 1000, 1050)
 
-	assert.Empty(t, f.disconnected())
+		f.evaluate()
+
+		assert.Empty(t, f.disconnected())
+	})
 }
 
 func TestGDDUsesIdlingBoundOnlyAfterAwaitReply(t *testing.T) {
@@ -538,87 +578,99 @@ func TestGDDUsesIdlingBoundOnlyAfterAwaitReply(t *testing.T) {
 
 	t.Run("advertised tip equality is not idling", func(t *testing.T) {
 		t.Parallel()
-		f := newGDDFixture(t, true)
-		dense, waiting := corrConn(1), corrConn(2)
-		f.deliver(
-			t,
-			dense,
-			0,
-			append([]uint64{1000}, slotRange(1001, 1041)...)...,
-		)
-		f.deliver(t, waiting, 1050, 1000, 1050)
-		f.cs.peerTips[waiting].Tip = cloneObservedTip(
-			f.cs.peerTips[waiting].ObservedTip,
-		)
 
-		f.evaluate()
+		synctest.Test(t, func(t *testing.T) {
+			f := newGDDFixture(t, true)
+			dense, waiting := corrConn(1), corrConn(2)
+			f.deliver(
+				t,
+				dense,
+				0,
+				append([]uint64{1000}, slotRange(1001, 1041)...)...,
+			)
+			f.deliver(t, waiting, 1050, 1000, 1050)
+			f.cs.peerTips[waiting].Tip = cloneObservedTip(
+				f.cs.peerTips[waiting].ObservedTip,
+			)
 
-		assert.Empty(t, f.disconnected())
+			f.evaluate()
+
+			assert.Empty(t, f.disconnected())
+		})
 	})
 
 	t.Run("await reply proves the lower bound", func(t *testing.T) {
 		t.Parallel()
-		f := newGDDFixture(t, true)
-		dense, idling := corrConn(1), corrConn(2)
-		f.deliver(
-			t,
-			dense,
-			0,
-			append([]uint64{1000}, slotRange(1001, 1041)...)...,
-		)
-		f.deliver(t, idling, 1050, 1000, 1050)
-		point := f.cs.GetPeerTip(idling).ObservedTip.Point
-		f.cs.SetPeerIdling(idling, point)
 
-		f.evaluate()
+		synctest.Test(t, func(t *testing.T) {
+			f := newGDDFixture(t, true)
+			dense, idling := corrConn(1), corrConn(2)
+			f.deliver(
+				t,
+				dense,
+				0,
+				append([]uint64{1000}, slotRange(1001, 1041)...)...,
+			)
+			f.deliver(t, idling, 1050, 1000, 1050)
+			point := f.cs.GetPeerTip(idling).ObservedTip.Point
+			f.cs.SetPeerIdling(idling, point)
 
-		assert.Equal(t, []ouroboros.ConnectionId{idling}, f.disconnected())
+			f.evaluate()
+
+			assert.Equal(t, []ouroboros.ConnectionId{idling}, f.disconnected())
+		})
 	})
 }
 
 func TestPeerIdlingTracksAwaitReplyFrontier(t *testing.T) {
 	t.Parallel()
-	f := newGDDFixture(t, true)
-	peer := corrConn(1)
-	f.deliver(t, peer, 0, 10)
-	point10 := f.cs.GetPeerTip(peer).ObservedTip.Point
-	f.cs.SetPeerIdling(peer, point10)
-	require.True(t, f.cs.peerTips[peer].isIdling())
 
-	f.deliver(t, peer, 0, 11)
-	require.False(t, f.cs.peerTips[peer].isIdling())
+	synctest.Test(t, func(t *testing.T) {
+		f := newGDDFixture(t, true)
+		peer := corrConn(1)
+		f.deliver(t, peer, 0, 10)
+		point10 := f.cs.GetPeerTip(peer).ObservedTip.Point
+		f.cs.SetPeerIdling(peer, point10)
+		require.True(t, f.cs.peerTips[peer].isIdling())
 
-	// A delayed AwaitReply notification for the old frontier cannot mark the
-	// advanced peer idle.
-	f.cs.SetPeerIdling(peer, point10)
-	assert.False(t, f.cs.peerTips[peer].isIdling())
+		f.deliver(t, peer, 0, 11)
+		require.False(t, f.cs.peerTips[peer].isIdling())
 
-	point11 := f.cs.GetPeerTip(peer).ObservedTip.Point
-	f.cs.SetPeerIdling(peer, point11)
-	require.True(t, f.cs.peerTips[peer].isIdling())
-	f.cs.peerTips[peer].ApplyRollback(point10, genesisTip(20, "adv", 20))
-	assert.False(t, f.cs.peerTips[peer].isIdling())
+		// A delayed AwaitReply notification for the old frontier cannot mark the
+		// advanced peer idle.
+		f.cs.SetPeerIdling(peer, point10)
+		assert.False(t, f.cs.peerTips[peer].isIdling())
+
+		point11 := f.cs.GetPeerTip(peer).ObservedTip.Point
+		f.cs.SetPeerIdling(peer, point11)
+		require.True(t, f.cs.peerTips[peer].isIdling())
+		f.cs.peerTips[peer].ApplyRollback(point10, genesisTip(20, "adv", 20))
+		assert.False(t, f.cs.peerTips[peer].isIdling())
+	})
 }
 
 func TestDensityCandidatesAreInCanonicalOrder(t *testing.T) {
 	t.Parallel()
-	f := newGDDFixture(t, true)
-	x, y, z := corrConn(1), corrConn(2), corrConn(3)
-	for _, connId := range []ouroboros.ConnectionId{z, x, y} {
-		f.deliver(t, connId, 0, 1000)
-	}
 
-	want := []ouroboros.ConnectionId{x, y, z}
-	for range 32 {
-		f.cs.mutex.Lock()
-		candidates := f.cs.densityCandidatesLocked()
-		f.cs.mutex.Unlock()
-		got := make([]ouroboros.ConnectionId, 0, len(candidates))
-		for _, candidate := range candidates {
-			got = append(got, candidate.connId)
+	synctest.Test(t, func(t *testing.T) {
+		f := newGDDFixture(t, true)
+		x, y, z := corrConn(1), corrConn(2), corrConn(3)
+		for _, connId := range []ouroboros.ConnectionId{z, x, y} {
+			f.deliver(t, connId, 0, 1000)
 		}
-		assert.Equal(t, want, got)
-	}
+
+		want := []ouroboros.ConnectionId{x, y, z}
+		for range 32 {
+			f.cs.mutex.Lock()
+			candidates := f.cs.densityCandidatesLocked()
+			f.cs.mutex.Unlock()
+			got := make([]ouroboros.ConnectionId, 0, len(candidates))
+			for _, candidate := range candidates {
+				got = append(got, candidate.connId)
+			}
+			assert.Equal(t, want, got)
+		}
+	})
 }
 
 // Density is compared at each pair's own intersection, so "sparser than"
@@ -635,34 +687,37 @@ func TestGDDKeepsOnePeerWhenDensityIsCyclic(t *testing.T) {
 	for _, order := range orders {
 		t.Run(fmt.Sprint(order), func(t *testing.T) {
 			t.Parallel()
-			f := newGDDFixture(t, true)
-			x, y, z := corrConn(1), corrConn(2), corrConn(3)
-			shared := slotRange(1001, 1010)
-			feeds := []func(){
-				func() {
-					f.deliver(t, x, 0,
-						append([]uint64{1000}, slotRange(1101, 1120)...)...)
-				},
-				func() {
-					yslots := append([]uint64{1000}, shared...)
-					yslots = append(yslots, slotRange(1011, 1021)...)
-					f.deliver(t, y, 0, append(yslots, 1200)...)
-				},
-				func() {
-					zslots := append([]uint64{1000}, shared...)
-					zslots = append(zslots, slotRange(1031, 1039)...)
-					f.deliver(t, z, 0,
-						append(zslots, slotRange(1121, 1130)...)...)
-				},
-			}
-			for _, index := range order {
-				feeds[index]()
-			}
 
-			f.evaluate()
+			synctest.Test(t, func(t *testing.T) {
+				f := newGDDFixture(t, true)
+				x, y, z := corrConn(1), corrConn(2), corrConn(3)
+				shared := slotRange(1001, 1010)
+				feeds := []func(){
+					func() {
+						f.deliver(t, x, 0,
+							append([]uint64{1000}, slotRange(1101, 1120)...)...)
+					},
+					func() {
+						yslots := append([]uint64{1000}, shared...)
+						yslots = append(yslots, slotRange(1011, 1021)...)
+						f.deliver(t, y, 0, append(yslots, 1200)...)
+					},
+					func() {
+						zslots := append([]uint64{1000}, shared...)
+						zslots = append(zslots, slotRange(1031, 1039)...)
+						f.deliver(t, z, 0,
+							append(zslots, slotRange(1121, 1130)...)...)
+					},
+				}
+				for _, index := range order {
+					feeds[index]()
+				}
 
-			assert.Equal(t, []ouroboros.ConnectionId{x, y}, f.disconnected())
-			assert.NotContains(t, f.disconnected(), z)
+				f.evaluate()
+
+				assert.Equal(t, []ouroboros.ConnectionId{x, y}, f.disconnected())
+				assert.NotContains(t, f.disconnected(), z)
+			})
 		})
 	}
 }

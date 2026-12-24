@@ -78,11 +78,6 @@ func TestBlockfetchRequestMetricsCountIssuedRequests(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	o := newOuroboros(OuroborosConfig{PromRegistry: reg})
 	var requester blockfetchRangeRequester = &fakeBlockfetchRangeRequester{}
-	o.blockfetchConnClient = func(
-		ouroboros.ConnectionId,
-	) (blockfetchRangeRequester, error) {
-		return requester, nil
-	}
 	start := ocommon.NewPoint(1, make([]byte, lcommon.Blake2b256Size))
 	end := ocommon.NewPoint(2, make([]byte, lcommon.Blake2b256Size))
 
@@ -98,9 +93,9 @@ func TestBlockfetchRequestMetricsCountIssuedRequests(t *testing.T) {
 	require.Zero(t, last, "no request issued yet")
 
 	before := time.Now().Add(-time.Second)
-	_, err := o.BlockfetchClientRequestRange(testConnId(), start, end)
+	_, err := o.dispatchBlockfetchRange(requester, testConnId(), start, end)
 	require.NoError(t, err)
-	_, err = o.BlockfetchClientRequestRange(testConnId(), start, end)
+	_, err = o.dispatchBlockfetchRange(requester, testConnId(), start, end)
 	require.NoError(t, err)
 
 	issued, _ = metricValue(
@@ -114,7 +109,7 @@ func TestBlockfetchRequestMetricsCountIssuedRequests(t *testing.T) {
 
 	// A request the client refuses was never issued.
 	requester = failingRangeRequester{}
-	_, err = o.BlockfetchClientRequestRange(testConnId(), start, end)
+	_, err = o.dispatchBlockfetchRange(requester, testConnId(), start, end)
 	require.Error(t, err)
 	issued, _ = metricValue(
 		t, reg, "dingo_blockfetch_requests_issued_total", "",
@@ -141,11 +136,6 @@ func TestBlockfetchRequestMetricsCountCompletedRequests(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	o := newOuroboros(OuroborosConfig{PromRegistry: reg})
 	connId := testConnId()
-	o.blockfetchConnClient = func(
-		ouroboros.ConnectionId,
-	) (blockfetchRangeRequester, error) {
-		return &fakeBlockfetchRangeRequester{}, nil
-	}
 	start := ocommon.NewPoint(1, make([]byte, lcommon.Blake2b256Size))
 	end := ocommon.NewPoint(2, make([]byte, lcommon.Blake2b256Size))
 
@@ -160,8 +150,8 @@ func TestBlockfetchRequestMetricsCountCompletedRequests(t *testing.T) {
 	// Each request reaches RangeDoneFunc exactly once, under its own ID.
 	results := []error{nil, nil, errors.New("no blocks")}
 	for _, rangeErr := range results {
-		requestId, err := o.BlockfetchClientRequestRange(
-			connId, start, end,
+		requestId, err := o.dispatchBlockfetchRange(
+			&fakeBlockfetchRangeRequester{}, connId, start, end,
 		)
 		require.NoError(t, err)
 		require.NoError(t, o.blockfetchClientRangeDone(
@@ -208,15 +198,10 @@ func TestBlockfetchRequestMetricsSkipCompletionOfFailedRequest(t *testing.T) {
 	o := newOuroboros(OuroborosConfig{PromRegistry: reg})
 	connId := testConnId()
 	requester := &terminalThenFailRequester{o: o, connId: connId}
-	o.blockfetchConnClient = func(
-		ouroboros.ConnectionId,
-	) (blockfetchRangeRequester, error) {
-		return requester, nil
-	}
 	start := ocommon.NewPoint(1, make([]byte, lcommon.Blake2b256Size))
 	end := ocommon.NewPoint(2, make([]byte, lcommon.Blake2b256Size))
 
-	_, err := o.BlockfetchClientRequestRange(connId, start, end)
+	_, err := o.dispatchBlockfetchRange(requester, connId, start, end)
 	require.Error(t, err)
 
 	issued, _ := metricValue(
@@ -236,15 +221,10 @@ func TestBlockfetchRequestMetricsCountEarlyCompletion(t *testing.T) {
 	o := newOuroboros(OuroborosConfig{PromRegistry: reg})
 	connId := testConnId()
 	requester := &terminalBeforeIdRequester{o: o, connId: connId}
-	o.blockfetchConnClient = func(
-		ouroboros.ConnectionId,
-	) (blockfetchRangeRequester, error) {
-		return requester, nil
-	}
 	start := ocommon.NewPoint(1, make([]byte, lcommon.Blake2b256Size))
 	end := ocommon.NewPoint(2, make([]byte, lcommon.Blake2b256Size))
 
-	_, err := o.BlockfetchClientRequestRange(connId, start, end)
+	_, err := o.dispatchBlockfetchRange(requester, connId, start, end)
 	require.NoError(t, err)
 
 	issued, _ := metricValue(

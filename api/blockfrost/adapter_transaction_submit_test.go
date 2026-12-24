@@ -24,12 +24,19 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database"
 	dbtypes "github.com/blinklabs-io/dingo/database/types"
+	"github.com/blinklabs-io/dingo/internal/safedecode"
+	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/mempool"
+	"github.com/blinklabs-io/gouroboros/ledger/babbage"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -558,7 +565,7 @@ func TestTransactionEvaluateRejectsTrailingBytes(t *testing.T) {
 	adapter := &NodeAdapter{}
 	padded := append(submitTestTxCbor(t), 0x00)
 
-	_, err := adapter.TransactionEvaluate(t.Context(), padded)
+	_, err := adapter.TransactionEvaluate(t.Context(), padded, nil)
 
 	require.ErrorIs(t, err, ErrInvalidTransaction)
 }
@@ -583,4 +590,120 @@ func TestTransactionSubmitInputResolutionFailureIsNotARejection(t *testing.T) {
 	assert.ErrorIs(t, err, ErrLedgerUnavailable)
 	assert.NotErrorIs(t, err, ErrTransactionRejected)
 	assert.ErrorIs(t, err, mempool.ErrInputResolution)
+}
+
+// sizeCheckingSubmitter refuses every submission at the size check that runs
+// before the adapter's own decode.
+type sizeCheckingSubmitter struct {
+	stubSubmitter
+}
+
+func (s *sizeCheckingSubmitter) CheckSubmittedTxSize([]byte) error {
+	return shelley.MaxTxSizeUtxoError{TxSize: 20000, MaxTxSize: 16384}
+}
+
+// TestTransactionSubmitChecksSizeBeforeDecode submits bytes that are both
+// oversized and undecodable: the size refusal must win, since determining the
+// transaction type already runs the era decoders.
+func TestTransactionSubmitChecksSizeBeforeDecode(t *testing.T) {
+	t.Parallel()
+	submitter := &sizeCheckingSubmitter{}
+	adapter := &NodeAdapter{submitter: submitter}
+
+	_, err := adapter.TransactionSubmit(
+		context.Background(), []byte{0x84, 0xff},
+	)
+
+	var sizeErr shelley.MaxTxSizeUtxoError
+	require.ErrorAs(t, err, &sizeErr)
+	var rejected *TransactionRejectedError
+	require.ErrorAs(t, err, &rejected)
+	assert.Zero(t, submitter.calls)
+}
+
+// eraTaggedErr stands in for the mempool's validation error, which names the
+// era the transaction was validated in.
+type eraTaggedErr struct {
+	era uint
+	err error
+}
+
+func (e eraTaggedErr) Error() string       { return e.err.Error() }
+func (e eraTaggedErr) Unwrap() error       { return e.err }
+func (e eraTaggedErr) SubmissionEra() uint { return e.era }
+
+// cardano-node rejects a Conway transaction none of whose spending inputs
+// exist in its mempool rule, ahead of the ledger rules, so only that failure
+// takes the mempool's message; a LEDGER BadInputsUTxO, even for every input,
+// does not.
+func TestHandleTransactionSubmitAllInputsSpent(t *testing.T) {
+	t.Parallel()
+	tx, err := safedecode.Transaction(conway.EraIdConway, submitTestTxCbor(t))
+	require.NoError(t, err)
+	const mempoolMessage = `{"contents":{"contents":{"contents":{` +
+		`"era":"ShelleyBasedEraConway","error":["ConwayMempoolFailure ` +
+		`\"All inputs are spent. Transaction has probably already been ` +
+		`included\""],"kind":"ShelleyTxValidationError"},` +
+		`"tag":"TxValidationErrorInCardanoMode"},` +
+		`"tag":"TxCmdTxSubmitValidationError"},"tag":"TxSubmitFail"}`
+	mempoolFailure := &eras.AllInputsSpentError{}
+	badInputs := func(inputs []lcommon.TransactionInput) error {
+		return fmt.Errorf(
+			"conway utxo validation rule 0: %w",
+			shelley.BadInputsUtxoError{Inputs: inputs},
+		)
+	}
+	for _, tc := range []struct {
+		name  string
+		era   uint
+		cause error
+		spent bool
+	}{
+		{"mempool failure", conway.EraIdConway, mempoolFailure, true},
+		{
+			"ledger bad inputs",
+			conway.EraIdConway,
+			badInputs(tx.Inputs()),
+			false,
+		},
+		{
+			"collateral only",
+			conway.EraIdConway,
+			badInputs(tx.Collateral()),
+			false,
+		},
+		{"before conway", babbage.EraIdBabbage, mempoolFailure, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			submitErr := fmt.Errorf("validate transaction: %w", eraTaggedErr{
+				era: tc.era,
+				err: errors.Join(tc.cause),
+			})
+			b := newTestBlockfrost(&NodeAdapter{
+				submitter: &stubSubmitter{err: submitErr},
+			})
+			req := httptest.NewRequest(
+				http.MethodPost,
+				"/api/v0/tx/submit",
+				bytes.NewReader(submitTestTxCbor(t)),
+			)
+			req.Header.Set("Content-Type", "application/cbor")
+			w := httptest.NewRecorder()
+			b.handleTransactionSubmit(w, req)
+
+			require.Equal(t, http.StatusBadRequest, w.Code)
+			var resp ErrorResponse
+			require.NoError(t, json.NewDecoder(w.Body).Decode(&resp))
+			if tc.spent {
+				assert.Equal(t, mempoolMessage, resp.Message)
+			} else {
+				assert.True(
+					t,
+					strings.HasPrefix(resp.Message, "Transaction rejected: "),
+					resp.Message,
+				)
+			}
+		})
+	}
 }

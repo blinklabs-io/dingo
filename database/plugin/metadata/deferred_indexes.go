@@ -55,6 +55,16 @@ type ContextDeferredIndexDropper interface {
 	DropDeferredIndexesContext(ctx context.Context) error
 }
 
+// RetainedIndexEnsurer is an optional companion to DeferredIndexManager for
+// callers that resume an open deferred-index cycle. The cycle's DROP never
+// ran on this binary, so a database whose cycle was opened by an older binary
+// may lack indexes that binary dropped and this one keeps resident.
+type RetainedIndexEnsurer interface {
+	// EnsureRetainedIndexesContext creates every deferred.Retained index
+	// missing from the schema and leaves present ones alone.
+	EnsureRetainedIndexesContext(ctx context.Context) error
+}
+
 // MissingDeferredIndexLister lists missing entries in the complete deferred
 // index manifest, for restore paths that rebuild the full manifest.
 type MissingDeferredIndexLister interface {

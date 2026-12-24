@@ -26,8 +26,7 @@ func TestUtxoStakingPartialIndexSupportsVotingQueries(t *testing.T) {
 	t.Parallel()
 	store := newMigratedSQLiteStore(t)
 	for _, epoch := range []uint64{0, 100} {
-		single, _ := drepquery.VotingPowerSQL("sqlite", 0, []byte{1}, epoch)
-		for _, query := range []string{single, drepquery.VotingPowerBatchSQL("sqlite", epoch), drepquery.VotingPowerByTypeSQL("sqlite", epoch)} {
+		for _, query := range []string{drepquery.VotingPowerBatchSQL("sqlite", epoch), drepquery.VotingPowerByTypeSQL("sqlite", epoch)} {
 			// Collection placeholders normally expand through the caller's binder.
 			stmt, err := store.writeDB.Prepare(
 				strings.ReplaceAll(query, " IN ?", " IN (?)"),

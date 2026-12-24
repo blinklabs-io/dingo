@@ -14,29 +14,6 @@
 
 package lifecycle
 
-import (
-	"context"
-	"time"
-)
-
-// WithSnapshotPauseClockForTest supplies deterministic pause observation
-// seams to external lifecycle tests without exposing them in production.
-func WithSnapshotPauseClockForTest(
-	now func() time.Time,
-	pauseContext func(context.Context) context.Context,
-) ManifestOption {
-	return func(cfg *manifestConfig) {
-		cfg.pauseNow = now
-		cfg.pauseContext = pauseContext
-	}
-}
-
-// WithSnapshotPauseDeadlineForTest supplies a deterministic deadline seam to
-// external lifecycle tests without exposing it in production.
-func WithSnapshotPauseDeadlineForTest(
-	deadline func(context.Context, time.Duration) (context.Context, context.CancelFunc),
-) ManifestOption {
-	return func(cfg *manifestConfig) {
-		cfg.pauseDeadline = deadline
-	}
-}
+// LabelSnapshotForTest exposes the manifest update used by SnapshotToCloud
+// to the external package tests.
+var LabelSnapshotForTest = labelSnapshot

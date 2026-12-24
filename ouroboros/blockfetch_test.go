@@ -337,7 +337,7 @@ func TestBlockfetchServerSendBatch_ExactEndpointContract(t *testing.T) {
 				{result: &chain.ChainIteratorResult{Rollback: true}},
 			},
 			wantBlocks: 1,
-			wantDone:   true,
+			wantDone:   false,
 		},
 		{
 			name: "nil result after partial delivery",
@@ -346,7 +346,7 @@ func TestBlockfetchServerSendBatch_ExactEndpointContract(t *testing.T) {
 				{},
 			},
 			wantBlocks: 1,
-			wantDone:   true,
+			wantDone:   false,
 		},
 		{
 			name: "overshoots endpoint",
@@ -355,7 +355,7 @@ func TestBlockfetchServerSendBatch_ExactEndpointContract(t *testing.T) {
 				{result: testBlockfetchIteratorBlock(201)},
 			},
 			wantBlocks: 1,
-			wantDone:   true,
+			wantDone:   false,
 		},
 	}
 	for _, test := range tests {
@@ -394,6 +394,63 @@ func TestBlockfetchServerSendBatch_ExactEndpointContract(t *testing.T) {
 	}
 }
 
+// rollbackOnFirstBlockServer rolls the primary chain back after the first
+// block is handed to the peer, the way a competing fork switch lands while a
+// batch is streaming.
+type rollbackOnFirstBlockServer struct {
+	stubBlockfetchBatchServer
+	t        *testing.T
+	chain    *chain.Chain
+	rollback ocommon.Point
+}
+
+func (s *rollbackOnFirstBlockServer) Block(typ uint, cbor []byte) error {
+	if s.blockCalls == 0 {
+		require.NoError(
+			s.t,
+			s.chain.Rollback(context.Background(), s.rollback),
+		)
+	}
+	return s.stubBlockfetchBatchServer.Block(typ, cbor)
+}
+
+func TestBlockfetchServerSendBatch_RollbackMidBatchDropsConnection(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	f := newBlockfetchRangeFixtureWithSlots(t, []uint64{0, 20, 40, 60})
+	primary := testLedgerState(t, f.o).Chain()
+	start, end := f.point(1), f.point(3)
+	iter, err := primary.FromPoint(start, true)
+	require.NoError(t, err)
+
+	server := &rollbackOnFirstBlockServer{
+		t:        t,
+		chain:    primary,
+		rollback: start,
+	}
+	conn := &stubBlockfetchConnection{done: make(chan struct{})}
+	err = f.o.blockfetchServerSendBatch(
+		testConnId().String(),
+		start,
+		end,
+		iter,
+		server,
+		conn,
+		testMaxBlocksUnbounded,
+	)
+
+	require.Error(t, err)
+	require.Equal(t, 1, server.startBatchCalls)
+	require.Equal(t, 1, server.blockCalls)
+	require.Zero(
+		t, server.batchDoneCalls,
+		"BatchDone sent before the requested end point was delivered",
+	)
+	require.Equal(t, 1, conn.closeCalls)
+}
+
 // capturingRangeRequester records the RangeRequest it is handed.
 type capturingRangeRequester struct {
 	mu   sync.Mutex
@@ -408,6 +465,17 @@ func (f *capturingRangeRequester) RequestRange(
 	defer f.mu.Unlock()
 	f.reqs = append(f.reqs, req)
 	return uint64(len(f.reqs)), nil
+}
+
+type estimatedRangeLedger struct {
+	ProtocolLedger
+	bytes      uint64
+	start, end ocommon.Point
+}
+
+func (l *estimatedRangeLedger) BlockfetchRangeExpectedBytes(start, end ocommon.Point) uint64 {
+	l.start, l.end = start, end
+	return l.bytes
 }
 
 func TestBlockfetchClientRequestRangeSendsExpectedBytes(t *testing.T) {
@@ -429,32 +497,22 @@ func TestBlockfetchClientRequestRangeSendsExpectedBytes(t *testing.T) {
 			o := newOuroboros(OuroborosConfig{
 				Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
 			})
-			o.blockfetchConnClient = func(
-				ouroboros.ConnectionId,
-			) (blockfetchRangeRequester, error) {
-				return fake, nil
-			}
-			var gotStart, gotEnd ocommon.Point
-			o.blockfetchRangeBytes = func(s, e ocommon.Point) uint64 {
-				gotStart, gotEnd = s, e
-				return tc.want
-			}
+			ledger := &estimatedRangeLedger{bytes: tc.want}
+			o.ledgerState = ledger
 
-			_, err := o.BlockfetchClientRequestRange(testConnId(), start, end)
+			_, err := o.dispatchBlockfetchRange(fake, testConnId(), start, end)
 			require.NoError(t, err)
 
 			require.Len(t, fake.reqs, 1)
 			require.Equal(t, tc.want, fake.reqs[0].ExpectedBytes)
-			require.Equal(t, start, gotStart)
-			require.Equal(t, end, gotEnd)
+			require.Equal(t, start, ledger.start)
+			require.Equal(t, end, ledger.end)
 		})
 	}
 }
 
-// TestBlockfetchClientRequestRangeUsesLedgerEstimateByDefault covers the
-// production default of the blockfetchRangeBytes seam: an Ouroboros built
-// with a LedgerState sends the ledger's queued-header estimate without any
-// test override.
+// TestBlockfetchClientRequestRangeUsesLedgerEstimateByDefault verifies the
+// request uses the estimate from the ledger's queued headers.
 func TestBlockfetchClientRequestRangeUsesLedgerEstimateByDefault(
 	t *testing.T,
 ) {
@@ -480,13 +538,8 @@ func TestBlockfetchClientRequestRangeUsesLedgerEstimateByDefault(
 		LedgerState: ls,
 		ChainLedger: newTestChainLedgerRole(t, ls),
 	})
-	o.blockfetchConnClient = func(
-		ouroboros.ConnectionId,
-	) (blockfetchRangeRequester, error) {
-		return fake, nil
-	}
 
-	_, err = o.BlockfetchClientRequestRange(testConnId(), start, end)
+	_, err = o.dispatchBlockfetchRange(fake, testConnId(), start, end)
 	require.NoError(t, err)
 	require.Len(t, fake.reqs, 1)
 	require.Equal(t, want, fake.reqs[0].ExpectedBytes)
@@ -708,7 +761,7 @@ func newBlockfetchRangeFixtureWithSlotsConfigAndTypes(
 	})
 	require.NoError(t, err)
 	lastBlock := blocks[len(blocks)-1]
-	ls.SetTipForTesting(ochainsync.Tip{
+	publishTestAppliedTip(t, ls, ochainsync.Tip{
 		Point:       ocommon.NewPoint(lastBlock.Slot, lastBlock.Hash),
 		BlockNumber: lastBlock.BlockNumber,
 	})
@@ -774,7 +827,7 @@ func TestBlockfetchServerRequestRange_RejectsUnappliedEndPoint(t *testing.T) {
 
 	f := newBlockfetchRangeFixture(t)
 	applied := f.blocks[0]
-	testLedgerState(t, f.o).SetTipForTesting(ochainsync.Tip{
+	publishTestAppliedTip(t, testLedgerState(t, f.o), ochainsync.Tip{
 		Point:       ocommon.NewPoint(applied.Slot, applied.Hash),
 		BlockNumber: applied.BlockNumber,
 	})
@@ -794,7 +847,7 @@ func TestBlockfetchServerRequestRange_RepeatedUnappliedEndPointClosesPeer(
 ) {
 	f := newBlockfetchRangeFixture(t)
 	applied := f.blocks[0]
-	testLedgerState(t, f.o).SetTipForTesting(ochainsync.Tip{
+	publishTestAppliedTip(t, testLedgerState(t, f.o), ochainsync.Tip{
 		Point:       ocommon.NewPoint(applied.Slot, applied.Hash),
 		BlockNumber: applied.BlockNumber,
 	})
@@ -900,7 +953,7 @@ func TestBlockfetchServerRequestRange_RejectsInvertedSameSlotRange(
 		[]uint{1, 0, 1},
 	)
 	boundary := f.blocks[1]
-	testLedgerState(t, f.o).SetTipForTesting(ochainsync.Tip{
+	publishTestAppliedTip(t, testLedgerState(t, f.o), ochainsync.Tip{
 		Point:       ocommon.NewPoint(boundary.Slot, boundary.Hash),
 		BlockNumber: boundary.BlockNumber,
 	})
@@ -1115,11 +1168,7 @@ func TestBlockfetchServerRequestRange_RepeatedOversizedRangeReachesCloseThreshol
 }
 
 // fakeBlockfetchRangeRequester is a test double for blockfetchRangeRequester,
-// standing in for a live *blockfetch.Client. It lets
-// BlockfetchClientRequestRange's own dispatch and blockFetchStarts
-// bookkeeping be exercised without a live connection registered in
-// connManager: the production code path (blockfetchConnClientLive) requires
-// exactly that, which no existing test stands up for this function.
+// standing in for a live *blockfetch.Client in dispatch bookkeeping tests.
 type fakeBlockfetchRangeRequester struct {
 	mu     sync.Mutex
 	nextID uint64
@@ -1154,16 +1203,35 @@ func TestBlockfetchClientRequestRangeOverlappingRequestsDoNotClobberStartTimes(
 ) {
 	t.Parallel()
 
-	connId := testConnId()
-	fake := &fakeBlockfetchRangeRequester{}
-	o := newOuroboros(OuroborosConfig{
-		Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
+	manager := connmanager.NewConnectionManager(connmanager.ConnectionManagerConfig{})
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		require.NoError(t, manager.Stop(ctx))
 	})
-	o.blockfetchConnClient = func(
-		ouroboros.ConnectionId,
-	) (blockfetchRangeRequester, error) {
-		return fake, nil
+	o := newOuroboros(OuroborosConfig{
+		Logger:      slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		ConnManager: manager,
+	})
+	request := ouroboros_mock.ConversationEntryInput{
+		ProtocolId:  blockfetch.ProtocolId,
+		MessageType: blockfetch.MessageTypeRequestRange,
 	}
+	transport := ouroboros_mock.NewConnection(
+		ouroboros_mock.ProtocolRoleClient,
+		append(leiosFetchHandshake(), request, request),
+	)
+	t.Cleanup(func() { _ = transport.Close() })
+	conn, err := ouroboros.New(
+		ouroboros.WithConnection(transport),
+		ouroboros.WithNodeToNode(true),
+		ouroboros.WithNetworkMagic(ouroboros_mock.MockNetworkMagic),
+		ouroboros.WithBlockFetchConfig(blockfetchConfig(o.blockfetchClientConnOpts()...)),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close(context.Background()) })
+	connId := conn.Id()
+	require.True(t, manager.AddConnection(conn, false, connId.RemoteAddr.String()))
 
 	start := ocommon.NewPoint(1, make([]byte, lcommon.Blake2b256Size))
 	end := ocommon.NewPoint(2, make([]byte, lcommon.Blake2b256Size))
@@ -1176,7 +1244,7 @@ func TestBlockfetchClientRequestRangeOverlappingRequestsDoNotClobberStartTimes(
 		t,
 		firstId,
 		secondId,
-		"the fake requester must hand out distinct request IDs for this to prove anything",
+		"outstanding ranges must have distinct request IDs",
 	)
 
 	o.blockFetchMutex.Lock()
@@ -1254,18 +1322,13 @@ func TestBlockfetchClientRequestRangeTerminalBeforeIdLeavesNoStartEntry(
 		Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
 	})
 	fake := &terminalBeforeIdRequester{o: o, connId: connId}
-	o.blockfetchConnClient = func(
-		ouroboros.ConnectionId,
-	) (blockfetchRangeRequester, error) {
-		return fake, nil
-	}
 
 	start := ocommon.NewPoint(1, make([]byte, lcommon.Blake2b256Size))
 	end := ocommon.NewPoint(2, make([]byte, lcommon.Blake2b256Size))
 
 	const requests = 4
 	for range requests {
-		_, err := o.BlockfetchClientRequestRange(connId, start, end)
+		_, err := o.dispatchBlockfetchRange(fake, connId, start, end)
 		require.NoError(t, err)
 	}
 
@@ -1301,16 +1364,11 @@ func TestBlockfetchClientRequestRangeTerminalAfterIdStillTimes(t *testing.T) {
 	o := newOuroboros(OuroborosConfig{
 		Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
 	})
-	o.blockfetchConnClient = func(
-		ouroboros.ConnectionId,
-	) (blockfetchRangeRequester, error) {
-		return fake, nil
-	}
 
 	start := ocommon.NewPoint(1, make([]byte, lcommon.Blake2b256Size))
 	end := ocommon.NewPoint(2, make([]byte, lcommon.Blake2b256Size))
 
-	requestId, err := o.BlockfetchClientRequestRange(connId, start, end)
+	requestId, err := o.dispatchBlockfetchRange(fake, connId, start, end)
 	require.NoError(t, err)
 
 	o.blockFetchMutex.Lock()
@@ -1407,10 +1465,10 @@ func (s *syncLogBuffer) Reset() {
 
 // testConnId creates a ConnectionId with valid net.Addr values for testing.
 func testConnId() ouroboros_conn.ConnectionId {
-	return ouroboros_conn.ConnectionId{
-		LocalAddr:  &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
-		RemoteAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3002},
-	}
+	return ouroboros_conn.NewConnectionId(
+		&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
+		&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3002},
+	)
 }
 
 type stubBlockfetchBatchServer struct {
@@ -1555,7 +1613,7 @@ func TestBlockfetchServerSendBatch_ClosesConnectionOnIteratorError(
 	assert.Equal(t, 1, iter.cancelCalls)
 }
 
-func TestBlockfetchServerSendBatch_BatchDoneAtChainTip(t *testing.T) {
+func TestBlockfetchServerSendBatch_ClosesConnectionAtChainTipShortOfEnd(t *testing.T) {
 	t.Parallel()
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 	o := newOuroboros(OuroborosConfig{
@@ -1580,10 +1638,10 @@ func TestBlockfetchServerSendBatch_BatchDoneAtChainTip(t *testing.T) {
 		testMaxBlocksUnbounded,
 	)
 
-	assert.NoError(t, err)
+	assert.ErrorIs(t, err, errBlockfetchBatchShortOfEnd)
 	assert.Equal(t, 1, server.startBatchCalls)
-	assert.Equal(t, 1, server.batchDoneCalls)
-	assert.Equal(t, 0, conn.closeCalls)
+	assert.Equal(t, 0, server.batchDoneCalls)
+	assert.Equal(t, 1, conn.closeCalls)
 	assert.Equal(t, 1, iter.cancelCalls)
 }
 
@@ -1980,14 +2038,14 @@ func TestBlockfetchRecordNoBlocks_IndependentConns(t *testing.T) {
 		Logger:   logger,
 		EventBus: event.NewEventBus(nil, logger),
 	})
-	connA := ouroboros_conn.ConnectionId{
-		LocalAddr:  &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
-		RemoteAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3002},
-	}
-	connB := ouroboros_conn.ConnectionId{
-		LocalAddr:  &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
-		RemoteAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3003},
-	}
+	connA := ouroboros_conn.NewConnectionId(
+		&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
+		&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3002},
+	)
+	connB := ouroboros_conn.NewConnectionId(
+		&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
+		&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3003},
+	)
 	start := ocommon.NewPoint(100, []byte{0x01})
 
 	for range blockfetchMaxConsecutiveNoBlocks - 1 {

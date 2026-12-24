@@ -135,7 +135,7 @@ func TestOutputsResolveToTheRowTheHashPathFinds(t *testing.T) {
 	for _, ref := range []models.UtxoId{refs[0], refs[2], refs[3]} {
 		var spentBy int64
 		require.NoError(t, store.writeDB.QueryRow(
-			`SELECT spent_at_tx_id FROM utxo WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?) AND output_idx = ?`,
+			`SELECT s.spender_tx_id FROM utxo JOIN utxo_spend s ON s.utxo_id = utxo.id WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?) AND output_idx = ?`,
 			ref.Hash, ref.Idx,
 		).Scan(&spentBy), "%x#%d", ref.Hash, ref.Idx)
 		var want int64
@@ -238,20 +238,10 @@ func TestOutputLookupsDoNotScan(t *testing.T) {
 			sqliteUtxoSQL.getIncludingSpent,
 			[]any{hash, int64(0)},
 		},
-		"spend_one": {
-			consumeUtxoSQLiteReturningSQL,
-			[]any{int64(5), int64(1), hash, int64(0)},
+		"spend_lookup": {
+			sqliteRefs.spendLookup[2], []any{hash, hash},
 		},
-		"spend_batch": {consumeUtxosBatchQuery(3, true), []any{
-			int64(5), int64(1),
-			hash, int64(0),
-			hash, int64(1),
-			hash, int64(2),
-		}},
 		"spend_state": {sqliteUtxoSQL.getSpendState, []any{hash, int64(0)}},
-		"spend_state_hash": {
-			sqliteUtxoSQL.getSpendStateHash, []any{hash, int64(0)},
-		},
 		"by_tx_hash": {
 			sqliteRefs.deletionRows[2], []any{hash, hash},
 		},

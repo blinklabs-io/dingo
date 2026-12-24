@@ -66,8 +66,9 @@ func applyRetainedStakeTransaction(
 // change. Each read must see what immediate writes leave at that point.
 func TestLeiosClosureUtxoOverlayReadBarrier(t *testing.T) {
 	t.Parallel()
-	const outputQuery = `SELECT u.deleted_slot, u.spent_at_tx_id IS NOT NULL
+	const outputQuery = `SELECT COALESCE(s.slot, 0), s.spender_tx_id IS NOT NULL
 FROM utxo AS u JOIN "transaction" AS tx ON tx.id = u.tx_id
+LEFT JOIN utxo_spend AS s ON s.utxo_id = u.id
 WHERE tx.hash = ? AND u.output_idx = 0`
 	type observation struct {
 		createdSlot, spentSlot int64
@@ -184,9 +185,9 @@ func TestLeiosClosureUtxoOverlayReportsConflict(t *testing.T) {
 	require.NoError(t, err)
 	_, err = raw.ExecContext(t.Context(),
 		`INSERT INTO utxo (id, tx_id, output_idx, credential_tag, added_slot,
-		   deleted_slot, amount, payment_script)
+		   amount, payment_script)
 		 VALUES (1000000, (SELECT id FROM "transaction" WHERE hash = ?),
-		   0, 0, 5, 0, '1', 0)`,
+		   0, 0, 5, '1', 0)`,
 		hash,
 	)
 	require.NoError(t, err)

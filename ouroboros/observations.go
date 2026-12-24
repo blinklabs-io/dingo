@@ -34,6 +34,7 @@ import (
 )
 
 func beginTxReply(
+	ctx context.Context,
 	session uint64,
 	connection gouroboros.ConnectionId,
 	requested []txsubmission.TxId,
@@ -48,7 +49,7 @@ func beginTxReply(
 		eras[i] = int64(tx.EraId)
 	}
 	id := tracing.NextOperation()
-	_, span := tracing.Start(context.Background(), "tx.reply",
+	_, span := tracing.Start(ctx, "tx.reply",
 		tracing.Unsigned("tx.reply_group", id),
 		tracing.Unsigned("protocol.session", session),
 		attribute.String("peer.connection_id", connection.String()),
@@ -108,7 +109,8 @@ func (o *Ouroboros) admitObservedTx(ctx context.Context, tx sdkchain.Tx) error {
 			outcome = "already_applied"
 		case errors.Is(err, mempool.ErrInputResolution),
 			errors.Is(err, mempool.ErrMempoolStopped),
-			errors.Is(err, mempool.ErrNilValidator):
+			errors.Is(err, mempool.ErrNilValidator),
+			errors.Is(err, mempool.ErrAppliedLookup):
 			outcome = "infrastructure"
 		default:
 			if _, full := errors.AsType[*mempool.MempoolFullError](err); full {
@@ -121,6 +123,7 @@ func (o *Ouroboros) admitObservedTx(ctx context.Context, tx sdkchain.Tx) error {
 }
 
 func startChainsyncSend(
+	traceCtx context.Context,
 	ctx chainsync.CallbackContext,
 	point ocommon.Point,
 	block *models.Block,
@@ -135,7 +138,7 @@ func startChainsyncSend(
 		name = "block.rollback.send_call"
 	}
 	_, span := tracing.StartBlock(
-		context.Background(),
+		traceCtx,
 		tracing.StageHeaderReceived,
 		name,
 		point.Hash,
@@ -144,7 +147,9 @@ func startChainsyncSend(
 			attribute.String("peer.connection_id", ctx.ConnectionId.String()),
 			tracing.Unsigned(
 				"protocol.session",
-				tracing.ProtocolSession(ctx.Context()),
+				// The callback context owns the protocol session; traceCtx owns
+				// the node attribution carried by the span.
+				tracing.ProtocolSession(ctx.Context()), //nolint:contextcheck
 			),
 			attribute.Bool("send.after_await", awaited),
 			tracing.Unsigned("point.slot", point.Slot),
@@ -187,6 +192,7 @@ type servedRangeObservation struct {
 }
 
 func observeServedRange(
+	traceCtx context.Context,
 	ctx blockfetch.CallbackContext,
 	start, end ocommon.Point,
 ) *servedRangeObservation {
@@ -199,7 +205,9 @@ func observeServedRange(
 		attribute.String("peer.connection_id", ctx.ConnectionId.String()),
 		tracing.Unsigned(
 			"protocol.session",
-			tracing.ProtocolSession(ctx.Context()),
+			// The callback context owns the protocol session; traceCtx owns
+			// the node attribution carried by the span.
+			tracing.ProtocolSession(ctx.Context()), //nolint:contextcheck
 		),
 		tracing.Unsigned("range.start.slot", start.Slot),
 		attribute.String("range.start.hash", hex.EncodeToString(start.Hash)),
@@ -207,7 +215,7 @@ func observeServedRange(
 		attribute.String("range.end.hash", hex.EncodeToString(end.Hash)),
 	)
 	spanCtx, span := tracing.Start(
-		context.Background(),
+		traceCtx,
 		"blockfetch.range.served",
 		attrs...)
 	attrs = append(

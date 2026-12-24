@@ -215,11 +215,7 @@ func (s *Set) checkpointSpace(dir string) error {
 		need = max(need, cps[0].Bytes)
 	}
 	need += need / 10
-	avail := s.availableDisk
-	if avail == nil {
-		avail = AvailableDiskBytes
-	}
-	free, err := avail(dir)
+	free, err := AvailableDiskBytes(dir)
 	if err != nil {
 		// An unreadable free-space figure is not a reason to write no
 		// checkpoint.
@@ -442,8 +438,8 @@ func (s *Set) validateCheckpoint(
 	defer func() { _ = os.RemoveAll(scratch) }()
 	st, err := badgerutxo.Open(
 		scratch,
-		badgerutxo.WithMemTableSize(DefaultMemTableSize),
-		badgerutxo.WithBlockCacheSize(DefaultBlockCacheSize),
+		badgerutxo.WithMemTableSize(s.memTableSize),
+		badgerutxo.WithBlockCacheSize(s.blockCacheSize),
 	)
 	if err != nil {
 		return ocommon.Point{}, fmt.Errorf("open a scratch store: %w", err)

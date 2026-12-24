@@ -40,12 +40,9 @@ const maxTxPredicateDepth = 64
 // this struct.
 type txPredicateNode struct {
 	match *cardano.TxPattern
-	// matchNonCardano is true when the protobuf had a Match field but no
-	// Cardano TxPattern (unsupported chain). The subtree is unevaluable.
-	matchNonCardano bool
-	not             []*txPredicateNode
-	allOf           []*txPredicateNode
-	anyOf           []*txPredicateNode
+	not   []*txPredicateNode
+	allOf []*txPredicateNode
+	anyOf []*txPredicateNode
 }
 
 type txPatternProto interface {
@@ -113,15 +110,13 @@ func buildTxPredicateNodeFromProtoWithDepth[
 		return nil
 	}
 	if depth >= maxTxPredicateDepth {
-		return &txPredicateNode{matchNonCardano: true}
+		// Evaluation stops at the same depth as unevaluable, so the node's
+		// empty parts are never read.
+		return &txPredicateNode{}
 	}
 	n := &txPredicateNode{}
 	if m := p.GetMatch(); !isNilMatch(m) {
-		if c := m.GetCardano(); c != nil {
-			n.match = c
-		} else {
-			n.matchNonCardano = true
-		}
+		n.match = m.GetCardano()
 	}
 	for _, c := range p.GetNot() {
 		if !isNilPredicate(c) {
@@ -188,19 +183,21 @@ func txPredicateFromWatch(p *watch.TxPredicate) *txPredicateNode {
 }
 
 // txPatternLeaf matches a transaction against a Cardano TxPattern (consumes,
-// produces, has_address, has_certificate; inputs resolved via ledger where
-// needed).
+// produces, has_address, has_certificate; inputs resolved through a
+// txInputSource where needed).
 type txPatternLeaf func(tx gledger.Transaction, pat *cardano.TxPattern) predOutcome
 
 // matchTxPredicateNode evaluates a prebuilt txPredicateNode (from
 // txPredicateFromSubmit or txPredicateFromWatch). Callers that omit a
 // protobuf predicate must not invoke this with a nil node; nil node
 // yields predNoMatch. Unevaluable predicates do not match (no stream).
+// Each input is resolved through inputs at most once per call.
 func (u *Utxorpc) matchTxPredicateNode(
 	tx gledger.Transaction,
 	node *txPredicateNode,
+	inputs *txInputSource,
 ) bool {
-	lookup := cacheSpentOutputLookup(u.lookupSpentOutput)
+	lookup := cacheSpentOutputLookup(inputs.lookup)
 	leaf := func(tx gledger.Transaction, pattern *cardano.TxPattern) predOutcome {
 		return u.matchesTxPatternWithLookup(tx, pattern, lookup)
 	}
@@ -243,21 +240,10 @@ func notOutcome(sub predOutcome) predOutcome {
 	}
 }
 
-func combineNodeParts(parts []predOutcome) predOutcome {
-	if len(parts) == 0 {
-		return predNoMatch
-	}
-	out := predMatch
-	for _, p := range parts {
-		out = andOutcome(out, p)
-	}
-	return out
-}
-
+// combineANDBranches requires every part to hold. With no parts the
+// conjunction is vacuously true, so an empty predicate matches, as absent
+// fields do in the cardano-node and Dolos matchers.
 func combineANDBranches(parts []predOutcome) predOutcome {
-	if len(parts) == 0 {
-		return predMatch
-	}
 	out := predMatch
 	for _, p := range parts {
 		out = andOutcome(out, p)
@@ -300,9 +286,7 @@ func evalTxPredicateOutcomeWithDepth(
 		return predUnevaluable
 	}
 	parts := make([]predOutcome, 0, 4)
-	if p.matchNonCardano {
-		parts = append(parts, predUnevaluable)
-	} else if p.match != nil {
+	if p.match != nil {
 		parts = append(parts, leaf(tx, p.match))
 	}
 	for _, c := range p.not {
@@ -331,5 +315,5 @@ func evalTxPredicateOutcomeWithDepth(
 		}
 		parts = append(parts, combineORBranches(sub))
 	}
-	return combineNodeParts(parts)
+	return combineANDBranches(parts)
 }

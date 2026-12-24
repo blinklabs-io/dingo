@@ -105,12 +105,10 @@ func removeAllDrepDelegators(
 	if err != nil {
 		return err
 	}
-	predicate := `EXISTS (
-    SELECT 1 FROM drep_delegator
+	predicate := `(account.credential_tag, account.staking_key) IN (
+    SELECT stake_credential_tag, stake_credential FROM drep_delegator
     WHERE drep_credential_tag = ? AND drep_credential = ?
       AND removed_slot IS NULL
-      AND account.credential_tag = drep_delegator.stake_credential_tag
-      AND account.staking_key = drep_delegator.stake_credential
 )`
 	if protocolMajor >= 10 {
 		// PV10 makes the reverse set equal to current vote delegations. Read
@@ -137,10 +135,26 @@ WHERE ` + predicate
 	); err != nil {
 		return fmt.Errorf("record DRep delegator account clears: %w", err)
 	}
-	if _, err := db.ExecContext(ctx, `-- name: ClearAccountDrepDelegationsForDrep :exec
+	power := drepPowerFor(db)
+	affected, err := power.accountRefsWhere(
+		ctx,
+		db,
+		predicate,
+		drepTag,
+		drepCredential,
+	)
+	if err != nil {
+		return err
+	}
+	if err := power.trackDRepPower(ctx, db, affected, func(ctx context.Context) error {
+		if _, err := db.ExecContext(ctx, `-- name: ClearAccountDrepDelegationsForDrep :exec
 UPDATE account SET drep = NULL, drep_type = 0, added_slot = ?
 WHERE `+predicate, removedSlot, drepTag, drepCredential); err != nil {
-		return fmt.Errorf("clear DRep delegator accounts: %w", err)
+			return fmt.Errorf("clear DRep delegator accounts: %w", err)
+		}
+		return nil
+	}); err != nil {
+		return err
 	}
 	if _, err := db.ExecContext(ctx, `-- name: RemoveAllDrepDelegatorsForDrep :exec
 UPDATE drep_delegator SET removed_slot = ?

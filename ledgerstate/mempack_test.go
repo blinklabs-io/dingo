@@ -92,18 +92,17 @@ func TestMempackDatumHashEncoding(t *testing.T) {
 			require.NoError(t, err)
 			rawMap := append(append([]byte{0xa1}, key...), value...)
 			var parsed []ParsedUTxO
-			count, err := ParseUTxOsStreaming(
-				rawMap,
+			err = parseImportUTxOs(
+				ImportConfig{State: &RawLedgerState{UTxOData: rawMap}},
 				func(batch []ParsedUTxO) error {
 					parsed = append(parsed, batch...)
 					return nil
 				},
+				func(ImportProgress) {},
 			)
 			require.NoError(t, err)
-			require.Equal(t, 1, count)
 			require.Len(t, parsed, 1)
-			model := UTxOToModel(&parsed[0], 123811182)
-			output, err := model.Decode()
+			output, err := ledger.NewTransactionOutputFromCbor(parsed[0].Cbor)
 			require.NoError(t, err)
 			state := &mockledger.MockLedgerState{
 				UtxoByIdCallback: func(input lcommon.TransactionInput) (lcommon.Utxo, error) {
@@ -120,7 +119,7 @@ func TestMempackDatumHashEncoding(t *testing.T) {
 				t,
 				lcommon.ValidateRequiredSpendingDatums(tx, state),
 			)
-			require.Equal(t, want.Bytes(), model.DatumHash)
+			require.Equal(t, want.Bytes(), parsed[0].DatumHash)
 			require.NotNil(t, output.DatumHash())
 			require.Equal(t, want, *output.DatumHash())
 			require.Equal(t, uint64(2000000), output.Amount().Uint64())
@@ -388,9 +387,8 @@ func TestIsMempackFormat(t *testing.T) {
 	require.False(t, isMempackFormat([]byte{}))     // empty
 }
 
-// A snapshot UTxO carrying a reference script yields the script's hash on its
-// model, as an output applied from a block does, so the reference-script index
-// covers outputs that predate the snapshot.
+// A snapshot UTxO carrying a reference script preserves both the parsed
+// hash and the script in the serialized output used by the live set.
 func TestSnapshotUTxOCarriesReferenceScriptHash(t *testing.T) {
 	t.Parallel()
 
@@ -414,11 +412,10 @@ func TestSnapshotUTxOCarriesReferenceScriptHash(t *testing.T) {
 	fromMempack, err := parseMempackTxOut(txHash, 0, mempack)
 	require.NoError(t, err)
 	require.Equal(t, want.Bytes(), fromMempack.ReferenceScriptHash)
-	require.Equal(
-		t,
-		want.Bytes(),
-		UTxOToModel(fromMempack, 1).ReferenceScriptHash,
-	)
+	output, err := ledger.NewTransactionOutputFromCbor(fromMempack.Cbor)
+	require.NoError(t, err)
+	require.NotNil(t, output.ScriptRef())
+	require.Equal(t, want, output.ScriptRef().Hash())
 
 	fromCbor, err := parseCborTxOut(txHash, 0, nil, fromMempack.Cbor)
 	require.NoError(t, err)

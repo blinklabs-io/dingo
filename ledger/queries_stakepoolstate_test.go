@@ -27,7 +27,6 @@ import (
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
-	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	olocalstatequery "github.com/blinklabs-io/gouroboros/protocol/localstatequery"
@@ -63,7 +62,7 @@ func runStakePoolState(
 	q *olocalstatequery.BlockQuery,
 ) map[gledger.PoolId]olocalstatequery.StakePoolStateEntry {
 	t.Helper()
-	got, err := ls.Query(t.Context(), q, QueryPoint{})
+	got, err := ls.Query(t.Context(), inLedgerEra(t, ls, q), QueryPoint{})
 	require.NoError(t, err)
 	wire, err := cbor.Encode(got)
 	require.NoError(t, err)
@@ -292,10 +291,7 @@ func TestQueryStakePoolState_FutureParamsAndBlsKey(t *testing.T) {
 	ls := newStakePoolStateLedger(t)
 	db := ls.db
 	placeStakePoolStateTip(t, ls, 160)
-	pp := &conway.ConwayProtocolParameters{}
-	pp.ProtocolVersion.Major = 12
-	ls.currentPParams = pp
-	ls.publishSnapshotsLocked()
+	setProtocolMajorEra(t, ls, 12)
 	pool := repeatedBytes(28, 0x11)
 	epoch := uint64(0)
 	require.NoError(t, fxImportPool(t, db, t.Context(), nil, &models.Pool{
@@ -319,7 +315,7 @@ func TestQueryStakePoolState_FutureParamsAndBlsKey(t *testing.T) {
 	entry := got[gledger.PoolId(pool)]
 	require.Equal(t, uint64(1_000_000), entry.Pledge, "in effect")
 	require.NotNil(t, entry.BlsKey)
-	require.Equal(t, repeatedBytes(96, 0x66), entry.BlsKey.Key.PublicKey)
+	require.Equal(t, repeatedBytes(96, 0x66), entry.BlsKey.Key)
 	require.Equal(t, uint64(0), entry.BlsKey.RegisteredIn)
 	require.NotNil(t, entry.FutureStakePoolParams)
 	require.Equal(t, uint64(2_000_000), entry.FutureStakePoolParams.Pledge)
@@ -334,10 +330,7 @@ func TestQueryStakePoolState_BlsKeyWithUnknownEpochIsOmitted(t *testing.T) {
 	t.Parallel()
 	ls := newStakePoolStateLedger(t)
 	placeStakePoolStateTip(t, ls, 160)
-	pp := &conway.ConwayProtocolParameters{}
-	pp.ProtocolVersion.Major = 12
-	ls.currentPParams = pp
-	ls.publishSnapshotsLocked()
+	setProtocolMajorEra(t, ls, 12)
 	cases := []struct {
 		name       string
 		pool       []byte
@@ -482,10 +475,7 @@ func TestQueryStakePoolState_BlsKeyRegisteredInFollowsLedgerRules(t *testing.T) 
 	t.Parallel()
 	ls := newStakePoolStateLedger(t)
 	placeStakePoolStateTip(t, ls, 360)
-	pp := &conway.ConwayProtocolParameters{}
-	pp.ProtocolVersion.Major = 12
-	ls.currentPParams = pp
-	ls.publishSnapshotsLocked()
+	setProtocolMajorEra(t, ls, 12)
 	kept := repeatedBytes(28, 0x11)
 	rotated := repeatedBytes(28, 0x12)
 	fresh := repeatedBytes(28, 0x13)
@@ -573,6 +563,53 @@ func TestQueryStakePoolState_WireEncoding(t *testing.T) {
 		"f6", // no future params
 	)
 	require.Equal(t, hex.EncodeToString(want), hex.EncodeToString(gotCbor))
+}
+
+// TestQueryStakePoolState_SetsFollowProtocolVersion pins the owner and
+// delegator sets to the protocol version. The reply is encoded with the era's
+// own version, and below version 9 the ledger writes a set as a plain array
+// and refuses the tag 258 when decoding it. From 9 on both carry the tag.
+func TestQueryStakePoolState_SetsFollowProtocolVersion(t *testing.T) {
+	t.Parallel()
+	owners := "82" +
+		"581c" + strings.Repeat("33", 28) +
+		"581c" + strings.Repeat("44", 28)
+	delegators := "81" + "8200581c" + strings.Repeat("60", 28)
+	for _, tc := range []struct {
+		major uint
+		tag   string
+	}{{7, ""}, {8, ""}, {9, "d90102"}, {10, "d90102"}} {
+		ls := newStakePoolStateLedger(t)
+		setProtocolMajorEra(t, ls, tc.major)
+		pool := repeatedBytes(28, 0x11)
+		seedStakePoolParamsPool(t, ls, pool, 0)
+		seedActiveDelegator(t, ls, repeatedBytes(28, 0x60), 0, pool, true)
+
+		got, err := ls.Query(
+			t.Context(),
+			inLedgerEra(t, ls, stakePoolStateQuery(true, [][]byte{pool})),
+			QueryPoint{},
+		)
+		require.NoError(t, err)
+		wire, err := cbor.Encode(got)
+		require.NoError(t, err)
+		gotHex := hex.EncodeToString(wire)
+		require.Contains(
+			t,
+			gotHex,
+			"581c"+strings.Repeat("22", 28)+tc.tag+owners+"82",
+			"pv %d owners", tc.major,
+		)
+		require.Contains(
+			t,
+			gotHex,
+			"01"+tc.tag+delegators+"f6f6",
+			"pv %d delegators", tc.major,
+		)
+		if tc.tag == "" {
+			require.NotContains(t, gotHex, "d90102", "pv %d", tc.major)
+		}
+	}
 }
 
 // TestQueryStakePoolState_UnsupportedWithoutPrototypeGate keeps the query

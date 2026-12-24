@@ -17,7 +17,6 @@ package ledger
 import (
 	"context"
 	"fmt"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -917,18 +916,15 @@ func TestBlockApplyStagesAttributeBatchTime(t *testing.T) {
 	for _, batching := range []bool{false, true} {
 		t.Run(fmt.Sprintf("rowBatching=%v", batching), func(t *testing.T) {
 			t.Parallel()
-			// Injected latency after the commit, so the commit stage has a
-			// known lower bound that does not depend on machine speed.
+			// Delay completion of the real LedgerDB write so the commit
+			// stage has a known lower bound.
 			const commitDelay = 20 * time.Millisecond
 			run := runRowBatchingScenario(
 				t, blocks, types.StorageModeCore, batching, len(blocks),
 				func(ls *LedgerState) {
-					ls.afterLedgerWriteCommit = func() {
-						deadline := time.Now().Add(commitDelay)
-						for time.Now().Before(deadline) {
-							runtime.Gosched()
-						}
-					}
+					ls.config.UtxoSet = ObserveLiveSetCommitsForTest(
+						ls.config.UtxoSet, func() { time.Sleep(commitDelay) },
+					)
 				},
 			)
 			m := &run.ls.metrics

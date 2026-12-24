@@ -16,6 +16,7 @@ package badgerutxo
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -41,7 +42,8 @@ var ErrPointNotInJournal = errors.New(
 
 // journalRecord is one ApplyBatch segment: its exact point, whether it
 // advanced the tip, the tip before it, and the prior state of every output it
-// touched.
+// touched. A point written in parts has a record per part; the tip before a
+// later part is the point itself.
 type journalRecord struct {
 	point       ocommon.Point
 	prevTip     ocommon.Point
@@ -111,41 +113,12 @@ func encodeRecord(rec journalRecord) []byte {
 }
 
 func decodeRecord(b []byte) (journalRecord, error) {
-	var rec journalRecord
+	rec, b, err := decodeRecordHead(b)
+	if err != nil {
+		return rec, err
+	}
 	bad := errors.New("badgerutxo: truncated journal record")
 	need := func(n int) bool { return len(b) >= n }
-	if !need(10) {
-		return rec, bad
-	}
-	rec.point.Slot = binary.BigEndian.Uint64(b)
-	pointHashLen := int(b[8])
-	b = b[9:]
-	if !need(pointHashLen + 1) {
-		return rec, bad
-	}
-	rec.point.Hash = append([]byte(nil), b[:pointHashLen]...)
-	flags := b[pointHashLen]
-	rec.advancesTip = flags&1 != 0
-	rec.baseline = flags&2 != 0
-	b = b[pointHashLen+1:]
-	if !need(1) {
-		return rec, bad
-	}
-	rec.hadTip = b[0] == 1
-	b = b[1:]
-	if rec.hadTip {
-		if !need(1) {
-			return rec, bad
-		}
-		hl := int(b[0])
-		b = b[1:]
-		if !need(8 + hl) {
-			return rec, bad
-		}
-		rec.prevTip.Slot = binary.BigEndian.Uint64(b)
-		rec.prevTip.Hash = append([]byte(nil), b[8:8+hl]...)
-		b = b[8+hl:]
-	}
 	if !need(4) {
 		return rec, bad
 	}
@@ -171,6 +144,86 @@ func decodeRecord(b []byte) (journalRecord, error) {
 		rec.ops = append(rec.ops, op)
 	}
 	return rec, nil
+}
+
+// decodeRecordHead decodes a journal record's point, flags and tip before
+// it, and returns the undecoded ops after them.
+func decodeRecordHead(b []byte) (journalRecord, []byte, error) {
+	var rec journalRecord
+	bad := errors.New("badgerutxo: truncated journal record")
+	need := func(n int) bool { return len(b) >= n }
+	if !need(10) {
+		return rec, nil, bad
+	}
+	rec.point.Slot = binary.BigEndian.Uint64(b)
+	pointHashLen := int(b[8])
+	b = b[9:]
+	if !need(pointHashLen + 1) {
+		return rec, nil, bad
+	}
+	rec.point.Hash = append([]byte(nil), b[:pointHashLen]...)
+	flags := b[pointHashLen]
+	rec.advancesTip = flags&1 != 0
+	rec.baseline = flags&2 != 0
+	b = b[pointHashLen+1:]
+	if !need(1) {
+		return rec, nil, bad
+	}
+	rec.hadTip = b[0] == 1
+	b = b[1:]
+	if rec.hadTip {
+		if !need(1) {
+			return rec, nil, bad
+		}
+		hl := int(b[0])
+		b = b[1:]
+		if !need(8 + hl) {
+			return rec, nil, bad
+		}
+		rec.prevTip.Slot = binary.BigEndian.Uint64(b)
+		rec.prevTip.Hash = append([]byte(nil), b[8:8+hl]...)
+		b = b[8+hl:]
+	}
+	return rec, b, nil
+}
+
+// continues reports whether rec is a later part of a point an earlier record
+// began: its tip before it is its own point.
+func (rec journalRecord) continues() bool {
+	return rec.hadTip && samePoint(rec.prevTip, rec.point)
+}
+
+// splitRecordsAfter reports whether a record after slot continues a point,
+// so undoing that point takes more than one transaction.
+func splitRecordsAfter(txn *badger.Txn, slot uint64) (bool, error) {
+	opts := badger.DefaultIteratorOptions
+	// Prefetching starts a goroutine per item, and the records scanned are
+	// as many as the rollback undoes.
+	opts.PrefetchValues = false
+	opts.Reverse = true
+	opts.Prefix = []byte{JournalTag}
+	it := txn.NewIterator(opts)
+	defer it.Close()
+	it.Seek(append([]byte{JournalTag},
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff))
+	for ; it.Valid(); it.Next() {
+		var rec journalRecord
+		err := it.Item().Value(func(v []byte) error {
+			var err error
+			rec, _, err = decodeRecordHead(v)
+			return err
+		})
+		if err != nil {
+			return false, err
+		}
+		if rec.point.Slot <= slot {
+			return false, nil
+		}
+		if rec.continues() {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func readTip(txn *badger.Txn) (ocommon.Point, bool, error) {
@@ -240,6 +293,9 @@ func appendJournal(txn *badger.Txn, rec journalRecord) error {
 		}); err != nil {
 			return err
 		}
+	}
+	if p := powerOf(txn); p != nil && p.pool {
+		p.noteJournalSeq(seq)
 	}
 	if err := txn.Set(journalKey(seq), encodeRecord(rec)); err != nil {
 		return err
@@ -573,12 +629,13 @@ func (s *Store) RollbackReaches(point ocommon.Point) (bool, error) {
 //
 // A rollback that cannot stay inside such transactions records point as
 // pending first: when rows under a range tombstone it undoes are deleted
-// ahead of its transactions, or when the state journal entries it undoes are
+// ahead of its transactions, when the state journal entries it undoes are
 // more than one transaction takes, which it then undoes in several, newest
-// first, before any batch. Until the last transaction clears the mark the
-// set holds a mix of states, so a store that starts with the mark finishes
-// the rollback (ResumeRollback), and ApplyLedgerBatch refuses until then.
-// Readers wait while the mark is set.
+// first, before any batch, or when it undoes a point written in parts, whose
+// tip stays on the point until the part written first is undone. Until the
+// last transaction clears the mark the set holds a mix of states, so a store
+// that starts with the mark finishes the rollback (ResumeRollback), and
+// ApplyLedgerBatch refuses until then. Readers wait while the mark is set.
 func (s *Store) Rollback(point ocommon.Point) (RollbackResult, error) {
 	if _, err := s.ResumeRollback(); err != nil {
 		return RollbackResult{}, err
@@ -588,11 +645,21 @@ func (s *Store) Rollback(point ocommon.Point) (RollbackResult, error) {
 	}); err != nil {
 		return RollbackResult{}, err
 	}
-	return s.rollback(point, false)
+	res, err := s.rollback(point, false)
+	if err != nil {
+		return res, err
+	}
+	if err := s.sweepTxIndexBackfillAboveTip(); err != nil {
+		return RollbackResult{}, fmt.Errorf(
+			"badgerutxo: rollback to slot %d: %w", point.Slot, err,
+		)
+	}
+	return res, nil
 }
 
 // ResumeRollback finishes a rollback a crash or an error stopped between its
-// transactions, and reports whether there was one.
+// transactions, and reports whether there was one. It also removes backfill
+// rows a rollback left above the tip when it stopped before removing them.
 func (s *Store) ResumeRollback() (bool, error) {
 	var (
 		target  ocommon.Point
@@ -608,13 +675,15 @@ func (s *Store) ResumeRollback() (bool, error) {
 	}); err != nil {
 		return false, fmt.Errorf("badgerutxo: resume rollback: %w", err)
 	}
-	if !pending {
-		return false, nil
+	if pending {
+		if _, err := s.rollback(target, true); err != nil {
+			return false, err
+		}
 	}
-	if _, err := s.rollback(target, true); err != nil {
-		return false, err
+	if err := s.sweepTxIndexBackfillAboveTip(); err != nil {
+		return false, fmt.Errorf("badgerutxo: resume rollback: %w", err)
 	}
-	return true, nil
+	return pending, nil
 }
 
 func readPendingRollback(txn *badger.Txn) (ocommon.Point, bool, error) {
@@ -646,21 +715,26 @@ func (s *Store) rollback(point ocommon.Point, marked bool) (RollbackResult, erro
 	if err != nil {
 		return RollbackResult{}, err
 	}
-	var heavy bool
+	var heavy, split bool
 	if err := s.view(func(txn *badger.Txn) error {
 		var err error
 		heavy, err = rowsAfterExceed(txn, point.Slot, entries, maxBytes)
+		if err != nil {
+			return err
+		}
 		// A credit or withdrawal record per account, as many as the rows.
 		heavy = heavy ||
 			slotKeysAfterExceed(txn, RewardRecordTag, point.Slot, entries)
+		// Undoing a point written in parts leaves its tip on the point
+		// until the last part is undone, a state the set never held.
+		split, err = splitRecordsAfter(txn, point.Slot)
 		return err
 	}); err != nil {
 		return RollbackResult{}, err
 	}
-	hook := s.newStepHook()
 	// cur is where the state journal scan resumes between transactions.
 	var cur rowsCursor
-	if marked || len(prefixes) > 0 || heavy {
+	if marked || len(prefixes) > 0 || heavy || split {
 		if !marked {
 			if err := s.update(func(txn *badger.Txn) error {
 				return txn.Set(rollbackPendingKey, encodePoint(point))
@@ -675,13 +749,10 @@ func (s *Store) rollback(point ocommon.Point, marked bool) (RollbackResult, erro
 		if err := s.deletePrefixes(prefixes); err != nil {
 			return RollbackResult{}, err
 		}
-		if err := hook(); err != nil {
-			return RollbackResult{}, err
-		}
 		s.gate.Lock()
 		defer s.gate.Unlock()
 		if heavy {
-			last, err := s.drainRows(point.Slot, entries, maxBytes, hook)
+			last, err := s.drainRows(point.Slot, entries, maxBytes)
 			if err != nil {
 				return RollbackResult{}, err
 			}
@@ -840,11 +911,6 @@ func (s *Store) rollback(point ocommon.Point, marked bool) (RollbackResult, erro
 		if cur.undone != nil {
 			cur.below = cur.undone
 		}
-		if marked {
-			if err := hook(); err != nil {
-				return RollbackResult{}, err
-			}
-		}
 	}
 	var res RollbackResult
 	for _, r := range order {
@@ -880,7 +946,10 @@ func (s *Store) PruneJournal(slot uint64) error {
 		opts.Prefix = []byte{JournalTag}
 		it := txn.NewIterator(opts)
 		defer it.Close()
-		for it.Rewind(); it.Valid(); it.Next() {
+		if err := seekPruneStart(txn, it, JournalTag); err != nil {
+			return err
+		}
+		for ; it.Valid(); it.Next() {
 			v, err := it.Item().ValueCopy(nil)
 			if err != nil {
 				return err
@@ -903,6 +972,9 @@ func (s *Store) PruneJournal(slot uint64) error {
 	}
 	if err := wb.Flush(); err != nil {
 		return err
+	}
+	if err := s.advancePruneCursor(JournalTag, keys); err != nil {
+		return fmt.Errorf("badgerutxo: prune journal: %w", err)
 	}
 	if err := s.pruneStateJournal(slot); err != nil {
 		return err
@@ -1046,6 +1118,10 @@ type AsOf struct {
 	// changed holds each output whose state at the point differs from the
 	// snapshot's: its CBOR, or nil when it was not live.
 	changed map[Ref][]byte
+	// indexer is the store's, for matching restored outputs to index bodies.
+	indexer Indexer
+	// agg is the store's, for moving its running sums back to the point.
+	agg Aggregator
 }
 
 // AsOf opens a view of the set as of point. A point at or past the tip sees
@@ -1075,7 +1151,7 @@ func (s *Store) AsOf(point ocommon.Point) (*AsOf, error) {
 			release()
 		}
 	}()
-	a, err := asOfIn(txn, point)
+	a, err := asOfIn(txn, point, s.indexer, s.agg)
 	if err != nil {
 		return nil, err
 	}
@@ -1085,7 +1161,12 @@ func (s *Store) AsOf(point ocommon.Point) (*AsOf, error) {
 }
 
 // asOfIn builds the view of point over txn, which the view then owns.
-func asOfIn(txn *badger.Txn, point ocommon.Point) (*AsOf, error) {
+func asOfIn(
+	txn *badger.Txn,
+	point ocommon.Point,
+	indexer Indexer,
+	agg Aggregator,
+) (*AsOf, error) {
 	if err := checkBootstrapComplete(txn); err != nil {
 		return nil, err
 	}
@@ -1100,7 +1181,13 @@ func asOfIn(txn *badger.Txn, point ocommon.Point) (*AsOf, error) {
 	for _, r := range res.Removed {
 		changed[r] = nil
 	}
-	return &AsOf{txn: txn, changed: changed, release: txn.Discard}, nil
+	return &AsOf{
+		txn:     txn,
+		changed: changed,
+		indexer: indexer,
+		agg:     agg,
+		release: txn.Discard,
+	}, nil
 }
 
 // Close releases the view's snapshot.
@@ -1170,16 +1257,162 @@ func (a *AsOf) Each(fn func(Output) error) error {
 	return nil
 }
 
+// EachIndexed calls fn for the outputs live at the view's point that are found
+// under any of bodies, in reference order and each once. The snapshot's index
+// rows describe the snapshot, so an output the point changed is matched from
+// its restored CBOR instead. It returns ErrAddressIndexUnavailable when the
+// store keeps no complete output index.
+func (a *AsOf) EachIndexed(bodies [][]byte, fn func(Output) error) error {
+	if a.indexer == nil {
+		return ErrAddressIndexUnavailable
+	}
+	var restored []Output
+	for r, c := range a.changed {
+		if c != nil && anyBody(a.indexer(c), bodies) {
+			restored = append(restored, Output{Ref: r, Cbor: c})
+		}
+	}
+	slices.SortFunc(restored, func(x, y Output) int {
+		return bytes.Compare(x.Ref[:], y.Ref[:])
+	})
+	err := eachIndexedIn(a.txn, bodies, nil, func(o Output) (bool, error) {
+		if _, ok := a.changed[o.Ref]; ok {
+			return false, nil
+		}
+		for len(restored) > 0 && bytes.Compare(restored[0].Ref[:], o.Ref[:]) < 0 {
+			if err := fn(restored[0]); err != nil {
+				return true, err
+			}
+			restored = restored[1:]
+		}
+		return false, fn(o)
+	})
+	if err != nil {
+		return err
+	}
+	for _, o := range restored {
+		if err := fn(o); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ErrNoAggregator reports a read of running sums from a store that keeps
+// none.
+var ErrNoAggregator = errors.New("badgerutxo: the store keeps no running sums")
+
+// EachSum calls fn for every non-zero running sum as of the view's point, in
+// key order, until fn returns an error. The snapshot's sums describe its own
+// outputs, so each output the point changed moves them back: the snapshot's
+// state of it is taken out and the restored one put in. Its cost follows the
+// number of sums and of outputs changed since the point, not the size of the
+// set. It returns ErrNoAggregator when the store keeps no running sums, and
+// ctx's error once ctx is cancelled, whether it is still reconstructing the
+// sums or handing them out.
+func (a *AsOf) EachSum(
+	ctx context.Context,
+	fn func(key []byte, amount uint64) error,
+) error {
+	if a.agg == nil {
+		return ErrNoAggregator
+	}
+	sums := make(map[string]int64)
+	opts := badger.DefaultIteratorOptions
+	opts.Prefix = []byte{AggTag}
+	it := a.txn.NewIterator(opts)
+	for it.Rewind(); it.Valid(); it.Next() {
+		if err := ctx.Err(); err != nil {
+			it.Close()
+			return err
+		}
+		item := it.Item()
+		var n uint64
+		if err := item.Value(func(v []byte) error {
+			n = binary.BigEndian.Uint64(v)
+			return nil
+		}); err != nil {
+			it.Close()
+			return err
+		}
+		//nolint:gosec // lovelace fits in int64
+		sums[string(item.Key()[1:])] = int64(n)
+	}
+	it.Close()
+	move := func(cbor []byte, sign int64) {
+		key, amount, ok := a.agg(cbor)
+		if !ok || amount == 0 {
+			return
+		}
+		//nolint:gosec // lovelace fits in int64
+		sums[string(key)] += sign * int64(amount)
+	}
+	for r, past := range a.changed {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		item, err := a.txn.Get(utxoKey(r))
+		switch {
+		case errors.Is(err, badger.ErrKeyNotFound):
+		case err != nil:
+			return err
+		default:
+			if err := item.Value(func(v []byte) error {
+				move(v, -1)
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
+		if past != nil {
+			move(past, 1)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	keys := make([]string, 0, len(sums))
+	for k, n := range sums {
+		if n < 0 {
+			return fmt.Errorf("badgerutxo: sum %x is negative at the point", k)
+		}
+		if n > 0 {
+			keys = append(keys, k)
+		}
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n := uint64(sums[k]) //nolint:gosec // checked non-negative
+		if err := fn([]byte(k), n); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func anyBody(have, want [][]byte) bool {
+	for _, h := range have {
+		for _, w := range want {
+			if bytes.Equal(h, w) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // ErrRollbackPending reports a batch refused while a rollback is part done.
 var ErrRollbackPending = errors.New("badgerutxo: a rollback is pending")
 
 // drainRows undoes the state journal entries after slot in transactions of
-// their own, newest first, calling step after each. A transaction that
-// proves too big for the plan is retried with half of it.
+// their own, newest first. A transaction that proves too big for the plan
+// is retried with half of it.
 func (s *Store) drainRows(
 	slot uint64,
 	entries, maxBytes int64,
-	step func() error,
 ) ([]byte, error) {
 	// undone is the last state journal entry a committed transaction undid.
 	var undone []byte
@@ -1216,26 +1449,9 @@ func (s *Store) drainRows(
 		if last != nil {
 			undone = last
 		}
-		if err := step(); err != nil {
-			return nil, err
-		}
 		if !more {
 			return undone, nil
 		}
-	}
-}
-
-// newStepHook returns the function a rollback calls between its transactions,
-// which numbers the steps for the test seam.
-func (s *Store) newStepHook() func() error {
-	step := 0
-	return func() error {
-		if s.afterRollbackStep == nil {
-			return nil
-		}
-		err := s.afterRollbackStep(step)
-		step++
-		return err
 	}
 }
 
@@ -1281,17 +1497,13 @@ func (s *Store) beginBatchRollback(slot uint64) (*priorMark, error) {
 	}); err != nil {
 		return nil, err
 	}
-	hook := s.newStepHook()
 	if err := s.deletePrefixes(prefixes); err != nil {
-		return nil, err
-	}
-	if err := hook(); err != nil {
 		return nil, err
 	}
 	if heavy {
 		s.gate.Lock()
 		defer s.gate.Unlock()
-		if _, err := s.drainRows(slot, entries, maxBytes, hook); err != nil {
+		if _, err := s.drainRows(slot, entries, maxBytes); err != nil {
 			return nil, err
 		}
 	}

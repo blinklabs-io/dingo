@@ -27,6 +27,7 @@ import (
 	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	ouroboros "github.com/blinklabs-io/gouroboros"
+	gouroboros_connection "github.com/blinklabs-io/gouroboros/connection"
 	"github.com/blinklabs-io/gouroboros/protocol"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/blinklabs-io/gouroboros/protocol/leiosfetch"
@@ -43,10 +44,10 @@ func (a fakeConnAddr) Network() string { return "test" }
 func (a fakeConnAddr) String() string  { return string(a) }
 
 func namedConnId(name string) ouroboros.ConnectionId {
-	return ouroboros.ConnectionId{
-		LocalAddr:  fakeConnAddr("local"),
-		RemoteAddr: fakeConnAddr(name),
-	}
+	return gouroboros_connection.NewConnectionId(
+		fakeConnAddr("local"),
+		fakeConnAddr(name),
+	)
 }
 
 func TestPreferLeiosBackfillOfferSource(t *testing.T) {
@@ -204,7 +205,7 @@ func TestLeiosBackfillPrefersActivePeerThatSuppliedPoint(t *testing.T) {
 	t.Parallel()
 	cm, peers := newLeiosBackfillSelectorPeers(t, "first", "active", "third")
 	first, active, third := peers[0], peers[1], peers[2]
-	state := chainsync.NewState(nil, nil)
+	state := chainsync.NewStateWithConfig(nil, nil, chainsync.DefaultConfig())
 	state.SetClientConnId(active.Id())
 	o := newOuroboros(OuroborosConfig{ConnManager: cm, ChainsyncState: state})
 	point := ocommon.Point{Slot: 200, Hash: []byte{0x04, 0x05}}
@@ -232,7 +233,7 @@ func TestLeiosBackfillKeepsFallbackWhenActivePeerDidNotSupplyPoint(
 	t.Parallel()
 	cm, peers := newLeiosBackfillSelectorPeers(t, "proven", "active", "fresh")
 	proven, active, fresh := peers[0], peers[1], peers[2]
-	state := chainsync.NewState(nil, nil)
+	state := chainsync.NewStateWithConfig(nil, nil, chainsync.DefaultConfig())
 	state.SetClientConnId(active.Id())
 	o := newOuroboros(OuroborosConfig{ConnManager: cm, ChainsyncState: state})
 	order := []ouroboros.ConnectionId{proven.Id(), fresh.Id(), active.Id()}
@@ -249,7 +250,7 @@ func TestLeiosBackfillPointSelectorUsesActiveAnnouncingPeer(t *testing.T) {
 	t.Parallel()
 	cm, peers := newLeiosBackfillSelectorPeers(t, "first", "active", "third")
 	first, active, third := peers[0], peers[1], peers[2]
-	state := chainsync.NewState(nil, nil)
+	state := chainsync.NewStateWithConfig(nil, nil, chainsync.DefaultConfig())
 	state.SetClientConnId(active.Id())
 	o := newOuroboros(OuroborosConfig{
 		ConnManager:    cm,
@@ -283,7 +284,7 @@ func TestLeiosBackfillPointSelectorKeepsFallbackWithoutActiveAnnouncement(
 	t.Parallel()
 	cm, peers := newLeiosBackfillSelectorPeers(t, "first", "active")
 	first, active := peers[0], peers[1]
-	state := chainsync.NewState(nil, nil)
+	state := chainsync.NewStateWithConfig(nil, nil, chainsync.DefaultConfig())
 	state.SetClientConnId(active.Id())
 	o := newOuroboros(OuroborosConfig{
 		ConnManager:    cm,
@@ -317,7 +318,7 @@ func TestLeiosBackfillPreferenceKeepsAnnouncingConnectionLifetime(
 	first := newLeiosFetchConversationWithAddrs(t, local, remote)
 	cm := connmanager.NewConnectionManager(connmanager.ConnectionManagerConfig{})
 	require.True(t, cm.AddConnection(first, false, "active"))
-	state := chainsync.NewState(nil, nil)
+	state := chainsync.NewStateWithConfig(nil, nil, chainsync.DefaultConfig())
 	state.SetClientConnId(first.Id())
 	o := newOuroboros(OuroborosConfig{ConnManager: cm, ChainsyncState: state})
 	point := ocommon.Point{Slot: 200, Hash: []byte{0x04, 0x05}}
@@ -346,7 +347,7 @@ func TestLeiosBackfillPreferenceKeepsAnnouncingConnectionLifetime(
 	require.Same(t, replacement,
 		o.leiosBackfillCandidateConn(candidates[1], first, cm.GetConnectionById))
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 	require.NoError(t, cm.Stop(ctx))
 }
@@ -412,7 +413,7 @@ func newLeiosBackfillSelectorPeers(
 		peers = append(peers, conn)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 		defer cancel()
 		require.NoError(t, cm.Stop(ctx))
 	})
@@ -442,19 +443,22 @@ func TestFetchEndorserBlockOnConnSkipsBusyConnection(t *testing.T) {
 	defer g.mu.Unlock()
 
 	errCh := make(chan error, 1)
+	// A fetch that waited for the guard would also report it busy once the
+	// attempt deadline passed. That deadline lies beyond the wait below, so
+	// only a fetch that skips the guard can answer within it.
 	go func() {
 		errCh <- o.fetchEndorserBlockOnConn(
 			context.Background(),
 			connId,
 			nil,
 			point,
-			time.Now().Add(leiosBackfillPerAttemptTimeout),
+			time.Now().Add(2*testutil.AsyncWait),
 		)
 	}()
 	err := testutil.RequireReceive(
 		t,
 		errCh,
-		time.Second,
+		testutil.AsyncWait,
 		"busy leios-fetch connection should be skipped",
 	)
 	require.ErrorIs(t, err, errLeiosBackfillConnBusy)
@@ -631,7 +635,7 @@ func TestBackfillFinalRelayGetsRemainingBudgetAfterPromotion(t *testing.T) {
 		fakeConnAddr("dropped-remote"),
 	)
 	t.Cleanup(func() { _ = dropped.Close(context.Background()) })
-	state := chainsync.NewState(nil, nil)
+	state := chainsync.NewStateWithConfig(nil, nil, chainsync.DefaultConfig())
 	state.SetClientConnId(peers[0].Id())
 	o := newOuroboros(OuroborosConfig{ConnManager: cm, ChainsyncState: state})
 	point := ocommon.NewPoint(200, []byte{1, 2})
@@ -684,11 +688,11 @@ func TestBackfillLoopTriesReplacementAtFallbackPosition(t *testing.T) {
 	cm := connmanager.NewConnectionManager(connmanager.ConnectionManagerConfig{})
 	require.True(t, cm.AddConnection(first, false, "active"))
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 		defer cancel()
 		require.NoError(t, cm.Stop(ctx))
 	})
-	state := chainsync.NewState(nil, nil)
+	state := chainsync.NewStateWithConfig(nil, nil, chainsync.DefaultConfig())
 	state.SetClientConnId(first.Id())
 	o := newOuroboros(OuroborosConfig{ConnManager: cm, ChainsyncState: state})
 	point := ocommon.NewPoint(200, []byte{1, 2})

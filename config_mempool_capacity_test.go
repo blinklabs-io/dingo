@@ -24,6 +24,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func withConfiguredMempoolCapacity(capacity int64) ConfigOptionFunc {
+	return WithPluginSelection(hostplugin.CapabilityMempool, hostplugin.Selection{
+		Provider: "default",
+		Config:   map[string]any{"capacity": capacity},
+	})
+}
+
 // Only the Leios capacity that a default chose is marked as following the
 // committee's quorum; every explicit capacity stays fixed.
 func TestNewConfigMarksDefaultedLeiosMempoolCapacity(t *testing.T) {
@@ -41,17 +48,17 @@ func TestNewConfigMarksDefaultedLeiosMempoolCapacity(t *testing.T) {
 		{"serve", nil, false},
 		{
 			"explicit capacity under leios",
-			[]ConfigOptionFunc{leiosMode, WithMempoolCapacity(5242880)},
+			[]ConfigOptionFunc{leiosMode, withConfiguredMempoolCapacity(5242880)},
 			false,
 		},
 		{
 			"explicit capacity set before the run mode",
-			[]ConfigOptionFunc{WithMempoolCapacity(5242880), leiosMode},
+			[]ConfigOptionFunc{withConfiguredMempoolCapacity(5242880), leiosMode},
 			false,
 		},
 		{
 			"explicit praos-sized capacity on musashi",
-			[]ConfigOptionFunc{WithNetwork(musashi), WithMempoolCapacity(praos)},
+			[]ConfigOptionFunc{WithNetwork(musashi), withConfiguredMempoolCapacity(praos)},
 			false,
 		},
 		{

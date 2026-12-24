@@ -1,0 +1,373 @@
+[
+ {
+  "epoch": 742,
+  "treasury": 1005000,
+  "reserves": 10000000,
+  "rewards": {
+   "b2b2b2b2": 500,
+   "b3b3b3b3": 0,
+   "e2e2e2e2": 0,
+   "e3e3e3e3": 0,
+   "e4e4e4e4": 0
+  },
+  "proposals": [
+   {
+    "id": "7171",
+    "ratified_slot": 74200,
+    "ratified_epoch": 742,
+    "enacted_slot": null,
+    "enacted_epoch": null,
+    "expired_slot": null,
+    "expired_epoch": null,
+    "dropped_slot": null,
+    "dropped_epoch": null,
+    "deleted_slot": null
+   },
+   {
+    "id": "7373",
+    "ratified_slot": null,
+    "ratified_epoch": null,
+    "enacted_slot": null,
+    "enacted_epoch": null,
+    "expired_slot": null,
+    "expired_epoch": null,
+    "dropped_slot": null,
+    "dropped_epoch": null,
+    "deleted_slot": null
+   },
+   {
+    "id": "7575",
+    "ratified_slot": null,
+    "ratified_epoch": null,
+    "enacted_slot": null,
+    "enacted_epoch": null,
+    "expired_slot": null,
+    "expired_epoch": null,
+    "dropped_slot": null,
+    "dropped_epoch": null,
+    "deleted_slot": null
+   },
+   {
+    "id": "7777",
+    "ratified_slot": null,
+    "ratified_epoch": null,
+    "enacted_slot": null,
+    "enacted_epoch": null,
+    "expired_slot": 74200,
+    "expired_epoch": 742,
+    "dropped_slot": null,
+    "dropped_epoch": null,
+    "deleted_slot": null
+   },
+   {
+    "id": "7979",
+    "ratified_slot": null,
+    "ratified_epoch": null,
+    "enacted_slot": null,
+    "enacted_epoch": null,
+    "expired_slot": 74200,
+    "expired_epoch": 742,
+    "dropped_slot": null,
+    "dropped_epoch": null,
+    "deleted_slot": null
+   }
+  ],
+  "committee": {
+   "d1d1d1d1": 841
+  },
+  "pparams": "981f00000000000000001901f4d81e82030ad81e82031903e8d81e820105820a000000f682f6f682000082000000000085d81e8218331864d81e8218331864d81e8218331864d81e8218331864d81e82183318648ad81e8218431864d81e8218431864d81e820305d81e820304d81e820305d81e8218431864d81e8218431864d81e8218431864d81e820304d81e821843186401186400000000f6",
+  "mark": {
+   "6866722d6c6976652d73696c656e742d706f6f6c2d34343434343434": 3717,
+   "6866722d6c6976652d7965732d706f6f6c2d33333333333333333333": 6283,
+   "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1": 2222
+  },
+  "mark_rows": [
+   "6866722d6c6976652d73696c656e742d706f6f6c2d34343434343434 stake=3717 delegators=2 slot=74199 autovote=0/true version=3",
+   "6866722d6c6976652d7965732d706f6f6c2d33333333333333333333 stake=6283 delegators=3 slot=74199 autovote=0/true version=3",
+   "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1 stake=2222 delegators=1 slot=74199 autovote=0/true version=3"
+  ],
+  "summary": "active=12222 pools=3 delegators=6 boundary=74200 nonce=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a ready=true",
+  "stake_inputs": [
+   "B1B1B1B1B1B1B1B1B1B1B1B1B1B1B1B1B1B1B1B1B1B1B1B1B1B1B1B1/0/B3B3B3B3B3B3B3B3B3B3B3B3B3B3B3B3B3B3B3B3B3B3B3B3B3B3B3B3=2222 owner=false registered=true captured=74199 boundary=74200"
+  ],
+  "drep_power": 50000,
+  "deposit_power": {
+   "00e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1": 300
+  }
+ },
+ {
+  "epoch": 743,
+  "treasury": 1005000,
+  "reserves": 10000000,
+  "rewards": {
+   "b2b2b2b2": 500,
+   "b3b3b3b3": 0,
+   "e2e2e2e2": 0,
+   "e3e3e3e3": 300,
+   "e4e4e4e4": 0
+  },
+  "proposals": [
+   {
+    "id": "7171",
+    "ratified_slot": 74200,
+    "ratified_epoch": 742,
+    "enacted_slot": 506200,
+    "enacted_epoch": 743,
+    "expired_slot": null,
+    "expired_epoch": null,
+    "dropped_slot": null,
+    "dropped_epoch": null,
+    "deleted_slot": null
+   },
+   {
+    "id": "7373",
+    "ratified_slot": 506200,
+    "ratified_epoch": 743,
+    "enacted_slot": null,
+    "enacted_epoch": null,
+    "expired_slot": null,
+    "expired_epoch": null,
+    "dropped_slot": null,
+    "dropped_epoch": null,
+    "deleted_slot": null
+   },
+   {
+    "id": "7575",
+    "ratified_slot": 506200,
+    "ratified_epoch": 743,
+    "enacted_slot": null,
+    "enacted_epoch": null,
+    "expired_slot": null,
+    "expired_epoch": null,
+    "dropped_slot": null,
+    "dropped_epoch": null,
+    "deleted_slot": null
+   },
+   {
+    "id": "7777",
+    "ratified_slot": null,
+    "ratified_epoch": null,
+    "enacted_slot": null,
+    "enacted_epoch": null,
+    "expired_slot": 74200,
+    "expired_epoch": 742,
+    "dropped_slot": 506200,
+    "dropped_epoch": 743,
+    "deleted_slot": null
+   },
+   {
+    "id": "7979",
+    "ratified_slot": null,
+    "ratified_epoch": null,
+    "enacted_slot": null,
+    "enacted_epoch": null,
+    "expired_slot": 74200,
+    "expired_epoch": 742,
+    "dropped_slot": 506200,
+    "dropped_epoch": 743,
+    "deleted_slot": null
+   }
+  ],
+  "committee": {
+   "d1d1d1d1": 841,
+   "d3d3d3d3": 791
+  },
+  "pparams": "981f00000000000000001901f4d81e82030ad81e82031903e8d81e820105820a000000f682f6f682000082000000000085d81e8218331864d81e8218331864d81e8218331864d81e8218331864d81e82183318648ad81e8218431864d81e8218431864d81e820305d81e820304d81e820305d81e8218431864d81e8218431864d81e8218431864d81e820304d81e821843186401186400000000f6",
+  "mark": {
+   "6866722d6c6976652d73696c656e742d706f6f6c2d34343434343434": 3717,
+   "6866722d6c6976652d7965732d706f6f6c2d33333333333333333333": 6783
+  },
+  "mark_rows": [
+   "6866722d6c6976652d73696c656e742d706f6f6c2d34343434343434 stake=3717 delegators=2 slot=506199 autovote=0/true version=3",
+   "6866722d6c6976652d7965732d706f6f6c2d33333333333333333333 stake=6783 delegators=3 slot=506199 autovote=0/true version=3"
+  ],
+  "summary": "active=10500 pools=2 delegators=5 boundary=506200 nonce=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a ready=true",
+  "stake_inputs": [],
+  "drep_power": 50300,
+  "deposit_power": {
+   "00e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1": 200
+  }
+ },
+ {
+  "epoch": 744,
+  "treasury": 1004000,
+  "reserves": 10000000,
+  "rewards": {
+   "b2b2b2b2": 500,
+   "b3b3b3b3": 0,
+   "e2e2e2e2": 0,
+   "e3e3e3e3": 500,
+   "e4e4e4e4": 1000
+  },
+  "proposals": [
+   {
+    "id": "7171",
+    "ratified_slot": 74200,
+    "ratified_epoch": 742,
+    "enacted_slot": 506200,
+    "enacted_epoch": 743,
+    "expired_slot": null,
+    "expired_epoch": null,
+    "dropped_slot": null,
+    "dropped_epoch": null,
+    "deleted_slot": null
+   },
+   {
+    "id": "7373",
+    "ratified_slot": 506200,
+    "ratified_epoch": 743,
+    "enacted_slot": 938200,
+    "enacted_epoch": 744,
+    "expired_slot": null,
+    "expired_epoch": null,
+    "dropped_slot": null,
+    "dropped_epoch": null,
+    "deleted_slot": null
+   },
+   {
+    "id": "7575",
+    "ratified_slot": 506200,
+    "ratified_epoch": 743,
+    "enacted_slot": 938200,
+    "enacted_epoch": 744,
+    "expired_slot": null,
+    "expired_epoch": null,
+    "dropped_slot": null,
+    "dropped_epoch": null,
+    "deleted_slot": null
+   },
+   {
+    "id": "7777",
+    "ratified_slot": null,
+    "ratified_epoch": null,
+    "enacted_slot": null,
+    "enacted_epoch": null,
+    "expired_slot": 74200,
+    "expired_epoch": 742,
+    "dropped_slot": 506200,
+    "dropped_epoch": 743,
+    "deleted_slot": null
+   },
+   {
+    "id": "7979",
+    "ratified_slot": null,
+    "ratified_epoch": null,
+    "enacted_slot": null,
+    "enacted_epoch": null,
+    "expired_slot": 74200,
+    "expired_epoch": 742,
+    "dropped_slot": 506200,
+    "dropped_epoch": 743,
+    "deleted_slot": null
+   }
+  ],
+  "committee": {
+   "d1d1d1d1": 841,
+   "d3d3d3d3": 791
+  },
+  "pparams": "981f184d000000000000001901f4d81e82030ad81e82031903e8d81e820105820a000000f682f6f682000082000000000085d81e8218331864d81e8218331864d81e8218331864d81e8218331864d81e82183318648ad81e8218431864d81e8218431864d81e820305d81e820304d81e820305d81e8218431864d81e8218431864d81e8218431864d81e820304d81e821843186401186400000000f6",
+  "mark": {
+   "6866722d6c6976652d73696c656e742d706f6f6c2d34343434343434": 3717,
+   "6866722d6c6976652d7965732d706f6f6c2d33333333333333333333": 7083
+  },
+  "mark_rows": [
+   "6866722d6c6976652d73696c656e742d706f6f6c2d34343434343434 stake=3717 delegators=2 slot=938199 autovote=0/true version=3",
+   "6866722d6c6976652d7965732d706f6f6c2d33333333333333333333 stake=7083 delegators=3 slot=938199 autovote=0/true version=3"
+  ],
+  "summary": "active=10800 pools=2 delegators=5 boundary=938200 nonce=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a ready=true",
+  "stake_inputs": [],
+  "drep_power": 50500,
+  "deposit_power": null
+ },
+ {
+  "epoch": 745,
+  "treasury": 1004000,
+  "reserves": 10000000,
+  "rewards": {
+   "b2b2b2b2": 500,
+   "b3b3b3b3": 0,
+   "e2e2e2e2": 0,
+   "e3e3e3e3": 500,
+   "e4e4e4e4": 1000
+  },
+  "proposals": [
+   {
+    "id": "7171",
+    "ratified_slot": 74200,
+    "ratified_epoch": 742,
+    "enacted_slot": 506200,
+    "enacted_epoch": 743,
+    "expired_slot": null,
+    "expired_epoch": null,
+    "dropped_slot": null,
+    "dropped_epoch": null,
+    "deleted_slot": null
+   },
+   {
+    "id": "7373",
+    "ratified_slot": 506200,
+    "ratified_epoch": 743,
+    "enacted_slot": 938200,
+    "enacted_epoch": 744,
+    "expired_slot": null,
+    "expired_epoch": null,
+    "dropped_slot": null,
+    "dropped_epoch": null,
+    "deleted_slot": null
+   },
+   {
+    "id": "7575",
+    "ratified_slot": 506200,
+    "ratified_epoch": 743,
+    "enacted_slot": 938200,
+    "enacted_epoch": 744,
+    "expired_slot": null,
+    "expired_epoch": null,
+    "dropped_slot": null,
+    "dropped_epoch": null,
+    "deleted_slot": null
+   },
+   {
+    "id": "7777",
+    "ratified_slot": null,
+    "ratified_epoch": null,
+    "enacted_slot": null,
+    "enacted_epoch": null,
+    "expired_slot": 74200,
+    "expired_epoch": 742,
+    "dropped_slot": 506200,
+    "dropped_epoch": 743,
+    "deleted_slot": null
+   },
+   {
+    "id": "7979",
+    "ratified_slot": null,
+    "ratified_epoch": null,
+    "enacted_slot": null,
+    "enacted_epoch": null,
+    "expired_slot": 74200,
+    "expired_epoch": 742,
+    "dropped_slot": 506200,
+    "dropped_epoch": 743,
+    "deleted_slot": null
+   }
+  ],
+  "committee": {
+   "d1d1d1d1": 841,
+   "d3d3d3d3": 791
+  },
+  "pparams": "981f184d000000000000001901f4d81e82030ad81e82031903e8d81e820105820a000000f682f6f682000082000000000085d81e8218331864d81e8218331864d81e8218331864d81e8218331864d81e82183318648ad81e8218431864d81e8218431864d81e820305d81e820304d81e820305d81e8218431864d81e8218431864d81e8218431864d81e820304d81e821843186401186400000000f6",
+  "mark": {
+   "6866722d6c6976652d73696c656e742d706f6f6c2d34343434343434": 4717,
+   "6866722d6c6976652d7965732d706f6f6c2d33333333333333333333": 7283
+  },
+  "mark_rows": [
+   "6866722d6c6976652d73696c656e742d706f6f6c2d34343434343434 stake=4717 delegators=2 slot=1370199 autovote=0/true version=3",
+   "6866722d6c6976652d7965732d706f6f6c2d33333333333333333333 stake=7283 delegators=3 slot=1370199 autovote=0/true version=3"
+  ],
+  "summary": "active=12000 pools=2 delegators=5 boundary=1370200 nonce=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a ready=true",
+  "stake_inputs": [],
+  "drep_power": 50500,
+  "deposit_power": null
+ }
+]

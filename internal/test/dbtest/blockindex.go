@@ -72,7 +72,7 @@ func RunCloudBlockNumberBoundWork(
 	for _, n := range []uint64{200, 20_000} {
 		seedTo(n)
 		lists, listed := fc.Requests("LIST"), fc.Listed()
-		bound, err := database.ResolveBlockNumberBound(context.Background(), db)
+		bound, err := database.ResolveBlockNumberBoundBudgeted(context.Background(), db, nil)
 		require.NoError(t, err)
 		lists, listed = fc.Requests("LIST")-lists, fc.Listed()-listed
 

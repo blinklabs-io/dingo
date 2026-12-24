@@ -17,12 +17,11 @@ package sqlite
 import (
 	"context"
 	"database/sql"
-	"database/sql/driver"
 	"errors"
 	"fmt"
 	"io/fs"
 	"log/slog"
-	"math/big"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -36,71 +35,10 @@ import (
 	_ "github.com/blinklabs-io/dingo/database/plugin/metadata/sqlite/coinsum"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
+	"github.com/blinklabs-io/dingo/database/types"
 	driversqlite "modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
 )
-
-type uint64Sum struct {
-	total big.Int
-}
-
-func (s *uint64Sum) Step(
-	_ *driversqlite.FunctionContext,
-	args []driver.Value,
-) error {
-	value, ok := args[0].(string)
-	if !ok {
-		return fmt.Errorf("uint64 sum expects text, got %T", args[0])
-	}
-	var item big.Int
-	if _, ok := item.SetString(value, 10); !ok || item.Sign() < 0 ||
-		item.BitLen() > 64 {
-		return fmt.Errorf("invalid uint64 amount %q", value)
-	}
-	s.total.Add(&s.total, &item)
-	return nil
-}
-
-func (s *uint64Sum) WindowInverse(
-	_ *driversqlite.FunctionContext,
-	args []driver.Value,
-) error {
-	value, ok := args[0].(string)
-	if !ok {
-		return fmt.Errorf("uint64 sum expects text, got %T", args[0])
-	}
-	var item big.Int
-	if _, ok := item.SetString(value, 10); !ok {
-		return fmt.Errorf("invalid uint64 amount %q", value)
-	}
-	s.total.Sub(&s.total, &item)
-	return nil
-}
-
-func (s *uint64Sum) WindowValue(
-	_ *driversqlite.FunctionContext,
-) (driver.Value, error) {
-	if s.total.Sign() < 0 || s.total.BitLen() > 64 {
-		return nil, errors.New("asset holder quantity overflow")
-	}
-	value := s.total.String()
-	return strings.Repeat("0", 20-len(value)) + value, nil
-}
-
-func (*uint64Sum) Final(_ *driversqlite.FunctionContext) {}
-
-func init() {
-	driversqlite.MustRegisterFunction(
-		"dingo_uint64_sum",
-		&driversqlite.FunctionImpl{
-			NArgs:         1,
-			Deterministic: true,
-			MakeAggregate: func(driversqlite.FunctionContext) (driversqlite.AggregateFunction, error) {
-				return &uint64Sum{}, nil
-			},
-		},
-	)
-}
 
 var sharedMemoryDBSequence atomic.Uint64
 
@@ -159,7 +97,7 @@ func sqliteVacuum(
 		)
 	}
 	return func(ctx context.Context) error {
-		return vacuumWith(ctx, writeDB, vacuumChunkPages, nil)
+		return vacuumWith(ctx, writeDB, vacuumChunkPages)
 	}, time.Duration(intervalSeconds) * time.Second, nil // #nosec G115 -- bounded above by maxVacuumIntervalSeconds
 }
 
@@ -168,12 +106,10 @@ func sqliteVacuum(
 // full VACUUM; after that each step releases at most chunkPages pages and
 // returns the write connection to the pool, so queued ledger writes run
 // between steps instead of waiting for the whole file to be rewritten.
-// afterChunk, when set, runs after each step with the connection released.
 func vacuumWith(
 	ctx context.Context,
 	writeDB *sql.DB,
 	chunkPages int,
-	afterChunk func(),
 ) error {
 	const autoVacuumIncremental = 2
 	var mode int
@@ -231,9 +167,6 @@ func vacuumWith(
 		); err != nil {
 			return fmt.Errorf("incremental vacuum: %w", err)
 		}
-		if afterChunk != nil {
-			afterChunk()
-		}
 	}
 }
 
@@ -275,17 +208,162 @@ func vacuumWith(
 // -- the same mechanism that recovers from an explicit rollback or from the
 // Badger-behind-metadata race the Cross-Store Durability Contract documents.
 //
-// threads(4) lets SQLite's sorter use helper threads for the large sorts a
-// CREATE INDEX or a whole-table ORDER BY performs, such as the deferred
-// index rebuild at the end of a backfill; ordinary statements never sort
-// enough to use them.
+// threads(4) lets SQLite use sorter helpers for large sorts in steady-state
+// queries. Schema upgrades and deferred index builds disable helpers on
+// their pinned connection for the duration of the bulk operation.
+//
+// cache_size and mmap_size are absent for the same reason as
+// wal_autocheckpoint: each pool's DSN carries its own sizes once, from
+// sqliteMemoryPragmas.
 const sqliteCommonPragmas = "&_pragma=busy_timeout(30000)" +
 	"&_pragma=synchronous(NORMAL)" +
 	"&_pragma=journal_size_limit(67108864)" +
-	"&_pragma=cache_size(-50000)" +
 	"&_pragma=foreign_keys(1)" +
-	"&_pragma=mmap_size(268435456)" +
 	"&_pragma=threads(4)"
+
+// Default SQLite memory sizes in MiB. cache_size is private to each
+// connection, while every connection's memory map shares the OS page cache.
+// The single write connection therefore gets the large page cache, and the
+// read pool relies on the shared map with a modest cache per connection, so
+// the total does not grow with maxConnections. An API store (the IndexerDB
+// when one is configured) takes the replay's writes during catch-up and the
+// API's reads, so it gets a larger write cache and map than a core store.
+// Pages are allocated as they are used, so a small database stays small.
+const (
+	defaultCoreWriteCacheSizeMb uint64 = 128
+	defaultAPIWriteCacheSizeMb  uint64 = 256
+	defaultReadCacheSizeMb      uint64 = 32
+	defaultCoreMmapSizeMb       uint64 = 256
+	defaultAPIMmapSizeMb        uint64 = 1024
+	// maxSQLiteMemorySizeMb bounds each size so its conversion to KiB or
+	// bytes cannot overflow the int64 SQLite takes.
+	maxSQLiteMemorySizeMb uint64 = 1 << 20
+)
+
+// sqliteMemorySizes are a file-backed store's page cache and memory map sizes
+// in MiB.
+type sqliteMemorySizes struct {
+	writeCacheMb uint64
+	readCacheMb  uint64
+	mmapMb       uint64
+}
+
+// resolveSQLiteMemorySizes applies config over the defaults for storageMode.
+// A zero field selects the default.
+func resolveSQLiteMemorySizes(
+	config Config,
+	storageMode string,
+) (sqliteMemorySizes, error) {
+	sizes := sqliteMemorySizes{
+		writeCacheMb: defaultCoreWriteCacheSizeMb,
+		readCacheMb:  defaultReadCacheSizeMb,
+		mmapMb:       defaultCoreMmapSizeMb,
+	}
+	if storageMode == types.StorageModeAPI {
+		sizes.writeCacheMb = defaultAPIWriteCacheSizeMb
+		sizes.mmapMb = defaultAPIMmapSizeMb
+	}
+	for _, field := range []struct {
+		name       string
+		configured uint64
+		resolved   *uint64
+	}{
+		{"writeCacheSizeMb", config.WriteCacheSizeMb, &sizes.writeCacheMb},
+		{"readCacheSizeMb", config.ReadCacheSizeMb, &sizes.readCacheMb},
+		{"mmapSizeMb", config.MmapSizeMb, &sizes.mmapMb},
+	} {
+		if field.configured > maxSQLiteMemorySizeMb {
+			return sqliteMemorySizes{}, fmt.Errorf(
+				"SQLite %s exceeds maximum %d",
+				field.name,
+				maxSQLiteMemorySizeMb,
+			)
+		}
+		if field.configured > 0 {
+			*field.resolved = field.configured
+		}
+	}
+	return sizes, nil
+}
+
+// sqliteMemoryPragmas is the DSN fragment setting one pool's page cache and
+// memory map. A negative cache_size is a size in KiB rather than in pages.
+func sqliteMemoryPragmas(cacheMb, mmapMb uint64) string {
+	return fmt.Sprintf(
+		"&_pragma=cache_size(-%d)&_pragma=mmap_size(%d)",
+		cacheMb*1024,
+		mmapMb<<20,
+	)
+}
+
+// reportSQLiteMemory logs the cache and memory map sizes requested for each
+// pool beside the sizes SQLite applied, read back from a connection of that
+// pool. SQLite clamps mmap_size to the maximum compiled into the library,
+// which is below the largest accepted mmapSizeMb, so the requested and
+// applied values can differ.
+func reportSQLiteMemory(
+	ctx context.Context,
+	logger *slog.Logger,
+	writeDB *sql.DB,
+	readDB *sql.DB,
+	sizes sqliteMemorySizes,
+) error {
+	writeMmap, writeCacheKiB, err := readSQLiteMemory(ctx, writeDB)
+	if err != nil {
+		return fmt.Errorf("write connection: %w", err)
+	}
+	readMmap, readCacheKiB, err := readSQLiteMemory(ctx, readDB)
+	if err != nil {
+		return fmt.Errorf("read connection: %w", err)
+	}
+	// Every size is at most maxSQLiteMemorySizeMb, so these fit an int64.
+	requestedMmap := int64(sizes.mmapMb << 20)              //nolint:gosec
+	requestedWriteCache := int64(sizes.writeCacheMb * 1024) //nolint:gosec
+	requestedReadCache := int64(sizes.readCacheMb * 1024)   //nolint:gosec
+	clamped := writeMmap < requestedMmap || readMmap < requestedMmap
+	level := slog.LevelInfo
+	if clamped {
+		level = slog.LevelWarn
+	}
+	logger.Log(
+		ctx,
+		level,
+		"SQLite memory map and page cache",
+		"requested_mmap_bytes", requestedMmap,
+		"write_mmap_bytes", writeMmap,
+		"read_mmap_bytes", readMmap,
+		"clamped", clamped,
+		"requested_write_cache_kib", requestedWriteCache,
+		"write_cache_kib", writeCacheKiB,
+		"requested_read_cache_kib", requestedReadCache,
+		"read_cache_kib", readCacheKiB,
+	)
+	return nil
+}
+
+// readSQLiteMemory returns a connection's applied mmap_size in bytes and
+// cache_size in KiB. cache_size is negative when it is a size rather than a
+// page count.
+func readSQLiteMemory(
+	ctx context.Context,
+	db *sql.DB,
+) (mmapBytes int64, cacheKiB int64, err error) {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer func() { _ = conn.Close() }()
+	if err := conn.QueryRowContext(ctx, "PRAGMA mmap_size").Scan(&mmapBytes); err != nil {
+		return 0, 0, err
+	}
+	if err := conn.QueryRowContext(ctx, "PRAGMA cache_size").Scan(&cacheKiB); err != nil {
+		return 0, 0, err
+	}
+	if cacheKiB < 0 {
+		cacheKiB = -cacheKiB
+	}
+	return mmapBytes, cacheKiB, nil
+}
 
 // sqliteWritePragmas is appended to the write pool's DSN only.
 //
@@ -301,11 +379,8 @@ const sqliteCommonPragmas = "&_pragma=busy_timeout(30000)" +
 // SQLite's 64 KiB in-memory threshold, which a 32-row UTxO batch spread
 // across the indexes routinely does, and with temp_store=MEMORY the journal is
 // never given a file. The journal is bounded by the pages one statement
-// touches. The same setting keeps sorter, materialised-subquery and
-// index-build temporaries in RAM, so it is applied to the single write
-// connection and not to the read pool, where many concurrent connections
-// could each hold large temporaries. synchronous and journal_mode are not
-// touched, so durability is unchanged.
+// touches. Schema upgrades and deferred index builds temporarily use disk
+// for their journals and sorter runs, then restore the writer's settings.
 const sqliteWritePragmas = "&_pragma=temp_store(MEMORY)" +
 	"&_pragma=wal_autocheckpoint(0)"
 
@@ -391,7 +466,10 @@ const checkpointBusyTimeout = 0 * time.Millisecond
 // holdWriteConnection) while it runs, so no write transaction of the write
 // pool is open when it asks SQLite for the writer lock. It issues no statement
 // on that connection, but writes wait for the attempt to finish: briefly when
-// it is busy, and for the frame copy and database fsync when it succeeds.
+// it is deferred, and for the frame copy and database fsync when it runs
+// TRUNCATE.
+// The copy is bounded by lateTruncateGate until maxTruncateDeferrals
+// consecutive deferrals lift its limit; the fsync is not bounded.
 func checkpointWAL(
 	databaseURI string,
 	writeDB *sql.DB,
@@ -434,11 +512,14 @@ func checkpointWALRunner(
 // ANALYZE holds the connection for minutes, so an attempt that merely tries
 // finds the writer lock held at every tick and the WAL is never reset. Holding
 // the connection queues the attempt ahead of the writer's next transaction.
+// Frames committed between the PASSIVE checkpoint and the reservation are
+// revalidated once the connection is held; see truncateHoldingWriter.
 func checkpointWALRunnerHoldingWriter(
 	databaseURI string,
 	writeDB *sql.DB,
 	logger *slog.Logger,
 ) func(context.Context, bool) error {
+	var gate lateTruncateGate
 	return func(ctx context.Context, truncate bool) error {
 		db, err := openMaintenanceDB(databaseURI, checkpointBusyTimeout)
 		if err != nil {
@@ -454,24 +535,138 @@ func checkpointWALRunnerHoldingWriter(
 			truncate,
 			func(ctx context.Context, mode string) (int, int, int, error) {
 				if mode == "TRUNCATE" && writeDB != nil {
-					release, err := holdWriteConnection(ctx, writeDB)
-					if err != nil {
-						return 0, 0, 0, err
-					}
-					defer release()
+					return truncateHoldingWriter(ctx, db, writeDB, &gate)
 				}
-				var busy, walLog, checkpointed int
-				row := db.QueryRowContext(
-					ctx,
-					fmt.Sprintf("PRAGMA wal_checkpoint(%s)", mode),
-				)
-				if err := row.Scan(&busy, &walLog, &checkpointed); err != nil {
-					return 0, 0, 0, err
-				}
-				return busy, walLog, checkpointed, nil
+				return walCheckpoint(ctx, db, mode)
 			},
 		)
 	}
+}
+
+// walCheckpoint runs PRAGMA wal_checkpoint(mode) on db and returns SQLite's
+// (busy, log, checkpointed) result row.
+func walCheckpoint(
+	ctx context.Context,
+	db *sql.DB,
+	mode string,
+) (int, int, int, error) {
+	var busy, walLog, checkpointed int
+	row := db.QueryRowContext(
+		ctx,
+		fmt.Sprintf("PRAGMA wal_checkpoint(%s)", mode),
+	)
+	if err := row.Scan(&busy, &walLog, &checkpointed); err != nil {
+		return 0, 0, 0, err
+	}
+	return busy, walLog, checkpointed, nil
+}
+
+// maxLateWALFrames is the most uncheckpointed WAL frames the first TRUNCATE
+// attempt accepts after it has reserved the write connection. The PASSIVE
+// checkpoint that gated the attempt ran before the reservation, so a writer
+// can have committed frames in between; TRUNCATE would copy and fsync them
+// while the reservation excludes every application writer. Past the limit the
+// attempt is deferred to the next truncate tick. A small tail is still
+// accepted, because rejecting every late frame would starve the reset under a
+// writer that commits continuously.
+//
+// This bounds the frame copying a reserved attempt may do, not the latency of
+// the database fsync that follows it.
+const maxLateWALFrames = 64
+
+const (
+	// lateWALGrowth multiplies the accepted tail after each consecutive
+	// deferral.
+	lateWALGrowth = 4
+	// maxLateWALFramesCeiling is the largest tail an attempt accepts before
+	// maxTruncateDeferrals consecutive deferrals.
+	maxLateWALFramesCeiling = 4096
+	// maxTruncateDeferrals is how many consecutive attempts may defer. The
+	// next attempt truncates whatever the tail is: a writer whose every
+	// transaction leaves more than maxLateWALFramesCeiling frames, as an
+	// IndexerDB catch-up batch does, would otherwise never let the WAL reset,
+	// and it would grow for as long as that writer runs.
+	maxTruncateDeferrals = 4
+)
+
+// lateTruncateGate chooses the tail limit of each reserved TRUNCATE attempt.
+// Under a writer that commits continuously the tail left by the wait for the
+// write connection can stay above maxLateWALFrames at every attempt, and a
+// fixed limit would then never reset the WAL. Each consecutive deferral
+// therefore raises the next attempt's limit by lateWALGrowth, up to
+// maxLateWALFramesCeiling. After maxTruncateDeferrals consecutive deferrals
+// the limit is lifted, so a tail that is always above the ceiling still
+// resets the WAL. An attempt that resets the WAL starts the sequence over; a
+// busy one leaves it unchanged.
+type lateTruncateGate struct {
+	deferrals atomic.Int64
+}
+
+func (g *lateTruncateGate) limit() int {
+	deferrals := g.deferrals.Load()
+	if deferrals >= maxTruncateDeferrals {
+		return math.MaxInt
+	}
+	limit := maxLateWALFrames
+	for range deferrals {
+		limit *= lateWALGrowth
+		if limit >= maxLateWALFramesCeiling {
+			return maxLateWALFramesCeiling
+		}
+	}
+	return limit
+}
+
+func (g *lateTruncateGate) record(deferred bool) {
+	if deferred {
+		g.deferrals.Add(1)
+		return
+	}
+	g.deferrals.Store(0)
+}
+
+// truncateHoldingWriter reserves writeDB's connection, revalidates how many
+// frames are still uncheckpointed with a non-copying NOOP checkpoint, and
+// runs TRUNCATE only when that tail is within the gate's current limit. A
+// deferral is reported as busy so the caller logs it and retries on the next
+// tick. Only a TRUNCATE that is not busy resets the gate.
+func truncateHoldingWriter(
+	ctx context.Context,
+	db *sql.DB,
+	writeDB *sql.DB,
+	gate *lateTruncateGate,
+) (int, int, int, error) {
+	release, err := holdWriteConnection(ctx, writeDB)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	defer release()
+	busy, walLog, checkpointed, err := walCheckpoint(ctx, db, "NOOP")
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	if !lateWALTailAllowsTruncate(busy, walLog, checkpointed, gate.limit()) {
+		gate.record(true)
+		return 1, walLog, checkpointed, nil
+	}
+	busy, walLog, checkpointed, err = walCheckpoint(ctx, db, "TRUNCATE")
+	if err == nil && busy == 0 {
+		// A busy TRUNCATE, such as one a reader on the WAL blocks, did not
+		// reset the WAL, so it leaves the escalation where it was.
+		gate.record(false)
+	}
+	return busy, walLog, checkpointed, err
+}
+
+// lateWALTailAllowsTruncate reports whether a NOOP checkpoint result shows an
+// uncheckpointed tail of at most limit frames. A busy or inconsistent result
+// (negative counts, or more checkpointed frames than the log holds) is
+// treated as unknown and does not allow it.
+func lateWALTailAllowsTruncate(busy, walLog, checkpointed, limit int) bool {
+	if busy != 0 || walLog < 0 || checkpointed < 0 || checkpointed > walLog {
+		return false
+	}
+	return walLog-checkpointed <= limit
 }
 
 // holdWriteConnection takes writeDB's only connection and returns the
@@ -531,12 +726,27 @@ func checkpointWALWith(
 	logger *slog.Logger,
 	checkpoint func(context.Context, string) (int, int, int, error),
 ) error {
+	return checkpointWALAt(ctx, logger, slog.LevelWarn, checkpoint)
+}
+
+// checkpointWALAt is checkpointWALWith reporting a blocked attempt at
+// blockedLevel. A caller that retries every few seconds for as long as a
+// reader stays pinned passes a level below Warn so the blockage is not logged
+// once per attempt.
+func checkpointWALAt(
+	ctx context.Context,
+	logger *slog.Logger,
+	blockedLevel slog.Level,
+	checkpoint func(context.Context, string) (int, int, int, error),
+) error {
 	busy, walLog, checkpointed, err := checkpoint(ctx, "PASSIVE")
 	if err != nil {
 		return fmt.Errorf("WAL checkpoint: %w", err)
 	}
 	if busy != 0 || walLog != checkpointed {
-		logger.Warn(
+		logger.Log(
+			ctx,
+			blockedLevel,
 			"WAL checkpoint could not fully complete "+
 				"(a database lock prevented draining the WAL); "+
 				"will retry next tick",
@@ -551,7 +761,9 @@ func checkpointWALWith(
 		return fmt.Errorf("WAL truncate: %w", err)
 	}
 	if busy != 0 {
-		logger.Warn(
+		logger.Log(
+			ctx,
+			blockedLevel,
 			"WAL checkpoint(TRUNCATE) could not fully complete; "+
 				"will retry next tick",
 			"wal_frames", walLog,
@@ -656,30 +868,16 @@ func NewSQLStore(
 	return store, err
 }
 
-// BeforeOpenDataDir, when non-nil, is called with the resolved data directory
-// of every file-backed store immediately before the database file is opened.
-// It exists so a test binary can place an already-migrated database in the
-// directory and skip the schema migration, which dominates the cost of opening
-// a store under the race detector. Production code never sets it. It is a plain
-// package variable, so it must be assigned only from a test package's init
-// function, which completes before any goroutine that opens a store starts;
-// that ordering is what excludes a data race with the readers.
-var BeforeOpenDataDir func(dataDir string) error
-
-// BeforeOpenMemoryDB, when non-nil, is called with the freshly opened writer
-// of every in-memory store and that store's storage mode, before migrations
-// run. It exists so a test binary can restore an already-migrated schema into
-// the shared-cache database instead of running every migration. Production
-// code never sets it. Like BeforeOpenDataDir it must be assigned only from a
-// test package's init function.
-var BeforeOpenMemoryDB func(db *sql.DB, storageMode string) error
-
-// LazyHotStatements makes every store this package opens defer preparing its
-// hot statements to first use instead of preparing them in Start. It exists
-// for test binaries that open many short-lived stores; production code never
-// sets it. Like BeforeOpenDataDir it must be assigned only from a test
-// package's init function.
-var LazyHotStatements bool
+func newProfileSQLStore(
+	config Config,
+	dependencies metadata.ProviderDependencies,
+	profile string,
+) (*sqlstore.Store, error) {
+	store, _, _, err := openSQLStoreWithDialectProfile(
+		config, dependencies, sqlstore.SQLiteDialect(), profile,
+	)
+	return store, err
+}
 
 func openSQLStore(
 	config Config,
@@ -697,6 +895,15 @@ func openSQLStoreWithDialect(
 	dependencies metadata.ProviderDependencies,
 	dialect sqlstore.Dialect,
 ) (*sqlstore.Store, *sql.DB, *sql.DB, error) {
+	return openSQLStoreWithDialectProfile(config, dependencies, dialect, "")
+}
+
+func openSQLStoreWithDialectProfile(
+	config Config,
+	dependencies metadata.ProviderDependencies,
+	dialect sqlstore.Dialect,
+	profile string,
+) (*sqlstore.Store, *sql.DB, *sql.DB, error) {
 	if config.MaxConnections < 0 {
 		return nil, nil, nil, errors.New(
 			"SQLite maxConnections must not be negative",
@@ -707,6 +914,13 @@ func openSQLStoreWithDialect(
 			"SQLite vacuumIntervalSeconds exceeds maximum %d",
 			maxVacuumIntervalSeconds,
 		)
+	}
+	memorySizes, err := resolveSQLiteMemorySizes(
+		config,
+		dependencies.StorageMode,
+	)
+	if err != nil {
+		return nil, nil, nil, err
 	}
 	dataDir := dependencies.DataDir
 	if config.DataDir != "" {
@@ -720,24 +934,32 @@ func openSQLStoreWithDialect(
 		maxConnections = DefaultMaxConnections
 	}
 	registry, err := migrations.SQLiteRegistry()
+	if profile != "" {
+		registry, err = migrations.IndexerProfileRegistry(
+			profile,
+			dialect.Name(),
+		)
+	}
 	if err != nil {
 		return nil, nil, nil, err
 	}
 
 	var (
-		writeDB        *sql.DB
-		readDB         *sql.DB
-		locker         migrations.Locker
-		prepare        func(context.Context) error
-		diskSizeFunc   func() (int64, error)
-		maintenance    func(context.Context) error
-		vacuum         func(context.Context) error
-		vacuumInterval time.Duration
-		checkpoint     func(context.Context) error
-		bulkCheckpoint func(context.Context) error
-		backupTo       func(context.Context, string) error
-		restoreFrom    func(context.Context, string) error
-		databasePath   string
+		writeDB             *sql.DB
+		readDB              *sql.DB
+		locker              migrations.Locker
+		prepare             func(context.Context) error
+		diskSizeFunc        func() (int64, error)
+		maintenance         func(context.Context) error
+		vacuum              func(context.Context) error
+		vacuumInterval      time.Duration
+		checkpoint          func(context.Context) error
+		bulkCheckpoint      func(context.Context) error
+		migrationCheckpoint func(context.Context) error
+		backupTo            func(context.Context, string) error
+		restoreFrom         func(context.Context, string) error
+		databasePath        string
+		readConnEpoch       *sqlstore.ConnEpoch
 	)
 	if dataDir == "" {
 		dsn := fmt.Sprintf(
@@ -755,17 +977,6 @@ func openSQLStoreWithDialect(
 		readDB = writeDB
 		writeDB.SetMaxOpenConns(maxConnections)
 		writeDB.SetMaxIdleConns(maxConnections)
-		if BeforeOpenMemoryDB != nil {
-			if err := BeforeOpenMemoryDB(
-				writeDB, dependencies.StorageMode,
-			); err != nil {
-				_ = writeDB.Close()
-				return nil, nil, nil, fmt.Errorf(
-					"prepare in-memory SQLite database: %w",
-					err,
-				)
-			}
-		}
 		locker = migrations.NewProcessLocker()
 	} else {
 		if err := os.MkdirAll(dataDir, 0o755); err != nil {
@@ -773,14 +984,6 @@ func openSQLStoreWithDialect(
 				"create SQLite metadata directory: %w",
 				err,
 			)
-		}
-		if BeforeOpenDataDir != nil {
-			if err := BeforeOpenDataDir(dataDir); err != nil {
-				return nil, nil, nil, fmt.Errorf(
-					"prepare SQLite metadata directory: %w",
-					err,
-				)
-			}
 		}
 		databasePath = filepath.Join(dataDir, "metadata.sqlite")
 		// Build a proper file URI so ?, #, %, and other URI-reserved
@@ -790,10 +993,11 @@ func openSQLStoreWithDialect(
 		writeDB, err = sqlstore.OpenGuardedDB(
 			"sqlite",
 			fmt.Sprintf(
-				"%s?_txlock=immediate%s%s",
+				"%s?_txlock=immediate%s%s%s",
 				databaseURI,
 				sqliteCommonPragmas,
 				sqliteWritePragmas,
+				sqliteMemoryPragmas(memorySizes.writeCacheMb, memorySizes.mmapMb),
 			),
 			"sqlite",
 			dependencies.TracingEnabled,
@@ -802,17 +1006,20 @@ func openSQLStoreWithDialect(
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		readDB, err = sqlstore.OpenGuardedDB(
+		readConnEpoch = &sqlstore.ConnEpoch{}
+		readDB, err = sqlstore.OpenRetirableDB(
 			"sqlite",
 			fmt.Sprintf(
-				"%s?mode=ro%s%s",
+				"%s?mode=ro%s%s%s",
 				databaseURI,
 				sqliteCommonPragmas,
 				sqliteReadPragmas,
+				sqliteMemoryPragmas(memorySizes.readCacheMb, memorySizes.mmapMb),
 			),
 			"sqlite",
 			dependencies.TracingEnabled,
 			dependencies.StatementGuard,
+			readConnEpoch,
 		)
 		if err != nil {
 			_ = writeDB.Close()
@@ -822,8 +1029,25 @@ func openSQLStoreWithDialect(
 		writeDB.SetMaxIdleConns(1)
 		readDB.SetMaxOpenConns(maxConnections)
 		readDB.SetMaxIdleConns(maxConnections)
+		memoryLogger := dependencies.Logger
+		if memoryLogger == nil {
+			memoryLogger = slog.Default()
+		}
 		prepare = func(ctx context.Context) error {
-			return ensureWALJournalMode(ctx, databaseURI)
+			if err := ensureWALJournalMode(ctx, databaseURI); err != nil {
+				return err
+			}
+			// The database file exists now, so the read-only pool can open.
+			// A failed read-back must not stop the node from starting.
+			if err := reportSQLiteMemory(
+				ctx, memoryLogger, writeDB, readDB, memorySizes,
+			); err != nil {
+				memoryLogger.Warn(
+					"could not read back SQLite memory settings",
+					"error", err,
+				)
+			}
+			return nil
 		}
 		locker = migrations.NewFileLocker(databasePath + ".migrate.lock")
 		diskSizeFunc = sqliteDiskSize(databaseURI, databasePath)
@@ -842,6 +1066,10 @@ func openSQLStoreWithDialect(
 		}
 		checkpoint = checkpointWAL(databaseURI, writeDB, checkpointLogger)
 		bulkCheckpoint = passiveCheckpointWAL(databaseURI, checkpointLogger)
+		migrationCheckpoint = migrationCheckpointWAL(
+			databaseURI, databasePath, checkpointLogger,
+			migrationCheckpointInterval, migrationCheckpointMinWAL,
+		)
 		backupTo = func(ctx context.Context, dstPath string) error {
 			return backupSQLite(ctx, databasePath, dataDir, dstPath)
 		}
@@ -854,13 +1082,14 @@ func openSQLStoreWithDialect(
 		GenesisStakingEmpty: dependencies.GenesisStakingEmpty,
 		SQLitePath:          databasePath,
 		// modernc prepares eagerly; runtime probing remains on the active Tx.
-		SQLiteOverlayInsertRows: 2047,
-		LazyHotStatements:       LazyHotStatements,
+		SQLiteOverlayInsertRows: sqlstore.MaxSQLiteOverlayInsertRows,
 		WriteDB:                 writeDB,
 		ReadDB:                  readDB,
+		ReadConnEpoch:           readConnEpoch,
 		Dialect:                 dialect,
 		Logger:                  dependencies.Logger,
 		StorageMode:             dependencies.StorageMode,
+		IndexerProfile:          profile,
 		Migrations:              registry,
 		MigrationLocker:         locker,
 		Prepare:                 prepare,
@@ -871,6 +1100,7 @@ func openSQLStoreWithDialect(
 		VacuumInterval:          vacuumInterval,
 		Checkpoint:              checkpoint,
 		BulkCheckpoint:          bulkCheckpoint,
+		MigrationCheckpoint:     migrationCheckpoint,
 		CheckpointInterval:      checkpointInterval,
 		BackupTo:                backupTo,
 		RestoreFrom:             restoreFrom,
@@ -1010,4 +1240,67 @@ func sqliteFileURI(databasePath string) string {
 		path = "/" + path
 	}
 	return (&url.URL{Scheme: "file", Path: path}).String()
+}
+
+const (
+	// migrationCheckpointInterval is the minimum spacing between WAL reset
+	// attempts during a backfill.
+	migrationCheckpointInterval = 2 * time.Second
+	// migrationCheckpointMinWAL is the -wal size below which a backfill does
+	// not attempt a reset.
+	migrationCheckpointMinWAL int64 = 64 << 20
+)
+
+// migrationCheckpointWAL cooperates with the backfill writer at its commit
+// boundary. A background PASSIVE checkpoint cannot force the next writer to
+// rewind the WAL when transactions are continuously queued.
+func migrationCheckpointWAL(
+	databaseURI, databasePath string,
+	logger *slog.Logger,
+	interval time.Duration,
+	minBytes int64,
+) func(context.Context) error {
+	var last time.Time
+	return func(ctx context.Context) error {
+		if time.Since(last) < interval {
+			return nil
+		}
+		last = time.Now()
+		info, err := os.Stat(databasePath + "-wal")
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("stat migration WAL: %w", err)
+		}
+		if info.Size() < minBytes {
+			return nil
+		}
+		db, err := openMaintenanceDB(databaseURI, 0)
+		if err != nil {
+			return migrationCheckpointError(ctx, err)
+		}
+		defer func() { _ = db.Close() }()
+		err = checkpointWALAt(ctx, logger, slog.LevelDebug, func(ctx context.Context, mode string) (int, int, int, error) {
+			var busy, log, copied int
+			err := db.QueryRowContext(ctx, "PRAGMA wal_checkpoint("+mode+")").Scan(&busy, &log, &copied)
+			return busy, log, copied, err
+		})
+		return migrationCheckpointError(ctx, err)
+	}
+}
+
+// Background PASSIVE work may already own the checkpoint lock. Contention is
+// best-effort maintenance, whereas cancellation and storage errors stop startup.
+func migrationCheckpointError(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if isSQLiteBusy(err) {
+		return nil
+	}
+	return err
 }

@@ -538,7 +538,11 @@ RETURNING id`,
 		db,
 		certificate,
 		certificateID,
-		slot,
+		accountCertificatePosition{
+			slot:       slot,
+			blockIndex: uint64(blockIndex),
+			certIndex:  uint64(certIndex),
+		},
 		deposit,
 		protocolMajor,
 	)
@@ -562,10 +566,11 @@ func (s *Store) applyAccountCertificate(
 	db queryer,
 	certificate lcommon.Certificate,
 	certificateID uint,
-	slot uint64,
+	position accountCertificatePosition,
 	deposit *uint64,
 	protocolMajor uint64,
 ) (uint, *models.StakeCredentialRef, error) {
+	slot := position.slot
 	var (
 		stakeCredential lcommon.Credential
 		table           string
@@ -669,6 +674,15 @@ func (s *Store) applyAccountCertificate(
 	); err != nil {
 		return 0, nil, err
 	}
+	// Certificates apply in chain order, so this one is the newest
+	// delegation of the account, and it is to the DRep the account is now on.
+	if changesDrepDelegation && isPredefinedDRepType(newDrepType) {
+		if err := s.setDRepDelegationPosition(
+			ctx, db, tag, key, position,
+		); err != nil {
+			return 0, nil, err
+		}
+	}
 	if changesDrepDelegation {
 		removeOld := models.ShouldRemovePriorDrepDelegation(
 			protocolMajor,
@@ -748,6 +762,22 @@ SELECT EXISTS (
 }
 
 func (s *Store) updateCertificateAccount(
+	ctx context.Context,
+	db queryer,
+	tag uint8,
+	key []byte,
+	slot uint64,
+	next certificateAccountState,
+) error {
+	return s.trackDRepPower(
+		ctx, db, []models.StakeCredentialRef{models.NewStakeCredentialRef(tag, key)},
+		func(ctx context.Context) error {
+			return s.updateCertificateAccountTracked(ctx, db, tag, key, slot, next)
+		},
+	)
+}
+
+func (s *Store) updateCertificateAccountTracked(
 	ctx context.Context,
 	db queryer,
 	tag uint8,
@@ -916,7 +946,8 @@ RETURNING id`,
 	}
 	var metadataURL string
 	var metadataHash []byte
-	if cert.PoolMetadata != nil {
+	metadataPresent := cert.PoolMetadata != nil
+	if metadataPresent {
 		metadataURL = cert.PoolMetadata.Url
 		metadataHash = cert.PoolMetadata.Hash[:]
 	}
@@ -975,7 +1006,8 @@ SELECT lc.slot FROM leios_transaction_context lc JOIN certs ON certs.transaction
 		nullBytes(leiosKeyPoP),
 		leiosKeyAgeUnknown,
 		leiosKeyEpoch,
-	}, poolID, slot, certificateID, 0)
+		metadataPresent,
+	}, poolID, slot, certificateID, 0, &metadataPresent)
 	if err != nil {
 		return 0, err
 	}
@@ -1012,7 +1044,8 @@ INSERT INTO pool_registration_owner (
 		relayType := relay.Type
 		var port uint
 		var hostname string
-		if relay.Port != nil {
+		portPresent := relay.Port != nil
+		if portPresent {
 			port = uint(*relay.Port)
 		}
 		if relay.Hostname != nil {
@@ -1020,8 +1053,9 @@ INSERT INTO pool_registration_owner (
 		}
 		if _, err := db.ExecContext(ctx, `-- name: InsertPoolRegistrationRelay :exec
 INSERT INTO pool_registration_relay (
-    ipv4, ipv6, relay_type, hostname, pool_registration_id, pool_id, port
-) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ipv4, ipv6, relay_type, hostname, pool_registration_id, pool_id, port,
+    port_present
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 			netIPValue(relay.Ipv4),
 			netIPValue(relay.Ipv6),
 			&relayType,
@@ -1029,6 +1063,7 @@ INSERT INTO pool_registration_relay (
 			registrationID,
 			poolID,
 			port,
+			portPresent,
 		); err != nil {
 			return 0, err
 		}

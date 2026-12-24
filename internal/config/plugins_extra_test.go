@@ -87,14 +87,14 @@ func TestPluginsYAMLStrictness(t *testing.T) {
 	t.Parallel()
 
 	tests := map[string]string{
-		"typo in built-in selection key": "storage:\n  blob:\n    provder: x\n",
-		"unknown key beside built-ins":   "bogus: 1\n",
-		"scalar under unknown namespace": "bogus:\n  foo: 1\n",
-		"typo in extra selection key":    "example:\n  widget:\n    provider: a\n    cnfig: {}\n",
-		"typo key in extra namespace":    "example:\n  widget:\n    providr: a\n",
-		"built-in without a field":       "storage:\n  immutable:\n    provider: x\n",
-		"uppercase capability segment":   "Example:\n  widget:\n    provider: a\n",
-		"plugins is a scalar":            "5\n",
+		"typo in built-in selection key":  "storage:\n  blob:\n    provder: x\n",
+		"unknown key beside built-ins":    "bogus: 1\n",
+		"scalar under unknown namespace":  "bogus:\n  foo: 1\n",
+		"typo in extra selection key":     "example:\n  widget:\n    provider: a\n    cnfig: {}\n",
+		"typo key in extra namespace":     "example:\n  widget:\n    providr: a\n",
+		"typo in immutable selection key": "storage:\n  immutable:\n    cnfig: {}\n",
+		"uppercase capability segment":    "Example:\n  widget:\n    provider: a\n",
+		"plugins is a scalar":             "5\n",
 	}
 	for name, doc := range tests {
 		t.Run(name, func(t *testing.T) {

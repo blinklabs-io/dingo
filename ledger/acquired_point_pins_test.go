@@ -25,6 +25,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func (ls *LedgerState) acquiredPointPinCount() int {
+	p := &ls.acquiredPins
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.pins)
+}
+
 // TestPinAcquiredPoint_ReleaseIsIdempotent matters because more than one
 // clear path can reach the same pin -- a Release followed by the connection
 // closing -- and a double release must not underflow or panic.
@@ -32,10 +39,10 @@ func TestPinAcquiredPoint_ReleaseIsIdempotent(t *testing.T) {
 	t.Parallel()
 	var ls LedgerState
 	release := ls.PinAcquiredPoint(4_200)
-	require.Equal(t, 1, ls.AcquiredPointPinCountForTesting())
+	require.Equal(t, 1, ls.acquiredPointPinCount())
 	release()
 	release()
-	require.Equal(t, 0, ls.AcquiredPointPinCountForTesting())
+	require.Equal(t, 0, ls.acquiredPointPinCount())
 }
 
 // TestCapPoolSnapshotPruneBefore_PinLowersBoundary is the pool-snapshot half
@@ -124,4 +131,31 @@ func TestVerifyPointQueryable_PoolSnapshotPruneAnnouncedBeforePin_IsRejected(
 	require.ErrorIs(t, err, ErrHistoricalStateUnavailable,
 		"a point whose snapshot is below an announced boundary must be "+
 			"refused at Acquire")
+}
+
+// An acquired point keeps the rollback journal its views reopen from, so the
+// journal prune stops at the oldest acquired slot until that pin goes.
+func TestCapUtxoJournalPruneFloor_PinLowersTheFloor(t *testing.T) {
+	t.Parallel()
+	var ls LedgerState
+	release := ls.PinAcquiredPoint(700)
+	require.Equal(t, uint64(700), ls.capUtxoJournalPruneFloor(900))
+	require.Equal(t, uint64(500), ls.capUtxoJournalPruneFloor(500))
+	release()
+	require.Equal(t, uint64(900), ls.capUtxoJournalPruneFloor(900))
+}
+
+// A journal prune that announced its floor before the pin landed is refused
+// at Acquire, where the protocol has a clean failure, not at a later reopen.
+func TestVerifyPointQueryable_UtxoJournalPruneAnnouncedBeforePin_IsRejected(
+	t *testing.T,
+) {
+	t.Parallel()
+	ls, at := newPinnedPointLedger(t)
+	ls.capUtxoJournalPruneFloor(at.Slot + 1)
+
+	release := ls.PinAcquiredPoint(at.Slot)
+	defer release()
+	err := ls.VerifyPointQueryable(context.Background(), nil, at)
+	require.ErrorIs(t, err, ErrHistoricalStateUnavailable)
 }

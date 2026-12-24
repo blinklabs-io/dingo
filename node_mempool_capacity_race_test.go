@@ -39,6 +39,7 @@ func TestLeiosQuorumReadsSurviveLedgerReplacement(t *testing.T) {
 		EpochProvider:  startupLeiosEpochProvider{},
 		ParamsProvider: startupLeiosParamsProvider{},
 		KeyProvider:    startupLeiosKeyProvider{},
+		SlotProvider:   startupLeiosSlotProvider(501),
 	})
 	require.NoError(t, err)
 	n := &Node{}

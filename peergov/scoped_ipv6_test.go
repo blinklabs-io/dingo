@@ -16,27 +16,13 @@ package peergov
 
 import (
 	"context"
-	"errors"
 	"io"
 	"log/slog"
-	"net"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"golang.org/x/net/dns/dnsmessage"
 )
-
-// zoneDroppingLookup mimics net.DefaultResolver for a scoped IPv6 literal: it
-// answers with the address and no zone, which is what lookupIPAddr returns
-// because it keeps only IPAddr.IP. It records every host it is asked about.
-func zoneDroppingLookup(t *testing.T, calls *[]string) {
-	t.Helper()
-	old := lookupIPAddr
-	lookupIPAddr = func(_ context.Context, host string) ([]net.IP, error) {
-		*calls = append(*calls, host)
-		return []net.IP{net.ParseIP("fe80::1")}, nil
-	}
-	t.Cleanup(func() { lookupIPAddr = old })
-}
 
 func TestIsRoutableAddr_ScopedIPv6(t *testing.T) {
 	t.Parallel()
@@ -65,23 +51,20 @@ func TestIsRoutableAddr_ScopedIPv6(t *testing.T) {
 	}
 }
 
-// Not t.Parallel: swaps the package-level lookupIPAddr seam.
 // A scoped literal must be dialed with its zone: connect(2) rejects a
 // link-local destination without one ("invalid argument").
 func TestResolveDialAddress_ScopedIPv6LiteralUnchanged(t *testing.T) {
-	var calls []string
-	zoneDroppingLookup(t, &calls)
+	dns := usePeerDNS(t)
 
 	pg := newDialSpreadGovernor()
 	const addr = "[fe80::1%eth0]:3001"
 	assert.Equal(t, addr, pg.resolveDialAddress(context.Background(), addr))
-	assert.Empty(t, calls, "an IP literal must not be resolved")
+	assert.Zero(t, dns.count(dnsmessage.TypeA)+dns.count(dnsmessage.TypeAAAA),
+		"an IP literal must not query DNS")
 }
 
-// Not t.Parallel: swaps the package-level lookupIPAddr seam.
 func TestResolveAddress_ScopedIPv6LiteralKeepsZone(t *testing.T) {
-	var calls []string
-	zoneDroppingLookup(t, &calls)
+	dns := usePeerDNS(t)
 
 	pg := newDialSpreadGovernor()
 	assert.Equal(
@@ -89,7 +72,8 @@ func TestResolveAddress_ScopedIPv6LiteralKeepsZone(t *testing.T) {
 		"[fe80::1%eth0]:3001",
 		pg.resolveAddress("[FE80::0:1%eth0]:3001"),
 	)
-	assert.Empty(t, calls, "an IP literal must not be resolved")
+	assert.Zero(t, dns.count(dnsmessage.TypeA)+dns.count(dnsmessage.TypeAAAA),
+		"an IP literal must not query DNS")
 }
 
 func TestNormalizeAddress_ScopedIPv6Canonical(t *testing.T) {
@@ -110,15 +94,10 @@ func TestNormalizeAddress_ScopedIPv6Canonical(t *testing.T) {
 	}
 }
 
-// Not t.Parallel: swaps the package-level lookupIPAddr seam.
 // The gossip rejection must not depend on what the resolver does with a
 // scoped literal.
 func TestAddPeer_RejectsScopedIPv6GossipPeer(t *testing.T) {
-	old := lookupIPAddr
-	lookupIPAddr = func(context.Context, string) ([]net.IP, error) {
-		return nil, errors.New("lookup failed")
-	}
-	t.Cleanup(func() { lookupIPAddr = old })
+	usePeerDNS(t)
 
 	pg := NewPeerGovernor(PeerGovernorConfig{
 		Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),

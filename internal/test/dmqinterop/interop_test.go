@@ -32,7 +32,7 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/dingo/dmq"
-	"github.com/blinklabs-io/dingo/keystore"
+	"github.com/blinklabs-io/dingo/ledger/forging"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/prometheus/client_golang/prometheus"
@@ -156,15 +156,16 @@ func signedMessage(
 	label string,
 ) ocommon.DmqMessage {
 	t.Helper()
-	store := keystore.NewKeyStore(keystore.KeyStoreConfig{
-		VRFSKeyPath:       filepath.Join(env.keysDir, "vrf.skey"),
-		KESSKeyPath:       filepath.Join(env.keysDir, "kes.skey"),
-		OpCertPath:        filepath.Join(env.keysDir, "opcert.cert"),
-		SlotsPerKESPeriod: slotsPerKESPeriod,
-		MaxKESEvolutions:  maxKESEvolutions,
-	})
-	require.NoError(t, store.LoadFromFiles())
-	opcert := store.OpCert()
+	credentials := forging.NewPoolCredentials()
+	defer credentials.Close()
+	require.NoError(t, credentials.LoadFromFiles(
+		filepath.Join(env.keysDir, "vrf.skey"),
+		filepath.Join(env.keysDir, "kes.skey"),
+		filepath.Join(env.keysDir, "opcert.cert"),
+	))
+	opcert := credentials.GetOpCert()
+	require.NotNil(t, opcert)
+	require.NoError(t, credentials.UpdateKESPeriod(opcert.KESPeriod))
 	body := bytes.Repeat([]byte(label+"|"), 400/(len(label)+1)+1)[:400]
 	payload := ocommon.DmqMessagePayload{
 		MessageBody: body,
@@ -177,7 +178,7 @@ func signedMessage(
 	// signature, and not wrapped in a byte string.
 	signable, err := cbor.Encode(payload)
 	require.NoError(t, err)
-	signature, err := store.KESSigner().Sign(opcert.KESPeriod, signable)
+	signature, err := credentials.KESSign(opcert.KESPeriod, signable)
 	require.NoError(t, err)
 	msg := ocommon.DmqMessage{
 		Payload:      payload,

@@ -20,12 +20,16 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"strconv"
+	"sync"
 
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/database/types"
+	"github.com/blinklabs-io/dingo/ledger"
+	"github.com/blinklabs-io/dingo/ledger/eras"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
 
@@ -41,13 +45,26 @@ func epochStakeLabel(epoch uint64) (uint64, bool) {
 	return epoch - 1, true
 }
 
+// activeStakeLabel is epochStakeLabel for the routes whose schema has no null
+// active stake: they read the genesis snapshot (label 0) in epoch 0. Every
+// current-epoch active stake goes through it so that it agrees with
+// /epochs/{current} and /pools/{id}/history.
+func activeStakeLabel(epoch uint64) uint64 {
+	label, _ := epochStakeLabel(epoch)
+	return label
+}
+
 // epochInfoFor assembles the Blockfrost epoch summary for an epoch row. The
 // slot range is capped at tipSlot so the current epoch reports only what has
-// been synced.
+// been synced. With requireBlocks it reports ErrHistoryNotRetained when
+// block_nonce no longer holds every block of that range: the block figures
+// come from block_nonce while the transaction figures do not, so the summary
+// would otherwise pair a zero or partial block_count with a complete tx_count.
 func (a *NodeAdapter) epochInfoFor(
 	ctx context.Context,
 	epoch models.Epoch,
 	tipSlot uint64,
+	requireBlocks bool,
 ) (EpochInfo, error) {
 	startTime, err := a.ledgerState.SlotToTime(epoch.StartSlot)
 	if err != nil {
@@ -68,80 +85,41 @@ func (a *NodeAdapter) epochInfoFor(
 	db := a.db()
 	txn := db.Transaction(ctx, false)
 	defer txn.Release()
+	if requireBlocks {
+		err := checkBlockHistoryRetained(db, txn, epoch.StartSlot, endSlot)
+		if err != nil {
+			return EpochInfo{}, fmt.Errorf(
+				"blocks of epoch %d: %w", epoch.EpochId, err,
+			)
+		}
+	}
 	meta := db.Metadata()
-	slotRanges, ok := meta.(metadata.SlotRangeStore)
-	if !ok {
-		return EpochInfo{}, errors.New(
-			"metadata store does not support slot-range statistics",
-		)
-	}
-	blockStats, err := slotRanges.GetBlockSlotRangeStats(
-		epoch.StartSlot, endSlot, txn.Metadata(),
-	)
+	activity, err := a.epochActivityFor(ctx, txn, epoch, endSlot)
 	if err != nil {
-		return EpochInfo{}, fmt.Errorf(
-			"count epoch blocks for slots %d-%d: %w",
-			epoch.StartSlot,
-			endSlot,
-			err,
-		)
+		return EpochInfo{}, err
 	}
-	blockCount := blockStats.Count
-	txCount, err := slotRanges.CountTransactionsInSlotRange(
-		epoch.StartSlot, endSlot, txn.Metadata(),
-	)
-	if err != nil {
-		return EpochInfo{}, fmt.Errorf(
-			"count epoch transactions for slots %d-%d: %w",
-			epoch.StartSlot,
-			endSlot,
-			err,
-		)
-	}
+	blockCount := activity.blocks.Count
 	firstBlockTime := int64(0)
 	lastBlockTime := int64(0)
 	if blockCount > 0 {
-		firstTime, err := a.ledgerState.SlotToTime(blockStats.FirstSlot)
+		firstTime, err := a.ledgerState.SlotToTime(activity.blocks.FirstSlot)
 		if err != nil {
 			return EpochInfo{}, fmt.Errorf(
 				"get first epoch block time for slot %d: %w",
-				blockStats.FirstSlot,
+				activity.blocks.FirstSlot,
 				err,
 			)
 		}
-		lastTime, err := a.ledgerState.SlotToTime(blockStats.LastSlot)
+		lastTime, err := a.ledgerState.SlotToTime(activity.blocks.LastSlot)
 		if err != nil {
 			return EpochInfo{}, fmt.Errorf(
 				"get last epoch block time for slot %d: %w",
-				blockStats.LastSlot,
+				activity.blocks.LastSlot,
 				err,
 			)
 		}
 		firstBlockTime = firstTime.Unix()
 		lastBlockTime = lastTime.Unix()
-	}
-
-	fees, err := meta.SumTransactionFeesInSlotRange(
-		epoch.StartSlot, endSlot, txn.Metadata(),
-	)
-	if err != nil {
-		return EpochInfo{}, fmt.Errorf(
-			"sum epoch fees for slots %d-%d: %w",
-			epoch.StartSlot,
-			endSlot,
-			err,
-		)
-	}
-	output, err := meta.SumTransactionOutputsInSlotRange(
-		epoch.StartSlot, endSlot, txn.Metadata(),
-	)
-	if err != nil {
-		return EpochInfo{}, fmt.Errorf(
-			"sum epoch outputs for slots %d-%d: %w",
-			epoch.StartSlot,
-			endSlot,
-			err,
-		)
 	}
 	var activeStake *string
 	if label, ok := epochStakeLabel(epoch.EpochId); ok {
@@ -153,7 +131,10 @@ func (a *NodeAdapter) epochInfoFor(
 				err,
 			)
 		}
-		if summary != nil && summary.SnapshotReady {
+		// db-sync sums active stake over the distribution's rows, and a
+		// distribution with no delegators has none, so its sum is null.
+		if summary != nil && summary.SnapshotReady &&
+			summary.TotalDelegators > 0 {
 			stake := strconv.FormatUint(uint64(summary.TotalActiveStake), 10)
 			activeStake = &stake
 		}
@@ -165,11 +146,170 @@ func (a *NodeAdapter) epochInfoFor(
 		FirstBlockTime: firstBlockTime,
 		LastBlockTime:  lastBlockTime,
 		BlockCount:     blockCount,
-		TxCount:        txCount,
-		Output:         output.String(),
-		Fees:           strconv.FormatUint(fees, 10),
+		TxCount:        activity.txCount,
+		Output:         activity.output,
+		Fees:           strconv.FormatUint(activity.fees, 10),
 		ActiveStake:    activeStake,
 	}, nil
+}
+
+// epochActivity is what an epoch's blocks and transactions contribute to its
+// summary: the block statistics, the transaction count, the fees and the
+// output, all read over the epoch's slots up to the tip.
+type epochActivity struct {
+	blocks  metadata.SlotRangeStats
+	txCount int
+	fees    uint64
+	output  string
+}
+
+// epochActivityCache holds the activity of epochs no rollback can reach.
+// Reading it re-aggregates every block, transaction and output of the epoch
+// (tens of milliseconds an epoch, a hundred epochs a page of
+// /epochs/{number}/next), and a settled epoch's totals never change.
+type epochActivityCache struct {
+	mu     sync.Mutex
+	epochs map[uint64]epochActivity
+}
+
+func (c *epochActivityCache) get(epoch uint64) (epochActivity, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	activity, ok := c.epochs[epoch]
+	return activity, ok
+}
+
+func (c *epochActivityCache) put(epoch uint64, activity epochActivity) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.epochs == nil {
+		c.epochs = make(map[uint64]epochActivity)
+	}
+	c.epochs[epoch] = activity
+}
+
+// epochActivityFor returns the activity of epoch over its slots through
+// endSlot, from the cache when the epoch is settled: it has ended at or before
+// the settled slot, so no rollback can change what its slots hold.
+func (a *NodeAdapter) epochActivityFor(
+	ctx context.Context,
+	txn *database.Txn,
+	epoch models.Epoch,
+	endSlot uint64,
+) (epochActivity, error) {
+	settledSlot, ok, err := a.settledSlot(ctx, txn)
+	if err != nil {
+		return epochActivity{}, err
+	}
+	settled := ok && epoch.LengthInSlots > 0 &&
+		epoch.StartSlot+uint64(epoch.LengthInSlots)-1 <= settledSlot
+	if settled {
+		if activity, ok := a.epochActivity.get(epoch.EpochId); ok {
+			return activity, nil
+		}
+	}
+	meta := a.db().Metadata()
+	slotRanges, ok := meta.(metadata.SlotRangeStore)
+	if !ok {
+		return epochActivity{}, errors.New(
+			"metadata store does not support slot-range statistics",
+		)
+	}
+	blockStats, err := slotRanges.GetBlockSlotRangeStats(
+		epoch.StartSlot, endSlot, txn.Metadata(),
+	)
+	if err != nil {
+		return epochActivity{}, fmt.Errorf(
+			"count epoch blocks for slots %d-%d: %w",
+			epoch.StartSlot,
+			endSlot,
+			err,
+		)
+	}
+	txCount, err := slotRanges.CountTransactionsInSlotRange(
+		epoch.StartSlot, endSlot, txn.Metadata(),
+	)
+	if err != nil {
+		return epochActivity{}, fmt.Errorf(
+			"count epoch transactions for slots %d-%d: %w",
+			epoch.StartSlot,
+			endSlot,
+			err,
+		)
+	}
+	fees, err := meta.SumTransactionFeesInSlotRange(
+		epoch.StartSlot, endSlot, txn.Metadata(),
+	)
+	if err != nil {
+		return epochActivity{}, fmt.Errorf(
+			"sum epoch fees for slots %d-%d: %w",
+			epoch.StartSlot,
+			endSlot,
+			err,
+		)
+	}
+	output, err := meta.SumTransactionOutputsInSlotRange(
+		epoch.StartSlot, endSlot, txn.Metadata(),
+	)
+	if err != nil {
+		return epochActivity{}, fmt.Errorf(
+			"sum epoch outputs for slots %d-%d: %w",
+			epoch.StartSlot,
+			endSlot,
+			err,
+		)
+	}
+	if epoch.StartSlot == 0 {
+		genesisCount, genesisOutput, err := a.genesisTransactionTotals(
+			ctx, txn,
+		)
+		if err != nil {
+			return epochActivity{}, err
+		}
+		txCount -= genesisCount
+		output.Sub(output, genesisOutput)
+	}
+	activity := epochActivity{
+		blocks:  blockStats,
+		txCount: txCount,
+		fees:    fees,
+		output:  output.String(),
+	}
+	if settled {
+		a.epochActivity.put(epoch.EpochId, activity)
+	}
+	return activity, nil
+}
+
+// genesisTransactionTotals returns the number and output of the genesis
+// transactions: the genesis UTxO entries, which Dingo stores as transactions
+// at slot 0 of a synthetic block keyed by the Byron genesis hash. db-sync
+// records them in a genesis block that belongs to no epoch, so epoch 0's
+// transaction count and output leave them out. Without a Byron genesis hash
+// no genesis transactions were written.
+func (a *NodeAdapter) genesisTransactionTotals(
+	ctx context.Context,
+	txn *database.Txn,
+) (int, *big.Int, error) {
+	cfg := a.ledgerState.CardanoNodeConfig()
+	if cfg == nil || cfg.ByronGenesisHash == "" {
+		return 0, new(big.Int), nil
+	}
+	hash, err := ledger.GenesisBlockHash(cfg)
+	if err != nil {
+		return 0, nil, err
+	}
+	totals, err := a.db().GetBlockTransactionTotals(ctx, hash[:], txn)
+	if err != nil {
+		return 0, nil, fmt.Errorf("get genesis transaction totals: %w", err)
+	}
+	output, ok := new(big.Int).SetString(totals.Output, 10)
+	if !ok {
+		return 0, nil, fmt.Errorf(
+			"decode genesis transaction output %q", totals.Output,
+		)
+	}
+	return totals.TxCount, output, nil
 }
 
 // reachedEpoch loads an epoch row and reports ErrEpochNotFound for an epoch
@@ -212,7 +352,7 @@ func (a *NodeAdapter) Epoch(
 	if err != nil {
 		return EpochInfo{}, err
 	}
-	return a.epochInfoFor(ctx, row, tip.Point.Slot)
+	return a.epochInfoFor(ctx, row, tip.Point.Slot, true)
 }
 
 // currentEpochNumber is the epoch containing the synced tip.
@@ -236,8 +376,10 @@ func (a *NodeAdapter) currentEpochNumberAt(
 }
 
 // epochWindow resolves a page of epoch numbers on one side of epoch: the
-// first number of the page, how many it holds, and the size of the whole
-// window. A page past the end of the window holds none.
+// lowest number of the page, how many it holds, and the size of the whole
+// window. A page past the end of the window holds none. Blockfrost pages the
+// preceding epochs nearest first but lists each page in ascending order, so
+// a page before epoch ends just below the epochs that earlier pages took.
 func epochWindow(
 	epoch uint64,
 	current uint64,
@@ -264,7 +406,7 @@ func epochWindow(
 	if after {
 		return epoch + 1 + skipped, count, total
 	}
-	return epoch - 1 - skipped, count, total
+	return epoch - skipped - nonNegativeUint64(count), count, total
 }
 
 // saturatingInt converts v to int, stopping at the largest value a count in
@@ -306,14 +448,11 @@ func (a *NodeAdapter) epochsAround(
 	tipSlot := tip.Point.Slot
 	for i := range count {
 		number := first + uint64(i)
-		if !after {
-			number = first - uint64(i)
-		}
 		row, err := a.reachedEpoch(ctx, number)
 		if err != nil {
 			return nil, 0, err
 		}
-		info, err := a.epochInfoFor(ctx, row, tipSlot)
+		info, err := a.epochInfoFor(ctx, row, tipSlot, true)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -331,7 +470,8 @@ func (a *NodeAdapter) EpochsAfter(
 	return a.epochsAround(ctx, epoch, true, params)
 }
 
-// EpochsBefore returns the epochs preceding epoch, nearest first.
+// EpochsBefore returns a page of the epochs preceding epoch. Pages run
+// nearest first; each page is in ascending order.
 func (a *NodeAdapter) EpochsBefore(
 	ctx context.Context,
 	epoch uint64,
@@ -360,6 +500,13 @@ func (a *NodeAdapter) epochStakeRows(
 	db := a.db()
 	txn := db.Transaction(ctx, false)
 	defer txn.Release()
+	byronLabel, err := byronEpoch(db, txn, label)
+	if err != nil {
+		return nil, 0, err
+	}
+	if byronLabel {
+		return []models.EpochStakeRow{}, 0, nil
+	}
 	incomplete, err := a.rewardStakeInputsIncomplete(txn, label, label+1)
 	if err != nil {
 		return nil, 0, fmt.Errorf("check epoch %d stakes: %w", epoch, err)
@@ -369,11 +516,24 @@ func (a *NodeAdapter) epochStakeRows(
 			"stake distribution of epoch %d: %w", epoch, ErrHistoryNotRetained,
 		)
 	}
-	rows, total, err := db.Metadata().GetEpochStakes(
-		label, poolKeyHash, params.Count, offset, txn.Metadata(),
-	)
-	if err != nil {
-		return nil, 0, fmt.Errorf("get epoch %d stakes: %w", epoch, err)
+	var rows []models.EpochStakeRow
+	var total int
+	served := false
+	if len(poolKeyHash) > 0 {
+		rows, total, served, err = a.settledPoolEpochStakes(
+			ctx, txn, label, poolKeyHash, params.Count, offset,
+		)
+		if err != nil {
+			return nil, 0, fmt.Errorf("get epoch %d stakes: %w", epoch, err)
+		}
+	}
+	if !served {
+		rows, total, err = db.Metadata().GetEpochStakes(
+			label, poolKeyHash, params.Count, offset, txn.Metadata(),
+		)
+		if err != nil {
+			return nil, 0, fmt.Errorf("get epoch %d stakes: %w", epoch, err)
+		}
 	}
 	if total == 0 {
 		if err := a.checkStakeHistoryRetained(
@@ -383,6 +543,21 @@ func (a *NodeAdapter) epochStakeRows(
 		}
 	}
 	return rows, total, nil
+}
+
+// byronEpoch reports whether epoch is a Byron epoch. Byron has no
+// delegation, so the stake snapshot such an epoch labels is empty, and none
+// is captured for it.
+func byronEpoch(
+	db *database.Database,
+	txn *database.Txn,
+	epoch uint64,
+) (bool, error) {
+	row, err := db.GetEpoch(epoch, txn)
+	if err != nil {
+		return false, fmt.Errorf("get epoch %d: %w", epoch, err)
+	}
+	return row != nil && row.EraId == eras.ByronEraDesc.Id, nil
 }
 
 // checkStakeHistoryRetained distinguishes a genuinely empty stake

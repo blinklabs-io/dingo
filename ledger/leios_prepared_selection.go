@@ -20,6 +20,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
 
 	"github.com/blinklabs-io/dingo/internal/safedecode"
 	"github.com/blinklabs-io/dingo/ledger/forging"
@@ -39,6 +40,9 @@ type leiosSelectionReceipt struct {
 	slot         uint64
 	blockNumber  uint64
 	transactions lcommon.Blake2b256
+	// closure is the digest of the certified closure the selection honoured,
+	// or nil when the announcing block certifies nothing.
+	closure []byte
 }
 
 func leiosSelectionDigest(txs [][]byte) lcommon.Blake2b256 {
@@ -55,19 +59,36 @@ func leiosSelectionDigest(txs [][]byte) lcommon.Blake2b256 {
 	return lcommon.NewBlake2b256(digest.Sum(nil))
 }
 
+// leiosClosureDigest identifies a certified closure by its block_transaction
+// bytes in order, or is nil for no closure.
+func leiosClosureDigest(raw [][]byte) []byte {
+	if len(raw) == 0 {
+		return nil
+	}
+	return leiosSelectionDigest(raw).Bytes()
+}
+
 func (r *leiosSelectionReceipt) MatchesLeiosAnnouncement(
 	ctx context.Context,
 	header lcommon.BlockHeader,
 	basis []byte,
 	txs [][]byte,
 ) bool {
+	selected := txs
+	if ranking := forging.LeiosRankingBlockTransactionsFromContext(ctx); len(
+		ranking,
+	) > 0 {
+		selected = make([][]byte, 0, len(ranking)+len(txs))
+		selected = append(selected, ranking...)
+		selected = append(selected, txs...)
+	}
 	if ctx.Err() != nil || header == nil || header.SlotNumber() != r.slot ||
 		header.BlockNumber() != r.blockNumber || header.Era().Id != dijkstra.EraIdDijkstra ||
 		!bytes.Equal(
 			header.PrevHash().Bytes(),
 			r.parent,
 		) || !bytes.Equal(basis, r.parent) ||
-		len(txs) == 0 || leiosSelectionDigest(txs) != r.transactions {
+		len(txs) == 0 || leiosSelectionDigest(selected) != r.transactions {
 		return false
 	}
 	certifier, ok := header.(interface{ LeiosCertified() (bool, bool) })
@@ -75,8 +96,15 @@ func (r *leiosSelectionReceipt) MatchesLeiosAnnouncement(
 		return false
 	}
 	certified, present := certifier.LeiosCertified()
-	return present && !certified &&
-		r.ls.txValidationSnapshotCurrent(r.generation)
+	// The receipt and the header must agree on the certified closure: a
+	// closure-free receipt validates only a header certifying nothing, and a
+	// closure receipt only a header certifying that same closure.
+	expected := leiosClosureDigest(forging.LeiosCertifiedClosureFromContext(ctx))
+	if !present || !bytes.Equal(expected, r.closure) ||
+		certified != (len(r.closure) > 0) {
+		return false
+	}
+	return r.ls.txValidationSnapshotCurrent(r.generation)
 }
 
 func (r *leiosSelectionReceipt) StillValidForParent(
@@ -164,7 +192,6 @@ func (p *preparedLeiosSelectionTransaction) BlockTransactionCbor() []byte { retu
 func (ls *LedgerState) prepareLeiosSelectionTransaction(
 	raw []byte,
 ) (forging.PreparedLeiosTransaction, error) {
-	raw = bytes.Clone(raw)
 	tx, err := safedecode.DijkstraBlockTransaction(raw)
 	if err != nil {
 		return nil, err
@@ -172,7 +199,11 @@ func (ls *LedgerState) prepareLeiosSelectionTransaction(
 	if err := validateTransactionOutputIndexes([]lcommon.Transaction{tx}); err != nil {
 		return nil, err
 	}
-	return &preparedLeiosSelectionTransaction{owner: ls, raw: raw, tx: tx}, nil
+	// Preparation runs concurrently and ordered validation does not, so verify
+	// here; validation rejects a bad witness from the cached outcome.
+	ls.PreverifyTransactionSignatures(tx)
+	// The decoder stores an owned copy of the exact transaction CBOR.
+	return &preparedLeiosSelectionTransaction{owner: ls, raw: tx.Cbor(), tx: tx}, nil
 }
 
 var errLeiosSelectionPreempted = errors.New(
@@ -237,6 +268,11 @@ func (ls *LedgerState) WithParallelLeiosSelection(
 		return nil, err
 	}
 	parentCtx := ctx
+	closureRaw := forging.LeiosCertifiedClosureFromContext(ctx)
+	closureTxs, err := decodeClosureBlockTransactions(closureRaw)
+	if err != nil {
+		return nil, err
+	}
 	ctx, release := ls.leiosSelectionContext(ctx)
 	defer release()
 	if len(parent) == 0 {
@@ -248,8 +284,9 @@ func (ls *LedgerState) WithParallelLeiosSelection(
 	}
 	var selected [][]byte
 	var selectedBytes uint64
-	err := ls.withResolvingTxValidationSession(
+	err = ls.withResolvingTxValidationSession(
 		ctx,
+		txValidationForge,
 		parent,
 		&slot,
 		true,
@@ -261,13 +298,55 @@ func (ls *LedgerState) WithParallelLeiosSelection(
 			_ func(func() error) (bool, error),
 			apply txValidationApplyFunc,
 			_ txValidationResolveFunc,
-			_ txValidationAppliedFunc,
+			isApplied txValidationAppliedFunc,
 			measure forging.TxRefScriptSizeFunc,
+			_ lcommon.ProtocolParameters,
 		) error {
 			var validated *preparedLeiosSelectionTransaction
 			var fault error
+			// The state the endorser block extends holds the certified
+			// closure the announcing block applies, except the transactions
+			// the ledger already holds. Apply the rest as peers do, so
+			// withdrawals, certificates and spent inputs they changed are
+			// visible to candidates; their UTxO effects seed the caller's
+			// overlays on the first validation.
+			keep, err := endorserTransactionIndexesToApply(closureTxs, isApplied)
+			if err != nil {
+				return fmt.Errorf("dedup certified closure transactions: %w", err)
+			}
+			applying := make([]lcommon.Transaction, len(keep))
+			for n, idx := range keep {
+				if !current() {
+					return ErrLeiosValidationParentSuperseded
+				}
+				applying[n] = closureTxs[idx]
+				if err := apply(
+					applying[n],
+					idx,
+					ocommon.NewPoint(slot, parent),
+					uint(dijkstra.EraIdDijkstra),
+					snapshot.tip.BlockNumber+1,
+				); err != nil {
+					return fmt.Errorf(
+						"apply certified closure transaction %d: %w", idx, err,
+					)
+				}
+			}
+			closureConsumed, closureCreated, _ := forging.LeiosCertifiedClosureOverlays(applying)
+			seeded := false
 			validatePrepared := func(token forging.PreparedLeiosTransaction, consumed map[utxoref.Key]struct{}, created map[utxoref.Key]lcommon.Utxo) (lcommon.Transaction, error) {
 				validated = nil
+				if !seeded {
+					if consumed == nil || created == nil {
+						fault = errors.New(
+							"leios selection overlays must be non-nil",
+						)
+						return nil, fault
+					}
+					maps.Copy(consumed, closureConsumed)
+					maps.Copy(created, closureCreated)
+					seeded = true
+				}
 				candidate, ok := token.(*preparedLeiosSelectionTransaction)
 				if !ok || candidate == nil || candidate.owner != ls {
 					fault = errors.New(
@@ -306,7 +385,7 @@ func (ls *LedgerState) WithParallelLeiosSelection(
 				}
 				// The point identifies rollback-only staged offsets, never published CBOR.
 				// Validation resolves selected outputs from the ordered in-memory overlay.
-				if err := apply(candidate.tx, len(selected), ocommon.NewPoint(slot, parent), uint(dijkstra.EraIdDijkstra), snapshot.tip.BlockNumber+1); err != nil {
+				if err := apply(candidate.tx, len(closureTxs)+len(selected), ocommon.NewPoint(slot, parent), uint(dijkstra.EraIdDijkstra), snapshot.tip.BlockNumber+1); err != nil {
 					return err
 				}
 				selected = append(selected, candidate.raw)
@@ -355,6 +434,7 @@ func (ls *LedgerState) WithParallelLeiosSelection(
 		slot:         slot,
 		blockNumber:  snapshot.tip.BlockNumber + 1,
 		transactions: leiosSelectionDigest(selected),
+		closure:      leiosClosureDigest(closureRaw),
 	}, nil
 }
 

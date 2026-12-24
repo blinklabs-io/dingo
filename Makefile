@@ -57,7 +57,12 @@ BUILD_TAGS ?= dingo_extra_plugins
 CGO_ENABLED ?= 0
 BENCH_GATE_OUT ?= bench-gate.txt
 BENCH_GATE_ROUNDS ?= 10
-GO_TAG_FLAGS=$(if $(strip $(BUILD_TAGS)),-tags "$(BUILD_TAGS)",)
+# EXTRA_BUILD_TAGS is empty for release builds. Test image builds set it to
+# dingo_debug, which turns on the internal/check assertions.
+EXTRA_BUILD_TAGS ?=
+GO_TAG_FLAGS=$(if $(strip $(BUILD_TAGS) $(EXTRA_BUILD_TAGS)),-tags "$(strip $(BUILD_TAGS) $(EXTRA_BUILD_TAGS))",)
+# Test targets add dingo_debug so the assertions run under make test.
+TEST_TAG_FLAGS=-tags "$(strip $(BUILD_TAGS) dingo_debug)"
 # The race detector remains enabled for modernc packages; only checkptr is
 # disabled because translated C performs pointer arithmetic on every access.
 RACE_GCFLAGS=-gcflags=modernc.org/...=-d=checkptr=0
@@ -74,7 +79,7 @@ NILAWAY_FLAGS ?= -include-pkgs=github.com/blinklabs-io
 # Generated sqlc and protobuf packages are validated by their generators;
 # run modernize only against hand-written packages to avoid generator drift.
 MODERNIZE_FLAGS ?=
-MODERNIZE_PACKAGES=$(shell go list $(GO_TAG_FLAGS) -f '{{if .GoFiles}}{{.ImportPath}}{{end}}' ./... | grep -Ev '/database/plugin/(blob/(aws|gcs)|metadata/(mysql|postgres)|metadata/sqlstore/internal/query/(mysql|postgres|sqlite))$$|/midnight$$')
+MODERNIZE_PACKAGES=$(shell go list $(GO_TAG_FLAGS) -f '{{if .GoFiles}}{{.ImportPath}}{{end}}' ./... | grep -Ev '/database/plugin/(blob/(aws|gcs)|metadata/(mysql|postgres)|metadata/sqlstore/internal/query/(mysql|postgres|sqlite))$$|/midnight$$|/plugin/(pluginrpc|backuprpc)$$')
 
 .PHONY: all build help install uninstall mod-tidy clean format golines lint nilaway modernize import-boundaries docs-parity config-parity proto sql sql-check govulncheck test test-live-lifecycle bench bench-storage-scale bench-ci bench-gate bench-leios-db bench-mempool bench-mempool-normal bench-mempool-degenerate bench-mempool-revalidation test-load test-load-log test-load-profile test-devnet
 
@@ -141,7 +146,7 @@ modernize: ## Fail on modernize findings in hand-written packages
 import-boundaries: ## Check reviewed package import boundaries
 	go test ./internal/architecture
 
-docs-parity: ## Check docs against go.mod, the Makefile, the DevNet compose file, and the Koios coverage matrix
+docs-parity: ## Check docs against go.mod, the Makefile, and the DevNet compose file
 	go test ./internal/docsparity
 
 config-parity: ## Fail if the embedded network configs drift from docker-cardano-configs
@@ -159,6 +164,42 @@ proto: $(PROTOC) ## Generate Go code from protobuf definitions
 		--go-grpc_opt=module=$(GOMODULE) \
 		--go-grpc_opt=Mmidnight/proto/midnight_state.proto=$(GOMODULE)/midnight \
 		$(ROOT_DIR)/midnight/proto/midnight_state.proto
+	PATH="$(TOOLS_BIN):$$PATH" $(PROTOC) \
+		-I $(ROOT_DIR) \
+		--go_out=$(ROOT_DIR) \
+		--go_opt=module=$(GOMODULE) \
+		--go_opt=Msdk/plugin/proto/plugin.proto=$(GOMODULE)/plugin/pluginrpc \
+		--go-grpc_out=$(ROOT_DIR) \
+		--go-grpc_opt=module=$(GOMODULE) \
+		--go-grpc_opt=Msdk/plugin/proto/plugin.proto=$(GOMODULE)/plugin/pluginrpc \
+		$(ROOT_DIR)/sdk/plugin/proto/plugin.proto
+	PATH="$(TOOLS_BIN):$$PATH" $(PROTOC) \
+		-I $(ROOT_DIR) \
+		--go_out=$(ROOT_DIR)/sdk \
+		--go_opt=module=$(GOMODULE)/sdk \
+		--go_opt=Msdk/plugin/proto/plugin.proto=$(GOMODULE)/sdk/plugin/internal/pluginrpc \
+		--go-grpc_out=$(ROOT_DIR)/sdk \
+		--go-grpc_opt=module=$(GOMODULE)/sdk \
+		--go-grpc_opt=Msdk/plugin/proto/plugin.proto=$(GOMODULE)/sdk/plugin/internal/pluginrpc \
+		$(ROOT_DIR)/sdk/plugin/proto/plugin.proto
+	PATH="$(TOOLS_BIN):$$PATH" $(PROTOC) \
+		-I $(ROOT_DIR) \
+		--go_out=$(ROOT_DIR) \
+		--go_opt=module=$(GOMODULE) \
+		--go_opt=Msdk/plugin/proto/backup.proto=$(GOMODULE)/plugin/backuprpc \
+		--go-grpc_out=$(ROOT_DIR) \
+		--go-grpc_opt=module=$(GOMODULE) \
+		--go-grpc_opt=Msdk/plugin/proto/backup.proto=$(GOMODULE)/plugin/backuprpc \
+		$(ROOT_DIR)/sdk/plugin/proto/backup.proto
+	PATH="$(TOOLS_BIN):$$PATH" $(PROTOC) \
+		-I $(ROOT_DIR) \
+		--go_out=$(ROOT_DIR)/sdk \
+		--go_opt=module=$(GOMODULE)/sdk \
+		--go_opt=Msdk/plugin/proto/backup.proto=$(GOMODULE)/sdk/storage/backup \
+		--go-grpc_out=$(ROOT_DIR)/sdk \
+		--go-grpc_opt=module=$(GOMODULE)/sdk \
+		--go-grpc_opt=Msdk/plugin/proto/backup.proto=$(GOMODULE)/sdk/storage/backup \
+		$(ROOT_DIR)/sdk/plugin/proto/backup.proto
 
 sql: ## Generate typed database/sql queries with pinned sqlc
 	$(call VERIFY_GO_MODULE,$(SQLC_MODULE),$(SQLC_VERSION),$(SQLC_SUM))
@@ -186,14 +227,14 @@ $(PROTOC):
 # first with a 40m -timeout and the rest with 60m. ./ledger alone runs 9-13
 # minutes here.
 test: mod-tidy ## Run mod-tidy, then all tests with race detection
-	go test $(GO_TAG_FLAGS) -v -race $(RACE_GCFLAGS) -timeout 60m ./...
+	go test $(TEST_TAG_FLAGS) -v -race $(RACE_GCFLAGS) -timeout 60m ./...
 	@for dir in $(NESTED_GO_MODULE_DIRS); do \
 		echo "go test -race ./... ($$dir)"; \
 		(cd $$dir && go test -v -race $(RACE_GCFLAGS) -timeout 60m ./...) || exit 1; \
 	done
 
 test-live-lifecycle: ## Run the live two-node lifecycle integration tests with race detection
-	go test -tags "$(BUILD_TAGS) dingo_db_integration" -v -race $(RACE_GCFLAGS) -timeout 20m -count=1 -run '^TestLive.*UnderRealForgingAndNetworking$$' .
+	go test -tags "$(BUILD_TAGS) dingo_debug dingo_db_integration" -v -race $(RACE_GCFLAGS) -timeout 20m -count=1 -run '^TestLive.*UnderRealForgingAndNetworking$$' .
 
 bench: mod-tidy ## Run mod-tidy, then benchmarks
 	go test $(GO_TAG_FLAGS) -run=^$$ -bench=. -benchmem ./...

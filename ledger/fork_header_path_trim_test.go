@@ -160,9 +160,10 @@ func TestPeerHeaderForkPathTrimsOnlyAtExactAppliedPoint(t *testing.T) {
 						ls.currentEpoch,
 						nonce,
 						ls.loadConsensusSnapshot(),
+						intersection,
 					),
 				)
-				gotNonce, epoch, fork, err := ls.peerChainSelectionEpochNonce(
+				gotNonce, epoch, _, fork, err := ls.peerChainSelectionEpochNonce(
 					t.Context(),
 					conn,
 					headers[3],

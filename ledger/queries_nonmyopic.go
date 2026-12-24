@@ -296,7 +296,7 @@ func (ls *LedgerState) nonMyopicState(
 	if pp, ok := pparams.(interface{ MinPoolCostValue() uint64 }); ok {
 		minPoolCost = pp.MinPoolCostValue()
 	}
-	calc := snapshot.NewCalculator(ls.ledgerDB(), ls.config.Logger)
+	calc := snapshot.NewCalculator(ls.ledgerDBContext(ctx), ls.config.Logger)
 	distribution, err := calc.CalculateStakeDistributionWithInputsInTxn(
 		ctx,
 		txn,
@@ -522,6 +522,11 @@ func (ls *LedgerState) queryShelleyNonMyopicMemberRewards(
 	}
 	result := make(olocalstatequery.NonMyopicMemberRewardsResult, len(q.Stakes.Items()))
 	for _, raw := range q.Stakes.Items() {
+		// Each key is a pass over every pool, so a client that has gone
+		// away stops the work between keys.
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		var key olocalstatequery.NonMyopicMemberRewardsKey
 		if _, err := cbor.Decode(raw, &key); err != nil {
 			return nil, fmt.Errorf("decode non-myopic member rewards key: %w", err)

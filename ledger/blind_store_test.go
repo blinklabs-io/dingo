@@ -216,6 +216,16 @@ func (b *blindStore) LatestCommitteeQuorum(
 	return b.LedgerDB.LatestCommitteeQuorum(ctx, txn)
 }
 
+func (b *blindStore) GetAllGovernanceVotes(
+	ctx context.Context,
+	txn ledgerdb.Txn,
+) ([]*models.GovernanceVoteRef, error) {
+	if err := b.deny("GetAllGovernanceVotes"); err != nil {
+		return nil, err
+	}
+	return b.LedgerDB.GetAllGovernanceVotes(ctx, txn)
+}
+
 func (b *blindStore) LatestCommitteeResignations(
 	ctx context.Context, txn ledgerdb.Txn,
 ) ([]*models.ResignCommitteeCold, error) {

@@ -681,6 +681,7 @@ func TestLedgerProcessBlocksWaitsOutPendingEndorserBlockValidation(
 	f.ls.config.EndorserBlockValidation = func(
 		[]byte,
 		uint64,
+		[]byte,
 	) EndorserBlockValidationStatus {
 		return EndorserBlockValidationPending
 	}

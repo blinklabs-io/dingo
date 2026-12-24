@@ -167,7 +167,7 @@ func TestBackfillRejectsOutOfDomainParameterChange(t *testing.T) {
 			name:     "dijkstra tag 47 negative",
 			dijkstra: true,
 			ppu:      map[uint]any{47: []any{int64(-1), int64(0)}},
-			wantErr:  "negative integer",
+			wantErr:  "execution units must be an unsigned integer",
 		},
 		{
 			name:     "dijkstra tag 39 one",

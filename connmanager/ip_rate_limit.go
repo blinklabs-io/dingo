@@ -84,11 +84,3 @@ func (c *ConnectionManager) releaseIPSlot(ipKey string) {
 		delete(c.ipConns, ipKey)
 	}
 }
-
-// ipConnCount returns the current connection count for an IP key.
-// Exported for testing only.
-func (c *ConnectionManager) IPConnCount(ipKey string) int {
-	c.ipConnsMutex.Lock()
-	defer c.ipConnsMutex.Unlock()
-	return c.ipConns[ipKey]
-}

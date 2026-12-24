@@ -23,11 +23,18 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 )
+
+func (c *ConnectionManager) ipConnCount(ipKey string) int {
+	c.ipConnsMutex.Lock()
+	defer c.ipConnsMutex.Unlock()
+	return c.ipConns[ipKey]
+}
 
 func TestIPKeyFromAddr(t *testing.T) {
 	t.Parallel()
@@ -144,30 +151,30 @@ func TestAcquireReleaseIPSlot(t *testing.T) {
 
 	// Acquire up to the limit
 	assert.True(t, cm.acquireIPSlot(ipKey))
-	assert.Equal(t, 1, cm.IPConnCount(ipKey))
+	assert.Equal(t, 1, cm.ipConnCount(ipKey))
 
 	assert.True(t, cm.acquireIPSlot(ipKey))
-	assert.Equal(t, 2, cm.IPConnCount(ipKey))
+	assert.Equal(t, 2, cm.ipConnCount(ipKey))
 
 	assert.True(t, cm.acquireIPSlot(ipKey))
-	assert.Equal(t, 3, cm.IPConnCount(ipKey))
+	assert.Equal(t, 3, cm.ipConnCount(ipKey))
 
 	// Exceeds limit
 	assert.False(t, cm.acquireIPSlot(ipKey))
-	assert.Equal(t, 3, cm.IPConnCount(ipKey))
+	assert.Equal(t, 3, cm.ipConnCount(ipKey))
 
 	// Release one and acquire again
 	cm.releaseIPSlot(ipKey)
-	assert.Equal(t, 2, cm.IPConnCount(ipKey))
+	assert.Equal(t, 2, cm.ipConnCount(ipKey))
 
 	assert.True(t, cm.acquireIPSlot(ipKey))
-	assert.Equal(t, 3, cm.IPConnCount(ipKey))
+	assert.Equal(t, 3, cm.ipConnCount(ipKey))
 
 	// Release all
 	cm.releaseIPSlot(ipKey)
 	cm.releaseIPSlot(ipKey)
 	cm.releaseIPSlot(ipKey)
-	assert.Equal(t, 0, cm.IPConnCount(ipKey))
+	assert.Equal(t, 0, cm.ipConnCount(ipKey))
 }
 
 func TestAcquireIPSlot_EmptyKeyExempt(t *testing.T) {
@@ -310,7 +317,7 @@ func TestIPRateLimitRejectsWhenSlotsPreFilled(t *testing.T) {
 		ok := cm.acquireIPSlot(ipKey)
 		require.True(t, ok)
 	}
-	require.Equal(t, maxPerIP, cm.IPConnCount(ipKey))
+	require.Equal(t, maxPerIP, cm.ipConnCount(ipKey))
 
 	// Provide a connection from the full IP - should be rejected
 	mockLn.ProvideConnection(
@@ -327,21 +334,21 @@ func TestIPRateLimitRejectsWhenSlotsPreFilled(t *testing.T) {
 	// Ouroboros failure. This confirms both connections were processed
 	// (the rejected one first, then the allowed one).
 	require.Eventually(t, func() bool {
-		return cm.IPConnCount("10.0.0.1") == 0
-	}, 2*time.Second, 10*time.Millisecond,
+		return cm.ipConnCount("10.0.0.1") == 0
+	}, testutil.AsyncWait, 10*time.Millisecond,
 		"allowed IP's slot should be released after Ouroboros failure",
 	)
 
 	// The pre-filled IP count should remain at maxPerIP (rejected
 	// connection should NOT have incremented it)
-	assert.Equal(t, maxPerIP, cm.IPConnCount(ipKey))
+	assert.Equal(t, maxPerIP, cm.ipConnCount(ipKey))
 
 	// Release the pre-acquired slots
 	for range maxPerIP {
 		cm.releaseIPSlot(ipKey)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 	err = cm.Stop(ctx)
 	require.NoError(t, err)
@@ -431,7 +438,7 @@ func TestIPRateLimitConcurrentAccess(t *testing.T) {
 		failCount.Load(),
 		"remaining attempts should fail",
 	)
-	assert.Equal(t, maxPerIP, cm.IPConnCount(ipKey))
+	assert.Equal(t, maxPerIP, cm.ipConnCount(ipKey))
 }
 
 // TestIPRateLimitReleasedOnOuroborosSetupFailure verifies that when
@@ -473,12 +480,12 @@ func TestIPRateLimitReleasedOnOuroborosSetupFailure(t *testing.T) {
 	// The accept loop processes connections serially, so we poll until
 	// all slots have been released.
 	require.Eventually(t, func() bool {
-		return cm.IPConnCount("192.168.1.50") == 0
-	}, 5*time.Second, 10*time.Millisecond,
+		return cm.ipConnCount("192.168.1.50") == 0
+	}, testutil.AsyncWait, 10*time.Millisecond,
 		"all slots should be released after Ouroboros failures",
 	)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 	err = cm.Stop(ctx)
 	require.NoError(t, err)

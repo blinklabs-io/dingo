@@ -24,7 +24,6 @@ import (
 	"os"
 
 	"github.com/blinklabs-io/dingo/database/models"
-	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -323,17 +322,6 @@ func processBatchedUTxOsWithProgress(
 	}
 
 	return totalCount, nil
-}
-
-// ParseUTxOsStreaming decodes the UTxO map from raw CBOR data and
-// calls the callback for each batch of parsed UTxOs. This avoids
-// loading the entire UTxO set into memory. Both definite-length and
-// indefinite-length (0xbf) CBOR maps are supported.
-func ParseUTxOsStreaming(
-	data cbor.RawMessage,
-	callback UTxOCallback,
-) (int, error) {
-	return parseUTxOsStreamingWithProgress(data, callback, nil)
 }
 
 func parseUTxOsStreamingWithProgress(
@@ -700,19 +688,8 @@ func convertMultiAsset(
 	return assets
 }
 
-// ParseUTxOsFromFile reads and streams UTxOs from a UTxO-HD tvar
-// file. The tvar format is array(1) containing a map of TxIn->TxOut
-// entries. The map may use indefinite-length encoding (0xbf...0xff).
-//
-// Note: The CBOR stream decoder requires a contiguous byte slice, so the file
-// is mmap'd read-only to avoid copying large UTxO-HD tables into Go heap.
-func ParseUTxOsFromFile(
-	path string,
-	callback UTxOCallback,
-) (int, error) {
-	return parseUTxOsFromFileWithProgress(path, callback, nil)
-}
-
+// parseUTxOsFromFileWithProgress streams a UTxO-HD table from a read-only
+// mapping. The table format is an array holding a single TxIn-to-TxOut map.
 func parseUTxOsFromFileWithProgress(
 	path string,
 	callback UTxOCallback,
@@ -934,42 +911,4 @@ func parseIndefiniteUTxOMapWithProgressLimit(
 		},
 		batchSize,
 	)
-}
-
-// UTxOToModel converts a ParsedUTxO to a Dingo database Utxo model.
-func UTxOToModel(u *ParsedUTxO, slot uint64) models.Utxo {
-	utxo := models.Utxo{
-		TxId:                u.TxHash,
-		Address:             u.RenderedAddress,
-		OutputIdx:           u.OutputIndex,
-		Cbor:                u.Cbor,
-		PaymentKey:          u.PaymentKey,
-		StakingKey:          u.StakingKey,
-		CredentialTag:       u.CredentialTag,
-		PaymentScript:       u.PaymentScript,
-		Amount:              types.Uint64(u.Amount),
-		AddedSlot:           slot,
-		DatumHash:           u.DatumHash,
-		Datum:               u.Datum,
-		ScriptRef:           u.ScriptRef,
-		ReferenceScriptHash: u.ReferenceScriptHash,
-	}
-	if u.Pointer != nil {
-		utxo.Pointer = &models.UtxoPointer{
-			Slot:      u.Pointer.Slot,
-			TxIndex:   u.Pointer.TxIndex,
-			CertIndex: u.Pointer.CertIndex,
-		}
-	}
-
-	// Convert assets
-	for _, a := range u.Assets {
-		utxo.Assets = append(utxo.Assets, models.Asset{
-			PolicyId: a.PolicyId,
-			Name:     a.Name,
-			Amount:   types.Uint64(a.Amount),
-		})
-	}
-
-	return utxo
 }

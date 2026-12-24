@@ -175,6 +175,7 @@ func TestMempoolDependenciesCapacityFunc(t *testing.T) {
 			EpochProvider:  startupLeiosEpochProvider{},
 			ParamsProvider: startupLeiosParamsProvider{},
 			KeyProvider:    startupLeiosKeyProvider{},
+			SlotProvider:   startupLeiosSlotProvider(501),
 		})
 		require.NoError(t, err)
 		n.leiosCertificateVerifier.Store(voteManager)
@@ -182,4 +183,13 @@ func TestMempoolDependenciesCapacityFunc(t *testing.T) {
 		require.NotNil(t, deps.CapacityFunc)
 		require.Equal(t, praos, deps.CapacityFunc())
 	})
+}
+
+// The ledger sizes its signature result cache from the configured mempool
+// capacity, the enlarged one when that is what the pool may grow to.
+func TestLedgerStateConfigCarriesMempoolCapacity(t *testing.T) {
+	t.Parallel()
+	enlarged := int64(internalconfig.DefaultMempoolCapacityLeios)
+	cfg := newMempoolCapacityNode(enlarged, true).ledgerStateConfig()
+	require.Equal(t, enlarged, cfg.MempoolCapacity)
 }

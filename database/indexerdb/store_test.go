@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/stretchr/testify/require"
@@ -147,6 +148,33 @@ func TestReadyBoundaries(t *testing.T) {
 			require.Equal(t, tt.want, got)
 		})
 	}
+}
+
+// While a deferred-index cycle is open the manifest indexes are missing, so
+// no endpoint answers, however close the tip is; it answers again once the
+// rebuild clears the marker.
+func TestNotReadyWhileDeferredIndexesArePending(t *testing.T) {
+	t.Parallel()
+	db, err := dbtest.NewDatabase(t, &database.Config{Role: database.RoleIndexer})
+	require.NoError(t, err)
+	s, err := NewStore(db, db, 10)
+	require.NoError(t, err)
+	mgr, ok := db.Metadata().(metadata.DeferredIndexManager)
+	require.True(t, ok)
+	kinds := []Kind{KindCurrent, KindHistory}
+	requireReady := func(want bool) {
+		t.Helper()
+		for _, kind := range kinds {
+			got, err := s.Ready(kind, 0)
+			require.NoError(t, err)
+			require.Equal(t, want, got, "kind %d", kind)
+		}
+	}
+	requireReady(true)
+	require.NoError(t, mgr.DropDeferredIndexes())
+	requireReady(false)
+	require.NoError(t, mgr.BuildDeferredIndexes())
+	requireReady(true)
 }
 
 func TestCheckpointsAreNewestFirstPrunedAndDroppedOnRollback(t *testing.T) {

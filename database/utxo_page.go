@@ -21,6 +21,7 @@ import (
 	"math"
 
 	"github.com/blinklabs-io/dingo/database/models"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 )
 
@@ -47,14 +48,19 @@ func (d *Database) UtxosByAddressPage(
 
 // UtxosByAddressBoundedPage scans an ordered page while bounding both the
 // number of candidate rows examined and the CBOR retained for matches. A zero
-// or negative limit leaves that dimension unbounded.
+// or negative limit leaves that dimension unbounded. A nil txn reads in a
+// transaction of its own.
 func (d *Database) UtxosByAddressBoundedPage(
 	ctx context.Context,
 	q *models.UtxoWithOrderingQuery,
 	maxCandidates int,
 	maxBytes int64,
+	txn *Txn,
 ) (models.UtxoAddressPage, error) {
-	return d.utxosByAddressPage(ctx, q, maxCandidates, maxBytes)
+	if txn == nil {
+		return d.utxosByAddressPage(ctx, q, maxCandidates, maxBytes)
+	}
+	return d.utxosByAddressPageTxn(ctx, txn, q, maxCandidates, maxBytes)
 }
 
 // ScanUtxosByAddress visits every UTxO matching q's exact address patterns
@@ -118,6 +124,54 @@ func (d *Database) ScanUtxosByAddress(
 	}
 }
 
+// UtxoBalanceByExactAddress aggregates the live lovelace and native-asset
+// balance held at exactly address, and returns the tip stored in the same
+// read transaction, so the balance and tip describe one snapshot. It reads
+// only metadata through the API-mode utxo_address index: no output is
+// materialized and no output CBOR is resolved or decoded, however many the
+// address holds. Outputs at other addresses that share address's
+// credentials are excluded. When that index does not cover every output it
+// returns models.ErrExactAddressIndexIncomplete, and ScanUtxosByAddress, which
+// matches exact addresses against CBOR, remains the way to read the balance.
+func (d *Database) UtxoBalanceByExactAddress(
+	ctx context.Context,
+	address lcommon.Address,
+) (models.AddressBalance, ochainsync.Tip, error) {
+	if ctx == nil {
+		return models.AddressBalance{}, ochainsync.Tip{}, errors.New(
+			"UTxO balance context must not be nil",
+		)
+	}
+	if err := ctx.Err(); err != nil {
+		return models.AddressBalance{}, ochainsync.Tip{}, err
+	}
+	if err := d.requireStore("UtxoBalanceByExactAddress"); err != nil {
+		return models.AddressBalance{}, ochainsync.Tip{}, err
+	}
+	txn := NewTxnContext(ctx, d, false)
+	defer txn.Release()
+	// The first read fixes the snapshot on engines that take it lazily.
+	tip, err := d.GetTip(txn)
+	if err != nil {
+		return models.AddressBalance{}, ochainsync.Tip{}, err
+	}
+	indexed, err := d.ExactAddressIndexComplete(txn)
+	if err != nil {
+		return models.AddressBalance{}, ochainsync.Tip{}, err
+	}
+	if !indexed {
+		return models.AddressBalance{}, ochainsync.Tip{},
+			models.ErrExactAddressIndexIncomplete
+	}
+	balance, err := d.utxoStore().GetUtxoBalanceByExactAddress(
+		[]byte(address.String()), txn.Metadata(),
+	)
+	if err != nil {
+		return models.AddressBalance{}, ochainsync.Tip{}, err
+	}
+	return balance, tip, nil
+}
+
 func (d *Database) utxosByAddressPage(
 	ctx context.Context,
 	q *models.UtxoWithOrderingQuery,
@@ -133,6 +187,39 @@ func (d *Database) utxosByAddressPage(
 	txn := NewTxnContext(ctx, d, false)
 	defer txn.Release()
 	return d.utxosByAddressPageTxn(ctx, txn, q, maxCandidates, maxBytes)
+}
+
+// pageCandidateMatches checks a candidate the store returned for q against
+// what SQL cannot: exact address bytes and q.OutputFilter. Its CBOR must be
+// loaded.
+func pageCandidateMatches(
+	u *models.UtxoWithOrdering,
+	q *models.UtxoWithOrderingQuery,
+) (bool, error) {
+	checkAddress := !q.MatchAllAddresses && len(q.AddressPatterns) > 0
+	if !q.MatchAllAddresses && !checkAddress {
+		return false, nil
+	}
+	if !checkAddress && q.OutputFilter == nil {
+		return true, nil
+	}
+	output, err := u.Decode()
+	if err != nil {
+		return false, fmt.Errorf("decode address candidate: %w", err)
+	}
+	if checkAddress {
+		match, err := models.MatchesUtxoAddressPatterns(
+			output.Address(),
+			q.AddressPatterns,
+		)
+		if err != nil || !match {
+			return false, err
+		}
+	}
+	if q.OutputFilter != nil {
+		return q.OutputFilter(output), nil
+	}
+	return true, nil
 }
 
 func validateAddressPageQuery(
@@ -169,6 +256,7 @@ func (d *Database) utxosByAddressPageTxn(
 	}
 	scan := *q
 	scan.SkipAssets = true
+	scan.OutputFilter = nil
 	var retainedBytes int64
 	for page.Scanned < maxCandidates && len(page.Utxos) < q.Limit {
 		if err := ctx.Err(); err != nil {
@@ -195,19 +283,9 @@ func (d *Database) utxosByAddressPageTxn(
 			if err := ctx.Err(); err != nil {
 				return page, err
 			}
-			match := q.MatchAllAddresses
-			if !match && len(q.AddressPatterns) > 0 {
-				output, err := u.Decode()
-				if err != nil {
-					return page, fmt.Errorf("decode address candidate: %w", err)
-				}
-				match, err = models.MatchesUtxoAddressPatterns(
-					output.Address(),
-					q.AddressPatterns,
-				)
-				if err != nil {
-					return page, err
-				}
+			match, err := pageCandidateMatches(u, q)
+			if err != nil {
+				return page, err
 			}
 			cursor := &models.UtxoOrderingCursor{
 				Slot: u.TxSlot, BlockIndex: u.TxBlockIndex,

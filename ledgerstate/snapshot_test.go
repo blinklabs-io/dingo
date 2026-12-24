@@ -16,11 +16,7 @@ package ledgerstate
 
 import (
 	"encoding/hex"
-	"fmt"
-	"hash/crc32"
 	"math/big"
-	"os"
-	"path/filepath"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -50,8 +46,7 @@ import (
 func TestSnapshotPoolParamsMatchCertState(t *testing.T) {
 	t.Parallel()
 
-	state, err := ParseSnapshot(testdataLedgerSnapshot)
-	require.NoError(t, err)
+	state := loadDevnetLedgerSnapshot(t)
 	snapshots, err := ParseSnapShots(state.SnapShotsData)
 	require.NoError(t, err)
 	certState, err := ParseCertState(state.CertStateData)
@@ -159,254 +154,6 @@ func requireOwnersConsistent(
 	}
 }
 
-func TestFindLedgerStateFileLegacy(t *testing.T) {
-	t.Parallel()
-
-	dir := t.TempDir()
-	ledgerDir := filepath.Join(dir, "ledger")
-	err := os.MkdirAll(ledgerDir, 0o750)
-	require.NoError(t, err)
-
-	// Create a legacy .lstate file
-	lstatePath := filepath.Join(ledgerDir, "12345.lstate")
-	err = os.WriteFile(lstatePath, []byte("data"), 0o640)
-	require.NoError(t, err)
-
-	found, err := FindLedgerStateFile(dir)
-	require.NoError(t, err)
-	require.Equal(t, lstatePath, found)
-}
-
-func TestFindLedgerStateFileUTxOHD(t *testing.T) {
-	t.Parallel()
-
-	dir := t.TempDir()
-	slotDir := filepath.Join(dir, "ledger", "67890")
-	err := os.MkdirAll(slotDir, 0o750)
-	require.NoError(t, err)
-
-	statePath := filepath.Join(slotDir, "state")
-	err = os.WriteFile(statePath, []byte("data"), 0o640)
-	require.NoError(t, err)
-
-	found, err := FindLedgerStateFile(dir)
-	require.NoError(t, err)
-	require.Equal(t, statePath, found)
-}
-
-func TestFindLedgerStateFilePreferUTxOHD(t *testing.T) {
-	t.Parallel()
-
-	dir := t.TempDir()
-	ledgerDir := filepath.Join(dir, "ledger")
-	err := os.MkdirAll(ledgerDir, 0o750)
-	require.NoError(t, err)
-
-	// Create both legacy and UTxO-HD files
-	lstatePath := filepath.Join(ledgerDir, "12345.lstate")
-	err = os.WriteFile(lstatePath, []byte("legacy"), 0o640)
-	require.NoError(t, err)
-
-	slotDir := filepath.Join(ledgerDir, "67890")
-	err = os.MkdirAll(slotDir, 0o750)
-	require.NoError(t, err)
-
-	statePath := filepath.Join(slotDir, "state")
-	err = os.WriteFile(statePath, []byte("utxohd"), 0o640)
-	require.NoError(t, err)
-
-	// Should prefer UTxO-HD format
-	found, err := FindLedgerStateFile(dir)
-	require.NoError(t, err)
-	require.Equal(t, statePath, found)
-}
-
-func TestFindLedgerStateFileDBSubdir(t *testing.T) {
-	t.Parallel()
-
-	dir := t.TempDir()
-	ledgerDir := filepath.Join(dir, "db", "ledger")
-	err := os.MkdirAll(ledgerDir, 0o750)
-	require.NoError(t, err)
-
-	lstatePath := filepath.Join(ledgerDir, "55555.lstate")
-	err = os.WriteFile(lstatePath, []byte("data"), 0o640)
-	require.NoError(t, err)
-
-	found, err := FindLedgerStateFile(dir)
-	require.NoError(t, err)
-	require.Equal(t, lstatePath, found)
-}
-
-func TestFindLedgerStateFileUTxOHDHighestSlot(t *testing.T) {
-	t.Parallel()
-
-	dir := t.TempDir()
-
-	// Create two UTxO-HD slot subdirectories with state files
-	for _, slot := range []string{"100", "200"} {
-		slotDir := filepath.Join(dir, "ledger", slot)
-		err := os.MkdirAll(slotDir, 0o750)
-		require.NoError(t, err)
-
-		statePath := filepath.Join(slotDir, "state")
-		err = os.WriteFile(statePath, []byte("data"), 0o640)
-		require.NoError(t, err)
-	}
-
-	// FindLedgerStateFile must return the higher-numbered slot
-	found, err := FindLedgerStateFile(dir)
-	require.NoError(t, err)
-
-	expectedPath := filepath.Join(dir, "ledger", "200", "state")
-	require.Equal(t, expectedPath, found)
-}
-
-func TestFindLedgerStateFileAtOrBefore(t *testing.T) {
-	t.Parallel()
-
-	dir := t.TempDir()
-
-	for _, slot := range []string{"100", "200", "300"} {
-		slotDir := filepath.Join(dir, "ledger", slot)
-		require.NoError(t, os.MkdirAll(slotDir, 0o750))
-		require.NoError(
-			t,
-			os.WriteFile(
-				filepath.Join(slotDir, "state"),
-				[]byte("data"),
-				0o640,
-			),
-		)
-	}
-
-	found, err := FindLedgerStateFileAtOrBefore(dir, 250)
-	require.NoError(t, err)
-	require.Equal(
-		t,
-		filepath.Join(dir, "ledger", "200", "state"),
-		found,
-	)
-}
-
-func TestFindLedgerStateFileAtOrBeforeRejectsVolatileOnlyState(t *testing.T) {
-	t.Parallel()
-
-	dir := t.TempDir()
-	slotDir := filepath.Join(dir, "ledger", "300")
-	require.NoError(t, os.MkdirAll(slotDir, 0o750))
-	require.NoError(
-		t,
-		os.WriteFile(
-			filepath.Join(slotDir, "state"),
-			[]byte("data"),
-			0o640,
-		),
-	)
-
-	_, err := FindLedgerStateFileAtOrBefore(dir, 250)
-	require.ErrorContains(t, err, "at or before slot 250")
-}
-
-func TestFindLedgerStateFileNotFound(t *testing.T) {
-	t.Parallel()
-
-	dir := t.TempDir()
-	_, err := FindLedgerStateFile(dir)
-	require.ErrorIs(t, err, ErrLedgerDirNotFound)
-}
-
-func TestFindUTxOTableFile(t *testing.T) {
-	t.Parallel()
-
-	dir := t.TempDir()
-	tablesDir := filepath.Join(dir, "ledger", "99999", "tables")
-	err := os.MkdirAll(tablesDir, 0o750)
-	require.NoError(t, err)
-
-	tvarPath := filepath.Join(tablesDir, "tvar")
-	err = os.WriteFile(tvarPath, []byte("data"), 0o640)
-	require.NoError(t, err)
-
-	found := FindUTxOTableFile(dir)
-	require.Equal(t, tvarPath, found)
-}
-
-func TestFindUTxOTableFileForState(t *testing.T) {
-	t.Parallel()
-
-	dir := t.TempDir()
-	slotDir := filepath.Join(dir, "ledger", "99999")
-	require.NoError(t, os.MkdirAll(slotDir, 0o750))
-	statePath := filepath.Join(slotDir, "state")
-	require.NoError(t, os.WriteFile(statePath, []byte("state"), 0o640))
-	tablesPath := filepath.Join(slotDir, "tables")
-	require.NoError(t, os.WriteFile(tablesPath, []byte("table"), 0o640))
-
-	require.Equal(t, tablesPath, FindUTxOTableFileForState(statePath))
-	require.Empty(
-		t,
-		FindUTxOTableFileForState(
-			filepath.Join(dir, "ledger", "99999.lstate"),
-		),
-	)
-}
-
-func TestFindUTxOTableFileCurrentTablesFile(t *testing.T) {
-	t.Parallel()
-
-	dir := t.TempDir()
-	slotDir := filepath.Join(dir, "ledger", "99999")
-	err := os.MkdirAll(slotDir, 0o750)
-	require.NoError(t, err)
-
-	tablesPath := filepath.Join(slotDir, "tables")
-	err = os.WriteFile(tablesPath, []byte("data"), 0o640)
-	require.NoError(t, err)
-
-	found := FindUTxOTableFile(dir)
-	require.Equal(t, tablesPath, found)
-}
-
-func TestFindUTxOTableFileNotFound(t *testing.T) {
-	t.Parallel()
-
-	dir := t.TempDir()
-	ledgerDir := filepath.Join(dir, "ledger")
-	err := os.MkdirAll(ledgerDir, 0o750)
-	require.NoError(t, err)
-
-	found := FindUTxOTableFile(dir)
-	require.Empty(t, found)
-}
-
-func TestIsLedgerStateFile(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name     string
-		filename string
-		expected bool
-	}{
-		{"numeric slot", "12345", true},
-		{"checksum file", "12345.checksum", false},
-		{"lock file", "12345.lock", false},
-		{"tmp file", "12345.tmp", false},
-		{"non-numeric", "state", false},
-		{"empty", "", false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			require.Equal(
-				t,
-				tt.expected,
-				isLedgerStateFile(tt.filename),
-			)
-		})
-	}
-}
-
 func TestParseSnapShotsAcceptsTwoElementSnapshots(t *testing.T) {
 	t.Parallel()
 
@@ -471,6 +218,56 @@ func TestParseSnapShotsAcceptsUTxOHDStakeWithPool(t *testing.T) {
 	require.Equal(t, poolHash[:], snapshots.Set.Delegations[credKey])
 	require.Equal(t, uint64(42), snapshots.Go.Stake[credKey])
 	require.Equal(t, poolHash[:], snapshots.Go.Delegations[credKey])
+}
+
+func TestParseSnapShotsAcceptsWrappedSnapshotPositions(t *testing.T) {
+	t.Parallel()
+
+	credHash := toFixed28([]byte("credential hash for wrapped"))
+	poolHash := toFixed28([]byte("pool hash for wrapped"))
+	stakeMap := encodeCredentialMapEntry(
+		t,
+		[]any{uint64(0), credHash[:]},
+		[]any{uint64(42), poolHash[:]},
+	)
+	emptyMap, err := cbor.Encode(map[uint64]uint64{})
+	require.NoError(t, err)
+
+	inner, err := cbor.Encode([]any{
+		cbor.RawMessage(stakeMap),
+		cbor.RawMessage(emptyMap),
+	})
+	require.NoError(t, err)
+	mark, err := cbor.Encode([]any{
+		cbor.RawMessage(inner), uint64(1516), uint64(0),
+	})
+	require.NoError(t, err)
+	set, err := cbor.Encode([]any{cbor.RawMessage(inner), []any{}})
+	require.NoError(t, err)
+	goSnap, err := cbor.Encode([]any{cbor.RawMessage(inner)})
+	require.NoError(t, err)
+
+	data, err := cbor.Encode([]any{
+		cbor.RawMessage(mark),
+		cbor.RawMessage(set),
+		cbor.RawMessage(goSnap),
+		uint64(7),
+	})
+	require.NoError(t, err)
+
+	snapshots, err := ParseSnapShots(data)
+	require.NoError(t, err)
+
+	credKey := hex.EncodeToString(credHash[:])
+	for name, snap := range map[string]ParsedSnapShot{
+		"mark": snapshots.Mark,
+		"set":  snapshots.Set,
+		"go":   snapshots.Go,
+	} {
+		require.Equal(t, uint64(42), snap.Stake[credKey], name)
+		require.Equal(t, poolHash[:], snap.Delegations[credKey], name)
+	}
+	require.Equal(t, uint64(7), snapshots.Fee)
 }
 
 func TestParsePoolParamsMapAcceptsPoolDistrEntry(t *testing.T) {
@@ -829,74 +626,6 @@ func TestParseActivePoolDistributionRejectsMalformedEntry(t *testing.T) {
 	require.ErrorContains(t, err, "expected 2, 3, or 4")
 }
 
-func TestVerifySnapshotDigestMismatch(t *testing.T) {
-	t.Parallel()
-
-	content := []byte("test snapshot content")
-
-	tmpDir := t.TempDir()
-	archivePath := filepath.Join(tmpDir, "test.tar.zst")
-	err := os.WriteFile(archivePath, content, 0o640)
-	require.NoError(t, err)
-
-	err = VerifySnapshotDigest(
-		archivePath,
-		"0000000000000000000000000000000"+
-			"000000000000000000000000000000000",
-	)
-	require.ErrorContains(t, err, "mismatch")
-}
-
-func TestVerifyChecksumFileNoChecksum(t *testing.T) {
-	t.Parallel()
-
-	tmpDir := t.TempDir()
-	lstatePath := filepath.Join(tmpDir, "12345.lstate")
-	err := os.WriteFile(lstatePath, []byte("data"), 0o640)
-	require.NoError(t, err)
-
-	// No .checksum file - should succeed (not an error)
-	err = VerifyChecksumFile(lstatePath)
-	require.NoError(t, err)
-}
-
-func TestVerifyChecksumFileEmptyChecksum(t *testing.T) {
-	t.Parallel()
-
-	tmpDir := t.TempDir()
-	lstatePath := filepath.Join(tmpDir, "12345.lstate")
-	err := os.WriteFile(lstatePath, []byte("data"), 0o640)
-	require.NoError(t, err)
-
-	checksumPath := lstatePath + ".checksum"
-	err = os.WriteFile(checksumPath, []byte("  \n"), 0o640)
-	require.NoError(t, err)
-
-	// Empty checksum - should succeed (skip verification)
-	err = VerifyChecksumFile(lstatePath)
-	require.NoError(t, err)
-}
-
-func TestVerifyChecksumFileMismatch(t *testing.T) {
-	t.Parallel()
-
-	tmpDir := t.TempDir()
-	lstatePath := filepath.Join(tmpDir, "12345.lstate")
-	err := os.WriteFile(lstatePath, []byte("data"), 0o640)
-	require.NoError(t, err)
-
-	checksumPath := lstatePath + ".checksum"
-	err = os.WriteFile(
-		checksumPath,
-		[]byte("00000000"),
-		0o640,
-	)
-	require.NoError(t, err)
-
-	err = VerifyChecksumFile(lstatePath)
-	require.ErrorContains(t, err, "mismatch")
-}
-
 func TestExtractPParamsDataBabbageGovState(t *testing.T) {
 	t.Parallel()
 
@@ -1073,76 +802,6 @@ func testConwayPParams() *lconway.ConwayProtocolParameters {
 	}
 }
 
-func TestVerifyChecksumFileWrongLength(t *testing.T) {
-	t.Parallel()
-
-	tmpDir := t.TempDir()
-	lstatePath := filepath.Join(tmpDir, "12345.lstate")
-	err := os.WriteFile(lstatePath, []byte("data"), 0o640)
-	require.NoError(t, err)
-
-	// Valid hex but wrong length (5 bytes instead of 4)
-	checksumPath := lstatePath + ".checksum"
-	err = os.WriteFile(
-		checksumPath,
-		[]byte("aabbccdd00"),
-		0o640,
-	)
-	require.NoError(t, err)
-
-	err = VerifyChecksumFile(lstatePath)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "expected 8")
-}
-
-func TestVerifyChecksumFileInvalidHex(t *testing.T) {
-	t.Parallel()
-
-	tmpDir := t.TempDir()
-	lstatePath := filepath.Join(tmpDir, "12345.lstate")
-	err := os.WriteFile(lstatePath, []byte("data"), 0o640)
-	require.NoError(t, err)
-
-	// Valid length but invalid hex characters
-	checksumPath := lstatePath + ".checksum"
-	err = os.WriteFile(
-		checksumPath,
-		[]byte("GGGGGGGG"),
-		0o640,
-	)
-	require.NoError(t, err)
-
-	err = VerifyChecksumFile(lstatePath)
-	require.ErrorContains(t, err, "invalid hex")
-}
-
-func TestVerifyChecksumFileValid(t *testing.T) {
-	t.Parallel()
-
-	tmpDir := t.TempDir()
-	lstatePath := filepath.Join(tmpDir, "12345.lstate")
-	content := []byte("test data for crc32")
-	err := os.WriteFile(lstatePath, content, 0o640)
-	require.NoError(t, err)
-
-	// Compute the actual CRC32 for the content
-	h := crc32.NewIEEE()
-	_, err = h.Write(content)
-	require.NoError(t, err)
-	checksum := fmt.Sprintf("%08x", h.Sum32())
-
-	checksumPath := lstatePath + ".checksum"
-	err = os.WriteFile(
-		checksumPath,
-		[]byte(checksum),
-		0o640,
-	)
-	require.NoError(t, err)
-
-	err = VerifyChecksumFile(lstatePath)
-	require.NoError(t, err)
-}
-
 // TestParseSnapshotDataRefusesByronEra pins that a ledger state whose current
 // era is Byron is refused by name. Importing one would start a node inside
 // Byron with no record of the update state that decides its adopted block
@@ -1209,5 +868,83 @@ func TestParseSnapshotDataRefusesPreConwayEras(t *testing.T) {
 				)
 			}
 		}
+	}
+}
+
+// TestParseSnapshotEpochReadsPreConwayStates pins that the epoch of a Shelley
+// through Babbage state is read although the state is refused for import, and
+// that a Byron state and an unreadable one stay refused.
+func TestParseSnapshotEpochReadsPreConwayStates(t *testing.T) {
+	t.Parallel()
+	bound := []any{uint64(0), uint64(0), uint64(0)}
+	header := []any{[]any{}, []any{}}
+	emptyMap := map[uint64]uint64{}
+	nes := []any{uint64(77), emptyMap, emptyMap, []any{uint64(0)}}
+	tip := []any{[]any{uint64(1000), uint64(1), make([]byte, 32)}}
+	eraState := []any{tip, nes, []any{}}
+	for eraIndex := EraShelley; eraIndex < EraConway; eraIndex++ {
+		nested := any([]any{uint64(0), []any{bound, eraState}})
+		flat := []any{[]any{bound, eraState}}
+		for range eraIndex {
+			nested = []any{uint64(1), []any{bound, bound}, nested}
+			flat = append([]any{[]any{bound, bound}}, flat...)
+		}
+		for name, telescope := range map[string]any{
+			"nested": nested, "flat": flat,
+		} {
+			for _, utxoHD := range []bool{false, true} {
+				var outer any = []any{telescope, header}
+				if utxoHD {
+					outer = []any{uint64(1), outer}
+				}
+				data, err := cbor.Encode(outer)
+				require.NoError(t, err)
+				_, err = parseSnapshotData(data)
+				require.ErrorIs(t, err, ErrPreConwaySnapshotUnsupported)
+				epoch, err := ParseSnapshotEpoch(data)
+				require.NoError(
+					t, err, "%s, era %d, UTxO-HD %v", name, eraIndex, utxoHD,
+				)
+				require.Equal(t, uint64(77), epoch)
+			}
+		}
+	}
+
+	byronState := []any{[]any{uint64(5)}, []any{uint64(1)}, uint64(0)}
+	byron, err := cbor.Encode([]any{
+		[]any{uint64(0), []any{bound, byronState}}, header,
+	})
+	require.NoError(t, err)
+	_, err = ParseSnapshotEpoch(byron)
+	require.ErrorIs(t, err, ErrByronSnapshotUnsupported)
+
+	for name, data := range map[string][]byte{
+		"empty":   {},
+		"garbage": {0xff},
+	} {
+		_, err = ParseSnapshotEpoch(data)
+		require.Error(t, err, name)
+	}
+
+	_, err = parseSnapshotEpoch(byron, int64(len(byron)-1))
+	require.ErrorIs(t, err, ErrLedgerStateSnapshotTooLarge)
+
+	// A CBOR null or undefined decodes into a uint64 without error, so
+	// only an explicit check keeps it from reading as epoch 0.
+	for name, epochItem := range map[string]any{
+		"null epoch":      nil,
+		"undefined epoch": cbor.RawMessage{0xf7},
+	} {
+		badNes := []any{epochItem, emptyMap, emptyMap, []any{uint64(0)}}
+		data, err := cbor.Encode([]any{
+			[]any{
+				[]any{bound, bound},
+				[]any{bound, []any{tip, badNes, []any{}}},
+			},
+			header,
+		})
+		require.NoError(t, err)
+		_, err = ParseSnapshotEpoch(data)
+		require.Error(t, err, name)
 	}
 }

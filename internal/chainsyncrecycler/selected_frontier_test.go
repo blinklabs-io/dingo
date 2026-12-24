@@ -32,7 +32,7 @@ func deliveredPlateauPeer(
 	delivered uint64,
 	advertised uint64,
 ) *chainselection.PeerChainTip {
-	tip := chainselection.NewPeerChainTip(connId, testTip(delivered, 50), nil)
+	tip := &chainselection.PeerChainTip{ConnectionId: connId}
 	tip.UpdateTipWithObserved(
 		testTip(advertised, 100),
 		testTip(delivered, 50),

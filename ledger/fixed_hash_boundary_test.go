@@ -161,6 +161,7 @@ func TestQueryLedgerPeerSnapshotRejectsMalformedActivePoolKey(t *testing.T) {
 		&olocalstatequery.ShelleyGetLedgerPeerSnapshotQuery{
 			PeerKind: olocalstatequery.LedgerPeerKindAll,
 		},
+		QueryPoint{},
 		nil,
 	)
 	require.Error(t, err)

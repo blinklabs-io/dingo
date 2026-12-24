@@ -152,11 +152,10 @@ func adaptiveTestTip(n uint64) ochainsync.Tip {
 	}
 }
 
-// The embedded musashi configuration names PraosMode, which leaves the
-// selector in Praos selection for its whole life. The caught-up judgement
-// must still follow the sync state: a producer syncing from genesis, or
-// catching up after downtime, is not caught up and does not sample
-// announcements whose votes it never saw.
+// A configuration that names PraosMode leaves the selector in Praos selection
+// for its whole life. The caught-up judgement must still follow the sync
+// state: a producer syncing from genesis, or catching up after downtime, is
+// not caught up and does not sample announcements whose votes it never saw.
 func TestLeiosAdaptiveCaughtUpFollowsSyncInPraosMode(t *testing.T) {
 	t.Parallel()
 	cardanoCfg, err := cardano.NewCardanoNodeConfigFromEmbedFS(
@@ -168,6 +167,7 @@ func TestLeiosAdaptiveCaughtUpFollowsSyncInPraosMode(t *testing.T) {
 		WithCardanoNodeConfig(cardanoCfg),
 	)}).leiosAdaptiveEbConfig()
 	require.True(t, enabled, "musashi ships with the section enabled")
+	cardanoCfg.ConsensusMode = "PraosMode"
 	require.True(t, cardanoCfg.PraosConsensusMode())
 
 	n := &Node{config: NewConfig(
@@ -188,7 +188,6 @@ func TestLeiosAdaptiveCaughtUpFollowsSyncInPraosMode(t *testing.T) {
 	cfg := n.buildChainSelectorConfig(10, genesisMode, 0)
 	cfg.DisableEventSubscriptions = true
 	cfg.MaxCaughtUpAge = 50 * time.Millisecond
-	cfg.RandomBonus = func(time.Duration) time.Duration { return 0 }
 	cfg.SlotTime = func(slot uint64) (time.Time, error) {
 		return start.Add(time.Duration(slot) * time.Second), nil
 	}

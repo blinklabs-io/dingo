@@ -20,6 +20,8 @@ import (
 	"net"
 	"strconv"
 	"testing"
+	"testing/cryptotest"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/peergov"
@@ -370,15 +372,9 @@ func loadShareTopology(
 	pg.LoadTopologyConfig(cfg)
 }
 
-// newSaltedShareRequestFixture returns an Ouroboros whose peer governor holds
-// the given sharable local roots plus one unsharable local root, with an
-// injected clock and salt source so rotation is deterministic.
-func newSaltedShareRequestFixture(
-	t *testing.T,
-	sharable []string,
-	clock *time.Time,
-	salts *[][16]byte,
-) *Ouroboros {
+// newShareRequestFixture returns an Ouroboros with the given sharable local
+// roots and one unsharable local root.
+func newShareRequestFixture(t *testing.T, sharable []string) *Ouroboros {
 	t.Helper()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	peerGov := peergov.NewPeerGovernor(peergov.PeerGovernorConfig{
@@ -387,13 +383,6 @@ func newSaltedShareRequestFixture(
 	loadShareTopology(t, peerGov, sharable, []string{"10.0.0.1:3001"})
 	o := newOuroboros(OuroborosConfig{Logger: logger})
 	o.peerGov = peerGov
-	o.peerShareSalt.now = func() time.Time { return *clock }
-	next := 0
-	o.peerShareSalt.newSalt = func() [16]byte {
-		salt := (*salts)[next%len(*salts)]
-		next++
-		return salt
-	}
 	return o
 }
 
@@ -428,9 +417,7 @@ func manyPeerAddrs(n int) []string {
 
 func TestPeerSharingShareRequestCapsReply(t *testing.T) {
 	t.Parallel()
-	clock := time.Unix(1_000_000, 0)
-	salts := [][16]byte{{1}}
-	o := newSaltedShareRequestFixture(t, manyPeerAddrs(25), &clock, &salts)
+	o := newShareRequestFixture(t, manyPeerAddrs(25))
 	for _, amount := range []int{10, 11, 25, 1000} {
 		require.Len(
 			t,
@@ -444,68 +431,64 @@ func TestPeerSharingShareRequestCapsReply(t *testing.T) {
 }
 
 func TestPeerSharingShareRequestRotatesWithSalt(t *testing.T) {
-	t.Parallel()
-	clock := time.Unix(1_000_000, 0)
-	salts := [][16]byte{{1}, {2}}
-	o := newSaltedShareRequestFixture(t, manyPeerAddrs(40), &clock, &salts)
-	first := shareRequestAddrs(t, o, 10)
-	require.Len(t, first, 10)
+	cryptotest.SetGlobalRandom(t, 1)
+	synctest.Test(t, func(t *testing.T) {
+		o := newShareRequestFixture(t, manyPeerAddrs(40))
+		first := shareRequestAddrs(t, o, 10)
+		require.Len(t, first, 10)
 
-	// Just inside the window the salt must not change.
-	clock = clock.Add(peerShareStickyTime - time.Second)
-	require.Equal(t, first, shareRequestAddrs(t, o, 10))
+		time.Sleep(peerShareStickyTime - time.Second)
+		require.Equal(t, first, shareRequestAddrs(t, o, 10))
 
-	// At the window boundary the salt rotates and so does the subset.
-	clock = clock.Add(time.Second)
-	rotated := shareRequestAddrs(t, o, 10)
-	require.Len(t, rotated, 10)
-	require.NotEqual(
-		t,
-		first,
-		rotated,
-		"selection must change after the salt window ends",
-	)
+		time.Sleep(time.Second)
+		rotated := shareRequestAddrs(t, o, 10)
+		require.Len(t, rotated, 10)
+		require.NotEqual(
+			t, first, rotated, "selection must change when the salt window ends",
+		)
+	})
 }
 
 func TestPeerSharingShareRequestStableWithinWindow(t *testing.T) {
-	t.Parallel()
-	clock := time.Unix(1_000_000, 0)
-	salts := [][16]byte{{7}, {8}}
-	o := newSaltedShareRequestFixture(t, manyPeerAddrs(40), &clock, &salts)
-	first := shareRequestAddrs(t, o, 10)
-	for i := range 5 {
-		clock = clock.Add(100 * time.Second)
-		require.Equal(
-			t,
-			first,
-			shareRequestAddrs(t, o, 10),
-			"request %d inside one window",
-			i,
-		)
-	}
+	cryptotest.SetGlobalRandom(t, 2)
+	synctest.Test(t, func(t *testing.T) {
+		o := newShareRequestFixture(t, manyPeerAddrs(40))
+		first := shareRequestAddrs(t, o, 10)
+		for i := range 5 {
+			time.Sleep(100 * time.Second)
+			require.Equal(
+				t,
+				first,
+				shareRequestAddrs(t, o, 10),
+				"request %d inside one window", i,
+			)
+		}
+	})
 }
 
 func TestPeerSharingShareRequestOnlySharablePeers(t *testing.T) {
-	t.Parallel()
-	clock := time.Unix(1_000_000, 0)
-	salts := [][16]byte{{3}, {4}, {5}}
-	sharable := manyPeerAddrs(12)
-	o := newSaltedShareRequestFixture(t, sharable, &clock, &salts)
-	allowed := make(map[string]bool, len(sharable))
-	for _, a := range sharable {
-		allowed[a] = true
-	}
-	for range 3 {
-		got := shareRequestAddrs(t, o, 10)
-		require.Len(t, got, 10)
-		seen := make(map[string]bool, len(got))
-		for _, a := range got {
-			require.True(t, allowed[a], "unsharable or unknown peer %s", a)
-			require.False(t, seen[a], "duplicate peer %s", a)
-			seen[a] = true
+	cryptotest.SetGlobalRandom(t, 3)
+	synctest.Test(t, func(t *testing.T) {
+		sharable := manyPeerAddrs(12)
+		o := newShareRequestFixture(t, sharable)
+		allowed := make(map[string]bool, len(sharable))
+		for _, a := range sharable {
+			allowed[a] = true
 		}
-		clock = clock.Add(peerShareStickyTime)
-	}
+		for window := range 3 {
+			if window > 0 {
+				time.Sleep(peerShareStickyTime)
+			}
+			got := shareRequestAddrs(t, o, 10)
+			require.Len(t, got, 10)
+			seen := make(map[string]bool, len(got))
+			for _, a := range got {
+				require.True(t, allowed[a], "unsharable or unknown peer %s", a)
+				require.False(t, seen[a], "duplicate peer %s", a)
+				seen[a] = true
+			}
+		}
+	})
 }
 
 func TestPeerSharingShareRequestSkipsUnverifiedGossipPeers(t *testing.T) {

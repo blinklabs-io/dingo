@@ -35,6 +35,7 @@ func TestPeerHeaderAncestryUnavailableForDiscardedAncestor(t *testing.T) {
 		return f.ls.verifyPeerForkTargetEpochAncestors(
 			context.Background(), ouroboros.ConnectionId{}, headers,
 			f.ls.currentEpoch, f.ls.currentEpoch.Nonce, snapshot,
+			f.ls.loadTipSnapshot().currentTip.Point,
 		)
 	}
 	require.NoError(t, verify())

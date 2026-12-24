@@ -21,8 +21,13 @@ import (
 
 	lifecyclev1alpha1 "github.com/blinklabs-io/bark/proto/v1alpha1/lifecycle"
 	"github.com/blinklabs-io/dingo/bark"
+	"github.com/blinklabs-io/dingo/chain"
+	"github.com/blinklabs-io/dingo/config/cardano"
+	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/event"
 	internalconfig "github.com/blinklabs-io/dingo/internal/config"
+	"github.com/blinklabs-io/dingo/internal/test/dbtest"
+	"github.com/blinklabs-io/dingo/internal/test/livesettest"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/ledger"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
@@ -255,11 +260,26 @@ func TestLifecycleStatusReportsLedgerTip(t *testing.T) {
 	t.Parallel()
 
 	hash := []byte{0xde, 0xad, 0xbe, 0xef}
-	ls := &ledger.LedgerState{}
-	ls.SetTipForTesting(ochainsync.Tip{
+	db, err := dbtest.NewDatabase(t, &database.Config{})
+	require.NoError(t, err)
+	manager, err := chain.NewManager(t.Context(), db, nil)
+	require.NoError(t, err)
+	nodeConfig, err := cardano.NewCardanoNodeConfigFromEmbedFS(
+		cardano.EmbeddedConfigFS, cardano.EmbeddedConfigPath("preview"),
+	)
+	require.NoError(t, err)
+	ls, err := ledger.NewLedgerState(ledger.LedgerStateConfig{
+		Database:          db,
+		UtxoSet:           livesettest.OpenLedgerDB(t, db),
+		ChainManager:      manager,
+		CardanoNodeConfig: nodeConfig,
+	})
+	require.NoError(t, err)
+	require.NoError(t, db.SetTip(ochainsync.Tip{
 		Point:       ocommon.NewPoint(4242, hash),
 		BlockNumber: 17,
-	})
+	}, nil))
+	require.NoError(t, ls.PrepareEpochCacheForStartup(t.Context()))
 	n := newRemoteLifecycleTestNode(t)
 	n.ledgerState = ls
 

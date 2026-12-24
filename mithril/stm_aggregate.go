@@ -209,13 +209,22 @@ func encodeSTMAggregateVerificationKey(
 	return hex.EncodeToString(raw)
 }
 
-func encodeSTMSingleSignature(sig stmSingleSignature) []byte {
+func encodeSTMSingleSignature(sig STMSingleSignature) []byte {
 	raw := binary.BigEndian.AppendUint64(nil, uint64(len(sig.Indexes)))
 	for _, idx := range sig.Indexes {
 		raw = binary.BigEndian.AppendUint64(raw, idx)
 	}
 	raw = append(raw, sig.Sigma...)
-	return binary.BigEndian.AppendUint64(raw, sig.SignerIndex)
+	raw = binary.BigEndian.AppendUint64(raw, sig.SignerIndex)
+	if sig.Snark == nil {
+		return raw
+	}
+	// The SNARK part follows the signer index: the Schnorr signature, a zero
+	// count of lottery indexes (the aggregator sets them) and the signer's
+	// position in the SNARK registration.
+	raw = append(raw, sig.Snark.Signature...)
+	raw = binary.BigEndian.AppendUint64(raw, 0)
+	return binary.BigEndian.AppendUint64(raw, sig.Snark.SignerIndex)
 }
 
 // encodeSTMAggregateSignature is the inverse of
@@ -269,7 +278,7 @@ func verifySTMSingleSignature(
 	avk *stmAggregateVerificationKey,
 	params ProtocolParameters,
 	party stmClosedRegistrationEntry,
-	sig *stmSingleSignature,
+	sig *STMSingleSignature,
 ) error {
 	if len(sig.Indexes) == 0 {
 		return errors.New("signature claims no lottery indices")
@@ -311,9 +320,9 @@ func verifySTMSingleSignature(
 // trimmed to the indices they were chosen for, ordered by signer index. It
 // fails when the signatures cover fewer than k distinct indices.
 func selectSTMSignatures(
-	sigs []stmSingleSignature,
+	sigs []STMSingleSignature,
 	k uint64,
-) ([]stmSingleSignature, error) {
+) ([]STMSingleSignature, error) {
 	best := make(map[uint64]int)
 	for i, s := range sigs {
 		for _, index := range s.Indexes {
@@ -337,13 +346,13 @@ func selectSTMSignatures(
 	for _, index := range indices[:k] {
 		chosen[best[index]] = append(chosen[best[index]], index)
 	}
-	out := make([]stmSingleSignature, 0, len(chosen))
+	out := make([]STMSingleSignature, 0, len(chosen))
 	for i, idx := range chosen {
 		trimmed := sigs[i]
 		trimmed.Indexes = idx
 		out = append(out, trimmed)
 	}
-	slices.SortFunc(out, func(a, b stmSingleSignature) int {
+	slices.SortFunc(out, func(a, b STMSingleSignature) int {
 		switch {
 		case a.SignerIndex < b.SignerIndex:
 			return -1

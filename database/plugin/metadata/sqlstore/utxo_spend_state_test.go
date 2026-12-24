@@ -228,23 +228,3 @@ func TestUtxoSpendStateKeepsSeparateReadPool(t *testing.T) {
 	require.NotNil(t, state)
 	require.Zero(t, state.DeletedSlot)
 }
-
-func TestUtxoSpendStateKeepsNullableSlotSemantics(t *testing.T) {
-	t.Parallel()
-	store := newMigratedSQLiteStore(t)
-	seedUtxoLookupRows(t, store, 1)
-	id := benchmarkUtxoTxID(0)
-	_, err := store.writeDB.Exec(
-		"UPDATE utxo SET deleted_slot = NULL WHERE tx_id = (SELECT id FROM \"transaction\" WHERE hash = ?)",
-		id,
-	)
-	require.NoError(t, err)
-	full, err := store.GetUtxoIncludingSpent(id, 0, nil)
-	require.NoError(t, err)
-	require.NotNil(t, full)
-	state, err := store.GetUtxoSpendState(id, 0, nil)
-	require.NoError(t, err)
-	require.NotNil(t, state)
-	require.Equal(t, full.DeletedSlot, state.DeletedSlot)
-	require.Equal(t, full.SpentAtTxHash, state.SpentAtTxHash)
-}

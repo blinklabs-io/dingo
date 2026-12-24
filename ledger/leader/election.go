@@ -23,6 +23,7 @@ import (
 	"log/slog"
 	"math/big"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	nodeconsensus "github.com/blinklabs-io/dingo/consensus"
@@ -299,6 +300,13 @@ type Election struct {
 	obsMu sync.Mutex
 	obs   slotObservation
 
+	// gaugeMu serializes setting the schedule gauges and takes nothing but
+	// gaugeVersion while held. gaugeVersion changes whenever a publisher's
+	// reading of what the gauges show can have gone stale: a slot reading, a
+	// cached schedule or an epoch transition.
+	gaugeMu      sync.Mutex
+	gaugeVersion atomic.Uint64
+
 	// wg owns only the worker loops. The cancellation coordinator joins
 	// them before closing lifecycleDone; it must never join itself. Start
 	// cannot reuse this group until the previous generation has drained.
@@ -403,12 +411,6 @@ func (e *Election) SetPromRegistry(reg prometheus.Registerer) {
 // slot-aligned loop without delay. The next epoch is queued later, once the
 // ledger reports that its nonce has reached the stability cutoff.
 func (e *Election) Start(ctx context.Context) error {
-	return e.start(ctx, nil)
-}
-
-// start accepts a test scheduling hook after generation completion, before
-// reacquiring the lifecycle mutex. Production callers always pass nil.
-func (e *Election) start(ctx context.Context, afterWait func()) error {
 	e.mu.Lock()
 	for e.lifecycleDone != nil {
 		if e.running && e.lifecycleCtx.Err() == nil {
@@ -419,13 +421,12 @@ func (e *Election) start(ctx context.Context, afterWait func()) error {
 		e.mu.Unlock()
 		select {
 		case <-done:
-			if afterWait != nil {
-				afterWait()
-			}
 		case <-ctx.Done():
 			return ctx.Err()
 		}
 		e.mu.Lock()
+		// Cancellation while waiting still applies if another caller
+		// has installed a replacement generation in the meantime.
 		if err := ctx.Err(); err != nil {
 			e.mu.Unlock()
 			return err
@@ -623,6 +624,9 @@ func (e *Election) epochTransitionLoop(
 			"component", "leader",
 			"new_epoch", epochEvent.NewEpoch,
 		)
+		// The provider's epoch changed before this event arrived, so a
+		// publisher still holding the old epoch must not set its gauges.
+		e.gaugeVersion.Add(1)
 		e.invalidateTachysSchedules()
 		if err := e.RefreshScheduleForEpoch(
 			ctx,
@@ -1359,6 +1363,7 @@ func (e *Election) cacheSchedule(
 		return false
 	}
 	e.schedules[epoch] = schedule
+	e.gaugeVersion.Add(1)
 
 	// Prune old schedules to bound memory usage
 	for ep := range e.schedules {
@@ -1458,15 +1463,17 @@ func (e *Election) ScheduleForEpoch(epoch uint64) *Schedule {
 // NextLeaderSlot returns the next slot where this pool is leader, starting from
 // the given slot. Returns 0 and false if no leader slot is found.
 func (e *Election) NextLeaderSlot(fromSlot uint64) (uint64, bool) {
+	// The provider is outside this package, so it is asked before e.mu is
+	// held, and a slow one delays no schedule reader or writer.
+	epoch, err := e.epochProvider.EpochForSlot(fromSlot)
+	if err != nil {
+		return 0, false
+	}
+
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
 	if e.schedules == nil {
-		return 0, false
-	}
-
-	epoch, err := e.epochProvider.EpochForSlot(fromSlot)
-	if err != nil {
 		return 0, false
 	}
 	schedule := e.schedules[epoch]

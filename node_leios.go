@@ -136,20 +136,31 @@ func (a *leiosKeyProviderAdapter) GetLeiosKeys(
 	)
 }
 
-// leiosCommitteeParamsAdapter adapts the historical Dijkstra parameters in
-// LedgerState's metadata store to leios.CommitteeParamsProvider.
+// leiosCommitteeParamsAdapter adapts the Dijkstra parameters in LedgerState's
+// metadata store to leios.CommitteeParamsProvider. The committee size is read
+// at the snapshot epoch and the quorum threshold at the certificate epoch.
 type leiosCommitteeParamsAdapter struct {
 	ledgerState *ledger.LedgerState
 }
 
-func (a *leiosCommitteeParamsAdapter) LeiosCommitteeParameters(
+func (a *leiosCommitteeParamsAdapter) LeiosCommitteeSize(
 	snapshotEpoch uint64,
-) (uint16, *big.Rat, error) {
+) (uint16, error) {
 	pparams, err := a.dijkstraPParams(snapshotEpoch)
 	if err != nil {
-		return 0, nil, err
+		return 0, err
 	}
-	return leiosCommitteeParamsFromPParams(pparams)
+	return leiosCommitteeSizeFromPParams(pparams)
+}
+
+func (a *leiosCommitteeParamsAdapter) LeiosQuorumThreshold(
+	epoch uint64,
+) (*big.Rat, error) {
+	pparams, err := a.dijkstraPParams(epoch)
+	if err != nil {
+		return nil, err
+	}
+	return leiosQuorumThresholdFromPParams(pparams)
 }
 
 func (a *leiosCommitteeParamsAdapter) LeiosVotingParameters(
@@ -287,28 +298,38 @@ func leiosDijkstraPParamsForEpoch(
 	return dijkstraPParams, nil
 }
 
-// leiosCommitteeParamsFromPParams extracts the Dijkstra committee size and
-// quorum threshold. These consensus values must be present in the historical
-// parameters captured for the committee's mark snapshot.
-func leiosCommitteeParamsFromPParams(
+// leiosCommitteeSizeFromPParams extracts the Dijkstra committee size, which
+// must be present in the historical parameters captured for the committee's
+// mark snapshot.
+func leiosCommitteeSizeFromPParams(
 	dijkstraPParams *gdijkstra.DijkstraProtocolParameters,
-) (uint16, *big.Rat, error) {
+) (uint16, error) {
 	if dijkstraPParams == nil {
-		return 0, nil, errors.New("nil Dijkstra protocol parameters")
+		return 0, errors.New("nil Dijkstra protocol parameters")
 	}
-	committeeSize := dijkstraPParams.LeiosCommitteeSize
-	if committeeSize == 0 {
-		return 0, nil, errors.New("leios committee size is zero")
+	if dijkstraPParams.LeiosCommitteeSize == 0 {
+		return 0, errors.New("leios committee size is zero")
+	}
+	return dijkstraPParams.LeiosCommitteeSize, nil
+}
+
+// leiosQuorumThresholdFromPParams extracts the Dijkstra quorum stake
+// threshold from the parameters in force in the epoch it is applied to.
+func leiosQuorumThresholdFromPParams(
+	dijkstraPParams *gdijkstra.DijkstraProtocolParameters,
+) (*big.Rat, error) {
+	if dijkstraPParams == nil {
+		return nil, errors.New("nil Dijkstra protocol parameters")
 	}
 	if dijkstraPParams.LeiosQuorumStakeThreshold == nil ||
 		dijkstraPParams.LeiosQuorumStakeThreshold.Rat == nil {
-		return 0, nil, errors.New("leios quorum stake threshold is missing")
+		return nil, errors.New("leios quorum stake threshold is missing")
 	}
 	tau := dijkstraPParams.LeiosQuorumStakeThreshold.Rat
 	if tau.Sign() < 0 || tau.Cmp(big.NewRat(1, 1)) > 0 {
-		return 0, nil, leios.ErrInvalidQuorumStakeThreshold
+		return nil, leios.ErrInvalidQuorumStakeThreshold
 	}
-	return committeeSize, new(big.Rat).Set(tau), nil
+	return new(big.Rat).Set(tau), nil
 }
 
 // initLeiosVoteManager builds and starts the Leios vote manager and wires
@@ -323,10 +344,15 @@ func (n *Node) initLeiosVoteManager(ctx context.Context) error {
 	paramsAdapter := &leiosCommitteeParamsAdapter{
 		ledgerState: n.ledgerState,
 	}
+	signingState, err := n.newLeiosSigningState(ctx)
+	if err != nil {
+		return fmt.Errorf("configure leios signing state: %w", err)
+	}
 	mgr, err := leios.NewVoteManager(leios.VoteManagerConfig{
-		Logger:        n.config.logger,
-		EventBus:      n.eventBus,
-		StakeProvider: stakeAdapter,
+		LocalVoteSafety: signingState,
+		Logger:          n.config.logger,
+		EventBus:        n.eventBus,
+		StakeProvider:   stakeAdapter,
 		KeyProvider: &leiosKeyProviderAdapter{
 			ledgerState: n.ledgerState,
 		},

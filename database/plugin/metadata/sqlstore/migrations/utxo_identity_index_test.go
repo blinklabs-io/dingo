@@ -57,7 +57,6 @@ func TestUtxoIdentityIndexesMatchDeferredShape(t *testing.T) {
 		require.Equal(t, want.Table, index.table, index.name)
 		require.Equal(t, want.Columns, index.columns, index.name)
 		require.Equal(t, want.Where, index.where, index.name)
-		require.Equal(t, want.MySQLColumns, index.mysqlColumns, index.name)
 	}
 	require.NotZero(t, matched)
 }

@@ -34,6 +34,7 @@ import (
 	"github.com/blinklabs-io/dingo/internal/test/conformance"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/gouroboros/cbor"
+	"github.com/blinklabs-io/gouroboros/ledger/alonzo"
 	"github.com/blinklabs-io/gouroboros/ledger/babbage"
 	"github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
@@ -472,7 +473,9 @@ func runFixture(
 		)
 	}
 	provider := conformance.NewDingoStateProvider(manager)
-	provider.SetForecastHorizon(fixture.Point.Slot, eraHistory.StabilityWindow)
+	provider.SetForecastHorizon(
+		forecastHorizon(eraHistory, fixture.Point.Slot),
+	)
 	validationErr := eras.ValidateTxConway(
 		tx,
 		fixture.Point.Slot,
@@ -491,11 +494,31 @@ func runFixture(
 			err,
 		)
 	}
-	if predicate := unregisteredDelegationPredicate(tx, provider, validationErr); validationErr != nil &&
+	return scoreRejection(id, expected, tx, provider, validationErr)
+}
+
+// scoreRejection scores the ledger's verdict on a fixture transaction against
+// the predicate NDC expects.
+func scoreRejection(
+	id string,
+	expected expectedDoc,
+	tx common.Transaction,
+	state common.LedgerState,
+	validationErr error,
+) (CaseOutcome, *Failure, error) {
+	if predicate := unregisteredDelegationPredicate(tx, state, validationErr); validationErr != nil &&
 		predicate != "" {
 		outcome := CaseOutcome{ID: id, Result: predicate}
 		if predicate == expected.Predicate {
 			return outcome, nil, nil
+		}
+		// The delegation failure is one of several the ledger can raise
+		// together; another of them may be the one NDC expects.
+		if expected.Predicate != "" && (slices.Contains(
+			rulePredicates(tx, state, validationErr),
+			expected.Predicate,
+		) || predicateMatches(validationErr, expected)) {
+			return CaseOutcome{ID: id, Result: expected.Predicate}, nil, nil
 		}
 		_, failure, err := mismatch(
 			id,
@@ -508,15 +531,21 @@ func runFixture(
 		if validationErr == nil {
 			return CaseOutcome{ID: id, Result: "pass"}, nil, nil
 		}
-		return mismatch(id, expected, "rejected: "+validationErr.Error())
+		return rejectionMismatch(id, expected, validationErr)
 	}
 	if validationErr == nil {
 		return mismatch(id, expected, "transaction accepted")
 	}
+	if slices.Contains(
+		rulePredicates(tx, state, validationErr),
+		expected.Predicate,
+	) {
+		return CaseOutcome{ID: id, Result: expected.Predicate}, nil, nil
+	}
 	if predicateMatches(validationErr, expected) {
 		return CaseOutcome{ID: id, Result: expected.Predicate}, nil, nil
 	}
-	return mismatch(id, expected, "rejected: "+validationErr.Error())
+	return rejectionMismatch(id, expected, validationErr)
 }
 
 // applyFixtureReferenceScriptLimit applies the configurable limit carried by
@@ -602,6 +631,233 @@ func unregisteredDelegationPredicate(
 		}
 	}
 	return ""
+}
+
+// typedRulePredicates names the predicate that NDC lists for a rule failure
+// the ledger reports by error type alone.
+var typedRulePredicates = []struct {
+	predicate string
+	raised    func(error) bool
+}{
+	{"MaxTxSizeUTxO", isErrorType[shelley.MaxTxSizeUtxoError]},
+	{"ExUnitsTooBigUTxO", isErrorType[alonzo.ExUnitsTooBigUtxoError]},
+	{
+		"ProposalProceduresFieldNotSupported",
+		isErrorType[conway.ProposalProceduresWithPlutusV1V2Error],
+	},
+	{
+		"TreasuryDonationFieldNotSupported",
+		isErrorType[conway.TreasuryDonationWithPlutusV1V2Error],
+	},
+	{
+		"VotingProceduresFieldNotSupported",
+		isErrorType[conway.VotingProceduresWithPlutusV1V2Error],
+	},
+	{
+		"CurrentTreasuryFieldNotSupported",
+		isErrorType[conway.CurrentTreasuryValueWithPlutusV1V2Error],
+	},
+	{
+		"InlineDatumsNotSupported",
+		isErrorType[common.InlineDatumsNotSupportedError],
+	},
+	{"PPViewHashesDontMatch", isErrorType[common.ScriptDataHashMismatchError]},
+	{"PPViewHashesDontMatch", isErrorType[common.MissingScriptDataHashError]},
+	{
+		"PPViewHashesDontMatch",
+		isErrorType[common.ExtraneousScriptDataHashError],
+	},
+	{"MissingRedeemers", isErrorType[common.MissingRedeemerForScriptError]},
+	{"ExtraRedeemers", isErrorType[common.ExtraRedeemerError]},
+	{"ExtraRedeemers", isErrorType[common.ExtraneousRedeemerError]},
+	{
+		"NotAllowedSupplementalDatums",
+		isErrorType[common.NotAllowedSupplementalDatumsError],
+	},
+	{
+		"ScriptWitnessNotValidatingUTXOW",
+		isErrorType[conway.NativeScriptFailedError],
+	},
+	{"MissingCostModel", isErrorType[common.MissingCostModelError]},
+	{
+		"MalformedProposal",
+		isErrorType[conway.ProtocolParameterUpdateEmptyError],
+	},
+	{
+		"MalformedProposal",
+		isErrorType[conway.ProtocolParameterUpdateFieldZeroError],
+	},
+	{"MalformedProposal", isErrorType[conway.MalformedGovActionError]},
+	{
+		"ExpirationEpochTooSmall",
+		isErrorType[conway.CommitteeMemberAlreadyExpiredError],
+	},
+	{
+		"ConflictingCommitteeUpdate",
+		isErrorType[conway.ConflictingCommitteeUpdateError],
+	},
+	{
+		"ProposalDepositIncorrect",
+		isErrorType[conway.ProposalDepositIncorrectError],
+	},
+	{
+		"PoolMetadataHashTooBig",
+		isErrorType[shelley.PoolMetadataHashTooBigError],
+	},
+}
+
+func isErrorType[T error](err error) bool {
+	_, ok := errors.AsType[T](err)
+	return ok
+}
+
+// rulePredicates returns every predicate NDC lists for the rule failures in
+// err. The ledger raises several failures for one transaction, and the
+// scenario scores a report that names the expected one among them.
+//
+// Where the ledger has one error for rules NDC lists apart, the transaction
+// and ledger state decide which rule the error reports.
+func rulePredicates(
+	tx common.Transaction,
+	state common.LedgerState,
+	err error,
+) []string {
+	var predicates []string
+	for _, rule := range typedRulePredicates {
+		if rule.raised(err) {
+			predicates = append(predicates, rule.predicate)
+		}
+	}
+	predicates = append(predicates, depositPredicates(err)...)
+	// One error covers a Plutus V1/V2 script input with no datum hash and
+	// one whose datum hash has no witness datum.
+	if datumErr, ok := errors.AsType[common.MissingDatumForSpendingScriptError](err); ok {
+		predicates = append(predicates, missingDatumPredicate(state, datumErr))
+	}
+	// One error covers a return account and a treasury withdrawal account on
+	// the wrong network.
+	if networkErr, ok := errors.AsType[conway.WrongNetworkProposalAddressError](err); ok {
+		predicates = append(
+			predicates,
+			proposalNetworkPredicates(tx, networkErr)...)
+	}
+	return predicates
+}
+
+// depositPredicates names the predicate of every deposit and refund failure
+// in err. The ledger raises one deposit error for every registration
+// certificate and one refund error for every deregistration; NDC lists a
+// predicate for DRep certificates and one for the rest, and none for refunds:
+// an incorrect refund is the deposit predicate of the certificate's kind.
+func depositPredicates(err error) []string {
+	deposits := allErrorsAs[conway.CertificateDepositIncorrectError](err)
+	refunds := allErrorsAs[conway.CertificateRefundIncorrectError](err)
+	predicates := make([]string, 0, len(deposits)+len(refunds))
+	for _, depositErr := range deposits {
+		predicates = append(predicates, depositPredicate(
+			depositErr.CertificateType == common.CertificateTypeRegistrationDrep,
+		))
+	}
+	for _, refundErr := range refunds {
+		predicates = append(predicates, depositPredicate(
+			refundErr.CertificateType == common.CertificateTypeDeregistrationDrep,
+		))
+	}
+	return predicates
+}
+
+func depositPredicate(drep bool) string {
+	if drep {
+		return "IncorrectDepositDRep"
+	}
+	return "IncorrectDepositDELEG"
+}
+
+// allErrorsAs returns every error of type T in err's tree, where errors.As
+// stops at the first.
+func allErrorsAs[T error](err error) []T {
+	var found []T
+	var walk func(error)
+	walk = func(err error) {
+		if err == nil {
+			return
+		}
+		if value, ok := err.(T); ok { //nolint:errorlint // walks the whole tree; errors.As stops at the first match
+			found = append(found, value)
+		}
+		switch wrapped := err.(type) { //nolint:errorlint // walks the whole tree; errors.As stops at the first match
+		case interface{ Unwrap() []error }:
+			for _, inner := range wrapped.Unwrap() {
+				walk(inner)
+			}
+		case interface{ Unwrap() error }:
+			walk(wrapped.Unwrap())
+		}
+	}
+	walk(err)
+	return found
+}
+
+// rejectionMismatch is mismatch for a ledger rejection. A deposit or refund
+// failure is named by its certificate type, which the message pattern for the
+// stake credential predicate also matched for DRep certificates.
+func rejectionMismatch(
+	id string,
+	expected expectedDoc,
+	validationErr error,
+) (CaseOutcome, *Failure, error) {
+	outcome, failure, err := mismatch(
+		id,
+		expected,
+		"rejected: "+validationErr.Error(),
+	)
+	if err != nil {
+		return outcome, failure, err
+	}
+	if predicates := depositPredicates(validationErr); len(predicates) > 0 {
+		outcome.Result = predicates[0]
+	}
+	return outcome, failure, nil
+}
+
+func missingDatumPredicate(
+	state common.LedgerState,
+	err common.MissingDatumForSpendingScriptError,
+) string {
+	utxo, lookupErr := state.UtxoById(err.Input)
+	if lookupErr == nil && utxo.Output != nil &&
+		utxo.Output.Datum() == nil && utxo.Output.DatumHash() == nil {
+		return "UnspendableUTxONoDatumHash"
+	}
+	return "MissingRequiredDatums"
+}
+
+func proposalNetworkPredicates(
+	tx common.Transaction,
+	err conway.WrongNetworkProposalAddressError,
+) []string {
+	var predicates []string
+	for _, proposal := range tx.ProposalProcedures() {
+		if proposal.RewardAccount().NetworkId() != err.NetId {
+			predicates = append(
+				predicates,
+				"ProposalProcedureNetworkIdMismatch",
+			)
+		}
+		action, ok := proposal.GovAction().(*common.TreasuryWithdrawalGovAction)
+		if !ok || action == nil {
+			continue
+		}
+		for account := range action.Withdrawals {
+			if account.NetworkId() != err.NetId {
+				predicates = append(
+					predicates,
+					"TreasuryWithdrawalsNetworkIdMismatch",
+				)
+			}
+		}
+	}
+	return predicates
 }
 
 func transactionFailsToDecode(transactionCBOR []byte) bool {
@@ -788,19 +1044,19 @@ var ledgerPredicateErrorPatterns = map[string][]string{
 	"FeeTooSmallUTxO": {
 		"less than the calculated minimum fee",
 	},
-	"IncorrectDepositDELEG": {
-		"incorrect deposit for certificate type",
-	},
-	// The ledger reports one deposit error for every registration
-	// certificate. NDC names the DRep registration (certificate type 16)
-	// separately, and the longer pattern wins over the generic one above.
-	"IncorrectDepositDRep": {
-		"incorrect deposit for certificate type 16:",
-	},
 	"IncorrectTotalCollateralField": {
 		"incorrect total collateral field",
 	},
-	"InputSetEmptyUTxO":      {"input set empty"},
+	"ByronTxOutInContext": {
+		"cannot represent a Byron TxOut in Plutus context",
+	},
+	"InputSetEmptyUTxO": {"input set empty"},
+	"InvalidMetadata": {
+		"malformed auxiliary-data",
+	},
+	"ReferenceInputsNotDisjointFromInputs": {
+		"is also a regular input",
+	},
 	"InsufficientCollateral": {"insufficient collateral"},
 	"InvalidGuardrailsScriptHash": {
 		"invalid guardrails script hash",
@@ -847,9 +1103,6 @@ var ledgerPredicateErrorPatterns = map[string][]string{
 	},
 	"ProposalReturnAccountDoesNotExist": {
 		"proposal return account does not exist",
-	},
-	"ProposalProcedureNetworkIdMismatch": {
-		"wrong network id in proposal address",
 	},
 	"ScriptsNotPaidUTxO": {
 		"collateral input must be key-locked",
@@ -1117,6 +1370,29 @@ func protocolParametersToLedger(
 		DRepInactivityPeriod:       doc.DelegateRepresentativeMaxIdleTime,
 		MinFeeRefScriptCostPerByte: refScriptPrice,
 	}, nil
+}
+
+// forecastHorizon returns the first slot the era history cannot convert to
+// time from a ledger tip at tipSlot. The bound is exclusive. A bounded last
+// era ends at its own end. An unbounded one extends to the end of the epoch
+// containing the slot one stability window past the tip: the tip's successor
+// is used because era bounds are exclusive, so a tip on the edge of the
+// stable area already sees into the next epoch.
+func forecastHorizon(history eraHistoryDoc, tipSlot uint64) uint64 {
+	if len(history.Eras) == 0 {
+		return tipSlot + history.StabilityWindow
+	}
+	last := history.Eras[len(history.Eras)-1]
+	if last.End != nil {
+		return last.End.Slot
+	}
+	epochSize := last.Params.EpochSizeSlots
+	if epochSize == 0 {
+		return tipSlot + history.StabilityWindow
+	}
+	stableEnd := max(last.Start.Slot, tipSlot+1) + history.StabilityWindow
+	epochs := (stableEnd - last.Start.Slot + epochSize - 1) / epochSize
+	return last.Start.Slot + epochs*epochSize
 }
 
 func loadEraHistory(root string, raw json.RawMessage) (eraHistoryDoc, error) {

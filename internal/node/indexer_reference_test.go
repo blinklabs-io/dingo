@@ -98,7 +98,7 @@ func storeConfig(dataDir string) (
 		}
 }
 
-func (s *storeTemplate) build(t *testing.T) string {
+func (s *storeTemplate) build(t testing.TB) string {
 	t.Helper()
 	s.builds.Add(1)
 	storeTemplateRootOnce.Do(func() {
@@ -137,7 +137,7 @@ func (s *storeTemplate) build(t *testing.T) string {
 }
 
 // copyDir returns a new test directory holding a copy of the loaded store.
-func (s *storeTemplate) copyDir(t *testing.T) string {
+func (s *storeTemplate) copyDir(t testing.TB) string {
 	t.Helper()
 	s.once.Do(func() { s.dir = s.build(t) })
 	require.NotEmpty(
@@ -170,7 +170,7 @@ func (s *storeTemplate) copyDir(t *testing.T) string {
 
 // openEquivalence is a consensus database holding a copy of the loaded store,
 // as newEquivalenceDB followed by LoadWithDB would leave it.
-func (s *storeTemplate) openEquivalence(t *testing.T) *database.Database {
+func (s *storeTemplate) openEquivalence(t testing.TB) *database.Database {
 	t.Helper()
 	db, err := dbtest.NewDatabase(t, &database.Config{
 		StorageMode:   types.StorageModeCore,

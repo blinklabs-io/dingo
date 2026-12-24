@@ -136,9 +136,9 @@ func TestChainsyncPromotionWakesObserverHorizonWait(t *testing.T) {
 		<-ctx.Done()
 		return ctx.Err()
 	}
-	f.o.chainSelectionShouldVerifyHeaderCrypto = func(ocommon.Point) bool { return true }
+	testHeaderCrypto(f.o).shouldVerify = func(ocommon.Point) bool { return true }
 	var verifyCalls atomic.Int32
-	f.o.chainSelectionVerifyHeaderCrypto = func(
+	testHeaderCrypto(f.o).verify = func(
 		ouroboros.ConnectionId, gledger.BlockHeader,
 	) (uint64, error) {
 		verifyCalls.Add(1)
@@ -319,6 +319,9 @@ func TestChainsyncJumpingDynamoStallCheck(t *testing.T) {
 		streamer := h.addPeer("streamer", 100)
 		h.promote(streamer)
 		h.o.csjNoteStreaming(streamer.connId)
+		require.True(t, h.o.reconcileChainsyncIngressAdmission(
+			streamer.connId, true,
+		))
 		// The catch-up band parks the streamer's header on its callback
 		// before the dynamo leaves, so the header was sent before the
 		// streamer's election and is still unverified after it.

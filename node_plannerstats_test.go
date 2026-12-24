@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"path/filepath"
 	"sync"
@@ -74,8 +75,11 @@ func TestNodePlannerStartupOrdering(t *testing.T) {
 			t.Parallel()
 			cardanoCfg := newNodeTestCardanoNodeCfg(t)
 			var apiPort uint
+			var apiListen func(string, string) (net.Listener, error)
 			if mode.IsAPI() {
-				apiPort = freeLoopbackPort(t)
+				var ports []uint
+				ports, apiListen = reserveAPIListeners(t, 1)
+				apiPort = ports[0]
 			}
 			n, err := New(NewConfig(
 				WithIndexerWriterFactory(
@@ -92,12 +96,13 @@ func TestNodePlannerStartupOrdering(t *testing.T) {
 				WithPrometheusRegistry(prometheus.NewRegistry()),
 				WithNetwork("preview"),
 				WithStorageMode(mode),
+				WithAPIListenerFactory(apiListen),
 				WithListeners(ListenerConfig{
 					ListenNetwork: "tcp", ListenAddress: "127.0.0.1:0",
 				}),
-				WithBlockfrostPort(apiPort),
-				WithUtxorpcPort(0),
-				WithMeshPort(0),
+				withBuiltinAPIPort(plugin.CapabilityAPIBlockfrost, apiPort),
+				withBuiltinAPIPort(plugin.CapabilityAPIUtxorpc, 0),
+				withBuiltinAPIPort(plugin.CapabilityAPIMesh, 0),
 				WithMidnightConfig(MidnightConfig{Port: 0}),
 				WithPluginSelection(plugin.CapabilityStorageBlob,
 					plugin.Selection{Provider: "badger",
@@ -110,7 +115,10 @@ func TestNodePlannerStartupOrdering(t *testing.T) {
 			guard := &plannerStartupGuard{
 				entered: make(chan error, 1), release: make(chan struct{}),
 				inspect: func() error {
-					client := &http.Client{Timeout: 5 * time.Second}
+					client := testutil.NewHTTPClient(t)
+					// Failure bound only: a hung probe fails here before the
+					// guard wait below expires.
+					client.Timeout = testutil.AsyncWait / 4
 					req, err := http.NewRequestWithContext(t.Context(),
 						http.MethodGet,
 						fmt.Sprintf("http://127.0.0.1:%d/health", apiPort), nil)

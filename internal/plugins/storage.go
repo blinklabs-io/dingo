@@ -41,8 +41,24 @@ type StorageSelections struct {
 	// IndexerDB keeps a client/server API database in place as IndexerDB
 	// and selects the provider-owned consensus namespace beside it.
 	IndexerDB bool
-	Blob      plugin.Selection
-	Metadata  plugin.Selection
+	// IndexerProfile names a partial IndexerDB whose provider-owned namespace
+	// must remain separate from the full API and consensus stores.
+	IndexerProfile string
+	Blob           plugin.Selection
+	Immutable      plugin.Selection
+	Metadata       plugin.Selection
+}
+
+// ImmutableSelection returns the effective provider and its configuration.
+// Cloud providers share their blob provider's configuration and dependencies.
+func (s StorageSelections) ImmutableSelection() plugin.Selection {
+	selection := plugin.Selection{
+		Provider: immplugin.ProviderNameForBlob(s.Blob.Provider),
+	}
+	if selection.Provider == immplugin.ChunkFileProviderName {
+		selection.Config = s.Immutable.Config
+	}
+	return selection
 }
 
 // ConfiguredStorageSelections returns the storage selections of cfg. Every
@@ -53,6 +69,7 @@ func ConfiguredStorageSelections(cfg *config.Config) StorageSelections {
 	return StorageSelections{
 		IndexerDB: cfg.HasIndexerDB() || cfg.ServerCoreNamespace,
 		Blob:      cfg.Plugins.Storage.Blob,
+		Immutable: cfg.Plugins.Storage.Immutable,
 		Metadata:  cfg.Plugins.Storage.Metadata,
 	}
 }
@@ -114,10 +131,10 @@ func ResolveStorage(
 	if err != nil {
 		return database.Stores{}, fmt.Errorf("resolve blob storage: %w", err)
 	}
-	immutableProvider := immplugin.ProviderNameForBlob(selections.Blob.Provider)
+	immutableSelection := selections.ImmutableSelection()
 	var immutableObjects blob.ImmutableObjects
-	if immutableProvider == immplugin.S3ProviderName ||
-		immutableProvider == immplugin.GCSProviderName {
+	if immutableSelection.Provider == immplugin.S3ProviderName ||
+		immutableSelection.Provider == immplugin.GCSProviderName {
 		var ok bool
 		immutableObjects, ok = blobStore.(blob.ImmutableObjects)
 		if !ok {
@@ -131,8 +148,8 @@ func ResolveStorage(
 		ctx,
 		host,
 		plugin.CapabilityStorageImmutable,
-		immutableProvider,
-		nil,
+		immutableSelection.Provider,
+		immutableSelection.Config,
 		immplugin.ProviderDependencies{
 			DataDir:     deps.DataDir,
 			Logger:      deps.Logger,
@@ -242,8 +259,14 @@ func IndexerMetadataSelection(
 		delete(cfg, "dataDir")
 		if dataDir != "" {
 			indexerDir = filepath.Join(dataDir, IndexerDirName)
+			if selections.IndexerProfile != "" {
+				indexerDir = filepath.Join(
+					indexerDir,
+					selections.IndexerProfile,
+				)
+			}
 		}
-	} else if !selections.IndexerDB {
+	} else if !selections.IndexerDB && selections.IndexerProfile == "" {
 		return plugin.Selection{}, "", fmt.Errorf(
 			"the %s IndexerDB needs the consensus store in its own "+
 				"namespace: the storage selection does not select it",
@@ -268,6 +291,9 @@ func ResolveIndexerMetadata(
 	if err != nil {
 		return nil, err
 	}
+	if selections.IndexerProfile != "" {
+		ctx = metadata.WithIndexerProfile(ctx, selections.IndexerProfile)
+	}
 	store, err := plugin.Resolve[metadata.MetadataStore](
 		ctx,
 		host,
@@ -282,10 +308,18 @@ func ResolveIndexerMetadata(
 			PromRegistry:        deps.PromRegistry,
 			TracingEnabled:      deps.TracingEnabled,
 			GenesisStakingEmpty: deps.GenesisStakingEmpty,
+			StatementGuard:      deps.StatementGuard,
 		},
 	)
 	if err != nil {
 		return nil, fmt.Errorf("resolve indexer metadata storage: %w", err)
+	}
+	if selections.IndexerProfile != "" &&
+		!metadata.IndexerProfileAccepted(ctx) {
+		return nil, fmt.Errorf(
+			"metadata provider %q does not support IndexerDB profiles",
+			selection.Provider,
+		)
 	}
 	return store, nil
 }
@@ -333,6 +367,7 @@ func OpenIndexerDatabase(
 	cfg := *dbConfig
 	cfg.Role = database.RoleIndexer
 	cfg.StorageMode = "api"
+	cfg.IndexerProfile = selections.IndexerProfile
 	cfg.PromRegistry = deps.PromRegistry
 	blocks, err := database.NewIndexerBlobStore(consensus.Blob(), store)
 	if err != nil {

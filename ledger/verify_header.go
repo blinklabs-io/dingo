@@ -39,11 +39,9 @@ import (
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/consensus"
 	"github.com/blinklabs-io/gouroboros/ledger"
-	"github.com/blinklabs-io/gouroboros/ledger/alonzo"
 	"github.com/blinklabs-io/gouroboros/ledger/byron"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
-	"github.com/blinklabs-io/gouroboros/ledger/mary"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	utxorpc "github.com/utxorpc/go-codegen/utxorpc/v1alpha/cardano"
@@ -71,6 +69,61 @@ type headerOnlyBlock struct {
 	// header chain (peer announcements, chain selection), so "first block of
 	// the chain" is not decidable from local state.
 	peerRelative bool
+}
+
+// headerLedgerView names the ledger state a header's ledger-view inputs are
+// read from: the electing stake snapshot, the producer's registered VRF key,
+// the genesis delegates and the block size limits. The zero value is the
+// selected chain's applied state. A fork header's view is the fork's
+// intersection with the selected chain, because whatever the selected chain
+// added after that point is not part of the fork.
+type headerLedgerView struct {
+	intersection ocommon.Point
+	fork         bool
+}
+
+func forkLedgerView(intersection ocommon.Point) headerLedgerView {
+	return headerLedgerView{
+		intersection: ocommon.Point{
+			Slot: intersection.Slot,
+			Hash: bytes.Clone(intersection.Hash),
+		},
+		fork: true,
+	}
+}
+
+// checkForecastHorizon defers a fork header that lies past the forecast
+// horizon of its intersection, as the reference ChainSync client does
+// (Shelley ledgerViewForecastAt: a forecast from a state whose tip is at slot
+// s covers the slots before s + 1 + stability window). Inside the horizon the
+// forecast is exact: the stake snapshot that elects the header was captured,
+// every genesis delegation in force was certified, and the header epoch's
+// protocol parameters were fixed at or before the intersection, so the
+// selected chain's state read as of the intersection is the fork's own. Past
+// the horizon the selected chain's later state says nothing about the fork,
+// so the header waits until its intersection advances.
+func (ls *LedgerState) checkForecastHorizon(
+	block ledger.Block,
+	view headerLedgerView,
+) error {
+	if !view.fork {
+		return nil
+	}
+	window := ls.calculateStabilityWindowForEra(uint(block.Era().Id))
+	limit := window
+	if view.intersection.Slot != 0 || len(view.intersection.Hash) != 0 {
+		limit = view.intersection.Slot + 1 + window
+	}
+	if block.SlotNumber() < limit {
+		return nil
+	}
+	return fmt.Errorf(
+		"%w: fork header at slot %d is past the forecast horizon "+
+			"of its intersection at slot %d",
+		errHeaderVerificationDeferred,
+		block.SlotNumber(),
+		view.intersection.Slot,
+	)
 }
 
 var (
@@ -234,17 +287,6 @@ func (b headerOnlyBlock) BlockBodyHash() lcommon.Blake2b256 {
 	return b.header.BlockBodyHash()
 }
 
-//nolint:unused // Retained as a test helper for stateless header-only checks.
-func (ls *LedgerState) verifyBlockHeaderOnlyCrypto(
-	header ledger.BlockHeader,
-) error {
-	_, err := ls.verifyBlockHeaderStatelessCrypto(
-		headerOnlyBlock{header: header},
-		false,
-	)
-	return err
-}
-
 // ValidateBlockHeaderCrypto validates a header using the current ledger
 // state.  It is used by protocol handlers that receive a header without its
 // block body (for example LeiosNotify announcements) and must not let an
@@ -383,7 +425,7 @@ func (ls *LedgerState) validateChainSelectionHeaderCrypto(
 		if snapshot == nil {
 			return errHeaderVerificationContextUnavailable
 		}
-		epochNonce, epoch, fork, err := ls.peerChainSelectionEpochNonce(
+		epochNonce, epoch, intersection, fork, err := ls.peerChainSelectionEpochNonce(
 			ctx,
 			connId,
 			header,
@@ -430,6 +472,7 @@ func (ls *LedgerState) validateChainSelectionHeaderCrypto(
 				epoch.EpochId,
 				cache,
 				epochNonce,
+				intersection,
 			)
 		} else {
 			err = ls.verifyBlockHeaderCryptoWithEpochAdvance(
@@ -496,9 +539,6 @@ func (ls *LedgerState) verifyBlockHeaderStatelessCryptoWithEpochNonce(
 	}
 	if ls.statelessHeaderVerdicts.contains(identity, epochNonce) {
 		return nil
-	}
-	if ls.statelessHeaderCryptoRunHook != nil {
-		ls.statelessHeaderCryptoRunHook()
 	}
 	slotsPerKesPeriod := ls.SlotsPerKESPeriod()
 	if slotsPerKesPeriod == 0 {
@@ -627,8 +667,8 @@ func (ls *LedgerState) headerAppliedSettled(
 // verifyBlockHeader performs cryptographic verification of a block header.
 // This includes VRF proof verification and KES signature verification.
 // Byron-era blocks are skipped here because this helper has only Praos
-// parameters. LedgerState.verifyBlockHeaderStatelessCrypto validates their
-// PBFT signatures and issuer state through the configured Byron genesis.
+// parameters. The stateless header path validates their PBFT signatures
+// and issuer state through the configured Byron genesis.
 //
 // Parameters:
 //   - block: the block whose header to verify
@@ -715,9 +755,8 @@ func verifyBlockHeaderHex(
 	return nil
 }
 
-// verifyBlockHeaderCrypto extracts the necessary parameters from the
-// LedgerState and delegates to verifyBlockHeader for cryptographic
-// verification of a block's VRF proof and KES signature.
+// verifyBlockHeaderCryptoWithEpochAdvance delegates header validation to
+// the configured consensus provider, or to Praos when none is configured.
 //
 // This is called from the blockfetch path (processBlockEvents) before
 // blocks are handed to the ledger processing pipeline. It performs
@@ -731,14 +770,6 @@ func verifyBlockHeaderHex(
 // rejected rather than silently skipping verification. This prevents
 // an attacker from forging headers that bypass verification by
 // targeting the epoch boundary window.
-
-//nolint:unused // Retained as a test helper for full pre-apply verification.
-func (ls *LedgerState) verifyBlockHeaderCryptoBeforeApply(
-	block ledger.Block,
-) error {
-	return ls.verifyBlockHeaderCryptoWithEpochAdvance(context.Background(), block, true, true)
-}
-
 func (ls *LedgerState) verifyBlockHeaderCryptoWithEpochAdvance(
 	ctx context.Context,
 	block ledger.Block,
@@ -785,9 +816,10 @@ func (ls *LedgerState) ValidatePraosHeader(
 	if err != nil {
 		return err
 	}
-	return ls.verifyBlockHeaderStateWithCache(
+	return ls.verifyBlockHeaderStateInView(
 		ctx,
 		block, epoch.EpochId, epochCache, allowStateDefer,
+		headerLedgerView{},
 	)
 }
 
@@ -810,17 +842,6 @@ func (ls *LedgerState) verifyBlockHeaderStateWithEpochAdvance(
 		ctx,
 		block, epoch.EpochId, epochCache, allowStateDefer,
 	)
-}
-
-//nolint:unused // Retained as a test helper for stateless block verification.
-func (ls *LedgerState) verifyBlockHeaderStatelessCrypto(
-	block ledger.Block,
-	allowEpochCacheAdvance bool,
-) (models.Epoch, error) {
-	epoch, _, err := ls.verifyBlockHeaderStatelessCryptoWithCache(context.Background(),
-		block, allowEpochCacheAdvance,
-	)
-	return epoch, err
 }
 
 func (ls *LedgerState) verifyBlockHeaderStatelessCryptoWithCache(
@@ -1027,6 +1048,9 @@ func (ls *LedgerState) headerVerificationEpoch(
 		// compute the next epoch(s) so verification can proceed.
 		epoch, err = ls.ensureEpochForSlot(ctx, blockSlot)
 		if err != nil {
+			if IsHeaderVerificationContextTransient(err) {
+				return models.Epoch{}, err
+			}
 			if errors.Is(err, errEpochCacheForecastBoundary) {
 				return models.Epoch{}, fmt.Errorf(
 					"%w: block header verification deferred at hard-fork "+
@@ -1064,21 +1088,14 @@ func (ls *LedgerState) headerVerificationEpoch(
 // cache that produced it. Retry if an epoch rollover publishes a new cache
 // during the lookup.
 func (ls *LedgerState) headerVerificationEpochWithCache(
-	ctx context.Context,
 	blockSlot uint64,
-	allowEpochCacheAdvance bool,
+	resolve func() (models.Epoch, error),
 ) (models.Epoch, []models.Epoch, error) {
 	for range 3 {
 		before := ls.loadConsensusSnapshot()
-		epoch, err := ls.headerVerificationEpoch(
-			ctx,
-			blockSlot, allowEpochCacheAdvance,
-		)
+		epoch, err := resolve()
 		if err != nil {
 			return models.Epoch{}, nil, err
-		}
-		if ls.headerVerificationEpochLookupHook != nil {
-			ls.headerVerificationEpochLookupHook()
 		}
 		after := ls.loadConsensusSnapshot()
 		if before == after {
@@ -1099,8 +1116,11 @@ func (ls *LedgerState) headerVerificationEpochForBlockWithCache(
 	block ledger.Block,
 	allowEpochCacheAdvance bool,
 ) (models.Epoch, []models.Epoch, error) {
+	slot := block.SlotNumber()
 	epoch, cache, err := ls.headerVerificationEpochWithCache(
-		ctx, block.SlotNumber(), allowEpochCacheAdvance,
+		slot, func() (models.Epoch, error) {
+			return ls.headerVerificationEpoch(ctx, slot, allowEpochCacheAdvance)
+		},
 	)
 	if err == nil ||
 		!errors.Is(err, errHeaderVerificationDeferred) ||
@@ -1268,18 +1288,6 @@ func (ls *LedgerState) forecastBoundaryEra(
 	}
 }
 
-//nolint:unused // retained as a test helper
-func (ls *LedgerState) verifyBlockHeaderState(
-	block ledger.Block,
-	epochId uint64,
-	allowStateDefer bool,
-) error {
-	return ls.verifyBlockHeaderStateWithCache(
-		context.Background(),
-		block, epochId, ls.epochCacheSnapshot(), allowStateDefer,
-	)
-}
-
 func (ls *LedgerState) verifyBlockHeaderStateWithCache(
 	ctx context.Context,
 	block ledger.Block,
@@ -1287,12 +1295,52 @@ func (ls *LedgerState) verifyBlockHeaderStateWithCache(
 	epochCache []models.Epoch,
 	allowStateDefer bool,
 ) error {
+	if ls.config.Consensus != nil &&
+		ls.config.Consensus.Name() == nodeconsensus.TachysProviderName {
+		// A cache without the epoch leaves the nonce nil, which the Tachys
+		// authorization defers on rather than falling back to Praos.
+		var epochNonce []byte
+		for _, epoch := range epochCache {
+			if epoch.EpochId == epochId {
+				epochNonce = epoch.Nonce
+				break
+			}
+		}
+		return ls.verifyTachysHeaderStateWithCache(
+			ctx,
+			block,
+			epochId,
+			epochCache,
+			allowStateDefer,
+			epochNonce,
+			headerLedgerView{},
+		)
+	}
+	return ls.verifyBlockHeaderStateInView(
+		ctx,
+		block,
+		epochId,
+		epochCache,
+		allowStateDefer,
+		headerLedgerView{},
+	)
+}
+
+func (ls *LedgerState) verifyBlockHeaderStateInView(
+	ctx context.Context,
+	block ledger.Block,
+	epochId uint64,
+	epochCache []models.Epoch,
+	allowStateDefer bool,
+	view headerLedgerView,
+) error {
 	return ls.verifyBlockHeaderStateWithAuthorization(
 		ctx,
 		block,
 		epochId,
 		epochCache,
 		allowStateDefer,
+		view,
 		func(
 			ctx context.Context,
 			block ledger.Block,
@@ -1311,16 +1359,19 @@ func (ls *LedgerState) verifyBlockHeaderStateWithCache(
 }
 
 // verifySelectedBlockHeaderStateWithCache applies the selected provider's
-// authorization to a candidate header whose fork-relative nonce was already
-// derived. Calling the ordinary provider entry point here would derive the
-// nonce again from the local chain and authorize the wrong fork context.
+// authorization to a fork header whose fork-relative nonce was already
+// derived, reading its ledger-view inputs as of the fork's intersection.
+// Calling the ordinary provider entry point here would derive the nonce again
+// from the local chain and authorize the wrong fork context.
 func (ls *LedgerState) verifySelectedBlockHeaderStateWithCache(
 	ctx context.Context,
 	block ledger.Block,
 	epochID uint64,
 	epochCache []models.Epoch,
 	epochNonce []byte,
+	intersection ocommon.Point,
 ) error {
+	view := forkLedgerView(intersection)
 	if ls.config.Consensus != nil &&
 		ls.config.Consensus.Name() == nodeconsensus.TachysProviderName {
 		return ls.verifyTachysHeaderStateWithCache(
@@ -1330,14 +1381,16 @@ func (ls *LedgerState) verifySelectedBlockHeaderStateWithCache(
 			epochCache,
 			true,
 			epochNonce,
+			view,
 		)
 	}
-	return ls.verifyBlockHeaderStateWithCache(
+	return ls.verifyBlockHeaderStateInView(
 		ctx,
 		block,
 		epochID,
 		epochCache,
 		true,
+		view,
 	)
 }
 
@@ -1355,10 +1408,20 @@ func (ls *LedgerState) verifyBlockHeaderStateWithAuthorization(
 	epochId uint64,
 	epochCache []models.Epoch,
 	allowStateDefer bool,
+	view headerLedgerView,
 	authorize leaderAuthorizationFunc,
 ) error {
+	// Every check below reads ledger-view state, which is the fork's own
+	// only inside the forecast horizon of its intersection. In particular a
+	// genesis delegation takes effect a stability window after its slot, so
+	// within the horizon none that the selected chain certified after the
+	// intersection is in force.
+	if err := ls.checkForecastHorizon(block, view); err != nil {
+		return err
+	}
+	//nolint:contextcheck // the fork parameter forecast runs without a request context
 	if err := ls.verifyHeaderSizeLimits(
-		block, epochId, epochCache, allowStateDefer,
+		block, epochId, epochCache, allowStateDefer, view,
 	); err != nil {
 		return err
 	}
@@ -1374,6 +1437,7 @@ func (ls *LedgerState) verifyBlockHeaderStateWithAuthorization(
 	// The VRF-key cutoff and the leader stake both come from the snapshot
 	// that elects the producer, so it is read once for the two checks below.
 	snap := ls.resolveElectingSnapshotForBlock(block, epochId, epochCache)
+	snap.view = view
 
 	// Bind the header's VRF key to the pool's on-chain registered VRF key.
 	// The crypto path above verifies the VRF proof only against the key carried
@@ -1382,8 +1446,9 @@ func (ls *LedgerState) verifyBlockHeaderStateWithAuthorization(
 	if err := ls.verifyRegisteredVrfKeyFromSnapshot(
 		ctx, block, epochCache, snap,
 	); err != nil {
-		// ErrPoolNotFound comes from the live pool table, so it says nothing
-		// about the electing snapshot on its own. A pruned snapshot cannot
+		// ErrPoolNotFound comes from the pool table, live or as of a fork's
+		// intersection, so it says nothing about the electing snapshot on
+		// its own. A pruned snapshot cannot
 		// be evaluated, so the miss carries the same pruned sentinel the
 		// leader-stake check uses and chain selection defers it. A snapshot
 		// that has no row for the pool and still holds other pools is an
@@ -1491,19 +1556,47 @@ func (ls *LedgerState) poolAbsentFromPopulatedSnapshot(
 // requested. The limits come from the applied ledger's parameters, which are
 // authoritative only for the epoch the ledger tip is in; a header from a later
 // epoch may be governed by parameters that change at the boundary, so it
-// defers when the caller allows it. Byron sizes are checked on the full block.
+// defers when the caller allows it. A fork header can also come from an epoch
+// before the tip's, so it is held to its own epoch's parameters rather than
+// to parameters the selected chain enacted after the fork diverged. Byron
+// sizes are checked on the full block.
 func (ls *LedgerState) verifyHeaderSizeLimits(
 	block ledger.Block,
 	epochId uint64,
 	epochCache []models.Epoch,
 	allowStateDefer bool,
+	view headerLedgerView,
 ) error {
 	if block.Era().Id == byron.EraIdByron {
 		return nil
 	}
-	limits, ok := protocolBlockLimits(ls.GetCurrentPParams())
+	pparams := ls.GetCurrentPParams()
+	if view.fork {
+		// The epoch comes from the caller's captured cache, the same view
+		// the settled check below reads, so a publication racing this call
+		// cannot select another epoch's limits.
+		if epoch, ok := epochByIDInCache(epochCache, epochId); ok {
+			pparams = ls.genesisOverlayProtocolParamsForBlockInEpoch(
+				block, epoch,
+			)
+		} else {
+			pparams = ls.genesisOverlayProtocolParamsForBlock(block)
+		}
+	}
+	limits, ok := protocolBlockLimits(pparams)
 	if !ok || limits.maxBodySize == 0 || limits.maxHeaderSize == 0 {
-		// Parameters not loaded yet; a real limit is never zero.
+		// Parameters not loaded yet; a real limit is never zero. A fork
+		// header's own epoch parameters can be unresolvable while the
+		// current ones are loaded, as when a forecast fails, and passing it
+		// would skip a check its epoch's limits could still fail.
+		if view.fork && allowStateDefer &&
+			hasBlockSizeLimits(ls.GetCurrentPParams()) {
+			return fmt.Errorf(
+				"%w: block size limits for slot %d are not resolvable yet",
+				errHeaderVerificationDeferred,
+				block.SlotNumber(),
+			)
+		}
 		return nil
 	}
 	err := limits.checkHeaderSize(block.Header())
@@ -1517,7 +1610,11 @@ func (ls *LedgerState) verifyHeaderSizeLimits(
 		epochCache,
 		ls.loadTipSnapshot().currentTip.Point.Slot,
 	)
-	if allowStateDefer && (tipErr != nil || tipEpoch.EpochId != epochId) {
+	// A fork header from an epoch before the tip's was checked against its
+	// own epoch's persisted parameters, which no later boundary changes.
+	settled := view.fork && tipErr == nil && epochId < tipEpoch.EpochId
+	if allowStateDefer && !settled &&
+		(tipErr != nil || tipEpoch.EpochId != epochId) {
 		return fmt.Errorf(
 			"%w: block size limits for slot %d may change before the ledger apply cursor reaches it: %w",
 			errHeaderVerificationDeferred,
@@ -1528,16 +1625,11 @@ func (ls *LedgerState) verifyHeaderSizeLimits(
 	return err
 }
 
-//nolint:unused // retained as a test helper
-func (ls *LedgerState) verifyGenesisDelegateHeader(
-	block ledger.Block,
-	allowStateDefer bool,
-) (bool, error) {
-	return ls.verifyGenesisDelegateHeaderWithEpochCache(
-		block,
-		allowStateDefer,
-		ls.loadConsensusSnapshot().epochCache,
-	)
+// hasBlockSizeLimits reports whether pparams carry block size limits; a real
+// limit is never zero.
+func hasBlockSizeLimits(pparams lcommon.ProtocolParameters) bool {
+	limits, ok := protocolBlockLimits(pparams)
+	return ok && limits.maxBodySize != 0 && limits.maxHeaderSize != 0
 }
 
 func (ls *LedgerState) verifyGenesisDelegateHeaderWithEpochCache(
@@ -1559,9 +1651,8 @@ func (ls *LedgerState) verifyGenesisDelegateHeaderWithEpochCache(
 	// Blockfetch can verify a header ahead of ledger apply, while the
 	// in-memory parameters still describe the previous epoch. Defer any
 	// state-dependent overlay decision until the rollover has installed the
-	// target epoch's parameters. This must precede
-	// genesisOverlayDelegationForBlock because stale parameters can otherwise
-	// classify a future slot as having no overlay.
+	// target epoch's parameters. Stale parameters can otherwise classify a
+	// future slot as having no overlay.
 	if allowStateDefer && ls.ledgerTipBehindSlot(block.SlotNumber()) &&
 		!ls.hasAuthoritativeGenesisOverlayState(block, epochCache) {
 		return true, fmt.Errorf(
@@ -1674,24 +1765,10 @@ func (ls *LedgerState) isDirectChildOfAppliedTip(block ledger.Block) bool {
 		bytes.Equal(block.PrevHash().Bytes(), tip.currentTip.Point.Hash)
 }
 
-// genesisOverlayDelegationForBlock resolves the overlay parameters using the
-// era that encoded the block. At a hard-fork boundary, the boundary block can
-// be encoded in the predecessor era while its header announces the successor.
-// In that case the epoch cache already describes the successor era, but the
-// block's leader was selected under the predecessor-era parameters.
-//
-//nolint:unused // retained as a test helper
-func (ls *LedgerState) genesisOverlayDelegationForBlock(
-	block ledger.Block,
-	shelleyGenesis *shelley.ShelleyGenesis,
-) (genesisDelegation, genesisOverlaySlotStatus, error) {
-	return ls.genesisOverlayDelegationForBlockWithEpochCache(
-		block,
-		shelleyGenesis,
-		ls.loadConsensusSnapshot().epochCache,
-	)
-}
-
+// genesisOverlayDelegationForBlockWithEpochCache uses the overlay parameters
+// of the era that encoded the block. At a hard-fork boundary, the epoch cache
+// may describe the successor era while the block's leader was selected under
+// the predecessor-era parameters.
 func (ls *LedgerState) genesisOverlayDelegationForBlockWithEpochCache(
 	block ledger.Block,
 	shelleyGenesis *shelley.ShelleyGenesis,
@@ -1721,20 +1798,6 @@ func (ls *LedgerState) genesisOverlayDelegationForBlockWithEpochCache(
 		shelleyGenesis,
 		pparams,
 		epochCache,
-	)
-}
-
-//nolint:unused // retained as a test helper
-func (ls *LedgerState) genesisOverlayDelegationForSlotWithParams(
-	slot uint64,
-	shelleyGenesis *shelley.ShelleyGenesis,
-	pparams lcommon.ProtocolParameters,
-) (genesisDelegation, genesisOverlaySlotStatus, error) {
-	return ls.genesisOverlayDelegationForSlotWithParamsAndEpochCache(
-		slot,
-		shelleyGenesis,
-		pparams,
-		ls.loadConsensusSnapshot().epochCache,
 	)
 }
 
@@ -1774,7 +1837,7 @@ func (ls *LedgerState) genesisOverlayDelegationForSlotWithParamsAndEpochCache(
 		)
 	}
 
-	decentralization := decentralizationParamRat(pparams)
+	decentralization := epochengine.DecentralizationParam(pparams)
 	overlayIndex, status := classifyGenesisOverlaySlot(
 		slot-epoch.StartSlot,
 		decentralization,
@@ -1902,6 +1965,81 @@ func (ls *LedgerState) activeGenesisDelegationForSlotWithTxn(
 		delegateHash: append([]byte(nil), row.GenesisDelegateHash...),
 		vrfHash:      append([]byte(nil), row.VrfKeyHash...),
 	}, nil
+}
+
+// GenesisDelegateKeyHashesForSlots returns the active Shelley genesis
+// delegate keys at each slot. A delegation certificate takes effect a
+// stability window after its slot, so when none takes effect after the
+// lowest slot and by the highest, one lookup per genesis key serves them all
+// rather than one per slot.
+func (ls *LedgerState) GenesisDelegateKeyHashesForSlots(
+	slots []uint64,
+) (map[uint64][]lcommon.Blake2b224, error) {
+	ret := make(map[uint64][]lcommon.Blake2b224, len(slots))
+	if len(slots) == 0 {
+		return ret, nil
+	}
+	lo, hi := slices.Min(slots), slices.Max(slots)
+	stable := lo == hi
+	if !stable {
+		if ls.db == nil {
+			return nil, errors.New(
+				"genesis delegation state has no metadata database",
+			)
+		}
+		window, err := ls.genesisDelegationWindow()
+		if err != nil {
+			return nil, err
+		}
+		// Certificates from lo-window+1 through hi-window take effect
+		// in (lo, hi].
+		stable = hi < window
+		if !stable {
+			from := uint64(0)
+			if lo >= window {
+				from = lo - window + 1
+			}
+			upto := hi - window
+			stable = upto < from
+			if !stable {
+				changes, err := ls.ledgerDB().GetGenesisDelegationsInSlotRange(
+					from,
+					upto,
+					nil,
+				)
+				if err != nil {
+					return nil, fmt.Errorf(
+						"get genesis delegations in slots %d-%d: %w",
+						from,
+						upto,
+						err,
+					)
+				}
+				stable = len(changes) == 0
+			}
+		}
+	}
+	if stable {
+		delegates, err := ls.genesisDelegateKeyHashes(lo, nil)
+		if err != nil {
+			return nil, err
+		}
+		for _, slot := range slots {
+			ret[slot] = delegates
+		}
+		return ret, nil
+	}
+	for _, slot := range slots {
+		if _, ok := ret[slot]; ok {
+			continue
+		}
+		delegates, err := ls.genesisDelegateKeyHashes(slot, nil)
+		if err != nil {
+			return nil, err
+		}
+		ret[slot] = delegates
+	}
+	return ret, nil
 }
 
 // GenesisDelegateKeyHashes returns the active Shelley genesis delegate keys
@@ -2203,12 +2341,21 @@ func activeSlotCoeffInverse(activeSlotsCoeff *big.Rat) uint64 {
 func (ls *LedgerState) genesisOverlayProtocolParamsForBlock(
 	block ledger.Block,
 ) lcommon.ProtocolParameters {
-	slot := block.SlotNumber()
-	epoch, err := ls.epochForSlot(slot)
+	epoch, err := ls.epochForSlot(block.SlotNumber())
 	if err != nil {
-		return ls.ProtocolParamsForSlot(slot)
+		return ls.ProtocolParamsForSlot(block.SlotNumber())
 	}
+	return ls.genesisOverlayProtocolParamsForBlockInEpoch(block, epoch)
+}
 
+// genesisOverlayProtocolParamsForBlockInEpoch is
+// genesisOverlayProtocolParamsForBlock for a block whose epoch the caller has
+// already resolved from its own captured epoch cache.
+func (ls *LedgerState) genesisOverlayProtocolParamsForBlockInEpoch(
+	block ledger.Block,
+	epoch models.Epoch,
+) lcommon.ProtocolParameters {
+	slot := block.SlotNumber()
 	paramsEpoch := epoch.EpochId
 	paramsEraID := epoch.EraId
 	blockEraID := uint(block.Era().Id)
@@ -2301,76 +2448,12 @@ func (ls *LedgerState) genesisOverlayProtocolParamsForFutureEpoch(
 	return ls.ProtocolParamsForSlot(slot)
 }
 
-func decentralizationParamRat(
-	pparams lcommon.ProtocolParameters,
-) *big.Rat {
-	switch pp := pparams.(type) {
-	case *shelley.ShelleyProtocolParameters:
-		if pp.Decentralization == nil {
-			return nil
-		}
-		return pp.Decentralization.Rat
-	case *mary.MaryProtocolParameters:
-		if pp.Decentralization == nil {
-			return nil
-		}
-		return pp.Decentralization.Rat
-	case *alonzo.AlonzoProtocolParameters:
-		if pp.Decentralization == nil {
-			return nil
-		}
-		return pp.Decentralization.Rat
-	default:
-		return nil
-	}
-}
-
 func (ls *LedgerState) ledgerTipBehindSlot(slot uint64) bool {
 	return ls.loadTipSnapshot().currentTip.Point.Slot < slot
 }
 
-// verifyBlockLeaderEligibility checks that the block's producer pool was
-// eligible to produce a block at this slot under the Praos stake-derived
-// leadership threshold. This enforces the Cardano Blueprint chain validity
-// requirement that header validation confirms slot-leader eligibility.
-//
-// The eligibility condition is:
-//
-//	vrfLeaderOutput < threshold(sigma, f)
-//
-// where sigma = poolStake / totalStake and f is the active slot coefficient
-// from Shelley genesis.
-//
-// Stake selection follows the ledger's active pool distribution. For the
-// epoch imported from a Mithril snapshot, NewEpochState.pool-distr is used
-// directly. Otherwise, the active distribution is the mark snapshot from
-// epoch-2, clamped to genesis for early epochs.
-//
-// TPraos (Shelley/Allegra/Mary/Alonzo) and CPraos (Babbage/Conway) differ in
-// how the VRF leader value is derived from the output bytes; ConsensusModeForEpoch
-// selects the correct path for the block's era.
-//
-// The production caller first runs verifyGenesisDelegateHeader, which handles
-// or rejects exact genesis-overlay slots. Reaching this function from that path
-// means the block is in a Praos slot and must receive the pool threshold check,
-// even when the decentralization parameter enables overlay slots elsewhere in
-// the same epoch.
-//
-// Byron blocks are skipped (PBFT). A state that leaves the threshold
-// unevaluable -- a zero total active stake, a missing or non-positive active
-// slot coefficient, or a post-Mithril mark row reconstructed after its target
-// boundary -- is rejected rather than skipped; only an explicit override logs
-// it and trusts the block. The snapshot cases carry
-// errLeaderStakeSnapshotUnavailable, so header verification running ahead of
-// the ledger apply cursor defers instead of rejecting.
-//
 // epochCacheSnapshot returns the published epoch cache, or nil when no
-// snapshot has been published. The test-helper wrappers that pin a cache for
-// their WithCache counterparts read it before the callee's own early returns
-// (a Byron block, for instance, is skipped without touching ledger state), and
-// a zero-value LedgerState has no published snapshot.
-//
-//nolint:unused // reached only from the test-helper wrappers that pin a cache
+// snapshot has been published.
 func (ls *LedgerState) epochCacheSnapshot() []models.Epoch {
 	snapshot := ls.loadConsensusSnapshot()
 	if snapshot == nil {
@@ -2424,21 +2507,54 @@ func (ls *LedgerState) LeaderStakeSnapshotEpoch(epoch uint64) uint64 {
 	return leaderStakeSnapshotEpochInCache(epoch, ls.epochCacheSnapshot())
 }
 
-//nolint:unused // retained as a test helper
-func (ls *LedgerState) verifyBlockLeaderEligibility(
-	block ledger.Block,
-	epochId uint64,
-) error {
-	return ls.verifyBlockLeaderEligibilityFromSnapshot(
-		ls.closeCtx(),
-		block,
-		epochId,
-		ls.resolveElectingSnapshotForBlock(
-			block, epochId, ls.epochCacheSnapshot(),
-		),
-	)
+// leaderStakeSnapshotEpochInTxn is LeaderStakeSnapshotEpoch against the epoch
+// rows txn sees. A query reading stake through txn must name the snapshot from
+// the same rows: the published cache is replaced by a rollback, so it can
+// disagree with a view opened before it.
+func (ls *LedgerState) leaderStakeSnapshotEpochInTxn(
+	txn ledgerdb.Txn,
+	epoch uint64,
+) (uint64, error) {
+	epochs, err := ls.ledgerDB().GetEpochs(txn)
+	if err != nil {
+		return 0, err
+	}
+	return leaderStakeSnapshotEpochInCache(epoch, epochs), nil
 }
 
+// verifyBlockLeaderEligibilityFromSnapshot checks the producer against the
+// Praos stake-derived leadership threshold for the block's slot. This enforces
+// the Cardano Blueprint requirement that header validation confirms
+// slot-leader eligibility.
+//
+// The eligibility condition is:
+//
+//	vrfLeaderOutput < threshold(sigma, f)
+//
+// where sigma = poolStake / totalStake and f is the active slot coefficient
+// from Shelley genesis.
+//
+// Stake selection follows the ledger's active pool distribution. For the
+// epoch imported from a Mithril snapshot, NewEpochState.pool-distr is used
+// directly. Otherwise, the active distribution is the mark snapshot from
+// epoch-2, clamped to genesis for early epochs.
+//
+// TPraos (Shelley/Allegra/Mary/Alonzo) and CPraos (Babbage/Conway) differ in
+// how the VRF leader value is derived from the output bytes; ConsensusModeForEpoch
+// selects the correct path for the block's era.
+//
+// The production caller first checks for exact genesis-overlay slots. A block
+// that reaches this function from that path is in a Praos slot and must receive
+// the pool threshold check, even when overlay slots are enabled elsewhere in
+// the same epoch.
+//
+// Byron blocks are skipped (PBFT). A state that leaves the threshold
+// unevaluable -- a zero total active stake, a missing or non-positive active
+// slot coefficient, or a post-Mithril mark row reconstructed after its target
+// boundary -- is rejected rather than skipped; only an explicit override logs
+// it and trusts the block. The snapshot cases carry
+// errLeaderStakeSnapshotUnavailable, so header verification running ahead of
+// the ledger apply cursor defers instead of rejecting.
 func (ls *LedgerState) verifyBlockLeaderEligibilityFromSnapshot(
 	ctx context.Context,
 	block ledger.Block,
@@ -2491,8 +2607,8 @@ func (ls *LedgerState) verifyBlockLeaderEligibilityFromSnapshot(
 		}
 		// Classified as an unavailable snapshot so header verification
 		// running ahead of the ledger apply cursor defers instead of
-		// rejecting (verifyBlockHeaderState); once the cursor has caught
-		// up the same state is a hard rejection.
+		// rejecting. Once the cursor catches up, the same state is a hard
+		// rejection.
 		return fmt.Errorf(
 			"%w: block header verification rejected at slot %d: "+
 				"total active stake for epoch %d snapshot %s is zero "+
@@ -2683,6 +2799,9 @@ type electingSnapshot struct {
 	// row and rowErr are the GetPoolStakeSnapshot result.
 	row    *models.PoolStakeSnapshot
 	rowErr error
+	// view bounds the registration fallback used when the snapshot cannot
+	// place the producer's VRF key.
+	view headerLedgerView
 }
 
 // resolveElectingSnapshot decides which snapshot elects block and reads the
@@ -2749,21 +2868,6 @@ func (ls *LedgerState) resolveElectingSnapshotForBlock(
 		epochId,
 		lcommon.PoolKeyHash(block.IssuerVkey().Hash()),
 		epochCache,
-	)
-}
-
-//nolint:unused // retained as a test helper
-func (ls *LedgerState) leaderEligibilityStakeWithCache(
-	block ledger.Block,
-	epochId uint64,
-	poolKeyHash lcommon.PoolKeyHash,
-	epochCache []models.Epoch,
-) (uint64, uint64, uint64, string, bool, error) {
-	return ls.leaderEligibilityStakeFromSnapshot(
-		block,
-		epochId,
-		poolKeyHash,
-		ls.resolveElectingSnapshot(block, epochId, poolKeyHash, epochCache),
 	)
 }
 
@@ -2965,26 +3069,13 @@ func (ls *LedgerState) leaderEligibilityStakeFromSnapshot(
 		false, nil
 }
 
-// shouldSkipPostMithrilMarkEligibility reports whether a mark row was
-// reconstructed from live state after its target boundary and therefore cannot
+// shouldSkipPostMithrilMarkEligibilityWithCache reports whether a mark row
+// was reconstructed from live state after its target boundary and cannot
 // safely drive hard leader-threshold rejection. New imports retain the
 // certified NewEpochState.SnapShots boundary slot. Older imports used the
 // Mithril anchor itself as CapturedSlot, so that exact legacy provenance is
 // accepted too; startup-synthesized historical rows use another post-boundary
 // slot and remain conservative.
-//
-//nolint:unused // retained as a test helper
-func (ls *LedgerState) shouldSkipPostMithrilMarkEligibility(
-	snapshot *models.PoolStakeSnapshot,
-	snapshotEpoch uint64,
-) bool {
-	return ls.shouldSkipPostMithrilMarkEligibilityWithCache(
-		snapshot, snapshotEpoch, ls.epochCacheSnapshot(),
-	)
-}
-
-// shouldSkipPostMithrilMarkEligibilityWithCache decides the bypass against a
-// caller-supplied epoch cache.
 //
 // This is the most consequential of the decisions header verification makes
 // from the epoch cache: it admits a block whose stake eligibility nothing
@@ -3049,9 +3140,9 @@ func (ls *LedgerState) shouldUseImportedActivePoolDistributionAtSlot(
 	return epochId == mithrilEpoch.EpochId, nil
 }
 
-// electingVrfKeyHash returns the VRF key hash the producing pool had registered
-// when the snapshot that elected it was captured, which is not necessarily the
-// key it has registered now.
+// electingVrfKeyHashFromSnapshotWithContext returns the VRF key hash the
+// producing pool had registered when the snapshot that elected it was
+// captured.
 //
 // A pool may rotate its VRF key, and doing so does not retroactively change the
 // key it was elected under: the leader schedule for an epoch is built from a
@@ -3064,29 +3155,13 @@ func (ls *LedgerState) shouldUseImportedActivePoolDistributionAtSlot(
 // (IndividualPoolStake.individualPoolStakeVrf), captured with the stake.
 // pool_stake_snapshot does the same for imported snapshots. Rows without that
 // field resolve the key from registration history as of the
-// snapshot's parameter cutoff (see electingPoolParamsCutoffSlot), which is
-// equivalent for a chain whose certificate history is intact.
+// snapshot's parameter cutoff, which gives the same key when the chain's
+// certificate history is intact.
 //
 // Falling back to the live registration is safe only when no snapshot is
 // available. A present snapshot with no historical registration means the
 // database cannot answer the consensus-critical question; using the live key
 // would reintroduce the rotation wedge this lookup avoids.
-//
-//nolint:unused // retained as a test helper
-func (ls *LedgerState) electingVrfKeyHash(
-	block ledger.Block,
-	epochId uint64,
-	poolKeyHash lcommon.PoolKeyHash,
-) (lcommon.Blake2b256, bool, error) {
-	epochCache := ls.epochCacheSnapshot()
-	return ls.electingVrfKeyHashFromSnapshotWithContext(
-		context.Background(),
-		poolKeyHash,
-		epochCache,
-		ls.resolveElectingSnapshot(block, epochId, poolKeyHash, epochCache),
-	)
-}
-
 func (ls *LedgerState) electingVrfKeyHashFromSnapshotWithContext(
 	ctx context.Context,
 	poolKeyHash lcommon.PoolKeyHash,
@@ -3214,6 +3289,13 @@ func (ls *LedgerState) electingVrfKeyHashFromSnapshotWithTxn(
 			poolKeyHash[:],
 		)
 	}
+	if snap.view.fork {
+		return ls.registeredVrfKeyHashAtForkIntersection(
+			poolKeyHash,
+			snap.view.intersection.Slot,
+			txn,
+		)
+	}
 	pool, err := ls.ledgerDB().GetPoolVrfState(ctx, poolKeyHash, txn)
 	if err != nil {
 		return lcommon.Blake2b256{}, false, headerStateLookupErr(err)
@@ -3222,8 +3304,48 @@ func (ls *LedgerState) electingVrfKeyHashFromSnapshotWithTxn(
 	return hash, ok, headerStateLookupErr(err)
 }
 
-// electingPoolParamsCutoffSlot reports the slot up to which pool registrations
-// were in force in the snapshot that elected this block's producer.
+// registeredVrfKeyHashAtForkIntersection resolves the VRF key hash of the
+// registration in force at a fork's intersection. The live pool row carries
+// the selected chain's latest registration, which may be a registration or
+// re-key the selected chain made after the fork diverged.
+func (ls *LedgerState) registeredVrfKeyHashAtForkIntersection(
+	poolKeyHash lcommon.PoolKeyHash,
+	intersectionSlot uint64,
+	txn ledgerdb.Txn,
+) (lcommon.Blake2b256, bool, error) {
+	vrfKeyHash, found, err := ls.ledgerDB().GetPoolVrfKeyHashAtSlot(
+		poolKeyHash[:],
+		intersectionSlot,
+		txn,
+	)
+	if err != nil {
+		return lcommon.Blake2b256{}, false, headerStateLookupErr(err)
+	}
+	if !found {
+		return lcommon.Blake2b256{}, false, fmt.Errorf(
+			"%w: no registration for pool %x at fork intersection slot %d",
+			models.ErrPoolNotFound,
+			poolKeyHash[:],
+			intersectionSlot,
+		)
+	}
+	if len(vrfKeyHash) == 0 {
+		return lcommon.Blake2b256{}, false, nil
+	}
+	hash, err := lcommon.NewBlake2b256Checked(vrfKeyHash)
+	if err != nil {
+		return lcommon.Blake2b256{}, false, headerStateLookupErr(fmt.Errorf(
+			"VRF key hash at fork intersection slot %d for pool %x: %w",
+			intersectionSlot,
+			poolKeyHash[:],
+			err,
+		))
+	}
+	return hash, true, nil
+}
+
+// electingPoolParamsCutoffSlotFromSnapshot reports the last slot whose pool
+// registrations are reflected in the snapshot that elected the producer.
 //
 // Which slot that is depends on the era whose EPOCH rule produced the snapshot,
 // because the two rules involved run in the opposite order on either side of
@@ -3265,31 +3387,6 @@ func (ls *LedgerState) electingVrfKeyHashFromSnapshotWithTxn(
 // previous snapshot. Deriving it from the epoch boundary rather than reading
 // that snapshot row keeps it defined for a pool that is absent from the
 // earlier snapshot.
-//
-//nolint:unused // retained as a test helper
-func (ls *LedgerState) electingPoolParamsCutoffSlot(
-	block ledger.Block,
-	epochId uint64,
-	poolKeyHash lcommon.PoolKeyHash,
-) (cutoffSlot uint64, capturedSlot uint64, ok bool, err error) {
-	return ls.electingPoolParamsCutoffSlotWithCache(
-		block, epochId, poolKeyHash, ls.epochCacheSnapshot(),
-	)
-}
-
-//nolint:unused // retained as a test helper
-func (ls *LedgerState) electingPoolParamsCutoffSlotWithCache(
-	block ledger.Block,
-	epochId uint64,
-	poolKeyHash lcommon.PoolKeyHash,
-	epochCache []models.Epoch,
-) (cutoffSlot uint64, capturedSlot uint64, ok bool, err error) {
-	return ls.electingPoolParamsCutoffSlotFromSnapshot(
-		ls.resolveElectingSnapshot(block, epochId, poolKeyHash, epochCache),
-		epochCache,
-	)
-}
-
 func (ls *LedgerState) electingPoolParamsCutoffSlotFromSnapshot(
 	snap electingSnapshot,
 	epochCache []models.Epoch,
@@ -3348,28 +3445,13 @@ func poolParamsMergedBeforeSnapshot(eraId uint) bool {
 	return eraId >= dijkstra.EraIdDijkstra
 }
 
-// verifyRegisteredVrfKey rejects a block whose VRF verification key (carried in
-// the header body) is not the VRF key the producing pool registered on-chain.
+// verifyRegisteredVrfKeyFromSnapshot checks the header's VRF verification key
+// against the key the producing pool registered on-chain.
 // The block's VRF proof is validated only against this embedded key, and the
 // leader-eligibility threshold uses its output, so binding it to the pool's
 // registered VRF key is what prevents an attacker from grinding VRF keys to
 // win slots. Mirrors gouroboros VerifyBlock's stake-pool VRF-key check, which
 // dingo's crypto path skips via SkipStakePoolValidation.
-//
-//nolint:unused // retained as a test helper
-func (ls *LedgerState) verifyRegisteredVrfKey(
-	block ledger.Block,
-	epochId uint64,
-) error {
-	epochCache := ls.epochCacheSnapshot()
-	return ls.verifyRegisteredVrfKeyFromSnapshot(
-		context.Background(),
-		block,
-		epochCache,
-		ls.resolveElectingSnapshotForBlock(block, epochId, epochCache),
-	)
-}
-
 func (ls *LedgerState) verifyRegisteredVrfKeyFromSnapshot(
 	ctx context.Context,
 	block ledger.Block,
@@ -3874,8 +3956,17 @@ func (ls *LedgerState) advanceEpochCacheToSlot(
 	ctx context.Context,
 	targetSlot uint64,
 ) error {
-	// Read last epoch from the lock-free consensus snapshot
+	// A rollback may drain the block pipeline while holding rollbackMutex.
+	// Defer this forecast if the boundary is busy instead of waiting for it.
+	if !ls.rollbackMutex.TryLock() {
+		return errHeaderVerificationContextUnavailable
+	}
+	ls.RLock()
 	snapshot := ls.loadConsensusSnapshot()
+	rollbackSeq := ls.lastLocalRollbackSeq
+	withdrawal := ls.chain.WithdrawalGeneration()
+	ls.RUnlock()
+	ls.rollbackMutex.Unlock()
 	if snapshot == nil {
 		return errors.New("epoch cache snapshot not yet published")
 	}
@@ -3907,16 +3998,34 @@ func (ls *LedgerState) advanceEpochCacheToSlot(
 	newStartSlot := targetEpoch.StartSlot
 
 	// Compute epoch nonce (requires DB access, done outside lock)
-	nonce, evolvingNonce, candidateNonce, labNonce, err := ls.computeEpochNonceForSlot(
+	nonce, evolvingNonce, candidateNonce, labNonce, nonceErr := ls.computeEpochNonceForSlot(
 		ctx,
 		newStartSlot,
 		lastEpoch,
 	)
-	if err != nil {
+	// The rollback boundary covers both raw-chain and ledger rewinds,
+	// including the gap between their commits. Recheck both generations
+	// while holding that boundary through publication: a same-epoch rollback
+	// can change nonce inputs while leaving every cache-tail field unchanged.
+	if !ls.rollbackMutex.TryLock() {
+		return errHeaderVerificationContextChanged
+	}
+	ls.Lock()
+	unlock := func() {
+		ls.Unlock()
+		ls.rollbackMutex.Unlock()
+	}
+	if ls.lastLocalRollbackSeq != rollbackSeq ||
+		ls.chain.WithdrawalGeneration() != withdrawal {
+		unlock()
+		return errHeaderVerificationContextChanged
+	}
+	if nonceErr != nil {
+		unlock()
 		return fmt.Errorf(
 			"compute epoch nonce for epoch %d: %w",
 			targetEpoch.EpochId,
-			err,
+			nonceErr,
 		)
 	}
 
@@ -3932,27 +4041,23 @@ func (ls *LedgerState) advanceEpochCacheToSlot(
 		LastEpochBlockNonce: labNonce,
 	}
 
-	// Update cache under write lock, checking for concurrent advance
-	// or rollback that may have changed the cache since we read it.
-	ls.Lock()
 	if len(ls.epochCache) == 0 {
-		ls.Unlock()
+		unlock()
 		return nil
 	}
 	lastCached := ls.epochCache[len(ls.epochCache)-1]
 	if lastCached.EpochId >= newEpoch.EpochId {
 		// Another goroutine or ledger processing already advanced
-		ls.Unlock()
+		unlock()
 		return nil
 	}
 	// Verify the base epoch we used for computation is still the cache
-	// tail. A concurrent rollback could have pruned the cache, making
-	// our computed newEpoch stale (e.g. after a hard fork or rollback).
+	// tail. An epoch rollover could have replaced it during computation.
 	if lastCached.EpochId != lastEpoch.EpochId ||
 		lastCached.StartSlot != lastEpoch.StartSlot ||
 		lastCached.LengthInSlots != lastEpoch.LengthInSlots ||
 		!bytes.Equal(lastCached.Nonce, lastEpoch.Nonce) {
-		ls.Unlock()
+		unlock()
 		return nil
 	}
 	// TransitionInfo can become known without changing the cache tail while
@@ -3965,14 +4070,14 @@ func (ls *LedgerState) advanceEpochCacheToSlot(
 		ls.currentEra.Id,
 		ls.transitionInfo,
 	); err != nil {
-		ls.Unlock()
+		unlock()
 		return err
 	}
 	newCache := make([]models.Epoch, len(ls.epochCache), len(ls.epochCache)+1)
 	copy(newCache, ls.epochCache)
 	ls.epochCache = append(newCache, newEpoch)
 	ls.publishSnapshotsLocked()
-	ls.Unlock()
+	unlock()
 
 	ls.config.Logger.Debug(
 		"eagerly advanced epoch cache for header verification",

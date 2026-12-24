@@ -621,3 +621,29 @@ func TestUtxoAddressPrefixIndexDropTranslatesForProviders(t *testing.T) {
 		migration.SQL["mysql"].Expand,
 	)
 }
+
+// TestRegistryBatchSizesBelongToTheirMigrations pins each backfill's batch
+// size to its own migration: a size set outside its release branch overrides
+// every migration the loop visits after it.
+func TestRegistryBatchSizesBelongToTheirMigrations(t *testing.T) {
+	t.Parallel()
+	registry, err := cachedMySQLRegistry()
+	require.NoError(t, err)
+	want := map[string]int{
+		poolLiveStakeFundedSchemaRelease:      poolLiveStakeBatchPools,
+		indexerCborOffsetColumnsSchemaRelease: indexerCborOffsetBatchSize,
+		utxoSpendRowsSchemaRelease:            utxoSpendRowsBatchSize,
+		drepExpiringPowerSchemaRelease:        0,
+		poolExpiringStakeSchemaRelease:        0,
+	}
+	seen := 0
+	for _, migration := range registry {
+		size, ok := want[migration.Name]
+		if !ok {
+			continue
+		}
+		seen++
+		require.Equal(t, size, migration.BatchSize, migration.Name)
+	}
+	require.Equal(t, len(want), seen)
+}

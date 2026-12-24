@@ -41,6 +41,11 @@ const (
 	// error classification matches on it, so the fetcher and API must
 	// agree on the text.
 	OffchainFetchErrDecodeErrorPrefix = "metadata decode error"
+	// OffchainFetchErrBadContentTypePrefix prefixes the LastError recorded
+	// when the response Content-Type is not one db-sync accepts. The
+	// header value follows the prefix verbatim, because the API error
+	// message quotes it.
+	OffchainFetchErrBadContentTypePrefix = "unexpected content type: "
 
 	OffchainMetadataStatusPending = "pending"
 	OffchainMetadataStatusFetched = "fetched"
@@ -66,4 +71,11 @@ type OffchainMetadata struct {
 	ID             uint
 	FetchAttempts  uint
 	LastHTTPStatus uint
+}
+
+// OffchainMetadataPointer is an on-chain (URL, hash) pointer to an off-chain
+// document.
+type OffchainMetadataPointer struct {
+	URL  string
+	Hash []byte
 }

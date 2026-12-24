@@ -1239,23 +1239,10 @@ func TestForgeProceedsWhenPrimaryTipIsUninitialised(t *testing.T) {
 	)
 }
 
-// TestForgeCountsLeaderSlotLostToUnappliedRival pins the counter on the one
-// refusal this gate adds that runs BEFORE leader selection: the primary chain
-// tip already holds a block at the current slot while the ledger has not
-// applied it. That path returns before checkLeaderSafe, so a slot this node
-// was scheduled to lead moves about_to_lead and nothing else -- no
-// node_is_leader, no not_leader, no could_not_forge.
-//
-// It matters because one real-world event splits across two paths purely on
-// pipeline timing. A rival block at our leader slot that the ledger HAS
-// applied reaches the contested-slot branch above and moves both
-// slotBattlesTotal and could_not_forge; the same rival still unapplied lands
-// here. Without this counter a dashboard sees the lost block in the first case
-// and not in the second.
-//
-// The count is taken from isScheduledLeaderSlot, which this path already
-// consults to pick the log level, so the counter moves on exactly the slots
-// the WARN marks and never on an ordinary slot.
+// TestForgeCountsLeaderSlotLostToUnappliedRival covers an unapplied rival
+// when no safe alternative can be built. The gate runs before leadership
+// verification in that case, so the cached schedule determines whether the
+// refusal is counted as a lost leader slot.
 func TestForgeCountsLeaderSlotLostToUnappliedRival(t *testing.T) {
 	const leaderSlot = uint64(200)
 	for _, tc := range []struct {
@@ -1320,6 +1307,10 @@ func TestForgeCountsLeaderSlotLostToUnappliedRival(t *testing.T) {
 				"forge skip: primary chain tip already has a block at this slot",
 			)
 			require.Contains(t, logs.String(), tc.wantLevel)
+			require.Contains(
+				t, logs.String(),
+				`"detail":"safe_alternative_context_unavailable"`,
+			)
 			require.Equal(
 				t,
 				tc.wantCount,
@@ -2182,9 +2173,8 @@ func TestForgeReadsUpstreamSyncTipOncePerCycle(t *testing.T) {
 }
 
 // TestForgeDoesNotCountOurOwnUnappliedBlockAsLostLeaderSlot pins the
-// discriminator on the unapplied-tip refusal. The refusal itself is right for
-// every block at the primary chain tip -- forging again for that slot would
-// equivocate -- but only a RIVAL block there cost this node a leader slot.
+// ownership check on the unapplied primary chain tip. An own block must
+// prevent a second signature without being counted as a missed leader slot.
 // Our own just-forged block reaches the same branch while the ledger has not
 // applied it yet, and it is at a scheduled leader slot by construction: the
 // node was elected there, which is why it forged. Counting that as
@@ -2286,9 +2276,8 @@ func TestForgeDoesNotCountOurOwnUnappliedBlockAsLostLeaderSlot(t *testing.T) {
 				forger.checkAndForgeProduction(context.Background()),
 			)
 
-			// The refusal is unconditional either way: a second
-			// block for a slot the chain already has one for is
-			// never forged, whoever produced the first.
+			// Each case already used this slot, according to the
+			// tracker or fence. It cannot produce a second signature.
 			require.Zero(t, builder.calls)
 			require.Zero(t, broadcaster.calls)
 
@@ -2457,6 +2446,11 @@ type forgerTestSlotClock struct {
 	securityParam          int
 	stabilityWindow        uint64
 	slotsPerKESPeriod      uint64
+	// slotEnd, when set, is the instant NextSlotTime reports, so a test
+	// whose forger reads a pinned clock can place the slot boundary
+	// relative to it. Zero keeps the boundary a second ahead of the wall
+	// clock.
+	slotEnd time.Time
 }
 
 func (c forgerTestSlotClock) CurrentSlot() (uint64, error) {
@@ -2544,7 +2538,10 @@ func (c forgerTestSlotClock) PrimaryChainTipRelationAndHeader(
 // healthy clock reports for a leader forging inside its own slot. Handing
 // back the current instant would instead mean the slot has already closed,
 // and endorser-block production is skipped for a closed slot.
-func (forgerTestSlotClock) NextSlotTime() (time.Time, error) {
+func (c forgerTestSlotClock) NextSlotTime() (time.Time, error) {
+	if !c.slotEnd.IsZero() {
+		return c.slotEnd, nil
+	}
 	return time.Now().Add(time.Second), nil
 }
 
@@ -3524,10 +3521,15 @@ type forgerTestLeiosChecker struct {
 }
 
 type forgerTestConfirmedTxRemover struct {
+	slots  []uint64
 	hashes []string
 }
 
-func (r *forgerTestConfirmedTxRemover) RemoveTxsByHash(hashes []string) {
+func (r *forgerTestConfirmedTxRemover) RemoveTxsConfirmedAt(
+	slot uint64,
+	hashes []string,
+) {
+	r.slots = append(r.slots, slot)
 	r.hashes = append(r.hashes, hashes...)
 }
 
@@ -3560,6 +3562,7 @@ func TestCheckAndForgeProductionRemovesConfirmedTransactions(t *testing.T) {
 
 	require.NoError(t, forger.checkAndForgeProduction(context.Background()))
 	require.Equal(t, []string{tx.Hash().String()}, remover.hashes)
+	require.Equal(t, []uint64{block.SlotNumber()}, remover.slots)
 }
 
 func TestCheckAndForgeProductionUsesRetainedReconnectFrontier(t *testing.T) {
@@ -3762,6 +3765,36 @@ func (p *forgerTestLeiosParentAnnouncement) ParentLeiosAnnouncement(
 		return *p.rbHashAfterFirst, p.hash, p.ok, p.err
 	}
 	return p.rbHash, p.hash, p.ok, p.err
+}
+
+// TestCheckAndForgeProductionLostSelectionIsNotAFailure pins the outcome of a
+// forged block that chain selection refused in favour of the in-flight peer
+// block at the same height: like a lost slot battle it is not published and
+// not counted as a slot the node could not forge.
+func TestCheckAndForgeProductionLostSelectionIsNotAFailure(t *testing.T) {
+	var logs bytes.Buffer
+	forger, builder, broadcaster := newStaleTipTestForger(t, 10, 9, 9, &logs)
+	broadcaster.err = fmt.Errorf(
+		"chain rejected proposed block: %w",
+		ErrForgedBlockLostSelection,
+	)
+	var observed int
+	forger.blockForged = func(ledger.Block, []byte, time.Duration) {
+		observed++
+	}
+
+	require.NoError(t, forger.checkAndForgeProduction(context.Background()))
+
+	require.Equal(t, 1, builder.calls)
+	require.Equal(t, 1, broadcaster.calls)
+	require.Zero(t, observed)
+	require.Zero(t, testutil.ToFloat64(forger.metrics.forgeAdopted))
+	require.Zero(t, testutil.ToFloat64(forger.metrics.forgeCouldNot))
+	require.Contains(
+		t,
+		logs.String(),
+		"forged block lost chain selection to the in-flight peer block",
+	)
 }
 
 // TestCheckAndForgeProductionSkipsObserverWhenNotAdopted holds the
@@ -4100,6 +4133,7 @@ func TestCheckAndForgeProductionAdoptsUnavailableLeiosAnnouncement(
 		BlockBuilder:     builder,
 		BlockBroadcaster: broadcaster,
 		SlotClock: forgerTestSlotClock{
+			slotEnd:           retryTestNow.Add(time.Second),
 			currentSlot:       10,
 			chainTipSlot:      9,
 			slotsPerKESPeriod: 100,
@@ -4135,6 +4169,7 @@ func TestCheckAndForgeProductionAdoptsUnavailableLeiosAnnouncement(
 		PromRegistry: prometheus.NewRegistry(),
 	})
 	require.NoError(t, err)
+	pinForgeClock(forger)
 
 	require.NoError(t, forger.checkAndForgeProduction(context.Background()))
 
@@ -4225,6 +4260,7 @@ func TestCheckAndForgeProductionRejectsLeiosAnnouncementValidationFailure(
 				BlockBuilder:     builder,
 				BlockBroadcaster: broadcaster,
 				SlotClock: forgerTestSlotClock{
+					slotEnd:           retryTestNow.Add(time.Second),
 					currentSlot:       10,
 					chainTipSlot:      9,
 					slotsPerKESPeriod: 100,
@@ -4261,6 +4297,7 @@ func TestCheckAndForgeProductionRejectsLeiosAnnouncementValidationFailure(
 				PromRegistry: prometheus.NewRegistry(),
 			})
 			require.NoError(t, err)
+			pinForgeClock(forger)
 
 			forgeErr := forger.checkAndForgeProduction(ctx)
 			require.ErrorIs(t, forgeErr, test.want)
@@ -4339,6 +4376,7 @@ func TestCheckAndForgeProductionCertifiesLeiosEBAfterAdoption(t *testing.T) {
 				BlockBuilder:     builder,
 				BlockBroadcaster: broadcaster,
 				SlotClock: forgerTestSlotClock{
+					slotEnd:           retryTestNow.Add(time.Second),
 					currentSlot:       10,
 					chainTipSlot:      9,
 					slotsPerKESPeriod: 100,
@@ -4374,6 +4412,7 @@ func TestCheckAndForgeProductionCertifiesLeiosEBAfterAdoption(t *testing.T) {
 				PromRegistry: prometheus.NewRegistry(),
 			})
 			require.NoError(t, err)
+			pinForgeClock(forger)
 
 			require.NoError(
 				t,

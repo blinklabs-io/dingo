@@ -17,6 +17,7 @@ package ledger
 import (
 	"bytes"
 	"context"
+	"sync/atomic"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database"
@@ -51,6 +52,23 @@ var OpenLiveSetAtForTest func(
 
 // LiveSetOfForTest returns the set OpenLiveSetForTest already opened for db.
 var LiveSetOfForTest func(db *database.Database) (UtxoSetWriter, bool)
+
+// DRepSumForbiddenForTest is installed by the external tests. It returns a
+// set, and the views of it a transaction pins, that fail a DRep power read
+// summed from the delegators instead of answered from the maintained totals.
+var DRepSumForbiddenForTest func(UtxoSetWriter) UtxoSetWriter
+
+// StateFloorForTest is installed by the external tests. It returns a set,
+// and the views of it a transaction pins, whose state journal no longer holds
+// the changes at slots below floor, as after a row load, while its UTxO
+// journal still reaches them.
+var StateFloorForTest func(set UtxoSetWriter, floor uint64) UtxoSetWriter
+
+// WithholdBoundaryWritesForTest observes live rollover snapshots while
+// leaving their rows absent in the otherwise up-to-date ledger store.
+var WithholdBoundaryWritesForTest func(
+	UtxoSetWriter, func(models.GovernanceBoundarySnapshot),
+) (UtxoSetWriter, func())
 
 // seedLedgerOf returns a ledger over db's LedgerDB set to seed state
 // through, opening the set first if no fixture has yet.
@@ -308,3 +326,8 @@ var (
 	SeedImportPoolForTest    = seedImportPool
 	SeedCreateDrepForTest    = seedCreateDrep
 )
+
+// CountAccountLoadsForTest is installed by the external tests. It returns a
+// set whose account reads, and those of the views of it a transaction pins,
+// are counted, and the counter.
+var CountAccountLoadsForTest func(UtxoSetWriter) (UtxoSetWriter, *atomic.Uint64)

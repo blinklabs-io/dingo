@@ -27,7 +27,10 @@ func (b *Blockfrost) writeAddressQueryError(
 	address string,
 	what string,
 ) {
-	if errors.Is(err, ErrAddressNotFound) {
+	if b.writeTipUnavailable(w, err) {
+		return
+	}
+	if errors.Is(err, ErrAddressNotFound) || errors.Is(err, ErrAssetNotFound) {
 		writeError(
 			w,
 			http.StatusNotFound,
@@ -130,11 +133,26 @@ func (b *Blockfrost) handleAddressAssetUTXOs(
 	if !ok {
 		return
 	}
-	policyID, assetName, ok := parseAssetOrWriteError(w, r.PathValue("asset"))
-	if !ok {
+	address := r.PathValue("address")
+	// Blockfrost checks the address before the asset, so a request with both
+	// malformed reports the address.
+	if err := b.node.ValidateUTxOAddress(address); err != nil {
+		writeBadRequest(
+			w,
+			"Invalid address for this network or malformed address format.",
+		)
 		return
 	}
-	address := r.PathValue("address")
+	var (
+		policyID  = lovelaceUnit
+		assetName []byte
+	)
+	if asset := r.PathValue("asset"); asset != lovelaceUnit {
+		policyID, assetName, ok = parseAssetOrWriteError(w, asset, false)
+		if !ok {
+			return
+		}
+	}
 	utxos, total, err := b.node.AddressAssetUTXOs(
 		r.Context(), address, policyID, assetName, params,
 	)
@@ -153,15 +171,15 @@ func (b *Blockfrost) handleAddressAssetUTXOs(
 func parseAssetOrWriteError(
 	w http.ResponseWriter,
 	asset string,
+	oddLengthNotFound bool,
 ) (string, []byte, bool) {
 	policyID, assetName, err := parseAssetIdentifier(asset)
+	if errors.Is(err, errUpperCaseHex) {
+		writeComponentNotFound(w)
+		return "", nil, false
+	}
 	if err != nil {
-		writeError(
-			w,
-			http.StatusBadRequest,
-			"Bad Request",
-			"Invalid asset identifier.",
-		)
+		writeAssetIdentifierError(w, err, oddLengthNotFound)
 		return "", nil, false
 	}
 	return policyID, assetName, true

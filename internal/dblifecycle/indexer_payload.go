@@ -144,15 +144,3 @@ func CaptureIndexerPayload(
 // payloadBackupAttempts bounds how often a backup is retaken because the
 // IndexerDB tip moved while it ran.
 const payloadBackupAttempts = 3
-
-// ReadIndexerPayload reads the authenticated manifest's IndexerDB description.
-func ReadIndexerPayload(snapshotDir string) (IndexerPayload, error) {
-	m, err := lifecycle.ReadManifest(snapshotDir)
-	if err != nil {
-		return IndexerPayload{}, err
-	}
-	if m.IndexerSHA256 == "" {
-		return IndexerPayload{}, errors.New("the snapshot carries no IndexerDB payload")
-	}
-	return IndexerPayload{SHA256: m.IndexerSHA256, Bytes: m.IndexerBytes, TipSlot: m.IndexerTipSlot, TipHash: m.IndexerTipHash}, nil
-}

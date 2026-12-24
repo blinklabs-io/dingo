@@ -292,10 +292,6 @@ func readPersistedGateValues(
 	return readGateValuesFrom(cfg)
 }
 
-// newHost builds the plugin host readGateValuesFrom opens a store on. Tests
-// replace it to register a stand-in provider.
-var newHost = internalplugins.NewHost
-
 // readGateValuesFrom opens the configured metadata store alone and returns
 // the settings v0.94.2 recorded in it: the node_settings row with
 // node_settings_gate copied on top, since the gate table is authoritative
@@ -305,7 +301,7 @@ func readGateValuesFrom(
 	cfg *config.Config,
 ) (values nodesettings.Values, ok bool, err error) {
 	ctx := context.Background()
-	host, err := newHost()
+	host, err := internalplugins.NewHost()
 	if err != nil {
 		slog.Debug(
 			"settingsresolve: failed to build plugin host",
@@ -321,7 +317,16 @@ func readGateValuesFrom(
 			)
 		}
 	}()
+	return readGateValuesOnHost(ctx, host, cfg)
+}
 
+// readGateValuesOnHost opens the configured metadata store on host for the
+// read. The caller owns the host.
+func readGateValuesOnHost(
+	ctx context.Context,
+	host *plugin.Host,
+	cfg *config.Config,
+) (values nodesettings.Values, ok bool, err error) {
 	store, err := plugin.Resolve[metadata.MetadataStore](
 		ctx,
 		host,
@@ -355,7 +360,7 @@ func readGateValuesFrom(
 		}
 	}()
 
-	row, err := store.GetNodeSettings(context.Background())
+	row, err := store.GetNodeSettings(ctx)
 	if err != nil {
 		slog.Debug(
 			"settingsresolve: failed to read the node_settings row",
@@ -363,7 +368,7 @@ func readGateValuesFrom(
 		)
 		return nil, false, nil
 	}
-	gates, err := store.GetNodeSettingsGates(context.Background())
+	gates, err := store.GetNodeSettingsGates(ctx)
 	if err != nil {
 		slog.Debug(
 			"settingsresolve: failed to read node settings gates",
@@ -403,8 +408,7 @@ func overrideEligibleGateNames() map[string]bool {
 // that carry its configured value and provenance.
 type gateBinding struct {
 	name string
-	// provenance lists the dotted Config field path(s) (see
-	// internal/config.GatedFieldPaths) whose provenance determines whether
+	// provenance lists the dotted Config field paths that determine whether
 	// this gate's configured value was operator-supplied. More than one path
 	// applies to a gate encoding both an enabled flag and a companion value
 	// (e.g. pledge_leverage: PledgeLeverageEnabled and PledgeLeverage).

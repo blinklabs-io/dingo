@@ -26,14 +26,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestKeyFileLoadersRejectFIFOWithoutWriter(t *testing.T) {
+func TestKeyFileReadersRejectFIFOWithoutWriter(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name string
-		load func(string) (*loadedKey, error)
+		read func(string) ([]byte, error)
 	}{
-		{name: "secret key", load: loadKeyFromFile},
-		{name: "operational certificate", load: loadOpCertFromFile},
+		{name: "secret key", read: ReadSecretKeyFile},
+		{name: "operational certificate", read: ReadRegularKeyFile},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -45,7 +45,7 @@ func TestKeyFileLoadersRejectFIFOWithoutWriter(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				_, err := test.load(path)
+				_, err := test.read(path)
 				result <- err
 			}()
 			t.Cleanup(func() {
@@ -63,7 +63,7 @@ func TestKeyFileLoadersRejectFIFOWithoutWriter(t *testing.T) {
 					_ = writer.Close()
 				}
 				testutil.RequireReceive(
-					t, done, testutil.AsyncWait, "blocked FIFO loader cleanup",
+					t, done, testutil.AsyncWait, "blocked FIFO reader cleanup",
 				)
 			})
 
@@ -73,4 +73,16 @@ func TestKeyFileLoadersRejectFIFOWithoutWriter(t *testing.T) {
 			require.ErrorIs(t, err, ErrNotRegularFile)
 		})
 	}
+}
+
+func TestInsecureFileModeUnix(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "vrf.skey")
+	require.NoError(t, os.WriteFile(path, []byte("secret"), 0o600))
+	// Set the mode after creation so this test does not depend on the umask.
+	require.NoError(t, os.Chmod(path, 0o644))
+
+	_, err := ReadSecretKeyFile(path)
+	require.ErrorIs(t, err, ErrInsecureFileMode)
 }

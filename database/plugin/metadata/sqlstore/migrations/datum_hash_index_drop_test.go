@@ -67,6 +67,7 @@ func TestDatumHashDuplicateIndexDrop(t *testing.T) {
 
 	registry, err := migrations.SQLiteRegistry()
 	require.NoError(t, err)
+	registry = registryBeforeUtxoSpendRows(t, registry)
 	run := func() {
 		runner := migrations.Runner{
 			DB:       db,
@@ -89,8 +90,8 @@ WHERE type = 'index' AND name = 'sqlite_autoindex_datum_1'`).Scan(&autoindexes))
 
 	for _, query := range []string{
 		`SELECT raw_datum FROM datum WHERE hash = ?`,
-		`SELECT u.id FROM datum d
-JOIN utxo u ON u.datum_id = d.id WHERE d.hash = ?`,
+		`SELECT d.raw_datum FROM utxo u
+LEFT JOIN datum d ON d.hash = u.datum_hash WHERE u.datum_hash = ?`,
 	} {
 		require.Contains(t, datumQueryPlan(t, db, query),
 			"sqlite_autoindex_datum_1", query)

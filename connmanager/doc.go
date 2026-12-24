@@ -20,8 +20,15 @@
 //
 // ConnectionManager is the top-level type. It publishes events on the
 // EventBus for every connection lifecycle transition — inbound,
-// outbound, closed, recycle-requested — which the ouroboros, peergov,
-// and chainselection packages subscribe to.
+// outbound, closed, recycle-requested — which the ouroboros and peergov
+// packages subscribe to.
+//
+// Releasing a closed connection's ConnectionId-keyed state is not left to
+// those subscribers. A reconnect between nodes that dial from their
+// listening ports reuses the ConnectionId, so the manager runs
+// ConnTeardownFunc synchronously for each closed or evicted node-to-node
+// connection and registers no other connection under that id until it
+// returns.
 //
 // This package intentionally does not know anything about Ouroboros
 // mini-protocols. It hands accepted connections over to the ouroboros

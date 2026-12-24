@@ -1,0 +1,1392 @@
+//go:build linux
+
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package benchci
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"time"
+
+	"github.com/blinklabs-io/dingo/internal/test/devnet/experiment"
+)
+
+// RecordedResourceSample preserves native sampler semantics and clock quality.
+type RecordedResourceSample struct {
+	JournalSequence uint64                    `json:"journal_sequence"`
+	Sample          experiment.ResourceSample `json:"sample"`
+}
+
+// NodeResources keeps node eligibility separate from collector identity.
+type NodeResources struct {
+	ResourceDistributions       *ResourceDistributionResult           `json:"resource_distributions"`
+	FirstReceptions             []FirstReception                      `json:"first_receptions"`
+	FirstReceptionDistributions []FirstReceptionDistribution          `json:"first_reception_distributions"`
+	UnavailableSamplerReads     []UnavailableSamplerRead              `json:"unavailable_sampler_reads"`
+	DiffusionDistributions      []DiffusionDistribution               `json:"diffusion_distributions"`
+	GoRuntimeRestarts           []GoRuntimeRestart                    `json:"go_runtime_restarts"`
+	ForgePhaseDistributions     []ForgePhaseDistribution              `json:"forge_phase_distributions"`
+	ForgeTardinessDistributions []ForgeTardinessDistribution          `json:"forge_tardiness_distributions"`
+	ForgeTardiness              []ForgeTardiness                      `json:"forge_tardiness"`
+	ReferenceBlocks             []ReferenceBlockLifecycle             `json:"reference_blocks"`
+	ReferencePublications       []ReferencePublication                `json:"reference_publications"`
+	ReferenceHeaderDispatches   []ReferenceHeaderDispatch             `json:"reference_header_dispatches"`
+	SelectedChain               *SelectedChainRecording               `json:"selected_chain"`
+	SelectedChainUnavailable    string                                `json:"selected_chain_unavailable"`
+	ReferenceFetchTimings       []ReferenceFetchTiming                `json:"reference_fetch_timings"`
+	ReferenceHeaderNotices      []ReferenceHeaderNotice               `json:"reference_header_notices"`
+	NativeBlocks                *NativeBlockAnalysis                  `json:"native_blocks"`
+	NativeDiffusion             *NativeDiffusionAnalysis              `json:"native_diffusion"`
+	NativeTransport             *NativeTransportAnalysis              `json:"native_transport"`
+	ServedRanges                []experiment.NativeObservation        `json:"native_served_ranges"`
+	ReferenceFetchRequests      []ReferenceFetchRequest               `json:"reference_fetch_requests"`
+	ReferenceFetchReceipts      []ReferenceFetchReceipt               `json:"reference_fetch_receipts"`
+	SlotClocks                  []RecordedSlotClock                   `json:"slot_clocks"`
+	SlotClockUnavailable        string                                `json:"slot_clock_unavailable"`
+	Role                        string                                `json:"role"`
+	NativeForgeHostTimings      []NativeForgeHostTiming               `json:"native_forge_host_timings"`
+	ReferenceForgeHostTimings   []ReferenceForgeHostTiming            `json:"reference_forge_host_timings"`
+	AdmissionWindow             *AdmissionWindow                      `json:"admission_window"`
+	HostClockUnavailable        string                                `json:"host_clock_unavailable"`
+	GHCHostTimings              []GHCCollectionHostTiming             `json:"ghc_host_timings"`
+	ReferenceHostSnapshots      []ReferenceSnapshotHostTiming         `json:"reference_host_snapshots"`
+	GHCHostSnapshotLiveData     []GHCHostSnapshotLiveData             `json:"ghc_host_snapshot_live_data"`
+	Name                        string                                `json:"name"`
+	Eligible                    bool                                  `json:"eligible"`
+	Implementation              string                                `json:"implementation"`
+	Identity                    experiment.ProcessIdentity            `json:"identity"`
+	Samples                     []RecordedResourceSample              `json:"samples"`
+	Intervals                   []ResourceInterval                    `json:"intervals"`
+	WholeNodeCPU                *WholeNodeCPUWindow                   `json:"whole_node_cpu"`
+	Snapshots                   []NativeSnapshot                      `json:"lifetime_snapshots"`
+	Admissions                  *NativeAdmissionAnalysis              `json:"lifetime_admissions"`
+	Forge                       *NativeForgeAnalysis                  `json:"lifetime_forge"`
+	Reference                   []ReferenceObservation                `json:"reference_observations"`
+	MempoolSamples              []MonitoredMempool                    `json:"monitored_mempool"`
+	GoRuntime                   []RecordedGoRuntime                   `json:"go_runtime"`
+	ReferenceRuntime            []ReferenceRuntimeDiagnostics         `json:"reference_runtime"`
+	ReferenceAdmissions         *ReferenceAdmissionAnalysis           `json:"lifetime_reference_admissions"`
+	ReferenceForge              *ReferenceForgeAnalysis               `json:"lifetime_reference_forge"`
+	ReferenceForgeTimings       []ReferenceForgeTiming                `json:"reference_forge_timings"`
+	ReferenceSnapshots          []ReferenceSnapshot                   `json:"reference_snapshots"`
+	ReferenceEventLog           *experiment.ReferenceEventLogArtifact `json:"reference_eventlog"`
+	GHCCollections              *GHCCollections                       `json:"ghc_collections"`
+	GHCClockCoverage            *GHCClockCoverage                     `json:"ghc_clock_coverage"`
+	GHCTimings                  []GHCCollectionTiming                 `json:"ghc_timings"`
+	GHCSnapshotLiveData         []GHCSnapshotLiveData                 `json:"ghc_snapshot_live_data"`
+	LedgerViews                 []NativeLedgerView                    `json:"native_ledger_views"`
+}
+
+// ResourceRecording describes resource arithmetic, not full-suite acceptance.
+// The complete declared plan and all boundary intervals remain attached.
+type ResourceRecording struct {
+	ClusterPublicationDistributions []ClusterPublicationDistribution `json:"cluster_publication_distributions"`
+	ClusterPublications             []ClusterPublicationPropagation  `json:"cluster_publications"`
+	Plan                            json.RawMessage                  `json:"plan"`
+	Window                          MeasurementWindow                `json:"window"`
+	UTCWindow                       UTCWindow                        `json:"utc_window"`
+	Nodes                           []NodeResources                  `json:"nodes"`
+	Collector                       *NodeResources                   `json:"collector"`
+	HostClock                       *HostClockModel                  `json:"host_clock"`
+	HostWindow                      *HostWindow                      `json:"host_window"`
+	HostClockUnavailable            string                           `json:"host_clock_unavailable"`
+}
+
+// WriteResourceRecording verifies a completed trial before writing its resource,
+// source-native and runtime results. It refuses to replace an earlier result.
+// This component result does not certify full experiment-catalogue acceptance.
+func WriteResourceRecording(directory string) (resultErr error) {
+	result, err := ReadResourceRecording(directory)
+	if err != nil {
+		return err
+	}
+	file, err := os.OpenFile(
+		filepath.Join(directory, "resources.json"),
+		os.O_WRONLY|os.O_CREATE|os.O_EXCL,
+		0o600,
+	)
+	if err != nil {
+		return err
+	}
+	defer func() { resultErr = errors.Join(resultErr, file.Sync(), file.Close()) }()
+	return json.NewEncoder(file).Encode(result)
+}
+
+type resourceNodePlan struct {
+	Process                  experiment.ProcessSpec               `json:"process"`
+	Mode                     string                               `json:"mode"`
+	PID                      int                                  `json:"pid"`
+	Eligible                 bool                                 `json:"eligible"`
+	RequireNative            bool                                 `json:"require_native"`
+	NtC                      string                               `json:"ntc"`
+	MempoolSampling          *experiment.MempoolSampling          `json:"mempool_sampling,omitempty"`
+	GoRuntimeSampling        *experiment.GoRuntimeSampling        `json:"go_runtime_sampling,omitempty"`
+	ReferenceTxConfiguration *experiment.ReferenceTxConfiguration `json:"reference_tx_configuration,omitempty"`
+	ReferenceEventLog        *experiment.ReferenceEventLog        `json:"reference_eventlog,omitempty"`
+	Endpoint                 struct {
+		Role        string `json:"Role"`
+		IsDingo     bool   `json:"IsDingo"`
+		IsReference bool   `json:"IsReference"`
+	} `json:"endpoint"`
+}
+
+type resourcePlan struct {
+	Actions            []runtimeAction    `json:"actions"`
+	ArtifactDirectory  string             `json:"artifact_directory"`
+	Version            int                `json:"version"`
+	ID                 string             `json:"id"`
+	MeasurementNS      int64              `json:"measurement_ns"`
+	RequireUTC         bool               `json:"require_utc"`
+	ClockUncertaintyNS int64              `json:"clock_uncertainty_ns"`
+	Nodes              []resourceNodePlan `json:"nodes"`
+}
+
+type resourceNodeCapture struct {
+	selected          *selectedChainReducer
+	plan              resourceNodePlan
+	result            NodeResources
+	anchor            *resourceAnchor
+	resourceFinal     bool
+	native            *experiment.NativeCapture
+	finalized         map[string]bool
+	admissions        NativeAdmissionReducer
+	forge             NativeForgeReducer
+	transport         []experiment.NativeObservation
+	diffusion         []experiment.NativeObservation
+	mempoolStart      *int64
+	mempoolFinal      bool
+	mempoolSamples    []experiment.MempoolSample
+	goRuntimeStart    *int64
+	goRuntimeFinal    bool
+	goRuntimeSamples  []experiment.GoRuntimeSample
+	runtimeActions    []runtimeAction
+	runtimeActionRows []experiment.Record
+}
+
+type resourceAnchor struct {
+	ControllerNS int64     `json:"controller_elapsed_ns"`
+	PeriodNS     int64     `json:"period_ns"`
+	ToleranceNS  int64     `json:"tolerance_ns"`
+	UTC          time.Time `json:"-"`
+}
+
+// ReadResourceRecording independently verifies the journal, raw streams,
+// declared daemon identities, native finalizers and resource cadence. It returns
+// no result on failure. Missing native window offsets cannot be replaced with
+// wall timestamps or collection times.
+func ReadResourceRecording(directory string) (*ResourceRecording, error) {
+	var result ResourceRecording
+	var plan resourcePlan
+	var start, end *experiment.MeasurementBoundary
+	var startSequence uint64
+	var collector *resourceNodeCapture
+	var hostStart, hostFinal *experiment.HostClockPair
+	nodes := make(map[string]*resourceNodeCapture)
+	err := experiment.ReadCompletedStreams(
+		directory,
+		func(row experiment.Record, frame *experiment.JSONRecord) error {
+			if before, ok := strings.CutSuffix(row.Source, ".selected_chain"); ok {
+				node := nodes[before]
+				if node == nil || node.selected == nil ||
+					node.result.Identity.PID == 0 {
+					return errors.New(
+						"selected-chain evidence lacks its declared node and collector role",
+					)
+				}
+				return node.selected.observe(row)
+			}
+			switch row.Kind {
+			case "collector.roles":
+				if row.Source != "selected-chain-collector" {
+					return nil
+				}
+				if row.Session != 0 {
+					return errors.New(
+						"selected-chain role has an invalid controller session",
+					)
+				}
+				var role struct {
+					Kind      string `json:"kind"`
+					Eligible  *bool  `json:"eligible_nodes"`
+					Endpoints []struct {
+						Name        string `json:"Name"`
+						Address     string `json:"Address"`
+						IsReference bool   `json:"IsReference"`
+					} `json:"endpoints"`
+				}
+				if err := json.Unmarshal(row.Data, &role); err != nil {
+					return err
+				}
+				if role.Kind != "selected-chain-node-to-client" ||
+					role.Eligible == nil ||
+					*role.Eligible ||
+					len(role.Endpoints) == 0 {
+					return errors.New(
+						"selected-chain collector role is incomplete or eligible as a measured node",
+					)
+				}
+				expected := 0
+				for _, node := range nodes {
+					if node.plan.Eligible && node.plan.Endpoint.IsReference {
+						expected++
+					}
+				}
+				if len(role.Endpoints) != expected {
+					return errors.New(
+						"selected-chain role omits declared reference members",
+					)
+				}
+				for _, ep := range role.Endpoints {
+					node := nodes[ep.Name]
+					if node == nil || node.selected != nil ||
+						!node.plan.Eligible ||
+						!node.plan.Endpoint.IsReference ||
+						!ep.IsReference ||
+						ep.Address != node.plan.NtC {
+						return errors.New(
+							"selected-chain role differs from its declared reference NtC endpoint",
+						)
+					}
+					node.selected = &selectedChainReducer{}
+				}
+				return nil
+			case "trial.preparation":
+				if result.Plan != nil || row.Source != "controller" ||
+					row.Session != 0 {
+					return errors.New(
+						"duplicate or invalid resource trial declaration",
+					)
+				}
+				if err := json.Unmarshal(row.Data, &plan); err != nil {
+					return err
+				}
+				if plan.Version != 1 || plan.ID == "" ||
+					plan.MeasurementNS <= 0 ||
+					len(plan.Nodes) == 0 ||
+					plan.RequireUTC && plan.ClockUncertaintyNS <= 0 {
+					return errors.New(
+						"missing resource trial population, duration or clock bound",
+					)
+				}
+				result.Plan = bytes.Clone(row.Data)
+				for _, n := range plan.Nodes {
+					if n.Process.Name == "" ||
+						n.Process.Name == "benchmark-collector" ||
+						n.Process.Generation == 0 ||
+						nodes[n.Process.Name] != nil ||
+						n.Endpoint.IsDingo == n.Endpoint.IsReference ||
+						(n.Mode != "managed" && n.Mode != "attach") ||
+						n.RequireNative && !n.Endpoint.IsDingo {
+						return errors.New(
+							"invalid or duplicate resource node declaration",
+						)
+					}
+					implementation := "reference"
+					if n.Endpoint.IsDingo {
+						implementation = "dingo"
+					}
+					capture := &resourceNodeCapture{
+						plan: n,
+						result: NodeResources{
+							Name:           n.Process.Name,
+							Role:           n.Endpoint.Role,
+							Eligible:       n.Eligible,
+							Implementation: implementation,
+						},
+						finalized: make(map[string]bool),
+					}
+					for _, action := range plan.Actions {
+						if action.Node == n.Process.Name {
+							capture.runtimeActions = append(
+								capture.runtimeActions,
+								action,
+							)
+						}
+					}
+					if n.RequireNative {
+						capture.native = &experiment.NativeCapture{}
+					}
+					nodes[n.Process.Name] = capture
+				}
+			case "trial.measurement.start", "trial.measurement.end":
+				if result.Plan == nil || row.Source != "controller" ||
+					row.Session != 0 {
+					return errors.New(
+						"measurement boundary lacks its controller declaration",
+					)
+				}
+				if err := requiredResourceFields(row.Data, "scheduled", "scheduled_elapsed_ns", "occurred_elapsed_ns", "duration_ns", "wake_lateness_ns"); err != nil {
+					return err
+				}
+				var b experiment.MeasurementBoundary
+				if err := json.Unmarshal(row.Data, &b); err != nil {
+					return err
+				}
+				if b.Scheduled.IsZero() || b.ScheduledNS < 0 ||
+					b.OccurredNS < b.ScheduledNS ||
+					b.OccurredNS > row.ElapsedNS ||
+					b.WakeLatenessNS != b.OccurredNS-b.ScheduledNS ||
+					b.DurationNS != plan.MeasurementNS {
+					return errors.New("invalid native measurement boundary")
+				}
+				if row.Kind == "trial.measurement.start" {
+					if start != nil || end != nil {
+						return errors.New(
+							"duplicate or reordered measurement start",
+						)
+					}
+					start = &b
+					startSequence = row.Sequence
+				} else {
+					if start == nil || end != nil {
+						return errors.New("duplicate or reordered measurement end")
+					}
+					end = &b
+				}
+			case "collector.declaration":
+				if result.Plan == nil || collector != nil ||
+					row.Source != "controller" ||
+					row.Session != 0 {
+					return errors.New(
+						"invalid or repeated collector declaration",
+					)
+				}
+				var declaration struct {
+					Process experiment.ProcessSpec `json:"process"`
+					PID     int                    `json:"pid"`
+				}
+				if err := json.Unmarshal(row.Data, &declaration); err != nil {
+					return err
+				}
+				if declaration.Process.Name != "benchmark-collector" ||
+					declaration.Process.Generation != 1 ||
+					declaration.PID <= 0 ||
+					nodes[declaration.Process.Name] != nil {
+					return errors.New(
+						"collector identity conflicts with the declared node population",
+					)
+				}
+				collector = &resourceNodeCapture{
+					plan: resourceNodePlan{
+						Process: declaration.Process,
+						Mode:    "attach",
+						PID:     declaration.PID,
+					},
+					result: NodeResources{
+						Name:           declaration.Process.Name,
+						Role:           "collector",
+						Implementation: "collector",
+					},
+				}
+				nodes[declaration.Process.Name] = collector
+			case "process.start", "process.attach":
+				if node := nodes[row.Source]; node != nil {
+					if err := node.process(row); err != nil {
+						return err
+					}
+				}
+			case "host.clock.start", "host.clock.final":
+				if collector == nil || collector.result.Identity.PID == 0 ||
+					row.Source != "benchmark-collector" ||
+					row.Session != collector.plan.Process.Generation {
+					return errors.New(
+						"host clock lacks its attested collector generation",
+					)
+				}
+				if err := requiredResourceFields(row.Data, "identity", "clock"); err != nil {
+					return err
+				}
+				var data struct {
+					Identity experiment.ProcessIdentity `json:"identity"`
+					Clock    experiment.HostClockPair   `json:"clock"`
+				}
+				if err := json.Unmarshal(row.Data, &data); err != nil {
+					return err
+				}
+				if !reflect.DeepEqual(
+					data.Identity,
+					collector.result.Identity,
+				) {
+					return errors.New("host clock collector identity changed")
+				}
+				if _, _, err := data.Clock.OffsetBounds(); err != nil {
+					return err
+				}
+				if row.Kind == "host.clock.start" {
+					if hostStart != nil || hostFinal != nil {
+						return errors.New(
+							"duplicate or reordered initial host clock",
+						)
+					}
+					for _, n := range plan.Nodes {
+						if nodes[n.Process.Name].result.Identity.PID != 0 {
+							return errors.New(
+								"initial host clock followed daemon startup",
+							)
+						}
+					}
+					hostStart = &data.Clock
+				} else {
+					if hostStart == nil || hostFinal != nil || !collector.resourceFinal {
+						return errors.New("missing, repeated or premature final host clock")
+					}
+					hostFinal = &data.Clock
+				}
+			case "resource.sampler.start",
+				"resource.sample",
+				"resource.sampler.final":
+				node := nodes[row.Source]
+				if node == nil || row.Session != node.plan.Process.Generation ||
+					node.result.Identity.PID == 0 {
+					return errors.New(
+						"resource sample lacks a declared daemon generation",
+					)
+				}
+				if err := node.observeSample(row, plan.RequireUTC, plan.ClockUncertaintyNS); err != nil {
+					return err
+				}
+			case "mempool.sampler.start",
+				"mempool.sample",
+				"mempool.sampler.final":
+				node := nodes[row.Source]
+				if node == nil || row.Session != node.plan.Process.Generation ||
+					node.result.Identity.PID == 0 {
+					return errors.New(
+						"mempool sample lacks a declared daemon generation",
+					)
+				}
+				if err := node.observeMempool(row); err != nil {
+					return err
+				}
+			case "action.start",
+				"action.end",
+				"restart.accepted",
+				"restart.ready",
+				"restart.native_lifetimes":
+				if node := nodes[row.Source]; node != nil &&
+					(node.plan.GoRuntimeSampling != nil || node.plan.MempoolSampling != nil) {
+					node.runtimeActionRows = append(node.runtimeActionRows, row)
+				}
+			case "go_runtime.sampler.start",
+				"go_runtime.sample",
+				"go_runtime.sampler.final":
+				node := nodes[row.Source]
+				if node == nil || row.Session != node.plan.Process.Generation ||
+					node.result.Identity.PID == 0 ||
+					!node.plan.Endpoint.IsDingo {
+					return errors.New(
+						"go runtime sample lacks a declared Dingo generation",
+					)
+				}
+				if err := node.observeGoRuntime(row); err != nil {
+					return err
+				}
+			case "epoch.baseline",
+				"epoch.stable_candidate",
+				"ledger.snapshot",
+				"epoch.clock_horizon":
+				node := nodes[row.Source]
+				if node == nil ||
+					node.plan.Process.Name == "benchmark-collector" {
+					return errors.New("ledger clock has no declared node")
+				}
+				if err := node.observeSlotClock(row); err != nil {
+					return err
+				}
+			case "reference.eventlog.final":
+				node := nodes[row.Source]
+				if node == nil {
+					return errors.New("reference eventlog has no declared node")
+				}
+				if err := node.observeReferenceEventLog(row, plan.ArtifactDirectory, directory); err != nil {
+					return err
+				}
+			case "stream.final":
+				for _, suffix := range []string{".stdout", ".stderr"} {
+					if node := nodes[strings.TrimSuffix(row.Source, suffix)]; node != nil &&
+						strings.HasSuffix(row.Source, suffix) {
+						if row.Session != node.plan.Process.Generation {
+							return errors.New(
+								"resource stream belongs to a different daemon generation",
+							)
+						}
+						node.finalized[suffix] = true
+					}
+				}
+			}
+			if frame != nil && strings.HasSuffix(row.Source, ".stdout") {
+				if node := nodes[strings.TrimSuffix(row.Source, ".stdout")]; node != nil &&
+					node.plan.Endpoint.IsReference {
+					if row.Session != node.plan.Process.Generation {
+						return errors.New(
+							"reference observation belongs to a different daemon generation",
+						)
+					}
+					observation, err := DecodeReferenceObservation(
+						node.result.Name,
+						row.Session,
+						row.SourceSequence,
+						frame.Raw,
+					)
+					if err != nil {
+						return err
+					}
+					if observation != nil {
+						node.result.Reference = append(
+							node.result.Reference,
+							*observation,
+						)
+						if observation.Namespace == "Resources" {
+							var previous *ReferenceRuntimeDiagnostics
+							if count := len(node.result.ReferenceRuntime); count > 0 {
+								previous = &node.result.ReferenceRuntime[count-1]
+							}
+							runtime, err := ReduceReferenceRuntime(
+								*observation,
+								previous,
+							)
+							if err != nil {
+								return err
+							}
+							node.result.ReferenceRuntime = append(
+								node.result.ReferenceRuntime,
+								runtime,
+							)
+						}
+					}
+				}
+			}
+			if frame != nil && strings.HasSuffix(row.Source, ".stdout") {
+				if node := nodes[strings.TrimSuffix(row.Source, ".stdout")]; node != nil &&
+					node.native != nil {
+					if row.Session != node.plan.Process.Generation {
+						return errors.New(
+							"native resource source belongs to a different generation",
+						)
+					}
+					if err := node.native.Observe(frame.Raw); err != nil {
+						return err
+					}
+					observations, err := experiment.NativeObservations(
+						frame.Raw,
+					)
+					if err != nil {
+						return err
+					}
+					for _, observation := range observations {
+						if observation.Name == "blockfetch.request.transport" ||
+							observation.Name == "blockfetch.body.transport" ||
+							observation.Name == "blockfetch.frame.transport" {
+							node.transport = append(node.transport, observation)
+						}
+
+						if observation.Name == "block.header.decode" ||
+							observation.Name == "block.body.decode" || nativeBlockStageName(observation.Name) {
+							node.diffusion = append(node.diffusion, observation)
+						}
+
+						if observation.Name == "blockfetch.range.served" {
+							node.result.ServedRanges = append(
+								node.result.ServedRanges,
+								observation,
+							)
+						}
+						if observation.Name == "ledger.view.published" {
+							view, err := ReduceNativeLedgerView(observation)
+							if err != nil {
+								return err
+							}
+							node.result.LedgerViews = append(
+								node.result.LedgerViews,
+								view,
+							)
+						}
+						if err := node.forge.Observe(observation); err != nil {
+							return err
+						}
+						if err := node.admissions.Observe(observation); err != nil {
+							return err
+						}
+						if observation.Name == "snapshot.local" {
+							snapshot, err := ReduceNativeSnapshot(observation)
+							if err != nil {
+								return err
+							}
+							node.result.Snapshots = append(
+								node.result.Snapshots,
+								snapshot,
+							)
+						}
+					}
+				}
+			}
+			return nil
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+	if start == nil || end == nil || end.ScheduledNS <= start.ScheduledNS ||
+		end.ScheduledNS-start.ScheduledNS != plan.MeasurementNS {
+		return nil, errors.New(
+			"missing or inconsistent native measurement window",
+		)
+	}
+	result.Window = MeasurementWindow{
+		StartNS: start.ScheduledNS,
+		EndNS:   end.ScheduledNS,
+	}
+	processes := make(map[string]bool)
+	for _, declared := range plan.Nodes {
+		node := nodes[declared.Process.Name]
+		if node == nil {
+			return nil, errors.New("declared node has no resource capture")
+		}
+		if declared.Endpoint.IsReference {
+			forge, err := ReduceReferenceForge(node.result.Reference)
+			if err != nil {
+				return nil, err
+			}
+			node.result.ReferenceForge = forge
+		}
+		if declared.ReferenceTxConfiguration != nil {
+			if !declared.Endpoint.IsReference {
+				return nil, errors.New(
+					"reference admission configuration on a non-reference node",
+				)
+			}
+			if err := declared.ReferenceTxConfiguration.Validate(declared.Process); err != nil {
+				return nil, err
+			}
+			admissions, err := ReduceReferenceAdmissionsV1(
+				node.result.Reference,
+			)
+			if err != nil {
+				return nil, err
+			}
+			node.result.ReferenceAdmissions = admissions
+		}
+		if node.plan.ReferenceEventLog != nil &&
+			node.result.ReferenceEventLog == nil {
+			return nil, errors.New("missing sealed reference eventlog")
+		}
+		if err := node.finishGoRuntime(result.Window); err != nil {
+			return nil, fmt.Errorf(
+				"go runtime source %s: %w",
+				declared.Process.Name,
+				err,
+			)
+		}
+		if err := node.finishMempool(result.Window); err != nil {
+			return nil, fmt.Errorf(
+				"mempool source %s: %w",
+				declared.Process.Name,
+				err,
+			)
+		}
+		if err := node.finish(result.Window); err != nil {
+			return nil, fmt.Errorf(
+				"resource source %s: %w",
+				declared.Process.Name,
+				err,
+			)
+		}
+		if node.selected != nil {
+			selected, err := node.selected.finish()
+			if err != nil {
+				return nil, err
+			}
+			if selected.FirstAwaitSequence == nil ||
+				*selected.FirstAwaitSequence >= startSequence {
+				return nil, errors.New(
+					"selected-chain initial backlog was not caught up before measurement",
+				)
+			}
+			node.result.SelectedChain = selected
+		} else if node.plan.Endpoint.IsReference {
+			node.result.SelectedChainUnavailable = "an independent NtC selected-chain follower was not recorded"
+		}
+		if node.native != nil {
+			transport, err := ReduceNativeTransport(node.transport)
+			if err != nil {
+				return nil, err
+			}
+			node.result.NativeTransport = transport
+			diffusion, err := ReduceNativeDiffusion(node.diffusion, transport)
+			if err != nil {
+				return nil, err
+			}
+			node.result.NativeDiffusion = diffusion
+			blocks, err := ReduceNativeBlocks(node.diffusion, diffusion)
+			if err != nil {
+				return nil, err
+			}
+			node.result.NativeBlocks = blocks
+		}
+		id := node.result.Identity
+		key := fmt.Sprintf("%s/%d/%d", id.BootID, id.PID, id.StartTicks)
+		if processes[key] {
+			return nil, errors.New(
+				"one resource process appears as multiple declared nodes",
+			)
+		}
+		processes[key] = true
+		result.Nodes = append(result.Nodes, node.result)
+	}
+	if collector != nil {
+		if err := collector.finish(result.Window); err != nil {
+			return nil, fmt.Errorf("collector resources: %w", err)
+		}
+		id := collector.result.Identity
+		if processes[fmt.Sprintf("%s/%d/%d", id.BootID, id.PID, id.StartTicks)] {
+			return nil, errors.New(
+				"collector process also appears in the node population",
+			)
+		}
+		result.Collector = &collector.result
+	}
+	if end.Scheduled.Sub(start.Scheduled) != time.Duration(plan.MeasurementNS) {
+		return nil, errors.New(
+			"UTC window contradicts its monotonic duration declaration",
+		)
+	}
+	result.UTCWindow = UTCWindow{Start: start.Scheduled, End: end.Scheduled}
+	controllerBound := UTCBound{Synchronized: plan.RequireUTC}
+	clockSamples := make([]*NodeResources, 0, len(result.Nodes)+1)
+	for i := range result.Nodes {
+		clockSamples = append(clockSamples, &result.Nodes[i])
+	}
+	if result.Collector != nil {
+		clockSamples = append(clockSamples, result.Collector)
+	}
+	for _, node := range clockSamples {
+		for _, sample := range node.Samples {
+			q := sample.Sample.Clock
+			controllerBound.Synchronized = controllerBound.Synchronized &&
+				q.Synchronized &&
+				q.Error == "" &&
+				q.UncertaintyNS > 0
+			controllerBound.UncertaintyNS = max(
+				controllerBound.UncertaintyNS,
+				q.UncertaintyNS,
+			)
+		}
+	}
+	result.UTCWindow.Clock = controllerBound
+	if hostStart == nil && hostFinal == nil {
+		result.HostClockUnavailable = "paired host clock coverage was not recorded"
+	} else {
+		if hostStart == nil || hostFinal == nil || result.Collector == nil {
+			return nil, errors.New("incomplete paired host clock capture")
+		}
+		pairs := []experiment.HostClockPair{*hostStart}
+		for _, sample := range result.Collector.Samples {
+			if sample.Sample.HostClock == nil {
+				return nil, errors.New("paired host clock capture lost a collector observation")
+			}
+			pairs = append(pairs, *sample.Sample.HostClock)
+		}
+		pairs = append(pairs, *hostFinal)
+		identity := result.Collector.Identity
+		if identity.TimeNamespace == "" {
+			result.HostClockUnavailable = "collector time namespace is not attested"
+		} else {
+			model, err := ReduceHostClockPairs(identity.BootID, identity.TimeNamespace, pairs)
+			if err != nil {
+				return nil, err
+			}
+			window, err := model.Window(result.UTCWindow.Start, result.UTCWindow.End)
+			if err != nil {
+				return nil, err
+			}
+			result.HostClock, result.HostWindow = model, &window
+		}
+	}
+	if err := verifyRecordedClockCorrespondence(result.Nodes); err != nil {
+		return nil, err
+	}
+	var fetchGraph FetchBodyGraph
+	for _, node := range result.Nodes {
+		if node.SelectedChain == nil {
+			continue
+		}
+		for _, event := range node.SelectedChain.Events {
+			if event.Header != nil {
+				if err := fetchGraph.Add(*event.Header); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+
+	needFetchGraph := false
+	for _, node := range result.Nodes {
+		for _, o := range node.Reference {
+			if o.Namespace == "ChainDB.AddBlockEvent.AddedToCurrentChain" ||
+				o.Namespace == "ChainDB.AddBlockEvent.SwitchedToAFork" {
+				needFetchGraph = true
+			}
+		}
+		needFetchGraph = needFetchGraph ||
+			node.Implementation == "reference" &&
+				len(
+					node.SlotClocks,
+				) > 0 || node.NativeBlocks != nil && len(node.NativeBlocks.Blocks) > 0
+	}
+	if needFetchGraph {
+		if err := experiment.ReadCompletedBodies(directory, func(_ experiment.Record, e experiment.BodyEvidence) error {
+			return fetchGraph.Add(e.Body.Header)
+		}); err != nil {
+			return nil, err
+		}
+	}
+	for i := range result.Nodes {
+		node := &result.Nodes[i]
+		capture := nodes[node.Name]
+		if capture == nil {
+			return nil, errors.New("result node has no resource capture")
+		}
+		tardiness, err := ReduceForgeTardiness(
+			*node,
+			capture.plan.Process.Generation,
+			controllerBound,
+			result.UTCWindow,
+		)
+		if err != nil {
+			return nil, err
+		}
+		node.ForgeTardiness = tardiness
+		distributions, err := ReduceForgeTardinessDistributions(tardiness)
+		if err != nil {
+			return nil, err
+		}
+		node.ForgeTardinessDistributions = distributions
+		if node.NativeBlocks != nil {
+			if err := VerifyNativeBlockContext(node.NativeBlocks, fetchGraph, node.LedgerViews); err != nil {
+				return nil, err
+			}
+		}
+		if node.Implementation == "reference" {
+			snapshots, err := ReduceReferenceSnapshots(
+				node.Reference,
+				controllerBound,
+				result.UTCWindow,
+			)
+			if err != nil {
+				return nil, err
+			}
+			node.ReferenceSnapshots = snapshots
+		}
+		if node.GHCCollections != nil {
+			coverage := GHCClockCoverage{Clock: controllerBound}
+			if result.Collector != nil &&
+				result.Collector.Identity.BootID == node.Identity.BootID {
+				for _, sample := range result.Collector.Samples {
+					at := sample.Sample.Clock.At
+					if coverage.Start.IsZero() || at.Before(coverage.Start) {
+						coverage.Start = at
+					}
+					if coverage.End.IsZero() || at.After(coverage.End) {
+						coverage.End = at
+					}
+				}
+			} else {
+				coverage.Clock.Synchronized = false
+			}
+			timings, err := QualifyGHCCollections(
+				node.GHCCollections,
+				coverage,
+				result.UTCWindow,
+			)
+			if err != nil {
+				return nil, err
+			}
+			node.GHCClockCoverage, node.GHCTimings = &coverage, timings
+			live, err := correlateGHCLiveWithSnapshots(
+				node.GHCCollections,
+				timings,
+				node.ReferenceSnapshots,
+			)
+			if err != nil {
+				return nil, err
+			}
+			node.GHCSnapshotLiveData = live
+		}
+		if node.Implementation == "reference" {
+			var hostModel *HostClockModel
+			var hostWindow *HostWindow
+			if result.HostClock != nil &&
+				node.Identity.BootID == result.HostClock.BootID &&
+				node.Identity.TimeNamespace == result.HostClock.TimeNamespace {
+				hostModel, hostWindow = result.HostClock, result.HostWindow
+			}
+			receipts, err := ReduceReferenceFetchReceipts(
+				node.Reference,
+				node.SlotClocks,
+				fetchGraph,
+				hostModel,
+				hostWindow,
+			)
+			if err != nil {
+				return nil, err
+			}
+			requests, err := ReduceReferenceFetchRequests(
+				*node,
+				result.Nodes,
+				fetchGraph,
+				hostModel,
+				hostWindow,
+			)
+			if err != nil {
+				return nil, err
+			}
+			node.ReferenceFetchRequests = requests
+			causal, err := QualifyReferenceFetchCausality(
+				receipts,
+				requests,
+				hostModel,
+				hostWindow,
+			)
+			if err != nil {
+				return nil, err
+			}
+			node.ReferenceFetchReceipts = causal
+			headerNotices, err := ReduceReferenceHeaderNotices(
+				*node,
+				result.Nodes,
+				hostModel,
+				hostWindow,
+			)
+			if err != nil {
+				return nil, err
+			}
+			node.ReferenceHeaderNotices = headerNotices
+			fetchTimings, err := ReduceReferenceFetchTimings(
+				headerNotices,
+				causal,
+				requests,
+				hostWindow,
+			)
+			if err != nil {
+				return nil, err
+			}
+			node.ReferenceFetchTimings = fetchTimings
+			dispatches, err := ReduceReferenceHeaderDispatches(
+				*node,
+				hostModel,
+				hostWindow,
+			)
+			if err != nil {
+				return nil, err
+			}
+			node.ReferenceHeaderDispatches = dispatches
+			publications, err := ReduceReferencePublications(
+				*node,
+				fetchGraph,
+				hostModel,
+				hostWindow,
+			)
+			if err != nil {
+				return nil, err
+			}
+			node.ReferencePublications = publications
+			blocks, err := ReduceReferenceBlocks(*node, hostModel, hostWindow)
+			if err != nil {
+				return nil, err
+			}
+			node.ReferenceBlocks = blocks
+		}
+		if len(node.SlotClocks) == 0 {
+			node.SlotClockUnavailable = "queried system-start and era-history replies were not recorded"
+		}
+		node.HostClockUnavailable = result.HostClockUnavailable
+		if result.HostClock != nil && result.HostWindow != nil {
+			if node.Identity.BootID != result.HostClock.BootID ||
+				node.Identity.TimeNamespace != result.HostClock.TimeNamespace {
+				node.HostClockUnavailable = "node and collector do not attest the same boot and time namespace"
+			} else {
+				if node.NativeDiffusion != nil {
+					for j := range node.NativeDiffusion.Fetches {
+						fetch := &node.NativeDiffusion.Fetches[j]
+						fetch.Timings = QualifyNativeDiffusionHost(fetch.Timings, *result.HostClock, *result.HostWindow)
+					}
+				}
+				if node.NativeBlocks != nil {
+					for j := range node.NativeBlocks.Blocks {
+						block := &node.NativeBlocks.Blocks[j]
+						block.Timings = QualifyNativeDiffusionHost(block.Timings, *result.HostClock, *result.HostWindow)
+					}
+				}
+				if node.NativeTransport != nil {
+					timings, err := QualifyNativeTransportHost(node.NativeTransport, *result.HostClock, *result.HostWindow)
+					if err != nil {
+						return nil, err
+					}
+					node.NativeTransport.Timings = timings
+				}
+				if node.Forge != nil {
+					timings, err := QualifyNativeHostForge(node.Forge, *result.HostClock, *result.HostWindow)
+					if err != nil {
+						return nil, err
+					}
+					node.NativeForgeHostTimings = timings
+				}
+				if node.ReferenceForge != nil {
+					timings, err := QualifyReferenceHostForge(node.ReferenceForge, *result.HostClock, *result.HostWindow)
+					if err != nil {
+						return nil, err
+					}
+					node.ReferenceForgeHostTimings = timings
+				}
+				if node.Admissions != nil || node.ReferenceAdmissions != nil {
+					admissions, err := ReduceAdmissionWindow(node.Admissions, node.ReferenceAdmissions, *result.HostClock, *result.HostWindow, node.WholeNodeCPU, result.Window)
+					if err != nil {
+						return nil, err
+					}
+					node.AdmissionWindow = admissions
+				}
+				if node.Implementation == "reference" {
+					snapshots, err := QualifyReferenceHostSnapshots(node.ReferenceSnapshots, *result.HostClock, *result.HostWindow)
+					if err != nil {
+						return nil, err
+					}
+					node.ReferenceHostSnapshots = snapshots
+				}
+				if node.GHCCollections != nil {
+					timings, err := QualifyGHCHostCollections(node.GHCCollections, *result.HostClock, *result.HostWindow)
+					if err != nil {
+						return nil, err
+					}
+					live, err := correlateGHCHostSnapshots(node.GHCCollections, timings, node.ReferenceHostSnapshots)
+					if err != nil {
+						return nil, err
+					}
+					node.GHCHostTimings, node.GHCHostSnapshotLiveData = timings, live
+				}
+			}
+		}
+		if node.ReferenceForge != nil {
+			timings, err := QualifyReferenceForge(
+				node.ReferenceForge,
+				controllerBound,
+				result.UTCWindow,
+			)
+			if err != nil {
+				return nil, err
+			}
+			node.ReferenceForgeTimings = timings
+		}
+		phases, err := ReduceForgePhaseDistributions(
+			*node,
+			capture.plan.Process.Generation,
+		)
+		if err != nil {
+			return nil, err
+		}
+		node.ForgePhaseDistributions = phases
+		diffusion, err := ReduceDiffusionDistributions(
+			*node,
+			capture.plan.Process.Generation,
+		)
+		if err != nil {
+			return nil, err
+		}
+		node.DiffusionDistributions = diffusion
+		receptions, err := ReduceFirstReceptions(
+			*node,
+			capture.plan.Process.Generation,
+			fetchGraph,
+			result.HostClock,
+			result.UTCWindow.Clock,
+			result.UTCWindow,
+		)
+		if err != nil {
+			return nil, err
+		}
+		node.FirstReceptions = receptions
+		receptionDistributions, err := ReduceFirstReceptionDistributions(
+			receptions,
+		)
+		if err != nil {
+			return nil, err
+		}
+		node.FirstReceptionDistributions = receptionDistributions
+		resourceDistributions, err := ReduceResourceDistributions(
+			*node,
+			capture.plan.Process.Generation,
+			result.Window,
+			result.HostClock,
+			result.HostWindow,
+		)
+		if err != nil {
+			return nil, err
+		}
+		node.ResourceDistributions = resourceDistributions
+	}
+	publicationGenerations := map[string]uint64{}
+	for _, node := range result.Nodes {
+		capture := nodes[node.Name]
+		if capture == nil {
+			return nil, errors.New("publication node has no resource capture")
+		}
+		publicationGenerations[node.Name] = capture.plan.Process.Generation
+	}
+	cluster, err := ReduceClusterPublications(
+		result.Nodes,
+		publicationGenerations,
+		fetchGraph,
+		controllerBound,
+		result.UTCWindow,
+	)
+	if err != nil {
+		return nil, err
+	}
+	result.ClusterPublications = cluster
+	clusterDistributions, err := ReduceClusterPublicationDistributions(cluster)
+	if err != nil {
+		return nil, err
+	}
+	result.ClusterPublicationDistributions = clusterDistributions
+
+	return &result, nil
+}
+
+func requiredResourceFields(raw json.RawMessage, keys ...string) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return err
+	}
+	for _, key := range keys {
+		if len(fields[key]) == 0 || bytes.Equal(fields[key], []byte("null")) {
+			return fmt.Errorf("resource recording lacks %s", key)
+		}
+	}
+	return nil
+}
+
+func (n *resourceNodeCapture) process(row experiment.Record) error {
+	var data struct {
+		Identity experiment.ProcessIdentity `json:"identity"`
+		Spec     experiment.ProcessSpec     `json:"spec"`
+	}
+	if err := json.Unmarshal(row.Data, &data); err != nil {
+		return err
+	}
+	if n.result.Identity.PID != 0 || row.Session != n.plan.Process.Generation ||
+		!reflect.DeepEqual(
+			data.Spec,
+			n.plan.Process,
+		) || data.Identity.Attestation != "running-image" ||
+		data.Identity.PID <= 0 || data.Identity.BootID == "" || data.Identity.StartTicks == 0 ||
+		data.Identity.NetworkNamespace == "" || data.Identity.WorkingDirectory != n.plan.Process.Directory ||
+		!reflect.DeepEqual(
+			data.Identity.Arguments,
+			append(
+				[]string{n.plan.Process.Executable},
+				n.plan.Process.Arguments...),
+		) ||
+		data.Identity.SHA256 != n.plan.Process.SHA256 ||
+		(n.plan.Mode == "managed") != (row.Kind == "process.start") ||
+		n.plan.Mode == "attach" && n.plan.PID != data.Identity.PID {
+		return errors.New(
+			"resource process differs from its declared ownership or image",
+		)
+	}
+	n.result.Identity = data.Identity
+	return nil
+}
+
+func (n *resourceNodeCapture) observeSample(
+	row experiment.Record,
+	requireUTC bool,
+	bound int64,
+) error {
+	if n.resourceFinal {
+		return errors.New("resource sample follows sampler finalization")
+	}
+	if row.Kind == "resource.sampler.final" {
+		if err := requiredResourceFields(row.Data, "samples", "controller_elapsed_ns", "complete"); err != nil {
+			return err
+		}
+		var final struct {
+			Samples   uint64 `json:"samples"`
+			StoppedNS int64  `json:"controller_elapsed_ns"`
+			Complete  bool   `json:"complete"`
+			Error     string `json:"error"`
+		}
+		if err := json.Unmarshal(row.Data, &final); err != nil {
+			return err
+		}
+		count := len(n.result.Samples)
+		if n.anchor == nil || count == 0 || !final.Complete ||
+			final.Error != "" ||
+			final.Samples != uint64(count) ||
+			final.StoppedNS > row.ElapsedNS ||
+			final.StoppedNS < n.anchor.ControllerNS+n.result.Samples[count-1].Sample.CounterEndNS {
+			return errors.New(
+				"resource sampler final population or stop boundary is invalid",
+			)
+		}
+		n.resourceFinal = true
+		return nil
+	}
+	if row.Kind == "resource.sampler.start" {
+		if n.anchor != nil {
+			return errors.New("duplicate daemon resource sampler")
+		}
+		if err := requiredResourceFields(row.Data, "controller_elapsed_ns", "period_ns", "tolerance_ns"); err != nil {
+			return err
+		}
+		var anchor resourceAnchor
+		if err := json.Unmarshal(row.Data, &anchor); err != nil {
+			return err
+		}
+		if anchor.ControllerNS < 0 || anchor.ControllerNS > row.ElapsedNS ||
+			row.Occurrence.IsZero() ||
+			anchor.PeriodNS != int64(time.Second) ||
+			anchor.ToleranceNS != int64(100*time.Millisecond) {
+			return errors.New(
+				"invalid resource sampler monotonic anchor or cadence",
+			)
+		}
+		anchor.UTC = row.Occurrence
+		n.anchor = &anchor
+		return nil
+	}
+	if n.anchor == nil {
+		return errors.New("resource sample precedes sampler anchor")
+	}
+	if err := requiredResourceFields(row.Data, "identity", "scheduled", "at", "elapsed_ns", "interval_ns", "read_ns", "counter_start_ns", "counter_end_ns", "cpu_seconds", "rss_bytes", "os_threads", "read_bytes", "write_bytes", "read_chars", "write_chars", "clock"); err != nil {
+		return err
+	}
+	var s experiment.ResourceSample
+	if err := json.Unmarshal(row.Data, &s); err != nil {
+		return err
+	}
+	index := int64(len(n.result.Samples))
+	if index > (math.MaxInt64-n.anchor.ToleranceNS)/n.anchor.PeriodNS {
+		return errors.New("resource sample schedule overflows")
+	}
+	scheduled := index * n.anchor.PeriodNS
+	if s.Error != "" || !reflect.DeepEqual(s.Identity, n.result.Identity) ||
+		s.At.IsZero() || !s.Scheduled.Equal(n.anchor.UTC.Add(time.Duration(scheduled))) ||
+		s.CounterStartNS < scheduled || s.CounterEndNS < s.CounterStartNS ||
+		s.CounterEndNS > scheduled+n.anchor.ToleranceNS || s.ElapsedNS != s.CounterEndNS ||
+		s.ReadNS < s.CounterEndNS-s.CounterStartNS || s.ReadNS > n.anchor.ToleranceNS ||
+		s.CounterEndNS > math.MaxInt64-n.anchor.ControllerNS || n.anchor.ControllerNS+s.CounterEndNS > row.ElapsedNS {
+		return errors.New(
+			"resource sample has invalid identity, schedule, read bracket or quality",
+		)
+	}
+	if requireUTC && (!s.Clock.Synchronized || s.Clock.Error != "" ||
+		s.Clock.UncertaintyNS <= 0 || s.Clock.UncertaintyNS > bound || s.Clock.At.IsZero()) {
+		return errors.New(
+			"resource sample has an unqualified required UTC clock",
+		)
+	}
+	if index == 0 {
+		if s.IntervalNS != 0 {
+			return errors.New("resource baseline has a preceding interval")
+		}
+	} else if s.IntervalNS != s.CounterEndNS-n.result.Samples[index-1].Sample.CounterEndNS {
+		return errors.New("resource interval differs from its native counter times")
+	}
+	n.result.Samples = append(
+		n.result.Samples,
+		RecordedResourceSample{JournalSequence: row.Sequence, Sample: s},
+	)
+	return nil
+}
+
+func (n *resourceNodeCapture) finish(window MeasurementWindow) error {
+	if len(n.result.Samples) < 2 || n.anchor == nil || !n.resourceFinal ||
+		n.result.Identity.PID == 0 ||
+		n.plan.Mode == "managed" &&
+			(!n.finalized[".stdout"] || !n.finalized[".stderr"]) {
+		return errors.New("missing daemon samples or completed output streams")
+	}
+	if n.native != nil {
+		if err := n.native.Verify(); err != nil {
+			return err
+		}
+		analysis, err := n.admissions.Finish()
+		if err != nil {
+			return err
+		}
+		n.result.Admissions = analysis
+		forge, err := n.forge.Finish()
+		if err != nil {
+			return err
+		}
+		n.result.Forge = forge
+	}
+	convert := func(row RecordedResourceSample) ResourceCounters {
+		s := row.Sample
+		return ResourceCounters{
+			Identity: ResourceIdentity{
+				Source: n.result.Name, Session: n.plan.Process.Generation,
+				BootID: s.Identity.BootID, PID: s.Identity.PID, StartTicks: s.Identity.StartTicks, ImageSHA256: s.Identity.SHA256,
+			},
+			Sequence: row.JournalSequence, Read: ReadBracket{StartNS: n.anchor.ControllerNS + s.CounterStartNS, EndNS: n.anchor.ControllerNS + s.CounterEndNS},
+			CPUSeconds: s.CPUSeconds, ReadBytes: s.ReadBytes, WriteBytes: s.WriteBytes, ReadChars: s.ReadChars, WriteChars: s.WriteChars,
+			RSSBytes: s.RSSBytes, OSThreads: s.OSThreads,
+		}
+	}
+	counters := make([]ResourceCounters, len(n.result.Samples))
+	for i, sample := range n.result.Samples {
+		counters[i] = convert(sample)
+	}
+	first := counters[0]
+	last := counters[len(counters)-1]
+	if first.Read.EndNS > window.StartNS || last.Read.StartNS < window.EndNS {
+		return errors.New(
+			"resource samples do not bracket the complete declared measurement window",
+		)
+	}
+	cpu, err := BoundWholeNodeCPU(counters, window)
+	if err != nil {
+		return err
+	}
+	n.result.WholeNodeCPU = cpu
+	inside := 0
+	for i := 1; i < len(n.result.Samples); i++ {
+		interval, err := ReduceResourceInterval(
+			counters[i-1],
+			counters[i],
+			window,
+		)
+		if err != nil {
+			return err
+		}
+		if interval.Location == "inside" {
+			inside++
+		}
+		n.result.Intervals = append(n.result.Intervals, interval)
+	}
+	if inside == 0 {
+		return errors.New(
+			"measurement window contains no complete resource interval",
+		)
+	}
+	return nil
+}

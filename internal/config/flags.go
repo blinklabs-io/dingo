@@ -15,12 +15,16 @@
 package config
 
 import (
+	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
+	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 )
@@ -55,6 +59,12 @@ var flagSpecs = []flagSpec{
 		"metadata",
 		"m",
 		"metadata store provider",
+	),
+	stringFlag(
+		"Plugins.Storage.Backup.Provider",
+		"backup-provider",
+		"",
+		"external snapshot backup provider and destination URI scheme",
 	),
 	stringFlag("Plugins.Mempool.Provider", "mempool", "", "mempool provider"),
 	stringFlag(
@@ -301,6 +311,12 @@ var flagSpecs = []flagSpec{
 		"mcp-provider",
 		"",
 		"MCP API provider",
+	),
+	stringFlag(
+		"Plugins.API.Ogmios.Provider",
+		"ogmios-provider",
+		"",
+		"Ogmios API provider",
 	),
 	stringSliceFlag(
 		"CORSAllowedOrigins",
@@ -562,7 +578,7 @@ var flagSpecs = []flagSpec{
 		"BarkClientCAFilePath",
 		"bark-client-ca-file-path",
 		"",
-		"legacy compatibility setting; ignored",
+		"PEM CA bundle for client certificates of the Bark database and lifecycle services; needed when fingerprints are set",
 	),
 	intFlag(
 		"BarkArchiveMaxConcurrentFetches",
@@ -579,10 +595,15 @@ var flagSpecs = []flagSpec{
 		"bark-archive-caller-lookups-per-second",
 		"sustained Bark ArchiveService block lookups per second for one caller address or IPv6 /64 (0 = unlimited)",
 	),
+	intFlag(
+		"BarkMaxRequestBytes",
+		"bark-max-request-bytes",
+		"largest Bark request message in bytes, compressed and decompressed (0 = unlimited)",
+	),
 	stringSliceFlag(
 		"BarkOperatorCertificateFingerprints",
 		"bark-operator-certificate-fingerprints",
-		"legacy compatibility setting; ignored",
+		"SHA-256 fingerprints of client certificates allowed to call the Bark database service; empty allows anonymous callers",
 	),
 	boolFlag(
 		"BarkLifecycleEnabled",
@@ -623,7 +644,7 @@ var flagSpecs = []flagSpec{
 	stringSliceFlag(
 		"BarkLifecycleOperatorCertificateFingerprints",
 		"bark-lifecycle-operator-certificate-fingerprints",
-		"legacy compatibility setting; ignored",
+		"SHA-256 fingerprints of client certificates allowed to call the Bark lifecycle service; empty allows anonymous callers",
 	),
 
 	// History expiry
@@ -813,6 +834,11 @@ var flagSpecs = []flagSpec{
 		"max simultaneous connections per IP",
 	),
 	intFlag("MaxInboundConns", "max-inbound-conns", "max inbound connections"),
+	intPtrFlag(
+		"TxSubmissionMaxPerSecond",
+		"tx-submission-max-per-second",
+		"max transaction offers per second accepted from each peer (0 = no limit)",
+	),
 	intFlag(
 		"MaxNtCConns",
 		"max-ntc-conns",
@@ -984,6 +1010,16 @@ var flagSpecs = []flagSpec{
 		"ledger-utxo-checkpoint-keep",
 		"how many live UTxO set checkpoints to retain (default 2)",
 	),
+	int64Flag(
+		"LedgerUtxoBlockCacheSize",
+		"ledger-utxo-block-cache-size",
+		"live UTxO set Badger block cache size in bytes; 0 keeps Badger's default of 256 MiB",
+	),
+	int64Flag(
+		"LedgerUtxoMemTableSize",
+		"ledger-utxo-mem-table-size",
+		"live UTxO set Badger memtable size in bytes, at least 6990507; 0 keeps Badger's default of 64 MiB",
+	),
 	boolFlag(
 		"LedgerValidateAheadEnabled",
 		"ledger-validate-ahead-enabled",
@@ -1147,7 +1183,7 @@ var flagSpecs = []flagSpec{
 	boolFlag(
 		"PlannerStatsRefreshEnabled",
 		"planner-stats-refresh-enabled",
-		"keep SQLite planner statistics current with a bounded ANALYZE at startup, after each epoch rollover and once a minute",
+		"keep SQLite planner statistics current with a bounded ANALYZE at startup and after epoch rollovers",
 	),
 
 	boolFlag(
@@ -1300,6 +1336,41 @@ var flagSpecs = []flagSpec{
 		"mithril-allow-insecure-http",
 		"allow plain-HTTP Mithril aggregator/artifact URLs (local dev/test only)",
 	),
+	boolFlag(
+		"Mithril.Signer.Enabled",
+		"mithril-signer-enabled",
+		"run the Mithril signer",
+	),
+	stringFlag(
+		"Mithril.Signer.KESKey",
+		"mithril-signer-kes-key",
+		"",
+		"Mithril signer KES signing key file (must match the block producer's when both run)",
+	),
+	stringFlag(
+		"Mithril.Signer.OperationalCert",
+		"mithril-signer-operational-cert",
+		"",
+		"Mithril signer operational certificate file (must match the block producer's when both run)",
+	),
+	stringFlag(
+		"Mithril.Signer.ColdVKey",
+		"mithril-signer-cold-vkey",
+		"",
+		"Mithril signer cold verification key file",
+	),
+	stringFlag(
+		"Mithril.Signer.STMKey",
+		"mithril-signer-stm-key",
+		"",
+		"file holding the Mithril signer's own signing key, created on first start",
+	),
+	stringFlag(
+		"Mithril.Signer.AggregatorEndpoint",
+		"mithril-signer-aggregator-endpoint",
+		"",
+		"Mithril aggregator the signer registers with and submits to",
+	),
 
 	uintFlag(
 		"Mithril.Server.Port",
@@ -1372,6 +1443,17 @@ var flagSpecs = []flagSpec{
 		"file holding the Ed25519 Mithril genesis signing key",
 	),
 	stringFlag(
+		"Mithril.Server.Aggregator.StakeDistributionFile",
+		"mithril-aggregator-stake-distribution-file",
+		"",
+		"JSON file mapping each Mithril signer's pool ID to its stake and verification key",
+	),
+	float64Flag(
+		"Mithril.Server.Aggregator.CloseStakeFraction",
+		"mithril-aggregator-close-stake-fraction",
+		"share of total stake that must be registered before closing the signer set, in (0, 1] (0 means 2/3)",
+	),
+	stringFlag(
 		"Mithril.Server.Aggregator.OperatorTokenFile",
 		"mithril-aggregator-operator-token-file",
 		"",
@@ -1440,7 +1522,36 @@ func RegisterFlags(cmd *cobra.Command) {
 // ApplyFlags writes explicitly set flags back to cfg. Flags the user did
 // not pass are ignored so YAML and env-var values survive.
 func ApplyFlags(cmd *cobra.Command, cfg *Config) error {
+	if cfg == nil {
+		return errors.New("nil config")
+	}
 	flags := cmd.Root().PersistentFlags()
+	if err := applyChangedFlags(flags, cfg); err != nil {
+		return err
+	}
+	for _, name := range slices.Sorted(maps.Keys(cfg.namedChains)) {
+		chainCfg := cfg.namedChains[name]
+		if chainCfg == nil {
+			return fmt.Errorf("chains.%s has no configuration", name)
+		}
+		if err := applyChangedFlags(flags, chainCfg); err != nil {
+			return fmt.Errorf("chains.%s: %w", name, err)
+		}
+	}
+	configMu.Lock()
+	globalConfig = cloneConfig(cfg)
+	configMu.Unlock()
+	// Topology is not resolved here: Network and Topology are final at
+	// this point, but the merged configuration has not been validated
+	// yet, so cmd/dingo loads topology once after ApplyDefaults and
+	// Validate.
+	return nil
+}
+
+func applyChangedFlags(flags *pflag.FlagSet, cfg *Config) error {
+	if cfg == nil {
+		return errors.New("nil config")
+	}
 	previousNetwork := cfg.Network
 	for _, spec := range flagSpecs {
 		if !flags.Changed(spec.name) {
@@ -1459,17 +1570,18 @@ func ApplyFlags(cmd *cobra.Command, cfg *Config) error {
 	if err := applySecretFileFlags(flags, cfg); err != nil {
 		return err
 	}
-	if cfg.Network != previousNetwork {
-		clearMidnightNetworkDefaults(cfg, previousNetwork)
+	// Preview is only a default. Resolve a supplied magic after merging
+	// all sources, before topology and genesis use the name. Leave its
+	// provenance implicit so an existing database can still supply it.
+	if cfg.Network == ouroboros.NetworkCardanoPreview.Name &&
+		!cfg.provenance.IsExplicit("Network") &&
+		cfg.provenance.IsExplicit("NetworkMagic") && cfg.NetworkMagic != 0 {
+		cfg.Network = ""
+		if known, ok := ouroboros.NetworkByNetworkMagic(cfg.NetworkMagic); ok {
+			cfg.Network = known.Name
+		}
 	}
-	applyMidnightNetworkDefaults(cfg)
-	configMu.Lock()
-	globalConfig = cloneConfig(cfg)
-	configMu.Unlock()
-	// Topology is not resolved here: Network and Topology are final at
-	// this point, but the merged configuration has not been validated
-	// yet, so cmd/dingo loads topology once after ApplyDefaults and
-	// Validate.
+	ReapplyMidnightNetworkDefaults(cfg, previousNetwork)
 	return nil
 }
 
@@ -1713,6 +1825,32 @@ func uint64PtrFlag(field, name, help string) flagSpec {
 		},
 		apply: func(f *pflag.FlagSet, cfg *Config) error {
 			v, err := f.GetUint64(name)
+			if err != nil {
+				return err
+			}
+			configFieldValue(cfg, field).Set(reflect.ValueOf(&v))
+			return nil
+		},
+	}
+}
+
+// intPtrFlag binds a CLI flag to a *int field. The pointer keeps an explicit
+// 0 -- which disables the limit it controls -- distinct from never passing
+// the flag at all, which takes the default. Only an explicitly passed flag
+// writes to the field, matching uint64PtrFlag's contract.
+func intPtrFlag(field, name, help string) flagSpec {
+	return flagSpec{
+		field: field,
+		name:  name,
+		register: func(f *pflag.FlagSet, defaults *Config) {
+			var def int
+			if v := configFieldValue(defaults, field); !v.IsNil() {
+				def = int(v.Elem().Int())
+			}
+			f.Int(name, def, help)
+		},
+		apply: func(f *pflag.FlagSet, cfg *Config) error {
+			v, err := f.GetInt(name)
 			if err != nil {
 				return err
 			}

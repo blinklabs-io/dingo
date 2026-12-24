@@ -88,7 +88,7 @@ func TestSnapshotUploadDeferredChunkRejectsTampering(t *testing.T) {
 	tampered := filepath.Join(dir, immutableFilePrefix+"00001.primary")
 	require.NoError(t, os.WriteFile(tampered, []byte("00001.primarX"), 0o600))
 	got := forEachSnapshotUploadFile(
-		ctx, root, files, 1,
+		ctx, root, files,
 		func(context.Context, snapshotUploadFile, *os.File) error {
 			return nil
 		},
@@ -113,7 +113,7 @@ func TestSnapshotUploadChunksRunConcurrentlyWithinBound(t *testing.T) {
 		require.NoError(t, root.Close())
 	})
 
-	const workers = 4
+	const workers = snapshotUploadWorkers
 	var inFlight, peak atomic.Int64
 	full := make(chan struct{})
 	var once atomic.Bool
@@ -121,7 +121,7 @@ func TestSnapshotUploadChunksRunConcurrentlyWithinBound(t *testing.T) {
 	var manifestAfterChunks atomic.Bool
 	var chunksDone atomic.Int64
 	err = forEachSnapshotUploadFile(
-		ctx, root, files, workers,
+		ctx, root, files,
 		func(_ context.Context, file snapshotUploadFile, _ *os.File) error {
 			if file.name == ManifestFileName {
 				manifestAfterChunks.Store(chunksDone.Load() == 60)

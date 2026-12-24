@@ -15,8 +15,9 @@
 package ouroboros
 
 import (
-	"sync"
+	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	testfixtures "github.com/blinklabs-io/dingo/internal/test/fixtures"
@@ -207,194 +208,142 @@ func TestBlockfetchClientBlockNeverBlocksOnStalledLedgerConsumer(t *testing.T) {
 	)
 }
 
-// TestBlockfetchForwardKeepsPerConnectionOrderUnderStall pins the
-// single-forwarder invariant that gives each connection FIFO delivery. The
-// first publish on each connection is held inside the forwarder while the
-// rest of the range, including BatchDone, is enqueued; no enqueue may start a
-// second forwarder for a connection that already has one, and once released
-// each connection must deliver its blocks in order followed by BatchDone.
+// TestBlockfetchForwardKeepsPerConnectionOrderUnderStall checks that one
+// blocked forwarder per connection delivers every block before its BatchDone.
 func TestBlockfetchForwardKeepsPerConnectionOrderUnderStall(t *testing.T) {
 	t.Parallel()
-
-	bus := event.NewEventBus(nil, nil)
-	t.Cleanup(func() { stopEventBusBounded(t, bus) })
-	blocks, err := testfixtures.GenerateConwayChain(3)
-	require.NoError(t, err)
-	conns := []ouroboros_conn.ConnectionId{
-		testConnIdWithPort(4001),
-		testConnIdWithPort(4002),
-	}
-	total := len(conns) * (len(blocks) + 1)
-	_, ch := bus.SubscribeWithBufferPolicy(
-		ledger.BlockfetchEventType,
-		total,
-		event.SubscriberBackpressureBlock,
-	)
-	o := newOuroboros(OuroborosConfig{
-		EventBus:     bus,
-		PromRegistry: prometheus.NewRegistry(),
-	})
-
-	var mu sync.Mutex
-	spawns := make(map[string]int)
-	held := make(map[string]bool)
-	entered := make(map[string]chan struct{})
-	for _, connId := range conns {
-		entered[connId.String()] = make(chan struct{})
-	}
-	release := make(chan struct{})
-	var releaseOnce sync.Once
-	releaseAll := func() { releaseOnce.Do(func() { close(release) }) }
-	t.Cleanup(releaseAll)
-	o.blockfetchForwardSpawn = func(
-		connId ouroboros_conn.ConnectionId,
-		run func(ouroboros_conn.ConnectionId),
-	) {
-		mu.Lock()
-		spawns[connId.String()]++
-		mu.Unlock()
-		go run(connId)
-	}
-	o.blockfetchForwardBeforePublish = func(
-		connId ouroboros_conn.ConnectionId,
-		_ event.Event,
-	) {
-		key := connId.String()
-		mu.Lock()
-		first := !held[key]
-		held[key] = true
-		mu.Unlock()
-		if first {
-			close(entered[key])
-			<-release
+	synctest.Test(t, func(t *testing.T) {
+		bus := event.NewEventBus(nil, nil)
+		t.Cleanup(bus.Close)
+		blocks, err := testfixtures.GenerateConwayChain(3)
+		require.NoError(t, err)
+		conns := []ouroboros_conn.ConnectionId{
+			testConnIdWithPort(4001),
+			testConnIdWithPort(4002),
 		}
-	}
+		total := len(conns) * (len(blocks) + 1)
+		_, ch := bus.SubscribeWithBufferPolicy(
+			ledger.BlockfetchEventType, 1, event.SubscriberBackpressureBlock,
+		)
+		// Fill the ledger subscriber before starting either forwarder.
+		// Both first deliveries have to wait for that same buffer slot.
+		bus.Publish(ledger.BlockfetchEventType, event.NewEvent(ledger.BlockfetchEventType, nil))
+		o := newOuroboros(OuroborosConfig{
+			EventBus: bus, PromRegistry: prometheus.NewRegistry(),
+		})
 
-	callbacks := func(connId ouroboros_conn.ConnectionId, from int, done bool) {
-		ctx := blockfetch.CallbackContext{ConnectionId: connId, RequestId: 1}
-		for _, block := range blocks[from:] {
-			require.NoError(
-				t,
-				o.blockfetchClientBlock(ctx, uint(block.Type()), block),
-			)
-			if from == 0 {
-				return
+		requireQueued := func(connID ouroboros_conn.ConnectionId, pending int) {
+			t.Helper()
+			o.blockfetchForwardMu.Lock()
+			state := o.blockfetchForward[connID]
+			running, queued := false, 0
+			if state != nil {
+				running, queued = state.running, len(state.queue)
 			}
+			o.blockfetchForwardMu.Unlock()
+			require.True(t, running, "the first delivery must still hold the worker")
+			require.Equal(t, pending, queued, "a second worker must not dequeue while the first is blocked")
 		}
-		if done {
+		for _, connID := range conns {
+			ctx := blockfetch.CallbackContext{ConnectionId: connID, RequestId: 1}
+			require.NoError(t, o.blockfetchClientBlock(ctx, uint(blocks[0].Type()), blocks[0]))
+		}
+		synctest.Wait()
+		for _, connID := range conns {
+			requireQueued(connID, 0)
+			ctx := blockfetch.CallbackContext{ConnectionId: connID, RequestId: 1}
+			for _, block := range blocks[1:] {
+				require.NoError(t, o.blockfetchClientBlock(ctx, uint(block.Type()), block))
+			}
 			require.NoError(t, o.blockfetchClientRangeDone(ctx, nil))
 		}
-	}
-	for _, connId := range conns {
-		callbacks(connId, 0, false)
-		testutil.RequireReceive(
-			t,
-			entered[connId.String()],
-			blockfetchForwardTestBound,
-			"forwarder did not reach its first publish",
-		)
-	}
-	for _, connId := range conns {
-		callbacks(connId, 1, true)
-	}
-	mu.Lock()
-	for _, connId := range conns {
-		require.Equal(
-			t,
-			1,
-			spawns[connId.String()],
-			"connection %s: an enqueue started a second forwarder while "+
-				"the first was still publishing",
-			connId.String(),
-		)
-	}
-	mu.Unlock()
-	releaseAll()
-
-	want := make([]string, 0, len(blocks)+1)
-	for _, block := range blocks {
-		want = append(want, block.Hash().String())
-	}
-	want = append(want, "BatchDone")
-	got := make(map[string][]string)
-	for range total {
-		evt := testutil.RequireReceive(
-			t,
-			ch,
-			blockfetchForwardTestBound,
-			"forwarded blockfetch event",
-		)
-		e, ok := evt.Data.(ledger.BlockfetchEvent)
-		require.True(t, ok)
-		key := e.ConnectionId.String()
-		if e.BatchDone {
-			got[key] = append(got[key], "BatchDone")
-		} else {
-			got[key] = append(got[key], e.Block.Hash().String())
+		synctest.Wait()
+		for _, connID := range conns {
+			requireQueued(connID, len(blocks))
 		}
-	}
-	for _, connId := range conns {
-		require.Equal(
-			t,
-			want,
-			got[connId.String()],
-			"connection %s: events must arrive in enqueue order",
-			connId.String(),
-		)
-	}
+		require.Nil(t, (<-ch).Data, "the filled buffer slot must still precede both ranges")
+
+		want := make([]string, 0, len(blocks)+1)
+		for _, block := range blocks {
+			want = append(want, block.Hash().String())
+		}
+		want = append(want, "BatchDone")
+		got := make(map[string][]string)
+		for range total {
+			evt := testutil.RequireReceive(
+				t,
+				ch,
+				blockfetchForwardTestBound,
+				"forwarded blockfetch event",
+			)
+			e, ok := evt.Data.(ledger.BlockfetchEvent)
+			require.True(t, ok)
+			key := e.ConnectionId.String()
+			if e.BatchDone {
+				got[key] = append(got[key], "BatchDone")
+			} else {
+				got[key] = append(got[key], e.Block.Hash().String())
+			}
+		}
+		for _, connId := range conns {
+			require.Equal(
+				t,
+				want,
+				got[connId.String()],
+				"connection %s: events must arrive in enqueue order",
+				connId.String(),
+			)
+		}
+	})
 }
 
-// blockfetchForwardOverflowFixture holds a connection's first publish inside
-// its forwarder, so every later event stays queued, and records the
-// connections closed for reaching a forward queue bound.
+// blockfetchForwardOverflowFixture blocks publishing at the real ledger
+// subscriber and watches the connection manager close the overflowing peer.
 type blockfetchForwardOverflowFixture struct {
-	o       *Ouroboros
-	ch      <-chan event.Event
-	connId  ouroboros_conn.ConnectionId
-	entered chan struct{}
-	release func()
-	closed  chan ouroboros_conn.ConnectionId
+	o        *Ouroboros
+	ch       <-chan event.Event
+	connID   ouroboros_conn.ConnectionId
+	connDone <-chan struct{}
 }
 
-func newBlockfetchForwardOverflowFixture(
-	t *testing.T,
-) *blockfetchForwardOverflowFixture {
+func newBlockfetchForwardOverflowFixture(t *testing.T) *blockfetchForwardOverflowFixture {
 	t.Helper()
 	bus := event.NewEventBus(nil, nil)
-	t.Cleanup(func() { stopEventBusBounded(t, bus) })
+	t.Cleanup(bus.Close)
 	_, ch := bus.SubscribeWithBufferPolicy(
-		ledger.BlockfetchEventType,
-		64,
-		event.SubscriberBackpressureBlock,
+		ledger.BlockfetchEventType, 1, event.SubscriberBackpressureBlock,
 	)
-	f := &blockfetchForwardOverflowFixture{
+	bus.Publish(ledger.BlockfetchEventType, event.NewEvent(ledger.BlockfetchEventType, nil))
+
+	manager := connmanager.NewConnectionManager(connmanager.ConnectionManagerConfig{})
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), blockfetchForwardTestBound)
+		defer cancel()
+		require.NoError(t, manager.Stop(ctx))
+	})
+	id := testConnId()
+	conn := newLeiosFetchConversationWithAddrs(t, id.LocalAddr, id.RemoteAddr)
+	require.True(t, manager.AddConnection(conn, false, id.RemoteAddr.String()))
+	_, done := manager.GetConnectionWithDone(id)
+	require.NotNil(t, done)
+	return &blockfetchForwardOverflowFixture{
 		o: newOuroboros(OuroborosConfig{
-			EventBus:     bus,
-			PromRegistry: prometheus.NewRegistry(),
+			EventBus: bus, ConnManager: manager, PromRegistry: prometheus.NewRegistry(),
 		}),
-		ch:      ch,
-		connId:  testConnId(),
-		entered: make(chan struct{}),
-		closed:  make(chan ouroboros_conn.ConnectionId, 4),
+		ch:       ch,
+		connID:   id,
+		connDone: done,
 	}
-	release := make(chan struct{})
-	var releaseOnce sync.Once
-	f.release = func() { releaseOnce.Do(func() { close(release) }) }
-	t.Cleanup(f.release)
-	var holdOnce sync.Once
-	f.o.blockfetchForwardBeforePublish = func(
-		ouroboros_conn.ConnectionId,
-		event.Event,
-	) {
-		holdOnce.Do(func() {
-			close(f.entered)
-			<-release
-		})
-	}
-	f.o.blockfetchForwardClose = func(connId ouroboros_conn.ConnectionId) {
-		f.closed <- connId
-	}
-	return f
+}
+
+func (f *blockfetchForwardOverflowFixture) requireForwarderParked(t *testing.T) {
+	t.Helper()
+	synctest.Wait()
+	f.o.blockfetchForwardMu.Lock()
+	state := f.o.blockfetchForward[f.connID]
+	parked := state != nil && state.running && len(state.queue) == 0
+	f.o.blockfetchForwardMu.Unlock()
+	require.True(t, parked, "the forwarder must have taken the first block")
 }
 
 // deliver runs fn as a blockfetch receive callback and fails the test if it
@@ -419,7 +368,7 @@ func (f *blockfetchForwardOverflowFixture) block(
 	block gledger.Block,
 ) {
 	t.Helper()
-	ctx := blockfetch.CallbackContext{ConnectionId: f.connId, RequestId: 1}
+	ctx := blockfetch.CallbackContext{ConnectionId: f.connID, RequestId: 1}
 	f.deliver(t, func() error {
 		return f.o.blockfetchClientBlock(ctx, uint(block.Type()), block)
 	})
@@ -442,87 +391,78 @@ func (f *blockfetchForwardOverflowFixture) inFlight() (float64, float64) {
 // until the close is handled, after which the connection id is usable again.
 func TestBlockfetchForwardEventLimitClosesConnection(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		f := newBlockfetchForwardOverflowFixture(t)
+		blocks, err := testfixtures.GenerateConwayChain(2)
+		require.NoError(t, err)
 
-	f := newBlockfetchForwardOverflowFixture(t)
-	f.o.blockfetchForwardMaxEvents = 3
-	blocks, err := testfixtures.GenerateConwayChain(5)
-	require.NoError(t, err)
+		f.block(t, blocks[0])
+		f.requireForwarderParked(t)
+		for range blockfetchForwardMaxEvents {
+			f.block(t, blocks[1])
+		}
+		require.Equal(t, float64(0), f.overflows(),
+			"events within the bound must be queued, not rejected")
+		inBytes, inBlocks := f.inFlight()
+		require.Equal(t, float64(blockfetchForwardMaxEvents+1), inBlocks)
 
-	f.block(t, blocks[0])
-	testutil.RequireReceive(
-		t,
-		f.entered,
-		blockfetchForwardTestBound,
-		"forwarder did not reach its first publish",
-	)
-	for _, block := range blocks[1:4] {
-		f.block(t, block)
-	}
-	require.Equal(t, float64(0), f.overflows(),
-		"events within the bound must be queued, not rejected")
-	inBytes, inBlocks := f.inFlight()
-	require.Equal(t, float64(4), inBlocks)
+		f.block(t, blocks[1])
+		require.Equal(t, float64(1), f.overflows(),
+			"the enqueue exceeding the event bound must overflow the queue")
+		testutil.RequireReceive(t, f.connDone, blockfetchForwardTestBound,
+			"overflowed connection was not closed")
+		inBytes, inBlocks = f.inFlight()
+		require.Equal(t, float64(1), inBlocks,
+			"queued events must be discarded, leaving only the one in publish")
+		require.Equal(t, float64(len(blocks[0].Cbor())), inBytes)
 
-	f.block(t, blocks[4])
-	require.Equal(t, float64(1), f.overflows(),
-		"the enqueue exceeding the event bound must overflow the queue")
-	require.Equal(t, f.connId, testutil.RequireReceive(
-		t,
-		f.closed,
-		blockfetchForwardTestBound,
-		"overflowed connection was not closed",
-	))
-	inBytes, inBlocks = f.inFlight()
-	require.Equal(t, float64(1), inBlocks,
-		"queued events must be discarded, leaving only the one in publish")
-	require.Equal(t, float64(len(blocks[0].Cbor())), inBytes)
+		f.deliver(t, func() error {
+			return f.o.blockfetchClientRangeDone(
+				blockfetch.CallbackContext{ConnectionId: f.connID, RequestId: 1},
+				nil,
+			)
+		})
+		_, inBlocks = f.inFlight()
+		require.Equal(t, float64(1), inBlocks,
+			"an event for an overflowed connection must be dropped")
+		require.Equal(t, float64(1), f.overflows(),
+			"a dropped event must not count as a second overflow")
 
-	f.deliver(t, func() error {
-		return f.o.blockfetchClientRangeDone(
-			blockfetch.CallbackContext{ConnectionId: f.connId, RequestId: 1},
-			nil,
+		require.Nil(t, (<-f.ch).Data, "release the subscriber buffer")
+		evt := testutil.RequireReceive(
+			t,
+			f.ch,
+			blockfetchForwardTestBound,
+			"held event was not delivered",
 		)
+		e, ok := evt.Data.(ledger.BlockfetchEvent)
+		require.True(t, ok)
+		require.Equal(t, blocks[0].Hash().String(), e.Block.Hash().String())
+		require.Eventually(t, func() bool {
+			_, n := f.inFlight()
+			return n == 0
+		}, blockfetchForwardTestBound, 5*time.Millisecond)
+		select {
+		case evt := <-f.ch:
+			t.Fatalf("discarded event reached the ledger: %+v", evt.Data)
+		default:
+		}
+
+		f.o.HandleConnClosedEvent(event.NewEvent(
+			connmanager.ConnectionClosedEventType,
+			connmanager.ConnectionClosedEvent{ConnectionId: f.connID},
+		))
+		f.block(t, blocks[1])
+		evt = testutil.RequireReceive(
+			t,
+			f.ch,
+			blockfetchForwardTestBound,
+			"event after the close was not delivered",
+		)
+		e, ok = evt.Data.(ledger.BlockfetchEvent)
+		require.True(t, ok)
+		require.Equal(t, blocks[1].Hash().String(), e.Block.Hash().String())
 	})
-	_, inBlocks = f.inFlight()
-	require.Equal(t, float64(1), inBlocks,
-		"an event for an overflowed connection must be dropped")
-	require.Equal(t, float64(1), f.overflows(),
-		"a dropped event must not count as a second overflow")
-
-	f.release()
-	evt := testutil.RequireReceive(
-		t,
-		f.ch,
-		blockfetchForwardTestBound,
-		"held event was not delivered",
-	)
-	e, ok := evt.Data.(ledger.BlockfetchEvent)
-	require.True(t, ok)
-	require.Equal(t, blocks[0].Hash().String(), e.Block.Hash().String())
-	require.Eventually(t, func() bool {
-		_, n := f.inFlight()
-		return n == 0
-	}, blockfetchForwardTestBound, 5*time.Millisecond)
-	select {
-	case evt := <-f.ch:
-		t.Fatalf("discarded event reached the ledger: %+v", evt.Data)
-	default:
-	}
-
-	f.o.HandleConnClosedEvent(event.NewEvent(
-		connmanager.ConnectionClosedEventType,
-		connmanager.ConnectionClosedEvent{ConnectionId: f.connId},
-	))
-	f.block(t, blocks[1])
-	evt = testutil.RequireReceive(
-		t,
-		f.ch,
-		blockfetchForwardTestBound,
-		"event after the close was not delivered",
-	)
-	e, ok = evt.Data.(ledger.BlockfetchEvent)
-	require.True(t, ok)
-	require.Equal(t, blocks[1].Hash().String(), e.Block.Hash().String())
 }
 
 // TestBlockfetchForwardByteLimitClosesConnection pins the byte bound: an
@@ -530,33 +470,33 @@ func TestBlockfetchForwardEventLimitClosesConnection(t *testing.T) {
 // when the event bound has room.
 func TestBlockfetchForwardByteLimitClosesConnection(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		f := newBlockfetchForwardOverflowFixture(t)
+		blocks, err := testfixtures.GenerateConwayChain(3)
+		require.NoError(t, err)
 
-	f := newBlockfetchForwardOverflowFixture(t)
-	blocks, err := testfixtures.GenerateConwayChain(3)
-	require.NoError(t, err)
-	f.o.blockfetchForwardMaxBytes = len(blocks[0].Cbor()) +
-		len(blocks[1].Cbor())
-
-	f.block(t, blocks[0])
-	testutil.RequireReceive(
-		t,
-		f.entered,
-		blockfetchForwardTestBound,
-		"forwarder did not reach its first publish",
-	)
-	f.block(t, blocks[1])
-	require.Equal(t, float64(0), f.overflows(),
-		"bytes up to the bound must be queued, not rejected")
-	f.block(t, blocks[2])
-	require.Equal(t, float64(1), f.overflows(),
-		"the enqueue exceeding the byte bound must overflow the queue")
-	require.Equal(t, f.connId, testutil.RequireReceive(
-		t,
-		f.closed,
-		blockfetchForwardTestBound,
-		"overflowed connection was not closed",
-	))
-	inBytes, inBlocks := f.inFlight()
-	require.Equal(t, float64(1), inBlocks)
-	require.Equal(t, float64(len(blocks[0].Cbor())), inBytes)
+		f.block(t, blocks[0])
+		f.requireForwarderParked(t)
+		// Supply a byte count at the enqueue boundary without allocating a
+		// block as large as the whole forward queue.
+		f.deliver(t, func() error {
+			f.o.enqueueBlockfetchEvent(f.connID, event.NewEvent(
+				ledger.BlockfetchEventType,
+				ledger.BlockfetchEvent{ConnectionId: f.connID, Block: blocks[1]},
+			), blockfetchForwardMaxBytes-len(blocks[0].Cbor()))
+			return nil
+		})
+		queuedBytes, _ := f.inFlight()
+		require.Equal(t, float64(blockfetchForwardMaxBytes), queuedBytes)
+		require.Equal(t, float64(0), f.overflows(),
+			"bytes up to the bound must be queued, not rejected")
+		f.block(t, blocks[2])
+		require.Equal(t, float64(1), f.overflows(),
+			"the enqueue exceeding the byte bound must overflow the queue")
+		testutil.RequireReceive(t, f.connDone, blockfetchForwardTestBound,
+			"overflowed connection was not closed")
+		inBytes, inBlocks := f.inFlight()
+		require.Equal(t, float64(1), inBlocks)
+		require.Equal(t, float64(len(blocks[0].Cbor())), inBytes)
+	})
 }

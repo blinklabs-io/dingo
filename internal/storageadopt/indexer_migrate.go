@@ -48,13 +48,6 @@ const (
 	migrateSpaceMargin = 64 << 20
 )
 
-// Steps a migration reports to its test hook, in order.
-const (
-	migrateStepCopied  = "copied"
-	migrateStepRenamed = "renamed"
-	migrateStepLatched = "latched"
-)
-
 // ArchiveStoreFunc wraps a blob store with the archive fallback cfg
 // configures. The node's composition supplies it, because this package cannot
 // import the archive client.
@@ -119,9 +112,6 @@ type indexerMigration struct {
 	logger      *slog.Logger
 	genesis     *cardano.CardanoNodeConfig
 	archive     ArchiveStoreFunc
-	// afterStep, when set, runs after each step and fails the migration
-	// there. Tests use it to stop at the boundary a crash can fall on.
-	afterStep func(step string) error
 	// availableBytes reports free space on the volume of a path; nil uses
 	// the platform's.
 	availableBytes func(path string) (uint64, error)
@@ -132,13 +122,6 @@ func (m *indexerMigration) newHost() (*plugin.Host, error) {
 		return m.hostFactory()
 	}
 	return internalplugins.NewHost()
-}
-
-func (m *indexerMigration) step(name string) error {
-	if m.afterStep == nil {
-		return nil
-	}
-	return m.afterStep(name)
 }
 
 func (m *indexerMigration) selections() internalplugins.StorageSelections {
@@ -337,19 +320,44 @@ func (m *indexerMigration) copyAndPublish(
 	ledgerTip indexerdb.Tip,
 	epoch uint64,
 ) error {
-	cfg := m.cfg
-	backuper, ok := db.Metadata().(metadata.Backuper)
-	if !ok {
-		return errors.New("the metadata store cannot be copied")
-	}
 	if err := m.checkSpace(); err != nil {
 		return err
 	}
-	tmpRoot, err := os.MkdirTemp(cfg.DatabasePath, migrateWorkPrefix)
+	tmpRoot, err := os.MkdirTemp(m.cfg.DatabasePath, migrateWorkPrefix)
 	if err != nil {
 		return fmt.Errorf("create migration work directory: %w", err)
 	}
 	defer os.RemoveAll(tmpRoot) //nolint:errcheck // best-effort cleanup
+	if err := m.stageSQLiteIndexer(
+		ctx, db, selections, deps, tmpRoot, ledgerTip, epoch,
+	); err != nil {
+		return err
+	}
+	// The copy is complete and carries its tip and latch. The rename
+	// publishes it.
+	if err := os.Rename(
+		filepath.Join(tmpRoot, internalplugins.IndexerDirName), indexerDir,
+	); err != nil {
+		return fmt.Errorf("move the IndexerDB into place: %w", err)
+	}
+	return m.latchConsensus(ctx, db, closeSource)
+}
+
+// stageSQLiteIndexer makes and validates a complete IndexerDB copy under
+// tmpRoot. The source and published IndexerDB paths are left alone.
+func (m *indexerMigration) stageSQLiteIndexer(
+	ctx context.Context,
+	db *database.Database,
+	selections internalplugins.StorageSelections,
+	deps internalplugins.StorageDependencies,
+	tmpRoot string,
+	ledgerTip indexerdb.Tip,
+	epoch uint64,
+) error {
+	backuper, ok := db.Metadata().(metadata.Backuper)
+	if !ok {
+		return errors.New("the metadata store cannot be copied")
+	}
 	tmpIndexer := filepath.Join(tmpRoot, internalplugins.IndexerDirName)
 	if err := os.MkdirAll(tmpIndexer, 0o700); err != nil {
 		return err
@@ -370,23 +378,9 @@ func (m *indexerMigration) copyAndPublish(
 		"copied the metadata store",
 		"component", "indexer", "elapsed", time.Since(started).String(),
 	)
-	if err := m.prepareCopy(
+	return m.prepareCopy(
 		ctx, db, selections, deps, tmpRoot, ledgerTip, epoch,
-	); err != nil {
-		return err
-	}
-	if err := m.step(migrateStepCopied); err != nil {
-		return err
-	}
-	// The copy is complete and carries its tip and latch; the rename
-	// publishes it.
-	if err := os.Rename(tmpIndexer, indexerDir); err != nil {
-		return fmt.Errorf("move the IndexerDB into place: %w", err)
-	}
-	if err := m.step(migrateStepRenamed); err != nil {
-		return err
-	}
-	return m.latchConsensus(ctx, db, closeSource)
+	)
 }
 
 // latchConsensus latches the IndexerDB layout in the consensus store, closes it
@@ -405,9 +399,6 @@ func (m *indexerMigration) latchConsensus(
 	}
 	if err := closeSource(); err != nil {
 		return fmt.Errorf("close the database: %w", err)
-	}
-	if err := m.step(migrateStepLatched); err != nil {
-		return err
 	}
 	coreDeps, err := m.dependencies("core")
 	if err != nil {

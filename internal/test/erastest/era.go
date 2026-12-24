@@ -17,6 +17,7 @@
 package erastest
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -24,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/ledger"
@@ -134,7 +136,7 @@ func NewEraStream(
 	if err := conn.ChainSync().Client.Sync(
 		[]pcommon.Point{pcommon.NewPointOrigin()},
 	); err != nil {
-		_ = conn.Close()
+		s.Close()
 		t.Fatalf(
 			"EraStream: ChainSync.Sync(origin) on %s failed: %v",
 			endpoint.Name, err,
@@ -155,9 +157,7 @@ func (s *EraStream) Close() {
 	s.cond.Broadcast()
 	s.mu.Unlock()
 
-	if s.conn != nil {
-		_ = s.conn.Close()
-	}
+	_ = connmanager.CloseOuroborosConn(context.Background(), s.conn)
 }
 
 // onRollForward is the chain-sync callback invoked once per header.

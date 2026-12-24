@@ -26,7 +26,7 @@ import (
 )
 
 // blockNonceClusteredVersion is the migration's 1-based position in the registry.
-const blockNonceClusteredVersion = 82
+var blockNonceClusteredVersion = registryPosition("block-nonce-clustered")
 
 type legacyBlockNonce struct {
 	Hash       []byte

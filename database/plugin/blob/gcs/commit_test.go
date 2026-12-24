@@ -76,9 +76,7 @@ func TestGCSBlockNumberBoundWorkIsIndependentOfArchiveSize(t *testing.T) {
 func TestGCSPopulatedRestoreReplacesAndRollsBack(t *testing.T) {
 	t.Parallel()
 	store, fc := storeOnFakeCloud(t)
-	// Not t.Parallel-safe against other restores in this binary: the batch
-	// limit is process-wide, and this is the only test that restores.
-	const batch = 10
-	t.Cleanup(blobbackup.SetRestoreBatchRecordsForTesting(batch))
-	storagetest.RunCloudPopulatedRestore(t, fc, fakeBucket, store, batch)
+	storagetest.RunCloudPopulatedRestore(
+		t, fc, fakeBucket, store, blobbackup.DefaultRestoreBatchRecords,
+	)
 }

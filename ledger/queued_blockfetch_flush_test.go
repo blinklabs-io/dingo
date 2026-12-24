@@ -17,26 +17,17 @@ package ledger
 import (
 	"context"
 	"fmt"
-	"io"
-	"log/slog"
 	"net"
-	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
-	"github.com/blinklabs-io/dingo/chain"
-	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
 )
-
-type queuedFlushTestTimer struct {
-	callback func()
-	stopped  atomic.Bool
-}
 
 type queuedFlushTestRequest struct {
 	conn       ouroboros.ConnectionId
@@ -48,12 +39,14 @@ func TestQueuedBlockfetchBatchHasBoundedAccumulation(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		change         func(*testing.T, *LedgerState, *ouroboros.ConnectionId)
+		update         func(*LedgerState, *ouroboros.ConnectionId)
 		want           bool
+		stopsTimer     bool
 		normalDispatch bool
 	}{
 		{name: "selected live owner", want: true},
-		{name: "current selection replaced", want: true, change: func(
-			_ *testing.T, _ *LedgerState, conn *ouroboros.ConnectionId,
+		{name: "current selection replaced", want: true, update: func(
+			_ *LedgerState, conn *ouroboros.ConnectionId,
 		) {
 			*conn = ouroboros.ConnectionId{
 				LocalAddr:  &net.TCPAddr{Port: 6001},
@@ -71,19 +64,19 @@ func TestQueuedBlockfetchBatchHasBoundedAccumulation(t *testing.T) {
 					blockNumber: 1, slot: 100,
 				}))
 		}},
-		{name: "canceled context", change: func(
-			_ *testing.T, ls *LedgerState, _ *ouroboros.ConnectionId,
+		{name: "canceled context", update: func(
+			ls *LedgerState, _ *ouroboros.ConnectionId,
 		) {
 			ctx, cancel := context.WithCancel(ls.ctx)
 			cancel()
 			ls.ctx = ctx
 		}},
-		{name: "missing context", change: func(
-			_ *testing.T, ls *LedgerState, _ *ouroboros.ConnectionId,
+		{name: "missing context", update: func(
+			ls *LedgerState, _ *ouroboros.ConnectionId,
 		) {
 			ls.ctx = nil
 		}},
-		{name: "normal threshold dispatch", normalDispatch: true,
+		{name: "normal threshold dispatch", normalDispatch: true, stopsTimer: true,
 			change: func(t *testing.T, ls *LedgerState,
 				conn *ouroboros.ConnectionId,
 			) {
@@ -111,15 +104,15 @@ func TestQueuedBlockfetchBatchHasBoundedAccumulation(t *testing.T) {
 		// admitted headers are still queued; the flush fetches them from the
 		// header pipeline owner.
 		{name: "no selected peer falls back to header source", want: true,
-			change: func(
-				_ *testing.T, ls *LedgerState, _ *ouroboros.ConnectionId,
+			update: func(
+				ls *LedgerState, _ *ouroboros.ConnectionId,
 			) {
 				ls.config.GetActiveConnectionFunc = func() *ouroboros.ConnectionId {
 					return nil
 				}
 			}},
-		{name: "no selected peer and disconnected header source", change: func(
-			_ *testing.T, ls *LedgerState, _ *ouroboros.ConnectionId,
+		{name: "no selected peer and disconnected header source", update: func(
+			ls *LedgerState, _ *ouroboros.ConnectionId,
 		) {
 			ls.config.GetActiveConnectionFunc = func() *ouroboros.ConnectionId {
 				return nil
@@ -128,149 +121,140 @@ func TestQueuedBlockfetchBatchHasBoundedAccumulation(t *testing.T) {
 				return false
 			}
 		}},
-		{name: "disconnected selected peer", change: func(
-			_ *testing.T, ls *LedgerState, _ *ouroboros.ConnectionId,
+		{name: "disconnected selected peer", update: func(
+			ls *LedgerState, _ *ouroboros.ConnectionId,
 		) {
 			ls.config.ConnectionLiveFunc = func(ouroboros.ConnectionId) bool {
 				return false
 			}
 		}},
-		{name: "cleared queue", change: func(
+		{name: "cleared queue", stopsTimer: true, change: func(
 			_ *testing.T, ls *LedgerState, _ *ouroboros.ConnectionId,
 		) {
 			ls.clearQueuedHeaders()
 		}},
-		{name: "closed ledger", change: func(
+		{name: "closed ledger", stopsTimer: true, change: func(
 			t *testing.T, ls *LedgerState, _ *ouroboros.ConnectionId,
 		) {
 			require.NoError(t, ls.Close())
 		}},
-		{name: "batch already active", change: func(
-			_ *testing.T, ls *LedgerState, _ *ouroboros.ConnectionId,
+		{name: "batch already active", update: func(
+			ls *LedgerState, _ *ouroboros.ConnectionId,
 		) {
 			ls.chainsyncBlockfetchReadyChan = make(chan struct{})
 		}},
-		{name: "continuation already pending", change: func(
-			_ *testing.T, ls *LedgerState, _ *ouroboros.ConnectionId,
+		{name: "continuation already pending", update: func(
+			ls *LedgerState, _ *ouroboros.ConnectionId,
 		) {
 			ls.blockfetchContinuationPending = true
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			conn := ouroboros.ConnectionId{
-				LocalAddr:  &net.TCPAddr{Port: 6000},
-				RemoteAddr: &net.TCPAddr{Port: 3001},
-			}
-			ctx, cancel := context.WithCancel(context.Background())
-			requests := make(chan queuedFlushTestRequest, 4)
-			timers := make(chan *queuedFlushTestTimer, 4)
-			ls := &LedgerState{
-				ctx:   ctx,
-				chain: &chain.Chain{},
-				config: LedgerStateConfig{
-					Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
-					GetActiveConnectionFunc: func() *ouroboros.ConnectionId {
-						return &conn
-					},
-					BlockfetchRequestRangeFunc: func(
-						peer ouroboros.ConnectionId,
-						start, end ocommon.Point,
-					) (uint64, error) {
-						requests <- queuedFlushTestRequest{peer, start, end}
-						return 1, nil
-					},
-				},
-			}
-			// Headers are admitted at base; the callbacks below fire with the
-			// clock at the maximum wait, past both the idle cutoff and the
-			// first deadline.
-			base := time.Unix(1_000_000, 0)
-			var clock atomic.Int64
-			ls.queuedBlockfetchNow = func() time.Time {
-				return base.Add(time.Duration(clock.Load()))
-			}
-			ls.queuedBlockfetchSchedule = func(
-				delay time.Duration, callback func(),
-			) func() {
-				require.Equal(t, queuedBlockfetchIdleWait, delay)
-				timer := &queuedFlushTestTimer{callback: callback}
-				timers <- timer
-				return func() { timer.stopped.Store(true) }
-			}
-			t.Cleanup(func() {
-				ls.closed.Store(true)
-				cancel()
-				ls.stopQueuedBlockfetchFlush()
-				ls.blockfetchContinuationWG.Wait()
-				ls.chainsyncBlockfetchMutex.Lock()
-				if ls.chainsyncBlockfetchTimeoutTimer != nil {
-					ls.chainsyncBlockfetchTimeoutTimer.Stop()
+			synctest.Test(t, func(t *testing.T) {
+				h := newQueuedFlushHarness(t)
+				ls := h.ls
+				for range 20 {
+					h.admit(t)
 				}
-				ls.chainsyncBlockfetchMutex.Unlock()
+				require.Equal(t, 20, ls.chain.HeaderCount())
+				require.Empty(t, h.requests, "normal batch threshold still applies")
+				flush, timer := h.pendingFlush()
+				require.NotNil(t, flush, "header admission must arm the deadline")
+
+				if tc.update != nil {
+					ls.chainsyncMutex.Lock()
+					ls.chainsyncBlockfetchMutex.Lock()
+					tc.update(ls, &h.conn)
+					ls.chainsyncBlockfetchMutex.Unlock()
+					ls.chainsyncMutex.Unlock()
+				}
+				if tc.change != nil {
+					tc.change(t, ls, &h.conn)
+				}
+				synctest.Wait()
+				if tc.stopsTimer {
+					require.False(t, timer.Stop(), "teardown must stop the active timer")
+					// Deliver the stale closure through the same timer to
+					// model delivery that raced the production cancellation.
+					require.False(t, timer.Reset(time.Nanosecond))
+				}
+				if tc.normalDispatch {
+					require.Len(t, h.requests, 1, "the threshold must dispatch immediately")
+					request := <-h.requests
+					require.Equal(t, h.first, request.start)
+					require.EqualValues(t, 256, request.end.Slot)
+				}
+
+				time.Sleep(queuedBlockfetchIdleWait)
+				synctest.Wait()
+				if tc.want {
+					require.Len(t, h.requests, 1, "the idle deadline must start fetching")
+					request := <-h.requests
+					require.Equal(t, h.conn, request.conn)
+					require.Equal(t, h.first, request.start)
+					require.Equal(t, h.last, request.end)
+				} else {
+					require.Empty(t, h.requests,
+						"the deadline must honor liveness, lifecycle, and active work")
+				}
+				time.Sleep(queuedBlockfetchMaxWait)
+				synctest.Wait()
+				require.Empty(t, h.requests, "a deadline may dispatch at most once")
+				pending, _ := h.pendingFlush()
+				require.Nil(t, pending)
 			})
-			var first, last ocommon.Point
-			prevHash := lcommon.NewBlake2b256(nil)
-			for i := uint64(1); i <= 20; i++ {
-				hash := lcommon.NewBlake2b256(fmt.Appendf(nil, "hdr-%d", i))
-				point := ocommon.NewPoint(i, hash.Bytes())
-				require.NoError(t, ls.handleEventChainsyncBlockHeader(
-					ChainsyncEvent{
-						ConnectionId: conn,
-						Point:        point,
-						BlockHeader: mockHeader{
-							hash: hash, prevHash: prevHash,
-							blockNumber: i - 1, slot: i,
-						},
-						Tip: ochainsync.Tip{
-							Point:       ocommon.NewPoint(1280, []byte("tip")),
-							BlockNumber: 1280,
-						},
-					},
-				))
-				if i == 1 {
-					first = point
-				}
-				last, prevHash = point, hash
-			}
-			require.Equal(t, 20, ls.chain.HeaderCount())
-			require.Empty(t, requests, "normal batch threshold still applies")
-			require.Len(t, timers, 1,
-				"production header admission must bound the initial wait")
-			timer := <-timers
-			if tc.change != nil {
-				tc.change(t, ls, &conn)
-			}
-			if tc.normalDispatch || tc.name == "closed ledger" ||
-				tc.name == "cleared queue" {
-				require.True(t, timer.stopped.Load(),
-					"teardown must cancel the accumulation deadline")
-			}
-			if tc.normalDispatch {
-				request := testutil.RequireReceive(t, requests, time.Second,
-					"normal header threshold must dispatch without the timer")
-				require.Equal(t, first, request.start)
-				require.EqualValues(t, 256, request.end.Slot)
-			}
-			// Fire even a stopped callback to model a timer already racing
-			// cancellation. Pointer identity and live state must reject it.
-			clock.Store(int64(queuedBlockfetchMaxWait))
-			timer.callback()
-			ls.blockfetchContinuationWG.Wait()
-			if tc.want {
-				request := testutil.RequireReceive(t, requests, time.Second,
-					"a quiet admitted queue must start fetching at max wait")
-				require.Equal(t, conn, request.conn)
-				require.Equal(t, first, request.start)
-				require.Equal(t, last, request.end)
-			} else {
-				require.Empty(t, requests,
-					"timer cannot bypass liveness, lifecycle, or active work")
-			}
-			timer.callback()
-			ls.blockfetchContinuationWG.Wait()
-			require.Empty(t, requests, "a deadline may dispatch at most once")
-			require.Empty(t, timers, "inactive queues cannot spin new timers")
 		})
 	}
+}
+
+func TestQueuedBlockfetchFlushIgnoresStaleTimerForSameHead(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		h := newQueuedFlushHarness(t)
+		h.admit(t)
+		original, originalTimer := h.pendingFlush()
+		require.NotNil(t, original)
+		defer originalTimer.Stop()
+
+		halfIdle := queuedBlockfetchIdleWait / 2
+		time.Sleep(halfIdle)
+		h.ls.stopQueuedBlockfetchFlush()
+		h.ls.armQueuedBlockfetchFlush()
+		replacement, replacementTimer := h.pendingFlush()
+		require.NotNil(t, replacement)
+		require.NotSame(t, original, replacement)
+		require.Equal(t, original.head, replacement.head)
+
+		// Reissue the stopped timer before and at its former deadline.
+		// Its captured flush is stale even though the queued head matches.
+		require.False(t, originalTimer.Reset(time.Nanosecond))
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		h.ls.queuedBlockfetchFlushMu.Lock()
+		observedOldTimer := original.timer
+		h.ls.queuedBlockfetchFlushMu.Unlock()
+		defer observedOldTimer.Stop()
+		require.Same(t, originalTimer, observedOldTimer, "a stale callback must never re-arm")
+		active, activeTimer := h.pendingFlush()
+		require.Same(t, replacement, active)
+		require.Same(t, replacementTimer, activeTimer)
+
+		require.False(t, originalTimer.Reset(halfIdle-time.Nanosecond))
+		time.Sleep(halfIdle - time.Nanosecond)
+		synctest.Wait()
+		require.Empty(t, h.requests, "a stale callback must leave the replacement pending")
+		active, _ = h.pendingFlush()
+		require.Same(t, replacement, active)
+
+		time.Sleep(halfIdle)
+		synctest.Wait()
+		require.Len(t, h.requests, 1, "the replacement must dispatch at its own deadline")
+		request := <-h.requests
+		require.Equal(t, h.first, request.start)
+		require.Equal(t, h.last, request.end)
+		active, _ = h.pendingFlush()
+		require.Nil(t, active)
+	})
 }

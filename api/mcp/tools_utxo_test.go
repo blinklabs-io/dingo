@@ -21,7 +21,6 @@ import (
 	"encoding/hex"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -46,10 +45,22 @@ func TestGetUtxosByAsset(t *testing.T) {
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			tx_id INTEGER NOT NULL,
 			output_idx INTEGER NOT NULL,
-			payment_key BLOB NOT NULL,
+			payment_key_id INTEGER,
 			amount TEXT NOT NULL,
-			deleted_slot INTEGER NOT NULL DEFAULT 0,
-			datum_hash BLOB
+			datum_id INTEGER
+		);
+		CREATE TABLE datum (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			hash BLOB NOT NULL UNIQUE
+		);
+		CREATE TABLE credential (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			hash BLOB NOT NULL UNIQUE
+		);
+		CREATE TABLE utxo_spend (
+			utxo_id INTEGER PRIMARY KEY,
+			spender_tx_id INTEGER,
+			slot INTEGER NOT NULL
 		);
 		CREATE TABLE asset_identity (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -82,9 +93,9 @@ func TestGetUtxosByAsset(t *testing.T) {
 
 	// Insert live UTxO 1
 	_, err = db.Exec(`
-		INSERT INTO utxo (id, tx_id, output_idx, payment_key, amount, deleted_slot)
-		VALUES (1, 1, 0, ?, '5000000', 0)
-	`, payKeyBytes)
+		INSERT INTO utxo (id, tx_id, output_idx, payment_key_id, amount)
+		VALUES (1, 1, 0, ?, '5000000')
+	`, testutil.CredentialID(t, db, payKeyBytes))
 	require.NoError(t, err)
 
 	// Insert asset for UTxO 1
@@ -92,21 +103,22 @@ func TestGetUtxosByAsset(t *testing.T) {
 
 	// Insert spent UTxO 2
 	_, err = db.Exec(`
-		INSERT INTO utxo (id, tx_id, output_idx, payment_key, amount, deleted_slot)
-		VALUES (2, 1, 1, ?, '3000000', 100)
-	`, payKeyBytes)
+		INSERT INTO utxo (id, tx_id, output_idx, payment_key_id, amount)
+		VALUES (2, 1, 1, ?, '3000000')
+	`, testutil.CredentialID(t, db, payKeyBytes))
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO utxo_spend (utxo_id, slot) VALUES (2, 100)`)
 	require.NoError(t, err)
 
 	testutil.InsertAssetHolding(t, db, 2, policyBytes, []byte("HOSKY"), "500")
 
-	server := mcp.NewServer(
-		&mcp.Implementation{Name: "test-server", Version: "1.0"},
-		nil,
+	server := newTestMCPServer(
+		t, DefaultProviderConfig(),
+		ProviderDependencies{SQLDB: db, Network: "preview"},
 	)
-	RegisterCardanoTools(server, db, nil, nil, "preview", 5*time.Second)
 
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 
 	_, err = server.Connect(ctx, serverTransport, nil)
@@ -207,11 +219,9 @@ func TestGetUtxosByAsset(t *testing.T) {
 	)
 
 	// 7. Nil DB
-	serverNil := mcp.NewServer(
-		&mcp.Implementation{Name: "nil-server", Version: "1.0"},
-		nil,
+	serverNil := newTestMCPServer(
+		t, DefaultProviderConfig(), ProviderDependencies{Network: "preview"},
 	)
-	RegisterCardanoTools(serverNil, nil, nil, nil, "preview", 5*time.Second)
 	ctNil, stNil := mcp.NewInMemoryTransports()
 	_, err = serverNil.Connect(ctx, stNil, nil)
 	require.NoError(t, err)
@@ -258,8 +268,12 @@ func TestGetAssetInfo(t *testing.T) {
 		);
 		CREATE TABLE utxo (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			tx_id INTEGER NOT NULL,
-			deleted_slot INTEGER NOT NULL DEFAULT 0
+			tx_id INTEGER NOT NULL
+		);
+		CREATE TABLE utxo_spend (
+			utxo_id INTEGER PRIMARY KEY,
+			spender_tx_id INTEGER,
+			slot INTEGER NOT NULL
 		);
 		CREATE TABLE asset_identity (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -309,7 +323,7 @@ func TestGetAssetInfo(t *testing.T) {
 
 	// 2. Insert UTxO & live asset
 	_, err = db.Exec(
-		`INSERT INTO utxo (id, tx_id, deleted_slot) VALUES (1, 1, 0)`,
+		`INSERT INTO utxo (id, tx_id) VALUES (1, 1)`,
 	)
 	require.NoError(t, err)
 	testutil.InsertAssetHolding(
@@ -333,14 +347,13 @@ func TestGetAssetInfo(t *testing.T) {
 	`, cip25JSON)
 	require.NoError(t, err)
 
-	server := mcp.NewServer(
-		&mcp.Implementation{Name: "test-server", Version: "1.0"},
-		nil,
+	server := newTestMCPServer(
+		t, DefaultProviderConfig(),
+		ProviderDependencies{SQLDB: db, Network: "preview"},
 	)
-	RegisterCardanoTools(server, db, nil, nil, "preview", 5*time.Second)
 
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 
 	_, err = server.Connect(ctx, serverTransport, nil)
@@ -406,11 +419,9 @@ func TestGetAssetInfo(t *testing.T) {
 	assert.True(t, resBadHex.IsError)
 
 	// 5. Nil DB
-	serverNil := mcp.NewServer(
-		&mcp.Implementation{Name: "nil-server", Version: "1.0"},
-		nil,
+	serverNil := newTestMCPServer(
+		t, DefaultProviderConfig(), ProviderDependencies{Network: "preview"},
 	)
-	RegisterCardanoTools(serverNil, nil, nil, nil, "preview", 5*time.Second)
 	ctNil, stNil := mcp.NewInMemoryTransports()
 	_, err = serverNil.Connect(ctx, stNil, nil)
 	require.NoError(t, err)
@@ -528,11 +539,30 @@ func TestGetUtxosWithMetadataSchema(t *testing.T) {
 			id INTEGER PRIMARY KEY,
 			tx_id BLOB,
 			output_idx INTEGER,
-			payment_key BLOB,
-			staking_key BLOB,
+			payment_key_id INTEGER,
+			staking_key_id INTEGER,
+			datum_id INTEGER,
+			collateral_return_for_tx_id INTEGER,
+			credential_tag INTEGER,
 			amount TEXT,
+			payment_script BOOLEAN,
 			added_slot INTEGER,
-			deleted_slot INTEGER
+			created_slot INTEGER,
+			created_block_index INTEGER,
+			cbor_offset BLOB
+		);
+		CREATE TABLE datum (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			hash BLOB NOT NULL UNIQUE
+		);
+		CREATE TABLE credential (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			hash BLOB NOT NULL UNIQUE
+		);
+		CREATE TABLE utxo_spend (
+			utxo_id INTEGER PRIMARY KEY,
+			spender_tx_id INTEGER,
+			slot INTEGER NOT NULL
 		);
 	`)
 	require.NoError(t, err)
@@ -546,26 +576,26 @@ func TestGetUtxosWithMetadataSchema(t *testing.T) {
 
 	// Insert unspent UTxO
 	_, err = db.Exec(`
-		INSERT INTO utxo (id, tx_id, output_idx, payment_key, amount, added_slot, deleted_slot)
-		VALUES (1, ?, 0, ?, '25000000', 50000, 0);
-	`, txHash, payKey)
+		INSERT INTO utxo (id, tx_id, output_idx, payment_key_id, amount, added_slot)
+		VALUES (1, ?, 0, ?, '25000000', 50000);
+	`, txHash, testutil.CredentialID(t, db, payKey))
 	require.NoError(t, err)
 
-	// Insert spent UTxO (deleted_slot > 0)
+	// Insert spent UTxO (has a spend row)
 	_, err = db.Exec(`
-		INSERT INTO utxo (id, tx_id, output_idx, payment_key, amount, added_slot, deleted_slot)
-		VALUES (2, ?, 1, ?, '10000000', 40000, 50001);
-	`, txHash, payKey)
+		INSERT INTO utxo (id, tx_id, output_idx, payment_key_id, amount, added_slot)
+		VALUES (2, ?, 1, ?, '10000000', 40000);
+		INSERT INTO utxo_spend (utxo_id, slot) VALUES (2, 50001);
+	`, txHash, testutil.CredentialID(t, db, payKey))
 	require.NoError(t, err)
 
-	server := mcp.NewServer(
-		&mcp.Implementation{Name: "test-server", Version: "1.0"},
-		nil,
+	server := newTestMCPServer(
+		t, DefaultProviderConfig(),
+		ProviderDependencies{SQLDB: db, Network: "preview"},
 	)
-	RegisterCardanoTools(server, db, nil, nil, "preview", 5*time.Second)
 
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 
 	_, err = server.Connect(ctx, serverTransport, nil)
@@ -632,21 +662,23 @@ func TestGetUtxosByAssetOrdersAcrossSharedHoldings(t *testing.T) {
 	db := newSchemaDB(t)
 	policy := bytes.Repeat([]byte{0xa1}, 28)
 	for id := int64(1); id <= 4; id++ {
-		deleted := int64(0)
-		if id == 4 {
-			deleted = 9
-		}
 		_, err := db.Exec(
 			`INSERT INTO "transaction"(id,hash) VALUES(?,?)`,
 			id, bytes.Repeat([]byte{byte(0x10 * id)}, 32),
 		)
 		require.NoError(t, err)
 		_, err = db.Exec(
-			`INSERT INTO utxo(id,tx_id,output_idx,payment_key_id,amount,deleted_slot)
-VALUES(?,?,0,NULL,'1',?)`,
-			id, id, deleted,
+			`INSERT INTO utxo(id,tx_id,output_idx,payment_key_id,amount)
+VALUES(?,?,0,NULL,'1')`,
+			id, id,
 		)
 		require.NoError(t, err)
+		if id == 4 {
+			_, err = db.Exec(
+				`INSERT INTO utxo_spend(utxo_id,slot) VALUES(4,9)`,
+			)
+			require.NoError(t, err)
+		}
 	}
 	testutil.InsertAssetHolding(t, db, 1, policy, []byte("A"), "1")
 	testutil.InsertAssetHolding(t, db, 1, policy, []byte("B"), "2")
@@ -690,8 +722,8 @@ func TestGetUtxosByAssetOrdersNamesWithinUtxo(t *testing.T) {
 		)
 		require.NoError(t, err)
 		_, err = db.Exec(
-			`INSERT INTO utxo(id,tx_id,output_idx,payment_key_id,amount,deleted_slot)
-VALUES(?,?,0,NULL,'1',0)`,
+			`INSERT INTO utxo(id,tx_id,output_idx,payment_key_id,amount)
+VALUES(?,?,0,NULL,'1')`,
 			id, id,
 		)
 		require.NoError(t, err)

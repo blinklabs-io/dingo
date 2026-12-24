@@ -93,12 +93,6 @@ var errPlutusEvalContextBuildPanicked = errors.New(
 	"plutus evaluation context construction panicked",
 )
 
-// newEvalContextFunc is a test seam: production always resolves to
-// cek.NewEvalContext. Tests substitute a counting wrapper to prove
-// construction happens at most once per distinct key even under concurrent
-// callers (see TestPlutusEvalContextCacheBuildsOncePerKeyConcurrently).
-var newEvalContextFunc = cek.NewEvalContext
-
 // appendPlutusEvalContextKey appends the cache key to buf: a fixed-width
 // header (the three language-version components, the protocol major version,
 // and the synthetic-V2 flag) followed by every cost-model parameter as eight
@@ -134,8 +128,7 @@ func appendPlutusEvalContextKey(
 }
 
 // get returns the shared *cek.EvalContext for the given key, building it via
-// newEvalContextFunc at most once per distinct key even when called
-// concurrently for the same key from multiple goroutines.
+// cek.NewEvalContext once per retained entry even with concurrent callers.
 func (c *PlutusEvalContextCache) get(
 	version lang.LanguageVersion,
 	protoVersion cek.ProtoVersion,
@@ -153,29 +146,35 @@ func (c *PlutusEvalContextCache) get(
 		syntheticV2,
 		costModelParams,
 	)
-	c.mu.Lock()
-	entry, ok := c.entries[string(key)]
-	if !ok {
-		if len(c.entries) >= plutusEvalContextCacheMaxEntries {
-			c.evictLeastRecentlyUsedLocked()
-		}
-		entry = &plutusEvalContextEntry{}
-		c.entries[string(key)] = entry
-	}
-	c.clock++
-	entry.lastUsed = c.clock
-	c.mu.Unlock()
+	entry := c.entryForKey(key)
 	entry.once.Do(func() {
-		// sync.Once marks the entry done even when construction panics; the
-		// sentinel keeps later callers from reading a nil context as success.
-		entry.err = errPlutusEvalContextBuildPanicked
-		entry.ctx, entry.err = newEvalContextFunc(
+		entry.ctx, entry.err = cek.NewEvalContext(
 			version,
 			protoVersion,
 			costModelParams,
 		)
 	})
 	return entry.ctx, entry.err
+}
+
+func (c *PlutusEvalContextCache) entryForKey(
+	key []byte,
+) *plutusEvalContextEntry {
+	c.mu.Lock()
+	entry, ok := c.entries[string(key)]
+	if !ok {
+		if len(c.entries) >= plutusEvalContextCacheMaxEntries {
+			c.evictLeastRecentlyUsedLocked()
+		}
+		// sync.Once marks a panicking build done. Initialize the error
+		// before the build so later callers cannot see a nil success.
+		entry = &plutusEvalContextEntry{err: errPlutusEvalContextBuildPanicked}
+		c.entries[string(key)] = entry
+	}
+	c.clock++
+	entry.lastUsed = c.clock
+	c.mu.Unlock()
+	return entry
 }
 
 // evictLeastRecentlyUsedLocked removes the entry with the oldest lastUsed.
@@ -217,5 +216,5 @@ func plutusEvalContext(
 			)
 		}
 	}
-	return newEvalContextFunc(version, protoVersion, costModelParams)
+	return cek.NewEvalContext(version, protoVersion, costModelParams)
 }

@@ -32,17 +32,17 @@ import (
 )
 
 func TestQuiesceDoesNotPromoteDrainedStopFailureOnCancellation(t *testing.T) {
-	// Not t.Parallel: componentStopsForQuiesce is a process-global test seam.
-	previous := componentStopsForQuiesce
-	defer func() { componentStopsForQuiesce = previous }()
+	t.Parallel()
 	failure := errors.New("drained component cleanup failed")
-	componentStopsForQuiesce = func(*Node) []namedStop {
-		return []namedStop{{name: "drained component", stop: func() error { return failure }}}
+	writer := &fakeIndexerWriter{stopErr: failure}
+	n := &Node{
+		config:        NewConfig(WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))),
+		indexerWriter: writer,
 	}
-	n := &Node{config: NewConfig(WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))))}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	err := n.quiesceForLiveLifecycleOp(ctx)
+	require.True(t, writer.stopped.Load())
 	require.ErrorIs(t, err, failure)
 	if errors.Is(err, errStorageDrainUnconfirmed) {
 		t.Fatalf("caller cancellation misclassified a drained cleanup failure: %v", err)

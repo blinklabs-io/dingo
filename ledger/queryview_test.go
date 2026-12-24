@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -26,6 +27,8 @@ import (
 
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/plugin/blob"
+	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/ledger/hardfork"
@@ -53,7 +56,14 @@ func newDiskTestLedger(t *testing.T) (*LedgerState, *database.Database) {
 
 func shelleyBlockQuery(q any) *olocalstatequery.BlockQuery {
 	return &olocalstatequery.BlockQuery{
-		Query: &olocalstatequery.ShelleyQuery{Query: q},
+		Query: &olocalstatequery.ShelleyQuery{Era: testQueryEra, Query: q},
+	}
+}
+
+// shelleyBlockQueryIn is shelleyBlockQuery asked in era.
+func shelleyBlockQueryIn(era uint, q any) *olocalstatequery.BlockQuery {
+	return &olocalstatequery.BlockQuery{
+		Query: &olocalstatequery.ShelleyQuery{Era: era, Query: q},
 	}
 }
 
@@ -76,9 +86,9 @@ func utxoMapLen(t *testing.T, result any) int {
 	arr, ok := result.([]any)
 	require.True(t, ok, "expected []any result, got %T", result)
 	require.NotEmpty(t, arr)
-	m, ok := arr[len(arr)-1].(map[olocalstatequery.UtxoId]ledger.TransactionOutput)
-	require.True(t, ok, "expected UtxoId map, got %T", arr[len(arr)-1])
-	return len(m)
+	return len(decodeReplyItem[map[olocalstatequery.UtxoId]cbor.RawMessage](
+		t, arr[len(arr)-1],
+	))
 }
 
 // TestQueryViewIsolatedFromLaterCommits proves a view answers from the state
@@ -97,7 +107,7 @@ func TestQueryViewIsolatedFromLaterCommits(t *testing.T) {
 		Point: ocommon.NewPoint(1_000, repeatedBytes(32, 0x0B)),
 	}, nil))
 	require.NoError(t, seedDB(t, db).SetEpoch(
-		0, 0, nil, nil, nil, nil, 0, 1, 100_000, nil,
+		0, 0, nil, nil, nil, nil, testQueryEra, 1, 100_000, nil,
 	))
 	seedPoolDistr2Fixture(
 		t, db, repeatedBytes(28, 0x11), repeatedBytes(32, 0x21), 1_000, 0,
@@ -201,7 +211,7 @@ func TestQueryViewPinnedPointSurvivesRollback(t *testing.T) {
 		Point: ocommon.NewPoint(300, pointHash),
 	}, nil))
 	require.NoError(t, seedDB(t, db).SetEpoch(
-		0, 0, nil, nil, nil, nil, 0, 1, 1000, nil,
+		0, 0, nil, nil, nil, nil, testQueryEra, 1, 1000, nil,
 	))
 	// GetAccountState needs a network_state row at or before the point;
 	// genesis sync writes this slot-0 baseline on a real node.
@@ -236,6 +246,112 @@ func TestQueryViewPinnedPointSurvivesRollback(t *testing.T) {
 	result, err := view.Query(t.Context(), query, 0)
 	require.NoError(t, err)
 	require.Equal(t, 1, utxoMapLen(t, result))
+}
+
+// TestAcquireTipQueryViewAnswersForTheTipItHolds proves a view acquired at the
+// tip names the tip of its own snapshot and keeps answering as of that block
+// after a rollback removes it, as a view acquired at the block's point does.
+func TestAcquireTipQueryViewAnswersForTheTipItHolds(t *testing.T) {
+	t.Parallel()
+
+	ls, db := newDiskTestLedger(t)
+	addr := queryViewTestAddress(t)
+	txId := seedBabbageUtxo(t, db, 0xC3, 0, addr, 1_000_000)
+	tipHash := bytes.Repeat([]byte{0xAB}, 32)
+	seedBlockAtSlot(t, ls, 300, tipHash)
+	require.NoError(t, db.SetTip(ochainsync.Tip{
+		Point: ocommon.NewPoint(300, tipHash),
+	}, nil))
+	require.NoError(t, seedDB(t, db).SetEpoch(
+		0, 0, nil, nil, nil, nil, testQueryEra, 1, 1000, nil,
+	))
+	attachQueryLiveUtxoSet(t, ls, db)
+
+	view, at, err := ls.AcquireTipQueryView(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(view.Close)
+	require.Equal(t, QueryPoint{Slot: 300, Hash: tipHash}, at)
+
+	require.NoError(t, db.SetTip(ochainsync.Tip{
+		Point: ocommon.NewPoint(200, bytes.Repeat([]byte{0xEF}, 32)),
+	}, nil))
+
+	point, err := view.Query(
+		t.Context(),
+		&olocalstatequery.ChainPointQuery{},
+		0,
+	)
+	require.NoError(t, err)
+	require.Equal(t, ocommon.NewPoint(300, tipHash), point)
+	txIn := ledger.MustNewShelleyTransactionInput(hex.EncodeToString(txId), 0)
+	result, err := view.Query(
+		t.Context(),
+		shelleyBlockQuery(&olocalstatequery.ShelleyUtxoByTxinQuery{
+			TxIns: []ledger.ShelleyTransactionInput{txIn},
+		}),
+		0,
+	)
+	require.NoError(t, err)
+	require.Equal(t, 1, utxoMapLen(t, result))
+}
+
+// A chain with no block has no tip to pin a view to.
+func TestAcquireTipQueryViewOfAnEmptyChainIsUnpinned(t *testing.T) {
+	t.Parallel()
+
+	ls, _ := newDiskTestLedger(t)
+	view, at, err := ls.AcquireTipQueryView(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(view.Close)
+	require.False(t, at.pinned())
+
+	blockNo, err := view.Query(
+		t.Context(),
+		&olocalstatequery.ChainBlockNoQuery{},
+		0,
+	)
+	require.NoError(t, err)
+	require.Equal(t, []any{0}, blockNo)
+}
+
+// blockLandsAfterOpen stands in for a blob store without snapshot reads (S3,
+// GCS): the first read of the ledger tip gets the stored tip, and each later
+// one gets next, as if a block landed in between.
+type blockLandsAfterOpen struct {
+	blob.BlobStore
+	next     string
+	tipReads atomic.Int32
+}
+
+func (s *blockLandsAfterOpen) Get(txn types.Txn, key []byte) ([]byte, error) {
+	if string(key) == types.ChainStateKeyPrefix+database.LedgerTipKey &&
+		s.tipReads.Add(1) > 1 {
+		return []byte(s.next), nil
+	}
+	return s.BlobStore.Get(txn, key)
+}
+
+// TestAcquireTipQueryViewNamesTheTipOfTheOpen requires the tip that was read
+// while commits waited for the open. The live set of the view ends there and
+// refuses a query for the output set as of a later block.
+func TestAcquireTipQueryViewNamesTheTipOfTheOpen(t *testing.T) {
+	t.Parallel()
+
+	ls, db := newDiskTestLedger(t)
+	tipHash := bytes.Repeat([]byte{0xAB}, 32)
+	seedBlockAtSlot(t, ls, 300, tipHash)
+	require.NoError(t, db.SetTip(ochainsync.Tip{
+		Point: ocommon.NewPoint(300, tipHash),
+	}, nil))
+	db.SetBlobStore(&blockLandsAfterOpen{
+		BlobStore: db.Blob(),
+		next:      "301:2:" + strings.Repeat("ef", 32),
+	})
+
+	view, at, err := ls.AcquireTipQueryView(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(view.Close)
+	require.Equal(t, QueryPoint{Slot: 300, Hash: tipHash}, at)
 }
 
 // TestQueryViewClose covers the close contract: queries are refused once
@@ -334,7 +450,10 @@ func TestQueryViewEpochAndEraAreThoseFrozenAtAcquire(t *testing.T) {
 	live, err := ls.Query(context.Background(), epochQuery, QueryPoint{})
 	require.NoError(t, err)
 	require.Equal(t, []any{uint64(6)}, live)
-	viewed, err := view.Query(t.Context(), epochQuery, 0)
+	// The view answers in the era it froze.
+	viewed, err := view.Query(t.Context(), shelleyBlockQueryIn(
+		eras.ShelleyEraDesc.Id, &olocalstatequery.ShelleyEpochNoQuery{},
+	), 0)
 	require.NoError(t, err)
 	require.Equal(t, []any{uint64(3)}, viewed)
 
@@ -431,8 +550,7 @@ func TestQueryViewStakeSnapshotsUseFrozenEpoch(t *testing.T) {
 	query := shelleyBlockQuery(&olocalstatequery.ShelleyStakeSnapshotsQuery{})
 	markStake := func(result any) uint64 {
 		t.Helper()
-		snapshots, ok := result.([]any)[0].(olocalstatequery.StakeSnapshotsResult)
-		require.True(t, ok)
+		snapshots := stakeSnapshotsResult(t, result)
 		snapshot, ok := snapshots.PoolSnapshots[lcommon.NewBlake2b224(pool)]
 		require.True(t, ok)
 		return snapshot.StakeMark
@@ -703,12 +821,12 @@ func TestQueryViewStakeSnapshotsOmitZeroPoolsUsesFrozenProtocolVersion(
 	})
 	liveResult, err := ls.Query(context.Background(), query, QueryPoint{})
 	require.NoError(t, err)
-	require.Empty(t, liveResult.([]any)[0].(olocalstatequery.StakeSnapshotsResult).PoolSnapshots)
+	require.Empty(t, stakeSnapshotsResult(t, liveResult).PoolSnapshots)
 
 	viewed, err := view.Query(t.Context(), query, 0)
 	require.NoError(t, err)
 	require.Contains(t,
-		viewed.([]any)[0].(olocalstatequery.StakeSnapshotsResult).PoolSnapshots,
+		stakeSnapshotsResult(t, viewed).PoolSnapshots,
 		poolID,
 	)
 }
@@ -731,7 +849,7 @@ func TestQueryViewUtxoWholeReleasesSnapshotAndAnswersAsOfAcquire(t *testing.T) {
 		Point: ocommon.NewPoint(300, pointHash),
 	}, nil))
 	require.NoError(t, seedDB(t, db).SetEpoch(
-		0, 0, nil, nil, nil, nil, 0, 1, 1000, nil,
+		0, 0, nil, nil, nil, nil, testQueryEra, 1, 1000, nil,
 	))
 	require.NoError(t, seedDB(t, db).SetNetworkState(0, 0, 0, nil))
 
@@ -764,7 +882,7 @@ func TestQueryViewUtxoWholeReleasesSnapshotAndAnswersAsOfAcquire(t *testing.T) {
 	}
 	utxos := requireUtxoWholeMap(t, result)
 	require.Len(t, utxos, 1)
-	require.Equal(t, 1, ls.AcquiredPointPinCountForTesting(),
+	require.Equal(t, 1, ls.acquiredPointPinCount(),
 		"the detached view must retain its acquired-point pin")
 	_, ok := utxos[olocalstatequery.UtxoId{
 		Hash: ledger.NewBlake2b256(spentLater), Idx: 0,
@@ -786,6 +904,20 @@ func TestQueryViewUtxoWholeReleasesSnapshotAndAnswersAsOfAcquire(t *testing.T) {
 	require.Equal(t, 1, utxoMapLen(t, byTxIn))
 }
 
+func (ls *LedgerState) holdEpochBoundaryJob(
+	epoch uint64,
+) (release func()) {
+	job := &ratificationJob{
+		record:  pendingRatificationRecord{Epoch: epoch},
+		decided: make(chan struct{}),
+		settled: make(chan struct{}),
+	}
+	ls.ratificationMu.Lock()
+	ls.ratificationJob = job
+	ls.ratificationMu.Unlock()
+	return job.settle
+}
+
 // An open that times out waiting for an epoch boundary's job names that stage,
 // the way the snapshot-open stages do, and carries a sentinel a caller can
 // tell apart from a full admission cap.
@@ -796,19 +928,23 @@ func TestAcquireQueryViewBoundaryJobWaitNamesStage(t *testing.T) {
 	require.NoError(t, db.SetTip(ochainsync.Tip{
 		Point: ocommon.NewPoint(1_000, repeatedBytes(32, 0x0B)),
 	}, nil))
-	release := ls.HoldEpochBoundaryJobForTesting(163)
+	release := ls.holdEpochBoundaryJob(163)
+	t.Cleanup(release)
 	require.True(t, ls.EpochBoundaryJobPending())
 
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-	_, err := ls.AcquireQueryView(ctx, QueryPoint{})
+	view, err := ls.AcquireQueryView(ctx, QueryPoint{})
 	cancel()
+	if view != nil {
+		view.Close()
+	}
 	require.ErrorIs(t, err, ErrEpochBoundaryJobPending)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.ErrorContains(t, err, "wait for epoch 163 boundary job")
 
 	release()
 	require.False(t, ls.EpochBoundaryJobPending())
-	view, err := ls.AcquireQueryView(t.Context(), QueryPoint{})
+	view, err = ls.AcquireQueryView(t.Context(), QueryPoint{})
 	require.NoError(t, err)
 	view.Close()
 }

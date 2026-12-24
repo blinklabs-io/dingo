@@ -363,3 +363,47 @@ func TestLeiosReferencingHeader(t *testing.T) {
 		})
 	}
 }
+
+func TestRetryLeiosCanonicalCandidate(t *testing.T) {
+	t.Parallel()
+	t.Run("abandoned fork selects another candidate", func(t *testing.T) {
+		t.Parallel()
+		attempts := 0
+		err := retryLeiosCanonicalCandidate(t.Context(), func() error {
+			attempts++
+			if attempts == 1 {
+				return fmt.Errorf(
+					"application: %w",
+					errLeiosReferenceRolledBack,
+				)
+			}
+			return nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, 2, attempts)
+	})
+	t.Run("real errors are not retried", func(t *testing.T) {
+		t.Parallel()
+		want := errors.New("invalid payload")
+		attempts := 0
+		err := retryLeiosCanonicalCandidate(t.Context(), func() error {
+			attempts++
+			return want
+		})
+		require.ErrorIs(t, err, want)
+		require.Equal(t, 1, attempts)
+	})
+	t.Run("original deadline bounds retries", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		attempts := 0
+		err := retryLeiosCanonicalCandidate(ctx, func() error {
+			attempts++
+			cancel()
+			return errLeiosReferenceRolledBack
+		})
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, 1, attempts)
+	})
+}

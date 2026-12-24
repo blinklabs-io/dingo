@@ -37,8 +37,8 @@ func TestChainsyncObserverAwaitReplyNamesDeliveredHeader(t *testing.T) {
 		chainselection.PeerTipUpdateEvent,
 	) {
 	}
-	f.o.chainSelectionShouldVerifyHeaderCrypto = func(ocommon.Point) bool { return true }
-	f.o.chainSelectionVerifyHeaderCrypto = func(
+	testHeaderCrypto(f.o).shouldVerify = func(ocommon.Point) bool { return true }
+	testHeaderCrypto(f.o).verify = func(
 		ouroboros.ConnectionId,
 		gledger.BlockHeader,
 	) (uint64, error) {
@@ -108,7 +108,7 @@ func TestChainsyncRollForwardRevokesIdleProofFirst(t *testing.T) {
 				revoked = append(revoked, point)
 			}
 			verified := false
-			f.o.chainSelectionShouldVerifyHeaderCrypto = func(ocommon.Point) bool {
+			testHeaderCrypto(f.o).shouldVerify = func(ocommon.Point) bool {
 				require.Len(t, revoked, 1,
 					"the idle proof must be revoked before verification")
 				verified = true

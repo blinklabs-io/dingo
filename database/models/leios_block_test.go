@@ -21,6 +21,7 @@ import (
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
+	"github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	gdijkstra "github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	"github.com/stretchr/testify/assert"
@@ -84,7 +85,25 @@ func TestDecodeConwayBlockLeiosExtendedHeader(t *testing.T) {
 		t,
 		hdr.Hash(),
 		block.Hash(),
-		"block hash must match extended 12-field header hash",
+		"block hash must match the current Dijkstra header identity",
+	)
+	legacy, ok := block.(interface {
+		LegacyHash() common.Blake2b256
+	})
+	require.True(t, ok)
+	assert.Equal(t, hdr.LegacyHash(), legacy.LegacyHash())
+	assert.NotEqual(t, block.Hash(), legacy.LegacyHash())
+	assert.Equal(t, hdr.Hash(), block.Header().Hash())
+	legacyBlock, err := DecodeConwayBlock(
+		extendedRaw,
+		common.DijkstraHeaderHashFullCbor,
+	)
+	require.NoError(t, err)
+	assert.Equal(
+		t,
+		hdr.LegacyHash(),
+		legacyBlock.Hash(),
+		"historical chains must retain the full-CBOR header identity",
 	)
 
 	assert.Equal(t, uint64(42), block.SlotNumber())

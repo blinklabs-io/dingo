@@ -117,6 +117,7 @@ func traceBodyReceives(
 				),
 			)
 		}
+		attrs = append(attrs, tracing.ChainInstanceAttributes(ctx)...)
 		_, span := tracer.Start(
 			ctx,
 			name,
@@ -152,20 +153,23 @@ func traceBodyReceives(
 	}
 	rejected, lost := recorder.Rejected(), recorder.Lost()
 	complete := incomplete == 0 && rejected == 0 && lost == 0 && flushErr == nil
+	summaryAttrs := make([]attribute.KeyValue, 0, 9)
+	summaryAttrs = append(summaryAttrs,
+		attribute.Bool("observation.complete", complete),
+		attribute.Int("receive.records", len(records)),
+		tracing.Unsigned("receive.frames", frames),
+		tracing.Unsigned("receive.unhandled", unhandled),
+		tracing.Unsigned("receive.failures", failures),
+		tracing.Unsigned("receive.incomplete", incomplete),
+		tracing.Unsigned("receive.rejected", rejected),
+		tracing.Unsigned("receive.lost", lost),
+	)
+	summaryAttrs = append(summaryAttrs, tracing.ChainInstanceAttributes(ctx)...)
 	_, summary := tracer.Start(
 		ctx,
 		"blockfetch.receive.finalize",
 		trace.WithNewRoot(),
-		trace.WithAttributes(
-			attribute.Bool("observation.complete", complete),
-			attribute.Int("receive.records", len(records)),
-			tracing.Unsigned("receive.frames", frames),
-			tracing.Unsigned("receive.unhandled", unhandled),
-			tracing.Unsigned("receive.failures", failures),
-			tracing.Unsigned("receive.incomplete", incomplete),
-			tracing.Unsigned("receive.rejected", rejected),
-			tracing.Unsigned("receive.lost", lost),
-		),
+		trace.WithAttributes(summaryAttrs...),
 	)
 	summary.End()
 	if !complete {

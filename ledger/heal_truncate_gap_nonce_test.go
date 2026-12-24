@@ -17,12 +17,14 @@ package ledger
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/models"
 	dbtest "github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/ledger/eras"
@@ -32,6 +34,7 @@ import (
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/blinklabs-io/ouroboros-mock/fixtures"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
 
@@ -428,4 +431,137 @@ func TestHealTruncateGapBlockNonces_FailsWhenOnlyCheckpointIsForkOnly(
 	require.Error(t, err)
 	require.ErrorContains(t, err, "primary chain")
 	require.Empty(t, ls.currentTipBlockNonce)
+}
+
+// truncateGapHealObserver samples the published tip before the fold writes it.
+type truncateGapHealObserver struct {
+	slog.Handler
+	beforeFold func()
+}
+
+func (h truncateGapHealObserver) Handle(
+	ctx context.Context,
+	r slog.Record,
+) error {
+	if r.Message == "reconstructing truncate gap block nonces" {
+		h.beforeFold()
+	}
+	return h.Handler.Handle(ctx, r)
+}
+
+func newRollbackWithPrunedNonceFixture(
+	t *testing.T,
+) (*LedgerState, ocommon.Point, []byte) {
+	t.Helper()
+
+	db, err := dbtest.NewDatabase(t, &database.Config{DataDir: ""})
+	require.NoError(t, err)
+	cm, err := chain.NewManager(t.Context(), db, nil)
+	require.NoError(t, err)
+
+	var origin lcommon.Blake2b256
+	blocks, err := fixtures.GenerateConwayChain(1, origin, 100, 10, 3)
+	require.NoError(t, err)
+	for _, block := range blocks {
+		require.NoError(t, cm.PrimaryChain().AddBlock(t.Context(), block, nil))
+	}
+	checkpoint, target, tip := blocks[0], blocks[1], blocks[2]
+	checkpointNonce := bytes.Repeat([]byte{0xaa}, 32)
+	tipNonce := bytes.Repeat([]byte{0xbb}, 32)
+	checkpointPoint := ocommon.NewPoint(
+		checkpoint.SlotNumber(), checkpoint.Hash().Bytes(),
+	)
+	require.NoError(t, seedBlockNonce(t, db,
+		checkpointPoint.Hash, checkpointPoint.Slot, checkpointNonce, true, nil,
+	))
+	require.NoError(t, seedBlockNonce(t, db,
+		tip.Hash().Bytes(), tip.SlotNumber(), tipNonce, false, nil,
+	))
+
+	ls := newTruncateGapHealTestLedgerState(
+		t, db, tip.SlotNumber(), tip.Hash().Bytes(), tipNonce,
+	)
+	ls.chain = cm.PrimaryChain()
+	ls.config.CardanoNodeConfig = newConwayBootstrapStabilityCfg(t)
+	ls.metrics.init(prometheus.NewRegistry())
+	ls.installNonceSource()
+	ls.currentTip.BlockNumber = tip.BlockNumber()
+	require.NoError(t, db.SetTip(ls.currentTip, nil))
+	fxJournalChain(t, ls)
+	ls.publishSnapshotsLocked()
+
+	targetPoint := ocommon.NewPoint(target.SlotNumber(), target.Hash().Bytes())
+	expected, err := eras.CalculateEtaVConway(
+		ls.config.CardanoNodeConfig, checkpointNonce, target,
+	)
+	require.NoError(t, err)
+	return ls, targetPoint, expected
+}
+
+func TestRollbackPublishesTipWithReconstructedNonce(t *testing.T) {
+	t.Parallel()
+
+	ls, targetPoint, expected := newRollbackWithPrunedNonceFixture(t)
+	before := ls.loadTipSnapshot()
+	var during *tipSnapshot
+	ls.config.Logger = slog.New(truncateGapHealObserver{
+		Handler: ls.config.Logger.Handler(),
+		beforeFold: func() {
+			during = ls.loadTipSnapshot()
+		},
+	})
+	require.NoError(t, ls.rollback(t.Context(), targetPoint))
+
+	require.Same(
+		t,
+		before,
+		during,
+		"the pre-rollback tip and nonce must stay published until repair finishes",
+	)
+	after := ls.loadTipSnapshot()
+	require.Equal(t, targetPoint, after.currentTip.Point)
+	require.Equal(t, expected, after.currentTipBlockNonce)
+	persisted, err := ls.ledgerDB().GetBlockNonce(targetPoint, nil)
+	require.NoError(t, err)
+	require.Equal(t, expected, persisted)
+}
+
+// failingNonceRepairDB injects a persistence error after the rollback commits.
+type failingNonceRepairDB struct {
+	ledgerdb.LedgerDB
+	err error
+}
+
+func (db failingNonceRepairDB) SetBlockNonce(
+	[]byte, uint64, []byte, bool, ledgerdb.Txn,
+) error {
+	return db.err
+}
+
+func TestRollbackKeepsTipUnpublishedWhenNonceRepairFails(t *testing.T) {
+	t.Parallel()
+
+	ls, targetPoint, _ := newRollbackWithPrunedNonceFixture(t)
+	before := ls.loadTipSnapshot()
+	repairErr := errors.New("failed to persist repaired nonce")
+	ls.ldb = failingNonceRepairDB{LedgerDB: ls.ledgerDB(), err: repairErr}
+	var fatal error
+	ls.config.FatalErrorFunc = func(err error) {
+		fatal = err
+	}
+	restored := false
+	ls.config.ConsensusStateRestoredFunc = func() {
+		restored = true
+	}
+
+	err := ls.rollback(t.Context(), targetPoint)
+	require.ErrorAs(t, err, new(*rollbackCommittedError))
+	require.ErrorIs(t, err, repairErr)
+	require.ErrorIs(t, fatal, repairErr)
+	durableTip, err := ls.ledgerDB().GetTip(nil)
+	require.NoError(t, err)
+	require.Equal(t, targetPoint, durableTip.Point)
+	require.Same(t, before, ls.loadTipSnapshot())
+	require.False(t, ls.txValidationSnapshotCurrent(before.generation))
+	require.False(t, restored)
 }

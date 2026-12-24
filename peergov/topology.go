@@ -15,6 +15,7 @@
 package peergov
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"slices"
@@ -155,6 +156,8 @@ func (p *PeerGovernor) LoadTopologyConfig(
 			continue
 		}
 		if isTopologySource(tmpPeer.Source) {
+			// This load rebuilds the configured local root pairs.
+			tmpPeer.localRootAccessPoints = nil
 			topologySnapshot[tmpPeer.NormalizedAddress] = tmpPeer
 			continue
 		}
@@ -170,7 +173,7 @@ func (p *PeerGovernor) LoadTopologyConfig(
 		valency uint,
 		warmValency uint,
 		groupID string,
-	) {
+	) *Peer {
 		newPeer := func() *Peer {
 			return &Peer{
 				Address:           address,
@@ -224,7 +227,7 @@ func (p *PeerGovernor) LoadTopologyConfig(
 				oldConn,
 				existingPeer,
 			)
-			return
+			return existingPeer
 		}
 		if existingPeer, ok := topologySnapshot[normalized]; ok {
 			delete(topologySnapshot, normalized)
@@ -238,9 +241,11 @@ func (p *PeerGovernor) LoadTopologyConfig(
 				oldConn,
 				existingPeer,
 			)
-			return
+			return existingPeer
 		}
-		p.peers = append(p.peers, newPeer())
+		peer := newPeer()
+		p.peers = append(p.peers, peer)
+		return peer
 	}
 	// Add topology bootstrap peers
 	for _, resolved := range bootstrapResolved {
@@ -262,7 +267,7 @@ func (p *PeerGovernor) LoadTopologyConfig(
 	for groupIdx, localRoot := range localRootsResolved {
 		groupID := fmt.Sprintf("local-root-%d", groupIdx)
 		for _, resolved := range localRoot.peers {
-			upsertTopologyPeer(
+			peer := upsertTopologyPeer(
 				resolved.address,
 				resolved.normalized,
 				PeerSourceTopologyLocalRoot,
@@ -270,6 +275,10 @@ func (p *PeerGovernor) LoadTopologyConfig(
 				localRoot.valency,
 				localRoot.warmValency,
 				groupID,
+			)
+			peer.localRootAccessPoints = append(
+				peer.localRootAccessPoints,
+				localRootAccessPoint{group: groupID, address: resolved.address},
 			)
 			selectedRootAddresses[resolved.normalized] = struct{}{}
 			localRootAddresses[resolved.normalized] = struct{}{}
@@ -330,6 +339,7 @@ func (p *PeerGovernor) LoadTopologyConfig(
 	p.updatePeerMetrics()
 	p.mu.Unlock()
 
+	p.refreshLocalRootAddrs(context.Background())
 	p.closeDeferred(closes)
 
 	p.publishPendingEvents(events)

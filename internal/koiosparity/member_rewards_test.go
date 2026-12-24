@@ -266,8 +266,8 @@ type memberRewardsScenario struct {
 	source func(*Cache, RewardParitySource) RewardParitySource
 }
 
-// runMemberRewardsScenario drives the real Check entry point with accounts
-// enabled over a Dingo database and Koios cache built from sc, and returns the
+// runMemberRewardsScenario drives CheckEpoch with accounts enabled over a
+// DatabaseSource and Koios cache built from sc, and returns the
 // stored mismatches.
 func runMemberRewardsScenario(
 	t *testing.T,
@@ -282,7 +282,7 @@ func runMemberRewardsScenario(
 	poolBech32, err := PoolKeyHashHexToBech32(hex.EncodeToString(poolHash))
 	require.NoError(t, err)
 
-	dingoDir, gdb := newTestDingoDB(t)
+	dingoDir, gdb := openTestDatabaseSource(t)
 	require.NoError(t, gdb.Create(&models.EpochSummary{
 		Epoch:            stakeEpoch,
 		TotalActiveStake: types.Uint64(5_000_000),
@@ -354,24 +354,15 @@ func runMemberRewardsScenario(
 		fetchedAt,
 	))
 
-	if sc.source == nil {
-		_, err = Check(context.Background(), CheckConfig{
-			Network:         network,
-			DingoDB:         DingoDBConfig{Plugin: "sqlite", DataDir: dingoDir},
-			CachePath:       cachePath,
-			AccountsEnabled: true,
-		}, slog.New(slog.DiscardHandler))
-		require.NoError(t, err)
-	} else {
-		dingo, err := OpenDingoDB(DingoDBConfig{Plugin: "sqlite", DataDir: dingoDir})
-		require.NoError(t, err)
-		defer dingo.Close() //nolint:errcheck
-		_, err = CheckEpoch(
-			context.Background(), cache, sc.source(cache, dingo), network,
-			koiosEpoch, 0, true, slog.New(slog.DiscardHandler),
-		)
-		require.NoError(t, err)
+	checkSource := RewardParitySource(dingoDir)
+	if sc.source != nil {
+		checkSource = sc.source(cache, checkSource)
 	}
+	_, err = CheckEpoch(
+		context.Background(), cache, checkSource, network, koiosEpoch, 0,
+		true, slog.New(slog.DiscardHandler),
+	)
+	require.NoError(t, err)
 
 	mismatches, err := cache.GetMismatches(network, koiosEpoch, "")
 	require.NoError(t, err)
@@ -410,7 +401,7 @@ func accountScope(ms []CheckMismatch) []CheckMismatch {
 }
 
 // TestCheckMemberRewardsEpoch302Shape runs the forfeited-reward shape through
-// Check: the account phase passes with one informational row, and the
+// CheckEpoch: the account phase passes with one informational row, and the
 // aggregate phase carries no member_rewards row.
 func TestCheckMemberRewardsEpoch302Shape(t *testing.T) {
 	t.Parallel()

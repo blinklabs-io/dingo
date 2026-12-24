@@ -61,6 +61,13 @@ if [[ "${TACHYS}" == "true" && "${LEIOS}" == "true" ]]; then
   echo "--tachys selects its own network spec" >&2
   exit 1
 fi
+# --leios --conformance adds a cardano-node 11.3.0 follower to the all-Dingo
+# Leios network.
+LEIOS_REFERENCE=false
+if [[ "${LEIOS}" == "true" && "${MODE}" == "conformance" ]]; then
+  LEIOS_REFERENCE=true
+  MODE="dingo"
+fi
 if [[ "${LEIOS}" == "true" && "${MODE}" != "dingo" ]]; then
   echo "--leios requires the all-Dingo profile" >&2
   exit 1
@@ -75,6 +82,7 @@ if [[ "${LEIOS}" != "true" ]]; then
   unset DEVNET_DINGO_START_ERA
   unset DEVNET_TXPUMP_TRANSACTION_ERA
   unset DEVNET_TXPUMP_START_DELAY_SECONDS
+  unset DEVNET_TXPUMP_TX_COUNT
 fi
 if [[ "${TACHYS}" != "true" ]]; then
   unset DEVNET_CONSENSUS_PROVIDER DEVNET_GENESIS_BOOTSTRAP_ENABLED
@@ -87,6 +95,9 @@ case "${MODE}" in
     exit 1
     ;;
 esac
+if [[ "${LEIOS_REFERENCE}" == "true" ]]; then
+  export COMPOSE_PROFILES="dingo,leios-reference"
+fi
 
 # Mirror docker-compose.yml's host-port defaults so anything printed below
 # matches the actual mappings, whether devnet_ports derived a worktree
@@ -100,6 +111,8 @@ else
   DINGO2_PORT="${DEVNET_DINGO2_PORT:-3013}"
   DINGO3_PORT="${DEVNET_DINGO3_PORT:-3014}"
   DINGO_RELAY_PORT="${DEVNET_DINGO_RELAY_PORT:-3015}"
+  LEIOS_REFERENCE_PORT="${DEVNET_LEIOS_REFERENCE_PORT:-3016}"
+  LEIOS_REFERENCE_NTC_PORT="${DEVNET_LEIOS_REFERENCE_NTC_PORT:-3032}"
 fi
 
 # Pick the network spec the configurator generates genesis from. The
@@ -125,10 +138,18 @@ elif [[ "${LEIOS}" == "true" ]]; then
   export DEVNET_TXPUMP_TRANSACTION_ERA=dijkstra
   # Keep EB outputs in the tx pump's wallet quarantine until the scenario
   # queries the relay ledger; this delay is not proof of on-chain confirmation.
-  export DEVNET_TXPUMP_CONFIRMATION_SLOTS=1000
+  # An endorser block is certified at least 24 slots, and typically about
+  # 55, after it is announced, and the scenario checks its outputs as soon as
+  # the certifying block is adopted. 60 slots lets txpump reuse its few
+  # genesis outputs often enough to overflow ranking blocks repeatedly.
+  export DEVNET_TXPUMP_CONFIRMATION_SLOTS=60
   # Voting registration becomes usable at epoch 2. Delay fresh EB work until
   # after the Conway-to-Dijkstra transition and the genesis-start offset.
   export DEVNET_TXPUMP_START_DELAY_SECONDS=330
+  # The forger fills the ranking block before the endorser block, so a burst
+  # must overflow the spec's 2048-byte ranking-block body for any endorser
+  # block to exist.
+  export DEVNET_TXPUMP_TX_COUNT=20
   ACTIVE_SPEC="${DEVNET_DINGO_SPEC}"
   echo "Using Dijkstra/Leios network spec: ${ACTIVE_SPEC}"
   echo "Run the producer-to-peer scenario with:"
@@ -141,8 +162,15 @@ elif [[ "${LEIOS}" == "true" ]]; then
   echo "  DEVNET_DINGO3_ADDR=localhost:${DINGO3_PORT} \\"
   echo "  DEVNET_DINGO_RELAY_ADDR=localhost:${DINGO_RELAY_PORT} \\"
   echo "  DEVNET_DINGO_RELAY_NTC_ADDR=localhost:${DEVNET_DINGO_RELAY_NTC_PORT:-3023} \\"
-  echo "  go test -tags devnet -run '^TestLeiosEndorserBlockProducerToPeer$' \\"
-  echo "    -timeout 12m ./internal/test/devnet/scenarios/"
+  if [[ "${LEIOS_REFERENCE}" == "true" ]]; then
+    echo "  DEVNET_LEIOS_REFERENCE_ENABLED=1 \\"
+    echo "  DEVNET_LEIOS_REFERENCE_ADDR=localhost:${LEIOS_REFERENCE_PORT} \\"
+    echo "  DEVNET_LEIOS_REFERENCE_NTC_ADDR=localhost:${LEIOS_REFERENCE_NTC_PORT} \\"
+    echo "  go test -tags devnet -run '^(TestLeiosEndorserBlockProducerToPeer|TestDijkstraLeiosCombinedFork|TestDijkstraLeiosCombinedForkReference)$' \\"
+  else
+    echo "  go test -tags devnet -run '^(TestLeiosEndorserBlockProducerToPeer|TestDijkstraLeiosCombinedFork)$' \\"
+  fi
+  echo "    -timeout 40m ./internal/test/devnet/scenarios/"
 elif [[ "${ACCELERATED}" == "true" ]]; then
   unset DEVNET_TXPUMP_START_DELAY_SECONDS
   export DEVNET_TXPUMP_CONFIRMATION_SLOTS=100

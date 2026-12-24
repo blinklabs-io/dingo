@@ -137,9 +137,11 @@ func validateRemoteSource(src RemoteEventSource) error {
 	u, err := url.Parse(src.URL)
 	if err != nil || u.Host == "" ||
 		(u.Scheme != "http" && u.Scheme != "https") {
+		// The URL is not echoed: its userinfo can be a credential, and an
+		// unescaped '/' in a password leaves it in the host or path.
 		return fmt.Errorf(
-			"remote events: source %q needs an http or https URL, got %q",
-			src.Name, src.URL,
+			"remote events: source %q needs an http or https URL",
+			src.Name,
 		)
 	}
 	return nil
@@ -404,7 +406,13 @@ func (c *refusalConn) Receive(msg any) error {
 	err := c.StreamingClientConn.Receive(msg)
 	switch {
 	case err == nil:
-		c.l.warned.Store(false)
+		// Only an event ends the refusal. Every reconnect first receives the
+		// source's ready response, so resetting on it would repeat the
+		// warning for each retry of the same refused message.
+		if resp, ok := msg.(*eventv1alpha1.SubscribeWithAckResponse); !ok ||
+			resp.GetEvent() != nil {
+			c.l.warned.Store(false)
+		}
 	case connect.CodeOf(err) == connect.CodeResourceExhausted &&
 		c.l.warned.CompareAndSwap(false, true):
 		c.l.log.Warn(

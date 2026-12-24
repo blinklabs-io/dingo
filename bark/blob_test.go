@@ -39,10 +39,12 @@ import (
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/internal/netguard"
 	dbtest "github.com/blinklabs-io/dingo/internal/test/dbtest"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	gconway "github.com/blinklabs-io/gouroboros/ledger/conway"
+	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/blinklabs-io/ouroboros-mock/fixtures"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -322,6 +324,124 @@ func TestArchiveDownloadOriginsAllowsAuthenticatedServiceURL(t *testing.T) {
 		origins,
 		"https://archive.example.com:9091",
 	)
+}
+
+// TestArchiveDownloadOriginsErrorOmitsEntrySecrets covers rejected
+// allowlist entries: the startup error must name the entry by position
+// without echoing any part of it that could be a credential. Scheme and
+// host are shown only for an entry with no '@'.
+func TestArchiveDownloadOriginsErrorOmitsEntrySecrets(t *testing.T) {
+	t.Parallel()
+
+	const (
+		user   = "SENTINEL-ORIGIN-USER"
+		secret = "SENTINEL-ORIGIN-SECRET"
+	)
+	tests := []struct {
+		name  string
+		entry string
+		host  string
+	}{
+		{
+			name:  "username without scheme",
+			entry: secret + "@blocks.example:8443",
+		},
+		{
+			name:  "user and password",
+			entry: "https://" + user + ":" + secret + "@blocks.example",
+		},
+		{
+			name:  "uppercase scheme",
+			entry: "HTTPS://" + user + ":" + secret + "@blocks.example",
+		},
+		{
+			name:  "multiple at signs",
+			entry: "https://" + user + "@" + secret + "@blocks.example",
+		},
+		{
+			name:  "encoded at sign",
+			entry: "https://" + user + "%40x:" + secret + "@blocks.example",
+		},
+		{
+			name:  "ipv6 host",
+			entry: "https://" + user + ":" + secret + "@[::1]:8443",
+		},
+		{
+			name:  "slash in password ends authority",
+			entry: "https://" + user + ":" + secret + "/x@blocks.example",
+		},
+		{
+			name:  "numeric password ends authority at slash",
+			entry: "https://" + user + ":70000/x@blocks.example",
+		},
+		{
+			name:  "schemeless with scheme separator in query",
+			entry: user + ":" + secret + "@blocks.example/?next=https://y",
+		},
+		{
+			name:  "schemeless host and port with separator in query",
+			entry: "blocks.example:8443/?next=http://" + secret,
+		},
+		{
+			name:  "separator in path",
+			entry: user + ":" + secret + "@blocks.example/a://b",
+		},
+		{
+			name:  "plain HTTP with query",
+			entry: "http://blocks.example/?token=" + secret,
+			host:  "blocks.example",
+		},
+		{
+			name:  "unparseable",
+			entry: "https://" + user + ":" + secret + "@blocks .example",
+		},
+		{
+			name:  "control character",
+			entry: "https://" + user + ":" + secret + "@blocks\x7f.example",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := archiveDownloadOrigins(
+				"https://archive.example.com/api",
+				[]string{"https://ok.example", tc.entry},
+			)
+			require.Error(t, err)
+			// A parsed scheme is lowercased, so compare folded.
+			message := strings.ToLower(err.Error())
+			assert.NotContains(t, message, strings.ToLower(secret))
+			assert.NotContains(t, message, strings.ToLower(user))
+			assert.NotContains(t, message, "70000")
+			assert.Contains(t, err.Error(), "index 1")
+			if tc.host != "" {
+				assert.Contains(t, err.Error(), tc.host)
+			}
+		})
+	}
+}
+
+// TestArchiveDownloadOriginsBaseURLErrorOmitsSecrets covers the base URL,
+// whose rejection reaches the same startup error.
+func TestArchiveDownloadOriginsBaseURLErrorOmitsSecrets(t *testing.T) {
+	t.Parallel()
+
+	const (
+		user   = "SENTINEL-BASE-USER"
+		secret = "SENTINEL-BASE-SECRET"
+	)
+	for _, base := range []string{
+		"https://" + user + ":" + secret + "/x@archive.example.com",
+		"https://" + user + ":" + secret + "@archive.example.com:99999",
+		"https://" + user + ":70000/x@archive.example.com",
+		"https://" + user + ":" + secret + "@archive .example.com",
+	} {
+		_, err := archiveDownloadOrigins(base, nil)
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), secret)
+		assert.NotContains(t, err.Error(), user)
+	}
 }
 
 func TestArchiveDownloadOriginsAnchorsHTTPServiceAtHTTPS(t *testing.T) {
@@ -1012,6 +1132,80 @@ func TestGetBlock_SendsSharedUserAgent(t *testing.T) {
 		"archive RPC must carry the shared user-agent")
 	assert.Equal(t, "dingo-test-agent/1", fakeArch.downloadUserAgent,
 		"block download must carry the shared user-agent")
+}
+
+// TestGetBlock_VerifiesArchiveBlockUnderChainHeaderIdentity pins that an
+// archive block is hashed under the chain's configured Dijkstra header
+// identity. A historical prototype chain identifies its Conway-typed Leios
+// blocks by the full-CBOR header hash, so the same bytes carry a different
+// hash than under the current identity.
+func TestGetBlock_VerifiesArchiveBlockUnderChainHeaderIdentity(t *testing.T) {
+	t.Parallel()
+
+	extended := testutil.ExtendConwayHeaderWithLeios(
+		t,
+		testutil.BuildDecodableConwayBlockBytes(t, 42, 7),
+	)
+	historical, err := models.DecodeConwayBlock(
+		extended,
+		lcommon.DijkstraHeaderHashFullCbor,
+	)
+	require.NoError(t, err)
+	current, err := models.DecodeConwayBlock(extended)
+	require.NoError(t, err)
+	require.NotEqual(t, historical.Hash(), current.Hash())
+
+	for _, tc := range []struct {
+		name     string
+		encoding func() lcommon.DijkstraHeaderHashEncoding
+		wantHash lcommon.Blake2b256
+		wantErr  bool
+	}{
+		{
+			name: "historical identity accepts the full-CBOR hash",
+			encoding: func() lcommon.DijkstraHeaderHashEncoding {
+				return lcommon.DijkstraHeaderHashFullCbor
+			},
+			wantHash: historical.Hash(),
+		},
+		{
+			name:     "default identity accepts the current hash",
+			wantHash: current.Hash(),
+		},
+		{
+			name: "historical identity rejects the current hash",
+			encoding: func() lcommon.DijkstraHeaderHashEncoding {
+				return lcommon.DijkstraHeaderHashFullCbor
+			},
+			wantHash: current.Hash(),
+			wantErr:  true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := newTestDB(t)
+			hash := tc.wantHash
+			baseURL, fakeArch, httpClient := startFakeArchive(
+				t,
+				map[string][]byte{hex.EncodeToString(hash[:]): extended},
+			)
+			prevHash := current.PrevHash()
+			fakeArch.height = current.BlockNumber()
+			fakeArch.prevHash = prevHash[:]
+			fakeArch.blockType = archive.BlockType_BLOCK_TYPE_CONWAY
+
+			store := newBarkBlobStoreForTest(t, db, baseURL, httpClient)
+			store.config.HeaderHashEncoding = tc.encoding
+			rTxn := store.NewTransaction(false)
+			t.Cleanup(func() { _ = rTxn.Rollback() })
+
+			_, _, err := store.GetBlock(rTxn, 42, hash[:])
+			if tc.wantErr {
+				require.ErrorIs(t, err, ErrArchiveBlockHashMismatch)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
 }
 
 func TestGetBlock_AcceptsVerifiedArchiveBlock(t *testing.T) {
@@ -1971,4 +2165,53 @@ func TestGetBlock_AcceptsArchiveNotFoundWithDifferentHashCase(t *testing.T) {
 
 	_, _, err := store.GetBlock(rTxn, slot, hash[:])
 	require.ErrorIs(t, err, types.ErrBlobKeyNotFound)
+}
+
+// TestRetiredBlockServedByArchiveIsNotLocal covers a block that a rollback
+// retired from the local chain while the archive still holds it. A by-point
+// read falls through to the archive and finds the block with ID 0, so it
+// cannot answer whether the block is on the chain; the local-only read refuses
+// it. The ledger's apply check and ledger-tip backstop rely on the local read.
+func TestRetiredBlockServedByArchiveIsNotLocal(t *testing.T) {
+	t.Parallel()
+
+	db := newTestDB(t)
+	block := archiveBlockFixtures(t, 2)[1]
+	blockHash := block.Hash()
+	point := ocommon.NewPoint(block.SlotNumber(), blockHash[:])
+
+	require.NoError(t, db.BlockCreate(models.Block{
+		Slot:     point.Slot,
+		Hash:     point.Hash,
+		Cbor:     block.Cbor(),
+		Type:     gledger.BlockTypeConway,
+		Number:   block.BlockNumber(),
+		PrevHash: block.PrevHash().Bytes(),
+	}, nil))
+
+	stored, err := database.BlockByPoint(t.Context(), db, point)
+	require.NoError(t, err)
+	require.NotZero(t, stored.ID)
+
+	// The archive keeps serving the block after the local chain drops it,
+	// as a remote archive that never saw this node's rollback does.
+	blocks, configure := serveArchiveBlock(t, block)
+	baseURL, archiveSrv, httpClient := startFakeArchive(t, blocks)
+	configure(archiveSrv)
+	db.SetBlobStore(newBarkBlobStoreForTest(t, db, baseURL, httpClient))
+
+	// Retire the block as a peer rollback's chain half does.
+	txn := db.BlockBlobTxn()
+	require.NoError(t, txn.Do(func(txn *database.Txn) error {
+		return database.BlockRetireTxn(txn, stored)
+	}))
+
+	retired, err := database.BlockByPoint(t.Context(), db, point)
+	require.NoError(t, err)
+	require.Zero(t, retired.ID,
+		"the archive serves the retired block without a local ID")
+
+	_, err = database.BlockIDByPointLocal(db, point)
+	require.ErrorIs(t, err, models.ErrBlockNotFound,
+		"a block the local chain retired must not be found locally")
 }

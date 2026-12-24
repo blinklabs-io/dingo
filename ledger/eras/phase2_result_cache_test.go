@@ -15,7 +15,6 @@
 package eras
 
 import (
-	"errors"
 	"math/big"
 	"slices"
 	"testing"
@@ -38,17 +37,6 @@ type cachingPreprodLedgerState struct {
 
 func (s cachingPreprodLedgerState) Phase2ResultCache() *Phase2ResultCache {
 	return s.cache
-}
-
-// shiftedClockLedgerState converts slots to times a fixed offset later, as a
-// different era history would.
-type shiftedClockLedgerState struct {
-	preprodLedgerState
-}
-
-func (s shiftedClockLedgerState) SlotToTime(slot uint64) (time.Time, error) {
-	t, err := s.preprodLedgerState.SlotToTime(slot)
-	return t.Add(time.Second), err
 }
 
 // preprodValidationProtocolParams extends the fixture parameters, which carry
@@ -141,68 +129,77 @@ func loadPreprodPhase2Case(
 	}
 }
 
-// countConwayPhase2 replaces validateConwayPhase2 with a wrapper that counts
-// its calls, for the duration of the test. Tests that use it must not run in
-// parallel.
-func countConwayPhase2(t *testing.T, result func() error) *int {
-	t.Helper()
-	calls := 0
-	original := validateConwayPhase2
-	validateConwayPhase2 = func(
-		tx lcommon.Transaction,
-		ls lcommon.LedgerState,
-		pp *conway.ConwayProtocolParameters,
-		plutusCtx conwayPlutusValidationContext,
-		validateRequiredRedeemers bool,
-	) error {
-		calls++
-		if result != nil {
-			return result()
-		}
-		return original(tx, ls, pp, plutusCtx, validateRequiredRedeemers)
-	}
-	t.Cleanup(func() { validateConwayPhase2 = original })
-	return &calls
+func countSlotTimeReads(
+	ls *mockLedgerState,
+	validate func() error,
+) (int, error) {
+	before := ls.slotToTimeCalls
+	err := validate()
+	return ls.slotToTimeCalls - before, err
 }
 
 func TestPhase2ResultCacheSkipsRepeatedEvaluation(t *testing.T) {
+	t.Parallel()
 	pp := preprodValidationProtocolParams(t)
 	for _, fixture := range preprodPlutusFixtures {
 		t.Run(fixture.name, func(t *testing.T) {
 			c := loadPreprodPhase2Case(t, fixture)
-			calls := countConwayPhase2(t, nil)
 			ls := cachingPreprodLedgerState{
 				preprodLedgerState: c.ls,
 				cache:              NewPhase2ResultCache(),
 			}
-			for range 3 {
-				require.NoError(t, ValidateTxConway(c.tx, c.slot, ls, pp))
+			validate := func(state lcommon.LedgerState) (int, error) {
+				return countSlotTimeReads(c.ls.mockLedgerState, func() error {
+					return ValidateTxConway(c.tx, c.slot, state, pp)
+				})
 			}
-			require.Equal(t, 1, *calls, "scripts must run once")
-
-			// Without a cache every validation runs the scripts.
-			*calls = 0
+			reads, err := validate(ls)
+			require.NoError(t, err)
+			// Phase 1, the result key, and TxInfo each convert the TTL.
+			require.Equal(t, 3, reads)
+			require.Len(t, ls.cache.current, 1)
 			for range 2 {
-				require.NoError(t, ValidateTxConway(c.tx, c.slot, c.ls, pp))
+				reads, err := validate(ls)
+				require.NoError(t, err)
+				require.Equal(
+					t, 2, reads, "cache hits skip TxInfo construction",
+				)
 			}
-			require.Equal(t, 2, *calls)
+
+			// Without a cache there is no key conversion, but every
+			// validation still builds TxInfo.
+			for range 2 {
+				reads, err := validate(c.ls)
+				require.NoError(t, err)
+				require.Equal(t, 2, reads)
+			}
 		})
 	}
 }
 
 func TestPhase2ResultCacheDoesNotCacheFailure(t *testing.T) {
+	t.Parallel()
 	pp := preprodValidationProtocolParams(t)
-	c := loadPreprodPhase2Case(t, preprodPlutusFixtures[0])
-	scriptErr := errors.New("script failed")
-	calls := countConwayPhase2(t, func() error { return scriptErr })
+	c := loadPreprodPhase2Case(t, preprodPlutusFixtures[1])
+	// Midgard's oracle script rejects the validity time when the era clock
+	// is a second ahead. The original signed transaction passes phase 1.
+	c.ls.clockShift = time.Second
 	ls := cachingPreprodLedgerState{
 		preprodLedgerState: c.ls,
 		cache:              NewPhase2ResultCache(),
 	}
 	for range 2 {
-		require.ErrorIs(t, ValidateTxConway(c.tx, c.slot, ls, pp), scriptErr)
+		reads, err := countSlotTimeReads(c.ls.mockLedgerState, func() error {
+			return ValidateTxConway(c.tx, c.slot, ls, pp)
+		})
+		var failure conway.PlutusScriptFailedError
+		require.ErrorAs(t, err, &failure)
+		require.Equal(t, lcommon.RedeemerTagMint, failure.Tag)
+		require.ErrorContains(t, failure.Err, "error explicitly called")
+		require.Equal(t, 3, reads, "failed scripts must be re-evaluated")
 	}
-	require.Equal(t, 2, *calls, "a failure must be re-evaluated")
+	require.Empty(t, ls.cache.current)
+	require.Empty(t, ls.cache.previous)
 }
 
 func TestConwayPhase2ResultKeyCoversEvaluationInputs(t *testing.T) {
@@ -236,13 +233,13 @@ func TestConwayPhase2ResultKeyCoversEvaluationInputs(t *testing.T) {
 	copy(changedInputs, c.inputs)
 	changedInputs[0].Output = otherOutput
 
+	shifted := c.ls
+	shifted.clockShift = time.Second
 	variants := map[string]phase2ResultKey{
 		"synthetic V2 cost model": key(c.ls, pp, c.inputs, true),
 		"resolved output":         key(c.ls, pp, changedInputs, false),
 		"fewer inputs":            key(c.ls, pp, c.inputs[1:], false),
-		"slot to time": key(
-			shiftedClockLedgerState{c.ls}, pp, c.inputs, false,
-		),
+		"slot to time":            key(shifted, pp, c.inputs, false),
 		"protocol major": key(c.ls, func() *conway.ConwayProtocolParameters {
 			p := clonePP()
 			p.ProtocolVersion.Major++

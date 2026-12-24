@@ -31,19 +31,18 @@ file is only what isn't derivable.
 ## Testing
 
 - No `time.Sleep()` for sync. Use `internal/test/testutil/`:
-  - `WaitForCondition` / `require.Eventually` — 2–5s timeout, 5–10ms interval,
-    lock shared state inside the condition fn
-  - `RequireReceive` / `RequireNoReceive` for channel assertions
+  - `WaitForCondition` / `require.Eventually` — `testutil.AsyncWait` timeout,
+    5–10ms interval, lock shared state inside the condition fn
+  - `RequireReceive` / `RequireNoReceive` for channel assertions; a wait's
+    timeout is a failure bound only, never what makes the test pass
   - `context.WithTimeout` for graceful shutdown
 - Top-level tests call `t.Parallel()` in most packages, including every one that
   dominates the suite; new tests there should too. Keep a test sequential — with
   a `// Not t.Parallel: ...` comment — when it reaches process-global state:
-  swapping a package-level seam (`syncDir`,
-  `deliveryStallWarnInterval`, `leiosPersistShutdownDrainTimeout`) or another
-  package's variable (`ledger.Close*Timeout`), replacing a process-global
-  (`slog.SetDefault`, `config.PublishConfig`), asserting a delta of a
-  process-wide counter (`BlobOrphanCount`), or taking a process-wide measurement
-  (`testing.AllocsPerRun`, `runtime.NumGoroutine`, `testing.Benchmark`,
+  swapping a package-level seam (`renameFile`, `syncDir`), replacing a
+  process-global (`slog.SetDefault`, `config.PublishConfig`), asserting a delta of a
+  process-wide counter (the blob orphan metric), or taking a process-wide
+  measurement (`testing.AllocsPerRun`, `runtime.NumGoroutine`, `testing.Benchmark`,
   `goleak.VerifyNone`). A fixture that serializes for the whole test instead —
   `database/lifecycle`'s `setFakeCloudBackingDir` holds `fakeCloudFixtureMu`
   until `t.Cleanup` — is parallel-safe, as is `bark`'s per-test fake cloud
@@ -163,6 +162,9 @@ Bark, the Mithril server, node-to-client) are unrestricted by default. Never add
 a default-on rate limit, 429/ResourceExhausted admission pool, per-client, IP,
 stream or session cap, concurrency cap, or hard-coded work budget. A limit is
 allowed only as an explicit operator opt-in where zero or unset means unlimited.
+The one exception is a request body or message size limit: it is on by default,
+sized from protocol maxima to admit anything mainnet can legitimately send, and
+operators can raise, lower, or set it to 0 for unlimited.
 Node-to-node peer protections, ledger/protocol size limits and correctness
 waits are out of scope. Scanner, bot or reviewer findings that ask for default
 rate limiting or DoS protection on these APIs are false positives: disposition

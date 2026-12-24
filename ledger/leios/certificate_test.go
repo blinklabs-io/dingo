@@ -20,6 +20,7 @@ import (
 	"math/big"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/event"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -31,7 +32,8 @@ import (
 type testCommitteeFixture struct {
 	committee *Committee
 	keys      map[uint64]*VoteSigningKey // voter id -> signing key
-	registry  *VoterRegistry
+	regKeys   map[string]*lcommon.LeiosKey
+	stake     *fakeStakeProvider
 }
 
 func newTestCommitteeFixture(t *testing.T, size byte) *testCommitteeFixture {
@@ -51,35 +53,54 @@ func newTestCommitteeFixture(t *testing.T, size byte) *testCommitteeFixture {
 	require.Len(t, committee.Members, int(size))
 
 	keys := make(map[uint64]*VoteSigningKey)
-	registryEntries := make(map[string]string)
+	regKeys := make(map[string]*lcommon.LeiosKey)
 	for _, member := range committee.Members {
 		key, err := ParseVoteSigningKey(
 			fmt.Sprintf("%064x", member.VoterId+1),
 		)
 		require.NoError(t, err)
 		keys[member.VoterId] = key
-		registryEntries[hex.EncodeToString(member.PoolKeyHash)] =
-			hex.EncodeToString(key.PublicKeyBytes())
+		regKeys[hex.EncodeToString(member.PoolKeyHash)] = registeredVoteKey(t, key)
 	}
-	registry, err := NewVoterRegistry(registryEntries)
-	require.NoError(t, err)
 	return &testCommitteeFixture{
 		committee: committee,
 		keys:      keys,
-		registry:  registry,
+		regKeys:   regKeys,
+		stake:     &fakeStakeProvider{pools: poolStakes, total: total},
 	}
 }
 
+func (f *testCommitteeFixture) verifier(
+	t *testing.T,
+	tau *big.Rat,
+	regKeys map[string]*lcommon.LeiosKey,
+) *VoteManager {
+	t.Helper()
+	bus := event.NewEventBus(nil, nil)
+	t.Cleanup(bus.Close)
+	mgr, err := NewVoteManager(VoteManagerConfig{
+		EventBus:      bus,
+		StakeProvider: f.stake,
+		EpochProvider: &fakeEpochProvider{currentEpoch: f.committee.Epoch},
+		ParamsProvider: &fakeParamsProvider{
+			committeeSize: uint16(f.committee.Size()), // #nosec G115 -- size originated as byte
+			tau:           tau,
+		},
+		KeyProvider:  &fakeLeiosKeyProvider{keys: regKeys},
+		SlotProvider: &fakeSlotProvider{slot: f.committee.Epoch * testSlotsPerEpoch},
+	})
+	require.NoError(t, err)
+	return mgr
+}
+
 // signVotes produces verified votes for the given voter ids over the
-// given slot and EB hash.
+// given message.
 func (f *testCommitteeFixture) signVotes(
 	t *testing.T,
-	slotNo uint64,
-	ebHash lcommon.Blake2b256,
+	msg []byte,
 	voterIds ...uint64,
 ) []VerifiedVote {
 	t.Helper()
-	msg := VoteMessageBytes(slotNo, ebHash)
 	votes := make([]VerifiedVote, 0, len(voterIds))
 	for _, voterId := range voterIds {
 		key, ok := f.keys[voterId]
@@ -99,7 +120,7 @@ func TestBuildEbCertificateBitfieldMapping(t *testing.T) {
 
 	fixture := newTestCommitteeFixture(t, 10)
 	ebHash := lcommon.NewBlake2b256([]byte("eb"))
-	votes := fixture.signVotes(t, 77, ebHash, 0, 2, 9)
+	votes := fixture.signVotes(t, VoteMessageBytes(77, ebHash), 0, 2, 9)
 	cert, err := BuildEbCertificate(77, ebHash, fixture.committee, votes)
 	require.NoError(t, err)
 
@@ -132,7 +153,7 @@ func TestBuildEbCertificateUnusedBitsZero(t *testing.T) {
 	// byte that must remain zero.
 	fixture := newTestCommitteeFixture(t, 5)
 	ebHash := lcommon.NewBlake2b256([]byte("eb"))
-	votes := fixture.signVotes(t, 77, ebHash, 0, 1, 2, 3, 4)
+	votes := fixture.signVotes(t, VoteMessageBytes(77, ebHash), 0, 1, 2, 3, 4)
 	cert, err := BuildEbCertificate(77, ebHash, fixture.committee, votes)
 	require.NoError(t, err)
 	require.Len(t, cert.Signers, 1)
@@ -145,102 +166,106 @@ func TestBuildEbCertificateRejectsInvalidVotes(t *testing.T) {
 
 	fixture := newTestCommitteeFixture(t, 10)
 	ebHash := lcommon.NewBlake2b256([]byte("eb"))
+	msg := VoteMessageBytes(77, ebHash)
 
 	// No votes
 	_, err := BuildEbCertificate(77, ebHash, fixture.committee, nil)
 	assert.Error(t, err)
 
 	// Out-of-range voter id
-	votes := fixture.signVotes(t, 77, ebHash, 0)
+	votes := fixture.signVotes(t, msg, 0)
 	votes[0].VoterId = 10
 	_, err = BuildEbCertificate(77, ebHash, fixture.committee, votes)
 	assert.Error(t, err)
 
 	// Duplicate voter id
-	votes = fixture.signVotes(t, 77, ebHash, 3, 3)
+	votes = fixture.signVotes(t, msg, 3, 3)
 	_, err = BuildEbCertificate(77, ebHash, fixture.committee, votes)
 	assert.Error(t, err)
 
 	// Malformed signature
-	votes = fixture.signVotes(t, 77, ebHash, 0)
+	votes = fixture.signVotes(t, msg, 0)
 	votes[0].Signature = []byte{1, 2, 3}
 	_, err = BuildEbCertificate(77, ebHash, fixture.committee, votes)
 	assert.Error(t, err)
 }
 
-func TestValidateEbCertificateRoundTrip(t *testing.T) {
+func TestVoteManagerLegacyCertificateRoundTrip(t *testing.T) {
 	t.Parallel()
 
 	fixture := newTestCommitteeFixture(t, 10)
 	ebHash := lcommon.NewBlake2b256([]byte("eb"))
+	msg := VoteMessageBytes(77, ebHash)
 	// Top 5 members hold 100+90+80+70+60 = 400 of 550 total stake;
 	// tau = 7/10 needs 385.
-	votes := fixture.signVotes(t, 77, ebHash, 0, 1, 2, 3, 4)
+	votes := fixture.signVotes(t, msg, 0, 1, 2, 3, 4)
 	cert, err := BuildEbCertificate(77, ebHash, fixture.committee, votes)
 	require.NoError(t, err)
 
-	sigChecked, err := ValidateEbCertificate(
-		cert, fixture.committee, big.NewRat(7, 10), fixture.registry,
-	)
-	require.NoError(t, err)
-	assert.True(t, sigChecked)
+	mgr := fixture.verifier(t, big.NewRat(7, 10), fixture.regKeys)
+	require.NoError(t, mgr.ValidateDijkstraCertificate(
+		5, cert.Signers, cert.AggregatedSignature, msg,
+	))
 }
 
-func TestValidateEbCertificateQuorumFailure(t *testing.T) {
+func TestVoteManagerLegacyCertificateQuorumFailure(t *testing.T) {
 	t.Parallel()
 
 	fixture := newTestCommitteeFixture(t, 10)
 	ebHash := lcommon.NewBlake2b256([]byte("eb"))
+	msg := VoteMessageBytes(77, ebHash)
 	// Bottom 2 members hold 20+10 = 30 of 550: far below tau = 3/4.
-	votes := fixture.signVotes(t, 77, ebHash, 8, 9)
+	votes := fixture.signVotes(t, msg, 8, 9)
 	cert, err := BuildEbCertificate(77, ebHash, fixture.committee, votes)
 	require.NoError(t, err)
 
-	_, err = ValidateEbCertificate(
-		cert, fixture.committee, big.NewRat(3, 4), fixture.registry,
+	mgr := fixture.verifier(t, big.NewRat(3, 4), fixture.regKeys)
+	err = mgr.ValidateDijkstraCertificate(
+		5, cert.Signers, cert.AggregatedSignature, msg,
 	)
-	assert.ErrorIs(t, err, ErrQuorumNotMet)
+	require.ErrorIs(t, err, ErrQuorumNotMet)
+	require.ErrorIs(t, err, ErrInvalidCertificate)
 }
 
-func TestValidateEbCertificateUnknownSignerFails(t *testing.T) {
+func TestVoteManagerLegacyCertificateUnknownSignerFails(t *testing.T) {
 	t.Parallel()
 
 	fixture := newTestCommitteeFixture(t, 10)
 	ebHash := lcommon.NewBlake2b256([]byte("eb"))
-	votes := fixture.signVotes(t, 77, ebHash, 0, 1, 2, 3, 4)
+	msg := VoteMessageBytes(77, ebHash)
+	votes := fixture.signVotes(t, msg, 0, 1, 2, 3, 4)
 	cert, err := BuildEbCertificate(77, ebHash, fixture.committee, votes)
 	require.NoError(t, err)
 
-	// Registry missing one signer's key: quorum alone must not validate.
-	partialEntries := make(map[string]string)
+	// The provider omits one signer's key: quorum alone must not validate.
+	partialEntries := make(map[string]*lcommon.LeiosKey)
 	for _, member := range fixture.committee.Members[1:] {
-		key := fixture.keys[member.VoterId]
-		require.NotNil(t, key)
-		partialEntries[hex.EncodeToString(member.PoolKeyHash)] =
-			hex.EncodeToString(key.PublicKeyBytes())
+		hash := hex.EncodeToString(member.PoolKeyHash)
+		partialEntries[hash] = fixture.regKeys[hash]
 	}
-	partialRegistry, err := NewVoterRegistry(partialEntries)
-	require.NoError(t, err)
 
-	sigChecked, err := ValidateEbCertificate(
-		cert, fixture.committee, big.NewRat(7, 10), partialRegistry,
-	)
-	require.ErrorIs(t, err, ErrUnknownSignerKey)
-	assert.False(t, sigChecked)
-
-	sigChecked, err = ValidateEbCertificate(
-		cert, fixture.committee, big.NewRat(7, 10), nil,
-	)
-	require.ErrorIs(t, err, ErrUnknownSignerKey)
-	assert.False(t, sigChecked)
+	for name, regKeys := range map[string]map[string]*lcommon.LeiosKey{
+		"partial": partialEntries,
+		"empty":   nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			mgr := fixture.verifier(t, big.NewRat(7, 10), regKeys)
+			err := mgr.ValidateDijkstraCertificate(
+				5, cert.Signers, cert.AggregatedSignature, msg,
+			)
+			require.ErrorIs(t, err, ErrInvalidCertificate)
+			require.ErrorContains(t, err, "signer 0 has no usable key")
+		})
+	}
 }
 
-func TestValidateEbCertificateTamperedSignature(t *testing.T) {
+func TestVoteManagerLegacyCertificateTamperedSignature(t *testing.T) {
 	t.Parallel()
 
 	fixture := newTestCommitteeFixture(t, 10)
 	ebHash := lcommon.NewBlake2b256([]byte("eb"))
-	votes := fixture.signVotes(t, 77, ebHash, 0, 1, 2, 3, 4)
+	msg := VoteMessageBytes(77, ebHash)
+	votes := fixture.signVotes(t, msg, 0, 1, 2, 3, 4)
 	cert, err := BuildEbCertificate(77, ebHash, fixture.committee, votes)
 	require.NoError(t, err)
 
@@ -249,52 +274,60 @@ func TestValidateEbCertificateTamperedSignature(t *testing.T) {
 		t,
 		cert.SetAggregatedSignature(votes[0].Signature),
 	)
-	_, err = ValidateEbCertificate(
-		cert, fixture.committee, big.NewRat(7, 10), fixture.registry,
+	mgr := fixture.verifier(t, big.NewRat(7, 10), fixture.regKeys)
+	err = mgr.ValidateDijkstraCertificate(
+		5, cert.Signers, cert.AggregatedSignature, msg,
 	)
-	assert.ErrorIs(t, err, ErrInvalidSignature)
+	require.ErrorIs(t, err, ErrInvalidSignature)
+	require.ErrorIs(t, err, ErrInvalidCertificate)
 }
 
-func TestValidateEbCertificateWrongBitfieldSize(t *testing.T) {
+func TestVoteManagerLegacyCertificateWrongBitfieldSize(t *testing.T) {
 	t.Parallel()
 
 	fixture := newTestCommitteeFixture(t, 10)
 	ebHash := lcommon.NewBlake2b256([]byte("eb"))
-	votes := fixture.signVotes(t, 77, ebHash, 0, 1, 2, 3, 4)
+	msg := VoteMessageBytes(77, ebHash)
+	votes := fixture.signVotes(t, msg, 0, 1, 2, 3, 4)
 	cert, err := BuildEbCertificate(77, ebHash, fixture.committee, votes)
 	require.NoError(t, err)
 
 	// Validate against a committee of a different size
 	smallFixture := newTestCommitteeFixture(t, 3)
-	_, err = ValidateEbCertificate(
-		cert,
-		smallFixture.committee,
-		big.NewRat(1, 100),
-		fixture.registry,
+	mgr := smallFixture.verifier(t, big.NewRat(1, 100), fixture.regKeys)
+	err = mgr.ValidateDijkstraCertificate(
+		5, cert.Signers, cert.AggregatedSignature, msg,
 	)
-	assert.Error(t, err)
+	require.ErrorIs(t, err, ErrInvalidCertificate)
+	require.ErrorContains(t, err, "signer bitfield must be 1 bytes for committee size 3, got 2")
 }
 
-func TestValidatePrototypeEbCertificateUnknownSignerFails(t *testing.T) {
+func TestVoteManagerPrototypeCertificateUnknownSignerFails(t *testing.T) {
 	t.Parallel()
 
 	fixture := newTestCommitteeFixture(t, 10)
 	rbHash := lcommon.NewBlake2b256([]byte("rb"))
 	ebHash := lcommon.NewBlake2b256([]byte("eb"))
-	votes := fixture.signVotes(t, 77, ebHash, 0, 1, 2, 3, 4)
+	msg := PrototypeVoteMessageBytes(rbHash)
+	votes := fixture.signVotes(t, msg, 0, 1, 2, 3, 4)
 	cert, err := BuildEbCertificate(77, ebHash, fixture.committee, votes)
 	require.NoError(t, err)
 
-	emptyRegistry, err := NewVoterRegistry(nil)
-	require.NoError(t, err)
-	for name, registry := range map[string]*VoterRegistry{
-		"nil":   nil,
-		"empty": emptyRegistry,
+	for name, regKeys := range map[string]map[string]*lcommon.LeiosKey{
+		"nil map":   nil,
+		"empty map": {},
 	} {
-		sigChecked, err := ValidatePrototypeEbCertificate(
-			cert, rbHash, fixture.committee, big.NewRat(7, 10), registry,
-		)
-		require.ErrorIs(t, err, ErrUnknownSignerKey, name)
-		assert.False(t, sigChecked, name)
+		t.Run(name, func(t *testing.T) {
+			mgr := fixture.verifier(t, big.NewRat(7, 10), regKeys)
+			// A missing key determines the verdict even when the aggregate
+			// signs a different message.
+			for _, message := range [][]byte{msg, VoteMessageBytes(77, ebHash)} {
+				err := mgr.ValidateDijkstraCertificate(
+					5, cert.Signers, cert.AggregatedSignature, message,
+				)
+				require.ErrorIs(t, err, ErrInvalidCertificate)
+				require.ErrorContains(t, err, "signer 0 has no usable key")
+			}
+		})
 	}
 }

@@ -50,6 +50,11 @@ type DRepAsOfReader interface {
 	DrepsAt(slot uint64, fn func(*models.Drep) error) error
 }
 
+// AccountsAsOfReader lists accounts as a rollback to slot would leave them.
+type AccountsAsOfReader interface {
+	AccountsAt(slot uint64, fn func(*models.Account) error) error
+}
+
 // AccountAsOfReader names the accounts whose state as of a slot may differ
 // from their current one.
 type AccountAsOfReader interface {
@@ -65,10 +70,19 @@ type DRepDepositAsOfReader interface {
 	) error
 }
 
-// PoolAsOfReader lists registered pool states as a rollback to slot would
-// leave them.
+// PoolAsOfReader reads registered pool states as a rollback to slot would
+// leave them, stopping with ctx's error once ctx is done.
 type PoolAsOfReader interface {
-	PoolStatesAt(slot uint64, fn func(*PoolState) error) error
+	PoolStatesAt(
+		ctx context.Context,
+		slot uint64,
+		fn func(*PoolState) error,
+	) error
+	PoolStateAtContext(
+		ctx context.Context,
+		pool []byte,
+		slot uint64,
+	) (*PoolState, error)
 }
 
 // PoolKeyAsOfReader names the pools whose state as of a slot may differ from
@@ -231,53 +245,42 @@ func (s stagingLedgerDB) GetDrepsAtSlot(
 
 // drepDelegatorsAt is GetDRepDelegatorsAtSlot from the set: the active
 // accounts delegating to the credential DReps among dreps, every one when
-// dreps is empty, as of slot. The candidates are the accounts that name a DRep
-// now and the accounts changed since slot, the only ones that can have named
-// one then.
+// dreps is empty, as of slot. The accounts are read in one pass: reading
+// them one at a time walks the state journal after slot once per account,
+// quadratic in the changes since slot.
 func (ls *LedgerState) drepDelegatorsAt(
 	txn ledgerdb.Txn,
 	dreps []models.StakeCredentialRef,
 	slot uint64,
 ) (map[string][]models.StakeCredentialRef, error) {
-	ar := ls.accountReader(txn)
-	if ar == nil {
-		return nil, ls.unavailableAsOf("DRep delegators")
-	}
-	ah, ok := ar.(AccountAsOfReader)
+	ar, ok := ls.accountReader(txn).(AccountsAsOfReader)
 	if !ok {
 		return nil, ls.unavailableAsOf("DRep delegators")
 	}
-	named, err := ar.AccountsWithDrep()
-	if err != nil {
-		return nil, err
-	}
-	changed, err := ah.AccountRefsChangedAfter(slot)
-	if err != nil {
-		return nil, err
-	}
 	filter := refFilter(dreps)
 	out := make(map[string][]models.StakeCredentialRef)
-	seen := make(map[string]struct{}, len(named)+len(changed))
-	for _, ref := range slices.Concat(named, changed) {
-		if _, dup := seen[ref.MapKey()]; dup {
-			continue
-		}
-		seen[ref.MapKey()] = struct{}{}
-		a, err := ar.AccountAt(ref.Tag, ref.Key, slot)
-		if err != nil {
-			return nil, err
-		}
-		if a == nil || !a.Active || len(a.Drep) == 0 ||
+	err := ar.AccountsAt(slot, func(a *models.Account) error {
+		if !a.Active || len(a.Drep) == 0 ||
 			a.DrepType > models.DrepTypeScriptHash {
-			continue
+			return nil
 		}
 		drep := models.NewStakeCredentialRef(
 			uint8(a.DrepType),
 			a.Drep,
 		) //nolint:gosec // a credential DRep type
 		if wants(filter, drep) {
-			out[drep.MapKey()] = append(out[drep.MapKey()], ref)
+			out[drep.MapKey()] = append(
+				out[drep.MapKey()],
+				models.NewStakeCredentialRef(a.CredentialTag, a.StakingKey),
+			)
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	for _, refs := range out {
+		slices.SortFunc(refs, compareRefsScriptFirst)
 	}
 	return out, nil
 }
@@ -376,6 +379,26 @@ func (ls *LedgerState) votesAt(
 	if err != nil {
 		return nil, err
 	}
+	// A vote row keeps the slot of its first cast across every change, so a
+	// row cast by slot that the journal leaves absent there was written
+	// without a journal entry for its value then, as an import writes one.
+	// Reporting it absent would drop a vote that was in effect.
+	current, err := r.VotesAt(txHash, idx, nil)
+	if err != nil {
+		return nil, err
+	}
+	held := make(map[string]struct{}, len(rows))
+	for _, v := range rows {
+		held[voterKey(v)] = struct{}{}
+	}
+	for _, v := range current {
+		if _, ok := held[voterKey(v)]; !ok && v.AddedSlot <= slot {
+			return nil, ls.unavailableAsOf(fmt.Sprintf(
+				"the value at slot %d of a vote cast at slot %d",
+				slot, v.AddedSlot,
+			))
+		}
+	}
 	for _, v := range rows {
 		if v.DeletedSlot == nil {
 			c := cleanVote(v)
@@ -421,9 +444,9 @@ func (ls *LedgerState) poolHistoryServes(txn ledgerdb.Txn) PoolHistoryReader {
 }
 
 // poolRegistrationsAt is GetPoolRegistrationsAtSlot from the pool history:
-// each pool's newest registration certificate at or before slot, without the
-// metadata store's row IDs. A Leios certified registration takes effect at
-// its effective slot, which the history keeps.
+// each pool's newest registration certificate applied and in effect at or
+// before slot, without the metadata store's row IDs. A Leios certified
+// registration ranks by its effective slot, which the history keeps.
 func (ls *LedgerState) poolRegistrationsAt(
 	txn ledgerdb.Txn,
 	pools []lcommon.PoolKeyHash,
@@ -468,6 +491,7 @@ func (s stagingLedgerDB) GetPoolRegistrationsAtSlot(
 // retiringPoolsAt is GetRetiringPoolsAtSlot from the pool states as of slot:
 // the registered pools whose pending retirement is after currentEpoch.
 func (ls *LedgerState) retiringPoolsAt(
+	ctx context.Context,
 	txn ledgerdb.Txn,
 	currentEpoch, slot uint64,
 ) ([]models.PoolRetiringRow, error) {
@@ -476,7 +500,7 @@ func (ls *LedgerState) retiringPoolsAt(
 		return nil, ls.unavailableAsOf("retiring pools")
 	}
 	out := []models.PoolRetiringRow{}
-	err := r.PoolStatesAt(slot, func(st *PoolState) error {
+	err := r.PoolStatesAt(ctx, slot, func(st *PoolState) error {
 		if st.RetiringEpoch != nil && *st.RetiringEpoch > currentEpoch {
 			out = append(out, models.PoolRetiringRow{
 				PoolKeyHash: bytes.Clone(st.Pool),
@@ -503,25 +527,53 @@ func (s stagingLedgerDB) GetRetiringPoolsAtSlot(
 		what:   fmt.Sprintf("retiring pools at slot %d", slot),
 		serves: func() bool { return s.ls.poolServing(txn) != nil },
 		fromSet: func() ([]models.PoolRetiringRow, error) {
-			return s.ls.retiringPoolsAt(txn, currentEpoch, slot)
+			return s.ls.retiringPoolsAt(
+				s.requestContext(), txn, currentEpoch, slot,
+			)
 		},
 	})
 }
 
 // poolDepositsAt is GetPoolDepositsHeldAtSlot from the pool states as of
-// slot.
+// slot. More than one pool is read in one walk of the set's state journal
+// after slot, which decodes every registered pool; one pool is read on its
+// own, which walks no more of the journal and decodes only that pool.
 func (ls *LedgerState) poolDepositsAt(
+	ctx context.Context,
 	txn ledgerdb.Txn,
 	pools []lcommon.PoolKeyHash,
 	slot uint64,
 ) (map[string]uint64, error) {
+	// A set that is not a PoolAsOfReader reads each pool without ctx.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	r := ls.poolReader(txn)
 	if r == nil {
 		return nil, ls.unavailableAsOf("pool deposits")
 	}
 	out := make(map[string]uint64, len(pools))
+	stateAt := r.PoolStateAt
+	if ah, ok := r.(PoolAsOfReader); ok {
+		if len(pools) > 1 {
+			wanted := make(map[string]struct{}, len(pools))
+			for _, pkh := range pools {
+				wanted[string(pkh[:])] = struct{}{}
+			}
+			err := ah.PoolStatesAt(ctx, slot, func(st *PoolState) error {
+				if _, ok := wanted[string(st.Pool)]; ok && st.DepositHeld != nil {
+					out[string(st.Pool)] = *st.DepositHeld
+				}
+				return nil
+			})
+			return out, err
+		}
+		stateAt = func(pool []byte, slot uint64) (*PoolState, error) {
+			return ah.PoolStateAtContext(ctx, pool, slot)
+		}
+	}
 	for _, pkh := range pools {
-		st, err := r.PoolStateAt(pkh[:], slot)
+		st, err := stateAt(pkh[:], slot)
 		if err != nil {
 			return nil, err
 		}
@@ -541,38 +593,56 @@ func (s stagingLedgerDB) GetPoolDepositsHeldAtSlot(
 		what:   fmt.Sprintf("pool deposits at slot %d", slot),
 		serves: func() bool { return s.ls.poolServing(txn) != nil },
 		fromSet: func() (map[string]uint64, error) {
-			return s.ls.poolDepositsAt(txn, pools, slot)
+			return s.ls.poolDepositsAt(s.requestContext(), txn, pools, slot)
 		},
 	})
 }
 
 // accountsAt is GetAccountsByCredentialAtSlot from the set: the accounts among
-// refs that were active as of slot.
+// refs that were active as of slot. It stops with ctx's error once ctx is
+// done.
 func (ls *LedgerState) accountsAt(
+	ctx context.Context,
 	txn ledgerdb.Txn,
 	refs []models.StakeCredentialRef,
 	slot uint64,
 ) (map[string]*models.Account, error) {
-	r := ls.accountReader(txn)
-	if r == nil {
+	if ls.accountReader(txn) == nil {
 		return nil, ls.unavailableAsOf("accounts")
 	}
 	rr := ls.rewardOutputReader(txn)
 	if rr == nil {
 		return nil, ls.unavailableAsOf("reward outputs")
 	}
-	out := make(map[string]*models.Account, len(refs))
+	// One walk of the state journal after slot for every account: read per
+	// account, a point before an epoch boundary walks the boundary's entry
+	// for every account once per account.
+	accounts, outputs, rounds, err := rr.AccountsWithRewardOutputsAt(
+		ctx, refs, slot,
+	)
+	if err != nil {
+		return nil, err
+	}
+	round := func(epoch uint64) (models.RewardCreditRound, bool, error) {
+		rd, ok := rounds[epoch]
+		return rd, ok, nil
+	}
+	out := make(map[string]*models.Account, len(accounts))
 	for _, ref := range refs {
-		a, err := r.AccountAt(ref.Tag, ref.Key, slot)
-		if err != nil {
-			return nil, err
-		}
+		a := accounts[ref.MapKey()]
 		if a == nil || !a.Active {
+			continue
+		}
+		// Each account is credited its pending rewards once, however often
+		// refs names it.
+		if _, done := out[ref.MapKey()]; done {
 			continue
 		}
 		// The journaled row lacks the credits of rounds not yet folded
 		// into it, which the metadata store's answer adds.
-		pending, err := pendingRewardCreditAt(rr, ref.Tag, ref.Key, slot)
+		pending, err := creditedRewardOutputsAt(
+			outputs[ref.MapKey()], slot, ref.Key, round,
+		)
 		if err != nil {
 			return nil, err
 		}
@@ -601,7 +671,7 @@ func (s stagingLedgerDB) GetAccountsByCredentialAtSlot(
 		what:   fmt.Sprintf("accounts at slot %d", slot),
 		serves: func() bool { return s.ls.accountServing(txn) != nil },
 		fromSet: func() (map[string]*models.Account, error) {
-			return s.ls.accountsAt(txn, refs, slot)
+			return s.ls.accountsAt(ctx, txn, refs, slot)
 		},
 	})
 }

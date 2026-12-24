@@ -43,9 +43,16 @@ func TestCommitteeSeatsForEpoch(t *testing.T) {
 		)
 		require.Equal(
 			t,
-			fixture.registryEntries[hex.EncodeToString(member.PoolKeyHash)],
-			hex.EncodeToString(seats[i].PublicKey),
+			fixture.registeredKeys[hex.EncodeToString(member.PoolKeyHash)].PublicKey,
+			seats[i].PublicKey,
 			"seat %d key",
+			i,
+		)
+		require.Equal(
+			t,
+			member.PoolKeyHash,
+			seats[i].PoolKeyHash.Bytes(),
+			"seat %d pool id",
 			i,
 		)
 		total.Add(total, seats[i].Weight)

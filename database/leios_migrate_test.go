@@ -53,9 +53,10 @@ func writeCurrentLeiosEB(
 		)
 	}
 	if certified {
+		certifiedKey := append(types.LeiosEBCertifiedSlotPrefix(slot), hash...)
 		require.NoError(
 			t,
-			blob.Set(blobTxn, types.LeiosEBCertifiedKey(hash, slot), []byte{1}),
+			blob.Set(blobTxn, certifiedKey, []byte{1}),
 		)
 	}
 	require.NoError(t, txn.Commit())

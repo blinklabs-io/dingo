@@ -39,15 +39,13 @@ func stopMySQLIdentitySwapAfterRename(t *testing.T) *assetSplitEngine {
 		execMySQLIdentity(t, e, "ALTER TABLE `utxo` AUTO_INCREMENT = 50"),
 	)
 
-	stop := errors.New("stop before swap")
+	stop := errors.New("interrupted after atomic rename")
 	registry := append(
 		[]migrations.Migration(nil),
 		e.registry[:identityMigrationVersion]...,
 	)
 	last := &registry[len(registry)-1]
-	last.Backfill = migrations.UtxoIdentityBackfillForTest(
-		"mysql", func() error { return stop },
-	)
+	last.Backfill = migrations.StopMySQLUtxoIdentityAfterRenameForTest(stop)
 	err := (&migrations.Runner{
 		DB: e.db, Dialect: "mysql", Registry: registry,
 		Locker: migrations.NewProcessLocker(),

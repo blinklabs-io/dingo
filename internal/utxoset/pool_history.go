@@ -231,18 +231,40 @@ func (s *Set) PoolHistoryLoaded() (bool, error) {
 	return s.store.PoolHistoryLoaded()
 }
 
-// PoolHistory returns every event of pool, oldest first.
+// PoolHistory returns every event of pool, oldest first. A row whose key
+// and value the memo holds is not decoded again; see poolHistoryMemo.
 func (s *Set) PoolHistory(pool []byte) ([]ledger.PoolEvent, error) {
-	var out []ledger.PoolEvent
+	prev := s.poolMemo.get(pool)
+	var (
+		out  []ledger.PoolEvent
+		rows []poolHistoryRow
+		j    int
+	)
 	err := s.store.Rows(poolHistoryPrefix(pool), func(k, v []byte) error {
-		ev, err := decodePoolEvent(pool, k, v)
-		if err != nil {
-			return err
+		// Both the memo's rows and the store's are in key order.
+		for j < len(prev) && bytes.Compare(prev[j].key, k) < 0 {
+			j++
 		}
-		out = append(out, ev)
+		var row poolHistoryRow
+		if j < len(prev) && bytes.Equal(prev[j].key, k) &&
+			bytes.Equal(prev[j].value, v) {
+			row = prev[j]
+		} else {
+			ev, err := decodePoolEvent(pool, k, v)
+			if err != nil {
+				return err
+			}
+			row = poolHistoryRow{key: k, value: v, event: clonePoolEvent(ev)}
+		}
+		rows = append(rows, row)
+		out = append(out, clonePoolEvent(row.event))
 		return nil
 	})
-	return out, err
+	if err != nil {
+		return nil, err
+	}
+	s.poolMemo.put(pool, rows)
+	return out, nil
 }
 
 // PoolHistoryPools returns the key hash of every pool the history holds an

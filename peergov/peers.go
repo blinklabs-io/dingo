@@ -20,10 +20,13 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/event"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 )
@@ -38,9 +41,8 @@ var ErrPeerListFull = errors.New("peer list at capacity")
 
 // lookupIPAddr resolves a hostname to its IP records while honoring the
 // provided context, so a hung or slow resolver cannot block the caller past
-// the context deadline or a governor shutdown. It is a package var so tests
-// can inject a deterministic, host-independent resolver.
-var lookupIPAddr = func(ctx context.Context, host string) ([]net.IP, error) {
+// the context deadline or a governor shutdown.
+func lookupIPAddr(ctx context.Context, host string) ([]net.IP, error) {
 	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 	if err != nil {
 		return nil, err
@@ -53,9 +55,7 @@ var lookupIPAddr = func(ctx context.Context, host string) ([]net.IP, error) {
 }
 
 // lookupSRV resolves the SRV records published at exactly the given name.
-// Like lookupIPAddr it honors the context and is a package var so tests can
-// inject a deterministic resolver.
-var lookupSRV = func(ctx context.Context, name string) ([]*net.SRV, error) {
+func lookupSRV(ctx context.Context, name string) ([]*net.SRV, error) {
 	// An empty service and protocol query the name verbatim; the caller
 	// supplies any _service._proto labels.
 	_, records, err := net.DefaultResolver.LookupSRV(ctx, "", "", name)
@@ -73,13 +73,12 @@ const maxSRVTargets = 3
 // resolveMultiHost resolves a MultiHostName relay: SRV first, taking the
 // target and port from the first record whose target resolves, then A/AAAA
 // with the default port. When nothing resolves it returns the lowercased
-// hostname with the default port and resolved=false. lookup resolves a
-// target's address records; filter narrows them to the dialable families.
+// hostname with the default port and resolved=false. When filter is true,
+// only routable addresses in the dialable families are considered.
 // It must NOT be called while holding p.mu.
 func (p *PeerGovernor) resolveMultiHost(
 	ctx context.Context,
 	host string,
-	lookup func(context.Context, string) ([]net.IP, error),
 	filter bool,
 ) (string, bool) {
 	pickIP := func(ips []net.IP) net.IP {
@@ -117,7 +116,7 @@ func (p *PeerGovernor) resolveMultiHost(
 			if target == "" || target == "." {
 				continue
 			}
-			ips, err := lookup(ctx, target)
+			ips, err := lookupIPAddr(ctx, target)
 			if err != nil || len(ips) == 0 {
 				continue
 			}
@@ -131,7 +130,7 @@ func (p *PeerGovernor) resolveMultiHost(
 			), true
 		}
 	}
-	ips, err := lookup(ctx, host)
+	ips, err := lookupIPAddr(ctx, host)
 	if err != nil || len(ips) == 0 {
 		return net.JoinHostPort(
 			strings.ToLower(host),
@@ -354,8 +353,11 @@ func (p *PeerGovernor) AddPeer(
 	var evt *pendingEvent
 
 	p.mu.Lock()
-	// Check deny list before adding
-	if p.isDeniedLocked(normalized) || p.isDeniedLocked(hostnameNormalized) {
+	// Check deny list before adding. A topology source is exempt from
+	// different-chain denials (see isAddressDeniedLocked).
+	topology := p.isTopologyPeer(source)
+	if p.isAddressDeniedLocked(normalized, topology) ||
+		p.isAddressDeniedLocked(hostnameNormalized, topology) {
 		p.config.Logger.Debug(
 			"not adding denied peer",
 			"address", address,
@@ -493,7 +495,6 @@ func (p *PeerGovernor) resolveAddress(address string) string {
 		resolved, ok := p.resolveMultiHost(
 			ctx,
 			host,
-			lookupIPAddr,
 			false,
 		)
 		if !ok {
@@ -590,7 +591,6 @@ func (p *PeerGovernor) resolveLedgerDiscoveryAddresses(
 		resolved, ok := p.resolveMultiHost(
 			lookupCtx,
 			host,
-			lookupIPAddr,
 			true,
 		)
 		if !ok && ctx.Err() == nil {
@@ -635,15 +635,7 @@ func (p *PeerGovernor) resolveLedgerDiscoveryAddresses(
 func (p *PeerGovernor) negativeDNSCached(host string) bool {
 	p.negativeDNSMu.Lock()
 	defer p.negativeDNSMu.Unlock()
-	expiry, ok := p.negativeDNS[host]
-	if !ok {
-		return false
-	}
-	if time.Now().Before(expiry) {
-		return true
-	}
-	delete(p.negativeDNS, host)
-	return false
+	return negativeDNSCachedLocked(p.negativeDNS, host)
 }
 
 // recordNegativeDNS caches a resolution failure for host. The cache is
@@ -651,28 +643,60 @@ func (p *PeerGovernor) negativeDNSCached(host string) bool {
 // the entry closest to expiry is evicted, so untrusted on-chain relay
 // hostnames cannot grow the map without limit.
 func (p *PeerGovernor) recordNegativeDNS(host string) {
-	now := time.Now()
 	p.negativeDNSMu.Lock()
 	defer p.negativeDNSMu.Unlock()
-	if _, ok := p.negativeDNS[host]; !ok &&
-		len(p.negativeDNS) >= negativeDNSCacheMaxEntries {
-		for cached, expiry := range p.negativeDNS {
+	recordNegativeDNSLocked(p.negativeDNS, host)
+}
+
+// topologyNegativeDNSCached is negativeDNSCached for the inbound topology
+// re-resolution cache.
+func (p *PeerGovernor) topologyNegativeDNSCached(host string) bool {
+	p.negativeDNSMu.Lock()
+	defer p.negativeDNSMu.Unlock()
+	return negativeDNSCachedLocked(p.topologyNegativeDNS, host)
+}
+
+// recordTopologyNegativeDNS is recordNegativeDNS for the inbound topology
+// re-resolution cache.
+func (p *PeerGovernor) recordTopologyNegativeDNS(host string) {
+	p.negativeDNSMu.Lock()
+	defer p.negativeDNSMu.Unlock()
+	recordNegativeDNSLocked(p.topologyNegativeDNS, host)
+}
+
+func negativeDNSCachedLocked(cache map[string]time.Time, host string) bool {
+	expiry, ok := cache[host]
+	if !ok {
+		return false
+	}
+	if time.Now().Before(expiry) {
+		return true
+	}
+	delete(cache, host)
+	return false
+}
+
+func recordNegativeDNSLocked(cache map[string]time.Time, host string) {
+	now := time.Now()
+	if _, ok := cache[host]; !ok &&
+		len(cache) >= negativeDNSCacheMaxEntries {
+		for cached, expiry := range cache {
 			if !now.Before(expiry) {
-				delete(p.negativeDNS, cached)
+				delete(cache, cached)
 			}
 		}
-		if len(p.negativeDNS) >= negativeDNSCacheMaxEntries {
+		if len(cache) >= negativeDNSCacheMaxEntries {
 			var oldestHost string
 			var oldestExpiry time.Time
-			for cached, expiry := range p.negativeDNS {
+			for cached, expiry := range cache {
 				if oldestHost == "" || expiry.Before(oldestExpiry) {
 					oldestHost, oldestExpiry = cached, expiry
 				}
 			}
-			delete(p.negativeDNS, oldestHost)
+			delete(cache, oldestHost)
 		}
 	}
-	p.negativeDNS[host] = now.Add(negativeDNSCacheTTL)
+	cache[host] = now.Add(negativeDNSCacheTTL)
 }
 
 // resolveDialAddress returns the concrete transport target to dial for an
@@ -718,7 +742,7 @@ func (p *PeerGovernor) resolveDialAddress(
 	if port == multiHostPort {
 		resolveCtx, cancel := context.WithTimeout(ctx, dialDNSResolveTimeout)
 		defer cancel()
-		target, _ := p.resolveMultiHost(resolveCtx, host, lookupIPAddr, false)
+		target, _ := p.resolveMultiHost(resolveCtx, host, false)
 		return target
 	}
 	// Bound the fresh resolution so a hung or slow resolver cannot wedge the
@@ -754,8 +778,8 @@ func (p *PeerGovernor) resolveDialAddress(
 // Ledger relay hostnames are supplied by pool operators via on-chain stake
 // pool registration — input outside the node's control. If the routability
 // check performed when the relay was discovered (isRoutableAddr, via
-// resolveAddress in addLedgerPeer) and the actual dial each triggered their
-// own DNS lookup, a malicious or compromised authoritative DNS server could
+// address resolution during ledger discovery) and the actual dial each
+// triggered their own DNS lookup, an authoritative DNS server could
 // answer the discovery-time lookup with a public IP (passing the check) and
 // a later lookup with an internal address (the one actually dialed) — a DNS
 // rebind that would cause the node to TCP-probe internal addresses.
@@ -796,7 +820,6 @@ func (p *PeerGovernor) resolveLedgerDialTarget(
 		resolved, ok = p.resolveMultiHost(
 			lookupCtx,
 			originalHost,
-			lookupIPAddr,
 			true,
 		)
 		if !ok {
@@ -846,11 +869,6 @@ func (p *PeerGovernor) resolveLedgerDialTarget(
 
 	return resolved, nil
 }
-
-// localAddrFamilies detects which IP families the local host can route to.
-// It is a package var so tests can inject a deterministic result independent
-// of the host's real network interfaces.
-var localAddrFamilies = detectLocalAddrFamilies
 
 // detectLocalAddrFamilies reports whether the local host has at least one
 // non-loopback, non-link-local global-unicast IPv4 and/or IPv6 address, i.e.
@@ -910,7 +928,7 @@ func (p *PeerGovernor) supportedDialFamilies() (hasV4, hasV6 bool) {
 		now.Sub(p.dialFamilyCheckedAt) < dialFamilyCacheTTL {
 		return p.dialFamilyHasV4, p.dialFamilyHasV6
 	}
-	p.dialFamilyHasV4, p.dialFamilyHasV6 = localAddrFamilies()
+	p.dialFamilyHasV4, p.dialFamilyHasV6 = detectLocalAddrFamilies()
 	p.dialFamilyCheckedAt = now
 	return p.dialFamilyHasV4, p.dialFamilyHasV6
 }
@@ -998,24 +1016,150 @@ func addressHost(address string) string {
 // nodes can share a NAT gateway or proxy. An unmatched arrival therefore
 // receives a fresh PeerSourceInboundConn entry from the caller.
 //
-// The second return value is the GroupID when the exact match is a topology
+// The second return value is the GroupID when the matched peer is a topology
 // peer. Empty when the matched peer is not topology-sourced.
 func (p *PeerGovernor) resolveInboundIdentity(
 	remoteAddr, normalizedRemoteAddr string,
 ) (idx int, topologyGroupID string) {
+	return p.resolveInboundIdentityRebound(
+		remoteAddr, normalizedRemoteAddr, nil,
+	)
+}
+
+// resolveInboundIdentityRebound is resolveInboundIdentity that also matches a
+// topology peer whose configured Address appears in rebound, the names
+// topologyNamesResolvingTo found to resolve to the remote address now. It
+// must be called with p.mu held.
+//
+// Precedence, each pass over the whole peer list: an exact match on a
+// topology peer, then a rebound topology peer, then an exact match on any
+// other peer. A name that converges on another topology peer's address
+// cannot take its arrivals, and an inbound-only record left at the address
+// before the name moved there cannot keep the topology peer's.
+func (p *PeerGovernor) resolveInboundIdentityRebound(
+	remoteAddr, normalizedRemoteAddr string,
+	rebound map[string]struct{},
+) (idx int, topologyGroupID string) {
+	fallback := -1
 	for i, peer := range p.peers {
-		if peer == nil {
+		if peer == nil || (peer.Address != remoteAddr &&
+			peer.NormalizedAddress != normalizedRemoteAddr) {
+			continue
+		}
+		if p.isTopologyPeer(peer.Source) {
+			return i, peer.GroupID
+		}
+		if fallback == -1 {
+			fallback = i
+		}
+	}
+	for i, peer := range p.peers {
+		if peer == nil || !p.isTopologyPeer(peer.Source) {
+			continue
+		}
+		if _, ok := rebound[peer.Address]; ok {
+			return i, peer.GroupID
+		}
+	}
+	return fallback, ""
+}
+
+// topologyNamesResolvingTo returns the Address of each topology peer that is
+// configured by DNS name on the remote port and whose name now resolves to the
+// remote IP, though its load-time resolution did not match. The match is as
+// exact as a static one: same IP and same port. Lookups run concurrently
+// under one dialDNSResolveTimeout and never under p.mu. This runs on the
+// serial inbound event handler, so it looks nothing up when the remote
+// already matches a topology peer exactly, a name whose lookup hung to the
+// deadline is skipped until its topologyNegativeDNS entry expires, and a
+// governor shutdown ends the lookups.
+func (p *PeerGovernor) topologyNamesResolvingTo(
+	remoteAddr, normalizedRemoteAddr string,
+) map[string]struct{} {
+	_, remotePort, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		return nil
+	}
+	type candidate struct{ address, host string }
+	var candidates []candidate
+	seen := make(map[string]struct{})
+	p.mu.Lock()
+	for _, peer := range p.peers {
+		if peer == nil || !p.isTopologyPeer(peer.Source) {
 			continue
 		}
 		if peer.Address == remoteAddr ||
 			peer.NormalizedAddress == normalizedRemoteAddr {
-			if p.isTopologyPeer(peer.Source) {
-				return i, peer.GroupID
+			// An exact topology match takes precedence over any rebound
+			// one, so no lookup can change the identity.
+			p.mu.Unlock()
+			return nil
+		}
+		host, port, err := net.SplitHostPort(peer.Address)
+		if err != nil || port != remotePort {
+			continue
+		}
+		if _, _, isIP := parseIPLiteral(host); isIP {
+			continue
+		}
+		if _, dup := seen[peer.Address]; dup {
+			continue
+		}
+		seen[peer.Address] = struct{}{}
+		candidates = append(
+			candidates,
+			candidate{peer.Address, strings.ToLower(host)},
+		)
+	}
+	parent := p.ctx
+	p.mu.Unlock()
+	if parent == nil {
+		parent = context.Background()
+	}
+	candidates = slices.DeleteFunc(candidates, func(c candidate) bool {
+		return p.topologyNegativeDNSCached(c.host)
+	})
+	if len(candidates) == 0 {
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(parent, dialDNSResolveTimeout)
+	defer cancel()
+	matches := make([]bool, len(candidates))
+	var wg sync.WaitGroup
+	for i, c := range candidates {
+		wg.Go(func() {
+			ips, err := lookupIPAddr(ctx, c.host)
+			if err != nil || len(ips) == 0 {
+				// Only a lookup that hung to its own deadline is cached: a
+				// fast failure costs the handler nothing and may be a record
+				// mid-update, and a shutdown says nothing about the name.
+				if ctx.Err() != nil && parent.Err() == nil {
+					p.recordTopologyNegativeDNS(c.host)
+				}
+				return
 			}
-			return i, ""
+			for _, ip := range ips {
+				if connmanager.NormalizePeerAddr(
+					net.JoinHostPort(ip.String(), remotePort),
+				) == normalizedRemoteAddr {
+					matches[i] = true
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	var rebound map[string]struct{}
+	for i, c := range candidates {
+		if matches[i] {
+			if rebound == nil {
+				rebound = make(map[string]struct{})
+			}
+			rebound[c.address] = struct{}{}
 		}
 	}
-	return -1, ""
+	return rebound
 }
 
 func (p *PeerGovernor) peerIndexByConnId(connId ouroboros.ConnectionId) int {
@@ -1234,6 +1378,115 @@ func (p *PeerGovernor) IsConfiguredRootConnection(
 		chainSelectionEligible(peer.Source, p.selectionConnLocked(peer))
 }
 
+// IsLocalRootConnection reports whether connId belongs to a peer configured
+// as a local root in the topology.
+func (p *PeerGovernor) IsLocalRootConnection(
+	connId ouroboros.ConnectionId,
+) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	peerIdx := p.peerIndexByConnId(connId)
+	if peerIdx == -1 || p.peers[peerIdx] == nil {
+		return false
+	}
+	return p.peers[peerIdx].Source == PeerSourceTopologyLocalRoot
+}
+
+// IsLocalRootAddr reports whether addr's IP is one of the addresses the
+// configured local roots resolve to. The port is ignored because an inbound
+// connection arrives from an ephemeral source port. Only the exact IP
+// matches, so other hosts in the same IPv6 /64 are not local roots. It reads
+// the set kept by refreshLocalRootAddrs and never performs a lookup or takes
+// p.mu, so it is safe on the accept path.
+func (p *PeerGovernor) IsLocalRootAddr(addr net.Addr) bool {
+	var ip net.IP
+	switch a := addr.(type) {
+	case *net.TCPAddr:
+		ip = a.IP
+	case *net.UDPAddr:
+		ip = a.IP
+	default:
+		return false
+	}
+	key, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
+	}
+	set := p.localRootAddrs.Load()
+	if set == nil {
+		return false
+	}
+	_, found := (*set)[key.Unmap()]
+	return found
+}
+
+// localRootAddrKey converts an IP literal to the set key, dropping any zone.
+func localRootAddrKey(host string) (netip.Addr, bool) {
+	ip, _, ok := parseIPLiteral(host)
+	if !ok {
+		return netip.Addr{}, false
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return netip.Addr{}, false
+	}
+	return addr.Unmap(), true
+}
+
+// refreshLocalRootAddrs rebuilds the set of addresses that local roots
+// resolve to. Every record of a hostname is kept, not only the first. A host
+// whose lookup fails keeps its previously resolved addresses, and a host that
+// is no longer configured is dropped. Lookups run outside p.mu.
+func (p *PeerGovernor) refreshLocalRootAddrs(ctx context.Context) {
+	hosts := make(map[string]struct{})
+	p.mu.Lock()
+	for _, peer := range p.peers {
+		if peer == nil || peer.Source != PeerSourceTopologyLocalRoot {
+			continue
+		}
+		for _, ap := range peer.localRootAccessPoints {
+			if host, port, err := net.SplitHostPort(ap.address); err == nil &&
+				port != multiHostPort {
+				hosts[host] = struct{}{}
+			}
+		}
+		if host, _, err := net.SplitHostPort(peer.NormalizedAddress); err == nil {
+			hosts[host] = struct{}{}
+		}
+	}
+	p.mu.Unlock()
+
+	p.localRootRefreshMu.Lock()
+	defer p.localRootRefreshMu.Unlock()
+	next := make(map[string][]netip.Addr, len(hosts))
+	set := make(map[netip.Addr]struct{})
+	for host := range hosts {
+		var addrs []netip.Addr
+		if key, ok := localRootAddrKey(host); ok {
+			addrs = []netip.Addr{key}
+		} else {
+			lookupCtx, cancel := context.WithTimeout(ctx, dialDNSResolveTimeout)
+			ips, err := lookupIPAddr(lookupCtx, host)
+			cancel()
+			if err != nil || len(ips) == 0 {
+				addrs = p.localRootHostAddrs[host]
+			} else {
+				for _, ip := range ips {
+					if key, ok := netip.AddrFromSlice(ip); ok {
+						addrs = append(addrs, key.Unmap())
+					}
+				}
+			}
+		}
+		next[host] = addrs
+		for _, key := range addrs {
+			set[key] = struct{}{}
+		}
+	}
+	p.localRootHostAddrs = next
+	p.localRootAddrs.Store(&set)
+}
+
 // withholdDeniedUpstreamLocked keeps the peer's new inbound connection open
 // but out of chain selection while the peer is denied or demoted. A denial on
 // a stable identity (a diverged topology peer reconnecting from a new source
@@ -1261,37 +1514,28 @@ func chainsyncDemoted(peer *Peer, now time.Time) bool {
 	return now.Before(peer.ChainsyncDemotedUntil)
 }
 
-// after runs f once d has elapsed and returns a func that cancels it.
-func (p *PeerGovernor) after(d time.Duration, f func()) func() bool {
-	if p.afterFunc != nil {
-		return p.afterFunc(d, f)
-	}
-	return time.AfterFunc(d, f).Stop
-}
-
 // demotionRelease is a pending end of one peer's chainsync demotion.
 type demotionRelease struct {
-	stop func() bool
+	timer *time.Timer
 }
 
 // scheduleDemotionReleaseLocked releases peer's withheld connection once its
 // demotion ends, d from now; the periodic reconcile would do it minutes
 // later. It replaces any release already pending for peer. Must be called
-// with p.mu held, which also keeps the callback from running before stop is
-// set.
+// with p.mu held so the callback cannot run before the timer is set.
 func (p *PeerGovernor) scheduleDemotionReleaseLocked(
 	peer *Peer,
 	d time.Duration,
 ) {
 	if pending := p.demotionReleases[peer]; pending != nil {
-		pending.stop()
+		pending.timer.Stop()
 	}
 	if p.demotionReleases == nil {
 		p.demotionReleases = make(map[*Peer]*demotionRelease)
 	}
 	release := &demotionRelease{}
 	p.demotionReleases[peer] = release
-	release.stop = p.after(d, func() {
+	release.timer = time.AfterFunc(d, func() {
 		p.endChainsyncDemotion(peer, release)
 	})
 }
@@ -1318,7 +1562,7 @@ func (p *PeerGovernor) endChainsyncDemotion(
 // called with p.mu held.
 func (p *PeerGovernor) stopDemotionReleasesLocked() {
 	for _, release := range p.demotionReleases {
-		release.stop()
+		release.timer.Stop()
 	}
 	p.demotionReleases = nil
 }
@@ -1451,6 +1695,28 @@ func chainSelectionState(
 		priority: priority,
 		ok:       true,
 	}
+}
+
+// appendAttachSelectionEventsLocked is appendChainSelectionEventsLocked for a
+// connection just attached to peer. When oldConn is a record under the same
+// ConnectionId, the connection it describes has already left the connection
+// manager, and the node removed its chain selector state before the new
+// connection could register under that id. The selector holds nothing to
+// diff against, so the full state is restated.
+func (p *PeerGovernor) appendAttachSelectionEventsLocked(
+	events []pendingEvent,
+	oldBootstrapExited bool,
+	oldSource PeerSource,
+	oldConn *PeerConnection,
+	peer *Peer,
+) []pendingEvent {
+	if oldConn != nil && peer != nil && peer.Connection != nil &&
+		sameConnectionId(oldConn.Id, peer.Connection.Id) {
+		oldConn = nil
+	}
+	return p.appendChainSelectionEventsLocked(
+		events, oldBootstrapExited, oldSource, oldConn, peer,
+	)
 }
 
 func (p *PeerGovernor) appendChainSelectionEventsLocked(

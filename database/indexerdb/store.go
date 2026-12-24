@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 )
@@ -51,7 +52,9 @@ func (t Tip) encode() string {
 		hex.EncodeToString(t.Hash)
 }
 
-func decodeTip(s string) (Tip, error) {
+// DecodeTip parses the value stored under TipSyncKey. An empty value is the
+// zero Tip.
+func DecodeTip(s string) (Tip, error) {
 	if s == "" {
 		return Tip{}, nil
 	}
@@ -189,7 +192,7 @@ func (s *Store) Checkpoints(txn *database.Txn) ([]Tip, error) {
 		if err != nil {
 			return nil, err
 		}
-		tip, err := decodeTip(v)
+		tip, err := DecodeTip(v)
 		if err != nil {
 			return nil, err
 		}
@@ -274,7 +277,7 @@ func (s *Store) Tip(txn *database.Txn) (Tip, error) {
 	if err != nil {
 		return Tip{}, err
 	}
-	return decodeTip(v)
+	return DecodeTip(v)
 }
 
 // SetTip records tip. Call it inside the transaction that writes the rows tip
@@ -307,7 +310,18 @@ func (s *Store) SetTip(tip Tip, txn *database.Txn) error {
 // ledger's durable tip block number. The IndexerDB is built by replaying every
 // block from genesis, so a history endpoint answers from any tip and a
 // current-state endpoint once the tip is within the lag bound of the ledger's.
+// Neither answers while a deferred-index cycle is open: the replay runs with
+// the secondary indexes the endpoints' queries use dropped, and the rebuild
+// restores them.
 func (s *Store) Ready(kind Kind, ledgerBlockNumber uint64) (bool, error) {
+	if s.db != nil {
+		if mgr, ok := s.db.Metadata().(metadata.DeferredIndexManager); ok {
+			pending, err := mgr.HasDeferredIndexesPending()
+			if err != nil || pending {
+				return false, err
+			}
+		}
+	}
 	tip, err := s.Tip(nil)
 	if err != nil {
 		return false, err

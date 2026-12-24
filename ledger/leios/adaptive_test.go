@@ -26,12 +26,14 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/dingo/chain"
+	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger/babbage"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
@@ -42,9 +44,21 @@ import (
 func plus(a, b float64) float64  { return a + b }
 func times(a, b float64) float64 { return a * b }
 
+func testAdaptiveEbConfig() AdaptiveEbConfig {
+	node := &cardano.CardanoNodeConfig{
+		LeiosAdaptiveEndorsements: &cardano.LeiosAdaptiveEndorsements{},
+	}
+	decrease, increase, minScale, _ := node.LeiosAdaptiveEndorsementsSettings()
+	return AdaptiveEbConfig{
+		Decrease: decrease,
+		Increase: increase,
+		MinScale: minScale,
+	}
+}
+
 func TestStepAdaptiveEb(t *testing.T) {
 	t.Parallel()
-	cfg := DefaultAdaptiveEbConfig()
+	cfg := testAdaptiveEbConfig()
 	for _, tc := range []struct {
 		name   string
 		missed bool
@@ -71,7 +85,7 @@ func TestStepAdaptiveEb(t *testing.T) {
 // rounding, as the reference's own properties state.
 func TestStepAdaptiveEbSequences(t *testing.T) {
 	t.Parallel()
-	cfg := DefaultAdaptiveEbConfig()
+	cfg := testAdaptiveEbConfig()
 
 	scale := 1.0
 	for range 100 {
@@ -163,13 +177,15 @@ const (
 )
 
 type adaptiveFixture struct {
-	c         *AdaptiveEbController
-	votes     *fakeAnnouncementVotes
-	caughtUp  atomic.Bool
-	gapErr    error
-	announced map[byte]lcommon.Blake2b256
-	logs      *bytes.Buffer
-	tip       atomic.Pointer[ocommon.Point]
+	t        *testing.T
+	c        *AdaptiveEbController
+	bus      *event.EventBus
+	votes    *fakeAnnouncementVotes
+	caughtUp atomic.Bool
+	gapErr   error
+	blocks   map[byte]chain.ChainBlockEvent
+	logs     *bytes.Buffer
+	tip      atomic.Pointer[ocommon.Point]
 }
 
 // chainTip is the tip of the fixture's chain: the block of the most recent
@@ -186,52 +202,38 @@ func (f *adaptiveFixture) setTip(point ocommon.Point) {
 }
 
 // publish moves the tip to the block and publishes its update on the bus.
-func (f *adaptiveFixture) publish(
-	bus *event.EventBus,
-	evt chain.ChainBlockEvent,
-) {
+func (f *adaptiveFixture) publish(evt chain.ChainBlockEvent) {
 	f.setTip(evt.Point)
-	bus.Publish(chain.ChainUpdateEventType,
+	f.bus.Publish(chain.ChainUpdateEventType,
 		event.NewEvent(chain.ChainUpdateEventType, evt))
 }
 
 func newAdaptiveFixture(t *testing.T) *adaptiveFixture {
 	t.Helper()
 	f := &adaptiveFixture{
+		t:   t,
+		bus: event.NewEventBus(nil, nil),
 		votes: &fakeAnnouncementVotes{
 			votes: make(map[lcommon.Blake2b256]AnnouncementVotes),
 		},
-		announced: make(map[byte]lcommon.Blake2b256),
-		logs:      &bytes.Buffer{},
+		blocks: make(map[byte]chain.ChainBlockEvent),
+		logs:   &bytes.Buffer{},
 	}
 	f.caughtUp.Store(true)
-	// The bus is only used by the Start test.
-	bus := event.NewEventBus(nil, nil)
-	t.Cleanup(bus.Close)
+	t.Cleanup(f.bus.Close)
 	c, err := NewAdaptiveEbController(AdaptiveEbControllerConfig{
 		Logger: slog.New(slog.NewJSONHandler(
 			f.logs,
 			&slog.HandlerOptions{Level: slog.LevelDebug},
 		)),
-		EventBus: bus,
-		Config:   DefaultAdaptiveEbConfig(),
+		EventBus: f.bus,
+		Config:   testAdaptiveEbConfig(),
 		Votes:    f.votes,
 		CertificationGap: func(uint64) (uint64, error) {
 			return certificationGap, f.gapErr
 		},
 		CaughtUp: f.caughtUp.Load,
 		ChainTip: f.chainTip,
-		inspect: func(evt chain.ChainBlockEvent) (adaptiveBlock, bool) {
-			b := adaptiveBlock{
-				hash:     lcommon.NewBlake2b256(evt.Point.Hash),
-				prevHash: lcommon.NewBlake2b256(evt.Block.PrevHash),
-				slot:     evt.Point.Slot,
-			}
-			if eb, ok := f.announced[evt.Point.Hash[0]]; ok {
-				b.announced = &eb
-			}
-			return b, true
-		},
 	})
 	require.NoError(t, err)
 	f.c = c
@@ -242,15 +244,37 @@ func blockHash(n byte) lcommon.Blake2b256 {
 	return lcommon.NewBlake2b256(bytes.Repeat([]byte{n}, 32))
 }
 
-func blockEvent(n, prev byte, slot uint64) chain.ChainBlockEvent {
-	return chain.ChainBlockEvent{
-		Point: ocommon.Point{Slot: slot, Hash: bytes.Repeat([]byte{n}, 32)},
-		Block: models.Block{
-			Hash:     bytes.Repeat([]byte{n}, 32),
-			PrevHash: bytes.Repeat([]byte{prev}, 32),
-			Slot:     slot,
-		},
+// block builds a wire block whose parent is identified by the fixture's label.
+func (f *adaptiveFixture) block(
+	n, prev byte,
+	slot uint64,
+	announces bool,
+) chain.ChainBlockEvent {
+	f.t.Helper()
+	var parent lcommon.Blake2b256
+	if prev != 0 {
+		parent = f.hash(prev)
 	}
+	var announcement []byte
+	if announces {
+		var err error
+		announcement, err = cbor.Encode(
+			[]any{blockHash(100 + n).Bytes(), uint64(4096)},
+		)
+		require.NoError(f.t, err)
+	}
+	evt := chainEventOf(
+		dijkstraRankingBlock(f.t, uint64(n), slot, parent, announcement),
+	)
+	f.blocks[n] = evt
+	return evt
+}
+
+func (f *adaptiveFixture) hash(n byte) lcommon.Blake2b256 {
+	f.t.Helper()
+	evt, ok := f.blocks[n]
+	require.True(f.t, ok, "missing fixture block %d", n)
+	return lcommon.NewBlake2b256(evt.Point.Hash)
 }
 
 func (f *adaptiveFixture) apply(data any) {
@@ -263,15 +287,16 @@ func (f *adaptiveFixture) apply(data any) {
 // announce adds block n at slot, extending prev, announcing an endorser
 // block.
 func (f *adaptiveFixture) announce(n, prev byte, slot uint64) {
-	f.announced[n] = blockHash(100 + n)
-	f.apply(blockEvent(n, prev, slot))
+	f.t.Helper()
+	f.apply(f.block(n, prev, slot, true))
 }
 
 // sample adds the block that follows an announcing block n and with it
 // samples the announcement.
 func (f *adaptiveFixture) sample(n, prev byte, slot uint64, stake uint64) {
-	f.votes.set(blockHash(prev), stake)
-	f.apply(blockEvent(n, prev, slot))
+	f.t.Helper()
+	f.votes.set(f.hash(prev), stake)
+	f.apply(f.block(n, prev, slot, false))
 }
 
 func TestAdaptiveEbControllerStartsWithTheWholeCapacity(t *testing.T) {
@@ -292,8 +317,8 @@ func TestAdaptiveEbControllerCutsOnAMissedQuorum(t *testing.T) {
 	require.Equal(t, times(0.8, 0.8), f.c.Scale())
 
 	require.Equal(t, []adaptiveVotesCall{
-		{slot: 100, rbHash: blockHash(1), ebHash: blockHash(101)},
-		{slot: 200, rbHash: blockHash(3), ebHash: blockHash(103)},
+		{slot: 100, rbHash: f.hash(1), ebHash: blockHash(101)},
+		{slot: 200, rbHash: f.hash(3), ebHash: blockHash(103)},
 	}, f.votes.calls, "the votes are read for the announcing block")
 }
 
@@ -367,14 +392,15 @@ func TestAdaptiveEbControllerSamplesOnlyTheNextBlock(t *testing.T) {
 
 	// The announcing block is not the one the next block extends.
 	f.announce(1, 0, 100)
-	f.votes.set(blockHash(1), missedStake)
-	f.apply(blockEvent(2, 9, 100+certificationGap))
+	f.votes.set(f.hash(1), missedStake)
+	f.block(9, 0, 90, false)
+	f.apply(f.block(2, 9, 100+certificationGap, false))
 	require.Equal(t, 1.0, f.c.Scale())
 	require.Zero(t, f.votes.callCount())
 
 	// A block that announced nothing has nothing to sample.
-	f.apply(blockEvent(3, 2, 200))
-	f.apply(blockEvent(4, 3, 300))
+	f.apply(f.block(3, 2, 200, false))
+	f.apply(f.block(4, 3, 300, false))
 	require.Equal(t, 1.0, f.c.Scale())
 	require.Zero(t, f.votes.callCount())
 
@@ -382,9 +408,33 @@ func TestAdaptiveEbControllerSamplesOnlyTheNextBlock(t *testing.T) {
 	f.announce(5, 4, 400)
 	f.sample(6, 5, 400+certificationGap, missedStake)
 	require.Equal(t, 0.8, f.c.Scale())
-	f.apply(blockEvent(7, 6, 500))
+	f.apply(f.block(7, 6, 500, false))
 	require.Equal(t, 0.8, f.c.Scale())
 	require.Equal(t, 1, f.votes.callCount())
+}
+
+func TestAdaptiveEbControllerForgetsThePredecessorAfterADecodeError(
+	t *testing.T,
+) {
+	t.Parallel()
+	f := newAdaptiveFixture(t)
+	f.announce(1, 0, 100)
+	f.votes.set(f.hash(1), missedStake)
+
+	corrupt := f.block(2, 1, 105, false)
+	corrupt.Block.Cbor = []byte{0xff}
+	f.apply(corrupt)
+
+	// A block that extends the last decodable announcement must not sample
+	// it across the unreadable block.
+	f.apply(f.block(3, 1, 100+certificationGap, false))
+	require.Zero(t, f.votes.callCount())
+	require.Equal(t, 1.0, f.c.Scale())
+
+	f.announce(4, 3, 200)
+	f.sample(5, 4, 200+certificationGap, missedStake)
+	require.Equal(t, 1, f.votes.callCount())
+	require.Equal(t, 0.8, f.c.Scale())
 }
 
 func TestAdaptiveEbControllerRollbackSamplesNothingAndKeepsTheScale(
@@ -398,14 +448,14 @@ func TestAdaptiveEbControllerRollbackSamplesNothingAndKeepsTheScale(
 
 	f.announce(3, 2, 200)
 	f.apply(chain.ChainRollbackEvent{
-		Point: ocommon.Point{Slot: 150, Hash: bytes.Repeat([]byte{2}, 32)},
+		Point: f.blocks[2].Point,
 	})
 	require.Equal(t, 0.8, f.c.Scale(), "a rollback does not rewind the scale")
 
 	// The replacement block extends the rollback point, not the announcing
 	// block that was abandoned.
-	f.votes.set(blockHash(3), missedStake)
-	f.apply(blockEvent(4, 2, 200+certificationGap))
+	f.votes.set(f.hash(3), missedStake)
+	f.apply(f.block(4, 2, 200+certificationGap, false))
 	require.Equal(t, 0.8, f.c.Scale())
 	require.Equal(t, 1, f.votes.callCount())
 
@@ -421,24 +471,24 @@ func TestAdaptiveEbControllerQuorumAtExactlyTheThreshold(t *testing.T) {
 	f := newAdaptiveFixture(t)
 	f.announce(1, 0, 100)
 	f.votes.mu.Lock()
-	f.votes.votes[blockHash(1)] = AnnouncementVotes{
+	f.votes.votes[f.hash(1)] = AnnouncementVotes{
 		VerifiedStake:    50,
 		TotalActiveStake: 100,
 		Threshold:        big.NewRat(1, 2),
 	}
 	f.votes.mu.Unlock()
-	f.apply(blockEvent(2, 1, 100+certificationGap))
+	f.apply(f.block(2, 1, 100+certificationGap, false))
 	require.Equal(t, 1.0, f.c.Scale(), "half of the stake meets one half")
 
 	f.announce(3, 2, 200)
 	f.votes.mu.Lock()
-	f.votes.votes[blockHash(3)] = AnnouncementVotes{
+	f.votes.votes[f.hash(3)] = AnnouncementVotes{
 		VerifiedStake:    49,
 		TotalActiveStake: 100,
 		Threshold:        big.NewRat(1, 2),
 	}
 	f.votes.mu.Unlock()
-	f.apply(blockEvent(4, 3, 200+certificationGap))
+	f.apply(f.block(4, 3, 200+certificationGap, false))
 	require.Equal(t, 0.8, f.c.Scale())
 }
 
@@ -488,9 +538,9 @@ func TestAdaptiveEbControllerUnknownOutcomeIsNotASample(t *testing.T) {
 
 	f.announce(9, 8, 500)
 	f.votes.mu.Lock()
-	f.votes.votes[blockHash(9)] = AnnouncementVotes{VerifiedStake: 10}
+	f.votes.votes[f.hash(9)] = AnnouncementVotes{VerifiedStake: 10}
 	f.votes.mu.Unlock()
-	f.apply(blockEvent(10, 9, 500+certificationGap))
+	f.apply(f.block(10, 9, 500+certificationGap, false))
 	require.Equal(t, plus(0.8, 0.02), f.c.Scale(), "no threshold: unknown")
 }
 
@@ -529,34 +579,21 @@ func TestAdaptiveEbControllerLogsEachSample(t *testing.T) {
 func TestAdaptiveEbControllerFollowsChainUpdates(t *testing.T) {
 	t.Parallel()
 	f := newAdaptiveFixture(t)
-	bus := event.NewEventBus(nil, nil)
-	t.Cleanup(bus.Close)
 	f.votes.queried = make(chan adaptiveVotesCall, 4)
-	c, err := NewAdaptiveEbController(AdaptiveEbControllerConfig{
-		EventBus: bus,
-		Config:   DefaultAdaptiveEbConfig(),
-		Votes:    f.votes,
-		CertificationGap: func(uint64) (uint64, error) {
-			return certificationGap, nil
-		},
-		CaughtUp: func() bool { return true },
-		ChainTip: f.chainTip,
-		inspect:  f.c.inspect,
-	})
-	require.NoError(t, err)
+	c := f.c
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	require.NoError(t, c.Start(ctx))
 	t.Cleanup(func() { _ = c.Stop() })
 
-	f.announced[1] = blockHash(101)
-	f.votes.set(blockHash(1), missedStake)
-	f.publish(bus, blockEvent(1, 0, 100))
-	f.publish(bus, blockEvent(2, 1, 100+certificationGap))
+	announcer := f.block(1, 0, 100, true)
+	f.votes.set(f.hash(1), missedStake)
+	f.publish(announcer)
+	f.publish(f.block(2, 1, 100+certificationGap, false))
 
 	call := testutil.RequireReceive(t, f.votes.queried, 5*time.Second,
 		"the announcement's votes are read")
-	require.Equal(t, blockHash(1), call.rbHash)
+	require.Equal(t, f.hash(1), call.rbHash)
 	require.Eventually(t, func() bool { return c.Scale() == 0.8 },
 		5*time.Second, time.Millisecond)
 
@@ -574,31 +611,17 @@ func TestAdaptiveEbControllerFollowsChainUpdates(t *testing.T) {
 func TestAdaptiveEbControllerClosedSubscriptionResetsAndStops(t *testing.T) {
 	t.Parallel()
 	f := newAdaptiveFixture(t)
-	bus := event.NewEventBus(nil, nil)
-	t.Cleanup(bus.Close)
 	f.votes.queried = make(chan adaptiveVotesCall, 4)
-	c, err := NewAdaptiveEbController(AdaptiveEbControllerConfig{
-		Logger:   slog.New(slog.NewJSONHandler(f.logs, nil)),
-		EventBus: bus,
-		Config:   DefaultAdaptiveEbConfig(),
-		Votes:    f.votes,
-		CertificationGap: func(uint64) (uint64, error) {
-			return certificationGap, nil
-		},
-		CaughtUp: func() bool { return true },
-		ChainTip: f.chainTip,
-		inspect:  f.c.inspect,
-	})
-	require.NoError(t, err)
+	c := f.c
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	require.NoError(t, c.Start(ctx))
 	t.Cleanup(func() { _ = c.Stop() })
 
-	f.announced[1] = blockHash(101)
-	f.votes.set(blockHash(1), missedStake)
-	f.publish(bus, blockEvent(1, 0, 100))
-	f.publish(bus, blockEvent(2, 1, 100+certificationGap))
+	announcer := f.block(1, 0, 100, true)
+	f.votes.set(f.hash(1), missedStake)
+	f.publish(announcer)
+	f.publish(f.block(2, 1, 100+certificationGap, false))
 	testutil.RequireReceive(t, f.votes.queried, 5*time.Second,
 		"the announcement's votes are read")
 	require.Eventually(t, func() bool { return c.Scale() == 0.8 },
@@ -607,76 +630,32 @@ func TestAdaptiveEbControllerClosedSubscriptionResetsAndStops(t *testing.T) {
 	c.mu.Lock()
 	subID := c.subID
 	c.mu.Unlock()
-	bus.Unsubscribe(chain.ChainUpdateEventType, subID)
+	f.bus.Unsubscribe(chain.ChainUpdateEventType, subID)
 	require.Eventually(t, func() bool { return c.Scale() == 1.0 },
 		5*time.Second, time.Millisecond,
 		"a controller that follows nothing forges with the whole capacity")
 	require.Contains(t, f.logs.String(), "subscription closed")
 
-	f.announced[3] = blockHash(103)
-	f.votes.set(blockHash(3), missedStake)
+	announcer = f.block(3, 2, 300, true)
+	f.votes.set(f.hash(3), missedStake)
 	require.NoError(t, c.Start(ctx))
-	f.publish(bus, blockEvent(3, 2, 300))
-	f.publish(bus, blockEvent(4, 3, 300+certificationGap))
+	f.publish(announcer)
+	f.publish(f.block(4, 3, 300+certificationGap, false))
 	require.Eventually(t, func() bool { return c.Scale() == 0.8 },
 		5*time.Second, time.Millisecond,
 		"the restarted controller follows the chain again")
 }
 
-// adaptiveTestHeader is a header with the identity the controller reads.
-type adaptiveTestHeader struct {
-	lcommon.BlockHeader
-	hash, prev lcommon.Blake2b256
-	slot       uint64
-	eb         *lcommon.Blake2b256
-}
-
-func (h adaptiveTestHeader) Hash() lcommon.Blake2b256     { return h.hash }
-func (h adaptiveTestHeader) PrevHash() lcommon.Blake2b256 { return h.prev }
-func (h adaptiveTestHeader) SlotNumber() uint64           { return h.slot }
-
-type adaptiveTestAnnouncingHeader struct{ adaptiveTestHeader }
-
-func (h adaptiveTestAnnouncingHeader) LeiosAnnouncement() (
-	lcommon.Blake2b256,
-	uint64,
-	bool,
-) {
-	return *h.eb, 1234, h.eb != nil
-}
-
-type adaptiveTestBlock struct {
-	lcommon.Block
-	header lcommon.BlockHeader
-}
-
-func (b adaptiveTestBlock) Header() lcommon.BlockHeader { return b.header }
-
-// The controller reads a block's identity and its announcement off the
-// header, in the shape the vote manager reads announcements.
-func TestAdaptiveBlockOf(t *testing.T) {
+func TestInspectChainBlockReadsHeaderWithoutLeios(t *testing.T) {
 	t.Parallel()
-	eb := blockHash(9)
-	base := adaptiveTestHeader{hash: blockHash(1), prev: blockHash(2), slot: 77}
-
-	plain := adaptiveBlockOf(adaptiveTestBlock{header: base})
+	raw := testutil.BuildDecodableConwayBlockBytes(t, 77, 1)
+	block, err := conway.NewConwayBlockFromCbor(raw)
+	require.NoError(t, err)
+	got, ok := inspectChainBlock(chainEventOf(block))
+	require.True(t, ok)
 	require.Equal(t, adaptiveBlock{
-		hash: blockHash(1), prevHash: blockHash(2), slot: 77,
-	}, plain)
-
-	base.eb = &eb
-	announcing := adaptiveBlockOf(adaptiveTestBlock{
-		header: adaptiveTestAnnouncingHeader{base},
-	})
-	require.NotNil(t, announcing.announced)
-	require.Equal(t, eb, *announcing.announced)
-	require.Equal(t, blockHash(2), announcing.prevHash)
-	require.Equal(t, uint64(77), announcing.slot)
-
-	// A header without an announcement in its extension announces nothing.
-	require.Nil(t, adaptiveBlockOf(adaptiveTestBlock{
-		header: adaptiveTestHeader{hash: blockHash(1)},
-	}).announced)
+		hash: block.Hash(), prevHash: block.PrevHash(), slot: 77,
+	}, got)
 }
 
 // dijkstraRankingBlock encodes a Dijkstra ranking block whose header carries
@@ -731,7 +710,7 @@ func dijkstraRankingBlock(
 	return decoded
 }
 
-func chainEventOf(block *dijkstra.DijkstraBlock) chain.ChainBlockEvent {
+func chainEventOf(block lcommon.Block) chain.ChainBlockEvent {
 	return chain.ChainBlockEvent{
 		Point: ocommon.Point{
 			Slot: block.SlotNumber(),
@@ -748,7 +727,7 @@ func chainEventOf(block *dijkstra.DijkstraBlock) chain.ChainBlockEvent {
 	}
 }
 
-// The default decoder reads a real Dijkstra block as the node stores it: its
+// The block decoder reads a Dijkstra block as the node stores it: its
 // identity, and the endorser block its header announces.
 func TestInspectChainBlockReadsDijkstraAnnouncement(t *testing.T) {
 	t.Parallel()
@@ -776,7 +755,7 @@ func TestInspectChainBlockReadsDijkstraAnnouncement(t *testing.T) {
 	require.False(t, ok, "a block that does not decode is not a block")
 }
 
-// A controller on the default decoder samples the announcement of a real
+// The controller samples the announcement of a serialized
 // Dijkstra block when the block that extends it arrives.
 func TestAdaptiveEbControllerSamplesRealDijkstraBlocks(t *testing.T) {
 	t.Parallel()
@@ -785,7 +764,7 @@ func TestAdaptiveEbControllerSamplesRealDijkstraBlocks(t *testing.T) {
 	t.Cleanup(bus.Close)
 	c, err := NewAdaptiveEbController(AdaptiveEbControllerConfig{
 		EventBus: bus,
-		Config:   DefaultAdaptiveEbConfig(),
+		Config:   testAdaptiveEbConfig(),
 		Votes:    f.votes,
 		CertificationGap: func(uint64) (uint64, error) {
 			return certificationGap, nil
@@ -825,10 +804,10 @@ func TestAdaptiveEbControllerSamplesOnlyTheChainTip(t *testing.T) {
 	t.Parallel()
 	f := newAdaptiveFixture(t)
 	f.announce(1, 0, 100)
-	f.votes.set(blockHash(1), missedStake)
-	f.setTip(blockEvent(3, 2, 200).Point)
-	f.c.handleChainUpdate(event.NewEvent(
-		chain.ChainUpdateEventType, blockEvent(2, 1, 100+certificationGap)))
+	f.votes.set(f.hash(1), missedStake)
+	queued := f.block(2, 1, 100+certificationGap, false)
+	f.setTip(f.block(3, 2, 200, false).Point)
+	f.c.handleChainUpdate(event.NewEvent(chain.ChainUpdateEventType, queued))
 	require.Equal(t, 1.0, f.c.Scale())
 	require.Zero(t, f.votes.callCount())
 
@@ -842,27 +821,14 @@ func TestAdaptiveEbControllerSamplesOnlyTheChainTip(t *testing.T) {
 func TestAdaptiveEbControllerConcurrentStopWaitsForTheLoop(t *testing.T) {
 	t.Parallel()
 	f := newAdaptiveFixture(t)
-	bus := event.NewEventBus(nil, nil)
-	t.Cleanup(bus.Close)
 	f.votes.queried = make(chan adaptiveVotesCall)
-	c, err := NewAdaptiveEbController(AdaptiveEbControllerConfig{
-		EventBus: bus,
-		Config:   DefaultAdaptiveEbConfig(),
-		Votes:    f.votes,
-		CertificationGap: func(uint64) (uint64, error) {
-			return certificationGap, nil
-		},
-		CaughtUp: func() bool { return true },
-		ChainTip: f.chainTip,
-		inspect:  f.c.inspect,
-	})
-	require.NoError(t, err)
+	c := f.c
 	require.NoError(t, c.Start(t.Context()))
 
-	f.announced[1] = blockHash(101)
-	f.votes.set(blockHash(1), missedStake)
-	f.publish(bus, blockEvent(1, 0, 100))
-	f.publish(bus, blockEvent(2, 1, 100+certificationGap))
+	announcer := f.block(1, 0, 100, true)
+	f.votes.set(f.hash(1), missedStake)
+	f.publish(announcer)
+	f.publish(f.block(2, 1, 100+certificationGap, false))
 	// The loop is now blocked inside the vote query until it is received.
 	require.Eventually(t, func() bool { return f.votes.callCount() == 1 },
 		5*time.Second, time.Millisecond)

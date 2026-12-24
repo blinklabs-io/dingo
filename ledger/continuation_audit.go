@@ -15,6 +15,7 @@
 package ledger
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -35,7 +36,7 @@ import (
 //
 // Cost and gating. A full per-input producer probe on every fetched body would
 // add a database round trip per input to the steady-state blockfetch path, so
-// the audit is armed only by a local rollback (rollbackChainAndStateDeferred and the
+// the audit is armed only by a local rollback (rollbackChainAndStateDeferredDepthIf and the
 // replay-recovery rewind) and then runs for a bounded number of blocks. That is
 // exactly the fork-churn / recovery regime where the splice appears.
 //
@@ -545,17 +546,6 @@ func (ls *LedgerState) disarmContinuationAuditUnverified(
 	)
 }
 
-// continuationAuditOnPrimaryChain is the primary-chain membership read every
-// audit decision about a producer rests on. See primaryChainContainsPoint.
-func (ls *LedgerState) continuationAuditOnPrimaryChain(ctx context.Context,
-	point ocommon.Point,
-) (bool, error) {
-	if ls.continuationAuditContainsPoint != nil {
-		return ls.continuationAuditContainsPoint(point)
-	}
-	return ls.primaryChainContainsPoint(ctx, point)
-}
-
 // carryForwardWindow moves what prior knows about blocks this rollback did not
 // truncate into next, and carries nothing when prior's fork point is no longer
 // on the primary chain. See armContinuationAudit for why those two conditions
@@ -592,7 +582,7 @@ func (ls *LedgerState) carryForwardWindow(ctx context.Context,
 	next *continuationAuditWindow,
 	point ocommon.Point,
 ) error {
-	onChain, err := ls.continuationAuditOnPrimaryChain(ctx, prior.forkPoint)
+	onChain, err := ls.primaryChainContainsPoint(ctx, prior.forkPoint)
 	if err != nil {
 		return err
 	}
@@ -667,6 +657,7 @@ func (ls *LedgerState) auditContinuationBlock(
 	inputsAudited := 0
 	endorserBudget := continuationAuditMaxEndorserBlocksPerBlock
 	for _, tx := range txs {
+		var spenderApplied, spenderChecked bool
 		for _, input := range collectReferencedInputs(tx) {
 			if inputsAudited >= continuationAuditMaxInputsPerBlock {
 				return
@@ -702,6 +693,34 @@ func (ls *LedgerState) auditContinuationBlock(
 				resolved = window.hasProducer(
 					string(input.Id().Bytes()),
 				)
+			}
+			// The ledger pipeline wakes on chain insertion, not on the
+			// audit, so it can apply this block before the probe above
+			// runs. The spent output is then consumed, and a producer that
+			// predates the imported ledger state has no transaction record
+			// either. A spender the ledger applied in this block under strict
+			// UTxO validation is not evidence of a missing producer: the
+			// ledger found the input when it applied it.
+			if !resolved {
+				if !spenderChecked {
+					var spenderErr error
+					spenderApplied, spenderErr = ls.continuationSpenderApplied(
+						tx,
+						e.Point,
+					)
+					if spenderErr != nil {
+						ls.config.Logger.Debug(
+							"cross-fork continuation audit could not resolve spender",
+							"component", "ledger",
+							"error", spenderErr,
+							"slot", e.Point.Slot,
+							"tx_hash", tx.Hash().String(),
+						)
+						continue
+					}
+					spenderChecked = true
+				}
+				resolved = spenderApplied
 			}
 			if resolved {
 				ls.countContinuationAuditOutcome(
@@ -807,7 +826,7 @@ func (ls *LedgerState) recordLateProducers(
 	window *continuationAuditWindow,
 	e BlockfetchEvent,
 ) {
-	onChain, err := ls.continuationAuditOnPrimaryChain(ls.lifecycleContext(), e.Point)
+	onChain, err := ls.primaryChainContainsPoint(ls.lifecycleContext(), e.Point)
 	if err != nil {
 		ls.continuationAuditMutex.Lock()
 		defer ls.continuationAuditMutex.Unlock()
@@ -878,7 +897,7 @@ func (ls *LedgerState) commitContinuationAuditBody(
 		return false
 	}
 	if published != window {
-		onChain, err := ls.continuationAuditOnPrimaryChain(ls.lifecycleContext(), e.Point)
+		onChain, err := ls.primaryChainContainsPoint(ls.lifecycleContext(), e.Point)
 		switch {
 		case err != nil:
 			ls.disarmContinuationAuditUnverified(e.Point, err)
@@ -945,6 +964,30 @@ func (ls *LedgerState) continuationInputHasProducer(
 		return false, err
 	}
 	return producerTx != nil, nil
+}
+
+// continuationSpenderApplied reports whether the ledger applied tx in the block
+// at point, as the transaction index records it, while strict UTxO validation
+// was on. The read sees the same committed batches the UTxO probe sees, so a
+// spend visible in one is visible in the other. Without strict UTxO validation
+// the ledger skips an input it cannot find, so applying the spender proves
+// nothing about its inputs.
+func (ls *LedgerState) continuationSpenderApplied(
+	tx lcommon.Transaction,
+	point ocommon.Point,
+) (bool, error) {
+	if !ls.db.Config().StrictUtxoValidation {
+		return false, nil
+	}
+	applied, err := ls.ledgerDB().GetTransactionByHash(
+		ls.lifecycleContext(),
+		tx.Hash().Bytes(),
+		nil,
+	)
+	if err != nil {
+		return false, err
+	}
+	return applied != nil && bytes.Equal(applied.BlockHash, point.Hash), nil
 }
 
 // recordContinuationAuditProducers adds producer transaction ids to the

@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/blinklabs-io/dingo/database"
@@ -31,6 +32,7 @@ import (
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
+	"github.com/blinklabs-io/gouroboros/ledger/byron"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -39,8 +41,8 @@ import (
 )
 
 // forkCandidate is a preferred peer suffix whose bodies are fetched while the
-// selected primary chain remains untouched. It is guarded by
-// chainsyncBlockfetchMutex.
+// selected primary chain remains untouched. chainsyncBlockfetchMutex guards
+// the candidate until its completed fetch is handed to the worker.
 type forkCandidate struct {
 	connection ouroboros.ConnectionId
 	ancestor   ocommon.Point
@@ -55,6 +57,7 @@ type forkCandidate struct {
 	requestID uint64
 	timer     *time.Timer
 	err       error
+	discarded atomic.Bool
 }
 
 type forkCandidateValidationContextKey struct{}
@@ -168,6 +171,7 @@ func (ls *LedgerState) startForkCandidateValidation(
 		ls.activeBlockfetchConnId = ouroboros.ConnectionId{}
 	}
 	ls.forkCandidate = candidate
+	ls.recordForkCandidateBodySizes(path)
 	if err := ls.waitForBlockfetchRequestLockedWithSignal(connection, nil); err != nil {
 		ls.forkCandidate = nil
 		return err
@@ -228,6 +232,20 @@ func (ls *LedgerState) discardForkCandidateLocked() {
 	ls.forkCandidate = nil
 }
 
+// discardForkCandidateWorkersLocked invalidates completed fetches that are
+// still being validated. A nil connection discards every worker. The caller
+// holds chainsyncMutex and chainsyncBlockfetchMutex.
+func (ls *LedgerState) discardForkCandidateWorkersLocked(
+	connection *ouroboros.ConnectionId,
+) {
+	for candidate := range ls.forkCandidateWorkers {
+		if connection == nil || sameConnectionId(candidate.connection, *connection) {
+			candidate.discarded.Store(true)
+			delete(ls.forkCandidateWorkers, candidate)
+		}
+	}
+}
+
 // handleForkCandidateBlockfetchEventLocked consumes events for the isolated
 // candidate request. A completed suffix is handed to a worker because full
 // ledger validation owns a database writer and must not block the blockfetch
@@ -279,6 +297,8 @@ func (ls *LedgerState) handleForkCandidateBlockfetchEventLocked(
 	return true
 }
 
+// startForkCandidateWorkerLocked hands the completed fetch to validation.
+// The caller holds chainsyncBlockfetchMutex.
 func (ls *LedgerState) startForkCandidateWorkerLocked(
 	candidate *forkCandidate,
 ) {
@@ -292,10 +312,23 @@ func (ls *LedgerState) startForkCandidateWorkerLocked(
 	}
 	ls.blockfetchContinuationWG.Add(1)
 	ls.blockfetchContinuationMu.Unlock()
+	if ls.forkCandidateWorkers == nil {
+		ls.forkCandidateWorkers = make(map[*forkCandidate]struct{})
+	}
+	ls.forkCandidateWorkers[candidate] = struct{}{}
 	go func() {
 		defer ls.blockfetchContinuationWG.Done()
 		ls.finishForkCandidate(candidate)
+		ls.chainsyncBlockfetchMutex.Lock()
+		delete(ls.forkCandidateWorkers, candidate)
+		ls.chainsyncBlockfetchMutex.Unlock()
 	}()
+}
+
+func (ls *LedgerState) forkCandidateUnavailable(candidate *forkCandidate) bool {
+	return candidate.discarded.Load() ||
+		ls.connectionIngestHeld(candidate.connection) ||
+		!ls.isConnectionLive(candidate.connection)
 }
 
 func (ls *LedgerState) finishForkCandidate(candidate *forkCandidate) {
@@ -308,7 +341,8 @@ func (ls *LedgerState) finishForkCandidate(candidate *forkCandidate) {
 			tracing.End(observation, observationErr)
 		}()
 	}
-	if !ls.headerCryptoVerificationGenerationCurrent(candidate.generation) {
+	if candidate.discarded.Load() ||
+		!ls.headerCryptoVerificationGenerationCurrent(candidate.generation) {
 		return
 	}
 	blocks := make([]gledger.Block, len(candidate.blocks))
@@ -317,6 +351,7 @@ func (ls *LedgerState) finishForkCandidate(candidate *forkCandidate) {
 	}
 	if err := ls.validateForkCandidate(
 		ls.lifecycleContext(), candidate.ancestor, candidate.localTip, blocks,
+		candidate.path,
 	); err != nil {
 		outcome, observationErr = "validation_error", err
 		ls.config.Logger.Warn(
@@ -357,7 +392,8 @@ func (ls *LedgerState) finishForkCandidate(candidate *forkCandidate) {
 	defer pending.flush()
 	ls.chainsyncMutex.Lock()
 	defer ls.chainsyncMutex.Unlock()
-	if !pointMatches(ls.chain.Tip().Point, candidate.localTip.Point) {
+	if ls.forkCandidateUnavailable(candidate) ||
+		!pointMatches(ls.chain.Tip().Point, candidate.localTip.Point) {
 		return
 	}
 	if err := ls.rollbackChainAndStateDeferredIf(
@@ -365,7 +401,8 @@ func (ls *LedgerState) finishForkCandidate(candidate *forkCandidate) {
 		candidate.ancestor,
 		&pending,
 		func() error {
-			if !pointMatches(ls.chain.Tip().Point, candidate.localTip.Point) ||
+			if ls.forkCandidateUnavailable(candidate) ||
+				!pointMatches(ls.chain.Tip().Point, candidate.localTip.Point) ||
 				!ls.headerCryptoVerificationGenerationCurrent(candidate.generation) {
 				return errors.New("validated fork candidate is stale")
 			}
@@ -474,18 +511,20 @@ func (ls *LedgerState) installForkCandidate(
 			return nil, err
 		}
 	}
-	supersededRollback := ls.blockfetchBatchRollbackGeneration
 	supersededChain := ls.blockfetchBatchChainGeneration
+	supersededWithdrawals := ls.blockfetchBatchChainWithdrawals
 	defer func() {
-		ls.blockfetchBatchRollbackGeneration = supersededRollback
 		ls.blockfetchBatchChainGeneration = supersededChain
+		ls.blockfetchBatchChainWithdrawals = supersededWithdrawals
 	}()
-	ls.blockfetchBatchRollbackGeneration = ls.blockfetchRollbackGeneration.Load()
 	ls.blockfetchBatchChainGeneration = ls.chainRollbackGeneration.Load()
-	ls.pendingBlockfetchEvents = append(
-		ls.pendingBlockfetchEvents,
-		candidate.blocks...,
-	)
+	ls.blockfetchBatchChainWithdrawals = ls.chain.BlockWithdrawalGeneration()
+	ls.pendingBlockfetchEvents = slices.Grow(ls.pendingBlockfetchEvents, len(candidate.blocks))
+	for _, block := range candidate.blocks {
+		ls.pendingBlockfetchEvents = append(ls.pendingBlockfetchEvents, pendingBlockfetchEvent{
+			BlockfetchEvent: block,
+		})
+	}
 	if err := ls.flushPendingBlockfetchBlocksDeferred(pending); err != nil {
 		return nil, fmt.Errorf("flush validated fork blocks: %w", err)
 	}
@@ -499,11 +538,13 @@ var errForkCandidateValidationComplete = errors.New(
 // validateForkCandidate validates a suffix against a rollback-only database
 // view rooted at ancestor. Returning the sentinel from the transaction keeps
 // both the honest suffix and the candidate effects out of durable state.
+// path holds the chainsync events of blocks, index for index.
 func (ls *LedgerState) validateForkCandidate(
 	ctx context.Context,
 	ancestor ocommon.Point,
 	localTip ochainsync.Tip,
 	blocks []gledger.Block,
+	path []ChainsyncEvent,
 ) error {
 	if len(blocks) == 0 {
 		return errors.New("fork candidate has no blocks")
@@ -598,10 +639,10 @@ func (ls *LedgerState) validateForkCandidate(
 			candidate.prevEraPParams = prevPParams
 			candidate.syntheticV2CostModelInEffect = synthetic
 			candidate.epochCache = slices.Clone(epochCache)
-			ls.setForkValidationConsensus(txn, &candidate)
+			ls.setValidationConsensus(txn, &candidate)
 		}
 		stageConsensus()
-		for _, block := range blocks {
+		for i, block := range blocks {
 			if block.SlotNumber() >= currentEpoch.StartSlot+
 				uint64(currentEpoch.LengthInSlots) {
 				var transitionErr error
@@ -615,6 +656,29 @@ func (ls *LedgerState) validateForkCandidate(
 				}
 				epochCache = append(epochCache, currentEpoch)
 				stageConsensus()
+			}
+			// Installing the candidate keeps every admission verdict its
+			// headers carry, and a verdict may have been formed against state
+			// the selected chain added after the fork diverged. Check each such
+			// header again against the ledger view of the intersection.
+			if i < len(path) &&
+				path[i].HeaderCryptoVerificationGeneration != 0 &&
+				block.Era().Id != byron.EraIdByron {
+				if err := ls.verifySelectedBlockHeaderStateWithCache(
+					ctx,
+					block,
+					currentEpoch.EpochId,
+					epochCache,
+					currentEpoch.Nonce,
+					ancestor,
+				); err != nil {
+					return fmt.Errorf(
+						"verify candidate header at slot %d "+
+							"against its intersection: %w",
+						block.SlotNumber(),
+						err,
+					)
+				}
 			}
 			point := ocommon.NewPoint(block.SlotNumber(), block.Hash().Bytes())
 			var offsets *database.BlockIngestionResult
@@ -824,10 +888,13 @@ func (ls *LedgerState) tickForkCandidateEpoch(
 }
 
 // restampForkHeaderAfterRollback gives a fork header the authorization
-// generation the rollback published. Candidate validation verified the header
-// against the candidate's own state, which is stronger than re-checking it
-// against the rolled-back state, so the stale verdict is replaced rather than
-// recomputed. A header that carries no verdict stays unstamped.
+// generation the rollback published. A fork header's verdict was formed
+// against its fork-relative nonce and operational-certificate counters and
+// against the ledger view of its intersection with the selected chain, and
+// candidate validation repeats the ledger-view check for every fetched header
+// that carries one. The rollback restores that intersection, so the stale
+// verdict is replaced rather than recomputed. A header that carries no verdict
+// stays unstamped and is verified when its block is applied.
 func (ls *LedgerState) restampForkHeaderAfterRollback(
 	forkEvent ChainsyncEvent,
 ) ChainsyncEvent {
@@ -836,4 +903,36 @@ func (ls *LedgerState) restampForkHeaderAfterRollback(
 	}
 	forkEvent.HeaderCryptoVerificationGeneration = ls.CurrentHeaderCryptoVerificationGeneration()
 	return forkEvent
+}
+
+// recordForkCandidateBodySizes publishes the body size each header on path
+// declares, for DeclaredBodySize. A previous candidate's sizes are replaced,
+// not merged: a size keyed by a header hash stays correct for that hash, so a
+// stale entry would never refuse a valid block, but nothing fetches it again.
+func (ls *LedgerState) recordForkCandidateBodySizes(path []ChainsyncEvent) {
+	sizes := make(map[string]uint64, len(path))
+	for _, event := range path {
+		header := event.BlockHeader
+		if header == nil || header.Era().Id == byron.EraIdByron {
+			continue
+		}
+		sizes[string(event.Point.Hash)] = header.BlockBodySize()
+	}
+	ls.forkCandidateBodySizes.Store(&sizes)
+}
+
+// DeclaredBodySize returns the body size declared by a header whose block
+// this ledger fetches: one queued on the primary chain, or one on the fork
+// candidate whose bodies are being fetched. The header hash commits to that
+// size, so a block under hash with a body of any other size is invalid. It
+// reports false for any other hash and a Byron header, which declares none.
+func (ls *LedgerState) DeclaredBodySize(hash []byte) (uint64, bool) {
+	if size, ok := ls.chain.QueuedHeaderBodySize(hash); ok {
+		return size, true
+	}
+	if sizes := ls.forkCandidateBodySizes.Load(); sizes != nil {
+		size, ok := (*sizes)[string(hash)]
+		return size, ok
+	}
+	return 0, false
 }

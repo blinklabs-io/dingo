@@ -22,7 +22,10 @@ import (
 	"strconv"
 )
 
-const maxSQLiteOverlayInsertRows = 2047
+// MaxSQLiteOverlayInsertRows is the most rows Config.SQLiteOverlayInsertRows
+// accepts: the rows whose bind parameters fit the 32766 a SQLite connection
+// allows.
+const MaxSQLiteOverlayInsertRows = 32766 / overlayUtxoInsertColumns
 
 const sqliteOverlayInsertGuard = `-- name: SQLiteOverlayInsertGuard :one
 SELECT EXISTS (

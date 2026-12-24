@@ -31,6 +31,8 @@ import (
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
+	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
+	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
 )
 
@@ -388,31 +390,25 @@ func TestLeiosApplyPrefixCommitsBeforeLaterClosureArrives(t *testing.T) {
 	done := make(chan struct{})
 	results <- readChainResult{blocks: blocks, done: done}
 	close(results)
-	beforeCommit := make(chan []uint64, 2)
+	committed := make(chan ocommon.Point, len(blocks))
+	observeBlockSourceTipWrites(ls, func(tip ochainsync.Tip, txn ledgerdb.Txn) error {
+		txn.AfterCommit(func() { committed <- tip.Point })
+		return nil
+	})
 	finished := make(chan error, 1)
 	go func() {
 		finished <- ls.processBlocksFromSource(f.ctx, results, blockSourceOptions{
 			trusted: true,
 			gated:   true,
-			beforeCommit: func(_ ledgerdb.Txn, applied []gledger.Block) error {
-				if len(applied) > 0 {
-					slots := make([]uint64, len(applied))
-					for i, block := range applied {
-						slots[i] = block.SlotNumber()
-					}
-					beforeCommit <- slots
-				}
-				return nil
-			},
 		})
 	}()
 	select {
-	case slots := <-beforeCommit:
-		require.Equal(t, []uint64{20, 60, 100}, slots)
+	case point := <-committed:
+		require.Equal(t, blockPoint(blocks[2]), point)
 	case err := <-finished:
 		t.Fatalf("block application ended before its ready prefix: %v", err)
 	case <-time.After(testutil.AsyncWait):
-		t.Fatal("ready prefix never reached the write transaction")
+		t.Fatal("ready prefix never committed")
 	}
 	testutil.WaitForCondition(
 		t,
@@ -423,6 +419,13 @@ func TestLeiosApplyPrefixCommitsBeforeLaterClosureArrives(t *testing.T) {
 	tip, err := ledger.db.GetTip(nil)
 	require.NoError(t, err)
 	require.Equal(t, uint64(100), tip.Point.Slot)
+	nonces, err := ls.blockNoncesInSlotRange(20, tip.Point.Slot+1, nil)
+	require.NoError(t, err)
+	var slots []uint64
+	for _, nonce := range nonces {
+		slots = append(slots, nonce.Slot)
+	}
+	require.Equal(t, []uint64{20, 60, 100}, slots)
 	require.False(t, f.lateAvailable.Load())
 	select {
 	case <-done:
@@ -440,6 +443,9 @@ func TestLeiosApplyPrefixCommitsBeforeLaterClosureArrives(t *testing.T) {
 		),
 	)
 	require.Equal(t, uint64(140), ls.Tip().Point.Slot)
+	require.Equal(t, blockPoint(blocks[3]), testutil.RequireReceive(
+		t, committed, testutil.AsyncWait, "deferred suffix commits separately",
+	))
 	tip, err = ledger.db.GetTip(nil)
 	require.NoError(t, err)
 	require.Equal(t, uint64(140), tip.Point.Slot)
@@ -453,12 +459,12 @@ func TestLeiosApplyPrefixCommitsBeforeLaterClosureArrives(t *testing.T) {
 func TestLeiosApplyPrefixPreservesSourceCommitBoundaries(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name        string
-		gated       bool
-		load        bool
-		wantApplied int32
+		name           string
+		gated          bool
+		load           bool
+		committedSlots []uint64
 	}{
-		{name: "chain_sync", gated: true, wantApplied: 3},
+		{name: "chain_sync", gated: true, committedSlots: []uint64{100}},
 		{name: "trusted_batch"},
 		{name: "immutable_load", load: true},
 	} {
@@ -471,7 +477,11 @@ func TestLeiosApplyPrefixPreservesSourceCommitBoundaries(t *testing.T) {
 			ls.leiosBackfill.fetch = func(context.Context, uint64, []byte) error {
 				return errors.New("test certified closure unavailable")
 			}
-			var applied atomic.Int32
+			var committedSlots []uint64
+			observeBlockSourceTipWrites(ls, func(tip ochainsync.Tip, txn ledgerdb.Txn) error {
+				txn.AfterCommit(func() { committedSlots = append(committedSlots, tip.Point.Slot) })
+				return nil
+			})
 			if tc.load {
 				ls.config.TrustedReplay = true
 				batches := make(chan []gledger.Block, 1)
@@ -486,21 +496,10 @@ func TestLeiosApplyPrefixPreservesSourceCommitBoundaries(t *testing.T) {
 					trusted:   true,
 					gated:     tc.gated,
 					chunkSize: len(blocks),
-					beforeCommit: func(_ ledgerdb.Txn, blocks []gledger.Block) error {
-						applied.Add(int32(len(blocks)))
-						return nil
-					},
 				})
 			}
 			require.ErrorIs(t, err, errCertifiedEndorserBlockUnavailable)
-			if !tc.load {
-				require.Equal(
-					t,
-					tc.wantApplied,
-					applied.Load(),
-					"source commit boundary",
-				)
-			}
+			require.Equal(t, tc.committedSlots, committedSlots, "source commit boundary")
 			tip, err := ledger.db.GetTip(nil)
 			require.NoError(t, err)
 			if tc.gated {

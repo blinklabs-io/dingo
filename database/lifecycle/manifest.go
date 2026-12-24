@@ -89,12 +89,6 @@ type manifestConfig struct {
 	id string
 	// maxPause is consumed only by Snapshot and SnapshotToCloud.
 	maxPause time.Duration
-	// pauseNow, pauseContext, and pauseDeadline are per-call test seams
-	// consumed only by Snapshot. Production callers cannot construct options
-	// that set them.
-	pauseNow      func() time.Time
-	pauseContext  func(context.Context) context.Context
-	pauseDeadline func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 	// catalogReconcile restores provider-backed rows after a damaged local
 	// catalog has been rebuilt.
 	catalogReconcile func(context.Context, string) error
@@ -102,6 +96,21 @@ type manifestConfig struct {
 	utxoSet       UtxoSetBackuper
 	indexerBackup *indexerBackupSource
 }
+
+// SnapshotFormatSCLS is Manifest.Format of an SCLS (CIP-0165) parity export.
+const SnapshotFormatSCLS = "scls"
+
+// SCLSFileName is the export file of an SCLS-format snapshot.
+const SCLSFileName = "utxo.scls"
+
+// ErrManifestUnsupportedFormat is returned for a manifest whose Format is
+// neither empty (native) nor a format this build knows.
+var ErrManifestUnsupportedFormat = errors.New(
+	"manifest declares an unsupported snapshot format",
+)
+
+// IsSCLS reports whether m describes an SCLS-format snapshot.
+func (m Manifest) IsSCLS() bool { return m.Format == SnapshotFormatSCLS }
 
 // UtxoSetBackuper is a live UTxO set that can stream a consistent copy of
 // itself.
@@ -358,10 +367,9 @@ type Manifest struct {
 	CreatedAt time.Time `json:"createdAt"`
 	Trigger   string    `json:"trigger"`
 
-	// Name/Description are operator-supplied labels, set after the fact
-	// via LabelSnapshot (Snapshot itself has no caller-facing label
-	// parameters) — bark's CreateSnapshot RPC is the current writer of
-	// these fields. Both are empty for a snapshot that was never labeled.
+	// Name and Description are operator-supplied labels. SnapshotToCloud
+	// sets them on the local manifest before any upload. Both are empty
+	// for an unlabeled snapshot.
 	Name        string `json:"name,omitempty"`
 	Description string `json:"description,omitempty"`
 
@@ -452,6 +460,15 @@ type Manifest struct {
 	// snapshot of a node that has no LeiosDB, which then carries no such file.
 	LeiosBytes  int64  `json:"leiosBytes,omitempty"`
 	LeiosSHA256 string `json:"leiosSha256,omitempty"`
+
+	// Format names the snapshot representation. Empty is the native format;
+	// SnapshotFormatSCLS is a parity export of the live UTxO set that holds
+	// only SCLSFileName and can never be restored.
+	Format string `json:"format,omitempty"`
+
+	// SCLSBytes/SCLSSHA256 describe SCLSFileName in an SCLS-format snapshot.
+	SCLSBytes  int64  `json:"sclsBytes,omitempty"`
+	SCLSSHA256 string `json:"sclsSha256,omitempty"`
 
 	// Authentication is the hex HMAC-SHA256, under the operator trust key
 	// (WithManifestKey), of the manifest's JSON encoding with Checksum and
@@ -682,16 +699,10 @@ func (m Manifest) CheckCompatibility(
 // direct write to the final path: a direct write truncates any existing
 // file before writing the new content, so an interruption partway
 // through would leave a corrupt, partially-written manifest.json in its
-// place. That matters most for LabelSnapshot, which rewrites the
-// manifest of an already-complete snapshot purely to update its
-// Name/Description — a truncated manifest fails ReadManifest's checksum
-// validation, and catalog scanning (ListSnapshots) treats that
-// identically to "this snapshot doesn't exist," silently disappearing an
-// otherwise perfectly good snapshot from the catalog over what should
-// have been a harmless label update. Renaming a fully-written temp file
-// over the target is atomic on the same filesystem, so a reader always
-// observes either the complete old manifest or the complete new one,
-// never a partial one.
+// place. Labeling rewrites the manifest of an already-complete snapshot.
+// A truncated manifest fails validation and the catalog reports the error
+// and omits the snapshot. An atomic rename on the same filesystem lets
+// readers observe a complete manifest throughout the update.
 func WriteManifest(dir string, m Manifest, opts ...ManifestOption) error {
 	return writeManifest(context.Background(), dir, m, opts...)
 }
@@ -916,6 +927,11 @@ func ParseManifest(data []byte, opts ...ManifestOption) (Manifest, error) {
 			ManifestFormatVersionIndexer,
 		)
 	}
+	if m.Format != "" && m.Format != SnapshotFormatSCLS {
+		return Manifest{}, fmt.Errorf(
+			"%w: %q", ErrManifestUnsupportedFormat, m.Format,
+		)
+	}
 	if err := m.validateIndexerPayload(); err != nil {
 		return Manifest{}, err
 	}
@@ -933,18 +949,8 @@ func ParseManifest(data []byte, opts ...ManifestOption) (Manifest, error) {
 	return m, nil
 }
 
-// LabelSnapshot sets name/description on the manifest at dir and rewrites
-// it (recomputing its checksum), without touching the snapshot's blob or
-// metadata backups. Intended for callers that only learn a human-readable
-// label after Snapshot has already produced dir (e.g. bark's
-// CreateSnapshot RPC receives name/description in the same request but
-// Snapshot itself has no such parameters).
-func LabelSnapshot(dir string, name string, description string, opts ...ManifestOption) error {
-	return labelSnapshot(
-		context.Background(), dir, name, description, opts...,
-	)
-}
-
+// labelSnapshot updates the manifest's name and description and recomputes
+// its checksum without rewriting snapshot payloads.
 func labelSnapshot(
 	ctx context.Context,
 	dir string,

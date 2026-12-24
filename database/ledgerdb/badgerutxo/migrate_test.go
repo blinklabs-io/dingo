@@ -17,14 +17,14 @@ package badgerutxo_test
 import (
 	"bytes"
 	"encoding/binary"
-	"errors"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb/badgerutxo"
+	"github.com/dgraph-io/badger/v4"
 	"github.com/stretchr/testify/require"
 )
 
-var errInterrupted = errors.New("interrupted")
+const retiredRewardSequenceMarker = "mrwseq"
 
 // retiredLayout is what WriteRetiredLayoutForTest wrote, for the checks.
 type retiredLayout struct {
@@ -38,6 +38,7 @@ type retiredLayout struct {
 func seedRetiredLayout(
 	t *testing.T,
 	dir string,
+	options ...badgerutxo.Option,
 ) (retiredLayout, *badgerutxo.Store) {
 	t.Helper()
 	l := retiredLayout{
@@ -57,7 +58,8 @@ func seedRetiredLayout(
 	l.baseline = append(l.baseline, 1)
 	l.baseline = binary.BigEndian.AppendUint64(l.baseline, 2_000_000)
 	l.baseline = append(l.baseline, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 8, 8, 0)
-	s := open(t, dir)
+	s, err := badgerutxo.Open(dir, options...)
+	require.NoError(t, err)
 	bootstrap(t, s, point(1, 0x01))
 	require.NoError(t, s.WriteRetiredLayoutForTest(
 		l.record, l.snapshot, l.baselineKey, l.baseline, l.slot,
@@ -138,27 +140,130 @@ func TestLayoutMigrationResumesAfterInterruption(t *testing.T) {
 		badgerutxo.MigrationStepBaselines, badgerutxo.MigrationStepJournal,
 		badgerutxo.MigrationStepWindow,
 	}
-	for _, stop := range steps {
+	retention := badgerutxo.Retention{RewardEpochs: 3}
+	for last, stop := range steps {
 		t.Run(stop, func(t *testing.T) {
 			t.Parallel()
 			dir := t.TempDir()
-			l := writeRetiredLayout(t, dir)
+			l := writeInterruptedLayout(t, dir, stop, retention)
+			requirePersistedLayoutPrefix(t, dir, l, steps, last)
 
-			_, err := badgerutxo.Open(dir, badgerutxo.WithMigrationHookForTest(
-				func(step string) error {
-					if step == stop {
-						return errInterrupted
-					}
-					return nil
-				},
-			))
-			require.ErrorIs(t, err, errInterrupted)
-
-			s := open(t, dir)
+			s, err := badgerutxo.Open(dir, badgerutxo.WithRetention(retention))
+			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, s.Close()) })
+			requireLayoutStamp(t, s, true)
 			requireCurrentLayout(t, s, l)
+			requireLayoutValue(t, s, migrationRewardRowKey(4), nil)
+			requireLayoutValue(t, s, migrationRewardRowKey(5), []byte{1})
 		})
 	}
+}
+
+func writeInterruptedLayout(
+	t *testing.T,
+	dir, stop string,
+	retention badgerutxo.Retention,
+) retiredLayout {
+	t.Helper()
+	l, s := seedRetiredLayout(t, dir, badgerutxo.WithRetention(retention))
+	defer func() { require.NoError(t, s.Close()) }()
+
+	// Epoch 8 puts epoch 4 outside the window and keeps epoch 5, giving
+	// the final migration step real rows to prune.
+	require.NoError(t, s.PutRawForTest(epochRowKey(8), make([]byte, 16)))
+	require.NoError(t, s.PutRawForTest(migrationRewardRowKey(4), []byte{1}))
+	require.NoError(t, s.PutRawForTest(migrationRewardRowKey(5), []byte{1}))
+
+	require.NoError(t, s.ApplyLayoutMigrationThroughForTest(stop))
+	require.NoError(t, s.Sync())
+	return l
+}
+
+func migrationRewardRowKey(epoch uint64) []byte {
+	return append(binary.BigEndian.AppendUint64(
+		[]byte{badgerutxo.RewardDerivedTag}, epoch,
+	), 1)
+}
+
+func requirePersistedLayoutPrefix(
+	t *testing.T,
+	dir string,
+	l retiredLayout,
+	steps []string,
+	last int,
+) {
+	t.Helper()
+	// Read the persisted state without letting Open finish the migration.
+	s, err := badgerutxo.OpenWithBadgerOptionsForTest(
+		badger.DefaultOptions(dir).WithLogger(nil).WithReadOnly(true),
+	)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, s.Close()) }()
+	requireLayoutStamp(t, s, false)
+
+	recordKey, err := badgerutxo.RewardRecordKeyForTest(l.record)
+	require.NoError(t, err)
+	record := append(binary.BigEndian.AppendUint64(nil, l.record.Amount), 0)
+	snapshotHeader := binary.BigEndian.AppendUint64([]byte{0}, 55)
+	witnesses := map[string]struct {
+		key, before, after []byte
+	}{
+		badgerutxo.MigrationStepMarkers: {
+			key: []byte(retiredRewardSequenceMarker), before: []byte{1},
+		},
+		badgerutxo.MigrationStepFamilies: {
+			key:    binary.BigEndian.AppendUint64([]byte("mrwq"), 7),
+			before: recordKey,
+		},
+		badgerutxo.MigrationStepRecords: {
+			key: recordKey, before: binary.BigEndian.AppendUint64(record, 7),
+			after: record,
+		},
+		badgerutxo.MigrationStepSnapshots: {
+			key:    badgerutxo.SnapshotKeyForTest(l.snapshot),
+			before: append(snapshotHeader, l.snapshot.Value...),
+			after:  l.snapshot.Value,
+		},
+		badgerutxo.MigrationStepBaselines: {
+			key: l.baselineKey, before: l.baseline, after: l.baseline[:18],
+		},
+		badgerutxo.MigrationStepJournal: {
+			key:    badgerutxo.StateJournalKeyForTest(l.slot, l.baselineKey),
+			before: append([]byte{1}, l.baseline...),
+			after:  append([]byte{1}, l.baseline[:18]...),
+		},
+		badgerutxo.MigrationStepWindow: {
+			key: migrationRewardRowKey(4), before: []byte{1},
+		},
+	}
+	for i, step := range steps {
+		row, ok := witnesses[step]
+		require.True(t, ok, "missing witness for layout step %s", step)
+		want := row.before
+		if i <= last {
+			want = row.after
+		}
+		requireLayoutValue(t, s, row.key, want)
+	}
+	requireLayoutValue(t, s, migrationRewardRowKey(5), []byte{1})
+}
+
+func requireLayoutStamp(t *testing.T, s *badgerutxo.Store, stamped bool) {
+	t.Helper()
+	value, found, err := s.LayoutStampForTest()
+	require.NoError(t, err)
+	require.Equal(t, stamped, found)
+	if stamped {
+		require.Equal(t, []byte{1}, value)
+	}
+}
+
+func requireLayoutValue(t *testing.T, s *badgerutxo.Store, key, want []byte) {
+	t.Helper()
+	value, found, err := s.RawValueForTest(key)
+	require.NoError(t, err)
+	require.Equal(t, want != nil, found, "key %x", key)
+	require.Equal(t, want, value, "key %x", key)
 }
 
 // A store that holds the current layout is not migrated again.
@@ -166,11 +271,16 @@ func TestLayoutMigrationRunsOnce(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	s := open(t, dir)
+	requireLayoutStamp(t, s, true)
+	retiredKey := []byte(retiredRewardSequenceMarker)
+	require.NoError(t, s.PutRawForTest(retiredKey, []byte{7}))
+	require.NoError(t, s.Sync())
 	require.NoError(t, s.Close())
-	_, err := badgerutxo.Open(dir, badgerutxo.WithMigrationHookForTest(
-		func(string) error { return errInterrupted },
-	))
-	require.NoError(t, err)
+
+	s = open(t, dir)
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	requireLayoutStamp(t, s, true)
+	requireLayoutValue(t, s, retiredKey, []byte{7})
 }
 
 func epochRowKey(epoch uint64) []byte {

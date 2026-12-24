@@ -336,6 +336,25 @@ func TestRunnerResumesBackfillCursor(t *testing.T) {
 	require.Equal(t, 4, done)
 }
 
+func TestRunnerSkipsAfterBackfillCommitOnFinalBatch(t *testing.T) {
+	t.Parallel()
+	db := openTestDB(t)
+	runner := testRunner(db, testMigration(itemBackfill(nil)))
+	fault := errors.New("maintenance failed")
+	calls := 0
+	runner.AfterBackfillCommit = func(context.Context) error {
+		calls++
+		if calls == 3 {
+			return fault
+		}
+		return nil
+	}
+	require.NoError(t, runner.Run(context.Background()))
+	// Four rows at batch size two commit in two non-final batches; the
+	// third, final batch must not invoke the hook.
+	require.Equal(t, 2, calls)
+}
+
 func TestRunnerRejectsChecksumDrift(t *testing.T) {
 	t.Parallel()
 	db := openTestDB(t)
@@ -776,8 +795,8 @@ func TestNormalizeColumnDefaultPreservesPostgresStringLiteral(t *testing.T) {
 // dialect, so this pins the guard against that translation drifting.
 func TestAddColumnPatternMatchesShippedMigrations(t *testing.T) {
 	t.Parallel()
-	// v2 adds four columns, v5 adds two, and later migrations add twenty.
-	const shippedAddColumns = 35
+	// The ADD COLUMN statements each dialect's shipped registry contains.
+	const shippedAddColumns = 47
 	// The replay guard compares the type the statement declares with the type
 	// the live schema reports, so every shipped ADD COLUMN has to declare a
 	// type whose two spellings are already known to agree after
@@ -1244,5 +1263,23 @@ FROM (SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name)`).Scan(
 			)
 			require.False(t, upgraded)
 		})
+	}
+}
+
+func TestParseMySQLDropForeignKeyStatement(t *testing.T) {
+	t.Parallel()
+	table, name, ok := parseMySQLDropForeignKeyStatement(
+		"ALTER TABLE `utxo` DROP FOREIGN KEY `fk_utxo_spent_at_tx`;",
+	)
+	require.True(t, ok)
+	require.Equal(t, "utxo", table)
+	require.Equal(t, "fk_utxo_spent_at_tx", name)
+	for _, statement := range []string{
+		"ALTER TABLE `utxo` DROP COLUMN `spent_at_tx_id`",
+		"ALTER TABLE `utxo` DROP FOREIGN KEY",
+		"DROP INDEX `idx_utxo_spent_at_tx_id` ON `utxo`",
+	} {
+		_, _, ok := parseMySQLDropForeignKeyStatement(statement)
+		require.False(t, ok, statement)
 	}
 }

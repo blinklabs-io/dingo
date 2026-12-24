@@ -67,8 +67,8 @@ func TestGetAccountAddressTotalsStopsAtUtxoLimit(t *testing.T) {
 	}, nil))
 	_, err := store.writeDB.Exec(
 		`INSERT INTO utxo (tx_id, staking_key_id, credential_tag,
-    added_slot, deleted_slot, amount, output_idx)
-VALUES (?, ?, 0, 4, 0, 'unparseable', 0)`,
+    added_slot, amount, output_idx)
+VALUES (?, ?, 0, 4, 'unparseable', 0)`,
 		testutil.TransactionID(t, store.writeDB, bytes.Repeat([]byte{0x04}, 32)),
 		testutil.CredentialID(t, store.writeDB, stakingKey),
 	)
@@ -246,8 +246,10 @@ VALUES (?, 0, ?, ?, 0)`), fixtureCredentialID(t, store, stakingKey),
 		)
 		require.ErrorIs(t, err, models.ErrAccountAggregateLimit)
 		err = accountAssetRows(
-			ctx, db, 0, stakingKey, false, "asc", 2,
-			func([]byte, []byte, *big.Int, bool) error { return nil },
+			ctx, db, 0, stakingKey, false, 2,
+			func([]byte, []byte, *big.Int, utxoPosition, bool) error {
+				return nil
+			},
 		)
 		require.ErrorIs(t, err, models.ErrAccountAggregateLimit)
 		require.Equal(t, []int{3, 3}, db.rows)
@@ -273,7 +275,8 @@ VALUES (?, 0, ?, ?, 0)`), fixtureCredentialID(t, store, stakingKey),
 		for _, balance := range balances {
 			names = append(names, string(balance.Name))
 		}
-		require.Equal(t, []string{"o", "n", "m"}, names)
+		// Latest holding first; the two assets of one output in name order.
+		require.Equal(t, []string{"e", "o", "d"}, names)
 
 		totals, err := store.GetAccountAddressTotals(
 			0, stakingKey, limits, nil,

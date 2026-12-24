@@ -31,29 +31,12 @@ import (
 //go:embed keys/faucet.skey keys/faucet.vkey keys/faucet.addr
 var localKeys embed.FS
 
-// InstallLocalTestKeys copies the local DevNet producer and faucet credentials
-// into dir with owner-only permissions. Replacement is atomic on Unix; Windows
-// uses os.Root.Rename and does not guarantee atomic replacement.
-func InstallLocalTestKeys(dir string) error {
-	return installLocalTestKeys(dir, []string{
-		"vrf.skey", "kes.skey", "opcert.cert",
-		"faucet.skey", "faucet.vkey", "faucet.addr",
-	})
-}
-
 // InstallLocalTestKeysInRoot copies the local DevNet credentials into dir,
-// resolving every operation beneath root.
+// resolving every operation beneath root. Replacement is atomic on Unix.
+// Windows uses os.Root.Rename and does not guarantee atomic replacement.
 func InstallLocalTestKeysInRoot(root *os.Root, dir string) error {
 	return installLocalTestKeysInRoot(root, dir, []string{
 		"vrf.skey", "kes.skey", "opcert.cert",
-		"faucet.skey", "faucet.vkey", "faucet.addr",
-	})
-}
-
-// InstallLocalTestFaucet copies only the bundled faucet credentials into dir
-// with owner-only permissions, preserving existing producer credentials.
-func InstallLocalTestFaucet(dir string) error {
-	return installLocalTestKeys(dir, []string{
 		"faucet.skey", "faucet.vkey", "faucet.addr",
 	})
 }
@@ -80,25 +63,6 @@ func RestrictLocalTestDirectory(root *os.Root) error {
 		return fmt.Errorf("closing local DevNet directory: %w", err)
 	}
 	return nil
-}
-
-func installLocalTestKeys(dir string, names []string) error {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("creating local DevNet key directory: %w", err)
-	}
-	dirInfo, err := os.Lstat(dir)
-	if err != nil {
-		return fmt.Errorf("checking local DevNet key directory: %w", err)
-	}
-	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
-		return fmt.Errorf("local DevNet key path %q is not a directory", dir)
-	}
-	root, err := openVerifiedLocalTestKeyRoot(dir, dirInfo)
-	if err != nil {
-		return err
-	}
-	defer root.Close() //nolint:errcheck // read/write errors are reported below
-	return installLocalTestKeysIntoRoot(root, names)
 }
 
 func installLocalTestKeysInRoot(
@@ -143,6 +107,14 @@ func openLocalTestKeyChild(parent *os.Root, name string) (*os.Root, error) {
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return nil, fmt.Errorf("local DevNet key path %q is not a directory", name)
 	}
+	return openVerifiedLocalTestKeyRoot(parent, name, info)
+}
+
+func openVerifiedLocalTestKeyRoot(
+	parent *os.Root,
+	name string,
+	expected os.FileInfo,
+) (*os.Root, error) {
 	child, err := parent.OpenRoot(name)
 	if err != nil {
 		return nil, fmt.Errorf("opening local DevNet key directory: %w", err)
@@ -152,7 +124,7 @@ func openLocalTestKeyChild(parent *os.Root, name string) (*os.Root, error) {
 		_ = child.Close()
 		return nil, fmt.Errorf("checking opened local DevNet key directory: %w", err)
 	}
-	if !opened.IsDir() || !os.SameFile(info, opened) {
+	if !opened.IsDir() || !os.SameFile(expected, opened) {
 		_ = child.Close()
 		return nil, fmt.Errorf(
 			"local DevNet key directory %q changed while it was opened",
@@ -180,29 +152,6 @@ func installLocalTestKeysIntoRoot(root *os.Root, names []string) error {
 		}
 	}
 	return nil
-}
-
-func openVerifiedLocalTestKeyRoot(
-	dir string,
-	expected os.FileInfo,
-) (*os.Root, error) {
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return nil, fmt.Errorf("opening local DevNet key directory: %w", err)
-	}
-	opened, err := root.Stat(".")
-	if err != nil {
-		_ = root.Close()
-		return nil, fmt.Errorf("checking opened local DevNet key directory: %w", err)
-	}
-	if !opened.IsDir() || !os.SameFile(expected, opened) {
-		_ = root.Close()
-		return nil, fmt.Errorf(
-			"local DevNet key directory %q changed while it was opened",
-			dir,
-		)
-	}
-	return root, nil
 }
 
 func installLocalTestKey(

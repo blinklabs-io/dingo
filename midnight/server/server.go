@@ -30,18 +30,23 @@ import (
 	"log/slog"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/internal/rpchealth"
+	"github.com/blinklabs-io/dingo/internal/tracing"
 	"github.com/blinklabs-io/dingo/midnight"
 	"github.com/prometheus/client_golang/prometheus"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/reflection"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -76,32 +81,54 @@ type MidnightDatabase interface {
 		ctx context.Context,
 		epoch uint64,
 	) (*models.MidnightAriadneParams, error)
-	GetMidnightEpochCandidatesByEpoch(
+	// ReadEpochCandidates runs fn against one read snapshot of the candidate
+	// snapshot, registration, and stake snapshot rows, so a response composed
+	// from them cannot mix data from before and after a rollback and replay.
+	// fn must not call back into the database: the snapshot holds a pool
+	// connection until fn returns.
+	ReadEpochCandidates(
 		ctx context.Context,
-		epoch uint64,
-	) (*models.MidnightEpochCandidates, error)
-	// GetMidnightCommitteeCandidateRegistrationsByTxHashes returns the
-	// on-chain provenance (block/slot/tx-index/tx-inputs) for candidate
-	// UTxOs whose creating tx hash is in txHashes, for GetEpochCandidates to
-	// join against the (tx_hash, output_index, datum) membership decoded
-	// from a MidnightEpochCandidates snapshot.
-	GetMidnightCommitteeCandidateRegistrationsByTxHashes(
-		ctx context.Context,
-		txHashes [][]byte,
-	) ([]models.MidnightCommitteeCandidateRegistration, error)
-	GetPoolStakeSnapshotsByEpoch(
-		ctx context.Context,
-		epoch uint64,
-		snapshotType string,
-	) ([]*models.PoolStakeSnapshot, error)
+		fn func(EpochCandidatesReader) error,
+	) error
 	GetEpoch(ctx context.Context, epochId uint64) (*models.Epoch, error)
 	GetEpochBySlot(ctx context.Context, slot uint64) (*models.Epoch, error)
 	BlockByHash(ctx context.Context, hash []byte) (models.Block, error)
+	// RetainedBlockByHash is BlockByHash for callers that read only the
+	// slot, hash, and number: a block whose body history expiry removed is
+	// returned from its retained metadata with an empty Cbor.
+	RetainedBlockByHash(ctx context.Context, hash []byte) (models.Block, error)
 	// BlockByNumber returns the block at the given 0-based consensus block
 	// number, translating to the blob store's internal 1-based index.
 	BlockByNumber(ctx context.Context, number uint64) (models.Block, error)
 	BlocksRecent(ctx context.Context, count int) ([]models.Block, error)
 	BlockBeforeSlot(ctx context.Context, slot uint64) (models.Block, error)
+	// IsCanonicalBlock reports whether the block with the given hash is the
+	// primary-chain block at its own index. A block a rollback replaced or
+	// deleted is not canonical.
+	IsCanonicalBlock(ctx context.Context, hash []byte) (bool, error)
+}
+
+// EpochCandidatesReader reads the rows behind GetEpochCandidates from the
+// single snapshot opened by MidnightDatabase.ReadEpochCandidates.
+type EpochCandidatesReader interface {
+	GetMidnightEpochCandidatesByEpoch(
+		epoch uint64,
+	) (*models.MidnightEpochCandidates, error)
+	// GetMidnightCommitteeCandidateRegistrationsByTxHashes returns the
+	// on-chain provenance (block/slot/tx-index/tx-inputs) for candidate
+	// UTxOs whose creating tx hash is in txHashes, to join against the
+	// (tx_hash, output_index, datum) membership decoded from a
+	// MidnightEpochCandidates snapshot.
+	GetMidnightCommitteeCandidateRegistrationsByTxHashes(
+		txHashes [][]byte,
+	) ([]models.MidnightCommitteeCandidateRegistration, error)
+	GetPoolStakeSnapshotsByEpoch(
+		epoch uint64,
+		snapshotType string,
+	) ([]*models.PoolStakeSnapshot, error)
+	// IndexedBlockNumber returns the block number of the IndexerDB tip in
+	// this snapshot. ok is false before any block is indexed.
+	IndexedBlockNumber() (number uint64, ok bool, err error)
 }
 
 // Config holds the configuration for the Midnight gRPC server.
@@ -113,13 +140,20 @@ type Config struct {
 	// unimplemented. Any metadata.MetadataStore implementation satisfies
 	// this narrower interface structurally.
 	Metadata eventStore
-	// BlockNumberByHash resolves a Cardano block hash to its block number.
-	// It receives the RPC's context and must stop when it is done, so a
-	// canceled or timed-out request stops promptly.
+	// BlockNumberByHash resolves a Cardano block hash to its block number,
+	// reporting found=false for a block that is not canonical, such as one
+	// a rollback replaced. It receives the RPC's context and must stop when
+	// it is done, so a canceled or timed-out request stops promptly.
+	// GetUtxoEvents calls it after releasing its read transaction, so it may
+	// read the same metadata store.
 	// It backs GetUtxoEvents' end_block_hash boundary so that boundary is
 	// honored even when the target block has no Midnight events of its
-	// own (found=false for an unknown hash, not an error). Nil causes
-	// GetUtxoEvents to fail requests that set end_block_hash.
+	// own (found=false for an unknown hash, not an error), and rejects a
+	// start_position whose block_hash no longer resolves to its block
+	// number. It also resolves the IndexerDB tip the event reads were taken
+	// at, and each hash a second time after that, so a request whose rows
+	// predate a replacement of the chain fails. Nil causes GetUtxoEvents to fail requests that set
+	// end_block_hash or a start_position block_hash.
 	BlockNumberByHash func(ctx context.Context, hash []byte) (blockNumber uint64, found bool, err error)
 	// Host and Port are the gRPC listen address. Defaults to 127.0.0.1:50051.
 	Host string
@@ -193,7 +227,23 @@ func New(cfg Config) (*Server, error) {
 func (s *Server) Start(ctx context.Context) error {
 	useTLS := s.config.TLSCertFilePath != "" && s.config.TLSKeyFilePath != ""
 
+	var grpcServer *grpc.Server
 	opts := []grpc.ServerOption{
+		grpc.StatsHandler(otelgrpc.NewServerHandler(
+			otelgrpc.WithSpanAttributes(tracing.ChainInstanceAttributes(ctx)...),
+		)),
+		grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
+			fullMethod, _ := grpc.MethodFromServerStream(stream)
+			methodPath := strings.TrimPrefix(fullMethod, "/")
+			separator := strings.LastIndex(methodPath, "/")
+			service, method := methodPath[:separator], methodPath[separator+1:]
+			if _, ok := grpcServer.GetServiceInfo()[service]; ok {
+				return status.Errorf(codes.Unimplemented,
+					"unknown method %v for service %v", method, service)
+			}
+			return status.Errorf(codes.Unimplemented,
+				"unknown service %v", service)
+		}),
 		grpc.ChainUnaryInterceptor(
 			s.metrics.unaryInterceptor,
 		),
@@ -225,7 +275,7 @@ func (s *Server) Start(ctx context.Context) error {
 		return errors.New("midnight grpc: server already started")
 	}
 
-	grpcServer := grpc.NewServer(opts...)
+	grpcServer = grpc.NewServer(opts...)
 	// MidnightState service: the UTxO-event query RPCs are backed by
 	// s.config.Metadata; the governance/parameters/block/epoch/stability RPCs
 	// by s.config.Database and s.config.SlotTimer. Any RPC whose backend is

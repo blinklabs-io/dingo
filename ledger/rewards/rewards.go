@@ -21,11 +21,14 @@
 package rewards
 
 import (
+	"bytes"
+	"cmp"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
 	"math/big"
+	"math/bits"
 	"sort"
 )
 
@@ -72,6 +75,24 @@ func (c Credential) Key() string {
 	return string([]byte{c.Tag}) + string(c.Hash[:])
 }
 
+// compareCredentials orders credentials as their Key strings compare: by tag,
+// then hash bytes. It does not allocate, unlike comparing Key values.
+func compareCredentials(a, b Credential) int {
+	if a.Tag != b.Tag {
+		return cmp.Compare(a.Tag, b.Tag)
+	}
+	return bytes.Compare(a.Hash[:], b.Hash[:])
+}
+
+// sortDelegatorsByCredential orders delegators by credential.
+func sortDelegatorsByCredential(delegators []Delegator) {
+	sort.Slice(delegators, func(i, j int) bool {
+		return compareCredentials(
+			delegators[i].Credential, delegators[j].Credential,
+		) < 0
+	})
+}
+
 // PoolID identifies a stake pool by key hash.
 type PoolID [CredentialHashSize]byte
 
@@ -91,6 +112,13 @@ func NewPoolID(hash []byte) (PoolID, error) {
 
 func (p PoolID) String() string {
 	return hex.EncodeToString(p[:])
+}
+
+func sortPoolsByID(pools []Pool) {
+	// Fixed-width hex encodings have the same order as the raw bytes.
+	sort.Slice(pools, func(i, j int) bool {
+		return bytes.Compare(pools[i].ID[:], pools[j].ID[:]) < 0
+	})
 }
 
 // Parameters contains the protocol and network parameters used for one reward
@@ -121,11 +149,17 @@ type Parameters struct {
 	// MinPoolMargin is the CIP-23 minimum pool margin (minimum variable fee).
 	// When non-nil, a pool's effective margin in the reward split is
 	// max(pool.Margin, MinPoolMargin), so a pool registered below the floor is
-	// paid out as if it registered at the floor. It is nil unless the operator
-	// sets a nonzero minPoolMargin AND the calculation is for Dijkstra or later;
-	// nil reproduces the pre-CIP-23 split byte-for-byte. Must be in [0, 1] when
-	// set.
+	// paid out as if it registered at the floor. It is the greater of the
+	// enacted parameter of a reward round at protocol major version 12 or later
+	// and the operator-configured minPoolMargin (Dijkstra and later); nil
+	// (neither applies) reproduces the pre-CIP-23 split byte-for-byte. Must be
+	// in [0, 1] when set.
 	MinPoolMargin *big.Rat
+	// MinPoolCost is the enacted minimum pool cost (minimum fixed fee). A
+	// pool's effective cost in the reward split is max(pool.Cost, MinPoolCost).
+	// Zero (before protocol major version 12) leaves every declared cost
+	// unchanged.
+	MinPoolCost uint64
 	// PledgeLeverageEnabled turns on the CIP-50 pledge-leverage cap. It is a
 	// consensus-affecting feature gate that defaults off; enable it only on a
 	// network where every node also enables it.
@@ -170,6 +204,10 @@ type Snapshot struct {
 	// cannot say how much, if any, was excluded, so only the legacy
 	// non-exceeding bound applies.
 	ExcludedActiveStake *uint64
+	// TotalBlocks is the performance epoch's block count for a snapshot that
+	// carries no pools, such as the empty snapshot a Byron-derived round runs
+	// on. Pools' own counts take precedence when there are any.
+	TotalBlocks uint64
 }
 
 type Pool struct {
@@ -256,15 +294,6 @@ type NegativeLeaderReward struct {
 // there is none. cardano-ledger fails on such a reward when it applies the
 // update (aggregateCompactRewards rejects a negative Coin), so a caller applying
 // this result must stop rather than apply it.
-func (r *Result) NegativeLeaderRewardError() error {
-	if r == nil {
-		return nil
-	}
-	return NegativeLeaderRewardError(r.NegativeLeaderRewards)
-}
-
-// NegativeLeaderRewardError is Result.NegativeLeaderRewardError over a list of
-// negative leader rewards carried apart from their Result.
 func NegativeLeaderRewardError(negative []NegativeLeaderReward) error {
 	for _, reward := range negative {
 		if !reward.Spendable {
@@ -300,7 +329,7 @@ const (
 // reflects the reward calculation alone: reserves lose incentives and regain
 // rewards not paid or sent to treasury, treasury receives the tax and
 // unspendable rewards less UnspendableDeficit, and fees are cleared. A result
-// whose NegativeLeaderRewardError is non-nil cannot be applied.
+// with a negative leader reward owed to a registered account cannot be applied.
 func Calculate(
 	pots Pots,
 	snapshot Snapshot,
@@ -324,6 +353,9 @@ func Calculate(
 	totalBlocks, err := totalBlocks(snapshot.Pools)
 	if err != nil {
 		return nil, err
+	}
+	if len(snapshot.Pools) == 0 {
+		totalBlocks = snapshot.TotalBlocks
 	}
 	expectedBlocks := expectedBlocks(params)
 	if expectedBlocks.Sign() == 0 &&
@@ -394,9 +426,11 @@ func Calculate(
 	}
 
 	pools := append([]Pool(nil), snapshot.Pools...)
-	sort.Slice(pools, func(i, j int) bool {
-		return pools[i].ID.String() < pools[j].ID.String()
-	})
+	sortPoolsByID(pools)
+	factors := prepareOptimalPoolRewardFactors(
+		availableRewards, params.OptimalPoolCount, params.PledgeInfluence,
+		totalCirculation,
+	)
 
 	// Pass 1: compute each pool's base reward B_i (the pre-CIP-0163 pool
 	// reward) in canonical pool-ID order, accumulating the base totals used by
@@ -404,13 +438,14 @@ func Calculate(
 	poolRewards := make([]PoolReward, len(pools))
 	baseTotals := make([]uint64, len(pools))
 	for i, pool := range pools {
-		poolReward, err := calculatePoolRewards(
+		poolReward, err := calculatePoolRewardsWithFactors(
 			pool,
 			availableRewards,
 			snapshot.TotalActiveStake,
 			totalCirculation,
 			totalBlocks,
 			params,
+			factors,
 		)
 		if err != nil {
 			return nil, fmt.Errorf(
@@ -440,7 +475,7 @@ func Calculate(
 			poolRewards[i].PoolReward = scaled[i]
 			leader, err := leaderRewardChecked(
 				scaled[i],
-				pools[i].Cost,
+				params.effectiveCost(pools[i].Cost),
 				params.effectiveMargin(pools[i].Margin),
 				pools[i].OwnerStake,
 				pools[i].DelegatedStake,
@@ -484,21 +519,23 @@ func Calculate(
 		}
 
 		delegators := append([]Delegator(nil), pool.Delegators...)
-		sort.Slice(delegators, func(i, j int) bool {
-			return delegators[i].Credential.Key() <
-				delegators[j].Credential.Key()
-		})
+		sortDelegatorsByCredential(delegators)
+		var calculator memberRewardCalculator
+		calculatorReady := false
 		for _, delegator := range delegators {
 			if _, owner := pool.Owners[delegator.Credential]; owner {
 				continue
 			}
-			amount, err := memberRewardChecked(
-				poolReward.PoolReward,
-				pool.Cost,
-				params.effectiveMargin(pool.Margin),
-				delegator.Stake,
-				pool.DelegatedStake,
-			)
+			if !calculatorReady {
+				calculator = memberRewardCalculator{
+					poolReward: poolReward.PoolReward,
+					cost:       params.effectiveCost(pool.Cost),
+					margin:     params.effectiveMargin(pool.Margin),
+					poolStake:  pool.DelegatedStake,
+				}
+				calculatorReady = true
+			}
+			amount, err := calculator.reward(delegator.Stake)
 			if err != nil {
 				return nil, fmt.Errorf(
 					"calculate member reward for pool %s: %w",
@@ -790,7 +827,7 @@ func pendingRewardComesBefore(a, b pendingReward) bool {
 	if rewardComesBefore(b.reward, a.reward) {
 		return false
 	}
-	return a.reward.Credential.Key() < b.reward.Credential.Key()
+	return compareCredentials(a.reward.Credential, b.reward.Credential) < 0
 }
 
 func rewardComesBefore(a, b AccountReward) bool {
@@ -982,8 +1019,8 @@ func validatePoolRewardParameters(params Parameters) error {
 
 func validateSnapshot(snapshot Snapshot) error {
 	seenPools := make(map[PoolID]struct{}, len(snapshot.Pools))
-	seenDelegators := make(map[string]PoolID)
-	credentialEligibility := make(map[string]bool)
+	seenDelegators := make(map[Credential]PoolID)
+	credentialEligibility := make(map[Credential]bool)
 	var totalDelegated uint64
 	for _, pool := range snapshot.Pools {
 		if _, ok := seenPools[pool.ID]; ok {
@@ -1078,7 +1115,7 @@ func validateSnapshot(snapshot Snapshot) error {
 			); err != nil {
 				return err
 			}
-			key := delegator.Credential.Key()
+			key := delegator.Credential
 			if existingPool, ok := seenDelegators[key]; ok {
 				return fmt.Errorf(
 					"%w: duplicate delegator %x in pools %s and %s",
@@ -1143,11 +1180,11 @@ func validateSnapshot(snapshot Snapshot) error {
 }
 
 func validateCredentialEligibility(
-	eligibility map[string]bool,
+	eligibility map[Credential]bool,
 	credential Credential,
 	eligible bool,
 ) error {
-	key := credential.Key()
+	key := credential
 	if existing, ok := eligibility[key]; ok && existing != eligible {
 		return fmt.Errorf(
 			"%w: credential %x has conflicting reward eligibility",
@@ -1187,16 +1224,18 @@ func validatePoolDelegators(pool Pool) error {
 	if len(pool.Delegators) == 0 {
 		return nil
 	}
-	seenDelegators := make(map[string]struct{}, len(pool.Delegators))
+	seenDelegators := make(map[Credential]struct{}, len(pool.Delegators))
 	var totalDelegatorStake uint64
 	for _, delegator := range pool.Delegators {
-		if err := validateCredential(
-			delegator.Credential,
-			fmt.Sprintf("pool %s delegator", pool.ID.String()),
-		); err != nil {
-			return err
+		if delegator.Credential.Tag > 1 {
+			return fmt.Errorf(
+				"%w: pool %s delegator has invalid credential tag %d",
+				ErrInvalidParameters,
+				pool.ID.String(),
+				delegator.Credential.Tag,
+			)
 		}
-		key := delegator.Credential.Key()
+		key := delegator.Credential
 		if _, ok := seenDelegators[key]; ok {
 			return fmt.Errorf(
 				"%w: duplicate delegator %x in pool %s",
@@ -1239,6 +1278,21 @@ func calculatePoolRewards(
 	totalBlocks uint64,
 	params Parameters,
 ) (PoolReward, error) {
+	return calculatePoolRewardsWithFactors(
+		pool, availableRewards, totalActiveStake, totalCirculation,
+		totalBlocks, params, nil,
+	)
+}
+
+func calculatePoolRewardsWithFactors(
+	pool Pool,
+	availableRewards uint64,
+	totalActiveStake uint64,
+	totalCirculation uint64,
+	totalBlocks uint64,
+	params Parameters,
+	factors *optimalPoolRewardFactors,
+) (PoolReward, error) {
 	ret := PoolReward{
 		PoolID:     pool.ID,
 		OwnerStake: pool.OwnerStake,
@@ -1264,15 +1318,19 @@ func calculatePoolRewards(
 		pool.BlocksProduced,
 		totalBlocks,
 	)
-	optimalReward := optimalPoolRewardChecked(
-		availableRewards,
-		params.OptimalPoolCount,
-		params.PledgeInfluence,
-		pool.DelegatedStake,
-		pool.Pledge,
-		totalCirculation,
-		params.pledgeLeverageCap(),
-	)
+	var optimalReward *big.Int
+	if factors == nil {
+		optimalReward = optimalPoolRewardChecked(
+			availableRewards, params.OptimalPoolCount, params.PledgeInfluence,
+			pool.DelegatedStake, pool.Pledge, totalCirculation,
+			params.pledgeLeverageCap(),
+		)
+	} else {
+		optimalReward = optimalPoolRewardCheckedWithFactors(
+			factors, params.PledgeInfluence, pool.DelegatedStake,
+			pool.Pledge, totalCirculation, params.pledgeLeverageCap(),
+		)
+	}
 	if optimalReward.Sign() < 0 {
 		// mkPoolRewardInfo keeps a negative maxP: poolR = floor(appPerf *
 		// maxP), and calcStakePoolOperatorReward returns poolR itself since
@@ -1311,7 +1369,7 @@ func calculatePoolRewards(
 	ret.PoolReward = poolReward
 	leader, err := leaderRewardChecked(
 		ret.PoolReward,
-		pool.Cost,
+		params.effectiveCost(pool.Cost),
 		params.effectiveMargin(pool.Margin),
 		pool.OwnerStake,
 		pool.DelegatedStake,
@@ -1339,7 +1397,7 @@ func calculatePoolRewards(
 // PoolReward/LeaderReward differ from this function's output. A caller
 // validating full-pot outputs must first collect every pool's base PoolReward
 // from this function, apply ApportionFullPot to obtain each pool's scaled total,
-// and then re-derive the leader split from that scaled total with LeaderReward
+// and then re-derive the leader split from that scaled total with LeaderRewardWithParameters
 // (this is exactly what PrecomputedRewardPoolRewardsMatchInputs does).
 //
 // It validates the pool-reward parameters it dereferences (Decentralization and
@@ -1548,13 +1606,51 @@ func optimalPoolRewardChecked(
 	totalStake uint64,
 	pledgeLeverage *big.Rat,
 ) *big.Int {
+	return optimalPoolRewardCheckedWithFactors(
+		prepareOptimalPoolRewardFactors(
+			availableRewards, optimalPoolCount, a0, totalStake,
+		),
+		a0, poolStake, pledge, totalStake, pledgeLeverage,
+	)
+}
+
+type optimalPoolRewardFactors struct {
+	z0   big.Rat
+	left big.Rat
+}
+
+func prepareOptimalPoolRewardFactors(
+	availableRewards, optimalPoolCount uint64,
+	a0 *big.Rat,
+	totalStake uint64,
+) *optimalPoolRewardFactors {
 	if totalStake == 0 || optimalPoolCount == 0 {
-		return new(big.Int)
+		return nil
 	}
-	z0 := new(big.Rat).SetFrac(
+	factors := new(optimalPoolRewardFactors)
+	factors.z0.SetFrac(
 		big.NewInt(1),
 		new(big.Int).SetUint64(optimalPoolCount),
 	)
+	factors.left.Quo(
+		uintRat(availableRewards),
+		new(big.Rat).Add(oneRat(), a0),
+	)
+	return factors
+}
+
+func optimalPoolRewardCheckedWithFactors(
+	factors *optimalPoolRewardFactors,
+	a0 *big.Rat,
+	poolStake uint64,
+	pledge uint64,
+	totalStake uint64,
+	pledgeLeverage *big.Rat,
+) *big.Int {
+	if factors == nil {
+		return new(big.Int)
+	}
+	z0 := &factors.z0
 	sigma := new(big.Rat).SetFrac(
 		new(big.Int).SetUint64(poolStake),
 		new(big.Int).SetUint64(totalStake),
@@ -1576,10 +1672,6 @@ func optimalPoolRewardChecked(
 	}
 	p := minRat(pledgeRatio, z0)
 
-	left := new(big.Rat).Quo(
-		uintRat(availableRewards),
-		new(big.Rat).Add(oneRat(), a0),
-	)
 	z0MinusS := new(big.Rat).Sub(z0, s)
 	pledgeDiscount := new(big.Rat).Quo(
 		new(big.Rat).Mul(p, z0MinusS),
@@ -1591,7 +1683,7 @@ func optimalPoolRewardChecked(
 		s,
 		new(big.Rat).Mul(new(big.Rat).Mul(p, a0), z0Factor),
 	)
-	return floorRat(new(big.Rat).Mul(left, right))
+	return floorRat(new(big.Rat).Mul(&factors.left, right))
 }
 
 func leaderRewardChecked(
@@ -1631,32 +1723,9 @@ func leaderRewardChecked(
 	return ret, nil
 }
 
-// MemberReward computes the reward for a single non-owner pool member from the
-// pool's total reward, cost, margin, the member's stake, and the pool's total
-// delegated stake. It mirrors the member split applied in Calculate (the margin
-// is normalized identically) and is exported so the precompute-reuse validator
-// can re-derive and verify a persisted member reward amount without recomputing
-// the whole epoch. Keeping this the same code path Calculate uses guarantees the
-// validator cannot drift from the authoritative calculation.
-func MemberReward(
-	poolReward uint64,
-	cost uint64,
-	margin *big.Rat,
-	memberStake uint64,
-	poolStake uint64,
-) (uint64, error) {
-	return memberRewardChecked(
-		poolReward,
-		cost,
-		normalizedMargin(margin),
-		memberStake,
-		poolStake,
-	)
-}
-
 // MemberRewardWithParameters computes a member reward using the same effective
-// pool margin as Calculate. In particular, it applies the CIP-23 minimum pool
-// margin from params when one is enabled. Callers that validate rewards produced
+// pool cost and margin as Calculate. In particular, it applies the minimum pool
+// cost and margin from params when set. Callers that validate rewards produced
 // by Calculate must use this form so their arithmetic cannot drift from the
 // authoritative reward split.
 func MemberRewardWithParameters(
@@ -1669,43 +1738,20 @@ func MemberRewardWithParameters(
 ) (uint64, error) {
 	return memberRewardChecked(
 		poolReward,
-		cost,
+		params.effectiveCost(cost),
 		params.effectiveMargin(margin),
 		memberStake,
 		poolStake,
 	)
 }
 
-// LeaderReward computes a pool operator's leader reward from the pool's total
-// reward, fixed cost, margin, the owner (pledge) stake, and the pool's total
-// delegated stake, using the plainly normalized margin (no CIP-23 floor). It is
-// the leader-side sibling of MemberReward. Callers that must match Calculate's
-// authoritative split when the CIP-23 minimum pool margin may be active should
-// use LeaderRewardWithParameters instead.
-func LeaderReward(
-	poolReward uint64,
-	cost uint64,
-	margin *big.Rat,
-	ownerStake uint64,
-	poolStake uint64,
-) (uint64, error) {
-	return leaderRewardChecked(
-		poolReward,
-		cost,
-		normalizedMargin(margin),
-		ownerStake,
-		poolStake,
-	)
-}
-
 // LeaderRewardWithParameters computes a leader reward using the same effective
-// pool margin as Calculate, applying the CIP-23 minimum pool margin from params
-// when one is enabled. It is the leader-side sibling of MemberRewardWithParameters.
+// pool cost and margin as Calculate, applying the minimum pool cost and margin
+// from params when set. It is the leader-side sibling of MemberRewardWithParameters.
 // Under CIP-0163 full-pot distribution the pool total is the apportioned reward
 // rather than the base reward, so the precompute-reuse validator computes the
-// leader split from the scaled total via this form; using it (rather than the
-// unfloored LeaderReward) keeps the validator consistent with Calculate when both
-// CIP-23 and full-pot are active.
+// leader split from the scaled total using the effective cost and margin when
+// both the pool minima and full-pot distribution are active.
 func LeaderRewardWithParameters(
 	poolReward uint64,
 	cost uint64,
@@ -1716,7 +1762,7 @@ func LeaderRewardWithParameters(
 ) (uint64, error) {
 	return leaderRewardChecked(
 		poolReward,
-		cost,
+		params.effectiveCost(cost),
 		params.effectiveMargin(margin),
 		ownerStake,
 		poolStake,
@@ -1733,15 +1779,93 @@ func memberRewardChecked(
 	if poolReward <= cost || poolStake == 0 || memberStake == 0 {
 		return 0, nil
 	}
-	memberStakeRatio := new(big.Rat).SetFrac(
-		new(big.Int).SetUint64(memberStake),
-		new(big.Int).SetUint64(poolStake),
-	)
-	return floorMulChecked(
-		new(big.Rat).Sub(oneRat(), margin),
-		uintRat(poolReward-cost),
-		memberStakeRatio,
-	)
+	var marginComplement, numerator, denominator, stake, totalStake big.Int
+	marginComplement.Sub(margin.Denom(), margin.Num())
+	if marginComplement.Sign() <= 0 {
+		return 0, nil
+	}
+	numerator.SetUint64(poolReward - cost)
+	numerator.Mul(&numerator, &marginComplement)
+	stake.SetUint64(memberStake)
+	numerator.Mul(&numerator, &stake)
+	totalStake.SetUint64(poolStake)
+	denominator.Mul(margin.Denom(), &totalStake)
+	numerator.Quo(&numerator, &denominator)
+	if !numerator.IsUint64() {
+		return 0, fmt.Errorf(
+			"%w: floor %s",
+			ErrRewardAmountOverflow,
+			numerator.String(),
+		)
+	}
+	return numerator.Uint64(), nil
+}
+
+// memberRewardCalculator reuses exact integer factors and scratch space across
+// one pool's members. A calculator belongs to one sequential reward split.
+type memberRewardCalculator struct {
+	poolReward  uint64
+	cost        uint64
+	margin      *big.Rat
+	poolStake   uint64
+	prepared    bool
+	noShare     bool
+	fastBase    uint64
+	fastDenom   uint64
+	base        big.Int
+	denominator big.Int
+	stake       big.Int
+	product     big.Int
+	quotient    big.Int
+}
+
+func (c *memberRewardCalculator) reward(memberStake uint64) (uint64, error) {
+	if c.poolReward <= c.cost || c.poolStake == 0 || memberStake == 0 {
+		return 0, nil
+	}
+	if !c.prepared {
+		c.prepare()
+	}
+	if c.noShare {
+		return 0, nil
+	}
+	if c.fastDenom != 0 {
+		hi, lo := bits.Mul64(c.fastBase, memberStake)
+		if hi < c.fastDenom {
+			quotient, _ := bits.Div64(hi, lo, c.fastDenom)
+			return quotient, nil
+		}
+		// The quotient exceeds uint64; retain the exact error amount below.
+	}
+	c.stake.SetUint64(memberStake)
+	c.product.Mul(&c.base, &c.stake)
+	c.quotient.Quo(&c.product, &c.denominator)
+	if !c.quotient.IsUint64() {
+		return 0, fmt.Errorf(
+			"%w: floor %s",
+			ErrRewardAmountOverflow,
+			c.quotient.String(),
+		)
+	}
+	return c.quotient.Uint64(), nil
+}
+
+func (c *memberRewardCalculator) prepare() {
+	c.prepared = true
+	var complement, totalStake big.Int
+	complement.Sub(c.margin.Denom(), c.margin.Num())
+	if complement.Sign() <= 0 {
+		c.noShare = true
+		return
+	}
+	c.base.SetUint64(c.poolReward - c.cost)
+	c.base.Mul(&c.base, &complement)
+	totalStake.SetUint64(c.poolStake)
+	c.denominator.Mul(c.margin.Denom(), &totalStake)
+	if c.base.IsUint64() && c.denominator.IsUint64() {
+		c.fastBase = c.base.Uint64()
+		c.fastDenom = c.denominator.Uint64()
+	}
 }
 
 func normalizedMargin(margin *big.Rat) *big.Rat {
@@ -1811,6 +1935,12 @@ func (p Parameters) effectiveMargin(margin *big.Rat) *big.Rat {
 		return m
 	}
 	return maxRat(m, p.MinPoolMargin)
+}
+
+// effectiveCost returns the pool cost used in the reward split:
+// max(cost, MinPoolCost). With MinPoolCost zero it returns cost unchanged.
+func (p Parameters) effectiveCost(cost uint64) uint64 {
+	return max(cost, p.MinPoolCost)
 }
 
 func uintRat(v uint64) *big.Rat {

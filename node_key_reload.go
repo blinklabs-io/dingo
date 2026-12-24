@@ -68,10 +68,6 @@ type keyReloadState struct {
 
 	metricsOnce sync.Once
 	reloads     *prometheus.CounterVec
-
-	// signClientFactory, when set, builds the sign client a reload installs;
-	// tests use it to supply a fake agent.
-	signClientFactory func(*bursa.LoadedKey) (kesAgentSignClient, error)
 }
 
 // agentOfferState is one pool's offers of a newer operational certificate
@@ -512,12 +508,11 @@ func (n *Node) prepareAgentSignReload(
 	if err := checkReloadOpCertCounter(opCert, live.GetOpCert()); err != nil {
 		return nil, err
 	}
-	client, err := n.kesAgentSignClientFor(ks, opCertKey)
+	client, err := ks.newKESAgentSignClient(opCertKey)
 	if err != nil {
 		return nil, fmt.Errorf("build KES agent client: %w", err)
 	}
-	if err := checkKESAgentSignClient(client); err != nil {
-		_ = client.Close()
+	if err := prepareKESAgentSignClient(client); err != nil {
 		return nil, fmt.Errorf(
 			"KES agent does not serve the new certificate: %w",
 			err,
@@ -703,32 +698,22 @@ func sameOpCert(a, b *forging.OpCert) bool {
 		bytes.Equal(a.ColdVKey, b.ColdVKey)
 }
 
-// kesAgentSignClientFor builds the sign client a reload installs. Tests
-// replace it through keyReloadState.signClientFactory.
-func (n *Node) kesAgentSignClientFor(
-	ks *poolKeySource,
-	opCertKey *bursa.LoadedKey,
-) (kesAgentSignClient, error) {
-	if n.keyReload.signClientFactory != nil {
-		return n.keyReload.signClientFactory(opCertKey)
-	}
-	return ks.newKESAgentSignClient(opCertKey)
-}
-
-// checkKESAgentSignClient confirms the agent behind a new sign client serves
-// it before the client goes live. A remote client is admitted, which checks
-// the agent reports this certificate and its KES key. The local socket
-// protocol carries neither, so a local client is only checked to be reachable
-// in sign mode; its signatures are still verified against the certificate's
-// KES key on every sign.
-func checkKESAgentSignClient(client kesAgentSignClient) error {
+// prepareKESAgentSignClient confirms the agent serves a new client before
+// it goes live and closes the client on refusal. Remote admission verifies
+// the reported certificate and KES key. The local socket protocol only
+// confirms the agent is reachable in sign mode. Each sign still verifies
+// its signature against the configured certificate's KES key.
+func prepareKESAgentSignClient(client kesAgentSignClient) error {
+	var err error
 	if p, ok := client.(forging.RemoteKESPreparer); ok {
-		return p.Prepare()
+		err = p.Prepare()
+	} else if r, ok := client.(interface{ CheckReady() error }); ok {
+		err = r.CheckReady()
 	}
-	if r, ok := client.(interface{ CheckReady() error }); ok {
-		return r.CheckReady()
+	if err != nil {
+		_ = client.Close()
 	}
-	return nil
+	return err
 }
 
 // retireKESAgentClient closes a client a reload replaced, once a forge attempt
@@ -769,7 +754,7 @@ func (n *Node) credentialWatchBaseline() [sha256.Size]byte {
 // second call replaces the loops of the first, so a live-lifecycle rebuild does
 // not run two.
 func (n *Node) startKeyReloadLoops(baseline [sha256.Size]byte) {
-	ctx, cancel := context.WithCancel(n.blockProducerContext())
+	ctx, cancel := context.WithCancel(n.ctx)
 	n.keyReload.mu.Lock()
 	if n.keyReload.loopsCancel != nil {
 		n.keyReload.loopsCancel()

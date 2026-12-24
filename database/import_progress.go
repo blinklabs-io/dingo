@@ -79,13 +79,6 @@ func (d *Database) ImportCheckpoint(importKey string) (string, error) {
 // may carry.
 const maxImportedLedgerStateHashBytes = 32
 
-// IsImportProgressKey reports whether key names import progress. A released
-// database can still hold such a row in sync_state after the open-time move,
-// which leaves the boundary rows and a backfill status in place.
-func IsImportProgressKey(key string) bool {
-	return importProgressChainState(key)
-}
-
 // importProgressChainState reports whether key names import progress.
 func importProgressChainState(key string) bool {
 	return key == SyncStatusKey ||

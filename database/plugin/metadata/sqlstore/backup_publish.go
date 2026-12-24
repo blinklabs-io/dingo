@@ -25,12 +25,6 @@ import (
 	"github.com/blinklabs-io/dingo/internal/fsyncdir"
 )
 
-// lstatFile is os.Lstat by default; a package-level var (not a direct
-// call) so a test can inject a failure right after a successful os.Link,
-// deterministically exercising the "dstPath vanished the instant after
-// publish" path without needing an actual filesystem race.
-var lstatFile = os.Lstat
-
 // PublishBackupFile runs write against a path inside a private, uniquely
 // named staging directory next to dstPath, then publishes the result to
 // dstPath (which must not already exist) with an os.Link and fsyncs dstDir
@@ -50,7 +44,7 @@ var lstatFile = os.Lstat
 func PublishBackupFile(
 	dstPath string,
 	write func(stagedPath string) error,
-) (err error) {
+) error {
 	if _, err := os.Stat(dstPath); err == nil {
 		return fmt.Errorf("destination %q already exists", dstPath)
 	} else if !errors.Is(err, fs.ErrNotExist) {
@@ -90,10 +84,22 @@ func PublishBackupFile(
 	if err := os.Link(stagedPath, dstPath); err != nil {
 		return fmt.Errorf("publish %q: %w", dstPath, err)
 	}
-	// dstPath now durably exists -- every step below is just making that
-	// publish more durable, not deciding whether it happened. If any of
+	publishedInfo, statErr := os.Lstat(dstPath)
+	return finishBackupPublication(dstPath, stagedPath, publishedInfo, statErr)
+}
+
+// finishBackupPublication makes an already linked backup durable, or
+// removes our link after a failure so the backup can be retried.
+func finishBackupPublication(
+	dstPath, stagedPath string,
+	publishedInfo os.FileInfo,
+	statErr error,
+) (err error) {
+	dstDir := filepath.Dir(dstPath)
+	tmpDir := filepath.Dir(stagedPath)
+	// The link already exists. The remaining steps make it durable. If any of
 	// them still fails, this function reports the whole call as failed,
-	// but dstPath already satisfies the "already exists" check at the top,
+	// but dstPath already satisfies the "already exists" check in PublishBackupFile,
 	// permanently blocking any retry until an operator notices and deletes
 	// it by hand. Best-effort remove it on the way out instead, guarded by
 	// os.SameFile against ever deleting some different file a concurrent
@@ -106,7 +112,6 @@ func PublishBackupFile(
 	// close that window -- so it remains a best-effort check backed by the
 	// documented invariant above, not a hard guarantee; closing it for real
 	// would need real locking infrastructure this code doesn't have.
-	publishedInfo, statErr := lstatFile(dstPath)
 	// Registered before the statErr check below returns, not after: a
 	// failed verification lstat must still attempt the same cleanup this
 	// defer does for every later failure, or this specific path strands
@@ -120,9 +125,8 @@ func PublishBackupFile(
 		if statErr != nil {
 			// The verification lstat itself failed, so there is no
 			// publishedInfo to compare against -- fall back to the still-
-			// staged file's identity instead. stagedPath is only removed
-			// by the tmpDir cleanup defer above, which -- registered
-			// earlier, so it runs after this one -- hasn't fired yet.
+			// staged file's identity. PublishBackupFile cleans up the
+			// staging directory after this step returns.
 			var stagedErr error
 			compareInfo, stagedErr = os.Lstat(stagedPath)
 			if stagedErr != nil {

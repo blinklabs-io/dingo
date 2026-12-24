@@ -52,8 +52,8 @@ func TestChunkFeedDownloadsThroughArtifactPolicyClient(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, feed.Release(chunk.Num))
 	}
-	// The digest list plus four immutable archives.
-	assert.GreaterOrEqual(t, feed.cfg.downloadBudget.requests.Load(), int64(5))
+	// The stream source verifies the digest list before opening this feed.
+	assert.Equal(t, int64(4), feed.cfg.downloadBudget.requests.Load())
 }
 
 // A kept feed is a bootstrap's immutable download and must use the client the

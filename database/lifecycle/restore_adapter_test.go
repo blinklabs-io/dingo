@@ -117,9 +117,10 @@ func (f *adapterRestoreFixture) restore(
 		opts = append(opts, WithManifestKey(key))
 	}
 	target := filepath.Join(t.TempDir(), "restored")
-	_, err := Restore(
+	_, err := RestoreValidated(
 		t.Context(), host, f.registry,
 		"fakecloud-"+scheme+"://"+downloadTestBucket+"/snap", target,
+		nil,
 		RestoreStorageConfig{Blob: testutil.BadgerBlobConfig()}, opts...,
 	)
 	return target, err

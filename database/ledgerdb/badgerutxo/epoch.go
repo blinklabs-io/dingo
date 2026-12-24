@@ -19,6 +19,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/dgraph-io/badger/v4"
 )
@@ -378,6 +379,36 @@ func (s *Store) Epochs() ([]EpochRow, error) {
 	return out, err
 }
 
+// LatestEpoch returns the epoch row with the greatest epoch number, nil when
+// the store holds none.
+func (s *Store) LatestEpoch() (*EpochRow, error) {
+	var out *EpochRow
+	err := s.view(func(txn *badger.Txn) error {
+		opts := badger.DefaultIteratorOptions
+		opts.Prefix = []byte{EpochTag}
+		opts.Reverse = true
+		// One row is read, so the default prefetch of 100 values is waste.
+		opts.PrefetchValues = false
+		it := txn.NewIterator(opts)
+		defer it.Close()
+		it.Seek(epochKey(math.MaxUint64))
+		if !it.Valid() {
+			return nil
+		}
+		v, err := it.Item().ValueCopy(nil)
+		if err != nil {
+			return err
+		}
+		e, err := decodeEpoch(it.Item().Key(), v)
+		if err != nil {
+			return err
+		}
+		out = &e
+		return nil
+	})
+	return out, err
+}
+
 // Snapshots returns the snapshot rows of epoch, of typ when it is not
 // empty, in key order, which within a type is pool order. A positive limit
 // stops the read after that many rows.
@@ -410,6 +441,38 @@ func (s *Store) Snapshots(
 			}
 			out = append(out, r)
 		}
+		return nil
+	})
+	return out, err
+}
+
+// SnapshotRowFor returns the snapshot row of epoch and typ for pool, or nil
+// when the store holds none. It reads that one key.
+func (s *Store) SnapshotRowFor(
+	epoch uint64,
+	typ string,
+	pool []byte,
+) (*SnapshotRow, error) {
+	var out *SnapshotRow
+	err := s.view(func(txn *badger.Txn) error {
+		item, err := txn.Get(snapshotKey(SnapshotRow{
+			Epoch: epoch, Type: typ, Pool: pool,
+		}))
+		if errors.Is(err, badger.ErrKeyNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		v, err := item.ValueCopy(nil)
+		if err != nil {
+			return err
+		}
+		r, err := decodeSnapshotKey(item.KeyCopy(nil), v)
+		if err != nil {
+			return err
+		}
+		out = &r
 		return nil
 	})
 	return out, err
@@ -520,7 +583,12 @@ func bumpRollbackSeq(txn *badger.Txn) error {
 	if err != nil {
 		return err
 	}
-	return txn.Set(rollbackSeqKey, binary.BigEndian.AppendUint64(nil, seq+1))
+	if err := txn.Set(
+		rollbackSeqKey, binary.BigEndian.AppendUint64(nil, seq+1),
+	); err != nil {
+		return err
+	}
+	return startRollbackAccounts(txn, seq+1)
 }
 
 func readRollbackSeq(txn *badger.Txn) (uint64, error) {

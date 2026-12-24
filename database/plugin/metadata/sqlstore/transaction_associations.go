@@ -75,7 +75,7 @@ func (s *Store) hydrateTransactionSlice(
 	inputs, err := s.transactionUtxosBatch(
 		ctx,
 		db,
-		"spent_at_tx_id",
+		"s.spender_tx_id",
 		"",
 		ids,
 		func(u *models.Utxo) string {
@@ -195,7 +195,7 @@ func (s *Store) transactionInputAssociations(
 	for start := 0; start < len(ids); start += s.dialect.ParameterLimit() {
 		end := min(start+s.dialect.ParameterLimit(), len(ids))
 		query := `SELECT ` + utxoRowColumns + `, input.tx_id
-FROM utxo AS utxo
+FROM utxo AS utxo` + utxoSpendJoin + `
 JOIN ` + table + ` AS input ON input.utxo_id = utxo.id
 WHERE input.tx_id IN (` + bindPlaceholders(end-start) + `) ORDER BY utxo.id`
 		rows, err := db.QueryContext(ctx, s.dialect.Rebind(query), ids[start:end]...)
@@ -452,9 +452,9 @@ func (s *Store) transactionUtxosBatch(
 	}
 	for start := 0; start < len(args); start += s.dialect.ParameterLimit() {
 		end := min(start+s.dialect.ParameterLimit(), len(args))
-		query := "SELECT " + utxoRowColumns + " FROM utxo WHERE " + column + " IN (" + bindPlaceholders(
+		query := "SELECT " + utxoRowColumns + " FROM utxo" + utxoSpendJoin + " WHERE " + column + " IN (" + bindPlaceholders(
 			end-start,
-		) + ")" + extra + " ORDER BY id"
+		) + ")" + extra + " ORDER BY utxo.id"
 		rows, err := db.QueryContext(
 			ctx,
 			s.dialect.Rebind(query),

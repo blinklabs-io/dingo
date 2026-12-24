@@ -14,14 +14,23 @@
 
 package migrations
 
-// UtxoIdentityBackfillForTest returns the identity backfill with a hook that
-// stops it after MySQL's atomic table rename commits.
-func UtxoIdentityBackfillForTest(
-	dialect string,
-	afterMySQLRename func() error,
-) Backfill {
-	return identityBackfill{
-		dialect:          dialect,
-		afterMySQLRename: afterMySQLRename,
-	}.run
+import "context"
+
+// StopMySQLUtxoIdentityAfterRenameForTest runs the migration up to and
+// including MySQL's table rename, which commits independently of the cursor.
+func StopMySQLUtxoIdentityAfterRenameForTest(stop error) Backfill {
+	b := identityBackfill{dialect: "mysql"}
+	return func(ctx context.Context, batch Batch) (BatchResult, error) {
+		phase, _, _, err := parseIdentityCursor(batch.Cursor)
+		if err != nil {
+			return BatchResult{}, err
+		}
+		if phase != identityPhaseSwap {
+			return b.run(ctx, batch)
+		}
+		if _, err := b.renameMySQLUtxoTables(ctx, batch); err != nil {
+			return BatchResult{}, err
+		}
+		return BatchResult{}, stop
+	}
 }

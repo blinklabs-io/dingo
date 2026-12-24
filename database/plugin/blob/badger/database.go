@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/dingo/database/internal/badgermem"
+	"github.com/blinklabs-io/dingo/database/internal/dirlock"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -334,7 +335,11 @@ type BlobStoreBadger struct {
 	gcTicker      *time.Ticker
 	gcStopCh      chan struct{}
 	runValueLogGC func(float64) error
-	dataDir       string
+	// gcWaitHook, when set, is called by CloseContext's cleanup in place of
+	// waiting for value-log GC directly and must call wait. A test uses it to
+	// observe that the cleanup is waiting on GC before it closes Badger.
+	gcWaitHook func(wait func())
+	dataDir    string
 	// subdir names the directory under dataDir that holds the badger files.
 	// Empty selects "blob".
 	subdir               string
@@ -357,6 +362,14 @@ type BlobStoreBadger struct {
 	gcInterval           time.Duration
 	gcDiscardRatio       float64
 	deferOpen            bool // when true, Badger is opened in Start() not New()
+	// reclaimSince is the read timestamp of the last ReclaimSpace that
+	// measured or flattened the store, or 0 before one has: ReclaimSpace
+	// measures only the versions written after it, and adds reclaimCarried,
+	// the superseded bytes measured before it and not yet freed.
+	reclaimSince atomic.Uint64
+	// reclaimMu serialises ReclaimSpace and guards reclaimCarried.
+	reclaimMu      sync.Mutex
+	reclaimCarried int64
 }
 
 // DetectsWriteConflicts reports that Badger rejects a transaction when a key
@@ -670,7 +683,7 @@ func (d *BlobStoreBadger) CloseContext(ctx context.Context) error {
 			close(d.gcStopCh)
 		}
 		go func() {
-			d.gcWg.Wait()
+			d.waitForGC()
 			if d.gcMetrics != nil && d.gcMetrics.cleanup != nil {
 				d.gcMetrics.cleanup()
 			}
@@ -678,14 +691,14 @@ func (d *BlobStoreBadger) CloseContext(ctx context.Context) error {
 				d.closeErr = db.Close()
 				if d.closeErr == nil && d.dataDir != "" {
 					lockDir := filepath.Join(d.dataDir, d.storeSubdir())
-					if !waitForDirLockRelease(
-						lockDir, dirLockReleaseTimeout,
+					if !dirlock.WaitRelease(
+						lockDir, dirlock.ReleaseTimeout,
 					) {
 						d.logger.Warn(
 							"badger directory lock still held after close",
 							"component", "database",
 							"dir", lockDir,
-							"waited", dirLockReleaseTimeout,
+							"waited", dirlock.ReleaseTimeout,
 						)
 					}
 				}
@@ -702,10 +715,19 @@ func (d *BlobStoreBadger) CloseContext(ctx context.Context) error {
 	}
 }
 
+// waitForGC blocks until every value-log GC goroutine has exited.
+func (d *BlobStoreBadger) waitForGC() {
+	if d.gcWaitHook != nil {
+		d.gcWaitHook(d.gcWg.Wait)
+		return
+	}
+	d.gcWg.Wait()
+}
+
 // Closed returns a channel that is closed once CloseContext's background
 // cleanup has actually finished -- GC has drained, the underlying
-// badger.DB.Close() call has returned, and waitForDirLockRelease has seen the
-// on-disk directory lock free or given up after dirLockReleaseTimeout, logging
+// badger.DB.Close() call has returned, and dirlock.WaitRelease has seen the
+// on-disk directory lock free or given up after dirlock.ReleaseTimeout, logging
 // a warning. CloseContext itself may return earlier,
 // when its context's deadline expires before that cleanup completes (see its
 // doc comment); a caller that needs to know the close is actually done, for

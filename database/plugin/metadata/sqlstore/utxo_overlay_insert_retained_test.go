@@ -31,7 +31,7 @@ func TestSQLiteOverlayInsertRetainsClosureHistoryThroughBarriers(t *testing.T) {
 			t.Parallel()
 			seed, transactions := plainOverlayChain(t, 128)
 			states := make([]string, 2)
-			for i, limit := range []int{0, 2047} {
+			for i, limit := range []int{0, MaxSQLiteOverlayInsertRows} {
 				store, metrics := newOverlayInsertStore(t, false, limit)
 				store.storageMode = types.StorageModeAPI
 				require.NoError(t, store.SetTransaction(seed,
@@ -103,7 +103,7 @@ func TestRetainedOverlayBarrierFlushesBeforeAssetReads(t *testing.T) {
 		t.Run(table, func(t *testing.T) {
 			t.Parallel()
 			seed, transactions := plainOverlayChain(t, 4)
-			store, _ := newOverlayInsertStore(t, false, 2047)
+			store, _ := newOverlayInsertStore(t, false, MaxSQLiteOverlayInsertRows)
 			store.storageMode = types.StorageModeAPI
 			require.NoError(t, store.SetTransaction(seed,
 				ocommon.Point{Slot: 10, Hash: seed.Hash().Bytes()},

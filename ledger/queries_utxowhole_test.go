@@ -41,6 +41,7 @@ import (
 func utxoWholeQuery() *olocalstatequery.BlockQuery {
 	return &olocalstatequery.BlockQuery{
 		Query: &olocalstatequery.ShelleyQuery{
+			Era:   testQueryEra,
 			Query: &olocalstatequery.ShelleyUtxoWholeQuery{},
 		},
 	}
@@ -49,6 +50,7 @@ func utxoWholeQuery() *olocalstatequery.BlockQuery {
 func utxoWholeCborQuery() *olocalstatequery.BlockQuery {
 	return &olocalstatequery.BlockQuery{
 		Query: &olocalstatequery.ShelleyQuery{
+			Era: testQueryEra,
 			Query: &olocalstatequery.ShelleyCborQuery{
 				Query: &olocalstatequery.ShelleyUtxoWholeQuery{},
 			},
@@ -203,7 +205,7 @@ func TestQueryShelleyUtxoWhole_SerializesCompleteResults(t *testing.T) {
 	decodeUtxoWholeCborFunc = func(
 		ref database.UtxoRef,
 		cborBytes []byte,
-	) (ledger.TransactionOutput, error) {
+	) ([]byte, error) {
 		switch calls.Add(1) {
 		case 1:
 			close(firstEntered)
@@ -442,7 +444,9 @@ func TestQueryShelleyUtxoWholeRejectsWrongLengthTransactionID(t *testing.T) {
 	require.NoError(t, err)
 	ls := newPoolDistr2Ledger(t, db)
 	set := newQuerySetHistory()
-	set.rawRows = []models.Utxo{{TxId: bytes.Repeat([]byte{0xA2}, 31), Cbor: cborBytes}}
+	set.rawRows = []models.Utxo{
+		{TxId: bytes.Repeat([]byte{0xA2}, 31), Cbor: cborBytes},
+	}
 	ls.config.UtxoSet = set
 	result, err := ls.queryShelleyUtxoWhole(t.Context(), QueryPoint{}, nil)
 	require.Error(t, err)
@@ -503,7 +507,7 @@ func TestQueryShelleyUtxoWhole_DecodePanicFailsQuery(t *testing.T) {
 	decodeUtxoWholeCborFunc = func(
 		_ database.UtxoRef,
 		_ []byte,
-	) (ledger.TransactionOutput, error) {
+	) ([]byte, error) {
 		panic("simulated decode panic")
 	}
 	t.Cleanup(func() { decodeUtxoWholeCborFunc = original })
@@ -544,7 +548,7 @@ func TestQueryShelleyUtxoWhole_CancelsDuringDecode(t *testing.T) {
 	defer cancel()
 	var decodedCount atomic.Int64
 	original := decodeUtxoWholeCborFunc
-	decodeUtxoWholeCborFunc = func(ref database.UtxoRef, cborBytes []byte) (ledger.TransactionOutput, error) {
+	decodeUtxoWholeCborFunc = func(ref database.UtxoRef, cborBytes []byte) ([]byte, error) {
 		decodedCount.Add(1)
 		cancel()
 		return decodeUtxoWholeCbor(ref, cborBytes)

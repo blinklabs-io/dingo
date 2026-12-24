@@ -42,6 +42,13 @@ type EpochStateReader interface {
 		typ string,
 		limit int,
 	) ([]*models.PoolStakeSnapshot, error)
+	// PoolStakeSnapshot returns epoch's snapshot row of typ for one pool,
+	// or nil when the reader holds none, without reading the other rows.
+	PoolStakeSnapshot(
+		epoch uint64,
+		typ string,
+		poolKeyHash []byte,
+	) (*models.PoolStakeSnapshot, error)
 }
 
 // epochStateOps is what one staged batch does to the epoch state, in the
@@ -86,61 +93,74 @@ type epochStateOps struct {
 	witnesses       []WitnessChange
 }
 
-// epochStateOpsOf copies batch's epoch state changes. The caller holds
-// utxoSetMu.
+// epochStateOpsOf returns views of batch's epoch state changes as they stand.
+// A batch's slices are only ever appended to, so a view clipped to its
+// current length keeps showing the same changes while later stages append
+// past it, and a reader's append to a view cannot write into the batch.
+// Copying them instead made every staged read cost as much as everything its
+// transaction had staged: a boundary that stages a reward output for each
+// delegator while reading each delegator's account went quadratic. The
+// caller holds utxoSetMu.
 func epochStateOpsOf(batch *utxoSetBatch) epochStateOps {
 	n := nonceOpsOf(batch)
 	return epochStateOps{
 		rollbackTo: n.rollbackTo,
-		epochs:     slices.Clone(batch.epochs),
-		snapshots:  slices.Clone(batch.snapshots),
-		summaries:  slices.Clone(batch.summaries),
+		epochs:     slices.Clip(batch.epochs),
+		snapshots:  slices.Clip(batch.snapshots),
+		summaries:  slices.Clip(batch.summaries),
 		eraSwitch:  batch.eraSwitch,
 
-		networkStates: slices.Clone(batch.networkStates),
-		donations:     slices.Clone(batch.donations),
-		pparams:       slices.Clone(batch.pparams),
-		accounts:      slices.Clone(batch.accounts),
-		rewardRecords: slices.Clone(batch.rewardRecords),
-		dreps:         slices.Clone(batch.dreps),
-		drepLinks:     slices.Clone(batch.drepLinks),
-		dormancy:      slices.Clone(batch.dormancy),
-		pools:         slices.Clone(batch.pools),
-		poolEvents:    slices.Clone(batch.poolEvents),
-		stakeEvents:   slices.Clone(batch.stakeEvents),
-		delegations:   slices.Clone(batch.delegations),
-		drepDeposits:  slices.Clone(batch.drepDeposits),
-		genesisDelegs: slices.Clone(batch.genesisDelegs),
-		mirCerts:      slices.Clone(batch.mirCerts),
-		rewardOutputs: slices.Clone(batch.rewardOutputs),
-		rewardRounds:  slices.Clone(batch.rewardRounds),
-		postSnapshot:  slices.Clone(batch.postSnapshot),
-		opCerts:       slices.Clone(batch.opCerts),
-		rewardBlocks:  slices.Clone(batch.rewardBlocks),
-		rewardInputs:  slices.Clone(batch.rewardInputs),
-		rewardDerived: slices.Clone(batch.rewardDerived),
-		committee:     slices.Clone(batch.committee),
-		proposals:     slices.Clone(batch.proposals),
-		votes:         slices.Clone(batch.votes),
-		pparamUpdates: slices.Clone(batch.pparamUpdates),
-		syncMarkers:   slices.Clone(batch.syncMarkers),
-		stateMarks:    slices.Clone(batch.stateMarks),
+		networkStates: slices.Clip(batch.networkStates),
+		donations:     slices.Clip(batch.donations),
+		pparams:       slices.Clip(batch.pparams),
+		accounts:      slices.Clip(batch.accounts),
+		rewardRecords: slices.Clip(batch.rewardRecords),
+		dreps:         slices.Clip(batch.dreps),
+		drepLinks:     slices.Clip(batch.drepLinks),
+		dormancy:      slices.Clip(batch.dormancy),
+		pools:         slices.Clip(batch.pools),
+		poolEvents:    slices.Clip(batch.poolEvents),
+		stakeEvents:   slices.Clip(batch.stakeEvents),
+		delegations:   slices.Clip(batch.delegations),
+		drepDeposits:  slices.Clip(batch.drepDeposits),
+		genesisDelegs: slices.Clip(batch.genesisDelegs),
+		mirCerts:      slices.Clip(batch.mirCerts),
+		rewardOutputs: slices.Clip(batch.rewardOutputs),
+		rewardRounds:  slices.Clip(batch.rewardRounds),
+		postSnapshot:  slices.Clip(batch.postSnapshot),
+		opCerts:       slices.Clip(batch.opCerts),
+		rewardBlocks:  slices.Clip(batch.rewardBlocks),
+		rewardInputs:  slices.Clip(batch.rewardInputs),
+		rewardDerived: slices.Clip(batch.rewardDerived),
+		committee:     slices.Clip(batch.committee),
+		proposals:     slices.Clip(batch.proposals),
+		votes:         slices.Clip(batch.votes),
+		pparamUpdates: slices.Clip(batch.pparamUpdates),
+		syncMarkers:   slices.Clip(batch.syncMarkers),
+		stateMarks:    slices.Clip(batch.stateMarks),
 
-		importBaselines: slices.Clone(batch.importBaselines),
-		witnesses:       slices.Clone(batch.witnesses),
+		importBaselines: slices.Clip(batch.importBaselines),
+		witnesses:       slices.Clip(batch.witnesses),
 	}
 }
 
-// stagedEpochStateOps returns the epoch state changes of the batches txn
-// sees, in staging order. The caller holds utxoSetApplyMu for reading.
-func (ls *LedgerState) stagedEpochStateOps(txn ledgerdb.Txn) []epochStateOps {
+// stagedBatchesSeenBy returns the batches txn sees, oldest first: its own
+// batch and the committed batches not yet applied, or its pin's batches. The
+// caller holds utxoSetApplyMu for reading.
+func (ls *LedgerState) stagedBatchesSeenBy(txn ledgerdb.Txn) []*utxoSetBatch {
 	var own *utxoSetBatch
 	if txn != nil {
 		ls.utxoSetMu.Lock()
 		own = ls.utxoSetBatches[txn]
 		ls.utxoSetMu.Unlock()
 	}
-	batches := ls.utxoSetBatchesSeenBy(ls.pinOf(txn), own)
+	return ls.utxoSetBatchesSeenBy(ls.pinOf(txn), own)
+}
+
+// stagedEpochStateOps returns the epoch state changes of the batches txn
+// sees, in staging order. The caller holds utxoSetApplyMu for reading.
+func (ls *LedgerState) stagedEpochStateOps(txn ledgerdb.Txn) []epochStateOps {
+	batches := ls.stagedBatchesSeenBy(txn)
 	ls.utxoSetMu.Lock()
 	defer ls.utxoSetMu.Unlock()
 	ops := make([]epochStateOps, 0, len(batches))
@@ -302,6 +322,33 @@ func (ls *LedgerState) snapshotViewLocked(
 	for _, s := range rows {
 		view[string(s.PoolKeyHash)] = s
 	}
+	applyStagedSnapshotOps(view, ops, starts, epoch, typ, nil)
+	out := make([]*models.PoolStakeSnapshot, 0, len(view))
+	for _, s := range view {
+		out = append(out, s)
+	}
+	slices.SortFunc(out, func(a, b *models.PoolStakeSnapshot) int {
+		return bytes.Compare(a.PoolKeyHash, b.PoolKeyHash)
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+// applyStagedSnapshotOps applies the staged batches' snapshot changes for
+// epoch and typ to view, in the order the set applies them. starts maps the
+// epochs the set holds to their start slots when a rollback is staged. A
+// non-nil poolKeyHash keeps only that pool's row, so a view seeded with one
+// pool's row ends as that pool's entry of the full view.
+func applyStagedSnapshotOps(
+	view map[string]*models.PoolStakeSnapshot,
+	ops []epochStateOps,
+	starts map[uint64]uint64,
+	epoch uint64,
+	typ string,
+	poolKeyHash []byte,
+) {
 	for _, o := range ops {
 		if o.rollbackTo != nil {
 			// The rollback leaves the epochs that start at or before it;
@@ -317,7 +364,10 @@ func (ls *LedgerState) snapshotViewLocked(
 		for _, c := range o.snapshots {
 			switch c.Kind {
 			case SnapshotSave:
-				if c.Snapshot.Epoch == epoch && c.Snapshot.SnapshotType == typ {
+				if c.Snapshot.Epoch == epoch &&
+					c.Snapshot.SnapshotType == typ &&
+					(poolKeyHash == nil ||
+						bytes.Equal(c.Snapshot.PoolKeyHash, poolKeyHash)) {
 					s := *c.Snapshot
 					view[string(s.PoolKeyHash)] = &s
 				}
@@ -332,17 +382,36 @@ func (ls *LedgerState) snapshotViewLocked(
 			}
 		}
 	}
-	out := make([]*models.PoolStakeSnapshot, 0, len(view))
-	for _, s := range view {
-		out = append(out, s)
+}
+
+// snapshotRowViewLocked is one pool's row of snapshotViewLocked's view, read
+// without the other rows. The caller holds utxoSetApplyMu for reading.
+func (ls *LedgerState) snapshotRowViewLocked(
+	r EpochStateReader,
+	txn ledgerdb.Txn,
+	epoch uint64,
+	typ string,
+	poolKeyHash []byte,
+) (*models.PoolStakeSnapshot, error) {
+	ops := ls.stagedEpochStateOps(txn)
+	row, err := r.PoolStakeSnapshot(epoch, typ, poolKeyHash)
+	if err != nil {
+		return nil, err
 	}
-	slices.SortFunc(out, func(a, b *models.PoolStakeSnapshot) int {
-		return bytes.Compare(a.PoolKeyHash, b.PoolKeyHash)
-	})
-	if limit > 0 && len(out) > limit {
-		out = out[:limit]
+	starts, err := stagedRollbackEpochStarts(r, ops)
+	if err != nil {
+		return nil, err
 	}
-	return out, nil
+	view := make(map[string]*models.PoolStakeSnapshot, 1)
+	if row != nil {
+		view[string(poolKeyHash)] = row
+	}
+	if poolKeyHash == nil {
+		// A nil filter keeps every staged pool.
+		poolKeyHash = []byte{}
+	}
+	applyStagedSnapshotOps(view, ops, starts, epoch, typ, poolKeyHash)
+	return view[string(poolKeyHash)], nil
 }
 
 // epochStateReader returns the set's epoch state reader and the read mode,
@@ -372,6 +441,66 @@ func (s stagingLedgerDB) GetEpochs(txn ledgerdb.Txn) ([]models.Epoch, error) {
 	return s.epochsWhere(txn, nil)
 }
 
+// latestEpochReader is the optional EpochStateReader read of the newest epoch
+// row alone.
+type latestEpochReader interface {
+	LatestEpoch() (*models.Epoch, error)
+}
+
+func (s stagingLedgerDB) GetLatestEpoch(txn ledgerdb.Txn) (*models.Epoch, error) {
+	if e, ok, err := s.latestEpochFromSet(txn); ok || err != nil {
+		return e, err
+	}
+	return s.epochOne(txn, func(view map[uint64]models.Epoch) *models.Epoch {
+		var best *models.Epoch
+		for _, e := range view {
+			if best == nil || e.EpochId > best.EpochId {
+				c := e
+				best = &c
+			}
+		}
+		return best
+	})
+}
+
+// latestEpochFromSet reads the newest epoch without listing every row: the
+// set's newest row, or a staged epoch when one is newer. ok is false when the
+// set cannot answer that way or a staged rollback may have removed the newest
+// row, and the caller reads the whole view.
+func (s stagingLedgerDB) latestEpochFromSet(
+	txn ledgerdb.Txn,
+) (*models.Epoch, bool, error) {
+	r, mode := s.ls.epochStateReader(txn)
+	if !mode || r == nil {
+		return nil, false, nil
+	}
+	lr, ok := r.(latestEpochReader)
+	if !ok {
+		return nil, false, nil
+	}
+	s.ls.utxoSetApplyMu.RLock()
+	defer s.ls.utxoSetApplyMu.RUnlock()
+	ops := s.ls.stagedEpochStateOps(txn)
+	for _, o := range ops {
+		if o.rollbackTo != nil {
+			return nil, false, nil
+		}
+	}
+	best, err := lr.LatestEpoch()
+	if err != nil {
+		return nil, true, err
+	}
+	for _, o := range ops {
+		for _, e := range o.epochs {
+			if best == nil || e.EpochId >= best.EpochId {
+				c := e
+				best = &c
+			}
+		}
+	}
+	return best, true, nil
+}
+
 func (s stagingLedgerDB) GetEpochsByEra(
 	eraId uint,
 	txn ledgerdb.Txn,
@@ -395,11 +524,8 @@ func (s stagingLedgerDB) GetEpoch(
 	epochId uint64,
 	txn ledgerdb.Txn,
 ) (*models.Epoch, error) {
-	return s.epochOne(txn, func(view map[uint64]models.Epoch) *models.Epoch {
-		if e, ok := view[epochId]; ok {
-			return &e
-		}
-		return nil
+	return s.epochWhere(txn, func(e *models.Epoch) bool {
+		return e.EpochId == epochId
 	})
 }
 
@@ -407,11 +533,29 @@ func (s stagingLedgerDB) GetEpochBySlot(
 	slot uint64,
 	txn ledgerdb.Txn,
 ) (*models.Epoch, error) {
+	return s.epochWhere(txn, func(e *models.Epoch) bool {
+		return e.StartSlot <= slot && slot < e.StartSlot+uint64(e.LengthInSlots)
+	})
+}
+
+// epochWhere returns the last epoch that match accepts, nil when it accepts
+// none. A query at the tip looks up the newest epoch several times, so that row
+// is tried alone before every row is read.
+func (s stagingLedgerDB) epochWhere(
+	txn ledgerdb.Txn,
+	match func(*models.Epoch) bool,
+) (*models.Epoch, error) {
+	newest, ok, err := s.latestEpochFromSet(txn)
+	if err != nil {
+		return nil, err
+	}
+	if ok && newest != nil && match(newest) {
+		return newest, nil
+	}
 	return s.epochOne(txn, func(view map[uint64]models.Epoch) *models.Epoch {
 		var best *models.Epoch
 		for _, e := range view {
-			if e.StartSlot <= slot && slot < e.StartSlot+uint64(e.LengthInSlots) &&
-				(best == nil || e.StartSlot > best.StartSlot) {
+			if match(&e) && (best == nil || e.StartSlot > best.StartSlot) {
 				c := e
 				best = &c
 			}
@@ -484,13 +628,17 @@ func (s stagingLedgerDB) GetPoolStakeSnapshot(
 	poolKeyHash []byte,
 	txn ledgerdb.Txn,
 ) (*models.PoolStakeSnapshot, error) {
-	got, err := s.snapshotsWhere(txn, epoch, snapshotType, func(sn *models.PoolStakeSnapshot) bool {
-		return bytes.Equal(sn.PoolKeyHash, poolKeyHash)
-	})
-	if err != nil || len(got) == 0 {
-		return nil, err
+	r, mode := s.ls.epochStateReader(txn)
+	if !mode || r == nil {
+		return nil, s.ls.setFamilyUnserved(nodesettings.FamilyEpochs)
 	}
-	return got[0], nil
+	// Header verification reads one pool's row for every header a peer
+	// delivers, so this must not cost a read of the whole snapshot.
+	s.ls.utxoSetApplyMu.RLock()
+	defer s.ls.utxoSetApplyMu.RUnlock()
+	return s.ls.snapshotRowViewLocked(
+		r, txn, epoch, snapshotType, poolKeyHash,
+	)
 }
 
 func (s stagingLedgerDB) snapshotsWhere(

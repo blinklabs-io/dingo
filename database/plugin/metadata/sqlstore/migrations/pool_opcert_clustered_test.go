@@ -26,7 +26,7 @@ import (
 )
 
 // poolOpCertClusteredVersion is the migration's 1-based position in the registry.
-const poolOpCertClusteredVersion = 84
+var poolOpCertClusteredVersion = registryPosition("pool-opcert-clustered")
 
 // legacyPoolOpCert is one by-value pool_opcert_sequence row. A nil Slot or
 // Pool leaves the column NULL, as the nullable legacy columns allow.

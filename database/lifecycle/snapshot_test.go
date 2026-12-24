@@ -86,12 +86,13 @@ func TestSnapshotConsistentUnderConcurrentWrites(t *testing.T) {
 	require.NoError(t, err)
 
 	restoredDir := filepath.Join(t.TempDir(), "restored")
-	_, err = lifecycle.Restore(
+	_, err = lifecycle.RestoreValidated(
 		context.Background(),
 		newTestStorageHost(t),
 		nil,
 		dir,
 		restoredDir,
+		nil,
 		lifecycle.RestoreStorageConfig{Blob: testutil.BadgerBlobConfig()},
 	)
 	require.NoError(t, err)

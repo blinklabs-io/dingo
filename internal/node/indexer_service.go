@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 
 	"github.com/blinklabs-io/dingo"
@@ -34,6 +35,10 @@ import (
 type IndexerService struct {
 	writer *indexer.Writer
 	store  *indexerdb.Store
+	// repair runs once before the writer starts, so it never races the
+	// writer's own block_nonce rows.
+	repair func(context.Context) error
+	logger *slog.Logger
 
 	mu      sync.Mutex
 	cancel  context.CancelFunc
@@ -67,6 +72,22 @@ func NewIndexerService(
 	); err != nil {
 		return nil, fmt.Errorf("repair indexer genesis outputs: %w", err)
 	}
+	// pool_live_stake sums reward_live_stake as it stands, and the network
+	// live stake reads only pool_live_stake, so a reward_live_stake row that
+	// disagrees with its account (left by an older account writer, or
+	// missing) would stay in or out of every total until its credential is
+	// next touched. Refresh those rows once, before anything reads them.
+	healed, err := deps.Indexer.HealRewardLiveStake(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	if healed > 0 && deps.Logger != nil {
+		deps.Logger.Info(
+			"refreshed reward live stake rows that disagreed with accounts",
+			"component", "indexer",
+			"credentials", healed,
+		)
+	}
 	w, store, err := newIndexerWriter(
 		deps, indexer.NewDatabaseSource(deps.Consensus),
 		indexer.DefaultBatchBlocks,
@@ -75,7 +96,20 @@ func NewIndexerService(
 		return nil, err
 	}
 	w.WithSparseBatches()
-	return &IndexerService{writer: w, store: store}, nil
+	return &IndexerService{
+		writer: w,
+		store:  store,
+		repair: func(ctx context.Context) error {
+			tip, err := store.Tip(nil)
+			if err != nil {
+				return fmt.Errorf("read indexer tip: %w", err)
+			}
+			return repairByronBlockNonces(
+				ctx, deps.Consensus, deps.Indexer, tip, deps.Logger,
+			)
+		},
+		logger: deps.Logger,
+	}, nil
 }
 
 // newIndexerWriter assembles the writer over src. Tests substitute a source
@@ -100,7 +134,6 @@ func newIndexerWriter(
 		FullPotRewardsEnabled:      deps.FullPotRewardsEnabled,
 		DelegatorInactivityEnabled: deps.DelegatorInactivityEnabled,
 		DelegatorInactivity:        deps.DelegatorInactivity,
-		WarmGenesisStake:           deps.WarmGenesisStake,
 	})
 	if err != nil {
 		return nil, nil, err
@@ -120,6 +153,7 @@ func newIndexerWriter(
 	).
 		WithDeriver(deriver).
 		WithGenesisSeed(bf.SeedGenesis).
+		WithObserve(metrics.Observe).
 		WithProgress(func(tip indexerdb.Tip, ledgerTip ochainsync.Tip) {
 			metrics.Observe(tip, ledgerTip)
 			if deps.Moved != nil {
@@ -149,6 +183,29 @@ func (s *IndexerService) Start(ctx context.Context) error {
 	s.done = make(chan struct{})
 	go func() {
 		defer close(s.done)
+		// The repair can run for minutes on an older IndexerDB, and the
+		// writer observes the tips only once it starts.
+		if err := s.writer.ObserveTips(runCtx); err != nil &&
+			runCtx.Err() == nil && s.logger != nil {
+			s.logger.Warn(
+				"observing indexer tips failed",
+				"component", "indexer",
+				"error", err,
+			)
+		}
+		// A failed repair leaves the Byron epochs short of blocks but is
+		// retried at the next start; it must not keep the writer from
+		// indexing new blocks.
+		if s.repair != nil {
+			if err := s.repair(runCtx); err != nil &&
+				runCtx.Err() == nil && s.logger != nil {
+				s.logger.Warn(
+					"repairing Byron block_nonce rows failed",
+					"component", "indexer",
+					"error", err,
+				)
+			}
+		}
 		err := s.writer.Run(runCtx)
 		if !errors.Is(err, context.Canceled) {
 			s.mu.Lock()

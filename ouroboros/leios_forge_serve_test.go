@@ -37,6 +37,10 @@ func TestEnqueueLeiosPrototypeVote(t *testing.T) {
 		VoteSignature:    make([]byte, lcommon.LeiosBlsSignatureSize),
 	}
 
+	for _, connKey := range []string{connA, connB} {
+		markLeiosRbAnnounced(o.leiosEBLog, connKey, vote.AnnouncingRbHash)
+	}
+
 	o.EnqueueLeiosPrototypeVote(vote)
 	for _, connKey := range []string{connA, connB} {
 		entry, _ := o.leiosEBLog.next(connKey)
@@ -60,6 +64,8 @@ func TestEnqueueLeiosPrototypeVoteFromPeerExcludesOrigin(t *testing.T) {
 		VoterId:          7,
 		VoteSignature:    make([]byte, lcommon.LeiosBlsSignatureSize),
 	}
+
+	markLeiosRbAnnounced(o.leiosEBLog, otherConn, vote.AnnouncingRbHash)
 
 	o.EnqueueLeiosPrototypeVoteFromPeer(vote, originConn)
 
@@ -96,6 +102,9 @@ func TestLeiosForgedEBLogSkipsOriginAfterPriorDelivery(t *testing.T) {
 	fromOriginA := lcommon.LeiosPrototypeVote{VoterId: 2}
 	fromOriginB := lcommon.LeiosPrototypeVote{VoterId: 4}
 	localAfter := lcommon.LeiosPrototypeVote{VoterId: 3}
+	for _, connKey := range []string{originConn, otherConn} {
+		markLeiosRbAnnounced(o.leiosEBLog, connKey, localBefore.AnnouncingRbHash)
+	}
 
 	o.EnqueueLeiosPrototypeVote(localBefore)
 	originEntry, _ := o.leiosEBLog.next(originConn)
@@ -147,6 +156,9 @@ func TestLeiosForgedEBLogOriginReconnectSkipsExcludedRetry(t *testing.T) {
 	log.registerConn(failedConnB, nil, nil)
 	excludedVote := lcommon.LeiosPrototypeVote{VoterId: 1}
 	eligibleVote := lcommon.LeiosPrototypeVote{VoterId: 2}
+	for _, connKey := range []string{failedConnA, failedConnB} {
+		markLeiosRbAnnounced(log, connKey, excludedVote.AnnouncingRbHash)
+	}
 	log.append(leiosForgedEBEntry{
 		vote:           &excludedVote,
 		excludeConnKey: originConn,
@@ -174,6 +186,7 @@ func TestLeiosForgedEBLogOriginReconnectSkipsExcludedRetry(t *testing.T) {
 	// count rather than being misclassified as a normal delivery.
 	log.removeConn(originConn)
 	log.registerConn(originConn, nil, nil)
+	markLeiosRbAnnounced(log, originConn, eligibleVote.AnnouncingRbHash)
 	require.Equal(t, 1, log.cursors[originConn])
 	require.Equal(t, 1, log.retryCursors[originConn])
 	require.Equal(t, 1, log.retries[0])
@@ -188,6 +201,7 @@ func TestLeiosForgedEBLogOriginReconnectSkipsExcludedRetry(t *testing.T) {
 
 	const eligibleRetryConn = "peer-eligible-retry"
 	log.registerConn(eligibleRetryConn, nil, nil)
+	markLeiosRbAnnounced(log, eligibleRetryConn, excludedVote.AnnouncingRbHash)
 	entry, _ = log.next(eligibleRetryConn)
 	require.NotNil(t, entry)
 	require.Equal(t, excludedVote, *entry.vote)
@@ -237,6 +251,7 @@ func TestLeiosForgedEBLogRetriesFailedDeliveryAfterReconnect(t *testing.T) {
 		VoterId:          7,
 		VoteSignature:    make([]byte, lcommon.LeiosBlsSignatureSize),
 	}
+	markLeiosRbAnnounced(log, failedConn, vote.AnnouncingRbHash)
 	log.append(leiosForgedEBEntry{vote: &vote})
 
 	entry, _ := log.next(failedConn)
@@ -251,6 +266,7 @@ func TestLeiosForgedEBLogRetriesFailedDeliveryAfterReconnect(t *testing.T) {
 
 	const reconnected = "peer-b"
 	log.registerConn(reconnected, nil, nil)
+	markLeiosRbAnnounced(log, reconnected, vote.AnnouncingRbHash)
 	retry, _ = log.next(reconnected)
 	require.NotNil(t, retry)
 	require.Equal(t, vote, *retry.vote)

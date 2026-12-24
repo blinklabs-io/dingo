@@ -54,7 +54,7 @@ func TestEndAtKeepsExceptionInsideCapturedBoundary(t *testing.T) {
 
 func resetForTest() {
 	state.Store(nil)
-	nearTip.Store(false)
+	unscopedNearTip.Store(false)
 	forced.mu.Lock()
 	clear(forced.set)
 	clear(forced.ring)
@@ -154,7 +154,7 @@ func recordSpans(t *testing.T) *tracetest.SpanRecorder {
 func configure(t *testing.T, cfg Config) {
 	t.Helper()
 	Configure(cfg)
-	SetNearTip(true)
+	SetNearTipFor(context.Background(), true)
 	t.Cleanup(resetForTest)
 }
 
@@ -189,7 +189,7 @@ func TestTwoNodesAgree(t *testing.T) {
 		sampled = append(sampled, len(recorder.Ended()) == 1)
 	}
 	require.Equal(t, sampled[0], sampled[1])
-	require.Equal(t, BlockSampled(h, nil), sampled[0])
+	require.Equal(t, state.Load().sampled(h, nil), sampled[0])
 	if sampled[0] {
 		require.Equal(t, ids[0], ids[1])
 		require.Equal(t, BlockTraceID(h), ids[0])
@@ -205,7 +205,7 @@ func TestRatioMatchesSDK(t *testing.T) {
 			want := sdk.ShouldSample(sdktrace.SamplingParameters{
 				TraceID: BlockTraceID(h),
 			}).Decision == sdktrace.RecordAndSample
-			require.Equal(t, want, BlockSampled(h, nil), "ratio %v", ratio)
+			require.Equal(t, want, state.Load().sampled(h, nil), "ratio %v", ratio)
 		}
 		resetForTest()
 	}
@@ -215,8 +215,8 @@ func TestPoolListForcesSampling(t *testing.T) {
 	pool := [28]byte{1, 2, 3}
 	other := [28]byte{9}
 	configure(t, Config{SampleRatio: 0, AlwaysSamplePools: [][28]byte{pool}})
-	require.True(t, BlockSampled(randomHash(t), pool[:]))
-	require.False(t, BlockSampled(randomHash(t), other[:]))
+	require.True(t, state.Load().sampled(randomHash(t), pool[:]))
+	require.False(t, state.Load().sampled(randomHash(t), other[:]))
 }
 
 func TestRollbackOfPoolSampledBlockIsSampled(t *testing.T) {
@@ -280,7 +280,7 @@ func TestBlockIDsFromShortOrZeroHash(t *testing.T) {
 
 func TestCatchUpReducedSet(t *testing.T) {
 	configure(t, Config{SampleRatio: 1})
-	SetNearTip(false)
+	SetNearTipFor(context.Background(), false)
 	recordSpans(t)
 	h := randomHash(t)
 
@@ -357,7 +357,7 @@ func TestDisableStopsBlockTracing(t *testing.T) {
 // Not t.Parallel: installs the process-wide tracing provider and configuration.
 func TestCompleteIncludesCatchupIngressWithoutSampling(t *testing.T) {
 	configure(t, Config{Complete: true, SampleRatio: 0})
-	SetNearTip(false)
+	SetNearTipFor(context.Background(), false)
 	recorder := recordSpans(t)
 	hash := randomHash(t)
 	_, blockSpan := StartBlock(context.Background(), StageBodyReceived,
@@ -367,7 +367,7 @@ func TestCompleteIncludesCatchupIngressWithoutSampling(t *testing.T) {
 		"block.header_received", fakeHeader{era: lcommon.Era{Id: 6}})
 	headerSpan.End()
 	require.True(t, Complete())
-	require.True(t, BlockSampled(hash, nil))
+	require.True(t, state.Load().sampled(hash, nil))
 	require.Len(t, recorder.Ended(), 2)
 }
 
@@ -436,17 +436,17 @@ func TestReconfigureForgetsPoolForcedDecisions(t *testing.T) {
 	pool := [28]byte{7}
 	configure(t, Config{SampleRatio: 0, AlwaysSamplePools: [][28]byte{pool}})
 	h := randomHash(t)
-	require.True(t, BlockSampled(h, pool[:]))
-	require.True(t, BlockSampled(h, nil))
+	require.True(t, state.Load().sampled(h, pool[:]))
+	require.True(t, state.Load().sampled(h, nil))
 
 	Configure(Config{SampleRatio: 0})
-	require.False(t, BlockSampled(h, nil))
+	require.False(t, state.Load().sampled(h, nil))
 
 	Configure(Config{SampleRatio: 0, AlwaysSamplePools: [][28]byte{pool}})
-	require.True(t, BlockSampled(h, pool[:]))
+	require.True(t, state.Load().sampled(h, pool[:]))
 	Disable()
 	Configure(Config{SampleRatio: 0})
-	require.False(t, BlockSampled(h, nil))
+	require.False(t, state.Load().sampled(h, nil))
 }
 
 func TestSpanCarriesFullBlockHash(t *testing.T) {
@@ -465,4 +465,65 @@ func TestSpanCarriesFullBlockHash(t *testing.T) {
 		}
 	}
 	require.Equal(t, hex.EncodeToString(h), got)
+}
+
+func TestSpansCarryChainInstance(t *testing.T) {
+	configure(t, Config{SampleRatio: 1})
+	recorder := recordSpans(t)
+	ctx := WithChainInstance(t.Context(), "preview")
+
+	_, span := Start(ctx, "node.start")
+	span.End()
+	_, span = StartWithOptions(ctx, "node.ready", trace.WithNewRoot())
+	span.End()
+	_, span = StartBlock(
+		ctx, StageApply, "block.apply", randomHash(t), nil,
+	)
+	span.End()
+
+	require.Len(t, recorder.Ended(), 3)
+	for _, ended := range recorder.Ended() {
+		var got string
+		for _, kv := range ended.Attributes() {
+			if kv.Key == "dingo.chain.instance" {
+				got = kv.Value.AsString()
+			}
+		}
+		require.Equal(t, "preview", got, ended.Name())
+	}
+}
+
+func TestNearTipStateIsScopedToChainInstance(t *testing.T) {
+	configure(t, Config{SampleRatio: 1})
+	recorder := recordSpans(t)
+	nearCtx := WithChainInstance(t.Context(), "near")
+	catchupCtx := WithChainInstance(t.Context(), "catchup")
+	SetNearTipFor(nearCtx, true)
+	SetNearTipFor(catchupCtx, false)
+
+	_, nearSpan := StartBlock(
+		nearCtx,
+		StageHeaderReceived,
+		"block.header.received",
+		randomHash(t),
+		nil,
+	)
+	nearSpan.End()
+	_, catchupSpan := StartBlock(
+		catchupCtx,
+		StageHeaderReceived,
+		"block.header.received",
+		randomHash(t),
+		nil,
+	)
+	catchupSpan.End()
+
+	require.Len(t, recorder.Ended(), 1)
+	var chain string
+	for _, attr := range recorder.Ended()[0].Attributes() {
+		if attr.Key == "dingo.chain.instance" {
+			chain = attr.Value.AsString()
+		}
+	}
+	require.Equal(t, "near", chain)
 }

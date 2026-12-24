@@ -17,7 +17,6 @@ package settingsresolve_test
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"maps"
 	"os"
 	"path/filepath"
@@ -35,41 +34,39 @@ import (
 	"github.com/blinklabs-io/dingo/internal/settingsresolve"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/plugin"
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 )
 
-// isolateConfigSnapshot snapshots the process-wide configuration state
-// (config.GetConfig()) on entry and republishes that exact snapshot on
-// cleanup, so no test in this file can observe another test's
-// settingsresolve.Apply publish regardless of run order.
-//
-// settingsresolve.Apply publishes its result via config.PublishConfig, the
-// same process-wide snapshot LoadConfig and ApplyFlags publish to in a
-// real process -- so within a single test binary that snapshot persists
-// across tests in this file exactly the way it persists across commands
-// in a real process. Before Apply published anything this was not a
-// hazard; now it is a real one, reproduced independently: with this
-// isolation removed, TestApplyAllowsExplicitPrune successfully publishing
-// an explicit SourceFlag provenance for StorageMode, immediately followed
-// by TestApplyResumesAPIStorageMode (which never sets StorageMode's
-// provenance itself, since it means to test the default case), makes that
-// second test's cfg := config.GetConfig() inherit the stale explicit
-// provenance and silently stop guarding against pruning an api database to
-// core -- exactly the destructive failure mode this feature exists to
-// prevent, now happening only under an unlucky test order. Per-test
-// SetProvenanceForTest(..., SourceDefault) resets (kept below on the tests
-// that already had them, for documentation and belt-and-braces) fix this
-// for the tests that have one, but are easy to forget on the next test
-// someone adds; this helper makes the leakage structurally impossible
-// instead by resetting the entire snapshot, not just the one field a given
-// test happens to care about. Call it at the top of every test in this
-// file that calls Apply or reads config.GetConfig() directly.
+// isolateConfigSnapshot restores the process-wide config after a test.
+// LoadConfig, ApplyFlags and settingsresolve.Apply publish to that snapshot.
+// A later test using GetConfig must never inherit another test's explicit
+// provenance, since this changes whether a persisted setting is resumed.
 func isolateConfigSnapshot(t *testing.T) {
 	t.Helper()
 	saved := config.GetConfig()
 	t.Cleanup(func() {
 		config.PublishConfig(saved)
 	})
+}
+
+// emptyConfigFile returns an explicit, empty config file. LoadConfig and
+// RecordSourceProvenance given "" fall back to the host's
+// $HOME/.dingo/dingo.yaml or /etc/dingo/dingo.yaml; passing this path keeps
+// the test independent of the machine it runs on.
+func emptyConfigFile(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "dingo.yaml")
+	require.NoError(t, os.WriteFile(path, []byte("{}\n"), 0o600))
+	return path
+}
+
+func applyConfigFlag(t *testing.T, cfg *config.Config, name, value string) {
+	t.Helper()
+	cmd := &cobra.Command{}
+	config.RegisterFlags(cmd)
+	require.NoError(t, cmd.PersistentFlags().Set(name, value))
+	require.NoError(t, config.ApplyFlags(cmd, cfg))
 }
 
 // seedDatabase leaves a data directory as this release does after a prior
@@ -159,18 +156,19 @@ func TestApplyResumesWithoutOpeningAStore(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, dbtest.CloseDatabase(db))
 
-	opened := false
-	defer settingsresolve.SetNewHost(func() (*plugin.Host, error) {
-		opened = true
-		return nil, errors.New("the read must not open a store")
-	})()
+	metadataDir := t.TempDir()
 	cfg := config.GetConfig()
 	cfg.DatabasePath = dir
 	cfg.Network = "preview"
-	cfg.Plugins.Storage.Metadata.Provider = "sqlite"
+	cfg.Plugins.Storage.Metadata = plugin.Selection{
+		Provider: "sqlite",
+		Config:   map[string]any{"dataDir": metadataDir},
+	}
 	require.NoError(t, settingsresolve.Apply(cfg))
 	require.Equal(t, "preprod", cfg.Network)
-	require.False(t, opened)
+	entries, err := os.ReadDir(metadataDir)
+	require.NoError(t, err)
+	require.Empty(t, entries, "opening the provider would create a metadata store")
 }
 
 // No test in this package calls t.Parallel: settingsresolve.Apply ends in
@@ -226,8 +224,7 @@ func TestApplyRejectsExplicitConflict(t *testing.T) {
 	dir := seedDatabase(t, map[string]string{"network": "preprod"})
 	cfg := config.GetConfig()
 	cfg.DatabasePath = dir
-	cfg.Network = "preview"
-	cfg.SetProvenanceForTest("Network", config.SourceFlag)
+	applyConfigFlag(t, cfg, "network", "preview")
 	err := settingsresolve.Apply(cfg)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "network")
@@ -252,8 +249,7 @@ func TestApplyAllowsExplicitPrune(t *testing.T) {
 	dir := seedDatabase(t, map[string]string{"storage_mode": "api"})
 	cfg := config.GetConfig()
 	cfg.DatabasePath = dir
-	cfg.StorageMode = "core"
-	cfg.SetProvenanceForTest("StorageMode", config.SourceFlag)
+	applyConfigFlag(t, cfg, "storage-mode", "core")
 	require.NoError(t, settingsresolve.Apply(cfg))
 	require.Equal(t, "core", cfg.StorageMode)
 }
@@ -365,23 +361,13 @@ func TestApplyProceedsOnUnreadableSidecar(t *testing.T) {
 // magic, and could not sync with anything. This asserts the fix directly:
 // config.GetConfig() must reflect the override, not just the cfg pointer
 // Apply was given.
-//
-// SetProvenanceForTest(..., SourceDefault) isolates this test from
-// whatever a previous test in this file may have already published to the
-// shared process-wide snapshot via config.GetConfig()/PublishConfig --
-// TestApplyAllowsExplicitPrune above, for one, publishes an explicit
-// StorageMode provenance, and Network/StorageMode fields visible through
-// config.GetConfig() persist across tests in this package the same way
-// they persist across commands in a real process. This test's own
-// assertion must hold regardless of what ran before it, not by relying on
-// file declaration order.
 func TestApplyResumesNetworkFromDefaultPublishesToGetConfig(t *testing.T) {
 	isolateConfigSnapshot(t)
 	dir := seedDatabase(t, map[string]string{"network": "preprod"})
 	cfg := config.GetConfig()
 	cfg.DatabasePath = dir
 	cfg.Network = "preview" // the built-in default
-	cfg.SetProvenanceForTest("Network", config.SourceDefault)
+	require.False(t, cfg.Provenance().IsExplicit("Network"))
 
 	require.NoError(t, settingsresolve.Apply(cfg))
 	require.Equal(t, "preprod", cfg.Network)
@@ -400,7 +386,7 @@ func TestApplyResumesAPIStorageModePublishesToGetConfig(t *testing.T) {
 	cfg := config.GetConfig()
 	cfg.DatabasePath = dir
 	cfg.StorageMode = "core" // the built-in default
-	cfg.SetProvenanceForTest("StorageMode", config.SourceDefault)
+	require.False(t, cfg.Provenance().IsExplicit("StorageMode"))
 
 	require.NoError(t, settingsresolve.Apply(cfg))
 	require.Equal(t, "api", cfg.StorageMode)
@@ -424,7 +410,7 @@ func TestApplyReDerivesMidnightDefaultsOnResumedNetwork(t *testing.T) {
 	isolateConfigSnapshot(t)
 	dir := seedDatabase(t, map[string]string{"network": "mainnet"})
 
-	cfg, err := config.LoadConfig("")
+	cfg, err := config.LoadConfig(emptyConfigFile(t))
 	require.NoError(t, err)
 	require.Equal(t, "preview", cfg.Network)
 	cfg.Midnight.Enabled = true
@@ -487,7 +473,7 @@ func TestApplyPreservesExplicitMidnightFieldOnResumedNetwork(t *testing.T) {
 	isolateConfigSnapshot(t)
 	dir := seedDatabase(t, map[string]string{"network": "mainnet"})
 
-	baseline, err := config.LoadConfig("")
+	baseline, err := config.LoadConfig(emptyConfigFile(t))
 	require.NoError(t, err)
 	previewPolicy := baseline.Midnight.CNightPolicyID
 	require.NotEmpty(t, previewPolicy)
@@ -556,7 +542,16 @@ func TestApplyAcceptsAnAPINodeRestart(t *testing.T) {
 			cfg := config.GetConfig()
 			cfg.DatabasePath = dir
 			cfg.StorageMode = "api"
-			cfg.SetProvenanceForTest("StorageMode", source)
+			switch source {
+			case config.SourceFlag:
+				applyConfigFlag(t, cfg, "storage-mode", "api")
+			case config.SourceEnv:
+				t.Setenv("DINGO_STORAGE_MODE", "api")
+				require.NoError(t, cfg.RecordSourceProvenance(emptyConfigFile(t)))
+			case config.SourceDefault:
+				// The API mode represents the default for this case.
+			}
+			require.Equal(t, source, cfg.Provenance()["StorageMode"])
 			require.NoError(t, settingsresolve.Apply(cfg))
 			require.Equal(t, "api", cfg.StorageMode,
 				"the configured mode is the IndexerDB's and stays api")
@@ -573,40 +568,38 @@ func TestApplyWithIndexerDBStillRefusesTheWrongNetwork(t *testing.T) {
 	cfg := config.GetConfig()
 	cfg.DatabasePath = dir
 	cfg.StorageMode = "api"
-	cfg.Network = "preview"
-	cfg.SetProvenanceForTest("Network", config.SourceFlag)
+	applyConfigFlag(t, cfg, "network", "preview")
 	require.Error(t, settingsresolve.Apply(cfg))
 }
 
-// serverAsSQLiteHost registers SQLite stores under a server provider's name:
-// the configured store in dir, its consensus namespace in dir/core.
-func serverAsSQLiteHost(provider string) func() (*plugin.Host, error) {
-	return func() (*plugin.Host, error) {
-		host := plugin.NewHost()
-		err := plugin.Register(
-			host,
-			plugin.Descriptor{
-				Capability: plugin.CapabilityStorageMetadata,
-				Name:       provider,
-			},
-			func() struct{} { return struct{}{} },
-			func(_ context.Context, _ struct{}, deps metadata.ProviderDependencies) (*sqlstore.Store, plugin.Instance, error) {
-				dir := deps.DataDir
-				if deps.CoreNamespace {
-					dir = filepath.Join(dir, "core")
-				}
-				store, err := sqlite.NewSQLStore(sqlite.Config{DataDir: dir}, deps)
-				if err != nil {
-					return nil, nil, err
-				}
-				return store, plugin.Lifecycle{
-					StartFunc: store.Start,
-					StopFunc:  store.CloseContext,
-				}, nil
-			},
-		)
-		return host, err
-	}
+// sqliteProviderHost gives a configured server name a local store, so these
+// tests can check provider selection and refusal without a server.
+func sqliteProviderHost(t *testing.T, provider string) *plugin.Host {
+	t.Helper()
+	host := plugin.NewHost()
+	require.NoError(t, plugin.Register(
+		host,
+		plugin.Descriptor{
+			Capability: plugin.CapabilityStorageMetadata,
+			Name:       provider,
+		},
+		func() struct{} { return struct{}{} },
+		func(_ context.Context, _ struct{}, deps metadata.ProviderDependencies) (*sqlstore.Store, plugin.Instance, error) {
+			dir := deps.DataDir
+			if deps.CoreNamespace {
+				dir = filepath.Join(dir, "core")
+			}
+			store, err := sqlite.NewSQLStore(sqlite.Config{DataDir: dir}, deps)
+			if err != nil {
+				return nil, nil, err
+			}
+			return store, plugin.Lifecycle{
+				StartFunc: store.Start,
+				StopFunc:  store.CloseContext,
+			}, nil
+		},
+	))
+	return host
 }
 
 // A v0.94.2 API store interrupted during its metadata backfill is refused
@@ -660,64 +653,138 @@ func TestApplyReadsNoReleasedStoreOnceTheSettingsMoved(t *testing.T) {
 	require.NoError(t, settingsresolve.Apply(cfg))
 }
 
-// A v0.94.2 API store interrupted during its metadata backfill is refused by
-// the open of its provider, before that open migrates the schema: on a
-// PostgreSQL or MySQL store, and on a SQLite store outside the data directory,
-// none of which the read of the data directory's SQLite file covers. The
-// store is left as v0.94.2 wrote it, which that release still opens.
-func TestApplyRefusesAnInterruptedBackfillBeforeTheProviderMigrates(
-	t *testing.T,
-) {
+// The provider must refuse an interrupted legacy store that the SQLite
+// probe does not cover, including a SQLite store placed outside DatabasePath.
+func TestApplyRefusesAnInterruptedBackfillBeforeTheProviderMigrates(t *testing.T) {
 	isolateConfigSnapshot(t)
-	for _, tc := range []struct {
-		name     string
-		provider string
-		external bool
-	}{
-		{name: "postgres", provider: "postgres"},
-		{name: "mysql", provider: "mysql"},
-		{name: "sqlite outside the data directory", provider: "sqlite", external: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+	dir, storeDir := t.TempDir(), t.TempDir()
+	cfg := config.GetConfig()
+	cfg.DatabasePath = dir
+	cfg.StorageMode = "api"
+	cfg.Plugins.Storage.Metadata = plugin.Selection{
+		Provider: "sqlite",
+		Config:   map[string]any{"dataDir": storeDir},
+	}
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "blob"), 0o755))
+	requireInterruptedProviderState(t, storeDir, func() error {
+		return settingsresolve.Apply(cfg)
+	})
+}
+
+func TestConfiguredServerProviderRefusesAnInterruptedBackfill(t *testing.T) {
+	for _, provider := range []string{"postgres", "mysql"} {
+		t.Run(provider, func(t *testing.T) {
 			dir := t.TempDir()
-			storeDir := dir
-			cfg := config.GetConfig()
-			cfg.DatabasePath = dir
-			cfg.StorageMode = "api"
-			cfg.Plugins.Storage.Metadata = plugin.Selection{Provider: tc.provider}
-			if tc.external {
-				storeDir = t.TempDir()
-				cfg.Plugins.Storage.Metadata.Config = map[string]any{
-					"dataDir": storeDir,
-				}
-				require.NoError(t, os.Mkdir(filepath.Join(dir, "blob"), 0o755))
-			} else {
-				defer settingsresolve.SetNewHost(
-					serverAsSQLiteHost(tc.provider),
-				)()
+			cfg := &config.Config{
+				DatabasePath: dir,
+				StorageMode:  "api",
+				Plugins: config.PluginsConfig{
+					Storage: config.StoragePluginsConfig{
+						Metadata: plugin.Selection{Provider: provider},
+					},
+				},
 			}
-			require.NoError(t, dbtest.SeedReleasedMetadata(storeDir, "backfill"))
-			before, err := dbtest.MetadataFingerprint(storeDir)
-			require.NoError(t, err)
+			requireInterruptedProviderState(t, dir, func() error {
+				host := sqliteProviderHost(t, provider)
+				defer func() { require.NoError(t, host.Stop(t.Context())) }()
+				_, _, err := settingsresolve.ReadGateValuesOnHostForTest(
+					t.Context(), host, cfg,
+				)
+				return err
+			})
+		})
+	}
+}
 
-			err = settingsresolve.Apply(cfg)
-			require.ErrorIs(t, err, settingsresolve.ErrInterruptedBackfill)
-			require.ErrorContains(t, err, "start dingo v0.94.2")
+func requireInterruptedProviderState(t *testing.T, dir string, read func() error) {
+	t.Helper()
+	require.NoError(t, dbtest.SeedReleasedMetadata(dir, "backfill"))
+	before, err := dbtest.MetadataFingerprint(dir)
+	require.NoError(t, err)
 
-			after, err := dbtest.MetadataFingerprint(storeDir)
-			require.NoError(t, err)
-			require.Equal(t, before, after,
-				"the refusal changed the released store")
-			status, err := dbtest.ReleasedMetadataSyncStatus(storeDir)
-			require.NoError(t, err, "v0.94.2 no longer opens the store")
-			require.Equal(t, "backfill", status)
+	err = read()
+	require.ErrorIs(t, err, settingsresolve.ErrInterruptedBackfill)
+	require.ErrorContains(t, err, "start dingo v0.94.2")
 
-			// The same store with its backfill finished upgrades.
-			require.NoError(t, os.RemoveAll(storeDir))
-			require.NoError(t, dbtest.SeedReleasedMetadata(storeDir, ""))
-			require.NoError(t, settingsresolve.Apply(cfg))
-			_, err = dbtest.ReleasedMetadataSyncStatus(storeDir)
-			require.ErrorIs(t, err, migrations.ErrNewerSchema)
+	after, err := dbtest.MetadataFingerprint(dir)
+	require.NoError(t, err)
+	require.Equal(t, before, after, "the refusal changed the released store")
+	status, err := dbtest.ReleasedMetadataSyncStatus(dir)
+	require.NoError(t, err, "v0.94.2 no longer opens the store")
+	require.Equal(t, "backfill", status)
+
+	// The same store with its backfill finished upgrades.
+	require.NoError(t, os.RemoveAll(dir))
+	require.NoError(t, dbtest.SeedReleasedMetadata(dir, ""))
+	require.NoError(t, read())
+	_, err = dbtest.ReleasedMetadataSyncStatus(dir)
+	require.ErrorIs(t, err, migrations.ErrNewerSchema)
+}
+
+// legacyStoreWithPendingWAL returns a data directory whose metadata.sqlite
+// has its latest commits only in the WAL, as a store a process killed before
+// checkpointing leaves behind.
+func legacyStoreWithPendingWAL(t *testing.T, syncStatus string) string {
+	t.Helper()
+	src := filepath.Join(t.TempDir(), "metadata.sqlite")
+	writer, err := sql.Open(
+		"sqlite",
+		"file:"+src+"?_pragma=journal_mode(wal)&_pragma=wal_autocheckpoint(0)",
+	)
+	require.NoError(t, err)
+	writer.SetMaxOpenConns(1)
+	// The writer stays open until the copy is taken, so the WAL is never
+	// checkpointed.
+	defer writer.Close()
+	for _, stmt := range []string{
+		`CREATE TABLE sync_state(sync_key TEXT PRIMARY KEY, value TEXT)`,
+		`CREATE TABLE node_settings_gate(name TEXT PRIMARY KEY, value TEXT)`,
+		`INSERT INTO node_settings_gate VALUES('storage_mode','api')`,
+		`INSERT INTO sync_state VALUES('sync_status','` + syncStatus + `')`,
+	} {
+		_, err := writer.Exec(stmt)
+		require.NoError(t, err)
+	}
+	dir := t.TempDir()
+	for _, suffix := range []string{"", "-wal"} {
+		data, err := os.ReadFile(src + suffix)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(
+			filepath.Join(dir, "metadata.sqlite"+suffix), data, 0o600,
+		))
+	}
+	info, err := os.Stat(filepath.Join(dir, "metadata.sqlite-wal"))
+	require.NoError(t, err)
+	require.NotZero(t, info.Size(), "the fixture needs an uncheckpointed WAL")
+	return dir
+}
+
+// The probe's connection is the first to open a store whose WAL was never
+// checkpointed. When its close leaves that WAL behind, the provider's open
+// that follows rebuilds the WAL-index and replays the same frames again.
+func TestInterruptedBackfillProbeLeavesNoWALForTheNextOpen(t *testing.T) {
+	t.Parallel()
+	for status, refused := range map[string]bool{"backfill": true, "": false} {
+		t.Run("status="+status, func(t *testing.T) {
+			t.Parallel()
+			dir := legacyStoreWithPendingWAL(t, status)
+			cfg := &config.Config{DatabasePath: dir}
+			cfg.Plugins.Storage.Metadata.Provider = "sqlite"
+
+			err := settingsresolve.RefuseInterruptedBackfillForTest(cfg)
+			if refused {
+				require.ErrorIs(t, err, settingsresolve.ErrInterruptedBackfill)
+			} else {
+				require.NoError(t, err)
+			}
+
+			info, statErr := os.Stat(filepath.Join(dir, "metadata.sqlite-wal"))
+			if statErr == nil {
+				require.Zero(t, info.Size(),
+					"the probe left an uncheckpointed WAL for the next open to recover")
+			} else {
+				require.ErrorIs(t, statErr, os.ErrNotExist)
+			}
 		})
 	}
 }

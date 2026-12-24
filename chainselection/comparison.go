@@ -39,10 +39,3 @@ func ComparePraosTips(
 ) ChainComparisonResult {
 	return praos.ComparePraosTips(tipA, tipB, viewA, viewB)
 }
-
-// PreferPraosCandidate delegates to consensus/praos.
-func PreferPraosCandidate(
-	ours, cand PraosTiebreakerView,
-) bool {
-	return praos.PreferPraosCandidate(ours, cand)
-}

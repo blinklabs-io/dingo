@@ -15,7 +15,6 @@
 package sqlstore
 
 import (
-	"database/sql"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -90,13 +89,11 @@ func TestRollbackDeletesAppliedIdentityAndKeepsImportedProducer(t *testing.T) {
 		`SELECT COUNT(*) FROM utxo`).Scan(&outputs))
 	require.Zero(t, applied)
 	require.Equal(t, 1, outputs, "only the imported output remains")
-	var spentBy sql.NullInt64
-	var deletedSlot int64
+	var spends int
 	require.NoError(t, store.writeDB.QueryRow(
-		`SELECT spent_at_tx_id, deleted_slot FROM utxo`,
-	).Scan(&spentBy, &deletedSlot))
-	require.False(t, spentBy.Valid)
-	require.Zero(t, deletedSlot)
+		`SELECT COUNT(*) FROM utxo_spend`,
+	).Scan(&spends))
+	require.Zero(t, spends)
 
 	var violations int
 	require.NoError(t, store.writeDB.QueryRow(

@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math/big"
 	"strings"
 
 	"github.com/blinklabs-io/dingo/database/types"
@@ -39,6 +40,9 @@ var (
 	ErrExactAddressRequiresCbor = errors.New(
 		"exact address matching requires output CBOR",
 	)
+	ErrOutputFilterRequiresPage = errors.New(
+		"an output filter requires a bounded page scan",
+	)
 	ErrOffsetKeysetUnsupported = errors.New(
 		"keyset pagination (After) does not support Offset",
 	)
@@ -50,6 +54,15 @@ var (
 	)
 )
 
+// ErrExactAddressIndexIncomplete reports a read that matches exact addresses
+// through the API-mode utxo_address index while that index does not cover
+// every output: outside API storage mode, which never writes it, or before
+// its startup backfill has finished. Exact identity is then available only
+// from output CBOR.
+var ErrExactAddressIndexIncomplete = errors.New(
+	"exact address index is incomplete",
+)
+
 // UtxoAddressPattern carries explicit address-match intent through the shared
 // query API. Fields within one pattern are ANDed; multiple patterns are ORed.
 // ExactAddress is the complete serialized address, while PaymentPart and
@@ -59,11 +72,17 @@ var (
 // script (true) or key (false) payment credentials. Key and script hashes
 // share one 28-byte namespace, so a bare credential lookup needs it to keep
 // the two apart.
+//
+// DelegationTag, when set alongside DelegationPart, restricts the match to a
+// key (0) or script (1) stake credential, the utxo credential_tag. A stake
+// account is one credential of one kind, so an account lookup sets it to
+// keep a key account from matching a script account with the same hash.
 type UtxoAddressPattern struct {
 	ExactAddress   []byte
 	PaymentPart    []byte
 	DelegationPart []byte
 	PaymentScript  *bool
+	DelegationTag  *uint8
 }
 
 // ExactUtxoAddressPattern builds an exact pattern from a decoded address.
@@ -73,6 +92,15 @@ func ExactUtxoAddressPattern(addr ledger.Address) (UtxoAddressPattern, error) {
 		return UtxoAddressPattern{}, fmt.Errorf("encode exact address: %w", err)
 	}
 	return UtxoAddressPattern{ExactAddress: addrBytes}, nil
+}
+
+// UtxoAssetPattern names the native assets an output may hold. An empty
+// PolicyID matches every policy and a nil Name every name, so a pattern with
+// neither matches any native asset; a non-nil empty Name matches only the
+// empty asset name.
+type UtxoAssetPattern struct {
+	PolicyID []byte
+	Name     []byte
 }
 
 // RequiresExactAddressFilter reports whether candidate rows must be checked
@@ -119,6 +147,12 @@ func MatchesUtxoAddressPatterns(
 		if len(pattern.DelegationPart) > 0 &&
 			!bytes.Equal(addr.StakeKeyHash().Bytes(), pattern.DelegationPart) {
 			continue
+		}
+		if len(pattern.DelegationPart) > 0 && pattern.DelegationTag != nil {
+			tag, ok := StakeCredentialTagFromAddress(addr)
+			if !ok || tag != *pattern.DelegationTag {
+				continue
+			}
 		}
 		return true, nil
 	}
@@ -191,12 +225,94 @@ func AppendUtxoAddressPatternOrBranch(
 		}
 		ands = append(ands, "utxo.staking_key_id = "+CredentialIDSubquery)
 		branchArgs = append(branchArgs, pattern.DelegationPart)
+		if pattern.DelegationTag != nil {
+			ands = append(ands, "utxo.credential_tag = ?")
+			branchArgs = append(branchArgs, *pattern.DelegationTag)
+		}
 	}
 	if len(ands) == 0 {
 		return ErrEmptyUtxoAddressPattern
 	}
 	*ors = append(*ors, "("+strings.Join(ands, " AND ")+")")
 	*args = append(*args, branchArgs...)
+	return nil
+}
+
+// IndexedUtxoAddress returns the utxo_address key (rendered address) of
+// patterns when they are exactly one bare exact address, the only shape a
+// store reads from the address index alone. A single address keeps the read
+// one idx_utxo_address_order range already in creation order; several would
+// need a sort across ranges and one bind per address. ok is false otherwise.
+func IndexedUtxoAddress(
+	patterns []UtxoAddressPattern,
+) (address []byte, ok bool, err error) {
+	if len(patterns) != 1 {
+		return nil, false, nil
+	}
+	p := patterns[0]
+	if len(p.ExactAddress) == 0 || len(p.PaymentPart) > 0 ||
+		len(p.DelegationPart) > 0 {
+		return nil, false, nil
+	}
+	address, err = renderedUtxoAddress(p.ExactAddress)
+	if err != nil {
+		return nil, false, err
+	}
+	return address, true, nil
+}
+
+// renderedUtxoAddress is the utxo_address key of a serialized address: the
+// rendered form UtxoLedgerToModel stores in Utxo.Address.
+func renderedUtxoAddress(exact []byte) ([]byte, error) {
+	addr, err := lcommon.NewAddressFromBytes(exact)
+	if err != nil {
+		return nil, fmt.Errorf("decode exact address: %w", err)
+	}
+	return []byte(addr.String()), nil
+}
+
+// AppendIndexedUtxoAddressPatternOrBranch is AppendUtxoAddressPatternOrBranch
+// for a store whose utxo_address index is complete, for a query the address
+// index cannot drive alone (see IndexedUtxoAddress): several exact addresses,
+// or exact addresses mixed with credential patterns. An exact pattern's branch also
+// requires the output's indexed rendered address, so outputs that share only
+// its credentials are rejected in SQL instead of after their CBOR is
+// resolved.
+func AppendIndexedUtxoAddressPatternOrBranch(
+	ors *[]string,
+	args *[]any,
+	pattern UtxoAddressPattern,
+) error {
+	if len(pattern.ExactAddress) == 0 {
+		return AppendUtxoAddressPatternOrBranch(ors, args, pattern)
+	}
+	rendered, err := renderedUtxoAddress(pattern.ExactAddress)
+	if err != nil {
+		return err
+	}
+	var branch []string
+	var branchArgs []any
+	if err := AppendUtxoAddressPatternOrBranch(
+		&branch,
+		&branchArgs,
+		pattern,
+	); err != nil {
+		return err
+	}
+	if len(branch) != 1 {
+		return fmt.Errorf(
+			"exact address pattern produced %d predicate branches, expected 1",
+			len(branch),
+		)
+	}
+	*ors = append(
+		*ors,
+		"("+branch[0]+" AND EXISTS (SELECT 1 FROM utxo_address"+
+			" WHERE utxo_address.utxo_id = utxo.id"+
+			" AND utxo_address.address_id ="+
+			" (SELECT id FROM address WHERE address = ?)))",
+	)
+	*args = append(append(*args, branchArgs...), rendered)
 	return nil
 }
 
@@ -325,13 +441,17 @@ type Utxo struct {
 	// DatumOffset is the stored CBOR offset of Datum. Only
 	// GetMidnightCandidates sets it.
 	DatumOffset []byte
-	ScriptRef   []byte // Reference script bytes, not stored in metadata DB
+	// CborOffset is the output's CBOR entry in the IndexerDB: an encoded
+	// block offset, or the raw CBOR once the block has expired. A writer sets
+	// it and the row is written with it; readers of the row leave it empty.
+	CborOffset []byte
+	ScriptRef  []byte // Reference script bytes, not stored in metadata DB
 	// ReferenceScriptHash is the hash of the script the output carries as a
 	// reference script. It is not a utxo column; API storage mode indexes it
 	// in utxo_reference_script.
 	ReferenceScriptHash []byte
 	// SpentAtTxHash is the hash of the transaction that spent the output,
-	// empty while it is unspent. The table stores the spender's row id
+	// empty while it is unspent. utxo_spend stores the spender's row id
 	// (SpentAtTxID); readers project the hash. types.NullableHash serializes
 	// an empty value to SQL NULL.
 	SpentAtTxHash types.NullableHash
@@ -340,15 +460,15 @@ type Utxo struct {
 	SpentAtTxID *uint
 	ID          uint
 	AddedSlot   uint64
+	// DeletedSlot is the slot of the output's spend, 0 while it is unspent.
 	DeletedSlot uint64
 	Amount      types.Uint64
 	OutputIdx   uint32
 	// PaymentScript is true when the output's payment credential is a
 	// script hash (as opposed to a key hash). It is derived from the
 	// address type at index time and used to compute the network's
-	// script-locked supply (see GetScriptLockedSupply). The composite
-	// index (deleted_slot, payment_script, amount) lets the supply sum
-	// scan only live script UTxOs.
+	// script-locked supply (see GetScriptLockedSupply), which the writers of
+	// outputs and spend rows keep as a running total.
 	PaymentScript bool
 	// Pointer is set only for a pointer address (types 4 and 5), which
 	// designates a stake registration certificate by position instead of
@@ -401,6 +521,20 @@ const (
 	UtxoHistoryStatusSpent
 )
 
+// UtxoHistoryAssetPath is the access path of a FilterByAsset history read
+// with MatchAllAddresses. Both paths return the same rows.
+type UtxoHistoryAssetPath uint8
+
+const (
+	// UtxoHistoryAssetPathUnset lets the store choose the path.
+	UtxoHistoryAssetPathUnset UtxoHistoryAssetPath = iota
+	// UtxoHistoryAssetPathHoldings reads the asset's holdings first.
+	UtxoHistoryAssetPathHoldings
+	// UtxoHistoryAssetPathCreationOrder reads outputs in creation order from
+	// the cursor.
+	UtxoHistoryAssetPathCreationOrder
+)
+
 // UtxoHistoryQuery selects historical UTxOs in producing-chain order.
 // Created and spent slot bounds are inclusive. A non-nil AssetName matches
 // that exact asset name; nil matches every name under AssetPolicyID. Spent
@@ -422,6 +556,20 @@ type UtxoHistoryQuery struct {
 	Descending        bool
 	After             *UtxoOrderingCursor
 	Limit             int
+	// ExactAddressIndexed tells the store that the API-mode utxo_address
+	// index is complete, so an ExactAddress pattern is matched on its
+	// rendered address in SQL rather than only coarsely by credential, and a
+	// query of a single exact address is read from the address index. The
+	// coordinated Database sets it; a store must not assume it otherwise,
+	// because an incomplete index would drop rows.
+	ExactAddressIndexed bool
+	// AssetPath is the access path of a FilterByAsset read with
+	// MatchAllAddresses. When it is unset the store chooses one by counting
+	// the asset's holdings, spent ones included, unless the query names a
+	// transaction, and records the choice here, so a caller paging with the
+	// same query keeps one path and counts once. A caller that changes any field other than After and
+	// Limit resets it.
+	AssetPath UtxoHistoryAssetPath
 }
 
 // UtxoOrderingCursor is the keyset position for SearchUtxos.
@@ -488,10 +636,22 @@ type UtxoAddressPage struct {
 // FilterByAsset: when true, AssetPolicyID is required; AssetName nil matches any name under
 // the policy (same semantics as GetUtxosByAssets).
 //
+// AnyAsset: when non-empty, a UTxO matches only if it also holds an asset
+// matching at least one of the patterns. It is ANDed with FilterByAsset and,
+// like it, read from the asset holdings rather than decoded from each output.
+//
 // CreatedFrom / CreatedTo: inclusive bounds on the producing transaction
 // position (slot, block index), the same position the ordering uses. Nil
 // leaves that side open. Both GetUtxosByAddressWithOrdering and
 // CountUtxosByAddressWithOrdering apply them, so a ranged listing pages in SQL.
+//
+// OutputFilter: when non-nil, a candidate that satisfies the address and asset
+// fields matches only if OutputFilter also reports true for its decoded
+// output. It cannot be expressed in SQL, so only the page scans apply it
+// (Database.UtxosByAddressPage, UtxosByAddressBoundedPage and
+// ScanUtxosByAddress, and LedgerState.UtxosByAddressBoundedPage);
+// GetUtxosByAddressWithOrdering and CountUtxosByAddressWithOrdering reject a
+// query that sets it.
 type UtxoWithOrderingQuery struct {
 	MatchAllAddresses bool
 	AddressPatterns   []UtxoAddressPattern
@@ -507,8 +667,10 @@ type UtxoWithOrderingQuery struct {
 	FilterByAsset       bool
 	AssetPolicyID       []byte
 	AssetName           []byte
+	AnyAsset            []UtxoAssetPattern
 	CreatedFrom         *AddressTransactionPosition
 	CreatedTo           *AddressTransactionPosition
+	OutputFilter        func(ledger.TransactionOutput) bool
 }
 
 func (u *Utxo) Decode() (ledger.TransactionOutput, error) {
@@ -629,7 +791,8 @@ type AddressBalance struct {
 type AssetBalance struct {
 	PolicyId []byte
 	Name     []byte
-	Amount   uint64
+	// Amount can exceed uint64 even when each output fits.
+	Amount *big.Int
 }
 
 // UtxoSlot allows providing a slot number with a ledger.Utxo object

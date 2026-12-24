@@ -93,6 +93,26 @@ func TestDijkstraBatchPendingBalanceAgreesWithAppliedBalance(t *testing.T) {
 		Reward:     dbtypes.Uint64(100),
 		Active:     true,
 	}))
+	// Admission's MEMPOOL rule rejects a transaction none of whose spending
+	// inputs exists, ahead of the withdrawal rule under test.
+	fundedAddr, err := lcommon.NewAddressFromParts(
+		lcommon.AddressTypeKeyNone,
+		lcommon.AddressNetworkTestnet,
+		bytes.Repeat([]byte{0xe5}, lcommon.AddressHashSize),
+		nil,
+	)
+	require.NoError(t, err)
+	fundedOutput, err := cbor.Encode(&shelley.ShelleyTransactionOutput{
+		OutputAddress: fundedAddr,
+		OutputAmount:  5_000_000,
+	})
+	require.NoError(t, err)
+	for _, ref := range []batchRef{
+		topIn, {seed: 0xf1}, {seed: 0xf3}, {seed: 0xf4},
+	} {
+		// #nosec G115 -- test index
+		fxSeedOutput(t, db, ref.txID(), uint32(ref.index), 1, fundedOutput)
+	}
 	era := eras.EraDesc{
 		Id:   eras.DijkstraEraDesc.Id,
 		Name: "batch-withdrawal-rule",
@@ -129,7 +149,7 @@ func TestDijkstraBatchPendingBalanceAgreesWithAppliedBalance(t *testing.T) {
 	ls.metrics.init(prometheus.NewRegistry())
 	ls.publishSnapshotsLocked()
 
-	pool, err := dingomempool.NewMempool(dingomempool.MempoolConfig{
+	pool, err := dingomempool.NewFIFO(dingomempool.MempoolConfig{
 		Validator:       ls,
 		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
 		PromRegistry:    prometheus.NewRegistry(),
@@ -244,7 +264,7 @@ func TestMempoolIndexesConfirmedInputsThroughLedgerSession(t *testing.T) {
 	ls.metrics.init(prometheus.NewRegistry())
 	ls.publishSnapshotsLocked()
 
-	pool, err := dingomempool.NewMempool(dingomempool.MempoolConfig{
+	pool, err := dingomempool.NewFIFO(dingomempool.MempoolConfig{
 		Validator:       ls,
 		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
 		PromRegistry:    prometheus.NewRegistry(),

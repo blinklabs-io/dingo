@@ -8,10 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"unicode/utf8"
 )
 
-const maxCBORDepth = 1024
+const (
+	maxCBORDepth = 1024
+	rationalTag  = 30
+)
 
 type cborHead struct {
 	major      byte
@@ -34,7 +38,10 @@ func NormalizeCBOR(data []byte) ([]byte, error) {
 		return nil, err
 	}
 	if normalizer.off != len(data) {
-		return nil, fmt.Errorf("%d trailing bytes after the top-level CBOR item", len(data)-normalizer.off)
+		return nil, fmt.Errorf(
+			"%d trailing bytes after the top-level CBOR item",
+			len(data)-normalizer.off,
+		)
 	}
 	check := cborNormalizer{data: normalized}
 	secondPass, err := check.item(0)
@@ -62,8 +69,13 @@ func (n *cborNormalizer) item(depth int) ([]byte, error) {
 		}
 		return append([]byte(nil), n.data[start:n.off]...), nil
 	}
-	if head.indefinite && head.major != 2 && head.major != 3 && head.major != 4 && head.major != 5 {
-		return nil, fmt.Errorf("indefinite CBOR item has unsupported major type %d", head.major)
+	if head.indefinite && head.major != 2 && head.major != 3 &&
+		head.major != 4 &&
+		head.major != 5 {
+		return nil, fmt.Errorf(
+			"indefinite CBOR item has unsupported major type %d",
+			head.major,
+		)
 	}
 
 	switch head.major {
@@ -107,6 +119,9 @@ func (n *cborNormalizer) item(depth int) ([]byte, error) {
 			encoded = append(encoded, encodeHead(2, uint64(len(magnitude)))...)
 			return append(encoded, magnitude...), nil
 		}
+		if head.argument == rationalTag {
+			content = reduceRational(content)
+		}
 		encoded := encodeHead(6, head.argument)
 		return append(encoded, content...), nil
 	case 7:
@@ -125,7 +140,9 @@ func (n *cborNormalizer) string(head cborHead, depth int) ([]byte, error) {
 				return nil, err
 			}
 			if chunk.major != head.major || chunk.indefinite {
-				return nil, errors.New("indefinite CBOR string has an invalid chunk")
+				return nil, errors.New(
+					"indefinite CBOR string has an invalid chunk",
+				)
 			}
 			part, err := n.readBytes(chunk.argument)
 			if err != nil {
@@ -261,7 +278,10 @@ func (n *cborNormalizer) readHead() (cborHead, error) {
 	case head.additional == 31:
 		head.indefinite = true
 	default:
-		return cborHead{}, fmt.Errorf("reserved CBOR additional information %d", head.additional)
+		return cborHead{}, fmt.Errorf(
+			"reserved CBOR additional information %d",
+			head.additional,
+		)
 	}
 	return head, nil
 }
@@ -290,7 +310,9 @@ func decodeDefiniteBytes(data []byte) ([]byte, error) {
 		return nil, err
 	}
 	if head.major != 2 || head.indefinite {
-		return nil, errors.New("bignum magnitude must be a definite byte string")
+		return nil, errors.New(
+			"bignum magnitude must be a definite byte string",
+		)
 	}
 	value, err := n.readBytes(head.argument)
 	if err != nil {
@@ -310,7 +332,11 @@ func encodeHead(major byte, argument uint64) []byte {
 	case argument <= 0xff:
 		return []byte{prefix | 24, byte(argument)}
 	case argument <= 0xffff:
-		return []byte{prefix | 25, byte((argument >> 8) & 0xff), byte(argument & 0xff)}
+		return []byte{
+			prefix | 25,
+			byte((argument >> 8) & 0xff),
+			byte(argument & 0xff),
+		}
 	case argument <= 0xffffffff:
 		return []byte{
 			prefix | 26,
@@ -332,4 +358,90 @@ func encodeHead(major byte, argument uint64) []byte {
 			byte(argument & 0xff),
 		}
 	}
+}
+
+// reduceRational returns a normalized [numerator, denominator] pair in lowest
+// terms. The ledger decodes a rational into a reduced value, so the reference
+// encodings carry the reduced form. Anything else, a zero or negative
+// denominator included, is returned untouched.
+func reduceRational(pair []byte) []byte {
+	if len(pair) == 0 || pair[0] != 0x82 {
+		return pair
+	}
+	numerator, rest, ok := readNormalizedInteger(pair[1:])
+	if !ok {
+		return pair
+	}
+	denominator, rest, ok := readNormalizedInteger(rest)
+	if !ok || len(rest) != 0 || denominator.Sign() <= 0 {
+		return pair
+	}
+	divisor := new(
+		big.Int,
+	).GCD(nil, nil, new(big.Int).Abs(numerator), denominator)
+	numerator.Quo(numerator, divisor)
+	denominator.Quo(denominator, divisor)
+	reduced := []byte{0x82}
+	reduced = appendInteger(reduced, numerator)
+	return appendInteger(reduced, denominator)
+}
+
+// readNormalizedInteger reads one integer item in the normal form item
+// produces: a native head, or a bignum of more than eight bytes.
+func readNormalizedInteger(data []byte) (*big.Int, []byte, bool) {
+	if len(data) == 0 {
+		return nil, nil, false
+	}
+	reader := cborNormalizer{data: data}
+	head, err := reader.readHead()
+	if err != nil || head.indefinite {
+		return nil, nil, false
+	}
+	switch head.major {
+	case 0:
+		return new(big.Int).SetUint64(head.argument), data[reader.off:], true
+	case 1:
+		value := new(big.Int).SetUint64(head.argument)
+		return value.Neg(
+			value.Add(value, big.NewInt(1)),
+		), data[reader.off:], true
+	case 6:
+		if head.argument != 2 && head.argument != 3 {
+			return nil, nil, false
+		}
+		length, err := reader.readHead()
+		if err != nil || length.major != 2 || length.indefinite {
+			return nil, nil, false
+		}
+		magnitude, err := reader.readBytes(length.argument)
+		if err != nil {
+			return nil, nil, false
+		}
+		value := new(big.Int).SetBytes(magnitude)
+		if head.argument == 3 {
+			value.Neg(value.Add(value, big.NewInt(1)))
+		}
+		return value, data[reader.off:], true
+	default:
+		return nil, nil, false
+	}
+}
+
+// appendInteger appends value in the normal form: a native head when its
+// magnitude fits one, otherwise a bignum without leading zero bytes.
+func appendInteger(dst []byte, value *big.Int) []byte {
+	major, tag := byte(0), uint64(2)
+	magnitude := value
+	if value.Sign() < 0 {
+		major, tag = 1, 3
+		magnitude = new(big.Int).Neg(value)
+		magnitude.Sub(magnitude, big.NewInt(1))
+	}
+	if magnitude.IsUint64() {
+		return append(dst, encodeHead(major, magnitude.Uint64())...)
+	}
+	bytesValue := magnitude.Bytes()
+	dst = append(dst, encodeHead(6, tag)...)
+	dst = append(dst, encodeHead(2, uint64(len(bytesValue)))...)
+	return append(dst, bytesValue...)
 }

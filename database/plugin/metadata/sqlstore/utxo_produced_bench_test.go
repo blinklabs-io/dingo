@@ -31,8 +31,8 @@ WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ` + str
 INSERT INTO "transaction" (hash, slot, block_index) SELECT randomblob(32), i, 0 FROM n`)
 	require.NoError(b, err)
 	_, err = store.writeDB.Exec(`
-INSERT INTO utxo (transaction_id, tx_id, output_idx, credential_tag, added_slot, deleted_slot, amount)
-SELECT t.id, t.hash, o.i, 0, t.slot, 0, '1'
+INSERT INTO utxo (transaction_id, tx_id, output_idx, credential_tag, added_slot, amount)
+SELECT t.id, t.hash, o.i, 0, t.slot, '1'
 FROM "transaction" t, (SELECT 0 AS i UNION ALL SELECT 1) o`)
 	require.NoError(b, err)
 	hashes := make([][]byte, 0, txs)

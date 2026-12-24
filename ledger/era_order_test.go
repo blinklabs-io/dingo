@@ -34,10 +34,12 @@ var headerEntryPoints = []struct {
 	verify func(*LedgerState, gledger.Block) error
 }{
 	{"chainsync header", func(ls *LedgerState, b gledger.Block) error {
-		return ls.verifyBlockHeaderOnlyCrypto(b.Header())
+		return checkStatelessHeader(context.Background(), ls, b.Header())
 	}},
 	{"fetched block", func(ls *LedgerState, b gledger.Block) error {
-		return ls.verifyBlockHeaderCryptoBeforeApply(b)
+		return ls.verifyBlockHeaderCryptoWithEpochAdvance(
+			context.Background(), b, true, true,
+		)
 	}},
 	{"chain selection header", func(ls *LedgerState, b gledger.Block) error {
 		return ls.ValidateChainSelectionHeaderCrypto(b.Header())

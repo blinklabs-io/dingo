@@ -608,3 +608,34 @@ func TestLedgerProcessBlocksFromSourceUsesAdoptedByronParameters(t *testing.T) {
 	var tooLarge eras.TxTooLargeByronError
 	require.NotErrorAs(t, err, &tooLarge)
 }
+
+// TestByronBlockSizeLimitAtOrigin pins the Byron main-block bound before the
+// update state is built: at the origin the genesis maxBlockSize governs every
+// block within the forecast horizon, and past it no limit is known until the
+// update state is rebuilt from the chain.
+func TestByronBlockSizeLimitAtOrigin(t *testing.T) {
+	t.Parallel()
+	stored := loadRealByronMainBlock(t)
+	block, err := stored.Decode()
+	require.NoError(t, err)
+	ls := newByronUpdateTestLedger(t, block)
+	genesis, err := ls.byronGenesisProtocolParameters()
+	require.NoError(t, err)
+	ls.Lock()
+	ls.publishSnapshotsLocked()
+	ls.Unlock()
+
+	limit, ok := ls.ByronBlockSizeLimit(false)
+	require.True(t, ok)
+	require.Equal(t, genesis.MaxBlockSize.Uint64(), limit)
+
+	ls.Lock()
+	ls.currentTip = ochainsync.Tip{
+		Point:       ocommon.NewPoint(block.SlotNumber(), block.Hash().Bytes()),
+		BlockNumber: block.BlockNumber(),
+	}
+	ls.publishSnapshotsLocked()
+	ls.Unlock()
+	_, ok = ls.ByronBlockSizeLimit(false)
+	require.False(t, ok)
+}

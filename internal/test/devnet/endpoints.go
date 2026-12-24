@@ -24,16 +24,16 @@ package devnet
 // running DevNet. The code that dials an endpoint additionally requires the
 // devnet tag.
 type NodeEndpoint struct {
-	Name        string
-	Address     string // host:port
-	Role        string // "producer" or "relay"
-	IsDingo     bool   // node runs Dingo
-	IsReference bool   // node runs the cardano-node reference impl
+	Name        string `json:"Name"`
+	Address     string `json:"Address"`     // host:port
+	Role        string `json:"Role"`        // "producer" or "relay"
+	IsDingo     bool   `json:"IsDingo"`     // node runs Dingo
+	IsReference bool   `json:"IsReference"` // node runs the cardano-node reference impl
 	// Container is the compose service name, used by the scenario to
 	// interrupt and restart the node, and by failure capture to name the
 	// service whose logs to preserve. A disruption step against an
 	// endpoint with no container fails rather than being skipped: a run
 	// that quietly omitted its interruption phases would not be the
 	// release evidence it claims to be.
-	Container string
+	Container string `json:"Container"`
 }

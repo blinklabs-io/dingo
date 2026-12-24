@@ -102,6 +102,20 @@ func (p *GovernanceProposal) RecordedEnactedEpoch() *uint64 {
 	return p.EnactedEpoch
 }
 
+// LedgerExpiredEpoch returns the epoch the proposal expired in, or nil when it
+// did not expire. ExpiredEpoch also marks a proposal the ledger removed
+// without its expiring: a sibling or descendant of an enacted action, or a
+// descendant of an expired one, all removed while their own lifetime still
+// ran. cardano-ledger reports only actions whose lifetime lapsed unratified
+// (RatifyState rsExpired), which RATIFY marks at the first boundary after
+// ExpiresEpoch, so a mark at or before ExpiresEpoch is such a removal.
+func (p *GovernanceProposal) LedgerExpiredEpoch() *uint64 {
+	if p.ExpiredEpoch == nil || *p.ExpiredEpoch <= p.ExpiresEpoch {
+		return nil
+	}
+	return p.ExpiredEpoch
+}
+
 // GovernanceVote represents a vote cast by a Constitutional Committee member,
 // DRep, or Stake Pool Operator on a governance proposal.
 type GovernanceVote struct {
@@ -200,6 +214,68 @@ type GovernanceBoundarySnapshot struct {
 	RatificationTreasury uint64                       `json:"ratification_treasury"`
 	Delayed              bool                         `json:"delayed"`
 	ImportedRatifyState  []byte                       `json:"imported_ratify_state,omitempty"`
+	// SPODistribution is the DRep pulser's stake pool distribution: each
+	// pool's mark stake with the deposit of every proposal pending at the
+	// boundary added to the pool its return account delegates to. It is
+	// recorded when a proposal is pending; without one it is the mark
+	// snapshot itself. Nil when the boundary did not record it, so a
+	// recorded distribution with no pools is a pointer to an empty slice.
+	SPODistribution *[]PoolStakeEntry `json:"spo_distribution,omitempty"`
+	// SPODistributionDelegated reports that SPODistribution lists only the
+	// pools some credential delegates to, as the ledger's distribution
+	// does. A distribution recorded without it lists every registered
+	// pool, one nobody delegates to at 0, and only the epoch's mark
+	// snapshot tells such a pool from one whose delegators hold nothing.
+	SPODistributionDelegated bool `json:"spo_distribution_delegated,omitempty"`
+	// DormantDRepEpochs is the DRep dormancy streak before the boundary
+	// extended it. The stored DRep expiries already count those epochs,
+	// which the ledger adds to its DRep registrations only when a proposal
+	// ends the streak. Nil when the boundary did not record it.
+	DormantDRepEpochs *uint64 `json:"dormant_drep_epochs,omitempty"`
+	// ImportedDRepState is the imported DRep pulser's DRep registrations,
+	// vsDReps as the epoch began, in the ledger's encoding. The stored DRep
+	// expiries of an import count the dormancy streak of the snapshot's tip,
+	// which a proposal submitted after the boundary resets without leaving
+	// the boundary's streak, so an imported boundary carries the
+	// registrations themselves.
+	ImportedDRepState []byte `json:"imported_drep_state,omitempty"`
+	// DRepState is the DRep pulser's DRep registrations as captured at a
+	// boundary Dingo computed itself, vsDReps in the ledger's encoding with
+	// the dormancy streak already taken out of each expiry. Reading them
+	// later as of the slot before the boundary needs the UTxO set's journal,
+	// which is pruned k blocks into the epoch. Nil when the boundary did not
+	// record them.
+	DRepState []byte `json:"drep_state,omitempty"`
+	// ProposalVotes are the votes on every proposal pending as the boundary
+	// began, as they stood then. A vote cast before the boundary and changed
+	// within the epoch keeps only its latest value, and reading its earlier
+	// one as of the slot before the boundary needs the UTxO set's journal,
+	// which is pruned k blocks into the epoch. Nil when the boundary did not
+	// record them; a proposal missing from a recorded list was not pending.
+	ProposalVotes []GovernanceBoundaryProposalVotes `json:"proposal_votes,omitempty"`
+}
+
+// GovernanceBoundaryProposalVotes is the votes on one governance action as a
+// boundary began.
+type GovernanceBoundaryProposalVotes struct {
+	TxHash      []byte                   `json:"tx_hash"`
+	ActionIndex uint32                   `json:"action_index"`
+	Votes       []GovernanceBoundaryVote `json:"votes"`
+}
+
+// GovernanceBoundaryVote is one voter's vote on a governance action. Its
+// fields are those of GovernanceVote that the ledger's vote maps hold.
+type GovernanceBoundaryVote struct {
+	VoterType          uint8  `json:"voter_type"`
+	VoterCredentialTag uint8  `json:"voter_credential_tag,omitempty"`
+	VoterCredential    []byte `json:"voter_credential"`
+	Vote               uint8  `json:"vote"`
+}
+
+// PoolStakeEntry is one pool's stake in a recorded distribution.
+type PoolStakeEntry struct {
+	PoolKeyHash []byte `json:"pool_key_hash"`
+	Stake       uint64 `json:"stake"`
 }
 
 // ResignCommitteeCold represents a resignation certificate for a

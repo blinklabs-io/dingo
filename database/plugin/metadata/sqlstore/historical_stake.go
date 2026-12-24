@@ -145,7 +145,7 @@ func (s *Store) historicalRewardsAtBoundary(
 		for _, key := range keys[start:end] {
 			batchSelected[key] = struct{}{}
 		}
-		batch, err := historicalRewardsBatch(
+		batch, err := s.historicalRewardsBatch(
 			ctx,
 			db,
 			slot,
@@ -177,7 +177,7 @@ func (s *Store) historicalRewardsAtBoundary(
 // historicalRewardsBatch evaluates future reward credits in Go. Amounts are
 // persisted as decimal text and can exceed a signed SQL integer; keeping the
 // ordering logic here avoids lossy CAST/SUM arithmetic in SQLite.
-func historicalRewardsBatch(
+func (s *Store) historicalRewardsBatch(
 	ctx context.Context,
 	db queryer,
 	slot uint64,
@@ -193,6 +193,10 @@ func historicalRewardsBatch(
 	deltaPredicate, deltaPredicateArgs := historicalRewardCredentialPredicateFor(
 		selected,
 		"d",
+	)
+	outputPredicate, outputPredicateArgs := historicalRewardCredentialPredicateFor(
+		selected,
+		"rao",
 	)
 	rows, err := db.QueryContext(
 		ctx,
@@ -358,6 +362,33 @@ func historicalRewardsBatch(
 	if err := rows.Close(); err != nil {
 		return nil, err
 	}
+	// Credits of folded outputs whose journal row was omitted count as the
+	// journal row would have: at the round's boundary slot, ahead of any
+	// withdrawal at that slot.
+	threshold := slot
+	if boundarySlot > 0 {
+		threshold = boundarySlot
+	}
+	unjournaled, err := s.unjournaledRewardCreditsAfter(
+		ctx, db, threshold, outputPredicate, outputPredicateArgs,
+	)
+	if err != nil {
+		return nil, err
+	}
+	for _, credit := range unjournaled {
+		ref := historicalRewardKey{tag: credit.tag, key: string(credit.key)}
+		if ^uint64(0)-total[ref] < credit.amount {
+			return nil, errors.New("historical reward credit overflow")
+		}
+		total[ref] += credit.amount
+		withdrawal, hasWithdrawal := withdrawals[ref]
+		if hasWithdrawal && int64(credit.slot) <= withdrawal.slot { //nolint:gosec // read back from an int64 column
+			if ^uint64(0)-beforeWithdrawal[ref] < credit.amount {
+				return nil, errors.New("historical reward credit overflow")
+			}
+			beforeWithdrawal[ref] += credit.amount
+		}
+	}
 
 	ret := make(map[historicalRewardKey]uint64, len(base)+len(total))
 	maps.Copy(ret, base)
@@ -389,6 +420,13 @@ func historicalRewardsBatch(
 // The LEFT JOINs in the queries below supply lc and tx. The transaction hash
 // index is unique and leios_transaction_context is keyed by transaction_id, so
 // each delta row joins at most one context row.
+// liveAtSlotClosure is liveAtSlot with each spend's effective slot: the slot
+// of the Leios transaction context its spender belongs to, else the slot it
+// was recorded at. It takes the same one argument.
+const liveAtSlotClosure = utxoLiveHead + "utxo.id AND (s.slot IS NULL OR COALESCE(" +
+	"(SELECT lc.slot FROM leios_transaction_context lc " +
+	"WHERE lc.transaction_id = s.spender_tx_id), s.slot) <= ?))"
+
 const historicalRewardEffectiveSlot = "COALESCE(lc.slot, d.added_slot)"
 
 const historicalRewardDeltaJoins = `
@@ -597,17 +635,9 @@ func (s *Store) getStakeByPoolsAtSlot(
 	poolKeyHashes = dedupeByteSlices(poolKeyHashes)
 	for start := 0; start < len(poolKeyHashes); start += 400 {
 		end := min(start+400, len(poolKeyHashes))
-		query, args, err := s.historicalStakeCTE(
-			ctx,
-			db,
-			slot,
-			boundarySlot,
-			incomingEraID,
-			expiryEpoch,
-			inactivityPeriod,
-			"active_delegation.pool_key_hash IN ("+
-				bindPlaceholders(end-start)+")",
-			byteSliceArgs(poolKeyHashes[start:end]),
+		query, args, err := s.historicalPoolStakeCTE(
+			ctx, db, poolKeyHashes[start:end], slot, boundarySlot,
+			incomingEraID, expiryEpoch, inactivityPeriod,
 		)
 		if err != nil {
 			return nil, nil, err
@@ -686,6 +716,65 @@ FROM active_delegator_stake`,
 	return stakes, delegators, nil
 }
 
+// ownerCredentialScopeSQL selects the key-hash credentials among ownerArgs
+// that some delegation source of activeDelegationScopedSQL holds a row for.
+// A credential with none of those rows has no active delegation, so the
+// scoped active_delegation keeps every owner row the unscoped one has. The
+// scope reads the sources rather than binding the keys as literals because
+// PostgreSQL types a bare select-list parameter as text, not bytea.
+func ownerCredentialScopeSQL(ownerArgs []any) (string, []any) {
+	tables := make([]string, 0, len(historicalDelegationSources)+2)
+	for _, source := range historicalDelegationSources {
+		tables = append(tables, source.table)
+	}
+	tables = append(tables, "account_import_baseline", "account")
+	parts := make([]string, 0, len(tables))
+	args := make([]any, 0, len(tables)*len(ownerArgs))
+	for _, table := range tables {
+		parts = append(parts, `
+ SELECT credential_tag, staking_key FROM `+table+`
+ WHERE credential_tag = 0 AND staking_key IN (`+
+			bindPlaceholders(len(ownerArgs))+`)`)
+		args = append(args, ownerArgs...)
+	}
+	return strings.Join(parts, "\n UNION"), args
+}
+
+// poolOwnerStakeSQL is the statement GetPoolOwnerStakeAtSlot runs for one
+// chunk of owner key hashes: each owner's delegated UTxO stake rows.
+func (s *Store) poolOwnerStakeSQL(
+	ctx context.Context,
+	db queryer,
+	ownerKeys [][]byte,
+	slot uint64,
+	expiryEpoch uint64,
+	inactivityPeriod uint64,
+) (string, []any, error) {
+	ownerArgs := byteSliceArgs(ownerKeys)
+	scopeSQL, scopeArgs := ownerCredentialScopeSQL(ownerArgs)
+	query, args, err := s.historicalStakeScopedCTE(
+		ctx,
+		db,
+		slot,
+		0,
+		nil,
+		expiryEpoch,
+		inactivityPeriod,
+		scopeSQL,
+		scopeArgs,
+		"active_delegation.credential_tag = 0 AND "+
+			"active_delegation.staking_key IN ("+
+			bindPlaceholders(len(ownerKeys))+")",
+		ownerArgs,
+	)
+	if err != nil {
+		return "", nil, err
+	}
+	return query + `
+SELECT pool_key_hash, staking_key, credential_tag, utxo_amount
+FROM active_delegator_stake`, args, nil
+}
+
 func (s *Store) GetPoolOwnerStakeAtSlot(
 	ownerKeys [][]byte,
 	slot uint64,
@@ -703,27 +792,13 @@ func (s *Store) GetPoolOwnerStakeAtSlot(
 	}
 	for start := 0; start < len(ownerKeys); start += 400 {
 		end := min(start+400, len(ownerKeys))
-		query, args, err := s.historicalStakeCTE(
-			ctx,
-			db,
-			slot,
-			0,
-			nil,
-			expiryEpoch,
-			inactivityPeriod,
-			"active_delegation.credential_tag = 0 AND "+
-				"active_delegation.staking_key IN ("+
-				bindPlaceholders(end-start)+")",
-			byteSliceArgs(ownerKeys[start:end]),
+		query, args, err := s.poolOwnerStakeSQL(
+			ctx, db, ownerKeys[start:end], slot, expiryEpoch, inactivityPeriod,
 		)
 		if err != nil {
 			return nil, err
 		}
-		rows, err := db.QueryContext(ctx, query+`
-SELECT pool_key_hash, staking_key, credential_tag, utxo_amount
-FROM active_delegator_stake`,
-			args...,
-		)
+		rows, err := db.QueryContext(ctx, query, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -847,17 +922,9 @@ func (s *Store) getRewardStakeInputsForPools(
 	ret := []*models.RewardStakeInput{}
 	for start := 0; start < len(poolKeyHashes); start += 400 {
 		end := min(start+400, len(poolKeyHashes))
-		query, args, err := s.historicalStakeCTE(
-			ctx,
-			db,
-			slot,
-			boundarySlot,
-			incomingEraID,
-			expiryEpoch,
-			inactivityPeriod,
-			"active_delegation.pool_key_hash IN ("+
-				bindPlaceholders(end-start)+")",
-			byteSliceArgs(poolKeyHashes[start:end]),
+		query, args, err := s.historicalPoolStakeCTE(
+			ctx, db, poolKeyHashes[start:end], slot, boundarySlot,
+			incomingEraID, expiryEpoch, inactivityPeriod,
 		)
 		if err != nil {
 			return nil, err
@@ -963,6 +1030,29 @@ func (s *Store) historicalStakeCTE(
 	predicate string,
 	predicateArgs []any,
 ) (string, []any, error) {
+	return s.historicalStakeScopedCTE(
+		ctx, db, slot, boundarySlot, incomingEraID, expiryEpoch,
+		inactivityPeriod, "", nil, predicate, predicateArgs,
+	)
+}
+
+// historicalStakeScopedCTE is historicalStakeCTE with active_delegation
+// restricted to the credentials scopeSQL selects (see
+// activeDelegationScopedSQL). It gives the same rows only when predicate
+// itself admits no credential outside that scope.
+func (s *Store) historicalStakeScopedCTE(
+	ctx context.Context,
+	db queryer,
+	slot uint64,
+	boundarySlot uint64,
+	incomingEraID *uint,
+	expiryEpoch uint64,
+	inactivityPeriod uint64,
+	scopeSQL string,
+	scopeArgs []any,
+	predicate string,
+	predicateArgs []any,
+) (string, []any, error) {
 	reapSlot := slot
 	afterEnactment, err := boundarySnapshotAfterEnactment(ctx, db, boundarySlot)
 	if err != nil {
@@ -971,7 +1061,15 @@ func (s *Store) historicalStakeCTE(
 	if afterEnactment {
 		reapSlot = boundarySlot
 	}
-	query, args := activeDelegationSQL(slot, reapSlot)
+	var query string
+	var args []any
+	if scopeSQL == "" {
+		query, args = activeDelegationSQL(slot, reapSlot)
+	} else {
+		query, args = activeDelegationScopedSQL(
+			slot, reapSlot, scopeSQL, scopeArgs,
+		)
+	}
 	live := s.liveUtxo != nil
 	if live {
 		// Without utxo rows the UTxO side is the live set as this
@@ -1079,7 +1177,7 @@ active_delegator_stake AS (
   AND utxo.staking_key_id = (
       SELECT id FROM credential WHERE hash = active_delegation.staking_key)
   AND COALESCE((SELECT lc.slot FROM leios_transaction_context lc WHERE lc.transaction_id = utxo.tx_id), utxo.added_slot) <= ?
-  AND (utxo.deleted_slot = 0 OR COALESCE((SELECT lc.slot FROM leios_transaction_context lc WHERE lc.transaction_id = utxo.spent_at_tx_id), utxo.deleted_slot) > ?)
+  AND ` + liveAtSlotClosure + `
  WHERE ` + expiryPredicate + predicate
 		args = append(args, slot, slot)
 	}
@@ -1121,7 +1219,7 @@ active_delegator_stake AS (
  JOIN utxo
    ON utxo.id = pointer_resolution.utxo_id
   AND COALESCE((SELECT lc.slot FROM leios_transaction_context lc WHERE lc.transaction_id = utxo.tx_id), utxo.added_slot) <= ?
-  AND (utxo.deleted_slot = 0 OR COALESCE((SELECT lc.slot FROM leios_transaction_context lc WHERE lc.transaction_id = utxo.spent_at_tx_id), utxo.deleted_slot) > ?)
+  AND ` + liveAtSlotClosure + `
  WHERE ` + expiryPredicate + predicate
 		args = append(args, slot, slot)
 		if expiryEpoch > 0 {
@@ -1132,6 +1230,89 @@ active_delegator_stake AS (
 	query += `
 )`
 	return query, args, nil
+}
+
+// historicalPoolStakeCTE restricts history reconstruction to credentials that
+// have ever named a requested pool. Their entire history is still ranked: a
+// later move to another pool or deregistration must supersede an earlier match.
+func (s *Store) historicalPoolStakeCTE(
+	ctx context.Context,
+	db queryer,
+	pools [][]byte,
+	slot, boundarySlot uint64,
+	incomingEraID *uint,
+	expiryEpoch, inactivityPeriod uint64,
+) (string, []any, error) {
+	poolArgs := byteSliceArgs(pools)
+	if s.dialect.Name() != "sqlite" {
+		return s.historicalStakeCTE(
+			ctx,
+			db,
+			slot,
+			boundarySlot,
+			incomingEraID,
+			expiryEpoch,
+			inactivityPeriod,
+			"active_delegation.pool_key_hash IN ("+bindPlaceholders(
+				len(pools),
+			)+")",
+			poolArgs,
+		)
+	}
+	parts := make([]string, 0, len(historicalDelegationSources)+2)
+	for _, source := range historicalDelegationSources {
+		parts = append(
+			parts,
+			`SELECT candidate.credential_tag, candidate.staking_key
+FROM requested_pools wanted CROSS JOIN `+source.table+` candidate
+WHERE candidate.pool_key_hash = wanted.pool_key_hash`,
+		)
+	}
+	parts = append(
+		parts,
+		`SELECT candidate.credential_tag, candidate.staking_key
+FROM requested_pools wanted CROSS JOIN account candidate
+WHERE candidate.pool = wanted.pool_key_hash`,
+	)
+	// The baseline has no pool index. Let it scan once and probe the small
+	// requested relation, instead of forcing a scan for every requested pool.
+	parts = append(
+		parts,
+		`SELECT candidate.credential_tag, candidate.staking_key
+FROM account_import_baseline candidate JOIN requested_pools wanted
+ON candidate.pool = wanted.pool_key_hash`,
+	)
+	query, args, err := s.historicalStakeScopedCTE(
+		ctx,
+		db,
+		slot,
+		boundarySlot,
+		incomingEraID,
+		expiryEpoch,
+		inactivityPeriod,
+		strings.Join(parts, " UNION "),
+		nil,
+		"active_delegation.pool_key_hash IN (SELECT pool_key_hash FROM requested_pools)",
+		nil,
+	)
+	if err != nil {
+		return "", nil, err
+	}
+	values := make([]string, len(pools))
+	for i := range values {
+		values[i] = "(?)"
+	}
+	// Binding the pool relation once keeps parameter use within the existing
+	// chunk bound even when the pointer branch references the filter again.
+	query = "WITH requested_pools(pool_key_hash) AS (VALUES " + strings.Join(
+		values,
+		",",
+	) + "), " +
+		strings.TrimPrefix(
+			strings.TrimSpace(query),
+			"WITH ",
+		)
+	return query, append(poolArgs, args...), nil
 }
 
 // byteSliceArgs binds a chunk of credential or pool hashes as query arguments.
@@ -1602,10 +1783,9 @@ func noHistorySQL(alias string, tables []string) string {
 // function for why the denominator must not be enumerated from the active pool
 // set.
 //
-// It reconstructs from the same CTE the stake fetch uses, with the pool
-// predicate relaxed to "has a delegation at all", and applies neither the
-// expiry nor the inactivity gate: the result only widens the set of pools the
-// stake fetch is asked about, and that fetch applies both.
+// Enumerating before the stake joins preserves credentials without UTxOs.
+// Pointer stake adds rows only for these same credentials, so it cannot add
+// another pool. Expiry and inactivity remain the stake fetch's responsibility.
 func (s *Store) GetEpochBoundaryDelegatedPoolKeyHashes(
 	snapshotSlot uint64,
 	boundarySlot uint64,
@@ -1636,7 +1816,8 @@ func (s *Store) GetEpochBoundaryDelegatedPoolKeyHashes(
 		return nil, err
 	}
 	rows, err := db.QueryContext(ctx, query+`
-SELECT DISTINCT pool_key_hash FROM active_delegator_stake`, args...)
+SELECT DISTINCT pool_key_hash FROM active_delegation
+WHERE pool_key_hash IS NOT NULL`, args...)
 	if err != nil {
 		return nil, fmt.Errorf(
 			"GetEpochBoundaryDelegatedPoolKeyHashes: %w",
@@ -1686,13 +1867,13 @@ JOIN leios_transaction_context lc ON lc.transaction_id = utxo.tx_id
 WHERE utxo.staking_key_id IS NOT NULL
   AND lc.slot <> utxo.added_slot`},
 		{true, `
-SELECT t.hash, utxo.output_idx, utxo.deleted_slot, lc.slot,
+SELECT t.hash, utxo.output_idx, s.slot, lc.slot,
        utxo.credential_tag, ` + utxoStakingKeyExpr + `, utxo.amount
-FROM utxo
+FROM utxo` + utxoSpentJoin + `
 JOIN "transaction" t ON t.id = utxo.tx_id
-JOIN leios_transaction_context lc ON lc.transaction_id = utxo.spent_at_tx_id
+JOIN leios_transaction_context lc ON lc.transaction_id = s.spender_tx_id
 WHERE utxo.staking_key_id IS NOT NULL
-  AND utxo.deleted_slot <> 0 AND lc.slot <> utxo.deleted_slot`},
+  AND lc.slot <> s.slot`},
 	} {
 		if err := func() error {
 			rows, err := db.QueryContext(ctx, q.query)

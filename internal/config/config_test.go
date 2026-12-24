@@ -24,14 +24,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/config/cardano"
 	hostplugin "github.com/blinklabs-io/dingo/plugin"
 	"github.com/blinklabs-io/dingo/topology"
+	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func resetGlobalConfig() {
-	midnightYAMLFields = nil
 	globalConfig = &Config{
 		Plugins:                          defaultPluginsConfig(),
 		BindAddr:                         "0.0.0.0",
@@ -324,6 +325,7 @@ mithril:
 			CleanupAfterLoad:       false,
 			VerifyCertificates:     false,
 		},
+		midnightYAMLFields: collectMidnightYAMLFields([]byte(yamlContent)),
 	}
 
 	actual, err := LoadConfig(tmpFile)
@@ -437,6 +439,41 @@ func TestLoadConfig_EmbeddedDefaults(t *testing.T) {
 	}
 	if !topologyConfig.PeerSnapshot.HasRelays() {
 		t.Fatal("expected embedded peer snapshot to contain relays")
+	}
+}
+
+// TestLoadTopologyConfigForEmbeddedNetworks checks that the name of every
+// embedded network gives a peer. A topology file in cardano-node's legacy
+// "Producers" format loads without an error but has no peers, so a node with
+// such an embedded file starts and never connects.
+func TestLoadTopologyConfigForEmbeddedNetworks(t *testing.T) {
+	t.Parallel()
+
+	entries, err := cardano.EmbeddedConfigFS.ReadDir(".")
+	if err != nil {
+		t.Fatalf("reading the embedded root: %v", err)
+	}
+	for _, entry := range entries {
+		network := entry.Name()
+		if network == ouroboros.NetworkDevnet.Name {
+			// A local network has no public peers.
+			continue
+		}
+		tc, err := LoadTopologyConfigFor(&Config{Network: network})
+		if err != nil {
+			t.Errorf("%s: %v", network, err)
+			continue
+		}
+		peers := len(tc.BootstrapPeers)
+		for _, root := range tc.LocalRoots {
+			peers += len(root.AccessPoints)
+		}
+		for _, root := range tc.PublicRoots {
+			peers += len(root.AccessPoints)
+		}
+		if peers == 0 {
+			t.Errorf("%s: the topology has no peers", network)
+		}
 	}
 }
 
@@ -1509,4 +1546,66 @@ func TestLoad_GenesisChainSyncJumpingEnv(t *testing.T) {
 	cfg, err = LoadConfig("")
 	require.NoError(t, err)
 	require.False(t, cfg.GenesisBootstrap.ChainSyncJumping)
+}
+
+// Not t.Parallel: LoadConfig reads and resets the package-level config and
+// the process environment.
+func TestLoad_BarkMaxRequestBytes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		yaml string
+		env  string
+		want int
+	}{
+		{"default", "", "", DefaultBarkMaxRequestBytes},
+		{"yaml zero is unlimited", "barkMaxRequestBytes: 0\n", "", 0},
+		{"yaml smaller", "barkMaxRequestBytes: 4096\n", "", 4096},
+		{
+			"yaml larger", "barkMaxRequestBytes: 1073741824\n", "",
+			1 << 30,
+		},
+		{"environment zero is unlimited", "", "0", 0},
+		{"environment overrides yaml", "barkMaxRequestBytes: 4096\n", "8192", 8192},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The production defaults, which resetGlobalConfig does not copy.
+			globalConfig = newDefaultConfig()
+			t.Setenv("HOME", t.TempDir())
+			// envconfig looks up the CARDANO_-prefixed name first and the
+			// bare name second; an inherited value of either overrides the
+			// default and YAML cases.
+			unsetEnv(t, "CARDANO_DINGO_BARK_MAX_REQUEST_BYTES")
+			unsetEnv(t, "DINGO_BARK_MAX_REQUEST_BYTES")
+			if tc.env != "" {
+				t.Setenv("DINGO_BARK_MAX_REQUEST_BYTES", tc.env)
+			}
+			configFile := filepath.Join(t.TempDir(), "dingo.yaml")
+			require.NoError(t, os.WriteFile(configFile, []byte(tc.yaml), 0o600))
+
+			cfg, err := LoadConfig(configFile)
+
+			require.NoError(t, err)
+			require.Equal(t, tc.want, cfg.BarkMaxRequestBytes)
+		})
+	}
+}
+
+func TestValidateBarkEventSourcesErrorsOmitTheURL(t *testing.T) {
+	t.Parallel()
+
+	const secret = "SENTINEL-BARK-URL-SECRET"
+	for _, raw := range []string{
+		"ftp://dingo:" + secret + "@host.example",
+		"://dingo:" + secret + "@broken",
+		"https://host.example/%zz?api_key=" + secret,
+		secret,
+	} {
+		errs := ValidateBarkEventSources([]BarkEventSource{
+			{Name: "a", URL: raw},
+		})
+		require.NotEmpty(t, errs, "url %q must be rejected", raw)
+		for _, err := range errs {
+			assert.NotContains(t, err.Error(), secret)
+		}
+	}
 }

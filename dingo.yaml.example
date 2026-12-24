@@ -11,6 +11,38 @@
 # key paths are never embedded in the binary; set them with shelleyVrfKey,
 # shelleyKesKey and shelleyOperationalCertificate.
 
+# Run more than one named chain instance in this process. Root settings are a
+# template inherited by every entry; each entry overlays only the settings it
+# changes. Without chains, this ordinary configuration describes one Cardano
+# node named "cardano". Instance names use lowercase letters, digits, hyphens
+# and underscores. Every active instance needs distinct storage/socket paths
+# and non-overlapping node and plugin listener ports. Logging, metrics and
+# debugging are process settings and belong only at the root.
+#
+# chains:
+#   preview-a:
+#     network: preview
+#     databasePath: ".dingo-preview-a"
+#     socketPath: "dingo-preview-a.socket"
+#     relayPort: 3001
+#     healthPort: 12799
+#     plugins:
+#       api:
+#         utxorpc:
+#           config:
+#             port: 9090
+#   mainnet-a:
+#     network: mainnet
+#     databasePath: ".dingo-mainnet-a"
+#     socketPath: "dingo-mainnet-a.socket"
+#     relayPort: 3011
+#     healthPort: 12809
+#     plugins:
+#       api:
+#         utxorpc:
+#           config:
+#             port: 9091
+
 # Public bind address for the Dingo server
 # CLI: --bind-addr
 # bindAddr: "0.0.0.0"
@@ -65,6 +97,16 @@
         # VACUUM, which pauses SQLite writers for the whole rewrite; later
         # runs release free pages in short steps.
         # vacuumIntervalSeconds: 86400
+        # Page cache and memory map sizes in MiB; zero or unset selects the
+        # default. The write connection's cache defaults to 256 in API
+        # storage mode and 128 otherwise. Each read connection has its own
+        # cache (default 32), so the read total scales with the pool size.
+        # The memory map is shared by every connection through the OS page
+        # cache and defaults to 1024 in API storage mode and 256 otherwise.
+        # A SQLite IndexerDB inherits these settings and runs in API mode.
+        # writeCacheSizeMb: 256
+        # readCacheSizeMb: 32
+        # mmapSizeMb: 1024
     # immutable:
       # provider: "chunkfile"
       # config:
@@ -132,6 +174,11 @@
       # provider: "builtin"
       # config:
         # port: 3000
+        # Largest accepted request body in bytes (transaction submission and
+        # evaluation); larger bodies get 413. The default, 134217728 (128 MiB),
+        # is more than twice the largest legitimate evaluation request. 0 is
+        # unlimited.
+        # maxRequestBodyBytes: 134217728
         # Per-provider override of the shared api.tls default below
         # (uncomment to use). Any field left unset here inherits the
         # corresponding api.tls field; mode: disabled explicitly keeps this
@@ -144,14 +191,32 @@
       # provider: "builtin"
       # config:
         # port: 1442
+        # Largest accepted request body in bytes (pattern changes); larger
+        # bodies are refused. The default is 4194304 (4 MiB), about 29000
+        # patterns. 0 is unlimited.
+        # maxRequestBodyBytes: 4194304
     # mesh:
       # provider: "builtin"
       # config:
         # port: 8080
+        # Largest accepted request body in bytes. The default, 16777216
+        # (16 MiB), is far above the largest legitimate construction request.
+        # 0 is unlimited. Transaction submission is also refused, before the
+        # transaction is decoded, once its body is too large to hold a
+        # transaction within the current maxTxSize.
+        # maxRequestBodyBytes: 16777216
     # utxorpc:
       # provider: "builtin"
       # config:
         # port: 9090
+        # Largest accepted request message in bytes, compressed and
+        # decompressed; larger messages get ResourceExhausted. The default,
+        # 8388608 (8 MiB), holds about 190000 ReadUtxos keys. 0 is unlimited.
+        # maxRequestBody: 8388608
+        # Persist a datum-only IndexerDB profile for ReadData. In core mode,
+        # false keeps datum reads on the live UTxO set and opens no profile
+        # database; API mode reads the full IndexerDB either way.
+        # datumIndex: false
     # mcp:
       # Built-in Model Context Protocol (MCP) server for AI agent integration.
       # SQL tools require plugins.storage.metadata.provider: "sqlite".
@@ -161,11 +226,30 @@
       # config:
         # port: 0
 
+    # ogmios:
+      # Port 0 skips startup. Set 1337 for the conventional Ogmios port.
+      # provider: "builtin"
+      # config:
+        # port: 0
+        # Largest accepted request in bytes, an HTTP body (413) or a
+        # WebSocket message (connection closed). The default, 33554432
+        # (32 MiB), is more than twice the largest legitimate evaluation
+        # request. 0 is unlimited.
+        # maxRequestBytes: 33554432
+        # Requests one WebSocket connection may queue for one mini-protocol
+        # while its worker is busy, by count and by total bytes. A connection
+        # over either bound is closed (status 1008). A request that finds
+        # none waiting is always queued, so one request larger than
+        # maxQueuedBytes is bounded only by maxRequestBytes. 0, the default,
+        # is unlimited.
+        # maxQueuedRequests: 0
+        # maxQueuedBytes: 0
+
 # Shared optional TLS default for every selected plugins.api.* provider
-# (Blockfrost, Kupo, Mesh, UTxO RPC, MCP). Each field resolves independently:
+# (Blockfrost, Kupo, Mesh, UTxO RPC, MCP, Ogmios). Each field resolves independently:
 # plugins.api.<name>.config.tls overrides a field for that provider only
 # (see the commented example above). Leaving this section out keeps the API
-# listeners plaintext. Blockfrost, Kupo, Mesh, and UTxO RPC use the root bindAddr,
+# listeners plaintext. Blockfrost, Kupo, Mesh, UTxO RPC, and Ogmios use the root bindAddr,
 # whose default is 0.0.0.0. MCP defaults to its own host: 127.0.0.1.
 # CORS remains operator-chosen through corsAllowedOrigins; MCP ignores "*".
 #
@@ -373,7 +457,8 @@
 # Storage mode controls how much data is persisted.
 # - "core": Only consensus data (UTxOs, certs, pools, pparams). Suitable for
 #   block producers and relay nodes. In core mode MCP and UTxO RPC serve API
-#   requests; UTxO RPC reads the live UTxO set and refuses transaction reads.
+#   requests; UTxO RPC reads the live UTxO set and serves transaction reads
+#   from the transaction history once its backfill is ready.
 # - "api": Core data plus full transaction metadata (witnesses, scripts, datums,
 #   redeemers). APIs with nonzero configured ports start; MCP is opt-in.
 #
@@ -424,6 +509,28 @@
 # CLI: --bark-host
 # barkHost: ""
 
+# Optional: pin client certificates for Bark's database service (snapshot,
+# restore, truncate) or lifecycle service (stop, restart). Both serve anonymous
+# callers by default. Listing SHA-256 fingerprints for a service makes it
+# require mutual TLS with one of those certificates, and then
+# tlsCertFilePath/tlsKeyFilePath and a client CA bundle must be set too, or
+# Dingo refuses to start. The CA alone, which may be a public one, never
+# authorizes a caller: only a listed certificate does. The listener then serves
+# TLS and asks every client for a certificate, but only a service with
+# fingerprints requires one: ArchiveService and EventService still accept
+# anonymous callers. Bark is meant for private networks; to offer
+# ArchiveService publicly, put a proxy in front that forwards only it.
+# Can be overridden with DINGO_BARK_CLIENT_CA_FILE_PATH
+# CLI: --bark-client-ca-file-path
+# barkClientCaFilePath: ""
+# Hex SHA-256 of each client certificate's DER bytes, colons optional.
+# Can be overridden with DINGO_BARK_OPERATOR_CERTIFICATE_FINGERPRINTS
+# CLI: --bark-operator-certificate-fingerprints
+# barkOperatorCertificateFingerprints: []
+# Can be overridden with DINGO_BARK_LIFECYCLE_OPERATOR_CERTIFICATE_FINGERPRINTS
+# CLI: --bark-lifecycle-operator-certificate-fingerprints
+# barkLifecycleOperatorCertificateFingerprints: []
+
 # Optional: maximum ArchiveService FetchBlock requests Bark serves at once. A
 # request over the limit is refused rather than queued. 0 (the default) is
 # unlimited.
@@ -445,11 +552,18 @@
 # CLI: --bark-archive-caller-lookups-per-second
 # barkArchiveCallerLookupsPerSecond: 0
 
+# Largest Bark request message in bytes, compressed and decompressed; a larger
+# message is refused with RESOURCE_EXHAUSTED. The default, 16777216 (16 MiB),
+# holds an EventService PublishBatch of about 170 blocks. 0 is unlimited.
+# Can be overridden with DINGO_BARK_MAX_REQUEST_BYTES
+# CLI: --bark-max-request-bytes
+# barkMaxRequestBytes: 16777216
+
 # Explicitly enable Bark's EventService, which streams this node's internal
 # events (peer churn, chain updates and rollbacks, epoch transitions, mempool
 # and connection events) to subscribers. Disabled by default. Requires a
-# non-zero barkPort. Bark does not authenticate callers, so Bark binds to
-# loopback unless barkHost says otherwise.
+# non-zero barkPort. Bark does not authenticate EventService callers, so Bark
+# binds to loopback unless barkHost says otherwise.
 # Can be overridden with DINGO_BARK_EVENT_ENABLED
 # CLI: --bark-event-enabled
 # barkEventEnabled: false
@@ -514,6 +628,8 @@
   # Can be overridden with DINGO_HISTORY_EXPIRY_ENABLED
   # CLI: --history-expiry-enabled
   # enabled: false
+  # Time between expiry rounds. A round expires at most 64 blocks; while a
+  # backlog remains the next round starts after 10s (or this, if shorter).
   # Can be overridden with DINGO_HISTORY_EXPIRY_FREQUENCY
   # CLI: --history-expiry-frequency
   # frequency: 1h
@@ -817,7 +933,7 @@
 #         config:
 #           bucket: "dingo-archive"
 #           region: "us-east-1"
-#           prefix: "preview"
+#           prefix: "preview/" # must end in "/"
 #   barkPort: 9091
 #
 # History-expiry node (local blobs plus remote archive fallback):
@@ -1036,6 +1152,31 @@
 # CLI: --ledger-utxo-checkpoint-keep
 # ledgerUtxoCheckpointKeep: 2
 
+# Badger block cache size, in bytes, of the live UTxO set's store. 0 keeps
+# Badger's default of 256 MiB (default: 0). The cache is held in memory for the
+# life of the process, so lower it on a host with little memory.
+#
+# Can be overridden with the DINGO_LEDGER_UTXO_BLOCK_CACHE_SIZE environment
+# variable
+# CLI: --ledger-utxo-block-cache-size
+# ledgerUtxoBlockCacheSize: 0
+
+# Badger memtable size, in bytes, of the live UTxO set's store. 0 keeps
+# Badger's default of 64 MiB (default: 0). Badger holds up to five memtables in
+# memory. A non-zero value below 6990507 is refused. After a shutdown that was
+# not clean, when the memtable write-ahead files hold more than half a
+# non-zero value in data, the next start replays and flushes them in a store
+# opened with the memtable at twice that data, then opens at this value; that
+# start takes longer, and each replayed file allocates an arena of about 2.6
+# times the largest file's data. Dingo sets no Go memory limit, and Go does not
+# read a container or cgroup memory limit; the GOMEMLIMIT environment variable
+# sets a soft limit on the Go runtime's memory.
+#
+# Can be overridden with the DINGO_LEDGER_UTXO_MEM_TABLE_SIZE environment
+# variable
+# CLI: --ledger-utxo-mem-table-size
+# ledgerUtxoMemTableSize: 0
+
 # Verify the witness signatures of every validated block of a block-apply
 # chunk on worker goroutines while earlier blocks of the chunk validate and
 # write (default: true). Not consensus-affecting: each result is bound to
@@ -1161,10 +1302,17 @@
 # Env: DINGO_TRUSTED_NTC_IDLE_TIMEOUT
 # trustedNtCIdleTimeout: 0s
 
+# Maximum transaction offers per second accepted from each inbound peer on
+# TxSubmission. The limiter allows a burst of twice this rate. 0 disables the
+# limiter; negative values are rejected.
+# CLI: --tx-submission-max-per-second
+# Env: DINGO_TX_SUBMISSION_MAX_PER_SECOND
+# txSubmissionMaxPerSecond: 100
+
 # Genesis bootstrap configuration
 # Used only for from-origin sync. Default behavior keeps this enabled and
 # exits Genesis mode automatically near the best known peer tip. A Cardano node
-# configuration with ConsensusMode set to PraosMode (for example Musashi) turns
+# configuration with ConsensusMode set to PraosMode turns
 # Genesis mode off whatever this section says, as for the reference node.
 # genesisBootstrap:
   # Enable/disable Genesis bootstrap mode (default: true).
@@ -1436,10 +1584,41 @@
   # selected Cardano network config. Set false only for an unverified bootstrap.
   # Default: true
   # verifyCertificates: true
+  # Mithril signer: registers the pool with the aggregator each epoch and
+  # signs its Mithril stake distribution with the pool's KES key and
+  # operational certificate. Requires a synced node run by the pool operator:
+  # the signer checks each signer's stake against this node's ledger and
+  # refuses to sign when the aggregator's differs. When blockProducer is also
+  # enabled, kesKey and operationalCert must be the block producer's
+  # shelleyKesKey and shelleyOperationalCertificate files.
+  # CLI: --mithril-signer-enabled, --mithril-signer-kes-key,
+  #      --mithril-signer-operational-cert, --mithril-signer-cold-vkey,
+  #      --mithril-signer-stm-key, --mithril-signer-aggregator-endpoint
+  # Env: DINGO_MITHRIL_SIGNER_ENABLED, DINGO_MITHRIL_SIGNER_KES_KEY,
+  #      DINGO_MITHRIL_SIGNER_OPERATIONAL_CERT, DINGO_MITHRIL_SIGNER_COLD_VKEY,
+  #      DINGO_MITHRIL_SIGNER_STM_KEY, DINGO_MITHRIL_SIGNER_AGGREGATOR_ENDPOINT
+  # signer:
+    # Default: false
+    # enabled: false
+    # Pool KES signing key and operational certificate (cardano-cli format)
+    # kesKey: "/path/to/kes.skey"
+    # operationalCert: "/path/to/node.cert"
+    # Pool cold verification key; must be the key that signed the certificate
+    # coldVkey: "/path/to/cold.vkey"
+    # File holding the signer's own Mithril signing key. It is created on
+    # first start; keep it, since the aggregator registers its public key.
+    # A second key is kept beside it, in the file with ".snark" appended;
+    # keep that one too.
+    # stmKey: "/path/to/mithril-signer.key"
+    # Aggregator to register with and submit to. It must serve the reference
+    # Mithril aggregator API, which Dingo's own aggregator does not. If empty,
+    # aggregatorUrl is used, then the network default.
+    # aggregatorEndpoint: ""
   # Snapshot production and serving: 'dingo mithril snapshot create --db-dir
   # <cardano-node db>' writes a Mithril snapshot artifact to artifactStore, and
   # 'dingo mithril serve' serves those artifacts on bindAddr and server.port.
-  # All endpoints, including aggregator registration and closure, accept anonymous HTTP.
+  # All endpoints, including aggregator registration and closure, accept anonymous HTTP;
+  # closing the signer set also requires the registered stake threshold below.
   # A public origin is required by 'dingo mithril serve' and is embedded in
   # snapshot download locations. HTTP and HTTPS origins are supported.
   # server:
@@ -1485,23 +1664,39 @@
       # Ed25519 genesis signing key file (Mithril JSON-hex format)
       # CLI: --mithril-aggregator-genesis-signing-key-file
       # genesisSigningKeyFile: ""
+      # Trusted stake distribution for the epoch: a JSON object mapping each
+      # signer's pool ID to {"stake": <lovelace>, "verification_key": "<hex>"},
+      # the hex being the signer's 96-byte BLS verification key. Signer stake
+      # is taken from this file, and a party not in it, or registering any
+      # other key, cannot register. Required when the aggregator is enabled.
+      # CLI: --mithril-aggregator-stake-distribution-file
+      # stakeDistributionFile: ""
+      # Share of the stake distribution's total that registered signers must
+      # hold before the signer set can be closed, in (0, 1]; closing below it
+      # returns 409 and leaves registration open. 0 or unset means 2/3.
+      # CLI: --mithril-aggregator-close-stake-fraction
+      # Env: DINGO_MITHRIL_AGGREGATOR_CLOSE_STAKE_FRACTION
+      # closeStakeFraction: 0
 
 
 # ---
 # CIP-23 minimum pool margin / minimum variable fee (experimental, consensus-affecting)
 #
 # Sets a floor on the pool margin (variable fee): a pool's effective margin in
-# the staking-reward split becomes max(pool.margin, minPoolMargin), and pool
-# registration certificates below the floor are rejected. Reward-account
-# registration and eligibility still apply: some or all of a pool allocation
-# can return to reserves when omitted by the reward prefilter, or go to treasury
-# when calculated for an account that cannot receive it. Expressed in basis
-# points (150 = 1.5%), range 0..10000. This changes the ledger reward calculation
-# and certificate validation, so it MUST only be enabled (nonzero) on a network
-# where every node also enables the same value (a devnet or custom network).
-# Enabling it off-consensus, e.g. on mainnet or the public testnets, will fork
-# this node. It takes effect only in the Dijkstra era and later. Disabled by
-# default.
+# the staking-reward split becomes the greatest of its declared margin, this
+# floor, and the enacted minPoolMargin protocol parameter (which applies from
+# protocol major version 12), and pool registration certificates below the
+# floor are rejected. Reward-account registration and eligibility still apply:
+# some or all of a pool allocation can return to reserves when omitted by the
+# reward prefilter, or go to treasury when calculated for an account that
+# cannot receive it. Expressed in basis points (150 = 1.5%), range 0..10000.
+# This changes the ledger reward calculation and certificate validation, so it
+# MUST only be enabled (nonzero) on a network where every node also enables the
+# same value (a devnet or custom network). Enabling it off-consensus, e.g. on
+# mainnet or the public testnets, will fork this node. It takes effect only in
+# the Dijkstra era and later. The non-myopic reward estimates use only the
+# enacted protocol minimum, not this floor. Disabled by default. The value is persisted as a
+# startup gate: changing it on an existing database fails startup.
 #
 # CLI: --min-pool-margin
 # Env: DINGO_MIN_POOL_MARGIN
@@ -1580,10 +1775,10 @@
 # bark is enabled (barkPort > 0) — the base directory bark's
 # DatabaseService CreateSnapshot/Restore RPCs use.
 # SQLite only: keep planner statistics current with a bounded ANALYZE, run
-# before block processing starts, after each epoch rollover and once a minute.
-# A database synced from genesis otherwise never has statistics and some
-# queries scan most of a large table. Each run samples at most 1000 rows per
-# index, so it stays short on a large database. Escape hatch only.
+# when the node starts and after each epoch rollover once some table has grown
+# enough since the last run. A database synced from genesis
+# otherwise never has statistics and some queries scan most of a large table.
+# Each run samples at most 1000 rows per index. Escape hatch only.
 # Default: true
 # CLI: --planner-stats-refresh-enabled  Env: DINGO_PLANNER_STATS_REFRESH_ENABLED
 # plannerStatsRefreshEnabled: true
@@ -1607,7 +1802,10 @@
   # Docker image note: the container always runs as a non-root user with a
   # pinned UID:GID of 1000:1000 (see Dockerfile) and never chowns anything
   # at startup. /data/db is chowned to 1000:1000 at image build time, so a
-  # snapshotDir left under /data/db works with no extra steps. A
+  # snapshotDir left under /data/db works with no extra steps. Keep it outside
+  # the database directory itself: a restore replaces that whole directory,
+  # snapshots included (for a database at /data/db/current, /data/db/snapshots
+  # is outside it). A
   # snapshotDir bind-mounted from a separate host directory must be
   # pre-chowned to 1000:1000 on the host before mounting, or dingo will
   # fail to start with a clear "not writable" error instead of a raw

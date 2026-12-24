@@ -25,6 +25,9 @@ import (
 
 	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
+	"github.com/blinklabs-io/dingo/event"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
+	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/ledger/common"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -210,6 +213,81 @@ func TestFinishForkCandidateSkipsSwitchAfterGenerationChangeDuringValidation(
 	require.Positive(t, f.db.begins.Load(), "the candidate must have validated")
 	f.requireUnchanged(t, f.currentTip.Point)
 	require.NotContains(t, f.logs.String(), switchUnavailableLog)
+}
+
+func TestForkCandidateWorkerDiscardsValidationAfterConnectionClose(t *testing.T) {
+	t.Parallel()
+	f := newStaleForkFixture(t)
+	// A reconnected peer may already be live with the same connection ID.
+	f.ls.config.ConnectionLiveFunc = func(ouroboros.ConnectionId) bool {
+		return true
+	}
+	resume := f.pauseCandidateValidation(t)
+	f.ls.handleConnectionClosedEvent(event.NewEvent(
+		ConnectionClosedEventType,
+		ConnectionClosedEvent{ConnectionId: f.connId},
+	))
+	resume()
+
+	f.requireUnchanged(t, f.currentTip.Point)
+}
+
+func TestForkCandidateWorkerDiscardsValidationAcrossNetworkIngestHold(t *testing.T) {
+	t.Parallel()
+	f := newStaleForkFixture(t)
+	resume := f.pauseCandidateValidation(t)
+
+	// The candidate's validation finishes after the hold has already ended.
+	release := f.ls.HoldNetworkIngest()
+	release()
+	resume()
+
+	f.requireUnchanged(t, f.currentTip.Point)
+}
+
+// pauseCandidateValidation hands off the candidate via BatchDone and waits
+// until validation reaches the database. The returned function resumes it
+// and waits for the worker to finish.
+func (f *staleForkFixture) pauseCandidateValidation(t *testing.T) func() {
+	t.Helper()
+	validating := make(chan struct{})
+	resume := make(chan struct{})
+	resumeValidation := sync.OnceFunc(func() { close(resume) })
+	f.db.onSetTip = sync.OnceFunc(func() {
+		close(validating)
+		<-resume
+	})
+
+	f.ls.chainsyncBlockfetchMutex.Lock()
+	f.ls.forkCandidate = f.candidate
+	f.ls.chainsyncBlockfetchMutex.Unlock()
+	f.ls.handleEventBlockfetch(event.NewEvent(
+		BlockfetchEventType,
+		BlockfetchEvent{ConnectionId: f.connId, BatchDone: true},
+	))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f.ls.blockfetchContinuationWG.Wait()
+	}()
+	finish := func() {
+		resumeValidation()
+		testutil.RequireReceive(t, done, testutil.AsyncWait, "worker completion")
+	}
+	t.Cleanup(finish)
+	testutil.RequireReceive(t, validating, testutil.AsyncWait, "candidate validation")
+	return finish
+}
+
+func TestFinishForkCandidateSkipsSwitchWhileNetworkIngestHeld(t *testing.T) {
+	t.Parallel()
+	f := newStaleForkFixture(t)
+	release := f.ls.HoldNetworkIngest()
+	defer release()
+
+	f.ls.finishForkCandidate(f.candidate)
+
+	f.requireUnchanged(t, f.currentTip.Point)
 }
 
 // The primary tip can move after finishForkCandidate has passed its own tip

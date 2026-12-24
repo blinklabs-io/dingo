@@ -206,16 +206,9 @@ func (p parsedPattern) addressQuery() (bool, []models.UtxoAddressPattern, error)
 		patternMetadata:
 		return true, nil, nil
 	case patternAddress:
-		pattern := models.UtxoAddressPattern{}
-		zeroHash := lcommon.NewBlake2b224(nil)
-		if payment := p.address.PaymentKeyHash(); payment != zeroHash {
-			pattern.PaymentPart = payment.Bytes()
-		}
-		if delegation := p.address.StakeKeyHash(); delegation != zeroHash {
-			pattern.DelegationPart = delegation.Bytes()
-		}
-		if len(pattern.PaymentPart) == 0 && len(pattern.DelegationPart) == 0 {
-			return true, nil, nil
+		pattern, err := models.ExactUtxoAddressPattern(p.address)
+		if err != nil {
+			return false, nil, err
 		}
 		return false, []models.UtxoAddressPattern{pattern}, nil
 	case patternCredentials:

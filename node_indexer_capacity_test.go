@@ -19,6 +19,7 @@ import (
 	"log/slog"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/indexerdb"
 	internalconfig "github.com/blinklabs-io/dingo/internal/config"
@@ -98,4 +99,46 @@ func TestMainnetIndexerCapacityWarningSkipsCompletedReplay(t *testing.T) {
 		},
 	)
 	require.Empty(t, logs.String())
+}
+
+func TestMainnetIndexerCapacitySkipsVector(t *testing.T) {
+	t.Parallel()
+	cfg, err := cardano.NewCardanoNodeConfigFromEmbedFS(
+		cardano.EmbeddedConfigFS, cardano.EmbeddedConfigPath("vector-mainnet"),
+	)
+	require.NoError(t, err)
+	n := &Node{config: Config{
+		cardanoNodeConfig: cfg,
+		cfg: &internalconfig.Config{
+			Network:      "vector-mainnet",
+			NetworkMagic: cfg.ShelleyGenesis().NetworkMagic,
+		},
+	}}
+	store, err := indexerdb.NewStore(nil, capacityState{}, 0)
+	require.NoError(t, err)
+	n.warnMainnetIndexerCapacity(store, func(string) (uint64, uint64, error) {
+		t.Fatal("Cardano capacity estimate applied to Vector")
+		return 0, 0, nil
+	})
+}
+
+func TestMainnetIndexerCapacitySkipsPrime(t *testing.T) {
+	t.Parallel()
+	cfg, err := cardano.NewCardanoNodeConfigFromEmbedFS(
+		cardano.EmbeddedConfigFS, cardano.EmbeddedConfigPath("prime-mainnet"),
+	)
+	require.NoError(t, err)
+	n := &Node{config: Config{
+		cardanoNodeConfig: cfg,
+		cfg: &internalconfig.Config{
+			Network:      "prime-mainnet",
+			NetworkMagic: cfg.ShelleyGenesis().NetworkMagic,
+		},
+	}}
+	store, err := indexerdb.NewStore(nil, capacityState{}, 0)
+	require.NoError(t, err)
+	n.warnMainnetIndexerCapacity(store, func(string) (uint64, uint64, error) {
+		t.Fatal("Cardano capacity estimate applied to Prime")
+		return 0, 0, nil
+	})
 }

@@ -17,6 +17,7 @@ package ledger
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"fmt"
 	"maps"
 	"math"
@@ -44,7 +45,8 @@ const (
 // RewardOutputChange is a write to a reward account output the set keeps. The
 // set keeps an output only while it is spendable, unguarded and unfolded.
 // Slot is the slot a rollback restores the row at: the output's captured slot
-// for a put and its boundary slot for the fold that deletes it. A wipe is
+// for a put; for the fold that deletes it, its boundary slot when compaction
+// folds it and the withdrawing block's slot when a withdrawal does. A wipe is
 // never undone by a rollback.
 type RewardOutputChange struct {
 	Kind   RewardOutputChangeKind
@@ -98,6 +100,25 @@ type RewardOutputReader interface {
 		key []byte,
 		ceiling *uint64,
 	) ([]models.RewardAccountOutput, error)
+	// AccountsWithRewardOutputsAt returns, as a rollback to slot would
+	// leave them, the account of each distinct credential of refs that has
+	// one, active or not, and the credential's output rows, both keyed by
+	// StakeCredentialRef.MapKey(), and every credited round keyed by its
+	// snapshot epoch. A credential refs names more than once is read once.
+	// It reads nothing for no credential, when it returns no rounds. It
+	// reads the state journal once for all of them, where AccountAt,
+	// CredentialRewardOutputs and RewardRounds each read it once per call,
+	// and returns ctx's error once ctx is done.
+	AccountsWithRewardOutputsAt(
+		ctx context.Context,
+		refs []models.StakeCredentialRef,
+		slot uint64,
+	) (
+		accounts map[string]*models.Account,
+		outputs map[string][]models.RewardAccountOutput,
+		rounds map[uint64]models.RewardCreditRound,
+		err error,
+	)
 	// RewardOutputEpochs returns the epochs that have an output row.
 	RewardOutputEpochs(ceiling *uint64) ([]uint64, error)
 	// EpochRewardOutputs returns up to limit outputs of epoch.
@@ -379,16 +400,30 @@ func pendingRewardCreditAt(
 	if err != nil {
 		return 0, err
 	}
+	return creditedRewardOutputsAt(rows, slot, key,
+		func(epoch uint64) (models.RewardCreditRound, bool, error) {
+			return r.RewardRound(epoch, &slot)
+		})
+}
+
+// creditedRewardOutputsAt totals the rows of one credential whose round,
+// as round reads it, was credited at or before slot.
+func creditedRewardOutputsAt(
+	rows []models.RewardAccountOutput,
+	slot uint64,
+	key []byte,
+	round func(epoch uint64) (models.RewardCreditRound, bool, error),
+) (uint64, error) {
 	var total uint64
 	credited := make(map[uint64]bool)
 	for _, o := range rows {
 		in, seen := credited[o.Epoch]
 		if !seen {
-			round, ok, err := r.RewardRound(o.Epoch, &slot)
+			r, ok, err := round(o.Epoch)
 			if err != nil {
 				return 0, err
 			}
-			in = ok && round.BoundarySlot <= slot
+			in = ok && r.BoundarySlot <= slot
 			credited[o.Epoch] = in
 		}
 		if !in {
@@ -612,20 +647,25 @@ func cloneRewardOutput(o *models.RewardAccountOutput) models.RewardAccountOutput
 	return c
 }
 
-// stageRewardFolds stages the removal of outputs the metadata store folded
-// into their accounts, each restored at its round's boundary slot, where its
-// account credit is journaled.
+// stageRewardFolds stages the removal of outputs folded into their accounts,
+// journaled at slot, where their account credits are journaled. A slot of 0
+// journals each at its round's boundary slot.
 func (ls *LedgerState) stageRewardFolds(
 	txn ledgerdb.Txn,
 	outputs []*models.RewardAccountOutput,
+	slot uint64,
 ) {
 	changes := make([]RewardOutputChange, 0, len(outputs))
 	for _, o := range outputs {
 		if o == nil {
 			continue
 		}
+		at := slot
+		if at == 0 {
+			at = o.BoundarySlot
+		}
 		changes = append(changes, RewardOutputChange{
-			Kind: RewardOutputDelete, Slot: o.BoundarySlot,
+			Kind: RewardOutputDelete, Slot: at,
 			Output: cloneRewardOutput(o),
 		})
 	}

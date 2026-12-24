@@ -15,8 +15,10 @@
 package models
 
 // BlockTransactionTotals contains decimal lovelace totals, which may exceed
-// uint64 when summing multiple transaction amounts.
+// uint64 when summing multiple transaction amounts, and the number of
+// transactions they cover.
 type BlockTransactionTotals struct {
-	Output string
-	Fees   string
+	Output  string
+	Fees    string
+	TxCount int
 }

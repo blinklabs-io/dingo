@@ -36,22 +36,19 @@ import (
 func TestRollbackAcrossGovernanceBoundariesRestoresEveryTable(t *testing.T) {
 	const boundaries = 4
 	for _, tc := range []struct {
-		name     string
-		deferred bool
+		name          string
+		deferSnapshot bool
 	}{
-		{name: "ratified at boundary"},
-		{name: "ratification deferred", deferred: true},
+		{name: "snapshot at boundary"},
+		{name: "snapshot deferred", deferSnapshot: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newGovDiffScenario(t)
-			settle := func(*LedgerState) {}
-			if tc.deferred {
+			if tc.deferSnapshot {
 				wireDeferredBoundarySnapshot(s.ls, s.snapshotMgr)
-				settle = func(ls *LedgerState) {
-					require.NoError(t, ls.WaitEpochBoundaryJob(t.Context()))
-				}
-			} else {
-				s.ls.ratifyAtBoundary = true
+			}
+			settle := func(ls *LedgerState) {
+				require.NoError(t, ls.WaitEpochBoundaryJob(t.Context()))
 			}
 			raw, err := dbtest.RawSQLiteMetadata(t, s.db)
 			require.NoError(t, err)

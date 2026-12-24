@@ -19,11 +19,29 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/dingo/consensus/praos"
+	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/gouroboros/ledger/babbage"
 	"github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/stretchr/testify/require"
 )
+
+type observingTachysStakeDB struct {
+	ledgerdb.LedgerDB
+	afterRead func(ledgerdb.Txn)
+}
+
+func (db observingTachysStakeDB) GetPoolStakeSnapshotsByEpoch(
+	epoch uint64,
+	snapshotType string,
+	txn ledgerdb.Txn,
+) ([]*models.PoolStakeSnapshot, error) {
+	rows, err := db.LedgerDB.GetPoolStakeSnapshotsByEpoch(epoch, snapshotType, txn)
+	if err == nil {
+		db.afterRead(txn)
+	}
+	return rows, err
+}
 
 func TestTachysPoolsIgnoreZeroStakeBuckets(t *testing.T) {
 	t.Parallel()
@@ -72,19 +90,25 @@ func TestTachysEligibilityDefersWhenContextChangesDuringLoad(t *testing.T) {
 		epochSummary(snapshotEpoch, oneTrillion),
 		nil,
 	))
-	ls := &LedgerState{db: db}
+	ls := &LedgerState{db: db, currentEpoch: models.Epoch{EpochId: epochID}}
 	fxAttachLedgerDB(t, ls)
-	ls.consensus.Store(&consensusSnapshot{
-		generation:        1,
-		contextGeneration: 1,
-		currentEpoch:      models.Epoch{EpochId: epochID},
-	})
-	ls.tachysDistributionLoadedHook = func() {
-		ls.consensus.Store(&consensusSnapshot{
-			generation:        2,
-			contextGeneration: 2,
-			currentEpoch:      models.Epoch{EpochId: epochID},
-		})
+	ls.publishSnapshotsLocked()
+	initial := ls.loadConsensusSnapshot()
+	var pinnedAtRead, releaseObserved bool
+	ls.ldb = observingTachysStakeDB{
+		LedgerDB: ls.ledgerDB(),
+		afterRead: func(txn ledgerdb.Txn) {
+			pinnedAtRead = ls.pinOf(txn) != nil
+			if txn != nil {
+				txn.OnFinish(func() {
+					releaseObserved = ls.pinOf(txn) == nil
+					ls.Lock()
+					ls.currentEpoch.EpochId++
+					ls.publishSnapshotsLocked()
+					ls.Unlock()
+				})
+			}
+		},
 	}
 	block := &envelopeTestBlock{header: &envelopeTestHeader{
 		era:  babbage.EraBabbage,
@@ -102,6 +126,11 @@ func TestTachysEligibilityDefersWhenContextChangesDuringLoad(t *testing.T) {
 	require.Error(t, err)
 	require.True(t, IsHeaderVerificationDeferred(err), err)
 	require.NotErrorIs(t, err, errLeaderStakeSnapshotUnavailable)
+	require.True(t, pinnedAtRead, "the stake read must use a pinned view")
+	require.True(t, releaseObserved, "the publication must follow pin release")
+	require.Greater(t, ls.loadConsensusSnapshot().contextGeneration,
+		initial.contextGeneration)
+	require.Empty(t, ls.tachysDistributions, "discard the superseded distribution")
 }
 
 // A snapshot recapture that commits between the pool stake read and the total
@@ -131,14 +160,27 @@ func TestTachysDistributionReadsOneCaptureAcrossRecapture(t *testing.T) {
 		require.NoError(t, txn.Commit())
 	}
 	capture(oneTrillion)
-	ls.consensus.Store(&consensusSnapshot{
-		generation:        1,
-		contextGeneration: 1,
-		currentEpoch:      models.Epoch{EpochId: epochID},
-	})
-	ls.tachysStakeReadHook = func() { capture(2 * oneTrillion) }
+	ls.currentEpoch = models.Epoch{EpochId: epochID}
+	ls.publishSnapshotsLocked()
+	base := ls.ledgerDB()
+	var recaptured bool
+	ls.ldb = observingTachysStakeDB{
+		LedgerDB: base,
+		afterRead: func(txn ledgerdb.Txn) {
+			require.NotNil(t, ls.pinOf(txn))
+			capture(2 * oneTrillion)
+			recaptured = true
+		},
+	}
 
 	distribution, err := ls.TachysDistribution(t.Context(), snapshotEpoch)
 	require.NoError(t, err)
+	require.True(t, recaptured)
 	require.Equal(t, uint64(oneTrillion), distribution.TotalStake())
+	pools := distribution.Pools()
+	require.Len(t, pools, 1)
+	require.Equal(t, uint64(oneTrillion), pools[0].Stake)
+	liveTotal, err := base.GetTotalActiveStake(snapshotEpoch, "mark", nil)
+	require.NoError(t, err)
+	require.Equal(t, uint64(2*oneTrillion), liveTotal)
 }

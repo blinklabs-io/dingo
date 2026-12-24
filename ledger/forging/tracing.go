@@ -22,7 +22,6 @@ import (
 	"github.com/blinklabs-io/dingo/internal/tracing"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
-	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 )
@@ -73,7 +72,7 @@ func traceForgedBlock(
 			if phase.parent >= 0 {
 				parent = parents[phase.parent]
 			}
-			_, child := otel.Tracer(tracing.Name).Start(
+			_, child := tracing.StartWithOptions(
 				trace.ContextWithSpanContext(ctx, parent), phase.name,
 				trace.WithTimestamp(start.Add(phase.start.Sub(start))),
 				trace.WithAttributes(phase.attrs...))
@@ -164,8 +163,11 @@ func beginForgeAttempt(
 	ctx context.Context,
 	start time.Time,
 ) (context.Context, *forgeAttempt) {
-	ctx, span := otel.Tracer(tracing.Name).
-		Start(ctx, "block.forge.attempt", trace.WithTimestamp(start))
+	ctx, span := tracing.StartWithOptions(
+		ctx,
+		"block.forge.attempt",
+		trace.WithTimestamp(start),
+	)
 	span.SetAttributes(
 		attribute.String("forge.attempt", span.SpanContext().SpanID().String()),
 	)
@@ -215,7 +217,7 @@ func exportForgePhases(
 		if phase.parent >= 0 {
 			parent = parents[phase.parent]
 		}
-		_, span := otel.Tracer(tracing.Name).Start(
+		_, span := tracing.StartWithOptions(
 			trace.ContextWithSpanContext(ctx, parent), phase.name,
 			trace.WithTimestamp(start.Add(phase.start.Sub(start))),
 			trace.WithAttributes(phase.attrs...),

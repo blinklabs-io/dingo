@@ -368,8 +368,7 @@ func remoteImmutableLimitsForSlots(
 	}, nil
 }
 
-// remoteImmutableRetryDelay is a variable so tests do not wait it out.
-var remoteImmutableRetryDelay = time.Second
+const remoteImmutableRetryDelay = time.Second
 
 // classifyRemoteImmutableSource distinguishes a local directory from an
 // authenticated remote root.

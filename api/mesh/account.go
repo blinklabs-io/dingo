@@ -15,14 +15,16 @@
 package mesh
 
 import (
-	"cmp"
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
+	"math/big"
 	"net/http"
 	"slices"
-	"strconv"
+	"strings"
 
 	"github.com/blinklabs-io/dingo/database/models"
 	dledger "github.com/blinklabs-io/dingo/ledger"
@@ -42,50 +44,108 @@ func (s *Server) handleAccountBalance(
 		return
 	}
 
+	var (
+		point    balancePoint
+		balances []*Amount
+		meshErr  *Error
+		readErr  error
+		snapErr  error
+	)
+	if balancePinned(req.BlockIdentifier) {
+		// The pinned block and the balance at its slot are read in one
+		// snapshot: a rollback that commits between two separate reads
+		// would otherwise pair a block with a balance from a different
+		// chain.
+		snapErr = s.config.Database.ReadSnapshot(
+			r.Context(),
+			func(ctx context.Context, snap MeshSnapshot) error {
+				point, balances, meshErr, readErr = s.readHistoricalBalance(
+					ctx, snap, &req,
+				)
+				return nil
+			},
+		)
+	} else {
+		point, balances, meshErr, readErr = s.readCurrentBalance(
+			r.Context(), &req,
+		)
+	}
+	switch {
+	case meshErr != nil:
+		writeError(w, meshErr)
+	case readErr != nil:
+		s.writeAccountBalanceError(w, r, req, point, readErr)
+	case snapErr != nil:
+		s.writeAccountBalanceError(w, r, req, point, snapErr)
+	default:
+		writeJSON(w, http.StatusOK, &AccountBalanceResponse{
+			BlockIdentifier: point.blockID,
+			Balances:        balances,
+		})
+	}
+}
+
+// readHistoricalBalance resolves the pinned block in snap and reads the
+// balance at its slot from the same snapshot. A client error is returned as
+// the *Error; any other failure is the final error.
+func (s *Server) readHistoricalBalance(
+	ctx context.Context,
+	snap MeshSnapshot,
+	req *AccountBalanceRequest,
+) (balancePoint, []*Amount, *Error, error) {
 	// Resolve the point before reading any UTxO: a balance pinned
 	// to a block the node cannot resolve must fail rather than fall
 	// back to another point.
-	point, meshErr := s.resolveBalancePoint(r.Context(),
-		req.BlockIdentifier,
-	)
+	point, meshErr := s.resolveBalancePoint(ctx, snap, req.BlockIdentifier)
 	if meshErr != nil {
-		writeError(w, meshErr)
-		return
+		return point, nil, meshErr, nil
 	}
-
-	addr, meshErr := s.parseAccountAddress(
-		req.AccountIdentifier,
-	)
+	addr, filter, meshErr := s.parseBalanceRequest(req)
 	if meshErr != nil {
-		writeError(w, meshErr)
-		return
+		return point, nil, meshErr, nil
 	}
-
-	var balances []*Amount
-	if point.historical {
-		historical, err := s.config.Database.
-			UtxoBalanceByAddressAtSlot(r.Context(), addr, point.slot)
-		if err != nil {
-			s.writeAccountBalanceError(w, r, req, point, err)
-			return
-		}
-		balances = aggregateAddressBalance(historical)
-	} else {
-		utxos, err := s.config.Database.UtxosByAddress(
-			r.Context(),
-			[]ledger.Address{addr},
-		)
-		if err != nil {
-			s.writeAccountBalanceError(w, r, req, point, err)
-			return
-		}
-		balances = aggregateBalances(utxos)
+	balance, err := snap.UtxoBalanceByAddressAtSlot(ctx, addr, point.slot)
+	if err != nil {
+		return point, nil, nil, err
 	}
+	return point, aggregateAddressBalance(balance, filter), nil, nil
+}
 
-	writeJSON(w, http.StatusOK, &AccountBalanceResponse{
-		BlockIdentifier: point.blockID,
-		Balances:        balances,
-	})
+// readCurrentBalance reads the balance at the tip. The reported block comes
+// from the same read as the balance.
+func (s *Server) readCurrentBalance(
+	ctx context.Context,
+	req *AccountBalanceRequest,
+) (balancePoint, []*Amount, *Error, error) {
+	var point balancePoint
+	addr, filter, meshErr := s.parseBalanceRequest(req)
+	if meshErr != nil {
+		return point, nil, meshErr, nil
+	}
+	pattern, err := models.ExactUtxoAddressPattern(addr)
+	if err != nil {
+		return point, nil, wrapErr(ErrInvalidRequest, err), nil
+	}
+	balance, blockID, err := s.currentBalance(ctx, addr, pattern)
+	if err != nil {
+		return point, nil, nil, err
+	}
+	point.blockID = blockID
+	return point, aggregateAddressBalance(balance, filter), nil, nil
+}
+
+func (s *Server) parseBalanceRequest(
+	req *AccountBalanceRequest,
+) (ledger.Address, currencyFilter, *Error) {
+	addr, meshErr := s.parseAccountAddress(req.AccountIdentifier)
+	if meshErr != nil {
+		return ledger.Address{}, nil, meshErr
+	}
+	filter, meshErr := requestedCurrencies(req.Currencies)
+	if meshErr != nil {
+		return ledger.Address{}, nil, meshErr
+	}
+	return addr, filter, nil
 }
 
 func (s *Server) writeAccountBalanceError(
@@ -100,10 +160,19 @@ func (s *Server) writeAccountBalanceError(
 		s.logger.Debug("account balance read canceled", "error", err)
 		return
 	}
-	s.logger.Error(
+	// A snapshot that fails to open is reported before the account is
+	// validated, so the identifier may be absent.
+	var address string
+	if req.AccountIdentifier != nil {
+		address = req.AccountIdentifier.Address
+	}
+	logger := s.logger
+	if point.historical {
+		logger = logger.With("slot", point.slot)
+	}
+	logger.Error(
 		"failed to query account balance",
-		"address", req.AccountIdentifier.Address,
-		"slot", point.slot,
+		"address", address,
 		"historical", point.historical,
 		"error", err,
 	)
@@ -141,31 +210,23 @@ type balancePoint struct {
 	historical bool
 }
 
-// resolveBalancePoint determines the point a balance request is pinned
-// to. A nil identifier, or one carrying neither a hash nor an index, is
-// treated as the current tip -- clients commonly send the field
-// unconditionally. Anything else is resolved through the same block
-// lookup /block uses, so an unknown or rolled-back point fails with
+// balancePinned reports whether a balance request names a block. A nil
+// identifier, or one carrying neither a hash nor an index, is the current
+// tip -- clients commonly send the field unconditionally.
+func balancePinned(id *PartialBlockIdentifier) bool {
+	return id != nil &&
+		(id.Hash != nil && *id.Hash != "" || id.Index != nil)
+}
+
+// resolveBalancePoint resolves a pinned balance request through the same
+// block lookup /block uses, so an unknown or rolled-back point fails with
 // block-not-found instead of silently answering from the tip.
 func (s *Server) resolveBalancePoint(
 	ctx context.Context,
+	snap MeshSnapshot,
 	id *PartialBlockIdentifier,
 ) (balancePoint, *Error) {
-	hasHash := id != nil && id.Hash != nil && *id.Hash != ""
-	hasIndex := id != nil && id.Index != nil
-	if !hasHash && !hasIndex {
-		tip := s.config.Chain.Tip()
-		blockID, err := s.tipBlockID(tip)
-		if err != nil {
-			return balancePoint{}, wrapErr(ErrInternal, err)
-		}
-		return balancePoint{
-			blockID: blockID,
-			slot:    tip.Point.Slot,
-		}, nil
-	}
-
-	block, meshErr := s.lookupBlock(ctx, id)
+	block, meshErr := s.lookupBlock(ctx, snap, id)
 	if meshErr != nil {
 		return balancePoint{}, meshErr
 	}
@@ -180,76 +241,187 @@ func (s *Server) resolveBalancePoint(
 	}, nil
 }
 
-// aggregateBalances sums ADA and native asset amounts
-// across all UTxOs into Mesh Amount entries.
-func aggregateBalances(utxos []models.Utxo) []*Amount {
-	var totalLovelace uint64
-	type assetKey struct {
-		policyHex string
-		nameHex   string
-	}
-	assetTotals := make(map[assetKey]uint64)
-
-	for i := range utxos {
-		totalLovelace += uint64(utxos[i].Amount)
-		for j := range utxos[i].Assets {
-			asset := &utxos[i].Assets[j]
-			key := assetKey{
-				policyHex: hex.EncodeToString(
-					asset.PolicyId,
-				),
-				nameHex: hex.EncodeToString(
-					asset.Name,
-				),
+// scanAccount returns the tip of the snapshot that supplied every page.
+func (s *Server) scanAccount(
+	ctx context.Context,
+	pattern models.UtxoAddressPattern,
+	visit func([]models.Utxo) error,
+) (*BlockIdentifier, error) {
+	tip, err := s.config.Database.ScanUtxosByAddress(
+		ctx,
+		&models.UtxoWithOrderingQuery{
+			AddressPatterns: []models.UtxoAddressPattern{pattern},
+			Limit:           s.config.accountCoinsPageSize,
+		},
+		s.config.accountCoinsPageCandidates,
+		s.config.accountCoinsPageBytes,
+		func(page []models.UtxoWithOrdering) error {
+			utxos := make([]models.Utxo, len(page))
+			for i := range page {
+				utxo := &utxos[i]
+				*utxo = page[i].Utxo
+				// The scan carries output CBOR without separate asset rows.
+				if len(utxo.Assets) == 0 && len(utxo.Cbor) > 0 {
+					assets, err := outputAssets(utxo)
+					if err != nil {
+						return fmt.Errorf(
+							"decode assets of %x#%d: %w",
+							utxo.TxId, utxo.OutputIdx, err,
+						)
+					}
+					utxo.Assets = assets
+				}
 			}
-			assetTotals[key] += uint64(asset.Amount)
-		}
-	}
-
-	balances := make(
-		[]*Amount, 1, 1+len(assetTotals),
+			return visit(utxos)
+		},
 	)
-	balances[0] = convertAmount(totalLovelace)
-
-	// Sort asset keys for deterministic ordering.
-	keys := make([]assetKey, 0, len(assetTotals))
-	for k := range assetTotals {
-		keys = append(keys, k)
+	if err != nil {
+		return nil, err
 	}
-	slices.SortFunc(keys, func(a, b assetKey) int {
-		if c := cmp.Compare(
-			a.policyHex, b.policyHex,
-		); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.nameHex, b.nameHex)
-	})
-	for _, key := range keys {
-		balances = append(balances, &Amount{
-			Value: strconv.FormatUint(
-				assetTotals[key], 10,
-			),
-			Currency: nativeAssetCurrency(
-				key.policyHex,
-				key.nameHex,
-			),
-		})
-	}
-	return balances
+	return s.tipBlockID(tip)
 }
 
-func aggregateAddressBalance(balance models.AddressBalance) []*Amount {
-	balances := make([]*Amount, 1, len(balance.Assets)+1)
-	balances[0] = convertAmount(balance.Lovelace)
+// currentBalance reads the tip balance as a metadata aggregate, and pages
+// through the address's UTxOs only when the store cannot match the exact
+// address without their CBOR.
+func (s *Server) currentBalance(
+	ctx context.Context,
+	addr ledger.Address,
+	pattern models.UtxoAddressPattern,
+) (models.AddressBalance, *BlockIdentifier, error) {
+	balance, tip, err := s.config.Database.UtxoBalanceByAddress(ctx, addr)
+	if err == nil {
+		blockID, err := s.tipBlockID(tip)
+		if err != nil {
+			return models.AddressBalance{}, nil, err
+		}
+		return balance, blockID, nil
+	}
+	if !errors.Is(err, models.ErrExactAddressIndexIncomplete) {
+		return models.AddressBalance{}, nil, err
+	}
+	return s.scanBalance(ctx, pattern)
+}
+
+func (s *Server) scanBalance(
+	ctx context.Context,
+	pattern models.UtxoAddressPattern,
+) (models.AddressBalance, *BlockIdentifier, error) {
+	var balance models.AddressBalance
+	type assetKey struct{ policy, name string }
+	totals := make(map[assetKey]*big.Int)
+	blockID, err := s.scanAccount(
+		ctx,
+		pattern,
+		func(utxos []models.Utxo) error {
+			for i := range utxos {
+				u := &utxos[i]
+				if uint64(u.Amount) > math.MaxUint64-balance.Lovelace {
+					return errors.New("UTxO balance overflow")
+				}
+				balance.Lovelace += uint64(u.Amount)
+				for j := range u.Assets {
+					asset := &u.Assets[j]
+					key := assetKey{string(asset.PolicyId), string(asset.Name)}
+					total := totals[key]
+					if total == nil {
+						total = new(big.Int)
+						totals[key] = total
+					}
+					total.Add(
+						total,
+						new(big.Int).SetUint64(uint64(asset.Amount)),
+					)
+				}
+			}
+			return nil
+		},
+	)
+	if err != nil {
+		return models.AddressBalance{}, nil, err
+	}
+	balance.Assets = make([]models.AssetBalance, 0, len(totals))
+	for key, total := range totals {
+		balance.Assets = append(balance.Assets, models.AssetBalance{
+			PolicyId: []byte(key.policy), Name: []byte(key.name), Amount: total,
+		})
+	}
+	slices.SortFunc(balance.Assets, func(a, b models.AssetBalance) int {
+		if c := bytes.Compare(a.PolicyId, b.PolicyId); c != 0 {
+			return c
+		}
+		return bytes.Compare(a.Name, b.Name)
+	})
+	return balance, blockID, nil
+}
+
+// A native asset's symbol is its hex name, which can recur under other policies.
+type currencyKey struct {
+	symbol   string
+	decimals int32
+	policy   string
+}
+
+type currencyFilter map[currencyKey]struct{}
+
+func requestedCurrencies(currencies []*Currency) (currencyFilter, *Error) {
+	if len(currencies) == 0 {
+		return nil, nil
+	}
+	filter := make(currencyFilter, len(currencies))
+	for _, c := range currencies {
+		if c == nil || c.Decimals < 0 {
+			return nil, ErrInvalidRequest
+		}
+		policy, ok := c.Metadata["policyId"].(string)
+		if !ok && c.Metadata["policyId"] != nil {
+			return nil, ErrInvalidRequest
+		}
+		symbol := c.Symbol
+		if raw, exists := c.Metadata["assetName"]; exists && raw != symbol {
+			name, ok := raw.(string)
+			if !ok || policy == "" || !strings.EqualFold(name, symbol) {
+				return nil, ErrInvalidRequest
+			}
+		}
+		// Only native asset symbols are hex. Responses use lowercase hex.
+		if policy != "" {
+			symbol = strings.ToLower(symbol)
+			policy = strings.ToLower(policy)
+		}
+		filter[currencyKey{symbol, c.Decimals, policy}] = struct{}{}
+	}
+	return filter, nil
+}
+
+func (f currencyFilter) matches(c *Currency) bool {
+	if f == nil {
+		return true
+	}
+	policy, _ := c.Metadata["policyId"].(string)
+	_, ok := f[currencyKey{c.Symbol, c.Decimals, policy}]
+	return ok
+}
+
+func aggregateAddressBalance(
+	balance models.AddressBalance,
+	filter currencyFilter,
+) []*Amount {
+	balances := make([]*Amount, 0, len(balance.Assets)+1)
+	if filter.matches(adaCurrency()) {
+		balances = append(balances, convertAmount(balance.Lovelace))
+	}
 	for i := range balance.Assets {
 		asset := &balance.Assets[i]
-		balances = append(balances, &Amount{
-			Value: strconv.FormatUint(asset.Amount, 10),
-			Currency: nativeAssetCurrency(
-				hex.EncodeToString(asset.PolicyId),
-				hex.EncodeToString(asset.Name),
-			),
-		})
+		currency := nativeAssetCurrency(
+			hex.EncodeToString(asset.PolicyId),
+			hex.EncodeToString(asset.Name),
+		)
+		if filter.matches(currency) {
+			balances = append(balances, &Amount{
+				Value: asset.Amount.String(), Currency: currency,
+			})
+		}
 	}
 	return balances
 }

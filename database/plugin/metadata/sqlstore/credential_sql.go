@@ -43,3 +43,15 @@ const poolOpCertKeyExpr = "(SELECT c.hash FROM credential AS c " +
 // from the credential dictionary by id.
 const uStakingKeyExpr = "(SELECT c.hash FROM credential AS c " +
 	"WHERE c.id = u.staking_key_id)"
+
+// uPaymentKeyExpr projects the payment credential hash of an output aliased u
+// from the credential dictionary by id.
+const uPaymentKeyExpr = "(SELECT c.hash FROM credential AS c " +
+	"WHERE c.id = u.payment_key_id)"
+
+// paymentKeyHashExpr projects the payment credential hash of an
+// address_transaction row aliased alias from the credential dictionary by id.
+func paymentKeyHashExpr(alias string) string {
+	return "(SELECT pc.hash FROM credential AS pc WHERE pc.id = " +
+		alias + ".payment_key_id)"
+}

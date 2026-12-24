@@ -672,7 +672,8 @@ func TestParsePStateSelectsUTxOHDPoolMap(t *testing.T) {
 	if len(pool.Owners) != 1 || !bytes.Equal(pool.Owners[0], ownerHash) {
 		t.Fatalf("owners mismatch: %#v", pool.Owners)
 	}
-	if len(pool.Relays) != 1 || pool.Relays[0].Port != 3001 {
+	if len(pool.Relays) != 1 || pool.Relays[0].Port == nil ||
+		*pool.Relays[0].Port != 3001 {
 		t.Fatalf("relays mismatch: %#v", pool.Relays)
 	}
 	if pool.MetadataUrl != "https://pool.example" ||
@@ -1776,9 +1777,9 @@ func TestParseGovActionStateRequiresThirtyTwoByteAnchorHash(t *testing.T) {
 			}
 			data, err := cbor.Encode([]any{
 				[]any{bytes.Repeat([]byte{0x01}, 32), uint64(0)},
-				[]any{},
-				[]any{},
-				[]any{},
+				map[uint64]uint64{},
+				map[uint64]uint64{},
+				map[uint64]uint64{},
 				[]any{uint64(0), []byte{}, []any{uint64(6)}, anchor},
 				uint64(0),
 				uint64(0),

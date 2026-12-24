@@ -206,8 +206,25 @@ func (s *Store) DeleteFactRowsAfter(
 	}
 	query := "DELETE FROM " + s.dialect.QuoteIdentifier(t.Name) +
 		" WHERE " + strings.Join(parts, " OR ")
+	var outputEpochs []int64
+	if t.Name == "reward_account_output" {
+		// The pending credits of the deleted outputs' epochs are recomputed.
+		outputEpochs, err = s.drepPower().rewardOutputEpochsAfterSlot(
+			txCtx, db, sqlSlot,
+		)
+		if err != nil {
+			return fmt.Errorf("delete %s facts: %w", t.Name, err)
+		}
+	}
 	if _, err := db.ExecContext(txCtx, query, args...); err != nil {
 		return fmt.Errorf("delete %s facts: %w", t.Name, err)
 	}
-	return nil
+	if t.Name == "reward_stake_input" {
+		if err := s.rollbackRewardStakeInputDelta(
+			txCtx, db, sqlSlot,
+		); err != nil {
+			return fmt.Errorf("delete %s facts: %w", t.Name, err)
+		}
+	}
+	return s.drepPower().rebuildDRepPendingEpochs(txCtx, db, outputEpochs)
 }

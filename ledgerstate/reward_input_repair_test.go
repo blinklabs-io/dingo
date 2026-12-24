@@ -393,13 +393,8 @@ func TestAuthoritativeRewardRepairUsesOriginalCaptureWindow(t *testing.T) {
 				require.NoError(t, err)
 				require.Len(t, params, 2)
 				require.Equal(t, uint64(99), spy.slot)
-				if dijkstra {
-					require.Equal(t, uint64(100), spy.start)
-					require.Equal(t, uint64(10), spy.epoch)
-				} else {
-					require.Equal(t, uint64(80), spy.start)
-					require.Equal(t, uint64(9), spy.epoch)
-				}
+				require.Equal(t, uint64(80), spy.start)
+				require.Equal(t, uint64(9), spy.epoch)
 			},
 		)
 	}

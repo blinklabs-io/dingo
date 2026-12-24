@@ -42,8 +42,8 @@ type EraParams struct {
 	// no forecasted end).
 	SafeZoneSlots uint64
 	// GenesisWindow is the Ouroboros Genesis density-disconnection window,
-	// also expressed in slots. Unused by Summary today but carried for
-	// future callers.
+	// also expressed in slots. Summary does not use it; the era history
+	// query reports it.
 	GenesisWindow uint64
 }
 

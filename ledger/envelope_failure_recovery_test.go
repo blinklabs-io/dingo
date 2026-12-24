@@ -187,9 +187,9 @@ func TestLedgerProcessBlockClassifiesEnvelopeFailure(t *testing.T) {
 			ls := newRequiredDatumLedger(t, newTestDB(t), eras.ConwayEraDesc)
 			ls.config.TrustedReplay = tc.trustedReplay
 			if tc.forged {
-				ls.config.ForgedBlockChecker = envelopeForgedChecker{
+				ls.SetForgedBlockChecker(envelopeForgedChecker{
 					hash: block.Hash().Bytes(),
-				}
+				})
 			}
 			err := processEnvelopeBlock(t, ls, slot, tc.validate, block)
 			if !tc.wantExceeds {
@@ -291,9 +291,9 @@ func TestLedgerProcessBlockClassifiesUnsupportedHeaderVersion(t *testing.T) {
 			ls.config.TrustedReplay = tc.trustedReplay
 			ls.mithrilLedgerSlot = tc.mithrilSlot
 			if tc.forged {
-				ls.config.ForgedBlockChecker = envelopeForgedChecker{
+				ls.SetForgedBlockChecker(envelopeForgedChecker{
 					hash: block.Hash().Bytes(),
-				}
+				})
 			}
 			err := processEnvelopeBlock(t, ls, slot, tc.validate, block)
 			if !tc.wantError {

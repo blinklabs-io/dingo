@@ -14,14 +14,11 @@
 
 package chainselection
 
-// This file re-exports the pure Praos VRF and header-view primitives from
-// consensus/praos so that chainselection internals and existing call sites
-// continue to compile without change. New code should import
-// consensus/praos directly.
+// Chain selection shares its VRF and header-view types with consensus/praos.
+// Use consensus/praos directly for the underlying primitives.
 
 import (
 	"github.com/blinklabs-io/dingo/consensus/praos"
-	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 )
 
@@ -45,16 +42,6 @@ type PraosTiebreakerConfig = praos.PraosTiebreakerConfig
 // PraosTiebreakerView is aliased from consensus/praos.
 type PraosTiebreakerView = praos.PraosTiebreakerView
 
-// PraosTiebreakerConfigBeforeConway delegates to consensus/praos.
-func PraosTiebreakerConfigBeforeConway() PraosTiebreakerConfig {
-	return praos.PraosTiebreakerConfigBeforeConway()
-}
-
-// PraosTiebreakerConfigConway delegates to consensus/praos.
-func PraosTiebreakerConfigConway() PraosTiebreakerConfig {
-	return praos.PraosTiebreakerConfigConway()
-}
-
 // PraosTiebreakerConfigUnknown delegates to consensus/praos.
 func PraosTiebreakerConfigUnknown() PraosTiebreakerConfig {
 	return praos.PraosTiebreakerConfigUnknown()
@@ -67,40 +54,6 @@ func PraosTiebreakerViewFromTip(
 	config PraosTiebreakerConfig,
 ) PraosTiebreakerView {
 	return praos.PraosTiebreakerViewFromTip(tip, vrfOutput, config)
-}
-
-// NewPraosTiebreakerViewFull delegates to consensus/praos.
-func NewPraosTiebreakerViewFull(
-	tip ochainsync.Tip,
-	issuer []byte,
-	issueNo uint64,
-	vrfOutput []byte,
-	config PraosTiebreakerConfig,
-) PraosTiebreakerView {
-	return praos.NewPraosTiebreakerViewFull(
-		tip,
-		issuer,
-		issueNo,
-		vrfOutput,
-		config,
-	)
-}
-
-// GetPraosTiebreakerView delegates to consensus/praos.
-func GetPraosTiebreakerView(
-	header gledger.BlockHeader,
-) (PraosTiebreakerView, bool) {
-	return praos.GetPraosTiebreakerView(header)
-}
-
-// GetVRFOutput delegates to consensus/praos.
-func GetVRFOutput(header gledger.BlockHeader) []byte {
-	return praos.GetVRFOutput(header)
-}
-
-// CompareVRFOutputs delegates to consensus/praos.
-func CompareVRFOutputs(vrfA, vrfB []byte) ChainComparisonResult {
-	return praos.CompareVRFOutputs(vrfA, vrfB)
 }
 
 func cloneBytes(src []byte) []byte {

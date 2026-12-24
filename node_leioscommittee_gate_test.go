@@ -15,21 +15,23 @@
 package dingo
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"math/big"
 	"testing"
 
 	internalconfig "github.com/blinklabs-io/dingo/internal/config"
 	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/ledger/leios"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 // TestLedgerStateConfigLeiosCommitteeOnlyForMusashi pins the gate on the
-// GetLeiosCommittee local state query. Released nodes do not support it, so a
-// node that is not the Leios prototype must keep answering it as unsupported
-// whatever its era or run mode.
+// GetLeiosCommittee local state query. A node that is not the Leios prototype
+// must keep answering it as unsupported whatever its era or run mode.
 func TestLedgerStateConfigLeiosCommitteeOnlyForMusashi(t *testing.T) {
 	t.Parallel()
 
@@ -128,4 +130,25 @@ func TestLeiosCommitteeQueryError(t *testing.T) {
 		assert.ErrorIs(t, got, operational)
 		assert.NotErrorIs(t, got, ledger.ErrLeiosCommitteeNotYetAvailable)
 	}
+}
+
+// TestLeiosCommitteeReplySeats carries each seat's pool id into the reply, and
+// leaves the key of a seat without one nil, never an empty byte string.
+func TestLeiosCommitteeReplySeats(t *testing.T) {
+	t.Parallel()
+	poolA := lcommon.NewBlake2b224(bytes.Repeat([]byte{0x0a}, 28))
+	poolB := lcommon.NewBlake2b224(bytes.Repeat([]byte{0x0b}, 28))
+	key := bytes.Repeat([]byte{0xaa}, 48)
+
+	got := leiosCommitteeReplySeats([]leios.CommitteeSeat{
+		{Weight: big.NewRat(1, 4), PublicKey: key, PoolKeyHash: poolA},
+		{Weight: big.NewRat(3, 4), PublicKey: []byte{}, PoolKeyHash: poolB},
+	})
+
+	require.Len(t, got, 2)
+	assert.Equal(t, poolA, got[0].PoolId)
+	assert.Equal(t, key, got[0].VKey)
+	assert.Equal(t, poolB, got[1].PoolId)
+	assert.Nil(t, got[1].VKey)
+	assert.NotNil(t, leiosCommitteeReplySeats(nil))
 }

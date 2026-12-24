@@ -35,19 +35,6 @@ CREATE TABLE sync_state (
     value TEXT NOT NULL
 );
 
-CREATE TABLE utxo_offset (
-    tx_id BLOB NOT NULL,
-    output_idx INTEGER NOT NULL,
-    data BLOB NOT NULL,
-    PRIMARY KEY (tx_id, output_idx)
-) WITHOUT ROWID;
-
-CREATE TABLE transaction_offset (
-    hash BLOB NOT NULL,
-    data BLOB NOT NULL,
-    PRIMARY KEY (hash)
-) WITHOUT ROWID;
-
 CREATE TABLE epoch (
     nonce BLOB,
     evolving_nonce BLOB,
@@ -267,6 +254,25 @@ CREATE TABLE reward_stake_input (
     UNIQUE (epoch, pool_key_hash, credential_tag, staking_key)
 );
 
+CREATE TABLE reward_stake_input_span (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    pool_key_hash BLOB NOT NULL,
+    staking_key BLOB NOT NULL,
+    credential_tag INTEGER NOT NULL DEFAULT 0,
+    first_epoch INTEGER NOT NULL,
+    last_epoch INTEGER NOT NULL,
+    stake TEXT NOT NULL,
+    owner BOOLEAN NOT NULL DEFAULT FALSE,
+    registered BOOLEAN NOT NULL
+);
+
+CREATE TABLE reward_stake_input_epoch (
+    epoch INTEGER PRIMARY KEY,
+    captured_slot INTEGER NOT NULL,
+    boundary_slot INTEGER NOT NULL,
+    row_count INTEGER NOT NULL
+);
+
 CREATE TABLE reward_pool_output (
     apparent_performance TEXT,
     pool_key_hash BLOB NOT NULL,
@@ -457,7 +463,6 @@ CREATE TABLE utxo (
     tx_id INTEGER NOT NULL,
     output_idx INTEGER NOT NULL,
     collateral_return_for_tx_id INTEGER,
-    spent_at_tx_id INTEGER,
     payment_key_id INTEGER,
     staking_key_id INTEGER,
     credential_tag INTEGER NOT NULL DEFAULT 0,
@@ -465,8 +470,28 @@ CREATE TABLE utxo (
     amount TEXT,
     payment_script BOOLEAN,
     added_slot INTEGER,
-    deleted_slot INTEGER,
+    created_slot INTEGER,
+    created_block_index INTEGER,
+    cbor_offset BLOB,
     UNIQUE (tx_id, output_idx)
+);
+
+CREATE TABLE utxo_spend (
+    utxo_id INTEGER PRIMARY KEY,
+    spender_tx_id INTEGER,
+    slot INTEGER,
+    FOREIGN KEY (utxo_id) REFERENCES utxo(id) ON DELETE CASCADE,
+    FOREIGN KEY (spender_tx_id) REFERENCES "transaction"(id)
+);
+
+CREATE INDEX idx_utxo_spend_spender_tx_id ON utxo_spend(spender_tx_id);
+CREATE INDEX idx_utxo_spend_slot ON utxo_spend(slot);
+
+-- The running total of live script-locked lovelace: one row per slot whose
+-- commit changed it, holding the total after that slot.
+CREATE TABLE script_locked_supply (
+    slot INTEGER PRIMARY KEY,
+    total INTEGER NOT NULL
 );
 
 CREATE TABLE asset_identity (
@@ -519,6 +544,17 @@ CREATE TABLE asset_mint_burn (
 
 CREATE INDEX idx_asset_mint_burn_asset_id ON asset_mint_burn(asset_id, slot, tx_index);
 CREATE INDEX idx_asset_mint_burn_slot ON asset_mint_burn(slot);
+
+CREATE TABLE minted_asset (
+    policy_id BLOB NOT NULL,
+    name BLOB NOT NULL,
+    first_slot INTEGER NOT NULL,
+    first_tx_index INTEGER NOT NULL,
+    PRIMARY KEY (policy_id, name)
+) WITHOUT ROWID;
+
+CREATE INDEX idx_minted_asset_first ON minted_asset(first_slot, first_tx_index, policy_id, name);
+CREATE INDEX idx_minted_asset_policy_first ON minted_asset(policy_id, first_slot, first_tx_index, name);
 
 CREATE TABLE account (
     staking_key BLOB,
@@ -587,7 +623,8 @@ CREATE TABLE applied_transaction (
     collateral_fee TEXT,
     ttl TEXT,
     block_index INTEGER,
-    valid BOOLEAN
+    valid BOOLEAN,
+    cbor_offset BLOB
 );
 
 CREATE TABLE address_transaction (
@@ -662,3 +699,12 @@ CREATE INDEX IF NOT EXISTS `idx_drep_delegator_rollback`
     ON `drep_delegator`(`added_slot`,`removed_slot`);
 CREATE INDEX IF NOT EXISTS `idx_reward_stake_input_cred_epoch`
     ON `reward_stake_input`(`credential_tag`,`staking_key`,`epoch`);
+
+CREATE UNIQUE INDEX IF NOT EXISTS `idx_reward_stake_input_span_cred_first`
+    ON `reward_stake_input_span`(`credential_tag`,`staking_key`,`first_epoch`);
+CREATE INDEX IF NOT EXISTS `idx_reward_stake_input_span_first`
+    ON `reward_stake_input_span`(`first_epoch`);
+CREATE INDEX IF NOT EXISTS `idx_reward_stake_input_span_last_pool_first`
+    ON `reward_stake_input_span`(`last_epoch`,`pool_key_hash`,`first_epoch`);
+CREATE INDEX IF NOT EXISTS `idx_reward_stake_input_span_pool_first_last`
+    ON `reward_stake_input_span`(`pool_key_hash`,`first_epoch`,`last_epoch`);

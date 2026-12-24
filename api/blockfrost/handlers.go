@@ -27,6 +27,7 @@ import (
 	"strings"
 
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/btcsuite/btcd/btcutil/bech32"
 )
 
@@ -101,12 +102,9 @@ func (b *Blockfrost) handleNotFound(
 	if b.writeUnsupportedOperation(w, r) {
 		return
 	}
-	writeError(
-		w,
-		http.StatusNotFound,
-		"Not Found",
-		"The requested component has not been found.",
-	)
+	// Blockfrost answers every path it does not route, including a routed
+	// path under the wrong method, with this 400.
+	writeBadRequest(w, "Invalid path. Please check https://docs.blockfrost.io/")
 }
 
 // handleHealth handles GET /health and returns node health
@@ -146,9 +144,9 @@ func (b *Blockfrost) handleLatestBlock(
 	writeJSON(w, http.StatusOK, blockResponse(info))
 }
 
-// writeTipUnavailable answers a latest-block request whose tip block was not
-// stored, which a rollback in progress causes, with a retryable 503. It reports
-// whether it wrote the response.
+// writeTipUnavailable answers a request that needed the chain tip block when
+// that block was not stored, which a rollback in progress causes, with a
+// retryable 503. It reports whether it wrote the response.
 func (b *Blockfrost) writeTipUnavailable(
 	w http.ResponseWriter,
 	err error,
@@ -177,12 +175,13 @@ func (b *Blockfrost) handleBlock(
 		r.PathValue("hash_or_number"),
 	)
 	if err != nil {
+		if b.writeTipUnavailable(w, err) {
+			return
+		}
 		if errors.Is(err, ErrInvalidBlockID) {
-			writeError(
+			writeBadRequest(
 				w,
-				http.StatusBadRequest,
-				"Bad Request",
-				"Invalid block hash or number.",
+				invalidBlockIDMessage(r.PathValue("hash_or_number")),
 			)
 			return
 		}
@@ -191,7 +190,7 @@ func (b *Blockfrost) handleBlock(
 				w,
 				http.StatusNotFound,
 				"Not Found",
-				"The requested block could not be found.",
+				"The requested component has not been found.",
 			)
 			return
 		}
@@ -289,7 +288,16 @@ func (b *Blockfrost) handleLatestEpochParams(
 	w http.ResponseWriter,
 	_ *http.Request,
 ) {
-	info, err := b.node.CurrentProtocolParams()
+	var (
+		info ProtocolParamsInfo
+		body []byte
+		err  error
+	)
+	if encoder, ok := b.node.(latestProtocolParamsEncoder); ok {
+		body, err = encoder.LatestProtocolParamsJSON()
+	} else {
+		info, err = b.node.CurrentProtocolParams()
+	}
 	if err != nil {
 		// A Byron prefix carries no protocol parameters, which is an
 		// expected stage of a from-genesis sync rather than a node fault.
@@ -321,7 +329,21 @@ func (b *Blockfrost) handleLatestEpochParams(
 		)
 		return
 	}
+	if body != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if _, err := w.Write(body); err != nil {
+			b.logger.Error("failed to write protocol params", "error", err)
+		}
+		return
+	}
 	writeJSON(w, http.StatusOK, protocolParamsResponse(info))
+}
+
+// latestProtocolParamsEncoder is implemented by a node that keeps the encoded
+// body of GET /epochs/latest/parameters between requests.
+type latestProtocolParamsEncoder interface {
+	LatestProtocolParamsJSON() ([]byte, error)
 }
 
 // handleEpochParams handles GET /api/v0/epochs/{number}/parameters and
@@ -330,18 +352,8 @@ func (b *Blockfrost) handleEpochParams(
 	w http.ResponseWriter,
 	r *http.Request,
 ) {
-	epoch, err := strconv.ParseUint(
-		r.PathValue("number"),
-		10,
-		64,
-	)
-	if err != nil {
-		writeError(
-			w,
-			http.StatusBadRequest,
-			"Bad Request",
-			"Invalid epoch number.",
-		)
+	epoch, ok := epochNumberOrWriteError(w, r)
+	if !ok {
 		return
 	}
 	info, err := b.node.EpochProtocolParams(epoch)
@@ -360,8 +372,7 @@ func (b *Blockfrost) handleEpochParams(
 				w,
 				http.StatusNotFound,
 				"Not Found",
-				"Protocol parameters are not available for the "+
-					"requested epoch.",
+				"The requested component has not been found.",
 			)
 			return
 		}
@@ -375,7 +386,7 @@ func (b *Blockfrost) handleEpochParams(
 				w,
 				http.StatusNotFound,
 				"Not Found",
-				"The requested epoch could not be found.",
+				"The requested component has not been found.",
 			)
 			return
 		}
@@ -535,13 +546,12 @@ func (b *Blockfrost) handleAsset(
 	policyID, assetName, err := parseAssetIdentifier(
 		r.PathValue("asset"),
 	)
+	if errors.Is(err, errUpperCaseHex) {
+		writeComponentNotFound(w)
+		return
+	}
 	if err != nil {
-		writeError(
-			w,
-			http.StatusBadRequest,
-			"Bad Request",
-			"Invalid asset identifier.",
-		)
+		writeAssetIdentifierError(w, err, true)
 		return
 	}
 
@@ -555,7 +565,7 @@ func (b *Blockfrost) handleAsset(
 				w,
 				http.StatusNotFound,
 				"Not Found",
-				"The requested asset could not be found.",
+				"The requested component has not been found.",
 			)
 			return
 		}
@@ -576,8 +586,7 @@ func (b *Blockfrost) handleAsset(
 	writeJSON(w, http.StatusOK, AssetResponse{
 		Asset:                   asset.Asset,
 		PolicyID:                asset.PolicyID,
-		AssetName:               asset.AssetName,
-		AssetNameASCII:          asset.AssetNameASCII,
+		AssetName:               optionalResponseString(asset.AssetName),
 		Fingerprint:             asset.Fingerprint,
 		Quantity:                asset.Quantity,
 		InitialMintTxHash:       asset.InitialMintTxHash,
@@ -602,13 +611,12 @@ func (b *Blockfrost) handleAssetAddresses(
 	policyID, assetName, err := parseAssetIdentifier(
 		r.PathValue("asset"),
 	)
+	if errors.Is(err, errUpperCaseHex) {
+		writeComponentNotFound(w)
+		return
+	}
 	if err != nil {
-		writeError(
-			w,
-			http.StatusBadRequest,
-			"Bad Request",
-			"Invalid asset identifier.",
-		)
+		writeAssetIdentifierError(w, err, false)
 		return
 	}
 	holders, total, err := b.node.AssetAddresses(
@@ -632,7 +640,7 @@ func (b *Blockfrost) handleAssetAddresses(
 				w,
 				http.StatusNotFound,
 				"Not Found",
-				"The requested asset could not be found.",
+				"The requested component has not been found.",
 			)
 			return
 		}
@@ -646,15 +654,6 @@ func (b *Blockfrost) handleAssetAddresses(
 			http.StatusInternalServerError,
 			"Internal Server Error",
 			"failed to retrieve asset addresses",
-		)
-		return
-	}
-	if total == 0 {
-		writeError(
-			w,
-			http.StatusNotFound,
-			"Not Found",
-			"The requested asset could not be found.",
 		)
 		return
 	}
@@ -847,7 +846,7 @@ func (b *Blockfrost) handleDRep(
 			w,
 			http.StatusBadRequest,
 			"Bad Request",
-			"Invalid DRep identifier.",
+			"Invalid or malformed drep id.",
 		)
 		return
 	}
@@ -872,7 +871,7 @@ func (b *Blockfrost) handleDRep(
 				w,
 				http.StatusNotFound,
 				"Not Found",
-				"The requested DRep could not be found.",
+				"The requested component has not been found.",
 			)
 			return
 		}
@@ -1021,16 +1020,7 @@ func (b *Blockfrost) handleAddressUTXOs(
 	address := r.PathValue("address")
 	utxos, total, err := b.node.AddressUTXOs(r.Context(), address, params)
 	if err != nil {
-		b.logger.Error(
-			"failed to get address utxos",
-			"address", address,
-			"error", err,
-		)
-		writeNodeQueryError(
-			w,
-			err,
-			"failed to retrieve address UTxOs",
-		)
+		b.writeAddressQueryError(w, err, address, "address UTxOs")
 		return
 	}
 
@@ -1071,6 +1061,9 @@ func (b *Blockfrost) handleAddressTransactions(
 	address := r.PathValue("address")
 	txs, total, err := b.node.AddressTransactions(r.Context(), address, params)
 	if err != nil {
+		if b.writeTipUnavailable(w, err) {
+			return
+		}
 		b.logger.Error(
 			"failed to get address transactions",
 			"address", address,
@@ -1183,16 +1176,30 @@ func (b *Blockfrost) handleMetadataTransactionsCBOR(
 		return
 	}
 
-	SetPaginationHeaders(w, total, params)
 	resp := make([]MetadataTransactionCBORResponse, 0, len(rows))
 	for _, row := range rows {
-		metadata := row.Metadata
+		metadata, err := labelledMetadataCbor(label, row.Metadata)
+		if err != nil {
+			b.logger.Error(
+				"failed to encode CBOR metadata",
+				"label", label,
+				"error", err,
+			)
+			writeError(
+				w,
+				http.StatusInternalServerError,
+				"Internal Server Error",
+				"failed to retrieve transaction metadata",
+			)
+			return
+		}
 		resp = append(resp, MetadataTransactionCBORResponse{
 			TxHash:       row.TxHash,
-			CborMetadata: &metadata,
+			CborMetadata: byteaHex(metadata),
 			Metadata:     metadata,
 		})
 	}
+	SetPaginationHeaders(w, total, params)
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -1214,7 +1221,7 @@ func (b *Blockfrost) handleTransaction(
 				w,
 				http.StatusNotFound,
 				"Not Found",
-				"The requested transaction could not be found.",
+				"The requested component has not been found.",
 			)
 			return
 		}
@@ -1281,6 +1288,23 @@ func transactionRejectionReason(err error) string {
 	)
 }
 
+// submitUnsupportedMediaTypeMessage returns the message Blockfrost gives
+// when tx/submit refuses a content type. Blockfrost names the refused type
+// only for the types its server has a body parser for (JSON, plain text and
+// multipart form data) and gives the bare phrase for every other type,
+// including a missing or unparseable header.
+func submitUnsupportedMediaTypeMessage(mediaType string, err error) string {
+	const msg = "Unsupported Media Type"
+	if err != nil {
+		return msg
+	}
+	switch mediaType {
+	case "application/json", "text/plain", "multipart/form-data":
+		return msg + ": " + mediaType
+	}
+	return msg
+}
+
 // handleTransactionSubmit handles POST /api/v0/tx/submit and submits raw
 // signed transaction CBOR to the mempool.
 func (b *Blockfrost) handleTransactionSubmit(
@@ -1293,23 +1317,24 @@ func (b *Blockfrost) handleTransactionSubmit(
 			w,
 			http.StatusUnsupportedMediaType,
 			"Unsupported Media Type",
-			"Content-Type must be application/cbor.",
+			submitUnsupportedMediaTypeMessage(mediaType, err),
 		)
 		return
 	}
 
-	txCbor, err := readRequestBody(r)
+	txCbor, err := b.readRequestBody(w, r)
 	if err != nil {
-		b.logger.Error(
+		// An oversized body is a client error, not a node fault.
+		level := slog.LevelError
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+			level = slog.LevelDebug
+		}
+		b.logger.Log(
+			r.Context(), level,
 			"failed to read transaction submit body",
 			"error", err,
 		)
-		writeError(
-			w,
-			http.StatusBadRequest,
-			"Bad Request",
-			"failed to read transaction body",
-		)
+		writeBodyReadError(w, err)
 		return
 	}
 	if len(txCbor) == 0 {
@@ -1359,21 +1384,23 @@ func (b *Blockfrost) handleTransactionSubmit(
 				"transaction rejected by the mempool",
 				"error", err,
 			)
-			writeError(
+			if rejected, ok := errors.AsType[*TransactionRejectedError](err); ok &&
+				rejected.AllInputsSpent {
+				writeBadRequest(w, allInputsSpentMessage)
+				return
+			}
+			writeBadRequest(
 				w,
-				http.StatusBadRequest,
-				"Bad Request",
 				"Transaction rejected: "+transactionRejectionReason(err),
 			)
 			return
 		}
 		if errors.Is(err, ErrInvalidTransaction) {
-			writeError(
-				w,
-				http.StatusBadRequest,
-				"Bad Request",
-				"Invalid transaction CBOR.",
-			)
+			if message, ok := notACBORListMessage(txCbor); ok {
+				writeBadRequest(w, message)
+				return
+			}
+			writeBadRequest(w, "Invalid transaction CBOR.")
 			return
 		}
 		if errors.Is(err, ErrMempoolUnavailable) {
@@ -1428,7 +1455,7 @@ func (b *Blockfrost) handleTransactionCBOR(
 				w,
 				http.StatusNotFound,
 				"Not Found",
-				"The requested transaction could not be found.",
+				"The requested component has not been found.",
 			)
 			return
 		}
@@ -1469,7 +1496,7 @@ func (b *Blockfrost) handleTransactionMetadata(
 				w,
 				http.StatusNotFound,
 				"Not Found",
-				"The requested transaction could not be found.",
+				"The requested component has not been found.",
 			)
 			return
 		}
@@ -1512,7 +1539,7 @@ func (b *Blockfrost) handleTransactionMetadataCBOR(
 				w,
 				http.StatusNotFound,
 				"Not Found",
-				"The requested transaction could not be found.",
+				"The requested component has not been found.",
 			)
 			return
 		}
@@ -1532,10 +1559,39 @@ func (b *Blockfrost) handleTransactionMetadataCBOR(
 
 	resp := make([]TransactionMetadataCBORResponse, 0, len(rows))
 	for _, row := range rows {
-		metadata := row.CBORMetadata
+		label, err := strconv.ParseUint(row.Label, 10, 64)
+		if err != nil {
+			b.logger.Error(
+				"failed to parse transaction metadata label",
+				"label", row.Label,
+				"error", err,
+			)
+			writeError(
+				w,
+				http.StatusInternalServerError,
+				"Internal Server Error",
+				"failed to retrieve transaction metadata CBOR",
+			)
+			return
+		}
+		metadata, err := labelledMetadataCbor(label, row.CBORMetadata)
+		if err != nil {
+			b.logger.Error(
+				"failed to encode transaction metadata CBOR",
+				"hash", r.PathValue("hash"),
+				"error", err,
+			)
+			writeError(
+				w,
+				http.StatusInternalServerError,
+				"Internal Server Error",
+				"failed to retrieve transaction metadata CBOR",
+			)
+			return
+		}
 		resp = append(resp, TransactionMetadataCBORResponse{
 			Label:        row.Label,
-			CborMetadata: &metadata,
+			CborMetadata: byteaHex(metadata),
 			Metadata:     metadata,
 		})
 	}
@@ -1560,7 +1616,7 @@ func (b *Blockfrost) handleTransactionUTXOs(
 				w,
 				http.StatusNotFound,
 				"Not Found",
-				"The requested transaction could not be found.",
+				"The requested component has not been found.",
 			)
 			return
 		}
@@ -1875,7 +1931,7 @@ func (b *Blockfrost) writeTransactionEndpointError(
 			w,
 			http.StatusNotFound,
 			"Not Found",
-			"The requested transaction could not be found.",
+			"The requested component has not been found.",
 		)
 		return
 	}
@@ -1892,6 +1948,9 @@ func (b *Blockfrost) writeTransactionEndpointError(
 	)
 }
 
+// parseTransactionHashOrWriteError reads the hash of a /txs/{hash} route.
+// A value that is not 64 hex digits names no transaction, so it is not found
+// rather than malformed, as the script and datum hash routes answer.
 func parseTransactionHashOrWriteError(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -1900,13 +1959,34 @@ func parseTransactionHashOrWriteError(
 	if err != nil || len(hash) != 32 {
 		writeError(
 			w,
-			http.StatusBadRequest,
-			"Bad Request",
-			"Invalid transaction hash.",
+			http.StatusNotFound,
+			"Not Found",
+			"The requested component has not been found.",
 		)
 		return nil, false
 	}
+	if hasUpperCaseHex(r.PathValue("hash")) {
+		writeComponentNotFound(w)
+		return nil, false
+	}
 	return hash, true
+}
+
+func parseMempoolHashOrWriteError(
+	w http.ResponseWriter,
+	r *http.Request,
+) ([]byte, bool) {
+	hash, err := hex.DecodeString(r.PathValue("hash"))
+	if err == nil && len(hash) == 32 {
+		return hash, true
+	}
+	writeError(
+		w,
+		http.StatusBadRequest,
+		"Bad Request",
+		"Invalid transaction hash.",
+	)
+	return nil, false
 }
 
 func parsePaginationOrWriteError(
@@ -1915,12 +1995,7 @@ func parsePaginationOrWriteError(
 ) (PaginationParams, bool) {
 	params, errMsg := ParsePaginationStrict(r)
 	if errMsg != "" {
-		writeError(
-			w,
-			http.StatusBadRequest,
-			"Bad Request",
-			"Invalid pagination parameters.",
-		)
+		writeError(w, http.StatusBadRequest, "Bad Request", errMsg)
 		return PaginationParams{}, false
 	}
 	return params, true
@@ -1930,17 +2005,60 @@ func parseMetadataLabelOrWriteError(
 	w http.ResponseWriter,
 	r *http.Request,
 ) (uint64, bool) {
-	label, err := strconv.ParseUint(r.PathValue("label"), 10, 64)
+	value := r.PathValue("label")
+	label, err := strconv.ParseUint(value, 10, 64)
 	if err != nil {
+		if labelNamesNothing(value) {
+			writeError(
+				w,
+				http.StatusNotFound,
+				"Not Found",
+				"The requested component has not been found.",
+			)
+			return 0, false
+		}
 		writeError(
 			w,
 			http.StatusBadRequest,
 			"Bad Request",
-			"Invalid metadata label.",
+			"Missing, out of range or malformed label.",
 		)
 		return 0, false
 	}
 	return label, true
+}
+
+// labelNamesNothing reports a label path value that Blockfrost reads as an
+// integer but that no label is stored under: an integer below 2^63 written
+// with a sign or a 0x, 0o or 0b prefix rather than in plain decimal digits.
+// Any other value that is not plain decimal digits is malformed.
+func labelNamesNothing(value string) bool {
+	var digits string
+	base := 10
+	switch {
+	case len(value) > 2 && value[0] == '0' &&
+		strings.ContainsRune("xX", rune(value[1])):
+		digits, base = value[2:], 16
+	case len(value) > 2 && value[0] == '0' &&
+		strings.ContainsRune("oO", rune(value[1])):
+		digits, base = value[2:], 8
+	case len(value) > 2 && value[0] == '0' &&
+		strings.ContainsRune("bB", rune(value[1])):
+		digits, base = value[2:], 2
+	case len(value) > 1 && (value[0] == '+' || value[0] == '-'):
+		digits = value[1:]
+	default:
+		return false
+	}
+	if strings.ContainsAny(digits, "+-_") {
+		return false
+	}
+	n, err := strconv.ParseUint(digits, base, 64)
+	if err != nil || n >= 1<<63 {
+		return false
+	}
+	// A negative label other than zero is out of range.
+	return value[0] != '-' || n == 0
 }
 
 func parseAssetIdentifier(
@@ -1968,10 +2086,47 @@ func parseAssetIdentifier(
 		return "", nil, err
 	}
 	assetName, err := hex.DecodeString(assetNameHex)
+	if errors.Is(err, hex.ErrLength) {
+		return "", nil, errAssetIDOddLength
+	}
 	if err != nil {
 		return "", nil, err
 	}
+	if hasUpperCaseHex(asset) {
+		return "", nil, errUpperCaseHex
+	}
 	return policyID, assetName, nil
+}
+
+// errAssetIDOddLength marks an asset ID of hex digits whose asset name has
+// an odd number of them. The asset path value is a string with no defined
+// syntax, and no hex-encoded asset name has that length, so the ID names no
+// asset rather than being malformed.
+var errAssetIDOddLength = errors.New("asset ID has an odd number of hex digits")
+
+// writeAssetIdentifierError answers an asset path value parseAssetIdentifier
+// refused. Blockfrost answers an odd-length asset ID 404 on /assets/{asset}
+// and its history, and 400 on the asset's other routes.
+func writeAssetIdentifierError(
+	w http.ResponseWriter,
+	err error,
+	oddLengthNotFound bool,
+) {
+	if oddLengthNotFound && errors.Is(err, errAssetIDOddLength) {
+		writeError(
+			w,
+			http.StatusNotFound,
+			"Not Found",
+			"The requested component has not been found.",
+		)
+		return
+	}
+	writeError(
+		w,
+		http.StatusBadRequest,
+		"Bad Request",
+		"Invalid or malformed asset format.",
+	)
 }
 
 func parseDRepIdentifier(
@@ -2009,7 +2164,7 @@ func parseDRepIdentifier(
 		return DRepCredential{}, fmt.Errorf("decode DRep bech32: %w", err)
 	}
 	hrp = strings.ToLower(hrp)
-	if hrp != "drep" {
+	if hrp != "drep" && hrp != "drep_script" {
 		return DRepCredential{}, fmt.Errorf("invalid DRep prefix %q", hrp)
 	}
 	// Bech32 stores payload data as 5-bit groups. Convert it back to
@@ -2021,12 +2176,36 @@ func parseDRepIdentifier(
 
 	switch len(payload) {
 	case drepCredentialHashLen:
+		// A bare hash says what it hashes only through the prefix: CIP-105
+		// "drep_script" names a script and "drep" a key. Blockfrost never
+		// resolves the "drep" form to a script DRep of the same hash.
+		if hrp == "drep_script" {
+			// Blockfrost answers a drep_script identifier with the legacy
+			// drep form of the same hash.
+			legacyID, err := bech32EncodeData("drep", payload)
+			if err != nil {
+				return DRepCredential{}, fmt.Errorf("encode DRep id: %w", err)
+			}
+			return DRepCredential{
+				ID:                 legacyID,
+				Hash:               payload,
+				HasScript:          true,
+				CredentialTagKnown: true,
+			}, nil
+		}
 		return DRepCredential{
-			ID:        id,
-			Hash:      payload,
-			HasScript: false,
+			ID:                 id,
+			Hash:               payload,
+			HasScript:          false,
+			CredentialTagKnown: true,
 		}, nil
 	case drepCIP129PayloadLen:
+		if hrp == "drep_script" {
+			return DRepCredential{}, fmt.Errorf(
+				"invalid drep_script credential length %d",
+				len(payload),
+			)
+		}
 		hasScript, err := parseCIP129DRepScriptFlag(payload[0])
 		if err != nil {
 			return DRepCredential{}, err
@@ -2036,6 +2215,7 @@ func parseDRepIdentifier(
 			Hash:               payload[1:],
 			HasScript:          hasScript,
 			CredentialTagKnown: true,
+			CIP129:             true,
 		}, nil
 	default:
 		return DRepCredential{}, fmt.Errorf(
@@ -2098,7 +2278,7 @@ func writeNodeQueryError(
 			w,
 			http.StatusBadRequest,
 			"Bad Request",
-			"The address holds too many outputs or assets to summarize.",
+			"Address is too large to compute totals for.",
 		)
 		return
 	}
@@ -2127,12 +2307,18 @@ func convertAddressAmounts(
 func transactionPoolMetadataResponse(
 	metadata *TransactionPoolMetadataInfo,
 ) *TransactionPoolMetadataResponse {
+	// Blockfrost left-joins the anchor, so a certificate without one still
+	// carries the metadata object, with every field null, never null itself.
 	if metadata == nil {
-		return nil
+		return &TransactionPoolMetadataResponse{}
 	}
 	return &TransactionPoolMetadataResponse{
-		Hash: metadata.Hash,
-		URL:  metadata.URL,
+		Hash:        &metadata.Hash,
+		URL:         &metadata.URL,
+		Ticker:      metadata.Ticker,
+		Name:        metadata.Name,
+		Description: metadata.Description,
+		Homepage:    metadata.Homepage,
 	}
 }
 
@@ -2159,36 +2345,41 @@ func optionalResponseString(v string) *string {
 	return &v
 }
 
-func assetNameASCII(
-	assetName []byte,
-) string {
-	ret := make([]byte, 0, len(assetName))
-	for _, b := range assetName {
-		if b < 32 || b > 126 {
-			return ""
-		}
-		ret = append(ret, b)
-	}
-	return string(ret)
-}
-
 func blockResponse(info BlockInfo) BlockResponse {
-	output := info.Output
-	fees := info.Fees
+	// Blockfrost sums output and fees over the block's transactions, and a
+	// sum over none is null rather than zero.
+	var output, fees *string
+	if info.TxCount > 0 {
+		output = &info.Output
+		fees = &info.Fees
+	}
+	var slot, epoch, epochSlot, height *uint64
+	switch {
+	case info.IsGenesis:
+	case info.IsEpochBoundary:
+		epoch = &info.Epoch
+	default:
+		slot, epoch, epochSlot, height = &info.Slot, &info.Epoch,
+			&info.EpochSlot, &info.Height
+	}
+	var previousBlock *string
+	if info.PreviousBlock != "" {
+		previousBlock = &info.PreviousBlock
+	}
 	return BlockResponse{
 		Hash:          info.Hash,
-		Slot:          info.Slot,
-		Epoch:         info.Epoch,
-		EpochSlot:     info.EpochSlot,
-		Height:        info.Height,
+		Slot:          slot,
+		Epoch:         epoch,
+		EpochSlot:     epochSlot,
+		Height:        height,
 		Time:          info.Time,
 		Size:          info.Size,
 		TxCount:       info.TxCount,
 		SlotLeader:    info.SlotLeader,
-		PreviousBlock: info.PreviousBlock,
+		PreviousBlock: previousBlock,
 		Confirmations: info.Confirmations,
-		Output:        &output,
-		Fees:          &fees,
+		Output:        output,
+		Fees:          fees,
 		BlockVRF:      info.BlockVRF,
 		OPCert:        info.OPCert,
 		OPCertCounter: info.OPCertCounter,
@@ -2216,21 +2407,22 @@ func protocolParamsResponse(
 		ProtocolMajorVer:      info.ProtocolMajorVer,
 		ProtocolMinorVer:      info.ProtocolMinorVer,
 		MinPoolCost:           info.MinPoolCost,
-		CoinsPerUtxoSize:      &info.CoinsPerUtxoSize,
+		CoinsPerUtxoSize:      info.CoinsPerUtxoSize,
 		CoinsPerUtxoWord:      info.CoinsPerUtxoSize,
-		PriceMem:              &info.PriceMem,
-		PriceStep:             &info.PriceStep,
-		MaxTxExMem:            &info.MaxTxExMem,
-		MaxTxExSteps:          &info.MaxTxExSteps,
-		MaxBlockExMem:         &info.MaxBlockExMem,
-		MaxBlockExSteps:       &info.MaxBlockExSteps,
-		MaxValSize:            &info.MaxValSize,
-		CollateralPercent:     &info.CollateralPercent,
-		MaxCollateralInputs:   &info.MaxCollateralInputs,
-		MinUtxo:               "0",
-		Nonce:                 "",
-		DecentralisationParam: 0,
-		ExtraEntropy:          nil,
+		CostModels:            info.CostModels,
+		PriceMem:              info.PriceMem,
+		PriceStep:             info.PriceStep,
+		MaxTxExMem:            info.MaxTxExMem,
+		MaxTxExSteps:          info.MaxTxExSteps,
+		MaxBlockExMem:         info.MaxBlockExMem,
+		MaxBlockExSteps:       info.MaxBlockExSteps,
+		MaxValSize:            info.MaxValSize,
+		CollateralPercent:     info.CollateralPercent,
+		MaxCollateralInputs:   info.MaxCollateralInputs,
+		MinUtxo:               info.MinUtxo,
+		Nonce:                 info.Nonce,
+		DecentralisationParam: info.DecentralisationParam,
+		ExtraEntropy:          info.ExtraEntropy,
 		// Conway-era governance and reference-script parameters. nil for
 		// pre-Conway eras, where they serialize as JSON null.
 		PvtMotionNoConfidence:    info.PvtMotionNoConfidence,
@@ -2370,6 +2562,9 @@ func (b *Blockfrost) writeAccountError(
 	err error,
 	internalMessage string,
 ) {
+	if b.writeTipUnavailable(w, err) {
+		return
+	}
 	switch {
 	case errors.Is(err, context.Canceled):
 		// The client is gone, so there is nobody to answer.
@@ -2378,7 +2573,7 @@ func (b *Blockfrost) writeAccountError(
 			w,
 			http.StatusBadRequest,
 			"Bad Request",
-			"Invalid stake address.",
+			"Invalid or malformed stake address format.",
 		)
 	case errors.Is(err, models.ErrAccountNotFound):
 		writeError(
@@ -2396,4 +2591,28 @@ func (b *Blockfrost) writeAccountError(
 			internalMessage,
 		)
 	}
+}
+
+// labelledMetadataCbor is the hex CBOR db-sync stores for one metadata
+// label, which Blockfrost serves: a single-entry map from the label to its
+// value, not the value alone.
+func labelledMetadataCbor(label uint64, valueHex string) (string, error) {
+	value, err := hex.DecodeString(valueHex)
+	if err != nil {
+		return "", fmt.Errorf("metadata label %d value: %w", label, err)
+	}
+	encoded, err := cbor.Encode(
+		map[uint64]cbor.RawMessage{label: cbor.RawMessage(value)},
+	)
+	if err != nil {
+		return "", fmt.Errorf("encode metadata label %d: %w", label, err)
+	}
+	return hex.EncodeToString(encoded), nil
+}
+
+// byteaHex renders hex as PostgreSQL's bytea text output, "\\x" and the hex
+// digits, which the deprecated cbor_metadata field carries.
+func byteaHex(hexDigits string) *string {
+	ret := `\x` + hexDigits
+	return &ret
 }

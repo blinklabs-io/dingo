@@ -44,7 +44,7 @@ func TestBlockfetchServerRequestRange_ReleasesLookupSlots(t *testing.T) {
 	require.NoError(t, ledgerState.Chain().
 		AddBlock(context.Background(), blocks[0], nil))
 	served := ocommon.NewPoint(blocks[0].SlotNumber(), blocks[0].Hash().Bytes())
-	ledgerState.SetTipForTesting(ochainsync.Tip{
+	publishTestAppliedTip(t, ledgerState, ochainsync.Tip{
 		Point:       served,
 		BlockNumber: blocks[0].BlockNumber(),
 	})

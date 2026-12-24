@@ -17,6 +17,7 @@ package mempool
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
@@ -93,7 +94,7 @@ func blockCarryingTxs(
 func TestChainUpdateRestoresRolledBackTransactionsInLedgerOrder(t *testing.T) {
 	t.Parallel()
 	validator := newMockValidator()
-	m, err := NewMempool(MempoolConfig{
+	m, err := newTestFIFOMempool(MempoolConfig{
 		Logger:          slog.Default(),
 		EventBus:        event.NewEventBus(nil, nil),
 		PromRegistry:    prometheus.NewRegistry(),
@@ -138,7 +139,7 @@ func TestChainUpdateRestoresRolledBackTransactionsInLedgerOrder(t *testing.T) {
 func TestCoalescedRollbacksRestoreTransactionsInLedgerOrder(t *testing.T) {
 	t.Parallel()
 	validator := newMockValidator()
-	m, err := NewMempool(MempoolConfig{
+	m, err := newTestFIFOMempool(MempoolConfig{
 		Logger:          slog.Default(),
 		EventBus:        event.NewEventBus(nil, nil),
 		PromRegistry:    prometheus.NewRegistry(),
@@ -199,7 +200,7 @@ func newConfirmedBlockMempool(
 	t.Helper()
 	logs := &lockedBuffer{}
 	v := newMockValidator()
-	m, err := NewMempool(MempoolConfig{
+	m, err := newTestFIFOMempool(MempoolConfig{
 		Logger:          slog.New(slog.NewTextHandler(logs, nil)),
 		EventBus:        event.NewEventBus(nil, nil),
 		PromRegistry:    prometheus.NewRegistry(),
@@ -355,7 +356,7 @@ func TestChainUpdateEvictsConfirmedTransactionWhileRebuildRetryPending(
 	t.Parallel()
 	logs := &lockedBuffer{}
 	v := &changingSessionValidator{}
-	m, err := NewMempool(MempoolConfig{
+	m, err := newTestFIFOMempool(MempoolConfig{
 		Logger: slog.New(slog.NewTextHandler(
 			logs, &slog.HandlerOptions{Level: slog.LevelDebug},
 		)),
@@ -419,4 +420,51 @@ func TestChainUpdateEvictsConfirmedTransactionWhileRebuildRetryPending(
 		5*time.Second,
 		"confirmed transaction is evicted before the rebuild retry",
 	)
+}
+
+// A rebuild superseded by the ledger is logged as deferred, not as a failure.
+func TestChainUpdateLogsSupersededValidationAsDeferred(t *testing.T) {
+	t.Parallel()
+	logs := &lockedBuffer{}
+	v := &changingSessionValidator{}
+	v.sessionErr = fmt.Errorf("validate: %w", supersededErr{})
+	m, err := newTestFIFOMempool(MempoolConfig{
+		Logger: slog.New(slog.NewTextHandler(
+			logs, &slog.HandlerOptions{Level: slog.LevelDebug},
+		)),
+		EventBus:        event.NewEventBus(nil, nil),
+		PromRegistry:    prometheus.NewRegistry(),
+		Validator:       v,
+		MempoolCapacity: 1024 * 1024,
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.Start(context.Background()))
+	t.Cleanup(func() {
+		require.NoError(t, m.Stop(context.Background()))
+		m.eventBus.Close()
+	})
+	require.NoError(t, m.AddTransaction(
+		context.Background(), uint(conway.EraIdConway), getTestTxBytes(t),
+	))
+	testutil.WaitForCondition(
+		t,
+		func() bool {
+			return m.eventBus.HasSubscribers(chain.ChainUpdateEventType)
+		},
+		time.Second,
+		"chain worker subscribes",
+	)
+	v.stale.Store(true)
+	m.eventBus.Publish(chain.ChainUpdateEventType, chainUpdate(nil))
+	testutil.WaitForCondition(
+		t,
+		func() bool {
+			s := logs.String()
+			return strings.Contains(s, "rebuild deferred") ||
+				strings.Contains(s, "rebuild failed")
+		},
+		5*time.Second,
+		"rebuild outcome is logged",
+	)
+	require.NotContains(t, logs.String(), "mempool overlay rebuild failed")
 }

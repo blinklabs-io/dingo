@@ -1,0 +1,124 @@
+// Control protocol between the Dingo node and an out-of-process plugin.
+//
+// The plugin serves this service on a Unix socket next to the capability
+// services it implements. The node repeats the source in plugin/pluginrpc
+// because it does not import the sdk module; both copies are generated from
+// this file by `make proto`.
+syntax = "proto3";
+
+package dingo.plugin.v0;
+
+service Control {
+  // Negotiate exchanges protocol and contract versions and proves the plugin
+  // holds the launch token.
+  rpc Negotiate (NegotiateRequest) returns (NegotiateResponse);
+  // Ping is the keepalive probe.
+  rpc Ping (PingRequest) returns (PingResponse);
+  // Configure delivers the configuration the node resolved, after the node
+  // validated it against the manifest's schema, together with the permissions
+  // the node granted. A plugin never reads configuration from the node's files
+  // or environment.
+  rpc Configure (ConfigureRequest) returns (ConfigureResponse);
+  // Metrics returns the plugin's current metric values for the node to
+  // re-export.
+  rpc Metrics (MetricsRequest) returns (MetricsResponse);
+  // Stop asks the plugin to finish in-flight calls and exit.
+  rpc Stop (StopRequest) returns (StopResponse);
+}
+
+message NegotiateRequest {
+  // Version of this control protocol the node speaks.
+  uint32 protocol_version = 1;
+  // Capability the node resolves, written <name>/v<N>.
+  string capability = 2;
+  // Fresh random bytes the plugin must authenticate with the launch token.
+  bytes nonce = 3;
+}
+
+message NegotiateResponse {
+  // Version of this control protocol the plugin speaks.
+  uint32 protocol_version = 1;
+  string plugin_name = 2;
+  string plugin_version = 3;
+  // Capabilities the plugin implements, each written <name>/v<N>.
+  repeated string capabilities = 4;
+  // HMAC-SHA256 of the request nonce keyed by the launch token.
+  bytes proof = 5;
+  // What the plugin declares about itself.
+  Manifest manifest = 6;
+}
+
+// Manifest is a plugin's description of itself. Name and version repeat the
+// NegotiateResponse fields; the node uses the manifest when it is present.
+message Manifest {
+  string name = 1;
+  string version = 2;
+  // Version of the sdk the plugin was built with.
+  string sdk_version = 3;
+  // Host services the plugin requires, such as "log" and "metrics".
+  repeated string required_host_services = 4;
+  // Most the plugin may be granted; operator configuration can only narrow it.
+  Permissions permissions = 5;
+  // Storage tier name ("core" or "api") of a storage consumer, else empty.
+  string storage_tier = 6;
+  // Storage feature names the plugin needs from that tier.
+  repeated string storage_features = 7;
+  // JSON Schema (draft 2020-12) the plugin's configuration must satisfy.
+  // Empty accepts any configuration.
+  string config_schema = 8;
+  // Platforms the plugin runs on, each written <GOOS>/<GOARCH>. Empty means
+  // every platform.
+  repeated string platforms = 9;
+}
+
+// Permissions are the privileges beyond the plugin's own data directory.
+message Permissions {
+  repeated string filesystem_read = 1;
+  repeated string filesystem_write = 2;
+  // Network destinations the plugin may connect to, written host:port.
+  repeated string network_connect = 3;
+  // Addresses the plugin may listen on, written host:port.
+  repeated string network_listen = 4;
+  // Executables the plugin may run.
+  repeated string exec = 5;
+  // Resource ceilings; zero declares no limit.
+  uint64 max_memory_bytes = 6;
+  uint32 max_open_files = 7;
+}
+
+message ConfigureRequest {
+  // The resolved configuration as a JSON document.
+  bytes config_json = 1;
+  // The permissions granted after narrowing by the operator.
+  Permissions granted = 2;
+}
+
+message ConfigureResponse {}
+
+message MetricsRequest {}
+
+message MetricsResponse {
+  repeated MetricFamily families = 1;
+}
+
+message MetricFamily {
+  enum Type {
+    TYPE_UNSPECIFIED = 0;
+    COUNTER = 1;
+    GAUGE = 2;
+  }
+  string name = 1;
+  string help = 2;
+  Type type = 3;
+  repeated Sample samples = 4;
+}
+
+message Sample {
+  map<string, string> labels = 1;
+  double value = 2;
+}
+
+message PingRequest {}
+message PingResponse {}
+message StopRequest {}
+message StopResponse {}

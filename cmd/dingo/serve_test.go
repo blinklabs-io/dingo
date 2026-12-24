@@ -16,6 +16,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"testing"
@@ -34,6 +36,32 @@ import (
 	"github.com/stretchr/testify/require"
 	_ "modernc.org/sqlite"
 )
+
+func TestServeMigrationErrorClassifiesCancellation(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	err := serveMigrationError(
+		ctx,
+		"mainnet",
+		fmt.Errorf("migration stopped: %w", context.Canceled),
+	)
+	require.ErrorIs(t, err, errShutdownRequested)
+
+	wantErr := errors.New("close source database")
+	err = serveMigrationError(
+		ctx,
+		"mainnet",
+		errors.Join(
+			fmt.Errorf("migration stopped: %w", context.Canceled),
+			wantErr,
+		),
+	)
+	require.ErrorIs(t, err, wantErr)
+	require.NotErrorIs(t, err, errShutdownRequested)
+	require.ErrorContains(t, err, `chain "mainnet"`)
+}
 
 // TestCheckSyncStateRepairsLegacyAlonzoPParamsUnit covers the open that
 // reaches a legacy database first. serveRun runs checkSyncState before

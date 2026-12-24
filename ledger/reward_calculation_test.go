@@ -838,9 +838,157 @@ func TestApplyStakeRewardsUsesDelayedRewardState(t *testing.T) {
 	const (
 		newEpoch            = uint64(4)
 		rewardSnapshotEpoch = uint64(1)
-		performanceEpoch    = uint64(2)
 		potsEpoch           = uint64(3)
 		boundarySlot        = uint64(400)
+	)
+	poolKey, rewardAccount, member := seedDelayedRewardRound(t, db)
+
+	txn := db.Transaction(context.Background(), true)
+	require.NoError(t, txn.Do(func(txn *database.Txn) error {
+		return ls.engine().ApplyStakeRewards(context.Background(), txn, newEpoch, boundarySlot, false)
+	}))
+	settleRewardCredits(t, ls)
+
+	rewardOwner, err := seedDB(t, db).GetAccountByCredential(
+		context.Background(),
+		0,
+		rewardAccount,
+		false,
+		nil,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, rewardOwner)
+	require.Equal(t, uint64(46_283), uint64(rewardOwner.Reward))
+
+	rewardMember, err := seedDB(t, db).GetAccountByCredential(
+		context.Background(),
+		0,
+		member,
+		false,
+		nil,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, rewardMember)
+	require.Equal(t, uint64(37_049), uint64(rewardMember.Reward))
+
+	liveInputs, err := seedDB(t, db).GetLiveStakeInputsForPools(
+		[][]byte{poolKey},
+		0, // gate off
+		nil,
+	)
+	require.NoError(t, err)
+	require.Len(t, liveInputs, 2)
+	liveStakeByKey := make(map[string]uint64, len(liveInputs))
+	for _, input := range liveInputs {
+		liveStakeByKey[string(input.StakingKey)] = uint64(input.Stake)
+	}
+	require.Equal(t, uint64(46_283), liveStakeByKey[string(rewardAccount)])
+	require.Equal(t, uint64(37_049), liveStakeByKey[string(member)])
+
+	state, err := seedDB(t, db).GetNetworkState(nil)
+	require.NoError(t, err)
+	require.NotNil(t, state)
+	require.Equal(t, uint64(99_916_668), uint64(state.Reserves))
+	require.Equal(t, uint64(0), uint64(state.Treasury))
+
+	pots, err := seedDB(t, db).GetRewardAdaPots(potsEpoch, nil)
+	require.NoError(t, err)
+	require.NotNil(t, pots)
+	require.Equal(t, uint64(1_000_000), uint64(pots.Rewards))
+
+	poolOutputs, err := seedDB(t, db).GetRewardPoolOutputs(rewardSnapshotEpoch, nil)
+	require.NoError(t, err)
+	require.Len(t, poolOutputs, 1)
+	require.Equal(t, uint64(83_333), uint64(poolOutputs[0].TotalReward))
+
+	accountOutputs, err := seedDB(t, db).GetRewardAccountOutputs(
+		rewardSnapshotEpoch,
+		nil,
+	)
+	require.NoError(t, err)
+	require.Len(t, accountOutputs, 2)
+	applied, err := seedDB(t, db).HasAppliedRewardCreditRound(
+		rewardSnapshotEpoch, nil,
+	)
+	require.NoError(t, err)
+	require.True(t, applied, "the round must be recorded as applied")
+
+	// Applying the same round again credits nothing more.
+	txn = db.Transaction(context.Background(), true)
+	require.NoError(t, txn.Do(func(txn *database.Txn) error {
+		return ls.engine().ApplyStakeRewards(context.Background(), txn, newEpoch, boundarySlot, false)
+	}))
+	settleRewardCredits(t, ls)
+
+	rewardOwner, err = seedDB(t, db).GetAccountByCredential(
+		context.Background(),
+		0,
+		rewardAccount,
+		false,
+		nil,
+	)
+	require.NoError(t, err)
+	require.Equal(t, uint64(46_283), uint64(rewardOwner.Reward))
+	rewardMember, err = seedDB(t, db).GetAccountByCredential(
+		context.Background(),
+		0,
+		member,
+		false,
+		nil,
+	)
+	require.NoError(t, err)
+	require.Equal(t, uint64(37_049), uint64(rewardMember.Reward))
+	liveInputs, err = seedDB(t, db).GetLiveStakeInputsForPools(
+		[][]byte{poolKey},
+		0, // gate off
+		nil,
+	)
+	require.NoError(t, err)
+	require.Len(t, liveInputs, 2)
+	liveStakeByKey = make(map[string]uint64, len(liveInputs))
+	for _, input := range liveInputs {
+		liveStakeByKey[string(input.StakingKey)] = uint64(input.Stake)
+	}
+	require.Equal(t, uint64(46_283), liveStakeByKey[string(rewardAccount)])
+	require.Equal(t, uint64(37_049), liveStakeByKey[string(member)])
+}
+
+// guardExpiredLeaderResult captures the post-application state a Task 10
+// scenario run produces, so gate-on and gate-off runs can be compared.
+type guardExpiredLeaderResult struct {
+	reserves           uint64
+	treasury           uint64
+	leaderReward       uint64 // credited to the reward (leader) account
+	memberReward       uint64 // credited to the member delegator
+	leaderOutputAmount uint64 // persisted leader account output amount
+	memberOutputAmount uint64 // persisted member account output amount
+}
+
+// applyGuardExpiredLeaderScenario seeds a single-pool reward application in
+// which the pool's reward (leader) account is expired as of the reward's
+// snapshot epoch, runs the application with the delegator-inactivity gate set
+// to gateEnabled, and returns the resulting network state and reward balances.
+//
+// It is the shared harness for the Task 10 reward-crediting guard. newEpoch is
+// 5, so epochengine.StakeRewardEpochsForApplication maps it to snapshot epoch 2: an
+// ExpirationEpoch of 1 is nonzero and strictly before 2 (expired), while an
+// unset (0) expiration is active. This is the same snapshot epoch Task 8 uses
+// to build the reward basis, so the guard and the basis agree on which snapshot
+// an account is judged against.
+
+// seedDelayedRewardRound seeds the round the boundary into epoch 4 applies:
+// one pool that made all ten blocks of epoch 2, delegated to by its owner and
+// one member from the epoch 1 snapshot, with epoch 3's pots. It returns the
+// pool's key hash and the owner's and the member's staking keys.
+func seedDelayedRewardRound(
+	t *testing.T,
+	db *database.Database,
+) ([]byte, []byte, []byte) {
+	t.Helper()
+	const (
+		rewardSnapshotEpoch = uint64(1)
+		performanceEpoch    = uint64(2)
+		potsEpoch           = uint64(3)
 	)
 	poolKey := rewardCalcHash(0x11)
 	rewardAccount := rewardCalcHash(0x22)
@@ -1023,139 +1171,9 @@ func TestApplyStakeRewardsUsesDelayedRewardState(t *testing.T) {
 		250,
 		uint(lcommon.CertificateTypeStakeRegistration),
 	)
-
-	txn := db.Transaction(context.Background(), true)
-	require.NoError(t, txn.Do(func(txn *database.Txn) error {
-		return ls.engine().ApplyStakeRewards(context.Background(), txn, newEpoch, boundarySlot, false)
-	}))
-	settleRewardCredits(t, ls)
-
-	rewardOwner, err := seedDB(t, db).GetAccountByCredential(
-		context.Background(),
-		0,
-		rewardAccount,
-		false,
-		nil,
-	)
-	require.NoError(t, err)
-	require.NotNil(t, rewardOwner)
-	require.Equal(t, uint64(46_283), uint64(rewardOwner.Reward))
-
-	rewardMember, err := seedDB(t, db).GetAccountByCredential(
-		context.Background(),
-		0,
-		member,
-		false,
-		nil,
-	)
-	require.NoError(t, err)
-	require.NotNil(t, rewardMember)
-	require.Equal(t, uint64(37_049), uint64(rewardMember.Reward))
-
-	liveInputs, err := seedDB(t, db).GetLiveStakeInputsForPools(
-		[][]byte{poolKey},
-		0, // gate off
-		nil,
-	)
-	require.NoError(t, err)
-	require.Len(t, liveInputs, 2)
-	liveStakeByKey := make(map[string]uint64, len(liveInputs))
-	for _, input := range liveInputs {
-		liveStakeByKey[string(input.StakingKey)] = uint64(input.Stake)
-	}
-	require.Equal(t, uint64(46_283), liveStakeByKey[string(rewardAccount)])
-	require.Equal(t, uint64(37_049), liveStakeByKey[string(member)])
-
-	state, err := seedDB(t, db).GetNetworkState(nil)
-	require.NoError(t, err)
-	require.NotNil(t, state)
-	require.Equal(t, uint64(99_916_668), uint64(state.Reserves))
-	require.Equal(t, uint64(0), uint64(state.Treasury))
-
-	pots, err := seedDB(t, db).GetRewardAdaPots(potsEpoch, nil)
-	require.NoError(t, err)
-	require.NotNil(t, pots)
-	require.Equal(t, uint64(1_000_000), uint64(pots.Rewards))
-
-	poolOutputs, err := seedDB(t, db).GetRewardPoolOutputs(rewardSnapshotEpoch, nil)
-	require.NoError(t, err)
-	require.Len(t, poolOutputs, 1)
-	require.Equal(t, uint64(83_333), uint64(poolOutputs[0].TotalReward))
-
-	accountOutputs, err := seedDB(t, db).GetRewardAccountOutputs(
-		rewardSnapshotEpoch,
-		nil,
-	)
-	require.NoError(t, err)
-	require.Len(t, accountOutputs, 2)
-	applied, err := seedDB(t, db).HasAppliedRewardCreditRound(
-		rewardSnapshotEpoch, nil,
-	)
-	require.NoError(t, err)
-	require.True(t, applied, "the round must be recorded as applied")
-
-	// Applying the same round again credits nothing more.
-	txn = db.Transaction(context.Background(), true)
-	require.NoError(t, txn.Do(func(txn *database.Txn) error {
-		return ls.engine().ApplyStakeRewards(context.Background(), txn, newEpoch, boundarySlot, false)
-	}))
-	settleRewardCredits(t, ls)
-
-	rewardOwner, err = seedDB(t, db).GetAccountByCredential(
-		context.Background(),
-		0,
-		rewardAccount,
-		false,
-		nil,
-	)
-	require.NoError(t, err)
-	require.Equal(t, uint64(46_283), uint64(rewardOwner.Reward))
-	rewardMember, err = seedDB(t, db).GetAccountByCredential(
-		context.Background(),
-		0,
-		member,
-		false,
-		nil,
-	)
-	require.NoError(t, err)
-	require.Equal(t, uint64(37_049), uint64(rewardMember.Reward))
-	liveInputs, err = seedDB(t, db).GetLiveStakeInputsForPools(
-		[][]byte{poolKey},
-		0, // gate off
-		nil,
-	)
-	require.NoError(t, err)
-	require.Len(t, liveInputs, 2)
-	liveStakeByKey = make(map[string]uint64, len(liveInputs))
-	for _, input := range liveInputs {
-		liveStakeByKey[string(input.StakingKey)] = uint64(input.Stake)
-	}
-	require.Equal(t, uint64(46_283), liveStakeByKey[string(rewardAccount)])
-	require.Equal(t, uint64(37_049), liveStakeByKey[string(member)])
+	return poolKey, rewardAccount, member
 }
 
-// guardExpiredLeaderResult captures the post-application state a Task 10
-// scenario run produces, so gate-on and gate-off runs can be compared.
-type guardExpiredLeaderResult struct {
-	reserves           uint64
-	treasury           uint64
-	leaderReward       uint64 // credited to the reward (leader) account
-	memberReward       uint64 // credited to the member delegator
-	leaderOutputAmount uint64 // persisted leader account output amount
-	memberOutputAmount uint64 // persisted member account output amount
-}
-
-// applyGuardExpiredLeaderScenario seeds a single-pool reward application in
-// which the pool's reward (leader) account is expired as of the reward's
-// snapshot epoch, runs the application with the delegator-inactivity gate set
-// to gateEnabled, and returns the resulting network state and reward balances.
-//
-// It is the shared harness for the Task 10 reward-crediting guard. newEpoch is
-// 5, so epochengine.StakeRewardEpochsForApplication maps it to snapshot epoch 2: an
-// ExpirationEpoch of 1 is nonzero and strictly before 2 (expired), while an
-// unset (0) expiration is active. This is the same snapshot epoch Task 8 uses
-// to build the reward basis, so the guard and the basis agree on which snapshot
-// an account is judged against.
 func applyGuardExpiredLeaderScenario(
 	t *testing.T,
 	gateEnabled bool,
@@ -2896,7 +2914,7 @@ func TestPrecomputedStakeRewardsFinalEligibilityDoesNotMergeCredentialTags(
 	// reserves (100_000_000) yield an incentives-derived reward pot of 1_000_000,
 	// from which this pool's reward re-derives to 6666; the reuse pool-reward and
 	// amount checks both require that value. With cost 0, margin 0, and the member
-	// holding the entire 1000 delegated stake, MemberReward = TotalReward = 6666.
+	// holding the entire 1000 delegated stake, the member earns all 6666.
 	// The account is inactive, so that reward is unspendable and flows to the
 	// treasury without merging into the shared credential's active tag-0 account.
 	require.NoError(t, seedDB(t, db).DeleteRewardInputsForEpoch(
@@ -2999,10 +3017,22 @@ func TestPrecomputedStakeRewardsFinalEligibilityDoesNotMergeCredentialTags(
 		nil,
 	)
 	require.NoError(t, err)
-	require.Len(t, accountOutputs, 1)
-	require.Equal(t, uint8(1), accountOutputs[0].CredentialTag)
-	require.Equal(t, sharedStakeHash, accountOutputs[0].StakingKey)
-	require.False(t, accountOutputs[0].Spendable)
+	// The pool made blocks with cost and margin zero, so its leader reward
+	// is a zero row beside the member reward.
+	require.Len(t, accountOutputs, 2)
+	var member *models.RewardAccountOutput
+	for _, output := range accountOutputs {
+		if output.RewardType == string(rewards.RewardTypeLeader) {
+			require.Equal(t, rewardCalcHash(0x5a), output.StakingKey)
+			require.Zero(t, uint64(output.Amount))
+			continue
+		}
+		member = output
+	}
+	require.NotNil(t, member)
+	require.Equal(t, uint8(1), member.CredentialTag)
+	require.Equal(t, sharedStakeHash, member.StakingKey)
+	require.False(t, member.Spendable)
 
 	poolOutputs, err := seedDB(t, db).GetRewardPoolOutputs(rewardSnapshotEpoch, nil)
 	require.NoError(t, err)
@@ -3956,23 +3986,9 @@ func TestPrecomputedRewardAccountAmountsMatchInputs(t *testing.T) {
 		stakeB       = uint64(100)
 		leaderReward = uint64(100)
 	)
-	zeroMargin := new(big.Rat)
-	wantA, err := rewards.MemberReward(
-		poolReward,
-		cost,
-		zeroMargin,
-		stakeA,
-		delegated,
-	)
-	require.NoError(t, err)
-	wantB, err := rewards.MemberReward(
-		poolReward,
-		cost,
-		zeroMargin,
-		stakeB,
-		delegated,
-	)
-	require.NoError(t, err)
+	// These fixtures use zero cost and margin.
+	wantA := (poolReward - cost) * stakeA / delegated
+	wantB := (poolReward - cost) * stakeB / delegated
 	// A non-uniform split is what makes a within-pool redistribution detectable;
 	// if the shares were equal, swapping them would be invisible.
 	require.NotEqual(t, wantA, wantB)
@@ -4072,14 +4088,10 @@ func TestPrecomputedRewardAccountAmountsMatchInputs(t *testing.T) {
 	// amounts, not amounts derived from its raw registration margin.
 	poolInputs[0].Margin = &types.Rat{Rat: big.NewRat(1, 100)}
 	minPoolMargin := big.NewRat(1, 20)
-	wantFloorA, err := rewards.MemberReward(
-		poolReward, cost, minPoolMargin, stakeA, delegated,
-	)
-	require.NoError(t, err)
-	wantFloorB, err := rewards.MemberReward(
-		poolReward, cost, minPoolMargin, stakeB, delegated,
-	)
-	require.NoError(t, err)
+	// A 5% effective margin leaves 19/20 of the variable rewards for the
+	// owners and members to split by stake.
+	wantFloorA := (poolReward - cost) * 19 * stakeA / (20 * delegated)
+	wantFloorB := (poolReward - cost) * 19 * stakeB / (20 * delegated)
 	floorOutputs := []*models.RewardAccountOutput{
 		leaderOut(leaderReward),
 		memberOut(memberA, wantFloorA),
@@ -4097,6 +4109,33 @@ func TestPrecomputedRewardAccountAmountsMatchInputs(t *testing.T) {
 		poolOutputs,
 		stakeInputs,
 		floorOutputs,
+		rewards.Parameters{},
+	))
+
+	// A pool declaring a cost below the enacted minimum validates against the
+	// member amounts derived from the minimum.
+	poolInputs[0].Margin = &types.Rat{Rat: new(big.Rat)}
+	const minPoolCost = uint64(100)
+	wantMinCostA := (poolReward - minPoolCost) * stakeA / delegated
+	wantMinCostB := (poolReward - minPoolCost) * stakeB / delegated
+	require.NotEqual(t, wantA, wantMinCostA)
+	minCostOutputs := []*models.RewardAccountOutput{
+		leaderOut(leaderReward),
+		memberOut(memberA, wantMinCostA),
+		memberOut(memberB, wantMinCostB),
+	}
+	require.True(t, epochengine.PrecomputedRewardAccountAmountsMatchInputs(
+		poolInputs,
+		poolOutputs,
+		stakeInputs,
+		minCostOutputs,
+		rewards.Parameters{MinPoolCost: minPoolCost},
+	))
+	require.False(t, epochengine.PrecomputedRewardAccountAmountsMatchInputs(
+		poolInputs,
+		poolOutputs,
+		stakeInputs,
+		minCostOutputs,
 		rewards.Parameters{},
 	))
 
@@ -4207,6 +4246,45 @@ func TestPrecomputedRewardPoolRewardsMatchInputs(t *testing.T) {
 
 	// A missing pool output for an input pool is rejected.
 	require.False(t, check(nil))
+
+	// An enacted minimum above the declared cost raises the operator share the
+	// stored leader reward must carry.
+	params.MinPoolCost = 5_000
+	minCostPool := rewards.Pool{
+		ID:             poolID,
+		Margin:         big.NewRat(1, 10),
+		Pledge:         500,
+		Cost:           1_000,
+		DelegatedStake: 1_000,
+		OwnerStake:     500,
+		BlocksProduced: totalBlocks,
+		TotalBlocks:    totalBlocks,
+	}
+	atMinimum, err := rewards.CalculatePoolReward(
+		minCostPool,
+		availableRewards,
+		totalActiveStake,
+		totalCirculation,
+		totalBlocks,
+		params,
+	)
+	require.NoError(t, err)
+	require.Equal(t, expected.PoolReward, atMinimum.PoolReward)
+	require.Greater(t, atMinimum.LeaderReward, expected.LeaderReward)
+	require.True(t, check([]*models.RewardPoolOutput{
+		{
+			PoolKeyHash:  poolKey,
+			TotalReward:  types.Uint64(atMinimum.PoolReward),
+			LeaderReward: types.Uint64(atMinimum.LeaderReward),
+		},
+	}))
+	require.False(t, check([]*models.RewardPoolOutput{
+		{
+			PoolKeyHash:  poolKey,
+			TotalReward:  types.Uint64(expected.PoolReward),
+			LeaderReward: types.Uint64(expected.LeaderReward),
+		},
+	}))
 }
 
 // TestPrecomputedStakeRewardsRejectPoolRewardMismatch proves the pool-reward
@@ -4242,14 +4320,8 @@ func TestPrecomputedStakeRewardsRejectPoolRewardMismatch(t *testing.T) {
 	// internally consistent with the inflated total (member re-derived from the
 	// inflated total, leader assigned the remainder so nothing is undistributed).
 	const tamperedTotal = uint64(166_666)
-	memberAmt, err := rewards.MemberReward(
-		tamperedTotal,
-		1_000,
-		big.NewRat(1, 10),
-		500,
-		1_000,
-	)
-	require.NoError(t, err)
+	// The member holds half the stake and the registered margin is 1/10.
+	memberAmt := (tamperedTotal - 1_000) * 9 / 20
 	require.Less(t, memberAmt, tamperedTotal)
 	tamperedLeader := tamperedTotal - memberAmt
 
@@ -5899,7 +5971,6 @@ func TestRewardParametersUsesDijkstraLeverageAtFirstEraRound(t *testing.T) {
 	)
 	ls.config.PledgeLeverageEnabled = true
 	ls.config.PledgeLeverage = 100
-	ls.config.MinPoolMargin = 250
 	performancePParamsValue := mockledger.NewMockConwayProtocolParams()
 	performancePParamsValue.NOpt = 10
 	performancePParamsValue.A0 = rewardCalcRat(1, 2)
@@ -5907,8 +5978,11 @@ func TestRewardParametersUsesDijkstraLeverageAtFirstEraRound(t *testing.T) {
 	performancePParamsValue.Tau = rewardCalcRat(0, 1)
 	performancePParamsValue.ProtocolVersion = lcommon.ProtocolParametersProtocolVersion{Major: 9}
 	performancePParams := &performancePParamsValue
+	calculationConway := mockledger.NewMockConwayProtocolParams()
+	calculationConway.MinPoolCost = 340_000_000
+	calculationConway.ProtocolVersion = lcommon.ProtocolParametersProtocolVersion{Major: 12}
 	calculationPParams := &dijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters:  mockledger.NewMockConwayProtocolParams(),
+		ConwayProtocolParameters:  calculationConway,
 		RefScriptCostMultiplier:   rewardCalcRat(1, 1),
 		MaxPledgeLeverage:         rewardCalcRat(1, 2),
 		MinPoolMargin:             rewardCalcRat(1, 20),
@@ -5933,7 +6007,94 @@ func TestRewardParametersUsesDijkstraLeverageAtFirstEraRound(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, params.PledgeLeverageEnabled)
 	require.Equal(t, big.NewRat(1, 2), params.PledgeLeverage)
-	require.Equal(t, big.NewRat(1, 40), params.MinPoolMargin)
+	// The pool minima clamp is gated on the performance epoch's protocol
+	// version, which at the first Dijkstra round is still Conway's, so the
+	// calculation epoch's enacted minima do not apply yet.
+	require.Nil(t, params.MinPoolMargin)
+	require.Zero(t, params.MinPoolCost)
+}
+
+// Past the first Dijkstra round, the minima come from the performance epoch's
+// enacted parameters, like every other pool input, and a Conway round carries
+// none.
+func TestRewardParametersPoolMinimaFollowPerformanceEpoch(t *testing.T) {
+	t.Parallel()
+
+	dijkstraPParams := func(
+		minCost uint64, margin *big.Rat,
+	) *dijkstra.DijkstraProtocolParameters {
+		conwayParams := mockledger.NewMockConwayProtocolParams()
+		conwayParams.NOpt = 10
+		conwayParams.A0 = rewardCalcRat(1, 2)
+		conwayParams.Rho = rewardCalcRat(1, 100)
+		conwayParams.Tau = rewardCalcRat(0, 1)
+		conwayParams.MinPoolCost = minCost
+		conwayParams.ProtocolVersion = lcommon.ProtocolParametersProtocolVersion{Major: 12}
+		return &dijkstra.DijkstraProtocolParameters{
+			ConwayProtocolParameters:  conwayParams,
+			RefScriptCostMultiplier:   rewardCalcRat(1, 1),
+			MinPoolMargin:             &cbor.Rat{Rat: margin},
+			LeiosQuorumStakeThreshold: rewardCalcRat(1, 2),
+			CommitteeStakeCoverage:    rewardCalcRat(1, 2),
+			QuorumStakeThreshold:      rewardCalcRat(1, 2),
+		}
+	}
+
+	t.Run("dijkstra performance epoch", func(t *testing.T) {
+		t.Parallel()
+		ls, db := newRewardCalculationTestLedger(t)
+		ls.activeEras = append(
+			append([]eras.EraDesc(nil), eras.Eras...),
+			eras.DijkstraEraDesc,
+		)
+		performanceCBOR, err := cbor.Encode(
+			dijkstraPParams(170_000_000, big.NewRat(1, 100)),
+		)
+		require.NoError(t, err)
+		calculationCBOR, err := cbor.Encode(
+			dijkstraPParams(340_000_000, big.NewRat(1, 20)),
+		)
+		require.NoError(t, err)
+		require.NoError(t, seedDB(t, db).SetEpoch(100, 2, nil, nil, nil, nil, eras.DijkstraEraDesc.Id, 1, 100, nil))
+		require.NoError(t, seedDB(t, db).SetEpoch(200, 3, nil, nil, nil, nil, eras.DijkstraEraDesc.Id, 1, 1_000, nil))
+		require.NoError(t, seedDB(t, db).SetPParams(performanceCBOR, 100, 2, eras.DijkstraEraDesc.Id, nil))
+		require.NoError(t, seedDB(t, db).SetPParams(calculationCBOR, 200, 3, eras.DijkstraEraDesc.Id, nil))
+
+		txn := db.Transaction(context.Background(), false)
+		defer func() { _ = txn.Rollback() }()
+		_, params, err := ls.engine().RewardParameters(
+			txn, 2, 3, &models.RewardAdaPots{Reserves: 100_000_000},
+		)
+		require.NoError(t, err)
+		require.Equal(t, big.NewRat(1, 100), params.MinPoolMargin)
+		require.Equal(t, uint64(170_000_000), params.MinPoolCost)
+	})
+
+	t.Run("conway rounds carry no minima", func(t *testing.T) {
+		t.Parallel()
+		ls, db := newRewardCalculationTestLedger(t)
+		conwayParams := mockledger.NewMockConwayProtocolParams()
+		conwayParams.NOpt = 10
+		conwayParams.A0 = rewardCalcRat(1, 2)
+		conwayParams.Rho = rewardCalcRat(1, 100)
+		conwayParams.Tau = rewardCalcRat(0, 1)
+		conwayParams.MinPoolCost = 170_000_000
+		conwayCBOR, err := cbor.Encode(&conwayParams)
+		require.NoError(t, err)
+		require.NoError(t, seedDB(t, db).SetEpoch(100, 2, nil, nil, nil, nil, eras.ConwayEraDesc.Id, 1, 100, nil))
+		require.NoError(t, seedDB(t, db).SetEpoch(200, 3, nil, nil, nil, nil, eras.ConwayEraDesc.Id, 1, 1_000, nil))
+		require.NoError(t, seedDB(t, db).SetPParams(conwayCBOR, 100, 2, eras.ConwayEraDesc.Id, nil))
+		require.NoError(t, seedDB(t, db).SetPParams(conwayCBOR, 200, 3, eras.ConwayEraDesc.Id, nil))
+
+		txn := db.Transaction(context.Background(), false)
+		defer func() { _ = txn.Rollback() }()
+		_, params, err := ls.engine().RewardParameters(
+			txn, 2, 3, &models.RewardAdaPots{Reserves: 100_000_000},
+		)
+		require.NoError(t, err)
+		require.Nil(t, params.MinPoolMargin)
+		require.Zero(t, params.MinPoolCost)
+	})
 }
 
 func TestRewardParametersBabbageDefaultsDecentralizationAndForgoesPrefilter(
@@ -6796,7 +6957,15 @@ func newRewardCalculationTestLedger(
 	t testing.TB,
 ) (*LedgerState, *database.Database) {
 	t.Helper()
-	cfg := newRewardCalculationTestNodeConfig(t)
+	return newRewardCalculationTestLedgerWithSupply(t, 100_010_000)
+}
+
+func newRewardCalculationTestLedgerWithSupply(
+	t testing.TB,
+	maxSupply uint64,
+) (*LedgerState, *database.Database) {
+	t.Helper()
+	cfg := newRewardCalculationTestNodeConfigWithSupply(t, maxSupply)
 	db, err := dbtest.NewDatabase(t, &database.Config{
 		DataDir: t.TempDir(),
 	})
@@ -6934,6 +7103,14 @@ func newRewardCalculationTestNodeConfig(
 	t testing.TB,
 ) *cardano.CardanoNodeConfig {
 	t.Helper()
+	return newRewardCalculationTestNodeConfigWithSupply(t, 100_010_000)
+}
+
+func newRewardCalculationTestNodeConfigWithSupply(
+	t testing.TB,
+	maxSupply uint64,
+) *cardano.CardanoNodeConfig {
+	t.Helper()
 	cfg := &cardano.CardanoNodeConfig{
 		ShelleyGenesisHash: strings.Repeat("11", 32),
 	}
@@ -6941,7 +7118,7 @@ func newRewardCalculationTestNodeConfig(
 		completeTestShelleyGenesisJSON(t, map[string]any{
 			"activeSlotsCoeff":  0.1,
 			"epochLength":       100,
-			"maxLovelaceSupply": 100010000,
+			"maxLovelaceSupply": maxSupply,
 			"securityParam":     10,
 			"slotLength":        1,
 			"systemStart":       "2022-10-25T00:00:00Z",
@@ -7186,58 +7363,63 @@ func rewardCalcSeedStakeCert(
 	}
 }
 
-// --- CIP-23 minimum pool margin wiring ---
+// --- Dijkstra pool minima wiring ---
 
-func TestMinPoolMarginRat(t *testing.T) {
+// ApplyPoolMinimaPParams copies the enacted minima from Dijkstra parameters and
+// leaves them unset for every earlier era.
+func TestApplyPoolMinimaPParams(t *testing.T) {
 	t.Parallel()
 
-	require.Nil(t, epochengine.MinPoolMarginRat(0))
-	require.Zero(t, big.NewRat(150, 10_000).Cmp(epochengine.MinPoolMarginRat(150)))
-	require.Zero(t, big.NewRat(1, 1).Cmp(epochengine.MinPoolMarginRat(10_000)))
-}
-
-// epochengine.ApplyMinPoolMarginConfig sets the floor only when the value is nonzero AND the
-// calculation era is Dijkstra or later; otherwise it leaves the field nil.
-func TestApplyMinPoolMarginConfig(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name    string
-		bp      uint
-		eraID   uint
-		wantRat *big.Rat // nil => expect nil
-	}{
-		{name: "disabled zero at dijkstra", bp: 0, eraID: eras.DijkstraEraDesc.Id},
-		{name: "pre-dijkstra ignored", bp: 150, eraID: eras.ConwayEraDesc.Id},
-		{
-			name:    "dijkstra sets rat",
-			bp:      150,
-			eraID:   eras.DijkstraEraDesc.Id,
-			wantRat: big.NewRat(150, 10_000),
-		},
-		{
-			name:    "post-dijkstra sets rat",
-			bp:      500,
-			eraID:   eras.DijkstraEraDesc.Id + 1,
-			wantRat: big.NewRat(500, 10_000),
-		},
+	dijkstraParams := &dijkstra.DijkstraProtocolParameters{
+		ConwayProtocolParameters: mockledger.NewMockConwayProtocolParams(),
+		MinPoolMargin:            rewardCalcRat(3, 200),
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			params := rewards.Parameters{ProtocolMajorVersion: 9}
-			epochengine.ApplyMinPoolMarginConfig(
-				&params,
-				epochengine.Config{MinPoolMargin: tt.bp},
-				tt.eraID,
-			)
-			if tt.wantRat == nil {
-				require.Nil(t, params.MinPoolMargin)
-				return
-			}
-			require.NotNil(t, params.MinPoolMargin)
-			require.Zero(t, tt.wantRat.Cmp(params.MinPoolMargin))
-		})
-	}
+	dijkstraParams.MinPoolCost = 340_000_000
+	dijkstraParams.ProtocolVersion = lcommon.ProtocolParametersProtocolVersion{Major: 12}
+
+	t.Run("dijkstra copies enacted values", func(t *testing.T) {
+		t.Parallel()
+		params := rewards.Parameters{}
+		epochengine.ApplyPoolMinimaPParams(&params, dijkstraParams)
+		require.Equal(t, big.NewRat(3, 200), params.MinPoolMargin)
+		require.Equal(t, uint64(340_000_000), params.MinPoolCost)
+		// The parameters own their copy of the enacted margin.
+		params.MinPoolMargin.SetInt64(1)
+		require.Equal(t, big.NewRat(3, 200), dijkstraParams.MinPoolMargin.Rat)
+	})
+
+	t.Run("dijkstra without enacted margin", func(t *testing.T) {
+		t.Parallel()
+		withoutMargin := *dijkstraParams
+		withoutMargin.MinPoolMargin = nil
+		params := rewards.Parameters{MinPoolMargin: big.NewRat(1, 2)}
+		epochengine.ApplyPoolMinimaPParams(&params, &withoutMargin)
+		require.Nil(t, params.MinPoolMargin)
+		require.Equal(t, uint64(340_000_000), params.MinPoolCost)
+	})
+
+	// The reference clamps only when the reward round's protocol major version
+	// is at least 12. Conway parameters translated into Dijkstra keep their
+	// earlier version, so they carry the minima without applying them.
+	t.Run("dijkstra below version 12 leaves minima unset", func(t *testing.T) {
+		t.Parallel()
+		translated := *dijkstraParams
+		translated.ProtocolVersion = lcommon.ProtocolParametersProtocolVersion{Major: 11}
+		params := rewards.Parameters{}
+		epochengine.ApplyPoolMinimaPParams(&params, &translated)
+		require.Nil(t, params.MinPoolMargin)
+		require.Zero(t, params.MinPoolCost)
+	})
+
+	t.Run("conway leaves minima unset", func(t *testing.T) {
+		t.Parallel()
+		conwayParams := mockledger.NewMockConwayProtocolParams()
+		conwayParams.MinPoolCost = 170_000_000
+		params := rewards.Parameters{}
+		epochengine.ApplyPoolMinimaPParams(&params, &conwayParams)
+		require.Nil(t, params.MinPoolMargin)
+		require.Zero(t, params.MinPoolCost)
+	})
 }
 
 // --- CIP-0163 full-pot reward distribution -------------------------------
@@ -7317,14 +7499,11 @@ func TestPrecomputedRewardPoolRewardsMatchInputsFullPot(t *testing.T) {
 	require.Greater(t, scaled[0], baseA)
 	require.Greater(t, scaled[1], baseB)
 
-	leaderA, err := rewards.LeaderReward(
-		scaled[0], 1_000, big.NewRat(1, 10), 100, 600,
-	)
-	require.NoError(t, err)
-	leaderB, err := rewards.LeaderReward(
-		scaled[1], 1_000, big.NewRat(1, 10), 50, 400,
-	)
-	require.NoError(t, err)
+	// After the fixed cost, the leader receives 1/10 plus its share of
+	// the remaining 9/10. Owner shares 100/600 and 50/400 make the
+	// leader fractions 1/4 and 17/80.
+	leaderA := 1_000 + (scaled[0]-1_000)/4
+	leaderB := 1_000 + (scaled[1]-1_000)*17/80
 
 	check := func(p rewards.Parameters, outs []*models.RewardPoolOutput) bool {
 		ok, err := epochengine.PrecomputedRewardPoolRewardsMatchInputs(
@@ -7705,7 +7884,7 @@ func settleRewardCredits(t *testing.T, ls *LedgerState) {
 	txn := ls.db.Transaction(context.Background(), true)
 	require.NoError(t, txn.Do(func(txn *database.Txn) error {
 		for _, ref := range credited {
-			if err := ls.foldRewardCreditFor(context.Background(), txn, ref.Tag, ref.Key); err != nil {
+			if err := ls.foldRewardCreditFor(context.Background(), txn, ref.Tag, ref.Key, 0); err != nil {
 				return err
 			}
 		}
@@ -7762,14 +7941,12 @@ func wireDeferredBoundarySnapshot(ls *LedgerState, mgr *snapshot.Manager) {
 // wireDeferredRewardStakeInputs.
 func epochBoundaryBenchWireDeferred(ls *LedgerState, mgr *snapshot.Manager) {
 	ls.SetEpochBoundaryDeferredStakeInputsHook(
-		func(
-			txn ledgerdb.Txn,
-		) (uint64, uint64, []*models.RewardStakeInput, bool) {
+		func(txn ledgerdb.Txn) (func(ledgerdb.Txn) error, bool) {
 			deferred, ok := mgr.TakeDeferredRewardStakeInputs(txn)
 			if !ok {
-				return 0, 0, nil, false
+				return nil, false
 			}
-			return deferred.Epoch, deferred.BoundarySlot, deferred.Inputs, true
+			return deferred.Write, true
 		},
 	)
 	mgr.SetDeferRewardStakeInputs(true)
@@ -8150,60 +8327,6 @@ type epochBoundaryBenchPool struct {
 // rows, the model writers' per-row bookkeeping would dominate setup.
 func (f *epochBoundaryBenchFixture) seedBulk(tb testing.TB) {
 	tb.Helper()
-	raw, err := dbtest.RawSQLiteMetadata(tb, f.db)
-	require.NoError(tb, err)
-	defer raw.Close()
-	tx, err := raw.Begin()
-	require.NoError(tb, err)
-	defer func() { _ = tx.Rollback() }()
-	prepare := func(query string) *sql.Stmt {
-		stmt, err := tx.Prepare(query)
-		require.NoError(tb, err)
-		return stmt
-	}
-	poolStmt := prepare(`
-INSERT INTO pool (id, pool_key_hash, vrf_key_hash, reward_account,
-    reward_account_credential_tag, margin, pledge, cost)
-VALUES (?, ?, ?, ?, 0, ?, ?, ?)`)
-	poolRegStmt := prepare(`
-INSERT INTO pool_registration (id, pool_id, pool_key_hash, vrf_key_hash,
-    reward_account, reward_account_credential_tag, margin, pledge, cost,
-    added_slot, deposit_amount, deposit_held)
-VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, 1, '500000000', '500000000')`)
-	ownerStmt := prepare(`
-INSERT INTO pool_registration_owner (key_hash, pool_registration_id, pool_id)
-VALUES (?, ?, ?)`)
-	accountStmt := prepare(`
-INSERT INTO account (staking_key, credential_tag, pool, drep, drep_type,
-    added_slot, created_slot, reward, active, expiration_epoch)
-VALUES (?, 0, ?, ?, ?, 1, 1, ?, 1, 0)`)
-	liveStmt := prepare(`
-INSERT INTO reward_live_stake (pool_key_hash, staking_key, credential_tag,
-    utxo_stake, reward_stake, total_stake, registered, pool_delegation_slot,
-    updated_slot, calculation_version)
-VALUES (?, ?, 0, ?, ?, ?, 1, 1, 1, ?)`)
-	txStmt := prepare(`INSERT INTO "transaction" (hash) VALUES (?)`)
-	utxoStmt := prepare(`
-INSERT INTO utxo (tx_id, output_idx, payment_key_id, staking_key_id,
-    credential_tag, added_slot, deleted_slot, amount, payment_script)
-VALUES (?, ?, ?, ?, 0, 1, 0, ?, 0)`)
-	stakeInputStmt := prepare(`
-INSERT INTO reward_stake_input (pool_key_hash, staking_key, epoch,
-    credential_tag, stake, owner, registered, captured_slot, boundary_slot)
-VALUES (?, ?, ?, 0, ?, ?, 1, ?, ?)`)
-	poolInputStmt := prepare(`
-INSERT INTO reward_pool_input (margin, pool_key_hash, reward_account, epoch,
-    pledge, delegated_stake, owner_stake, cost, delegator_count,
-    reward_account_credential_tag, captured_slot, boundary_slot)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`)
-	poolSnapStmt := prepare(`
-INSERT INTO pool_stake_snapshot (epoch, snapshot_type, pool_key_hash,
-    total_stake, delegator_count, captured_slot, calculation_version)
-VALUES (?, 'mark', ?, ?, ?, ?, ?)`)
-	blockStmt := prepare(`
-INSERT INTO pool_opcert_sequence (pool_key_id, slot, sequence)
-VALUES (?, ?, ?)`)
-
 	shape := f.shape
 	pools := make([]epochBoundaryBenchPool, shape.pools)
 	for p := range pools {
@@ -8223,6 +8346,81 @@ VALUES (?, ?, ?)`)
 		pool.cost = 170_000_000 + uint64(p%5)*85_000_000
 		pool.pledge = 1_000_000_000 * (1 + uint64(p%50))
 	}
+	ctx := tb.Context()
+	require.NoError(tb, f.db.MetadataTxn(ctx, true).Do(func(txn *database.Txn) error {
+		for p := range pools {
+			pool := &pools[p]
+			vrf := epochBoundaryBenchVRFHash(uint64(p) + 1)
+			margin, ok := new(big.Rat).SetString(pool.margin)
+			if !ok {
+				return fmt.Errorf("fixture pool %d has invalid margin %q", p, pool.margin)
+			}
+			if err := f.db.ImportPool(ctx, txn, &models.Pool{
+				PoolKeyHash:   pool.key,
+				VrfKeyHash:    vrf,
+				RewardAccount: pool.rewardAccount,
+				Margin:        &types.Rat{Rat: margin},
+				Pledge:        types.Uint64(pool.pledge),
+				Cost:          types.Uint64(pool.cost),
+			}, &models.PoolRegistration{
+				PoolKeyHash:   pool.key,
+				VrfKeyHash:    vrf,
+				RewardAccount: pool.rewardAccount,
+				Margin:        &types.Rat{Rat: margin},
+				Pledge:        types.Uint64(pool.pledge),
+				Cost:          types.Uint64(pool.cost),
+				AddedSlot:     1,
+				DepositAmount: 500_000_000,
+				Owners:        []models.PoolRegistrationOwner{{KeyHash: pool.rewardAccount}},
+			}); err != nil {
+				return fmt.Errorf("import fixture pool %d: %w", p, err)
+			}
+		}
+		return nil
+	}))
+
+	raw, err := dbtest.RawSQLiteMetadata(tb, f.db)
+	require.NoError(tb, err)
+	defer raw.Close()
+	tx, err := raw.Begin()
+	require.NoError(tb, err)
+	defer func() { _ = tx.Rollback() }()
+	prepare := func(query string) *sql.Stmt {
+		stmt, err := tx.Prepare(query)
+		require.NoError(tb, err)
+		return stmt
+	}
+	accountStmt := prepare(`
+INSERT INTO account (staking_key, credential_tag, pool, drep, drep_type,
+    added_slot, created_slot, reward, active, expiration_epoch)
+VALUES (?, 0, ?, ?, ?, 1, 1, ?, 1, 0)`)
+	liveStmt := prepare(`
+INSERT INTO reward_live_stake (pool_key_hash, staking_key, credential_tag,
+    utxo_stake, reward_stake, total_stake, registered, pool_delegation_slot,
+    updated_slot, calculation_version)
+VALUES (?, ?, 0, ?, ?, ?, 1, 1, 1, ?)`)
+	txStmt := prepare(`INSERT INTO "transaction" (hash) VALUES (?)`)
+	utxoStmt := prepare(`
+INSERT INTO utxo (tx_id, output_idx, payment_key_id, staking_key_id, credential_tag,
+    added_slot, amount, payment_script)
+VALUES (?, ?, ?, ?, 0, 1, ?, 0)`)
+	stakeInputStmt := prepare(`
+INSERT INTO reward_stake_input (pool_key_hash, staking_key, epoch,
+    credential_tag, stake, owner, registered, captured_slot, boundary_slot)
+VALUES (?, ?, ?, 0, ?, ?, 1, ?, ?)`)
+	poolInputStmt := prepare(`
+INSERT INTO reward_pool_input (margin, pool_key_hash, reward_account, epoch,
+    pledge, delegated_stake, owner_stake, cost, delegator_count,
+    reward_account_credential_tag, captured_slot, boundary_slot)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`)
+	poolSnapStmt := prepare(`
+INSERT INTO pool_stake_snapshot (epoch, snapshot_type, pool_key_hash,
+    total_stake, delegator_count, captured_slot, calculation_version)
+VALUES (?, 'mark', ?, ?, ?, ?, ?)`)
+	blockStmt := prepare(`
+INSERT INTO pool_opcert_sequence (pool_key_id, slot, sequence)
+VALUES (?, ?, ?)`)
+
 	// Every pool's own reward account delegates its pledge to the pool, so
 	// the pledge check passes and owners are exercised.
 	calcVersion := models.RewardStakeCalculationVersion
@@ -8300,23 +8498,6 @@ VALUES (?, ?, ?)`)
 	}
 	for p := range pools {
 		pool := &pools[p]
-		vrfKeyHash := epochBoundaryBenchVRFHash(uint64(p) + 1)
-		_, err := poolStmt.Exec(
-			p+1, pool.key, vrfKeyHash,
-			pool.rewardAccount, pool.margin,
-			strconv.FormatUint(pool.pledge, 10),
-			strconv.FormatUint(pool.cost, 10),
-		)
-		require.NoError(tb, err)
-		_, err = poolRegStmt.Exec(
-			p+1, p+1, pool.key, vrfKeyHash,
-			pool.rewardAccount, pool.margin,
-			strconv.FormatUint(pool.pledge, 10),
-			strconv.FormatUint(pool.cost, 10),
-		)
-		require.NoError(tb, err)
-		_, err = ownerStmt.Exec(pool.rewardAccount, p+1, p+1)
-		require.NoError(tb, err)
 		if p == shape.pools-1 {
 			// The zero-stake pool: registered, no delegators, not even its
 			// owner.
@@ -8430,7 +8611,6 @@ VALUES (?, ?, ?, ?, '0', ?)`,
 		epochBoundaryBenchStart(epochBoundaryBenchEndedEpoch),
 	)
 	require.NoError(tb, err)
-	dbtest.RefreshPoolCurrentState(tb, tx)
 	require.NoError(tb, tx.Commit())
 	require.NoError(tb, f.db.SetTip(ochainsync.Tip{
 		Point: ocommon.NewPoint(
@@ -9450,20 +9630,34 @@ func TestBootstrapStakeRewardsRejectStalePrecompute(t *testing.T) {
 	require.Nil(t, app)
 }
 
-// newPrototypeGenesisRewardLedger seeds the reference devnet inputs: Shelley
+// newGenesisRewardLedger seeds the reference devnet inputs: Shelley
 // at epoch 0 over Conway parameters, two pools with genesis staking and one
-// block's worth of fees. warm selects genesis stake warming.
-func newPrototypeGenesisRewardLedger(
+// block's worth of fees. early selects an explicit Shelley-at-zero bootstrap.
+func newGenesisRewardLedger(
 	t *testing.T,
-	warm bool,
+	early bool,
+) (*LedgerState, *database.Database) {
+	t.Helper()
+	return newGenesisRewardLedgerInEra(t, early, eras.ConwayEraDesc)
+}
+
+// newGenesisRewardLedgerInEra is newGenesisRewardLedger with epoch 0 in
+// genesisEra, Babbage or Conway, over that era's parameters.
+func newGenesisRewardLedgerInEra(
+	t *testing.T,
+	early bool,
+	genesisEra eras.EraDesc,
 ) (*LedgerState, *database.Database) {
 	t.Helper()
 	ls, db := newRewardCalculationTestLedger(t)
 	ls.config.EnableDijkstra = true
-	ls.config.WarmGenesisStake = warm
-	zero := uint64(0)
-	ls.config.CardanoNodeConfig.TestShelleyHardForkAtEpoch = &zero
-	ls.currentEra = eras.ConwayEraDesc
+	if early {
+		zero := uint64(0)
+		ls.config.CardanoNodeConfig.TestShelleyHardForkAtEpoch = &zero
+	} else {
+		ls.config.CardanoNodeConfig.TestShelleyHardForkAtEpoch = nil
+	}
+	ls.currentEra = genesisEra
 	require.NoError(t, completeTestShelleyGenesis(ls.config.CardanoNodeConfig).
 		LoadShelleyGenesisFromReader(strings.NewReader(`{
 		"activeSlotsCoeff": 0.4,
@@ -9473,21 +9667,35 @@ func newPrototypeGenesisRewardLedger(
 		"slotLength": 1,
 		"systemStart": "2022-10-25T00:00:00Z"
 	}`)))
-	pp := mockledger.NewMockConwayProtocolParams()
-	pp.NOpt = 150
-	pp.A0 = rewardCalcRat(3, 10)
-	pp.Rho = rewardCalcRat(3, 1_000)
-	pp.Tau = rewardCalcRat(1, 5)
-	pp.ProtocolVersion = lcommon.ProtocolParametersProtocolVersion{Major: 10}
-	encoded, err := cbor.Encode(&pp)
+	var encoded []byte
+	var err error
+	protocolMajor := uint(10)
+	if genesisEra.Id == eras.BabbageEraDesc.Id {
+		protocolMajor = 8
+		pp := mockledger.NewMockBabbageProtocolParams()
+		pp.NOpt = 150
+		pp.A0 = rewardCalcRat(3, 10)
+		pp.Rho = rewardCalcRat(3, 1_000)
+		pp.Tau = rewardCalcRat(1, 5)
+		pp.ProtocolMajor = protocolMajor
+		encoded, err = cbor.Encode(&pp)
+	} else {
+		pp := mockledger.NewMockConwayProtocolParams()
+		pp.NOpt = 150
+		pp.A0 = rewardCalcRat(3, 10)
+		pp.Rho = rewardCalcRat(3, 1_000)
+		pp.Tau = rewardCalcRat(1, 5)
+		pp.ProtocolVersion = lcommon.ProtocolParametersProtocolVersion{Major: 10}
+		encoded, err = cbor.Encode(&pp)
+	}
 	require.NoError(t, err)
 	for epoch := range uint64(3) {
 		require.NoError(t, seedDB(t, db).SetEpoch(
 			epoch*500, epoch, nil, nil, nil, nil,
-			eras.ConwayEraDesc.Id, 1, 500, nil,
+			genesisEra.Id, 1, 500, nil,
 		))
 		require.NoError(t, seedDB(t, db).SetPParams(
-			encoded, epoch*500, epoch, eras.ConwayEraDesc.Id, nil,
+			encoded, epoch*500, epoch, genesisEra.Id, nil,
 		))
 	}
 	require.NoError(t, seedDB(t, db).SetNetworkState(0, 2_000_000_000_000, 0, nil))
@@ -9495,7 +9703,7 @@ func newPrototypeGenesisRewardLedger(
 		Epoch: 0, Reserves: 2_000_000_000_000,
 	}, nil))
 	require.NoError(t, seedDB(t, db).SaveRewardSnapshot(&models.RewardSnapshot{
-		Epoch: 0, SnapshotType: "mark", ProtocolVersion: 10,
+		Epoch: 0, SnapshotType: "mark", ProtocolVersion: protocolMajor,
 		TotalActiveStake: 2_000_000_000_000,
 		TotalPoolCount:   2, TotalDelegators: 2,
 	}, nil))
@@ -9533,14 +9741,12 @@ func newPrototypeGenesisRewardLedger(
 	return ls, db
 }
 
-// TestStakeRewardsGenesisWarmingNeedsPrototypeNetwork pins that knowing the
-// Dijkstra era does not warm genesis staking: the same inputs that pay
-// genesis stake on a prototype network leave the bootstrap rounds empty, as a
-// standard cardano-node does.
-func TestStakeRewardsGenesisWarmingNeedsPrototypeNetwork(t *testing.T) {
+// A version-triggered network retains the empty genesis Go snapshot even
+// when reward inputs have already been persisted.
+func TestStakeRewardsVersionTriggeredGenesisKeepsBootstrapEmpty(t *testing.T) {
 	t.Parallel()
 
-	ls, db := newPrototypeGenesisRewardLedger(t, false)
+	ls, db := newGenesisRewardLedger(t, false)
 	require.True(t, ls.config.EnableDijkstra)
 
 	ended, err := seedDB(t, db).GetEpoch(0, nil)
@@ -9566,13 +9772,47 @@ func TestStakeRewardsGenesisWarmingNeedsPrototypeNetwork(t *testing.T) {
 		"bootstrap rounds pay no stake rewards without genesis warming")
 }
 
+// A network that declares Shelley at epoch 0 but whose genesis era precedes
+// Conway keeps the empty genesis Go snapshot, as cardano-node 10.1.4 does:
+// the round applied at the boundary into epoch 2 reads the Go snapshot of
+// epoch 1, which holds no stake, so it pays no stake rewards.
+func TestStakeRewardsPreConwayShelleyAtZeroKeepsBootstrapEmpty(t *testing.T) {
+	t.Parallel()
+
+	ls, db := newGenesisRewardLedgerInEra(t, true, eras.BabbageEraDesc)
+
+	ended, err := seedDB(t, db).GetEpoch(0, nil)
+	require.NoError(t, err)
+	require.NotNil(t, ended)
+	txn := db.Transaction(context.Background(), true)
+	require.NoError(t, txn.Do(func(txn *database.Txn) error {
+		if err := ls.engine().ApplyStakeRewards(context.Background(), txn, 1, 500, false); err != nil {
+			return err
+		}
+		return ls.engine().SaveRewardAdaPotsForEpoch(txn, 1, *ended, 500)
+	}))
+
+	readTxn := db.Transaction(t.Context(), false)
+	app, ok, err := ls.engine().CalculateStakeRewardApplication(
+		context.Background(),
+		readTxn, 2, 1000, 1000, true,
+	)
+	require.NoError(t, readTxn.Rollback())
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Empty(t, app.AccountOutputs,
+		"a pre-Conway Shelley-at-zero network pays no stake rewards from the empty genesis Go snapshot")
+	assert.Zero(t, app.EffectiveRewards,
+		"nothing is distributed from the empty genesis Go snapshot")
+}
+
 // The first RUPD reads an empty nesBprev, not epoch 0's nesBcur.
 // With d=0 this gives eta=0; the same 180 blocks enter the next update,
 // giving eta=180/(500*0.4)=0.9. Fees collected in epoch 0 enter that update
 // too. These are the reference devnet inputs and pots.
-func TestApplyStakeRewardsPrototypeGenesisPerformance(t *testing.T) {
+func TestApplyStakeRewardsEpochZeroGenesisPerformance(t *testing.T) {
 	t.Parallel()
-	ls, db := newPrototypeGenesisRewardLedger(t, true)
+	ls, db := newGenesisRewardLedger(t, true)
 
 	for _, tc := range []struct {
 		epoch    uint64
@@ -9635,6 +9875,8 @@ func TestApplyStakeRewardsPrototypeGenesisPerformance(t *testing.T) {
 		require.NoError(t, db.SetTip(ochainsync.Tip{
 			Point: ocommon.NewPoint(boundary, hash),
 		}, nil))
+		// The query is answered in the era the published state names.
+		ls.publishSnapshotsLocked()
 		result, err := ls.Query(t.Context(), stakeDistributionQuery(), QueryPoint{})
 		require.NoError(t, err)
 		dist := decodeStakeDistributionResult(t, result)
@@ -10067,7 +10309,7 @@ func TestRewardPrecomputeRetryRejectsAbandonedGeneration(t *testing.T) {
 			} else {
 				ls.rewardInputGeneration.Add(2)
 			}
-			ls.deferStakeRewardPrecompute(4, 100, 0)
+			ls.deferStakeRewardPrecompute(4, 100, epochengine.RewardInputVersion{})
 			require.Nil(t, ls.rewardPrecomputeRetry,
 				"an old calculation must not reinstall an abandoned retry")
 
@@ -10959,6 +11201,8 @@ func TestApplyStakeRewardsConwayGenesisPerformance(t *testing.T) {
 		require.NoError(t, db.SetTip(ochainsync.Tip{
 			Point: ocommon.NewPoint(boundary, hash),
 		}, nil))
+		// The query is answered in the era the published state names.
+		ls.publishSnapshotsLocked()
 		result, err := ls.Query(t.Context(), stakeDistributionQuery(), QueryPoint{})
 		require.NoError(t, err)
 		dist := decodeStakeDistributionResult(t, result)

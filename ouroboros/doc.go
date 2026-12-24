@@ -39,4 +39,13 @@
 // N2C sockets are intended for local wallets and tooling, so there
 // is no authentication — reverse proxies or socket permissions are
 // the boundary. N2N connections are gated by peergov eligibility.
+//
+// Over N2C, local-tx-monitor serves snapshots of the mempool. GetSizes
+// reports the mempool's byte capacity; GetMeasures also reports the
+// execution-unit memory and steps and the reference-script bytes of the
+// snapshot's transactions, as the mempool measured them at admission. Their
+// capacities follow the reference node's computeMempoolCapacity: the byte
+// capacity, rounded up to whole blocks of transaction bytes under the
+// current protocol parameters, sets how many blocks' limits (from Dijkstra,
+// a block and an endorser block's closure) the mempool holds.
 package ouroboros

@@ -15,32 +15,55 @@
 package main
 
 import (
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"strings"
 
 	"github.com/blinklabs-io/dingo"
 	"github.com/blinklabs-io/dingo/bark"
 	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/ledgerdb/badgerutxo"
 	"github.com/blinklabs-io/dingo/database/lifecycle"
 	"github.com/blinklabs-io/dingo/internal/config"
 	"github.com/blinklabs-io/dingo/internal/dblifecycle"
 	"github.com/blinklabs-io/dingo/internal/node"
 	"github.com/blinklabs-io/dingo/internal/version"
 	"github.com/blinklabs-io/dingo/ledgerstate"
+	"github.com/blinklabs-io/dingo/plugin"
 	"github.com/spf13/cobra"
 )
 
-// newCLIDestinationRegistry builds the set of cloud destination schemes
-// (s3, gcs) available to the offline `dingo database` commands, explicitly
-// at this composition boundary rather than through a process-global
-// registry populated by each scheme's own package.
-func newCLIDestinationRegistry() *lifecycle.DestinationRegistry {
+func newCLIDestinationRegistry(
+	ctx context.Context,
+	selection plugin.Selection,
+	destination string,
+	logger *slog.Logger,
+) (*lifecycle.DestinationRegistry, func(), error) {
 	registry := lifecycle.NewDestinationRegistry()
-	lifecycle.RegisterBuiltinDestinations(registry)
-	return registry
+	// Built-in registration records factories without opening resources.
+	lifecycle.RegisterBuiltinDestinations(registry) //nolint:contextcheck
+	// A local path need not parse as a URL.
+	u, _ := url.Parse(destination)
+	if u == nil || u.Scheme == "" || u.Host == "" || u.Scheme != selection.Provider {
+		return registry, func() {}, nil
+	}
+	host := plugin.NewHost()
+	if err := lifecycle.RegisterExternalDestination(host, selection.Provider); err != nil {
+		return nil, nil, err
+	}
+	if err := registry.ResolveExternal(ctx, host, selection); err != nil {
+		return nil, nil, err
+	}
+	cleanup := func() {
+		if err := host.Stop(context.WithoutCancel(ctx)); err != nil {
+			logger.Error("stop backup destination plugin", "error", err)
+		}
+	}
+	return registry, cleanup, nil
 }
 
 // databaseCommand is the parent for the offline database lifecycle
@@ -167,7 +190,12 @@ func runDatabaseSnapshot(
 	destDir, sclsOutput string,
 ) error {
 	if cmd.Flags().Changed("scls") {
-		res, err := exportSCLS(cmd, cfg.DatabasePath, sclsOutput)
+		res, err := exportSCLS(
+			cmd, cfg.DatabasePath, sclsOutput,
+			dblifecycle.UtxoSetSizes(
+				cfg.LedgerUtxoBlockCacheSize, cfg.LedgerUtxoMemTableSize,
+			)...,
+		)
 		if err != nil {
 			return fmt.Errorf("snapshot SCLS: %w", err)
 		}
@@ -185,11 +213,15 @@ func runDatabaseSnapshot(
 		return nil
 	}
 
-	svc := newDatabaseService(
-		cfg,
-		newCLIDestinationRegistry(),
-		logger,
+	registry, closeBackup, err := newCLIDestinationRegistry(
+		cmd.Context(), cfg.Plugins.Storage.Backup,
+		cfg.DatabaseLifecycle.SnapshotCloudDestination, logger,
 	)
+	if err != nil {
+		return fmt.Errorf("resolve backup destination: %w", err)
+	}
+	defer closeBackup()
+	svc := newDatabaseService(cfg, registry, logger)
 	manifest, err := svc.Snapshot(cmd.Context(), destDir, "", "")
 	if err != nil {
 		return fmt.Errorf("snapshot: %w", err)
@@ -217,11 +249,14 @@ func databaseRestoreCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			svc := newDatabaseService(
-				cfg,
-				newCLIDestinationRegistry(),
-				logger,
+			registry, closeBackup, err := newCLIDestinationRegistry(
+				cmd.Context(), cfg.Plugins.Storage.Backup, args[0], logger,
 			)
+			if err != nil {
+				return fmt.Errorf("resolve backup destination: %w", err)
+			}
+			defer closeBackup()
+			svc := newDatabaseService(cfg, registry, logger)
 
 			manifest, err := svc.Restore(cmd.Context(), args[0])
 			if err != nil {
@@ -311,13 +346,14 @@ path, not a shallower local target.`,
 	return cmd
 }
 
-// exportSCLS opens the set under dataDir, exports one snapshot of it and
-// releases both on every path out.
+// exportSCLS opens the set under dataDir with opts, exports one snapshot of it
+// and releases both on every path out.
 func exportSCLS(
 	cmd *cobra.Command,
 	dataDir, output string,
+	opts ...badgerutxo.Option,
 ) (ledgerstate.SCLSExportResult, error) {
-	store, err := dblifecycle.OpenUtxoSet(dataDir)
+	store, err := dblifecycle.OpenUtxoSet(dataDir, opts...)
 	if err != nil {
 		return ledgerstate.SCLSExportResult{}, err
 	}

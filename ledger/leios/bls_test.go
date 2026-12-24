@@ -18,6 +18,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/blinklabs-io/gouroboros/cbor"
@@ -52,23 +53,15 @@ func TestVoteMessageBytes(t *testing.T) {
 	assert.Equal(t, ebHash.Bytes(), msg[8:])
 }
 
-// TestPrototypeVoteMessageBytesIsCborByteString pins the signed preimage to
-// the reference's SignableRepresentation for RbHash, which is the CBOR
-// byte-string encoding of the 32-byte hash (0x58 0x20 followed by the hash)
-// rather than the bare hash.
-func TestPrototypeVoteMessageBytesIsCborByteString(t *testing.T) {
+func TestPrototypeVoteMessageBytesIsBareHash(t *testing.T) {
 	t.Parallel()
-
 	rbHash := lcommon.NewBlake2b256([]byte("announcing-rb"))
 	msg := PrototypeVoteMessageBytes(rbHash)
-	require.Len(t, msg, 34)
-	assert.Equal(t, []byte{0x58, 0x20}, msg[:2])
-	assert.Equal(t, rbHash.Bytes(), msg[2:])
-	// The constant header must stay identical to what the CBOR encoder
-	// produces for the same 32-byte payload.
+	require.Len(t, msg, 32)
+	assert.Equal(t, rbHash.Bytes(), msg)
 	encoded, err := cbor.Encode(rbHash.Bytes())
 	require.NoError(t, err)
-	assert.Equal(t, encoded, msg)
+	assert.NotEqual(t, encoded, msg)
 }
 
 func TestPrototypeVoteMusashiVector(t *testing.T) {
@@ -87,16 +80,14 @@ func TestPrototypeVoteMusashiVector(t *testing.T) {
 	var rbHash lcommon.Blake2b256
 	copy(rbHash[:], rbHashBytes)
 	msg := PrototypeVoteMessageBytes(rbHash)
-	// The reference signs the CBOR byte-string encoding of the hash, not the
-	// bare hash bytes.
-	assert.Equal(t, append([]byte{0x58, 0x20}, rbHashBytes...), msg)
+	assert.Equal(t, rbHashBytes, msg)
 
 	key := testSigningKey(t, 42)
 	sig, err := SignVote(key, msg)
 	require.NoError(t, err)
 	expectedSig, err := hex.DecodeString(
-		"807cbcaf3514d73af215e7734202ab7f08e912d9b10fe8b7" +
-			"96a948c0b196856568912818135bcd23d70b0faba48ad214",
+		"a331e72f9f7e207d9d3468d16847547e24f295cba9915a335" +
+			"302d727ef0f006be5265f504534a946d095f4622cf6f60a",
 	)
 	require.NoError(t, err)
 	assert.Equal(t, expectedSig, sig)
@@ -216,17 +207,91 @@ func TestVerifyAggregateSignatureNoKeys(t *testing.T) {
 // dedicated proof-of-possession domain.
 func testLeiosKey(t *testing.T, scalar byte) *lcommon.LeiosKey {
 	t.Helper()
-	key := testSigningKey(t, scalar)
+	return registeredVoteKey(t, testSigningKey(t, scalar))
+}
+
+func registeredVoteKey(t *testing.T, key *VoteSigningKey) *lcommon.LeiosKey {
+	t.Helper()
 	pub := key.PublicKeyBytes()
-	proof, err := signWithDST(key, pub, LeiosPoPDST)
+	proof, err := SignLeiosKeyProofOfPossession(key)
 	require.NoError(t, err)
 	return &lcommon.LeiosKey{PublicKey: pub, PossessionProof: proof}
+}
+
+func testUncompressedLeiosKey(
+	t *testing.T,
+	scalar byte,
+) *lcommon.LeiosKey {
+	t.Helper()
+	key := testSigningKey(t, scalar)
+	compressed := key.PublicKeyBytes()
+	compressedProof, err := signWithDST(key, compressed, LeiosPoPDST)
+	require.NoError(t, err)
+	var proof bls12381.G1Affine
+	n, err := proof.SetBytes(compressedProof)
+	require.NoError(t, err)
+	require.Equal(t, len(compressedProof), n)
+	publicKey := key.PublicKey().RawBytes()
+	possessionProof := proof.RawBytes()
+	return &lcommon.LeiosKey{
+		PublicKey:       publicKey[:],
+		PossessionProof: possessionProof[:],
+	}
 }
 
 func TestVerifyLeiosKeyProofOfPossession(t *testing.T) {
 	t.Parallel()
 
 	require.NoError(t, VerifyLeiosKeyProofOfPossession(testLeiosKey(t, 7)))
+	if err := VerifyLeiosKeyProofOfPossession(
+		testUncompressedLeiosKey(t, 8),
+	); err != nil {
+		t.Fatalf("uncompressed Leios key was rejected: %v", err)
+	}
+}
+
+func TestVerifyLeiosKeyProofOfPossessionRejectsTrailingBytes(t *testing.T) {
+	t.Parallel()
+
+	compressed := testLeiosKey(t, 7)
+	uncompressed := testUncompressedLeiosKey(t, 7)
+	t.Run("public key", func(t *testing.T) {
+		padded := &lcommon.LeiosKey{
+			PublicKey: make(
+				[]byte,
+				lcommon.LeiosBlsUncompressedPublicKeySize,
+			),
+			PossessionProof: uncompressed.PossessionProof,
+		}
+		copy(padded.PublicKey, compressed.PublicKey)
+		err := VerifyLeiosKeyProofOfPossession(padded)
+		if err == nil {
+			t.Fatal("padded compressed public key was accepted")
+		}
+		if !strings.Contains(err.Error(), "public key has 96 trailing bytes") {
+			t.Fatalf("unexpected public-key rejection: %v", err)
+		}
+	})
+	t.Run("proof", func(t *testing.T) {
+		padded := &lcommon.LeiosKey{
+			PublicKey: uncompressed.PublicKey,
+			PossessionProof: make(
+				[]byte,
+				lcommon.LeiosBlsUncompressedPossessionProofSize,
+			),
+		}
+		copy(padded.PossessionProof, compressed.PossessionProof)
+		err := VerifyLeiosKeyProofOfPossession(padded)
+		if err == nil {
+			t.Fatal("padded compressed possession proof was accepted")
+		}
+		if !strings.Contains(
+			err.Error(),
+			"proof of possession has 48 trailing bytes",
+		) {
+			t.Fatalf("unexpected proof rejection: %v", err)
+		}
+	})
 }
 
 func TestVerifyLeiosKeyProofOfPossessionNil(t *testing.T) {

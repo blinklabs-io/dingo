@@ -20,6 +20,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/internal/utxoset"
@@ -43,17 +44,30 @@ func loadSlotThree(target utxoset.ReimportTarget) (ocommon.Point, error) {
 	return point, target.Set.FinishImport()
 }
 
-func openScratchTestSet(t *testing.T) (*utxoset.Set, string) {
+func commitSlotThree(
+	ctx context.Context,
+	_ ocommon.Point,
+	target utxoset.ReimportTarget,
+) (ocommon.Point, error) {
+	point, err := loadSlotThree(target)
+	if err != nil {
+		return ocommon.Point{}, err
+	}
+	return point, target.Commit(ctx, point)
+}
+
+func openScratchTestSet(t *testing.T) (*utxoset.Set, utxoset.Config) {
 	t.Helper()
-	dir := filepath.Join(t.TempDir(), "set")
-	set, err := utxoset.Open(utxoset.Config{
-		Dir: dir, CheckpointDir: filepath.Join(t.TempDir(), "checkpoints"),
+	cfg := utxoset.Config{
+		Dir:            filepath.Join(t.TempDir(), "set"),
+		CheckpointDir:  filepath.Join(t.TempDir(), "checkpoints"),
 		CheckpointKeep: 2,
-	})
+	}
+	set, err := utxoset.Open(cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = set.Close() })
 	applyRange(t, set, 1, 8)
-	return set, dir
+	return set, cfg
 }
 
 // TestReimportLoadsACopyAndLeavesTheLiveSetUntouchedUntilCommit requires a
@@ -108,7 +122,7 @@ func TestReimportLoadsACopyAndLeavesTheLiveSetUntouchedUntilCommit(t *testing.T)
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			set, dir := openScratchTestSet(t)
+			set, cfg := openScratchTestSet(t)
 			set.SetScratchReimporter(tc.run)
 
 			_, err := set.Reimport(t.Context(), slotPoint(8))
@@ -125,7 +139,7 @@ func TestReimportLoadsACopyAndLeavesTheLiveSetUntouchedUntilCommit(t *testing.T)
 			n, err := set.Count()
 			require.NoError(t, err)
 			require.Equal(t, tc.wantTip, n)
-			_, statErr := os.Stat(dir + "-reimport")
+			_, statErr := os.Stat(cfg.Dir + "-reimport")
 			require.ErrorIs(t, statErr, os.ErrNotExist, "the copy must be removed")
 		})
 	}
@@ -142,15 +156,7 @@ func TestReimportSwapSurvivesCheckpointRotation(t *testing.T) {
 	applyRange(t, set, 9, 10)
 	_, err = set.WriteCheckpoint(t.Context())
 	require.NoError(t, err)
-	set.SetScratchReimporter(func(
-		ctx context.Context, _ ocommon.Point, target utxoset.ReimportTarget,
-	) (ocommon.Point, error) {
-		point, err := loadSlotThree(target)
-		if err != nil {
-			return ocommon.Point{}, err
-		}
-		return point, target.Commit(ctx, point)
-	})
+	set.SetScratchReimporter(commitSlotThree)
 
 	_, err = set.Reimport(t.Context(), slotPoint(10))
 	require.NoError(t, err)
@@ -172,8 +178,7 @@ func TestReimportSwapSurvivesCheckpointRotation(t *testing.T) {
 // store the live set can no longer be rolled back against.
 func TestReimportRefusedBeforeImportWhenDiskIsShort(t *testing.T) {
 	t.Parallel()
-	set, _ := openScratchTestSet(t)
-	set.SetAvailableDiskForTest(func(string) (uint64, error) { return 0, nil })
+	set, cfg := openScratchTestSet(t)
 	called := false
 	set.SetScratchReimporter(func(
 		context.Context, ocommon.Point, utxoset.ReimportTarget,
@@ -182,10 +187,11 @@ func TestReimportRefusedBeforeImportWhenDiskIsShort(t *testing.T) {
 		return ocommon.Point{}, nil
 	})
 
-	_, err := set.Reimport(t.Context(), slotPoint(8))
-
-	require.ErrorIs(t, err, utxoset.ErrCheckpointNoSpace)
-	require.False(t, called, "the import ran before the space check")
+	withLargeBadgerDataEstimate(t, cfg.Dir, func() {
+		_, err := set.Reimport(t.Context(), slotPoint(8))
+		require.False(t, called, "the import ran before the space check")
+		require.ErrorIs(t, err, utxoset.ErrCheckpointNoSpace)
+	})
 }
 
 // TestReimportRefusesAScratchSetItCannotCopyTheLiveSetInto requires a
@@ -211,30 +217,67 @@ func TestReimportRefusesAScratchSetItCannotCopyTheLiveSetInto(t *testing.T) {
 	require.False(t, called, "the import ran against an empty copy")
 }
 
+// restoreContext observes Badger's cancellation check before it loads the
+// backup. The marker distinguishes the live restore from making the copy.
+type restoreContext struct {
+	context.Context
+	markerPath string
+	observe    func()
+	once       sync.Once
+}
+
+func (c *restoreContext) Err() error {
+	if _, err := os.Stat(c.markerPath); err == nil {
+		c.once.Do(c.observe)
+	}
+	return c.Context.Err()
+}
+
 // TestReimportSwapExcludesLiveCheckpointWrites requires the swap to hold the
 // live set's checkpoint writers out from before it writes the imported set's
 // checkpoint until it has restored it, so a live write cannot prune the
 // older checkpoint it is about to read.
 func TestReimportSwapExcludesLiveCheckpointWrites(t *testing.T) {
 	t.Parallel()
-	set, _ := openScratchTestSet(t)
+	set, cfg := openScratchTestSet(t)
+	set.SetScratchReimporter(commitSlotThree)
 	busy := false
-	set.SetAfterSwapCheckpointForTest(func() {
-		busy = set.CheckpointWriteBusyForTest()
-	})
-	set.SetScratchReimporter(func(
-		ctx context.Context, _ ocommon.Point, target utxoset.ReimportTarget,
-	) (ocommon.Point, error) {
-		point, err := loadSlotThree(target)
-		if err != nil {
-			return ocommon.Point{}, err
-		}
-		return point, target.Commit(ctx, point)
-	})
-
-	_, err := set.Reimport(t.Context(), slotPoint(8))
+	ctx := &restoreContext{
+		Context:    t.Context(),
+		markerPath: filepath.Join(cfg.CheckpointDir, "restore-pending.json"),
+		observe:    func() { busy = set.CheckpointWriteBusyForTest() },
+	}
+	_, err := set.Reimport(ctx, slotPoint(8))
 
 	require.NoError(t, err)
-	require.True(t, busy, "a live checkpoint write could run between the imported set's checkpoint and its restore")
+	require.True(t, busy, "a live checkpoint write could run during the restore")
 	require.False(t, set.CheckpointWriteBusyForTest(), "the swap releases the writers")
+}
+
+func TestReimportInterruptedRestoreFinishesOnReopen(t *testing.T) {
+	t.Parallel()
+	set, cfg := openScratchTestSet(t)
+	set.SetScratchReimporter(commitSlotThree)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	markerPath := filepath.Join(cfg.CheckpointDir, "restore-pending.json")
+
+	_, err := set.Reimport(&restoreContext{
+		Context: ctx, markerPath: markerPath, observe: cancel,
+	}, slotPoint(8))
+
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorContains(t, err, "load checkpoint")
+	require.FileExists(t, markerPath)
+	_, hasTip, err := set.Tip()
+	require.NoError(t, err)
+	require.False(t, hasTip, "the live set was cleared before loading")
+	require.NoError(t, set.Close())
+
+	reopened, err := utxoset.Open(cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = reopened.Close() })
+	require.NoError(t, reopened.FinishRestore(t.Context()))
+	requireSetAt(t, reopened, 3)
+	require.NoFileExists(t, markerPath)
 }

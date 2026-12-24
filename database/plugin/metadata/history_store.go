@@ -87,6 +87,35 @@ type HistoryStore interface {
 		txn types.Txn,
 	) ([]models.EpochStakeRow, int, error)
 
+	// GetEpochStakeSet identifies the stake rows stored for the snapshot
+	// labelled epoch. The bool is false when none are stored.
+	GetEpochStakeSet(
+		epoch uint64,
+		txn types.Txn,
+	) (models.EpochStakeSet, bool, error)
+
+	// GetEpochStakeSliceStarts returns the first-ranked row of each slice of
+	// every pool's rows of the snapshot labelled epoch, in rank order. The
+	// rank sorts rows by credential tag descending, then staking key, then
+	// pool key hash; GetEpochStakes lists each slice of that rank in reverse,
+	// so a start is the last row of its slice in a page.
+	GetEpochStakeSliceStarts(
+		epoch uint64,
+		txn types.Txn,
+	) ([]models.EpochStakeKey, error)
+
+	// GetPoolEpochStakesInSlices returns the page GetEpochStakes returns for
+	// a non-empty poolKeyHash, reading only that pool's rows. starts must be
+	// what GetEpochStakeSliceStarts returns for the same stored rows.
+	GetPoolEpochStakesInSlices(
+		epoch uint64,
+		poolKeyHash []byte,
+		starts []models.EpochStakeKey,
+		limit int,
+		offset int,
+		txn types.Txn,
+	) ([]models.EpochStakeRow, int, error)
+
 	// GetRetiredPoolsPage pages the pools whose latest certificate is an
 	// uncancelled retirement that took effect at or before currentEpoch,
 	// ordered by retirement epoch then announcement position, along with
@@ -164,8 +193,9 @@ type HistoryStore interface {
 	) ([]models.AccountMIRRow, int, error)
 
 	// GetAccountAssetBalances returns the native assets held by the live
-	// UTxOs of a credential, one entry per asset ordered by policy then
-	// name, along with the number of distinct assets. It returns
+	// UTxOs of a credential, one entry per asset ordered by the earliest
+	// live output holding it (by the latest for desc), then policy and name,
+	// along with the number of distinct assets. It returns
 	// models.ErrAccountAggregateLimit when the credential holds more than
 	// limits allows.
 	GetAccountAssetBalances(

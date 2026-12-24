@@ -25,7 +25,6 @@ import (
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/models"
-	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	olocalstatequery "github.com/blinklabs-io/gouroboros/protocol/localstatequery"
 )
@@ -77,23 +76,16 @@ func appendCborHead(dst []byte, major byte, value uint64) []byte {
 
 func encodeUtxoWholeResult(
 	ctx context.Context,
-	utxos map[olocalstatequery.UtxoId]ledger.TransactionOutput,
+	utxos map[olocalstatequery.UtxoId][]byte,
 ) ([]byte, error) {
 	entries := make([]encodedUtxoWholeEntry, 0, len(utxos))
-	for id, txOut := range utxos {
+	for id, value := range utxos {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		key, err := id.MarshalCBOR()
 		if err != nil {
 			return nil, fmt.Errorf("encode whole UTxO key: %w", err)
-		}
-		value := txOut.Cbor()
-		if len(value) == 0 {
-			value, err = cbor.Encode(txOut)
-			if err != nil {
-				return nil, fmt.Errorf("encode whole UTxO output: %w", err)
-			}
 		}
 		entries = append(entries, encodedUtxoWholeEntry{key: key, value: value})
 	}
@@ -106,14 +98,23 @@ func encodeUtxoWholeResult(
 		return bytes.Compare(entries[i].key, entries[j].key) < 0
 	})
 
+	// The ledger's encodeMap writes more than 23 entries indefinite-length.
+	indefinite := len(entries) > ledgerLengthThreshold
 	encoded := appendCborHead(nil, 4, 1)
-	encoded = appendCborHead(encoded, 5, uint64(len(entries)))
+	if indefinite {
+		encoded = append(encoded, 0xbf)
+	} else {
+		encoded = appendCborHead(encoded, 5, uint64(len(entries)))
+	}
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		encoded = append(encoded, entry.key...)
 		encoded = append(encoded, entry.value...)
+	}
+	if indefinite {
+		encoded = append(encoded, 0xff)
 	}
 	return encoded, nil
 }
@@ -194,12 +195,12 @@ func (ls *LedgerState) acquireUtxoWholeAdmission(
 // that swaps it.
 var decodeUtxoWholeCborFunc = decodeUtxoWholeCbor
 
-// decodeUtxoWholeCbor decodes one UTxO's CBOR into GetUTxOWhole's reply
-// shape.
+// decodeUtxoWholeCbor decodes one UTxO's CBOR and returns the output as the
+// ledger serializes it in GetUTxOWhole's reply.
 func decodeUtxoWholeCbor(
 	ref database.UtxoRef,
 	cbor []byte,
-) (ledger.TransactionOutput, error) {
+) ([]byte, error) {
 	txOut, err := ledger.NewTransactionOutputFromCbor(cbor)
 	if err != nil {
 		// hex.EncodeToString rather than a %x-formatted slice of TxId: a
@@ -213,7 +214,16 @@ func decodeUtxoWholeCbor(
 			err,
 		)
 	}
-	return localStateQueryTransactionOutput(txOut), nil
+	encoded, err := encodeLedgerTransactionOutput(txOut)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"encode utxo %s#%d: %w",
+			hex.EncodeToString(ref.TxId[:]),
+			ref.OutputIdx,
+			err,
+		)
+	}
+	return encoded, nil
 }
 
 // liveUtxoWhole decodes and encodes the GetUTxOWhole reply for the outputs
@@ -232,7 +242,9 @@ func liveUtxoWhole(
 			)
 		}
 	}()
-	ret := make(map[olocalstatequery.UtxoId]ledger.TransactionOutput)
+	// Only each output's encoding is kept, not its decoded form, so the
+	// reply under construction holds one copy of every output.
+	ret := make(map[olocalstatequery.UtxoId][]byte)
 	err := each(func(u *models.Utxo) error {
 		if err := ctx.Err(); err != nil {
 			return err

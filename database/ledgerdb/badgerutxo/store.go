@@ -32,12 +32,14 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/rand/v2"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
 
 	"github.com/blinklabs-io/dingo/database/internal/badgermem"
+	"github.com/blinklabs-io/dingo/database/internal/dirlock"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/dgraph-io/badger/v4"
 )
@@ -88,9 +90,6 @@ type Store struct {
 	agg Aggregator
 	// indexer derives the output index rows; nil keeps no index.
 	indexer Indexer
-	// afterIndexBatch observes the output index build between its
-	// transactions; an error stops it there. Only tests set it.
-	afterIndexBatch func(done int) error
 	// snap is set on a store returned by Snapshot: every read goes through
 	// its transaction and every write is refused.
 	snap *snapshot
@@ -100,30 +99,42 @@ type Store struct {
 	// gate keeps a read transaction from beginning while a chunked batch is
 	// part written; see applyChunked.
 	gate sync.RWMutex
-	// budgetEntries, budgetBytes and afterChunk replace Badger's limits and
-	// observe a chunked batch between transactions. Only tests set them.
-	budgetEntries, budgetBytes int64
-	afterChunk                 func(done int) error
-	// afterRollbackStep observes a rollback between its transactions; see
-	// Rollback. Only tests set it.
-	afterRollbackStep func(done int) error
-	// afterBootstrapFlush runs between a bootstrap's contents and its tip;
-	// an error stops the bootstrap there. Only tests set it.
-	afterBootstrapFlush func() error
+	// onReadBlocked runs when a read has to wait on gate. Only tests set it.
+	onReadBlocked func()
+	// txIndexBackfillMu serializes transaction-index backfill merges and a
+	// lineage reset, whose DropPrefix must not race a historical merge.
+	txIndexBackfillMu sync.Mutex
+	// afterTxIndexBackfillOwnedScan observes a reset after its ownership scan
+	// and before its deletion transaction. Only tests set it.
+	afterTxIndexBackfillOwnedScan func()
+	// late tells a write below an earlier prune from one at the tip; see
+	// lateslot.go.
+	late lateState
 	// loadsRefused is set by RefuseLoads.
 	loadsRefused atomic.Bool
 	// rangeRowsVisited counts the rows and index entries the range, prefix,
 	// and added-row readers stepped over.
 	rangeRowsVisited atomic.Uint64
+	// restoredKeysOrdered counts the restored rows put in key order for a
+	// read as of a slot, so tests can bound the ordering work.
+	restoredKeysOrdered atomic.Uint64
+	// journalEntriesVisited counts the state journal entries the readers of
+	// rows as of a past slot stepped over.
+	journalEntriesVisited atomic.Uint64
 	// retention is the window the layout migration prunes to.
 	retention Retention
-	// migrationHook observes the layout migration between its steps; an error
-	// stops it there. Only tests set it.
-	migrationHook func(step string) error
 	// memTableSize replaces Badger's memtable size when positive.
 	memTableSize int64
 	// blockCacheSize replaces Badger's block cache size when positive.
 	blockCacheSize int64
+	// stakeCodec names the credential of a stake sum; see
+	// WithStakeKeyCodec.
+	stakeCodec StakeKeyCodec
+	// log receives the progress of long rebuilds; nil discards it.
+	log *slog.Logger
+	// retryNotify observes the retry of an open that met an empty memtable.
+	// Only tests set it.
+	retryNotify badgermem.Notify
 }
 
 // ErrLoadsRefused reports a family load refused by RefuseLoads.
@@ -153,7 +164,12 @@ func Open(dir string, options ...Option) (*Store, error) {
 	if s.blockCacheSize > 0 {
 		opts = opts.WithBlockCacheSize(s.blockCacheSize)
 	}
-	db, _, err := badgermem.Open(opts)
+	if s.memTableSize > 0 {
+		if err := recoverMemTables(opts, s.retryNotify, s.logger()); err != nil {
+			return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
+		}
+	}
+	db, _, err := badgermem.OpenNotify(opts, s.retryNotify)
 	if err != nil {
 		return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
 	}
@@ -174,16 +190,50 @@ func Open(dir string, options ...Option) (*Store, error) {
 		}
 		return txn.Set(formatKey, []byte{formatVersion})
 	}); err != nil {
-		_ = db.Close()
+		_ = closeDB(db, s.logger())
 		return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
 	}
+	// Before anything reads the journal families: a reclaim that stopped
+	// part way left keys in them that are not rows.
+	if err := s.reclaimPruned(); err != nil {
+		_ = closeDB(db, s.logger())
+		return nil, fmt.Errorf("badgerutxo: reclaim %s: %w", dir, err)
+	}
 	if err := s.ensureAddressIndex(); err != nil {
-		_ = db.Close()
+		_ = closeDB(db, s.logger())
 		return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
 	}
 	if err := s.migrateLayout(); err != nil {
-		_ = db.Close()
+		_ = closeDB(db, s.logger())
 		return nil, fmt.Errorf("badgerutxo: migrate %s: %w", dir, err)
+	}
+	// A store that cannot maintain the DRep power rows must not leave rows
+	// that a later writer would let go stale. A partial bootstrap holds none.
+	if partial, err := s.BootstrapIncomplete(); err != nil {
+		_ = closeDB(db, s.logger())
+		return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
+	} else if partial {
+		return s, nil
+	}
+	if !s.powerEnabled() {
+		if err := s.invalidateDRepPower(); err != nil {
+			_ = closeDB(db, s.logger())
+			return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
+		}
+		if err := s.InvalidatePoolStake(); err != nil {
+			_ = closeDB(db, s.logger())
+			return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
+		}
+	} else if err := s.EnsureDRepPower(); err != nil {
+		_ = closeDB(db, s.logger())
+		return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
+	} else if err := s.EnsurePoolStake(); err != nil {
+		_ = closeDB(db, s.logger())
+		return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
+	}
+	if err := s.EnsureSpanIndex(); err != nil {
+		_ = closeDB(db, s.logger())
+		return nil, fmt.Errorf("badgerutxo: open %s: %w", dir, err)
 	}
 	return s, nil
 }
@@ -241,12 +291,43 @@ func (s *Store) DataBytes() int64 {
 
 // Close closes the store. Closing a Snapshot releases the snapshot and
 // leaves the database open.
+//
+// Closing the database waits up to dirlock.ReleaseTimeout for its directory
+// lock to be released, even when the close fails, so that an in-process
+// reopen is not refused by a lock a forked child inherited. The wait is
+// best-effort: a lock still held after the timeout is logged rather than
+// returned as an error, and the next Open of the directory then fails with
+// Badger's lock error. See closeDB.
 func (s *Store) Close() error {
 	if s.snap != nil {
 		s.snap.release()
 		return nil
 	}
-	return s.db.Close()
+	return closeDB(s.db, s.logger())
+}
+
+// closeDB closes db and waits until its directory lock is free. Badger
+// releases that lock by closing its descriptor, and a child forked while the
+// descriptor was open keeps the lock until its exec completes. A lock still
+// held after dirlock.ReleaseTimeout is logged and left for the next Open to
+// report.
+//
+// The wait runs even when DB.Close fails: Badger closes its lock descriptor
+// even when another step of the close fails, so a close error does not mean
+// the lock is still Badger's.
+func closeDB(db *badger.DB, log *slog.Logger) error {
+	dir := db.Opts().Dir
+	err := db.Close()
+
+	if !dirlock.WaitRelease(dir, dirlock.ReleaseTimeout) {
+		log.Warn(
+			"badger directory lock still held after close",
+			"dir", dir,
+			"waited", dirlock.ReleaseTimeout,
+		)
+	}
+
+	return err
 }
 
 func utxoKey(r Ref) []byte {
@@ -427,11 +508,6 @@ func (s *Store) bootstrap(
 	if err := wb.Flush(); err != nil {
 		return fmt.Errorf("badgerutxo: bootstrap flush: %w", err)
 	}
-	if s.afterBootstrapFlush != nil {
-		if err := s.afterBootstrapFlush(); err != nil {
-			return err
-		}
-	}
 	return s.updateRaw(func(txn *badger.Txn) error {
 		if err := writeCount(txn, n); err != nil {
 			return err
@@ -478,13 +554,16 @@ func (s *Store) Apply(
 	)
 }
 
-// ApplyBatch applies changes in order in one transaction, so a reader or a
-// crash sees all of them or none, and records tip when it is not nil. The
-// transaction also writes a journal record per point the changes belong to,
-// holding every touched output's state before that point's changes, which
-// Rollback restores. A tip past the last change's point gets a record of its
-// own. It reports, but still applies past, removed outputs that are not live
-// and added outputs that already are.
+// ApplyBatch applies changes in order and records tip when it is not nil. A
+// reader sees all of them or none, and so, through the failure mark and the
+// startup rewind, does a crash: changes more than one Badger transaction
+// takes, even one block's, are written in several (see ApplyLedgerBatch).
+// The writes include a journal record per point the changes belong to, or
+// per part of a point written in parts, holding every touched output's state
+// before those changes, which Rollback restores. A tip past the last
+// change's point gets a record of its own. It reports, but still applies
+// past, removed outputs that are not live and added outputs that already
+// are.
 func (s *Store) ApplyBatch(
 	tip *ocommon.Point,
 	changes []Change,
@@ -536,19 +615,28 @@ type LedgerBatch struct {
 	// RewardBlocks are changes to the reward block rows, in order, after
 	// Rows.
 	RewardBlocks []RewardBlockOp
+	// StakeCapture are changes to the stake capture record, applied in order
+	// once the rest of the batch has committed.
+	StakeCapture []StakeCaptureOp
 }
 
 // ApplyLedgerBatch is ApplyBatch for a whole ledger commit: the nonces are
 // written with the UTxO changes. The nonce prune is not: after any
 // RowPut.WipePrefix delete, the non-checkpoint nonces before
 // PruneNoncesBefore are deleted in transactions of their own, ahead of the
-// UTxO changes and the tip. An error before the first UTxO transaction
-// leaves the prune committed and the tip and UTxOs unchanged; the next prune
-// deletes any nonces it left. An error after a UTxO transaction has
-// committed leaves the tip unchanged and, for a batch with a tip, changes or
-// slotted rows, a failure mark from which startup rewinds the partial
-// changes. A rollback deletes the nonces above the point
-// it restores, so nonces need no journal.
+// UTxO changes and the tip. A rollback deletes the nonces above the point it
+// restores, so nonces need no journal.
+//
+// A batch too big for one Badger transaction is written in several. The
+// first sets a failure mark and the last writes the tip and clears the mark,
+// so the tip moves only once every change is in. An error before the first
+// UTxO transaction leaves the prune committed and the tip and UTxOs
+// unchanged; the next prune deletes any nonces it left. A stop after a UTxO
+// transaction has committed leaves the tip unchanged and, for a batch with a
+// tip, changes or slotted rows, the mark, whose startup rewind undoes the
+// journal records past the tip. A block whose changes alone are too big is
+// written in parts, each with its own record; Rollback undoes such a block
+// under its pending mark.
 func (s *Store) ApplyLedgerBatch(
 	tip *ocommon.Point,
 	batch LedgerBatch,
@@ -565,8 +653,12 @@ func (s *Store) ApplyLedgerBatch(
 	changes := batch.Changes
 	var res ApplyResult
 	var pending bool
+	var startSeq uint64
 	if err := s.view(func(txn *badger.Txn) error {
 		var err error
+		if startSeq, err = readJournalSeq(txn); err != nil {
+			return err
+		}
 		_, pending, err = readPendingRollback(txn)
 		return err
 	}); err != nil {
@@ -622,6 +714,13 @@ func (s *Store) ApplyLedgerBatch(
 		return ApplyResult{}, fmt.Errorf(
 			"badgerutxo: apply %d changes at slot %d: %w",
 			len(changes), slot, err,
+		)
+	}
+	if err := s.applyStakeCapture(
+		batch.StakeCapture, startSeq, batch.DeleteNoncesAfter != nil,
+	); err != nil {
+		return ApplyResult{}, fmt.Errorf(
+			"badgerutxo: apply stake capture: %w", err,
 		)
 	}
 	return res, nil
@@ -747,7 +846,7 @@ func (s *Store) applyLedgerTxn(
 	// tip before it is the previous record's point.
 	startRecord := func(point ocommon.Point) error {
 		if open {
-			if err := appendJournal(txn, rec); err != nil {
+			if err := s.appendUndoable(txn, rec); err != nil {
 				return err
 			}
 			rec = journalRecord{
@@ -854,7 +953,7 @@ func (s *Store) applyLedgerTxn(
 		}
 	}
 	if open {
-		if err := appendJournal(txn, rec); err != nil {
+		if err := s.appendUndoable(txn, rec); err != nil {
 			return err
 		}
 		chain.last, chain.has, chain.baseline = segment, true, baseline

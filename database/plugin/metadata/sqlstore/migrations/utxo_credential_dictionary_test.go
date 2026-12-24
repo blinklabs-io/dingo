@@ -26,7 +26,7 @@ import (
 )
 
 // utxoCredentialDictionaryVersion is the migration's 1-based position in the registry.
-const utxoCredentialDictionaryVersion = 83
+var utxoCredentialDictionaryVersion = registryPosition("utxo-credential-dictionary")
 
 // legacyCredentialUtxo is one by-value utxo row of the schema before the
 // credential dictionary.
@@ -73,12 +73,18 @@ func credentialDictionaryDB(
 		require.NoError(t, err)
 		_, err = db.Exec(`
 INSERT INTO utxo (id, tx_id, output_idx, payment_key, staking_key,
-                  credential_tag, datum_hash, added_slot, deleted_slot,
-                  amount, payment_script)
-VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, '5', ?)`,
+                  credential_tag, datum_hash, added_slot, amount,
+                  payment_script)
+VALUES (?, ?, 0, ?, ?, ?, ?, ?, '5', ?)`,
 			row.ID, row.ID, row.Payment, row.Staking, row.Tag, row.Datum,
-			row.ID*10, row.DeletedAt, row.Tag == 1)
+			row.ID*10, row.Tag == 1)
 		require.NoError(t, err)
+		if row.DeletedAt != 0 {
+			_, err = db.Exec(
+				`INSERT INTO utxo_spend (utxo_id, slot) VALUES (?, ?)`,
+				row.ID, row.DeletedAt)
+			require.NoError(t, err)
+		}
 		// Rows that reference utxo(id) must survive the rebuild.
 		address := []byte(fmt.Sprintf("addr_%d", row.ID))
 		_, err = db.Exec(`INSERT INTO address (address) VALUES (?)`, address)
@@ -225,9 +231,9 @@ SELECT COUNT(*) FROM (SELECT hash FROM credential GROUP BY hash HAVING COUNT(*) 
 
 			require.Equal(t, []string{
 				"id", "tx_id", "output_idx", "collateral_return_for_tx_id",
-				"spent_at_tx_id", "payment_key_id", "staking_key_id",
-				"credential_tag", "datum_id", "amount", "payment_script",
-				"added_slot", "deleted_slot",
+				"payment_key_id", "staking_key_id", "credential_tag",
+				"datum_id", "amount", "payment_script", "added_slot",
+				"created_slot", "created_block_index", "cbor_offset",
 			}, tableColumns(t, db, "utxo"))
 			require.Equal(t, []string{
 				"id", "payment_key_id", "payment_script", "staking_key_id",
@@ -241,7 +247,8 @@ SELECT COUNT(*) FROM (SELECT hash FROM credential GROUP BY hash HAVING COUNT(*) 
 					script                  bool
 				)
 				require.NoError(t, db.QueryRow(`
-SELECT pc.hash, sc.hash, d.hash, u.credential_tag, u.deleted_slot,
+SELECT pc.hash, sc.hash, d.hash, u.credential_tag,
+       COALESCE((SELECT s.slot FROM utxo_spend s WHERE s.utxo_id = u.id), 0),
        u.added_slot, u.payment_script
 FROM utxo u
 LEFT JOIN credential pc ON pc.id = u.payment_key_id
@@ -283,17 +290,15 @@ WHERE a.id = ?`, want.ID).Scan(&payment, &staking))
 			require.Equal(t, []string{
 				"idx_utxo_added_slot",
 				"idx_utxo_collateral_return_for_tx_id",
-				"idx_utxo_deleted_payment_script",
-				"idx_utxo_deleted_staking_amount",
-				"idx_utxo_live_datum_hash",
+				"idx_utxo_created_position",
+				"idx_utxo_datum_hash",
 				"idx_utxo_payment_key",
-				"idx_utxo_spent_at_tx_id",
-				"idx_utxo_staking_deleted_amount",
+				"idx_utxo_staking_amount",
 				"idx_utxo_staking_key",
 				"idx_utxo_tx_id_output_idx",
 			}, tableIndexes(t, db, "utxo"))
 			require.Equal(t, []string{
-				"idx_addr_tx_payment",
+				"idx_addr_tx_payment_position",
 				"idx_addr_tx_stake_position",
 				"idx_address_transaction_slot",
 				"idx_address_transaction_transaction_id",
@@ -396,10 +401,11 @@ func TestUtxoCredentialDictionaryRefusesAnInconsistentCopy(t *testing.T) {
 	_, err := db.Exec(`
 CREATE TABLE utxo_dictionary (id integer PRIMARY KEY AUTOINCREMENT,
  tx_id integer NOT NULL, output_idx integer NOT NULL,
- collateral_return_for_tx_id integer, spent_at_tx_id integer,
+ collateral_return_for_tx_id integer,
  payment_key_id integer, staking_key_id integer,
  credential_tag integer NOT NULL DEFAULT 0, datum_id integer, amount text,
- payment_script numeric, added_slot integer, deleted_slot integer)`)
+ payment_script numeric, added_slot integer, created_slot integer,
+ created_block_index integer, cbor_offset blob)`)
 	require.NoError(t, err)
 	_, err = db.Exec(`
 INSERT INTO utxo_dictionary (id, tx_id, output_idx) VALUES (999, 999, 0)`)

@@ -37,9 +37,9 @@ import (
 func TestChainsyncEagernessRecoveryAuthenticatesAndBindsSession(t *testing.T) {
 	t.Parallel()
 	f := newPatienceRollForwardFixture(t, false)
-	f.o.chainSelectionShouldVerifyHeaderCrypto = func(ocommon.Point) bool { return true }
+	testHeaderCrypto(f.o).shouldVerify = func(ocommon.Point) bool { return true }
 	var verified atomic.Int64
-	f.o.chainSelectionVerifyHeaderCrypto = func(ouroboros.ConnectionId, gledger.BlockHeader) (uint64, error) {
+	testHeaderCrypto(f.o).verify = func(ouroboros.ConnectionId, gledger.BlockHeader) (uint64, error) {
 		verified.Add(1)
 		return 42, nil
 	}
@@ -136,9 +136,9 @@ func TestChainsyncEagernessRecoveryRefreshesProofWhileHeld(t *testing.T) {
 		ochainsync.Tip{Point: path[432].Point, BlockNumber: 7642},
 	)
 	require.EqualValues(t, 7642, selector.EagernessLimit().BlockNumber)
-	f.o.chainSelectionShouldVerifyHeaderCrypto = func(ocommon.Point) bool { return true }
+	testHeaderCrypto(f.o).shouldVerify = func(ocommon.Point) bool { return true }
 	var verifications atomic.Int64
-	f.o.chainSelectionVerifyHeaderCrypto = func(ouroboros.ConnectionId, gledger.BlockHeader) (uint64, error) {
+	testHeaderCrypto(f.o).verify = func(ouroboros.ConnectionId, gledger.BlockHeader) (uint64, error) {
 		verifications.Add(1)
 		return generation.Load(), nil
 	}
@@ -153,7 +153,7 @@ func TestChainsyncEagernessRecoveryRefreshesProofWhileHeld(t *testing.T) {
 		attempts.Add(1)
 		anchor, _, needed := selector.EagernessDeliveryRepair(update)
 		if needed {
-			verifiedGeneration, err := f.o.chainSelectionVerifyHeaderCrypto(update.ConnectionId, h)
+			verifiedGeneration, err := testHeaderCrypto(f.o).verify(update.ConnectionId, h)
 			require.NoError(t, err)
 			selector.RecordVerifiedEagernessPath(
 				update,
@@ -245,7 +245,7 @@ func TestChainsyncEagernessRecoveryRefreshesObserverBeforeAuthentication(
 ) {
 	t.Parallel()
 	f := newPatienceRollForwardFixture(t, false)
-	f.o.chainSelectionShouldVerifyHeaderCrypto = func(ocommon.Point) bool { return true }
+	testHeaderCrypto(f.o).shouldVerify = func(ocommon.Point) bool { return true }
 	var generation atomic.Uint64
 	generation.Store(217)
 	selector := chainselection.NewChainSelector(
@@ -294,7 +294,7 @@ func TestChainsyncEagernessRecoveryRefreshesObserverBeforeAuthentication(
 	)
 	var pendingChecks atomic.Int64
 	withheld := transientContextErr(t)
-	f.o.chainSelectionVerifyHeaderCrypto = func(_ ouroboros.ConnectionId, h gledger.BlockHeader) (uint64, error) {
+	testHeaderCrypto(f.o).verify = func(_ ouroboros.ConnectionId, h gledger.BlockHeader) (uint64, error) {
 		if h.BlockNumber() != previous.BlockNumber() {
 			pendingChecks.Add(1)
 			return 0, withheld
@@ -398,12 +398,12 @@ func TestChainsyncEagernessRecoveryExcludesUnverifiedHeader(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			f := newPatienceRollForwardFixture(t, false)
-			f.o.chainSelectionShouldVerifyHeaderCrypto = func(ocommon.Point) bool { return true }
+			testHeaderCrypto(f.o).shouldVerify = func(ocommon.Point) bool { return true }
 			verifyErr := errors.New("bad vrf proof")
 			if name == "transient publication" {
 				verifyErr = transientContextErr(t)
 			}
-			f.o.chainSelectionVerifyHeaderCrypto = func(ouroboros.ConnectionId, gledger.BlockHeader) (uint64, error) {
+			testHeaderCrypto(f.o).verify = func(ouroboros.ConnectionId, gledger.BlockHeader) (uint64, error) {
 				return 0, verifyErr
 			}
 			recovered := false

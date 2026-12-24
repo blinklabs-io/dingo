@@ -20,6 +20,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"encoding/hex"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -54,7 +55,7 @@ func reviewSession(t *testing.T, server *mcp.Server) *mcp.ClientSession {
 
 func TestReviewRequestsAreLimited(t *testing.T) {
 	t.Parallel()
-	handler := SecurityMiddleware(
+	handler := newSecurityMiddleware(
 		0.001,
 		1,
 		nil,
@@ -62,6 +63,7 @@ func TestReviewRequestsAreLimited(t *testing.T) {
 			func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) },
 		),
 	)
+	t.Cleanup(handler.Close)
 	for _, want := range []int{http.StatusOK, http.StatusTooManyRequests} {
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, httptest.NewRequest("GET", "/mcp", nil))
@@ -118,11 +120,10 @@ func TestReviewStatusAndQuotedSchema(t *testing.T) {
 		`CREATE TABLE block_identity(id INTEGER PRIMARY KEY, hash BLOB); INSERT INTO block_identity VALUES (1,x'bb'); CREATE TABLE applied_transaction(slot INTEGER, hash BLOB, block_id INTEGER); INSERT INTO applied_transaction VALUES (42,x'aa',1); CREATE TABLE "catalog's probe"("quoted col" TEXT);`,
 	)
 	require.NoError(t, err)
-	server := mcp.NewServer(
-		&mcp.Implementation{Name: "test", Version: "1"},
-		nil,
+	server := newTestMCPServer(
+		t, DefaultProviderConfig(),
+		ProviderDependencies{SQLDB: db, Network: "preview"},
 	)
-	RegisterResources(server, db, nil, "preview")
 	cs := reviewSession(t, server)
 	result, err := cs.ReadResource(
 		t.Context(),
@@ -156,18 +157,24 @@ func TestReviewAssetSupplyAndLiveRows(t *testing.T) {
 	t.Parallel()
 	db := newSchemaDB(t)
 	policy := bytes.Repeat([]byte{1}, 28)
-	for i, deleted := range []any{0, 0, nil, 5} {
+	for i, spendSlot := range []int{0, 0, 7, 5} {
 		txID := testutil.InsertTransactionIdentity(
 			t, db, int64(i+1), bytes.Repeat([]byte{byte(i + 1)}, 32),
 		)
 		_, err := db.Exec(
-			"INSERT INTO utxo(id,tx_id,output_idx,payment_key_id,added_slot,deleted_slot) VALUES (?,?,0,?,100,?)",
+			"INSERT INTO utxo(id,tx_id,output_idx,payment_key_id,added_slot) VALUES (?,?,0,?,100)",
 			i+1,
 			txID,
 			testutil.CredentialID(t, db, policy),
-			deleted,
 		)
 		require.NoError(t, err)
+		if spendSlot != 0 {
+			_, err = db.Exec(
+				"INSERT INTO utxo_spend(utxo_id,slot) VALUES (?,?)",
+				i+1, spendSlot,
+			)
+			require.NoError(t, err)
+		}
 		testutil.InsertAssetHolding(
 			t, db, int64(i+1), policy, []byte("A"), "18446744073709551615",
 		)
@@ -299,11 +306,11 @@ func TestReviewEvaluationCancellationRetainsGate(t *testing.T) {
 		)
 		done <- err
 	}()
-	testutil.RequireReceive(t, entered, time.Second, "evaluation start")
+	testutil.RequireReceive(t, entered, testutil.AsyncWait, "evaluation start")
 	cancel()
 	require.ErrorIs(
 		t,
-		testutil.RequireReceive(t, done, time.Second, "canceled evaluation"),
+		testutil.RequireReceive(t, done, testutil.AsyncWait, "canceled evaluation"),
 		context.Canceled,
 	)
 	_, err := runBoundedEvaluation(
@@ -319,7 +326,7 @@ func TestReviewEvaluationCancellationRetainsGate(t *testing.T) {
 	testutil.WaitForCondition(
 		t,
 		func() bool { return len(gate) == 0 },
-		time.Second,
+		testutil.AsyncWait,
 		"evaluation gate release",
 	)
 }
@@ -348,7 +355,7 @@ func TestReviewStopDefersDatabaseCloseUntilStartCompletes(t *testing.T) {
 	testutil.WaitForCondition(
 		t,
 		func() bool { return db.Ping() != nil },
-		time.Second,
+		testutil.AsyncWait,
 		"owned DB closes after start settles",
 	)
 	require.ErrorContains(t, server.Start(t.Context()), "stopped")
@@ -485,7 +492,7 @@ func TestReviewResourceTimeout(t *testing.T) {
 	require.NoError(t, err)
 	defer conn.Close()
 	for _, uri := range []string{"dingo://node/status", "dingo://schema/tables", "dingo://schema/table/transaction"} {
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), testutil.AsyncWait)
 		_, err := cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: uri})
 		require.ErrorContains(t, err, "context deadline exceeded")
 		require.NoError(t, ctx.Err(), "server must enforce its own timeout")
@@ -498,7 +505,7 @@ func TestReviewPolicyOnlyPagination(t *testing.T) {
 	db := newSchemaDB(t)
 	_, err := db.Exec(
 		`INSERT INTO "transaction"(id,hash) VALUES(1,zeroblob(32));
- INSERT INTO utxo(id,tx_id,output_idx,payment_key_id,amount,deleted_slot) VALUES(1,1,0,NULL,'1',0);`,
+ INSERT INTO utxo(id,tx_id,output_idx,payment_key_id,amount) VALUES(1,1,0,NULL,'1');`,
 	)
 	require.NoError(t, err)
 	policy := make([]byte, 28)
@@ -557,7 +564,7 @@ func TestReviewEvaluationReceivesRequestCancellation(t *testing.T) {
 				select {
 				case <-evalCtx.Done():
 					observed <- evalCtx.Err()
-				case <-time.After(5 * time.Second):
+				case <-time.After(testutil.AsyncWait):
 					observed <- nil
 				}
 				return evaluationResult{}, evalCtx.Err()
@@ -565,41 +572,39 @@ func TestReviewEvaluationReceivesRequestCancellation(t *testing.T) {
 		)
 		done <- err
 	}()
-	testutil.RequireReceive(t, entered, time.Second, "evaluation start")
+	testutil.RequireReceive(t, entered, testutil.AsyncWait, "evaluation start")
 	cancel()
 	require.ErrorIs(
 		t,
-		testutil.RequireReceive(t, done, time.Second, "canceled evaluation"),
+		testutil.RequireReceive(t, done, testutil.AsyncWait, "canceled evaluation"),
 		context.Canceled,
 	)
 	require.ErrorIs(
 		t,
-		testutil.RequireReceive(t, observed, 10*time.Second, "evaluator cancellation"),
+		testutil.RequireReceive(t, observed, testutil.AsyncWait, "evaluator cancellation"),
 		context.Canceled,
 	)
 	testutil.WaitForCondition(
 		t,
 		func() bool { return len(gate) == 0 },
-		time.Second,
+		testutil.AsyncWait,
 		"evaluation gate release",
 	)
 }
 
+// deadlineObservingEvaluator reports the deadline of the context it is
+// given and fails the evaluation.
 type deadlineObservingEvaluator struct {
-	observed chan error
+	observed chan time.Time
 }
 
 func (e *deadlineObservingEvaluator) EvaluateTxContext(
 	ctx context.Context,
 	_ lcommon.Transaction,
 ) (uint64, lcommon.ExUnits, map[lcommon.RedeemerKey]lcommon.ExUnits, error) {
-	select {
-	case <-ctx.Done():
-		e.observed <- ctx.Err()
-	case <-time.After(5 * time.Second):
-		e.observed <- nil
-	}
-	return 0, lcommon.ExUnits{}, nil, ctx.Err()
+	deadline, _ := ctx.Deadline()
+	e.observed <- deadline
+	return 0, lcommon.ExUnits{}, nil, errors.New("evaluation observed")
 }
 
 func TestReviewEvaluateTxToolPassesQueryTimeoutToLedger(t *testing.T) {
@@ -608,8 +613,8 @@ func TestReviewEvaluateTxToolPassesQueryTimeoutToLedger(t *testing.T) {
 		&mcp.Implementation{Name: "test", Version: "1"},
 		nil,
 	)
-	evaluator := &deadlineObservingEvaluator{observed: make(chan error, 1)}
-	registerEvaluateTxTool(server, evaluator, 50*time.Millisecond)
+	evaluator := &deadlineObservingEvaluator{observed: make(chan time.Time, 1)}
+	registerEvaluateTxTool(server, evaluator, testutil.AsyncWait)
 	cs := reviewSession(t, server)
 	txHex := "84a700818258200c07395aed88bdddc6de0518d1462dd0ec7e52e1" +
 		"e3a53599f7cdb24dc80237f8010181a20058390073a817bb425cbe179af824529d96ce" +
@@ -623,17 +628,21 @@ func TestReviewEvaluateTxToolPassesQueryTimeoutToLedger(t *testing.T) {
 		"a928a064ff9f795110bdcb8ab05d2a7a023dd15ebc42044f102ce366c0c9077024c795" +
 		"1c2d63584b7d2eea7bf1da4a7453bde4c99dd083889c1e2e2e3db804048119077a0581" +
 		"840000187b820a0a06814746010000222601f4f6"
+	// The deadline is set between these two instants, so it lies within the
+	// query timeout of them however slowly the call runs.
+	before := time.Now()
 	res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{
 		Name:      "evaluate_tx",
 		Arguments: map[string]any{"cbor": txHex},
 	})
+	after := time.Now()
 	require.NoError(t, err)
 	require.True(t, res.IsError)
-	require.ErrorIs(
-		t,
-		testutil.RequireReceive(t, evaluator.observed, 10*time.Second, "ledger evaluation"),
-		context.DeadlineExceeded,
+	deadline := testutil.RequireReceive(
+		t, evaluator.observed, testutil.AsyncWait, "ledger evaluation",
 	)
+	require.False(t, deadline.Before(before.Add(testutil.AsyncWait)))
+	require.False(t, deadline.After(after.Add(testutil.AsyncWait)))
 }
 
 func TestTableResourcesRegisteredWhenEnumerationExceedsQueryTimeout(
@@ -648,19 +657,23 @@ func TestTableResourcesRegisteredWhenEnumerationExceedsQueryTimeout(
 	require.NoError(t, err)
 	cfg := DefaultProviderConfig()
 	cfg.QueryTimeout = 10 * time.Millisecond
+	// The enumeration deadline is set after this instant, so it can be no
+	// earlier than the enumeration timeout from here however slowly the
+	// server starts, while the shorter query timeout would put it earlier.
+	before := time.Now()
 	server, _, err := NewMCPServer(
 		t.Context(),
 		cfg,
 		ProviderDependencies{SQLDB: db, Network: "preview"},
 	)
 	require.NoError(t, err)
-	remaining := testutil.RequireReceive(
+	deadline := testutil.RequireReceive(
 		t,
 		deadlines,
 		testutil.AsyncWait,
 		"table enumeration query did not start",
 	)
-	require.Greater(t, remaining, 20*time.Second)
+	require.False(t, deadline.Before(before.Add(tableEnumerationTimeout)))
 	cs := reviewSession(t, server)
 	resources, err := cs.ListResources(t.Context(), nil)
 	require.NoError(t, err)
@@ -700,32 +713,26 @@ func TestTableEnumerationKeepsLongerQueryTimeout(t *testing.T) {
  CREATE TABLE applied_transaction(tx_id INTEGER PRIMARY KEY, slot INTEGER, block_hash BLOB)`,
 	)
 	require.NoError(t, err)
-	server := mcp.NewServer(
-		&mcp.Implementation{Name: "review", Version: "1"},
-		nil,
-	)
-	registerResources(
-		context.Background(),
-		server,
-		db,
-		nil,
-		"preview",
-		5*time.Second,
-		10*time.Millisecond,
-		slog.Default(),
-	)
-	remaining := testutil.RequireReceive(
+	cfg := DefaultProviderConfig()
+	cfg.QueryTimeout = tableEnumerationTimeout + 10*time.Second
+	// The deadline is set between these two instants, so it lies within the
+	// query timeout of them however slowly the server starts.
+	before := time.Now()
+	newTestMCPServer(t, cfg, ProviderDependencies{SQLDB: db})
+	deadline := testutil.RequireReceive(
 		t,
 		deadlines,
 		testutil.AsyncWait,
 		"table enumeration query did not start",
 	)
-	require.Greater(t, remaining, 4*time.Second)
+	after := time.Now()
+	require.False(t, deadline.Before(before.Add(cfg.QueryTimeout)))
+	require.False(t, deadline.After(after.Add(cfg.QueryTimeout)))
 }
 
 type deadlineRecordingConnector struct {
 	dsn       string
-	deadlines chan<- time.Duration
+	deadlines chan<- time.Time
 }
 
 func (c deadlineRecordingConnector) Connect(context.Context) (driver.Conn, error) {
@@ -740,7 +747,7 @@ func (c deadlineRecordingConnector) Driver() driver.Driver { return &sqlite.Driv
 
 type deadlineRecordingConn struct {
 	driver.Conn
-	deadlines chan<- time.Duration
+	deadlines chan<- time.Time
 }
 
 func (c *deadlineRecordingConn) QueryContext(
@@ -751,16 +758,16 @@ func (c *deadlineRecordingConn) QueryContext(
 	deadline, ok := ctx.Deadline()
 	if ok {
 		select {
-		case c.deadlines <- time.Until(deadline):
+		case c.deadlines <- deadline:
 		default:
 		}
 	}
 	return c.Conn.(driver.QueryerContext).QueryContext(ctx, query, args)
 }
 
-func newDeadlineRecordingDB(t *testing.T) (*sql.DB, <-chan time.Duration) {
+func newDeadlineRecordingDB(t *testing.T) (*sql.DB, <-chan time.Time) {
 	t.Helper()
-	deadlines := make(chan time.Duration, 1)
+	deadlines := make(chan time.Time, 1)
 	db := sql.OpenDB(deadlineRecordingConnector{
 		dsn:       filepath.Join(t.TempDir(), "mcp.sqlite"),
 		deadlines: deadlines,

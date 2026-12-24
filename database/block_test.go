@@ -92,6 +92,32 @@ func resetBlockByHashStats() {
 	blockByHashIndexMisses.Store(0)
 }
 
+func gatherCounters(t *testing.T, reg *prometheus.Registry) map[string]float64 {
+	t.Helper()
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	values := make(map[string]float64, len(families))
+	for _, family := range families {
+		metric := family.GetMetric()
+		require.Len(t, metric, 1)
+		require.NotNil(t, metric[0].GetCounter())
+		values[family.GetName()] = metric[0].GetCounter().GetValue()
+	}
+	return values
+}
+
+func blockByHashMetricCounts(t *testing.T) (hits, misses float64) {
+	t.Helper()
+	const hitName = "dingo_database_block_hash_index_hits_total"
+	const missName = "dingo_database_block_hash_index_misses_total"
+	reg := prometheus.NewRegistry()
+	require.NoError(t, RegisterBlockByHashMetrics(reg))
+	counters := gatherCounters(t, reg)
+	require.Contains(t, counters, hitName)
+	require.Contains(t, counters, missName)
+	return counters[hitName], counters[missName]
+}
+
 // checkUnknownHashRecordsMissAndNotFound verifies that an
 // unknown hash increments the miss counter (so operators can track the
 // index miss rate) and returns ErrBlockNotFound directly on
@@ -114,16 +140,16 @@ func checkUnknownHashRecordsMissAndNotFound(t *testing.T) {
 		"unknown hash must surface as ErrBlockNotFound so fork-resolution can rotate peers",
 	)
 
-	hits, misses := BlockByHashStats()
+	hits, misses := blockByHashMetricCounts(t)
 	assert.Equal(
 		t,
-		uint64(0),
+		float64(0),
 		hits,
 		"no hash-index hit expected for unknown hash",
 	)
 	assert.Equal(
 		t,
-		uint64(1),
+		float64(1),
 		misses,
 		"miss counter must record the false-fallback so operators can track the back-fill rate (#2105)",
 	)
@@ -144,9 +170,9 @@ func checkKnownHashStillResolves(t *testing.T) {
 	assert.Equal(t, uint64(42), got.Slot)
 	assert.Equal(t, hash, got.Hash)
 
-	hits, misses := BlockByHashStats()
-	assert.Equal(t, uint64(1), hits, "indexed lookup must take the fast path")
-	assert.Equal(t, uint64(0), misses)
+	hits, misses := blockByHashMetricCounts(t)
+	assert.Equal(t, float64(1), hits, "indexed lookup must take the fast path")
+	assert.Zero(t, misses)
 }
 
 // checkEmptyIndexEntryIsCorruption asserts that a hash-
@@ -172,9 +198,9 @@ func checkEmptyIndexEntryIsCorruption(t *testing.T) {
 		strings.Contains(err.Error(), "empty block hash index entry"),
 		"error should identify corruption: got %v", err)
 
-	hits, misses := BlockByHashStats()
-	assert.Equal(t, uint64(0), hits)
-	assert.Equal(t, uint64(0), misses,
+	hits, misses := blockByHashMetricCounts(t)
+	assert.Zero(t, hits)
+	assert.Zero(t, misses,
 		"corruption must not be folded into the miss counter")
 }
 
@@ -191,14 +217,7 @@ func checkRegisterMetricsPerRegistry(t *testing.T) {
 		// reuse must not error or duplicate
 		require.NoError(t, RegisterBlockByHashMetrics(reg))
 
-		families, err := reg.Gather()
-		require.NoError(t, err)
-		found := map[string]float64{}
-		for _, mf := range families {
-			for _, m := range mf.GetMetric() {
-				found[mf.GetName()] = m.GetCounter().GetValue()
-			}
-		}
+		found := gatherCounters(t, reg)
 		assert.Contains(t, found,
 			"dingo_database_block_hash_index_hits_total",
 			"registry %d must expose the hit counter", i)
@@ -267,7 +286,7 @@ func TestCountBlocksAndOldestSlot_ExcludesTombstonedBlocks(t *testing.T) {
 
 	txn := db.BlobTxn(true)
 	require.NoError(t, txn.Do(func(txn *Txn) error {
-		return db.tombstoneBlockTxn(txn, 100, oldestHash)
+		return tombstoneBlock(db, txn, 100, oldestHash)
 	}))
 
 	count, oldestSlot, err := db.CountBlocksAndOldestSlot(nil)
@@ -596,6 +615,196 @@ func TestBlockBeforeSlotSyntheticOnlyNotFound(t *testing.T) {
 	require.ErrorIs(t, err, models.ErrBlockNotFound)
 }
 
+// TestRetainedBlockBeforeSlotReturnsExpiredBlockMetadata verifies that the
+// metadata-only lookup resolves a block whose body history expiry removed,
+// while the body-reading BlockBeforeSlot keeps reporting the expiry. The
+// expired blob at a higher slot than the synthetic one must win, and a
+// synthetic blob must still be skipped.
+func TestRetainedBlockBeforeSlotReturnsExpiredBlockMetadata(t *testing.T) {
+	t.Parallel()
+
+	db := newTestDB(t)
+	ctx := context.Background()
+	older := models.Block{
+		ID: 7, Slot: 100, Hash: bytes.Repeat([]byte{0xaa}, 32),
+		PrevHash: bytes.Repeat([]byte{0xbb}, 32), Cbor: []byte{0x80},
+		Number: 7, Type: 6,
+	}
+	expired := models.Block{
+		ID: 8, Slot: 200, Hash: bytes.Repeat([]byte{0xac}, 32),
+		PrevHash: older.Hash, Cbor: []byte{0x80}, Number: 8, Type: 6,
+	}
+	require.NoError(t, db.BlockCreate(older, nil))
+	require.NoError(t, db.BlockCreate(expired, nil))
+	require.NoError(t, db.SetGenesisCbor(
+		210, bytes.Repeat([]byte{0xcc}, 32), []byte{0x80}, nil,
+	))
+	_, _, err := db.PruneBlock(ctx, expired.Slot, expired.Hash)
+	require.NoError(t, err)
+
+	_, err = BlockBeforeSlot(ctx, db, 300)
+	require.ErrorIs(t, err, types.ErrHistoryExpired,
+		"callers that read the body must still see the expiry")
+
+	got, err := RetainedBlockBeforeSlot(ctx, db, 300)
+	require.NoError(t, err)
+	require.Equal(t, expired.Slot, got.Slot)
+	require.Equal(t, expired.Hash, got.Hash)
+	require.Equal(t, expired.PrevHash, got.PrevHash)
+	require.Equal(t, expired.Number, got.Number)
+	require.Equal(t, expired.Type, got.Type)
+	require.Equal(t, expired.ID, got.ID)
+	require.Empty(t, got.Cbor)
+
+	// A block that has not expired is returned whole.
+	got, err = RetainedBlockBeforeSlot(ctx, db, 150)
+	require.NoError(t, err)
+	require.Equal(t, older.Hash, got.Hash)
+	require.Equal(t, older.Cbor, got.Cbor)
+
+	byIndex, err := db.RetainedBlockByIndex(expired.ID, nil)
+	require.NoError(t, err)
+	require.Equal(t, expired.Hash, byIndex.Hash)
+	require.Empty(t, byIndex.Cbor)
+	_, err = db.BlockByIndex(expired.ID, nil)
+	require.ErrorIs(t, err, types.ErrHistoryExpired)
+}
+
+// TestRetainedBlockByHashAfterHistoryExpiry verifies a block whose body
+// history expiry removed still resolves by hash from its retained metadata
+// and is still reported canonical, while BlockByHash keeps reporting the
+// expiry.
+func TestRetainedBlockByHashAfterHistoryExpiry(t *testing.T) {
+	t.Parallel()
+
+	db := newTestDB(t)
+	ctx := context.Background()
+	expired := models.Block{
+		ID: 8, Slot: 200, Hash: bytes.Repeat([]byte{0xac}, 32),
+		PrevHash: bytes.Repeat([]byte{0xbb}, 32), Cbor: []byte{0x80},
+		Number: 8, Type: 6,
+	}
+	require.NoError(t, db.BlockCreate(expired, nil))
+	_, _, err := db.PruneBlock(ctx, expired.Slot, expired.Hash)
+	require.NoError(t, err)
+
+	_, err = BlockByHash(ctx, db, expired.Hash)
+	require.ErrorIs(t, err, types.ErrHistoryExpired,
+		"callers that read the body must still see the expiry")
+
+	got, err := RetainedBlockByHash(ctx, db, expired.Hash)
+	require.NoError(t, err)
+	require.Equal(t, expired.Slot, got.Slot)
+	require.Equal(t, expired.Number, got.Number)
+	require.Equal(t, expired.ID, got.ID)
+	require.Empty(t, got.Cbor)
+
+	canonical, err := IsCanonicalBlock(ctx, db, expired.Hash)
+	require.NoError(t, err)
+	require.True(t, canonical)
+
+	_, err = RetainedBlockByHash(ctx, db, bytes.Repeat([]byte{0xad}, 32))
+	require.ErrorIs(t, err, models.ErrBlockNotFound)
+}
+
+// TestRetainedBlockBeforeSlotExpiredWithoutMetadataFails verifies an expired
+// entry whose metadata is missing is an error rather than being skipped as a
+// synthetic blob: skipping it would name an earlier block as the last one.
+func TestRetainedBlockBeforeSlotExpiredWithoutMetadataFails(t *testing.T) {
+	t.Parallel()
+
+	db := newTestDB(t)
+	below := models.Block{
+		ID: 3, Slot: 50, Hash: bytes.Repeat([]byte{0xa1}, 32),
+		PrevHash: bytes.Repeat([]byte{0xa0}, 32), Cbor: []byte{0x80},
+		Number: 3, Type: 6,
+	}
+	lost := models.Block{
+		ID: 4, Slot: 110, Hash: bytes.Repeat([]byte{0xcc}, 32),
+		PrevHash: below.Hash, Cbor: []byte{0x80}, Number: 4, Type: 6,
+	}
+	require.NoError(t, db.BlockCreate(below, nil))
+	require.NoError(t, db.BlockCreate(lost, nil))
+	require.NoError(t, TombstoneBlockForTest(db, lost.Slot, lost.Hash))
+	txn := db.BlockBlobTxn()
+	require.NoError(t, txn.BlobStore().Delete(
+		txn.Blob(),
+		types.BlockBlobMetadataKey(types.BlockBlobKey(lost.Slot, lost.Hash)),
+	))
+	require.NoError(t, txn.Commit())
+
+	_, err := RetainedBlockBeforeSlot(context.Background(), db, 120)
+	require.ErrorIs(t, err, types.ErrHistoryExpired)
+}
+
+// TestRetainedBlockBeforeSlotSkipsExpiredSyntheticBlob verifies an expired
+// synthetic blob, which keeps its ID 0 metadata, is skipped as an unexpired
+// one is: the scan returns the block below it, or ErrBlockNotFound when there
+// is none.
+func TestRetainedBlockBeforeSlotSkipsExpiredSyntheticBlob(t *testing.T) {
+	t.Parallel()
+
+	db := newTestDB(t)
+	ctx := context.Background()
+	synthetic := bytes.Repeat([]byte{0xcd}, 32)
+	require.NoError(t, db.SetGenesisCbor(0, synthetic, []byte{0x80}, nil))
+	_, _, err := db.PruneBlock(ctx, 0, synthetic)
+	require.NoError(t, err)
+
+	_, err = RetainedBlockBeforeSlot(ctx, db, 100)
+	require.ErrorIs(t, err, models.ErrBlockNotFound)
+
+	expired := models.Block{
+		ID: 5, Slot: 200, Hash: bytes.Repeat([]byte{0xce}, 32),
+		PrevHash: bytes.Repeat([]byte{0xcf}, 32), Cbor: []byte{0x80},
+		Number: 5, Type: 6,
+	}
+	require.NoError(t, db.BlockCreate(expired, nil))
+	_, _, err = db.PruneBlock(ctx, expired.Slot, expired.Hash)
+	require.NoError(t, err)
+	require.NoError(t, db.SetGenesisCbor(
+		250, bytes.Repeat([]byte{0xd0}, 32), []byte{0x80}, nil,
+	))
+	_, _, err = db.PruneBlock(ctx, 250, bytes.Repeat([]byte{0xd0}, 32))
+	require.NoError(t, err)
+
+	got, err := RetainedBlockBeforeSlot(ctx, db, 300)
+	require.NoError(t, err)
+	require.Equal(t, expired.Hash, got.Hash)
+	require.Equal(t, expired.ID, got.ID)
+	require.Empty(t, got.Cbor)
+}
+
+// TestBlockParentPointFirstBlockOverExpiredSyntheticBlob verifies a block
+// whose parent the store never held is the first block when the only entry
+// below it is an expired synthetic blob, rather than failing on its expiry.
+func TestBlockParentPointFirstBlockOverExpiredSyntheticBlob(t *testing.T) {
+	t.Parallel()
+
+	db := newTestDB(t)
+	ctx := context.Background()
+	synthetic := bytes.Repeat([]byte{0xd1}, 32)
+	require.NoError(t, db.SetGenesisCbor(0, synthetic, []byte{0x80}, nil))
+	_, _, err := db.PruneBlock(ctx, 0, synthetic)
+	require.NoError(t, err)
+	first := models.Block{
+		ID: 1, Slot: 400, Hash: bytes.Repeat([]byte{0xd2}, 32),
+		PrevHash: bytes.Repeat([]byte{0xd3}, 32), Cbor: []byte{0x80},
+		Number: 1, Type: 6,
+	}
+	require.NoError(t, db.BlockCreate(first, nil))
+
+	txn := db.Transaction(ctx, false)
+	err = txn.Do(func(txn *Txn) error {
+		_, ok, err := BlockParentPointTxn(
+			txn, ocommon.NewPoint(first.Slot, first.Hash),
+		)
+		require.False(t, ok)
+		return err
+	})
+	require.NoError(t, err)
+}
+
 // TestBlockByNumberResolvesEveryIndexedBlock pins the height-identifier
 // lookup the bark archive service needs: block numbers are not indexed in
 // the blob store, so the resolution is a binary search over the block-ID
@@ -659,7 +868,7 @@ func TestResolveBlockNumberBoundIsSeparableFromTheSearch(t *testing.T) {
 
 	db := newTestDB(t)
 
-	empty, err := ResolveBlockNumberBound(context.Background(), db)
+	empty, err := ResolveBlockNumberBoundBudgeted(context.Background(), db, nil)
 	require.NoError(t, err)
 	require.False(t, empty.Resolved, "an empty chain bounds nothing")
 
@@ -670,7 +879,7 @@ func TestResolveBlockNumberBoundIsSeparableFromTheSearch(t *testing.T) {
 		blocks = append(blocks, block)
 	}
 
-	bound, err := ResolveBlockNumberBound(context.Background(), db)
+	bound, err := ResolveBlockNumberBoundBudgeted(context.Background(), db, nil)
 	require.NoError(t, err)
 	require.True(t, bound.Resolved)
 	require.Equal(t, blocks[4].ID, bound.HighestID)
@@ -678,11 +887,11 @@ func TestResolveBlockNumberBoundIsSeparableFromTheSearch(t *testing.T) {
 
 	// One bound answers every number in the chain.
 	for _, want := range blocks {
-		got, err := BlockByNumberBounded(
+		got, err := BlockByNumberBoundedBudgeted(
 			context.Background(),
 			db,
 			want.Number,
-			bound,
+			bound, nil,
 		)
 		require.NoError(t, err)
 		require.Equal(t, want.ID, got.ID)
@@ -690,11 +899,11 @@ func TestResolveBlockNumberBoundIsSeparableFromTheSearch(t *testing.T) {
 		require.True(t, bytes.Equal(want.Hash, got.Hash))
 	}
 
-	_, err = BlockByNumberBounded(
+	_, err = BlockByNumberBoundedBudgeted(
 		context.Background(),
 		db,
 		blocks[4].Number+1,
-		bound,
+		bound, nil,
 	)
 	require.ErrorIs(t, err, models.ErrBlockNotFound)
 }
@@ -740,7 +949,7 @@ func TestBlockByNumberResolvesCompactBlockMetadata(t *testing.T) {
 		"expected compact block metadata for run mode serve and storage mode core",
 	)
 
-	bound, err := ResolveBlockNumberBound(context.Background(), db)
+	bound, err := ResolveBlockNumberBoundBudgeted(context.Background(), db, nil)
 	require.NoError(t, err)
 	require.True(t, bound.Resolved)
 	require.Equal(t, blocks[4].ID, bound.HighestID)
@@ -768,11 +977,11 @@ func TestBlockByNumberBoundedRejectsUnresolvedBound(t *testing.T) {
 		require.NoError(t, db.BlockCreate(block, nil))
 	}
 
-	_, err := BlockByNumberBounded(
+	_, err := BlockByNumberBoundedBudgeted(
 		context.Background(),
 		db,
 		1,
-		BlockNumberBound{},
+		BlockNumberBound{}, nil,
 	)
 	require.ErrorIs(t, err, models.ErrBlockNotFound)
 }
@@ -826,6 +1035,84 @@ func TestFirstBlockAtOrAfterSlot(t *testing.T) {
 	}
 	_, err := FirstBlockAtOrAfterSlot(t.Context(), db, 301)
 	require.ErrorIs(t, err, models.ErrBlockNotFound)
+}
+
+// TestRetainedFirstBlockAtOrAfterSlotReturnsExpiredBlockMetadata verifies the
+// metadata-only lookup resolves a block whose body history expiry removed to
+// the same slot and hash the unexpired lookup gave, skips an expired synthetic
+// blob, and that the body-reading lookup keeps reporting the expiry.
+func TestRetainedFirstBlockAtOrAfterSlotReturnsExpiredBlockMetadata(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	db := newTestDB(t)
+	ctx := context.Background()
+	blocks := []models.Block{
+		{
+			ID: 1, Slot: 100, Hash: bytes.Repeat([]byte{0xa1}, 32),
+			Cbor: []byte{0x80}, Number: 1, Type: 6,
+		},
+		{
+			ID: 2, Slot: 200, Hash: bytes.Repeat([]byte{0xa2}, 32),
+			PrevHash: bytes.Repeat([]byte{0xa1}, 32),
+			Cbor:     []byte{0x80}, Number: 2, Type: 6,
+		},
+		{
+			ID: 3, Slot: 300, Hash: bytes.Repeat([]byte{0xa3}, 32),
+			Cbor: []byte{0x80}, Number: 3, Type: 6,
+		},
+	}
+	for _, b := range blocks {
+		require.NoError(t, db.BlockCreate(b, nil))
+	}
+	syntheticHash := bytes.Repeat([]byte{0xcc}, 32)
+	require.NoError(t, db.SetGenesisCbor(150, syntheticHash, []byte{0x80}, nil))
+	lookup := func(slot uint64) (models.Block, error) {
+		var got models.Block
+		err := db.Transaction(ctx, false).Do(func(txn *Txn) error {
+			var err error
+			got, err = RetainedFirstBlockAtOrAfterSlotTxn(txn, slot)
+			return err
+		})
+		return got, err
+	}
+
+	want := make(map[uint64]models.Block)
+	for _, slot := range []uint64{0, 101, 201} {
+		got, err := lookup(slot)
+		require.NoError(t, err)
+		want[slot] = got
+	}
+	require.Equal(t, blocks[0].Hash, want[0].Hash)
+	require.Equal(t, blocks[1].Hash, want[101].Hash, "synthetic blob skipped")
+	require.Equal(t, blocks[2].Hash, want[201].Hash)
+
+	for _, b := range blocks {
+		_, _, err := db.PruneBlock(ctx, b.Slot, b.Hash)
+		require.NoError(t, err)
+	}
+	_, _, err := db.PruneBlock(ctx, 150, syntheticHash)
+	require.NoError(t, err)
+
+	for slot, unexpired := range want {
+		got, err := lookup(slot)
+		require.NoError(t, err, "query %d", slot)
+		require.Equal(t, unexpired.Slot, got.Slot, "query %d", slot)
+		require.Equal(t, unexpired.Hash, got.Hash, "query %d", slot)
+		require.Equal(t, unexpired.ID, got.ID, "query %d", slot)
+		require.Empty(t, got.Cbor, "query %d", slot)
+	}
+	got, err := lookup(101)
+	require.NoError(t, err)
+	require.Equal(t, blocks[1].PrevHash, got.PrevHash)
+	require.Equal(t, blocks[1].Number, got.Number)
+
+	_, err = lookup(301)
+	require.ErrorIs(t, err, models.ErrBlockNotFound)
+	_, err = FirstBlockAtOrAfterSlot(ctx, db, 0)
+	require.ErrorIs(t, err, types.ErrHistoryExpired,
+		"callers that read the body must still see the expiry")
 }
 
 // reverseIteratorCountingStore records reverse blob iterators opened through
@@ -1099,7 +1386,7 @@ func TestResolveBlockNumberBoundCountsStaleTailRestarts(t *testing.T) {
 		blocks = append(blocks, block)
 	}
 
-	bound, err := ResolveBlockNumberBound(context.Background(), db)
+	bound, err := ResolveBlockNumberBoundBudgeted(context.Background(), db, nil)
 	require.NoError(t, err)
 	require.True(t, bound.Resolved)
 	require.Zero(t, bound.StaleTailRestarts, "a live tail needs no restart")
@@ -1115,7 +1402,7 @@ func TestResolveBlockNumberBoundCountsStaleTailRestarts(t *testing.T) {
 	}
 	require.NoError(t, txn.Commit())
 
-	bound, err = ResolveBlockNumberBound(context.Background(), db)
+	bound, err = ResolveBlockNumberBoundBudgeted(context.Background(), db, nil)
 	require.NoError(t, err)
 	require.True(t, bound.Resolved)
 	require.Equal(t, blocks[2].Number, bound.HighestNumber)

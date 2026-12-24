@@ -15,16 +15,20 @@
 package ledger
 
 import (
+	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/consensus"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	ouroboros "github.com/blinklabs-io/gouroboros"
+	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -726,85 +730,110 @@ func TestBlockfetchFirstBlockInvalidatesExpiredNearTipWatchdog(t *testing.T) {
 	ls.chainsyncBlockfetchMutex.Unlock()
 }
 
+type observedBlockfetchVerification struct {
+	consensus.Provider
+	beforeVerify func() error
+}
+
+func (p observedBlockfetchVerification) ValidateHeader(
+	ctx context.Context,
+	verifier consensus.HeaderVerifier,
+	block gledger.Block,
+	allowEpochCacheAdvance bool,
+	allowStateDefer bool,
+) error {
+	if err := p.beforeVerify(); err != nil {
+		return err
+	}
+	return p.Provider.ValidateHeader(
+		ctx, verifier, block, allowEpochCacheAdvance, allowStateDefer,
+	)
+}
+
 func TestBlockfetchFirstBlockRearmsBeforeVerificationUnlock(t *testing.T) {
 	t.Parallel()
 
 	testChain, _ := buildDeepCatchupChain(t, 1)
 	connId := testChainsyncConnId(6000, 3001)
 	const slot = uint64(1)
-	ls := &LedgerState{
-		chain:                        testChain,
-		activeBlockfetchConnId:       connId,
-		chainsyncBlockfetchReadyChan: make(chan struct{}),
-		config: LedgerStateConfig{
-			Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
-		},
-	}
-	ls.Lock()
-	ls.epochCache = []models.Epoch{{
+	point := ocommon.NewPoint(slot, []byte{0x01})
+	cachedEpoch := models.Epoch{
 		EpochId:       0,
 		StartSlot:     0,
 		LengthInSlots: uint(slot) + 1000,
 		SlotLength:    1,
 		EraId:         eras.BabbageEraDesc.Id,
 		Nonce:         []byte{0x01},
-	}}
+	}
+	ls := &LedgerState{
+		chain:                        testChain,
+		activeBlockfetchConnId:       connId,
+		chainsyncBlockfetchReadyChan: make(chan struct{}),
+		epochCache:                   []models.Epoch{cachedEpoch},
+		config: LedgerStateConfig{
+			Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		},
+	}
 	ls.publishSnapshotsLocked()
-	ls.Unlock()
 
-	ls.chainsyncBlockfetchMutex.Lock()
-	ls.activeBlockfetchStart = time.Now()
-	ls.armBlockfetchTimeoutForLocked(connId, blockfetchNearTipTimeout)
-	expiredGeneration := ls.chainsyncBlockfetchTimerGeneration
-	ls.chainsyncBlockfetchMutex.Unlock()
+	t.Cleanup(func() {
+		ls.chainsyncBlockfetchMutex.Lock()
+		defer ls.chainsyncBlockfetchMutex.Unlock()
+		ls.pendingBlockfetchEvents = nil
+		ls.blockfetchRequestRangeCleanup()
+	})
 
+	var expiredGeneration uint64
 	failed := 0
-	hookCalls := 0
+	verified := 0
 	ls.config.MarkBlockfetchPeersFailedFunc = func([]ouroboros.ConnectionId) bool {
 		failed++
 		return true
 	}
-	ls.headerVerificationEpochLookupHook = func() {
-		hookCalls++
-		ls.chainsyncBlockfetchMutex.Lock()
-		ls.handleBlockfetchTimeoutGenerationLocked(
-			connId,
-			expiredGeneration,
-			&pendingPublishes{},
-		)
-		ls.chainsyncBlockfetchMutex.Unlock()
-		ls.Lock()
-		ls.epochCache = []models.Epoch{{
-			EpochId:       0,
-			StartSlot:     0,
-			LengthInSlots: uint(slot) + 1000,
-			SlotLength:    1,
-			EraId:         eras.BabbageEraDesc.Id,
-		}}
-		ls.publishSnapshotsLocked()
-		ls.Unlock()
+	ls.config.Consensus = observedBlockfetchVerification{
+		Provider: consensus.NewPraosProvider(),
+		beforeVerify: func() error {
+			verified++
+			if !ls.chainsyncBlockfetchMutex.TryLock() {
+				return errors.New("blockfetch mutex held during header verification")
+			}
+			ls.handleBlockfetchTimeoutGenerationLocked(
+				connId,
+				expiredGeneration,
+				&pendingPublishes{},
+			)
+			ls.chainsyncBlockfetchMutex.Unlock()
+
+			// Praos should defer this block once its epoch has no nonce.
+			ls.Lock()
+			cachedEpoch.Nonce = nil
+			ls.epochCache = []models.Epoch{cachedEpoch}
+			ls.publishSnapshotsLocked()
+			ls.Unlock()
+			return nil
+		},
 	}
 
 	ls.chainsyncBlockfetchMutex.Lock()
+	ls.activeBlockfetchStart = time.Now()
+	ls.armBlockfetchTimeoutForLocked(connId, blockfetchNearTipTimeout)
+	expiredGeneration = ls.chainsyncBlockfetchTimerGeneration
 	err := ls.handleEventBlockfetchBlockDeferredWhileLocked(
 		BlockfetchEvent{
 			ConnectionId: connId,
 			Block:        &mockBabbageBlock{slot: slot},
 			RawBlock:     []byte{0x01},
-			Point:        ocommon.NewPoint(slot, []byte{0x01}),
+			Point:        point,
 		},
 		nil,
 	)
+	failures, timeout := failed, ls.activeBlockfetchTimeout
 	ls.chainsyncBlockfetchMutex.Unlock()
 	require.NoError(t, err)
-	assert.Positive(t, hookCalls)
-	assert.Zero(t, failed)
-	assert.Equal(t, blockfetchBusyTimeout, ls.activeBlockfetchTimeout)
-
-	ls.chainsyncBlockfetchMutex.Lock()
-	ls.pendingBlockfetchEvents = nil
-	ls.blockfetchRequestRangeCleanup()
-	ls.chainsyncBlockfetchMutex.Unlock()
+	assert.Equal(t, 1, verified, "the consensus provider must verify the block")
+	assert.Zero(t, failures)
+	assert.Equal(t, blockfetchBusyTimeout, timeout)
+	assert.Equal(t, connId, ls.deferredHeaderSource(point))
 }
 
 // A bulk peer must extend the chain before it earns another full streaming
@@ -1184,4 +1213,57 @@ func TestReplayBufferedHeaderEventsRejectsFencedPeer(t *testing.T) {
 	pending.flush()
 
 	assert.Equal(t, []bool{false}, admissions)
+}
+
+func TestSelectTimeoutRetryChargesPenaltyWithoutHeaderWindow(t *testing.T) {
+	t.Parallel()
+
+	stalled := testChainsyncConnId(6000, 3001)
+	retry := testChainsyncConnId(6000, 3002)
+	tests := []struct {
+		name          string
+		penalty       time.Duration
+		available     bool
+		wantCalls     int
+		wantAvailable bool
+	}{
+		{"penalty charged", 5 * time.Second, true, 1, true},
+		{"zero penalty charges nothing", 0, true, 0, true},
+		{"contention reports unavailable", 5 * time.Second, false, 1, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var charged []time.Duration
+			ls := &LedgerState{
+				// No queued headers, so there is no window to retry.
+				chain: newHeaderQueueChain(t),
+				config: LedgerStateConfig{
+					Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
+					SelectBlockfetchRetryPeerFunc: func(
+						excluded []ouroboros.ConnectionId,
+						_ ocommon.Point,
+						timeoutPenalty time.Duration,
+					) (ouroboros.ConnectionId, bool, bool) {
+						assert.Equal(t, []ouroboros.ConnectionId{stalled}, excluded)
+						charged = append(charged, timeoutPenalty)
+						return retry, true, tt.available
+					},
+				},
+			}
+
+			_, found, available := ls.selectTimeoutRetryBlockfetchConn(
+				tt.penalty,
+				stalled,
+			)
+
+			assert.Len(t, charged, tt.wantCalls)
+			if tt.wantCalls > 0 {
+				assert.Equal(t, []time.Duration{tt.penalty}, charged)
+			}
+			assert.False(t, found, "no window means no replacement search")
+			assert.Equal(t, tt.wantAvailable, available)
+		})
+	}
 }

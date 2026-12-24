@@ -298,3 +298,34 @@ func TestDeferredHeaderIdleRecoveryIsLimitedPerRemoteAddress(t *testing.T) {
 		"a reconnected peer that defers again must not be re-intersected inside the window",
 	)
 }
+
+// TestDeferredRecoveryWindowStaysWithinK verifies the recovery window is held
+// below the time the network takes to produce k blocks. On the accelerated
+// DevNet (k=10, f=0.4, 0.5s slots) a 30s window let a peer's fork grow past k
+// before the recovery that would fetch its withheld ancestor could run.
+func TestDeferredRecoveryWindowStaysWithinK(t *testing.T) {
+	t.Parallel()
+
+	cooldown := deferredRecoveryCooldownFor(10, 0.4, 500*time.Millisecond)
+	require.Equal(t, 3125*time.Millisecond, cooldown)
+	require.Equal(
+		t,
+		chainsyncDeferredRecoveryRepeatCooldown,
+		deferredRecoveryCooldownFor(2160, 0.05, time.Second),
+		"mainnet keeps the full window",
+	)
+
+	o := &Ouroboros{deferredRecoveryCooldown: cooldown}
+	connId := newTestConnId("127.0.0.1:6071", "1.1.1.7:3001")
+	now := time.Now()
+	require.True(t, o.claimDeferredRecoveryRecycle(connId, now))
+	require.False(
+		t,
+		o.claimDeferredRecoveryRecycle(connId, now.Add(cooldown-time.Millisecond)),
+	)
+	require.True(
+		t,
+		o.claimDeferredRecoveryRecycle(connId, now.Add(cooldown)),
+		"a recovery must be admitted once the network's window has passed",
+	)
+}

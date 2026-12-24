@@ -51,9 +51,6 @@ type utxoPrefetchAhead struct {
 	// other holders, and the apply worker must never wait on that.
 	ready chan struct{}
 	once  sync.Once
-	// readTxn is the goroutine's read transaction, kept so tests can check it
-	// is released once done is closed. Production code does not read it.
-	readTxn ledgerdb.Txn
 }
 
 // startUtxoPrefetchAhead launches the prefetch goroutine for a chunk. wanted[k]
@@ -85,13 +82,6 @@ func (ls *LedgerState) startUtxoPrefetchAhead(
 
 func (p *utxoPrefetchAhead) run(ctx context.Context) {
 	defer close(p.done)
-	// The read transaction is opened lazily and released on every exit,
-	// including cancellation while the goroutine is idle.
-	defer func() {
-		if p.readTxn != nil {
-			p.readTxn.Release()
-		}
-	}()
 	consumed := make(map[utxoref.Key]struct{})
 	addConsumed := func(block ledger.Block) {
 		for _, tx := range block.Transactions() {
@@ -106,8 +96,12 @@ func (p *utxoPrefetchAhead) run(ctx context.Context) {
 	for _, w := range p.wanted[1:] {
 		wantsAny = wantsAny || w
 	}
+	var readTxn ledgerdb.Txn
 	if wantsAny {
-		p.readTxn = p.ls.ledgerDB().Begin(ctx, false)
+		readTxn = p.ls.ledgerDB().Begin(ctx, false)
+		if readTxn != nil {
+			defer readTxn.Release()
+		}
 	}
 	close(p.ready)
 	limit := 0
@@ -127,7 +121,7 @@ func (p *utxoPrefetchAhead) run(ctx context.Context) {
 		var result map[utxoref.Key]lcommon.Utxo
 		if p.wanted[k] {
 			result = p.ls.prefetchBlockUtxos(
-				p.readTxn,
+				readTxn,
 				p.blocks[k].Transactions(),
 				nil,
 				consumed,

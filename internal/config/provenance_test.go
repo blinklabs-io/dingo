@@ -32,15 +32,3 @@ func TestProvenanceYAMLIsExplicit(t *testing.T) {
 	prov := config.Provenance{"Network": config.SourceYAML}
 	require.True(t, prov.IsExplicit("Network"))
 }
-
-func TestGatedFieldPathsResolveOnConfig(t *testing.T) {
-	// Every gated path must actually exist on Config, so a rename cannot
-	// silently disable a gate.
-	cfg := config.GetConfig()
-	for _, path := range config.GatedFieldPaths() {
-		require.True(
-			t, config.FieldExists(cfg, path),
-			"gated field path %q does not resolve on Config", path,
-		)
-	}
-}

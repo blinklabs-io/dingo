@@ -32,6 +32,7 @@ import (
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/leiosdb"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/safedecode"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
@@ -765,6 +766,14 @@ func newLeiosApplyTestLedger(
 }
 
 func initializeLeiosApplyTestState(ls *LedgerState) {
+	ls.currentPParams = &dijkstra.DijkstraProtocolParameters{
+		MaxEndorserBlockTxsSize:        1_000_000,
+		MaxEndorserBlockReferencesSize: 100_000,
+		MaxEndorserBlockExUnits: lcommon.ExUnits{
+			Memory: 50_000_000, Steps: 50_000_000,
+		},
+		MaxRefScriptSizePerEndorserBlock: 1_000_000,
+	}
 	ls.activeEras = []eras.EraDesc{{Id: dijkstra.EraIdDijkstra}}
 	ls.currentEra = eras.EraDesc{Id: dijkstra.EraIdDijkstra}
 	ls.currentEpoch = models.Epoch{
@@ -2652,13 +2661,32 @@ func TestUntickedClosureEventsWaitForCertifyingBlockCommit(t *testing.T) {
 	point := leiosApplyTestRankingPoint(0xB2)
 	point.Slot = 1020
 	contextSlot := uint64(990)
-	publications := 0
-	ls.beforeTransactionApplyPublish = func() { publications++ }
+	bus := newTestEventBus(t, nil)
+	t.Cleanup(bus.Stop)
+	ls.config.EventBus = bus
+	subID, published := bus.SubscribeWithBuffer(TransactionEventType, 8)
+	t.Cleanup(func() { bus.Unsubscribe(TransactionEventType, subID) })
+	readPublished := func() []TransactionEvent {
+		t.Helper()
+		// A marker sent on the same ordered lane follows every event
+		// the completed transaction queued.
+		marker := new(byte)
+		require.True(t, bus.PublishOrdered(TransactionEventType, event.NewEvent(TransactionEventType, marker)))
+		var events []TransactionEvent
+		for {
+			got := testutil.RequireReceive(t, published, testutil.AsyncWait, "closure transaction events")
+			if got.Data == marker {
+				return events
+			}
+			require.IsType(t, TransactionEvent{}, got.Data)
+			events = append(events, got.Data.(TransactionEvent))
+		}
+	}
 	require.NoError(t, db.Transaction(t.Context(), true).Do(func(txn *database.Txn) error {
 		_, _, err := ls.applyEndorserBlockInContext(t.Context(), txn, point, 1, 990, leiosApplyTestEbHash(0xB3), []cbor.RawMessage{closure}, &contextSlot)
 		return err
 	}))
-	require.Zero(t, publications, "rollover alone must not publish certifying-block transaction events")
+	require.Empty(t, readPublished(), "rollover alone must not publish certifying-block transaction events")
 	apply := func(txn *database.Txn) error {
 		_, _, _, err := ls.applyEndorserBlock(t.Context(), txn, point, 1, 990, leiosApplyTestEbHash(0xB3), []cbor.RawMessage{closure})
 		return err
@@ -2669,11 +2697,14 @@ func TestUntickedClosureEventsWaitForCertifyingBlockCommit(t *testing.T) {
 		}
 		return errors.New("injected ranking body failure")
 	}), "injected ranking body failure")
-	require.Zero(t, publications)
+	require.Empty(t, readPublished())
 	require.NoError(t, db.Transaction(t.Context(), true).Do(apply))
-	require.Equal(t, 1, publications, "a retry publishes the closure after the certifying block commits")
+	events := readPublished()
+	require.Len(t, events, 1, "a retry publishes the closure after the certifying block commits")
+	require.True(t, pointMatches(events[0].Point, point))
+	require.False(t, events[0].Rollback)
 	require.NoError(t, db.Transaction(t.Context(), true).Do(apply))
-	require.Equal(t, 1, publications, "replaying the certifier does not publish duplicate closure events")
+	require.Empty(t, readPublished(), "replaying the certifier does not publish duplicate closure events")
 }
 
 func TestRollbackSameTipRemovesUntickedClosure(t *testing.T) {
@@ -2770,6 +2801,245 @@ func TestApplyEndorserBlockPreverifiesSignaturesAndRollsBackInvalidClosure(t *te
 				require.Equal(t, 2, applied)
 				requireLeiosApplyTestTxCount(t, ls, 2)
 			}
+		})
+	}
+}
+
+// leiosApplyTestReferencingTx builds a Dijkstra endorser transaction that
+// only references refTxId#0, producing a single output.
+func leiosApplyTestReferencingTx(
+	t *testing.T,
+	seed byte,
+	refTxId []byte,
+) (cbor.RawMessage, lcommon.Transaction) {
+	t.Helper()
+	addr := append([]byte{0x60}, bytes.Repeat([]byte{seed}, 28)...)
+	bodyCbor, err := cbor.Encode(map[uint]any{
+		0:  cbor.Tag{Number: 258, Content: []any{}},
+		1:  []any{map[uint]any{0: addr, 1: uint64(500_000)}},
+		2:  uint64(200_000) + uint64(seed),
+		18: cbor.Tag{Number: 258, Content: []any{[]any{refTxId, uint64(0)}}},
+	})
+	require.NoError(t, err)
+	return leiosApplyTestTxFromBody(t, bodyCbor)
+}
+
+// A closure [B, A, B] where B references output R and A spends R takes
+// capacity for every entry, including the final B that is not applied again.
+// The final B is measured after A spent R, so its reference script must
+// resolve from the closure's own state: counting it as zero would admit a
+// closure one reference script over the bound.
+func TestApplyEndorserBlockClosureCountsSkippedTxReferenceScript(t *testing.T) {
+	t.Parallel()
+
+	const scriptSize = 1000
+	script := bytes.Repeat([]byte{0x51}, scriptSize)
+	scriptRef, err := cbor.Encode([]any{uint(3), script})
+	require.NoError(t, err)
+
+	cases := []struct {
+		name         string
+		refScriptCap uint32
+		accepted     bool
+	}{
+		// B, A and the repeated B each count the script once.
+		{"cap holds three measurements", 3 * scriptSize, true},
+		{"cap one short of three measurements", 3*scriptSize - 1, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ls, db := newLeiosApplyTestLedger(t)
+			pparams, ok := ls.currentPParams.(*dijkstra.DijkstraProtocolParameters)
+			require.True(t, ok)
+			pparams.MaxRefScriptSizePerEndorserBlock = tc.refScriptCap
+			ls.publishSnapshotsLocked()
+
+			refTxId := bytes.Repeat([]byte{0xd1}, lcommon.Blake2b256Size)
+			addr := append([]byte{0x60}, bytes.Repeat([]byte{0xd2}, 28)...)
+			output, err := cbor.Encode(map[uint]any{
+				0: addr,
+				1: uint64(2_000_000),
+				3: cbor.Tag{Number: 24, Content: scriptRef},
+			})
+			require.NoError(t, err)
+			fxSeedOutput(t, db, refTxId, 0, 1, output)
+
+			rawB, _ := leiosApplyTestReferencingTx(t, 0xd3, refTxId)
+			rawA, txA := leiosApplyTestSpendingTx(t, 0xd4, refTxId, 0)
+
+			_, err = leiosApplyTestApplyEndorserBlock(
+				t, ls, db, leiosApplyTestRankingPoint(0x31), 1, 920,
+				leiosApplyTestEbHash(0xd5), rawB, rawA, rawB,
+			)
+			if tc.accepted {
+				require.NoError(t, err)
+				require.False(t, outputLiveIn(t, ls, refTxId, 0))
+				requireLeiosApplyTestApplied(t, ls, txA.Hash().Bytes())
+				return
+			}
+			require.ErrorIs(t, err, ErrInvalidLeiosEndorserBlockTransactions)
+			require.ErrorContains(t, err, "exceeds protocol capacity")
+		})
+	}
+}
+
+// A transaction an earlier endorser block already applied is skipped in a
+// later closure but still takes capacity. Its reference script may sit in an
+// output that block also spent, so it resolves from stored state, spent
+// outputs included.
+func TestApplyEndorserBlockClosureCountsHeldTxWithSpentReferenceScript(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	const scriptSize = 1000
+	scriptRef, err := cbor.Encode([]any{
+		uint(3), bytes.Repeat([]byte{0x51}, scriptSize),
+	})
+	require.NoError(t, err)
+
+	cases := []struct {
+		name         string
+		refScriptCap uint32
+		accepted     bool
+	}{
+		{"cap holds one measurement", scriptSize, true},
+		{"cap one short of one measurement", scriptSize - 1, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ls, db := newLeiosApplyTestLedger(t)
+			addr := append([]byte{0x60}, bytes.Repeat([]byte{0xe2}, 28)...)
+			// The producer's body is what resolves R once it is spent.
+			producerBody, err := cbor.Encode(map[uint]any{
+				0: cbor.Tag{Number: 258, Content: []any{}},
+				1: []any{map[uint]any{
+					0: addr,
+					1: uint64(2_000_000),
+					3: cbor.Tag{Number: 24, Content: scriptRef},
+				}},
+				2: uint64(200_000),
+			})
+			require.NoError(t, err)
+			rawP, txP := leiosApplyTestTxFromBody(t, producerBody)
+			refTxId := txP.Hash().Bytes()
+			rawB, _ := leiosApplyTestReferencingTx(t, 0xe3, refTxId)
+			rawA, _ := leiosApplyTestSpendingTx(t, 0xe4, refTxId, 0)
+			_, err = leiosApplyTestApplyEndorserBlock(
+				t, ls, db, leiosApplyTestRankingPoint(0x40), 1, 929,
+				leiosApplyTestEbHash(0xe7), rawP,
+			)
+			require.NoError(t, err)
+
+			// The first block applies B and A, so R is spent when the second
+			// block holds B again. Its bound is the one under test.
+			_, err = leiosApplyTestApplyEndorserBlock(
+				t, ls, db, leiosApplyTestRankingPoint(0x41), 2, 930,
+				leiosApplyTestEbHash(0xe5), rawB, rawA,
+			)
+			require.NoError(t, err)
+			require.False(t, outputLiveIn(t, ls, refTxId, 0))
+
+			pparams, ok := ls.currentPParams.(*dijkstra.DijkstraProtocolParameters)
+			require.True(t, ok)
+			pparams.MaxRefScriptSizePerEndorserBlock = tc.refScriptCap
+			ls.publishSnapshotsLocked()
+
+			_, err = leiosApplyTestApplyEndorserBlock(
+				t, ls, db, leiosApplyTestRankingPoint(0x42), 3, 931,
+				leiosApplyTestEbHash(0xe6), rawB,
+			)
+			if tc.accepted {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, ErrInvalidLeiosEndorserBlockTransactions)
+			require.ErrorContains(t, err, "exceeds protocol capacity")
+		})
+	}
+}
+
+// A transaction that fails phase-2 validation consumes only its collateral,
+// yet the reference-script measure reads its regular inputs. When a later
+// closure transaction spends that regular input, the repeated invalid
+// transaction is skipped but must still resolve it from stored state, as its
+// first application did.
+func TestApplyEndorserBlockClosureCountsSkippedInvalidTxRegularInput(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	const scriptSize = 1000
+	scriptRef, err := cbor.Encode([]any{
+		uint(3), bytes.Repeat([]byte{0x51}, scriptSize),
+	})
+	require.NoError(t, err)
+
+	cases := []struct {
+		name         string
+		refScriptCap uint32
+		accepted     bool
+	}{
+		// I, A and the repeated I each count the script once.
+		{"cap holds three measurements", 3 * scriptSize, true},
+		{"cap one short of three measurements", 3*scriptSize - 1, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ls, db := newLeiosApplyTestLedger(t)
+			pparams, ok := ls.currentPParams.(*dijkstra.DijkstraProtocolParameters)
+			require.True(t, ok)
+			pparams.MaxRefScriptSizePerEndorserBlock = tc.refScriptCap
+			ls.publishSnapshotsLocked()
+
+			scriptTxId := bytes.Repeat([]byte{0xf1}, lcommon.Blake2b256Size)
+			collateralTxId := bytes.Repeat([]byte{0xf2}, lcommon.Blake2b256Size)
+			addr := append([]byte{0x60}, bytes.Repeat([]byte{0xf3}, 28)...)
+			scriptOutput, err := cbor.Encode(map[uint]any{
+				0: addr,
+				1: uint64(2_000_000),
+				3: cbor.Tag{Number: 24, Content: scriptRef},
+			})
+			require.NoError(t, err)
+			fxSeedOutput(t, db, scriptTxId, 0, 1, scriptOutput)
+			collateralOutput, err := cbor.Encode(map[uint]any{
+				0: addr,
+				1: uint64(5_000_000),
+			})
+			require.NoError(t, err)
+			fxSeedOutput(t, db, collateralTxId, 0, 1, collateralOutput)
+
+			invalidBody, err := cbor.Encode(map[uint]any{
+				0:  cbor.Tag{Number: 258, Content: []any{[]any{scriptTxId, uint64(0)}}},
+				1:  []any{map[uint]any{0: addr, 1: uint64(500_000)}},
+				2:  uint64(200_000),
+				13: cbor.Tag{Number: 258, Content: []any{[]any{collateralTxId, uint64(0)}}},
+			})
+			require.NoError(t, err)
+			rawI, err := cbor.Encode([]any{
+				cbor.RawMessage(invalidBody), map[uint]any{}, nil, false,
+			})
+			require.NoError(t, err)
+			rawA, _ := leiosApplyTestSpendingTx(t, 0xf4, scriptTxId, 0)
+
+			_, err = leiosApplyTestApplyEndorserBlock(
+				t, ls, db, leiosApplyTestRankingPoint(0x33), 1, 940,
+				leiosApplyTestEbHash(0xf5),
+				cbor.RawMessage(rawI), rawA, cbor.RawMessage(rawI),
+			)
+			if tc.accepted {
+				require.NoError(t, err)
+				require.False(t, outputLiveIn(t, ls, scriptTxId, 0))
+				return
+			}
+			require.ErrorIs(t, err, ErrInvalidLeiosEndorserBlockTransactions)
+			require.ErrorContains(t, err, "exceeds protocol capacity")
 		})
 	}
 }

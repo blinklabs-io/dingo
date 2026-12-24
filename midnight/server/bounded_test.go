@@ -15,6 +15,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"testing"
 
@@ -34,6 +35,13 @@ func (chainDB) BlockByHash(_ context.Context, h []byte) (models.Block, error) {
 		return chainBlock(uint64(h[0])), nil
 	}
 	return models.Block{}, models.ErrBlockNotFound
+}
+
+func (d chainDB) RetainedBlockByHash(
+	ctx context.Context,
+	h []byte,
+) (models.Block, error) {
+	return d.BlockByHash(ctx, h)
 }
 
 func (chainDB) BlockByNumber(
@@ -111,4 +119,60 @@ func TestBoundedDatabaseWithNothingIndexed(t *testing.T) {
 	recent, err := db.BlocksRecent(context.Background(), 1)
 	require.NoError(t, err)
 	require.Empty(t, recent)
+}
+
+// ebbChainDB adds a Byron epoch boundary block after block 5: it shares
+// block 5's number and sits at a later slot. Every stored block reports
+// canonical.
+type ebbChainDB struct{ chainDB }
+
+var ebbBlock = models.Block{Number: 5, Slot: 55, Hash: []byte{100}}
+
+func (d ebbChainDB) BlockByHash(
+	ctx context.Context,
+	h []byte,
+) (models.Block, error) {
+	if bytes.Equal(h, ebbBlock.Hash) {
+		return ebbBlock, nil
+	}
+	return d.chainDB.BlockByHash(ctx, h)
+}
+
+func (d ebbChainDB) RetainedBlockByHash(
+	ctx context.Context,
+	h []byte,
+) (models.Block, error) {
+	return d.BlockByHash(ctx, h)
+}
+
+func (d ebbChainDB) IsCanonicalBlock(
+	ctx context.Context,
+	h []byte,
+) (bool, error) {
+	_, err := d.BlockByHash(ctx, h)
+	return err == nil, nil
+}
+
+func TestBoundedDatabaseHidesBlocksAboveTheTipSlot(t *testing.T) {
+	t.Parallel()
+	db := NewBoundedDatabase(
+		ebbChainDB{},
+		func(context.Context) (uint64, uint64, bool, error) {
+			return 50, 5, true, nil
+		},
+	)
+	ctx := context.Background()
+
+	_, err := db.BlockByHash(ctx, ebbBlock.Hash)
+	require.ErrorIs(t, err, models.ErrBlockNotFound)
+
+	canonical, err := db.IsCanonicalBlock(ctx, ebbBlock.Hash)
+	require.NoError(t, err)
+	require.False(t, canonical, "a boundary block above the tip slot")
+	canonical, err = db.IsCanonicalBlock(ctx, []byte{7})
+	require.NoError(t, err)
+	require.False(t, canonical, "a block above the tip number")
+	canonical, err = db.IsCanonicalBlock(ctx, []byte{5})
+	require.NoError(t, err)
+	require.True(t, canonical)
 }

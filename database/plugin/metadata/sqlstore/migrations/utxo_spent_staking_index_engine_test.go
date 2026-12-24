@@ -22,11 +22,11 @@ import (
 	"fmt"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/deferred"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
 	"github.com/blinklabs-io/dingo/internal/test/storagetest"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	mysqldriver "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/stretchr/testify/require"
@@ -108,7 +108,7 @@ func TestUtxoSpentStakingIndexUpgradeOnPostgres(t *testing.T) {
 	require.NoError(t, err)
 
 	for _, pending := range []bool{false, true} {
-		schema := fmt.Sprintf("dingo_v55_pg_%t_%d", pending, time.Now().UnixNano())
+		schema := testutil.UniqueName(fmt.Sprintf("dingo_v55_pg_%t", pending))
 		_, err = admin.Exec(`CREATE SCHEMA "` + schema + `"`)
 		require.NoError(t, err)
 		t.Cleanup(func() {
@@ -161,7 +161,7 @@ func TestUtxoSpentStakingIndexUpgradeOnMySQL(t *testing.T) {
 	require.NoError(t, err)
 
 	for _, pending := range []bool{false, true} {
-		database := fmt.Sprintf("dingo_v55_my_%t_%d", pending, time.Now().UnixNano())
+		database := testutil.UniqueName(fmt.Sprintf("dingo_v55_my_%t", pending))
 		_, err = admin.Exec("CREATE DATABASE `" + database + "`")
 		require.NoError(t, err)
 		t.Cleanup(func() {

@@ -178,7 +178,7 @@ func TestPeerChainSelectionEpochNonceAncestorAfterCutoffWithoutStoredNonce(t *te
 	require.NoError(t, err)
 	require.Empty(t, storedNonce, "ancestor should have no nonce in DB")
 
-	nonce, _, _, err := ls.peerChainSelectionEpochNonce(t.Context(),
+	nonce, _, _, _, err := ls.peerChainSelectionEpochNonce(t.Context(),
 		ouroboros.ConnectionId{},
 		targetHeader.block.Header(),
 		ls.loadConsensusSnapshot(),

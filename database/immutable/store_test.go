@@ -18,7 +18,6 @@ import (
 	"encoding/binary"
 	"os"
 	"path/filepath"
-	"sync"
 	"testing"
 
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -309,53 +308,36 @@ func truncateTo(t *testing.T, path string, size int64) {
 
 func ocommonOrigin() ocommon.Point { return ocommon.NewPointOrigin() }
 
-// syncCounter records which files the store fsyncs.
-type syncCounter struct {
-	mu    sync.Mutex
-	names map[string]int
-}
-
-func (c *syncCounter) sync(f *os.File) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.names[filepath.Base(f.Name())]++
-	return f.Sync()
-}
-
-func (c *syncCounter) count(name string) int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.names[name]
-}
-
 func TestStoreAdvancingChunkFsyncsFinishedChunk(t *testing.T) {
 	t.Parallel()
-	geom := Geometry{ChunkSlots: 10, CanContainEBB: false}
-	s, err := OpenStore(t.TempDir(), geom)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = s.Close() })
-	c := &syncCounter{names: map[string]int{}}
-	s.syncFile = c.sync
-	// First block lands in chunk 2, so chunks 0 and 1 are skipped trios.
-	_, err = s.Append(syntheticBlock(t, 1, 21, 1))
-	require.NoError(t, err)
-	for n := range 2 {
-		for _, ext := range []string{".chunk", ".secondary", ".primary"} {
-			require.Positive(t, c.count(ChunkName(uint64(n))+ext),
-				"skipped chunk %d%s was closed without fsync", n, ext)
-		}
-	}
-	// Crossing from chunk 2 to chunk 3 without calling Sync.
-	_, err = s.Append(syntheticBlock(t, 1, 25, 2))
-	require.NoError(t, err)
-	for _, ext := range []string{".chunk", ".secondary", ".primary"} {
-		require.Zero(t, c.count("00002"+ext))
-	}
-	_, err = s.Append(syntheticBlock(t, 1, 31, 3))
-	require.NoError(t, err)
-	for _, ext := range []string{".chunk", ".secondary", ".primary"} {
-		require.Positive(t, c.count("00002"+ext),
-			"finished chunk 2%s was closed without fsync", ext)
+	for _, extension := range []string{".chunk", ".secondary", ".primary"} {
+		t.Run(extension, func(t *testing.T) {
+			t.Parallel()
+			geom := Geometry{ChunkSlots: 10, CanContainEBB: false}
+			dir := t.TempDir()
+			s, err := OpenStore(dir, geom)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, s.Close()) })
+
+			// Fill the last slot of chunk 2 so rollover has no primary
+			// entries left to pad before syncing the three files.
+			tip := syntheticBlock(t, 1, 29, 1)
+			_, err = s.Append(tip)
+			require.NoError(t, err)
+			files := map[string]*os.File{
+				".chunk": s.chunkFile, ".secondary": s.secFile,
+				".primary": s.priFile,
+			}
+			require.NoError(t, files[extension].Close())
+
+			_, err = s.Append(syntheticBlock(t, 1, 31, 2))
+			require.ErrorIs(t, err, os.ErrClosed)
+			require.ErrorContains(t, err, "immutable store: sync:")
+			require.NoFileExists(t, filepath.Join(dir, "00003.chunk"))
+			got, ok := s.Tip()
+			require.True(t, ok)
+			require.Equal(t, StoreTip{Slot: tip.Slot, Hash: tip.Hash}, got)
+		})
 	}
 }
 

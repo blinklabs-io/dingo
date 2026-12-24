@@ -79,6 +79,14 @@ func TestRewardAccountOutputReadersUseIndexes(t *testing.T) {
 					_, err := store.GetRewardAccountOutputs(2, nil)
 					return err
 				}},
+				{"GetRewardAccountOutputsAfter", func() error {
+					after := &models.RewardAccountOutput{
+						StakingKey: key, PoolKeyHash: pool, RewardType: "member",
+					}
+					_, err := store.GetRewardAccountOutputsAfter(
+						2, after, 10, nil)
+					return err
+				}},
 				{"GetRewardAccountOutputsByCredential", func() error {
 					_, err := store.GetRewardAccountOutputsByCredential(
 						0, key, 10, 0, "desc", nil)
@@ -193,6 +201,16 @@ FROM (SELECT 0 AS credential_tag, x'11' AS staking_key) a`)
 					t.Logf("PLAN %s | %s", step.name, strings.ReplaceAll(plan, "\n", " ; "))
 					require.NotRegexp(t, tableScan, plan,
 						"%s: statement %s\nplan %s", step.name, statement, plan)
+					// The DRep power batch finds the epochs holding an
+					// unfolded credit with one pending-round seek per epoch
+					// before its credential read names them.
+					if strings.HasPrefix(trimmed, unfoldedEpochProbeSQL[:30]) {
+						require.Regexp(t,
+							`idx_reward_account_output_pending_round .*epoch>\?`,
+							plan, "%s: statement %s\nplan %s",
+							step.name, statement, plan)
+						continue
+					}
 					if credentialSteps[step.name] {
 						require.Contains(t, plan,
 							"idx_reward_account_output_credential_epoch",

@@ -121,7 +121,8 @@ func newMusashiEpoch8VoteManager(
 			committeeSize: 900,
 			tau:           big.NewRat(3, 4),
 		},
-		KeyProvider: &fakeLeiosKeyProvider{keys: keys},
+		KeyProvider:  &fakeLeiosKeyProvider{keys: keys},
+		SlotProvider: &fakeSlotProvider{slot: 8 * testSlotsPerEpoch},
 	})
 	require.NoError(t, err)
 	require.NoError(t, mgr.Start(context.Background()))
@@ -159,7 +160,7 @@ func TestValidateDijkstraCertificateMusashiVector(t *testing.T) {
 			8,
 			signers,
 			signature,
-			PrototypeVoteMessageBytes(hash),
+			PrototypeCertificateMessages(hash)...,
 		), "certificate for announcing block %s", cert.announcingRbHash)
 	}
 
@@ -170,7 +171,7 @@ func TestValidateDijkstraCertificateMusashiVector(t *testing.T) {
 		8,
 		signers,
 		signature,
-		PrototypeVoteMessageBytes(firstHash),
+		PrototypeCertificateMessages(firstHash)...,
 	), ErrInvalidCertificate)
 }
 
@@ -186,6 +187,6 @@ func TestValidateDijkstraCertificateMusashiVectorRejectsMissingSignerKey(
 		8,
 		signers,
 		signature,
-		PrototypeVoteMessageBytes(hash),
+		PrototypeCertificateMessages(hash)...,
 	), ErrInvalidCertificate)
 }

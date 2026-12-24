@@ -87,7 +87,7 @@ type TallyContext struct {
 	// gate (ledger LedgerStateConfig.DelegatorInactivityEnabled) into the
 	// lazy tallyDRepVotes fallback path (used when DRepState is nil, i.e.
 	// standalone/test callers). ProcessEpoch always uses the precomputed
-	// DRepState instead, loaded via LoadDRepVotingState with this same gate.
+	// DRepState instead, loaded with this same gate.
 	DelegatorInactivityOn bool
 }
 
@@ -296,23 +296,36 @@ func loadDRepStakeDistribution(
 	if err != nil {
 		return nil, fmt.Errorf("active proposal deposit stake distribution: %w", err)
 	}
+	// A deposit is credited through its return account's delegation, so it
+	// marks its DRep delegated; a zero amount must not create an entry.
 	for key, amount := range deposits.Credential {
+		if amount == 0 {
+			continue
+		}
 		powers[key], err = addUint64(powers[key], amount)
 		if err != nil {
 			return nil, fmt.Errorf("drep stake distribution deposits: %w", err)
 		}
 	}
-	virtual[models.DrepTypeAlwaysAbstain], err = addUint64(
-		virtual[models.DrepTypeAlwaysAbstain], deposits.Abstain,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("abstain stake distribution deposits: %w", err)
-	}
-	virtual[models.DrepTypeAlwaysNoConfidence], err = addUint64(
-		virtual[models.DrepTypeAlwaysNoConfidence], deposits.NoConfidence,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("no-confidence stake distribution deposits: %w", err)
+	for _, credit := range []struct {
+		drepType uint64
+		amount   uint64
+	}{
+		{models.DrepTypeAlwaysAbstain, deposits.Abstain},
+		{models.DrepTypeAlwaysNoConfidence, deposits.NoConfidence},
+	} {
+		if credit.amount == 0 {
+			continue
+		}
+		virtual[credit.drepType], err = addUint64(
+			virtual[credit.drepType], credit.amount,
+		)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"predefined drep %d stake distribution deposits: %w",
+				credit.drepType, err,
+			)
+		}
 	}
 
 	ret := make([]models.DRepStakeDistributionEntry, 0, len(dreps)+2)
@@ -321,8 +334,12 @@ func loadDRepStakeDistribution(
 			drep.CredentialTag,
 			drep.Credential,
 		)
-		stake := powers[ref.MapKey()]
-		if stake == 0 {
+		// Presence, not stake, decides membership: the reference pulser
+		// inserts a DRep for every delegating account, adding its stake,
+		// so a DRep whose delegators hold nothing is listed at 0 and only
+		// one nobody delegates to is absent.
+		stake, delegated := powers[ref.MapKey()]
+		if !delegated {
 			continue
 		}
 		ret = append(ret, models.DRepStakeDistributionEntry{
@@ -338,39 +355,20 @@ func loadDRepStakeDistribution(
 		}
 		return bytes.Compare(ret[i].Credential, ret[j].Credential) < 0
 	})
-	if stake := virtual[models.DrepTypeAlwaysAbstain]; stake > 0 {
+	if stake, delegated := virtual[models.DrepTypeAlwaysAbstain]; delegated {
 		ret = append(ret, models.DRepStakeDistributionEntry{
 			DRepType: uint8(models.DrepTypeAlwaysAbstain), //nolint:gosec // protocol enum is 2
 			Stake:    stake,
 		})
 	}
-	if stake := virtual[models.DrepTypeAlwaysNoConfidence]; stake > 0 {
+	stake, delegated := virtual[models.DrepTypeAlwaysNoConfidence]
+	if delegated {
 		ret = append(ret, models.DRepStakeDistributionEntry{
 			DRepType: uint8(models.DrepTypeAlwaysNoConfidence), //nolint:gosec // protocol enum is 3
 			Stake:    stake,
 		})
 	}
 	return ret, nil
-}
-
-// LoadDRepVotingState computes the DRep voting denominators for the
-// given epoch. It is the single heavy query (active DReps + batched
-// voting power) hoisted out of the per-proposal tally path.
-// delegatorInactivityOn mirrors the CIP-0163 reward-account inactivity gate
-// (ledger LedgerStateConfig.DelegatorInactivityEnabled): when true, the
-// voting-power queries exclude reward accounts whose expiration_epoch is
-// nonzero and stale relative to currentEpoch; when false the queries are
-// byte-identical to the pre-CIP behavior (no account is excluded).
-func LoadDRepVotingState(
-	ctx context.Context,
-	db ledgerdb.LedgerDB,
-	txn ledgerdb.Txn,
-	currentEpoch uint64,
-	delegatorInactivityOn bool,
-) (*DRepVotingState, error) {
-	return loadDRepVotingState(ctx,
-		db, txn, currentEpoch, currentEpoch, delegatorInactivityOn,
-	)
 }
 
 func loadDRepVotingState(
@@ -387,8 +385,9 @@ func loadDRepVotingState(
 	)
 }
 
-// loadDRepVotingStateWithExpiries is loadDRepVotingState with stored DRep
-// expiries replaced by expiryOverride where it holds the DRep.
+// loadDRepVotingStateWithExpiries computes the proposal-independent DRep
+// voting view, using expiryOverride for DReps whose expiry changes at the
+// boundary. The delegator inactivity gate filters both voting power queries.
 func loadDRepVotingStateWithExpiries(
 	ctx context.Context,
 	db ledgerdb.LedgerDB,
@@ -669,6 +668,15 @@ type SPOVotingState struct {
 	proposalDepositsIncluded bool
 }
 
+// InPoolDistribution reports whether the pool of a mark snapshot row is in
+// the ledger's pool distribution, which calculatePoolDistr builds from the
+// delegations and so holds a pool only when a credential delegates to it,
+// at zero stake when its delegators hold nothing. A row with stake has a
+// delegator even when it carries no delegator count.
+func InPoolDistribution(row *models.PoolStakeSnapshot) bool {
+	return row != nil && (row.DelegatorCount > 0 || row.TotalStake > 0)
+}
+
 // LoadSPOVotingState reads the "mark" pool stake snapshot for stakeEpoch
 // and sums its total stake.
 func LoadSPOVotingState(
@@ -728,7 +736,7 @@ func includeActiveProposalDepositsInSPOVotingState(
 
 	rowsByPool := make(map[string]*models.PoolStakeSnapshot, len(state.Dist))
 	for _, row := range state.Dist {
-		if row == nil {
+		if !InPoolDistribution(row) {
 			continue
 		}
 		if _, ok := rowsByPool[string(row.PoolKeyHash)]; !ok {
@@ -807,6 +815,37 @@ func includeActiveProposalDepositsInSPOVotingState(
 	return nil
 }
 
+// includeProposalDeposits adds the deposits of the proposals pending in the
+// tally's epoch to state, once.
+func (tc *TallyContext) includeProposalDeposits(
+	ctx context.Context,
+	state *SPOVotingState,
+) error {
+	if tc.DB == nil {
+		return nil
+	}
+	activeProposalEpoch := tc.CurrentEpoch
+	if tc.ActiveProposalEpoch != nil {
+		activeProposalEpoch = *tc.ActiveProposalEpoch
+	}
+	expiryEpoch := uint64(0)
+	if tc.DelegatorInactivityOn {
+		expiryEpoch = tc.CurrentEpoch
+	}
+	if err := includeActiveProposalDepositsInSPOVotingState(ctx,
+		tc.DB,
+		tc.Txn,
+		activeProposalEpoch,
+		expiryEpoch,
+		state,
+	); err != nil {
+		return fmt.Errorf(
+			"active proposal deposit SPO voting power: %w", err,
+		)
+	}
+	return nil
+}
+
 func tallySPOVotes(
 	ctx context.Context,
 	tc *TallyContext,
@@ -822,26 +861,8 @@ func tallySPOVotes(
 		}
 		tc.SPOState = state
 	}
-	if tc.DB != nil {
-		activeProposalEpoch := tc.CurrentEpoch
-		if tc.ActiveProposalEpoch != nil {
-			activeProposalEpoch = *tc.ActiveProposalEpoch
-		}
-		expiryEpoch := uint64(0)
-		if tc.DelegatorInactivityOn {
-			expiryEpoch = tc.CurrentEpoch
-		}
-		if err := includeActiveProposalDepositsInSPOVotingState(ctx,
-			tc.DB,
-			tc.Txn,
-			activeProposalEpoch,
-			expiryEpoch,
-			state,
-		); err != nil {
-			return fmt.Errorf(
-				"active proposal deposit SPO voting power: %w", err,
-			)
-		}
+	if err := tc.includeProposalDeposits(ctx, state); err != nil {
+		return err
 	}
 
 	dist := state.Dist

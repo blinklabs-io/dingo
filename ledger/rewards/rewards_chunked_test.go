@@ -116,6 +116,39 @@ func genChunkedSnapshot(
 	}, pools
 }
 
+func TestValidateSnapshotAllocations(t *testing.T) {
+	snapshot, _ := genChunkedSnapshot(rand.New(rand.NewSource(1)), 1, 1000)
+	if err := validateSnapshot(snapshot); err != nil {
+		t.Fatal(err)
+	}
+	allocations := testing.AllocsPerRun(10, func() {
+		if err := validateSnapshot(snapshot); err != nil {
+			panic(err)
+		}
+	})
+	if allocations > 6500 {
+		t.Fatalf("snapshot validation allocated %.0f times, want at most 6500", allocations)
+	}
+}
+
+// Not t.Parallel: testing.AllocsPerRun measures process-wide allocations.
+func TestApplyPoolMemberRewardsAllocations(t *testing.T) {
+	pool := genChunkedPool(rand.New(rand.NewSource(1)), 1, 1000)
+	poolReward := PoolReward{PoolReward: 1_000_000_000, LeaderReward: 10_000}
+	params := Parameters{
+		ProtocolMajorVersion: 12,
+		MinPoolMargin:        big.NewRat(1, 10),
+	}
+	allocations := testing.AllocsPerRun(10, func() {
+		if _, err := ApplyPoolMemberRewards(pool, poolReward, params); err != nil {
+			panic(err)
+		}
+	})
+	if allocations > 50 {
+		t.Fatalf("pool member rewards allocated %.0f times, want at most 50", allocations)
+	}
+}
+
 // poolSummaryOf strips Delegators/Owners, matching what a caller reading only
 // reward_pool_input rows (no reward_stake_input scan) would have for Pass 1.
 func poolSummaryOf(pool Pool) Pool {
@@ -223,14 +256,17 @@ func TestChunkedRewardSplitMatchesCalculate(t *testing.T) {
 		delegatorsPerPool int
 		fullPot           bool
 		pledgeLeverage    bool
+		poolMinima        bool
 	}{
-		{"single_pool_few_delegators", 1, 5, false, false},
-		{"few_pools_many_delegators", 7, 200, false, false},
-		{"many_small_pools", 60, 3, false, false},
-		{"full_pot_enabled", 15, 40, true, false},
-		{"pledge_leverage_enabled", 15, 40, false, true},
-		{"full_pot_and_pledge_leverage", 25, 25, true, true},
-		{"zero_stake_pools_mixed_in", 20, 0, false, false},
+		{"single_pool_few_delegators", 1, 5, false, false, false},
+		{"few_pools_many_delegators", 7, 200, false, false, false},
+		{"many_small_pools", 60, 3, false, false, false},
+		{"full_pot_enabled", 15, 40, true, false, false},
+		{"pledge_leverage_enabled", 15, 40, false, true, false},
+		{"full_pot_and_pledge_leverage", 25, 25, true, true, false},
+		{"zero_stake_pools_mixed_in", 20, 0, false, false, false},
+		{"pool_minima", 15, 40, false, false, true},
+		{"pool_minima_full_pot", 15, 40, true, false, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -267,6 +303,13 @@ func TestChunkedRewardSplitMatchesCalculate(t *testing.T) {
 				params.PledgeLeverageEnabled = true
 				params.PledgeLeverage = big.NewRat(3, 1)
 			}
+			if tc.poolMinima {
+				// Declared costs run from 100 to 1099 and margins below the
+				// floor occur, so both clamps bind for some pools.
+				params.ProtocolMajorVersion = 12
+				params.MinPoolCost = 600
+				params.MinPoolMargin = big.NewRat(1, 4)
+			}
 			pots := Pots{
 				Reserves: 13_000_000_000_000_000,
 				Treasury: 500_000_000_000,
@@ -275,6 +318,19 @@ func TestChunkedRewardSplitMatchesCalculate(t *testing.T) {
 
 			reference, err := Calculate(pots, snapshot, params)
 			require.NoError(t, err)
+			if tc.poolMinima {
+				unclamped := params
+				unclamped.MinPoolCost = 0
+				unclamped.MinPoolMargin = nil
+				without, err := Calculate(pots, snapshot, unclamped)
+				require.NoError(t, err)
+				require.NotEqual(
+					t,
+					rewardsToMap(without.AccountRewards),
+					rewardsToMap(reference.AccountRewards),
+					"the minima must bind for the case to prove the clamp",
+				)
+			}
 			refRewards := rewardsToMap(reference.AccountRewards)
 			refPoolRewards := poolRewardsToMap(reference.PoolRewards)
 

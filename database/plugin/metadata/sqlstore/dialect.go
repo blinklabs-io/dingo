@@ -225,16 +225,15 @@ func mysqlDeferredIndexPrefix(table, column string) bool {
 
 var mysqlDeferredIndexPrefixColumns = map[string]map[string]bool{
 	"utxo":                       {"amount": true},
+	"reward_stake_input":         {"staking_key": true},
 	"redeemer_script":            {"script_hash": true},
+	"redeemer_data":              {"hash": true},
 	"certs":                      {"block_hash": true},
 	"witness_scripts":            {"script_hash": true},
 	"transaction_metadata_label": {"label": true},
 }
 
 var mysqlForeignKeyIndexes = map[string]map[string]bool{
-	"utxo": {
-		"idx_utxo_spent_at_tx_id": true,
-	},
 	"redeemer":        {"idx_redeemer_transaction_id": true},
 	"key_witness":     {"idx_key_witness_transaction_id": true},
 	"witness_scripts": {"idx_witness_scripts_transaction_id": true},
@@ -251,15 +250,11 @@ func SQLiteDialect() Dialect {
 			return &sql.TxOptions{ReadOnly: readOnly}
 		},
 		analyze: execStatements("ANALYZE"),
-		// A bounded ANALYZE of every table rather than PRAGMA optimize:
-		// optimize re-analyzes a table only once its row count has moved by
-		// a large factor, so on tables growing steadily through a sync the
-		// statistics lagged far behind and steered queries to indexes that
-		// were selective only when the table was small. analysis_limit
-		// samples each index instead of reading it whole, which keeps the
-		// sole write connection's pause short, and the connection's own
-		// limit is restored afterwards so an explicit full ANALYZE stays
-		// exact.
+		// analysis_limit does not bound preliminary B-tree counts. Small
+		// databases retain native analysis under a byte cap; larger ones
+		// use bounded rowid samples and physical B-tree estimates.
+		// PRAGMA optimize's coarse growth threshold leaves steadily growing
+		// catch-up tables with stale plans.
 		optimize:       sqliteBoundedAnalyze,
 		updateFromJoin: standardUpdateFromJoinSQL,
 	}
@@ -396,13 +391,54 @@ func (d dialect) SupportsReturning() bool {
 	return d.name != "mysql"
 }
 
-// sqliteAnalysisLimit is the rows per index a periodic ANALYZE samples.
+// sqliteAnalysisLimit bounds the rowid sample copied from each table.
 const sqliteAnalysisLimit = 1000
 
-// sqliteBoundedAnalyze runs ANALYZE under analysis_limit, then restores the
-// connection's previous limit, which it can read only from an executor that
-// also queries.
+// sqliteBoundedAnalyze respects a smaller connection analysis_limit without
+// changing the behavior of an explicit full ANALYZE.
+//
+// On a *plannerStatsConn over a database too large for native analysis, each
+// table is analyzed and published on its own, and the write connection goes
+// back to its pool between tables. Writers on a single-connection pool then
+// wait for one table rather than the whole pass, which on a large IndexerDB
+// lasts minutes. A small database is analyzed natively in one step, which is
+// quick.
 func sqliteBoundedAnalyze(ctx context.Context, exec Execer) error {
+	conn, ok := exec.(*plannerStatsConn)
+	if !ok {
+		return sqliteBoundedAnalyzeTarget(ctx, exec, "")
+	}
+	small, err := sqliteFitsNativeAnalyze(ctx, conn)
+	if err != nil {
+		return err
+	}
+	if small {
+		return sqliteBoundedAnalyzeTarget(ctx, conn, "")
+	}
+	tables, err := sqliteListTables(ctx, conn, false)
+	if err != nil {
+		return err
+	}
+	for i, table := range tables {
+		if i > 0 {
+			if err := conn.yield(ctx); err != nil {
+				return err
+			}
+		}
+		if err := sqliteBoundedAnalyzeTarget(ctx, conn, table); err != nil {
+			return fmt.Errorf("analyze %s: %w", table, err)
+		}
+	}
+	return nil
+}
+
+// sqliteBoundedAnalyzeTarget is sqliteBoundedAnalyze for one index or table,
+// or for the whole database when target is empty.
+func sqliteBoundedAnalyzeTarget(
+	ctx context.Context,
+	exec Execer,
+	target string,
+) error {
 	previous := 0
 	if q, ok := exec.(interface {
 		QueryRowContext(context.Context, string, ...any) *sql.Row
@@ -418,7 +454,11 @@ func sqliteBoundedAnalyze(ctx context.Context, exec Execer) error {
 	if _, err := exec.ExecContext(ctx, fmt.Sprintf("PRAGMA analysis_limit = %d", limit)); err != nil {
 		return err
 	}
-	_, err := exec.ExecContext(ctx, "ANALYZE")
+
+	done, err := sqliteSmallNativeAnalyze(ctx, exec, target)
+	if err == nil && !done {
+		err = sqliteSampledAnalyze(ctx, exec, target, limit)
+	}
 	// Restore even when ctx was canceled mid-pass: a limit left behind would
 	// sample every later explicit ANALYZE on this connection.
 	if _, rerr := exec.ExecContext(

@@ -18,6 +18,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/config/cardano"
@@ -2178,7 +2179,7 @@ func TestWallClockSlotFromConfirmedHistory_EmptyCache(t *testing.T) {
 }
 
 // slotToTimeBehindHorizonState builds a ledger whose applied tip is near
-// genesis, with an injected wall clock far ahead of it, so the forecast horizon
+// genesis far behind the test clock, so the forecast horizon
 // is deterministically behind the current slot regardless of when the suite
 // runs.
 func slotToTimeBehindHorizonState(
@@ -2188,8 +2189,9 @@ func slotToTimeBehindHorizonState(
 ) (*LedgerState, uint64, time.Time) {
 	t.Helper()
 	cfg := newTestEraHistoryCfg(t)
-	systemStart := cfg.ShelleyGenesis().SystemStart
 	slotLength := time.Duration(slotLengthMs) * time.Millisecond
+	now := time.Now().UTC()
+	cfg.ShelleyGenesis().SystemStart = now.Add(-time.Duration(slotsAhead) * slotLength)
 
 	ls := &LedgerState{
 		epochCache: []models.Epoch{{
@@ -2203,10 +2205,6 @@ func slotToTimeBehindHorizonState(
 		currentTip: ochainsync.Tip{Point: ocommon.NewPoint(10, []byte("tip"))},
 		config:     LedgerStateConfig{CardanoNodeConfig: cfg},
 	}
-	// A fixed clock slotsAhead slots past genesis: hermetic, and far enough
-	// ahead that the era's safe zone cannot cover it.
-	now := systemStart.Add(time.Duration(slotsAhead) * slotLength)
-	ls.timeConv().nowFunc = func() time.Time { return now }
 	ls.publishSnapshotsLocked()
 	return ls, slotsAhead, now
 }
@@ -2223,51 +2221,53 @@ func slotToTimeBehindHorizonState(
 func TestSlotToTimeExtrapolatesNextSlotWhileBehindHorizon(t *testing.T) {
 	t.Parallel()
 
-	const slotLengthMs = 1000
-	ls, nowSlot, now := slotToTimeBehindHorizonState(
-		t, slotLengthMs, 5_000_000,
-	)
-	nextSlot := nowSlot + 1
+	synctest.Test(t, func(t *testing.T) {
+		const slotLengthMs = 1000
+		ls, nowSlot, now := slotToTimeBehindHorizonState(
+			t, slotLengthMs, 5_000_000,
+		)
+		nextSlot := nowSlot + 1
 
-	// Confirm the premise: that slot really is past the bounded horizon, so
-	// this test cannot silently become vacuous.
-	sum, err := ls.HardForkSummary()
-	require.NoError(t, err)
-	_, horizonErr := sum.SlotToTime(nextSlot)
-	require.ErrorIs(t, horizonErr, hardfork.ErrPastHorizon,
-		"premise: the next wall-clock slot must be past the forecast horizon")
+		// Confirm the premise: that slot really is past the bounded horizon, so
+		// this test cannot silently become vacuous.
+		sum, err := ls.HardForkSummary()
+		require.NoError(t, err)
+		_, horizonErr := sum.SlotToTime(nextSlot)
+		require.ErrorIs(t, horizonErr, hardfork.ErrPastHorizon,
+			"premise: the next wall-clock slot must be past the forecast horizon")
 
-	// SlotToTime must still resolve it, by extrapolating the current era.
-	when, err := ls.SlotToTime(nextSlot)
-	require.NoError(t, err,
-		"the slot clock must be able to resolve the next slot while behind")
-	assert.Equal(t, now.Add(time.Second), when,
-		"the next slot starts exactly one slot length after now")
+		// SlotToTime must still resolve it, by extrapolating the current era.
+		when, err := ls.SlotToTime(nextSlot)
+		require.NoError(t, err,
+			"the slot clock must be able to resolve the next slot while behind")
+		assert.Equal(t, now.Add(time.Second), when,
+			"the next slot starts exactly one slot length after now")
 
-	// Consecutive slots stay one slot length apart.
-	next2, err := ls.SlotToTime(nextSlot + 1)
-	require.NoError(t, err)
-	assert.Equal(t, time.Second, next2.Sub(when))
+		// Consecutive slots stay one slot length apart.
+		next2, err := ls.SlotToTime(nextSlot + 1)
+		require.NoError(t, err)
+		assert.Equal(t, time.Second, next2.Sub(when))
 
-	// An arbitrary future slot stays bounded: the escape hatch is only for
-	// operational timing, not a general weakening of the horizon.
-	_, err = ls.SlotToTime(nextSlot + 1_000_000)
-	require.ErrorIs(t, err, hardfork.ErrPastHorizon,
-		"a far-future slot must still be past the horizon")
+		// An arbitrary future slot stays bounded: the escape hatch is only for
+		// operational timing, not a general weakening of the horizon.
+		_, err = ls.SlotToTime(nextSlot + 1_000_000)
+		require.ErrorIs(t, err, hardfork.ErrPastHorizon,
+			"a far-future slot must still be past the horizon")
 
-	// Slot 0 keeps its genesis special case.
-	genesis, err := ls.SlotToTime(0)
-	require.NoError(t, err)
-	assert.Equal(t, ls.config.CardanoNodeConfig.ShelleyGenesis().SystemStart,
-		genesis)
+		// Slot 0 keeps its genesis special case.
+		genesis, err := ls.SlotToTime(0)
+		require.NoError(t, err)
+		assert.Equal(t, ls.config.CardanoNodeConfig.ShelleyGenesis().SystemStart,
+			genesis)
 
-	// A slot inside the horizon is still answered by the bounded Summary.
-	inHorizon, err := ls.SlotToTime(100)
-	require.NoError(t, err)
-	assert.Equal(t,
-		ls.config.CardanoNodeConfig.ShelleyGenesis().SystemStart.
-			Add(100*time.Second),
-		inHorizon)
+		// A slot inside the horizon is still answered by the bounded Summary.
+		inHorizon, err := ls.SlotToTime(100)
+		require.NoError(t, err)
+		assert.Equal(t,
+			ls.config.CardanoNodeConfig.ShelleyGenesis().SystemStart.
+				Add(100*time.Second),
+			inHorizon)
+	})
 }
 
 // previewWedgeLedgerState reproduces the ledger state the from-genesis Preview

@@ -1631,3 +1631,46 @@ func TestDeleteUtxoBlobsUsesCallerBlobTxn(t *testing.T) {
 	require.Equal(t, 1, store.txns[0].rollbackCount,
 		"the caller's rollback must discard the staged blob deletes")
 }
+
+type guardedTestTx struct {
+	lcommon.Transaction
+	guards []lcommon.Credential
+}
+
+func (t guardedTestTx) GuardingCredentials() []lcommon.Credential {
+	return t.guards
+}
+
+// The script index reads a guarding redeemer's guards from the transaction it
+// is handed, so the metadata-only wrapper must still expose them.
+func TestMetadataOnlyTransactionExposesGuardingCredentials(t *testing.T) {
+	t.Parallel()
+	input, err := mockledger.NewSimpleTransactionInput(
+		bytes.Repeat([]byte{0x89}, lcommon.Blake2b256Size),
+		0,
+	)
+	require.NoError(t, err)
+	output, err := mockledger.NewTransactionOutputBuilder().
+		WithAddress("addr1qytna5k2fq9ler0fuk45j7zfwv7t2zwhp777nvdjqqfr5tz8ztpwnk8zq5ngetcz5k5mckgkajnygtsra9aej2h3ek5seupmvd").
+		WithLovelace(1_000_000).
+		Build()
+	require.NoError(t, err)
+	tx, err := mockledger.NewTransactionBuilder().
+		WithId(bytes.Repeat([]byte{0x43}, lcommon.Blake2b256Size)).
+		WithInputs(input).
+		WithOutputs(output).
+		Build()
+	require.NoError(t, err)
+	guards := []lcommon.Credential{{
+		CredType:   lcommon.CredentialTypeScriptHash,
+		Credential: lcommon.NewBlake2b224(bytes.Repeat([]byte{0xb3}, 28)),
+	}}
+	var wrapped lcommon.Transaction = metadataOnlyTransaction{
+		Transaction: guardedTestTx{Transaction: tx, guards: guards},
+	}
+	guarded, ok := wrapped.(interface {
+		GuardingCredentials() []lcommon.Credential
+	})
+	require.True(t, ok, "wrapper does not expose GuardingCredentials")
+	require.Equal(t, guards, guarded.GuardingCredentials())
+}

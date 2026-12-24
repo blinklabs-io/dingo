@@ -90,7 +90,7 @@ func TestMigrateToIndexerDBKeepsADatumOfAnUnspentOutputInAnExpiredBlock(
 		})
 	}))
 	// Expiry rewrites the output's entry as raw CBOR, as a released store did.
-	_, err = db.PruneBlock(t.Context(), first.Slot, first.Hash)
+	_, _, err = db.PruneBlock(t.Context(), first.Slot, first.Hash)
 	require.NoError(t, err)
 	require.NoError(t, rt.Close(t.Context()))
 

@@ -47,7 +47,36 @@ const (
 	// slot-aligned forging loop, so it must finish before the next mainnet
 	// slot.
 	maxKESAgentSignTimeout = time.Second
+	// minLedgerUtxoMemTableSize is the smallest memtable the live UTxO set's
+	// Badger store opens with: Badger limits a transaction to 15% of the
+	// memtable and refuses a store whose value threshold, 1 MiB, exceeds that,
+	// so the memtable must be at least ceil(1 MiB / 0.15) bytes.
+	minLedgerUtxoMemTableSize = 6990507
 )
+
+// ValidateLedgerUtxoStorageSizes rejects a negative live UTxO set Badger
+// size, and a non-zero memtable smaller than the store opens with.
+func ValidateLedgerUtxoStorageSizes(
+	blockCacheSize, memTableSize int64,
+) []error {
+	var errs []error
+	if blockCacheSize < 0 {
+		errs = append(errs, errors.New(
+			"ledgerUtxoBlockCacheSize must not be negative",
+		))
+	}
+	if memTableSize < 0 {
+		errs = append(errs, errors.New(
+			"ledgerUtxoMemTableSize must not be negative",
+		))
+	} else if memTableSize != 0 && memTableSize < minLedgerUtxoMemTableSize {
+		errs = append(errs, fmt.Errorf(
+			"ledgerUtxoMemTableSize must be zero or at least %d bytes, got %d",
+			minLedgerUtxoMemTableSize, memTableSize,
+		))
+	}
+	return errs
+}
 
 // ValidateKESKeySources rejects a block producer that names both a local KES
 // signing key file and a KES agent socket: an operator's explicit choice of
@@ -313,7 +342,7 @@ func ValidateBarkEventSources(sources []BarkEventSource) []error {
 		if err != nil || u.Host == "" ||
 			(u.Scheme != "http" && u.Scheme != "https") {
 			errs = append(errs, fmt.Errorf(
-				"%s: url must be an http or https URL, got %q", key, src.URL,
+				"%s: url must be an http or https URL", key,
 			))
 		}
 	}
@@ -453,7 +482,10 @@ func ValidateKeyWatchInterval(interval time.Duration) error {
 func ValidateMithrilPublicBaseURL(value string) error {
 	u, err := url.Parse(value)
 	if err != nil {
-		return fmt.Errorf("invalid URL: %w", err)
+		// The *url.Error quotes value: a '/', '?' or '#' in a password
+		// ends the authority early, and the password is then reported as
+		// an invalid port.
+		return errors.New("invalid URL: malformed URL")
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "https" && scheme != "http" {
@@ -469,20 +501,16 @@ func ValidateMithrilPublicBaseURL(value string) error {
 	return nil
 }
 
-// AcceptedChainsyncStrategies mirrors
-// chainsync.AcceptedHeaderSyncStrategyNames (the accepted-name list
-// chainsync.ParseHeaderSyncStrategy is derived from). internal/config
-// cannot import chainsync without pulling node subsystems into the
-// config package, so the two lists are kept in sync by a parity test in
-// cmd/dingo (which can import both).
+// AcceptedChainsyncStrategies mirrors the names accepted by
+// chainsync.ParseHeaderSyncStrategy. The chainsync tests check parity
+// in both directions.
 var AcceptedChainsyncStrategies = []string{
 	"", "primary", "parallel", "round-robin", "roundrobin", "round_robin",
 }
 
 // AcceptedMithrilBackends mirrors mithril.AcceptedBackends plus the
 // empty string (which selects the default v2), matching cmd/dingo's
-// resolveMithrilBackend. Kept in sync by the same parity test in
-// cmd/dingo as AcceptedChainsyncStrategies.
+// resolveMithrilBackend. A parity test in cmd/dingo checks both lists.
 var AcceptedMithrilBackends = []string{"", "v2"}
 
 // FullPotRewardsStandardNetwork reports whether network/networkMagic identifies
@@ -660,6 +688,42 @@ func hasCapNetBindService() bool {
 	return false
 }
 
+type apiListenerHosts struct {
+	mcp        string
+	blockfrost string
+	utxorpc    string
+}
+
+func effectiveAPIListenerHosts(c *Config) apiListenerHosts {
+	hosts := apiListenerHosts{
+		mcp:        "127.0.0.1",
+		blockfrost: c.BindAddr,
+		utxorpc:    "127.0.0.1",
+	}
+	if host, ok := c.Plugins.API.Mcp.Config["host"].(string); ok {
+		hosts.mcp = host
+		if host == "" {
+			hosts.mcp = c.BindAddr
+		}
+	}
+	if c.Plugins.API.Blockfrost.Provider == "builtin" {
+		hosts.blockfrost = "127.0.0.1"
+		if host, ok := c.Plugins.API.Blockfrost.Config["host"].(string); ok {
+			hosts.blockfrost = host
+			if host == "" {
+				hosts.blockfrost = c.BindAddr
+			}
+		}
+	}
+	if host, ok := c.Plugins.API.Utxorpc.Config["host"].(string); ok {
+		hosts.utxorpc = host
+		if host == "" {
+			hosts.utxorpc = c.BindAddr
+		}
+	}
+	return hosts
+}
+
 // validate is the deterministic core of Validate. minBindable is the
 // lowest port the process may bind (0 for a privileged process, 1024
 // for a typical unprivileged one); it is a parameter so tests do not
@@ -720,6 +784,16 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 	if c.LedgerUtxoCheckpointKeep < 0 {
 		errs = append(errs, errors.New(
 			"ledgerUtxoCheckpointKeep must not be negative",
+		))
+	}
+	errs = append(errs, ValidateLedgerUtxoStorageSizes(
+		c.LedgerUtxoBlockCacheSize, c.LedgerUtxoMemTableSize,
+	)...)
+
+	if c.TxSubmissionMaxPerSecond != nil && *c.TxSubmissionMaxPerSecond < 0 {
+		errs = append(errs, fmt.Errorf(
+			"invalid txSubmissionMaxPerSecond: %d (must be zero or positive)",
+			*c.TxSubmissionMaxPerSecond,
 		))
 	}
 
@@ -825,23 +899,7 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 	blockfrostPort := APIPluginPort(c.Plugins.API.Blockfrost)
 	kupoPort := APIPluginPort(c.Plugins.API.Kupo)
 	meshPort := APIPluginPort(c.Plugins.API.Mesh)
-	blockfrostHost := c.BindAddr
-	if c.Plugins.API.Blockfrost.Provider == "builtin" {
-		blockfrostHost = "127.0.0.1"
-		if host, ok := c.Plugins.API.Blockfrost.Config["host"].(string); ok {
-			blockfrostHost = host
-			if host == "" {
-				blockfrostHost = c.BindAddr
-			}
-		}
-	}
-	mcpHost := "127.0.0.1"
-	if host, ok := c.Plugins.API.Mcp.Config["host"].(string); ok {
-		mcpHost = host
-		if host == "" {
-			mcpHost = c.BindAddr
-		}
-	}
+	apiHosts := effectiveAPIListenerHosts(c)
 	// Each entry's host is the bind address the listener actually uses
 	// at runtime: bindAddr for public listeners, privateBindAddr for the
 	// private listener, debugBindAddr for pprof, metricsBindAddr for
@@ -875,21 +933,28 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 		{"barkPort", c.BarkHost, c.BarkPort, serving, false},
 		{
 			"plugins.api.mcp.config.port",
-			mcpHost,
+			apiHosts.mcp,
 			APIPluginPort(c.Plugins.API.Mcp),
 			serving,
 			false,
 		},
 		{
-			"plugins.api.utxorpc.config.port",
+			"plugins.api.ogmios.config.port",
 			c.BindAddr,
+			APIPluginPort(c.Plugins.API.Ogmios),
+			serving,
+			false,
+		},
+		{
+			"plugins.api.utxorpc.config.port",
+			apiHosts.utxorpc,
 			utxorpcPort,
 			serving,
 			false,
 		},
 		{
 			"plugins.api.blockfrost.config.port",
-			blockfrostHost,
+			apiHosts.blockfrost,
 			blockfrostPort,
 			apiListeners,
 			false,
@@ -977,7 +1042,7 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 
 	// The shared api.tls mode enum is checked here so a typo is
 	// caught once, with a single clear message, rather than surfacing
-	// identically from every one of the four API providers that inherit
+	// identically from every API provider that inherits
 	// it. Certificate/key presence is deliberately NOT
 	// checked here: a provider legitimately may supply only its own
 	// certFilePath/keyFilePath while inheriting just `mode: server` from
@@ -1016,6 +1081,7 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 		"barkEventBufferSize":              c.BarkEventBufferSize,
 		"barkEventMaxSubscribers":          c.BarkEventMaxSubscribers,
 		"barkEventMaxSubscribersPerClient": c.BarkEventMaxSubscribersPerClient,
+		"barkMaxRequestBytes":              c.BarkMaxRequestBytes,
 	} {
 		if v < 0 {
 			errs = append(errs, fmt.Errorf(
@@ -1426,9 +1492,23 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 					agg.PhiF,
 				))
 			}
+			if agg.CloseStakeFraction != 0 &&
+				!(agg.CloseStakeFraction > 0 && agg.CloseStakeFraction <= 1) {
+				errs = append(errs, fmt.Errorf(
+					"invalid mithril.server.aggregator.closeStakeFraction %v: "+
+						"must be in (0, 1], or 0 for the default 2/3",
+					agg.CloseStakeFraction,
+				))
+			}
 			if agg.GenesisSigningKeyFile == "" {
 				errs = append(errs, errors.New(
 					"mithril.server.aggregator.genesisSigningKeyFile is required "+
+						"when the aggregator is enabled",
+				))
+			}
+			if agg.StakeDistributionFile == "" {
+				errs = append(errs, errors.New(
+					"mithril.server.aggregator.stakeDistributionFile is required "+
 						"when the aggregator is enabled",
 				))
 			}
@@ -1487,6 +1567,11 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 			c.Mithril.DownloadMaxBytes,
 		))
 	}
+	// Only a serving node runs the signer; one-shot commands sharing the
+	// configuration never load its settings.
+	if c.Mithril.Signer.Enabled && effectiveMode.RequiresListeners() {
+		errs = append(errs, c.validateMithrilSigner()...)
+	}
 
 	if c.DelegatorInactivityEnabled &&
 		(c.DelegatorInactivity < 1 || c.DelegatorInactivity > 10000) {
@@ -1518,7 +1603,7 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 		switch {
 		case c.DMQ.SocketPath == "":
 			errs = append(errs, errors.New("dmq.socketPath must be set"))
-		case sameSocketPath(c.DMQ.SocketPath, c.SocketPath):
+		case sameFilePath(c.DMQ.SocketPath, c.SocketPath):
 			errs = append(errs, errors.New(
 				"dmq.socketPath must differ from socketPath",
 			))
@@ -1576,7 +1661,8 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 	// (see checkDirWritable) for a subsystem they never start.
 	if serving &&
 		(c.DatabaseLifecycle.SnapshotEnabled || c.BarkPort > 0) &&
-		c.DatabaseLifecycle.SnapshotDir != "" {
+		c.DatabaseLifecycle.SnapshotDir != "" &&
+		!c.snapshotDirWaitsForSwapRecovery() {
 		if err := checkDirWritable(c.DatabaseLifecycle.SnapshotDir); err != nil {
 			errs = append(errs, fmt.Errorf(
 				"databaseLifecycle.snapshotDir %q is not usable: %w (if "+
@@ -1616,9 +1702,9 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 			errs = append(errs, errors.New(
 				"invalid databaseLifecycle.snapshotCloudDestination: must be a URI like s3://bucket/prefix or gcs://bucket/prefix",
 			))
-		} else if !snapshotCloudSchemeSupported(u.Scheme) {
+		} else if !snapshotCloudSchemeSupported(u.Scheme) && u.Scheme != c.Plugins.Storage.Backup.Provider {
 			errs = append(errs, fmt.Errorf(
-				"invalid databaseLifecycle.snapshotCloudDestination: cloud scheme %q is unavailable in this build (s3/gcs require -tags dingo_extra_plugins)",
+				"invalid databaseLifecycle.snapshotCloudDestination: cloud scheme %q is unavailable in this build (configure plugins.storage.backup or build with -tags dingo_extra_plugins for s3/gcs)",
 				u.Scheme,
 			))
 		}
@@ -1828,18 +1914,67 @@ func validatePathNoTraversal(setting, path string) error {
 	return nil
 }
 
-// sameSocketPath reports whether two Unix socket paths name the same file,
-// comparing them resolved against the working directory.
-func sameSocketPath(a, b string) bool {
+// sameFilePath reports whether two paths name the same file, comparing them
+// resolved against the working directory and through symbolic links.
+func sameFilePath(a, b string) bool {
 	if a == "" || b == "" {
 		return false
 	}
-	absA, errA := filepath.Abs(a)
-	absB, errB := filepath.Abs(b)
-	if errA != nil || errB != nil {
-		return filepath.Clean(a) == filepath.Clean(b)
+	return resolveFilePath(a) == resolveFilePath(b)
+}
+
+// resolveFilePath returns path made absolute with symbolic links resolved as
+// far as the path exists.
+func resolveFilePath(path string) string {
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return filepath.Clean(path)
 	}
-	return absA == absB
+	// A path that does not exist yet still lies below directories that do, so
+	// resolve the deepest existing ancestor and re-attach the missing tail.
+	// Otherwise a file reached through a symlinked directory compares unequal
+	// to the same file named by the directory's real path.
+	missing := ""
+	current := absolute
+	for {
+		if resolved, err := filepath.EvalSymlinks(current); err == nil {
+			return filepath.Join(resolved, missing)
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return filepath.Clean(absolute)
+		}
+		missing = filepath.Join(filepath.Base(current), missing)
+		current = parent
+	}
+}
+
+// snapshotDirWaitsForSwapRecovery reports whether creating snapshotDir now
+// could recreate a database directory that an interrupted live restore swap
+// removed. The swap leaves the old database at <databasePath>.pre-restore and
+// no databasePath, and recovery rolls back only while databasePath is absent,
+// so a snapshotDir inside it must not be created before recovery runs. The
+// snapshot code creates the directory itself when it takes a snapshot. The
+// suffix is the node package's preRestoreBackupSuffix.
+func (c *Config) snapshotDirWaitsForSwapRecovery() bool {
+	if !pathInside(c.DatabaseLifecycle.SnapshotDir, c.DatabasePath) {
+		return false
+	}
+	backup := resolveFilePath(c.DatabasePath) + ".pre-restore"
+	_, err := os.Lstat(backup)
+	return err == nil
+}
+
+// pathInside reports whether path is dir or lies under it.
+func pathInside(path, dir string) bool {
+	if path == "" || dir == "" {
+		return false
+	}
+	rel, err := filepath.Rel(resolveFilePath(dir), resolveFilePath(path))
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // validateDMQTopologyFile checks that a configured DMQ topology file is a
@@ -1904,6 +2039,130 @@ func validateDMQPeers(c DMQConfig) []error {
 				c.ListenIPv6Address,
 			))
 		}
+	}
+	return errs
+}
+
+// validateMithrilSigner checks an enabled Mithril signer: every setting is
+// present, the key files exist, the endpoint is well-formed and, when block
+// production is also enabled, the signer shares its KES key and operational
+// certificate.
+func (c *Config) validateMithrilSigner() []error {
+	signer := c.Mithril.Signer
+	var errs []error
+	var missing []string
+	for _, setting := range []struct{ name, value string }{
+		{"kesKey", signer.KESKey},
+		{"operationalCert", signer.OperationalCert},
+		{"coldVkey", signer.ColdVKey},
+		{"stmKey", signer.STMKey},
+	} {
+		if setting.value == "" {
+			missing = append(missing, setting.name)
+		}
+	}
+	if len(missing) > 0 {
+		errs = append(errs, fmt.Errorf(
+			"mithril.signer enabled but missing required settings: %v",
+			missing,
+		))
+	}
+	for _, setting := range []struct{ name, value string }{
+		{"kesKey", signer.KESKey},
+		{"operationalCert", signer.OperationalCert},
+		{"coldVkey", signer.ColdVKey},
+	} {
+		if setting.value == "" {
+			continue
+		}
+		info, err := os.Stat(setting.value)
+		switch {
+		case err != nil:
+			errs = append(errs, fmt.Errorf(
+				"invalid mithril.signer.%s: %w", setting.name, err,
+			))
+		case !info.Mode().IsRegular():
+			errs = append(errs, fmt.Errorf(
+				"invalid mithril.signer.%s: %q is not a regular file",
+				setting.name, setting.value,
+			))
+		}
+	}
+	// The signer falls back to the bootstrap aggregator, so that URL meets
+	// the signer's rules too when it is the one used.
+	setting := "mithril.signer.aggregatorEndpoint"
+	endpoint := signer.AggregatorEndpoint
+	if endpoint == "" {
+		setting = "mithril.aggregatorUrl"
+		endpoint = c.Mithril.AggregatorURL
+	}
+	if endpoint != "" {
+		parsed, err := url.Parse(endpoint)
+		switch {
+		case err != nil || parsed.Hostname() == "":
+			errs = append(errs, fmt.Errorf(
+				"invalid %s: must be a URL with a host", setting,
+			))
+		case parsed.User != nil || parsed.ForceQuery || parsed.RawQuery != "" ||
+			parsed.Fragment != "" || strings.Contains(endpoint, "#"):
+			errs = append(errs, fmt.Errorf(
+				"invalid %s: must not include userinfo, query, or fragment",
+				setting,
+			))
+		case parsed.Scheme != "https" &&
+			(parsed.Scheme != "http" || !c.Mithril.AllowInsecureHTTP):
+			errs = append(errs, fmt.Errorf(
+				"invalid %s: must use https unless "+
+					"mithril.allowInsecureHttp is set",
+				setting,
+			))
+		}
+	}
+	// A live restore empties the database directory, so a key kept there is
+	// lost, and the STM key cannot be recreated under the same registration.
+	for _, setting := range []struct{ name, value string }{
+		{"kesKey", signer.KESKey},
+		{"operationalCert", signer.OperationalCert},
+		{"coldVkey", signer.ColdVKey},
+		{"stmKey", signer.STMKey},
+	} {
+		if pathInside(setting.value, c.DatabasePath) {
+			errs = append(errs, fmt.Errorf(
+				"mithril.signer.%s must not be inside databasePath: "+
+					"a database restore deletes it",
+				setting.name,
+			))
+		}
+	}
+	// The signer evolves the KES key it shares with the block producer, so it
+	// must use the key and certificate of one pool the node forges for. An
+	// agent-backed pool keeps its key off disk, so it can never match; a pool
+	// missing its paths is reported by the block producer's own validation.
+	var producing, matched bool
+	for _, pool := range chainProducerPools(c) {
+		agent := pool.ShelleyKESAgentSocket != "" ||
+			len(pool.RemoteAgentAddresses()) > 0
+		if pool.ShelleyOperationalCertificate == "" ||
+			(pool.ShelleyKESKey == "" && !agent) {
+			continue
+		}
+		producing = true
+		if pool.ShelleyKESKey != "" &&
+			sameFilePath(signer.KESKey, pool.ShelleyKESKey) &&
+			sameFilePath(
+				signer.OperationalCert,
+				pool.ShelleyOperationalCertificate,
+			) {
+			matched = true
+		}
+	}
+	if producing && !matched && signer.KESKey != "" &&
+		signer.OperationalCert != "" {
+		errs = append(errs, errors.New(
+			"mithril.signer.kesKey and mithril.signer.operationalCert must "+
+				"be the shelleyKesKey and shelleyOperationalCertificate of "+
+				"one block producer pool",
+		))
 	}
 	return errs
 }

@@ -15,11 +15,14 @@
 package kesagent
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/pem"
 	"math/big"
 	"net"
@@ -68,10 +71,11 @@ func newTestCert(t *testing.T, name string) testCert {
 	require.NoError(t, err)
 	parsed, err := x509.ParseCertificate(der)
 	require.NoError(t, err)
+	sum := sha256.Sum256(parsed.RawSubjectPublicKeyInfo)
 	return testCert{
 		tls:  tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv},
 		x509: parsed,
-		spki: SPKIFingerprint(parsed.RawSubjectPublicKeyInfo),
+		spki: hex.EncodeToString(sum[:]),
 	}
 }
 
@@ -102,6 +106,9 @@ type fakeRemoteAgent struct {
 	accepts  atomic.Int32
 	signs    atomic.Int32
 	admitFix func(*attestationResponse)
+	// dropAdmission, when set and true for a request, closes the
+	// connection without answering that admission request.
+	dropAdmission func(attestationRequest) bool
 	// beforeSign, when set, runs after a sign request is read and before it
 	// is answered.
 	beforeSign func()
@@ -126,6 +133,16 @@ type fakeRemoteAgent struct {
 	messages [][]byte
 	// profiles is every admission request's profile, in arrival order.
 	profiles []string
+	// kesVKeys is every admission request's KES vkey, in arrival order.
+	kesVKeys [][]byte
+}
+
+// admittedKESVKeys returns the KES vkey of every admission request the agent
+// read.
+func (a *fakeRemoteAgent) admittedKESVKeys() [][]byte {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([][]byte(nil), a.kesVKeys...)
 }
 
 // admittedProfiles returns the profile of every admission request the agent
@@ -236,7 +253,11 @@ func (a *fakeRemoteAgent) serve(conn net.Conn, skeyData, vkey, opCert []byte) {
 	}
 	a.mu.Lock()
 	a.profiles = append(a.profiles, req.Profile)
+	a.kesVKeys = append(a.kesVKeys, req.KESVKey)
 	a.mu.Unlock()
+	if a.dropAdmission != nil && a.dropAdmission(req) {
+		return
+	}
 	resp := attestationResponse{
 		Type:     "attestation_response",
 		Protocol: AttestedProtocolID,
@@ -372,6 +393,198 @@ func TestRemoteClientNamesItsProfileAtAdmission(t *testing.T) {
 		// session as before.
 		require.Equal(t, []string{profile}, a.admittedProfiles())
 	}
+}
+
+func TestRemoteClientSelectsTheAgentProfileByKESKey(t *testing.T) {
+	t.Parallel()
+	skeyData, vkey, opCert := testKESMaterial(t)
+	client := newTestCert(t, "node")
+	a := startFakeRemoteAgent(t, client, skeyData, vkey, opCert)
+	c := newTestRemoteClient(t, a, client, vkey, opCert, a.server.spki)
+	require.NoError(t, c.Prepare())
+	require.Equal(t, [][]byte{vkey}, a.admittedKESVKeys())
+
+	// An agent that cannot select a profile for that key says so in the
+	// response, and the node reports it as an admission failure.
+	b := startFakeRemoteAgent(t, client, skeyData, vkey, opCert)
+	b.admitFix = func(r *attestationResponse) {
+		*r = attestationResponse{
+			Type:     "attestation_response",
+			Protocol: AttestedProtocolID,
+			Nonce:    r.Nonce,
+			Provider: r.Provider,
+			Error:    "kesagent: no profile serves the requested KES key",
+		}
+	}
+	d := newTestRemoteClient(t, b, client, vkey, opCert, b.server.spki)
+	err := d.Prepare()
+	require.ErrorIs(t, err, ErrRemoteAdmission)
+	require.ErrorContains(t, err, "no profile serves the requested KES key")
+	require.Zero(t, b.signs.Load())
+}
+
+// An agent that selects its profile by the request's KES vkey, as bursa's
+// does, refuses a node that still holds the pre-rotation key. The node must
+// then ask again without the key so the agent offers its rotated opcert.
+func TestRemoteClientOffersRotatedOpCertToKeySelectingAgent(t *testing.T) {
+	t.Parallel()
+	skeyData, vkey, opCert := testKESMaterial(t)
+	local, err := bursa.DecodeOpCert(opCert)
+	require.NoError(t, err)
+	newVKey := bytes.Repeat([]byte{7}, ed25519.PublicKeySize)
+	newer, err := cbor.Encode([]any{
+		[]any{newVKey, local.IssueNumber + 1, local.KESPeriod, local.ColdSig},
+		local.ColdVKey,
+	})
+	require.NoError(t, err)
+	client := newTestCert(t, "node")
+	a := startFakeRemoteAgent(t, client, skeyData, vkey, opCert)
+	a.admitFix = func(r *attestationResponse) {
+		sent := a.admittedKESVKeys()
+		if k := sent[len(sent)-1]; len(k) != 0 && !bytes.Equal(k, newVKey) {
+			*r = attestationResponse{
+				Type:     "attestation_response",
+				Protocol: AttestedProtocolID,
+				Nonce:    r.Nonce,
+				Provider: r.Provider,
+				Error:    "kesagent: client role not permitted",
+			}
+			return
+		}
+		r.KESVKey = newVKey
+		r.OpCert = newer
+	}
+	certFile, keyFile := client.writePEM(t)
+	offers := make(chan []byte, 2)
+	c, err := NewRemoteClient(RemoteConfig{
+		Address:          a.addr,
+		ClientCertFile:   certFile,
+		ClientKeyFile:    keyFile,
+		ServerSPKISHA256: a.server.spki,
+		KESVKey:          vkey,
+		OpCert:           opCert,
+		OnNewerOpCert:    func(b []byte) { offers <- b },
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+	require.ErrorIs(t, c.Prepare(), ErrRemoteAdmission)
+	select {
+	case got := <-offers:
+		require.Equal(t, newer, got)
+	case <-time.After(5 * time.Second):
+		t.Fatal("rotated opcert was never offered")
+	}
+	// The key-selected request came first, the retry carried no key.
+	got := a.admittedKESVKeys()
+	require.Len(t, got, 2)
+	require.Equal(t, vkey, got[0])
+	require.Empty(t, got[1])
+}
+
+// An agent serving several profiles selects one by the request's KES vkey or
+// by name, as bursa's does, and refuses a request carrying neither. After a
+// rotation the node's key selects nothing, so only the profile name still
+// identifies its pool: with Profile set the retry is answered with the
+// rotated opcert, and with it unset the node reports that Profile is needed.
+func TestRemoteClientRotationOnMultiProfileAgent(t *testing.T) {
+	t.Parallel()
+	skeyData, vkey, opCert := testKESMaterial(t)
+	local, err := bursa.DecodeOpCert(opCert)
+	require.NoError(t, err)
+	newVKey := bytes.Repeat([]byte{7}, ed25519.PublicKeySize)
+	newer, err := cbor.Encode([]any{
+		[]any{newVKey, local.IssueNumber + 1, local.KESPeriod, local.ColdSig},
+		local.ColdVKey,
+	})
+	require.NoError(t, err)
+	for _, profile := range []string{"pool-a", ""} {
+		a := startFakeRemoteAgentOn(
+			t, fakePlainTCP, testCert{}, skeyData, vkey, opCert,
+		)
+		a.admitFix = func(r *attestationResponse) {
+			sent := a.admittedKESVKeys()
+			names := a.admittedProfiles()
+			key, name := sent[len(sent)-1], names[len(names)-1]
+			refuse := ""
+			switch {
+			case len(key) != 0 && !bytes.Equal(key, newVKey):
+				refuse = "kesagent: unknown profile: no active key matches"
+			case len(key) == 0 && name == "":
+				refuse = "kesagent: request does not select a profile"
+			case len(key) == 0 && name != "pool-a":
+				refuse = "kesagent: unknown profile"
+			}
+			if refuse != "" {
+				*r = attestationResponse{
+					Type:     "attestation_response",
+					Protocol: AttestedProtocolID,
+					Nonce:    r.Nonce,
+					Provider: r.Provider,
+					Error:    refuse,
+				}
+				return
+			}
+			r.KESVKey = newVKey
+			r.OpCert = newer
+		}
+		offers := make(chan []byte, 2)
+		c, err := NewRemoteClient(RemoteConfig{
+			Address:       a.addr,
+			Plaintext:     true,
+			Profile:       profile,
+			KESVKey:       vkey,
+			OpCert:        opCert,
+			SignTimeout:   2 * time.Second,
+			OnNewerOpCert: func(b []byte) { offers <- b },
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = c.Close() })
+		err = c.Prepare()
+		require.ErrorIs(t, err, ErrRemoteAdmission)
+		require.Equal(t, []string{profile, profile}, a.admittedProfiles())
+		if profile == "" {
+			require.ErrorIs(t, err, ErrRemoteProfileUnset)
+			require.Empty(t, offers)
+			continue
+		}
+		require.NotErrorIs(t, err, ErrRemoteProfileUnset)
+		select {
+		case got := <-offers:
+			require.Equal(t, newer, got)
+		case <-time.After(5 * time.Second):
+			t.Fatal("rotated opcert was never offered")
+		}
+	}
+}
+
+// A retry without the KES vkey that fails on its own keeps the refusal that
+// caused it: the error still reports the agent's reason and ErrRemoteAdmission.
+func TestRemoteClientAdmissionRetryKeepsTheRefusal(t *testing.T) {
+	t.Parallel()
+	skeyData, vkey, opCert := testKESMaterial(t)
+	client := newTestCert(t, "node")
+	a := startFakeRemoteAgent(t, client, skeyData, vkey, opCert)
+	a.admitFix = func(r *attestationResponse) {
+		*r = attestationResponse{
+			Type:     "attestation_response",
+			Protocol: AttestedProtocolID,
+			Nonce:    r.Nonce,
+			Provider: r.Provider,
+			Error:    "kesagent: no profile serves the requested KES key",
+		}
+	}
+	a.dropAdmission = func(req attestationRequest) bool {
+		return len(req.KESVKey) == 0
+	}
+	c := newTestRemoteClient(t, a, client, vkey, opCert, a.server.spki)
+	err := c.Prepare()
+	require.ErrorIs(t, err, ErrRemoteAdmission)
+	require.ErrorContains(t, err, "no profile serves the requested KES key")
+	require.ErrorContains(t, err, "read attestation response")
+	got := a.admittedKESVKeys()
+	require.Len(t, got, 2)
+	require.Equal(t, vkey, got[0])
+	require.Empty(t, got[1])
 }
 
 func TestRemoteClientRefusesWrongOrMissingPin(t *testing.T) {
@@ -773,8 +986,8 @@ func TestRemoteClientRedialsAStaleSession(t *testing.T) {
 }
 
 // silentAgent accepts TCP connections and never speaks TLS, so a dial hangs
-// until its deadline.
-func silentAgent(t *testing.T) string {
+// until the returned stop closes its connections.
+func silentAgent(t *testing.T) (addr string, stop func()) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -794,7 +1007,7 @@ func silentAgent(t *testing.T) string {
 			conns = append(conns, c)
 		}
 	}()
-	return ln.Addr().String()
+	return ln.Addr().String(), func() { _ = ln.Close() }
 }
 
 // A Prepare stuck dialing must not hold a sign past its own SignTimeout, nor
@@ -804,45 +1017,59 @@ func TestRemoteClientHungPrepareDoesNotStallSignOrChecks(t *testing.T) {
 	_, vkey, opCert := testKESMaterial(t)
 	client := newTestCert(t, "node")
 	certFile, keyFile := client.writePEM(t)
+	agentAddr, stopAgent := silentAgent(t)
 	c, err := NewRemoteClient(RemoteConfig{
-		Address:          silentAgent(t),
+		Address:          agentAddr,
 		ClientCertFile:   certFile,
 		ClientKeyFile:    keyFile,
 		ServerSPKISHA256: client.spki,
 		KESVKey:          vkey,
 		OpCert:           opCert,
-		HelloTimeout:     3 * time.Second,
+		HelloTimeout:     time.Minute,
 		SignTimeout:      300 * time.Millisecond,
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = c.Close() })
+	// Registered after Close, so it runs first. Stopping the agent closes the
+	// connection the pending Prepare is dialing, which ends that Prepare and
+	// releases its hold on the session; Close does not wait for it, so
+	// without this a failing run would leave the Prepare dialing until
+	// HelloTimeout.
+	t.Cleanup(stopAgent)
 
 	prepared := make(chan error, 1)
 	go func() { prepared <- c.Prepare() }()
 	require.Eventually(t, func() bool { return len(c.turn) == 1 },
 		2*time.Second, 5*time.Millisecond, "Prepare never started dialing")
 
-	start := time.Now()
-	_, err = c.Sign(0, []byte("header"))
-	require.Error(t, err)
-	require.Less(t, time.Since(start), time.Second,
-		"Sign must give up within its SignTimeout while Prepare dials")
+	// Each call below must return while the Prepare is still dialing: the
+	// agent never answers, so the Prepare ends only once stopAgent closes the
+	// connection.
+	signErr := make(chan error, 1)
+	go func() {
+		_, err := c.Sign(0, []byte("header"))
+		signErr <- err
+	}()
+	require.Error(t, testutil.RequireReceive(t, signErr, 5*time.Second,
+		"Sign must give up within its SignTimeout while Prepare dials"))
+	require.Empty(t, prepared, "Prepare must still be dialing")
 
-	start = time.Now()
-	_ = c.CheckReady()
-	require.Less(t, time.Since(start), 100*time.Millisecond,
+	checked := make(chan struct{})
+	go func() {
+		_ = c.CheckReady()
+		close(checked)
+	}()
+	testutil.RequireReceive(t, checked, 5*time.Second,
 		"CheckReady must not wait on a dial")
+	require.Empty(t, prepared, "Prepare must still be dialing")
 
-	start = time.Now()
-	require.NoError(t, c.Close())
-	require.Less(t, time.Since(start), 100*time.Millisecond,
-		"Close must not wait on a dial")
-	select {
-	case err := <-prepared:
-		require.Error(t, err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("Prepare did not return")
-	}
+	closed := make(chan error, 1)
+	go func() { closed <- c.Close() }()
+	require.NoError(t, testutil.RequireReceive(t, closed, 5*time.Second,
+		"Close must not wait on a dial"))
+	stopAgent()
+	require.Error(t, testutil.RequireReceive(t, prepared, 5*time.Second,
+		"Prepare did not return"))
 }
 
 // After a failed dial the backoff stops Prepare, but a sign at a leader slot
@@ -963,7 +1190,9 @@ func TestRemoteClientOffersANewerOpCertForTheSamePool(t *testing.T) {
 				))
 				return
 			}
-			testutil.RequireNoReceive(t, offers, 20*time.Millisecond,
+			// The offer is made synchronously within admission, so Prepare
+			// returning means it has been made or never will be.
+			require.Empty(t, offers,
 				"a mismatch that cannot be a rotation is not offered")
 		})
 	}
@@ -1216,6 +1445,8 @@ func TestRemoteClientReplacementWaitsForASignInFlight(t *testing.T) {
 		<-signGate
 	}
 	c := newTestRemoteClient(t, a, client, vkey, opCert, a.server.spki)
+	swapWaiting := make(chan struct{}, 1)
+	c.swapWaiting = func() { swapWaiting <- struct{}{} }
 	t.Cleanup(releaseAdmission)
 	t.Cleanup(releaseSign)
 
@@ -1238,11 +1469,10 @@ func TestRemoteClientReplacementWaitsForASignInFlight(t *testing.T) {
 		"agent never read the sign request")
 
 	releaseAdmission()
-	// Not arriving is the claim: Prepare has its replacement but must not
-	// swap while the sign holds the session.
-	require.Never(t, func() bool { return len(prepared) != 0 },
-		300*time.Millisecond, 10*time.Millisecond,
-		"the swap must wait for the sign in flight")
+	// The replacement is admitted and has found the turn busy: it is now
+	// blocked behind the sign, so the swap cannot have happened.
+	testutil.RequireReceive(t, swapWaiting, 5*time.Second,
+		"the replacement never waited for the sign in flight")
 	c.mu.Lock()
 	same := c.conn == old
 	c.mu.Unlock()
@@ -1306,6 +1536,8 @@ func TestRemoteClientPrepareWaitsForAReplacementInFlight(t *testing.T) {
 	a := startFakeRemoteAgent(t, client, skeyData, vkey, opCert)
 	held, release := failingSecondAdmission(t, a)
 	c := newTestRemoteClient(t, a, client, vkey, opCert, a.server.spki)
+	awaiting := make(chan struct{}, 1)
+	c.awaitingReplacement = func() { awaiting <- struct{}{} }
 	t.Cleanup(release)
 
 	require.NoError(t, c.Prepare())
@@ -1319,18 +1551,21 @@ func TestRemoteClientPrepareWaitsForAReplacementInFlight(t *testing.T) {
 		"replacement admission never started")
 	second := make(chan error, 1)
 	go func() { second <- c.Prepare() }()
-	// Not arriving is the claim: the replacement is still being admitted.
-	require.Never(t, func() bool { return len(second) != 0 },
-		300*time.Millisecond, 10*time.Millisecond,
-		"a Prepare must wait for the replacement in flight")
+	testutil.RequireReceive(t, awaiting, 5*time.Second,
+		"the second Prepare never waited for the replacement in flight")
+	// The replacement is held, so its outcome does not exist yet.
+	require.Empty(t, second, "a Prepare must wait for the replacement in flight")
 
 	release()
-	require.ErrorIs(t, testutil.RequireReceive(
-		t, first, 5*time.Second, "first Prepare returned"), ErrRemoteAdmission)
-	require.Error(t, testutil.RequireReceive(
+	firstErr := testutil.RequireReceive(
+		t, first, 5*time.Second, "first Prepare returned")
+	require.ErrorIs(t, firstErr, ErrRemoteAdmission)
+	require.Equal(t, firstErr, testutil.RequireReceive(
 		t, second, 5*time.Second, "second Prepare returned"),
-		"the waiting Prepare must report the failed replacement")
-	require.Equal(t, int32(2), a.accepts.Load(),
+		"the waiting Prepare must report the replacement's own outcome")
+	// The replacement's refusal is retried once without the KES vkey, so it
+	// is two admissions after the first; the waiter adds none.
+	require.Equal(t, int32(3), a.accepts.Load(),
 		"the waiting Prepare must not admit a session of its own")
 }
 
@@ -1390,6 +1625,22 @@ func TestRemoteClientReplacementKeepsItsAdmissionTime(t *testing.T) {
 	held, releaseAdmission := slowSecondAdmission(t, a)
 	signing, releaseSign := gateSigns(a)
 	c := newTestRemoteClient(t, a, client, vkey, opCert, a.server.spki)
+	// The clock moves an hour on once the swap starts waiting for the sign.
+	// The replacement reads it and waits in one goroutine, so a reading at
+	// admission sees admittedAt and a reading taken at the swap does not.
+	admittedAt := time.Now().Add(time.Hour)
+	var waited atomic.Bool
+	c.admitClock = func() time.Time {
+		if waited.Load() {
+			return admittedAt.Add(time.Hour)
+		}
+		return admittedAt
+	}
+	swapWaiting := make(chan struct{}, 1)
+	c.swapWaiting = func() {
+		waited.Store(true)
+		swapWaiting <- struct{}{}
+	}
 	t.Cleanup(releaseAdmission)
 	t.Cleanup(releaseSign)
 
@@ -1414,10 +1665,8 @@ func TestRemoteClientReplacementKeepsItsAdmissionTime(t *testing.T) {
 	releaseAdmission()
 	// The admission completes while the sign holds the session, so the swap
 	// waits for the sign.
-	require.Never(t, func() bool { return len(prepared) != 0 },
-		500*time.Millisecond, 10*time.Millisecond,
-		"the swap must wait for the sign in flight")
-	beforeSwap := time.Now()
+	testutil.RequireReceive(t, swapWaiting, 5*time.Second,
+		"the replacement never waited for the sign in flight")
 	releaseSign()
 	require.NoError(t, testutil.RequireReceive(
 		t, signed, 5*time.Second, "Sign returned"))
@@ -1428,6 +1677,6 @@ func TestRemoteClientReplacementKeepsItsAdmissionTime(t *testing.T) {
 	lastUsed := c.lastUsed
 	c.mu.Unlock()
 	require.True(t, replaced)
-	require.True(t, lastUsed.Before(beforeSwap),
+	require.Equal(t, admittedAt, lastUsed,
 		"the successor's freshness must count from its admission")
 }

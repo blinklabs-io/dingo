@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 
@@ -159,43 +160,187 @@ func (ls *LedgerState) registrationHistoryReader(
 
 // stakeHistoryView returns ref's events as txn sees the set, oldest first:
 // the committed events, cut back by each staged rollback, with the staged
-// batches' events laid over them.
+// batches' events laid over them. It holds utxoSetApplyMu for reading across
+// the staged sample and the committed read: the set applies a batch and
+// forgets it under the write lock, so no batch moves from staged to
+// committed in between, and a batch applied after the sample cannot lay its
+// older events over the newer committed ones.
 func (ls *LedgerState) stakeHistoryView(
 	r RegistrationHistoryReader,
 	txn ledgerdb.Txn,
 	ref models.StakeCredentialRef,
 ) ([]StakeEvent, error) {
+	ls.utxoSetApplyMu.RLock()
+	defer ls.utxoSetApplyMu.RUnlock()
+	staged := ls.stagedStakeHistoryLocked(txn, ref)
 	events, err := r.StakeHistory(ref)
 	if err != nil {
 		return nil, err
 	}
-	for _, o := range ls.stagedOps(txn) {
-		if o.rollbackTo != nil {
-			to := *o.rollbackTo
-			events = slices.DeleteFunc(events, func(e StakeEvent) bool {
-				return e.Slot > to
-			})
-		}
-		for _, c := range o.stakeEvents {
-			if !sameRef(c.Ref, ref) {
-				continue
+	return overlayStakeEvents(events, staged), nil
+}
+
+// stagedStakeBatch is a staged batch as a read of one credential's history
+// sees it: the lowest slot it rolls the set back to, and its events of the
+// credential in staging order.
+type stagedStakeBatch struct {
+	rollbackTo *uint64
+	events     []StakeEvent
+}
+
+// stagedStakeHistoryLocked returns, in staging order, the batches txn sees that
+// roll the set back or stage an event of ref. A read takes only these: an
+// apply chunk is one transaction, so its batch can hold thousands of events,
+// and each certificate's validation reads its credential's history. The
+// caller holds utxoSetApplyMu for reading.
+func (ls *LedgerState) stagedStakeHistoryLocked(
+	txn ledgerdb.Txn,
+	ref models.StakeCredentialRef,
+) []stagedStakeBatch {
+	batches := ls.stagedBatchesSeenBy(txn)
+	ls.utxoSetMu.Lock()
+	defer ls.utxoSetMu.Unlock()
+	var out []stagedStakeBatch
+	for _, b := range batches {
+		sb := stagedStakeBatch{rollbackTo: batchRollbackTo(b)}
+		n := 0
+		for _, c := range b.stakeEvents {
+			if sameRef(c.Ref, ref) {
+				n++
 			}
-			events = slices.DeleteFunc(events, func(e StakeEvent) bool {
-				return e.Slot == c.Event.Slot && e.Position == c.Event.Position
-			})
-			events = append(events, c.Event)
+		}
+		if n > 0 {
+			sb.events = make([]StakeEvent, 0, n)
+			for _, c := range b.stakeEvents {
+				if sameRef(c.Ref, ref) {
+					sb.events = append(sb.events, c.Event)
+				}
+			}
+		}
+		if sb.rollbackTo != nil || len(sb.events) > 0 {
+			out = append(out, sb)
 		}
 	}
-	slices.SortFunc(events, func(a, b StakeEvent) int {
-		if stakeEventBefore(a, b) {
-			return -1
+	return out
+}
+
+// overlayStakeEvents lays the staged batches over committed and returns the
+// events oldest first. The result is that of applying the batches in order,
+// each its rollback and then its events, an event replacing any at its slot
+// and position. When no batch rolls back and the committed and staged events
+// are each in strictly increasing slot and position order, as a chain stages
+// them, it merges the two lists. Otherwise it makes one pass from the newest
+// staged event back: an event survives unless a later batch's rollback is
+// below its slot or a later staged event has its slot and position.
+func overlayStakeEvents(
+	committed []StakeEvent,
+	staged []stagedStakeBatch,
+) []StakeEvent {
+	if len(staged) == 0 {
+		slices.SortFunc(committed, compareStakeEvents)
+		return committed
+	}
+	if out, ok := mergeStakeEvents(committed, staged); ok {
+		return out
+	}
+	return replayStakeEvents(committed, staged)
+}
+
+// mergeStakeEvents lays the staged events over committed in one merge of the
+// two, when no batch rolls back and each list is in strictly increasing slot
+// and position order, so neither holds two events at one slot and position.
+// Otherwise it reports false.
+func mergeStakeEvents(
+	committed []StakeEvent,
+	staged []stagedStakeBatch,
+) ([]StakeEvent, bool) {
+	for i := 1; i < len(committed); i++ {
+		if !stakeEventBefore(committed[i-1], committed[i]) {
+			return nil, false
 		}
-		if stakeEventBefore(b, a) {
-			return 1
+	}
+	n := 0
+	var last *StakeEvent
+	for _, b := range staged {
+		if b.rollbackTo != nil {
+			return nil, false
 		}
-		return 0
-	})
-	return events, nil
+		for i := range b.events {
+			if last != nil && !stakeEventBefore(*last, b.events[i]) {
+				return nil, false
+			}
+			last = &b.events[i]
+		}
+		n += len(b.events)
+	}
+	out := make([]StakeEvent, 0, len(committed)+n)
+	i := 0
+	for _, b := range staged {
+		for _, s := range b.events {
+			for i < len(committed) && stakeEventBefore(committed[i], s) {
+				out = append(out, committed[i])
+				i++
+			}
+			if i < len(committed) && !stakeEventBefore(s, committed[i]) {
+				// The staged event replaces the committed one at its slot
+				// and position.
+				i++
+			}
+			out = append(out, s)
+		}
+	}
+	return append(out, committed[i:]...), true
+}
+
+// replayStakeEvents is overlayStakeEvents in one pass from the newest staged
+// event back, for batches that roll back or events out of order.
+func replayStakeEvents(
+	committed []StakeEvent,
+	staged []stagedStakeBatch,
+) []StakeEvent {
+	type key struct{ slot, position uint64 }
+	n := 0
+	for _, b := range staged {
+		n += len(b.events)
+	}
+	replaced := make(map[key]struct{}, n)
+	kept := make([]StakeEvent, 0, n)
+	floor := uint64(math.MaxUint64)
+	for _, b := range slices.Backward(staged) {
+		for _, e := range slices.Backward(b.events) {
+			k := key{e.Slot, e.Position}
+			if _, ok := replaced[k]; !ok && e.Slot <= floor {
+				kept = append(kept, e)
+			}
+			replaced[k] = struct{}{}
+		}
+		// The batch's rollback applies before its own events, so it cuts
+		// only the events of the batches before it.
+		if b.rollbackTo != nil {
+			floor = min(floor, *b.rollbackTo)
+		}
+	}
+	events := make([]StakeEvent, 0, len(committed)+len(kept))
+	for _, e := range committed {
+		if _, ok := replaced[key{e.Slot, e.Position}]; !ok && e.Slot <= floor {
+			events = append(events, e)
+		}
+	}
+	slices.Reverse(kept)
+	events = append(events, kept...)
+	slices.SortFunc(events, compareStakeEvents)
+	return events
+}
+
+// compareStakeEvents orders events by stakeEventBefore.
+func compareStakeEvents(a, b StakeEvent) int {
+	if stakeEventBefore(a, b) {
+		return -1
+	}
+	if stakeEventBefore(b, a) {
+		return 1
+	}
+	return 0
 }
 
 // stakeCredentialsInRangeView returns the credentials with an event applied in

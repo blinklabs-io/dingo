@@ -40,7 +40,6 @@ type withheldAncestryFixture struct {
 	now   time.Time
 
 	mu       sync.Mutex
-	tipHash  []byte
 	withheld bool
 	armed    []time.Time
 	timers   []func()
@@ -54,9 +53,8 @@ func newWithheldAncestryFixture(t *testing.T) *withheldAncestryFixture {
 	bus := event.NewEventBus(nil, nil)
 	t.Cleanup(bus.Close)
 	f := &withheldAncestryFixture{
-		conn:    newTestConnId("127.0.0.1:6000", "10.0.0.1:3001"),
-		now:     time.Unix(1_700_000_000, 0),
-		tipHash: []byte("applied-tip-1"),
+		conn: newTestConnId("127.0.0.1:6000", "10.0.0.1:3001"),
+		now:  time.Unix(1_700_000_000, 0),
 	}
 	cfg := dchainsync.DefaultConfig()
 	cfg.Now = func() time.Time {
@@ -82,16 +80,15 @@ func newWithheldAncestryFixture(t *testing.T) *withheldAncestryFixture {
 		f.mu.Unlock()
 		return func() {}
 	}
-	f.o.chainsyncLocalTipBlock = func() (uint64, uint64) {
-		return withheldTipBlock, 2160
-	}
-	f.o.chainsyncLocalChainTips = func() ([]byte, []byte) {
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		return f.tipHash, f.tipHash
-	}
-	f.o.chainSelectionShouldVerifyHeaderCrypto = func(ocommon.Point) bool { return true }
-	f.o.chainSelectionVerifyHeaderCrypto = func(
+	ls := newTestLedgerState(t)
+	installTestLedger(f.o, ls)
+	tip := testChainTip(
+		withheldTipBlock*20, withheldTipBlock, gledger.Blake2b256{0xa0},
+	)
+	appendTestChainTip(t, ls.Chain(), tip)
+	publishTestAppliedTip(t, ls, tip)
+	testHeaderCrypto(f.o).shouldVerify = func(ocommon.Point) bool { return true }
+	testHeaderCrypto(f.o).verify = func(
 		ouroboros.ConnectionId,
 		gledger.BlockHeader,
 	) (uint64, error) {
@@ -108,12 +105,6 @@ func newWithheldAncestryFixture(t *testing.T) *withheldAncestryFixture {
 func (f *withheldAncestryFixture) setWithheld(v bool) {
 	f.mu.Lock()
 	f.withheld = v
-	f.mu.Unlock()
-}
-
-func (f *withheldAncestryFixture) setAppliedTip(hash string) {
-	f.mu.Lock()
-	f.tipHash = []byte(hash)
 	f.mu.Unlock()
 }
 
@@ -223,13 +214,20 @@ func TestChainsyncWithheldAncestryReintersectsConnection(t *testing.T) {
 	// The resync handler restarted the protocol. A new applied tip inside the
 	// repeat window still waits.
 	f.o.cancelFutureHeaderResync(f.conn)
-	f.setAppliedTip("applied-tip-2")
+	c := f.o.ledgerState.Chain()
+	initial := c.Tip()
+	next := testChainTip(
+		initial.Point.Slot+20, initial.BlockNumber+1, gledger.Blake2b256{0xb0},
+	)
+	appendTestChainTip(t, c, next)
+	setTestLedgerTip(t, f.o, next)
 	f.deliver(t, withheldTipBlock+2)
 	require.Equal(t, 1, f.armedCount(), "the repeat window spaces resyncs")
 
 	// Redelivered headers withheld again at the tip already retried: no
 	// second resync even once the window has passed.
-	f.setAppliedTip("applied-tip-1")
+	require.NoError(t, c.Rollback(t.Context(), initial.Point))
+	setTestLedgerTip(t, f.o, initial)
 	f.clearRepeatWindow()
 	for block := uint64(withheldTipBlock + 2); block < withheldTipBlock+6; block++ {
 		f.deliver(t, block)
@@ -237,7 +235,8 @@ func TestChainsyncWithheldAncestryReintersectsConnection(t *testing.T) {
 	require.Equal(t, 1, f.armedCount(), "one resync per applied tip")
 
 	// A new applied tip after the window may re-intersect again.
-	f.setAppliedTip("applied-tip-2")
+	appendTestChainTip(t, c, next)
+	setTestLedgerTip(t, f.o, next)
 	f.deliver(t, withheldTipBlock+2)
 	require.Equal(t, 2, f.armedCount())
 }

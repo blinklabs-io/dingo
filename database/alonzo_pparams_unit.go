@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/nodesettings"
@@ -273,36 +274,31 @@ func (d *Database) repairAlonzoPParamsUnit(ctx context.Context) (bool, error) {
 				),
 			}
 		}
-		// Re-encoding the row unchanged must reproduce the stored bytes
-		// exactly before a rewrite is trusted. Without that check a codec
-		// difference anywhere else in the struct would be persisted
-		// silently alongside the corrected key 17.
-		verbatim, err := cbor.Encode(&params)
+		// Only key 17's item is rewritten. Every other item, and the array
+		// head, keeps its stored bytes, so a codec change elsewhere in the
+		// struct (such as the cost-model list length form) can neither block
+		// the repair nor be persisted alongside it.
+		corrected, err := replaceAlonzoAdaPerUtxoByte(row.Cbor, word)
 		if err != nil {
 			return false, errAlonzoPParamsUnitUnrepairable{
 				reason: fmt.Sprintf(
-					"protocol-parameter row %d does not re-encode: %v",
+					"protocol-parameter row %d cannot have key 17 rewritten in place: %v",
 					row.ID,
 					err,
 				),
 			}
 		}
-		if !bytes.Equal(verbatim, row.Cbor) {
+		// The rewritten row must decode to the stored parameters with only
+		// key 17 changed before it is trusted.
+		want := params
+		want.AdaPerUtxoByte = word
+		var got alonzo.AlonzoProtocolParameters
+		if _, err := cbor.Decode(corrected, &got); err != nil ||
+			!reflect.DeepEqual(got, want) {
 			return false, errAlonzoPParamsUnitUnrepairable{
 				reason: fmt.Sprintf(
-					"protocol-parameter row %d does not round-trip through the Alonzo codec",
+					"protocol-parameter row %d does not decode to its stored parameters after key 17 is rewritten",
 					row.ID,
-				),
-			}
-		}
-		params.AdaPerUtxoByte = word
-		corrected, err := cbor.Encode(&params)
-		if err != nil {
-			return false, errAlonzoPParamsUnitUnrepairable{
-				reason: fmt.Sprintf(
-					"corrected protocol-parameter row %d does not encode: %v",
-					row.ID,
-					err,
 				),
 			}
 		}
@@ -344,4 +340,66 @@ func (d *Database) repairAlonzoPParamsUnit(ctx context.Context) (bool, error) {
 		"lovelace_per_utxo_word", word,
 	)
 	return true, nil
+}
+
+// Positions in the encoded alonzo.AlonzoProtocolParameters array. The array
+// carries ProtocolMajor and ProtocolMinor as separate items where the update
+// map has one key, so AdaPerUtxoByte (update key 17) sits at index 18.
+const (
+	alonzoPParamsArrayLen     = 26
+	alonzoAdaPerUtxoByteIndex = 18
+)
+
+// replaceAlonzoAdaPerUtxoByte returns stored, an encoded Alonzo
+// protocol-parameter array, with the AdaPerUtxoByte item replaced by value.
+// The array head, every other item and any indefinite-length break are copied
+// from stored verbatim rather than re-encoded.
+func replaceAlonzoAdaPerUtxoByte(stored []byte, value uint64) ([]byte, error) {
+	count, headerSize, indefinite := cbor.ArrayInfo(stored)
+	if count < 0 {
+		return nil, errors.New("row is not a CBOR array")
+	}
+	var items []cbor.RawMessage
+	if _, err := cbor.Decode(stored, &items); err != nil {
+		return nil, err
+	}
+	if len(items) != alonzoPParamsArrayLen ||
+		(!indefinite && count != len(items)) {
+		return nil, fmt.Errorf(
+			"row has %d items, want %d",
+			len(items),
+			alonzoPParamsArrayLen,
+		)
+	}
+	// The splice offsets are only right if the decoded items tile the stored
+	// bytes exactly, so check that rather than assume it.
+	offset := int(headerSize)
+	start := 0
+	for i, item := range items {
+		if i == alonzoAdaPerUtxoByteIndex {
+			start = offset
+		}
+		if offset+len(item) > len(stored) ||
+			!bytes.Equal(stored[offset:offset+len(item)], item) {
+			return nil, fmt.Errorf("item %d is not stored verbatim", i)
+		}
+		offset += len(item)
+	}
+	end := offset
+	if indefinite {
+		end++
+	}
+	if end != len(stored) || (indefinite && stored[offset] != 0xff) {
+		return nil, errors.New("row has bytes outside its array items")
+	}
+	encoded, err := cbor.Encode(value)
+	if err != nil {
+		return nil, err
+	}
+	old := items[alonzoAdaPerUtxoByteIndex]
+	corrected := make([]byte, 0, len(stored)-len(old)+len(encoded))
+	corrected = append(corrected, stored[:start]...)
+	corrected = append(corrected, encoded...)
+	corrected = append(corrected, stored[start+len(old):]...)
+	return corrected, nil
 }

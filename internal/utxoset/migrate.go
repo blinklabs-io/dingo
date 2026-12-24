@@ -61,11 +61,7 @@ type MigrationEnv struct {
 	// FreeBytes returns the bytes available for the set's directory; nil
 	// skips the space check.
 	FreeBytes func() (uint64, error)
-	// Hook, when non-nil, is called after each step with the step's name; an
-	// error it returns stops the migration there, as a crash would. Tests
-	// use it to stop between steps.
-	Hook   func(step string) error
-	Logger *slog.Logger
+	Logger    *slog.Logger
 }
 
 // ErrMigrationInsufficientSpace is wrapped by the error MigrateFromSQL
@@ -95,12 +91,6 @@ func (s *Set) MigrateFromSQL(
 	if log == nil {
 		log = s.logger
 	}
-	hook := func(step string) error {
-		if env.Hook == nil {
-			return nil
-		}
-		return env.Hook(step)
-	}
 	progress, err := env.Store.GetSyncState(ctx, MigrationSyncKey)
 	if err != nil {
 		return fmt.Errorf("utxoset: read migration progress: %w", err)
@@ -125,7 +115,7 @@ func (s *Set) MigrateFromSQL(
 			return fmt.Errorf("utxoset: read metadata tip: %w", err)
 		}
 		if err := s.buildAndVerify(
-			ctx, ldb, tip, env.FreeBytes, log, hook,
+			ctx, ldb, tip, env.FreeBytes, log,
 			func(marker string) error { return env.Store.SetSyncState(ctx, MigrationSyncKey, marker) },
 		); err != nil {
 			return err
@@ -140,21 +130,15 @@ func (s *Set) MigrateFromSQL(
 		); err != nil {
 			return fmt.Errorf("utxoset: record migration commit: %w", err)
 		}
-		if err := hook("committed"); err != nil {
-			return err
-		}
 	}
 	if err := env.Mark(ctx); err != nil {
 		return fmt.Errorf("utxoset: record the UTxO set mark: %w", err)
-	}
-	if err := hook("marked"); err != nil {
-		return err
 	}
 	if err := env.Store.DeleteSyncState(ctx, MigrationSyncKey); err != nil {
 		return fmt.Errorf("utxoset: clear migration progress: %w", err)
 	}
 	log.Info("moved the UTxO set out of the metadata store")
-	return hook("ready")
+	return nil
 }
 
 func (s *Set) buildAndVerify(
@@ -163,7 +147,6 @@ func (s *Set) buildAndVerify(
 	sqlTip ocommon.Point,
 	freeBytes func() (uint64, error),
 	log *slog.Logger,
-	hook func(string) error,
 	recordBootstrap func(string) error,
 ) error {
 	log.Info("scanning the metadata store's live UTxO set",
@@ -174,9 +157,6 @@ func (s *Set) buildAndVerify(
 	}
 	log.Info("scanned the metadata store's live UTxO set",
 		"live_outputs", want.count, "cbor_bytes", want.bytes)
-	if err := hook("scanned"); err != nil {
-		return err
-	}
 	marker := migrationBootstrapped + pointKey(sqlTip)
 	setTip, hadTip, err := s.store.Tip()
 	if err != nil {
@@ -222,7 +202,7 @@ func (s *Set) buildAndVerify(
 				return fmt.Errorf("utxoset: record migration progress: %w", err)
 			}
 		}
-		return hook("bootstrapped")
+		return nil
 	}
 	if !reuse {
 		if err := build(); err != nil {
@@ -261,7 +241,7 @@ func (s *Set) buildAndVerify(
 	}
 	log.Info("verified the live UTxO set against the metadata store",
 		"live_outputs", got.count, "digest", got.hex())
-	return hook("verified")
+	return nil
 }
 
 // utxoDigest summarizes a set of outputs independently of their order: the

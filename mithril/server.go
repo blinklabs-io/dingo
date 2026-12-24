@@ -155,7 +155,8 @@ type ServerConfig struct {
 func parsePublicBaseURL(value string) (*url.URL, error) {
 	u, err := url.Parse(value)
 	if err != nil {
-		return nil, fmt.Errorf("invalid public base URL: %w", err)
+		// The *url.Error quotes value, which may carry credentials.
+		return nil, errors.New("invalid public base URL: malformed URL")
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if (scheme != "https" && scheme != "http") || u.Host == "" ||
@@ -321,7 +322,9 @@ func (s *snapshotServer) withSignatureRequest(
 ) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req registerSignatureRequest
-		if err := decodeJSONBody(r, &req); err != nil {
+		if err := decodeJSONBody(
+			w, r, &req, s.cfg.Aggregator.signatureBodyLimit(),
+		); err != nil {
 			writeAPIError(w, err)
 			return
 		}

@@ -112,8 +112,8 @@ func (o *Ouroboros) enqueueBlockfetchEvent(
 		o.blockfetchForwardMu.Unlock()
 		return
 	}
-	maxBytes, maxEvents := o.blockfetchForwardLimits()
-	if st.bytes+size > maxBytes || len(st.queue)+1 > maxEvents {
+	if st.bytes+size > blockfetchForwardMaxBytes ||
+		len(st.queue)+1 > blockfetchForwardMaxEvents {
 		queuedBytes, queuedEvents := st.bytes, len(st.queue)
 		var discardedBytes int
 		for _, qe := range st.queue {
@@ -133,14 +133,10 @@ func (o *Ouroboros) enqueueBlockfetchEvent(
 			"connection_id", connId.String(),
 			"queued_bytes", queuedBytes,
 			"queued_events", queuedEvents,
-			"max_bytes", maxBytes,
-			"max_events", maxEvents,
+			"max_bytes", blockfetchForwardMaxBytes,
+			"max_events", blockfetchForwardMaxEvents,
 		)
-		if o.blockfetchForwardClose != nil {
-			go o.blockfetchForwardClose(connId)
-		} else {
-			go o.blockfetchForwardCloseLive(connId)
-		}
+		go o.closeBlockfetchForwardOverflow(connId)
 		return
 	}
 	st.queue = append(st.queue, blockfetchQueuedEvent{evt: evt, bytes: size})
@@ -156,14 +152,7 @@ func (o *Ouroboros) enqueueBlockfetchEvent(
 		)
 	}
 	if startWorker {
-		run := func(connId ouroboros.ConnectionId) {
-			o.runBlockfetchForwarder(connId, st)
-		}
-		if o.blockfetchForwardSpawn != nil {
-			o.blockfetchForwardSpawn(connId, run)
-		} else {
-			go run(connId)
-		}
+		go o.runBlockfetchForwarder(connId, st)
 	}
 }
 
@@ -197,9 +186,6 @@ func (o *Ouroboros) runBlockfetchForwarder(
 		st.queue = st.queue[1:]
 		o.blockfetchForwardMu.Unlock()
 
-		if o.blockfetchForwardBeforePublish != nil {
-			o.blockfetchForwardBeforePublish(connId, qe.evt)
-		}
 		publishStart := time.Now()
 		o.eventBus.Publish(ledger.BlockfetchEventType, qe.evt)
 		if o.blockfetchMetrics != nil {
@@ -213,20 +199,6 @@ func (o *Ouroboros) runBlockfetchForwarder(
 		o.blockfetchForwardMu.Unlock()
 		o.addBlockfetchInFlight(-qe.bytes, -1)
 	}
-}
-
-// blockfetchForwardLimits returns the per-connection forward queue bounds in
-// bytes and events.
-func (o *Ouroboros) blockfetchForwardLimits() (int, int) {
-	maxBytes := blockfetchForwardMaxBytes
-	if o.blockfetchForwardMaxBytes > 0 {
-		maxBytes = o.blockfetchForwardMaxBytes
-	}
-	maxEvents := blockfetchForwardMaxEvents
-	if o.blockfetchForwardMaxEvents > 0 {
-		maxEvents = o.blockfetchForwardMaxEvents
-	}
-	return maxBytes, maxEvents
 }
 
 // releaseBlockfetchForwardOverflow removes connId's forward state once the
@@ -243,9 +215,8 @@ func (o *Ouroboros) releaseBlockfetchForwardOverflow(
 	}
 }
 
-// blockfetchForwardCloseLive closes connId through connManager. This is the
-// production value of the Ouroboros.blockfetchForwardClose seam.
-func (o *Ouroboros) blockfetchForwardCloseLive(connId ouroboros.ConnectionId) {
+// closeBlockfetchForwardOverflow releases the overflowing connection.
+func (o *Ouroboros) closeBlockfetchForwardOverflow(connId ouroboros.ConnectionId) {
 	if o.connManager == nil {
 		return
 	}

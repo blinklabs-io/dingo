@@ -57,9 +57,10 @@ func newVerifiedAncestryFixture(
 	t *testing.T,
 	tamper tamperOption,
 	counters []uint64,
+	firstUnappliedSeed ...[32]byte,
 ) verifiedAncestryFixture {
 	t.Helper()
-	return newVerifiedAncestryFixtureAt(t, tamper, 3, counters, 3)
+	return newVerifiedAncestryFixtureAt(t, tamper, 3, counters, 3, firstUnappliedSeed...)
 }
 
 // newVerifiedAncestryFixtureAt builds five signed blocks of which the first
@@ -70,6 +71,7 @@ func newVerifiedAncestryFixtureAt(
 	tamperIndex int,
 	counters []uint64,
 	applied int,
+	firstUnappliedSeed ...[32]byte,
 ) verifiedAncestryFixture {
 	t.Helper()
 	cfg := newHighFreqShelleyGenesisCfg(t)
@@ -100,8 +102,12 @@ func newVerifiedAncestryFixtureAt(
 		if len(counters) > index {
 			sequence = counters[index]
 		}
+		seed := [32]byte{121}
+		if index == applied && len(firstUnappliedSeed) > 0 {
+			seed = firstUnappliedSeed[0]
+		}
 		block := createTestBlockWithNonceAtSlotsAndBlockNumber(
-			t, [32]byte{121}, nonce, uint64(10+index*100), uint64(30+index*100),
+			t, seed, nonce, uint64(10+index*100), uint64(30+index*100),
 			previous, &number, corruption, sequence,
 		)
 		slotsPerKES = block.slotsPerKesPeriod
@@ -118,6 +124,12 @@ func newVerifiedAncestryFixtureAt(
 	seedBlockPoolRegistration(t, db, f.blocks[0])
 	pool := f.blocks[0].IssuerVkey().Hash()
 	seedPoolStakeSnapshot(t, db, 4, pool[:], 1_000_000_000)
+	if len(firstUnappliedSeed) > 0 {
+		ancestor := f.blocks[applied]
+		seedBlockPoolRegistration(t, db, ancestor)
+		pool := ancestor.IssuerVkey().Hash()
+		seedPoolStakeSnapshot(t, db, 4, pool[:], 1_000_000_000)
+	}
 	epoch := models.Epoch{
 		EpochId: 5, StartSlot: 0, SlotLength: 1_000, LengthInSlots: 2_000,
 		EraId: eras.BabbageEraDesc.Id, Nonce: nonce, EvolvingNonce: nonce, CandidateNonce: nonce,
@@ -149,9 +161,15 @@ func newVerifiedAncestryFixtureAt(
 
 func TestVerifiedPeerAncestryRepairsAppliedAndUnstampedPrefix(t *testing.T) {
 	t.Parallel()
-	f := newVerifiedAncestryFixture(t, tamperNone, nil)
-	var checked []uint64
-	f.ls.onPeerForkAncestorStateCheck = func(slot uint64) { checked = append(checked, slot) }
+	f := newVerifiedAncestryFixture(t, tamperNone, nil, [32]byte{122})
+	ancestorPool := f.blocks[3].IssuerVkey().Hash()
+	require.NotEqual(t, ancestorPool, f.blocks[4].IssuerVkey().Hash())
+	reads := 0
+	observeAncestorStakeReads(f.ls, func(pool []byte) {
+		if bytes.Equal(ancestorPool[:], pool) {
+			reads++
+		}
+	})
 	proof, err := f.ls.VerifyPeerHeaderAncestry(
 		t.Context(),
 		ouroboros.ConnectionId{},
@@ -170,8 +188,8 @@ func TestVerifiedPeerAncestryRepairsAppliedAndUnstampedPrefix(t *testing.T) {
 		proof.Points,
 		"a complete proof must bridge old admission through applied and previously unstamped ancestors",
 	)
-	require.Equal(t, []uint64{f.blocks[3].SlotNumber()}, checked,
-		"an unstamped skipped ancestor must pass its state check")
+	require.Equal(t, 1, reads,
+		"an unstamped skipped ancestor must read its producer's stake")
 	release, current := f.ls.PinHeaderCryptoVerificationGeneration(
 		proof.Generation,
 	)
@@ -325,14 +343,18 @@ func TestVerifiedPeerAncestryKeepsBaseOnVerifiedFork(t *testing.T) {
 
 func TestVerifiedPeerAncestryCancelsDuringAncestorVerification(t *testing.T) {
 	t.Parallel()
-	f := newVerifiedAncestryFixture(t, tamperNone, nil)
+	f := newVerifiedAncestryFixture(t, tamperNone, nil, [32]byte{122})
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
+	ancestorPool := f.blocks[3].IssuerVkey().Hash()
+	require.NotEqual(t, ancestorPool, f.blocks[4].IssuerVkey().Hash())
 	checked := false
-	f.ls.onPeerForkAncestorStateCheck = func(uint64) {
-		checked = true
-		cancel()
-	}
+	observeAncestorStakeReads(f.ls, func(pool []byte) {
+		if bytes.Equal(ancestorPool[:], pool) {
+			checked = true
+			cancel()
+		}
+	})
 	proof, err := f.ls.VerifyPeerHeaderAncestry(ctx, ouroboros.ConnectionId{},
 		f.blocks[4].Header(), ancestryTip(f.blocks[0]), 5)
 	require.True(

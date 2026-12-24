@@ -141,6 +141,15 @@ func rolledBackBlockHold(store *indexerdb.Store) database.RolledBackBlockHold {
 	}
 }
 
+// indexerMoved runs after each writer pass that moved the IndexerDB's tip. A
+// catch-up from genesis runs behind a ledger already at its tip, so no epoch
+// transition refreshes the planner statistics while the IndexerDB's tables
+// grow; the request asks for a growth-gated pass instead.
+func (n *Node) indexerMoved() {
+	n.releaseRolledBackBlocks()
+	n.indexerPlannerStatsMgr.Load().RequestCatchUp()
+}
+
 // releaseRolledBackBlocks lets the ledger delete the rolled-back bodies the
 // IndexerDB no longer needs. The writer calls it from its own goroutine, so
 // the release runs on one of its own, at most one at a time: a pass that
@@ -196,9 +205,8 @@ func (n *Node) buildIndexerWriter(
 		PledgeLeverageEnabled:      n.config.pledgeLeverageEnabled,
 		PledgeLeverage:             n.config.pledgeLeverage,
 		FullPotRewardsEnabled:      n.config.fullPotRewardsEnabled,
-		WarmGenesisStake:           n.config.leiosRuntimeEnabled(),
 		Fatal:                      n.cancelForFatal,
-		Moved:                      n.releaseRolledBackBlocks,
+		Moved:                      n.indexerMoved,
 	})
 	if err != nil {
 		return nil, nil, errors.Join(
@@ -334,10 +342,7 @@ func (n *Node) meshChain() mesh.MeshChain {
 // Blocks above the IndexerDB's tip are hidden, since their transactions are
 // not indexed yet.
 func (n *Node) meshDatabase() mesh.MeshDatabase {
-	db := mesh.NewMeshDatabase(n.indexerDB)
-	return mesh.NewBoundedDatabase(db, (&indexerMeshChain{
-		store: n.indexerStore,
-	}).tip)
+	return mesh.NewBoundedDatabase(mesh.NewMeshDatabase(n.indexerDB))
 }
 
 // indexerMeshChain reports the IndexerDB's tip as the Mesh chain tip.
@@ -364,14 +369,46 @@ func (c *indexerMeshChain) Tip() ochainsync.Tip {
 }
 
 // utxorpcQueryDatabase is the store UTxO RPC queries read: the IndexerDB when
-// present, otherwise the ledger's live UTxO set. The ledger's database holds
+// present, with outputs by reference from the ledger's live UTxO set,
+// otherwise the ledger's live UTxO set alone. The ledger's database holds
 // no UTxO, datum or transaction rows to read.
 func (n *Node) utxorpcQueryDatabase() utxorpc.QueryDatabase {
 	if n.indexerDB == nil {
-		return utxorpc.NewLedgerQueryDatabase(n.ledgerState)
+		datumEnabled := n.storageFeatureEnabled(
+			plugin.StorageFeatureDatumIndex,
+		)
+		txEnabled := n.storageFeatureEnabled(
+			plugin.StorageFeatureTxHistoryBackfill,
+		)
+		if !datumEnabled && !txEnabled {
+			return utxorpc.NewLedgerQueryDatabase(n.ledgerState)
+		}
+		backfill := n.storageFeatureBackfill.Load()
+		var datumGeneration func() (uint64, bool)
+		if datumEnabled {
+			datumGeneration = backfill.datumReadGeneration
+		}
+		ready := func(kind utxorpc.ReadinessKind) (bool, error) {
+			if backfill == nil {
+				return false, nil
+			}
+			return backfill.readiness(kind)
+		}
+		return utxorpc.NewFeatureLedgerQueryDatabase(
+			n.ledgerState,
+			n.datumIndexDB,
+			datumGeneration,
+			txEnabled,
+			ready,
+		)
 	}
-	return utxorpc.NewIndexerQueryDatabase(
-		n.indexerDB, n.indexerStore, n.apiReadiness(),
+	if n.ledgerState == nil {
+		return utxorpc.NewIndexerQueryDatabase(
+			n.indexerDB, n.indexerStore, n.apiReadiness(),
+		)
+	}
+	return utxorpc.NewAPIQueryDatabase(
+		n.indexerDB, n.indexerStore, n.apiReadiness(), n.ledgerState,
 	)
 }
 

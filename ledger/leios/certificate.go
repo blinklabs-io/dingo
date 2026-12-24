@@ -17,20 +17,13 @@ package leios
 import (
 	"errors"
 	"fmt"
-	"math/big"
 
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
-	bls12381 "github.com/consensys/gnark-crypto/ecc/bls12-381"
 )
 
 // ErrQuorumNotMet is returned when a certificate's signers do not
 // represent enough stake to meet the quorum threshold.
 var ErrQuorumNotMet = errors.New("stake quorum not met")
-
-// ErrUnknownSignerKey is returned when a certificate signer has no
-// resolvable public key, so the aggregate signature cannot be verified.
-// A stake quorum alone never validates a certificate.
-var ErrUnknownSignerKey = errors.New("certificate signer has no known key")
 
 // ErrInvalidCertificate marks a VoteManager.ValidateDijkstraCertificate
 // failure as a verdict on the certificate: a malformed aggregate signature or
@@ -52,8 +45,7 @@ type VerifiedVote struct {
 // aggregated -- including an unverified signature would silently produce a
 // certificate that fails verification.
 //
-// NOTE: certificates built here are not yet embedded in forged blocks; this is
-// the aggregation path consumed by future forge-loop certificate integration.
+// The vote manager publishes the certificate with its quorum event.
 func BuildEbCertificate(
 	slotNo uint64,
 	ebHash lcommon.Blake2b256,
@@ -106,138 +98,4 @@ func BuildEbCertificate(
 		return nil, fmt.Errorf("built certificate is invalid: %w", err)
 	}
 	return cert, nil
-}
-
-// ValidateEbCertificate checks a certificate against the committee for its
-// epoch: structural validity (bitfield size, unused bits, signature size),
-// stake quorum (signer stake >= tau * total active stake), and the
-// aggregated BLS signature. Every signer must have a public key in the
-// registry; a signer without one fails with ErrUnknownSignerKey, so stake
-// alone never validates. sigChecked is true exactly when err is nil.
-func ValidateEbCertificate(
-	cert *lcommon.LeiosEbCertificate,
-	committee *Committee,
-	quorumStakeThreshold *big.Rat,
-	registry *VoterRegistry,
-) (sigChecked bool, err error) {
-	if cert == nil {
-		return false, errors.New("nil certificate")
-	}
-	if committee == nil {
-		return false, errors.New("nil committee")
-	}
-	if err := cert.Validate(committee.Size()); err != nil {
-		return false, err
-	}
-	var signerStake uint64
-	signerPubs := make([]*bls12381.G2Affine, 0, len(committee.Members))
-	for _, member := range committee.Members {
-		if !cert.Signer(member.VoterId) {
-			continue
-		}
-		signerStake += member.Stake
-		if registry == nil {
-			return false, unknownSignerKeyError(member.VoterId)
-		}
-		pub, ok := registry.PublicKeyFor(member.PoolKeyHash)
-		if !ok {
-			return false, unknownSignerKeyError(member.VoterId)
-		}
-		signerPubs = append(signerPubs, pub)
-	}
-	quorumMet, err := MeetsStakeQuorum(
-		signerStake,
-		committee.TotalActiveStake,
-		quorumStakeThreshold,
-	)
-	if err != nil {
-		return false, err
-	}
-	if !quorumMet {
-		return false, fmt.Errorf(
-			"%w: signer stake %d of total active stake %d below threshold %s",
-			ErrQuorumNotMet,
-			signerStake,
-			committee.TotalActiveStake,
-			quorumStakeThreshold.String(),
-		)
-	}
-	msg := VoteMessageBytes(cert.SlotNo, cert.EndorserBlockHash)
-	if err := VerifyAggregateSignature(
-		signerPubs,
-		msg,
-		cert.AggregatedSignature,
-	); err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
-// ValidatePrototypeEbCertificate validates a Musashi prototype certificate.
-// Prototype vote signatures cover the announcing ranking-block hash rather
-// than the legacy slot-plus-EB-hash message. Like ValidateEbCertificate, it
-// fails with ErrUnknownSignerKey when any signer has no key in registry
-// (registry is limited to private-harness keys, not the on-chain resolution
-// VoteManager performs), and sigChecked is true exactly when err is nil.
-func ValidatePrototypeEbCertificate(
-	cert *lcommon.LeiosEbCertificate,
-	announcingRbHash lcommon.Blake2b256,
-	committee *Committee,
-	quorumStakeThreshold *big.Rat,
-	registry *VoterRegistry,
-) (sigChecked bool, err error) {
-	if cert == nil {
-		return false, errors.New("nil certificate")
-	}
-	if committee == nil {
-		return false, errors.New("nil committee")
-	}
-	if err := cert.Validate(committee.Size()); err != nil {
-		return false, err
-	}
-	var signerStake uint64
-	signerPubs := make([]*bls12381.G2Affine, 0, len(committee.Members))
-	for _, member := range committee.Members {
-		if !cert.Signer(member.VoterId) {
-			continue
-		}
-		signerStake += member.Stake
-		var pub *bls12381.G2Affine
-		if registry != nil {
-			pub, _ = registry.PublicKeyFor(member.PoolKeyHash)
-		}
-		if pub == nil {
-			return false, unknownSignerKeyError(member.VoterId)
-		}
-		signerPubs = append(signerPubs, pub)
-	}
-	quorumMet, err := MeetsStakeQuorum(
-		signerStake,
-		committee.TotalActiveStake,
-		quorumStakeThreshold,
-	)
-	if err != nil {
-		return false, err
-	}
-	if !quorumMet {
-		return false, fmt.Errorf(
-			"%w: signer stake %d of total active stake %d below threshold %s",
-			ErrQuorumNotMet,
-			signerStake,
-			committee.TotalActiveStake,
-			quorumStakeThreshold.String(),
-		)
-	}
-	if err := VerifyAggregateSignature(
-		signerPubs,
-		PrototypeVoteMessageBytes(announcingRbHash),
-		cert.AggregatedSignature,
-	); err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
-func unknownSignerKeyError(voterId uint64) error {
-	return fmt.Errorf("%w: voter id %d", ErrUnknownSignerKey, voterId)
 }

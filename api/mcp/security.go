@@ -169,16 +169,6 @@ func (cl *clientLimiter) expireIdle() {
 	cl.scheduleExpiryLocked(now)
 }
 
-// SecurityMiddleware wraps an HTTP handler with rate limiting and CORS.
-func SecurityMiddleware(
-	reqPerSec float64,
-	burst int,
-	allowedOrigins []string,
-	next http.Handler,
-) http.Handler {
-	return newSecurityMiddleware(reqPerSec, burst, allowedOrigins, next)
-}
-
 func newSecurityMiddleware(
 	reqPerSec float64,
 	burst int,

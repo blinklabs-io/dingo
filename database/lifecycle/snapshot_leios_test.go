@@ -17,9 +17,10 @@ package lifecycle_test
 import (
 	"bytes"
 	"context"
+	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
-	"sync"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database"
@@ -67,12 +68,13 @@ func TestSnapshotRestoreCarriesLeiosDB(t *testing.T) {
 	require.Equal(t, sha256Hex(backup), snapMan.LeiosSHA256)
 
 	targetDir := filepath.Join(t.TempDir(), "restored")
-	_, err = lifecycle.Restore(
+	_, err = lifecycle.RestoreValidated(
 		context.Background(),
 		newTestStorageHost(t),
 		testDestinationRegistry,
 		snapshotDir,
 		targetDir,
+		nil,
 		lifecycle.RestoreStorageConfig{Blob: testutil.BadgerBlobConfig()},
 		lifecycle.WithManifestKey(key),
 	)
@@ -119,12 +121,13 @@ func TestRestoreRejectsTamperedLeiosBackup(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, data, 0o600))
 
 	targetDir := filepath.Join(t.TempDir(), "restored")
-	_, err = lifecycle.Restore(
+	_, err = lifecycle.RestoreValidated(
 		context.Background(),
 		newTestStorageHost(t),
 		testDestinationRegistry,
 		snapshotDir,
 		targetDir,
+		nil,
 		lifecycle.RestoreStorageConfig{Blob: testutil.BadgerBlobConfig()},
 	)
 	require.ErrorIs(t, err, lifecycle.ErrSnapshotPayloadMismatch)
@@ -159,12 +162,13 @@ func TestSnapshotOfflineCarriesOnDiskLeiosDB(t *testing.T) {
 	require.NotZero(t, snapMan.LeiosBytes)
 
 	targetDir := filepath.Join(t.TempDir(), "restored")
-	_, err = lifecycle.Restore(
+	_, err = lifecycle.RestoreValidated(
 		context.Background(),
 		newTestStorageHost(t),
 		testDestinationRegistry,
 		snapshotDir,
 		targetDir,
+		nil,
 		lifecycle.RestoreStorageConfig{Blob: testutil.BadgerBlobConfig()},
 		lifecycle.WithManifestKey(key),
 	)
@@ -201,22 +205,37 @@ func TestSnapshotFailsWhenExistingLeiosDBCannotBeOpened(t *testing.T) {
 	require.ErrorContains(t, err, "Leios store")
 }
 
+type snapshotPauseLogger struct {
+	slog.Handler
+	onPause func()
+}
+
+func (l *snapshotPauseLogger) Handle(ctx context.Context, record slog.Record) error {
+	if record.Message == "pausing commits for snapshot backup" {
+		l.onPause()
+	}
+	return l.Handler.Handle(ctx, record)
+}
+
 // The LeiosDB opens on first use, so a store created after the snapshot began
 // but before the commit barrier was taken must still be backed up.
 func TestSnapshotBacksUpLeiosDBCreatedBeforeCommitPause(t *testing.T) {
 	t.Parallel()
 
-	src := newTestDB(t)
+	handler := &snapshotPauseLogger{
+		Handler: slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelDebug}),
+	}
+	src, err := dbtest.NewDatabase(t, &database.Config{
+		DataDir: t.TempDir(),
+		Logger:  slog.New(handler),
+	})
+	require.NoError(t, err)
 	require.NoError(t, src.BlockCreate(testBlock(1, 0x01), nil))
 	ref := leiosdb.Ref{Slot: 5, Hash: bytes.Repeat([]byte{0xEB}, 32)}
-	var once sync.Once
-	createInGap := func(ctx context.Context) context.Context {
-		once.Do(func() {
-			store, err := src.LeiosDB()
-			require.NoError(t, err)
-			require.NoError(t, store.PutClosure(ref, []byte("closure")))
-		})
-		return ctx
+	handler.onPause = func() {
+		store, err := src.LeiosDB()
+		require.NoError(t, err)
+		require.NoError(t, store.PutClosure(ref, []byte("closure")))
 	}
 
 	snapshotDir := snapshotTestDir(t, "snap-leios-gap")
@@ -224,7 +243,6 @@ func TestSnapshotBacksUpLeiosDBCreatedBeforeCommitPause(t *testing.T) {
 		context.Background(), src, snapshotDir, lifecycle.TriggerManual,
 		"test", "badger", "sqlite",
 		lifecycle.WithManifestKey([]byte("operator-trust-root-0123456789ab")),
-		lifecycle.WithSnapshotPauseClockForTest(nil, createInGap),
 	)
 	require.NoError(t, err)
 	require.NotZero(t, snapMan.LeiosBytes)

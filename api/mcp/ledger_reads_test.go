@@ -24,13 +24,13 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/ledgerdb/dbadapter"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/require"
@@ -63,6 +63,13 @@ func (r *recordingLedgerDB) GetEpochs(
 ) ([]models.Epoch, error) {
 	r.note("GetEpochs")
 	return r.LedgerDB.GetEpochs(txn)
+}
+
+func (r *recordingLedgerDB) GetLatestEpoch(
+	txn ledgerdb.Txn,
+) (*models.Epoch, error) {
+	r.note("GetLatestEpoch")
+	return r.LedgerDB.GetLatestEpoch(txn)
 }
 
 func (r *recordingLedgerDB) GetEpoch(
@@ -191,7 +198,7 @@ func ledgerToolSessionWithIndexer(
 	)
 	registerCardanoTools(
 		server, nil, recordedLedgerState{ldb: ldb}, nil, "preview",
-		5*time.Second, newReadLimits(), reads,
+		testutil.AsyncWait, newReadLimits(), reads,
 	)
 	ct, st := mcp.NewInMemoryTransports()
 	ss, err := server.Connect(t.Context(), st, nil)
@@ -479,7 +486,7 @@ func TestEpochSummaryReadsTheIndexerDBBesideTheLedgerState(t *testing.T) {
 	)
 	registerCardanoTools(
 		server, raw, recordedLedgerState{ldb: rec}, nil, "preview",
-		5*time.Second, newReadLimits(), indexerReads{},
+		testutil.AsyncWait, newReadLimits(), indexerReads{},
 	)
 	ct, st := mcp.NewInMemoryTransports()
 	ss, err := server.Connect(t.Context(), st, nil)
@@ -519,7 +526,7 @@ func TestEpochSummaryFallsBackWhileTheIndexerIsEmpty(t *testing.T) {
 	)
 	registerCardanoTools(
 		server, indexerSQL, recordedLedgerState{ldb: rec}, nil, "preview",
-		5*time.Second, newReadLimits(), indexerReads{
+		testutil.AsyncWait, newReadLimits(), indexerReads{
 			epochBlocks: indexerEpochBlocks(idx),
 		},
 	)

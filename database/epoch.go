@@ -97,6 +97,22 @@ func (d *Database) GetEpochs(txn *Txn) ([]models.Epoch, error) {
 	return txn.db.epochStore().GetEpochs(txn.Metadata())
 }
 
+// GetLatestEpoch returns the epoch with the greatest ID, or nil when none is
+// stored.
+func (d *Database) GetLatestEpoch(txn *Txn) (*models.Epoch, error) {
+	if d.metadata == nil {
+		epochs, err := d.sourceEpochs()
+		if err != nil || len(epochs) == 0 {
+			return nil, err
+		}
+		return &epochs[len(epochs)-1], nil
+	}
+	if txn == nil {
+		return d.epochStore().GetLatestEpoch(nil)
+	}
+	return txn.db.epochStore().GetLatestEpoch(txn.Metadata())
+}
+
 func (d *Database) GetEpochBySlot(
 	slot uint64,
 	txn *Txn,

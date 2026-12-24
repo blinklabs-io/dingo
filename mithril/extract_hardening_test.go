@@ -116,7 +116,7 @@ func TestExtractArchiveRefusesNonEmptyDestination(t *testing.T) {
 	preexisting := filepath.Join(destDir, "preexisting.txt")
 	require.NoError(t, os.WriteFile(preexisting, []byte("keep"), 0o640))
 
-	_, err := ExtractArchive(
+	err := extractTestArchive(
 		t.Context(), archivePath, destDir, nil,
 	)
 	require.ErrorIs(t, err, ErrExtractDestinationNotEmpty)
@@ -179,12 +179,11 @@ func TestExtractArchiveReplaceSwapsDestination(t *testing.T) {
 	stale := filepath.Join(destDir, "stale.txt")
 	require.NoError(t, os.WriteFile(stale, []byte("stale"), 0o640))
 
-	result, err := ExtractArchive(
+	err := extractTestArchive(
 		t.Context(), archivePath, destDir, nil,
 		WithReplaceDestination(),
 	)
 	require.NoError(t, err)
-	require.Equal(t, destDir, result)
 
 	data, err := os.ReadFile(
 		filepath.Join(destDir, "immutable", "00000.chunk"),
@@ -220,7 +219,7 @@ func TestExtractArchiveDoesNotWriteThroughPreExistingSymlink(t *testing.T) {
 
 	// Replace mode is the permissive path — even here the symlink must be
 	// discarded rather than followed.
-	_, err := ExtractArchive(
+	err := extractTestArchive(
 		t.Context(), archivePath, destDir, nil,
 		WithReplaceDestination(),
 	)
@@ -262,7 +261,7 @@ func TestExtractArchiveMergeDoesNotWriteThroughPreExistingSymlink(
 	require.NoError(t, os.MkdirAll(destDir, 0o750))
 	requireSymlinkSupport(t, outside, filepath.Join(destDir, "immutable"))
 
-	_, err := ExtractArchive(
+	err := extractTestArchive(
 		t.Context(), archivePath, destDir, nil,
 		WithMergeIntoDestination(),
 	)
@@ -296,7 +295,7 @@ func TestExtractArchiveAllowsSymlinkedAncestor(t *testing.T) {
 
 	// The destination is reached through a symlinked ancestor.
 	destDir := filepath.Join(linkedParent, "extracted")
-	_, err := ExtractArchive(t.Context(), archivePath, destDir, nil)
+	err := extractTestArchive(t.Context(), archivePath, destDir, nil)
 	require.NoError(t, err)
 
 	data, err := os.ReadFile(
@@ -323,7 +322,7 @@ func TestExtractArchiveRefusesSymlinkedDestination(t *testing.T) {
 	destDir := filepath.Join(root, "extracted")
 	requireSymlinkSupport(t, outside, destDir)
 
-	_, err := ExtractArchive(
+	err := extractTestArchive(
 		t.Context(), archivePath, destDir, nil,
 		WithMergeIntoDestination(),
 	)
@@ -349,7 +348,7 @@ func TestExtractArchiveLeavesNoDestinationOnFailure(t *testing.T) {
 	})
 
 	destDir := filepath.Join(t.TempDir(), "extracted")
-	_, err := ExtractArchive(t.Context(), archivePath, destDir, nil)
+	err := extractTestArchive(t.Context(), archivePath, destDir, nil)
 	require.Error(t, err)
 
 	_, statErr := os.Stat(destDir)
@@ -730,7 +729,7 @@ func TestExtractArchiveMergeAccumulates(t *testing.T) {
 
 	destDir := filepath.Join(t.TempDir(), "extracted")
 	for _, archivePath := range []string{first, second} {
-		_, err := ExtractArchive(
+		err := extractTestArchive(
 			t.Context(), archivePath, destDir, nil,
 			WithMergeIntoDestination(),
 		)
@@ -769,7 +768,7 @@ func TestExtractArchiveAcceptsEmptyDestination(t *testing.T) {
 	destDir := filepath.Join(t.TempDir(), "extracted")
 	require.NoError(t, os.MkdirAll(destDir, 0o750))
 
-	_, err := ExtractArchive(
+	err := extractTestArchive(
 		t.Context(), archivePath, destDir, nil,
 	)
 	require.NoError(t, err,
@@ -835,7 +834,7 @@ func TestExtractPublishesDestinationWithGroupTraversal(t *testing.T) {
 	})
 	destDir := filepath.Join(t.TempDir(), "extracted")
 
-	_, err := ExtractArchive(t.Context(), archivePath, destDir, nil)
+	err := extractTestArchive(t.Context(), archivePath, destDir, nil)
 	require.NoError(t, err)
 
 	info, err := os.Stat(destDir)
@@ -882,7 +881,7 @@ func TestExtractRefusesSymlinkInsideDestination(t *testing.T) {
 				t, "elsewhere", filepath.Join(destDir, "immutable"),
 			)
 
-			_, err := ExtractArchive(
+			err := extractTestArchive(
 				t.Context(), archivePath, destDir, nil,
 				WithMergeIntoDestination(),
 			)
@@ -1096,7 +1095,7 @@ func TestExtractArchiveRefusesConflictingDestinationOptions(t *testing.T) {
 	})
 	destDir := filepath.Join(t.TempDir(), "extracted")
 
-	_, err := ExtractArchive(
+	err := extractTestArchive(
 		t.Context(), archivePath, destDir, nil,
 		WithMergeIntoDestination(), WithReplaceDestination(),
 	)
@@ -1261,6 +1260,48 @@ func TestLedgerDir(t *testing.T) {
 
 	t.Run("refuses a tree without ledger state", func(t *testing.T) {
 		assert.Nil(t, ledgerDir(t.TempDir()))
+	})
+
+	// cardano-node 10.1 writes ledger/<slot> as one file. snapshot create
+	// packages that layout, so the bootstrap must recognise it.
+	t.Run("accepts a legacy single-file state", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "ledger"), 0o750))
+		require.NoError(t, os.WriteFile(
+			filepath.Join(dir, "ledger", "42"), []byte("ours"), 0o640,
+		))
+
+		found := ledgerDir(dir)
+		require.NotNil(t, found,
+			"a legacy ledger/<slot> state file is a ledger state")
+		t.Cleanup(found.Close)
+		assert.Equal(t, dir, found.Path())
+	})
+
+	t.Run("refuses a symlinked legacy state", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "ledger"), 0o750))
+		require.NoError(t, os.WriteFile(
+			filepath.Join(dir, "theirs"), []byte("theirs"), 0o640,
+		))
+		// Relative, so the link stays inside the tree and os.Root would
+		// follow it. The slot enumeration refuses it, because ReadDir reports
+		// the entry as a symlink rather than a state file.
+		requireSymlinkSupport(t,
+			filepath.Join("..", "theirs"), filepath.Join(dir, "ledger", "42"),
+		)
+
+		assert.Nil(t, ledgerDir(dir))
+	})
+
+	t.Run("refuses a ledger directory with no state", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "ledger"), 0o750))
+		require.NoError(t, os.WriteFile(
+			filepath.Join(dir, "ledger", "42.checksum"), []byte("x"), 0o640,
+		))
+
+		assert.Nil(t, ledgerDir(dir))
 	})
 
 	t.Run("refuses a symlinked directory", func(t *testing.T) {

@@ -25,7 +25,7 @@ import (
 )
 
 // unspentGenesisUtxoQuery selects the row of one output that is still live: not
-// spent, not marked deleted, not a collateral return, and referenced by no
+// spent, not a collateral return, and referenced by no
 // asset, reference input or collateral edge. The zero amount ties the row to
 // a zero-coin output; core storage mode stores the amount as well.
 const unspentGenesisUtxoQuery = `-- name: GetUnspentGenesisUtxo :one
@@ -33,8 +33,7 @@ SELECT u.id FROM utxo u
 JOIN "transaction" t ON t.id = u.tx_id
 WHERE t.hash = ? AND u.output_idx = ?
   AND u.amount = '0'
-  AND u.spent_at_tx_id IS NULL
-  AND COALESCE(u.deleted_slot, 0) = 0
+  AND ` + utxoLiveHead + `u.id)
   AND u.collateral_return_for_tx_id IS NULL
   AND NOT EXISTS (SELECT 1 FROM asset_holding s WHERE s.utxo_id = u.id)
   AND NOT EXISTS (SELECT 1 FROM utxo_reference_edge e WHERE e.utxo_id = u.id)
@@ -49,7 +48,7 @@ WHERE t.hash = ?
   AND EXISTS (
       SELECT 1 FROM applied_transaction a WHERE a.tx_id = t.id AND a.slot = 0)
   AND NOT EXISTS (SELECT 1 FROM utxo x WHERE x.tx_id = t.id)
-  AND NOT EXISTS (SELECT 1 FROM utxo x WHERE x.spent_at_tx_id = t.id)
+  AND NOT EXISTS (SELECT 1 FROM utxo_spend x WHERE x.spender_tx_id = t.id)
   AND NOT EXISTS (
       SELECT 1 FROM utxo x WHERE x.collateral_return_for_tx_id = t.id)
   AND NOT EXISTS (SELECT 1 FROM utxo_reference_edge e WHERE e.tx_id = t.id)

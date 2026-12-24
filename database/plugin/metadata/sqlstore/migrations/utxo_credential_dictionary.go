@@ -58,13 +58,14 @@ var utxoCredentialIndexes = []utxoIdentityIndex{
 		where: "collateral_return_for_tx_id IS NOT NULL",
 	},
 	{
-		name: "idx_utxo_spent_at_tx_id", table: "utxo",
-		columns: []string{"spent_at_tx_id"},
-		where:   "spent_at_tx_id IS NOT NULL",
-	},
-	{
 		name: "idx_utxo_added_slot", table: "utxo",
 		columns: []string{"added_slot"},
+	},
+	{
+		name: "idx_utxo_created_position", table: "utxo",
+		columns: []string{
+			"created_slot", "created_block_index", "output_idx", "tx_id",
+		},
 	},
 	{
 		name: "idx_utxo_payment_key", table: "utxo",
@@ -76,29 +77,14 @@ var utxoCredentialIndexes = []utxoIdentityIndex{
 		where:   "staking_key_id IS NOT NULL",
 	},
 	{
-		name: "idx_utxo_staking_deleted_amount", table: "utxo",
-		columns: []string{
-			"credential_tag", "staking_key_id", "deleted_slot", "amount",
-		},
-		where: "staking_key_id IS NOT NULL",
+		name: "idx_utxo_staking_amount", table: "utxo",
+		columns: []string{"credential_tag", "staking_key_id", "amount"},
+		where:   "staking_key_id IS NOT NULL",
 	},
 	{
-		name: "idx_utxo_deleted_staking_amount", table: "utxo",
-		columns: []string{
-			"deleted_slot", "credential_tag", "staking_key_id", "amount",
-		},
-		where:        "deleted_slot > 0",
-		mysqlColumns: []string{"deleted_slot"},
-	},
-	{
-		name: "idx_utxo_deleted_payment_script", table: "utxo",
-		columns: []string{"deleted_slot", "payment_script", "amount"},
-	},
-	{
-		name: "idx_utxo_live_datum_hash", table: "utxo",
-		columns:      []string{"datum_id"},
-		where:        "datum_id IS NOT NULL AND deleted_slot = 0",
-		mysqlColumns: []string{"datum_id", "deleted_slot"},
+		name: "idx_utxo_datum_hash", table: "utxo",
+		columns: []string{"datum_id"},
+		where:   "datum_id IS NOT NULL",
 	},
 	{
 		name: "idx_address_transaction_slot", table: "address_transaction",
@@ -109,8 +95,10 @@ var utxoCredentialIndexes = []utxoIdentityIndex{
 		columns: []string{"transaction_id"},
 	},
 	{
-		name: "idx_addr_tx_payment", table: "address_transaction",
-		columns: []string{"payment_key_id"},
+		name: "idx_addr_tx_payment_position", table: "address_transaction",
+		columns: []string{
+			"payment_key_id", "slot", "tx_index", "transaction_id",
+		},
 	},
 	{
 		name: "idx_addr_tx_stake_position", table: "address_transaction",
@@ -281,12 +269,14 @@ WHERE id > ? AND id <= ? AND datum_hash IS NOT NULL
 		}
 		result, err := batch.Tx.ExecContext(ctx, batch.Rebind(`
 INSERT INTO utxo_dictionary (
-    id, tx_id, output_idx, collateral_return_for_tx_id, spent_at_tx_id,
+    id, tx_id, output_idx, collateral_return_for_tx_id,
     payment_key_id, staking_key_id, credential_tag, datum_id, amount,
-    payment_script, added_slot, deleted_slot)
+    payment_script, added_slot, created_slot, created_block_index,
+    cbor_offset)
 SELECT u.id, u.tx_id, u.output_idx, u.collateral_return_for_tx_id,
-       u.spent_at_tx_id, pc.id, sc.id, u.credential_tag, d.id, u.amount,
-       u.payment_script, u.added_slot, u.deleted_slot
+       pc.id, sc.id, u.credential_tag, d.id, u.amount,
+       u.payment_script, u.added_slot, u.created_slot,
+       u.created_block_index, u.cbor_offset
 FROM utxo AS u
 LEFT JOIN credential AS pc ON pc.hash = u.payment_key
 LEFT JOIN credential AS sc ON sc.hash = u.staking_key
@@ -597,6 +587,7 @@ var credentialChildForeignKeys = []struct{ table, name, column string }{
 	{"utxo_pointer", "fk_utxo_pointer_utxo", "utxo_id"},
 	{"utxo_reference_edge", "fk_utxo_reference_edge_clustered_utxo", "utxo_id"},
 	{"utxo_reference_script", "fk_utxo_reference_script_utxo", "utxo_id"},
+	{"utxo_spend", "fk_utxo_spend_utxo", "utxo_id"},
 }
 
 // swapMySQL replaces the legacy tables on MySQL, where every DDL statement

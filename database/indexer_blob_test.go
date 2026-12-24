@@ -15,13 +15,16 @@
 package database
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/plugin/blob"
-	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/database/types"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
@@ -121,6 +124,26 @@ func indexedConsumer(t *testing.T) (
 	gapRollbackCandidate,
 ) {
 	t.Helper()
+	fixture, guard, candidate := ledgerBlocksOfConsumer(t)
+	require.NoError(t, fixture.indexer.SetTransaction(
+		context.Background(),
+		candidate.consumerTx,
+		candidate.consumerPoint,
+		0, 0, nil, nil,
+		mustBlockOffsets(t, candidate.consumerBlock),
+		nil, 0,
+	))
+	return fixture, guard, candidate
+}
+
+// ledgerBlocksOfConsumer stores the blocks of a produce-then-consume pair in
+// the ledger's block store and leaves the IndexerDB empty.
+func ledgerBlocksOfConsumer(t *testing.T) (
+	indexerTestDB,
+	*writeGuardStore,
+	gapRollbackCandidate,
+) {
+	t.Helper()
 	guard := &writeGuardStore{}
 	fixture := newIndexerTestDBOver(t, nil, func(
 		ledger blob.BlobStore,
@@ -138,20 +161,12 @@ func indexedConsumer(t *testing.T) (
 		}
 		return fixture.ledger.BlockCreate(candidate.consumerBlock, txn)
 	}))
-	require.NoError(t, fixture.indexer.SetTransaction(
-		context.Background(),
-		candidate.consumerTx,
-		candidate.consumerPoint,
-		0, 0, nil, nil,
-		mustBlockOffsets(t, candidate.consumerBlock),
-		nil, 0,
-	))
 	return fixture, guard, candidate
 }
 
-func indexerOffsets(t *testing.T, db *Database) metadata.IndexerOffsetStore {
+func indexerOffsets(t *testing.T, db *Database) indexerOffsetStore {
 	t.Helper()
-	offsets, ok := db.Metadata().(metadata.IndexerOffsetStore)
+	offsets, ok := db.Metadata().(indexerOffsetStore)
 	require.True(t, ok)
 	return offsets
 }
@@ -163,7 +178,7 @@ func TestIndexerDBResolvesCborThroughItsOwnOffsets(t *testing.T) {
 	txHash := tx.Hash().Bytes()
 	offsets := indexerOffsets(t, fixture.indexer)
 
-	data, ok, err := offsets.GetTransactionOffset(nil, txHash)
+	data, ok, err := offsets.GetTransactionCborOffset(nil, txHash)
 	require.NoError(t, err)
 	require.True(t, ok, "the transaction's offset is in the IndexerDB")
 	require.True(t, IsTxOffsetStorage(data))
@@ -171,7 +186,7 @@ func TestIndexerDBResolvesCborThroughItsOwnOffsets(t *testing.T) {
 	require.NoError(t, err)
 	block := candidate.consumerBlock.Cbor
 	wantTx := block[txOffset.ByteOffset : txOffset.ByteOffset+txOffset.ByteLength]
-	data, ok, err = offsets.GetUtxoOffset(nil, txHash, 0)
+	data, ok, err = offsets.GetUtxoCborOffset(nil, txHash, 0)
 	require.NoError(t, err)
 	require.True(t, ok, "the output's offset is in the IndexerDB")
 	require.True(t, IsUtxoOffsetStorage(data))
@@ -192,6 +207,101 @@ func TestIndexerDBResolvesCborThroughItsOwnOffsets(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.Equal(t, tx.Produced()[0].Output.Cbor(), utxo.Cbor)
+}
+
+// countingOffsets counts the output offset reads an indexer blob store makes.
+type countingOffsets struct {
+	indexerOffsetStore
+	single atomic.Int32
+	batch  atomic.Int32
+}
+
+func (c *countingOffsets) GetUtxoCborOffset(
+	txn types.Txn, txId []byte, outputIdx uint32,
+) ([]byte, bool, error) {
+	c.single.Add(1)
+	return c.indexerOffsetStore.GetUtxoCborOffset(txn, txId, outputIdx)
+}
+
+func (c *countingOffsets) GetUtxoCborOffsets(
+	txn types.Txn, refs []models.UtxoId,
+) ([]models.UtxoCborEntry, error) {
+	c.batch.Add(1)
+	batch, ok := c.indexerOffsetStore.(utxoOffsetBatchStore)
+	if !ok {
+		return nil, errors.New("offset store has no batch read")
+	}
+	return batch.GetUtxoCborOffsets(txn, refs)
+}
+
+// TestIndexerDBReadsUtxoOffsetsTogether pins that a batch of outputs costs one
+// offset query, returns the entry GetUtxo reports for each, and leaves out an
+// output with none.
+func TestIndexerDBReadsUtxoOffsetsTogether(t *testing.T) {
+	t.Parallel()
+	fixture, _, candidate := indexedConsumer(t)
+	txHash := candidate.consumerTx.Hash().Bytes()
+	counting := &countingOffsets{
+		indexerOffsetStore: indexerOffsets(t, fixture.indexer),
+	}
+	store := &indexerBlobStore{offsets: counting}
+	txn := &indexerBlobTxn{}
+	var known, unknown UtxoRef
+	copy(known.TxId[:], txHash)
+	copy(unknown.TxId[:], bytes.Repeat([]byte{0x77}, 32))
+
+	got, err := store.GetUtxos(txn, []UtxoRef{known, unknown, known})
+	require.NoError(t, err)
+	require.Len(t, got, 1, "the output with no row is absent")
+	require.EqualValues(t, 1, counting.batch.Load())
+	require.Zero(t, counting.single.Load())
+	want, err := store.GetUtxo(txn, txHash, 0)
+	require.NoError(t, err)
+	require.Equal(t, want, got[known])
+	_, err = store.GetUtxo(txn, unknown.TxId[:], 0)
+	require.ErrorIs(t, err, types.ErrBlobKeyNotFound)
+}
+
+// singleOffsets hides the batch read of the store it wraps.
+type singleOffsets struct{ indexerOffsetStore }
+
+// TestIndexerDBReadsUtxoOffsetsOneByOneWithoutBatchSupport pins that a
+// metadata store with no batch read still serves GetUtxos.
+func TestIndexerDBReadsUtxoOffsetsOneByOneWithoutBatchSupport(t *testing.T) {
+	t.Parallel()
+	fixture, _, candidate := indexedConsumer(t)
+	txHash := candidate.consumerTx.Hash().Bytes()
+	store := &indexerBlobStore{
+		offsets: singleOffsets{indexerOffsets(t, fixture.indexer)},
+	}
+	txn := &indexerBlobTxn{}
+	var known, unknown UtxoRef
+	copy(known.TxId[:], txHash)
+	copy(unknown.TxId[:], bytes.Repeat([]byte{0x77}, 32))
+
+	got, err := store.GetUtxos(txn, []UtxoRef{known, unknown})
+	require.NoError(t, err)
+	want, err := store.GetUtxo(txn, txHash, 0)
+	require.NoError(t, err)
+	require.Equal(t, map[UtxoRef][]byte{known: want}, got)
+}
+
+// TestIndexerDBResolvesUtxoCborBatch resolves a cold batch through the cache
+// and checks the batch path returns the output's CBOR, skipping an output the
+// IndexerDB does not hold.
+func TestIndexerDBResolvesUtxoCborBatch(t *testing.T) {
+	t.Parallel()
+	fixture, _, candidate := indexedConsumer(t)
+	tx := candidate.consumerTx
+	var known, unknown UtxoRef
+	copy(known.TxId[:], tx.Hash().Bytes())
+	copy(unknown.TxId[:], bytes.Repeat([]byte{0x77}, 32))
+	cache := NewTieredCborCache(fixture.indexer.config.CacheConfig, fixture.indexer)
+	got, err := cache.ResolveUtxoCborBatch([]UtxoRef{known, unknown})
+	require.NoError(t, err)
+	require.Equal(t, map[UtxoRef][]byte{
+		known: tx.Produced()[0].Output.Cbor(),
+	}, got)
 }
 
 func TestIndexerDBWritesNothingToTheLedgerBlockStore(t *testing.T) {
@@ -217,7 +327,7 @@ func TestIndexerDBRollbackRemovesItsOffsets(t *testing.T) {
 	fixture, _, candidate := indexedConsumer(t)
 	txHash := candidate.consumerTx.Hash().Bytes()
 	offsets := indexerOffsets(t, fixture.indexer)
-	_, ok, err := offsets.GetUtxoOffset(nil, txHash, 0)
+	_, ok, err := offsets.GetUtxoCborOffset(nil, txHash, 0)
 	require.NoError(t, err)
 	require.True(t, ok)
 
@@ -227,11 +337,11 @@ func TestIndexerDBRollbackRemovesItsOffsets(t *testing.T) {
 		nil,
 	))
 	for idx := range candidate.consumerTx.Produced() {
-		_, ok, err := offsets.GetUtxoOffset(nil, txHash, uint32(idx)) // #nosec G115
+		_, ok, err := offsets.GetUtxoCborOffset(nil, txHash, uint32(idx)) // #nosec G115
 		require.NoError(t, err)
 		require.False(t, ok, "the rolled-back output %d keeps no offset", idx)
 	}
-	_, ok, err = offsets.GetTransactionOffset(nil, txHash)
+	_, ok, err = offsets.GetTransactionCborOffset(nil, txHash)
 	require.NoError(t, err)
 	require.False(t, ok, "the rolled-back transaction keeps no offset")
 }

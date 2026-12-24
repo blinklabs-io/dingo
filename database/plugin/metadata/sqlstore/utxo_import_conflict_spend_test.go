@@ -34,7 +34,7 @@ func importConflictHash32(b byte) []byte {
 }
 
 // markUtxoSpentDirect records a spend exactly as the block-apply path would
-// leave it on the utxo row (deleted_slot + spent_at_tx_id), without needing a
+// leave it (a utxo_spend row), without needing a
 // fully constructed ledger.TransactionInput. This mirrors the setup pattern
 // already used by this package's other conflict-path tests
 // (seedRollbackUtxos inserts rows with raw SQL rather than through the
@@ -55,17 +55,17 @@ ON CONFLICT (hash) DO NOTHING`,
 	)
 	require.NoError(tb, err)
 	_, err = store.writeDB.Exec(
-		`UPDATE utxo SET deleted_slot = ?,
-    spent_at_tx_id = (SELECT id FROM "transaction" WHERE hash = ?)
+		`INSERT OR REPLACE INTO utxo_spend (utxo_id, spender_tx_id, slot)
+SELECT id, (SELECT id FROM "transaction" WHERE hash = ?), ? FROM utxo
 WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?) AND output_idx = ?`,
-		int64(slot), spenderTxID, txID, int64(outputIdx),
+		spenderTxID, int64(slot), txID, int64(outputIdx),
 	)
 	require.NoError(tb, err)
 }
 
-// utxoDeletedAndSpender reads back the raw deleted_slot/spender hash
-// columns for a reference, bypassing GetUtxo's "live only" filtering so a
-// spent row's state can be inspected directly.
+// utxoDeletedAndSpender reads back the spend slot (0 while live) and spender
+// hash of a reference, bypassing GetUtxo's "live only" filtering so a spent
+// output's state can be inspected directly.
 func utxoDeletedAndSpender(
 	tb testing.TB,
 	store *Store,
@@ -74,9 +74,10 @@ func utxoDeletedAndSpender(
 ) (deletedSlot int64, spentAtTxID []byte) {
 	tb.Helper()
 	row := store.writeDB.QueryRow(
-		`SELECT deleted_slot,
-    (SELECT hash FROM "transaction" WHERE id = utxo.spent_at_tx_id)
-FROM utxo WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?) AND output_idx = ?`,
+		`SELECT COALESCE(s.slot, 0),
+    (SELECT hash FROM "transaction" WHERE id = s.spender_tx_id)
+FROM utxo LEFT JOIN utxo_spend s ON s.utxo_id = utxo.id
+WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?) AND output_idx = ?`,
 		txID, int64(outputIdx),
 	)
 	require.NoError(tb, row.Scan(&deletedSlot, &spentAtTxID))
@@ -85,7 +86,7 @@ FROM utxo WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?) AND output
 
 // TestImportUtxosClearsPostAnchorSpendOnLiveReimport re-imports a live row
 // over a local row spent after the anchor. The ON CONFLICT path must clear
-// deleted_slot and spent_at_tx_id, or replaying the spending block fails with
+// the spend row, or replaying the spending block fails with
 // "utxo not found".
 func TestImportUtxosClearsPostAnchorSpendOnLiveReimport(t *testing.T) {
 	t.Parallel()
@@ -134,8 +135,8 @@ func TestImportUtxosClearsPostAnchorSpendOnLiveReimport(t *testing.T) {
 	)
 
 	deletedSlot, spentAtTxID := utxoDeletedAndSpender(t, store, txID, 0)
-	require.Zero(t, deletedSlot, "deleted_slot must be cleared")
-	require.Nil(t, spentAtTxID, "spent_at_tx_id must be cleared")
+	require.Zero(t, deletedSlot, "the spend slot must be cleared")
+	require.Nil(t, spentAtTxID, "the spender must be cleared")
 }
 
 // TestImportUtxosLeavesSettledPreAnchorSpendAlone proves the fix is scoped to

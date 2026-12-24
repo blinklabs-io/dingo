@@ -139,7 +139,7 @@ func TestExtractArchiveWaitsForDecoderBudget(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := ExtractArchive(
+		err := extractTestArchive(
 			t.Context(), archive, filepath.Join(t.TempDir(), "out"),
 			slog.New(slog.DiscardHandler), withDecoderBudget(b),
 		)
@@ -340,7 +340,7 @@ func TestChunkFeedDecoderBudget(t *testing.T) {
 		go func() {
 			defer close(stopped)
 			done <- func() (err error) {
-				feed, err := NewChunkFeed(t.Context(), cfg)
+				feed, err := openTestChunkFeed(t.Context(), cfg)
 				if err != nil {
 					return err
 				}

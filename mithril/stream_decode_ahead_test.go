@@ -54,6 +54,47 @@ func (l *takenLog) snapshot() []uint64 {
 	return slices.Clone(l.nums)
 }
 
+type observedStreamSource struct {
+	*streamSource
+	onChunk func(uint64)
+}
+
+func (s *observedStreamSource) feed(
+	ctx context.Context, cfg ChunkFeedConfig,
+) (streamFeed, error) {
+	feed, err := s.streamSource.feed(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &observedStreamFeed{streamFeed: feed, onChunk: s.onChunk}, nil
+}
+
+type observedStreamFeed struct {
+	streamFeed
+	onChunk func(uint64)
+}
+
+func (f *observedStreamFeed) Next(ctx context.Context) (VerifiedChunk, error) {
+	chunk, err := f.streamFeed.Next(ctx)
+	if err == nil {
+		f.onChunk(chunk.Num)
+	}
+	return chunk, err
+}
+
+func runStreamWithObservedChunks(
+	ctx context.Context, cfg StreamConfig, onChunk func(uint64),
+) (StreamResult, error) {
+	source, err := openStreamSource(ctx, cfg)
+	if err != nil {
+		return StreamResult{}, err
+	}
+	return runStreamRestarts(
+		ctx, cfg, &observedStreamSource{streamSource: source, onChunk: onChunk},
+		func() {},
+	)
+}
+
 type streamOutcome struct {
 	res StreamResult
 	err error
@@ -104,9 +145,12 @@ func TestStreamCatchUpDecodesAheadOfApply(t *testing.T) {
 	// One chunk per batch and a window of four: a feed read only between
 	// batches has chunk 1 downloaded but undecoded while batch 0 applies.
 	cfg := streamConfig(fixture, dir, db, applier, 1, 4)
-	cfg.chunkTaken = taken.add
 
-	done := runStreamAsync(t.Context(), cfg)
+	done := make(chan streamOutcome, 1)
+	go func() {
+		res, err := runStreamWithObservedChunks(t.Context(), cfg, taken.add)
+		done <- streamOutcome{res: res, err: err}
+	}()
 	testutil.RequireReceive(t, applying, testutil.AsyncWait, "batch 0 applying")
 	testutil.WaitForCondition(t, func() bool { return taken.has(1) },
 		5*time.Second, "chunk 1 was not decoded while batch 0 applied")
@@ -190,7 +234,6 @@ func TestStreamCatchUpStaleRestartWhileDecodingAhead(t *testing.T) {
 	db := newSyncModeTestDB(t)
 	dir := t.TempDir()
 
-	var taken takenLog
 	aheadTaken := make(chan struct{})
 	var aheadOnce sync.Once
 	sawAhead := false
@@ -216,14 +259,13 @@ func TestStreamCatchUpStaleRestartWhileDecodingAhead(t *testing.T) {
 		return fmt.Errorf("fake: competing writer: %w", ErrStaleBatch)
 	}
 	cfg := streamConfig(fixture, dir, db, applier, 1, 4)
-	cfg.chunkTaken = func(num uint64) {
-		taken.add(num)
+	onChunk := func(num uint64) {
 		if num == 3 {
 			aheadOnce.Do(func() { close(aheadTaken) })
 		}
 	}
 
-	res, err := RunStreamCatchUp(t.Context(), cfg)
+	res, err := runStreamWithObservedChunks(t.Context(), cfg, onChunk)
 	require.NoError(t, err)
 	require.True(t, fired)
 	applier.mu.Lock()
@@ -351,7 +393,7 @@ func TestDecodeAheadKeepsOrderAndError(t *testing.T) {
 		}
 		return nil
 	}}
-	d := startDecodeAhead(t.Context(), src, 8, 0, nil)
+	d := startDecodeAhead(t.Context(), src, 8, 0)
 	defer d.stop()
 	for want := range uint64(3) {
 		chunk, err := d.next()
@@ -387,7 +429,7 @@ func TestDecodeAheadBounds(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			src := &fakeChunkSource{blocks: tc.blocks}
-			d := startDecodeAhead(t.Context(), src, tc.maxChunks, tc.maxBlocks, nil)
+			d := startDecodeAhead(t.Context(), src, tc.maxChunks, tc.maxBlocks)
 			defer d.stop()
 			testutil.WaitForCondition(t, func() bool {
 				return src.count() >= tc.settle
@@ -411,7 +453,7 @@ func TestDecodeAheadStop(t *testing.T) {
 	t.Run("blocked in Next", func(t *testing.T) {
 		t.Parallel()
 		src := &fakeChunkSource{block: true}
-		d := startDecodeAhead(t.Context(), src, 1, 0, nil)
+		d := startDecodeAhead(t.Context(), src, 1, 0)
 		testutil.WaitForCondition(t, func() bool { return src.count() == 1 },
 			5*time.Second, "Next called")
 		d.stop()
@@ -421,7 +463,7 @@ func TestDecodeAheadStop(t *testing.T) {
 	t.Run("queue full", func(t *testing.T) {
 		t.Parallel()
 		src := &fakeChunkSource{blocks: 1}
-		d := startDecodeAhead(t.Context(), src, 1, 0, nil)
+		d := startDecodeAhead(t.Context(), src, 1, 0)
 		testutil.WaitForCondition(t, func() bool { return src.count() == 1 },
 			5*time.Second, "queue filled")
 		d.stop()
@@ -435,7 +477,7 @@ func TestDecodeAheadCancel(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	src := &fakeChunkSource{block: true}
-	d := startDecodeAhead(ctx, src, 1, 0, nil)
+	d := startDecodeAhead(ctx, src, 1, 0)
 	defer d.stop()
 	testutil.WaitForCondition(t, func() bool { return src.count() == 1 },
 		5*time.Second, "Next called")

@@ -19,11 +19,10 @@ package mysql
 import (
 	"context"
 	"database/sql"
-	"fmt"
 	"testing"
-	"time"
 
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/plugin"
 	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/require"
@@ -49,6 +48,38 @@ func TestCoreDSNPreservesReleasedConnectionSettings(t *testing.T) {
 	require.ErrorContains(t, err, "must name its database")
 }
 
+func TestIndexerProfileDSNPreservesConnectionSettings(t *testing.T) {
+	t.Parallel()
+	original, err := mysqldriver.ParseDSN(
+		"alice:secret@tcp(localhost:3307)/archive?parseTime=true&timeout=2s",
+	)
+	require.NoError(t, err)
+	dsn, name, err := indexerProfileDSN(
+		original.FormatDSN(),
+		"datum_index",
+	)
+	require.NoError(t, err)
+	require.Equal(
+		t,
+		metadata.IndexerProfileNamespaceName(
+			"archive",
+			"",
+			"datum_index",
+		),
+		name,
+	)
+	selected, err := mysqldriver.ParseDSN(dsn)
+	require.NoError(t, err)
+	require.Equal(t, name, selected.DBName)
+	selected.DBName = "archive"
+	require.Equal(t, original.FormatDSN(), selected.FormatDSN())
+	_, _, err = indexerProfileDSN(
+		"alice:secret@tcp(localhost:3307)/",
+		"datum_index",
+	)
+	require.ErrorContains(t, err, "must name its database")
+}
+
 func TestCoreProviderCreatesIsolatedDatabase(t *testing.T) {
 	if !isMysqlConformanceConfigured() {
 		t.Skip(
@@ -59,7 +90,7 @@ func TestCoreProviderCreatesIsolatedDatabase(t *testing.T) {
 	ctx := context.Background()
 	admin, err := sql.Open("mysql", mysqlConformanceRootDSN())
 	require.NoError(t, err)
-	sourceName := fmt.Sprintf("core_adoption_%d", time.Now().UnixNano())
+	sourceName := testutil.UniqueName("core_adoption")
 	_, err = admin.ExecContext(ctx, "CREATE DATABASE `"+sourceName+"`")
 	require.NoError(t, err)
 	coreName := metadata.CoreNamespaceName(sourceName, "")
@@ -113,6 +144,64 @@ func TestCoreProviderCreatesIsolatedDatabase(t *testing.T) {
 	)
 }
 
+func TestIndexerProfileProviderCreatesIsolatedDatabase(t *testing.T) {
+	if !isMysqlConformanceConfigured() {
+		t.Skip(
+			"MySQL is not configured; CI services exercise namespace provisioning",
+		)
+	}
+	t.Parallel()
+	ctx := context.Background()
+	admin, err := sql.Open("mysql", mysqlConformanceRootDSN())
+	require.NoError(t, err)
+	sourceName := testutil.UniqueName("profile_adoption")
+	_, err = admin.ExecContext(ctx, "CREATE DATABASE `"+sourceName+"`")
+	require.NoError(t, err)
+	profileName := metadata.IndexerProfileNamespaceName(
+		sourceName,
+		"",
+		"datum_index",
+	)
+	t.Cleanup(func() {
+		_, _ = admin.Exec("DROP DATABASE `" + profileName + "`")
+		_, _ = admin.Exec("DROP DATABASE `" + sourceName + "`")
+		require.NoError(t, admin.Close())
+	})
+	sourceDSN := mysqlConformanceDSN(t, sourceName)
+	for range 2 {
+		host := plugin.NewHost()
+		require.NoError(t, RegisterProvider(host))
+		store, err := plugin.Resolve[metadata.MetadataStore](
+			metadata.WithIndexerProfile(ctx, "datum_index"),
+			host,
+			plugin.CapabilityStorageMetadata,
+			"mysql",
+			map[string]any{"dsn": sourceDSN},
+			metadata.ProviderDependencies{
+				StorageMode:         "api",
+				GenesisStakingEmpty: true,
+			},
+		)
+		require.NoError(t, err)
+		_, err = store.GetSyncState("storage_feature/datum_index/v1/floor", nil)
+		require.NoError(t, err)
+		require.NoError(t, host.Stop(ctx))
+	}
+	var sourceTables, profileTables int
+	require.NoError(t, admin.QueryRowContext(
+		ctx,
+		"SELECT count(*) FROM information_schema.tables WHERE table_schema = ?",
+		sourceName,
+	).Scan(&sourceTables))
+	require.Zero(t, sourceTables)
+	require.NoError(t, admin.QueryRowContext(
+		ctx,
+		"SELECT count(*) FROM information_schema.tables WHERE table_schema = ?",
+		profileName,
+	).Scan(&profileTables))
+	require.NotZero(t, profileTables)
+}
+
 // TestCoreProviderNamesTheGrantItNeeds opens the consensus database as a
 // user holding privileges on the API database alone, then with CREATE on the
 // consensus database but no table privileges, which its schema migrations
@@ -127,9 +216,9 @@ func TestCoreProviderNamesTheGrantItNeeds(t *testing.T) {
 	ctx := context.Background()
 	admin, err := sql.Open("mysql", mysqlConformanceRootDSN())
 	require.NoError(t, err)
-	sourceName := fmt.Sprintf("core_grant_%d", time.Now().UnixNano())
+	sourceName := testutil.UniqueName("core_grant")
 	coreName := metadata.CoreNamespaceName(sourceName, "")
-	user := fmt.Sprintf("cg%d", time.Now().UnixNano()%1_000_000_000)
+	user := testutil.UniqueName("cg")
 	for _, stmt := range []string{
 		"CREATE DATABASE `" + sourceName + "`",
 		"CREATE USER '" + user + "'@'%' IDENTIFIED BY 'pw'",
@@ -166,13 +255,19 @@ func TestCoreProviderNamesTheGrantItNeeds(t *testing.T) {
 	require.ErrorContains(t, err, grant)
 	require.ErrorContains(t, err, coreName)
 
-	_, err = admin.ExecContext(ctx, "GRANT CREATE ON `"+coreName+"`.* TO '"+user+"'@'%'")
+	_, err = admin.ExecContext(
+		ctx,
+		"GRANT CREATE ON `"+coreName+"`.* TO '"+user+"'@'%'",
+	)
 	require.NoError(t, err)
 	err = resolve()
 	require.ErrorContains(t, err, grant,
 		"a refusal inside the schema migrations names the grant too")
 
-	_, err = admin.ExecContext(ctx, "GRANT ALL PRIVILEGES ON `"+coreName+"`.* TO '"+user+"'@'%'")
+	_, err = admin.ExecContext(
+		ctx,
+		"GRANT ALL PRIVILEGES ON `"+coreName+"`.* TO '"+user+"'@'%'",
+	)
 	require.NoError(t, err)
 	require.NoError(t, resolve())
 }

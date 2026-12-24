@@ -25,28 +25,26 @@ import (
 	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/event"
 	ouroboros "github.com/blinklabs-io/gouroboros"
+	gouroboros_connection "github.com/blinklabs-io/gouroboros/connection"
 	"github.com/stretchr/testify/require"
 )
 
 func closeLaneConnId(port int) ouroboros.ConnectionId {
-	return ouroboros.ConnectionId{
-		LocalAddr:  &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
-		RemoteAddr: &net.TCPAddr{IP: net.IPv4(44, 0, 0, 2), Port: port},
-	}
+	return gouroboros_connection.NewConnectionId(
+		&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
+		&net.TCPAddr{IP: net.IPv4(44, 0, 0, 2), Port: port},
+	)
 }
 
 // Close events must reach the governor even when they pile up while a
 // governor pass holds its lock. A close the governor never sees leaves its
 // peer hot on a dead connection for good: nothing redials it, and its dial
 // worker stops because the peer still has a client connection.
-//
-// Not t.Parallel: shortens the process-wide subscriber delivery timeout.
 func TestConnectionClosedEventsSurviveGovernorLockBacklog(t *testing.T) {
-	restore := event.SetChannelDeliveryTimeoutForTesting(10 * time.Millisecond)
-	t.Cleanup(restore)
+	t.Parallel()
 
 	bus := event.NewEventBus(nil, nil)
-	t.Cleanup(func() { bus.Stop() })
+	t.Cleanup(func() { bus.Close() })
 	pg := NewPeerGovernor(PeerGovernorConfig{
 		Logger:            slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		EventBus:          bus,
@@ -91,7 +89,7 @@ func TestConnectionClosedEventsSurviveGovernorLockBacklog(t *testing.T) {
 	// up; a blocking one is still waiting for the lock when this returns.
 	select {
 	case <-backlogDone:
-	case <-time.After(500 * time.Millisecond):
+	case <-time.After(event.RemoteDeliverTimeout + 500*time.Millisecond):
 	}
 	pg.mu.Unlock()
 

@@ -99,21 +99,9 @@ const (
 	forgeStaleTipReasonAppliedStale        = "applied_tip_stale"
 	forgeStaleTipReasonEbManifestAhead     = "eb_manifest_ahead"
 	forgeStaleTipReasonSharedKESNoUpstream = "shared_kes_no_upstream"
-	// This reason is recorded from a PRE-leader-check refusal: the primary
-	// chain tip already holds a block at the current slot that the ledger has
-	// not applied, so forging would parent a block for slot S on a tip already
-	// at slot S. The others are counted after leader selection has proven this
-	// node elected; this one is counted from the precomputed VRF schedule
-	// (isScheduledLeaderSlot), which the path already consults to choose its
-	// log level. That basis fails quiet -- a checker with no cached schedule
-	// for the epoch reports false -- so the series can under-count.
-	//
-	// It does not count this node's own unapplied block: the refusal first
-	// asks unappliedTipOwnership whose block sits at the primary chain tip,
-	// by hash against SlotTracker and falling back to the forge fence, and
-	// skips at Debug without counting when the answer is ours. An
-	// inconclusive answer is counted, so a slot lost while both signals were
-	// unavailable is still reported.
+	// A rival is selected for the leader slot, but no safe sibling context
+	// is available or the forge fence already reserves the slot. Before
+	// leader selection the cached VRF schedule supplies the count.
 	forgeStaleTipReasonUnappliedRival = "unapplied_rival_at_leader_slot"
 )
 
@@ -223,23 +211,29 @@ func forgeStaleTipMessage(reason string) string {
 //
 // Ranking-block assembly for a certifying block measures in single-digit
 // milliseconds (its body is empty; the payload lives in the endorser
-// block), so the reserve is dominated by broadcast and adoption. 300ms is
-// two orders of magnitude above the observed cost and still leaves most of
-// a 1-second slot for selection.
+// block), so the reserve is dominated by broadcast and adoption.
 const defaultForgeEBSelectionReserve = 300 * time.Millisecond
+
+// defaultForgeEBSelectionBudget caps the foreground fallback independently
+// of the slot-end reserve. Selection forges the valid prefix accumulated at
+// this deadline, leaving most of a one-second leader slot for assembling,
+// adopting and broadcasting the endorser and ranking blocks.
+const defaultForgeEBSelectionBudget = 350 * time.Millisecond
 
 // Backstops on the endorser-block manifest, applied when ForgerConfig
 // leaves the cap unset. They exist so that an embedder constructing a
 // forger without going through the node configuration still gets a bound;
-// an explicit 0 disables the cap. Kept far above observed block sizes so
-// they never become the binding constraint on throughput -- the slot
-// deadline is the operative bound.
+// an explicit 0 disables the cap. The reference cap defaults to off: an
+// endorser block is bounded by its size and execution units, not by its
+// transaction count. The byte cap is a runaway backstop above any endorser
+// block size the protocol allows, so it never binds before the chain's own
+// limit -- the slot deadline is the operative bound.
 //
 // internal/config declares the same numbers for its yaml/env defaults and
 // cannot import this package; TestForgeEBCapDefaultsArePinned, in each
 // package, guards the two copies against drift.
 const (
-	defaultForgeEBMaxTxRefs uint64 = 20000
+	defaultForgeEBMaxTxRefs uint64 = 0
 	defaultForgeEBMaxBytes  uint64 = 25165824 // 24 MiB
 )
 
@@ -488,7 +482,9 @@ type SiblingBlockAdopter interface {
 // ConfirmedTxRemover removes transactions after the block containing them has
 // been adopted locally.
 type ConfirmedTxRemover interface {
-	RemoveTxsByHash(hashes []string)
+	// RemoveTxsConfirmedAt removes the transactions the block at slot
+	// confirmed.
+	RemoveTxsConfirmedAt(slot uint64, hashes []string)
 }
 
 // BlockForgedObserver observes blocks after they are successfully built and
@@ -520,6 +516,15 @@ type BlockValidator interface {
 // dingo_forge_validation_failed_total.
 var ErrForgedBlockStateChanged = errors.New(
 	"ledger state changed during forged block validation",
+)
+
+// ErrForgedBlockLostSelection is returned, wrapped, by a BlockBroadcaster
+// when chain selection prefers a competing block at the same height over the
+// forged block, so the forged block is not adopted. Like a lost slot battle it
+// is an outcome rather than a failure: the forger logs it and does not count
+// the slot on cardano_node_metrics_Forge_could_not_forge_int.
+var ErrForgedBlockLostSelection = errors.New(
+	"forged block lost chain selection",
 )
 
 // LeiosProduceChecker is the forge-loop seam into the Leios pipeline.
@@ -602,6 +607,12 @@ type LeiosEndorserBlockAnnouncement struct {
 type LeiosBlockData struct {
 	Announcement *LeiosEndorserBlockAnnouncement
 	Certificate  *lcommon.LeiosEbCertificate
+	// rankingTransactions is the exact prefix selected in the same ledger
+	// session as the announced endorser block. It is package-private so a
+	// custom builder cannot accidentally claim the partition without
+	// consuming it.
+	rankingTransactions []MempoolTransaction
+	rankingBodies       [][]byte
 }
 
 func (d LeiosBlockData) empty() bool {
@@ -825,7 +836,8 @@ type ForgerConfig struct {
 	// the built-in default, so a forger built without node configuration
 	// is still bounded; a non-nil 0 disables the cap. These are
 	// backstops: the slot deadline is the operative bound whenever the
-	// slot clock can answer.
+	// slot clock can answer. The protocol parameters and the endorser
+	// block encoding's own limits bound the block whatever these say.
 	ForgeEBMaxTxRefs *uint64
 	ForgeEBMaxBytes  *uint64
 
@@ -1085,6 +1097,13 @@ func NewBlockForger(cfg ForgerConfig) (*BlockForger, error) {
 		generation := f.creds.acquireCredentialGeneration()
 		f.updateKESPolicyMetrics(generation)
 		generation.release()
+	}
+
+	// If the builder re-validates transactions, then its panics are counted
+	// beside the forger's own, so that an operator sees a pooled transaction
+	// that keeps panicking.
+	if builder, ok := cfg.BlockBuilder.(txPanicReportingBuilder); ok {
+		builder.setTxValidationPanicReporter(f.reportTxValidationPanic)
 	}
 
 	return f, nil
@@ -1604,53 +1623,11 @@ func (f *BlockForger) checkAndForgeProduction(
 		// selection and the contested-slot branch account for it.
 	}
 
-	// The PRIMARY CHAIN TIP already holds a block at the current slot while
-	// the ledger has not applied it yet (parentSlot == currentSlot > tipSlot,
-	// so neither the strictly-past guard nor the equal-applied-tip branch
-	// above fires). The builder parents on the primary chain tip, so forging
-	// here would produce a block for slot S whose parent is already at slot S
-	// -- a non-increasing slot, admitted locally and broadcast to peers.
-	//
-	// This is deliberately separate from the contested-slot branch above.
-	// There the competing block is applied, so tipBlockOwnership can compare
-	// it against SlotTracker by hash and tell our own block from a rival's.
-	// Here the block is unapplied, so that helper cannot: it compares against
-	// the APPLIED tip hash, which by construction names an earlier block, and
-	// answers tipOwnershipUnknown for everything that reaches this branch.
-	// Ownership is still decidable, just from the other tip --
-	// unappliedTipOwnership compares SlotTracker's hash for this slot against
-	// the PRIMARY chain tip's -- and it has to be decided, because this
-	// node's own just-forged, not-yet-applied block arrives here too: the
-	// refusal is right for it (a second block for the slot would equivocate)
-	// but calling it a rival that cost us a leader slot is not.
-	//
-	// Routed through logGateSkip because this runs before leader selection, so
-	// a slot this node was scheduled to lead would otherwise vanish at Debug.
-	//
-	// The schedule lookup is also what the counter is taken from. This is the
-	// one refusal the gate adds that can lose a scheduled leader slot without
-	// moving any parity counter: it returns before checkLeaderSafe, so
-	// about_to_lead has already incremented and none of node_is_leader,
-	// not_leader or could_not_forge ever will. The same real-world event --
-	// a rival block at our leader slot -- reaches the contested-slot branch
-	// above when the ledger has applied it, where it moves both
-	// slotBattlesTotal and could_not_forge, and lands here when it has not, so
-	// without a counter a dashboard would see the lost block in one case and
-	// not the other purely on pipeline timing.
-	//
-	// Counted on the stale-tip vector because it is the same disagreement the
-	// vector already reports -- applied tip behind primary chain tip -- and a
-	// dashboard summing the reasons then has every locally-caused lost slot in
-	// one series. It is the only reason counted from the VRF schedule rather
-	// than from a completed leader check; see forgeStaleTipReasonUnappliedRival.
+	// When only the selected block tip holds the slot, use its hash for
+	// ownership. A sibling can be forged on the applied ledger state if
+	// that state belongs to the rival's immediate predecessor.
+	var altBlockContext *BlockContext
 	if gates.unappliedBlockAtSlot() {
-		// The unapplied block at the primary chain tip is one this node
-		// forged: the slot produced a block rather than losing one, so this
-		// is the routine re-entry the equal-applied-tip branch above logs at
-		// Debug with no counter, and it must read the same way here. Counting
-		// it would make the series over-report a lost leader slot purely
-		// because the ledger has not caught up with our own block yet, which
-		// is the split on pipeline timing this gate exists to remove.
 		if ownership, matchedBy := f.unappliedTipOwnership(
 			currentSlot,
 			primaryTip.Hash,
@@ -1665,21 +1642,37 @@ func (f *BlockForger) checkAndForgeProduction(
 			)
 			return nil
 		}
-		// One schedule read, shared by the counter and the log level, so a
-		// skip does not run the lookup (or the panic recovery around it)
-		// twice.
-		leaderSlot := f.isScheduledLeaderSlot(currentSlot)
-		if leaderSlot && f.metrics != nil {
-			f.metrics.forgeStaleTipSkipUnappliedRival.Inc()
+		fenceCovers := f.fenceLoaded && currentSlot <= f.lastForgedSlot
+		if !fenceCovers {
+			if blockCtx, ok := f.unappliedAlternativeContext(ctx, gates); ok {
+				altBlockContext = &blockCtx
+			}
 		}
-		f.logGateSkipScheduled(
-			leaderSlot,
-			"forge skip: primary chain tip already has a block at this slot",
-			"current_slot", currentSlot,
-			"tip_slot", tipSlot,
-			"primary_tip_slot", primaryTip.Slot,
-		)
-		return nil
+		if altBlockContext == nil {
+			detail := "safe_alternative_context_unavailable"
+			if fenceCovers {
+				detail = "forge_slot_already_reserved"
+			}
+			leaderSlot := f.isScheduledLeaderSlot(currentSlot)
+			if leaderSlot && f.metrics != nil {
+				f.metrics.forgeStaleTipSkipUnappliedRival.Inc()
+			}
+			f.logGateSkipScheduled(
+				leaderSlot,
+				"forge skip: primary chain tip already has a block at this slot",
+				"reason",
+				forgeStaleTipReasonUnappliedRival,
+				"detail",
+				detail,
+				"current_slot",
+				currentSlot,
+				"tip_slot",
+				tipSlot,
+				"primary_tip_slot",
+				primaryTip.Slot,
+			)
+			return nil
+		}
 	}
 
 	// Skip if the chain is still syncing from a peer.
@@ -1983,15 +1976,14 @@ func (f *BlockForger) checkAndForgeProduction(
 	// exist without a fence. checkSlotBattle returns early when
 	// WasForgedByUs says we never forged the slot, so this is the only
 	// place the battle is counted.
-	var altBlockContext *BlockContext
 	if gates.appliedTipAtSlot() {
-		if f.metrics != nil {
-			f.metrics.slotBattlesTotal.Inc()
-		}
 		blockCtx, ok := f.alternativeBlockContext(ctx, currentSlot)
 		if !ok {
 			// Nothing to build the alternative on. Record the battle
 			// being declined rather than dropping the slot silently.
+			if f.metrics != nil {
+				f.metrics.slotBattlesTotal.Inc()
+			}
 			f.incCouldNotForge()
 			f.logger.Warn(
 				"forge skip: leader slot already holds another block and no alternative can be built",
@@ -2003,6 +1995,12 @@ func (f *BlockForger) checkAndForgeProduction(
 			return nil
 		}
 		altBlockContext = &blockCtx
+	}
+	if altBlockContext != nil {
+		if f.metrics != nil {
+			f.metrics.slotBattlesTotal.Inc()
+		}
+		blockCtx := *altBlockContext
 		f.logger.Info(
 			"leader slot already holds another block; forging an alternative",
 			"current_slot", currentSlot,
@@ -2031,6 +2029,9 @@ func (f *BlockForger) checkAndForgeProduction(
 	endLeiosPrepare := beginForgePhase(ctx, "block.forge.leios.prepare")
 	leiosState := forgeLeiosState{}
 	var leiosReceipt LeiosValidationReceipt
+	var leiosClosure *leiosCertifiedClosure
+	var leiosClosureEb lcommon.Blake2b256
+	var leiosClosureEbSlot uint64
 	if altBlockContext == nil {
 		parentRbHash, parentEbHash, parentKnown := f.leiosParentAnnouncement(
 			ctx,
@@ -2063,6 +2064,10 @@ func (f *BlockForger) checkAndForgeProduction(
 			slot:       currentSlot,
 			receipt:    &leiosReceipt,
 		}
+		var rankingTransactions []MempoolTransaction
+		var rankingBodies [][]byte
+		basis.rankingTransactions = &rankingTransactions
+		basis.rankingBlockBodies = &rankingBodies
 		canAnnounce := true
 		if embeddedEb != nil {
 			closure, err := f.certifiedClosureForRebase(
@@ -2082,6 +2087,8 @@ func (f *BlockForger) checkAndForgeProduction(
 				canAnnounce = false
 			}
 			basis.closure = closure
+			leiosClosure = closure
+			leiosClosureEb, leiosClosureEbSlot = *embeddedEb, embeddedEbSlot
 		}
 		endRebase()
 		if canAnnounce {
@@ -2100,6 +2107,8 @@ func (f *BlockForger) checkAndForgeProduction(
 				}
 			} else if announcement != nil {
 				leiosBlockData.Announcement = announcement
+				leiosBlockData.rankingTransactions = rankingTransactions
+				leiosBlockData.rankingBodies = rankingBodies
 			}
 		}
 	}
@@ -2263,6 +2272,19 @@ func (f *BlockForger) checkAndForgeProduction(
 		}
 		return fmt.Errorf("failed to build block: %w", err)
 	}
+	// yieldedToIdenticalBlock settles a refused block whose identical copy
+	// the chain already holds as a shared-KES yield. Like the yield to an
+	// already-signed slot above, it counts no selection fallback result: the
+	// producer whose copy the chain adopted counts the slot.
+	yieldedToIdenticalBlock := func(refusal error) bool {
+		if !f.adoptedIdenticalBlock(block, refusal) {
+			return false
+		}
+		leaderSlotMissed = false
+		forgeOutcome = forgeTimingOutcomeSharedKESYielded
+		buildStats.fallbackResult = ""
+		return true
+	}
 	forgeOutcome = forgeTimingOutcomeForged
 	if buildStats.empty {
 		forgeOutcome = forgeTimingOutcomeEmpty
@@ -2297,6 +2319,14 @@ func (f *BlockForger) checkAndForgeProduction(
 			)
 		}
 		if validationErr != nil {
+			// Only a validation that reached no verdict can be the
+			// identical block's doing. A verdict judges these exact bytes
+			// against their parent, so the chain's identical copy is just
+			// as invalid and the slot is a failed forge.
+			if errors.Is(validationErr, ErrForgedBlockStateChanged) &&
+				yieldedToIdenticalBlock(validationErr) {
+				return nil
+			}
 			f.incCouldNotForge()
 			if errors.Is(validationErr, ErrForgedBlockStateChanged) {
 				if err := ctx.Err(); err != nil {
@@ -2341,14 +2371,37 @@ func (f *BlockForger) checkAndForgeProduction(
 		)
 	}
 	if leiosState.data.Announcement != nil &&
+		blockMayAnnounceLeiosEndorserBlock(block.Header()) &&
 		f.leiosAnnouncementValidator != nil {
 		endAnnouncement := beginForgePhase(
 			ctx,
 			"block.forge.leios.validate_announcement",
 		)
 		announcementCtx := ctx
-		if leiosReceipt != nil && len(block.Transactions()) == 0 {
+		rankingMatches := blockMatchesPreparedRankingTransactions(
+			block,
+			leiosState.data.rankingBodies,
+		)
+		if leiosReceipt != nil && rankingMatches {
 			announcementCtx = WithLeiosValidationReceipt(ctx, leiosReceipt)
+		}
+		if len(leiosState.data.rankingBodies) > 0 && rankingMatches {
+			announcementCtx = WithLeiosRankingBlockTransactions(
+				announcementCtx,
+				leiosState.data.rankingBodies,
+			)
+		}
+		// The endorser block was selected on the parent state rebased onto
+		// the certified closure, so the announcement is validated on the
+		// same state, as a peer validates it after applying the closure.
+		// A rebuild that re-resolved the certificate leaves it behind.
+		if leiosClosure != nil && len(leiosClosure.raw) > 0 &&
+			len(block.Transactions()) == 0 && embeddedEb != nil &&
+			*embeddedEb == leiosClosureEb &&
+			embeddedEbSlot == leiosClosureEbSlot {
+			announcementCtx = WithLeiosCertifiedClosure(
+				announcementCtx, leiosClosure.raw,
+			)
 		}
 		err := f.leiosAnnouncementValidator(announcementCtx, block.Header())
 		endAnnouncement()
@@ -2412,6 +2465,9 @@ func (f *BlockForger) checkAndForgeProduction(
 	if altBlockContext != nil {
 		adopted, addErr := f.adoptSiblingBlockSafe(ctx, block, blockCbor)
 		if addErr != nil {
+			if yieldedToIdenticalBlock(addErr) {
+				return nil
+			}
 			f.incCouldNotForge()
 			return fmt.Errorf(
 				"failed to adopt alternative block: %w",
@@ -2433,6 +2489,19 @@ func (f *BlockForger) checkAndForgeProduction(
 			return nil
 		}
 	} else if addErr := f.addBlockSafe(ctx, block, blockCbor); addErr != nil {
+		if yieldedToIdenticalBlock(addErr) {
+			return nil
+		}
+		if errors.Is(addErr, ErrForgedBlockLostSelection) {
+			f.logger.Info(
+				"forged block lost chain selection to the in-flight peer block; the peer block stands",
+				"slot",
+				currentSlot,
+				"hash",
+				hex.EncodeToString(block.Hash().Bytes()),
+			)
+			return nil
+		}
 		f.incCouldNotForge()
 		return fmt.Errorf("failed to add block: %w", addErr)
 	}
@@ -2489,7 +2558,7 @@ func (f *BlockForger) checkAndForgeProduction(
 			hashes = append(hashes, tx.Hash().String())
 		}
 		if len(hashes) > 0 {
-			f.confirmedTxs.RemoveTxsByHash(hashes)
+			f.confirmedTxs.RemoveTxsConfirmedAt(block.SlotNumber(), hashes)
 		}
 	}
 
@@ -2622,7 +2691,8 @@ var errBlockConstraintsUnsupported = errors.New(
 // which runs ahead of appliedTip while the ledger pipeline works through
 // admitted blocks it has not applied yet. headerTip is the crypto-verified
 // queued-header frontier. Block production is coherent only when no verified
-// header has advanced beyond the selected parent.
+// header has advanced beyond the selected parent, other than the single
+// in-flight peer block headerFrontierInFlight admits.
 //
 // At entry the gates are decided from evidence read once, before leader
 // selection. Leios endorser-block production, the KES step and each selection
@@ -2752,12 +2822,10 @@ func (g forgeTipGates) appliedTipAtSlot() bool {
 	return g.currentSlot == g.tipSlot
 }
 
-// unappliedBlockAtSlot reports that the PRIMARY CHAIN TIP already holds a
-// block at the slot while the ledger has not applied it yet (parentSlot ==
-// currentSlot > tipSlot, so neither tipAheadOfSlot nor appliedTipAtSlot
-// fires). The builder parents on the primary chain tip, so forging here would
-// produce a block for slot S whose parent is already at slot S -- a
-// non-increasing slot, admitted locally and broadcast to peers.
+// unappliedBlockAtSlot reports that the primary chain tip holds the slot and
+// the applied ledger tip is still earlier. An alternative must have an
+// explicit context because directly extending the primary tip at this slot
+// would violate slot ordering.
 func (g forgeTipGates) unappliedBlockAtSlot() bool {
 	return g.currentSlot == g.parentSlot && g.parentSlot > g.tipSlot
 }
@@ -2848,6 +2916,29 @@ func (f *BlockForger) readEbEvidence(currentSlot uint64) uint64 {
 	return 0
 }
 
+// headerFrontierInFlight reports that the verified header frontier is exactly
+// one block past the selected tip, at a slot the forger has reached: an
+// ordinary peer block whose body is still being fetched. The leader extends
+// its selected chain at the slot onset and chain selection resolves the
+// resulting same-height fork, as the reference node does. A frontier further
+// ahead, or at a slot not yet reached, means the node is behind the network
+// or its clock is, and still refuses.
+//
+// The same rule gates signing (DefaultBlockBuilder.BuildBlockOnContext) and
+// adoption (chain.AddLocalBlockIfHeaderCurrent, which states it
+// independently because chain and forging do not import each other); keep the
+// three identical. Adoption additionally hands the in-flight peer header to
+// chain selection and refuses the local block when the peer is preferred.
+func headerFrontierInFlight(
+	tip, headerTip ochainsync.Tip,
+	slot uint64,
+) bool {
+	return len(tip.Point.Hash) > 0 &&
+		headerTip.BlockNumber == tip.BlockNumber+1 &&
+		headerTip.Point.Slot > tip.Point.Slot &&
+		headerTip.Point.Slot <= slot
+}
+
 // evaluateTipGates decides a slot from one reading. It is pure: the entry
 // gates and every later build attempt call it with their own reading, and
 // the caller acts on the verdict, so the two cannot apply different rules.
@@ -2864,10 +2955,22 @@ func (f *BlockForger) evaluateTipGates(r forgeTipReading) forgeTipGates {
 	if r.primaryTip.Slot > g.tipSlot {
 		g.applyGap = r.primaryTip.Slot - g.tipSlot
 	}
+	// A verified header past the selected chain is refused unless it is
+	// exactly one block in flight (see headerFrontierInFlight). Ahead of an
+	// empty primary chain nothing is in flight: there is no selected chain
+	// to extend.
 	g.headerFrontierAhead = (len(r.primaryTip.Hash) == 0 &&
 		len(r.headerTip.Point.Hash) > 0) ||
-		r.headerTip.BlockNumber > r.primaryTipBlockNumber ||
-		r.headerTip.Point.Slot > r.primaryTip.Slot
+		((r.headerTip.BlockNumber > r.primaryTipBlockNumber ||
+			r.headerTip.Point.Slot > r.primaryTip.Slot) &&
+			!headerFrontierInFlight(
+				ochainsync.Tip{
+					Point:       r.primaryTip,
+					BlockNumber: r.primaryTipBlockNumber,
+				},
+				r.headerTip,
+				r.currentSlot,
+			))
 	forgeFrontierSlot := max(g.parentSlot, r.headerTip.Point.Slot)
 	if forgeFrontierSlot > g.tipSlot {
 		g.forgeGap = forgeFrontierSlot - g.tipSlot
@@ -3058,11 +3161,10 @@ var (
 	errChainTipAtSlot = errors.New(
 		"leader slot already holds another block",
 	)
-	// errPrimaryTipAtSlot reports that a rival block took the slot being
-	// forged and is on the primary chain tip, unapplied. Mirrors the entry
-	// gate's unappliedBlockAtSlot refusal.
+	// errPrimaryTipAtSlot reports that the selected tip holds an unapplied
+	// rival and no safe context is available for forging its sibling.
 	errPrimaryTipAtSlot = errors.New(
-		"primary chain tip already holds a block at the forged slot",
+		"primary chain tip holds an unapplied block at the forged slot and no safe alternative context is available",
 	)
 	// errTipsDisagree reports that the applied, selected-block, and admitted
 	// header frontiers are unsafe for forging, or that the newest block held
@@ -3099,30 +3201,14 @@ func isTipGateRefusal(err error) bool {
 // evidence -- the endorser-block watermark and upstream sync reading -- which
 // is not re-read; see forgeTipReading.
 //
-// The decisions are taken in the entry gates' order, so a reading that trips
-// more than one is counted the way entry would have counted it. That order is
-// not the order the gates are declared in: entry takes the parent-slot and
-// unapplied-block decisions before leader selection, then the upstream-sync
-// skip, and only AFTER the leader check the stale-tip refusal and, last, the
-// slot battle for an applied tip at the slot. A reading with an applied tip at
-// the forged slot AND a diverged or behind primary chain tip therefore counts
-// on dingo_forge_stale_tip_skip_total at entry, so it must count there here
-// too -- which is why the staleReason case sits above appliedTipAtSlot below.
-// Every adjacent pair whose order decides a counter is pinned by
-// TestForgeCountsAStaleTipAheadOfASlotBattleOnTheRetry, one subtest per pair;
-// reordering any of them reds that subtest and nothing else.
+// As at entry, a tip past the slot or an unapplied rival without a safe
+// context is refused first. A viable sibling context still has to pass the
+// sync and stale-tip gates. An applied rival is considered after those gates,
+// so an applied tip on a divergent primary chain is counted as stale.
 //
-// Two of the entry gate's sub-decisions do not apply here and are deliberately
-// not re-run. The pre-leader-check ownership and fence checks on an applied tip
-// at the slot exist to recognise this node's OWN block already at the tip; a
-// build attempt runs before this slot's block exists, under a fence this
-// attempt itself reserved, so an applied tip at the slot can only be a
-// rival's. The retry re-resolves the explicit alternative context when the
-// required chain and builder capabilities are available, and declines only
-// when they are not. Likewise the unapplied-block case cannot be this node's
-// own block for the same reason, and leadership has already been proven, so
-// unapplied_rival_at_leader_slot is counted outright rather than from the
-// schedule.
+// The ownership and fence checks run at entry and the fence is reserved
+// before any build attempt. A rival that arrives during an attempt can be
+// contested under this attempt's existing reservation.
 func (f *BlockForger) tipGatesRefuseSlot(
 	ctx context.Context,
 	slot uint64,
@@ -3146,8 +3232,7 @@ func (f *BlockForger) tipGatesRefuseSlot(
 	reading.upstreamBlockNumber = entry.upstreamBlockNumber
 	reading.upstreamLive = entry.upstreamLive
 	gates := f.evaluateTipGates(reading)
-	switch {
-	case gates.tipAheadOfSlot():
+	if gates.tipAheadOfSlot() {
 		return fmt.Errorf(
 			"%w: parent slot %d (applied tip %d, primary chain tip %d), forged slot %d",
 			errChainTipAheadOfSlot,
@@ -3156,16 +3241,23 @@ func (f *BlockForger) tipGatesRefuseSlot(
 			gates.primaryTip.Slot,
 			slot,
 		)
-	case gates.unappliedBlockAtSlot():
-		if f.metrics != nil {
-			f.metrics.forgeStaleTipSkipUnappliedRival.Inc()
+	}
+	if gates.unappliedBlockAtSlot() {
+		alternative, ok := f.unappliedAlternativeContext(ctx, gates)
+		if !ok {
+			if f.metrics != nil {
+				f.metrics.forgeStaleTipSkipUnappliedRival.Inc()
+			}
+			return fmt.Errorf(
+				"%w: primary chain tip slot %d, applied tip slot %d",
+				errPrimaryTipAtSlot,
+				gates.primaryTip.Slot,
+				gates.tipSlot,
+			)
 		}
-		return fmt.Errorf(
-			"%w: primary chain tip slot %d, applied tip slot %d",
-			errPrimaryTipAtSlot,
-			gates.primaryTip.Slot,
-			gates.tipSlot,
-		)
+		*blockCtx = &alternative
+	}
+	switch {
 	case gates.syncSkip:
 		// The upstream pair is the cycle's, but the applied tip it is
 		// measured against is this attempt's. A rollback during selection
@@ -3224,11 +3316,13 @@ func (f *BlockForger) tipGatesRefuseSlot(
 				gates.tipSlot,
 			)
 		}
-		if !*slotBattleCounted && f.metrics != nil {
+		*blockCtx = &context
+	}
+	if *blockCtx != nil && !*slotBattleCounted {
+		if f.metrics != nil {
 			f.metrics.slotBattlesTotal.Inc()
 		}
 		*slotBattleCounted = true
-		*blockCtx = &context
 	}
 	return nil
 }
@@ -3327,7 +3421,9 @@ type forgeBuildStats struct {
 	// attempt, and when the fallback build itself failed -- that path is
 	// already counted where it happens, because no adoption follows it --
 	// except that a build refused because a shared KES signer already signed
-	// the slot is a yield to the signing producer and is counted nowhere.
+	// the slot is a yield to the signing producer and is counted nowhere. A
+	// refused block whose identical copy the chain holds is the same yield,
+	// so the caller clears its result.
 	fallbackResult string
 }
 
@@ -3355,7 +3451,7 @@ func (f *BlockForger) slotEnd(slot uint64) (time.Time, bool) {
 		// NextSlotTime describes a later slot's boundary and would
 		// hand this forge a budget it does not have. Anchor to the
 		// slot actually being built for: none of it remains.
-		return time.Now(), true
+		return f.now(), true
 	}
 	slotEnd, err := f.slotClock.NextSlotTime()
 	if err != nil || slotEnd.IsZero() {
@@ -3464,10 +3560,13 @@ func (f *BlockForger) buildBlockForSlot(
 	// work a doomed pass can waste.
 	selectionConstraints := func() blockSelectionConstraints {
 		if !haveSelectionDeadline ||
-			!time.Now().Before(selectionDeadline) {
+			!f.now().Before(selectionDeadline) {
 			return blockSelectionConstraints{}
 		}
-		return blockSelectionConstraints{deadline: selectionDeadline}
+		return blockSelectionConstraints{
+			deadline: selectionDeadline,
+			now:      f.now,
+		}
 	}
 	// lost is the end of the ladder for an attempt whose selection was
 	// aborted by the chain moving: try a transaction-free block before
@@ -3512,6 +3611,10 @@ func (f *BlockForger) buildBlockForSlot(
 		// is now, so its Leios payload has to be resolved against that
 		// parent too.
 		refreshLeiosForBuild()
+		// The prepared ranking prefix and its announcement are carried
+		// into the fallback unchanged: the builder keeps the announcement
+		// only when the whole prefix fits the block, and drops it
+		// otherwise. A parent change has already cleared both above.
 		block, blockCbor, emptyErr := f.buildBlock(ctx,
 			slot,
 			kesPeriod,
@@ -3629,7 +3732,7 @@ func (f *BlockForger) buildBlockForSlot(
 			)
 			return lost(err)
 		}
-		remaining := time.Until(deadline)
+		remaining := deadline.Sub(f.now())
 		if remaining <= 0 {
 			f.logger.Warn(
 				"forge selection aborted with no slot time left to re-select",
@@ -3751,6 +3854,39 @@ func (f *BlockForger) buildBlock(ctx context.Context,
 		return nil, nil, err
 	}
 	return block, blockCbor, nil
+}
+
+func blockMatchesPreparedRankingTransactions(
+	block ledger.Block,
+	prepared [][]byte,
+) bool {
+	if block == nil || len(block.Transactions()) != len(prepared) {
+		return false
+	}
+	for i, tx := range block.Transactions() {
+		if tx == nil {
+			return false
+		}
+		raw, err := leiosBlockTransactionCbor(tx.Cbor())
+		if err != nil || !bytes.Equal(raw, prepared[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func blockMayAnnounceLeiosEndorserBlock(header ledger.BlockHeader) bool {
+	announcer, ok := header.(interface {
+		LeiosAnnouncement() (lcommon.Blake2b256, uint64, bool)
+	})
+	if !ok {
+		// Custom builders may use an opaque header while supplying their own
+		// announcement validator. Preserve that contract; only a header that
+		// can explicitly report omission suppresses validation.
+		return true
+	}
+	_, _, announced := announcer.LeiosAnnouncement()
+	return announced
 }
 
 // incCouldNotForge increments Forge_could_not_forge. Safe to call
@@ -4271,7 +4407,7 @@ func (f *BlockForger) yieldSlotSafe(slot uint64) (yield bool, winner string) {
 func (f *BlockForger) yieldWaitDeadline(slot uint64) time.Time {
 	if end, ok := f.slotEnd(slot); ok {
 		deadline := end.Add(-f.forgeSelectionRetryMargin)
-		if now := time.Now(); !deadline.After(now) {
+		if now := f.now(); !deadline.After(now) {
 			deadline = now.Add(end.Sub(now) / 2)
 		}
 		return deadline
@@ -4280,7 +4416,7 @@ func (f *BlockForger) yieldWaitDeadline(slot uint64) time.Time {
 	if wait <= 0 {
 		wait = time.Second
 	}
-	return time.Now().Add(wait)
+	return f.now().Add(wait)
 }
 
 // awaitWinnerSafe calls SlotArbiter.AwaitWinner, recovering a panic. A
@@ -4329,6 +4465,24 @@ func (f *BlockForger) validateForgedBlockSafe(ctx context.Context,
 		}
 	}()
 	return f.blockValidator.ValidateForgedBlock(ctx, block, blockCbor)
+}
+
+// unappliedAlternativeContext binds the sibling's parent to the applied
+// snapshot and its rival to the selected block in the same tip reading.
+func (f *BlockForger) unappliedAlternativeContext(
+	ctx context.Context,
+	gates forgeTipGates,
+) (BlockContext, bool) {
+	if !gates.appliedTipAncestor || gates.unappliedBlocks != 1 {
+		return BlockContext{}, false
+	}
+	alternative, ok := f.alternativeBlockContext(ctx, gates.currentSlot)
+	if !ok || !pointsEqual(alternative.Parent, gates.appliedTip) ||
+		!pointsEqual(alternative.Rival.Point, gates.primaryTip) ||
+		alternative.BlockNumber != gates.primaryTipBlockNumber {
+		return BlockContext{}, false
+	}
+	return alternative, true
 }
 
 // alternativeBlockContext resolves the context for forging an alternative to
@@ -4390,6 +4544,44 @@ func (f *BlockForger) alternativeBlockContext(
 	}, true
 }
 
+// adoptedIdenticalBlock reports whether this node's own block for the slot
+// reached the chain by another route after it was refused here: with a shared
+// KES signer, another producer of the pool builds the byte-identical block
+// (same hash), the signer signs that header for both, and the chain holds or
+// has queued the other producer's copy. The block counts as held when it is on
+// the primary chain or is the crypto-verified header frontier waiting for its
+// body. That is the pool's block for the slot, not a missed slot; a different
+// block at the slot does not qualify.
+func (f *BlockForger) adoptedIdenticalBlock(
+	block ledger.Block,
+	refusal error,
+) bool {
+	if !f.sharedKESSigner || block == nil {
+		return false
+	}
+	point := ocommon.NewPoint(block.SlotNumber(), block.Hash().Bytes())
+	held := pointsEqual(f.slotClock.PrimaryChainTip(), point)
+	if !held {
+		if safety, ok := f.slotClock.(ForgeSafetyTipProvider); ok {
+			_, headerTip, _, onChain, err := safety.PrimaryChainTipRelationAndHeader(
+				point,
+			)
+			held = err == nil &&
+				(onChain || pointsEqual(headerTip.Point, point))
+		}
+	}
+	if !held {
+		return false
+	}
+	f.logger.Info(
+		"forge skip: identical block for this slot is already on the chain",
+		"slot", block.SlotNumber(),
+		"hash", hex.EncodeToString(point.Hash),
+		"refusal", refusal,
+	)
+	return true
+}
+
 // adoptSiblingBlockSafe offers a forged alternative to chain selection,
 // recovering any panic from the pluggable adopter for the same reason
 // addBlockSafe does. A recovered panic is treated as an adoption failure.
@@ -4423,6 +4615,20 @@ func (f *BlockForger) addBlockSafe(ctx context.Context,
 		}
 	}()
 	return f.blockBroadcaster.AddBlock(ctx, block, blockCbor)
+}
+
+// txPanicReportingBuilder is a BlockBuilder that recovers panics from
+// transaction re-validation and lets the forger report them.
+type txPanicReportingBuilder interface {
+	// setTxValidationPanicReporter replaces the builder's reporter. It is
+	// called once, during forger construction.
+	setTxValidationPanicReporter(report func(recovered any))
+}
+
+// reportTxValidationPanic logs and counts a panic from re-validating one
+// transaction.
+func (f *BlockForger) reportTxValidationPanic(recovered any) {
+	f.reportForgeCallbackPanic(forgePanicPhaseTxValidation, recovered)
 }
 
 // reportForgeCallbackPanic logs and records metrics for a panic
@@ -4727,7 +4933,7 @@ func (f *BlockForger) slotEndTime(slot uint64) (time.Time, bool) {
 // late the endorser block cannot be certified through it either.
 //
 // When the slot clock cannot place this forge in its slot, the deadline is
-// a minimal fixed budget instead. Unbounded is never an option: every
+// the fixed foreground budget instead. Unbounded is never an option: every
 // candidate costs a full ledger re-validation, so a pass over a deep
 // mempool runs for seconds, and it is no more acceptable without a clock
 // than with one.
@@ -4740,10 +4946,12 @@ func (f *BlockForger) slotEndTime(slot uint64) (time.Time, bool) {
 // budget at all.
 func (f *BlockForger) ebSelectionBudget(slot uint64) (time.Time, bool) {
 	slotEnd, ok := f.slotEndTime(slot)
+	now := f.now()
+	budgetDeadline := now.Add(defaultForgeEBSelectionBudget)
 	if !ok {
-		return f.now().Add(f.forgeEBSelectionReserve), false
+		return budgetDeadline, false
 	}
-	remaining := slotEnd.Sub(f.now())
+	remaining := slotEnd.Sub(now)
 	if remaining <= 0 {
 		return time.Time{}, true
 	}
@@ -4751,7 +4959,11 @@ func (f *BlockForger) ebSelectionBudget(slot uint64) (time.Time, bool) {
 	if half := remaining / 2; reserve > half {
 		reserve = half
 	}
-	return slotEnd.Add(-reserve), false
+	reserveDeadline := slotEnd.Add(-reserve)
+	if budgetDeadline.Before(reserveDeadline) {
+		return budgetDeadline, false
+	}
+	return reserveDeadline, false
 }
 
 // checkAndForgeLeiosEB attempts to produce and broadcast a Leios endorser
@@ -4840,6 +5052,16 @@ func (f *BlockForger) checkAndForgeLeiosEB(
 					f.metrics.leiosPrebuildTotal.WithLabelValues(reason).Inc()
 				}
 				*basis.receipt = cached.receipt
+				if err == nil && basis.rankingTransactions != nil {
+					*basis.rankingTransactions = cloneMempoolTransactions(
+						cached.rankingTransactions,
+					)
+				}
+				if err == nil && basis.rankingBlockBodies != nil {
+					*basis.rankingBlockBodies = cloneTransactionBodies(
+						cached.rankingBodies,
+					)
+				}
 				return announcement, err
 			}
 			reason = "stale"
@@ -4864,7 +5086,18 @@ func (f *BlockForger) checkAndForgeLeiosEB(
 	if err != nil || prepared == nil {
 		return nil, err
 	}
-	return f.broadcastPreparedLeiosEndorserBlock(ctx, prepared)
+	announcement, err := f.broadcastPreparedLeiosEndorserBlock(ctx, prepared)
+	if err == nil && announcement != nil && basis.rankingTransactions != nil {
+		*basis.rankingTransactions = cloneMempoolTransactions(
+			prepared.rankingTransactions,
+		)
+	}
+	if err == nil && announcement != nil && basis.rankingBlockBodies != nil {
+		*basis.rankingBlockBodies = cloneTransactionBodies(
+			prepared.rankingBodies,
+		)
+	}
+	return announcement, err
 }
 
 func (f *BlockForger) prepareLeiosEndorserBlock(
@@ -4903,18 +5136,43 @@ func (f *BlockForger) prepareLeiosEndorserBlock(
 		deadline: selectionDeadline,
 		caps:     caps,
 	}
+	if f.eraParams != nil && !isNilProtocolParamsProvider(f.eraParams) {
+		rankingLimits, limitsErr := extractPParamsLimits(
+			f.eraParams.ProtocolParamsForSlot(slot),
+		)
+		if limitsErr != nil {
+			return nil, fmt.Errorf(
+				"resolve ranking-block transaction capacity: %w",
+				limitsErr,
+			)
+		}
+		// If the ranking block certifies a closure, then it gets no ranking
+		// limits, so that no prefix is selected for it: a certifying block
+		// carries no transactions (CIP-0164), and a prefix would make the
+		// builder drop the announcement of the endorser block built after it.
+		if rankingLimits.era == eraDijkstra && basis.closure == nil {
+			limits.ranking = &rankingLimits
+		}
+	}
 	candidateCount := len(txs)
 	endSelection := beginForgePhase(ctx, "block.forge.leios.select")
 	selectStart := f.now()
 	var validatedTxs []MempoolTransaction
+	var rankingTransactions []MempoolTransaction
 	var preparedBodies [][]byte
+	var rankingBodies [][]byte
 	basis.preparedBodies = &preparedBodies
+	basis.rankingBodies = &rankingBodies
+	basis.onTxValidationPanic = f.reportTxValidationPanic
 	var truncated bool
 	if provider, ok := f.leiosValidator.(PreparedLeiosSelectionProvider); ok &&
 		basis.receipt != nil &&
-		len(basis.parentHash) > 0 &&
-		basis.closure == nil {
-		validatedTxs, truncated, *basis.receipt, err = selectPreparedLeiosTransactions(
+		len(basis.parentHash) > 0 {
+		rankingTransactions,
+			validatedTxs,
+			truncated,
+			*basis.receipt,
+			err = selectPreparedLeiosTransactions(
 			ctx,
 			txs,
 			provider,
@@ -5007,6 +5265,8 @@ func (f *BlockForger) prepareLeiosEndorserBlock(
 		slot: slot, parent: append([]byte(nil), basis.parentHash...), caps: caps,
 		raw: ebCbor, hash: ebHash, bodies: bodies, candidates: candidateCount, truncated: truncated,
 		selectDuration: selectDuration, buildDuration: buildDuration, receipt: receipt,
+		rankingTransactions: cloneMempoolTransactions(rankingTransactions),
+		rankingBodies:       cloneTransactionBodies(rankingBodies),
 	}, nil
 }
 
@@ -5073,9 +5333,11 @@ func (f *BlockForger) broadcastPreparedLeiosEndorserBlock(
 //
 // basis.closure is the certified closure the announcing ranking block applies
 // ahead of the endorser block. Its transactions are already applied in the
-// state the endorser block extends, so they are never selected, and the inputs
-// they consume are seeded into the overlay so that no transaction conflicting
-// with them is selected either.
+// state the endorser block extends, so they are never selected, and their
+// effects seed the selection overlays (LeiosCertifiedClosureOverlays): a
+// candidate conflicting with an input they consume is rejected, one spending
+// an output they create is admitted, and candidates see the account state
+// they leave.
 func selectValidLeiosTransactions(ctx context.Context,
 	txs []MempoolTransaction,
 	validator TxValidator,
@@ -5094,15 +5356,16 @@ func selectValidLeiosTransactions(ctx context.Context,
 	err := withLeiosSelectionSession(ctx,
 		validator,
 		basis.parentHash,
+		basis.closure.transactions(),
 		limits.caps.aggregateBounded,
 		func(
 			validate TxValidationFunc,
 			refScriptSize TxRefScriptSizeFunc,
 			stillCurrent func() bool,
+			overlays LeiosSelectionOverlays,
 		) error {
-			consumed := basis.closure.consumedOverlay()
-			created := make(map[utxoref.Key]lcommon.Utxo)
-			accounts := utxoref.NewStateOverlay()
+			consumed, created, accounts :=
+				overlays.Consumed, overlays.Created, overlays.Accounts
 			preparation := newLeiosCandidatePreparation(txs, 0)
 			defer preparation.close()
 			preparation.expired = limits.expired
@@ -5149,7 +5412,13 @@ func selectValidLeiosTransactions(ctx context.Context,
 					continue
 				}
 				tx, blockTx := candidate.tx, candidate.blockTx
-				if validate(tx, consumed, created, accounts) != nil {
+				if guardTxValidation(
+					mempoolTx.Hash,
+					basis.onTxValidationPanic,
+					func() error {
+						return validate(tx, consumed, created, accounts)
+					},
+				) != nil {
 					continue
 				}
 				measure, err := leiosEBTxMeasure(
@@ -5196,23 +5465,32 @@ func selectValidLeiosTransactions(ctx context.Context,
 // closure that ranking block applies. The zero value is an unpinned pass over
 // the current ledger state with no closure.
 type leiosSelectionBasis struct {
-	speculative    bool
-	preparedBodies *[][]byte
-	slot           uint64
-	receipt        *LeiosValidationReceipt
+	speculative         bool
+	preparedBodies      *[][]byte
+	rankingBodies       *[][]byte
+	rankingTransactions *[]MempoolTransaction
+	rankingBlockBodies  *[][]byte
+	slot                uint64
+	receipt             *LeiosValidationReceipt
 	// parentHash, when non-empty, is the hash the validation session's
 	// ledger tip must equal.
 	parentHash []byte
 	// closure is the certified closure applied by the announcing ranking
 	// block, or nil when it certifies nothing.
 	closure *leiosCertifiedClosure
+	// onTxValidationPanic, when non-nil, receives a panic recovered from
+	// validating one candidate.
+	onTxValidationPanic func(recovered any)
 }
 
 // leiosCertifiedClosure summarizes a certified endorser-block closure for
-// selection: the ids of its transactions and every input they consume.
+// selection: the ids of its transactions, and the transactions themselves in
+// closure order, whose spent inputs, created outputs and account effects are
+// part of the state the new endorser block extends.
 type leiosCertifiedClosure struct {
-	txIDs    map[string]struct{}
-	consumed map[utxoref.Key]struct{}
+	txIDs map[string]struct{}
+	txs   []lcommon.Transaction
+	raw   [][]byte
 }
 
 // newLeiosCertifiedClosure decodes the closure's block_transaction CBOR. The
@@ -5221,8 +5499,8 @@ type leiosCertifiedClosure struct {
 // taken from the decoded transactions, never from the manifest.
 func newLeiosCertifiedClosure(rawTxs [][]byte) (*leiosCertifiedClosure, error) {
 	closure := &leiosCertifiedClosure{
-		txIDs:    make(map[string]struct{}, len(rawTxs)),
-		consumed: make(map[utxoref.Key]struct{}, len(rawTxs)*2),
+		txIDs: make(map[string]struct{}, len(rawTxs)),
+		raw:   rawTxs,
 	}
 	for i, raw := range rawTxs {
 		tx, err := safedecode.DijkstraBlockTransaction(raw)
@@ -5234,9 +5512,7 @@ func newLeiosCertifiedClosure(rawTxs [][]byte) (*leiosCertifiedClosure, error) {
 			)
 		}
 		closure.txIDs[tx.Hash().String()] = struct{}{}
-		for _, input := range tx.Consumed() {
-			closure.consumed[utxoref.ForInput(input)] = struct{}{}
-		}
+		closure.txs = append(closure.txs, tx)
 	}
 	return closure, nil
 }
@@ -5250,17 +5526,45 @@ func (c *leiosCertifiedClosure) applies(txID string) bool {
 	return ok
 }
 
-// consumedOverlay returns a fresh consumed-input overlay seeded with the
-// inputs the closure spends.
-func (c *leiosCertifiedClosure) consumedOverlay() map[utxoref.Key]struct{} {
+// transactions returns the closure's transactions in closure order.
+func (c *leiosCertifiedClosure) transactions() []lcommon.Transaction {
 	if c == nil {
-		return make(map[utxoref.Key]struct{})
+		return nil
 	}
-	overlay := make(map[utxoref.Key]struct{}, len(c.consumed))
-	for key := range c.consumed {
-		overlay[key] = struct{}{}
+	return c.txs
+}
+
+// LeiosCertifiedClosureOverlays returns fresh selection overlays holding the
+// effects of a certified closure's transactions, given in closure order: the
+// inputs they consume, the outputs they create, and their account effects
+// (reward withdrawals, certificates). An endorser block announced by the
+// ranking block that certifies the closure extends its parent's state with
+// these effects, so its candidates are validated against the parent state
+// folded with these overlays.
+func LeiosCertifiedClosureOverlays(txs []lcommon.Transaction) (
+	consumed map[utxoref.Key]struct{},
+	created map[utxoref.Key]lcommon.Utxo,
+	accounts *utxoref.StateOverlay,
+) {
+	consumed = make(map[utxoref.Key]struct{}, len(txs)*2)
+	created = make(map[utxoref.Key]lcommon.Utxo, len(txs)*2)
+	accounts = utxoref.NewStateOverlay()
+	applied := make(map[lcommon.Blake2b256]struct{}, len(txs))
+	for _, tx := range txs {
+		// Closure application records a repeated transaction's effects once.
+		if _, repeated := applied[tx.Hash()]; repeated {
+			continue
+		}
+		applied[tx.Hash()] = struct{}{}
+		for _, input := range tx.Consumed() {
+			consumed[utxoref.ForInput(input)] = struct{}{}
+		}
+		for _, utxo := range tx.Produced() {
+			created[utxoref.ForUtxo(utxo)] = utxo
+		}
+		accounts.Apply(tx)
 	}
-	return overlay
+	return consumed, created, accounts
 }
 
 // leiosEBTxMeasure measures tx against the aggregate bounds. It measures
@@ -5339,6 +5643,10 @@ type leiosSelectionLimits struct {
 	// caps stops selection once the next valid transaction would not fit
 	// the endorser block. The zero value imposes no cap.
 	caps leiosEBCaps
+	// ranking is the Dijkstra ranking-block capacity. When present, the
+	// prepared selection first fills the ranking block, then fills the
+	// endorser block from the remaining ordered prefix.
+	ranking *pparamsLimits
 }
 
 // expired reports whether the selection budget is gone.
@@ -5355,9 +5663,9 @@ func (l leiosSelectionLimits) expired() bool {
 
 // leiosEBCaps bounds the manifest a single endorser block may carry. The
 // zero value imposes no cap, matching the behaviour before these existed.
-// They are a backstop for the slot deadline: when the slot clock cannot
-// answer, the deadline is absent and only these keep construction cost and
-// wire size from scaling without limit with mempool depth.
+// They are an independent backstop to the selection deadline: the deadline
+// bounds elapsed time even when the slot clock cannot answer, while these
+// keep construction cost and wire size bounded and may stop selection first.
 type leiosEBCaps struct {
 	// maxRefs caps the number of transaction references.
 	maxRefs uint64
@@ -5464,8 +5772,13 @@ func buildLeiosEB(
 }
 
 func validLeiosTransactionHash(hash string) bool {
-	raw, err := hex.DecodeString(hash)
-	return err == nil && len(raw) == 32
+	if len(hash) != 64 {
+		return false
+	}
+	// The decoded bytes are discarded; keep them on the stack.
+	var raw [32]byte
+	_, err := hex.Decode(raw[:], []byte(hash))
+	return err == nil
 }
 
 func validLeiosTransactionReference(tx MempoolTransaction) bool {

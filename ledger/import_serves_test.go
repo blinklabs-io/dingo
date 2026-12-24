@@ -17,6 +17,7 @@ package ledger
 import (
 	"io"
 	"log/slog"
+	"os"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database"
@@ -32,9 +33,14 @@ import (
 // accounts, pools, treasury and tip nonce from the LedgerDB alone.
 func TestNodeStartedFromAnImportServesTheImportedState(t *testing.T) {
 	t.Parallel()
-	state, err := ledgerstate.ParseSnapshot(
+	file, err := os.Open(
 		"../ledgerstate/testdata/devnet-ledger-snapshot-epoch4.cbor",
 	)
+	require.NoError(t, err)
+	defer file.Close()
+	data, err := ledgerstate.ReadSnapshotFile(file)
+	require.NoError(t, err)
+	state, err := ledgerstate.ParseSnapshotBytes(data)
 	require.NoError(t, err)
 	certState, err := ledgerstate.ParseCertState(state.CertStateData)
 	require.NoError(t, err)

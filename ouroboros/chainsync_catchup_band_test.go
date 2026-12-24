@@ -79,7 +79,7 @@ func newCatchUpBandFixture(t *testing.T) *catchUpBandFixture {
 	t.Cleanup(bus.Close)
 	_, f.ledgerCh = bus.Subscribe(ledger.ChainsyncEventType)
 	_, f.resyncCh = bus.Subscribe(event.ChainsyncResyncEventType)
-	f.state = dchainsync.NewState(bus, nil)
+	f.state = dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
 	require.True(t, f.state.AddClientConnId(f.conn))
 
 	tipAt := func(block uint64) ochainsync.Tip {
@@ -123,8 +123,8 @@ func newCatchUpBandFixture(t *testing.T) *catchUpBandFixture {
 		ChainsyncObservePeerTip:   f.selector.PreparePeerTipAdmissionDisposition,
 		ChainsyncAwaitCatchUpBand: f.selector.AwaitCatchUpBand,
 	})
-	f.o.chainSelectionShouldVerifyHeaderCrypto = func(ocommon.Point) bool { return true }
-	f.o.chainSelectionVerifyHeaderCrypto = func(
+	testHeaderCrypto(f.o).shouldVerify = func(ocommon.Point) bool { return true }
+	testHeaderCrypto(f.o).verify = func(
 		conn ouroboros.ConnectionId,
 		header gledger.BlockHeader,
 	) (uint64, error) {

@@ -16,9 +16,11 @@ package badgerutxo_test
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb/badgerutxo"
+	"github.com/dgraph-io/badger/v4"
 	"github.com/stretchr/testify/require"
 )
 
@@ -60,26 +62,41 @@ func TestBootstrapStoppedAfterFlushLeavesNoTip(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	s := open(t, dir)
-	bootstrap(t, s, point(10, 0x01), out(0x11, 0), out(0x12, 0))
+	const valueLogSize = 1 << 20
+	s, err := badgerutxo.OpenWithBadgerOptionsForTest(
+		badger.DefaultOptions(dir).WithLogger(nil).
+			WithMemTableSize(8 << 20).WithValueLogFileSize(valueLogSize).
+			WithSyncWrites(true),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		if s != nil {
+			require.NoError(t, s.Close())
+		}
+	})
+	oldOutput := out(0x11, 0)
+	newOutput := out(0x21, 0)
+	bootstrap(t, s, point(10, 0x01), oldOutput, out(0x12, 0))
 
-	crash := errors.New("crash after flush")
-	s.SetAfterBootstrapFlushForTest(func() error { return crash })
-	err := s.Bootstrap(point(20, 0x02),
+	// The replacement rows fit, but Badger rejects the encoded tip in the
+	// last transaction. This leaves the committed rows in place.
+	retryTip := point(20, 0x02)
+	oversizedTip := retryTip
+	oversizedTip.Hash = make([]byte, valueLogSize)
+	err = s.Bootstrap(oversizedTip,
 		func(put func(badgerutxo.Output) error) error {
-			return put(out(0x21, 0))
+			return put(newOutput)
 		},
 	)
-	require.ErrorIs(t, err, crash)
+	require.ErrorContains(t, err, fmt.Sprintf("exceeded %d limit", valueLogSize))
 	requireBootstrapIncomplete(t, s)
-	stale, err := s.Stale()
-	require.NoError(t, err)
-	require.True(t, stale, "new contents kept the old format marker")
+	requireUnpublishedBootstrapRows(t, s, oldOutput.Ref, newOutput)
 	require.NoError(t, s.Close())
+	s = nil
 
 	s = open(t, dir)
-	t.Cleanup(func() { require.NoError(t, s.Close()) })
 	requireBootstrapIncomplete(t, s)
+	requireUnpublishedBootstrapRows(t, s, oldOutput.Ref, newOutput)
 	_, err = s.Count()
 	require.ErrorIs(t, err, badgerutxo.ErrBootstrapIncomplete,
 		"an unfinished bootstrap must not read as an empty set")
@@ -87,14 +104,38 @@ func TestBootstrapStoppedAfterFlushLeavesNoTip(t *testing.T) {
 	require.ErrorIs(t, err, badgerutxo.ErrBootstrapIncomplete)
 
 	// Bootstrapping again, as the restart does, finishes it.
-	bootstrap(t, s, point(20, 0x02), out(0x21, 0))
+	bootstrap(t, s, retryTip, newOutput)
+	tip, found, err := s.Tip()
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, retryTip, tip)
 	incomplete, err := s.BootstrapIncomplete()
 	require.NoError(t, err)
 	require.False(t, incomplete)
 	n, err := s.Count()
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), n)
-	requireLive(t, s, true, out(0x21, 0).Ref)
+	requireLive(t, s, true, newOutput.Ref)
+	requireLive(t, s, false, oldOutput.Ref)
+}
+
+func requireUnpublishedBootstrapRows(
+	t *testing.T, s *badgerutxo.Store, oldRef badgerutxo.Ref, newOutput badgerutxo.Output,
+) {
+	t.Helper()
+	stored, found, err := s.RawValueForTest(append([]byte{badgerutxo.UTxOTag}, newOutput.Ref[:]...))
+	require.NoError(t, err)
+	require.True(t, found, "replacement row was not committed")
+	require.Equal(t, newOutput.Cbor, stored)
+	_, found, err = s.RawValueForTest(append([]byte{badgerutxo.UTxOTag}, oldRef[:]...))
+	require.NoError(t, err)
+	require.False(t, found, "old row was not removed")
+	found, err = s.RawTipPresentForTest()
+	require.NoError(t, err)
+	require.False(t, found, "replacement rows kept the old tip")
+	_, found, _, err = s.FormatVersion()
+	require.NoError(t, err)
+	require.False(t, found, "replacement rows kept the old format marker")
 }
 
 // requireBootstrapIncomplete requires every read of a store whose bootstrap

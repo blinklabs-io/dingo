@@ -20,6 +20,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/ledger/babbage"
 	"github.com/blinklabs-io/gouroboros/ledger/byron"
 	"github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -120,6 +121,56 @@ func TestComparePraosTipsDijkstraVRFTiebreak(t *testing.T) {
 
 	got = ComparePraosTips(candidate, ours, candidateView, oursView)
 	assert.Equal(t, ChainBBetter, got, "VRF tiebreak must be symmetric")
+}
+
+func TestComparePraosTipsMixedEraUsesConwayVRFRestriction(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		distance  uint64
+		conwayVRF byte
+		forward   ChainComparisonResult
+		reverse   ChainComparisonResult
+	}{
+		{"within Conway range", 5, 0x01, ChainBBetter, ChainABetter},
+		{"outside Conway range with lower Conway VRF", 6, 0x01, ChainEqual, ChainEqual},
+		{"outside Conway range with lower Babbage VRF", 6, 0xFF, ChainEqual, ChainEqual},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			babbageHeader := &babbage.BabbageBlockHeader{}
+			babbageHeader.Body.Slot = 100
+			babbageHeader.Body.VrfResult.Output = make64ByteVRF(0x80)
+			conwayHeader := &conway.ConwayBlockHeader{}
+			conwayHeader.Body.Slot = babbageHeader.Body.Slot + tc.distance
+			conwayHeader.Body.VrfResult.Output = make64ByteVRF(tc.conwayVRF)
+
+			babbageTip := ochainsync.Tip{
+				Point: ocommon.NewPoint(
+					babbageHeader.SlotNumber(),
+					[]byte("babbage"),
+				),
+				BlockNumber: 50,
+			}
+			conwayTip := ochainsync.Tip{
+				Point: ocommon.NewPoint(
+					conwayHeader.SlotNumber(),
+					[]byte("conway"),
+				),
+				BlockNumber: 50,
+			}
+			babbageView, ok := GetPraosTiebreakerView(babbageHeader)
+			require.True(t, ok)
+			conwayView, ok := GetPraosTiebreakerView(conwayHeader)
+			require.True(t, ok)
+
+			assert.Equal(t, tc.forward, ComparePraosTips(
+				babbageTip, conwayTip, babbageView, conwayView,
+			), "Babbage compared with Conway")
+			assert.Equal(t, tc.reverse, ComparePraosTips(
+				conwayTip, babbageTip, conwayView, babbageView,
+			), "Conway compared with Babbage")
+		})
+	}
 }
 
 // TestGetPraosTiebreakerView_Byron pins that a Byron header of either kind

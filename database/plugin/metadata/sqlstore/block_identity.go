@@ -25,8 +25,9 @@ import (
 // asset_identity: a row left by a rolled-back block is unreachable because
 // every read starts from applied_transaction, and the same hash gets the same
 // row if the block is applied again. Ids are therefore resolved against the
-// database on each write and never remembered, so a rolled-back insert cannot
-// leave a stale id behind.
+// database and remembered only by a batch accumulator, for its own SQL
+// transaction: every rollback resets the accumulator, so a rolled-back insert
+// cannot leave a stale id behind.
 const blockIdentityIDSQL = `-- name: GetBlockIdentityID :one
 SELECT id FROM block_identity WHERE hash = ?`
 
@@ -44,11 +45,16 @@ func appliedBlockHashSQL(alias string) string {
 
 // resolveBlockID returns the block_identity id of hash, inserting the row if
 // absent, as the value to bind to applied_transaction.block_id. A transaction
-// with no block hash binds NULL.
+// with no block hash binds NULL. A non-nil known holds the ids resolved
+// earlier in the same SQL transaction and receives this one: a block missing
+// from it is almost always new, so it is inserted first, and on a dialect whose
+// driver reports the inserted id (insertID) the insert is the only statement.
 func resolveBlockID(
 	queryRow func(string, ...any) *sql.Row,
 	exec func(string, ...any) (sql.Result, error),
 	hash any,
+	known map[string]int64,
+	insertID bool,
 ) (any, error) {
 	value, ok := hash.([]byte)
 	if !ok || len(value) == 0 {
@@ -57,16 +63,38 @@ func resolveBlockID(
 		}
 		return nil, fmt.Errorf("block hash has type %T, want []byte", hash)
 	}
-	var id int64
-	err := queryRow(blockIdentityIDSQL, value).Scan(&id)
+	if id, ok := known[string(value)]; ok {
+		return id, nil
+	}
+	var (
+		id  int64
+		err error
+	)
+	if known == nil {
+		err = queryRow(blockIdentityIDSQL, value).Scan(&id)
+	} else {
+		err = sql.ErrNoRows
+	}
 	if errors.Is(err, sql.ErrNoRows) {
-		if _, err = exec(blockIdentityInsertSQL, value); err != nil {
+		var result sql.Result
+		if result, err = exec(blockIdentityInsertSQL, value); err != nil {
 			return nil, fmt.Errorf("insert block identity: %w", err)
 		}
-		err = queryRow(blockIdentityIDSQL, value).Scan(&id)
+		err = sql.ErrNoRows
+		if known != nil && insertID {
+			// A conflict, the block applied again, inserts nothing and
+			// reports no id.
+			id, err = insertedRowID(result)
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			err = queryRow(blockIdentityIDSQL, value).Scan(&id)
+		}
 	}
 	if err != nil {
 		return nil, fmt.Errorf("resolve block identity: %w", err)
+	}
+	if known != nil {
+		known[string(value)] = id
 	}
 	return id, nil
 }

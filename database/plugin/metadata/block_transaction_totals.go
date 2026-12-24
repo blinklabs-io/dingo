@@ -20,8 +20,10 @@ import (
 )
 
 // BlockTransactionTotalsStore optionally projects amounts without loading
-// transaction associations. Fees are recorded body fees. Invalid transactions
-// contribute their collateral return when present, otherwise their outputs.
+// transaction associations. A valid transaction's fee is its recorded body
+// fee; a phase-2 invalid transaction's is the collateral it forfeits. Invalid
+// transactions contribute their collateral return when present, otherwise
+// their outputs.
 // Empty blocks return decimal zeroes; sums must not overflow uint64.
 type BlockTransactionTotalsStore interface {
 	GetBlockTransactionTotals(

@@ -77,7 +77,7 @@ func TestHandleBlockNextAndPrevious(t *testing.T) {
 			var got []BlockResponse
 			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
 			require.Len(t, got, 1)
-			require.Equal(t, tc.height, got[0].Height)
+			require.Equal(t, &tc.height, got[0].Height)
 			require.Equal(t, "5", w.Header().Get("X-Pagination-Count-Total"))
 			require.Equal(t, "3", w.Header().Get("X-Pagination-Page-Total"))
 			node.mu.Lock()
@@ -109,8 +109,8 @@ func TestHandleBlockNavigationErrors(t *testing.T) {
 			status int
 			msg    string
 		}{
-			{"invalid id", ErrInvalidBlockID, 400, "Invalid block hash or number."},
-			{"not found", ErrBlockNotFound, 404, "The requested block could not be found."},
+			{"invalid id", ErrInvalidBlockID, 400, "Missing, out of range or malformed block number."},
+			{"not found", ErrBlockNotFound, 404, "The requested component has not been found."},
 			{"failure", errors.New("db down"), 500, "failed to retrieve block"},
 		} {
 			t.Run(route+"/"+tc.name, func(t *testing.T) {
@@ -125,24 +125,61 @@ func TestHandleBlockNavigationErrors(t *testing.T) {
 	}
 }
 
+// TestHandleBlockInvalidIDMessage checks that each block route passes the
+// requested identifier to the message choice.
+func TestHandleBlockInvalidIDMessage(t *testing.T) {
+	t.Parallel()
+	for _, route := range []string{"", "/next", "/previous", "/txs", "/addresses"} {
+		t.Run(route, func(t *testing.T) {
+			t.Parallel()
+			node := &mockNode{}
+			node.navErr = ErrInvalidBlockID
+			node.blockByIDErr = ErrInvalidBlockID
+			w := serve(t, node, "/api/v0/blocks/stonks"+route)
+			require.Equal(t, http.StatusBadRequest, w.Code)
+			require.Equal(
+				t,
+				"Missing or malformed block hash.",
+				errorMessage(t, w.Body.String()),
+			)
+		})
+	}
+}
+
+// TestIsJSNumber pins isJSNumber to JavaScript's Number(value) for the inputs
+// where Go's strconv.ParseFloat disagrees with it.
+func TestIsJSNumber(t *testing.T) {
+	t.Parallel()
+	for value, want := range map[string]bool{
+		"":         false,
+		" ":        true,
+		"-5":       true,
+		"1e400":    true,
+		"Infinity": true,
+		"0b10":     true,
+		"0x1F":     true,
+		"inf":      false,
+		"NaN":      false,
+		"0x1p3":    false,
+		"-0x10":    false,
+		"69nice":   false,
+	} {
+		require.Equal(t, want, isJSNumber(value), "%q", value)
+	}
+}
+
 func TestHandleBlockNavigationRejectsInvalidPagination(t *testing.T) {
 	t.Parallel()
 	for _, route := range []string{
 		"next", "previous", "txs", "txs/cbor", "addresses",
 	} {
-		for _, query := range []string{
-			"count=0", "count=101", "page=0", "page=21474837", "order=up",
-		} {
+		for query, message := range strictPaginationMessages {
 			t.Run(route+"?"+query, func(t *testing.T) {
 				t.Parallel()
 				node := &mockNode{}
 				w := serve(t, node, "/api/v0/blocks/7/"+route+"?"+query)
 				require.Equal(t, http.StatusBadRequest, w.Code)
-				require.Contains(
-					t,
-					w.Body.String(),
-					"Invalid pagination parameters.",
-				)
+				require.Equal(t, message, errorMessage(t, w.Body.String()))
 				node.mu.Lock()
 				defer node.mu.Unlock()
 				require.Zero(t, node.lastBlockCalls)
@@ -165,7 +202,7 @@ func TestHandleBlockBySlot(t *testing.T) {
 	for _, bad := range []string{"abc", "-1", "1.5", "18446744073709551616"} {
 		w := serve(t, &mockNode{}, "/api/v0/blocks/slot/"+bad)
 		require.Equal(t, http.StatusBadRequest, w.Code, bad)
-		require.Contains(t, w.Body.String(), "Invalid slot number.")
+		require.Contains(t, w.Body.String(), "Missing, out of range or malformed slot_number.")
 	}
 
 	notFound := &mockNode{}
@@ -215,9 +252,9 @@ func TestHandleBlockRoutesDoNotShadowEachOther(t *testing.T) {
 	node.navHashes = []string{"a"}
 	w := serve(t, node, "/api/v0/blocks/slot/next")
 	require.Equal(t, http.StatusBadRequest, w.Code)
-	require.Contains(t, w.Body.String(), "Invalid slot number.")
+	require.Contains(t, w.Body.String(), "Missing, out of range or malformed slot_number.")
 	w = serve(t, node, "/api/v0/blocks/abc/unknown")
-	require.Equal(t, http.StatusNotFound, w.Code)
+	require.Equal(t, http.StatusBadRequest, w.Code)
 	w = serve(t, node, "/api/v0/blocks/latest/txs")
 	require.Equal(t, http.StatusOK, w.Code)
 }

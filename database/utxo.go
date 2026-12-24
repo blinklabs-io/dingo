@@ -27,7 +27,6 @@ import (
 
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/plugin/blob"
-	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -35,7 +34,7 @@ import (
 )
 
 // ErrUtxoNotFound signals that the metadata row for a UTxO does not
-// exist (or was filtered out, e.g. by deleted_slot != 0 in the live
+// exist (or was filtered out because it has a spend row in the live
 // view). Callers may use errors.Is to detect a genuinely-absent row.
 var ErrUtxoNotFound = types.ErrUtxoNotFound
 
@@ -207,46 +206,11 @@ func deleteUtxoBlobs(d *Database, utxos []models.Utxo, txn *Txn) error {
 
 func loadCbor(u *models.Utxo, txn *Txn) error {
 	db := txn.DB()
-	// Use tiered cache if available
-	if db.cborCache != nil {
-		// Pass the transaction so we can see uncommitted writes
-		// (important for intra-batch UTxO lookups during validation).
-		// The transaction, not its bare blob handle: the cold path has to
-		// run against the store that handle was opened on.
-		cbor, err := db.cborCache.ResolveUtxoCbor(u.TxId, u.OutputIdx, txn)
-		if err != nil {
-			if errors.Is(err, types.ErrBlobKeyNotFound) {
-				recoveredCbor, recoverErr := recoverUtxoCbor(
-					db,
-					txn,
-					u.TxId,
-					u.OutputIdx,
-				)
-				if recoverErr == nil {
-					u.Cbor = recoveredCbor
-					return nil
-				}
-				return recoverErr
-			}
-			return fmt.Errorf(
-				"resolve UTxO cbor tx=%x idx=%d: %w",
-				u.TxId[:8],
-				u.OutputIdx,
-				err,
-			)
-		}
-		u.Cbor = cbor
-		return nil
-	}
-
-	// Fallback: direct blob access (for tests without cache)
-	blob := txn.BlobStore()
-	if blob == nil {
-		return types.ErrBlobStoreUnavailable
-	}
-	readTxn, releaseRead := txn.utxoBlobHandle(u.TxId, u.OutputIdx)
-	defer releaseRead()
-	val, err := blob.GetUtxo(readTxn, u.TxId, u.OutputIdx)
+	// Pass the transaction so we can see uncommitted writes
+	// (important for intra-batch UTxO lookups during validation).
+	// The transaction, not its bare blob handle: the cold path has to
+	// run against the store that handle was opened on.
+	cbor, err := db.cborCache.ResolveUtxoCbor(u.TxId, u.OutputIdx, txn)
 	if err != nil {
 		if errors.Is(err, types.ErrBlobKeyNotFound) {
 			recoveredCbor, recoverErr := recoverUtxoCbor(
@@ -268,41 +232,7 @@ func loadCbor(u *models.Utxo, txn *Txn) error {
 			err,
 		)
 	}
-
-	// Check if this is offset-based storage
-	if IsUtxoOffsetStorage(val) {
-		// Decode the offset reference
-		offset, err := DecodeUtxoOffset(val)
-		if err != nil {
-			return fmt.Errorf("decode utxo offset: %w", err)
-		}
-
-		// Get the block CBOR from blob store
-		blockCbor, _, err := blob.GetBlock(
-			txn.Blob(),
-			offset.BlockSlot,
-			offset.BlockHash[:],
-		)
-		if err != nil {
-			return fmt.Errorf("get block for utxo extraction: %w", err)
-		}
-
-		// Extract the UTxO CBOR from the block
-		end := uint64(offset.ByteOffset) + uint64(offset.ByteLength)
-		if end > uint64(len(blockCbor)) {
-			return fmt.Errorf(
-				"utxo offset out of bounds: offset=%d, length=%d, block_size=%d",
-				offset.ByteOffset,
-				offset.ByteLength,
-				len(blockCbor),
-			)
-		}
-		u.Cbor = blockCbor[offset.ByteOffset:end]
-		return nil
-	}
-
-	// Legacy format: raw CBOR data
-	u.Cbor = val
+	u.Cbor = cbor
 	return nil
 }
 
@@ -757,23 +687,6 @@ func (d *Database) UtxosByRefs(
 	return utxos, nil
 }
 
-// PrefetchBackfillInputs lets a metadata provider warm the rows an upcoming
-// historical block will consume. Providers without a prefetch path leave the
-// ordered writer unchanged.
-func (d *Database) PrefetchBackfillInputs(
-	ctx context.Context,
-	refs []models.UtxoId,
-) error {
-	if err := d.requireStore("PrefetchBackfillInputs"); err != nil {
-		return err
-	}
-	prefetcher, ok := d.Metadata().(metadata.BackfillInputPrefetcher)
-	if !ok || len(refs) == 0 {
-		return nil
-	}
-	return prefetcher.PrefetchBackfillInputs(ctx, refs)
-}
-
 // ErrUtxoBytesExceeded is returned by UtxosByRefsBounded when the CBOR of the
 // matching UTxOs adds up to more than the byte limit it was given.
 var ErrUtxoBytesExceeded = errors.New("utxo cbor exceeds byte limit")
@@ -923,8 +836,10 @@ func (d *Database) UtxosByAddress(
 // producing and spending chain positions. The metadata store performs the
 // indexed coarse query; this coordinated layer resolves output CBOR and
 // completes exact-address matching, which cannot be done from credential
-// columns alone. For a bounded exact-address query, Limit applies to exact
-// matches rather than coarse SQL candidates.
+// columns alone. Once the API-mode address index is complete the store also
+// matches exact addresses on it, so outputs that only share an address's
+// credentials are neither read nor decoded. For a bounded exact-address
+// query, Limit applies to exact matches rather than coarse SQL candidates.
 func (d *Database) UtxosWithHistory(
 	q *models.UtxoHistoryQuery,
 	txn *Txn,
@@ -961,7 +876,26 @@ func (d *Database) utxosWithHistory(
 	}
 	requiresExact := !q.MatchAllAddresses &&
 		models.RequiresExactAddressFilter(q.AddressPatterns)
-	if !requiresExact || q.Limit <= 0 {
+	if requiresExact || q.ExactAddressIndexed {
+		indexed := false
+		if requiresExact {
+			var err error
+			indexed, err = d.ExactAddressIndexComplete(txn)
+			if err != nil {
+				return nil, 0, err
+			}
+		}
+		if indexed != q.ExactAddressIndexed {
+			indexedQuery := *q
+			indexedQuery.ExactAddressIndexed = indexed
+			q = &indexedQuery
+		}
+	}
+	// With the address index complete the store matches exact addresses in
+	// SQL, so every row it returns is a match and the requested limit bounds
+	// the read directly; the batched scan below exists only to skip rows that
+	// share credentials with a requested address.
+	if !requiresExact || q.Limit <= 0 || q.ExactAddressIndexed {
 		readQuery := q
 		if maxCandidates >= 0 &&
 			(q.Limit <= 0 || q.Limit > maxCandidates+1) {
@@ -1066,6 +1000,37 @@ func (d *Database) loadAndFilterHistoricalUtxos(
 	}
 	return filterUtxoViews(context.Background(), utxos, patterns, "historical UTxO",
 		func(item *models.UtxoWithHistory) *models.Utxo { return &item.Utxo })
+}
+
+// HasUtxoByCredential reports whether any retained output, live or spent,
+// carries the given stake credential. It resolves no output CBOR.
+func (d *Database) HasUtxoByCredential(
+	ctx context.Context,
+	credentialTag uint8,
+	stakingKey []byte,
+	txn *Txn,
+) (bool, error) {
+	if txn == nil {
+		txn = d.Transaction(ctx, false)
+		defer txn.Release()
+	}
+	if err := d.requireStore("HasUtxoByCredential"); err != nil {
+		return false, err
+	}
+	found, err := d.utxoStore().HasUtxoByCredential(
+		credentialTag,
+		stakingKey,
+		txn.Metadata(),
+	)
+	if err != nil {
+		return false, fmt.Errorf(
+			"find utxo by credential tag=%d key=%x: %w",
+			credentialTag,
+			stakingKey,
+			err,
+		)
+	}
+	return found, nil
 }
 
 // GetControlledAmountByCredential returns the sum of live UTxO amounts
@@ -1343,12 +1308,11 @@ func (d *Database) UtxoRefsByIndexedAddressPage(
 		Limit:               limit + 1,
 		Offset:              offset,
 		Descending:          descending,
-		SkipAssets:          true,
 	}
 	if err := d.requireStore("UtxoRefsByIndexedAddressPage"); err != nil {
 		return nil, 0, false, err
 	}
-	rows, err := d.utxoStore().GetUtxosByAddressWithOrdering(
+	refs, err := d.utxoStore().GetUtxoRefsByAddressWithOrdering(
 		query,
 		txn.Metadata(),
 	)
@@ -1359,14 +1323,10 @@ func (d *Database) UtxoRefsByIndexedAddressPage(
 		return nil, 0, false, err
 	}
 	total := -1
-	if len(rows) > limit {
-		rows = rows[:limit]
-	} else if len(rows) > 0 || offset == 0 {
-		total = offset + len(rows)
-	}
-	refs := make([]models.UtxoId, len(rows))
-	for i := range rows {
-		refs[i] = models.UtxoId{Hash: rows[i].TxId, Idx: rows[i].OutputIdx}
+	if len(refs) > limit {
+		refs = refs[:limit]
+	} else if len(refs) > 0 || offset == 0 {
+		total = offset + len(refs)
 	}
 	return refs, total, true, nil
 }
@@ -1453,10 +1413,10 @@ func (d *Database) UtxoBalanceByAddressAtSlot(
 	)
 }
 
-// exactAddressIndexComplete reports whether every utxo row has its
+// ExactAddressIndexComplete reports whether every utxo row has its
 // utxo_address row: the store keeps that API-only index, and the startup
 // backfill of rows written before it existed has finished.
-func (d *Database) exactAddressIndexComplete(txn *Txn) (bool, error) {
+func (d *Database) ExactAddressIndexComplete(txn *Txn) (bool, error) {
 	if d.StorageMode() != types.StorageModeAPI {
 		return false, nil
 	}

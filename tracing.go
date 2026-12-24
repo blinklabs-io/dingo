@@ -21,6 +21,7 @@ import (
 	"log/slog"
 	"net/url"
 	"os"
+	"slices"
 	"sync"
 
 	internalconfig "github.com/blinklabs-io/dingo/internal/config"
@@ -56,6 +57,102 @@ func (n *Node) warnIfTracingMisconfigured() {
 	)
 }
 
+type processTracingRecorders struct {
+	chain    string
+	writes   *muxer.WriteRecorder
+	receives *blockfetch.ReceiveRecorder
+}
+
+// ProcessTracing coordinates the process-global tracer with every named
+// node's native transport observations.
+type ProcessTracing struct {
+	ready     chan struct{}
+	readyOnce sync.Once
+	mu        sync.Mutex
+	readyErr  error
+	recorders []processTracingRecorders
+	shutdown  func(context.Context) error
+	stopOnce  sync.Once
+	stopErr   error
+}
+
+// NewProcessTracing creates tracing coordination for one process host.
+func NewProcessTracing() *ProcessTracing {
+	return &ProcessTracing{ready: make(chan struct{})}
+}
+
+func (p *ProcessTracing) signalReady(err error) {
+	if p == nil {
+		return
+	}
+	p.readyOnce.Do(func() {
+		p.mu.Lock()
+		p.readyErr = err
+		p.mu.Unlock()
+		close(p.ready)
+	})
+}
+
+// FailReady unblocks peers when the owner exits before installing tracing.
+func (p *ProcessTracing) FailReady(err error) {
+	if err == nil {
+		err = errors.New("process tracing owner stopped before setup")
+	}
+	p.signalReady(err)
+}
+
+// WaitReady waits until the process tracing owner has installed the provider
+// or reports why it could not do so.
+func (p *ProcessTracing) WaitReady(ctx context.Context) error {
+	if p == nil {
+		return nil
+	}
+	select {
+	case <-p.ready:
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return p.readyErr
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (p *ProcessTracing) addRecorders(
+	chain string,
+	writes *muxer.WriteRecorder,
+	receives *blockfetch.ReceiveRecorder,
+) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.recorders = append(p.recorders, processTracingRecorders{
+		chain: chain, writes: writes, receives: receives,
+	})
+}
+
+func (p *ProcessTracing) setShutdown(shutdown func(context.Context) error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.shutdown = shutdown
+}
+
+// Shutdown replays every named node's native observations, finalizes the
+// shared provider, and disables process block tracing. It is idempotent.
+func (p *ProcessTracing) Shutdown(ctx context.Context) error {
+	if p == nil {
+		return nil
+	}
+	p.stopOnce.Do(func() {
+		defer tracing.Disable()
+		p.mu.Lock()
+		shutdown := p.shutdown
+		p.mu.Unlock()
+		if shutdown != nil {
+			p.stopErr = shutdown(ctx)
+		}
+	})
+	return p.stopErr
+}
+
 func (n *Node) setupTracing(ctx context.Context) error {
 	pools := make([][28]byte, 0, len(n.config.tracingAlwaysSamplePools))
 	for _, p := range n.config.tracingAlwaysSamplePools {
@@ -76,6 +173,16 @@ func (n *Node) setupTracing(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("tracing receive capacity: %w", err)
 		}
+		if n.config.processTracing != nil {
+			n.config.processTracing.addRecorders(
+				n.config.chainInstanceName,
+				n.requestWriteRecorder,
+				n.bodyReceiveRecorder,
+			)
+		}
+	}
+	if n.config.processTracing != nil && !n.config.processTracingOwner {
+		return nil
 	}
 	traceExporter, err := n.traceExporter(ctx)
 	if errors.Is(err, errAutoexportFailed) && !n.config.tracingComplete {
@@ -112,44 +219,82 @@ func (n *Node) setupTracing(ctx context.Context) error {
 			trace.WithSampler(trace.AlwaysSample()),
 			trace.WithRawSpanLimits(tracing.CompleteSpanLimits()),
 		)
-		n.shutdownFuncs = append(
-			n.shutdownFuncs,
-			func(ctx context.Context) error {
-				replay := trace.NewTracerProvider(
-					trace.WithSpanProcessor(completion.ReplayProcessor(ctx)),
-					trace.WithResource(res),
-					trace.WithSampler(trace.AlwaysSample()),
-					trace.WithRawSpanLimits(tracing.CompleteSpanLimits()),
+		shutdown := func(ctx context.Context) error {
+			replay := trace.NewTracerProvider(
+				trace.WithSpanProcessor(completion.ReplayProcessor(ctx)),
+				trace.WithResource(res),
+				trace.WithSampler(trace.AlwaysSample()),
+				trace.WithRawSpanLimits(tracing.CompleteSpanLimits()),
+			)
+			var transportErr error
+			if n.config.processTracing == nil {
+				chainCtx := tracing.WithChainInstance(
+					ctx,
+					n.config.chainInstanceName,
 				)
-				transportErr := errors.Join(
+				transportErr = errors.Join(
 					traceRequestWrites(
-						ctx,
+						chainCtx,
 						n.requestWriteRecorder,
 						replay,
 					),
 					traceBodyReceives(
-						ctx,
+						chainCtx,
 						n.bodyReceiveRecorder,
 						replay,
 					),
 				)
-				transportErr = errors.Join(transportErr, replay.Shutdown(ctx))
-				if transportErr != nil {
-					completion.Invalidate()
-				}
-				return errors.Join(
-					transportErr,
-					completion.Finalize(ctx, tracerProvider),
+			} else {
+				n.config.processTracing.mu.Lock()
+				recorders := slices.Clone(
+					n.config.processTracing.recorders,
 				)
-			},
-		)
+				n.config.processTracing.mu.Unlock()
+				for _, recorders := range recorders {
+					chainCtx := tracing.WithChainInstance(
+						ctx,
+						recorders.chain,
+					)
+					transportErr = errors.Join(
+						transportErr,
+						traceRequestWrites(
+							chainCtx,
+							recorders.writes,
+							replay,
+						),
+						traceBodyReceives(
+							chainCtx,
+							recorders.receives,
+							replay,
+						),
+					)
+				}
+			}
+			transportErr = errors.Join(transportErr, replay.Shutdown(ctx))
+			if transportErr != nil {
+				completion.Invalidate()
+			}
+			return errors.Join(
+				transportErr,
+				completion.Finalize(ctx, tracerProvider),
+			)
+		}
+		if n.config.processTracing != nil {
+			n.config.processTracing.setShutdown(shutdown)
+		} else {
+			n.shutdownFuncs = append(n.shutdownFuncs, shutdown)
+		}
 	} else {
 		tracerProvider = newTracerProvider(
 			traceExporter,
 			res,
 			n.config.tracingSampleRatio,
 		)
-		n.shutdownFuncs = append(n.shutdownFuncs, tracerProvider.Shutdown)
+		if n.config.processTracing != nil {
+			n.config.processTracing.setShutdown(tracerProvider.Shutdown)
+		} else {
+			n.shutdownFuncs = append(n.shutdownFuncs, tracerProvider.Shutdown)
+		}
 	}
 	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
 		propagation.TraceContext{}, propagation.Baggage{},
@@ -220,11 +365,26 @@ func effectiveServiceName(configured string) string {
 func (n *Node) telemetryResource(
 	ctx context.Context,
 ) (*resource.Resource, error) {
+	if n.config.tracingResourceNetworkDisabled {
+		return n.telemetryResourceForNetwork(ctx, "", 0)
+	}
+	return n.telemetryResourceForNetwork(
+		ctx,
+		n.config.network,
+		n.config.networkMagic,
+	)
+}
+
+func (n *Node) telemetryResourceForNetwork(
+	ctx context.Context,
+	network string,
+	networkMagic uint32,
+) (*resource.Resource, error) {
 	res, err := NewTelemetryResource(
 		ctx,
 		n.config.tracingServiceName,
-		n.config.network,
-		n.config.networkMagic,
+		network,
+		networkMagic,
 	)
 	if errors.Is(err, resource.ErrPartialResource) {
 		n.config.logger.Warn(

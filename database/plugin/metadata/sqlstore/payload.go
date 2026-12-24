@@ -31,6 +31,8 @@ var (
 	_ types.PayloadLocatorSetter  = (*sqlTxn)(nil)
 	_ types.PayloadLocatorSource  = (*sqlTxn)(nil)
 	_ types.PayloadLocatorSetter  = (*transactionBatchAccumulator)(nil)
+	_ types.CborOffsetSetter      = (*sqlTxn)(nil)
+	_ types.CborOffsetSetter      = (*transactionBatchAccumulator)(nil)
 )
 
 // SetPayloadResolver installs the block source the readers resolve payload
@@ -60,6 +62,39 @@ func (a *transactionBatchAccumulator) SetPayloadLocator(
 	locator types.PayloadLocator,
 ) {
 	a.locator = locator
+}
+
+// SetCborOffsets sets the CBOR entries the next writes of this transaction
+// store in the rows they describe.
+func (t *sqlTxn) SetCborOffsets(source types.CborOffsetSource) {
+	t.mu.Lock()
+	t.offsets = source
+	t.mu.Unlock()
+}
+
+// SetCborOffsets sets the CBOR entries the next transactions applied through
+// this accumulator store in the rows they describe.
+func (a *transactionBatchAccumulator) SetCborOffsets(
+	source types.CborOffsetSource,
+) {
+	a.offsets = source
+}
+
+// cborOffsetsFor returns the source the write carries: the accumulator's when
+// it has one, the transaction's otherwise.
+func cborOffsetsFor(
+	txn types.Txn,
+	acc *transactionBatchAccumulator,
+) types.CborOffsetSource {
+	if acc != nil && acc.offsets != nil {
+		return acc.offsets
+	}
+	if t, ok := txn.(*sqlTxn); ok && t != nil {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		return t.offsets
+	}
+	return nil
 }
 
 // payloadLocatorFor returns the locator the write carries: the accumulator's

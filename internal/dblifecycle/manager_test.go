@@ -25,6 +25,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -617,7 +618,7 @@ func TestManagerPruningDeletesCloudMirror(t *testing.T) {
 	startupProbeDir := filepath.Join(snapshotDir, startupProbeName)
 	require.NoError(t, os.Mkdir(startupProbeDir, 0o755))
 	writeManagerTestManifest(t, startupProbeDir)
-	require.NoError(t, lifecycle.EnsureSnapshotCatalog(snapshotDir))
+	require.NoError(t, lifecycle.EnsureSnapshotCatalogContext(t.Context(), snapshotDir))
 
 	m := dblifecycle.NewManager(db, eb, config.DatabaseLifecycleConfig{
 		SnapshotEnabled:          true,
@@ -1594,6 +1595,10 @@ type permanentUploadFailureCloudDestination struct {
 	// target, guarded by mu, names the one directory basename UploadDir
 	// currently fails for; every other directory uploads normally.
 	target *string
+	// uploaded, guarded by mu, records the basename of every directory
+	// UploadDir has uploaded successfully, so a test can see that an upload
+	// happened even after pruning has removed both copies again.
+	uploaded *[]string
 }
 
 func (d *permanentUploadFailureCloudDestination) UploadDir(
@@ -1606,10 +1611,19 @@ func (d *permanentUploadFailureCloudDestination) UploadDir(
 	if filepath.Base(localDir) == target {
 		return errors.New("simulated permanent cloud upload failure")
 	}
-	return d.directoryBackedCloudDestination.UploadDir(
+
+	if err := d.directoryBackedCloudDestination.UploadDir(
 		ctx,
 		localDir,
-	)
+	); err != nil {
+		return err
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	*d.uploaded = append(*d.uploaded, filepath.Base(localDir))
+	return nil
 }
 
 var (
@@ -1618,9 +1632,10 @@ var (
 )
 
 var (
-	permanentUploadFailureMu      sync.Mutex
-	permanentUploadFailureBaseDir string
-	permanentUploadFailureTarget  string
+	permanentUploadFailureMu       sync.Mutex
+	permanentUploadFailureBaseDir  string
+	permanentUploadFailureTarget   string
+	permanentUploadFailureUploaded []string
 )
 
 func init() {
@@ -1634,8 +1649,9 @@ func init() {
 				directoryBackedCloudDestination: &directoryBackedCloudDestination{
 					dir: filepath.Join(base, strings.TrimPrefix(uri.Path, "/")),
 				},
-				mu:     &permanentUploadFailureMu,
-				target: &permanentUploadFailureTarget,
+				mu:       &permanentUploadFailureMu,
+				target:   &permanentUploadFailureTarget,
+				uploaded: &permanentUploadFailureUploaded,
 			}, nil
 		},
 	)
@@ -1651,8 +1667,18 @@ func setPermanentUploadFailureTarget(t *testing.T, backingDir, target string) {
 		permanentUploadFailureMu.Lock()
 		permanentUploadFailureBaseDir = ""
 		permanentUploadFailureTarget = ""
+		permanentUploadFailureUploaded = nil
 		permanentUploadFailureMu.Unlock()
 	})
+}
+
+// permanentUploadSucceeded reports whether the permanent-failure destination
+// has uploaded the directory named name since the last cleanup.
+func permanentUploadSucceeded(name string) bool {
+	permanentUploadFailureMu.Lock()
+	defer permanentUploadFailureMu.Unlock()
+
+	return slices.Contains(permanentUploadFailureUploaded, name)
 }
 
 // TestManagerPruningPreservesNeverMirroredSnapshotLocally guards against a
@@ -1727,8 +1753,13 @@ func TestManagerPruningPreservesNeverMirroredSnapshotLocally(t *testing.T) {
 	// -- proving the fix doesn't just leak local storage forever either.
 	setPermanentUploadFailureTarget(t, cloudBackingDir, "")
 	publishEpochTransition(eb, 3)
+
+	// Wait on the upload record, not on epoch-1's mirrored marker: the
+	// epoch-3 handler mirrors epoch-1, captures epoch-3 and then prunes
+	// epoch-1, so the marker exists only while epoch-3 is being captured
+	// and a poll can miss it entirely.
 	require.Eventually(t, func() bool {
-		return lifecycle.IsCloudMirrored(epoch1Dir)
+		return permanentUploadSucceeded("epoch-1")
 	}, snapshotWait, 10*time.Millisecond)
 
 	require.Eventually(t, func() bool {
@@ -1767,7 +1798,7 @@ func TestManagerCloudDestinationPrefixIsIncorporatedIntoUploadPath(
 	effectiveCloudDest := lifecycle.EffectiveCloudDestination(
 		baseCloudDest, nodePrefix,
 	)
-	require.NoError(t, lifecycle.EnsureSnapshotCatalog(snapshotDir))
+	require.NoError(t, lifecycle.EnsureSnapshotCatalogContext(t.Context(), snapshotDir))
 	manualSourceDir := filepath.Join(t.TempDir(), "manual-source")
 	manualCfg := testConfig(manualSourceDir)
 	manualCfg.DatabaseLifecycle.SnapshotCloudDestination = baseCloudDest
@@ -1889,7 +1920,7 @@ func TestManagerWarnsWhenCloudDestinationConfiguredWithoutPrefix(t *testing.T) {
 		SnapshotEnabled:          true,
 		SnapshotDir:              snapshotDir,
 		SnapshotEveryNEpochs:     1,
-		SnapshotCloudDestination: "managerfaketest://user:secret@bucket/prefix?token=private#fragment",
+		SnapshotCloudDestination: "managerfaketest://uri-user-sentinel:uri-password-sentinel@bucket/prefix?token=uri-token-sentinel#uri-fragment-sentinel",
 		SnapshotTrustKeyFile:     testSnapshotTrustKeyFile(t),
 	}, testManagerBlobPlugin, "sqlite", testDestinationRegistry, logger)
 	require.NoError(t, m.Start(context.Background()))
@@ -1901,7 +1932,14 @@ func TestManagerWarnsWhenCloudDestinationConfiguredWithoutPrefix(t *testing.T) {
 		"snapshotCloudDestinationPrefix",
 		"must warn when a cloud destination is configured without a distinguishing per-node prefix",
 	)
-	for _, secret := range []string{"user", "secret", "private", "fragment"} {
+	// Distinctive values: the log also carries temp paths, which can hold
+	// ordinary words such as "private" (macOS /private/tmp).
+	for _, secret := range []string{
+		"uri-user-sentinel",
+		"uri-password-sentinel",
+		"uri-token-sentinel",
+		"uri-fragment-sentinel",
+	} {
 		require.NotContains(t, logBuf.String(), secret)
 	}
 }
@@ -1959,7 +1997,7 @@ func TestManagerPruningKeepsLocalCopyUntilCloudDeleteSucceeds(t *testing.T) {
 	snapshotDir := t.TempDir()
 	cloudBackingDir := t.TempDir()
 	setFlakyDeleteCloudBackingDir(t, cloudBackingDir)
-	const cloudDest = "managerfaketest-flakydelete://user:secret@bucket/prefix?token=private#fragment"
+	const cloudDest = "managerfaketest-flakydelete://uri-user-sentinel:uri-password-sentinel@bucket/prefix?token=uri-token-sentinel#uri-fragment-sentinel"
 	cloudPrefixDir := filepath.Join(cloudBackingDir, "prefix")
 
 	m := dblifecycle.NewManager(db, eb, config.DatabaseLifecycleConfig{
@@ -2024,7 +2062,14 @@ func TestManagerPruningKeepsLocalCopyUntilCloudDeleteSucceeds(t *testing.T) {
 		"once the cloud outage clears, a later pruning pass must finish "+
 			"removing both the local and cloud copies of the retried epoch",
 	)
-	for _, secret := range []string{"user", "secret", "private", "fragment"} {
+	// Distinctive values: the log also carries temp paths, which can hold
+	// ordinary words such as "private" (macOS /private/tmp).
+	for _, secret := range []string{
+		"uri-user-sentinel",
+		"uri-password-sentinel",
+		"uri-token-sentinel",
+		"uri-fragment-sentinel",
+	} {
 		require.NotContains(t, logBuf.String(), secret)
 	}
 }
@@ -2101,11 +2146,12 @@ func TestManagerSnapshotsCarryTheIndexerDB(t *testing.T) {
 		_, err := os.Stat(manifest)
 		return err == nil
 	}, snapshotWait, 10*time.Millisecond)
-	payload, err := dblifecycle.ReadIndexerPayload(
+	stored, err := lifecycle.ReadManifest(
 		filepath.Join(snapshotDir, "epoch-7"),
 	)
 	require.NoError(t, err, "the payload is written with the snapshot")
-	require.Equal(t, uint64(indexerTipSlot), payload.TipSlot)
+	require.NotEmpty(t, stored.IndexerSHA256)
+	require.Equal(t, uint64(indexerTipSlot), stored.IndexerTipSlot)
 	require.FileExists(t, filepath.Join(
 		snapshotDir, "epoch-7", dblifecycle.IndexerPayloadFileName,
 	))

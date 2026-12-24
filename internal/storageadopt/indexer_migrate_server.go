@@ -184,9 +184,6 @@ func (m *indexerMigration) migrateServer(ctx context.Context) (err error) {
 	if err := sourceMeta.SetNodeSettingsGates(ctx, nodesettings.Values{"indexer_layout": "split"}, epoch, tip.Point.Slot); err != nil {
 		return err
 	}
-	if err := m.step("source-latched"); err != nil {
-		return err
-	}
 	m.logger.Info(
 		"adopting the API database in place as the IndexerDB and copying consensus state into its consensus namespace",
 		"component", "indexer",
@@ -200,17 +197,11 @@ func (m *indexerMigration) migrateServer(ctx context.Context) (err error) {
 	// the IndexerDB, which serves from these rows, must not be reverted.
 	if err := sourceSQL.CopyConsensusStateTo(ctx, destSQL, func(table string) error {
 		m.logger.Debug("copied consensus metadata batch", "component", "indexer", "table", table)
-		return m.step("consensus-batch:" + table)
+		return nil
 	}); err != nil {
 		return err
 	}
-	if err := m.step("consensus-copied"); err != nil {
-		return err
-	}
 	if err := destSQL.FinishConsensusSettingsCopy(ctx, epoch, tip.Point.Slot); err != nil {
-		return err
-	}
-	if err := m.step("consensus-ready"); err != nil {
 		return err
 	}
 	return m.markAdopted(sourceMeta)

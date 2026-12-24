@@ -66,6 +66,11 @@ func chunked(item []byte, split int) []byte {
 	return append(out, 0xff)
 }
 
+// selfDescribe prefixes item with the self-describe tag.
+func selfDescribe(item []byte) []byte {
+	return append([]byte{0xd9, 0xd9, 0xf7}, item...)
+}
+
 // nest wraps item the way a certificate sits in a transaction: inside a map
 // value inside an array.
 func nest(item []byte) []byte {
@@ -82,6 +87,8 @@ func TestRejectOversizedRationals(t *testing.T) {
 	padded := append([]byte{0xc2, 0x58, 0x30}, make([]byte, 40)...)
 	padded = append(padded, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01)
 	padded[2] = byte(len(padded) - 3)
+	chunkedBignum := append(append([]byte{0xc2, 0x5f, 0x58, 0x20}, bytes.Repeat([]byte{1}, 32)...),
+		append([]byte{0x58, 0x20}, append(bytes.Repeat([]byte{1}, 32), 0xff)...)...)
 
 	tests := []struct {
 		name    string
@@ -116,6 +123,21 @@ func TestRejectOversizedRationals(t *testing.T) {
 		{"small rational inside a tag-24 byte string", nest(wrapped(rational(small, []byte{0x05}))), false},
 		{"oversized rational inside a tag-24 byte string", nest(wrapped(rational(small, pastLimit))), true},
 		{"tag-24 wrapper with malformed content", nest(wrapped([]byte{0x82, 0x01})), false},
+		{"oversized numerator under self-describe", rational(selfDescribe(pastLimit), small), true},
+		{"oversized denominator under self-describe", rational(small, selfDescribe(pastLimit)), true},
+		{"oversized negative bignum under self-describe", rational(selfDescribe(negBignum(9)), small), true},
+		{"oversized indefinite bignum under self-describe", rational(selfDescribe(chunkedBignum), small), true},
+		{"oversized bignum under stacked self-describe", rational(selfDescribe(selfDescribe(pastLimit)), small), true},
+		{"oversized rational under self-describe inside tag-24", nest(wrapped(rational(small, selfDescribe(pastLimit)))), true},
+		{"oversized under self-describe in an indefinite array", append(append([]byte{0xd8, 0x1e, 0x9f, 0x01}, selfDescribe(pastLimit)...), 0xff), true},
+		{"bignum at the limit under self-describe", rational(selfDescribe(atLimit), small), false},
+		{"padded bignum under self-describe", rational(selfDescribe(padded), small), false},
+		{"small integer under self-describe", rational(selfDescribe(small), small), false},
+		{"wide bignum under self-describe outside a rational", nest(selfDescribe(bignum(200))), false},
+		{"oversized bignum in a third item of an indefinite array", append(append([]byte{0xd8, 0x1e, 0x9f, 0x01, 0x01}, pastLimit...), 0xff), false},
+		{"oversized denominator of an indefinite array of three", append(append([]byte{0xd8, 0x1e, 0x9f, 0x01}, pastLimit...), 0x01, 0xff), false},
+		{"oversized numerator of an indefinite array of three", append(append([]byte{0xd8, 0x1e, 0x9f}, pastLimit...), 0x01, 0x01, 0xff), false},
+		{"oversized numerator of an indefinite array of one", append(append([]byte{0xd8, 0x1e, 0x9f}, pastLimit...), 0xff), false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -194,4 +216,103 @@ func TestRejectOversizedRationalsThroughDeepNesting(t *testing.T) {
 			)
 		})
 	}
+}
+
+// TestArrayFirstItemRefusesBreakAsItem pins that a break byte where the first
+// element belongs is not returned as one: it ends an empty indefinite array,
+// and is malformed in a definite one.
+func TestArrayFirstItemRefusesBreakAsItem(t *testing.T) {
+	t.Parallel()
+	for _, data := range [][]byte{{0x81, 0xff}, {0x9f, 0xff}} {
+		_, _, ok := safedecode.ArrayFirstItem(data)
+		require.False(t, ok, "% x", data)
+	}
+	item, end, ok := safedecode.ArrayFirstItem([]byte{0x82, 0x01, 0x02})
+	require.True(t, ok)
+	require.Equal(t, []byte{0x01}, item)
+	require.Equal(t, 2, end)
+}
+
+// TestArrayFirstItemCopiesNothing pins that locating the first element does
+// not join the chunks of an indefinite byte string inside a tag-24 wrapper,
+// which only the rational check needs to read.
+//
+// Not t.Parallel: testing.AllocsPerRun takes a process-wide measurement.
+func TestArrayFirstItemCopiesNothing(t *testing.T) {
+	data := []byte{0x81, 0xd8, 0x18, 0x5f, 0x41, 0x00, 0x41, 0x00, 0xff}
+	allocs := testing.AllocsPerRun(100, func() {
+		_, end, ok := safedecode.ArrayFirstItem(data)
+		if !ok || end != len(data) {
+			t.Fatalf("first item not located: end %d ok %v", end, ok)
+		}
+	})
+	require.Zero(t, allocs)
+}
+
+// The decoder strips self-describe tags from a rational and from each of its
+// components, so a wide magnitude hidden under one is a real rational that the
+// scan must refuse. The decoder is the oracle that these inputs are otherwise valid.
+func TestSelfDescribeComponentsDecode(t *testing.T) {
+	t.Parallel()
+	wide := bignum(safedecode.Word64Bytes + 1)
+	for name, data := range map[string][]byte{
+		"numerator":   rational(selfDescribe(wide), []byte{0x01}),
+		"denominator": rational([]byte{0x01}, selfDescribe(wide)),
+		"stacked":     rational(selfDescribe(selfDescribe(wide)), []byte{0x01}),
+		"indefinite array": append(
+			append([]byte{0xd8, 0x1e, 0x9f, 0x01}, selfDescribe(wide)...),
+			0xff,
+		),
+		// The tag is identified by its number, not its encoding.
+		"wide self-describe head": rational(
+			append([]byte{0xda, 0x00, 0x00, 0xd9, 0xf7}, wide...),
+			[]byte{0x01},
+		),
+		"over the rational": selfDescribe(rational(wide, []byte{0x01})),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var r cbor.Rat
+			_, err := cbor.Decode(data, &r)
+			require.NoError(t, err, "decoder must accept the input")
+			require.ErrorIs(
+				t,
+				safedecode.RejectOversizedRationals(data, safedecode.Word64Bytes),
+				safedecode.ErrOversizedRational,
+			)
+		})
+	}
+}
+
+// nestedRationals builds depth levels of an indefinite array that a rational
+// scan reads as a two-item rational plus one extra item, each level holding
+// the one below as its first component. The innermost item is an
+// indefinite-length tag-24 wrapper, which the scan allocates for on every
+// visit, so allocations count visits.
+func nestedRationals(depth int) []byte {
+	out := []byte{0xd8, 0x18, 0x5f, 0x41, 0x01, 0xff}
+	for range depth {
+		next := []byte{0xd8, 0x1e, 0x9f}
+		next = append(next, out...)
+		out = append(next, 0x01, 0x01, 0xff)
+	}
+	return out
+}
+
+// Not t.Parallel: testing.AllocsPerRun is a process-wide measurement.
+func TestRejectOversizedRationalsVisitsEachItemOnce(t *testing.T) {
+	counts := map[int]float64{}
+	for _, depth := range []int{8, 16} {
+		data := nestedRationals(depth)
+		counts[depth] = testing.AllocsPerRun(1, func() {
+			if err := safedecode.RejectOversizedRationals(data, safedecode.Word64Bytes); err != nil {
+				t.Fatalf("error = %v; want nil", err)
+			}
+		})
+	}
+	// The allocation floor keeps the proxy from passing with no visits.
+	require.GreaterOrEqual(t, counts[8], float64(1), "depth 8 must allocate")
+	// Doubling the depth must roughly double the work; a scan that starts
+	// over on each level multiplies it by 2^8.
+	require.LessOrEqual(t, counts[16], 3*counts[8], "depths 8/16: %v", counts)
 }

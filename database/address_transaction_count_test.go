@@ -41,7 +41,9 @@ type addressTransactionCountCase struct {
 // address whose outputs are produced, spent, referenced, used as collateral
 // and returned as collateral, beside a pointer and a base address sharing its
 // payment key. The decoding scan and the utxo_address count must agree, and
-// once the index is complete the count must not read output CBOR.
+// once the index is complete the count must not read output CBOR. A
+// transaction that only references an output of the address is not in its
+// history, as in db-sync.
 func TestCountTransactionsByAddressUsesIndexedAddresses(t *testing.T) {
 	t.Parallel()
 
@@ -96,7 +98,7 @@ func TestCountTransactionsByAddressUsesIndexedAddresses(t *testing.T) {
 	require.NoError(t, err)
 
 	cases := []addressTransactionCountCase{
-		{name: "enterprise", addr: enterprise, want: 8},
+		{name: "enterprise", addr: enterprise, want: 7},
 		{name: "pointer", addr: pointer, want: 3},
 		{name: "base", addr: base, want: 1},
 		{
@@ -104,7 +106,7 @@ func TestCountTransactionsByAddressUsesIndexedAddresses(t *testing.T) {
 			addr: enterprise,
 			from: &models.AddressTransactionPosition{Slot: 3},
 			to:   &models.AddressTransactionPosition{Slot: 9},
-			want: 4,
+			want: 3,
 		},
 	}
 	requireCounts := func(t *testing.T, db *Database) {
@@ -153,7 +155,7 @@ func spendInput(
 ) {
 	t.Helper()
 	_, err := raw.Exec(
-		`UPDATE utxo SET spent_at_tx_id = ?, deleted_slot = ? WHERE tx_id = ?`,
+		`INSERT INTO utxo_spend (utxo_id, spender_tx_id, slot) SELECT id, ?, ? FROM utxo WHERE tx_id = ?`,
 		spender, spender, producer,
 	)
 	require.NoError(t, err)

@@ -99,7 +99,7 @@ func TestForkCandidateTransactionDeltasReadCandidateConsensus(t *testing.T) {
 					ls.utxoSetBatchForTxn(dbadapter.Txn(txn), func(b *utxoSetBatch) {
 						b.validationOnly = true
 					})
-					ls.setForkValidationConsensus(dbadapter.Txn(txn), &snapshot)
+					ls.setValidationConsensus(dbadapter.Txn(txn), &snapshot)
 				}
 				delta, err := ls.ledgerProcessBlock(
 					context.Background(), txn,
@@ -182,7 +182,7 @@ func TestForkCandidateStagingUsesCandidateEpoch(t *testing.T) {
 		ls.utxoSetBatchForTxn(wrapped, func(b *utxoSetBatch) {
 			b.validationOnly = true
 		})
-		ls.setForkValidationConsensus(wrapped, &snapshot)
+		ls.setValidationConsensus(wrapped, &snapshot)
 		assert.Equal(t, uint64(13), ls.stagingEpoch(wrapped))
 		return nil
 	}))
@@ -252,6 +252,67 @@ func TestForkCandidateKeepsInFlightCandidateWhenExtended(t *testing.T) {
 	))
 	assert.NotSame(t, first, fixture.ls.forkCandidate)
 	assert.Equal(t, 2, requests)
+}
+
+// zeroBodyHeader declares an empty body, which no valid block has.
+type zeroBodyHeader struct {
+	common.BlockHeader
+}
+
+func (zeroBodyHeader) BlockBodySize() uint64 { return 0 }
+
+// TestForkCandidateDeclaresBodySizes pins that the bodies a fork candidate
+// fetches can be bounded before they are decoded: the body size each header
+// on its path declares is known by that header's hash, a declared zero
+// included.
+func TestForkCandidateDeclaresBodySizes(t *testing.T) {
+	t.Parallel()
+
+	fixture := newForkCandidateFixture(t, 432000)
+	blocks, err := fixtures.GenerateAlonzoChain(
+		fixture.ancestorTip.BlockNumber+1,
+		common.NewBlake2b256(fixture.ancestorTip.Point.Hash),
+		fixture.currentTip.Point.Slot+9,
+		1,
+		3,
+	)
+	require.NoError(t, err)
+	events := make([]ChainsyncEvent, len(blocks))
+	for i, block := range blocks {
+		events[i] = ChainsyncEvent{
+			ConnectionId: fixture.connId,
+			Point: ocommon.NewPoint(
+				block.SlotNumber(), block.Hash().Bytes(),
+			),
+			BlockHeader: block.Header(),
+			Type:        uint(block.Type()),
+		}
+	}
+	fixture.ls.config.BlockfetchRequestRangeFunc = func(
+		ouroboros.ConnectionId, ocommon.Point, ocommon.Point,
+	) (uint64, error) {
+		return 17, nil
+	}
+	t.Cleanup(func() {
+		fixture.ls.chainsyncBlockfetchMutex.Lock()
+		fixture.ls.discardForkCandidateLocked()
+		fixture.ls.chainsyncBlockfetchMutex.Unlock()
+	})
+
+	events[2].BlockHeader = zeroBodyHeader{events[2].BlockHeader}
+
+	require.NoError(t, fixture.ls.startForkCandidateValidation(
+		fixture.connId, fixture.ancestorTip.Point, fixture.currentTip, events,
+	))
+	for _, block := range blocks[:2] {
+		require.NotZero(t, block.BlockBodySize())
+		size, ok := fixture.ls.DeclaredBodySize(block.Hash().Bytes())
+		require.True(t, ok, "slot %d", block.SlotNumber())
+		assert.Equal(t, block.BlockBodySize(), size)
+	}
+	size, ok := fixture.ls.DeclaredBodySize(blocks[2].Hash().Bytes())
+	require.True(t, ok)
+	assert.Zero(t, size)
 }
 
 // TestForkCandidateInstallFailureRequestsResync fails the install after the
@@ -337,13 +398,13 @@ func TestForkCandidateInstallDiscardsSupersededBatchBlocks(t *testing.T) {
 	fixture := newForkCandidateFixture(t, 432000)
 	ls := fixture.ls
 	ls.chainsyncBlockfetchMutex.Lock()
-	ls.blockfetchBatchRollbackGeneration = ls.blockfetchRollbackGeneration.Load()
 	ls.blockfetchBatchChainGeneration = ls.chainRollbackGeneration.Load()
-	ls.pendingBlockfetchEvents = []BlockfetchEvent{{
+	ls.blockfetchBatchChainWithdrawals = ls.chain.BlockWithdrawalGeneration()
+	ls.pendingBlockfetchEvents = pendingBlockfetchBatchForTest(BlockfetchEvent{
 		ConnectionId: fixture.connId,
 		Point:        ocommon.NewPoint(99, bytes.Repeat([]byte{0x31}, 32)),
-	}}
-	ls.blockfetchRollbackGeneration.Add(1)
+	})
+	ls.chainRollbackGeneration.Add(1)
 	ls.chainsyncBlockfetchMutex.Unlock()
 
 	_, err := ls.installForkCandidate(&forkCandidate{}, nil)
@@ -353,4 +414,81 @@ func TestForkCandidateInstallDiscardsSupersededBatchBlocks(t *testing.T) {
 	defer ls.chainsyncBlockfetchMutex.Unlock()
 	assert.Empty(t, ls.pendingBlockfetchEvents)
 	assert.False(t, ls.blockfetchBatchStillCurrent())
+}
+
+// TestForkCandidateLedgerViewResolvesCandidateEpoch resolves a slot in an
+// epoch only the candidate's consensus view holds, through the view the
+// pool-retirement bound reads.
+func TestForkCandidateLedgerViewResolvesCandidateEpoch(t *testing.T) {
+	t.Parallel()
+
+	ls, _ := newSubGovLedger(t)
+	live := ls.loadConsensusSnapshot()
+	require.NotNil(t, live)
+	const slot = 15_000
+	snapshot := *live
+	snapshot.epochCache = append(
+		slices.Clone(live.epochCache),
+		models.Epoch{
+			EpochId:       13,
+			StartSlot:     10_000,
+			LengthInSlots: 10_000,
+			EraId:         eras.DijkstraEraDesc.Id,
+		},
+	)
+	require.NoError(t, ls.db.Transaction(context.Background(), true).Do(
+		func(txn *database.Txn) error {
+			view := &LedgerView{ls: ls, txn: dbadapter.Txn(txn)}
+			_, err := view.EpochForSlot(slot)
+			require.Error(t, err, "live view must lack the epoch")
+
+			ls.setValidationConsensus(dbadapter.Txn(txn), &snapshot)
+			epoch, err := view.EpochForSlot(slot)
+			require.NoError(t, err)
+			assert.Equal(t, uint64(13), epoch)
+			return nil
+		},
+	))
+}
+
+// TestForkCandidateLedgerViewEpochBoundsReadCandidateEpoch resolves the epoch
+// end the MIR stability-window bound reads, and the era the MIR rewards fold
+// reads, from an epoch only the candidate's consensus view holds.
+func TestForkCandidateLedgerViewEpochBoundsReadCandidateEpoch(t *testing.T) {
+	t.Parallel()
+
+	ls, _ := newSubGovLedger(t)
+	live := ls.loadConsensusSnapshot()
+	require.NotNil(t, live)
+	const slot = 15_000
+	snapshot := *live
+	snapshot.epochCache = append(
+		slices.Clone(live.epochCache),
+		models.Epoch{
+			EpochId:       13,
+			StartSlot:     10_000,
+			LengthInSlots: 10_000,
+			EraId:         eras.DijkstraEraDesc.Id,
+		},
+	)
+	require.NoError(t, ls.db.Transaction(context.Background(), true).Do(
+		func(txn *database.Txn) error {
+			view := &LedgerView{
+				ls: ls, txn: dbadapter.Txn(txn), epochStartSlot: slot,
+			}
+			_, err := view.NextEpochFirstSlot(slot)
+			require.Error(t, err, "live view must lack the epoch")
+			_, err = view.mirRewardsAdditive()
+			require.Error(t, err, "live view must lack the epoch")
+
+			ls.setValidationConsensus(dbadapter.Txn(txn), &snapshot)
+			next, err := view.NextEpochFirstSlot(slot)
+			require.NoError(t, err)
+			assert.Equal(t, uint64(20_000), next)
+			additive, err := view.mirRewardsAdditive()
+			require.NoError(t, err)
+			assert.True(t, additive)
+			return nil
+		},
+	))
 }

@@ -20,9 +20,11 @@ import (
 	"io"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
+	"github.com/blinklabs-io/gouroboros/connection"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
@@ -144,8 +146,8 @@ func TestPeerExchangesMessagesBothWays(t *testing.T) {
 	addMessages(t, a, "from-a", 3)
 
 	pa, pb := attachPair(t, a, b)
-	require.Equal(t, uint16(2), pa.Version())
-	require.Equal(t, uint16(2), pb.Version())
+	require.Equal(t, uint16(3), pa.Version())
+	require.Equal(t, uint16(3), pb.Version())
 	waitFor(t, "b receives a's messages", func() bool {
 		return b.pool.Len() == 3
 	})
@@ -170,36 +172,66 @@ func TestPeerExchangesMessagesBothWays(t *testing.T) {
 	require.False(t, closed(pb.Done()))
 }
 
-func TestPeerOffersOnlyVersionTwo(t *testing.T) {
+// Version 3 is offered beside version 2. A version 3 peer drops a message
+// too close to its pool's others rather than ending the connection, so
+// messages are announced to it without pacing; a version 2 peer still gets
+// them paced.
+func TestPeerNegotiatesVersionThreeAndPacesOnlyVersionTwo(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name string
 		a, b []uint16
+		want uint16
 	}{
-		{"both offer the default", nil, nil},
-		{"one side also offers version 1", []uint16{1, 2}, nil},
-		{"the other side also offers version 1", nil, []uint16{1, 2}},
+		{"both offer the default", nil, nil, 3},
+		{"one side offers only version 2", []uint16{2}, nil, 2},
+		{"the other side offers versions 1 and 2", nil, []uint16{1, 2}, 2},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			a, _ := newTestStack(t, StackConfig{})
-			b, _ := newTestStack(t, StackConfig{})
+			cfg := StackConfig{MinPoolMessageInterval: time.Minute}
+			a, _ := newTestStack(t, cfg)
+			b, _ := newTestStack(t, cfg)
 			if tt.a != nil {
 				a.peerTune.versions = tt.a
 			}
 			if tt.b != nil {
 				b.peerTune.versions = tt.b
 			}
-			addMessages(t, a, "m", 2)
+			// Two messages of one pool: only a paced peer holds the second.
+			for _, m := range []ocommon.DmqMessage{
+				poolMessage(t, "m1", 1),
+				poolMessage(t, "m2", 1),
+			} {
+				_, err := a.pool.Add(m)
+				require.NoError(t, err)
+			}
 
 			pa, pb := attachPair(t, a, b)
-			// Version 2 has no Init state; the pull has to work without one.
-			require.Equal(t, uint16(2), pa.Version())
-			require.Equal(t, uint16(2), pb.Version())
-			waitFor(t, "b receives a's messages", func() bool {
-				return b.pool.Len() == 2
-			})
+			// Neither version has an Init state; the pull has to work
+			// without one.
+			require.Equal(t, tt.want, pa.Version())
+			require.Equal(t, tt.want, pb.Version())
+			require.Equal(t, tt.want == 2, pa.pace != nil)
+			require.Equal(t, tt.want == 2, pb.pace != nil)
+			if tt.want == 2 {
+				waitFor(t, "b receives the first message", func() bool {
+					return b.pool.Len() >= 1
+				})
+				// The second message was held in the same pass that
+				// announced the first, so it is already held here and
+				// stays held for the whole interval.
+				_, held := pa.pace.nextRelease(time.Now())
+				require.True(t, held, "version 2 holds the second message")
+				require.Equal(t, 1, b.pool.Len())
+			} else {
+				waitFor(t, "b receives both messages", func() bool {
+					return b.pool.Len() == 2
+				})
+			}
+			require.False(t, closed(pa.Done()))
+			require.False(t, closed(pb.Done()))
 		})
 	}
 }
@@ -370,28 +402,30 @@ func TestPeerNeverAnnouncesBackWhatThePeerAnnounced(t *testing.T) {
 
 func TestPeerIgnoresExpiredMessagesWhenAnnouncing(t *testing.T) {
 	t.Parallel()
-	now := time.Now()
-	s, _ := newTestStack(t, StackConfig{Now: func() time.Time { return now }})
-	p := &PeerConn{
-		stack:     s,
-		logger:    s.logger,
-		cursorKey: "unit",
-		known:     newIDSet(8),
-	}
-	t.Cleanup(func() { s.pool.RemovePeer(p.cursorKey) })
-	// #nosec G115 -- test fixture timestamps
-	soon := uint32(now.Add(time.Minute).Unix())
-	_, err := s.pool.Add(newTestMessage(testBody("soon"), soon))
-	require.NoError(t, err)
-	_, err = s.pool.Add(newTestMessage(testBody("later"), soonExpiry()))
-	require.NoError(t, err)
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Now()
+		s, _ := newUnstartedTestStack(t, StackConfig{})
+		p := &PeerConn{
+			stack:     s,
+			logger:    s.logger,
+			cursorKey: "unit",
+			known:     newIDSet(8),
+		}
+		t.Cleanup(func() { s.pool.RemovePeer(p.cursorKey) })
+		// #nosec G115 -- test fixture timestamps
+		soon := uint32(now.Add(time.Minute).Unix())
+		_, err := s.pool.Add(newTestMessage(testBody("soon"), soon))
+		require.NoError(t, err)
+		_, err = s.pool.Add(newTestMessage(testBody("later"), soonExpiry()))
+		require.NoError(t, err)
 
-	now = now.Add(2 * time.Minute)
-	ids := p.nextMessageIDs(10)
-	require.Len(t, ids, 1)
-	got, ok := s.pool.Get(ids[0].MessageID)
-	require.True(t, ok)
-	require.Equal(t, testBody("later"), got.Payload.MessageBody)
+		time.Sleep(2 * time.Minute)
+		ids := p.nextMessageIDs(10)
+		require.Len(t, ids, 1)
+		got, ok := s.pool.Get(ids[0].MessageID)
+		require.True(t, ok)
+		require.Equal(t, testBody("later"), got.Payload.MessageBody)
+	})
 }
 
 // A message that fails validation is a protocol violation: the connection
@@ -681,7 +715,7 @@ func TestPeerPullingSideDoneEndsOneDirectionOnly(t *testing.T) {
 	b.peerTune.pullGate = gate
 
 	pa, pb := attachPair(t, a, b)
-	require.Equal(t, uint16(2), pb.Version())
+	require.Equal(t, uint16(3), pb.Version())
 	// b's pulling loop is held back, so its protocol is still in Idle, which
 	// is the one state the pulling side may end it from.
 	require.NoError(t, pb.puller.Done())
@@ -760,4 +794,38 @@ func TestIDSetIgnoresMalformedIDs(t *testing.T) {
 	assert.False(t, set.has([]byte("short")))
 	assert.False(t, set.has(nil))
 	assert.Empty(t, set.set)
+}
+
+// freshAddrConn returns newly allocated, equal TCP addresses on every call,
+// as a socket does.
+type freshAddrConn struct {
+	net.Conn
+	local, remote net.TCPAddr
+}
+
+func (c *freshAddrConn) LocalAddr() net.Addr  { a := c.local; return &a }
+func (c *freshAddrConn) RemoteAddr() net.Addr { a := c.remote; return &a }
+
+// A reconnect on the same 4-tuple must have an id equal to the connection it
+// replaces, and to the id of an ouroboros connection on that socket.
+func TestPeerConnectionIDEqualForSameTuple(t *testing.T) {
+	t.Parallel()
+	newConn := func() *freshAddrConn {
+		return &freshAddrConn{
+			local:  net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
+			remote: net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3002},
+		}
+	}
+	first, second := newConn(), newConn()
+	idFirst, idSecond := peerConnectionID(first), peerConnectionID(second)
+	require.True(t, idFirst == idSecond,
+		"same-tuple reconnect id differs: %s vs %s", idFirst, idSecond)
+	require.True(t,
+		idFirst == connection.NewConnectionId(first.LocalAddr(), first.RemoteAddr()),
+		"id differs from the one an ouroboros connection builds")
+
+	other := newConn()
+	other.remote.Port = 3003
+	require.False(t, idFirst == peerConnectionID(other),
+		"different tuples must have different ids")
 }

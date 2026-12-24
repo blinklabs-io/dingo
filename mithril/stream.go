@@ -127,10 +127,6 @@ type StreamConfig struct {
 	// for this long without committing a batch. Zero or negative selects
 	// DefaultStreamNoProgressTimeout.
 	NoProgressTimeout time.Duration
-	// chunkTaken, when set, is called with each chunk's number once the feed
-	// has returned it decoded, on the goroutine that decoded it. Tests use it
-	// to see when decoding happens.
-	chunkTaken func(num uint64)
 }
 
 // StreamResult reports where a stream catch-up stopped.
@@ -278,7 +274,7 @@ func startStreamWatchdog(
 func runStreamRestarts(
 	ctx context.Context,
 	cfg StreamConfig,
-	src *streamSource,
+	src certifiedStreamSource,
 	progress func(),
 ) (StreamResult, error) {
 	restarts := 0
@@ -322,7 +318,7 @@ type streamRun struct {
 	cfg StreamConfig
 	// progress is called after every committed batch.
 	progress func()
-	feed     *ChunkFeed
+	feed     streamFeed
 	tip      ocommon.Point
 
 	// seeking is set until the local tip has been found on the certified
@@ -344,6 +340,20 @@ type streamRun struct {
 	doneSet bool
 	// outstanding lists the chunks Next returned and Release has not.
 	outstanding []uint64
+}
+
+// certifiedStreamSource locates points and opens feeds on the same verified
+// artifact throughout the stream, including across stale-tip restarts.
+type certifiedStreamSource interface {
+	target() uint64
+	locate(context.Context, StreamConfig, ocommon.Point) (uint64, bool, error)
+	feed(context.Context, ChunkFeedConfig) (streamFeed, error)
+}
+
+type streamFeed interface {
+	chunkSource
+	io.Closer
+	Release(uint64) error
 }
 
 // streamSource is the verified artifact one RunStreamCatchUp call streams
@@ -431,7 +441,7 @@ func (s *streamSource) target() uint64 {
 func (s *streamSource) feed(
 	ctx context.Context,
 	cfg ChunkFeedConfig,
-) (*ChunkFeed, error) {
+) (streamFeed, error) {
 	return newVerifiedChunkFeed(
 		ctx, cfg, s.bcfg, s.client, s.artifact, s.digests,
 	)
@@ -440,7 +450,7 @@ func (s *streamSource) feed(
 func runStreamOnce(
 	ctx context.Context,
 	cfg StreamConfig,
-	src *streamSource,
+	src certifiedStreamSource,
 	progress func(),
 ) (StreamResult, error) {
 	marker, marked, err := getImmutableImportMarker(cfg.DB)
@@ -550,7 +560,7 @@ func runStreamOnce(
 	return res, nil
 }
 
-func closeFeed(feed *ChunkFeed, logger *slog.Logger) {
+func closeFeed(feed io.Closer, logger *slog.Logger) {
 	if err := feed.Close(); err != nil {
 		logger.Warn(
 			"stream catch-up: closing chunk feed",
@@ -563,7 +573,7 @@ func closeFeed(feed *ChunkFeed, logger *slog.Logger) {
 // sweepStaleFeedDirs removes the feed directories a crashed run left in dir.
 // Only a feed removes its own directory, on Close, so after a crash nothing
 // else would, and each would hold up to a window of trios forever. Only
-// directories named the way NewChunkFeed names them are touched.
+// directories matching the chunk feed naming pattern are touched.
 func sweepStaleFeedDirs(dir string, logger *slog.Logger) error {
 	parent, err := os.OpenRoot(dir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -862,7 +872,6 @@ func (r *streamRun) run(ctx context.Context) error {
 	// Up to one batch of chunks decodes while the batch before it applies.
 	ahead := startDecodeAhead(
 		ctx, r.feed, r.cfg.BatchChunks, r.cfg.MaxBatchBlocks,
-		r.cfg.chunkTaken,
 	)
 	defer ahead.stop()
 	for {

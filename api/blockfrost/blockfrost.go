@@ -16,6 +16,7 @@ package blockfrost
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -25,6 +26,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/internal/apilistener"
 	"github.com/blinklabs-io/dingo/internal/apiready"
+	"github.com/blinklabs-io/dingo/internal/apitracing"
 	"github.com/blinklabs-io/dingo/internal/httpcors"
 )
 
@@ -170,33 +172,8 @@ func (b *Blockfrost) mutationHandler(next http.HandlerFunc) http.Handler {
 	})
 }
 
-// routeMux records every pattern registered on it so tests can check that each
-// one is classified for readiness.
-type routeMux struct {
-	*http.ServeMux
-	patterns []string
-}
-
-func (m *routeMux) HandleFunc(
-	pattern string,
-	handler func(http.ResponseWriter, *http.Request),
-) {
-	m.patterns = append(m.patterns, pattern)
-	m.ServeMux.HandleFunc(pattern, handler)
-}
-
-func (m *routeMux) Handle(pattern string, handler http.Handler) {
-	m.patterns = append(m.patterns, pattern)
-	m.ServeMux.Handle(pattern, handler)
-}
-
-// RoutePatterns returns every method-and-path pattern the API registers.
-func RoutePatterns() []string {
-	return New(BlockfrostConfig{}, nil, nil).buildMux().patterns
-}
-
-func (b *Blockfrost) buildMux() *routeMux {
-	mux := &routeMux{ServeMux: http.NewServeMux()}
+func (b *Blockfrost) buildMux() *http.ServeMux {
+	mux := http.NewServeMux()
 	// "GET /{$}" matches only the literal root path. Without
 	// "{$}" the pattern would act as a subtree match and
 	// silently catch every unimplemented route.
@@ -285,6 +262,10 @@ func (b *Blockfrost) buildMux() *routeMux {
 	mux.HandleFunc(
 		"GET /api/v0/assets/{asset}/{section}",
 		b.handleAssetSection,
+	)
+	mux.HandleFunc(
+		"GET /api/v0/swaps/{asset}",
+		b.handleSwaps,
 	)
 	mux.HandleFunc(
 		"GET /api/v0/scripts",
@@ -574,13 +555,13 @@ func (b *Blockfrost) handler() http.Handler {
 		},
 		routed,
 	)
-	return httpcors.Handler(
+	return apitracing.Handler(mux, httpcors.Handler(
 		gated,
 		httpcors.Config{
 			AllowedOrigins: b.config.CORSAllowedOrigins,
 			ExposeHeaders:  []string{"Retry-After"},
 		},
-	)
+	), "blockfrost")
 }
 
 // Start starts the HTTP server in a background goroutine.
@@ -599,8 +580,9 @@ func (b *Blockfrost) Start(
 
 	server, bindDone, err := b.listener.Publish(func() *http.Server {
 		return &http.Server{
-			Addr:    b.config.ListenAddress,
-			Handler: b.handler(),
+			Addr:        b.config.ListenAddress,
+			Handler:     b.handler(),
+			BaseContext: apitracing.BaseContext(ctx),
 		}
 	})
 	if err != nil {
@@ -643,7 +625,37 @@ func (b *Blockfrost) Stop(
 	return b.listener.Stop(ctx, apilistener.Graceful)
 }
 
-// readRequestBody reads the whole request body.
-func readRequestBody(r *http.Request) ([]byte, error) {
-	return io.ReadAll(r.Body)
+// readRequestBody reads the request body. A body longer than the configured
+// MaxRequestBodyBytes fails with *http.MaxBytesError after at most one byte
+// past the limit is read.
+func (b *Blockfrost) readRequestBody(
+	w http.ResponseWriter,
+	r *http.Request,
+) ([]byte, error) {
+	if b.config.MaxRequestBodyBytes <= 0 {
+		return io.ReadAll(r.Body)
+	}
+	return io.ReadAll(
+		http.MaxBytesReader(w, r.Body, b.config.MaxRequestBodyBytes),
+	)
+}
+
+// writeBodyReadError reports a failed request-body read: 413 when the body
+// exceeded MaxRequestBodyBytes, 400 otherwise.
+func writeBodyReadError(w http.ResponseWriter, err error) {
+	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+		writeError(
+			w,
+			http.StatusRequestEntityTooLarge,
+			"Payload Too Large",
+			"request body is too large",
+		)
+		return
+	}
+	writeError(
+		w,
+		http.StatusBadRequest,
+		"Bad Request",
+		"failed to read transaction body",
+	)
 }

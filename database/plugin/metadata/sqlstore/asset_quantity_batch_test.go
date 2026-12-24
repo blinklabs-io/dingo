@@ -17,6 +17,7 @@ package sqlstore
 import (
 	"bytes"
 	"context"
+	"math/big"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -46,6 +47,16 @@ func seedBatchAssets(t *testing.T, store *Store) []models.MintedAsset {
 	return assets
 }
 
+// quantityStrings renders quantity totals as decimal text, so totals compare
+// by value rather than by big.Int representation.
+func quantityStrings(quantities []*big.Int) []string {
+	ret := make([]string, len(quantities))
+	for i, quantity := range quantities {
+		ret[i] = quantity.String()
+	}
+	return ret
+}
+
 // TestGetAssetQuantitiesByPolicyAndNameMatchesSingleLookups covers the batch
 // totalling each asset exactly as the single-asset lookup does, in input
 // order, including assets with no live holding and a repeated asset.
@@ -63,12 +74,12 @@ func TestGetAssetQuantitiesByPolicyAndNameMatchesSingleLookups(t *testing.T) {
 			lcommon.NewBlake2b224(asset.PolicyId), asset.Name, nil,
 		)
 		require.NoError(t, err)
-		require.Equal(t, want, got[i], "asset %d", i)
+		require.Equal(t, want.String(), got[i].String(), "asset %d", i)
 	}
 	require.Equal(
 		t,
-		[]uint64{7, 10, 0, 1 << 62, 0, 10},
-		got,
+		[]string{"7", "10", "0", "4611686018427387904", "0", "10"},
+		quantityStrings(got),
 	)
 
 	empty, err := store.GetAssetQuantitiesByPolicyAndName(nil, nil)
@@ -88,7 +99,9 @@ func TestGetAssetQuantitiesByPolicyAndNameIssuesOneQuery(t *testing.T) {
 	got, err := store.GetAssetQuantitiesByPolicyAndName(assets, nil)
 	counter.armed.Store(false)
 	require.NoError(t, err)
-	require.Equal(t, []uint64{7, 10, 0, 1 << 62, 0}, got)
+	require.Equal(t,
+		[]string{"7", "10", "0", "4611686018427387904", "0"},
+		quantityStrings(got))
 	require.Equal(t, int64(1), counter.queries.Load())
 }
 
@@ -111,24 +124,10 @@ func TestGetAssetQuantitiesByPolicyAndNameChunksAtParameterLimit(
 	got, err := store.GetAssetQuantitiesByPolicyAndName(assets, nil)
 	counter.armed.Store(false)
 	require.NoError(t, err)
-	require.Equal(t, []uint64{7, 10, 0, 1 << 62, 0}, got)
+	require.Equal(t,
+		[]string{"7", "10", "0", "4611686018427387904", "0"},
+		quantityStrings(got))
 	require.Equal(t, int64(3), counter.queries.Load())
-}
-
-// TestGetAssetQuantitiesByPolicyAndNameRejectsOverflow covers one asset's
-// total passing 64 bits, which fails the batch rather than wrapping.
-func TestGetAssetQuantitiesByPolicyAndNameRejectsOverflow(t *testing.T) {
-	t.Parallel()
-	store := withAPIStorage(newMigratedSQLiteStore(t))
-	policyID := bytes.Repeat([]byte{0x63}, 28)
-	insertAssetHolding(t, store, 80, policyID, []byte("big"), 1<<63, 0)
-	insertAssetHolding(t, store, 81, policyID, []byte("big"), 1<<63, 0)
-
-	_, err := store.GetAssetQuantitiesByPolicyAndName(
-		[]models.MintedAsset{{PolicyId: policyID, Name: []byte("big")}},
-		nil,
-	)
-	require.ErrorContains(t, err, "overflow")
 }
 
 // TestGetAssetQuantitiesByPolicyAndNameStopsWithItsContext covers the batch

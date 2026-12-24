@@ -138,31 +138,6 @@ func renewDRepExpiry(db ledgerdb.LedgerDB) drepActivityWriter {
 	}
 }
 
-// recordDRepActivityEpoch is the historical-replay writer. Replay below a
-// Mithril anchor does not run the dormant-epoch rules (Conway EPOCH
-// updateNumDormantEpochs, CERTS updateDormantDRepExpiry), so an expiry
-// recomputed from a historical vote or certificate would replace the correct
-// expiry the snapshot recorded with a stale one.
-func recordDRepActivityEpoch(db ledgerdb.LedgerDB) drepActivityWriter {
-	return func(
-		ctx context.Context,
-		credentialTag uint8,
-		credential []byte,
-		_ uint64,
-		epoch uint64,
-		_ uint64,
-		txn ledgerdb.Txn,
-	) error {
-		return db.RecordDRepActivityEpoch(
-			ctx,
-			credentialTag,
-			credential,
-			epoch,
-			txn,
-		)
-	}
-}
-
 // ProcessDRepActivityCertificates renews DRep activity for registration and
 // update certificates. Certificate persistence creates or updates the DRep row
 // before this function runs, and both writes participate in the same database
@@ -189,34 +164,6 @@ func ProcessDRepActivityCertificates(
 		txn,
 	)
 }
-
-// ProcessHistoricalDRepActivityCertificates is ProcessDRepActivityCertificates
-// for replay of blocks at or below a Mithril snapshot anchor: it records each
-// DRep's activity epoch and keeps the expiry the snapshot recorded.
-func ProcessHistoricalDRepActivityCertificates(
-	ctx context.Context,
-	tx lcommon.Transaction,
-	point ocommon.Point,
-	currentEpoch uint64,
-	db ledgerdb.LedgerDB,
-	txn ledgerdb.Txn,
-) error {
-	return processDRepActivityCertificates(
-		ctx,
-		tx,
-		point.Slot,
-		currentEpoch,
-		0,
-		historicalProtocolMajor,
-		recordDRepActivityEpoch(db),
-		db,
-		txn,
-	)
-}
-
-// historicalProtocolMajor makes replay skip the pre-PV10 dormant-epoch
-// registration extension, which the snapshot expiry already includes.
-const historicalProtocolMajor = 10
 
 func processDRepActivityCertificates(
 	ctx context.Context,
@@ -346,7 +293,6 @@ func ProcessProposals(
 		txIndex,
 		currentEpoch,
 		govActionLifetime,
-		false,
 		db,
 		txn,
 	)
@@ -374,40 +320,6 @@ func validateProposalDomains(
 		*validated = true
 	}
 	return nil
-}
-
-// ProcessHistoricalProposals is ProcessProposals for replay of blocks at or
-// below a Mithril snapshot anchor. The snapshot already holds every proposal
-// still live at the anchor, so a replayed proposal with no row was enacted,
-// expired or dropped before it, and its refund or payout is already in the
-// snapshot's balances. Such a proposal is stored for history as expired and
-// dropped at its own slot, so no later boundary expires, refunds or ratifies
-// it again.
-//
-// It applies none of the era's proposal rules: a replayed block was validated
-// when the ledger adopted it, so a rule that refused one of its proposals
-// here would stall replay on a block the chain accepted.
-func ProcessHistoricalProposals(
-	ctx context.Context,
-	tx lcommon.Transaction,
-	point ocommon.Point,
-	txIndex uint32,
-	currentEpoch uint64,
-	govActionLifetime uint64,
-	db ledgerdb.LedgerDB,
-	txn ledgerdb.Txn,
-) error {
-	return persistGovernanceProposals(
-		ctx,
-		tx,
-		point,
-		txIndex,
-		currentEpoch,
-		govActionLifetime,
-		true,
-		db,
-		txn,
-	)
 }
 
 // enclosingTransaction is implemented by a transaction level (a Dijkstra
@@ -476,17 +388,6 @@ func TransactionRequiresConwayParameters(tx lcommon.Transaction) bool {
 		HasDRepActivityCertificates(tx)
 }
 
-// HistoricalTransactionRequiresConwayParameters is
-// TransactionRequiresConwayParameters for ProcessHistoricalTransactionEffects:
-// replay records DRep activity without an inactivity period, so only
-// proposals (action lifetime) and votes (proposal repair) read parameters.
-func HistoricalTransactionRequiresConwayParameters(
-	tx lcommon.Transaction,
-) bool {
-	return len(tx.ProposalProcedures()) > 0 ||
-		len(tx.VotingProcedures()) > 0
-}
-
 // TransactionHasGovernanceEffects reports whether ProcessTransactionEffects
 // has anything to apply for tx.
 func TransactionHasGovernanceEffects(tx lcommon.Transaction) bool {
@@ -540,51 +441,6 @@ func ProcessTransactionEffects(
 			ctx, tx, point, txIndex, currentEpoch, govActionLifetime, pp, db, txn, validated,
 		); err != nil {
 			return fmt.Errorf("process governance proposals: %w", err)
-		}
-	}
-	if HasDRepDeregistrationCertificates(tx) {
-		if err := ProcessDRepDeregistrationEffects(
-			ctx, tx, point, currentEpoch, db, txn,
-		); err != nil {
-			return fmt.Errorf("process DRep deregistration effects: %w", err)
-		}
-	}
-	return nil
-}
-
-// ProcessHistoricalTransactionEffects is ProcessTransactionEffects for replay
-// of blocks at or below a Mithril snapshot anchor. Proposals are stored first
-// so votes can resolve them; DRep activity keeps the snapshot expiry; DRep
-// deregistration still clears votes on proposals live at replay time.
-func ProcessHistoricalTransactionEffects(
-	ctx context.Context,
-	tx lcommon.Transaction,
-	point ocommon.Point,
-	txIndex uint32,
-	currentEpoch uint64,
-	govActionLifetime uint64,
-	db ledgerdb.LedgerDB,
-	txn ledgerdb.Txn,
-) error {
-	if len(tx.ProposalProcedures()) > 0 {
-		if err := ProcessHistoricalProposals(
-			ctx, tx, point, txIndex, currentEpoch, govActionLifetime, db, txn,
-		); err != nil {
-			return fmt.Errorf("process governance proposals: %w", err)
-		}
-	}
-	if len(tx.VotingProcedures()) > 0 {
-		if err := ProcessHistoricalVotes(
-			ctx, tx, point, currentEpoch, db, txn,
-		); err != nil {
-			return fmt.Errorf("process governance votes: %w", err)
-		}
-	}
-	if HasDRepActivityCertificates(tx) {
-		if err := ProcessHistoricalDRepActivityCertificates(
-			ctx, tx, point, currentEpoch, db, txn,
-		); err != nil {
-			return fmt.Errorf("process DRep activity certificates: %w", err)
 		}
 	}
 	if HasDRepDeregistrationCertificates(tx) {
@@ -664,6 +520,37 @@ func BumpDormantDRepExpiryAtEpochBoundary(
 	return nil
 }
 
+// encodeProposalGovAction encodes a proposal's governance action for
+// gov_action_cbor. A Conway parameter update re-encoded from its decoded
+// fields drops an update to an empty cost-model map, because the field's
+// omitempty cannot tell it from an absent one, so a Conway parameter change
+// keeps the update's submitted bytes. A Dijkstra update already encodes its
+// submitted bytes.
+func encodeProposalGovAction(action lcommon.GovAction) ([]byte, error) {
+	encoded, err := cbor.Encode(action)
+	if err != nil {
+		return nil, err
+	}
+	var update []byte
+	if act, ok := action.(*conway.ConwayParameterChangeGovAction); ok {
+		update = act.ParamUpdate.Cbor()
+	}
+	if len(update) == 0 {
+		return encoded, nil
+	}
+	var fields []cbor.RawMessage
+	if _, err := cbor.Decode(encoded, &fields); err != nil {
+		return nil, err
+	}
+	if len(fields) != 4 {
+		return nil, fmt.Errorf(
+			"parameter change action encodes %d fields, want 4", len(fields),
+		)
+	}
+	fields[2] = cbor.RawMessage(update)
+	return cbor.Encode(fields)
+}
+
 func persistGovernanceProposals(
 	ctx context.Context,
 	tx proposalSource,
@@ -671,7 +558,6 @@ func persistGovernanceProposals(
 	txIndex uint32,
 	currentEpoch uint64,
 	govActionLifetime uint64,
-	settleNew bool,
 	db ledgerdb.LedgerDB,
 	txn ledgerdb.Txn,
 ) error {
@@ -729,7 +615,7 @@ func persistGovernanceProposals(
 			)
 		}
 
-		actionCbor, err := cbor.Encode(govAction)
+		actionCbor, err := encodeProposalGovAction(govAction)
 		if err != nil {
 			return fmt.Errorf(
 				"encode gov action cbor for proposal %d in tx %s: %w",
@@ -761,31 +647,6 @@ func persistGovernanceProposals(
 
 		if len(policyHash) > 0 {
 			govProposal.PolicyHash = policyHash
-		}
-
-		if settleNew {
-			_, err := db.GetGovernanceProposal(
-				ctx,
-				txHash,
-				uint32(i), //nolint:gosec
-				txn,
-			)
-			if err != nil &&
-				!errors.Is(err, models.ErrGovernanceProposalNotFound) {
-				return fmt.Errorf(
-					"look up proposal %d in tx %s: %w",
-					i,
-					txHashForLog,
-					err,
-				)
-			}
-			if err != nil {
-				settledEpoch, settledSlot := currentEpoch, point.Slot
-				govProposal.ExpiredEpoch = &settledEpoch
-				govProposal.ExpiredSlot = &settledSlot
-				govProposal.DroppedEpoch = &settledEpoch
-				govProposal.DroppedSlot = &settledSlot
-			}
 		}
 
 		if err := db.SetGovernanceProposal(ctx, govProposal, txn); err != nil {
@@ -823,32 +684,6 @@ func ProcessVotes(
 		currentEpoch,
 		renewDRepExpiry(db),
 		drepInactivityPeriod,
-		false,
-		db,
-		txn,
-	)
-}
-
-// ProcessHistoricalVotes is ProcessVotes for replay of blocks at or below a
-// Mithril snapshot anchor: it records votes and each voting DRep's activity
-// epoch, keeps the expiry the snapshot recorded, and settles any proposal it
-// has to rebuild as ProcessHistoricalProposals does.
-func ProcessHistoricalVotes(
-	ctx context.Context,
-	tx lcommon.Transaction,
-	point ocommon.Point,
-	currentEpoch uint64,
-	db ledgerdb.LedgerDB,
-	txn ledgerdb.Txn,
-) error {
-	return processVotes(
-		ctx,
-		tx,
-		point,
-		currentEpoch,
-		recordDRepActivityEpoch(db),
-		0,
-		true,
 		db,
 		txn,
 	)
@@ -861,7 +696,6 @@ func processVotes(
 	currentEpoch uint64,
 	recordActivity drepActivityWriter,
 	drepInactivityPeriod uint64,
-	settleNewProposals bool,
 	db ledgerdb.LedgerDB,
 	txn ledgerdb.Txn,
 ) error {
@@ -883,7 +717,7 @@ func processVotes(
 		actionIdx uint32
 	}
 	proposalCache := make(map[proposalKey]*models.GovernanceProposal)
-	repairCache := newProposalRepairCache(settleNewProposals)
+	repairCache := newProposalRepairCache()
 
 	// Track DRep credentials that have already had their activity updated
 	// in this transaction to avoid redundant DB writes.
@@ -1100,16 +934,12 @@ func voterProcedureIndexes(
 type proposalRepairCache struct {
 	epochsByID                 map[uint64]models.Epoch
 	govActionValidityByEpochID map[uint64]uint64
-	// settleNew stores a rebuilt proposal the snapshot does not hold as
-	// already settled; see ProcessHistoricalProposals.
-	settleNew bool
 }
 
-func newProposalRepairCache(settleNew bool) *proposalRepairCache {
+func newProposalRepairCache() *proposalRepairCache {
 	return &proposalRepairCache{
 		epochsByID:                 make(map[uint64]models.Epoch),
 		govActionValidityByEpochID: make(map[uint64]uint64),
-		settleNew:                  settleNew,
 	}
 }
 
@@ -1282,7 +1112,6 @@ func repairMissingGovernanceProposal(
 		txRecord.BlockIndex,
 		epoch.EpochId,
 		govActionValidityPeriod,
-		repairCache.settleNew,
 		db,
 		txn,
 	); err != nil {

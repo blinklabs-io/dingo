@@ -54,8 +54,11 @@ type Config struct {
 	CheckpointDir  string
 	CheckpointKeep int
 	// MemTableSize is Badger's memtable size in bytes; zero uses
-	// DefaultMemTableSize.
+	// DefaultMemTableSize, and zero there keeps Badger's default.
 	MemTableSize int64
+	// BlockCacheSize is Badger's block cache size in bytes; zero uses
+	// DefaultBlockCacheSize, and zero there keeps Badger's default.
+	BlockCacheSize int64
 }
 
 // DefaultMemTableSize is the memtable size of a set whose Config leaves
@@ -67,6 +70,13 @@ var DefaultMemTableSize int64
 // keeps Badger's default. A test binary that opens many sets sets it once
 // from TestMain, before any set is opened.
 var DefaultBlockCacheSize int64
+
+// StakeKeyCodec names the credential of the stake sums the set keeps, for the
+// DRep voting power its store maintains.
+var StakeKeyCodec = badgerutxo.StakeKeyCodec{
+	Parse: ledger.ParseCredentialStakeKey,
+	Key:   ledger.CredentialStakeKey,
+}
 
 // pruneEvery is how many tip-moving commits pass between journal prunes.
 const pruneEvery = 1000
@@ -86,6 +96,9 @@ type Set struct {
 	resuming atomic.Bool
 	history  uint64
 	commits  uint64
+	// memTableSize and blockCacheSize are the Badger sizes the set opened
+	// with, zero for Badger's defaults; a scratch store opens with them too.
+	memTableSize, blockCacheSize int64
 	// migrating is set while the v0.94.2 migration moves a database's ledger
 	// state into the set: only then does a metadata store hold the state the
 	// set can be rebuilt or loaded from.
@@ -96,12 +109,6 @@ type Set struct {
 	ckptDir   string
 	ckptKeep  int
 	ckptWrite sync.Mutex
-	// availableDisk reports the free bytes of the filesystem holding a path;
-	// nil means AvailableDiskBytes. Only tests replace it.
-	availableDisk func(path string) (uint64, error)
-	// afterSwapCheckpoint runs once a re-import's checkpoint is written and
-	// before it is restored. Only tests set it.
-	afterSwapCheckpoint func()
 	// ckptBarrier holds off ledger commits while a checkpoint fixes its
 	// version; see SetCheckpointBarrier.
 	ckptBarrier atomic.Pointer[CheckpointBarrier]
@@ -113,9 +120,12 @@ type Set struct {
 	scratchReimport atomic.Pointer[ScratchReimportFunc]
 	// dir is the set's directory.
 	dir string
-	// pruneJournal trims the rollback journal; a field so a test can fail
-	// it, which a healthy store never does right after a commit.
-	pruneJournal func(beforeSlot uint64) error
+	// retainJournal, when set, lowers the floor the commit path prunes the
+	// rollback journal to; see RetainJournalFrom.
+	retainJournal atomic.Pointer[func(floor uint64) uint64]
+	// poolMemo keeps decoded pool history rows; see poolHistoryMemo. A
+	// snapshot view shares its set's. Nil keeps none.
+	poolMemo *poolHistoryMemo
 	// holdMu guards holds and closing; holdIdle is signalled when holds
 	// reaches zero. See HoldOpen.
 	holdMu   sync.Mutex
@@ -158,10 +168,11 @@ func (s *Set) SnapshotUtxoSet() (ledger.UtxoSetWriter, func(), error) {
 		return nil, nil, err
 	}
 	view := &Set{
-		store:   store,
-		logger:  s.logger,
-		m:       s.m,
-		history: s.history,
+		store:    store,
+		logger:   s.logger,
+		m:        s.m,
+		history:  s.history,
+		poolMemo: s.poolMemo,
 	}
 	return view, func() { _ = store.Close() }, nil
 }
@@ -237,6 +248,11 @@ func (s *Set) anchored() bool {
 	return ok
 }
 
+// DataBytes returns the bytes occupied by the LedgerDB's data files.
+func (s *Set) DataBytes() int64 {
+	return s.store.DataBytes()
+}
+
 // Open opens or creates the set in cfg.Dir.
 func Open(cfg Config) (*Set, error) {
 	logger := cfg.Logger
@@ -247,29 +263,37 @@ func Open(cfg Config) (*Set, error) {
 	if memTable == 0 {
 		memTable = DefaultMemTableSize
 	}
-	store, err := badgerutxo.Open(
-		cfg.Dir,
+	blockCache := cfg.BlockCacheSize
+	if blockCache == 0 {
+		blockCache = DefaultBlockCacheSize
+	}
+	storeOpts := []badgerutxo.Option{
 		badgerutxo.WithAggregator(ledger.UtxoStakeOf),
+		badgerutxo.WithStakeKeyCodec(StakeKeyCodec),
+		badgerutxo.WithLogger(logger.With("component", "utxoset")),
 		badgerutxo.WithIndexer(ledger.UtxoIndexBodies),
 		badgerutxo.WithMemTableSize(memTable),
-		badgerutxo.WithBlockCacheSize(DefaultBlockCacheSize),
+		badgerutxo.WithBlockCacheSize(blockCache),
 		badgerutxo.WithRetention(badgerutxo.Retention{
 			RewardEpochs:   uint64(ledger.RewardInputEpochWindow),
 			SnapshotEpochs: ledgerdb.PoolSnapshotRetentionBackstopEpochs,
 		}),
-	)
+	}
+	store, err := badgerutxo.Open(cfg.Dir, storeOpts...)
 	if err != nil {
 		return nil, err
 	}
 	m, unregister := newMetrics(cfg.Registerer)
 	set := &Set{
-		store:        store,
-		dir:          cfg.Dir,
-		logger:       logger.With("component", "utxoset"),
-		m:            m,
-		unregister:   unregister,
-		history:      cfg.HistorySlots,
-		pruneJournal: store.PruneJournal,
+		store:          store,
+		dir:            cfg.Dir,
+		logger:         logger.With("component", "utxoset"),
+		m:              m,
+		unregister:     unregister,
+		history:        cfg.HistorySlots,
+		memTableSize:   memTable,
+		blockCacheSize: blockCache,
+		poolMemo:       newPoolHistoryMemo(),
 	}
 	set.SetCheckpointDir(cfg.CheckpointDir, cfg.CheckpointKeep)
 	return set, nil
@@ -411,7 +435,7 @@ func (s *Set) ApplyLedgerChanges(
 	if err != nil {
 		return fmt.Errorf("utxoset: %w", err)
 	}
-	inputRows, err := s.rewardInputPuts(lc)
+	inputRows, captureOps, err := s.rewardInputPuts(lc)
 	if err != nil {
 		return fmt.Errorf("utxoset: %w", err)
 	}
@@ -470,6 +494,7 @@ func (s *Set) ApplyLedgerChanges(
 		RewardRecords:     rewardRecords(lc.RewardRecords),
 		GovernanceIDs:     governanceIDs(lc),
 		RewardBlocks:      rewardBlockOps(lc),
+		StakeCapture:      captureOps,
 		Rows: slices.Concat(
 			drepRows(lc), pools, poolEvents, registrations, genesisMIR, opCertRows(lc),
 			committeeRows(lc),
@@ -507,7 +532,16 @@ func (s *Set) ApplyLedgerChanges(
 		if s.commits%pruneEvery == 0 && s.anchored() {
 			// The batch and tip are already committed, so a failure here
 			// is not a failed commit: the next prune retries it.
-			if err := s.pruneJournal(tip.Slot - s.history); err != nil {
+			floor := tip.Slot - s.history
+			// The store would clamp to the anchor anyway; clamping first
+			// hands the retainer the floor the prune really raises.
+			if a, ok := s.store.Anchor(); ok && floor > a.Slot {
+				floor = a.Slot
+			}
+			if retain := s.retainJournal.Load(); retain != nil {
+				floor = (*retain)(floor)
+			}
+			if err := s.store.PruneJournal(floor); err != nil {
 				s.logger.Warn(
 					"pruning the UTxO rollback journal failed",
 					"slot", tip.Slot,
@@ -574,6 +608,18 @@ func (s *Set) RollbackTo(point ocommon.Point) error {
 	return err
 }
 
+// WithStore calls fn with the set's store while holding the set open, so a
+// reader outside the ledger's commit path, such as an export, never reads a
+// closed store. fn must not retain the store. It fails when the set is closing.
+func (s *Set) WithStore(fn func(*badgerutxo.Store) error) error {
+	release, ok := s.HoldOpen()
+	if !ok {
+		return errors.New("the live UTxO set is closing")
+	}
+	defer release()
+	return fn(s.store)
+}
+
 // Backup streams a consistent copy of the whole set to w.
 func (s *Set) Backup(ctx context.Context, w io.Writer) error {
 	return s.store.Backup(ctx, w)
@@ -589,9 +635,13 @@ func (s *Set) FailedAt() (uint64, bool, error) {
 // within the ledger's event bounds, and returns the leading groups apart from
 // the last. Changes without a tip, such as the genesis outputs, can together
 // exceed what one Badger transaction takes; the caller writes the leading
-// groups on their own and the last with the rest of the commit. A change with
-// a tip is one block's and is never split, which keeps the tip and its
-// changes atomic.
+// groups on their own and the last with the rest of the commit.
+//
+// A batch with a tip is one block's and is never cut here. The store writes an
+// oversized one in parts itself, and the tip moves only in the last part. The
+// failure mark, set in the first part and cleared in the last, has an
+// interrupted block rewound at the next start, and Store.gate holds readers
+// off until the last part is in, so the tip and its changes stay atomic.
 func splitTipless(
 	tip *ocommon.Point,
 	events []ledger.UtxoEvent,
@@ -698,6 +748,18 @@ func rollbackEvent(
 		evt.Removed = append(evt.Removed, refID(r))
 	}
 	return evt
+}
+
+// RetainJournalFrom installs the function the commit path passes the floor it
+// would prune the rollback journal to. It returns the floor to prune to, no
+// higher than the one it was given, so the journal keeps what a reader still
+// needs. Nil removes it.
+func (s *Set) RetainJournalFrom(fn func(floor uint64) uint64) {
+	if fn == nil {
+		s.retainJournal.Store(nil)
+		return
+	}
+	s.retainJournal.Store(&fn)
 }
 
 // PruneHistory drops the journal of changes before slot, which no rollback
@@ -813,7 +875,7 @@ func (s *Set) loadEmptyFamilies() error {
 		if err := s.store.LoadMissingFamiliesEmpty(); err != nil {
 			return fmt.Errorf("utxoset: load empty ledger state: %w", err)
 		}
-		return nil
+		return s.ensureDerivedRows()
 	}
 	for _, family := range nodesettings.Families() {
 		loaded, err := ledger.FamilyLoaded(family, s)
@@ -918,7 +980,10 @@ func (s *Set) loadFamilies(ctx context.Context, ldb ledgerdb.LedgerDB) error {
 	if err := s.ensureRatifyPending(ctx, ldb); err != nil {
 		return err
 	}
-	return s.ensurePParamUpdates(ctx, ldb)
+	if err := s.ensurePParamUpdates(ctx, ldb); err != nil {
+		return err
+	}
+	return s.ensureDerivedRows()
 }
 
 // ensureNonces loads the metadata store's block nonces up to the set's tip
@@ -1516,6 +1581,33 @@ func (a asOfView) EachUtxo(
 		id := refID(o.Ref)
 		return fn(id.Hash, id.Idx, o.Cbor)
 	})
+}
+
+// EachIndexedUtxo implements ledger.UtxoSetIndexedView.
+func (a asOfView) EachIndexedUtxo(
+	bodies [][]byte,
+	fn func(txID []byte, index uint32, cbor []byte) error,
+) error {
+	err := a.v.EachIndexed(bodies, func(o badgerutxo.Output) error {
+		id := refID(o.Ref)
+		return fn(id.Hash, id.Idx, o.Cbor)
+	})
+	if errors.Is(err, badgerutxo.ErrAddressIndexUnavailable) {
+		return fmt.Errorf("%w: %w", ledger.ErrUtxoSetNotIndexed, err)
+	}
+	return err
+}
+
+// EachSumContext implements ledger.UtxoSetPastSums as of the view's point.
+func (a asOfView) EachSumContext(
+	ctx context.Context,
+	fn func(key []byte, lovelace uint64) error,
+) error {
+	err := a.v.EachSum(ctx, fn)
+	if errors.Is(err, badgerutxo.ErrNoAggregator) {
+		return fmt.Errorf("%w: %w", ledger.ErrUtxoSetUnserved, err)
+	}
+	return err
 }
 
 func (a asOfView) Close() { a.v.Close() }

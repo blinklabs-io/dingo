@@ -125,6 +125,11 @@ type EpochInput struct {
 	// fallback reads mark[NewEpoch], which the boundary writes later in the
 	// same transaction, so a later read would see rows RATIFY must not.
 	DeferRatification bool
+	// TallyUnevaluated also tallies each active proposal RATIFY does not
+	// hold to its thresholds, for RatificationDecision.Tallies. RATIFY reads
+	// none of these tallies, so a caller that does not record them leaves
+	// it unset and pays nothing for them.
+	TallyUnevaluated bool
 	// BoundarySPOStateDeferred lets DeferRatification defer without
 	// CurrentBoundarySPOState: the caller computes mark[NewEpoch] after the
 	// boundary and sets it with RatificationPlan.SetBoundarySPOState before
@@ -133,6 +138,16 @@ type EpochInput struct {
 	// preBumpDRepExpiry holds DRep expiries from before the boundary's
 	// dormancy bump; ProcessEpoch sets it for RATIFY.
 	preBumpDRepExpiry map[string]uint64
+	// preBumpActiveDRepCount is the number of DReps eligible to vote in
+	// NewEpoch under preBumpDRepExpiry, counted from the same load. It is
+	// set only when RATIFY runs in the boundary transaction; a deferred
+	// Decide recounts from its own snapshot.
+	preBumpActiveDRepCount    int
+	hasPreBumpActiveDRepCount bool
+	// preBumpDormantDRepEpochs is the DRep dormancy streak before the
+	// boundary's bump, which the stored expiries count and the ledger's
+	// DRep registrations do not.
+	preBumpDormantDRepEpochs uint64
 	// PendingTreasuryDonations is PrevEpoch's treasury donation total, which
 	// the caller moves into the treasury after ProcessEpoch returns. The
 	// RATIFY pass counts it, because Conway's EPOCH rule adds donations to
@@ -484,9 +499,15 @@ func ProcessEpoch(
 	// bump (Epoch.lagda.md passes the pre-bump state to RATIFIES; the bump
 	// only reaches the output state). Capture them here: a deferred Decide
 	// runs against a snapshot that already holds the bump.
-	preBumpExpiry, err := snapshotDRepExpiries(ctx, in.DB, in.Txn)
+	preBumpExpiry, preBumpActive, err := snapshotDRepExpiries(
+		ctx, in.DB, in.Txn, in.NewEpoch,
+	)
 	if err != nil {
 		return nil, fmt.Errorf("snapshot drep expiries: %w", err)
+	}
+	preBumpDormant, err := in.DB.GetDormantDRepEpochs(ctx, in.Txn)
+	if err != nil {
+		return nil, fmt.Errorf("get dormant DRep epochs: %w", err)
 	}
 	if err := BumpDormantDRepExpiryAtEpochBoundary(
 		ctx, in.DB, in.NewEpoch, in.BoundarySlot, in.Txn,
@@ -519,15 +540,23 @@ func ProcessEpoch(
 	ratificationTreasury += in.PendingTreasuryDonations
 
 	plan := &RatificationPlan{
-		in:                *in,
-		out:               *out,
-		conwayPParams:     conwayPParams,
-		treasuryRemaining: ratificationTreasury,
+		in:                      *in,
+		out:                     *out,
+		conwayPParams:           conwayPParams,
+		treasuryRemaining:       ratificationTreasury,
+		boundaryTxn:             in.Txn,
+		boundaryActiveDRepCount: preBumpActive,
 	}
 	plan.in.Txn = nil
 	plan.in.preBumpDRepExpiry = preBumpExpiry
-	if in.DeferRatification &&
-		(in.CurrentBoundarySPOState != nil || in.BoundarySPOStateDeferred) {
+	plan.in.preBumpDormantDRepEpochs = preBumpDormant
+	deferring := in.DeferRatification &&
+		(in.CurrentBoundarySPOState != nil || in.BoundarySPOStateDeferred)
+	if !deferring {
+		plan.in.preBumpActiveDRepCount = preBumpActive
+		plan.in.hasPreBumpActiveDRepCount = true
+	}
+	if deferring {
 		out.Ratification = plan
 		return out, nil
 	}
@@ -562,6 +591,12 @@ type RatificationPlan struct {
 	// writes, such as the epoch's donations, so a RATIFY seed derived from
 	// the pots belongs here, not in Decide.
 	treasuryRemaining uint64
+	// boundaryTxn is the boundary transaction, and boundaryActiveDRepCount the
+	// voter count counted in it under the pre-bump expiries. A Decide in that
+	// transaction reuses the count; one in any other transaction reads its own
+	// snapshot, which may hold DReps registered after the boundary.
+	boundaryTxn             ledgerdb.Txn
+	boundaryActiveDRepCount int
 }
 
 // Epoch returns the epoch whose opening boundary the plan ratifies at.
@@ -588,6 +623,10 @@ func (p *RatificationPlan) Decide(
 		return nil, errors.New("ratification plan has no boundary SPO state")
 	}
 	in.Txn = txn
+	if txn != nil && txn == p.boundaryTxn {
+		in.preBumpActiveDRepCount = p.boundaryActiveDRepCount
+		in.hasPreBumpActiveDRepCount = true
+	}
 	out := p.out
 	return decideRatification(
 		ctx,
@@ -618,8 +657,40 @@ type RatificationDecision struct {
 	Expired             []*models.GovernanceProposal
 	ActiveProposalCount int
 	BoundarySnapshot    *models.GovernanceBoundarySnapshot
-	activeProposals     []models.GovernanceProposal
+	// Tallies holds, in RATIFY's order, the tally and verdict of every
+	// proposal RATIFY held to its thresholds and, when
+	// EpochInput.TallyUnevaluated was set, the tally of every other active
+	// proposal with the reason RATIFY did not evaluate it.
+	Tallies         []ProposalRatification
+	activeProposals []models.GovernanceProposal
 }
+
+// ProposalRatification is one proposal's RATIFY evaluation at a boundary.
+type ProposalRatification struct {
+	ProposalID  uint
+	TxHash      []byte
+	ActionIndex uint32
+	Tally       ProposalTally
+	// Evaluated reports whether RATIFY held the proposal to its
+	// thresholds; Decision is the zero value when it did not.
+	Evaluated bool
+	Decision  RatifyDecision
+	// Accepted reports whether RATIFY accepted the proposal: the
+	// thresholds were met and its enactment precondition held.
+	Accepted bool
+	// Reason is why RATIFY did not accept the proposal, empty when it did.
+	Reason string
+}
+
+// Why RATIFY did not hold an active proposal to its thresholds.
+const (
+	RatifySkipParentNotRoot = "parent is not the purpose's enacted root"
+	RatifySkipUndecodable   = "governance action does not decode"
+	RatifySkipDelayed       = "delayed by an action accepted earlier at this boundary"
+	// RatifyEnactmentPrecondition is the reason for a proposal that met
+	// its thresholds but whose enactment precondition failed.
+	RatifyEnactmentPrecondition = "enactment precondition failed"
+)
 
 // decideRatification computes the RATIFY and EXPIRY verdicts for the boundary
 // into in.NewEpoch without writing: every read goes through in.Txn, so the
@@ -672,14 +743,9 @@ func decideRatification(
 		DelegatorInactivityOn: in.DelegatorInactivityOn,
 	}
 
-	// Active set changes as we ratify; snapshot once.
-	activeDRepCount, err := countActiveDRepsWithExpiries(
-		ctx,
-		in.DB,
-		in.Txn,
-		in.NewEpoch,
-		in.preBumpDRepExpiry,
-	)
+	// Active set changes as we ratify; snapshot once. The boundary counted
+	// it from the same DRep load that captured the pre-bump expiries.
+	activeDRepCount, err := in.activeDRepCountForRatify(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("count active dreps: %w", err)
 	}
@@ -744,10 +810,12 @@ func decideRatification(
 	if err != nil {
 		return nil, fmt.Errorf("load boundary drep stake distribution: %w", err)
 	}
+	dormant := in.preBumpDormantDRepEpochs
 	verdicts.BoundarySnapshot = &models.GovernanceBoundarySnapshot{
-		Epoch:            in.NewEpoch,
-		BoundarySlot:     in.BoundarySlot,
-		DRepDistribution: drepDistribution,
+		Epoch:             in.NewEpoch,
+		BoundarySlot:      in.BoundarySlot,
+		DRepDistribution:  drepDistribution,
+		DormantDRepEpochs: &dormant,
 	}
 	drepState := &DRepVotingState{}
 	spoState := &SPOVotingState{}
@@ -906,7 +974,27 @@ func decideRatification(
 		bootstrapped     bool
 		activeKeys       map[string]struct{}
 	)
-	for _, proposal := range stillActive {
+	recordUnevaluated := func(
+		proposal *models.GovernanceProposal,
+		reason string,
+	) error {
+		if !in.TallyUnevaluated {
+			return nil
+		}
+		tally, err := TallyProposal(ctx, tallyCtx, proposal)
+		if err != nil {
+			return fmt.Errorf("tally unevaluated proposal: %w", err)
+		}
+		verdicts.Tallies = append(verdicts.Tallies, ProposalRatification{
+			ProposalID:  proposal.ID,
+			TxHash:      slices.Clone(proposal.TxHash),
+			ActionIndex: proposal.ActionIndex,
+			Tally:       *tally,
+			Reason:      reason,
+		})
+		return nil
+	}
+	for i, proposal := range stillActive {
 		actionType := lcommon.GovActionType(proposal.ActionType)
 		purpose := govActionPurposeOf(actionType)
 
@@ -948,6 +1036,11 @@ func decideRatification(
 					}
 				}
 			}
+			if err := recordUnevaluated(
+				proposal, RatifySkipParentNotRoot,
+			); err != nil {
+				return nil, err
+			}
 			continue
 		}
 
@@ -981,6 +1074,11 @@ func decideRatification(
 					"governance",
 				)
 			}
+			if err := recordUnevaluated(
+				proposal, RatifySkipUndecodable,
+			); err != nil {
+				return nil, err
+			}
 			continue
 		}
 		var parameterChange lcommon.ParameterChangeGovAction
@@ -1001,6 +1099,11 @@ func decideRatification(
 						"governance",
 					)
 				}
+				if err := recordUnevaluated(
+					proposal, RatifySkipUndecodable,
+				); err != nil {
+					return nil, err
+				}
 				continue
 			}
 			parameterChange = a
@@ -1020,6 +1123,15 @@ func decideRatification(
 			CCQuorum:              ccQuorum,
 			MajorVersion:          majorVersion,
 			CommitteeNoConfidence: ccInNoConfidence,
+		})
+		verdicts.Tallies = append(verdicts.Tallies, ProposalRatification{
+			ProposalID:  proposal.ID,
+			TxHash:      slices.Clone(proposal.TxHash),
+			ActionIndex: proposal.ActionIndex,
+			Tally:       *tally,
+			Evaluated:   true,
+			Decision:    decision,
+			Reason:      decision.FailureReason,
 		})
 		if !decision.Ratified {
 			continue
@@ -1042,6 +1154,8 @@ func decideRatification(
 					"epoch", in.NewEpoch,
 				)
 			}
+			last := &verdicts.Tallies[len(verdicts.Tallies)-1]
+			last.Reason = RatifyEnactmentPrecondition
 			continue
 		}
 		// Per CIP-1694, the deposit is returned at enactment (or
@@ -1052,6 +1166,7 @@ func decideRatification(
 		proposal.RatifiedEpoch = &ratifiedEpoch
 		proposal.RatifiedSlot = &ratifiedSlot
 		verdicts.Ratified = append(verdicts.Ratified, proposal)
+		verdicts.Tallies[len(verdicts.Tallies)-1].Accepted = true
 		if purpose == purposeParameterChange {
 			ratificationPParams, err = stageRatifiedParameterChange(
 				ratificationPParams,
@@ -1092,6 +1207,13 @@ func decideRatification(
 		// pass; only non-delaying actions keep the pass going.
 		if isDelayingActionPurpose(purpose) {
 			verdicts.BoundarySnapshot.Delayed = true
+			for _, rest := range stillActive[i+1:] {
+				if err := recordUnevaluated(
+					rest, RatifySkipDelayed,
+				); err != nil {
+					return nil, err
+				}
+			}
 			break
 		}
 	}
@@ -1117,6 +1239,17 @@ func decideRatification(
 			continue
 		}
 		verdicts.Expired = append(verdicts.Expired, p)
+	}
+	if len(stillActive) > 0 {
+		// The pulser adds pending proposal deposits to the pool distribution
+		// whether or not any action is put to the pools, so the
+		// distribution is completed here rather than left to the tally.
+		if err := tallyCtx.includeProposalDeposits(ctx, spoState); err != nil {
+			return nil, err
+		}
+		dist := spoDistributionEntries(spoState.Dist)
+		verdicts.BoundarySnapshot.SPODistribution = &dist
+		verdicts.BoundarySnapshot.SPODistributionDelegated = true
 	}
 	verdicts.BoundarySnapshot.RatificationTreasury = ratificationTreasuryRemaining
 	verdicts.BoundarySnapshot.Ratified = governanceActionRefs(verdicts.Ratified)
@@ -1585,16 +1718,17 @@ func predictedBoundaryStakeEpochFor(currentEpoch uint64) uint64 {
 	return currentEpoch
 }
 
-// countActiveDReps returns the number of credential-backed DReps
-// eligible to vote in currentEpoch. AlwaysAbstain / AlwaysNoConfidence
-// virtual DReps are not counted.
-func countActiveDReps(
+// activeDRepCountForRatify returns the boundary's precomputed voter count
+// when one was captured, and otherwise counts under the pre-bump expiries.
+func (in *EpochInput) activeDRepCountForRatify(
 	ctx context.Context,
-	db ledgerdb.LedgerDB,
-	txn ledgerdb.Txn,
-	currentEpoch uint64,
 ) (int, error) {
-	return countActiveDRepsWithExpiries(ctx, db, txn, currentEpoch, nil)
+	if in.hasPreBumpActiveDRepCount {
+		return in.preBumpActiveDRepCount, nil
+	}
+	return countActiveDRepsWithExpiries(
+		ctx, in.DB, in.Txn, in.NewEpoch, in.preBumpDRepExpiry,
+	)
 }
 
 // countActiveDRepsWithExpiries is countActiveDReps with stored DRep expiries
@@ -1613,6 +1747,28 @@ func countActiveDRepsWithExpiries(
 	active := 0
 	for _, drep := range dreps {
 		if drepActiveAtEpoch(drep, currentEpoch, expiryOverride) {
+			active++
+		}
+	}
+	return active, nil
+}
+
+// countActiveDReps returns the number of credential-backed DReps
+// eligible to vote in currentEpoch. AlwaysAbstain / AlwaysNoConfidence
+// virtual DReps are not counted.
+func countActiveDReps(
+	ctx context.Context,
+	db ledgerdb.LedgerDB,
+	txn ledgerdb.Txn,
+	currentEpoch uint64,
+) (int, error) {
+	dreps, err := db.GetActiveDreps(ctx, txn)
+	if err != nil {
+		return 0, err
+	}
+	active := 0
+	for _, drep := range dreps {
+		if drepActiveAtEpoch(drep, currentEpoch, nil) {
 			active++
 		}
 	}
@@ -1643,23 +1799,30 @@ func drepExpiryKey(drep *models.Drep) string {
 	}.MapKey()
 }
 
-// snapshotDRepExpiries returns every registered DRep's stored expiry epoch.
+// snapshotDRepExpiries returns every registered DRep's stored expiry epoch
+// and how many of them may vote in currentEpoch, from one DRep load.
 func snapshotDRepExpiries(
 	ctx context.Context,
 	db ledgerdb.LedgerDB,
 	txn ledgerdb.Txn,
-) (map[string]uint64, error) {
+	currentEpoch uint64,
+) (map[string]uint64, int, error) {
 	dreps, err := db.GetActiveDreps(ctx, txn)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	expiries := make(map[string]uint64, len(dreps))
+	active := 0
 	for _, drep := range dreps {
-		if drep != nil {
-			expiries[drepExpiryKey(drep)] = drep.ExpiryEpoch
+		if drep == nil {
+			continue
+		}
+		expiries[drepExpiryKey(drep)] = drep.ExpiryEpoch
+		if drepActiveAtEpoch(drep, currentEpoch, nil) {
+			active++
 		}
 	}
-	return expiries, nil
+	return expiries, active, nil
 }
 
 func committeeNoConfidenceState(
@@ -2071,4 +2234,22 @@ func EffectiveCommitteeQuorum(
 		return nil, err
 	}
 	return new(big.Rat).Set(quorum), nil
+}
+
+// spoDistributionEntries lists the voting stake of each pool in the pool
+// distribution.
+func spoDistributionEntries(
+	rows []*models.PoolStakeSnapshot,
+) []models.PoolStakeEntry {
+	out := make([]models.PoolStakeEntry, 0, len(rows))
+	for _, row := range rows {
+		if !InPoolDistribution(row) {
+			continue
+		}
+		out = append(out, models.PoolStakeEntry{
+			PoolKeyHash: append([]byte(nil), row.PoolKeyHash...),
+			Stake:       uint64(row.TotalStake),
+		})
+	}
+	return out
 }

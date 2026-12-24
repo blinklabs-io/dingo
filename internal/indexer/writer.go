@@ -18,7 +18,9 @@
 // ledger's durable tip. A ledger tip signal only wakes it: every pass starts
 // from the two tips, so a missed or coalesced signal, or blocks applied before
 // the writer started, cost nothing. Each batch's rows and the new tip commit
-// in one SQL transaction.
+// in one SQL transaction. While a batch commits, another goroutine reads the
+// next batch and the BlockIndexer prepares it, so the write goroutine spends
+// its time on the statements.
 package indexer
 
 import (
@@ -37,6 +39,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/indexerdb"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/internal/tracing"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/dgraph-io/badger/v4"
@@ -81,9 +84,17 @@ type ChainSource interface {
 // BlockIndexer writes the IndexerDB rows for blocks inside the writer's
 // transaction. It must not commit or roll back txn.
 type BlockIndexer interface {
+	// Prepare starts the work on a batch that needs neither the writer's
+	// transaction nor the rows of earlier batches, and returns at once. The
+	// writer calls it for the next batch while the current one commits, so
+	// it may run beside IndexBlocks.
+	Prepare(ctx context.Context, blocks []models.Block) PreparedBlocks
+	// IndexBlocks writes the rows of blocks, the next run of the blocks
+	// batch was prepared from, in order.
 	IndexBlocks(
 		ctx context.Context,
 		txn *database.Txn,
+		batch PreparedBlocks,
 		blocks []models.Block,
 	) error
 	// RollbackTo removes the rows of every block above point inside txn.
@@ -94,6 +105,13 @@ type BlockIndexer interface {
 	) error
 }
 
+// PreparedBlocks is a batch a BlockIndexer is preparing.
+type PreparedBlocks interface {
+	// Close stops the preparation and releases what it holds. The writer
+	// calls it once for every prepared batch, indexed or not.
+	Close()
+}
+
 // IndexAborter is an optional BlockIndexer capability: discarding the running
 // state built up across IndexBlocks calls. The writer calls it whenever its
 // transaction fails, since the rollback takes rows the running state covered.
@@ -101,23 +119,48 @@ type IndexAborter interface {
 	AbortIndexing()
 }
 
-// WithdrawalDebiter is an optional BlockIndexer capability: choosing whether
-// the withdrawals of the blocks it indexes debit account reward balances. The
-// writer enables it, since the reward credits it derives are what a balance
-// holds.
+// BoundaryDonationRecorder is an optional BlockIndexer capability: recording,
+// before the writer derives the boundary block opens, the treasury donations
+// the ledger applies ahead of that boundary. The ledger applies the Leios
+// closure an epoch-opening block certifies to the parent's ledger, before the
+// boundary, so the closure's donations belong to the ending epoch and that
+// boundary moves them into the treasury. Recorded after the boundary is
+// derived, they would be credited by no boundary.
+type BoundaryDonationRecorder interface {
+	RecordBoundaryDonations(
+		ctx context.Context,
+		txn *database.Txn,
+		block models.Block,
+		endingEpoch uint64,
+	) error
+}
+
+// WithdrawalCreditFolder folds the credits needed by a transaction before
+// its withdrawals debit the account balances in the same transaction.
+type WithdrawalCreditFolder func(
+	context.Context,
+	*database.Txn,
+	lcommon.Transaction,
+) error
+
+// WithdrawalDebiter is an optional BlockIndexer capability. The writer
+// enables reward debits, supplying a folder when it derives reward credits.
 type WithdrawalDebiter interface {
-	DebitWithdrawals(on bool)
+	DebitWithdrawals(fold WithdrawalCreditFolder)
 }
 
 // Writer follows the ledger into the IndexerDB.
 type Writer struct {
-	store   *indexerdb.Store
-	src     ChainSource
-	idx     BlockIndexer
-	derive  *Deriver
-	genesis func(ctx context.Context, txn *database.Txn) error
-	logger  *slog.Logger
-	batch   int
+	store  *indexerdb.Store
+	src    ChainSource
+	idx    BlockIndexer
+	derive *Deriver
+	// precomputeStep computes one chunk of the round the next boundary
+	// applies and reports whether chunks remain.
+	precomputeStep func(context.Context, *database.Txn) (bool, error)
+	genesis        func(ctx context.Context, txn *database.Txn) error
+	logger         *slog.Logger
+	batch          int
 	// limit is the number of blocks the next batch reads. It falls below
 	// batch while the blob store keeps refusing a batch for its size, and
 	// climbs back as batches commit.
@@ -131,6 +174,7 @@ type Writer struct {
 	wake        chan struct{}
 	runMu       sync.Mutex
 	progress    func(indexerdb.Tip, ochainsync.Tip)
+	observe     func(indexerdb.Tip, ochainsync.Tip)
 	// ancestorLost is called when a rollback is refused with
 	// ErrNoRollbackAncestor.
 	ancestorLost func()
@@ -138,8 +182,19 @@ type Writer struct {
 	fatal func(error)
 	// failures is called after each Run pass with the number of
 	// consecutive passes that failed with the same error, zero on success.
-	failures   func(int)
-	afterBatch func(indexerdb.Tip) // test seam: called after each committed batch
+	failures func(int)
+	// ahead is the batch being read and prepared while the current one
+	// commits, if any.
+	ahead *readAhead
+
+	// deferDropLag and deferRebuildLag are the lag thresholds, in blocks, of
+	// the deferred-index cycle; see WithDeferredIndexes.
+	deferDropLag    uint64
+	deferRebuildLag uint64
+	// deferring is whether the cycle is open, read once from the durable
+	// marker and kept in step with it afterwards.
+	deferring    bool
+	deferringSet bool
 }
 
 // NewWriter builds a writer. batchBlocks <= 0 selects DefaultBatchBlocks.
@@ -164,6 +219,9 @@ func NewWriter(
 		batch:  batchBlocks,
 		limit:  batchBlocks,
 		wake:   make(chan struct{}, 1),
+
+		deferDropLag:    DefaultDeferIndexLagBlocks,
+		deferRebuildLag: DefaultRebuildIndexLagBlocks,
 	}
 	return w
 }
@@ -184,6 +242,15 @@ func (w *Writer) WithSparseBatches() *Writer {
 // IndexerDB's own rows.
 func (w *Writer) WithDeriver(d *Deriver) *Writer {
 	w.derive = d
+	w.precomputeStep = func(
+		ctx context.Context,
+		txn *database.Txn,
+	) (bool, error) {
+		if err := d.PrecomputeRewards(ctx, txn); err != nil {
+			return false, fmt.Errorf("precompute rewards: %w", err)
+		}
+		return d.precomputePending(), nil
+	}
 	return w
 }
 
@@ -192,6 +259,15 @@ func (w *Writer) WithDeriver(d *Deriver) *Writer {
 // caught up, for lag reporting.
 func (w *Writer) WithProgress(fn func(indexerdb.Tip, ochainsync.Tip)) *Writer {
 	w.progress = fn
+	return w
+}
+
+// WithObserve sets a function called with the IndexerDB tip and the ledger tip
+// at the start of each step, before any work on a batch. Unlike WithProgress
+// it reports no movement, so it suits gauges that must not read as caught up
+// while the first batch is still being prepared.
+func (w *Writer) WithObserve(fn func(indexerdb.Tip, ochainsync.Tip)) *Writer {
+	w.observe = fn
 	return w
 }
 
@@ -344,6 +420,7 @@ func isTxnTooBig(err error) bool {
 func (w *Writer) CatchUp(ctx context.Context) error {
 	w.runMu.Lock()
 	defer w.runMu.Unlock()
+	defer w.dropAhead()
 	if err := w.adoptLegacyCheckpoint(ctx); err != nil {
 		return err
 	}
@@ -362,6 +439,25 @@ func (w *Writer) CatchUp(ctx context.Context) error {
 			return nil
 		}
 	}
+}
+
+// ObserveTips reports the persisted tip against the ledger's to the observer
+// without indexing anything, so work that runs before the first pass shows
+// the lag the pass will close.
+func (w *Writer) ObserveTips(ctx context.Context) error {
+	if w.observe == nil {
+		return nil
+	}
+	tip, err := w.store.Tip(nil)
+	if err != nil {
+		return fmt.Errorf("read indexer tip: %w", err)
+	}
+	target, err := w.src.LedgerTip(ctx)
+	if err != nil {
+		return fmt.Errorf("read ledger tip: %w", err)
+	}
+	w.observe(tip, target)
+	return nil
 }
 
 // step indexes one batch and reports whether the IndexerDB is at the ledger's
@@ -387,24 +483,29 @@ func (w *Writer) step(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("read ledger tip: %w", err)
 	}
+	// Observe before any work on the batch: a pass that spends its first
+	// minutes in reward precomputation or an index rebuild would otherwise
+	// leave the lag gauges at their zero defaults, which read as caught up.
+	if w.observe != nil {
+		w.observe(tip, target)
+	}
+	if err := w.manageDeferredIndexes(ctx, tip, target); err != nil {
+		return false, err
+	}
 	if !tip.IsZero() &&
 		(bytes.Equal(tip.Hash, target.Point.Hash) ||
 			tip.Slot > target.Point.Slot) {
 		w.report(tip, target)
 		return true, nil
 	}
-	var blocks []models.Block
-	err = withRegion(ctx, tracing.RegionIndexerReadBlocks, func() error {
-		var err error
-		blocks, err = w.readBlocks(ctx, tip, target.Point.Slot)
-		return err
-	})
+	blocks, batch, err := w.nextBatch(ctx, tip, target.Point.Slot)
 	if err != nil {
 		return false, fmt.Errorf("read canonical blocks: %w", err)
 	}
 	if len(blocks) == 0 {
 		return true, nil
 	}
+	defer batch.Close()
 	// A chain switch between reading the tip and the blocks shows as a gap
 	// in the links; rewind and read again rather than index across it.
 	prev := tip.Hash
@@ -431,21 +532,35 @@ func (w *Writer) step(ctx context.Context) (bool, error) {
 			ErrChainNotFromGenesis, blocks[0].Number, blocks[0].Slot,
 		)
 	}
+	if !bytes.Equal(last.Hash, target.Point.Hash) {
+		w.readAhead(ctx, newTip, target.Point.Slot)
+	}
 	seed := tip.IsZero() && w.genesis != nil
 	if d, ok := w.idx.(WithdrawalDebiter); ok {
-		d.DebitWithdrawals(true)
+		var fold WithdrawalCreditFolder
+		if w.derive != nil {
+			fold = w.derive.FoldWithdrawalCredits
+		}
+		d.DebitWithdrawals(fold)
 	}
-	batch := func(txn *database.Txn) error {
+	if w.derive != nil && !seed {
+		if err := w.precomputeBeforeBoundary(ctx, blocks); err != nil {
+			w.dropAhead()
+			w.derive.Reset()
+			return false, err
+		}
+	}
+	write := func(txn *database.Txn) error {
 		if seed {
 			if err := w.genesis(ctx, txn); err != nil {
 				return fmt.Errorf("seed genesis state: %w", err)
 			}
 		}
 		if w.derive != nil {
-			if err := w.deriveAndIndex(ctx, txn, blocks); err != nil {
+			if err := w.deriveAndIndex(ctx, txn, batch, blocks); err != nil {
 				return err
 			}
-		} else if err := w.indexBlocks(ctx, txn, blocks); err != nil {
+		} else if err := w.indexBlocks(ctx, txn, batch, blocks); err != nil {
 			return err
 		}
 		if err := w.store.AddCheckpoint(newTip, txn); err != nil {
@@ -455,9 +570,11 @@ func (w *Writer) step(ctx context.Context) (bool, error) {
 	}
 	txn := w.store.Database().Transaction(ctx, true)
 	err = withRegion(ctx, tracing.RegionIndexerBatch, func() error {
-		return txn.Do(batch)
+		return txn.Do(write)
 	})
 	if err != nil {
+		// The batch read ahead follows a tip that was not committed.
+		w.dropAhead()
 		// Whatever step failed, the transaction rolled back every row the
 		// indexer wrote, so the state it carried between calls is stale.
 		if a, ok := w.idx.(IndexAborter); ok {
@@ -491,32 +608,136 @@ func (w *Writer) step(ctx context.Context) (bool, error) {
 		}
 		return false, fmt.Errorf("index blocks up to %d: %w", last.Number, err)
 	}
-	if w.limit < w.batch {
-		w.limit = min(2*w.limit, w.batch)
-	}
-	if w.reach < SparseBatchFactor {
-		w.reach = min(2*w.reach, SparseBatchFactor)
-	}
+	w.limit, w.reach = w.grownLimits()
 	w.report(newTip, target)
-	if w.afterBatch != nil {
-		w.afterBatch(newTip)
-	}
 	// Volatile blocks can leave the chain while the batch commits; the next
 	// step's canonical check catches that and rolls back.
 	return false, nil
 }
 
-// readBlocks reads the next batch. A sparse batch that fills its block limit
-// with fewer than w.sparseBytes of content keeps reading, limit blocks at a
-// time, until it has that much content or SparseBatchFactor times the limit.
-// The links are checked across the whole batch afterwards, so a chain switch
-// between reads shows as a gap.
+// grownLimits are the block limit and sparse reach after a batch commits:
+// both climb back toward their maximum.
+func (w *Writer) grownLimits() (limit, reach int) {
+	return min(2*w.limit, w.batch), min(2*w.reach, SparseBatchFactor)
+}
+
+// readAhead is the batch after the one being written, read and being
+// prepared while that one commits.
+type readAhead struct {
+	// after is the hash of the block the batch follows: the tip the current
+	// batch commits.
+	after  []byte
+	done   chan struct{}
+	blocks []models.Block
+	batch  PreparedBlocks
+	err    error
+}
+
+// readAhead starts reading and preparing the batch that follows after, the
+// tip the current batch commits. It reads with the limits that batch's commit
+// leaves, since it is used only once that commit succeeds. At most one batch
+// is read ahead, so the work in flight is the batch being written and the one
+// after it.
+func (w *Writer) readAhead(
+	ctx context.Context,
+	after indexerdb.Tip,
+	throughSlot uint64,
+) {
+	limit, reach := w.grownLimits()
+	a := &readAhead{after: after.Hash, done: make(chan struct{})}
+	w.ahead = a
+	go func() {
+		defer close(a.done)
+		a.err = withRegion(ctx, tracing.RegionIndexerReadBlocks, func() error {
+			var err error
+			a.blocks, err = w.readBlocks(ctx, after, throughSlot, limit, reach)
+			return err
+		})
+		if a.err == nil && len(a.blocks) > 0 {
+			a.batch = w.idx.Prepare(ctx, a.blocks)
+		}
+	}()
+}
+
+// nextBatch returns the batch that follows tip and its preparation: the batch
+// read ahead when it follows tip, or a fresh read. A batch read ahead that
+// failed is read again, since its read raced the commit it followed.
+func (w *Writer) nextBatch(
+	ctx context.Context,
+	tip indexerdb.Tip,
+	throughSlot uint64,
+) ([]models.Block, PreparedBlocks, error) {
+	if a := w.ahead; a != nil {
+		w.ahead = nil
+		<-a.done
+		if a.err == nil && len(a.blocks) > 0 && bytes.Equal(a.after, tip.Hash) {
+			current, err := w.aheadCurrent(ctx, a.blocks, throughSlot)
+			if err != nil {
+				a.close()
+				return nil, nil, err
+			}
+			if current {
+				return a.blocks, a.batch, nil
+			}
+		}
+		a.close()
+	}
+	var blocks []models.Block
+	err := withRegion(ctx, tracing.RegionIndexerReadBlocks, func() error {
+		var err error
+		blocks, err = w.readBlocks(ctx, tip, throughSlot, w.limit, w.reach)
+		return err
+	})
+	if err != nil || len(blocks) == 0 {
+		return nil, nil, err
+	}
+	return blocks, w.idx.Prepare(ctx, blocks), nil
+}
+
+// aheadCurrent reports whether a batch read ahead still belongs to the ledger's
+// chain through throughSlot. A ledger rollback after the read leaves a batch
+// that still links from the committed tip but reaches blocks the ledger
+// abandoned; the batch's links hold, so a canonical last block proves the
+// rest.
+func (w *Writer) aheadCurrent(
+	ctx context.Context,
+	blocks []models.Block,
+	throughSlot uint64,
+) (bool, error) {
+	last := blocks[len(blocks)-1]
+	if last.Slot > throughSlot {
+		return false, nil
+	}
+	return w.src.IsCanonical(ctx, last.Hash)
+}
+
+func (a *readAhead) close() {
+	if a.batch != nil {
+		a.batch.Close()
+	}
+}
+
+// dropAhead discards the batch read ahead, waiting for its read to end.
+func (w *Writer) dropAhead() {
+	if a := w.ahead; a != nil {
+		w.ahead = nil
+		<-a.done
+		a.close()
+	}
+}
+
+// readBlocks reads the batch after tip with a block limit and, for a sparse
+// batch, a reach. A sparse batch that fills its block limit with fewer than
+// w.sparseBytes of content keeps reading, limit blocks at a time, until it has
+// that much content or reach times the limit. The links are checked across
+// the whole batch afterwards, so a chain switch between reads shows as a gap.
 func (w *Writer) readBlocks(
 	ctx context.Context,
 	tip indexerdb.Tip,
 	throughSlot uint64,
+	limit, reach int,
 ) ([]models.Block, error) {
-	blocks, err := w.src.BlocksAfter(ctx, tip, throughSlot, w.limit)
+	blocks, err := w.src.BlocksAfter(ctx, tip, throughSlot, limit)
 	if err != nil || !w.sparse {
 		return blocks, err
 	}
@@ -524,13 +745,13 @@ func (w *Writer) readBlocks(
 	for _, b := range blocks {
 		size += len(b.Cbor)
 	}
-	maxBlocks := w.limit * w.reach
-	for len(blocks) > 0 && len(blocks)%w.limit == 0 &&
+	maxBlocks := limit * reach
+	for len(blocks) > 0 && len(blocks)%limit == 0 &&
 		len(blocks) < maxBlocks && size < w.sparseBytes {
 		last := blocks[len(blocks)-1]
 		more, err := w.src.BlocksAfter(ctx, indexerdb.Tip{
 			Slot: last.Slot, BlockNumber: last.Number, Hash: last.Hash,
-		}, throughSlot, w.limit)
+		}, throughSlot, limit)
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return nil, ctxErr
@@ -545,7 +766,7 @@ func (w *Writer) readBlocks(
 			size += len(b.Cbor)
 		}
 		blocks = append(blocks, more...)
-		if len(more) < w.limit {
+		if len(more) < limit {
 			break
 		}
 	}
@@ -822,10 +1043,52 @@ func withRegion(ctx context.Context, name string, fn func() error) error {
 func (w *Writer) indexBlocks(
 	ctx context.Context,
 	txn *database.Txn,
+	batch PreparedBlocks,
 	blocks []models.Block,
 ) error {
 	defer rtrace.StartRegion(ctx, tracing.RegionIndexerIndexBlocks).End()
-	return w.idx.IndexBlocks(ctx, txn, blocks)
+	return w.idx.IndexBlocks(ctx, txn, batch, blocks)
+}
+
+// precomputeBeforeBoundary finishes the reward round the next boundary
+// applies, one chunk per committed transaction, when blocks cross that
+// boundary. A catch-up batch spans many blocks, so the one chunk each batch
+// computes leaves most of a round to the boundary, and the rollover
+// transaction would write all of it at once: a SQLite WAL cannot be
+// checkpointed past an open transaction, and every page read searches the
+// frames it holds.
+func (w *Writer) precomputeBeforeBoundary(
+	ctx context.Context,
+	blocks []models.Block,
+) error {
+	read := w.store.Database().Transaction(ctx, false)
+	n, err := w.derive.Split(read, blocks)
+	read.Release()
+	if err != nil || n == len(blocks) {
+		return err
+	}
+	// The reward update window is judged by the tip, which is still the
+	// previous batch's last block. The blocks ahead of the boundary are
+	// indexed in the crossing batch's transaction, so judge it by the last
+	// of them, or a batch that passes the window there runs no chunk here.
+	// The crossing batch's BeginBatch clears the tip again.
+	if n > 0 {
+		w.derive.Indexed(blocks[n-1])
+	}
+	for {
+		pending := false
+		txn := w.store.Database().Transaction(ctx, true)
+		err := withRegion(ctx, tracing.RegionIndexerBatch, func() error {
+			return txn.Do(func(txn *database.Txn) error {
+				var err error
+				pending, err = w.precomputeStep(ctx, txn)
+				return err
+			})
+		})
+		if err != nil || !pending {
+			return err
+		}
+	}
 }
 
 // deriveAndIndex indexes blocks, crossing every epoch boundary they contain
@@ -834,8 +1097,12 @@ func (w *Writer) indexBlocks(
 func (w *Writer) deriveAndIndex(
 	ctx context.Context,
 	txn *database.Txn,
+	batch PreparedBlocks,
 	blocks []models.Block,
 ) error {
+	if err := w.derive.BeginBatch(ctx, txn); err != nil {
+		return fmt.Errorf("compact reward credits: %w", err)
+	}
 	rest := blocks
 	for len(rest) > 0 {
 		n, err := w.derive.Split(txn, rest)
@@ -843,11 +1110,27 @@ func (w *Writer) deriveAndIndex(
 			return err
 		}
 		if n > 0 {
-			if err := w.indexBlocks(ctx, txn, rest[:n]); err != nil {
+			if err := w.indexBlocks(ctx, txn, batch, rest[:n]); err != nil {
 				return err
+			}
+			w.derive.Indexed(rest[n-1])
+			// The reward update window is judged by the newest indexed block,
+			// so a segment that first passes the window before its epoch's
+			// boundary still computes a chunk ahead of it.
+			if err := w.derive.PrecomputeRewards(ctx, txn); err != nil {
+				return fmt.Errorf("precompute rewards: %w", err)
 			}
 			rest = rest[n:]
 			continue
+		}
+		if rec, ok := w.idx.(BoundaryDonationRecorder); ok {
+			if ending, ok := w.derive.CurrentEpoch(); ok {
+				if err := rec.RecordBoundaryDonations(
+					ctx, txn, rest[0], ending,
+				); err != nil {
+					return fmt.Errorf("record boundary donations: %w", err)
+				}
+			}
 		}
 		err = withRegion(ctx, tracing.RegionIndexerCopyFacts, func() error {
 			return w.derive.Cross(ctx, txn, rest[0])

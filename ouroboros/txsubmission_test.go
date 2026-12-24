@@ -29,6 +29,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/connmanager"
@@ -39,6 +40,7 @@ import (
 	sdkcardano "github.com/blinklabs-io/dingo/sdk/cardano"
 	"github.com/blinklabs-io/dingo/utxoref"
 	ouroboros "github.com/blinklabs-io/gouroboros"
+	gouroboros_connection "github.com/blinklabs-io/gouroboros/connection"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/protocol/txsubmission"
@@ -897,7 +899,7 @@ func newTxSubmissionTestOuroboros(
 	for _, mutate := range mutateConfig {
 		mutate(&cfg)
 	}
-	m, err := mempool.NewMempool(cfg)
+	m, err := mempool.NewFIFO(cfg)
 	require.NoError(t, err)
 	require.NoError(t, m.Start(t.Context()))
 	t.Cleanup(func() {
@@ -914,7 +916,7 @@ func newTxSubmissionTestOuroboros(
 			Logger: logger,
 		},
 	)
-	setTestMempool(t, o, &mempool.FIFO{Mempool: m})
+	setTestMempool(t, o, m)
 	return o, txsubmissionTestConnId(t)
 }
 
@@ -932,10 +934,10 @@ func txsubmissionTestConnId(t *testing.T) ouroboros.ConnectionId {
 	require.NoError(t, err)
 	remoteAddr, err := net.ResolveTCPAddr("tcp", "127.0.0.1:3002")
 	require.NoError(t, err)
-	return ouroboros.ConnectionId{
-		LocalAddr:  localAddr,
-		RemoteAddr: remoteAddr,
-	}
+	return gouroboros_connection.NewConnectionId(
+		localAddr,
+		remoteAddr,
+	)
 }
 
 func txsubmissionTestHash(idx int) string {
@@ -1296,6 +1298,10 @@ type txSubmissionRelayHarnessOpts struct {
 	// transformReplyB runs after the real callback consumes requested cache
 	// entries, so a wire-order change cannot alter cache lookup semantics.
 	transformReplyB func([]txsubmission.TxBody)
+	// holdRequestTxsB runs when node B receives a body request, before it
+	// answers. The real client refuses to send a reply gouroboros would
+	// reject, so a test blocks here and writes its own reply to the muxer.
+	holdRequestTxsB func([]txsubmission.TxId)
 	// promRegistryA installs protocol metrics on node A, whose
 	// txsubmission server runs the relay pull loop under test.
 	promRegistryA prometheus.Registerer
@@ -1308,9 +1314,21 @@ type txSubmissionRelayHarnessOpts struct {
 	// larger than node A can ever admit at its current capacity.
 	permanentFullBodyA   []byte
 	permanentFullTxSizeA int
+	// onRequestTxIdsB observes every RequestTxIds node A sends to node B,
+	// before node B answers it.
+	onRequestTxIdsB func(blocking bool, ack, req uint16)
 	// onBlockingNextTxB runs when node B's RequestTxIds callback starts a
 	// blocking NextTx on the consumer it found.
 	onBlockingNextTxB func()
+	// connClosedA receives node A's connection-close callback, which carries
+	// the error that ended the session.
+	connClosedA connmanager.ConnectionManagerConnClosedFunc
+	// peerScoreThresholdA lowers node A's peer-score delay threshold.
+	peerScoreThresholdA float64
+	// claimsA installs a claim registry on node A.
+	claimsA *txsubmissionClaims
+	// pollTiersA installs poll tiers on node A.
+	pollTiersA *txsubmissionPollTiers
 }
 
 func newTxSubmissionRelayHarnessWithOpts(
@@ -1349,16 +1367,15 @@ func newTxSubmissionRelayHarnessWithOpts(
 	var (
 		mA           *mempool.Mempool
 		nodeAMempool mempool.Service
-		err          error
 	)
 	if opts.dagA {
 		dag, dagErr := mempool.NewDAG(configA)
 		require.NoError(t, dagErr)
 		mA, nodeAMempool = dag.Mempool, dag
 	} else {
-		mA, err = mempool.NewMempool(configA)
+		fifo, err := mempool.NewFIFO(configA)
 		require.NoError(t, err)
-		nodeAMempool = &mempool.FIFO{Mempool: mA}
+		mA, nodeAMempool = fifo.Mempool, fifo
 	}
 	if opts.batchRequestsA {
 		nodeAMempool = &txsubmissionServiceWithoutHeadroom{
@@ -1378,7 +1395,7 @@ func newTxSubmissionRelayHarnessWithOpts(
 		transientAdmissionA.remaining.Store(opts.pendingStateMovesA)
 		nodeAMempool = transientAdmissionA
 	}
-	mB, err := mempool.NewMempool(mempool.MempoolConfig{
+	mB, err := mempool.NewFIFO(mempool.MempoolConfig{
 		Logger:          logger,
 		EventBus:        busB,
 		PromRegistry:    prometheus.NewRegistry(),
@@ -1388,7 +1405,10 @@ func newTxSubmissionRelayHarnessWithOpts(
 	require.NoError(t, err)
 
 	cmA := connmanager.NewConnectionManager(
-		connmanager.ConnectionManagerConfig{Logger: logger},
+		connmanager.ConnectionManagerConfig{
+			Logger:         logger,
+			ConnClosedFunc: opts.connClosedA,
+		},
 	)
 	cmB := connmanager.NewConnectionManager(
 		connmanager.ConnectionManagerConfig{Logger: logger},
@@ -1401,8 +1421,11 @@ func newTxSubmissionRelayHarnessWithOpts(
 	})
 	setTestMempool(t, nodeA, nodeAMempool)
 	nodeA.txSubmissionRateLimiter = opts.rateLimiterA
+	nodeA.txsubmissionPeerScoreThreshold = opts.peerScoreThresholdA
+	nodeA.txsubmissionClaims = opts.claimsA
+	nodeA.txsubmissionTiers = opts.pollTiersA
 	nodeB := newOuroboros(OuroborosConfig{ConnManager: cmB, Logger: logger})
-	nodeBMempool := mempool.Service(&mempool.FIFO{Mempool: mB})
+	nodeBMempool := mempool.Service(mB)
 	if opts.corruptOfferHash != "" || opts.omitOfferHash != "" ||
 		opts.corruptAllOffers {
 		nodeBMempool = &txsubmissionCorruptingService{
@@ -1423,7 +1446,7 @@ func newTxSubmissionRelayHarnessWithOpts(
 	}
 	setTestMempool(t, nodeB, nodeBMempool)
 	nodeBClientOpts := nodeB.txsubmissionClientConnOpts()
-	if opts.advertiseSizeDelta != 0 {
+	if opts.advertiseSizeDelta != 0 || opts.onRequestTxIdsB != nil {
 		nodeBClientOpts = append(
 			nodeBClientOpts,
 			txsubmission.WithRequestTxIdsFunc(
@@ -1433,6 +1456,9 @@ func newTxSubmissionRelayHarnessWithOpts(
 						blocking bool,
 						ack, req uint16,
 					) ([]txsubmission.TxIdAndSize, error) {
+						if opts.onRequestTxIdsB != nil {
+							opts.onRequestTxIdsB(blocking, ack, req)
+						}
 						ids, err := nodeB.txsubmissionClientRequestTxIds(
 							ctx,
 							blocking,
@@ -1468,6 +1494,21 @@ func newTxSubmissionRelayHarnessWithOpts(
 						opts.transformReplyB(bodies)
 					}
 					return bodies, err
+				}),
+			),
+		)
+	}
+
+	if opts.holdRequestTxsB != nil {
+		nodeBClientOpts = append(
+			nodeBClientOpts,
+			txsubmission.WithRequestTxsFunc(
+				nodeB.instrumentTxsubmissionRequestTxs(func(
+					ctx txsubmission.CallbackContext,
+					ids []txsubmission.TxId,
+				) ([]txsubmission.TxBody, error) {
+					opts.holdRequestTxsB(ids)
+					return nodeB.txsubmissionClientRequestTxs(ctx, ids)
 				}),
 			),
 		)
@@ -1544,7 +1585,7 @@ func newTxSubmissionRelayHarnessWithOpts(
 		cmA:                 cmA,
 		cmB:                 cmB,
 		mA:                  mA,
-		mB:                  mB,
+		mB:                  mB.Mempool,
 		busA:                busA,
 		busB:                busB,
 		transientAdmissionA: transientAdmissionA,
@@ -1624,6 +1665,262 @@ func TestTxSubmissionServerInitRelaysMempoolTransactionEndToEnd(t *testing.T) {
 	relayed := h.mA.Transactions()[0]
 	require.Equal(t, wantTx.Hash().String(), relayed.Hash)
 	require.Equal(t, txBytes, relayed.Cbor)
+}
+
+// txsubmissionRequestRecorder collects what node A asks of node B: each
+// RequestTxIds and the IDs of each RequestTxs.
+type txsubmissionRequestRecorder struct {
+	mu         sync.Mutex
+	idReqs     []txsubmissionIdRequest
+	fetchedIds []txsubmission.TxId
+}
+
+type txsubmissionIdRequest struct {
+	blocking bool
+	ack, req uint16
+}
+
+func (r *txsubmissionRequestRecorder) recordIds(
+	blocking bool,
+	ack, req uint16,
+) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.idReqs = append(r.idReqs, txsubmissionIdRequest{blocking, ack, req})
+}
+
+func (r *txsubmissionRequestRecorder) recordFetch(ids []txsubmission.TxId) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.fetchedIds = append(r.fetchedIds, ids...)
+}
+
+func (r *txsubmissionRequestRecorder) idRequests() []txsubmissionIdRequest {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.idReqs)
+}
+
+func (r *txsubmissionRequestRecorder) fetched() []txsubmission.TxId {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.fetchedIds)
+}
+
+// TestTxSubmissionServerInitBatchesIdRequestsUnderAdmissionLimits offers
+// several transactions to a node whose mempool limits admission. The server
+// must request more than one ID at a time and fetch each offered body once.
+func TestTxSubmissionServerInitBatchesIdRequestsUnderAdmissionLimits(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	fixtures := txsubmissionTestFixtures(t)
+	var rec txsubmissionRequestRecorder
+	h := newTxSubmissionRelayHarnessWithOpts(t, txSubmissionRelayHarnessOpts{
+		onRequestTxIdsB: rec.recordIds,
+		holdRequestTxsB: rec.recordFetch,
+	})
+	defer h.close(t)
+	_, limited := h.nodeA.mempool.(mempool.AdmissionHeadroom)
+	require.True(t, limited, "node A must limit admission")
+
+	addTxSubmissionTestFixtures(t, h.mB, fixtures...)
+	require.NoError(t, h.nodeB.txsubmissionClientStart(h.connB.Id()))
+
+	require.Eventually(
+		t,
+		func() bool { return len(h.mA.Transactions()) == len(fixtures) },
+		5*time.Second,
+		10*time.Millisecond,
+		"expected every offered transaction to be admitted",
+	)
+
+	var maxReq uint16
+	for _, request := range rec.idRequests() {
+		maxReq = max(maxReq, request.req)
+	}
+	require.Greater(
+		t,
+		maxReq,
+		uint16(1),
+		"expected a request for more than one ID at a time",
+	)
+	want := make([]txsubmission.TxId, 0, len(fixtures))
+	for _, fixture := range fixtures {
+		want = append(want, fixture.txId)
+	}
+	require.ElementsMatch(
+		t,
+		want,
+		rec.fetched(),
+		"expected every offered body to be fetched exactly once",
+	)
+}
+
+// TestTxSubmissionServerInitKeepsUnfittingIdUnacknowledged offers two
+// transactions when admission headroom fits only the first. The second ID
+// must stay unacknowledged and unfetched until headroom frees, and only then
+// be fetched and acknowledged.
+func TestTxSubmissionServerInitKeepsUnfittingIdUnacknowledged(t *testing.T) {
+	t.Parallel()
+
+	fixtures := txsubmissionTestFixtures(t)
+	first, second := fixtures[0], fixtures[1]
+	// The limit admits the first transaction and leaves too little headroom
+	// for the second, so the second's ID cannot join the first fetch.
+	limit := max(
+		txsubmissionRetainedSize(t, first.body),
+		txsubmissionRetainedSize(t, second.body),
+	)
+	require.GreaterOrEqual(
+		t,
+		limit,
+		int64(len(first.body))+int64(txsubmissionMaxSizeDiscrepancy),
+	)
+	require.Less(
+		t,
+		limit-txsubmissionRetainedSize(t, first.body),
+		int64(len(second.body))+int64(txsubmissionMaxSizeDiscrepancy),
+	)
+	capacity := limit
+	for int64(float64(capacity)*mempool.DefaultRejectionWatermark) < limit {
+		capacity++
+	}
+	var rec txsubmissionRequestRecorder
+	h := newTxSubmissionRelayHarnessWithOpts(t, txSubmissionRelayHarnessOpts{
+		capacityA:       capacity,
+		dagA:            true,
+		onRequestTxIdsB: rec.recordIds,
+		holdRequestTxsB: rec.recordFetch,
+	})
+	defer h.close(t)
+	require.Less(
+		t,
+		h.mA.MaxAdmissionHeadroomBytes(),
+		limit+int64(len(second.body))+int64(txsubmissionMaxSizeDiscrepancy),
+	)
+
+	addTxSubmissionTestFixtures(t, h.mB, first, second)
+	require.NoError(t, h.nodeB.txsubmissionClientStart(h.connB.Id()))
+
+	require.Eventually(
+		t,
+		func() bool {
+			_, ok := h.mA.GetTransaction(first.hash)
+			return ok
+		},
+		5*time.Second,
+		10*time.Millisecond,
+		"expected the fitting transaction to be admitted",
+	)
+	require.Never(t, func() bool {
+		_, ok := h.mA.GetTransaction(second.hash)
+		return ok
+	}, 200*time.Millisecond, 10*time.Millisecond)
+	requests := rec.idRequests()
+	require.Len(t, requests, 1, "the unfetched ID must not be acknowledged")
+	require.Greater(
+		t,
+		requests[0].req,
+		uint16(1),
+		"both IDs must have been offered together",
+	)
+	require.Equal(t, []txsubmission.TxId{first.txId}, rec.fetched())
+
+	h.mA.RemoveTxsByHash([]string{first.hash})
+	require.Eventually(
+		t,
+		func() bool {
+			_, ok := h.mA.GetTransaction(second.hash)
+			return ok
+		},
+		5*time.Second,
+		10*time.Millisecond,
+		"expected the held-back ID to be fetched once headroom frees",
+	)
+	require.Equal(
+		t,
+		[]txsubmission.TxId{first.txId, second.txId},
+		rec.fetched(),
+	)
+	// The loop waits for headroom before asking for more IDs.
+	h.mA.RemoveTxsByHash([]string{second.hash})
+	require.Eventually(
+		t,
+		func() bool {
+			requests := rec.idRequests()
+			last := requests[len(requests)-1]
+			return len(requests) > 1 && last.blocking && last.ack == 2
+		},
+		5*time.Second,
+		10*time.Millisecond,
+		"expected both fetched IDs to be acknowledged together",
+	)
+}
+
+// TestTxSubmissionServerInitAcknowledgesRejectedOversizedId offers an ID whose
+// advertised size can never fit admission headroom ahead of one that fits.
+// The oversized ID is rejected without being fetched, and the next request
+// must acknowledge it along with the fetched one; a blocking request that
+// leaves it unacknowledged is refused and ends intake.
+func TestTxSubmissionServerInitAcknowledgesRejectedOversizedId(t *testing.T) {
+	t.Parallel()
+
+	fixtures := txsubmissionTestFixtures(t)
+	slices.SortFunc(fixtures, func(a, b txsubmissionTestFixture) int {
+		return len(b.body) - len(a.body)
+	})
+	big, small := fixtures[0], fixtures[len(fixtures)-1]
+	limit := max(
+		txsubmissionRetainedSize(t, small.body),
+		int64(len(small.body))+int64(txsubmissionMaxSizeDiscrepancy),
+	)
+	capacity := limit
+	for int64(float64(capacity)*mempool.DefaultRejectionWatermark) < limit {
+		capacity++
+	}
+	var rec txsubmissionRequestRecorder
+	h := newTxSubmissionRelayHarnessWithOpts(t, txSubmissionRelayHarnessOpts{
+		capacityA:       capacity,
+		dagA:            true,
+		onRequestTxIdsB: rec.recordIds,
+		holdRequestTxsB: rec.recordFetch,
+	})
+	defer h.close(t)
+	require.Greater(
+		t,
+		int64(len(big.body))+int64(txsubmissionMaxSizeDiscrepancy),
+		h.mA.MaxAdmissionHeadroomBytes(),
+		"the oversized ID must never fit admission headroom",
+	)
+
+	addTxSubmissionTestFixtures(t, h.mB, big, small)
+	require.NoError(t, h.nodeB.txsubmissionClientStart(h.connB.Id()))
+
+	require.Eventually(
+		t,
+		func() bool {
+			_, ok := h.mA.GetTransaction(small.hash)
+			return ok
+		},
+		5*time.Second,
+		10*time.Millisecond,
+		"expected the fitting transaction to be admitted",
+	)
+	require.Equal(t, []txsubmission.TxId{small.txId}, rec.fetched())
+	h.mA.RemoveTxsByHash([]string{small.hash})
+	require.Eventually(
+		t,
+		func() bool {
+			requests := rec.idRequests()
+			last := requests[len(requests)-1]
+			return len(requests) > 1 && last.blocking && last.ack == 2
+		},
+		5*time.Second,
+		10*time.Millisecond,
+		"expected the rejected and fetched IDs to be acknowledged together",
+	)
 }
 
 func TestTxSubmissionServerInitRetainsMovedAdmissionSnapshot(t *testing.T) {
@@ -2788,56 +3085,39 @@ func TestTxSubmissionRetainsOfferUntilRateLimitRefills(t *testing.T) {
 	for _, batchRequests := range []bool{false, true} {
 		t.Run(fmt.Sprintf("batched=%t", batchRequests), func(t *testing.T) {
 			t.Parallel()
-			fixtures := txsubmissionTestFixtures(t)[:2]
-			limiter := newTxSubmissionRateLimiter(1, 1)
-			frozen := time.Now()
-			var elapsed atomic.Int64
-			var calls atomic.Int32
-			deniedAfterBackoff := make(chan struct{})
-			// Freeze time through the denied retry so advancing to another offer
-			// cannot recover this transaction when tokens become available.
-			limiter.nowFunc = func() time.Time {
-				now := frozen.Add(time.Duration(elapsed.Load()))
-				if calls.Add(1) == 4 {
-					close(deniedAfterBackoff)
-				}
-				return now
-			}
-			h := newTxSubmissionRelayHarnessWithOpts(
-				t,
-				txSubmissionRelayHarnessOpts{
-					rateLimiterA:   limiter,
-					batchRequestsA: batchRequests,
-				},
-			)
-			defer h.close(t)
-			for _, fixture := range fixtures {
-				require.NoError(
+			synctest.Test(t, func(t *testing.T) {
+				fixtures := txsubmissionTestFixtures(t)[:2]
+				limiter := newTxSubmissionRateLimiter(1, 1)
+				h := newTxSubmissionRelayHarnessWithOpts(
 					t,
-					h.mB.AddTransaction(
-						context.Background(),
-						txsubmissionRelayTestEraId,
-						fixture.body,
-					),
+					txSubmissionRelayHarnessOpts{
+						rateLimiterA:   limiter,
+						batchRequestsA: batchRequests,
+					},
 				)
-			}
-			require.NoError(t, h.nodeB.txsubmissionClientStart(h.connB.Id()))
-			select {
-			case <-deniedAfterBackoff:
-			case <-time.After(5 * time.Second):
-				t.Fatal("second offer never reached its denied retry")
-			}
-			elapsed.Store(int64(10 * time.Second))
-			require.Eventually(
-				t,
-				func() bool {
-					_, ok := h.mA.GetTransaction(fixtures[1].hash)
-					return ok
-				},
-				3*time.Second,
-				10*time.Millisecond,
-				"rate-limited offer must survive until it can be fetched",
-			)
+				defer h.close(t)
+				for _, fixture := range fixtures {
+					require.NoError(
+						t,
+						h.mB.AddTransaction(t.Context(), txsubmissionRelayTestEraId, fixture.body),
+					)
+				}
+				require.NoError(t, h.nodeB.txsubmissionClientStart(h.connB.Id()))
+				synctest.Wait()
+				_, received := h.mA.GetTransaction(fixtures[0].hash)
+				require.True(t, received, "the first offer uses the burst token")
+
+				// Even the second attempt happens before the one-second refill.
+				time.Sleep(txsubmissionBackoffDuration(1))
+				synctest.Wait()
+				_, received = h.mA.GetTransaction(fixtures[1].hash)
+				require.False(t, received, "the second offer must wait for its token")
+
+				time.Sleep(time.Second)
+				synctest.Wait()
+				_, received = h.mA.GetTransaction(fixtures[1].hash)
+				require.True(t, received, "the rate-limited offer survives until its body can be fetched")
+			})
 		})
 	}
 }

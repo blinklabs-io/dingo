@@ -86,8 +86,8 @@ func requireIdentityBackfillBoundsBatches(
 		)
 		exec(
 			`INSERT INTO utxo (transaction_id, tx_id, output_idx,
-    credential_tag, added_slot, deleted_slot, amount)
-SELECT id, hash, 0, 0, slot, 0, '1' FROM `+table+` WHERE hash = ?`,
+    credential_tag, added_slot, amount)
+SELECT id, hash, 0, 0, slot, '1' FROM `+table+` WHERE hash = ?`,
 			hash,
 		)
 	}
@@ -96,7 +96,7 @@ SELECT id, hash, 0, 0, slot, 0, '1' FROM `+table+` WHERE hash = ?`,
 	for i := range 3 {
 		exec(
 			`INSERT INTO utxo (tx_id, output_idx, credential_tag, added_slot,
-    deleted_slot, amount) VALUES (?, ?, 0, 1, 0, '1')`,
+    amount) VALUES (?, ?, 0, 1, '1')`,
 			bytes32(0xa1), i,
 		)
 	}

@@ -41,10 +41,11 @@ type AssetHolderQuery struct {
 	Offset     int
 }
 
-// AssetHolder is one metadata-aggregated live holder.
+// AssetHolder is one metadata-aggregated live holder. Quantity is the sum of
+// the holder's live holdings, which can exceed 64 bits; it is never nil.
 type AssetHolder struct {
 	Address  []byte
-	Quantity uint64
+	Quantity *big.Int
 }
 
 // AssetMintBurn records a single asset mint or burn event: one row per
@@ -96,7 +97,10 @@ func ConvertMintToAssetMintBurnModels(
 			rows = append(rows, AssetMintBurn{
 				TxHash:   append([]byte(nil), txHash...),
 				PolicyId: policyIdBytes,
-				Name:     append([]byte(nil), assetNameBytes...),
+				// Copying onto a nil slice would turn the empty asset name
+				// into nil, which a driver binds as NULL: the row would
+				// escape its unique key and every name = ? lookup.
+				Name:     append([]byte{}, assetNameBytes...),
 				Slot:     slot,
 				Quantity: amount.String(),
 				TxIndex:  txIndex,

@@ -296,6 +296,7 @@ func TestChunkedRewardPrecomputeDeclinesNegativeLeaderReward(t *testing.T) {
 	ls, db, _ := seedNegativeLeaderRewardRound(t, false)
 	handled, err := ls.runChunkedStakeRewardPrecomputeRound(
 		negativeLeaderNewEpoch, 300, negativeLeaderBoundarySlot,
+		ls.rewardInputVersion(),
 	)
 	require.NoError(t, err)
 	require.False(t, handled)
@@ -383,7 +384,7 @@ func TestSuppressBootstrapStakeRewardsClearsNegativeLeaderRewards(t *testing.T) 
 		UnspendableDeficit: 20,
 	}
 	epochengine.SuppressBootstrapStakeRewards(result)
-	require.NoError(t, result.NegativeLeaderRewardError())
+	require.NoError(t, rewards.NegativeLeaderRewardError(result.NegativeLeaderRewards))
 	require.Zero(t, result.UnspendableDeficit)
 	require.Equal(t, uint64(1_000), result.Undistributed)
 }

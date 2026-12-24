@@ -70,15 +70,19 @@ func TestOffchainDiscoveryRereadsInPlaceDrepAnchor(t *testing.T) {
 	require.Equal(t, 1, created)
 }
 
-// TestOffchainDiscoveryPageBoundAndCursor pins the per-pass page bound of 64
-// rows per source, the persisted keyset cursor, and its wrap at table end.
-func TestOffchainDiscoveryPageBoundAndCursor(t *testing.T) {
+// TestOffchainDiscoveryDrainsAppendedRowsAndPagesRescan pins that one pass
+// discovers every appended row, more than a 64-row page, through the forward
+// cursor, while the in-place rescan still reads one 64-row page per pass and
+// wraps at the table end.
+func TestOffchainDiscoveryDrainsAppendedRowsAndPagesRescan(t *testing.T) {
 	t.Parallel()
 	store, _ := newSharedSQLStore(t)
 
 	now := time.Date(2026, 7, 29, 12, 0, 0, 0, time.UTC)
-	const total = 70
+	const total = 150
 	const cursorKey = "offchain-metadata-discovery:" +
+		models.OffchainMetadataSourceDrep
+	const highWaterKey = "offchain-metadata-discovery-high-water:" +
 		models.OffchainMetadataSourceDrep
 	for i := range total {
 		credential := bytes.Repeat([]byte{byte(i + 1)}, 32)
@@ -92,18 +96,26 @@ func TestOffchainDiscoveryPageBoundAndCursor(t *testing.T) {
 
 	created, err := store.EnsureOffchainMetadataPointers(t.Context(), now, nil)
 	require.NoError(t, err)
-	require.Equal(t, 64, created)
+	require.Equal(t, total, created, "one pass discovers every appended row")
+	highWater, err := store.GetSyncState(highWaterKey, nil)
+	require.NoError(t, err)
+	require.Equal(t, fmt.Sprint(total), highWater)
 	cursor, err := store.GetSyncState(cursorKey, nil)
 	require.NoError(t, err)
-	require.NotEqual(t, "", cursor)
-	require.NotEqual(t, "0", cursor)
+	require.Equal(t, "64", cursor, "the rescan reads one page per pass")
 
 	created, err = store.EnsureOffchainMetadataPointers(t.Context(), now, nil)
 	require.NoError(t, err)
-	require.Equal(t, total-64, created)
+	require.Zero(t, created)
 	cursor, err = store.GetSyncState(cursorKey, nil)
 	require.NoError(t, err)
-	require.Equal(t, "0", cursor)
+	require.Equal(t, "128", cursor)
+
+	_, err = store.EnsureOffchainMetadataPointers(t.Context(), now, nil)
+	require.NoError(t, err)
+	cursor, err = store.GetSyncState(cursorKey, nil)
+	require.NoError(t, err)
+	require.Equal(t, "0", cursor, "the rescan wraps at the table end")
 }
 
 // TestOffchainDiscoveryFindsAppendAfterWrap pins that a row appended after the
@@ -195,4 +207,50 @@ func TestOffchainDiscoverySkipsNullAnchorRow(t *testing.T) {
 	created, err = store.EnsureOffchainMetadataPointers(t.Context(), now, nil)
 	require.NoError(t, err)
 	require.Equal(t, 0, created)
+}
+
+// TestOffchainFetchBatchLeaseRunsFromClaim pins that a claim made after the
+// due cutoff is leased from the claim time: a long fetch pass reuses its
+// start time as the cutoff, and a lease measured from that cutoff would
+// already have expired when the row was claimed.
+func TestOffchainFetchBatchLeaseRunsFromClaim(t *testing.T) {
+	t.Parallel()
+	store, _ := newSharedSQLStore(t)
+
+	cutoff := time.Now().Add(-2 * time.Hour)
+	credential := bytes.Repeat([]byte{0x21}, 32)
+	hash := bytes.Repeat([]byte{0x22}, 32)
+	require.NoError(t, store.SetDrep(
+		0,
+		credential,
+		10,
+		"https://metadata.example.test/drep-lease.json",
+		hash,
+		true,
+		nil,
+	))
+	_, err := store.EnsureOffchainMetadataPointers(
+		t.Context(),
+		cutoff.Add(-time.Minute),
+		nil,
+	)
+	require.NoError(t, err)
+
+	claimStart := time.Now()
+	batch, err := store.GetOffchainMetadataFetchBatch(t.Context(), 10, cutoff, nil)
+	require.NoError(t, err)
+	require.Len(t, batch, 1)
+	require.NotNil(t, batch[0].NextFetchAfter)
+	require.True(t, batch[0].NextFetchAfter.After(claimStart))
+
+	doc, err := store.GetOffchainMetadata(
+		models.OffchainMetadataSourceDrep,
+		"https://metadata.example.test/drep-lease.json",
+		hash,
+		nil,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, doc)
+	require.NotNil(t, doc.NextFetchAfter)
+	require.True(t, doc.NextFetchAfter.After(claimStart))
 }

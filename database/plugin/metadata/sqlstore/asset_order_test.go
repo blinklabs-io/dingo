@@ -121,6 +121,15 @@ func testListMintedAssetsPastSlotFoldLimit(t *testing.T, store *Store) {
 	p1, p2 := assetPolicy(0x01), assetPolicy(0x02)
 	insert := func(txHash, policy []byte, slot uint64, txIndex uint32) {
 		insertMintBurnEvent(t, store, txHash, policy, []byte("a"), slot, txIndex, "1")
+		db, ctx, err := store.dbFromTxn(nil)
+		require.NoError(t, err)
+		require.NoError(t, store.recordMintedAssets(
+			ctx, db,
+			[][]any{{
+				int64(0), policy, []byte("a"), slot, "1", txIndex,
+			}},
+			store.dialect.ParameterLimit(),
+		))
 	}
 	insert(credentialHash(0x31), p2, slot, 1)
 	insert(credentialHash(0x32), p1, slot, 2)

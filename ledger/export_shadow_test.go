@@ -249,13 +249,17 @@ func RunLedgerDBScenarioForTest(
 // lsqReplyUtxos unpacks a GetUTxOByAddress or GetUTxOByTxIn reply into its
 // outputs, each CBOR-encoded.
 func lsqReplyUtxos(res any) ([]models.Utxo, error) {
-	m := res.([]any)[0].(map[olocalstatequery.UtxoId]gledger.TransactionOutput)
+	// The reply's UTxO map is raw CBOR with the ledger's map header.
+	enc, err := cbor.Encode(res.([]any)[0])
+	if err != nil {
+		return nil, err
+	}
+	var m map[olocalstatequery.UtxoId]cbor.RawMessage
+	if _, err := cbor.Decode(enc, &m); err != nil {
+		return nil, err
+	}
 	ret := make([]models.Utxo, 0, len(m))
-	for id, out := range m {
-		c, err := cbor.Encode(out)
-		if err != nil {
-			return nil, err
-		}
+	for id, c := range m {
 		ret = append(ret, models.Utxo{
 			TxId: id.Hash.Bytes(), OutputIdx: uint32(id.Idx), Cbor: c, //nolint:gosec // an output index
 		})
@@ -1448,7 +1452,9 @@ func NewSeededBoundaryEpochStateScenarioForTest(
 			}
 			ldb := h.ls.LedgerDB()
 			txn := ldb.Begin(t.Context(), true)
-			require.NoError(t, h.mgr.DeferEpochBoundaryCapture(txn, evt))
+			deferred, err := h.mgr.DeferEpochBoundaryCapture(txn, evt)
+			require.NoError(t, err)
+			require.True(t, deferred)
 			txn.Release()
 			h.applyBoundary()
 			txn = ldb.Begin(t.Context(), false)
@@ -1545,7 +1551,7 @@ func NewSeededBoundaryEpochStateScenarioForTest(
 			defer txn.Release()
 			require.NoError(
 				t,
-				h.ls.foldRewardCreditsForWithdrawals(t.Context(), tx, txn),
+				h.ls.foldRewardCreditsForWithdrawals(t.Context(), tx, 0, txn),
 			)
 			require.NoError(t, txn.Commit())
 		},
@@ -1863,7 +1869,7 @@ func NewSeededBoundaryEpochStateScenarioForTest(
 			txn = ldb.Begin(t.Context(), true)
 			defer txn.Release()
 			require.NoError(t, h.ls.engine().ApplyPoolReapRefunds(
-				t.Context(), txn, epoch, boundarySlot,
+				t.Context(), txn, epoch, boundarySlot, eras.ConwayEraDesc.Id,
 			))
 			require.NoError(t, txn.Commit())
 			out.SetFailed = h.ls.utxoSetFailed.Load()
@@ -3770,6 +3776,15 @@ func renderEpochRows(t *testing.T, ldb ledgerdb.LedgerDB) []string {
 		))
 		hi = max(hi, e.EpochId)
 		eraIDs[e.EraId] = true
+	}
+	newest, err := ldb.GetLatestEpoch(nil)
+	require.NoError(t, err)
+	if len(epochs) == 0 {
+		require.Nil(t, newest)
+	} else {
+		require.NotNil(t, newest)
+		require.Equal(t, epochs[len(epochs)-1], *newest)
+		out = append(out, fmt.Sprintf("newest %d", newest.EpochId))
 	}
 	for _, era := range slices.Sorted(maps.Keys(eraIDs)) {
 		inEra, err := ldb.GetEpochsByEra(era, nil)

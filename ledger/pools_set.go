@@ -18,11 +18,13 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"slices"
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/models"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	gdijkstra "github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 )
 
@@ -79,6 +81,7 @@ func CleanPoolRegistration(
 		RewardAccount:              r.RewardAccount,
 		RewardAccountCredentialTag: r.RewardAccountCredentialTag,
 		MetadataHash:               r.MetadataHash,
+		MetadataPresent:            r.MetadataPresent,
 		LeiosKeyPublic:             r.LeiosKeyPublic,
 		LeiosKeyPossessionProof:    r.LeiosKeyPossessionProof,
 		LeiosKeyRegistrationEpoch:  r.LeiosKeyRegistrationEpoch,
@@ -97,7 +100,8 @@ func CleanPoolRegistration(
 	for _, rl := range r.Relays {
 		c.Relays = append(c.Relays, models.PoolRegistrationRelay{
 			Ipv4: rl.Ipv4, Ipv6: rl.Ipv6, Type: rl.Type,
-			Hostname: rl.Hostname, Port: rl.Port,
+			PortPresent: rl.PortPresent,
+			Hostname:    rl.Hostname, Port: rl.Port,
 		})
 	}
 	return &c
@@ -265,9 +269,10 @@ func (ls *LedgerState) stagePoolCertificate(
 // registered pool's new parameters are adopted at the next boundary against
 // the key in effect, never against parameters still waiting: the same key and
 // possession proof keep its epoch, unknown included, and any other key is
-// registered in the epoch after the transaction's. The epoch stays unset when
-// the epoch history does not cover effective, the slot the transaction
-// executed in.
+// registered in the epoch after the transaction's. In Dijkstra, POOLUPDATE
+// dates a rotated key from its first Mark snapshot, one epoch later still.
+// The epoch stays unset when the epoch history does not cover effective,
+// the slot the transaction executed in.
 func (ls *LedgerState) stampLeiosKeyRegistration(
 	txn ledgerdb.Txn,
 	reg *models.PoolRegistration,
@@ -303,6 +308,9 @@ func (ls *LedgerState) stampLeiosKeyRegistration(
 	epoch := current.EpochId
 	if prev != nil {
 		epoch++
+		if current.EraId >= gdijkstra.EraIdDijkstra {
+			epoch++
+		}
 	}
 	reg.LeiosKeyRegistrationEpoch = &epoch
 	return nil
@@ -418,6 +426,7 @@ func samePoolRegistration(a, b *models.PoolRegistration) bool {
 		!bytes.Equal(a.RewardAccount, b.RewardAccount) ||
 		a.RewardAccountCredentialTag != b.RewardAccountCredentialTag ||
 		a.MetadataUrl != b.MetadataUrl || !bytes.Equal(a.MetadataHash, b.MetadataHash) ||
+		a.HasMetadata() != b.HasMetadata() ||
 		len(a.Owners) != len(b.Owners) {
 		return false
 	}
@@ -450,6 +459,22 @@ func (s stagingLedgerDB) GetPoolRegistrationsEffectiveForEpoch(
 	return setPoolRead(s, txn, func(b *poolBook) ([]models.PoolRegistration, error) {
 		return b.effective(
 			poolKeyHashes, epochStartSlot, endedEpoch, snapshotSlot,
+			math.MaxUint64,
+		)
+	})
+}
+
+func (s stagingLedgerDB) GetPoolRegistrationsAppliedEffectiveForEpoch(
+	poolKeyHashes []lcommon.PoolKeyHash,
+	epochStartSlot uint64,
+	endedEpoch uint64,
+	snapshotSlot uint64,
+	txn ledgerdb.Txn,
+) ([]models.PoolRegistration, error) {
+	return setPoolRead(s, txn, func(b *poolBook) ([]models.PoolRegistration, error) {
+		return b.effective(
+			poolKeyHashes, epochStartSlot, endedEpoch, snapshotSlot,
+			snapshotSlot,
 		)
 	})
 }

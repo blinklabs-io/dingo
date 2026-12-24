@@ -34,7 +34,7 @@ var ungatedSegments = map[string]bool{
 var (
 	currentSegments = map[string]bool{
 		"accounts": true, "addresses": true, "assets": true,
-		"pools": true, "governance": true, "network": true,
+		"pools": true, "governance": true, "network": true, "swaps": true,
 	}
 	historySegments = map[string]bool{
 		"epochs": true, "blocks": true, "txs": true,

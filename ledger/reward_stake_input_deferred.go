@@ -32,11 +32,11 @@ func (ls *LedgerState) takeDeferredRewardStakeInputs(
 	if hook == nil {
 		return nil
 	}
-	_, _, inputs, ok := hook(txn)
+	write, ok := hook(txn)
 	if !ok {
 		return nil
 	}
-	return ls.ledgerDB().SaveRewardStakeInputs(inputs, txn)
+	return write(txn)
 }
 
 // RewardStakeInputsPendingState returns the pending record in the encoding
@@ -48,7 +48,9 @@ func (ls *LedgerState) RewardStakeInputsPendingState() (string, error) {
 
 // completePendingRewardStakeInputs runs EnsureRewardStakeInputsReady for the
 // snapshot a round reads in its own write transaction, so a background
-// precompute can rebuild rows its read-only resolution cannot.
+// precompute can rebuild rows its read-only resolution cannot. A boundary
+// or rollback already in progress takes precedence over this background
+// writer.
 func (ls *LedgerState) completePendingRewardStakeInputs(newEpoch uint64) error {
 	epochs, ok := epochengine.StakeRewardEpochsForApplication(newEpoch)
 	if !ok || epochs.Bootstrap {
@@ -56,7 +58,8 @@ func (ls *LedgerState) completePendingRewardStakeInputs(newEpoch uint64) error {
 	}
 	ls.rewardPrecomputeWriteMu.Lock()
 	defer ls.rewardPrecomputeWriteMu.Unlock()
-	if ls.rewardInputRollbackActive.Load() != 0 {
+	if ls.rewardInputRollbackActive.Load() != 0 ||
+		ls.rewardPrecomputeBoundaryDone != nil {
 		return nil
 	}
 	txn := ls.ledgerDB().Begin(context.Background(), true)

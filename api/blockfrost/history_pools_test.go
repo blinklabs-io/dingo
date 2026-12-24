@@ -20,6 +20,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"strconv"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -178,6 +179,11 @@ func TestNodeAdapterPoolHistory(t *testing.T) {
 		)
 		require.NoError(t, err)
 	}
+	// The fixture's label 0 distribution holds two of poolA's delegators.
+	fx.addStakeInput(t, 0, 0x05, "1")
+	for key := byte(0x06); key < 0x0a; key++ {
+		fx.addStakeInput(t, 1, key, "1")
+	}
 	_, err := fx.raw.Exec(
 		`INSERT INTO pool_stake_snapshot (epoch, snapshot_type, pool_key_hash, total_stake, delegator_count, captured_slot) VALUES (0, 'set', ?, '1', 1, 0)`,
 		fx.poolA,
@@ -188,6 +194,11 @@ func TestNodeAdapterPoolHistory(t *testing.T) {
 		fx.poolA,
 	)
 	require.NoError(t, err)
+	_, err = fx.raw.Exec(
+		`INSERT INTO reward_pool_input (pool_key_hash, epoch, pledge, delegated_stake, owner_stake, cost, margin, delegator_count, captured_slot, boundary_slot) VALUES (?, 0, '0', '700', '0', '2', '1/4', 3, 0, 0)`,
+		fx.poolA,
+	)
+	require.NoError(t, err)
 
 	history, total, err := fx.adapter.PoolHistory(ctx, poolID, PaginationParams{Count: 100, Page: 1, Order: PaginationOrderAsc})
 	require.NoError(t, err)
@@ -195,7 +206,7 @@ func TestNodeAdapterPoolHistory(t *testing.T) {
 	require.Len(t, history, 2)
 	assert.Equal(t, PoolHistoryInfo{
 		Epoch: 1, Blocks: 2, ActiveStake: "700", ActiveSize: 700.0 / 5000.0,
-		DelegatorsCount: 3, Rewards: "40", Fees: "10",
+		DelegatorsCount: 3, Rewards: "50", Fees: "14",
 	}, history[0])
 	assert.Equal(t, PoolHistoryInfo{
 		Epoch: 2, Blocks: 1, ActiveStake: "900", ActiveSize: 900.0 / 9000.0,
@@ -210,6 +221,166 @@ func TestNodeAdapterPoolHistory(t *testing.T) {
 
 	_, _, err = fx.adapter.PoolHistory(ctx, "not-a-pool", PaginationParams{Count: 1, Page: 1})
 	assert.ErrorIs(t, err, ErrInvalidPoolID)
+}
+
+// rewards is every reward the pool credited for the epoch, the leader's
+// included, less what the ledger withheld (unspendable) or never paid
+// (undistributed); fees is the operator's cut of that total under the cost
+// and margin the calculation used, not the ledger leader reward, which also
+// carries the owners' member share.
+func TestNodeAdapterPoolHistoryRewardsIncludeLeaderReward(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	poolID := fx.addPool(t, fx.poolA, nil)
+	fx.addStakeInput(t, 1, 0x06, "700")
+	for _, label := range []uint64{0, 1} {
+		_, err := fx.raw.Exec(
+			`INSERT INTO pool_stake_snapshot (epoch, snapshot_type, pool_key_hash, total_stake, delegator_count, captured_slot) VALUES (?, 'mark', ?, '700', 1, 0)`,
+			label, fx.poolA,
+		)
+		require.NoError(t, err)
+	}
+	for _, row := range []struct {
+		label                                             uint64
+		total, leader, member, undistributed, unspendable string
+		cost, margin                                      string
+	}{
+		// Leader 1002779357 and members 21455024589, of which 1983861 went to
+		// a deregistered credential, plus a 100 lovelace rounding remainder.
+		{0, "22457804046", "1002779357", "21455024589", "100", "1983861", "340000000", "1/100"},
+		// An owner-only pool whose reward does not cover its fixed cost.
+		{1, "300", "300", "0", "0", "0", "340", "1/20"},
+	} {
+		_, err := fx.raw.Exec(
+			`INSERT INTO reward_pool_output (pool_key_hash, epoch, optimal_reward, total_reward, leader_reward, member_reward_total, owner_stake, undistributed, unspendable, captured_slot, boundary_slot) VALUES (?, ?, '0', ?, ?, ?, '0', ?, ?, 0, 0)`,
+			fx.poolA, row.label, row.total, row.leader, row.member,
+			row.undistributed, row.unspendable,
+		)
+		require.NoError(t, err)
+		_, err = fx.raw.Exec(
+			`INSERT INTO reward_pool_input (pool_key_hash, epoch, pledge, delegated_stake, owner_stake, cost, margin, delegator_count, captured_slot, boundary_slot) VALUES (?, ?, '0', '700', '0', ?, ?, 1, 0, 0)`,
+			fx.poolA, row.label, row.cost, row.margin,
+		)
+		require.NoError(t, err)
+	}
+
+	history, _, err := fx.adapter.PoolHistory(
+		context.Background(), poolID,
+		PaginationParams{Count: 100, Page: 1, Order: PaginationOrderAsc},
+	)
+	require.NoError(t, err)
+	require.Len(t, history, 2)
+	assert.Equal(t, "22455820085", history[0].Rewards)
+	assert.Equal(t, "561158200", history[0].Fees)
+	assert.Equal(t, "300", history[1].Rewards)
+	assert.Equal(t, "300", history[1].Fees, "fees never exceed rewards")
+}
+
+// Fees cannot be derived from a calculated reward without the cost and margin
+// it used, so a reward output with no reward input is unretained history, not
+// a zero fee.
+func TestNodeAdapterPoolHistoryRewardsWithoutPoolParameters(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	poolID := fx.addPool(t, fx.poolA, nil)
+	_, err := fx.raw.Exec(
+		`INSERT INTO pool_stake_snapshot (epoch, snapshot_type, pool_key_hash, total_stake, delegator_count, captured_slot) VALUES (0, 'mark', ?, '700', 1, 0)`,
+		fx.poolA,
+	)
+	require.NoError(t, err)
+	_, err = fx.raw.Exec(
+		`INSERT INTO reward_pool_output (pool_key_hash, epoch, optimal_reward, total_reward, leader_reward, member_reward_total, owner_stake, undistributed, unspendable, captured_slot, boundary_slot) VALUES (?, 0, '0', '50', '10', '40', '0', '0', '0', 0, 0)`,
+		fx.poolA,
+	)
+	require.NoError(t, err)
+
+	_, _, err = fx.adapter.PoolHistory(
+		context.Background(), poolID,
+		PaginationParams{Count: 100, Page: 1, Order: PaginationOrderAsc},
+	)
+	assert.ErrorIs(t, err, ErrHistoryNotRetained)
+}
+
+// The current-epoch active stake that /network, /pools/extended and
+// /pools/{id} report must be the distribution /epochs/{current} and the
+// current row of /pools/{id}/history report, not the previous epoch's.
+func TestNodeAdapterCurrentActiveStakeMatchesCurrentEpoch(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	ctx := context.Background()
+	tip := fx.adapter.ledgerState.Tip()
+	startConwayLedgerAtTip(t, fx.adapter, tip.Point.Slot, tip.BlockNumber)
+	poolID := fx.addPool(t, fx.poolA, nil)
+	fx.addStakeInput(t, 1, 0x06, "900")
+	for _, snapshot := range []struct {
+		label uint64
+		stake string
+	}{{0, "700"}, {1, "900"}, {2, "1100"}} {
+		_, err := fx.raw.Exec(
+			`INSERT INTO pool_stake_snapshot (epoch, snapshot_type, pool_key_hash, total_stake, delegator_count, captured_slot) VALUES (?, 'mark', ?, ?, 1, 0)`,
+			snapshot.label,
+			fx.poolA,
+			snapshot.stake,
+		)
+		require.NoError(t, err)
+	}
+
+	current, err := fx.adapter.CurrentEpoch(ctx)
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), current.Epoch)
+	require.NotNil(t, current.ActiveStake)
+	history, _, err := fx.adapter.PoolHistory(
+		ctx,
+		poolID,
+		PaginationParams{Count: 1, Page: 1, Order: PaginationOrderDesc},
+	)
+	require.NoError(t, err)
+	require.Len(t, history, 1)
+	require.Equal(t, current.Epoch, history[0].Epoch)
+
+	network, err := fx.adapter.Network(ctx)
+	require.NoError(t, err)
+	assert.Equal(
+		t,
+		*current.ActiveStake,
+		network.Stake.Active,
+		"/network stake.active",
+	)
+
+	extended, _, err := fx.adapter.PoolsExtended(
+		ctx,
+		PaginationParams{Count: 100, Page: 1},
+	)
+	require.NoError(t, err)
+	var found bool
+	for _, pool := range extended {
+		if pool.PoolID == poolID {
+			found = true
+			assert.Equal(
+				t,
+				history[0].ActiveStake,
+				pool.ActiveStake,
+				"/pools/extended active_stake",
+			)
+		}
+	}
+	assert.True(t, found, "pool listed by /pools/extended")
+
+	detail, err := fx.adapter.PoolDetail(ctx, poolID)
+	require.NoError(t, err)
+	assert.Equal(
+		t,
+		history[0].ActiveStake,
+		detail.ActiveStake,
+		"/pools/{id} active_stake",
+	)
+	assert.InDelta(
+		t,
+		history[0].ActiveSize,
+		detail.ActiveSize,
+		1e-12,
+		"/pools/{id} active_size",
+	)
 }
 
 func TestNodeAdapterPoolDelegatorsAndBlocks(t *testing.T) {
@@ -458,6 +629,19 @@ func TestNodeAdapterPoolsRetiredOrderTiedRetirementsByPool(t *testing.T) {
 	assert.Equal(t, first, page(2, PaginationOrderDesc))
 }
 
+// addStakeInput adds a registered delegation with stake to poolA in the
+// distribution with the given snapshot label.
+func (fx *epochFixture) addStakeInput(
+	t *testing.T, label uint64, key byte, stake string,
+) {
+	t.Helper()
+	_, err := fx.raw.Exec(
+		`INSERT INTO reward_stake_input (pool_key_hash, staking_key, epoch, credential_tag, stake, owner, registered, captured_slot, boundary_slot) VALUES (?, ?, ?, 0, ?, FALSE, TRUE, 0, 0)`,
+		fx.poolA, bytes32of(28, key), label, stake,
+	)
+	require.NoError(t, err)
+}
+
 func (fx *epochFixture) addMarkSnapshot(t *testing.T, label uint64, stake string) {
 	t.Helper()
 	_, err := fx.raw.Exec(
@@ -510,4 +694,195 @@ func TestNodeAdapterPoolHistoryRefusesUnreadySummary(t *testing.T) {
 	require.NoError(t, err)
 	_, _, err = fx.adapter.PoolHistory(context.Background(), poolID, asc)
 	assert.ErrorIs(t, err, ErrHistoryNotRetained, "a missing summary is not a zero total")
+}
+
+// /pools/extended pages in pool_list order, the order of each pool's first
+// registration, not in pool key order. The two preview pools are the first
+// entries of Blockfrost's /pools/extended?count=5&page=3: 7e2af0cc registered
+// before 73af1b47, so it comes first although its key sorts after.
+func TestNodeAdapterPoolsExtendedFollowsPoolListOrder(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	ctx := context.Background()
+	startConwayLedgerAtTip(t, fx.adapter, 172900, 5)
+	var ids []string
+	for i, keyHex := range []string{
+		"7e2af0cc428e5efb73327d0c9c41415db36b9215383c0c5652c40902",
+		"73af1b47ed1724d620dffa5df9cec625f3d4dbb807f899b023f7a740",
+	} {
+		poolKeyHash, err := hex.DecodeString(keyHex)
+		require.NoError(t, err)
+		pool := &models.Pool{
+			PoolKeyHash:   poolKeyHash,
+			VrfKeyHash:    bytes32of(32, 0x77),
+			RewardAccount: bytes32of(28, 0x66),
+		}
+		require.NoError(t, fx.adapter.db().Metadata().ImportPool(
+			pool,
+			&models.PoolRegistration{
+				PoolKeyHash:   poolKeyHash,
+				VrfKeyHash:    pool.VrfKeyHash,
+				RewardAccount: pool.RewardAccount,
+				AddedSlot:     uint64(10 + 10*i),
+			},
+			nil,
+		))
+		id, err := poolIDString(poolKeyHash)
+		require.NoError(t, err)
+		ids = append(ids, id)
+	}
+	require.Equal(
+		t,
+		"pool10c40pnzz3e00kuej05xfcs2ptkekhys48q7qc4jjcsysypj46qv",
+		ids[0],
+	)
+
+	extendedIDs := func(params PaginationParams) []string {
+		t.Helper()
+		pools, total, err := fx.adapter.PoolsExtended(ctx, params)
+		require.NoError(t, err)
+		require.Equal(t, len(ids), total)
+		ret := make([]string, 0, len(pools))
+		for _, pool := range pools {
+			ret = append(ret, pool.PoolID)
+		}
+		return ret
+	}
+	listed, _, err := fx.adapter.PoolsList(
+		ctx, PaginationParams{Count: 100, Page: 1},
+	)
+	require.NoError(t, err)
+	require.Equal(t, ids, listed)
+	require.Equal(t, ids, extendedIDs(PaginationParams{Count: 100, Page: 1}))
+	require.Equal(t, ids[1:], extendedIDs(PaginationParams{Count: 1, Page: 2}))
+	require.Equal(
+		t,
+		[]string{ids[1], ids[0]},
+		extendedIDs(PaginationParams{
+			Count: 100, Page: 1, Order: PaginationOrderDesc,
+		}),
+	)
+}
+
+// /network circulating is Blockfrost's live UTxOs plus unwithdrawn rewards,
+// script-locked outputs included: total less the treasury, the deposits held,
+// the fee pots and the current epoch's pending donations.
+func TestNodeAdapterNetworkCirculatingSupply(t *testing.T) {
+	t.Parallel()
+	const (
+		reserves   = uint64(10_000_000_000_000_000)
+		treasury   = uint64(1_000_000_000_000)
+		keyDeposit = uint64(2_000_000)
+		genesisDep = uint64(3_000_000)
+		poolDep    = uint64(500_000_000)
+		drepDep    = uint64(500_000_000)
+		govDep     = uint64(100_000_000_000)
+		donation   = uint64(3)
+		// Epoch 2 is current. It has collected 7 from a valid transaction
+		// and the 9 collateral of an invalid one whose declared fee, 1000,
+		// is not collected.
+		collected = uint64(7 + 9)
+		// Epoch 1 collected 10, 20 and the invalid transaction's 5.
+		previousFees = uint64(35)
+		// A replayed reward round carried fees into the pot epoch 2's
+		// boundary retained, so it holds more than epoch 1 collected.
+		retainedPot = uint64(500)
+	)
+	for _, tc := range []struct {
+		name     string
+		pots     bool
+		retained uint64
+	}{
+		{"retained pot stored", true, retainedPot},
+		{"no pots row", false, previousFees},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fx := newEpochFixture(t)
+			meta := fx.adapter.db().Metadata()
+			require.NoError(t, meta.SetNetworkState(treasury, reserves, 172800, nil))
+			insertAdapterTransaction(t, fx.raw, &models.Transaction{
+				Hash: fill32(6), Slot: 172860, Valid: false, Fee: 1000,
+				CollateralFee:    9,
+				Outputs:          []models.Utxo{{TxId: fill32(6), Amount: 1}},
+				CollateralReturn: &models.Utxo{TxId: fill32(7), Amount: 1},
+			})
+			if tc.pots {
+				require.NoError(t, meta.SaveRewardAdaPots(&models.RewardAdaPots{
+					Epoch: 2, Treasury: types.Uint64(treasury),
+					Reserves: types.Uint64(reserves), Fees: types.Uint64(retainedPot),
+					CapturedSlot: 172800,
+				}, nil))
+			}
+
+			// One account registered by certificate, one by its genesis
+			// baseline alone.
+			fx.addAccount(t, 0x01)
+			_, err := fx.raw.Exec(
+				`INSERT INTO registration (staking_key, credential_tag, certificate_id, added_slot, deposit_amount) VALUES (?, 0, 0, 10, ?)`,
+				bytes32of(28, 0x01), keyDeposit,
+			)
+			require.NoError(t, err)
+			fx.addAccount(t, 0x02)
+			_, err = fx.raw.Exec(
+				`INSERT INTO account_import_baseline (credential_tag, staking_key, drep_type, active, added_slot, deposit_amount) VALUES (0, ?, 0, TRUE, 0, ?)`,
+				bytes32of(28, 0x02), genesisDep,
+			)
+			require.NoError(t, err)
+			fx.addPool(t, fx.poolA, nil)
+			_, err = fx.raw.Exec(
+				`UPDATE pool_registration SET deposit_held = ? WHERE pool_key_hash = ?`,
+				poolDep, fx.poolA,
+			)
+			require.NoError(t, err)
+			require.NoError(t, meta.CreateDrep(nil, &models.Drep{
+				Credential: bytes32of(28, 0xd1), Active: true, AddedSlot: 100,
+			}))
+			fx.addDRepCert(t, "registration_drep", "drep_credential", 0xe1, 100, drepDep)
+			require.NoError(t, meta.SetGovernanceProposal(&models.GovernanceProposal{
+				TxHash:        fill32(0x9a),
+				ActionType:    6,
+				ExpiresEpoch:  10,
+				Deposit:       govDep,
+				AnchorHash:    fill32(0x9b),
+				ReturnAddress: append([]byte{0xe0}, bytes32of(28, 0x01)...),
+				GovActionCbor: []byte{0x81, 0x06},
+				AddedSlot:     100,
+			}, nil))
+			require.NoError(t, meta.AddNetworkDonation(172850, 2, donation, nil))
+
+			network, err := fx.adapter.Network(context.Background())
+			require.NoError(t, err)
+			total := uint64(45_000_000_000_000_000) - reserves
+			assert.Equal(t, strconv.FormatUint(total, 10), network.Supply.Total)
+			want := total - treasury - keyDeposit - genesisDep - poolDep -
+				drepDep - govDep - tc.retained - collected - donation
+			assert.Equal(t, strconv.FormatUint(want, 10), network.Supply.Circulating)
+		})
+	}
+}
+
+// Blockfrost counts a pool's delegators in an epoch from that epoch's stake
+// distribution (db-sync's epoch_stake), which holds only delegations with
+// stake. The snapshot's own count also covers delegators holding nothing,
+// since the ledger keeps a pool delegated only by them at zero stake.
+func TestNodeAdapterPoolHistoryDelegatorsHoldStake(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	poolID := fx.addPool(t, fx.poolA, nil)
+	// Label 0 has two registered delegations with stake to poolA in the
+	// fixture's distribution; the snapshot counted five delegators.
+	_, err := fx.raw.Exec(
+		`INSERT INTO pool_stake_snapshot (epoch, snapshot_type, pool_key_hash, total_stake, delegator_count, captured_slot) VALUES (0, 'mark', ?, '900', 5, 0)`,
+		fx.poolA,
+	)
+	require.NoError(t, err)
+
+	history, _, err := fx.adapter.PoolHistory(
+		t.Context(), poolID,
+		PaginationParams{Count: 1, Page: 1, Order: PaginationOrderAsc},
+	)
+	require.NoError(t, err)
+	require.Len(t, history, 1)
+	assert.Equal(t, uint64(2), history[0].DelegatorsCount)
 }

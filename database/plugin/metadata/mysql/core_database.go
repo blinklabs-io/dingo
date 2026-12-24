@@ -25,10 +25,35 @@ import (
 	mysqldriver "github.com/go-sql-driver/mysql"
 )
 
-func coreDSN(dsn string) (string, string, error) {
+// dsnParseError reports a DSN the MySQL driver rejected without the
+// driver's message. The driver splits the database name off at the last '/'
+// and the parameters at the '?' after it, so an unencoded '/' in a password
+// moves the rest of the password into a database name or parameter value,
+// which the driver quotes when it rejects it. errors.Is and errors.As still
+// reach the driver's error.
+type dsnParseError struct {
+	err error
+}
+
+func (e *dsnParseError) Error() string {
+	return "parse MySQL DSN: the driver rejected the connection string"
+}
+
+func (e *dsnParseError) Unwrap() error { return e.err }
+
+// parseDSN parses dsn with the MySQL driver. Its error never quotes dsn.
+func parseDSN(dsn string) (*mysqldriver.Config, error) {
 	parsed, err := mysqldriver.ParseDSN(dsn)
 	if err != nil {
-		return "", "", fmt.Errorf("parse MySQL DSN: %w", err)
+		return nil, &dsnParseError{err: err}
+	}
+	return parsed, nil
+}
+
+func coreDSN(dsn string) (string, string, error) {
+	parsed, err := parseDSN(dsn)
+	if err != nil {
+		return "", "", err
 	}
 	if parsed.DBName == "" {
 		return "", "", errors.New(
@@ -36,6 +61,24 @@ func coreDSN(dsn string) (string, string, error) {
 		)
 	}
 	parsed.DBName = metadata.CoreNamespaceName(parsed.DBName, "")
+	return parsed.FormatDSN(), parsed.DBName, nil
+}
+
+func indexerProfileDSN(dsn, profile string) (string, string, error) {
+	parsed, err := parseDSN(dsn)
+	if err != nil {
+		return "", "", err
+	}
+	if parsed.DBName == "" {
+		return "", "", errors.New(
+			"the configured MySQL DSN must name its database before an IndexerDB profile database can be selected",
+		)
+	}
+	parsed.DBName = metadata.IndexerProfileNamespaceName(
+		parsed.DBName,
+		"",
+		profile,
+	)
 	return parsed.FormatDSN(), parsed.DBName, nil
 }
 
@@ -67,12 +110,14 @@ func describeCorePrivilegeError(err error, user, database string) error {
 			if refused.Number == 1045 {
 				return fmt.Errorf(
 					"authenticate MySQL user %q: check the configured credentials: %w",
-					user, err,
+					user,
+					err,
 				)
 			}
 			return fmt.Errorf(
 				"prepare the MySQL consensus database %q: user %q lacks a privilege on it; run GRANT ALL PRIVILEGES ON %s.* TO %s and restart, the API database is unchanged: %w",
-				database, user,
+				database,
+				user,
 				"`"+strings.ReplaceAll(database, "`", "``")+"`",
 				quoteMySQLUser(user),
 				err,

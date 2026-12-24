@@ -138,18 +138,29 @@ func readSCLS(t *testing.T, path string) ([]scls.Entry, *scls.Manifest) {
 	return entries, r.Manifest()
 }
 
+func requireSCLSCreationTime(t *testing.T, timestamp string, start, end time.Time) {
+	t.Helper()
+	createdAt, err := time.Parse(time.RFC3339, timestamp)
+	require.NoError(t, err)
+	require.Equal(t, createdAt.UTC().Format(time.RFC3339), timestamp)
+	require.WithinRange(
+		t, createdAt, start.Truncate(time.Second), end.Truncate(time.Second),
+	)
+}
+
 func TestExportSCLSWritesTheUTxOSetInKeyOrder(t *testing.T) {
 	t.Parallel()
 	f := newSCLSFixture(t, EraConway, sclsRefs()...)
 	out := filepath.Join(t.TempDir(), "state.scls")
-	created := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	source := f.source(t)
 
+	start := time.Now()
 	res, err := ExportSCLS(t.Context(), SCLSExportConfig{
-		Source: f.source(t),
+		Source: source,
 		Output: out,
 		Tool:   "dingo test",
-		Now:    func() time.Time { return created },
 	})
+	end := time.Now()
 	require.NoError(t, err)
 	require.Equal(t, EraConway, res.Era)
 	require.Equal(t, uint64(5000), res.Slot)
@@ -158,6 +169,7 @@ func TestExportSCLSWritesTheUTxOSetInKeyOrder(t *testing.T) {
 	require.Equal(t, uint64(len(sclsRefs())), res.Entries)
 
 	entries, manifest := readSCLS(t, out)
+	requireSCLSCreationTime(t, manifest.Summary.CreatedAt, start, end)
 	require.Len(t, entries, len(sclsRefs()))
 	for i, e := range entries {
 		require.Len(t, e.Key, 34)
@@ -207,18 +219,19 @@ func TestExportSCLSDeclaresParityCoverage(t *testing.T) {
 	t.Parallel()
 	f := newSCLSFixture(t, EraConway, sclsRefs()...)
 	out := filepath.Join(t.TempDir(), "state.scls")
-	created := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	source := f.source(t)
+	start := time.Now()
 	_, err := ExportSCLS(t.Context(), SCLSExportConfig{
-		Source: f.source(t),
+		Source: source,
 		Output: out,
 		Tool:   "dingo v9.9.9",
-		Now:    func() time.Time { return created },
 	})
+	end := time.Now()
 	require.NoError(t, err)
 	_, manifest := readSCLS(t, out)
 	require.Equal(t, "dingo v9.9.9", manifest.Summary.Tool)
 	require.Equal(t, sclsTestComment, manifest.Summary.Comment)
-	require.Equal(t, "2026-01-02T03:04:05Z", manifest.Summary.CreatedAt)
+	requireSCLSCreationTime(t, manifest.Summary.CreatedAt, start, end)
 	require.Len(t, manifest.Namespaces, 1)
 	require.Equal(t, "utxo/v0", manifest.Namespaces[0].Name)
 }
@@ -292,50 +305,99 @@ func TestExportSCLSCancellationLeavesNothing(t *testing.T) {
 	requireNoSCLSFiles(t, dir)
 }
 
+// finalizedSCLSContext observes the first context check once the staged file
+// has a readable manifest and index. At that point the export's verifier
+// already has the staged file open.
+type finalizedSCLSContext struct {
+	context.Context
+	path        string
+	onFinalized func()
+}
+
+func (c *finalizedSCLSContext) Err() error {
+	if c.onFinalized != nil && stagedSCLSFinalized(c.path) {
+		observe := c.onFinalized
+		c.onFinalized = nil
+		observe()
+	}
+	return c.Context.Err()
+}
+
+func stagedSCLSFinalized(path string) bool {
+	file, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return false
+	}
+	_, err = scls.Open(file, info.Size())
+	return err == nil
+}
+
 func TestExportSCLSCancellationStopsVerification(t *testing.T) {
 	t.Parallel()
 	f := newSCLSFixture(t, EraConway, sclsRefs()...)
 	dir := t.TempDir()
+	out := filepath.Join(dir, "state.scls")
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	var read int64
-	_, err := ExportSCLS(ctx, SCLSExportConfig{
+	verification := &finalizedSCLSContext{
+		Context:     ctx,
+		path:        out + sclsPartialSuffix,
+		onFinalized: cancel,
+	}
+	_, err := ExportSCLS(verification, SCLSExportConfig{
 		Source: f.source(t),
-		Output: filepath.Join(dir, "state.scls"),
+		Output: out,
 		Tool:   "dingo test",
-		verify: func(r io.Reader) (scls.Hash, error) {
-			cancel()
-			n, err := io.Copy(io.Discard, r)
-			read = n
-			return scls.Hash{}, err
-		},
 	})
 	require.ErrorIs(t, err, context.Canceled)
-	require.Zero(t, read, "verification kept reading after cancellation")
+	require.ErrorContains(t, err, "verify staged file")
 	requireNoSCLSFiles(t, dir)
 }
 
 func TestExportSCLSLeavesNothingWhenVerificationFails(t *testing.T) {
 	t.Parallel()
 	f := newSCLSFixture(t, EraConway, sclsRefs()...)
-	for name, verify := range map[string]func(io.Reader) (scls.Hash, error){
-		"error": func(io.Reader) (scls.Hash, error) {
-			return scls.Hash{}, errors.New("verify failed")
-		},
-		"root mismatch": func(io.Reader) (scls.Hash, error) {
-			return scls.Hash{1}, nil
-		},
+	otherSnapshot := newSCLSFixture(t, EraConway, sclsRefs()[0])
+	otherPath := filepath.Join(t.TempDir(), "other.scls")
+	_, err := ExportSCLS(t.Context(), SCLSExportConfig{
+		Source: otherSnapshot.source(t),
+		Output: otherPath,
+		Tool:   "dingo test",
+	})
+	require.NoError(t, err)
+	other, err := os.ReadFile(otherPath)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name  string
+		bytes []byte
+		want  string
+	}{
+		{"error", []byte("corrupt"), "verify staged file"},
+		{"root mismatch", other, "differs from the written root"},
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			dir := t.TempDir()
-			_, err := ExportSCLS(t.Context(), SCLSExportConfig{
+			out := filepath.Join(dir, "state.scls")
+			partial := out + sclsPartialSuffix
+			verification := &finalizedSCLSContext{
+				Context: t.Context(),
+				path:    partial,
+				onFinalized: func() {
+					require.NoError(t, os.WriteFile(partial, tc.bytes, 0o600))
+				},
+			}
+			_, err := ExportSCLS(verification, SCLSExportConfig{
 				Source: f.source(t),
-				Output: filepath.Join(dir, "state.scls"),
+				Output: out,
 				Tool:   "dingo test",
-				verify: verify,
 			})
-			require.Error(t, err)
+			require.ErrorContains(t, err, tc.want)
 			requireNoSCLSFiles(t, dir)
 		})
 	}
@@ -426,20 +488,17 @@ func TestExportSCLSNeverReplacesAnOutputCreatedDuringTheExport(t *testing.T) {
 	f := newSCLSFixture(t, EraConway, sclsRefs()...)
 	dir := t.TempDir()
 	out := filepath.Join(dir, "state.scls")
-	_, err := ExportSCLS(t.Context(), SCLSExportConfig{
+	verification := &finalizedSCLSContext{
+		Context: t.Context(),
+		path:    out + sclsPartialSuffix,
+		onFinalized: func() {
+			require.NoError(t, os.WriteFile(out, []byte("keep"), 0o600))
+		},
+	}
+	_, err := ExportSCLS(verification, SCLSExportConfig{
 		Source: f.source(t),
 		Output: out,
 		Tool:   "dingo test",
-		verify: func(r io.Reader) (scls.Hash, error) {
-			vr, err := scls.Verify(r, scls.VerifyFull)
-			if err != nil {
-				return scls.Hash{}, err
-			}
-			if err := os.WriteFile(out, []byte("keep"), 0o600); err != nil {
-				return scls.Hash{}, err
-			}
-			return vr.RootHash, nil
-		},
 	})
 	require.ErrorIs(t, err, os.ErrExist)
 	got, err := os.ReadFile(out)

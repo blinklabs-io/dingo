@@ -73,12 +73,13 @@ func (e eraKind) usesIndefInvalidList() bool {
 // It is filled by extractPParamsLimits via per-era type-switch so the
 // builder does not depend on a single era's pparams struct.
 type pparamsLimits struct {
-	era          eraKind
-	maxTxSize    uint64
-	maxBlockSize uint64
-	maxExUnits   lcommon.ExUnits // zero for pre-Alonzo eras (no Plutus)
-	protoMajor   uint64
-	protoMinor   uint64
+	era              eraKind
+	maxTxSize        uint64
+	maxBlockSize     uint64
+	maxExUnits       lcommon.ExUnits // zero for pre-Alonzo eras (no Plutus)
+	maxRefScriptSize uint64
+	protoMajor       uint64
+	protoMinor       uint64
 }
 
 // headerMajorAtLeast returns the protocol major a forged header announces: the
@@ -109,12 +110,13 @@ func extractPParamsLimits(p lcommon.ProtocolParameters) (pparamsLimits, error) {
 		// Dijkstra shares Conway's Praos header/pparam limits; its
 		// block-body layout is handled later by the era-specific encoder.
 		return pparamsLimits{
-			era:          eraDijkstra,
-			maxTxSize:    uint64(pp.MaxTxSize),
-			maxBlockSize: uint64(pp.MaxBlockBodySize),
-			maxExUnits:   pp.MaxBlockExUnits,
-			protoMajor:   uint64(pp.ProtocolVersion.Major),
-			protoMinor:   uint64(pp.ProtocolVersion.Minor),
+			era:              eraDijkstra,
+			maxTxSize:        uint64(pp.MaxTxSize),
+			maxBlockSize:     uint64(pp.MaxBlockBodySize),
+			maxExUnits:       pp.MaxBlockExUnits,
+			maxRefScriptSize: uint64(pp.MaxRefScriptSizePerBlock),
+			protoMajor:       uint64(pp.ProtocolVersion.Major),
+			protoMinor:       uint64(pp.ProtocolVersion.Minor),
 		}, nil
 	case *conway.ConwayProtocolParameters:
 		return pparamsLimits{
@@ -196,16 +198,16 @@ func decodeMempoolTx(mempoolTx MempoolTransaction) (ledger.Transaction, error) {
 // 4-element arrays ([body, witnesses, isValid, auxData]). We accept
 // both and always pull positions 0 and 1.
 func splitTxCbor(txCbor []byte) (body, witnesses cbor.RawMessage, err error) {
-	var parts []cbor.RawMessage
-	if _, decErr := cbor.Decode(txCbor, &parts); decErr != nil {
+	parts, count, decErr := decodeTxCBORParts(txCbor)
+	if decErr != nil {
 		return nil, nil, fmt.Errorf("decode tx as array: %w", decErr)
 	}
-	if len(parts) < 2 || len(parts) > 4 {
+	if count < 2 || count > 4 {
 		return nil, nil, fmt.Errorf(
-			"expected 2-4 element tx array, got %d", len(parts),
+			"expected 2-4 element tx array, got %d", count,
 		)
 	}
-	return parts[0], parts[1], nil
+	return cbor.RawMessage(parts[0]), cbor.RawMessage(parts[1]), nil
 }
 
 // dijkstraBlockTransactionCbor returns the Dijkstra block-body form of a
@@ -217,21 +219,15 @@ func splitTxCbor(txCbor []byte) (body, witnesses cbor.RawMessage, err error) {
 func dijkstraBlockTransactionCbor(
 	txCbor []byte,
 ) (cbor.RawMessage, error) {
-	var parts []cbor.RawMessage
-	if _, decErr := cbor.Decode(txCbor, &parts); decErr != nil {
+	parts, count, decErr := decodeTxCBORParts(txCbor)
+	if decErr != nil {
 		return nil, fmt.Errorf("decode Dijkstra tx as array: %w", decErr)
 	}
-	switch len(parts) {
+	switch count {
 	case 3:
-		blockTxCbor, err := cbor.Encode([]cbor.RawMessage{
-			parts[0], parts[1], parts[2], {0xf5},
-		})
-		if err != nil {
-			return nil, fmt.Errorf(
-				"encode Dijkstra block transaction: %w", err,
-			)
-		}
-		return cbor.RawMessage(blockTxCbor), nil
+		return encodeFourRawCBORParts(
+			parts[0], parts[1], parts[2], []byte{0xf5},
+		), nil
 	case 4:
 		var isValid bool
 		if _, decErr := cbor.Decode(parts[2], &isValid); decErr != nil {
@@ -242,22 +238,13 @@ func dijkstraBlockTransactionCbor(
 				"dijkstra admitted transaction has is_valid=false",
 			)
 		}
-		blockTxCbor, err := cbor.Encode([]cbor.RawMessage{
-			parts[0],
-			parts[1],
-			parts[3],
-			parts[2],
-		})
-		if err != nil {
-			return nil, fmt.Errorf(
-				"encode Dijkstra block transaction: %w", err,
-			)
-		}
-		return cbor.RawMessage(blockTxCbor), nil
+		return encodeFourRawCBORParts(
+			parts[0], parts[1], parts[3], parts[2],
+		), nil
 	default:
 		return nil, fmt.Errorf(
 			"expected 3 or 4 element mempool transaction, got %d",
-			len(parts),
+			count,
 		)
 	}
 }

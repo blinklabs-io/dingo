@@ -149,9 +149,12 @@ func TestMigratePayloadOffsetsKeepsAnOrphanedDatumRowAnOutputNames(
 	}{
 		{"INSERT INTO datum (hash, raw_datum, added_slot) VALUES (?, ?, 999)", []any{hash, datum}},
 		{`INSERT INTO "transaction" (hash) VALUES (?)`, []any{txHash}},
-		{`INSERT INTO utxo (tx_id, output_idx, credential_tag, datum_id, amount, added_slot, deleted_slot)
-SELECT t.id, 0, 0, d.id, '1', 10, 20 FROM "transaction" t, datum d
+		{`INSERT INTO utxo (tx_id, output_idx, credential_tag, datum_id, amount, added_slot)
+SELECT t.id, 0, 0, d.id, '1', 10 FROM "transaction" t, datum d
 WHERE t.hash = ? AND d.hash = ?`, []any{txHash, hash}},
+		{`INSERT INTO utxo_spend (utxo_id, slot)
+SELECT u.id, 20 FROM utxo u JOIN "transaction" t ON t.id = u.tx_id
+WHERE t.hash = ?`, []any{txHash}},
 	} {
 		_, err := raw.Exec(stmt.query, stmt.args...)
 		require.NoError(t, err)
@@ -296,7 +299,7 @@ func TestMigratePayloadOffsetsDropsPayloadsOfExpiredBlocksWithoutAnArchive(
 	}
 	require.NoError(t, pair.ledger.BlockCreate(expired, nil))
 	require.NoError(t, pair.ledger.BlockCreate(kept, nil))
-	_, err := pair.ledger.PruneBlock(t.Context(), expired.Slot, expired.Hash)
+	_, _, err := pair.ledger.PruneBlock(t.Context(), expired.Slot, expired.Hash)
 	require.NoError(t, err)
 
 	raw := rawSQLiteMetadataFixture(t, pair.indexer)
@@ -425,7 +428,7 @@ func TestMigratePayloadOffsetsMarksAnOrphanWhoseCarrierMayHaveExpired(
 		Cbor: bytes.Join([][]byte{[]byte("old"), script}, []byte{'|'}),
 	}
 	require.NoError(t, pair.ledger.BlockCreate(expired, nil))
-	_, err := pair.ledger.PruneBlock(t.Context(), expired.Slot, expired.Hash)
+	_, _, err := pair.ledger.PruneBlock(t.Context(), expired.Slot, expired.Hash)
 	require.NoError(t, err)
 	raw := rawSQLiteMetadataFixture(t, pair.indexer)
 	scriptHash := bytes.Repeat([]byte{0x22}, 28)

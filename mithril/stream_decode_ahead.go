@@ -38,7 +38,6 @@ type chunkSource interface {
 // on one the window holds back.
 type decodeAhead struct {
 	source    chunkSource
-	taken     func(num uint64)
 	maxChunks int
 	maxBlocks int
 	cancel    context.CancelFunc
@@ -59,18 +58,15 @@ type decodedChunk struct {
 }
 
 // startDecodeAhead starts taking chunks from source under ctx. The caller
-// must call stop. taken, when set, is called with each chunk's number once
-// Next has returned it.
+// must call stop.
 func startDecodeAhead(
 	ctx context.Context,
 	source chunkSource,
 	maxChunks, maxBlocks int,
-	taken func(num uint64),
 ) *decodeAhead {
 	nextCtx, cancel := context.WithCancel(ctx)
 	d := &decodeAhead{
 		source:    source,
-		taken:     taken,
 		maxChunks: max(maxChunks, 1),
 		maxBlocks: max(maxBlocks, 0),
 		cancel:    cancel,
@@ -104,9 +100,6 @@ func (d *decodeAhead) run(ctx context.Context) {
 		// failed the run's own Next; stop also cancels it, which is what
 		// frees a Next blocked on the feed's window.
 		chunk, err := d.source.Next(ctx)
-		if err == nil && d.taken != nil {
-			d.taken(chunk.Num)
-		}
 
 		d.mu.Lock()
 		if d.stopped {

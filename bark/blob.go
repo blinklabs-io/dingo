@@ -38,6 +38,7 @@ import (
 	"github.com/blinklabs-io/dingo/internal/httpuseragent"
 	"github.com/blinklabs-io/dingo/internal/netguard"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 )
 
@@ -83,16 +84,16 @@ func archiveDownloadOrigin(rawURL string) (string, error) {
 func normalizeArchiveOrigin(rawURL string) (string, string, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		return "", "", fmt.Errorf("invalid URL: %w", err)
+		// The *url.Error quotes rawURL, which may carry credentials.
+		return "", "", errors.New("invalid URL")
 	}
 	if u.User != nil {
 		return "", "", errors.New("URL must not contain embedded credentials")
 	}
 	if u.Scheme != "https" && u.Scheme != "http" {
-		return "", "", fmt.Errorf(
-			"URL must use HTTP or HTTPS, got scheme %q",
-			u.Scheme,
-		)
+		// A schemeless "user:secret@host" entry parses its username as
+		// the scheme, so the parsed scheme is not echoed.
+		return "", "", errors.New("URL must use HTTP or HTTPS")
 	}
 	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
 	if host == "" {
@@ -108,7 +109,8 @@ func normalizeArchiveOrigin(rawURL string) (string, string, error) {
 	}
 	portNumber, err := strconv.ParseUint(port, 10, 16)
 	if err != nil || portNumber == 0 {
-		return "", "", fmt.Errorf("URL has invalid port %q", port)
+		// With an unescaped '/' in a password the "port" is part of it.
+		return "", "", errors.New("URL has invalid port")
 	}
 	port = strconv.FormatUint(portNumber, 10)
 	return u.Scheme + "://" + net.JoinHostPort(host, port), u.Scheme, nil
@@ -132,7 +134,7 @@ func archiveDownloadOrigins(
 		return nil, fmt.Errorf("invalid bark base URL: %w", err)
 	}
 	origins[baseOrigin] = struct{}{}
-	for _, value := range allowlist {
+	for i, value := range allowlist {
 		value = strings.TrimSpace(value)
 		if value == "" {
 			continue
@@ -142,15 +144,38 @@ func archiveDownloadOrigins(
 		}
 		origin, err := archiveDownloadOrigin(value)
 		if err != nil {
-			return nil, fmt.Errorf(
-				"invalid archive download origin %q: %w",
-				value,
-				err,
-			)
+			return nil, archiveOriginEntryError(i, value, err)
 		}
 		origins[origin] = struct{}{}
 	}
 	return origins, nil
+}
+
+// archiveOriginEntryError names a rejected allowlist entry by position. The
+// error is printed when startup fails and the entry may hold credentials, so
+// scheme and host are added only when the entry has no '@' and its scheme is
+// HTTP(S): without an '@' there is no userinfo for the parser to misplace
+// into the host, and a schemeless "user:secret@host" would otherwise parse
+// its username as the scheme. Anything else is reported by index and the
+// cause, which never echoes the entry.
+func archiveOriginEntryError(i int, value string, cause error) error {
+	parsed, err := url.Parse(value)
+	if err != nil || strings.Contains(value, "@") ||
+		(parsed.Scheme != "http" && parsed.Scheme != "https") ||
+		parsed.Host == "" {
+		return fmt.Errorf(
+			"invalid archive download origin at index %d: %w",
+			i,
+			cause,
+		)
+	}
+	return fmt.Errorf(
+		"invalid archive download origin at index %d (%s://%s): %w",
+		i,
+		parsed.Scheme,
+		parsed.Host,
+		cause,
+	)
 }
 
 type archiveDialer struct {
@@ -306,8 +331,12 @@ type BlobStoreBarkConfig struct {
 	// protocol parameters stays current. A nil func, or a zero result, selects
 	// the default cap.
 	MaxBlockSize func() uint64
-	dialContext  netguard.DialContextFunc
-	lookupIPAddr netguard.LookupIPAddrFunc
+	// HeaderHashEncoding reports the Dijkstra header identity of the chain, so
+	// an archive block is hashed the way the chain identifies it. A nil func
+	// selects the current body-and-signature identity.
+	HeaderHashEncoding func() lcommon.DijkstraHeaderHashEncoding
+	dialContext        netguard.DialContextFunc
+	lookupIPAddr       netguard.LookupIPAddrFunc
 }
 
 type BlobStoreBark struct {
@@ -374,6 +403,14 @@ func NewBarkBlobStore(
 // archiveClientMaxResponseBody bounds each message read from a remote Bark
 // archive service, which this node does not control.
 const archiveClientMaxResponseBody = 1 << 20
+
+// headerHashEncoding returns the chain's Dijkstra header identity.
+func (b *BlobStoreBark) headerHashEncoding() lcommon.DijkstraHeaderHashEncoding {
+	if b.config.HeaderHashEncoding != nil {
+		return b.config.HeaderHashEncoding()
+	}
+	return lcommon.DijkstraHeaderHashBodyAndSignature
+}
 
 // maxBlockSize returns the largest archive download to accept.
 func (b *BlobStoreBark) maxBlockSize() int64 {
@@ -833,7 +870,7 @@ func (b *BlobStoreBark) fetchBlockFromArchive(
 	}
 
 	decoded, err := verifyArchiveBlock(
-		uint(blockType), blockBody, slot, hash,
+		uint(blockType), blockBody, slot, hash, b.headerHashEncoding(),
 	)
 	if err != nil {
 		return nil, types.BlockMetadata{}, err
@@ -902,8 +939,11 @@ func verifyArchiveBlock(
 	body []byte,
 	slot uint64,
 	hash []byte,
+	headerHash lcommon.DijkstraHeaderHashEncoding,
 ) (gledger.Block, error) {
-	decoded, err := models.DecodeBlockCbor(blockType, body)
+	decoded, err := models.DecodeBlockCbor(
+		blockType, body, models.VerifyConfigForHeaderHash(headerHash),
+	)
 	if err != nil {
 		return nil, fmt.Errorf(
 			"%w: slot %d, type %d: %w",

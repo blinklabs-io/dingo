@@ -15,24 +15,15 @@
 package utxoset
 
 import (
+	"context"
+
 	"github.com/blinklabs-io/dingo/database/ledgerdb/badgerutxo"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 )
 
-// SetAvailableDiskForTest replaces the free-space probe of checkpoint writes.
-func (s *Set) SetAvailableDiskForTest(fn func(path string) (uint64, error)) {
-	s.availableDisk = fn
-}
-
 // PruneJournalForTest prunes the rollback journal below slot now.
 func (s *Set) PruneJournalForTest(slot uint64) error {
 	return s.store.PruneJournal(slot)
-}
-
-// SetAfterSwapCheckpointForTest runs fn after a re-import has written the
-// imported set's checkpoint and before it restores it.
-func (s *Set) SetAfterSwapCheckpointForTest(fn func()) {
-	s.afterSwapCheckpoint = fn
 }
 
 // CheckpointWriteBusyForTest reports whether a checkpoint write of this set is
@@ -64,4 +55,41 @@ func (s *Set) PutSnapshotRowForTest(
 // and then reconcile it past origin.
 func (s *Set) StartEmptyForTest() error {
 	return s.store.LoadMissingFamiliesEmpty()
+}
+
+// StoreSizesForTest returns the Badger memtable and block cache sizes the set
+// opened its store with; zero is Badger's default.
+func (s *Set) StoreSizesForTest() (memTable, blockCache int64) {
+	return s.memTableSize, s.blockCacheSize
+}
+
+// NewScratchForTest opens the scratch copy a re-import builds.
+func (s *Set) NewScratchForTest(ctx context.Context) (*Set, error) {
+	return s.newScratch(ctx)
+}
+
+// SetStoreSizesForTest changes the Badger sizes the set's scratch stores open
+// with.
+func (s *Set) SetStoreSizesForTest(memTable, blockCache int64) {
+	s.memTableSize, s.blockCacheSize = memTable, blockCache
+}
+
+// ValidateCheckpointForTest runs the check a recovery makes of cp before
+// restoring it.
+func (s *Set) ValidateCheckpointForTest(
+	ctx context.Context,
+	cp Checkpoint,
+) (ocommon.Point, error) {
+	return s.validateCheckpoint(ctx, cp)
+}
+
+// StoreKeysForTest returns the key of every row the set's store holds, in key
+// order.
+func (s *Set) StoreKeysForTest() ([]string, error) {
+	var keys []string
+	err := s.store.Keys(nil, func(k []byte) error {
+		keys = append(keys, string(k))
+		return nil
+	})
+	return keys, err
 }

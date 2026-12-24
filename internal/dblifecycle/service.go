@@ -57,6 +57,13 @@ type LiveNode interface {
 		name string,
 		description string,
 	) (lifecycle.Manifest, error)
+	// SnapshotSCLS exports the node's live UTxO set as an SCLS snapshot.
+	SnapshotSCLS(
+		ctx context.Context,
+		destDir string,
+		name string,
+		description string,
+	) (lifecycle.Manifest, error)
 	Restore(ctx context.Context, snapshotDir string) (lifecycle.Manifest, error)
 	Truncate(
 		ctx context.Context,
@@ -166,7 +173,12 @@ func (s *Service) Snapshot(
 			s.cfg.DatabaseLifecycle.SnapshotMaxCommitPause,
 		),
 	)
-	setOpts, closeSet, err := SnapshotOptions(s.cfg.DatabasePath)
+	setOpts, closeSet, err := SnapshotOptions(
+		s.cfg.DatabasePath,
+		UtxoSetSizes(
+			s.cfg.LedgerUtxoBlockCacheSize, s.cfg.LedgerUtxoMemTableSize,
+		)...,
+	)
 	if err != nil {
 		return lifecycle.Manifest{}, err
 	}
@@ -307,6 +319,8 @@ func (s *Service) RestoreStorageConfig() lifecycle.RestoreStorageConfig {
 		AlonzoLovelacePerUtxoWord: cardano.AlonzoLovelacePerUtxoWord(
 			nil, s.cfg.CardanoConfig, s.cfg.Network,
 		),
+		UtxoSetBlockCacheSize: s.cfg.LedgerUtxoBlockCacheSize,
+		UtxoSetMemTableSize:   s.cfg.LedgerUtxoMemTableSize,
 	}
 	if s.cfg.HasIndexerDB() {
 		switch s.cfg.Plugins.Storage.Metadata.Provider {
@@ -423,7 +437,12 @@ func (s *Service) Truncate(
 		return 0, err
 	}
 	defer db.Close(ctx)
-	setOpts, closeSet, err := TruncateOptions(s.cfg.DatabasePath)
+	setOpts, closeSet, err := TruncateOptions(
+		s.cfg.DatabasePath,
+		UtxoSetSizes(
+			s.cfg.LedgerUtxoBlockCacheSize, s.cfg.LedgerUtxoMemTableSize,
+		)...,
+	)
 	if err != nil {
 		return 0, err
 	}

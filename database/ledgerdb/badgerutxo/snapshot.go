@@ -44,6 +44,9 @@ type snapshot struct {
 	idle   *sync.Cond
 	active int
 	closed bool
+	// onReleaseWait runs when release has to wait for a read in flight.
+	// Only tests set it.
+	onReleaseWait func()
 }
 
 func (sn *snapshot) acquire() (*badger.Txn, error) {
@@ -73,6 +76,9 @@ func (sn *snapshot) release() {
 	}
 	sn.closed = true
 	for sn.active > 0 {
+		if sn.onReleaseWait != nil {
+			sn.onReleaseWait()
+		}
 		sn.idle.Wait()
 	}
 	sn.txn.Discard()
@@ -155,7 +161,14 @@ func (s *Store) readTxn() (*badger.Txn, error) {
 // written. The transaction then reads its own version, so the wait covers
 // only its start.
 func (s *Store) beginRead() *badger.Txn {
-	s.gate.RLock()
+	// Only a hooked read tries the lock first, so a read with no hook takes
+	// gate exactly as RLock alone does.
+	if hook := s.onReadBlocked; hook == nil {
+		s.gate.RLock()
+	} else if !s.gate.TryRLock() {
+		hook()
+		s.gate.RLock()
+	}
 	defer s.gate.RUnlock()
 	return s.db.NewTransaction(false)
 }
@@ -168,7 +181,30 @@ func (s *Store) update(fn func(txn *badger.Txn) error) error {
 		if err := checkBootstrapComplete(txn); err != nil {
 			return err
 		}
-		return fn(txn)
+		lt, err := s.beginLate(txn)
+		if err != nil {
+			return err
+		}
+		defer lateTxns.Delete(txn)
+		pt, err := s.beginPower(txn)
+		if err != nil {
+			return err
+		}
+		if pt == nil {
+			if err := fn(txn); err != nil {
+				return err
+			}
+			return lt.finish(txn)
+		}
+		powerTxns.Store(txn, pt)
+		defer powerTxns.Delete(txn)
+		if err := fn(txn); err != nil {
+			return err
+		}
+		if err := pt.finish(txn); err != nil {
+			return err
+		}
+		return lt.finish(txn)
 	})
 }
 
@@ -201,31 +237,41 @@ func (s *Store) BootstrapIncomplete() (bool, error) {
 }
 
 func (s *Store) dropPrefix(prefixes ...[]byte) error {
-	if s.loadsRefused.Load() {
-		var held bool
-		err := s.view(func(txn *badger.Txn) error {
-			for _, p := range prefixes {
-				if !loadRefused(p) {
-					continue
-				}
-				opts := badger.DefaultIteratorOptions
-				opts.PrefetchValues = false
-				opts.Prefix = p
-				it := txn.NewIterator(opts)
-				it.Rewind()
-				held = held || it.Valid()
-				it.Close()
-			}
-			return nil
-		})
-		if err != nil {
-			return err
-		}
-		if held {
-			return ErrLoadsRefused
-		}
+	if err := s.checkLoadAllowed(prefixes...); err != nil {
+		return err
 	}
 	return s.dropPrefixAlways(prefixes...)
+}
+
+// checkLoadAllowed returns ErrLoadsRefused when RefuseLoads was called and a
+// row family under prefixes is held. A load runs it before changing anything.
+func (s *Store) checkLoadAllowed(prefixes ...[]byte) error {
+	if !s.loadsRefused.Load() {
+		return nil
+	}
+	var held bool
+	err := s.view(func(txn *badger.Txn) error {
+		for _, p := range prefixes {
+			if !loadRefused(p) {
+				continue
+			}
+			opts := badger.DefaultIteratorOptions
+			opts.PrefetchValues = false
+			opts.Prefix = p
+			it := txn.NewIterator(opts)
+			it.Rewind()
+			held = held || it.Valid()
+			it.Close()
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if held {
+		return ErrLoadsRefused
+	}
+	return nil
 }
 
 // dropPrefixAlways is dropPrefix for a rebuild, which replaces the whole
@@ -255,6 +301,9 @@ func (s *Store) dropPrefixAlways(prefixes ...[]byte) error {
 			}
 			break
 		}
+	}
+	if err := s.clearPruneCursors(prefixes...); err != nil {
+		return err
 	}
 	return s.db.DropPrefix(prefixes...)
 }
@@ -299,5 +348,6 @@ var journaledFamilyTags = []byte{
 	OpCertTag, GenesisDelegationTag, MIRCertTag, CommitteeMemberTag,
 	CommitteeQuorumTag, ConstitutionTag, HotAuthTag, ResignTag, ProposalTag,
 	VoteTag, PParamUpdateTag, ImportBaselineTag, WitnessTag, ClosureUtxoTag,
-	DelegationTag, TxIndexTag,
+	DelegationTag, TxIndexTag, RewardStakeSpanTag, RewardStakeEpochTag,
+	RewardStakeClosedTag, OpenSpanTag,
 }

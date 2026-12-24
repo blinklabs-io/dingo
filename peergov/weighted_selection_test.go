@@ -247,7 +247,7 @@ func TestDiscoverLedgerPeers_RespectsSampleSize(t *testing.T) {
 		)
 	}
 	pg := newStakeDiscoveryGovernor(relays, 10)
-	pg.discoverLedgerPeers()
+	pg.discoverLedgerPeersContext(t.Context())
 	assert.Len(t, pg.peers, 10)
 }
 
@@ -263,7 +263,7 @@ func TestDiscoverLedgerPeers_BiasedTowardHighStake(t *testing.T) {
 	whale := 0
 	for range rounds {
 		pg := newStakeDiscoveryGovernor(relays, 1)
-		pg.discoverLedgerPeers()
+		pg.discoverLedgerPeersContext(t.Context())
 		require.Len(t, pg.peers, 1)
 		if pg.peers[0].Address == "44.0.4.1:3001" {
 			whale++
@@ -278,7 +278,7 @@ func TestDiscoverLedgerPeers_PeerCarriesStake(t *testing.T) {
 		[]PoolRelay{stakeRelay("44.0.5.1", 42_000_000)},
 		1,
 	)
-	pg.discoverLedgerPeers()
+	pg.discoverLedgerPeersContext(t.Context())
 	require.Len(t, pg.peers, 1)
 	assert.Equal(t, uint64(42_000_000), pg.peers[0].StakeLovelace)
 }
@@ -293,7 +293,7 @@ func TestEndToEnd_WeightedDiscoveryAndScoring(t *testing.T) {
 		stakeRelay("44.0.6.5", 1_000_000),           // 1 ADA
 	}
 	pg := newStakeDiscoveryGovernor(relays, 3)
-	pg.discoverLedgerPeers()
+	pg.discoverLedgerPeersContext(t.Context())
 	require.Len(t, pg.peers, 3)
 
 	stakeByAddr := map[string]uint64{}

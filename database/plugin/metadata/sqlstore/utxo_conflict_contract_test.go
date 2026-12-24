@@ -75,16 +75,23 @@ func TestSQLiteCreateUtxoConflictContract(t *testing.T) {
 	requireCreateUtxoConflictContract(t, newMigratedSQLiteStore(t))
 }
 
-// spent_at_tx_id is a foreign key to the transaction identity table, so a
+// spender_tx_id is a foreign key to the transaction identity table, so a
 // spend cannot name a transaction row that does not exist.
-func TestSpentAtTxIDRequiresATransactionRow(t *testing.T) {
+func TestSpenderTxIDRequiresATransactionRow(t *testing.T) {
 	t.Parallel()
 	store, _ := newOverlayInsertStore(t, false, 0)
 	producer := testutil.TransactionID(t, store.writeDB, bytes32(0xc6))
-	_, err := store.writeDB.Exec(
-		`INSERT INTO utxo (tx_id, output_idx, deleted_slot, added_slot, amount,
-    spent_at_tx_id) VALUES (?, 0, 500, 3, '7', ?)`,
-		producer, int64(987654),
+	result, err := store.writeDB.Exec(
+		`INSERT INTO utxo (tx_id, output_idx, added_slot, amount)
+VALUES (?, 0, 3, '7')`,
+		producer,
+	)
+	require.NoError(t, err)
+	utxoID, err := result.LastInsertId()
+	require.NoError(t, err)
+	_, err = store.writeDB.Exec(
+		`INSERT INTO utxo_spend (utxo_id, spender_tx_id, slot)
+VALUES (?, ?, 500)`, utxoID, int64(987654),
 	)
 	require.ErrorContains(t, err, "FOREIGN KEY")
 }

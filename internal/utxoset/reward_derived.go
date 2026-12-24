@@ -211,35 +211,47 @@ func rewardDerivedPuts(
 
 // pruneDerived lists the epoch prefixes of derived rows below below.
 func (s *Set) pruneDerived(below uint64) ([][]byte, error) {
-	if below == 0 {
-		return nil, nil
-	}
 	var out [][]byte
 	for _, tag := range []byte{
 		badgerutxo.RewardDerivedTag, badgerutxo.RewardCursorTag,
 	} {
-		limit := append(
-			binary.BigEndian.AppendUint64([]byte{tag}, below-1),
+		prefixes, err := s.epochPrefixesBelow(tag, below)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, prefixes...)
+	}
+	return out, nil
+}
+
+// epochPrefixesBelow lists the tag and epoch prefix of every epoch below
+// below that holds a row under tag, newest first.
+func (s *Set) epochPrefixesBelow(tag byte, below uint64) ([][]byte, error) {
+	if below == 0 {
+		return nil, nil
+	}
+	var out [][]byte
+	limit := append(
+		binary.BigEndian.AppendUint64([]byte{tag}, below-1),
+		bytes.Repeat([]byte{0xff}, 80)...,
+	)
+	for {
+		k, ok, err := s.store.LastKeyAtOrBelow([]byte{tag}, limit)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			break
+		}
+		epoch := binary.BigEndian.Uint64(k[1:9])
+		out = append(out, binary.BigEndian.AppendUint64([]byte{tag}, epoch))
+		if epoch == 0 {
+			break
+		}
+		limit = append(
+			binary.BigEndian.AppendUint64([]byte{tag}, epoch-1),
 			bytes.Repeat([]byte{0xff}, 80)...,
 		)
-		for {
-			k, ok, err := s.store.LastKeyAtOrBelow([]byte{tag}, limit)
-			if err != nil {
-				return nil, err
-			}
-			if !ok {
-				break
-			}
-			epoch := binary.BigEndian.Uint64(k[1:9])
-			out = append(out, binary.BigEndian.AppendUint64([]byte{tag}, epoch))
-			if epoch == 0 {
-				break
-			}
-			limit = append(
-				binary.BigEndian.AppendUint64([]byte{tag}, epoch-1),
-				bytes.Repeat([]byte{0xff}, 80)...,
-			)
-		}
 	}
 	return out, nil
 }
@@ -374,6 +386,23 @@ func (s *Set) RewardRollbackSeq() (uint64, error) {
 	return s.store.RollbackSeq()
 }
 
+// RewardRolledBackCredentials returns the credentials whose accounts were
+// undone by the rollbacks that moved the counter past after. It reports false
+// when the list may miss one, and then any account may have changed.
+func (s *Set) RewardRolledBackCredentials(
+	after uint64,
+) ([]models.StakeCredentialRef, bool, error) {
+	got, complete, err := s.store.RolledBackAccounts(after)
+	if err != nil || !complete {
+		return nil, false, err
+	}
+	refs := make([]models.StakeCredentialRef, 0, len(got))
+	for _, c := range got {
+		refs = append(refs, models.NewStakeCredentialRef(c.Tag, c.Key))
+	}
+	return refs, true, nil
+}
+
 // RewardPoolOutputRows returns the epoch's pool outputs ordered by pool.
 func (s *Set) RewardPoolOutputRows(
 	epoch uint64, asOf *uint64,
@@ -416,6 +445,50 @@ func (s *Set) RewardAccountOutputRows(
 		badgerutxo.RewardAccountOutputPrefix(epoch),
 		asOf,
 	)
+}
+
+// errStopRewardRows ends a row scan once a page is full.
+var errStopRewardRows = errors.New("utxoset: reward row page full")
+
+// RewardAccountOutputRowsAfter returns up to limit of the epoch's account
+// outputs that follow after in key order; nil starts at the first.
+func (s *Set) RewardAccountOutputRowsAfter(
+	epoch uint64, after *models.RewardAccountOutput, limit int,
+	asOf *uint64,
+) ([]*models.RewardAccountOutput, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	var from []byte
+	if after != nil {
+		// The smallest key that sorts after the position's own.
+		from = append(badgerutxo.RewardAccountOutputKey(
+			badgerutxo.RewardOutputKey{
+				Tag: after.CredentialTag, Key: after.StakingKey,
+				Epoch: epoch, Pool: after.PoolKeyHash,
+				Type: after.RewardType,
+			},
+		), 0)
+	}
+	var out []*models.RewardAccountOutput
+	err := s.rewardRowsBetween(
+		badgerutxo.RewardAccountOutputPrefix(epoch), from, nil, asOf,
+		func(k, v []byte) error {
+			a, err := decodeAccountOutput(k, v)
+			if err != nil {
+				return err
+			}
+			out = append(out, a)
+			if len(out) >= limit {
+				return errStopRewardRows
+			}
+			return nil
+		},
+	)
+	if err != nil && !errors.Is(err, errStopRewardRows) {
+		return nil, err
+	}
+	return out, nil
 }
 
 // RewardCredentialOutputRows returns one credential's outputs of epoch.

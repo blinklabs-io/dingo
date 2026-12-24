@@ -28,6 +28,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
+	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/mempool"
 	sdkchain "github.com/blinklabs-io/dingo/sdk/chain"
 	gouroboros "github.com/blinklabs-io/gouroboros"
@@ -53,10 +54,10 @@ func TestLocalTxSubmissionServerSubmitTx_NonByteContentReturnsError(
 		},
 	}
 	ctx := olocaltxsubmission.CallbackContext{
-		ConnectionId: connection.ConnectionId{
-			LocalAddr:  &net.TCPAddr{},
-			RemoteAddr: &net.TCPAddr{},
-		},
+		ConnectionId: connection.NewConnectionId(
+			&net.TCPAddr{},
+			&net.TCPAddr{},
+		),
 	}
 	tx := olocaltxsubmission.MsgSubmitTxTransaction{
 		EraId: uint16(gledger.EraIdConway),
@@ -225,9 +226,15 @@ func TestLocalTxSubmissionRejectReason_ConwayScriptDataHashMismatchWire(
 	computed := lcommon.NewBlake2b256(bytes.Repeat([]byte{0x22}, 32))
 	reason := newLocalTxSubmissionRejectReason(
 		gledger.EraIdConway,
-		lcommon.ScriptDataHashMismatchError{
-			Declared: declared,
-			Computed: computed,
+		&eras.ScriptIntegrityHashMismatchError{
+			ProtocolMajor: 10,
+			Supplied:      &declared,
+			Expected:      &computed,
+			Preimage:      []byte{0xa0, 0x80, 0xa0},
+			Err: lcommon.ScriptDataHashMismatchError{
+				Declared: declared,
+				Computed: computed,
+			},
 		},
 	)
 	var cborReason cborRejectReason
@@ -249,6 +256,166 @@ func TestLocalTxSubmissionRejectReason_ConwayScriptDataHashMismatchWire(
 	}})
 	require.NoError(t, err)
 	assert.Equal(t, expected, wire)
+}
+
+func TestLocalTxSubmissionRejectReason_ConwayScriptIntegrityHashMismatchFromProtocolVersion11(
+	t *testing.T,
+) {
+	t.Parallel()
+	declared := lcommon.NewBlake2b256(bytes.Repeat([]byte{0x11}, 32))
+	computed := lcommon.NewBlake2b256(bytes.Repeat([]byte{0x22}, 32))
+	preimage := []byte{0xa0, 0x81, 0x18, 0x2a, 0xa0}
+	mismatch := lcommon.ScriptDataHashMismatchError{
+		Declared: declared,
+		Computed: computed,
+	}
+	wire := func(t *testing.T, cause error) []byte {
+		t.Helper()
+		reason := newLocalTxSubmissionRejectReason(gledger.EraIdConway, cause)
+		var cborReason cborRejectReason
+		require.ErrorAs(t, reason, &cborReason)
+		raw, err := cborReason.MarshalCBOR()
+		require.NoError(t, err)
+		return raw
+	}
+	expectedFailure := func(t *testing.T, failure any) []byte {
+		t.Helper()
+		raw, err := cbor.Encode([]any{[]any{
+			gledger.EraIdConway,
+			[]any{failure},
+		}})
+		require.NoError(t, err)
+		return raw
+	}
+
+	t.Run("with preimage", func(t *testing.T) {
+		t.Parallel()
+		got := wire(t, &eras.ScriptIntegrityHashMismatchError{
+			ProtocolMajor: 11,
+			Supplied:      &declared,
+			Expected:      &computed,
+			Preimage:      preimage,
+			Err:           mismatch,
+		})
+		// The Mismatch is one nested record here, then StrictMaybe
+		// ByteString for the expected preimage.
+		assert.Equal(t, expectedFailure(t, []any{
+			gledger.ConwayLedgerUtxowFailure,
+			[]any{
+				gledger.ConwayUtxowScriptIntegrityHashMismatch,
+				[]any{[]any{declared}, []any{computed}},
+				[]any{preimage},
+			},
+		}), got)
+	})
+	t.Run("without preimage keeps the text", func(t *testing.T) {
+		t.Parallel()
+		cause := &eras.ScriptIntegrityHashMismatchError{
+			ProtocolMajor: 11,
+			Supplied:      &declared,
+			Expected:      &computed,
+			Err:           mismatch,
+		}
+		assert.Equal(t, expectedFailure(t, []any{
+			conwayLedgerMempoolFailure,
+			cause.Error(),
+		}), wire(t, cause))
+	})
+	t.Run("without protocol version keeps the text", func(t *testing.T) {
+		t.Parallel()
+		assert.Equal(t, expectedFailure(t, []any{
+			conwayLedgerMempoolFailure,
+			mismatch.Error(),
+		}), wire(t, mismatch))
+	})
+	t.Run("zero protocol version keeps the text", func(t *testing.T) {
+		t.Parallel()
+		cause := &eras.ScriptIntegrityHashMismatchError{
+			Supplied: &declared,
+			Expected: &computed,
+			Preimage: preimage,
+			Err:      mismatch,
+		}
+		assert.Equal(t, expectedFailure(t, []any{
+			conwayLedgerMempoolFailure,
+			cause.Error(),
+		}), wire(t, cause))
+	})
+}
+
+// An absent hash on either side of the script integrity check is a
+// Mismatch whose side is the empty StrictMaybe, and an absent expected
+// integrity has no preimage either.
+func TestLocalTxSubmissionRejectReason_ConwayAbsentScriptIntegrityHashWire(
+	t *testing.T,
+) {
+	t.Parallel()
+	hash := lcommon.NewBlake2b256(bytes.Repeat([]byte{0x11}, 32))
+	preimage := []byte{0xa0, 0x81, 0x18, 0x2a, 0xa0}
+	tests := map[string]struct {
+		cause    *eras.ScriptIntegrityHashMismatchError
+		expected any
+	}{
+		"hash missing": {
+			cause: &eras.ScriptIntegrityHashMismatchError{
+				ProtocolMajor: 11,
+				Expected:      &hash,
+				Preimage:      preimage,
+				Err:           lcommon.MissingScriptDataHashError{},
+			},
+			expected: []any{
+				gledger.ConwayUtxowScriptIntegrityHashMismatch,
+				[]any{[]any{}, []any{hash}},
+				[]any{preimage},
+			},
+		},
+		"hash not needed": {
+			cause: &eras.ScriptIntegrityHashMismatchError{
+				ProtocolMajor: 11,
+				Supplied:      &hash,
+				Err: lcommon.ExtraneousScriptDataHashError{
+					Provided: hash,
+				},
+			},
+			expected: []any{
+				gledger.ConwayUtxowScriptIntegrityHashMismatch,
+				[]any{[]any{hash}, []any{}},
+				[]any{},
+			},
+		},
+		"hash not needed before protocol version 11": {
+			cause: &eras.ScriptIntegrityHashMismatchError{
+				ProtocolMajor: 10,
+				Supplied:      &hash,
+				Err: lcommon.ExtraneousScriptDataHashError{
+					Provided: hash,
+				},
+			},
+			expected: []any{
+				gledger.ConwayUtxowPPViewHashesDontMatch,
+				[]any{hash},
+				[]any{},
+			},
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			reason := newLocalTxSubmissionRejectReason(
+				gledger.EraIdConway, tc.cause,
+			)
+			var cborReason cborRejectReason
+			require.ErrorAs(t, reason, &cborReason)
+			wire, err := cborReason.MarshalCBOR()
+			require.NoError(t, err)
+			expected, err := cbor.Encode([]any{[]any{
+				gledger.EraIdConway,
+				[]any{[]any{gledger.ConwayLedgerUtxowFailure, tc.expected}},
+			}})
+			require.NoError(t, err)
+			assert.Equal(t, expected, wire)
+		})
+	}
 }
 
 func TestLocalTxSubmissionRejectReason_ConwayUnrecognizedKeepsWrapperContext(
@@ -644,10 +811,10 @@ func TestLocalTxSubmissionServerSubmitTx_RejectsUnrepresentableEra(
 
 func localTxSubmissionTestCtx() olocaltxsubmission.CallbackContext {
 	return olocaltxsubmission.CallbackContext{
-		ConnectionId: connection.ConnectionId{
-			LocalAddr:  &net.TCPAddr{},
-			RemoteAddr: &net.TCPAddr{},
-		},
+		ConnectionId: connection.NewConnectionId(
+			&net.TCPAddr{},
+			&net.TCPAddr{},
+		),
 	}
 }
 
@@ -798,10 +965,10 @@ func (m *blockingLocalTxMempool) AddTransaction(
 }
 
 func localTxSubmissionTestConnId(port int) connection.ConnectionId {
-	return connection.ConnectionId{
-		LocalAddr:  &net.TCPAddr{},
-		RemoteAddr: &net.TCPAddr{Port: port},
-	}
+	return connection.NewConnectionId(
+		&net.TCPAddr{},
+		&net.TCPAddr{Port: port},
+	)
 }
 
 // The validation context must end when the connection is torn down.
@@ -810,16 +977,21 @@ func TestLocalTxSubmissionServerSubmitTx_CancelsOnConnectionClose(
 ) {
 	t.Parallel()
 
-	o := newOuroboros(OuroborosConfig{})
+	cm := connmanager.NewConnectionManager(connmanager.ConnectionManagerConfig{})
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		require.NoError(t, cm.Stop(ctx))
+	})
+	conn := newNtCTestClientConn(t)
+	require.True(t, cm.AddConnection(conn, false, conn.Id().RemoteAddr.String()))
+	o := newOuroboros(OuroborosConfig{ConnManager: cm})
 	pool := newBlockingLocalTxMempool()
 	setTestMempool(t, o, pool)
-	connDone := make(chan struct{})
-	o.localTxSubmissionConnDoneFunc = func(
-		connection.ConnectionId,
-	) <-chan struct{} {
-		return connDone
-	}
-	cb := localTxSubmissionTestCtx()
+	t.Cleanup(func() { close(pool.release) })
+	// Supply no bearer context so this test exercises the manager's
+	// teardown notification independently of the unregistered-bearer path.
+	cb := olocaltxsubmission.CallbackContext{ConnectionId: conn.Id()}
 	result := make(chan error, 1)
 	go func() {
 		result <- o.localtxsubmissionServerSubmitTx(
@@ -831,7 +1003,7 @@ func TestLocalTxSubmissionServerSubmitTx_CancelsOnConnectionClose(
 	)
 	require.NoError(t, valCtx.Err())
 
-	close(connDone)
+	require.NoError(t, conn.Close(t.Context()))
 
 	select {
 	case <-valCtx.Done():

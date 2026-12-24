@@ -15,6 +15,7 @@
 package eras
 
 import (
+	"math"
 	"sync"
 
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -36,23 +37,44 @@ import (
 // body is seen with two witness sets, the first set's entry stays cached and
 // each validation of the second verifies inline.
 //
-// The cache holds two generations of at most signatureResultCacheGeneration
-// entries each. A lookup that hits the older generation moves the entry to
-// the newer one, and filling the newer one discards the older.
+// The cache holds two generations of at most generationSize entries each. A
+// lookup that hits the older generation moves the entry to the newer one, and
+// filling the newer one discards the older. A generation holds as many
+// transactions as a mempool of small signed transactions can, so a pending
+// transaction stays cached between revalidations.
 type SignatureResultCache struct {
-	mu       sync.Mutex
-	current  map[lcommon.Blake2b256]*lcommon.PreverifiedSignatures
-	previous map[lcommon.Blake2b256]*lcommon.PreverifiedSignatures
+	mu sync.Mutex
+	// generationSize below minSignatureResultCacheGeneration, including zero,
+	// means that minimum.
+	generationSize int
+	current        map[lcommon.Blake2b256]*lcommon.PreverifiedSignatures
+	previous       map[lcommon.Blake2b256]*lcommon.PreverifiedSignatures
 }
 
-// signatureResultCacheGeneration bounds each generation. An entry costs about
-// 100 bytes, so the cache stays under a megabyte while covering a full
-// mempool many times over.
-const signatureResultCacheGeneration = 4096
+const (
+	// minSignatureResultCacheGeneration is the smallest generation, which
+	// also covers the blocks a node applies outside its mempool.
+	minSignatureResultCacheGeneration = 4096
+	// smallSignedTxBytes sits below the roughly 230 bytes of mempool
+	// capacity, CBOR plus the output the overlay retains, that a transaction
+	// with one input, one enterprise-address output and one vkey witness
+	// takes. It is not a floor: a pool of smaller transactions holds more
+	// than a generation, and that excess is verified again on each pass.
+	smallSignedTxBytes = 200
+)
 
-// NewSignatureResultCache returns an empty cache ready for use.
-func NewSignatureResultCache() *SignatureResultCache {
+// NewSignatureResultCache returns an empty cache for a mempool of
+// mempoolBytes capacity; zero or less gives the minimum size.
+//
+// Each generation holds mempoolBytes/200 entries, at least 4096. An entry
+// costs about 150 bytes (more when it holds a verification error), and the
+// two generations fill as transactions are seen, so a full cache takes about
+// 1.5 bytes per byte of mempool capacity: about 40 MB for a 25 MiB mempool.
+func NewSignatureResultCache(mempoolBytes int64) *SignatureResultCache {
 	return &SignatureResultCache{
+		generationSize: int(
+			max(0, min(mempoolBytes/smallSignedTxBytes, math.MaxInt32)),
+		),
 		current: make(map[lcommon.Blake2b256]*lcommon.PreverifiedSignatures),
 	}
 }
@@ -73,11 +95,6 @@ func signatureResultCacheFor(ls lcommon.LedgerState) *SignatureResultCache {
 	return provider.SignatureResultCache()
 }
 
-// preverifySignaturesFunc is a test seam: production always resolves to
-// lcommon.PreverifySignatures. Tests substitute a counting wrapper to prove
-// the cache verifies each transaction once.
-var preverifySignaturesFunc = lcommon.PreverifySignatures
-
 // Verify returns the outcome of verifying tx's vkey and bootstrap witness
 // signatures, verifying them only when the cache has no outcome for tx. It
 // returns nil for a Byron transaction, whose witnesses gouroboros always
@@ -93,7 +110,7 @@ func (c *SignatureResultCache) Verify(
 		return nil
 	}
 	if c == nil {
-		return preverifySignaturesFunc(tx)
+		return lcommon.PreverifySignatures(tx)
 	}
 	key := tx.Hash()
 	c.mu.Lock()
@@ -109,7 +126,7 @@ func (c *SignatureResultCache) Verify(
 	}
 	// Verify outside the lock: concurrent callers for one transaction may
 	// both verify it, and both store the same outcome.
-	result = preverifySignaturesFunc(tx)
+	result = lcommon.PreverifySignatures(tx)
 	c.mu.Lock()
 	c.addLocked(key, result)
 	c.mu.Unlock()
@@ -128,11 +145,12 @@ func (c *SignatureResultCache) addLocked(
 	if _, ok := c.current[key]; ok {
 		return
 	}
-	if len(c.current) >= signatureResultCacheGeneration {
+	size := max(c.generationSize, minSignatureResultCacheGeneration)
+	if len(c.current) >= size {
 		c.previous = c.current
 		c.current = make(
 			map[lcommon.Blake2b256]*lcommon.PreverifiedSignatures,
-			signatureResultCacheGeneration,
+			size,
 		)
 	}
 	c.current[key] = result

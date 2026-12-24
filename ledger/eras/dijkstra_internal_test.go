@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math/big"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -31,7 +32,6 @@ import (
 	gdijkstra "github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	"github.com/blinklabs-io/gouroboros/ledger/mary"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
-	"github.com/blinklabs-io/plutigo/cek"
 	"github.com/blinklabs-io/plutigo/data"
 	"github.com/blinklabs-io/plutigo/lang"
 	"github.com/blinklabs-io/plutigo/syn"
@@ -379,19 +379,28 @@ func TestValidateTxDijkstraDoesNotTreatPhase1FailureAsPhase2Failure(
 	require.ErrorIs(t, err, phase1Sentinel)
 }
 
+func dijkstraInvalidStartupCost(t *testing.T, version lang.LanguageVersion, model []int64) []int64 {
+	t.Helper()
+	index := slices.Index(lang.GetParamNamesForVersion(version), "cekStartupCost-exBudgetCPU")
+	require.GreaterOrEqual(t, index, 0)
+	require.Less(t, index, len(model))
+	invalid := slices.Clone(model)
+	invalid[index] = -1
+	return invalid
+}
+
+func decodeDijkstraValidityOutcomeTx(t *testing.T, tx *gdijkstra.DijkstraTransaction) *gdijkstra.DijkstraTransaction {
+	t.Helper()
+	raw, err := cbor.Encode(tx)
+	require.NoError(t, err)
+	decoded, err := gdijkstra.NewDijkstraTransactionFromCbor(raw)
+	require.NoError(t, err)
+	return decoded
+}
+
 func TestValidateTxDijkstraKeepsEvalContextFailuresLocal(t *testing.T) {
+	// The minimal guarding transaction isolates phase 2 from UTXO rules.
 	disablePhase1RulesForTest(t)
-	original := pooledDijkstraEvalContext
-	t.Cleanup(func() { pooledDijkstraEvalContext = original })
-	evalErr := errors.New("Dijkstra evaluation context unavailable")
-	pooledDijkstraEvalContext = func(
-		version lang.LanguageVersion,
-		_ uint,
-		_ []int64,
-	) (*cek.EvalContext, error) {
-		require.Equal(t, lang.LanguageVersionV3, version)
-		return nil, evalErr
-	}
 	tx := newDijkstraGuardingValidityOutcomeTx(
 		t,
 		true,
@@ -400,10 +409,78 @@ func TestValidateTxDijkstraKeepsEvalContextFailuresLocal(t *testing.T) {
 		lcommon.ExUnits{Steps: 1, Memory: 1},
 	)
 	pp := dijkstraValidityOutcomePParams(t)
-	pp.CostModels = map[uint][]int64{2: pp.CostModels[2]}
-	err := ValidateTxDijkstra(tx, 0, newMockLedgerState(), pp)
-	require.ErrorIs(t, err, evalErr)
+	pp.CostModels = map[uint][]int64{2: dijkstraInvalidStartupCost(t, lang.LanguageVersionV3, pp.CostModels[2])}
+	err := ValidateTxDijkstra(decodeDijkstraValidityOutcomeTx(t, tx), 0, newMockLedgerState(), pp)
+	require.ErrorContains(t, err, "build Plutus V3 evaluation context")
+	require.ErrorContains(t, err, "cekStartupCost-exBudgetCPU is -1")
+	require.ErrorAs(t, err, new(*localRuleValidationError))
 	require.False(t, IsSemanticRuleValidationError(err))
+}
+
+// An unused language's malformed cost model must not reject a transaction
+// whose needed scripts all use another language, including when an input or
+// reference input merely carries an unexecuted script of the unused language.
+func TestValidateTxDijkstraIgnoresUnusedMalformedCostModel(t *testing.T) {
+	// Not parallel because the phase-1 validation rules are replaced.
+	disablePhase1RulesForTest(t)
+	spendIn := shelley.MustNewShelleyTransactionInput(
+		"a228b482a1aae768e4a796380f49e021d9c21f70d3c12cb186b188dedfc0ee11", 0,
+	)
+	refIn := shelley.MustNewShelleyTransactionInput(
+		"b228b482a1aae768e4a796380f49e021d9c21f70d3c12cb186b188dedfc0ee22", 0,
+	)
+	unusedV1Output := func() babbage.BabbageTransactionOutput {
+		return babbage.BabbageTransactionOutput{
+			OutputAddress: newTestKeyAddress(t),
+			OutputAmount:  mary.MaryTransactionOutputValue{Amount: 2_000_000},
+			TxOutScriptRef: &lcommon.ScriptRef{
+				Type:   lcommon.ScriptRefTypePlutusV1,
+				Script: lcommon.PlutusV1Script([]byte{0x01, 0x02}),
+			},
+		}
+	}
+	tests := []struct {
+		name  string
+		setup func(*gdijkstra.DijkstraTransaction, *mockLedgerState)
+	}{
+		{name: "witness scripts only", setup: func(
+			*gdijkstra.DijkstraTransaction, *mockLedgerState,
+		) {
+		}},
+		{name: "unused reference script on reference input", setup: func(
+			tx *gdijkstra.DijkstraTransaction, ls *mockLedgerState,
+		) {
+			ls.addUtxo(refIn, unusedV1Output())
+			tx.Body.TxReferenceInputs = cbor.NewSetType(
+				[]shelley.ShelleyTransactionInput{refIn},
+				false,
+			)
+		}},
+		{name: "unused reference script on spent input", setup: func(
+			tx *gdijkstra.DijkstraTransaction, ls *mockLedgerState,
+		) {
+			ls.addUtxo(spendIn, unusedV1Output())
+			tx.Body.TxInputs = conway.NewConwayTransactionInputSet(
+				[]shelley.ShelleyTransactionInput{spendIn},
+			)
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tx := newDijkstraGuardingValidityOutcomeTx(
+				t,
+				true,
+				lang.LanguageVersionV4,
+				false,
+				lcommon.ExUnits{Steps: 1_000_000, Memory: 1_000_000},
+			)
+			ls := newMockLedgerState()
+			tc.setup(tx, ls)
+			pp := dijkstraValidityOutcomePParams(t)
+			pp.CostModels[0] = dijkstraInvalidStartupCost(t, lang.LanguageVersionV1, pp.CostModels[0])
+			require.NoError(t, ValidateTxDijkstra(decodeDijkstraValidityOutcomeTx(t, tx), 0, ls, pp))
+		})
+	}
 }
 
 // TestValidateTxDijkstraSkipPhase2StillValidatesRequiredRedeemers pins the
@@ -1001,13 +1078,15 @@ func TestDijkstraEvaluationFeeChargesChildRefScripts(t *testing.T) {
 	state := newRefFeeTestState(t, size)
 	params := refFeeTestParams()
 	var exUnits lcommon.ExUnits
+	topTx := newRefFeeTestTx(t, refFeeTestBase, false)
+	childTx := newRefFeeTestTx(t, refFeeTestBase, true)
 
 	topFee, err := dijkstraEvaluationFee(
-		newRefFeeTestTx(t, refFeeTestBase, false), state, params, exUnits,
+		topTx, TxSizeForFee(topTx), state, params, exUnits,
 	)
 	require.NoError(t, err)
 	childFee, err := dijkstraEvaluationFee(
-		newRefFeeTestTx(t, refFeeTestBase, true), state, params, exUnits,
+		childTx, TxSizeForFee(childTx), state, params, exUnits,
 	)
 	require.NoError(t, err)
 	require.Equal(

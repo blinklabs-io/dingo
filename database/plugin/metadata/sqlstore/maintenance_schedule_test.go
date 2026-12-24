@@ -23,8 +23,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/stretchr/testify/require"
 	_ "modernc.org/sqlite"
 )
@@ -33,27 +35,21 @@ import (
 // into the Config fields that schedule it.
 type scheduledJob struct {
 	name string
-	wire func(cfg *Config, every time.Duration, calls *atomic.Uint32)
+	wire func(cfg *Config, every time.Duration, run func(context.Context) error)
 }
 
 var scheduledJobs = []scheduledJob{
 	{
 		name: "maintenance",
-		wire: func(cfg *Config, every time.Duration, calls *atomic.Uint32) {
-			cfg.Maintenance = func(context.Context) error {
-				calls.Add(1)
-				return nil
-			}
+		wire: func(cfg *Config, every time.Duration, run func(context.Context) error) {
+			cfg.Maintenance = run
 			cfg.MaintenanceInterval = every
 		},
 	},
 	{
 		name: "vacuum",
-		wire: func(cfg *Config, every time.Duration, calls *atomic.Uint32) {
-			cfg.Vacuum = func(context.Context) error {
-				calls.Add(1)
-				return nil
-			}
+		wire: func(cfg *Config, every time.Duration, run func(context.Context) error) {
+			cfg.Vacuum = run
 			cfg.VacuumInterval = every
 		},
 	},
@@ -66,14 +62,17 @@ func newScheduledStore(
 	calls *atomic.Uint32,
 ) *Store {
 	t.Helper()
-	return newScheduledStoreWithLogger(t, job, every, calls, nil)
+	return newScheduledStoreWithLogger(t, job, every, func(context.Context) error {
+		calls.Add(1)
+		return nil
+	}, nil)
 }
 
 func newScheduledStoreWithLogger(
 	t *testing.T,
 	job scheduledJob,
 	every time.Duration,
-	calls *atomic.Uint32,
+	run func(context.Context) error,
 	logger *slog.Logger,
 ) *Store {
 	t.Helper()
@@ -91,7 +90,7 @@ func newScheduledStoreWithLogger(
 		Logger:            logger,
 		LazyHotStatements: true,
 	}
-	job.wire(&cfg, every, calls)
+	job.wire(&cfg, every, run)
 	store, err := New(cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, store.Close()) })
@@ -134,83 +133,69 @@ func TestStorePostponesScheduledJobWhileWritePoolBusy(t *testing.T) {
 	}
 }
 
-// The delay before each run comes from Store.tickDelay rather than the bare
-// interval, so a day-long interval cannot be phase-locked to process start.
-func TestStoreSchedulesJobsWithTickDelay(t *testing.T) {
-	t.Parallel()
-	for _, job := range scheduledJobs {
-		t.Run(job.name, func(t *testing.T) {
-			t.Parallel()
-			var calls atomic.Uint32
-			store := newScheduledStore(t, job, 24*time.Hour, &calls)
-			store.tickDelay = func(time.Duration) time.Duration {
-				return time.Millisecond
-			}
-			require.NoError(t, store.Start(t.Context()))
-			require.Eventually(
-				t,
-				func() bool { return calls.Load() > 0 },
-				10*time.Second,
-				10*time.Millisecond,
-				"%s ignored the scheduled tick delay",
-				job.name,
-			)
-		})
-	}
-}
-
-// A run postponed by a busy write pool waits for its retry delay, which also
-// comes from Store.tickDelay: with a day-long interval the retry has to be
-// the short busy-retry delay, not another interval.
-func TestStoreRetriesPostponedJobWithTickDelay(t *testing.T) {
-	t.Parallel()
-	for _, job := range scheduledJobs {
-		t.Run(job.name, func(t *testing.T) {
-			t.Parallel()
-			var calls atomic.Uint32
-			store := newScheduledStore(t, job, 24*time.Hour, &calls)
-			store.tickDelay = func(time.Duration) time.Duration {
-				return time.Millisecond
-			}
-			writer, err := store.writeDB.Conn(t.Context())
-			require.NoError(t, err)
-			defer writer.Close()
-			require.NoError(t, store.Start(t.Context()))
-
-			require.Never(
-				t,
-				func() bool { return calls.Load() > 0 },
-				100*time.Millisecond,
-				10*time.Millisecond,
-				"%s ran while the write pool was busy",
-				job.name,
-			)
-			require.NoError(t, writer.Close())
-			require.Eventually(
-				t,
-				func() bool { return calls.Load() > 0 },
-				10*time.Second,
-				10*time.Millisecond,
-				"%s was not retried after the write pool went quiet",
-				job.name,
-			)
-		})
-	}
-}
-
-func TestJitteredIntervalStaysWithinBoundsAndVaries(t *testing.T) {
+// Each actual job firing uses the configured interval plus a fresh jitter.
+func TestStoreSchedulesJobsWithJitter(t *testing.T) {
 	t.Parallel()
 	const every = 24 * time.Hour
-	// A store built by New must schedule with the jittered delay by default.
-	store := newScheduledStore(t, scheduledJobs[0], every, &atomic.Uint32{})
-	seen := map[time.Duration]struct{}{}
-	for range 64 {
-		delay := store.tickDelay(every)
-		require.GreaterOrEqual(t, delay, every)
-		require.LessOrEqual(t, delay, every+every/10)
-		seen[delay] = struct{}{}
+	for _, job := range scheduledJobs {
+		t.Run(job.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				ticks := make(chan time.Time, 1)
+				store := newScheduledStoreWithLogger(t, job, every,
+					func(ctx context.Context) error {
+						select {
+						case ticks <- time.Now():
+							return nil
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+					}, nil)
+				last := time.Now()
+				require.NoError(t, store.Start(t.Context()))
+				seen := map[time.Duration]struct{}{}
+				for range 4 {
+					tick := testutil.RequireReceive(t, ticks, 2*every, "scheduled job")
+					delay := tick.Sub(last)
+					require.GreaterOrEqual(t, delay, every)
+					require.LessOrEqual(t, delay, every+every/10)
+					seen[delay] = struct{}{}
+					last = tick
+				}
+				require.Greater(t, len(seen), 1, "successive intervals must vary")
+			})
+		})
 	}
-	require.Greater(t, len(seen), 1, "interval must vary between runs")
+}
+
+// A busy write pool postpones a day-long job and retries within the
+// one-minute busy interval plus jitter.
+func TestStoreRetriesPostponedJob(t *testing.T) {
+	t.Parallel()
+	const every = 24 * time.Hour
+	const firstLatest = every + every/10
+	const retryLatest = time.Minute + time.Minute/10
+	for _, job := range scheduledJobs {
+		t.Run(job.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				var calls atomic.Uint32
+				store := newScheduledStore(t, job, every, &calls)
+				writer, err := store.writeDB.Conn(t.Context())
+				require.NoError(t, err)
+				defer writer.Close()
+				require.NoError(t, store.Start(t.Context()))
+
+				time.Sleep(firstLatest)
+				synctest.Wait()
+				require.Zero(t, calls.Load(), "job ran with a writer checked out")
+				require.NoError(t, writer.Close())
+				time.Sleep(retryLatest)
+				synctest.Wait()
+				require.EqualValues(t, 1, calls.Load(), "the short retry did not run")
+			})
+		})
+	}
 }
 
 func TestJitteredIntervalAtMaximumAcceptedDuration(t *testing.T) {
@@ -246,37 +231,36 @@ func (b *lockedBuffer) String() string {
 // never run and never say so.
 func TestStoreWarnsWhenJobKeepsBeingPostponed(t *testing.T) {
 	t.Parallel()
+	const every = 24 * time.Hour
+	const firstLatest = every + every/10
+	const retryLatest = time.Minute + time.Minute/10
+	const warnLatest = firstLatest + (postponeWarnEvery-1)*retryLatest
 	for _, job := range scheduledJobs {
 		t.Run(job.name, func(t *testing.T) {
 			t.Parallel()
-			var out lockedBuffer
-			var calls atomic.Uint32
-			store := newScheduledStoreWithLogger(
-				t, job, 24*time.Hour, &calls,
-				slog.New(slog.NewTextHandler(&out, nil)),
-			)
-			store.tickDelay = func(time.Duration) time.Duration {
-				return time.Millisecond
-			}
-			writer, err := store.writeDB.Conn(t.Context())
-			require.NoError(t, err)
-			defer writer.Close()
-			require.NoError(t, store.Start(t.Context()))
+			synctest.Test(t, func(t *testing.T) {
+				var out lockedBuffer
+				var calls atomic.Uint32
+				store := newScheduledStoreWithLogger(t, job, every,
+					func(context.Context) error {
+						calls.Add(1)
+						return nil
+					},
+					slog.New(slog.NewTextHandler(&out, nil)),
+				)
+				writer, err := store.writeDB.Conn(t.Context())
+				require.NoError(t, err)
+				defer writer.Close()
+				require.NoError(t, store.Start(t.Context()))
 
-			require.Eventually(
-				t,
-				func() bool {
-					return strings.Contains(
-						out.String(),
-						"postponed while the write pool is busy",
-					)
-				},
-				10*time.Second,
-				10*time.Millisecond,
-				"%s postponement went unreported",
-				job.name,
-			)
-			require.Zero(t, calls.Load())
+				time.Sleep(every)
+				synctest.Wait()
+				require.NotContains(t, out.String(), "postponed while the write pool is busy")
+				time.Sleep(warnLatest - every)
+				synctest.Wait()
+				require.Contains(t, out.String(), "postponed while the write pool is busy")
+				require.Zero(t, calls.Load())
+			})
 		})
 	}
 }

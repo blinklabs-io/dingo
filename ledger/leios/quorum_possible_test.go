@@ -19,6 +19,7 @@ import (
 	"math/big"
 	"testing"
 
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/stretchr/testify/require"
 )
 
@@ -124,14 +125,12 @@ func keyedFixture(t *testing.T, keyedPools int) *managerFixture {
 	return newManagerFixture(
 		t,
 		func(f *managerFixture, cfg *VoteManagerConfig) {
-			entries := make(map[string]string, keyedPools)
+			entries := make(map[string]*lcommon.LeiosKey, keyedPools)
 			for i := range keyedPools {
 				hash := testPoolHash(byte(i + 1))
-				entries[hash] = f.registryEntries[hash]
+				entries[hash] = f.registeredKeys[hash]
 			}
-			registry, err := NewVoterRegistry(entries)
-			require.NoError(t, err)
-			cfg.Registry = registry
+			cfg.KeyProvider = &fakeLeiosKeyProvider{keys: entries}
 		},
 	)
 }

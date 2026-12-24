@@ -15,6 +15,7 @@
 package forging
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -67,7 +68,14 @@ func newLeiosCandidatePreparation(
 func prepareLeiosCandidate(tx MempoolTransaction) preparedLeiosCandidate {
 	result := prepareLeiosCandidateBytes(tx)
 	if result.err == nil {
-		result.tx, result.err = decodeMempoolTx(tx)
+		result.tx = tx.Decoded
+		if result.tx != nil && (result.tx.Type() != int(tx.Type) ||
+			!bytes.Equal(result.tx.Cbor(), tx.Cbor)) {
+			result.tx = nil
+		}
+		if result.tx == nil {
+			result.tx, result.err = decodeMempoolTx(tx)
+		}
 	}
 	return result
 }

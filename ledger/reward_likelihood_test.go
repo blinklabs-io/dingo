@@ -16,12 +16,14 @@ package ledger
 
 import (
 	"bytes"
+	"context"
 	"math"
 	"math/big"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/ledger/epochengine"
+	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/ledger/rewards"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/stretchr/testify/require"
@@ -192,4 +194,177 @@ func TestRewardLikelihoodChainsWithinOneTransaction(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, state)
 	require.Equal(t, uint64(1), state.Epoch)
+}
+
+// The ledger records a likelihood for every pool registered in the reward
+// snapshot, a pool without delegated stake included (Left (StakeShare 0) in
+// startStep's makeLikelihoods), and getTopRankedPools ranks only pools holding
+// one. A zero-stake pool has no reward pool input, so its likelihood must come
+// from the snapshot's pool set, carrying its decayed history forward. A pool
+// with a reward input takes its stake from that input, not from its snapshot
+// row.
+func TestRewardLikelihoodCoversZeroStakeSnapshotPools(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	ls := newPoolDistr2Ledger(t, db)
+	staked := bytes.Repeat([]byte{0x33}, 28)
+	unstaked := bytes.Repeat([]byte{0x34}, 28)
+	const snapshotEpoch = 3
+	require.NoError(t, seedDB(t, db).SavePoolStakeSnapshots(
+		[]*models.PoolStakeSnapshot{
+			{
+				Epoch:          snapshotEpoch,
+				SnapshotType:   models.PoolStakeSnapshotTypeMark,
+				PoolKeyHash:    append([]byte(nil), staked...),
+				TotalStake:     20_000,
+				DelegatorCount: 1,
+			},
+			{
+				Epoch:        snapshotEpoch,
+				SnapshotType: models.PoolStakeSnapshotTypeMark,
+				PoolKeyHash:  append([]byte(nil), unstaked...),
+			},
+		},
+		nil,
+	))
+	params := rewards.Parameters{
+		Decentralization: big.NewRat(0, 1),
+		ActiveSlotsCoeff: big.NewRat(1, 10),
+		EpochLength:      100,
+	}
+	history := make([]float32, epochengine.RewardLikelihoodSampleCount)
+	for i := range history {
+		history[i] = -float32(i) / 10
+	}
+	encodedHistory, err := epochengine.EncodeRewardLikelihood(history)
+	require.NoError(t, err)
+	require.NoError(t, ls.rewardLikelihoodDB().SaveRewardLikelihoodState(
+		&models.RewardLikelihoodState{Epoch: 4, Complete: true},
+		[]*models.RewardPoolLikelihood{{
+			Epoch:       4,
+			PoolKeyHash: unstaked,
+			LogWeights:  encodedHistory,
+		}},
+		nil,
+	))
+	app := &epochengine.StakeRewardApplication{
+		Params:           params,
+		Pots:             &models.RewardAdaPots{CapturedSlot: 450},
+		Epochs:           epochengine.StakeRewardEpochs{Snapshot: snapshotEpoch, Pots: 4},
+		TotalCirculation: 1_000_000,
+		LikelihoodPoolInputs: []*models.RewardPoolInput{{
+			PoolKeyHash:    staked,
+			DelegatedStake: 10_000,
+		}},
+		LikelihoodBlockCounts: map[string]uint64{string(staked): 1},
+	}
+	require.NoError(t, ls.engine().SaveRewardLikelihoodForApplication(app, 500, nil))
+
+	rows, err := ls.rewardLikelihoodDB().GetRewardPoolLikelihoods(5, nil)
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+	got := make(map[string][]float32, len(rows))
+	for _, row := range rows {
+		require.NotContains(t, got, string(row.PoolKeyHash))
+		values, err := epochengine.DecodeRewardLikelihood(row.LogWeights)
+		require.NoError(t, err)
+		got[string(row.PoolKeyHash)] = values
+	}
+	require.Contains(t, got, string(staked))
+	require.Contains(t, got, string(unstaked))
+	wantUnstaked, err := epochengine.CombineRewardLikelihood(
+		history,
+		epochengine.RewardPoolLikelihood(0, 100, epochengine.RewardLeaderProbability(0.1, 0, 0)),
+	)
+	require.NoError(t, err)
+	require.Equal(t, wantUnstaked, got[string(unstaked)])
+	wantStaked, err := epochengine.CombineRewardLikelihood(
+		make([]float32, epochengine.RewardLikelihoodSampleCount),
+		epochengine.RewardPoolLikelihood(1, 100, epochengine.RewardLeaderProbability(0.1, 0.01, 0)),
+	)
+	require.NoError(t, err)
+	require.Equal(t, wantStaked, got[string(staked)])
+}
+
+// A snapshot pool can lack a reward pool input while holding stake, as when
+// its registration data is incomplete and the reward round skips it. Its
+// likelihood still has to count the blocks it made in the performance epoch;
+// the reward round loads counts only for its own inputs.
+func TestRewardLikelihoodCountsBlocksOfSnapshotPoolWithoutRewardInput(
+	t *testing.T,
+) {
+	t.Parallel()
+	ls, db := newRewardCalculationTestLedger(t)
+	const (
+		snapshotEpoch    = uint64(2)
+		performanceEpoch = uint64(3)
+	)
+	rewarded := rewardCalcHash(0x35)
+	skipped := rewardCalcHash(0x36)
+	var skippedID lcommon.PoolKeyHash
+	copy(skippedID[:], skipped)
+	require.NoError(t, seedDB(t, db).SetEpoch(
+		100, performanceEpoch, nil, nil, nil, nil,
+		eras.ShelleyEraDesc.Id, 1, 100, nil,
+	))
+	for i := range uint64(2) {
+		require.NoError(t, fxMintBlock(
+			t, db, context.Background(), skippedID, i+1, 120+i, nil,
+		))
+	}
+	require.NoError(t, seedDB(t, db).SavePoolStakeSnapshots(
+		[]*models.PoolStakeSnapshot{
+			{
+				Epoch:          snapshotEpoch,
+				SnapshotType:   models.PoolStakeSnapshotTypeMark,
+				PoolKeyHash:    append([]byte(nil), rewarded...),
+				TotalStake:     10_000,
+				DelegatorCount: 1,
+			},
+			{
+				Epoch:          snapshotEpoch,
+				SnapshotType:   models.PoolStakeSnapshotTypeMark,
+				PoolKeyHash:    append([]byte(nil), skipped...),
+				TotalStake:     20_000,
+				DelegatorCount: 1,
+			},
+		},
+		nil,
+	))
+	app := &epochengine.StakeRewardApplication{
+		Params: rewards.Parameters{
+			Decentralization: big.NewRat(0, 1),
+			ActiveSlotsCoeff: big.NewRat(1, 10),
+			EpochLength:      100,
+		},
+		Pots: &models.RewardAdaPots{CapturedSlot: 350},
+		Epochs: epochengine.StakeRewardEpochs{
+			Snapshot:    snapshotEpoch,
+			Performance: performanceEpoch,
+			Pots:        performanceEpoch,
+		},
+		TotalCirculation: 1_000_000,
+		LikelihoodPoolInputs: []*models.RewardPoolInput{{
+			PoolKeyHash:    rewarded,
+			DelegatedStake: 10_000,
+		}},
+		LikelihoodBlockCounts: map[string]uint64{string(rewarded): 0},
+	}
+	require.NoError(t, ls.engine().SaveRewardLikelihoodForApplication(app, 400, nil))
+
+	rows, err := ls.rewardLikelihoodDB().GetRewardPoolLikelihoods(4, nil)
+	require.NoError(t, err)
+	var got []float32
+	for _, row := range rows {
+		if bytes.Equal(row.PoolKeyHash, skipped) {
+			got, err = epochengine.DecodeRewardLikelihood(row.LogWeights)
+			require.NoError(t, err)
+		}
+	}
+	want, err := epochengine.CombineRewardLikelihood(
+		make([]float32, epochengine.RewardLikelihoodSampleCount),
+		epochengine.RewardPoolLikelihood(2, 100, epochengine.RewardLeaderProbability(0.1, 0.02, 0)),
+	)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
 }

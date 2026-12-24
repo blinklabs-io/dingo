@@ -15,6 +15,7 @@
 package database
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 
@@ -24,11 +25,17 @@ import (
 
 var _ types.PayloadResolver = (*Database)(nil)
 
-// ResolvePayload returns the bytes the encoded CborOffset names, read from
+// ResolvePayload reads inline bytes for the released migration source, and
+// otherwise returns the bytes the encoded CborOffset names, read from
 // the block stores through the block cache. A block the chain no longer holds
 // is read from its retained rolled-back body, so a row above a rollback's
 // fork point stays readable until the IndexerDB writer has removed it.
 func (d *Database) ResolvePayload(encoded []byte) ([]byte, error) {
+	// The v0.94.2 source keeps inline payloads even after its IndexerDB copy
+	// is converted to offsets. Only that one-time migration reads this role.
+	if d.config.Role == RoleReleased {
+		return bytes.Clone(encoded), nil
+	}
 	if types.IsExpiredPayload(encoded) {
 		expired, err := types.DecodeExpiredPayload(encoded)
 		if err != nil {

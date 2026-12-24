@@ -38,18 +38,17 @@ import (
 
 // restoreInterruptHelperEnv, when set in the environment, makes
 // TestRestoreRetryReclaimsKilledAttemptWork act as a helper
-// child process instead of a normal test: it calls lifecycle.Restore for
-// real and blocks until killed, rather than running the assertions below.
+// child process. It runs RestoreValidated and blocks until killed, leaving
+// the assertions to the parent process.
 // This is the standard Go re-exec pattern for testing a real OS signal
 // (used throughout the stdlib's own os/exec tests) — it re-executes the
 // already-compiled test binary (os.Args[0]) filtered to just this one test
 // via -test.run, rather than needing to build a separate dingo binary.
 const restoreInterruptHelperEnv = "DINGO_LIFECYCLE_RESTORE_INTERRUPT_HELPER"
 
-// runRestoreInterruptHelper is the child-process body described above. It
-// is not itself a real test: it calls lifecycle.Restore for real against
-// the parent-provided directories and blocks (inside RestoreFrom's read
-// of the FIFO the parent set up) until the parent kills this process.
+// runRestoreInterruptHelper calls RestoreValidated against the parent's
+// directories. It blocks on RestoreFrom's FIFO read until the parent
+// kills it.
 func runRestoreInterruptHelper() {
 	snapshotDir := os.Getenv("DINGO_TEST_RESTORE_SNAPSHOT_DIR")
 	targetDir := os.Getenv("DINGO_TEST_RESTORE_TARGET_DIR")
@@ -57,12 +56,13 @@ func runRestoreInterruptHelper() {
 	_ = badger.RegisterProvider(host)
 	_ = sqlite.RegisterProvider(host)
 	_ = chunkfile.RegisterProvider(host)
-	_, _ = lifecycle.Restore(
+	_, _ = lifecycle.RestoreValidated(
 		context.Background(),
 		host,
 		nil,
 		snapshotDir,
 		targetDir,
+		nil,
 		lifecycle.RestoreStorageConfig{Blob: testutil.BadgerBlobConfig()},
 		// An unkeyed restore refuses a non-regular payload file before any
 		// copy starts; the trust key keeps this child on the copy path.
@@ -154,12 +154,13 @@ func TestRestoreRetryReclaimsKilledAttemptWork(t *testing.T) {
 	require.NoError(t, badger.RegisterProvider(host))
 	require.NoError(t, chunkfile.RegisterProvider(host))
 	require.NoError(t, dbtest.RegisterSQLiteProvider(host))
-	_, err = lifecycle.Restore(
+	_, err = lifecycle.RestoreValidated(
 		context.Background(),
 		host,
 		nil,
 		snapshotDir,
 		targetDir,
+		nil,
 		lifecycle.RestoreStorageConfig{Blob: testutil.BadgerBlobConfig()},
 		lifecycle.WithManifestKey(testTrustKey),
 	)

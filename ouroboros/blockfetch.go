@@ -33,6 +33,7 @@ import (
 	"github.com/blinklabs-io/dingo/ledger"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/protocol/blockfetch"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"go.opentelemetry.io/otel/attribute"
@@ -107,6 +108,17 @@ func maxBlockFetchBlocksForSecurityParam(k int) int {
 // the range.
 var errBlockfetchRangeExceededMaxBlocks = errors.New(
 	"blockfetch range exceeded maximum block count",
+)
+
+// errBlockfetchBatchShortOfEnd is returned by blockfetchServerSendBatch when
+// the chain changed under an in-flight batch and the iterator stopped before
+// the requested end point. BlockFetch has no message for a partial batch and
+// every client treats BatchDone short of the range end as a protocol
+// violation, so the server drops the connection instead. The sentinel marks
+// the condition as already logged and handled, like
+// errBlockfetchRangeExceededMaxBlocks.
+var errBlockfetchBatchShortOfEnd = errors.New(
+	"blockfetch batch ended before the requested range end",
 )
 
 // blockfetchMaxConsecutiveNoBlocks is the number of failed range lookups one
@@ -210,14 +222,6 @@ type blockfetchRangeRequester interface {
 	) (uint64, error)
 }
 
-// blockfetchConnClientFunc resolves the live request-range client for a
-// connection. The production value (blockfetchConnClientLive) looks it up
-// through connManager; tests override the Ouroboros field this is stored in
-// to exercise BlockfetchClientRequestRange without a live connection.
-type blockfetchConnClientFunc func(
-	ouroboros.ConnectionId,
-) (blockfetchRangeRequester, error)
-
 func (o *Ouroboros) blockfetchServerConnOpts() []blockfetch.BlockFetchOptionFunc {
 	return []blockfetch.BlockFetchOptionFunc{
 		blockfetch.WithRequestRangeFunc(
@@ -234,6 +238,17 @@ func (o *Ouroboros) blockfetchClientConnOpts() []blockfetch.BlockFetchOptionFunc
 		// before dingo can intervene (mirrors the chain-sync header path).
 		blockfetch.WithBlockRawFunc(
 			o.instrumentBlockfetchBlockRaw(o.blockfetchClientBlockRaw),
+		),
+		// gouroboros decodes every block before the raw callback runs, so
+		// the size bound has to run here to keep an oversized block from
+		// reaching any decoder.
+		blockfetch.WithBlockPreDecodeFunc(
+			func(_ blockfetch.CallbackContext, blockType uint, raw []byte) error {
+				if err := o.fetchedBlockWithinLimit(blockType, raw); err != nil {
+					return err
+				}
+				return rejectOversizedBlockRationals(blockType, raw)
+			},
 		),
 		// RangeDoneFunc replaces BatchDoneFunc: with RequestPipelining
 		// enabled, every request's terminal outcome (success, NoBlocks, or
@@ -267,6 +282,104 @@ func (o *Ouroboros) blockfetchClientConnOpts() []blockfetch.BlockFetchOptionFunc
 	return opts
 }
 
+// declaredBodySizeFor returns the body size declared by the header of a block
+// this node is fetching.
+func (o *Ouroboros) declaredBodySizeFor(hash []byte) (uint64, bool) {
+	if o.declaredBodySize != nil {
+		return o.declaredBodySize(hash)
+	}
+	if isNilInterface(o.ledgerState) {
+		return 0, false
+	}
+	return o.ledgerState.DeclaredBodySize(hash)
+}
+
+// byronBlockSizeLimitFor returns the largest valid serialized Byron block of
+// the given kind.
+func (o *Ouroboros) byronBlockSizeLimitFor(boundary bool) (uint64, bool) {
+	if o.byronBlockSizeLimit != nil {
+		return o.byronBlockSizeLimit(boundary)
+	}
+	if isNilInterface(o.ledgerState) {
+		return 0, false
+	}
+	return o.ledgerState.ByronBlockSizeLimit(boundary)
+}
+
+// fetchedBlockWithinLimit refuses a fetched block larger than any valid block
+// it could be, before any decoder runs. A Byron block is bounded by the Byron
+// block size limit for its kind. Any later block is bounded by the body size
+// its header declares, when the node holds that header.
+func (o *Ouroboros) fetchedBlockWithinLimit(blockType uint, raw []byte) error {
+	switch blockType {
+	case gledger.BlockTypeByronEbb, gledger.BlockTypeByronMain:
+		limit, ok := o.byronBlockSizeLimitFor(
+			blockType == gledger.BlockTypeByronEbb,
+		)
+		if ok && uint64(len(raw)) > limit {
+			return fmt.Errorf(
+				"byron block of %d bytes exceeds the %d byte limit",
+				len(raw),
+				limit,
+			)
+		}
+		return nil
+	}
+	return blockWithinDeclaredSize(raw, o.declaredBodySizeFor)
+}
+
+// blockWithinDeclaredSize refuses a block longer than its header allows. Block
+// validation requires the body to be exactly the size the header declares,
+// and the body is everything after the header, so a valid block ends at its
+// header plus the declared body, or one break byte later when its array is
+// indefinite-length. The header hash commits to the declared size, so the
+// bound needs no protocol parameters, which a later epoch may change. A block
+// whose header declaredBodySize does not know is left to the decoder.
+func blockWithinDeclaredSize(
+	raw []byte,
+	declaredBodySize func(hash []byte) (uint64, bool),
+) error {
+	header, headerEnd, ok := safedecode.ArrayFirstItem(raw)
+	if !ok {
+		return nil
+	}
+	bodySize, ok := declaredBodySize(lcommon.Blake2b256Hash(header).Bytes())
+	if !ok {
+		return nil
+	}
+	// #nosec G115 -- headerEnd is an offset within raw.
+	limit := uint64(headerEnd) + bodySize
+	if raw[0]&0x1f == 31 {
+		// An indefinite-length array ends with a break byte.
+		limit++
+	}
+	if uint64(len(raw)) > limit {
+		return fmt.Errorf(
+			"block of %d bytes exceeds the %d byte limit its header allows",
+			len(raw),
+			limit,
+		)
+	}
+	return nil
+}
+
+// rejectOversizedBlockRationals refuses a rational the ledger would refuse,
+// whose decode cost is quadratic in its size, before any decoder runs. Peer
+// bytes are decoded before the body is compared with the header's body hash
+// and before the block is matched to a requested range, so this must run from
+// the pre-decode callback as well as ahead of dingo's own decode. The width
+// follows the block's wire format, never the local ledger's protocol version:
+// see rationalWidthForTxType.
+func rejectOversizedBlockRationals(blockType uint, raw []byte) error {
+	if blockType != gledger.BlockTypeDijkstra {
+		return nil
+	}
+	return safedecode.RejectOversizedRationals(
+		raw,
+		rationalWidthForTxType(gledger.TxTypeDijkstra),
+	)
+}
+
 // decodeBlockfetchBlock decodes a fetched block, choosing the decoder by block
 // type. On the Musashi prototype network, blocks tagged Conway (block type 7)
 // carry the Leios header extension (leios_certified/leios_announcement) in a
@@ -279,19 +392,10 @@ func (o *Ouroboros) decodeBlockfetchBlock(
 	blockType uint,
 	raw []byte,
 ) (block gledger.Block, err error) {
-	// Peer bytes are decoded before the body is compared with the header's
-	// body hash, so refuse a rational the ledger would refuse, whose decode
-	// cost is quadratic in its size, before any decoder runs. Only Dijkstra
-	// wire format carries the raw width rule; a Conway-format block is
-	// validated under Conway rules whatever version the ledger reports.
-	rationalWidth := 0
-	if blockType == gledger.BlockTypeDijkstra {
-		rationalWidth = o.peerDecodeLimits(gledger.TxTypeDijkstra).rationalWidth
+	if err := o.fetchedBlockWithinLimit(blockType, raw); err != nil {
+		return nil, err
 	}
-	if err := safedecode.RejectOversizedRationals(
-		raw,
-		rationalWidth,
-	); err != nil {
+	if err := rejectOversizedBlockRationals(blockType, raw); err != nil {
 		return nil, err
 	}
 	defer func() {
@@ -301,7 +405,10 @@ func (o *Ouroboros) decodeBlockfetchBlock(
 	}()
 	if o.config.NetworkMagic == ouroboros.NetworkCardanoMusashi.NetworkMagic &&
 		blockType == gledger.BlockTypeConway {
-		return models.DecodeConwayPeerBlock(raw)
+		return models.DecodeConwayPeerBlock(
+			raw,
+			o.dijkstraHeaderHashEncoding(),
+		)
 	}
 	if blockType == gledger.BlockTypeDijkstra {
 		block, err = models.DecodeDijkstraPeerBlock(raw)
@@ -362,7 +469,7 @@ func (o *Ouroboros) blockfetchClientBlockRaw(
 			tracing.Unsigned("block.type", uint64(blockType)),
 		}
 		_, decodeSpan = tracing.StartAt(
-			context.Background(),
+			o.tracingContext(),
 			"block.body.decode",
 			received,
 			observationAttrs...)
@@ -423,7 +530,7 @@ func (o *Ouroboros) blockfetchClientBlockRaw(
 		)
 		if decodeErr == nil && block != nil {
 			tracing.ObserveHeader(
-				context.Background(),
+				o.tracingContext(),
 				"block.body.decoded",
 				block,
 				decodedAt,
@@ -448,7 +555,7 @@ func (o *Ouroboros) blockfetchClientBlockRaw(
 		)
 	}
 	_, span := tracing.StartHeader(
-		context.Background(),
+		o.tracingContext(),
 		tracing.StageBodyReceived,
 		"block.body_received",
 		block,
@@ -479,7 +586,7 @@ func (o *Ouroboros) blockfetchServerRequestRange(
 	start ocommon.Point,
 	end ocommon.Point,
 ) (retErr error) {
-	observation := observeServedRange(ctx, start, end)
+	observation := observeServedRange(o.tracingContext(), ctx, start, end)
 	if observation != nil {
 		defer func() {
 			if !observation.handedOff {
@@ -902,17 +1009,13 @@ Loop:
 				// surfaced a rollback sentinel with a zero-value Block.
 				// Serving it would stream a [0, null] block that a fetching
 				// peer decodes as a nil-header Byron EBB and crashes
-				// dereferencing it in SlotNumber(). Blockfetch has no
-				// rollback message, so end the batch cleanly; the client
-				// re-requests against its updated chain. Mirrors the
-				// next.Rollback handling in chainsync.
+				// dereferencing it in SlotNumber(). The batch cannot be
+				// completed, so it is abandoned below.
 				break Loop
 			}
 			if next.Block.Slot > end.Slot {
 				// The end point was validated before streaming started, so an
-				// overshoot means the chain changed under the iterator. BlockFetch
-				// has no rollback message; end this batch cleanly and let the peer
-				// request again against the new chain.
+				// overshoot means the chain changed under the iterator.
 				break Loop
 			}
 			if next.Block.Slot == end.Slot &&
@@ -996,6 +1099,25 @@ Loop:
 			}
 		}
 	}
+	if !reachedEnd {
+		// StartBatch committed the protocol to delivering every block
+		// through end. A short BatchDone is a protocol violation that makes
+		// the peer fail the request and tear the connection down anyway, so
+		// drop the transport here.
+		o.config.Logger.Warn(
+			"blockfetch: chain changed mid-batch, closing connection",
+			"connection_id", connectionID,
+			"start_slot", start.Slot,
+			"end_slot", end.Slot,
+			"blocks_served", blocksServed,
+		)
+		o.closeBlockfetchConnection(
+			conn,
+			connectionID,
+			"chain changed before range end after StartBatch",
+		)
+		return errBlockfetchBatchShortOfEnd
+	}
 	// Signal batch completion
 	if err := server.BatchDone(); err != nil {
 		o.config.Logger.Error(
@@ -1065,7 +1187,8 @@ func (o *Ouroboros) reportBlockfetchServerAsyncError(
 	end ocommon.Point,
 	err error,
 ) {
-	if errors.Is(err, errBlockfetchRangeExceededMaxBlocks) {
+	if errors.Is(err, errBlockfetchRangeExceededMaxBlocks) ||
+		errors.Is(err, errBlockfetchBatchShortOfEnd) {
 		// blockfetchServerSendBatch already logged a WARN and closed the
 		// connection for this expected, peer-triggered condition; an Error
 		// log and a second Close() attempt here would be pure noise.
@@ -1152,10 +1275,7 @@ func (o *Ouroboros) blockfetchResetNoBlocks(connId ouroboros.ConnectionId) {
 	o.blockFetchMutex.Unlock()
 }
 
-// blockfetchConnClientLive resolves the live blockfetch client for a
-// connection through connManager. This is the production value of the
-// Ouroboros.blockfetchConnClient seam; see blockfetchConnClientFunc.
-func (o *Ouroboros) blockfetchConnClientLive(
+func (o *Ouroboros) blockfetchConnClient(
 	connId ouroboros.ConnectionId,
 ) (blockfetchRangeRequester, error) {
 	if o.connManager == nil {
@@ -1191,10 +1311,23 @@ func (o *Ouroboros) BlockfetchClientRequestRange(
 ) (uint64, error) {
 	client, err := o.blockfetchConnClient(connId)
 	if err != nil {
-		// blockfetchConnClient names the missing manager or connection.
 		return 0, err
 	}
+	return o.dispatchBlockfetchRange(client, connId, start, end)
+}
+
+func (o *Ouroboros) dispatchBlockfetchRange(
+	client blockfetchRangeRequester,
+	connId ouroboros.ConnectionId,
+	start, end ocommon.Point,
+) (uint64, error) {
 	dispatchStart := time.Now()
+	// Zero makes the client charge one default block when the ledger has
+	// no estimate for the range.
+	var expectedBytes uint64
+	if !isNilInterface(o.ledgerState) {
+		expectedBytes = o.ledgerState.BlockfetchRangeExpectedBytes(start, end)
+	}
 	// context.Background() is deliberate: sendRequestRange's internal waits
 	// (admission against the in-flight byte budget, and the queue-append send
 	// token) already select on the connection's own protocol shutdown channel
@@ -1203,11 +1336,9 @@ func (o *Ouroboros) BlockfetchClientRequestRange(
 	requestId, err := client.RequestRange(
 		context.Background(),
 		blockfetch.RangeRequest{
-			Start: start,
-			End:   end,
-			// Zero (no estimate) makes the client charge one default block
-			// for the range; see LedgerState.BlockfetchRangeExpectedBytes.
-			ExpectedBytes: o.blockfetchRangeBytes(start, end),
+			Start:         start,
+			End:           end,
+			ExpectedBytes: expectedBytes,
 		},
 	)
 	if err != nil {

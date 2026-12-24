@@ -29,21 +29,18 @@ import (
 	"testing"
 	"time"
 
-	"github.com/blinklabs-io/dingo/internal/koiosparity"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
+	pcommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
 )
 
 // TestRunFromGenesisTxInfoThroughput times a UTxO reconstruction against a
-// Koios fake shaped like the mainnet mirror, scaled down 100x: a /tx_info
-// request answers in 60ms, and one chunk in txInfoThroughputStallEvery
-// stalls past the client's header timeout on every attempt of its first
-// fetch and answers when fetched again. It only measures, so it runs only
-// with NODEPARITY_TXINFO_THROUGHPUT set, and logs the wall time, the
-// requests made, and the most ever in flight.
-//
-// Not t.Parallel: it shortens txInfoIndexWaits and the Koios client's retry
-// backoff, both package-level.
+// Koios fake shaped like the mainnet mirror. Server response delays are
+// scaled down 100x, with successful /tx_info requests taking 60ms and one
+// chunk in txInfoThroughputStallEvery returning 504 after 150ms on every
+// attempt of its first fetch. The client uses its production retry backoff.
+// With NODEPARITY_TXINFO_THROUGHPUT set, the test logs wall time, request
+// count, and peak concurrency.
 func TestRunFromGenesisTxInfoThroughput(t *testing.T) {
 	if os.Getenv("NODEPARITY_TXINFO_THROUGHPUT") == "" {
 		t.Skip("set NODEPARITY_TXINFO_THROUGHPUT to measure")
@@ -59,16 +56,6 @@ func TestRunFromGenesisTxInfoThroughput(t *testing.T) {
 		// 1/100 scale a stalled attempt costs 150ms.
 		stall = 150 * time.Millisecond
 	)
-	prevWaits := txInfoIndexWaits
-	txInfoIndexWaits = []time.Duration{
-		100 * time.Millisecond, 200 * time.Millisecond, 400 * time.Millisecond,
-	}
-	koiosparity.SetRetryBackoff5xxForTesting(20 * time.Millisecond)
-	t.Cleanup(func() {
-		txInfoIndexWaits = prevWaits
-		koiosparity.SetRetryBackoff5xxForTesting(time.Millisecond) // TestMain's value
-	})
-
 	server := newGenesisFakeServerWithTransactions(t, blocks)
 	server.ungated = true
 	server.epochBySlot = map[uint64]int{}
@@ -142,13 +129,13 @@ func TestRunFromGenesisTxInfoThroughput(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	start := time.Now()
+	captures := newBoundaryCaptures(t.TempDir())
+	discardLogs := func(string, ...any) {}
 	go func() {
-		done <- RunFromGenesis(
+		done <- replayFromGenesis(
 			ctx, listener.Addr().String(), "preview", magic, koios, nil,
 			func(r EpochResult) { results <- r },
-			nil, nil, false,
-			WithBoundaryCaptureDir(t.TempDir()),
-			withBoundaryFollower(func(context.Context, *boundaryCaptures) {}),
+			discardLogs, pcommon.NewPointOrigin(), false, captures,
 		)
 	}()
 	last := uint64(1 + (blocks-1)/perEpoch)

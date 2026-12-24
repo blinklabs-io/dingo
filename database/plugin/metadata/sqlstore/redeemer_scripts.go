@@ -62,6 +62,15 @@ func (s *Store) redeemerScriptHashes(
 			}
 			continue
 		}
+		if key.Tag == lcommon.RedeemerTagGuarding {
+			// BuildScriptPurpose takes no guards set, so a guarding redeemer
+			// resolves here: its index points into the body's guards in
+			// serialized order, as the ledger's script-purpose walk assigns it.
+			if hash := guardingScriptHash(transaction, key.Index); hash != zero {
+				ret[key] = hash
+			}
+			continue
+		}
 		// None of these purposes reads a resolved input, and the script hash
 		// of a purpose does not depend on the protocol version, which only
 		// shapes the script context built from it.
@@ -89,6 +98,26 @@ func (s *Store) redeemerScriptHashes(
 	return ret, nil
 }
 
+// guardingScriptHash returns the script of the guard a guarding redeemer
+// points at, or the zero hash when the index is past the guards or names a
+// key-hash credential.
+func guardingScriptHash(
+	transaction lcommon.Transaction,
+	index uint32,
+) lcommon.ScriptHash {
+	guarded, ok := transaction.(interface {
+		GuardingCredentials() []lcommon.Credential
+	})
+	if !ok {
+		return lcommon.ScriptHash{}
+	}
+	guards := guarded.GuardingCredentials()
+	if uint64(index) >= uint64(len(guards)) {
+		return lcommon.ScriptHash{}
+	}
+	return gscript.ScriptPurposeGuarding{Guard: guards[index]}.ScriptHash()
+}
+
 // spendScriptHash returns the script locking the input a spend redeemer
 // points at, as recorded when that output was created.
 func (s *Store) spendScriptHash(
@@ -105,20 +134,39 @@ func (s *Store) spendScriptHash(
 		paymentKey []byte
 		isScript   sql.NullBool
 	)
-	u := s.utxoSQL()
-	err := s.queryRowCached(
-		ctx, db, u.spendScriptHash,
-		u.refArgs(input.Id().Bytes(), input.Index())...,
-	).Scan(&paymentKey, &isScript)
-	if errors.Is(err, sql.ErrNoRows) {
-		return lcommon.ScriptHash{}, false, nil
+	queued := false
+	if q, ok := db.(barrierQueryer); ok && q.accumulator.overlay == nil &&
+		q.accumulator.replay != nil {
+		replay := q.accumulator.replay
+		if replay.err != nil {
+			return lcommon.ScriptHash{}, false, replay.err
+		}
+		if payment, ok := replay.queuedOutputs.payments[newOverlayKey(input.Id().Bytes(), input.Index())]; ok {
+			paymentKey = payment.key
+			isScript = sql.NullBool{Bool: payment.script, Valid: true}
+			queued = true
+		}
+		// Only this immutable, reference-specific read can bypass the output
+		// barrier: every queued row is represented above; other references
+		// still read the stored row, including repairs after an earlier flush.
+		db = q.queryer
 	}
-	if err != nil {
-		return lcommon.ScriptHash{}, false, fmt.Errorf(
-			"get spent output %s: %w",
-			input.String(),
-			err,
-		)
+	if !queued {
+		u := s.utxoSQL()
+		err := s.queryRowCached(
+			ctx, db, u.spendScriptHash,
+			u.refArgs(input.Id().Bytes(), input.Index())...,
+		).Scan(&paymentKey, &isScript)
+		if errors.Is(err, sql.ErrNoRows) {
+			return lcommon.ScriptHash{}, false, nil
+		}
+		if err != nil {
+			return lcommon.ScriptHash{}, false, fmt.Errorf(
+				"get spent output %s: %w",
+				input.String(),
+				err,
+			)
+		}
 	}
 	if !isScript.Valid || !isScript.Bool ||
 		len(paymentKey) != lcommon.AddressHashSize {

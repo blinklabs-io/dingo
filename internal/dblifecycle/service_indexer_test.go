@@ -190,10 +190,11 @@ func TestServiceSnapshotAndRestoreCarryTheIndexerDB(t *testing.T) {
 		t,
 		filepath.Join(snapDir, dblifecycle.IndexerPayloadFileName),
 	)
-	payload, err := dblifecycle.ReadIndexerPayload(snapDir)
+	stored, err := lifecycle.ReadManifest(snapDir)
 	require.NoError(t, err)
-	require.Equal(t, points[4].Slot, payload.TipSlot)
-	require.LessOrEqual(t, payload.TipSlot, manifest.TipSlot)
+	require.NotEmpty(t, stored.IndexerSHA256)
+	require.Equal(t, points[4].Slot, stored.IndexerTipSlot)
+	require.LessOrEqual(t, stored.IndexerTipSlot, manifest.TipSlot)
 
 	dstCfg := indexerDBConfig(filepath.Join(testutil.OwnerOnlyTempDir(t), "dst"))
 	_, err = dblifecycle.NewService(dstCfg, nil, nil).Restore(

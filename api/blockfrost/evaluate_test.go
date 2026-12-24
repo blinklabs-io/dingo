@@ -29,7 +29,11 @@ import (
 	"github.com/blinklabs-io/dingo/database"
 	dbtypes "github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/ledger"
+	"github.com/blinklabs-io/dingo/ledger/eras"
+	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/common/script"
+	mockledger "github.com/blinklabs-io/ouroboros-mock/ledger"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -69,11 +73,21 @@ func postEvaluate(
 func requireEvaluationEnvelope(
 	t *testing.T,
 	w *httptest.ResponseRecorder,
-) TransactionEvaluationEnvelope {
+) evaluationEnvelope {
 	t.Helper()
-	var got TransactionEvaluationEnvelope
+	var got evaluationEnvelope
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&got))
 	return got
+}
+
+// evaluationEnvelope is the success form of TransactionEvaluationEnvelope as
+// a client decodes it.
+type evaluationEnvelope struct {
+	Type        string                      `json:"type"`
+	ServiceName string                      `json:"servicename"`
+	MethodName  string                      `json:"methodname"`
+	Result      TransactionEvaluationResult `json:"result"`
+	Reflection  ogmiosReflection            `json:"reflection"`
 }
 
 // TestHandleTransactionEvaluateReturnsOgmiosEnvelope pins the response shape
@@ -99,6 +113,8 @@ func TestHandleTransactionEvaluateReturnsOgmiosEnvelope(t *testing.T) {
 		"spend:0": {Memory: 1700, Steps: 476468},
 		"mint:0":  {Memory: 42, Steps: 99},
 	}, got.Result.EvaluationResult)
+	// Blockfrost clients match the response to their request by it.
+	assert.NotEmpty(t, got.Reflection.ID)
 }
 
 // TestHandleTransactionEvaluateAcceptsEncodedPayloads covers the encodings
@@ -113,10 +129,7 @@ func TestHandleTransactionEvaluateAcceptsEncodedPayloads(t *testing.T) {
 		"base16 upper": strings.ToUpper(
 			hex.EncodeToString(rawEvaluateTxCbor),
 		),
-		"base64": base64.StdEncoding.EncodeToString(rawEvaluateTxCbor),
-		"base64 raw": base64.RawStdEncoding.EncodeToString(
-			rawEvaluateTxCbor,
-		),
+		"base64":   base64.StdEncoding.EncodeToString(rawEvaluateTxCbor),
 		"raw cbor": string(rawEvaluateTxCbor),
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -135,10 +148,97 @@ func TestHandleTransactionEvaluateAcceptsEncodedPayloads(t *testing.T) {
 	}
 }
 
-func TestHandleTransactionEvaluateRejectsInvalidTransaction(t *testing.T) {
+// An undecodable transaction is the client fault Ogmios returns, relayed by
+// Blockfrost with status 200, on both endpoints.
+func TestHandleTransactionEvaluateInvalidTransactionIsClientFault(
+	t *testing.T,
+) {
 	t.Parallel()
 
-	node := &mockNode{transactionEvaluationErr: ErrInvalidTransaction}
+	for _, tc := range []struct{ target, contentType, body string }{
+		{
+			"/api/v0/utils/txs/evaluate",
+			"application/cbor",
+			hex.EncodeToString(rawEvaluateTxCbor),
+		},
+		{
+			"/api/v0/utils/txs/evaluate/utxos",
+			"application/json",
+			`{"cbor":"` + hex.EncodeToString(rawEvaluateTxCbor) + `"}`,
+		},
+	} {
+		node := &mockNode{transactionEvaluationErr: fmt.Errorf(
+			"%w: unknown transaction type",
+			ErrInvalidTransaction,
+		)}
+		w := postEvaluate(t, node, tc.target, tc.contentType, tc.body)
+
+		assert.Equal(t, http.StatusOK, w.Code, tc.target)
+		var got ogmiosFault
+		require.NoError(t, json.NewDecoder(w.Body).Decode(&got))
+		assert.Equal(t, "jsonwsp/fault", got.Type, tc.target)
+		assert.Equal(t, "client", got.Fault.Code, tc.target)
+		assert.True(t, strings.HasPrefix(
+			got.Fault.String,
+			"Invalid request: Deserialisation failure while decoding "+
+				"serialised transaction. CBOR failed with error: ",
+		), got.Fault.String)
+		assert.NotEmpty(t, got.Reflection.ID, tc.target)
+	}
+}
+
+// TestHandleTransactionEvaluateUndecodablePayloadIsClientFault covers a body
+// that is text but neither base16 nor base64, here an odd-length hex string.
+// Ogmios refuses it before reading any CBOR, with its own fault message.
+func TestHandleTransactionEvaluateUndecodablePayloadIsClientFault(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	for _, tc := range []struct{ target, contentType, body string }{
+		{
+			"/api/v0/utils/txs/evaluate",
+			"application/cbor",
+			hex.EncodeToString(rawEvaluateTxCbor)[1:],
+		},
+		{
+			"/api/v0/utils/txs/evaluate/utxos",
+			"application/json",
+			`{"cbor":"` + hex.EncodeToString(rawEvaluateTxCbor)[1:] + `"}`,
+		},
+		{
+			// Base64 wrapped across lines is neither raw CBOR nor an
+			// encoding Ogmios decodes.
+			"/api/v0/utils/txs/evaluate",
+			"application/cbor",
+			"hKAA\n/w==",
+		},
+	} {
+		node := evaluateTestNode()
+		w := postEvaluate(t, node, tc.target, tc.contentType, tc.body)
+
+		assert.Equal(t, http.StatusOK, w.Code, tc.target)
+		var got ogmiosFault
+		require.NoError(t, json.NewDecoder(w.Body).Decode(&got))
+		assert.Equal(t, "jsonwsp/fault", got.Type, tc.target)
+		assert.Equal(t, "client", got.Fault.Code, tc.target)
+		assert.Equal(
+			t,
+			"Invalid request: failed to decode payload from base64 or base16.",
+			got.Fault.String,
+			tc.target,
+		)
+		assert.NotEmpty(t, got.Reflection.ID, tc.target)
+		assert.Nil(t, node.transactionEvaluateCbor, tc.target)
+	}
+}
+
+func TestHandleTransactionEvaluateIncompatibleEra(t *testing.T) {
+	t.Parallel()
+
+	node := &mockNode{
+		transactionEvaluationErr: &IncompatibleEraError{Era: "Mary"},
+	}
 	w := postEvaluate(
 		t,
 		node,
@@ -147,10 +247,60 @@ func TestHandleTransactionEvaluateRejectsInvalidTransaction(t *testing.T) {
 		hex.EncodeToString(rawEvaluateTxCbor),
 	)
 
-	assert.Equal(t, http.StatusBadRequest, w.Code)
-	var got ErrorResponse
+	assert.Equal(t, http.StatusOK, w.Code)
+	var got map[string]any
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&got))
-	assert.Equal(t, "Invalid transaction CBOR.", got.Message)
+	assert.Equal(t, "jsonwsp/response", got["type"])
+	assert.Equal(
+		t,
+		map[string]any{
+			"EvaluationFailure": map[string]any{"IncompatibleEra": "Mary"},
+		},
+		got["result"],
+	)
+}
+
+// An additionalUtxoSet entry the ledger also holds is reported as Ogmios
+// reports it, naming the overlapping inputs.
+func TestHandleTransactionEvaluateAdditionalUtxoOverlap(t *testing.T) {
+	t.Parallel()
+
+	input, err := mockledger.NewSimpleTransactionInput(
+		mustDecodeHex(t, suppliedTxID),
+		2,
+	)
+	require.NoError(t, err)
+	node := &mockNode{
+		transactionEvaluationErr: fmt.Errorf(
+			"%w: %w",
+			ErrTransactionEvaluation,
+			&ledger.AdditionalUtxoOverlapError{
+				Inputs: []lcommon.TransactionInput{input},
+			},
+		),
+	}
+	w := postEvaluate(
+		t,
+		node,
+		"/api/v0/utils/txs/evaluate",
+		"application/cbor",
+		hex.EncodeToString(rawEvaluateTxCbor),
+	)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	var got map[string]any
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&got))
+	assert.Equal(
+		t,
+		map[string]any{
+			"EvaluationFailure": map[string]any{
+				"AdditionalUtxoOverlap": []any{
+					map[string]any{"txId": suppliedTxID, "index": float64(2)},
+				},
+			},
+		},
+		got["result"],
+	)
 }
 
 func TestHandleTransactionEvaluateRequiresCBOR(t *testing.T) {
@@ -241,10 +391,11 @@ func TestHandleTransactionEvaluateUtxos(t *testing.T) {
 	}, got.Result.EvaluationResult)
 }
 
-// TestHandleTransactionEvaluateUtxosRejectsAdditionalUtxoSet refuses a set the
-// ledger evaluator cannot honor, rather than returning execution units
-// computed without it.
-func TestHandleTransactionEvaluateUtxosRejectsAdditionalUtxoSet(t *testing.T) {
+// TestHandleTransactionEvaluateUtxosRejectsMalformedAdditionalUtxoSet refuses
+// an entry that names no UTxO rather than evaluating without it.
+func TestHandleTransactionEvaluateUtxosRejectsMalformedAdditionalUtxoSet(
+	t *testing.T,
+) {
 	t.Parallel()
 
 	node := evaluateTestNode()
@@ -273,7 +424,7 @@ func TestHandleTransactionEvaluateUtxosRejectsAdditionalUtxoSet(t *testing.T) {
 	assert.Nil(t, node.transactionEvaluateCbor)
 	var got ErrorResponse
 	require.NoError(t, json.NewDecoder(w.Body).Decode(&got))
-	assert.Equal(t, "additionalUtxoSet is not supported.", got.Message)
+	assert.Contains(t, got.Message, "invalid additionalUtxoSet entry 0")
 }
 
 func TestHandleTransactionEvaluateUtxosRequiresJSON(t *testing.T) {
@@ -350,6 +501,18 @@ func TestDecodeTransactionPayload(t *testing.T) {
 		},
 		"empty": {
 			payload: []byte("   "),
+			wantErr: true,
+		},
+		// Ogmios decodes base16 or padded standard base64 and nothing else,
+		// so an odd-length hex string is not read as unpadded base64.
+		"odd-length base16": {
+			payload: []byte(hex.EncodeToString(rawEvaluateTxCbor)[1:]),
+			wantErr: true,
+		},
+		"unpadded base64": {
+			payload: []byte(
+				base64.RawStdEncoding.EncodeToString(rawEvaluateTxCbor),
+			),
 			wantErr: true,
 		},
 	} {
@@ -490,9 +653,10 @@ type stubEvaluator struct {
 	calls   int
 }
 
-func (s *stubEvaluator) EvaluateTxContext(
+func (s *stubEvaluator) EvaluateTxWithUtxosContext(
 	_ context.Context,
 	tx lcommon.Transaction,
+	_ []lcommon.Utxo,
 ) (
 	uint64,
 	lcommon.ExUnits,
@@ -529,6 +693,7 @@ func TestTransactionEvaluateStorageFailureIsNotAnEvaluationFailure(
 			result, err := adapter.TransactionEvaluate(
 				t.Context(),
 				submitTestTxCbor(t),
+				nil,
 			)
 
 			require.Error(t, err)
@@ -561,12 +726,101 @@ func TestTransactionEvaluateScriptFailureStaysAnEvaluationFailure(
 	evaluator := &stubEvaluator{err: evalErr}
 	adapter := &NodeAdapter{evaluator: evaluator}
 
-	_, err := adapter.TransactionEvaluate(t.Context(), submitTestTxCbor(t))
+	_, err := adapter.TransactionEvaluate(
+		t.Context(),
+		submitTestTxCbor(t),
+		nil,
+	)
 
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrTransactionEvaluation)
 	assert.NotErrorIs(t, err, ErrLedgerUnavailable)
 	assert.ErrorIs(t, err, evalErr)
+}
+
+// noRedeemerTxHex is a signed Preprod transaction with a key witness and no
+// redeemers, whose only input was spent long ago.
+const noRedeemerTxHex = "84a30081825820389bc06c9b8eda712cadc1270a514ab09509" +
+	"67b111762607d997ae028710842100018182581d6046d780de12fec8eeca251b2fa4aab9" +
+	"e6fef7f1ef99852634bf5f53681a10191482021a000296fda100818258205262608aaba5" +
+	"3fba74f6d4e49e6b2556a1d2f6f74942d6f58034001a4dd4c9e058401708716e93b0a17e" +
+	"d269c3170d43e42a1953bd2498626505538da6bc317a77db1f1486f261776cb69d2d089b" +
+	"43a0267b1a66506d835f09122a37eb67a42f290ef5f6"
+
+func inputResolutionFailure(t *testing.T) error {
+	t.Helper()
+	input, err := mockledger.NewSimpleTransactionInput(
+		mustDecodeHex(t, suppliedTxID),
+		0,
+	)
+	require.NoError(t, err)
+	return fmt.Errorf(
+		"TX abcd failed evaluation: %w",
+		lcommon.InputResolutionError{
+			Input: input,
+			Err:   database.ErrUtxoNotFound,
+		},
+	)
+}
+
+// TestTransactionEvaluateWithoutRedeemersIgnoresUnknownInputs pins Ogmios'
+// answer for a transaction with nothing to evaluate: an empty result, even
+// when its inputs are unknown, since only a redeemer's script reads them.
+func TestTransactionEvaluateWithoutRedeemersIgnoresUnknownInputs(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	evaluator := &stubEvaluator{err: inputResolutionFailure(t)}
+	adapter := &NodeAdapter{evaluator: evaluator}
+
+	result, err := adapter.TransactionEvaluate(
+		t.Context(),
+		mustDecodeHex(t, noRedeemerTxHex),
+		nil,
+	)
+
+	require.NoError(t, err)
+	assert.Equal(t, TransactionEvaluationResponse{}, result)
+}
+
+// TestTransactionEvaluateWithRedeemersReportsUnknownInputs is the control:
+// a redeemer's input that cannot be resolved still fails the evaluation.
+func TestTransactionEvaluateWithRedeemersReportsUnknownInputs(t *testing.T) {
+	t.Parallel()
+
+	evaluator := &stubEvaluator{err: inputResolutionFailure(t)}
+	adapter := &NodeAdapter{evaluator: evaluator}
+
+	_, err := adapter.TransactionEvaluate(
+		t.Context(),
+		submitTestTxCbor(t),
+		nil,
+	)
+
+	require.ErrorIs(t, err, ErrTransactionEvaluation)
+}
+
+// TestTransactionEvaluateWithoutRedeemersKeepsStorageFailures keeps the
+// empty answer from hiding a node that cannot read its own UTxO set.
+func TestTransactionEvaluateWithoutRedeemersKeepsStorageFailures(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	evaluator := &stubEvaluator{err: fmt.Errorf(
+		"TX abcd failed evaluation: %w",
+		database.ErrUtxoCborUnavailable,
+	)}
+	adapter := &NodeAdapter{evaluator: evaluator}
+
+	_, err := adapter.TransactionEvaluate(
+		t.Context(),
+		mustDecodeHex(t, noRedeemerTxHex),
+		nil,
+	)
+
+	require.ErrorIs(t, err, ErrLedgerUnavailable)
 }
 
 // TestTransactionEvaluateReturnsExecutionUnits pins that the classification
@@ -585,7 +839,11 @@ func TestTransactionEvaluateReturnsExecutionUnits(t *testing.T) {
 	}
 	adapter := &NodeAdapter{evaluator: evaluator}
 
-	result, err := adapter.TransactionEvaluate(t.Context(), submitTestTxCbor(t))
+	result, err := adapter.TransactionEvaluate(
+		t.Context(),
+		submitTestTxCbor(t),
+		nil,
+	)
 
 	require.NoError(t, err)
 	assert.Equal(t, 1, evaluator.calls)
@@ -601,7 +859,11 @@ func TestTransactionEvaluateWithoutEvaluatorIsUnavailable(t *testing.T) {
 
 	adapter := &NodeAdapter{}
 
-	_, err := adapter.TransactionEvaluate(t.Context(), submitTestTxCbor(t))
+	_, err := adapter.TransactionEvaluate(
+		t.Context(),
+		submitTestTxCbor(t),
+		nil,
+	)
 
 	require.ErrorIs(t, err, ErrLedgerUnavailable)
 }
@@ -649,7 +911,11 @@ func TestTransactionEvaluateOverloadIsReportedAsOverload(t *testing.T) {
 		evaluator: &stubEvaluator{err: ledger.ErrEvaluationBusy},
 	}
 
-	_, err := adapter.TransactionEvaluate(t.Context(), submitTestTxCbor(t))
+	_, err := adapter.TransactionEvaluate(
+		t.Context(),
+		submitTestTxCbor(t),
+		nil,
+	)
 
 	require.ErrorIs(t, err, ErrEvaluationOverloaded)
 	assert.NotErrorIs(t, err, ErrTransactionEvaluation)
@@ -668,4 +934,210 @@ func TestHandleTransactionEvaluateOverloadReturns503(t *testing.T) {
 	)
 
 	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+}
+
+// TestTransactionEvaluateWithoutRedeemersReportsUnreadableInputs keeps the
+// empty answer to inputs that are missing: a resolution failure whose cause
+// is not a missing or spent UTxO may be a storage fault and is reported.
+func TestTransactionEvaluateWithoutRedeemersReportsUnreadableInputs(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	input, err := mockledger.NewSimpleTransactionInput(
+		mustDecodeHex(t, suppliedTxID),
+		0,
+	)
+	require.NoError(t, err)
+	evaluator := &stubEvaluator{err: fmt.Errorf(
+		"TX abcd failed evaluation: %w",
+		lcommon.InputResolutionError{
+			Input: input,
+			Err:   errors.New("disk I/O error"),
+		},
+	)}
+	adapter := &NodeAdapter{evaluator: evaluator}
+
+	_, err = adapter.TransactionEvaluate(
+		t.Context(),
+		mustDecodeHex(t, noRedeemerTxHex),
+		nil,
+	)
+
+	require.ErrorIs(t, err, ErrTransactionEvaluation)
+}
+
+// subTransactionRedeemers wraps a transaction without redeemers of its own
+// with a sub-transaction witness set that has them, as a Dijkstra
+// transaction carries them.
+type subTransactionRedeemers struct {
+	lcommon.Transaction
+	sub lcommon.TransactionWitnessSet
+}
+
+func (s subTransactionRedeemers) SubTransactionWitnessSets() []lcommon.TransactionWitnessSet {
+	return []lcommon.TransactionWitnessSet{s.sub}
+}
+
+func TestHasRedeemersReadsSubTransactionWitnessSets(t *testing.T) {
+	t.Parallel()
+
+	decode := func(raw []byte) lcommon.Transaction {
+		txType, err := gledger.DetermineTransactionType(raw)
+		require.NoError(t, err)
+		tx, err := gledger.NewTransactionFromCbor(txType, raw)
+		require.NoError(t, err)
+		return tx
+	}
+	outer := decode(mustDecodeHex(t, noRedeemerTxHex))
+	withRedeemers := decode(submitTestTxCbor(t))
+	require.False(t, hasRedeemers(outer))
+	require.True(t, hasRedeemers(withRedeemers))
+
+	require.True(t, hasRedeemers(subTransactionRedeemers{
+		Transaction: outer,
+		sub:         withRedeemers.Witnesses(),
+	}))
+}
+
+// A transaction whose scripts fail is reported as Ogmios v5 reports it, which
+// Blockfrost relays with a 200: an EvaluationFailure naming each failed
+// redeemer by purpose and index. Clients tell a refusing validator from any
+// other evaluation problem by this result alone.
+func TestHandleTransactionEvaluateScriptFailures(t *testing.T) {
+	t.Parallel()
+
+	node := &mockNode{
+		transactionEvaluationErr: fmt.Errorf(
+			"%w: %w",
+			ErrTransactionEvaluation,
+			&eras.RedeemerEvaluationError{
+				Failures: []eras.RedeemerFailure{
+					{
+						Key: lcommon.RedeemerKey{
+							Tag:   lcommon.RedeemerTagMint,
+							Index: 1,
+						},
+						Err: eras.ErrRedeemerScriptMissing,
+					},
+					{
+						Key: lcommon.RedeemerKey{
+							Tag:   lcommon.RedeemerTagSpend,
+							Index: 0,
+						},
+						Err: errors.New("validator crashed / exited prematurely"),
+					},
+				},
+			},
+		),
+	}
+	w := postEvaluate(
+		t,
+		node,
+		"/api/v0/utils/txs/evaluate",
+		"application/cbor",
+		hex.EncodeToString(rawEvaluateTxCbor),
+	)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	var got map[string]any
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&got))
+	assert.Equal(t, "jsonwsp/response", got["type"])
+	assert.Equal(
+		t,
+		map[string]any{
+			"EvaluationFailure": map[string]any{
+				"ScriptFailures": map[string]any{
+					"spend:0": []any{
+						map[string]any{
+							"validatorFailed": map[string]any{
+								"error":  "validator crashed / exited prematurely",
+								"traces": []any{},
+							},
+						},
+					},
+					"mint:1": []any{
+						map[string]any{
+							"missingRequiredScripts": map[string]any{
+								"missing":  []any{"mint:1"},
+								"resolved": map[string]any{},
+							},
+						},
+					},
+				},
+			},
+		},
+		got["result"],
+	)
+}
+
+// The other per-redeemer failures keep their Ogmios v5 names, and a script
+// context that cannot be built replaces the per-redeemer report, as Ogmios
+// gives it no redeemer to name.
+func TestScriptFailuresNameEachFailureKind(t *testing.T) {
+	t.Parallel()
+
+	input, err := mockledger.NewSimpleTransactionInput(
+		mustDecodeHex(t, suppliedTxID),
+		3,
+	)
+	require.NoError(t, err)
+	spend := lcommon.RedeemerKey{Tag: lcommon.RedeemerTagSpend, Index: 2}
+	cert := lcommon.RedeemerKey{Tag: lcommon.RedeemerTagCert, Index: 0}
+	encode := func(e *eras.RedeemerEvaluationError) map[string]any {
+		raw, err := json.Marshal(scriptFailures(e))
+		require.NoError(t, err)
+		var out map[string]any
+		require.NoError(t, json.Unmarshal(raw, &out))
+		return out
+	}
+
+	assert.Equal(
+		t,
+		map[string]any{
+			"ScriptFailures": map[string]any{
+				"spend:2": []any{map[string]any{
+					"nonScriptInputReferencedByRedeemer": map[string]any{
+						"txId":  suppliedTxID,
+						"index": float64(3),
+					},
+				}},
+				"cert:0": []any{map[string]any{
+					"extraRedeemers": []any{"cert:0"},
+				}},
+			},
+		},
+		encode(&eras.RedeemerEvaluationError{
+			Failures: []eras.RedeemerFailure{
+				{
+					Key: spend,
+					Err: eras.RedeemerInputNotScriptLockedError{Input: input},
+				},
+				{
+					Key: cert,
+					Err: script.UnmatchedRedeemerError{RedeemerKey: cert},
+				},
+			},
+		}),
+	)
+
+	assert.Equal(
+		t,
+		map[string]any{
+			"CannotCreateEvaluationContext": map[string]any{
+				"reason": "failed to construct script context: bad interval",
+			},
+		},
+		encode(&eras.RedeemerEvaluationError{
+			Failures: []eras.RedeemerFailure{
+				{Key: cert, Err: script.UnmatchedRedeemerError{RedeemerKey: cert}},
+				{
+					Key: spend,
+					Err: lcommon.ScriptContextConstructionError{
+						Err: errors.New("bad interval"),
+					},
+				},
+			},
+		}),
+	)
 }

@@ -82,11 +82,11 @@ func formatSIBytes(n int64) string {
 		return fmt.Sprintf("%d B", n)
 	}
 	units := []string{"kB", "MB", "GB", "TB", "PB", "EB"}
-	v := float64(n)
-	i := -1
+	v := float64(n) / 1000
+	i := 0
 	// Carry at 999.5 rather than 1000 so a value that would print as
 	// "1000 kB" is shown as "1.0 MB" instead.
-	for v >= 999.5 && i < len(units)-1 {
+	for v >= 999.5 && i+1 < len(units) {
 		v /= 1000
 		i++
 	}

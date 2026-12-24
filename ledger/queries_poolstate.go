@@ -70,6 +70,11 @@ func (ls *LedgerState) queryShelleyPoolState(
 	if !all && len(filter) == 0 {
 		return reply(), nil
 	}
+	// The era is the one the dispatcher checked the query in.
+	tagSets, includeBlsKey, err := ls.poolParamsEncodingAt(ctx, at, txn)
+	if err != nil {
+		return nil, err
+	}
 	txn, release := ls.readTxn(ctx, txn)
 	defer release()
 
@@ -85,10 +90,11 @@ func (ls *LedgerState) queryShelleyPoolState(
 		return nil, errEpochNotResolved(at)
 	}
 	slot := tip.Point.Slot
+	ldb := ls.ledgerDBContext(ctx)
 
 	var keyHashes []lcommon.PoolKeyHash
 	if all {
-		active, err := ls.ledgerDB().GetActivePoolKeyHashesAtSlot(slot, txn)
+		active, err := ldb.GetActivePoolKeyHashesAtSlot(slot, txn)
 		if err != nil {
 			return nil, err
 		}
@@ -114,17 +120,9 @@ func (ls *LedgerState) queryShelleyPoolState(
 		return reply(), nil
 	}
 
-	pparams, err := ls.snapshotProtocolParameters(consensus, epochRow, txn)
-	if err != nil {
-		return nil, err
-	}
-	includeBlsKey := false
-	if pv, err := GetProtocolVersion(pparams); err == nil {
-		includeBlsKey = pv.Major >= blsKeyMinProtocolMajor
-	}
 	networkID := uint8(ls.NewView(txn).NetworkId()) // #nosec G115 -- 0 or 1
 
-	effective, err := ls.ledgerDB().GetPoolRegistrationsEffectiveForEpoch(
+	effective, err := ldb.GetPoolRegistrationsAppliedEffectiveForEpoch(
 		keyHashes,
 		epoch.StartSlot,
 		epoch.EpochId,
@@ -143,7 +141,7 @@ func (ls *LedgerState) queryShelleyPoolState(
 			lcommon.NewBlake2b224(effective[i].PoolKeyHash),
 		))
 	}
-	latest, err := ls.ledgerDB().GetPoolRegistrationsAtSlot(
+	latest, err := ldb.GetPoolRegistrationsAtSlot(
 		registered,
 		slot,
 		txn,
@@ -155,7 +153,7 @@ func (ls *LedgerState) queryShelleyPoolState(
 	for i := range latest {
 		latestByPool[string(latest[i].PoolKeyHash)] = &latest[i]
 	}
-	held, err := ls.ledgerDB().GetPoolDepositsHeldAtSlot(
+	held, err := ldb.GetPoolDepositsHeldAtSlot(
 		registered,
 		slot,
 		txn,
@@ -163,7 +161,7 @@ func (ls *LedgerState) queryShelleyPoolState(
 	if err != nil {
 		return nil, err
 	}
-	retiringRows, err := ls.ledgerDB().GetRetiringPoolsAtSlot(
+	retiringRows, err := ldb.GetRetiringPoolsAtSlot(
 		epoch.EpochId,
 		slot,
 		txn,
@@ -184,6 +182,7 @@ func (ls *LedgerState) queryShelleyPoolState(
 		params, err := stakePoolParamsFromRegistration(
 			reg,
 			networkID,
+			tagSets,
 			includeBlsKey,
 		)
 		if err != nil {
@@ -204,6 +203,7 @@ func (ls *LedgerState) queryShelleyPoolState(
 			future, err := stakePoolParamsFromRegistration(
 				next,
 				networkID,
+				tagSets,
 				includeBlsKey,
 			)
 			if err != nil {

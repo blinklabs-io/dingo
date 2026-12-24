@@ -17,6 +17,7 @@ package ledger
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"testing"
 
@@ -336,9 +337,9 @@ func stakeSnapshotsResult(
 	result any,
 ) olocalstatequery.StakeSnapshotsResult {
 	t.Helper()
-	got, ok := result.([]any)[0].(olocalstatequery.StakeSnapshotsResult)
-	require.True(t, ok)
-	return got
+	return decodeReplyItem[olocalstatequery.StakeSnapshotsResult](
+		t, result.([]any)[0],
+	)
 }
 
 func TestQueryShelleyStakeSnapshots_PinnedPointReadsItsEpoch(t *testing.T) {
@@ -414,7 +415,7 @@ func TestQueryShelleyStakeSnapshots_PinnedPointUsesItsProtocolVersion(
 
 func shelleyLeafQuery(query any) *olocalstatequery.BlockQuery {
 	return &olocalstatequery.BlockQuery{
-		Query: &olocalstatequery.ShelleyQuery{Query: query},
+		Query: &olocalstatequery.ShelleyQuery{Era: testQueryEra, Query: query},
 	}
 }
 
@@ -463,9 +464,9 @@ func TestQuery_PinnedPointReachesUtxoByAddressAccountStateAndStakeSnapshots(
 		at,
 	)
 	require.NoError(t, err)
-	reply := result.([]any)[0]
-	utxos, ok := reply.(map[olocalstatequery.UtxoId]ledger.TransactionOutput)
-	require.True(t, ok)
+	utxos := decodeReplyItem[map[olocalstatequery.UtxoId]cbor.RawMessage](
+		t, result.([]any)[0],
+	)
 	require.Len(t, utxos, 1, "the output spent at 600 was live at 550")
 
 	result, err = ls.Query(
@@ -725,10 +726,41 @@ func stakeDeposits(
 	result any,
 ) olocalstatequery.StakeDelegDepositsResult {
 	t.Helper()
-	reply := result.([]any)[0]
-	deposits, ok := reply.(olocalstatequery.StakeDelegDepositsResult)
-	require.True(t, ok)
-	return deposits
+	if deposits, ok := replyBody(t, result).(olocalstatequery.StakeDelegDepositsResult); ok {
+		return deposits
+	}
+	return decodedReply[olocalstatequery.StakeDelegDepositsResult](t, result)
+}
+
+// replyBody returns the one element of a reply's wrapper.
+func replyBody(t *testing.T, result any) any {
+	t.Helper()
+	wrapped, ok := result.([]any)
+	require.True(t, ok, "reply is %T", result)
+	require.Len(t, wrapped, 1)
+	return wrapped[0]
+}
+
+// decodedReply decodes a reply the dispatcher has re-encoded in the ledger's
+// layout, wrapper included, as a client would. Only that layout is accepted:
+// its body is pre-encoded CBOR, either alone or as a list of encoded parts.
+func decodedReply[T any](t *testing.T, result any) T {
+	t.Helper()
+	switch body := replyBody(t, result).(type) {
+	case cbor.RawMessage:
+	case []any:
+		for _, part := range body {
+			require.IsType(t, cbor.RawMessage{}, part)
+		}
+	default:
+		require.Failf(t, "unexpected reply body", "%T", body)
+	}
+	enc, err := cbor.Encode(result)
+	require.NoError(t, err)
+	var out T
+	_, err = cbor.Decode(enc, &out)
+	require.NoError(t, err)
+	return out
 }
 
 func stakeQueryCred(stakeKey []byte) olocalstatequery.StakeCredential {
@@ -824,6 +856,7 @@ func TestQuery_PinnedPointReachesStakeDelegDeposits(t *testing.T) {
 
 	db := newTestDB(t)
 	ls := newPoolDistr2Ledger(t, db)
+	seedQueryEraEpoch(t, ls)
 	key := repeatedBytes(28, 0x44)
 	seedStakeCertAt(t, db, key, true, 100, 2_000_000)
 	seedStakeCertAt(t, db, key, false, 500, 2_000_000)
@@ -840,6 +873,22 @@ func TestQuery_PinnedPointReachesStakeDelegDeposits(t *testing.T) {
 			Creds: cbor.NewSetType(
 				[]olocalstatequery.StakeCredential{cred}, true,
 			),
+		}),
+		QueryPoint{Slot: 300, Hash: hash},
+	)
+	require.NoError(t, err)
+	require.Equal(
+		t,
+		olocalstatequery.StakeDelegDepositsResult{cred: 2_000_000},
+		stakeDeposits(t, result),
+	)
+
+	// An empty set answers every account registered at the point, including
+	// one deregistered since.
+	result, err = ls.Query(
+		context.Background(),
+		shelleyLeafQuery(&olocalstatequery.ShelleyStakeDelegDepositsQuery{
+			Creds: cbor.NewSetType([]olocalstatequery.StakeCredential{}, true),
 		}),
 		QueryPoint{Slot: 300, Hash: hash},
 	)
@@ -927,12 +976,19 @@ func delegationsAndRewards(
 	result any,
 ) (map[olocalstatequery.StakeCredential]ledger.Blake2b224, map[olocalstatequery.StakeCredential]uint64) {
 	t.Helper()
-	reply := result.([]any)[0].([]any)
+	reply, ok := replyBody(t, result).([]any)
+	require.True(t, ok)
+	require.Len(t, reply, 2)
 	delegations, ok := reply[0].(map[olocalstatequery.StakeCredential]ledger.Blake2b224)
-	require.True(t, ok)
-	rewards, ok := reply[1].(map[olocalstatequery.StakeCredential]uint64)
-	require.True(t, ok)
-	return delegations, rewards
+	if ok {
+		rewards, ok := reply[1].(map[olocalstatequery.StakeCredential]uint64)
+		require.True(t, ok)
+		return delegations, rewards
+	}
+	decoded := decodedReply[olocalstatequery.FilteredDelegationsAndRewardAccountsResult](
+		t, result,
+	)
+	return decoded.Delegations, decoded.Rewards
 }
 
 func seedPoolDelegationAt(
@@ -1093,9 +1149,10 @@ func voteDelegatees(
 	result any,
 ) olocalstatequery.FilteredVoteDelegateesResult {
 	t.Helper()
-	delegatees, ok := result.([]any)[0].(olocalstatequery.FilteredVoteDelegateesResult)
-	require.True(t, ok)
-	return delegatees
+	if delegatees, ok := replyBody(t, result).(olocalstatequery.FilteredVoteDelegateesResult); ok {
+		return delegatees
+	}
+	return decodedReply[olocalstatequery.FilteredVoteDelegateesResult](t, result)
 }
 
 func TestQueryShelleyFilteredVoteDelegatees_PinnedPointAnswersAtThatPoint(
@@ -1298,6 +1355,7 @@ func TestQuery_PinnedPointReachesFilteredDelegationsAndVoteDelegatees(
 
 	db := newTestDB(t)
 	ls := newPoolDistr2Ledger(t, db)
+	seedQueryEraEpoch(t, ls)
 	key := repeatedBytes(28, 0x57)
 	pool := repeatedBytes(28, 0xA5)
 	drep := lcommon.Drep{
@@ -1412,15 +1470,30 @@ func proposalsAt(
 	return ret
 }
 
-func TestQueryShelleyGetProposals_PinnedPointAnswersAtThatPoint(
+// TestQueryShelleyGetProposals_PinnedPointAnswersAsItsEpochBegan pins that a
+// pinned point is answered with the proposals and votes as they stood when
+// the point's epoch began, the copy the DRep pulser took at that boundary.
+func TestQueryShelleyGetProposals_PinnedPointAnswersAsItsEpochBegan(
 	t *testing.T,
 ) {
 	t.Parallel()
 
 	db := newTestDB(t)
 	ls := newPoolDistr2Ledger(t, db)
-	enacted := seedProposalAt(t, db, 0x71, 100)
-	dropped := seedProposalAt(t, db, 0x81, 100)
+	// Epoch e begins at slot 100*e.
+	for epoch := range uint64(7) {
+		require.NoError(t, seedDB(t, db).SetEpoch(
+			epoch*100, epoch, nil, nil, nil, nil,
+			eras.ConwayEraDesc.Id, 1, 100, nil,
+		))
+	}
+	ls.currentEpoch = models.Epoch{EpochId: 6, StartSlot: 600}
+	ls.publishSnapshotsLocked()
+	require.NoError(t, db.SetTip(ochainsync.Tip{
+		Point: ocommon.NewPoint(650, repeatedBytes(32, 0x0E)),
+	}, nil))
+	enacted := seedProposalAt(t, db, 0x71, 50)
+	dropped := seedProposalAt(t, db, 0x81, 50)
 	seedProposalAt(t, db, 0x91, 300)
 	voter := repeatedBytes(28, 0x75)
 	require.NoError(t, seedDB(t, db).SetGovernanceVote(t.Context(), &models.GovernanceVote{
@@ -1467,28 +1540,28 @@ func TestQueryShelleyGetProposals_PinnedPointAnswersAtThatPoint(
 		want map[byte]map[olocalstatequery.StakeCredential]lcommon.Vote
 	}{
 		{
-			name: "before any vote",
-			at:   QueryPoint{Slot: 120},
+			name: "vote cast within the epoch",
+			at:   QueryPoint{Slot: 180},
 			want: map[byte]map[olocalstatequery.StakeCredential]lcommon.Vote{
 				0x71: none, 0x81: none,
 			},
 		},
 		{
 			name: "first vote",
-			at:   QueryPoint{Slot: 200},
+			at:   QueryPoint{Slot: 250},
 			want: map[byte]map[olocalstatequery.StakeCredential]lcommon.Vote{
 				0x71: yes, 0x81: none,
 			},
 		},
 		{
-			name: "replaced vote, third proposal, expired not dropped",
+			name: "vote replaced and proposal submitted within the epoch",
 			at:   QueryPoint{Slot: 380},
 			want: map[byte]map[olocalstatequery.StakeCredential]lcommon.Vote{
-				0x71: no, 0x81: none, 0x91: none,
+				0x71: yes, 0x81: none,
 			},
 		},
 		{
-			name: "dropped",
+			name: "dropped at the boundary",
 			at:   QueryPoint{Slot: 450},
 			want: map[byte]map[olocalstatequery.StakeCredential]lcommon.Vote{
 				0x71: no, 0x91: none,
@@ -1536,9 +1609,19 @@ func drepStates(
 	result any,
 ) olocalstatequery.DRepStateResult {
 	t.Helper()
-	states, ok := result.([]any)[0].(olocalstatequery.DRepStateResult)
-	require.True(t, ok)
-	return states
+	switch reply := result.([]any)[0].(type) {
+	case olocalstatequery.DRepStateResult:
+		return reply
+	case cbor.RawMessage:
+		// Query answers with the ledger's encoding.
+		states := olocalstatequery.DRepStateResult{}
+		_, err := cbor.Decode(reply, &states)
+		require.NoError(t, err)
+		return states
+	default:
+		t.Fatalf("DRep state reply holds %T", reply)
+		return nil
+	}
 }
 
 func TestQueryShelleyDRepState_PinnedPointAnswersAtThatPoint(t *testing.T) {
@@ -1767,6 +1850,7 @@ func TestQuery_PinnedPointReachesDRepStateAndProposals(t *testing.T) {
 
 	db := newTestDB(t)
 	ls := newPoolDistr2Ledger(t, db)
+	seedQueryEraEpoch(t, ls)
 	key := repeatedBytes(28, 0xD8)
 	seedDRepAt(t, db, key, &lcommon.RegistrationDrepCertificate{
 		DrepCredential: lcommon.Credential{
@@ -1776,6 +1860,9 @@ func TestQuery_PinnedPointReachesDRepStateAndProposals(t *testing.T) {
 		Amount: 500_000_000,
 	}, 500, 5, 500_000_000)
 	seedProposalAt(t, db, 0xA1, 500)
+	require.NoError(t, seedDB(t, db).SetEpoch(
+		0, 0, nil, nil, nil, nil, eras.ConwayEraDesc.Id, 1, 1000, nil,
+	))
 	hash := repeatedBytes(32, 0x59)
 	seedBlockAtSlot(t, ls, 300, hash)
 	require.NoError(t, db.SetTip(ochainsync.Tip{
@@ -1801,8 +1888,9 @@ func TestQuery_PinnedPointReachesDRepStateAndProposals(t *testing.T) {
 		at,
 	)
 	require.NoError(t, err)
-	proposals, ok := result.([]any)[0].(olocalstatequery.ProposalsResult)
-	require.True(t, ok)
+	var proposals olocalstatequery.ProposalsResult
+	_, err = cbor.Decode(encodeReply(t, result), &proposals)
+	require.NoError(t, err)
 	require.Empty(t, proposals)
 }
 
@@ -1839,4 +1927,140 @@ func TestQueryShelleyStakeSnapshots_EmptyEpochKeepsLabelSnapshots(
 	require.Equal(t, uint64(500), snapshot.StakeMark)
 	require.Equal(t, uint64(400), snapshot.StakeSet)
 	require.Equal(t, uint64(300), snapshot.StakeGo)
+}
+
+// TestQueryShelleyFilteredDelegations_PinnedPointWalksTheJournalOnce bounds
+// the work of an account read at a pinned point. Every account changed after
+// the point has its earlier state in the set's journal, and reading that state
+// one account at a time walks the journal after the point once per account:
+// quadratic in the changes since the point, which after an epoch boundary
+// include a reward credit for every account. The accounts, their reward
+// outputs and the credited rounds those outputs belong to are all read in
+// the one walk.
+func TestQueryShelleyFilteredDelegations_PinnedPointWalksTheJournalOnce(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	const accounts = 300
+	ls, db := newGovStateLedger(t, models.Epoch{
+		EpochId: 1, StartSlot: 100, LengthInSlots: 432_000,
+		EraId: eras.ConwayEraDesc.Id,
+	})
+	pool := repeatedBytes(28, 0xa5)
+	key := func(i int) []byte {
+		k := make([]byte, 28)
+		k[0] = 0xa0
+		binary.BigEndian.PutUint32(k[1:], uint32(i))
+		return k
+	}
+	account := func(i int, slot uint64, reward uint64) AccountChange {
+		return AccountChange{Slot: slot, Account: models.Account{
+			StakingKey: key(i), Active: true, Pool: pool,
+			CreatedSlot: 10, AddedSlot: slot,
+			Reward: dbtypes.Uint64(reward),
+		}}
+	}
+	// Each account has an output of a round credited at slot 50 that the
+	// boundary at slot 110 folds into its balance, so the pinned answer is
+	// the balance before the fold plus the output.
+	output := func(i int) models.RewardAccountOutput {
+		return models.RewardAccountOutput{
+			StakingKey: key(i), PoolKeyHash: pool, RewardType: "member",
+			Epoch: 0, Amount: 5, Spendable: true,
+			CapturedSlot: 40, BoundarySlot: 50,
+		}
+	}
+	seeded := LedgerChanges{RewardRounds: []RewardRoundChange{{
+		Round: models.RewardCreditRound{SnapshotEpoch: 0, BoundarySlot: 50},
+	}}}
+	var changed LedgerChanges
+	creds := make([]olocalstatequery.StakeCredential, 0, accounts)
+	for i := range accounts {
+		seeded.Accounts = append(seeded.Accounts, account(i, 10, 1))
+		seeded.RewardOutputs = append(seeded.RewardOutputs, RewardOutputChange{
+			Kind: RewardOutputPut, Slot: 40, Output: output(i),
+		})
+		changed.Accounts = append(changed.Accounts, account(i, 110, 6))
+		changed.RewardOutputs = append(changed.RewardOutputs, RewardOutputChange{
+			Kind: RewardOutputDelete, Slot: 110, Output: output(i),
+		})
+		creds = append(creds, stakeQueryCred(key(i)))
+	}
+	fxSeed(t, db, seeded)
+	tip := ocommon.NewPoint(110, repeatedBytes(32, 0x0b))
+	fxCommitAt(t, db, tip, changed)
+	require.NoError(t, db.SetTip(ochainsync.Tip{Point: tip}, nil))
+	set, ok := LiveSetOfForTest(db)
+	require.True(t, ok)
+	counter, ok := set.(interface{ JournalEntriesVisited() uint64 })
+	require.True(t, ok, "the set counts the journal entries it reads")
+
+	before := counter.JournalEntriesVisited()
+	result, err := ls.queryShelleyFilteredDelegationAndRewardAccounts(
+		t.Context(), creds, QueryPoint{Slot: 100}, nil,
+	)
+	require.NoError(t, err)
+	visited := counter.JournalEntriesVisited() - before
+
+	delegations, rewards := delegationsAndRewards(t, result)
+	require.Len(t, delegations, accounts)
+	require.Len(t, rewards, accounts)
+	for _, cred := range creds {
+		require.Equal(t, uint64(6), rewards[cred],
+			"the reward balance as of the pinned point")
+	}
+	// The journal after the point holds, for each account, an entry for its
+	// account row and one for each of its output's row and epoch index row,
+	// so one walk visits about 3*accounts entries.
+	require.LessOrEqual(t, visited, uint64(3*accounts+accounts/10),
+		"a pinned account read walked the state journal more than once")
+}
+
+// A pinned account read stops when its request is cancelled, rather than
+// walking the set's state journal for a client that has gone away.
+func TestGetAccountsByCredentialAtSlot_CancelledRequestStopsTheJournalWalk(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	const accounts = 50
+	ls, db := newGovStateLedger(t, models.Epoch{
+		EpochId: 1, StartSlot: 100, LengthInSlots: 432_000,
+		EraId: eras.ConwayEraDesc.Id,
+	})
+	pool := repeatedBytes(28, 0xa5)
+	var seeded, changed LedgerChanges
+	refs := make([]models.StakeCredentialRef, 0, accounts)
+	for i := range accounts {
+		k := make([]byte, 28)
+		k[0] = 0xa1
+		binary.BigEndian.PutUint32(k[1:], uint32(i))
+		account := func(slot uint64) AccountChange {
+			return AccountChange{Slot: slot, Account: models.Account{
+				StakingKey: k, Active: true, Pool: pool,
+				CreatedSlot: 10, AddedSlot: slot, Reward: 1,
+			}}
+		}
+		seeded.Accounts = append(seeded.Accounts, account(10))
+		changed.Accounts = append(changed.Accounts, account(110))
+		refs = append(refs, models.NewStakeCredentialRef(0, k))
+	}
+	fxSeed(t, db, seeded)
+	tip := ocommon.NewPoint(110, repeatedBytes(32, 0x0c))
+	fxCommitAt(t, db, tip, changed)
+	require.NoError(t, db.SetTip(ochainsync.Tip{Point: tip}, nil))
+	set, ok := LiveSetOfForTest(db)
+	require.True(t, ok)
+	counter, ok := set.(interface{ JournalEntriesVisited() uint64 })
+	require.True(t, ok, "the set counts the journal entries it reads")
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	before := counter.JournalEntriesVisited()
+	_, err := ls.ledgerDB().GetAccountsByCredentialAtSlot(ctx, refs, 100, nil)
+	require.ErrorIs(t, err, context.Canceled,
+		"a cancelled pinned account read returned an answer")
+	require.Zero(t, counter.JournalEntriesVisited()-before,
+		"a cancelled pinned account read walked the state journal")
 }

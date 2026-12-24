@@ -33,6 +33,26 @@ func queryNotAnswered(name, missing string) error {
 }
 
 const (
+	// missingStabilityWindow is what GetGovState reports when the node
+	// configuration gives no stability window to place the slot after which
+	// the next epoch's parameters are definite.
+	missingStabilityWindow = "the stability window, which the node " +
+		"configuration does not give"
+	// missingDormantEpochs is what GetGovState reports when the DRep
+	// dormancy streak as the boundary left it is not known.
+	missingDormantEpochs = "the DRep dormancy streak of the boundary, " +
+		"which a proposal submitted since reset"
+	// missingBoundaryPoolSnapshot is what GetGovState reports while the
+	// boundary's mark pool snapshot is still being written.
+	missingBoundaryPoolSnapshot = "the mark pool stake snapshot of the " +
+		"boundary that opened the epoch, which is still being written"
+	// missingBoundaryPoolDelegators is what the pulser pool distribution
+	// queries report for a boundary distribution recorded with every
+	// registered pool once the epoch's mark rows, which tell the pools with
+	// delegators, are no longer held.
+	missingBoundaryPoolDelegators = "the mark pool stake snapshot of the " +
+		"boundary that opened the epoch, to tell which recorded pools " +
+		"have delegators, which is no longer held"
 	// missingEpochState is the whole ledger state the debug queries return.
 	missingEpochState = "the whole epoch state in the ledger's encoding, " +
 		"which is not held in that form"

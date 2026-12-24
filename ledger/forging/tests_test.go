@@ -32,12 +32,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/internal/safedecode"
 	"github.com/blinklabs-io/dingo/utxoref"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/blinklabs-io/gouroboros/ledger/babbage"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -498,6 +500,109 @@ func newAlternativeTestForger(
 	return forger
 }
 
+func TestForgeContestsAnUnappliedRivalOnTheAppliedParent(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		change    func(*forgerTestSlotClock, *forgerTestChainContext, *fenceTestStore)
+		wantBuild bool
+		wantSkip  float64
+	}{
+		{name: "shared parent is applied", wantBuild: true},
+		{
+			name: "the selected block changed at the same slot",
+			change: func(_ *forgerTestSlotClock, c *forgerTestChainContext, _ *fenceTestStore) {
+				c.tip.Point.Hash = testHash32(0xa1)
+			},
+			wantSkip: 1,
+		},
+		{
+			name: "the ledger has not applied the shared parent",
+			change: func(c *forgerTestSlotClock, _ *forgerTestChainContext, _ *fenceTestStore) {
+				c.chainTipSlot--
+				c.chainTipBlockNumber--
+				c.chainTipHash = testHash32(0xa2)
+			},
+			wantSkip: 1,
+		},
+		{
+			name: "a restart retains the fence",
+			change: func(_ *forgerTestSlotClock, c *forgerTestChainContext, f *fenceTestStore) {
+				f.slot = c.tip.Point.Slot
+				f.present = true
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const slot = uint64(10)
+			chainContext := newAltTestChainContext(slot)
+			clock := forgerTestSlotClock{
+				currentSlot:           slot,
+				chainTipSlot:          chainContext.parent.Slot,
+				chainTipHash:          chainContext.parent.Hash,
+				chainTipBlockNumber:   chainContext.tip.BlockNumber - 1,
+				primaryTipSlot:        slot,
+				primaryTipHash:        chainContext.tip.Point.Hash,
+				primaryTipBlockNumber: chainContext.tip.BlockNumber,
+				slotsPerKESPeriod:     100,
+			}
+			fence := &fenceTestStore{}
+			if tc.change != nil {
+				tc.change(&clock, chainContext, fence)
+			}
+			builder := &forgerTestBuilder{
+				block: newForgerTestBlock(slot, altTestRivalBlockNumber),
+				cbor:  []byte{0x01},
+			}
+			broadcaster := &forgerTestBroadcaster{}
+			adopter := &forgerTestSiblingAdopter{adopted: true}
+			forger := newAlternativeTestForger(
+				t, clock, forgerTestLeader{}, builder, broadcaster,
+				fence, chainContext, adopter,
+			)
+
+			require.NoError(t, forger.checkAndForgeProduction(t.Context()))
+
+			require.Zero(
+				t,
+				broadcaster.calls,
+				"no live-tip publication during a slot battle",
+			)
+			require.Zero(t, builder.calls)
+			require.Zero(t, builder.leiosCalls)
+			require.Equal(
+				t,
+				tc.wantSkip,
+				testutil.ToFloat64(
+					forger.metrics.forgeStaleTipSkipUnappliedRival,
+				),
+			)
+			if !tc.wantBuild {
+				require.Zero(t, builder.contextCalls)
+				require.Zero(t, adopter.calls)
+				require.Empty(t, fence.stored)
+				return
+			}
+			require.Equal(
+				t,
+				1,
+				builder.contextCalls,
+				"the unapplied rival may be contested on the applied shared parent",
+			)
+			require.Equal(t, chainContext.parent, builder.blockCtx.Parent)
+			require.Equal(t, chainContext.tip, builder.blockCtx.Rival)
+			require.Equal(
+				t,
+				chainContext.tip.BlockNumber,
+				builder.blockCtx.BlockNumber,
+			)
+			require.True(t, builder.leiosData.empty())
+			require.Equal(t, 1, adopter.calls)
+			require.Equal(t, []uint64{slot}, fence.stored)
+		})
+	}
+}
+
 // TestEqualSlotAlternativeLosingChainSelectionIsNotPublished pins the losing
 // half of a slot battle. Chain selection kept the block already at the tip, so
 // our block was never adopted and must not be diffused, must not clear its
@@ -922,6 +1027,7 @@ type fallbackTestBuilder struct {
 	cbor       []byte
 	calls      int
 	emptyCalls int
+	seenLeios  []LeiosBlockData
 	// selectErr is returned for every attempt allowed to carry
 	// transactions, simulating a ledger publication landing during each
 	// selection pass.
@@ -942,12 +1048,13 @@ func (b *fallbackTestBuilder) buildBlockWithCredentialGeneration(
 	ctx context.Context,
 	_ uint64,
 	_ uint64,
-	_ LeiosBlockData,
+	leiosData LeiosBlockData,
 	_ *credentialGeneration,
 	constraints blockSelectionConstraints,
 	_ *BlockContext,
 ) (ledger.Block, []byte, error) {
 	b.calls++
+	b.seenLeios = append(b.seenLeios, leiosData)
 	if constraints.emptyBody {
 		b.emptyCalls++
 		if b.emptyErr != nil {
@@ -956,6 +1063,54 @@ func (b *fallbackTestBuilder) buildBlockWithCredentialGeneration(
 		return b.block, b.cbor, nil
 	}
 	return nil, nil, b.selectErr
+}
+
+func TestForgeEmptyFallbackCarriesPreparedRankingPrefix(t *testing.T) {
+	block := newForgerTestBlock(10, 2)
+	builder := &fallbackTestBuilder{
+		block:     block,
+		cbor:      block.cbor,
+		selectErr: errTxValidationSnapshotChanged,
+	}
+	clock := &retryTestSlotClock{
+		currentSlot:       10,
+		chainTipSlot:      9,
+		slotsPerKESPeriod: 100,
+		slotEnd:           time.Now(),
+	}
+	forger := newRetryForger(
+		t,
+		clock,
+		builder,
+		&forgerTestBroadcaster{},
+	)
+	generation := forger.creds.acquireCredentialGeneration()
+	defer generation.release()
+	leiosState := &forgeLeiosState{data: LeiosBlockData{
+		Announcement: &LeiosEndorserBlockAnnouncement{
+			Hash: leiosHash(0x41),
+			Size: 1,
+		},
+		rankingTransactions: []MempoolTransaction{{Hash: "ranking-tx"}},
+		rankingBodies:       [][]byte{{0x81}},
+	}}
+	var blockCtx *BlockContext
+
+	_, _, _, err := forger.buildBlockForSlot(
+		t.Context(),
+		10,
+		0,
+		leiosState,
+		generation,
+		forgeTipGates{},
+		&blockCtx,
+	)
+	require.NoError(t, err)
+	require.Len(t, builder.seenLeios, 2)
+	require.NotNil(t, builder.seenLeios[0].Announcement)
+	assert.NotNil(t, builder.seenLeios[1].Announcement)
+	assert.Len(t, builder.seenLeios[1].rankingTransactions, 1)
+	assert.Len(t, builder.seenLeios[1].rankingBodies, 1)
 }
 
 var _ credentialGenerationBlockBuilder = (*fallbackTestBuilder)(nil)
@@ -3305,6 +3460,17 @@ func TestForgeMarksTheReResolvedEndorserBlockSlot(t *testing.T) {
 	)
 }
 
+// retryTestNow is the instant a pinned forger reads as the wall clock, so a
+// slot end set relative to it is a fixed distance away however long the test
+// takes to run.
+var retryTestNow = time.Date(2030, time.January, 1, 0, 0, 0, 0, time.UTC)
+
+// pinForgeClock fixes the forger's clock at retryTestNow. Slot-end and
+// retry-deadline arithmetic then depends on ordering alone.
+func pinForgeClock(f *BlockForger) {
+	f.now = func() time.Time { return retryTestNow }
+}
+
 // retryTestSlotClock is forgerTestSlotClock with a controllable slot-end
 // instant, so tests can put the forge either comfortably inside its slot or
 // past the end of it without sleeping.
@@ -3336,6 +3502,11 @@ type retryTestSlotClock struct {
 	upstreamTarget      uint64
 	upstreamLive        bool
 	upstreamBlockNumber uint64
+	// headerTip, when headerTipSet, is the crypto-verified queued-header
+	// frontier PrimaryChainTipRelationAndHeader reports. Unset, the frontier
+	// equals the primary chain tip: no peer block in flight.
+	headerTipSet bool
+	headerTip    ochainsync.Tip
 }
 
 func (c *retryTestSlotClock) CurrentSlot() (uint64, error) {
@@ -3421,6 +3592,9 @@ func (c *retryTestSlotClock) PrimaryChainTipRelationAndHeader(
 	point ocommon.Point,
 ) (ochainsync.Tip, ochainsync.Tip, uint64, bool, error) {
 	tip, depth, ancestor, err := c.PrimaryChainTipRelation(point)
+	if c.headerTipSet {
+		return tip, c.headerTip, depth, ancestor, err
+	}
 	return tip, tip, depth, ancestor, err
 }
 
@@ -3488,6 +3662,38 @@ func withSyncTolerance(slots uint64) func(*ForgerConfig) {
 	}
 }
 
+// withLogs sends the forger's log to logs. A refusal looks the same from
+// outside whichever rung of the retry ladder took it, so a test that pins
+// one rung reads the log to tell them apart.
+func withLogs(logs *bytes.Buffer) func(*ForgerConfig) {
+	return func(cfg *ForgerConfig) {
+		cfg.Logger = slog.New(slog.NewJSONHandler(logs, nil))
+	}
+}
+
+// requireRefusedOnTheRetry asserts that selection was re-attempted with slot
+// time left, so the refusal came from the gates the retry loop re-applies and
+// the transaction-free fallback was never reached.
+func requireRefusedOnTheRetry(t *testing.T, logs *bytes.Buffer) {
+	t.Helper()
+	require.Contains(t, logs.String(), "re-selecting",
+		"the slot must still have had time for a retry")
+	require.NotContains(
+		t,
+		logs.String(),
+		"before the transaction-free fallback",
+		"the refusal must come from the retry loop, not the fallback",
+	)
+}
+
+// requireRefusedAtTheFallback asserts the slot had no time left to retry, so
+// the refusal came from the gates the transaction-free fallback re-applies.
+func requireRefusedAtTheFallback(t *testing.T, logs *bytes.Buffer) {
+	t.Helper()
+	require.Contains(t, logs.String(), "no slot time left to re-select")
+	require.Contains(t, logs.String(), "before the transaction-free fallback")
+}
+
 // withSelectionDeadlineMargin turns the opt-in selection deadline on for a
 // test. It is off by default, so a test that means to exercise truncation
 // has to ask for it, exactly as an operator does.
@@ -3497,6 +3703,34 @@ func withSelectionDeadlineMargin(
 	return func(cfg *ForgerConfig) {
 		cfg.ForgeSelectionDeadlineMargin = margin
 	}
+}
+
+// TestForgeHandsTheBuilderItsOwnClock pins that the selection deadline and
+// the clock it is judged against travel together. A builder comparing the
+// deadline against a wall clock of its own could disagree with the forger
+// about whether the slot budget is spent.
+func TestForgeHandsTheBuilderItsOwnClock(t *testing.T) {
+	t.Parallel()
+	block := newForgerTestBlock(10, 2)
+	builder := &constraintRecordingBuilder{block: block, cbor: block.cbor}
+	clock := &retryTestSlotClock{
+		currentSlot:       10,
+		chainTipSlot:      9,
+		slotsPerKESPeriod: 100,
+		slotEnd:           retryTestNow.Add(2 * time.Second),
+	}
+	forger := newRetryForger(
+		t, clock, builder, &forgerTestBroadcaster{},
+		withSelectionDeadlineMargin(250*time.Millisecond),
+	)
+	pinForgeClock(forger)
+
+	require.NoError(t, forger.checkAndForgeProduction(context.Background()))
+	require.Len(t, builder.constraints, 1)
+	constraints := builder.constraints[0]
+	require.Equal(t, retryTestNow.Add(1750*time.Millisecond), constraints.deadline)
+	require.NotNil(t, constraints.now, "the deadline needs the forger's clock")
+	require.Equal(t, retryTestNow, constraints.now())
 }
 
 // TestForgeRetriesSelectionWhenSnapshotChangesMidSlot is the regression for
@@ -3522,9 +3756,10 @@ func TestForgeRetriesSelectionWhenSnapshotChangesMidSlot(t *testing.T) {
 		currentSlot:       10,
 		chainTipSlot:      9,
 		slotsPerKESPeriod: 100,
-		slotEnd:           time.Now().Add(2 * time.Second),
+		slotEnd:           retryTestNow.Add(2 * time.Second),
 	}
 	forger := newRetryForger(t, clock, builder, broadcaster)
+	pinForgeClock(forger)
 
 	require.NoError(t, forger.checkAndForgeProduction(context.Background()))
 	require.Equal(t, 2, builder.calls, "forger must re-select within the slot")
@@ -3921,7 +4156,7 @@ func TestForgeCountsASlotBattleWhenTheTipReachesTheForgedSlot(t *testing.T) {
 		currentSlot:       10,
 		chainTipSlot:      9,
 		slotsPerKESPeriod: 100,
-		slotEnd:           time.Now().Add(2 * time.Second),
+		slotEnd:           retryTestNow.Add(2 * time.Second),
 	}
 	builder := &tipMovingBuilder{
 		block:          block,
@@ -3931,7 +4166,9 @@ func TestForgeCountsASlotBattleWhenTheTipReachesTheForgedSlot(t *testing.T) {
 		selectErr:      errTxValidationSnapshotChanged,
 	}
 	broadcaster := &forgerTestBroadcaster{}
-	forger := newRetryForger(t, clock, builder, broadcaster)
+	var logs bytes.Buffer
+	forger := newRetryForger(t, clock, builder, broadcaster, withLogs(&logs))
+	pinForgeClock(forger)
 
 	require.NoError(t, forger.checkAndForgeProduction(context.Background()))
 	require.Equal(
@@ -3941,6 +4178,7 @@ func TestForgeCountsASlotBattleWhenTheTipReachesTheForgedSlot(t *testing.T) {
 		"the retry must not re-enter the builder against the moved tip",
 	)
 	require.Equal(t, 0, builder.emptyCalls)
+	requireRefusedOnTheRetry(t, &logs)
 	require.Equal(t, 0, broadcaster.calls)
 	require.Equal(
 		t,
@@ -4166,9 +4404,10 @@ func TestForgeCountsARetriedSlotOnlyAfterAdoption(t *testing.T) {
 		currentSlot:       10,
 		chainTipSlot:      9,
 		slotsPerKESPeriod: 100,
-		slotEnd:           time.Now().Add(2 * time.Second),
+		slotEnd:           retryTestNow.Add(2 * time.Second),
 	}
 	forger := newRetryForger(t, clock, builder, broadcaster)
+	pinForgeClock(forger)
 
 	require.Error(t, forger.checkAndForgeProduction(context.Background()))
 	require.Equal(t, 2, builder.calls)
@@ -4262,7 +4501,7 @@ func TestForgeRefusesTheRetryWhenThePrimaryTipReachesTheForgedSlot(
 	t *testing.T,
 ) {
 	block := newForgerTestBlock(10, 2)
-	clock := applyBacklogClock(10, 9, nil, time.Now().Add(2*time.Second))
+	clock := applyBacklogClock(10, 9, nil, retryTestNow.Add(2*time.Second))
 	builder := &tipMovingBuilder{
 		block: block,
 		cbor:  block.cbor,
@@ -4273,7 +4512,9 @@ func TestForgeRefusesTheRetryWhenThePrimaryTipReachesTheForgedSlot(
 		selectErr: errTxValidationSnapshotChanged,
 	}
 	broadcaster := &forgerTestBroadcaster{}
-	forger := newRetryForger(t, clock, builder, broadcaster)
+	var logs bytes.Buffer
+	forger := newRetryForger(t, clock, builder, broadcaster, withLogs(&logs))
+	pinForgeClock(forger)
 
 	require.NoError(
 		t,
@@ -4287,6 +4528,7 @@ func TestForgeRefusesTheRetryWhenThePrimaryTipReachesTheForgedSlot(
 		"the retry must not re-enter the builder against a primary tip at the forged slot",
 	)
 	require.Equal(t, 0, builder.emptyCalls)
+	requireRefusedOnTheRetry(t, &logs)
 	require.Equal(t, 0, broadcaster.calls)
 	requireNoFallbackCounted(t, forger)
 	require.Equal(
@@ -4352,7 +4594,7 @@ func TestForgeRefusesTheRetryWhenThePrimaryTipIsReplacedAtTheAppliedSlot(
 	block := newForgerTestBlock(10, 2)
 	applied := bytes.Repeat([]byte{0xAA}, 32)
 	rival := bytes.Repeat([]byte{0xBB}, 32)
-	clock := applyBacklogClock(10, 9, applied, time.Now().Add(2*time.Second))
+	clock := applyBacklogClock(10, 9, applied, retryTestNow.Add(2*time.Second))
 	builder := &tipMovingBuilder{
 		block: block,
 		cbor:  block.cbor,
@@ -4363,7 +4605,9 @@ func TestForgeRefusesTheRetryWhenThePrimaryTipIsReplacedAtTheAppliedSlot(
 		selectErr: errTxValidationSnapshotChanged,
 	}
 	broadcaster := &forgerTestBroadcaster{}
-	forger := newRetryForger(t, clock, builder, broadcaster)
+	var logs bytes.Buffer
+	forger := newRetryForger(t, clock, builder, broadcaster, withLogs(&logs))
+	pinForgeClock(forger)
 
 	require.NoError(t, forger.checkAndForgeProduction(context.Background()))
 	require.Equal(
@@ -4373,6 +4617,7 @@ func TestForgeRefusesTheRetryWhenThePrimaryTipIsReplacedAtTheAppliedSlot(
 		"the retry must not re-enter the builder against a replaced parent",
 	)
 	require.Equal(t, 0, builder.emptyCalls)
+	requireRefusedOnTheRetry(t, &logs)
 	require.Equal(t, 0, broadcaster.calls)
 	requireNoFallbackCounted(t, forger)
 	require.Equal(
@@ -4449,7 +4694,7 @@ func TestForgeRefusesTheRetryOnEveryStaleTipReason(t *testing.T) {
 				10,
 				tc.appliedSlot,
 				applied,
-				time.Now().Add(2*time.Second),
+				retryTestNow.Add(2*time.Second),
 			)
 			if tc.configure != nil {
 				tc.configure(clock)
@@ -4462,7 +4707,15 @@ func TestForgeRefusesTheRetryOnEveryStaleTipReason(t *testing.T) {
 				selectErr: errTxValidationSnapshotChanged,
 			}
 			broadcaster := &forgerTestBroadcaster{}
-			forger := newRetryForger(t, clock, builder, broadcaster)
+			var logs bytes.Buffer
+			forger := newRetryForger(
+				t,
+				clock,
+				builder,
+				broadcaster,
+				withLogs(&logs),
+			)
+			pinForgeClock(forger)
 
 			require.NoError(
 				t,
@@ -4470,6 +4723,7 @@ func TestForgeRefusesTheRetryOnEveryStaleTipReason(t *testing.T) {
 			)
 			require.Equal(t, 1, builder.calls)
 			require.Equal(t, 0, builder.emptyCalls)
+			requireRefusedOnTheRetry(t, &logs)
 			require.Equal(t, 0, broadcaster.calls)
 			requireNoFallbackCounted(t, forger)
 			requireStaleTipSkips(t, forger, map[string]float64{
@@ -4554,13 +4808,19 @@ func TestForgeRefusesABuildAfterARollbackPutsTheTipBehindTheNetwork(
 ) {
 	cases := map[string]struct {
 		slotEnd time.Time
+		// retry is whether the slot has time left for a retry, so the
+		// retry loop rather than the fallback refuses the build.
+		retry bool
 	}{
 		// Slot time left: the loop re-applies the gates before the second
 		// attempt.
-		"before the retry": {slotEnd: time.Now().Add(2 * time.Second)},
+		"before the retry": {
+			slotEnd: retryTestNow.Add(2 * time.Second),
+			retry:   true,
+		},
 		// No slot time left: the retry path is exhausted immediately and
 		// the fallback is the only thing that can reach a build.
-		"before the transaction-free fallback": {slotEnd: time.Now()},
+		"before the transaction-free fallback": {slotEnd: retryTestNow},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -4586,13 +4846,16 @@ func TestForgeRefusesABuildAfterARollbackPutsTheTipBehindTheNetwork(
 				selectErr:      errTxValidationSnapshotChanged,
 			}
 			broadcaster := &forgerTestBroadcaster{}
+			var logs bytes.Buffer
 			forger := newRetryForger(
 				t,
 				clock,
 				builder,
 				broadcaster,
 				withSyncTolerance(3),
+				withLogs(&logs),
 			)
+			pinForgeClock(forger)
 
 			require.NoError(
 				t,
@@ -4611,6 +4874,11 @@ func TestForgeRefusesABuildAfterARollbackPutsTheTipBehindTheNetwork(
 				builder.emptyCalls,
 				"the transaction-free fallback is a build like any other and the gate refuses it too",
 			)
+			if tc.retry {
+				requireRefusedOnTheRetry(t, &logs)
+			} else {
+				requireRefusedAtTheFallback(t, &logs)
+			}
 			require.Equal(
 				t,
 				0,
@@ -4736,7 +5004,7 @@ func TestForgeCountsAStaleTipAheadOfASlotBattleOnTheRetry(t *testing.T) {
 				10,
 				9,
 				applied,
-				time.Now().Add(2*time.Second),
+				retryTestNow.Add(2*time.Second),
 			)
 			// One network view for every reading: a live peer whose
 			// chain ends at slot 10. At entry the applied tip trails it
@@ -4752,13 +5020,16 @@ func TestForgeCountsAStaleTipAheadOfASlotBattleOnTheRetry(t *testing.T) {
 				selectErr: errTxValidationSnapshotChanged,
 			}
 			broadcaster := &forgerTestBroadcaster{}
+			var logs bytes.Buffer
 			forger := newRetryForger(
 				t,
 				clock,
 				builder,
 				broadcaster,
 				withSyncTolerance(3),
+				withLogs(&logs),
 			)
+			pinForgeClock(forger)
 
 			require.NoError(
 				t,
@@ -4771,6 +5042,7 @@ func TestForgeCountsAStaleTipAheadOfASlotBattleOnTheRetry(t *testing.T) {
 				"the retry must not re-enter the builder while a gate refuses the slot",
 			)
 			require.Equal(t, 0, builder.emptyCalls)
+			requireRefusedOnTheRetry(t, &logs)
 			require.Equal(t, 0, broadcaster.calls)
 			requireNoFallbackCounted(t, forger)
 			require.Equal(
@@ -5173,7 +5445,7 @@ func TestEBSelectionBudgetSkipsALateSlot(t *testing.T) {
 // TestEBSelectionBudgetBoundsWithoutASlotClock closes the other unbounded
 // path. Without a clock there is no slot-derived deadline, but a full
 // mempool re-validation is no more acceptable without a clock than with
-// one, so the minimal fixed budget applies instead.
+// one, so the fixed foreground budget applies instead.
 func TestEBSelectionBudgetBoundsWithoutASlotClock(t *testing.T) {
 	now := time.Now()
 	forger := &BlockForger{
@@ -5183,7 +5455,7 @@ func TestEBSelectionBudgetBoundsWithoutASlotClock(t *testing.T) {
 
 	deadline, expired := forger.ebSelectionBudget(10)
 	require.False(t, expired, "an unreadable clock is not an expired slot")
-	require.Equal(t, now.Add(300*time.Millisecond), deadline)
+	require.Equal(t, now.Add(defaultForgeEBSelectionBudget), deadline)
 }
 
 // TestEBSelectionBudgetBoundsWhenForgingAheadOfTheClock covers the other
@@ -5203,7 +5475,7 @@ func TestEBSelectionBudgetBoundsWhenForgingAheadOfTheClock(t *testing.T) {
 
 	deadline, expired := forger.ebSelectionBudget(10)
 	require.False(t, expired)
-	require.Equal(t, now.Add(300*time.Millisecond), deadline)
+	require.Equal(t, now.Add(defaultForgeEBSelectionBudget), deadline)
 }
 
 // TestEBSelectionBudgetRejectsASlotBoundaryStraddle is the regression test
@@ -5296,14 +5568,14 @@ func TestEBSelectionBudgetShrinksReserveOnShortSlots(t *testing.T) {
 	require.True(t, deadline.After(now), "selection must still get budget")
 }
 
-// TestEBSelectionBudgetUsesFullReserveOnNormalSlots is the negative case:
-// on a one-second slot the configured reserve applies unchanged.
-func TestEBSelectionBudgetUsesFullReserveOnNormalSlots(t *testing.T) {
+// TestEBSelectionBudgetHonorsAnEarlierReserve is the negative case: a
+// configured reserve can stop selection before the foreground cap.
+func TestEBSelectionBudgetHonorsAnEarlierReserve(t *testing.T) {
 	now := time.Now()
-	slotEnd := now.Add(time.Second)
+	slotEnd := now.Add(600 * time.Millisecond)
 	forger := &BlockForger{
 		now:                     func() time.Time { return now },
-		forgeEBSelectionReserve: 300 * time.Millisecond,
+		forgeEBSelectionReserve: 750 * time.Millisecond,
 		slotClock: &ebTestSlotClock{
 			currentSlot: 10,
 			slotEnd:     slotEnd,
@@ -5315,10 +5587,33 @@ func TestEBSelectionBudgetUsesFullReserveOnNormalSlots(t *testing.T) {
 	require.Equal(t, slotEnd.Add(-300*time.Millisecond), deadline)
 }
 
+// TestDefaultEBSelectionBudgetLeavesMostOfTheSlotForPublication pins the
+// foreground fallback's throughput tradeoff. A deep mempool must not spend
+// most of a one-second leader slot on selection before the endorser and
+// ranking blocks can be assembled, adopted and broadcast.
+func TestDefaultEBSelectionBudgetLeavesMostOfTheSlotForPublication(
+	t *testing.T,
+) {
+	now := time.Now()
+	slotEnd := now.Add(time.Second)
+	forger := &BlockForger{
+		now:                     func() time.Time { return now },
+		forgeEBSelectionReserve: defaultForgeEBSelectionReserve,
+		slotClock: &ebTestSlotClock{
+			currentSlot: 10,
+			slotEnd:     slotEnd,
+		},
+	}
+
+	deadline, expired := forger.ebSelectionBudget(10)
+	require.False(t, expired)
+	require.Equal(t, now.Add(350*time.Millisecond), deadline)
+}
+
 // TestCheckAndForgeProductionBoundsEBSelectionWithoutASlotClock closes the
 // last unbounded path at the call site. When the slot clock cannot answer
 // there is no slot-derived deadline, but a full mempool re-validation is
-// no more acceptable without a clock than with one, so the minimal budget
+// no more acceptable without a clock than with one, so the fixed budget
 // applies there too.
 func TestCheckAndForgeProductionBoundsEBSelectionWithoutASlotClock(
 	t *testing.T,
@@ -5384,6 +5679,190 @@ func leiosCandidateTxs(t *testing.T, count int) []MempoolTransaction {
 		})
 	}
 	return txs
+}
+
+type partitionTestPreparedTransaction struct {
+	tx  lcommon.Transaction
+	raw []byte
+}
+
+func (t partitionTestPreparedTransaction) Transaction() lcommon.Transaction {
+	return t.tx
+}
+
+func (t partitionTestPreparedTransaction) BlockTransactionCbor() []byte {
+	return t.raw
+}
+
+type partitionTestReceipt struct{}
+
+func (partitionTestReceipt) MatchesLeiosAnnouncement(
+	context.Context,
+	lcommon.BlockHeader,
+	[]byte,
+	[][]byte,
+) bool {
+	return true
+}
+
+type partitionTestValidator struct {
+	*sessionMockTxValidator
+}
+
+func (v *partitionTestValidator) WithPreparedLeiosSelection(
+	_ context.Context,
+	_ []byte,
+	_ uint64,
+	_ func(
+		validate func([]byte, map[utxoref.Key]struct{}, map[utxoref.Key]lcommon.Utxo) (lcommon.Transaction, error),
+		measure TxRefScriptSizeFunc,
+		admit func([]byte) error,
+		stillCurrent func() bool,
+	) error,
+) (LeiosValidationReceipt, error) {
+	return nil, errors.New("parallel prepared selection was not used")
+}
+
+func (v *partitionTestValidator) WithParallelLeiosSelection(
+	ctx context.Context,
+	_ []byte,
+	_ uint64,
+	fn func(
+		prepare func([]byte) (PreparedLeiosTransaction, error),
+		validate func(PreparedLeiosTransaction, map[utxoref.Key]struct{}, map[utxoref.Key]lcommon.Utxo) (lcommon.Transaction, error),
+		measure TxRefScriptSizeFunc,
+		admit func(PreparedLeiosTransaction) error,
+		stillCurrent func() bool,
+	) error,
+) (LeiosValidationReceipt, error) {
+	var last PreparedLeiosTransaction
+	prepare := func(raw []byte) (PreparedLeiosTransaction, error) {
+		tx, err := safedecode.DijkstraBlockTransaction(raw)
+		if err != nil {
+			return nil, err
+		}
+		return &partitionTestPreparedTransaction{
+			tx: tx, raw: bytes.Clone(raw),
+		}, nil
+	}
+	validate := func(
+		prepared PreparedLeiosTransaction,
+		_ map[utxoref.Key]struct{},
+		_ map[utxoref.Key]lcommon.Utxo,
+	) (lcommon.Transaction, error) {
+		last = prepared
+		return prepared.Transaction(), nil
+	}
+	measure := func(
+		lcommon.Transaction,
+		map[utxoref.Key]struct{},
+		map[utxoref.Key]lcommon.Utxo,
+	) (uint64, error) {
+		return 0, nil
+	}
+	admit := func(prepared PreparedLeiosTransaction) error {
+		if prepared == nil || prepared != last {
+			return errors.New("admission does not match validation")
+		}
+		last = nil
+		return nil
+	}
+	if err := fn(prepare, validate, measure, admit, func() bool {
+		return ctx.Err() == nil
+	}); err != nil {
+		return nil, err
+	}
+	return partitionTestReceipt{}, nil
+}
+
+// TestLeiosProductionPartitionsRankingTransactionsBeforeEndorserTransactions
+// follows the production forging path and pins the w50 reference behavior:
+// one ordered, revalidated mempool snapshot fills the ranking block first and
+// the announced endorser block receives the following prefix.
+func TestLeiosProductionPartitionsRankingTransactionsBeforeEndorserTransactions(
+	t *testing.T,
+) {
+	txs := leiosCandidateTxs(t, 3)
+	firstBlockTx, err := leiosBlockTransactionCbor(txs[0].Cbor)
+	require.NoError(t, err)
+	oneTransactionBody, err := encodeDijkstraBlockBodyCbor(
+		[]cbor.RawMessage{firstBlockTx},
+		nil,
+	)
+	require.NoError(t, err)
+
+	pparams := &dijkstra.DijkstraProtocolParameters{
+		ConwayProtocolParameters: conway.ConwayProtocolParameters{
+			MaxTxSize:        16384,
+			MaxBlockBodySize: uint(len(oneTransactionBody)),
+			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+				Major: 12,
+			},
+			MaxBlockExUnits: lcommon.ExUnits{
+				Memory: math.MaxInt64,
+				Steps:  math.MaxInt64,
+			},
+		},
+		MaxEndorserBlockTxsSize:        1 << 20,
+		MaxEndorserBlockReferencesSize: 1 << 20,
+		MaxEndorserBlockExUnits: lcommon.ExUnits{
+			Memory: math.MaxInt64,
+			Steps:  math.MaxInt64,
+		},
+		MaxRefScriptSizePerEndorserBlock: 1 << 20,
+	}
+	block := newForgerTestBlock(10, 2)
+	differentBlockTx, err := leiosBlockTransactionCbor(txs[2].Cbor)
+	require.NoError(t, err)
+	differentTx, err := safedecode.DijkstraBlockTransaction(differentBlockTx)
+	require.NoError(t, err)
+	block.transactions = []lcommon.Transaction{differentTx}
+	builder := &forgerTestBuilder{block: block, cbor: block.cbor}
+	caster := &forgerTestLeiosCaster{}
+	receiptReused := false
+	forger, err := NewBlockForger(ForgerConfig{
+		Mode:             ModeProduction,
+		Credentials:      setupTestCredentials(t),
+		LeaderChecker:    forgerTestLeader{},
+		BlockBuilder:     builder,
+		BlockBroadcaster: &forgerTestBroadcaster{},
+		SlotClock: forgerTestSlotClock{
+			currentSlot:       10,
+			chainTipSlot:      9,
+			chainTipHash:      bytes.Repeat([]byte{0x42}, 32),
+			slotsPerKESPeriod: 100,
+			slotEnd:           time.Now().Add(time.Second),
+		},
+		EraParams:           &mockPParamsProvider{pparams: pparams},
+		LeiosProduceChecker: &forgerTestLeiosChecker{allowed: true},
+		LeiosEBBroadcaster:  caster,
+		LeiosTxValidator:    &partitionTestValidator{&sessionMockTxValidator{}},
+		LeiosAnnouncementValidator: func(
+			ctx context.Context,
+			_ lcommon.BlockHeader,
+		) error {
+			receiptReused = LeiosValidationReceiptFromContext(ctx) != nil
+			return nil
+		},
+		LeiosMempool: forgerTestMempoolProvider{txs: txs},
+		PromRegistry: prometheus.NewRegistry(),
+	})
+	require.NoError(t, err)
+
+	require.NoError(t, forger.checkAndForgeProduction(context.Background()))
+	require.Len(t, builder.leiosData.rankingTransactions, 1)
+	assert.Equal(t, txs[0].Hash, builder.leiosData.rankingTransactions[0].Hash)
+	require.Len(t, caster.txBodies, 2)
+	for i, body := range caster.txBodies {
+		expected, err := leiosBlockTransactionCbor(txs[i+1].Cbor)
+		require.NoError(t, err)
+		assert.Equal(t, expected, body)
+	}
+	assert.False(
+		t,
+		receiptReused,
+		"a receipt for the prepared prefix must not attest to different block transactions",
+	)
 }
 
 // TestLeiosEBSelectionStopsAtTheDeadline is the endorser-block half of the
@@ -5663,7 +6142,7 @@ func TestLeiosEBSelectionTruncationIsCounted(t *testing.T) {
 			currentSlot:       10,
 			chainTipSlot:      9,
 			slotsPerKESPeriod: 100,
-			slotEnd:           time.Now().Add(time.Second),
+			slotEnd:           retryTestNow.Add(time.Second),
 		},
 		validator,
 		caster,
@@ -5672,7 +6151,7 @@ func TestLeiosEBSelectionTruncationIsCounted(t *testing.T) {
 	)
 	// Every candidate consumes a tenth of a second of the budget, so the
 	// pass cannot get through all ten inside the slot.
-	start := time.Now()
+	start := retryTestNow
 	var elapsed atomic.Int64
 	forger.now = func() time.Time { return start.Add(time.Duration(elapsed.Load())) }
 	validator.onValidate = func(int) { elapsed.Add(int64(100 * time.Millisecond)) }

@@ -152,8 +152,8 @@ func insertScaleUtxos(tb testing.TB, raw *sql.DB, lo, hi int) {
 	require.NoError(tb, err)
 	stmt, err := tx.PrepareContext(
 		context.Background(),
-		"INSERT INTO utxo (tx_id, output_idx, added_slot, deleted_slot, amount) "+
-			"VALUES (?, 0, ?, 0, '1000000')",
+		"INSERT INTO utxo (tx_id, output_idx, added_slot, amount) "+
+			"VALUES (?, 0, ?, '1000000')",
 	)
 	require.NoError(tb, err)
 	for i := lo; i < hi; i++ {

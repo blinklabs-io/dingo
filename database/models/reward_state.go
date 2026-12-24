@@ -220,6 +220,12 @@ type RewardAccountOutput struct {
 	BoundarySlot uint64
 }
 
+// RewardTypePoolDepositRefund is the RewardAccountOutput.RewardType of a
+// pool deposit refunded to its reward account when the pool retires, as
+// db-sync's reward table names it. Only the account reward history returns
+// such rows; their Epoch is the retirement epoch rather than a snapshot epoch.
+const RewardTypePoolDepositRefund = "refund"
+
 // RewardCreditRound records a reward snapshot applied at an epoch boundary.
 // It remains indexed until rollback crosses that boundary; the folded flag on
 // reward_account_output rows tracks which account balances already include
@@ -267,6 +273,13 @@ func StakeRewardSourceHash(
 // PendingRewardCreditRoundsKey is the legacy sync_state key migrated into
 // the reward_credit_round table.
 const PendingRewardCreditRoundsKey = "dingo:reward-credit:pending-rounds" //nolint:gosec // a sync_state key, not a credential
+
+// RewardCreditJournalWatermarkKey is the sync_state key holding the first
+// reward round snapshot epoch whose folded credits write no account_reward_delta
+// row, as a decimal string. The folded reward_account_output row records such a
+// credit. The key is written once, by the first fold that omits a journal row,
+// and a store without it journals every credit.
+const RewardCreditJournalWatermarkKey = "dingo:reward-credit:journal-free-from-epoch" //nolint:gosec // a sync_state key, not a credential
 
 // RewardEligibilityRecheckKey is the sync_state key holding the credentials
 // whose account registration a rollback restored, as a JSON list of

@@ -24,16 +24,14 @@ import (
 	"sort"
 )
 
-// SnapshotEntry is one catalog entry produced by ListSnapshots: a
-// snapshot's directory name (its ID, in callers like bark's
-// DatabaseService that key snapshots by directory name under a fixed base
-// directory) paired with its manifest.
+// SnapshotEntry pairs a snapshot's directory name with its manifest.
+// Callers such as Bark's DatabaseService use that name as the snapshot ID.
 type SnapshotEntry struct {
 	ID       string
 	Manifest Manifest
 }
 
-// ListSnapshots scans baseDir's immediate subdirectories for a valid
+// ListSnapshotsContext scans baseDir's immediate subdirectories for a valid
 // manifest.json, returning one SnapshotEntry per readable snapshot, newest
 // first (by Manifest.CreatedAt). This covers both manually and
 // automatically (epoch-boundary) triggered snapshots, since both are
@@ -55,11 +53,8 @@ type SnapshotEntry struct {
 // accumulated and returned via errors.Join alongside the entries found,
 // so a caller can log or surface it instead of the catalog silently
 // looking one snapshot smaller than it should.
-func ListSnapshots(baseDir string, opts ...ManifestOption) ([]SnapshotEntry, error) {
-	return ListSnapshotsContext(context.Background(), baseDir, opts...)
-}
-
-// ListSnapshotsContext scans the local snapshot directory using ctx.
+//
+// The scan checks ctx before reading the directory and between entries.
 func ListSnapshotsContext(
 	ctx context.Context,
 	baseDir string,

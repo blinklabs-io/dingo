@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/ledger/epochengine"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -70,6 +71,20 @@ func mirTestCredential(credType uint, seed byte) lcommon.Credential {
 	}
 }
 
+type mirReadCountingLedgerDB struct {
+	ledgerdb.LedgerDB
+	reads int
+}
+
+func (db *mirReadCountingLedgerDB) GetMIRCertsInSlotRange(
+	ctx context.Context,
+	startSlot, endSlot uint64,
+	txn ledgerdb.Txn,
+) ([]models.MIREffect, error) {
+	db.reads++
+	return db.LedgerDB.GetMIRCertsInSlotRange(ctx, startSlot, endSlot, txn)
+}
+
 func TestLedgerViewPendingInstantaneousRewardsReadsOncePerView(t *testing.T) {
 	t.Parallel()
 	ls, db, _ := newMIRTestLedger(t)
@@ -78,11 +93,11 @@ func TestLedgerViewPendingInstantaneousRewardsReadsOncePerView(t *testing.T) {
 			{Credential: mirCred28(1), Amount: big.NewInt(5)},
 			{Credential: mirCred28(2), Amount: big.NewInt(6)},
 		})
-	loads := 0
+	counted := &mirReadCountingLedgerDB{LedgerDB: ls.ledgerDB()}
+	ls.ldb = counted
 	txn := db.Transaction(context.Background(), false)
 	require.NoError(t, txn.Do(func(txn *database.Txn) error {
 		lv := mirReaderView(ls, txn, 100, 5)
-		lv.onMIRCertsLoad = func() { loads++ }
 		for i := range 50 {
 			_, err := lv.PendingInstantaneousRewards(
 				epochengine.MIRPotReserves, mirTestCredential(0, byte(1+i%3)),
@@ -91,7 +106,7 @@ func TestLedgerViewPendingInstantaneousRewardsReadsOncePerView(t *testing.T) {
 		}
 		return nil
 	}))
-	require.Equal(t, 1, loads, "MIR certs must be read once per view")
+	require.Equal(t, 1, counted.reads, "MIR certs must be read once per view")
 }
 
 func TestLedgerViewPendingInstantaneousRewardsMatchesUncached(t *testing.T) {

@@ -170,13 +170,8 @@ func ActiveEras(enableDijkstra bool) []EraDesc {
 	return Eras
 }
 
-// EraForVersion returns the era descriptor whose [MinMajorVersion,
-// MaxMajorVersion] range contains majorVersion. Returns (nil, false) if
-// no era covers the given version.
-func EraForVersion(majorVersion uint) (*EraDesc, bool) {
-	return EraForVersionIn(Eras, majorVersion)
-}
-
+// EraForVersionIn finds the descriptor whose inclusive major version range
+// contains majorVersion. It returns nil and false when no era matches.
 func EraForVersionIn(
 	eraList []EraDesc,
 	majorVersion uint,
@@ -205,11 +200,11 @@ func GetEraByIdIn(eraList []EraDesc, eraId uint) *EraDesc {
 	return nil
 }
 
-// IsCompatibleEra checks if a transaction era is valid
+// IsCompatibleEraIn checks if a transaction era is valid
 // for the current ledger era. Cardano allows transactions
 // from the current era and the immediately previous era
 // (era - 1) after a hard fork. The previous era is
-// determined by the ordering of the Eras slice, not by
+// determined by the ordering of eraList, not by
 // numeric ID arithmetic.
 //
 // Returns true if txEraId matches the ledgerEraId or if
@@ -217,10 +212,6 @@ func GetEraByIdIn(eraList []EraDesc, eraId uint) *EraDesc {
 // in the known era sequence. Returns false for unknown
 // era IDs that don't match, future eras, or eras more
 // than one step back.
-func IsCompatibleEra(txEraId, ledgerEraId uint) bool {
-	return IsCompatibleEraIn(Eras, txEraId, ledgerEraId)
-}
-
 func IsCompatibleEraIn(
 	eraList []EraDesc,
 	txEraId, ledgerEraId uint,

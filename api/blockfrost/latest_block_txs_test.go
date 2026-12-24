@@ -106,10 +106,7 @@ func TestLatestBlockTransactionsRejectInvalidPaginationBeforeQuery(
 	t *testing.T,
 ) {
 	t.Parallel()
-	for _, query := range []string{
-		"count=0", "count=-1", "count=101", "count=abc",
-		"page=0", "page=-1", "page=21474837", "page=abc", "order=sideways",
-	} {
+	for query, message := range strictPaginationMessages {
 		t.Run(query, func(t *testing.T) {
 			t.Parallel()
 			node := &latestBlockPaginationNode{mockNode: &mockNode{}}
@@ -124,7 +121,8 @@ func TestLatestBlockTransactionsRejectInvalidPaginationBeforeQuery(
 			require.Equal(t, http.StatusBadRequest, w.Code)
 			require.JSONEq(
 				t,
-				`{"status_code":400,"error":"Bad Request","message":"Invalid pagination parameters."}`,
+				`{"status_code":400,"error":"Bad Request","message":"`+
+					message+`"}`,
 				w.Body.String(),
 			)
 			require.Zero(t, node.calls)

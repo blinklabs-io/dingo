@@ -26,7 +26,7 @@ import (
 )
 
 // utxoAddressDictionaryVersion is the migration's 1-based position in the registry.
-const utxoAddressDictionaryVersion = 81
+var utxoAddressDictionaryVersion = registryPosition("utxo-address-dictionary")
 
 // legacyUtxoAddress is one by-value utxo_address row of the schema before the
 // dictionary. A nil Slot leaves the page position NULL, as a row written
@@ -51,8 +51,8 @@ func utxoAddressDictionaryDB(
 		txID := make([]byte, 32)
 		txID[0] = byte(row.UtxoID)
 		_, err := db.Exec(`
-INSERT INTO utxo (id, tx_id, output_idx, added_slot, deleted_slot, amount)
-VALUES (?, ?, 0, 1, 0, '1')`, row.UtxoID, txID)
+INSERT INTO utxo (id, tx_id, output_idx, added_slot, amount)
+VALUES (?, ?, 0, 1, '1')`, row.UtxoID, txID)
 		require.NoError(t, err)
 		var slot, blockIndex, outputIdx, txRow any
 		if row.Slot != nil {

@@ -274,11 +274,7 @@ func (c *ConnectionManager) startListener(
 					),
 				)
 				// Backoff with cancellation awareness
-				timer := time.NewTimer(backoff)
-				select {
-				case <-timer.C:
-				case <-ctx.Done():
-					timer.Stop()
+				if !c.acceptBackoffSleep(ctx, backoff) {
 					return
 				}
 				continue
@@ -294,7 +290,10 @@ func (c *ConnectionManager) startListener(
 			}
 
 			if l.UseNtC {
-				releaseNtCSlot := c.reserveNtCSlot(conn.RemoteAddr(), l.TrustedLocal)
+				releaseNtCSlot := c.reserveNtCSlot(
+					conn.RemoteAddr(),
+					l.TrustedLocal,
+				)
 				if releaseNtCSlot == nil {
 					closeConnAndLog(
 						c.config.Logger,
@@ -431,7 +430,12 @@ func (c *ConnectionManager) setupAcceptedConnection(
 
 	ipKey := ""
 	if inboundSlotReserved {
-		ipKey = ipKeyFromAddr(conn.RemoteAddr())
+		// An empty key is exempt from the per-IP limit, which is how a
+		// configured local root skips it.
+		if c.config.IsLocalRootAddr == nil ||
+			!c.config.IsLocalRootAddr(conn.RemoteAddr()) {
+			ipKey = ipKeyFromAddr(conn.RemoteAddr())
+		}
 		if !c.acquireIPSlot(ipKey) {
 			c.config.Logger.Warn(
 				"listener: inbound connection rejected by per-IP limit",
@@ -466,7 +470,11 @@ func (c *ConnectionManager) setupAcceptedConnection(
 	}
 	conn = deadlineConn
 
-	connOpts := append(defaultConnOpts, ouroboros.WithConnection(conn))
+	// Protocol callbacks must not run until their connection has an owner.
+	connOpts := append(defaultConnOpts,
+		ouroboros.WithConnection(conn),
+		ouroboros.WithDelayMuxerStart(true),
+	)
 	oConn, err := ouroboros.NewConnection(connOpts...)
 	if err != nil {
 		msg := "listener: inbound connection failed"
@@ -492,7 +500,11 @@ func (c *ConnectionManager) setupAcceptedConnection(
 			"error",
 			err,
 		)
-		closeConnAndLog(c.config.Logger, OuroborosCloser{Conn: oConn}, "listener: close failed")
+		closeConnAndLog(
+			c.config.Logger,
+			OuroborosCloser{Conn: oConn},
+			"listener: close failed",
+		)
 		if ipKey != "" {
 			c.releaseIPSlot(ipKey)
 		}
@@ -515,7 +527,11 @@ func (c *ConnectionManager) setupAcceptedConnection(
 				err,
 			)
 			c.unregisterTrustedNtCActivity(oConn.Id(), oConn)
-			closeConnAndLog(c.config.Logger, OuroborosCloser{Conn: oConn}, "listener: close failed")
+			closeConnAndLog(
+				c.config.Logger,
+				OuroborosCloser{Conn: oConn},
+				"listener: close failed",
+			)
 			c.forgetClosedTrustedNtCActivity(oConn.Id(), oConn)
 			if ipKey != "" {
 				c.releaseIPSlot(ipKey)
@@ -560,6 +576,8 @@ func (c *ConnectionManager) setupAcceptedConnection(
 		}
 	}
 
+	c.startMuxer(oConn)
+
 	if c.config.EventBus != nil {
 		c.config.EventBus.Publish(
 			InboundConnectionEventType,
@@ -593,4 +611,17 @@ func (c *ConnectionManager) calculateAcceptBackoff(
 	// Calculate backoff: min * 2^exponent
 	backoff := min(acceptBackoffMin<<exponent, acceptBackoffMax)
 	return backoff
+}
+
+// sleepContext waits for d and reports whether the wait completed, returning
+// false as soon as ctx is cancelled.
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }

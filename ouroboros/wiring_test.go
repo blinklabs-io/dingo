@@ -31,7 +31,9 @@ import (
 	"github.com/blinklabs-io/dingo/peergov"
 	sdkcardano "github.com/blinklabs-io/dingo/sdk/cardano"
 	ouroboros "github.com/blinklabs-io/gouroboros"
+	gouroboros_connection "github.com/blinklabs-io/gouroboros/connection"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
@@ -43,10 +45,10 @@ func wiringTestConnId(t *testing.T) ouroboros.ConnectionId {
 	require.NoError(t, err)
 	remoteAddr, err := net.ResolveTCPAddr("tcp", "127.0.0.1:3002")
 	require.NoError(t, err)
-	return ouroboros.ConnectionId{
-		LocalAddr:  localAddr,
-		RemoteAddr: remoteAddr,
-	}
+	return gouroboros_connection.NewConnectionId(
+		localAddr,
+		remoteAddr,
+	)
 }
 
 func newUnwiredOuroboros() *Ouroboros {
@@ -99,7 +101,7 @@ func newWiringTestDeps(t *testing.T) OuroborosConfig {
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 	bus := newWiringTestEventBus(t)
 	ls := newTestLedgerState(t)
-	m, err := mempool.NewMempool(mempool.MempoolConfig{
+	pool, err := mempool.NewFIFO(mempool.MempoolConfig{
 		Logger:          logger,
 		PromRegistry:    prometheus.NewRegistry(),
 		Validator:       ls,
@@ -109,7 +111,6 @@ func newWiringTestDeps(t *testing.T) OuroborosConfig {
 	connManager := connmanager.NewConnectionManager(
 		connmanager.ConnectionManagerConfig{Logger: logger},
 	)
-	pool := &mempool.FIFO{Mempool: m}
 	role, err := sdkcardano.NewMempoolRole(pool)
 	require.NoError(t, err)
 	return OuroborosConfig{
@@ -120,7 +121,7 @@ func newWiringTestDeps(t *testing.T) OuroborosConfig {
 		LeiosAnnouncementLedger: ls,
 		Mempool:                 pool,
 		ChainMempool:            role,
-		ChainsyncState:          chainsync.NewState(bus, ls),
+		ChainsyncState:          chainsync.NewStateWithConfig(bus, ls, chainsync.DefaultConfig()),
 		ConnManager:             connManager,
 		PeerGov: peergov.NewPeerGovernor(peergov.PeerGovernorConfig{
 			Logger:      logger,
@@ -337,7 +338,15 @@ func TestNewOuroborosWiresPeerRelativeHeaderVerification(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, o.Close()) })
 	blocks, err := testfixtures.GenerateConwayChain(2)
 	require.NoError(t, err)
-	_, err = o.chainSelectionVerifyHeaderCrypto(conn, blocks[1].Header())
+	var baseline ochainsync.Tip
+	var wait deferredVerificationWait
+	defer wait.close()
+	_, err = o.verifyHeaderAwaitingLedger(
+		ochainsync.CallbackContext{ConnectionId: conn},
+		blocks[1].Header(),
+		&baseline,
+		&wait,
+	)
 	require.True(t, queried, "the composed verifier must query this peer's ancestry")
 	require.True(t, ledger.IsHeaderVerificationWithheld(err))
 }

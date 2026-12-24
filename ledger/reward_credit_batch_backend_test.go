@@ -67,7 +67,7 @@ func drepPowerOracle(
 	rows, err := raw.Query(
 		`SELECT u.credential_tag, c.hash, u.amount FROM utxo u
 JOIN credential c ON c.id = u.staking_key_id
-WHERE u.deleted_slot = 0`,
+WHERE NOT EXISTS (SELECT 1 FROM utxo_spend s WHERE s.utxo_id = u.id)`,
 	)
 	require.NoError(t, err)
 	for rows.Next() {
@@ -160,20 +160,27 @@ func TestDRepVotingPowerFromLiveStakeMatchesDefinition(t *testing.T) {
 					if u == 2 {
 						deleted = 99
 					}
+					producer := backendTransactionID(t, raw, backend.name, txID)
 					_, err := raw.Exec(backendRebind(backend.name, `
 INSERT INTO utxo (tx_id, output_idx, payment_key_id, staking_key_id,
-    credential_tag, added_slot, deleted_slot, amount, payment_script)
-VALUES (?, 0, ?, ?, 0, 1, ?, ?, FALSE)`),
-						backendTransactionID(t, raw, backend.name, txID),
+    credential_tag, added_slot, amount, payment_script)
+VALUES (?, 0, ?, ?, 0, 1, ?, FALSE)`),
+						producer,
 						backendCredentialID(
 							t, raw, backend.name, rewardBatchKey(0x51, i*3+u),
 						),
 						backendCredentialID(
 							t, raw, backend.name, account.StakingKey,
 						),
-						deleted, strconv.Itoa(10_000_000+i*17+u),
+						strconv.Itoa(10_000_000+i*17+u),
 					)
 					require.NoError(t, err)
+					if deleted != 0 {
+						_, err := raw.Exec(backendRebind(backend.name, `
+INSERT INTO utxo_spend (utxo_id, slot)
+SELECT id, ? FROM utxo WHERE tx_id = ?`), deleted, producer)
+						require.NoError(t, err)
+					}
 				}
 			}
 			// Refresh the live stake aggregate of the active accounts the
@@ -786,7 +793,7 @@ VALUES (?, ?, 0, '2000000')`), 70, rewardBatchKey(0xf1, 9))
 // precompute ran.
 func TestBoundaryRewardApplicationMatchesEagerPathAcrossBackends(t *testing.T) {
 	t.Parallel()
-	const pools, delegators = 9, 6
+	const pools, delegators = rewardTestPoolLimit + 1, 6
 	deregistered := []uint64{2, 17, 41}
 	run := func(
 		t *testing.T,
@@ -798,7 +805,7 @@ func TestBoundaryRewardApplicationMatchesEagerPathAcrossBackends(t *testing.T) {
 			db:         db,
 			currentEra: eras.ShelleyEraDesc,
 			config: LedgerStateConfig{
-				CardanoNodeConfig: newRewardCalculationTestNodeConfig(t),
+				CardanoNodeConfig: newRewardCalculationTestNodeConfigWithSupply(t, 100_250_000),
 				Logger: slog.New(
 					slog.NewTextHandler(io.Discard, nil),
 				),
@@ -807,7 +814,6 @@ func TestBoundaryRewardApplicationMatchesEagerPathAcrossBackends(t *testing.T) {
 		attachTestLiveSet(t, ls)
 		seedMultiPoolRewardInputs(t, db, pools, delegators, 7)
 		if perPool {
-			ls.rewardPrecomputeChunkPoolsOverride = 2
 			require.NoError(
 				t,
 				ls.runChunkedStakeRewardPrecompute(4, 200, 1_200),
@@ -1035,24 +1041,29 @@ func testRewardPrecomputeWriteRacesRollback(
 	fxJournalChain(t, ls)
 
 	rollbackDone := make(chan error, 1)
-	var hookCalls atomic.Int32
-	ls.rewardPrecomputeBeforeSaveHook = func() {
-		if hookCalls.Add(1) > 1 {
-			return
-		}
-		go func() {
-			rollbackDone <- ls.rollbackWithBlocks(
-				context.Background(),
-				ocommon.NewPoint(ancestor.Slot, ancestor.Hash), nil, false,
-			)
-		}()
-		// The guard has passed and the outputs are not written yet. A
-		// rollback that finished now would have truncated before this
-		// write's rows exist.
-		assert.Never(t, func() bool { return len(rollbackDone) > 0 },
-			300*time.Millisecond, 10*time.Millisecond,
-			"a rollback completed inside a precompute write that passed "+
-				"its guard")
+	var writing atomic.Bool
+	ls.ldb = &rewardPrecomputeDB{
+		LedgerDB: ls.ledgerDB(),
+		beforePoolOutputs: func(outputs []*models.RewardPoolOutput) {
+			if !writing.CompareAndSwap(false, true) {
+				return
+			}
+			require.NotEmpty(t, outputs)
+			generation := ls.rewardInputGeneration.Load()
+			go func() {
+				rollbackDone <- ls.rollbackWithBlocks(
+					context.Background(),
+					ocommon.NewPoint(ancestor.Slot, ancestor.Hash), nil, false,
+				)
+			}()
+			// The precompute has passed its guard. A rollback may only
+			// publish a new generation after this transaction commits.
+			assert.Never(t, func() bool {
+				return ls.rewardInputGeneration.Load() != generation ||
+					len(rollbackDone) > 0
+			}, 300*time.Millisecond, 10*time.Millisecond,
+				"a rollback advanced while precompute was writing its outputs")
+		},
 	}
 	require.NoError(t, ls.precomputeStakeRewardsAfterEpochTransition(
 		event.EpochTransitionEvent{
@@ -1061,8 +1072,7 @@ func testRewardPrecomputeWriteRacesRollback(
 			EpochNonce:   nonce,
 		},
 	))
-	require.Equal(t, int32(1), hookCalls.Load(),
-		"the abandoned-chain write reached the seam")
+	require.True(t, writing.Load(), "the abandoned chain attempted to save its pool outputs")
 	require.NoError(t, testutil.RequireReceive(
 		t, rollbackDone, 30*time.Second, "rollback did not finish",
 	))
@@ -1195,7 +1205,7 @@ func openPostgresRewardRaceBackend(
 			envOr("POSTGRES_SSLMODE", "disable"),
 		)
 	}
-	schema := fmt.Sprintf("reward_race_%d", time.Now().UnixNano())
+	schema := testutil.UniqueName("reward_race")
 	admin, err := sql.Open("pgx", dsn)
 	require.NoError(t, err)
 	require.NoError(t, admin.PingContext(t.Context()))
@@ -1248,7 +1258,7 @@ func openMySQLRewardRaceBackend(
 		}
 		rootDSN = cfg.FormatDSN()
 	}
-	dbName := fmt.Sprintf("reward_race_%d", time.Now().UnixNano())
+	dbName := testutil.UniqueName("reward_race")
 	admin, err := sql.Open("mysql", rootDSN)
 	require.NoError(t, err)
 	require.NoError(t, admin.PingContext(t.Context()))

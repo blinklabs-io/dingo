@@ -20,9 +20,9 @@ import (
 	"encoding/hex"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/blinklabs-io/dingo/internal/safedecode"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -94,14 +94,13 @@ func TestResolveDatumOrScript(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	server := mcp.NewServer(
-		&mcp.Implementation{Name: "test", Version: "1.0"},
-		nil,
+	server := newTestMCPServer(
+		t, DefaultProviderConfig(),
+		ProviderDependencies{SQLDB: db, Network: "preview"},
 	)
-	RegisterCardanoTools(server, db, nil, nil, "preview", 5*time.Second)
 
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 
 	_, err = server.Connect(ctx, serverTransport, nil)
@@ -212,14 +211,13 @@ func TestResolveDatumOrScriptInvalidInputs(t *testing.T) {
 	`)
 	require.NoError(t, err)
 
-	server := mcp.NewServer(
-		&mcp.Implementation{Name: "test", Version: "1.0"},
-		nil,
+	server := newTestMCPServer(
+		t, DefaultProviderConfig(),
+		ProviderDependencies{SQLDB: db, Network: "preview"},
 	)
-	RegisterCardanoTools(server, db, nil, nil, "preview", 5*time.Second)
 
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 
 	_, err = server.Connect(ctx, serverTransport, nil)
@@ -293,11 +291,9 @@ func TestResolveDatumOrScriptInvalidInputs(t *testing.T) {
 	)
 
 	// 5. Nil DB
-	serverNil := mcp.NewServer(
-		&mcp.Implementation{Name: "test-nil", Version: "1.0"},
-		nil,
+	serverNil := newTestMCPServer(
+		t, DefaultProviderConfig(), ProviderDependencies{Network: "preview"},
 	)
-	RegisterCardanoTools(serverNil, nil, nil, nil, "preview", 5*time.Second)
 	clTrNil, srvTrNil := mcp.NewInMemoryTransports()
 	_, err = serverNil.Connect(ctx, srvTrNil, nil)
 	require.NoError(t, err)
@@ -354,14 +350,12 @@ func TestDatumIndexErrorsAndCoverage(t *testing.T) {
 func TestEvaluateTxInvalidInputs(t *testing.T) {
 	t.Parallel()
 
-	server := mcp.NewServer(
-		&mcp.Implementation{Name: "test", Version: "1.0"},
-		nil,
+	server := newTestMCPServer(
+		t, DefaultProviderConfig(), ProviderDependencies{Network: "preview"},
 	)
-	RegisterCardanoTools(server, nil, nil, nil, "preview", 5*time.Second)
 
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 
 	_, err := server.Connect(ctx, serverTransport, nil)

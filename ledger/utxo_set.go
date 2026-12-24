@@ -242,6 +242,15 @@ type BlockNonceReader interface {
 	LatestBlockNonce() (models.BlockNonce, bool, error)
 }
 
+// RewardRowPruner is a live UTxO set that deletes the reward rows of every
+// epoch below the epoch below in store transactions of their own, without any
+// lock of the ledger. The prune of a commit applies under utxoSetApplyMu, which header
+// verification reads under, so the rows go first: the commit's prune then finds
+// them gone. A partial run is finished by the next.
+type RewardRowPruner interface {
+	PruneRewardRowsBefore(ctx context.Context, below uint64) error
+}
+
 // UtxoSetRollbacker rolls a live UTxO set back from its own history, since
 // the metadata store holds no utxo rows to supply a rollback's change. It
 // returns the net change as a rollback UtxoEvent.
@@ -282,13 +291,14 @@ type utxoSetBatch struct {
 	// changes apply.
 	rollbackTo *ocommon.Point
 	changes    []UtxoEvent
-	// validationOnly keeps speculative fork validation from stopping the
-	// live set when its private overlay cannot be prepared.
+	// changesScanned counts the changes batchRollbackTo has read, and
+	// changesRollbackTo is the lowest rollback slot among them.
+	changesScanned    int
+	changesRollbackTo *uint64
+	// validationOnly keeps rollback-only staging errors on this batch.
 	validationOnly bool
-	// consensus is the consensus view of the fork candidate a validation-only
-	// batch stages. The live view does not hold an epoch the candidate opens
-	// or its parameters, so every rule that reads the epoch cache, epoch or
-	// parameters while txn validates reads this one.
+	// consensus holds the private epoch cache and parameters used while
+	// staging a fork candidate or a slot-pinned validation session.
 	consensus     *consensusSnapshot
 	validationErr error
 	// nonces are the block nonces txn wrote, and pruneNoncesBefore the
@@ -325,6 +335,9 @@ type utxoSetBatch struct {
 	rewardBlocks  []RewardBlockChange
 	rewardInputs  []RewardInputChange
 	rewardDerived []RewardDerivedChange
+	// rewardAfter pages the staged account outputs for the batch's
+	// transaction (see rewardAfterIndex).
+	rewardAfter   *rewardAfterIndex
 	committee     []CommitteeChange
 	proposals     []ProposalChange
 	votes         []VoteChange
@@ -569,6 +582,46 @@ func (ls *LedgerState) forgetUtxoSetBatch(batch *utxoSetBatch) {
 	}
 }
 
+// utxoSetBatchesDue returns the batches applying batch must apply, in seq
+// order: every batch with a lower seq whose transaction has committed, then
+// batch itself. Readers lay committed batches over the set in seq order, and
+// the set must take them in that order too: each stages whole rows built from
+// the view its transaction read, so an earlier commit applied late would
+// replace the rows of a later one. The later commit's callback therefore
+// applies the earlier batches itself instead of waiting for theirs, and a
+// batch an earlier callback already applied is no longer in the maps, which
+// leaves nothing due. A batch with no transaction is applied at once, after
+// every committed batch.
+//
+// Commit state is read with CommitPublished, which does not wait for a commit
+// in progress: the caller holds utxoSetApplyMu, which a snapshot anchor
+// holding the commit-phase barrier may be waiting for (see
+// utxoSetBatchesAtCommitAnchor). A batch whose commit had not been published
+// when batch's transaction read the set is not in its view, and its own
+// callback applies it.
+func (ls *LedgerState) utxoSetBatchesDue(batch *utxoSetBatch) []*utxoSetBatch {
+	ls.utxoSetMu.Lock()
+	if batch.txn != nil && ls.utxoSetBatches[batch.txn] != batch {
+		ls.utxoSetMu.Unlock()
+		return nil
+	}
+	var earlier []*utxoSetBatch
+	for _, b := range ls.utxoSetBatches {
+		if b != batch && (batch.txn == nil || b.seq < batch.seq) {
+			earlier = append(earlier, b)
+		}
+	}
+	ls.utxoSetMu.Unlock()
+	due := slices.DeleteFunc(earlier, func(b *utxoSetBatch) bool {
+		t := dbadapter.Unwrap(b.txn)
+		return t == nil || !t.CommitPublished()
+	})
+	slices.SortFunc(due, func(a, b *utxoSetBatch) int {
+		return cmp.Compare(a.seq, b.seq)
+	})
+	return append(due, batch)
+}
+
 // utxoSetBatchesSeenBy returns the batches a reader sees over the set's
 // applied state, oldest first. A pinned reader (pin non-nil) sees the batches
 // that had committed at its pin and no others. Otherwise: own, the reader's
@@ -649,16 +702,32 @@ func (ls *LedgerState) stagedStake(
 // failure it applies nothing more, leaving the set at the last commit it
 // took for startup to resume from.
 func (ls *LedgerState) applyUtxoSet(batch *utxoSetBatch) {
-	if rolledBack := ls.applyAndForgetUtxoSet(batch); rolledBack != nil {
-		ls.publishUtxoEvent(ls.lifecycleContext(), *rolledBack) //nolint:contextcheck // the ledger lifecycle bounds an after-commit publish
+	for _, rolledBack := range ls.applyAndForgetUtxoSet(batch) {
+		ls.publishUtxoEvent(ls.lifecycleContext(), rolledBack) //nolint:contextcheck // the ledger lifecycle bounds an after-commit publish
 	}
 }
 
-// applyAndForgetUtxoSet applies batch and drops it from the maps as one step
-// for readers, which merge committed batches over the set.
-func (ls *LedgerState) applyAndForgetUtxoSet(batch *utxoSetBatch) *UtxoEvent {
+// applyAndForgetUtxoSet applies batch, after the earlier committed batches
+// utxoSetBatchesDue names, and drops each from the maps as one step for
+// readers, which merge committed batches over the set. It returns the changes
+// their rollbacks made.
+func (ls *LedgerState) applyAndForgetUtxoSet(batch *utxoSetBatch) []UtxoEvent {
 	ls.utxoSetApplyMu.Lock()
 	defer ls.utxoSetApplyMu.Unlock()
+	var rolledBack []UtxoEvent
+	for _, b := range ls.utxoSetBatchesDue(batch) {
+		if evt := ls.applyAndForgetUtxoSetLocked(b); evt != nil {
+			rolledBack = append(rolledBack, *evt)
+		}
+	}
+	return rolledBack
+}
+
+// applyAndForgetUtxoSetLocked applies one batch under utxoSetApplyMu and
+// drops it from the maps even if the apply panics.
+func (ls *LedgerState) applyAndForgetUtxoSetLocked(
+	batch *utxoSetBatch,
+) *UtxoEvent {
 	defer ls.forgetUtxoSetBatch(batch)
 	return ls.applyUtxoSetLocked(batch)
 }
@@ -666,6 +735,7 @@ func (ls *LedgerState) applyAndForgetUtxoSet(batch *utxoSetBatch) *UtxoEvent {
 // applyUtxoSetLocked is applyUtxoSet under utxoSetApplyMu. It returns the
 // change a rollback made, for publishing once the lock is released.
 func (ls *LedgerState) applyUtxoSetLocked(batch *utxoSetBatch) *UtxoEvent {
+	ls.utxoSetApplies.Add(1)
 	w := ls.config.UtxoSet
 	if w == nil || ls.utxoSetFailed.Load() {
 		return nil
@@ -1208,20 +1278,21 @@ func (ls *LedgerState) stageUtxoSetRollbackForValidation(
 	return ls.utxoSetValidationError(txn)
 }
 
-// setForkValidationConsensus gives txn's validation-only batch the consensus
-// view of the fork candidate it validates.
-func (ls *LedgerState) setForkValidationConsensus(
+// setValidationConsensus registers the consensus view of a rollback-only
+// transaction so staging can read its epoch and record faults on its batch.
+func (ls *LedgerState) setValidationConsensus(
 	txn ledgerdb.Txn,
 	snapshot *consensusSnapshot,
 ) {
 	ls.utxoSetBatchForTxn(txn, func(b *utxoSetBatch) {
+		b.validationOnly = true
 		b.consensus = snapshot
 	})
 }
 
-// forkValidationConsensus returns the consensus view of the fork candidate
-// txn validates, nil when txn is not a fork validation.
-func (ls *LedgerState) forkValidationConsensus(
+// validationConsensus returns the consensus view registered for validation
+// in txn, or nil when staging should read the published ledger.
+func (ls *LedgerState) validationConsensus(
 	txn ledgerdb.Txn,
 ) *consensusSnapshot {
 	if txn == nil {
@@ -1235,10 +1306,10 @@ func (ls *LedgerState) forkValidationConsensus(
 	return nil
 }
 
-// stagingEpoch is the epoch txn stages against: the candidate's while txn
-// validates a fork candidate, the live one otherwise.
+// stagingEpoch reads txn's private validation epoch when one is registered
+// and the current live epoch otherwise.
 func (ls *LedgerState) stagingEpoch(txn ledgerdb.Txn) uint64 {
-	if snapshot := ls.forkValidationConsensus(txn); snapshot != nil {
+	if snapshot := ls.validationConsensus(txn); snapshot != nil {
 		return snapshot.currentEpoch.EpochId
 	}
 	ls.RLock()
@@ -1246,9 +1317,9 @@ func (ls *LedgerState) stagingEpoch(txn ledgerdb.Txn) uint64 {
 	return ls.currentEpoch.EpochId
 }
 
-// recordValidationFailure keeps err on txn's batch and reports true when txn
-// only validates a fork candidate. Its staging is discarded with txn, so a
-// failure rejects the candidate and must not stop the live set.
+// recordValidationFailure keeps err on a rollback-only batch. The caller
+// can reject the validation result while the live set continues to follow
+// the ledger.
 func (ls *LedgerState) recordValidationFailure(
 	txn ledgerdb.Txn,
 	err error,
@@ -1527,6 +1598,43 @@ func (ls *LedgerState) utxosByAddress(
 	)
 }
 
+// liveUtxosByAddress returns the outputs paid to any of addrs as txn sees the
+// live UTxO set. It reads the set's output index, so its cost follows the
+// outputs filed under the addresses' index bodies, not the size of the set,
+// and walks every live output only while the set has no complete index.
+// Both reads see txn's set snapshot under the batches committed at its pin,
+// so the answer is one state of the set whichever read serves it.
+func (ls *LedgerState) liveUtxosByAddress(
+	addrs []gledger.Address,
+	txn ledgerdb.Txn,
+) ([]models.Utxo, error) {
+	collected := newIndexBodies(len(addrs))
+	for _, addr := range addrs {
+		body, err := addressIndexBody(addr)
+		if err != nil {
+			return nil, fmt.Errorf("address index body: %w", err)
+		}
+		collected.add(body)
+	}
+	bodies := collected.bodies
+	utxos, err := utxosByAddressFrom(
+		addrs, 0,
+		func(fn func(*models.Utxo) error) error {
+			return ls.scanLive(
+				txn, bodies, false, nil,
+				func(u models.Utxo) (bool, error) {
+					return false, fn(&u)
+				},
+			)
+		},
+	)
+	if !errors.Is(err, ErrUtxoSetNotIndexed) &&
+		!errors.Is(err, ErrUtxoSetUnserved) {
+		return utxos, err
+	}
+	return ls.utxosByAddress(addrs, 0, txn)
+}
+
 // utxosByAddressFrom returns up to limit outputs each yields that pay to one
 // of addrs.
 func utxosByAddressFrom(
@@ -1571,6 +1679,18 @@ func utxosByAddressFrom(
 // UtxoSetSums walks a live UTxO set's committed stake sums.
 type UtxoSetSums interface {
 	EachSum(fn func(key []byte, lovelace uint64) error) error
+}
+
+// UtxoSetPastSums is implemented by a view of the set at a past point that
+// can move the set's running sums back to that point. EachSumContext calls fn
+// for every non-zero sum as of the point, in key order, and stops once ctx is
+// cancelled, including while it reconstructs the sums before the first call.
+// A view whose set keeps no sums returns ErrUtxoSetUnserved.
+type UtxoSetPastSums interface {
+	EachSumContext(
+		ctx context.Context,
+		fn func(key []byte, lovelace uint64) error,
+	) error
 }
 
 // LivePointerStakes implements types.LiveUtxoSource: the lovelace at each
@@ -1639,12 +1759,68 @@ type UtxoSetHistory interface {
 	UtxoSetAt(point ocommon.Point) (UtxoSetView, error)
 }
 
+// UtxoJournalRetainer is a live UTxO set whose rollback journal pruning can be
+// held back, so an acquired point keeps the history its views read.
+type UtxoJournalRetainer interface {
+	RetainJournalFrom(fn func(floor uint64) uint64)
+}
+
 // UtxoSetView is a read-only view of a live UTxO set at one point, read from
 // one snapshot. Close releases it.
 type UtxoSetView interface {
 	Get(txID []byte, index uint32) ([]byte, bool, error)
 	EachUtxo(fn func(txID []byte, index uint32, cbor []byte) error) error
 	Close()
+}
+
+// UtxoSetIndexedView is a UtxoSetView that reads the set's output index, so a
+// read of one address walks only the outputs filed under its index body.
+type UtxoSetIndexedView interface {
+	// EachIndexedUtxo calls fn for the outputs live at the view's point that
+	// are found under any of bodies, each once. It returns an error wrapping
+	// ErrUtxoSetNotIndexed, before calling fn, when the set keeps no
+	// complete output index.
+	EachIndexedUtxo(
+		bodies [][]byte,
+		fn func(txID []byte, index uint32, cbor []byte) error,
+	) error
+}
+
+// utxosByAddressInView returns the outputs of v that pay to one of addrs,
+// read through the output index when v keeps one and by walking every output
+// of v otherwise.
+func utxosByAddressInView(
+	addrs []gledger.Address,
+	v UtxoSetView,
+) ([]models.Utxo, error) {
+	if idx, ok := v.(UtxoSetIndexedView); ok {
+		collected := newIndexBodies(len(addrs))
+		for _, addr := range addrs {
+			body, err := addressIndexBody(addr)
+			if err != nil {
+				return nil, fmt.Errorf("address index body: %w", err)
+			}
+			collected.add(body)
+		}
+		bodies := collected.bodies
+		utxos, err := utxosByAddressFrom(
+			addrs, 0,
+			func(fn func(*models.Utxo) error) error {
+				return idx.EachIndexedUtxo(
+					bodies,
+					func(txID []byte, index uint32, cbor []byte) error {
+						return fn(&models.Utxo{
+							TxId: txID, OutputIdx: index, Cbor: cbor,
+						})
+					},
+				)
+			},
+		)
+		if !errors.Is(err, ErrUtxoSetNotIndexed) {
+			return utxos, err
+		}
+	}
+	return utxosByAddressFrom(addrs, 0, eachInView(v))
 }
 
 // liveUtxoView opens the transaction's live set snapshot as of at. An unpinned

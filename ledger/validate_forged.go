@@ -322,8 +322,6 @@ func (ls *LedgerState) validateForgedTxsOnce(
 		ctx,
 		sessionTip,
 		&slot,
-		false,
-		false,
 		block,
 		func(
 			validate func(
@@ -420,8 +418,6 @@ func (ls *LedgerState) ValidateBlockReferenceScripts(
 		ctx,
 		nil,
 		&slot,
-		false,
-		false,
 		block,
 		func(
 			_ func(

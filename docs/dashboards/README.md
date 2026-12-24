@@ -7,11 +7,11 @@ Cardano node by Blink Labs.
 
 | Dashboard | File | Description |
 |-----------|------|-------------|
-| **Node Overview** | `node-overview.json` | At-a-glance header (epoch, slot, tip gap, density, blockfetch, mempool, KES, peers, storage, runtime), block height, epoch progress, forging stats |
-| **Block Production** | `block-production.json` | Forge latency heatmap, block delay CDFs, forge rates, KES lifecycle, per-block composition vs. SQL query volume |
+| **Node Overview** | `node-overview.json` | At-a-glance header (epoch, slot, tip gap, density, blockfetch, mempool, KES, peers, storage, runtime), block height, epoch progress, forging stats, Mithril bootstrap (restore state, source decisions and fallbacks, sync progress, catch-up pipeline and batch commit time) |
+| **Block Production** | `block-production.json` | Forge latency heatmap, block delay CDFs, forge rates, KES lifecycle, KES agent connection and signing, leader schedule, next leader slot, missed leader slots, leader checks and the last schedule computation |
 | **Peer Health** | `peer-health.json` | Hot/warm/cold peers, connection types, peer state timeseries, promotions/demotions, network I/O |
 | **Mempool** | `mempool.json` | Pending TXs, mempool size, TX lifecycle, CBOR cache, event bus |
-| **Resource Usage** | `resources.json` | CPU, memory, GC heatmap, disk I/O, IOPS, PSI pressure, Badger, file descriptors |
+| **Resource Usage** | `resources.json` | CPU, memory, GC heatmap, disk I/O, IOPS, PSI pressure, per-store database size and growth, SQL store panels (where an SQL metadata store is open), Badger, file descriptors, live UTxO set (apply rate, set/ledger disagreement counters, rebuilds and resumes), block hash index and rollback truncation, history expiry (cursor, retained history, held and expired blocks) |
 | **Leios** | `leios.json` | Voting committee, block lanes (each RB's header arrival, time before the request, fetch and adoption beside each EB's arrival), endorser block lifecycle against the CIP-164 header, vote and diffusion periods, own votes not cast by reason, votes received and rejected, endorser block pipeline and stages, diffusion waits, endorser block forging, RB/EB timing, chainsync deferred headers and resyncs, ledger stage time, RB and EB detail tables |
 | **Traces and Logs** | `traces-and-logs.json` | Block adoptions over one second, forged blocks, rollbacks and sync/bootstrap sessions from Tempo, and the Loki log lines of one trace. Needs Tempo and Loki datasources and a dingo exporting OTLP traces (and, for the log panel, logs) |
 
@@ -34,8 +34,9 @@ Before you begin, make sure you have:
   content ready** JavaScript independently of this setting, and the header HTML
   does not require the sanitizer bypass.
 - **[prometheus-node-exporter](https://github.com/prometheus/node_exporter)** —
-  required only by the Resource Usage dashboard for host-level CPU, memory, and
-  disk metrics
+  required by the Resource Usage dashboard for host-level CPU, memory, and
+  disk metrics, and by the header to recognise a Raspberry Pi host (see
+  [Raspberry Pi header logo](#raspberry-pi-header-logo))
 
 ## Quick start
 
@@ -193,6 +194,42 @@ carries over only to a dashboard that defines one with the same name, such as
 number that orders the suite: the Dingo node dashboards 01 to 07, the
 dingo-operator dashboards 08 to 10 and the Bursa KES agent dashboard 11.
 
+## Raspberry Pi header logo
+
+The header shows a Raspberry Pi variant of the Dingo logo when the selected
+node runs on a Raspberry Pi. It reads `node_uname_info` from node_exporter and
+matches a kernel `release` containing `raspi` (Ubuntu) or `rpi` (Raspberry Pi
+OS).
+
+The match is tied to the selected `$instance` by host: the port is stripped
+from the `instance` label of `node_uname_info` and of `dingo_build_info`, and
+the two must be equal. Scrape Dingo and node_exporter under the same host name
+(for example `localhost:12798` and `localhost:9100`). Without node_exporter,
+with a different host name, or on a kernel named otherwise, the header keeps
+the standard logo.
+
+## Header peer tiles
+
+The `duplex` tile shows duplex connections out of all connections, with
+the outbound (`out`, we dialed) and inbound (`in`, they dialed) counts below.
+Its colour depends on the node's role, read from
+`cardano_node_metrics_forging_enabled`:
+
+| Role | Green | Orange | Red |
+|------|-------|--------|-----|
+| Block producer | 2 or more duplex connections | 1 | 0 |
+| Relay | 15 or more connections | 5 to 14 | under 5 |
+
+A block producer is judged on duplex connections, not on `in`: its relays
+pull blocks over a duplex connection whichever side dialed it, so a
+producer that dials every relay and accepts no connections is green with 0 in.
+When the duplex count is not available, a block producer's tile stays
+uncoloured.
+
+Hovering the tile shows the rule in use and the current counts. The tiles to
+its right follow peer selection from `known` through `cold` and `warm` to
+`hot`, with established peers under `hot`.
+
 ## Dormant metrics
 
 Some metrics only emit when their feature is active. Panels display "No data"
@@ -216,9 +253,10 @@ until activated:
 | `dingo_leader_next_slot` | Forging is enabled; absolute slot of the next scheduled leader slot, 0 when the cached schedules hold none |
 | `dingo_forge_slot_battle_outcomes_total` | Forging is enabled; `result="won"` or `"lost"` when a slot battle settles, a security parameter of blocks after it was detected, for the pool that forged the block |
 | `dingo_forge_remote_kes_signer_not_ready_total` | Forging is enabled; increments when the remote KES signer cannot be prepared ahead of a scheduled leader slot |
-| `dingo_database_size_bytes` | Database stores are initialized |
+| `dingo_database_size_bytes` | Database stores are initialized; one series per `store`: `blob`, `metadata`, `utxoset`, `utxoset_checkpoint`, and `immutable` (the ImmutableDB files on local disk, 0 without them; absent on an IndexerDB, which has no ImmutableDB). The `utxoset` figure is Badger's LSM plus value-log size. The header's `chain` cell sums `blob` and `immutable`, `checkpoint` shows `utxoset_checkpoint`, and `ledger` sums the rest |
+| `dingo_history_expiry_cursor_slot`, `dingo_history_expiry_blocks_expired_total`, `dingo_history_expiry_held_blocks` | History expiry is enabled. The slot the expiry scan has passed (every earlier block is expired or held), blocks expired since start, and blocks held back by a payload in use; absent when history expiry is off |
 | `database_blob_*` | Badger blob store is active |
-| `dingo_metrics_leios_*` other than `dingo_metrics_leios_eb_wait_*` | Leios is active: the network is Musashi, `runMode` is `leios`, or the node starts in the Dijkstra era. The `eb_wait` series exist on every node and stay at zero without Leios |
+| `dingo_metrics_leios_*` other than `dingo_metrics_leios_eb_wait_*` | Leios is active: the network is Musashi, `runMode` is `leios`, or the node starts in the Dijkstra era. The `eb_wait` series exist on every node and stay at zero without Leios. The header's `vote key` signal is hidden without the `votes_not_emitted` series |
 | `dingo_metrics_leios_forge_eb_*`, `dingo_forge_eb_*` | The node runs as a block producer. They exist at zero on every block producer, with or without Leios, and are absent on relays |
 | `dingo_blockfetch_recent_block_slot`, `dingo_blockfetch_recent_block_kind`, `dingo_blockfetch_block_delay_seconds` | Blockfetch has delivered a block. `block_kind` is 0 for a block that neither announces nor certifies an endorser block, so it stays 0 without Leios. The Leios block lanes and endorser block lifecycle panels need `block_slot`; on a build without it they show "No per-block data" |
 | `dingo_leios_recent_eb_*`, `dingo_leios_eb_arrival_delay_seconds` | Leios is active and an endorser block arrived at the tip; backfilled endorser blocks more than 5 minutes after their slot are not recorded |
@@ -226,6 +264,16 @@ until activated:
 | `dingo_ledger_recent_adoption_*`, `dingo_ledger_block_adoption_delay_seconds` | The ledger adopted a block outside trusted replay |
 | `dingo_chainsync_deferred_headers_total`, `dingo_chainsync_deferred_header_connections`, `dingo_chainsync_resyncs_total` | Always registered; the counters stay at zero until a header is parked or a resync is handled |
 | `dingo_mempool_capacity_bytes` | The mempool is initialized |
+| `dingo_utxo_set_*` | The live UTxO set is open, which every running node does. `missing_inputs_total` and `duplicate_outputs_total` stay at 0 while the set and the ledger agree; `checkpoints_skipped_total` counts checkpoints not written for lack of disk space. The header cell `utxo set` and the `DingoUtxoSetMissingInputs`, `DingoUtxoSetDuplicateOutputs` and `DingoUtxoSetCheckpointSkipped` alerts read them |
+| `dingo_database_sql_*` | An SQL metadata store is open. An indexer database, which an API-mode node opens and so does a node with the datum index storage feature enabled, registers them with the `indexer_` name prefix and `role="indexer"`; releases before the ledger moved into the live UTxO set exposed them unprefixed. The SQL panels read both names and show n/a without them, and the header's `sql write` signal reads both and is hidden without them; the `DingoWritePoolContention` and `DingoWALBytesHigh` alerts read both names and do not fire without them |
+| `dingo_mithril_snapshot_restore_state`, `dingo_mithril_source_decisions_total`, `dingo_mithril_fallbacks_total` | Always registered; the state is 0 (idle), 1 (restoring), 2 (stuck) or 3 (waiting on the Mithril source) |
+| `dingo_mithril_chunks_downloaded_total`, `dingo_mithril_chunks_applied_total`, `dingo_mithril_window_chunks`, `dingo_mithril_stale_restarts_total` | Node-managed Mithril catch-up is configured (`mithril.enabled`): they are registered when the node builds its Mithril source, before any catch-up runs, and stay at 0 until a catch-up feed runs. A `dingo mithril sync` run serves the same series on its own metrics listener |
+| `dingo_mithril_sync_*` | A `dingo mithril sync` run is serving its own metrics on the metrics port, labelled with the network it syncs. A node does not expose them |
+| `dingo_kes_agent_*` | The node signs through a KES agent. The Block Production KES Agent panels read n/a otherwise |
+| `dingo_metrics_leader_*` | Forging is enabled; the slot check counters move once the current epoch's schedule is cached, and the `last_*` gauges and duration histograms once a schedule is computed. On a node forging for more than one pool, these and the other series each pool's forger, leader election and KES agent client register carry a `pool_id` label, which the Block Production legends show; node-wide series such as `dingo_forge_credential_reloads_total` carry none |
+| `dingo_database_block_hash_index_hits_total`, `dingo_database_block_hash_index_misses_total` | Database stores are initialized |
+| `dingo_database_truncate_after_slot_duration_seconds` | Registered with the database; a `result` series appears after the first rollback sweep |
+| `dingo_ledger_attip_recovery_prune_floor_clamped_total` | Always registered; counts at-tip recovery rewinds clamped to the ledger tip because the live UTxO set cannot roll back past its journal |
 
 ## File listing
 

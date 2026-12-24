@@ -17,8 +17,6 @@ package dingo
 import (
 	"context"
 	"errors"
-	"github.com/blinklabs-io/dingo/internal/test/livesettest"
-	"github.com/blinklabs-io/dingo/internal/utxoset"
 	"io"
 	"log/slog"
 	"path/filepath"
@@ -33,8 +31,11 @@ import (
 	"github.com/blinklabs-io/dingo/event"
 	internalconfig "github.com/blinklabs-io/dingo/internal/config"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
+	"github.com/blinklabs-io/dingo/internal/test/livesettest"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
+	"github.com/blinklabs-io/dingo/internal/utxoset"
 	"github.com/blinklabs-io/dingo/ledger"
+	gouroboros "github.com/blinklabs-io/gouroboros"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/prometheus/client_golang/prometheus"
@@ -85,14 +86,11 @@ func newMithrilTestLedger(t *testing.T) mithrilTestLedger {
 		CardanoNodeConfig: nodeCfg,
 		Network:           "preview",
 		PromRegistry:      prometheus.NewRegistry(),
+		// The ledger is in network mode with no upstream selected. Once
+		// the header queue drains, it applies a partial batch immediately.
+		GetActiveConnectionFunc: func() *gouroboros.ConnectionId { return nil },
 	})
 	require.NoError(t, err)
-	// With no upstream connection and reachedTip unlatched, the ledger loop
-	// holds a lone new block for seconds waiting for more, and a read taken
-	// across the catch-up is discarded and held again on resume. That leaves
-	// requireIngestFree nothing under its five second wait on a slow runner.
-	// These tests hand the ledger back to a live node, so latch it.
-	ls.MarkReachedTipForTesting()
 	ctx, cancel := context.WithCancel(context.Background())
 	require.NoError(t, ls.Start(ctx))
 	t.Cleanup(func() {

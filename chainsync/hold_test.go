@@ -36,7 +36,7 @@ func holdTip(slot uint64) ochainsync.Tip {
 // is excluded: it is a random inbound peer whose tip need not be a chain.
 func TestHoldPeerTipSlot(t *testing.T) {
 	t.Parallel()
-	state := chainsync.NewState(nil, nil)
+	state := chainsync.NewStateWithConfig(nil, nil, chainsync.DefaultConfig())
 	_, ok := state.PeerTipSlot()
 	require.False(t, ok, "no client, no tip")
 
@@ -76,7 +76,7 @@ func TestHoldPeerTipSlot(t *testing.T) {
 // release is not marked.
 func TestHoldMarksClientsUntilRemoved(t *testing.T) {
 	t.Parallel()
-	state := chainsync.NewState(nil, nil)
+	state := chainsync.NewStateWithConfig(nil, nil, chainsync.DefaultConfig())
 	before := newTestConnId(1)
 	during := newTestConnId(2)
 	after := newTestConnId(3)

@@ -22,7 +22,6 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/dgraph-io/badger/v4"
@@ -99,9 +98,6 @@ func (ls *LedgerState) acquireChainIngestGate(ctx context.Context) error {
 	case gate <- struct{}{}:
 		return nil
 	default:
-	}
-	if ls.chainIngestGateWait != nil {
-		ls.chainIngestGateWait()
 	}
 	select {
 	case gate <- struct{}{}:
@@ -234,9 +230,6 @@ func (ls *LedgerState) ApplyTrustedBatch(
 			mithrilSlot,
 		)
 	}
-	if ls.afterTrustedBatchGuard != nil {
-		ls.afterTrustedBatchGuard()
-	}
 	defer func() {
 		if !pointMatches(ls.ledgerTipPoint(), before) {
 			e.gen.Add(1)
@@ -275,9 +268,6 @@ func (ls *LedgerState) applyTrustedSplitting(
 		}
 	}
 	rest := blocks[done:]
-	if ls.trustedBatchSplit != nil {
-		ls.trustedBatchSplit(len(rest))
-	}
 	if len(rest) == 1 {
 		return ls.applyTrustedSplitting(ctx, tip, rest)
 	}
@@ -346,12 +336,6 @@ func (ls *LedgerState) applyTrustedSource(
 	return ls.processBlocksFromSource(ctx, source, blockSourceOptions{
 		trusted:   true,
 		chunkSize: len(blocks),
-		beforeCommit: func(_ ledgerdb.Txn, applied []ledger.Block) error {
-			if ls.trustedBatchBeforeCommit != nil {
-				return ls.trustedBatchBeforeCommit(applied)
-			}
-			return nil
-		},
 	})
 }
 
@@ -365,6 +349,16 @@ func (ls *LedgerState) ledgerTipPoint() ocommon.Point {
 // chain already holds -- stored by an earlier attempt whose metadata commit
 // failed, or fetched from a peer before ingest paused -- are kept rather than
 // stored again.
+//
+// Pausing ingest pauses only the chain iterator, so the header flush can run
+// beside the batch. The chain pops each queued header a stored block matches,
+// and a failed commit puts them back. A flush due between the two reads an
+// empty queue and is spent. A batch that stores only a prefix of the queued
+// headers also pops the armed flush's head, so the flush finds another head
+// and is spent with headers still queued. After AddBlocks returns, on success
+// or failure, the flush is therefore armed again: arming does nothing on an
+// empty queue and keeps an armed flush's first deadline. The flush still needs
+// a live fetch peer.
 func (ls *LedgerState) storeTrustedBatchBlocks(
 	ctx context.Context,
 	expected ocommon.Point,
@@ -404,5 +398,8 @@ func (ls *LedgerState) storeTrustedBatchBlocks(
 			anchor.Slot,
 		)
 	}
-	return ls.chain.AddBlocks(ctx, blocks[held:])
+	err := ls.chain.AddBlocks(ctx, blocks[held:])
+	ls.armQueuedBlockfetchFlush()
+
+	return err
 }

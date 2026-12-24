@@ -59,6 +59,8 @@ const txTypeAlonzo = alonzo.TxTypeAlonzo
 // string and named the pool by an id twice the correct length, matching no
 // real pool key hash.
 func TestCheckPoolMarginFloorErrorPoolIdIsSingleHexEncoded(t *testing.T) {
+	t.Parallel()
+
 	operatorHex := "00112233445566778899aabbccddeeff00112233445566778899aabb"
 	operatorBytes, err := hex.DecodeString(operatorHex)
 	require.NoError(t, err)
@@ -620,9 +622,9 @@ func (m *mockFeeTx) Type() int {
 
 // CurrentTreasuryValue reports no current-treasury-value present (nil),
 // since the embedded lcommon.Transaction is otherwise left nil and would
-// panic if this method were left to promotion -- needed by
-// EvaluateTxConway, which unconditionally builds v3 TxInfo (and so calls
-// this) regardless of which Plutus language a test actually exercises.
+// panic if this method were left to promotion. The PlutusV3 TxInfo build
+// reads it, and so does the PlutusV1/V2 Conway-feature check, which runs for
+// every V1/V2 redeemer.
 func (m *mockFeeTx) CurrentTreasuryValue() *big.Int {
 	return nil
 }
@@ -903,12 +905,9 @@ func (m *mockRedeemers) Iter() iter.Seq2[lcommon.RedeemerKey, lcommon.RedeemerVa
 }
 
 func TestPlutusBudgetComparisonIncludesFinalSlippageBatch(t *testing.T) {
-	// A zero declared budget is intentional: restrictive validation should
-	// execute this script with the protocol transaction budget and classify the
-	// resulting overage as a Plutus disagreement. The script is small enough
-	// that its CEK steps remain in the trailing slippage batch. Haskell flushes
-	// that batch on a successful return, producing the complete 112100 CPU / 800
-	// memory cost.
+	// A zero declared budget is intentional: restrictive validation executes
+	// the script against the declared budget, so the first charge overdraws it
+	// and the failure is classified as a Plutus disagreement.
 	//
 	// The CostModels entries below use defaultMachineCostModel, which pins
 	// plutigo's real cek.DefaultMachineCosts values (see that helper's doc
@@ -1061,7 +1060,7 @@ func TestPlutusBudgetComparisonIncludesFinalSlippageBatch(t *testing.T) {
 			assert.Contains(
 				t,
 				plutusErr.Err.Error(),
-				"script exceeded declared budget: used (112100 cpu, 800 mem)",
+				"out of budget: requested (cpu=100, mem=100), available (cpu=0, mem=0)",
 			)
 
 			t.Run(
@@ -1245,6 +1244,8 @@ func TestConwayCommitteeCertificateRulePreservesCredentialTag(t *testing.T) {
 	err := rule(tx, 0, state, &conway.ConwayProtocolParameters{})
 	var notMember conway.NotCommitteeMemberError
 	require.ErrorAs(t, err, &notMember)
+	assert.Equal(t, scriptCredential.CredType, notMember.ColdCredential.CredType)
+	assert.Equal(t, scriptCredential.Credential, notMember.ColdCredential.Credential)
 }
 
 func TestConwayUnknownVoterRulePreservesCredentialTag(t *testing.T) {
@@ -1377,9 +1378,8 @@ func TestValidateTxPlutusConwayMissingScriptWitnessFails(t *testing.T) {
 		},
 	)
 
-	err = ValidateTxPlutusConway(
+	err = validateConwayPlutusFixture(
 		tx,
-		0,
 		ls,
 		&conway.ConwayProtocolParameters{},
 	)
@@ -1440,9 +1440,8 @@ func TestValidateTxPlutusConwayMissingScriptWitnessWithoutRedeemerFails(
 				inputs: []lcommon.TransactionInput{spendInput},
 			}
 
-			err := ValidateTxPlutusConway(
+			err := validateConwayPlutusFixture(
 				tx,
-				0,
 				ls,
 				&conway.ConwayProtocolParameters{},
 			)
@@ -1525,9 +1524,8 @@ func TestValidateTxPlutusConwayWithdrawalRedeemerUsesStakeCredential(
 			},
 			withdrawals: withdrawals,
 		}
-		return ValidateTxPlutusConway(
+		return validateConwayPlutusFixture(
 			tx,
-			0,
 			newMockLedgerState(),
 			&conway.ConwayProtocolParameters{},
 		)
@@ -1626,9 +1624,8 @@ func TestValidateTxPlutusConwayNativeScriptWitnessWithoutRedeemerPasses(
 		},
 	)
 
-	require.NoError(t, ValidateTxPlutusConway(
+	require.NoError(t, validateConwayPlutusFixture(
 		tx,
-		0,
 		ls,
 		&conway.ConwayProtocolParameters{},
 	))
@@ -1684,9 +1681,8 @@ func TestValidateTxPlutusConwayMissingRedeemerForScriptRefFails(t *testing.T) {
 				inputs: []lcommon.TransactionInput{spendInput},
 			}
 
-			err := ValidateTxPlutusConway(
+			err := validateConwayPlutusFixture(
 				tx,
-				0,
 				ls,
 				&conway.ConwayProtocolParameters{},
 			)
@@ -1726,9 +1722,8 @@ func TestValidateTxPlutusConwayRegistrationCertificateMissingRedeemerFails(
 		},
 	}
 
-	err := ValidateTxPlutusConway(
+	err := validateConwayPlutusFixture(
 		tx,
-		0,
 		newMockLedgerState(),
 		&conway.ConwayProtocolParameters{},
 	)
@@ -1832,9 +1827,8 @@ func TestValidateTxPlutusConwayNonSpendMissingScriptWitnessFails(t *testing.T) {
 				witnesses: &mockWitnessSet{},
 			}
 
-			err := ValidateTxPlutusConway(
+			err := validateConwayPlutusFixture(
 				tt.tx,
-				0,
 				newMockLedgerState(),
 				&conway.ConwayProtocolParameters{},
 			)
@@ -1879,9 +1873,8 @@ func TestValidateTxPlutusConwayUnusedReferenceScriptWithoutRedeemerPasses(
 		},
 	)
 
-	require.NoError(t, ValidateTxPlutusConway(
+	require.NoError(t, validateConwayPlutusFixture(
 		tx,
-		0,
 		ls,
 		&conway.ConwayProtocolParameters{},
 	))
@@ -2820,13 +2813,20 @@ func TestValidateTxSize(t *testing.T) {
 	}
 }
 
-func TestValidateTxExUnits(t *testing.T) {
+func TestConwayExecutionUnitsLimit(t *testing.T) {
+	rules := retainProductionRules(
+		t,
+		conwayUtxoValidationRules,
+		conway.UtxoValidationRuleDescriptors(),
+		lcommon.UtxoValidationRuleExUnitsTooBig,
+	)
+	require.Len(t, rules, 1)
+	validate := rules[0].validationFunc
 	tests := []struct {
 		name      string
 		total     lcommon.ExUnits
 		max       lcommon.ExUnits
 		expectErr bool
-		errMsg    string
 	}{
 		{
 			name: "within both limits",
@@ -2863,7 +2863,6 @@ func TestValidateTxExUnits(t *testing.T) {
 				Steps:  2000,
 			},
 			expectErr: true,
-			errMsg:    "memory",
 		},
 		{
 			name: "steps exceeds limit",
@@ -2876,10 +2875,9 @@ func TestValidateTxExUnits(t *testing.T) {
 				Steps:  2000,
 			},
 			expectErr: true,
-			errMsg:    "steps",
 		},
 		{
-			name: "both exceed limits returns memory error first",
+			name: "both exceed limits",
 			total: lcommon.ExUnits{
 				Memory: 1001,
 				Steps:  2001,
@@ -2889,7 +2887,6 @@ func TestValidateTxExUnits(t *testing.T) {
 				Steps:  2000,
 			},
 			expectErr: true,
-			errMsg:    "memory",
 		},
 		{
 			name: "zero usage",
@@ -2906,14 +2903,17 @@ func TestValidateTxExUnits(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			err := ValidateTxExUnits(tc.total, tc.max)
+			tx := &conway.ConwayTransaction{TxIsValid: true}
+			tx.WitnessSet.WsRedeemers.Redeemers = map[lcommon.RedeemerKey]lcommon.RedeemerValue{
+				{Tag: lcommon.RedeemerTagSpend, Index: 0}: {ExUnits: tc.total},
+			}
+			pp := &conway.ConwayProtocolParameters{MaxTxExUnits: tc.max}
+			err := validate(tx, 0, newMockLedgerState(), pp)
 			if tc.expectErr {
-				require.Error(t, err)
-				assert.Contains(
-					t,
-					err.Error(),
-					tc.errMsg,
-				)
+				var limitErr alonzo.ExUnitsTooBigUtxoError
+				require.ErrorAs(t, err, &limitErr)
+				assert.Equal(t, tc.total, limitErr.TotalExUnits)
+				assert.Equal(t, tc.max, limitErr.MaxTxExUnits)
 			} else {
 				require.NoError(t, err)
 			}
@@ -4407,6 +4407,8 @@ func cip23PoolCert(num, den int64) *lcommon.PoolRegistrationCertificate {
 }
 
 func TestCheckPoolMarginFloor(t *testing.T) {
+	t.Parallel()
+
 	floor := big.NewRat(150, 10_000) // 1.5%
 
 	// nil floor: no-op even for a zero-margin cert.
@@ -4473,11 +4475,6 @@ func TestConwayPlutusRejectsNilPparams(t *testing.T) {
 	ls := newMockLedgerState()
 	var nilPparams *conway.ConwayProtocolParameters
 
-	assert.Equal(
-		t,
-		ErrIncompatibleProtocolParams,
-		ValidateTxPlutusConway(tx, 0, ls, nilPparams),
-	)
 	assert.ErrorIs(
 		t,
 		ValidateTxConway(tx, 0, ls, nilPparams),
@@ -4912,10 +4909,12 @@ func TestConwayCommitteeCertificateRuleRejectsRepeatedResignation(
 			if tc.wantHotKeyErr {
 				var hotKeyErr conway.ResignedCommitteeMemberHotKeyError
 				require.ErrorAs(t, err, &hotKeyErr)
+				assert.Equal(t, credential.Credential, hotKeyErr.ColdCredential.Credential)
 				return
 			}
 			var resignedErr CommitteeMemberAlreadyResignedError
 			require.ErrorAs(t, err, &resignedErr)
+			assert.Equal(t, credential.Credential, resignedErr.ColdCredential.Credential)
 		})
 	}
 }
@@ -5030,6 +5029,7 @@ func TestConwayCommitteeCertificateRuleTracksResignationWhenStateUnavailable(
 		)
 		var hotKeyErr conway.ResignedCommitteeMemberHotKeyError
 		require.ErrorAs(t, err, &hotKeyErr)
+		assert.Equal(t, credential.Credential, hotKeyErr.ColdCredential.Credential)
 	})
 	t.Run("authorize then resign passes", func(t *testing.T) {
 		require.NoError(t, rule(
@@ -5499,4 +5499,170 @@ func TestTxHasRedeemers(t *testing.T) {
 	)
 	require.NoError(t, err)
 	assert.False(t, txHasRedeemers(withoutRedeemer))
+}
+
+func TestValidateTxFeeSumsExUnitsPastInt64(t *testing.T) {
+	t.Parallel()
+	redeemer := func() struct {
+		key lcommon.RedeemerKey
+		val lcommon.RedeemerValue
+	} {
+		return struct {
+			key lcommon.RedeemerKey
+			val lcommon.RedeemerValue
+		}{
+			val: lcommon.RedeemerValue{
+				ExUnits: lcommon.ExUnits{
+					Memory: math.MaxInt64,
+					Steps:  math.MaxInt64,
+				},
+			},
+		}
+	}
+	newTx := func(fee *big.Int) *mockFeeTx {
+		return &mockFeeTx{
+			cbor: make([]byte, 100),
+			fee:  fee,
+			witnesses: &mockWitnessSet{
+				redeemers: &mockRedeemers{
+					entries: []struct {
+						key lcommon.RedeemerKey
+						val lcommon.RedeemerValue
+					}{redeemer(), redeemer()},
+				},
+			},
+		}
+	}
+	price := big.NewRat(1, 1)
+	totalMem := new(big.Int).Mul(big.NewInt(math.MaxInt64), big.NewInt(2))
+
+	t.Run("small fee is rejected as fee too small", func(t *testing.T) {
+		t.Parallel()
+		err := ValidateTxFee(newTx(big.NewInt(1_000_000)), 0, 0, price, price)
+		require.Error(t, err)
+		assert.NotErrorIs(t, err, ErrExUnitsOverflow)
+		var feeTooSmall shelley.FeeTooSmallUtxoError
+		require.ErrorAs(t, err, &feeTooSmall)
+	})
+	t.Run("minimum fee uses the exact sum", func(t *testing.T) {
+		t.Parallel()
+		half := big.NewRat(1, 2)
+		// ceil(0.5*total mem + 0.5*total steps) = 2*MaxInt64 fits uint64.
+		minFee := new(big.Int).Set(totalMem)
+		require.True(t, minFee.IsUint64())
+		require.NoError(
+			t,
+			ValidateTxFee(newTx(new(big.Int).Set(minFee)), 0, 0, half, half),
+		)
+		err := ValidateTxFee(
+			newTx(new(big.Int).Sub(minFee, big.NewInt(1))),
+			0, 0, half, half,
+		)
+		var feeTooSmall shelley.FeeTooSmallUtxoError
+		require.ErrorAs(t, err, &feeTooSmall)
+	})
+	t.Run("conway rejects a small fee as fee too small", func(t *testing.T) {
+		t.Parallel()
+		tx := &mockConwayFeeTx{mockFeeTx: *newTx(big.NewInt(1_000_000))}
+		pp := &conway.ConwayProtocolParameters{
+			ExecutionCosts: lcommon.ExUnitPrice{
+				MemPrice:  &cbor.Rat{Rat: big.NewRat(1, 1)},
+				StepPrice: &cbor.Rat{Rat: big.NewRat(1, 1)},
+			},
+		}
+		err := ValidateTxFeeConway(tx, newMockLedgerState(), pp)
+		require.Error(t, err)
+		assert.NotErrorIs(t, err, ErrExUnitsOverflow)
+		var feeTooSmall shelley.FeeTooSmallUtxoError
+		require.ErrorAs(t, err, &feeTooSmall)
+	})
+	// The exact minimum is 4*MaxInt64, past the uint64 range a fee can take,
+	// so even the largest encodable fee is too small.
+	exactMin := new(big.Int).Mul(totalMem, big.NewInt(2))
+	require.False(t, exactMin.IsUint64())
+	maxFee := new(big.Int).SetUint64(math.MaxUint64)
+	t.Run("minimum fee past uint64 rejects the largest fee", func(t *testing.T) {
+		t.Parallel()
+		err := ValidateTxFee(newTx(new(big.Int).Set(maxFee)), 0, 0, price, price)
+		var feeTooSmall shelley.FeeTooSmallUtxoError
+		require.ErrorAs(t, err, &feeTooSmall)
+		assert.Equal(t, 0, exactMin.Cmp(feeTooSmall.Min))
+	})
+	t.Run("conway minimum fee past uint64 rejects the largest fee", func(t *testing.T) {
+		t.Parallel()
+		tx := &mockConwayFeeTx{mockFeeTx: *newTx(new(big.Int).Set(maxFee))}
+		pp := &conway.ConwayProtocolParameters{
+			ExecutionCosts: lcommon.ExUnitPrice{
+				MemPrice:  &cbor.Rat{Rat: big.NewRat(1, 1)},
+				StepPrice: &cbor.Rat{Rat: big.NewRat(1, 1)},
+			},
+		}
+		err := ValidateTxFeeConway(tx, newMockLedgerState(), pp)
+		var feeTooSmall shelley.FeeTooSmallUtxoError
+		require.ErrorAs(t, err, &feeTooSmall)
+		assert.Equal(t, 0, exactMin.Cmp(feeTooSmall.Min))
+	})
+}
+
+func TestTieredRefScriptFeeIsNotCappedAtUint64(t *testing.T) {
+	t.Parallel()
+	costPerByte := new(big.Rat).SetInt(
+		new(big.Int).SetUint64(math.MaxUint64),
+	)
+	got := calculateTieredRefScriptFeeBig(
+		2,
+		costPerByte,
+		25_600,
+		big.NewRat(1, 1),
+	)
+	want := new(big.Int).Mul(
+		new(big.Int).SetUint64(math.MaxUint64),
+		big.NewInt(2),
+	)
+	assert.Equal(t, 0, want.Cmp(got))
+	assert.Equal(
+		t,
+		uint64(math.MaxUint64),
+		calculateTieredRefScriptFee(
+			2,
+			costPerByte,
+			25_600,
+			big.NewRat(1, 1),
+		),
+	)
+
+	maxU64 := new(big.Int).SetUint64(math.MaxUint64)
+	for _, tc := range []struct {
+		name       string
+		multiplier *big.Rat
+		want       *big.Int
+	}{
+		// MaxUint64 + 2*MaxUint64
+		{
+			"integer multiplier",
+			big.NewRat(2, 1),
+			new(big.Int).Mul(maxU64, big.NewInt(3)),
+		},
+		// floor(MaxUint64 + 3/2*MaxUint64); MaxUint64 is odd, so the
+		// total is fractional and must round down.
+		{
+			"fractional multiplier floors",
+			big.NewRat(3, 2),
+			new(big.Int).Div(
+				new(big.Int).Mul(maxU64, big.NewInt(5)),
+				big.NewInt(2),
+			),
+		},
+	} {
+		t.Run("two tiers "+tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := calculateTieredRefScriptFeeBig(
+				2,
+				costPerByte,
+				1,
+				tc.multiplier,
+			)
+			assert.Equal(t, 0, tc.want.Cmp(got), "got %s", got)
+		})
+	}
 }

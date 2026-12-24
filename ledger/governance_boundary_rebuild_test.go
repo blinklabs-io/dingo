@@ -23,6 +23,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/gouroboros/cbor"
@@ -66,42 +67,6 @@ func (f *treasuryRolloverFixture) boundaryRow(
 ) (*models.GovernanceBoundarySnapshot, error) {
 	t.Helper()
 	return f.ls.GovernanceBoundarySnapshotAtSlot(epoch.StartSlot)
-}
-
-// memBoundarySnapshots keeps the boundary snapshots of a fixture in place of
-// the live UTxO set's rows, so a scenario can drop them to model a database
-// that holds none.
-type memBoundarySnapshots struct {
-	mu   sync.Mutex
-	rows map[uint64]models.GovernanceBoundarySnapshot
-}
-
-func (m *memBoundarySnapshots) GovernanceBoundarySnapshotAt(
-	epoch uint64,
-	_ *uint64,
-) (*models.GovernanceBoundarySnapshot, bool, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	row, ok := m.rows[epoch]
-	if !ok {
-		return nil, false, nil
-	}
-	return &row, true, nil
-}
-
-func (m *memBoundarySnapshots) save(s *models.GovernanceBoundarySnapshot) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.rows == nil {
-		m.rows = map[uint64]models.GovernanceBoundarySnapshot{}
-	}
-	m.rows[s.Epoch] = *s
-}
-
-func (m *memBoundarySnapshots) clear() {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.rows = nil
 }
 
 // rebuildScenario is two live boundaries that ratify and then enact a
@@ -149,8 +114,14 @@ func newRebuildScenarioWith(
 	t.Helper()
 	const ada = uint64(1_000_000)
 	f := newTreasuryRolloverFixture(t, 100*ada)
-	rows := &memBoundarySnapshots{}
-	f.ls.boundarySnapshotSeam = rows
+	var rows sync.Map
+	set, permitBoundaryWrites := WithholdBoundaryWritesForTest(
+		f.ls.config.UtxoSet,
+		func(snapshot models.GovernanceBoundarySnapshot) {
+			rows.Store(snapshot.Epoch, &snapshot)
+		},
+	)
+	f.ls.config.UtxoSet = set
 	if opts.protocolMajor != 0 {
 		f.currentPParams.ProtocolVersion.Major = opts.protocolMajor
 	}
@@ -225,9 +196,9 @@ func newRebuildScenarioWith(
 		prev:       []models.Epoch{f.currentEpoch, first.NewCurrentEpoch},
 	}
 	for i, epoch := range sc.epochs {
-		row, err := f.boundaryRow(t, epoch)
-		require.NoError(t, err)
-		require.NotNil(t, row)
+		captured, ok := rows.Load(epoch.EpochId)
+		require.True(t, ok, "rollover did not stage a boundary snapshot")
+		row := captured.(*models.GovernanceBoundarySnapshot)
 		require.Equal(t, epoch.EpochId, row.Epoch)
 		sc.rows = append(sc.rows, row)
 		require.NoError(t, f.db.BlockCreate(models.Block{
@@ -241,7 +212,7 @@ func newRebuildScenarioWith(
 	}
 	require.NotEmpty(t, sc.rows[0].Ratified, "the first boundary ratifies")
 	require.NotEmpty(t, sc.rows[0].DRepDistribution)
-	rows.clear()
+	permitBoundaryWrites()
 	for _, epoch := range sc.epochs {
 		_, err := f.boundaryRow(t, epoch)
 		require.ErrorIs(
@@ -269,7 +240,7 @@ func (sc *rebuildScenario) rebuild(i int) error {
 	)
 }
 
-// TestRebuildGovernanceBoundarySnapshotsMatchesLive deletes the rows of two
+// TestRebuildGovernanceBoundarySnapshotsMatchesLive withholds the rows of two
 // live boundaries and checks that the rebuilt rows equal the stored ones, that
 // the live ledger state stays as it was, and that a second pass changes
 // nothing.
@@ -639,6 +610,69 @@ func TestRebuildGovernanceBoundarySnapshotDRepExpiryRenewed(t *testing.T) {
 
 	sc := newDRepRebuildScenario(t, drepScenarioOptions{renewLapsed: true})
 	require.NotEmpty(t, sc.rows[0].Ratified)
+	requireRebuiltRowsMatchLive(t, sc)
+}
+
+// TestRebuildGovernanceBoundarySnapshotVoteChangedAfterBoundary changes a
+// DRep's vote after the first boundary. The first row must record the vote
+// as the boundary found it, and the replayed boundary must record the same.
+func TestRebuildGovernanceBoundarySnapshotVoteChangedAfterBoundary(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	voter := repeatByte(28, 0xd1)
+	var proposalID uint
+	sc := newRebuildScenarioWith(t, rebuildOptions{
+		prepare: func(
+			t *testing.T,
+			f *treasuryRolloverFixture,
+			withdrawal *models.GovernanceProposal,
+		) {
+			proposalID = withdrawal.ID
+			addDRepVote(
+				t, f, withdrawal, voter, models.VoteYes,
+				f.currentEpoch.StartSlot+30,
+			)
+		},
+		afterBoundary: func(
+			t *testing.T,
+			f *treasuryRolloverFixture,
+			i int,
+			epoch models.Epoch,
+		) {
+			if i != 0 {
+				return
+			}
+			changed := epoch.StartSlot + 40
+			fxBlock(t, f.ls,
+				ocommon.NewPoint(changed, repeatByte(32, 0xc7)),
+				func(ldb ledgerdb.LedgerDB, txn ledgerdb.Txn) error {
+					return ldb.SetGovernanceVote(
+						context.Background(), &models.GovernanceVote{
+							ProposalID:      proposalID,
+							VoterType:       models.VoterTypeDRep,
+							VoterCredential: voter,
+							Vote:            models.VoteNo,
+							AddedSlot:       f.currentEpoch.StartSlot + 30,
+							VoteUpdatedSlot: &changed,
+						}, txn,
+					)
+				},
+			)
+		},
+	})
+	votes := recordedProposalVotes(sc.rows[0].ProposalVotes)[govKey(
+		sc.withdrawal.TxHash, sc.withdrawal.ActionIndex,
+	)]
+	var drepVote *models.GovernanceVote
+	for _, vote := range votes {
+		if vote.VoterType == models.VoterTypeDRep {
+			drepVote = vote
+		}
+	}
+	require.NotNil(t, drepVote)
+	require.Equal(t, uint8(models.VoteYes), drepVote.Vote)
 	requireRebuiltRowsMatchLive(t, sc)
 }
 

@@ -37,6 +37,7 @@ type ProtocolLedger interface {
 		context.Context,
 		ledger.QueryPoint,
 	) (*ledger.QueryView, error)
+	ActiveSlotCoeff() float64
 	AdvanceLeiosPins(context.Context) error
 	AwaitAppliedSlot(context.Context, uint64) error
 	AwaitChainsyncHeaderAdmission(
@@ -44,17 +45,23 @@ type ProtocolLedger interface {
 		ledger.ChainsyncEvent,
 	) (bool, error)
 	AwaitChainsyncHeaderCapacity(context.Context, int) error
+	CheckChainsyncHeaderClockSkew(context.Context, ledger.ChainsyncEvent) (bool, error)
 	AwaitObserverHeaderHorizon(context.Context, ledger.ChainsyncEvent) error
 	BlockByHash(context.Context, []byte) (models.Block, error)
 	BlockfetchRangeExpectedBytes(ocommon.Point, ocommon.Point) uint64
+	ByronBlockSizeLimit(boundary bool) (uint64, bool)
 	Chain() *chain.Chain
 	Database() *database.Database
+	DeclaredBodySize(hash []byte) (uint64, bool)
 	EndorserBlockWaitDuration() time.Duration
 	EpochBoundaryJobPending() bool
 	GetBlock(ocommon.Point) (models.Block, error)
 	GetChainFromPoint(ocommon.Point, bool) (*chain.ChainIterator, error)
 	GetCurrentPParams() lcommon.ProtocolParameters
-	GetIntersectPoint(context.Context, []ocommon.Point) (*ocommon.Point, error)
+	GetFirstIntersectPoint(
+		context.Context,
+		[]ocommon.Point,
+	) (*ocommon.Point, error)
 	ImmutablePoint(context.Context) (ocommon.Point, bool, error)
 	IntersectPoints(context.Context, int) ([]ocommon.Point, error)
 	IsAtTip() bool
@@ -97,4 +104,19 @@ func (o *Ouroboros) ledgerTip() ochainsync.Tip {
 
 func (o *Ouroboros) ledgerSecurityParam() int {
 	return o.chainLedger.SecurityParam()
+}
+
+// ledgerSlotLength returns the length of the slot after the ledger tip, or
+// zero when the ledger cannot convert it.
+func (o *Ouroboros) ledgerSlotLength() time.Duration {
+	slot := o.ledgerTip().Point.Slot
+	start, err := o.ledgerState.SlotToTime(slot)
+	if err != nil {
+		return 0
+	}
+	end, err := o.ledgerState.SlotToTime(slot + 1)
+	if err != nil {
+		return 0
+	}
+	return end.Sub(start)
 }

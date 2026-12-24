@@ -120,7 +120,7 @@ func (ls *LedgerState) compareConsensusTips(
 //   - The decision is praos.ComparePraosTips on the two tips and their select
 //     views, the same comparison tryResolveFork makes, with no preference for
 //     the local block. A candidate that does not strictly win is dropped.
-//   - The mutation is rollbackChainAndStateDeferred to the common parent
+//   - The mutation is rollbackChainAndStateDeferredDepthIf to the common parent
 //     followed by the adoption of the winner, the same sequence
 //     finishForkCandidate performs. It runs under chainsyncMutex, which is the
 //     lock that path holds, so a rollback driven from the forge loop is
@@ -211,20 +211,24 @@ func (ls *LedgerState) AdoptLocalForgedSibling(ctx context.Context,
 			ErrNotChainTipSibling,
 		)
 	}
-	// Only compete for a tip the ledger has actually applied. While the
-	// pipeline is still replaying, the primary chain runs ahead of committed
-	// ledger state, and a rollback there would rewind a tip the ledger never
-	// reached. The forger's own sync gates normally keep this unreachable.
-	if appliedTip := ls.Tip(); !bytes.Equal(
-		appliedTip.Point.Hash,
-		incumbentTip.Point.Hash,
-	) {
-		return false, fmt.Errorf(
-			"%w: ledger tip %x has not caught up to chain tip %x",
+	// The applied ledger must be at the shared parent or at the rival.
+	// The rollback path drains any in-flight apply, then either keeps
+	// the parent state or rewinds the rival's committed changes.
+	checkAppliedTip := func() error {
+		appliedTip := ls.Tip()
+		if pointMatches(appliedTip.Point, parent) ||
+			sameChainTip(appliedTip, incumbentTip) {
+			return nil
+		}
+		return fmt.Errorf(
+			"%w: applied ledger tip %d.%x is neither the shared parent nor the rival",
 			ErrNotChainTipSibling,
+			appliedTip.Point.Slot,
 			appliedTip.Point.Hash,
-			incumbentTip.Point.Hash,
 		)
+	}
+	if err := checkAppliedTip(); err != nil {
+		return false, err
 	}
 
 	blockHash := block.Hash().Bytes()
@@ -258,28 +262,19 @@ func (ls *LedgerState) AdoptLocalForgedSibling(ctx context.Context,
 		return false, nil
 	}
 
-	ls.config.Logger.Info(
-		"locally forged block won chain selection; replacing the block at the tip",
-		"component", "ledger",
-		"slot", block.SlotNumber(),
-		"forged_hash", hex.EncodeToString(blockHash),
-		"replaced_hash", hex.EncodeToString(incumbentTip.Point.Hash),
-		"fork_point_slot", parent.Slot,
-		"block_number", block.BlockNumber(),
-	)
-	// Publish the rollback before performing it. A blockfetch batch requested
-	// against the queued headers that descend from the block about to be
-	// rolled off is still in flight, and its delivery runs under
-	// chainsyncBlockfetchMutex, not the chainsyncMutex held here -- so it can
-	// flush at any point during or after the truncation below. The chainsync
-	// rollback paths supersede such a batch by re-queueing the winning fork's
-	// headers and restarting blockfetch; this path does neither, so the batch
-	// is invalidated by generation instead. Bumping here, before
-	// rollbackChainAndStateDeferred truncates, is what makes the ordering
-	// sound: a batch tagged with the older generation can only have been
-	// requested for the segment this rollback abandons.
-	ls.blockfetchRollbackGeneration.Add(1)
-	if err := ls.rollbackChainAndStateDeferred(ctx, parent, &pending); err != nil {
+	if err := ls.rollbackChainAndStateDeferredIf(ctx, parent, &pending, func() error {
+		// Blockfetch can finish while the apply pipeline drains. Check the
+		// compared tip again, under the chain mutation barrier, so the
+		// rollback cannot remove a continuation of the rival.
+		if !sameChainTip(ls.chain.Tip(), incumbentTip) ||
+			!sameChainTip(ls.chain.HeaderTip(), incumbentTip) {
+			return fmt.Errorf(
+				"%w: selected block or verified header frontier changed before sibling rollback",
+				ErrNotChainTipSibling,
+			)
+		}
+		return checkAppliedTip()
+	}); err != nil {
 		return false, fmt.Errorf(
 			"roll back to fork point %x for locally forged sibling: %w",
 			parent.Hash,
@@ -305,6 +300,15 @@ func (ls *LedgerState) AdoptLocalForgedSibling(ctx context.Context,
 			err,
 		)
 	}
+	ls.config.Logger.Info(
+		"locally forged block won chain selection and replaced the block at the tip",
+		"component", "ledger",
+		"slot", block.SlotNumber(),
+		"forged_hash", hex.EncodeToString(blockHash),
+		"replaced_hash", hex.EncodeToString(incumbentTip.Point.Hash),
+		"fork_point_slot", parent.Slot,
+		"block_number", block.BlockNumber(),
+	)
 	if observation != nil {
 		tracing.ObserveHeader(
 			ctx,
@@ -323,7 +327,7 @@ func (ls *LedgerState) AdoptLocalForgedSibling(ctx context.Context,
 			tracing.Unsigned("fork.ancestor.slot", parent.Slot),
 			tracing.Unsigned(
 				"ledger.rollback_generation",
-				ls.blockfetchRollbackGeneration.Load(),
+				ls.chainRollbackGeneration.Load(),
 			),
 		)
 	}

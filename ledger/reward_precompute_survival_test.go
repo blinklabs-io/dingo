@@ -19,6 +19,8 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/ledger/epochengine"
 	"github.com/stretchr/testify/require"
 )
 
@@ -29,27 +31,23 @@ const (
 	survivalBoundarySlot  = uint64(1_200)
 )
 
-func rewardOutputIDs(
-	t *testing.T,
-	db *database.Database,
-) (map[string]uint, map[string]uint) {
+func commitRewardPrecomputePrefix(t *testing.T, ls *LedgerState) {
 	t.Helper()
-	pools, err := seedDB(t, db).GetRewardPoolOutputs(survivalSnapshotEpoch, nil)
-	require.NoError(t, err)
-	accounts, err := seedDB(t, db).GetRewardAccountOutputs(
-		survivalSnapshotEpoch, nil,
+	round, ok, err := ls.engine().ResolveStakeRewardPrecomputeRound(
+		survivalNewEpoch, survivalCapturedSlot, survivalBoundarySlot,
 	)
 	require.NoError(t, err)
-	poolIDs := make(map[string]uint, len(pools))
-	for _, output := range pools {
-		poolIDs[string(output.PoolKeyHash)] = output.ID
-	}
-	accountIDs := make(map[string]uint, len(accounts))
-	for _, output := range accounts {
-		accountIDs[string(output.PoolKeyHash)+"/"+string(output.StakingKey)+
-			"/"+output.RewardType] = output.ID
-	}
-	return poolIDs, accountIDs
+	require.True(t, ok)
+	done, err := ls.stakeRewardPrecomputeChunkStep(round)
+	require.NoError(t, err)
+	require.False(t, done)
+	cursor, err := epochengine.LoadRewardPrecomputeCursor(
+		ls.ledgerDB(), nil, survivalSnapshotEpoch,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, cursor)
+	require.False(t, cursor.Done)
+	require.Equal(t, rewardTestPoolLimit, cursor.CompletedPools)
 }
 
 func requirePrecomputeReusable(t *testing.T, ls *LedgerState) {
@@ -72,63 +70,54 @@ func requirePrecomputeReusable(t *testing.T, ls *LedgerState) {
 // rollback generation accepts them instead of recomputing the round.
 func TestRewardPrecomputeSurvivesRollbackAboveCapturedSlot(t *testing.T) {
 	t.Parallel()
-	ls, db := seedMultiPoolRewardPrecomputeFixture(t, 7, 4, 7)
-	ls.rewardPrecomputeChunkPoolsOverride = 2
+	ls, db := seedMultiPoolRewardPrecomputeFixture(t, rewardTestPoolLimit+1, 2, 7)
 	target := fxPoint(survivalCapturedSlot + 300)
 	fxTip(t, ls, target)
 	require.NoError(t, ls.runChunkedStakeRewardPrecompute(
 		survivalNewEpoch, survivalCapturedSlot, survivalBoundarySlot,
 	))
-	poolIDs, accountIDs := rewardOutputIDs(t, db)
-	require.Len(t, poolIDs, 7)
+	want := snapshotRewardPrecomputeOutputs(t, db, survivalSnapshotEpoch, 3)
+	require.Len(t, want.poolOutputs, rewardTestPoolLimit+1)
 	fxTip(t, ls, fxPoint(survivalCapturedSlot+400))
 
 	// A rollback into the epoch the round is applied at, below its
 	// application boundary.
 	fxRollback(t, ls, target)
 	ls.rewardInputGeneration.Add(2)
-	gotPools, gotAccounts := rewardOutputIDs(t, db)
-	require.Equal(t, poolIDs, gotPools, "the rollback must keep pool outputs")
-	require.Equal(t, accountIDs, gotAccounts)
+	require.Equal(t, want, snapshotRewardPrecomputeOutputs(
+		t, db, survivalSnapshotEpoch, 3,
+	), "the rollback must keep the precomputed outputs")
 
-	require.NoError(t, ls.runChunkedStakeRewardPrecompute(
-		survivalNewEpoch, survivalCapturedSlot, survivalBoundarySlot,
-	))
-	gotPools, gotAccounts = rewardOutputIDs(t, db)
-	require.Equal(t, poolIDs, gotPools, "a re-run must not recompute the round")
-	require.Equal(t, accountIDs, gotAccounts)
-	requirePrecomputeReusable(t, ls)
-}
-
-// TestRewardPrecomputeRestartsWhenCommittedOutputsAreGone is the negative
-// case of resumption: when the outputs a cursor claims are missing -- as after
-// a rollback that reached the round's captured slot -- a re-run recomputes the
-// whole round instead of resuming over the gap, and still matches an
-// uninterrupted run.
-func TestRewardPrecomputeRestartsWhenCommittedOutputsAreGone(t *testing.T) {
-	t.Parallel()
-	ls, db := seedMultiPoolRewardPrecomputeFixture(t, 7, 4, 7)
-	ls.rewardPrecomputeChunkPoolsOverride = 2
-	ls.rewardPrecomputeChunkHook = func(processed, total int) {
-		if processed >= 4 {
-			ls.rewardInputGeneration.Add(2)
-		}
+	ls.ldb = &rewardPrecomputeDB{
+		LedgerDB: ls.ledgerDB(),
+		beforePoolOutputs: func([]*models.RewardPoolOutput) {
+			t.Error("a re-run must reuse the committed outputs")
+		},
 	}
 	require.NoError(t, ls.runChunkedStakeRewardPrecompute(
 		survivalNewEpoch, survivalCapturedSlot, survivalBoundarySlot,
 	))
-	partial, _ := rewardOutputIDs(t, db)
-	require.Len(t, partial, 4)
-	require.NoError(t, seedDB(t, db).DeleteRewardOutputsForEpoch(
-		survivalSnapshotEpoch, nil,
+	require.Equal(t, want, snapshotRewardPrecomputeOutputs(
+		t, db, survivalSnapshotEpoch, 3,
 	))
+	requirePrecomputeReusable(t, ls)
+}
 
-	ls.rewardPrecomputeChunkHook = nil
+// TestRewardPrecomputeRestartsWhenCommittedOutputsAreGone is the negative
+// case of resumption: when a stored cursor's claimed outputs are missing,
+// a re-run recomputes the entire round and matches an uninterrupted run.
+func TestRewardPrecomputeRestartsWhenCommittedOutputsAreGone(t *testing.T) {
+	t.Parallel()
+	ls, db := seedMultiPoolRewardPrecomputeFixture(t, rewardTestPoolLimit+1, 2, 7)
+	commitRewardPrecomputePrefix(t, ls)
+	partial := snapshotRewardPrecomputeOutputs(t, db, survivalSnapshotEpoch, 3)
+	require.Len(t, partial.poolOutputs, rewardTestPoolLimit)
+	deleteRewardOutputsKeepingCursor(t, ls, survivalSnapshotEpoch)
+
 	require.NoError(t, ls.runChunkedStakeRewardPrecompute(
 		survivalNewEpoch, survivalCapturedSlot, survivalBoundarySlot,
 	))
-	fresh, freshDB := seedMultiPoolRewardPrecomputeFixture(t, 7, 4, 7)
-	fresh.rewardPrecomputeChunkPoolsOverride = 2
+	fresh, freshDB := seedMultiPoolRewardPrecomputeFixture(t, rewardTestPoolLimit+1, 2, 7)
 	require.NoError(t, fresh.runChunkedStakeRewardPrecompute(
 		survivalNewEpoch, survivalCapturedSlot, survivalBoundarySlot,
 	))
@@ -145,38 +134,39 @@ func TestRewardPrecomputeRestartsWhenCommittedOutputsAreGone(t *testing.T) {
 // its cursor under the new generation, keeping the committed chunks' rows.
 func TestRewardPrecomputeResumesAcrossRollbackGeneration(t *testing.T) {
 	t.Parallel()
-	ls, db := seedMultiPoolRewardPrecomputeFixture(t, 7, 4, 7)
-	ls.rewardPrecomputeChunkPoolsOverride = 2
-	bumped := false
-	ls.rewardPrecomputeChunkHook = func(processed, total int) {
-		if !bumped {
-			bumped = true
-			ls.rewardInputGeneration.Add(2)
-		}
-	}
-	require.NoError(t, ls.runChunkedStakeRewardPrecompute(
-		survivalNewEpoch, survivalCapturedSlot, survivalBoundarySlot,
-	))
-	firstChunk, firstAccounts := rewardOutputIDs(t, db)
-	require.Len(t, firstChunk, 2)
+	ls, db := seedMultiPoolRewardPrecomputeFixture(t, rewardTestPoolLimit+1, 2, 7)
+	commitRewardPrecomputePrefix(t, ls)
+	firstChunk := snapshotRewardPrecomputeOutputs(t, db, survivalSnapshotEpoch, 3)
+	require.Len(t, firstChunk.poolOutputs, rewardTestPoolLimit)
+	ls.rewardInputGeneration.Add(2)
 
-	ls.rewardPrecomputeChunkHook = nil
+	var written []string
+	ls.ldb = &rewardPrecomputeDB{
+		LedgerDB: ls.ledgerDB(),
+		beforePoolOutputs: func(outputs []*models.RewardPoolOutput) {
+			for _, output := range outputs {
+				written = append(written, string(output.PoolKeyHash))
+			}
+		},
+	}
 	require.NoError(t, ls.runChunkedStakeRewardPrecompute(
 		survivalNewEpoch, survivalCapturedSlot, survivalBoundarySlot,
 	))
-	all, allAccounts := rewardOutputIDs(t, db)
-	require.Len(t, all, 7)
-	for key, id := range firstChunk {
-		require.Equal(t, id, all[key], "a resumed run keeps committed chunks")
+	lastPool := chunkedFixtureCredential(0x40, rewardTestPoolLimit+1)
+	require.Equal(t, []string{string(lastPool)}, written,
+		"a ready cursor keeps the committed chunk across generations")
+	resumed := snapshotRewardPrecomputeOutputs(t, db, survivalSnapshotEpoch, 3)
+	require.Len(t, resumed.poolOutputs, rewardTestPoolLimit+1)
+	for key, output := range firstChunk.poolOutputs {
+		require.Equal(t, output, resumed.poolOutputs[key])
 	}
-	for key, id := range firstAccounts {
-		require.Equal(t, id, allAccounts[key])
+	for key, output := range firstChunk.accountOutputs {
+		require.Equal(t, output, resumed.accountOutputs[key])
 	}
 	requirePrecomputeReusable(t, ls)
 
 	// The resumed result equals an uninterrupted run's.
-	fresh, freshDB := seedMultiPoolRewardPrecomputeFixture(t, 7, 4, 7)
-	fresh.rewardPrecomputeChunkPoolsOverride = 2
+	fresh, freshDB := seedMultiPoolRewardPrecomputeFixture(t, rewardTestPoolLimit+1, 2, 7)
 	require.NoError(t, fresh.runChunkedStakeRewardPrecompute(
 		survivalNewEpoch, survivalCapturedSlot, survivalBoundarySlot,
 	))

@@ -114,7 +114,7 @@ WHERE typeof(name) = 'blob' AND length(name) = 0`))
 				lcommon.NewBlake2b224(policy), nil, nil,
 			)
 			require.NoError(t, err)
-			require.Equal(t, uint64(6), quantity,
+			require.Equal(t, "6", quantity.String(),
 				"a nil name looks up the empty-named asset")
 		})
 	}
@@ -150,7 +150,7 @@ func TestIdentityWithoutHoldingsIsInvisible(t *testing.T) {
 	require.False(t, held)
 	quantity, err := store.GetAssetQuantityByPolicyAndName(hash, name, nil)
 	require.NoError(t, err)
-	require.Zero(t, quantity)
+	require.Equal(t, "0", quantity.String())
 	byAsset, err := store.GetUtxosByAssets(policy, name, nil)
 	require.NoError(t, err)
 	require.Empty(t, byAsset)
@@ -245,6 +245,6 @@ JOIN asset_identity i ON i.id = h.asset_id WHERE i.name = ?`,
 			lcommon.NewBlake2b224(policy), []byte(fmt.Sprintf("a%d", i)), nil,
 		)
 		require.NoError(t, err)
-		require.Equal(t, amount, got)
+		require.Equal(t, fmt.Sprint(amount), got.String())
 	}
 }

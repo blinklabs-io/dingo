@@ -19,17 +19,16 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/internal/apiconfig"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/plugin"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
@@ -52,7 +51,7 @@ func TestServerStopClosesDB(t *testing.T) {
 	require.NoError(t, err)
 	server.openedDB = db
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 
 	err = server.Stop(ctx)
@@ -154,7 +153,7 @@ func TestMCPSessionEndToEnd(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
@@ -534,19 +533,16 @@ func TestServerStartStopLifecycle(t *testing.T) {
 
 	db := newFixtureDB(t)
 
-	occupied, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	addr := occupied.Addr().String()
-	require.NoError(t, occupied.Close())
+	addr, listen := testutil.BoundLoopback(t)
 
 	cfg := DefaultProviderConfig()
-	server, err := NewServer(t.Context(), cfg, ProviderDependencies{
+	server, err := newServer(t.Context(), cfg, ProviderDependencies{
 		SQLDB:   db,
 		Network: "preview",
-	}, apiconfig.EffectiveTLS{}, addr)
+	}, apiconfig.EffectiveTLS{}, addr, listen)
 	require.NoError(t, err)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 
 	err = server.Start(ctx)

@@ -167,10 +167,11 @@ func TestQueryHardForkEraHistory_EraStartsAtTransitionEpochAcrossAGap(
 	require.NoError(t, err)
 	list, ok := result.(cbor.IndefLengthList)
 	require.True(t, ok)
-	require.Len(t, list, 2)
-	babbage, ok := list[0].([]any)
+	// Byron through Alonzo are zero-length eras ahead of Babbage's epoch 0.
+	require.Len(t, list, 7)
+	babbage, ok := list[5].([]any)
 	require.True(t, ok)
-	conway, ok := list[1].([]any)
+	conway, ok := list[6].([]any)
 	require.True(t, ok)
 
 	boundary := func(v any) (string, uint64, uint64) {

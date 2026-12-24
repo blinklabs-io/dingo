@@ -69,6 +69,12 @@ type DrepListRow struct {
 	Active            bool
 	FirstSeenSlot     uint64
 	RegistrationEpoch uint64
+	// RetirementEpoch is the epoch of a retired DRep's retirement
+	// certificate, 0 while it is registered.
+	RetirementEpoch uint64
+	// Unregistered marks a credential that was delegated to but never
+	// registered.
+	Unregistered bool
 	// LastRegistrationSlot is the added_slot of the most recent
 	// registration certificate, 0 when no cert history exists.
 	LastRegistrationSlot uint64
@@ -123,4 +129,11 @@ type UpdateDrep struct {
 	ID            uint
 	CredentialTag uint8
 	AddedSlot     uint64
+}
+
+// DrepCertificateAnchor is the anchor a DRep registration or update
+// certificate carried; URL is empty when the certificate carried none.
+type DrepCertificateAnchor struct {
+	URL  string
+	Hash []byte
 }

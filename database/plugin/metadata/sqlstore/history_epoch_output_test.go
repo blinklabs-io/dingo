@@ -70,7 +70,7 @@ func testEpochOutputRange(t *testing.T, store *Store) {
 		if row.collateral {
 			_, err = store.writeDB.Exec(
 				store.dialect.Rebind(
-					"INSERT INTO utxo (tx_id,collateral_return_for_tx_id,output_idx,amount,deleted_slot) VALUES (?,?,0,?,999)",
+					"INSERT INTO utxo (tx_id,collateral_return_for_tx_id,output_idx,amount) VALUES (?,?,0,?)",
 				),
 				id,
 				id,
@@ -79,12 +79,19 @@ func testEpochOutputRange(t *testing.T, store *Store) {
 		} else {
 			_, err = store.writeDB.Exec(
 				store.dialect.Rebind(
-					"INSERT INTO utxo (tx_id,output_idx,amount,deleted_slot) VALUES (?,0,?,999)",
+					"INSERT INTO utxo (tx_id,output_idx,amount) VALUES (?,0,?)",
 				),
 				id,
 				row.amount,
 			)
 		}
+		require.NoError(t, err)
+		_, err = store.writeDB.Exec(
+			store.dialect.Rebind(
+				"INSERT INTO utxo_spend (utxo_id,slot) SELECT id,999 FROM utxo WHERE tx_id = ?",
+			),
+			id,
+		)
 		require.NoError(t, err)
 		if row.contextSlot != nil {
 			_, err = store.writeDB.Exec(

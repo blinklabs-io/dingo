@@ -16,11 +16,13 @@ package ledger
 
 import (
 	"fmt"
+	"math"
 	"math/big"
 
 	"github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
+	utxorpc "github.com/utxorpc/go-codegen/utxorpc/v1alpha/cardano"
 )
 
 type transactionBodyLevel struct {
@@ -42,6 +44,10 @@ func (t transactionBodyLevel) Hash() common.Blake2b256 {
 	return t.body.Id()
 }
 func (t transactionBodyLevel) Id() common.Blake2b256 { return t.body.Id() }
+func (t transactionBodyLevel) Utxorpc() (*utxorpc.Tx, error) {
+	return t.body.Utxorpc()
+}
+
 func (t transactionBodyLevel) Metadata() common.TransactionMetadatum {
 	if t.hasBodyMetadata {
 		return t.metadata
@@ -55,6 +61,19 @@ func (t transactionBodyLevel) Witnesses() common.TransactionWitnessSet {
 	}
 	return t.Transaction.Witnesses()
 }
+
+// GuardingCredentials forwards the level body's Dijkstra guards. The
+// embedded interface does not expose them, and a guarding redeemer indexes
+// into its own level's guards.
+func (t transactionBodyLevel) GuardingCredentials() []common.Credential {
+	if guarded, ok := t.body.(interface {
+		GuardingCredentials() []common.Credential
+	}); ok {
+		return guarded.GuardingCredentials()
+	}
+	return nil
+}
+
 func (t transactionBodyLevel) Fee() *big.Int { return t.body.Fee() }
 func (t transactionBodyLevel) Inputs() []common.TransactionInput {
 	return t.body.Inputs()
@@ -213,6 +232,34 @@ func TransactionLevelsForApply(tx common.Transaction) []common.Transaction {
 		return levels[len(levels)-1:]
 	}
 	return levels
+}
+
+// expandedTransactionLevelsForApply returns the levels the ledger applies and
+// their first persisted block index. expandedIndexOffset is the number of
+// child levels earlier transactions or deltas in the same block consumed.
+func expandedTransactionLevelsForApply(
+	tx common.Transaction,
+	txIndex int,
+	expandedIndexOffset uint64,
+) ([]common.Transaction, uint64, uint64, error) {
+	if !fitsUint32(txIndex) {
+		return nil, 0, expandedIndexOffset, fmt.Errorf(
+			"transaction index out of range: %d",
+			txIndex,
+		)
+	}
+	levels := TransactionLevelsForApply(tx)
+	childCount := uint64(len(levels)) - 1
+	// #nosec G115 -- txIndex is checked against uint32 above.
+	base := uint64(txIndex) + expandedIndexOffset
+	parent := base + childCount
+	if parent > math.MaxUint32 {
+		return nil, 0, expandedIndexOffset, fmt.Errorf(
+			"expanded transaction index out of range: %d",
+			parent,
+		)
+	}
+	return levels, base, expandedIndexOffset + childCount, nil
 }
 
 func validateTransactionOutputIndexes(txs []common.Transaction) error {

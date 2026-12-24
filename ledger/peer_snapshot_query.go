@@ -58,12 +58,13 @@ var bigLedgerPeerQuota = big.NewRat(9, 10)
 // for big ledger peers or version 3 for all ledger peers, both of which also
 // carry the tip's block hash and the network magic.
 //
-// Point-in-time behavior: the snapshot reads through txn, so inside a
-// QueryView it describes the tip the view was acquired at; without one it
-// describes the current tip. The reported slot is that tip's slot.
+// Point-in-time behavior: the snapshot describes the query point, the tip of
+// txn when the query names none. Inside a QueryView the tip is the one the
+// view was acquired at. The reported slot is that point's slot.
 func (ls *LedgerState) queryLedgerPeerSnapshot(
 	ctx context.Context,
 	q *olocalstatequery.ShelleyGetLedgerPeerSnapshotQuery,
+	at QueryPoint,
 	txn ledgerdb.Txn,
 ) (any, error) {
 	var magic uint32
@@ -77,14 +78,23 @@ func (ls *LedgerState) queryLedgerPeerSnapshot(
 	txn, release := ls.readTxn(ctx, txn)
 	defer release()
 
-	// Read the tip from the same read transaction as the pool/stake data so
-	// the reported snapshot slot describes the exact point the relays and
-	// stake were observed at, even under a concurrent block apply or rollback.
-	tip, err := ls.ledgerDB().GetTip(txn)
+	at, err := ls.stateQueryPoint(txn, at)
 	if err != nil {
-		return nil, fmt.Errorf("GetLedgerPeerSnapshot: get tip: %w", err)
+		return nil, err
 	}
-	result, err := ls.ledgerPeerSnapshotAtTip(ctx, q.PeerKind, tip.Point, txn)
+	point := ocommon.NewPoint(at.Slot, at.Hash)
+	if !at.pinned() {
+		// Read the tip from the same read transaction as the pool/stake
+		// data so the reported snapshot slot describes the exact point the
+		// relays and stake were observed at, even under a concurrent block
+		// apply or rollback.
+		tip, err := ls.ledgerDB().GetTip(txn)
+		if err != nil {
+			return nil, fmt.Errorf("GetLedgerPeerSnapshot: get tip: %w", err)
+		}
+		point = tip.Point
+	}
+	result, err := ls.ledgerPeerSnapshotAt(ctx, q.PeerKind, at, point, txn)
 	if err != nil {
 		return nil, err
 	}
@@ -94,7 +104,7 @@ func (ls *LedgerState) queryLedgerPeerSnapshot(
 	return forLedgerPeerSnapshotV23(
 		result,
 		q.PeerKind,
-		tip.Point,
+		point,
 		magic,
 	)
 }
@@ -106,6 +116,11 @@ func (ls *LedgerState) queryLedgerPeerSnapshot(
 func (ls *LedgerState) LedgerPeerSnapshot(
 	ctx context.Context,
 ) (olocalstatequery.LedgerPeerSnapshotResult, error) {
+	// A read opened before the boundary job writes the epoch's snapshot
+	// would weigh peers by the previous epoch's distribution.
+	if err := ls.WaitEpochBoundaryJob(ctx); err != nil {
+		return olocalstatequery.LedgerPeerSnapshotResult{}, err
+	}
 	txn, release := ls.readTxn(ctx, nil)
 	defer release()
 	tip, err := ls.ledgerDB().GetTip(txn)
@@ -114,8 +129,8 @@ func (ls *LedgerState) LedgerPeerSnapshot(
 			"ledger peer snapshot: get tip: %w", err,
 		)
 	}
-	return ls.ledgerPeerSnapshotAtTip(
-		ctx, olocalstatequery.LedgerPeerKindAll, tip.Point, txn,
+	return ls.ledgerPeerSnapshotAt(
+		ctx, olocalstatequery.LedgerPeerKindAll, QueryPoint{}, tip.Point, txn,
 	)
 }
 
@@ -168,22 +183,35 @@ func forLedgerPeerSnapshotV23(
 	return result, nil
 }
 
-// ledgerPeerSnapshotAtTip reads the active pools, their stake and relays
-// through txn and assembles the version-agnostic snapshot for the tip.
-func (ls *LedgerState) ledgerPeerSnapshotAtTip(
+// ledgerPeerSnapshotAt reads the pool distribution, the active pools and
+// their relays at the query point at through txn and assembles the
+// version-agnostic snapshot for point, the chain point at names or, when at
+// is not pinned, the tip.
+func (ls *LedgerState) ledgerPeerSnapshotAt(
 	ctx context.Context,
 	peerKind olocalstatequery.LedgerPeerKind,
-	tipPoint ocommon.Point,
+	at QueryPoint,
+	point ocommon.Point,
 	txn ledgerdb.Txn,
 ) (olocalstatequery.LedgerPeerSnapshotResult, error) {
-	slot := withOriginSlot(tipPoint)
+	slot := withOriginSlot(point)
 	empty := emptyLedgerPeerSnapshot(slot)
 
-	pkhBytes, err := ls.ledgerDB().GetActivePoolKeyHashes(ctx, txn)
+	var pkhBytes [][]byte
+	var err error
+	if at.pinned() {
+		pkhBytes, err = ls.ledgerDB().GetActivePoolKeyHashesAtSlot(at.Slot, txn)
+	} else {
+		pkhBytes, err = ls.ledgerDB().GetActivePoolKeyHashes(ctx, txn)
+	}
 	if err != nil {
 		// Epoch data may not be synced yet for the current tip (early sync);
-		// there are simply no ledger peers to report at that point.
+		// there are simply no ledger peers to report at that point. A pinned
+		// point is past that, so no epoch covering it means its state is gone.
 		if errors.Is(err, types.ErrNoEpochData) {
+			if at.pinned() {
+				return empty, errEpochNotResolved(at)
+			}
 			return empty, nil
 		}
 		return empty, fmt.Errorf(
@@ -194,23 +222,34 @@ func (ls *LedgerState) ledgerPeerSnapshotAtTip(
 	if len(pkhBytes) == 0 {
 		return empty, nil
 	}
-
-	stakeByPool, _, err := ls.ledgerDB().GetStakeByPools(ctx,
-		pkhBytes,
-		txn,
-	)
+	activePkhs, err := poolKeyHashesFromActivePoolBytes(pkhBytes)
 	if err != nil {
+		return empty, err
+	}
+
+	stakeByPool, err := ls.ledgerPeerPoolStake(txn, at)
+	if err != nil {
+		if errors.Is(err, types.ErrNoEpochData) {
+			return empty, nil
+		}
 		return empty, fmt.Errorf(
-			"GetLedgerPeerSnapshot: get stake by pools: %w",
+			"GetLedgerPeerSnapshot: get pool distribution: %w",
 			err,
 		)
 	}
 
-	pkhs, err := poolKeyHashesFromActivePoolBytes(pkhBytes)
-	if err != nil {
-		return empty, err
+	// Only a registered pool in the distribution is a ledger peer: the
+	// distribution names the stake, the current registration the relays.
+	pkhs := make([]lcommon.PoolKeyHash, 0, len(activePkhs))
+	for _, pkh := range activePkhs {
+		if _, ok := stakeByPool[string(pkh.Bytes())]; ok {
+			pkhs = append(pkhs, pkh)
+		}
 	}
-	pools, err := ls.ledgerDB().GetPools(ctx, pkhs, txn)
+	if len(pkhs) == 0 {
+		return empty, nil
+	}
+	pools, err := ls.ledgerPeerPools(ctx, pkhs, at, txn)
 	if err != nil {
 		return empty, fmt.Errorf(
 			"GetLedgerPeerSnapshot: get pools: %w",
@@ -219,6 +258,68 @@ func (ls *LedgerState) ledgerPeerSnapshotAtTip(
 	}
 
 	return assembleLedgerPeerSnapshot(slot, stakeByPool, pools, peerKind), nil
+}
+
+// ledgerPeerPools returns the pools with the relays of the registration in
+// effect at the query point.
+func (ls *LedgerState) ledgerPeerPools(
+	ctx context.Context,
+	pkhs []lcommon.PoolKeyHash,
+	at QueryPoint,
+	txn ledgerdb.Txn,
+) ([]models.Pool, error) {
+	if !at.pinned() {
+		return ls.ledgerDB().GetPools(ctx, pkhs, txn)
+	}
+	regs, err := ls.ledgerDB().GetPoolRegistrationsAtSlot(pkhs, at.Slot, txn)
+	if err != nil {
+		return nil, historicalAsOf(err, "the pool registrations", at.Slot)
+	}
+	pools := make([]models.Pool, 0, len(regs))
+	for _, reg := range regs {
+		pools = append(pools, models.Pool{
+			PoolKeyHash:  reg.PoolKeyHash,
+			Registration: []models.PoolRegistration{reg},
+		})
+	}
+	return pools, nil
+}
+
+// ledgerPeerPoolStake returns the stake of each pool in the ledger's pool
+// distribution at the query point, keyed by string(poolKeyHash): the snapshot
+// leader election and GetPoolDistr2 read, holding only pools with at least
+// one delegator. It is the reference node's set snapshot (nesPd): dingo
+// persists only mark rows, and the mark row LeaderStakeSnapshotEpoch names
+// from the epoch rows txn sees
+// is the one StakeSnapshots reports as set. The reference node weighs ledger peers by this
+// distribution, not by live stake, so a pool first delegated after the
+// snapshot is not a ledger peer until a later snapshot carries it. The
+// values sum to the distribution's total active stake, because the pools it
+// drops hold none.
+func (ls *LedgerState) ledgerPeerPoolStake(
+	txn ledgerdb.Txn,
+	at QueryPoint,
+) (map[string]uint64, error) {
+	epoch, found, err := ls.resolveAsOfEpoch(txn, at)
+	if err != nil {
+		return nil, err
+	}
+	if !found && at.pinned() {
+		return nil, errEpochNotResolved(at)
+	}
+	snapshotEpoch, err := ls.leaderStakeSnapshotEpochInTxn(txn, epoch)
+	if err != nil {
+		return nil, err
+	}
+	snapshots, err := ls.ledgerDB().GetPoolStakeSnapshotsByEpoch(
+		snapshotEpoch,
+		snapshotTypeMark,
+		txn,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return delegatedStakeByPool(snapshots), nil
 }
 
 func poolKeyHashesFromActivePoolBytes(
@@ -278,11 +379,10 @@ type poolLedgerPeer struct {
 // the stake math, ordering, big-peer selection, and relay mapping can be
 // tested without a live database.
 //
-//   - stakeByPool is keyed by string(poolKeyHash) and holds the delegated
-//     stake of every active pool (including pools without relays). Pools
-//     missing from the map are treated as zero stake.
-//   - pools carries the per-pool registration detail (including relays) for
-//     the same active pools.
+//   - stakeByPool is keyed by string(poolKeyHash) and holds the pool
+//     distribution's stake of every pool in it (including pools without
+//     relays). A pool missing from the map is not a ledger peer.
+//   - pools carries the per-pool registration detail (including relays).
 //
 // Pools that advertise no usable relay are omitted from the result list. They
 // contribute to the all-peer denominator, while the big-peer denominator is
@@ -297,13 +397,17 @@ func assembleLedgerPeerSnapshot(
 
 	entries := make([]poolLedgerPeer, 0, len(pools))
 	for _, pool := range pools {
+		stake, ok := stakeByPool[string(pool.PoolKeyHash)]
+		if !ok {
+			continue
+		}
 		relays := relayAccessPointsFromPool(pool)
 		if len(relays) == 0 {
 			continue
 		}
 		entries = append(entries, poolLedgerPeer{
 			keyHash: pool.PoolKeyHash,
-			stake:   stakeByPool[string(pool.PoolKeyHash)],
+			stake:   stake,
 			relays:  relays,
 		})
 	}
@@ -384,11 +488,15 @@ func relayAccessPointsFromPool(
 //
 //   - SingleHostAddr  -> IPv4 and/or IPv6 set, port set (IPv4 takes
 //     precedence when both address families are present).
-//   - SingleHostName  -> hostname + port, no IP (an A/AAAA-record domain).
-//   - MultiHostName   -> hostname only, no port (an SRV record; the resolver
-//     supplies the port).
+//   - SingleHostName  -> hostname, and a port when one was registered.
+//   - MultiHostName   -> hostname only, no port.
 //
-// Rows that carry no usable endpoint are dropped.
+// The access point follows from the fields alone, so the stored relay type
+// is not read: a hostname with a port is a domain resolved directly, and a
+// hostname without one is an SRV domain whether it was registered as a
+// MultiHostName or as a SingleHostName with no port, as the reference
+// node's relayToLedgerRelayAccessPoint (Shelley/Ledger/PeerSelection.hs)
+// maps both. Rows that carry no usable endpoint are dropped.
 func relayAccessPoints(
 	relay models.PoolRegistrationRelay,
 ) []olocalstatequery.RelayAccessPoint {
@@ -438,7 +546,7 @@ func relayAccessPoints(
 			Port:   &p,
 		}}
 	}
-	// MultiHostName: an SRV record; the port comes from the SRV lookup.
+	// An SRV domain; the port comes from the SRV lookup.
 	return []olocalstatequery.RelayAccessPoint{{
 		Kind:   olocalstatequery.RelayKindSRV,
 		Domain: &host,

@@ -33,16 +33,18 @@ import (
 
 // LeiosAnnouncementOCINStaleness reports whether an otherwise-valid dangling
 // Leios announcement uses an operational-certificate issue number accepted by
-// the chain-dependent state at the immutable tip.
+// the chain-dependent state at the immutable tip. An issuer with no recorded
+// counter there has baseline zero, as in block validation.
 type LeiosAnnouncementOCINStaleness uint8
 
 const (
 	// LeiosAnnouncementFreshOCIN means the announcement counter is equal to or
-	// ahead of the immutable-tip counter and may be processed and relayed.
+	// ahead of the immutable-tip counter (zero when none is recorded) and may
+	// be processed and relayed.
 	LeiosAnnouncementFreshOCIN LeiosAnnouncementOCINStaleness = iota
 	// LeiosAnnouncementStaleOCIN means the announcement counter is lower than
-	// the immutable-tip counter, or its issuer is unknown at that point. The
-	// peer message is accepted, but networking must not process or relay it.
+	// the immutable-tip counter. The peer message is accepted, but networking
+	// must not process or relay it.
 	LeiosAnnouncementStaleOCIN
 )
 
@@ -52,6 +54,7 @@ const (
 // under a BabbageOpCert. Byron and unknown headers have no opcert, so ok is
 // false.
 func opCertFromHeader(header ledger.BlockHeader) (*ledger.OpCert, bool) {
+	header = unwrapDijkstraHeader(header)
 	switch h := header.(type) {
 	case *dijkstra.DijkstraBlockHeader:
 		// Distinct concrete type embedding BabbageBlockHeader; a type
@@ -162,8 +165,11 @@ func validateOpCertCounter(
 // ValidateLeiosAnnouncementHeader validates the announcement's header crypto
 // before classifying its op-cert counter against the selected primary chain's
 // immutable-tip state. Counter equality and arbitrary forward movement are
-// fresh because this lagging view cannot enforce an upper bound. A lower or
-// as-yet-unknown counter is stale, not invalid.
+// fresh because this lagging view cannot enforce an upper bound. A lower
+// counter is stale, not invalid. A chain shallower than k is the genesis state
+// and an issuer with no counter at the immutable tip has baseline zero, so
+// neither is stale: header crypto has already established that the issuer is a
+// registered pool with stake.
 //
 // The result is deliberately a ledger verdict only. The Ouroboros composition
 // layer owns whether a stale peer message is recorded, published, or relayed.
@@ -216,7 +222,8 @@ func (ls *LedgerState) leiosAnnouncementOCINStaleness(
 		)
 	}
 	if !found {
-		return LeiosAnnouncementStaleOCIN, nil
+		// Shallower than k: the settled state is genesis, with no counters.
+		return LeiosAnnouncementFreshOCIN, nil
 	}
 	poolKeyHash := lcommon.PoolKeyHash(header.IssuerVkey().Hash())
 	stored, found, err := ls.ledgerDB().LatestPoolOpCertSequenceAtOrBefore(
@@ -232,7 +239,10 @@ func (ls *LedgerState) leiosAnnouncementOCINStaleness(
 			err,
 		)
 	}
-	if !found || opCert.IssueNumber < stored {
+	if !found {
+		stored = 0
+	}
+	if opCert.IssueNumber < stored {
 		return LeiosAnnouncementStaleOCIN, nil
 	}
 	return LeiosAnnouncementFreshOCIN, nil

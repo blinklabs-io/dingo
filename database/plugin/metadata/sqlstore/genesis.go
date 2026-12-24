@@ -103,11 +103,9 @@ func (s *Store) SetGenesisStakingWithDeposits(
 			models.NewStakeCredentialRef(0, accounts[i].StakingKey),
 		)
 	}
-	db, ctx, err := s.dbFromTxn(txn)
-	if err != nil {
-		return err
-	}
-	return s.refreshRewardLiveStakeRefs(ctx, db, refs, 0)
+	return s.withWriteTransaction(txn, func(db queryer, ctx context.Context) error {
+		return s.refreshRewardLiveStakeRefs(ctx, db, refs, 0)
+	})
 }
 
 func (s *Store) SetGenesisGovernance(
@@ -129,10 +127,18 @@ func (s *Store) SetGenesisGovernance(
 			return fmt.Errorf("create genesis drep: %w", err)
 		}
 	}
-	db, ctx, err := s.dbFromTxn(txn)
-	if err != nil {
-		return err
-	}
+	return s.withWriteTransaction(txn, func(db queryer, ctx context.Context) error {
+		return s.setGenesisDelegations(ctx, db, delegations)
+	})
+}
+
+// setGenesisDelegations runs inside one transaction: refreshRewardLiveStakeRefs
+// takes a savepoint, which only a transaction accepts.
+func (s *Store) setGenesisDelegations(
+	ctx context.Context,
+	db queryer,
+	delegations conway.ConwayGenesisDelegs,
+) error {
 	refs := []models.StakeCredentialRef{}
 	for credential, delegatee := range delegations {
 		if credential == nil {
@@ -214,6 +220,9 @@ WHERE NOT EXISTS (
 		}
 		refs = append(refs, models.NewStakeCredentialRef(tag, stakeKey))
 	}
+	if err := s.refreshDRepDelegationPositions(ctx, db, refs); err != nil {
+		return err
+	}
 	return s.refreshRewardLiveStakeRefs(ctx, db, refs, 0)
 }
 
@@ -227,7 +236,10 @@ func insertGenesisAccount(
 	pool, drepCredential []byte,
 	drepType uint64,
 ) error {
-	if _, err := db.ExecContext(ctx, `
+	if err := drepPowerFor(db).trackDRepPower(
+		ctx, db, []models.StakeCredentialRef{models.NewStakeCredentialRef(tag, stakeKey)},
+		func(ctx context.Context) error {
+			_, err := db.ExecContext(ctx, `
 INSERT INTO account (
     staking_key, pool, drep, reward, active, added_slot,
     credential_tag, drep_type, expiration_epoch, created_slot
@@ -235,11 +247,14 @@ INSERT INTO account (
 ON CONFLICT (credential_tag, staking_key) DO UPDATE SET
     pool = excluded.pool, drep = excluded.drep,
     drep_type = excluded.drep_type, active = TRUE`,
-		stakeKey,
-		nullBytes(pool),
-		nullBytes(drepCredential),
-		tag,
-		drepType,
+				stakeKey,
+				nullBytes(pool),
+				nullBytes(drepCredential),
+				tag,
+				drepType,
+			)
+			return err
+		},
 	); err != nil {
 		return err
 	}

@@ -17,11 +17,14 @@ package sqlstore
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"fmt"
+	"math"
 	"math/big"
 	"slices"
+	"strings"
 
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
@@ -48,13 +51,25 @@ func (s *Store) GetAccountStakeHistory(
 	if err != nil {
 		return nil, 0, err
 	}
-	const where = ` FROM reward_stake_input
+	// An epoch is held as full rows or as a delta set, never both, so the two
+	// branches never name one epoch twice.
+	const history = ` FROM (
+SELECT epoch, pool_key_hash, stake FROM reward_stake_input
 WHERE credential_tag = ? AND staking_key = ? AND registered = TRUE
-  AND epoch < ?`
-	args := []any{credentialTag, stakingKey, through}
+  AND epoch < ?
+UNION ALL
+SELECT m.epoch, s.pool_key_hash, s.stake FROM reward_stake_input_span s
+JOIN reward_stake_input_epoch m
+  ON m.epoch >= s.first_epoch AND m.epoch <= s.last_epoch
+WHERE s.credential_tag = ? AND s.staking_key = ? AND s.registered = TRUE
+  AND m.epoch < ?
+) h`
+	args := []any{
+		credentialTag, stakingKey, through, credentialTag, stakingKey, through,
+	}
 	var total int
 	if err := db.QueryRowContext(
-		ctx, "SELECT COUNT(*)"+where, args...,
+		ctx, "SELECT COUNT(*)"+history, args...,
 	).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("count account stake history: %w", err)
 	}
@@ -62,7 +77,7 @@ WHERE credential_tag = ? AND staking_key = ? AND registered = TRUE
 		return ret, 0, nil
 	}
 	query, queryArgs := addLimitOffset(
-		"SELECT epoch, pool_key_hash, stake"+where+
+		"SELECT epoch, pool_key_hash, stake"+history+
 			" ORDER BY epoch "+orderDirectionFromString(order),
 		args, limit, offset,
 	)
@@ -99,7 +114,11 @@ func (s *Store) GetEarliestRewardStakeInputEpoch(
 	}
 	var earliest sql.NullInt64
 	if err := db.QueryRowContext(
-		ctx, `SELECT MIN(epoch) FROM reward_stake_input`,
+		ctx, `SELECT MIN(epoch) FROM (
+SELECT MIN(epoch) AS epoch FROM reward_stake_input
+UNION ALL
+SELECT MIN(epoch) FROM reward_stake_input_epoch WHERE row_count > 0
+) e`,
 	).Scan(&earliest); err != nil {
 		return 0, false, fmt.Errorf(
 			"get earliest reward stake input epoch: %w",
@@ -184,40 +203,56 @@ WHERE reward.credential_tag = ? AND reward.credential = ?`
 	return ret, total, nil
 }
 
+// utxoPosition places an output on chain: its slot, its transaction's
+// position in the block, and its index among the transaction's outputs.
+type utxoPosition struct {
+	slot        uint64
+	blockIndex  uint32
+	outputIndex uint32
+}
+
+func (p utxoPosition) compare(o utxoPosition) int {
+	return cmp.Or(
+		cmp.Compare(p.slot, o.slot),
+		cmp.Compare(p.blockIndex, o.blockIndex),
+		cmp.Compare(p.outputIndex, o.outputIndex),
+	)
+}
+
 // accountAssetRows streams the native-asset holdings of a credential's UTxOs,
-// ordered by asset, and reports whether each UTxO has been spent. Only live
-// UTxOs are read when liveOnly is set. More than maxRows holdings, when
-// positive, fail with models.ErrAccountAggregateLimit. The cap applies to an
-// inner query so the ordering sorts at most maxRows+1 rows.
+// unordered, with each holding output's position and whether it has been
+// spent. Only live UTxOs are read when liveOnly is set. More than maxRows
+// holdings, when positive, fail with models.ErrAccountAggregateLimit.
 func accountAssetRows(
 	ctx context.Context,
 	db queryer,
 	credentialTag uint8,
 	stakingKey []byte,
 	liveOnly bool,
-	order string,
 	maxRows int,
-	visit func(policyID, name []byte, quantity *big.Int, spent bool) error,
+	visit func(
+		policyID, name []byte,
+		quantity *big.Int,
+		position utxoPosition,
+		spent bool,
+	) error,
 ) error {
-	query := `SELECT i.policy_id AS policy_id, i.name AS name,
-a.amount AS amount, u.deleted_slot AS deleted_slot
+	query := `SELECT i.policy_id, i.name, a.amount, u.created_slot,
+u.created_block_index, u.output_idx,
+CASE WHEN s.slot IS NULL THEN 0 ELSE 1 END
 FROM utxo u
 JOIN asset_holding a ON a.utxo_id = u.id
 JOIN asset_identity i ON i.id = a.asset_id
+LEFT JOIN utxo_spend s ON s.utxo_id = u.id
 WHERE u.credential_tag = ? AND u.staking_key_id = ` + credentialIDSubquery
 	if liveOnly {
-		query += " AND u.deleted_slot = 0"
+		query += " AND s.utxo_id IS NULL"
 	}
 	args := []any{credentialTag, stakingKey}
 	if maxRows > 0 {
-		// OFFSET prevents SQLite from flattening the capped subquery and
-		// sorting every matching holding before applying the limit.
-		query += " LIMIT ? OFFSET 0"
+		query += " LIMIT ?"
 		args = append(args, maxRows+1)
 	}
-	dir := orderDirectionFromString(order)
-	query = "SELECT policy_id, name, amount, deleted_slot FROM (" + query +
-		") capped ORDER BY policy_id " + dir + ", name " + dir
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
@@ -235,21 +270,36 @@ WHERE u.credential_tag = ? AND u.staking_key_id = ` + credentialIDSubquery
 		}
 		var policyID, name []byte
 		var amount string
-		var deletedSlot int64
-		if err := rows.Scan(&policyID, &name, &amount, &deletedSlot); err != nil {
+		var slot, blockIndex, outputIndex sql.NullInt64
+		var spent int64
+		if err := rows.Scan(
+			&policyID, &name, &amount, &slot, &blockIndex, &outputIndex,
+			&spent,
+		); err != nil {
 			return err
 		}
 		quantity, ok := new(big.Int).SetString(amount, 10)
 		if !ok {
 			return fmt.Errorf("decode asset amount %q", amount)
 		}
-		if err := visit(policyID, name, quantity, deletedSlot != 0); err != nil {
+		position := utxoPosition{
+			slot:        uint64(max(slot.Int64, 0)),
+			blockIndex:  uint32(min(max(blockIndex.Int64, 0), math.MaxUint32)),
+			outputIndex: uint32(min(max(outputIndex.Int64, 0), math.MaxUint32)),
+		}
+		if err := visit(
+			policyID, name, quantity, position, spent != 0,
+		); err != nil {
 			return err
 		}
 	}
 	return rows.Err()
 }
 
+// GetAccountAssetBalances sums the native assets of a credential's live
+// UTxOs, listed as db-sync's Blockfrost query lists them: ascending by the
+// earliest live output holding each asset, descending by the latest, with
+// ties in policy and name order either way.
 func (s *Store) GetAccountAssetBalances(
 	credentialTag uint8,
 	stakingKey []byte,
@@ -267,44 +317,46 @@ func (s *Store) GetAccountAssetBalances(
 	if err != nil {
 		return nil, 0, err
 	}
-	// The cursor is ordered by asset, so equal assets are adjacent and one
-	// pass folds them while holding only the requested page in memory.
-	var (
-		total   int
-		current *models.AssetQuantity
-	)
-	flush := func() {
-		if current == nil {
-			return
-		}
-		index := total
-		total++
-		if index >= offset && (limit <= 0 || len(ret) < limit) {
-			ret = append(ret, *current)
-		}
-		current = nil
+	type heldAsset struct {
+		quantity models.AssetQuantity
+		earliest utxoPosition
+		latest   utxoPosition
 	}
+	held := map[string]*heldAsset{}
 	err = accountAssetRows(
-		ctx, db, credentialTag, stakingKey, true, order, limits.MaxAssetRows,
-		func(policyID, name []byte, quantity *big.Int, _ bool) error {
-			if current != nil &&
-				bytes.Equal(current.PolicyID, policyID) &&
-				bytes.Equal(current.Name, name) {
-				current.Quantity.Add(current.Quantity, quantity)
+		ctx, db, credentialTag, stakingKey, true, limits.MaxAssetRows,
+		func(
+			policyID, name []byte,
+			quantity *big.Int,
+			position utxoPosition,
+			_ bool,
+		) error {
+			key := string(policyID) + "\x00" + string(name)
+			if asset, ok := held[key]; ok {
+				asset.quantity.Quantity.Add(asset.quantity.Quantity, quantity)
+				if position.compare(asset.earliest) < 0 {
+					asset.earliest = position
+				}
+				if position.compare(asset.latest) > 0 {
+					asset.latest = position
+				}
 				return nil
 			}
-			flush()
-			if limits.MaxAssets > 0 && total >= limits.MaxAssets {
+			if limits.MaxAssets > 0 && len(held) >= limits.MaxAssets {
 				return fmt.Errorf(
 					"more than %d distinct assets: %w",
 					limits.MaxAssets,
 					models.ErrAccountAggregateLimit,
 				)
 			}
-			current = &models.AssetQuantity{
-				PolicyID: policyID,
-				Name:     name,
-				Quantity: new(big.Int).Set(quantity),
+			held[key] = &heldAsset{
+				quantity: models.AssetQuantity{
+					PolicyID: policyID,
+					Name:     name,
+					Quantity: new(big.Int).Set(quantity),
+				},
+				earliest: position,
+				latest:   position,
 			}
 			return nil
 		},
@@ -312,7 +364,33 @@ func (s *Store) GetAccountAssetBalances(
 	if err != nil {
 		return nil, 0, fmt.Errorf("query account asset balances: %w", err)
 	}
-	flush()
+	assets := make([]*heldAsset, 0, len(held))
+	for _, asset := range held {
+		assets = append(assets, asset)
+	}
+	desc := strings.EqualFold(order, "desc")
+	slices.SortFunc(assets, func(a, b *heldAsset) int {
+		byPosition := a.earliest.compare(b.earliest)
+		if desc {
+			byPosition = b.latest.compare(a.latest)
+		}
+		return cmp.Or(
+			byPosition,
+			bytes.Compare(a.quantity.PolicyID, b.quantity.PolicyID),
+			bytes.Compare(a.quantity.Name, b.quantity.Name),
+		)
+	})
+	total := len(assets)
+	if offset >= total {
+		return ret, total, nil
+	}
+	assets = assets[max(offset, 0):]
+	if limit > 0 && limit < len(assets) {
+		assets = assets[:limit]
+	}
+	for _, asset := range assets {
+		ret = append(ret, asset.quantity)
+	}
 	return ret, total, nil
 }
 
@@ -335,7 +413,7 @@ func (s *Store) GetAccountAddressTotals(
 		query string
 	}{
 		{&ret.ReceivedLovelace, `SELECT amount FROM utxo WHERE credential_tag = ? AND staking_key_id = ` + credentialIDSubquery},
-		{&ret.SentLovelace, `SELECT amount FROM utxo WHERE credential_tag = ? AND staking_key_id = ` + credentialIDSubquery + ` AND deleted_slot <> 0`},
+		{&ret.SentLovelace, `SELECT utxo.amount FROM utxo` + utxoSpentJoin + ` WHERE utxo.credential_tag = ? AND utxo.staking_key_id = ` + credentialIDSubquery},
 	} {
 		value, err := sumSignedRowsBounded(
 			ctx,
@@ -374,8 +452,13 @@ func (s *Store) GetAccountAddressTotals(
 		return nil
 	}
 	err = accountAssetRows(
-		ctx, db, credentialTag, stakingKey, false, "asc", limits.MaxAssetRows,
-		func(policyID, name []byte, quantity *big.Int, spent bool) error {
+		ctx, db, credentialTag, stakingKey, false, limits.MaxAssetRows,
+		func(
+			policyID, name []byte,
+			quantity *big.Int,
+			_ utxoPosition,
+			spent bool,
+		) error {
 			if err := add(received, policyID, name, quantity); err != nil {
 				return err
 			}
@@ -392,9 +475,8 @@ func (s *Store) GetAccountAddressTotals(
 	ret.SentAssets = sortedAssetQuantities(sent)
 	// Each output the lovelace sums admitted is created by one transaction
 	// and spent by at most one, so twice MaxUtxos covers those. A transaction
-	// that only names an output as a reference or unspent collateral input is
-	// recorded too and can push the count past it; that is refused, not
-	// counted.
+	// that only names an output as an unspent collateral input is recorded
+	// too and can push the count past it; that is refused, not counted.
 	maxTxs := 2 * limits.MaxUtxos
 	countLimit := 0
 	if maxTxs > 0 {

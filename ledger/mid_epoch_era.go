@@ -191,7 +191,8 @@ func (ls *LedgerState) applyMidEpochEraSwitch(
 	hardForkSlot := epoch.StartSlot - (epoch.EpochId-transitionEpoch.EpochId)*
 		uint64(epoch.LengthInSlots)
 
-	ls.fenceRewardPrecompute()
+	finishRewardPrecomputeBoundary := ls.beginRewardPrecomputeBoundary()
+	defer finishRewardPrecomputeBoundary()
 	finishValidationTransition := ls.beginTxValidationTransition()
 	var (
 		results []*EraTransitionResult
@@ -246,6 +247,7 @@ func (ls *LedgerState) applyMidEpochEraSwitch(
 	ls.publishSnapshotsLocked()
 	ls.Unlock()
 	finishValidationTransition()
+	finishRewardPrecomputeBoundary()
 
 	if ls.config.EventBus != nil {
 		oldVer, _ := GetProtocolVersion(pparams)

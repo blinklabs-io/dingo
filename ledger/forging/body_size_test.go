@@ -22,6 +22,27 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestDijkstraBodySizeMatchesEncoding(t *testing.T) {
+	t.Parallel()
+	largeTx, err := cbor.Encode(make([]byte, 100))
+	require.NoError(t, err)
+	emptyBody, err := encodeDijkstraBlockBodyCbor(nil, nil)
+	require.NoError(t, err)
+	size := uint64(len(emptyBody))
+	transactions := make([]cbor.RawMessage, 0, 257)
+	values := []cbor.RawMessage{nil, {0x00}, largeTx}
+	for count := range 257 {
+		transaction := values[count%len(values)]
+		size = dijkstraBodySizeWithTransaction(
+			size, len(transactions), transaction,
+		)
+		transactions = append(transactions, transaction)
+		body, encodeErr := encodeDijkstraBlockBodyCbor(transactions, nil)
+		require.NoError(t, encodeErr)
+		require.Equalf(t, uint64(len(body)), size, "transaction count %d", count+1)
+	}
+}
+
 func TestSegmentedBodySizeSparseMetadata(t *testing.T) {
 	for _, count := range []int{0, 23, 24, 25, 255, 256, 257} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {
@@ -39,7 +60,7 @@ func TestSegmentedBodySizeSparseMetadata(t *testing.T) {
 				if index == count-1 {
 					metadata = parts[3]
 				}
-				size = size.withTransaction(parts[0], parts[1], metadata)
+				size = size.withTransaction(parts[0], parts[1], metadata, true)
 			}
 			require.Equal(t, bodyBudgetEncodedSize(t, eraConway, transactions),
 				size.size(eraConway))
@@ -55,7 +76,7 @@ func TestSegmentedBodySizeCandidateDoesNotAllocate(t *testing.T) {
 	allocations := testing.AllocsPerRun(100, func() {
 		size = segmentedBodySize{}
 		for range 1024 {
-			size = size.withTransaction(body, witnesses, metadata)
+			size = size.withTransaction(body, witnesses, metadata, true)
 		}
 	})
 	require.Equal(t, float64(0), allocations)
@@ -72,7 +93,7 @@ func BenchmarkSegmentedBodySize(b *testing.B) {
 			for b.Loop() {
 				var size segmentedBodySize
 				for range count {
-					size = size.withTransaction(body, witnesses, metadata)
+					size = size.withTransaction(body, witnesses, metadata, true)
 					if size.size(eraConway) == 0 {
 						b.Fatal("empty candidate size")
 					}

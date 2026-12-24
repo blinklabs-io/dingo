@@ -20,9 +20,11 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/plugin/immutable/chunkfile"
+	"github.com/blinklabs-io/dingo/internal/config"
 	"github.com/blinklabs-io/dingo/internal/plugins"
 	hostplugin "github.com/blinklabs-io/dingo/plugin"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 )
 
 func TestNewHostRegistersBuiltInImmutableProvider(t *testing.T) {
@@ -62,4 +64,34 @@ func TestResolveStorageProvidesImmutableDB(t *testing.T) {
 	t.Cleanup(func() { _ = host.Stop(context.Background()) })
 	require.NotNil(t, stores.Immutable)
 	require.Equal(t, filepath.Join(dir, "immutable"), stores.Immutable.Dir())
+}
+
+// An invalid provider value from YAML must reach the local provider's resolver.
+func TestResolveStorageReadsImmutableCompression(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	cfg := &config.Config{}
+	require.NoError(t, yaml.Unmarshal([]byte(`
+plugins:
+  storage:
+    blob:
+      provider: badger
+      config:
+        valueLogFileSize: 16777216
+        memTableSize: 4194304
+        valueThreshold: 1024
+        blockCacheSize: 1048576
+        indexCacheSize: 1048576
+    immutable:
+      config:
+        compression: invalid
+`), cfg))
+	host, err := plugins.NewHost()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = host.Stop(context.Background()) })
+	_, err = plugins.ResolveStorage(
+		context.Background(), host, plugins.ConfiguredStorageSelections(cfg),
+		plugins.StorageDependencies{DataDir: dir, StorageMode: "core"},
+	)
+	require.ErrorContains(t, err, "invalid ImmutableDB compression")
 }

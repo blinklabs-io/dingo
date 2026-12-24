@@ -23,11 +23,24 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/internal/sqlitebulk"
 )
 
 const sqlitePragmaRestoreTimeout = 5 * time.Second
 
+// LockTableName is the MySQL table holding the secret the migration lock name
+// derives from. It is migration bookkeeping, not schema: the runner does not
+// count it as a user table, and backup, restore and consensus copy ignore it.
+const LockTableName = "dingo_migration_lock"
+
 type Runner struct {
+	// AfterBackfillCommit runs with the reserved connection idle, after data and
+	// cursor commit together, between batches only: the final batch is followed
+	// by the contract phase, so maintenance there could only fail a finished
+	// backfill. It must not borrow DB's reserved connection.
+	// An error stops the run with that batch already durably resumable.
+	AfterBackfillCommit func(context.Context) error
 	// BeforeUpgrade checks startup prerequisites under the migration lock,
 	// after compatibility validation and before any schema or state writes.
 	BeforeUpgrade func(context.Context, *sql.Conn) error
@@ -135,16 +148,22 @@ func (r *Runner) Run(ctx context.Context) (runErr error) {
 		"target_migrations", len(r.Registry),
 	)
 
-	for _, migration := range r.Registry {
-		migrationState, exists := states[migration.Version]
-		if exists && migrationState.phase == PhaseComplete {
-			continue
+	applyPending := func() error {
+		for _, migration := range r.Registry {
+			migrationState, exists := states[migration.Version]
+			if exists && migrationState.phase == PhaseComplete {
+				continue
+			}
+			if err := r.runMigration(ctx, conn, migration, migrationState, exists); err != nil {
+				return err
+			}
 		}
-		if err := r.runMigration(ctx, conn, migration, migrationState, exists); err != nil {
-			return err
-		}
+		return nil
 	}
-	return nil
+	if r.Dialect == "sqlite" && completed < len(r.Registry) {
+		return sqlitebulk.Run(ctx, conn, applyPending)
+	}
+	return applyPending()
 }
 
 func (r *Runner) runMigration(
@@ -340,6 +359,11 @@ func (r *Runner) runBackfill(
 			return cursor, err
 		}
 		cursor = result.Cursor
+		if r.AfterBackfillCommit != nil && !result.Done {
+			if err := r.AfterBackfillCommit(ctx); err != nil {
+				return cursor, fmt.Errorf("after backfill commit: %w", err)
+			}
+		}
 		r.Logger.Info(
 			"metadata migration backfill batch",
 			"version", migration.Version,
@@ -425,6 +449,7 @@ func (r *Runner) hasUserTables(
 	conn *sql.Conn,
 ) (bool, error) {
 	var query string
+	var args []any
 	switch r.Dialect {
 	case "sqlite":
 		query = "SELECT 1 FROM sqlite_master WHERE type = 'table' " +
@@ -435,12 +460,13 @@ func (r *Runner) hasUserTables(
 			"AND table_name <> 'schema_migrations' LIMIT 1"
 	case "mysql":
 		query = "SELECT 1 FROM information_schema.tables " +
-			"WHERE table_schema = DATABASE() AND table_name <> 'schema_migrations' LIMIT 1"
+			"WHERE table_schema = DATABASE() AND table_name NOT IN (?, ?) LIMIT 1"
+		args = []any{"schema_migrations", LockTableName}
 	default:
 		return false, fmt.Errorf("unsupported metadata dialect %q", r.Dialect)
 	}
 	var found int
-	err := conn.QueryRowContext(ctx, query).Scan(&found)
+	err := conn.QueryRowContext(ctx, query, args...).Scan(&found)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -1220,7 +1246,43 @@ WHERE table_schema = DATABASE() AND table_name = ? AND index_name = ?`,
 		).Scan(&present)
 		return errors.Is(queryErr, sql.ErrNoRows)
 	}
+	if table, name, ok := parseMySQLDropForeignKeyStatement(statement); ok {
+		var present sql.NullString
+		queryErr := conn.QueryRowContext(
+			ctx,
+			`SELECT constraint_name FROM information_schema.table_constraints
+WHERE table_schema = DATABASE() AND table_name = ? AND constraint_name = ?
+  AND constraint_type = 'FOREIGN KEY'`,
+			table,
+			name,
+		).Scan(&present)
+		return errors.Is(queryErr, sql.ErrNoRows)
+	}
 	return false
+}
+
+// parseMySQLDropForeignKeyStatement extracts the table and constraint named
+// by an "ALTER TABLE <table> DROP FOREIGN KEY <name>" statement.
+func parseMySQLDropForeignKeyStatement(
+	statement string,
+) (string, string, bool) {
+	fields := strings.Fields(
+		strings.TrimSuffix(strings.TrimSpace(statement), ";"),
+	)
+	if len(fields) != 7 ||
+		!strings.EqualFold(fields[0], "ALTER") ||
+		!strings.EqualFold(fields[1], "TABLE") ||
+		!strings.EqualFold(fields[3], "DROP") ||
+		!strings.EqualFold(fields[4], "FOREIGN") ||
+		!strings.EqualFold(fields[5], "KEY") {
+		return "", "", false
+	}
+	table := strings.Trim(fields[2], "`\"")
+	name := strings.Trim(fields[6], "`\"")
+	if table == "" || name == "" {
+		return "", "", false
+	}
+	return table, name, true
 }
 
 func boundedCursor(cursor string) string {

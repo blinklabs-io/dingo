@@ -27,6 +27,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/internal/config"
@@ -229,12 +230,13 @@ func TestServeMithrilServesSnapshotsUntilCancelled(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- serveMithril(ctx, srv, ln, false, "", "") }()
 
+	client := testutil.NewHTTPClient(t)
 	req, err := http.NewRequestWithContext(
 		t.Context(), http.MethodGet,
 		"http://"+ln.Addr().String()+"/artifact/cardano-database", nil,
 	)
 	require.NoError(t, err)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	require.NoError(t, err)
 	body, err := io.ReadAll(resp.Body)
 	require.NoError(t, resp.Body.Close())
@@ -254,7 +256,7 @@ func TestServeMithrilServesSnapshotsUntilCancelled(t *testing.T) {
 		"http://"+ln.Addr().String()+"/artifact/cardano-database", nil,
 	)
 	require.NoError(t, err)
-	resp, err = http.DefaultClient.Do(req)
+	resp, err = client.Do(req)
 	if err == nil {
 		_ = resp.Body.Close()
 	}
@@ -327,6 +329,8 @@ func aggregatorTestConfig(t *testing.T) *config.Config {
 		[]byte("aggregator-test-operator-token-0123456789\n"),
 		0o600,
 	))
+	stakeFile := filepath.Join(dir, "stake.json")
+	require.NoError(t, os.WriteFile(stakeFile, []byte(`{"pool1":{"stake":100,"verification_key":"`+strings.Repeat("ab", 96)+`"}}`), 0o600))
 	cfg.Mithril.Server.Aggregator = config.MithrilAggregatorConfig{
 		Enabled:               true,
 		Epoch:                 10,
@@ -334,6 +338,7 @@ func aggregatorTestConfig(t *testing.T) *config.Config {
 		M:                     40,
 		PhiF:                  0.5,
 		GenesisSigningKeyFile: keyFile,
+		StakeDistributionFile: stakeFile,
 		OperatorTokenFile:     tokenFile,
 	}
 	return cfg
@@ -376,4 +381,49 @@ func TestNewMithrilServerRejectsUnusableAggregatorKey(t *testing.T) {
 	))
 	_, err = newMithrilServer(t.Context(), malformed, discardLogger)
 	assert.Error(t, err)
+}
+
+func TestSumMithrilStake(t *testing.T) {
+	t.Parallel()
+
+	total, err := sumMithrilStake(map[string]mithril.TrustedSigner{
+		"a": {Stake: 5}, "b": {Stake: 7},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, uint64(12), total)
+
+	total, err = sumMithrilStake(map[string]mithril.TrustedSigner{
+		"a": {Stake: ^uint64(0) - 1}, "b": {Stake: 1},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, ^uint64(0), total)
+
+	_, err = sumMithrilStake(map[string]mithril.TrustedSigner{
+		"a": {Stake: ^uint64(0)}, "b": {Stake: 1},
+	})
+	assert.ErrorContains(t, err, "overflows")
+}
+
+func TestNewMithrilServerRejectsOverflowingStakeDistribution(t *testing.T) {
+	t.Parallel()
+
+	cfg := aggregatorTestConfig(t)
+	vk := strings.Repeat("ab", 96)
+	require.NoError(t, os.WriteFile(
+		cfg.Mithril.Server.Aggregator.StakeDistributionFile,
+		[]byte(`{"pool1":{"stake":18446744073709551615,"verification_key":"`+vk+
+			`"},"pool2":{"stake":1,"verification_key":"`+vk+`"}}`),
+		0o600,
+	))
+	_, err := newMithrilServer(t.Context(), cfg, discardLogger)
+	assert.ErrorContains(t, err, "overflows")
+}
+
+func TestNewMithrilServerRejectsInvalidCloseStakeFraction(t *testing.T) {
+	t.Parallel()
+
+	cfg := aggregatorTestConfig(t)
+	cfg.Mithril.Server.Aggregator.CloseStakeFraction = 2
+	_, err := newMithrilServer(t.Context(), cfg, discardLogger)
+	assert.ErrorContains(t, err, "close stake fraction")
 }

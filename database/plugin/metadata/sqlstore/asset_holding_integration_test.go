@@ -20,12 +20,11 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
-	"fmt"
 	"os"
 	"testing"
-	"time"
 
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/stretchr/testify/require"
 )
@@ -34,7 +33,7 @@ import (
 // engine, migrated through the whole registry.
 func newAssetIntegrationStore(t *testing.T, engine string) *Store {
 	t.Helper()
-	name := fmt.Sprintf("assets_%d", time.Now().UnixNano())
+	name := testutil.UniqueName("assets")
 	var (
 		driver, dsn string
 		dialect     Dialect
@@ -173,8 +172,8 @@ INSERT INTO transaction (id, hash) VALUES (?, ?)`),
 			id, bytes.Repeat([]byte{byte(id)}, 32))
 		require.NoError(t, err)
 		_, err = store.writeDB.Exec(store.dialect.Rebind(`
-INSERT INTO utxo (id, tx_id, output_idx, added_slot, deleted_slot, amount)
-VALUES (?, ?, 0, 1, 0, '1')`), id, id)
+INSERT INTO utxo (id, tx_id, output_idx, added_slot, amount)
+VALUES (?, ?, 0, 1, '1')`), id, id)
 		require.NoError(t, err)
 	}
 	write := func(writer int) error {

@@ -24,6 +24,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -33,6 +34,37 @@ import (
 // blsKeyMinProtocolMajor is the protocol version from which the ledger
 // encodes a pool's registered BLS voting key in StakePoolParams.
 const blsKeyMinProtocolMajor = 12
+
+// setTagMinProtocolMajor is the protocol version from which the ledger writes
+// a set with the tag 258. Below it the ledger decodes a set as a plain array
+// and refuses the tag.
+const setTagMinProtocolMajor = 9
+
+// poolParamsEncodingAt derives, from the era of the ledger state a query at at
+// reads, how the ledger writes StakePoolParams and StakePoolState: whether
+// their sets (the owners and the delegators) carry the set tag and whether the
+// BLS voting key is present. The reference encodes by the era the state is in,
+// at the era's lowest protocol version, so the protocol parameters stored for
+// the epoch, which may be missing or unreadable, play no part. A query that
+// passed the era check uses the era the check accepted, so an era transition
+// after the check cannot change the encoding; a handler called without the
+// check reads the era itself.
+func (ls *LedgerState) poolParamsEncodingAt(
+	ctx context.Context,
+	at QueryPoint,
+	txn ledgerdb.Txn,
+) (tagSets bool, includeBlsKey bool, err error) {
+	era, checked := ctx.Value(queryEraKey{}).(*eras.EraDesc)
+	if !checked {
+		era, err = ls.queryLedgerEra(ctx, at, txn)
+		if err != nil {
+			return false, false, err
+		}
+	}
+	return era.MinMajorVersion >= setTagMinProtocolMajor,
+		era.MinMajorVersion >= blsKeyMinProtocolMajor,
+		nil
+}
 
 // stakePoolParams is the ledger's StakePoolParams record. The owners are in
 // ascending order, a tag-258 set from protocol version 9 and a plain array
@@ -126,11 +158,13 @@ func rewardAccountAddress(
 }
 
 // stakePoolParamsFromRegistration builds the ledger's StakePoolParams from a
-// stored registration row. includeBlsKey splices in the registered BLS voting
-// key, which the ledger only encodes from protocol version 12.
+// stored registration row. tagOwners writes the owners as a tagged set.
+// includeBlsKey splices in the registered BLS voting key, which the ledger
+// only encodes from protocol version 12.
 func stakePoolParamsFromRegistration(
 	reg *models.PoolRegistration,
 	networkID uint8,
+	tagOwners bool,
 	includeBlsKey bool,
 ) (stakePoolParams, error) {
 	cert, err := poolRegistrationCertificate(&models.Pool{
@@ -164,7 +198,7 @@ func stakePoolParamsFromRegistration(
 			err,
 		)
 	}
-	return newStakePoolParams(cert, rewardAccount, true), nil
+	return newStakePoolParams(cert, rewardAccount, tagOwners), nil
 }
 
 // queryShelleyStakePoolParams answers GetStakePoolParams: the parameters in
@@ -175,8 +209,8 @@ func stakePoolParamsFromRegistration(
 // map.
 //
 // A pinned at answers for that block: its epoch, the registrations added at
-// or before it, and the protocol version of its epoch. A point no epoch
-// record covers fails with ErrHistoricalStateUnavailable. An unpinned query
+// or before it, and the era of its epoch. A point no epoch record covers
+// fails with ErrHistoricalStateUnavailable. An unpinned query
 // through a held query view answers for the tip and epoch the view froze, and
 // one without a view answers from the live epoch and tip.
 func (ls *LedgerState) queryShelleyStakePoolParams(
@@ -185,15 +219,32 @@ func (ls *LedgerState) queryShelleyStakePoolParams(
 	at QueryPoint,
 	txn ledgerdb.Txn,
 ) (any, error) {
+	return ls.stakePoolParams(ctx, poolIds, at, txn, txn != nil)
+}
+
+// stakePoolParams answers GetStakePoolParams in txn. held says whether txn is
+// a held query view's; one a direct query opened itself answers, as one
+// without a transaction does, from the live epoch and tip.
+func (ls *LedgerState) stakePoolParams(
+	ctx context.Context,
+	poolIds []ledger.PoolId,
+	at QueryPoint,
+	txn ledgerdb.Txn,
+	held bool,
+) (any, error) {
 	result := make(map[ledger.PoolId]stakePoolParams, len(poolIds))
 	if len(poolIds) == 0 {
 		return []any{result}, nil
 	}
+	// The era is the one the dispatcher checked the query in.
+	tagSets, includeBlsKey, err := ls.poolParamsEncodingAt(ctx, at, txn)
+	if err != nil {
+		return nil, err
+	}
 	consensus, live := ls.loadStateSnapshots()
 	epoch := consensus.currentEpoch
 	tipSlot := live.currentTip.Point.Slot
-	var epochRow *models.Epoch
-	if at.pinned() || txn != nil {
+	if at.pinned() || held {
 		// A pinned point, or a held view's snapshot, answers for its own
 		// tip and the epoch containing it rather than the live ones.
 		var release func()
@@ -208,26 +259,18 @@ func (ls *LedgerState) queryShelleyStakePoolParams(
 		} else if at.pinned() {
 			return nil, errEpochNotResolved(at)
 		}
-		epochRow = row
 		tipSlot = tip.Point.Slot
 	} else {
-		txn = ls.ledgerDB().Begin(ctx, false)
-		defer txn.Release()
-	}
-	pparams, err := ls.snapshotProtocolParameters(consensus, epochRow, txn)
-	if err != nil {
-		return nil, err
+		var release func()
+		txn, release = ls.readTxn(ctx, txn)
+		defer release()
 	}
 	networkID := uint8(ls.NewView(txn).NetworkId()) // #nosec G115 -- 0 or 1
-	includeBlsKey := false
-	if pv, err := GetProtocolVersion(pparams); err == nil {
-		includeBlsKey = pv.Major >= blsKeyMinProtocolMajor
-	}
 	keyHashes := make([]lcommon.PoolKeyHash, 0, len(poolIds))
 	for _, poolId := range poolIds {
 		keyHashes = append(keyHashes, lcommon.PoolKeyHash(poolId))
 	}
-	regs, err := ls.ledgerDB().GetPoolRegistrationsEffectiveForEpoch(
+	regs, err := ls.ledgerDB().GetPoolRegistrationsAppliedEffectiveForEpoch(
 		keyHashes,
 		epoch.StartSlot,
 		epoch.EpochId,
@@ -242,6 +285,7 @@ func (ls *LedgerState) queryShelleyStakePoolParams(
 		params, err := stakePoolParamsFromRegistration(
 			reg,
 			networkID,
+			tagSets,
 			includeBlsKey,
 		)
 		if err != nil {

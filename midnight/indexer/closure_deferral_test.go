@@ -73,7 +73,7 @@ func newClosureDeferralFixture(
 	)
 	cfg := registrationRebuildConfig(store)
 	cfg.FatalErrorFunc = func(err error) { f.fatal.Store(&err) }
-	cfg.closureRetryInterval = retryInterval
+	cfg.retryInterval = retryInterval
 	cfg.BlockTransactions = func(
 		_ context.Context,
 		block models.Block,

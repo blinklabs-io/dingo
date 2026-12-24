@@ -44,11 +44,6 @@ const (
 	maxFeedRetryInterval = 2 * time.Second
 )
 
-type feedTimer struct {
-	wake <-chan time.Time
-	stop func()
-}
-
 type inboundEventSubscriber interface {
 	SubscribeFuncWithBufferPolicy(
 		event.EventType,
@@ -56,14 +51,6 @@ type inboundEventSubscriber interface {
 		event.SubscriberBackpressurePolicy,
 		event.EventHandlerFunc,
 	) event.EventSubscriberId
-}
-
-func newFeedTimer(wait time.Duration) feedTimer {
-	timer := time.NewTimer(wait)
-	return feedTimer{
-		wake: timer.C,
-		stop: func() { timer.Stop() },
-	}
 }
 
 // Reason labels for dingo_dmq_validation_failures_total, one per CIP-0137
@@ -88,8 +75,6 @@ var ErrChainStateUnavailable = errors.New("dmq: chain state unavailable")
 
 // StackConfig configures a Stack.
 type StackConfig struct {
-	// Now supplies the clock shared by admission, feeding, and pool expiry.
-	Now          func() time.Time
 	Logger       *slog.Logger
 	PromRegistry prometheus.Registerer
 	// NetworkMagic is the DMQ topic's network magic, used for the local
@@ -114,9 +99,8 @@ type StackConfig struct {
 	// they cannot answer, so the failure is not reported as invalid.
 	Authenticator *ocommon.MessageAuthenticator
 	// CurrentKESPeriod returns the KES period for the confirmed wall-clock
-	// slot. When set, a message is rejected if it claims a future period or
-	// its operational certificate's KES window does not cover the current
-	// period.
+	// slot. When set, a message whose operational certificate's KES window
+	// has ended by the current period is refused as expired.
 	CurrentKESPeriod func() (uint64, error)
 	// MaxKESEvolutions is the number of KES periods an operational
 	// certificate is valid for. Zero uses the Cardano mainnet value.
@@ -177,14 +161,10 @@ type Stack struct {
 	mu         sync.Mutex // guards feeders
 	feeders    map[ouroboros.ConnectionId]context.CancelFunc
 	inboundSub event.EventSubscriberId
-	feedTimer  func(time.Duration) feedTimer
 }
 
 // NewStack builds a Stack. Call Start to open its socket.
 func NewStack(cfg StackConfig) (*Stack, error) {
-	if cfg.Now == nil {
-		cfg.Now = time.Now
-	}
 	if cfg.Authenticator == nil {
 		return nil, errors.New("dmq: stack requires a message authenticator")
 	}
@@ -235,7 +215,6 @@ func NewStack(cfg StackConfig) (*Stack, error) {
 		cfg:    cfg,
 		logger: logger,
 		pool: NewMessageMempool(Config{
-			Now:          cfg.Now,
 			Capacity:     cfg.MaxMempoolBytes,
 			PromRegistry: cfg.PromRegistry,
 			ConstLabels:  labels,
@@ -277,7 +256,6 @@ func NewStack(cfg StackConfig) (*Stack, error) {
 		peers:        make(map[*PeerConn]struct{}),
 		peerTune:     defaultPeerTuning(),
 		feeders:      make(map[ouroboros.ConnectionId]context.CancelFunc),
-		feedTimer:    newFeedTimer,
 	}
 	for _, reason := range []string{
 		reasonInvalid, reasonAlreadyReceived, reasonExpired, reasonOther,
@@ -467,7 +445,7 @@ func (s *Stack) precheck(
 	if err := checkMessageShape(msg); err != nil {
 		return ocommon.InvalidReason{Message: err.Error()}
 	}
-	if !msg.IsValidAt(s.cfg.Now()) {
+	if !msg.IsValidAt(time.Now()) {
 		return ocommon.ExpiredReason{}
 	}
 	if kesPeriod != nil {
@@ -475,22 +453,18 @@ func (s *Stack) precheck(
 		if err != nil {
 			return ocommon.OtherReason{Message: err.Error()}
 		}
-		if msg.Payload.KESPeriod > current {
-			return ocommon.InvalidReason{
-				Message: "message claims a future KES period",
-			}
-		}
-		// The authenticator checks the window against the period the message
-		// claims, which an expired certificate's key can still sign for.
+		// The authenticator checks the claimed period only against the
+		// certificate's window, as dmq-node does, so a key whose certificate
+		// has run out can still sign for a period inside it. dmq-node relays
+		// such a message, so refusing it as invalid would end the connection
+		// to a conforming peer; expired drops it and keeps the peer.
 		certPeriod := msg.OperationalCertificate.KESPeriod
 		if certPeriod <= current &&
 			current-certPeriod >= s.cfg.MaxKESEvolutions {
-			return ocommon.InvalidReason{
-				Message: "operational certificate KES window has ended",
-			}
+			return ocommon.ExpiredReason{}
 		}
 	}
-	if err := s.ttl.ValidateMessageTTLAt(msg, s.cfg.Now()); err != nil {
+	if err := s.ttl.ValidateMessageTTLAt(msg, time.Now()); err != nil {
 		return ocommon.InvalidReason{Message: err.Error()}
 	}
 	return nil
@@ -621,7 +595,7 @@ func (s *Stack) feed(
 				}
 				pending = &msg
 			}
-			if !pending.IsValidAt(s.cfg.Now()) {
+			if !pending.IsValidAt(time.Now()) {
 				pending = nil
 				continue
 			}
@@ -644,15 +618,15 @@ func (s *Stack) feed(
 		if pending == nil {
 			wake = added
 		}
-		timer := s.feedTimer(wait)
+		timer := time.NewTimer(wait)
 		select {
 		case <-wake:
-		case <-timer.wake:
+		case <-timer.C:
 			wait = min(2*wait, maxFeedRetryInterval)
 		case <-ctx.Done():
-			timer.stop()
+			timer.Stop()
 			return
 		}
-		timer.stop()
+		timer.Stop()
 	}
 }

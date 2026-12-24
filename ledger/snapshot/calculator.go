@@ -64,6 +64,38 @@ type StakeDistribution struct {
 	// to a check that compares the pool rows against it, because both sides
 	// are short by the same amount.
 	TotalActiveStake uint64
+
+	// Incremental is set when StakeInputs lists only the credentials the
+	// capture re-read, not every credential; see IncrementalStakeInputs.
+	Incremental *IncrementalStakeInputs
+	// liveSnapPoint marks a distribution read from the live rows at the SNAP
+	// point, the only read whose stored inputs can serve as the base of the
+	// next incremental capture.
+	liveSnapPoint bool
+	// pointerRefs lists the credentials whose stake included pointer stake,
+	// which changes with no write to their live rows.
+	pointerRefs []models.StakeCredentialRef
+	// fullReason says why a snap-point read covered every credential.
+	fullReason string
+}
+
+// IncrementalStakeInputs describes a distribution whose PoolStakes,
+// DelegatorCount and totals cover every credential but whose StakeInputs hold
+// only the stake inputs of Candidates: the credentials whose input may differ
+// from the one stored for BaseEpoch. Every other credential keeps the stored
+// input.
+type IncrementalStakeInputs struct {
+	BaseEpoch  uint64
+	Candidates []models.StakeCredentialRef
+	// Owners lists the credentials of the pool owners, whose stored inputs
+	// the owner flag can change without a write to their live rows. It is
+	// set while the reward inputs are built.
+	Owners []models.StakeCredentialRef
+	// RewardStakes and RewardDelegators are the reward-input view of each
+	// pool: its stake and the number of its credentials holding a positive
+	// stake, for the pools that have any.
+	RewardStakes     map[lcommon.PoolKeyHash]uint64
+	RewardDelegators map[lcommon.PoolKeyHash]uint64
 }
 
 // stakeFetchPools returns the pool set a snapshot's stake must be fetched for:
@@ -116,63 +148,9 @@ type StakeInput struct {
 	Registered    bool
 }
 
-// CalculateStakeDistribution calculates the stake distribution at a given slot.
-// Pool selection and stake totals are both slot-aware. Reward input rows are
-// only available from the live epoch-boundary path, so this public historical
-// query returns pool totals and delegator counts without per-credential inputs.
-func (c *Calculator) CalculateStakeDistribution(
-	ctx context.Context,
-	slot uint64,
-) (dist *StakeDistribution, err error) {
-	// Read-only transaction so the entire calculation observes a
-	// consistent database snapshot.
-	txn := c.db.Begin(ctx, false)
-	defer func() {
-		if commitErr := txn.Commit(); commitErr != nil {
-			if err != nil {
-				// Calculation failed; join cleanup error for diagnostics.
-				c.logger.Warn(
-					"read-only transaction cleanup failed after calculation error",
-					"cleanup_error",
-					commitErr,
-					"calculation_error",
-					err,
-				)
-				err = errors.Join(err, commitErr)
-			} else {
-				// Calculation succeeded but cleanup failed; surface it.
-				c.logger.Warn(
-					"read-only transaction cleanup failed",
-					"error", commitErr,
-				)
-				err = commitErr
-			}
-		}
-	}()
-
-	// Public historical query path: the CIP-0163 inactivity gate is a
-	// consensus concern applied only by the snapshot manager, which supplies a
-	// nonzero expiryEpoch. This query keeps expiryEpoch == 0 (gate off), and
-	// boundarySlot == 0 so it stays a plain "stake at slot" reconstruction with
-	// no epoch-boundary reward semantics.
-	dist, err = c.calculateHistoricalStakeDistributionInTxn(
-		ctx,
-		txn,
-		slot,
-		0,
-		0,
-		0,
-		nil,
-	)
-	return dist, err
-}
-
-// CalculateStakeDistributionInTxn is CalculateStakeDistribution for a caller
-// that already holds an open transaction and needs this calculation to
-// observe the exact same database snapshot as the rest of its own work,
-// rather than whatever is current when a fresh transaction is opened here.
-// Same plain "stake at slot" semantics: no epoch-boundary reward inputs, no
-// CIP-0163 inactivity gate.
+// CalculateStakeDistributionInTxn reconstructs pool totals and delegator
+// counts at slot using the caller's transaction. It reports historical stake
+// without epoch-boundary reward inputs or the CIP-0163 inactivity gate.
 func (c *Calculator) CalculateStakeDistributionInTxn(
 	ctx context.Context,
 	txn ledgerdb.Txn,
@@ -239,8 +217,19 @@ func (c *Calculator) calculateStakeDistributionInTxn(
 	boundarySlot uint64,
 	expiryEpoch uint64,
 ) (*StakeDistribution, error) {
-	dist, err := c.calculateLiveStakeDistributionInTxn(
-		ctx, txn, slot, boundarySlot, expiryEpoch,
+	return c.calculateStakeDistributionForEraInTxn(
+		ctx, txn, slot, boundarySlot, expiryEpoch, nil,
+	)
+}
+
+func (c *Calculator) calculateStakeDistributionForEraInTxn(
+	ctx context.Context,
+	txn ledgerdb.Txn,
+	slot, boundarySlot, expiryEpoch uint64,
+	incomingEraID *uint,
+) (*StakeDistribution, error) {
+	dist, err := c.calculateAdjustedLiveStakeDistributionInTxn(
+		ctx, txn, slot, boundarySlot, expiryEpoch, incomingEraID, nil,
 	)
 	if err != nil {
 		return nil, err
@@ -336,18 +325,6 @@ func (c *Calculator) calculateHistoricalBoundaryStakeDistributionInTxn(
 	return dist, nil
 }
 
-func (c *Calculator) calculateLiveStakeDistributionInTxn(
-	ctx context.Context,
-	txn ledgerdb.Txn,
-	slot uint64,
-	boundarySlot uint64,
-	expiryEpoch uint64,
-) (*StakeDistribution, error) {
-	return c.calculateAdjustedLiveStakeDistributionInTxn(
-		ctx, txn, slot, boundarySlot, expiryEpoch, nil,
-	)
-}
-
 // calculateAdjustedLiveStakeDistributionInTxn is the live SNAP-point read
 // with adjust applied to the per-credential rows before they are summed.
 func (c *Calculator) calculateAdjustedLiveStakeDistributionInTxn(
@@ -356,6 +333,7 @@ func (c *Calculator) calculateAdjustedLiveStakeDistributionInTxn(
 	slot uint64,
 	boundarySlot uint64,
 	expiryEpoch uint64,
+	incomingEraID *uint,
 	adjust func(
 		[]*models.RewardStakeInput,
 	) ([]*models.RewardStakeInput, error),
@@ -402,21 +380,24 @@ func (c *Calculator) calculateAdjustedLiveStakeDistributionInTxn(
 	if err != nil {
 		return nil, fmt.Errorf("get live stake inputs: %w", err)
 	}
-	// reward_live_stake never carries pointer-derived UTxO stake (see
-	// database/plugin/metadata/sqlstore/pointer_stake.go): a registration or
-	// de-registration anywhere can change which credential an existing
-	// pointer output belongs to, which an incrementally maintained aggregate
-	// keyed on (credential_tag, staking_key) cannot express without reacting
-	// to every certificate event out of band. Add it back from the same
-	// slot-evaluated resolution the historical fallback uses, so this path
-	// and calculateHistoricalBoundaryStakeDistributionInTxn agree for the
-	// same (slot, boundarySlot) -- including at the era cutover, since both
-	// now resolve pointerStakeCounted from the same two arguments.
-	pointerInputs, err := ldb.GetPointerStakeInputsForPools(
-		poolKeyHashBytes, slot, boundarySlot, expiryEpoch, txn,
-	)
+	// The live aggregate excludes pointer stake. An explicit incoming Conway
+	// era drops it before SNAP, even while the SQL epoch lookup still resolves
+	// Babbage; otherwise resolve the overlay from historical certificates.
+	var pointerInputs []*models.RewardStakeInput
+	if incomingEraID == nil || models.PointerStakeCountedInEra(*incomingEraID) {
+		pointerInputs, err = ldb.GetPointerStakeInputsForPools(
+			poolKeyHashBytes, slot, boundarySlot, expiryEpoch, txn,
+		)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("get pointer stake inputs: %w", err)
+	}
+	for _, input := range pointerInputs {
+		if input != nil {
+			dist.pointerRefs = append(dist.pointerRefs, models.NewStakeCredentialRef(
+				input.CredentialTag, input.StakingKey,
+			))
+		}
 	}
 	rawInputs, err = mergePointerStakeInputs(rawInputs, pointerInputs)
 	if err != nil {

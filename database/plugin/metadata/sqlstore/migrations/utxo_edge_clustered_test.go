@@ -27,7 +27,7 @@ import (
 )
 
 // edgeClusteredVersion is the migration's 1-based position in the registry.
-const edgeClusteredVersion = 79
+var edgeClusteredVersion = registryPosition("utxo-edge-clustered")
 
 // edgeClusteredDB returns a database migrated through the version before the
 // rebuild, holding utxo rows 1..utxos and the given (tx_id, utxo_id) edges in
@@ -47,8 +47,8 @@ func edgeClusteredDB(
 		txID := make([]byte, 32)
 		txID[0] = byte(id)
 		_, err := db.Exec(`
-INSERT INTO utxo (id, tx_id, output_idx, added_slot, deleted_slot, amount)
-VALUES (?, ?, 0, 1, 0, '1')`, id, txID)
+INSERT INTO utxo (id, tx_id, output_idx, added_slot, amount)
+VALUES (?, ?, 0, 1, '1')`, id, txID)
 		require.NoError(t, err)
 	}
 	for _, edge := range edges {

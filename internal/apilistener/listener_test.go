@@ -16,6 +16,7 @@ package apilistener
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -236,6 +237,82 @@ func TestShutdownClosesAListenerServeNeverRegistered(t *testing.T) {
 		t, ln.Close(), net.ErrClosed,
 		"Stop must close the original socket Serve never registered",
 	)
+}
+
+// closedOnCloseListener reports an already-closed socket from Close, as
+// http.Server.Shutdown sees when a teardown closed the socket it still tracks.
+type closedOnCloseListener struct{ net.Listener }
+
+func (l closedOnCloseListener) Close() error {
+	_ = l.Listener.Close()
+	return &net.OpError{Op: "close", Net: "tcp", Err: net.ErrClosed}
+}
+
+// TestShutdownIgnoresAClosedListenerFromTheServerShutdown pins the other place
+// an already-closed socket shows up. http.Server.Shutdown closes the listener
+// Serve still tracks and returns that close error, so a socket closed first
+// by a teardown racing the bind made Shutdown report a closed connection. That
+// is the same expected condition as the listener close that follows it, not a
+// failed stop. The tracked listener reports it directly, so the window does
+// not depend on when Serve unregisters.
+func TestShutdownIgnoresAClosedListenerFromTheServerShutdown(t *testing.T) {
+	t.Parallel()
+	l := newListener()
+	raw, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	ln := closedOnCloseListener{raw}
+	t.Cleanup(func() { _ = raw.Close() })
+	srv := &http.Server{ //nolint:gosec // test server
+		Handler: http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}),
+	}
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(ln) }()
+	// A completed request proves Serve has registered the listener.
+	resp, err := http.Get("http://" + raw.Addr().String() + "/") //nolint:noctx // loopback test request
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	err = srv.Shutdown(t.Context())
+	require.ErrorIs(
+		t, err, net.ErrClosed,
+		"the tracked listener must surface its closed error from Shutdown",
+	)
+	<-served
+
+	// The same result through the wrapper is a clean stop.
+	require.NoError(t, l.shutdownServer(
+		t.Context(), &http.Server{}, nil,
+		func(context.Context, *http.Server) error { return err },
+	))
+}
+
+// TestShutdownKeepsDrainErrorsJoinedWithAClosedListener covers callbacks that
+// join the closed-listener condition with a deadline or another failure: only
+// the closed-listener part is ignored.
+func TestShutdownKeepsDrainErrorsJoinedWithAClosedListener(t *testing.T) {
+	t.Parallel()
+	l := newListener()
+	closed := &net.OpError{Op: "close", Net: "tcp", Err: net.ErrClosed}
+	other := errors.New("session cleanup failed")
+	for _, tc := range []struct {
+		name string
+		err  error
+		want error
+	}{
+		{"deadline", errors.Join(closed, context.DeadlineExceeded), context.DeadlineExceeded},
+		{"cancellation", errors.Join(context.Canceled, closed), context.Canceled},
+		{"other failure", errors.Join(closed, other), other},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := l.shutdownServer(
+				t.Context(), &http.Server{}, nil,
+				func(context.Context, *http.Server) error { return tc.err },
+			)
+			require.ErrorIs(t, err, tc.want)
+			require.NotErrorIs(t, err, net.ErrClosed)
+		})
+	}
 }
 
 // --- bind ---------------------------------------------------------------
@@ -963,7 +1040,7 @@ func TestBindUsesReservedListenerAndReleasesItOnStop(t *testing.T) {
 		nil,
 	)
 	require.NoError(t, err)
-	response, err := http.DefaultClient.Do(req)
+	response, err := testutil.NewHTTPClient(t).Do(req)
 	require.NoError(t, err)
 	require.NoError(t, response.Body.Close())
 	require.NoError(t, l.Stop(t.Context(), Graceful))

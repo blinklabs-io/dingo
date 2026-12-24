@@ -258,12 +258,6 @@ func receiveWhileRunning[T any](
 	return zero
 }
 
-func withBoundaryFollower(
-	f func(context.Context, *boundaryCaptures),
-) FromGenesisOption {
-	return func(o *fromGenesisOptions) { o.follower = f }
-}
-
 // TestRunFromGenesis_ComparesAgainstBoundaryCapture drives the main loop
 // through an epoch boundary that has a capture. The capture's UTxO set holds
 // one ref the fake Dingo's live answer lacks, and its protocol-parameter
@@ -290,39 +284,26 @@ func TestRunFromGenesis_ComparesAgainstBoundaryCapture(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "utxo-epoch-2.gob")
 	ppMarker := errors.New("protocol params read at the boundary capture")
-	started := make(chan struct{})
-	put := make(chan struct{})
-	// The file is written once the run has started, as the real follower
-	// does: the run removes a UTxO file no capture record names.
-	follower := func(_ context.Context, captures *boundaryCaptures) {
-		close(started)
-		require.NoError(t, writeUTxOSetFile(path, UTxOSet{"ff#0": "addr|1"}))
-		_ = captures.put(&boundaryCapture{
-			epoch:    2,
-			point:    server.chain.Points[1],
-			ppErr:    ppMarker,
-			utxoPath: path,
-		})
-		close(put)
-	}
+	captures := newBoundaryCaptures(dir)
+	require.NoError(t, writeUTxOSetFile(path, UTxOSet{"ff#0": "addr|1"}))
+	require.NoError(t, captures.put(&boundaryCapture{
+		epoch:    2,
+		point:    server.chain.Points[1],
+		ppErr:    ppMarker,
+		utxoPath: path,
+	}))
 
 	results := make(chan EpochResult, 8)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- RunFromGenesis(
+		done <- replayFromGenesis(
 			ctx, listener.Addr().String(), "preview", magic, koios, nil,
 			func(r EpochResult) { results <- r },
-			nil, nil, false,
-			WithBoundaryCaptureDir(dir), withBoundaryFollower(follower),
+			t.Logf, pcommon.NewPointOrigin(), false, captures,
 		)
 	}()
-	// Wait for the run to start the follower before timing the hand-off: the
-	// run's setup is not the step under test, and is what stalls on a
-	// loaded host.
-	receiveWhileRunning(t, started, done, "boundary follower started")
-	receiveWhileRunning(t, put, done, "capture handed to the main loop")
 
 	server.allowStep(t) // block 0: the UTxO baseline
 	server.allowStep(t) // block 1: the epoch 2 boundary
@@ -341,13 +322,10 @@ func TestRunFromGenesis_ComparesAgainstBoundaryCapture(t *testing.T) {
 	assert.True(t, err == nil || errors.Is(err, context.Canceled))
 }
 
-// TestRunFromGenesis_HandsBackACaptureInterruptedAfterItsRead ends the session
-// right after the epoch 2 boundary's capture is read, before the boundary is
-// reported. The resumed session delivers that block again and must check it
-// against the same capture, not live: the protocol-parameter marker proves
-// the capture's checks were kept, for a capture with a UTxO file and for one
-// whose UTxO read had failed.
-func TestRunFromGenesis_HandsBackACaptureInterruptedAfterItsRead(t *testing.T) {
+// An interrupted comparison must return the capture even after reading its
+// UTxO file (or observing a stored error). Replay then consumes that same
+// capture when it receives the boundary block.
+func TestReplayFromGenesisUsesCaptureReturnedAfterInterruptedRead(t *testing.T) {
 	ppMarker := errors.New("protocol params read at the boundary capture")
 	utxoMarker := errors.New("UTxO set unreadable at the boundary capture")
 	for _, tc := range []struct {
@@ -383,34 +361,33 @@ func TestRunFromGenesis_HandsBackACaptureInterruptedAfterItsRead(t *testing.T) {
 			}
 			if tc.utxoErr == nil {
 				capture.utxoPath = filepath.Join(dir, "utxo-epoch-2.gob")
+				require.NoError(t, writeUTxOSetFile(
+					capture.utxoPath, UTxOSet{"ff#0": "addr|1"},
+				))
 			}
-			started := make(chan struct{})
-			put := make(chan struct{})
-			follower := func(_ context.Context, captures *boundaryCaptures) {
-				close(started)
-				if capture.utxoPath != "" {
-					require.NoError(t, writeUTxOSetFile(
-						capture.utxoPath, UTxOSet{"ff#0": "addr|1"},
-					))
+			captures := newBoundaryCaptures(dir)
+			require.NoError(t, captures.put(capture))
+			sessionCtx, stopSession := context.WithCancel(t.Context())
+			defer stopSession()
+			held, err := captures.await(sessionCtx, 2, capture.point, t.Logf)
+			require.NoError(t, err)
+			require.NotNil(t, held)
+			require.ErrorIs(t, captures.use(held, t.Logf, func() error {
+				set, readErr := held.readUTxO()
+				if tc.utxoErr != nil {
+					assert.ErrorIs(t, readErr, tc.utxoErr)
+				} else {
+					assert.NoError(t, readErr)
+					assert.Equal(t, UTxOSet{"ff#0": "addr|1"}, set)
 				}
-				_ = captures.put(capture)
-				close(put)
-			}
-			var interrupted atomic.Bool
-			interrupt := func(sessionCtx context.Context) {
-				if !interrupted.CompareAndSwap(false, true) {
-					return
-				}
-				server.mu.Lock()
-				conn := server.conns[server.chainSyncAddr]
-				server.mu.Unlock()
-				require.NotNil(t, conn)
-				_ = conn.Close()
-				select {
-				case <-sessionCtx.Done():
-				case <-time.After(testutil.AsyncWait):
-					t.Error("closing the chainsync connection did not end the session")
-				}
+				stopSession()
+				return sessionCtx.Err()
+			}), context.Canceled)
+			require.True(t, captures.holds(held.epoch, held.point),
+				"the interrupted comparison must return the boundary capture")
+			require.FileExists(t, held.recordPath)
+			if held.utxoPath != "" {
+				require.FileExists(t, held.utxoPath)
 			}
 
 			logs := newLogCollector()
@@ -419,27 +396,17 @@ func TestRunFromGenesis_HandsBackACaptureInterruptedAfterItsRead(t *testing.T) {
 			defer cancel()
 			done := make(chan error, 1)
 			go func() {
-				done <- RunFromGenesis(
+				done <- replayFromGenesis(
 					ctx, listener.Addr().String(), "preview", magic, koios, nil,
 					func(r EpochResult) { results <- r },
-					logs.logf, nil, false,
-					WithBoundaryCaptureDir(dir), withBoundaryFollower(follower),
-					func(o *fromGenesisOptions) {
-						o.afterCapturedUTxORead = interrupt
-					},
+					logs.logf, pcommon.NewPointOrigin(), false, captures,
 				)
 			}()
-			receiveWhileRunning(t, started, done, "boundary follower started")
-			receiveWhileRunning(t, put, done, "capture handed to the main loop")
-
 			server.allowStep(t) // block 0: the UTxO baseline
-			server.allowStep(t) // block 1: the epoch 2 boundary, interrupted
-			server.waitForSessions(t, 2)
-			server.allowStep(t) // block 1 again, on the resumed session
+			server.allowStep(t) // block 1: the epoch 2 boundary
 			t.Cleanup(func() { t.Logf("logs: %q", logs.all()) })
 			r := receiveWhileRunning(t, results, done, "epoch 2 result")
 
-			require.True(t, interrupted.Load())
 			assert.Equal(t, uint64(2), r.Epoch)
 			assert.ErrorIs(t, r.ProtocolParamsErr, ppMarker,
 				"the boundary was checked live, not against its capture")
@@ -488,36 +455,26 @@ func TestRunFromGenesis_ResolvesACapturedBoundaryWithoutDingo(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "utxo-epoch-2.gob")
 	ppMarker := errors.New("protocol params read at the boundary capture")
-	started := make(chan struct{})
-	put := make(chan struct{})
-	// The file is written once the run has started, as the real follower
-	// does: the run removes a UTxO file no capture record names.
-	follower := func(_ context.Context, captures *boundaryCaptures) {
-		close(started)
-		require.NoError(t, writeUTxOSetFile(path, UTxOSet{"ff#0": "addr|1"}))
-		_ = captures.put(&boundaryCapture{
-			epoch:    2,
-			point:    boundary,
-			ppErr:    ppMarker,
-			utxoPath: path,
-		})
-		close(put)
-	}
+	captures := newBoundaryCaptures(dir)
+	require.NoError(t, writeUTxOSetFile(path, UTxOSet{"ff#0": "addr|1"}))
+	require.NoError(t, captures.put(&boundaryCapture{
+		epoch:    2,
+		point:    boundary,
+		ppErr:    ppMarker,
+		utxoPath: path,
+	}))
 
 	results := make(chan EpochResult, 8)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- RunFromGenesis(
+		done <- replayFromGenesis(
 			ctx, listener.Addr().String(), "preview", magic, koios, nil,
 			func(r EpochResult) { results <- r },
-			nil, nil, false,
-			WithBoundaryCaptureDir(dir), withBoundaryFollower(follower),
+			t.Logf, pcommon.NewPointOrigin(), false, captures,
 		)
 	}()
-	receiveWhileRunning(t, started, done, "boundary follower started")
-	receiveWhileRunning(t, put, done, "capture handed to the main loop")
 
 	server.allowStep(t) // block 0: the UTxO baseline
 	server.allowStep(t) // block 1: the epoch 2 boundary
@@ -534,31 +491,19 @@ func TestRunFromGenesis_ResolvesACapturedBoundaryWithoutDingo(t *testing.T) {
 	assert.True(t, err == nil || errors.Is(err, context.Canceled))
 }
 
-// TestRunFromGenesis_ComparesACaptureFromAnEarlierProcess captures the epoch
-// 2 boundary in one RunFromGenesis, ends it before the reconstruction gets
-// there, and starts a second one on the same directory. The second run must
-// check the boundary against the first run's capture: Dingo may no longer
-// answer for that point, so a capture lost on restart is an epoch lost.
+// Replay must use the capture loaded from an earlier run: Dingo may no longer
+// answer for its point, so losing the capture on restart loses the epoch.
 func TestRunFromGenesis_ComparesACaptureFromAnEarlierProcess(t *testing.T) {
 	const magic = 42
-	// Each process gets its own Dingo serving the same chain, so nothing
-	// the first left in flight on its connection reaches the second.
-	newDingo := func(chain *genesisFakeServer) (*genesisFakeServer, string) {
-		server := newGenesisFakeServer(t, 3)
-		if chain != nil {
-			server.chain = chain.chain
-		}
-		server.epochBySlot = map[uint64]int{
-			server.chain.Points[0].Slot: 1,
-			server.chain.Points[1].Slot: 2,
-		}
-		listener, err := net.Listen("tcp", "127.0.0.1:0")
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = listener.Close() })
-		server.serve(t, listener, magic)
-		return server, listener.Addr().String()
+	server := newGenesisFakeServer(t, 3)
+	server.epochBySlot = map[uint64]int{
+		server.chain.Points[0].Slot: 1,
+		server.chain.Points[1].Slot: 2,
 	}
-	server, firstAddr := newDingo(nil)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+	server.serve(t, listener, magic)
 
 	koiosSrv := httptest.NewServer(http.NotFoundHandler())
 	t.Cleanup(koiosSrv.Close)
@@ -568,54 +513,36 @@ func TestRunFromGenesis_ComparesACaptureFromAnEarlierProcess(t *testing.T) {
 	dir := t.TempDir()
 	logs := newLogCollector()
 	t.Cleanup(func() { t.Logf("logs: %q", logs.all()) })
-	run := func(
-		ctx context.Context, addr string,
-		follower func(context.Context, *boundaryCaptures),
-		results chan<- EpochResult,
-	) <-chan error {
-		done := make(chan error, 1)
-		go func() {
-			done <- RunFromGenesis(
-				ctx, addr, "preview", magic, koios, nil,
-				func(r EpochResult) { results <- r },
-				logs.logf, nil, false,
-				WithBoundaryCaptureDir(dir), withBoundaryFollower(follower),
-			)
-		}()
-		return done
-	}
-
 	ppMarker := "protocol params read at the boundary capture"
-	started := make(chan struct{})
-	put := make(chan struct{})
-	firstCtx, stopFirst := context.WithCancel(context.Background())
-	defer stopFirst()
-	first := run(firstCtx, firstAddr, func(_ context.Context, captures *boundaryCaptures) {
-		close(started)
-		path := filepath.Join(dir, captureUTxOFileName(2, server.chain.Points[1]))
-		require.NoError(t, writeUTxOSetFile(path, UTxOSet{"ff#0": "addr|1"}))
-		require.NoError(t, captures.put(&boundaryCapture{
-			epoch:    2,
-			point:    server.chain.Points[1],
-			ppErr:    errors.New(ppMarker),
-			utxoPath: path,
-		}))
-		close(put)
-	}, make(chan EpochResult, 8))
-	receiveWhileRunning(t, started, first, "boundary follower started")
-	receiveWhileRunning(t, put, first, "capture handed to the main loop")
-	stopFirst()
-	err = testutil.RequireReceive(t, first, testutil.AsyncWait, "first RunFromGenesis exit")
-	require.True(t, err == nil || errors.Is(err, context.Canceled), "%v", err)
+	start := pcommon.NewPointOrigin()
+	earlier, err := openBoundaryCaptures(dir, start, logs.logf)
+	require.NoError(t, err)
+	path := filepath.Join(dir, captureUTxOFileName(2, server.chain.Points[1]))
+	require.NoError(t, writeUTxOSetFile(path, UTxOSet{"ff#0": "addr|1"}))
+	require.NoError(t, earlier.put(&boundaryCapture{
+		epoch:    2,
+		point:    server.chain.Points[1],
+		ppErr:    errors.New(ppMarker),
+		utxoPath: path,
+	}))
+	earlier.close()
+	captures, err := openBoundaryCaptures(dir, start, logs.logf)
+	require.NoError(t, err)
 
 	results := make(chan EpochResult, 8)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	second, secondAddr := newDingo(server)
-	done := run(ctx, secondAddr, func(context.Context, *boundaryCaptures) {}, results)
+	done := make(chan error, 1)
+	go func() {
+		done <- replayFromGenesis(
+			ctx, listener.Addr().String(), "preview", magic, koios, nil,
+			func(r EpochResult) { results <- r },
+			logs.logf, start, false, captures,
+		)
+	}()
 
-	second.allowStep(t) // block 0: the UTxO baseline
-	second.allowStep(t) // block 1: the epoch 2 boundary
+	server.allowStep(t) // block 0: the UTxO baseline
+	server.allowStep(t) // block 1: the epoch 2 boundary
 	r := receiveWhileRunning(t, results, done, "epoch 2 result")
 
 	assert.Equal(t, uint64(2), r.Epoch)
@@ -826,25 +753,8 @@ func TestRunFromGenesis_WaitsForACaptureStillBeingMade(t *testing.T) {
 
 	dir := t.TempDir()
 	ppMarker := errors.New("protocol params read at the boundary capture")
-	started := make(chan struct{})
-	begun := make(chan struct{})
-	finishCapture := make(chan struct{})
-	follower := func(ctx context.Context, captures *boundaryCaptures) {
-		close(started)
-		captures.begin(2, boundary)
-		close(begun)
-		select {
-		case <-finishCapture:
-		case <-ctx.Done():
-			_ = captures.finish(2, boundary, nil)
-			return
-		}
-		path := filepath.Join(dir, captureUTxOFileName(2, boundary))
-		assert.NoError(t, writeUTxOSetFile(path, UTxOSet{"ff#0": "addr|1"}))
-		assert.NoError(t, captures.finish(2, boundary, &boundaryCapture{
-			epoch: 2, point: boundary, ppErr: ppMarker, utxoPath: path,
-		}))
-	}
+	captures := newBoundaryCaptures(dir)
+	captures.begin(2, boundary)
 
 	logs := newLogCollector()
 	t.Cleanup(func() { t.Logf("logs: %q", logs.all()) })
@@ -853,15 +763,12 @@ func TestRunFromGenesis_WaitsForACaptureStillBeingMade(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- RunFromGenesis(
+		done <- replayFromGenesis(
 			ctx, listener.Addr().String(), "preview", magic, koios, nil,
 			func(r EpochResult) { results <- r },
-			logs.logf, nil, false,
-			WithBoundaryCaptureDir(dir), withBoundaryFollower(follower),
+			logs.logf, pcommon.NewPointOrigin(), false, captures,
 		)
 	}()
-	receiveWhileRunning(t, started, done, "boundary follower started")
-	receiveWhileRunning(t, begun, done, "capture begun")
 
 	server.allowStep(t) // block 0: the UTxO baseline
 	server.allowStep(t) // block 1: the epoch 2 boundary, still being captured
@@ -869,7 +776,11 @@ func TestRunFromGenesis_WaitsForACaptureStillBeingMade(t *testing.T) {
 		logs.waitFor("waiting for Dingo's epoch 2 boundary capture", testutil.AsyncWait),
 		"the main loop did not wait for the capture in progress",
 	)
-	close(finishCapture)
+	path := filepath.Join(dir, captureUTxOFileName(2, boundary))
+	require.NoError(t, writeUTxOSetFile(path, UTxOSet{"ff#0": "addr|1"}))
+	require.NoError(t, captures.finish(2, boundary, &boundaryCapture{
+		epoch: 2, point: boundary, ppErr: ppMarker, utxoPath: path,
+	}))
 	r := receiveWhileRunning(t, results, done, "epoch 2 result")
 
 	assert.Equal(t, uint64(2), r.Epoch)
@@ -890,11 +801,8 @@ func TestRunFromGenesis_WaitsForACaptureStillBeingMade(t *testing.T) {
 // the resumed session must deliver it again: resuming after it would check
 // the epoch live at a later block, which Dingo refuses as too old. The
 // block's own hash must also not be buffered twice.
-// Not t.Parallel: it shortens the package-level txInfoIndexWaits.
 func TestRunFromGenesis_RedeliversACapturedBoundaryAfterAFailedFlush(t *testing.T) {
-	prevWaits := txInfoIndexWaits
-	txInfoIndexWaits = []time.Duration{10 * time.Millisecond}
-	t.Cleanup(func() { txInfoIndexWaits = prevWaits })
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		// epochs gives each block's epoch; the last block of epoch 1 is
@@ -992,13 +900,8 @@ func TestRunFromGenesis_RedeliversACapturedBoundaryAfterAFailedFlush(t *testing.
 				ppErr:   ppMarker,
 				utxoErr: errors.New("no UTxO set at the boundary capture"),
 			}
-			started := make(chan struct{})
-			put := make(chan struct{})
-			follower := func(_ context.Context, captures *boundaryCaptures) {
-				close(started)
-				_ = captures.put(capture)
-				close(put)
-			}
+			captures := newBoundaryCaptures(t.TempDir())
+			require.NoError(t, captures.put(capture))
 
 			logs := newLogCollector()
 			t.Cleanup(func() { t.Logf("logs: %q", logs.all()) })
@@ -1007,16 +910,12 @@ func TestRunFromGenesis_RedeliversACapturedBoundaryAfterAFailedFlush(t *testing.
 			defer cancel()
 			done := make(chan error, 1)
 			go func() {
-				done <- RunFromGenesis(
+				done <- replayFromGenesis(
 					ctx, listener.Addr().String(), "preview", magic, koios, nil,
 					func(r EpochResult) { results <- r },
-					logs.logf, nil, false,
-					WithBoundaryCaptureDir(t.TempDir()),
-					withBoundaryFollower(follower),
+					logs.logf, pcommon.NewPointOrigin(), false, captures,
 				)
 			}()
-			receiveWhileRunning(t, started, done, "boundary follower started")
-			receiveWhileRunning(t, put, done, "capture handed to the main loop")
 
 			for range boundaryIdx + 1 {
 				server.allowStep(t)

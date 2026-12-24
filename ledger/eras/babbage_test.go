@@ -365,12 +365,15 @@ func babbagePlutusV2Script(t *testing.T) lcommon.PlutusV2Script {
 	return lcommon.PlutusV2Script(alwaysSucceedsScriptBytes(t))
 }
 
-// Babbage's redeemer loop ranges over the PlutusV2 TxInfo's Redeemers, so a
-// transaction carrying any redeemer at all builds the V2 TxInfo once before the
-// loop. A PlutusV1 redeemer then needs the V1 TxInfo, whose script context
-// differs (V1 has no reference inputs or inline datums) and so cannot be
-// substituted. Two builds per transaction is therefore the contract these tests
-// pin, and the number that must not grow with the redeemer count.
+// ValidateTxBabbage's redeemer loop ranges over the PlutusV2 TxInfo's
+// Redeemers, so a transaction carrying any redeemer at all builds the V2
+// TxInfo once before the loop. A PlutusV1 redeemer then needs the V1 TxInfo,
+// whose script context differs (V1 has no reference inputs or inline datums)
+// and so cannot be substituted. Two builds per transaction is therefore the
+// contract the validation test pins, and the number that must not grow with
+// the redeemer count. EvaluateTxBabbage builds a language's TxInfo only when a
+// redeemer of that language runs, so its count is the number of languages
+// (evalBuilds).
 const wantBabbageTxInfoBuilds = 2
 
 // The Babbage TxInfo cache covers both languages: a regression that rebuilt
@@ -382,24 +385,32 @@ const wantBabbageTxInfoBuilds = 2
 // is a function of the transaction, not of its redeemers. Rebuilding per
 // redeemer would make the three cases read 6, 8 and 10 calls respectively.
 func babbageTxInfoCacheCases(t *testing.T) []struct {
-	name    string
-	scripts []lcommon.Script
+	name       string
+	scripts    []lcommon.Script
+	evalBuilds int
 } {
 	t.Helper()
 	v1 := babbagePlutusV1Script(t)
 	v2 := babbagePlutusV2Script(t)
 	return []struct {
-		name    string
-		scripts []lcommon.Script
+		name       string
+		scripts    []lcommon.Script
+		evalBuilds int
 	}{
-		{name: "two PlutusV1 redeemers", scripts: []lcommon.Script{v1, v1}},
 		{
-			name:    "three PlutusV1 redeemers",
-			scripts: []lcommon.Script{v1, v1, v1},
+			name:       "two PlutusV1 redeemers",
+			scripts:    []lcommon.Script{v1, v1},
+			evalBuilds: 1,
 		},
 		{
-			name:    "mixed PlutusV1 and PlutusV2 redeemers",
-			scripts: []lcommon.Script{v1, v1, v2, v2},
+			name:       "three PlutusV1 redeemers",
+			scripts:    []lcommon.Script{v1, v1, v1},
+			evalBuilds: 1,
+		},
+		{
+			name:       "mixed PlutusV1 and PlutusV2 redeemers",
+			scripts:    []lcommon.Script{v1, v1, v2, v2},
+			evalBuilds: 2,
 		},
 	}
 }
@@ -423,7 +434,7 @@ func TestEvaluateTxBabbageBuildsTxInfoOncePerLanguage(t *testing.T) {
 			)
 			assert.Equal(
 				t,
-				wantBabbageTxInfoBuilds*wantSlotToTimeCallsPerTxInfoBuild,
+				testCase.evalBuilds*wantSlotToTimeCallsPerTxInfoBuild,
 				ls.slotToTimeCalls,
 				"TxInfo must be built once per language per transaction, not once per redeemer",
 			)

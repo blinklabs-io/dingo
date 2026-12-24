@@ -16,6 +16,7 @@ package indexer
 
 import (
 	"bytes"
+	"math/big"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/config/cardano"
@@ -24,6 +25,10 @@ import (
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	testfixtures "github.com/blinklabs-io/dingo/internal/test/fixtures"
 	"github.com/blinklabs-io/dingo/ledger/epochengine"
+	"github.com/blinklabs-io/dingo/ledger/eras"
+	"github.com/blinklabs-io/gouroboros/cbor"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	"github.com/stretchr/testify/require"
 )
 
@@ -113,4 +118,63 @@ func TestEpochLabNonceFollowsTheIndexedChain(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.Equal(t, blocks[len(blocks)-1].PrevHash, nonce)
+}
+
+// While 0 < d < 4/5 the round's total is the denominator of every pool's
+// apparent performance, so it must leave out overlay-slot blocks as
+// cardano-ledger's BlocksMade does.
+func TestRewardBlockCountsSkipsOverlaySlots(t *testing.T) {
+	t.Parallel()
+
+	const (
+		performanceEpoch = uint64(2)
+		startSlot        = uint64(100)
+	)
+	var poolID, otherPoolID lcommon.PoolKeyHash
+	poolID[0], otherPoolID[0] = 0x73, 0x74
+
+	for _, tc := range []struct {
+		name      string
+		d         *big.Rat
+		wantPool  uint64
+		wantTotal uint64
+	}{
+		{name: "half the slots are overlay", d: big.NewRat(1, 2), wantPool: 2, wantTotal: 3},
+		{name: "fully decentralized", d: new(big.Rat), wantPool: 4, wantTotal: 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, indexerDB, host, _ := newDeriveHostFixture(t)
+			pparams, err := cbor.Encode(&shelley.ShelleyProtocolParameters{
+				Decentralization: &cbor.Rat{Rat: tc.d},
+				ProtocolMajor:    2,
+			})
+			require.NoError(t, err)
+			require.NoError(t, indexerDB.SetEpoch(
+				startSlot, performanceEpoch, nil, nil, nil, nil,
+				eras.ShelleyEraDesc.Id, 1, 100, nil,
+			))
+			require.NoError(t, indexerDB.SetPParams(
+				pparams, startSlot, performanceEpoch,
+				eras.ShelleyEraDesc.Id, nil,
+			))
+			// Slots 100 and 102 are overlay slots when d = 1/2.
+			for _, slot := range []uint64{100, 101, 102, 103} {
+				require.NoError(t, indexerDB.UpdatePoolOpCertSequence(
+					t.Context(), poolID, slot, slot, nil,
+				))
+			}
+			require.NoError(t, indexerDB.UpdatePoolOpCertSequence(
+				t.Context(), otherPoolID, 105, 105, nil,
+			))
+
+			counts, total, known, err := host.RewardBlockCounts(
+				nil, performanceEpoch, []lcommon.PoolKeyHash{poolID},
+			)
+			require.NoError(t, err)
+			require.True(t, known)
+			require.Equal(t, tc.wantPool, counts[string(poolID.Bytes())])
+			require.Equal(t, tc.wantTotal, total)
+		})
+	}
 }

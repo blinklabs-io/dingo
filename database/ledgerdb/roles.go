@@ -484,6 +484,20 @@ type RewardStore interface {
 		epoch uint64,
 		txn Txn,
 	) ([]*models.RewardAccountOutput, error)
+	// GetRewardAccountOutputsAfter returns the next of an epoch's reward
+	// account outputs after the given one in the store's own order; nil
+	// starts at the first. The live set orders them by credential and the
+	// metadata store by pool, so a caller pages by passing back the last
+	// output of the previous page and does not rely on either order. A page
+	// holds up to limit stored outputs plus those the transaction staged
+	// among or after them, so it can be longer than limit. An empty answer
+	// means no output follows.
+	GetRewardAccountOutputsAfter(
+		epoch uint64,
+		after *models.RewardAccountOutput,
+		limit int,
+		txn Txn,
+	) ([]*models.RewardAccountOutput, error)
 	// GetRewardAccountOutputsForEligibility returns one credential's unfolded
 	// outputs in the given snapshot epochs, including outputs currently marked
 	// nonspendable so the boundary can recheck registration changes.
@@ -572,6 +586,14 @@ type RewardStore interface {
 	SaveRewardSnapshot(snapshot *models.RewardSnapshot, txn Txn) error
 	// SaveRewardStakeInputs saves per-credential reward snapshot inputs.
 	SaveRewardStakeInputs(inputs []*models.RewardStakeInput, txn Txn) error
+	// SaveRewardStakeInputSet saves the complete stake input set of an epoch.
+	// A store may keep it as the change from the preceding epoch's set; every
+	// reader returns the same rows as after SaveRewardStakeInputs.
+	SaveRewardStakeInputSet(
+		epoch uint64,
+		inputs []*models.RewardStakeInput,
+		txn Txn,
+	) error
 	// TakeRewardEligibilityRecheck returns and clears the credentials whose
 	// registration a rollback restored since the last call.
 	TakeRewardEligibilityRecheck(txn Txn) ([]models.StakeCredentialRef, error)
@@ -663,6 +685,10 @@ type PoolStore interface {
 	//    b. The most recent retirement was for an epoch that hadn't started yet, OR
 	//    c. A registration occurred AFTER the most recent retirement (re-registration
 	//       cancels a pending retirement)
+	//
+	// A certified Leios closure's certificate ranks at its context slot but
+	// counts only once slot reaches the slot it was added at, as a rollback to
+	// slot would leave the ledger.
 	//
 	// When determining order of events in the same slot, block_index
 	// (transaction index within block) and cert_index (certificate index within
@@ -825,10 +851,13 @@ type PoolStore interface {
 		poolKeyHash lcommon.PoolKeyHash,
 		txn Txn,
 	) ([]lcommon.PoolRegistrationCertificate, error)
-	// GetPoolRegistrationsAtSlot retrieves the latest registration for each
-	// requested pool at or before the supplied slot. Same-slot ordering must
-	// use block_index and cert_index so reward inputs reflect the historical
-	// epoch boundary, not the current denormalized pool row.
+	// GetPoolRegistrationsAtSlot retrieves the registration of each requested
+	// pool in the ledger as of the supplied slot: the latest among those added
+	// and in effect at or before it, so a Leios closure's registration applied
+	// after the slot is excluded even when its context slot precedes it.
+	// Same-slot ordering must use block_index and cert_index so reward inputs
+	// reflect the historical epoch boundary, not the current denormalized pool
+	// row.
 	GetPoolRegistrationsAtSlot(
 		poolKeyHashes []lcommon.PoolKeyHash,
 		slot uint64,
@@ -843,6 +872,18 @@ type PoolStore interface {
 	// set epochStartSlot to the incoming boundary so registrations from the
 	// just-ended epoch are included in the pre-epoch selection.
 	GetPoolRegistrationsEffectiveForEpoch(
+		poolKeyHashes []lcommon.PoolKeyHash,
+		epochStartSlot uint64,
+		endedEpoch uint64,
+		snapshotSlot uint64,
+		txn Txn,
+	) ([]models.PoolRegistration, error)
+	// GetPoolRegistrationsAppliedEffectiveForEpoch is
+	// GetPoolRegistrationsEffectiveForEpoch over the registrations and
+	// retirements also added at or before snapshotSlot, the selection of the
+	// ledger as of snapshotSlot: a Leios closure's certificate applied after
+	// snapshotSlot is excluded even when its context slot precedes it.
+	GetPoolRegistrationsAppliedEffectiveForEpoch(
 		poolKeyHashes []lcommon.PoolKeyHash,
 		epochStartSlot uint64,
 		endedEpoch uint64,
@@ -1105,6 +1146,16 @@ type GovernanceStore interface {
 		ctx context.Context,
 		credentialTag uint8,
 		credential []byte,
+		epoch uint64,
+		deletedSlot uint64,
+		txn Txn,
+	) (int, error)
+	// DeleteGovernanceVotesForPools soft-deletes the votes of the given stake
+	// pools on proposals active in epoch at the boundary slot that retires
+	// them, so rollback can restore them.
+	DeleteGovernanceVotesForPools(
+		ctx context.Context,
+		poolKeyHashes [][]byte,
 		epoch uint64,
 		deletedSlot uint64,
 		txn Txn,
@@ -1415,18 +1466,6 @@ type GovernanceStore interface {
 		termStartSlot uint64,
 		txn Txn,
 	) (bool, error)
-	// RecordDRepActivityEpoch sets a DRep's last activity epoch without
-	// touching its expiry. Historical replay below a Mithril anchor uses it:
-	// the snapshot's DRepState expiry already reflects the dormant-epoch rules
-	// replay does not run, so recomputing expiry from a historical vote or
-	// certificate would replace a correct value with a stale one.
-	RecordDRepActivityEpoch(
-		ctx context.Context,
-		credentialTag uint8,
-		drepCredential []byte,
-		activityEpoch uint64,
-		txn Txn,
-	) error
 	// ResetDormantDRepEpochs resets the dormant-epoch count as of slot.
 	ResetDormantDRepEpochs(ctx context.Context, slot uint64, txn Txn) error
 	// ResolvePoolRewardAccountAutoVotes classifies each PoolStakeSnapshot
@@ -1633,6 +1672,9 @@ type EpochStore interface {
 	GetEpochSummary(epoch uint64, txn Txn) (*models.EpochSummary, error)
 	// GetEpochs returns every persisted epoch.
 	GetEpochs(txn Txn) ([]models.Epoch, error)
+	// GetLatestEpoch returns the persisted epoch with the greatest ID, or nil
+	// when there is none, without reading the rest.
+	GetLatestEpoch(txn Txn) (*models.Epoch, error)
 	// GetEpochsByEra returns the persisted epochs of era eraId.
 	GetEpochsByEra(eraId uint, txn Txn) ([]models.Epoch, error)
 	// GetLatestBlockNonce returns the highest-slot block_nonce row, the
@@ -1756,11 +1798,14 @@ type ChainStore interface {
 	// sparse imported chains do not require one lookup and transaction per
 	// missing index.
 	BlockAtOrAfterIndex(blockIndex uint64, txn Txn) (models.Block, error)
-	// FirstBlockAtOrAfterSlot returns the lowest-slot ranking block whose slot
-	// is at or above slot, or models.ErrBlockNotFound when there is none.
-	// Genesis and other synthetic blobs are skipped. It reads in txn, so the
-	// answer matches the snapshot the rest of the transaction sees.
-	FirstBlockAtOrAfterSlot(slot uint64, txn Txn) (models.Block, error)
+	// RetainedFirstBlockAtOrAfterSlot returns the lowest-slot ranking block
+	// whose slot is at or above slot, or models.ErrBlockNotFound when there is
+	// none. A block whose body history expiry removed is returned from its
+	// retained metadata with an empty Cbor, so callers may use only its slot,
+	// hash, number, type and previous hash. Genesis and other synthetic blobs
+	// are skipped. It reads in txn, so the answer matches the snapshot the
+	// rest of the transaction sees.
+	RetainedFirstBlockAtOrAfterSlot(slot uint64, txn Txn) (models.Block, error)
 	// BlockByIndex returns the block with chain index blockIndex.
 	BlockByIndex(blockIndex uint64, txn Txn) (models.Block, error)
 	// BlockCreate stores block.
@@ -1904,14 +1949,10 @@ type Applier interface {
 	// transactions rewrites identical values. The offsets must point at a blob
 	// already committed. Reads of the written keys through txn use a fresh
 	// snapshot.
-	//
-	// afterBatch, when non-nil, runs after each batch commits; an error from it
-	// stops the write. It is the seam for a crash between batches.
 	PersistTransactionOffsets(
 		txn Txn,
 		txs []lcommon.Transaction,
 		offsets *database.BlockIngestionResult,
-		afterBatch func() error,
 	) error
 	// SetTransactionWithOpts is SetTransaction with control over UTxO ingest
 	// behavior via opts. Certified Leios endorser-block closure application
@@ -2111,4 +2152,61 @@ type RewardSeedFailureSlotReader interface {
 		snapshotType string,
 		txn Txn,
 	) (string, uint64, error)
+}
+
+// RewardStakeCapture is an optional capability of a LedgerDB: it reads the
+// epoch-boundary stake from per-pool totals and the credentials changed since
+// the previous capture instead of from every credential. A LedgerDB that does
+// not implement it is captured by reading every credential.
+type RewardStakeCapture interface {
+	// BeginRewardStakeCapture starts the capture of epoch under the CIP-0163
+	// gate expiryEpoch (zero for off). It returns nil when the capture must
+	// read every credential. A base's pool totals leave out the delegators
+	// the gate does, and its dirty credentials include those whose expiration
+	// lies between the base capture's gate and this one.
+	BeginRewardStakeCapture(
+		epoch uint64,
+		expiryEpoch uint64,
+		txn Txn,
+	) (*models.RewardStakeCaptureBase, error)
+	// GetLiveStakeInputsForCredentials returns the live stake input of each
+	// of refs that is registered and delegated and that the CIP-0163 gate
+	// expiryEpoch (zero for off) counts.
+	GetLiveStakeInputsForCredentials(
+		refs []models.StakeCredentialRef,
+		expiryEpoch uint64,
+		txn Txn,
+	) ([]*models.RewardStakeInput, error)
+	// GetLivePoolDelegators returns the registered credentials whose live row
+	// names one of pools.
+	GetLivePoolDelegators(
+		pools [][]byte,
+		txn Txn,
+	) ([]models.StakeCredentialRef, error)
+	// GetOpenRewardStakeInputs returns the stored stake inputs of refs in the
+	// latest stored set.
+	GetOpenRewardStakeInputs(
+		refs []models.StakeCredentialRef,
+		txn Txn,
+	) ([]*models.RewardStakeInput, error)
+	// SaveRewardStakeInputDelta stores the stake input set of epoch as the
+	// latest stored set with each of candidates set to its row in inputs, or
+	// removed when inputs has none, and the spans of excludedPools closed.
+	SaveRewardStakeInputDelta(
+		epoch uint64,
+		capturedSlot uint64,
+		boundarySlot uint64,
+		inputs []*models.RewardStakeInput,
+		candidates []models.StakeCredentialRef,
+		excludedPools [][]byte,
+		txn Txn,
+	) error
+	// FinalizeRewardStakeCapture marks the stored set of epoch as the base of
+	// the next capture when valid; sticky credentials stay in the dirty set.
+	FinalizeRewardStakeCapture(
+		epoch uint64,
+		valid bool,
+		sticky []models.StakeCredentialRef,
+		txn Txn,
+	) error
 }

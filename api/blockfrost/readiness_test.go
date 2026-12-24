@@ -101,23 +101,22 @@ func TestHandlerGatesOnReadiness(t *testing.T) {
 
 func TestEveryRegisteredRouteIsClassified(t *testing.T) {
 	t.Parallel()
-	patterns := RoutePatterns()
+	mux := New(BlockfrostConfig{}, nil, nil).buildMux()
+	patterns := registeredBlockfrostOperations(t)
 	require.NotEmpty(t, patterns)
+	for _, operation := range unsupportedOperations {
+		_, path, _ := strings.Cut(operation, " ")
+		if !strings.Contains(path, "{") && !strings.HasSuffix(path, "/") {
+			patterns = append(patterns, operation)
+		}
+	}
 	wildcard := regexp.MustCompile(`\{[^}]*\}`)
 	for _, pattern := range patterns {
-		_, path, ok := strings.Cut(pattern, " ")
-		if !ok {
-			path = pattern
-		}
-		if path == "/" {
-			continue // the catch-all answers 404 for every unknown path
-		}
+		method, path, _ := strings.Cut(pattern, " ")
 		// {$} anchors the end of the path and matches nothing itself.
-		path = strings.ReplaceAll(path, "{$}", "")
-		path = wildcard.ReplaceAllString(path, "x")
-		if path == "/x" {
-			path = "/"
-		}
+		path = wildcard.ReplaceAllString(strings.TrimSuffix(path, "{$}"), "x")
+		_, matched := mux.Handler(httptest.NewRequest(method, path, nil))
+		require.Equal(t, pattern, matched, "%s %s", method, path)
 		_, _, known := classifyPath(path)
 		assert.True(
 			t,

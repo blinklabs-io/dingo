@@ -226,7 +226,7 @@ func extractWithLimits(
 ) (string, error) {
 	t.Helper()
 	dest := filepath.Join(t.TempDir(), "out")
-	_, err := ExtractArchive(
+	err := extractTestArchive(
 		context.Background(), writeLimitsArchive(t, entries), dest, nil,
 		withArchiveLimits(limits),
 	)
@@ -359,7 +359,7 @@ func TestExtractArchiveRejectsSparseMembers(t *testing.T) {
 		t.Run(string(format), func(t *testing.T) {
 			t.Parallel()
 			dest := filepath.Join(t.TempDir(), "out")
-			_, err := ExtractArchive(
+			err := extractTestArchive(
 				t.Context(),
 				writeSparseArchive(t, "ledger/100/state", format),
 				dest,
@@ -451,7 +451,7 @@ func TestExtractArchiveRefusesUnexpectedMemberBeforeWriting(t *testing.T) {
 
 	dest := filepath.Join(t.TempDir(), "out")
 	require.NoError(t, os.MkdirAll(dest, 0o750))
-	_, err := ExtractArchive(
+	err := extractTestArchive(
 		context.Background(),
 		writeLimitsArchive(t, []limitsTestEntry{
 			{name: "extra", content: []byte("payload")},
@@ -487,7 +487,7 @@ func TestExtractArchiveVerifiesMemberDigest(t *testing.T) {
 	want := hex.EncodeToString(sum[:])
 
 	dest := filepath.Join(t.TempDir(), "ok")
-	_, err := ExtractArchive(
+	err := extractTestArchive(
 		context.Background(),
 		writeLimitsArchive(t, []limitsTestEntry{{name: "m", content: good}}),
 		dest, nil,
@@ -497,7 +497,7 @@ func TestExtractArchiveVerifiesMemberDigest(t *testing.T) {
 
 	dest = filepath.Join(t.TempDir(), "bad")
 	require.NoError(t, os.MkdirAll(dest, 0o750))
-	_, err = ExtractArchive(
+	err = extractTestArchive(
 		context.Background(),
 		writeLimitsArchive(t, []limitsTestEntry{
 			{name: "m", content: []byte("tampered")},

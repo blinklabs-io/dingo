@@ -68,7 +68,9 @@ type PeerConfig struct {
 	LedgerPeers func(ctx context.Context) ([]Peer, error)
 	// MinPeers is how many outbound peer connections the stack tries to
 	// hold. Inbound connections are not counted: any source may open one, so
-	// they cannot stand in for the peers the stack chose to dial.
+	// they cannot stand in for the peers the stack chose to dial. A dialed
+	// connection that reaches the remote address of one the stack already
+	// holds under another name is closed, so names for one server count once.
 	MinPeers int
 	// MaxPeers is the most peer connections it holds, inbound ones included.
 	// A connection that would exceed it is refused. Required.
@@ -99,8 +101,6 @@ type PeerConfig struct {
 	// Tests replace these.
 	dialPlain   func(ctx context.Context, address string) (net.Conn, error)
 	dialGuarded func(ctx context.Context, address string) (net.Conn, error)
-	now         func() time.Time
-	ledgerRetry time.Duration
 	listen      func(ctx context.Context, network, address string) (net.Listener, error)
 }
 
@@ -170,12 +170,6 @@ func (c *PeerConfig) applyDefaults() {
 	}
 	if c.BackoffMax <= 0 {
 		c.BackoffMax = 15 * time.Minute
-	}
-	if c.now == nil {
-		c.now = time.Now
-	}
-	if c.ledgerRetry <= 0 {
-		c.ledgerRetry = ledgerRetry
 	}
 }
 

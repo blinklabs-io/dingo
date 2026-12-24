@@ -47,6 +47,8 @@ type Config struct {
 	// Role is empty for the ledger's own database and RoleIndexer for the
 	// IndexerDB.
 	Role string
+	// IndexerProfile names a restricted partial IndexerDB schema.
+	IndexerProfile string
 	// IndexerLayout is "split" beside an IndexerDB and "shared" without one;
 	// empty means the caller does not know it and the indexer_layout gate is
 	// left unchecked.
@@ -243,6 +245,13 @@ type Database struct {
 	// deadlocks.
 	destructiveTransitionBarrier cancellableBarrier
 
+	// destructiveTransitionEpoch counts the edges of destructive transitions:
+	// it is incremented when one begins and again when it finishes, so it is
+	// odd while one runs and changes across any that overlapped an interval.
+	// Read snapshots sample it while they hold the shared side of the barrier,
+	// where it is even (see Txn.CheckNoDestructiveTransition).
+	destructiveTransitionEpoch atomic.Uint64
+
 	// utxoAsOfReads are the paged as-of UTxO reads in progress, which a
 	// UTxO rollback below their slot marks disturbed (see noteUtxoRollback).
 	utxoAsOfReadsMu sync.Mutex
@@ -396,7 +405,11 @@ func (d *Database) BeginDestructiveTransitionContext(
 	if err != nil {
 		return nil, err
 	}
-	return func() { d.destructiveTransitionBarrier.Unlock(token) }, nil
+	d.destructiveTransitionEpoch.Add(1)
+	return func() {
+		d.destructiveTransitionEpoch.Add(1)
+		d.destructiveTransitionBarrier.Unlock(token)
+	}, nil
 }
 
 // Config returns the config object used for the database instance
@@ -602,6 +615,9 @@ func (d *Database) init(ctx context.Context) error {
 	if err := d.CheckNodeSettings(ctx); err != nil {
 		return err
 	}
+	if d.config.IndexerProfile != "" {
+		return nil
+	}
 	// The API indexes live only in an IndexerDB's metadata store; the ledger's
 	// database keeps none, whatever its storage mode.
 	if !d.isIndexer() {
@@ -782,6 +798,11 @@ func New(
 	// The marker-resolving read path goes in before anything reads a block.
 	if err := db.initImmutable(); err != nil {
 		return db, err
+	}
+	// An IndexerDB reads blocks through the ledger database and keeps no
+	// ImmutableDB of its own.
+	if !db.isIndexer() {
+		db.RegisterDiskSizeSource("immutable", db.immutableDiskSize)
 	}
 	if err := db.init(ctx); err != nil {
 		// Database is available for recovery, so return it with error

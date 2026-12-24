@@ -70,8 +70,44 @@ func TestBlockTransactionTotalsSumsOutputsAndFees(t *testing.T) {
 	totals, err := store.GetBlockTransactionTotals(hash, nil)
 	require.NoError(t, err)
 	require.Equal(t, models.BlockTransactionTotals{
-		Output: "10000", Fees: "35",
+		Output: "10000", Fees: "35", TxCount: 5,
 	}, totals)
+}
+
+// A phase-2 invalid transaction pays its collateral, not its body fee, so the
+// block's fees count the collateral it forfeited, as Preprod block 1922997's
+// only transaction (body fee 2 ADA, collateral 3 ADA) shows.
+func TestBlockTransactionTotalsInvalidTransactionPaysCollateral(t *testing.T) {
+	t.Parallel()
+	store := newMigratedSQLiteStore(t)
+	hash := bytes.Repeat([]byte{0xa5}, 32)
+	db := store.writeDB
+	_, err := db.Exec(`INSERT INTO block_identity (hash) VALUES (?)`, hash)
+	require.NoError(t, err)
+	for i, row := range []struct {
+		fee, collateralFee string
+		valid              bool
+	}{
+		{"7", "0", true},
+		{"2000000", "3000000", false},
+	} {
+		result, err := db.Exec(
+			`INSERT INTO "transaction" (hash) VALUES (?)`,
+			bytes.Repeat([]byte{byte(i + 1)}, 32),
+		)
+		require.NoError(t, err)
+		id, err := result.LastInsertId()
+		require.NoError(t, err)
+		_, err = db.Exec(`INSERT INTO applied_transaction
+(tx_id, block_id, fee, collateral_fee, block_index, valid)
+VALUES (?, (SELECT id FROM block_identity WHERE hash = ?), ?, ?, ?, ?)`,
+			id, hash, row.fee, row.collateralFee, i, row.valid)
+		require.NoError(t, err)
+	}
+	totals, err := store.GetBlockTransactionTotals(hash, nil)
+	require.NoError(t, err)
+	require.Equal(t, "3000007", totals.Fees)
+	require.Equal(t, 2, totals.TxCount)
 }
 
 // TestBlockTransactionTotalsQueryIsIndexBacked guards the projection's stated
@@ -106,7 +142,9 @@ func TestBlockTransactionTotalsQueryIsIndexBacked(t *testing.T) {
 func BenchmarkBlockTransactionTotals(b *testing.B) {
 	store := newMigratedSQLiteStore(b)
 	hash := seedBlockAmountRows(b, store, 1000)
-	want := models.BlockTransactionTotals{Output: "2000000", Fees: "7000"}
+	want := models.BlockTransactionTotals{
+		Output: "2000000", Fees: "7000", TxCount: 1000,
+	}
 	project := func() (models.BlockTransactionTotals, error) {
 		return store.GetBlockTransactionTotals(hash, nil)
 	}
@@ -124,7 +162,7 @@ func BenchmarkBlockTransactionTotals(b *testing.B) {
 			}
 		}
 		return models.BlockTransactionTotals{
-			Output: output.String(), Fees: fees.String(),
+			Output: output.String(), Fees: fees.String(), TxCount: len(txs),
 		}, nil
 	}
 	for _, test := range []struct {

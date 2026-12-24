@@ -143,7 +143,7 @@ func (d *s3Destination) uploadAuthenticatedSnapshot(
 	// API right alongside this package's initial real-cloud test coverage.
 	uploader := manager.NewUploader(d.client) //nolint:staticcheck
 	if err := forEachSnapshotUploadFile(
-		ctx, root, files, snapshotUploadWorkers,
+		ctx, root, files,
 		func(ctx context.Context, file snapshotUploadFile, f *os.File) error {
 			key := d.objectKey(file.name)
 			_, uploadErr := uploader.Upload( //nolint:staticcheck
@@ -308,7 +308,7 @@ func (d *s3Destination) listSnapshots(
 				// A sub-path with no manifest.json object at all
 				// (ErrCloudSnapshotNotFound) is a snapshot still being
 				// written — skip it silently, same as the local
-				// lifecycle.ListSnapshots convention. Any other
+				// lifecycle.ListSnapshotsContext convention. Any other
 				// fetch/parse failure (corrupted manifest, checksum
 				// mismatch, a real storage error) is not that expected
 				// case and must not be swallowed the same way: it's

@@ -19,6 +19,7 @@ import (
 	"math"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/config/cardano"
@@ -222,38 +223,40 @@ func TestSlotTimeConverter_EpochInfoPrefersCache(t *testing.T) {
 func TestSlotTimeConverter_PastHorizon(t *testing.T) {
 	t.Parallel()
 
-	genesis := testShelleyGenesis(t)
-	const slotLength = time.Second
-	const epochSize = 100
-	const endSlot = 500
-	sum := boundedEraSummary(
-		genesis.SystemStart,
-		slotLength,
-		epochSize,
-		endSlot,
-	)
+	synctest.Test(t, func(t *testing.T) {
+		const slotLength = time.Second
+		const epochSize = 100
+		const endSlot = 500
+		genesis := testShelleyGenesis(t)
+		genesis.SystemStart = time.Now().UTC().Add(-(endSlot * slotLength))
+		sum := boundedEraSummary(
+			genesis.SystemStart,
+			slotLength,
+			epochSize,
+			endSlot,
+		)
 
-	// now is fixed just past the horizon boundary, so the next-slot
-	// extrapolation the operational slot clock relies on stays deterministic.
-	now := genesis.SystemStart.Add(endSlot * slotLength)
-	conv := NewSlotTimeConverter(SlotTimeConverterDeps{
-		ShelleyGenesis:  func() *shelley.ShelleyGenesis { return genesis },
-		HardForkSummary: func(uint64) (*hardfork.Summary, error) { return sum, nil },
+		// now is fixed just past the horizon boundary, so the next-slot
+		// extrapolation the operational slot clock relies on stays deterministic.
+		now := genesis.SystemStart.Add(endSlot * slotLength)
+		conv := NewSlotTimeConverter(SlotTimeConverterDeps{
+			ShelleyGenesis:  func() *shelley.ShelleyGenesis { return genesis },
+			HardForkSummary: func(uint64) (*hardfork.Summary, error) { return sum, nil },
+		})
+
+		// The next slot past the horizon must still resolve via extrapolation.
+		when, err := conv.SlotToTime(endSlot)
+		require.NoError(t, err)
+		assert.Equal(t, now, when)
+
+		// A slot far past the horizon must not be extrapolated.
+		_, err = conv.SlotToTime(endSlot + 1_000_000)
+		require.ErrorIs(t, err, hardfork.ErrPastHorizon)
+
+		// SlotToEpoch has no near-now fallback and remains strictly bounded.
+		_, err = conv.SlotToEpoch(endSlot)
+		require.ErrorIs(t, err, hardfork.ErrPastHorizon)
 	})
-	conv.nowFunc = func() time.Time { return now }
-
-	// The next slot past the horizon must still resolve via extrapolation.
-	when, err := conv.SlotToTime(endSlot)
-	require.NoError(t, err)
-	assert.Equal(t, now, when)
-
-	// A slot far past the horizon must not be extrapolated.
-	_, err = conv.SlotToTime(endSlot + 1_000_000)
-	require.ErrorIs(t, err, hardfork.ErrPastHorizon)
-
-	// SlotToEpoch has no near-now fallback and remains strictly bounded.
-	_, err = conv.SlotToEpoch(endSlot)
-	require.ErrorIs(t, err, hardfork.ErrPastHorizon)
 }
 
 func TestSlotTimeConverter_EndorserBlockWaitDuration(t *testing.T) {
@@ -298,39 +301,33 @@ func TestSlotTimeConverter_EndorserBlockWaitDurationOverflow(t *testing.T) {
 	)
 }
 
-// TestSlotTimeConverter_TimeToSlotNearNowUsesInjectedClock proves that
-// TimeToSlot's near-now fallback (taken when the hardfork summary is
-// unavailable) derives the returned slot from the converter's own clock, not
-// the real wall clock — so a test-injected nowFunc consistently gates and
-// computes the fallback from the same time.
-func TestSlotTimeConverter_TimeToSlotNearNowUsesInjectedClock(t *testing.T) {
+// Near-now estimation without a cached epoch measures the current slot from
+// the wall clock, even when the requested time is a little earlier.
+func TestSlotTimeConverter_TimeToSlotNearNowUsesCurrentSlot(t *testing.T) {
 	t.Parallel()
 
-	genesis := testShelleyGenesis(t)
-	// A synthetic "now" far from the real wall clock: if the fallback ever
-	// read time.Since(SystemStart) directly, this would compute a wildly
-	// different (and likely far-future-looking) slot than the one implied by
-	// the injected clock.
-	fakeNow := genesis.SystemStart.Add(365 * 24 * time.Hour)
+	synctest.Test(t, func(t *testing.T) {
+		genesis := testShelleyGenesis(t)
+		now := time.Now().UTC()
+		genesis.SystemStart = now.Add(-365 * 24 * time.Hour)
 
-	conv := NewSlotTimeConverter(SlotTimeConverterDeps{
-		ShelleyGenesis: func() *shelley.ShelleyGenesis { return genesis },
-		HardForkSummary: func(uint64) (*hardfork.Summary, error) {
-			return nil, errors.New("no epochs in cache")
-		},
+		conv := NewSlotTimeConverter(SlotTimeConverterDeps{
+			ShelleyGenesis: func() *shelley.ShelleyGenesis { return genesis },
+			HardForkSummary: func(uint64) (*hardfork.Summary, error) {
+				return nil, errors.New("no epochs in cache")
+			},
+		})
+
+		slot, err := conv.TimeToSlot(now.Add(-2 * time.Second))
+		require.NoError(t, err)
+
+		slotLenMs := shelleySlotLengthMs(genesis)
+		require.Positive(t, slotLenMs)
+		wantSlot := uint64(now.Sub(genesis.SystemStart)/time.Millisecond) /
+			slotLenMs
+		assert.Equal(t, wantSlot, slot,
+			"the near-now fallback must derive its slot from the current time")
 	})
-	conv.nowFunc = func() time.Time { return fakeNow }
-
-	slot, err := conv.TimeToSlot(fakeNow)
-	require.NoError(t, err)
-
-	slotLenMs := shelleySlotLengthMs(genesis)
-	require.Positive(t, slotLenMs)
-	wantSlot := uint64(fakeNow.Sub(genesis.SystemStart)/time.Millisecond) /
-		slotLenMs
-	assert.Equal(t, wantSlot, slot,
-		"the near-now fallback must derive its slot from the injected clock, "+
-			"not the real wall clock")
 }
 
 // The Preview chain state around the block that wedged the node, taken from
@@ -424,64 +421,60 @@ func TestSlotTimeConverter_SlotToTimeWithHorizonFromAnchorsAtParent(
 ) {
 	t.Parallel()
 
-	genesis := testShelleyGenesis(t)
-	conv := NewSlotTimeConverter(SlotTimeConverterDeps{
-		ShelleyGenesis: func() *shelley.ShelleyGenesis { return genesis },
-		HardForkSummary: func(
-			horizonAnchorSlot uint64,
-		) (*hardfork.Summary, error) {
-			return previewSummaryAnchoredAt(
-				t,
-				genesis.SystemStart,
-				horizonAnchorSlot,
-			), nil
-		},
+	synctest.Test(t, func(t *testing.T) {
+		genesis := testShelleyGenesis(t)
+		conv := NewSlotTimeConverter(SlotTimeConverterDeps{
+			ShelleyGenesis: func() *shelley.ShelleyGenesis { return genesis },
+			HardForkSummary: func(
+				horizonAnchorSlot uint64,
+			) (*hardfork.Summary, error) {
+				return previewSummaryAnchoredAt(
+					t,
+					genesis.SystemStart,
+					horizonAnchorSlot,
+				), nil
+			},
+		})
+		// The published tip is where the horizon used to be measured from, and it
+		// is what wedged the replay.
+		_, err := conv.SlotToTimeWithHorizonFrom(0, previewTxUpperBound)
+		require.ErrorIs(t, err, hardfork.ErrPastHorizon,
+			"the published tip must still leave this bound past the horizon; "+
+				"if it does not, the fixture no longer reproduces #3844")
+		_, err = conv.SlotToTime(previewTxUpperBound)
+		require.ErrorIs(t, err, hardfork.ErrPastHorizon,
+			"the unanchored converter is unchanged")
+
+		// Anchored at the block's real predecessor, the same bound converts.
+		when, err := conv.SlotToTimeWithHorizonFrom(
+			previewParentSlot,
+			previewTxUpperBound,
+		)
+		require.NoError(t, err,
+			"the block that wedged the replay must convert its Plutus validity "+
+				"bound when the horizon is measured from its own predecessor")
+		assert.Equal(
+			t,
+			previewSlotTime(genesis.SystemStart, previewTxUpperBound),
+			when,
+		)
+
+		// The anchored horizon is a real bound, not a formality.
+		_, err = conv.SlotToTimeWithHorizonFrom(
+			previewParentSlot,
+			previewParentHorizon,
+		)
+		require.ErrorIs(t, err, hardfork.ErrPastHorizon,
+			"a bound past the anchored horizon must still be refused, matching "+
+				"cardano-ledger's TimeTranslationPastHorizon")
+
+		// An anchor behind the published tip cannot shrink the horizon.
+		_, err = conv.SlotToTimeWithHorizonFrom(
+			previewEraStartSlot,
+			previewTipHorizonSlot-1,
+		)
+		require.NoError(t, err)
 	})
-	// Pinned to the era start so no near-now extrapolation can account for any
-	// result below: every slot under test is weeks away from it.
-	conv.nowFunc = func() time.Time {
-		return previewSlotTime(genesis.SystemStart, previewEraStartSlot)
-	}
-
-	// The published tip is where the horizon used to be measured from, and it
-	// is what wedged the replay.
-	_, err := conv.SlotToTimeWithHorizonFrom(0, previewTxUpperBound)
-	require.ErrorIs(t, err, hardfork.ErrPastHorizon,
-		"the published tip must still leave this bound past the horizon; "+
-			"if it does not, the fixture no longer reproduces #3844")
-	_, err = conv.SlotToTime(previewTxUpperBound)
-	require.ErrorIs(t, err, hardfork.ErrPastHorizon,
-		"the unanchored converter is unchanged")
-
-	// Anchored at the block's real predecessor, the same bound converts.
-	when, err := conv.SlotToTimeWithHorizonFrom(
-		previewParentSlot,
-		previewTxUpperBound,
-	)
-	require.NoError(t, err,
-		"the block that wedged the replay must convert its Plutus validity "+
-			"bound when the horizon is measured from its own predecessor")
-	assert.Equal(
-		t,
-		previewSlotTime(genesis.SystemStart, previewTxUpperBound),
-		when,
-	)
-
-	// The anchored horizon is a real bound, not a formality.
-	_, err = conv.SlotToTimeWithHorizonFrom(
-		previewParentSlot,
-		previewParentHorizon,
-	)
-	require.ErrorIs(t, err, hardfork.ErrPastHorizon,
-		"a bound past the anchored horizon must still be refused, matching "+
-			"cardano-ledger's TimeTranslationPastHorizon")
-
-	// An anchor behind the published tip cannot shrink the horizon.
-	_, err = conv.SlotToTimeWithHorizonFrom(
-		previewEraStartSlot,
-		previewTipHorizonSlot-1,
-	)
-	require.NoError(t, err)
 }
 
 // TestSlotTimeConverter_SlotToTimeWithHorizonFromSharesPrelude pins the shared
@@ -516,7 +509,6 @@ func TestSlotTimeConverter_SlotToTimeWithHorizonFromSharesPrelude(
 			return sum, nil
 		},
 	})
-	conv.nowFunc = func() time.Time { return genesis.SystemStart }
 
 	_, err := conv.SlotToTimeWithHorizonFrom(endSlot-2, endSlot-1)
 	require.NoError(t, err)
@@ -550,73 +542,75 @@ func TestSlotTimeConverter_SlotToTimeWithHorizonFromSharesPrelude(
 func TestSlotTimeConverter_NearNowUsesCachedCurrentEra(t *testing.T) {
 	t.Parallel()
 
-	genesis := testShelleyGenesis(t)
-	currentSlotLength := time.Second
-	currentEraEnd := hardfork.Bound{
-		RelativeTime: 500 * currentSlotLength,
-		Slot:         500,
-		Epoch:        5,
-	}
-	forecastEnd := hardfork.Bound{
-		RelativeTime: 700 * currentSlotLength,
-		Slot:         600,
-		Epoch:        6,
-	}
-	sum := &hardfork.Summary{
-		SystemStart: genesis.SystemStart,
-		Eras: []hardfork.EraSummary{
-			{
-				EraID: 4,
-				Start: hardfork.Bound{},
-				End:   &currentEraEnd,
-				Params: hardfork.EraParams{
-					EpochSize:  100,
-					SlotLength: currentSlotLength,
+	synctest.Test(t, func(t *testing.T) {
+		currentSlotLength := time.Second
+		currentEraEnd := hardfork.Bound{
+			RelativeTime: 500 * currentSlotLength,
+			Slot:         500,
+			Epoch:        5,
+		}
+		forecastEnd := hardfork.Bound{
+			RelativeTime: 700 * currentSlotLength,
+			Slot:         600,
+			Epoch:        6,
+		}
+		const pastSlot = 650
+		genesis := testShelleyGenesis(t)
+		genesis.SystemStart = time.Now().UTC().Add(-(pastSlot * currentSlotLength))
+		sum := &hardfork.Summary{
+			SystemStart: genesis.SystemStart,
+			Eras: []hardfork.EraSummary{
+				{
+					EraID: 4,
+					Start: hardfork.Bound{},
+					End:   &currentEraEnd,
+					Params: hardfork.EraParams{
+						EpochSize:  100,
+						SlotLength: currentSlotLength,
+					},
+				},
+				{
+					EraID: 5,
+					Start: currentEraEnd,
+					End:   &forecastEnd,
+					Params: hardfork.EraParams{
+						EpochSize:  100,
+						SlotLength: 2 * currentSlotLength,
+					},
 				},
 			},
-			{
-				EraID: 5,
-				Start: currentEraEnd,
-				End:   &forecastEnd,
-				Params: hardfork.EraParams{
-					EpochSize:  100,
-					SlotLength: 2 * currentSlotLength,
-				},
+		}
+		conv := NewSlotTimeConverter(SlotTimeConverterDeps{
+			EpochCache: func() []models.Epoch {
+				return []models.Epoch{{
+					EpochId:       4,
+					StartSlot:     400,
+					SlotLength:    1000,
+					LengthInSlots: 100,
+					EraId:         4,
+				}}
 			},
-		},
-	}
-	conv := NewSlotTimeConverter(SlotTimeConverterDeps{
-		EpochCache: func() []models.Epoch {
-			return []models.Epoch{{
-				EpochId:       4,
-				StartSlot:     400,
-				SlotLength:    1000,
-				LengthInSlots: 100,
-				EraId:         4,
-			}}
-		},
-		ShelleyGenesis: func() *shelley.ShelleyGenesis { return genesis },
-		HardForkSummary: func(uint64) (*hardfork.Summary, error) {
-			return sum, nil
-		},
+			ShelleyGenesis: func() *shelley.ShelleyGenesis { return genesis },
+			HardForkSummary: func(uint64) (*hardfork.Summary, error) {
+				return sum, nil
+			},
+		})
+
+		// The slot clock asks about the slot it is living in, so pin the clock to
+		// the time the cached current era gives that slot. Reading the forecast
+		// successor's 2s slot length instead would place it 150s away and fail the
+		// operational window.
+		wantTime := genesis.SystemStart.Add(pastSlot * currentSlotLength)
+
+		when, err := conv.SlotToTime(pastSlot)
+		require.NoError(t, err)
+		assert.Equal(
+			t,
+			wantTime,
+			when,
+			"near-now extrapolation must use the cached current-era slot length",
+		)
 	})
-
-	const pastSlot = 650
-	// The slot clock asks about the slot it is living in, so pin the clock to
-	// the time the cached current era gives that slot. Reading the forecast
-	// successor's 2s slot length instead would place it 150s away and fail the
-	// operational window.
-	wantTime := genesis.SystemStart.Add(pastSlot * currentSlotLength)
-	conv.nowFunc = func() time.Time { return wantTime }
-
-	when, err := conv.SlotToTime(pastSlot)
-	require.NoError(t, err)
-	assert.Equal(
-		t,
-		wantTime,
-		when,
-		"near-now extrapolation must use the cached current-era slot length",
-	)
 }
 
 // TestSlotTimeConverter_SnapshotMismatchFailsClosed models an era publication
@@ -628,70 +622,45 @@ func TestSlotTimeConverter_NearNowUsesCachedCurrentEra(t *testing.T) {
 func TestSlotTimeConverter_SnapshotMismatchFailsClosed(t *testing.T) {
 	t.Parallel()
 
-	genesis := testShelleyGenesis(t)
-	const slotLength = time.Second
-	const epochSize = 100
-	const endSlot = 500
-	sum := boundedEraSummary(
-		genesis.SystemStart,
-		slotLength,
-		epochSize,
-		endSlot,
-	)
-	conv := NewSlotTimeConverter(SlotTimeConverterDeps{
-		EpochCache: func() []models.Epoch {
-			return []models.Epoch{{
-				EpochId:       5,
-				StartSlot:     endSlot,
-				SlotLength:    2_000,
-				LengthInSlots: epochSize,
-				EraId:         5,
-			}}
-		},
-		ShelleyGenesis: func() *shelley.ShelleyGenesis { return genesis },
-		HardForkSummary: func(uint64) (*hardfork.Summary, error) {
-			return sum, nil
-		},
-	})
-	boundaryTime := genesis.SystemStart.Add(endSlot * slotLength)
-	conv.nowFunc = func() time.Time { return boundaryTime }
-
-	tests := []struct {
-		name    string
-		convert func() error
-		message string
-	}{
-		{
-			name: "slot to time",
-			convert: func() error {
-				_, err := conv.SlotToTime(endSlot)
-				return err
+	synctest.Test(t, func(t *testing.T) {
+		const slotLength = time.Second
+		const epochSize = 100
+		const endSlot = 500
+		genesis := testShelleyGenesis(t)
+		genesis.SystemStart = time.Now().UTC().Add(-(endSlot * slotLength))
+		sum := boundedEraSummary(
+			genesis.SystemStart,
+			slotLength,
+			epochSize,
+			endSlot,
+		)
+		conv := NewSlotTimeConverter(SlotTimeConverterDeps{
+			EpochCache: func() []models.Epoch {
+				return []models.Epoch{{
+					EpochId:       5,
+					StartSlot:     endSlot,
+					SlotLength:    2_000,
+					LengthInSlots: epochSize,
+					EraId:         5,
+				}}
 			},
-			message: "the operational path must remain horizon-bounded on a snapshot mismatch",
-		},
-		{
-			name: "slot to time with horizon anchor",
-			convert: func() error {
-				_, err := conv.SlotToTimeWithHorizonFrom(endSlot-1, endSlot)
-				return err
+			ShelleyGenesis: func() *shelley.ShelleyGenesis { return genesis },
+			HardForkSummary: func(uint64) (*hardfork.Summary, error) {
+				return sum, nil
 			},
-			message: "the validation path must never extrapolate past its anchored horizon",
-		},
-		{
-			name: "time to slot",
-			convert: func() error {
-				_, err := conv.TimeToSlot(boundaryTime)
-				return err
-			},
-			message: "the inverse operational path must remain horizon-bounded on a snapshot mismatch",
-		},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			require.ErrorIs(t, test.convert(), hardfork.ErrPastHorizon,
-				test.message)
 		})
-	}
+		boundaryTime := genesis.SystemStart.Add(endSlot * slotLength)
+
+		_, err := conv.SlotToTime(endSlot)
+		require.ErrorIs(t, err, hardfork.ErrPastHorizon,
+			"slot to time must preserve the horizon on a snapshot mismatch")
+		_, err = conv.SlotToTimeWithHorizonFrom(endSlot-1, endSlot)
+		require.ErrorIs(t, err, hardfork.ErrPastHorizon,
+			"validation must preserve its anchored horizon")
+		_, err = conv.TimeToSlot(boundaryTime)
+		require.ErrorIs(t, err, hardfork.ErrPastHorizon,
+			"time to slot must preserve the horizon on a snapshot mismatch")
+	})
 }
 
 // futureSystemStartCfg returns a CardanoNodeConfig whose Shelley

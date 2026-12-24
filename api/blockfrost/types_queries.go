@@ -115,14 +115,14 @@ type ScriptCBORResponse struct {
 
 // ScriptRedeemerResponse is one redeemer that executed a script.
 type ScriptRedeemerResponse struct {
-	TxHash           string  `json:"tx_hash"`
-	TxIndex          int     `json:"tx_index"`
-	Purpose          string  `json:"purpose"`
-	RedeemerDataHash string  `json:"redeemer_data_hash"`
-	DatumHash        *string `json:"datum_hash"`
-	UnitMem          string  `json:"unit_mem"`
-	UnitSteps        string  `json:"unit_steps"`
-	Fee              string  `json:"fee"`
+	TxHash           string `json:"tx_hash"`
+	TxIndex          int    `json:"tx_index"`
+	Purpose          string `json:"purpose"`
+	RedeemerDataHash string `json:"redeemer_data_hash"`
+	DatumHash        string `json:"datum_hash"`
+	UnitMem          string `json:"unit_mem"`
+	UnitSteps        string `json:"unit_steps"`
+	Fee              string `json:"fee"`
 }
 
 // ScriptUTXOResponse is one UTxO carrying a script as a reference script.

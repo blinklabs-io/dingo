@@ -40,12 +40,11 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/dingo"
-	"github.com/blinklabs-io/dingo/api/blockfrost"
-	"github.com/blinklabs-io/dingo/api/kupo"
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/internal/config"
 	internalplugins "github.com/blinklabs-io/dingo/internal/plugins"
 	"github.com/blinklabs-io/dingo/internal/settingsresolve"
+	"github.com/blinklabs-io/dingo/internal/test/openapiconformance"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/internal/utxoset"
 	"github.com/blinklabs-io/dingo/ledger"
@@ -70,7 +69,9 @@ var legacyParityArchive = filepath.Join(
 
 // parityNode is a started node and the base URLs of its API servers.
 type parityNode struct {
-	name       string
+	name string
+	// client is the one HTTP client every request to this node uses.
+	client     *http.Client
 	blockfrost string
 	kupo       string
 	mesh       string
@@ -183,7 +184,7 @@ func startParityNode(
 	extra ...dingo.ConfigOptionFunc,
 ) parityNode {
 	t.Helper()
-	pn := parityNode{name: name}
+	pn := parityNode{name: name, client: testutil.NewHTTPClient(t)}
 	ports, listen := parityListeners(t)
 	blockfrostPort := ports["blockfrost"]
 	meshPort := ports["mesh"]
@@ -197,6 +198,13 @@ func startParityNode(
 	pn.utxorpc = base(utxorpcPort)
 	pn.kupo = base(kupoPort)
 
+	apiPort := func(capability plugin.Capability, port uint) dingo.ConfigOptionFunc {
+		return dingo.WithPluginSelection(capability, plugin.Selection{
+			Provider: "builtin",
+			Config:   map[string]any{"port": port},
+		})
+	}
+
 	opts := []dingo.ConfigOptionFunc{
 		dingo.WithAPIListenerFactory(listen),
 		dingo.WithDatabasePath(dir),
@@ -209,16 +217,10 @@ func startParityNode(
 		}),
 		dingo.WithBindAddr("127.0.0.1"),
 		dingo.WithNetwork("preview"),
-		dingo.WithUtxorpcPort(utxorpcPort),
-		dingo.WithBlockfrostPort(blockfrostPort),
-		dingo.WithMeshPort(meshPort),
-		dingo.WithPluginSelection(
-			plugin.CapabilityAPIKupo,
-			plugin.Selection{
-				Provider: "builtin",
-				Config:   map[string]any{"port": kupoPort},
-			},
-		),
+		apiPort(plugin.CapabilityAPIUtxorpc, utxorpcPort),
+		apiPort(plugin.CapabilityAPIBlockfrost, blockfrostPort),
+		apiPort(plugin.CapabilityAPIMesh, meshPort),
+		apiPort(plugin.CapabilityAPIKupo, kupoPort),
 		// The shutdown deadline bounds Stop's phases, and a store close
 		// outlives it; a package of parallel tests makes a close of a few
 		// hundred milliseconds take longer than a short bound, which Stop
@@ -252,13 +254,14 @@ func startParityNode(
 		}
 	})
 	t.Cleanup(pn.stop)
+	client := pn.client
 	require.Eventually(t, func() bool {
 		select {
 		case err := <-runErr:
 			t.Fatalf("%s node run ended early: %v", name, err)
 		default:
 		}
-		resp, err := http.Get(pn.blockfrost + "/api/v0/health") //nolint:noctx
+		resp, err := client.Get(pn.blockfrost + "/api/v0/health") //nolint:noctx
 		if err != nil {
 			return false
 		}
@@ -276,6 +279,7 @@ type apiResponse struct {
 
 func parityDo(
 	t *testing.T,
+	client *http.Client,
 	method, target, payload string,
 ) apiResponse {
 	t.Helper()
@@ -286,7 +290,7 @@ func parityDo(
 	if payload != "" {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := http.DefaultClient.Do(req) //nolint:gosec
+	resp, err := client.Do(req) //nolint:gosec
 	require.NoError(t, err, target)
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
@@ -402,7 +406,7 @@ func parityGenesisTxs(
 // getJSON decodes a successful GET from a node into v.
 func (p parityNode) getJSON(t *testing.T, path string, v any) bool {
 	t.Helper()
-	r := parityDo(t, http.MethodGet, p.blockfrost+path, "")
+	r := parityDo(t, p.client, http.MethodGet, p.blockfrost+path, "")
 	if r.status != http.StatusOK {
 		return false
 	}
@@ -439,6 +443,7 @@ func waitParityTip(t *testing.T, fresh, migrated parityNode) {
 		for _, p := range []parityNode{fresh, migrated} {
 			r := parityDo(
 				t,
+				p.client,
 				http.MethodGet,
 				p.blockfrost+"/api/v0/epochs/latest",
 				"",
@@ -505,7 +510,7 @@ func discoverParityIDs(t *testing.T, ref parityNode) parityIDs {
 	ids.latestSlot, ids.latestEpoch = latest.Slot, latest.Epoch
 	ids.earlyEpoch = 1
 	list := func(path, key string, limit int) []string {
-		r := parityDo(t, http.MethodGet, ref.blockfrost+path, "")
+		r := parityDo(t, ref.client, http.MethodGet, ref.blockfrost+path, "")
 		if r.status != http.StatusOK {
 			return nil
 		}
@@ -599,13 +604,11 @@ func (ids parityIDs) first(list []string, def string) string {
 
 const parityMissingHash = "00000000000000000000000000000000000000000000000000000000000000ff"
 
-// expand turns a route pattern into concrete requests: each placeholder takes
-// every candidate value (bounded), so an empty-list parameter still checks the
-// route against the unknown-id answer.
-func (ids parityIDs) expand(pattern string) []string {
-	path := strings.TrimPrefix(
-		pattern[strings.Index(pattern, " ")+1:], "",
-	)
+func (ids parityIDs) blockfrostPaths(t *testing.T) []string {
+	t.Helper()
+	govActionID := lcommon.GovActionId{}
+	govAction, err := govActionID.MarshalText()
+	require.NoError(t, err)
 	candidates := map[string][]string{
 		"stake_address": append(
 			capList(
@@ -648,53 +651,58 @@ func (ids parityIDs) expand(pattern string) []string {
 			"drep_always_abstain",
 			"drep1zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
 		},
-		"first":  {parityMissingHash},
-		"second": {"0"},
-		"third":  {"0"},
+		"tx_hash":       {parityMissingHash},
+		"cert_index":    {"0"},
+		"gov_action_id": {string(govAction)},
+		"policy_id":     {parityMissingHash[:56]},
+		"xpub":          {strings.Repeat("ab", 64)},
+		"role":          {"0"},
+		"index":         {"0"},
+		"IPFS_path":     {parityMissingHash},
+		"ticker":        {"ADA"},
 	}
-	sections := map[string][]string{
-		"/blocks/{hash_or_number}/{section}": {
-			"next",
-			"previous",
-			"txs",
-			"addresses",
-		},
-		"/assets/{asset}/{section}": {
-			"history",
-			"txs",
-			"transactions",
-			"addresses",
-		},
-		"/scripts/{script_hash}/{section}": {"json", "cbor", "redeemers"},
+	paths := []string{"/", "/health", "/health/clock"}
+	for _, path := range parityGETTemplates(t, "blockfrost", "openapi-v0.1.93.yaml") {
+		paths = append(paths, expandParityPath(t, "/api/v0"+path, candidates)...)
 	}
-	var secs []string
-	for suffix, v := range sections {
-		if strings.HasSuffix(path, suffix) {
-			secs = v
+	return paths
+}
+
+// parityGETTemplates reads the pinned public contracts. Keeping the request
+// walk independent of route registration lets it exercise the same URLs even
+// when routing differs between node configurations.
+func parityGETTemplates(t *testing.T, api, spec string) []string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("..", "..", "api", api, "testdata", spec))
+	require.NoError(t, err)
+	document, err := openapiconformance.ParseYAML(data)
+	require.NoError(t, err)
+	var paths []string
+	for _, operation := range document.Operations() {
+		if operation.Method == http.MethodGet {
+			paths = append(paths, operation.Path)
 		}
 	}
+	return paths
+}
+
+var parityPathParameter = regexp.MustCompile(`\{([^{}]+)\}`)
+
+// expandParityPath builds concrete requests over bounded inputs from the
+// fixture, including unknown IDs where a matching item may be absent.
+func expandParityPath(t *testing.T, path string, candidates map[string][]string) []string {
+	t.Helper()
 	paths := []string{path}
-	for _, ph := range []string{
-		"stake_address", "address", "hash_or_number", "hash", "label",
-		"pool_id", "script_hash", "asset", "datum_hash", "epoch_number",
-		"number", "slot_number", "cc_id", "drep_id", "first", "second",
-		"third", "section",
-	} {
-		token := "{" + ph + "}"
-		var next []string
+	for _, match := range parityPathParameter.FindAllStringSubmatch(path, -1) {
+		token, parameter := match[0], match[1]
+		values := candidates[parameter]
+		require.NotEmpty(t, values, "no candidate for %s in %s", parameter, path)
+		next := make([]string, 0, len(paths)*len(values))
 		for _, p := range paths {
-			if !strings.Contains(p, token) {
-				next = append(next, p)
-				continue
-			}
-			vals := candidates[ph]
-			if ph == "section" {
-				vals = secs
-			}
-			for _, v := range vals {
+			for _, value := range values {
 				next = append(
 					next,
-					strings.Replace(p, token, url.PathEscape(v), 1),
+					strings.Replace(p, token, url.PathEscape(value), 1),
 				)
 			}
 		}
@@ -840,14 +848,14 @@ func requireNodesServeTheSame(
 		// An epoch the chain has not reached is an error both nodes answer,
 		// compared like any other answer.
 		if label == "blockfrost" && epochStakesPath.MatchString(path) &&
-			parityDo(t, method, aBase+path, payload).status == http.StatusOK {
+			parityDo(t, a.client, method, aBase+path, payload).status == http.StatusOK {
 			// The listing pages by row id, so which rows a page holds
 			// follows the order the rows were written in: the released
 			// version wrote a snapshot's stake rows as it captured them,
 			// and the IndexerDB writer copies them by key. Whole
 			// distributions are compared.
-			want := allPages(t, aBase+path)
-			got := allPages(t, bBase+path)
+			want := allPages(t, a.client, aBase+path)
+			got := allPages(t, b.client, bBase+path)
 			if !slices.Equal(want, got) {
 				missing, extra := diffLines(want, got)
 				diffs = append(diffs, fmt.Sprintf(
@@ -859,9 +867,9 @@ func requireNodesServeTheSame(
 			return
 		}
 		began := time.Now()
-		want := parityDo(t, method, aBase+path, payload)
+		want := parityDo(t, a.client, method, aBase+path, payload)
 		mid := time.Now()
-		got := parityDo(t, method, bBase+path, payload)
+		got := parityDo(t, b.client, method, bBase+path, payload)
 		timings = append(timings, fmt.Sprintf(
 			"%6dms fresh %6dms migrated %s %s", mid.Sub(began).Milliseconds(),
 			time.Since(mid).Milliseconds(), method, truncate(path, 90),
@@ -895,28 +903,18 @@ func requireNodesServeTheSame(
 		))
 	}
 
-	checked := 0
-	for _, pattern := range blockfrost.RoutePatterns() {
-		method, _, _ := strings.Cut(pattern, " ")
-		if method != http.MethodGet {
-			continue
-		}
-		paths := ids.expand(pattern)
-		require.NotEmpty(t, paths, "no request for %s", pattern)
-		for _, p := range paths {
-			checked++
-			compare("blockfrost", method, p, "", fresh, migrated,
-				fresh.blockfrost, migrated.blockfrost)
-		}
+	blockfrostPaths := ids.blockfrostPaths(t)
+	require.Greater(t, len(blockfrostPaths), 100, "the route walk covered the API")
+	for _, p := range blockfrostPaths {
+		compare("blockfrost", http.MethodGet, p, "", fresh, migrated,
+			fresh.blockfrost, migrated.blockfrost)
 	}
-	require.Greater(t, checked, 100, "the route walk covered the API")
-	kupoChecked := 0
-	for _, p := range ids.kupoPaths(t, kupo.RoutePatterns()) {
-		kupoChecked++
+	kupoPaths := ids.kupoPaths(t)
+	require.Greater(t, len(kupoPaths), 10, "the Kupo walk covered the API")
+	for _, p := range kupoPaths {
 		compare("kupo", http.MethodGet, p, "", fresh, migrated,
 			fresh.kupo, migrated.kupo)
 	}
-	require.Greater(t, kupoChecked, 10, "the Kupo walk covered the API")
 
 	meshChecked := 0
 	for _, r := range ids.meshRequests(t, fresh) {
@@ -954,7 +952,7 @@ func requireNodesServeTheSame(
 
 // kupoPaths expands the Kupo GET routes over the discovered addresses, assets
 // and slots.
-func (ids parityIDs) kupoPaths(t *testing.T, patterns []string) []string {
+func (ids parityIDs) kupoPaths(t *testing.T) []string {
 	t.Helper()
 	candidates := map[string][]string{
 		"pattern": {
@@ -964,11 +962,11 @@ func (ids parityIDs) kupoPaths(t *testing.T, patterns []string) []string {
 		},
 		"payment":    {"*"},
 		"delegation": {"*"},
-		"datum_hash": {parityMissingHash},
-		"script_hash": append(
+		"datum-hash": {parityMissingHash},
+		"script-hash": append(
 			capList(ids.scripts, 2), parityMissingHash[:56],
 		),
-		"slot_no": {
+		"slot-no": {
 			strconv.FormatUint(ids.latestSlot, 10),
 			strconv.FormatUint(ids.latestSlot/2, 10),
 		},
@@ -980,44 +978,24 @@ func (ids parityIDs) kupoPaths(t *testing.T, patterns []string) []string {
 	)
 	queries := []string{"", "?unspent", "?spent"}
 	wildcardQueries := []string{"?" + window, "?unspent&" + window}
+	templates := parityGETTemplates(t, "kupo", "kupo-api-v2.12.0.yaml")
+	// Kupo also accepts these forms and the /v1 prefix as aliases.
+	templates = append(templates, "/matches/{payment}/{delegation}", "/patterns/{payment}/{delegation}")
 	var out []string
-	for _, pattern := range patterns {
-		method, path, _ := strings.Cut(pattern, " ")
-		if method != http.MethodGet {
-			continue
-		}
-		paths := []string{path}
-		for ph, vals := range candidates {
-			token := "{" + ph + "}"
-			var next []string
-			for _, p := range paths {
-				if !strings.Contains(p, token) {
-					next = append(next, p)
-					continue
-				}
-				for _, v := range vals {
-					next = append(
-						next,
-						strings.Replace(p, token, url.PathEscape(v), 1),
-					)
-				}
-			}
-			paths = next
-		}
-		require.NotEmpty(t, paths, "no request for %s", pattern)
-		for _, p := range paths {
-			if strings.HasPrefix(strings.TrimPrefix(p, "/v1"), "/matches") {
+	for _, template := range templates {
+		for _, p := range expandParityPath(t, template, candidates) {
+			if strings.HasPrefix(p, "/matches") {
 				qs := queries
 				if strings.HasSuffix(p, "/matches") || strings.Contains(p, "%2A") &&
 					!strings.Contains(p, ".%2A") {
 					qs = wildcardQueries
 				}
 				for _, q := range qs {
-					out = append(out, p+q)
+					out = append(out, p+q, "/v1"+p+q)
 				}
 				continue
 			}
-			out = append(out, p)
+			out = append(out, p, "/v1"+p)
 		}
 	}
 	return out
@@ -1032,7 +1010,7 @@ func (ids parityIDs) meshRequests(
 	ref parityNode,
 ) []parityRequest {
 	t.Helper()
-	list := parityDo(t, http.MethodPost, ref.mesh+"/network/list",
+	list := parityDo(t, ref.client, http.MethodPost, ref.mesh+"/network/list",
 		`{"metadata":{}}`)
 	require.Equal(t, http.StatusOK, list.status, list.body)
 	var networks struct {
@@ -1101,7 +1079,7 @@ func (ids parityIDs) utxorpcRequests(
 	for _, addr := range capList(ids.addresses, 4) {
 		out = append(out, parityRequest{svc + "SearchUtxos", search(addr)})
 	}
-	found := parityDo(t, http.MethodPost, ref.utxorpc+svc+"SearchUtxos",
+	found := parityDo(t, ref.client, http.MethodPost, ref.utxorpc+svc+"SearchUtxos",
 		parityUnfilteredSearch)
 	require.Equal(t, http.StatusOK, found.status, found.body)
 	var items struct {
@@ -1156,11 +1134,11 @@ func bech32ToBase64(t *testing.T, addr string) string {
 var epochStakesPath = regexp.MustCompile(`^/api/v0/epochs/\d+/stakes$`)
 
 // allPages lists every entry of a paged route, each as its JSON text, sorted.
-func allPages(t *testing.T, target string) []string {
+func allPages(t *testing.T, client *http.Client, target string) []string {
 	t.Helper()
 	var out []string
 	for page := 1; ; page++ {
-		r := parityDo(t, http.MethodGet,
+		r := parityDo(t, client, http.MethodGet,
 			fmt.Sprintf("%s?count=100&page=%d", target, page), "")
 		require.Equal(t, http.StatusOK, r.status, target)
 		var entries []json.RawMessage

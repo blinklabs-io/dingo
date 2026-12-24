@@ -377,18 +377,6 @@ func (p *PeerGovernor) countPromotableWarmNonRootPeersLocked() int {
 	return count
 }
 
-// promoteWarmNonRootPeers promotes the highest-scoring warm non-root peers to hot.
-//
-//nolint:unused // Used by tests
-func (p *PeerGovernor) promoteWarmNonRootPeers(count int) {
-	p.mu.Lock()
-	events := p.promoteWarmNonRootPeersLocked(count)
-	p.mu.Unlock()
-
-	// Publish events outside of lock to avoid deadlock
-	p.publishPendingEvents(events)
-}
-
 // promoteWarmNonRootPeersLocked promotes the highest-scoring warm non-root peers to hot
 // and returns pending events instead of publishing them directly.
 // Must be called with p.mu held.
@@ -451,23 +439,6 @@ func (p *PeerGovernor) promoteWarmNonRootPeersLocked(count int) []pendingEvent {
 		})
 	}
 	return events
-}
-
-// promoteFromWarmPublicRoots promotes from a pre-collected list of warm public root peers.
-// This is used by publicRootChurn to avoid promoting peers that were just demoted.
-// Uses valency-aware promotion: prefers peers from groups under their valency target.
-//
-//nolint:unused // Used by tests
-func (p *PeerGovernor) promoteFromWarmPublicRoots(
-	warmPublicRoots []*Peer,
-	count int,
-) {
-	p.mu.Lock()
-	events := p.promoteFromWarmPublicRootsLocked(warmPublicRoots, count)
-	p.mu.Unlock()
-
-	// Publish events outside of lock to avoid deadlock
-	p.publishPendingEvents(events)
 }
 
 // promoteFromWarmPublicRootsLocked promotes from a pre-collected list of warm public root peers

@@ -29,6 +29,7 @@ import (
 	"github.com/blinklabs-io/dingo/internal/apiconfig"
 	"github.com/blinklabs-io/dingo/internal/apilistener"
 	"github.com/blinklabs-io/dingo/internal/apiready"
+	"github.com/blinklabs-io/dingo/internal/apitracing"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -56,6 +57,21 @@ func NewServer(
 	resolvedTLS apiconfig.EffectiveTLS,
 	listenAddress string,
 ) (*Server, error) {
+	return newServer(ctx, cfg, deps, resolvedTLS, listenAddress, nil)
+}
+
+// newServer is NewServer with the socket source made explicit: a non-nil
+// listen acquires the listening socket in place of net.Listen, so a caller
+// that already holds a bound socket can hand it over instead of releasing a
+// port number and having the server bind it again.
+func newServer(
+	ctx context.Context,
+	cfg ProviderConfig,
+	deps ProviderDependencies,
+	resolvedTLS apiconfig.EffectiveTLS,
+	listenAddress string,
+	listen func(string, string) (net.Listener, error),
+) (*Server, error) {
 	if _, _, err := net.SplitHostPort(listenAddress); err != nil {
 		return nil, fmt.Errorf("MCP listen address: %w", err)
 	}
@@ -76,7 +92,7 @@ func NewServer(
 		listenAddress: listenAddress,
 		mcpServer:     mcpServer,
 		openedDB:      openedDB,
-		listener:      apilistener.New("MCP API", logger),
+		listener:      apilistener.NewWithListenerFactory("MCP API", logger, listen),
 		allowedOrigin: deps.CORSAllowedOrigins,
 		ready:         deps.Ready,
 	}, nil
@@ -161,6 +177,7 @@ func (s *Server) handler() http.Handler {
 		s.allowedOrigin,
 		gated,
 	)
+	handler.handler = apitracing.Handler(mux, handler.handler, "mcp")
 	handler.onClose = sessionAdmission.Close
 	return handler
 }
@@ -181,8 +198,9 @@ func (s *Server) Start(ctx context.Context) error {
 
 	server, bindDone, err := s.listener.Publish(func() *http.Server {
 		return &http.Server{
-			Addr:    s.listenAddress,
-			Handler: s.handler(),
+			Addr:        s.listenAddress,
+			Handler:     s.handler(),
+			BaseContext: apitracing.BaseContext(ctx),
 		}
 	})
 	if err != nil {

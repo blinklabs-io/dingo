@@ -4,6 +4,15 @@ Run benchmark commands from the repository root. The Makefile targets include
 the default `dingo_extra_plugins` build tag. Go test benchmark targets report
 memory allocations; `make bench-leios-db` also prints latency percentiles.
 
+
+## Controlled network trials
+
+The [controlled benchmark guide](../internal/test/devnet/experiment/README.md)
+covers fixed Go benchmark trials against real managed or attached daemons,
+external corpus and reference-generator workloads, independent state and Plutus
+checks, and loaded lifecycle, snapshot and epoch measurements. It defines the
+raw artifacts and quality gates separately from statistical analysis.
+
 ## Complete lifecycle observations
 
 Set `tracingComplete: true`, `DINGO_TRACING_COMPLETE=true` or
@@ -48,6 +57,7 @@ It requires an output exporter and rejects `OTEL_TRACES_EXPORTER=none`.
 | `ledger.rollback.attempt` | Requested and resolved rollback target, old tip, rollback generation, error and whether the truncation committed. A later reload error cannot erase a committed truncation. |
 | `block.rolled_back` | Actual removed block membership after the ledger truncation commits. |
 | `ledger.view.published` | Atomic ledger-view publication with old/new applied tips, snapshot/context generations, rollback/chain generations, epoch, qualified UTxO cardinality and density window. Same-tip publications remain distinguishable from tip changes. |
+| `block.apply.leios.validate_announcement` | Live endorser-block announcement check during apply preparation. A certifying successor can wait for the body or a pending verdict. Other successors read a cached verdict and leave semantic validation to background work. The block hash and slot identify the announcing ranking block at the applied tip. |
 | `block.applied` | Actual committed chunk membership, full ancestry, common publication timestamp, snapshot generation and batch index/size. Validation-enabled and imported-snapshot coverage are explicit. |
 | `tx.reply` | An NtN body-request procedure and its terminal transport or reply-validation outcome. Requested, returned and validated counts are separate. A failed procedure does not establish ledger invalidity. |
 | `tx.admission.group` | Work handed to admission, identified independently from the reply group. NtN membership is the validated returned subset. Terminal totals account for every member, including cancellation before its first call. NtC and direct groups contain one submission. |
@@ -109,6 +119,17 @@ paired interval. Later catalog or upload failure cannot turn a durably completed
 local write into a failed local snapshot. Scheduler, retry delay, upload and
 pruning spans are separate operations.
 
+Reference nodes also have an independent node-to-client ChainSync follower.
+It records full blocks with their original CBOR, full-hash intersections and
+rollbacks, every observed protocol incarnation, and the final canonical path.
+Its first `AwaitReply` must precede the measurement window so initial catch-up
+cannot masquerade as a new adoption. Callback receipt is an external upper
+bound on selection; it is not the node's internal selection timestamp.
+A follower can coalesce transient internal selections. Keep its observed path
+separate from native adoption traces, and retain disconnects and censored
+intervals rather than inferring that an unobserved block was never selected.
+The collector is excluded from the declared node population.
+
 `protocol.session` identifies the actual protocol callback owner within the
 source lifetime. Reusing connection addresses cannot merge sessions.
 `peer.session` on BlockFetch bodies is the released transport recorder's
@@ -117,6 +138,18 @@ IDs distinguish retries of an identical range. The serving range uses
 `range.id` for its own source-local identity. Connection IDs alone are
 insufficient for these joins. Missing callback or transport identity invalidates
 the recording.
+
+The recorded-source reducer preserves every header notice and body receive.
+It joins application decode to the exact BlockFetch connection, client session,
+request and receive identity; protocol wrapper decoding remains a separate
+phase. Notice-to-write and write-to-decode durations use native monotonic
+offsets from the same exporter lifetime. Missing clocks and ambiguous matches
+remain unavailable, and repeated fetches remain separate observations. Native
+selection, commit, applied publication and rollback remain distinct stages.
+Applied batches retain every declared index and join their immutable published
+generation and full tip. Per-block commit spans cover one whole transaction;
+they must not be summed as separate transaction times. Verified corpus bodies
+check full hashes, positions and recorded ancestry; absent bodies stay explicit.
 
 Forge phases record native leader checks, context resolution, mempool
 snapshotting, ledger-view sessions, selection, body/header assembly, signing,
@@ -127,6 +160,17 @@ or cache-result reason. These phases do not manufacture reference-node stages
 or acquire another ledger view to imitate them. For externally supplied block
 builders the node can observe only callback completion, so signed results
 explicitly report `forge.signing_time_known=false`.
+
+Reference header callback entry is bounded between the serving peer's header
+send call and the reference `DownloadedHeader` trace, after matching the entire
+full-point FIFO for a unique protocol incarnation. The trace follows decoder
+delivery and idle bookkeeping, so its timestamp is retained separately.
+Reference request writes are bounded by dispatch and serving-peer receipt.
+Successful protocol decode lies after that request receipt and before the
+reference typed-block handler; the handler's native delay and the later
+post-storage completion trace supply independent upper bounds. Native-delay
+availability remains explicit. These intervals propagate endpoint uncertainty;
+they do not assert reference-runtime monotonic phase measurements.
 
 Transport timestamps describe a `net.Conn.Write` boundary. They do not prove
 physical NIC departure or peer receipt. Server send-call completion likewise
@@ -178,6 +222,20 @@ from sequence order because spans end on different goroutines. Missing final
 records, a torn output tail, queue saturation, unfinished spans, writer errors and forced
 termination invalidate certification. The final counts cover the provider
 lifetime; select the measurement window only after reconciling that lifetime.
+
+Exporter clock and completion metadata are added after the SDK enforces its
+user-attribute limit. They do not consume that limit; the SDK's original
+dropped-attribute counts remain intact and invalidate a complete capture.
+
+Complete exports retain a per-source `observation.clock_origin` and signed
+nanosecond `observation.start_ns` / `observation.end_ns` offsets. The offsets
+are present when `observation.monotonic=true`; event attributes carry their
+own `observation.monotonic` flag and `observation.elapsed_ns` offset. The
+exporter computes them before serialization strips Go's monotonic component.
+Wall-only timestamps have a false flag and absent offsets. These offsets qualify
+intervals within one observation source. Cross-source and slot-relative joins
+still require measured clock qualification. Original UTC timestamps remain
+available for that separate assessment.
 
 ## Benchmarks
 
@@ -246,9 +304,9 @@ SQLite, so the steps map as follows:
   stored list before selecting the requested offsets. Dingo normally serves
   cached EBs from memory, so this measures the database reload path.
 - Vote and apply reads load the transaction list.
-- Collecting with the LeiosDB `GarbageCollect` every 10 fetched EBs keeps the stored
-  window near 1000 EBs, up to 9 more between collections. The cutoff never
-  passes an EB whose readers are still running.
+- The benchmark calls LeiosDB `GarbageCollect` every 10 fetched EBs and targets
+  a window of 1,000 EBs. The window can grow by nine between collections and
+  stay larger when an older EB still has active readers.
 
 Dingo manifest references contain the Blake2b-256 hash and serialized size of
 each CBOR transaction, as required by Dingo's Leios fetch validation, so the

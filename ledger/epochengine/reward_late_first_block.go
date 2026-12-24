@@ -115,14 +115,20 @@ func (e *Engine) ReplaysPreviousStakeRewardRound(
 }
 
 // firstBlockInSlotRange returns the slot of the first stored block in
-// [start, start+length).
+// [start, start+length). Only the slot is used, so a block whose body history
+// expiry removed still counts: its index entry is kept, and a node that has
+// expired its bodies decides as one that keeps them. A node bootstrapped
+// mid-epoch has no index entries before its first block, so for it "first
+// stored" is the first block it holds. That block can only make the ended
+// epoch look late, and the answer then still needs a stored block in the
+// epoch before, which such a node lacks, so it keeps the ordinary round.
 func firstBlockInSlotRange(
 	ldb ledgerdb.LedgerDB,
 	txn ledgerdb.Txn,
 	start uint64,
 	length uint64,
 ) (uint64, bool, error) {
-	block, err := ldb.FirstBlockAtOrAfterSlot(start, txn)
+	block, err := ldb.RetainedFirstBlockAtOrAfterSlot(start, txn)
 	if errors.Is(err, models.ErrBlockNotFound) {
 		return 0, false, nil
 	}
@@ -180,29 +186,25 @@ func (e *Engine) applyReplayedStakeRewardRound(
 		)
 	}
 	// The round being replayed is that of the boundary into newEpoch-1. When
-	// that is the first Shelley round its performance epoch is Byron and it
-	// has no pool performance; cardano-ledger rebuilds the same update.
-	byronPerformance, err := e.rewardPerformanceEpochIsByron(txn, newEpoch-1)
+	// its basis reaches into Byron it has no pool performance or no stake
+	// snapshot; cardano-ledger rebuilds the same update.
+	app, ok, err := e.byronBasisStakeRewardApplication(txn, newEpoch-1)
 	if err != nil {
 		return err
 	}
-	var app *StakeRewardApplication
-	if byronPerformance {
-		app, err = e.firstShelleyStakeRewardApplication(txn, newEpoch-1)
-		if err != nil {
-			return err
-		}
-	} else {
-		var ok bool
+	if !ok {
 		app, ok, err = e.CalculateStakeRewardApplication(ctx,
 			txn, newEpoch-1, boundarySlot, boundarySlot, true,
 		)
 		if err != nil {
 			return err
 		}
-		if !ok || app == nil {
+		if !ok {
 			return nil
 		}
+	}
+	if app == nil {
+		return nil
 	}
 	baselineCopy := *baseline
 	app.ReplayBaseline = &baselineCopy

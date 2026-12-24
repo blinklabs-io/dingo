@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 
 	"github.com/dgraph-io/badger/v4"
 )
@@ -55,6 +56,12 @@ type AccountRow struct {
 type AccountPut struct {
 	Slot uint64
 	Row  AccountRow
+}
+
+// AccountRef identifies an account for a batch read.
+type AccountRef struct {
+	Tag uint8
+	Key []byte
 }
 
 func credKey(tag uint8, key []byte) []byte {
@@ -251,6 +258,15 @@ func setAccount(txn *badger.Txn, tag uint8, key []byte, r *AccountRow) error {
 			}
 		}
 	}
+	if pt := powerOf(txn); pt != nil {
+		var previous *AccountRow
+		if had {
+			previous = &old
+		}
+		if err := pt.account(txn, tag, key, previous, r); err != nil {
+			return err
+		}
+	}
 	if r == nil {
 		if !had {
 			return nil
@@ -299,6 +315,107 @@ func (s *Store) Account(tag uint8, key []byte) (AccountRow, bool, error) {
 	return r, ok, err
 }
 
+// AccountsByCredential reads the requested accounts in one consistent view.
+func (s *Store) AccountsByCredential(
+	refs []AccountRef,
+	visit func(AccountRow) error,
+) error {
+	return s.view(func(txn *badger.Txn) error {
+		// Iterator setup pays off for ordered batches, while short and
+		// unordered reads keep their point-lookup path.
+		if len(refs) >= 32 && accountRefsOrdered(refs) {
+			return scanAccountsByCredential(txn, refs, visit)
+		}
+		for _, ref := range refs {
+			row, ok, err := getAccount(txn, ref.Tag, ref.Key)
+			if err != nil {
+				return err
+			}
+			if ok {
+				if err := visit(row); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+}
+
+func accountRefsOrdered(refs []AccountRef) bool {
+	for i := 1; i < len(refs); i++ {
+		prev, next := refs[i-1], refs[i]
+		if prev.Tag > next.Tag ||
+			(prev.Tag == next.Tag && bytes.Compare(prev.Key, next.Key) > 0) {
+			return false
+		}
+	}
+	return true
+}
+
+func compareAccountRef(key []byte, ref AccountRef) int {
+	if len(key) < 2 {
+		return -1
+	}
+	if key[1] < ref.Tag {
+		return -1
+	}
+	if key[1] > ref.Tag {
+		return 1
+	}
+	return bytes.Compare(key[2:], ref.Key)
+}
+
+func scanAccountsByCredential(
+	txn *badger.Txn,
+	refs []AccountRef,
+	visit func(AccountRow) error,
+) error {
+	prefix := []byte{AccountTag}
+	opts := badger.DefaultIteratorOptions
+	opts.Prefix = prefix
+	opts.PrefetchValues = false
+	it := txn.NewIterator(opts)
+	defer it.Close()
+	it.Seek(accountKey(refs[0].Tag, refs[0].Key))
+	for _, ref := range refs {
+		if !it.ValidForPrefix(prefix) {
+			return nil
+		}
+		cmp := compareAccountRef(it.Item().Key(), ref)
+		if cmp < 0 {
+			// A single step handles adjacent keys; seek past larger gaps.
+			it.Next()
+			if !it.ValidForPrefix(prefix) {
+				return nil
+			}
+			cmp = compareAccountRef(it.Item().Key(), ref)
+			if cmp < 0 {
+				it.Seek(accountKey(ref.Tag, ref.Key))
+				if !it.ValidForPrefix(prefix) {
+					return nil
+				}
+				cmp = compareAccountRef(it.Item().Key(), ref)
+			}
+		}
+		if cmp != 0 {
+			continue
+		}
+		item := it.Item()
+		var row AccountRow
+		if err := item.Value(func(value []byte) error {
+			var err error
+			row, err = decodeAccount(item.Key()[1:], value)
+			return err
+		}); err != nil {
+			return err
+		}
+		if err := visit(row); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // AccountAt returns the account of (tag, key) as a rollback to slot would
 // leave it, from the state journal.
 func (s *Store) AccountAt(tag uint8, key []byte, slot uint64) (AccountRow, bool, error) {
@@ -308,6 +425,36 @@ func (s *Store) AccountAt(tag uint8, key []byte, slot uint64) (AccountRow, bool,
 	}
 	r, err := decodeAccount(credKey(tag, key), v)
 	return r, err == nil, err
+}
+
+// AccountRowKey is the key of the account of (tag, key).
+func AccountRowKey(tag uint8, key []byte) []byte {
+	return accountKey(tag, key)
+}
+
+// DecodeAccountRow decodes the account row of key k, as AccountRowKey builds
+// it, and value v.
+func DecodeAccountRow(k, v []byte) (AccountRow, error) {
+	if len(k) < 1 || k[0] != AccountTag {
+		return AccountRow{}, errMalformedAccount
+	}
+	return decodeAccount(k[1:], v)
+}
+
+// AccountsAt calls fn with every account, active or not, as a rollback to
+// slot would leave it, in no particular order. It walks the state journal
+// once, however many accounts there are.
+func (s *Store) AccountsAt(slot uint64, fn func(AccountRow) error) error {
+	return s.view(func(txn *badger.Txn) error {
+		each := func(k, v []byte) error {
+			r, err := decodeAccount(k[1:], v)
+			if err != nil {
+				return err
+			}
+			return fn(r)
+		}
+		return s.eachRowAt(txn, []byte{AccountTag}, slot, each)
+	})
 }
 
 // eachAccountUnder calls fn with the account each secondary key under
@@ -379,10 +526,20 @@ func (s *Store) Accounts(fn func(AccountRow) error) error {
 // LoadAccounts replaces the store's accounts with the ones feed supplies and
 // marks them loaded, for a store from before it kept them.
 func (s *Store) LoadAccounts(feed func(put func(AccountRow) error) error) error {
-	if err := s.dropPrefix(
-		[]byte{AccountTag}, []byte{AccountPoolTag}, []byte{AccountDRepTag},
-		[]byte{RewardRecordTag},
-	); err != nil {
+	prefixes := [][]byte{
+		{AccountTag}, {AccountPoolTag}, {AccountDRepTag}, {RewardRecordTag},
+	}
+	// A refused load must leave the power rows alone.
+	if err := s.checkLoadAllowed(prefixes...); err != nil {
+		return fmt.Errorf("badgerutxo: drop accounts: %w", err)
+	}
+	if err := s.invalidateDRepPower(); err != nil {
+		return fmt.Errorf("badgerutxo: drop DRep power: %w", err)
+	}
+	if err := s.InvalidatePoolStake(); err != nil {
+		return fmt.Errorf("badgerutxo: drop pool stake: %w", err)
+	}
+	if err := s.dropPrefix(prefixes...); err != nil {
 		return fmt.Errorf("badgerutxo: drop accounts: %w", err)
 	}
 	if err := s.dropAccountJournal(); err != nil {
@@ -598,6 +755,7 @@ func putRewardRecords(txn *badger.Txn, records []RewardRecord) error {
 		if r.PostSnapshot {
 			flag = 1
 		}
+		noteSlotWrite(txn, RewardRecordTag, r.Slot)
 		if err := txn.Set(k, append(v, flag)); err != nil {
 			return err
 		}
@@ -643,32 +801,50 @@ func (s *Store) WithdrawnAt(slot uint64) (out map[string]uint64, ok bool, err er
 // pruneRewardRecords deletes the records before slot, which no rollback will
 // reach and no replay will repeat.
 func (s *Store) pruneRewardRecords(slot uint64) error {
-	var keys [][]byte
+	if err := s.raiseLateFloor(RewardRecordTag, slot); err != nil {
+		return fmt.Errorf("badgerutxo: scan reward records: %w", err)
+	}
+	var keys, late [][]byte
+	var marks []lateMark
 	if err := s.view(func(txn *badger.Txn) error {
 		opts := badger.DefaultIteratorOptions
 		opts.PrefetchValues = false
 		opts.Prefix = []byte{RewardRecordTag}
 		it := txn.NewIterator(opts)
 		defer it.Close()
-		for it.Rewind(); it.Valid(); it.Next() {
+		if err := seekPruneStart(txn, it, RewardRecordTag); err != nil {
+			return err
+		}
+		for ; it.Valid(); it.Next() {
 			k := it.Item().KeyCopy(nil)
 			if len(k) < 9 || binary.BigEndian.Uint64(k[1:9]) >= slot {
-				return nil
+				break
 			}
 			keys = append(keys, k)
 		}
-		return nil
+		var err error
+		late, marks, err = scanLateSlots(txn, RewardRecordTag, slot)
+		return err
 	}); err != nil {
 		return fmt.Errorf("badgerutxo: scan reward records: %w", err)
 	}
 	wb := s.newWriteBatch()
 	defer wb.Cancel()
-	for _, k := range keys {
+	for _, k := range slices.Concat(keys, late) {
 		if err := wb.Delete(k); err != nil {
 			return fmt.Errorf("badgerutxo: prune reward records: %w", err)
 		}
 	}
-	return wb.Flush()
+	if err := wb.Flush(); err != nil {
+		return err
+	}
+	if err := s.advancePruneCursor(RewardRecordTag, keys); err != nil {
+		return fmt.Errorf("badgerutxo: prune reward records: %w", err)
+	}
+	if err := s.dropLateMarks(marks); err != nil {
+		return fmt.Errorf("badgerutxo: prune reward records: %w", err)
+	}
+	return nil
 }
 
 // LoadRewardRecords loads the metadata store's reward journal into a store
@@ -676,6 +852,10 @@ func (s *Store) pruneRewardRecords(slot uint64) error {
 func (s *Store) LoadRewardRecords(
 	feed func(put func(RewardRecord) error) error,
 ) error {
+	// The loaded records may lie below the ones a prune already deleted.
+	if err := s.clearPruneCursors([]byte{RewardRecordTag}); err != nil {
+		return fmt.Errorf("badgerutxo: load reward records: %w", err)
+	}
 	var batch []RewardRecord
 	flush := func() error {
 		if len(batch) == 0 {

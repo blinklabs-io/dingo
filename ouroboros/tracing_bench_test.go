@@ -22,13 +22,9 @@ import (
 )
 
 func BenchmarkBlockfetchRawDisabledTracing(b *testing.B) {
-	prior, enabled := tracing.CurrentConfig(), tracing.Enabled()
-	tracing.Disable()
-	b.Cleanup(func() {
-		if enabled {
-			tracing.Configure(prior)
-		}
-	})
+	if tracing.Enabled() {
+		b.Fatal("benchmark must start with block tracing disabled")
+	}
 	o := testOuroborosForDecodeCache(b)
 	blockType, raw := benchConwayBlockFixture(b)
 	ctx := blockfetch.CallbackContext{ConnectionId: testConnId()}

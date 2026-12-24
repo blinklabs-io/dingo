@@ -37,26 +37,43 @@ type nonceBatchOps struct {
 	nonces     []models.BlockNonce
 }
 
-// nonceOpsOf copies batch's nonce changes. The caller holds utxoSetMu.
+// nonceOpsOf returns a view of batch's nonce changes, clipped as
+// epochStateOpsOf clips its views. The caller holds utxoSetMu.
 func nonceOpsOf(batch *utxoSetBatch) nonceBatchOps {
-	ops := nonceBatchOps{
-		prune:  batch.pruneNoncesBefore,
-		nonces: slices.Clone(batch.nonces),
+	return nonceBatchOps{
+		rollbackTo: batchRollbackTo(batch),
+		prune:      batch.pruneNoncesBefore,
+		nonces:     slices.Clip(batch.nonces),
 	}
-	lower := func(slot uint64) {
-		if ops.rollbackTo == nil || slot < *ops.rollbackTo {
-			ops.rollbackTo = &slot
+}
+
+// batchRollbackTo is the lowest slot batch rolls the set back to, from its
+// rollback point or a rollback among its UTxO changes, or nil when it rolls
+// nothing back. Each call scans only the changes staged since the previous
+// one: staging appends to the changes, and a savepoint restore replaces the
+// whole batch, so the scan position and its minimum travel with the changes
+// they describe. The caller holds utxoSetMu.
+func batchRollbackTo(batch *utxoSetBatch) *uint64 {
+	if batch.changesScanned > len(batch.changes) {
+		batch.changesScanned = 0
+		batch.changesRollbackTo = nil
+	}
+	for _, c := range batch.changes[batch.changesScanned:] {
+		if c.Cause == UtxoChangeRollback &&
+			(batch.changesRollbackTo == nil ||
+				c.Point.Slot < *batch.changesRollbackTo) {
+			slot := c.Point.Slot
+			batch.changesRollbackTo = &slot
 		}
 	}
-	if batch.rollbackTo != nil {
-		lower(batch.rollbackTo.Slot)
+	batch.changesScanned = len(batch.changes)
+	to := batch.changesRollbackTo
+	if batch.rollbackTo != nil &&
+		(to == nil || batch.rollbackTo.Slot < *to) {
+		slot := batch.rollbackTo.Slot
+		to = &slot
 	}
-	for _, c := range batch.changes {
-		if c.Cause == UtxoChangeRollback {
-			lower(c.Point.Slot)
-		}
-	}
-	return ops
+	return to
 }
 
 func nonceKeyOf(slot uint64, hash []byte) string {

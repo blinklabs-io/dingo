@@ -33,39 +33,41 @@ provides pluggable storage and client interfaces.
   services](https://docs.blinklabs.io/guides/dingo/006-apis-and-archive/) and
   [using Dingo with Cardano
   CLI](https://docs.blinklabs.io/guides/dingo/004-using-dingo-with-cardano-cli/).
-- The Kupo-compatible API is disabled by default. To enable it, configure
-  `DINGO_PLUGINS_API_KUPO_CONFIG_PORT` and use API storage mode.
 - **Dingo contributors:** [development guide](docs/development.md), [local
   DevNet](docs/devnet.md), [benchmarks and profiling](docs/benchmarks.md),
   [architecture](ARCHITECTURE.md), [database design](DATABASE.md), and [plugin
   development](database/plugin/PLUGIN_DEVELOPMENT.md).
 
+## Client APIs
+
+Both client APIs are disabled by default.
+
+| API | Enable with | Notes |
+| --- | --- | --- |
+| Kupo-compatible | `DINGO_PLUGINS_API_KUPO_CONFIG_PORT` | Requires API storage mode. |
+| Ogmios v7 JSON-RPC | `DINGO_PLUGINS_API_OGMIOS_CONFIG_PORT=1337` | WebSocket and HTTP at `/`, in both storage modes, using the shared API TLS configuration. See the [Ogmios method reference](docs/ogmios.md). |
+
 ## Network sync and runtime usage
 
-Mithril times: Core v0.90.5, API v0.91.0 (API includes backfill). Genesis
-times use v0.92.0 to first Ready. CPU/RAM are maximum observed from Ready to
-2026-11-08 17:30 UTC; runtime version and sample duration are listed per row.
-Disk is on-disk database size, excluding the Mithril cache.
+v0.95.0 measurements used 8-core, 32-GiB Linux hosts. Mithril rows use
+`dingo mithril sync` followed by `serve`. CPU and RAM are peaks in post-Ready
+runtime samples lasting ~20–33m. Disk is the database plus retained Mithril
+cache measured at each sample end. Sync times end at Ready except Mainnet Core,
+timed to Mithril bootstrap completion.
 
-| Network | Mode / sync | Runtime version · sample | CPU | RAM | DB disk | Sync time |
+| Network | Mode / sync | Dingo version · runtime sample | CPU | RAM | Disk | Sync time |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Preview | Core / Mithril | v0.90.5 · ~44h | ~0.71 cores | ~1.3 GiB | ~22.6 GiB | ~12m 38s |
-| Preview | API / Mithril | v0.91.0 · ~16h | ~0.83 cores | ~3.3 GiB | ~57.1 GiB | ~4h 41m |
-| Preprod | Core / Mithril | v0.90.5 · ~29h | ~0.23 cores | ~1.1 GiB | ~25.4 GiB | ~15m 57s |
-| Preprod | API / Mithril | v0.91.0 · ~2h | ~0.21 cores | ~1.4 GiB | ~62.4 GiB | ~3h 43m |
-| Dijkstra | Core / Genesis | v0.92.0 · ~23h | ~0.08 cores | ~0.65 GiB | ~0.15 GiB | ~11m 11s |
-| Dijkstra | API / Genesis | v0.92.0 · ~19h | ~0.16 cores | ~0.88 GiB | ~0.12 GiB | ~11m 05s |
-| Musashi | Core / Genesis | v0.92.0 · ~7h | ~1.1 cores | ~16.4 GiB | ~75 GiB | ~17h 22m |
-
-At Dijkstra block 92,988, Core used 150 MiB (128 MiB blob, 22.2 MiB
-SQLite); API used 123 MiB (88 MiB blob, 34.4 MiB SQLite). The smaller API
-total comes from its smaller blob data at this early chain height.
+| Preview | Core / Mithril sync + serve | v0.95.0 · ~29m sample | 2.23 cores | 4.90 GiB | ~21 GiB | ~16m to Ready |
+| Preview | API / Mithril sync + serve | v0.95.0 · ~29m sample | 2.15 cores | 5.11 GiB | ~29 GiB | ~24m to Ready |
+| Preprod | Core / Mithril sync + serve | v0.95.0 · ~29m sample | 0.09 cores | 6.05 GiB | ~27 GiB | ~43m to Ready |
+| Preprod | API / Mithril sync + serve | v0.95.0 · ~29m sample | 1.58 cores | 4.06 GiB | ~38 GiB | ~24m to Ready |
+| Mainnet | Core / Mithril sync + serve | v0.95.0 · ~20m sample | 2.04 cores | 13.39 GiB | ~236 GiB | ~1h 28m bootstrap |
+| Dijkstra | Core / Genesis | v0.95.0 · ~31m sample | 0.05 cores | 1.19 GiB | ~0.4 GiB | ~21m to Ready |
+| Dijkstra | API / Genesis | v0.95.0 · ~33m sample | 0.08 cores | 1.40 GiB | ~0.5 GiB | ~7m to Ready |
+| Musashi | Core / Genesis | v0.92.0 · ~7h | 1.1 cores | 16.4 GiB | ~75 GiB | 17h 22m |
 
 Mainnet API database (2026-11-08): metadata ~752 GiB; blob ~188 GiB; total
-~941 GiB. Treat this measurement as a lower bound: provision at least 1 TiB
-for the database, plus separate capacity for the Mithril cache and subsequent
-chain growth. If IndexerDB replay stops because the disk fills, add capacity
-and restart Dingo; replay resumes from its last committed batch.
+~941 GiB lower bound.
 
 ## Codebase
 
@@ -125,6 +127,7 @@ start](https://docs.blinklabs.io/guides/dingo/002-quick-start-overview/).
 - [Development](docs/development.md)
 - [Architecture](ARCHITECTURE.md)
 - [Database](DATABASE.md)
+- [Ogmios methods](docs/ogmios.md)
 - [MCP integration](docs/mcp/README.md)
 - [Local DevNet](docs/devnet.md)
 - [Benchmarks and profiling](docs/benchmarks.md)

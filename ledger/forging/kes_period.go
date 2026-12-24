@@ -17,8 +17,6 @@ package forging
 import (
 	"errors"
 	"fmt"
-	"math/big"
-	"time"
 
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 )
@@ -57,58 +55,4 @@ func CurrentKESPeriodFromGenesis(
 	}
 	// #nosec G115 -- validated positive above, genesis protocol values fit uint64.
 	return CurrentKESPeriod(currentSlot, uint64(genesis.SlotsPerKESPeriod))
-}
-
-// WallClockKESPeriod returns the KES period implied by Shelley genesis wall
-// time. It is retained for tests and diagnostics on networks without a Byron
-// prefix. Block production startup must use CurrentKESPeriodFromGenesis with
-// an era-aware slot clock instead.
-func WallClockKESPeriod(
-	genesis *shelley.ShelleyGenesis,
-	now time.Time,
-) (uint64, error) {
-	if genesis == nil {
-		return 0, errors.New("shelley genesis is nil")
-	}
-	if now.Before(genesis.SystemStart) {
-		return 0, nil
-	}
-	slot, err := wallClockSlot(genesis, now)
-	if err != nil {
-		return 0, err
-	}
-	return CurrentKESPeriodFromGenesis(genesis, slot)
-}
-
-func wallClockSlot(
-	genesis *shelley.ShelleyGenesis,
-	now time.Time,
-) (uint64, error) {
-	if genesis.SlotLength.Rat == nil {
-		return 0, errors.New("genesis slotLength is nil")
-	}
-	slotLengthSeconds := new(big.Rat).Set(genesis.SlotLength.Rat)
-	if slotLengthSeconds.Sign() <= 0 {
-		return 0, fmt.Errorf(
-			"genesis slotLength must be positive, got %s",
-			slotLengthSeconds.RatString(),
-		)
-	}
-	elapsedNanos := now.Sub(genesis.SystemStart).Nanoseconds()
-	num := new(big.Int).Mul(
-		big.NewInt(elapsedNanos),
-		slotLengthSeconds.Denom(),
-	)
-	denom := new(big.Int).Mul(
-		slotLengthSeconds.Num(),
-		big.NewInt(1_000_000_000),
-	)
-	slot := new(big.Int).Quo(num, denom)
-	if !slot.IsUint64() {
-		return 0, fmt.Errorf(
-			"computed slot %s overflows uint64",
-			slot.String(),
-		)
-	}
-	return slot.Uint64(), nil
 }

@@ -20,10 +20,12 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/gouroboros/kes"
 	"github.com/prometheus/client_golang/prometheus"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
@@ -160,7 +162,7 @@ func TestClient_RunRecoversAfterTransientFailures(t *testing.T) {
 		)
 	}
 	cancel()
-	<-runErr
+	testutil.RequireReceive(t, runErr, testutil.AsyncWait, "Run must return after cancel")
 	require.GreaterOrEqual(t, int(accepts.Load()), failuresBeforeSuccess+1)
 }
 
@@ -392,7 +394,7 @@ func TestClient_InstalledKeyMaterialIsWipedAfterInstall(t *testing.T) {
 		t.Fatal("no key was installed")
 	}
 	cancel()
-	<-runErr
+	testutil.RequireReceive(t, runErr, testutil.AsyncWait, "Run must return after cancel")
 
 	require.NotEmpty(t, installedKey)
 	require.Equal(
@@ -565,19 +567,40 @@ func TestClient_SignFailuresAreThrottled(t *testing.T) {
 		SocketPath: sockPath,
 		Mode:       ModeSign,
 		KESVKey:    vkey,
+		// Only a failure bound: every exchange here completes or fails on
+		// the agent's answer.
+		SignTimeout: testutil.AsyncWait,
 	})
 	require.NoError(t, err)
 	defer c.Close()
+	// The throttle reads this clock, so the test moves it past each backoff
+	// instead of waiting the backoff out.
+	var clockMu sync.Mutex
+	clock := time.Now()
+	c.now = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return clock
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		clock = clock.Add(d)
+	}
 
 	message := []byte("header-bytes")
 	_, err = c.Sign(0, message)
 	require.Error(t, err)
 	first := c.currentBackoff()
 
-	// The backoff from the first failure has to be waited out, or the second
-	// call is refused by the throttle instead of reaching the agent -- which
-	// is the throttle working, and not what this half is measuring.
-	time.Sleep(first)
+	// Until the backoff has passed, a sign is refused without reaching the
+	// agent.
+	_, err = c.Sign(0, message)
+	require.ErrorContains(t, err, "reconnect backoff active")
+	require.Equal(t, int32(1), served.Load(), "throttled sign reached the agent")
+	require.Equal(t, first, c.currentBackoff(), "a refused sign is not a failure")
+
+	advance(first)
 	_, err = c.Sign(0, message)
 	require.Error(t, err)
 	second := c.currentBackoff()
@@ -586,7 +609,7 @@ func TestClient_SignFailuresAreThrottled(t *testing.T) {
 		"a second failed sign must extend the reconnect backoff",
 	)
 
-	time.Sleep(second)
+	advance(second)
 	sig, err := c.Sign(0, message)
 	require.NoError(t, err)
 	require.True(t, kes.VerifySignedKES(vkey, 0, message, sig))
@@ -637,7 +660,7 @@ func TestClient_ServeKeyAwaitPushedKeyValidatesAndReturns(t *testing.T) {
 	require.Equal(t, vkey, pk.KESVKey)
 	require.Equal(t, uint64(0), pk.OpCert.KESPeriod)
 
-	<-serverDone
+	testutil.RequireReceive(t, serverDone, testutil.AsyncWait, "fake agent exit")
 }
 
 func TestClient_ServeKeyRejectsCorruptedPush(t *testing.T) {
@@ -733,22 +756,28 @@ func TestClient_RejectsWrongMode(t *testing.T) {
 	require.ErrorIs(t, err, ErrWrongMode)
 }
 
-// TestClient_HelloTimeoutBounded proves the initial handshake never blocks
-// indefinitely on an agent that accepts but never sends anything (P1:
-// "unbounded Hello handshake"). The bound is asserted as an upper limit well
-// above HelloTimeout, not a tight one: the point is "returns", not "returns
-// fast".
+// TestClient_HelloTimeoutBounded proves the initial handshake stops at
+// HelloTimeout on an agent that accepts but never sends anything. The fake
+// agent holds the connection open until the test releases it after the call
+// has returned, so the call cannot have ended because the peer closed.
 func TestClient_HelloTimeoutBounded(t *testing.T) {
 	t.Parallel()
 
 	ln, sockPath := listenUnix(t)
-	accepted := make(chan net.Conn, 1)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseAgent := func() { releaseOnce.Do(func() { close(release) }) }
+	accepted := make(chan struct{})
+	agentDone := make(chan struct{})
 	go func() {
+		defer close(agentDone)
 		conn, err := ln.Accept()
 		if err != nil {
 			return
 		}
-		accepted <- conn // held open, never sends Hello
+		defer conn.Close()
+		close(accepted)
+		<-release
 	}()
 
 	c, err := NewClient(Config{
@@ -758,23 +787,32 @@ func TestClient_HelloTimeoutBounded(t *testing.T) {
 	})
 	require.NoError(t, err)
 	defer c.Close()
+	defer releaseAgent()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 
-	start := time.Now()
-	_, err = c.AwaitPushedKey(ctx)
-	elapsed := time.Since(start)
-	require.Error(t, err)
-	require.Less(
+	result := make(chan error, 1)
+	go func() {
+		_, err := c.AwaitPushedKey(ctx)
+		result <- err
+	}()
+	err = testutil.RequireReceive(
 		t,
-		elapsed,
-		5*time.Second,
-		"AwaitPushedKey must not block past a bounded multiple of HelloTimeout",
+		result,
+		testutil.AsyncWait,
+		"AwaitPushedKey must return at HelloTimeout",
 	)
-
-	conn := <-accepted
-	_ = conn.Close()
+	require.Error(t, err)
+	require.NoError(t, ctx.Err(), "call must end on HelloTimeout, not the caller context")
+	testutil.RequireReceive(t, accepted, testutil.AsyncWait, "agent accept")
+	select {
+	case <-agentDone:
+		t.Fatal("agent closed the connection before the call returned")
+	default:
+	}
+	releaseAgent()
+	testutil.RequireReceive(t, agentDone, testutil.AsyncWait, "agent exit")
 }
 
 func TestClient_SignHappyPath(t *testing.T) {
@@ -967,22 +1005,29 @@ func TestClient_SharedSignerAlreadySignedIsNotASignFailure(t *testing.T) {
 	}
 }
 
-// TestClient_SignTimeoutBounded proves a sign-mode round trip is bounded by
-// SignTimeout even when the agent never responds (P1: "sign round-trip
-// ignores SignTimeout").
+// TestClient_SignTimeoutBounded proves a sign-mode round trip stops at
+// SignTimeout even when the agent never responds. The fake agent sends its
+// hello and never answers: it holds the connection open until the test
+// releases it after Sign has returned, so Sign cannot have ended because the
+// peer responded or closed; the only remaining way out is its own deadline.
 func TestClient_SignTimeoutBounded(t *testing.T) {
 	t.Parallel()
 
 	_, vkey, _ := testKESMaterial(t)
 	ln, sockPath := listenUnix(t)
-	accepted := make(chan net.Conn, 1)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseAgent := func() { releaseOnce.Do(func() { close(release) }) }
+	agentDone := make(chan struct{})
 	go func() {
+		defer close(agentDone)
 		conn, err := ln.Accept()
 		if err != nil {
 			return
 		}
+		defer conn.Close()
 		sendHello(t, conn, ModeSign)
-		accepted <- conn // read the request but never respond
+		<-release
 	}()
 
 	c, err := NewClient(Config{
@@ -993,20 +1038,30 @@ func TestClient_SignTimeoutBounded(t *testing.T) {
 	})
 	require.NoError(t, err)
 	defer c.Close()
+	defer releaseAgent()
 
-	start := time.Now()
-	_, err = c.Sign(0, []byte("header-bytes"))
-	elapsed := time.Since(start)
-	require.Error(t, err)
-	require.Less(
+	result := make(chan error, 1)
+	go func() {
+		_, err := c.Sign(0, []byte("header-bytes"))
+		result <- err
+	}()
+	err = testutil.RequireReceive(
 		t,
-		elapsed,
-		5*time.Second,
-		"Sign must not block past a bounded multiple of SignTimeout",
+		result,
+		testutil.AsyncWait,
+		"Sign must return at SignTimeout while the agent stays silent",
 	)
-
-	conn := <-accepted
-	_ = conn.Close()
+	require.Error(t, err)
+	var netErr net.Error
+	require.ErrorAs(t, err, &netErr)
+	require.True(t, netErr.Timeout(), "Sign ended with %v, not a deadline", err)
+	select {
+	case <-agentDone:
+		t.Fatal("agent closed the connection before Sign returned")
+	default:
+	}
+	releaseAgent()
+	testutil.RequireReceive(t, agentDone, testutil.AsyncWait, "agent exit")
 }
 
 func TestClientCheckReadyDetectsUnavailableAgentWithoutSigning(t *testing.T) {

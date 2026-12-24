@@ -21,8 +21,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"log/slog"
+	"math"
 	"net/http"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -41,6 +44,9 @@ type aggregatorFixture struct {
 	aggregator *Aggregator
 	url        string
 	client     *Client
+	// httpClient carries the fixture's raw requests over one transport that
+	// belongs to the test.
+	httpClient *http.Client
 	genesisPub ed25519.PublicKey
 	genesisKey ed25519.PrivateKey
 	ancPub     ed25519.PublicKey
@@ -49,6 +55,31 @@ type aggregatorFixture struct {
 	epoch      uint64
 	network    string
 	created    int
+	// totalStake is the trusted distribution's total; it defaults to one
+	// 100-stake signer's worth.
+	totalStake uint64
+	// closeFraction is passed through to the aggregator; zero is its default.
+	closeFraction float64
+
+	// signers is the trusted stake distribution the aggregator reads;
+	// register adds each signer to it before registering.
+	signersMu sync.Mutex
+	signers   map[string]TrustedSigner
+}
+
+// setSigner records party's stake and pinned verification key in the
+// fixture's trusted distribution.
+func (f *aggregatorFixture) setSigner(party string, stake uint64, vk []byte) {
+	f.signersMu.Lock()
+	defer f.signersMu.Unlock()
+	f.signers[party] = TrustedSigner{Stake: stake, VerificationKey: vk}
+}
+
+func (f *aggregatorFixture) signerOf(party string) (TrustedSigner, bool) {
+	f.signersMu.Lock()
+	defer f.signersMu.Unlock()
+	signer, ok := f.signers[party]
+	return signer, ok
 }
 
 func newAggregatorFixture(
@@ -70,6 +101,8 @@ func newAggregatorFixture(
 		params:     params,
 		epoch:      10,
 		network:    "preprod",
+		totalStake: 100,
+		signers:    make(map[string]TrustedSigner),
 	}
 	f.start()
 	return f
@@ -79,11 +112,14 @@ func newAggregatorFixture(
 // again simulates a restart.
 func (f *aggregatorFixture) start() {
 	agg, err := NewAggregator(context.Background(), AggregatorConfig{
-		Network:           f.network,
-		Epoch:             f.epoch,
-		Parameters:        f.params,
-		GenesisSigningKey: f.genesisKey,
-		Store:             f.store,
+		Network:            f.network,
+		Epoch:              f.epoch,
+		Parameters:         f.params,
+		GenesisSigningKey:  f.genesisKey,
+		Store:              f.store,
+		SignerOf:           f.signerOf,
+		TotalStake:         f.totalStake,
+		CloseStakeFraction: f.closeFraction,
 	})
 	require.NoError(f.t, err)
 	f.aggregator = agg
@@ -94,6 +130,7 @@ func (f *aggregatorFixture) start() {
 	})
 	f.url = srv.URL
 	f.client = NewClient(srv.URL, WithAllowInsecureHTTP())
+	f.httpClient = newIsolatedTestClient(f.t)
 }
 
 // newSnapshot produces a snapshot of a database with the given number of
@@ -124,7 +161,7 @@ func (f *aggregatorFixture) post(path string, body any) (int, string) {
 	)
 	require.NoError(f.t, err)
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := f.httpClient.Do(req)
 	require.NoError(f.t, err)
 	t := f.t
 	t.Cleanup(func() { _ = resp.Body.Close() })
@@ -138,6 +175,7 @@ func (f *aggregatorFixture) closeRegistrations() (int, string) {
 
 func (f *aggregatorFixture) register(s *testSTMSigner) (int, string) {
 	reg := s.registration()
+	f.setSigner(reg.PartyID, reg.Stake, reg.VerificationKey)
 	return f.post("/register-signer", registerSignerRequest{
 		Epoch:   f.epoch,
 		PartyID: reg.PartyID,
@@ -240,8 +278,10 @@ func (f *aggregatorFixture) verifyChain(
 	certHash string,
 ) *CertificateChainVerificationResult {
 	f.t.Helper()
-	result, err := VerifyCertificateChainWithMode(
+	result, err := verifyCertificateChainAnchored(
 		context.Background(), f.client, certHash, VerificationModeSTM,
+		newCertificateChainBudget(),
+		nil,
 	)
 	require.NoError(f.t, err)
 	require.NoError(f.t, VerifyGenesisCertificateSignature(
@@ -368,11 +408,11 @@ func TestAggregatorRegistrationValidation(t *testing.T) {
 			VerificationKey: goodKey,
 			Stake:           1,
 		},
-		"zero stake": {
+		"party outside the distribution": {
 			Epoch:           f.epoch,
-			PartyID:         "p",
+			PartyID:         "outsider",
 			VerificationKey: goodKey,
-			Stake:           0,
+			Stake:           1,
 		},
 		"empty party": {
 			Epoch:           f.epoch,
@@ -404,7 +444,19 @@ func TestAggregatorRegistrationValidation(t *testing.T) {
 			VerificationKey: forgedKey,
 			Stake:           1,
 		},
+		// b holds this key and proves possession of it, but the
+		// distribution binds p to a's key.
+		"key the distribution does not bind to the party": {
+			Epoch:   f.epoch,
+			PartyID: "p",
+			VerificationKey: hex.EncodeToString(append(
+				bytes.Clone(b.verificationKey()), b.proofOfPossession()...,
+			)),
+			Stake: 1,
+		},
 	}
+	f.setSigner("p", ^uint64(0), good.VerificationKey)
+	f.setSigner("q", 1, b.verificationKey())
 	for name, req := range cases {
 		code, body := f.post("/register-signer", req)
 		require.Equal(t, http.StatusBadRequest, code, "%s: %s", name, body)
@@ -426,6 +478,113 @@ func TestAggregatorRegistrationValidation(t *testing.T) {
 
 	code, _ = f.post("/register-signer", "not an object")
 	require.Equal(t, http.StatusBadRequest, code)
+}
+
+func TestAggregatorRefusesOversizedRequestBodies(t *testing.T) {
+	t.Parallel()
+	f := newAggregatorFixture(t, ProtocolParameters{K: 40, M: 40, PhiF: 0.5})
+	code, body := f.post("/register-signer", registerSignerRequest{
+		Epoch:           f.epoch,
+		PartyID:         "pool1",
+		VerificationKey: strings.Repeat("00", registerSignerBodyLimit),
+		Stake:           1,
+	})
+	require.Equal(t, http.StatusRequestEntityTooLarge, code, body)
+	code, body = f.post("/register-signatures", registerSignatureRequest{
+		PartyID:       "pool1",
+		SignedMessage: strings.Repeat("0", 64),
+		// A signature carrying every index of the configured lottery, plus
+		// the JSON framing allowance, fits; this is twice that, yet far below
+		// what the largest possible lottery would need.
+		Signature: strings.Repeat(
+			"00",
+			int(stmSingleSignatureFixedBytes+8*f.params.M)+jsonFramingBytes,
+		),
+	})
+	require.Equal(t, http.StatusRequestEntityTooLarge, code, body)
+}
+
+// TestAggregatorTakesStakeFromDistribution registers a signer that declares
+// far more stake than the trusted distribution grants it; the closed signer
+// set, and so the certificate quorum, carries the distribution's stake.
+func TestAggregatorTakesStakeFromDistribution(t *testing.T) {
+	t.Parallel()
+	f := newAggregatorFixture(t, lotteryParams)
+	f.newSnapshot(2)
+	s := newTestSTMSigner(1, 100)
+	reg := s.registration()
+	f.setSigner(reg.PartyID, 100, reg.VerificationKey)
+	code, body := f.post("/register-signer", registerSignerRequest{
+		Epoch:   f.epoch,
+		PartyID: reg.PartyID,
+		VerificationKey: hex.EncodeToString(
+			append(bytes.Clone(reg.VerificationKey), reg.ProofOfPossession...),
+		),
+		Stake: 1_000_000,
+	})
+	require.Equal(t, http.StatusCreated, code, body)
+	code, body = f.closeRegistrations()
+	require.Equal(t, http.StatusNoContent, code, body)
+	_, pc := f.pending()
+	require.NotNil(t, pc)
+	require.Len(t, pc.Signers, 1)
+	require.Equal(t, uint64(100), pc.Signers[0].Stake)
+}
+
+// TestNewAggregatorRejectsSignerSetOutsideDistribution restarts over a closed
+// signer set whose stake the distribution no longer grants, as one closed
+// from caller-declared stake would be.
+func TestNewAggregatorRejectsSignerSetOutsideDistribution(t *testing.T) {
+	t.Parallel()
+	f := newAggregatorFixture(t, lotteryParams)
+	f.newSnapshot(2)
+	s := newTestSTMSigner(1, 100)
+	code, body := f.register(s)
+	require.Equal(t, http.StatusCreated, code, body)
+	code, body = f.closeRegistrations()
+	require.Equal(t, http.StatusNoContent, code, body)
+
+	reg := s.registration()
+	f.setSigner(reg.PartyID, 200, reg.VerificationKey)
+	_, err := NewAggregator(context.Background(), AggregatorConfig{
+		Network:            f.network,
+		Epoch:              f.epoch,
+		Parameters:         f.params,
+		GenesisSigningKey:  f.genesisKey,
+		Store:              f.store,
+		SignerOf:           f.signerOf,
+		TotalStake:         f.totalStake,
+		CloseStakeFraction: f.closeFraction,
+	})
+	require.ErrorContains(t, err, "stake distribution")
+}
+
+// TestNewAggregatorRejectsSignerKeyOutsideDistribution restarts over a closed
+// signer set whose verification key the distribution no longer binds to its
+// party, as one closed before keys were pinned would be.
+func TestNewAggregatorRejectsSignerKeyOutsideDistribution(t *testing.T) {
+	t.Parallel()
+	f := newAggregatorFixture(t, lotteryParams)
+	f.newSnapshot(2)
+	s := newTestSTMSigner(1, 100)
+	code, body := f.register(s)
+	require.Equal(t, http.StatusCreated, code, body)
+	code, body = f.closeRegistrations()
+	require.Equal(t, http.StatusNoContent, code, body)
+
+	reg := s.registration()
+	f.setSigner(reg.PartyID, reg.Stake, newTestSTMSigner(2, 100).verificationKey())
+	_, err := NewAggregator(context.Background(), AggregatorConfig{
+		Network:            f.network,
+		Epoch:              f.epoch,
+		Parameters:         f.params,
+		GenesisSigningKey:  f.genesisKey,
+		Store:              f.store,
+		SignerOf:           f.signerOf,
+		TotalStake:         f.totalStake,
+		CloseStakeFraction: f.closeFraction,
+	})
+	require.ErrorContains(t, err, "verification key")
 }
 
 func TestAggregatorOperatorCanUpdateRegistration(t *testing.T) {
@@ -714,11 +873,14 @@ func TestNewAggregatorRejectsChangedParametersAfterClose(t *testing.T) {
 	require.Equal(t, http.StatusOK, status)
 
 	_, err := NewAggregator(context.Background(), AggregatorConfig{
-		Network:           f.network,
-		Epoch:             f.epoch,
-		Parameters:        ProtocolParameters{K: 1, M: 2, PhiF: 1},
-		GenesisSigningKey: f.genesisKey,
-		Store:             f.store,
+		Network:            f.network,
+		Epoch:              f.epoch,
+		Parameters:         ProtocolParameters{K: 1, M: 2, PhiF: 1},
+		GenesisSigningKey:  f.genesisKey,
+		Store:              f.store,
+		SignerOf:           f.signerOf,
+		TotalStake:         f.totalStake,
+		CloseStakeFraction: f.closeFraction,
 	})
 	require.ErrorContains(t, err, "parameters")
 }
@@ -734,6 +896,10 @@ func TestNewAggregatorValidatesConfig(t *testing.T) {
 			Parameters:        lotteryParams,
 			GenesisSigningKey: priv,
 			Store:             store,
+			TotalStake:        100,
+			SignerOf: func(string) (TrustedSigner, bool) {
+				return TrustedSigner{}, false
+			},
 		}
 	}
 	_, err := NewAggregator(context.Background(), newBase())
@@ -748,8 +914,27 @@ func TestNewAggregatorValidatesConfig(t *testing.T) {
 		"k greater than m": func(c *AggregatorConfig) {
 			c.Parameters.K = c.Parameters.M + 1
 		},
+		"m above the lottery maximum": func(c *AggregatorConfig) {
+			c.Parameters.M = MaxSTMLotteryCount + 1
+		},
 		"bad phi":  func(c *AggregatorConfig) { c.Parameters.PhiF = 1.5 },
 		"no store": func(c *AggregatorConfig) { c.Store = nil },
+		"no stake distribution": func(c *AggregatorConfig) {
+			c.SignerOf = nil
+		},
+		"zero total stake": func(c *AggregatorConfig) { c.TotalStake = 0 },
+		"negative close fraction": func(c *AggregatorConfig) {
+			c.CloseStakeFraction = -0.5
+		},
+		"close fraction above one": func(c *AggregatorConfig) {
+			c.CloseStakeFraction = 1.01
+		},
+		"NaN close fraction": func(c *AggregatorConfig) {
+			c.CloseStakeFraction = math.NaN()
+		},
+		"infinite close fraction": func(c *AggregatorConfig) {
+			c.CloseStakeFraction = math.Inf(1)
+		},
 	} {
 		cfg := newBase()
 		mutate(&cfg)
@@ -931,4 +1116,223 @@ func TestAggregatorDropsSnapshotPrunedWhileOpen(t *testing.T) {
 		t, string(pc.SignedEntityType), `"immutable_file_number":1`,
 	)
 	f.signUntilCertified(newer.Hash, signers)
+}
+
+func TestNewAggregatorAcceptsCloseFractionBounds(t *testing.T) {
+	t.Parallel()
+	_, priv := newSigningKey(t)
+	for _, fraction := range []float64{0, 0.5, 1} {
+		store, _ := newLocalStore(t)
+		_, err := NewAggregator(context.Background(), AggregatorConfig{
+			Network:            "preview",
+			Epoch:              5,
+			Parameters:         lotteryParams,
+			GenesisSigningKey:  priv,
+			Store:              store,
+			TotalStake:         100,
+			CloseStakeFraction: fraction,
+			SignerOf: func(string) (TrustedSigner, bool) {
+				return TrustedSigner{}, false
+			},
+		})
+		require.NoError(t, err, "fraction %v", fraction)
+	}
+}
+
+// TestAggregatorCloseBelowStakeThresholdConflicts closes with one of two
+// equal signers registered: 100 of 200 is below the default 2/3. The set must
+// stay open so the second signer can still register.
+func TestAggregatorCloseBelowStakeThresholdConflicts(t *testing.T) {
+	t.Parallel()
+	f := newAggregatorFixture(t, lotteryParams)
+	f.totalStake = 200
+	f.start()
+	f.newSnapshot(2)
+	code, body := f.register(newTestSTMSigner(1, 100))
+	require.Equal(t, http.StatusCreated, code, body)
+
+	code, body = f.closeRegistrations()
+	require.Equal(t, http.StatusConflict, code, body)
+	require.Contains(t, body, "100")
+	require.Contains(t, body, "200")
+
+	code, body = f.register(newTestSTMSigner(2, 100))
+	require.Equal(t, http.StatusCreated, code, body,
+		"a refused close must leave registration open")
+	// 200 of 200 now meets the threshold.
+	code, body = f.closeRegistrations()
+	require.Equal(t, http.StatusNoContent, code, body)
+}
+
+// TestAggregatorCloseAtStakeThresholdSucceeds pins the comparison as >=: 2 of
+// 3 stake is exactly the default 2/3, which a float multiply could miss.
+func TestAggregatorCloseAtStakeThresholdSucceeds(t *testing.T) {
+	t.Parallel()
+	f := newAggregatorFixture(t, lotteryParams)
+	f.totalStake = 3
+	f.start()
+	f.newSnapshot(2)
+	code, body := f.register(newTestSTMSigner(1, 2))
+	require.Equal(t, http.StatusCreated, code, body)
+
+	code, body = f.closeRegistrations()
+	require.Equal(t, http.StatusNoContent, code, body)
+}
+
+// TestAggregatorCloseJustBelowStakeThresholdConflicts is the other side of
+// the boundary: 1 of 2 stake is below 2/3 by the smallest unit.
+func TestAggregatorCloseJustBelowStakeThresholdConflicts(t *testing.T) {
+	t.Parallel()
+	f := newAggregatorFixture(t, lotteryParams)
+	f.totalStake = 1_000_000_000_000_000_000
+	f.start()
+	f.newSnapshot(2)
+	// 2/3 of the total is not an integer; 666666666666666666 is the largest
+	// stake below it.
+	code, body := f.register(newTestSTMSigner(1, 666_666_666_666_666_666))
+	require.Equal(t, http.StatusCreated, code, body)
+	code, body = f.closeRegistrations()
+	require.Equal(t, http.StatusConflict, code, body)
+}
+
+// TestAggregatorCloseAboveStakeThresholdListsRegisteredSigners registers two
+// signers holding 200 of 250 stake, above 2/3, and checks that the pending
+// certificate carries exactly those two.
+func TestAggregatorCloseAboveStakeThresholdListsRegisteredSigners(
+	t *testing.T,
+) {
+	t.Parallel()
+	f := newAggregatorFixture(t, lotteryParams)
+	f.totalStake = 250
+	f.start()
+	f.newSnapshot(2)
+	signers := testSigners(2, 100)
+	f.registerAll(signers)
+	f.setSigner("late", 50, newTestSTMSigner(9, 100).verificationKey())
+
+	code, body := f.closeRegistrations()
+	require.Equal(t, http.StatusNoContent, code, body)
+	status, pc := f.pending()
+	require.Equal(t, http.StatusOK, status)
+	require.Len(t, pc.Signers, 2)
+	got := []string{pc.Signers[0].PartyID, pc.Signers[1].PartyID}
+	require.ElementsMatch(t, []string{signers[0].partyID, signers[1].partyID}, got)
+}
+
+func TestAggregatorCloseHonorsConfiguredStakeFraction(t *testing.T) {
+	t.Parallel()
+	f := newAggregatorFixture(t, lotteryParams)
+	f.totalStake = 100
+	f.closeFraction = 1
+	f.start()
+	f.newSnapshot(2)
+	code, body := f.register(newTestSTMSigner(1, 99))
+	require.Equal(t, http.StatusCreated, code, body)
+	code, body = f.closeRegistrations()
+	require.Equal(t, http.StatusConflict, code, body)
+	code, body = f.register(newTestSTMSigner(2, 1))
+	require.Equal(t, http.StatusCreated, code, body)
+	code, body = f.closeRegistrations()
+	require.Equal(t, http.StatusNoContent, code, body)
+}
+
+// TestNewAggregatorRestoresSealedSetBelowThreshold restarts over a closed
+// signer set holding less than the threshold; a set sealed by an earlier run
+// must load without the check.
+func TestNewAggregatorRestoresSealedSetBelowThreshold(t *testing.T) {
+	t.Parallel()
+	f := newAggregatorFixture(t, lotteryParams)
+	f.newSnapshot(2)
+	code, body := f.register(newTestSTMSigner(1, 100))
+	require.Equal(t, http.StatusCreated, code, body)
+	code, body = f.closeRegistrations()
+	require.Equal(t, http.StatusNoContent, code, body)
+
+	f.totalStake = 1_000
+	f.start()
+	status, pc := f.pending()
+	require.Equal(t, http.StatusOK, status)
+	require.Len(t, pc.Signers, 1)
+}
+
+// TestAggregatorCloseRefusesStateTooLargeToRestore pins that a signer set whose
+// persisted state could not be decoded on the next start is refused before
+// anything is written.
+//
+// Not t.Parallel: it lowers the package-level maxAggregatorStateBytes, which
+// parallel aggregator tests read.
+func TestAggregatorCloseRefusesStateTooLargeToRestore(t *testing.T) {
+	prev := maxAggregatorStateBytes
+	maxAggregatorStateBytes = 1500
+	t.Cleanup(func() { maxAggregatorStateBytes = prev })
+
+	f := newAggregatorFixture(t, lotteryParams)
+	f.totalStake = 300
+	f.start()
+	f.newSnapshot(2)
+	f.registerAll([]*testSTMSigner{
+		newTestSTMSigner(1, 100), newTestSTMSigner(2, 100),
+		newTestSTMSigner(3, 100),
+	})
+
+	code, body := f.closeRegistrations()
+	require.Equal(t, http.StatusConflict, code, body)
+	require.Contains(t, body, "byte limit")
+
+	_, err := f.store.Open(context.Background(), aggregatorStateKey)
+	require.ErrorIs(t, err, ErrArtifactNotFound,
+		"a refused close must not persist the state")
+	certs, err := filepath.Glob(
+		filepath.Join(f.dir, certificatesPrefix, "*"),
+	)
+	require.NoError(t, err)
+	require.Empty(t, certs, "a refused close must not persist a genesis")
+
+	f.start() // must not fail decoding a state sealed past the limit
+
+	code, body = f.register(newTestSTMSigner(4, 100))
+	require.Equal(t, http.StatusCreated, code,
+		"a refused close must leave registration open: %s", body)
+}
+
+// TestAggregatorCloseRefusesMoreSignersThanClientsAccept pins that a signer
+// set larger than the cap clients enforce on certificate metadata is refused
+// before anything is written, leaving registration open.
+//
+// Not t.Parallel: it lowers the package-level maxSealedSigners, which parallel
+// aggregator tests read.
+func TestAggregatorCloseRefusesMoreSignersThanClientsAccept(t *testing.T) {
+	prev := maxSealedSigners
+	maxSealedSigners = 2
+	t.Cleanup(func() { maxSealedSigners = prev })
+
+	f := newAggregatorFixture(t, lotteryParams)
+	f.totalStake = 300
+	f.start()
+	f.newSnapshot(2)
+	f.registerAll([]*testSTMSigner{
+		newTestSTMSigner(1, 100), newTestSTMSigner(2, 100),
+		newTestSTMSigner(3, 100),
+	})
+
+	code, body := f.closeRegistrations()
+	require.Equal(t, http.StatusConflict, code, body)
+	require.Contains(t, body, "3 signers")
+
+	_, err := f.store.Open(context.Background(), aggregatorStateKey)
+	require.ErrorIs(t, err, ErrArtifactNotFound,
+		"a refused close must not persist the state")
+	certs, err := filepath.Glob(
+		filepath.Join(f.dir, certificatesPrefix, "*"),
+	)
+	require.NoError(t, err)
+	require.Empty(t, certs, "a refused close must not persist a genesis")
+
+	f.start() // a fresh start over the store must succeed
+
+	code, body = f.register(newTestSTMSigner(4, 100))
+	require.Equal(t, http.StatusCreated, code,
+		"a refused close must leave registration open: %s", body)
+	code, body = f.closeRegistrations()
+	require.Equal(t, http.StatusConflict, code, body)
 }

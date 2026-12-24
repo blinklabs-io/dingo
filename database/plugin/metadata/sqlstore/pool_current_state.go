@@ -19,6 +19,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
@@ -49,6 +50,10 @@ import (
 // horizon lies. A lookup for an epoch start older than the horizon ranks the
 // history tables instead.
 const poolCurrentHorizonEpochs = 8
+
+// noAppliedBound is the applied-slot bound of a pool registration read that
+// counts every certificate by its effective slot alone.
+const noAppliedBound = math.MaxUint64
 
 const (
 	poolCurrentKindRegistration = 0
@@ -132,26 +137,25 @@ func (e poolCurrentEvent) registrationBefore(other poolCurrentEvent) bool {
 // epoch is at most endedEpoch); a pool left with no registration, or with the
 // retirement ahead, takes its earliest registration in
 // [epochStart, snapshotSlot].
+//
+// Only the events added at or before appliedSlot count; noAppliedBound counts
+// every event.
 func (p poolCurrentPool) effective(
-	epochStart, endedEpoch, snapshotSlot uint64,
+	epochStart, endedEpoch, snapshotSlot, appliedSlot uint64,
 ) (id uint, found bool, covered bool) {
 	if epochStart < p.horizon {
 		return 0, false, false
 	}
-	var before *poolCurrentEvent
-	for i := range p.registrations {
-		if p.registrations[i].effectiveSlot < epochStart {
-			before = &p.registrations[i]
-			break
-		}
+	before, ok := p.newestBefore(p.registrations, epochStart, appliedSlot)
+	if !ok {
+		return 0, false, false
 	}
 	if before != nil {
-		var retirement *poolCurrentEvent
-		for i := range p.retirements {
-			if p.retirements[i].effectiveSlot < epochStart {
-				retirement = &p.retirements[i]
-				break
-			}
+		retirement, ok := p.newestBefore(
+			p.retirements, epochStart, appliedSlot,
+		)
+		if !ok {
+			return 0, false, false
 		}
 		if retirement == nil || retirement.epoch > endedEpoch ||
 			before.registrationWins(*retirement) {
@@ -161,7 +165,8 @@ func (p poolCurrentPool) effective(
 	var first *poolCurrentEvent
 	for i := range p.registrations {
 		reg := &p.registrations[i]
-		if reg.effectiveSlot < epochStart || reg.effectiveSlot > snapshotSlot {
+		if reg.effectiveSlot < epochStart || reg.effectiveSlot > snapshotSlot ||
+			reg.addedSlot > appliedSlot {
 			continue
 		}
 		if first == nil || reg.registrationBefore(*first) {
@@ -174,24 +179,35 @@ func (p poolCurrentPool) effective(
 	return first.id, true, true
 }
 
-// PoolCurrentStateDB is the part of *sql.DB and *sql.Tx the refresh uses.
-type PoolCurrentStateDB interface {
+// newestBefore returns the newest of events, a list of the row in ranking
+// order, whose effective slot is before epochStart and whose added slot is at
+// or before appliedSlot. ok is false when appliedSlot leaves out the one event
+// the row keeps below its horizon, because an older one it dropped may then
+// be the answer.
+func (p poolCurrentPool) newestBefore(
+	events []poolCurrentEvent,
+	epochStart, appliedSlot uint64,
+) (event *poolCurrentEvent, ok bool) {
+	for i := range events {
+		e := &events[i]
+		if e.effectiveSlot >= epochStart {
+			continue
+		}
+		if e.addedSlot <= appliedSlot {
+			return e, true
+		}
+		if e.effectiveSlot < p.horizon {
+			return nil, false
+		}
+	}
+	return nil, true
+}
+
+// poolCurrentStateDB is the part of *sql.DB and *sql.Tx the refresh uses.
+type poolCurrentStateDB interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 	QueryRowContext(context.Context, string, ...any) *sql.Row
-}
-
-// RefreshPoolCurrentState recomputes the stored state of the pools with the
-// given key hashes from their certificate history: the step every store
-// writer runs after it changes that history. A caller that seeds pool
-// certificates, or the keys they are ranked by, with raw SQL on SQLite must
-// run it afterwards, as nothing on the read path repairs the rows.
-func RefreshPoolCurrentState(
-	ctx context.Context,
-	db PoolCurrentStateDB,
-	hashes [][]byte,
-) error {
-	return refreshPoolCurrentState(ctx, db, hashes)
 }
 
 // scanRows runs a query and hands each row to fn. The rows are closed before
@@ -199,7 +215,7 @@ func RefreshPoolCurrentState(
 // connection, which a server driver requires.
 func scanRows(
 	ctx context.Context,
-	db PoolCurrentStateDB,
+	db poolCurrentStateDB,
 	query string,
 	args []any,
 	fn func(*sql.Rows) error,
@@ -222,7 +238,7 @@ func scanRows(
 // does not reach back that far, which keeps every event.
 func poolCurrentHorizonSlot(
 	ctx context.Context,
-	db PoolCurrentStateDB,
+	db poolCurrentStateDB,
 ) (int64, error) {
 	var slot int64
 	err := db.QueryRowContext(ctx, `
@@ -243,7 +259,7 @@ ORDER BY epoch_id DESC LIMIT 1`, poolCurrentHorizonEpochs).Scan(&slot)
 // row at all, ends with no rows.
 func refreshPoolCurrentState(
 	ctx context.Context,
-	db PoolCurrentStateDB,
+	db poolCurrentStateDB,
 	hashes [][]byte,
 ) error {
 	hashes = uniqueHashes(hashes)
@@ -298,7 +314,7 @@ func poolCurrentKept(
 
 func refreshPoolCurrentStateChunk(
 	ctx context.Context,
-	db PoolCurrentStateDB,
+	db poolCurrentStateDB,
 	hashes [][]byte,
 	horizon int64,
 ) error {
@@ -629,10 +645,11 @@ func lookupPoolCurrentStates(
 }
 
 // readSnapshot returns txn when the caller supplied one. Otherwise it begins
-// a read transaction, which the caller ends with the returned func: the
-// pool_current_state reads issue several statements, and in autocommit each
-// would read its own snapshot, so a rollback committing between them could
-// remove a registration the lookup already selected.
+// a read transaction, which the caller ends with the returned func. A read
+// that issues several statements needs it: in autocommit each statement
+// reads its own snapshot, so a rollback committing between the
+// pool_current_state lookup and the registration load could remove a
+// registration the lookup already selected.
 func (s *Store) readSnapshot(txn types.Txn) (types.Txn, func(), error) {
 	if txn != nil {
 		return txn, func() {}, nil
@@ -642,12 +659,6 @@ func (s *Store) readSnapshot(txn types.Txn) (types.Txn, func(), error) {
 	}
 	readTxn := s.ReadTransaction(context.Background())
 	return readTxn, func() { _ = readTxn.Rollback() }, nil
-}
-
-func (s *Store) afterPoolCurrentStatesRead() {
-	if s.poolCurrentStatesRead != nil {
-		s.poolCurrentStatesRead()
-	}
 }
 
 // GetPoolRegistrationsEffectiveForEpoch answers from pool_current_state. The
@@ -663,6 +674,38 @@ func (s *Store) GetPoolRegistrationsEffectiveForEpoch(
 	epochStartSlot uint64,
 	endedEpoch uint64,
 	snapshotSlot uint64,
+	txn types.Txn,
+) ([]models.PoolRegistration, error) {
+	return s.getPoolRegistrationsEffectiveForEpoch(
+		poolKeyHashes, epochStartSlot, endedEpoch, snapshotSlot,
+		noAppliedBound, txn,
+	)
+}
+
+// GetPoolRegistrationsAppliedEffectiveForEpoch is
+// GetPoolRegistrationsEffectiveForEpoch over the certificates also added at or
+// before snapshotSlot: a Leios closure's certificate takes effect at its
+// context slot but is not in the ledger as of a slot before the one it was
+// applied at.
+func (s *Store) GetPoolRegistrationsAppliedEffectiveForEpoch(
+	poolKeyHashes []lcommon.PoolKeyHash,
+	epochStartSlot uint64,
+	endedEpoch uint64,
+	snapshotSlot uint64,
+	txn types.Txn,
+) ([]models.PoolRegistration, error) {
+	return s.getPoolRegistrationsEffectiveForEpoch(
+		poolKeyHashes, epochStartSlot, endedEpoch, snapshotSlot,
+		snapshotSlot, txn,
+	)
+}
+
+func (s *Store) getPoolRegistrationsEffectiveForEpoch(
+	poolKeyHashes []lcommon.PoolKeyHash,
+	epochStartSlot uint64,
+	endedEpoch uint64,
+	snapshotSlot uint64,
+	appliedSlot uint64,
 	txn types.Txn,
 ) ([]models.PoolRegistration, error) {
 	if len(poolKeyHashes) == 0 {
@@ -693,7 +736,7 @@ func (s *Store) GetPoolRegistrationsEffectiveForEpoch(
 				continue
 			}
 			id, found, covered := state.effective(
-				epochStartSlot, endedEpoch, snapshotSlot,
+				epochStartSlot, endedEpoch, snapshotSlot, appliedSlot,
 			)
 			switch {
 			case !covered:
@@ -703,7 +746,6 @@ func (s *Store) GetPoolRegistrationsEffectiveForEpoch(
 			}
 		}
 	}
-	s.afterPoolCurrentStatesRead()
 	ret, err := loadPoolRegistrationsByID(ctx, db, registrationIDs)
 	if err != nil {
 		return nil, err
@@ -712,7 +754,8 @@ func (s *Store) GetPoolRegistrationsEffectiveForEpoch(
 	s.poolCurrentHistoryPools.Add(int64(len(fallback)))
 	if len(fallback) > 0 {
 		rest, err := s.getPoolRegistrationsEffectiveForEpochFromHistory(
-			fallback, epochStartSlot, endedEpoch, snapshotSlot, txn,
+			fallback, epochStartSlot, endedEpoch, snapshotSlot, appliedSlot,
+			txn,
 		)
 		if err != nil {
 			return nil, err
@@ -723,31 +766,42 @@ func (s *Store) GetPoolRegistrationsEffectiveForEpoch(
 }
 
 // registrationAtSlot answers the at-slot query for the pool: the first stored
-// registration whose effective slot is at or before slot. covered is false
-// when slot precedes the row's horizon, where the newest registration at or
-// before slot may be one the row dropped.
+// registration whose effective slot is at or before slot and whose added slot
+// is at or before appliedSlot. covered is false when slot precedes the row's
+// horizon, where the newest registration at or before slot may be one the row
+// dropped, and when appliedSlot excludes the one registration the row keeps
+// below its horizon, because an older one it dropped may then be the answer.
 func (p poolCurrentPool) registrationAtSlot(
-	slot uint64,
+	slot, appliedSlot uint64,
 ) (id uint, found bool, covered bool) {
 	if slot < p.horizon {
 		return 0, false, false
 	}
 	for i := range p.registrations {
-		if p.registrations[i].effectiveSlot <= slot {
-			return p.registrations[i].id, true, true
+		reg := p.registrations[i]
+		if reg.effectiveSlot <= slot && reg.addedSlot <= appliedSlot {
+			return reg.id, true, true
+		}
+		if reg.effectiveSlot < p.horizon {
+			return 0, false, false
 		}
 	}
 	return 0, false, true
 }
 
-// GetPoolRegistrationsAtSlot returns the latest registration for every
-// requested pool at or before slot, ranked by effective slot, added slot,
-// certificate position and row ID. It answers from pool_current_state for a
-// slot at or after the pool's horizon and ranks the certificate history for a
-// pool whose horizon is later than slot.
-func (s *Store) GetPoolRegistrationsAtSlot(
+// GetPoolRegistrationsAppliedAtSlot returns the latest registration for every
+// requested pool whose effective slot is at or before slot and whose added
+// slot is at or before appliedSlot, ranked by effective slot, added slot,
+// certificate position and row ID; noAppliedBound ranks by effective slot
+// alone. A Leios closure's registration takes effect at its context slot but
+// is not in the ledger as of a slot before the one it was applied at. It
+// answers from pool_current_state for a slot at or after the pool's horizon
+// and ranks the certificate history for a pool whose horizon is later than
+// slot.
+func (s *Store) GetPoolRegistrationsAppliedAtSlot(
 	poolKeyHashes []lcommon.PoolKeyHash,
 	slot uint64,
+	appliedSlot uint64,
 	txn types.Txn,
 ) ([]models.PoolRegistration, error) {
 	if len(poolKeyHashes) == 0 {
@@ -776,7 +830,7 @@ func (s *Store) GetPoolRegistrationsAtSlot(
 			if !ok {
 				continue
 			}
-			id, found, covered := state.registrationAtSlot(slot)
+			id, found, covered := state.registrationAtSlot(slot, appliedSlot)
 			switch {
 			case !covered:
 				fallback = append(fallback, poolKeyHash)
@@ -785,14 +839,13 @@ func (s *Store) GetPoolRegistrationsAtSlot(
 			}
 		}
 	}
-	s.afterPoolCurrentStatesRead()
 	ret, err := loadPoolRegistrationsByID(ctx, db, registrationIDs)
 	if err != nil {
 		return nil, err
 	}
 	if len(fallback) > 0 {
 		rest, err := s.getPoolRegistrationsAtSlotFromHistory(
-			fallback, slot, txn,
+			fallback, slot, appliedSlot, txn,
 		)
 		if err != nil {
 			return nil, err
@@ -895,7 +948,6 @@ func (s *Store) GetPoolStatus(
 	}
 	epoch := retirement.epoch
 	status.RetirementEpoch = &epoch
-	s.afterPoolCurrentStatesRead()
 	current, ok, err := currentEpoch(ctx, db)
 	if err != nil {
 		return status, err

@@ -26,6 +26,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
 	dbtest "github.com/blinklabs-io/dingo/internal/test/dbtest"
+	"github.com/blinklabs-io/dingo/ledger/eras"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -71,7 +72,9 @@ func runApplyPoolRetirements(
 	t.Helper()
 	txn := db.Transaction(context.Background(), true)
 	require.NoError(t, txn.Do(func(txn *database.Txn) error {
-		return ls.engine().ApplyPoolRetirements(context.Background(), txn, newEpoch, boundarySlot)
+		return ls.engine().ApplyPoolRetirements(
+			context.Background(), txn, newEpoch, boundarySlot, eras.ConwayEraDesc.Id,
+		)
 	}))
 }
 
@@ -115,11 +118,22 @@ func fxReapBlock(
 	newEpoch, boundarySlot uint64,
 ) {
 	t.Helper()
+	fxReapBlockInEra(t, ls, newEpoch, boundarySlot, eras.ConwayEraDesc.Id)
+}
+
+// fxReapBlockInEra is fxReapBlock for a boundary running in the given era.
+func fxReapBlockInEra(
+	t *testing.T,
+	ls *LedgerState,
+	newEpoch, boundarySlot uint64,
+	eraID uint,
+) {
+	t.Helper()
 	fxBlock(
 		t, ls, fxPoint(boundarySlot),
 		func(_ ledgerdb.LedgerDB, txn ledgerdb.Txn) error {
 			return ls.engine().ApplyPoolRetirements(
-				context.Background(), txn, newEpoch, boundarySlot,
+				context.Background(), txn, newEpoch, boundarySlot, eraID,
 			)
 		},
 	)

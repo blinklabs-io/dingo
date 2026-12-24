@@ -34,7 +34,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/blinklabs-io/dingo/database/immutable"
 	"github.com/blinklabs-io/dingo/internal/tracing"
+	"github.com/klauspost/compress/zstd"
 	"golang.org/x/sync/semaphore"
 )
 
@@ -1151,7 +1153,7 @@ func downloadDigestsArchive(
 		filepath.Base("digests-"+truncateDigest(artifact.Hash)),
 	)
 	var published os.FileInfo
-	if _, err := extractArchiveFile(
+	if err := extractArchiveFile(
 		ctx,
 		archiveFile,
 		archivePath,
@@ -1248,7 +1250,7 @@ func downloadImmutables(
 	// the-bare-path step would itself be a TOCTOU window: a symlink
 	// swapped in for it between this function returning and the first
 	// download would be followed by whatever opens it next. Instead,
-	// DownloadSnapshot (called once per archive) creates and verifies its
+	// downloadSnapshot (called once per archive) creates and verifies its
 	// own DestDir through a handle on its parent every time it runs,
 	// closing that window at the point it actually matters.
 	archiveDir := filepath.Join(
@@ -1403,6 +1405,7 @@ func fetchVerifiedImmutableTrio(
 	immutableRoot *os.Root,
 	digests map[string]string,
 	archiveErr *ImmutableArchiveError,
+	retain bool,
 ) (int64, error) {
 	var bytes int64
 	fetched := false
@@ -1412,10 +1415,19 @@ func fetchVerifiedImmutableTrio(
 			Source:   source,
 			Location: i + 1,
 		}
-		if err := fetchImmutableArchive(
-			ctx, cfg, quietLogger, location, num,
-			archiveDir, extractDir,
-		); err != nil {
+		var retained bool
+		var err error
+		if retain {
+			bytes, retained, err = fetchRetainedImmutableArchive(
+				ctx, cfg, quietLogger, location, num, extractDir,
+				immutableRoot, digests,
+			)
+		} else {
+			err = fetchImmutableArchive(
+				ctx, cfg, quietLogger, location, num, archiveDir, extractDir,
+			)
+		}
+		if err != nil {
 			attempt.Err = err
 			archiveErr.Attempts = append(archiveErr.Attempts, attempt)
 			// fetchImmutableArchive has already removed its own
@@ -1435,9 +1447,9 @@ func fetchVerifiedImmutableTrio(
 			continue
 		}
 		var checkErr error
-		bytes, checkErr = checkImmutableTrio(
-			immutableRoot, num, digests,
-		)
+		if !retained {
+			bytes, checkErr = checkImmutableTrio(immutableRoot, num, digests)
+		}
 		if checkErr != nil {
 			attempt.Err = checkErr
 			archiveErr.Attempts = append(archiveErr.Attempts, attempt)
@@ -1564,7 +1576,7 @@ func newImmutableProgressWithContext(
 // archive, then removes the archive file to bound disk usage.
 //
 // The download, the extraction, and the removal are all anchored to the
-// same directory handle DownloadSnapshot's internal directory verification
+// same directory handle downloadSnapshot's internal directory verification
 // opens on archiveDir, rather than each re-resolving archiveDir by name.
 // archiveDir is shared by every archive this pool downloads and is deleted
 // out from under the process on every success (see the comment below), so a
@@ -1588,24 +1600,11 @@ func fetchImmutableArchive(
 	// retries so that transient-error warnings include immutable_file_number
 	// and reach the operator. extractLogger (discarded) is still used for
 	// the extraction step to suppress per-file INFO noise.
-	dlLogger := cfg.Logger.With("immutable_file_number", num)
 	archivePath := immutableArchivePath(archiveDir, num)
 	archiveFilename := filepath.Base(archivePath)
-	_, root, dlErr := downloadSnapshot(
-		ctx, DownloadConfig{
-			MaxBytes:            cfg.objectMaxBytes(immutableArchiveMaxBytes),
-			spaceBudget:         cfg.downloadSpaceBudget,
-			URL:                 location.ImmutableArchiveURI(num),
-			DestDir:             archiveDir,
-			Filename:            archiveFilename,
-			Logger:              dlLogger,
-			HTTPClient:          cfg.httpClient,
-			IdleTimeout:         cfg.DownloadIdleTimeout,
-			MaxIdleRetries:      cfg.DownloadMaxIdleRetries,
-			MaxTransientRetries: cfg.DownloadMaxTransientRetries,
-			AllowInsecureHTTP:   cfg.AllowInsecureHTTP,
-		},
-	)
+	_, root, dlErr := downloadSnapshot(ctx, immutableArchiveDownloadConfig(
+		cfg, location, num, archiveDir, archiveFilename,
+	))
 	if root != nil {
 		// Removed here, through the same root every other operation in
 		// this function uses, on every exit -- success, download failure
@@ -1658,13 +1657,254 @@ func fetchImmutableArchive(
 			),
 		)
 	}
-	if _, err := extractArchiveFile(
+	if err := extractArchiveFile(
 		ctx, file, archivePath, extractDir, extractLogger,
 		extractOpts...,
 	); err != nil {
 		return fmt.Errorf("extracting: %w", err)
 	}
 	return nil
+}
+
+func immutableArchiveDownloadConfig(
+	cfg BootstrapConfig,
+	location *CardanoDatabaseLocation,
+	num uint64,
+	dir, filename string,
+) DownloadConfig {
+	return DownloadConfig{
+		MaxBytes:            cfg.objectMaxBytes(immutableArchiveMaxBytes),
+		spaceBudget:         cfg.downloadSpaceBudget,
+		URL:                 location.ImmutableArchiveURI(num),
+		DestDir:             dir,
+		Filename:            filename,
+		Logger:              cfg.Logger.With("immutable_file_number", num),
+		HTTPClient:          cfg.httpClient,
+		IdleTimeout:         cfg.DownloadIdleTimeout,
+		MaxIdleRetries:      cfg.DownloadMaxIdleRetries,
+		MaxTransientRetries: cfg.DownloadMaxTransientRetries,
+		AllowInsecureHTTP:   cfg.AllowInsecureHTTP,
+	}
+}
+
+var errImmutableArchiveNeedsExtraction = errors.New(
+	"immutable archive cannot be stored in compressed form",
+)
+
+// verifyRetainedImmutableArchive applies the extraction limits and hashes
+// each member without writing it. The lower window limit and member size
+// keep the result readable by the local ImmutableDB archive reader.
+func verifyRetainedImmutableArchive(
+	ctx context.Context,
+	cfg BootstrapConfig,
+	file *os.File,
+	num uint64,
+	digests map[string]string,
+) (int64, error) {
+	info, err := file.Stat()
+	if err != nil {
+		return 0, err
+	}
+	if info.Size() > cfg.objectMaxBytes(immutableArchiveMaxBytes) {
+		return 0, errors.New("immutable archive exceeds compressed size limit")
+	}
+	limits := immutableArchiveLimits(num, digests)
+	if len(limits.digests) != len(immutableFileExtensions) {
+		return 0, fmt.Errorf(
+			"incomplete certified digest list for chunk %d",
+			num,
+		)
+	}
+	limits.maxTotalBytes = 3 * immutable.ChunkArchiveMaxEntry
+	var size int64
+	err = extractArchiveFile(
+		ctx,
+		file,
+		file.Name(),
+		"",
+		slog.New(slog.DiscardHandler),
+		withDecoderBudget(cfg.decoderBudget),
+		withZstdLimits(immutable.ChunkArchiveMaxWindow, 0),
+		withArchiveLimits(
+			withBootstrapExtractionBudget(limits, cfg.extractionBudget),
+		),
+		func(c *extractConfig) { c.verifyImmutable = &size },
+	)
+	return size, err
+}
+
+func openRetainedImmutableArchive(
+	root *os.Root,
+	name string,
+) (*os.File, error) {
+	info, err := root.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf(
+			"immutable archive %s is not a regular file",
+			name,
+		)
+	}
+	f, err := root.OpenFile(name, os.O_RDONLY|openNoFollowFlag, 0)
+	if err != nil {
+		return nil, err
+	}
+	opened, err := f.Stat()
+	if err == nil && os.SameFile(info, opened) {
+		return f, nil
+	}
+	_ = f.Close()
+	if err != nil {
+		return nil, err
+	}
+	return nil, fmt.Errorf("immutable archive %s changed while opening", name)
+}
+
+func fetchRetainedImmutableArchive(
+	ctx context.Context,
+	cfg BootstrapConfig,
+	logger *slog.Logger,
+	location *CardanoDatabaseLocation,
+	num uint64,
+	extractDir string,
+	root *os.Root,
+	digests map[string]string,
+) (int64, bool, error) {
+	name := immutable.ArchiveName(num)
+	// Only the successful verified download gets the final archive name.
+	stage := name + ".download"
+	download := immutableArchiveDownloadConfig(
+		cfg,
+		location,
+		num,
+		root.Name(),
+		stage,
+	)
+	download.destRoot = root
+	_, dlRoot, err := downloadSnapshot(ctx, download)
+	if dlRoot != nil {
+		defer dlRoot.Close()
+		defer func() { _ = dlRoot.Remove(stage) }()
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	file, err := openRetainedImmutableArchive(dlRoot, stage)
+	if err != nil {
+		return 0, false, err
+	}
+	defer file.Close()
+	size, err := verifyRetainedImmutableArchive(ctx, cfg, file, num, digests)
+	if errors.Is(err, errImmutableArchiveNeedsExtraction) ||
+		errors.Is(err, zstd.ErrWindowSizeExceeded) {
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			return 0, false, err
+		}
+		err := extractArchiveFile(ctx, file, stage, extractDir, logger,
+			WithMergeIntoDestination(),
+			withDecoderBudget(cfg.decoderBudget),
+			withArchiveLimits(withBootstrapExtractionBudget(
+				immutableArchiveLimits(num, digests), cfg.extractionBudget,
+			)),
+		)
+		return 0, false, err
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	if err := file.Close(); err != nil {
+		return 0, false, err
+	}
+	if err := dlRoot.Rename(stage, name); err != nil {
+		return 0, false, fmt.Errorf("retaining immutable archive: %w", err)
+	}
+	return size, true, nil
+}
+
+func reuseRetainedImmutableArchive(
+	ctx context.Context,
+	cfg BootstrapConfig,
+	logger *slog.Logger,
+	root *os.Root,
+	extractDir string,
+	num uint64,
+	digests map[string]string,
+	archiveErr *ImmutableArchiveError,
+) (int64, bool, error) {
+	name := immutable.ArchiveName(num)
+	file, err := openRetainedImmutableArchive(root, name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	defer file.Close()
+	size, err := verifyRetainedImmutableArchive(ctx, cfg, file, num, digests)
+	if err == nil {
+		return size, true, nil
+	}
+	if ctx.Err() != nil {
+		return 0, false, err
+	}
+	if errors.Is(err, errImmutableArchiveNeedsExtraction) ||
+		errors.Is(err, zstd.ErrWindowSizeExceeded) {
+		// A valid archive the local reader cannot serve is extracted, as a
+		// download of it would be, instead of fetched again.
+		return extractRetainedImmutableArchive(
+			ctx, cfg, logger, file, root, extractDir, num, digests, archiveErr,
+		)
+	}
+	archiveErr.Attempts = append(archiveErr.Attempts, ImmutableArchiveAttempt{
+		Source: immutableSourceCache,
+		Err:    err,
+	})
+	if removeErr := root.Remove(name); removeErr != nil {
+		return 0, false, errors.Join(err, removeErr)
+	}
+	return 0, false, nil
+}
+
+func extractRetainedImmutableArchive(
+	ctx context.Context,
+	cfg BootstrapConfig,
+	logger *slog.Logger,
+	file *os.File,
+	root *os.Root,
+	extractDir string,
+	num uint64,
+	digests map[string]string,
+	archiveErr *ImmutableArchiveError,
+) (int64, bool, error) {
+	name := immutable.ArchiveName(num)
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return 0, false, err
+	}
+	err := extractArchiveFile(ctx, file, name, extractDir, logger,
+		WithMergeIntoDestination(),
+		withDecoderBudget(cfg.decoderBudget),
+		withArchiveLimits(withBootstrapExtractionBudget(
+			immutableArchiveLimits(num, digests), cfg.extractionBudget,
+		)),
+	)
+	if err != nil {
+		if ctx.Err() != nil {
+			return 0, false, err
+		}
+		archiveErr.Attempts = append(archiveErr.Attempts,
+			ImmutableArchiveAttempt{Source: immutableSourceCache, Err: err})
+		removeImmutableTrio(root, num)
+		if removeErr := root.Remove(name); removeErr != nil {
+			return 0, false, errors.Join(err, removeErr)
+		}
+		return 0, false, nil
+	}
+	if err := root.Remove(name); err != nil {
+		return 0, false, err
+	}
+	return reuseCachedImmutableTrio(logger, root, num, digests, archiveErr)
 }
 
 func immutableArchivePath(archiveDir string, num uint64) string {
@@ -1728,8 +1968,8 @@ func checkImmutableTrio(
 // can be repointed once the download is under way.
 func openImmutableRoot(extractDir string) (string, *os.Root, error) {
 	cleanDir := filepath.Clean(extractDir)
-	// The same check ExtractArchive applies to its own destination. This runs
-	// first, so without it the accumulation root would be created through a
+	// Apply the extraction directory check before creating the accumulation
+	// root. Otherwise it would be created through a
 	// symlinked extraction directory and only the later extraction would
 	// notice — after the fact, and after creating a directory in whatever the
 	// link pointed at.
@@ -1951,7 +2191,7 @@ func downloadAncillaryV2(
 	}
 	if err != nil {
 		// The destination path, not the (empty) return of a failed download:
-		// DownloadSnapshot resumes, so a failed attempt leaves a partial file
+		// downloadSnapshot resumes, so a failed attempt leaves a partial file
 		// there for Cleanup to remove.
 		//
 		// Asked of the downloader rather than assembled here, so the two
@@ -1996,7 +2236,7 @@ func downloadAncillaryV2(
 	// Replace: the resume path above may have removed an unverified
 	// extraction, but an interrupted run can still leave one behind.
 	var published os.FileInfo
-	if _, extractErr := extractArchiveFile(
+	if extractErr := extractArchiveFile(
 		ctx,
 		archiveFile,
 		ancillaryPath,

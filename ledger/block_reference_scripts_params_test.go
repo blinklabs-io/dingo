@@ -17,12 +17,27 @@ package ledger
 import (
 	"testing"
 
+	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	"github.com/stretchr/testify/require"
 )
+
+func TestBlockReferenceScriptsRejectNilParametersForLeiosConwayBlock(
+	t *testing.T,
+) {
+	raw := testutil.ExtendConwayHeaderWithLeios(
+		t,
+		testutil.BuildDecodableConwayBlockBytes(t, 42, 7),
+	)
+	block, err := models.DecodeConwayBlock(raw)
+	require.NoError(t, err)
+
+	require.Error(t, validateBlockReferenceScripts(block, nil, nil))
+}
 
 func TestBlockReferenceScriptsRejectNilParameters(t *testing.T) {
 	state := referenceScriptStateFunc(

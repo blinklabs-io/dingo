@@ -38,13 +38,14 @@ const (
 	// them.
 	RegionLedgerBatchApplyCommit = "dingo.ledger.batch_apply_commit"
 	// RegionIndexerReadBlocks covers the indexer reading a batch of
-	// canonical blocks from the ledger.
+	// canonical blocks from the ledger, on the write goroutine or, for the
+	// batch read ahead, beside it.
 	RegionIndexerReadBlocks = "dingo.indexer.read_blocks"
 	// RegionIndexerCopyFacts covers deriving the ledger facts of an epoch
 	// boundary the indexer crosses.
 	RegionIndexerCopyFacts = "dingo.indexer.copy_facts"
-	// RegionIndexerIndexBlocks covers decoding a segment's blocks and
-	// writing their rows.
+	// RegionIndexerIndexBlocks covers writing the rows of a segment's
+	// prepared blocks, including any wait for their preparation.
 	RegionIndexerIndexBlocks = "dingo.indexer.index_blocks"
 	// RegionIndexerBatch covers one indexer batch transaction, rows and
 	// commit; the commit is what the stage regions inside it leave over.

@@ -15,6 +15,7 @@
 package immutable
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -389,4 +390,25 @@ func TestPlainLookupReadsOnlyTheIndexEntries(t *testing.T) {
 	perRead := (after.TotalAlloc - before.TotalAlloc) / 10
 	require.Less(t, perRead, uint64(64<<10),
 		"a lookup must not read the whole primary index")
+}
+
+// The archive cache charges a chunk by its files' lengths, so a decoded file
+// must not carry spare capacity.
+func TestReadChunkArchiveAllocatesExactSizes(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	for _, ext := range archiveFileExtensions {
+		data := bytes.Repeat([]byte{0x5a, 0x01, 0xf3}, 1000)
+		require.NoError(t, os.WriteFile(
+			filepath.Join(dir, ChunkName(0)+ext), data, 0o600,
+		))
+	}
+	var buf bytes.Buffer
+	require.NoError(t, WriteChunkArchive(&buf, dir, 0))
+	chunk, primary, secondary, err := ReadChunkArchive(&buf, 0)
+	require.NoError(t, err)
+	for _, b := range [][]byte{chunk, primary, secondary} {
+		require.Len(t, b, 3000)
+		require.Equal(t, len(b), cap(b))
+	}
 }

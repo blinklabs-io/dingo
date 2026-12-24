@@ -214,6 +214,26 @@ func (s *Set) Account(tag uint8, key []byte) (*models.Account, error) {
 	return accountModel(r), nil
 }
 
+// AccountsByCredential reads accounts from one set view.
+func (s *Set) AccountsByCredential(
+	refs []models.StakeCredentialRef,
+) (map[string]*models.Account, error) {
+	keys := make([]badgerutxo.AccountRef, len(refs))
+	for i, ref := range refs {
+		keys[i] = badgerutxo.AccountRef{Tag: ref.Tag, Key: ref.Key}
+	}
+	accounts := make(map[string]*models.Account, len(refs))
+	err := s.store.AccountsByCredential(keys, func(row badgerutxo.AccountRow) error {
+		ref := models.NewStakeCredentialRef(row.Tag, row.Key)
+		accounts[ref.MapKey()] = accountModel(row)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return accounts, nil
+}
+
 // AccountAt returns the account of (tag, key) as a rollback to slot would
 // leave it, or nil.
 func (s *Set) AccountAt(tag uint8, key []byte, slot uint64) (*models.Account, error) {
@@ -222,6 +242,14 @@ func (s *Set) AccountAt(tag uint8, key []byte, slot uint64) (*models.Account, er
 		return nil, err
 	}
 	return accountModel(r), nil
+}
+
+// AccountsAt calls fn with every account, active or not, as a rollback to
+// slot would leave it, in no particular order.
+func (s *Set) AccountsAt(slot uint64, fn func(*models.Account) error) error {
+	return s.store.AccountsAt(slot, func(r badgerutxo.AccountRow) error {
+		return fn(accountModel(r))
+	})
 }
 
 // Accounts calls fn with every account the set holds.
@@ -235,6 +263,12 @@ func (s *Set) Accounts(fn func(*models.Account) error) error {
 // ranged reads have stepped over.
 func (s *Set) RangeRowsVisited() uint64 {
 	return s.store.RangeRowsVisited()
+}
+
+// JournalEntriesVisited returns how many state journal entries the set's
+// reads as of a past slot have stepped over.
+func (s *Set) JournalEntriesVisited() uint64 {
+	return s.store.JournalEntriesVisited()
 }
 
 func rewardRecord(r ledger.RewardRecord) badgerutxo.RewardRecord {
@@ -297,6 +331,31 @@ func (s *Set) AccountsByDrep(typ uint64, drep []byte) ([]models.StakeCredentialR
 	return refs, err
 }
 
+// AccountsByDreps returns the active accounts delegating to any of dreps,
+// each listed once.
+func (s *Set) AccountsByDreps(
+	dreps []models.StakeCredentialRef,
+) ([]models.StakeCredentialRef, error) {
+	var refs []models.StakeCredentialRef
+	seen := make(map[string]struct{})
+	for _, drep := range dreps {
+		err := s.store.AccountsByDrep(
+			drep.Tag, drep.Key, func(r badgerutxo.AccountRow) error {
+				ref := models.NewStakeCredentialRef(r.Tag, r.Key)
+				if _, ok := seen[ref.MapKey()]; !ok {
+					seen[ref.MapKey()] = struct{}{}
+					refs = append(refs, ref)
+				}
+				return nil
+			},
+		)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return refs, nil
+}
+
 // AccountsWithDrep returns every account, active or not, that names a DRep.
 func (s *Set) AccountsWithDrep() ([]models.StakeCredentialRef, error) {
 	var refs []models.StakeCredentialRef
@@ -349,4 +408,60 @@ func (s *Set) ensureRewardRecords(
 	}
 	s.logger.Info("loaded reward records into the live UTxO set", "records", n)
 	return nil
+}
+
+// DRepPower returns the voting power of the DRep of typ and credential drep
+// and how many active accounts delegate to it, as the set's applied state
+// holds them. ok is false when the set keeps no maintained power, and the
+// caller must sum it from the accounts.
+func (s *Set) DRepPower(
+	typ uint64,
+	drep []byte,
+) (power, count uint64, ok bool, err error) {
+	if typ > 0xff {
+		return 0, 0, false, nil
+	}
+	return s.store.DRepPower(uint8(typ), drep)
+}
+
+type drepPowerView struct{ v *badgerutxo.DRepPowerView }
+
+func (d drepPowerView) Rounds() ([]uint64, error) { return d.v.Rounds() }
+
+func (d drepPowerView) Power(
+	typ uint64,
+	drep []byte,
+	extra []uint64,
+	expiryEpoch uint64,
+) (power, count uint64, err error) {
+	if typ > 0xff {
+		return 0, 0, nil
+	}
+	return d.v.Power(uint8(typ), drep, extra, expiryEpoch)
+}
+
+func (d drepPowerView) Contribution(
+	tag uint8,
+	key []byte,
+) (ledger.DRepContribution, bool, error) {
+	c, ok, err := d.v.Contribution(tag, key)
+	if err != nil || !ok {
+		return ledger.DRepContribution{}, false, err
+	}
+	out := ledger.DRepContribution{
+		Type: uint64(c.Type), DRep: c.DRep, Stake: c.Stake,
+		Expiration: c.Expiration,
+	}
+	for _, o := range c.Outputs {
+		out.Outputs = append(out.Outputs, ledger.EpochAmount{Epoch: o.Epoch, Amount: o.Amount})
+	}
+	return out, true, nil
+}
+
+// ViewDRepPower runs fn over the maintained DRep power as one read
+// transaction sees it. ok is false when the set keeps none.
+func (s *Set) ViewDRepPower(fn func(ledger.DRepPowerView) error) (bool, error) {
+	return s.store.ViewDRepPower(func(v *badgerutxo.DRepPowerView) error {
+		return fn(drepPowerView{v})
+	})
 }

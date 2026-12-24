@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/dingo/internal/tracing"
+	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/mempool"
 	sdkchain "github.com/blinklabs-io/dingo/sdk/chain"
 	ouroboros "github.com/blinklabs-io/gouroboros"
@@ -207,23 +208,13 @@ func newLocalTxSubmissionRejectReason(
 	isInputSetEmpty := errors.As(err, &inputSetEmpty) ||
 		errors.As(err, &inputSetEmptyPtr)
 	switch eraId {
-	case gledger.EraIdConway, gledger.EraIdDijkstra:
+	case gledger.EraIdConway, gledger.EraIdDijkstra,
+		gledger.EraIdShelley, gledger.EraIdAllegra, gledger.EraIdMary,
+		gledger.EraIdAlonzo, gledger.EraIdBabbage:
 		return &hardForkApplyTxError{
 			era:           eraId,
 			err:           err,
 			inputSetEmpty: isInputSetEmpty,
-		}
-	default:
-		if isInputSetEmpty {
-			switch eraId {
-			case gledger.EraIdShelley, gledger.EraIdAllegra, gledger.EraIdMary,
-				gledger.EraIdAlonzo, gledger.EraIdBabbage:
-				return &hardForkApplyTxError{
-					era:           eraId,
-					err:           err,
-					inputSetEmpty: true,
-				}
-			}
 		}
 	}
 	return &unrepresentableTxSubmissionError{err: err}
@@ -235,9 +226,6 @@ func newLocalTxSubmissionRejectReason(
 func (o *Ouroboros) localTxSubmissionConnDone(
 	connId ouroboros.ConnectionId,
 ) <-chan struct{} {
-	if o.localTxSubmissionConnDoneFunc != nil {
-		return o.localTxSubmissionConnDoneFunc(connId)
-	}
 	if o.connManager == nil {
 		return nil
 	}
@@ -272,7 +260,9 @@ func (e *hardForkApplyTxError) Unwrap() error {
 func (e *hardForkApplyTxError) MarshalCBOR() ([]byte, error) {
 	if e.era == gledger.EraIdConway {
 		failures := make([]any, 0, 1)
-		for _, cause := range localTxSubmissionCauses(e.err) {
+		causes := mergeMissingVKeyWitnesses(localTxSubmissionCauses(e.err))
+		invalidPrev := map[string]struct{}{}
+		for _, cause := range causes {
 			failure, ok, err := conwayLedgerFailure(cause)
 			if err != nil {
 				return nil, err
@@ -280,13 +270,30 @@ func (e *hardForkApplyTxError) MarshalCBOR() ([]byte, error) {
 			if !ok {
 				failure = []any{conwayLedgerMempoolFailure, cause.Error()}
 			}
+			if proposal, ok := invalidPrevGovActionIdProposal(failure); ok {
+				if _, seen := invalidPrev[string(proposal)]; seen {
+					continue
+				}
+				invalidPrev[string(proposal)] = struct{}{}
+			}
+			if several, ok := failure.(ledgerFailures); ok {
+				failures = append(failures, several...)
+				continue
+			}
 			failures = append(failures, failure)
 		}
-		return cbor.Encode([]any{[]any{e.era, failures}})
+		return cbor.Encode([]any{[]any{e.era, ledgerList(failures)}})
+	}
+
+	if isPreConwayEra(e.era) {
+		return marshalPreConwayApplyTxErr(e.era, e.err)
 	}
 
 	var failure []any
+	_, allInputsSpent := errors.AsType[*eras.AllInputsSpentError](e.err)
 	switch {
+	case allInputsSpent && e.era == gledger.EraIdDijkstra:
+		failure = []any{dijkstraMempoolAllInputsAreSpent}
 	case e.inputSetEmpty && e.era == gledger.EraIdDijkstra:
 		failure = []any{
 			dijkstraMempoolLedgerFailure,
@@ -294,8 +301,6 @@ func (e *hardForkApplyTxError) MarshalCBOR() ([]byte, error) {
 		}
 	case e.inputSetEmpty && e.era == gledger.EraIdConway:
 		failure = []any{gledger.ConwayLedgerUtxowFailure, e.utxowFailure()}
-	case e.inputSetEmpty:
-		failure = []any{gledger.ApplyTxErrorUtxowFailure, e.utxowFailure()}
 	case e.era == gledger.EraIdDijkstra:
 		failure = []any{dijkstraMempoolFailure, e.err.Error()}
 	default:
@@ -315,27 +320,56 @@ type plutusFailureReconstructor interface {
 }
 
 func localTxSubmissionCauses(err error) []error {
+	return ledgerTxSubmissionCauses(err, isConwayLedgerFailure)
+}
+
+// ledgerTxSubmissionCauses splits err into the causes localTxSubmissionCauses
+// describes, splitting a wrapped join when recognized matches one of its
+// causes. Each era passes the matcher for its own ledger failures.
+func ledgerTxSubmissionCauses(
+	err error,
+	recognized func(error) bool,
+) []error {
 	if err == nil {
 		return nil
 	}
 	if joined, ok := err.(joinedErrors); ok {
 		var causes []error
 		for _, child := range joined.Unwrap() {
-			causes = append(causes, localTxSubmissionCauses(child)...)
+			causes = append(
+				causes,
+				ledgerTxSubmissionCauses(child, recognized)...,
+			)
 		}
 		return causes
 	}
-	// Descend before matching: conwayLedgerFailure matches through wrappers,
-	// so matching first would collapse a wrapped join into its first
-	// recognized cause. Keep the wrapper itself when nothing below it is
-	// recognized, so the mempool-failure text retains its context.
-	if cause := errors.Unwrap(err); cause != nil {
-		causes := localTxSubmissionCauses(cause)
-		if slices.ContainsFunc(causes, isConwayLedgerFailure) {
+	// Descend only to reach a join: the era's matcher matches through
+	// wrappers, so matching first would collapse a wrapped join into its
+	// first recognized cause. Without a join below, keep the whole chain: a
+	// ledger/eras failure detail may wrap a rule failure that is encodable
+	// on its own but carries less, such as one account of several. Keep the
+	// wrapper itself when nothing below it is recognized, so the
+	// mempool-failure text retains its context. A descent that splits
+	// nothing ends at a wrapper inside this chain, so keep the whole chain:
+	// ledger/eras may stack details for failures the join reports together.
+	if cause := errors.Unwrap(err); cause != nil && wrapsJoin(cause) {
+		causes := ledgerTxSubmissionCauses(cause, recognized)
+		if len(causes) > 1 && slices.ContainsFunc(causes, recognized) {
 			return causes
 		}
 	}
 	return []error{err}
+}
+
+// wrapsJoin reports whether err, or an error its single-error Unwrap chain
+// reaches, joins several errors.
+func wrapsJoin(err error) bool {
+	for ; err != nil; err = errors.Unwrap(err) {
+		if _, ok := err.(joinedErrors); ok {
+			return true
+		}
+	}
+	return false
 }
 
 func isConwayLedgerFailure(cause error) bool {
@@ -369,17 +403,8 @@ func conwayLedgerFailure(cause error) (any, bool, error) {
 			[]any{gledger.ConwayUtxoInputSetEmptyUTxO},
 		), true, nil
 	}
-	if mismatch, ok := errorValue[lcommon.ScriptDataHashMismatchError](cause); ok {
-		return []any{
-			gledger.ConwayLedgerUtxowFailure,
-			[]any{
-				gledger.ConwayUtxowPPViewHashesDontMatch,
-				// Mismatch (StrictMaybe ScriptIntegrityHash): each side is a
-				// zero- or one-element list, supplied before expected.
-				[]any{mismatch.Declared},
-				[]any{mismatch.Computed},
-			},
-		}, true, nil
+	if failure, ok := conwayScriptIntegrityFailure(cause); ok {
+		return failure, true, nil
 	}
 	if _, ok := errorValue[lcommon.UnexpectedPlutusScriptSuccessError](cause); ok {
 		return conwayUtxosFailure([]any{
@@ -413,7 +438,58 @@ func conwayLedgerFailure(cause error) (any, bool, error) {
 			},
 		}), true, nil
 	}
-	return nil, false, nil
+	return conwayLedgerRuleFailure(cause)
+}
+
+// conwayScriptIntegrityProtocolMajor is the first major protocol version at
+// which the ledger reports a script integrity hash mismatch with the
+// constructor that carries the expected preimage (Alonzo Rules/Utxow.hs,
+// checkScriptIntegrityHash).
+const conwayScriptIntegrityProtocolMajor = 11
+
+// conwayScriptIntegrityFailure encodes a script integrity hash mismatch with
+// the constructor the protocol version selects. A failure without the
+// version or without a hash on either side, or at a version needing a
+// preimage that is unavailable, is not matched. A zero major version means
+// the version is unknown, not that the legacy constructor applies.
+func conwayScriptIntegrityFailure(cause error) (any, bool) {
+	detail, ok := errors.AsType[*eras.ScriptIntegrityHashMismatchError](cause)
+	if !ok {
+		return nil, false
+	}
+	if detail.ProtocolMajor == 0 ||
+		(detail.Supplied == nil && detail.Expected == nil) {
+		return nil, false
+	}
+	// Mismatch (StrictMaybe ScriptIntegrityHash): each side is a zero- or
+	// one-element list, supplied before expected.
+	supplied := strictMaybe(detail.Supplied)
+	expected := strictMaybe(detail.Expected)
+	if detail.ProtocolMajor < conwayScriptIntegrityProtocolMajor {
+		return []any{
+			gledger.ConwayLedgerUtxowFailure,
+			[]any{gledger.ConwayUtxowPPViewHashesDontMatch, supplied, expected},
+		}, true
+	}
+	// The preimage is absent exactly when the expected hash is; with an
+	// expected hash and no preimage, the preimage is unknown.
+	preimage := []any{}
+	if detail.Expected != nil {
+		if detail.Preimage == nil {
+			return nil, false
+		}
+		preimage = []any{detail.Preimage}
+	}
+	// This constructor encodes the Mismatch as one nested record rather
+	// than inline, then the preimage as StrictMaybe ByteString.
+	return []any{
+		gledger.ConwayLedgerUtxowFailure,
+		[]any{
+			gledger.ConwayUtxowScriptIntegrityHashMismatch,
+			[]any{supplied, expected},
+			preimage,
+		},
+	}, true
 }
 
 func isInputSetEmpty(cause error) bool {
@@ -478,33 +554,13 @@ const (
 	conwayTagMismatchFailedUnexpectedly = 1
 	conwayPlutusFailure                 = 1
 	dijkstraMempoolFailure              = 2
+	dijkstraMempoolAllInputsAreSpent    = 3
 	dijkstraMempoolLedgerFailure        = 1
 	dijkstraLedgerUtxowFailure          = 1
 )
 
 func (e *hardForkApplyTxError) utxowFailure() []any {
 	switch e.era {
-	case gledger.EraIdShelley, gledger.EraIdAllegra, gledger.EraIdMary:
-		return []any{
-			gledger.ShelleyUtxowUtxoFailure,
-			[]any{gledger.UtxoFailureInputSetEmpty},
-		}
-	case gledger.EraIdAlonzo:
-		return []any{
-			gledger.AlonzoUtxowShelleyInAlonzo,
-			[]any{
-				gledger.ShelleyUtxowUtxoFailure,
-				[]any{gledger.UtxoFailureInputSetEmpty},
-			},
-		}
-	case gledger.EraIdBabbage:
-		return []any{
-			gledger.BabbageUtxowUtxoFailure,
-			[]any{
-				gledger.BabbageUtxoAlonzoInBabbage,
-				[]any{gledger.UtxoFailureInputSetEmpty},
-			},
-		}
 	case gledger.EraIdConway:
 		return []any{
 			gledger.ConwayUtxowUtxoFailure,

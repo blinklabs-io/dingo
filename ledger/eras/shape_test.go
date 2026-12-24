@@ -162,11 +162,11 @@ func TestBuildEraParams_MissingGenesis(t *testing.T) {
 	assert.Error(t, err)
 }
 
-// ---------------------------------------------------------------- BuildShape
+// ---------------------------------------------------- BuildShapeWithDijkstra
 
 func TestBuildShape_OK(t *testing.T) {
 	cfg := newTestCfg(t)
-	shape, err := eras.BuildShape(cfg)
+	shape, err := eras.BuildShapeWithDijkstra(cfg, false)
 	require.NoError(t, err)
 
 	// SystemStart comes from Shelley genesis.
@@ -209,7 +209,7 @@ func TestBuildShape_OK(t *testing.T) {
 		)
 	}
 
-	assert.NoError(t, shape.Validate(), "BuildShape must produce a valid Shape")
+	assert.NoError(t, shape.Validate(), "BuildShapeWithDijkstra must produce a valid Shape")
 }
 
 func TestBuildShapeWithDijkstra_OK(t *testing.T) {
@@ -229,30 +229,30 @@ func TestBuildShapeWithDijkstra_OK(t *testing.T) {
 	assert.NoError(t, shape.Validate(), "Dijkstra shape must validate")
 }
 
-// Shape.EraForVersion and the package-level eras.EraForVersion agree on
-// every covered major-version, and both reject unknown versions.
+// The shape and default era table agree on every covered major version
+// and reject unknown versions.
 func TestBuildShape_EraForVersionAgreesWithEraTable(t *testing.T) {
 	cfg := newTestCfg(t)
-	shape, err := eras.BuildShape(cfg)
+	shape, err := eras.BuildShapeWithDijkstra(cfg, false)
 	require.NoError(t, err)
 
 	for v := uint(0); v <= 11; v++ {
 		gotShape, found := shape.EraForVersion(v)
 		require.True(t, found, "version %d should resolve via Shape", v)
-		gotEra, found := eras.EraForVersion(v)
+		gotEra, found := eras.EraForVersionIn(eras.Eras, v)
 		require.True(t, found, "version %d should resolve via era table", v)
 		assert.Equal(t, gotEra.Id, gotShape.EraID, "version %d EraID", v)
 	}
 
 	_, found := shape.EraForVersion(99)
 	assert.False(t, found, "Shape should reject unknown version")
-	_, found = eras.EraForVersion(99)
+	_, found = eras.EraForVersionIn(eras.Eras, 99)
 	assert.False(t, found, "era table should reject unknown version")
 }
 
 func TestBuildShape_MissingShelleyGenesis(t *testing.T) {
 	cfg := &cardano.CardanoNodeConfig{}
-	_, err := eras.BuildShape(cfg)
+	_, err := eras.BuildShapeWithDijkstra(cfg, false)
 	assert.Error(t, err)
 }
 
@@ -263,7 +263,7 @@ func TestBuildShape_MissingShelleyGenesis(t *testing.T) {
 // is NotDuringThisExecution.
 func TestBuildShape_NextEraTrigger_DefaultsToAtVersion(t *testing.T) {
 	cfg := newTestCfg(t)
-	shape, err := eras.BuildShape(cfg)
+	shape, err := eras.BuildShapeWithDijkstra(cfg, false)
 	require.NoError(t, err)
 
 	for i, e := range shape.Eras {
@@ -293,7 +293,7 @@ func TestBuildShape_NextEraTrigger_AtEpochOverride(t *testing.T) {
 	cfg.ExperimentalHardForksEnabled = &enabled
 	cfg.TestShelleyHardForkAtEpoch = &override
 
-	shape, err := eras.BuildShape(cfg)
+	shape, err := eras.BuildShapeWithDijkstra(cfg, false)
 	require.NoError(t, err)
 
 	// Byron → Shelley should be AtEpoch(5).
@@ -320,7 +320,7 @@ func TestBuildShape_NextEraTrigger_OverrideWithoutExperimentalFlag(
 	cfg.TestBabbageHardForkAtEpoch = &override
 	// ExperimentalHardForksEnabled left nil.
 
-	shape, err := eras.BuildShape(cfg)
+	shape, err := eras.BuildShapeWithDijkstra(cfg, false)
 	require.NoError(t, err)
 
 	alonzo, ok := shape.EraForID(eras.AlonzoEraDesc.Id)
@@ -369,7 +369,7 @@ func TestBuildShape_NextEraTrigger_MultipleOverrides(t *testing.T) {
 	cfg.TestShelleyHardForkAtEpoch = &shelleyEpoch
 	cfg.TestConwayHardForkAtEpoch = &conwayEpoch
 
-	shape, err := eras.BuildShape(cfg)
+	shape, err := eras.BuildShapeWithDijkstra(cfg, false)
 	require.NoError(t, err)
 
 	byEra := map[string]hardfork.ShapeEntry{}
@@ -392,7 +392,7 @@ func TestBuildShape_NextEraTrigger_MultipleOverrides(t *testing.T) {
 	)
 }
 
-// The Shape produced by BuildShape always validates, including the
+// The Shape produced by BuildShapeWithDijkstra always validates, including the
 // NextEraTrigger invariants.
 func TestBuildShape_ValidateIncludesTriggerInvariants(t *testing.T) {
 	cfg := newTestCfg(t)
@@ -401,7 +401,7 @@ func TestBuildShape_ValidateIncludesTriggerInvariants(t *testing.T) {
 	cfg.ExperimentalHardForksEnabled = &enabled
 	cfg.TestShelleyHardForkAtEpoch = &e
 
-	shape, err := eras.BuildShape(cfg)
+	shape, err := eras.BuildShapeWithDijkstra(cfg, false)
 	require.NoError(t, err)
 	assert.NoError(t, shape.Validate())
 }

@@ -34,6 +34,9 @@ func setPoolRead[T any](
 	if err != nil {
 		return v, err
 	}
+	if s.poolShare != nil && s.poolShare.txn == txn {
+		b.share = s.poolShare
+	}
 	v, err = read(b)
 	return v, err
 }

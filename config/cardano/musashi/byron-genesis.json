@@ -24,13 +24,13 @@
     "updateVoteThd": "1000000000000"
   },
   "bootStakeholders": {
-    "9bedaee77abe7a098e98011027ce25b7a6bb81f0c90744e217e82466": 1
+    "1c0ae5eb42e7a1d697ac29d22a6c4d20d8e6b99e0f9a0a9e41cd2401": 1
   },
   "heavyDelegation": {
-    "9bedaee77abe7a098e98011027ce25b7a6bb81f0c90744e217e82466": {
-      "cert": "ba4ae2ab77ba111f239b5923467eaae7e16ad53243cf023abede0e966f3270e85e13188e6385ad5e0090b8fe6432fb138fd9733fda0ccca5d99f05fb32f0fd05",
-      "delegatePk": "SW536UEzAueUHaZoCuqYJNuZllZ0K8KR7faDqmsilKXT1mdqQGS+6lf0XaXm/58NY/rjwwQtFzyy5dkrtqD5GA==",
-      "issuerPk": "uV7K3w0JHl+RBrnjBXKQ43yw2pf33qT24He0LbVL9nqDyH+1QlvqEjhgtShENFwEXdEDhrTZHhxYDcXftGvmLA==",
+    "1c0ae5eb42e7a1d697ac29d22a6c4d20d8e6b99e0f9a0a9e41cd2401": {
+      "cert": "7abf54482bad061f73f47232f79744cc789da72daf2c28ea74bb460a58b6e34dfa71bde8eb140e6f61de113677c4ff43e9a7ce8fffc9c76be81916422292920e",
+      "delegatePk": "TjhfvkN+/Nu9B+pT6+01QNh0dZgn3AtD67sG5KXZv5dGXESUAorY1Zufeq4kFtAKTYFx8X95WhEbORlkfJ6tgA==",
+      "issuerPk": "VSG6vNCHRwvZQdstFA10jx8PQQLq3fC4iq9wUbwGGJYf26jtNjlFEqwf6Efl41rAFwAui/PynUep/4chJbdITA==",
       "omega": 0
     }
   },
@@ -39,5 +39,5 @@
     "k": 108,
     "protocolMagic": 164
   },
-  "startTime": 1792281600
+  "startTime": 1797552000
 }

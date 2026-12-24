@@ -112,9 +112,15 @@ ON CONFLICT (address) DO NOTHING`,
 		tb.Fatalf("insert address: %v", err)
 	}
 	if _, err := db.Exec(
-		`INSERT INTO utxo_address (utxo_id, address_id)
-SELECT ?, id FROM address WHERE address = ?`,
-		utxoID, address,
+		`INSERT INTO utxo_address
+    (utxo_id, address_id, tx_id, output_idx, slot, block_index)
+SELECT u.id, a.id, u.tx_id, u.output_idx,
+    COALESCE(ap.slot, u.added_slot), COALESCE(ap.block_index, 0)
+FROM utxo u
+JOIN address a ON a.address = ?
+LEFT JOIN applied_transaction ap ON ap.tx_id = u.tx_id
+WHERE u.id = ?`,
+		address, utxoID,
 	); err != nil {
 		tb.Fatalf("insert utxo address: %v", err)
 	}

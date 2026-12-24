@@ -43,8 +43,9 @@ type v4ContextFixture struct {
 
 // v4ContextSpec selects which guarding scripts the transaction carries.
 type v4ContextSpec struct {
-	topScript    lcommon.PlutusV4Script
-	childScripts []lcommon.PlutusV4Script
+	topScript          lcommon.PlutusV4Script
+	childScripts       []lcommon.PlutusV4Script
+	childValidityStart uint64
 	// required is encoded into field 24 of the top-level body.
 	required gdijkstra.DijkstraRequiredTopLevelGuards
 	// childRequired is encoded into field 24 of the first child body.
@@ -218,6 +219,7 @@ func newV4ContextFixture(
 				TxOutputs: []gdijkstra.DijkstraTransactionOutput{
 					output(balance),
 				},
+				TxValidityIntervalStart:  spec.childValidityStart,
 				TxRequiredTopLevelGuards: childRequired,
 				TxScriptDataHash:         &hash,
 				TxReferenceInputs: refInput(

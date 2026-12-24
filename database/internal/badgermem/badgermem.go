@@ -19,6 +19,7 @@ package badgermem
 import (
 	"strings"
 
+	"github.com/blinklabs-io/dingo/database/internal/dirlock"
 	badger "github.com/dgraph-io/badger/v4"
 	"github.com/dgraph-io/ristretto/v2/z"
 )
@@ -35,10 +36,33 @@ import (
 // another process has open is never modified: its lock check fails first, and
 // that error is not retried.
 func Open(opts badger.Options) (db *badger.DB, retried bool, err error) {
+	return OpenNotify(opts, Notify{})
+}
+
+// Notify observes the retry in OpenNotify. Either field may be nil.
+type Notify struct {
+	// AfterFailedAttempt runs once the first attempt has failed on an empty
+	// memtable and released its directory lock, before the wait for that lock.
+	AfterFailedAttempt func()
+	// LockBusy runs each time the wait finds the directory lock held.
+	LockBusy func()
+}
+
+// OpenNotify is Open that reports the retry through n.
+func OpenNotify(
+	opts badger.Options,
+	n Notify,
+) (db *badger.DB, retried bool, err error) {
 	db, err = badger.Open(opts)
 	if err == nil || !emptyMemtable(err) {
 		return db, false, err
 	}
+	if n.AfterFailedAttempt != nil {
+		n.AfterFailedAttempt()
+	}
+	// The failed attempt released its directory lock by closing the
+	// descriptor, which a concurrently forked child may still hold.
+	dirlock.WaitReleaseNotify(opts.Dir, dirlock.ReleaseTimeout, n.LockBusy)
 	db, err = badger.Open(opts)
 	return db, true, err
 }

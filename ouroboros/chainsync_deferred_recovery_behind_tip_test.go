@@ -37,9 +37,9 @@ func TestDeferredHeaderRecoverySkipsPeerBehindLocalTip(t *testing.T) {
 	var localTip, forkParent, forkHash gledger.Blake2b256
 	localTip[0], forkParent[0], forkHash[0] = 0x01, 0x03, 0x04
 	f := newDeferredHeaderFixture(t, localTip)
-	f.o.chainsyncLocalTipBlock = func() (uint64, uint64) {
+	setTestLocalTipBlock(f.o, func() (uint64, uint64) {
 		return 100, 2160
-	}
+	})
 	stale := nonByronTestHeader{&testBlockHeader{
 		hash:        forkHash,
 		prevHash:    forkParent,
@@ -79,9 +79,9 @@ func TestDeferredHeaderRecoveryKeepsPeerAtLocalTip(t *testing.T) {
 	var localTip, forkParent, forkHash gledger.Blake2b256
 	localTip[0], forkParent[0], forkHash[0] = 0x01, 0x03, 0x05
 	f := newDeferredHeaderFixture(t, localTip)
-	f.o.chainsyncLocalTipBlock = func() (uint64, uint64) {
+	setTestLocalTipBlock(f.o, func() (uint64, uint64) {
 		return 100, 2160
-	}
+	})
 	f.rollForward(t, nonByronTestHeader{&testBlockHeader{
 		hash:        forkHash,
 		prevHash:    forkParent,
@@ -112,9 +112,9 @@ func TestDeferredHeaderRecoveryDropsParkedPeerBehindLocalTip(t *testing.T) {
 
 	f := newDeferredHeaderRecoveryFixture(t, "127.0.0.1:6081")
 	localTipBlock := uint64(1)
-	f.o.chainsyncLocalTipBlock = func() (uint64, uint64) {
+	setTestLocalTipBlock(f.o, func() (uint64, uint64) {
 		return localTipBlock, 2160
-	}
+	})
 	f.deferHeader(t, 0xef, 0x01, 200, 1)
 	localTipBlock = 2
 	f.applyElsewhere(ocommon.NewPoint(300, []byte("applied-1")))
@@ -137,9 +137,9 @@ func TestDeferredHeaderRecoveryKeepsParkedRecoveryOnStaleRejection(
 	t.Parallel()
 
 	f := newDeferredHeaderRecoveryFixture(t, "127.0.0.1:6082")
-	f.o.chainsyncLocalTipBlock = func() (uint64, uint64) {
+	setTestLocalTipBlock(f.o, func() (uint64, uint64) {
 		return 2, 2160
-	}
+	})
 	f.deferHeader(t, 0xef, 0x01, 200, 2)
 	older := ocommon.NewPoint(190, []byte("older"))
 	f.o.markDeferredHeaderRecovery(

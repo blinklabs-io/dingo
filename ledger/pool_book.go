@@ -18,7 +18,9 @@ import (
 	"bytes"
 	"cmp"
 	"math"
+	"reflect"
 	"slices"
+	"sync"
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/models"
@@ -43,6 +45,87 @@ type poolBook struct {
 	state  PoolReader
 	hist   PoolHistoryReader
 	lister PoolHistoryLister
+	// staged is the staged pool events the read sees, taken at its first
+	// use. A book serves one read.
+	staged *stagedPoolHistory
+	// applies is ls.utxoSetApplies as staged was taken.
+	applies uint64
+	// share keeps the committed histories of the reads of one LedgerView,
+	// when the book serves one.
+	share *poolHistoryShare
+}
+
+// poolHistoryShare keeps the committed pool histories the reads of one
+// LedgerView took. A transaction's validation reads a pool's state and
+// registrations several times, and checks its VRF and BLS keys against every
+// pool; each read built its own book and read the committed history again.
+// A pool re-registered thousands of times made each of those reads decode
+// thousands of events, and one Musashi endorser block of 3023 transactions
+// took sixteen minutes to apply. A kept history serves a later read only
+// while no batch has begun applying to the set since the earlier read took
+// its staged batches: a batch applied in between is then in neither the
+// kept history nor the later read's staged batches.
+type poolHistoryShare struct {
+	mu      sync.Mutex
+	txn     ledgerdb.Txn
+	hist    PoolHistoryReader
+	applies uint64
+	pools   map[string][]PoolEvent
+}
+
+// newPoolHistoryShare returns a share for the reads made in txn.
+func newPoolHistoryShare(txn ledgerdb.Txn) *poolHistoryShare {
+	return &poolHistoryShare{txn: txn}
+}
+
+// get returns a copy of the history kept for pool when it was read from hist
+// with no batch begun applying since applies.
+func (s *poolHistoryShare) get(
+	hist PoolHistoryReader,
+	applies uint64,
+	pool []byte,
+) ([]PoolEvent, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pools == nil || s.applies != applies ||
+		!samePoolHistoryReader(s.hist, hist) {
+		return nil, false
+	}
+	events, ok := s.pools[string(pool)]
+	if !ok {
+		return nil, false
+	}
+	return slices.Clone(events), true
+}
+
+// put keeps events, pool's history read from hist after a read took its
+// staged batches at applies, and drops what was kept at any other applies
+// or from any other reader.
+func (s *poolHistoryShare) put(
+	hist PoolHistoryReader,
+	applies uint64,
+	pool []byte,
+	events []PoolEvent,
+) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pools == nil || s.applies != applies ||
+		!samePoolHistoryReader(s.hist, hist) {
+		s.pools = make(map[string][]PoolEvent)
+		s.applies = applies
+		s.hist = hist
+	}
+	s.pools[string(pool)] = slices.Clone(events)
+}
+
+// samePoolHistoryReader reports whether a and b are one reader. Readers of a
+// type that cannot be compared are never the same.
+func samePoolHistoryReader(a, b PoolHistoryReader) bool {
+	ta := reflect.TypeOf(a)
+	if ta == nil || ta != reflect.TypeOf(b) || !ta.Comparable() {
+		return false
+	}
+	return a == b
 }
 
 // poolBook returns the set's pool book, or
@@ -62,8 +145,41 @@ func (ls *LedgerState) poolBook(txn ledgerdb.Txn) (*poolBook, error) {
 	}, nil
 }
 
+// stagedHistory returns the staged pool events the read sees.
+func (b *poolBook) stagedHistory() *stagedPoolHistory {
+	if b.staged == nil {
+		b.staged, b.applies = b.ls.stagedPoolHistory(b.txn)
+	}
+	return b.staged
+}
+
+// events returns pool's events as the read sees the set, oldest first. The
+// staged events are taken before the committed ones, so a batch the set
+// applies in between shows in both and its events replace themselves.
 func (b *poolBook) events(pool []byte) ([]PoolEvent, error) {
-	return b.ls.poolHistoryView(b.hist, b.txn, pool)
+	staged := b.stagedHistory()
+	committed, err := b.committed(pool)
+	if err != nil {
+		return nil, err
+	}
+	return staged.view(committed, pool), nil
+}
+
+// committed returns pool's committed events, from the book's share when it
+// keeps them for the batches the read's staged events were taken at.
+func (b *poolBook) committed(pool []byte) ([]PoolEvent, error) {
+	if b.share == nil {
+		return b.hist.PoolHistory(pool)
+	}
+	if events, ok := b.share.get(b.hist, b.applies, pool); ok {
+		return events, nil
+	}
+	events, err := b.hist.PoolHistory(pool)
+	if err != nil {
+		return nil, err
+	}
+	b.share.put(b.hist, b.applies, pool, events)
+	return events, nil
 }
 
 // pools returns every pool with a certificate event, sorted by key hash.
@@ -83,10 +199,8 @@ func (b *poolBook) pools() ([][]byte, error) {
 	for _, p := range listed {
 		add(p)
 	}
-	for _, o := range b.ls.stagedOps(b.txn) {
-		for _, c := range o.poolEvents {
-			add(c.Pool)
-		}
+	for _, p := range b.stagedHistory().pools {
+		add(p)
 	}
 	slices.SortFunc(out, bytes.Compare)
 	return out, nil
@@ -187,17 +301,27 @@ func poolActiveAt(events []PoolEvent, slot, epoch uint64) bool {
 }
 
 // poolActiveEffectiveAt is the active-pool rule of the metadata store's
-// activePoolKeyHashesAtSlotCTE (sqlstore/pool.go:2539): over the events whose
-// effective slot is at or before slot (<=, lines 2557 and 2574), the newest
-// registration in effective order is active when no retirement follows it in
-// that order or the newest retirement is for an epoch after epoch.
-func poolActiveEffectiveAt(events []PoolEvent, slot, epoch uint64) bool {
+// activePoolKeyHashesAtSlotCTE: over the events whose effective slot is at or
+// before slot, the newest registration in effective order is active when no
+// retirement follows it in that order or the newest retirement is for an
+// epoch after epoch. With applied set it is activePoolKeyHashesAppliedAtSlotCTE,
+// which also leaves out the events applied after slot: a Leios closure's
+// certificate takes effect at its context slot but is not in the ledger as of
+// a slot before the one it was applied at.
+func poolActiveEffectiveAt(
+	events []PoolEvent,
+	slot, epoch uint64,
+	applied bool,
+) bool {
 	var reg, ret *PoolEvent
 	ordered := byEffectiveSlot(events)
 	for i := range ordered {
 		e := &ordered[i]
 		if e.effective() > slot {
 			break
+		}
+		if applied && e.Slot > slot {
+			continue
 		}
 		if e.Registration != nil {
 			reg = e
@@ -466,10 +590,13 @@ func (b *poolBook) keyActive(
 
 // activeAt is the active pools at slot with retirements compared against
 // epoch.
-func (b *poolBook) activeAt(slot, epoch uint64) ([][]byte, error) {
+func (b *poolBook) activeAt(
+	slot, epoch uint64,
+	applied bool,
+) ([][]byte, error) {
 	out := [][]byte{}
 	err := b.withEvents(func(pool []byte, events []PoolEvent) error {
-		if poolActiveEffectiveAt(events, slot, epoch) {
+		if poolActiveEffectiveAt(events, slot, epoch, applied) {
 			out = append(out, pool)
 		}
 		return nil
@@ -486,7 +613,7 @@ func (b *poolBook) active() ([][]byte, error) {
 	if !ok {
 		return [][]byte{}, nil
 	}
-	return b.activeAt(math.MaxUint64, cur)
+	return b.activeAt(math.MaxUint64, cur, false)
 }
 
 // activeAtSlot is GetActivePoolKeyHashesAtSlot.
@@ -499,7 +626,7 @@ func (b *poolBook) activeAtSlot(slot uint64) ([][]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return b.activeAt(slot, epoch)
+	return b.activeAt(slot, epoch, true)
 }
 
 // relays is GetActivePoolRelays: the relays of each active pool's newest
@@ -650,10 +777,10 @@ func (b *poolBook) deposits(
 }
 
 // effective is GetPoolRegistrationsEffectiveForEpoch over the history, for any
-// snapshot slot.
+// snapshot slot, counting the events applied at or before appliedSlot.
 func (b *poolBook) effective(
 	pkhs []lcommon.PoolKeyHash,
-	epochStartSlot, endedEpoch, snapshotSlot uint64,
+	epochStartSlot, endedEpoch, snapshotSlot, appliedSlot uint64,
 ) ([]models.PoolRegistration, error) {
 	out := []models.PoolRegistration{}
 	seen := make(map[string]struct{}, len(pkhs))
@@ -667,7 +794,7 @@ func (b *poolBook) effective(
 			return nil, err
 		}
 		if reg := effectivePoolRegistration(
-			events, epochStartSlot, endedEpoch, snapshotSlot,
+			events, epochStartSlot, endedEpoch, snapshotSlot, appliedSlot,
 		); reg != nil {
 			c := *CleanPoolRegistration(reg)
 			c.PoolKeyHash = bytes.Clone(pkh[:])

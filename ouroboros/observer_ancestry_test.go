@@ -65,13 +65,13 @@ func TestChainsyncObserverDeliveryAuthenticatesLinkedRawAncestry(t *testing.T) {
 			originalConn := f.conn
 			childAuthenticated := false
 			calls := 0
-			f.o.chainSelectionShouldVerifyHeaderCrypto = func(ocommon.Point) bool {
+			testHeaderCrypto(f.o).shouldVerify = func(ocommon.Point) bool {
 				return true
 			}
 			// Substitute only crypto computation: the production roll-forward
 			// handler must retain the first delivery and supply this connection's
 			// exact raw predecessor to authentication of the second delivery.
-			f.o.chainSelectionVerifyHeaderCrypto = func(
+			testHeaderCrypto(f.o).verify = func(
 				conn ouroboros.ConnectionId,
 				header gledger.BlockHeader,
 			) (uint64, error) {
@@ -162,9 +162,9 @@ func TestChainsyncObserverRawAncestryStillRequiresAdmissionOnPromotion(
 	f.o.config.ChainsyncIngressEligible = func(ouroboros.ConnectionId) bool {
 		return eligible
 	}
-	f.o.chainSelectionShouldVerifyHeaderCrypto = func(ocommon.Point) bool { return true }
+	testHeaderCrypto(f.o).shouldVerify = func(ocommon.Point) bool { return true }
 	verifyCalls := 0
-	f.o.chainSelectionVerifyHeaderCrypto = func(
+	testHeaderCrypto(f.o).verify = func(
 		ouroboros.ConnectionId, gledger.BlockHeader,
 	) (uint64, error) {
 		verifyCalls++
@@ -200,8 +200,8 @@ func TestChainsyncObserverRawAncestryRejectsReplacedSession(t *testing.T) {
 	t.Parallel()
 	f := newPatienceRollForwardFixture(t, false)
 	original := f.state.ClientSession(f.conn)
-	f.o.chainSelectionShouldVerifyHeaderCrypto = func(ocommon.Point) bool { return true }
-	f.o.chainSelectionVerifyHeaderCrypto = func(
+	testHeaderCrypto(f.o).shouldVerify = func(ocommon.Point) bool { return true }
+	testHeaderCrypto(f.o).verify = func(
 		ouroboros.ConnectionId, gledger.BlockHeader,
 	) (uint64, error) {
 		// Deterministically replace the bearer while authentication is in
@@ -249,9 +249,9 @@ func TestChainsyncObserverVerificationFailureRecyclesOnlyDefiniteErrors(
 			)
 			delivered := 0
 			f.o.config.ChainsyncRecordDeliveredPeerTip = func(chainselection.PeerTipUpdateEvent) { delivered++ }
-			f.o.chainSelectionShouldVerifyHeaderCrypto = func(ocommon.Point) bool { return true }
+			testHeaderCrypto(f.o).shouldVerify = func(ocommon.Point) bool { return true }
 			calls := 0
-			f.o.chainSelectionVerifyHeaderCrypto = func(ouroboros.ConnectionId, gledger.BlockHeader) (uint64, error) { calls++; return 42, tc.err }
+			testHeaderCrypto(f.o).verify = func(ouroboros.ConnectionId, gledger.BlockHeader) (uint64, error) { calls++; return 42, tc.err }
 			f.rollForward(t, newTestBlockHeader(100, 1, 0xaa))
 			client := f.state.GetTrackedClient(f.conn)
 			require.NotNil(t, client)
@@ -313,9 +313,9 @@ func TestChainsyncObserverHeaderWaitsAtForecastHorizon(t *testing.T) {
 			return ctx.Err()
 		}
 	}
-	f.o.chainSelectionShouldVerifyHeaderCrypto = func(ocommon.Point) bool { return true }
+	testHeaderCrypto(f.o).shouldVerify = func(ocommon.Point) bool { return true }
 	var verifyCalls atomic.Int32
-	f.o.chainSelectionVerifyHeaderCrypto = func(
+	testHeaderCrypto(f.o).verify = func(
 		ouroboros.ConnectionId, gledger.BlockHeader,
 	) (uint64, error) {
 		verifyCalls.Add(1)
@@ -359,9 +359,9 @@ func TestChainsyncObserverHorizonWaitTimeoutIsNotAnError(t *testing.T) {
 		<-ctx.Done()
 		return ctx.Err()
 	}
-	f.o.chainSelectionShouldVerifyHeaderCrypto = func(ocommon.Point) bool { return true }
+	testHeaderCrypto(f.o).shouldVerify = func(ocommon.Point) bool { return true }
 	var verifyCalls atomic.Int32
-	f.o.chainSelectionVerifyHeaderCrypto = func(
+	testHeaderCrypto(f.o).verify = func(
 		ouroboros.ConnectionId, gledger.BlockHeader,
 	) (uint64, error) {
 		verifyCalls.Add(1)

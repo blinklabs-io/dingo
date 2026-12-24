@@ -40,6 +40,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/blinklabs-io/dingo/database/immutable"
 	"github.com/blinklabs-io/dingo/internal/httpuseragent"
 	"github.com/klauspost/compress/zstd"
 )
@@ -107,7 +108,7 @@ var (
 	errDownloadIdleTimeout = errors.New("download idle timeout")
 	// errDownloadTransient is wrapped into errors returned by
 	// downloadSnapshotOnce for HTTP 429 and HTTP 5xx responses so that
-	// DownloadSnapshot can identify them as retryable.
+	// the download loop can identify them as retryable.
 	errDownloadTransient = errors.New("transient download error")
 )
 
@@ -129,6 +130,8 @@ type DownloadConfig struct {
 	URL string
 	// DestDir is the directory where the archive will be saved.
 	DestDir string
+	// destRoot binds a kept archive download to an already-vetted directory.
+	destRoot *os.Root
 	// Filename is the name of the downloaded file. If empty, a
 	// default name is generated from the snapshot digest.
 	Filename string
@@ -163,14 +166,6 @@ type DownloadConfig struct {
 	// across concurrent artifact downloads. Standalone downloads create one
 	// after opening DestDir.
 	spaceBudget *downloadSpaceBudget
-	// wrapStagingFile, when non-nil, wraps every write to the staging file
-	// beneath the free-space budget. Tests use it to inject filesystem
-	// write errors such as ENOSPC.
-	wrapStagingFile func(io.Writer) io.Writer
-	// afterPartialInspect, when non-nil, runs between inspecting the
-	// destination and opening it as the resume prefix. Tests use it to
-	// change the destination inside that window.
-	afterPartialInspect func()
 	// HTTPClient, when non-nil, is reused for the download instead of
 	// constructing a fresh client per call. Callers that fetch many
 	// files (the v2 immutable pool) pass one shared keep-alive client so
@@ -183,14 +178,6 @@ type DownloadConfig struct {
 	// explicit escape hatch for local development and tests (e.g. against an
 	// httptest server) and should not be set in production.
 	AllowInsecureHTTP bool
-	// idleWatchdogs, when non-nil, replaces the wall-clock watchdog that
-	// decides a transfer has gone idle. It is unexported so only this
-	// package's own tests can supply one: they need idleness to occur at a
-	// chosen point in the byte stream, because a wall-clock bound short
-	// enough to keep a test fast is also short enough for a loaded machine
-	// to trip on its own, and one that is safely long makes every run wait
-	// for it. Production leaves this nil and gets newIdleTimer.
-	idleWatchdogs func(time.Duration, func()) idleWatchdog
 }
 
 // Validate checks DownloadConfig values before use.
@@ -243,40 +230,20 @@ func (cfg DownloadConfig) sizeLimitError() error {
 		ErrDownloadTooLarge, cfg.maxBytes())
 }
 
-// idleWatchdog bounds the time a download may spend making no progress.
-// A download arms one while it waits for response headers and re-arms one
-// around every body read; an armed watchdog that expires cancels the
-// download so the retry loop can resume from the bytes already on disk.
-// A watchdog is armed by its constructor.
-type idleWatchdog interface {
-	// Reset abandons any running idle period and starts a new one.
-	Reset()
-	// Stop abandons any running idle period without starting another. It
-	// returns only once a callback that was already firing has returned.
-	Stop()
-}
-
 // newIdleWatchdog builds the watchdog enforcing this download's idle
 // timeout, or nil when idle detection is disabled.
-func (cfg DownloadConfig) newIdleWatchdog(onIdle func()) idleWatchdog {
-	timeout := cfg.idleTimeout()
-	if timeout <= 0 {
-		return nil
-	}
-	if cfg.idleWatchdogs != nil {
-		return cfg.idleWatchdogs(timeout, onIdle)
-	}
-	return newIdleTimer(timeout, onIdle)
+func (cfg DownloadConfig) newIdleWatchdog(onIdle func()) *idleTimer {
+	return newIdleTimer(cfg.idleTimeout(), onIdle)
 }
 
 type idleTimeoutReader struct {
 	reader   io.Reader
-	watchdog idleWatchdog
+	watchdog *idleTimer
 }
 
 func newIdleTimeoutReader(
 	reader io.Reader,
-	watchdog idleWatchdog,
+	watchdog *idleTimer,
 ) *idleTimeoutReader {
 	return &idleTimeoutReader{
 		reader:   reader,
@@ -624,34 +591,13 @@ func parseContentRangeTotal(header string) int64 {
 	return total
 }
 
-// DownloadSnapshot downloads a snapshot archive from the given URL
-// to the specified destination directory. It returns the path to
-// the downloaded file.
-func DownloadSnapshot(
-	ctx context.Context,
-	cfg DownloadConfig,
-) (string, error) {
-	path, root, err := downloadSnapshot(ctx, cfg)
-	if root != nil {
-		if closeErr := root.Close(); err == nil {
-			err = closeErr
-		}
-	}
-	return path, err
-}
-
-// downloadSnapshot implements DownloadSnapshot, but returns the still-open
-// root anchored to cfg.DestDir instead of closing it before returning. The
-// caller is responsible for closing root exactly once, on every return path
-// including error, once it is done with it.
+// downloadSnapshot fetches an archive using the limits, retries and progress
+// reporting in cfg and returns the open root anchored to cfg.DestDir. The
+// caller must close that root if it is non-nil.
 //
-// A caller that only needs the downloaded path may discard root immediately
-// (DownloadSnapshot does exactly that). A caller that goes on to extract or
-// remove the downloaded file should do so through root and the filename it
-// requested in cfg, not by re-resolving the returned path: this function's
-// own directory verification already closed the window where a symlink
-// swapped in for cfg.DestDir could redirect its writes, and re-resolving the
-// path afterward reopens that same window at the handoff to the next step.
+// Use root and the requested file name for subsequent extraction or removal.
+// Resolving the returned path again would let a directory substitution at the
+// handoff redirect those operations.
 func downloadSnapshot(
 	ctx context.Context,
 	cfg DownloadConfig,
@@ -682,7 +628,7 @@ func downloadSnapshot(
 	maxTransientRetries := cfg.maxTransientRetries()
 
 	// Create and open DestDir through a verified handle on its parent,
-	// the same guard ExtractArchive/openImmutableRoot apply to their own
+	// the same guard archive extraction and openImmutableRoot apply to their
 	// destinations: a bare os.MkdirAll(cfg.DestDir)+os.OpenRoot(cfg.DestDir)
 	// would follow a symlink already sitting at DestDir, or one swapped
 	// in for it, since neither call inspects what it's binding to.
@@ -692,26 +638,14 @@ func downloadSnapshot(
 	// operation in this download then goes through the returned root, so
 	// a symlink swapped in afterward cannot redirect them either.
 	cleanDestDir := filepath.Clean(cfg.DestDir)
-	parent := filepath.Dir(cleanDestDir)
-	if err := os.MkdirAll(parent, extractDirMode); err != nil {
-		return "", nil, fmt.Errorf("creating download directory: %w", err)
+	var root *os.Root
+	if cfg.destRoot != nil {
+		root, err = cfg.destRoot.OpenRoot(".")
+	} else {
+		root, err = openDownloadRoot(cleanDestDir)
 	}
-	parentRoot, err := os.OpenRoot(parent)
 	if err != nil {
-		return "", nil, fmt.Errorf("opening download parent: %w", err)
-	}
-	root, rootErr := openExtractRoot(parentRoot, filepath.Base(cleanDestDir))
-	closeErr := parentRoot.Close()
-	if rootErr != nil {
-		return "", nil, fmt.Errorf("creating download directory: %w", rootErr)
-	}
-	if closeErr != nil {
-		// root itself opened fine; only closing parentRoot failed. Close
-		// it here rather than returning it: a caller that only sees an
-		// error return has no reason to expect a handle to clean up, and
-		// leaving that expectation implicit is how it gets leaked.
-		_ = root.Close()
-		return "", nil, fmt.Errorf("creating download directory: %w", closeErr)
+		return "", nil, err
 	}
 	if cfg.spaceBudget == nil {
 		cfg.spaceBudget, err = newDownloadSpaceBudget(cleanDestDir)
@@ -850,10 +784,7 @@ func removeStaleStaging(root *os.Root, filename string, minAge time.Duration) {
 func prepareDownloadFile(
 	root *os.Root,
 	filename string,
-	limit int64,
-	limitErr error,
-	stagingWriter func(*os.File) io.Writer,
-	afterInspect func(),
+	cfg DownloadConfig,
 ) (file *os.File, tmpName string, existingSize int64, ownedPartial bool, err error) {
 	createStaging := func() (*os.File, string, error) {
 		name := filename + ".partial-" + cryptorand.Text()
@@ -887,43 +818,28 @@ func prepareDownloadFile(
 		)
 	}
 	ownedPartial = downloadFileOwnedByProcess(info)
+	limit := cfg.sizeLimit()
 	if ownedPartial && info.Size() > limit {
 		_ = root.Remove(filename)
-		return nil, "", 0, false, limitErr
+		return nil, "", 0, false, cfg.sizeLimitError()
 	}
 	file, tmpName, err = createStaging()
 	if err != nil || !ownedPartial {
 		return file, tmpName, 0, false, err
 	}
-	if afterInspect != nil {
-		afterInspect()
-	}
-
-	source, err := root.OpenFile(filename, os.O_RDONLY|openNoFollowFlag, 0)
-	if err != nil {
+	source := openResumePrefix(root, filename, info)
+	if source == nil {
 		return file, tmpName, 0, false, nil
 	}
 	defer source.Close()
-	// The opened file is the one copied, so the resume policy is re-applied
-	// to its own stat: a hard link or size change after Lstat leaves the
-	// inode SameFile accepts but no longer the prefix the Lstat approved.
-	openedInfo, err := source.Stat()
-	if err != nil || !openedInfo.Mode().IsRegular() ||
-		!os.SameFile(info, openedInfo) ||
-		!downloadFileOwnedByProcess(openedInfo) ||
-		openedInfo.Size() != info.Size() {
-		return file, tmpName, 0, false, nil
-	}
 	copied, err := io.Copy(
-		stagingWriter(file),
+		cfg.stagingWriter(file),
 		io.LimitReader(source, limit),
 	)
 	if err != nil {
 		_ = file.Close()
 		_ = root.Remove(tmpName)
-		if isDownloadSpaceError(err) {
-			_ = root.Remove(filename)
-		}
+		discardDownloadPartialOnSpaceError(root, filename, true, err)
 		return nil, "", 0, false, fmt.Errorf(
 			"copying partial download: %w",
 			err,
@@ -933,22 +849,43 @@ func prepareDownloadFile(
 	return file, tmpName, copied, true, nil
 }
 
-// isDownloadSpaceError reports a write stopped by the free-space reserve or
-// by the filesystem itself; partial data is discarded so the pressure does
-// not outlive the failed attempt.
-func isDownloadSpaceError(err error) bool {
-	return errors.Is(err, errDownloadFreeSpace) ||
-		errors.Is(err, syscall.ENOSPC)
+// openResumePrefix opens the inspected partial and returns nil if it can no
+// longer be used. The resume policy applies to the opened file because a hard
+// link or size change after Lstat can leave its inode unchanged.
+func openResumePrefix(root *os.Root, filename string, inspected os.FileInfo) *os.File {
+	source, err := root.OpenFile(filename, os.O_RDONLY|openNoFollowFlag, 0)
+	if err != nil {
+		return nil
+	}
+	opened, err := source.Stat()
+	if err != nil || !opened.Mode().IsRegular() ||
+		!os.SameFile(inspected, opened) || !downloadFileOwnedByProcess(opened) ||
+		opened.Size() != inspected.Size() {
+		_ = source.Close()
+		return nil
+	}
+	return source
+}
+
+// discardDownloadPartialOnSpaceError removes an owned resume prefix when
+// the free-space reserve or filesystem stops a write. It reports whether the
+// error was a space error, so the caller can abort without publishing.
+func discardDownloadPartialOnSpaceError(
+	root *os.Root, filename string, ownedPartial bool, err error,
+) bool {
+	if !errors.Is(err, errDownloadFreeSpace) && !errors.Is(err, syscall.ENOSPC) {
+		return false
+	}
+	if ownedPartial {
+		_ = root.Remove(filename)
+	}
+	return true
 }
 
 // stagingWriter returns the writer for the staging file, charged against
 // the shared free-space budget.
 func (cfg DownloadConfig) stagingWriter(file *os.File) io.Writer {
-	var w io.Writer = file
-	if cfg.wrapStagingFile != nil {
-		w = cfg.wrapStagingFile(w)
-	}
-	return &downloadSpaceWriter{writer: w, budget: cfg.spaceBudget}
+	return &downloadSpaceWriter{writer: file, budget: cfg.spaceBudget}
 }
 
 func resetDownloadFile(file *os.File) error {
@@ -984,14 +921,7 @@ func downloadSnapshotOnce(
 	filename := downloadFilename(cfg)
 	destPath := downloadDestinationPath(cfg)
 
-	file, tmpName, existingSize, ownedPartial, err := prepareDownloadFile(
-		root,
-		filename,
-		cfg.sizeLimit(),
-		cfg.sizeLimitError(),
-		cfg.stagingWriter,
-		cfg.afterPartialInspect,
-	)
+	file, tmpName, existingSize, ownedPartial, err := prepareDownloadFile(root, filename, cfg)
 	if err != nil {
 		return "", err
 	}
@@ -1295,9 +1225,11 @@ func downloadSnapshotOnce(
 		body.Stop()
 		closeErr := file.Close()
 		file = nil
-		if errors.Is(copyErr, ErrDownloadTooLarge) ||
-			isDownloadSpaceError(copyErr) {
+		if errors.Is(copyErr, ErrDownloadTooLarge) {
 			discardPartial()
+			return "", copyErr
+		}
+		if discardDownloadPartialOnSpaceError(root, filename, ownedPartial, copyErr) {
 			return "", copyErr
 		}
 		if closeErr != nil {
@@ -1489,41 +1421,13 @@ func (r *expansionReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// ExtractArchive extracts a zstd-compressed tar archive to the
-// specified destination directory. It returns the path to the
-// directory where files were extracted. The context is checked
-// between files so that long-running extractions can be cancelled.
-//
-// By default the destination is exclusive: it must be empty, extraction is
-// staged in a private directory, and the result is renamed into place only
-// once complete. See WithReplaceDestination and WithMergeIntoDestination for
-// the destinations that need other policies.
-func ExtractArchive(
-	ctx context.Context,
-	archivePath string,
-	destDir string,
-	logger *slog.Logger,
-	opts ...ExtractOption,
-) (string, error) {
-	file, err := os.Open(archivePath)
-	if err != nil {
-		return "", fmt.Errorf(
-			"opening archive: %w",
-			err,
-		)
-	}
-	defer file.Close()
-	return extractArchiveFile(ctx, file, archivePath, destDir, logger, opts...)
-}
-
-// extractArchiveFile extracts from an already-open archive handle instead of
-// a bare path. archiveLabel is used for logging only.
+// extractArchiveFile extracts a zstd-compressed tar archive from an open file.
+// archiveLabel is used for logging only.
 //
 // A caller that holds a directory handle open across download, extraction,
 // and cleanup — to keep all three anchored to the same directory even if its
-// name is later replaced — opens the archive through that handle
-// (root.Open(filename)) and passes the result here, rather than calling
-// ExtractArchive with a path that would be re-resolved by name.
+// name is later replaced — opens the archive through that handle and passes
+// the open file here.
 func extractArchiveFile(
 	ctx context.Context,
 	file *os.File,
@@ -1531,7 +1435,7 @@ func extractArchiveFile(
 	destDir string,
 	logger *slog.Logger,
 	opts ...ExtractOption,
-) (string, error) {
+) error {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -1541,17 +1445,26 @@ func extractArchiveFile(
 	)
 
 	extractCfg := newExtractConfig(opts)
-	workDir, publish, cleanup, err := prepareExtractDestination(
-		destDir, extractCfg,
-	)
-	if err != nil {
-		return "", err
+	var workDir *os.Root
+	var publish func() error
+	var verified map[string]bool
+	if extractCfg.verifyImmutable == nil {
+		var cleanup func()
+		var err error
+		workDir, publish, cleanup, err = prepareExtractDestination(
+			destDir, extractCfg,
+		)
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+	} else {
+		verified = make(map[string]bool)
 	}
-	defer cleanup()
 
 	fileInfo, err := file.Stat()
 	if err != nil {
-		return "", fmt.Errorf(
+		return fmt.Errorf(
 			"stating archive: %w",
 			err,
 		)
@@ -1566,7 +1479,7 @@ func extractArchiveFile(
 		ctx, extractCfg.maxZstdWindowSize, extractCfg.maxZstdMemory,
 	)
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer release()
 	zr, err := zstd.NewReader(
@@ -1575,7 +1488,7 @@ func extractArchiveFile(
 		zstd.WithDecoderMaxMemory(extractCfg.maxZstdMemory),
 	)
 	if err != nil {
-		return "", fmt.Errorf(
+		return fmt.Errorf(
 			"creating zstd reader: %w",
 			err,
 		)
@@ -1583,7 +1496,7 @@ func extractArchiveFile(
 	defer zr.Close()
 
 	limits := extractCfg.limits
-	tr := tar.NewReader(&archiveStreamReader{
+	stream := &archiveStreamReader{
 		ctx: ctx,
 		reader: &expansionReader{
 			reader: zr,
@@ -1593,7 +1506,8 @@ func extractArchiveFile(
 		},
 		budget:   limits.budget,
 		maxBytes: archiveStreamLimit(limits.maxTotalBytes, limits.maxEntries),
-	})
+	}
+	tr := tar.NewReader(stream)
 
 	entryCounter := newExtractionEntryCounter(
 		limits.maxEntries,
@@ -1605,7 +1519,7 @@ func extractArchiveFile(
 	lastLoggedPercent := -5.0
 	for {
 		if err := ctx.Err(); err != nil {
-			return "", fmt.Errorf(
+			return fmt.Errorf(
 				"extraction cancelled: %w", err,
 			)
 		}
@@ -1614,17 +1528,17 @@ func extractArchiveFile(
 			break
 		}
 		if err != nil {
-			return "", fmt.Errorf(
+			return fmt.Errorf(
 				"reading tar header: %w",
 				err,
 			)
 		}
 		if err := rejectSparseMember(header); err != nil {
-			return "", err
+			return err
 		}
 
 		if err := entryCounter.reserveHeader(); err != nil {
-			return "", err
+			return err
 		}
 
 		// Sanitize the path to prevent directory traversal.
@@ -1634,7 +1548,7 @@ func extractArchiveFile(
 		name := path.Clean(header.Name)
 		if name == "." {
 			if header.Typeflag != tar.TypeDir || header.Size != 0 {
-				return "", fmt.Errorf(
+				return fmt.Errorf(
 					"%w: root archive member %q must be an empty directory",
 					ErrExtractUnexpectedMember, header.Name,
 				)
@@ -1642,7 +1556,7 @@ func extractArchiveFile(
 			continue
 		}
 		if !validRelPath(name) {
-			return "", fmt.Errorf(
+			return fmt.Errorf(
 				"invalid path in archive: %s",
 				header.Name,
 			)
@@ -1651,9 +1565,26 @@ func extractArchiveFile(
 		// Refused before anything is created, so a member the consumer never
 		// reads cannot land on disk or replace a verified file.
 		if limits.allow != nil && !limits.allow(name) {
-			return "", fmt.Errorf(
+			return fmt.Errorf(
 				"%w: %s", ErrExtractUnexpectedMember, header.Name,
 			)
+		}
+
+		if verified != nil {
+			if header.Typeflag == tar.TypeDir && header.Size == 0 &&
+				name == "immutable" {
+				continue
+			}
+			if header.Typeflag != tar.TypeReg ||
+				header.Size > immutable.ChunkArchiveMaxEntry {
+				return errImmutableArchiveNeedsExtraction
+			}
+			if _, ok := limits.digests[name]; !ok || verified[name] {
+				return fmt.Errorf(
+					"%w: %s", ErrExtractUnexpectedMember, header.Name,
+				)
+			}
+			verified[name] = true
 		}
 
 		// Entry paths stay relative and are resolved through the
@@ -1666,10 +1597,10 @@ func extractArchiveFile(
 		switch header.Typeflag {
 		case tar.TypeDir:
 			if err := entryCounter.reserveMaterialized(name, true); err != nil {
-				return "", err
+				return err
 			}
 			if err := mkdirExtracted(workDir, target); err != nil {
-				return "", fmt.Errorf(
+				return fmt.Errorf(
 					"creating directory %s: %w",
 					target,
 					err,
@@ -1678,48 +1609,49 @@ func extractArchiveFile(
 		case tar.TypeReg,
 			'\x00': // '\x00' is the legacy regular-file flag (tar.TypeRegA)
 			if err := entryCounter.reserveMaterialized(name, false); err != nil {
-				return "", err
+				return err
 			}
 			// Enforce per-file size limit (header.Size is
 			// attacker-controlled, so we check it as a fast
 			// reject but also enforce actual bytes below).
 			if header.Size > limits.maxMemberBytes {
-				return "", fmt.Errorf(
+				return fmt.Errorf(
 					"%w: file %s size %d exceeds %d",
 					ErrExtractLimitExceeded,
 					header.Name, header.Size, limits.maxMemberBytes,
 				)
 			}
 
-			// Ensure parent directory exists
-			parent := filepath.Dir(target)
-			if err := mkdirExtracted(workDir, parent); err != nil {
-				return "", fmt.Errorf(
-					"creating parent directory %s: %w",
-					parent,
-					err,
-				)
+			var outFile *os.File
+			dst := io.Discard
+			if workDir != nil {
+				parent := filepath.Dir(target)
+				if err := mkdirExtracted(workDir, parent); err != nil {
+					return fmt.Errorf(
+						"creating parent directory %s: %w",
+						parent,
+						err,
+					)
+				}
+				outFile, err = createExtractedFile(workDir, target)
+				if err != nil {
+					return fmt.Errorf("creating file %s: %w", target, err)
+				}
+				dst = outFile
 			}
 
-			outFile, err := createExtractedFile(workDir, target)
-			if err != nil {
-				return "", fmt.Errorf(
-					"creating file %s: %w",
-					target,
-					err,
-				)
-			}
-
-			// Cap actual bytes written to the per-file limit,
-			// independent of the attacker-controlled header.Size.
-			var dst io.Writer = outFile
+			// Bound actual output independently of the declared member size.
 			var hasher hash.Hash
 			expectedDigest, verifyDigest := limits.digests[name]
 			if verifyDigest {
 				hasher = sha256.New()
-				dst = io.MultiWriter(outFile, hasher)
+				if outFile == nil {
+					dst = hasher
+				} else {
+					dst = io.MultiWriter(outFile, hasher)
+				}
 			}
-			if limits.budget != nil {
+			if limits.budget != nil && outFile != nil {
 				dst = &extractionBudgetWriter{
 					writer: dst,
 					budget: limits.budget,
@@ -1735,26 +1667,31 @@ func extractArchiveFile(
 					)+1,
 				),
 			)
-			closeErr := outFile.Close()
+			var closeErr error
+			removeFile := func() {}
+			if outFile != nil {
+				closeErr = outFile.Close()
+				removeFile = func() { _ = workDir.Remove(target) }
+			}
 			if err != nil {
-				_ = workDir.Remove(target)
-				return "", fmt.Errorf(
+				removeFile()
+				return fmt.Errorf(
 					"extracting file %s: %w",
 					target,
 					err,
 				)
 			}
 			if closeErr != nil {
-				_ = workDir.Remove(target)
-				return "", fmt.Errorf(
+				removeFile()
+				return fmt.Errorf(
 					"closing file %s: %w",
 					target,
 					closeErr,
 				)
 			}
 			if written > limits.maxMemberBytes {
-				_ = workDir.Remove(target)
-				return "", fmt.Errorf(
+				removeFile()
+				return fmt.Errorf(
 					"%w: file %s decompressed beyond %d",
 					ErrExtractLimitExceeded,
 					header.Name, limits.maxMemberBytes,
@@ -1763,8 +1700,8 @@ func extractArchiveFile(
 			if hasher != nil {
 				observed := hex.EncodeToString(hasher.Sum(nil))
 				if observed != expectedDigest {
-					_ = workDir.Remove(target)
-					return "", &DigestMismatchError{
+					removeFile()
+					return &DigestMismatchError{
 						FileName: path.Base(name),
 						Expected: expectedDigest,
 						Observed: observed,
@@ -1775,8 +1712,8 @@ func extractArchiveFile(
 			// header.Size) for cumulative extraction limit.
 			totalExtracted += written
 			if totalExtracted > limits.maxTotalBytes {
-				_ = workDir.Remove(target)
-				return "", fmt.Errorf(
+				removeFile()
+				return fmt.Errorf(
 					"%w: expanded size exceeds %d",
 					ErrExtractLimitExceeded, limits.maxTotalBytes,
 				)
@@ -1810,9 +1747,23 @@ func extractArchiveFile(
 			continue
 		}
 	}
+	if verified != nil {
+		// tar.Reader stops at its end marker, before all zstd data may
+		// have been read and its frame checksum checked.
+		if _, err := io.Copy(io.Discard, stream); err != nil {
+			return fmt.Errorf("finishing immutable archive: %w", err)
+		}
+		for name := range limits.digests {
+			if !verified[name] {
+				return fmt.Errorf("archive lacks %s", name)
+			}
+		}
+		*extractCfg.verifyImmutable = totalExtracted
+		return nil
+	}
 
 	if err := publish(); err != nil {
-		return "", err
+		return err
 	}
 
 	logger.Info(
@@ -1824,7 +1775,7 @@ func extractArchiveFile(
 		"destination", destDir,
 	)
 
-	return destDir, nil
+	return nil
 }
 
 // HumanBytes formats a byte count in a human-readable form.
@@ -1859,4 +1810,29 @@ func validRelPath(p string) bool {
 	// "../bar"). The substring check for "../" alone misses a
 	// trailing ".." without a slash.
 	return !slices.Contains(strings.Split(p, "/"), "..")
+}
+
+func openDownloadRoot(cleanDestDir string) (*os.Root, error) {
+	parent := filepath.Dir(cleanDestDir)
+	if err := os.MkdirAll(parent, extractDirMode); err != nil {
+		return nil, fmt.Errorf("creating download directory: %w", err)
+	}
+	parentRoot, err := os.OpenRoot(parent)
+	if err != nil {
+		return nil, fmt.Errorf("opening download parent: %w", err)
+	}
+	root, rootErr := openExtractRoot(parentRoot, filepath.Base(cleanDestDir))
+	closeErr := parentRoot.Close()
+	if rootErr != nil {
+		return nil, fmt.Errorf("creating download directory: %w", rootErr)
+	}
+	if closeErr != nil {
+		// root itself opened fine; only closing parentRoot failed. Close
+		// it here rather than returning it: a caller that only sees an
+		// error return has no reason to expect a handle to clean up, and
+		// leaving that expectation implicit is how it gets leaked.
+		_ = root.Close()
+		return nil, fmt.Errorf("creating download directory: %w", closeErr)
+	}
+	return root, nil
 }

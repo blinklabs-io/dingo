@@ -130,16 +130,35 @@ func completeImportProgress(
 		return err
 	}
 	if err := db.BlobTxn(true).Do(func(txn *database.Txn) error {
-		for _, key := range importProgressKeys {
-			if err := db.DeleteChainState(key, txn); err != nil {
-				return fmt.Errorf("cleaning up import progress %q: %w", key, err)
-			}
+		if err := deleteImportProgress(db, txn); err != nil {
+			return err
 		}
 		return db.SetImportedLedgerStateBoundary(boundary, txn)
 	}); err != nil {
 		return err
 	}
 	return db.SyncChainState()
+}
+
+// completeReplayProgress clears the import's progress after the ledger was
+// rebuilt by replay. No boundary is recorded: the replay applied every block,
+// so no part of the ledger is trusted from a snapshot.
+func completeReplayProgress(db *database.Database) error {
+	if err := db.BlobTxn(true).Do(func(txn *database.Txn) error {
+		return deleteImportProgress(db, txn)
+	}); err != nil {
+		return err
+	}
+	return db.SyncChainState()
+}
+
+func deleteImportProgress(db *database.Database, txn *database.Txn) error {
+	for _, key := range importProgressKeys {
+		if err := db.DeleteChainState(key, txn); err != nil {
+			return fmt.Errorf("cleaning up import progress %q: %w", key, err)
+		}
+	}
+	return nil
 }
 
 // selectLedgerStateSnapshot searches result's ancillary tree for the newest
@@ -155,7 +174,9 @@ func completeImportProgress(
 // A state later than immutableTipSlot is passed over for an older one, and
 // when the tree holds no older one the error is ErrLedgerStateTooRecent. The
 // ancillary signature does not change that: a state is loaded only where the
-// blocks behind it are in the ImmutableDB.
+// blocks behind it are in the ImmutableDB. When the newest state is any
+// pre-Conway one, the error also wraps ErrPreConwaySnapshotUnsupported, since
+// a fresh bootstrap replaces that state by a replay wherever it lies.
 func selectLedgerStateSnapshot(
 	logger *slog.Logger,
 	result *BootstrapResult,
@@ -218,7 +239,19 @@ func selectLedgerStateSnapshot(
 			immutableTipSlot, result.AncillaryDir, findErr,
 		)
 	}
-	newest.Close()
+	defer newest.Close()
+	// A pre-Conway state that cannot be imported is replaced by a replay of
+	// the immutable files, so its position past the tip is irrelevant.
+	// The era is read from the signature-checked bytes, and the error then
+	// carries both facts so only a fresh bootstrap replays it.
+	if isPreConwayState(newest, result.AncillaryDigests) {
+		return nil, "", nil, fmt.Errorf(
+			"%w: %w: state slot %d, ImmutableDB tip slot %d in %s",
+			ledgerstate.ErrPreConwaySnapshotUnsupported,
+			ErrLedgerStateTooRecent, newestSlot, immutableTipSlot,
+			result.AncillaryDir,
+		)
+	}
 	logger.Warn(
 		"discarding ancillary ledger state later than the ImmutableDB tip",
 		"component", "mithril",
@@ -230,6 +263,57 @@ func selectLedgerStateSnapshot(
 		"%w: state slot %d, ImmutableDB tip slot %d: %w",
 		ErrLedgerStateTooRecent, newestSlot, immutableTipSlot, findErr,
 	)
+}
+
+// isPreConwayState reports whether newest, the state later than the
+// ImmutableDB tip, is a pre-Conway one: a ledger replay replaces it whether
+// or not the import could read it. A state that cannot be read, fails its
+// manifest digest, or is any other era reports false, which leaves the
+// caller's ErrLedgerStateTooRecent in place. A signed tree's state is checked
+// against the manifest before its era is trusted.
+func isPreConwayState(
+	newest *ledgerstate.SnapshotFiles,
+	signedBy map[string]string,
+) bool {
+	stateBytes, err := ledgerstate.ReadSnapshotFile(newest.State)
+	if err != nil {
+		return false
+	}
+	if signedBy != nil &&
+		verifySignedState(newest.StatePath, stateBytes, signedBy) != nil {
+		return false
+	}
+	state, err := ledgerstate.ParseSnapshotBytes(stateBytes)
+	if err != nil {
+		return errors.Is(err, ledgerstate.ErrPreConwaySnapshotUnsupported)
+	}
+	return state.EraIndex < ledgerstate.EraConway
+}
+
+// requireGenesisDelegates refuses a pre-Conway state whose genesis delegates
+// are not those of the Shelley genesis in nodeCfg: the import records no
+// genesis delegation certificate, so the ledger would take the wrong set. With
+// no node configuration there is no genesis delegate either, so only a state
+// with no delegates passes. The error wraps
+// ledgerstate.ErrPreConwaySnapshotUnsupported.
+func requireGenesisDelegates(
+	state *ledgerstate.RawLedgerState,
+	nodeCfg *cardano.CardanoNodeConfig,
+) error {
+	if state.GenDelegs == nil {
+		return nil
+	}
+	if nodeCfg == nil || nodeCfg.ShelleyGenesis() == nil {
+		if len(state.GenDelegs) == 0 {
+			return nil
+		}
+		return fmt.Errorf(
+			"%w: the genesis delegates differ from the Shelley genesis: "+
+				"no Shelley genesis to compare with",
+			ledgerstate.ErrPreConwaySnapshotUnsupported,
+		)
+	}
+	return state.RequireGenesisDelegates(nodeCfg.ShelleyGenesis().GenDelegs)
 }
 
 // importLedgerState finds, parses, and imports the ledger state
@@ -415,6 +499,13 @@ func importPreparedLedgerState(
 	// The prepared object keeps the selected files open from verification
 	// through import, so the UTxO table and state are the checked files.
 	state := prepared.state
+
+	// The backstop for the re-import: Sync and the snapshot restore check
+	// right after preparing, before their first write, where a Sync refusal
+	// can still be replayed.
+	if err := requireGenesisDelegates(state, nodeCfg); err != nil {
+		return 0, nil, err
+	}
 
 	// Build import key for resume tracking. A catch-up reconcile must run the
 	// full import pass (so its snapshot key set is complete), so resume is

@@ -467,10 +467,29 @@ func seedFixtureDatums(
 	b.Helper()
 	window := fixtureBlockWindow(b, immDb, startSlot, blockCount)
 	var hashes []lcommon.Blake2b256
+	// A datum's column names its bytes by position in the block that carries
+	// them, so the block is stored for the read to resolve and located for
+	// the write.
+	points := make([]ocommon.Point, 0, len(window))
+	for _, entry := range window {
+		points = append(points, entry.point)
+	}
+	seedBlocksAtPoints(b, db, immDb, points)
 	txn := db.Transaction(context.Background(), true)
 	defer txn.Release()
 	err := txn.Do(func(t *database.Txn) error {
 		for _, entry := range window {
+			locator, err := types.NewBlockPayloadLocator(
+				entry.point.Slot,
+				entry.point.Hash,
+				entry.block.Cbor(),
+			)
+			if err != nil {
+				return err
+			}
+			if setter, ok := t.Metadata().(types.PayloadLocatorSetter); ok {
+				setter.SetPayloadLocator(locator)
+			}
 			for _, tx := range entry.block.Transactions() {
 				witnesses := tx.Witnesses()
 				if witnesses == nil {
@@ -542,7 +561,7 @@ func seedPreviewPParams(
 	// #nosec G115 -- epochLength is a positive genesis constant
 	epochLength := uint64(genesis.EpochLength)
 	for _, epoch := range epochs {
-		if err := seedDB(b, db).SetPParams(
+		if err := db.Metadata().SetPParams(
 			encoded,
 			epoch*epochLength,
 			epoch,
@@ -849,6 +868,7 @@ func BenchmarkUtxoLookupByAddressNoData(b *testing.B) {
 	// Set up in-memory database
 	config := &database.Config{
 		DataDir: "", // in-memory
+		Role:    database.RoleIndexer,
 	}
 	db, err := dbtest.NewDatabase(b, config)
 	if err != nil {
@@ -883,7 +903,7 @@ func BenchmarkUtxoLookupByAddressNoData(b *testing.B) {
 // BenchmarkUtxoLookupByAddressRealData benchmarks UTxO lookup by address
 // against addresses the fixture's own transaction outputs were paid to
 func BenchmarkUtxoLookupByAddressRealData(b *testing.B) {
-	db, err := dbtest.NewDatabase(b, &database.Config{DataDir: ""})
+	db, err := dbtest.NewDatabase(b, &database.Config{DataDir: "", Role: database.RoleIndexer})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -936,6 +956,7 @@ func BenchmarkUtxoLookupByRefNoData(b *testing.B) {
 	// Set up in-memory database
 	config := &database.Config{
 		DataDir: "", // in-memory
+		Role:    database.RoleIndexer,
 	}
 	db, err := dbtest.NewDatabase(b, config)
 	if err != nil {
@@ -967,7 +988,7 @@ func BenchmarkUtxoLookupByRefNoData(b *testing.B) {
 // BenchmarkUtxoLookupByRefRealData benchmarks UTxO lookup by reference against
 // references the fixture's own transaction outputs are stored under
 func BenchmarkUtxoLookupByRefRealData(b *testing.B) {
-	db, err := dbtest.NewDatabase(b, &database.Config{DataDir: ""})
+	db, err := dbtest.NewDatabase(b, &database.Config{DataDir: "", Role: database.RoleIndexer})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -1075,6 +1096,7 @@ func BenchmarkTransactionHistoryQueriesNoData(b *testing.B) {
 	// Set up in-memory database
 	config := &database.Config{
 		DataDir: "", // in-memory
+		Role:    database.RoleIndexer,
 	}
 	db, err := dbtest.NewDatabase(b, config)
 	if err != nil {
@@ -1106,6 +1128,7 @@ func BenchmarkTransactionHistoryQueriesRealData(b *testing.B) {
 	// Set up in-memory database
 	config := &database.Config{
 		DataDir: "", // in-memory
+		Role:    database.RoleIndexer,
 	}
 	db, err := dbtest.NewDatabase(b, config)
 	if err != nil {
@@ -1153,6 +1176,7 @@ func BenchmarkAccountLookupByStakeKeyNoData(b *testing.B) {
 	// Set up in-memory database
 	config := &database.Config{
 		DataDir: "", // in-memory
+		Role:    database.RoleIndexer,
 	}
 	db, err := dbtest.NewDatabase(b, config)
 	if err != nil {
@@ -1185,6 +1209,7 @@ func BenchmarkAccountLookupByStakeKeyRealData(b *testing.B) {
 	// Set up in-memory database
 	config := &database.Config{
 		DataDir: "", // in-memory
+		Role:    database.RoleIndexer,
 	}
 	db, err := dbtest.NewDatabase(b, config)
 	if err != nil {
@@ -1234,6 +1259,7 @@ func BenchmarkPoolLookupByKeyHashNoData(b *testing.B) {
 	// Set up in-memory database
 	config := &database.Config{
 		DataDir: "", // in-memory
+		Role:    database.RoleIndexer,
 	}
 	db, err := dbtest.NewDatabase(b, config)
 	if err != nil {
@@ -1265,6 +1291,7 @@ func BenchmarkPoolLookupByKeyHashRealData(b *testing.B) {
 	// Set up in-memory database
 	config := &database.Config{
 		DataDir: "", // in-memory
+		Role:    database.RoleIndexer,
 	}
 	db, err := dbtest.NewDatabase(b, config)
 	if err != nil {
@@ -1314,6 +1341,7 @@ func BenchmarkDRepLookupByKeyHashNoData(b *testing.B) {
 	// Set up in-memory database
 	config := &database.Config{
 		DataDir: "", // in-memory
+		Role:    database.RoleIndexer,
 	}
 	db, err := dbtest.NewDatabase(b, config)
 	if err != nil {
@@ -1349,6 +1377,7 @@ func BenchmarkDRepLookupByKeyHashRealData(b *testing.B) {
 	// Set up in-memory database
 	config := &database.Config{
 		DataDir: "", // in-memory
+		Role:    database.RoleIndexer,
 	}
 	db, err := dbtest.NewDatabase(b, config)
 	if err != nil {
@@ -1400,6 +1429,7 @@ func BenchmarkDatumLookupByHashNoData(b *testing.B) {
 	// Set up in-memory database
 	config := &database.Config{
 		DataDir: "", // in-memory
+		Role:    database.RoleIndexer,
 	}
 	db, err := dbtest.NewDatabase(b, config)
 	if err != nil {
@@ -1433,6 +1463,7 @@ func BenchmarkDatumLookupByHashRealData(b *testing.B) {
 	// Set up in-memory database
 	config := &database.Config{
 		DataDir: "", // in-memory
+		Role:    database.RoleIndexer,
 	}
 	db, err := dbtest.NewDatabase(b, config)
 	if err != nil {
@@ -1478,6 +1509,7 @@ func BenchmarkProtocolParametersLookupByEpochNoData(b *testing.B) {
 	// Set up in-memory database
 	config := &database.Config{
 		DataDir: "", // in-memory
+		Role:    database.RoleIndexer,
 	}
 	db, err := dbtest.NewDatabase(b, config)
 	if err != nil {
@@ -1507,6 +1539,7 @@ func BenchmarkProtocolParametersLookupByEpochRealData(b *testing.B) {
 	// Set up in-memory database
 	config := &database.Config{
 		DataDir: "", // in-memory
+		Role:    database.RoleIndexer,
 	}
 	db, err := dbtest.NewDatabase(b, config)
 	if err != nil {
@@ -1547,6 +1580,7 @@ func BenchmarkBlockNonceLookupNoData(b *testing.B) {
 	// Set up in-memory database
 	config := &database.Config{
 		DataDir: "", // in-memory
+		Role:    database.RoleIndexer,
 	}
 	db, err := dbtest.NewDatabase(b, config)
 	if err != nil {
@@ -1586,6 +1620,7 @@ func BenchmarkBlockNonceLookupRealData(b *testing.B) {
 	// Set up in-memory database
 	config := &database.Config{
 		DataDir: "", // in-memory
+		Role:    database.RoleIndexer,
 	}
 	db, err := dbtest.NewDatabase(b, config)
 	if err != nil {
@@ -1631,6 +1666,7 @@ func BenchmarkStakeRegistrationLookupsNoData(b *testing.B) {
 	// Set up in-memory database
 	config := &database.Config{
 		DataDir: "", // in-memory
+		Role:    database.RoleIndexer,
 	}
 	db, err := dbtest.NewDatabase(b, config)
 	if err != nil {
@@ -1668,6 +1704,7 @@ func BenchmarkStakeRegistrationLookupsRealData(b *testing.B) {
 	// Set up in-memory database
 	config := &database.Config{
 		DataDir: "", // in-memory
+		Role:    database.RoleIndexer,
 	}
 	db, err := dbtest.NewDatabase(b, config)
 	if err != nil {
@@ -1719,6 +1756,7 @@ func BenchmarkPoolRegistrationLookupsNoData(b *testing.B) {
 	// Set up in-memory database
 	config := &database.Config{
 		DataDir: "", // in-memory
+		Role:    database.RoleIndexer,
 	}
 	db, err := dbtest.NewDatabase(b, config)
 	if err != nil {
@@ -1755,6 +1793,7 @@ func BenchmarkPoolRegistrationLookupsRealData(b *testing.B) {
 	// Set up in-memory database
 	config := &database.Config{
 		DataDir: "", // in-memory
+		Role:    database.RoleIndexer,
 	}
 	db, err := dbtest.NewDatabase(b, config)
 	if err != nil {
@@ -2589,11 +2628,11 @@ func BenchmarkBlockfetchNearTipFlushOnlyPredecoded(b *testing.B) {
 		}
 		ledgerState.pendingBlockfetchEvents = append(
 			ledgerState.pendingBlockfetchEvents[:0],
-			BlockfetchEvent{
+			pendingBlockfetchEvent{BlockfetchEvent: BlockfetchEvent{
 				Block: blocks[blockIdx],
 				Point: points[blockIdx],
 				Type:  uint(blocks[blockIdx].Type()),
-			},
+			}},
 		)
 		blockIdx++
 
@@ -2746,14 +2785,15 @@ func benchmarkVerifyBlockHeader(b *testing.B) {
 		b.ResetTimer()
 
 		for i := 0; b.Loop(); i++ {
-			// verifyBlockHeaderStatelessCrypto isolates the cryptographic
+			// verifyBlockHeaderStatelessCryptoWithCache isolates the cryptographic
 			// path this benchmark measures. Keep epoch cache advancement
 			// disabled because it also requires ls.db, which this literal
 			// LedgerState intentionally does not provide. Likewise,
-			// verifyBlockHeaderCrypto runs verifyBlockHeaderState, which
+			// verifyBlockHeaderCryptoWithEpochAdvance runs the stateful checks, which
 			// looks up the pool's registered VRF key and stake snapshot
 			// through ls.db.
-			if _, err := ledgerState.verifyBlockHeaderStatelessCrypto(
+			if _, _, err := ledgerState.verifyBlockHeaderStatelessCryptoWithCache(
+				b.Context(),
 				testBlocks[i%len(testBlocks)].block,
 				false,
 			); err != nil {
@@ -3241,6 +3281,7 @@ func BenchmarkConcurrentQueries(b *testing.B) {
 	// Set up database with real data
 	config := &database.Config{
 		DataDir: "", // in-memory
+		Role:    database.RoleIndexer,
 	}
 	db, err := dbtest.NewDatabase(b, config)
 	if err != nil {

@@ -42,7 +42,8 @@ const (
 //  3. Otherwise, for a Praos-era view, prefer a candidate with the same
 //     issuer and slot only when it has a higher opcert issue number.
 //  4. Otherwise compare the tip VRF only when the era's VRF tiebreaker flavor
-//     is armed. Conway restricts this to tips at most 5 slots apart.
+//     is armed. Conway restricts this to tips at most 5 slots apart,
+//     including when compared with an earlier Shelley-family era.
 //
 // If no rule applies, this returns ChainEqual so callers keep the incumbent.
 func ComparePraosTips(
@@ -102,7 +103,9 @@ func PreferPraosCandidate(
 			return false
 		}
 	}
-	if !praosVRFArmed(ours, cand) {
+	if ActiveVRFTiebreakerFlavor(
+		ours.Slot, cand.Slot, ours.TiebreakerConfig, cand.TiebreakerConfig,
+	) == PraosTiebreakerUnknown {
 		return false
 	}
 	return CompareVRFOutputs(
@@ -118,34 +121,36 @@ func praosIssueNoArmed(ours, cand PraosTiebreakerView) bool {
 		bytes.Equal(ours.Issuer, cand.Issuer)
 }
 
-func praosVRFArmed(ours, cand PraosTiebreakerView) bool {
-	config, ok := praosTiebreakerConfig(ours, cand)
-	if !ok {
-		return false
+// ActiveVRFTiebreakerFlavor returns the VRF policy for the two slots.
+// Unknown means no known policy applies or the slots are outside its window.
+func ActiveVRFTiebreakerFlavor(
+	slotA, slotB uint64,
+	configA, configB PraosTiebreakerConfig,
+) PraosTiebreakerFlavor {
+	config := praosTiebreakerConfig(configA, configB)
+	if config.Flavor == PraosTiebreakerRestricted &&
+		praosSlotDistance(slotA, slotB) > config.MaxSlotDistance {
+		return PraosTiebreakerUnknown
 	}
-	switch config.Flavor {
-	case PraosTiebreakerUnknown:
-		return false
-	case PraosTiebreakerUnrestricted:
-		return true
-	case PraosTiebreakerRestricted:
-		return praosSlotDistance(ours.Slot, cand.Slot) <=
-			config.MaxSlotDistance
-	default:
-		return false
-	}
+	return config.Flavor
 }
 
 func praosTiebreakerConfig(
-	ours, cand PraosTiebreakerView,
-) (PraosTiebreakerConfig, bool) {
-	if ours.TiebreakerConfig.known() {
-		return ours.TiebreakerConfig, true
+	a, b PraosTiebreakerConfig,
+) PraosTiebreakerConfig {
+	// The hard-fork combinator uses the later era's chain-order config for
+	// Shelley-family pairs. Only Conway and later have a restricted config.
+	if a.Flavor == PraosTiebreakerUnrestricted &&
+		b.Flavor == PraosTiebreakerRestricted {
+		return b
 	}
-	if cand.TiebreakerConfig.known() {
-		return cand.TiebreakerConfig, true
+	if a.known() {
+		return a
 	}
-	return PraosTiebreakerConfig{}, false
+	if b.known() {
+		return b
+	}
+	return PraosTiebreakerConfig{}
 }
 
 func praosSlotDistance(a, b uint64) uint64 {

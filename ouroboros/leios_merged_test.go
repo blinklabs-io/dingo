@@ -25,6 +25,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/internal/test/livesettest"
@@ -259,6 +260,20 @@ func testLeiosEndorserBlockRawWithRefs(
 	require.NoError(t, err)
 	hash := lcommon.Blake2b256Hash(raw)
 	return ocommon.NewPoint(uint64(idx), hash.Bytes()), cbor.RawMessage(raw)
+}
+
+// ReleaseLeiosServeWaiters drains waits when a package fixture cleans up a
+// connection without an owner.
+func (o *Ouroboros) ReleaseLeiosServeWaiters(
+	connId gouroboros.ConnectionId,
+) {
+	o.leiosServeWaitersMu.Lock()
+	waiters := o.leiosServeWaiters[connId]
+	delete(o.leiosServeWaiters, connId)
+	o.leiosServeWaitersMu.Unlock()
+	for _, waiter := range waiters {
+		close(waiter.ch)
+	}
 }
 
 func TestRetryableLeiosEndorserBlocksPreferNewestOccurrence(t *testing.T) {
@@ -821,12 +836,13 @@ func TestLeiosAnnouncementValidationCapacityDoesNotCountAsPeerMisbehavior(
 			lcommon.Blake2b256{},
 			0,
 			nil,
+			time.Now(),
 		)
 		require.NoError(t, err)
 		require.NotNil(t, release)
 	}
 	_, _, capacityErr := o.reserveLeiosAnnouncementValidation(
-		"overflow-rb", lcommon.Blake2b256{}, 0, nil,
+		"overflow-rb", lcommon.Blake2b256{}, 0, nil, time.Now(),
 	)
 	require.ErrorIs(t, capacityErr, errLeiosAnnouncementValidationBudget)
 	require.NoError(t, o.handleInvalidLeiosAnnouncement("honest-peer", capacityErr))
@@ -849,12 +865,6 @@ func TestLeiosAnnouncementLocalStateFailuresDoNotPenalizePeer(t *testing.T) {
 		name  string
 		setup func(*fakeLeiosAnnouncementLedger, error)
 	}{
-		{
-			name: "current slot unavailable",
-			setup: func(l *fakeLeiosAnnouncementLedger, err error) {
-				l.currentSlotErr = err
-			},
-		},
 		{
 			name: "slot time unavailable",
 			setup: func(l *fakeLeiosAnnouncementLedger, err error) {
@@ -936,55 +946,202 @@ func TestDeferredLeiosAnnouncementDoesNotPenalizePeer(t *testing.T) {
 	require.ErrorIs(t, o.handleInvalidLeiosAnnouncement("peer-a", invalid), invalid)
 }
 
-func TestAheadOfCurrentSlotLeiosAnnouncementStillPenalizesPeer(t *testing.T) {
+func TestFarFutureLeiosAnnouncementDisconnectsImmediately(t *testing.T) {
 	t.Parallel()
 
+	arrival := time.Now()
 	announcementLedger := &fakeLeiosAnnouncementLedger{
-		currentSlot: 0,
-		slotTime:    time.Now().Add(-time.Minute),
-		staleness:   ledger.LeiosAnnouncementFreshOCIN,
+		slotTime:  arrival.Add(leiosAnnouncementClockSkew + time.Nanosecond),
+		staleness: ledger.LeiosAnnouncementFreshOCIN,
 	}
 	o := newOuroboros(OuroborosConfig{
 		EnableLeios:             true,
 		LeiosAnnouncementLedger: announcementLedger,
 	})
 	raw := testDijkstraAnnouncementHeaderRaw(t)
-	for range leiosInvalidAnnouncementLimit - 1 {
-		err := o.acceptLeiosAnnouncement(raw, "peer-a")
-		require.ErrorContains(t, err, "ahead of current slot")
-		require.NotErrorIs(t, err, errLeiosAnnouncementLocalState)
-		require.NoError(t, o.handleInvalidLeiosAnnouncement("peer-a", err))
-	}
-	err := o.acceptLeiosAnnouncement(raw, "peer-a")
-	require.ErrorContains(t, err, "ahead of current slot")
+	err := o.acceptLeiosAnnouncementAt(raw, "peer-a", true, nil, arrival)
+	require.ErrorIs(t, err, errLeiosAnnouncementExceedsClockSkew)
 	require.ErrorIs(t, o.handleInvalidLeiosAnnouncement("peer-a", err), err)
+	require.Zero(t, announcementLedger.validated)
 }
 
-func TestEarlyWithinLeiosAnnouncementClockSkewDoesNotPenalizePeer(t *testing.T,
-) {
+// The skew bound applies to every copy of a beyond-window header, however the
+// duplicate bookkeeping would otherwise have dispositioned it, and it leaves
+// that bookkeeping untouched.
+func TestFarFutureLeiosAnnouncementIgnoresDuplicateShortcuts(t *testing.T) {
 	t.Parallel()
+
 	raw := testDijkstraAnnouncementHeaderRaw(t)
 	header, err := decodeLeiosAnnouncementHeader(raw)
 	require.NoError(t, err)
-	announcementLedger := &fakeLeiosAnnouncementLedger{
-		currentSlot: header.SlotNumber(),
-		slotTime:    time.Now().Add(leiosAnnouncementClockSkew / 2),
-		staleness:   ledger.LeiosAnnouncementFreshOCIN,
+	ebHash, ebSize, ok := header.LeiosAnnouncement()
+	require.True(t, ok)
+	key := string(header.Hash().Bytes())
+	arrival := time.Now()
+	newFarFuture := func(
+		t *testing.T,
+	) (*Ouroboros, *fakeLeiosAnnouncementLedger) {
+		t.Helper()
+		l := &fakeLeiosAnnouncementLedger{
+			slotTime:  arrival.Add(leiosAnnouncementClockSkew + time.Nanosecond),
+			staleness: ledger.LeiosAnnouncementFreshOCIN,
+		}
+		return newOuroboros(OuroborosConfig{
+			EnableLeios:             true,
+			LeiosAnnouncementLedger: l,
+		}), l
 	}
-	o := newOuroboros(OuroborosConfig{
-		EnableLeios:             true,
-		LeiosAnnouncementLedger: announcementLedger,
+	accept := func(o *Ouroboros) error {
+		return o.acceptLeiosAnnouncementAt(raw, "peer-b", true, nil, arrival)
+	}
+
+	t.Run("in flight", func(t *testing.T) {
+		t.Parallel()
+		o, l := newFarFuture(t)
+		_, release, err := o.reserveLeiosAnnouncementValidation(
+			key, ebHash, ebSize, header.Cbor(), time.Time{},
+		)
+		require.NoError(t, err)
+		defer release()
+		require.ErrorIs(t, accept(o), errLeiosAnnouncementExceedsClockSkew)
+		require.True(t, o.leiosAnnouncementInFlight[key].earliest.IsZero())
+		require.Zero(t, l.validated)
 	})
-	for range leiosInvalidAnnouncementLimit {
-		err := o.acceptLeiosAnnouncement(raw, "peer-a")
-		require.ErrorIs(t, err, errLeiosAnnouncementClockSkew)
-		require.NoError(t, o.handleInvalidLeiosAnnouncement("peer-a", err))
+	t.Run("validation budget full", func(t *testing.T) {
+		t.Parallel()
+		o, l := newFarFuture(t)
+		for i := range leiosMaxAnnouncementValidationInFlight {
+			o.leiosAnnouncementInFlight[fmt.Sprintf("other-%d", i)] =
+				&leiosAnnouncementValidation{}
+		}
+		require.ErrorIs(t, accept(o), errLeiosAnnouncementExceedsClockSkew)
+		require.Zero(t, l.validated)
+	})
+	t.Run("already recorded", func(t *testing.T) {
+		t.Parallel()
+		o, l := newFarFuture(t)
+		o.leiosAnnouncements[key] = leiosAnnouncement{
+			ebHash:    ebHash,
+			ebSize:    ebSize,
+			headerRaw: header.Cbor(),
+		}
+		require.ErrorIs(t, accept(o), errLeiosAnnouncementExceedsClockSkew)
+		require.Zero(t, l.validated)
+	})
+}
+
+func TestNearFutureLeiosAnnouncementWaitsUntilOnset(t *testing.T,
+) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		raw := testDijkstraAnnouncementHeaderRaw(t)
+		arrival := time.Now()
+		wait := leiosAnnouncementClockSkew
+		announcementLedger := &fakeLeiosAnnouncementLedger{
+			slotTime:  arrival.Add(wait),
+			staleness: ledger.LeiosAnnouncementFreshOCIN,
+		}
+		o := newOuroboros(OuroborosConfig{
+			EnableLeios:             true,
+			LeiosAnnouncementLedger: announcementLedger,
+		})
+		require.NoError(t, o.acceptLeiosAnnouncementAt(
+			raw, "peer-a", true, nil, arrival,
+		))
+		require.Equal(t, wait, time.Since(arrival))
+		require.Equal(t, 1, announcementLedger.validated)
+	})
+}
+
+func TestNearFutureLeiosAnnouncementStopsWithConnection(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		raw := testDijkstraAnnouncementHeaderRaw(t)
+		arrival := time.Now()
+		announcementLedger := &fakeLeiosAnnouncementLedger{
+			slotTime:  arrival.Add(leiosAnnouncementClockSkew),
+			staleness: ledger.LeiosAnnouncementFreshOCIN,
+		}
+		o := newOuroboros(OuroborosConfig{
+			EnableLeios:             true,
+			LeiosAnnouncementLedger: announcementLedger,
+		})
+		done := make(chan any)
+		result := make(chan error, 1)
+		go func() {
+			result <- o.acceptLeiosAnnouncementAt(
+				raw, "peer-a", true, done, arrival,
+			)
+		}()
+		// The acceptor is now blocked on the onset timer.
+		synctest.Wait()
+		select {
+		case err := <-result:
+			t.Fatalf("returned before the connection closed: %v", err)
+		default:
+		}
+		close(done)
+		synctest.Wait()
+		err := <-result
+		require.ErrorIs(t, err, errLeiosAnnouncementLocalState)
+		require.Zero(t, time.Since(arrival))
+		require.Zero(t, announcementLedger.validated)
+	})
+}
+
+// A copy of a header another connection is validating still waits for the
+// slot's onset, so the in-flight shortcut cannot authorize it early.
+func TestNearFutureLeiosAnnouncementInFlightCopyWaitsUntilOnset(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		raw := testDijkstraAnnouncementHeaderRaw(t)
+		header, err := decodeLeiosAnnouncementHeader(raw)
+		require.NoError(t, err)
+		ebHash, ebSize, ok := header.LeiosAnnouncement()
+		require.True(t, ok)
+		arrival := time.Now()
+		announcementLedger := &fakeLeiosAnnouncementLedger{
+			slotTime:  arrival.Add(leiosAnnouncementClockSkew),
+			staleness: ledger.LeiosAnnouncementFreshOCIN,
+		}
+		o := newOuroboros(OuroborosConfig{
+			EnableLeios:             true,
+			LeiosAnnouncementLedger: announcementLedger,
+		})
+		_, release, err := o.reserveLeiosAnnouncementValidation(
+			string(header.Hash().Bytes()),
+			ebHash, ebSize, header.Cbor(), time.Time{},
+		)
+		require.NoError(t, err)
+		defer release()
+		err = o.acceptLeiosAnnouncementAt(raw, "peer-b", true, nil, arrival)
+		require.ErrorIs(t, err, errLeiosAnnouncementInFlight)
+		require.Equal(t, leiosAnnouncementClockSkew, time.Since(arrival))
+	})
+}
+
+// When the onset timer and the connection's done channel are both ready the
+// select may pick either; a closed connection must win every time.
+func TestAwaitLeiosAnnouncementOnsetPrefersClosedConnection(t *testing.T) {
+	t.Parallel()
+
+	for range 64 {
+		onset := make(chan time.Time, 1)
+		onset <- time.Now()
+		done := make(chan any)
+		close(done)
+		require.False(t, awaitLeiosAnnouncementOnset(onset, done))
 	}
-	invalid := errors.New("invalid announcement")
-	for range leiosInvalidAnnouncementLimit - 1 {
-		require.NoError(t, o.handleInvalidLeiosAnnouncement("peer-a", invalid))
-	}
-	require.ErrorIs(t, o.handleInvalidLeiosAnnouncement("peer-a", invalid), invalid)
+	onset := make(chan time.Time, 1)
+	onset <- time.Now()
+	require.True(t, awaitLeiosAnnouncementOnset(onset, make(chan any)))
+	onset <- time.Now()
+	require.True(t, awaitLeiosAnnouncementOnset(onset, nil))
 }
 
 // The forge loop rebases endorser-block selection onto the certified closure.
@@ -1516,7 +1673,7 @@ func TestStoreLeiosEndorserBlockRejectsMalformedCompleteBodyBeforePublication(
 				point.Hash,
 			)]) == 1
 		},
-		time.Second,
+		testutil.AsyncWait,
 		"closure waiter to register",
 	)
 
@@ -1527,12 +1684,13 @@ func TestStoreLeiosEndorserBlockRejectsMalformedCompleteBodyBeforePublication(
 		leiosStorePeerOffered,
 	)
 	require.ErrorContains(t, err, "decode endorser tx 0")
-	testutil.RequireNoReceive(
-		t,
-		ready,
-		100*time.Millisecond,
-		"malformed transaction must not signal closure readiness",
-	)
+	// Signalling closure readiness wakes and deregisters every waiter, so a
+	// waiter still registered after the store returned was never signalled.
+	o.leiosMu.RLock()
+	waiters := len(o.leiosClosureWaiters[leiosBlockKey(point.Slot, point.Hash)])
+	o.leiosMu.RUnlock()
+	require.Equal(t, 1, waiters,
+		"malformed transaction must not signal closure readiness")
 	data, ok := o.lookupLeiosEndorserBlock(point.Slot, point.Hash)
 	require.True(t, ok)
 	require.False(t, data.completeTxCache())
@@ -1543,7 +1701,7 @@ func TestStoreLeiosEndorserBlockRejectsMalformedCompleteBodyBeforePublication(
 	require.False(t, testutil.RequireReceive(
 		t,
 		ready,
-		time.Second,
+		testutil.AsyncWait,
 		"closure waiter cancellation",
 	))
 	_, err = o.leiosDatabase().GetLeiosEBTxs(point.Hash, point.Slot)
@@ -2035,7 +2193,7 @@ func TestWaitForLeiosEndorserClosureReturnsWhenAlreadyCached(t *testing.T) {
 		),
 	)
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.AsyncWait)
 	defer cancel()
 	require.True(t, o.waitForLeiosEndorserClosure(ctx, point.Slot, point.Hash))
 }
@@ -2048,12 +2206,11 @@ func TestWaitForLeiosEndorserClosureWakesOnStore(t *testing.T) {
 	o := newOuroboros(OuroborosConfig{EnableLeios: true})
 	result := make(chan bool, 1)
 	go func() {
-		ctx, cancel := context.WithTimeout(
-			context.Background(),
-			2*time.Second,
+		result <- o.waitForLeiosEndorserClosure(
+			t.Context(),
+			point.Slot,
+			point.Hash,
 		)
-		defer cancel()
-		result <- o.waitForLeiosEndorserClosure(ctx, point.Slot, point.Hash)
 	}()
 
 	// Register the waiter before storing so the store exercises the
@@ -2067,7 +2224,7 @@ func TestWaitForLeiosEndorserClosureWakesOnStore(t *testing.T) {
 				o.leiosClosureWaiters[leiosBlockKey(point.Slot, point.Hash)],
 			) > 0
 		},
-		2*time.Second,
+		testutil.AsyncWait,
 		"closure waiter to register",
 	)
 
@@ -2086,7 +2243,7 @@ func TestWaitForLeiosEndorserClosureWakesOnStore(t *testing.T) {
 		testutil.RequireReceive(
 			t,
 			result,
-			3*time.Second,
+			testutil.AsyncWait,
 			"closure wait to resolve after store",
 		),
 	)
@@ -2131,13 +2288,27 @@ func TestValidateLeiosEndorserBlockForHeaderWaitsForRemoteBody(t *testing.T) {
 	header, err := gdijkstra.NewDijkstraBlockHeaderFromCbor(headerRaw)
 	require.NoError(t, err)
 
-	validationLedger := &fakeLeiosAnnouncementLedger{}
+	validationStarted := make(chan struct{})
+	finishValidation := make(chan struct{})
+	releaseValidation := sync.OnceFunc(func() { close(finishValidation) })
+	validationLedger := &fakeLeiosAnnouncementLedger{
+		txValidationFunc: func(ctx context.Context, _ gledger.BlockHeader) error {
+			close(validationStarted)
+			select {
+			case <-finishValidation:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		},
+	}
 	o := newOuroboros(OuroborosConfig{
 		EnableLeios:             true,
 		LeiosAnnouncementLedger: validationLedger,
 		LeiosTxFetchTailBudget:  time.Second,
 	})
 	defer func() { require.NoError(t, o.Close()) }()
+	defer releaseValidation()
 	votes := &fakeLeiosVoteHandler{}
 	o.leiosVotes = votes
 	require.NoError(t, o.storeLeiosEndorserBlock(
@@ -2162,25 +2333,38 @@ func TestValidateLeiosEndorserBlockForHeaderWaitsForRemoteBody(t *testing.T) {
 			point.Slot,
 			point.Hash,
 		)]) == 1
-	}, time.Second, "header validation to wait for the remote transaction body")
+	}, testutil.AsyncWait, "header validation to wait for the remote transaction body")
 	require.NoError(t, o.storeLeiosEndorserBlock(
 		point,
 		blockRaw,
 		[]cbor.RawMessage{txRaw},
 		leiosStorePeerOffered,
 	))
+	testutil.RequireReceive(
+		t, validationStarted, testutil.AsyncWait, "endorser validation is pending",
+	)
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	err = o.ValidateAvailableLeiosEndorserBlockForHeader(
+		ctx, header, ledger.LeiosEndorserBlockBasisHash(header),
+	)
+	require.ErrorContains(t, err, "endorser validation is pending")
+	releaseValidation()
 	require.NoError(t, testutil.RequireReceive(
 		t,
 		result,
-		time.Second,
+		testutil.AsyncWait,
 		"remote endorser validation",
 	))
 	require.Equal(t, 1, validationLedger.txValidated)
+	require.NoError(t, o.ValidateAvailableLeiosEndorserBlockForHeader(
+		t.Context(), header, ledger.LeiosEndorserBlockBasisHash(header),
+	))
 	require.Eventually(t, func() bool {
 		votes.mu.Lock()
 		defer votes.mu.Unlock()
 		return len(votes.ebs) == 1
-	}, time.Second, time.Millisecond)
+	}, testutil.AsyncWait, time.Millisecond)
 }
 
 func TestValidateLeiosEndorserBlockForHeaderKeepsCallerValidationBudget(
@@ -2206,23 +2390,23 @@ func TestValidateLeiosEndorserBlockForHeaderKeepsCallerValidationBudget(
 	header, err := gdijkstra.NewDijkstraBlockHeaderFromCbor(headerRaw)
 	require.NoError(t, err)
 
-	const tailBudget = 20 * time.Millisecond
+	// The caller's context has no deadline, so a deadline here can only be
+	// the tail budget that bounds the closure wait.
 	validationLedger := &fakeLeiosAnnouncementLedger{
 		txValidationFunc: func(ctx context.Context, _ gledger.BlockHeader) error {
-			timer := time.NewTimer(2 * tailBudget)
-			defer timer.Stop()
-			select {
-			case <-timer.C:
-				return nil
-			case <-ctx.Done():
-				return ctx.Err()
+			if deadline, ok := ctx.Deadline(); ok {
+				return fmt.Errorf(
+					"validation inherited the tail-budget deadline %v",
+					deadline,
+				)
 			}
+			return ctx.Err()
 		},
 	}
 	o := newOuroboros(OuroborosConfig{
 		EnableLeios:             true,
 		LeiosAnnouncementLedger: validationLedger,
-		LeiosTxFetchTailBudget:  tailBudget,
+		LeiosTxFetchTailBudget:  testutil.AsyncWait,
 	})
 	defer func() { require.NoError(t, o.Close()) }()
 	require.NoError(t, o.storeLeiosEndorserBlock(
@@ -2405,7 +2589,7 @@ func TestValidateLeiosEndorserBlockForHeaderBindsBodyArrivingAfterWait(
 		defer o.leiosMu.RUnlock()
 		return len(o.leiosClosureWaiters[key]) == 1 &&
 			len(o.leiosSelectedHeaders[key]) == 1
-	}, time.Second, "selected header authority and closure waiter")
+	}, testutil.AsyncWait, "selected header authority and closure waiter")
 	require.NoError(t, o.storeLeiosEndorserBlock(
 		point,
 		blockRaw,
@@ -2415,7 +2599,7 @@ func TestValidateLeiosEndorserBlockForHeaderBindsBodyArrivingAfterWait(
 	require.NoError(t, testutil.RequireReceive(
 		t,
 		result,
-		time.Second,
+		testutil.AsyncWait,
 		"late complete body validation",
 	))
 	require.Equal(t, 1, validationLedger.txValidated)
@@ -2423,7 +2607,7 @@ func TestValidateLeiosEndorserBlockForHeaderBindsBodyArrivingAfterWait(
 		votes.mu.Lock()
 		defer votes.mu.Unlock()
 		return len(votes.ebs) == 1
-	}, time.Second, time.Millisecond)
+	}, testutil.AsyncWait, time.Millisecond)
 	o.leiosMu.RLock()
 	require.Empty(t, o.leiosSelectedHeaders[key])
 	o.leiosMu.RUnlock()
@@ -2529,6 +2713,180 @@ func TestValidateLeiosEndorserBlockForHeaderMissingBodyFailsClosed(t *testing.T,
 	require.Zero(t, waiters)
 }
 
+func TestValidateAvailableLeiosEndorserBlockForHeaderDoesNotWait(t *testing.T) {
+	t.Parallel()
+	point, blockRaw := testLeiosEndorserBlockRaw(t, 76)
+	headerRaw := testDijkstraAnnouncementHeaderRawFor(
+		t,
+		point.Slot,
+		testEbHash(point),
+		uint64(len(blockRaw)),
+	)
+	header, err := gdijkstra.NewDijkstraBlockHeaderFromCbor(headerRaw)
+	require.NoError(t, err)
+	validationLedger := &fakeLeiosAnnouncementLedger{}
+	o := newOuroboros(OuroborosConfig{
+		EnableLeios:             true,
+		LeiosAnnouncementLedger: validationLedger,
+		LeiosTxFetchTailBudget:  time.Minute,
+	})
+	defer func() { require.NoError(t, o.Close()) }()
+	require.NoError(t, o.storeLeiosEndorserBlock(
+		point, blockRaw, nil, leiosStorePeerOffered,
+	))
+
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	err = o.ValidateAvailableLeiosEndorserBlockForHeader(
+		ctx, header, ledger.LeiosEndorserBlockBasisHash(header),
+	)
+	require.ErrorContains(t, err, "closure not yet available")
+	require.Zero(t, validationLedger.txValidated)
+}
+
+func TestValidateAvailableLeiosEndorserBlockForHeaderDefersVerdict(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name          string
+		cachedStatus  uint8
+		validationErr error
+	}{
+		{name: "unknown", cachedStatus: leiosEBValidationUnknown},
+		{
+			name:          "valid for another basis",
+			cachedStatus:  leiosEBValidationValid,
+			validationErr: ledger.ErrInvalidLeiosEndorserBlockTransactions,
+		},
+		{
+			name:         "invalid for another basis",
+			cachedStatus: leiosEBValidationInvalid,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			key, data := testLeiosValidationEntry(t, 77, 0)
+			header, err := gdijkstra.NewDijkstraBlockHeaderFromCbor(
+				data.announcementHeaderRaw,
+			)
+			require.NoError(t, err)
+			basis := ledger.LeiosEndorserBlockBasisHash(header)
+			// The apply callback has the selected header even when the
+			// lookup has no peer announcement bound to its cached bytes.
+			data.announcementHeaderRaw = nil
+			data.insertedAt = time.Now()
+			data.semanticValidationStatus = tc.cachedStatus
+			otherBasis := lcommon.Blake2b256Hash([]byte("other basis"))
+			data.semanticValidationParent = otherBasis.Bytes()
+
+			validated := make(chan lcommon.Blake2b256, 1)
+			validationLedger := &fakeLeiosAnnouncementLedger{
+				txValidationFunc: func(
+					_ context.Context, header gledger.BlockHeader,
+				) error {
+					validated <- header.Hash()
+					return tc.validationErr
+				},
+			}
+			o := newOuroboros(OuroborosConfig{
+				EnableLeios:             true,
+				LeiosAnnouncementLedger: validationLedger,
+				LeiosTxFetchTailBudget:  time.Minute,
+			})
+			defer func() { require.NoError(t, o.Close()) }()
+			o.leiosEndorserBlocks[key] = data
+
+			err = o.ValidateAvailableLeiosEndorserBlockForHeader(
+				t.Context(), header, basis,
+			)
+			require.ErrorContains(t, err, "validation not yet available")
+			require.Equal(t, header.Hash(), testutil.RequireReceive(
+				t, validated, testutil.AsyncWait, "background validation of selected header",
+			))
+			o.leiosValidationWG.Wait()
+
+			err = o.ValidateAvailableLeiosEndorserBlockForHeader(
+				t.Context(), header, basis,
+			)
+			if tc.validationErr != nil {
+				require.ErrorIs(t, err, tc.validationErr)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, 1, validationLedger.txValidated)
+		})
+	}
+}
+
+func TestValidateAvailableLeiosEndorserBlockForHeaderKeepsSelectedBasis(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	key, data := testLeiosValidationEntry(t, 77, 0)
+	data.insertedAt = time.Now()
+	oldHeaderRaw := data.announcementHeaderRaw
+	var headerItems, headerBody []cbor.RawMessage
+	_, err := cbor.Decode(oldHeaderRaw, &headerItems)
+	require.NoError(t, err)
+	_, err = cbor.Decode(headerItems[0], &headerBody)
+	require.NoError(t, err)
+	headerBody[2] = mustCbor(t, lcommon.Blake2b256Hash([]byte("selected parent")))
+	headerItems[0] = mustCbor(t, headerBody)
+	header, err := gdijkstra.NewDijkstraBlockHeaderFromCbor(
+		mustCbor(t, headerItems),
+	)
+	require.NoError(t, err)
+	basis := ledger.LeiosEndorserBlockBasisHash(header)
+
+	release := make(chan struct{})
+	releaseWorkers := sync.OnceFunc(func() { close(release) })
+	selectedValidated := make(chan lcommon.Blake2b256, 1)
+	validationLedger := &concurrentLeiosValidationLedger{
+		validate: func(headerToCheck gledger.BlockHeader) error {
+			if headerToCheck.Hash() == header.Hash() {
+				selectedValidated <- headerToCheck.Hash()
+				return nil
+			}
+			<-release
+			return nil
+		},
+	}
+	o := newOuroboros(OuroborosConfig{
+		EnableLeios:             true,
+		LeiosAnnouncementLedger: validationLedger,
+		LeiosTxFetchTailBudget:  time.Minute,
+	})
+	defer func() { require.NoError(t, o.Close()) }()
+	defer releaseWorkers()
+	otherKey, other := testLeiosValidationEntry(t, 78, 1)
+	o.leiosEndorserBlocks[key] = data
+	o.leiosEndorserBlocks[otherKey] = other
+	o.scheduleLeiosEndorserBlockValidation(data.point, data)
+	o.scheduleLeiosEndorserBlockValidation(other.point, other)
+	require.Len(t, o.leiosValidationSlots, cap(o.leiosValidationSlots))
+
+	err = o.ValidateAvailableLeiosEndorserBlockForHeader(
+		t.Context(), header, basis,
+	)
+	require.ErrorContains(t, err, "validation not yet available")
+	require.Empty(t, selectedValidated, "both workers are still busy")
+	releaseWorkers()
+	o.leiosValidationWG.Wait()
+	require.Equal(t, header.Hash(), testutil.RequireReceive(
+		t, selectedValidated, testutil.AsyncWait, "deferred selected-basis validation",
+	))
+	require.NoError(t, o.ValidateAvailableLeiosEndorserBlockForHeader(
+		t.Context(), header, basis,
+	))
+	o.leiosMu.RLock()
+	current := o.leiosEndorserBlocks[key]
+	o.leiosMu.RUnlock()
+	require.Equal(t, oldHeaderRaw, current.announcementHeaderRaw)
+}
+
 func TestValidateLeiosEndorserBlockBindingRejectsNilHeader(t *testing.T) {
 	t.Parallel()
 
@@ -2579,7 +2937,7 @@ func TestValidateLeiosEndorserBlockForHeaderZeroBudgetFailsImmediately(
 	err = testutil.RequireReceive(
 		t,
 		result,
-		time.Second,
+		testutil.AsyncWait,
 		"zero-budget endorser validation",
 	)
 	require.ErrorContains(t, err, "tail retry disabled")
@@ -2754,7 +3112,7 @@ func TestWrappedLeiosAnnouncementUsesBareHeaderForSemanticValidation(
 		testutil.RequireReceive(
 			t,
 			validatedHeader,
-			time.Second,
+			testutil.AsyncWait,
 			"semantic validation of the accepted wrapped announcement",
 		),
 	)
@@ -3006,7 +3364,7 @@ func TestValidateLeiosEndorserBlockForHeaderRevalidatesDistinctParent(
 		testutil.RequireReceive(
 			t,
 			result,
-			time.Second,
+			testutil.AsyncWait,
 			"distinct-parent validation to supersede pending work",
 		),
 		rejectedParent,
@@ -3020,7 +3378,7 @@ func TestValidateLeiosEndorserBlockForHeaderRevalidatesDistinctParent(
 	testutil.RequireReceive(
 		t,
 		otherParentDone,
-		time.Second,
+		testutil.AsyncWait,
 		"superseded parent completion cleanup",
 	)
 	require.Equal(t, 2, validationLedger.txValidated)
@@ -3100,7 +3458,7 @@ func TestScheduleLeiosEndorserBlockValidationUsesCurrentHeaderBasis(
 	testutil.RequireReceive(
 		t,
 		validationStarted,
-		time.Second,
+		testutil.AsyncWait,
 		"semantic validation start",
 	)
 	o.leiosMu.RLock()

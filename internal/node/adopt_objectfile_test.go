@@ -215,22 +215,10 @@ func TestAdoptIntoObjectStorageVerifiesBeforePublishing(t *testing.T) {
 	remote := &dirObjects{dir: t.TempDir()}
 	db := newObjectAdoptDB(t, remote)
 
-	_, err := adopt(t, ctx, db, dir, digests, func(cfg *AdoptChunksConfig) {
-		cfg.MoveFile = func(src, dst string) error {
-			if err := moveChunkFile(src, dst); err != nil {
-				return err
-			}
-			if filepath.Base(dst) != "00001.chunk" {
-				return nil
-			}
-			data, err := os.ReadFile(dst)
-			if err != nil {
-				return err
-			}
-			data[len(data)-40] ^= 0xFF
-			return os.WriteFile(dst, data, 0o600)
-		}
-	})
+	interruptAdoptMove(t, ctx, db, dir, digests, nil)
+	require.Empty(t, remote.written())
+	substituteTransferredChunk(t, db)
+	_, err := adopt(t, ctx, db, dir, digests, nil)
 	require.ErrorIs(t, err, immutable.ErrDigestMismatch)
 	for _, name := range remote.written() {
 		num, ok := immutable.ParseFileName(name)
@@ -254,14 +242,14 @@ func TestAdoptIntoObjectStorageUnpublishesUncommittedChunk(t *testing.T) {
 	db := newObjectAdoptDB(t, remote)
 	failure := errors.New("injected failure before commit")
 
-	_, err := adopt(t, ctx, db, dir, digests, func(cfg *AdoptChunksConfig) {
-		cfg.BeforeCommit = func(chunk uint64) error {
-			if chunk == 1 {
-				return failure
-			}
-			return nil
+	stop := observeAdoptTipWrites(db, func(chunk uint64) error {
+		if chunk == 1 {
+			return failure
 		}
+		return nil
 	})
+	_, err := adopt(t, ctx, db, dir, digests, nil)
+	stop()
 	require.ErrorIs(t, err, failure)
 	require.Contains(t, remote.written(), "00001.chunk")
 	requireRemoteChunk(t, remote, digests, 0, true)

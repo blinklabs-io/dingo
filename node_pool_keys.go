@@ -422,7 +422,7 @@ func (ks *poolKeySource) startKESAgentServeKey(
 	// hanging it.
 	//nolint:contextcheck // ks.n.ctx is the node's lifecycle context; startup itself is bounded here
 	ctx, cancel := context.WithTimeout(
-		ks.n.blockProducerContext(),
+		ks.n.ctx,
 		kesagent.DefaultHelloTimeout*2,
 	)
 	defer cancel()
@@ -447,7 +447,7 @@ func (ks *poolKeySource) startKESAgentServeKey(
 
 	(*ks.client) = client
 	//nolint:contextcheck // background loop is bound to the node's lifecycle, not this call
-	runCtx, runCancel := context.WithCancel(ks.n.blockProducerContext()) //nolint:gosec // G118: kept in *ks.cancel; closeKESAgentClient calls it
+	runCtx, runCancel := context.WithCancel(ks.n.ctx) //nolint:gosec // G118: kept in *ks.cancel; closeKESAgentClient calls it
 	(*ks.cancel) = runCancel
 	go func() {
 		if err := client.Run(runCtx, loopInstall); err != nil &&

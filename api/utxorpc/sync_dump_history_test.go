@@ -42,6 +42,12 @@ func (f *fakeDumpHistoryIter) Next(
 	return r, nil
 }
 
+// noBlockTimestamp stands in for the slot-time conversion where a test reads
+// only the page shape.
+func noBlockTimestamp(uint64, []byte) (uint64, error) {
+	return 0, nil
+}
+
 func loadTestChainBlocks(t *testing.T, n int) []models.Block {
 	t.Helper()
 	blocks, err := testfixtures.GenerateConwayChainWithTransactions(n)
@@ -90,22 +96,26 @@ func TestCollectDumpHistoryPage_FullPageHasNextToken(t *testing.T) {
 		}
 	}
 	ctx := context.Background()
-	out, last, hasMore, err := collectDumpHistoryPage(
+	out, next, err := collectDumpHistoryPage(
+		wireV1Alpha,
 		ctx,
 		&fakeDumpHistoryIter{queue: queue},
 		2,
 		DefaultMaxHistoryItems,
 		DefaultMaxHistoryBytes,
+		noBlockTimestamp,
 	)
 	require.NoError(t, err)
 	require.Len(t, out, 2)
-	require.NotNil(t, last)
-	require.True(t, hasMore)
-	require.Equal(t, blocks[1].Slot, last.Slot)
-	ref := syncBlockRefFromModel(*last)
-	require.Equal(t, blocks[1].Slot, ref.GetSlot())
-	require.Equal(t, blocks[1].Hash, ref.GetHash())
-	require.Equal(t, blocks[1].Number, ref.GetHeight())
+	// The token names the first block of the next page.
+	require.NotNil(t, next)
+	require.Equal(t, blocks[2].Slot, next.Slot)
+	u := NewUtxorpc(UtxorpcConfig{LedgerState: &followTipTimestampLedger{}})
+	ref, err := u.syncBlockRefFromModel(*next)
+	require.NoError(t, err)
+	require.Equal(t, blocks[2].Slot, ref.GetSlot())
+	require.Equal(t, blocks[2].Hash, ref.GetHash())
+	require.Equal(t, blocks[2].Number, ref.GetHeight())
 }
 
 func TestCollectDumpHistoryPage_PartialPageNoNextToken(t *testing.T) {
@@ -121,17 +131,18 @@ func TestCollectDumpHistoryPage_PartialPageNoNextToken(t *testing.T) {
 		}
 	}
 	ctx := context.Background()
-	out, last, hasMore, err := collectDumpHistoryPage(
+	out, next, err := collectDumpHistoryPage(
+		wireV1Alpha,
 		ctx,
 		&fakeDumpHistoryIter{queue: queue},
 		10,
 		DefaultMaxHistoryItems,
 		DefaultMaxHistoryBytes,
+		noBlockTimestamp,
 	)
 	require.NoError(t, err)
 	require.Len(t, out, 2)
-	require.NotNil(t, last)
-	require.False(t, hasMore)
+	require.Nil(t, next)
 }
 
 func TestEffectiveDumpHistoryMaxItems(t *testing.T) {
@@ -152,17 +163,18 @@ func TestCollectDumpHistoryPage_MaxAllowedZeroReturnsEmpty(t *testing.T) {
 		},
 	}
 	ctx := context.Background()
-	out, last, hasMore, err := collectDumpHistoryPage(
+	out, next, err := collectDumpHistoryPage(
+		wireV1Alpha,
 		ctx,
 		&fakeDumpHistoryIter{queue: queue},
 		0,
 		0,
 		DefaultMaxHistoryBytes,
+		noBlockTimestamp,
 	)
 	require.NoError(t, err)
 	require.Empty(t, out)
-	require.Nil(t, last)
-	require.False(t, hasMore)
+	require.Nil(t, next)
 }
 
 func TestCollectDumpHistoryPage_OmittedMaxItemsUsesMaxAllowed(t *testing.T) {
@@ -175,20 +187,26 @@ func TestCollectDumpHistoryPage_OmittedMaxItemsUsesMaxAllowed(t *testing.T) {
 		},
 	}
 	ctx := context.Background()
-	out, last, hasMore, err := collectDumpHistoryPage(
+	out, next, err := collectDumpHistoryPage(
+		wireV1Alpha,
 		ctx,
 		&fakeDumpHistoryIter{queue: queue},
 		0,
 		DefaultMaxHistoryItems,
 		DefaultMaxHistoryBytes,
+		noBlockTimestamp,
 	)
 	require.NoError(t, err)
 	require.Len(t, out, 1)
-	require.NotNil(t, last)
-	require.False(t, hasMore)
+	require.Nil(t, next)
 }
 
-func TestCollectDumpHistoryPage_SkipsRollback(t *testing.T) {
+// TestCollectDumpHistoryPage_RollbackBeforeFirstBlockFailsThePage pins that a
+// rollback marker seen before the first block is not skipped: the iterator
+// resumes after the rollback point, below the block the request started at.
+func TestCollectDumpHistoryPage_RollbackBeforeFirstBlockFailsThePage(
+	t *testing.T,
+) {
 	t.Parallel()
 	blocks := loadTestChainBlocks(t, 2)
 	queue := []*chain.ChainIteratorResult{
@@ -205,17 +223,67 @@ func TestCollectDumpHistoryPage_SkipsRollback(t *testing.T) {
 			Block: blocks[1],
 		},
 	}
-	ctx := context.Background()
-	out, _, hasMore, err := collectDumpHistoryPage(
-		ctx,
+	out, next, err := collectDumpHistoryPage(
+		wireV1Alpha,
+		context.Background(),
 		&fakeDumpHistoryIter{queue: queue},
 		2,
 		DefaultMaxHistoryItems,
 		DefaultMaxHistoryBytes,
+		noBlockTimestamp,
+	)
+	require.ErrorIs(t, err, errDumpHistoryRolledBack)
+	require.Empty(t, out)
+	require.Nil(t, next)
+}
+
+// TestCollectDumpHistoryPageConsistent_RestartsAfterRollbackBeforeFirstBlock
+// pins that a rollback below the start block, delivered before any block, makes
+// the page start again from a fresh iterator: the page never begins with the
+// block after the rollback point.
+func TestCollectDumpHistoryPageConsistent_RestartsAfterRollbackBeforeFirstBlock(
+	t *testing.T,
+) {
+	t.Parallel()
+	blocks := loadTestChainBlocks(t, 3)
+	// blocks[0] sits below the start block blocks[1].
+	abandoned := &fakeDumpHistoryIter{queue: []*chain.ChainIteratorResult{
+		{
+			Point:    ocommon.NewPoint(blocks[0].Slot-1, []byte{0x01}),
+			Rollback: true,
+		},
+		{Block: blocks[0]},
+	}}
+	fromStart := &fakeDumpHistoryIter{queue: []*chain.ChainIteratorResult{
+		{Block: blocks[1]},
+		{Block: blocks[2]},
+	}}
+	iters := []dumpHistoryIterator{abandoned, fromStart}
+	opened, released := 0, 0
+	out, next, err := collectDumpHistoryPageConsistent(
+		context.Background(),
+		func() (dumpHistoryIterator, func(), error) {
+			iter := iters[opened]
+			opened++
+			return iter, func() { released++ }, nil
+		},
+		wireV1Alpha,
+		2,
+		DefaultMaxHistoryItems,
+		DefaultMaxHistoryBytes,
+		noBlockTimestamp,
 	)
 	require.NoError(t, err)
+	require.Nil(t, next)
 	require.Len(t, out, 2)
-	require.False(t, hasMore)
+	require.Equal(t, 2, opened)
+	require.Equal(t, 2, released)
+	require.Equal(
+		t,
+		blocks[1].Hash,
+		out[0].GetCardano().GetHeader().GetHash(),
+		"the page starts at the start block",
+	)
 }
 
 func TestSyncBlockRefFromModel_CopiesHash(t *testing.T) {
@@ -225,8 +293,92 @@ func TestSyncBlockRefFromModel_CopiesHash(t *testing.T) {
 		Hash:   []byte{1, 2, 3},
 		Number: 9,
 	}
-	ref := syncBlockRefFromModel(b)
+	u := NewUtxorpc(UtxorpcConfig{LedgerState: &followTipTimestampLedger{}})
+	ref, err := u.syncBlockRefFromModel(b)
+	require.NoError(t, err)
 	b.Hash[0] = 0xff
 	require.NotEmpty(t, ref.GetHash())
 	require.Equal(t, byte(1), ref.GetHash()[0])
+}
+
+// TestCollectDumpHistoryPage_RollbackAfterBlocksFailsThePage pins that a
+// rollback seen once the page holds a block is not skipped: the held blocks
+// may belong to the abandoned fork.
+func TestCollectDumpHistoryPage_RollbackAfterBlocksFailsThePage(t *testing.T) {
+	t.Parallel()
+	blocks := loadTestChainBlocks(t, 3)
+	rollback := &chain.ChainIteratorResult{
+		Point:    ocommon.NewPoint(blocks[0].Slot, blocks[0].Hash),
+		Rollback: true,
+	}
+	queue := []*chain.ChainIteratorResult{
+		{Block: blocks[0]},
+		rollback,
+		{Block: blocks[1]},
+	}
+	for name, maxItems := range map[string]uint32{
+		"while filling the page":       2,
+		"while peeking the next token": 1,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			out, next, err := collectDumpHistoryPage(
+				wireV1Alpha,
+				context.Background(),
+				&fakeDumpHistoryIter{queue: queue},
+				maxItems,
+				DefaultMaxHistoryItems,
+				DefaultMaxHistoryBytes,
+				noBlockTimestamp,
+			)
+			require.ErrorIs(t, err, errDumpHistoryRolledBack)
+			require.Empty(t, out)
+			require.Nil(t, next)
+		})
+	}
+}
+
+// TestCollectDumpHistoryPageConsistent_RestartsAfterRollback pins that a page
+// interrupted by a rollback is rebuilt from a fresh iterator, so the response
+// holds only blocks of the chain that survived and every iterator is
+// released.
+func TestCollectDumpHistoryPageConsistent_RestartsAfterRollback(t *testing.T) {
+	t.Parallel()
+	blocks := loadTestChainBlocks(t, 3)
+	abandoned := &fakeDumpHistoryIter{queue: []*chain.ChainIteratorResult{
+		{Block: blocks[0]},
+		{
+			Point:    ocommon.NewPoint(blocks[0].Slot, blocks[0].Hash),
+			Rollback: true,
+		},
+		{Block: blocks[1]},
+	}}
+	surviving := &fakeDumpHistoryIter{queue: []*chain.ChainIteratorResult{
+		{Block: blocks[2]},
+	}}
+	iters := []dumpHistoryIterator{abandoned, surviving}
+	opened, released := 0, 0
+	out, next, err := collectDumpHistoryPageConsistent(
+		context.Background(),
+		func() (dumpHistoryIterator, func(), error) {
+			iter := iters[opened]
+			opened++
+			return iter, func() { released++ }, nil
+		},
+		wireV1Alpha,
+		2,
+		DefaultMaxHistoryItems,
+		DefaultMaxHistoryBytes,
+		noBlockTimestamp,
+	)
+	require.NoError(t, err)
+	require.Nil(t, next)
+	require.Len(t, out, 1)
+	require.Equal(t, 2, opened)
+	require.Equal(t, 2, released)
+	require.Equal(
+		t,
+		blocks[2].Hash,
+		out[0].GetCardano().GetHeader().GetHash(),
+	)
 }

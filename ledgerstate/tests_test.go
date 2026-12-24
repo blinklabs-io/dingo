@@ -101,8 +101,7 @@ func TestImportSeedsAdaPotsForTheImportedEpoch(t *testing.T) {
 	db, err := dbtest.NewDatabase(t, &database.Config{DataDir: ""})
 	require.NoError(t, err)
 
-	state, err := ParseSnapshot(testdataLedgerSnapshot)
-	require.NoError(t, err)
+	state := loadDevnetLedgerSnapshot(t)
 	require.NotNil(t, state.Tip)
 
 	cfg := ImportConfig{
@@ -249,8 +248,7 @@ func TestImportRejectsSnapshotWhoseFeesDoNotReconcile(t *testing.T) {
 func TestSnapshotCarriesBlocksMadeForBothEpochs(t *testing.T) {
 	t.Parallel()
 
-	state, err := ParseSnapshot(testdataLedgerSnapshot)
-	require.NoError(t, err)
+	state := loadDevnetLedgerSnapshot(t)
 	require.Equal(t, uint64(4), state.Epoch)
 
 	require.Len(t, state.BlocksPrev, 2)
@@ -367,8 +365,7 @@ func TestImportBlocksMadePersistsBothEpochs(t *testing.T) {
 	db, err := dbtest.NewDatabase(t, &database.Config{DataDir: ""})
 	require.NoError(t, err)
 
-	state, err := ParseSnapshot(testdataLedgerSnapshot)
-	require.NoError(t, err)
+	state := loadDevnetLedgerSnapshot(t)
 	require.NotNil(t, state.Tip)
 
 	cfg := importTargetForTest(t, ImportConfig{Database: db, State: state})
@@ -1476,16 +1473,16 @@ func TestImportedProposalDepositContributesToDRepVotingPower(t *testing.T) {
 	imported, err := ledgerDBFor(t, db).GetGovernanceProposal(context.Background(), proposalTxHash, 0, nil)
 	require.NoError(t, err)
 	assert.Equal(t, uint64(100), imported.Deposit)
-	state, err := governance.LoadDRepVotingState(
-		context.Background(),
-		ledgerDBFor(t, db),
-		nil,
-		500,
-		false,
+	tally, err := governance.TallyProposal(
+		t.Context(),
+		&governance.TallyContext{
+			DB:           ledgerDBFor(t, db),
+			CurrentEpoch: 500,
+		},
+		imported,
 	)
 	require.NoError(t, err)
-	ref := models.StakeCredentialRef{Tag: 0, Key: drepCredential}
-	assert.Equal(t, uint64(100), state.Powers[ref.MapKey()])
+	assert.Equal(t, uint64(100), tally.DRepTotalStake)
 }
 
 // TestImportGovStateRejectsMismatchWithNonCommitteeRsEnacted keeps the

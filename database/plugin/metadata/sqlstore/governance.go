@@ -759,65 +759,105 @@ func (s *Store) DeleteGovernanceVotesForDrep(
 	err := s.withWriteTransaction(
 		txn,
 		func(db queryer, ctx context.Context) error {
-			slot, err := checkedInt64(deletedSlot)
-			if err != nil {
-				return err
-			}
-			currentEpochValue, err := checkedInt64(epoch)
-			if err != nil {
-				return err
-			}
-			// The journal records the deletion so a read at an earlier slot
-			// stays correct once a later cast clears deleted_slot.
-			if _, err := db.ExecContext(ctx, `-- name: InsertGovernanceVoteTombstones :exec
-INSERT INTO governance_vote_history (
-    vote_id, transition_slot, vote, anchor_url, anchor_hash, deleted
-)
-SELECT id, ?, vote, anchor_url, anchor_hash, true
-FROM governance_vote
-WHERE voter_type = ? AND voter_credential_tag = ?
-  AND voter_credential = ? AND deleted_slot IS NULL
-  AND proposal_id IN (
-      SELECT id FROM governance_proposal
-      WHERE expires_epoch >= ? AND enacted_epoch IS NULL
-        AND expired_epoch IS NULL AND deleted_slot IS NULL
-  )`,
-				slot,
-				models.VoterTypeDRep,
-				credentialTag,
-				credential,
-				currentEpochValue,
-			); err != nil {
-				return err
-			}
-			result, err := db.ExecContext(ctx, `-- name: DeleteGovernanceVotesForDrep :execrows
-UPDATE governance_vote
-SET deleted_slot = ?
-WHERE voter_type = ? AND voter_credential_tag = ?
-  AND voter_credential = ? AND deleted_slot IS NULL
-  AND proposal_id IN (
-      SELECT id FROM governance_proposal
-      WHERE expires_epoch >= ? AND enacted_epoch IS NULL
-        AND expired_epoch IS NULL AND deleted_slot IS NULL
-  )`,
-				slot,
-				models.VoterTypeDRep,
-				credentialTag,
-				credential,
-				currentEpochValue,
+			n, err := deleteActiveVotesOfVoter(
+				ctx, db, models.VoterTypeDRep, &credentialTag, credential,
+				epoch, deletedSlot,
 			)
-			if err != nil {
-				return err
+			affected = n
+			return err
+		},
+	)
+	return affected, err
+}
+
+// DeleteGovernanceVotesForPools soft-deletes the votes of the given stake
+// pools on proposals active in epoch.
+func (s *Store) DeleteGovernanceVotesForPools(
+	poolKeyHashes [][]byte,
+	epoch uint64,
+	deletedSlot uint64,
+	txn types.Txn,
+) (int, error) {
+	var affected int
+	err := s.withWriteTransaction(
+		txn,
+		func(db queryer, ctx context.Context) error {
+			for _, pool := range poolKeyHashes {
+				n, err := deleteActiveVotesOfVoter(
+					ctx, db, models.VoterTypeSPO, nil, pool,
+					epoch, deletedSlot,
+				)
+				if err != nil {
+					return err
+				}
+				affected += n
 			}
-			rows, err := result.RowsAffected()
-			if err != nil {
-				return err
-			}
-			affected = int(rows)
 			return nil
 		},
 	)
 	return affected, err
+}
+
+// deleteActiveVotesOfVoter soft-deletes one voter's live votes on the
+// proposals still open at epoch. A nil credentialTag matches any tag: a pool
+// is identified by its key hash alone.
+func deleteActiveVotesOfVoter(
+	ctx context.Context,
+	db queryer,
+	voterType uint8,
+	credentialTag *uint8,
+	credential []byte,
+	epoch uint64,
+	deletedSlot uint64,
+) (int, error) {
+	slot, err := checkedInt64(deletedSlot)
+	if err != nil {
+		return 0, err
+	}
+	currentEpochValue, err := checkedInt64(epoch)
+	if err != nil {
+		return 0, err
+	}
+	tagFilter := ""
+	args := []any{voterType}
+	if credentialTag != nil {
+		tagFilter = " AND voter_credential_tag = ?"
+		args = append(args, *credentialTag)
+	}
+	args = append(args, credential, currentEpochValue)
+	where := `
+WHERE voter_type = ?` + tagFilter + `
+  AND voter_credential = ? AND deleted_slot IS NULL
+  AND proposal_id IN (
+      SELECT id FROM governance_proposal
+      WHERE expires_epoch >= ? AND enacted_epoch IS NULL
+        AND expired_epoch IS NULL AND deleted_slot IS NULL
+  )`
+	// The journal records the deletion so a read at an earlier slot
+	// stays correct once a later cast clears deleted_slot.
+	if _, err := db.ExecContext(ctx, `-- name: InsertGovernanceVoteTombstones :exec
+INSERT INTO governance_vote_history (
+    vote_id, transition_slot, vote, anchor_url, anchor_hash, deleted
+)
+SELECT id, ?, vote, anchor_url, anchor_hash, true
+FROM governance_vote`+where,
+		append([]any{slot}, args...)...,
+	); err != nil {
+		return 0, err
+	}
+	result, err := db.ExecContext(ctx, `-- name: DeleteGovernanceVotesForVoter :execrows
+UPDATE governance_vote
+SET deleted_slot = ?`+where,
+		append([]any{slot}, args...)...,
+	)
+	if err != nil {
+		return 0, err
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	return int(rows), nil
 }
 
 func (s *Store) DeleteGovernanceProposalsAfterSlot(
@@ -1420,10 +1460,19 @@ func (s *Store) LatestCommitteeResignations(
 	if err != nil {
 		return nil, err
 	}
+	// The anchor is read from the same row as the slot: a set loading these
+	// rows keeps no other copy of it.
 	rows, err := db.QueryContext(ctx, `
-SELECT cold_credential_tag, cold_credential, MAX(added_slot)
-FROM resign_committee_cold
-GROUP BY cold_credential_tag, cold_credential`)
+SELECT r.cold_credential_tag, r.cold_credential, r.added_slot,
+       r.anchor_url, r.anchor_hash
+FROM resign_committee_cold r
+WHERE r.id = (
+    SELECT r2.id FROM resign_committee_cold r2
+    WHERE r2.cold_credential_tag = r.cold_credential_tag
+      AND r2.cold_credential = r.cold_credential
+    ORDER BY r2.added_slot DESC, r2.id DESC
+    LIMIT 1
+)`)
 	if err != nil {
 		return nil, err
 	}
@@ -1431,10 +1480,16 @@ GROUP BY cold_credential_tag, cold_credential`)
 	ret := []*models.ResignCommitteeCold{}
 	for rows.Next() {
 		var r models.ResignCommitteeCold
+		var url sql.NullString
 		if err := rows.Scan(
 			&r.ColdCredentialTag, &r.ColdCredential, &r.AddedSlot,
+			&url, &r.AnchorHash,
 		); err != nil {
 			return nil, err
+		}
+		r.AnchorURL = url.String
+		if len(r.AnchorHash) == 0 {
+			r.AnchorHash = nil
 		}
 		ret = append(ret, &r)
 	}

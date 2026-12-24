@@ -22,6 +22,7 @@ import (
 	"time"
 
 	ouroborosPkg "github.com/blinklabs-io/dingo/ouroboros"
+	"github.com/blinklabs-io/dingo/peergov"
 	"github.com/blinklabs-io/dingo/plugin"
 )
 
@@ -129,12 +130,52 @@ func (n *Node) configuredShutdownTimeout() time.Duration {
 	return 30 * time.Second
 }
 
-var closeOuroborosInstance = func(ouro *ouroborosPkg.Ouroboros) error {
-	return ouro.Close()
+// peerGovernorShutdownShare is the part of the remaining shutdown deadline
+// that stopping the peer governor may use: the governor waits for its workers
+// until its context is done, and the stops after it, the IndexerDB writer
+// among them, share the same deadline. A drain that never finishes would
+// otherwise leave them none, and a storage stop that cannot confirm leaves the
+// database open.
+const peerGovernorShutdownShare = 2
+
+// stopPeerGovernor stops pg, waiting for its workers for at most
+// 1/peerGovernorShutdownShare of what remains of ctx's deadline. A wait that
+// runs out leaves a worker running, and governor workers read ledger state, so
+// that failure is marked errStorageDrainUnconfirmed.
+func stopPeerGovernor(ctx context.Context, pg *peergov.PeerGovernor) error {
+	return stopPeerGovernorWith(ctx, pg.Stop)
 }
 
-var closeOuroborosForShutdown = func(ouro *ouroborosPkg.Ouroboros) error {
-	err := closeOuroborosInstance(ouro)
+func stopPeerGovernorWith(
+	ctx context.Context,
+	stop func(context.Context) error,
+) error {
+	stopCtx, cancel := peerGovernorStopContext(ctx)
+	defer cancel()
+	err := stop(stopCtx)
+	if err != nil && stopCtx.Err() != nil {
+		return errors.Join(errStorageDrainUnconfirmed, err)
+	}
+	return err
+}
+
+// peerGovernorStopContext derives the context the peer governor's Stop waits
+// on. Without a deadline there is nothing to apportion.
+func peerGovernorStopContext(
+	ctx context.Context,
+) (context.Context, context.CancelFunc) {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(
+		ctx,
+		max(time.Until(deadline), 0)/peerGovernorShutdownShare,
+	)
+}
+
+func closeOuroborosForShutdown(ouro *ouroborosPkg.Ouroboros) error {
+	err := ouro.Close()
 	if errors.Is(err, ouroborosPkg.ErrLeiosPersistDrainUnconfirmed) {
 		return errors.Join(errStorageDrainUnconfirmed, err)
 	}
@@ -164,9 +205,9 @@ var closeOuroborosForShutdown = func(ouro *ouroborosPkg.Ouroboros) error {
 // storage must equally stop before phase 3 closes it here, and a component
 // added to one list cannot then be missed by the other. None of them depends
 // on n.chainSelector or n.peerGov still running, and quiesce already stops
-// them before n.peerGov. n.chainSelector.Stop and n.peerGov.Stop(ctx) stay
-// direct calls after this list (chainSelector.Stop only cancels and does not
-// wait; peerGov.Stop already honors ctx).
+// them before n.peerGov. n.chainSelector.Stop and the peer governor's stop
+// stay direct calls after this list (chainSelector.Stop only cancels and does
+// not wait; the governor's wait is bounded by stopPeerGovernor).
 func (n *Node) shutdownPhase1ComponentStops() []namedStop {
 	return append([]namedStop{
 		{
@@ -183,13 +224,6 @@ func (n *Node) shutdownPhase1ComponentStops() []namedStop {
 		},
 	}, n.quiesceComponentStops()...)
 }
-
-// componentStopsForShutdownPhase1 is (*Node).shutdownPhase1ComponentStops,
-// indirected through a variable so a shutdown-level test can inject a stop
-// that blocks until released -- the same seam componentStopsForQuiesce uses,
-// and for the same reason: none of these components can be made to block
-// from outside the package.
-var componentStopsForShutdownPhase1 = (*Node).shutdownPhase1ComponentStops
 
 func (n *Node) shutdown() error {
 	shutdownTimeout := n.configuredShutdownTimeout()
@@ -266,13 +300,22 @@ func (n *Node) shutdown() error {
 	// a goroutine using ledger state or the database failed to finish; phase 3
 	// then skips closing both.
 	storageDrainConfirmed := true
-	for _, cs := range componentStopsForShutdownPhase1(n) {
+	historyExpiryDrainConfirmed := true
+	for _, cs := range n.shutdownPhase1ComponentStops() {
 		if cs.name == "block producer credentials" && !storageDrainConfirmed {
+			continue
+		}
+		if cs.name == "storage feature backfill" &&
+			!historyExpiryDrainConfirmed {
 			continue
 		}
 		if stopErr := stopWithDeadline(
 			max(time.Until(deadline), 0), cs.name, cs.stop,
 		); stopErr != nil {
+			if cs.name == "history expiry" &&
+				errors.Is(stopErr, errStorageDrainUnconfirmed) {
+				historyExpiryDrainConfirmed = false
+			}
 			if errors.Is(stopErr, errStorageDrainUnconfirmed) {
 				storageDrainConfirmed = false
 			}
@@ -285,7 +328,10 @@ func (n *Node) shutdown() error {
 	}
 
 	if n.peerGov != nil {
-		if stopErr := n.peerGov.Stop(ctx); stopErr != nil {
+		if stopErr := stopPeerGovernor(ctx, n.peerGov); stopErr != nil {
+			if errors.Is(stopErr, errStorageDrainUnconfirmed) {
+				storageDrainConfirmed = false
+			}
 			err = errors.Join(
 				err,
 				fmt.Errorf("peer governor shutdown: %w", stopErr),
@@ -342,18 +388,12 @@ func (n *Node) shutdown() error {
 				fmt.Errorf("block promotion shutdown: %w", stopErr))
 		}
 	}
-	if n.historyExpiry != nil {
-		if stopErr := n.historyExpiry.Stop(ctx); stopErr != nil {
-			err = errors.Join(
-				err,
-				fmt.Errorf("history expiry shutdown: %w", stopErr))
-		}
-	}
 
 	// API providers are stopped before consumers and stateful dependencies.
 	if n.pluginHost != nil {
 		for _, capability := range []plugin.Capability{
 			plugin.CapabilityAPIMcp,
+			plugin.CapabilityAPIOgmios,
 			plugin.CapabilityAPIUtxorpc,
 			plugin.CapabilityAPIMesh,
 			plugin.CapabilityAPIKupo,
@@ -415,7 +455,6 @@ func (n *Node) shutdown() error {
 		}
 		err = errors.Join(err, stopErr)
 	}
-
 	n.config.logger.Info(
 		"shutdown phase 1 complete",
 		"elapsed", time.Since(shutdownStart).Round(time.Millisecond),
@@ -569,6 +608,15 @@ func (n *Node) shutdown() error {
 				"skipping indexer database close because a storage user drain was not confirmed",
 			)
 		} else if closeErr := n.closeIndexerDatabase(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}
+	if n.datumIndexDB != nil {
+		if !storageDrainConfirmed {
+			n.config.logger.Error(
+				"skipping datum index close because a storage user drain was not confirmed",
+			)
+		} else if closeErr := n.closeStorageFeatureStores(); closeErr != nil {
 			err = errors.Join(err, closeErr)
 		}
 	}

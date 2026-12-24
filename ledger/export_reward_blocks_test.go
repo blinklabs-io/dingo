@@ -67,6 +67,9 @@ type RewardBlocksScenario struct {
 	// Inputs are the reward snapshot inputs of epoch as the ledger's
 	// LedgerDB answers.
 	Inputs func(epoch uint64) RewardInputsAnswer
+	// StakeSpans reports whether the set holds the stake inputs of epoch as
+	// spans.
+	StakeSpans func(epoch uint64) bool
 	// AddSetStake adds a live output of amount, held by the stake
 	// credential key, to the set alone, which the harness created in the
 	// metadata store only.
@@ -416,6 +419,15 @@ func NewRewardBlocksScenarioForTest(
 			a.Stakes, a.Err = ldb.GetRewardStakeInputs(epoch, nil)
 			return normalizeInputs(a)
 		},
+		StakeSpans: func(epoch uint64) bool {
+			set, ok := h.ls.config.UtxoSet.(interface {
+				RewardStakeSpans(uint64, *uint64) (bool, error)
+			})
+			require.True(t, ok, "the set reports how it holds stake inputs")
+			spans, err := set.RewardStakeSpans(epoch, nil)
+			require.NoError(t, err)
+			return spans
+		},
 		AddSetStake: func(key []byte, amount uint64) {
 			a, err := lcommon.NewAddressFromParts(
 				lcommon.AddressTypeKeyKey, lcommon.AddressNetworkTestnet,
@@ -453,6 +465,7 @@ func NewRewardBlocksScenarioForTest(
 				replayBoundaryNewEpoch,
 				replayBoundaryEndedEra*uint64(replayBoundaryLength),
 				replayBoundaryNewEpoch*uint64(replayBoundaryLength),
+				h.ls.rewardInputVersion(),
 			)
 			return err
 		},

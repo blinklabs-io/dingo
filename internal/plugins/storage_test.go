@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/leiosdb"
@@ -92,23 +93,31 @@ func openIndexerPair(
 	return runtime, indexer, deps, dataDir
 }
 
-func TestOpenIndexerDatabaseIsASeparateAPIStoreOverTheSharedBlobs(t *testing.T) {
+func TestOpenIndexerDatabaseIsASeparateAPIStoreOverTheSharedBlobs(
+	t *testing.T,
+) {
 	t.Parallel()
 	runtime, indexer, _, dataDir := openIndexerPair(t, nil)
 
 	require.Equal(t, "core", runtime.Database.StorageMode())
 	require.Equal(t, "api", indexer.StorageMode())
-	require.FileExists(t, filepath.Join(dataDir, IndexerDirName, "metadata.sqlite"))
+	require.FileExists(
+		t,
+		filepath.Join(dataDir, IndexerDirName, "metadata.sqlite"),
+	)
 
 	// The indexer sees the ledger's blocks through the shared blob store.
 	require.NoError(t, runtime.Database.BlockCreate(models.Block{
 		Slot: 7, Hash: bytes.Repeat([]byte{7}, 32), Number: 1, Type: 1,
 		Cbor: []byte{0x80},
 	}, nil))
-	blk, err := database.BlockByHash(t.Context(), indexer, bytes.Repeat([]byte{7}, 32))
+	blk, err := database.BlockByHash(
+		t.Context(),
+		indexer,
+		bytes.Repeat([]byte{7}, 32),
+	)
 	require.NoError(t, err)
 	require.Equal(t, uint64(7), blk.Slot)
-
 }
 
 func TestOpenIndexerDatabaseRegistersMetricsUnderTheIndexerRole(t *testing.T) {
@@ -130,16 +139,28 @@ func TestOpenIndexerDatabaseRegistersMetricsUnderTheIndexerRole(t *testing.T) {
 				}
 			}
 			if role == IndexerMetricsRole {
-				require.True(t, strings.HasPrefix(f.GetName(), IndexerMetricsPrefix),
-					"%s carries the indexer role without the indexer prefix", f.GetName())
+				require.True(
+					t,
+					strings.HasPrefix(f.GetName(), IndexerMetricsPrefix),
+					"%s carries the indexer role without the indexer prefix",
+					f.GetName(),
+				)
 			} else {
 				ledgerSeries++
 				require.False(t, strings.HasPrefix(f.GetName(), IndexerMetricsPrefix))
 			}
 		}
 	}
-	require.NotZero(t, indexerSeries, "the indexer's metrics carry the role label")
-	require.NotZero(t, ledgerSeries, "the ledger database's metrics stay unlabelled")
+	require.NotZero(
+		t,
+		indexerSeries,
+		"the indexer's metrics carry the role label",
+	)
+	require.NotZero(
+		t,
+		ledgerSeries,
+		"the ledger database's metrics stay unlabelled",
+	)
 }
 
 func TestIndexerMetadataSelection(t *testing.T) {
@@ -154,7 +175,15 @@ func TestIndexerMetadataSelection(t *testing.T) {
 		"the consensus store's directory override must not be inherited")
 	_, dir, err = IndexerMetadataSelection(base, "")
 	require.NoError(t, err)
-	require.Empty(t, dir, "an ephemeral IndexerDB must not create a relative directory")
+	require.Empty(
+		t,
+		dir,
+		"an ephemeral IndexerDB must not create a relative directory",
+	)
+	base.IndexerProfile = "datum_index"
+	_, dir, err = IndexerMetadataSelection(base, "/data")
+	require.NoError(t, err)
+	require.Equal(t, filepath.Join("/data", IndexerDirName, "datum_index"), dir)
 
 	pg := StorageSelections{Metadata: plugin.Selection{
 		Provider: "postgres", Config: map[string]any{"dsn": "postgres://a/ledger"},
@@ -162,6 +191,11 @@ func TestIndexerMetadataSelection(t *testing.T) {
 	_, _, err = IndexerMetadataSelection(pg, "/data")
 	require.ErrorContains(t, err, "its own namespace",
 		"a server store without the consensus namespace would share its tables")
+	pg.IndexerProfile = "datum_index"
+	sel, _, err = IndexerMetadataSelection(pg, "/data")
+	require.NoError(t, err)
+	require.Equal(t, "postgres://a/ledger", sel.Config["dsn"])
+	pg.IndexerProfile = ""
 	pg.IndexerDB = true
 	sel, _, err = IndexerMetadataSelection(pg, "/data")
 	require.NoError(t, err)
@@ -178,6 +212,84 @@ func TestConfiguredStorageSelectionsSelectsTheConsensusNamespace(t *testing.T) {
 	require.False(t, ConfiguredStorageSelections(cfg).IndexerDB)
 	cfg.ServerCoreNamespace = true
 	require.True(t, ConfiguredStorageSelections(cfg).IndexerDB)
+}
+
+func TestOpenIndexerProfileUsesDedicatedSQLiteDirectory(t *testing.T) {
+	t.Parallel()
+	dataDir := t.TempDir()
+	deps := StorageDependencies{DataDir: dataDir, StorageMode: "core"}
+	selections := localStorageSelections()
+	runtime, err := OpenDatabase(
+		t.Context(),
+		&database.Config{DataDir: dataDir, IndexerLayout: "shared"},
+		selections,
+		deps,
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, runtime.Close(context.WithoutCancel(t.Context())))
+	})
+
+	profileSelections := selections
+	profileSelections.IndexerProfile = "datum_index"
+	indexer, err := OpenIndexerDatabase(
+		t.Context(),
+		runtime.Host,
+		runtime.Database,
+		&database.Config{DataDir: dataDir, IndexerLayout: "shared"},
+		profileSelections,
+		deps,
+	)
+	require.NoError(t, err)
+	lastIndex := uint64(3)
+	require.NoError(t, indexer.Metadata().SetBackfillCheckpoint(
+		&models.BackfillCheckpoint{
+			Phase: "datum_index/v1", LastIndexID: &lastIndex,
+			LastSlot: 7, StartedAt: time.Now(), UpdatedAt: time.Now(),
+		},
+		nil,
+	))
+	require.NoError(t, indexer.Metadata().SetSyncState(
+		"storage_feature/datum_index/v1/floor", "7", nil,
+	))
+	require.NoError(t, indexer.Close())
+	profilePath := filepath.Join(
+		dataDir,
+		IndexerDirName,
+		"datum_index",
+		"metadata.sqlite",
+	)
+	require.FileExists(t, profilePath)
+	raw, err := sql.Open("sqlite", "file:"+profilePath+"?mode=ro")
+	require.NoError(t, err)
+	defer raw.Close()
+	rows, err := raw.QueryContext(t.Context(), `
+SELECT name FROM sqlite_master
+WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
+ORDER BY name`)
+	require.NoError(t, err)
+	defer rows.Close()
+	var tables []string
+	for rows.Next() {
+		var name string
+		require.NoError(t, rows.Scan(&name))
+		tables = append(tables, name)
+	}
+	require.NoError(t, rows.Err())
+	require.Equal(t, []string{
+		"backfill_checkpoint",
+		"datum",
+		"datum_occurrence",
+		"node_settings",
+		"node_settings_gate",
+		"schema_migrations",
+		"sync_state",
+	}, tables)
+	require.NoFileExists(t, filepath.Join(
+		dataDir,
+		IndexerDirName,
+		"metadata.sqlite",
+	))
 }
 
 // Opening an API IndexerDB over a pending address-history rebuild reads a
@@ -227,16 +339,6 @@ func TestOpenIndexerDatabaseRebuildReadsClosureThroughConsensusLeiosStore(
 	require.NoError(t, err)
 	var ebHashArr [32]byte
 	copy(ebHashArr[:], ebHash)
-	blobTxn := indexer.BlobTxn(true)
-	require.NoError(t, blobTxn.Do(func(txn *database.Txn) error {
-		return indexer.Blob().SetTx(
-			txn.Blob(), txHash, database.EncodeTxOffset(&database.CborOffset{
-				BlockSlot:  ebSlot,
-				BlockHash:  ebHashArr,
-				ByteLength: uint32(len(body)), //nolint:gosec // small test body
-			}),
-		)
-	}))
 	require.NoError(t, indexer.Close())
 
 	// Leave the legacy rebuild pending for the next open.
@@ -251,6 +353,15 @@ INSERT INTO "transaction" (hash, block_hash, slot, type, block_index, valid)
 VALUES (?, ?, ?, 0, 0, TRUE)`, txHash, rbHash, int64(rbSlot))
 	require.NoError(t, err)
 	id, err := result.LastInsertId()
+	require.NoError(t, err)
+	// The transaction's entry is a column of its row.
+	_, err = raw.ExecContext(t.Context(), `
+UPDATE applied_transaction SET cbor_offset = ? WHERE tx_id = ?`,
+		database.EncodeTxOffset(&database.CborOffset{
+			BlockSlot:  ebSlot,
+			BlockHash:  ebHashArr,
+			ByteLength: uint32(len(body)), //nolint:gosec // small test body
+		}), id)
 	require.NoError(t, err)
 	_, err = raw.ExecContext(t.Context(), `
 INSERT INTO address_transaction_rebuild_source (transaction_id) VALUES (?)`, id)

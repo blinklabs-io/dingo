@@ -86,8 +86,9 @@ type classicPParamVote struct {
 //     maxTxSize + maxBlockHeaderSize below maxBlockBodySize.
 //
 // submissionEpochStart is the first slot of the submission epoch; proposals
-// stored with an earlier slot are the carried-over ones. currentPParams are
-// the submission epoch's parameters.
+// stored with an earlier slot are the carried-over ones, which rows must hold
+// translated to the submission epoch's era (classicHeldRows). currentPParams
+// are the submission epoch's parameters.
 func selectClassicPParamUpdate(
 	rows []models.PParamUpdate,
 	enactEpoch uint64,
@@ -100,49 +101,17 @@ func selectClassicPParamUpdate(
 		return nil, nil
 	}
 	submissionEpoch := enactEpoch - 1
-	proposals := make([]models.PParamUpdate, 0, len(rows))
-	for i := range rows {
-		if rows[i].Epoch == submissionEpoch {
-			proposals = append(proposals, rows[i])
-		}
-	}
-	if len(proposals) == 0 {
-		return nil, nil
-	}
-	// Newest first, so the first proposal seen for a genesis key is its vote.
-	slices.SortStableFunc(proposals, func(a, b models.PParamUpdate) int {
-		if c := cmp.Compare(b.AddedSlot, a.AddedSlot); c != 0 {
-			return c
-		}
-		return cmp.Compare(b.ID, a.ID)
-	})
-
-	keepCarriedOver, err := classicCarriedOverProposalsFollow(
-		proposals,
-		submissionEpochStart,
-		currentPParams,
-		decodeFunc,
+	accepted, err := ClassicProposals(
+		rows, submissionEpoch, submissionEpochStart, currentPParams, decodeFunc,
 	)
 	if err != nil {
 		return nil, err
 	}
 
-	voted := make(map[string]struct{})
 	votes := make(map[string]*classicPParamVote)
-	for i := range proposals {
-		if !keepCarriedOver && proposals[i].AddedSlot < submissionEpochStart {
-			continue
-		}
-		genesis := string(proposals[i].GenesisHash)
-		if _, ok := voted[genesis]; ok {
-			continue
-		}
-		update, decodeErr := decodeFunc(proposals[i].Cbor)
-		if classicProposalRefused(currentPParams, update, decodeErr) {
-			continue
-		}
-		voted[genesis] = struct{}{}
-		identity := "raw:" + string(proposals[i].Cbor)
+	for i := range accepted {
+		update, decodeErr := accepted[i].update, accepted[i].decodeErr
+		identity := "raw:" + string(accepted[i].Cbor)
 		if decodeErr == nil {
 			if encoded, encodeErr := classicPParamUpdateIdentity(
 				update,
@@ -181,6 +150,86 @@ func selectClassicPParamUpdate(
 		update: agreed.update,
 		votes:  agreed.votes,
 	}, nil
+}
+
+// ClassicProposal is one genesis key's protocol parameter update proposal as
+// the ledger's proposal set holds it.
+type ClassicProposal struct {
+	// GenesisHash is the proposing genesis key hash.
+	GenesisHash []byte
+	// Cbor is the update as the row stores it.
+	Cbor []byte
+
+	update    any
+	decodeErr error
+}
+
+// ClassicProposals returns the proposals the Shelley update system holds for
+// targetEpoch from the stored rows, newest first, one per genesis key. As the
+// reference's proposal map does, each key keeps its latest proposal. A
+// proposal the reference would have refused is not held, and proposals made
+// before epochStart, which the boundary into the epoch carried over, are held
+// only if every one of them has a protocol version that can follow
+// currentPParams. The rows' IDs give their order within a slot. Rows of other
+// target epochs are ignored. Pass epochStart 0 for an epoch whose boundary
+// has not been crossed.
+func ClassicProposals(
+	rows []models.PParamUpdate,
+	targetEpoch uint64,
+	epochStart uint64,
+	currentPParams lcommon.ProtocolParameters,
+	decodeFunc func([]byte) (any, error),
+) ([]ClassicProposal, error) {
+	proposals := make([]models.PParamUpdate, 0, len(rows))
+	for i := range rows {
+		if rows[i].Epoch == targetEpoch {
+			proposals = append(proposals, rows[i])
+		}
+	}
+	if len(proposals) == 0 {
+		return nil, nil
+	}
+	// Newest first, so the first proposal seen for a genesis key is its vote.
+	slices.SortStableFunc(proposals, func(a, b models.PParamUpdate) int {
+		if c := cmp.Compare(b.AddedSlot, a.AddedSlot); c != 0 {
+			return c
+		}
+		return cmp.Compare(b.ID, a.ID)
+	})
+
+	keepCarriedOver, err := classicCarriedOverProposalsFollow(
+		proposals,
+		epochStart,
+		currentPParams,
+		decodeFunc,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	held := make(map[string]struct{})
+	out := make([]ClassicProposal, 0, len(proposals))
+	for i := range proposals {
+		if !keepCarriedOver && proposals[i].AddedSlot < epochStart {
+			continue
+		}
+		genesis := string(proposals[i].GenesisHash)
+		if _, ok := held[genesis]; ok {
+			continue
+		}
+		update, decodeErr := decodeFunc(proposals[i].Cbor)
+		if classicProposalRefused(currentPParams, update, decodeErr) {
+			continue
+		}
+		held[genesis] = struct{}{}
+		out = append(out, ClassicProposal{
+			GenesisHash: proposals[i].GenesisHash,
+			Cbor:        proposals[i].Cbor,
+			update:      update,
+			decodeErr:   decodeErr,
+		})
+	}
+	return out, nil
 }
 
 // classicCarriedOverProposalsFollow reports whether the proposals made before
@@ -368,19 +417,24 @@ func classicUpdateBlockSizes(update any) (*uint, *uint, *uint, bool) {
 	return nil, nil, nil, false
 }
 
-// classicSubmissionEpochStart returns the first slot of the epoch whose
-// proposals are enacted at the boundary into enactEpoch. The start only tells
-// carried-over proposals from proposals made during that epoch, and only a
-// protocol version update can make a carried-over proposal illegal, so the
-// epoch record is read only when a proposal for the epoch carries one.
-// Otherwise it returns 0, which classifies every proposal as current.
-func (d *Database) classicSubmissionEpochStart(
+// classicHeldRows returns the first slot of the epoch whose proposals are
+// enacted at the boundary into enactEpoch, and the rows as the update system
+// holds them in that epoch: a proposal for the epoch made before it began, in
+// an earlier era, translated to the epoch's era (TranslateClassicUpdate). The
+// start only tells carried-over proposals from proposals made during the
+// epoch, and only a protocol version update can make a carried-over proposal
+// illegal, so the epoch records are read only when a proposal for the epoch
+// carries one, carries coinsPerUTxOWord (key 17), which the translation into
+// Babbage converts, or does not decode, as one carrying a field its era
+// removed does not. Otherwise it returns 0,
+// which classifies every proposal as current, and rows as given.
+func (d *Database) classicHeldRows(
 	rows []models.PParamUpdate,
 	enactEpoch uint64,
 	decodeFunc func([]byte) (any, error),
 	txn types.Txn,
-) (uint64, error) {
-	return classicSubmissionEpochStartFrom(
+) (uint64, []models.PParamUpdate, error) {
+	return classicHeldRowsFrom(
 		rows, enactEpoch, decodeFunc,
 		func(epoch uint64) (*models.Epoch, error) {
 			return d.epochRecord(epoch, txn)
@@ -388,48 +442,154 @@ func (d *Database) classicSubmissionEpochStart(
 	)
 }
 
-// classicSubmissionEpochStartFrom is classicSubmissionEpochStart reading the
-// epoch record through getEpoch.
-func classicSubmissionEpochStartFrom(
+// classicHeldRowsFrom is classicHeldRows reading the epoch records through
+// getEpoch. It does not modify rows.
+func classicHeldRowsFrom(
 	rows []models.PParamUpdate,
 	enactEpoch uint64,
 	decodeFunc func([]byte) (any, error),
 	getEpoch func(uint64) (*models.Epoch, error),
-) (uint64, error) {
+) (uint64, []models.PParamUpdate, error) {
 	// Epoch 0 has no previous epoch to carry proposals over from.
 	if enactEpoch <= 1 {
-		return 0, nil
+		return 0, rows, nil
 	}
+	submissionEpoch := enactEpoch - 1
 	versionUpdate := false
+	translated := false
 	for i := range rows {
-		if rows[i].Epoch != enactEpoch-1 {
+		if rows[i].Epoch != submissionEpoch {
 			continue
+		}
+		if classicUpdateHasCoinsPerUTxOWord(rows[i].Cbor) {
+			translated = true
 		}
 		update, err := decodeFunc(rows[i].Cbor)
 		if err != nil {
 			// An undecodable proposal cannot be checked for a version
-			// update, so its classification needs the epoch start.
+			// update, so its classification needs the epoch start, and
+			// it may hold a field its era removed.
 			versionUpdate = true
+			translated = true
 			break
 		}
 		provider, ok := update.(lcommon.ProtocolParameterVersionUpdateProvider)
 		if ok && provider.ProtocolParameterVersionUpdate() != nil {
 			versionUpdate = true
-			break
 		}
 	}
-	if !versionUpdate {
-		return 0, nil
+	if !versionUpdate && !translated {
+		return 0, rows, nil
 	}
-	epoch, err := getEpoch(enactEpoch - 1)
+	epoch, err := classicEpochRecord(getEpoch, submissionEpoch)
 	if err != nil {
-		return 0, fmt.Errorf("get epoch %d: %w", enactEpoch-1, err)
+		return 0, nil, err
+	}
+	carried := slices.ContainsFunc(rows, func(row models.PParamUpdate) bool {
+		return row.Epoch == submissionEpoch && row.AddedSlot < epoch.StartSlot
+	})
+	if !translated || !carried {
+		return epoch.StartSlot, rows, nil
+	}
+	prev, err := classicEpochRecord(getEpoch, submissionEpoch-1)
+	if err != nil {
+		return 0, nil, err
+	}
+	if prev.EraId >= epoch.EraId {
+		return epoch.StartSlot, rows, nil
+	}
+	held := slices.Clone(rows)
+	for i := range held {
+		if held[i].Epoch != submissionEpoch ||
+			held[i].AddedSlot >= epoch.StartSlot {
+			continue
+		}
+		held[i].Cbor, err = TranslateClassicUpdate(
+			held[i].Cbor, prev.EraId, epoch.EraId,
+		)
+		if err != nil {
+			return 0, nil, err
+		}
+	}
+	return epoch.StartSlot, held, nil
+}
+
+// classicEpochRecord reads the record of an epoch that holds or precedes
+// pparam update proposals.
+func classicEpochRecord(
+	getEpoch func(uint64) (*models.Epoch, error),
+	id uint64,
+) (*models.Epoch, error) {
+	epoch, err := getEpoch(id)
+	if err != nil {
+		return nil, fmt.Errorf("get epoch %d: %w", id, err)
 	}
 	if epoch == nil {
-		return 0, fmt.Errorf(
+		return nil, fmt.Errorf(
 			"epoch %d not found for its pparam update proposals",
-			enactEpoch-1,
+			id,
 		)
 	}
-	return epoch.StartSlot, nil
+	return epoch, nil
+}
+
+// classicUpdateFields decodes the CBOR map of a parameter update into its
+// fields, reporting whether raw is such a map.
+func classicUpdateFields(raw []byte) (map[uint64]cbor.RawMessage, bool) {
+	var fields map[uint64]cbor.RawMessage
+	if _, err := cbor.Decode(raw, &fields); err != nil {
+		return nil, false
+	}
+	return fields, true
+}
+
+// classicUpdateHasCoinsPerUTxOWord reports whether the parameter update raw
+// is a map with key 17, the one field the era translation converts rather
+// than removes. A removed field leaves the update undecodable in the new era.
+func classicUpdateHasCoinsPerUTxOWord(raw []byte) bool {
+	fields, ok := classicUpdateFields(raw)
+	if !ok {
+		return false
+	}
+	_, ok = fields[17]
+	return ok
+}
+
+// TranslateClassicUpdate translates the CBOR of a parameter update made in
+// era from to era to, through each era between, as the reference's era
+// translation of the proposals does (upgradePParamsUpdate): Alonzo removes
+// minUTxOValue (key 15); Babbage removes d (key 12) and extraEntropy (key 13)
+// and turns coinsPerUTxOWord into coinsPerUTxOByte (key 17) by integer
+// division by 8. The eras up to Mary keep the update as it is. An update that
+// is not a map is returned as it is, for the era decoder to refuse.
+func TranslateClassicUpdate(raw []byte, from, to uint) ([]byte, error) {
+	if from >= to {
+		return raw, nil
+	}
+	fields, ok := classicUpdateFields(raw)
+	if !ok {
+		return raw, nil
+	}
+	crosses := func(era uint) bool { return from < era && era <= to }
+	if crosses(alonzo.EraIdAlonzo) {
+		delete(fields, 15)
+	}
+	if crosses(babbage.EraIdBabbage) {
+		delete(fields, 12)
+		delete(fields, 13)
+		if word, ok := fields[17]; ok {
+			var perWord uint64
+			if _, err := cbor.Decode(word, &perWord); err != nil {
+				return nil, fmt.Errorf(
+					"translate coinsPerUTxOWord: %w", err,
+				)
+			}
+			perByte, err := cbor.Encode(perWord / 8)
+			if err != nil {
+				return nil, err
+			}
+			fields[17] = perByte
+		}
+	}
+	return cbor.Encode(fields)
 }

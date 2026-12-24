@@ -44,7 +44,7 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
-// An in-memory store must start from the migrated schema: the migration
+// A seeded in-memory fixture starts from the migrated schema: the migration
 // runner's upgrade check reports the schema version it found before running
 // anything, and a store that migrates from scratch reports 0.
 func TestInMemoryStoreStartsFromMigratedSchema(t *testing.T) {
@@ -53,15 +53,16 @@ func TestInMemoryStoreStartsFromMigratedSchema(t *testing.T) {
 	require.NoError(t, err)
 
 	var logs syncBuffer
-	store, _, _, err := openSQLStore(
+	store, writeDB, _, err := openSQLStore(
 		Config{},
 		metadata.ProviderDependencies{
 			Logger: slog.New(slog.NewTextHandler(&logs, nil)),
 		},
 	)
 	require.NoError(t, err)
-	require.NoError(t, store.Start(t.Context()))
 	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	require.NoError(t, seedMigratedMemory(writeDB, ""))
+	require.NoError(t, store.Start(t.Context()))
 
 	var check string
 	for line := range strings.SplitSeq(logs.String(), "\n") {

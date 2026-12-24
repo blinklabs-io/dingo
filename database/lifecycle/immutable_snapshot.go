@@ -25,6 +25,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/immutable"
+	"github.com/blinklabs-io/dingo/internal/fsyncdir"
 )
 
 // ImmutableIndexFileName is the snapshot file that lists the ImmutableDB chunk
@@ -316,7 +317,7 @@ func writeImmutableIndex(
 		return 0, "", fmt.Errorf("create immutable index: %w", err)
 	}
 	_, werr := file.Write(data)
-	serr := syncSnapshotFile(file)
+	serr := file.Sync()
 	cerr := file.Close()
 	if err := errors.Join(werr, serr, cerr); err != nil {
 		return 0, "", fmt.Errorf("write immutable index: %w", err)
@@ -379,7 +380,7 @@ func placeImmutableChunks(
 			)
 		}
 	}
-	return syncDir(target)
+	return fsyncdir.Sync(target)
 }
 
 // syncPlacedFile opens path for writing because Windows flushes a file only

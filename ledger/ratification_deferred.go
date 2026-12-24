@@ -56,7 +56,6 @@ type ratificationJob struct {
 	// rolled back.
 	settled     chan struct{}
 	settledOnce sync.Once
-	applying    bool
 }
 
 func (j *ratificationJob) settle() {
@@ -110,6 +109,18 @@ func (ls *LedgerState) deferBoundaryJob(ctx context.Context,
 			err = ls.pinSetReadsResult(snapshot, false)
 		}
 		ls.ratificationMu.Lock()
+		// A rollback that commits between this boundary's commit and here
+		// removes its record. The check runs under the lock so that a
+		// rollback committing after it finds the published job and drops
+		// it.
+		if ls.ratificationRemoved(jobCtx) {
+			ls.ratificationMu.Unlock()
+			stopClose()
+			cancelJob()
+			snapshot.Release()
+			job.settle()
+			return
+		}
 		if previous := ls.ratificationJob; previous != nil {
 			previous.settle()
 		}
@@ -133,6 +144,17 @@ func (ls *LedgerState) deferBoundaryJob(ctx context.Context,
 		}()
 	})
 	return nil
+}
+
+// ratificationRemoved reports whether the committed state holds no pending
+// ratification record. At the point a boundary publishes its job that means a
+// rollback removed the boundary: the next boundary and the job's own write
+// both come after the job is published.
+func (ls *LedgerState) ratificationRemoved(ctx context.Context) bool {
+	txn := ls.ledgerDB().Begin(ctx, false)
+	defer txn.Release()
+	current, err := loadPendingRatification(ls.ledgerDB(), txn)
+	return err == nil && current == nil
 }
 
 func (ls *LedgerState) runRatificationJob(ctx context.Context,
@@ -172,9 +194,6 @@ func (ls *LedgerState) runRatificationJob(ctx context.Context,
 		)
 		return
 	}
-	if ls.ratificationApplyHook != nil {
-		ls.ratificationApplyHook(job.record.Epoch)
-	}
 	ls.applyRatificationJob(ctx, job)
 }
 
@@ -184,24 +203,41 @@ func (ls *LedgerState) applyRatificationJob(
 	ctx context.Context,
 	job *ratificationJob,
 ) {
-	ls.ratificationMu.Lock()
-	if job.applying || ls.ratificationJob != job || ls.closed.Load() {
-		ls.ratificationMu.Unlock()
-		return
+	for {
+		ls.rewardPrecomputeWriteMu.Lock()
+		done := ls.rewardPrecomputeBoundaryDone
+		if done == nil {
+			break
+		}
+		ls.rewardPrecomputeWriteMu.Unlock()
+		// The boundary can use the published decision in its own writer.
+		select {
+		case <-done:
+		case <-job.settled:
+			return
+		case <-ctx.Done():
+			return
+		case <-ls.closeCh():
+			return
+		}
 	}
-	job.applying = true
-	ls.ratificationMu.Unlock()
-	defer func() {
-		ls.ratificationMu.Lock()
-		job.applying = false
-		ls.ratificationMu.Unlock()
-	}()
-	ls.rewardPrecomputeWriteMu.Lock()
 	defer ls.rewardPrecomputeWriteMu.Unlock()
 	// A rollback in flight may delete the record; the rollback retries this
 	// once it finishes.
-	if ls.rewardInputRollbackActive.Load() != 0 {
+	if ctx.Err() != nil || ls.closed.Load() ||
+		ls.rewardInputRollbackActive.Load() != 0 {
 		return
+	}
+	ls.ratificationMu.Lock()
+	current := ls.ratificationJob == job
+	ls.ratificationMu.Unlock()
+	if !current {
+		return
+	}
+	select {
+	case <-job.settled:
+		return
+	default:
 	}
 	txn := ls.ledgerDB().Begin(ctx, true)
 	err := ls.ledgerDB().Run(txn, func(txn ledgerdb.Txn) error {
@@ -371,23 +407,6 @@ func (ls *LedgerState) EpochBoundaryJobPending() bool {
 	}
 }
 
-// HoldEpochBoundaryJobForTesting publishes an epoch boundary job for epoch
-// that stays pending until release runs, for tests of readers that wait on
-// one. The job has no pending-ratification record in the database.
-func (ls *LedgerState) HoldEpochBoundaryJobForTesting(
-	epoch uint64,
-) (release func()) {
-	job := &ratificationJob{
-		record:  pendingRatificationRecord{Epoch: epoch},
-		decided: make(chan struct{}),
-		settled: make(chan struct{}),
-	}
-	ls.ratificationMu.Lock()
-	ls.ratificationJob = job
-	ls.ratificationMu.Unlock()
-	return job.settle
-}
-
 // discardPendingRatificationAfterSlot drops, once the rollback transaction
 // commits, the job of a pending record whose boundary the rollback removes.
 // The record itself goes with the set's rollback, which journals it at the
@@ -396,15 +415,12 @@ func (ls *LedgerState) discardPendingRatificationAfterSlot(
 	txn ledgerdb.Txn,
 	slot uint64,
 ) {
-	ls.ratificationMu.Lock()
-	job := ls.ratificationJob
-	ls.ratificationMu.Unlock()
-	if job == nil || job.record.BoundarySlot <= slot {
-		return
-	}
+	// The job is read once the rollback commits: a boundary can publish its
+	// job between building this transaction and committing it.
 	txn.AfterCommit(func() {
 		ls.ratificationMu.Lock()
-		if ls.ratificationJob == job {
+		if job := ls.ratificationJob; job != nil &&
+			job.record.BoundarySlot > slot {
 			ls.ratificationJob = nil
 			job.settle()
 		}
@@ -428,7 +444,23 @@ func (ls *LedgerState) retryRatificationApply(ctx context.Context) {
 	if job.err != nil {
 		return
 	}
-	go ls.applyRatificationJob(context.WithoutCancel(ctx), job)
+	// Register before Close can mark the ledger closed and drain the jobs.
+	ls.closeMu.Lock()
+	if ls.closed.Load() {
+		ls.closeMu.Unlock()
+		return
+	}
+	ls.ratificationWG.Add(1)
+	ls.closeMu.Unlock()
+	go func() {
+		defer ls.ratificationWG.Done()
+		retryCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		defer cancel()
+		//nolint:contextcheck // Shutdown cancels the detached rollback retry.
+		stopClose := context.AfterFunc(ls.closeCtx(), cancel)
+		defer stopClose()
+		ls.applyRatificationJob(retryCtx, job)
+	}()
 }
 
 // resumePendingRatification rewinds below a boundary whose RATIFY decision a
@@ -498,7 +530,7 @@ func (ls *LedgerState) resumePendingRatificationIntent(
 }
 
 type deferredBoundarySnapshotHookHolder struct {
-	capture func(ledgerdb.Txn, event.EpochTransitionEvent) error
+	capture func(ledgerdb.Txn, event.EpochTransitionEvent) (bool, error)
 	discard func(uint64)
 	prepare func(ledgerdb.Txn, event.EpochTransitionEvent) (
 		DeferredBoundarySnapshot, error,
@@ -507,12 +539,14 @@ type deferredBoundarySnapshotHookHolder struct {
 
 // SetDeferredEpochBoundarySnapshotHooks installs what a boundary needs to
 // leave mark[NewEpoch] to its background job: capture runs in the boundary
-// transaction at the SNAP point, discard withdraws that capture for a boundary
+// transaction at the SNAP point and reports whether the job builds the
+// snapshot, which it does not when the capture read the stake there itself;
+// discard withdraws that capture for a boundary
 // that finds after SNAP that it must capture the snapshot itself, and prepare
 // builds the snapshot reading only the given transaction. Without them every
 // boundary captures its snapshot itself.
 func (ls *LedgerState) SetDeferredEpochBoundarySnapshotHooks(
-	capture func(ledgerdb.Txn, event.EpochTransitionEvent) error,
+	capture func(ledgerdb.Txn, event.EpochTransitionEvent) (bool, error),
 	discard func(epoch uint64),
 	prepare func(ledgerdb.Txn, event.EpochTransitionEvent) (
 		DeferredBoundarySnapshot, error,
@@ -529,22 +563,29 @@ func (ls *LedgerState) SetDeferredEpochBoundarySnapshotHooks(
 	)
 }
 
-// captureDeferredBoundarySnapshot runs the capture hook at the SNAP point.
+// captureDeferredBoundarySnapshot runs the capture hook at the SNAP point. It
+// reports whether the boundary's background job builds the snapshot.
 func (ls *LedgerState) captureDeferredBoundarySnapshot(
 	txn ledgerdb.Txn,
 	prevEpoch uint64,
 	boundarySlot uint64,
-) error {
+) (bool, error) {
 	h := ls.deferredBoundarySnapshotHook.Load()
 	if h == nil {
-		return errors.New("deferred boundary snapshot hook unset")
+		return false, errors.New("deferred boundary snapshot hook unset")
 	}
-	return h.capture(txn, event.EpochTransitionEvent{
+	dropStaged := ls.markUtxoSetBatch(txn)
+	deferred, err := h.capture(txn, event.EpochTransitionEvent{
 		PreviousEpoch: prevEpoch,
 		NewEpoch:      prevEpoch + 1,
 		BoundarySlot:  boundarySlot,
 		SnapshotSlot:  epochBoundarySnapshotSlot(boundarySlot),
 	})
+	if err != nil {
+		dropStaged()
+		return false, err
+	}
+	return deferred, nil
 }
 
 func (ls *LedgerState) discardDeferredBoundarySnapshot(epoch uint64) {

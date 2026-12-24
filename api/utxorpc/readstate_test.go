@@ -63,6 +63,15 @@ type readStateLedgerStub struct {
 	// tipCalls proves the handler does not sample the live tip when building
 	// the reply; the point must come from the distribution read instead.
 	tipCalls int
+	// slotToTimeErr, when set, fails every slot-to-time conversion.
+	slotToTimeErr error
+}
+
+func (s *readStateLedgerStub) SlotToTime(slot uint64) (time.Time, error) {
+	if s.slotToTimeErr != nil {
+		return time.Time{}, s.slotToTimeErr
+	}
+	return time.Unix(int64(slot), 0), nil
 }
 
 type blockingReadStateLedgerStub struct {
@@ -517,8 +526,33 @@ func TestReadState_LedgerTipComesFromTheDistributionRead(t *testing.T) {
 		tip.GetHeight(),
 		"the height must come from the same read as the point, not the live tip",
 	)
+	assert.Equal(t, uint64(1_000_000), tip.GetTimestamp(),
+		"the stub maps slot 1000 to time.Unix(1000, 0)")
 	assert.Zero(t, stub.tipCalls,
 		"the live tip must not be sampled while building the reply")
+}
+
+// A tip whose slot cannot be converted to a time fails the request rather than
+// reporting a zero timestamp beside a real slot.
+func TestReadState_TipTimestampFailureIsAnError(t *testing.T) {
+	t.Parallel()
+
+	stub := &readStateLedgerStub{
+		dist: &ledger.PoolStakeDistribution{
+			Tip: ochainsync.Tip{
+				Point:       ocommon.NewPoint(1000, []byte{0x0A}),
+				BlockNumber: 42,
+			},
+		},
+		slotToTimeErr: errors.New("slot beyond the known eras"),
+	}
+	srv := newReadStateServer(t, stub)
+
+	_, err := srv.ReadState(
+		context.Background(),
+		stakePoolDistributionRequest(),
+	)
+	require.Error(t, err)
 }
 
 // TestReadState_MissingLedgerStateIsUnavailable covers a server configured with

@@ -39,7 +39,8 @@ import (
 // otherwise infers text for a bare bind parameter in a SELECT list.
 const insertAssetHoldingQuery = `-- name: InsertAssetHolding :exec
 INSERT INTO asset_holding (utxo_id, asset_id, amount)
-SELECT CAST(? AS BIGINT), id, ? FROM asset_identity
+SELECT CAST(? AS BIGINT), id, ?
+FROM asset_identity
 WHERE policy_id = ? AND name = ?
 ON CONFLICT (utxo_id, asset_id) DO NOTHING`
 
@@ -190,7 +191,8 @@ func ensureAssetIdentities(
 
 // flushAssetMintBurn writes queued mint and burn events keyed by transaction
 // and asset id, in key order so they append to the primary key. A transaction
-// that names an asset twice keeps its first event, as the unique key did.
+// that names an asset twice keeps its first event, as the unique key did. It
+// then folds the events' first positions into minted_asset.
 func flushAssetMintBurn(
 	ctx context.Context,
 	db queryer,
@@ -263,7 +265,7 @@ func flushAssetMintBurn(
 			return fmt.Errorf("insert asset_mint_burn rows: %w", err)
 		}
 	}
-	return nil
+	return s.recordMintedAssets(ctx, db, rows, parameterLimit)
 }
 
 // flushAssetHoldings writes queued holdings. It resolves the distinct assets
@@ -350,7 +352,8 @@ func flushAssetHoldings(
 			args = append(args, item.utxo, item.asset, item.amount)
 		}
 		query := "-- name: InsertAssetHoldingBatch :exec\n" +
-			"INSERT INTO asset_holding (utxo_id, asset_id, amount) VALUES " +
+			"INSERT INTO asset_holding\n" +
+			"(utxo_id, asset_id, amount) VALUES " +
 			strings.TrimSuffix(
 				strings.Repeat("(?, ?, ?), ", end-start), ", ",
 			) +

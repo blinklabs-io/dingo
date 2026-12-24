@@ -40,7 +40,7 @@ func holdTestConnId(port int) ouroboros.ConnectionId {
 func TestNetworkIngestHoldTrackerIgnoresLifecycleContention(t *testing.T) {
 	t.Parallel()
 	n := &Node{config: Config{cfg: &internalconfig.Config{}}}
-	n.publishChainsyncState(chainsync.NewState(nil, nil))
+	n.publishChainsyncState(chainsync.NewStateWithConfig(nil, nil, chainsync.DefaultConfig()))
 	before := holdTestConnId(3001)
 	after := holdTestConnId(3002)
 	require.True(t, n.chainsyncState.AddClientConnId(before))
@@ -65,12 +65,12 @@ func TestNetworkIngestHoldTrackerIgnoresLifecycleContention(t *testing.T) {
 func TestNetworkIngestHoldSurvivesChainsyncStateRebuild(t *testing.T) {
 	t.Parallel()
 	n := &Node{config: Config{cfg: &internalconfig.Config{}}}
-	n.publishChainsyncState(chainsync.NewState(nil, nil))
+	n.publishChainsyncState(chainsync.NewStateWithConfig(nil, nil, chainsync.DefaultConfig()))
 	tracker := n.ledgerStateConfig().NetworkIngestHoldTracker
 	tracker.SetNetworkIngestHeld(true)
 
 	n.publishChainsyncState(nil)
-	n.publishChainsyncState(chainsync.NewState(nil, nil))
+	n.publishChainsyncState(chainsync.NewStateWithConfig(nil, nil, chainsync.DefaultConfig()))
 	conn := holdTestConnId(3003)
 	require.True(t, n.chainsyncState.AddClientConnId(conn))
 	assert.True(t, tracker.ConnectionIngestHeld(conn),

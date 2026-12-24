@@ -17,6 +17,7 @@ package leios
 import (
 	"encoding/hex"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/event"
@@ -198,34 +199,29 @@ func TestVoteManagerKeySetWithoutSeatEmitsNothing(t *testing.T) {
 		"the missing seat is counted as not_seated")
 }
 
-// maxRotationVoteWait bounds the real time a rotation test may let a vote
-// timer sleep.
-const maxRotationVoteWait = 5 * time.Second
+func advanceRotationSlot(t *testing.T, slots *fakeSlotProvider, slot uint64) {
+	t.Helper()
+	onset, err := slots.SlotToTime(slot)
+	require.NoError(t, err)
+	time.Sleep(time.Until(onset.Add(time.Second)))
+	slots.setSlot(slot)
+}
 
-// followSlotClock drives the manager's clock from the fake slot provider, so
-// advancing the slot across an epoch moves vote-window time with it instead
-// of making a timer sleep one real second per slot. A timer armed for longer
-// than maxRotationVoteWait fails the test and is not armed.
-func followSlotClock(
+func armRotationAnnouncement(
 	t *testing.T,
 	fixture *managerFixture,
-	slots *fakeSlotProvider,
+	slot uint64,
+	rbHash, ebHash lcommon.Blake2b256,
+	seq uint64,
 ) {
 	t.Helper()
-	fixture.mgr.now = func() time.Time {
-		at, err := slots.SlotToTime(slots.CurrentOrTipSlot())
-		require.NoError(t, err)
-		return at.Add(time.Second)
-	}
-	fixture.mgr.scheduleAfter = func(
-		d time.Duration, f func(),
-	) func() bool {
-		if d > maxRotationVoteWait {
-			t.Errorf("vote timer armed for %s of real time", d)
-			return func() bool { return true }
-		}
-		return time.AfterFunc(d, f).Stop
-	}
+	armAnnouncement(t, fixture, slot, rbHash, ebHash, seq)
+	fixture.mgr.mu.Lock()
+	defer fixture.mgr.mu.Unlock()
+	require.NotContains(
+		t, fixture.mgr.scheduledVotes, rbHash,
+		"the announcement is already inside its voting window",
+	)
 }
 
 func TestVoteManagerKeySetRotationPairFollowsRegisteredKey(t *testing.T) {
@@ -248,7 +244,11 @@ func TestVoteManagerKeySetRotationPairFollowsRegisteredKey(t *testing.T) {
 
 	run := func(t *testing.T, keys ...*VoteSigningKey) *managerFixture {
 		t.Helper()
-		slots := &fakeSlotProvider{slot: firstSlot + 1}
+		slots := &fakeSlotProvider{
+			slot:       firstSlot + 1,
+			originSlot: firstSlot + 1,
+			originTime: time.Now().Add(-time.Second),
+		}
 		fixture := newKeySetFixture(
 			t,
 			slots,
@@ -262,86 +262,97 @@ func TestVoteManagerKeySetRotationPairFollowsRegisteredKey(t *testing.T) {
 			},
 		)
 		require.NoError(t, fixture.mgr.ConfigureVotingKeys(keys))
-		followSlotClock(t, fixture, slots)
 		return fixture
 	}
 
 	t.Run("pair votes in both epochs", func(t *testing.T) {
 		t.Parallel()
-		fixture := run(t, oldKey, newKey)
-		slots := fixture.mgr.slotProvider.(*fakeSlotProvider)
-		subId, emittedCh := fixture.eventBus.Subscribe(VoteEmittedEventType)
-		defer fixture.eventBus.Unsubscribe(VoteEmittedEventType, subId)
 
-		rb1 := lcommon.NewBlake2b256([]byte("rotation-rb-1"))
-		eb1 := lcommon.NewBlake2b256([]byte("rotation-eb-1"))
-		armAnnouncement(t, fixture, firstSlot, rb1, eb1, 1)
-		votes := receiveVotes(t, emittedCh, 1)
-		requireVoteSignedBy(t, oldKey, rb1, votes[seat])
+		synctest.Test(t, func(t *testing.T) {
+			fixture := run(t, oldKey, newKey)
+			slots := fixture.mgr.slotProvider.(*fakeSlotProvider)
+			subId, emittedCh := fixture.eventBus.Subscribe(VoteEmittedEventType)
+			defer fixture.eventBus.Unsubscribe(VoteEmittedEventType, subId)
 
-		slots.setSlot(secondSlot + 1)
-		rb2 := lcommon.NewBlake2b256([]byte("rotation-rb-2"))
-		eb2 := lcommon.NewBlake2b256([]byte("rotation-eb-2"))
-		armAnnouncement(t, fixture, secondSlot, rb2, eb2, 2)
-		votes = receiveVotes(t, emittedCh, 1)
-		requireVoteSignedBy(t, newKey, rb2, votes[seat])
+			rb1 := lcommon.NewBlake2b256([]byte("rotation-rb-1"))
+			eb1 := lcommon.NewBlake2b256([]byte("rotation-eb-1"))
+			armRotationAnnouncement(t, fixture, firstSlot, rb1, eb1, 1)
+			votes := receiveVotes(t, emittedCh, 1)
+			requireVoteSignedBy(t, oldKey, rb1, votes[seat])
+
+			advanceRotationSlot(t, slots, secondSlot+1)
+			rb2 := lcommon.NewBlake2b256([]byte("rotation-rb-2"))
+			eb2 := lcommon.NewBlake2b256([]byte("rotation-eb-2"))
+			armRotationAnnouncement(t, fixture, secondSlot, rb2, eb2, 2)
+			votes = receiveVotes(t, emittedCh, 1)
+			requireVoteSignedBy(t, newKey, rb2, votes[seat])
+		})
 	})
 	t.Run("pair order does not matter", func(t *testing.T) {
 		t.Parallel()
-		fixture := run(t, newKey, oldKey)
-		slots := fixture.mgr.slotProvider.(*fakeSlotProvider)
-		subId, emittedCh := fixture.eventBus.Subscribe(VoteEmittedEventType)
-		defer fixture.eventBus.Unsubscribe(VoteEmittedEventType, subId)
 
-		rb1 := lcommon.NewBlake2b256([]byte("reversed-rb-1"))
-		eb1 := lcommon.NewBlake2b256([]byte("reversed-eb-1"))
-		armAnnouncement(t, fixture, firstSlot, rb1, eb1, 1)
-		votes := receiveVotes(t, emittedCh, 1)
-		requireVoteSignedBy(t, oldKey, rb1, votes[seat])
+		synctest.Test(t, func(t *testing.T) {
+			fixture := run(t, newKey, oldKey)
+			slots := fixture.mgr.slotProvider.(*fakeSlotProvider)
+			subId, emittedCh := fixture.eventBus.Subscribe(VoteEmittedEventType)
+			defer fixture.eventBus.Unsubscribe(VoteEmittedEventType, subId)
 
-		slots.setSlot(secondSlot + 1)
-		rb2 := lcommon.NewBlake2b256([]byte("reversed-rb-2"))
-		eb2 := lcommon.NewBlake2b256([]byte("reversed-eb-2"))
-		armAnnouncement(t, fixture, secondSlot, rb2, eb2, 2)
-		votes = receiveVotes(t, emittedCh, 1)
-		requireVoteSignedBy(t, newKey, rb2, votes[seat])
+			rb1 := lcommon.NewBlake2b256([]byte("reversed-rb-1"))
+			eb1 := lcommon.NewBlake2b256([]byte("reversed-eb-1"))
+			armRotationAnnouncement(t, fixture, firstSlot, rb1, eb1, 1)
+			votes := receiveVotes(t, emittedCh, 1)
+			requireVoteSignedBy(t, oldKey, rb1, votes[seat])
+
+			advanceRotationSlot(t, slots, secondSlot+1)
+			rb2 := lcommon.NewBlake2b256([]byte("reversed-rb-2"))
+			eb2 := lcommon.NewBlake2b256([]byte("reversed-eb-2"))
+			armRotationAnnouncement(t, fixture, secondSlot, rb2, eb2, 2)
+			votes = receiveVotes(t, emittedCh, 1)
+			requireVoteSignedBy(t, newKey, rb2, votes[seat])
+		})
 	})
 	t.Run(
 		"the new key alone waits for the committee snapshot",
 		func(t *testing.T) {
 			t.Parallel()
-			fixture := run(t, newKey)
-			subId, emittedCh := fixture.eventBus.Subscribe(VoteEmittedEventType)
-			defer fixture.eventBus.Unsubscribe(VoteEmittedEventType, subId)
 
-			rb := lcommon.NewBlake2b256([]byte("early-new-rb"))
-			eb := lcommon.NewBlake2b256([]byte("early-new-eb"))
-			armAnnouncement(t, fixture, firstSlot, rb, eb, 1)
-			testutil.RequireNoReceive(
-				t,
-				emittedCh,
-				300*time.Millisecond,
-				"the new key holds no seat before its snapshot governs",
-			)
+			synctest.Test(t, func(t *testing.T) {
+				fixture := run(t, newKey)
+				subId, emittedCh := fixture.eventBus.Subscribe(VoteEmittedEventType)
+				defer fixture.eventBus.Unsubscribe(VoteEmittedEventType, subId)
+
+				rb := lcommon.NewBlake2b256([]byte("early-new-rb"))
+				eb := lcommon.NewBlake2b256([]byte("early-new-eb"))
+				armRotationAnnouncement(t, fixture, firstSlot, rb, eb, 1)
+				testutil.RequireNoReceive(
+					t,
+					emittedCh,
+					300*time.Millisecond,
+					"the new key holds no seat before its snapshot governs",
+				)
+			})
 		},
 	)
 	t.Run("the old key alone goes dark after the rotation", func(t *testing.T) {
 		t.Parallel()
-		fixture := run(t, oldKey)
-		slots := fixture.mgr.slotProvider.(*fakeSlotProvider)
-		subId, emittedCh := fixture.eventBus.Subscribe(VoteEmittedEventType)
-		defer fixture.eventBus.Unsubscribe(VoteEmittedEventType, subId)
 
-		slots.setSlot(secondSlot + 1)
-		rb := lcommon.NewBlake2b256([]byte("dark-rb"))
-		eb := lcommon.NewBlake2b256([]byte("dark-eb"))
-		armAnnouncement(t, fixture, secondSlot, rb, eb, 1)
-		testutil.RequireNoReceive(
-			t,
-			emittedCh,
-			300*time.Millisecond,
-			"only the currently registered key matches a seat",
-		)
+		synctest.Test(t, func(t *testing.T) {
+			fixture := run(t, oldKey)
+			slots := fixture.mgr.slotProvider.(*fakeSlotProvider)
+			subId, emittedCh := fixture.eventBus.Subscribe(VoteEmittedEventType)
+			defer fixture.eventBus.Unsubscribe(VoteEmittedEventType, subId)
+
+			advanceRotationSlot(t, slots, secondSlot+1)
+			rb := lcommon.NewBlake2b256([]byte("dark-rb"))
+			eb := lcommon.NewBlake2b256([]byte("dark-eb"))
+			armRotationAnnouncement(t, fixture, secondSlot, rb, eb, 1)
+			testutil.RequireNoReceive(
+				t,
+				emittedCh,
+				300*time.Millisecond,
+				"only the currently registered key matches a seat",
+			)
+		})
 	})
 }
 
@@ -553,19 +564,15 @@ func TestVoteManagerKeySetVoteDoesNotCommitAfterReconfiguration(
 	))
 	var pool lcommon.PoolKeyHash
 	copy(pool[:], fixture.members[3].PoolKeyHash)
-	// A pool-bound configuration lands while the key-set vote is being
-	// signed; the vote was decided under a key set no longer in force.
-	fixture.mgr.signVote = func(
-		key *VoteSigningKey,
-		msg []byte,
-	) ([]byte, error) {
-		assert.NoError(t, fixture.mgr.EnableVoting(pool, fixture.keys[3]))
-		return SignVote(key, msg)
-	}
-
 	rbHash := lcommon.NewBlake2b256([]byte("reconfigured-rb"))
 	ebHash := lcommon.NewBlake2b256([]byte("reconfigured-eb"))
-	armAnnouncement(t, fixture, headerArmingRbSlot, rbHash, ebHash, 1)
+	observeOnTimeAnnouncement(t, fixture, headerArmingRbSlot, rbHash, ebHash)
+	m := fixture.mgr
+	m.localEmissionMu.Lock()
+	defer m.localEmissionMu.Unlock()
+	commit := stageValidatedVote(t, m, headerArmingRbSlot, rbHash, ebHash)
+	require.NoError(t, m.EnableVoting(pool, fixture.keys[3]))
+	commit()
 	testutil.RequireNoReceive(
 		t, emittedCh, 300*time.Millisecond, "the key set was replaced",
 	)
@@ -622,56 +629,61 @@ func TestVoteManagerPoolBoundKeyStopsVotingWhenRegistrationRotates(
 ) {
 	t.Parallel()
 
-	const seat = uint64(3)
-	oldKey := testSigningKey(t, 201)
-	oldReg := testLeiosKey(t, 201)
-	newReg := testLeiosKey(t, 202)
-	firstEpoch, secondEpoch := uint64(5), uint64(6)
-	firstSlot := firstEpoch*testSlotsPerEpoch + 77
-	secondSlot := secondEpoch*testSlotsPerEpoch + 77
+	synctest.Test(t, func(t *testing.T) {
+		const seat = uint64(3)
+		oldKey := testSigningKey(t, 201)
+		oldReg := testLeiosKey(t, 201)
+		newReg := testLeiosKey(t, 202)
+		firstEpoch, secondEpoch := uint64(5), uint64(6)
+		firstSlot := firstEpoch*testSlotsPerEpoch + 77
+		secondSlot := secondEpoch*testSlotsPerEpoch + 77
 
-	reg := prometheus.NewRegistry()
-	slots := &fakeSlotProvider{slot: firstSlot + 1}
-	fixture := newKeySetFixture(
-		t,
-		slots,
-		func(f *managerFixture, cfg *VoteManagerConfig) {
-			pool := hex.EncodeToString(f.members[seat].PoolKeyHash)
-			cfg.PromRegistry = reg
-			cfg.KeyProvider = &epochSwitchedKeyProvider{
-				switchAt: CommitteeSnapshotEpoch(secondEpoch),
-				before:   map[string]*lcommon.LeiosKey{pool: oldReg},
-				after:    map[string]*lcommon.LeiosKey{pool: newReg},
-			}
-		},
-	)
-	subId, emittedCh := fixture.eventBus.Subscribe(VoteEmittedEventType)
-	defer fixture.eventBus.Unsubscribe(VoteEmittedEventType, subId)
-	followSlotClock(t, fixture, slots)
-	var pool lcommon.PoolKeyHash
-	copy(pool[:], fixture.members[seat].PoolKeyHash)
-	require.NoError(t, fixture.mgr.EnableVoting(pool, oldKey))
+		reg := prometheus.NewRegistry()
+		slots := &fakeSlotProvider{
+			slot:       firstSlot + 1,
+			originSlot: firstSlot + 1,
+			originTime: time.Now().Add(-time.Second),
+		}
+		fixture := newKeySetFixture(
+			t,
+			slots,
+			func(f *managerFixture, cfg *VoteManagerConfig) {
+				pool := hex.EncodeToString(f.members[seat].PoolKeyHash)
+				cfg.PromRegistry = reg
+				cfg.KeyProvider = &epochSwitchedKeyProvider{
+					switchAt: CommitteeSnapshotEpoch(secondEpoch),
+					before:   map[string]*lcommon.LeiosKey{pool: oldReg},
+					after:    map[string]*lcommon.LeiosKey{pool: newReg},
+				}
+			},
+		)
+		subId, emittedCh := fixture.eventBus.Subscribe(VoteEmittedEventType)
+		defer fixture.eventBus.Unsubscribe(VoteEmittedEventType, subId)
+		var pool lcommon.PoolKeyHash
+		copy(pool[:], fixture.members[seat].PoolKeyHash)
+		require.NoError(t, fixture.mgr.EnableVoting(pool, oldKey))
 
-	rb1 := lcommon.NewBlake2b256([]byte("pool-rotation-rb-1"))
-	eb1 := lcommon.NewBlake2b256([]byte("pool-rotation-eb-1"))
-	armAnnouncement(t, fixture, firstSlot, rb1, eb1, 1)
-	votes := receiveVotes(t, emittedCh, 1)
-	requireVoteSignedBy(t, oldKey, rb1, votes[seat])
+		rb1 := lcommon.NewBlake2b256([]byte("pool-rotation-rb-1"))
+		eb1 := lcommon.NewBlake2b256([]byte("pool-rotation-eb-1"))
+		armRotationAnnouncement(t, fixture, firstSlot, rb1, eb1, 1)
+		votes := receiveVotes(t, emittedCh, 1)
+		requireVoteSignedBy(t, oldKey, rb1, votes[seat])
 
-	// The committee snapshot now carries the new registration, so the
-	// configured key would sign a vote no peer accepts.
-	slots.setSlot(secondSlot + 1)
-	rb2 := lcommon.NewBlake2b256([]byte("pool-rotation-rb-2"))
-	eb2 := lcommon.NewBlake2b256([]byte("pool-rotation-eb-2"))
-	armAnnouncement(t, fixture, secondSlot, rb2, eb2, 2)
-	testutil.RequireNoReceive(
-		t, emittedCh, 300*time.Millisecond, "the pool's key was rotated",
-	)
-	require.Eventually(t, func() bool {
-		return promtestutil.ToFloat64(
-			fixture.mgr.metrics.votesNotEmittedTotal.WithLabelValues(
-				voteNotEmittedKeyMismatch,
-			),
-		) == 1
-	}, testutil.AsyncWait, 10*time.Millisecond)
+		// The committee snapshot now carries the new registration, so the
+		// configured key would sign a vote no peer accepts.
+		advanceRotationSlot(t, slots, secondSlot+1)
+		rb2 := lcommon.NewBlake2b256([]byte("pool-rotation-rb-2"))
+		eb2 := lcommon.NewBlake2b256([]byte("pool-rotation-eb-2"))
+		armRotationAnnouncement(t, fixture, secondSlot, rb2, eb2, 2)
+		testutil.RequireNoReceive(
+			t, emittedCh, 300*time.Millisecond, "the pool's key was rotated",
+		)
+		require.Eventually(t, func() bool {
+			return promtestutil.ToFloat64(
+				fixture.mgr.metrics.votesNotEmittedTotal.WithLabelValues(
+					voteNotEmittedKeyMismatch,
+				),
+			) == 1
+		}, testutil.AsyncWait, 10*time.Millisecond)
+	})
 }

@@ -126,7 +126,7 @@ func TestLoad_APIProviderConfigInvalidMergedTLSPair(t *testing.T) {
 // TestValidate_InvalidAPITLSMode covers the fail-fast top-level mode
 // enum check: a typo in api.tls.mode is rejected once, with a clear
 // message, by Validate rather than only surfacing later from each of the
-// four API providers that would otherwise inherit it.
+// API providers that would otherwise inherit it.
 func TestValidate_InvalidAPITLSMode(t *testing.T) {
 	resetGlobalConfig()
 	cfg := GetConfig()
@@ -722,4 +722,86 @@ func TestValidateRejectsBadAlwaysSamplePool(t *testing.T) {
 	err := cfg.Validate(RunModeServe)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "pool1bad")
+}
+
+// TestTxSubmissionMaxPerSecondSurvivesTheLoadPipeline carries a configured
+// rate, including the explicit 0 that turns the limiter off, through every
+// input surface. Unset is nil and takes the default, so a surface that
+// decoded 0 as "not given" would silently re-enable the limiter.
+func TestTxSubmissionMaxPerSecondSurvivesTheLoadPipeline(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		yaml  string
+		env   map[string]string
+		flags []string
+		want  int
+	}{
+		{name: "unset", want: DefaultTxSubmissionMaxPerSecond},
+		{name: "yaml zero", yaml: "txSubmissionMaxPerSecond: 0\n", want: 0},
+		{name: "yaml", yaml: "txSubmissionMaxPerSecond: 250\n", want: 250},
+		{
+			name: "env zero",
+			env:  map[string]string{"DINGO_TX_SUBMISSION_MAX_PER_SECOND": "0"},
+			want: 0,
+		},
+		{
+			name:  "cli zero",
+			yaml:  "txSubmissionMaxPerSecond: 250\n",
+			flags: []string{"--tx-submission-max-per-second=0"},
+			want:  0,
+		},
+		{
+			name:  "cli",
+			flags: []string{"--tx-submission-max-per-second=75"},
+			want:  75,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetGlobalConfig()
+			t.Cleanup(resetGlobalConfig)
+			// envconfig reads the CARDANO_-prefixed name before the bare
+			// tag name, so both spellings must be clear.
+			unsetEnv(t, "DINGO_TX_SUBMISSION_MAX_PER_SECOND")
+			unsetEnv(t, "CARDANO_DINGO_TX_SUBMISSION_MAX_PER_SECOND")
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+
+			configFile := filepath.Join(t.TempDir(), "dingo.yaml")
+			if err := os.WriteFile(
+				configFile,
+				[]byte(tc.yaml),
+				0o600,
+			); err != nil {
+				t.Fatalf("write config file: %v", err)
+			}
+
+			cmd := &cobra.Command{Use: "dingo"}
+			RegisterFlags(cmd)
+
+			cfg, err := LoadConfig(configFile)
+			if err != nil {
+				t.Fatalf("load config: %v", err)
+			}
+			if err := cmd.PersistentFlags().Parse(tc.flags); err != nil {
+				t.Fatalf("parse flags: %v", err)
+			}
+			if err := ApplyFlags(cmd, cfg); err != nil {
+				t.Fatalf("apply flags: %v", err)
+			}
+			cfg.ApplyDefaults()
+
+			if cfg.TxSubmissionMaxPerSecond == nil {
+				t.Fatalf("txSubmissionMaxPerSecond from %s is nil", tc.name)
+			}
+			if got := *cfg.TxSubmissionMaxPerSecond; got != tc.want {
+				t.Fatalf(
+					"txSubmissionMaxPerSecond from %s = %d, want %d",
+					tc.name,
+					got,
+					tc.want,
+				)
+			}
+		})
+	}
 }

@@ -490,13 +490,13 @@ func ingestSameBatchProducerConsumer(
 // == nil from a prior partial run) and the producer is re-ingested into the
 // same batch (so it is also "in-flight"), the consumer must still backfill the
 // spender link. The in-flight short-circuit must run after the existing-row
-// repair: the flush's batchSpendUtxos only updates rows where deleted_slot = 0
+// repair: the flush's batched spend only spends outputs with no spend row
 // and could not fix this row later.
 //
 // Two passes make the simulation faithful: the first pass ingests normally
-// (creating the consumer transaction row that spent_at_tx_id references), then
-// spent_at_tx_id is cleared to mimic the partial-write state, and the second
-// pass must repair it.
+// (creating the consumer transaction row that the spend row references), then
+// the spend row's spender is cleared to mimic the partial-write state, and the
+// second pass must repair it.
 func TestSetTransactionBatched_InFlightDoesNotSkipExistingRowRepair(
 	t *testing.T,
 ) {
@@ -513,8 +513,9 @@ func TestSetTransactionBatched_InFlightDoesNotSkipExistingRowRepair(
 	// but loses its spender hash.
 	raw := rawSQLiteMetadataFixture(t, db)
 	_, err := raw.Exec(`
-UPDATE utxo SET spent_at_tx_id = NULL
-WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?) AND output_idx = ?`,
+UPDATE utxo_spend SET spender_tx_id = NULL
+WHERE utxo_id = (SELECT id FROM utxo
+  WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?) AND output_idx = ?)`,
 		candidate.input.Id().Bytes(),
 		candidate.input.Index(),
 	)
@@ -1962,9 +1963,6 @@ func newTestDatabaseWithBlobConfig(
 	if err := badger.RegisterProvider(host); err != nil {
 		return nil, err
 	}
-	if err := sqlite.RegisterProvider(host); err != nil {
-		return nil, err
-	}
 	blobStore, err := plugin.Resolve[blob.BlobStore](
 		context.Background(), host,
 		plugin.CapabilityStorageBlob, "badger", blobConfig,
@@ -1979,6 +1977,15 @@ func newTestDatabaseWithBlobConfig(
 	}
 	var metadataStore metadata.MetadataStore
 	if config.Role != "" {
+		if config.DataDir == "" {
+			err = registerMigratedMemoryProvider(host)
+		} else {
+			err = sqlite.RegisterProvider(host)
+		}
+		if err != nil {
+			_ = host.Stop(context.Background())
+			return nil, err
+		}
 		metadataStore, err = plugin.Resolve[metadata.MetadataStore](
 			context.Background(), host,
 			plugin.CapabilityStorageMetadata, "sqlite", nil,
@@ -2364,7 +2371,7 @@ func TestSetTransactionZeroProducedOutputsLogging(t *testing.T) {
 
 	// newStagedDB stages the consumer's producers so the consumed inputs
 	// resolve, leaving the produced-side logging as the only thing under test.
-	newStagedDB := func(t *testing.T, logs *bytes.Buffer) *Database {
+	newStagedDB := func(t *testing.T, logs *syncLogBuffer) *Database {
 		t.Helper()
 		db, err := newTestDatabase(t, &Config{
 			Role:    RoleIndexer,
@@ -2396,14 +2403,13 @@ func TestSetTransactionZeroProducedOutputsLogging(t *testing.T) {
 		return db
 	}
 
-	// setTx discards everything newStagedDB logged before calling the function
-	// under test, so an assertion sees only that call's output. Staging writes
-	// blocks and producer transactions, and a warning from that setup would
-	// otherwise decide a "does not warn" subtest.
+	// Clear the staging logs so warnings from writing blocks and producer
+	// transactions do not carry into the assertions. The live database can
+	// still write maintenance logs while the test captures transaction logs.
 	setTx := func(
 		t *testing.T,
 		db *Database,
-		logs *bytes.Buffer,
+		logs *syncLogBuffer,
 		tx lcommon.Transaction,
 		withOffsets ...func(*BlockIngestionResult),
 	) string {
@@ -2430,7 +2436,7 @@ func TestSetTransactionZeroProducedOutputsLogging(t *testing.T) {
 
 	t.Run("zero-output transaction does not warn", func(t *testing.T) {
 		t.Parallel()
-		var logs bytes.Buffer
+		var logs syncLogBuffer
 		db := newStagedDB(t, &logs)
 		out := setTx(
 			t, db, &logs,
@@ -2441,7 +2447,7 @@ func TestSetTransactionZeroProducedOutputsLogging(t *testing.T) {
 
 	t.Run("transaction with outputs does not warn", func(t *testing.T) {
 		t.Parallel()
-		var logs bytes.Buffer
+		var logs syncLogBuffer
 		db := newStagedDB(t, &logs)
 		out := setTx(t, db, &logs, candidate.consumerTx)
 		require.NotContains(t, out, `"level":"WARN"`)
@@ -2449,7 +2455,7 @@ func TestSetTransactionZeroProducedOutputsLogging(t *testing.T) {
 
 	t.Run("dropped outputs warn", func(t *testing.T) {
 		t.Parallel()
-		var logs bytes.Buffer
+		var logs syncLogBuffer
 		db := newStagedDB(t, &logs)
 		out := setTx(
 			t, db, &logs,
@@ -2473,7 +2479,7 @@ func TestSetTransactionZeroProducedOutputsLogging(t *testing.T) {
 		"invalid transaction without collateral return does not warn",
 		func(t *testing.T) {
 			t.Parallel()
-			var logs bytes.Buffer
+			var logs syncLogBuffer
 			db := newStagedDB(t, &logs)
 			out := setTx(
 				t, db, &logs,
@@ -2491,7 +2497,7 @@ func TestSetTransactionZeroProducedOutputsLogging(t *testing.T) {
 			WithLovelace(collateralLovelace).
 			Build()
 		require.NoError(t, err)
-		var logs bytes.Buffer
+		var logs syncLogBuffer
 		db := newStagedDB(t, &logs)
 		out := setTx(t, db, &logs, invalidTx{
 			Transaction:      candidate.consumerTx,
@@ -2525,7 +2531,7 @@ func TestSetTransactionZeroProducedOutputsLogging(t *testing.T) {
 				WithLovelace(1_000_000).
 				Build()
 			require.NoError(t, err)
-			var logs bytes.Buffer
+			var logs syncLogBuffer
 			db := newStagedDB(t, &logs)
 			var txHash [32]byte
 			copy(txHash[:], ledgerHashBytes(candidate.consumerTx.Hash()))

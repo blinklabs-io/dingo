@@ -28,6 +28,7 @@ import (
 	"github.com/blinklabs-io/dingo/event"
 	dbtest "github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
@@ -570,6 +571,30 @@ func seedStakedPools(
 	return poolA, poolB
 }
 
+// seedRelayProviderDistribution gives pool stake, from one delegator, in the
+// pool distribution the provider's ledger reads at its tip.
+func seedRelayProviderDistribution(
+	t *testing.T,
+	adapter *PoolRelayProvider,
+	pool []byte,
+	stake uint64,
+) {
+	t.Helper()
+	ls := adapter.ledgerState
+	txn, release := ls.readTxn(t.Context(), nil)
+	epoch, _, err := ls.resolveAsOfEpoch(txn, QueryPoint{})
+	release()
+	require.NoError(t, err)
+	require.NoError(t, fxSeedSnapshot(t, adapter.db, &models.PoolStakeSnapshot{
+		Epoch:          ls.LeaderStakeSnapshotEpoch(epoch),
+		SnapshotType:   snapshotTypeMark,
+		PoolKeyHash:    pool,
+		TotalStake:     dbtypes.Uint64(stake),
+		DelegatorCount: 1,
+		CapturedSlot:   1,
+	}))
+}
+
 func relayByPort(t *testing.T, relays []PoolRelay, port uint) PoolRelay {
 	t.Helper()
 	for _, r := range relays {
@@ -586,15 +611,20 @@ func TestPoolRelayProviderPopulatesStake(t *testing.T) {
 	db := newTestDB(t)
 	poolA, poolB := seedStakedPools(t, db)
 	adapter := newTestAdapter(t, db, nil, time.Minute)
+	seedRelayProviderDistribution(t, adapter, poolA, 700)
 
 	relays, err := adapter.GetPoolRelays(t.Context())
 	require.NoError(t, err)
-	require.Len(t, relays, 3)
+	// The second pool is registered but outside the pool distribution, so
+	// it is not a ledger peer at any weight.
+	require.Len(t, relays, 2)
+	for _, r := range relays {
+		require.Equal(t, poolA, r.PoolKeyHash)
+		require.NotEqual(t, poolB, r.PoolKeyHash)
+		require.True(t, r.StakeKnown)
+	}
 
 	require.Equal(t, uint64(700), relayByPort(t, relays, 3001).Stake)
-	require.Equal(t, poolA, relayByPort(t, relays, 3001).PoolKeyHash)
-	require.Zero(t, relayByPort(t, relays, 3002).Stake)
-	require.Equal(t, poolB, relayByPort(t, relays, 3002).PoolKeyHash)
 	foundMulti := false
 	for _, r := range relays {
 		if r.Hostname == "multi.example.com" {
@@ -608,11 +638,25 @@ func TestPoolRelayProviderPopulatesStake(t *testing.T) {
 		require.False(t, r.IsMultiHost)
 	}
 	require.True(t, foundMulti, "registered MultiHostName relay is missing")
-	require.True(
-		t,
-		relayByPort(t, relays, 3002).StakeKnown,
-		"successful zero-stake lookup must remain known",
-	)
+}
+
+// TestPoolRelayProviderKeepsZeroStakeDistributionPool covers a pool the
+// distribution carries with zero stake: it is in the distribution, so its
+// relays stay, with a known zero stake.
+func TestPoolRelayProviderKeepsZeroStakeDistributionPool(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	_, poolB := seedStakedPools(t, db)
+	adapter := newTestAdapter(t, db, nil, time.Minute)
+	seedRelayProviderDistribution(t, adapter, poolB, 0)
+
+	relays, err := adapter.GetPoolRelays(t.Context())
+	require.NoError(t, err)
+	require.Len(t, relays, 1)
+	relay := relayByPort(t, relays, 3002)
+	require.Equal(t, poolB, relay.PoolKeyHash)
+	require.Zero(t, relay.Stake)
+	require.True(t, relay.StakeKnown)
 }
 
 func TestPoolRelayProviderStakeLookupFailureIsNonFatal(t *testing.T) {
@@ -661,4 +705,61 @@ func TestCopyPoolRelaysCopiesStakeAndMultiHost(t *testing.T) {
 	require.Equal(t, original, result)
 	result[0].PoolKeyHash[0] = 0xbb
 	require.Equal(t, byte(0xaa), original[0].PoolKeyHash[0])
+}
+
+// TestPoolRelayProviderPortZeroHostnameIsNotMultiHost pins that a hostname
+// relay registered with port 0 is not classed as a MultiHostName relay. The
+// ledger allows port 0 (conway.cddl port = uint .le 65535 inside port / nil),
+// so only a relay with no port at all is resolved through SRV.
+func TestPoolRelayProviderPortZeroHostnameIsNotMultiHost(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	pool := bytes.Repeat([]byte{0xa7}, 28)
+	vrf := bytes.Repeat([]byte{0xa8}, 32)
+	reward := bytes.Repeat([]byte{0xa9}, 28)
+	single := int(lcommon.PoolRelayTypeSingleHostName)
+	multi := int(lcommon.PoolRelayTypeMultiHostName)
+	present, absent := true, false
+	require.NoError(t, fxImportPool(t, db,
+		t.Context(),
+		nil,
+		&models.Pool{PoolKeyHash: pool, VrfKeyHash: vrf, RewardAccount: reward},
+		&models.PoolRegistration{
+			PoolKeyHash: pool, VrfKeyHash: vrf, RewardAccount: reward,
+			AddedSlot: 10,
+			Relays: []models.PoolRegistrationRelay{
+				{
+					Hostname: "zero.example.com", Type: &single,
+					PortPresent: &present,
+				},
+				{
+					Hostname: "multi.example.com", Type: &multi,
+					PortPresent: &absent,
+				},
+			},
+		},
+	))
+	require.NoError(t, seedDB(t, db).SetEpoch(
+		2, 0, nil, nil, nil, nil, 0, 1, 100, nil,
+	))
+	require.NoError(t, db.SetTip(ochainsync.Tip{
+		Point:       ocommon.Point{Slot: 25, Hash: []byte("tip")},
+		BlockNumber: 1,
+	}, nil))
+	adapter := newTestAdapter(t, db, nil, time.Minute)
+	// Only pools in the pool distribution are ledger peers.
+	seedRelayProviderDistribution(t, adapter, pool, 0)
+
+	relays, err := adapter.GetPoolRelays(t.Context())
+	require.NoError(t, err)
+	require.Len(t, relays, 2)
+	multiHost := map[string]bool{}
+	for _, r := range relays {
+		require.Zero(t, r.Port)
+		multiHost[r.Hostname] = r.IsMultiHost
+	}
+	require.Equal(t, map[string]bool{
+		"zero.example.com":  false,
+		"multi.example.com": true,
+	}, multiHost)
 }

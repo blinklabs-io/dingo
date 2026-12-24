@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/event"
@@ -39,75 +40,71 @@ func newTestEventBus(t testing.TB, logger *slog.Logger) *event.EventBus {
 func TestBlockfetchSubscriptionRemainsLosslessPastDeliveryTimeout(
 	t *testing.T,
 ) {
-	// Not parallel: the delivery bound is a process-wide variable that other
-	// tests' event delivery reads, so it is shortened only while every
-	// parallel test is still paused.
-	const deliveryTimeout = 50 * time.Millisecond
-	t.Cleanup(event.SetChannelDeliveryTimeoutForTesting(deliveryTimeout))
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		bus := newTestEventBus(t, nil)
 
-	bus := newTestEventBus(t, nil)
-	defer bus.Stop()
+		started := make(chan struct{})
+		releaseCh := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseCh) }) }
+		defer release()
 
-	started := make(chan struct{})
-	releaseCh := make(chan struct{})
-	var releaseOnce sync.Once
-	release := func() { releaseOnce.Do(func() { close(releaseCh) }) }
-	defer release()
+		const total = blockfetchCommitBatchSize + 2
+		allHandled := make(chan struct{})
+		var handled atomic.Int32
+		ls := &LedgerState{config: LedgerStateConfig{EventBus: bus}}
+		ls.subscribeBlockfetchEvents(func(event.Event) {
+			if handled.Add(1) == 1 {
+				close(started)
+				<-releaseCh
+			}
+			if handled.Load() == total {
+				close(allHandled)
+			}
+		})
 
-	const total = blockfetchCommitBatchSize + 2
-	allHandled := make(chan struct{})
-	var handled atomic.Int32
-	ls := &LedgerState{config: LedgerStateConfig{EventBus: bus}}
-	ls.subscribeBlockfetchEvents(func(event.Event) {
-		if handled.Add(1) == 1 {
-			close(started)
-			<-releaseCh
-		}
-		if handled.Load() == total {
-			close(allHandled)
-		}
+		bus.Publish(BlockfetchEventType, event.NewEvent(BlockfetchEventType, 0))
+		testutil.RequireReceive(
+			t,
+			started,
+			testutil.AsyncWait,
+			"blockfetch handler did not begin",
+		)
+
+		published := make(chan struct{})
+		go func() {
+			defer close(published)
+			for i := 1; i < total; i++ {
+				bus.Publish(
+					BlockfetchEventType,
+					event.NewEvent(BlockfetchEventType, i),
+				)
+			}
+		}()
+
+		// The ordinary EventBus subscriber timeout is five seconds. A regression to
+		// the detaching policy would make this publish finish at that bound instead
+		// of retaining the blockfetch stream until the handler can drain it.
+		testutil.RequireNoReceive(
+			t,
+			published,
+			event.RemoteDeliverTimeout+time.Second,
+			"blockfetch subscription detached instead of preserving the stream",
+		)
+
+		release()
+		testutil.RequireReceive(
+			t,
+			published,
+			testutil.AsyncWait,
+			"blockfetch publisher did not resume after the handler drained",
+		)
+		testutil.RequireReceive(
+			t,
+			allHandled,
+			testutil.AsyncWait,
+			"blockfetch handler did not receive every retained event",
+		)
 	})
-
-	bus.Publish(BlockfetchEventType, event.NewEvent(BlockfetchEventType, 0))
-	testutil.RequireReceive(
-		t,
-		started,
-		testutil.AsyncWait,
-		"blockfetch handler did not begin",
-	)
-
-	published := make(chan struct{})
-	go func() {
-		defer close(published)
-		for i := 1; i < total; i++ {
-			bus.Publish(
-				BlockfetchEventType,
-				event.NewEvent(BlockfetchEventType, i),
-			)
-		}
-	}()
-
-	// The ordinary EventBus subscriber timeout is five seconds. A regression to
-	// the detaching policy would make this publish finish at that bound instead
-	// of retaining the blockfetch stream until the handler can drain it.
-	testutil.RequireNoReceive(
-		t,
-		published,
-		10*deliveryTimeout,
-		"blockfetch subscription detached instead of preserving the stream",
-	)
-
-	release()
-	testutil.RequireReceive(
-		t,
-		published,
-		testutil.AsyncWait,
-		"blockfetch publisher did not resume after the handler drained",
-	)
-	testutil.RequireReceive(
-		t,
-		allHandled,
-		testutil.AsyncWait,
-		"blockfetch handler did not receive every retained event",
-	)
 }

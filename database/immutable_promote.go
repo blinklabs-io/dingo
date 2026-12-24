@@ -153,18 +153,7 @@ type immutableRuntime struct {
 	// persisted. Open records it only once the database has passed its
 	// startup checks; every later state write carries the geometry anyway.
 	unrecorded bool
-	// fault, when set by a test, is called at each durability step of a
-	// promotion batch and may fail it to simulate an interruption there.
-	fault func(step string) error
 }
-
-// Promotion steps a test can interrupt; see immutableRuntime.fault.
-const (
-	promoteStepAppend = "append"
-	promoteStepSync   = "sync"
-	promoteStepCommit = "commit"
-	promoteStepState  = "state"
-)
 
 // dropStore closes the chunk writer so the next use reopens it and reconciles
 // it with the recorded tip. A step that fails after appending leaves the open
@@ -187,13 +176,6 @@ func (d *Database) resetImmutableStore() {
 		rt.setState(st)
 	}
 	rt.dropStore()
-}
-
-func (r *immutableRuntime) injectFault(step string) error {
-	if r.fault == nil {
-		return nil
-	}
-	return r.fault(step)
 }
 
 func (r *immutableRuntime) snapshot() ImmutableState {
@@ -728,9 +710,6 @@ func (d *Database) promoteBatch(
 			lastIndex = idx
 			continue
 		}
-		if err := rt.injectFault(promoteStepAppend); err != nil {
-			return 0, err
-		}
 		loc, err := store.Append(immutable.WriteBlock{
 			Hash: point.Hash,
 			Cbor: body,
@@ -755,9 +734,6 @@ func (d *Database) promoteBatch(
 		return -1, nil
 	}
 	// Chunk bytes become durable before any marker exists.
-	if err := rt.injectFault(promoteStepSync); err != nil {
-		return 0, err
-	}
 	if err := store.Sync(); err != nil {
 		return 0, err
 	}
@@ -769,12 +745,7 @@ func (d *Database) promoteBatch(
 		TipIndex: lastIndex,
 	}
 	write := d.BlockBlobTxn()
-	committed := false
-	defer func() {
-		if !committed {
-			_ = write.Rollback()
-		}
-	}()
+	defer write.Rollback() //nolint:errcheck
 	wstore := write.BlobStore()
 	rawWrite := rawBlobStore(wstore)
 	for _, p := range promoted {
@@ -804,14 +775,7 @@ func (d *Database) promoteBatch(
 	); err != nil {
 		return 0, err
 	}
-	if err := rt.injectFault(promoteStepCommit); err != nil {
-		return 0, err
-	}
 	if err := write.Commit(); err != nil {
-		return 0, err
-	}
-	committed = true
-	if err := rt.injectFault(promoteStepState); err != nil {
 		return 0, err
 	}
 	rt.setState(newState)

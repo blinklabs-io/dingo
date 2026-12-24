@@ -31,25 +31,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestCeilingFromTip(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		tip, k uint64
-		want   uint64
-		ok     bool
-	}{
-		{tip: 100, k: 10, want: 90, ok: true},
-		{tip: 11, k: 10, want: 1, ok: true},
-		{tip: 10, k: 10},
-		{tip: 5, k: 10},
-		{tip: 100, k: 0},
-	} {
-		got, ok := blockpromote.CeilingFromTip(tc.tip, tc.k)
-		require.Equal(t, tc.ok, ok, "tip %d k %d", tc.tip, tc.k)
-		require.Equal(t, tc.want, got, "tip %d k %d", tc.tip, tc.k)
-	}
-}
-
 func seed(t *testing.T, db *database.Database, n uint64) {
 	t.Helper()
 	for id := uint64(1); id <= n; id++ {

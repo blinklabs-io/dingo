@@ -44,13 +44,6 @@ type FromGenesisOption func(*fromGenesisOptions)
 
 type fromGenesisOptions struct {
 	captureDir string
-	// follower replaces runBoundaryFollower; only tests set it, since the
-	// fake Dingo cannot serve a second chainsync session.
-	follower func(context.Context, *boundaryCaptures)
-	// afterCapturedUTxORead runs once a capture's UTxO set is read, or found
-	// unreadable; only tests set it, to end the session before the boundary
-	// is reported.
-	afterCapturedUTxORead func(context.Context)
 }
 
 // WithBoundaryCaptureDir makes RunFromGenesis read Dingo's side of every
@@ -106,6 +99,15 @@ func (c *boundaryCapture) removeFiles() {
 	}
 }
 
+// readUTxO reads the set without consuming the capture. The file stays
+// available until the boundary is reported.
+func (c *boundaryCapture) readUTxO() (UTxOSet, error) {
+	if c.utxoErr != nil {
+		return nil, c.utxoErr
+	}
+	return readUTxOSetFile(c.utxoPath)
+}
+
 // boundaryCaptures hands captures from the follower to the main loop.
 type boundaryCaptures struct {
 	mu      sync.Mutex
@@ -130,6 +132,28 @@ func newBoundaryCaptures(dir string) *boundaryCaptures {
 		byEpoch:   map[uint64]*boundaryCapture{},
 		capturing: map[uint64]*capturingBoundary{},
 	}
+}
+
+func openBoundaryCaptures(
+	dir string, start pcommon.Point, logf func(format string, args ...any),
+) (*boundaryCaptures, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("boundary capture directory: %w", err)
+	}
+	captures := newBoundaryCaptures(dir)
+	loaded, removed, err := captures.load(start)
+	if err != nil {
+		return nil, fmt.Errorf("boundary capture directory: %w", err)
+	}
+	if loaded > 0 || removed > 0 {
+		logf(
+			"nodeparity: picked up %d boundary capture(s) left by an "+
+				"earlier run; removed %d file(s) for boundaries at or "+
+				"before the start point, superseded or partly written",
+			loaded, removed,
+		)
+	}
+	return captures, nil
 }
 
 // begin records that the follower has started capturing epoch at point.
@@ -232,6 +256,31 @@ func (b *boundaryCaptures) handBack(c *boundaryCapture) error {
 	}
 	b.mu.Unlock()
 	return b.put(c)
+}
+
+// use keeps an acquired capture until the comparison has reported a result.
+// An interrupted comparison returns the capture whole for the next session,
+// which may reach the same boundary after Dingo can no longer answer for it.
+func (b *boundaryCaptures) use(
+	c *boundaryCapture, logf func(format string, args ...any), compareAndReport func() error,
+) error {
+	if c == nil {
+		return compareAndReport()
+	}
+	reported := false
+	defer func() {
+		if !reported {
+			if err := b.handBack(c); err != nil {
+				logf("nodeparity: %v", err)
+			}
+		}
+	}()
+	if err := compareAndReport(); err != nil {
+		return err
+	}
+	reported = true
+	c.removeFiles()
+	return nil
 }
 
 // holds reports whether the capture for epoch was read at exactly point.
@@ -736,9 +785,8 @@ func captureUTxOSetFile(
 }
 
 // boundaryFollowerRetryDelay is the wait before the boundary follower
-// reconnects after a session ends. It is a variable only so tests can
-// shorten it; no production code changes it.
-var boundaryFollowerRetryDelay = 5 * time.Second
+// reconnects after a session ends.
+const boundaryFollowerRetryDelay = 5 * time.Second
 
 // runBoundaryFollower follows Dingo's chain from start on its own chainsync
 // connection, doing no per-block work, and at the first block of each epoch

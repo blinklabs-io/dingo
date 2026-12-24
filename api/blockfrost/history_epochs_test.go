@@ -27,6 +27,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/types"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/assert"
@@ -448,7 +449,7 @@ func TestNodeAdapterEpochsAfterAndBefore(t *testing.T) {
 	items, total, err = fx.adapter.EpochsBefore(ctx, 2, page(100, 1))
 	require.NoError(t, err)
 	assert.Equal(t, 2, total)
-	assert.Equal(t, []uint64{1, 0}, numbers(items), "nearest epoch first")
+	assert.Equal(t, []uint64{0, 1}, numbers(items), "a page lists epochs ascending")
 
 	items, total, err = fx.adapter.EpochsBefore(ctx, 2, page(1, 2))
 	require.NoError(t, err)
@@ -578,6 +579,79 @@ func TestNodeAdapterBlockListsRefuseUnretainedHistory(t *testing.T) {
 	})
 }
 
+// The epoch summary counts blocks from block_nonce but transactions from the
+// full transaction table, so outside retained block history it would report a
+// zero or partial block_count beside a complete tx_count.
+func TestNodeAdapterEpochSummaryRefusesUnretainedHistory(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	page := PaginationParams{Count: 100, Page: 1}
+
+	t.Run("pruned epoch", func(t *testing.T) {
+		t.Parallel()
+		fx := newEpochFixture(t)
+		// Epoch 1 keeps only its checkpoint; epoch 2 is retained in full.
+		_, err := fx.raw.Exec(`UPDATE block_nonce SET is_checkpoint = TRUE WHERE slot IN (90000, 172850)`)
+		require.NoError(t, err)
+		_, err = fx.raw.Exec(`DELETE FROM block_nonce WHERE slot IN (100000, 110000)`)
+		require.NoError(t, err)
+		_, err = fx.raw.Exec(
+			`INSERT INTO block_nonce (hash, nonce, slot, ordinal, is_checkpoint) VALUES (?, ?, 172870, 0, FALSE)`,
+			fill32(0x15), fill32(0x00),
+		)
+		require.NoError(t, err)
+
+		_, err = fx.adapter.Epoch(ctx, 1)
+		assert.ErrorIs(t, err, ErrHistoryNotRetained)
+		_, _, err = fx.adapter.EpochsBefore(ctx, 2, page)
+		assert.ErrorIs(t, err, ErrHistoryNotRetained)
+		_, _, err = fx.adapter.EpochsAfter(ctx, 0, page)
+		assert.ErrorIs(t, err, ErrHistoryNotRetained)
+
+		info, err := fx.adapter.Epoch(ctx, 2)
+		require.NoError(t, err)
+		assert.Equal(t, 2, info.BlockCount)
+		items, total, err := fx.adapter.EpochsAfter(ctx, 1, page)
+		require.NoError(t, err)
+		assert.Equal(t, 1, total)
+		require.Len(t, items, 1)
+		assert.Equal(t, 2, items[0].BlockCount)
+	})
+
+	t.Run("bootstrap anchor", func(t *testing.T) {
+		t.Parallel()
+		fx := newEpochFixture(t)
+		meta := fx.adapter.db().Metadata()
+		require.NoError(t, meta.SetSyncState("mithril_ledger_slot", "100000", nil))
+
+		_, err := fx.adapter.Epoch(ctx, 1)
+		assert.ErrorIs(t, err, ErrHistoryNotRetained)
+		_, err = fx.adapter.Epoch(ctx, 0)
+		assert.ErrorIs(t, err, ErrHistoryNotRetained)
+
+		info, err := fx.adapter.Epoch(ctx, 2)
+		require.NoError(t, err)
+		assert.Equal(t, 1, info.BlockCount)
+	})
+
+	// The latest epoch keeps answering while the backfill below an anchor in
+	// the current epoch is still running.
+	t.Run("latest epoch above anchor", func(t *testing.T) {
+		t.Parallel()
+		fx := newEpochFixture(t)
+		meta := fx.adapter.db().Metadata()
+		require.NoError(t, meta.SetSyncState("mithril_ledger_slot", "172840", nil))
+
+		_, err := fx.adapter.Epoch(ctx, 2)
+		assert.ErrorIs(t, err, ErrHistoryNotRetained)
+
+		info, err := fx.adapter.CurrentEpoch(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, uint64(2), info.Epoch)
+		assert.Equal(t, 1, info.BlockCount)
+	})
+}
+
 // A Mithril-bootstrapped node applies no block at or below its anchor, so the
 // block lists refuse that range until the historical backfill has completed
 // and left block_nonce rows there.
@@ -661,10 +735,11 @@ func TestNodeAdapterEpochStakes(t *testing.T) {
 	stakes, total, err := fx.adapter.EpochStakes(ctx, 1, PaginationParams{Count: 100, Page: 1})
 	require.NoError(t, err)
 	assert.Equal(t, 3, total, "the unregistered credential is not part of the distribution")
+	// db-sync's order: one slice of script then key credentials, reversed.
 	assert.Equal(t, []EpochStakeInfo{
+		{StakeAddress: address(0, 0x04), PoolID: poolB, Amount: "100"},
 		{StakeAddress: address(0, 0x01), PoolID: poolA, Amount: "700"},
 		{StakeAddress: address(1, 0x02), PoolID: poolA, Amount: "200"},
-		{StakeAddress: address(0, 0x04), PoolID: poolB, Amount: "100"},
 	}, stakes)
 	assert.Contains(t, address(1, 0x02), "stake_test17", "script credentials use the script stake address header")
 
@@ -672,7 +747,7 @@ func TestNodeAdapterEpochStakes(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 3, total)
 	require.Len(t, stakes, 1)
-	assert.Equal(t, "100", stakes[0].Amount)
+	assert.Equal(t, "200", stakes[0].Amount)
 
 	poolStakes, total, err := fx.adapter.EpochPoolStakes(ctx, 1, poolA, PaginationParams{Count: 100, Page: 1})
 	require.NoError(t, err)
@@ -736,8 +811,13 @@ func TestEpochWindow(t *testing.T) {
 		{"after second page", 5, 8, true, PaginationParams{Count: 2, Page: 2}, 8, 1, 3},
 		{"after past end", 5, 8, true, PaginationParams{Count: 2, Page: 3}, 0, 0, 3},
 		{"after at tip", 8, 8, true, PaginationParams{Count: 2, Page: 1}, 0, 0, 0},
-		{"before full", 5, 8, false, PaginationParams{Count: 100, Page: 1}, 4, 5, 5},
-		{"before second page", 5, 8, false, PaginationParams{Count: 2, Page: 2}, 2, 2, 5},
+		{"before full", 5, 8, false, PaginationParams{Count: 100, Page: 1}, 0, 5, 5},
+		{"before second page", 5, 8, false, PaginationParams{Count: 2, Page: 2}, 1, 2, 5},
+		// Preview: /epochs/10/previous?count=5 lists epochs 5 to 9, and
+		// /epochs/121/previous lists 21 to 120.
+		{"before nearest page", 10, 1500, false, PaginationParams{Count: 5, Page: 1}, 5, 5, 10},
+		{"before default page", 121, 1500, false, PaginationParams{Count: 100, Page: 1}, 21, 100, 121},
+		{"before short last page", 121, 1500, false, PaginationParams{Count: 100, Page: 2}, 0, 21, 121},
 		{"before epoch zero", 0, 8, false, PaginationParams{Count: 2, Page: 1}, 0, 0, 0},
 		{"invalid page", 5, 8, true, PaginationParams{Count: 2, Page: 0}, 0, 0, 3},
 	} {
@@ -871,4 +951,237 @@ func TestNodeAdapterEpochOutputRejectsNegativeSubtotal(t *testing.T) {
 			)
 		})
 	}
+}
+
+// TestNodeAdapterEpochExcludesGenesisTransactions reads Preview epoch 0:
+// db-sync keeps the genesis distribution outside every epoch, so the genesis
+// transaction Dingo stores at slot 0 under the Byron genesis hash counts
+// toward neither the epoch's transactions nor its output. Blockfrost reports
+// tx_count 2 and output 59999998493362207.
+func TestNodeAdapterEpochExcludesGenesisTransactions(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	genesis := mustHex(
+		"4843cf2e582b2f9ce37600e5ab4cc678991f988f8780fed05407f9537f7712bd",
+	)
+	first := mustHex(
+		"a8fa4293645facb2a0332f4dfc442dff3fc9ca021c95ee908df5d9605e3825be",
+	)
+	second := mustHex(
+		"e3ca57e8f323265742a8f4e79ff9af884c9ff8719bd4f7788adaea4c33ba07b6",
+	)
+	for _, tx := range []*models.Transaction{
+		{
+			Hash: genesis, Slot: 0, Valid: true,
+			BlockHash: mustHex(fx.adapter.ledgerState.CardanoNodeConfig().ByronGenesisHash),
+			Outputs:   []models.Utxo{{TxId: genesis, Amount: 30000000000000000}},
+		},
+		{
+			Hash: first, Slot: 60, Valid: true, Fee: 200000,
+			BlockHash: mustHex("e19690d1a8ab6cab8ba342970bac8bc530a21425e011df916b1b84235217558c"),
+			Outputs:   []models.Utxo{{TxId: first, Amount: 29999999999800000}},
+		},
+		{
+			Hash: second, Slot: 320, Valid: true, Fee: 237793,
+			BlockHash: mustHex("f4217a065ec70a058315bdbf37f2f8809e3f91deb5edd96e81b2eecb28d10426"),
+			Outputs: []models.Utxo{
+				{TxId: second, OutputIdx: 0, Amount: 100000000000000},
+				{TxId: second, OutputIdx: 1, Amount: 100000000000000},
+				{TxId: second, OutputIdx: 2, Amount: 100000000000000},
+				{TxId: second, OutputIdx: 3, Amount: 29699998493562207},
+			},
+		},
+	} {
+		insertAdapterTransaction(t, fx.raw, tx)
+	}
+
+	info, err := fx.adapter.Epoch(context.Background(), 0)
+	require.NoError(t, err)
+	assert.Equal(t, 2, info.TxCount)
+	assert.Equal(t, "59999998493362207", info.Output)
+	assert.Equal(t, "437793", info.Fees)
+}
+
+// Byron has no delegation, so the snapshot labelled by a Byron epoch, active
+// in the epoch after next, is an empty distribution rather than a missing
+// one, as is a captured snapshot with no delegators. Blockfrost lists no
+// stakes for such an epoch and reports its active stake as null.
+func TestNodeAdapterEpochWithoutStakeDistribution(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	ctx := context.Background()
+
+	_, err := fx.raw.Exec(`UPDATE epoch_summary SET total_active_stake = '0', total_delegators = 0, total_pool_count = 0 WHERE epoch = 1`)
+	require.NoError(t, err)
+	info, err := fx.adapter.Epoch(ctx, 2)
+	require.NoError(t, err)
+	assert.Nil(t, info.ActiveStake)
+
+	_, err = fx.raw.Exec(`DELETE FROM epoch_summary WHERE epoch = 1`)
+	require.NoError(t, err)
+	_, err = fx.raw.Exec(`UPDATE epoch SET era_id = 0 WHERE epoch_id = 1`)
+	require.NoError(t, err)
+	stakes, total, err := fx.adapter.EpochStakes(
+		ctx, 2, PaginationParams{Count: 100, Page: 1},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, 0, total)
+	assert.Empty(t, stakes)
+	poolA, err := poolIDString(fx.poolA)
+	require.NoError(t, err)
+	poolStakes, total, err := fx.adapter.EpochPoolStakes(
+		ctx, 2, poolA, PaginationParams{Count: 100, Page: 1},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, 0, total)
+	assert.Empty(t, poolStakes)
+}
+
+// A settled epoch's totals cannot change, so the summary reuses them rather
+// than re-aggregate every block, transaction and output of the epoch on each
+// request. The immutable point is set at slot 100000: epoch 0 (slots 0-86399)
+// ends before it and is settled, epoch 1 (slots 86400-172799) does not. A
+// block and a transaction added to each epoch after the first read stand for
+// rows a settled epoch cannot gain; only the unsettled epoch shows them.
+func TestNodeAdapterEpochReusesSettledEpochActivity(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	ctx := context.Background()
+	fx.adapter.immutablePoint = func(context.Context) (ocommon.Point, bool, error) {
+		return ocommon.Point{Slot: 100000, Hash: fill32(0xab)}, true, nil
+	}
+
+	settled, err := fx.adapter.Epoch(ctx, 0)
+	require.NoError(t, err)
+	recent, err := fx.adapter.Epoch(ctx, 1)
+	require.NoError(t, err)
+	assert.Equal(t, "35", recent.Fees)
+	assert.Equal(t, 3, recent.BlockCount)
+	assert.Equal(t, 3, recent.TxCount)
+	settledBlocks, settledTxs := settled.BlockCount, settled.TxCount
+
+	addEpochActivity(t, fx, 0x60, 50000, 3)
+	addEpochActivity(t, fx, 0x61, 120000, 4)
+
+	settled, err = fx.adapter.Epoch(ctx, 0)
+	require.NoError(t, err)
+	assert.Equal(t, "0", settled.Fees, "a settled epoch is not re-aggregated")
+	assert.Equal(t, "0", settled.Output)
+	assert.Equal(t, settledBlocks, settled.BlockCount)
+	assert.Equal(t, settledTxs, settled.TxCount)
+	recent, err = fx.adapter.Epoch(ctx, 1)
+	require.NoError(t, err)
+	assert.Equal(t, "39", recent.Fees, "an unsettled epoch is re-read")
+	assert.Equal(t, 4, recent.BlockCount)
+	assert.Equal(t, 4, recent.TxCount)
+}
+
+// Without an immutable point nothing is settled, so every epoch is read.
+func TestNodeAdapterEpochWithoutImmutablePointRereadsActivity(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	ctx := context.Background()
+	fx.adapter.immutablePoint = func(context.Context) (ocommon.Point, bool, error) {
+		return ocommon.Point{}, false, nil
+	}
+	_, err := fx.adapter.Epoch(ctx, 0)
+	require.NoError(t, err)
+	addEpochActivity(t, fx, 0x62, 50000, 3)
+	settled, err := fx.adapter.Epoch(ctx, 0)
+	require.NoError(t, err)
+	assert.Equal(t, "3", settled.Fees)
+}
+
+// A pool's page of a settled snapshot is read from the snapshot's slice
+// starts, which are kept until the stored rows change.
+func TestNodeAdapterEpochPoolStakesUseSettledSliceStarts(t *testing.T) {
+	t.Parallel()
+	fx := newEpochFixture(t)
+	ctx := context.Background()
+	fx.adapter.immutablePoint = func(context.Context) (ocommon.Point, bool, error) {
+		return ocommon.Point{Slot: 100000, Hash: fill32(0xab)}, true, nil
+	}
+	poolA, err := poolIDString(fx.poolA)
+	require.NoError(t, err)
+	address := func(tag uint8, key byte) string {
+		addr, err := fx.adapter.stakeAddressFromTag(tag, bytes32of(28, key))
+		require.NoError(t, err)
+		return addr
+	}
+	page := PaginationParams{Count: 100, Page: 1}
+
+	stakes, total, err := fx.adapter.EpochPoolStakes(ctx, 1, poolA, page)
+	require.NoError(t, err)
+	assert.Equal(t, 2, total)
+	assert.Equal(t, []EpochPoolStakeInfo{
+		{StakeAddress: address(0, 0x01), Amount: "700"},
+		{StakeAddress: address(1, 0x02), Amount: "200"},
+	}, stakes)
+	first, ok := fx.adapter.epochStakeSlices.byLabel[0]
+	require.True(t, ok, "a settled snapshot keeps its slice starts")
+	require.Len(t, first.starts, 1)
+
+	// Another stored row changes the set, so the starts are found again and
+	// the row is listed in its place.
+	_, err = fx.raw.Exec(
+		`INSERT INTO reward_stake_input (pool_key_hash, staking_key, epoch, credential_tag, stake, owner, registered, captured_slot, boundary_slot) VALUES (?, ?, 0, 0, '300', FALSE, TRUE, 0, 0)`,
+		fx.poolA, bytes32of(28, 0x05),
+	)
+	require.NoError(t, err)
+	stakes, total, err = fx.adapter.EpochPoolStakes(ctx, 1, poolA, page)
+	require.NoError(t, err)
+	assert.Equal(t, 3, total)
+	assert.Equal(t, []EpochPoolStakeInfo{
+		{StakeAddress: address(0, 0x05), Amount: "300"},
+		{StakeAddress: address(0, 0x01), Amount: "700"},
+		{StakeAddress: address(1, 0x02), Amount: "200"},
+	}, stakes)
+	again, ok := fx.adapter.epochStakeSlices.byLabel[0]
+	require.True(t, ok)
+	assert.NotEqual(t, first.set, again.set)
+}
+
+// A snapshot captured after the settled slot can still be rolled back, and
+// without an immutable point nothing is settled: neither keeps its starts.
+func TestNodeAdapterEpochPoolStakesSkipUnsettledSnapshots(t *testing.T) {
+	t.Parallel()
+	for name, point := range map[string]func(context.Context) (ocommon.Point, bool, error){
+		"captured after the settled slot": func(context.Context) (ocommon.Point, bool, error) {
+			return ocommon.Point{Slot: 100000, Hash: fill32(0xab)}, true, nil
+		},
+		"no immutable point": func(context.Context) (ocommon.Point, bool, error) {
+			return ocommon.Point{}, false, nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			fx := newEpochFixture(t)
+			fx.adapter.immutablePoint = point
+			_, err := fx.raw.Exec(`UPDATE reward_stake_input SET boundary_slot = 120000 WHERE epoch = 0`)
+			require.NoError(t, err)
+			poolA, err := poolIDString(fx.poolA)
+			require.NoError(t, err)
+			stakes, total, err := fx.adapter.EpochPoolStakes(
+				context.Background(), 1, poolA, PaginationParams{Count: 100, Page: 1},
+			)
+			require.NoError(t, err)
+			assert.Equal(t, 2, total)
+			assert.Len(t, stakes, 2)
+			assert.Empty(t, fx.adapter.epochStakeSlices.byLabel)
+		})
+	}
+}
+
+// addEpochActivity adds a block and a transaction paying fee at slot.
+func addEpochActivity(t *testing.T, fx *epochFixture, hash byte, slot uint64, fee types.Uint64) {
+	t.Helper()
+	insertAdapterTransaction(t, fx.raw, &models.Transaction{
+		Hash: fill32(hash), Slot: slot, Valid: true, Fee: fee,
+		Outputs: []models.Utxo{{TxId: fill32(hash), Amount: 10}},
+	})
+	_, err := fx.raw.Exec(
+		`INSERT INTO block_nonce (hash, nonce, slot, ordinal, is_checkpoint) VALUES (?, ?, ?, 0, FALSE)`,
+		fill32(hash), fill32(0x00), slot,
+	)
+	require.NoError(t, err)
 }

@@ -24,9 +24,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 
 	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
@@ -42,6 +44,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// ObserveLiveSetCommitsForTest wraps a real LedgerDB set and calls the
+// observer after each successful application of a committed ledger batch.
+var ObserveLiveSetCommitsForTest func(UtxoSetWriter, func()) UtxoSetWriter
 
 type externalIngestHarness struct {
 	ls       *LedgerState
@@ -357,12 +363,14 @@ func TestApplyTrustedBatchSingleCommit(t *testing.T) {
 	batch := append(append([]gledger.Block(nil), chunks[0]...), chunks[1]...)
 
 	var commits atomic.Int64
-	h.ls.afterLedgerWriteCommit = func() { commits.Add(1) }
+	h.ls.config.UtxoSet = ObserveLiveSetCommitsForTest(
+		h.ls.config.UtxoSet, func() { commits.Add(1) },
+	)
 	tip, err := h.applyPaused(t, ocommon.Point{}, batch)
 	require.NoError(t, err)
 	require.Equal(t, blockPoint(batch[len(batch)-1]), tip)
 	require.Equal(t, int64(1), commits.Load(),
-		"a trusted batch must commit its metadata in one transaction")
+		"a trusted batch must commit its ledger changes in one transaction")
 	stored, err := h.db.GetTip(nil)
 	require.NoError(t, err)
 	require.Equal(t, tip.Hash, stored.Point.Hash)
@@ -379,29 +387,43 @@ func TestApplyTrustedBatchSplitsTxnTooBig(t *testing.T) {
 	clean := newExternalIngestHarness(t, false)
 	_, err := clean.applyPaused(t, ocommon.Point{}, blocks)
 	require.NoError(t, err)
+	positions := make(map[string]int, len(blocks))
+	for i, block := range blocks {
+		positions[string(block.Hash().Bytes())] = i + 1
+	}
 
 	t.Run("splits", func(t *testing.T) {
 		t.Parallel()
 		h := newExternalIngestHarness(t, false)
-		// Badger refuses any transaction over 7 blocks, as it would a dense
-		// range; the error arrives wrapped, as through the storage layers.
+		// Model a dense range exceeding Badger's transaction budget. The
+		// refusal arrives wrapped, as it would through the storage layers.
 		const limit = 7
 		var committed []int
-		var splits atomic.Int64
-		h.ls.trustedBatchBeforeCommit = func(applied []gledger.Block) error {
-			if len(applied) > limit {
+		var refused []int
+		observeBlockSourceTipWrites(h.ls, func(tip ochainsync.Tip, txn ledgerdb.Txn) error {
+			end := positions[string(tip.Point.Hash)]
+			start := positions[string(h.ls.Tip().Point.Hash)]
+			if end <= start {
+				return nil
+			}
+			count := end - start
+			if count > limit {
+				refused = append(refused, count)
 				return fmt.Errorf("blob commit failed: %w", badger.ErrTxnTooBig)
 			}
-			committed = append(committed, len(applied))
+			txn.AfterCommit(func() { committed = append(committed, count) })
 			return nil
-		}
-		h.ls.trustedBatchSplit = func(int) { splits.Add(1) }
+		})
 		var commits atomic.Int64
-		h.ls.afterLedgerWriteCommit = func() { commits.Add(1) }
+		h.ls.config.UtxoSet = ObserveLiveSetCommitsForTest(
+			h.ls.config.UtxoSet, func() { commits.Add(1) },
+		)
 		tip, err := h.applyPaused(t, ocommon.Point{}, blocks)
 		require.NoError(t, err)
 		require.Equal(t, blockPoint(blocks[len(blocks)-1]), tip)
-		assert.Positive(t, splits.Load())
+		require.NotEmpty(t, refused)
+		assert.Equal(t, len(blocks), refused[0])
+		assert.Greater(t, len(committed), 1)
 		total := 0
 		for _, n := range committed {
 			assert.LessOrEqual(t, n, limit)
@@ -410,6 +432,13 @@ func TestApplyTrustedBatchSplitsTxnTooBig(t *testing.T) {
 		assert.Equal(t, len(blocks), total, "a block applied twice or never")
 		assert.Equal(t, int64(len(committed)), commits.Load(),
 			"each sub-batch commits once")
+		nonces, err := h.ls.blockNoncesInSlotRange(0, tip.Slot+1, nil)
+		require.NoError(t, err)
+		require.Len(t, nonces, len(blocks))
+		for i, block := range blocks {
+			require.Equal(t, block.Hash().Bytes(), nonces[i].Hash)
+			require.Equal(t, block.SlotNumber(), nonces[i].Slot)
+		}
 		assert.Equal(t,
 			rowBatchingDigest(t, clean.db),
 			rowBatchingDigest(t, h.db),
@@ -420,15 +449,15 @@ func TestApplyTrustedBatchSplitsTxnTooBig(t *testing.T) {
 	t.Run("single block refused", func(t *testing.T) {
 		t.Parallel()
 		h := newExternalIngestHarness(t, false)
-		refused := blockPoint(blocks[5])
-		h.ls.trustedBatchBeforeCommit = func(applied []gledger.Block) error {
-			for _, b := range applied {
-				if pointMatches(blockPoint(b), refused) {
-					return fmt.Errorf("set: %v", badger.ErrTxnTooBig)
-				}
+		refused := positions[string(blocks[5].Hash().Bytes())]
+		observeBlockSourceTipWrites(h.ls, func(tip ochainsync.Tip, _ ledgerdb.Txn) error {
+			end := positions[string(tip.Point.Hash)]
+			start := positions[string(h.ls.Tip().Point.Hash)]
+			if start < refused && refused <= end {
+				return fmt.Errorf("set: %v", badger.ErrTxnTooBig)
 			}
 			return nil
-		}
+		})
 		tip, err := h.applyPaused(t, ocommon.Point{}, blocks)
 		require.Error(t, err)
 		assert.True(t, isTxnTooBig(err))
@@ -450,12 +479,12 @@ func TestApplyTrustedBatchCrashBetweenStores(t *testing.T) {
 	injected := errors.New("injected crash before metadata commit")
 	var fail atomic.Bool
 	fail.Store(true)
-	h.ls.trustedBatchBeforeCommit = func([]gledger.Block) error {
+	observeBlockSourceTipWrites(h.ls, func(_ ochainsync.Tip, _ ledgerdb.Txn) error {
 		if fail.Load() {
 			return injected
 		}
 		return nil
-	}
+	})
 	_, err = h.applyPaused(t, ocommon.Point{}, blocks)
 	require.ErrorIs(t, err, injected)
 	require.Equal(t, ochainsync.Tip{}, h.ls.Tip(), "the ledger tip moved")
@@ -516,13 +545,6 @@ func TestPauseChainIngest(t *testing.T) {
 	t.Parallel()
 
 	h := newExternalIngestHarness(t, false)
-	waiting := make(chan struct{}, 1)
-	h.ls.chainIngestGateWait = func() {
-		select {
-		case waiting <- struct{}{}:
-		default:
-		}
-	}
 	h.startLiveLoop(t)
 	blocks, _ := externalIngestBlocks(t, 4)
 
@@ -530,10 +552,6 @@ func TestPauseChainIngest(t *testing.T) {
 	// Pausing again while paused does not wait on itself.
 	resumeAgain := h.ls.PauseChainIngest()
 	require.NoError(t, h.cm.PrimaryChain().AddBlocks(t.Context(), blocks))
-	testutil.RequireReceive(t, waiting, testutil.AsyncWait,
-		"the live loop never reached the paused gate")
-	require.Equal(t, ochainsync.Tip{}, h.ls.Tip(),
-		"a block was applied while chain ingest was paused")
 
 	resumeAgain()
 	resume()
@@ -542,6 +560,45 @@ func TestPauseChainIngest(t *testing.T) {
 	testutil.WaitForCondition(t, func() bool {
 		return pointMatches(h.ls.Tip().Point, last)
 	}, testutil.AsyncWait, "live fixture reaches its committed tip")
+}
+
+func TestPausedChainIngestDefersReadResult(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		ls := &LedgerState{}
+		resume := ls.PauseChainIngest()
+		defer resume()
+		resumeNested := ls.PauseChainIngest()
+		defer resumeNested()
+
+		readErr := errors.New("read failed")
+		results := make(chan readChainResult, 1)
+		results <- readChainResult{err: readErr}
+		close(results)
+		done := make(chan error, 1)
+		go func() {
+			done <- ls.processBlocksFromSource(t.Context(), results,
+				blockSourceOptions{gated: true})
+		}()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("processed a read result while ingest was paused: %v", err)
+		default:
+		}
+
+		resumeNested()
+		resumeNested()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("resumed while the first pause was active: %v", err)
+		default:
+		}
+		resume()
+		require.ErrorIs(t, <-done, readErr)
+	})
 }
 
 // TestPauseChainIngestResumesFromExternalTip applies a trusted batch while the
@@ -597,6 +654,16 @@ func requireNothingCommitted(t *testing.T, h *externalIngestHarness) {
 	require.Empty(t, liveOutputs(t, h), "outputs were committed")
 }
 
+type observedIngestBlock struct {
+	gledger.Block
+	onSlotRead func()
+}
+
+func (b observedIngestBlock) SlotNumber() uint64 {
+	b.onSlotRead()
+	return b.Block.SlotNumber()
+}
+
 // TestApplyTrustedBatchTipMovesAfterGuard moves the ledger tip after the tip
 // guard has passed, as a rollback racing the batch would. The batch must be
 // reported stale, not as a pipeline restart, and commit nothing.
@@ -609,11 +676,18 @@ func TestApplyTrustedBatchTipMovesAfterGuard(t *testing.T) {
 		Point:       ocommon.NewPoint(5, bytes.Repeat([]byte{0x77}, 32)),
 		BlockNumber: 1,
 	}
-	h.ls.afterTrustedBatchGuard = func() { h.ls.SetTipForTesting(moved) }
+	firstPoint := blockPoint(blocks[0])
+	// The batch first reads this slot when it checks the chain for stored
+	// blocks, after the initial ledger tip check has passed.
+	blocks[0] = observedIngestBlock{
+		Block:      blocks[0],
+		onSlotRead: sync.OnceFunc(func() { setTestLedgerTip(h.ls, moved) }),
+	}
 	_, err := h.applyPaused(t, ocommon.Point{}, blocks)
 	require.ErrorIs(t, err, ErrStaleBatch)
 	require.NotErrorIs(t, err, errRestartLedgerPipeline)
 	require.Equal(t, moved, h.ls.Tip(), "the batch moved the ledger tip")
+	require.True(t, h.ls.chain.HoldsPoint(t.Context(), firstPoint), "the batch passed the initial tip check")
 	requireNothingCommitted(t, h)
 }
 
@@ -764,7 +838,9 @@ func TestApplyTrustedBatchCrossesEpochMatchesReplay(t *testing.T) {
 	h := newExternalIngestHarness(t, false)
 	h.prepareRollover(t)
 	var commits atomic.Int64
-	h.ls.afterLedgerWriteCommit = func() { commits.Add(1) }
+	h.ls.config.UtxoSet = ObserveLiveSetCommitsForTest(
+		h.ls.config.UtxoSet, func() { commits.Add(1) },
+	)
 	tip, err := h.applyPaused(t, ocommon.Point{}, blocks)
 	require.NoError(t, err)
 	require.Equal(t, blockPoint(blocks[len(blocks)-1]), tip)
@@ -816,9 +892,9 @@ func TestApplyTrustedBatchCrashRestart(t *testing.T) {
 		_, err := h.applyPaused(t, ocommon.Point{}, first)
 		require.NoError(t, err)
 		injected := errors.New("injected crash before metadata commit")
-		h.ls.trustedBatchBeforeCommit = func([]gledger.Block) error {
+		observeBlockSourceTipWrites(h.ls, func(_ ochainsync.Tip, _ ledgerdb.Txn) error {
 			return injected
-		}
+		})
 		_, err = h.applyPaused(t, firstTip, second)
 		require.ErrorIs(t, err, injected)
 		require.Equal(t, lastTip.Hash, h.cm.PrimaryChain().Tip().Point.Hash,

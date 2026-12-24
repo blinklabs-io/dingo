@@ -74,11 +74,11 @@ func TestIndexerDBRollbackDeletesEntriesInAMetadataOnlyWriteTransaction(
 	require.NoError(t, txn.Commit())
 
 	for idx := range produced {
-		_, ok, err := offsets.GetUtxoOffset(nil, txHash, uint32(idx)) // #nosec G115
+		_, ok, err := offsets.GetUtxoCborOffset(nil, txHash, uint32(idx)) // #nosec G115
 		require.NoError(t, err)
 		require.False(t, ok, "output %d keeps its offset", idx)
 	}
-	_, ok, err := offsets.GetTransactionOffset(nil, txHash)
+	_, ok, err := offsets.GetTransactionCborOffset(nil, txHash)
 	require.NoError(t, err)
 	require.False(t, ok)
 }
@@ -90,7 +90,7 @@ func TestIndexerDBRepairsAnOffsetThroughItsMetadataWriteTransaction(
 	fixture, _, candidate := indexedConsumer(t)
 	txHash := candidate.consumerTx.Hash().Bytes()
 	offsets := indexerOffsets(t, fixture.indexer)
-	data, ok, err := offsets.GetUtxoOffset(nil, txHash, 0)
+	data, ok, err := offsets.GetUtxoCborOffset(nil, txHash, 0)
 	require.NoError(t, err)
 	require.True(t, ok)
 	offset, err := DecodeUtxoOffset(data)
@@ -109,7 +109,7 @@ func TestIndexerDBRepairsAnOffsetThroughItsMetadataWriteTransaction(
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			require.NoError(t, offsets.DeleteUtxoOffset(nil, txHash, 0))
+			require.NoError(t, offsets.SetUtxoCborOffset(nil, txHash, 0, nil))
 			txn := NewMetadataOnlyTxn(
 				context.Background(), fixture.indexer, true,
 			)
@@ -123,7 +123,7 @@ func TestIndexerDBRepairsAnOffsetThroughItsMetadataWriteTransaction(
 			cleanup()
 			require.NoError(t, txn.Commit())
 
-			repaired, ok, err := offsets.GetUtxoOffset(nil, txHash, 0)
+			repaired, ok, err := offsets.GetUtxoCborOffset(nil, txHash, 0)
 			require.NoError(t, err)
 			require.True(t, ok, "the repair commits with the transaction")
 			require.Equal(t, data, repaired)

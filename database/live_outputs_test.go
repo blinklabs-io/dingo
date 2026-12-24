@@ -103,7 +103,7 @@ func TestExpiredBlockReadsLiveOutputFromLiveSet(t *testing.T) {
 	// Expire the block without the materialization PruneBlock does, so the
 	// offsets still name it.
 	expire := db.BlockBlobTxn()
-	require.NoError(t, db.tombstoneBlockTxn(expire, slot, blockHash))
+	require.NoError(t, tombstoneBlock(db, expire, slot, blockHash))
 	require.NoError(t, expire.Commit())
 	expire.Release()
 
@@ -178,7 +178,7 @@ func TestMigratePayloadOffsetsLocatesPayloadInLiveOutputOfExpiredBlock(
 		liveKey(txID, 0): output,
 	}})
 	expire := db.BlockBlobTxn()
-	require.NoError(t, db.tombstoneBlockTxn(expire, slot, blockHash))
+	require.NoError(t, tombstoneBlock(db, expire, slot, blockHash))
 	require.NoError(t, expire.Commit())
 	expire.Release()
 
@@ -237,7 +237,7 @@ func seedMaterializedLiveOutput(
 			AddedSlot:  slot, Amount: types.Uint64(1),
 		})
 	}))
-	_, err := db.PruneBlock(t.Context(), slot, blockHash)
+	_, _, err := db.PruneBlock(t.Context(), slot, blockHash)
 	require.NoError(t, err)
 	blobRead := db.Blob().NewTransaction(false)
 	defer blobRead.Rollback() //nolint:errcheck
@@ -372,7 +372,7 @@ func TestMigratePayloadOffsetsRelocatesAnExpiredRowToALaterLiveOutput(
 		ID: 50, Slot: 100, Hash: firstHash, Number: 0, Type: 1,
 		Cbor: append([]byte("witness-"), datum...),
 	}, nil))
-	_, err := db.PruneBlock(t.Context(), 100, firstHash)
+	_, _, err := db.PruneBlock(t.Context(), 100, firstHash)
 	require.NoError(t, err)
 
 	raw := rawSQLiteMetadataFixture(t, db)

@@ -39,7 +39,7 @@ func (a *NodeAdapter) AccountUTXOs(ctx context.Context,
 	stakeAddress string,
 	params PaginationParams,
 ) ([]AccountUTXOInfo, int, error) {
-	_, credentialTag, stakeKey, err := parseStakeAddress(stakeAddress)
+	_, credentialTag, stakeKey, err := a.parseStakeAddress(stakeAddress)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -50,19 +50,22 @@ func (a *NodeAdapter) AccountUTXOs(ctx context.Context,
 	txn := a.db().Transaction(ctx, false)
 	defer txn.Release()
 
-	if _, err := a.db().
-		GetAccountByCredential(ctx, credentialTag, stakeKey, true, txn); err != nil {
+	if _, err := a.accountByCredential(
+		ctx, credentialTag, stakeKey, txn,
+	); err != nil {
 		return nil, 0, err
 	}
 
 	// A stake credential's UTxO set is matched entirely by SQL (payment_key
-	// is irrelevant; staking_key alone is exact), so it does not need the
+	// is irrelevant; staking_key with its credential tag is exact, the tag
+	// keeping a key account apart from a script account with the same
+	// hash), so it does not need the
 	// CBOR-based exact-address filtering that AddressUTXOs does. That makes
 	// a cheap SQL COUNT and a LIMIT/OFFSET-bound fetch safe: unlike
 	// AddressUTXOs, this query never has to materialize the full UTxO
 	// history to page or total a large stake account.
 	addressPatterns := []models.UtxoAddressPattern{
-		{DelegationPart: stakeKey},
+		{DelegationPart: stakeKey, DelegationTag: &credentialTag},
 	}
 	total, err := a.db().
 		CountUtxosByAddressWithOrdering(
@@ -101,7 +104,14 @@ func (a *NodeAdapter) AccountUTXOs(ctx context.Context,
 		)
 	}
 
-	txBlockHashes, err := a.addressUtxoBlockHashes(ctx, paged)
+	if a.afterUTXOPage != nil {
+		a.afterUTXOPage()
+	}
+	// Block hashes are read in this snapshot so a rollback cannot leave a row
+	// without one. Output CBOR resolves through reads of its own; holding the
+	// snapshot's connection across them lets concurrent requests exhaust the
+	// read pool waiting on each other.
+	txBlockHashes, err := a.addressUtxoBlockHashes(ctx, paged, txn)
 	if err != nil {
 		return nil, 0, fmt.Errorf(
 			"get block hashes for account UTxOs %q: %w",
@@ -109,6 +119,7 @@ func (a *NodeAdapter) AccountUTXOs(ctx context.Context,
 			err,
 		)
 	}
+	txn.Release()
 	// Inline datum, reference script, and the exact payment address are not
 	// persisted in metadata rows, so resolve each paged UTxO's CBOR (hot
 	// cache -> block LRU -> cold blob extract) and recover them from the
@@ -161,12 +172,13 @@ func (a *NodeAdapter) AccountWithdrawals(ctx context.Context,
 	stakeAddress string,
 	params PaginationParams,
 ) ([]AccountWithdrawalInfo, int, error) {
-	_, credentialTag, stakeKey, err := parseStakeAddress(stakeAddress)
+	_, credentialTag, stakeKey, err := a.parseStakeAddress(stakeAddress)
 	if err != nil {
 		return nil, 0, err
 	}
-	if _, err := a.db().
-		GetAccountByCredential(ctx, credentialTag, stakeKey, true, nil); err != nil {
+	if _, err := a.accountByCredential(
+		ctx, credentialTag, stakeKey, nil,
+	); err != nil {
 		return nil, 0, err
 	}
 
@@ -235,8 +247,8 @@ func (a *NodeAdapter) AccountWithdrawals(ctx context.Context,
 func (a *NodeAdapter) AccountTransactions(ctx context.Context,
 	stakeAddress string,
 	params TransactionRangeParams,
-) ([]AccountTransactionInfo, int, error) {
-	stakeAddr, credentialTag, stakeKey, err := parseStakeAddress(stakeAddress)
+) (_ []AccountTransactionInfo, _ int, err error) {
+	stakeAddr, credentialTag, stakeKey, err := a.parseStakeAddress(stakeAddress)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -247,12 +259,21 @@ func (a *NodeAdapter) AccountTransactions(ctx context.Context,
 	if err != nil {
 		return nil, 0, err
 	}
-	if _, err := a.db().
-		GetAccountByCredential(ctx, credentialTag, stakeKey, true, nil); err != nil {
+	db := a.db()
+	txn, err := a.openRangeSnapshot(ctx)
+	if err != nil {
 		return nil, 0, err
 	}
-
-	from, fromSatisfiable, err := a.resolveBlockRangeBound(ctx, params.From, true)
+	defer txn.Release()
+	defer finishRangeRead(ctx, txn, &err)
+	if _, err := a.accountByCredential(
+		ctx, credentialTag, stakeKey, txn,
+	); err != nil {
+		return nil, 0, err
+	}
+	from, fromSatisfiable, err := a.resolveBlockRangeBound(
+		ctx, txn, params.From, true,
+	)
 	if err != nil {
 		return nil, 0, fmt.Errorf(
 			"resolve account transactions from range: %w",
@@ -262,7 +283,9 @@ func (a *NodeAdapter) AccountTransactions(ctx context.Context,
 	if !fromSatisfiable {
 		return []AccountTransactionInfo{}, 0, nil
 	}
-	to, toSatisfiable, err := a.resolveBlockRangeBound(ctx, params.To, false)
+	to, toSatisfiable, err := a.resolveBlockRangeBound(
+		ctx, txn, params.To, false,
+	)
 	if err != nil {
 		return nil, 0, fmt.Errorf(
 			"resolve account transactions to range: %w",
@@ -274,14 +297,14 @@ func (a *NodeAdapter) AccountTransactions(ctx context.Context,
 	}
 
 	offset := (params.Pagination.Page - 1) * params.Pagination.Count
-	total, err := a.db().
+	total, err := db.
 		CountAddressTransactionsByCredential(
 			ctx,
 			credentialTag,
 			stakeKey,
 			from,
 			to,
-			nil,
+			txn,
 		)
 	if err != nil {
 		return nil, 0, fmt.Errorf(
@@ -293,7 +316,7 @@ func (a *NodeAdapter) AccountTransactions(ctx context.Context,
 	if offset >= total {
 		return []AccountTransactionInfo{}, total, nil
 	}
-	rows, err := a.db().
+	rows, err := db.
 		GetAddressTransactionsByCredential(
 			ctx,
 			credentialTag,
@@ -303,32 +326,12 @@ func (a *NodeAdapter) AccountTransactions(ctx context.Context,
 			params.Pagination.Order,
 			from,
 			to,
-			nil,
+			txn,
 		)
 	if err != nil {
 		return nil, 0, fmt.Errorf(
 			"get account transactions for %q: %w",
 			stakeAddress,
-			err,
-		)
-	}
-
-	// Resolve the payment-credential script/key bit only for the distinct
-	// payment keys on this page (<= len(rows)), not the credential's full
-	// history.
-	paymentKeys := make(map[string][]byte, len(rows))
-	for _, row := range rows {
-		paymentKeys[hex.EncodeToString(row.PaymentKey)] = row.PaymentKey
-	}
-	keyList := make([][]byte, 0, len(paymentKeys))
-	for _, key := range paymentKeys {
-		keyList = append(keyList, key)
-	}
-	scriptFlags, err := a.db().
-		GetUtxoPaymentScriptByCredential(ctx, credentialTag, stakeKey, keyList, nil)
-	if err != nil {
-		return nil, 0, fmt.Errorf(
-			"resolve account transaction payment credential types: %w",
 			err,
 		)
 	}
@@ -362,11 +365,10 @@ func (a *NodeAdapter) AccountTransactions(ctx context.Context,
 			)
 		}
 
-		// A payment key with no matching UTxO row (should not happen: every
-		// address_transaction row is sourced from a UTxO row) defaults to
-		// key-hash, matching the fallback used elsewhere.
+		// The row's own payment_script names the address: a key and a
+		// script credential may share hash bytes.
 		addressType := credentialTag << 1
-		if scriptFlags[hex.EncodeToString(row.PaymentKey)] {
+		if row.PaymentScript {
 			addressType |= 1
 		}
 		addr, err := lcommon.NewAddressFromParts(
@@ -411,11 +413,20 @@ func (a *NodeAdapter) AccountTransactions(ctx context.Context,
 //     block is used. If there is no preceding block, the range is empty.
 //     A bound beyond the latest block resolves to the latest block.
 //
+// The lookup runs in txn, which the caller also uses for the row queries the
+// bound filters, so both see one chain state across a rollback on a block
+// store with snapshot reads; otherwise the caller's finishRangeRead discards
+// a result that a rollback overlapped. A rollback
+// removes a block's metadata with its block index entry, so while the
+// IndexerDB tip names a block the ledger rolled back, the tip lookup fails
+// rather than resolving the bound on another chain.
+//
 // An explicit ":index" sub-position is honored only when the exact block
 // was found; a gap-fallback ignores it and defaults to the start (from)
 // or end (to) of the resolved block, since the requested index was
 // scoped to a block that does not exist.
 func (a *NodeAdapter) resolveBlockRangeBound(ctx context.Context,
+	txn *database.Txn,
 	pos *BlockRangePosition,
 	lower bool,
 ) (*models.AddressTransactionPosition, bool, error) {
@@ -425,11 +436,7 @@ func (a *NodeAdapter) resolveBlockRangeBound(ctx context.Context,
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
-	db := a.db()
-	txn := db.Transaction(ctx, false)
-	defer txn.Rollback() //nolint:errcheck
-
-	tip, err := db.GetTip(txn)
+	tip, err := a.db().GetTip(txn)
 	if err != nil {
 		return nil, false, fmt.Errorf("get chain tip for block range: %w", err)
 	}
@@ -449,14 +456,16 @@ func (a *NodeAdapter) resolveBlockRangeBound(ctx context.Context,
 	if len(tip.Point.Hash) == 0 {
 		return nil, false, nil
 	}
-	tipID, err := database.BlockIDByPointMetadataTxn(txn, tip.Point)
+	tipID, err := tipBlockID(txn, tip.Point)
 	if err != nil {
 		return nil, false, fmt.Errorf("resolve block range tip: %w", err)
 	}
 	bound := database.BlockNumberBound{
 		HighestID: tipID, HighestNumber: tip.BlockNumber, Resolved: true,
 	}
-	block, err := database.BlockNumberBoundaryTxn(ctx, txn, blockNumber, bound, lower)
+	block, err := database.BlockNumberBoundaryTxn(
+		ctx, txn, blockNumber, bound, lower,
+	)
 	if cancelErr := ctx.Err(); cancelErr != nil {
 		return nil, false, cancelErr
 	}
@@ -481,5 +490,33 @@ func (a *NodeAdapter) resolveBlockRangeBound(ctx context.Context,
 			pos.Block,
 			err,
 		)
+	}
+}
+
+// openRangeSnapshot opens the read snapshot a block-range listing resolves its
+// bounds and reads its rows in. A block store with snapshot reads has its
+// view fixed together with the metadata view, so a commit cannot land between
+// them. A store without them (S3, GCS) serves each block read live; the
+// listing closes that gap with finishRangeRead.
+func (a *NodeAdapter) openRangeSnapshot(
+	ctx context.Context,
+) (*database.Txn, error) {
+	txn, _, err := database.NewReadSnapshotContext(ctx, a.db())
+	if err != nil {
+		return nil, fmt.Errorf("open block range snapshot: %w", err)
+	}
+	return txn, nil
+}
+
+// finishRangeRead runs after the last read of a block-range listing and
+// replaces its outcome with a retryable ErrTipBlockUnavailable when a rollback
+// began or finished since the snapshot opened, because the bounds and rows may
+// then come from different chains. A cancelled request keeps its own error.
+func finishRangeRead(ctx context.Context, txn *database.Txn, errp *error) {
+	if ctx.Err() != nil {
+		return
+	}
+	if err := txn.CheckNoDestructiveTransition(); err != nil {
+		*errp = fmt.Errorf("%w: %w", ErrTipBlockUnavailable, err)
 	}
 }

@@ -455,3 +455,45 @@ func TestAddTransactionAppliesLimitOfSubmittedEra(t *testing.T) {
 	require.Equal(t, uint(ledgerSize-1), sizeErr.MaxTxSize)
 	require.Zero(t, v.validated.Load(), "ledger rules ran for oversized tx")
 }
+
+// currentEraLimitValidator reports maxSize as the current Conway era's limit.
+// Its MaxTxSize knows no limit, so only the current-era contract can refuse.
+type currentEraLimitValidator struct {
+	sizeLimitValidator
+	maxSize uint
+}
+
+func newCurrentEraLimitValidator(maxSize uint) *currentEraLimitValidator {
+	return &currentEraLimitValidator{
+		sizeLimitValidator: sizeLimitValidator{eraLimits: map[uint]uint{}},
+		maxSize:            maxSize,
+	}
+}
+
+func (v *currentEraLimitValidator) CurrentTxSizeLimit() (uint, uint, bool) {
+	return uint(conway.EraIdConway), v.maxSize, true
+}
+
+// TestCheckSubmittedTxSizeMeasuresAsCurrentEra checks submitted bytes, whose
+// era is not yet known, by the current era's ledger measure: framing the
+// measure excludes must not count, and a ledger size over the limit is
+// refused.
+func TestCheckSubmittedTxSizeMeasuresAsCurrentEra(t *testing.T) {
+	t.Parallel()
+
+	txBytes, ledgerSize := decodeTestTx(t)
+	indefinite := append(append([]byte{0x9f}, txBytes[1:]...), 0xff)
+	require.Greater(t, len(indefinite), ledgerSize)
+
+	atLimit := newCurrentEraLimitValidator(uint(ledgerSize))
+	m := newTestMempoolWithValidator(t, atLimit)
+	defer m.Stop(context.Background())
+	require.NoError(t, m.CheckSubmittedTxSize(indefinite))
+
+	overLimit := newCurrentEraLimitValidator(uint(ledgerSize - 1))
+	m = newTestMempoolWithValidator(t, overLimit)
+	defer m.Stop(context.Background())
+	var sizeErr shelley.MaxTxSizeUtxoError
+	require.ErrorAs(t, m.CheckSubmittedTxSize(txBytes), &sizeErr)
+	require.Equal(t, uint(ledgerSize), sizeErr.TxSize)
+}

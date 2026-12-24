@@ -184,8 +184,8 @@ const (
 	//
 	// Applies to every KoiosClient, not only node-parity's live
 	// per-epoch checking that this investigation was run against:
-	// observer.go's in-process Observer and fetch.go's Fetch
-	// both construct their client through this same NewKoiosClient, and
+	// observer.go's in-process Observer and fetch.go's FetchEpochWithPools
+	// callers both construct their client through this same NewKoiosClient, and
 	// each one makes is still a single bounded, page-sized Koios API call
 	// (koiosPageSize) -- a long-running bulk fetch is many such calls over
 	// time, not one call carrying a larger payload, so it has no distinct
@@ -293,7 +293,7 @@ type KoiosPoolHistoryItem struct {
 // Deliberately not modeled: the Conway governance parameters
 // (pvt_*/dvt_*/committee_*/gov_action_*/drep_*/min_fee_ref_script_cost_per_byte),
 // and nonce/block_hash/extra_entropy. Both are classified explicitly in
-// koiosCoverageMatrix; see CompareEpochProtocolParams for why each is left to
+// the Koios parity reference; see CompareEpochProtocolParams for why each is left to
 // follow-up work rather than compared unverified.
 type KoiosEpochParamsResp struct {
 	EpochNo uint64 `json:"epoch_no"`
@@ -460,6 +460,10 @@ type KoiosClient struct {
 	koios408InitialBackoff time.Duration
 	koios408MaxBackoff     time.Duration
 
+	// sleep, when non-nil, replaces waitCtx for retry delays so tests can
+	// observe the requested delay without waiting.
+	sleep func(ctx context.Context, d time.Duration) error
+
 	// txInfoBatchSize and txInfoConcurrency are SetTxInfoLimits' values;
 	// zero means the package default.
 	txInfoBatchSize   int
@@ -480,8 +484,8 @@ func validateKoiosClientNetwork(network string) error {
 }
 
 // validateKoiosNetwork rejects any network the reward/account comparison
-// doesn't support. Called by Fetch (the live-fetch path) and by
-// Check/CheckEpoch (the cache-only path, which never constructs a KoiosClient
+// doesn't support. Called by the live-fetch path (NewKoiosClient) and by
+// CheckEpoch (the cache-only path, which never constructs a KoiosClient
 // and so would otherwise let an unsupported network reach
 // compareEpochAccounts/StakeAddressFromCredential unvalidated, deriving stake
 // addresses with the wrong network ID instead of erroring). Every network
@@ -932,6 +936,15 @@ func retryAfterDelay(resp *http.Response) time.Duration {
 	return koiosBurstCooldown
 }
 
+// wait blocks for a retry delay through the client's sleep seam, defaulting
+// to waitCtx.
+func (k *KoiosClient) wait(ctx context.Context, d time.Duration) error {
+	if k.sleep != nil {
+		return k.sleep(ctx, d)
+	}
+	return waitCtx(ctx, d)
+}
+
 func waitCtx(ctx context.Context, d time.Duration) error {
 	if d <= 0 {
 		return nil
@@ -1063,7 +1076,7 @@ func (k *KoiosClient) getAttempts(
 	// by ctx cancellation — either way, the caller should return it as-is.
 	retryOrFail := func(attempt int, delay time.Duration, failFmt string, failArgs ...any) error {
 		if attempt < koiosMaxRetries-1 {
-			return waitCtx(ctx, delay)
+			return k.wait(ctx, delay)
 		}
 		return fmt.Errorf(failFmt, failArgs...)
 	}
@@ -1195,9 +1208,8 @@ func (k *KoiosClient) getAttempts(
 				// Logged through the package-level default rather than
 				// an injected logger: one KoiosClient serves the
 				// concurrent chunk fetchers, so it deliberately holds no
-				// logger field. cmd/dingo and
-				// cmd/node-parity call slog.SetDefault before building
-				// one, so this lands wherever the binary's own output
+				// logger field. cmd/dingo calls slog.SetDefault before
+				// building one, so this lands wherever the binary's own output
 				// goes.
 				slog.Warn(
 					"koiosparity: koios request timed out (408), retrying",
@@ -1206,7 +1218,7 @@ func (k *KoiosClient) getAttempts(
 					"max_retries", k.koios408MaxRetries,
 					"backoff", delay,
 				)
-				if err := waitCtx(ctx, delay); err != nil {
+				if err := k.wait(ctx, delay); err != nil {
 					return nil, err
 				}
 				timeoutAttempt++
@@ -1287,7 +1299,7 @@ func (k *KoiosClient) postAttempts(
 	// See get()'s identical helper for the meaning of retryOrFail's return.
 	retryOrFail := func(attempt int, delay time.Duration, failFmt string, failArgs ...any) error {
 		if attempt < koiosMaxRetries-1 {
-			return waitCtx(ctx, delay)
+			return k.wait(ctx, delay)
 		}
 		return fmt.Errorf(failFmt, failArgs...)
 	}
@@ -1410,7 +1422,7 @@ func (k *KoiosClient) postAttempts(
 					"max_retries", k.koios408MaxRetries,
 					"backoff", delay,
 				)
-				if err := waitCtx(ctx, delay); err != nil {
+				if err := k.wait(ctx, delay); err != nil {
 					return nil, err
 				}
 				timeoutAttempt++

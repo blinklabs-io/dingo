@@ -26,9 +26,17 @@ import (
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/ledgerdb/dbadapter"
 	"github.com/blinklabs-io/dingo/database/models"
+	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
 )
+
+func setTestLedgerTip(ls *LedgerState, tip ochainsync.Tip) {
+	ls.Lock()
+	defer ls.Unlock()
+	ls.currentTip = cloneTip(tip)
+	ls.publishSnapshotsLocked()
+}
 
 // fxAttachLedgerDB gives a ledger built as a struct literal what
 // NewLedgerState gives one: the database's LedgerDB set, and the ledger as

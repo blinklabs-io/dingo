@@ -21,10 +21,10 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"math"
 	"net"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -97,34 +97,6 @@ func (e leiosForgedEBEntry) offeredEndorserBlockSlot() *uint64 {
 	}
 }
 
-// leiosOfferRelayAllowed reports whether an endorser block at slot may be
-// offered to a peer: only if slot is at least LeiosMinOfferLead slots above
-// this node's immutable tip. The reference peer disconnects a node that offers
-// an endorser block below the peer's own immutable tip, and each side compares
-// against its own tip, so the lead is the margin that keeps an honest peer
-// whose tip is slightly ahead from dropping the connection.
-//
-// An unavailable immutable point reads as slot 0, as the reference reads an
-// empty chain. Without a ledger nothing is gated. A failed lookup refuses the
-// offer rather than risk a disconnect.
-func (o *Ouroboros) leiosOfferRelayAllowed(slot uint64) bool {
-	if o.leiosImmutableSlot == nil {
-		return true
-	}
-	immutable, found, err := o.leiosImmutableSlot(context.Background())
-	if err != nil {
-		return false
-	}
-	if !found {
-		immutable = 0
-	}
-	lead := o.config.LeiosMinOfferLead
-	if lead > math.MaxUint64-immutable {
-		return false
-	}
-	return slot >= immutable+lead
-}
-
 // prototype-2026w31 accepts announcements for up to ten minutes, and only
 // relays them while they are at most five minutes old. The reference node
 // measures these bounds from the announced slot's wall-clock onset. Dingo
@@ -147,6 +119,14 @@ type leiosAnnouncement struct {
 	electionKey string
 }
 
+// leiosAnnouncementValidation is one copy's reservation to validate a header.
+// earliest is the earliest reception of any other copy of the same header
+// that arrived while this one held the reservation; it is reported only if
+// this copy verifies. Guarded by leiosAnnouncementsMu.
+type leiosAnnouncementValidation struct {
+	earliest time.Time
+}
+
 type leiosPendingRelayAnnouncement struct {
 	key       string
 	raw       []byte
@@ -157,6 +137,9 @@ type leiosDeferredAnnouncement struct {
 	raw    []byte
 	source string
 	done   <-chan any
+	// receivedAt is when the header first reached this node. A retry
+	// reports this time, not the retry time, once verification succeeds.
+	receivedAt time.Time
 }
 
 const leiosMaxDeferredAnnouncements = 128
@@ -180,12 +163,18 @@ var errLeiosAnnouncementValidationBudget = errors.New(
 	"leios announcement validation budget exhausted",
 )
 
+// errLeiosAnnouncementInFlight reports that another copy of the same header is
+// still being validated or recorded. It is not a fault of the announcement.
+var errLeiosAnnouncementInFlight = errors.New(
+	"leios announcement is already being validated",
+)
+
 var errLeiosAnnouncementLocalState = errors.New(
 	"local leios announcement state unavailable",
 )
 
-var errLeiosAnnouncementClockSkew = errors.New(
-	"announcement is within the permitted clock-skew window",
+var errLeiosAnnouncementExceedsClockSkew = errors.New(
+	"leios announcement exceeds permitted clock skew",
 )
 
 const (
@@ -285,13 +274,22 @@ func validateLeiosNotifyVoteOffer(m *oleiosnotify.MsgVotesOffer) error {
 	return nil
 }
 
+// reserveLeiosAnnouncementValidation reserves the validation of the header
+// key, received at receivedAt. A copy of a header that another copy is still
+// validating returns errLeiosAnnouncementInFlight; its receivedAt is kept with
+// that reservation, so the copy that verifies reports the earlier time. A
+// copy of a header already recorded is known, even while the copy that
+// recorded it has not reported yet: it verified, so this copy reports its own
+// reception.
 func (o *Ouroboros) reserveLeiosAnnouncementValidation(
 	key string,
 	ebHash lcommon.Blake2b256,
 	ebSize uint64,
 	headerRaw []byte,
+	receivedAt time.Time,
 ) (bool, func(), error) {
 	o.leiosAnnouncementsMu.Lock()
+	validation, inFlight := o.leiosAnnouncementInFlight[key]
 	if previous, exists := o.leiosAnnouncements[key]; exists {
 		o.leiosAnnouncementsMu.Unlock()
 		if previous.ebHash == ebHash && previous.ebSize == ebSize &&
@@ -302,9 +300,15 @@ func (o *Ouroboros) reserveLeiosAnnouncementValidation(
 			"announcement is inconsistent with a previously observed ranking block",
 		)
 	}
-	if _, exists := o.leiosAnnouncementInFlight[key]; exists {
+	if inFlight {
+		// The key is the header hash, so this copy is the header being
+		// validated.
+		if !receivedAt.IsZero() && (validation.earliest.IsZero() ||
+			receivedAt.Before(validation.earliest)) {
+			validation.earliest = receivedAt
+		}
 		o.leiosAnnouncementsMu.Unlock()
-		return true, nil, nil
+		return true, nil, errLeiosAnnouncementInFlight
 	}
 	if len(
 		o.leiosAnnouncementInFlight,
@@ -312,13 +316,37 @@ func (o *Ouroboros) reserveLeiosAnnouncementValidation(
 		o.leiosAnnouncementsMu.Unlock()
 		return false, nil, errLeiosAnnouncementValidationBudget
 	}
-	o.leiosAnnouncementInFlight[key] = struct{}{}
+	validation = &leiosAnnouncementValidation{}
+	o.leiosAnnouncementInFlight[key] = validation
 	o.leiosAnnouncementsMu.Unlock()
 	return false, func() {
 		o.leiosAnnouncementsMu.Lock()
-		delete(o.leiosAnnouncementInFlight, key)
+		if o.leiosAnnouncementInFlight[key] == validation {
+			delete(o.leiosAnnouncementInFlight, key)
+		}
 		o.leiosAnnouncementsMu.Unlock()
 	}, nil
+}
+
+// finishLeiosAnnouncementValidation ends the caller's reservation for the
+// header key and returns the earliest of receivedAt and the receptions of the
+// copies that arrived while it was held. A copy that arrives after this call
+// finds the header recorded and reports its own time, or takes a new
+// reservation; no copy falls between the two.
+func (o *Ouroboros) finishLeiosAnnouncementValidation(
+	key string,
+	receivedAt time.Time,
+) time.Time {
+	o.leiosAnnouncementsMu.Lock()
+	defer o.leiosAnnouncementsMu.Unlock()
+	if validation, ok := o.leiosAnnouncementInFlight[key]; ok {
+		delete(o.leiosAnnouncementInFlight, key)
+		if !validation.earliest.IsZero() &&
+			(receivedAt.IsZero() || validation.earliest.Before(receivedAt)) {
+			receivedAt = validation.earliest
+		}
+	}
+	return receivedAt
 }
 
 func leiosAnnouncementMatches(raw []byte, point ocommon.Point) bool {
@@ -345,6 +373,14 @@ type leiosDeliveryReservation struct {
 	header bool
 }
 
+// leiosEvictedAnnouncement is an announcement whose log entry was evicted
+// while its delivery was reserved. The send can still complete, so the
+// announcement is kept to be recorded once it does.
+type leiosEvictedAnnouncement struct {
+	raw       []byte
+	expiresAt time.Time
+}
+
 type leiosForgedEBLogItem struct {
 	index int
 	entry leiosForgedEBEntry
@@ -356,8 +392,10 @@ type leiosForgedEBLogItem struct {
 // Head entries are pruned whenever every registered connection's cursor
 // has advanced past them, so memory scales with the largest per-connection
 // backlog rather than total uptime. When no connections are registered, the
-// log is empty unless a failed delivery is pinned for retry. A new connection
-// normally registers at the current tail, or at the oldest pinned retry.
+// log holds only failed deliveries pinned for retry and announcements that
+// are still relayable. A new connection normally registers at the current
+// tail, or at the oldest pinned retry, but first reads those retained
+// announcements, so it never receives a vote before its announcement.
 // Connections are removed via removeConn, which triggers an immediate prune.
 //
 // The wake channel is closed and replaced on every append so all server
@@ -383,6 +421,25 @@ type leiosForgedEBLog struct {
 	retryCursors map[string]int
 	wakeCh       chan struct{}
 	announced    map[string]map[string]time.Time
+	// announcedRbs holds, per connection, the ranking-block hashes of the
+	// announcements already sent on it. The reference node disconnects a
+	// peer that offers a vote whose ranking block that same peer has not
+	// announced to it (ExnLeiosVoteWithoutAnnouncement), so a vote is sent
+	// on a connection only when its ranking block is in this set.
+	announcedRbs map[string]map[lcommon.Blake2b256]time.Time
+	// evictedInFlight holds, per connection, the announcement whose reserved
+	// entry was evicted before the send completed. complete records it as
+	// announced only if that send succeeds.
+	evictedInFlight map[string]leiosEvictedAnnouncement
+	// backfillUntil marks, for a connection that started reading before its
+	// opening position to receive still-relayable announcements, the index
+	// it would otherwise have started at. Below it only announcements are
+	// sent: votes and offers from before the connection opened are not
+	// replayed.
+	backfillUntil map[string]int
+	// rbHashEncoding selects the chain's ranking-block identity, which is
+	// what a vote's AnnouncingRbHash names. Nil uses the default encoding.
+	rbHashEncoding func() lcommon.DijkstraHeaderHashEncoding
 	// offered holds the endorser-block parts already offered on each
 	// connection. A receiver ends the connection on a second offer of the
 	// same body or closure, and the same part can be queued again: a peer
@@ -427,7 +484,11 @@ func newLeiosForgedEBLog() *leiosForgedEBLog {
 		retryCursors: make(map[string]int),
 		wakeCh:       make(chan struct{}),
 		announced:    make(map[string]map[string]time.Time),
+		announcedRbs: make(map[string]map[lcommon.Blake2b256]time.Time),
 		offered:      make(map[string]map[leiosOfferedPart]struct{}),
+
+		backfillUntil:   make(map[string]int),
+		evictedInFlight: make(map[string]leiosEvictedAnnouncement),
 	}
 }
 
@@ -511,7 +572,8 @@ func (l *leiosForgedEBLog) evictOldestTransientLocked() {
 }
 
 func (l *leiosForgedEBLog) removeItemLocked(offset, index int) {
-	if !l.items[offset].entry.isEndorserBlockOffer() {
+	evicted := l.items[offset].entry
+	if !evicted.isEndorserBlockOffer() {
 		l.transientCount--
 	}
 	clear(l.items[offset : offset+1])
@@ -520,6 +582,16 @@ func (l *leiosForgedEBLog) removeItemLocked(offset, index int) {
 	for connKey, reservation := range l.reservations {
 		if reservation.index == index {
 			delete(l.reservations, connKey)
+			raw := evicted.announcement
+			if reservation.header {
+				raw = evicted.dependencyHeader
+			}
+			if len(raw) > 0 {
+				l.evictedInFlight[connKey] = leiosEvictedAnnouncement{
+					raw:       raw,
+					expiresAt: evicted.expiresAt,
+				}
+			}
 		}
 	}
 	for connKey, retry := range l.retryCursors {
@@ -582,8 +654,9 @@ func (l *leiosForgedEBLog) nextWhileConnected(
 		delete(l.reservations, connKey)
 	}
 	if _, exists := l.cursors[connKey]; !exists {
-		// New connection: start at the current tail.
-		l.cursors[connKey] = l.tail
+		// New connection: start at the current tail, behind any
+		// announcements that are still relayable.
+		l.startCursorLocked(connKey, l.tail)
 	}
 	if l.skipExcludedLocked(connKey) {
 		l.pruneLocked()
@@ -592,6 +665,11 @@ func (l *leiosForgedEBLog) nextWhileConnected(
 	for identity, expiry := range l.announced[connKey] {
 		if !expiry.IsZero() && !now.Before(expiry) {
 			delete(l.announced[connKey], identity)
+		}
+	}
+	for rbHash, expiry := range l.announcedRbs[connKey] {
+		if !expiry.IsZero() && !now.Before(expiry) {
+			delete(l.announcedRbs[connKey], rbHash)
 		}
 	}
 	cursor := l.cursors[connKey]
@@ -618,7 +696,9 @@ func (l *leiosForgedEBLog) nextWhileConnected(
 			!l.announcedToLocked(connKey, item.entry.dependencyHeader)
 		if (len(item.entry.announcement) > 0 &&
 			l.announcedToLocked(connKey, item.entry.announcement)) ||
-			l.offeredToLocked(connKey, item.entry) {
+			l.offeredToLocked(connKey, item.entry) ||
+			l.voteUnannouncedToLocked(connKey, item.entry) ||
+			l.beforeConnectionOpenedLocked(connKey, item) {
 			cursor = item.index + 1
 			l.cursors[connKey] = cursor
 			if retry {
@@ -628,8 +708,13 @@ func (l *leiosForgedEBLog) nextWhileConnected(
 				}
 				l.advanceRetryCursorLocked(connKey, cursor)
 			}
+			// An entry this connection originated must not be sent back to
+			// it, including one queued behind the entry just skipped.
+			l.skipExcludedLocked(connKey)
+			cursor = l.cursors[connKey]
 			continue
 		}
+		delete(l.evictedInFlight, connKey)
 		l.reservations[connKey] = leiosDeliveryReservation{
 			index:  cursor,
 			retry:  retry,
@@ -656,7 +741,79 @@ func (l *leiosForgedEBLog) nextWhileConnected(
 		return &item.entry, l.wakeCh
 	}
 	l.cursors[connKey] = l.tail
+	delete(l.backfillUntil, connKey)
 	return nil, l.wakeCh
+}
+
+// voteUnannouncedToLocked reports whether entry is a vote for a ranking block
+// whose announcement has not been sent on connKey. Such a vote is dropped for
+// that connection rather than held: the reference node likewise relays only
+// votes for announcements it has relayed (NotAnnounced in VoteState.addVote),
+// and a held vote could reach the peer past its deadline, which the peer also
+// answers with a disconnect (ExnLeiosVoteTooLate).
+func (l *leiosForgedEBLog) voteUnannouncedToLocked(
+	connKey string,
+	entry leiosForgedEBEntry,
+) bool {
+	if entry.vote == nil {
+		return false
+	}
+	_, announced := l.announcedRbs[connKey][entry.vote.AnnouncingRbHash]
+	return !announced
+}
+
+// beforeConnectionOpenedLocked reports whether item precedes the position
+// connKey opened at and is not an announcement. Only announcements are
+// backfilled to a new connection.
+func (l *leiosForgedEBLog) beforeConnectionOpenedLocked(
+	connKey string,
+	item leiosForgedEBLogItem,
+) bool {
+	until, backfilling := l.backfillUntil[connKey]
+	if !backfilling {
+		return false
+	}
+	if item.index >= until {
+		delete(l.backfillUntil, connKey)
+		return false
+	}
+	return len(item.entry.announcement) == 0
+}
+
+// startCursorLocked places a new connection's cursor at opening, or at the
+// oldest retained announcement that is still relayable if that comes first,
+// so the connection is sent those announcements before any later vote for
+// their ranking blocks. The reference node starts every peer at the head of
+// its notification log for the same reason (NotifyLog.notifyLogStart).
+// Callers must hold l.mu.
+func (l *leiosForgedEBLog) startCursorLocked(connKey string, opening int) {
+	cursor := opening
+	now := time.Now()
+	for _, item := range l.items {
+		if item.index >= opening {
+			break
+		}
+		if l.retainedAnnouncementLocked(item, now) {
+			cursor = item.index
+			break
+		}
+	}
+	l.cursors[connKey] = cursor
+	if cursor < opening {
+		l.backfillUntil[connKey] = opening
+	}
+}
+
+// retainedAnnouncementLocked reports whether item is an announcement kept for
+// connections that open later: one with a relay deadline that has not passed.
+// An announcement without a deadline is not kept past the cursors reading it.
+func (l *leiosForgedEBLog) retainedAnnouncementLocked(
+	item leiosForgedEBLogItem,
+	now time.Time,
+) bool {
+	return len(item.entry.announcement) > 0 &&
+		!item.entry.expiresAt.IsZero() &&
+		now.Before(item.entry.expiresAt)
 }
 
 // complete commits a reserved cursor only after the LeiosNotify server has
@@ -674,6 +831,16 @@ func (l *leiosForgedEBLog) complete(
 	}
 	reserved, ok := l.reservations[connKey]
 	if !ok {
+		if evicted, found := l.evictedInFlight[connKey]; found {
+			delete(l.evictedInFlight, connKey)
+			if delivered {
+				l.rememberAnnouncementLocked(
+					connKey,
+					evicted.raw,
+					evicted.expiresAt,
+				)
+			}
+		}
 		return
 	}
 	delete(l.reservations, connKey)
@@ -739,8 +906,8 @@ func (l *leiosForgedEBLog) offeredToLocked(
 }
 
 // rememberOfferLocked records a delivered offer for connKey. Past
-// leiosEBLogMaxEntries the lowest slots are forgotten first: the relay lead
-// keeps an offer that old from being sent at all.
+// leiosEBLogMaxEntries the lowest slots are forgotten first: an offer expires
+// with its announcement long before its record is forgotten.
 func (l *leiosForgedEBLog) rememberOfferLocked(
 	connKey string,
 	entry leiosForgedEBEntry,
@@ -776,6 +943,19 @@ func (l *leiosForgedEBLog) rememberAnnouncementLocked(
 		l.announced[connKey] = make(map[string]time.Time)
 	}
 	l.announced[connKey][leiosAnnouncementIdentity(raw)] = expiry
+	header, err := decodeLeiosAnnouncementHeader(raw)
+	if err != nil {
+		return
+	}
+	encoding := lcommon.DijkstraHeaderHashBodyAndSignature
+	if l.rbHashEncoding != nil {
+		encoding = l.rbHashEncoding()
+	}
+	if l.announcedRbs[connKey] == nil {
+		l.announcedRbs[connKey] = make(map[lcommon.Blake2b256]time.Time)
+	}
+	rbHash := dijkstraHeaderWithHashEncoding(header, encoding).Hash()
+	l.announcedRbs[connKey][rbHash] = expiry
 }
 
 func (l *leiosForgedEBLog) ownsReservation(
@@ -908,6 +1088,9 @@ func (l *leiosForgedEBLog) removeConnLocked(connKey string) {
 	}
 	delete(l.cursors, connKey)
 	delete(l.announced, connKey)
+	delete(l.announcedRbs, connKey)
+	delete(l.evictedInFlight, connKey)
+	delete(l.backfillUntil, connKey)
 	delete(l.offered, connKey)
 	delete(l.owners, connKey)
 	delete(l.retryCursors, connKey)
@@ -937,13 +1120,13 @@ func (l *leiosForgedEBLog) registerConn(
 		l.removeConnLocked(connKey)
 	}
 	if _, exists := l.cursors[connKey]; !exists {
-		cursor := l.tail
+		opening := l.tail
 		if retry, found := l.nextRetryLocked(connKey, l.base); found {
-			cursor = retry
+			opening = retry
 		}
-		l.cursors[connKey] = cursor
-		if l.retries[cursor] > 0 {
-			l.retryCursors[connKey] = cursor
+		l.startCursorLocked(connKey, opening)
+		if l.retries[opening] > 0 {
+			l.retryCursors[connKey] = opening
 		}
 	}
 	if owner != nil {
@@ -1000,8 +1183,10 @@ func (l *leiosForgedEBLog) pruneLocked() {
 	// cursor-based pruning, evict the excess from the head. Any cursor
 	// that falls behind the new base (e.g. a pre-registered idle peer)
 	// is advanced to the new base so it does not pin future entries.
-	if capped := len(l.items) - prunable - leiosEBLogMaxEntries; capped > 0 {
-		prunable += capped
+	capped := false
+	if excess := len(l.items) - prunable - leiosEBLogMaxEntries; excess > 0 {
+		capped = true
+		prunable += excess
 		newBase := l.tail
 		if prunable < len(l.items) {
 			newBase = l.items[prunable].index
@@ -1015,15 +1200,36 @@ func (l *leiosForgedEBLog) pruneLocked() {
 	if prunable <= 0 {
 		return
 	}
+	// Announcements that are still relayable stay for connections that open
+	// later (see startCursorLocked), unless the size cap is evicting. They
+	// count against the transient cap, so they stay bounded.
+	var kept []leiosForgedEBLogItem
+	if !capped {
+		now := time.Now()
+		for _, item := range l.items[:prunable] {
+			if l.retainedAnnouncementLocked(item, now) {
+				kept = append(kept, item)
+			}
+		}
+	}
+	if len(kept) == prunable {
+		return
+	}
 	for _, item := range l.items[:prunable] {
 		if !item.entry.isEndorserBlockOffer() {
 			l.transientCount--
 		}
 	}
+	l.transientCount += len(kept)
 	// Zero pruned slots so the GC can reclaim the point.Hash []byte
 	// backing arrays before the backing slice is eventually reallocated.
+	remaining := l.items[prunable:]
 	clear(l.items[:prunable])
-	l.items = l.items[prunable:]
+	if len(kept) > 0 {
+		l.items = append(kept, remaining...)
+	} else {
+		l.items = remaining
+	}
 	l.updateBaseLocked()
 	for retry := range l.retries {
 		if retry < l.base {
@@ -1456,7 +1662,7 @@ func (o *Ouroboros) startLeiosTxFetchAttempt(
 ) {
 	candidate.attemptCtx, candidate.attemptDone = context.WithTimeout(
 		candidate.ctx,
-		o.leiosTxFetchAttemptTimeout(),
+		leiosBackfillPerAttemptTimeout,
 	)
 	go func() {
 		<-candidate.attemptCtx.Done()
@@ -1476,9 +1682,6 @@ func (o *Ouroboros) launchLeiosTxFetchOwner(
 	key string,
 	candidate *leiosTxFetchCandidate,
 ) {
-	if o.leiosTxFetchBeforeLaunch != nil {
-		o.leiosTxFetchBeforeLaunch()
-	}
 	if candidate.canceled() {
 		o.finishLeiosTxFetch(key, candidate, false)
 		candidate.cancel()
@@ -1519,14 +1722,6 @@ func (o *Ouroboros) leiosTxFetchOwnerActive(
 	claim := o.leiosTxFetchClaims[key]
 	return claim != nil && claim.owner == candidate &&
 		candidate.attemptCtx.Err() == nil
-}
-
-func (o *Ouroboros) leiosTxFetchAttemptTimeout() time.Duration {
-	if timeout := o.leiosTxFetchAttemptTimeoutOverride; timeout > 0 &&
-		timeout < leiosBackfillPerAttemptTimeout {
-		return timeout
-	}
-	return leiosBackfillPerAttemptTimeout
 }
 
 func (o *Ouroboros) finishLeiosTxFetch(
@@ -1720,6 +1915,16 @@ func (o *Ouroboros) handleInvalidLeiosAnnouncement(
 	connectionID string,
 	err error,
 ) error {
+	if errors.Is(err, errLeiosAnnouncementExceedsClockSkew) {
+		o.config.Logger.Warn(
+			"disconnecting leios peer after far-future announcement",
+			"component", "network",
+			"protocol", "leios-notify",
+			"connection_id", connectionID,
+			"error", err,
+		)
+		return err
+	}
 	if errors.Is(err, errLeiosAnnouncementValidationBudget) {
 		o.config.Logger.Debug(
 			"dropping leios announcement while validation budget is full",
@@ -1730,8 +1935,7 @@ func (o *Ouroboros) handleInvalidLeiosAnnouncement(
 		return nil
 	}
 	if ledger.IsHeaderVerificationDeferred(err) ||
-		errors.Is(err, errLeiosAnnouncementLocalState) ||
-		errors.Is(err, errLeiosAnnouncementClockSkew) {
+		errors.Is(err, errLeiosAnnouncementLocalState) {
 		o.config.Logger.Debug(
 			"dropping leios announcement while local validation state is unavailable",
 			"component",
@@ -1883,6 +2087,7 @@ func (o *Ouroboros) handleLeiosNotifyMessage(
 	msg protocol.Message,
 	replay bool,
 ) error {
+	receivedAt := time.Now()
 	conn := o.connManager.GetConnectionById(ctx.ConnectionId)
 	connId := leiosConnectionIdString(ctx.ConnectionId)
 	if conn == nil {
@@ -1893,7 +2098,13 @@ func (o *Ouroboros) handleLeiosNotifyMessage(
 		// w31 carries the full ranking-block header. Suppress isolated invalid
 		// announcements, but disconnect a peer that repeats them within a
 		// bounded window.
-		if err := o.acceptLeiosAnnouncementInternal(m.BlockHeaderRaw, connId, true, ctx.ConnectionDoneChan); err != nil {
+		if err := o.acceptLeiosAnnouncementInternalAt(
+			m.BlockHeaderRaw,
+			connId,
+			true,
+			ctx.ConnectionDoneChan,
+			receivedAt,
+		); err != nil {
 			return o.handleInvalidLeiosAnnouncement(connId, err)
 		}
 		return nil
@@ -1965,9 +2176,7 @@ func (o *Ouroboros) handleLeiosNotifyMessage(
 		// Reject an offer that already declares more than the cache's
 		// per-entry byte budget instead of spending a fetch on a body
 		// storeLeiosEndorserBlock would reject anyway.
-		// leiosEndorserBlockCacheMaxEntryBytes is a non-negative byte budget
-		// (16 MiB default; only tests lower it, always to a positive value).
-		if declaredSize > uint64(leiosEndorserBlockCacheMaxEntryBytes) { // #nosec G115
+		if declaredSize > leiosEndorserBlockCacheMaxEntryBytes {
 			o.config.Logger.Debug(
 				"rejecting leios EB offer exceeding max entry size",
 				"component", "network",
@@ -2001,9 +2210,6 @@ func (o *Ouroboros) handleLeiosNotifyMessage(
 		); loaded {
 			o.releaseLeiosFetch(guard)
 			return nil
-		}
-		if o.leiosFetchClaimPublished != nil {
-			o.leiosFetchClaimPublished()
 		}
 		o.dispatchLeiosFetchReserved(guard, func() {
 			defer o.finishLeiosManifestFetch(manifestKey, claim)
@@ -2377,6 +2583,11 @@ type leiosFetchGuard struct {
 	// per fetch.
 	recycleRequested    atomic.Bool
 	recycleEventPending atomic.Bool
+	// abandonedWaitReleased, when non-nil, runs after an abandoned lockUntil
+	// wait's helper has taken mu and released it again. A test sets it before
+	// the wait starts, because no other event shows that the helper is done
+	// with mu: sync.Mutex lets a TryLock barge in ahead of a queued Lock.
+	abandonedWaitReleased func()
 }
 
 // markProtocolDead records that this connection's leios-fetch protocol can no
@@ -3028,6 +3239,38 @@ func (o *Ouroboros) acceptLeiosAnnouncementInternal(
 	deferVerification bool,
 	done <-chan any,
 ) error {
+	return o.acceptLeiosAnnouncementInternalAt(
+		raw, source, deferVerification, done, time.Now(),
+	)
+}
+
+func (o *Ouroboros) acceptLeiosAnnouncementInternalAt(
+	raw []byte,
+	source string,
+	deferVerification bool,
+	done <-chan any,
+	receivedAt time.Time,
+) error {
+	err := o.acceptLeiosAnnouncementAt(
+		raw, source, deferVerification, done, receivedAt,
+	)
+	if errors.Is(err, errLeiosAnnouncementInFlight) {
+		return nil
+	}
+	return err
+}
+
+// acceptLeiosAnnouncementAt is acceptLeiosAnnouncementInternal with the time
+// the header reached this node. receivedAt is reported to the vote manager
+// only after the header's cryptography verifies; a deferred header carries
+// its first reception time through every retry.
+func (o *Ouroboros) acceptLeiosAnnouncementAt(
+	raw []byte,
+	source string,
+	deferVerification bool,
+	done <-chan any,
+	receivedAt time.Time,
+) error {
 	if isNilInterface(o.leiosAnnouncementLedger) {
 		return fmt.Errorf(
 			"%w: cannot accept leios announcement without announcement ledger",
@@ -3068,9 +3311,9 @@ func (o *Ouroboros) acceptLeiosAnnouncementInternal(
 	}
 	// The peer's own announcement is what lets its offers for this endorser
 	// block through. It counts unless the message itself was found invalid: a
-	// header this node could not judge for a local reason (budget, clock skew,
-	// missing ledger state, deferred verification) must not turn the peer's
-	// next offer into a disconnect.
+	// header this node could not judge for a local reason (budget, missing
+	// ledger state, deferred verification) must not turn the peer's next offer
+	// into a disconnect.
 	announced := func() {
 		o.recordLeiosPeerAnnouncement(
 			source, done, header.SlotNumber(), ebHash.Bytes(),
@@ -3089,33 +3332,6 @@ func (o *Ouroboros) acceptLeiosAnnouncementInternal(
 		)
 		return nil
 	}
-	announcementKey := string(header.Hash().Bytes())
-	alreadyKnown, releaseValidation, err := o.reserveLeiosAnnouncementValidation(
-		announcementKey,
-		ebHash,
-		ebSize,
-		headerRaw,
-	)
-	if err != nil {
-		if errors.Is(err, errLeiosAnnouncementValidationBudget) {
-			announced()
-		}
-		return err
-	}
-	if alreadyKnown {
-		announced()
-		return nil
-	}
-	defer releaseValidation()
-	currentSlot, slotErr := o.leiosAnnouncementLedger.CurrentSlot()
-	if slotErr != nil {
-		announced()
-		return fmt.Errorf(
-			"%w: read current slot for announcement validation: %w",
-			errLeiosAnnouncementLocalState,
-			slotErr,
-		)
-	}
 	announcementStart, timeErr := o.leiosAnnouncementLedger.SlotToTime(
 		header.SlotNumber(),
 	)
@@ -3127,40 +3343,61 @@ func (o *Ouroboros) acceptLeiosAnnouncementInternal(
 			timeErr,
 		)
 	}
-	if header.SlotNumber() > currentSlot {
-		earlyBy := time.Until(announcementStart)
-		if earlyBy >= 0 && earlyBy <= leiosAnnouncementClockSkew {
-			announced()
-			return fmt.Errorf(
-				"%w: announcement slot %d is ahead of current slot %d by %s",
-				errLeiosAnnouncementClockSkew,
-				header.SlotNumber(),
-				currentSlot,
-				earlyBy,
-			)
-		}
+	arrival := receivedAt
+	if arrival.IsZero() {
+		arrival = time.Now()
+	}
+	earlyBy := announcementStart.Sub(arrival)
+	if earlyBy > leiosAnnouncementClockSkew {
 		return fmt.Errorf(
-			"announcement slot %d is ahead of current slot %d",
+			"%w: slot %d arrived %s before onset (maximum %s)",
+			errLeiosAnnouncementExceedsClockSkew,
 			header.SlotNumber(),
-			currentSlot,
+			earlyBy,
+			leiosAnnouncementClockSkew,
 		)
 	}
+	// The onset wait runs before the reservation and the duplicate shortcuts,
+	// so a copy that another connection is already validating, or that is
+	// already recorded, cannot be authorized ahead of the slot's onset.
+	if wait := time.Until(announcementStart); wait > 0 {
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		if !awaitLeiosAnnouncementOnset(timer.C, done) {
+			return fmt.Errorf(
+				"%w: connection closed before announcement slot %d onset",
+				errLeiosAnnouncementLocalState,
+				header.SlotNumber(),
+			)
+		}
+	}
+	announcementKey := string(header.Hash().Bytes())
+	alreadyKnown, releaseValidation, err := o.reserveLeiosAnnouncementValidation(
+		announcementKey,
+		ebHash,
+		ebSize,
+		headerRaw,
+		receivedAt,
+	)
+	if err != nil {
+		if alreadyKnown ||
+			errors.Is(err, errLeiosAnnouncementValidationBudget) {
+			announced()
+		}
+		return err
+	}
+	if alreadyKnown {
+		announced()
+		// The header verified and this copy has the same bytes, so its
+		// reception is authenticated. It can be earlier than the time the
+		// verified copy reported; the vote manager keeps the earliest time,
+		// across the chain discarding the header too
+		// (ObserveAnnouncementArrival).
+		o.observeLeiosAnnouncementArrival(header, ebHash, receivedAt)
+		return nil
+	}
+	defer releaseValidation()
 	age := time.Since(announcementStart)
-	if age < 0 {
-		if -age <= leiosAnnouncementClockSkew {
-			announced()
-			return fmt.Errorf(
-				"%w: announcement slot %d begins in %s",
-				errLeiosAnnouncementClockSkew,
-				header.SlotNumber(),
-				-age,
-			)
-		}
-		return fmt.Errorf(
-			"announcement slot %d is in the future",
-			header.SlotNumber(),
-		)
-	}
 	if age > leiosNotifyMaxAnnouncementAge {
 		return fmt.Errorf("announcement is stale by %s", age)
 	}
@@ -3170,8 +3407,15 @@ func (o *Ouroboros) acceptLeiosAnnouncementInternal(
 	if err != nil {
 		if ledger.IsHeaderVerificationDeferred(err) {
 			announced()
+			// Copies that joined this reservation keep their reception with
+			// the deferred entry, which a retry reports once it verifies.
+			earliest := o.finishLeiosAnnouncementValidation(
+				announcementKey, receivedAt,
+			)
 			if deferVerification {
-				o.deferLeiosAnnouncement(header, raw, source, done)
+				o.deferLeiosAnnouncement(header, raw, source, done, earliest)
+			} else {
+				o.lowerDeferredLeiosReception(header, source, earliest)
 			}
 		}
 		return fmt.Errorf("validate ranking-block header: %w", err)
@@ -3225,8 +3469,62 @@ func (o *Ouroboros) acceptLeiosAnnouncementInternal(
 	}
 	if err == nil {
 		announced()
+		o.observeLeiosAnnouncementArrival(
+			header,
+			ebHash,
+			o.finishLeiosAnnouncementValidation(
+				announcementKey,
+				o.earliestDeferredLeiosReception(header, receivedAt),
+			),
+		)
 	}
 	return err
+}
+
+// awaitLeiosAnnouncementOnset blocks until onset fires and reports true, or
+// until done closes and reports false. A nil done is never cancelled. The
+// connection is checked again after onset fires: when both are ready the
+// select may take either, and an announcement must not be validated and
+// recorded for a connection that has closed.
+func awaitLeiosAnnouncementOnset(
+	onset <-chan time.Time,
+	done <-chan any,
+) bool {
+	select {
+	case <-onset:
+	case <-done:
+		return false
+	}
+	select {
+	case <-done:
+		return false
+	default:
+		return true
+	}
+}
+
+// observeLeiosAnnouncementArrival tells the vote manager when an accepted
+// announcement's ranking-block header reached this node, so the CIP-164
+// L_hdr check is timed from that arrival rather than from the later chainsync
+// admission of the same header. It must only be called once
+// ValidateLeiosAnnouncementHeader has verified the header's cryptography and
+// classified its op-cert counter as fresh: that is the same authentication
+// the chain requires before a header can arm a vote (chain.AddBlockHeader).
+// The vote manager never arms a vote from this call.
+func (o *Ouroboros) observeLeiosAnnouncementArrival(
+	header *gdijkstra.DijkstraBlockHeader,
+	ebHash lcommon.Blake2b256,
+	receivedAt time.Time,
+) {
+	if o.leiosVotes == nil {
+		return
+	}
+	o.leiosVotes.ObserveAnnouncementArrival(
+		header.SlotNumber(),
+		lcommon.NewBlake2b256(header.Hash().Bytes()),
+		ebHash,
+		receivedAt,
+	)
 }
 
 func (o *Ouroboros) deferLeiosAnnouncement(
@@ -3234,6 +3532,7 @@ func (o *Ouroboros) deferLeiosAnnouncement(
 	raw []byte,
 	source string,
 	done <-chan any,
+	receivedAt time.Time,
 ) {
 	key := fmt.Sprintf("%s:%x", source, header.Hash().Bytes())
 	o.leiosDeferredMu.Lock()
@@ -3247,7 +3546,7 @@ func (o *Ouroboros) deferLeiosAnnouncement(
 			return leiosAnnouncementSourceClosed(entry.done)
 		},
 	)
-	if _, exists := o.leiosDeferredAnnouncements[key]; exists {
+	if o.lowerDeferredLeiosReceptionLocked(key, receivedAt) {
 		return
 	}
 	if len(o.leiosDeferredAnnouncements) >= leiosMaxDeferredAnnouncements {
@@ -3264,7 +3563,62 @@ func (o *Ouroboros) deferLeiosAnnouncement(
 	}
 	o.leiosDeferredAnnouncements[key] = leiosDeferredAnnouncement{
 		raw: append([]byte(nil), raw...), source: source, done: done,
+		receivedAt: receivedAt,
 	}
+}
+
+// lowerDeferredLeiosReception lowers the reception time of source's deferred
+// copy of header to receivedAt, when that copy is still deferred and was
+// received later. It never creates an entry.
+func (o *Ouroboros) lowerDeferredLeiosReception(
+	header *gdijkstra.DijkstraBlockHeader,
+	source string,
+	receivedAt time.Time,
+) {
+	key := fmt.Sprintf("%s:%x", source, header.Hash().Bytes())
+	o.leiosDeferredMu.Lock()
+	defer o.leiosDeferredMu.Unlock()
+	o.lowerDeferredLeiosReceptionLocked(key, receivedAt)
+}
+
+// lowerDeferredLeiosReceptionLocked reports whether the deferred entry key
+// exists, and lowers its reception time to receivedAt when that is earlier.
+// The caller holds leiosDeferredMu.
+func (o *Ouroboros) lowerDeferredLeiosReceptionLocked(
+	key string,
+	receivedAt time.Time,
+) bool {
+	entry, exists := o.leiosDeferredAnnouncements[key]
+	if !exists {
+		return false
+	}
+	if !receivedAt.IsZero() && (entry.receivedAt.IsZero() ||
+		receivedAt.Before(entry.receivedAt)) {
+		entry.receivedAt = receivedAt
+		o.leiosDeferredAnnouncements[key] = entry
+	}
+	return true
+}
+
+// earliestDeferredLeiosReception returns the earliest time this header was
+// received: receivedAt, or the stamp of any still-deferred copy of the same
+// header (same hash, so the same bytes). It is called only once the header
+// has verified, so an unverified copy's stamp is never reported on its own.
+func (o *Ouroboros) earliestDeferredLeiosReception(
+	header *gdijkstra.DijkstraBlockHeader,
+	receivedAt time.Time,
+) time.Time {
+	suffix := fmt.Sprintf(":%x", header.Hash().Bytes())
+	o.leiosDeferredMu.Lock()
+	defer o.leiosDeferredMu.Unlock()
+	for key, entry := range o.leiosDeferredAnnouncements {
+		if strings.HasSuffix(key, suffix) &&
+			!entry.receivedAt.IsZero() &&
+			entry.receivedAt.Before(receivedAt) {
+			receivedAt = entry.receivedAt
+		}
+	}
+	return receivedAt
 }
 
 func leiosAnnouncementSourceClosed(done <-chan any) bool {
@@ -3307,12 +3661,19 @@ func (o *Ouroboros) retryDeferredLeiosAnnouncements() {
 			o.dropDeferredLeiosAnnouncements(announcement.source)
 			continue
 		}
-		err := o.acceptLeiosAnnouncementInternal(
+		err := o.acceptLeiosAnnouncementAt(
 			announcement.raw,
 			announcement.source,
 			false,
 			announcement.done,
+			announcement.receivedAt,
 		)
+		if errors.Is(err, errLeiosAnnouncementInFlight) {
+			// Another copy of this header is being validated. It reports the
+			// earliest deferred stamp when it verifies, and this entry must
+			// be retried if it does not.
+			continue
+		}
 		if err == nil || !ledger.IsHeaderVerificationDeferred(err) {
 			o.leiosDeferredMu.Lock()
 			if current, ok := o.leiosDeferredAnnouncements[key]; ok &&
@@ -3334,6 +3695,10 @@ func (o *Ouroboros) subscribeLeiosAnnouncementRetries() {
 	}
 	o.subscribeTracked(chain.ChainUpdateEventType, retry)
 	o.subscribeTracked(event.EpochTransitionEventType, retry)
+	// Losing this notification can strand a closure that preceded admission.
+	o.subscribeTrackedLossless(
+		event.LeiosVotingRoundChangedEventType, retry,
+	)
 	// An endorser block validates once its announcing block is the applied
 	// ledger tip, which these triggers can precede. The ledger notifies
 	// through LedgerStateConfig.LeiosAnnouncementAtTip after that apply
@@ -3864,14 +4229,16 @@ func (o *Ouroboros) leiosnotifyServerRequestNext(
 			if entry.deliveryError != nil {
 				return nil, entry.deliveryError
 			}
-			// Decided here, as the offer is about to go out, because the
-			// immutable tip keeps advancing while an entry waits in the log.
-			// A refused offer is dropped rather than retried: the tip never
-			// moves back, so it can never become relayable again.
-			if offered := entry.offeredEndorserBlockSlot(); offered != nil &&
-				!o.leiosOfferRelayAllowed(*offered) {
-				o.leiosEBLog.discardReservation(connKey, ctx.Server)
-				continue
+			// A peer whose immutable tip is this node's disconnects on an
+			// offer below it, so such an offer is dropped rather than sent.
+			// The tip never moves back, so it is never retried. An unknown
+			// tip drops nothing.
+			if offered := entry.offeredEndorserBlockSlot(); offered != nil {
+				if immutable, known := o.leiosPeerPruneSlot(); known &&
+					*offered < immutable {
+					o.leiosEBLog.discardReservation(connKey, ctx.Server)
+					continue
+				}
 			}
 			point := entry.dependencyPoint
 			if point == nil && len(entry.dependencyHeader) > 0 {

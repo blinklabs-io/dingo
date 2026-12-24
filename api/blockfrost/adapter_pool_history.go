@@ -18,6 +18,8 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"math"
+	"math/big"
 	"strconv"
 
 	"github.com/blinklabs-io/dingo/database"
@@ -160,21 +162,99 @@ func (a *NodeAdapter) PoolHistory(
 				"active stake of epoch %d: %w", epoch, ErrHistoryNotRetained,
 			)
 		}
+		var rewards, fees uint64
+		if row.RewardsCalculated {
+			if row.PoolMargin == nil {
+				return nil, 0, fmt.Errorf(
+					"pool parameters of epoch %d rewards: %w",
+					epoch, ErrHistoryNotRetained,
+				)
+			}
+			rewards = row.Rewards
+			fees = poolOperatorFees(rewards, row.PoolCost, row.PoolMargin)
+		}
 		activeSize := 0.0
 		if row.TotalActiveStake > 0 {
-			activeSize = float64(row.Stake) / float64(row.TotalActiveStake)
+			activeSize = stakeRatio(row.Stake, 1, row.TotalActiveStake)
+		}
+		delegators, err := a.poolEpochDelegators(
+			txn, row.Epoch, epoch, poolKeyHash, row.DelegatorCount,
+		)
+		if err != nil {
+			return nil, 0, err
 		}
 		ret = append(ret, PoolHistoryInfo{
 			Epoch:           epoch,
 			Blocks:          saturatingInt(counts[string(poolKeyHash)]),
 			ActiveStake:     strconv.FormatUint(row.Stake, 10),
 			ActiveSize:      activeSize,
-			DelegatorsCount: row.DelegatorCount,
-			Rewards:         strconv.FormatUint(row.MemberRewards, 10),
-			Fees:            strconv.FormatUint(row.LeaderRewards, 10),
+			DelegatorsCount: delegators,
+			Rewards:         strconv.FormatUint(rewards, 10),
+			Fees:            strconv.FormatUint(fees, 10),
 		})
 	}
 	return ret, total, nil
+}
+
+// poolEpochDelegators counts a pool's delegators in the distribution with
+// snapshot label, active in epoch, as Blockfrost does: the registered
+// delegations holding stake, the rows /epochs/{epoch}/stakes/{pool_id} lists.
+// snapshotCount, the snapshot's own count, also covers delegators holding
+// nothing, which the ledger needs to keep such a pool at zero stake, so it
+// only shows whether there is anything to count.
+func (a *NodeAdapter) poolEpochDelegators(
+	txn *database.Txn,
+	label uint64,
+	epoch uint64,
+	poolKeyHash []byte,
+	snapshotCount uint64,
+) (uint64, error) {
+	if snapshotCount == 0 {
+		return 0, nil
+	}
+	incomplete, err := a.rewardStakeInputsIncomplete(txn, label, label+1)
+	if err != nil {
+		return 0, fmt.Errorf("check epoch %d stakes: %w", epoch, err)
+	}
+	if incomplete {
+		return 0, fmt.Errorf(
+			"stake distribution of epoch %d: %w", epoch, ErrHistoryNotRetained,
+		)
+	}
+	meta := a.db().Metadata()
+	// An offset past every row returns the count without reading a page.
+	_, total, err := meta.GetEpochStakes(
+		label, poolKeyHash, 1, math.MaxInt, txn.Metadata(),
+	)
+	if err != nil {
+		return 0, fmt.Errorf("count epoch %d delegators: %w", epoch, err)
+	}
+	if total > 0 {
+		return uint64(total), nil
+	}
+	if err := a.checkStakeHistoryRetained(
+		meta, label, epoch, txn.Metadata(),
+	); err != nil {
+		return 0, err
+	}
+	return 0, nil
+}
+
+// poolOperatorFees is the operator's share of a pool's epoch rewards as
+// Blockfrost reports it: the fixed cost plus the margin of the remainder,
+// rounded down, and never more than the rewards themselves. It differs from
+// the ledger leader reward, which also pays the owners' member share.
+func poolOperatorFees(rewards, cost uint64, margin *big.Rat) uint64 {
+	if rewards <= cost {
+		return rewards
+	}
+	share := new(big.Rat).Mul(new(big.Rat).SetUint64(rewards-cost), margin)
+	// share is non-negative, so truncating division is the floor.
+	extra := new(big.Int).Quo(share.Num(), share.Denom())
+	if !extra.IsUint64() || extra.Uint64() > rewards-cost {
+		return rewards
+	}
+	return cost + extra.Uint64()
 }
 
 // PoolRelays returns the relays of the pool's latest registration.

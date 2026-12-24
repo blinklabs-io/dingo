@@ -15,12 +15,15 @@
 package forging
 
 import (
+	"errors"
+	"fmt"
 	"math"
 	"math/big"
 
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
+	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 )
 
 // leiosEBReferenceHashBytes is the encoded size of a manifest reference's
@@ -78,7 +81,7 @@ func effectiveLeiosEBCapsScaled(
 	}
 	pp, ok := pparams.(*dijkstra.DijkstraProtocolParameters)
 	if !ok {
-		return operator, true
+		return boundByLeiosEncoding(operator), true
 	}
 	// Zero is a protocol bound, not the operator's unlimited sentinel. No
 	// nonempty EB can fit either zero limit.
@@ -103,7 +106,21 @@ func effectiveLeiosEBCapsScaled(
 	)
 	caps.maxBytes = minNonZeroCap(caps.maxBytes, txsSize)
 	caps.maxManifestBytes = minNonZeroCap(caps.maxManifestBytes, manifest)
-	return caps, true
+	return boundByLeiosEncoding(caps), true
+}
+
+// boundByLeiosEncoding bounds the manifest by the endorser block encoding's
+// byte ceiling, which the protocol's manifest bound is not tied to. A
+// selection past it is one the forger cannot encode and no peer can decode.
+// The ceiling also keeps the reference count within the encoding's: every
+// reference takes at least 36 bytes, so a manifest under the ceiling holds
+// fewer references than the encoding accepts.
+func boundByLeiosEncoding(caps leiosEBCaps) leiosEBCaps {
+	caps.maxManifestBytes = minNonZeroCap(
+		caps.maxManifestBytes,
+		ocommon.MaxLeiosEndorserBlockSize,
+	)
+	return caps
 }
 
 // leiosEBMaxFramingBytes is the widest map head the manifest's framing can
@@ -271,4 +288,65 @@ func cborHeadSize(n uint64) uint64 {
 	default:
 		return 9
 	}
+}
+
+// LeiosEBCapacityValidator checks the protocol's whole endorser-block capacity.
+// Peer validation applies neither operator caps nor a forging capacity share.
+type LeiosEBCapacityValidator struct {
+	capacity leiosEBCapacity
+}
+
+// NewLeiosEBCapacityValidator creates a validator using the parameters of the
+// announcing block's Dijkstra ledger view. Earlier-era parameters cannot
+// establish the capacity of the Dijkstra transactions the peer path decodes.
+func NewLeiosEBCapacityValidator(
+	pparams lcommon.ProtocolParameters,
+) (*LeiosEBCapacityValidator, error) {
+	if pp, ok := pparams.(*dijkstra.DijkstraProtocolParameters); !ok || pp == nil {
+		return nil, fmt.Errorf(
+			"%w: leios endorser-block capacity requires Dijkstra parameters",
+			eras.ErrIncompatibleProtocolParams,
+		)
+	}
+	caps, ok := effectiveLeiosEBCaps(leiosEBCaps{}, pparams)
+	if !ok {
+		return nil, errors.New("leios endorser-block capacity unavailable")
+	}
+	return &LeiosEBCapacityValidator{capacity: leiosEBCapacity{caps: caps}}, nil
+}
+
+// AddTransaction accounts for a transaction's serialized block-transaction
+// bytes, declared execution units (including sub-transactions), and resolved
+// top-level non-distinct reference-script bytes. A rejected transaction does
+// not change the running measure.
+func (v *LeiosEBCapacityValidator) AddTransaction(
+	txSize uint64,
+	tx lcommon.Transaction,
+	refScriptBytes uint64,
+) error {
+	exUnits, err := eras.DeclaredExUnits(tx)
+	if err != nil {
+		return err
+	}
+	if !v.capacity.admitMeasured(txSize, leiosEBMeasure{
+		exUnits: exUnits, refScriptBytes: refScriptBytes,
+	}) {
+		return errors.New("leios endorser block exceeds protocol capacity")
+	}
+	return nil
+}
+
+// NewLeiosClosureCapacityValidator creates a validator for the closure of a
+// certified endorser block. Dijkstra parameters yield the capacity a received
+// endorser block is held to, zero bounds included: a closure cannot exceed a
+// zero execution-unit or reference-script bound or fit a zero transaction-size
+// bound. Parameters that are not Dijkstra's carry no endorser-block bounds, so
+// nothing is enforced for them.
+func NewLeiosClosureCapacityValidator(
+	pparams lcommon.ProtocolParameters,
+) (*LeiosEBCapacityValidator, error) {
+	if _, ok := pparams.(*dijkstra.DijkstraProtocolParameters); !ok {
+		return &LeiosEBCapacityValidator{}, nil
+	}
+	return NewLeiosEBCapacityValidator(pparams)
 }

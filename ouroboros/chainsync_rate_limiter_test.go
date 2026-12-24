@@ -16,6 +16,7 @@ package ouroboros
 
 import (
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -25,24 +26,24 @@ import (
 func TestChainsyncFindIntersectRateLimiter_BoundaryAtBurst(t *testing.T) {
 	t.Parallel()
 
-	rl := newChainsyncFindIntersectRateLimiter(200, 1000)
-	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	rl.nowFunc = func() time.Time { return now }
+	synctest.Test(t, func(t *testing.T) {
+		rl := newChainsyncFindIntersectRateLimiter(200, 1000)
 
-	// A single request exactly at the burst (matching
-	// chainsyncMaxFindIntersectPoints) must be allowed in full.
-	assert.True(
-		t,
-		rl.Allow(1000),
-		"a request exactly at the burst must be allowed",
-	)
-	// The very next point, with no time elapsed, must be rejected: the
-	// budget is now exhausted.
-	assert.False(
-		t,
-		rl.Allow(1),
-		"a request one point past the exhausted burst must be rejected",
-	)
+		// A single request exactly at the burst (matching
+		// chainsyncMaxFindIntersectPoints) must be allowed in full.
+		assert.True(
+			t,
+			rl.Allow(1000),
+			"a request exactly at the burst must be allowed",
+		)
+		// The very next point, with no time elapsed, must be rejected: the
+		// budget is now exhausted.
+		assert.False(
+			t,
+			rl.Allow(1),
+			"a request one point past the exhausted burst must be rejected",
+		)
+	})
 }
 
 func TestChainsyncFindIntersectRateLimiter_RepeatedRequestsExhaustBudget(
@@ -50,49 +51,49 @@ func TestChainsyncFindIntersectRateLimiter_RepeatedRequestsExhaustBudget(
 ) {
 	t.Parallel()
 
-	rl := newChainsyncFindIntersectRateLimiter(200, 1000)
-	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	rl.nowFunc = func() time.Time { return now }
+	synctest.Test(t, func(t *testing.T) {
+		rl := newChainsyncFindIntersectRateLimiter(200, 1000)
 
-	// Several smaller, individually in-bounds requests must draw from the
-	// same cumulative budget as one large request.
-	for i := range 4 {
-		assert.True(
+		// Several smaller, individually in-bounds requests must draw from the
+		// same cumulative budget as one large request.
+		for i := range 4 {
+			assert.True(
+				t,
+				rl.Allow(250),
+				"request %d within the cumulative budget should be allowed",
+				i,
+			)
+		}
+		assert.False(
 			t,
-			rl.Allow(250),
-			"request %d within the cumulative budget should be allowed",
-			i,
+			rl.Allow(1),
+			"a request after the cumulative budget is spent must be rejected",
 		)
-	}
-	assert.False(
-		t,
-		rl.Allow(1),
-		"a request after the cumulative budget is spent must be rejected",
-	)
+	})
 }
 
 func TestChainsyncFindIntersectRateLimiter_Recovery(t *testing.T) {
 	t.Parallel()
 
-	rl := newChainsyncFindIntersectRateLimiter(200, 1000)
-	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	rl.nowFunc = func() time.Time { return now }
+	synctest.Test(t, func(t *testing.T) {
+		rl := newChainsyncFindIntersectRateLimiter(200, 1000)
 
-	assert.True(t, rl.Allow(1000), "burst allowed")
-	assert.False(t, rl.Allow(1), "should be over budget")
+		assert.True(t, rl.Allow(1000), "burst allowed")
+		assert.False(t, rl.Allow(1), "should be over budget")
 
-	// Advance time: the budget refills at the configured rate.
-	now = now.Add(1 * time.Second) // +200 points at rate=200/s
-	assert.True(
-		t,
-		rl.Allow(200),
-		"should allow a request within the refilled budget",
-	)
-	assert.False(
-		t,
-		rl.Allow(1),
-		"should reject again once the refill is spent",
-	)
+		// Advance time: the budget refills at the configured rate.
+		time.Sleep(time.Second) // +200 points at rate=200/s
+		assert.True(
+			t,
+			rl.Allow(200),
+			"should allow a request within the refilled budget",
+		)
+		assert.False(
+			t,
+			rl.Allow(1),
+			"should reject again once the refill is spent",
+		)
+	})
 }
 
 func TestChainsyncFindIntersectRateLimiter_ZeroPointRequestAlwaysAllowed(
@@ -100,17 +101,17 @@ func TestChainsyncFindIntersectRateLimiter_ZeroPointRequestAlwaysAllowed(
 ) {
 	t.Parallel()
 
-	rl := newChainsyncFindIntersectRateLimiter(200, 1000)
-	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	rl.nowFunc = func() time.Time { return now }
+	synctest.Test(t, func(t *testing.T) {
+		rl := newChainsyncFindIntersectRateLimiter(200, 1000)
 
-	require.True(t, rl.Allow(1000), "exhaust the budget")
-	// An empty (post-deduplication) point list costs nothing and must
-	// never be rejected by the budget, matching how GetIntersectPoint
-	// treats an empty list.
-	assert.True(
-		t,
-		rl.Allow(0),
-		"a zero-point request must always be allowed",
-	)
+		require.True(t, rl.Allow(1000), "exhaust the budget")
+		// An empty (post-deduplication) point list costs nothing and must
+		// never be rejected by the budget, matching how GetIntersectPoint
+		// treats an empty list.
+		assert.True(
+			t,
+			rl.Allow(0),
+			"a zero-point request must always be allowed",
+		)
+	})
 }

@@ -1188,10 +1188,9 @@ func TestTickResyncsOnLocalTipPlateau(t *testing.T) {
 // at, carrying no block number, while its ADVERTISED tip is well ahead. It is
 // obtained from a real ChainSelector that registers the peer from its
 // post-FindIntersect rollback (registerPeerFromRollbackLocked), because only
-// that path records the peer as awaiting its first header. Hand-building the
-// shape with NewPeerChainTip plus ApplyRollback does not: a rollback outside
-// the retained delivered-header history zeroes the delivered block number too,
-// but that is a peer which HAS delivered a header, and it is not awaiting one
+// that path records the peer as awaiting its first header. Rolling back an
+// existing peer outside its retained header history also zeroes the delivered
+// block number. That peer has already delivered a header
 // (see TestTickDoesNotResyncAfterADeliveredPeerRollsBackOutsideItsHistory).
 //
 // The tests below pair the returned tip with fakeChainSelector, so they

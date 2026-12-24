@@ -254,25 +254,6 @@ func TestExtractAddressKeysRejectsMalformedPointer(t *testing.T) {
 	require.Empty(t, result.StakingKey)
 }
 
-func TestUTxOToModel_PropagatesPaymentScript(t *testing.T) {
-	t.Parallel()
-
-	txHash := bytes.Repeat([]byte{0xab}, 32)
-
-	for _, wantScript := range []bool{false, true} {
-		u := &ParsedUTxO{
-			TxHash:        txHash,
-			OutputIndex:   0,
-			Amount:        1_000_000,
-			PaymentScript: wantScript,
-			CredentialTag: 1,
-		}
-		m := UTxOToModel(u, 100)
-		require.Equal(t, wantScript, m.PaymentScript)
-		require.Equal(t, uint8(1), m.CredentialTag)
-	}
-}
-
 func TestExtractAddressKeys_PreservesPointerPosition(t *testing.T) {
 	t.Parallel()
 
@@ -290,9 +271,6 @@ func TestExtractAddressKeys_PreservesPointerPosition(t *testing.T) {
 	require.Equal(t, &models.UtxoPointer{
 		Slot: 100, TxIndex: 2, CertIndex: 3,
 	}, parsed.Pointer)
-
-	model := UTxOToModel(parsed, 200)
-	require.Equal(t, parsed.Pointer, model.Pointer)
 }
 
 func TestParseCborTxOut_PreservesPointerPosition(t *testing.T) {

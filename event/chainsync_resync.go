@@ -61,9 +61,10 @@ const (
 	ChainsyncResyncReasonHeaderQueueFullRestartFailed    = "failed to restart blockfetch for a full header queue"
 	ChainsyncResyncReasonForkExtensionRestartFailed      = "failed to restart blockfetch after fork extension"
 	// ChainsyncResyncReasonFutureHeaderAdmissionRecovery re-intersects the
-	// ChainSync mini-protocol after a resolvable header was deliberately dropped
-	// outside the permitted clock-skew window. It is not a peer-fault signal and
-	// does not impose a peer cooldown.
+	// ChainSync mini-protocol after a header was withheld for a local forecast
+	// or validation condition. It is not a peer-fault signal and does not impose
+	// a peer cooldown. Headers beyond permitted clock skew terminate the peer
+	// instead of using this recovery path.
 	ChainsyncResyncReasonFutureHeaderAdmissionRecovery = "future header admission recovery"
 	// ChainsyncResyncReasonDisconnectedHeaderAdmission re-intersects the
 	// ChainSync mini-protocol after admission found a header past the forecast
@@ -97,6 +98,12 @@ const (
 	// the forecast horizon. It is not a peer-fault signal and does not impose
 	// a peer cooldown.
 	ChainsyncResyncReasonForecastHorizonNoWork = "forecast horizon has no local block work"
+	// ChainsyncResyncReasonForecastHorizonNoProgress ends a peer's replay
+	// loop: the same forecast-horizon resync repeated while the header that
+	// hit the horizon never moved forward. Replaying cannot change that
+	// outcome, which is what a chain that forks from ours beyond the security
+	// parameter K looks like, so the connection is closed and the peer denied.
+	ChainsyncResyncReasonForecastHorizonNoProgress = "forecast horizon resync made no progress"
 	// ChainsyncResyncReasonHeaderPastForecastHorizon replays a header when
 	// ledger admission finds its local forecast no longer covers that point.
 	// This restart does not establish a peer or transport failure.

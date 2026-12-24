@@ -16,10 +16,12 @@
 package sqlstore
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -95,18 +97,16 @@ func (s *Store) GetGovernanceVotesPage(
 	if err != nil {
 		return nil, 0, err
 	}
-	const from = ` FROM governance_vote_history h
-JOIN governance_vote v ON v.id = h.vote_id
-JOIN governance_proposal p ON p.id = v.proposal_id AND p.deleted_slot IS NULL
-WHERE h.deleted = false`
-	where := ""
+	// voteWhere holds the predicates on v alone, so the slot window can
+	// test them in a correlated subquery.
+	voteWhere := ""
 	var args []any
 	if filter.ProposalID != nil {
-		where += " AND v.proposal_id = ?"
+		voteWhere += " AND v.proposal_id = ?"
 		args = append(args, *filter.ProposalID)
 	}
 	if filter.VoterType != nil {
-		where += " AND v.voter_type = ?"
+		voteWhere += " AND v.voter_type = ?"
 		args = append(args, *filter.VoterType)
 	}
 	if len(filter.VoterCredentials) > 0 {
@@ -118,32 +118,72 @@ WHERE h.deleted = false`
 			)
 			args = append(args, credential.CredentialTag, credential.Credential)
 		}
-		where += " AND (" + strings.Join(predicates, " OR ") + ")"
+		voteWhere += " AND (" + strings.Join(predicates, " OR ") + ")"
 	}
 	if filter.AuthorizedBy != nil {
 		// A subquery, not a list of the member's hot credentials: a member
 		// that rotates on a schedule authorizes thousands, and an OR chain
-		// that long exceeds SQLite's expression depth.
-		where += ` AND EXISTS (SELECT 1 FROM auth_committee_hot a
-WHERE a.cold_credential_tag = ? AND a.cold_credential = ?
-  AND a.hot_credential_tag = v.voter_credential_tag
-  AND a.host_credential = v.voter_credential)`
+		// that long exceeds SQLite's expression depth. An IN list lets the
+		// planner probe the voter index per authorized credential; a
+		// correlated EXISTS is tested against every committee vote.
+		voteWhere += ` AND (v.voter_credential_tag, v.voter_credential) IN (
+SELECT a.hot_credential_tag, a.host_credential FROM auth_committee_hot a
+WHERE a.cold_credential_tag = ? AND a.cold_credential = ?)`
 		args = append(
 			args,
 			filter.AuthorizedBy.CredentialTag,
 			filter.AuthorizedBy.Credential,
 		)
 	}
+	// A filter on the voter kind alone matches most casts. The planner
+	// still reaches them through the voter index, one random read per
+	// cast, and sorts them all for any page; listing casts by slot instead
+	// reads the history table in order. CROSS JOIN fixes that join order in
+	// SQLite; the join conditions go in WHERE because PostgreSQL rejects ON
+	// after CROSS JOIN.
+	wide := filter.ProposalID == nil && len(filter.VoterCredentials) == 0 &&
+		filter.AuthorizedBy == nil
+	from := ` FROM governance_vote_history h
+JOIN governance_vote v ON v.id = h.vote_id
+JOIN governance_proposal p ON p.id = v.proposal_id AND p.deleted_slot IS NULL`
+	where := " WHERE h.deleted = false" + voteWhere
+	if wide {
+		from = ` FROM governance_vote_history h
+CROSS JOIN governance_vote v
+CROSS JOIN governance_proposal p`
+		where += ` AND v.id = h.vote_id AND p.id = v.proposal_id
+AND p.deleted_slot IS NULL`
+	}
+	// The count leaves out the joins locating each cast's transaction: a
+	// transaction hash is unique and applied_transaction is keyed by it, so
+	// neither changes the number of rows, and probing them per cast is most
+	// of the count's cost.
+	countQuery, countArgs := "SELECT COUNT(*)"+from+where, args
+	if wide {
+		countQuery, countArgs = wideGovernanceVoteCount(filter.VoterType)
+	}
 	var total int
 	if err := db.QueryRowContext(
-		ctx, "SELECT COUNT(*)"+from+where, args...,
+		ctx, countQuery, countArgs...,
 	).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("count governance votes: %w", err)
 	}
-	if total == 0 {
-		return ret, 0, nil
+	if total == 0 || offset >= total {
+		return ret, total, nil
 	}
 	dir := orderDirectionFromString(order)
+	pageWhere, pageArgs, pageOffset := where, args, offset
+	if wide {
+		window, err := governanceVoteSlotWindow(
+			ctx, db, voteWhere, args, limit, offset, dir,
+		)
+		if err != nil {
+			return nil, 0, err
+		}
+		pageWhere += window.where
+		pageArgs = append(slices.Clone(args), window.args...)
+		pageOffset = offset - window.before
+	}
 	query, queryArgs := addLimitOffset(
 		`SELECT v.id, v.proposal_id, v.voter_type, v.voter_credential_tag,
 v.voter_credential, h.vote, h.anchor_url, h.anchor_hash, v.added_slot,
@@ -179,9 +219,11 @@ CASE WHEN v.deleted_slot IS NULL AND NOT EXISTS (
     WHERE later.vote_id = h.vote_id AND later.deleted = false
       AND (later.transition_slot > h.transition_slot
         OR (later.transition_slot = h.transition_slot AND later.id > h.id))
-) THEN 1 ELSE 0 END`+from+where+
-			" ORDER BY h.transition_slot "+dir+", h.id "+dir,
-		args, limit, offset,
+) THEN 1 ELSE 0 END`+from+`
+LEFT JOIN "transaction" cast_tx ON cast_tx.hash = h.tx_hash
+LEFT JOIN applied_transaction cast_at ON cast_at.tx_id = cast_tx.id`+
+			pageWhere+governanceVoteCastOrder(dir),
+		pageArgs, limit, pageOffset,
 	)
 	rows, err := db.QueryContext(ctx, query, queryArgs...)
 	if err != nil {
@@ -225,6 +267,155 @@ CASE WHEN v.deleted_slot IS NULL AND NOT EXISTS (
 	return ret, total, nil
 }
 
+// wideGovernanceVoteCount counts the casts that the voter kind filter, or no
+// filter, matches on live proposals by subtraction: every live cast, less
+// those of the other voter kinds and those on deleted proposals. Counting
+// the matches directly joins each cast to its vote, and the kind filtered
+// alone holds nearly every cast, so the subtracted sets are the small ones.
+// The other kinds are two index ranges rather than a <> test, which SQLite
+// answers by reading the whole voter index.
+//
+// The subtraction is exact because no cast outlives its vote, and no vote
+// outlives its proposal row: a rollback removes a proposal only together
+// with the votes added after it, and history goes with its vote.
+func wideGovernanceVoteCount(voterType *uint8) (string, []any) {
+	query := `SELECT (SELECT COUNT(*) FROM governance_vote_history
+ WHERE deleted = false)`
+	var args []any
+	kind := ""
+	if voterType != nil {
+		query += ` - (SELECT COUNT(*) FROM governance_vote v
+CROSS JOIN governance_vote_history h
+WHERE (v.voter_type < ? OR v.voter_type > ?)
+AND h.vote_id = v.id AND h.deleted = false)`
+		args = append(args, *voterType, *voterType)
+		kind = " AND v.voter_type = ?"
+	}
+	query += ` - (SELECT COUNT(*) FROM governance_proposal p
+CROSS JOIN governance_vote v
+CROSS JOIN governance_vote_history h
+WHERE p.deleted_slot IS NOT NULL AND v.proposal_id = p.id` + kind + `
+AND h.vote_id = v.id AND h.deleted = false)`
+	if voterType != nil {
+		args = append(args, *voterType)
+	}
+	return query, args
+}
+
+// governanceVoteWindow bounds a page of casts to the slots it spans.
+type governanceVoteWindow struct {
+	where string
+	args  []any
+	// before counts the matching casts ahead of the window's first slot.
+	before int
+}
+
+// governanceVoteSlotWindow finds the slots of a page's first and last casts
+// in the order dir, and how many casts come before the first slot. The
+// casts of a slot are ordered by their block position, which the history
+// table does not hold, so the window spans whole slots and the page query
+// orders within them. offset must be below the number of matching casts.
+//
+// Each lookup walks the slot index from the start of dir and stops at the
+// cast it needs. The always-true range on transition_slot is what makes
+// SQLite take the index here: without it, a LIMIT 1 or an OFFSET leads the
+// planner to read every cast and sort them.
+func governanceVoteSlotWindow(
+	ctx context.Context,
+	db queryer,
+	voteWhere string,
+	voteArgs []any,
+	limit int,
+	offset int,
+	dir string,
+) (governanceVoteWindow, error) {
+	matching := ` FROM governance_vote_history h
+WHERE h.deleted = false AND h.transition_slot >= 0 AND EXISTS (
+SELECT 1 FROM governance_vote v
+JOIN governance_proposal p ON p.id = v.proposal_id AND p.deleted_slot IS NULL
+WHERE v.id = h.vote_id` + voteWhere + `)`
+	slotAt := func(position int) (uint64, bool, error) {
+		query, args := addLimitOffset(
+			"SELECT h.transition_slot"+matching+
+				" ORDER BY h.transition_slot "+dir,
+			slices.Clone(voteArgs), 1, position,
+		)
+		var slot uint64
+		err := db.QueryRowContext(ctx, query, args...).Scan(&slot)
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, false, nil
+		}
+		if err != nil {
+			return 0, false, fmt.Errorf("locate governance vote page: %w", err)
+		}
+		return slot, true, nil
+	}
+	first, found, err := slotAt(offset)
+	if err != nil {
+		return governanceVoteWindow{}, err
+	}
+	if !found {
+		return governanceVoteWindow{}, errors.New(
+			"locate governance vote page: offset past the last cast",
+		)
+	}
+	ahead, start, through := " < ?", " >= ?", " <= ?"
+	if dir == "DESC" {
+		ahead, start, through = " > ?", " <= ?", " >= ?"
+	}
+	window := governanceVoteWindow{
+		where: " AND h.transition_slot" + start,
+		args:  []any{first},
+	}
+	if limit > 0 {
+		last, found, err := slotAt(offset + limit - 1)
+		if err != nil {
+			return governanceVoteWindow{}, err
+		}
+		if found {
+			window.where += " AND h.transition_slot" + through
+			window.args = append(window.args, last)
+		}
+	}
+	if offset > 0 {
+		if err := db.QueryRowContext(
+			ctx,
+			"SELECT COUNT(*)"+matching+" AND h.transition_slot"+ahead,
+			append(slices.Clone(voteArgs), first)...,
+		).Scan(&window.before); err != nil {
+			return governanceVoteWindow{}, fmt.Errorf(
+				"count governance votes before page: %w", err,
+			)
+		}
+	}
+	return window, nil
+}
+
+// governanceVoteCastOrder orders vote casts as db-sync lists its
+// voting_procedure rows: by block, by the transaction's position in its
+// block, then in the ledger's order of a transaction's voting procedures. The
+// ledger keys them by voter, ordered by voter kind (committee, DRep, stake
+// pool), then credential with a script hash before a key hash, then hash
+// bytes; each voter's procedures are keyed by governance action id. The
+// history row id cannot order a transaction's casts: they are written while
+// ranging over a Go map, so their ids follow no ledger order. A cast journaled
+// without its transaction (before v48) has no block position; the -1 sentinel
+// keeps it ahead of the slot's located casts, block index 0 included.
+func governanceVoteCastOrder(dir string) string {
+	rev := "DESC"
+	if dir == "DESC" {
+		rev = "ASC"
+	}
+	return " ORDER BY h.transition_slot " + dir +
+		", COALESCE(cast_at.block_index, -1) " + dir +
+		", v.voter_type " + dir +
+		", v.voter_credential_tag " + rev +
+		", v.voter_credential " + dir +
+		", p.tx_hash " + dir +
+		", p.action_index " + dir +
+		", h.id " + dir
+}
+
 const drepUpdatesQuery = `
 SELECT item.added_slot AS added_slot, tx.block_index AS block_index,
        c.cert_index AS cert_index, txh.hash AS tx_hash, ? AS action,
@@ -250,6 +441,27 @@ JOIN applied_transaction tx ON tx.tx_id = c.transaction_id
 JOIN "transaction" txh ON txh.id = tx.tx_id
 WHERE item.credential_tag = ? AND item.credential = ?`
 
+// unattributedCommitteeVotesQuery finds a committee voter no authorization
+// maps to a cold credential. SQLite runs the EXCEPT as a merge of two
+// covering indexes read in order, where the correlated NOT EXISTS form probes
+// the authorization index once per vote. Other dialects keep the NOT EXISTS
+// form: MySQL has EXCEPT only from 8.0.31, and there a NULL on the right of
+// an EXCEPT removes rows from its left.
+const unattributedCommitteeVotesQuery = `SELECT 1 FROM (
+SELECT voter_credential_tag, voter_credential FROM governance_vote
+WHERE voter_type = ?
+EXCEPT
+SELECT hot_credential_tag, host_credential FROM auth_committee_hot
+) unattributed
+LIMIT 1`
+
+const unattributedCommitteeVotesProbeQuery = `SELECT 1 FROM governance_vote v
+WHERE v.voter_type = ?
+  AND NOT EXISTS (SELECT 1 FROM auth_committee_hot a
+    WHERE a.hot_credential_tag = v.voter_credential_tag
+      AND a.host_credential = v.voter_credential)
+LIMIT 1`
+
 func (s *Store) HasUnattributedCommitteeVotes(
 	txn types.Txn,
 ) (bool, error) {
@@ -257,13 +469,12 @@ func (s *Store) HasUnattributedCommitteeVotes(
 	if err != nil {
 		return false, err
 	}
+	query := unattributedCommitteeVotesProbeQuery
+	if s.dialect.Name() == "sqlite" {
+		query = unattributedCommitteeVotesQuery
+	}
 	var found int
-	err = db.QueryRowContext(ctx, `SELECT 1 FROM governance_vote v
-WHERE v.voter_type = ?
-  AND NOT EXISTS (SELECT 1 FROM auth_committee_hot a
-    WHERE a.hot_credential_tag = v.voter_credential_tag
-      AND a.host_credential = v.voter_credential)
-LIMIT 1`, models.VoterTypeCC).Scan(&found)
+	err = db.QueryRowContext(ctx, query, models.VoterTypeCC).Scan(&found)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -358,18 +569,35 @@ func (s *Store) GetDRepDelegatorStakes(
 	if err != nil {
 		return nil, 0, err
 	}
-	var from string
-	var args []any
+	var from, pageFrom string
+	var args, pageArgs []any
 	var orderBy string
 	switch {
 	case predefined != nil:
-		from = ` FROM account a
+		// The count reads only the drep_type index. It does not test a.drep,
+		// because a predefined DRep type never carries a credential, and it
+		// leaves out the stake, which is unique per credential and so cannot
+		// change the number of rows.
+		where := `
+WHERE a.drep_type = ? AND a.active = TRUE`
+		stake := `
 LEFT JOIN reward_live_stake rls ON rls.credential_tag = a.credential_tag
- AND rls.staking_key = a.staking_key AND rls.registered = TRUE
-WHERE a.drep_type = ? AND (a.drep IS NULL OR LENGTH(a.drep) = 0)
- AND a.active = TRUE`
+ AND rls.staking_key = a.staking_key AND rls.registered = TRUE`
+		from = " FROM account a" + where
 		args = []any{*predefined}
-		orderBy = "a.added_slot %s, a.credential_tag %[1]s, a.staking_key %[1]s"
+		// Delegators are listed in the chain order of the vote delegation
+		// that put them on this DRep, as Blockfrost orders by
+		// delegation_vote.id, not by account.added_slot, which any later
+		// certificate on the account moves, nor by certificate_id, which
+		// is assigned at ingestion. The account stores that position; an
+		// account restored from a ledger snapshot has no certificate and
+		// sorts first.
+		pageFrom = " FROM account a" + stake + where
+		pageArgs = args
+		orderBy = "a.drep_delegation_slot %s," +
+			" a.drep_delegation_block_index %[1]s," +
+			" a.drep_delegation_cert_index %[1]s, a.added_slot %[1]s," +
+			" a.credential_tag %[1]s, a.staking_key %[1]s"
 	case len(credential) > 0:
 		from = ` FROM drep_delegator d
 JOIN account a ON a.credential_tag = d.stake_credential_tag
@@ -379,6 +607,7 @@ LEFT JOIN reward_live_stake rls ON rls.credential_tag = a.credential_tag
 WHERE d.drep_credential_tag = ? AND d.drep_credential = ?
  AND d.removed_slot IS NULL`
 		args = []any{credentialTag, credential}
+		pageFrom, pageArgs = from, args
 		orderBy = "d.added_slot %s, d.id %[1]s"
 	default:
 		return ret, 0, nil
@@ -393,9 +622,9 @@ WHERE d.drep_credential_tag = ? AND d.drep_credential = ?
 		return ret, 0, nil
 	}
 	query, queryArgs := addLimitOffset(
-		"SELECT a.credential_tag, a.staking_key, rls.total_stake"+from+
+		"SELECT a.credential_tag, a.staking_key, rls.total_stake"+pageFrom+
 			" ORDER BY "+fmt.Sprintf(orderBy, orderDirectionFromString(order)),
-		args, limit, offset,
+		pageArgs, limit, offset,
 	)
 	rows, err := db.QueryContext(ctx, query, queryArgs...)
 	if err != nil {

@@ -77,6 +77,7 @@ func (s *Set) newScratch(ctx context.Context) (*Set, error) {
 	}
 	sc, err := Open(Config{
 		Dir: dir, Logger: s.logger, HistorySlots: s.history,
+		MemTableSize: s.memTableSize, BlockCacheSize: s.blockCacheSize,
 		CheckpointDir: ckptDir, CheckpointKeep: keep,
 	})
 	if err != nil {
@@ -159,9 +160,6 @@ func (s *Set) swapIn(
 	if err != nil {
 		return fmt.Errorf("utxoset: write the imported set: %w", err)
 	}
-	if s.afterSwapCheckpoint != nil {
-		s.afterSwapCheckpoint()
-	}
 	if err := s.restoreCheckpoint(ctx, cp); err != nil {
 		return fmt.Errorf("utxoset: replace the live set with the imported one: %w", err)
 	}
@@ -212,18 +210,14 @@ func (s *Set) reimportSpace() error {
 	}
 	size := s.store.DataBytes()
 	need := size + size/10
-	avail := s.availableDisk
-	if avail == nil {
-		avail = AvailableDiskBytes
-	}
 	if err := os.MkdirAll(ckptDir, 0o750); err != nil {
 		return fmt.Errorf("utxoset: create checkpoint directory: %w", err)
 	}
-	scratchFree, err := avail(filepath.Dir(s.scratchDir()))
+	scratchFree, err := AvailableDiskBytes(filepath.Dir(s.scratchDir()))
 	if err != nil {
 		return nil //nolint:nilerr // an unreadable figure is not a reason to refuse
 	}
-	ckptFree, err := avail(ckptDir)
+	ckptFree, err := AvailableDiskBytes(ckptDir)
 	if err != nil {
 		return nil //nolint:nilerr
 	}

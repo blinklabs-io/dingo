@@ -17,10 +17,12 @@ package sqlstore
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"math/big"
 	"slices"
 	"strconv"
@@ -28,6 +30,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/database/models"
 	sqlitequery "github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/internal/query/sqlite"
+	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
 	"github.com/blinklabs-io/dingo/database/types"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
@@ -46,29 +49,36 @@ func (s *Store) CreateAccount(
 	return s.withWriteTransaction(
 		txn,
 		func(db queryer, ctx context.Context) error {
-			q := s.operationalQueries(db)
-			params, err := accountParams(account)
-			if err != nil {
-				return err
-			}
-			id, err := q.CreateAccount(
-				ctx,
-				sqlitequery.CreateAccountParams(params),
+			ref := models.NewStakeCredentialRef(
+				account.CredentialTag, account.StakingKey,
 			)
-			if err != nil {
-				return fmt.Errorf("create account: %w", err)
-			}
-			account.ID = uint(id)
-			account.Active = params.Active.Bool
-			return s.refreshRewardLiveStakeAggregate(
-				ctx,
-				db,
-				models.NewStakeCredentialRef(
-					account.CredentialTag,
-					account.StakingKey,
-				),
-				account.AddedSlot,
-			)
+			return s.trackDRepPower(ctx, db, []models.StakeCredentialRef{ref},
+				func(ctx context.Context) error {
+					q := s.operationalQueries(db)
+					params, err := accountParams(account)
+					if err != nil {
+						return err
+					}
+					id, err := q.CreateAccount(
+						ctx,
+						sqlitequery.CreateAccountParams(params),
+					)
+					if err != nil {
+						return fmt.Errorf("create account: %w", err)
+					}
+					account.ID = uint(id)
+					account.Active = params.Active.Bool
+					if isPredefinedDRepType(account.DrepType) {
+						if err := s.refreshDRepDelegationPositions(
+							ctx, db, []models.StakeCredentialRef{ref},
+						); err != nil {
+							return err
+						}
+					}
+					return s.refreshRewardLiveStakeAggregate(
+						ctx, db, ref, account.AddedSlot,
+					)
+				})
 		},
 	)
 }
@@ -89,22 +99,33 @@ func (s *Store) ImportAccount(
 	return s.withWriteTransaction(
 		txn,
 		func(db queryer, ctx context.Context) error {
-			params, err := accountParams(account)
-			if err != nil {
-				return err
-			}
-			id, err := s.operationalQueries(db).ImportAccount(
-				ctx,
-				sqlitequery.ImportAccountParams(params),
+			ref := models.NewStakeCredentialRef(
+				account.CredentialTag, account.StakingKey,
 			)
-			if err != nil {
-				return fmt.Errorf("import account: %w", err)
-			}
-			if err := writeAccountImportBaseline(ctx, db, account); err != nil {
-				return fmt.Errorf("import account: %w", err)
-			}
-			account.ID = uint(id)
-			return nil
+			return s.trackDRepPower(ctx, db, []models.StakeCredentialRef{ref},
+				func(ctx context.Context) error {
+					params, err := accountParams(account)
+					if err != nil {
+						return err
+					}
+					id, err := s.operationalQueries(db).ImportAccount(
+						ctx,
+						sqlitequery.ImportAccountParams(params),
+					)
+					if err != nil {
+						return fmt.Errorf("import account: %w", err)
+					}
+					if err := writeAccountImportBaseline(ctx, db, account); err != nil {
+						return fmt.Errorf("import account: %w", err)
+					}
+					account.ID = uint(id)
+					if !isPredefinedDRepType(account.DrepType) {
+						return nil
+					}
+					return s.refreshDRepDelegationPositions(
+						ctx, db, []models.StakeCredentialRef{ref},
+					)
+				})
 		},
 	)
 }
@@ -398,10 +419,7 @@ func (s *Store) GetAccountByCredential(
 	if err != nil {
 		return nil, err
 	}
-	q := s.operationalQueries(db)
-	if s.readCanUseWriteCache(txn) {
-		q = s.operationalQueriesCached(db)
-	}
+	q := s.operationalQueriesCached(db)
 	params := sqlitequery.GetActiveAccountByCredentialParams{
 		CredentialTag: int64(credentialTag),
 		StakingKey:    stakeKey,
@@ -568,38 +586,60 @@ func (s *Store) RenewAccountExpirations(
 	if len(refs) == 0 {
 		return nil
 	}
-	db, ctx, err := s.dbFromTxn(txn)
-	if err != nil {
-		return err
-	}
 	expiration, err := checkedInt64(expirationEpoch)
 	if err != nil {
 		return err
 	}
-	chunkSize := (s.dialect.ParameterLimit() - 1) / 2
-	for start := 0; start < len(refs); start += chunkSize {
-		end := min(start+chunkSize, len(refs))
-		predicates := make([]string, 0, end-start)
-		args := make([]any, 0, 1+(end-start)*2)
-		args = append(args, expiration)
-		for _, ref := range refs[start:end] {
-			predicates = append(
-				predicates,
-				"(credential_tag = ? AND staking_key = ?)",
+	// The expiration keys an account's drep_expiring_power and
+	// pool_expiring_stake contributions, and it decides whether a gated
+	// stake capture counts the credential, so the capture reads it again.
+	// The account rows and those aggregates change in one transaction.
+	return s.withWriteTransaction(
+		txn,
+		func(db queryer, ctx context.Context) error {
+			return s.trackDRepPower(
+				ctx,
+				db,
+				refs,
+				func(ctx context.Context) error {
+					dirty := stakeDirtyBatch{}
+					for _, ref := range refs {
+						dirty.add(ref)
+					}
+					if err := s.drepPower().flushStakeDirty(ctx, db, dirty); err != nil {
+						return err
+					}
+					chunkSize := (s.dialect.ParameterLimit() - 1) / 2
+					for start := 0; start < len(refs); start += chunkSize {
+						end := min(start+chunkSize, len(refs))
+						predicates := make([]string, 0, end-start)
+						args := make([]any, 0, 1+(end-start)*2)
+						args = append(args, expiration)
+						for _, ref := range refs[start:end] {
+							predicates = append(
+								predicates,
+								"(credential_tag = ? AND staking_key = ?)",
+							)
+							args = append(args, ref.Tag, ref.Key)
+						}
+						query := "UPDATE account SET expiration_epoch = ? WHERE " +
+							strings.Join(
+								predicates,
+								" OR ",
+							)
+						if _, err := db.ExecContext(
+							ctx,
+							s.dialect.Rebind(query),
+							args...,
+						); err != nil {
+							return err
+						}
+					}
+					return nil
+				},
 			)
-			args = append(args, ref.Tag, ref.Key)
-		}
-		query := "UPDATE account SET expiration_epoch = ? WHERE " +
-			strings.Join(predicates, " OR ")
-		if _, err := db.ExecContext(
-			ctx,
-			s.dialect.Rebind(query),
-			args...,
-		); err != nil {
-			return err
-		}
-	}
-	return nil
+		},
+	)
 }
 
 func (s *Store) StampAllActiveAccountExpirations(
@@ -616,10 +656,14 @@ func (s *Store) StampAllActiveAccountExpirations(
 		func(db queryer, ctx context.Context) error {
 			if _, err := db.ExecContext(ctx, `
 INSERT INTO account_inactivity_activation (credential_tag, staking_key)
-SELECT credential_tag, staking_key
-FROM account
-WHERE active = TRUE
-ON CONFLICT (credential_tag, staking_key) DO NOTHING`); err != nil {
+SELECT a.credential_tag, a.staking_key
+FROM account a
+WHERE a.active = TRUE
+  AND NOT EXISTS (
+      SELECT 1 FROM account_inactivity_activation x
+      WHERE x.credential_tag = a.credential_tag
+        AND x.staking_key = a.staking_key
+  )`); err != nil {
 				return err
 			}
 			result, err := db.ExecContext(ctx, `
@@ -630,10 +674,29 @@ UPDATE account SET expiration_epoch = ? WHERE active = TRUE`,
 				return err
 			}
 			affected, err = result.RowsAffected()
-			return err
+			if err != nil {
+				return err
+			}
+			return s.expirationsRewritten(ctx, db)
 		},
 	)
 	return affected, err
+}
+
+// expirationsRewritten follows a write of expiration_epoch to an unbounded
+// set of accounts: the tables split by expiration are recomputed, and the
+// next stake capture reads every credential, since the accounts whose gated
+// stake input changed are not recorded.
+func (s *Store) expirationsRewritten(ctx context.Context, db queryer) error {
+	if err := s.drepPower().rebuildDRepExpiring(ctx, db); err != nil {
+		return err
+	}
+	if err := migrations.RebuildPoolExpiringStake(
+		ctx, db, s.dialect.Rebind,
+	); err != nil && !missingTable(err) {
+		return err
+	}
+	return invalidateRewardStakeCapture(ctx, db)
 }
 
 func (s *Store) AccountInactivityActivationMembership(
@@ -732,11 +795,13 @@ WHERE EXISTS (
 )`); err != nil {
 				return err
 			}
-			_, err = db.ExecContext(
+			if _, err := db.ExecContext(
 				ctx,
 				"DELETE FROM account_inactivity_activation",
-			)
-			return err
+			); err != nil {
+				return err
+			}
+			return s.expirationsRewritten(ctx, db)
 		},
 	)
 	return ret, err
@@ -790,7 +855,10 @@ func (s *Store) GetActiveDelegatorCountsByPool(
 	}
 	db, ctx, err := s.readDBFromTxn(txn)
 	if err != nil {
-		return nil, fmt.Errorf("GetActiveDelegatorCountsByPool: resolve db: %w", err)
+		return nil, fmt.Errorf(
+			"GetActiveDelegatorCountsByPool: resolve db: %w",
+			err,
+		)
 	}
 	for start := 0; start < len(poolKeyHashes); start += activeDelegatorChunkSize {
 		if err := ctx.Err(); err != nil {
@@ -884,7 +952,10 @@ WHERE active = TRUE AND pool IN (`+bindPlaceholders(len(args))+`)`,
 			}
 			ret[string(pool)] = append(
 				ret[string(pool)],
-				models.NewStakeCredentialRef(uint8(tag), key), // #nosec G115 -- 0 or 1
+				models.NewStakeCredentialRef(
+					uint8(tag),
+					key,
+				), // #nosec G115 -- 0 or 1
 			)
 		}
 		if err := rows.Close(); err != nil {
@@ -965,6 +1036,9 @@ WHERE pool = ?`,
 			// pool_key_hash), so leaving it behind would keep feeding the
 			// stake distribution the delegation just removed. The values match
 			// what a refresh would compute for an account with no pool.
+			if err := s.drepPower().markPoolStakeDirty(ctx, db, poolKeyHash); err != nil {
+				return err
+			}
 			if _, err := db.ExecContext(ctx, `
 UPDATE reward_live_stake
 SET pool_key_hash = NULL, pool_delegation_slot = 0,
@@ -979,68 +1053,29 @@ WHERE pool_key_hash = ?`,
 					err,
 				)
 			}
+			// No reward_live_stake row delegates to the pool any more, so its
+			// pool_live_stake and pool_expiring_stake sums are all zero.
+			if _, err := db.ExecContext(ctx,
+				`DELETE FROM pool_expiring_stake WHERE pool_key_hash = ?`,
+				poolKeyHash,
+			); err != nil && !missingTable(err) {
+				return fmt.Errorf(
+					"clear pool expiring stake of retired pool: %w",
+					err,
+				)
+			}
+			if _, err := db.ExecContext(ctx,
+				`DELETE FROM pool_live_stake WHERE pool_key_hash = ?`,
+				poolKeyHash,
+			); err != nil {
+				return fmt.Errorf(
+					"clear pool live stake of retired pool: %w",
+					err,
+				)
+			}
 			return nil
 		},
 	)
-}
-
-// RestoreImportedAccountStates rewrites an account's registration and
-// delegation to its import baseline when that baseline was established at or
-// after minBaselineSlot, and returns the number of rows it changed.
-//
-// Historical API backfill replays certificates over accounts a Mithril
-// snapshot imported at its anchor, but certificates are not the only rule
-// that moves a delegation: POOLREAP clears delegations to a reaped pool
-// (Shelley/Rules/PoolReap.hs, removeStakePoolDelegations) and the PV10
-// HARDFORK rule clears delegations to an unregistered DRep
-// (Conway/Rules/HardFork.hs, updateDRepDelegations). Backfill runs neither,
-// so replay can leave a delegation the snapshot no longer holds. Once replay
-// has reached the anchor, the snapshot is the ledger state there. reward is
-// not touched: historical backfill never debits it.
-func (s *Store) RestoreImportedAccountStates(
-	minBaselineSlot uint64,
-	txn types.Txn,
-) (int, error) {
-	slot, err := checkedInt64(minBaselineSlot)
-	if err != nil {
-		return 0, fmt.Errorf("restore imported account states: %w", err)
-	}
-	var restored int
-	err = s.withWriteTransaction(
-		txn,
-		func(db queryer, ctx context.Context) error {
-			const baseline = `FROM account_import_baseline b
-WHERE b.credential_tag = account.credential_tag
-  AND b.staking_key = account.staking_key`
-			result, err := db.ExecContext(ctx, s.dialect.Rebind(`
-UPDATE account SET
-    pool = (SELECT b.pool `+baseline+`),
-    drep = (SELECT b.drep `+baseline+`),
-    drep_type = (SELECT b.drep_type `+baseline+`),
-    active = (SELECT b.active `+baseline+`),
-    added_slot = (SELECT b.added_slot `+baseline+`)
-WHERE EXISTS (
-    SELECT 1 `+baseline+`
-      AND b.added_slot >= ?
-      AND ((account.pool IS NULL) <> (b.pool IS NULL)
-        OR account.pool <> b.pool
-        OR (account.drep IS NULL) <> (b.drep IS NULL)
-        OR account.drep <> b.drep
-        OR account.drep_type <> b.drep_type
-        OR account.active <> b.active)
-)`), slot)
-			if err != nil {
-				return fmt.Errorf("restore imported account states: %w", err)
-			}
-			affected, err := result.RowsAffected()
-			if err != nil {
-				return fmt.Errorf("restore imported account states: %w", err)
-			}
-			restored = int(affected)
-			return nil
-		},
-	)
-	return restored, err
 }
 
 // DeactivateAccounts records the newer snapshot's inactive state for the given
@@ -1057,34 +1092,48 @@ func (s *Store) DeactivateAccounts(
 	return s.withWriteTransaction(
 		txn,
 		func(db queryer, ctx context.Context) error {
-			slot, err := checkedInt64(atSlot)
-			if err != nil {
-				return err
-			}
-			chunkSize := s.dialect.ParameterLimit() / 2
-			for start := 0; start < len(refs); start += chunkSize {
-				end := min(start+chunkSize, len(refs))
-				predicates := make([]string, 0, end-start)
-				args := make([]any, 0, (end-start)*2)
-				for _, ref := range refs[start:end] {
-					predicates = append(
-						predicates,
-						"(credential_tag = ? AND staking_key = ?)",
-					)
-					args = append(args, ref.Tag, ref.Key)
-				}
-				predicate := strings.Join(predicates, " OR ")
-				if _, err := db.ExecContext(
-					ctx,
-					s.dialect.Rebind(`
+			return s.trackDRepPower(
+				ctx,
+				db,
+				refs,
+				func(ctx context.Context) error {
+					slot, err := checkedInt64(atSlot)
+					if err != nil {
+						return err
+					}
+					chunkSize := s.dialect.ParameterLimit() / 2
+					for start := 0; start < len(refs); start += chunkSize {
+						end := min(start+chunkSize, len(refs))
+						predicates := make([]string, 0, end-start)
+						args := make([]any, 0, (end-start)*2)
+						for _, ref := range refs[start:end] {
+							predicates = append(
+								predicates,
+								"(credential_tag = ? AND staking_key = ?)",
+							)
+							args = append(args, ref.Tag, ref.Key)
+						}
+						predicate := strings.Join(predicates, " OR ")
+						deactivated, err := s.accountRefsWhere(
+							ctx,
+							db,
+							"active = TRUE AND ("+predicate+")",
+							args...,
+						)
+						if err != nil {
+							return fmt.Errorf("DeactivateAccounts: %w", err)
+						}
+						if _, err := db.ExecContext(
+							ctx,
+							s.dialect.Rebind(`
 UPDATE account SET active = FALSE, pool = NULL, drep = NULL, drep_type = 0,
     added_slot = ?
 WHERE active = TRUE AND (`+predicate+")"),
-					append([]any{slot}, args...)...,
-				); err != nil {
-					return fmt.Errorf("DeactivateAccounts: %w", err)
-				}
-				if _, err := db.ExecContext(ctx, `
+							append([]any{slot}, args...)...,
+						); err != nil {
+							return fmt.Errorf("DeactivateAccounts: %w", err)
+						}
+						if _, err := db.ExecContext(ctx, `
 INSERT INTO account_import_baseline (
     credential_tag, staking_key, pool, drep, drep_type, active, added_slot,
     deposit_amount
@@ -1098,15 +1147,70 @@ ON CONFLICT (credential_tag, staking_key) DO UPDATE SET
     active = excluded.active,
     added_slot = excluded.added_slot,
     deposit_amount = excluded.deposit_amount`, append(
-					[]any{slot},
-					args...,
-				)...); err != nil {
-					return fmt.Errorf("DeactivateAccounts: %w", err)
-				}
-			}
-			return nil
+							[]any{slot},
+							args...,
+						)...); err != nil {
+							return fmt.Errorf("DeactivateAccounts: %w", err)
+						}
+						if err := s.refreshAccountLiveStakeRows(
+							ctx, db, deactivated, atSlot,
+						); err != nil {
+							return fmt.Errorf("DeactivateAccounts: %w", err)
+						}
+					}
+					return nil
+				},
+			)
 		},
 	)
+}
+
+// accountRefsWhere returns the credentials of the account rows matching
+// where, a predicate over account.
+func (s *Store) accountRefsWhere(
+	ctx context.Context,
+	db queryer,
+	where string,
+	args ...any,
+) ([]models.StakeCredentialRef, error) {
+	rows, err := db.QueryContext(ctx, s.dialect.Rebind(`
+SELECT credential_tag, staking_key FROM account WHERE `+where), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var refs []models.StakeCredentialRef
+	for rows.Next() {
+		var (
+			tag uint8
+			key []byte
+		)
+		if err := rows.Scan(&tag, &key); err != nil {
+			return nil, err
+		}
+		refs = append(refs, models.NewStakeCredentialRef(tag, key))
+	}
+	return refs, rows.Err()
+}
+
+// refreshAccountLiveStakeRows refreshes the reward_live_stake rows, and with
+// them the pool_live_stake rows, of credentials whose registration or
+// delegation a bulk account write changed. The stored running UTxO total is
+// kept: the account write moved no UTxO.
+func (s *Store) refreshAccountLiveStakeRows(
+	ctx context.Context,
+	db queryer,
+	refs []models.StakeCredentialRef,
+	slot uint64,
+) error {
+	for _, ref := range refs {
+		if err := s.refreshRewardLiveStakeAggregateDelta(
+			ctx, db, ref, slot, 0,
+		); err != nil {
+			return fmt.Errorf("refresh reward live stake: %w", err)
+		}
+	}
+	return nil
 }
 
 func (s *Store) GetAccountSumsByCredential(
@@ -1450,93 +1554,109 @@ FROM account WHERE added_slot > ?`,
 			}
 			refs := make([]models.StakeCredentialRef, 0, len(accounts))
 			for _, account := range accounts {
-				ref := models.NewStakeCredentialRef(account.tag, account.key)
-				refs = append(refs, ref)
-				state, err := deriveAccountStateAtSlot(
-					ctx,
-					db,
-					account.tag,
-					account.key,
-					account.createdSlot,
-					slot,
+				refs = append(
+					refs,
+					models.NewStakeCredentialRef(account.tag, account.key),
 				)
-				if err != nil {
-					return err
-				}
-				if state.absent {
-					slotValue, err := checkedInt64(slot)
-					if err != nil {
-						return err
-					}
-					for _, table := range []string{
-						"account_reward_delta",
-						"account_withdrawal_witness",
-					} {
-						if _, err := db.ExecContext(ctx,
-							s.dialect.Rebind("DELETE FROM "+table+
-								" WHERE added_slot > ? AND credential_tag = ? AND staking_key = ?"),
-							slotValue,
+			}
+			return s.trackDRepPower(
+				ctx,
+				db,
+				refs,
+				func(ctx context.Context) error {
+					for _, account := range accounts {
+						state, err := deriveAccountStateAtSlot(
+							ctx,
+							db,
 							account.tag,
 							account.key,
+							account.createdSlot,
+							slot,
+						)
+						if err != nil {
+							return err
+						}
+						if state.absent {
+							slotValue, err := checkedInt64(slot)
+							if err != nil {
+								return err
+							}
+							for _, table := range []string{
+								"account_reward_delta",
+								"account_withdrawal_witness",
+							} {
+								if _, err := db.ExecContext(ctx,
+									s.dialect.Rebind("DELETE FROM "+table+
+										" WHERE added_slot > ? AND credential_tag = ? AND staking_key = ?"),
+									slotValue,
+									account.tag,
+									account.key,
+								); err != nil {
+									return err
+								}
+							}
+							if _, err := db.ExecContext(ctx, `
+DELETE FROM account
+WHERE credential_tag = ? AND staking_key = ?`,
+								account.tag,
+								account.key,
+							); err != nil {
+								return err
+							}
+							if err := deleteAccountImportBaseline(
+								ctx,
+								db,
+								account.tag,
+								account.key,
+							); err != nil {
+								return err
+							}
+							continue
+						}
+						assignments := []string{"active = ?", "added_slot = ?"}
+						args := []any{state.active, state.latestSlot}
+						if state.setPool {
+							assignments = append(assignments, "pool = ?")
+							args = append(args, nullBytes(state.pool))
+						}
+						if state.setDrep {
+							assignments = append(
+								assignments,
+								"drep = ?",
+								"drep_type = ?",
+							)
+							args = append(
+								args,
+								nullBytes(state.drep),
+								state.drepType,
+							)
+						}
+						args = append(args, account.tag, account.key)
+						if _, err := db.ExecContext(ctx,
+							"UPDATE account SET "+strings.Join(assignments, ", ")+
+								" WHERE credential_tag = ? AND staking_key = ?",
+							args...,
 						); err != nil {
 							return err
 						}
 					}
 					if _, err := db.ExecContext(ctx, `
-DELETE FROM account
-WHERE credential_tag = ? AND staking_key = ?`,
-						account.tag,
-						account.key,
-					); err != nil {
-						return err
-					}
-					if err := deleteAccountImportBaseline(
-						ctx,
-						db,
-						account.tag,
-						account.key,
-					); err != nil {
-						return err
-					}
-					continue
-				}
-				assignments := []string{"active = ?", "added_slot = ?"}
-				args := []any{state.active, state.latestSlot}
-				if state.setPool {
-					assignments = append(assignments, "pool = ?")
-					args = append(args, nullBytes(state.pool))
-				}
-				if state.setDrep {
-					assignments = append(
-						assignments,
-						"drep = ?",
-						"drep_type = ?",
-					)
-					args = append(
-						args,
-						nullBytes(state.drep),
-						state.drepType,
-					)
-				}
-				args = append(args, account.tag, account.key)
-				if _, err := db.ExecContext(ctx,
-					"UPDATE account SET "+strings.Join(assignments, ", ")+
-						" WHERE credential_tag = ? AND staking_key = ?",
-					args...,
-				); err != nil {
-					return err
-				}
-			}
-			if _, err := db.ExecContext(ctx, `
 DELETE FROM account_drep_clear WHERE added_slot > ?`, slot); err != nil {
-				return err
-			}
-			if err := s.recordRewardEligibilityRecheck(
-				ctx, db, refs,
-			); err != nil {
-				return err
-			}
-			return s.refreshRewardLiveStakeRefs(ctx, db, refs, slot)
+						return err
+					}
+					if err := s.refreshDRepDelegationPositions(
+						ctx, db, refs,
+					); err != nil {
+						return err
+					}
+					if err := s.recordRewardEligibilityRecheck(
+						ctx, db, refs,
+					); err != nil {
+						return err
+					}
+					return s.refreshRewardLiveStakeRefs(ctx, db, refs, slot)
+				},
+			)
 		},
 	)
 }
@@ -1800,29 +1920,38 @@ ON CONFLICT (
 			if affected == 0 {
 				return nil
 			}
-			result, err = db.ExecContext(ctx, `
-UPDATE account SET reward = ? WHERE id = ?`,
-				strconv.FormatUint(current+amount, 10),
-				accountID,
-			)
-			if err != nil {
-				return err
-			}
-			affected, err = result.RowsAffected()
-			if err != nil {
-				return err
-			}
-			if affected == 0 {
-				return models.ErrAccountNotFound
-			}
 			ref := models.NewStakeCredentialRef(credentialTag, stakeKey)
-			pending, err := pendingUtxoStakeDelta(ctx, db, txn, nil, ref)
-			if err != nil {
-				return err
-			}
-			return s.refreshRewardLiveStakeAggregateNetOfPending(
-				ctx, db, ref, slot, pending,
-			)
+			return s.trackDRepPower(ctx, db, []models.StakeCredentialRef{ref},
+				func(ctx context.Context) error {
+					result, err = db.ExecContext(ctx, `
+UPDATE account SET reward = ? WHERE id = ?`,
+						strconv.FormatUint(current+amount, 10),
+						accountID,
+					)
+					if err != nil {
+						return err
+					}
+					affected, err = result.RowsAffected()
+					if err != nil {
+						return err
+					}
+					if affected == 0 {
+						return models.ErrAccountNotFound
+					}
+					pending, err := pendingUtxoStakeDelta(
+						ctx,
+						db,
+						txn,
+						nil,
+						ref,
+					)
+					if err != nil {
+						return err
+					}
+					return s.refreshRewardLiveStakeAggregateNetOfPending(
+						ctx, db, ref, slot, pending,
+					)
+				})
 		},
 	)
 }
@@ -1848,6 +1977,22 @@ func (s *Store) AddAccountRewardsByCredential(
 	if len(credits) == 0 {
 		return nil
 	}
+	// The journal's unique index leads with the credential and holds every
+	// earlier boundary's credits; applying credits in its key order walks its
+	// leaf pages once. The sort is stable, so a credential's own credits keep
+	// their order across batches.
+	credits = slices.Clone(credits)
+	slices.SortStableFunc(credits, func(a, b models.AccountRewardCredit) int {
+		return cmp.Or(
+			cmp.Compare(a.CredentialTag, b.CredentialTag),
+			bytes.Compare(a.StakingKey, b.StakingKey),
+		)
+	})
+	// A repeated credit counts once in the whole call. A batch drops the
+	// repeats it holds and the journal those of an earlier batch, but a
+	// credit written without a journal row has none to find, so the repeats
+	// go before the call is split into batches.
+	credits = dedupeRewardCredits(credits)
 	return s.withWriteTransaction(
 		txn,
 		func(db queryer, ctx context.Context) error {
@@ -1861,17 +2006,53 @@ func (s *Store) AddAccountRewardsByCredential(
 					s.dialect.ParameterLimit(),
 				)
 			}
-			for start := 0; start < len(credits); start += batchSize {
-				end := min(start+batchSize, len(credits))
-				if err := s.addAccountRewardCreditBatch(
-					ctx, db, credits[start:end], txn,
-				); err != nil {
-					return err
+			// One collector spans every chunk, so the per-pool and per-DRep
+			// differences are written once per call, not once per chunk.
+			reads := s.takeFoldReads(txn)
+			return s.withDRepPowerBatch(ctx, db, func(ctx context.Context) error {
+				for start := 0; start < len(credits); start += batchSize {
+					end := min(start+batchSize, len(credits))
+					if err := s.addAccountRewardCreditBatch(
+						ctx, db, credits[start:end], txn, reads,
+					); err != nil {
+						return err
+					}
 				}
-			}
-			return nil
+				return nil
+			})
 		},
 	)
+}
+
+// rewardCreditKey is the journal's natural key of a credit.
+func rewardCreditKey(credit models.AccountRewardCredit) rewardCreditJournalKey {
+	return rewardCreditJournalKey{
+		sourceHash:    string(credit.SourceHash),
+		credentialTag: credit.CredentialTag,
+		stakingKey:    string(credit.StakingKey),
+		slot:          credit.Slot,
+	}
+}
+
+// dedupeRewardCredits keeps the first credit of each journal key, in order.
+// A nil source hash is the empty one, as the journal stores it. A zero credit
+// is kept and claims no key: the batch skips it, so a later credit of the key
+// still applies.
+func dedupeRewardCredits(
+	credits []models.AccountRewardCredit,
+) []models.AccountRewardCredit {
+	seen := make(map[rewardCreditJournalKey]struct{}, len(credits))
+	return slices.DeleteFunc(credits, func(credit models.AccountRewardCredit) bool {
+		if credit.Amount == 0 {
+			return false
+		}
+		key := rewardCreditKey(credit)
+		if _, dup := seen[key]; dup {
+			return true
+		}
+		seen[key] = struct{}{}
+		return false
+	})
 }
 
 // addAccountRewardCreditBatch is AddAccountRewardByCredential for a bounded
@@ -1882,13 +2063,29 @@ func (s *Store) addAccountRewardCreditBatch(
 	db queryer,
 	credits []models.AccountRewardCredit,
 	txn types.Txn,
+	reads *foldReads,
+) error {
+	return s.applyAccountRewardCreditBatch(ctx, db, credits, txn, reads)
+}
+
+func (s *Store) applyAccountRewardCreditBatch(
+	ctx context.Context,
+	db queryer,
+	credits []models.AccountRewardCredit,
+	txn types.Txn,
+	reads *foldReads,
 ) error {
 	type pendingCredit struct {
 		key    rewardCreditJournalKey
 		credit models.AccountRewardCredit
+		// unjournaled marks a credit the folded reward_account_output row
+		// records, so no journal row is written or probed for it.
+		unjournaled bool
 	}
 	pending := make([]pendingCredit, 0, len(credits))
 	seen := make(map[rewardCreditJournalKey]struct{}, len(credits))
+	var journalFreeFrom uint64
+	haveWatermark := false
 	for _, credit := range credits {
 		if credit.Amount == 0 {
 			continue
@@ -1896,18 +2093,29 @@ func (s *Store) addAccountRewardCreditBatch(
 		if credit.SourceHash == nil {
 			credit.SourceHash = []byte{}
 		}
-		key := rewardCreditJournalKey{
-			sourceHash:    string(credit.SourceHash),
-			credentialTag: credit.CredentialTag,
-			stakingKey:    string(credit.StakingKey),
-			slot:          credit.Slot,
-		}
+		key := rewardCreditKey(credit)
 		// The journal's unique key makes a repeated credit a no-op.
 		if _, dup := seen[key]; dup {
 			continue
 		}
 		seen[key] = struct{}{}
-		pending = append(pending, pendingCredit{key: key, credit: credit})
+		unjournaled := false
+		if credit.FoldedRoundEpoch != nil {
+			if !haveWatermark {
+				var err error
+				journalFreeFrom, err = s.ensureRewardCreditJournalWatermark(
+					ctx, db,
+				)
+				if err != nil {
+					return err
+				}
+				haveWatermark = true
+			}
+			unjournaled = *credit.FoldedRoundEpoch >= journalFreeFrom
+		}
+		pending = append(pending, pendingCredit{
+			key: key, credit: credit, unjournaled: unjournaled,
+		})
 	}
 	if len(pending) == 0 {
 		return nil
@@ -1915,11 +2123,25 @@ func (s *Store) addAccountRewardCreditBatch(
 
 	candidates := make([]models.AccountRewardCredit, 0, len(pending))
 	for _, item := range pending {
-		candidates = append(candidates, item.credit)
+		if !item.unjournaled {
+			candidates = append(candidates, item.credit)
+		}
 	}
-	applied, err := s.appliedRewardCreditKeys(ctx, db, candidates)
-	if err != nil {
-		return fmt.Errorf("look up applied reward credits: %w", err)
+	// RETURNING identifies only newly journaled credits, avoiding a second
+	// lookup of every key in the history-sized journal index. MySQL retains
+	// the pre-read because it cannot return the inserted natural keys.
+	returning := s.dialect.SupportsReturning()
+	var selected map[rewardCreditJournalKey]struct{}
+	var err error
+	if len(candidates) > 0 {
+		if returning {
+			selected, err = s.journalRewardCredits(ctx, db, candidates, true)
+		} else {
+			selected, err = s.appliedRewardCreditKeys(ctx, db, candidates)
+		}
+		if err != nil {
+			return fmt.Errorf("identify fresh reward credits: %w", err)
+		}
 	}
 
 	type accountCredit struct {
@@ -1931,7 +2153,11 @@ func (s *Store) addAccountRewardCreditBatch(
 	order := make([]string, 0, len(pending))
 	fresh := pending[:0]
 	for _, item := range pending {
-		if _, ok := applied[item.key]; ok {
+		// With RETURNING, selected holds the keys the insert journaled (the
+		// fresh credits); otherwise it holds the keys already journaled.
+		_, inSelected := selected[item.key]
+		isFresh := item.unjournaled || inSelected == returning
+		if !isFresh {
 			continue
 		}
 		fresh = append(fresh, item)
@@ -1959,113 +2185,246 @@ func (s *Store) addAccountRewardCreditBatch(
 		return nil
 	}
 
-	type accountRow struct {
-		id     int64
-		reward uint64
-	}
-	accounts := make(map[string]accountRow, len(order))
-	keysByTag := make(map[uint8][]any)
+	refs := make([]models.StakeCredentialRef, 0, len(order))
 	for _, mapKey := range order {
-		ref := byAccount[mapKey].ref
-		keysByTag[ref.Tag] = append(keysByTag[ref.Tag], ref.Key)
+		refs = append(refs, byAccount[mapKey].ref)
 	}
-	for tag, keys := range keysByTag {
-		accountRows, err := db.QueryContext(ctx, s.dialect.Rebind(`
-SELECT id, staking_key, reward FROM account
-WHERE credential_tag = ? AND active = TRUE
-  AND staking_key IN (`+bindPlaceholders(len(keys))+`)`),
-			append([]any{tag}, keys...)...,
-		)
-		if err != nil {
-			return fmt.Errorf("look up credited accounts: %w", err)
-		}
-		for accountRows.Next() {
-			var id int64
-			var key []byte
-			var reward sql.NullString
-			if err := accountRows.Scan(&id, &key, &reward); err != nil {
-				_ = accountRows.Close()
-				return fmt.Errorf("scan credited account: %w", err)
-			}
-			current, err := parseNullUint64("account reward", reward)
-			if err != nil {
-				_ = accountRows.Close()
-				return err
-			}
-			mapKey := models.NewStakeCredentialRef(tag, key).MapKey()
-			accounts[mapKey] = accountRow{id: id, reward: current}
-		}
-		if err := accountRows.Err(); err != nil {
-			_ = accountRows.Close()
-			return fmt.Errorf("iterate credited accounts: %w", err)
-		}
-		if err := accountRows.Close(); err != nil {
-			return err
-		}
+	accounts, err := s.creditedAccounts(ctx, db, refs, reads)
+	if err != nil {
+		return err
 	}
+	balances := make(map[string]uint64, len(order))
 	for _, mapKey := range order {
 		entry := byAccount[mapKey]
 		account, ok := accounts[mapKey]
 		if !ok {
 			return models.ErrAccountNotFound
 		}
-		if account.reward > ^uint64(0)-entry.amount {
+		current, err := parseNullUint64("account reward", account.reward)
+		if err != nil {
+			return err
+		}
+		if current > ^uint64(0)-entry.amount {
 			return fmt.Errorf(
 				"account reward overflow for stake key %x", entry.ref.Key,
 			)
 		}
+		balances[mapKey] = current
 	}
 
-	values := make([]string, len(fresh))
-	insertArgs := make([]any, 0, len(fresh)*5)
-	for index, item := range fresh {
-		slot, err := checkedInt64(item.credit.Slot)
-		if err != nil {
-			return err
+	if !returning {
+		freshCredits := make([]models.AccountRewardCredit, 0, len(fresh))
+		for _, item := range fresh {
+			if !item.unjournaled {
+				freshCredits = append(freshCredits, item.credit)
+			}
 		}
-		values[index] = "(?, ?, ?, ?, NULL, ?, FALSE)"
-		insertArgs = append(
-			insertArgs,
-			item.credit.StakingKey,
-			item.credit.CredentialTag,
-			item.credit.SourceHash,
-			strconv.FormatUint(item.credit.Amount, 10),
-			slot,
-		)
+		if len(freshCredits) > 0 {
+			if _, err := s.journalRewardCredits(
+				ctx, db, freshCredits, false,
+			); err != nil {
+				return err
+			}
+		}
 	}
-	if _, err := db.ExecContext(ctx, `
-INSERT INTO account_reward_delta (
-    staking_key, credential_tag, tx_hash, amount, previous_reward,
-    added_slot, withdrawal
-) VALUES `+strings.Join(values, ", ")+`
-ON CONFLICT (
-    withdrawal, tx_hash, credential_tag, staking_key, added_slot
-) DO NOTHING`,
-		insertArgs...,
-	); err != nil {
-		return fmt.Errorf("journal reward credits: %w", err)
-	}
+	updates := make([]rewardCreditAccountUpdate, 0, len(order))
 	for _, mapKey := range order {
 		entry := byAccount[mapKey]
 		account := accounts[mapKey]
-		if _, err := s.execCached(
-			ctx, db, rewardCreditAccountUpdateQuery,
-			strconv.FormatUint(account.reward+entry.amount, 10),
-			account.id,
+		updates = append(updates, rewardCreditAccountUpdate{
+			ref:       entry.ref,
+			id:        account.id,
+			reward:    balances[mapKey] + entry.amount,
+			slot:      entry.slot,
+			pool:      account.pool,
+			addedSlot: account.addedSlot,
+			credited:  entry.amount,
+			drep:      account.drep,
+			counts:    account.counts,
+			exp:       account.exp,
+		})
+	}
+	return s.applyRewardCreditUpdates(ctx, db, txn, updates, reads)
+}
+
+// creditedAccountSelect starts the query of the account rows a reward credit
+// reads; the caller appends the WHERE condition.
+const creditedAccountSelect = `
+SELECT id, staking_key, reward, pool, added_slot, drep, drep_type, expiration_epoch
+FROM account
+WHERE `
+
+// scanCreditedAccounts passes visit each row of rows, a result of
+// creditedAccountSelect for credentials of tag, with the credential's MapKey,
+// and closes rows.
+func scanCreditedAccounts(
+	rows *sql.Rows,
+	tag uint8,
+	visit func(key string, account creditedAccount),
+) error {
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			id         int64
+			key, pool  []byte
+			reward     sql.NullString
+			addedSlot  sql.NullInt64
+			drep       []byte
+			drepType   sql.NullInt64
+			expiration sql.NullInt64
+		)
+		if err := rows.Scan(
+			&id, &key, &reward, &pool, &addedSlot, &drep, &drepType,
+			&expiration,
 		); err != nil {
-			return fmt.Errorf("credit account reward: %w", err)
+			return fmt.Errorf("scan credited account: %w", err)
 		}
-		pendingStake, err := pendingUtxoStakeDelta(ctx, db, txn, nil, entry.ref)
+		account := creditedAccount{
+			id: id, reward: reward, pool: pool, addedSlot: addedSlot,
+			exp: expirationOf(expiration),
+		}
+		account.drep, account.counts = drepPowerKeyOf(
+			sql.NullBool{Bool: true, Valid: true}, drepType, drep, expiration,
+		)
+		visit(models.NewStakeCredentialRef(tag, key).MapKey(), account)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate credited accounts: %w", err)
+	}
+	return rows.Close()
+}
+
+// creditedAccounts returns the active accounts of refs by MapKey, reading the
+// ones reads does not hold in one query per tag. A credential with no active
+// account has no entry.
+func (s *Store) creditedAccounts(
+	ctx context.Context,
+	db queryer,
+	refs []models.StakeCredentialRef,
+	reads *foldReads,
+) (map[string]creditedAccount, error) {
+	accounts := make(map[string]creditedAccount, len(refs))
+	keysByTag := make(map[uint8][]any)
+	for _, ref := range refs {
+		if held, read := reads.takeAccount(ref.MapKey()); read {
+			if held != nil {
+				accounts[ref.MapKey()] = *held
+			}
+			continue
+		}
+		keysByTag[ref.Tag] = append(keysByTag[ref.Tag], ref.Key)
+	}
+	for tag, keys := range keysByTag {
+		accountRows, err := db.QueryContext(ctx, s.dialect.Rebind(
+			creditedAccountSelect+`credential_tag = ? AND active = TRUE
+  AND staking_key IN (`+bindPlaceholders(len(keys))+`)`),
+			append([]any{tag}, keys...)...,
+		)
 		if err != nil {
-			return err
+			return nil, fmt.Errorf("look up credited accounts: %w", err)
 		}
-		if err := s.refreshRewardLiveStakeAggregateNetOfPending(
-			ctx, db, entry.ref, entry.slot, pendingStake,
-		); err != nil {
-			return err
+		if err := scanCreditedAccounts(accountRows, tag, func(
+			key string, account creditedAccount,
+		) {
+			accounts[key] = account
+		}); err != nil {
+			return nil, err
 		}
 	}
-	return nil
+	return accounts, nil
+}
+
+// journalRewardCredits writes the replay journal in the account transaction.
+// Returned keys are matched by their full identity, never by result order.
+func (s *Store) journalRewardCredits(
+	ctx context.Context,
+	db queryer,
+	credits []models.AccountRewardCredit,
+	returning bool,
+) (map[rewardCreditJournalKey]struct{}, error) {
+	values := make([]string, len(credits))
+	args := make([]any, 0, len(credits)*rewardCreditJournalInsertArgsPerRow)
+	for i, credit := range credits {
+		slot, err := checkedInt64(credit.Slot)
+		if err != nil {
+			return nil, err
+		}
+		values[i] = "(?, ?, ?, ?, NULL, ?, FALSE)"
+		args = append(args, credit.StakingKey, credit.CredentialTag,
+			credit.SourceHash, strconv.FormatUint(credit.Amount, 10), slot)
+	}
+	query := `INSERT INTO account_reward_delta (
+    staking_key, credential_tag, tx_hash, amount, previous_reward,
+    added_slot, withdrawal
+) VALUES ` + strings.Join(values, ", ") + `
+ON CONFLICT (
+    withdrawal, tx_hash, credential_tag, staking_key, added_slot
+) DO NOTHING`
+	if !returning {
+		_, err := db.ExecContext(ctx, query, args...)
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx, query+
+		" RETURNING tx_hash, credential_tag, staking_key, added_slot", args...)
+	if err != nil {
+		return nil, fmt.Errorf("journal reward credits: %w", err)
+	}
+	defer rows.Close()
+	inserted := make(map[rewardCreditJournalKey]struct{}, len(credits))
+	for rows.Next() {
+		var hash, key []byte
+		var tag uint8
+		var slot uint64
+		if err := rows.Scan(&hash, &tag, &key, &slot); err != nil {
+			return nil, err
+		}
+		inserted[rewardCreditJournalKey{
+			sourceHash: string(hash), credentialTag: tag,
+			stakingKey: string(key), slot: slot,
+		}] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	return inserted, nil
+}
+
+// refreshRewardLiveStakeAfterRewardChange updates ref's reward_live_stake
+// row after a credit or withdrawal. Neither changes UTxO stake, so the stored
+// running total stays exact. A missing total takes the full scan, less the
+// UTxO delta a batch has not yet folded into reward_live_stake.
+func (s *Store) refreshRewardLiveStakeAfterRewardChange(
+	ctx context.Context,
+	db queryer,
+	txn types.Txn,
+	ref models.StakeCredentialRef,
+	slot uint64,
+	extra *transactionBatchAccumulator,
+) error {
+	if len(ref.Key) == 0 {
+		return nil
+	}
+	// The cached lookup flushes ended overlay segments. Its running total
+	// still excludes current-block deltas, which the batch folds later.
+	prior, err := s.priorLiveStake(ctx, db, ref)
+	if err != nil {
+		return fmt.Errorf("read running reward live stake UTxO total: %w", err)
+	}
+	if prior.hasTotal {
+		return s.applyRewardLiveStakeAggregateWithPrior(
+			ctx, db, ref, slot, prior.utxo, &prior,
+		)
+	}
+	pendingStake, err := pendingUtxoStakeDelta(ctx, db, txn, extra, ref)
+	if err != nil {
+		return err
+	}
+	return s.refreshRewardLiveStakeAggregateNetOfPending(
+		ctx, db, ref, slot, pendingStake,
+	)
 }
 
 // appliedRewardCreditKeys returns the exact journal keys already present.
@@ -2138,8 +2497,6 @@ WHERE withdrawal = FALSE AND (`+strings.Join(predicates, " OR ")+`)`), args...)
 	}
 	return applied, nil
 }
-
-const rewardCreditAccountUpdateQuery = `UPDATE account SET reward = ? WHERE id = ?`
 
 func (s *Store) AddPostSnapshotAccountRewardByCredential(
 	credentialTag uint8,
@@ -2234,13 +2591,16 @@ SELECT EXISTS (
 			if err != nil {
 				return err
 			}
-			if _, err := db.ExecContext(ctx, `
+			ref := models.NewStakeCredentialRef(credentialTag, stakeKey)
+			return s.trackDRepPower(ctx, db, []models.StakeCredentialRef{ref},
+				func(ctx context.Context) error {
+					if _, err := db.ExecContext(ctx, `
 UPDATE account SET reward = '0' WHERE id = ?`,
-				accountID,
-			); err != nil {
-				return err
-			}
-			result, err := db.ExecContext(ctx, `
+						accountID,
+					); err != nil {
+						return err
+					}
+					result, err := db.ExecContext(ctx, `
 INSERT INTO account_reward_delta (
     staking_key, credential_tag, tx_hash, amount, previous_reward,
     added_slot, withdrawal
@@ -2248,33 +2608,42 @@ INSERT INTO account_reward_delta (
 ON CONFLICT (
     withdrawal, tx_hash, credential_tag, staking_key, added_slot
 ) DO NOTHING`,
-				stakeKey,
-				credentialTag,
-				txHash,
-				strconv.FormatUint(amount, 10),
-				strconv.FormatUint(current, 10),
-				slotValue,
-			)
-			if err != nil {
-				return err
-			}
-			affected, err := result.RowsAffected()
-			if err != nil {
-				return err
-			}
-			if affected == 0 {
-				return nil
-			}
-			return s.refreshRewardLiveStakeAggregate(
-				ctx,
-				db,
-				models.NewStakeCredentialRef(credentialTag, stakeKey),
-				slot,
-			)
+						stakeKey,
+						credentialTag,
+						txHash,
+						strconv.FormatUint(amount, 10),
+						strconv.FormatUint(current, 10),
+						slotValue,
+					)
+					if err != nil {
+						return err
+					}
+					affected, err := result.RowsAffected()
+					if err != nil {
+						return err
+					}
+					if affected == 0 {
+						return nil
+					}
+					return s.refreshRewardLiveStakeAfterRewardChange(
+						ctx,
+						db,
+						txn,
+						models.NewStakeCredentialRef(credentialTag, stakeKey),
+						slot,
+						nil,
+					)
+				})
 		},
 	)
 }
 
+// DeleteAccountRewardsAfterSlot reverts every reward balance change after slot:
+// the journal rows, and the credits of folded outputs whose journal row was
+// omitted (see unjournaledRewardCreditsAfter), at their round's boundary slot.
+// The unjournaled credits are read from reward_account_output and
+// reward_credit_round, which DeleteRewardStateAfterSlot unfolds and deletes,
+// so this must run before it, as Database.Truncate does.
 func (s *Store) DeleteAccountRewardsAfterSlot(
 	slot uint64,
 	txn types.Txn,
@@ -2287,7 +2656,8 @@ func (s *Store) DeleteAccountRewardsAfterSlot(
 		txn,
 		func(db queryer, ctx context.Context) error {
 			rows, err := db.QueryContext(ctx, `
-SELECT staking_key, credential_tag, amount, previous_reward, withdrawal
+SELECT staking_key, credential_tag, amount, previous_reward, withdrawal,
+       added_slot
 FROM account_reward_delta
 WHERE added_slot > ?
 ORDER BY added_slot DESC, id DESC`,
@@ -2302,6 +2672,7 @@ ORDER BY added_slot DESC, id DESC`,
 				amount     uint64
 				previous   uint64
 				withdrawal bool
+				slot       uint64
 			}
 			deltas := []delta{}
 			for rows.Next() {
@@ -2309,17 +2680,20 @@ ORDER BY added_slot DESC, id DESC`,
 				var tag int64
 				var amount string
 				var previous sql.NullString
+				var addedSlot int64
 				if err := rows.Scan(
 					&item.key,
 					&tag,
 					&amount,
 					&previous,
 					&item.withdrawal,
+					&addedSlot,
 				); err != nil {
 					rows.Close()
 					return err
 				}
 				item.tag = uint8(tag)
+				item.slot = uint64(addedSlot) //nolint:gosec // stored from uint64
 				item.amount, err = parseUint64("reward delta amount", amount)
 				if err != nil {
 					rows.Close()
@@ -2341,72 +2715,106 @@ ORDER BY added_slot DESC, id DESC`,
 			if err := rows.Err(); err != nil {
 				return err
 			}
-			refs := make(map[string]models.StakeCredentialRef)
+			// An unjournaled credit follows every journal row at its slot: the
+			// fold that wrote it ran before any withdrawal at that slot, so
+			// the withdrawal's restore comes first, as its higher id puts it
+			// before a journaled credit's. The stable sort keeps the journal's
+			// own order within a slot.
+			unjournaled, err := s.unjournaledRewardCreditsAfter(
+				ctx, db, slot, "", nil,
+			)
+			if err != nil {
+				return err
+			}
+			for _, credit := range unjournaled {
+				deltas = append(deltas, delta{
+					key: credit.key, tag: credit.tag,
+					amount: credit.amount, slot: credit.slot,
+				})
+			}
+			if len(unjournaled) > 0 {
+				slices.SortStableFunc(deltas, func(a, b delta) int {
+					return cmp.Compare(b.slot, a.slot)
+				})
+			}
+			affected := make(map[string]models.StakeCredentialRef)
 			for _, item := range deltas {
-				var id int64
-				var reward sql.NullString
-				err := db.QueryRowContext(ctx, `
+				ref := models.NewStakeCredentialRef(item.tag, item.key)
+				affected[ref.MapKey()] = ref
+			}
+			return s.trackDRepPower(
+				ctx,
+				db,
+				slices.Collect(maps.Values(affected)),
+				func(ctx context.Context) error {
+					refs := make(map[string]models.StakeCredentialRef)
+					for _, item := range deltas {
+						var id int64
+						var reward sql.NullString
+						err := db.QueryRowContext(ctx, `
 SELECT id, reward FROM account
 WHERE credential_tag = ? AND staking_key = ?`,
-					item.tag,
-					item.key,
-				).Scan(&id, &reward)
-				ref := models.NewStakeCredentialRef(item.tag, item.key)
-				refs[ref.MapKey()] = ref
-				if errors.Is(err, sql.ErrNoRows) {
-					continue
-				}
-				if err != nil {
-					return err
-				}
-				value := item.previous
-				if !item.withdrawal {
-					current, err := parseNullUint64(
-						"account reward",
-						reward,
-					)
-					if err != nil {
+							item.tag,
+							item.key,
+						).Scan(&id, &reward)
+						ref := models.NewStakeCredentialRef(item.tag, item.key)
+						refs[ref.MapKey()] = ref
+						if errors.Is(err, sql.ErrNoRows) {
+							continue
+						}
+						if err != nil {
+							return err
+						}
+						value := item.previous
+						if !item.withdrawal {
+							current, err := parseNullUint64(
+								"account reward",
+								reward,
+							)
+							if err != nil {
+								return err
+							}
+							if current < item.amount {
+								return fmt.Errorf(
+									"account reward rollback underflow for stake key %x",
+									item.key,
+								)
+							}
+							value = current - item.amount
+						}
+						if _, err := db.ExecContext(ctx, `
+UPDATE account SET reward = ? WHERE id = ?`,
+							strconv.FormatUint(value, 10),
+							id,
+						); err != nil {
+							return err
+						}
+					}
+					if _, err := db.ExecContext(ctx, `
+DELETE FROM account_reward_delta WHERE added_slot > ?`,
+						slotValue,
+					); err != nil {
 						return err
 					}
-					if current < item.amount {
-						return fmt.Errorf(
-							"account reward rollback underflow for stake key %x",
-							item.key,
-						)
-					}
-					value = current - item.amount
-				}
-				if _, err := db.ExecContext(ctx, `
-UPDATE account SET reward = ? WHERE id = ?`,
-					strconv.FormatUint(value, 10),
-					id,
-				); err != nil {
-					return err
-				}
-			}
-			if _, err := db.ExecContext(ctx, `
-DELETE FROM account_reward_delta WHERE added_slot > ?`,
-				slotValue,
-			); err != nil {
-				return err
-			}
-			if _, err := db.ExecContext(ctx, `
+					if _, err := db.ExecContext(ctx, `
 DELETE FROM account_withdrawal_witness WHERE added_slot > ?`,
-				slotValue,
-			); err != nil {
-				return err
-			}
-			for _, ref := range refs {
-				if err := s.refreshRewardLiveStakeAggregate(
-					ctx,
-					db,
-					ref,
-					slot,
-				); err != nil {
-					return err
-				}
-			}
-			return nil
+						slotValue,
+					); err != nil {
+						return err
+					}
+					for _, ref := range refs {
+						if err := s.refreshRewardLiveStakeAggregate(
+							ctx,
+							db,
+							ref,
+							slot,
+						); err != nil {
+							return err
+						}
+					}
+					return nil
+				},
+			)
 		},
 	)
 }

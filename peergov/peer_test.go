@@ -61,7 +61,7 @@ func TestAddLedgerPeer_ExistingPeerCountsTowardLedgerTarget(t *testing.T) {
 	const address = "44.99.99.99:3000"
 	require.NoError(t, pg.AddPeer(address, PeerSourceP2PGossip))
 
-	added := pg.addLedgerPeer(address)
+	added := pg.addLedgerPeerContext(t.Context(), address, 0, false, "")
 	assert.False(t, added, "duplicate ledger peer should be rejected")
 	_, retained := pg.ledgerKnownAddrs[address]
 	assert.True(t, retained, "retained peer should be marked ledger-known")
@@ -96,7 +96,7 @@ func TestAddPeer_PeerListCap(t *testing.T) {
 		assert.Len(t, pg.GetPeers(), cap)
 	}
 
-	added := pg.addLedgerPeer("44.99.99.99:3000")
+	added := pg.addLedgerPeerContext(t.Context(), "44.99.99.99:3000", 0, false, "")
 	assert.False(t, added, "ledger peer should be rejected at cap")
 	assert.Len(t, pg.GetPeers(), cap)
 	_, retained := pg.ledgerKnownAddrs["44.99.99.99:3000"]

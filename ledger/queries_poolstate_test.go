@@ -16,8 +16,10 @@ package ledger
 
 import (
 	"encoding/hex"
+	"fmt"
 	"math/big"
 	"net"
+	"strings"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -245,6 +247,43 @@ func TestQueryPoolState_NodeReplyRetiring(t *testing.T) {
 				t,
 				poolStateNodeRetiring,
 				runPoolStateHex(t, ls, poolStateQuery([][]byte{pool}), at),
+			)
+		})
+	}
+}
+
+// TestQueryPoolState_OwnersSetTagFollowsProtocolVersion pins the owner set
+// encoding to the protocol version. The reply is decoded with the era's own
+// decoder version, so below version 9 the owners must be a plain array: the
+// set tag 258 is refused (cardano-ledger decodeSet, versions 2 to 8). From 9
+// on the tag is written, as in the node reply above. Every other byte is the
+// node reply for the same state.
+func TestQueryPoolState_OwnersSetTagFollowsProtocolVersion(t *testing.T) {
+	t.Parallel()
+	const tagged = "d9010281581c"
+	const plain = "81581c"
+	pool := poolStateDevnetBytes(t, poolStateDevnetPoolHex)
+	for _, tc := range []struct {
+		major uint
+		want  string
+	}{
+		{7, strings.ReplaceAll(poolStateNodeRetiring, tagged, plain)},
+		{8, strings.ReplaceAll(poolStateNodeRetiring, tagged, plain)},
+		{9, poolStateNodeRetiring},
+		{10, poolStateNodeRetiring},
+	} {
+		t.Run(fmt.Sprintf("pv%d", tc.major), func(t *testing.T) {
+			ls := newPoolStateTimeline(t)
+			setProtocolMajorEra(t, ls, tc.major)
+			require.Equal(
+				t,
+				tc.want,
+				runPoolStateHex(
+					t,
+					ls,
+					inLedgerEra(t, ls, poolStateQuery([][]byte{pool})),
+					QueryPoint{},
+				),
 			)
 		})
 	}
@@ -499,10 +538,15 @@ func TestQueryViewStakePoolParamsUsesFrozenEpoch(t *testing.T) {
 		wrapped, ok := got.([]any)
 		require.True(t, ok)
 		require.Len(t, wrapped, 1)
-		result, ok := wrapped[0].(map[gledger.PoolId]stakePoolParams)
-		require.True(t, ok)
+		result := decodeReplyItem[map[gledger.PoolId][]cbor.RawMessage](
+			t, wrapped[0],
+		)
 		require.Contains(t, result, id)
-		return result[id].Pledge
+		// The pledge is the third field of the ledger's StakePoolParams.
+		var pledge uint64
+		_, err := cbor.Decode(result[id][2], &pledge)
+		require.NoError(t, err)
+		return pledge
 	}
 
 	got, err := view.Query(t.Context(), stakePoolParamsQuery(pending), 0)
@@ -514,4 +558,60 @@ func TestQueryViewStakePoolParamsUsesFrozenEpoch(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.Equal(t, uint64(2_000_000), pledge(live))
+}
+
+// TestQueryPoolState_PinnedPointIgnoresClosureAppliedLater answers the block
+// at slot 130 without a pool first registered by a Leios closure applied at
+// slot 150 with context slot 120: a rollback to 130 would not hold the
+// closure, although its context slot precedes 130. GetPoolState and
+// GetStakePoolParams both answer the pool at the tip.
+func TestQueryPoolState_PinnedPointIgnoresClosureAppliedLater(t *testing.T) {
+	t.Parallel()
+	ls := newStakePoolStateLedger(t)
+	placeStakePoolStateTip(t, ls, 160)
+	seedBlockAtSlot(t, ls, 130, repeatedBytes(32, 130))
+	pool := repeatedBytes(28, 0x11)
+	fxSeed(t, ls.db, LedgerChanges{PoolEvents: []PoolEventChange{{
+		Pool: pool,
+		Event: PoolEvent{
+			Slot:          150,
+			EffectiveSlot: 120,
+			Registration: &models.PoolRegistration{
+				PoolKeyHash:   pool,
+				VrfKeyHash:    repeatedBytes(32, 0xAA),
+				RewardAccount: repeatedBytes(28, 0x22),
+				AddedSlot:     150,
+			},
+		},
+	}}})
+	decode := func(at QueryPoint) olocalstatequery.PoolStateResult {
+		t.Helper()
+		got, err := ls.Query(t.Context(), poolStateQuery([][]byte{pool}), at)
+		require.NoError(t, err)
+		wire, err := cbor.Encode(got)
+		require.NoError(t, err)
+		var wrapped []olocalstatequery.PoolStateResult
+		_, err = cbor.Decode(wire, &wrapped)
+		require.NoError(t, err)
+		require.Len(t, wrapped, 1)
+		return wrapped[0]
+	}
+	id := gledger.NewBlake2b224(pool)
+
+	require.Empty(t, decode(poolStateAt(130)).PState)
+	require.Contains(t, decode(QueryPoint{}).PState, id)
+
+	params := func(at QueryPoint) map[gledger.PoolId][]cbor.RawMessage {
+		t.Helper()
+		got, err := ls.Query(t.Context(), stakePoolParamsQuery(pool), at)
+		require.NoError(t, err)
+		wrapped, ok := got.([]any)
+		require.True(t, ok)
+		require.Len(t, wrapped, 1)
+		return decodeReplyItem[map[gledger.PoolId][]cbor.RawMessage](
+			t, wrapped[0],
+		)
+	}
+	require.Empty(t, params(poolStateAt(130)))
+	require.Contains(t, params(QueryPoint{}), gledger.PoolId(id))
 }

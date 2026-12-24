@@ -1,0 +1,121 @@
+// Test plugin built by the plugin package tests from a module whose only
+// dependency is the sdk. It serves the standard gRPC health service as the
+// capability contract.
+package main
+
+import (
+	"bufio"
+	"context"
+	"flag"
+	"fmt"
+	"os"
+	"log/slog"
+	"os/signal"
+	"strings"
+	"syscall"
+
+	sdk "github.com/blinklabs-io/dingo/sdk/plugin"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+)
+
+type health struct {
+	healthpb.UnimplementedHealthServer
+	logger   *slog.Logger
+	requests *sdk.Counter
+}
+
+func (h health) Check(
+	_ context.Context,
+	req *healthpb.HealthCheckRequest,
+) (*healthpb.HealthCheckResponse, error) {
+	h.requests.Inc()
+	if req.GetService() == "crash" {
+		go os.Exit(7)
+	}
+	if req.GetService() == "log" {
+		h.logger.Warn("widget says hi", "k", "v")
+	}
+	return &healthpb.HealthCheckResponse{
+		Status: healthpb.HealthCheckResponse_SERVING,
+	}, nil
+}
+
+// Watch blocks until the caller goes away, which keeps a graceful stop from
+// finishing.
+func (health) Watch(
+	_ *healthpb.HealthCheckRequest,
+	stream healthpb.Health_WatchServer,
+) error {
+	if err := stream.Send(&healthpb.HealthCheckResponse{
+		Status: healthpb.HealthCheckResponse_SERVING,
+	}); err != nil {
+		return err
+	}
+	<-stream.Context().Done()
+	return stream.Context().Err()
+}
+
+func main() {
+	capability := flag.String("capability", "example.widget/v0", "")
+	exitAtStart := flag.Int("exit-at-start", 0, "")
+	ignoreTerm := flag.Bool("ignore-term", false, "")
+	rich := flag.Bool("rich", false, "declare a schema and permissions")
+	platform := flag.String("platform", "", "declare a single platform")
+	flag.Parse()
+	if *exitAtStart != 0 {
+		// Take the handshake first so the exit, not a refused write, is what
+		// the node observes.
+		_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
+		fmt.Fprintln(os.Stderr, "testplugin: refusing to start")
+		os.Exit(*exitAtStart)
+	}
+	if *ignoreTerm {
+		signal.Ignore(syscall.SIGTERM)
+	}
+	logger := sdk.NewLogger()
+	metrics := sdk.NewMetrics()
+	manifest := sdk.Manifest{
+		Name:                 "testplugin",
+		Version:              "1.2.3",
+		RequiredHostServices: []string{"log", "metrics"},
+		Metrics:              metrics,
+		Configure: func(c sdk.Config) error {
+			logger.Info(
+				"configured",
+				"settings", string(c.Settings),
+				"read", strings.Join(c.Granted.FilesystemRead, ","),
+				"connect", strings.Join(c.Granted.NetworkConnect, ","),
+			)
+			return nil
+		},
+	}
+	if *rich {
+		manifest.ConfigSchema = `{"type":"object",` +
+			`"properties":{"greeting":{"type":"string"}},` +
+			`"required":["greeting"],"additionalProperties":false}`
+		manifest.Permissions = sdk.Permissions{
+			FilesystemRead: []string{"/var/lib/widget"},
+			NetworkConnect: []string{"example.org:443"},
+		}
+	}
+	if *platform != "" {
+		manifest.Platforms = []string{*platform}
+	}
+	err := sdk.Serve(
+		manifest,
+		sdk.Implementation{
+			Capability: *capability,
+			Service:    &healthpb.Health_ServiceDesc,
+			Impl: health{
+				logger: logger,
+				requests: metrics.Counter(
+					"testplugin_requests_total", "Health checks served.",
+				),
+			},
+		},
+	)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}

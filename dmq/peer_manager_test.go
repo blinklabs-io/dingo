@@ -17,6 +17,7 @@ package dmq
 import (
 	"context"
 	"errors"
+	"io"
 	"maps"
 	"math/rand/v2"
 	"net"
@@ -110,7 +111,6 @@ func managed(
 	cfg.ReconcileInterval = 20 * time.Millisecond
 	cfg.BackoffBase = 10 * time.Millisecond
 	cfg.BackoffMax = 50 * time.Millisecond
-	cfg.ledgerRetry = 10 * time.Millisecond
 	if cfg.dialPlain == nil {
 		cfg.dialPlain = log.plainDial
 	}
@@ -315,14 +315,16 @@ func TestPeerManagerNeverExceedsMaxPeers(t *testing.T) {
 
 func TestPeerManagerDoesNotDialItself(t *testing.T) {
 	t.Parallel()
-	probe, err := net.Listen("tcp4", loopbackAny)
+	held, err := net.Listen("tcp4", loopbackAny)
 	require.NoError(t, err)
-	port := probe.Addr().(*net.TCPAddr).Port
-	require.NoError(t, probe.Close())
-	self := Peer{Host: "127.0.0.1", Port: uint(port)}
+	t.Cleanup(func() { _ = held.Close() })
+	self := Peer{
+		Host: "127.0.0.1", Port: uint(held.Addr().(*net.TCPAddr).Port),
+	}
 	other, _ := newListeningStack(t, PeerConfig{})
 
 	m, log, _ := managed(t, PeerConfig{
+		listen:      handOver(held),
 		ListenAddrs: []ListenAddr{{Address: self.Address()}},
 		Topology: &Topology{
 			LocalRoots: []RootGroup{group(2, self, listenPeer(t, other))},
@@ -387,10 +389,15 @@ func TestPeerManagerRetriesALedgerLookupThatFails(t *testing.T) {
 	t.Parallel()
 	remote, _ := newListeningStack(t, PeerConfig{})
 	var calls atomic.Int32
+	attempts := make(chan time.Time, 3)
 	m, _, _ := managed(t, PeerConfig{
 		MinPeers: 1,
 		LedgerPeers: func(context.Context) ([]Peer, error) {
-			if calls.Add(1) < 3 {
+			attempt := calls.Add(1)
+			if attempt <= 3 {
+				attempts <- time.Now()
+			}
+			if attempt < 3 {
 				return nil, ErrChainStateUnavailable
 			}
 			return []Peer{{Host: "93.184.216.34", Port: 4001}}, nil
@@ -398,10 +405,15 @@ func TestPeerManagerRetriesALedgerLookupThatFails(t *testing.T) {
 	}, map[string]string{
 		"93.184.216.34:4001": listenPeer(t, remote).Address(),
 	})
-	waitFor(t, "the peer once the ledger answers", func() bool {
-		return m.PeerCount() == 1
-	})
-	assert.GreaterOrEqual(t, calls.Load(), int32(3))
+	require.Eventually(
+		t, func() bool { return m.PeerCount() == 1 },
+		2*ledgerRetry+10*time.Second, 10*time.Millisecond,
+		"the peer connects once the ledger answers",
+	)
+	require.Len(t, attempts, 3)
+	first, second, third := <-attempts, <-attempts, <-attempts
+	require.GreaterOrEqual(t, second.Sub(first), ledgerRetry)
+	require.GreaterOrEqual(t, third.Sub(second), ledgerRetry)
 }
 
 func TestPeerManagerRedialsAPeerThatDrops(t *testing.T) {
@@ -812,4 +824,178 @@ func connectedCount(m *peerManager) int {
 		}
 	}
 	return n
+}
+
+// Two names for one server are one outbound peer: the second connection is
+// to a socket already counted, so it must not stand in for another peer.
+func TestPeerManagerCountsOneServerOnceAcrossRootNames(t *testing.T) {
+	t.Parallel()
+	remote, _ := newListeningStack(t, PeerConfig{})
+	real := listenPeer(t, remote).Address()
+	aliasA := Peer{Host: "a.pool.example.com", Port: 3001}
+	aliasB := Peer{Host: "b.pool.example.com", Port: 3001}
+	m, _, _ := managed(t, PeerConfig{
+		MinPeers: 2,
+		Topology: &Topology{PublicRoots: []RootGroup{group(0, aliasA, aliasB)}},
+		dialPlain: func(
+			ctx context.Context, address string,
+		) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "tcp", real)
+		},
+	})
+	waitFor(t, "one peer", func() bool { return m.PeerCount() >= 1 })
+	for range 5 {
+		settle(t, m)
+	}
+	assert.Equal(t, 1, m.PeerCount(),
+		"two names for one server count as one outbound peer")
+}
+
+// A ledger peer whose name leads to a server already connected through a
+// topology root is not a further peer, even though the names differ.
+func TestPeerManagerCountsALedgerAliasOfARootOnce(t *testing.T) {
+	t.Parallel()
+	remote, _ := newListeningStack(t, PeerConfig{})
+	real := listenPeer(t, remote).Address()
+	m, _, _ := managed(t, PeerConfig{
+		MinPeers: 2,
+		Topology: &Topology{PublicRoots: []RootGroup{
+			group(0, Peer{Host: "root.pool.example.com", Port: 3001}),
+		}},
+		LedgerPeers: func(context.Context) ([]Peer, error) {
+			return []Peer{{Host: "93.184.216.34", Port: 4001}}, nil
+		},
+		dialPlain: func(
+			ctx context.Context, address string,
+		) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "tcp", real)
+		},
+	}, map[string]string{"93.184.216.34:4001": real})
+	waitFor(t, "one peer", func() bool { return m.PeerCount() >= 1 })
+	for range 5 {
+		settle(t, m)
+	}
+	assert.Equal(t, 1, m.PeerCount(),
+		"a ledger name for a connected server is not another peer")
+}
+
+// A server's address is freed when the connection that held it ends, so a
+// second name for that server can connect once the first name no longer
+// reaches it.
+func TestPeerManagerFreesAnEndpointWhenItsConnectionEnds(t *testing.T) {
+	t.Parallel()
+	remote, _ := newListeningStack(t, PeerConfig{})
+	real := listenPeer(t, remote).Address()
+	owner := Peer{Host: "owner.pool.example.com", Port: 3001}
+	alias := Peer{Host: "alias.pool.example.com", Port: 3001}
+	var ownerGone atomic.Bool
+	m, _, _ := managed(t, PeerConfig{
+		MinPeers: 1,
+		Topology: &Topology{
+			LocalRoots:  []RootGroup{group(1, owner)},
+			PublicRoots: []RootGroup{group(0, alias)},
+		},
+		dialPlain: func(
+			ctx context.Context, address string,
+		) (net.Conn, error) {
+			if address == owner.Address() && ownerGone.Load() {
+				return nil, errors.New("owner no longer resolves")
+			}
+			var d net.Dialer
+			return d.DialContext(ctx, "tcp", real)
+		},
+	})
+	waitFor(t, "owner connected", func() bool {
+		return managedConn(m, owner) != nil
+	})
+	ownerGone.Store(true)
+	managedConn(m, owner).Close()
+	waitFor(t, "alias connected", func() bool {
+		return managedConn(m, alias) != nil
+	})
+	assert.Equal(t, 1, m.PeerCount())
+}
+
+// A dial whose handshake fails frees the address it claimed, so another name
+// for that server can connect once the server answers.
+func TestPeerManagerFreesAnEndpointWhenTheHandshakeFails(t *testing.T) {
+	t.Parallel()
+	remote, _ := newListeningStack(t, PeerConfig{})
+	real := listenPeer(t, remote).Address()
+	front := refuseFirstThenForward(t, real)
+	owner := Peer{Host: "owner.pool.example.com", Port: 3001}
+	alias := Peer{Host: "alias.pool.example.com", Port: 3001}
+	var ownerTried atomic.Bool
+	m, _, _ := managed(t, PeerConfig{
+		MinPeers: 1,
+		Topology: &Topology{
+			PublicRoots: []RootGroup{group(0, owner, alias)},
+		},
+		dialPlain: func(
+			ctx context.Context, address string,
+		) (net.Conn, error) {
+			if address == owner.Address() {
+				if ownerTried.Swap(true) {
+					return nil, errors.New("owner no longer resolves")
+				}
+			} else if !ownerTried.Load() {
+				return nil, errors.New("alias not resolved yet")
+			}
+			var d net.Dialer
+			return d.DialContext(ctx, "tcp", front)
+		},
+	})
+	waitFor(t, "alias connected", func() bool {
+		return managedConn(m, alias) != nil
+	})
+	assert.Equal(t, 1, m.PeerCount())
+}
+
+// refuseFirstThenForward listens on loopback, closes the first connection it
+// accepts, and joins every later one to target.
+func refuseFirstThenForward(t *testing.T, target string) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	var (
+		wg    sync.WaitGroup
+		mu    sync.Mutex
+		conns []net.Conn
+	)
+	t.Cleanup(func() {
+		_ = ln.Close()
+		mu.Lock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+		mu.Unlock()
+		wg.Wait()
+	})
+	wg.Go(func() {
+		first := true
+		for {
+			in, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			if first {
+				first = false
+				_ = in.Close()
+				continue
+			}
+			out, err := net.Dial("tcp", target)
+			if err != nil {
+				_ = in.Close()
+				continue
+			}
+			mu.Lock()
+			conns = append(conns, in, out)
+			mu.Unlock()
+			wg.Go(func() { _, _ = io.Copy(out, in); _ = out.Close() })
+			wg.Go(func() { _, _ = io.Copy(in, out); _ = in.Close() })
+		}
+	})
+	return ln.Addr().String()
 }

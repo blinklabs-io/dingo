@@ -134,7 +134,10 @@ func TestLeiosBlockTxsAbandonedSlotFailsOverAndBecomesAvailable(t *testing.T) {
 	require.True(t, cm.AddConnection(abandonedConn, false, "abandoned"))
 	require.True(t, cm.AddConnection(healthyConn, false, "healthy"))
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(
+			context.Background(),
+			testutil.AsyncWait,
+		)
 		defer cancel()
 		require.NoError(t, cm.Stop(ctx))
 	})
@@ -153,20 +156,12 @@ func TestLeiosBlockTxsAbandonedSlotFailsOverAndBecomesAvailable(t *testing.T) {
 		),
 	)
 
-	ctx, cancel := context.WithTimeout(
-		context.Background(),
-		50*time.Millisecond,
-	)
-	resp, err := abandonedConn.LeiosFetch().Client.BlockTxsRequest(
-		ctx,
-		point,
-		bitmap,
-	)
-	cancel()
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.Nil(t, resp)
+	poisonLeiosFetchBlockTxsSlot(t, abandonedConn, abandonedDone, point, bitmap)
 
-	deadline := time.Now().Add(1500 * time.Millisecond)
+	// The slot is now abandoned and the peer never answers, so the grace wait
+	// inside the client is the only way this fetch can end before the
+	// failure-bound deadline.
+	deadline := time.Now().Add(testutil.AsyncWait)
 	txs, err := o.fetchLeiosEbTxsBatchedUntil(
 		context.Background(),
 		abandonedConn.LeiosFetch().Client,
@@ -220,6 +215,5 @@ func TestLeiosBlockTxsAbandonedSlotFailsOverAndBecomesAvailable(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, []cbor.RawMessage{tx}, servedTxs.TxsRaw)
 
-	requireLeiosFetchConversationDone(t, abandonedDone)
 	requireLeiosFetchConversationDone(t, healthyDone)
 }

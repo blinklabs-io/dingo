@@ -2395,6 +2395,88 @@ func TestCalculateMinPoolMarginRange(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// minCostCalc runs the single-pool minMarginCalc fixture, whose declared cost
+// is 1000, with the given enacted minimum pool cost.
+func minCostCalc(t *testing.T, cost, minPoolCost uint64) *Result {
+	t.Helper()
+	owner := testCredential(0, 2)
+	member := testCredential(0, 3)
+	params := testParams()
+	params.MinPoolCost = minPoolCost
+	result, err := Calculate(
+		Pots{Reserves: 100_000_000},
+		Snapshot{
+			TotalActiveStake: 1_000,
+			Pools: []Pool{{
+				ID:                      testPoolID(1),
+				RewardAccount:           testCredential(0, 4),
+				Margin:                  big.NewRat(1, 10),
+				Pledge:                  100,
+				Cost:                    cost,
+				DelegatedStake:          1_000,
+				OwnerStake:              100,
+				BlocksProduced:          10,
+				TotalBlocks:             10,
+				RewardAccountRegistered: true,
+				RewardAccountEligible:   true,
+				Owners:                  map[Credential]struct{}{owner: {}},
+				Delegators: []Delegator{
+					{Credential: owner, Stake: 100, Registered: true, Eligible: true},
+					{Credential: member, Stake: 900, Registered: true, Eligible: true},
+				},
+			}},
+		},
+		params,
+	)
+	require.NoError(t, err)
+	return result
+}
+
+func TestEffectiveCost(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, uint64(5), Parameters{}.effectiveCost(5))
+	require.Equal(t, uint64(5), Parameters{MinPoolCost: 4}.effectiveCost(5))
+	require.Equal(t, uint64(5), Parameters{MinPoolCost: 5}.effectiveCost(5))
+	require.Equal(t, uint64(6), Parameters{MinPoolCost: 6}.effectiveCost(5))
+	require.Equal(t, uint64(6), Parameters{MinPoolCost: 6}.effectiveCost(0))
+}
+
+// A pool declaring a cost below the enacted minimum splits exactly like a pool
+// declaring the minimum, for both the leader and member shares.
+func TestCalculateMinPoolCostBelowMinimumEqualsAtMinimum(t *testing.T) {
+	t.Parallel()
+	member := testCredential(0, 3)
+	const minimum = 5_000
+
+	for _, declared := range []uint64{0, 1_000, minimum - 1} {
+		clamped := minCostCalc(t, declared, minimum)
+		atMinimum := minCostCalc(t, minimum, 0)
+		require.Equal(t,
+			atMinimum.PoolRewards[0].LeaderReward,
+			clamped.PoolRewards[0].LeaderReward,
+			"declared cost %d", declared)
+		require.Equal(t,
+			minMarginMemberReward(t, atMinimum, member),
+			minMarginMemberReward(t, clamped, member),
+			"declared cost %d", declared)
+	}
+}
+
+// A minimum at or below the declared cost changes nothing.
+func TestCalculateMinPoolCostAtOrBelowDeclaredIsParity(t *testing.T) {
+	t.Parallel()
+	member := testCredential(0, 3)
+	base := minCostCalc(t, 1_000, 0)
+	for _, minimum := range []uint64{1, 999, 1_000} {
+		on := minCostCalc(t, 1_000, minimum)
+		require.Equal(t,
+			base.PoolRewards[0].LeaderReward, on.PoolRewards[0].LeaderReward)
+		require.Equal(t,
+			minMarginMemberReward(t, base, member),
+			minMarginMemberReward(t, on, member))
+	}
+}
+
 // --- CIP-50 pledge leverage ---
 
 // leveragePoolResult runs Calculate for a single pool sized to exercise the
@@ -2844,29 +2926,25 @@ func TestCalculateFullPotComposesWithMinPoolMargin(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, result.PoolRewards, len(snap.Pools))
 
-	for i := range result.PoolRewards {
-		pr := result.PoolRewards[i]
-		pool := snap.Pools[i] // Calculate sorts by pool ID; snapshot is already in that order
-		floored, err := LeaderRewardWithParameters(
-			pr.PoolReward, pool.Cost, pool.Margin,
-			pool.OwnerStake, pool.DelegatedStake, params,
-		)
-		require.NoError(t, err)
-		unfloored, err := LeaderReward(
-			pr.PoolReward, pool.Cost, pool.Margin,
-			pool.OwnerStake, pool.DelegatedStake,
-		)
-		require.NoError(t, err)
-		// The credited leader reward uses the floored (effective) margin.
+	// The two owners hold 100/600 and 50/400 of their pools. A leader gets
+	// cost plus the variable reward times margin + (1 - margin) * owner share.
+	// At the 20% floor that gives 1/3 and 3/10. At 10% it gives 1/4 and 17/80.
+	factors := []struct {
+		floorNumerator, floorDivisor           uint64
+		registeredNumerator, registeredDivisor uint64
+	}{
+		{1, 3, 1, 4},
+		{3, 10, 17, 80},
+	}
+	for i, pr := range result.PoolRewards {
+		pool := snap.Pools[i]
+		variable := pr.PoolReward - pool.Cost
+		factor := factors[i]
+		floored := pool.Cost + variable*factor.floorNumerator/factor.floorDivisor
+		unfloored := pool.Cost + variable*factor.registeredNumerator/factor.registeredDivisor
 		require.Equal(t, floored, pr.LeaderReward,
 			"pool %d scaled leader must use the CIP-23 effective margin", i)
-		// And the floor actually shifts the split (leader gets more than at 1/10).
-		require.Greater(
-			t,
-			floored,
-			unfloored,
-			"pool %d floor must raise the leader share above the registered margin",
-			i,
-		)
+		require.Greater(t, pr.LeaderReward, unfloored,
+			"pool %d floor must raise the leader share above the registered margin", i)
 	}
 }

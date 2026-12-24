@@ -39,11 +39,15 @@ func seedCredentialDictionary(t *testing.T, e *assetSplitEngine) {
 		exec(`INSERT INTO transaction (id, hash) VALUES (?, ?)`, row.ID, txID)
 		exec(`
 INSERT INTO utxo (id, tx_id, output_idx, payment_key, staking_key,
-                  credential_tag, datum_hash, added_slot, deleted_slot, amount,
+                  credential_tag, datum_hash, added_slot, amount,
                   payment_script)
-VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, '5', ?)`,
+VALUES (?, ?, 0, ?, ?, ?, ?, ?, '5', ?)`,
 			row.ID, row.ID, row.Payment, row.Staking, row.Tag, row.Datum,
-			row.ID*10, row.DeletedAt, row.Tag == 1)
+			row.ID*10, row.Tag == 1)
+		if row.DeletedAt != 0 {
+			exec(`INSERT INTO utxo_spend (utxo_id, slot) VALUES (?, ?)`,
+				row.ID, row.DeletedAt)
+		}
 		address := []byte(fmt.Sprintf("addr_%d", row.ID))
 		exec(`INSERT INTO address (address) VALUES (?)`, address)
 		exec(`
@@ -112,13 +116,13 @@ ORDER BY u.id`)
 	require.Equal(t, 6, credentials)
 	for _, index := range []string{
 		"idx_utxo_tx_id_output_idx", "idx_utxo_payment_key",
-		"idx_utxo_staking_key", "idx_utxo_staking_deleted_amount",
-		"idx_utxo_deleted_staking_amount", "idx_utxo_spent_at_tx_id",
+		"idx_utxo_staking_key", "idx_utxo_staking_amount",
+		"idx_utxo_created_position", "idx_utxo_datum_hash",
 	} {
 		require.True(t, e.indexExists(t, "utxo", index), index)
 	}
 	for _, index := range []string{
-		"idx_addr_tx_payment", "idx_addr_tx_stake_position",
+		"idx_addr_tx_payment_position", "idx_addr_tx_stake_position",
 	} {
 		require.True(t, e.indexExists(t, "address_transaction", index), index)
 	}
@@ -132,8 +136,8 @@ ORDER BY u.id`)
 		make([]byte, 32),
 	)
 	exec(`
-INSERT INTO utxo (tx_id, output_idx, credential_tag, added_slot, deleted_slot)
-VALUES (?, 0, 0, 1, 0)`, 50)
+INSERT INTO utxo (tx_id, output_idx, credential_tag, added_slot)
+VALUES (?, 0, 0, 1)`, 50)
 	var newest int64
 	require.NoError(t, e.db.QueryRow(
 		`SELECT MAX(id) FROM utxo`).Scan(&newest))

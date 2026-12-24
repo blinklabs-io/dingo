@@ -18,8 +18,9 @@ package sqlstore
 
 import "testing"
 
-// The vote deletion journal compares and writes a boolean column; these run
-// the SQLite scenarios against the server dialects.
+// The vote deletion journal compares and writes a boolean column, and the
+// cast listing orders by blob and joined columns; these run the SQLite
+// scenarios against the server dialects.
 
 func TestPostgresGovernanceVoteTombstones(t *testing.T) {
 	for name, scenario := range governanceVoteTombstoneScenarios {
@@ -46,7 +47,10 @@ func TestMySQLGovernanceVoteTombstones(t *testing.T) {
 }
 
 var governanceVoteTombstoneScenarios = map[string]func(*testing.T, *Store){
-	"AtSlot":   testVotesAtSlotOmitsVoteDeletedBeforeRecast,
-	"Rollback": testVoteRollbackRestoresDeletionAcrossRecast,
-	"Page":     testVotesPageDeletionBelongsToDeletedCast,
+	"AtSlot":      testVotesAtSlotOmitsVoteDeletedBeforeRecast,
+	"Rollback":    testVoteRollbackRestoresDeletionAcrossRecast,
+	"Page":        testVotesPageDeletionBelongsToDeletedCast,
+	"Order":       testVotesPageLedgerVoterOrder,
+	"Committee":   testVotesPageCommitteePages,
+	"Attribution": testHasUnattributedCommitteeVotes,
 }

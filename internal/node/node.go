@@ -33,6 +33,7 @@ import (
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/internal/config"
 	"github.com/blinklabs-io/dingo/internal/health"
+	"github.com/blinklabs-io/dingo/internal/nodestorage"
 	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/plugin"
 	"github.com/prometheus/client_golang/prometheus"
@@ -149,12 +150,14 @@ func logRepeatedShutdownSignals(
 // that it is still waiting for shutdown to finish past the request deadline.
 const requestedShutdownProgressInterval = 10 * time.Second
 
+var errChainRestartRequested = errors.New("process restart requested")
+
 // runRequestedShutdown performs a stop or restart accepted over the remote
 // lifecycle service. The request deadline marks the graceful shutdown as
 // overrun and reports it, but does not abandon it: shutdown's own deadline
 // already bounds everything except storage closes, which run to completion,
 // and exiting or re-executing before they finish would leave the store with an
-// unfinished close for the next process. A restart re-executes the process
+// unfinished close for the next process. The supplied restart action runs
 // once shutdown has returned.
 func runRequestedShutdown(
 	logger *slog.Logger,
@@ -506,23 +509,7 @@ func Run(
 		fmt.Sprintf("topology: %+v", config.GetTopologyConfig()),
 		"component", "node",
 	)
-	// Derive default config path from cfg.Network when cfg.CardanoConfig is empty
-	cardanoConfigPath := cfg.CardanoConfig
-	network := cfg.Network
-	if cardanoConfigPath == "" {
-		if network == "" {
-			network = "preview"
-		}
-		cardanoConfigPath = cardano.EmbeddedConfigPath(network)
-	}
-
-	var nodeCfg *cardano.CardanoNodeConfig
-	var err error
-	nodeCfg, err = cardano.LoadCardanoNodeConfigWithFallback(
-		cardanoConfigPath,
-		network,
-		cardano.EmbeddedConfigFS,
-	)
+	nodeCfg, err := nodestorage.LoadNodeConfig(cfg)
 	if err != nil {
 		return err
 	}
@@ -651,6 +638,7 @@ func Run(
 	utxorpcPort := config.APIPluginPort(cfg.Plugins.API.Utxorpc)
 	meshPort := config.APIPluginPort(cfg.Plugins.API.Mesh)
 	mcpPort := config.APIPluginPort(cfg.Plugins.API.Mcp)
+	ogmiosPort := config.APIPluginPort(cfg.Plugins.API.Ogmios)
 	apiMode := storageMode.IsAPI()
 	logger.Info("storage mode",
 		"mode", string(storageMode),
@@ -659,6 +647,7 @@ func Run(
 		"utxorpc", utxorpcPort > 0,
 		"mesh", apiMode && meshPort > 0,
 		"mcp", mcpPort > 0,
+		"ogmios", ogmiosPort > 0,
 		"midnight_indexing", cfg.Midnight.Enabled && apiMode,
 		"midnight_grpc", apiMode &&
 			cfg.Midnight.ServerEnabled && cfg.Midnight.Port > 0,
@@ -799,7 +788,8 @@ func Run(
 			"timeout", req.Timeout,
 		)
 		return runRequestedShutdown(
-			logger, *req, err, shutdown, dingo.ReExec,
+			logger, *req, err, shutdown,
+			func() error { return errChainRestartRequested },
 			requestedShutdownProgressInterval,
 		)
 	}
@@ -845,6 +835,15 @@ func applyRootPeerTargetFallback(cfg *config.Config, target int) {
 	if cfg.TargetNumberOfRootPeers == 0 && target != 0 {
 		cfg.TargetNumberOfRootPeers = target
 	}
+}
+
+// txSubmissionRate returns the configured per-peer TxSubmission offer rate.
+// Unset takes the default; an explicit 0 is kept and disables the limiter.
+func txSubmissionRate(cfg *config.Config) int {
+	if cfg.TxSubmissionMaxPerSecond == nil {
+		return config.DefaultTxSubmissionMaxPerSecond
+	}
+	return *cfg.TxSubmissionMaxPerSecond
 }
 
 // forgeEBCap resolves an optional endorser-block cap. Load applies the
@@ -908,6 +907,10 @@ func buildDingoConfig(
 			cfg.Plugins.Storage.Blob,
 		),
 		dingo.WithPluginSelection(
+			plugin.CapabilityStorageImmutable,
+			cfg.Plugins.Storage.Immutable,
+		),
+		dingo.WithPluginSelection(
 			plugin.CapabilityStorageMetadata,
 			cfg.Plugins.Storage.Metadata,
 		),
@@ -939,6 +942,10 @@ func buildDingoConfig(
 		dingo.WithPluginSelection(
 			plugin.CapabilityAPIMcp,
 			cfg.Plugins.API.Mcp,
+		),
+		dingo.WithPluginSelection(
+			plugin.CapabilityAPIOgmios,
+			cfg.Plugins.API.Ogmios,
 		),
 		dingo.WithNetwork(cfg.Network),
 		dingo.WithNetworkMagic(cfg.NetworkMagic),
@@ -977,6 +984,7 @@ func buildDingoConfig(
 			cfg.BarkEventMaxSubscribers,
 			cfg.BarkEventMaxSubscribersPerClient,
 		),
+		dingo.WithBarkMaxRequestBytes(cfg.BarkMaxRequestBytes),
 		dingo.WithBarkEventNodeID(cfg.BarkEventNodeID),
 		dingo.WithBarkEventSources(cfg.BarkEventSources...),
 		dingo.WithBarkLifecycleEnabled(cfg.BarkLifecycleEnabled),
@@ -1141,6 +1149,7 @@ func buildDingoConfig(
 		dingo.WithMaxConnectionsPerIP(cfg.MaxConnectionsPerIP),
 		dingo.WithMaxInboundConns(cfg.MaxInboundConns),
 		dingo.WithMaxNtCConns(cfg.MaxNtCConns),
+		dingo.WithTxSubmissionMaxPerSecond(txSubmissionRate(cfg)),
 		dingo.WithMaxNtCConnectionsPerIP(cfg.MaxNtCConnectionsPerIP),
 		dingo.WithMaxTrustedLocalNtCConns(cfg.MaxTrustedLocalNtCConns),
 		dingo.WithTrustedNtCIdleTimeout(cfg.TrustedNtCIdleTimeout),
@@ -1247,6 +1256,9 @@ func buildDingoConfig(
 		dingo.WithLedgerPrefetchAheadEnabled(cfg.LedgerPrefetchAheadEnabled),
 		dingo.WithLedgerUtxoCheckpoint(
 			cfg.LedgerUtxoCheckpointEpochs, cfg.LedgerUtxoCheckpointKeep,
+		),
+		dingo.WithLedgerUtxoStorage(
+			cfg.LedgerUtxoBlockCacheSize, cfg.LedgerUtxoMemTableSize,
 		),
 		dingo.WithLedgerValidateAheadEnabled(cfg.LedgerValidateAheadEnabled),
 		dingo.WithLedgerApplyRowBatchingEnabled(

@@ -295,6 +295,51 @@ func (d *Database) PutLeiosTransactionBacking(
 	return nil
 }
 
+// GetLeiosEBBackingTxs returns the transaction list the ledger stored through
+// PutLeiosTransactionBacking for the exact (slot, hash) occurrence, whether or
+// not the occurrence's manifest is stored. The ledger writes that backing only
+// for a certified closure it applied, so the list is the applied closure. It
+// returns ErrBlobKeyNotFound when the occurrence has no such backing, including
+// one backed by a standalone closure record, which holds payload ranges rather
+// than whole transactions. Like the offset resolver, it opens only a store that
+// already exists.
+func (d *Database) GetLeiosEBBackingTxs(
+	hash []byte,
+	slot uint64,
+) ([]cbor.RawMessage, error) {
+	store, err := d.existingLeiosDB()
+	if err != nil {
+		return nil, err
+	}
+	backingStore, ok := store.(leiosdb.TransactionBackingStore)
+	if !ok {
+		return nil, types.ErrBlobKeyNotFound
+	}
+	ref := leiosRef(slot, hash)
+	// GetClosure serves the transaction list when the backing marker is set
+	// and a standalone closure record otherwise, so only an occurrence
+	// without a standalone record yields the list.
+	standalone, err := backingStore.HasStandaloneClosure(ref)
+	if err != nil {
+		return nil, err
+	}
+	if standalone {
+		return nil, types.ErrBlobKeyNotFound
+	}
+	backing, err := store.GetClosure(ref)
+	if err != nil {
+		return nil, err
+	}
+	txs, err := decodeLeiosEBTxs(backing)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"decode endorser-block transaction backing: %w",
+			err,
+		)
+	}
+	return txs, nil
+}
+
 // CanUseLeiosTransactionBacking reports whether new offsets for an endorser
 // block may target its transaction-list record. Historical standalone backing
 // keeps its original byte layout so already stored offsets remain valid.

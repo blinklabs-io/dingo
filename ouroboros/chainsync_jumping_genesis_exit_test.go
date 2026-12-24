@@ -16,7 +16,10 @@ package ouroboros
 
 import (
 	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/chainselection"
@@ -38,13 +41,25 @@ func newCsjGenesisHarness(
 	maxClients int,
 ) (*csjHarness, *chainselection.ChainSelector) {
 	t.Helper()
-	h := newCsjHarness(t, true)
 	if maxClients > 0 {
-		h.o.chainsyncState = dchainsync.NewStateWithConfig(
-			nil,
-			nil,
-			dchainsync.Config{MaxClients: maxClients},
+		return newCsjGenesisHarnessWithConfig(
+			t,
+			&dchainsync.Config{MaxClients: maxClients},
 		)
+	}
+	return newCsjGenesisHarnessWithConfig(t, nil)
+}
+
+// newCsjGenesisHarnessWithConfig is newCsjGenesisHarness with the chainsync
+// state built from cfg; a nil cfg keeps the harness default.
+func newCsjGenesisHarnessWithConfig(
+	t *testing.T,
+	cfg *dchainsync.Config,
+) (*csjHarness, *chainselection.ChainSelector) {
+	t.Helper()
+	h := newCsjHarness(t, true)
+	if cfg != nil {
+		h.o.chainsyncState = dchainsync.NewStateWithConfig(nil, nil, *cfg)
 	}
 	cs := chainselection.NewChainSelector(chainselection.ChainSelectorConfig{
 		GenesisMode:               true,
@@ -181,35 +196,85 @@ func TestChainsyncJumpingGenesisExitsWithOneIngressSlot(t *testing.T) {
 		"Genesis must end once both peers awaited")
 }
 
+// Two configured roots are disengaged and one ingress slot exists; a third,
+// non-root jumper is elected. A caught-up root that yields its slot must leave
+// it to the elected dynamo: handing it to another root that is also disengaged
+// restarts the starved election, which yields that root again, and the two
+// never settle.
+func TestChainsyncJumpingYieldDoesNotRePromoteDisengagedRoot(t *testing.T) {
+	t.Parallel()
+	// Past this many root lookups the demote/promote cycle is running away;
+	// the lookup then stops reporting roots so the test ends instead of
+	// spinning.
+	const runawayLookups = 500
+	var lookups atomic.Int64
+	var runaway atomic.Bool
+	var roots sync.Map
+	h, _ := newCsjGenesisHarnessWithConfig(t, &dchainsync.Config{
+		MaxClients: 1,
+		IsRoot: func(id ouroboros.ConnectionId) bool {
+			if lookups.Add(1) > runawayLookups {
+				runaway.Store(true)
+				return false
+			}
+			_, ok := roots.Load(id)
+			return ok
+		},
+	})
+	dynamo, jumpers := h.startDynamoAndJumpers(100, 100)
+	first, second := sortedByConnId(jumpers)[0], sortedByConnId(jumpers)[1]
+	roots.Store(dynamo.connId, struct{}{})
+	roots.Store(first.connId, struct{}{})
+
+	dynamo.awaitReply(t)
+	first.requireStreams(t, "first jumper elected after the dynamo awaited")
+	first.awaitReply(t)
+	second.requireStreams(t, "second jumper elected after the first awaited")
+	require.True(t, h.o.csjIsDynamo(second.connId))
+	require.False(t, runaway.Load(),
+		"a disengaged root's yielded slot was re-promoted to another disengaged root")
+}
+
 // A disengaged peer without an identity is not adopted back into jumping: it
 // awaited at its tip, so it is idle, and as a jumper it would never be idle
 // again.
 func TestChainsyncJumpingRefreshLeavesDisengagedUnidentifiedPeer(t *testing.T) {
 	t.Parallel()
-	h := newCsjHarness(t, true)
-	h.o.demotionTimeout = 200 * time.Millisecond
-	dynamo, _ := h.startDynamoAndJumpers()
-	other := h.addPeer("unidentified", 100)
-	h.unidentified.Store(other.connId, struct{}{})
-	h.promote(other)
-	other.requireJump(t, "unidentified jumper")
-	h.requireAgreement(other.connId, dynamo.connId, csjPoint(10))
-	// From now on the peer answers every jump with IntersectNotFound.
-	other.tipBlock.Store(0)
-	h.fragment.Store(20)
-	h.deliver(dynamo.connId, 20)
-	other.requireJump(t, "refused jump")
-	testutil.RequireReceive(t, h.rejections, 5*time.Second, "rejection")
-	other.requireStreams(t, "objector")
+	synctest.Test(t, func(t *testing.T) {
+		h := newCsjHarness(t, true)
+		dynamo, _ := h.startDynamoAndJumpers()
+		other := h.addPeer("unidentified", 100)
+		h.unidentified.Store(other.connId, struct{}{})
+		h.promote(other)
+		other.requireJump(t, "unidentified jumper")
+		h.requireAgreement(other.connId, dynamo.connId, csjPoint(10))
+		h.awaitJumps()
+		// From now on the peer answers every jump with IntersectNotFound.
+		other.tipBlock.Store(0)
+		h.fragment.Store(20)
+		h.deliver(dynamo.connId, 20)
+		other.requireJump(t, "refused jump")
+		testutil.RequireReceive(t, h.rejections, 5*time.Second, "rejection")
+		other.requireStreams(t, "objector")
 
-	other.awaitReply(t)
-	require.Eventually(t, func() bool {
-		h.o.csj.mu.Lock()
-		defer h.o.csj.mu.Unlock()
-		_, ok := h.o.csj.disengaged[other.connId]
-		return ok
-	}, 5*time.Second, time.Millisecond, "objector disengaged at its tip")
-	h.o.csjRefresh()
-	testutil.RequireNoReceive(t, h.stopped, 500*time.Millisecond,
-		"a disengaged peer was restarted as a jumper")
+		other.awaitReply(t)
+		require.Eventually(t, func() bool {
+			h.o.csj.mu.Lock()
+			defer h.o.csj.mu.Unlock()
+			_, ok := h.o.csj.disengaged[other.connId]
+			return ok
+		}, 5*time.Second, time.Millisecond, "objector disengaged at its tip")
+		h.o.csjRefresh()
+		synctest.Wait()
+		locks := &h.o.outboundChainsyncLocks
+		locks.mu.Lock()
+		restarting := locks.locks[other.connId] != nil
+		locks.mu.Unlock()
+		require.False(t, restarting, "a disengaged peer must not begin a restart")
+		require.NotNil(t, h.cm.GetConnectionById(other.connId),
+			"a disengaged peer must stay connected")
+		require.True(t, h.o.chainsyncState.HasClientConnId(other.connId))
+		require.False(t, h.o.csjIsJumper(other.connId),
+			"a disengaged peer must not be restarted as a jumper")
+	})
 }

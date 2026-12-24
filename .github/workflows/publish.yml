@@ -200,8 +200,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
-      CBOR_DATASET_REVISION: 'bfb004144bfdfab2ddf0cf48fd7d5731f072da52'
-      AMARU_LEDGER_REVISION: '53467f05047cd6f5c05a81adb56058826d2e05a2'
+      CBOR_DATASET_REVISION: 'f7833369f2354697099138ce086c98ee9f96419d'
+      AMARU_LEDGER_REVISION: '58f014a629b85b418d6637522c74de378643c0f8'
       UPLC_CORPUS_SHA256: '8bd4ad4f9f4c8c6b8ffa1f06ed1db0b43043afbba77ef6a14bcfb5a52345ed3f'
       TURBO_CORPUS_SHA256: '821af55e3323c826b5598c964d634b46dd468014834d0e97ebdc5edb0a158576'
     permissions:
@@ -623,7 +623,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 https://github.com/actions/checkout/releases/tag/v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0 https://github.com/actions/setup-node/releases/tag/v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0 https://github.com/actions/setup-node/releases/tag/v7.2.0
         with:
           node-version: '24.21.0'
           registry-url: https://registry.npmjs.org

@@ -26,6 +26,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	gouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -171,9 +172,7 @@ func TestLeiosDependencyExpiryDropsHeaderAndOffers(t *testing.T) {
 }
 
 func TestLeiosOversizedPersistedAnnouncementFlushesAfterParking(t *testing.T) {
-	// Not t.Parallel: changes the process-wide cache byte budget.
-	point, manifest, txs := leiosPersistedTestEntry(t, 33, 0, 20)
-	withLowerLeiosEndorserBlockCacheBudgets(t, 200, 1<<20)
+	point, manifest, txs := leiosOversizedTestEntry(t)
 	o := newTestOuroborosWithLeiosDB(t)
 	o.leiosAnnouncementLedger = &fakeLeiosAnnouncementLedger{
 		slotTime: time.Now(),
@@ -355,7 +354,7 @@ func TestLeiosDependencySlowLookupCannotSendAfterOwnerReplacement(
 	}()
 	select {
 	case <-store.started:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testutil.AsyncWait):
 		t.Fatal("lookup did not enter blob store")
 	}
 	close(done)
@@ -366,7 +365,7 @@ func TestLeiosDependencySlowLookupCannotSendAfterOwnerReplacement(
 	select {
 	case result := <-finished:
 		require.Nil(t, result.msg)
-	case <-time.After(5 * time.Second):
+	case <-time.After(testutil.AsyncWait):
 		t.Fatal("old callback did not finish")
 	}
 	o.leiosEBLog.mu.Lock()
