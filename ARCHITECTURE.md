@@ -746,7 +746,9 @@ input. The Ogmios transport gives each WebSocket connection its own protocol
 session and each HTTP POST a fresh session. A connection answers each
 mini-protocol's requests in order and different mini-protocols' requests
 independently, so a request that waits, such as an acquired mempool snapshot
-awaiting a change, does not stall the connection's other protocols. The
+awaiting a change, does not stall the connection's other protocols. A request
+that names no method the session serves, or whose envelope is malformed, is
+answered as it is read, ahead of every request read after it. The
 reader never blocks on a busy protocol, so its queue is unbounded unless an
 operator sets a per-protocol count or byte bound, which closes a connection
 that exceeds it. A session

@@ -109,6 +109,78 @@ func TestDisconnectReleasesInFlightWebSocketSession(t *testing.T) {
 	requireClosed(t, ctx, released)
 }
 
+// Ogmios answers a request it cannot route as soon as it reads it, so its
+// reply comes before the reply to any request read after it, even while an
+// earlier request is still running.
+func TestUnroutedWebSocketRequestIsAnsweredInReadOrder(t *testing.T) {
+	t.Parallel()
+	for name, unrouted := range map[string]struct{ frame, reply string }{
+		"malformed JSON": {
+			`{not json`,
+			`{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid ` +
+				`request: must be a well-formed JSON object."},"id":null}`,
+		},
+		"JSON array": {
+			`[{"jsonrpc":"2.0","method":"now","id":2}]`,
+			`{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid ` +
+				`request: must be a well-formed JSON object."},"id":null}`,
+		},
+		"JSON string": {
+			`"hello"`,
+			`{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid ` +
+				`request: must be a well-formed JSON object."},"id":null}`,
+		},
+		"unknown method": {
+			`{"jsonrpc":"2.0","method":"nope","id":2}`,
+			`{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid ` +
+				`request: unknown method in 'method' (beware names are ` +
+				`case-sensitive)."},"id":2}`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			release := make(chan struct{})
+			entered := make(chan struct{})
+			_, url := startTestServer(t, func() session {
+				return session{
+					methods: map[string]rpcMethod{
+						"hold": func(ctx context.Context, _ json.RawMessage) (any, *rpcError) {
+							close(entered)
+							select {
+							case <-release:
+							case <-ctx.Done():
+							}
+							return "held", nil
+						},
+						"now": func(context.Context, json.RawMessage) (any, *rpcError) {
+							return "now", nil
+						},
+					},
+					protocols: map[string]string{"now": "other"},
+				}
+			})
+			conn := dialWebSocket(t, url)
+			require.NoError(t, conn.WriteMessage(websocket.TextMessage,
+				[]byte(`{"jsonrpc":"2.0","method":"hold","id":1}`)))
+			testutil.RequireReceive(t, entered, testutil.AsyncWait,
+				"hold is running")
+			for _, frame := range []string{
+				unrouted.frame,
+				`{"jsonrpc":"2.0","method":"now","id":3}`,
+			} {
+				require.NoError(t, conn.WriteMessage(
+					websocket.TextMessage, []byte(frame)))
+			}
+			requireResponse(t, conn, unrouted.reply)
+			requireResponse(t, conn,
+				`{"jsonrpc":"2.0","method":"now","result":"now","id":3}`)
+			close(release)
+			requireResponse(t, conn,
+				`{"jsonrpc":"2.0","method":"hold","result":"held","id":1}`)
+		})
+	}
+}
+
 func TestPipelinedRequestsCancelOnShutdown(t *testing.T) {
 	t.Parallel()
 	releaseFirst := make(chan struct{})
