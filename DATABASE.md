@@ -6284,8 +6284,9 @@ slot, and an output whose producer sits there was added there too, so it is
 removed with it. `GetUtxosWithHistory`, which serves Kupo matches, orders by
 the stored position through `idx_utxo_created_position`, so a creation bound,
 a page cursor and either direction read an index range in order and stop at
-the page limit, except that an asset filter over every address with at most
-8192 matching holdings reads and sorts those holdings instead
+the page limit, except that an asset filter over every address whose asset has
+at most 8192 holdings, counted under the status filter but without the
+creation bounds, reads and sorts those holdings instead
 (`UtxoHistoryQuery.AssetPath`). Once the API-mode `utxo_address` backfill is complete the
 coordinated `Database` sets `UtxoHistoryQuery.ExactAddressIndexed` on a query
 with an exact-address pattern. When the query is one bare exact address the
