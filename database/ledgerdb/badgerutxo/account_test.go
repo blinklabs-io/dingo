@@ -192,6 +192,13 @@ func TestAccountsByCredentialOrderedRowsAndGaps(t *testing.T) {
 		observed{1, 0, false},
 	)
 	require.Equal(t, want, got)
+	var active []observed
+	err = s.ActiveAccountsByCredential(refs, func(ref badgerutxo.AccountRef) error {
+		active = append(active, observed{ref.Tag, binary.BigEndian.Uint32(ref.Key), true})
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, want[:51], active)
 }
 
 func acct(key byte, pool, drep byte, active bool, reward uint64) badgerutxo.AccountRow {
@@ -293,6 +300,29 @@ func TestAccountsByCredentialMatchesIndividualReads(t *testing.T) {
 			require.Equal(t, row, batched)
 		}
 	}
+}
+
+func TestActiveAccountsByCredentialExcludesInactiveAndMissing(t *testing.T) {
+	t.Parallel()
+	s := open(t, t.TempDir())
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	bootstrap(t, s, point(1, 0x01))
+	applyAccounts(t, s, point(10, 0x10),
+		acct(1, 'p', 0, true, 5),
+		acct(2, 'q', 0, false, 7),
+	)
+	refs := []badgerutxo.AccountRef{
+		{Tag: 0, Key: []byte{2, 2}},
+		{Tag: 0, Key: []byte{3, 3}},
+		{Tag: 0, Key: []byte{1, 1}},
+	}
+	var got []byte
+	err := s.ActiveAccountsByCredential(refs, func(ref badgerutxo.AccountRef) error {
+		got = append(got, ref.Key[0])
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, []byte{1}, got)
 }
 
 // Activation provenance survives restart, while an account encoded by the
