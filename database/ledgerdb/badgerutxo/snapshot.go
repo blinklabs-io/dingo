@@ -115,7 +115,23 @@ func (s *Store) snapshotChecked(
 		return nil, err
 	}
 	sn.idle = sync.NewCond(&sn.mu)
-	return &Store{db: s.db, agg: s.agg, indexer: s.indexer, snap: sn}, nil
+	view := &Store{db: s.db, agg: s.agg, indexer: s.indexer, snap: sn}
+	view.generation.Store(s.generation.Load())
+	return view, nil
+}
+
+// SnapshotVersion identifies the pinned database generation and commit.
+// Mutable stores and released snapshots have no reusable version.
+func (s *Store) SnapshotVersion() (*byte, uint64) {
+	if s.snap == nil {
+		return nil, 0
+	}
+	txn, err := s.snap.acquire()
+	if err != nil {
+		return nil, 0
+	}
+	defer s.snap.done()
+	return s.generation.Load(), txn.ReadTs()
 }
 
 // view runs fn on the snapshot's transaction, or on a fresh read
@@ -305,6 +321,7 @@ func (s *Store) dropPrefixAlways(prefixes ...[]byte) error {
 	if err := s.clearPruneCursors(prefixes...); err != nil {
 		return err
 	}
+	s.generation.Store(new(byte))
 	return s.db.DropPrefix(prefixes...)
 }
 

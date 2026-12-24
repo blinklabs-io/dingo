@@ -3501,6 +3501,56 @@ finishes, so an interrupted migration resumes safely.
 Snapshot prefix wipes and range-tombstone rollbacks delete snapshot rows in
 transactions bounded by the store's batch size, so a large prefix uses several.
 
+`retainStakeDistributions` disables age-based deletion of the live set's
+pool snapshots at epoch cleanup and during layout migration. The default is
+false. Enabling it preserves surviving and future rows. It cannot recover
+pruned epochs. Replacements, rollback and database resets still remove rows.
+Turning the option off allows cleanup to reclaim old rows again. Reward
+inputs, journals and block bodies still follow their own retention rules.
+The [stake proof API](docs/stake-proofs.md) derives roots from the existing
+mark rows and epoch summaries. Regenerating a `v1` transition also requires
+an archived starting state and the intervening blocks.
+
+The optional `dingo database export-stake` command opens an offline copy
+through normal ledger startup. It writes a separate compressed file from
+one pinned tip. It reads registered pools, accounts including unfolded
+reward credits, every live output and the frozen inputs for the next
+reward calculation. It needs complete reward inputs or enough history to
+reconstruct them. Retaining marks alone cannot provide those inputs.
+The receipt binds the exact file bytes. This projection can verify one
+Conway mark and cannot restore a database. It creates no new store keys.
+
+With `--continuous` the export instead writes a versioned continuation.
+It streams live rows from the same pinned set. It replaces output CBOR
+with the coin and address needed to reproduce stake changes. It omits
+rollback journals, address and transaction indexes, historical governance
+query snapshots, old marks and old block nonces. It keeps the current
+epoch's nonce inputs and the last three pool marks. It also retains the
+ledger's reward inputs and block metadata for checking a late first block.
+The receipt hashes the compressed bytes. The client verifies that digest
+before decoding rows and checks the store format version. Use the same
+Dingo layout on both sides. This file cannot restore a node.
+
+`stakeproof compact-follow` loads the projection into a temporary unindexed
+set. The client stores projected blocks only during local replay. It
+exports the next state after the final crossing block. It deletes the
+scratch database on return. No live store keys or retention settings change.
+
+Producing a continuous link requires only retained blocks. The offline
+`dingo database follow-stake` command stages the full uncompressed Conway
+batch in a temporary file before opening the authenticated database copy.
+It advances that copy using ordinary chain and ledger writes. Each mark
+is read before the next replay begins. A local failure can leave an applied
+prefix. Preserve the original checkpoint until the command succeeds.
+
+The mark service caches the last tree by epoch and pinned Badger read
+version. Staged views bypass this cache. A store generation distinguishes
+timestamps reused by a reset or restore. The cache holds no open read
+transaction. The prepared prover index lives in memory. Proof files and
+exported marks can be kept outside the database with retention disabled.
+Enabling retention still includes the extra historical rows in each live
+set recovery checkpoint.
+
 `GetPoolStakeSnapshot` reads one pool's row by its `s` key, under the batches
 the transaction sees, without reading the epoch's other rows. Header
 verification makes that read for every header it checks, so its cost must not

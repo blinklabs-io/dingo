@@ -79,11 +79,12 @@ func releasedUtxoSetConfig(
 	logger *slog.Logger,
 ) UtxoSetConfig {
 	return UtxoSetConfig{
-		DataDir:           cfg.DatabasePath,
-		Logger:            logger,
-		CardanoNodeConfig: nodeCfg,
-		BlockCacheSize:    cfg.LedgerUtxoBlockCacheSize,
-		MemTableSize:      cfg.LedgerUtxoMemTableSize,
+		DataDir:                  cfg.DatabasePath,
+		Logger:                   logger,
+		CardanoNodeConfig:        nodeCfg,
+		RetainStakeDistributions: cfg.RetainStakeDistributions,
+		BlockCacheSize:           cfg.LedgerUtxoBlockCacheSize,
+		MemTableSize:             cfg.LedgerUtxoMemTableSize,
 	}
 }
 

@@ -40,10 +40,11 @@ import (
 type UtxoSetConfig struct {
 	// DataDir is the database's data directory; empty keeps the set in a
 	// temporary directory.
-	DataDir           string
-	Logger            *slog.Logger
-	Registerer        prometheus.Registerer
-	CardanoNodeConfig *cardano.CardanoNodeConfig
+	DataDir                  string
+	Logger                   *slog.Logger
+	Registerer               prometheus.Registerer
+	CardanoNodeConfig        *cardano.CardanoNodeConfig
+	RetainStakeDistributions bool
 	// CheckpointKeep is how many checkpoints the set retains.
 	CheckpointKeep int
 	// BlockCacheSize and MemTableSize are the set's Badger sizes in bytes;
@@ -91,10 +92,11 @@ func OpenUtxoSet(cfg UtxoSetConfig) (*utxoset.Set, string, error) {
 		HistorySlots: history,
 		// The set is the only copy of the ledger state, so it needs a
 		// checkpoint to recover from.
-		CheckpointDir:  utxoset.CheckpointDirFor(dataDir),
-		CheckpointKeep: cfg.CheckpointKeep,
-		MemTableSize:   cfg.MemTableSize,
-		BlockCacheSize: cfg.BlockCacheSize,
+		CheckpointDir:            utxoset.CheckpointDirFor(dataDir),
+		RetainStakeDistributions: cfg.RetainStakeDistributions,
+		CheckpointKeep:           cfg.CheckpointKeep,
+		MemTableSize:             cfg.MemTableSize,
+		BlockCacheSize:           cfg.BlockCacheSize,
 	})
 	if err != nil {
 		if tempDir != "" {

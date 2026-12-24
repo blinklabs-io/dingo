@@ -210,6 +210,30 @@ must use the ledger's epoch conversions rather than infer an offset from a
 name. Era-specific rules and storage representations are documented with the
 [ledger](ledger/doc.go) and in [database design](DATABASE.md).
 
+The optional [stake proof service](docs/stake-proofs.md) reads a completed
+mark snapshot from a pinned ledger view. It can reuse the most recent tree
+for the same database generation and read version. The optional prover can
+stream a pinned ledger projection into a reusable in-memory index. Proof
+generation and publication run outside block application. An external
+verifier derives the same commitment from an independently authenticated
+stake checkpoint and the blocks ending at an authenticated boundary header.
+For one Conway mark the standalone verifier can start from a compact
+export of the pinned ledger. It replays stake changes and computes rewards
+locally from frozen inputs. It stops at the mark before retirement refunds,
+governance payouts and the crossing block's transactions. A link publisher
+needs only the retained blocks and the public starting point.
+
+For consecutive Conway boundaries an offline verifier authenticates the
+entire batch of linked block ranges before replay. The full-state verifier
+advances a private database copy. The compact verifier restores its own
+authenticated continuation into a disposable ledger. It uses the same
+epoch engine to rotate snapshots, apply rewards and process retirements
+and governance. It returns each mark and saves state after applying the
+final crossing block. The next batch starts there. The client authenticates
+the canonical endpoint separately. Projected blocks omit witnesses and
+never enter a live node. Consensus never accepts a service commitment as
+a source of ledger state.
+
 Optional consensus features that change the ledger result are network-wide
 choices. They cannot be inferred from a local cache or enabled only on one
 peer without a compatibility mechanism. A bootstrap format that lacks

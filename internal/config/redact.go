@@ -279,6 +279,8 @@ var logPlainConfigFields = []string{
 	"LedgerPrefetchAheadEnabled",
 	"LedgerUtxoBlockCacheSize",
 	"LedgerUtxoCheckpointEpochs",
+	"RetainStakeDistributions",
+	"StakeProofAddress",
 	"LedgerUtxoCheckpointKeep",
 	"LedgerUtxoMemTableSize",
 	"LedgerValidateAheadEnabled",

@@ -320,13 +320,18 @@ func (s *Store) Backup(ctx context.Context, w io.Writer) error {
 
 // Restore loads a Backup stream into the store, which must be empty.
 func (s *Store) Restore(ctx context.Context, r io.Reader) error {
+	return s.restore(ctx, r, 256)
+}
+
+func (s *Store) restore(ctx context.Context, r io.Reader, pending int) error {
 	if s.snap != nil {
 		return ErrSnapshotReadOnly
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := s.db.Load(r, 256); err != nil {
+	s.generation.Store(new(byte))
+	if err := s.db.Load(r, pending); err != nil {
 		return err
 	}
 	// A backup written by a store without an index, or before it existed,
@@ -380,7 +385,7 @@ func (s *Store) BackupCheckpoint(
 		return ocommon.Point{}, false, err
 	}
 	defer txn.Discard()
-	return tip, hasTip, writeBackup(ctx, txn, w)
+	return tip, hasTip, writeBackup(ctx, txn, w, nil)
 }
 
 // fixCheckpointVersion opens the read transaction the copy is read through and
@@ -447,9 +452,14 @@ func (s *Store) Checkpointable() error {
 	return s.viewRaw(checkCheckpointable)
 }
 
-// writeBackup writes every live row txn can see as a Badger backup stream that
-// Store.Restore loads.
-func writeBackup(ctx context.Context, txn *badger.Txn, w io.Writer) error {
+// writeBackup writes a stream for Store.Restore. Ordinary recovery must
+// copy every live row and preserve the exact output CBOR.
+func writeBackup(
+	ctx context.Context,
+	txn *badger.Txn,
+	w io.Writer,
+	projection *stakeProjection,
+) error {
 	it := txn.NewIterator(badger.DefaultIteratorOptions)
 	defer it.Close()
 	list := &pb.KVList{}
@@ -477,15 +487,30 @@ func writeBackup(ctx context.Context, txn *badger.Txn, w io.Writer) error {
 			return err
 		}
 		item := it.Item()
+		if projection != nil && projection.skip(item.Key()) {
+			continue
+		}
 		val, err := item.ValueCopy(nil)
 		if err != nil {
 			return err
+		}
+		version := item.Version()
+		if projection != nil {
+			// A continuation has no MVCC history. Local timestamps on
+			// two otherwise identical verifiers need not agree.
+			version = 1
+			if item.Key()[0] == UTxOTag {
+				val, err = projection.output(val)
+				if err != nil {
+					return err
+				}
+			}
 		}
 		list.Kv = append(list.Kv, &pb.KV{
 			Key:       item.KeyCopy(nil),
 			Value:     val,
 			UserMeta:  []byte{item.UserMeta()},
-			Version:   item.Version(),
+			Version:   version,
 			ExpiresAt: item.ExpiresAt(),
 		})
 		size += len(item.Key()) + len(val)
@@ -504,5 +529,6 @@ func (s *Store) Reset() error {
 	if s.snap != nil {
 		return ErrSnapshotReadOnly
 	}
+	s.generation.Store(new(byte))
 	return s.db.DropAll()
 }

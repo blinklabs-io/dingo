@@ -257,7 +257,12 @@ func ensureDB(
 			MaxConnections: cfg.DatabaseWorkers,
 			Logger:         logger, TracingEnabled: cfg.Tracing,
 			GenesisStakingEmpty: genesisStakingEmpty,
-			MigrateReleased:     nodestorage.MigrateReleased(cfg, dbConfig, nodeCfg, logger),
+			MigrateReleased: nodestorage.MigrateReleased(
+				cfg,
+				dbConfig,
+				nodeCfg,
+				logger,
+			),
 		},
 	)
 	if err != nil {
@@ -308,12 +313,13 @@ func openLoadUtxoSet(
 	// own database decides where its state lives.
 	dataDir := db.DataDir()
 	set, tempDir, err := nodestorage.OpenUtxoSet(nodestorage.UtxoSetConfig{
-		DataDir:           dataDir,
-		Logger:            logger,
-		CardanoNodeConfig: nodeCfg,
-		CheckpointKeep:    cfg.LedgerUtxoCheckpointKeep,
-		BlockCacheSize:    cfg.LedgerUtxoBlockCacheSize,
-		MemTableSize:      cfg.LedgerUtxoMemTableSize,
+		DataDir:                  dataDir,
+		Logger:                   logger,
+		CardanoNodeConfig:        nodeCfg,
+		RetainStakeDistributions: cfg.RetainStakeDistributions,
+		CheckpointKeep:           cfg.LedgerUtxoCheckpointKeep,
+		BlockCacheSize:           cfg.LedgerUtxoBlockCacheSize,
+		MemTableSize:             cfg.LedgerUtxoMemTableSize,
 	})
 	if err != nil {
 		return nil, "", nil, err
@@ -519,6 +525,8 @@ func prepareLoadLedger(
 type LoadOption func(*loadOptions)
 
 type loadOptions struct {
+	exportStake    func(*ledger.LedgerState) error
+	stake          *stakeReplay
 	immutableDB    *immutable.ImmutableDb
 	immutableDBSet bool
 }
@@ -577,6 +585,10 @@ func LoadWithDB(
 	nodeCfg, err := nodestorage.LoadNodeConfig(cfg)
 	if err != nil {
 		return err
+	}
+	if opts.stake != nil &&
+		(nodeCfg.ShelleyGenesis() == nil || nodeCfg.ShelleyGenesis().NetworkMagic != opts.stake.network) {
+		return errors.New("stake replay requires mainnet genesis")
 	}
 	if cfg.FullPotRewardsEnabled &&
 		!cfg.UnsafeFullPotRewardsOnStandardNetworks {
@@ -697,7 +709,13 @@ func LoadWithDB(
 		return fmt.Errorf("failed to load state: %w", err)
 	}
 	captureFailures := &loadCaptureFailureTracker{}
-	snapshotMgr, err := prepareLoadLedger(ctx, ls, ledgerCfg, utxoSet, captureFailures)
+	snapshotMgr, err := prepareLoadLedger(
+		ctx,
+		ls,
+		ledgerCfg,
+		utxoSet,
+		captureFailures,
+	)
 	if err != nil {
 		return err
 	}
@@ -705,6 +723,9 @@ func LoadWithDB(
 		return fmt.Errorf("failed to load state: %w", err)
 	}
 	defer ls.Close() //nolint:contextcheck // Close has no caller context; it bounds its own waits.
+	if opts.exportStake != nil {
+		return opts.exportStake(ls)
+	}
 	defer startLoadAnchorUpdater(ctx, ls, utxoSet)()
 
 	// Capture the genesis stake snapshot (epoch 0) now that ls.Start has
@@ -718,6 +739,11 @@ func LoadWithDB(
 		return err
 	}
 
+	if opts.stake != nil {
+		if err := opts.stake.checkStart(ls, c); err != nil {
+			return err
+		}
+	}
 	replayCtx, cancelReplay := context.WithCancel(ctx)
 	defer cancelReplay()
 	replayBatches := make(chan []gledger.Block, 1)
@@ -748,7 +774,11 @@ func LoadWithDB(
 				"chain_tip_slot", c.Tip().Point.Slot,
 			)
 		}
-		if remoteImmutable {
+		if opts.stake != nil {
+			blocksCopied, immutableTipSlot, err = opts.stake.copyBlocks(
+				replayCtx, c, replayBatches,
+			)
+		} else if remoteImmutable {
 			blocksCopied, immutableTipSlot, err = copyBlocksRemote(
 				replayCtx, logger, immutableDir,
 				filepath.Join(cfg.DatabasePath, remoteImmutableCacheDir),
@@ -807,6 +837,9 @@ func LoadWithDB(
 	// the database missing mark/reward snapshots for those epochs.
 	if err := captureFailures.err(); err != nil {
 		return err
+	}
+	if opts.stake != nil {
+		return opts.stake.capture(ctx, ls)
 	}
 	return nil
 }

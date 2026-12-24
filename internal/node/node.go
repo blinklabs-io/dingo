@@ -678,6 +678,19 @@ func Run(
 	if err != nil {
 		return err
 	}
+	if cfg.StakeProofAddress != "" {
+		srv := &http.Server{
+			Addr:              cfg.StakeProofAddress,
+			Handler:           d.StakeProofHandler(),
+			ReadHeaderTimeout: 60 * time.Second,
+		}
+		listener, err := net.Listen("tcp", srv.Addr)
+		if err != nil {
+			return fmt.Errorf("stake proof listener: %w", err)
+		}
+		defer srv.Close()
+		go serveAuxiliaryListenerOn("stake proofs", srv, listener, logger)
+	}
 	metricsServer := newMetricsServer(cfg)
 	// Optional debug listener with pprof handlers, on a separate port from
 	// metrics so monitoring scrapers never see profiling endpoints.
@@ -1254,6 +1267,7 @@ func buildDingoConfig(
 			cfg.BlockPipelineValidateEnabled,
 		),
 		dingo.WithLedgerPrefetchAheadEnabled(cfg.LedgerPrefetchAheadEnabled),
+		dingo.WithRetainStakeDistributions(cfg.RetainStakeDistributions),
 		dingo.WithLedgerUtxoCheckpoint(
 			cfg.LedgerUtxoCheckpointEpochs, cfg.LedgerUtxoCheckpointKeep,
 		),

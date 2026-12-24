@@ -48,7 +48,8 @@ func newCLIDestinationRegistry(
 	lifecycle.RegisterBuiltinDestinations(registry) //nolint:contextcheck
 	// A local path need not parse as a URL.
 	u, _ := url.Parse(destination)
-	if u == nil || u.Scheme == "" || u.Host == "" || u.Scheme != selection.Provider {
+	if u == nil || u.Scheme == "" || u.Host == "" ||
+		u.Scheme != selection.Provider {
 		return registry, func() {}, nil
 	}
 	host := plugin.NewHost()
@@ -111,6 +112,8 @@ func databaseCommand() *cobra.Command {
 		Short: "Database snapshot, restore, and truncate maintenance commands",
 	}
 	cmd.AddCommand(databaseSnapshotCommand())
+	cmd.AddCommand(databaseFollowStakeCommand())
+	cmd.AddCommand(databaseExportStakeCommand())
 	cmd.AddCommand(databaseRestoreCommand())
 	cmd.AddCommand(databaseTruncateCommand())
 	return cmd

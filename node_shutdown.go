@@ -18,7 +18,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
 	"time"
 
 	ouroborosPkg "github.com/blinklabs-io/dingo/ouroboros"
@@ -59,7 +58,9 @@ func (n *Node) Stop() error {
 	return err
 }
 
-func lockMutexContext(ctx context.Context, mutex *sync.Mutex) error {
+func lockMutexContext(
+	ctx context.Context, mutex interface{ TryLock() bool },
+) error {
 	ticker := time.NewTicker(time.Millisecond)
 	defer ticker.Stop()
 	for {

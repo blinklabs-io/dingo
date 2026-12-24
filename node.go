@@ -361,7 +361,9 @@ type Node struct {
 	// only cares about liveLifecycleMu, such as the chainsync recycler
 	// tick's stall-detection/plateau-recovery check, matching Snapshot's
 	// own documented "keeps syncing normally" behavior.
-	snapshotMu sync.Mutex
+	// Stake proof readers share a read lock so the database stays open
+	// through each query view or block export.
+	snapshotMu sync.RWMutex
 
 	// health carries the sync signals the readiness probe reads. See
 	// node_health.go; it survives a live database restore/truncate rebuild.

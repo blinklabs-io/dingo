@@ -86,8 +86,11 @@ type ApplyResult struct {
 
 // Store is a live UTxO set in a Badger database it owns.
 type Store struct {
-	db  *badger.DB
-	agg Aggregator
+	// A restore can reuse Badger read timestamps. Old cache keys retain
+	// only this token, never the DB or its read transaction.
+	generation atomic.Pointer[byte]
+	db         *badger.DB
+	agg        Aggregator
 	// indexer derives the output index rows; nil keeps no index.
 	indexer Indexer
 	// snap is set on a store returned by Snapshot: every read goes through
@@ -154,6 +157,7 @@ func (s *Store) RefuseLoads() {
 // Open opens or creates the store in dir.
 func Open(dir string, options ...Option) (*Store, error) {
 	s := &Store{}
+	s.generation.Store(new(byte))
 	for _, o := range options {
 		o(s)
 	}

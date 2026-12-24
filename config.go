@@ -2397,6 +2397,13 @@ func WithLedgerPrefetchAheadEnabled(enabled bool) ConfigOptionFunc {
 	}
 }
 
+// WithRetainStakeDistributions keeps pool stake snapshots across epoch cleanup.
+func WithRetainStakeDistributions(enabled bool) ConfigOptionFunc {
+	return func(c *Config) {
+		c.cfg.RetainStakeDistributions = enabled
+	}
+}
+
 // WithLedgerUtxoCheckpoint writes a checkpoint of the live UTxO set every
 // epochs epochs and keeps the newest keep of them; zero epochs writes none.
 func WithLedgerUtxoCheckpoint(epochs, keep int) ConfigOptionFunc {
