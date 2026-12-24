@@ -309,3 +309,54 @@ func TestChainsyncCallbackAfterCloseLeavesNoLock(t *testing.T) {
 	_, retained := f.o.chainsyncCallbackLocks.Load(f.conn)
 	require.False(t, retained, "a closed connection kept its callback lock")
 }
+
+// A pending re-intersection withholds an admitted header, since delivering it
+// would advance the peer's cursor across the gap being recovered. A
+// header-validation recovery is the exception: the replies already requested
+// are still validated while it waits for the peer's next block.
+func TestPendingResyncWithholdsAdmittedHeader(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		reason   string
+		withheld bool
+	}{
+		{event.ChainsyncResyncReasonDisconnectedHeaderAdmission, true},
+		{event.ChainsyncResyncReasonForecastHorizonNoWork, true},
+		{event.ChainsyncResyncReasonIngressPromotion, true},
+		{event.ChainsyncResyncReasonHeaderValidationRecovery, false},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			t.Parallel()
+
+			f := newForecastHorizonFixture(t, "10.0.0.40:3001")
+			t.Cleanup(f.o.stopFutureHeaderResyncs)
+			f.o.chainsyncHeaderAdmission = func(
+				context.Context,
+				ledger.ChainsyncEvent,
+			) (bool, error) {
+				return true, nil
+			}
+			require.True(t, f.o.scheduleHeaderResync(
+				f.conn, time.Now().Add(time.Hour), tc.reason,
+			))
+
+			header := newTestBlockHeader(400, 1, 0xb1)
+			point := ocommon.NewPoint(header.SlotNumber(), header.Hash().Bytes())
+			accepted, err := f.o.admitChainsyncHeader(
+				ochainsync.CallbackContext{ConnectionId: f.conn},
+				ledger.ChainsyncEvent{
+					ConnectionId: f.conn,
+					BlockHeader:  header,
+					Point:        point,
+					Tip: ochainsync.Tip{
+						Point:       point,
+						BlockNumber: header.BlockNumber(),
+					},
+				},
+			)
+			require.NoError(t, err)
+			require.Equal(t, !tc.withheld, accepted)
+		})
+	}
+}
