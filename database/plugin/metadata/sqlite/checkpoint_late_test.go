@@ -322,3 +322,69 @@ func TestTruncateResetsWALWhenEveryLateTailExceedsCeiling(t *testing.T) {
 	)
 	require.True(t, reset, "WAL never reset under ceiling-sized late commits")
 }
+
+// TestTruncateKeepsDeferralsWhenReaderMakesTruncateBusy lets the attempt past
+// maxTruncateDeferrals find a reader on the WAL, so its TRUNCATE is busy and
+// the WAL is not reset. The next attempt must still accept a tail above
+// maxLateWALFramesCeiling instead of restarting the escalation.
+func TestTruncateKeepsDeferralsWhenReaderMakesTruncateBusy(t *testing.T) {
+	t.Parallel()
+	f := newLateCheckpointFixture(t)
+	f.commit(t, 4)
+	readDB, err := openMaintenanceDB(
+		sqliteFileURI(filepath.Join(filepath.Dir(f.walPath), "metadata.sqlite")),
+		checkpointBusyTimeout,
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = readDB.Close() })
+	var gate lateTruncateGate
+	gate.deferrals.Store(maxTruncateDeferrals)
+	logger := slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))
+	tick := func(withReader bool) {
+		t.Helper()
+		err := checkpointWALWith(
+			t.Context(),
+			logger,
+			func(ctx context.Context, mode string) (int, int, int, error) {
+				if mode != "TRUNCATE" {
+					return walCheckpoint(ctx, f.ckDB, mode)
+				}
+				f.commit(t, maxLateWALFramesCeiling+1)
+				if !withReader {
+					return truncateHoldingWriter(
+						ctx, f.ckDB, f.writeDB, &gate,
+					)
+				}
+				tx, err := readDB.BeginTx(ctx, nil)
+				require.NoError(t, err)
+				defer func() { _ = tx.Rollback() }()
+				var n int
+				require.NoError(t, tx.QueryRowContext(
+					ctx, "SELECT count(*) FROM late_probe",
+				).Scan(&n))
+				return truncateHoldingWriter(ctx, f.ckDB, f.writeDB, &gate)
+			},
+		)
+		require.NoError(t, err)
+	}
+	tick(true)
+	require.Positive(t, f.walSize(t), "a reader on the WAL must make TRUNCATE busy")
+	tick(false)
+	require.Zero(
+		t, f.walSize(t),
+		"a busy TRUNCATE must not restart the deferral escalation",
+	)
+}
+
+// TestLateTruncateGateLiftsLimitAfterCeilingAttempt pins the deferral bound
+// to the first attempt past the one that reaches maxLateWALFramesCeiling, so
+// a tail above the ceiling waits for one ceiling attempt and no more.
+func TestLateTruncateGateLiftsLimitAfterCeilingAttempt(t *testing.T) {
+	t.Parallel()
+	var g lateTruncateGate
+	g.deferrals.Store(3)
+	require.Equal(t, maxLateWALFramesCeiling, g.limit())
+	g.deferrals.Store(4)
+	require.Equal(t, math.MaxInt, g.limit(),
+		"the attempt after the ceiling attempt must accept any tail")
+}

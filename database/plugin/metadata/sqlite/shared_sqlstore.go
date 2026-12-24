@@ -466,7 +466,8 @@ const checkpointBusyTimeout = 0 * time.Millisecond
 // holdWriteConnection) while it runs, so no write transaction of the write
 // pool is open when it asks SQLite for the writer lock. It issues no statement
 // on that connection, but writes wait for the attempt to finish: briefly when
-// it is busy, and for the frame copy and database fsync when it succeeds.
+// it is deferred, and for the frame copy and database fsync when it runs
+// TRUNCATE.
 // The copy is bounded by lateTruncateGate until maxTruncateDeferrals
 // consecutive deferrals lift its limit; the fsync is not bounded.
 func checkpointWAL(
@@ -585,7 +586,7 @@ const (
 	// transaction leaves more than maxLateWALFramesCeiling frames, as an
 	// IndexerDB catch-up batch does, would otherwise never let the WAL reset,
 	// and it would grow for as long as that writer runs.
-	maxTruncateDeferrals = 8
+	maxTruncateDeferrals = 4
 )
 
 // lateTruncateGate chooses the tail limit of each reserved TRUNCATE attempt.
@@ -595,7 +596,8 @@ const (
 // therefore raises the next attempt's limit by lateWALGrowth, up to
 // maxLateWALFramesCeiling. After maxTruncateDeferrals consecutive deferrals
 // the limit is lifted, so a tail that is always above the ceiling still
-// resets the WAL. Any attempt that is not deferred starts the sequence over.
+// resets the WAL. An attempt that resets the WAL starts the sequence over; a
+// busy one leaves it unchanged.
 type lateTruncateGate struct {
 	deferrals atomic.Int64
 }
@@ -627,7 +629,7 @@ func (g *lateTruncateGate) record(deferred bool) {
 // frames are still uncheckpointed with a non-copying NOOP checkpoint, and
 // runs TRUNCATE only when that tail is within the gate's current limit. A
 // deferral is reported as busy so the caller logs it and retries on the next
-// tick.
+// tick. Only a TRUNCATE that is not busy resets the gate.
 func truncateHoldingWriter(
 	ctx context.Context,
 	db *sql.DB,
@@ -647,8 +649,13 @@ func truncateHoldingWriter(
 		gate.record(true)
 		return 1, walLog, checkpointed, nil
 	}
-	gate.record(false)
-	return walCheckpoint(ctx, db, "TRUNCATE")
+	busy, walLog, checkpointed, err = walCheckpoint(ctx, db, "TRUNCATE")
+	if err == nil && busy == 0 {
+		// A busy TRUNCATE, such as one a reader on the WAL blocks, did not
+		// reset the WAL, so it leaves the escalation where it was.
+		gate.record(false)
+	}
+	return busy, walLog, checkpointed, err
 }
 
 // lateWALTailAllowsTruncate reports whether a NOOP checkpoint result shows an
