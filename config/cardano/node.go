@@ -813,8 +813,8 @@ func (c *CardanoNodeConfig) IsPrimeMainnet() bool {
 // vectorNetworks names the Apex Fusion Vector networks by the hash of their
 // Shelley genesis.
 var vectorNetworks = map[string]string{
-	"2dc036ec7f13994762414806fd83efe6e04086b8b978d0f8093cfa33e5668eea": "vector-mainnet",
-	"e0cee684c016ea3bb360b48878f48c2cc5961939bca0943be9e5162b186c039c": "vector-testnet",
+	"2dc036ec7f13994762414806fd83efe6e04086b8b978d0f8093cfa33e5668eea": ouroboros.NetworkVectorMainnet.Name,
+	"e0cee684c016ea3bb360b48878f48c2cc5961939bca0943be9e5162b186c039c": ouroboros.NetworkVectorTestnet.Name,
 }
 
 // VectorNetwork returns the name of the Apex Fusion Vector network c

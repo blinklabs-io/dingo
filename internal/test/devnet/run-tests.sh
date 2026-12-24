@@ -124,6 +124,7 @@ if [[ "${LEIOS}" != "true" ]]; then
   unset DEVNET_DINGO_START_ERA
   unset DEVNET_TXPUMP_TRANSACTION_ERA
   unset DEVNET_TXPUMP_START_DELAY_SECONDS
+  unset DEVNET_TXPUMP_TX_COUNT
 fi
 if [[ "${TACHYS}" != "true" ]]; then
   unset DEVNET_CONSENSUS_PROVIDER DEVNET_GENESIS_BOOTSTRAP_ENABLED
@@ -176,10 +177,18 @@ elif [[ "${LEIOS}" == "true" ]]; then
   export DEVNET_TXPUMP_TRANSACTION_ERA=dijkstra
   # Keep EB outputs in the tx pump's wallet quarantine until the scenario
   # queries the relay ledger; this delay is not proof of on-chain confirmation.
-  export DEVNET_TXPUMP_CONFIRMATION_SLOTS=1000
+  # An endorser block is certified at least 24 slots, and typically about
+  # 55, after it is announced, and the scenario checks its outputs as soon as
+  # the certifying block is adopted. 60 slots lets txpump reuse its few
+  # genesis outputs often enough to overflow ranking blocks repeatedly.
+  export DEVNET_TXPUMP_CONFIRMATION_SLOTS=60
   # Voting registration becomes usable at epoch 2. Delay fresh EB work until
   # after the Conway-to-Dijkstra transition and the genesis-start offset.
   export DEVNET_TXPUMP_START_DELAY_SECONDS=330
+  # The forger fills the ranking block before the endorser block, so a burst
+  # must overflow the spec's 2048-byte ranking-block body for any endorser
+  # block to exist.
+  export DEVNET_TXPUMP_TX_COUNT=20
   export DEVNET_DINGO_SPEC="${ACTIVE_SPEC}"
   unset DEVNET_ACCELERATED
 elif [[ "${ACCELERATED}" == "true" ]]; then
@@ -537,7 +546,8 @@ elif [[ "${ACCELERATED}" == "true" ]]; then
   fi
 else
   if [[ "${LEIOS}" == "true" ]]; then
-    TEST_TIMEOUT="${TEST_TIMEOUT:-12m}"
+    # The scenario's own deadline is 20 minutes; leave room for its teardown.
+    TEST_TIMEOUT="${TEST_TIMEOUT:-22m}"
     TEST_ARGS+=(-run '^TestLeiosEndorserBlockProducerToPeer$')
   else
     TEST_TIMEOUT="${TEST_TIMEOUT:-20m}"
