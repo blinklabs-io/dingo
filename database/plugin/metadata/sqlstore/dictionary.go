@@ -67,10 +67,13 @@ func ensureAddresses(
 	return addressDictionary.ensure(ctx, db, all, parameterLimit)
 }
 
+// dictionaryKeyPrefixBytes is the longest prefix a MySQL blob key indexes.
+const dictionaryKeyPrefixBytes = 255
+
 // ensure returns the id of every key in all, adding the keys that are
 // missing. It resolves the distinct keys with chunked selects, inserts the
 // missing ones in key order and resolves those again. A key that has no row
-// after its insert is an error, not a missing entry.
+// after its insert is an error when the value is longer than a key prefix.
 func (d dictionary) ensure(
 	ctx context.Context,
 	db queryer,
@@ -117,12 +120,13 @@ func (d dictionary) ensure(
 	); err != nil {
 		return nil, err
 	}
-	// A key whose insert was ignored and that no row holds is one the table's
-	// unique key could not tell from another, as a key over a prefix of the
-	// value cannot. Returning the map without it would hand the caller the
-	// zero id of a row that does not exist.
+	// A key longer than a unique key's prefix whose insert was ignored and
+	// that no row holds is one the table's key could not tell from another,
+	// as a key over the first 255 bytes of a value cannot. Returning the map
+	// without it would hand the caller the zero id of a row that does not
+	// exist. A shorter value is left to the caller, as before.
 	for _, key := range missing {
-		if _, ok := ids[string(key)]; !ok {
+		if _, ok := ids[string(key)]; !ok && len(key) > dictionaryKeyPrefixBytes {
 			return nil, fmt.Errorf(
 				"%s dictionary holds no row for a %d-byte value after "+
 					"inserting it: its unique key does not cover the "+
