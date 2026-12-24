@@ -23,6 +23,7 @@ import (
 	"log/slog"
 	"math"
 	"math/big"
+	"net"
 	"net/http"
 	"slices"
 	"strconv"
@@ -2837,6 +2838,12 @@ func (n *Node) peerCorroborationIdentityByConnId(
 		return ""
 	}
 	return n.peerGov.CorroborationIdentityByConnId(connId)
+}
+
+func (n *Node) isLocalRootAddr(addr net.Addr) bool {
+	n.peerGovMu.RLock()
+	defer n.peerGovMu.RUnlock()
+	return n.peerGov != nil && n.peerGov.IsLocalRootAddr(addr)
 }
 
 func (n *Node) isConfiguredRootConnection(

@@ -106,6 +106,14 @@ if [[ "${TACHYS}" == "true" && "${LEIOS}" == "true" ]]; then
   exit 1
 fi
 
+# --leios --conformance keeps the all-Dingo Leios network and adds a stock
+# cardano-node 11.3.0 follower to it; the conformance profile itself has no
+# Leios-capable reference service.
+LEIOS_REFERENCE=false
+if [[ "${LEIOS}" == "true" && "${MODE}" == "conformance" ]]; then
+  LEIOS_REFERENCE=true
+  MODE="dingo"
+fi
 if [[ "${LEIOS}" == "true" && "${MODE}" != "dingo" ]]; then
   echo "[run-tests] ERROR: --leios requires the all-Dingo profile" >&2
   exit 1
@@ -115,8 +123,12 @@ if [[ "${LEIOS}" == "true" && "${ACCELERATED}" == "true" ]]; then
   exit 1
 fi
 if [[ "${LEIOS}" == "true" && "${USER_RUN_FILTER}" == "true" ]]; then
-  echo "[run-tests] ERROR: --leios runs TestLeiosEndorserBlockProducerToPeer; do not combine it with -run" >&2
+  echo "[run-tests] ERROR: --leios selects its own scenarios; do not combine it with -run" >&2
   exit 1
+fi
+if [[ "${LEIOS_REFERENCE}" != "true" ]]; then
+  unset DEVNET_LEIOS_REFERENCE_ENABLED DEVNET_LEIOS_REFERENCE_ADDR
+  unset DEVNET_LEIOS_REFERENCE_NTC_ADDR
 fi
 if [[ "${LEIOS}" != "true" ]]; then
   unset DEVNET_LEIOS_ENABLED DEVNET_LEIOS_VOTE_SIGNING_KEY_FILE
@@ -151,6 +163,10 @@ else
   export COMPOSE_PROFILES="dingo"
   GO_TAGS="devnet"
   HEALTH_SERVICES=(dingo-1 dingo-2 dingo-3 dingo-relay)
+  if [[ "${LEIOS_REFERENCE}" == "true" ]]; then
+    export COMPOSE_PROFILES="dingo,leios-reference"
+    HEALTH_SERVICES+=(cardano-leios-reference)
+  fi
   TXPUMP_SERVICE="txpump-dingo"
   SPEC_VAR="DEVNET_DINGO_SPEC"
   CANONICAL_SPEC="./testnet-dingo.yaml"
@@ -523,6 +539,11 @@ else
   export DEVNET_DINGO2_NTC_ADDR="${DEVNET_DINGO2_NTC_ADDR:-localhost:${DEVNET_DINGO2_NTC_PORT:-3021}}"
   export DEVNET_DINGO3_NTC_ADDR="${DEVNET_DINGO3_NTC_ADDR:-localhost:${DEVNET_DINGO3_NTC_PORT:-3022}}"
   export DEVNET_DINGO_RELAY_NTC_ADDR="${DEVNET_DINGO_RELAY_NTC_ADDR:-localhost:${DEVNET_DINGO_RELAY_NTC_PORT:-3023}}"
+  if [[ "${LEIOS_REFERENCE}" == "true" ]]; then
+    export DEVNET_LEIOS_REFERENCE_ENABLED=1
+    export DEVNET_LEIOS_REFERENCE_ADDR="localhost:${DEVNET_LEIOS_REFERENCE_PORT:-3016}"
+    export DEVNET_LEIOS_REFERENCE_NTC_ADDR="localhost:${DEVNET_LEIOS_REFERENCE_NTC_PORT:-3032}"
+  fi
 fi
 
 # Run tests with the mode's build tags.
@@ -546,9 +567,16 @@ elif [[ "${ACCELERATED}" == "true" ]]; then
   fi
 else
   if [[ "${LEIOS}" == "true" ]]; then
-    # The scenario's own deadline is 20 minutes; leave room for its teardown.
-    TEST_TIMEOUT="${TEST_TIMEOUT:-22m}"
-    TEST_ARGS+=(-run '^TestLeiosEndorserBlockProducerToPeer$')
+    # The producer-to-peer scenario's own deadline is 20 minutes and the
+    # combined-fork scenario adds up to 15 minutes plus its soak window. The
+    # reference scenario runs after the combined-fork one and syncs from
+    # origin, so on a healthy run it adds only the wait for one agreed block.
+    TEST_TIMEOUT="${TEST_TIMEOUT:-40m}"
+    LEIOS_TESTS='TestLeiosEndorserBlockProducerToPeer|TestDijkstraLeiosCombinedFork'
+    if [[ "${LEIOS_REFERENCE}" == "true" ]]; then
+      LEIOS_TESTS+='|TestDijkstraLeiosCombinedForkReference'
+    fi
+    TEST_ARGS+=(-run "^(${LEIOS_TESTS})\$")
   else
     TEST_TIMEOUT="${TEST_TIMEOUT:-20m}"
   fi

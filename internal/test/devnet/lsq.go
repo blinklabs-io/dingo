@@ -165,3 +165,39 @@ func QueryStakeAddressInfoByNtc(
 	}
 	return nil
 }
+
+// CurrentEraByNtc opens a node-to-client TCP connection to addr, acquires the
+// volatile tip, and returns the era index and epoch the node reports there.
+func CurrentEraByNtc(
+	addr string,
+	magic uint32,
+) (era int, epoch int, err error) {
+	conn, err := ouroboros.New(
+		ouroboros.WithNetworkMagic(magic),
+		ouroboros.WithNodeToNode(false),
+	)
+	if err != nil {
+		return 0, 0, fmt.Errorf("ouroboros.New: %w", err)
+	}
+	defer conn.Close(context.Background()) //nolint:errcheck
+
+	if err := conn.DialTimeout("tcp", addr, 10*time.Second); err != nil {
+		return 0, 0, fmt.Errorf("dial tcp %s: %w", addr, err)
+	}
+	lsq := conn.LocalStateQuery()
+	if lsq == nil || lsq.Client == nil {
+		return 0, 0, fmt.Errorf("LocalStateQuery client unavailable on %s", addr)
+	}
+	if err := lsq.Client.AcquireVolatileTip(); err != nil {
+		return 0, 0, fmt.Errorf("acquire tip on %s: %w", addr, err)
+	}
+	defer lsq.Client.Release() //nolint:errcheck
+
+	if era, err = lsq.Client.GetCurrentEra(); err != nil {
+		return 0, 0, fmt.Errorf("current era on %s: %w", addr, err)
+	}
+	if epoch, err = lsq.Client.GetEpochNo(); err != nil {
+		return 0, 0, fmt.Errorf("epoch on %s: %w", addr, err)
+	}
+	return era, epoch, nil
+}

@@ -192,7 +192,6 @@ func (p *preparedLeiosSelectionTransaction) BlockTransactionCbor() []byte { retu
 func (ls *LedgerState) prepareLeiosSelectionTransaction(
 	raw []byte,
 ) (forging.PreparedLeiosTransaction, error) {
-	raw = bytes.Clone(raw)
 	tx, err := safedecode.DijkstraBlockTransaction(raw)
 	if err != nil {
 		return nil, err
@@ -203,7 +202,8 @@ func (ls *LedgerState) prepareLeiosSelectionTransaction(
 	// Preparation runs concurrently and ordered validation does not, so verify
 	// here; validation rejects a bad witness from the cached outcome.
 	ls.PreverifyTransactionSignatures(tx)
-	return &preparedLeiosSelectionTransaction{owner: ls, raw: raw, tx: tx}, nil
+	// The decoder stores an owned copy of the exact transaction CBOR.
+	return &preparedLeiosSelectionTransaction{owner: ls, raw: tx.Cbor(), tx: tx}, nil
 }
 
 var errLeiosSelectionPreempted = errors.New(

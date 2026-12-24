@@ -957,9 +957,10 @@ func newUtxorpcConnectHarness(
 		Logger:      slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		EventBus:    apiBus,
 		LedgerState: ls,
-		QueryDatabase: NewIndexerQueryDatabase(
+		QueryDatabase: NewAPIQueryDatabase(
 			indexerDB, indexerStore,
 			func(indexerdb.Kind) (bool, error) { return true, nil },
+			ls,
 		),
 		Mempool:         mp,
 		MaxHistoryItems: maxHist,

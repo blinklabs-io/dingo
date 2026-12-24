@@ -392,6 +392,7 @@ its first parity check.
 ./run-tests.sh --accelerated                # fast timeline, including Conway governance scenarios
 ./run-tests.sh --accelerated --conformance  # the same timeline against the reference topology
 ./run-tests.sh --leios                      # Dijkstra/Leios producer-to-peer path
+./run-tests.sh --leios --conformance        # the same plus a cardano-node 11.3.0 follower
 ./run-tests.sh -run TestBasicBlockForging   # forward -run (and other flags) to `go test`
 ./run-tests.sh --keep-up                    # leave the network running on success (for poking around)
 DEVNET_MEMPOOL_PROVIDER=dag ./run-tests.sh  # exercise the DAG mempool on every Dingo node
@@ -537,7 +538,45 @@ Run the complete scenario with:
 ./run-tests.sh --leios
 ```
 
-The `devnet-leios` workflow runs this scenario daily and on manual dispatch,
+`--leios` also runs `TestDijkstraLeiosCombinedFork`, which treats the epoch-1
+boundary as the combined Dijkstra and Leios hard fork. On every Dingo node it
+requires Conway headers only before the fork slot and Dijkstra headers only
+from it, at least three Dijkstra blocks that carry transactions, and Dijkstra
+headers that announce and certify endorser blocks. It then observes the
+network for a soak window and requires that no node violates the era boundary,
+that every node stays connected and rolls back no deeper than `k`, and that
+all nodes agree on a block produced during the window. The window defaults to
+2 minutes; set `DEVNET_COMBINED_FORK_SOAK` to a Go duration (for example
+`30s`) to shorten or lengthen it.
+
+Without `--conformance` this scenario compares Dingo nodes with each other
+only. Adding `--conformance` (`./run-tests.sh --leios --conformance`) keeps the
+same all-Dingo Leios network and adds `cardano-leios-reference`, a stock
+`ghcr.io/intersectmbo/cardano-node:11.3.0` follower (override with
+`DEVNET_LEIOS_REFERENCE_IMAGE`). That release implements Dijkstra and Linear
+Leios behind `ExperimentalHardForksEnabled` and `ExperimentalProtocolsEnabled`,
+which the configurator sets in the generated config; the reference node reads a
+copy of it without `DijkstraGenesisHash`, which it rejects when empty. The
+generated Shelley genesis registers each pool's test Leios key twice: as
+`leiosKey` (base64) for Dingo and as `blsKey` (hex) for `cardano-node`, which
+ignores `leiosKey`. Without `blsKey` the reference ledger has no committee keys
+and rejects the first certifying block. The reference node forges nothing; it
+peers with the four Dingo nodes and validates every block they forge. It shares
+Dingo's Dijkstra genesis, `config/cardano/musashi/dijkstra-genesis.json`, which
+is already in the 11.3.0 format.
+
+`TestDijkstraLeiosCombinedForkReference` then requires, on the reference node
+and every Dingo node, Conway headers only before the fork slot and Dijkstra
+headers only from it, Dijkstra blocks carrying transactions, announcements and
+certifications. It requires a certifying block that the reference node served
+(so it validated and adopted it) with the same hash at the same slot on every
+Dingo node, a LocalStateQuery era of Dijkstra and an epoch at or after the fork
+epoch from the reference node, and agreement of all five nodes on a block
+forged after those checks. The direction tested is `cardano-node` validating
+Dingo-forged blocks; the reference node is given no pool, KES, VRF or BLS
+signing key, so Dingo accepting `cardano-node`-forged blocks is not covered.
+
+The `devnet-leios` workflow runs the `--leios --conformance` scenarios daily and on manual dispatch,
 and uploads the failure artifacts described below when it fails.
 
 For a manually started network, `./start.sh --leios` prints the environment
@@ -792,7 +831,9 @@ Dingo-forged blocks would never reach it and Dingo would stay on its own fork.
 `run-tests.sh` sets `DEVNET_DINGO_BLOCK_PRODUCER=false` for any spec whose
 Dijkstra hard fork is at epoch 0, unless `DEVNET_FORCE_DINGO_BLOCK_PRODUCER=true`
 keeps `dingo-producer` forging (Dingo writes the 10-field Praos header body, which
-`cardano-node` 11.2.0 accepts).
+`cardano-node` 11.2.0 accepts). These limits are specific to 11.2.0, whose
+Dijkstra header and block formats differ from 11.3.0; the `--leios --conformance`
+run above uses 11.3.0 and follows Dingo-forged Dijkstra blocks.
 
 ```bash
 DEVNET_CARDANO_NODE_IMAGE=ghcr.io/intersectmbo/cardano-node:11.2.0 \
@@ -815,6 +856,8 @@ dingo mode — no `cardano-node` reference exists for this feature:
 | Test | What it verifies |
 |------|-------------------|
 | `TestCIP50PledgeLeverageRewardEffect` | With `poolPledge: 0`, compares a leverage-off baseline (member rewards greater than zero by epoch 4) against a leveraged pass (member rewards exactly zero for every delegated stake credential). Skipped unless `DEVNET_CIP50_TEST=1` is set; requires two separately launched networks to run both passes (see above). |
+| `TestDijkstraLeiosCombinedFork` | On the Leios network, requires Conway-only headers before the scheduled epoch-1 fork slot and Dijkstra-only headers from it on every node, Dijkstra blocks carrying transactions, Dijkstra headers announcing and certifying endorser blocks, then a soak (`DEVNET_COMBINED_FORK_SOAK`, default 2m) with no era-boundary violation, no disconnect, rollbacks within `k`, and node agreement on a block produced during the soak. Runs only via `run-tests.sh --leios`. |
+| `TestDijkstraLeiosCombinedForkReference` | On the Leios network plus the `cardano-node` 11.3.0 follower, requires the reference node to follow the same Conway-to-Dijkstra fork schedule, to hold a Dingo-forged block that certifies an endorser block with the same hash as every Dingo node, to report the Dijkstra era over LocalStateQuery, and to agree with every Dingo node on a block forged afterwards. Runs only via `run-tests.sh --leios --conformance`. |
 | `TestLeiosEndorserBlockProducerToPeer` | On the dedicated network, observes Conway headers before the scheduled epoch-1 Dijkstra hard fork and Dijkstra headers afterward on every node, then follows a producer EB offer through LeiosNotify, relay LeiosFetch, a Dijkstra ranking-header reference, and presence of a fetched transaction output in the relay ledger. Runs only via `run-tests.sh --leios`. |
 
 ## Port and address overrides
@@ -841,6 +884,9 @@ Dingo mode:
 | `DEVNET_DINGO_RELAY_NTC_PORT` | `3023`  | docker-compose host port for `dingo-relay` NtC |
 | `DEVNET_DINGO{1,2,3}_ADDR`, `DEVNET_DINGO_RELAY_ADDR` | `localhost:<port above>` | `run-tests.sh`-derived NtN addresses for the Go harness |
 | `DEVNET_DINGO{1,2,3}_NTC_ADDR`, `DEVNET_DINGO_RELAY_NTC_ADDR` | `localhost:<port above>` | NtC addresses for `DingoNtcAddrs()` |
+| `DEVNET_LEIOS_REFERENCE_PORT` | `3016` | docker-compose host port for `cardano-leios-reference` NtN (`--leios --conformance`) |
+| `DEVNET_LEIOS_REFERENCE_NTC_PORT` | `3032` | docker-compose host port for `cardano-leios-reference` NtC (bridged by `cardano-leios-reference-ntc-bridge`) |
+| `DEVNET_LEIOS_REFERENCE_ENABLED`, `DEVNET_LEIOS_REFERENCE_ADDR`, `DEVNET_LEIOS_REFERENCE_NTC_ADDR` | set by `run-tests.sh --leios --conformance`, cleared otherwise | `LoadLeiosReferenceEndpoint()` and `LeiosReferenceNtcAddr()` |
 | `TEST_TIMEOUT`                | `20m`   | `go test -timeout` in `run-tests.sh` |
 
 Conformance mode:

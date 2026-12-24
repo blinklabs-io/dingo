@@ -43,6 +43,7 @@ import (
 	"github.com/blinklabs-io/dingo/chainselection"
 	"github.com/blinklabs-io/dingo/config/cardano"
 	nodeconsensus "github.com/blinklabs-io/dingo/consensus"
+	"github.com/blinklabs-io/dingo/consensus/praos"
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/ledgerdb/dbadapter"
@@ -1580,6 +1581,20 @@ type tipSnapshot struct {
 	currentTipBlockNonce []byte
 }
 
+// A cached view is tied to one tip publication and primary-chain block
+// withdrawal generation. Some primary rollbacks leave the ledger tip unchanged.
+type localTipPraosViewCacheEntry struct {
+	snapshot    *tipSnapshot
+	withdrawals uint64
+	hash        []byte
+	view        praos.PraosTiebreakerView
+}
+
+type localTipPraosViewCache struct {
+	newest   localTipPraosViewCacheEntry
+	previous localTipPraosViewCacheEntry
+}
+
 type blockDecodePipeline interface {
 	Start(context.Context) error
 	Stop(context.Context) error
@@ -1592,6 +1607,7 @@ type blockDecodePipeline interface {
 }
 
 type LedgerState struct {
+	localTipPraosViewCache atomic.Pointer[localTipPraosViewCache]
 	// A single successful-decode receipt retains only a manifest hash. Count
 	// readers still reload and hash every body before reusing that proof.
 	certifiedClosureReceipt atomic.Pointer[lcommon.Blake2b256]
@@ -17032,7 +17048,13 @@ func (ls *LedgerState) withReusableResolvingTxValidationSession(
 			// transaction's inputs and reference inputs only. The
 			// sub-transaction-inclusive sum is the per-transaction
 			// ledger limit, not the endorser-block measure.
-			size, err := lcommon.ConsumedReferenceScriptSize(tx, lv)
+			measured, err := ls.newLeiosRefScriptState(
+				ctx, txn, lv, tx, createdUtxos,
+			)
+			if err != nil {
+				return 0, storageFaultOrErr(lv, err)
+			}
+			size, err := lcommon.ConsumedReferenceScriptSize(tx, measured)
 			return size, storageFaultOrErr(lv, err)
 		}
 		if err := fn(

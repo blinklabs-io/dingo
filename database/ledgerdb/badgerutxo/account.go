@@ -321,6 +321,11 @@ func (s *Store) AccountsByCredential(
 	visit func(AccountRow) error,
 ) error {
 	return s.view(func(txn *badger.Txn) error {
+		// Iterator setup pays off for ordered batches, while short and
+		// unordered reads keep their point-lookup path.
+		if len(refs) >= 32 && accountRefsOrdered(refs) {
+			return scanAccountsByCredential(txn, refs, visit)
+		}
 		for _, ref := range refs {
 			row, ok, err := getAccount(txn, ref.Tag, ref.Key)
 			if err != nil {
@@ -334,6 +339,81 @@ func (s *Store) AccountsByCredential(
 		}
 		return nil
 	})
+}
+
+func accountRefsOrdered(refs []AccountRef) bool {
+	for i := 1; i < len(refs); i++ {
+		prev, next := refs[i-1], refs[i]
+		if prev.Tag > next.Tag ||
+			(prev.Tag == next.Tag && bytes.Compare(prev.Key, next.Key) > 0) {
+			return false
+		}
+	}
+	return true
+}
+
+func compareAccountRef(key []byte, ref AccountRef) int {
+	if len(key) < 2 {
+		return -1
+	}
+	if key[1] < ref.Tag {
+		return -1
+	}
+	if key[1] > ref.Tag {
+		return 1
+	}
+	return bytes.Compare(key[2:], ref.Key)
+}
+
+func scanAccountsByCredential(
+	txn *badger.Txn,
+	refs []AccountRef,
+	visit func(AccountRow) error,
+) error {
+	prefix := []byte{AccountTag}
+	opts := badger.DefaultIteratorOptions
+	opts.Prefix = prefix
+	opts.PrefetchValues = false
+	it := txn.NewIterator(opts)
+	defer it.Close()
+	it.Seek(accountKey(refs[0].Tag, refs[0].Key))
+	for _, ref := range refs {
+		if !it.ValidForPrefix(prefix) {
+			return nil
+		}
+		cmp := compareAccountRef(it.Item().Key(), ref)
+		if cmp < 0 {
+			// A single step handles adjacent keys; seek past larger gaps.
+			it.Next()
+			if !it.ValidForPrefix(prefix) {
+				return nil
+			}
+			cmp = compareAccountRef(it.Item().Key(), ref)
+			if cmp < 0 {
+				it.Seek(accountKey(ref.Tag, ref.Key))
+				if !it.ValidForPrefix(prefix) {
+					return nil
+				}
+				cmp = compareAccountRef(it.Item().Key(), ref)
+			}
+		}
+		if cmp != 0 {
+			continue
+		}
+		item := it.Item()
+		var row AccountRow
+		if err := item.Value(func(value []byte) error {
+			var err error
+			row, err = decodeAccount(item.Key()[1:], value)
+			return err
+		}); err != nil {
+			return err
+		}
+		if err := visit(row); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // AccountAt returns the account of (tag, key) as a rollback to slot would

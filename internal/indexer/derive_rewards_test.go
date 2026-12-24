@@ -24,6 +24,7 @@ import (
 	"github.com/blinklabs-io/dingo/ledger/eras"
 
 	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
@@ -182,6 +183,64 @@ func TestDeriverCompactsOldRewardRounds(t *testing.T) {
 	stored, pending := rewardBalance(t, d, db, key)
 	require.Equal(t, uint64(30), stored, "rounds 1 and 2 are folded")
 	require.Equal(t, uint64(70), pending, "the newest two rounds stay unfolded")
+}
+
+// The first fold of credits that name their round sets the journal watermark
+// above the rounds the store holds. Rounds credited later fold without
+// journal rows, and a rollback reverts their credits from the folded outputs.
+func TestDeriverFoldsRoundsAfterTheWatermarkWithoutJournalRows(t *testing.T) {
+	t.Parallel()
+	d, db := newRewardDeriver(t)
+	key := bytes.Repeat([]byte{0x62}, 28)
+	require.NoError(t, db.Transaction(t.Context(), true).Do(
+		func(txn *database.Txn) error {
+			return db.CreateAccount(t.Context(), txn, &models.Account{
+				StakingKey: key, Active: true,
+			})
+		},
+	))
+	compact := func() {
+		t.Helper()
+		require.NoError(t, db.Transaction(t.Context(), true).Do(
+			func(txn *database.Txn) error {
+				return d.compactRewardCredits(t.Context(), txn)
+			},
+		))
+	}
+	for epoch := uint64(1); epoch <= 3; epoch++ {
+		creditedRound(t, d, db, epoch, 10*epoch, key)
+	}
+	compact() // folds round 1 and sets the watermark at epoch 4
+	for epoch := uint64(4); epoch <= 6; epoch++ {
+		creditedRound(t, d, db, epoch, 10*epoch, key)
+	}
+	compact() // folds rounds 2 and 3 through the journal, round 4 without it
+
+	var slots []uint64
+	txn := db.Transaction(t.Context(), false)
+	require.NoError(t, d.adapter.EachRewardJournalRow(
+		txn, func(row ledgerdb.RewardJournalRow) error {
+			if !row.Withdrawal {
+				slots = append(slots, row.Slot)
+			}
+			return nil
+		},
+	))
+	txn.Release()
+	require.ElementsMatch(t, []uint64{1_000, 2_000, 3_000}, slots,
+		"only the rounds below the watermark are journaled")
+	stored, pending := rewardBalance(t, d, db, key)
+	require.Equal(t, [2]uint64{100, 110}, [2]uint64{stored, pending})
+
+	// Round 4's credit has no journal row, and a rollback to before its
+	// boundary still takes it back.
+	require.NoError(t, db.Transaction(t.Context(), true).Do(
+		func(txn *database.Txn) error {
+			return db.DeleteAccountRewardsAfterSlot(t.Context(), 3_999, txn)
+		},
+	))
+	stored, _ = rewardBalance(t, d, db, key)
+	require.Equal(t, uint64(60), stored)
 }
 
 // A batch whose blocks first pass the reward update window of their epoch

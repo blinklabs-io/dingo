@@ -201,6 +201,9 @@ func TestDijkstraBlockTransaction(t *testing.T) {
 		} {
 			_, err := safedecode.DijkstraBlockTransaction(raw)
 			require.Errorf(t, err, name)
+			if name == "trailing bytes" {
+				require.ErrorIs(t, err, safedecode.ErrTrailingData)
+			}
 		}
 	})
 }

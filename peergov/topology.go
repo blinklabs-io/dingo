@@ -15,6 +15,7 @@
 package peergov
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"slices"
@@ -338,6 +339,7 @@ func (p *PeerGovernor) LoadTopologyConfig(
 	p.updatePeerMetrics()
 	p.mu.Unlock()
 
+	p.refreshLocalRootAddrs(context.Background())
 	p.closeDeferred(closes)
 
 	p.publishPendingEvents(events)

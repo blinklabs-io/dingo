@@ -1392,6 +1392,101 @@ func (p *PeerGovernor) IsLocalRootConnection(
 	return p.peers[peerIdx].Source == PeerSourceTopologyLocalRoot
 }
 
+// IsLocalRootAddr reports whether addr's IP is one of the addresses the
+// configured local roots resolve to. The port is ignored because an inbound
+// connection arrives from an ephemeral source port. Only the exact IP
+// matches, so other hosts in the same IPv6 /64 are not local roots. It reads
+// the set kept by refreshLocalRootAddrs and never performs a lookup or takes
+// p.mu, so it is safe on the accept path.
+func (p *PeerGovernor) IsLocalRootAddr(addr net.Addr) bool {
+	var ip net.IP
+	switch a := addr.(type) {
+	case *net.TCPAddr:
+		ip = a.IP
+	case *net.UDPAddr:
+		ip = a.IP
+	default:
+		return false
+	}
+	key, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
+	}
+	set := p.localRootAddrs.Load()
+	if set == nil {
+		return false
+	}
+	_, found := (*set)[key.Unmap()]
+	return found
+}
+
+// localRootAddrKey converts an IP literal to the set key, dropping any zone.
+func localRootAddrKey(host string) (netip.Addr, bool) {
+	ip, _, ok := parseIPLiteral(host)
+	if !ok {
+		return netip.Addr{}, false
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return netip.Addr{}, false
+	}
+	return addr.Unmap(), true
+}
+
+// refreshLocalRootAddrs rebuilds the set of addresses that local roots
+// resolve to. Every record of a hostname is kept, not only the first. A host
+// whose lookup fails keeps its previously resolved addresses, and a host that
+// is no longer configured is dropped. Lookups run outside p.mu.
+func (p *PeerGovernor) refreshLocalRootAddrs(ctx context.Context) {
+	hosts := make(map[string]struct{})
+	p.mu.Lock()
+	for _, peer := range p.peers {
+		if peer == nil || peer.Source != PeerSourceTopologyLocalRoot {
+			continue
+		}
+		for _, ap := range peer.localRootAccessPoints {
+			if host, port, err := net.SplitHostPort(ap.address); err == nil &&
+				port != multiHostPort {
+				hosts[host] = struct{}{}
+			}
+		}
+		if host, _, err := net.SplitHostPort(peer.NormalizedAddress); err == nil {
+			hosts[host] = struct{}{}
+		}
+	}
+	p.mu.Unlock()
+
+	p.localRootRefreshMu.Lock()
+	defer p.localRootRefreshMu.Unlock()
+	next := make(map[string][]netip.Addr, len(hosts))
+	set := make(map[netip.Addr]struct{})
+	for host := range hosts {
+		var addrs []netip.Addr
+		if key, ok := localRootAddrKey(host); ok {
+			addrs = []netip.Addr{key}
+		} else {
+			lookupCtx, cancel := context.WithTimeout(ctx, dialDNSResolveTimeout)
+			ips, err := lookupIPAddr(lookupCtx, host)
+			cancel()
+			if err != nil || len(ips) == 0 {
+				addrs = p.localRootHostAddrs[host]
+			} else {
+				for _, ip := range ips {
+					if key, ok := netip.AddrFromSlice(ip); ok {
+						addrs = append(addrs, key.Unmap())
+					}
+				}
+			}
+		}
+		next[host] = addrs
+		for _, key := range addrs {
+			set[key] = struct{}{}
+		}
+	}
+	p.localRootHostAddrs = next
+	p.localRootAddrs.Store(&set)
+}
+
 // withholdDeniedUpstreamLocked keeps the peer's new inbound connection open
 // but out of chain selection while the peer is denied or demoted. A denial on
 // a stable identity (a diverged topology peer reconnecting from a new source
