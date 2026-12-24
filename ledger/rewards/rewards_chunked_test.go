@@ -15,9 +15,12 @@
 package rewards
 
 import (
+	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"math/rand"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -152,6 +155,129 @@ func TestApplyPoolMemberRewardsAllocations(t *testing.T) {
 			"pool member rewards allocated %.0f times, want at most 30",
 			allocations,
 		)
+	}
+}
+
+func TestApplyPoolMemberRewardsRejectsInvalidDelegators(t *testing.T) {
+	t.Parallel()
+	delegator := func(index uint64, tag uint8, stake uint64) Delegator {
+		return Delegator{
+			Credential: chunkedCredential(tag, index),
+			Stake:      stake,
+		}
+	}
+	cases := []struct {
+		name           string
+		delegators     []Delegator
+		delegatedStake uint64
+		want           string
+	}{
+		{
+			name: "earliest duplicate in input order",
+			delegators: []Delegator{
+				delegator(3, 0, 1), delegator(2, 0, 1),
+				delegator(1, 0, 1), delegator(3, 0, 1),
+				delegator(2, 0, 1),
+			},
+			delegatedStake: 5,
+			want: fmt.Sprintf(
+				"duplicate delegator %x",
+				chunkedCredential(0, 3).Hash,
+			),
+		},
+		{
+			name: "tag precedes duplicate",
+			delegators: []Delegator{
+				delegator(1, 0, 1), delegator(2, 2, 1),
+				delegator(3, 0, 1), delegator(3, 0, 1),
+			},
+			delegatedStake: 4,
+			want:           "invalid credential tag 2",
+		},
+		{
+			name: "duplicate precedes tag",
+			delegators: []Delegator{
+				delegator(1, 0, 1), delegator(3, 0, 1),
+				delegator(3, 0, 1), delegator(2, 2, 1),
+			},
+			delegatedStake: 4,
+			want: fmt.Sprintf(
+				"duplicate delegator %x",
+				chunkedCredential(0, 3).Hash,
+			),
+		},
+		{
+			name: "overflow precedes duplicate",
+			delegators: []Delegator{
+				delegator(1, 0, math.MaxUint64),
+				delegator(2, 0, 1), delegator(3, 0, 1),
+				delegator(3, 0, 1),
+			},
+			delegatedStake: math.MaxUint64,
+			want:           "delegated stake overflow",
+		},
+		{
+			name: "tag precedes overflow",
+			delegators: []Delegator{
+				delegator(1, 2, 1),
+				delegator(2, 0, math.MaxUint64),
+				delegator(3, 0, 1),
+			},
+			delegatedStake: math.MaxUint64,
+			want:           "invalid credential tag 2",
+		},
+		{
+			name: "overflow precedes tag",
+			delegators: []Delegator{
+				delegator(1, 0, math.MaxUint64),
+				delegator(2, 0, 1), delegator(3, 2, 1),
+			},
+			delegatedStake: math.MaxUint64,
+			want:           "delegated stake overflow",
+		},
+		{
+			name: "duplicate precedes overflow",
+			delegators: []Delegator{
+				delegator(1, 0, 1), delegator(2, 0, 1),
+				delegator(2, 0, 1), delegator(3, 0, math.MaxUint64),
+			},
+			delegatedStake: math.MaxUint64,
+			want: fmt.Sprintf(
+				"duplicate delegator %x",
+				chunkedCredential(0, 2).Hash,
+			),
+		},
+		{
+			name: "delegator stake exceeds pool stake",
+			delegators: []Delegator{
+				delegator(2, 0, 2), delegator(1, 0, 3),
+			},
+			delegatedStake: 4,
+			want:           "delegator stake 5 exceeds delegated stake 4",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			pool := Pool{
+				ID:             chunkedPoolID(1),
+				DelegatedStake: tc.delegatedStake,
+				Delegators:     tc.delegators,
+			}
+			_, err := ApplyPoolMemberRewards(
+				pool,
+				PoolReward{PoolID: pool.ID},
+				Parameters{ProtocolMajorVersion: 12},
+			)
+			if !errors.Is(err, ErrInvalidParameters) ||
+				!strings.Contains(err.Error(), tc.want) {
+				t.Fatalf(
+					"want invalid parameters containing %q, got %v",
+					tc.want,
+					err,
+				)
+			}
+		})
 	}
 }
 
