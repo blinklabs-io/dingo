@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package dingo
+package nodeadapter
 
 import (
 	"bytes"
@@ -92,7 +92,7 @@ func newOgmiosTestChain(
 	manager, err := chain.NewManager(t.Context(), nil, nil)
 	require.NoError(t, err)
 	state := &ogmiosTestChainState{chain: manager.PrimaryChain()}
-	imm, err := immutable.New("database/immutable/testdata")
+	imm, err := immutable.New("../../../database/immutable/testdata")
 	require.NoError(t, err)
 	blocks, err := imm.BlocksInChunk(0)
 	require.NoError(t, err)

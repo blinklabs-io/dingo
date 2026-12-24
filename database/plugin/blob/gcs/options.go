@@ -47,8 +47,10 @@ func WithBucket(bucket string) BlobStoreGCSOptionFunc {
 	}
 }
 
-// WithPrefix scopes object keys beneath prefix. The prefix is used verbatim, so
-// callers must include any trailing separator.
+// WithPrefix scopes object keys beneath prefix. A non-empty prefix must end in
+// "/": with a bare prefix such as "foo", the object for a key would be
+// indistinguishable from an object of a sibling prefix that begins with "foo",
+// so NewWithOptions returns an error for it.
 func WithPrefix(prefix string) BlobStoreGCSOptionFunc {
 	return func(b *BlobStoreGCS) {
 		b.prefix = prefix

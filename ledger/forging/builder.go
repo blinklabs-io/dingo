@@ -1106,29 +1106,11 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 				// block, so letting it stop selection would shorten the
 				// block for a reason unrelated to fullness -- on a
 				// mempool re-validating badly, that is most of it.
-				candidateTransactions := make(
-					[]cbor.RawMessage,
-					0,
-					len(transactions)+1,
-				)
-				candidateTransactions = append(
-					candidateTransactions,
-					transactions...)
-				candidateTransactions = append(
-					candidateTransactions,
+				candidateBodySize := dijkstraBodySizeWithTransaction(
+					dijkstraBodySize,
+					len(transactions),
 					blockTxCbor,
 				)
-				candidateBodyCbor, encodeErr := encodeDijkstraBlockBodyCbor(
-					candidateTransactions,
-					nil,
-				)
-				if encodeErr != nil {
-					return fmt.Errorf(
-						"failed to encode candidate Dijkstra block body: %w",
-						encodeErr,
-					)
-				}
-				candidateBodySize := uint64(len(candidateBodyCbor))
 				if candidateBodySize > maxBlockSize {
 					b.logger.Debug(
 						"block body size limit reached",

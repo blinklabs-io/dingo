@@ -466,6 +466,13 @@ validate_config_network_match
 # First-run detection and Mithril snapshot bootstrap
 # --------------------------------------------------------------------------- #
 
+# A live restore interrupted between its two renames leaves the old database at
+# <path>.pre-restore and no <path>. dingo rolls back only while <path> is
+# absent, so neither mkdir nor a Mithril bootstrap may create it first.
+restore_swap_pending() {
+  [[ -e "${CARDANO_DATABASE_PATH%/}.pre-restore" ]]
+}
+
 is_first_run() {
   # Database is considered empty if the data directory does not exist or
   # contains no badger/metadata files. We check for the presence of the
@@ -500,6 +507,11 @@ has_incomplete_sync() {
 }
 
 bootstrap_if_needed() {
+  if restore_swap_pending; then
+    log "Interrupted restore found at ${CARDANO_DATABASE_PATH%/}.pre-restore, leaving the database directory for dingo to recover"
+    return 0
+  fi
+
   # Only bootstrap on first run when RESTORE_SNAPSHOT is set
   if [[ -n "${RESTORE_SNAPSHOT:-}" ]] && is_first_run; then
     log "First run detected with RESTORE_SNAPSHOT set, bootstrapping from Mithril..."
@@ -545,7 +557,9 @@ bootstrap_if_needed() {
 # Ensure data directories exist
 # --------------------------------------------------------------------------- #
 
-mkdir -p "${CARDANO_DATABASE_PATH}"
+if ! restore_swap_pending; then
+  mkdir -p "${CARDANO_DATABASE_PATH}"
+fi
 mkdir -p "$(dirname "${DINGO_SOCKET_PATH}")"
 
 # --------------------------------------------------------------------------- #

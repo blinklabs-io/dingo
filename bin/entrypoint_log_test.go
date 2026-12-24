@@ -434,3 +434,26 @@ func TestEntrypointLogFileAppendFlagOffKeepsRefusing(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "keep\n", string(data))
 }
+
+// A live restore interrupted between its two renames leaves the old database
+// at <path>.pre-restore and no <path>. dingo rolls back only while <path> is
+// absent, so the entrypoint must not create it.
+func TestEntrypointLeavesDatabaseDirAbsentDuringInterruptedRestore(t *testing.T) {
+	t.Parallel()
+
+	fresh := t.TempDir()
+	out, err := runEntrypointWithLogFile(
+		t, fresh, filepath.Join(fresh, "logs", "dingo.log"),
+	)
+	require.NoError(t, err, string(out))
+	require.DirExists(t, filepath.Join(fresh, "db"))
+
+	interrupted := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(interrupted, "db.pre-restore"), 0o700))
+	out, err = runEntrypointWithLogFile(
+		t, interrupted, filepath.Join(interrupted, "logs", "dingo.log"),
+	)
+	require.NoError(t, err, string(out))
+	_, statErr := os.Lstat(filepath.Join(interrupted, "db"))
+	require.True(t, os.IsNotExist(statErr), "entrypoint created the database directory")
+}

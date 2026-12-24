@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -466,7 +467,8 @@ const checkpointBusyTimeout = 0 * time.Millisecond
 // pool is open when it asks SQLite for the writer lock. It issues no statement
 // on that connection, but writes wait for the attempt to finish: briefly when
 // it is busy, and for the frame copy and database fsync when it succeeds.
-// The copy is bounded by lateTruncateGate; the fsync is not.
+// The copy is bounded by lateTruncateGate until maxTruncateDeferrals
+// consecutive deferrals lift its limit; the fsync is not bounded.
 func checkpointWAL(
 	databaseURI string,
 	writeDB *sql.DB,
@@ -575,8 +577,15 @@ const (
 	// lateWALGrowth multiplies the accepted tail after each consecutive
 	// deferral.
 	lateWALGrowth = 4
-	// maxLateWALFramesCeiling is the largest tail any attempt accepts.
+	// maxLateWALFramesCeiling is the largest tail an attempt accepts before
+	// maxTruncateDeferrals consecutive deferrals.
 	maxLateWALFramesCeiling = 4096
+	// maxTruncateDeferrals is how many consecutive attempts may defer. The
+	// next attempt truncates whatever the tail is: a writer whose every
+	// transaction leaves more than maxLateWALFramesCeiling frames, as an
+	// IndexerDB catch-up batch does, would otherwise never let the WAL reset,
+	// and it would grow for as long as that writer runs.
+	maxTruncateDeferrals = 8
 )
 
 // lateTruncateGate chooses the tail limit of each reserved TRUNCATE attempt.
@@ -584,15 +593,20 @@ const (
 // write connection can stay above maxLateWALFrames at every attempt, and a
 // fixed limit would then never reset the WAL. Each consecutive deferral
 // therefore raises the next attempt's limit by lateWALGrowth, up to
-// maxLateWALFramesCeiling, and any attempt that is not deferred starts the
-// sequence over.
+// maxLateWALFramesCeiling. After maxTruncateDeferrals consecutive deferrals
+// the limit is lifted, so a tail that is always above the ceiling still
+// resets the WAL. Any attempt that is not deferred starts the sequence over.
 type lateTruncateGate struct {
 	deferrals atomic.Int64
 }
 
 func (g *lateTruncateGate) limit() int {
+	deferrals := g.deferrals.Load()
+	if deferrals >= maxTruncateDeferrals {
+		return math.MaxInt
+	}
 	limit := maxLateWALFrames
-	for range g.deferrals.Load() {
+	for range deferrals {
 		limit *= lateWALGrowth
 		if limit >= maxLateWALFramesCeiling {
 			return maxLateWALFramesCeiling

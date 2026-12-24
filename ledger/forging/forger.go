@@ -223,15 +223,17 @@ const defaultForgeEBSelectionBudget = 350 * time.Millisecond
 // Backstops on the endorser-block manifest, applied when ForgerConfig
 // leaves the cap unset. They exist so that an embedder constructing a
 // forger without going through the node configuration still gets a bound;
-// an explicit 0 disables the cap. Kept far above observed block sizes so
-// they never become the binding constraint on throughput -- the slot
-// deadline is the operative bound.
+// an explicit 0 disables the cap. The reference cap defaults to off: an
+// endorser block is bounded by its size and execution units, not by its
+// transaction count. The byte cap is a runaway backstop above any endorser
+// block size the protocol allows, so it never binds before the chain's own
+// limit -- the slot deadline is the operative bound.
 //
 // internal/config declares the same numbers for its yaml/env defaults and
 // cannot import this package; TestForgeEBCapDefaultsArePinned, in each
 // package, guards the two copies against drift.
 const (
-	defaultForgeEBMaxTxRefs uint64 = 20000
+	defaultForgeEBMaxTxRefs uint64 = 0
 	defaultForgeEBMaxBytes  uint64 = 25165824 // 24 MiB
 )
 
@@ -834,7 +836,8 @@ type ForgerConfig struct {
 	// the built-in default, so a forger built without node configuration
 	// is still bounded; a non-nil 0 disables the cap. These are
 	// backstops: the slot deadline is the operative bound whenever the
-	// slot clock can answer.
+	// slot clock can answer. The protocol parameters and the endorser
+	// block encoding's own limits bound the block whatever these say.
 	ForgeEBMaxTxRefs *uint64
 	ForgeEBMaxBytes  *uint64
 

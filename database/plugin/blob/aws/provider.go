@@ -18,7 +18,6 @@ package aws
 
 import (
 	"context"
-	"strings"
 	"time"
 
 	"github.com/blinklabs-io/dingo/database/plugin/blob"
@@ -77,8 +76,8 @@ func objectPrefix(configured string, dataDir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if namespace != "" && configured != "" && !strings.HasSuffix(configured, "/") {
-		configured += "/"
+	if err := validatePrefix(configured); err != nil {
+		return "", err
 	}
 	return blob.NamespacePrefix(configured, namespace), nil
 }

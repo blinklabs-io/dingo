@@ -1735,6 +1735,11 @@ func (n *Node) Restore(
 	); err != nil {
 		return lifecycle.Manifest{}, fmt.Errorf("restore: %w", err)
 	}
+	// The swap renames dataDir itself aside, which fails with EBUSY when it
+	// is a mount point, and the staging directory is created beside it.
+	if err := lifecycle.CheckRestoreLayout(n.config.dataDir); err != nil {
+		return lifecycle.Manifest{}, fmt.Errorf("restore: %w", err)
+	}
 	stagingDir := n.config.dataDir + restoreStagingSuffix
 	if err := lifecycle.RemoveRestoreWorkDir(stagingDir); err != nil {
 		return lifecycle.Manifest{}, fmt.Errorf(

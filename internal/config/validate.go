@@ -1661,7 +1661,8 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 	// (see checkDirWritable) for a subsystem they never start.
 	if serving &&
 		(c.DatabaseLifecycle.SnapshotEnabled || c.BarkPort > 0) &&
-		c.DatabaseLifecycle.SnapshotDir != "" {
+		c.DatabaseLifecycle.SnapshotDir != "" &&
+		!c.snapshotDirWaitsForSwapRecovery() {
 		if err := checkDirWritable(c.DatabaseLifecycle.SnapshotDir); err != nil {
 			errs = append(errs, fmt.Errorf(
 				"databaseLifecycle.snapshotDir %q is not usable: %w (if "+
@@ -1946,6 +1947,22 @@ func resolveFilePath(path string) string {
 		missing = filepath.Join(filepath.Base(current), missing)
 		current = parent
 	}
+}
+
+// snapshotDirWaitsForSwapRecovery reports whether creating snapshotDir now
+// could recreate a database directory that an interrupted live restore swap
+// removed. The swap leaves the old database at <databasePath>.pre-restore and
+// no databasePath, and recovery rolls back only while databasePath is absent,
+// so a snapshotDir inside it must not be created before recovery runs. The
+// snapshot code creates the directory itself when it takes a snapshot. The
+// suffix is the node package's preRestoreBackupSuffix.
+func (c *Config) snapshotDirWaitsForSwapRecovery() bool {
+	if !pathInside(c.DatabaseLifecycle.SnapshotDir, c.DatabasePath) {
+		return false
+	}
+	backup := resolveFilePath(c.DatabasePath) + ".pre-restore"
+	_, err := os.Lstat(backup)
+	return err == nil
 }
 
 // pathInside reports whether path is dir or lies under it.
