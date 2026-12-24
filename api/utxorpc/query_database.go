@@ -332,6 +332,17 @@ func (s *queryServiceServer) requireReady(kind ReadinessKind) error {
 	return nil
 }
 
+// requireReadyRefs is requireReady for outputs by reference. A store that
+// reads them from the ledger's live UTxO set answers whatever the IndexerDB's
+// lag: the IndexerDB trails the ledger through every fork it rolls back.
+func (s *queryServiceServer) requireReadyRefs() error {
+	if db, ok := s.utxorpc.queryDB().(*indexerQueryDatabase); ok &&
+		db.live != nil {
+		return nil
+	}
+	return s.requireReady(ReadinessCurrent)
+}
+
 func indexerReadinessKind(kind ReadinessKind) indexerdb.Kind {
 	if kind == ReadinessCurrent {
 		return indexerdb.KindCurrent

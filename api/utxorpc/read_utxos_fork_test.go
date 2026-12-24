@@ -115,3 +115,51 @@ func TestReadUtxosStoreFailureIsInternal(t *testing.T) {
 	)
 	require.Equal(t, connect.CodeInternal, connect.CodeOf(err))
 }
+
+// recordingRefsLedger is a live UTxO set that holds nothing and counts its
+// reads.
+type recordingRefsLedger struct{ reads int }
+
+func (l *recordingRefsLedger) UtxosByRefsBounded(
+	context.Context, []models.UtxoId, int64,
+) ([]models.Utxo, ochainsync.Tip, error) {
+	l.reads++
+	return nil, ochainsync.Tip{}, nil
+}
+
+// A reference whose hash is not a 32-byte transaction hash names no output:
+// ReadUtxos refuses it rather than let the lookup fit it to one.
+func TestReadUtxosRejectsMalformedHash(t *testing.T) {
+	t.Parallel()
+	for _, n := range []int{0, 31, 33} {
+		live := &recordingRefsLedger{}
+		srv := newQuerySrv(NewAPIQueryDatabase(nil, nil, nil, live))
+		_, err := srv.ReadUtxos(
+			context.Background(),
+			connect.NewRequest(&query.ReadUtxosRequest{
+				Keys: []*query.TxoRef{{Hash: make([]byte, n)}},
+			}),
+		)
+		require.Equal(t, connect.CodeInvalidArgument, connect.CodeOf(err),
+			"%d-byte hash", n)
+		require.Zero(t, live.reads, "%d-byte hash", n)
+	}
+}
+
+// Outputs by reference come from the live set, so the IndexerDB lagging the
+// ledger, as it does through a fork, does not refuse them.
+func TestReadUtxosFromLiveSetIgnoresIndexerReadiness(t *testing.T) {
+	t.Parallel()
+	live := &recordingRefsLedger{}
+	srv := newQuerySrv(NewAPIQueryDatabase(
+		nil, nil,
+		func(indexerdb.Kind) (bool, error) { return false, nil },
+		live,
+	))
+	_, err := srv.ReadUtxos(
+		context.Background(),
+		connect.NewRequest(&query.ReadUtxosRequest{Keys: readUtxosKeys()}),
+	)
+	require.NotEqual(t, connect.CodeUnavailable, connect.CodeOf(err))
+	require.Equal(t, 1, live.reads)
+}

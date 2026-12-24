@@ -453,7 +453,15 @@ func (s *queryServiceServer) ReadUtxos(
 		"Got a ReadUtxos request",
 		"keys", len(keys),
 	)
-	if err := s.requireReady(ReadinessCurrent); err != nil {
+	for _, txo := range keys {
+		if len(txo.GetHash()) != 32 {
+			return nil, connect.NewError(
+				connect.CodeInvalidArgument,
+				errors.New("transaction hash must be 32 bytes"),
+			)
+		}
+	}
+	if err := s.requireReadyRefs(); err != nil {
 		return nil, err
 	}
 	release, err := s.utxorpc.acquireBulk(ctx)
