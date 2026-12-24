@@ -77,8 +77,9 @@ func (w *Writer) setDeferring(open bool) {
 // The cycle is open while the durable recovery marker is set. Dropping sets
 // the marker before the first DROP and a rebuild clears it only after every
 // manifest entry exists, so a restart anywhere inside the cycle finds the
-// marker, continues without dropping again, and rebuilds once the lag allows;
-// a restart outside it finds nothing to do.
+// marker, continues the cycle, and rebuilds once the lag allows; a restart
+// outside it finds nothing to do. A resumed cycle still above the rebuild lag
+// repeats the drop, which removes only the indexes still present.
 func (w *Writer) manageDeferredIndexes(
 	ctx context.Context,
 	tip indexerdb.Tip,
