@@ -148,7 +148,7 @@ func TestDijkstraLeiosCombinedForkReference(t *testing.T) {
 		"reference node reports an epoch before the fork")
 	t.Logf("reference node reports era %d at epoch %d", era, epoch)
 
-	baseline := devnet.MaxTipSlot(group.Snapshots())
+	baseline := devnet.MaxServerTipSlot(group.Snapshots())
 	agreed, err := group.AwaitAgreementAbove(
 		ctx, "Dingo and the reference node agree on a block forged after the fork checks",
 		baseline,

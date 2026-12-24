@@ -155,7 +155,7 @@ func TestDijkstraLeiosCombinedFork(t *testing.T) {
 		)
 	}
 
-	soakStartTip := devnet.MaxTipSlot(group.Snapshots())
+	soakStartTip := devnet.MaxServerTipSlot(group.Snapshots())
 	soakCtx, cancelSoak := context.WithTimeout(ctx, soak)
 	defer cancelSoak()
 	err = group.Await(

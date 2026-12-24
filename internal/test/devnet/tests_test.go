@@ -655,28 +655,32 @@ func fakeDockerNetworkScript(subnet string) string {
 		"esac\n"
 }
 
-var devnetPortVarNames = []string{
-	"DEVNET_DINGO1_PORT", "DEVNET_DINGO2_PORT", "DEVNET_DINGO3_PORT",
-	"DEVNET_DINGO_RELAY_PORT", "DEVNET_DINGO1_NTC_PORT",
-	"DEVNET_DINGO2_NTC_PORT", "DEVNET_DINGO3_NTC_PORT",
-	"DEVNET_DINGO_RELAY_NTC_PORT", "DEVNET_DINGO_PORT",
-	"DEVNET_CARDANO_PORT", "DEVNET_RELAY_PORT",
-	"DEVNET_DINGO_NTC_PORT", "DEVNET_CARDANO_NTC_PORT",
+// devnetPortVarNames returns compose-project.sh's own _DEVNET_PORT_VARS, so
+// the list derivePorts clears cannot drift from the script.
+func devnetPortVarNames(t *testing.T, helper string) []string {
+	t.Helper()
+	cmd := exec.Command(
+		"bash", "-c",
+		`source "$1"; printf '%s\n' "${_DEVNET_PORT_VARS[@]}"`,
+		"bash", helper,
+	)
+	out, err := cmd.Output()
+	require.NoError(t, err)
+	names := strings.Fields(string(out))
+	require.NotEmpty(t, names)
+	return names
 }
 
 // derivePorts sources compose-project.sh with SCRIPT_DIR pointed at a fake
-// worktree, calls devnet_ports, and returns whichever of the 13 port vars
+// worktree, calls devnet_ports, and returns whichever port vars
 // ended up set (only the caller-supplied ones, if any override is given
 // and devnet_ports therefore leaves the rest alone).
 //
-// devnetPortVarNames must stay in sync with compose-project.sh's own
-// _DEVNET_PORT_VARS: derivePorts clears every name in this list from the
-// subprocess's inherited environment before calling devnet_ports, and
-// devnet_ports bails out early (leaving its vars alone) if any
-// _DEVNET_PORT_VARS entry is already set. A name present in
-// _DEVNET_PORT_VARS but missing here would leak through from whatever the
-// test process's own environment happened to have (run-tests.sh/start.sh
-// export these), making derivePorts's results depend on the outside
+// derivePorts clears every name in the script's _DEVNET_PORT_VARS from the
+// subprocess's inherited environment before calling devnet_ports, because
+// devnet_ports bails out early (leaving its vars alone) if any of them is
+// already set. run-tests.sh/start.sh export these, so without the clearing
+// the results would depend on the outside
 // environment instead of purely on devnet_ports' own logic.
 func derivePorts(
 	t *testing.T,
@@ -692,7 +696,7 @@ for v in "${_DEVNET_PORT_VARS[@]}"; do
 done`
 	cmd := exec.Command("bash", "-c", script, "bash", helper)
 	env := append(os.Environ(), "SCRIPT_DIR="+scriptDir)
-	for _, name := range devnetPortVarNames {
+	for _, name := range devnetPortVarNames(t, helper) {
 		env = append(env, name+"=")
 	}
 	for k, v := range overrides {
