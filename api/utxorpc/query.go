@@ -485,7 +485,10 @@ func (s *queryServiceServer) ReadUtxos(
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, readStateContextError(ctxErr)
 		}
-		return nil, err
+		if _, ok := errors.AsType[*connect.Error](err); ok {
+			return nil, err
+		}
+		return nil, connect.NewError(connect.CodeInternal, err)
 	}
 	utxoByRef := make(map[string]*models.Utxo, len(utxos))
 	for i := range utxos {
