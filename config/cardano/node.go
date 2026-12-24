@@ -181,9 +181,10 @@ const (
 // does not know and is refused rather than read partially. Versions 2 to 5 are
 // read: version 3 renames no key, version 4 replaces the Network
 // TxSubmissionLogicVersion key with TxSubmissionLogic, and version 5 moves the
-// Dijkstra genesis keys from Testing to Protocol and makes them mandatory. Like
-// the reference, which migrates every document to the current names before it
-// reads it, the old and new names are read in every version.
+// Dijkstra genesis keys from Testing to Protocol and makes them mandatory
+// non-empty strings. Like the reference, which migrates every document to the
+// current names before it reads it, the old and new names are read in every
+// version.
 const (
 	minEnvelopeConfigVersion = 2
 	envelopeConfigVersion    = 5
@@ -387,6 +388,15 @@ func (c *CardanoNodeConfig) decodeEnvelope(root *yaml.Node) error {
 			if source == nil || mappingValue(source, key) == nil {
 				return fmt.Errorf(
 					"cardano node config: Configuration.Protocol.%s is required by Version %d",
+					key, version,
+				)
+			}
+			// The reference reads a path string and a Blake2b-256 hash
+			// string, so null, "" and non-strings do not satisfy it.
+			if v := mappingValue(source, key); v.Kind != yaml.ScalarNode ||
+				v.Tag != "!!str" || v.Value == "" {
+				return fmt.Errorf(
+					"cardano node config: Configuration.Protocol.%s must be a non-empty string in Version %d",
 					key, version,
 				)
 			}

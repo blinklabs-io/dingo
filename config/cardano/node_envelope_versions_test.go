@@ -285,6 +285,46 @@ func TestCardanoNodeConfigEnvelopeV5Dijkstra(t *testing.T) {
 		assert.Contains(t, err.Error(), "Protocol.Dijkstra", name)
 	}
 
+	// The reference requires a path string and a hash string, so a null, an
+	// empty string or a non-string value must not pass as present. Left
+	// unchecked, an empty path skips the Dijkstra genesis and an empty hash
+	// beside a real path is never verified.
+	for name, pair := range map[string]string{
+		"null file":   `"DijkstraGenesisFile": null, "DijkstraGenesisHash": "abc"`,
+		"empty file":  `"DijkstraGenesisFile": "", "DijkstraGenesisHash": "abc"`,
+		"number file": `"DijkstraGenesisFile": 5, "DijkstraGenesisHash": "abc"`,
+		"bool file":   `"DijkstraGenesisFile": true, "DijkstraGenesisHash": "abc"`,
+		"null hash":   `"DijkstraGenesisFile": "d.json", "DijkstraGenesisHash": null`,
+		"empty hash":  `"DijkstraGenesisFile": "d.json", "DijkstraGenesisHash": ""`,
+		"number hash": `"DijkstraGenesisFile": "d.json", "DijkstraGenesisHash": 5`,
+		"bool hash":   `"DijkstraGenesisFile": "d.json", "DijkstraGenesisHash": false`,
+		"both null":   `"DijkstraGenesisFile": null, "DijkstraGenesisHash": null`,
+		"both empty":  `"DijkstraGenesisFile": "", "DijkstraGenesisHash": ""`,
+	} {
+		for _, section := range []string{"Protocol", "Testing"} {
+			body := `{"Version": 5, "Configuration": {"` + section + `": {` + pair + `}}}`
+			t.Run(name+" under "+section, func(t *testing.T) {
+				t.Parallel()
+				_, err := NewCardanoNodeConfigFromReader(strings.NewReader(body))
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "non-empty string")
+			})
+		}
+	}
+
+	// A collection fails the section decode before the presence check.
+	for name, pair := range map[string]string{
+		"object file": `"DijkstraGenesisFile": {}, "DijkstraGenesisHash": "abc"`,
+		"list file":   `"DijkstraGenesisFile": ["d.json"], "DijkstraGenesisHash": "abc"`,
+		"object hash": `"DijkstraGenesisFile": "d.json", "DijkstraGenesisHash": {}`,
+		"list hash":   `"DijkstraGenesisFile": "d.json", "DijkstraGenesisHash": ["abc"]`,
+	} {
+		_, err := NewCardanoNodeConfigFromReader(strings.NewReader(
+			`{"Version": 5, "Configuration": {"Protocol": {` + pair + `}}}`))
+		require.Error(t, err, name)
+		assert.Contains(t, err.Error(), "cannot unmarshal", name)
+	}
+
 	// Naming it in both sections is a duplicate setting.
 	_, err = NewCardanoNodeConfigFromReader(strings.NewReader(`{"Version": 5,
   "Configuration": {
