@@ -5676,8 +5676,10 @@ opens Shelley with empty snapshots, so they move the pots and pay no pool.
 The credits stay unfolded, as in the ledger: every reader of an account's
 reward adds the credits of the credited rounds that are not folded. Before a
 valid transaction body debits a reward account, the deriver folds that
-account's credits into its balance with the journal rows a boundary credit
-writes. This follows replay order in ranking blocks and certified Leios
+account's credits into its balance, each at its round's boundary slot under
+the boundary credit's source hash: journaled as a boundary credit is for a
+round below the journal watermark, and with no journal row for a round at or
+above it (see "Credited reward rounds"). This follows replay order in ranking blocks and certified Leios
 closures, including Dijkstra children. At the start of each batch it also
 folds every credit of the credited rounds older than the newest two, 5000
 credits per claim (`compactRewardCredits`), which bounds the unfolded set the
@@ -5693,8 +5695,10 @@ every recorded one. For each such epoch it sets `folded` on the outputs and
 deletes the epoch's `drep_pending_credit` and `drep_expiring_pending_credit`
 rows, which no read adds; no balance changes. Without it those outputs stay
 unfolded for the rest of the chain, and every read that collects the epochs
-holding unfolded credits visits their epochs. A rollback clears the folded flags and removes the journal rows of the
-rounds it passes.
+holding unfolded credits visits their epochs. A rollback reverts the folded
+credits of the rounds it passes, from their journal rows or, for a round at or
+above the watermark, from the folded outputs, and then clears the folded
+flags.
 
 `pparam_update`, certificates, transactions and UTxOs are derived by block
 replay and not copied. An empty IndexerDB on a chain that starts at genesis is
@@ -10289,7 +10293,7 @@ at an epoch the list does not name.
 Applies a batch of `models.AccountRewardCredit` values with exactly the effect
 of one `AddAccountRewardByCredential` call per credit, in order: a credit whose
 `(withdrawal = FALSE, tx_hash, credential_tag, staking_key, added_slot)` journal
-row exists is skipped, a repeated credit in the batch counts once, every other
+row exists is skipped, a repeated credit in the call counts once, every other
 credit is journaled and added to its account's `reward`, and each credited
 credential's `reward_live_stake` row is refreshed. A credit that names its
 round (`FoldedRoundEpoch`) at or above the journal watermark is added without a
@@ -12354,7 +12358,9 @@ check, and `account_drep_clear` boundary history. An account that derivation
 finds absent at `slot` (created after it with no registration at or before it),
 or inactive there, is omitted. `reward` is the balance at `slot` from
 `historicalRewards`, the reconstruction historical stake uses: the live balance
-less later `account_reward_delta` credits, or the first later withdrawal's
+less later `account_reward_delta` credits and the later folded credits of
+rounds at or above the journal watermark (`unjournaledRewardCreditsAfter`,
+each at its round's `boundary_slot`), or the first later withdrawal's
 `previous_reward` less the credits between, plus the unfolded credits of a
 pending round whose `boundary_slot` is at or before `slot`. The same event
 ordering is used by rollback: import baselines win equal-slot ties, while a
