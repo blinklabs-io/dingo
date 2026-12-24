@@ -105,7 +105,9 @@ func conwayHorizonTx(t testing.TB, txHex string) *conway.ConwayTransaction {
 
 // TestConwayPlutusForecastHorizonBoundary runs the two corpus transactions
 // through the views mempool validation and block application hand to the
-// Conway rules, and through the OutsideForecast rule with each view.
+// Conway rules, and through the unmodified Conway validator with each view.
+// The validator's other rules also fail on these transactions, whose inputs
+// are not in the ledger, so the cases look only for OutsideForecast.
 //
 // cardano-ledger rejects the bound at the horizon and accepts the one a slot
 // before. Its own OutsideForecast check cannot fire after Alonzo: it extends
@@ -133,6 +135,7 @@ func TestConwayPlutusForecastHorizonBoundary(t *testing.T) {
 			name: "ValidateTx",
 			run: func(t *testing.T, ls *LedgerState, era eras.EraDesc, tx lcommon.Transaction) error {
 				ls.db = newTestDB(t)
+				fxAttachLedgerDB(t, ls)
 				ls.metrics.init(prometheus.NewRegistry())
 				ls.currentEpoch = ls.epochCache[0]
 				ls.currentPParams = &conway.ConwayProtocolParameters{
@@ -236,6 +239,7 @@ func TestConwayPlutusForecastHorizonBoundary(t *testing.T) {
 				require.Equal(t, uint64(conwayHorizonSlot), current.End.Slot)
 
 				var got *probe
+				validateConway := eras.ConwayEraDesc.ValidateTxFunc
 				era := eras.ConwayEraDesc
 				era.ValidateTxFunc = func(
 					_ lcommon.Transaction,
@@ -245,9 +249,7 @@ func TestConwayPlutusForecastHorizonBoundary(t *testing.T) {
 				) error {
 					p := &probe{slot: slot}
 					p.upperTime, p.upperErr = view.SlotToTime(upper)
-					p.ruleErr = conway.UtxoValidateOutsideForecast(
-						tx, slot, view, pp,
-					)
+					p.ruleErr = validateConway(tx, slot, view, pp)
 					got = p
 					return errHorizonProbeDone
 				}
@@ -273,7 +275,8 @@ func TestConwayPlutusForecastHorizonBoundary(t *testing.T) {
 					).Unix(),
 					got.upperTime.Unix(),
 				)
-				assert.NoError(t, got.ruleErr)
+				var outsideForecast *lcommon.OutsideForecastError
+				assert.NotErrorAs(t, got.ruleErr, &outsideForecast)
 			})
 		}
 	}
