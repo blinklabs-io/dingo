@@ -69,7 +69,8 @@ func ensureAddresses(
 
 // ensure returns the id of every key in all, adding the keys that are
 // missing. It resolves the distinct keys with chunked selects, inserts the
-// missing ones in key order and resolves those again.
+// missing ones in key order and resolves those again. A key that has no row
+// after its insert is an error, not a missing entry.
 func (d dictionary) ensure(
 	ctx context.Context,
 	db queryer,
@@ -115,6 +116,20 @@ func (d dictionary) ensure(
 		ctx, db, missing, ids, parameterLimit, lock,
 	); err != nil {
 		return nil, err
+	}
+	// A key whose insert was ignored and that no row holds is one the table's
+	// unique key could not tell from another, as a key over a prefix of the
+	// value cannot. Returning the map without it would hand the caller the
+	// zero id of a row that does not exist.
+	for _, key := range missing {
+		if _, ok := ids[string(key)]; !ok {
+			return nil, fmt.Errorf(
+				"%s dictionary holds no row for a %d-byte value after "+
+					"inserting it: its unique key does not cover the "+
+					"whole value",
+				d.table, len(key),
+			)
+		}
 	}
 	return ids, nil
 }
