@@ -132,6 +132,53 @@ func TestUtxoHistoryCommonAssetPagesFromCursor(t *testing.T) {
 	}
 }
 
+// A creation bound narrows the page to a window of the creation index, which
+// the creation order seeks, but the holdings path still reads every holding
+// of the asset on every page. An asset held by far more outputs than
+// historyAssetHoldingsBound therefore pages in creation order however few of
+// its holders fall inside the window.
+func TestUtxoHistoryCreatedWindowDoesNotMakeDenseAssetRare(t *testing.T) {
+	t.Parallel()
+	skipPlanTestUnderRace(t)
+	store, recorder := newRecordingSQLiteStore(t)
+	seedHistoryAssetUtxos(t, store, historyAssetUtxos, true)
+	utxoStatement := regexp.MustCompile(`\bFROM utxo\b`)
+	window := uint64(historyAssetUtxos - 100)
+	for label, query := range map[string]models.UtxoHistoryQuery{
+		"created_after": {CreatedAfter: &window},
+		"created_before": {
+			CreatedBefore: &window, Descending: true,
+		},
+	} {
+		query.MatchAllAddresses = true
+		query.FilterByAsset = true
+		query.AssetPolicyID = []byte("p2")
+		query.Limit = 512
+		mark := len(recorder.snapshot())
+		rows, err := store.GetUtxosWithHistory(&query, nil)
+		require.NoError(t, err)
+		require.NotEmpty(t, rows, label)
+		var statement string
+		for _, recorded := range recorder.snapshot()[mark:] {
+			if utxoStatement.MatchString(recorded) &&
+				strings.Contains(recorded, "created_transaction") {
+				statement = recorded
+			}
+		}
+		require.NotEmpty(t, statement, label)
+		args := make([]any, strings.Count(statement, "?"))
+		for i := range args {
+			args[i] = int64(window)
+		}
+		args[0] = []byte("p2")
+		plan := queryPlan(t, store.writeDB, statement, args...)
+		require.NotContains(t, plan, "LIST SUBQUERY",
+			"%s reads every holding of the asset.\nplan: %s", label, plan)
+		require.Contains(t, plan, "idx_utxo_created_position",
+			"%s must read the creation order.\nplan: %s", label, plan)
+	}
+}
+
 // seedSparseLiveAsset adds asset 4 (policy p4) held by outputs 1 through
 // holders, every one spent except output live, so its holdings exceed
 // historyAssetHoldingsBound while only one holding is live.

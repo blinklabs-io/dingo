@@ -2221,7 +2221,7 @@ const utxoHoldsAnyAssetPredicate = " AND EXISTS (SELECT 1 FROM asset_holding h "
 	"WHERE h.utxo_id = utxo.id)"
 
 // historyAssetHoldingsBound is the most holdings of an asset that satisfy a
-// history query's status and creation filters for the page to read them all.
+// history query's status filter for the page to read them all.
 // Holdings carry no creation position, so resolving them first reads and
 // sorts every matching one on every page whatever the cursor, and Kupo pages
 // 512 rows at a time. Up to this bound that costs a constant per page; past
@@ -2233,7 +2233,7 @@ const historyAssetHoldingsBound = 8192
 // assetHoldingsWithin reports whether the holdings of the asset_identity rows
 // that identityFilter (a condition on alias i, bound to identityArgs) admits,
 // restricted to outputs satisfying outputFilter (a condition on utxo and the
-// spend alias s, bound to outputArgs), number at most bound. It reads at most
+// spend alias s, with no bound arguments), number at most bound. It reads at most
 // bound+1 matching holdings.
 func (s *Store) assetHoldingsWithin(
 	ctx context.Context,
@@ -2241,10 +2241,8 @@ func (s *Store) assetHoldingsWithin(
 	identityFilter string,
 	identityArgs []any,
 	outputFilter string,
-	outputArgs []any,
 	bound int,
 ) (bool, error) {
-	args := append(append([]any{}, identityArgs...), outputArgs...)
 	var holdings int
 	err := db.QueryRowContext(
 		ctx,
@@ -2255,7 +2253,7 @@ func (s *Store) assetHoldingsWithin(
 				"WHERE "+identityFilter+") AND "+outputFilter+
 				" LIMIT "+strconv.Itoa(bound+1)+") AS bounded",
 		),
-		args...,
+		identityArgs...,
 	).Scan(&holdings)
 	if err != nil {
 		return false, fmt.Errorf("count asset holdings: %w", err)
@@ -2665,8 +2663,8 @@ func (s *Store) GetUtxosWithHistory(
 		}
 	}
 
-	// The status and the creation bounds also restrict the count that
-	// chooses the asset access path, so each is built once.
+	// The status also restricts the count that chooses the asset access
+	// path, so it is built once.
 	statusFilter := ""
 	switch query.Status {
 	case models.UtxoHistoryStatusAll:
@@ -2702,13 +2700,15 @@ func (s *Store) GetUtxosWithHistory(
 		args = append(args, identityArgs...)
 		if query.MatchAllAddresses &&
 			query.AssetPath == models.UtxoHistoryAssetPathUnset {
-			// Without an address createdSlotExpr is utxo.created_slot,
-			// which the count joins. The remaining filters only narrow the
-			// rows further, so leaving them out can overstate the count
-			// but never change which rows the page returns.
+			// The holdings path reads every holding of the asset whatever
+			// the creation bounds, while the creation order seeks them in
+			// idx_utxo_created_position, so they stay out of the count. The
+			// remaining filters only narrow the rows further, so leaving
+			// them out can overstate the count but never change which
+			// rows the page returns.
 			rare, err := s.assetHoldingsWithin(
 				ctx, db, identityFilter, identityArgs,
-				"1 = 1"+statusFilter+createdFilter, createdArgs,
+				"1 = 1"+statusFilter,
 				historyAssetHoldingsBound,
 			)
 			if err != nil {
