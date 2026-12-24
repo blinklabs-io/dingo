@@ -8520,9 +8520,12 @@ smaller tail is still truncated, so back-to-back small transactions cannot
 starve the reset. Each consecutive deferral multiplies the limit by four, up
 to 4096 frames (`lateTruncateGate`), and an attempt that is not deferred
 resets it, so a writer whose tail stays above 64 frames still gets a reset
-once the limit reaches the tail, while the copy stays bounded by the ceiling. The
-bound limits the frame copying done while writes wait, not the latency of the
-database fsync that follows it. A reader that uses
+once the limit reaches the tail. After eight consecutive deferrals the next
+attempt truncates whatever the tail is: a writer whose every transaction
+leaves more than 4096 frames, as an IndexerDB catch-up batch does, would
+otherwise never let the WAL reset. That attempt copies the whole tail while
+writes wait. The limit bounds the frame copying done while writes
+wait, not the latency of the database fsync that follows it. A reader that uses
 the WAL at that instant still makes the attempt busy, and a busy attempt is
 retried at the next truncate tick.
 TRUNCATE, not the safer-sounding RESTART, is deliberate: as shown above,
