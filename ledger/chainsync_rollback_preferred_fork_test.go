@@ -15,6 +15,7 @@
 package ledger
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -25,6 +26,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 )
 
@@ -303,4 +305,145 @@ func TestChainsyncLongerForkAfterSkippedRollbackStillResolves(t *testing.T) {
 		t.Fatal("a longer fork must start a candidate body fetch")
 	}
 	f.requireNoResyncEvent(t)
+}
+
+// competingTip is a tip on a block our chain does not hold, blockDelta blocks
+// longer (or, when negative, shorter) than the local tip.
+func (f *behindPeerFixture) competingTip(blockDelta int) ochainsync.Tip {
+	local := f.tipAtDepth(0)
+	return ochainsync.Tip{
+		Point: ocommon.NewPoint(
+			local.Point.Slot+uint64(max(blockDelta, 0))*10,
+			testHashBytes("competing-fork-tip"),
+		),
+		BlockNumber: uint64(int(local.BlockNumber) + blockDelta),
+	}
+}
+
+// A peer on a competing chain that is not longer than ours, forking further
+// back than the security parameter, is not a chain we would switch to. Its
+// rollback only moves its own candidate: the local chain stays, and no resync
+// (which would deny the peer) is requested, however often it repeats.
+func TestHandleEventChainsyncRollbackPastKKeepsLocalChain(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name       string
+		blockDelta int
+	}{
+		{name: "shorter competing chain", blockDelta: -3},
+		{name: "competing chain of equal length", blockDelta: 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newBehindPeerFixture(t)
+			localTip := f.ls.chain.Tip()
+			localHeaderTip := f.ls.chain.HeaderTip()
+			evt := ChainsyncEvent{
+				ConnectionId: f.connId,
+				Point:        f.pointAtDepth(12),
+				Tip:          f.competingTip(tc.blockDelta),
+			}
+
+			require.NoError(t, f.ls.handleEventChainsyncRollback(evt, nil))
+			f.requireNoResyncEvent(t)
+			for attempt := range rollbackLoopThreshold {
+				require.NoErrorf(
+					t,
+					f.ls.handleEventChainsyncRollback(evt, nil),
+					"attempt %d",
+					attempt,
+				)
+			}
+
+			assert.Equal(t, localTip, f.ls.chain.Tip())
+			assert.Equal(t, localHeaderTip, f.ls.chain.HeaderTip())
+			assert.Equal(t, SyncingChainsyncState, f.ls.chainsyncState)
+			f.requireNoResyncEvent(t)
+			assert.Empty(t, f.ls.unrecoverableRollbacks)
+		})
+	}
+}
+
+// After its over-K rollback is ignored, the peer extends its competing chain
+// past ours. That is a chain we would switch to but cannot, so the security
+// parameter refuses it and the peer is rejected. Both the streaming rollback
+// and the one that opens a session go through this.
+func TestChainsyncPeerForkPastKIsRefusedOnceLonger(t *testing.T) {
+	t.Parallel()
+
+	const forkDepth = 12
+	for _, reintersect := range []bool{false, true} {
+		name := "streaming session"
+		if reintersect {
+			name = "re-intersected session"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newBehindPeerFixture(t)
+			localTip := f.ls.chain.Tip()
+			ancestor := f.tipAtDepth(forkDepth)
+			generation := f.ls.loadConsensusSnapshot().generation
+			parentHash := ancestor.Point.Hash
+			sendForkHeader := func(n int) {
+				hash := testHashBytes(fmt.Sprintf("past-k-fork-%d", n))
+				header := mockHeader{
+					hash:        lcommon.NewBlake2b256(hash),
+					prevHash:    lcommon.NewBlake2b256(parentHash),
+					blockNumber: ancestor.BlockNumber + uint64(n),
+					slot:        ancestor.Point.Slot + uint64(n)*10,
+				}
+				parentHash = hash
+				point := ocommon.NewPoint(header.slot, hash)
+				f.sendChainsync(ChainsyncEvent{
+					Point: point,
+					Tip: ochainsync.Tip{
+						Point:       point,
+						BlockNumber: header.blockNumber,
+					},
+					BlockHeader: header,
+					BlockNumber: header.blockNumber,
+
+					HeaderCryptoVerificationGeneration: generation,
+				})
+			}
+
+			if reintersect {
+				f.sendChainsync(ChainsyncEvent{SessionReopened: true})
+			} else {
+				f.sendHeader(1, "")
+			}
+			f.sendChainsync(ChainsyncEvent{
+				Rollback: true,
+				Point:    ancestor.Point,
+				Tip:      f.competingTip(-3),
+			})
+			// The fork up to one block short of our length.
+			for n := 1; n < forkDepth; n++ {
+				sendForkHeader(n)
+			}
+			require.Equal(t, localTip, f.ls.chain.Tip())
+			f.requireNoResyncEvent(t)
+
+			// Equal length, then one block longer.
+			sendForkHeader(forkDepth)
+			sendForkHeader(forkDepth + 1)
+
+			e := testutil.RequireReceive(
+				t,
+				f.resyncCh,
+				testutil.AsyncWait,
+				"a longer fork past K must be refused",
+			)
+			assert.Equal(
+				t,
+				event.ChainsyncResyncReasonForkResolutionExceedsK,
+				e.Reason,
+			)
+			assert.Equal(t, localTip, f.ls.chain.Tip())
+		})
+	}
 }

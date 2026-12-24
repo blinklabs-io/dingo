@@ -361,6 +361,12 @@ Block application advances and publishes the ledger tip before it releases
 that serialization, and the peer, reconciliation and iterator rollbacks hold it
 while truncating, so none observes a committed block whose tip is unpublished.
 
+A peer's rollback moves that peer's candidate, not by itself the selected
+chain. When the peer's chain is no longer than the local one, a rollback to an
+earlier block of the local chain is ignored, including past the security
+parameter. The security parameter refuses the peer once its chain would
+otherwise be selected.
+
 The operation retains the blocks and journal data needed to undo the applied
 branch even when chain selection has already replaced the primary sequence.
 Reading the new primary chain at the old slots cannot reconstruct the old
