@@ -27,6 +27,12 @@ securityParam: 3
 maxLovelaceSupply: 6000000000000
 protocolParams:
   decentralisationParam: 0
+  # Ranking blocks are filled before endorser blocks, so the default body
+  # size would absorb all of txpump's load and no endorser block would ever
+  # be built. 2048 bytes holds a certificate or about six payment
+  # transactions, so a burst overflows it. maxTxSize may not exceed it.
+  maxBlockBodySize: 2048
+  maxTxSize: 2048
   protocolVersion:
     major: 10
     minor: 0
