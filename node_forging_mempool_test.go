@@ -71,10 +71,8 @@ func TestForgingAdapterCarriesFeeDensityDecode(t *testing.T) {
 	t.Parallel()
 	decoded := &conway.ConwayTransaction{}
 	source := &decodedMempoolSource{
-		orderedMempoolSource: orderedMempoolSource{
-			candidates: []mempool.MempoolTransaction{{Hash: "aa", Cbor: []byte{0x01}, Type: 6}},
-		},
-		decoded: decoded,
+		candidates: []mempool.MempoolTransaction{{Hash: "aa", Cbor: []byte{0x01}, Type: 6}},
+		decoded:    decoded,
 	}
 	txs := (&forgingMempoolAdapter{source: source}).Transactions()
 	require.Len(t, txs, 1)

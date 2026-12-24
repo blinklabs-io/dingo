@@ -1073,9 +1073,7 @@ func TestForgingMempoolAdapterUsesBorrowedCandidates(t *testing.T) {
 	t.Parallel()
 	bytes := []byte{0x82, 0x01}
 	source := testBorrowedMempoolTransactionSource{
-		testMempoolTransactionSource: testMempoolTransactionSource{
-			txs: []mempool.MempoolTransaction{{Hash: "public", Cbor: []byte{0xff}}},
-		},
+		txs:      []mempool.MempoolTransaction{{Hash: "public", Cbor: []byte{0xff}}},
 		borrowed: []mempool.MempoolTransaction{{Hash: "borrowed", Cbor: bytes}},
 	}
 	got := (&forgingMempoolAdapter{source: source}).Transactions()
