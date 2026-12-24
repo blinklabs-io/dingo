@@ -642,6 +642,21 @@ func (ls *LedgerState) validateForkCandidate(
 			ls.setValidationConsensus(txn, &candidate)
 		}
 		stageConsensus()
+		// Block application rejects a Byron block whose issuer or update
+		// rules fail against the PBFT state, which the rollback would leave
+		// the node holding: check the suffix against the state at the
+		// intersection first.
+		trackByronPBFT := batchContainsByronBlocks(blocks)
+		var byronPBFT byronPBFTState
+		if trackByronPBFT {
+			byronPBFT, err = ls.byronPBFTStateAtTip(ctx, runningTip)
+			if err != nil {
+				return fmt.Errorf(
+					"load fork validation Byron PBFT state: %w",
+					err,
+				)
+			}
+		}
 		for i, block := range blocks {
 			if block.SlotNumber() >= currentEpoch.StartSlot+
 				uint64(currentEpoch.LengthInSlots) {
@@ -681,6 +696,14 @@ func (ls *LedgerState) validateForkCandidate(
 				}
 			}
 			point := ocommon.NewPoint(block.SlotNumber(), block.Hash().Bytes())
+			if trackByronPBFT && block.Era().Id == byron.EraIdByron {
+				byronPBFT, err = ls.advanceByronPBFTState(
+					ctx, byronPBFT, block, true,
+				)
+				if err != nil {
+					return classifyByronPBFTApplyError(point, err, true)
+				}
+			}
 			var offsets *database.BlockIngestionResult
 			if len(block.Transactions()) > 0 {
 				indexer := database.NewBlockIndexer(point.Slot, point.Hash)

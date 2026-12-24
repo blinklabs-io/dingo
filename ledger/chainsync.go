@@ -3820,14 +3820,21 @@ func (ls *LedgerState) clearRollbackHistory() {
 	ls.rollbackCounts = nil
 }
 
-// rollbackOffersNoLongerChain reports whether a peer's rollback is one the
-// local chain should not follow: the target is a block on our primary chain
-// below the header tip, the node can apply the rollback within the security
-// parameter, and the peer advertises a tip whose block number is no higher
-// than ours. The advertised block number is trusted only in this direction;
-// a peer understating it keeps us on our own chain. A rollback the node
-// cannot cross keeps its own handling.
-func (ls *LedgerState) rollbackOffersNoLongerChain(
+// rollbackDeferredToForkResolution reports whether a peer's rollback must not
+// truncate the selected chain when it arrives: the target is a block on our
+// primary chain below the header tip, the node can apply the rollback within
+// the security parameter, and the rollback is shallow enough for the peer's
+// suffix to overtake our tip before the header mismatch limit resyncs the
+// connection.
+//
+// A rollback only says where the peer's cursor moved. Truncating on it would
+// expose the primary chain and the applied ledger to a suffix that has not
+// been fetched, let alone validated, and a peer advertising no longer a chain
+// offers nothing to switch to at all. The chain stays; headers the peer sends
+// that beat our tip resolve as forks through tryResolveFork, which switches
+// only after the candidate validates. A rollback the node cannot cross, or
+// one too deep for that path, keeps its own handling.
+func (ls *LedgerState) rollbackDeferredToForkResolution(
 	e ChainsyncEvent,
 	localTip ochainsync.Tip,
 ) bool {
@@ -3838,14 +3845,25 @@ func (ls *LedgerState) rollbackOffersNoLongerChain(
 	if len(e.Point.Hash) == 0 || e.Point.Slot >= localTip.Point.Slot {
 		return false
 	}
-	if peerTip.BlockNumber > localTip.BlockNumber {
-		return false
-	}
 	onChain, err := ls.historicalPointOnPrimaryChain(e.Point, localTip)
 	if err != nil || !onChain {
 		return false
 	}
-	return ls.rollbackIsAppliable(e.Point)
+	if !ls.rollbackIsAppliable(e.Point) {
+		return false
+	}
+	// A longer peer needs one header per block it forks below our tip, plus
+	// one, to overtake it, and each header that does not yet beat our tip
+	// counts as a mismatch.
+	target, err := ls.blockByHash(ls.lifecycleContext(), e.Point.Hash)
+	if err != nil || target.Number > localTip.BlockNumber {
+		return false
+	}
+	if peerTip.BlockNumber <= localTip.BlockNumber {
+		return true
+	}
+	return localTip.BlockNumber-target.Number+1 <
+		headerMismatchResyncThreshold
 }
 
 func (ls *LedgerState) handleEventChainsyncRollback(
@@ -3915,15 +3933,17 @@ func (ls *LedgerState) handleEventChainsyncRollback(
 	}
 
 	// Praos never shrinks the selected chain because a peer rolled back. A
-	// peer that rolls back to an ancestor on our chain while advertising a
-	// tip no longer than ours offers nothing better, so applying its rollback
-	// would drop a preferred block (a slot-battle winner) and let a header
-	// replayed for the losing block extend the shortened chain. Keep the
+	// peer that rolls back to an ancestor on our chain offers a chain only
+	// once its headers beat our tip, and applying its rollback first would
+	// drop a preferred block (a slot-battle winner), let a header replayed
+	// for the losing block extend the shortened chain, and leave the primary
+	// chain and applied ledger on a suffix that never validated. Keep the
 	// chain; headers the peer sends afterwards that do beat our tip are
-	// resolved as forks by tryResolveFork.
-	if ls.rollbackOffersNoLongerChain(e, localTip) {
+	// resolved as forks by tryResolveFork, which validates the candidate
+	// before it replaces anything.
+	if ls.rollbackDeferredToForkResolution(e, localTip) {
 		ls.config.Logger.Debug(
-			"ignoring rollback from peer whose tip is no longer than ours",
+			"deferring peer rollback to fork resolution, keeping local chain",
 			"component", "ledger",
 			"slot", e.Point.Slot,
 			"local_tip_slot", localTip.Point.Slot,

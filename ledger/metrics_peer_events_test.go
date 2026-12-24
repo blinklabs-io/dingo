@@ -33,12 +33,29 @@ func histogramSnapshot(t *testing.T, h prometheus.Histogram) *dto.Histogram {
 	return m.GetHistogram()
 }
 
+// deepestRollbackDepth is the shallowest rollback a peer advertising a longer
+// chain still gets applied, since a shallower one is left to fork resolution.
+const deepestRollbackDepth = headerMismatchResyncThreshold - 1
+
+// allowDeepRollbacks lifts the fixture's security parameter above the chain
+// length so a rollback of deepestRollbackDepth blocks is crossable.
+func (f *behindPeerFixture) allowDeepRollbacks(t *testing.T) {
+	t.Helper()
+	require.NoError(
+		t,
+		f.ls.config.ChainManager.SetLedger(
+			testSecurityParamLedger{securityParam: behindPeerChainLength + 5},
+		),
+	)
+}
+
 // An applied peer-driven rollback is observed with its depth in blocks; a
 // no-op rollback to the current tip is not counted.
 func TestPeerRollbackAppliedObservesDepth(t *testing.T) {
 	t.Parallel()
 
 	f := newBehindPeerFixture(t)
+	f.allowDeepRollbacks(t)
 	hist := f.ls.metrics.peerRollbackDepthBlocks
 
 	f.sendHeader(1, "")
@@ -51,13 +68,17 @@ func TestPeerRollbackAppliedObservesDepth(t *testing.T) {
 
 	f.sendChainsync(ChainsyncEvent{
 		Rollback: true,
-		Point:    f.pointAtDepth(2),
+		Point:    f.pointAtDepth(deepestRollbackDepth),
 		Tip:      f.peerTipAhead(),
 	})
-	require.Equal(t, f.pointAtDepth(2), f.ls.chain.Tip().Point)
+	require.Equal(
+		t,
+		f.pointAtDepth(deepestRollbackDepth),
+		f.ls.chain.Tip().Point,
+	)
 	snap := histogramSnapshot(t, hist)
 	require.Equal(t, uint64(1), snap.GetSampleCount())
-	require.Equal(t, float64(2), snap.GetSampleSum())
+	require.Equal(t, float64(deepestRollbackDepth), snap.GetSampleSum())
 }
 
 // rollbackHook runs fn once, when the handler logs that it is about to roll
@@ -84,6 +105,7 @@ func TestPeerRollbackDepthCountsBlocksRemovedUnderChainLock(t *testing.T) {
 	t.Parallel()
 
 	f := newBehindPeerFixture(t)
+	f.allowDeepRollbacks(t)
 	tip := f.blocks[len(f.blocks)-1]
 	hook := &rollbackHook{
 		Handler: f.ls.config.Logger.Handler(),
@@ -111,15 +133,19 @@ func TestPeerRollbackDepthCountsBlocksRemovedUnderChainLock(t *testing.T) {
 	})
 	f.sendChainsync(ChainsyncEvent{
 		Rollback: true,
-		Point:    f.pointAtDepth(2),
+		Point:    f.pointAtDepth(deepestRollbackDepth),
 		Tip:      f.peerTipAhead(),
 	})
 
 	require.True(t, hook.done)
 	snap := histogramSnapshot(t, f.ls.metrics.peerRollbackDepthBlocks)
-	require.Equal(t, f.pointAtDepth(2), f.ls.chain.Tip().Point)
+	require.Equal(
+		t,
+		f.pointAtDepth(deepestRollbackDepth),
+		f.ls.chain.Tip().Point,
+	)
 	require.Equal(t, uint64(1), snap.GetSampleCount())
-	require.Equal(t, float64(3), snap.GetSampleSum())
+	require.Equal(t, float64(deepestRollbackDepth+1), snap.GetSampleSum())
 }
 
 // A rollback the node refuses (here: past K from a divergent peer) applies
