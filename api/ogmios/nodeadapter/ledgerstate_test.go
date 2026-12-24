@@ -82,27 +82,6 @@ func (v *ogmiosTestView) closes() int {
 	return v.closed
 }
 
-// failingQueryView answers no query.
-type failingQueryView struct{ closed int }
-
-func (v *failingQueryView) Query(context.Context, any, uint16) (any, error) {
-	return nil, errors.New("view broke")
-}
-
-func (v *failingQueryView) Close() { v.closed++ }
-
-type failingQueryBackend struct {
-	*ogmiosTestBackend
-	view *failingQueryView
-}
-
-func (b *failingQueryBackend) AcquireQueryView(
-	context.Context,
-	ledger.QueryPoint,
-) (ogmiosQueryView, error) {
-	return b.view, nil
-}
-
 func ogmiosQueryName(query any) string {
 	switch q := query.(type) {
 	case *olocalstatequery.ChainPointQuery:
@@ -193,6 +172,17 @@ func (b *ogmiosTestBackend) AcquireQueryView(
 	view := b.newView()
 	b.views = append(b.views, view)
 	return view, nil
+}
+
+func (b *ogmiosTestBackend) AcquireTipQueryView(
+	ctx context.Context,
+) (ogmiosQueryView, ledger.QueryPoint, error) {
+	view, err := b.AcquireQueryView(ctx, ledger.QueryPoint{})
+	if err != nil {
+		return nil, ledger.QueryPoint{}, err
+	}
+	at, err := viewTipPoint(ctx, view)
+	return view, at, err
 }
 
 func (b *ogmiosTestBackend) PinAcquiredPoint(slot uint64) func() {
@@ -295,7 +285,9 @@ func bytesOf(t *testing.T, hexText string) []byte {
 	return out
 }
 
-func TestOgmiosLedgerStateAcquireAtTheTipOpensLiveAndPinsWhatItFroze(
+// A query at the tip opens one view. The tip that view froze is the state's
+// point.
+func TestOgmiosLedgerStateAcquireAtTheTipOpensOneViewAndPinsWhatItFroze(
 	t *testing.T,
 ) {
 	t.Parallel()
@@ -305,67 +297,17 @@ func TestOgmiosLedgerStateAcquireAtTheTipOpensLiveAndPinsWhatItFroze(
 
 	state, err := states.Acquire(t.Context(), nil)
 	require.NoError(t, err)
-	defer state.Close()
 	require.Equal(t, []uint64{42}, backend.pinned)
-	require.Equal(t, []ledger.QueryPoint{
-		{},
-		{Slot: 42, Hash: bytesOf(t, ogmiosTestHash)},
-	}, backend.opened, "opens at the live tip, then again at what it froze")
-	require.Equal(t, 1, backend.view(0).closes(), "the first view is closed")
+	require.Equal(t, []ledger.QueryPoint{{}}, backend.opened)
 
 	point, err := state.Point(t.Context())
 	require.NoError(t, err)
 	require.Equal(t, ogmios.ChainPoint{Slot: 42, ID: ogmiosTestHash}, point)
-}
 
-// forkedTipBackend has lost the block at slot lost, as after a slot battle.
-type forkedTipBackend struct {
-	*ogmiosTestBackend
-	lost uint64
-}
-
-func (b *forkedTipBackend) AcquireQueryView(
-	ctx context.Context,
-	at ledger.QueryPoint,
-) (ogmiosQueryView, error) {
-	if at.Slot == b.lost {
-		return nil, ledger.ErrPointNotOnChain
-	}
-	return b.ogmiosTestBackend.AcquireQueryView(ctx, at)
-}
-
-// A tip that a rollback takes before it is pinned is not a point the caller
-// asked for, so the state is acquired at the tip that replaced it.
-func TestOgmiosLedgerStateAcquireAtTheTipFollowsARollback(t *testing.T) {
-	t.Parallel()
-	hash := bytesOf(t, ogmiosTestHash)
-	tips := []ocommon.Point{
-		ocommon.NewPoint(42, hash), // read before the rollback
-		ocommon.NewPoint(43, hash),
-		ocommon.NewPoint(43, hash), // the view at the pinned point
-	}
-	backend := newOgmiosTestBackend(nil)
-	backend.newView = func() *ogmiosTestView {
-		tip := tips[0]
-		tips = tips[1:]
-		return &ogmiosTestView{replies: map[string]any{"point": tip}}
-	}
-	states := ogmiosLedgerStates{
-		backend: &forkedTipBackend{ogmiosTestBackend: backend, lost: 42},
-	}
-
-	state, err := states.Acquire(t.Context(), nil)
-	require.NoError(t, err)
-	point, err := state.Point(t.Context())
-	require.NoError(t, err)
-	require.Equal(t, ogmios.ChainPoint{Slot: 43, ID: ogmiosTestHash}, point)
 	state.Close()
 	pinned, released := backend.pins()
-	require.Equal(t, 2, pinned)
-	require.Equal(t, 2, released, "the pin of the lost tip is released too")
-	for i := range 3 {
-		require.Equal(t, 1, backend.view(i).closes(), "view %d", i)
-	}
+	require.Equal(t, pinned, released)
+	require.Equal(t, 1, backend.view(0).closes())
 }
 
 func TestOgmiosLedgerStateAcquireFailuresAreMappedAndUnpinned(t *testing.T) {
@@ -709,19 +651,14 @@ func TestOgmiosLedgerStateAtAnEmptyChainIsNotPinned(t *testing.T) {
 	require.Empty(t, backend.pinned)
 }
 
-// A view that cannot say where the tip is leaves nothing to reopen at, so the
-// acquisition fails rather than answering later from whatever the tip is then.
-func TestOgmiosLedgerStateAtTheTipFailsWhenTheTipIsUnreadable(t *testing.T) {
+// A failed acquire at the tip leaves nothing behind that holds pruning back.
+func TestOgmiosLedgerStateFailedAcquireAtTheTipIsNotPinned(t *testing.T) {
 	t.Parallel()
-	view := &failingQueryView{}
-	backend := &failingQueryBackend{
-		ogmiosTestBackend: newOgmiosTestBackend(nil), view: view,
-	}
+	backend := newOgmiosTestBackend(nil)
+	backend.failWith = errors.New("disk")
 	_, err := ogmiosLedgerStates{backend: backend}.Acquire(t.Context(), nil)
-	require.ErrorContains(t, err, "view broke")
-	require.Equal(t, 1, view.closed, "the view is closed")
-	pinned, released := backend.pins()
-	require.Equal(t, pinned, released)
+	require.EqualError(t, err, "disk")
+	require.Empty(t, backend.pinned)
 }
 
 // A lifetime timer that fires after its view was replaced belongs to the old

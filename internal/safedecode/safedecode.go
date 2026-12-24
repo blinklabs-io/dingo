@@ -30,6 +30,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	gdijkstra "github.com/blinklabs-io/gouroboros/ledger/dijkstra"
+	fxcbor "github.com/fxamacker/cbor/v2"
 )
 
 // ErrDecodePanic wraps every panic recovered by this package. A caller that
@@ -163,13 +164,11 @@ func Transaction(txType uint, txCbor []byte) (ledger.Transaction, error) {
 // transaction's CBOR is that input.
 func DijkstraBlockTransaction(txCbor []byte) (lcommon.Transaction, error) {
 	return Guard(func() (lcommon.Transaction, error) {
-		var item cbor.RawMessage
-		consumed, err := cbor.Decode(txCbor, &item)
-		if err != nil {
+		if err := cbor.ValidateExact(txCbor); err != nil {
+			if _, ok := errors.AsType[*fxcbor.ExtraneousDataError](err); ok {
+				return nil, ErrTrailingData
+			}
 			return nil, err
-		}
-		if consumed != len(txCbor) {
-			return nil, ErrTrailingData
 		}
 		if err := RejectOversizedRationals(txCbor, Word64Bytes); err != nil {
 			return nil, err
