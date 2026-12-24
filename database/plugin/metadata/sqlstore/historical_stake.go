@@ -145,7 +145,7 @@ func (s *Store) historicalRewardsAtBoundary(
 		for _, key := range keys[start:end] {
 			batchSelected[key] = struct{}{}
 		}
-		batch, err := historicalRewardsBatch(
+		batch, err := s.historicalRewardsBatch(
 			ctx,
 			db,
 			slot,
@@ -177,7 +177,7 @@ func (s *Store) historicalRewardsAtBoundary(
 // historicalRewardsBatch evaluates future reward credits in Go. Amounts are
 // persisted as decimal text and can exceed a signed SQL integer; keeping the
 // ordering logic here avoids lossy CAST/SUM arithmetic in SQLite.
-func historicalRewardsBatch(
+func (s *Store) historicalRewardsBatch(
 	ctx context.Context,
 	db queryer,
 	slot uint64,
@@ -193,6 +193,10 @@ func historicalRewardsBatch(
 	deltaPredicate, deltaPredicateArgs := historicalRewardCredentialPredicateFor(
 		selected,
 		"d",
+	)
+	outputPredicate, outputPredicateArgs := historicalRewardCredentialPredicateFor(
+		selected,
+		"rao",
 	)
 	rows, err := db.QueryContext(
 		ctx,
@@ -357,6 +361,33 @@ func historicalRewardsBatch(
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err
+	}
+	// Credits of folded outputs whose journal row was omitted count as the
+	// journal row would have: at the round's boundary slot, ahead of any
+	// withdrawal at that slot.
+	threshold := slot
+	if boundarySlot > 0 {
+		threshold = boundarySlot
+	}
+	unjournaled, err := s.unjournaledRewardCreditsAfter(
+		ctx, db, threshold, outputPredicate, outputPredicateArgs,
+	)
+	if err != nil {
+		return nil, err
+	}
+	for _, credit := range unjournaled {
+		ref := historicalRewardKey{tag: credit.tag, key: string(credit.key)}
+		if ^uint64(0)-total[ref] < credit.amount {
+			return nil, errors.New("historical reward credit overflow")
+		}
+		total[ref] += credit.amount
+		withdrawal, hasWithdrawal := withdrawals[ref]
+		if hasWithdrawal && int64(credit.slot) <= withdrawal.slot { //nolint:gosec // read back from an int64 column
+			if ^uint64(0)-beforeWithdrawal[ref] < credit.amount {
+				return nil, errors.New("historical reward credit overflow")
+			}
+			beforeWithdrawal[ref] += credit.amount
+		}
 	}
 
 	ret := make(map[historicalRewardKey]uint64, len(base)+len(total))

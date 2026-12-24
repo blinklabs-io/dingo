@@ -2852,8 +2852,10 @@ type MetadataStore interface {
 	// held. Pool and DRep come from the live row when it was last written at
 	// or before slot, otherwise from the derivation RestoreAccountStateAtSlot
 	// applies on rollback. Reward is the balance reconstructed from the
-	// account_reward_delta journal, including credits of a pending reward
-	// round applied at or before slot.
+	// account_reward_delta journal and the folded reward_account_output rows
+	// of credited rounds at or above the journal watermark, which have no
+	// journal row, including credits of a pending reward round applied at or
+	// before slot.
 	GetAccountsByCredentialAtSlot(
 		[]models.StakeCredentialRef, // stakeCredentials
 		uint64, // slot
@@ -2904,9 +2906,13 @@ type MetadataStore interface {
 
 	// AddAccountRewardsByCredential applies a batch of credits with exactly
 	// the effect of calling AddAccountRewardByCredential for each in order:
-	// a credit whose journal row already exists is skipped, every other
-	// credit is journaled and added to its account's reward balance, and the
-	// credited credentials' reward_live_stake rows are refreshed. It fails
+	// a credit whose journal row already exists is skipped, a repeated credit
+	// counts once, every other credit is journaled and added to its account's
+	// reward balance, and the credited credentials' reward_live_stake rows
+	// are refreshed. A credit whose FoldedRoundEpoch is at or above the
+	// store's journal watermark (models.RewardCreditJournalWatermarkKey) is
+	// added without a journal row: its folded reward_account_output row is
+	// its record. It fails
 	// with models.ErrAccountNotFound before writing anything when a credited
 	// account is missing or inactive.
 	AddAccountRewardsByCredential(
