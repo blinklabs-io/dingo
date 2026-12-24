@@ -139,8 +139,8 @@ func decodeLeiosEndorserBlock(
 // decoder depends on o.config.NetworkMagic and the block type, and which
 // additionally warms header.Hash(). Leios networking runs on every network
 // that reaches Dijkstra, not only on Musashi, so there the identical header
-// bytes would be decoded by two different decoders under one key and either path could be served the
-// other's value.
+// bytes would be decoded by two different decoders under one key and either
+// path could be served the other's value.
 func decodeLeiosAnnouncementHeader(
 	raw []byte,
 ) (*gdijkstra.DijkstraBlockHeader, error) {
