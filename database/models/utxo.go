@@ -554,9 +554,9 @@ type UtxoHistoryQuery struct {
 	ExactAddressIndexed bool
 	// AssetPath is the access path of a FilterByAsset read with
 	// MatchAllAddresses. When it is unset the store chooses one by counting
-	// the asset's holdings that satisfy the other filters, and records the
-	// choice here, so a caller paging with the same query keeps one path
-	// and counts once. A caller that changes any field other than After and
+	// the asset's holdings, spent ones included, unless the query names a
+	// transaction, and records the choice here, so a caller paging with the
+	// same query keeps one path and counts once. A caller that changes any field other than After and
 	// Limit resets it.
 	AssetPath UtxoHistoryAssetPath
 }

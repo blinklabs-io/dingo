@@ -180,8 +180,7 @@ func TestUtxoHistoryCreatedWindowDoesNotMakeDenseAssetRare(t *testing.T) {
 }
 
 // seedSparseLiveAsset adds asset 4 (policy p4) held by outputs 1 through
-// holders, every one spent except output live, so its holdings exceed
-// historyAssetHoldingsBound while only one holding is live.
+// holders, every one spent except output live.
 func seedSparseLiveAsset(t *testing.T, store *Store, holders, live int) {
 	t.Helper()
 	for _, statement := range []string{
@@ -209,62 +208,145 @@ WHERE i <> %d AND i NOT IN (SELECT utxo_id FROM utxo_spend)`,
 	require.NoError(t, store.refreshReadPool(t.Context()))
 }
 
-// An asset with more holdings than historyAssetHoldingsBound but one live
-// holder is a rare match for an unspent read: the creation order would visit
-// every output to reach it, so the read starts from the holdings. The same
-// asset read over every status is dense and pages in creation order.
-func TestUtxoHistorySparseLiveAssetDrivesFromHoldings(t *testing.T) {
+// The holdings path reads every holding of the asset, live or spent, on every
+// page, so the bound is on the asset's total holdings and not on the ones
+// that satisfy the status filter. An asset with one holding more than
+// historyAssetHoldingsBound pages in creation order whatever the status, even
+// when a single holding is live, and an asset with exactly the bound reads
+// its holdings first for every status.
+func TestUtxoHistoryAssetPathBoundCountsSpentHoldings(t *testing.T) {
 	t.Parallel()
 	skipPlanTestUnderRace(t)
-	holders := historyAssetHoldingsBound + 1808
-	live := holders/2 + 1
-	store, recorder := newRecordingSQLiteStore(t)
-	seedHistoryAssetUtxos(t, store, historyAssetUtxos, true)
-	seedSparseLiveAsset(t, store, holders, live)
 	utxoStatement := regexp.MustCompile(`\bFROM utxo\b`)
 	for _, tc := range []struct {
-		label  string
-		status models.UtxoHistoryStatus
-		sparse bool
-		rows   int
+		label   string
+		holders int
+		want    models.UtxoHistoryAssetPath
 	}{
-		{"unspent", models.UtxoHistoryStatusUnspent, true, 1},
-		{"spent", models.UtxoHistoryStatusSpent, false, holders - 1},
-		{"all", models.UtxoHistoryStatusAll, false, holders},
+		{
+			"at the bound", historyAssetHoldingsBound,
+			models.UtxoHistoryAssetPathHoldings,
+		},
+		{
+			"past the bound", historyAssetHoldingsBound + 1,
+			models.UtxoHistoryAssetPathCreationOrder,
+		},
 	} {
-		query := models.UtxoHistoryQuery{
-			MatchAllAddresses: true,
-			FilterByAsset:     true,
-			AssetPolicyID:     []byte("p4"),
-			Status:            tc.status,
-			Limit:             holders + 1,
-		}
-		mark := len(recorder.snapshot())
-		rows, err := store.GetUtxosWithHistory(&query, nil)
-		require.NoError(t, err)
-		require.Len(t, rows, tc.rows, tc.label)
-		var statement string
-		for _, recorded := range recorder.snapshot()[mark:] {
-			if utxoStatement.MatchString(recorded) &&
-				strings.Contains(recorded, "created_transaction") {
-				statement = recorded
+		t.Run(tc.label, func(t *testing.T) {
+			t.Parallel()
+			live := tc.holders/2 + 1
+			store, recorder := newRecordingSQLiteStore(t)
+			seedHistoryAssetUtxos(t, store, historyAssetUtxos, true)
+			seedSparseLiveAsset(t, store, tc.holders, live)
+			for _, tcStatus := range []struct {
+				label  string
+				status models.UtxoHistoryStatus
+				rows   int
+			}{
+				{"unspent", models.UtxoHistoryStatusUnspent, 1},
+				{"spent", models.UtxoHistoryStatusSpent, tc.holders - 1},
+				{"all", models.UtxoHistoryStatusAll, tc.holders},
+			} {
+				query := models.UtxoHistoryQuery{
+					MatchAllAddresses: true,
+					FilterByAsset:     true,
+					AssetPolicyID:     []byte("p4"),
+					Status:            tcStatus.status,
+					Limit:             tc.holders + 1,
+				}
+				mark := len(recorder.snapshot())
+				rows, err := store.GetUtxosWithHistory(&query, nil)
+				require.NoError(t, err)
+				require.Len(t, rows, tcStatus.rows, tcStatus.label)
+				require.Equal(t, tc.want, query.AssetPath,
+					"%s: wrong access path", tcStatus.label)
+				var statement string
+				for _, recorded := range recorder.snapshot()[mark:] {
+					if utxoStatement.MatchString(recorded) &&
+						strings.Contains(recorded, "created_transaction") {
+						statement = recorded
+					}
+				}
+				require.NotEmpty(t, statement, tcStatus.label)
+				args := make([]any, strings.Count(statement, "?"))
+				for i := range args {
+					args[i] = []byte("p4")
+				}
+				plan := queryPlan(t, store.writeDB, statement, args...)
+				if tc.want == models.UtxoHistoryAssetPathHoldings {
+					require.Contains(t, plan, "idx_asset_holding_asset_id",
+						"%s must start from the asset's holdings.\nplan: %s",
+						tcStatus.label, plan)
+					require.NotContains(t, plan, "idx_utxo_created_position",
+						"%s walks the creation order.\nplan: %s",
+						tcStatus.label, plan)
+				} else {
+					require.Contains(t, plan, "idx_utxo_created_position",
+						"%s must read the creation order.\nplan: %s",
+						tcStatus.label, plan)
+					require.NotContains(t, plan, "LIST SUBQUERY",
+						"%s reads every holding of the asset.\nplan: %s",
+						tcStatus.label, plan)
+				}
 			}
-		}
-		require.NotEmpty(t, statement, tc.label)
-		args := make([]any, strings.Count(statement, "?"))
-		for i := range args {
-			args[i] = []byte("p4")
-		}
-		plan := queryPlan(t, store.writeDB, statement, args...)
-		if tc.sparse {
-			require.Contains(t, plan, "idx_asset_holding_asset_id",
-				"%s must start from the asset's holdings.\nplan: %s",
-				tc.label, plan)
-			require.NotContains(t, plan, "idx_utxo_created_position",
-				"%s walks the creation order.\nplan: %s", tc.label, plan)
-		} else {
-			require.Contains(t, plan, "idx_utxo_created_position",
-				"%s must read the creation order.\nplan: %s", tc.label, plan)
+		})
+	}
+}
+
+// A query pinned to one transaction reads through the transaction index and
+// tests the asset on that transaction's outputs, whatever the asset's holdings
+// are, so the store neither counts the asset's holdings nor reads them first.
+func TestUtxoHistoryTransactionQualifiedAssetReadSkipsHoldings(t *testing.T) {
+	t.Parallel()
+	skipPlanTestUnderRace(t)
+	store, recorder := newRecordingSQLiteStore(t)
+	seedHistoryAssetUtxos(t, store, historyAssetUtxos, true)
+	// Output 7 holds asset 1 (policy p1, rare) and asset 3 (policy p2,
+	// common).
+	var hash []byte
+	require.NoError(t, store.writeDB.QueryRow(
+		`SELECT hash FROM "transaction" WHERE id = 7`,
+	).Scan(&hash))
+	utxoStatement := regexp.MustCompile(`\bFROM utxo\b`)
+	zero := uint32(0)
+	for _, policy := range []string{"p1", "p2"} {
+		for label, outputIndex := range map[string]*uint32{
+			"transaction": nil, "transaction and output": &zero,
+		} {
+			label = policy + " " + label
+			query := models.UtxoHistoryQuery{
+				MatchAllAddresses: true,
+				FilterByAsset:     true,
+				AssetPolicyID:     []byte(policy),
+				TransactionID:     hash,
+				OutputIndex:       outputIndex,
+				Status:            models.UtxoHistoryStatusUnspent,
+				Limit:             512,
+			}
+			mark := len(recorder.snapshot())
+			rows, err := store.GetUtxosWithHistory(&query, nil)
+			require.NoError(t, err, label)
+			require.Len(t, rows, 1, label)
+			require.Equal(t, hash, rows[0].TxId, label)
+			require.Equal(t, models.UtxoHistoryAssetPathCreationOrder,
+				query.AssetPath, label)
+			var statement string
+			for _, recorded := range recorder.snapshot()[mark:] {
+				require.NotContains(t, recorded, "AS bounded",
+					"%s counts the asset's holdings.", label)
+				if utxoStatement.MatchString(recorded) &&
+					strings.Contains(recorded, "created_transaction") {
+					statement = recorded
+				}
+			}
+			require.NotEmpty(t, statement, label)
+			args := make([]any, strings.Count(statement, "?"))
+			for i := range args {
+				args[i] = []byte(policy)
+			}
+			plan := queryPlan(t, store.writeDB, statement, args...)
+			require.NotContains(t, plan, "LIST SUBQUERY",
+				"%s reads every holding of the asset.\nplan: %s", label, plan)
 		}
 	}
 }

@@ -2220,27 +2220,24 @@ func appendUtxoAnyAssetPredicate(
 const utxoHoldsAnyAssetPredicate = " AND EXISTS (SELECT 1 FROM asset_holding h " +
 	"WHERE h.utxo_id = utxo.id)"
 
-// historyAssetHoldingsBound is the most holdings of an asset that satisfy a
-// history query's status filter for the page to read them all.
-// Holdings carry no creation position, so resolving them first reads and
-// sorts every matching one on every page whatever the cursor, and Kupo pages
-// 512 rows at a time. Up to this bound that costs a constant per page; past
-// it the matches are dense enough that the creation order reaches a page's
-// rows after a few probes, and a cursor starts that walk where the previous
-// page ended.
+// historyAssetHoldingsBound is the most holdings an asset may have, spent
+// ones included, for a history page to read them all.
+// Holdings carry no creation position, so resolving them first reads every
+// holding of the asset, live or spent, and sorts the matching ones on every
+// page whatever the cursor and the status filter. Up to this bound that is a
+// small constant per page; past it the creation order is the access path,
+// where a cursor starts the walk where the previous page ended.
 const historyAssetHoldingsBound = 8192
 
-// assetHoldingsWithin reports whether the holdings of the asset_identity rows
-// that identityFilter (a condition on alias i, bound to identityArgs) admits,
-// restricted to outputs satisfying outputFilter (a condition on utxo and the
-// spend alias s, with no bound arguments), number at most bound. It reads at most
-// bound+1 matching holdings.
+// assetHoldingsWithin reports whether the asset_identity rows that
+// identityFilter (a condition on alias i, bound to identityArgs) admits have
+// at most bound holdings in total, whatever the state of the outputs holding
+// them. It reads at most bound+1 index entries of idx_asset_holding_asset_id.
 func (s *Store) assetHoldingsWithin(
 	ctx context.Context,
 	db queryer,
 	identityFilter string,
 	identityArgs []any,
-	outputFilter string,
 	bound int,
 ) (bool, error) {
 	var holdings int
@@ -2248,10 +2245,9 @@ func (s *Store) assetHoldingsWithin(
 		ctx,
 		s.dialect.Rebind(
 			"SELECT COUNT(*) FROM (SELECT 1 FROM asset_holding h "+
-				"JOIN utxo ON utxo.id = h.utxo_id"+utxoSpendJoin+
-				" WHERE h.asset_id IN (SELECT i.id FROM asset_identity i "+
-				"WHERE "+identityFilter+") AND "+outputFilter+
-				" LIMIT "+strconv.Itoa(bound+1)+") AS bounded",
+				"WHERE h.asset_id IN (SELECT i.id FROM asset_identity i "+
+				"WHERE "+identityFilter+") LIMIT "+
+				strconv.Itoa(bound+1)+") AS bounded",
 		),
 		identityArgs...,
 	).Scan(&holdings)
@@ -2663,26 +2659,12 @@ func (s *Store) GetUtxosWithHistory(
 		}
 	}
 
-	// The status also restricts the count that chooses the asset access
-	// path, so it is built once.
-	statusFilter := ""
 	switch query.Status {
 	case models.UtxoHistoryStatusAll:
 	case models.UtxoHistoryStatusUnspent:
-		statusFilter = " AND " + liveJoined
+		predicate += " AND " + liveJoined
 	case models.UtxoHistoryStatusSpent:
-		statusFilter = " AND s.slot IS NOT NULL"
-	}
-	predicate += statusFilter
-	createdFilter := ""
-	createdArgs := []any{}
-	if query.CreatedAfter != nil {
-		createdFilter += " AND " + createdSlotExpr + " >= ?"
-		createdArgs = append(createdArgs, *query.CreatedAfter)
-	}
-	if query.CreatedBefore != nil {
-		createdFilter += " AND " + createdSlotExpr + " <= ?"
-		createdArgs = append(createdArgs, *query.CreatedBefore)
+		predicate += " AND s.slot IS NOT NULL"
 	}
 	if query.FilterByAsset {
 		if len(query.AssetPolicyID) == 0 {
@@ -2700,23 +2682,21 @@ func (s *Store) GetUtxosWithHistory(
 		args = append(args, identityArgs...)
 		if query.MatchAllAddresses &&
 			query.AssetPath == models.UtxoHistoryAssetPathUnset {
-			// The holdings path reads every holding of the asset whatever
-			// the creation bounds, while the creation order seeks them in
-			// idx_utxo_created_position, so they stay out of the count. The
-			// remaining filters only narrow the rows further, so leaving
-			// them out can overstate the count but never change which
-			// rows the page returns.
-			rare, err := s.assetHoldingsWithin(
-				ctx, db, identityFilter, identityArgs,
-				"1 = 1"+statusFilter,
-				historyAssetHoldingsBound,
-			)
-			if err != nil {
-				return nil, err
-			}
+			// A query pinned to one transaction reads through the
+			// transaction index and tests the asset on the few outputs it
+			// finds, so counting the asset's holdings would only add a read.
 			query.AssetPath = models.UtxoHistoryAssetPathCreationOrder
-			if rare {
-				query.AssetPath = models.UtxoHistoryAssetPathHoldings
+			if len(query.TransactionID) == 0 {
+				rare, err := s.assetHoldingsWithin(
+					ctx, db, identityFilter, identityArgs,
+					historyAssetHoldingsBound,
+				)
+				if err != nil {
+					return nil, err
+				}
+				if rare {
+					query.AssetPath = models.UtxoHistoryAssetPathHoldings
+				}
 			}
 		}
 		if query.MatchAllAddresses &&
@@ -2753,8 +2733,14 @@ func (s *Store) GetUtxosWithHistory(
  )`
 		args = append(args, strconv.FormatUint(*query.MetadataLabel, 10))
 	}
-	predicate += createdFilter
-	args = append(args, createdArgs...)
+	if query.CreatedAfter != nil {
+		predicate += " AND " + createdSlotExpr + " >= ?"
+		args = append(args, *query.CreatedAfter)
+	}
+	if query.CreatedBefore != nil {
+		predicate += " AND " + createdSlotExpr + " <= ?"
+		args = append(args, *query.CreatedBefore)
+	}
 	if query.SpentAfter != nil || query.SpentBefore != nil {
 		// A live output has no spend row and must not match an inclusive
 		// spent bound at slot zero.
