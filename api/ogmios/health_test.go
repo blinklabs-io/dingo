@@ -24,7 +24,9 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/blinklabs-io/dingo/internal/apilistener"
@@ -593,26 +595,37 @@ func TestHealthWritesKeysInOgmiosOrder(t *testing.T) {
 	}
 }
 
-// tipCountingChain reports each call of Tip, which a watcher makes first.
+// tipCountingChain counts calls of Tip, which a watcher makes first, and
+// parks each call until its context ends, so a watcher cannot go on to call
+// Tip again while the test holds it there.
 type tipCountingChain struct {
 	*fakeChain
-	tips chan struct{}
+	calls atomic.Int64
+	// first closes when Tip is first called.
+	first     chan struct{}
+	firstOnce sync.Once
+}
+
+func newTipCountingChain() *tipCountingChain {
+	return &tipCountingChain{
+		fakeChain: &fakeChain{
+			tip:   ChainTip{Slot: 10, ID: hashA, Height: 100},
+			known: map[ChainPoint]struct{}{{Slot: 10, ID: hashA}: {}},
+		},
+		first: make(chan struct{}),
+	}
 }
 
 func (c *tipCountingChain) Tip(ctx context.Context) ChainTip {
-	c.tips <- struct{}{}
+	c.calls.Add(1)
+	c.firstOnce.Do(func() { close(c.first) })
+	<-ctx.Done()
 	return c.fakeChain.Tip(ctx)
 }
 
 func TestHealthWatcherIsNotStartedByARejectedStart(t *testing.T) {
 	t.Parallel()
-	chain := &tipCountingChain{
-		fakeChain: &fakeChain{
-			tip:   ChainTip{Slot: 10, ID: hashA, Height: 100},
-			known: map[ChainPoint]struct{}{{Slot: 10, ID: hashA}: {}},
-		},
-		tips: make(chan struct{}, 4),
-	}
+	chain := newTipCountingChain()
 	h := newTestHealth(&fakeLedger{}, &testClock{})
 	h.chain = chain
 	server, _ := startHealthServer(t, h)
@@ -621,10 +634,40 @@ func TestHealthWatcherIsNotStartedByARejectedStart(t *testing.T) {
 		defer cancel()
 		require.NoError(t, server.Stop(ctx))
 	}()
-	testutil.RequireReceive(t, chain.tips, testutil.AsyncWait, "first watcher")
+	// The first watcher is parked inside its first Tip call, so it cannot
+	// call Tip again.
+	testutil.RequireReceive(t, chain.first, testutil.AsyncWait, "first watcher")
+	require.Equal(t, int64(1), chain.calls.Load())
 
-	require.Error(t, server.Start(t.Context()))
-	testutil.RequireNoReceive(
-		t, chain.tips, 100*time.Millisecond, "watcher of a rejected Start",
-	)
+	// A goroutine started in the bubble that Start spawns is waited for by
+	// synctest.Wait once it blocks on its context, so a watcher started by
+	// the rejected Start has called Tip by the time Wait returns.
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		require.Error(t, server.Start(ctx))
+		synctest.Wait()
+		require.Equal(
+			t, int64(1), chain.calls.Load(),
+			"a rejected Start started a health watcher",
+		)
+	})
+}
+
+func TestHealthWatchStopsOnCancelledContextAfterRepeatedTips(t *testing.T) {
+	t.Parallel()
+	chain := newTipCountingChain()
+	h := newTestHealth(&fakeLedger{}, &testClock{})
+	h.chain = chain
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 8 {
+			h.follow(ctx)
+		}
+	}()
+	testutil.RequireReceive(t, done, testutil.AsyncWait, "follow retries")
+	require.Equal(t, int64(8), chain.calls.Load())
 }
