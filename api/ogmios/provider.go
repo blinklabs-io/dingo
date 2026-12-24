@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
-	"slices"
 	"strconv"
 
 	"github.com/blinklabs-io/dingo/internal/apiconfig"
@@ -186,9 +185,6 @@ func newSessionFactory(
 			},
 			admit:    sync.admit,
 			finished: sync.finished,
-			websocketOnly: append(
-				slices.Clone(chainSyncMethods), ledgerStateHeldMethods...,
-			),
 		}
 	}
 }
