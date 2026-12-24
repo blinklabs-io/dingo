@@ -90,12 +90,20 @@ func RewardAccountCredentialPrefix(
 	tag uint8,
 	key []byte,
 ) []byte {
-	return appendLenPrefixed(append(RewardAccountOutputPrefix(epoch), tag), key)
+	b := make([]byte, 0, 12+len(key))
+	b = append(b, RewardDerivedTag)
+	b = binary.BigEndian.AppendUint64(b, epoch)
+	b = append(b, RewardAccountOutputKind, tag)
+	return appendLenPrefixed(b, key)
 }
 
 // RewardAccountOutputKey keys one account output of epoch.
 func RewardAccountOutputKey(k RewardOutputKey) []byte {
-	b := RewardAccountCredentialPrefix(k.Epoch, k.Tag, k.Key)
+	b := make([]byte, 0, 14+len(k.Key)+len(k.Pool)+len(k.Type))
+	b = append(b, RewardDerivedTag)
+	b = binary.BigEndian.AppendUint64(b, k.Epoch)
+	b = append(b, RewardAccountOutputKind, k.Tag)
+	b = appendLenPrefixed(b, k.Key)
 	b = appendLenPrefixed(b, k.Pool)
 	return appendLenPrefixed(b, []byte(k.Type))
 }
