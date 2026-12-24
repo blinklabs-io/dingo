@@ -333,9 +333,10 @@ services:
       # Block production credentials (pool 1)
       # run-tests.sh sets this to false when the network is Dijkstra at slot 0 unless
       # DEVNET_FORCE_DINGO_BLOCK_PRODUCER=true. Dingo forges the 10-field Praos header
-      # body there (the 12-field Leios prototype body is rejected by cardano-node 11.2.0),
-      # so header decoding is compatible. That does not establish chain agreement:
-      # the PV12 soak with Dingo forging has shown fork failures.
+      # body there; cardano-node 11.2.0 rejects the 12-field Leios prototype body, and
+      # its Dijkstra formats differ from 11.3.0, which the Leios reference profile
+      # (cardano-leios-reference) runs. Header compatibility does not establish chain
+      # agreement: the PV12 soak with Dingo forging has shown fork failures.
       CARDANO_BLOCK_PRODUCER: "${DEVNET_DINGO_BLOCK_PRODUCER:-true}"
       CARDANO_SHELLEY_VRF_KEY: /configs/keys/vrf.skey
       CARDANO_SHELLEY_KES_KEY: /configs/keys/kes.skey
@@ -527,6 +528,67 @@ services:
       retries: 30
       start_period: 10s
 
+  # Reference node for the combined Dijkstra and Leios fork scenario
+  # (run-tests.sh --leios --conformance). It runs the stock cardano-node
+  # 11.3.0 image, which supports Dijkstra and Linear Leios behind
+  # ExperimentalHardForksEnabled and ExperimentalProtocolsEnabled, both of
+  # which the Leios configurator sets in the generated config. It forges
+  # nothing: it follows the Dingo producers and so validates every block
+  # they forge, including the ones that announce and certify endorser blocks.
+  cardano-leios-reference:
+    image: ${DEVNET_LEIOS_REFERENCE_IMAGE:-ghcr.io/intersectmbo/cardano-node:11.3.0@sha256:254add84f31c550de17991d0ce9d797f0d1b59468fac763b6fcdc4a334841964}
+    profiles: ["leios-reference"]
+    depends_on:
+      configurator-dingo:
+        condition: service_completed_successfully
+    environment:
+      RESTORE_SNAPSHOT: "false"
+    command:
+      - "run"
+      - "--config"
+      - "/configs/configs/config-reference.json"
+      - "--topology"
+      - "/topology/topology.json"
+      - "--database-path"
+      - "/data/db"
+      - "--socket-path"
+      - "/ipc/node.socket"
+      - "--port"
+      - "3001"
+    volumes:
+      - p1-configs:/configs:ro
+      - ${DEVNET_TOPOLOGY_DIR:-./topology}/cardano-leios-reference.json:/topology/topology.json:ro
+      - cardano-leios-reference-data:/data/db
+      - cardano-leios-reference-ipc:/ipc
+    ports:
+      - "${DEVNET_LEIOS_REFERENCE_PORT:-3016}:3001"
+    networks:
+      devnet:
+        ipv4_address: ${DEVNET_NET_BASE:-172.20.0}.17
+    healthcheck:
+      test: ["CMD-SHELL", "test -S /ipc/node.socket || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+
+  # The 11.3.0 image has no socat; see cardano-ntc-bridge.
+  cardano-leios-reference-ntc-bridge:
+    image: ghcr.io/blinklabs-io/cardano-node:11.1.3-2@sha256:dc2b885811294fc497bcd50224bdf1e51d693f6113c749a3b21be1428af79ef8
+    profiles: ["leios-reference"]
+    user: "0:0"
+    entrypoint: ["socat", "TCP-LISTEN:3002,fork,reuseaddr", "UNIX-CLIENT:/ipc/node.socket"]
+    depends_on:
+      cardano-leios-reference:
+        condition: service_healthy
+    volumes:
+      - cardano-leios-reference-ipc:/ipc
+    ports:
+      - "127.0.0.1:${DEVNET_LEIOS_REFERENCE_NTC_PORT:-3032}:3002"
+    networks:
+      devnet:
+        ipv4_address: ${DEVNET_NET_BASE:-172.20.0}.23
+
   dingo-preview:
     build:
       context: ../../..
@@ -608,6 +670,8 @@ volumes:
   cardano-producer-ipc:
   cardano-relay-data:
   cardano-relay-ipc:
+  cardano-leios-reference-data:
+  cardano-leios-reference-ipc:
   dingo-1-data:
   dingo-2-data:
   dingo-3-data:
