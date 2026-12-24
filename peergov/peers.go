@@ -1392,10 +1392,12 @@ func (p *PeerGovernor) IsLocalRootConnection(
 	return p.peers[peerIdx].Source == PeerSourceTopologyLocalRoot
 }
 
-// IsLocalRootAddr reports whether addr's IP matches the resolved address of a
-// peer configured as a local root. The port is ignored because an inbound
+// IsLocalRootAddr reports whether addr's IP is one of the addresses the
+// configured local roots resolve to. The port is ignored because an inbound
 // connection arrives from an ephemeral source port. Only the exact IP
-// matches, so other hosts in the same IPv6 /64 are not local roots.
+// matches, so other hosts in the same IPv6 /64 are not local roots. It reads
+// the set kept by refreshLocalRootAddrs and never performs a lookup or takes
+// p.mu, so it is safe on the accept path.
 func (p *PeerGovernor) IsLocalRootAddr(addr net.Addr) bool {
 	var ip net.IP
 	switch a := addr.(type) {
@@ -1406,25 +1408,83 @@ func (p *PeerGovernor) IsLocalRootAddr(addr net.Addr) bool {
 	default:
 		return false
 	}
-	if ip == nil {
+	key, ok := netip.AddrFromSlice(ip)
+	if !ok {
 		return false
 	}
+	set := p.localRootAddrs.Load()
+	if set == nil {
+		return false
+	}
+	_, found := (*set)[key.Unmap()]
+	return found
+}
+
+// localRootAddrKey converts an IP literal to the set key, dropping any zone.
+func localRootAddrKey(host string) (netip.Addr, bool) {
+	ip, _, ok := parseIPLiteral(host)
+	if !ok {
+		return netip.Addr{}, false
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return netip.Addr{}, false
+	}
+	return addr.Unmap(), true
+}
+
+// refreshLocalRootAddrs rebuilds the set of addresses that local roots
+// resolve to. Every record of a hostname is kept, not only the first. A host
+// whose lookup fails keeps its previously resolved addresses, and a host that
+// is no longer configured is dropped. Lookups run outside p.mu.
+func (p *PeerGovernor) refreshLocalRootAddrs(ctx context.Context) {
+	hosts := make(map[string]struct{})
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	for _, peer := range p.peers {
 		if peer == nil || peer.Source != PeerSourceTopologyLocalRoot {
 			continue
 		}
-		host, _, err := net.SplitHostPort(peer.NormalizedAddress)
-		if err != nil {
-			continue
+		for _, ap := range peer.localRootAccessPoints {
+			if host, port, err := net.SplitHostPort(ap.address); err == nil &&
+				port != multiHostPort {
+				hosts[host] = struct{}{}
+			}
 		}
-		rootIP, _, ok := parseIPLiteral(host)
-		if ok && rootIP.Equal(ip) {
-			return true
+		if host, _, err := net.SplitHostPort(peer.NormalizedAddress); err == nil {
+			hosts[host] = struct{}{}
 		}
 	}
-	return false
+	p.mu.Unlock()
+
+	p.localRootRefreshMu.Lock()
+	defer p.localRootRefreshMu.Unlock()
+	next := make(map[string][]netip.Addr, len(hosts))
+	set := make(map[netip.Addr]struct{})
+	for host := range hosts {
+		var addrs []netip.Addr
+		if key, ok := localRootAddrKey(host); ok {
+			addrs = []netip.Addr{key}
+		} else {
+			lookupCtx, cancel := context.WithTimeout(ctx, dialDNSResolveTimeout)
+			ips, err := lookupIPAddr(lookupCtx, host)
+			cancel()
+			if err != nil || len(ips) == 0 {
+				addrs = p.localRootHostAddrs[host]
+			} else {
+				for _, ip := range ips {
+					if key, ok := netip.AddrFromSlice(ip); ok {
+						addrs = append(addrs, key.Unmap())
+					}
+				}
+			}
+		}
+		next[host] = addrs
+		for _, key := range addrs {
+			set[key] = struct{}{}
+		}
+	}
+	p.localRootHostAddrs = next
+	p.localRootAddrs.Store(&set)
 }
 
 // withholdDeniedUpstreamLocked keeps the peer's new inbound connection open
