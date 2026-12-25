@@ -315,7 +315,9 @@ While the IndexerDB is far behind the ledger, as on a replay from genesis, its
 writer drops the deferred secondary indexes the replay does not read and
 rebuilds them once the lag is small. A durable marker spans the cycle so a
 restart resumes it, and the API stays unready until the rebuild finishes. The
-indexes the epoch engine and the row writer read during replay stay resident.
+indexes the epoch engine and the row writer read during replay stay resident,
+except the transaction and block hash indexes before Dijkstra: the writer
+replaces those with an in-memory map of live outputs.
 
 The IndexerDB keeps no copy of the payloads its blocks carry: datum, script,
 metadata and similar columns hold offsets that readers resolve through the

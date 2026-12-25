@@ -109,6 +109,9 @@ func (s *Store) ResolveBatchIdentities(
 	return s.withWriteTransaction(
 		txn,
 		func(db queryer, ctx context.Context) error {
+			if err := s.loadLiveOutputs(ctx, db); err != nil {
+				return err
+			}
 			txIDs, stored, err := s.resolveIdentityRows(
 				ctx, db, transactionIdentityTable, transactionHashes,
 			)
@@ -119,8 +122,8 @@ func (s *Store) ResolveBatchIdentities(
 			if err != nil {
 				return err
 			}
-			blockIDs, _, err := s.resolveIdentityRows(
-				ctx, db, blockIdentityTable, blockHashes,
+			blockIDs, err := s.resolveBlockIdentityRows(
+				ctx, db, blockHashes, batched.blockIDs,
 			)
 			if err != nil {
 				return fmt.Errorf("resolve block identities: %w", err)
@@ -144,6 +147,66 @@ func (s *Store) ResolveBatchIdentities(
 	)
 }
 
+// resolveBlockIdentityRows returns the row id of every block hash not in
+// known, inserting the rows that are missing. While the hash indexes are
+// dropped a block the batch has not resolved is new: a replay applies each
+// block once, the drop deletes the rows no applied transaction names, and a
+// rollback removes the rows of the blocks it undoes.
+func (s *Store) resolveBlockIdentityRows(
+	ctx context.Context,
+	db queryer,
+	hashes [][]byte,
+	known map[string]int64,
+) (map[string]int64, error) {
+	if !s.live.enabled() {
+		ids, _, err := s.resolveIdentityRows(
+			ctx, db, blockIdentityTable, hashes,
+		)
+		return ids, err
+	}
+	ids := make(map[string]int64, len(hashes))
+	for _, hash := range hashes {
+		if _, ok := known[string(hash)]; ok || len(hash) == 0 {
+			continue
+		}
+		if _, ok := ids[string(hash)]; ok {
+			continue
+		}
+		id, err := s.appendIdentityRow(
+			ctx, db, blockIdentityAppendSQL,
+			blockIdentityAppendReturningSQL, hash,
+		)
+		if err != nil {
+			return nil, err
+		}
+		ids[string(hash)] = id
+	}
+	return ids, nil
+}
+
+// appendIdentityRow inserts one identity row without a conflict clause and
+// returns its id.
+func (s *Store) appendIdentityRow(
+	ctx context.Context,
+	db queryer,
+	insert, insertReturning string,
+	hash []byte,
+) (int64, error) {
+	var id int64
+	if s.dialect.Name() == "postgres" {
+		err := s.queryRowCached(ctx, db, insertReturning, hash).Scan(&id)
+		if err != nil {
+			return 0, fmt.Errorf("insert identity row: %w", err)
+		}
+		return id, nil
+	}
+	result, err := s.execCached(ctx, db, insert, hash)
+	if err != nil {
+		return 0, fmt.Errorf("insert identity row: %w", err)
+	}
+	return insertedRowID(result)
+}
+
 // resolveIdentityRows returns the row id of every distinct hash in hashes,
 // inserting the rows that are missing, and the ids of the rows that were
 // already stored.
@@ -163,7 +226,16 @@ func (s *Store) resolveIdentityRows(
 		seen[string(hash)] = struct{}{}
 		pending = append(pending, hash)
 	}
-	if err := s.lookupIdentityRows(ctx, db, table, pending, ids); err != nil {
+	dropped := table == transactionIdentityTable && s.live.loaded()
+	if dropped {
+		for _, hash := range pending {
+			if id, ok := s.live.txID(hash); ok {
+				ids[string(hash)] = id
+			}
+		}
+	} else if err := s.lookupIdentityRows(
+		ctx, db, table, pending, ids,
+	); err != nil {
 		return nil, nil, err
 	}
 	stored := make(map[int64]struct{}, len(ids))
@@ -175,6 +247,20 @@ func (s *Store) resolveIdentityRows(
 		if _, ok := ids[string(hash)]; !ok {
 			missing = append(missing, hash)
 		}
+	}
+	if dropped {
+		for _, hash := range missing {
+			id, err := s.appendIdentityRow(
+				ctx, db, transactionIdentityAppendSQL,
+				transactionIdentityAppendReturningSQL, hash,
+			)
+			if err != nil {
+				return nil, nil, err
+			}
+			s.live.addTx(hash, id)
+			ids[string(hash)] = id
+		}
+		return ids, stored, nil
 	}
 	for start := 0; start < len(missing); {
 		// The statement sizes are the bounded list sizes, so the set of

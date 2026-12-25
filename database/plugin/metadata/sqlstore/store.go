@@ -189,6 +189,8 @@ type Store struct {
 	// liveUtxo, when set, holds the live UTxO set: the store writes no utxo
 	// rows and resolves inputs through it. Set before the first write.
 	liveUtxo types.LiveUtxoSource
+	// live resolves replayed rows while the hash indexes are dropped.
+	live liveOutputs
 	// payloads resolves the CBOR offsets the payload columns hold. Set
 	// before the first read.
 	payloads types.PayloadResolver
@@ -598,6 +600,11 @@ func (s *Store) Start(ctx context.Context) error {
 	// prepare against writeDB without risking a self-deadlock under
 	// SetMaxOpenConns(1). Best-effort: see prepareHotStatements for why a
 	// failure here does not abort Start.
+	if len(s.migrations) > 0 {
+		if err := s.loadHashIndexState(ctx); err != nil {
+			return fmt.Errorf("sqlstore: %w", err)
+		}
+	}
 	s.prepareHotStatements(ctx)
 	s.ready.Store(true)
 	// The maintenance, vacuum, and checkpoint tickers own their own
@@ -1348,6 +1355,13 @@ func (t *sqlTxn) Commit() error {
 		return nil
 	}
 	err := t.commitTx()
+	if !t.readOnly && t.owner != nil {
+		if err != nil {
+			t.owner.live.rollback(len(t.batchBefore) > 0)
+		} else {
+			t.owner.live.commit()
+		}
+	}
 	if err != nil {
 		t.restoreBatches(t.batchBefore)
 	}
@@ -1380,6 +1394,11 @@ func (t *sqlTxn) Rollback() error {
 	}
 	t.finished = true
 	defer t.releaseConnection()
+	// Only a replay transaction binds an accumulator, so only its changes
+	// to the live map can be told apart and undone.
+	if !t.readOnly && t.owner != nil {
+		t.owner.live.rollback(len(t.batchBefore) > 0)
+	}
 	t.restoreBatches(t.batchBefore)
 	t.batchBefore = nil
 	t.batchSavepoints = nil
@@ -1452,6 +1471,7 @@ func (t *sqlTxn) execSavepoint(operation, name string) error {
 		t.batchSavepoints[name] = checkpoint
 		t.savepointOrder = append(t.savepointOrder, name)
 	case "ROLLBACK TO SAVEPOINT":
+		t.owner.live.invalidate()
 		t.restoreBatches(t.batchSavepoints[name])
 		for i, savepointName := range slices.Backward(t.savepointOrder) {
 			if savepointName == name {

@@ -89,7 +89,9 @@ VALUES (?, ?, ?, ?, TRUE)`), id, block, 10+i, i)
 		want = append(want, fmt.Sprintf("%d/%X/%d", id, block, i))
 	}
 
-	registry := append([]migrations.Migration(nil), e.registry...)
+	// Ends at this migration: the replay below rewinds it, which the runner
+	// refuses under a completed successor.
+	registry := append([]migrations.Migration(nil), e.registry[:index+1]...)
 	registry[index].BatchSize = 5
 	e.run(t, registry)
 	require.Equal(t, want, engineBlockIdentityRows(t, e))

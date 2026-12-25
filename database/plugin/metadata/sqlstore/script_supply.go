@@ -552,7 +552,7 @@ func (s *Store) restoreStaleScriptLocked(
 			"SELECT sp.slot, u.amount FROM utxo u "+
 			"JOIN utxo_spend sp ON sp.utxo_id = u.id "+
 			"WHERE u.payment_script = TRUE AND sp.slot IS NOT NULL AND u.id = "+
-			"(SELECT id FROM utxo WHERE "+refEq+")"),
+			"(SELECT id FROM utxo WHERE "+u.text(refEq)+")"),
 		u.refArgs(hash, idx)...).Scan(&slot, &amount)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil

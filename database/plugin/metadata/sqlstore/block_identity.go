@@ -35,6 +35,15 @@ const blockIdentityInsertSQL = `-- name: InsertBlockIdentity :exec
 INSERT INTO block_identity (hash) VALUES (?)
 ON CONFLICT (hash) DO NOTHING`
 
+// The append forms insert while the hash indexes are dropped, when there is
+// no conflict target to name.
+const blockIdentityAppendSQL = `-- name: AppendBlockIdentity :exec
+INSERT INTO block_identity (hash) VALUES (?)`
+
+const blockIdentityAppendReturningSQL = `-- name: AppendBlockIdentityReturning :one
+INSERT INTO block_identity (hash) VALUES (?)
+RETURNING id`
+
 // appliedBlockHashSQL is the SQL expression for the hash of the block of the
 // applied_transaction row aliased as alias. It is NULL for a transaction with
 // no block.
@@ -49,12 +58,15 @@ func appliedBlockHashSQL(alias string) string {
 // earlier in the same SQL transaction and receives this one: a block missing
 // from it is almost always new, so it is inserted first, and on a dialect whose
 // driver reports the inserted id (insertID) the insert is the only statement.
+// dropped says the hash index is gone, so the insert names no conflict target
+// and reads its own id.
 func resolveBlockID(
 	queryRow func(string, ...any) *sql.Row,
 	exec func(string, ...any) (sql.Result, error),
 	hash any,
 	known map[string]int64,
 	insertID bool,
+	dropped bool,
 ) (any, error) {
 	value, ok := hash.([]byte)
 	if !ok || len(value) == 0 {
@@ -75,13 +87,19 @@ func resolveBlockID(
 	} else {
 		err = sql.ErrNoRows
 	}
-	if errors.Is(err, sql.ErrNoRows) {
+	if errors.Is(err, sql.ErrNoRows) && dropped && !insertID {
+		err = queryRow(blockIdentityAppendReturningSQL, value).Scan(&id)
+	} else if errors.Is(err, sql.ErrNoRows) {
+		statement := blockIdentityInsertSQL
+		if dropped {
+			statement = blockIdentityAppendSQL
+		}
 		var result sql.Result
-		if result, err = exec(blockIdentityInsertSQL, value); err != nil {
+		if result, err = exec(statement, value); err != nil {
 			return nil, fmt.Errorf("insert block identity: %w", err)
 		}
 		err = sql.ErrNoRows
-		if known != nil && insertID {
+		if insertID && (known != nil || dropped) {
 			// A conflict, the block applied again, inserts nothing and
 			// reports no id.
 			id, err = insertedRowID(result)

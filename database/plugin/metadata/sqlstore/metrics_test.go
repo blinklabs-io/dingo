@@ -459,7 +459,7 @@ func TestSQLQueryDurationHistogramObservesCachedAndUncachedQueries(
 // SELECT per deferred.Manifest entry regardless of whether the index is
 // actually missing (a freshly migrated store has every deferred index
 // already present -- the manifest only matters to bulk-load's drop/rebuild
-// cycle), so the counter delta this asserts is exactly len(deferred.Manifest).
+// cycle), so the counter delta this asserts is exactly the full manifest.
 func TestMissingDeferredIndexesIsCounted(t *testing.T) {
 	t.Parallel()
 	reg := prometheus.NewRegistry()
@@ -475,7 +475,7 @@ func TestMissingDeferredIndexesIsCounted(t *testing.T) {
 	)
 	require.Equal(
 		t,
-		before+float64(len(deferred.Manifest)),
+		before+float64(len(deferred.Manifest)+len(deferred.HashIndexes)),
 		counterValue(t, reg, "select"),
 		"expected MissingDeferredIndexes' per-index checks to be counted",
 	)

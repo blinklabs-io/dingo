@@ -515,6 +515,11 @@ func (w *Writer) step(ctx context.Context) (bool, error) {
 		}
 		prev = b.Hash
 	}
+	if dijkstra(blocks...) {
+		if err := w.buildHashIndexes(ctx, "Dijkstra blocks"); err != nil {
+			return false, err
+		}
+	}
 	last := blocks[len(blocks)-1]
 	newTip := indexerdb.Tip{
 		Slot:        last.Slot,

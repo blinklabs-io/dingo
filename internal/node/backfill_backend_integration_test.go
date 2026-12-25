@@ -28,9 +28,11 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/mysql"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/postgres"
 	"github.com/blinklabs-io/dingo/database/types"
+	"github.com/blinklabs-io/dingo/internal/indexer"
 	dbtest "github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/internal/test/storagetest"
 	mysqldriver "github.com/go-sql-driver/mysql"
@@ -48,8 +50,12 @@ func TestIndexBlocksOnPostgresAndMySQL(t *testing.T) {
 		name  string
 		newDB func(*testing.T) *database.Database
 	}{
-		{"postgres", newPostgresBackfillDB},
-		{"mysql", newMySQLBackfillDB},
+		{"postgres", func(t *testing.T) *database.Database {
+			return newPostgresBackfillDB(t, t.TempDir())
+		}},
+		{"mysql", func(t *testing.T) *database.Database {
+			return newMySQLBackfillDB(t, t.TempDir())
+		}},
 	}
 	tests := []struct {
 		name string
@@ -84,6 +90,7 @@ func backfillBackendName(prefix string) string {
 
 func newBackendBackfillDB(
 	t *testing.T,
+	dataDir string,
 	name string,
 	config map[string]any,
 	register dbtest.StorageProvider,
@@ -93,7 +100,7 @@ func newBackendBackfillDB(
 	register.Config = config
 	db, err := dbtest.NewDatabaseWithOptions(t, dbtest.Options{
 		Config: &database.Config{
-			DataDir:     t.TempDir(),
+			DataDir:     dataDir,
 			Logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
 			Role:        database.RoleIndexer,
 			StorageMode: types.StorageModeAPI,
@@ -117,7 +124,10 @@ func newBackendBackfillDB(
 	return db
 }
 
-func newPostgresBackfillDB(t *testing.T) *database.Database {
+func newPostgresBackfillDB(
+	t *testing.T,
+	dataDir string,
+) *database.Database {
 	t.Helper()
 	dsn := os.Getenv("DINGO_POSTGRES_DSN")
 	if dsn == "" {
@@ -135,13 +145,17 @@ func newPostgresBackfillDB(t *testing.T) *database.Database {
 	})
 	return newBackendBackfillDB(
 		t,
+		dataDir,
 		"postgres",
 		map[string]any{"dsn": storagetest.PostgresDSNWithSearchPath(dsn, schema)},
 		dbtest.StorageProvider{Register: postgres.RegisterProvider},
 	)
 }
 
-func newMySQLBackfillDB(t *testing.T) *database.Database {
+func newMySQLBackfillDB(
+	t *testing.T,
+	dataDir string,
+) *database.Database {
 	t.Helper()
 	dsn := os.Getenv("DINGO_MYSQL_DSN")
 	if dsn == "" {
@@ -162,8 +176,62 @@ func newMySQLBackfillDB(t *testing.T) *database.Database {
 	cfg.DBName = name
 	return newBackendBackfillDB(
 		t,
+		dataDir,
 		"mysql",
 		map[string]any{"dsn": cfg.FormatDSN()},
 		dbtest.StorageProvider{Register: mysql.RegisterProvider},
 	)
+}
+
+// TestReplayWithoutHashIndexesOnPostgresAndMySQL interrupts a catch-up that
+// has dropped the hash indexes, rolls it back past a transaction and finishes
+// it. Rebuilding the unique indexes fails on any identity row stored twice.
+func TestReplayWithoutHashIndexesOnPostgresAndMySQL(t *testing.T) {
+	t.Parallel()
+	for _, backend := range []string{"postgres", "mysql"} {
+		t.Run(backend, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			consensus := chainStoreTemplate.openEquivalence(t)
+			idx := newBackendIndexer(t, backend)
+			src := indexer.NewDatabaseSource(consensus)
+			tip, err := consensus.GetTip(nil)
+			require.NoError(t, err)
+			store, bf, d := deriveParts(t, idx)
+			probe := &hashProbe{Backfill: bf, idx: idx, failAt: 11}
+			writer := func(src indexer.ChainSource) *indexer.Writer {
+				return deriveWriterOver(store, src, probe, bf, d, 700).
+					WithDeferredIndexes(1, 0)
+			}
+			require.ErrorIs(t, writer(src).CatchUp(ctx), errInterrupted)
+			require.NoError(t, writer(&truncatedSource{
+				ChainSource: src, limit: pointAt(t, src, tip.Point.Slot, 1, 20),
+			}).CatchUp(ctx))
+			require.NoError(t, writer(src).CatchUp(ctx))
+
+			require.NotEmpty(t, probe.dropped)
+			require.True(t, probe.dropped[0], "ran without the hash indexes")
+			got, err := store.Tip(nil)
+			require.NoError(t, err)
+			require.Equal(t, tip.Point.Slot, got.Slot)
+			missing, err := idx.Metadata().(metadata.MissingDeferredIndexLister).
+				MissingDeferredIndexes()
+			require.NoError(t, err)
+			require.Empty(t, missing)
+		})
+	}
+}
+
+// newBackendIndexer is an IndexerDB of backend over its own copy of the loaded
+// chain's block store.
+func newBackendIndexer(
+	t *testing.T,
+	backend string,
+) *database.Database {
+	t.Helper()
+	newDB := newPostgresBackfillDB
+	if backend == "mysql" {
+		newDB = newMySQLBackfillDB
+	}
+	return newDB(t, chainStoreTemplate.copyDir(t))
 }

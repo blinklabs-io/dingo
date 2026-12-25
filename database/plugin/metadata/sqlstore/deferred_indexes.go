@@ -19,6 +19,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -34,7 +35,96 @@ var (
 	_ metadata.ContextDeferredIndexBuilder  = (*Store)(nil)
 	_ metadata.DeferredIndexProgressBuilder = (*Store)(nil)
 	_ metadata.RetainedIndexEnsurer         = (*Store)(nil)
+	_ metadata.HashIndexDeferrer            = (*Store)(nil)
 )
+
+// fullManifest is every index a full rebuild restores. The hash indexes come
+// first so that a duplicate hash fails the rebuild before it spends time on
+// the rest.
+func fullManifest() []deferred.Index {
+	return slices.Concat(deferred.HashIndexes, deferred.Manifest)
+}
+
+// DropHashIndexesContext implements metadata.HashIndexDeferrer.
+func (s *Store) DropHashIndexesContext(ctx context.Context) error {
+	if err := s.dropDeferredIndexes(
+		ctx, deferred.HashSyncStateKey, deferred.HashIndexes,
+		s.pruneUnreferencedBlockIdentities,
+	); err != nil {
+		// MySQL commits each DROP INDEX, so a failed later drop can leave
+		// the marker and the earlier drops durable: follow the marker.
+		if loadErr := s.loadHashIndexState(
+			context.WithoutCancel(ctx),
+		); loadErr != nil {
+			return errors.Join(err, loadErr)
+		}
+		return err
+	}
+	s.live.enable()
+	return nil
+}
+
+// BuildHashIndexesContext implements metadata.HashIndexDeferrer.
+func (s *Store) BuildHashIndexesContext(ctx context.Context) error {
+	return s.buildDeferredIndexes(
+		ctx, deferred.HashIndexes,
+		[]string{deferred.HashSyncStateKey},
+	)
+}
+
+// HashIndexesDeferred implements metadata.HashIndexDeferrer.
+func (s *Store) HashIndexesDeferred() bool {
+	return s.live.enabled()
+}
+
+// HasAppliedTransactionsAfterSlot implements metadata.HashIndexDeferrer.
+func (s *Store) HasAppliedTransactionsAfterSlot(
+	ctx context.Context,
+	slot uint64,
+) (bool, error) {
+	if err := s.ensureReady(); err != nil {
+		return false, err
+	}
+	value, err := checkedInt64(slot)
+	if err != nil {
+		return false, err
+	}
+	var found int
+	err = s.instrumentedQueryer(s.readDB).QueryRowContext(
+		ctx,
+		s.dialect.Rebind(
+			"SELECT 1 FROM applied_transaction WHERE slot > ? LIMIT 1",
+		),
+		value,
+	).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read applied transactions: %w", err)
+	}
+	return true, nil
+}
+
+// loadHashIndexState restores the map mode of a store whose hash indexes a
+// previous process dropped.
+func (s *Store) loadHashIndexState(ctx context.Context) error {
+	var value string
+	err := s.instrumentedQueryer(s.readDB).QueryRowContext(
+		ctx,
+		s.dialect.Rebind("SELECT value FROM sync_state WHERE sync_key = ?"),
+		deferred.HashSyncStateKey,
+	).Scan(&value)
+	// A migration registry without sync_state cannot have recorded a marker.
+	if errors.Is(err, sql.ErrNoRows) || (err != nil && missingTable(err)) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read hash index marker: %w", err)
+	}
+	s.live.enable()
+	return nil
+}
 
 // withDeferredIndexWriteContext runs fn in one write transaction, with every
 // deferred.Retained index guaranteed resident before fn sees the database.
@@ -95,12 +185,43 @@ func (s *Store) DropDeferredIndexes() error {
 
 // DropDeferredIndexesContext is DropDeferredIndexes bound to ctx.
 func (s *Store) DropDeferredIndexesContext(ctx context.Context) error {
-	return s.dropDeferredIndexes(ctx, deferred.Manifest)
+	return s.dropDeferredIndexes(
+		ctx, deferred.SyncStateKey, deferred.Manifest, nil,
+	)
+}
+
+// pruneUnreferencedBlockIdentities deletes the block identity rows no applied
+// transaction names. A rollback with the hash indexes resident leaves the rows
+// of the blocks it undoes, and with the indexes dropped a block applied again
+// would take a second row with the same hash, which fails the rebuild.
+func (s *Store) pruneUnreferencedBlockIdentities(
+	ctx context.Context,
+	db queryer,
+) error {
+	// The block_id index is deferred too, so each form avoids a lookup per
+	// row: SQLite builds the list once, and the other engines plan an
+	// anti-join.
+	statement := `-- name: PruneBlockIdentities :exec
+DELETE FROM block_identity WHERE NOT EXISTS (
+    SELECT 1 FROM applied_transaction AS a WHERE a.block_id = block_identity.id
+)`
+	if s.dialect.Name() == "sqlite" {
+		statement = `-- name: PruneBlockIdentities :exec
+DELETE FROM block_identity WHERE id NOT IN (
+    SELECT block_id FROM applied_transaction WHERE block_id IS NOT NULL
+)`
+	}
+	if _, err := db.ExecContext(ctx, statement); err != nil {
+		return fmt.Errorf("prune block identities: %w", err)
+	}
+	return nil
 }
 
 func (s *Store) dropDeferredIndexes(
 	ctx context.Context,
+	marker string,
 	indexes []deferred.Index,
+	before func(context.Context, queryer) error,
 ) error {
 	return s.withDeferredIndexWriteContext(
 		ctx,
@@ -110,10 +231,15 @@ func (s *Store) dropDeferredIndexes(
 				`-- name: UpsertSyncState :exec
 				 INSERT INTO sync_state (sync_key, value) VALUES (?, ?)
 				 ON CONFLICT (sync_key) DO UPDATE SET value = excluded.value`,
-				deferred.SyncStateKey,
+				marker,
 				deferred.SyncStateValue,
 			); err != nil {
 				return fmt.Errorf("mark deferred indexes pending: %w", err)
+			}
+			if before != nil {
+				if err := before(ctx, db); err != nil {
+					return err
+				}
 			}
 			for _, index := range indexes {
 				if !s.dialect.CanDropIndex(index.Name, index.Table) {
@@ -169,11 +295,7 @@ func isMySQLForeignKeyIndexError(err error) bool {
 // BuildDeferredIndexes restores the full manifest and clears the durable
 // recovery marker in the same transaction.
 func (s *Store) BuildDeferredIndexes() error {
-	return s.buildDeferredIndexes(
-		context.Background(),
-		deferred.Manifest,
-		true,
-	)
+	return s.BuildDeferredIndexesContext(context.Background())
 }
 
 // BuildDeferredIndexesContext is BuildDeferredIndexes bound to ctx. Restore
@@ -181,7 +303,7 @@ func (s *Store) BuildDeferredIndexes() error {
 // uninterruptible build there would outlive the cancellation by however long
 // the largest index takes.
 func (s *Store) BuildDeferredIndexesContext(ctx context.Context) error {
-	return s.buildDeferredIndexes(ctx, deferred.Manifest, true)
+	return s.buildDeferredIndexes(ctx, fullManifest(), fullManifestMarkers)
 }
 
 // BuildDeferredIndexesContextWithProgress is the cancellable full-manifest
@@ -192,24 +314,24 @@ func (s *Store) BuildDeferredIndexesContextWithProgress(
 	after func(string, time.Duration),
 ) error {
 	return s.buildDeferredIndexesWithProgress(
-		ctx, deferred.Manifest, true, before, after,
+		ctx, fullManifest(), fullManifestMarkers, before, after,
 	)
 }
 
 func (s *Store) buildDeferredIndexes(
 	buildCtx context.Context,
 	indexes []deferred.Index,
-	clearPending bool,
+	markers []string,
 ) error {
 	return s.buildDeferredIndexesWithProgress(
-		buildCtx, indexes, clearPending, nil, nil,
+		buildCtx, indexes, markers, nil, nil,
 	)
 }
 
 func (s *Store) buildDeferredIndexesWithProgress(
 	buildCtx context.Context,
 	indexes []deferred.Index,
-	clearPending bool,
+	markers []string,
 	before func(string),
 	after func(string, time.Duration),
 ) error {
@@ -226,17 +348,8 @@ func (s *Store) buildDeferredIndexesWithProgress(
 				if err != nil {
 					return err
 				}
-				if len(missing) == 0 && clearPending {
-					if _, err := db.ExecContext(
-						ctx,
-						"DELETE FROM sync_state WHERE sync_key = ?",
-						deferred.SyncStateKey,
-					); err != nil {
-						return fmt.Errorf(
-							"clear deferred indexes marker: %w",
-							err,
-						)
-					}
+				if len(missing) == 0 {
+					return s.clearMarkers(ctx, db, markers)
 				}
 				return nil
 			},
@@ -246,12 +359,13 @@ func (s *Store) buildDeferredIndexesWithProgress(
 		}
 		if len(missing) > 0 {
 			return s.buildSQLiteDeferredIndexesWithProgress(
-				buildCtx, missing, indexes, clearPending, before, after,
+				buildCtx, missing, indexes, markers, before, after,
 			)
 		}
+		s.hashIndexesBuilt(markers)
 		return nil
 	}
-	return s.withDeferredIndexWriteContext(
+	err := s.withDeferredIndexWriteContext(
 		buildCtx,
 		func(db queryer, ctx context.Context) error {
 			for _, index := range indexes {
@@ -285,28 +399,48 @@ func (s *Store) buildDeferredIndexesWithProgress(
 					after(index.Name, time.Since(started))
 				}
 			}
-			if clearPending {
-				if _, err := db.ExecContext(
-					ctx,
-					"DELETE FROM sync_state WHERE sync_key = ?",
-					deferred.SyncStateKey,
-				); err != nil {
-					return fmt.Errorf(
-						"clear deferred indexes marker: %w",
-						err,
-					)
-				}
-			}
-			return nil
+			return s.clearMarkers(ctx, db, markers)
 		},
 	)
+	if err == nil {
+		s.hashIndexesBuilt(markers)
+	}
+	return err
+}
+
+// fullManifestMarkers are the markers a full rebuild clears.
+var fullManifestMarkers = []string{
+	deferred.SyncStateKey, deferred.HashSyncStateKey,
+}
+
+func (s *Store) clearMarkers(
+	ctx context.Context,
+	db queryer,
+	markers []string,
+) error {
+	for _, marker := range markers {
+		if _, err := db.ExecContext(
+			ctx, "DELETE FROM sync_state WHERE sync_key = ?", marker,
+		); err != nil {
+			return fmt.Errorf("clear deferred indexes marker: %w", err)
+		}
+	}
+	return nil
+}
+
+// hashIndexesBuilt leaves map mode once a rebuild that owned the hash marker
+// has committed.
+func (s *Store) hashIndexesBuilt(markers []string) {
+	if slices.Contains(markers, deferred.HashSyncStateKey) {
+		s.live.disable()
+	}
 }
 
 func (s *Store) buildSQLiteDeferredIndexesWithProgress(
 	ctx context.Context,
 	indexesToBuild []deferred.Index,
 	requestedIndexes []deferred.Index,
-	clearPending bool,
+	markers []string,
 	before func(string),
 	after func(string, time.Duration),
 ) error {
@@ -370,17 +504,8 @@ func (s *Store) buildSQLiteDeferredIndexesWithProgress(
 					return err
 				}
 				complete = len(missing) == 0
-				if complete && clearPending {
-					if _, err := db.ExecContext(
-						txCtx,
-						"DELETE FROM sync_state WHERE sync_key = ?",
-						deferred.SyncStateKey,
-					); err != nil {
-						return fmt.Errorf(
-							"clear deferred indexes marker: %w",
-							err,
-						)
-					}
+				if complete {
+					return s.clearMarkers(txCtx, db, markers)
 				}
 				return nil
 			},
@@ -389,6 +514,7 @@ func (s *Store) buildSQLiteDeferredIndexesWithProgress(
 			return err
 		}
 		if complete {
+			s.hashIndexesBuilt(markers)
 			return nil
 		}
 		indexesToBuild = missing
@@ -500,7 +626,7 @@ func (s *Store) MissingDeferredIndexesContext(
 	}
 	db := s.instrumentedQueryer(s.readDB)
 	var missing []string
-	for _, index := range deferred.Manifest {
+	for _, index := range fullManifest() {
 		exists, err := s.deferredIndexExists(ctx, db, index)
 		if err != nil {
 			return nil, fmt.Errorf(
@@ -541,6 +667,11 @@ func (s *Store) HasDeferredIndexesPending() (bool, error) {
 // entry, keeping a partial entry partial on the engines that support it.
 func deferredIndexCreateSQL(d Dialect, index deferred.Index) string {
 	statement := d.CreateIndexSQL(index.Name, index.Table, index.Columns)
+	if index.Unique {
+		statement = strings.Replace(
+			statement, "CREATE INDEX", "CREATE UNIQUE INDEX", 1,
+		)
+	}
 	if index.Where == "" || d.Name() == "mysql" {
 		return statement
 	}
