@@ -64,11 +64,9 @@ func (s *ogmiosLedgerState) UTxO(
 	ret := make([]ogmios.UTxO, 0, len(utxos))
 	for _, utxo := range utxos {
 		ret = append(ret, ogmios.UTxO{
-			OutputReference: ogmios.OutputReference{
-				Transaction: utxo.Id.Id(),
-				Index:       utxo.Id.Index(),
-			},
-			Output: utxo.Output,
+			Transaction: utxo.Id.Id(),
+			Index:       utxo.Id.Index(),
+			Output:      utxo.Output,
 		})
 	}
 	return ret, nil
