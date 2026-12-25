@@ -77,8 +77,9 @@ func (w *Writer) setDeferring(open bool) {
 // The cycle is open while the durable recovery marker is set. Dropping sets
 // the marker before the first DROP and a rebuild clears it only after every
 // manifest entry exists, so a restart anywhere inside the cycle finds the
-// marker, continues without dropping again, and rebuilds once the lag allows;
-// a restart outside it finds nothing to do.
+// marker, continues the cycle, and rebuilds once the lag allows; a restart
+// outside it finds nothing to do. A resumed cycle still above the rebuild lag
+// repeats the drop, which removes only the indexes still present.
 func (w *Writer) manageDeferredIndexes(
 	ctx context.Context,
 	tip indexerdb.Tip,
@@ -91,6 +92,7 @@ func (w *Writer) manageDeferredIndexes(
 	if !ok {
 		return nil
 	}
+	lag := indexLag(tip, target)
 	if !w.deferringSet {
 		pending, err := mgr.HasDeferredIndexesPending()
 		if err != nil {
@@ -105,10 +107,18 @@ func (w *Writer) manageDeferredIndexes(
 				}
 			}
 		}
+		if pending && lag > w.deferRebuildLag {
+			// The cycle may have been opened by a binary whose manifest
+			// lacked an index this one defers. The drop skips indexes that
+			// are already gone, so repeating it removes only the new ones.
+			// A rebuild comes next otherwise, which restores everything.
+			if err := w.dropDeferred(ctx, mgr); err != nil {
+				return err
+			}
+		}
 		w.setDeferring(pending)
 		w.deferringSet = true
 	}
-	lag := indexLag(tip, target)
 	if !w.deferring {
 		if lag <= w.deferDropLag {
 			return nil
@@ -117,14 +127,8 @@ func (w *Writer) manageDeferredIndexes(
 			"indexer dropping deferred indexes for catch-up",
 			"lag_blocks", lag, "tip_block", tip.BlockNumber,
 		)
-		var err error
-		if d, ok := mgr.(metadata.ContextDeferredIndexDropper); ok {
-			err = d.DropDeferredIndexesContext(ctx)
-		} else {
-			err = mgr.DropDeferredIndexes()
-		}
-		if err != nil {
-			return fmt.Errorf("drop deferred indexes: %w", err)
+		if err := w.dropDeferred(ctx, mgr); err != nil {
+			return err
 		}
 		w.setDeferring(true)
 		return nil
@@ -164,5 +168,23 @@ func (w *Writer) manageDeferredIndexes(
 	w.logger.Info(
 		"indexer rebuilt deferred indexes", "duration", time.Since(start),
 	)
+	return nil
+}
+
+// dropDeferred drops every deferred index still present and sets the durable
+// marker.
+func (w *Writer) dropDeferred(
+	ctx context.Context,
+	mgr metadata.DeferredIndexManager,
+) error {
+	var err error
+	if d, ok := mgr.(metadata.ContextDeferredIndexDropper); ok {
+		err = d.DropDeferredIndexesContext(ctx)
+	} else {
+		err = mgr.DropDeferredIndexes()
+	}
+	if err != nil {
+		return fmt.Errorf("drop deferred indexes: %w", err)
+	}
 	return nil
 }

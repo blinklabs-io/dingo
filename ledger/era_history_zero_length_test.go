@@ -18,9 +18,11 @@ import (
 	"io"
 	"log/slog"
 	"math/big"
+	"sync/atomic"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/config/cardano"
+	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/ledger/hardfork"
 	"github.com/blinklabs-io/gouroboros/cbor"
@@ -166,6 +168,34 @@ func TestQueryHardForkEraHistory_EmitsLeadingZeroLengthEras(t *testing.T) {
 	_, slot, epoch = eraHistoryBound(t, alonzoEnd)
 	assert.Equal(t, uint64(432_000), slot)
 	assert.Equal(t, uint64(1), epoch)
+}
+
+// A client asks for the era history in every session, and a chain holds
+// hundreds of epoch rows, so one answer lists them once and not once for every
+// era.
+func TestQueryHardForkEraHistory_ListsTheEpochsOnce(t *testing.T) {
+	t.Parallel()
+	const epochLen = uint(432_000)
+	ls := eraHistoryLedgerState(
+		t, newTestEraHistoryCfg(t), eras.ConwayEraDesc, 2*432_000+100,
+		[]eraHistoryRow{
+			{eras.AlonzoEraDesc.Id, 0, 0, 1_000, epochLen},
+			{eras.BabbageEraDesc.Id, 1, 432_000, 1_000, epochLen},
+			{eras.ConwayEraDesc.Id, 2, 2 * 432_000, 1_000, epochLen},
+		},
+	)
+	var lists atomic.Int32
+	ls.config.UtxoSet = FaultLiveSetForTest(
+		t, ls.config.UtxoSet, &SetFaultsForTest{
+			TamperEpochs: func(epochs []models.Epoch) []models.Epoch {
+				lists.Add(1)
+				return epochs
+			},
+		},
+	)
+	_, err := ls.queryHardForkEraHistory(t.Context(), nil)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, lists.Load())
 }
 
 // TestQueryHardForkEraHistory_EmitsZeroLengthEraBetweenEras covers an era

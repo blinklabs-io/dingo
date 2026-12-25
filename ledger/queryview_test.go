@@ -839,7 +839,21 @@ func TestQueryViewStakeSnapshotsOmitZeroPoolsUsesFrozenProtocolVersion(
 // snapshot at that block.
 func TestQueryViewUtxoWholeReleasesSnapshotAndAnswersAsOfAcquire(t *testing.T) {
 	t.Parallel()
+	for name, query := range map[string]any{
+		"reply": utxoWholeQuery(),
+		"decoded": &DecodedUtxosQuery{
+			Query: &olocalstatequery.ShelleyUtxoWholeQuery{},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			requireUtxoWholeReleasesSnapshot(t, query)
+		})
+	}
+}
 
+func requireUtxoWholeReleasesSnapshot(t *testing.T, query any) {
+	t.Helper()
 	ls, db := newDiskTestLedger(t)
 	addr := queryViewTestAddress(t)
 	spentLater := seedBabbageUtxo(t, db, 0xC3, 0, addr, 2_000_000)
@@ -873,21 +887,26 @@ func TestQueryViewUtxoWholeReleasesSnapshotAndAnswersAsOfAcquire(t *testing.T) {
 		}},
 	))
 
-	result, err := view.Query(t.Context(), utxoWholeQuery(), 0)
+	result, err := view.Query(t.Context(), query, 0)
 	require.NoError(t, err)
 	select {
 	case <-released:
 	default:
 		t.Fatal("GetUTxOWhole held the view's read transaction")
 	}
-	utxos := requireUtxoWholeMap(t, result)
-	require.Len(t, utxos, 1)
 	require.Equal(t, 1, ls.acquiredPointPinCount(),
 		"the detached view must retain its acquired-point pin")
-	_, ok := utxos[olocalstatequery.UtxoId{
-		Hash: ledger.NewBlake2b256(spentLater), Idx: 0,
-	}]
-	require.True(t, ok, "a UTxO spent after acquire was live at the acquired block")
+	// The output spent after acquire was live at the acquired block.
+	if decoded, ok := result.([]lcommon.Utxo); ok {
+		require.Len(t, decoded, 1)
+		require.Equal(t, spentLater, decoded[0].Id.Id().Bytes())
+	} else {
+		utxos := requireUtxoWholeMap(t, result)
+		require.Len(t, utxos, 1)
+		require.Contains(t, utxos, olocalstatequery.UtxoId{
+			Hash: ledger.NewBlake2b256(spentLater), Idx: 0,
+		})
+	}
 
 	point, err := view.Query(t.Context(), &olocalstatequery.ChainPointQuery{}, 0)
 	require.NoError(t, err)

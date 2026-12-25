@@ -68,7 +68,7 @@ type ShadowScenario struct {
 	// prefetch does, outside any transaction.
 	ReadsForValidation func(refs []models.UtxoId) ([]models.Utxo, error)
 	// UtxosByAddress and UtxoIncludingSpent are the ledger's lookups.
-	UtxosByAddress     func(addrs []gledger.Address) ([]models.Utxo, error)
+	UtxosByAddress     func(addrs []gledger.Address) ([]lcommon.Utxo, error)
 	UtxoIncludingSpent func(txID []byte, index uint32) (*models.Utxo, error)
 	// UtxoWhole answers LocalStateQuery GetUTxOWhole as of slot (zero for
 	// live) and returns its encoded reply.
@@ -173,7 +173,7 @@ func runUtxoSetScenario(
 			}
 			return res.(*utxoWholeResult).encoded, nil
 		},
-		UtxosByAddress: func(addrs []gledger.Address) ([]models.Utxo, error) {
+		UtxosByAddress: func(addrs []gledger.Address) ([]lcommon.Utxo, error) {
 			return run.ls.utxosByAddress(addrs, 0, nil)
 		},
 		UtxosByAddressAt: func(p ocommon.Point, addrs []gledger.Address) ([]models.Utxo, error) {

@@ -263,3 +263,85 @@ func TestRebuildLagAtOrAboveDropLagDoesNotReopenTheCycle(t *testing.T) {
 	require.True(t, rebuilt)
 	requireManifestComplete(t, store)
 }
+
+// A cycle opened before an index joined the manifest leaves it resident. The
+// resumed replay drops it, still far behind, and restores the retained index
+// before dropping.
+func TestResumedCycleDropsIndexesAddedToTheManifest(t *testing.T) {
+	t.Parallel()
+	db, err := dbtest.NewDatabase(
+		t,
+		&database.Config{Role: database.RoleIndexer, DataDir: t.TempDir()},
+	)
+	require.NoError(t, err)
+	store, err := indexerdb.NewStore(db, db, 10)
+	require.NoError(t, err)
+	chain := newFakeChain(30, "a")
+	require.NoError(
+		t,
+		store.Database().Metadata().(metadata.DeferredIndexManager).
+			DropDeferredIndexes(),
+	)
+	raw, err := dbtest.RawSQLiteMetadata(t, store.Database())
+	require.NoError(t, err)
+	// The older cycle never dropped the credential index and lost a retained
+	// index.
+	_, err = raw.Exec(`CREATE INDEX idx_reward_account_output_credential_epoch
+ON reward_account_output (credential_tag, staking_key, epoch, pool_key_hash, reward_type)`)
+	require.NoError(t, err)
+	_, err = raw.Exec("DROP INDEX idx_applied_transaction_slot")
+	require.NoError(t, err)
+
+	probe := &addedIndexProbe{indexProbe: newIndexProbe(store), raw: raw}
+	// Lag 30 is above the rebuild lag.
+	w := NewWriter(store, chain, probe, nil, 5).WithDeferredIndexes(12, 6)
+	require.NoError(t, w.CatchUp(t.Context()))
+	require.NotEmpty(t, probe.seen)
+	for first, s := range probe.seen {
+		if first >= 25 {
+			continue // within the rebuild lag the indexes are back
+		}
+		require.False(t, s.added, "batch at block %d kept the new entry", first)
+		require.True(t, s.retained, "batch at block %d lacked the retained index", first)
+	}
+	requireManifestComplete(t, store)
+}
+
+type addedIndexState struct{ added, retained bool }
+
+// addedIndexProbe records, per batch, whether the full reward credential index
+// and the retained applied_transaction slot index exist.
+type addedIndexProbe struct {
+	*indexProbe
+	raw  *sql.DB
+	seen map[uint64]addedIndexState
+}
+
+func (p *addedIndexProbe) IndexBlocks(
+	ctx context.Context,
+	txn *database.Txn,
+	batch PreparedBlocks,
+	blocks []models.Block,
+) error {
+	exists := func(name string) (bool, error) {
+		var n int
+		err := p.raw.QueryRow(
+			`SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = ?`,
+			name,
+		).Scan(&n)
+		return n == 1, err
+	}
+	added, err := exists("idx_reward_account_output_credential_epoch")
+	if err != nil {
+		return err
+	}
+	retained, err := exists("idx_applied_transaction_slot")
+	if err != nil {
+		return err
+	}
+	if p.seen == nil {
+		p.seen = map[uint64]addedIndexState{}
+	}
+	p.seen[blocks[0].Number] = addedIndexState{added, retained}
+	return p.indexProbe.IndexBlocks(ctx, txn, batch, blocks)
+}

@@ -17,10 +17,12 @@ package ledger
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
 
+	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/internal/issuer"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
@@ -51,10 +53,8 @@ func (ls *LedgerState) validatePeerForkOpCertCounters(
 		return err
 	}
 	if !found {
-		if ls.chain != nil && ls.chain.HoldsQueuedHeaderHash(
-			target.PrevHash().Bytes(),
-		) {
-			return ls.validateQueuedChildOpCertCounter(ctx, target)
+		if len(headers) > 0 {
+			return ls.validateQueuedChildOpCertCounter(ctx, headers)
 		}
 		return fmt.Errorf(
 			"%w: candidate opcert ancestry is unavailable for header at slot %d",
@@ -167,15 +167,18 @@ func (ls *LedgerState) validatePeerForkOpCertCounters(
 	)
 }
 
-// validateQueuedChildOpCertCounter checks a linear child of a queued header
-// that lacks retained peer ancestry. The expected counter is the one recorded
-// for the applied ledger tip, advanced through the chain blocks the ledger has
-// not applied and then through every queued header up to the child's parent,
-// so each step is held to the era's rule as along the candidate chain.
+// validateQueuedChildOpCertCounter checks the last of headers, which link it
+// to a header queued on the local chain. The headers before it were delivered
+// but are not queued yet, because queueing is asynchronous. The expected
+// counter is the one recorded for the applied ledger tip, advanced through the
+// chain blocks the ledger has not applied, through the queue and then through
+// the headers up to the parent, so each step is held to the era's rule as
+// along the candidate chain.
 func (ls *LedgerState) validateQueuedChildOpCertCounter(
 	ctx context.Context,
-	target gledger.BlockHeader,
+	headers []gledger.BlockHeader,
 ) error {
+	target := headers[len(headers)-1]
 	opCert, _ := opCertFromHeader(target)
 	if opCert == nil {
 		return fmt.Errorf(
@@ -189,21 +192,25 @@ func (ls *LedgerState) validateQueuedChildOpCertCounter(
 		_, since := ls.currentHeaderVerificationContext()
 		return since != contextGeneration
 	}
-	chainTip, queued, ok := ls.chain.QueuedHeadersThrough(
-		target.PrevHash().Bytes(),
+	// Read before the queue, the applied tip cannot lie past the chain block
+	// that the queue follows.
+	snapshot := ls.loadTipSnapshot()
+	base, queued, err := ls.queuedHeadersThrough(
+		ctx,
+		headers[0].PrevHash().Bytes(),
 	)
-	if !ok {
+	if err != nil {
 		return fmt.Errorf(
-			"%w: candidate opcert ancestry is unavailable for header at slot %d",
-			ErrHeaderAncestryUnavailable,
+			"candidate opcert ancestry for header at slot %d: %w",
 			target.SlotNumber(),
+			err,
 		)
 	}
-	applied := chainTip.Point
-	if snapshot := ls.loadTipSnapshot(); snapshot != nil {
+	applied := base
+	if snapshot != nil {
 		applied = snapshot.currentTip.Point
 	}
-	unapplied, err := ls.unappliedChainHeaders(ctx, chainTip.Point, applied)
+	unapplied, err := ls.unappliedChainHeaders(ctx, base, applied)
 	if err != nil {
 		return err
 	}
@@ -221,7 +228,8 @@ func (ls *LedgerState) validateQueuedChildOpCertCounter(
 			err,
 		)
 	}
-	for _, header := range append(unapplied, queued...) {
+	ancestors := slices.Concat(unapplied, queued, headers[:len(headers)-1])
+	for _, header := range ancestors {
 		headerCert, hasOpCert := opCertFromHeader(header)
 		if !hasOpCert ||
 			issuer.PoolKeyHash(header) != poolKeyHash {
@@ -234,9 +242,9 @@ func (ls *LedgerState) validateQueuedChildOpCertCounter(
 				header.SlotNumber(),
 			)
 		}
-		// Ancestors passed this check when they were queued or applied, so a
-		// violation here is a changed context rather than a verdict on the
-		// target.
+		// Ancestors passed this check when they were delivered, queued or
+		// applied, so a violation here is a changed context rather than a
+		// verdict on the target.
 		if err := validateOpCertCounter(
 			counter.sequence,
 			counter.found,
@@ -283,6 +291,42 @@ func (ls *LedgerState) validateQueuedChildOpCertCounter(
 		)
 	}
 	return nil
+}
+
+// queuedHeadersThrough returns the chain block that the header queue follows
+// and the queued headers through hash. A header that left the queue since the
+// caller saw it there joined the chain, and is then the block itself.
+func (ls *LedgerState) queuedHeadersThrough(
+	ctx context.Context,
+	hash []byte,
+) (ocommon.Point, []gledger.BlockHeader, error) {
+	if tip, queued, ok := ls.chain.QueuedHeadersThrough(hash); ok {
+		return tip.Point, queued, nil
+	}
+	block, err := ls.blockByHash(ctx, hash)
+	if err != nil && !errors.Is(err, models.ErrBlockNotFound) {
+		return ocommon.Point{}, nil, fmt.Errorf(
+			"%w: read fetched ancestor %x: %w",
+			errHeaderVerificationDeferred,
+			hash,
+			err,
+		)
+	}
+	if err == nil {
+		point := ocommon.NewPoint(block.Slot, block.Hash)
+		if ls.chain.HoldsPoint(ctx, point) {
+			return point, nil, nil
+		}
+		// A cancelled read reports the block absent.
+		if err := ctx.Err(); err != nil {
+			return ocommon.Point{}, nil, err
+		}
+	}
+	return ocommon.Point{}, nil, fmt.Errorf(
+		"%w: ancestor %x left the header queue",
+		ErrHeaderAncestryUnavailable,
+		hash,
+	)
 }
 
 // peerForkOpCertRejection returns verdict when the counters it was judged

@@ -336,11 +336,11 @@ func TestReloadBlockProducerCredentialsRefusesDuringALifecycleOperation(
 ) {
 	t.Parallel()
 
-	gates := map[string]func(*Node) *sync.Mutex{
-		"startup or shutdown": func(n *Node) *sync.Mutex {
+	gates := map[string]func(*Node) sync.Locker{
+		"startup or shutdown": func(n *Node) sync.Locker {
 			return &n.startupLifecycleMu
 		},
-		"live restore or truncate": func(n *Node) *sync.Mutex {
+		"live restore or truncate": func(n *Node) sync.Locker {
 			return &n.liveLifecycleMu
 		},
 	}

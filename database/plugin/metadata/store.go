@@ -1002,7 +1002,8 @@ type UtxoStore interface {
 	// and completed by the coordinated Database after it resolves output
 	// CBOR, unless q.ExactAddressIndexed is set: then they are matched on the
 	// utxo_address index, which drives the read when the query is a single
-	// exact address. q must be non-nil.
+	// exact address. It sets an unset q.AssetPath to the asset access path
+	// it chose, so later pages of q keep that path. q must be non-nil.
 	GetUtxosWithHistory(
 		*models.UtxoHistoryQuery,
 		types.Txn,

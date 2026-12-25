@@ -361,6 +361,12 @@ Block application advances and publishes the ledger tip before it releases
 that serialization, and the peer, reconciliation and iterator rollbacks hold it
 while truncating, so none observes a committed block whose tip is unpublished.
 
+A peer's rollback moves that peer's candidate, not by itself the selected
+chain. When the peer's chain is no longer than the local one, a rollback to an
+earlier block of the local chain is ignored, including past the security
+parameter. The security parameter refuses the peer once its chain would
+otherwise be selected.
+
 The operation retains the blocks and journal data needed to undo the applied
 branch even when chain selection has already replaced the primary sequence.
 Reading the new primary chain at the old slots cannot reconstruct the old
@@ -789,13 +795,16 @@ input. The Ogmios transport gives each WebSocket connection its own protocol
 session and each HTTP POST a fresh session. A connection answers each
 mini-protocol's requests in order and different mini-protocols' requests
 independently, so a request that waits, such as an acquired mempool snapshot
-awaiting a change, does not stall the connection's other protocols. The
+awaiting a change, does not stall the connection's other protocols. A request
+that names no method the session serves, or whose envelope is malformed, is
+answered as it is read, ahead of every request read after it. The
 reader never blocks on a busy protocol, so its queue is unbounded unless an
 operator sets a per-protocol count or byte bound, which closes a connection
 that exceeds it. A session
-holds its own mempool snapshot, chain cursor and acquired ledger state, so chain
-sync and ledger state acquisition are not served over HTTP, where the session
-ends with the response. The cursor serves a block only once the ledger has
+holds its own mempool snapshot, chain cursor and acquired ledger state. Over
+HTTP, as in Ogmios, every method is served on a session that ends with the
+response, so a cursor or acquired state a request opens is released with it.
+The cursor serves a block only once the ledger has
 applied it. An acquired ledger state is a database snapshot pinned at one chain
 point; it is closed after the node-to-client view lifetime and reopened at the
 same point by the next query, which is refused as expired if the point has been

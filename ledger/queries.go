@@ -621,6 +621,8 @@ func (ls *LedgerState) queryInTxnWithTransition(
 		return ls.queryChainDepNonces(ctx, at, txn)
 	case *RewardsProvenanceQuery:
 		return ls.queryRewardsProvenance(ctx, q, at, txn)
+	case *DecodedUtxosQuery:
+		return ls.queryDecodedUtxos(ctx, q, at, txn)
 	default:
 		return nil, fmt.Errorf("unsupported query type: %T", q)
 	}
@@ -1063,12 +1065,10 @@ func (ls *LedgerState) eraHistoryBounds(
 		return nil, 0, dbErr
 	}
 	eraEpochs := make([][]models.Epoch, currentIdx+1)
-	for i, entry := range shape.Eras[:currentIdx+1] {
-		epochs, dbErr := ls.ledgerDB().GetEpochsByEra(entry.EraID, txn)
-		if dbErr != nil {
-			return nil, 0, dbErr
+	for _, epoch := range allEpochs {
+		if i, ok := shape.EraIndex(epoch.EraId); ok && i <= currentIdx {
+			eraEpochs[i] = append(eraEpochs[i], epoch)
 		}
-		eraEpochs[i] = epochs
 	}
 	var gapStart []any
 	for i, entry := range shape.Eras[:currentIdx+1] {
@@ -3115,48 +3115,56 @@ func (ls *LedgerState) queryShelleyUtxoByAddress(
 	at QueryPoint,
 	txn ledgerdb.Txn,
 ) (any, error) {
-	ret := make(map[olocalstatequery.UtxoId]ledger.TransactionOutput)
+	utxos, err := ls.utxosByAddressAt(addrs, at, txn)
+	if err != nil {
+		return nil, err
+	}
+	return utxoMapReply(utxos)
+}
+
+// utxosByAddressAt returns the outputs that pay to one of addrs, live at the
+// tip or at a pinned at.
+func (ls *LedgerState) utxosByAddressAt(
+	addrs []ledger.Address,
+	at QueryPoint,
+	txn ledgerdb.Txn,
+) ([]lcommon.Utxo, error) {
 	if len(addrs) == 0 {
-		return []any{ret}, nil
+		return nil, nil
 	}
 	addrs, err := dedupeAddresses(addrs)
 	if err != nil {
 		return nil, err
 	}
-	var utxos []models.Utxo
 	view, err := ls.liveUtxoView(at, txn)
 	if err != nil {
 		return nil, err
 	}
 	if view != nil {
 		defer view.Close()
-		utxos, err = utxosByAddressInView(addrs, view)
-	} else if at.pinned() {
+		return utxosByAddressInView(addrs, view)
+	}
+	if at.pinned() {
 		return nil, ErrUtxoAsOfUnavailable
-	} else {
-		utxos, err = ls.liveUtxosByAddress(addrs, txn)
 	}
-	if err != nil {
-		return nil, err
-	}
+	return ls.liveUtxosByAddress(addrs, txn)
+}
+
+// utxoMapReply is the GetUTxOByAddress and GetUTxOByTxIn reply holding utxos.
+func utxoMapReply(utxos []lcommon.Utxo) (any, error) {
+	ret := make(
+		map[olocalstatequery.UtxoId]ledger.TransactionOutput,
+		len(utxos),
+	)
 	for _, utxo := range utxos {
-		txOut, err := utxo.Decode()
+		txOut, err := localStateQueryTransactionOutput(utxo.Output)
 		if err != nil {
 			return nil, err
 		}
-		txOut, err = localStateQueryTransactionOutput(txOut)
-		if err != nil {
-			return nil, err
-		}
-		txId, err := lcommon.NewBlake2b256Checked(utxo.TxId)
-		if err != nil {
-			return nil, fmt.Errorf("utxo by address tx id: %w", err)
-		}
-		utxoId := olocalstatequery.UtxoId{
-			Hash: txId,
-			Idx:  int(utxo.OutputIdx),
-		}
-		ret[utxoId] = txOut
+		ret[olocalstatequery.UtxoId{
+			Hash: utxo.Id.Id(),
+			Idx:  int(utxo.Id.Index()),
+		}] = txOut
 	}
 	return []any{ret}, nil
 }
@@ -3554,9 +3562,22 @@ func (ls *LedgerState) queryShelleyUtxoByTxIn(
 	at QueryPoint,
 	txn ledgerdb.Txn,
 ) (any, error) {
-	ret := make(map[olocalstatequery.UtxoId]ledger.TransactionOutput)
+	utxos, err := ls.utxosByTxInAt(txIns, at, txn)
+	if err != nil {
+		return nil, err
+	}
+	return utxoMapReply(utxos)
+}
+
+// utxosByTxInAt returns the outputs txIns name that are live at the tip or at
+// a pinned at.
+func (ls *LedgerState) utxosByTxInAt(
+	txIns []ledger.ShelleyTransactionInput,
+	at QueryPoint,
+	txn ledgerdb.Txn,
+) ([]lcommon.Utxo, error) {
 	if len(txIns) == 0 {
-		return []any{ret}, nil
+		return nil, nil
 	}
 	refs := make([]models.UtxoId, len(txIns))
 	for i, txIn := range txIns {
@@ -3591,24 +3612,13 @@ func (ls *LedgerState) queryShelleyUtxoByTxIn(
 	if err != nil {
 		return nil, err
 	}
-	for _, utxo := range utxos {
-		txOut, err := utxo.Decode()
+	ret := make([]lcommon.Utxo, 0, len(utxos))
+	for i := range utxos {
+		utxo, err := decodeLiveUtxo(&utxos[i])
 		if err != nil {
 			return nil, err
 		}
-		txOut, err = localStateQueryTransactionOutput(txOut)
-		if err != nil {
-			return nil, err
-		}
-		txId, err := lcommon.NewBlake2b256Checked(utxo.TxId)
-		if err != nil {
-			return nil, fmt.Errorf("utxo by tx in tx id: %w", err)
-		}
-		utxoId := olocalstatequery.UtxoId{
-			Hash: txId,
-			Idx:  int(utxo.OutputIdx),
-		}
-		ret[utxoId] = txOut
+		ret = append(ret, utxo)
 	}
-	return []any{ret}, nil
+	return ret, nil
 }

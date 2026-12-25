@@ -139,10 +139,9 @@ func TestBlockProducerReadyOnlyConstrainsBlockProducers(t *testing.T) {
 }
 
 // TestReadinessChecksRunOutsideTheLifecycleGates pins that a probe holds the
-// lifecycle gates only to read the components it checks. The chain-switch and
-// chainsync callback handlers TryLock liveLifecycleMu and drop their work when
-// it is held, so a check that ran under the gates, such as a database read
-// waiting behind a long write, would make a healthy node drop those events.
+// lifecycle gates only to read the components it checks. A check that ran
+// under the gates, such as a database read waiting behind a long write, would
+// hold off a shutdown or a live restore.
 func TestReadinessChecksRunOutsideTheLifecycleGates(t *testing.T) {
 	t.Parallel()
 
