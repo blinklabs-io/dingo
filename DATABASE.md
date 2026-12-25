@@ -2714,8 +2714,11 @@ transaction writes it; the transaction that writes the decision's ratified and
 expired marks -- the background ratification job's, or the next boundary's --
 deletes it. A background job can decide while the boundary is running. Its
 writer waits for the boundary to release the write phase, then checks that
-the same pending record is still present before applying the decision.
-A rollback below `boundary_slot` removes it through the set's
+the same pending record is still present before applying the decision. A failed
+write is tried again after a wait that doubles from one second to one minute,
+until it commits, the next boundary takes the decision over, a rollback removes
+the boundary or the ledger closes.
+A rollback below `boundary_slot` removes the record through the set's
 journal. Start-up with the record present rewinds below the boundary through
 a rollback intent, because the state the decision must be taken on no longer
 exists; a rewind beyond the intent's block limit fails start-up.
