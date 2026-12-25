@@ -2206,8 +2206,8 @@ func WithShelleyKESAgentShared(shared bool) ConfigOptionFunc {
 // signing key file (DINGO_LEIOS_VOTE_SIGNING_KEY_FILE): a Cardano text
 // envelope, a JSON array of envelopes, or a legacy raw hex scalar. When set on
 // a block producer, the node emits votes for endorser blocks for the committee
-// seats the keys hold. Experimental; runs with the Leios runtime (leios
-// runMode, the Musashi or Dijkstra network, or a Dijkstra start era).
+// seats the keys hold. Experimental; votes start once the chain reaches
+// Dijkstra.
 func WithLeiosVoteSigningKeyFile(path string) ConfigOptionFunc {
 	return func(c *Config) {
 		c.cfg.LeiosVoteSigningKeyFile = path
@@ -2229,7 +2229,7 @@ func WithLeiosPersistenceRetentionSlots(slots uint64) ConfigOptionFunc {
 // kept off-chain and overridable here rather than as protocol parameters.
 // When unset, the one-second reference defaults are converted to the Shelley
 // slot duration, rounding up to whole slots. Explicit overrides remain slot
-// counts. Experimental, leios runMode only.
+// counts. Experimental.
 func WithLeiosPipelineTiming(timing leios.PipelineTiming) ConfigOptionFunc {
 	return func(c *Config) {
 		t := timing
