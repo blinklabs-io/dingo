@@ -121,7 +121,7 @@ func (n *Node) ledgerStateConfigBase() ledger.LedgerStateConfig {
 			n.config.pluginSelections[hostplugin.CapabilityMempool].Config["capacity"],
 		),
 		EnableDijkstra:  n.config.experimentalDijkstraEnabled(),
-		LeiosStorage:    n.config.leiosRuntimeEnabled(),
+		LeiosStorage:    true,
 		StartInDijkstra: n.config.startEra.IsDijkstra(),
 		// Parallel block-decode pipeline for the chainsync replay loop
 		// (phase 1 of the pipeline). Not consensus-affecting; off by default.

@@ -463,6 +463,14 @@ Leios separates ranking blocks from endorser blocks, votes and certificates.
 Ranking-chain synchronization alone does not establish the availability or
 validity of the transactions referenced by an endorser-block closure.
 
+Linear Leios is part of every Dijkstra-era chain, and any network may fork into
+Dijkstra while a node is running. Certificate verification, endorser-block
+tracking and the Leios mini-protocols are therefore always composed; the chain
+decides when they act. Leios requests to a peer wait until it has negotiated a
+node-to-node version carrying the mini-protocols and the ledger or that peer's
+headers have reached Dijkstra. Musashi, the leios run mode and a Dijkstra start
+era skip that wait. Forging endorser blocks stays an explicit opt-in.
+
 Announcements, body retrieval, validation, committee voting and certificate
 formation are separate stages. Only an authenticated, validated certified
 closure may contribute ledger effects. Pending work and rollback handling
