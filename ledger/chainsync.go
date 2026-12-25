@@ -7354,9 +7354,12 @@ func (ls *LedgerState) handleEventBlockfetchBlockDeferredInternal(
 				time.Since(ls.activeBlockfetchStart),
 			)
 		}
+		// The armed timer is the near-tip first-block watchdog whatever its
+		// escalated duration: after repeated misses that duration equals
+		// blockfetchBusyTimeout, and the first block must still start a fresh
+		// streaming window rather than leave only the remainder.
 		if ls.chainsyncBlockfetchTimeoutTimer != nil &&
-			ls.activeBlockfetchTimeout > 0 &&
-			ls.activeBlockfetchTimeout < blockfetchBusyTimeout {
+			ls.activeNearTipFirstBlockWatchdog {
 			ls.armBlockfetchTimeoutForLocked(
 				ls.activeBlockfetchConnId,
 				blockfetchBusyTimeout,
@@ -11371,16 +11374,31 @@ func nearTipFirstBlockTimeout(misses int) time.Duration {
 //
 // The caller must hold chainsyncBlockfetchMutex.
 func (ls *LedgerState) blockfetchTimeoutLocked() time.Duration {
-	headerCount := ls.chain.HeaderCount()
-	timeout := blockfetchTimeout(headerCount)
+	timeout, _, _ := ls.blockfetchDispatchPolicyLocked()
+	return timeout
+}
+
+// blockfetchDispatchPolicyLocked returns the first watchdog bound for the
+// queued header range, whether that range takes the near-tip first-block
+// policy, and the range's start point.
+//
+// The caller must hold chainsyncBlockfetchMutex.
+func (ls *LedgerState) blockfetchDispatchPolicyLocked() (
+	time.Duration,
+	bool,
+	ocommon.Point,
+) {
+	timeout := blockfetchTimeout(ls.chain.HeaderCount())
 	if timeout != blockfetchNearTipTimeout {
-		return timeout
+		return timeout, false, ocommon.Point{}
 	}
 	start, _ := ls.chain.HeaderRange(BlockfetchBatchSize)
 	if ls.nearTipTimeoutEscalation.matches(start) {
-		return nearTipFirstBlockTimeout(ls.nearTipTimeoutEscalation.misses)
+		timeout = nearTipFirstBlockTimeout(
+			ls.nearTipTimeoutEscalation.misses,
+		)
 	}
-	return timeout
+	return timeout, true, start
 }
 
 // noteNearTipFirstBlockTimeoutLocked records a first-block timeout of the
@@ -11409,10 +11427,10 @@ func (ls *LedgerState) noteNearTipFirstBlockTimeoutLocked(
 func (ls *LedgerState) armBlockfetchTimeoutLocked(
 	connId ouroboros.ConnectionId,
 ) {
-	ls.armBlockfetchTimeoutForLocked(
-		connId,
-		ls.blockfetchTimeoutLocked(),
-	)
+	timeout, nearTip, start := ls.blockfetchDispatchPolicyLocked()
+	ls.armBlockfetchTimeoutForLocked(connId, timeout)
+	ls.activeNearTipFirstBlockWatchdog = nearTip
+	ls.activeNearTipStart = start
 }
 
 // armBlockfetchTimeoutForLocked replaces the active watchdog. Replacing the
@@ -11434,6 +11452,7 @@ func (ls *LedgerState) armBlockfetchTimeoutForLocked(
 	ls.chainsyncBlockfetchTimerGeneration++
 	currentGeneration := ls.chainsyncBlockfetchTimerGeneration
 	ls.activeBlockfetchTimeout = timeout
+	ls.activeNearTipFirstBlockWatchdog = false
 
 	// Start timeout timer for blockfetch operation. Near-tip windows use the
 	// stricter first-block policy; bulk windows keep the catch-up bound. The
@@ -11989,9 +12008,10 @@ func (ls *LedgerState) handleBlockfetchTimeoutLocked(
 		BlockfetchBatchSize,
 		BlockfetchMaxRangeBytes,
 	)
-	if !ls.firstBlockReceived &&
-		headerCount <= shadowBlockfetchMaxHeaders {
-		ls.noteNearTipFirstBlockTimeoutLocked(headerStart)
+	// Classify from the range as dispatched: headers queued while the request
+	// was in flight must not hide a genuine first-block miss.
+	if !ls.firstBlockReceived && ls.activeNearTipFirstBlockWatchdog {
+		ls.noteNearTipFirstBlockTimeoutLocked(ls.activeNearTipStart)
 	}
 	excluded := []ouroboros.ConnectionId{currentConnId}
 	shadowConnId := ls.shadowBlockfetchConnId

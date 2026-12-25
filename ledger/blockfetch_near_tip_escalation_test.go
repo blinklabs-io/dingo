@@ -15,12 +15,14 @@
 package ledger
 
 import (
+	"fmt"
 	"io"
 	"log/slog"
 	"testing"
 	"time"
 
 	ouroboros "github.com/blinklabs-io/gouroboros"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -91,9 +93,11 @@ func TestNearTipTimeoutEscalationResetsOnRangeProgress(t *testing.T) {
 	ls := newNearTipEscalationLedger(t, connId)
 	start, _ := ls.chain.HeaderRange(BlockfetchBatchSize)
 	var pending pendingPublishes
-	handleBlockfetchTimeoutForTest(ls, connId, &pending)
-	ls.activeBlockfetchConnId = connId
-	handleBlockfetchTimeoutForTest(ls, connId, &pending)
+	for range 2 {
+		armedNearTipTimeout(ls, connId)
+		handleBlockfetchTimeoutForTest(ls, connId, &pending)
+		ls.activeBlockfetchConnId = connId
+	}
 	require.Equal(
 		t,
 		4*blockfetchNearTipTimeout,
@@ -158,30 +162,119 @@ func TestNearTipTimeoutAfterFirstBlockDoesNotEscalate(t *testing.T) {
 	)
 }
 
-func TestBlockfetchFirstBlockReplacesEscalatedNearTipWatchdog(t *testing.T) {
+func TestBlockfetchFirstBlockReplacesNearTipWatchdog(t *testing.T) {
+	t.Parallel()
+
+	// misses 0..3 arm 5s, 10s, 20s and the 30s cap. Every one is the
+	// first-block watchdog and the first block must replace it, including at
+	// the cap where the duration already equals the streaming bound.
+	for misses, wantArmed := range []time.Duration{
+		blockfetchNearTipTimeout,
+		2 * blockfetchNearTipTimeout,
+		4 * blockfetchNearTipTimeout,
+		blockfetchBusyTimeout,
+	} {
+		t.Run(wantArmed.String(), func(t *testing.T) {
+			t.Parallel()
+
+			connId := testChainsyncConnId(6000, 3001)
+			ls := newNearTipEscalationLedger(t, connId)
+			ls.chainsyncBlockfetchReadyChan = make(chan struct{})
+			cacheEpochWithoutNonce(t, ls, 100)
+			start, _ := ls.chain.HeaderRange(BlockfetchBatchSize)
+			if misses > 0 {
+				ls.nearTipTimeoutEscalation = nearTipTimeoutEscalationState{
+					slot:   start.Slot,
+					hash:   string(start.Hash),
+					misses: misses,
+				}
+			}
+
+			ls.chainsyncBlockfetchMutex.Lock()
+			ls.armBlockfetchTimeoutLocked(connId)
+			armedGeneration := ls.chainsyncBlockfetchTimerGeneration
+			require.Equal(t, wantArmed, ls.activeBlockfetchTimeout)
+			ls.chainsyncBlockfetchMutex.Unlock()
+			require.NoError(t, handleEventBlockfetchBlockDeferred(
+				ls,
+				BlockfetchEvent{
+					ConnectionId: connId,
+					Block:        &mockBabbageBlock{slot: 1},
+					RawBlock:     []byte{0x01},
+					Point:        ocommon.NewPoint(1, []byte{0x01}),
+				},
+				nil,
+			))
+			ls.chainsyncBlockfetchMutex.Lock()
+			assert.Equal(t, blockfetchBusyTimeout, ls.activeBlockfetchTimeout)
+			assert.Greater(
+				t,
+				ls.chainsyncBlockfetchTimerGeneration,
+				armedGeneration,
+				"first block must replace the near-tip watchdog",
+			)
+			ls.pendingBlockfetchEvents = nil
+			ls.blockfetchRequestRangeCleanup()
+			ls.chainsyncBlockfetchMutex.Unlock()
+		})
+	}
+}
+
+func TestNearTipMissRecordedFromDispatchedRange(t *testing.T) {
 	t.Parallel()
 
 	connId := testChainsyncConnId(6000, 3001)
 	ls := newNearTipEscalationLedger(t, connId)
-	ls.chainsyncBlockfetchReadyChan = make(chan struct{})
-	cacheEpochWithoutNonce(t, ls, 100)
+	start, _ := ls.chain.HeaderRange(BlockfetchBatchSize)
 
-	ls.chainsyncBlockfetchMutex.Lock()
-	ls.armBlockfetchTimeoutForLocked(connId, 2*blockfetchNearTipTimeout)
-	ls.chainsyncBlockfetchMutex.Unlock()
-	require.NoError(t, handleEventBlockfetchBlockDeferred(
-		ls,
-		BlockfetchEvent{
-			ConnectionId: connId,
-			Block:        &mockBabbageBlock{slot: 1},
-			RawBlock:     []byte{0x01},
-			Point:        ocommon.NewPoint(1, []byte{0x01}),
+	// Dispatched with one queued header, then headers arrive during the
+	// fetch until the queue exceeds the near-tip window.
+	armedNearTipTimeout(ls, connId)
+	prev := lcommon.NewBlake2b256(
+		testHashBytes("deep-catchup-hdr-0"),
+	)
+	for i := 1; i <= shadowBlockfetchMaxHeaders; i++ {
+		hash := lcommon.NewBlake2b256(
+			testHashBytes(fmt.Sprintf("late-hdr-%d", i)),
+		)
+		require.NoError(t, ls.chain.AddBlockHeader(
+			t.Context(),
+			mockHeader{
+				hash:        hash,
+				prevHash:    prev,
+				blockNumber: uint64(i + 1),
+				slot:        uint64(i + 1),
+			},
+		))
+		prev = hash
+	}
+	require.Greater(
+		t,
+		ls.chain.HeaderCount(),
+		shadowBlockfetchMaxHeaders,
+	)
+
+	var pending pendingPublishes
+	handleBlockfetchTimeoutForTest(ls, connId, &pending)
+	assert.True(t, ls.nearTipTimeoutEscalation.matches(start))
+	assert.Equal(t, 1, ls.nearTipTimeoutEscalation.misses)
+}
+
+func TestBulkDispatchTimeoutIsNotNearTipMiss(t *testing.T) {
+	t.Parallel()
+
+	connId := testChainsyncConnId(6000, 3001)
+	bulkChain, _ := buildDeepCatchupChain(t, shadowBlockfetchMaxHeaders+1)
+	ls := &LedgerState{
+		chain:                    bulkChain,
+		activeBlockfetchConnId:   connId,
+		selectedBlockfetchConnId: connId,
+		config: LedgerStateConfig{
+			Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		},
-		nil,
-	))
-	ls.chainsyncBlockfetchMutex.Lock()
-	assert.Equal(t, blockfetchBusyTimeout, ls.activeBlockfetchTimeout)
-	ls.pendingBlockfetchEvents = nil
-	ls.blockfetchRequestRangeCleanup()
-	ls.chainsyncBlockfetchMutex.Unlock()
+	}
+	require.Equal(t, blockfetchBusyTimeout, armedNearTipTimeout(ls, connId))
+	var pending pendingPublishes
+	handleBlockfetchTimeoutForTest(ls, connId, &pending)
+	assert.Zero(t, ls.nearTipTimeoutEscalation.misses)
 }
