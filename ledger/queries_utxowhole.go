@@ -130,6 +130,20 @@ func (ls *LedgerState) queryShelleyUtxoWhole(
 	at QueryPoint,
 	txn ledgerdb.Txn,
 ) (any, error) {
+	return ls.readUtxoWhole(ctx, at, txn, liveUtxoWhole)
+}
+
+// readUtxoWhole returns what read makes of every UTxO live at the tip, or at a
+// pinned at as of that exact point. It holds the admission until read returns.
+func (ls *LedgerState) readUtxoWhole(
+	ctx context.Context,
+	at QueryPoint,
+	txn ledgerdb.Txn,
+	read func(
+		ctx context.Context,
+		each func(func(*models.Utxo) error) error,
+	) (any, error),
+) (any, error) {
 	// Detach an acquired view before waiting for admission. Queued whole-UTxO
 	// queries must not retain database snapshots or read connections while the
 	// admitted query completes.
@@ -159,9 +173,9 @@ func (ls *LedgerState) queryShelleyUtxoWhole(
 	}
 	if view != nil {
 		defer view.Close()
-		return liveUtxoWhole(ctx, eachInView(view))
+		return read(ctx, eachInView(view))
 	}
-	return liveUtxoWhole(ctx, func(fn func(*models.Utxo) error) error {
+	return read(ctx, func(fn func(*models.Utxo) error) error {
 		return ls.iterateLiveUtxos(txn, fn)
 	})
 }

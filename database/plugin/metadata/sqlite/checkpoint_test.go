@@ -20,9 +20,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -380,12 +377,18 @@ func TestCheckpointWALSchedulesTruncateEveryNthTick(t *testing.T) {
 }
 
 // TestCheckpointWALResetsWALUnderSaturatedWriter drives the TRUNCATE tick
-// against a writer that runs one write transaction after another, as the
-// IndexerDB catch-up writer does. TRUNCATE needs an instant with no write
-// transaction open; a tick that only tries finds the writer lock held every
-// time, PASSIVE copies every frame, and the WAL is never reset, so it grows
-// with the whole catch-up. After each tick the WAL may hold only the frames
-// committed since that tick began.
+// against a writer that is inside a write transaction every time a tick
+// starts, as the IndexerDB catch-up writer is. TRUNCATE needs an instant with
+// no write transaction open; a tick that only tries finds the writer lock held
+// and the WAL is never reset, so it grows with the whole catch-up. A tick that
+// holds the writer connection queues behind the open transaction, and
+// TRUNCATE then runs once it has committed.
+//
+// The writer is gated on explicit signals. For each tick it opens a write
+// transaction and parks before committing; the tick starts while that
+// transaction is open. The test commits it only once the tick is waiting for
+// the write connection, and releases the writer's next transaction only after
+// the tick has finished, so no interleaving depends on scheduling.
 func TestCheckpointWALResetsWALUnderSaturatedWriter(t *testing.T) {
 	t.Parallel()
 	dataDir := t.TempDir()
@@ -409,30 +412,29 @@ func TestCheckpointWALResetsWALUnderSaturatedWriter(t *testing.T) {
 
 	const (
 		rowsPerCommit = 4
-		// Every page a commit touches is one frame: the payload's overflow
-		// pages, the b-tree pages and the freelist. The bound is several
-		// times what a commit of rowsPerCommit rows writes.
-		maxFramesPerCommit      = 64
-		pageSize                = 4096
-		ticks                   = 8
-		commitsPerTick          = 30
-		maxTruncateBusyAttempts = 5
+		pageSize      = 4096
+		ticks         = 8
 	)
-	var commits atomic.Int64
-	stop := make(chan struct{})
-	writerDone := make(chan error, 1)
+	var (
+		begin     = make(chan struct{})
+		open      = make(chan error, 1)
+		commit    = make(chan struct{})
+		committed = make(chan error, 1)
+		quit      = make(chan struct{})
+		writerEnd = make(chan struct{})
+	)
 	go func() {
+		defer close(writerEnd)
 		payload := make([]byte, pageSize)
 		for {
 			select {
-			case <-stop:
-				writerDone <- nil
+			case <-quit:
 				return
-			default:
+			case <-begin:
 			}
 			tx, beginErr := writeDB.BeginTx(context.Background(), nil)
 			if beginErr != nil {
-				writerDone <- beginErr
+				open <- beginErr
 				return
 			}
 			for i := range rowsPerCommit {
@@ -443,27 +445,26 @@ func TestCheckpointWALResetsWALUnderSaturatedWriter(t *testing.T) {
 					payload,
 				); execErr != nil {
 					_ = tx.Rollback()
-					writerDone <- execErr
+					open <- execErr
 					return
 				}
 			}
-			if commitErr := tx.Commit(); commitErr != nil {
-				writerDone <- commitErr
+			open <- nil
+			select {
+			case <-quit:
+				_ = tx.Rollback()
 				return
+			case <-commit:
 			}
-			commits.Add(1)
+			committed <- tx.Commit()
 		}
 	}()
-	var stopOnce sync.Once
-	var writerErr error
-	stopWriter := func() error {
-		stopOnce.Do(func() {
-			close(stop)
-			writerErr = <-writerDone
-		})
-		return writerErr
-	}
-	t.Cleanup(func() { _ = stopWriter() })
+	// Runs before the store is closed, so a failing assertion cannot leave
+	// the writer parked on an open transaction.
+	defer func() {
+		close(quit)
+		<-writerEnd
+	}()
 
 	var logs bytes.Buffer
 	tick := checkpointWALRunnerHoldingWriter(
@@ -471,64 +472,81 @@ func TestCheckpointWALResetsWALUnderSaturatedWriter(t *testing.T) {
 		writeDB,
 		slog.New(slog.NewTextHandler(&logs, nil)),
 	)
+	walPath := filepath.Join(dataDir, "metadata.sqlite-wal")
 	for i := range ticks {
-		want := commits.Load() + commitsPerTick
+		logs.Reset()
+		// The writer holds a write transaction when the tick starts.
+		begin <- struct{}{}
+		require.NoError(t, testutil.RequireReceive(
+			t, open, 30*time.Second, "writer did not open a transaction",
+		))
+		waitsBefore := writeDB.Stats().WaitCount
+		tickDone := make(chan error, 1)
+		go func() {
+			tickDone <- tick(t.Context(), true)
+		}()
+		// The tick either finishes without waiting for the writer
+		// connection, which leaves the writer's lock in its way, or queues
+		// for the connection behind the open transaction.
+		var tickErr error
+		finished := false
 		testutil.WaitForCondition(
 			t,
-			func() bool { return commits.Load() >= want },
+			func() bool {
+				if writeDB.Stats().WaitCount > waitsBefore {
+					return true
+				}
+				select {
+				case tickErr = <-tickDone:
+					finished = true
+					return true
+				default:
+					return false
+				}
+			},
 			30*time.Second,
-			"the writer stopped committing",
+			"tick neither finished nor queued for the write connection",
 		)
-		// A tick whose PASSIVE phase could not drain the WAL never reaches
-		// TRUNCATE; it loses a race with the writer's own commits and
-		// automatic checkpoints, so it is retried until the deadline. Only a
-		// busy TRUNCATE counts against the budget, because that is the
-		// outcome the writer reservation prevents.
-		var before, after int64
-		var info os.FileInfo
-		truncateBusy := 0
-		deadline := time.Now().Add(30 * time.Second)
-		for {
-			logs.Reset()
-			before = commits.Load()
-			require.NoError(t, tick(t.Context(), true))
-			var statErr error
-			info, statErr = os.Stat(
-				filepath.Join(dataDir, "metadata.sqlite-wal"),
-			)
+		if finished {
+			require.NoError(t, tickErr)
+			info, statErr := os.Stat(walPath)
 			require.NoError(t, statErr)
-			after = commits.Load()
-			if !strings.Contains(logs.String(), "will retry next tick") {
-				break
-			}
-			if strings.Contains(logs.String(), "checkpoint(TRUNCATE)") {
-				truncateBusy++
-				require.Less(
-					t,
-					truncateBusy,
-					maxTruncateBusyAttempts,
-					"TRUNCATE was busy on every attempt of tick %d (%s)",
-					i,
-					logs.String(),
-				)
-			}
-			require.True(
+			require.FailNowf(
 				t,
-				time.Now().Before(deadline),
-				"tick %d never drained the WAL (%s)",
+				"tick did not reserve the writer connection",
+				"tick %d ran TRUNCATE beside the writer's open "+
+					"transaction and left a %d byte WAL (%s)",
 				i,
+				info.Size(),
 				logs.String(),
 			)
 		}
-		require.LessOrEqual(
+		// The writer commits, then parks until the next tick, so TRUNCATE
+		// runs with the commit's frames in the WAL and no other writer.
+		commit <- struct{}{}
+		require.NoError(t, testutil.RequireReceive(
+			t, committed, 30*time.Second, "writer did not commit",
+		))
+		require.NoError(t, testutil.RequireReceive(
+			t, tickDone, 30*time.Second, "tick did not finish",
+		))
+		require.NotContains(
 			t,
-			info.Size(),
-			(after-before+1)*maxFramesPerCommit*pageSize,
-			"tick %d left the WAL holding frames committed before it began; "+
-				"TRUNCATE did not reset it (%s)",
+			logs.String(),
+			"will retry next tick",
+			"tick %d did not reset the WAL (%s)",
 			i,
 			logs.String(),
 		)
+		info, statErr := os.Stat(walPath)
+		require.NoError(t, statErr)
+		require.Zero(
+			t,
+			info.Size(),
+			"tick %d left %d bytes in the WAL; TRUNCATE did not reset it (%s)",
+			i,
+			info.Size(),
+			logs.String(),
+		)
 	}
-	require.NoError(t, stopWriter())
 }

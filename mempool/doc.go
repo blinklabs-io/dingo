@@ -65,6 +65,13 @@
 // A rebuild that commits before the ledger has applied the latest update is
 // retried the same way while the pool holds transactions.
 //
+// If the ledger moves during admission, an API submission (WithAPISubmission)
+// waits for a new state when the validator is a TxValidationSettledProvider.
+// The five-second retry limit starts with the first validation, not while
+// the submission waits for a slot. Work in progress can finish, but no new
+// attempt starts after the limit. Peer and local submissions do not wait
+// for a ledger publication.
+//
 // # Snapshots
 //
 // SnapshotTransactions and SnapshotHashes report the pool together with the

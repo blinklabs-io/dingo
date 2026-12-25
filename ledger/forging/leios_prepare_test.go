@@ -90,6 +90,45 @@ func TestLeiosPreparationMatchesSerial(t *testing.T) {
 	}
 }
 
+func TestLeiosPreparationReusesMatchingDecodedTransaction(t *testing.T) {
+	t.Parallel()
+	txs := preparationCandidates(t, 2)
+	baseline := prepareLeiosCandidate(txs[0])
+	require.NoError(t, baseline.err)
+
+	decoded, err := decodeMempoolTx(txs[0])
+	require.NoError(t, err)
+	txs[0].Decoded = decoded
+	matching := prepareLeiosCandidate(txs[0])
+	require.NoError(t, matching.err)
+	require.Same(t, decoded, matching.tx)
+	require.Equal(t, baseline.blockTx, matching.blockTx)
+
+	other, err := decodeMempoolTx(txs[1])
+	require.NoError(t, err)
+	txs[0].Decoded = other
+	stale := prepareLeiosCandidate(txs[0])
+	require.NoError(t, stale.err)
+	require.NotSame(t, other, stale.tx)
+	require.Equal(t, baseline.tx.Cbor(), stale.tx.Cbor())
+	require.Equal(t, baseline.blockTx, stale.blockTx)
+
+	txs[0].Decoded = decoded
+	txs[0].Type++
+	withoutDecoded := txs[0]
+	withoutDecoded.Decoded = nil
+	want := prepareLeiosCandidate(withoutDecoded)
+	wrongType := prepareLeiosCandidate(txs[0])
+	require.Equal(t, want.blockTx, wrongType.blockTx)
+	if want.err != nil {
+		require.EqualError(t, wrongType.err, want.err.Error())
+	} else {
+		require.NoError(t, wrongType.err)
+		require.NotSame(t, decoded, wrongType.tx)
+		require.Equal(t, want.tx.Cbor(), wrongType.tx.Cbor())
+	}
+}
+
 func TestLeiosPreparationCancellationJoinsAndBoundsWork(t *testing.T) {
 	t.Parallel()
 	txs := preparationCandidates(t, 3*leiosPreparationWindow)
@@ -302,5 +341,27 @@ func BenchmarkLeiosPreparation(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func BenchmarkLeiosPreparationDecoded(b *testing.B) {
+	txs := preparationCandidates(b, 8854)
+	for i := range txs {
+		decoded, err := decodeMempoolTx(txs[i])
+		if err != nil {
+			b.Fatal(err)
+		}
+		txs[i].Decoded = decoded
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		p := newLeiosCandidatePreparation(txs, 1)
+		for range txs {
+			candidate, err := p.next(b.Context())
+			if err != nil || candidate.err != nil {
+				b.Fatal(err, candidate.err)
+			}
+		}
+		p.close()
 	}
 }

@@ -361,7 +361,8 @@ type MempoolConfig struct {
 	// MaxAPISubmissions sizes the validation-slot pool reserved for
 	// transactions submitted through an API (see WithAPISubmission). It is
 	// separate from the pool used by peer relay, so API load never takes
-	// capacity from relay. Zero uses the size of the peer pool.
+	// capacity from relay. A submission that waits for a moving ledger keeps
+	// its slot. Zero uses the size of the peer pool.
 	MaxAPISubmissions int
 	// Selection is the order BlockCandidates offers transactions to block
 	// production. Empty means SelectionAdmission.
@@ -2149,6 +2150,10 @@ const maxRevalidationCatchupRounds = 16
 // because the ledger moved under it.
 const maxAdmissionReconciles = 2
 
+// apiSettleWait bounds how long an API submission keeps retrying while the
+// ledger moves under its admission.
+const apiSettleWait = 5 * time.Second
+
 // ErrValidationPanic marks an error that stands in for a panic raised while
 // validating a transaction.
 var ErrValidationPanic = errors.New("mempool: transaction validation panicked")
@@ -2156,7 +2161,8 @@ var ErrValidationPanic = errors.New("mempool: transaction validation panicked")
 // ErrPendingStateMoved is returned by AddTransaction when the ledger kept
 // publishing new state while the transaction was being admitted, so no
 // verdict was reached. It is not a rejection: the same transaction may be admitted
-// once the ledger settles.
+// once the ledger settles. An API submission is retried for apiSettleWait
+// before it gets this error, if the validator is a TxValidationSettledProvider.
 var ErrPendingStateMoved = errors.New(
 	"mempool: ledger moved since pending transactions were validated",
 )
@@ -2223,7 +2229,7 @@ func (m *Mempool) rebuildOverlay(ctx context.Context) error {
 	}
 	m.rebuildMutex.Lock()
 	defer m.rebuildMutex.Unlock()
-	return m.rebuildOverlayLocked(ctx, observations)
+	return m.rebuildOverlayLocked(ctx, observations, time.Time{})
 }
 
 // reconcileOverlay rebuilds the pool for an admission that validated against
@@ -2232,6 +2238,7 @@ func (m *Mempool) rebuildOverlay(ctx context.Context) error {
 func (m *Mempool) reconcileOverlay(
 	ctx context.Context,
 	seen *utxoOverlay,
+	retryDeadline time.Time,
 ) error {
 	observations := newMutationObservations()
 	defer emitCollectedMutations(ctx, observations)
@@ -2246,18 +2253,24 @@ func (m *Mempool) reconcileOverlay(
 	if replaced {
 		return nil
 	}
-	return m.rebuildOverlayLocked(ctx, observations)
+	return m.rebuildOverlayLocked(ctx, observations, retryDeadline)
 }
 
 // rebuildOverlayLocked runs rebuildOverlay with rebuildMutex held.
 func (m *Mempool) rebuildOverlayLocked(
 	ctx context.Context,
 	observations *[]mutationObservation,
+	retryDeadline time.Time,
 ) error {
 	// A ledger publication racing the batch invalidates its pinned view. Retry
 	// once from the new live pool; a later chain event provides further retries
 	// without allowing a busy chain to spin here indefinitely.
 	for attempt := range 2 {
+		// Waiting for rebuildMutex or the first pass can use up the
+		// admission's budget. Chain updates have no admission deadline.
+		if admissionRetryExpired(retryDeadline) {
+			return ErrPendingStateMoved
+		}
 		events, err := m.rebuildOverlayAttempt(ctx, observations)
 		if errors.Is(err, errValidationSnapshotChanged) && attempt == 0 {
 			continue
@@ -3302,10 +3315,18 @@ func (m *Mempool) AddTransaction(
 	txHash := txHashRaw.String()
 	var addEvent *event.Event
 	var evictedEvents []event.Event
+	// An API client takes an error for the answer to its transaction, so its
+	// submission waits for a moving ledger to settle. Other callers get
+	// ErrPendingStateMoved at once; peer relay retries it itself.
+	var retryDeadline time.Time
+	if isAPISubmission(ctx) {
+		retryDeadline = time.Now().Add(apiSettleWait)
+	}
 	// Each attempt validates against the pool's state overlay. When the ledger
 	// has moved since that overlay's transactions were validated, some may
 	// already be in the ledger, so the pool is rebuilt and the attempt repeats.
-	for attempt := 0; ; attempt++ {
+	var settled <-chan struct{}
+	for reconciles := 0; ; {
 		var seen *utxoOverlay
 		var attemptedAt time.Time
 		if admission != nil {
@@ -3326,19 +3347,37 @@ func (m *Mempool) AddTransaction(
 		if !errors.Is(err, ErrPendingStateMoved) {
 			break
 		}
-		if attempt == maxAdmissionReconciles {
-			return fmt.Errorf("validate transaction: %w", ErrPendingStateMoved)
+		if admissionRetryExpired(retryDeadline) {
+			return err
 		}
-		if err := m.reconcileOverlay(ctx, seen); err != nil {
-			if errors.Is(err, errValidationSnapshotChanged) ||
-				isValidationSuperseded(err) {
-				return fmt.Errorf(
-					"reconcile pending transactions: %w: %w",
-					ErrPendingStateMoved, err,
-				)
+		if reconciles == maxAdmissionReconciles {
+			err = fmt.Errorf("validate transaction: %w", ErrPendingStateMoved)
+		} else {
+			// Obtained before the rebuild, so a ledger publication that the
+			// rebuilt pool does not cover closes it and cannot be missed.
+			settled = m.txValidationSettledChan()
+			err = m.reconcileOverlay(ctx, seen, retryDeadline)
+			if err == nil {
+				if admissionRetryExpired(retryDeadline) {
+					return ErrPendingStateMoved
+				}
+				reconciles++
+				continue
 			}
-			return fmt.Errorf("reconcile pending transactions: %w", err)
+			if !errors.Is(err, errValidationSnapshotChanged) &&
+				!isValidationSuperseded(err) {
+				return fmt.Errorf("reconcile pending transactions: %w", err)
+			}
+			err = fmt.Errorf(
+				"reconcile pending transactions: %w: %w",
+				ErrPendingStateMoved, err,
+			)
 		}
+		err = m.waitLedgerSettled(ctx, settled, retryDeadline, err)
+		if err != nil {
+			return err
+		}
+		reconciles = 0
 	}
 	if err != nil {
 		return err
@@ -3353,6 +3392,46 @@ func (m *Mempool) AddTransaction(
 		}
 	}
 	return nil
+}
+
+func admissionRetryExpired(deadline time.Time) bool {
+	return !deadline.IsZero() && time.Until(deadline) <= 0
+}
+
+// waitLedgerSettled waits for the ledger publication that closes settled.
+// Only submissions that need to wait allocate a timer.
+func (m *Mempool) waitLedgerSettled(
+	ctx context.Context,
+	settled <-chan struct{},
+	deadline time.Time,
+	moved error,
+) error {
+	if settled == nil || deadline.IsZero() {
+		return moved
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return moved
+	}
+	select {
+	case <-settled:
+		// The publication and the end of the wait can race.
+		if admissionRetryExpired(deadline) {
+			return moved
+		}
+		select {
+		case <-m.done:
+			return ErrMempoolStopped
+		default:
+			return ctx.Err()
+		}
+	case <-time.After(remaining):
+		return moved
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-m.done:
+		return ErrMempoolStopped
+	}
 }
 
 // waitSubmissionSlot reserves a validation slot from slots. Submissions wait

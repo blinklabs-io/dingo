@@ -387,6 +387,8 @@ func (s *Store) LatestEpoch() (*EpochRow, error) {
 		opts := badger.DefaultIteratorOptions
 		opts.Prefix = []byte{EpochTag}
 		opts.Reverse = true
+		// One row is read, so the default prefetch of 100 values is waste.
+		opts.PrefetchValues = false
 		it := txn.NewIterator(opts)
 		defer it.Close()
 		it.Seek(epochKey(math.MaxUint64))

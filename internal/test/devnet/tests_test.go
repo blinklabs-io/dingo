@@ -586,7 +586,7 @@ func TestRenderTopologyRewritesAddressesWithoutMutatingSource(t *testing.T) {
 
 	entries, err := os.ReadDir(renderedDir)
 	require.NoError(t, err)
-	require.Len(t, entries, 7,
+	require.Len(t, entries, 8,
 		"every checked-in topology file must be rendered")
 }
 
@@ -655,28 +655,32 @@ func fakeDockerNetworkScript(subnet string) string {
 		"esac\n"
 }
 
-var devnetPortVarNames = []string{
-	"DEVNET_DINGO1_PORT", "DEVNET_DINGO2_PORT", "DEVNET_DINGO3_PORT",
-	"DEVNET_DINGO_RELAY_PORT", "DEVNET_DINGO1_NTC_PORT",
-	"DEVNET_DINGO2_NTC_PORT", "DEVNET_DINGO3_NTC_PORT",
-	"DEVNET_DINGO_RELAY_NTC_PORT", "DEVNET_DINGO_PORT",
-	"DEVNET_CARDANO_PORT", "DEVNET_RELAY_PORT",
-	"DEVNET_DINGO_NTC_PORT", "DEVNET_CARDANO_NTC_PORT",
+// devnetPortVarNames returns compose-project.sh's own _DEVNET_PORT_VARS, so
+// the list derivePorts clears cannot drift from the script.
+func devnetPortVarNames(t *testing.T, helper string) []string {
+	t.Helper()
+	cmd := exec.Command(
+		"bash", "-c",
+		`source "$1"; printf '%s\n' "${_DEVNET_PORT_VARS[@]}"`,
+		"bash", helper,
+	)
+	out, err := cmd.Output()
+	require.NoError(t, err)
+	names := strings.Fields(string(out))
+	require.NotEmpty(t, names)
+	return names
 }
 
 // derivePorts sources compose-project.sh with SCRIPT_DIR pointed at a fake
-// worktree, calls devnet_ports, and returns whichever of the 13 port vars
+// worktree, calls devnet_ports, and returns whichever port vars
 // ended up set (only the caller-supplied ones, if any override is given
 // and devnet_ports therefore leaves the rest alone).
 //
-// devnetPortVarNames must stay in sync with compose-project.sh's own
-// _DEVNET_PORT_VARS: derivePorts clears every name in this list from the
-// subprocess's inherited environment before calling devnet_ports, and
-// devnet_ports bails out early (leaving its vars alone) if any
-// _DEVNET_PORT_VARS entry is already set. A name present in
-// _DEVNET_PORT_VARS but missing here would leak through from whatever the
-// test process's own environment happened to have (run-tests.sh/start.sh
-// export these), making derivePorts's results depend on the outside
+// derivePorts clears every name in the script's _DEVNET_PORT_VARS from the
+// subprocess's inherited environment before calling devnet_ports, because
+// devnet_ports bails out early (leaving its vars alone) if any of them is
+// already set. run-tests.sh/start.sh export these, so without the clearing
+// the results would depend on the outside
 // environment instead of purely on devnet_ports' own logic.
 func derivePorts(
 	t *testing.T,
@@ -692,7 +696,7 @@ for v in "${_DEVNET_PORT_VARS[@]}"; do
 done`
 	cmd := exec.Command("bash", "-c", script, "bash", helper)
 	env := append(os.Environ(), "SCRIPT_DIR="+scriptDir)
-	for _, name := range devnetPortVarNames {
+	for _, name := range devnetPortVarNames(t, helper) {
 		env = append(env, name+"=")
 	}
 	for k, v := range overrides {
@@ -769,6 +773,9 @@ case "${1:-}" in
       "${DEVNET_DINGO_SPEC:-}" "${DEVNET_LEIOS_ENABLED:-}" \
       "${DEVNET_LEIOS_VOTE_SIGNING_KEY_FILE:-}" >>"${FAKE_DOCKER_LOG}"
     printf 'DINGO_RUN_MODE=%s\n' "${DEVNET_DINGO_RUN_MODE:-}" >>"${FAKE_DOCKER_LOG}"
+    printf 'COMPOSE_PROFILES=%s\nLEIOS_REFERENCE=%s\nLEIOS_REFERENCE_ADDR=%s\n' \
+      "${COMPOSE_PROFILES:-}" "${DEVNET_LEIOS_REFERENCE_ENABLED:-}" \
+      "${DEVNET_LEIOS_REFERENCE_ADDR:-}" >>"${FAKE_DOCKER_LOG}"
     printf 'DINGO_START_ERA=%s\n' "${DEVNET_DINGO_START_ERA:-}" >>"${FAKE_DOCKER_LOG}"
     printf 'TXPUMP_TRANSACTION_ERA=%s\n' "${DEVNET_TXPUMP_TRANSACTION_ERA:-}" >>"${FAKE_DOCKER_LOG}"
     printf 'NETWORK_MAGIC=%s\n' "${DEVNET_NETWORK_MAGIC:-}" >>"${FAKE_DOCKER_LOG}"
@@ -920,10 +927,41 @@ func TestRunTestsLeiosSelectsItsFullDijkstraScenario(t *testing.T) {
 	require.Contains(t, result.dockerLog, "TX_COUNT_MAX=20\n")
 	require.Contains(t, result.dockerLog, "TXPUMP_START_DELAY=330\n")
 	require.Contains(t, result.dockerLog, "GO_ARGS=test -tags devnet")
-	require.Contains(t, result.dockerLog, "-timeout 22m")
+	require.Contains(t, result.dockerLog, "-timeout 40m")
 	require.Contains(t, result.dockerLog,
 		"TestLeiosEndorserBlockProducerToPeer")
+	require.Contains(t, result.dockerLog, "TestDijkstraLeiosCombinedFork")
 	require.Contains(t, result.dockerLog, "./internal/test/devnet/...")
+}
+
+// --leios --conformance keeps the all-Dingo Leios network and adds the
+// cardano-node 11.3.0 reference service and its scenario; --leios alone must
+// add neither, even when stale reference variables are inherited.
+func TestRunTestsLeiosConformanceAddsReferenceNode(t *testing.T) {
+	t.Parallel()
+	result := runFakeDevnetWithEnv(t, 0, false, map[string]string{
+		"DEVNET_CARDANO_NODE_IMAGE": "caller/oracle:version",
+	}, "--leios", "--conformance")
+	require.Zero(t, result.exitCode, result.output)
+	require.Contains(t, result.dockerLog,
+		"DINGO_SPEC=./testnet-dingo-leios.yaml\n")
+	require.Contains(t, result.dockerLog, "LEIOS_ENABLED=1\n")
+	require.Contains(t, result.dockerLog,
+		"COMPOSE_PROFILES=dingo,leios-reference\n")
+	require.Contains(t, result.dockerLog, "LEIOS_REFERENCE=1\n")
+	require.Regexp(t, `LEIOS_REFERENCE_ADDR=localhost:\d+\n`, result.dockerLog)
+	require.Contains(t, result.dockerLog, "TestDijkstraLeiosCombinedForkReference")
+
+	plain := runFakeDevnetWithEnv(t, 0, false, map[string]string{
+		"DEVNET_LEIOS_REFERENCE_ENABLED": "1",
+		"DEVNET_LEIOS_REFERENCE_ADDR":    "localhost:1",
+	}, "--leios")
+	require.Zero(t, plain.exitCode, plain.output)
+	require.Contains(t, plain.dockerLog, "COMPOSE_PROFILES=dingo\n")
+	require.Contains(t, plain.dockerLog, "LEIOS_REFERENCE=\n")
+	require.Contains(t, plain.dockerLog, "LEIOS_REFERENCE_ADDR=\n")
+	require.NotContains(t, plain.dockerLog,
+		"TestDijkstraLeiosCombinedForkReference")
 }
 
 func TestRunTestsTachysSelectsSupportedTxPumpEra(t *testing.T) {
@@ -986,8 +1024,8 @@ func TestRunTestsDefaultClearsDijkstraOverrides(t *testing.T) {
 func TestRunTestsLeiosRejectsIncompatibleModes(t *testing.T) {
 	t.Parallel()
 	for _, args := range [][]string{
-		{"--leios", "--conformance"},
 		{"--leios", "--accelerated"},
+		{"--leios", "--tachys"},
 		{"--leios", "-run", "TestAnything"},
 	} {
 		t.Run(strings.Join(args, "_"), func(t *testing.T) {

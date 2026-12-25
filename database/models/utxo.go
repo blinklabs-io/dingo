@@ -510,6 +510,20 @@ const (
 	UtxoHistoryStatusSpent
 )
 
+// UtxoHistoryAssetPath is the access path of a FilterByAsset history read
+// with MatchAllAddresses. Both paths return the same rows.
+type UtxoHistoryAssetPath uint8
+
+const (
+	// UtxoHistoryAssetPathUnset lets the store choose the path.
+	UtxoHistoryAssetPathUnset UtxoHistoryAssetPath = iota
+	// UtxoHistoryAssetPathHoldings reads the asset's holdings first.
+	UtxoHistoryAssetPathHoldings
+	// UtxoHistoryAssetPathCreationOrder reads outputs in creation order from
+	// the cursor.
+	UtxoHistoryAssetPathCreationOrder
+)
+
 // UtxoHistoryQuery selects historical UTxOs in producing-chain order.
 // Created and spent slot bounds are inclusive. A non-nil AssetName matches
 // that exact asset name; nil matches every name under AssetPolicyID. Spent
@@ -538,6 +552,13 @@ type UtxoHistoryQuery struct {
 	// coordinated Database sets it; a store must not assume it otherwise,
 	// because an incomplete index would drop rows.
 	ExactAddressIndexed bool
+	// AssetPath is the access path of a FilterByAsset read with
+	// MatchAllAddresses. When it is unset the store chooses one by counting
+	// the asset's holdings, spent ones included, unless the query names a
+	// transaction, and records the choice here, so a caller paging with the
+	// same query keeps one path and counts once. A caller that changes any field other than After and
+	// Limit resets it.
+	AssetPath UtxoHistoryAssetPath
 }
 
 // UtxoOrderingCursor is the keyset position for SearchUtxos.

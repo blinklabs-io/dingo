@@ -49,7 +49,9 @@ done
 MODE="${MODE:-${COMPOSE_PROFILES:-dingo}}"
 case "${MODE}" in
   conformance) export COMPOSE_PROFILES="conformance" ;;
-  dingo)       export COMPOSE_PROFILES="dingo" ;;
+  # leios-reference is the optional cardano-node follower that
+  # start.sh --leios --conformance adds; naming it here removes it too.
+  dingo)       export COMPOSE_PROFILES="dingo,leios-reference" ;;
   *)
     echo "Unsupported COMPOSE_PROFILES mode: ${MODE}" >&2
     exit 1

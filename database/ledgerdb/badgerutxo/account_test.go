@@ -192,6 +192,13 @@ func TestAccountsByCredentialOrderedRowsAndGaps(t *testing.T) {
 		observed{1, 0, false},
 	)
 	require.Equal(t, want, got)
+	var active []observed
+	err = s.ActiveAccountsByCredential(refs, func(ref badgerutxo.AccountRef) error {
+		active = append(active, observed{ref.Tag, binary.BigEndian.Uint32(ref.Key), true})
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, want[:51], active)
 }
 
 func acct(key byte, pool, drep byte, active bool, reward uint64) badgerutxo.AccountRow {
@@ -292,6 +299,119 @@ func TestAccountsByCredentialMatchesIndividualReads(t *testing.T) {
 		if ok {
 			require.Equal(t, row, batched)
 		}
+	}
+}
+
+func TestActiveAccountsByCredentialExcludesInactiveAndMissing(t *testing.T) {
+	t.Parallel()
+	s := open(t, t.TempDir())
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	bootstrap(t, s, point(1, 0x01))
+	applyAccounts(t, s, point(10, 0x10),
+		acct(1, 'p', 0, true, 5),
+		acct(2, 'q', 0, false, 7),
+	)
+	refs := []badgerutxo.AccountRef{
+		{Tag: 0, Key: []byte{2, 2}},
+		{Tag: 0, Key: []byte{3, 3}},
+		{Tag: 0, Key: []byte{1, 1}},
+	}
+	var got []byte
+	err := s.ActiveAccountsByCredential(refs, func(ref badgerutxo.AccountRef) error {
+		got = append(got, ref.Key[0])
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, []byte{1}, got)
+}
+
+func TestActiveAccountsByCredentialMatchesAccountDecoder(t *testing.T) {
+	t.Parallel()
+	s := open(t, t.TempDir())
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	bootstrap(t, s, point(1, 0x01))
+
+	ref := badgerutxo.AccountRef{Key: []byte{16}}
+	key := badgerutxo.AccountRowKey(ref.Tag, ref.Key)
+	legacy := make([]byte, 42) // fixed fields and two empty byte strings
+	legacy[1] = 1
+	current := append(bytes.Clone(legacy), make([]byte, 9)...)
+	activated := bytes.Clone(current)
+	activated[42] = 1
+	binary.BigEndian.PutUint64(activated[43:], 7)
+	badPool := bytes.Clone(legacy)
+	binary.BigEndian.PutUint32(badPool[34:], 1)
+	badDrep := bytes.Clone(legacy)
+	binary.BigEndian.PutUint32(badDrep[38:], 1)
+	badFlag := bytes.Clone(current)
+	badFlag[42] = 2
+	badEpoch := bytes.Clone(current)
+	binary.BigEndian.PutUint64(badEpoch[43:], 1)
+
+	cases := []struct {
+		name            string
+		value           []byte
+		active          bool
+		activation      bool
+		activationEpoch uint64
+		malformed       bool
+	}{
+		{"legacy active", legacy, true, false, 0, false},
+		{"legacy inactive", append([]byte{0, 0}, legacy[2:]...), false, false, 0, false},
+		{"current unactivated", current, true, false, 0, false},
+		{"current activated", activated, true, true, 7, false},
+		{"short header", legacy[:33], false, false, 0, true},
+		{"truncated pool", badPool, false, false, 0, true},
+		{"truncated drep", badDrep, false, false, 0, true},
+		{"short tail", append(bytes.Clone(legacy), 1), false, false, 0, true},
+		{"invalid tail flag", badFlag, false, false, 0, true},
+		{"inactive tail with epoch", badEpoch, false, false, 0, true},
+		{"extra tail byte", append(bytes.Clone(current), 0), false, false, 0, true},
+	}
+
+	ordered := make([]badgerutxo.AccountRef, 32)
+	for i := range ordered {
+		ordered[i].Key = []byte{byte(i)} //nolint:gosec // bounded test index
+	}
+	for _, path := range []struct {
+		name string
+		refs []badgerutxo.AccountRef
+	}{{"point", []badgerutxo.AccountRef{ref}}, {"scan", ordered}} {
+		t.Run(path.name, func(t *testing.T) {
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					require.NoError(t, s.PutRawForTest(key, tc.value))
+					var rows []badgerutxo.AccountRow
+					fullErr := s.AccountsByCredential(path.refs, func(row badgerutxo.AccountRow) error {
+						rows = append(rows, row)
+						return nil
+					})
+					var active []badgerutxo.AccountRef
+					fastErr := s.ActiveAccountsByCredential(path.refs, func(got badgerutxo.AccountRef) error {
+						active = append(active, got)
+						return nil
+					})
+					if tc.malformed {
+						require.Error(t, fullErr)
+						require.EqualError(t, fastErr, fullErr.Error())
+						require.Empty(t, rows)
+						require.Empty(t, active)
+						return
+					}
+					require.NoError(t, fullErr)
+					require.NoError(t, fastErr)
+					require.Len(t, rows, 1)
+					require.Equal(t, tc.active, rows[0].Active)
+					require.Equal(t, tc.activation, rows[0].InactivityActivation)
+					require.Equal(t, tc.activationEpoch, rows[0].InactivityActivationEpoch)
+					if tc.active {
+						require.Equal(t, []badgerutxo.AccountRef{ref}, active)
+					} else {
+						require.Empty(t, active)
+					}
+				})
+			}
+		})
 	}
 }
 

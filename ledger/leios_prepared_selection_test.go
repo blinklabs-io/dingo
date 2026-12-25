@@ -17,7 +17,10 @@ package ledger
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"fmt"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -677,6 +680,32 @@ func BenchmarkLeiosSelectionReceipt(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func BenchmarkPrepareLeiosSelectionTransaction(b *testing.B) {
+	encoded, err := os.ReadFile("eras/testdata/musashi-dijkstra-62236-tx.hex")
+	if err != nil {
+		b.Fatal(err)
+	}
+	raw, err := hex.DecodeString(strings.TrimSpace(string(encoded)))
+	if err != nil {
+		b.Fatal(err)
+	}
+	ls := &LedgerState{}
+	const candidates = 8854
+	b.ReportAllocs()
+	b.SetBytes(int64(len(raw) * candidates))
+	for b.Loop() {
+		for range candidates {
+			token, err := ls.prepareLeiosSelectionTransaction(raw)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if !bytes.Equal(token.BlockTransactionCbor(), raw) {
+				b.Fatal("prepared transaction bytes changed")
+			}
+		}
 	}
 }
 
