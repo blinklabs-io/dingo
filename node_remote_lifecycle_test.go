@@ -22,6 +22,7 @@ import (
 	lifecyclev1alpha1 "github.com/blinklabs-io/bark/proto/v1alpha1/lifecycle"
 	"github.com/blinklabs-io/dingo/bark"
 	"github.com/blinklabs-io/dingo/chain"
+	"github.com/blinklabs-io/dingo/chainsync"
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/event"
@@ -288,6 +289,14 @@ func TestLifecycleStatusReportsLedgerTip(t *testing.T) {
 	assert.Equal(t, hex.EncodeToString(hash), tip.GetHash())
 	assert.Equal(t, uint64(4242), tip.GetSlot())
 	assert.Equal(t, uint64(17), tip.GetBlockNumber())
+
+	n.chainsyncState = chainsync.NewStateWithConfig(
+		nil, nil, chainsync.DefaultConfig(),
+	)
+	require.True(t, n.withLiveChainsyncState(func(*chainsync.State) {
+		assert.NotNil(t, n.LifecycleStatus().GetSync().GetTip(),
+			"a running ledger callback must not hide the tip")
+	}))
 
 	n.liveLifecycleMu.Lock()
 	defer n.liveLifecycleMu.Unlock()

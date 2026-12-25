@@ -295,7 +295,16 @@ type Node struct {
 	// tick only needs to know whether a REBUILD is in flight -- not
 	// whether an unrelated, non-rebuilding Snapshot happens to be
 	// running, which this mutex would otherwise make indistinguishable.
-	liveLifecycleMu sync.Mutex
+	// Code that only uses these components holds it for reading, through
+	// TryRLock. Refusal then always means a lifecycle operation. With an
+	// exclusive lock two users refuse each other, and each reads that as an
+	// operation in progress and drops its work.
+	liveLifecycleMu sync.RWMutex
+	// activeConnectionMu serializes the chain-switch and selected-to-none
+	// handlers. Each rechecks the chain selector before it changes the active
+	// connection, so a switch that lands between the recheck and the clear of
+	// the other handler would be erased.
+	activeConnectionMu sync.Mutex
 	// ingestHold carries the network ingest hold across chainsync state
 	// rebuilds. Created by networkIngestHold.
 	ingestHoldOnce sync.Once
