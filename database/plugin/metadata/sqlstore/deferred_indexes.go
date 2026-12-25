@@ -49,7 +49,15 @@ func fullManifest() []deferred.Index {
 func (s *Store) DropHashIndexesContext(ctx context.Context) error {
 	if err := s.dropDeferredIndexes(
 		ctx, deferred.HashSyncStateKey, deferred.HashIndexes,
+		s.pruneUnreferencedBlockIdentities,
 	); err != nil {
+		// MySQL commits each DROP INDEX, so a failed later drop can leave
+		// the marker and the earlier drops durable: follow the marker.
+		if loadErr := s.loadHashIndexState(
+			context.WithoutCancel(ctx),
+		); loadErr != nil {
+			return errors.Join(err, loadErr)
+		}
 		return err
 	}
 	s.live.enable()
@@ -177,13 +185,43 @@ func (s *Store) DropDeferredIndexes() error {
 
 // DropDeferredIndexesContext is DropDeferredIndexes bound to ctx.
 func (s *Store) DropDeferredIndexesContext(ctx context.Context) error {
-	return s.dropDeferredIndexes(ctx, deferred.SyncStateKey, deferred.Manifest)
+	return s.dropDeferredIndexes(
+		ctx, deferred.SyncStateKey, deferred.Manifest, nil,
+	)
+}
+
+// pruneUnreferencedBlockIdentities deletes the block identity rows no applied
+// transaction names. A rollback with the hash indexes resident leaves the rows
+// of the blocks it undoes, and with the indexes dropped a block applied again
+// would take a second row with the same hash, which fails the rebuild.
+func (s *Store) pruneUnreferencedBlockIdentities(
+	ctx context.Context,
+	db queryer,
+) error {
+	// The block_id index is deferred too, so each form avoids a lookup per
+	// row: SQLite builds the list once, and the other engines plan an
+	// anti-join.
+	statement := `-- name: PruneBlockIdentities :exec
+DELETE FROM block_identity WHERE NOT EXISTS (
+    SELECT 1 FROM applied_transaction AS a WHERE a.block_id = block_identity.id
+)`
+	if s.dialect.Name() == "sqlite" {
+		statement = `-- name: PruneBlockIdentities :exec
+DELETE FROM block_identity WHERE id NOT IN (
+    SELECT block_id FROM applied_transaction WHERE block_id IS NOT NULL
+)`
+	}
+	if _, err := db.ExecContext(ctx, statement); err != nil {
+		return fmt.Errorf("prune block identities: %w", err)
+	}
+	return nil
 }
 
 func (s *Store) dropDeferredIndexes(
 	ctx context.Context,
 	marker string,
 	indexes []deferred.Index,
+	before func(context.Context, queryer) error,
 ) error {
 	return s.withDeferredIndexWriteContext(
 		ctx,
@@ -197,6 +235,11 @@ func (s *Store) dropDeferredIndexes(
 				deferred.SyncStateValue,
 			); err != nil {
 				return fmt.Errorf("mark deferred indexes pending: %w", err)
+			}
+			if before != nil {
+				if err := before(ctx, db); err != nil {
+					return err
+				}
 			}
 			for _, index := range indexes {
 				if !s.dialect.CanDropIndex(index.Name, index.Table) {

@@ -77,9 +77,11 @@ func TestReplayStatementsDoNotScanDeferredTables(t *testing.T) {
 			key = key[:i]
 		}
 		// The live map is read once by a process that replays with the hash
-		// indexes dropped, and reads the whole live set.
+		// indexes dropped, and reads the whole live set. The hash index drop
+		// prunes block identities once per cycle, over the whole table.
 		if seen[key] || planDDL.MatchString(key) ||
 			strings.Contains(key, "name: GetLiveOutputs ") ||
+			strings.Contains(key, "name: PruneBlockIdentities ") ||
 			strings.Contains(key, " INSERT INTO ") ||
 			strings.HasPrefix(key, "INSERT") {
 			continue
@@ -144,7 +146,8 @@ func TestReplayWithoutHashIndexesNeverScansForAHash(t *testing.T) {
 		if seen[key] || planDDL.MatchString(key) ||
 			strings.HasPrefix(key, "INSERT") ||
 			strings.Contains(key, " INSERT INTO ") ||
-			strings.Contains(key, "name: GetLiveOutputs ") {
+			strings.Contains(key, "name: GetLiveOutputs ") ||
+			strings.Contains(key, "name: PruneBlockIdentities ") {
 			continue
 		}
 		seen[key] = true

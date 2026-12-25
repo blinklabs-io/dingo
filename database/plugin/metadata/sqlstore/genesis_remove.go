@@ -94,8 +94,10 @@ func (s *Store) DeleteUnspentGenesisUtxos(
 ) ([]models.UtxoId, uint64, error) {
 	var removed []models.UtxoId
 	var applied uint64
-	// The live map does not follow this write.
+	// The live map does not follow this write, which may read it, so it
+	// is discarded before and after.
 	s.live.invalidate()
+	defer s.live.invalidate()
 	err := s.withWriteTransaction(
 		txn,
 		func(db queryer, ctx context.Context) error {

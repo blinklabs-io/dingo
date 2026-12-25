@@ -150,7 +150,8 @@ func (s *Store) ResolveBatchIdentities(
 // resolveBlockIdentityRows returns the row id of every block hash not in
 // known, inserting the rows that are missing. While the hash indexes are
 // dropped a block the batch has not resolved is new: a replay applies each
-// block once, and a rollback removes the rows of the blocks it undoes.
+// block once, the drop deletes the rows no applied transaction names, and a
+// rollback removes the rows of the blocks it undoes.
 func (s *Store) resolveBlockIdentityRows(
 	ctx context.Context,
 	db queryer,

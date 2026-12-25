@@ -23,6 +23,7 @@ import (
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/indexerdb"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/stretchr/testify/require"
@@ -142,4 +143,30 @@ func TestDijkstraCatchUpKeepsHashIndexes(t *testing.T) {
 	for first, present := range probe.present {
 		require.Equal(t, len(hashIndexNames), present, "batch at %d", first)
 	}
+}
+
+// A batch that reaches Dijkstra blocks with the hash indexes already dropped
+// rebuilds them before it writes.
+func TestDijkstraBatchRebuildsDroppedHashIndexes(t *testing.T) {
+	t.Parallel()
+	store, probe := newHashProbe(t)
+	deferrer, ok := store.Database().Metadata().(metadata.HashIndexDeferrer)
+	require.True(t, ok)
+	require.NoError(t, deferrer.DropHashIndexesContext(t.Context()))
+	found, err := hashIndexes(probe.raw)
+	require.NoError(t, err)
+	require.Empty(t, found)
+	chain := newFakeChain(30, "a")
+	for i := range chain.canonical {
+		chain.canonical[i].Type = gledger.BlockTypeDijkstra
+		chain.stored[string(chain.canonical[i].Hash)] = chain.canonical[i]
+	}
+	w := NewWriter(store, chain, probe, nil, 5).WithDeferredIndexes(12, 6)
+	require.NoError(t, w.CatchUp(t.Context()))
+	require.NotEmpty(t, probe.present)
+	for first, present := range probe.present {
+		require.Equal(t, len(hashIndexNames), present, "batch at %d", first)
+	}
+	requireUniqueHashIndexes(t, probe.raw)
+	require.False(t, deferrer.HashIndexesDeferred())
 }
