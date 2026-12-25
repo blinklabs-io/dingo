@@ -16,11 +16,15 @@ package indexer
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/blinklabs-io/dingo/database/indexerdb"
+	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
+	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 )
 
@@ -72,6 +76,67 @@ func (w *Writer) setDeferring(open bool) {
 	}
 }
 
+// dijkstra reports whether blocks holds a Dijkstra block. A replay of one
+// deduplicates endorser closures by transaction hash, over every stored
+// transaction.
+func dijkstra(blocks ...models.Block) bool {
+	return slices.ContainsFunc(blocks, func(b models.Block) bool {
+		return b.Type == gledger.BlockTypeDijkstra
+	})
+}
+
+// dropHashIndexes drops the unique hash indexes too, unless the replay needs
+// them: one that reaches Dijkstra blocks, and one over a store that already
+// holds rows past its tip, as an interrupted history backfill leaves it, whose
+// rows the replay finds by hash.
+func (w *Writer) dropHashIndexes(
+	ctx context.Context,
+	tip indexerdb.Tip,
+	target ochainsync.Tip,
+) error {
+	d, ok := w.store.Database().Metadata().(metadata.HashIndexDeferrer)
+	if !ok {
+		return nil
+	}
+	block, err := w.src.BlockByHash(ctx, target.Point.Hash)
+	if errors.Is(err, models.ErrBlockNotFound) {
+		// The tip left the chain; its era is unknown, so keep the indexes.
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("load ledger tip block: %w", err)
+	}
+	if dijkstra(block) {
+		return nil
+	}
+	after, err := d.HasAppliedTransactionsAfterSlot(ctx, tip.Slot)
+	if err != nil || after {
+		return err
+	}
+	if err := d.DropHashIndexesContext(ctx); err != nil {
+		return fmt.Errorf("drop hash indexes: %w", err)
+	}
+	return nil
+}
+
+// buildHashIndexes rebuilds the hash indexes ahead of a replay that needs
+// them, if they are dropped.
+func (w *Writer) buildHashIndexes(ctx context.Context, reason string) error {
+	d, ok := w.store.Database().Metadata().(metadata.HashIndexDeferrer)
+	if !ok || !d.HashIndexesDeferred() {
+		return nil
+	}
+	start := time.Now()
+	w.logger.Info("indexer rebuilding hash indexes", "reason", reason)
+	if err := d.BuildHashIndexesContext(ctx); err != nil {
+		return fmt.Errorf("rebuild hash indexes: %w", err)
+	}
+	w.logger.Info(
+		"indexer rebuilt hash indexes", "duration", time.Since(start),
+	)
+	return nil
+}
+
 // manageDeferredIndexes runs the deferred-index cycle at the start of a step.
 //
 // The cycle is open while the durable recovery marker is set. Dropping sets
@@ -106,6 +171,18 @@ func (w *Writer) manageDeferredIndexes(
 					return fmt.Errorf("restore retained indexes: %w", err)
 				}
 			}
+			if d, ok := mgr.(metadata.HashIndexDeferrer); ok {
+				after, err := d.HasAppliedTransactionsAfterSlot(ctx, tip.Slot)
+				if err != nil {
+					return err
+				}
+				if after {
+					err := w.buildHashIndexes(ctx, "rows past the tip")
+					if err != nil {
+						return err
+					}
+				}
+			}
 		}
 		if pending && lag > w.deferRebuildLag {
 			// The cycle may have been opened by a binary whose manifest
@@ -131,7 +208,7 @@ func (w *Writer) manageDeferredIndexes(
 			return err
 		}
 		w.setDeferring(true)
-		return nil
+		return w.dropHashIndexes(ctx, tip, target)
 	}
 	if lag > w.deferRebuildLag {
 		return nil

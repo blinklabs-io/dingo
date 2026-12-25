@@ -1225,6 +1225,14 @@ manifest and the new one takes its place. The index
 v61 builds on `block_hash` is left in that migration and dropped here, so an
 upgrade from before v61 builds it once and removes it.
 
+Migration `block-identity-named-hash-index` (after
+`applied-transaction-block-identity`) moves the uniqueness of
+`block_identity.hash` from the table's inline `UNIQUE` to the index
+`idx_block_identity_hash`, which the IndexerDB writer can drop and rebuild.
+SQLite cannot drop a table constraint, so it copies the table with its ids and
+autoincrement high-water mark; PostgreSQL creates the index and drops
+`block_identity_hash_key`; MySQL creates the index and then drops `hash`.
+
 Migration `v73` (`asset-identity-holdings`, integer version 73) replaces the
 per-output `asset` table with `asset_identity` (one row per distinct
 `(policy_id, name)`) and `asset_holding` (one row per output and asset,
@@ -5552,6 +5560,32 @@ starts within the drop lag, as at the tip, never drops. A rollback during the
 cycle runs its range deletes without the indexes. While the marker is set,
 `Store.Ready` is false for current-state and history endpoints alike.
 
+#### Dropped hash indexes and the live output map
+
+The writer also drops `idx_transaction_hash` and `idx_block_identity_hash`
+(`deferred.HashIndexes`, under their own marker
+`metadata_hash_indexes_pending`), and rebuilds them as `UNIQUE` with the
+manifest. A duplicate hash fails the rebuild with an error and leaves the
+marker set. Mithril import and `dingo load` never drop them and keep their `ON
+CONFLICT (hash)` inserts.
+
+They stay resident when the ledger tip is a Dijkstra block, because a closure
+replay looks up any stored transaction by hash, and when the store holds
+applied transactions past the IndexerDB tip, as an interrupted history backfill
+leaves it; a resumed cycle in either state rebuilds them before replaying, as
+does a batch that reaches a Dijkstra block.
+
+While they are dropped the writer keeps a map of every live output, keyed by
+transaction hash and output index, to the transaction and `utxo` row ids, and
+binds those ids where a statement would otherwise find rows by hash. It is read
+from the tables on the first write after a start, and again after a rollback or
+a row deletion. Consequences while it is in use: an output already spent does
+not resolve by reference, and a fully spent transaction is evicted, so a second
+spend of it in a later batch of an invalid chain is skipped rather than
+reported as `types.ErrUtxoConflict`. Block identities are inserted without a
+lookup, so a rollback also deletes the `block_identity` rows of the blocks it
+undoes.
+
 ### IndexerDB stores
 
 With an IndexerDB (`indexer_layout=split`) the ledger's own store opens in core mode and holds no API rows. A
@@ -6511,7 +6545,7 @@ that keeps them. The body-reading lookups (`BlockBeforeSlot`, `BlockByIndex`,
 | Table | Columns | Keys / indexes | Relationships and notes |
 |---|---|---|---|
 | `transaction` | `id`, `hash` | PK `id` (`AUTOINCREMENT`); unique `hash` (`idx_transaction_hash`, `NOT NULL`) | Identity table: one row per transaction hash the store knows, either applied (it has an `applied_transaction` row) or named only by an imported or recovered output (it has none). Everything else about a transaction lives in `applied_transaction`; child tables (`certs`, `key_witness`, `plutus_data`, `redeemer`, `redeemer_data`, `redeemer_script`, `witness_scripts`, `leios_transaction_context`, `address_transaction`, `transaction_metadata_label`) keep their `transaction_id` column, which still names `transaction.id`. A Dijkstra batch has one row for each sub-transaction body followed by one for the enclosing body; each row uses that body's hash. |
-| `block_identity` | `id`, `hash` | PK `id` (`AUTOINCREMENT`); unique `hash` | Dictionary of block hashes: one row per block hash ever written to `applied_transaction`. `applied_transaction.block_id` refers to `id`; there is no foreign key, because rows are never deleted. Rollback deletes the `applied_transaction` rows and leaves the block's row, which is invisible to every reader because reads start from `applied_transaction`, and which the block takes again if it is re-applied. A write resolves the id against the table, with the lookup and the insert in `hotStatements`. A batch accumulator keeps the ids it resolved for the rest of its SQL transaction, so a block is resolved once per batch however many transactions it holds, by its insert alone on SQLite and MySQL, whose drivers report the inserted id (a conflicting insert, the block applied again, falls back to the lookup); a historical replay batch resolves the blocks of a run of decoded blocks together (`ResolveBatchIdentities`). The accumulator keeps the ids across a flush and drops them with its prepared statement on every commit, rollback and reset, so a rolled-back insert leaves no stale id behind. |
+| `block_identity` | `id`, `hash` | PK `id` (`AUTOINCREMENT`); unique `hash` (`idx_block_identity_hash`) | Dictionary of block hashes: one row per block hash ever written to `applied_transaction`. `applied_transaction.block_id` refers to `id`; there is no foreign key, because rows are deleted only by a rollback while the hash indexes are dropped (see [Dropped hash indexes](#dropped-hash-indexes-and-the-live-output-map)). Otherwise a rollback deletes the `applied_transaction` rows and leaves the block's row, which is invisible to every reader because reads start from `applied_transaction`, and which the block takes again if it is re-applied. A write resolves the id against the table, with the lookup and the insert in `hotStatements`. A batch accumulator keeps the ids it resolved for the rest of its SQL transaction, so a block is resolved once per batch however many transactions it holds, by its insert alone on SQLite and MySQL, whose drivers report the inserted id (a conflicting insert, the block applied again, falls back to the lookup); a historical replay batch resolves the blocks of a run of decoded blocks together (`ResolveBatchIdentities`). The accumulator keeps the ids across a flush and drops them with its prepared statement on every commit, rollback and reset, so a rolled-back insert leaves no stale id behind. |
 | `applied_transaction` | `tx_id`, `block_id`, `slot`, `block_index`, `type`, `fee`, `collateral_fee`, `ttl`, `valid`, `metadata`, `cbor_offset` | PK and FK `tx_id -> transaction.id` `ON DELETE CASCADE`; indexes `idx_applied_transaction_block_id` (`block_id`, `block_index`), `idx_applied_transaction_slot` (`slot`) | One row per transaction applied to the chain, created when the transaction is applied and deleted by rollback; the position of a Dijkstra sub-transaction body is its consecutive `block_index` in ledger application order, and a certifying ranking block's own transactions follow the index range reserved for its endorser-block closure (the closure's transaction count plus its child bodies). `block_id` names the block through `block_identity.hash`, and the hash and `slot` point to the blob block. `fee` is the declared body fee; `collateral_fee` is the collateral consumed into the fee pot by a phase-2-invalid transaction (collateral inputs minus collateral return) and zero for valid transactions. The epoch fee pot sums `fee` for valid rows plus `collateral_fee` for invalid rows. `metadata` is populated only in API mode and is the `DOFF` offset of the transaction's metadata CBOR in its block (see [Payload columns](#payload-columns)). Mithril gap-closure writes the same body-level row shape while deliberately skipping input consumption. `cbor_offset` is IndexerDB only: the `DOFF` or `DTXP` CBOR offset of the transaction, written in the statement that writes the row, or NULL for a row the replay did not write; a replay of an applied row sets it when it carries one. |
 | `leios_transaction_context` | `transaction_id`, `slot` | PK and FK `transaction_id -> transaction.id` `ON DELETE CASCADE`; index `idx_leios_transaction_context_slot` on `slot` | Records the parent-ledger execution slot for Musashi closure transactions whose physical transaction slot remains the certifying ranking block's slot. The cascade removes context during rollback with its transaction. |
 | `utxo` | `id`, `tx_id`, `output_idx`, `collateral_return_for_tx_id`, `payment_key`, `staking_key`, `credential_tag`, `datum_hash`, `amount`, `payment_script`, `added_slot`, `created_slot`, `created_block_index`, `cbor_offset` | PK `id`; unique `(tx_id, output_idx)` (`idx_utxo_tx_id_output_idx`); `idx_utxo_created_position` (`created_slot`, `created_block_index`, `output_idx`, `tx_id`); unique `collateral_return_for_tx_id` (`idx_utxo_collateral_return_for_tx_id`, partial except on MySQL); `payment_key`, `staking_key` (partial), `added_slot`, `datum_hash` (`idx_utxo_datum_hash`, partial except on MySQL); composite `idx_utxo_staking_amount` (`credential_tag`, `staking_key`, `amount`; partial except on MySQL) | `tx_id` is `NOT NULL` and names the producing transaction for every output, a collateral return included, as `tx_id -> transaction.id`; `collateral_return_for_tx_id -> transaction.id` (equal to `tx_id`) marks the collateral return, so readers of regular outputs filter `collateral_return_for_tx_id IS NULL`. Reference and collateral inputs are rows of `utxo_reference_edge` and `utxo_collateral_edge` keyed by `(utxo_id, tx_id)`. The foreign keys carry no `ON DELETE` action: rollback deletes outputs explicitly. An imported output names its producer's identity row, which has no `applied_transaction` row until the producer is applied. The producer's hash is not stored on the row; readers project it from `transaction`. `credential_tag`: 0 key hash, 1 script hash for stake-bearing outputs. `created_slot` and `created_block_index` are the output's creation position, the order of Kupo match history. The spend of an output is not a column: an output is live while it has no `utxo_spend` row, and its `slot` and `spender_tx_id` identify a spent output and back Kupo's spent-output history. The `(credential_tag, staking_key, amount)` composite backs stake-credential live UTxO sums such as DRep voting-power tallying. `payment_script` is a bool set at index time from the output address type (true when the payment credential is a script hash); the writers of `script_locked_supply` read it to keep the network script-locked supply (blockfrost `/network` `supply.locked`). It is derived only at write time, so a database synced before this column existed reports script-locked supply only for UTxOs created after the upgrade until it is rebuilt from chain data. `cbor_offset` is IndexerDB only: the CBOR entry of the output, a 52-byte `DOFF` offset into a block or endorser block the ledger stored, or the output's raw CBOR once something rewrote it; it is written in the statement that writes the row, and a conflicting insert of an output an import stored first sets it when the replay carries one. NULL means no entry, and the read of the output then recovers its CBOR from the block. A row that is deleted takes its entry with it. The consensus namespace copy carries the column with the rest of the row. |

@@ -368,6 +368,10 @@ func (s *Store) insertUtxoModelsChecked(
 			}
 			utxo.ID = id
 			inserted[start+i] = true
+			s.live.addOutput(
+				utxo.TxId, chunkParams[i].TxID, utxo.OutputIdx,
+				int64(id), //nolint:gosec // row ids are positive
+			)
 			if err := locked.addInsertedOutput(chunkParams[i]); err != nil {
 				return nil, err
 			}
@@ -490,6 +494,9 @@ type transactionRowOps struct {
 	// blockIDs, when non-nil, remembers the block identities resolved in
 	// the current SQL transaction; see resolveBlockID.
 	blockIDs map[string]int64
+	// live is the store's map of live outputs, which resolves identity rows
+	// while the hash indexes are dropped.
+	live *liveOutputs
 	// skipCreatedPositionRestamp is set under a staged UTxO overlay, which
 	// is admitted only when none of its transactions' outputs is stored, so
 	// there is no stored output to restamp, and which forbids writes to utxo
@@ -504,6 +511,9 @@ func insertIdentityRow(
 	ops transactionRowOps,
 	hash any,
 ) (int64, bool, error) {
+	if ops.live != nil && ops.live.enabled() {
+		return insertDroppedIndexIdentity(dialect, ops, hash)
+	}
 	var (
 		id  int64
 		err error
@@ -525,6 +535,58 @@ func insertIdentityRow(
 		return 0, false, fmt.Errorf("insert transaction identity: %w", err)
 	}
 	return id, inserted, nil
+}
+
+const transactionIdentityAppendSQL = `-- name: AppendTransactionIdentity :execresult
+INSERT INTO "transaction" (hash) VALUES (?)`
+
+const transactionIdentityAppendReturningSQL = `-- name: AppendTransactionIdentityReturning :one
+INSERT INTO "transaction" (hash) VALUES (?)
+RETURNING id`
+
+// insertDroppedIndexIdentity is insertIdentityRow while the hash indexes are
+// dropped, when the insert cannot name a conflict target. The live map holds
+// every identity row a canonical replay names again; without the map the row
+// is looked up by hash, which reads the whole table.
+func insertDroppedIndexIdentity(
+	dialect string,
+	ops transactionRowOps,
+	hash any,
+) (int64, bool, error) {
+	key, ok := hash.([]byte)
+	if !ok {
+		return 0, false, fmt.Errorf("transaction hash has type %T", hash)
+	}
+	var id int64
+	if ops.live.loaded() {
+		if found, ok := ops.live.txID(key); ok {
+			return found, false, nil
+		}
+	} else {
+		err := ops.queryRow(transactionIdentityIDSQL, hash).Scan(&id)
+		if err == nil {
+			return id, false, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return 0, false, fmt.Errorf("read transaction identity: %w", err)
+		}
+	}
+	var err error
+	if dialect == "postgres" {
+		err = ops.queryRow(transactionIdentityAppendReturningSQL, hash).
+			Scan(&id)
+	} else {
+		var result sql.Result
+		result, err = ops.exec(transactionIdentityAppendSQL, hash)
+		if err == nil {
+			id, err = insertedRowID(result)
+		}
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf("insert transaction identity: %w", err)
+	}
+	ops.live.addTx(key, id)
+	return id, true, nil
 }
 
 // insertTransactionRows resolves the identity row of args[0], inserting it
@@ -551,6 +613,7 @@ func insertTransactionRows(
 	}
 	blockID, err := resolveBlockID(
 		ops.queryRow, ops.exec, args[1], ops.blockIDs, dialect != "postgres",
+		ops.live != nil && ops.live.enabled(),
 	)
 	if err != nil {
 		return 0, false, err
@@ -605,6 +668,7 @@ func (s *Store) cachedTransactionRowOps(
 ) transactionRowOps {
 	return transactionRowOps{
 		refreshAddressOrder: s.storageMode == types.StorageModeAPI,
+		live:                &s.live,
 		insertIdentity: func(hash any) (sql.Result, error) {
 			return s.execCached(ctx, db, transactionIdentityInsertSQL, hash)
 		},
@@ -667,7 +731,8 @@ func (a *transactionBatchAccumulator) transactionRowOps(
 	ctx context.Context,
 	db queryer,
 ) (string, transactionRowOps, error) {
-	if a.transactionInsert == nil {
+	if a.blockIDs == nil {
+		a.blockIDs = make(map[string]int64)
 		// unwrapDialectQueryer, not a bare type assertion: whenever
 		// Config.PromRegistry is set, Store.instrumentedQueryer wraps every
 		// handle it hands out in countingQueryer, making countingQueryer
@@ -678,6 +743,11 @@ func (a *transactionBatchAccumulator) transactionRowOps(
 			a.mysql = dialect.dialect == "mysql"
 			a.sqlite = dialect.dialect == "sqlite"
 		}
+	}
+	// The prepared insert names the hash index as its conflict target, so it
+	// cannot be prepared while that index is dropped, and is not used then.
+	dropped := a.liveOutputs() != nil && a.liveOutputs().enabled()
+	if a.transactionInsert == nil && !dropped {
 		query := transactionIdentityInsertSQL
 		if !a.mysql && !a.sqlite {
 			query = transactionIdentityInsertReturningSQL
@@ -687,9 +757,6 @@ func (a *transactionBatchAccumulator) transactionRowOps(
 			return "", transactionRowOps{}, err
 		}
 		a.transactionInsert = stmt
-		if a.blockIDs == nil {
-			a.blockIDs = make(map[string]int64)
-		}
 	}
 	dialect := "postgres"
 	switch {
@@ -702,6 +769,7 @@ func (a *transactionBatchAccumulator) transactionRowOps(
 		refreshAddressOrder:        a.apiRowsOnly() && a.overlay == nil,
 		skipCreatedPositionRestamp: a.overlay != nil,
 		blockIDs:                   a.blockIDs,
+		live:                       a.liveOutputs(),
 		insertIdentity: func(hash any) (sql.Result, error) {
 			a.countInsert()
 			return a.transactionInsert.ExecContext(ctx, hash)
@@ -769,6 +837,7 @@ func (a *transactionBatchAccumulator) queueTransactionRows(
 	}
 	blockID, err := resolveBlockID(
 		ops.queryRow, ops.exec, args[1], ops.blockIDs, dialect != "postgres",
+		ops.live != nil && ops.live.enabled(),
 	)
 	if err != nil {
 		return 0, false, err
@@ -1886,6 +1955,8 @@ func (s *Store) DeleteTransactionsAfterSlot(
 	if err != nil {
 		return err
 	}
+	// The live map does not follow this write.
+	s.live.invalidate()
 	return s.withWriteTransaction(
 		txn,
 		func(db queryer, ctx context.Context) error {
@@ -1972,6 +2043,20 @@ DELETE FROM utxo_spend WHERE spender_tx_id IN (`+bindPlaceholders(len(idArgs))+`
 					); err != nil {
 						return err
 					}
+				}
+			}
+			// With the block hash index dropped a block applied again takes a
+			// new identity row, so remove those of the blocks undone here.
+			// Ids follow the replay order, so they are the ones above the
+			// last block that is kept.
+			if s.live.enabled() {
+				if _, err := db.ExecContext(ctx, `
+DELETE FROM block_identity WHERE id > COALESCE((
+    SELECT block_id FROM applied_transaction
+    WHERE slot <= ? AND block_id IS NOT NULL
+    ORDER BY slot DESC, block_id DESC LIMIT 1
+), 0)`, slot); err != nil {
+					return err
 				}
 			}
 			if _, err := db.ExecContext(ctx, `
@@ -2174,6 +2259,9 @@ WHERE id = ?`,
 				id,
 			)
 		}
+	}
+	if err == nil {
+		s.live.addOutput(utxo.TxId, params.TxID, utxo.OutputIdx, id)
 	}
 	if err != nil {
 		return false, err
@@ -2692,3 +2780,10 @@ func (s *Store) SetLiveUtxoSource(src types.LiveUtxoSource) {
 // liveUtxoTxnKey carries, in a write's context, the metadata transaction a
 // live UTxO source answers for.
 type liveUtxoTxnKey struct{}
+
+func (a *transactionBatchAccumulator) liveOutputs() *liveOutputs {
+	if a.store == nil {
+		return nil
+	}
+	return &a.store.live
+}

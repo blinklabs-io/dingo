@@ -17,11 +17,13 @@ package sqlstore
 import (
 	"bytes"
 	"context"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/deferred"
+	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/stretchr/testify/require"
 )
@@ -360,4 +362,92 @@ func TestMySQLDeferredIndexDDLPrefixesEveryBlobColumn(t *testing.T) {
 			)
 		}
 	}
+}
+
+func TestHashIndexRebuildFailsOnADuplicateHash(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := newMigratedSQLiteStore(t)
+	require.NoError(t, store.DropHashIndexesContext(ctx))
+	const insert = `INSERT INTO "transaction" (hash) VALUES (x'01')`
+	for range 2 {
+		_, err := store.writeDB.ExecContext(ctx, insert)
+		require.NoError(t, err)
+	}
+
+	err := store.BuildHashIndexesContext(ctx)
+	require.ErrorContains(t, err, "idx_transaction_hash")
+	require.ErrorContains(t, err, "UNIQUE constraint failed")
+	require.True(t, store.HashIndexesDeferred(), "the rebuild stays pending")
+
+	_, err = store.writeDB.ExecContext(
+		ctx,
+		`DELETE FROM "transaction" WHERE id = (SELECT max(id) FROM "transaction")`,
+	)
+	require.NoError(t, err)
+	require.NoError(t, store.BuildHashIndexesContext(ctx))
+	require.False(t, store.HashIndexesDeferred())
+	_, err = store.writeDB.ExecContext(ctx, insert)
+	require.ErrorContains(t, err, "UNIQUE constraint failed")
+}
+
+func TestDroppedHashIndexesAreSeenAfterRestart(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "metadata.sqlite")
+	open := func() *Store {
+		db, err := OpenDB("sqlite", "file:"+path, "sqlite", false)
+		require.NoError(t, err)
+		registry, err := migrations.SQLiteRegistry()
+		require.NoError(t, err)
+		store, err := New(Config{
+			WriteDB:         db,
+			Dialect:         SQLiteDialect(),
+			Migrations:      registry,
+			MigrationLocker: migrations.NewProcessLocker(),
+		})
+		require.NoError(t, err)
+		require.NoError(t, store.Start(ctx))
+		return store
+	}
+	first := open()
+	require.False(t, first.HashIndexesDeferred())
+	require.NoError(t, first.DropHashIndexesContext(ctx))
+	require.NoError(t, first.Close())
+
+	second := open()
+	t.Cleanup(func() { require.NoError(t, second.Close()) })
+	require.True(t, second.HashIndexesDeferred())
+}
+
+func TestLiveOutputsFollowCommitAndRollback(t *testing.T) {
+	t.Parallel()
+	a, b := []byte{0xa}, []byte{0xb}
+	live := &liveOutputs{txs: map[txHash]liveTx{
+		toTxHash(a): {id: 1, outputs: []liveOutput{{id: 10, index: 0}}},
+	}}
+
+	live.addTx(b, 2)
+	live.addOutput(b, 2, 3, 11)
+	live.spend(a, 0)
+	live.rollback(true)
+	_, ok := live.txID(b)
+	require.False(t, ok, "a rolled back transaction is forgotten")
+	id, ok := live.outputID(a, 0)
+	require.True(t, ok, "a rolled back spend leaves the output live")
+	require.Equal(t, int64(10), id)
+
+	live.addTx(b, 2)
+	live.addOutput(b, 2, 3, 11)
+	live.spend(a, 0)
+	live.commit()
+	id, ok = live.outputID(b, 3)
+	require.True(t, ok)
+	require.Equal(t, int64(11), id)
+	_, ok = live.txID(a)
+	require.False(t, ok, "a fully spent transaction is evicted")
+
+	live.spend(b, 3)
+	live.rollback(false)
+	require.False(t, live.loaded(), "an untracked rollback discards the map")
 }

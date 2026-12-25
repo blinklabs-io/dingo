@@ -226,6 +226,8 @@ func mysqlDeferredIndexPrefix(table, column string) bool {
 }
 
 var mysqlDeferredIndexPrefixColumns = map[string]map[string]bool{
+	"transaction":    {"hash": true},
+	"block_identity": {"hash": true},
 	"utxo": {
 		"payment_key": true, "staking_key": true, "amount": true,
 	},

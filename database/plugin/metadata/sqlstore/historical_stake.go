@@ -445,11 +445,6 @@ func (s *Store) historicalRewardsBatch(
 	return ret, nil
 }
 
-// historicalRewardEffectiveSlot is the slot a reward delta counts at: the
-// Leios transaction context slot when one exists, else the delta's own slot.
-// The LEFT JOINs in the queries below supply lc and tx. The transaction hash
-// index is unique and leios_transaction_context is keyed by transaction_id, so
-// each delta row joins at most one context row.
 // liveAtSlotClosure is liveAtSlot with each spend's effective slot: the slot
 // of the Leios transaction context its spender belongs to, else the slot it
 // was recorded at. It takes the same one argument.
@@ -457,13 +452,27 @@ const liveAtSlotClosure = utxoLiveHead + "utxo.id AND (s.slot IS NULL OR COALESC
 	"(SELECT lc.slot FROM leios_transaction_context lc " +
 	"WHERE lc.transaction_id = s.spender_tx_id), s.slot) <= ?))"
 
-const historicalRewardEffectiveSlot = "COALESCE(lc.slot, d.added_slot)"
+// The context slot of the Leios closure transaction with the hash in a
+// column, NULL when there is none: leiosSlotByHashHead, the column, then
+// leiosSlotByHashTail. The transaction is looked up by hash only when any
+// context row exists. A catch-up drops the transaction hash index only while
+// none can, and without the index the lookup reads the whole table.
+const (
+	leiosSlotByHashHead = "CASE WHEN EXISTS " +
+		"(SELECT 1 FROM leios_transaction_context) THEN " +
+		"(SELECT lc.slot FROM leios_transaction_context lc " +
+		`JOIN "transaction" tx ON tx.id = lc.transaction_id ` +
+		"WHERE tx.hash = "
+	leiosSlotByHashTail = ") END"
+)
+
+// historicalRewardEffectiveSlot is the slot a reward delta counts at: the
+// Leios transaction context slot when one exists, else the delta's own slot.
+const historicalRewardEffectiveSlot = "COALESCE(" + leiosSlotByHashHead +
+	"d.tx_hash" + leiosSlotByHashTail + ", d.added_slot)"
 
 const historicalRewardDeltaJoins = `
-FROM account_reward_delta d
-LEFT JOIN "transaction" th ON th.hash = d.tx_hash
-LEFT JOIN applied_transaction tx ON tx.tx_id = th.id
-LEFT JOIN leios_transaction_context lc ON lc.transaction_id = tx.tx_id`
+FROM account_reward_delta d`
 
 // historicalRewardCreditQuery selects the credits that land after the
 // snapshot slot. The first argument is the slot, repeated a second time when
@@ -1700,12 +1709,12 @@ LIMIT 1`).Scan(&value)
 	// predicate lets SQLite choose the (withdrawal, ...) index and scan every
 	// withdrawal row once per credential.
 	parts = append(parts, `
-  SELECT COALESCE((SELECT lc.slot FROM leios_transaction_context lc JOIN "transaction" tx ON tx.id = lc.transaction_id WHERE tx.hash = witness.tx_hash), witness.added_slot) AS added_slot
+  SELECT COALESCE(`+leiosSlotByHashHead+"witness.tx_hash"+leiosSlotByHashTail+`, witness.added_slot) AS added_slot
   FROM account_withdrawal_witness witness
   WHERE witness.credential_tag = active.credential_tag
     AND witness.staking_key = active.staking_key`, `
   SELECT CASE WHEN witness.withdrawal = TRUE
-         THEN COALESCE((SELECT lc.slot FROM leios_transaction_context lc JOIN "transaction" tx ON tx.id = lc.transaction_id WHERE tx.hash = witness.tx_hash), witness.added_slot)
+         THEN COALESCE(`+leiosSlotByHashHead+"witness.tx_hash"+leiosSlotByHashTail+`, witness.added_slot)
          END AS added_slot
   FROM account_reward_delta witness
   WHERE witness.credential_tag = active.credential_tag

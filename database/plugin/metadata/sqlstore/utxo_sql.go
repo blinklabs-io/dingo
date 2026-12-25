@@ -15,6 +15,8 @@
 package sqlstore
 
 import (
+	"database/sql"
+	"math"
 	"math/bits"
 	"strings"
 
@@ -79,6 +81,13 @@ const (
 	refEq      = `tx_id = (SELECT id FROM "transaction" WHERE hash = ?) AND output_idx = ?`
 	refEqAlias = `u.tx_id = (SELECT id FROM "transaction" WHERE hash = ?) AND u.output_idx = ?`
 
+	// refByID and refByIDAlias are the reference predicates while the hash
+	// indexes are dropped: the output's row id comes from the live map.
+	refByID      = `id = ? AND output_idx = ?`
+	refByIDAlias = `u.id = ? AND u.output_idx = ?`
+
+	utxoRowByIDWhere = ` WHERE t.id IN (`
+
 	utxoRowByHashFrom  = ` FROM "transaction" AS t `
 	utxoRowByHashOn    = ` utxo AS u ON u.tx_id = t.id`
 	utxoRowByHashSpend = ` LEFT JOIN utxo_spend AS s ON s.utxo_id = u.id`
@@ -105,6 +114,10 @@ func utxoRowByHashJoin(sqlite bool) string {
 // in the single-row insert forms.
 type utxoSQL struct {
 	sqlite bool
+	// live is set on the statement set used while the hash indexes are
+	// dropped. Its statements name rows by id, which the bind methods read
+	// from it.
+	live *liveOutputs
 
 	getSpendState      string
 	repairConflicted   string
@@ -151,17 +164,103 @@ func newUtxoSQL(sqlite bool) *utxoSQL {
 	return u
 }
 
-// utxoSQL returns the statement set of the store's dialect.
-func (s *Store) utxoSQL() *utxoSQL {
-	if s.dialect.Name() == "sqlite" {
-		return sqliteUtxoSQL
+var liveStatementRewrite = strings.NewReplacer(
+	refEqAlias, refByIDAlias,
+	refEq, refByID,
+	utxoRowByHashWhere, utxoRowByIDWhere,
+)
+
+var sharedLiveUtxoSQL = newLiveUtxoSQL(sharedUtxoSQL)
+
+var sqliteLiveUtxoSQL = newLiveUtxoSQL(sqliteUtxoSQL)
+
+// newLiveUtxoSQL is base with every reference predicate naming rows by id.
+func newLiveUtxoSQL(base *utxoSQL) *utxoSQL {
+	u := *base
+	u.live = &liveOutputs{}
+	for _, statement := range []*string{
+		&u.getSpendState, &u.repairConflicted, &u.getLiveByRef,
+		&u.getIncludingSpent, &u.idByRef, &u.idByOutput,
+		&u.amountByOutput, &u.spendScriptHash, &u.countByRef,
+		&u.hydrate, &u.clearStaleSpend,
+	} {
+		*statement = liveStatementRewrite.Replace(*statement)
 	}
-	return sharedUtxoSQL
+	return &u
 }
 
-// bindRef appends the arguments of one reference predicate.
+// utxoSQL returns the statement set of the store's dialect, naming rows by id
+// while the live map answers lookups.
+func (s *Store) utxoSQL() *utxoSQL {
+	sqlite := s.dialect.Name() == "sqlite"
+	if !s.live.loaded() {
+		if sqlite {
+			return sqliteUtxoSQL
+		}
+		return sharedUtxoSQL
+	}
+	base := sharedLiveUtxoSQL
+	if sqlite {
+		base = sqliteLiveUtxoSQL
+	}
+	u := *base
+	u.live = &s.live
+	return &u
+}
+
+// text returns query as this statement set writes it.
+func (u *utxoSQL) text(query string) string {
+	if u.live == nil {
+		return query
+	}
+	return liveStatementRewrite.Replace(query)
+}
+
+// refs is the SQLite statements over lists of this statement set.
+func (u *utxoSQL) refs() *sqliteRefStatements {
+	if u.live == nil {
+		return sqliteRefs
+	}
+	return sqliteLiveRefs
+}
+
+// bindRef appends the arguments of one reference predicate. A reference the
+// live map does not hold binds NULL, which matches no row.
 func (u *utxoSQL) bindRef(args []any, hash, idx any) []any {
-	return append(args, hash, idx)
+	if u.live == nil {
+		return append(args, hash, idx)
+	}
+	var id any
+	if h, ok := hash.([]byte); ok {
+		if index, ok := refIndex(idx); ok {
+			if found, ok := u.live.outputID(h, index); ok {
+				id = found
+			}
+		}
+	}
+	return append(args, id, idx)
+}
+
+// refIndex reads an output index from the forms bindRef's callers pass.
+func refIndex(idx any) (uint32, bool) {
+	var value int64
+	switch v := idx.(type) {
+	case uint32:
+		return v, true
+	case int64:
+		value = v
+	case sql.NullInt64:
+		if !v.Valid {
+			return 0, false
+		}
+		value = v.Int64
+	default:
+		return 0, false
+	}
+	if value < 0 || value > math.MaxUint32 {
+		return 0, false
+	}
+	return uint32(value), true
 }
 
 // refArgs is the argument list of a statement whose only placeholders are
@@ -179,7 +278,15 @@ func (u *utxoSQL) refParams() int {
 // to size.
 func (u *utxoSQL) bindHashes(args []any, hashes [][]byte, size int) []any {
 	for _, hash := range hashes {
-		args = append(args, hash)
+		if u.live == nil {
+			args = append(args, hash)
+			continue
+		}
+		var id any
+		if found, ok := u.live.txID(hash); ok {
+			id = found
+		}
+		args = append(args, id)
 	}
 	for i := len(hashes); i < size; i++ {
 		args = append(args, nil)
@@ -382,6 +489,34 @@ type sqliteRefStatements struct {
 // the 200 and 400 caps), so the set of distinct texts is finite.
 var sqliteRefs = newSQLiteRefStatements()
 
+var sqliteLiveRefs = sqliteRefs.live()
+
+// live is st with every reference predicate naming rows by id.
+func (st *sqliteRefStatements) live() *sqliteRefStatements {
+	rewrite := func(statements map[int]string) map[int]string {
+		ret := make(map[int]string, len(statements))
+		for size, statement := range statements {
+			ret[size] = liveStatementRewrite.Replace(statement)
+		}
+		return ret
+	}
+	edges := make(map[string]map[int]string, len(st.edgeInsert))
+	for table, statements := range st.edgeInsert {
+		edges[table] = rewrite(statements)
+	}
+	return &sqliteRefStatements{
+		spendLookup:      rewrite(st.spendLookup),
+		stakeRefsByTxIDs: rewrite(st.stakeRefsByTxIDs),
+		deletionRows:     rewrite(st.deletionRows),
+		exactRefs:        rewrite(st.exactRefs),
+		deleteRefs:       rewrite(st.deleteRefs),
+		addressInputs:    rewrite(st.addressInputs),
+		edgeInsert:       edges,
+		spendInsert:      st.spendInsert,
+		insertBatch:      st.insertBatch,
+	}
+}
+
 func newSQLiteRefStatements() *sqliteRefStatements {
 	st := &sqliteRefStatements{
 		spendLookup:      make(map[int]string),
@@ -499,11 +634,11 @@ func utxoRefsExactQuery(n int) string {
 // for up to the 400 hashes of one batch.
 func (u *utxoSQL) spendLookup(hashes [][]byte) (string, []any) {
 	if !u.sqlite {
-		return utxoSpendLookupQuery(len(hashes), false),
+		return u.text(utxoSpendLookupQuery(len(hashes), false)),
 			u.bindHashes(make([]any, 0, len(hashes)), hashes, len(hashes))
 	}
 	size := sizeFor(sqliteInListSizes[:], len(hashes))
-	return sqliteRefs.spendLookup[size],
+	return u.refs().spendLookup[size],
 		u.bindHashes(make([]any, 0, size), hashes, size)
 }
 
@@ -511,9 +646,9 @@ func (u *utxoSQL) spendLookup(hashes [][]byte) (string, []any) {
 // hashes.
 func (u *utxoSQL) spendLookupQuery(size int) string {
 	if !u.sqlite {
-		return utxoSpendLookupQuery(size, false)
+		return u.text(utxoSpendLookupQuery(size, false))
 	}
-	return sqliteRefs.spendLookup[size]
+	return u.refs().spendLookup[size]
 }
 
 // spendInsert is the insert of n spend rows, at most utxoInsertBatchSize on
@@ -522,18 +657,18 @@ func (u *utxoSQL) spendInsert(n int) string {
 	if !u.sqlite {
 		return utxoSpendInsertQuery(n)
 	}
-	return sqliteRefs.spendInsert[n]
+	return u.refs().spendInsert[n]
 }
 
 // stakeRefsByTxIDs is the lookup of the stake credentials of every output of
 // the given transactions, for up to 400 hashes.
 func (u *utxoSQL) stakeRefsByTxIDs(hashes [][]byte) (string, []any) {
 	if !u.sqlite {
-		return utxoStakeRefsByTxIDQuery(len(hashes), false),
+		return u.text(utxoStakeRefsByTxIDQuery(len(hashes), false)),
 			u.bindHashes(make([]any, 0, len(hashes)), hashes, len(hashes))
 	}
 	size := sizeFor(sqliteInListSizes[:], len(hashes))
-	return sqliteRefs.stakeRefsByTxIDs[size],
+	return u.refs().stakeRefsByTxIDs[size],
 		u.bindHashes(make([]any, 0, size), hashes, size)
 }
 
@@ -544,11 +679,11 @@ func (u *utxoSQL) deletionRows(
 	lockRows bool,
 ) (string, []any) {
 	if !u.sqlite {
-		return utxoDeletionRowsQuery(len(hashes), lockRows, false),
+		return u.text(utxoDeletionRowsQuery(len(hashes), lockRows, false)),
 			u.bindHashes(make([]any, 0, len(hashes)), hashes, len(hashes))
 	}
 	size := sizeFor(sqliteInListSizes[:], len(hashes))
-	return sqliteRefs.deletionRows[size],
+	return u.refs().deletionRows[size],
 		u.bindHashes(make([]any, 0, size), hashes, size)
 }
 
@@ -569,7 +704,7 @@ func (u *utxoSQL) deleteRefs(ids []models.UtxoId) (string, []any) {
 		parts := make([]string, len(ids))
 		args := make([]any, 0, len(ids)*2)
 		for i := range ids {
-			parts[i] = "(" + refEq + ")"
+			parts[i] = "(" + u.text(refEq) + ")"
 			args = u.bindRef(args, ids[i].Hash, ids[i].Idx)
 		}
 		return "DELETE FROM utxo WHERE " + strings.Join(parts, " OR "), args
@@ -583,7 +718,7 @@ func (u *utxoSQL) deleteRefs(ids []models.UtxoId) (string, []any) {
 	for i := len(ids); i < size; i++ {
 		args = u.bindRef(args, last.Hash, last.Idx)
 	}
-	return sqliteRefs.deleteRefs[size], args
+	return u.refs().deleteRefs[size], args
 }
 
 // exactRefs is the predicate selecting exactly the outputs named by refs, at
@@ -595,7 +730,7 @@ func (u *utxoSQL) exactRefs(refs []models.UtxoId) (string, []any) {
 		for _, ref := range refs {
 			args = u.bindRef(args, ref.Hash, ref.Idx)
 		}
-		return utxoRefsExactQuery(len(refs)), args
+		return u.text(utxoRefsExactQuery(len(refs))), args
 	}
 	size := sizeFor(sqliteExactRefSizes[:], len(refs))
 	args := make([]any, 0, size*2)
@@ -605,22 +740,22 @@ func (u *utxoSQL) exactRefs(refs []models.UtxoId) (string, []any) {
 	for i := len(refs); i < size; i++ {
 		args = append(args, nil, nil)
 	}
-	return sqliteRefs.exactRefs[size], args
+	return u.refs().exactRefs[size], args
 }
 
 // addressInputsQuery is the input-address lookup of size references.
 func (u *utxoSQL) addressInputsQuery(size int) string {
 	if !u.sqlite {
-		return addressTransactionInputQuery(size)
+		return u.text(addressTransactionInputQuery(size))
 	}
-	return sqliteRefs.addressInputs[size]
+	return u.refs().addressInputs[size]
 }
 
 // edgeInsertQuery is the insert of the edges of size references into
 // edgeTable.
 func (u *utxoSQL) edgeInsertQuery(edgeTable string, size int) string {
 	if !u.sqlite {
-		return utxoReferenceInsertBatchQuery(edgeTable, size)
+		return u.text(utxoReferenceInsertBatchQuery(edgeTable, size))
 	}
-	return sqliteRefs.edgeInsert[edgeTable][size]
+	return u.refs().edgeInsert[edgeTable][size]
 }
