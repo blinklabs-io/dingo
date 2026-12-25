@@ -758,9 +758,10 @@ answered as it is read, ahead of every request read after it. The
 reader never blocks on a busy protocol, so its queue is unbounded unless an
 operator sets a per-protocol count or byte bound, which closes a connection
 that exceeds it. A session
-holds its own mempool snapshot, chain cursor and acquired ledger state, so chain
-sync and ledger state acquisition are not served over HTTP, where the session
-ends with the response. The cursor serves a block only once the ledger has
+holds its own mempool snapshot, chain cursor and acquired ledger state. Over
+HTTP, as in Ogmios, every method is served on a session that ends with the
+response, so a cursor or acquired state a request opens is released with it.
+The cursor serves a block only once the ledger has
 applied it. An acquired ledger state is a database snapshot pinned at one chain
 point; it is closed after the node-to-client view lifetime and reopened at the
 same point by the next query, which is refused as expired if the point has been
