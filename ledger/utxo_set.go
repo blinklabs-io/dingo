@@ -1826,13 +1826,22 @@ func utxosByAddressInView(
 // liveUtxoView opens the transaction's live set snapshot as of at. An unpinned
 // query returns nil and reads the transaction's current set instead.
 func (ls *LedgerState) liveUtxoView(at QueryPoint, txn ledgerdb.Txn) (UtxoSetView, error) {
+	return ls.utxoSetViewAt(ls.readSet(txn), at)
+}
+
+// utxoSetViewAt opens a view of set as of at, or returns nil for an unpinned
+// at.
+func (ls *LedgerState) utxoSetViewAt(
+	set UtxoSetWriter,
+	at QueryPoint,
+) (UtxoSetView, error) {
 	if !at.pinned() {
 		return nil, nil
 	}
 	if ls.utxoSetFailed.Load() {
 		return nil, errLiveUtxoSetUnavailable
 	}
-	h, ok := ls.readSet(txn).(UtxoSetHistory)
+	h, ok := set.(UtxoSetHistory)
 	if !ok {
 		return nil, ErrUtxoAsOfUnavailable
 	}

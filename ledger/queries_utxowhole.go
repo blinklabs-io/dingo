@@ -133,27 +133,25 @@ func (ls *LedgerState) queryShelleyUtxoWhole(
 	// Detach an acquired view before waiting for admission. Queued whole-UTxO
 	// queries must not retain database snapshots or read connections while the
 	// admitted query completes.
-	var detachedPoint *QueryPoint
+	var detached *detachedUtxoSet
 	if detach := utxoWholeDetachFrom(ctx); detach != nil {
-		if point, ok := detach(); ok {
-			detachedPoint = &point
-		}
+		detached = detach()
+	}
+	if detached != nil {
+		// Deferred first, so it runs after the view below is closed: release
+		// waits for that view.
+		defer detached.release()
 	}
 	releaseAdmission, err := ls.acquireUtxoWholeAdmission(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer releaseAdmission()
-	if detachedPoint != nil {
-		at = *detachedPoint
-		txn = nil
-		// The point could be rolled back while the query waited for
-		// admission.
-		if err := ls.VerifyPointQueryable(ctx, nil, at); err != nil {
-			return nil, err
-		}
+	set := ls.readSet(txn)
+	if detached != nil {
+		at, set = detached.at, detached.set
 	}
-	view, err := ls.liveUtxoView(at, txn)
+	view, err := ls.utxoSetViewAt(set, at)
 	if err != nil {
 		return nil, err
 	}
