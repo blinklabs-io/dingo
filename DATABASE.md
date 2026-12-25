@@ -1534,7 +1534,10 @@ Use the Go APIs when code runs inside Dingo:
   belongs to, and the one every blob call inside the transaction must use.
   Acquired LocalStateQuery views anchor their live ledger-set snapshot before
   the coordinated metadata/blob snapshot resumes commits. The view retains
-  that set snapshot until its read transaction finishes. Committed changes
+  that set snapshot until its read transaction finishes. `GetUTxOWhole` takes
+  the set snapshot over and finishes the read transaction before it waits for
+  another whole-set query, so a queued query holds no metadata read connection
+  and a rollback does not change its answer. Committed changes
   awaiting application cause acquisition to release and retry the snapshot
   inside the caller's deadline, so the set's journal also contains them.
   An additional-store snapshot failure releases the
