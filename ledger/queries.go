@@ -1065,12 +1065,10 @@ func (ls *LedgerState) eraHistoryBounds(
 		return nil, 0, dbErr
 	}
 	eraEpochs := make([][]models.Epoch, currentIdx+1)
-	for i, entry := range shape.Eras[:currentIdx+1] {
-		epochs, dbErr := ls.ledgerDB().GetEpochsByEra(entry.EraID, txn)
-		if dbErr != nil {
-			return nil, 0, dbErr
+	for _, epoch := range allEpochs {
+		if i, ok := shape.EraIndex(epoch.EraId); ok && i <= currentIdx {
+			eraEpochs[i] = append(eraEpochs[i], epoch)
 		}
-		eraEpochs[i] = epochs
 	}
 	var gapStart []any
 	for i, entry := range shape.Eras[:currentIdx+1] {

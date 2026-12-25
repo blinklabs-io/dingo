@@ -15,6 +15,7 @@
 package badgerutxo_test
 
 import (
+	"math"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb/badgerutxo"
@@ -154,6 +155,44 @@ func TestRollbackUndoesEpochState(t *testing.T) {
 		require.Equal(t, uint64(1), epochs[1].Epoch)
 		require.Equal(t, []string{"0marka", "1marka"},
 			snapshotEpochs(t, s, 0, 1, 2), "journal=%t", viaJournal)
+	}
+}
+
+// The rows come newest first from the given epoch, or from the next older row
+// when that epoch has none, until the callback stops the read.
+func TestEpochsDownFrom(t *testing.T) {
+	t.Parallel()
+	s := open(t, t.TempDir())
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	bootstrap(t, s, point(1, 0x01))
+	require.NoError(t, s.LoadEpochState(
+		[]badgerutxo.EpochRow{
+			epochRow(0, 0), epochRow(1, 100),
+			epochRow(3, 300), epochRow(256, 400),
+		},
+		[]badgerutxo.SnapshotRow{snap(3, "go", 'z').Row},
+		nil,
+	))
+	for _, tc := range []struct {
+		from  uint64
+		limit int
+		want  []uint64
+	}{
+		{math.MaxUint64, 1, []uint64{256}},
+		{math.MaxUint64, 9, []uint64{256, 3, 1, 0}},
+		{3, 1, []uint64{3}},
+		{2, 9, []uint64{1, 0}},
+		{0, 9, []uint64{0}},
+	} {
+		var got []uint64
+		require.NoError(t, s.EpochsDownFrom(
+			tc.from,
+			func(e badgerutxo.EpochRow) bool {
+				got = append(got, e.Epoch)
+				return len(got) < tc.limit
+			},
+		))
+		require.Equal(t, tc.want, got, "from %d, limit %d", tc.from, tc.limit)
 	}
 }
 
