@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 func TestSymlinkTargetMissing(t *testing.T) {
@@ -52,4 +53,23 @@ func TestSymlinkTargetMissing(t *testing.T) {
 			require.Equal(t, tt.want, got)
 		})
 	}
+}
+
+// TestFileLockerHoldsAWritableExistingLockForWriting proves openLockFile,
+// whose descriptor Acquire locks, opens an existing lock file the process can
+// write for reading and writing, because Linux NFS emulates flock with
+// byte-range locks and an exclusive one needs a descriptor open for writing.
+func TestFileLockerHoldsAWritableExistingLockForWriting(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "metadata.sqlite.migrate.lock")
+	require.NoError(t, os.WriteFile(path, nil, 0o600))
+
+	file, err := openLockFile(t.Context(), path)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, file.Close()) })
+
+	flags, err := unix.FcntlInt(file.Fd(), unix.F_GETFL, 0)
+	require.NoError(t, err)
+	require.Equal(t, unix.O_RDWR, flags&unix.O_ACCMODE)
 }
