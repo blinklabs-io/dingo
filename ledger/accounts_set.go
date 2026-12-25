@@ -62,6 +62,10 @@ type batchAccountReader interface {
 	AccountsByCredential([]models.StakeCredentialRef) (map[string]*models.Account, error)
 }
 
+type batchActiveAccountReader interface {
+	ActiveAccountsByCredential([]models.StakeCredentialRef) (map[string]struct{}, error)
+}
+
 // AccountInactivityActivationReader reports whether a set-backed account
 // reader carries the CIP-0163 activation membership and floor.
 type AccountInactivityActivationReader interface {
@@ -938,6 +942,54 @@ func (s stagingLedgerDB) GetAccountsByCredential(
 		return out, nil
 	}
 	return nil, s.accountsUnserved()
+}
+
+func (s stagingLedgerDB) GetActiveAccountsByCredential(
+	ctx context.Context,
+	refs []models.StakeCredentialRef,
+	txn ledgerdb.Txn,
+) (map[string]struct{}, error) {
+	fallback := func() (map[string]struct{}, error) {
+		accounts, err := s.GetAccountsByCredential(ctx, refs, false, txn)
+		if err != nil {
+			return nil, err
+		}
+		active := make(map[string]struct{}, len(accounts))
+		for key := range accounts {
+			active[key] = struct{}{}
+		}
+		return active, nil
+	}
+	r := s.ls.accountServing(txn)
+	if r == nil {
+		return nil, s.accountsUnserved()
+	}
+	batch, ok := r.(batchActiveAccountReader)
+	if !ok {
+		return fallback()
+	}
+	active := make(map[string]struct{}, len(refs))
+	const chunkSize = 500
+	for start := 0; start < len(refs); start += chunkSize {
+		part := refs[start:min(start+chunkSize, len(refs))]
+		s.ls.utxoSetApplyMu.RLock()
+		ops := s.ls.stagedEpochStateOps(txn)
+		for _, op := range ops {
+			if op.rollbackTo != nil || len(op.accounts) > 0 {
+				s.ls.utxoSetApplyMu.RUnlock()
+				return fallback()
+			}
+		}
+		partActive, err := batch.ActiveAccountsByCredential(part)
+		s.ls.utxoSetApplyMu.RUnlock()
+		if err != nil {
+			return nil, err
+		}
+		for key := range partActive {
+			active[key] = struct{}{}
+		}
+	}
+	return active, nil
 }
 
 // accountsUnserved is the error of an account read the set cannot answer.

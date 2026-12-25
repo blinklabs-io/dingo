@@ -149,7 +149,7 @@ func TestCardanoNodeConfigEnvelopeVersionRejected(t *testing.T) {
 	t.Parallel()
 
 	for name, body := range map[string]string{
-		"future":      `{"Version": 3, "Configuration": {}}`,
+		"future":      `{"Version": 6, "Configuration": {}}`,
 		"version 1":   `{"Version": 1, "Configuration": {}}`,
 		"string":      `{"Version": "2", "Configuration": {}}`,
 		"missing":     `{"Configuration": {"Protocol": {}}}`,
@@ -162,9 +162,9 @@ func TestCardanoNodeConfigEnvelopeVersionRejected(t *testing.T) {
 		assert.Contains(t, err.Error(), "cardano node config", name)
 	}
 	_, err := NewCardanoNodeConfigFromReader(
-		strings.NewReader(`{"Version": 3, "Configuration": {}}`),
+		strings.NewReader(`{"Version": 6, "Configuration": {}}`),
 	)
-	require.ErrorContains(t, err, "unsupported config Version 3")
+	require.ErrorContains(t, err, "unsupported config Version 6")
 }
 
 // A flat config's top-level keys keep loading as before; a flat file has no

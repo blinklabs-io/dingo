@@ -2220,6 +2220,43 @@ func appendUtxoAnyAssetPredicate(
 const utxoHoldsAnyAssetPredicate = " AND EXISTS (SELECT 1 FROM asset_holding h " +
 	"WHERE h.utxo_id = utxo.id)"
 
+// historyAssetHoldingsBound is the most holdings an asset may have, spent
+// ones included, for a history page to read them all.
+// Holdings carry no creation position, so resolving them first reads every
+// holding of the asset, live or spent, and sorts the matching ones on every
+// page whatever the cursor and the status filter. Up to this bound that is a
+// small constant per page; past it the creation order is the access path,
+// where a cursor starts the walk where the previous page ended.
+const historyAssetHoldingsBound = 8192
+
+// assetHoldingsWithin reports whether the asset_identity rows that
+// identityFilter (a condition on alias i, bound to identityArgs) admits have
+// at most bound holdings in total, whatever the state of the outputs holding
+// them. It reads at most bound+1 index entries of idx_asset_holding_asset_id.
+func (s *Store) assetHoldingsWithin(
+	ctx context.Context,
+	db queryer,
+	identityFilter string,
+	identityArgs []any,
+	bound int,
+) (bool, error) {
+	var holdings int
+	err := db.QueryRowContext(
+		ctx,
+		s.dialect.Rebind(
+			"SELECT COUNT(*) FROM (SELECT 1 FROM asset_holding h "+
+				"WHERE h.asset_id IN (SELECT i.id FROM asset_identity i "+
+				"WHERE "+identityFilter+") LIMIT "+
+				strconv.Itoa(bound+1)+") AS bounded",
+		),
+		identityArgs...,
+	).Scan(&holdings)
+	if err != nil {
+		return false, fmt.Errorf("count asset holdings: %w", err)
+	}
+	return holdings <= bound, nil
+}
+
 // utxoHoldsAssetPredicate restricts utxo to outputs holding an asset_identity
 // row that identityFilter, a condition on alias i, admits.
 func utxoHoldsAssetPredicate(identityFilter string, matchAll bool) string {
@@ -2636,17 +2673,47 @@ func (s *Store) GetUtxosWithHistory(
 				models.ErrEmptyAssetPolicyID,
 			)
 		}
-		predicate += `
- AND EXISTS (
-     SELECT 1 FROM asset_holding h
-     JOIN asset_identity i ON i.id = h.asset_id
-     WHERE h.utxo_id = utxo.id AND i.policy_id = ?`
-		args = append(args, query.AssetPolicyID)
+		identityFilter := "i.policy_id = ?"
+		identityArgs := []any{query.AssetPolicyID}
 		if query.AssetName != nil {
-			predicate += " AND i.name = ?"
-			args = append(args, query.AssetName)
+			identityFilter += " AND i.name = ?"
+			identityArgs = append(identityArgs, query.AssetName)
 		}
-		predicate += ")"
+		args = append(args, identityArgs...)
+		if query.MatchAllAddresses &&
+			query.AssetPath == models.UtxoHistoryAssetPathUnset {
+			// A query pinned to one transaction reads through the
+			// transaction index and tests the asset on the few outputs it
+			// finds, so counting the asset's holdings would only add a read.
+			query.AssetPath = models.UtxoHistoryAssetPathCreationOrder
+			if len(query.TransactionID) == 0 {
+				rare, err := s.assetHoldingsWithin(
+					ctx, db, identityFilter, identityArgs,
+					historyAssetHoldingsBound,
+				)
+				if err != nil {
+					return nil, err
+				}
+				if rare {
+					query.AssetPath = models.UtxoHistoryAssetPathHoldings
+				}
+			}
+		}
+		if query.MatchAllAddresses &&
+			query.AssetPath == models.UtxoHistoryAssetPathHoldings {
+			// No address narrows the outputs and few hold the asset, so
+			// resolve its holdings from idx_asset_holding_asset_id and
+			// reach utxo by primary key. Probing the holdings of each
+			// output while walking the creation order visits every output
+			// ever created before a rare asset's first match.
+			predicate += " AND utxo.id IN (SELECT h.utxo_id FROM " +
+				"asset_holding h WHERE h.asset_id IN (SELECT i.id FROM " +
+				"asset_identity i WHERE " + identityFilter + "))"
+		} else {
+			predicate += " AND EXISTS (SELECT 1 FROM asset_holding h " +
+				"JOIN asset_identity i ON i.id = h.asset_id " +
+				"WHERE h.utxo_id = utxo.id AND " + identityFilter + ")"
+		}
 	}
 	if len(query.TransactionID) > 0 {
 		u := s.utxoSQL()

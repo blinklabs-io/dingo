@@ -262,9 +262,9 @@ func TestHandleEventChainsyncRollbackBehindPeerRepeatDoesNotEscalate(
 	)
 }
 
-// Control: a peer whose advertised tip is not on our chain and which asks us to
-// roll back further than K is a genuine deep fork. It must still be rejected
-// and evicted — the fix must not weaken the security-parameter gate.
+// Control: a peer whose advertised tip is on a longer competing chain and which
+// asks us to roll back further than K is a genuine deep fork. It must still be
+// rejected and evicted — the fix must not weaken the security-parameter gate.
 func TestHandleEventChainsyncRollbackStillRejectsDeepForkPeer(t *testing.T) {
 	t.Parallel()
 
@@ -276,13 +276,7 @@ func TestHandleEventChainsyncRollbackStillRejectsDeepForkPeer(t *testing.T) {
 			ConnectionId: f.connId,
 			Point:        f.pointAtDepth(12),
 			// A tip on a competing chain: our chain has no such block.
-			Tip: ochainsync.Tip{
-				Point: ocommon.NewPoint(
-					f.pointAtDepth(6).Slot,
-					testHashBytes("competing-fork-tip"),
-				),
-				BlockNumber: f.tipAtDepth(6).BlockNumber,
-			},
+			Tip: f.competingTip(1),
 		},
 		nil,
 	)

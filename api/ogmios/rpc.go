@@ -72,10 +72,13 @@ func requestMethod(body []byte) string {
 }
 
 // wellFormed reports whether body is a request dispatch would run: it names a
-// known method and carries a valid envelope.
+// known method and carries a valid envelope. It refuses what dispatch refuses
+// before routing; json.Unmarshal alone would accept invalid UTF-8 by
+// substituting U+FFFD.
 func (s session) wellFormed(body []byte) bool {
 	var fields map[string]json.RawMessage
-	if json.Unmarshal(body, &fields) != nil || fields == nil {
+	if !utf8.Valid(body) || json.Unmarshal(body, &fields) != nil ||
+		fields == nil {
 		return false
 	}
 	_, fault := s.resolve(fields)

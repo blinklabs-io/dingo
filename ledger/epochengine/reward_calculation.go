@@ -4799,6 +4799,15 @@ func rewardActiveAccounts(
 	stakeInputs []*models.RewardStakeInput,
 ) (map[string]struct{}, error) {
 	refs := rewardCredentialRefs(poolInputs, stakeInputs)
+	if reader, ok := meta.(interface {
+		GetActiveAccountsByCredential(context.Context, []models.StakeCredentialRef, ledgerdb.Txn) (map[string]struct{}, error)
+	}); ok {
+		active, err := reader.GetActiveAccountsByCredential(ctx, refs, metaTxn)
+		if err != nil {
+			return nil, fmt.Errorf("get active reward accounts: %w", err)
+		}
+		return active, nil
+	}
 	accounts, err := meta.GetAccountsByCredential(
 		ctx, refs, false, metaTxn,
 	)

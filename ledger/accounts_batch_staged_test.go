@@ -30,8 +30,10 @@ import (
 type batchAccountSet struct {
 	*memSummarySet
 	AccountReader
-	committed  map[string]*models.Account
-	batchCalls atomic.Int64
+	committed   map[string]*models.Account
+	batchCalls  atomic.Int64
+	activeCalls atomic.Int64
+	asOfActive  *bool
 }
 
 func (*batchAccountSet) AccountsLoaded() (bool, error) { return true, nil }
@@ -51,6 +53,9 @@ func (s *batchAccountSet) AccountAt(
 	}
 	at := *a
 	at.Reward = types.Uint64(slot)
+	if s.asOfActive != nil {
+		at.Active = *s.asOfActive
+	}
 	return &at, nil
 }
 
@@ -62,6 +67,19 @@ func (s *batchAccountSet) AccountsByCredential(
 	for _, ref := range refs {
 		if a := s.committed[ref.MapKey()]; a != nil {
 			out[ref.MapKey()] = a
+		}
+	}
+	return out, nil
+}
+
+func (s *batchAccountSet) ActiveAccountsByCredential(
+	refs []models.StakeCredentialRef,
+) (map[string]struct{}, error) {
+	s.activeCalls.Add(1)
+	out := make(map[string]struct{}, len(refs))
+	for _, ref := range refs {
+		if a := s.committed[ref.MapKey()]; a != nil && a.Active {
+			out[ref.MapKey()] = struct{}{}
 		}
 	}
 	return out, nil
@@ -168,4 +186,45 @@ func TestGetAccountsByCredentialReadsAsOfBareRollback(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, types.Uint64(100), got[refs[0].MapKey()].Reward)
 	require.Zero(t, set.batchCalls.Load())
+}
+
+func TestGetActiveAccountsByCredentialUsesBatchAndStagedView(t *testing.T) {
+	t.Parallel()
+	set, refs := newBatchAccountSet(10, 20)
+	inactive := *set.committed[refs[1].MapKey()]
+	inactive.Active = false
+	set.committed[refs[1].MapKey()] = &inactive
+	missing := models.NewStakeCredentialRef(0, []byte{0xff})
+	refs = append(refs, missing)
+	ls := overlayLedger(&utxoSetBatch{})
+	ls.config.UtxoSet = set
+	read := func() map[string]struct{} {
+		t.Helper()
+		got, err := stagingLedgerDB{ls: ls}.GetActiveAccountsByCredential(
+			t.Context(), refs, nil,
+		)
+		require.NoError(t, err)
+		return got
+	}
+	require.Equal(t, map[string]struct{}{refs[0].MapKey(): {}}, read())
+	require.EqualValues(t, 1, set.activeCalls.Load())
+	require.Zero(t, set.batchCalls.Load())
+
+	staged := *set.committed[refs[1].MapKey()]
+	staged.Active = true
+	ls = overlayLedger(&utxoSetBatch{
+		accounts: []AccountChange{{Slot: 50, Account: staged}},
+	})
+	ls.config.UtxoSet = set
+	require.Equal(t, map[string]struct{}{
+		refs[0].MapKey(): {}, refs[1].MapKey(): {},
+	}, read())
+	require.EqualValues(t, 1, set.activeCalls.Load())
+
+	rollbackActive := false
+	set.asOfActive = &rollbackActive
+	ls = overlayLedger(rollbackBatch(100))
+	ls.config.UtxoSet = set
+	require.Empty(t, read())
+	require.EqualValues(t, 1, set.activeCalls.Load())
 }
