@@ -361,6 +361,17 @@ type Ouroboros struct {
 	deferredRecoveryCooldown time.Duration
 	deferredHeaderRecoveryMu sync.Mutex
 	deferredHeaderRecovery   map[ouroboros.ConnectionId]deferredHeaderRecoveryState
+	// withheldHeaders holds each connection's newest header parked before
+	// verification, guarded by deferredHeaderRecoveryMu.
+	withheldHeaders map[ouroboros.ConnectionId]*withheldHeader
+	// headerRetries holds the pending withheld-header retry timers, guarded
+	// by headerRetryMu.
+	headerRetryMu      sync.Mutex
+	headerRetries      map[headerRetryKey]*time.Timer
+	headerRetryStopped bool
+	// chainsyncCallbackLocks maps a connection to the *sync.RWMutex its
+	// chainsync callbacks share; see chainsyncCallbackLock.
+	chainsyncCallbackLocks sync.Map
 	// deferredHeaderIdleRetry records, per connection, the applied tip at
 	// which a deferred header last forced an immediate re-intersection.
 	deferredHeaderIdleRetry map[ouroboros.ConnectionId][]byte
@@ -1502,6 +1513,7 @@ func (o *Ouroboros) HandleConnClosedEvent(evt event.Event) {
 	connId := e.ConnectionId
 	o.cancelFutureHeaderResync(connId)
 	o.clearDeferredHeaderRecovery(connId)
+	o.chainsyncCallbackLocks.Delete(connId)
 	o.deferredHeaderRecoveryMu.Lock()
 	delete(o.withheldAncestryRetry, connId)
 	o.deferredHeaderRecoveryMu.Unlock()
