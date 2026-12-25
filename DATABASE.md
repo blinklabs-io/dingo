@@ -8892,13 +8892,15 @@ parameters before constructing the persistence workers.
 
 Leios endorser blocks live in a dedicated Badger store at `<dataDir>/leios/`
 (`database/leiosdb`), in memory when the data directory is empty. The store is
-opened on first use, so a node that never handles an endorser block never
-creates it, and the `Database` owns and closes it. It is the same Badger blob
+opened on first use, which a node with a data directory reaches at startup
+(the Leios store migration and the evidence watermark restore), so it creates
+`<dataDir>/leios/` even before any endorser block arrives, and the `Database`
+owns and closes it. It is the same Badger blob
 plugin as the shared store with a different subdirectory, so Badger's
 per-transaction bounds apply to it as they do there. With an empty data
 directory the store is in memory even when the shared blob store is persistent
 (a cloud blob plugin), so certified closures do not survive a restart there;
-such a node needs a data directory to run in Leios mode.
+such a node needs a data directory on a chain that carries Leios.
 
 Keys lead with a partition byte and the occurrence's slot as eight big-endian
 bytes, so a partition iterates in slot order and a slot range is one
