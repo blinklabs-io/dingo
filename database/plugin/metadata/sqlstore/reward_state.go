@@ -1100,10 +1100,11 @@ func (s *Store) SaveRewardAccountOutputs(
 		latestIndex[key] = len(uniqueParams)
 		uniqueParams = append(uniqueParams, value)
 	}
-	// reward_account_output_credential_epoch leads with the credential and
-	// holds every earlier epoch. Inserting in its key order walks its leaf
-	// pages once instead of seeking one random page per row. Row IDs follow
-	// this order; readers that order by ID only need it stable.
+	// reward_account_output_credential_epoch and the partial _unfolded index
+	// lead with the credential; the full one holds every earlier epoch.
+	// Inserting in their key order walks their leaf pages once instead of
+	// seeking one random page per row. Row IDs follow this order; readers
+	// that order by ID only need it stable.
 	slices.SortStableFunc(uniqueParams, compareRewardAccountOutputParams)
 	resolvedIDs := make(map[rewardAccountOutputKey]uint, len(uniqueParams))
 	err := s.withWriteTransaction(

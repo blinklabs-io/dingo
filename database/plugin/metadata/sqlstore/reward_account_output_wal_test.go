@@ -356,9 +356,14 @@ func (r *walFrameReport) rewardOutputFrames() int {
 // credit at the boundary, the compaction fold of the oldest credited round,
 // withdrawals that fold single credentials, and spendable/guarded
 // transitions saved over precomputed outputs.
-func runWALWorkload(t *testing.T) *walFrameReport {
+func runWALWorkload(t *testing.T, dropFullCredentialIndex bool) *walFrameReport {
 	t.Helper()
 	store := newWALWorkloadStore(t)
+	if dropFullCredentialIndex {
+		_, err := store.writeDB.Exec(
+			`DROP INDEX idx_reward_account_output_credential_epoch`)
+		require.NoError(t, err)
+	}
 	w := newWALWorkload()
 	loadStart := time.Now()
 	w.loadHistory(t, store)
@@ -442,7 +447,10 @@ func runWALWorkload(t *testing.T) *walFrameReport {
 // the two credential-leading indexes, the credential-and-folded covering index
 // and the credential-leading unique index, the same workload wrote about 6.0
 // frames per delegator row; one credential index and a pool-ordered unique
-// index write under 2.
+// index write under 2. The partial credential index of unfolded rows adds an
+// entry for every inserted row and removes it on the fold, which brings the
+// total with the full index resident to about 3.6; the catch-up, which defers
+// the full index, is bounded below.
 func TestRewardAccountOutputWALFrames(t *testing.T) {
 	t.Parallel()
 	testutil.SkipUnderRace(
@@ -450,7 +458,7 @@ func TestRewardAccountOutputWALFrames(t *testing.T) {
 		"single-goroutine SQLite page counting over a 100k-delegator "+
 			"workload; the frame bounds are asserted in the un-instrumented run",
 	)
-	rep := runWALWorkload(t)
+	rep := runWALWorkload(t, false)
 	rep.log(t)
 	perRow := float64(rep.rewardOutputFrames()) / walWorkloadDelegators
 	t.Logf("reward_account_output frames per delegator row: %.3f", perRow)
@@ -460,16 +468,39 @@ func TestRewardAccountOutputWALFrames(t *testing.T) {
 				"%s: the precompute's pool-ordered inserts must append", name)
 		}
 	}
-	require.Less(t, perRow, 2.5,
+	require.Less(t, perRow, 4.0,
 		"frames per delegator row across all reward_account_output b-trees")
 
 	// Folding, withdrawing and flipping spendable or guarded move no entry of
-	// a credential-keyed index.
+	// the full credential index. They move the partial index's entries, which
+	// leave it when the credit folds, and never the flags' own: a flag flip
+	// moves none.
 	for _, phase := range []string{"fold", "withdraw", "flags"} {
-		for name, frames := range rep.phases[phase] {
-			if strings.Contains(name, "credential") {
-				require.Zero(t, frames, "%s wrote %s", phase, name)
-			}
-		}
+		require.Zero(t, rep.phases[phase][fullCredentialIndex],
+			"%s wrote %s", phase, fullCredentialIndex)
 	}
+	require.Zero(t, rep.phases["flags"][unfoldedCredentialIndex],
+		"a flag flip wrote %s", unfoldedCredentialIndex)
+}
+
+// TestRewardAccountOutputWALFramesWithFullCredentialIndexDropped is the
+// catch-up's write cost, with the full credential index deferred: the
+// partial index is the only credential-keyed b-tree, and the whole table
+// writes under the bound the two-index design had.
+func TestRewardAccountOutputWALFramesWithFullCredentialIndexDropped(
+	t *testing.T,
+) {
+	t.Parallel()
+	testutil.SkipUnderRace(
+		t,
+		"single-goroutine SQLite page counting over a 100k-delegator "+
+			"workload; the frame bounds are asserted in the un-instrumented run",
+	)
+	rep := runWALWorkload(t, true)
+	rep.log(t)
+	perRow := float64(rep.rewardOutputFrames()) / walWorkloadDelegators
+	t.Logf("reward_account_output frames per delegator row: %.3f", perRow)
+	require.Zero(t, rep.total[fullCredentialIndex])
+	require.Less(t, perRow, 2.5,
+		"frames per delegator row across all reward_account_output b-trees")
 }
