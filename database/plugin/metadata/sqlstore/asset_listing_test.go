@@ -27,7 +27,6 @@ import (
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
 	"github.com/blinklabs-io/dingo/database/types"
-	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -107,7 +106,7 @@ func writeMintEvents(t *testing.T, store *Store, events []mintEvent) {
 		txHash[1] = byte(event.slot >> 8)
 		txHash[2] = byte(i)
 		txHash[3] = byte(i >> 8)
-		txIDs[i] = testutil.TransactionID(t, store.writeDB, txHash)
+		txIDs[i] = storeTransactionID(t, store, txHash)
 	}
 	txn := store.Transaction(t.Context())
 	t.Cleanup(func() { _ = txn.Rollback() })
