@@ -49,7 +49,8 @@
 #           the template's 40000). Each transaction takes about 34 bytes of it,
 #           so 40000 caps an endorser block at about 1,170 transactions.
 #   -X BYTES maxBlockBodySize (default 0: 262144 with -q 1, the template's
-#           65536 with -q 0)
+#           65536 with -q 0). At most 2467168 with -q 1 and 2498836 with
+#           -q 0, so a full block fits one 2500000-byte block-fetch message.
 #   -W WORKERS concurrent pqpump submitters per node (default 1). One
 #           submitter waits for each answer, so rates above a few hundred tx/s
 #           need more.
@@ -283,6 +284,20 @@ if [[ "${COMPRESS_LOGS}" == 1 ]] && ! command -v zstd >/dev/null; then
 fi
 if ! [[ "${MAX_BLOCK_BODY_SIZE}" =~ ^[0-9]+$ ]]; then
 	echo "run.sh: -X takes a size in bytes" >&2
+	exit 2
+fi
+# A block travels in one block-fetch message, which the Haskell node and Dingo
+# cap at 2,500,000 bytes. A full body plus the largest header the genesis
+# allows (32768 bytes post-quantum, the template's 1100 classical) and the
+# message's CBOR envelope must fit, or full blocks are never adopted.
+if ((PQ == 1)); then
+	max_header=32768
+else
+	max_header=1100
+fi
+max_body=$((2500000 - max_header - 64))
+if ((MAX_BLOCK_BODY_SIZE > max_body)); then
+	echo "run.sh: -X ${MAX_BLOCK_BODY_SIZE} leaves no room for the header in a 2500000-byte block-fetch message; use at most ${max_body}" >&2
 	exit 2
 fi
 if ! [[ "${MEMPOOL_CAPACITY}" =~ ^[0-9]+$ ]]; then
