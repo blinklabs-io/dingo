@@ -7959,6 +7959,18 @@ epoch below the cutoff can see it partly deleted until the prune finishes.
 Cancelling the context stops the delete before its next prefix and skips the
 staged prune; the next boundary finishes both.
 
+A staged batch of any size applies under `utxoSetApplyMu` held exclusively, so
+the reads header verification makes for every header, a pool's stake snapshot
+row (`GetPoolStakeSnapshot`) and a ready epoch summary's total
+(`GetTotalActiveStake`), do not take it. They read the staged batches first
+and the set after, and a commit's apply drops its batch only once the set has
+it, so the set holds every batch the read does not list. A listed batch the
+set already holds is applied over its rows again, and snapshot and summary
+rows are puts and deletes by epoch, type or rollback slot, which end in the
+state the last listed change left. The read waits for no apply, such as the
+ratification job's write of the reward stake inputs. A total the summary does
+not answer sums snapshot rows and still reads under the lock.
+
 Retained for the life of the database: `epoch`, `epoch_summary`,
 `reward_ada_pots`, `reward_snapshot`, `reward_seed_failure`,
 `imported_pool_block_count`, `imported_epoch_block_total`, and

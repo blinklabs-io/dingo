@@ -1765,7 +1765,8 @@ type LedgerState struct {
 	utxoSetSeq uint64
 	// utxoSetApplyMu is held exclusively while a committed batch is applied
 	// to config.UtxoSet and dropped from the maps, and for reading while a
-	// reader merges committed batches over the set.
+	// reader merges committed batches over the set. The per-header snapshot
+	// row and ready summary reads do not take it (see snapshotRowView).
 	utxoSetApplyMu sync.RWMutex
 	// utxoSetApplies counts the batches begun applying to config.UtxoSet. It
 	// is raised under utxoSetApplyMu held exclusively, before the set
