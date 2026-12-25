@@ -3822,11 +3822,12 @@ func (ls *LedgerState) clearRollbackHistory() {
 
 // rollbackOffersNoLongerChain reports whether a peer's rollback is one the
 // local chain should not follow: the target is a block on our primary chain
-// below the header tip, the node can apply the rollback within the security
-// parameter, and the peer advertises a tip whose block number is no higher
-// than ours. The advertised block number is trusted only in this direction;
-// a peer understating it keeps us on our own chain. A rollback the node
-// cannot cross keeps its own handling.
+// below the header tip, and the peer advertises a tip whose block number is no
+// higher than ours, so Praos keeps the incumbent. The advertised block number
+// is trusted only in this direction; a peer understating it keeps us on our
+// own chain. A rollback the node can apply, or one past the security parameter
+// on a competing chain, is such a rollback; other refusals keep their own
+// handling.
 func (ls *LedgerState) rollbackOffersNoLongerChain(
 	e ChainsyncEvent,
 	localTip ochainsync.Tip,
@@ -3845,7 +3846,29 @@ func (ls *LedgerState) rollbackOffersNoLongerChain(
 	if err != nil || !onChain {
 		return false
 	}
-	return ls.rollbackIsAppliable(e.Point)
+	return ls.rollbackIsAppliable(e.Point) ||
+		ls.competingRollbackTooDeep(e, localTip)
+}
+
+// competingRollbackTooDeep reports whether e asks us to cross more than the
+// security parameter toward a competing chain. A peer advertising our own tip
+// is not competing, one behind on our own chain is classified by
+// chainsyncPeerBehindOnOurChain, and a point below the Mithril boundary is
+// classified by handleMithrilBoundaryRollback.
+func (ls *LedgerState) competingRollbackTooDeep(
+	e ChainsyncEvent,
+	localTip ochainsync.Tip,
+) bool {
+	if pointMatches(e.Tip.Point, localTip.Point) ||
+		e.Point.Slot < ls.mithrilLedgerSlotSnapshot() {
+		return false
+	}
+	if _, behind := ls.chainsyncPeerBehindOnOurChain(e); behind {
+		return false
+	}
+	return rollbackRefusedAsTooDeep(
+		ls.chain.ValidateRollback(ls.lifecycleContext(), e.Point),
+	)
 }
 
 func (ls *LedgerState) handleEventChainsyncRollback(
@@ -3919,8 +3942,10 @@ func (ls *LedgerState) handleEventChainsyncRollback(
 	// tip no longer than ours offers nothing better, so applying its rollback
 	// would drop a preferred block (a slot-battle winner) and let a header
 	// replayed for the losing block extend the shortened chain. Keep the
-	// chain; headers the peer sends afterwards that do beat our tip are
-	// resolved as forks by tryResolveFork.
+	// chain, even past the security parameter: the rollback only moves that
+	// peer's candidate, which is no reason to reject the peer. Headers it
+	// sends afterwards that do beat our tip are resolved as forks by
+	// tryResolveFork, which enforces the security parameter.
 	if ls.rollbackOffersNoLongerChain(e, localTip) {
 		ls.config.Logger.Debug(
 			"ignoring rollback from peer whose tip is no longer than ours",
@@ -5146,13 +5171,14 @@ func queuePeerHeaderHistoryInvalidation(
 // verdict that expired says nothing about the header, but a fresh failure is
 // the same rejection as the first verification's.
 //
-// With no verdict pinned, a header that mustAuthorize is withheld and the
-// expired generation is returned. Any other header is queued without producer
-// authorization and zero is returned, as for a verdict that had expired
-// before admission began. Withholding it would leave a hole in the
-// connection's headers: the next one does not fit the queue, which is then
-// discarded and the peer re-intersected. A block publication waiting on the
-// pin's lock expires the verdict between the currency check and the pin.
+// With no verdict pinned, the header is queued without producer authorization
+// and zero is returned, as for a verdict that had expired before admission
+// began: a block publication waiting on the pin's lock expires the verdict
+// between the currency check and the pin, and one under way defers the second
+// verification. Withholding the header would leave a hole in the connection's
+// headers: the next one does not fit the queue, which is then discarded and
+// the peer re-intersected. Only a header that mustAuthorize and cannot be
+// verified again is withheld, and the expired generation is returned.
 func (ls *LedgerState) pinChainsyncHeaderVerdict(
 	e ChainsyncEvent,
 	pending *pendingPublishes,
@@ -5164,7 +5190,7 @@ func (ls *LedgerState) pinChainsyncHeaderVerdict(
 	if err != nil && !IsHeaderVerificationDeferred(err) {
 		return 0, nil, ls.rejectChainsyncHeaderVerification(e, pending, err)
 	}
-	if release == nil && !mustAuthorize {
+	if release == nil && (!mustAuthorize || reverify != nil) {
 		ls.config.Logger.Debug(
 			"queueing chainsync header without producer authorization after it expired before admission",
 			"component", "ledger",
@@ -5179,7 +5205,6 @@ func (ls *LedgerState) pinChainsyncHeaderVerdict(
 			"component", "ledger",
 			"slot", e.Point.Slot,
 			"hash", hex.EncodeToString(e.Point.Hash),
-			"error", err,
 		)
 		return generation, nil, nil
 	}

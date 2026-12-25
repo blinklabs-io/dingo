@@ -26,9 +26,12 @@ import (
 	"github.com/blinklabs-io/dingo/chainsync"
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/chainsyncrecycler"
+	internalconfig "github.com/blinklabs-io/dingo/internal/config"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/ledger"
 	ouroboros "github.com/blinklabs-io/gouroboros"
+	gledger "github.com/blinklabs-io/gouroboros/ledger"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/assert"
@@ -198,6 +201,94 @@ func TestRecyclerComponentsSkipsWhenLifecycleOpHoldsLock(t *testing.T) {
 	})
 	assert.False(t, ok, "a contended lifecycle lock must skip the tick")
 	assert.False(t, called)
+}
+
+// lookupHeader is a block header that only names its parent, which is all the
+// observed header history reads.
+type lookupHeader struct {
+	gledger.BlockHeader
+	prevHash lcommon.Blake2b256
+}
+
+func (h lookupHeader) PrevHash() lcommon.Blake2b256 { return h.prevHash }
+
+func (h lookupHeader) Cbor() []byte { return nil }
+
+// While a node syncs, the header verification of every peer looks ancestors up
+// through the lifecycle lock thousands of times per second. A user of the lock
+// must not take another user for a restore or truncate in progress: a refused
+// lookup reports a retained header absent, which drops the peer's next header
+// and with it the queue behind it.
+func TestLifecycleLockUsersDoNotRefuseEachOther(t *testing.T) {
+	t.Parallel()
+
+	active, next := newNodeTestConnId(3001), newNodeTestConnId(3002)
+	point := ocommon.NewPoint(100, []byte("retained header"))
+	newNode := func(t *testing.T) *Node {
+		t.Helper()
+		n := newRecyclerComponentsTestNode(t)
+		n.config.cfg = &internalconfig.Config{}
+		n.chainsyncState = chainsync.NewStateWithConfig(
+			nil, nil, chainsync.DefaultConfig(),
+		)
+		for _, connId := range []ouroboros.ConnectionId{active, next} {
+			require.True(t, n.chainsyncState.AddClientConnId(connId))
+			n.chainsyncState.UpdateClientTipWithoutDedup(
+				connId, point, ochainsync.Tip{Point: point},
+			)
+		}
+		require.True(t, n.chainsyncState.TrySetClientConnId(active))
+		return n
+	}
+	for name, use := range map[string]func(*testing.T, *Node){
+		"header lookup": func(t *testing.T, n *Node) {
+			_, _, found := n.ledgerStateConfig().PeerHeaderLookupFunc(
+				active, point.Hash,
+			)
+			assert.True(t, found, "a retained header must be found")
+		},
+		"active connection": func(t *testing.T, n *Node) {
+			got := n.ledgerStateConfig().GetActiveConnectionFunc()
+			require.NotNil(t, got)
+			assert.Equal(t, active, *got)
+		},
+		"chain switch": func(t *testing.T, n *Node) {
+			n.handleChainSwitchEvent(event.NewEvent(
+				chainselection.ChainSwitchEventType,
+				chainselection.ChainSwitchEvent{
+					PreviousConnectionId: active,
+					NewConnectionId:      next,
+				},
+			))
+			got := n.chainsyncState.GetClientConnId()
+			require.NotNil(t, got)
+			assert.Equal(t, next, *got, "the switch must not be lost")
+		},
+		"stall recycler": func(t *testing.T, n *Node) {
+			assert.True(t, n.recyclerComponents().WithLiveComponents(
+				func(chainsyncrecycler.LiveComponents) {},
+			), "the tick must not be skipped")
+		},
+		"readiness probe": func(t *testing.T, n *Node) {
+			n.db = newReadinessTestDB(t)
+			assert.NoError(t, n.DatabaseReady())
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			n := newNode(t)
+			n.chainsyncState.RecordObservedHeader(chainsync.ObservedHeader{
+				ConnectionId: active,
+				Point:        point,
+				BlockHeader: lookupHeader{
+					prevHash: lcommon.NewBlake2b256([]byte("parent")),
+				},
+			})
+			require.True(t, n.withLiveChainsyncState(
+				func(*chainsync.State) { use(t, n) },
+			))
+		})
+	}
 }
 
 func TestRecyclerComponentsSkipsWhenStorageIsMidReinitialization(t *testing.T) {

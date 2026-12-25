@@ -17,7 +17,90 @@ package rewards
 import (
 	"fmt"
 	"math/big"
+	"slices"
 )
+
+type indexedDelegator struct {
+	Delegator
+	index int
+}
+
+// sortedPoolDelegators validates in input order while retaining one sorted
+// copy for reward calculation. The original index keeps the first error from
+// malformed input the same even when duplicate credentials sort elsewhere.
+func sortedPoolDelegators(pool Pool) ([]indexedDelegator, error) {
+	if len(pool.Delegators) == 0 {
+		return nil, nil
+	}
+	delegators := make([]indexedDelegator, len(pool.Delegators))
+	for i, delegator := range pool.Delegators {
+		delegators[i] = indexedDelegator{Delegator: delegator, index: i}
+	}
+	slices.SortFunc(delegators, func(a, b indexedDelegator) int {
+		return compareCredentials(a.Credential, b.Credential)
+	})
+
+	duplicateIndex := len(pool.Delegators)
+	var duplicate Credential
+	for start := 0; start < len(delegators); {
+		end := start + 1
+		for end < len(delegators) &&
+			delegators[end].Credential == delegators[start].Credential {
+			end++
+		}
+		if end-start > 1 {
+			first, second := len(pool.Delegators), len(pool.Delegators)
+			for _, delegator := range delegators[start:end] {
+				if delegator.index < first {
+					second, first = first, delegator.index
+				} else if delegator.index < second {
+					second = delegator.index
+				}
+			}
+			if second < duplicateIndex {
+				duplicateIndex = second
+				duplicate = delegators[start].Credential
+			}
+		}
+		start = end
+	}
+
+	var totalStake uint64
+	for i, delegator := range pool.Delegators {
+		if delegator.Credential.Tag > 1 {
+			return nil, fmt.Errorf(
+				"%w: pool %s delegator has invalid credential tag %d",
+				ErrInvalidParameters,
+				pool.ID.String(),
+				delegator.Credential.Tag,
+			)
+		}
+		if i == duplicateIndex {
+			return nil, fmt.Errorf(
+				"%w: duplicate delegator %x in pool %s",
+				ErrInvalidParameters, duplicate.Hash, pool.ID.String(),
+			)
+		}
+		var overflow bool
+		totalStake, overflow = addUint64(totalStake, delegator.Stake)
+		if overflow {
+			return nil, fmt.Errorf(
+				"%w: pool %s delegated stake overflow",
+				ErrInvalidParameters, pool.ID.String(),
+			)
+		}
+	}
+	if totalStake > pool.DelegatedStake {
+		return nil, fmt.Errorf(
+			"%w: pool %s delegator stake %d exceeds delegated stake %d",
+			ErrInvalidParameters,
+			pool.ID.String(),
+			totalStake,
+			pool.DelegatedStake,
+		)
+	}
+	return delegators, nil
+}
 
 // RoundTotals holds the reward round's pot-level scalars: the values Calculate
 // derives once from pool-level aggregates alone, before any per-pool member
@@ -279,7 +362,8 @@ func ApplyPoolMemberRewards(
 			pool.DelegatedStake,
 		)
 	}
-	if err := validatePoolDelegators(pool); err != nil {
+	delegators, err := sortedPoolDelegators(pool)
+	if err != nil {
 		return out, err
 	}
 	var computedOwnerStake uint64
@@ -380,8 +464,6 @@ func ApplyPoolMemberRewards(
 		}
 	}
 
-	delegators := append([]Delegator(nil), pool.Delegators...)
-	sortDelegatorsByCredential(delegators)
 	effectiveCost := params.effectiveCost(pool.Cost)
 	var effectiveMargin *big.Rat
 	var calculator memberRewardCalculator

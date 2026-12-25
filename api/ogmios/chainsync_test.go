@@ -708,26 +708,25 @@ func TestWebSocketFindIntersectionWithABadEnvelopeIsNotRefused(t *testing.T) {
 	_, url := startTestServer(t, newSessionFactory(&txSubmission{}, nil, source, nil, nil))
 	conn := waitingNextBlock(t, source, url)
 	// With a nextBlock pending, a request that dispatch would reject anyway
-	// gets that rejection, as it does on an idle connection, in lane order.
+	// gets that rejection, not the interleave refusal, and gets it at once,
+	// ahead of the pending nextBlock, as official Ogmios answers it.
 	require.NoError(t, conn.WriteMessage(
 		websocket.TextMessage,
 		[]byte(`{"method":"findIntersection","params":{"points":[]},"id":9}`),
 	))
-	// The reader handles messages in order, so once the next method's reply
-	// is back, a refusal of the request above would already be on the wire.
 	require.NoError(t, conn.WriteMessage(
 		websocket.TextMessage,
 		[]byte(`{"jsonrpc":"2.0","method":"sizeOfMempool","id":3}`),
 	))
 	reply := readReply(t, conn)
-	require.JSONEq(t, `3`, string(reply["id"]), "no refusal ahead of it")
-	source.cursor(0).events <- rollbackEvent(4)
-	reply = readReply(t, conn)
-	require.JSONEq(t, `2`, string(reply["id"]))
-	reply = readReply(t, conn)
 	require.JSONEq(t, `9`, string(reply["id"]))
 	require.Contains(t, string(reply["error"]), "-32600")
 	require.NotContains(t, string(reply["error"]), "1001")
+	reply = readReply(t, conn)
+	require.JSONEq(t, `3`, string(reply["id"]))
+	source.cursor(0).events <- rollbackEvent(4)
+	reply = readReply(t, conn)
+	require.JSONEq(t, `2`, string(reply["id"]))
 }
 
 func TestWebSocketMalformedNextBlockDoesNotLiftTheInterleaveGuard(t *testing.T) {
@@ -736,16 +735,17 @@ func TestWebSocketMalformedNextBlockDoesNotLiftTheInterleaveGuard(t *testing.T) 
 	_, url := startTestServer(t, newSessionFactory(&txSubmission{}, nil, source, nil, nil))
 	conn := waitingNextBlock(t, source, url)
 	// A nextBlock without jsonrpc is never admitted, so answering it must
-	// not count against the pending one. It queues behind that one.
+	// not count against the pending one. It is answered at once, ahead of
+	// that one, as official Ogmios answers it.
 	require.NoError(t, conn.WriteMessage(
 		websocket.TextMessage, []byte(`{"method":"nextBlock","id":7}`),
 	))
-	source.cursor(0).events <- rollbackEvent(4)
 	reply := readReply(t, conn)
-	require.JSONEq(t, `2`, string(reply["id"]))
-	reply = readReply(t, conn)
 	require.JSONEq(t, `7`, string(reply["id"]))
 	require.Contains(t, string(reply["error"]), "-32600")
+	source.cursor(0).events <- rollbackEvent(4)
+	reply = readReply(t, conn)
+	require.JSONEq(t, `2`, string(reply["id"]))
 	// A genuine nextBlock is pending again; the malformed one is answered.
 	require.NoError(t, conn.WriteMessage(
 		websocket.TextMessage, []byte(`{"jsonrpc":"2.0","method":"nextBlock","id":8}`),
@@ -760,25 +760,43 @@ func TestWebSocketMalformedNextBlockDoesNotLiftTheInterleaveGuard(t *testing.T) 
 	require.Contains(t, string(reply["error"]), "1001")
 }
 
-// An HTTP POST ends its session with the response, so a cursor opened by
-// findIntersection would be gone before the next nextBlock.
-func TestChainSyncIsNotServedOverHTTP(t *testing.T) {
+// Ogmios serves chain sync over HTTP POST, each request on a session of its
+// own: an intersection is found and dropped, and nextBlock starts at the
+// origin. The cursor each request opens is closed with its response.
+func TestChainSyncIsServedOverHTTPOneRequestAtATime(t *testing.T) {
 	t.Parallel()
-	source := &fakeChain{}
+	point := ChainPoint{Slot: 7, ID: hashA}
+	source := &fakeChain{
+		tip:   ChainTip{Slot: 9, ID: hashB, Height: 3},
+		known: map[ChainPoint]struct{}{point: {}},
+	}
 	transport := &transport{
 		newSession: newSessionFactory(&txSubmission{}, nil, source, nil, nil),
 	}
-	for _, method := range []string{"findIntersection", "nextBlock"} {
-		request := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(
-			`{"jsonrpc":"2.0","method":"`+method+`","params":`+
-				`{"points":[{"slot":7,"id":"`+hashA+`"}]},"id":1}`,
-		))
+	post := func(body string) string {
+		request := httptest.NewRequest(
+			http.MethodPost, "/", strings.NewReader(body),
+		)
 		response := httptest.NewRecorder()
 		transport.serve(response, request)
-		require.Contains(t, response.Body.String(), "unknown method", method)
-		require.NotContains(t, response.Body.String(), `"result"`, method)
+		require.Equal(t, http.StatusOK, response.Code, body)
+		return response.Body.String()
 	}
-	require.Zero(t, source.cursorCount(), "no cursor was opened")
+	tip := `{"slot":9,"id":"` + hashB + `","height":3}`
+	require.JSONEq(t,
+		`{"jsonrpc":"2.0","method":"findIntersection","result":`+
+			`{"intersection":{"slot":7,"id":"`+hashA+`"},"tip":`+tip+
+			`},"id":1}`,
+		post(`{"jsonrpc":"2.0","method":"findIntersection","params":`+
+			`{"points":[{"slot":7,"id":"`+hashA+`"}]},"id":1}`))
+	require.JSONEq(t,
+		`{"jsonrpc":"2.0","method":"nextBlock","result":`+
+			`{"direction":"backward","point":"origin","tip":`+tip+`},"id":2}`,
+		post(`{"jsonrpc":"2.0","method":"nextBlock","id":2}`))
+	require.Equal(t, 2, source.cursorCount())
+	for i := range 2 {
+		require.True(t, source.cursor(i).isClosed(), "cursor %d", i)
+	}
 }
 
 func TestWord64OfReadsOnlyTheNotation(t *testing.T) {

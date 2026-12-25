@@ -86,14 +86,7 @@ func (t *txSubmission) register(
 const txSubmissionProtocol = "txSubmission"
 
 type transactionParams struct {
-	Transaction *struct {
-		CBOR *string `json:"cbor"`
-	} `json:"transaction"`
-	AdditionalUtxo json.RawMessage `json:"additionalUtxo"`
-}
-
-func invalidParams(detail string) *rpcError {
-	return &rpcError{Code: -32602, Message: "Invalid params: " + detail + "."}
+	AdditionalUtxo json.RawMessage
 }
 
 // asRPCError returns the JSON-RPC error err carries, or reports err as an
@@ -109,25 +102,47 @@ func internalError(err error) *rpcError {
 	return &rpcError{Code: -32603, Message: "Internal error: " + err.Error()}
 }
 
+// decodeTransactionParams reads a submit or evaluate request's params, and
+// rejects them with the messages Ogmios's Aeson decoders give. Empty CBOR is
+// well-formed base16, so it is left for the transaction decoder to refuse.
 func decodeTransactionParams(
 	raw json.RawMessage,
 ) (transactionParams, []byte, *rpcError) {
-	var params transactionParams
-	if len(raw) == 0 || json.Unmarshal(raw, &params) != nil {
-		return params, nil, invalidParams("'params' must be an object")
+	var ret transactionParams
+	params, fault := paramsObject(raw)
+	if fault != nil {
+		return ret, nil, fault
 	}
-	if params.Transaction == nil || params.Transaction.CBOR == nil {
-		return params, nil, invalidParams(
-			"missing required field 'transaction.cbor'",
+	value, ok := params["transaction"]
+	if !ok || string(value) == "null" {
+		return ret, nil, paramsRejected(`field "transaction" not found`)
+	}
+	var transaction map[string]json.RawMessage
+	if json.Unmarshal(value, &transaction) != nil || transaction == nil {
+		return ret, nil, paramsRejected(
+			"parsing CBOR failed, expected Object, but encountered " +
+				jsonKind(value),
 		)
 	}
-	txCbor, err := hex.DecodeString(*params.Transaction.CBOR)
-	if err != nil || len(txCbor) == 0 {
-		return params, nil, invalidParams(
+	value, ok = transaction["cbor"]
+	if !ok {
+		return ret, nil, paramsRejected(`field "cbor" not found`)
+	}
+	var text string
+	if string(value) == "null" || json.Unmarshal(value, &text) != nil {
+		return ret, nil, paramsRejected(
+			"parsing Transaction failed, expected String, but encountered " +
+				jsonKind(value),
+		)
+	}
+	txCbor, err := hex.DecodeString(text)
+	if err != nil {
+		return ret, nil, paramsRejected(
 			"failed to decode base16-encoded payload",
 		)
 	}
-	return params, txCbor, nil
+	ret.AdditionalUtxo = params["additionalUtxo"]
+	return ret, txCbor, nil
 }
 
 // tag24 opens a CBOR-in-CBOR wrapper, which Ogmios accepts around a
@@ -325,7 +340,7 @@ func (t *txSubmission) evaluateTransaction(
 	}
 	additional, err := parseAdditionalUtxo(params.AdditionalUtxo)
 	if err != nil {
-		return nil, invalidParams(err.Error())
+		return nil, paramsRejected(err.Error())
 	}
 	tx, _, _, err := decodeTransaction(txCbor)
 	if err != nil {

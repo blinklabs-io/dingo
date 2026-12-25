@@ -416,6 +416,110 @@ func scanAccountsByCredential(
 	return nil
 }
 
+// ActiveAccountsByCredential visits active accounts in one consistent view.
+func (s *Store) ActiveAccountsByCredential(
+	refs []AccountRef,
+	visit func(AccountRef) error,
+) error {
+	return s.view(func(txn *badger.Txn) error {
+		if len(refs) >= 32 && accountRefsOrdered(refs) {
+			return scanActiveAccountsByCredential(txn, refs, visit)
+		}
+		for _, ref := range refs {
+			item, err := txn.Get(accountKey(ref.Tag, ref.Key))
+			if errors.Is(err, badger.ErrKeyNotFound) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if err := item.Value(func(value []byte) error {
+				active, err := accountValueActive(value)
+				if err != nil || !active {
+					return err
+				}
+				return visit(ref)
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func scanActiveAccountsByCredential(
+	txn *badger.Txn,
+	refs []AccountRef,
+	visit func(AccountRef) error,
+) error {
+	prefix := []byte{AccountTag}
+	opts := badger.DefaultIteratorOptions
+	opts.Prefix = prefix
+	opts.PrefetchValues = false
+	it := txn.NewIterator(opts)
+	defer it.Close()
+	it.Seek(accountKey(refs[0].Tag, refs[0].Key))
+	for _, ref := range refs {
+		if !it.ValidForPrefix(prefix) {
+			return nil
+		}
+		cmp := compareAccountRef(it.Item().Key(), ref)
+		if cmp < 0 {
+			it.Next()
+			if !it.ValidForPrefix(prefix) {
+				return nil
+			}
+			cmp = compareAccountRef(it.Item().Key(), ref)
+			if cmp < 0 {
+				it.Seek(accountKey(ref.Tag, ref.Key))
+				if !it.ValidForPrefix(prefix) {
+					return nil
+				}
+				cmp = compareAccountRef(it.Item().Key(), ref)
+			}
+		}
+		if cmp != 0 {
+			continue
+		}
+		if err := it.Item().Value(func(value []byte) error {
+			active, err := accountValueActive(value)
+			if err != nil || !active {
+				return err
+			}
+			return visit(ref)
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func accountValueActive(value []byte) (bool, error) {
+	// Check the complete encoding so a damaged tail still stops reward
+	// precompute as the full account decoder would.
+	if len(value) < 42 {
+		return false, errMalformedAccount
+	}
+	rest := value[34:]
+	for range 2 {
+		if len(rest) < 4 {
+			return false, errMalformedAccount
+		}
+		n := int(binary.BigEndian.Uint32(rest))
+		if n < 0 || n > len(rest)-4 {
+			return false, errMalformedAccount
+		}
+		rest = rest[4+n:]
+	}
+	if len(rest) != 0 {
+		if len(rest) != 9 || rest[0] > 1 ||
+			rest[0] == 0 && binary.BigEndian.Uint64(rest[1:]) != 0 {
+			return false, errMalformedAccount
+		}
+	}
+	return value[1] == 1, nil
+}
+
 // AccountAt returns the account of (tag, key) as a rollback to slot would
 // leave it, from the state journal.
 func (s *Store) AccountAt(tag uint8, key []byte, slot uint64) (AccountRow, bool, error) {

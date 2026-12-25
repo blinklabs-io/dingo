@@ -20,6 +20,8 @@ import (
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 )
 
+// maxHeaderAdmissionSettleAttempts bounds the attempts that a settled ledger
+// view did not resolve.
 const maxHeaderAdmissionSettleAttempts = 4
 
 // pinSettledHeaderAdmission bridges queue admission and its deferred selector
@@ -32,7 +34,10 @@ const maxHeaderAdmissionSettleAttempts = 4
 // header changed. A header that is neither applied nor queued keeps its
 // expired verdict, and being queued does not replace one by itself.
 // Membership is read before taking the new pin; the pin then rejects a
-// publication or transition that invalidated that read.
+// publication or transition that invalidated that read. An attempt that a
+// publication or transition interrupted is repeated until
+// blockfetchBusyTimeout: during catch-up several arrive in a row, and giving
+// up discards the whole header queue.
 func (ls *LedgerState) pinSettledHeaderAdmission(
 	ctx context.Context,
 	e *ChainsyncEvent,
@@ -50,7 +55,8 @@ func (ls *LedgerState) pinSettledHeaderAdmission(
 	))
 	waitCtx, cancel := context.WithTimeout(ctx, blockfetchBusyTimeout)
 	defer cancel()
-	for range maxHeaderAdmissionSettleAttempts {
+	for unresolved := 0; unresolved < maxHeaderAdmissionSettleAttempts &&
+		waitCtx.Err() == nil; {
 		settled := ls.txValidationSettledChan()
 		if release, current := ls.PinHeaderCryptoVerificationGeneration(generation); current {
 			return release, true
@@ -62,6 +68,7 @@ func (ls *LedgerState) pinSettledHeaderAdmission(
 				applied, membershipSettled = ls.headerAppliedSettled(waitCtx, e.BlockHeader)
 			}
 			if !membershipSettled {
+				unresolved++
 				continue
 			}
 			release, current := ls.PinHeaderCryptoVerificationGeneration(
@@ -81,8 +88,12 @@ func (ls *LedgerState) pinSettledHeaderAdmission(
 					return nil, false
 				}
 				if err != nil {
-					// A deferral names a publication or transition under
-					// way; the next attempt waits for it to settle.
+					// A transient deferral names a publication or
+					// transition under way; the next attempt waits for
+					// it to settle.
+					if !IsHeaderVerificationContextTransient(err) {
+						unresolved++
+					}
 					continue
 				}
 				release, current = ls.PinHeaderCryptoVerificationGeneration(

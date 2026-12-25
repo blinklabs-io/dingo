@@ -374,6 +374,7 @@ func (n *Node) initLeiosVoteManager(ctx context.Context) error {
 		// Relayed votes remain useful until the pipeline certification
 		// deadline. Local voting uses the Dijkstra wall-clock periods above.
 		CertifyByDeadlineSlots: n.leiosPipelineTiming().CertifyByDeadlineSlots,
+		CertificationGap:       n.ledgerState.LeiosCertificationGap,
 		PromRegistry:           n.config.promRegistry,
 	})
 	if err != nil {
@@ -489,8 +490,9 @@ func (n *Node) initLeiosPipelineManager(ctx context.Context) error {
 		EpochProvider: &epochInfoAdapter{
 			ledgerState: n.ledgerState,
 		},
-		Timing:       n.leiosPipelineTiming(),
-		PromRegistry: n.config.promRegistry,
+		Timing:           n.leiosPipelineTiming(),
+		CertificationGap: n.ledgerState.LeiosCertificationGap,
+		PromRegistry:     n.config.promRegistry,
 	})
 	if err != nil {
 		return fmt.Errorf("create leios pipeline manager: %w", err)

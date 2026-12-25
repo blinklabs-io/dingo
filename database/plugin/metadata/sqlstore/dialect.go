@@ -129,12 +129,14 @@ func (d dialect) DropIndexSQL(name, table string) string {
 // InnoDB requires an index on every foreign-key child column and refuses to
 // drop that index even when foreign_key_checks is disabled. SQLite and
 // PostgreSQL do not have that restriction for the child side, so only the
-// MySQL dialect needs a protected set here.
+// MySQL dialect needs a protected set here. MySQL also keeps the indexes it
+// has no partial replacement for.
 func (d dialect) CanDropIndex(name, table string) bool {
 	if d.name != "mysql" {
 		return true
 	}
-	return !mysqlForeignKeyIndexes[table][name]
+	return !mysqlForeignKeyIndexes[table][name] &&
+		!mysqlResidentIndexes[table][name]
 }
 
 // UpdateFromJoinSQL builds "UPDATE target SET ... " restricted to rows that
@@ -224,8 +226,11 @@ func mysqlDeferredIndexPrefix(table, column string) bool {
 }
 
 var mysqlDeferredIndexPrefixColumns = map[string]map[string]bool{
-	"utxo":                       {"amount": true},
-	"reward_stake_input":         {"staking_key": true},
+	"utxo":               {"amount": true},
+	"reward_stake_input": {"staking_key": true},
+	"reward_account_output": {
+		"staking_key": true, "pool_key_hash": true,
+	},
 	"redeemer_script":            {"script_hash": true},
 	"redeemer_data":              {"hash": true},
 	"certs":                      {"block_hash": true},
@@ -237,6 +242,15 @@ var mysqlForeignKeyIndexes = map[string]map[string]bool{
 	"redeemer":        {"idx_redeemer_transaction_id": true},
 	"key_witness":     {"idx_key_witness_transaction_id": true},
 	"witness_scripts": {"idx_witness_scripts_transaction_id": true},
+}
+
+// mysqlResidentIndexes are indexes MySQL never drops in a deferred-index cycle
+// because the reads that replace them on SQLite and PostgreSQL use a partial
+// index MySQL cannot build.
+var mysqlResidentIndexes = map[string]map[string]bool{
+	"reward_account_output": {
+		"idx_reward_account_output_credential_epoch": true,
+	},
 }
 
 // SQLiteDialect returns the capabilities used by the pure-Go SQLite driver.

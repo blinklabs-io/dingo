@@ -315,6 +315,25 @@ var Manifest = []Index{
 			"rollback path filters on it",
 		Critical: true,
 	},
+	// Each epoch of a replay inserts about a million rows into this index at
+	// random positions among every earlier epoch's rows, so keeping it
+	// resident makes the epoch-boundary reward writes grow with the history.
+	// Only the reward history API reads folded rows through it. Every read a
+	// replay issues by credential asks for unfolded rows and is served by the
+	// partial idx_reward_account_output_credential_unfolded, which is
+	// deliberately NOT deferred. MySQL has no partial index, so it never drops
+	// this one (see CanDropIndex).
+	{
+		Name:  "idx_reward_account_output_credential_epoch",
+		Table: "reward_account_output",
+		Columns: []string{
+			"credential_tag", "staking_key", "epoch", "pool_key_hash",
+			"reward_type",
+		},
+		Notes: "Reward history API and folded-credit reads only; replay " +
+			"credential reads use the partial unfolded index",
+		Critical: true,
+	},
 	{
 		Name:    "idx_script_type",
 		Table:   "script",

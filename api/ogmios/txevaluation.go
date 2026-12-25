@@ -352,7 +352,10 @@ func parseAdditionalUtxo(raw json.RawMessage) ([]lcommon.Utxo, error) {
 	}
 	var entries []json.RawMessage
 	if err := json.Unmarshal(raw, &entries); err != nil {
-		return nil, errors.New("'additionalUtxo' must be an array")
+		return nil, errors.New(
+			"parsing [] failed, expected Array, but encountered " +
+				jsonKind(raw),
+		)
 	}
 	ret := make([]lcommon.Utxo, 0, len(entries))
 	// Ogmios builds a map from the entries, so a repeated reference keeps

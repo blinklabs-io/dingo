@@ -27,7 +27,7 @@ import (
 // grows with the epochs the credential has seen.
 
 // The pending-credit read names the epochs holding an unfolded credit, so the
-// credential index is searched on (credential, epoch), and it does not walk
+// partial credential index is searched on (credential, epoch), and it does not walk
 // the unfolded credits of every credential through the pending-round index.
 func TestPendingCreditsByEpochSeekTheUnfoldedEpochs(t *testing.T) {
 	t.Parallel()
@@ -43,7 +43,7 @@ func TestPendingCreditsByEpochSeekTheUnfoldedEpochs(t *testing.T) {
 		predicate, args, []any{int64(4), int64(5)},
 	)
 	plan := queryPlan(t, store.readDB, store.dialect.Rebind(query), args...)
-	require.Contains(t, plan, "idx_reward_account_output_credential_epoch", plan)
+	require.Contains(t, plan, "idx_reward_account_output_credential_unfolded", plan)
 	require.Contains(t, plan, "epoch=?", plan)
 	require.NotContains(t, plan, "pending_round", plan)
 }
@@ -92,6 +92,7 @@ func TestPendingCreditsByEpochSeekTheEpochsUnderStaleStatistics(t *testing.T) {
 		`INSERT INTO sqlite_stat1 (tbl, idx, stat) VALUES
  ('reward_account_output', 'idx_reward_account_output_epoch_pool_cred_type', '3622447 434 3 3 1 1'),
  ('reward_account_output', 'idx_reward_account_output_credential_epoch', '3622447 1810282 6 1 1 1'),
+ ('reward_account_output', 'idx_reward_account_output_credential_unfolded', '3622447 1810282 6 1 1 1'),
  ('reward_account_output', 'idx_reward_account_output_pending_round', '3622447 1810282 1810282 1204877 30'),
  ('reward_account_output', 'idx_reward_account_output_captured_slot', '3622447 434')`,
 		"ANALYZE sqlite_schema",
@@ -125,7 +126,7 @@ GROUP BY credential_tag, staking_key, epoch`
 	)
 	plan = connQueryPlan(t, conn, query, args...)
 	require.Contains(t, plan,
-		"idx_reward_account_output_credential_epoch (credential_tag=? AND staking_key=? AND epoch=?)",
+		"idx_reward_account_output_credential_unfolded (credential_tag=? AND staking_key=? AND epoch=?)",
 		plan)
 	require.NotContains(t, plan, "pending_round", plan)
 }
