@@ -3638,7 +3638,8 @@ func (o *Ouroboros) recordHeldChainsyncTip(
 }
 
 // maxDeferredVerificationWaits bounds how many ledger settle signals one
-// roll-forward waits out before its deferral is parked for recovery.
+// roll-forward waits out before a deferral that those signals do not resolve
+// is parked for recovery.
 const maxDeferredVerificationWaits = 4
 
 // verifyHeaderAwaitingLedger verifies header for chain selection. A deferred
@@ -3653,8 +3654,12 @@ const maxDeferredVerificationWaits = 4
 // its verification context. Other local-extension deferrals are returned at
 // once: missing epoch data may need its own block applied to settle. wait bounds
 // every wait of one roll-forward to catchUpBandWaitTimeout, which stays under
-// the protocol state timers, and to maxDeferredVerificationWaits, and ends at
-// connection close. A header beyond the forecast horizon has its own
+// the protocol state timers, and ends at connection close. Waits for a deferral
+// that is not transient are also bounded to maxDeferredVerificationWaits. A
+// transient deferral does not use that budget: the ledger publishes every few
+// milliseconds while it catches up, so any number of checks in a row can
+// overlap a publication, and parking the header for it would discard the
+// headers queued before it. A header beyond the forecast horizon has its own
 // admission wait and is returned immediately. When a bound is reached the
 // last result is returned unchanged. baseline receives the applied tip
 // observed before the last attempt.
@@ -3683,12 +3688,16 @@ func (o *Ouroboros) verifyHeaderAwaitingLedger(
 		if err == nil || settled == nil ||
 			!ledger.IsHeaderVerificationDeferred(err) ||
 			errors.Is(err, ledger.ErrHeaderAncestryUnavailable) ||
-			errors.Is(err, ledger.ErrHeaderBeyondForecastHorizon) ||
-			wait.waits >= maxDeferredVerificationWaits ||
-			(!ledger.IsHeaderVerificationContextTransient(err) &&
-				(o.deferredHeaderExtendsLocalChain(ctx.ConnectionId, header) ||
-					o.chainsyncLedgerIdleAt(*baseline))) {
+			errors.Is(err, ledger.ErrHeaderBeyondForecastHorizon) {
 			return generation, err
+		}
+		if !ledger.IsHeaderVerificationContextTransient(err) {
+			if wait.waits >= maxDeferredVerificationWaits ||
+				o.deferredHeaderExtendsLocalChain(ctx.ConnectionId, header) ||
+				o.chainsyncLedgerIdleAt(*baseline) {
+				return generation, err
+			}
+			wait.waits++
 		}
 		region := rtrace.StartRegion(
 			context.Background(), tracing.RegionChainsyncHeaderSettleWait,
@@ -3720,7 +3729,7 @@ func (o *Ouroboros) chainsyncLedgerIdleAt(applied ochainsync.Tip) bool {
 
 // deferredVerificationWait is the bounded context shared by every wait of one
 // roll-forward, created on the first wait so a header that verifies pays
-// nothing.
+// nothing. waits counts the waits for deferrals that are not transient.
 type deferredVerificationWait struct {
 	ctx    context.Context
 	cancel func()
@@ -3749,7 +3758,6 @@ func (w *deferredVerificationWait) await(
 			cancelAdmission()
 		}
 	}
-	w.waits++
 	select {
 	case <-settled:
 		return true

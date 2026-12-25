@@ -5171,13 +5171,14 @@ func queuePeerHeaderHistoryInvalidation(
 // verdict that expired says nothing about the header, but a fresh failure is
 // the same rejection as the first verification's.
 //
-// With no verdict pinned, a header that mustAuthorize is withheld and the
-// expired generation is returned. Any other header is queued without producer
-// authorization and zero is returned, as for a verdict that had expired
-// before admission began. Withholding it would leave a hole in the
-// connection's headers: the next one does not fit the queue, which is then
-// discarded and the peer re-intersected. A block publication waiting on the
-// pin's lock expires the verdict between the currency check and the pin.
+// With no verdict pinned, the header is queued without producer authorization
+// and zero is returned, as for a verdict that had expired before admission
+// began: a block publication waiting on the pin's lock expires the verdict
+// between the currency check and the pin, and one under way defers the second
+// verification. Withholding the header would leave a hole in the connection's
+// headers: the next one does not fit the queue, which is then discarded and
+// the peer re-intersected. Only a header that mustAuthorize and cannot be
+// verified again is withheld, and the expired generation is returned.
 func (ls *LedgerState) pinChainsyncHeaderVerdict(
 	e ChainsyncEvent,
 	pending *pendingPublishes,
@@ -5189,7 +5190,7 @@ func (ls *LedgerState) pinChainsyncHeaderVerdict(
 	if err != nil && !IsHeaderVerificationDeferred(err) {
 		return 0, nil, ls.rejectChainsyncHeaderVerification(e, pending, err)
 	}
-	if release == nil && !mustAuthorize {
+	if release == nil && (!mustAuthorize || reverify != nil) {
 		ls.config.Logger.Debug(
 			"queueing chainsync header without producer authorization after it expired before admission",
 			"component", "ledger",
@@ -5204,7 +5205,6 @@ func (ls *LedgerState) pinChainsyncHeaderVerdict(
 			"component", "ledger",
 			"slot", e.Point.Slot,
 			"hash", hex.EncodeToString(e.Point.Hash),
-			"error", err,
 		)
 		return generation, nil, nil
 	}
