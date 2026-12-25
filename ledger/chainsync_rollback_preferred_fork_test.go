@@ -184,6 +184,68 @@ func TestHandleEventChainsyncRollbackDeepStillAppliedForLongerPeer(
 	)
 }
 
+// Queued headers extend the header tip past the applied tip, but a header
+// mismatch clears them and resolves the fork against the applied tip. The
+// depth a rollback must be shallow enough for is therefore measured from the
+// applied tip: a depth-1 rollback toward a longer peer keeps the chain however
+// many headers are queued.
+func TestHandleEventChainsyncRollbackQueuedHeadersKeepChainForLongerPeer(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	f := newBehindPeerFixture(t)
+	localTip := f.ls.chain.Tip()
+	queuedHash := localTip.Point.Hash
+	queuedNumber := localTip.BlockNumber
+	queuedSlot := localTip.Point.Slot
+	for range headerMismatchResyncThreshold {
+		hash := testHashBytes(fmt.Sprintf("queued-header-%d", queuedNumber))
+		header := mockHeader{
+			hash:        lcommon.NewBlake2b256(hash),
+			prevHash:    lcommon.NewBlake2b256(queuedHash),
+			blockNumber: queuedNumber + 1,
+			slot:        queuedSlot + 10,
+		}
+		require.NoError(
+			t,
+			f.ls.chain.AddBlockHeader(t.Context(), header),
+		)
+		queuedHash, queuedNumber, queuedSlot = hash, header.blockNumber, header.slot
+	}
+	headerTip := f.ls.chain.HeaderTip()
+	require.Equal(t, localTip, f.ls.chain.Tip())
+	require.Equal(
+		t,
+		localTip.BlockNumber+headerMismatchResyncThreshold,
+		headerTip.BlockNumber,
+	)
+
+	err := f.ls.handleEventChainsyncRollback(
+		ChainsyncEvent{
+			ConnectionId: f.connId,
+			Point:        f.pointAtDepth(1),
+			Tip: ochainsync.Tip{
+				Point: ocommon.NewPoint(
+					headerTip.Point.Slot+10,
+					testHashBytes("longer-competing-chain-tip"),
+				),
+				BlockNumber: headerTip.BlockNumber + 1,
+			},
+		},
+		nil,
+	)
+	require.NoError(t, err)
+
+	assert.Equal(
+		t,
+		localTip,
+		f.ls.chain.Tip(),
+		"queued headers must not make a depth-1 rollback look too deep to defer",
+	)
+	f.requireNoResyncEvent(t)
+}
+
 // The whole revert through the chainsync event path: the active peer, already
 // streaming, rolls back to the common ancestor while its tip is the losing
 // block A, then sends A. The local chain stays on the preferred block. The
