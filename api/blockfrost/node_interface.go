@@ -110,7 +110,10 @@ type BlockfrostNode interface {
 
 	// EpochProtocolParams returns protocol parameters for a
 	// specific epoch.
-	EpochProtocolParams(epoch uint64) (ProtocolParamsInfo, error)
+	EpochProtocolParams(
+		ctx context.Context,
+		epoch uint64,
+	) (ProtocolParamsInfo, error)
 
 	// Network returns current network supply and stake information.
 	Network(ctx context.Context) (NetworkInfo, error)
@@ -283,7 +286,10 @@ type BlockfrostNode interface {
 	) ([]PoolUpdateInfo, int, error)
 
 	// PoolMetadata returns the registered metadata for a pool.
-	PoolMetadata(poolID string) (PoolMetadataInfo, error)
+	PoolMetadata(
+		ctx context.Context,
+		poolID string,
+	) (PoolMetadataInfo, error)
 
 	// PoolDetail returns the OpenAPI pool detail object for the requested
 	// pool (bech32 or hex ID), computing epoch-sensitive aggregates

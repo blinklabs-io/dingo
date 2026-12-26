@@ -356,7 +356,7 @@ func (b *Blockfrost) handleEpochParams(
 	if !ok {
 		return
 	}
-	info, err := b.node.EpochProtocolParams(epoch)
+	info, err := b.node.EpochProtocolParams(r.Context(), epoch)
 	if err != nil {
 		// Log after classifying, not before: an epoch the node does not
 		// hold and a Byron epoch that has no parameters are both expected
@@ -713,7 +713,7 @@ func (b *Blockfrost) handlePoolMetadata(
 	r *http.Request,
 ) {
 	poolID := r.PathValue("pool_id")
-	info, err := b.node.PoolMetadata(poolID)
+	info, err := b.node.PoolMetadata(r.Context(), poolID)
 	if err != nil {
 		if errors.Is(err, ErrInvalidPoolID) {
 			writeError(

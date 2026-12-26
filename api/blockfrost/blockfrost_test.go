@@ -1176,6 +1176,7 @@ func (m *mockNode) CurrentProtocolParams() (
 }
 
 func (m *mockNode) EpochProtocolParams(
+	_ context.Context,
 	_ uint64,
 ) (ProtocolParamsInfo, error) {
 	return m.epochParams, m.epochParamsErr
@@ -1234,6 +1235,7 @@ func (m *mockNode) PoolsRetiring(
 }
 
 func (m *mockNode) PoolMetadata(
+	_ context.Context,
 	_ string,
 ) (PoolMetadataInfo, error) {
 	return m.poolMetadata, m.poolMetadataErr
