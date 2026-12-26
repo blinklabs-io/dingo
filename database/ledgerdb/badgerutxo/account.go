@@ -177,13 +177,14 @@ func readBytes(v []byte) ([]byte, []byte, error) {
 		return nil, nil, errMalformedAccount
 	}
 	n := int(binary.BigEndian.Uint32(v))
-	if len(v) < 4+n {
+	if n < 0 || n > len(v)-4 {
 		return nil, nil, errMalformedAccount
 	}
+	end := 4 + n
 	if n == 0 {
 		return nil, v[4:], nil
 	}
-	return bytes.Clone(v[4 : 4+n]), v[4+n:], nil
+	return bytes.Clone(v[4:end]), v[end:], nil
 }
 
 // decodeAccount decodes v, the value of the account of cred (tag then key).
@@ -221,6 +222,33 @@ func decodeAccount(cred, v []byte) (AccountRow, error) {
 		return AccountRow{}, errMalformedAccount
 	}
 	return r, nil
+}
+
+func validateAccountValue(v []byte) error {
+	if len(v) < 34 {
+		return errMalformedAccount
+	}
+	rest := v[34:]
+	for range 2 {
+		if len(rest) < 4 {
+			return errMalformedAccount
+		}
+		n := int(binary.BigEndian.Uint32(rest))
+		if n < 0 || n > len(rest)-4 {
+			return errMalformedAccount
+		}
+		rest = rest[4+n:]
+	}
+	if len(rest) == 0 {
+		return nil
+	}
+	if len(rest) != 9 || rest[0] > 1 {
+		return errMalformedAccount
+	}
+	if rest[0] == 0 && binary.BigEndian.Uint64(rest[1:]) != 0 {
+		return errMalformedAccount
+	}
+	return nil
 }
 
 // getAccount returns the account of (tag, key) as txn sees it.
@@ -612,6 +640,58 @@ func (s *Store) AccountsByDrep(
 		return err
 	}
 	return s.eachAccountUnder(prefix, fn)
+}
+
+// AccountRefsByDreps calls fn with the active account credentials delegating
+// to any of the DReps.
+func (s *Store) AccountRefsByDreps(
+	dreps []AccountRef,
+	fn func(AccountRef) error,
+) error {
+	prefixes := make([][]byte, 0, len(dreps))
+	seen := make(map[string]struct{}, len(dreps))
+	for _, drep := range dreps {
+		prefix, err := accountDrepPrefix(drep.Tag, drep.Key)
+		if err != nil {
+			return err
+		}
+		if _, ok := seen[string(prefix)]; !ok {
+			seen[string(prefix)] = struct{}{}
+			prefixes = append(prefixes, prefix)
+		}
+	}
+	if len(prefixes) == 0 {
+		return nil
+	}
+	return s.view(func(txn *badger.Txn) error {
+		opts := badger.DefaultIteratorOptions
+		opts.Prefix = []byte{AccountDRepTag}
+		opts.PrefetchValues = false
+		it := txn.NewIterator(opts)
+		defer it.Close()
+		for _, prefix := range prefixes {
+			for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
+				cred := it.Item().Key()[len(prefix):]
+				if len(cred) < 1 {
+					return errMalformedAccount
+				}
+				item, err := txn.Get(accountKey(cred[0], cred[1:]))
+				if errors.Is(err, badger.ErrKeyNotFound) {
+					return fmt.Errorf("badgerutxo: secondary key names a missing account %x", cred)
+				}
+				if err != nil {
+					return err
+				}
+				if err := item.Value(validateAccountValue); err != nil {
+					return err
+				}
+				if err := fn(AccountRef{Tag: cred[0], Key: bytes.Clone(cred[1:])}); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
 }
 
 // Accounts calls fn with every account, in key order.
