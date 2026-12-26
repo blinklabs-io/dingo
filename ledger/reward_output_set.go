@@ -679,18 +679,50 @@ func (s stagingLedgerDB) SaveRewardAccountOutputs(
 	outputs []*models.RewardAccountOutput,
 	txn ledgerdb.Txn,
 ) error {
-	s.stageDerivedAccounts(txn, outputs)
+	keyBytes := 0
+	for _, o := range outputs {
+		if o != nil {
+			keyBytes += 2 * (len(o.StakingKey) + len(o.PoolKeyHash))
+		}
+	}
+	keyArena := make([]byte, keyBytes)
+	cloneKey := func(src []byte) []byte {
+		if src == nil {
+			return nil
+		}
+		dst := keyArena[:len(src):len(src)]
+		copy(dst, src)
+		keyArena = keyArena[len(src):]
+		return dst
+	}
+	byEpoch := map[uint64][]*models.RewardAccountOutput{}
+	var order []uint64
 	changes := make([]RewardOutputChange, 0, len(outputs))
 	for _, o := range outputs {
 		if o == nil {
 			continue
 		}
+		derived := *o
+		derived.StakingKey = cloneKey(o.StakingKey)
+		derived.PoolKeyHash = cloneKey(o.PoolKeyHash)
+		if _, ok := byEpoch[o.Epoch]; !ok {
+			order = append(order, o.Epoch)
+		}
+		byEpoch[o.Epoch] = append(byEpoch[o.Epoch], &derived)
 		kind := RewardOutputPut
 		if !o.Spendable || o.Guarded {
 			kind = RewardOutputDelete
 		}
+		eligible := *o
+		eligible.StakingKey = cloneKey(o.StakingKey)
+		eligible.PoolKeyHash = cloneKey(o.PoolKeyHash)
 		changes = append(changes, RewardOutputChange{
-			Kind: kind, Slot: o.CapturedSlot, Output: cloneRewardOutput(o),
+			Kind: kind, Slot: o.CapturedSlot, Output: eligible,
+		})
+	}
+	for _, e := range order {
+		s.stageDerived(txn, RewardDerivedChange{
+			Kind: RewardDerivedAccounts, Epoch: e, Accounts: byEpoch[e],
 		})
 	}
 	if len(changes) > 0 {
