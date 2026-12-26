@@ -16195,14 +16195,38 @@ type txValidationAppliedFunc func(hash []byte) (bool, error)
 // that only publishes opens one too.
 //
 // It waits for every held pin, and a pin holder can wait for a goroutine that
-// waits for the ledger lock. The order is therefore:
-//   - begin, holding neither the ledger lock nor, for a publication with no
-//     durable change, rollbackMutex;
+// waits for the ledger lock or for the metadata writer. The order is therefore:
+//   - begin, holding neither the ledger lock, nor an open metadata write
+//     transaction, nor, for a publication with no durable change,
+//     rollbackMutex;
 //   - rollbackMutex, where the publisher uses it, then ls.Lock;
 //   - publish, then release both locks;
 //   - call the returned finish, on every way out.
+//
+// An epoch-cache advance can run inside a metadata write transaction. Under
+// block apply, an outer transition opened before that transaction, so no pin
+// is left to wait for. Under fork candidate validation there is none, so the
+// advance calls tryBeginTxValidationTransition instead.
 func (ls *LedgerState) beginTxValidationTransition() func() {
 	ls.txValidationCommitMutex.Lock()
+
+	return ls.openTxValidationTransition()
+}
+
+// tryBeginTxValidationTransition is beginTxValidationTransition for a caller
+// that must not wait for a pin. While txValidationCommitMutex is held, by a pin
+// or by anyone else, it opens no transition and reports false.
+func (ls *LedgerState) tryBeginTxValidationTransition() (func(), bool) {
+	if !ls.txValidationCommitMutex.TryLock() {
+		return nil, false
+	}
+
+	return ls.openTxValidationTransition(), true
+}
+
+// openTxValidationTransition counts a transition and returns its finish. The
+// caller has locked txValidationCommitMutex, which this releases.
+func (ls *LedgerState) openTxValidationTransition() func() {
 	ls.txValidationTransitions.Add(1)
 	ls.txValidationCommitMutex.Unlock()
 	ls.cancelLeiosSelectionsForTransition()
@@ -16593,8 +16617,8 @@ func nextLedgerSlotOpensEpoch(snapshot txValidationSnapshot) bool {
 }
 
 // txValidationSnapshotCurrent reports whether the published ledger state is
-// still the generation a validation snapshot was taken at, with no durable
-// state transition in flight.
+// still the generation a validation snapshot was taken at, with no state
+// transition in flight.
 func (ls *LedgerState) txValidationSnapshotCurrent(generation uint64) bool {
 	currentConsensus, currentTip := ls.loadStateSnapshots()
 	return ls.txValidationTransitions.Load() == 0 &&

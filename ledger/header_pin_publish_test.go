@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"runtime"
@@ -34,6 +35,7 @@ import (
 	"github.com/blinklabs-io/dingo/ledger/hardfork"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/cbor"
+	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/blinklabs-io/gouroboros/ledger/babbage"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
@@ -891,12 +893,15 @@ func TestAdvanceEpochCacheEarlyReturnFinishesTransition(t *testing.T) {
 		// restore undoes what interfere holds, after the advance returned.
 		restore func(*LedgerState)
 		wantErr error
+		// opensNone reports that the advance gives up before its transition.
+		opensNone bool
 	}{
 		{
 			name:      "rollback boundary busy",
 			interfere: func(ls *LedgerState) { ls.rollbackMutex.Lock() },
 			restore:   func(ls *LedgerState) { ls.rollbackMutex.Unlock() },
 			wantErr:   errHeaderVerificationContextChanged,
+			opensNone: true,
 		},
 		{
 			name: "rolled back meanwhile",
@@ -936,15 +941,250 @@ func TestAdvanceEpochCacheEarlyReturnFinishesTransition(t *testing.T) {
 			}
 
 			// The advance has returned, so its finish has already closed it.
+			opened := false
 			select {
 			case <-settled:
+				opened = true
 			default:
-				t.Error("the advance opened no transition")
 			}
+
+			require.Equal(t, !tt.opensNone, opened, "transition opened")
 
 			require.Zero(t, ls.txValidationTransitions.Load())
 			require.True(t, tryLocker(ls))
 			require.True(t, tryLocker(&ls.rollbackMutex))
+		})
+	}
+}
+
+// TestAdvanceEpochCacheBusyBoundaryIgnoresPin: an advance that finds
+// rollbackMutex held once its nonce is computed returns while a pin is held.
+func TestAdvanceEpochCacheBusyBoundaryIgnoresPin(t *testing.T) {
+	t.Parallel()
+
+	for _, fork := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fork validation %t", fork), func(t *testing.T) {
+			t.Parallel()
+
+			var release func()
+
+			held := make(chan struct{})
+			ls, _ := newAdvanceFixture(t, func(ls *LedgerState) {
+				release, _ = ls.PinHeaderCryptoVerificationGeneration(
+					ls.CurrentHeaderCryptoVerificationGeneration(),
+				)
+				ls.rollbackMutex.Lock()
+				close(held)
+			})
+			ctx := context.WithValue(
+				t.Context(), forkCandidateValidationContextKey{}, fork,
+			)
+			done := make(chan struct{})
+
+			var err error
+
+			go func() {
+				defer close(done)
+
+				err = ls.advanceEpochCacheToSlot(ctx, 1005)
+			}()
+
+			testutil.RequireReceive(
+				t, held, testutil.AsyncWait, "nonce computed",
+			)
+			require.NotNil(t, release, "header pinned")
+
+			returned := closedWithin(lockWait, done)
+
+			release()
+			<-done
+			ls.rollbackMutex.Unlock()
+			require.True(t, returned, "the advance waited for a pin")
+			require.ErrorIs(t, err, errHeaderVerificationContextChanged)
+			require.Len(t, ls.loadConsensusSnapshot().epochCache, 1)
+			require.Zero(t, ls.txValidationTransitions.Load())
+		})
+	}
+}
+
+// TestAdvanceEpochCacheBoundaryTakenDuringDrain: a rollback that takes the
+// boundary while an advance drains the pins makes the advance give up.
+func TestAdvanceEpochCacheBoundaryTakenDuringDrain(t *testing.T) {
+	t.Parallel()
+
+	var release func()
+
+	pinned := make(chan struct{})
+	ls, advance := newAdvanceFixture(t, func(ls *LedgerState) {
+		release, _ = ls.PinHeaderCryptoVerificationGeneration(
+			ls.CurrentHeaderCryptoVerificationGeneration(),
+		)
+		close(pinned)
+	})
+	done := make(chan error, 1)
+
+	go func() { done <- advance() }()
+
+	testutil.RequireReceive(t, pinned, testutil.AsyncWait, "nonce computed")
+	require.NotNil(t, release, "header pinned")
+	requirePinWriterQueued(t, ls)
+	ls.rollbackMutex.Lock()
+	release()
+
+	err := testutil.RequireReceive(
+		t, done, testutil.AsyncWait, "advance returns",
+	)
+
+	ls.rollbackMutex.Unlock()
+	require.ErrorIs(t, err, errHeaderVerificationContextChanged)
+	require.Len(t, ls.loadConsensusSnapshot().epochCache, 1)
+	require.Zero(t, ls.txValidationTransitions.Load())
+}
+
+// TestAdvanceEpochCacheForkValidationRefusesPin: under fork validation an
+// advance gives up on a held pin and opens no transition. Without a pin it
+// advances the cache.
+func TestAdvanceEpochCacheForkValidationRefusesPin(t *testing.T) {
+	t.Parallel()
+
+	for _, pinned := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pinned %t", pinned), func(t *testing.T) {
+			t.Parallel()
+
+			release := func() {}
+			computed := make(chan struct{})
+			ls, _ := newAdvanceFixture(t, func(ls *LedgerState) {
+				if pinned {
+					release, _ = ls.PinHeaderCryptoVerificationGeneration(
+						ls.CurrentHeaderCryptoVerificationGeneration(),
+					)
+				}
+
+				close(computed)
+			})
+			settled := ls.TxValidationSettledChan()
+			ctx := context.WithValue(
+				t.Context(), forkCandidateValidationContextKey{}, true,
+			)
+			done := make(chan struct{})
+
+			var err error
+
+			go func() {
+				defer close(done)
+
+				err = ls.advanceEpochCacheToSlot(ctx, 1005)
+			}()
+
+			testutil.RequireReceive(
+				t, computed, testutil.AsyncWait, "nonce computed",
+			)
+			require.NotNil(t, release, "header pinned")
+
+			returned := closedWithin(lockWait, done)
+
+			release()
+			<-done
+			require.True(t, returned, "the advance waited for a pin")
+			require.Zero(t, ls.txValidationTransitions.Load())
+
+			if !pinned {
+				require.NoError(t, err)
+				require.Len(t, ls.loadConsensusSnapshot().epochCache, 2)
+
+				return
+			}
+
+			require.ErrorIs(t, err, errHeaderVerificationContextUnavailable)
+			require.Len(t, ls.loadConsensusSnapshot().epochCache, 1)
+
+			select {
+			case <-settled:
+				t.Error("a refused advance opened a transition")
+			default:
+			}
+		})
+	}
+}
+
+// TestForkCandidateValidationRefusesPin: fork candidate validation returns
+// while a header pin is held, although a block of the candidate lies past the
+// live epoch cache. Without a pin the same check advances the cache.
+func TestForkCandidateValidationRefusesPin(t *testing.T) {
+	t.Parallel()
+
+	for _, pinned := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pinned %t", pinned), func(t *testing.T) {
+			t.Parallel()
+
+			f := newStaleForkFixture(t)
+			ls := f.ls
+			slot := f.candidate.path[0].Point.Slot
+
+			// The live cache ends before the candidate's block. The stored
+			// epoch covers it, so validation ticks no epoch of its own.
+			ls.config.VerifyReplayHeaders = true
+			ls.Lock()
+			epoch := ls.epochCache[0]
+			epoch.LengthInSlots = uint(slot - 1)
+			ls.currentEpoch = epoch
+			ls.epochCache = []models.Epoch{epoch}
+			ls.publishSnapshotsLocked()
+			ls.Unlock()
+
+			release := func() {}
+			computed := make(chan struct{})
+			ls.config.Logger = slog.New(&epochForecastComputedHook{
+				Handler: slog.NewTextHandler(
+					io.Discard,
+					&slog.HandlerOptions{Level: slog.LevelDebug},
+				),
+				onComputed: func() {
+					if pinned {
+						release, _ = ls.PinHeaderCryptoVerificationGeneration(
+							ls.CurrentHeaderCryptoVerificationGeneration(),
+						)
+					}
+
+					close(computed)
+				},
+			})
+			done := make(chan struct{})
+
+			var err error
+
+			go func() {
+				defer close(done)
+
+				err = ls.validateForkCandidate(
+					t.Context(), f.candidate.ancestor, f.candidate.localTip,
+					[]gledger.Block{f.candidate.blocks[0].Block},
+					f.candidate.path,
+				)
+			}()
+
+			testutil.RequireReceive(
+				t, computed, testutil.AsyncWait, "nonce computed",
+			)
+			require.NotNil(t, release, "header pinned")
+
+			returned := closedWithin(lockWait, done)
+
+			release()
+			<-done
+			require.True(t, returned, "validation waited for a pin")
+			require.Zero(t, ls.txValidationTransitions.Load())
+
+			// The synthetic header carries no valid proof, so the control
+			// fails after the advance, and not with a transient error.
+			require.Equal(t, pinned, IsHeaderVerificationContextTransient(err))
+
+			wantEpochs := 2
+			if pinned {
+				wantEpochs = 1
+			}
+
+			require.Len(t, ls.loadConsensusSnapshot().epochCache, wantEpochs)
 		})
 	}
 }
