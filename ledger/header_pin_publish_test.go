@@ -17,6 +17,7 @@ package ledger
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"runtime"
@@ -398,6 +399,213 @@ func headerPinRing(
 	require.True(t, publisher.applied(), "publisher published")
 	require.Zero(t, ls.txValidationTransitions.Load())
 	require.Equal(t, point.Hash, ls.chain.HeaderTip().Point.Hash)
+}
+
+// TestHeaderPinRecoveryRing: header admission, a chain recovery and an
+// evaluation's publication all finish.
+//
+// It is the ring of TestHeaderPinRealPublisher with another holder of
+// chainsyncBlockfetchMutex: a recovery keeps that mutex while its rollback
+// preflight takes the ledger read lock.
+func TestHeaderPinRecoveryRing(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		prepare func(*testing.T, *blockfetchRollbackFixture) pinPublisher
+		pinned  bool
+	}{
+		{name: "bump evaluation, control", prepare: bumpPublisher},
+		{name: "bump evaluation, pinned", prepare: bumpPublisher, pinned: true},
+		{name: "stability evaluation, control", prepare: stabilityPublisher},
+		{
+			name:    "stability evaluation, pinned",
+			prepare: stabilityPublisher,
+			pinned:  true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			recoveryPinRing(t, tt.prepare, tt.pinned)
+		})
+	}
+}
+
+// recoveryPinRing stages admission with its pin, the recovery with the
+// block-fetch mutex and the publisher, in that order, and then lets the first
+// two go on. Without a pin the publisher finishes first.
+func recoveryPinRing(
+	t *testing.T,
+	prepare func(*testing.T, *blockfetchRollbackFixture) pinPublisher,
+	pinned bool,
+) {
+	t.Helper()
+
+	f := newBlockfetchRollbackFixture(t)
+	ls := f.ls
+	publisher := prepare(t, f)
+	require.False(t, publisher.applied())
+
+	resume, admitted := admitToSeam(t, f, pinned)
+	freeBarrier := holdChainBarrier(t, ls)
+	recovered := make(chan struct{})
+
+	go func() {
+		defer close(recovered)
+
+		if err := ls.withRollbackBoundary(func() error {
+			return ls.rewindPrimaryChainAtTipForRecovery(f.ancestorTip.Point)
+		}); err != nil {
+			t.Errorf("recovery: %v", err)
+		}
+	}()
+
+	// The chain barrier stops the recovery with the block-fetch mutex held and
+	// its preflight, which reads the ledger, still to run.
+	require.Eventually(t, func() bool {
+		return !tryLocker(&ls.chainsyncBlockfetchMutex)
+	}, testutil.AsyncWait, time.Millisecond, "recovery takes the mutex")
+
+	publisher.run(ls)
+
+	if pinned {
+		requirePinWriterQueued(t, ls)
+	} else {
+		testutil.RequireReceive(
+			t, publisher.done, testutil.AsyncWait,
+			"publisher finishes without a pin",
+		)
+	}
+
+	freeBarrier()
+	close(resume)
+
+	if !closedWithin(lockWait, admitted, recovered, publisher.done) {
+		fetchFree := tryLocker(&ls.chainsyncBlockfetchMutex)
+		ledgerFree := tryLocker(ls)
+
+		// Break the ring so that no goroutine outlives the test and the
+		// fixture can close.
+		if pinned && !fetchFree && !ledgerFree {
+			passPinWriters(t, ls)
+			<-publisher.done
+			<-recovered
+			<-admitted
+		}
+
+		t.Fatalf(
+			"deadlock: block-fetch mutex free=%t, ledger lock free=%t",
+			fetchFree, ledgerFree,
+		)
+	}
+
+	require.True(t, publisher.applied(), "publisher published")
+	require.Zero(t, ls.txValidationTransitions.Load())
+	require.Equal(t, f.ancestorTip.Point, ls.chain.Tip().Point)
+}
+
+// admitToSeam starts the admission of a header that extends the chain, and
+// returns once it waits, with its pin if pinned, just before it asks for the
+// block-fetch mutex. Closing resume lets it go on; admitted is closed when it
+// has returned.
+func admitToSeam(
+	t *testing.T,
+	f *blockfetchRollbackFixture,
+	pinned bool,
+) (resume, admitted chan struct{}) {
+	t.Helper()
+
+	ls := f.ls
+	atSeam := make(chan struct{})
+	resume = make(chan struct{})
+	admitted = make(chan struct{})
+
+	var once sync.Once
+
+	ls.config.GetActiveConnectionFunc = func() *ouroboros.ConnectionId {
+		once.Do(func() {
+			close(atSeam)
+			<-resume
+		})
+
+		return nil
+	}
+
+	var generation uint64
+	if pinned {
+		generation = ls.CurrentHeaderCryptoVerificationGeneration()
+		require.NotZero(t, generation)
+	}
+
+	header := mockHeader{
+		hash:        f.forkAHash,
+		prevHash:    lcommon.NewBlake2b256(f.currentTip.Point.Hash),
+		blockNumber: f.currentTip.BlockNumber + 1,
+		slot:        f.currentTip.Point.Slot + 10,
+	}
+	point := ocommon.NewPoint(header.slot, header.hash.Bytes())
+
+	go func() {
+		defer close(admitted)
+
+		ls.handleEventChainsync(event.NewEvent(
+			ChainsyncEventType,
+			ChainsyncEvent{
+				ConnectionId:                       f.connId,
+				BlockHeader:                        header,
+				HeaderCryptoVerificationGeneration: generation,
+				Point:                              point,
+				Tip: ochainsync.Tip{
+					Point:       point,
+					BlockNumber: header.blockNumber,
+				},
+			},
+		))
+	}()
+
+	testutil.RequireReceive(
+		t, atSeam, testutil.AsyncWait, "admission reads the active connection",
+	)
+	require.Equal(
+		t, !pinned, tryLocker(&ls.txValidationCommitMutex),
+		"generation pin at the seam",
+	)
+
+	return resume, admitted
+}
+
+// holdChainBarrier holds the chain's mutation barrier, as another change to
+// the chain does, until the returned function is called. The chain stays as it
+// was.
+func holdChainBarrier(t *testing.T, ls *LedgerState) func() {
+	t.Helper()
+
+	errReleased := errors.New("barrier released")
+	held := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan error, 1)
+
+	go func() {
+		_, err := ls.chain.RollbackDeferredWithPreflight(
+			context.Background(), ls.chain.Tip().Point,
+			func() error {
+				close(held)
+				<-release
+
+				return errReleased
+			},
+		)
+		done <- err
+	}()
+
+	testutil.RequireReceive(t, held, testutil.AsyncWait, "barrier held")
+
+	return func() {
+		close(release)
+		require.ErrorIs(t, <-done, errReleased)
+	}
 }
 
 // TestPublisherLockOrder checks the order every publisher outside a durable
