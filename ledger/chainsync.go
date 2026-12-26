@@ -9918,9 +9918,9 @@ func (ls *LedgerState) saveBoundarySnapshot(
 // metrics. Under fork candidate validation it runs RATIFY at once in the
 // transaction, so the candidate's next boundary enacts what the candidate
 // ratified, reading the boundary's mark distribution through the validation
-// stake hook rather than the snapshot manager's shared pending one. Any other
-// validation rollover, and a Dijkstra boundary, which needs the mark
-// distribution taken after enactment, skips RATIFY.
+// stake hook rather than the snapshot manager's shared pending one. At a
+// Dijkstra boundary that read follows enactment, as SNAP does. Any other
+// validation rollover skips RATIFY.
 func (ls *LedgerState) processEpochRolloverWithOptions(
 	ctx context.Context,
 	txn ledgerdb.Txn,
@@ -10553,12 +10553,10 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 	applyRatification := func() error {
 		// Only fork candidate validation can reach the boundary that enacts
 		// what this one ratifies; a transaction validation session ticks a
-		// single boundary. A Dijkstra boundary ratifies against the mark
-		// distribution taken after enactment, which a validation rollover
-		// does not capture, and without a validation stake hook there is no
+		// single boundary. Without a validation stake hook there is no
 		// distribution to tally.
 		if validationOnly && replay == nil &&
-			(!forkCandidateValidationFrom(ctx) || snapshotAfterEnactment ||
+			(!forkCandidateValidationFrom(ctx) ||
 				ls.validationBoundarySPOStakeHookFn() == nil) {
 			return nil
 		}
@@ -10873,6 +10871,13 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 		if plan := govOut.Ratification; plan != nil {
 			plan.SetBoundarySPOState(currentBoundarySPOState)
 		}
+		if err := applyRatification(); err != nil {
+			return nil, err
+		}
+	} else if snapshotAfterEnactment {
+		// The same post-enactment, post-HARDFORK point as the live rollover.
+		// No SNAP is captured: the validation stake hook reconstructs the
+		// distribution from this transaction.
 		if err := applyRatification(); err != nil {
 			return nil, err
 		}
