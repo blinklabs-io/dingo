@@ -220,11 +220,11 @@ func bytesRepeat(value byte, count int) []byte {
 	return ret
 }
 
-func TestRollbackRewardCreditUnfoldUsesEpochIndex(t *testing.T) {
+func TestRollbackRewardCreditUnfoldSeeksEpochs(t *testing.T) {
 	t.Parallel()
 	store := newManagementTestStore(t)
 	plan := queryPlan(t, store.writeDB, store.rollbackUnfoldRewardAccountOutputsSQL(), 100)
-	require.Contains(t, plan, "idx_reward_account_output_epoch_pool_cred_type")
+	require.Contains(t, plan, "USING PRIMARY KEY (epoch=?)")
 	require.NotContains(t, plan, "SCAN reward_account_output")
 	require.True(t, strings.Contains(plan, "SEARCH reward_account_output"), plan)
 }
@@ -241,7 +241,7 @@ func TestUnfoldedCreditLookupsUseTheCredentialIndex(t *testing.T) {
 			store.pendingRewardCreditSubquery(
 				"rls.credential_tag", "rls.staking_key",
 			) + ` FROM reward_live_stake rls WHERE rls.registered = TRUE`,
-		"one stake credential": `SELECT id FROM reward_account_output
+		"one stake credential": `SELECT epoch FROM reward_account_output
 WHERE credential_tag = 0 AND staking_key = x'00'
   AND ` + credentialUnfoldedRewardCreditPredicate,
 	}

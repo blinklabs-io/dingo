@@ -3591,9 +3591,10 @@ type MetadataStore interface {
 	) ([]*models.RewardAccountOutput, error)
 
 	// ClaimUnfoldedRewardCredits marks up to limit unfolded credits of one
-	// credited round folded and returns them, for the caller to write to
-	// their accounts in the same transaction, or to acknowledge a certified
-	// imported state that already covers those credits.
+	// credited round folded, in natural-key order, and returns them, for
+	// the caller to write to their accounts in the same transaction, or to
+	// acknowledge a certified imported state that already covers those
+	// credits.
 	ClaimUnfoldedRewardCredits(
 		uint64, // snapshotEpoch
 		int, // limit

@@ -80,7 +80,8 @@ func TestCoreCopyPlanCarriesCoreModeTables(t *testing.T) {
 		"drep_expiring_pending_credit",
 		"drep_expiring_power", "drep_pending_credit", "drep_voting_power",
 		"imported_pool_block_count",
-		"pool_current_event", "pool_expiring_stake", "pool_opcert_sequence",
+		"pool_current_event", "pool_expiring_stake", "pool_opcert_sequence", "reward_account_output",
+		"reward_account_output_slot",
 		"reward_seed_failure", "reward_stake_dirty",
 		"utxo_collateral_edge", "utxo_reference_edge",
 	}, copiedWhole)

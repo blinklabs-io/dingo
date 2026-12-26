@@ -123,6 +123,7 @@ const (
 	activePayloadIndexSchemaRelease                     = "active-payload-indexes"
 	appliedTransactionBlockIdentitySchemaRelease        = "applied-transaction-block-identity"
 	utxoEdgeClusteredSchemaRelease                      = "utxo-edge-clustered"
+	rewardOutputNaturalKeySchemaRelease                 = "reward-account-output-natural-key"
 	assetMintBurnIDsSchemaRelease                       = "asset-mint-burn-ids"
 	utxoAddressDictionarySchemaRelease                  = "utxo-address-dictionary"
 	blockNonceClusteredSchemaRelease                    = "block-nonce-clustered"
@@ -701,6 +702,11 @@ func registryForDialect(dialect string) ([]Migration, error) {
 			migration.BackfillRevision = "1"
 			migration.Backfill = appliedTransactionBlockIdentityBackfill(dialect)
 			migration.BatchSize = appliedTransactionBlockIdentityBatchSize
+		}
+		if version.Name == rewardOutputNaturalKeySchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = rewardOutputNaturalKeyBackfill(dialect)
+			migration.BatchSize = rewardOutputNaturalKeyBatchSize
 		}
 		if version.Name == utxoEdgeClusteredSchemaRelease {
 			migration.BackfillRevision = "1"

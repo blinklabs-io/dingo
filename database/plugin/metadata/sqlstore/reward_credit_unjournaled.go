@@ -116,7 +116,7 @@ type unjournaledRewardCredit struct {
 // unjournaledRewardCreditsSQL is the query of unjournaledRewardCreditsAfter:
 // the watermark and the slot, then the credential arguments, in that order.
 // Without a credential it is driven from the rounds after the slot, each
-// probing the epoch-leading unique index, as rollbackUnfoldRewardAccountOutputsSQL
+// probing the epoch-leading primary key, as rollbackUnfoldRewardAccountOutputsSQL
 // does; SQLite is told the index because its statistics, taken while the table
 // was small, can choose a scan. With credentials it searches the full
 // credential index, which reads folded rows; the partial index holds only
@@ -127,7 +127,7 @@ func (s *Store) unjournaledRewardCreditsSQL(credentialPredicate string) string {
 	where := ""
 	if credentialPredicate == "" {
 		if s.dialect.Name() == "sqlite" {
-			table += " INDEXED BY idx_reward_account_output_epoch_pool_cred_type"
+			table += rewardOutputByPrimaryKey
 		}
 	} else {
 		where = " AND (" + credentialPredicate + ")"
@@ -190,8 +190,8 @@ func (s *Store) unjournaledRewardCreditsAfter(
 
 // unjournaledRewardCreditsOf lists, by credential, the credits
 // unjournaledRewardCreditsAfter would return for the selected credentials. It
-// reads every credited round after slot once, through the epoch-leading unique
-// index, and keeps only the selected credentials' rows, so it does not depend
+// reads every credited round after slot once, through the epoch-leading primary
+// key, and keeps only the selected credentials' rows, so it does not depend
 // on a credential index and its cost does not grow with the number of
 // credentials. The map is never nil.
 func (s *Store) unjournaledRewardCreditsOf(

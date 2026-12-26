@@ -99,7 +99,7 @@ func TestHistoricalRewardsWithoutFullCredentialIndexReadFoldedCreditsOnce(
 	// Fold two of every three credits: a folded credit reached account.reward
 	// without a journal row, and the read must take it back out.
 	_, err := store.writeDB.Exec(
-		`UPDATE reward_account_output SET folded = (id % 3 <> 0)`)
+		`UPDATE reward_account_output SET folded = (amount % 3 <> 0)`)
 	require.NoError(t, err)
 
 	read := func() map[historicalRewardKey]uint64 {
