@@ -129,9 +129,12 @@ func newStaleForkFixture(t *testing.T) *staleForkFixture {
 	}
 }
 
-func (f *staleForkFixture) bumpGeneration() {
+// changeVerificationContext publishes a snapshot whose header verification
+// inputs differ from the ones the candidate's headers were checked against.
+func (f *staleForkFixture) changeVerificationContext() {
 	f.ls.Lock()
 	defer f.ls.Unlock()
+	f.ls.currentEpoch.Nonce = testHashBytes("another-epoch-nonce")
 	f.ls.publishSnapshotsLocked()
 }
 
@@ -171,12 +174,12 @@ func (f *staleForkFixture) requireUnchanged(
 	require.Zero(t, f.ls.chain.HeaderCount())
 }
 
-// A candidate whose header generation moved before it is validated is dropped
+// A candidate whose verification context changed before it is validated is dropped
 // without opening a validation transaction.
-func TestFinishForkCandidateSkipsValidationAfterGenerationChange(t *testing.T) {
+func TestFinishForkCandidateSkipsValidationAfterContextChange(t *testing.T) {
 	t.Parallel()
 	f := newStaleForkFixture(t)
-	f.bumpGeneration()
+	f.changeVerificationContext()
 
 	f.ls.finishForkCandidate(f.candidate)
 
@@ -199,14 +202,14 @@ func TestFinishForkCandidateSkipsValidationAfterTipMove(t *testing.T) {
 	require.NotContains(t, f.logs.String(), switchUnavailableLog)
 }
 
-// The generation can move while the candidate validates. The switch is then
+// The verification context can change while the candidate validates. The switch is then
 // skipped before it reaches the rollback.
-func TestFinishForkCandidateSkipsSwitchAfterGenerationChangeDuringValidation(
+func TestFinishForkCandidateSkipsSwitchAfterContextChangeDuringValidation(
 	t *testing.T,
 ) {
 	t.Parallel()
 	f := newStaleForkFixture(t)
-	f.db.onSetTip = f.bumpGeneration
+	f.db.onSetTip = f.changeVerificationContext
 
 	f.ls.finishForkCandidate(f.candidate)
 

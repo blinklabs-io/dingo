@@ -131,7 +131,7 @@ func (ls *LedgerState) startForkCandidateValidation(
 			Hash: bytes.Clone(ancestor.Hash),
 		},
 		localTip:   cloneTip(localTip),
-		generation: ls.CurrentHeaderCryptoVerificationGeneration(),
+		generation: ls.loadConsensusSnapshot().generation,
 		path:       append([]ChainsyncEvent(nil), path...),
 		blocks:     make([]BlockfetchEvent, 0, len(path)),
 	}
@@ -331,6 +331,46 @@ func (ls *LedgerState) forkCandidateUnavailable(candidate *forkCandidate) bool {
 		!ls.isConnectionLive(candidate.connection)
 }
 
+// forkCandidateContextCurrent reports whether header verification still has
+// the inputs it had when the candidate's fetch began. Applying a block while
+// the bodies are in flight publishes a new generation without changing them,
+// and that is the normal case in a slot battle: the losing block is applied
+// while the preferred one is fetched.
+func (ls *LedgerState) forkCandidateContextCurrent(
+	candidate *forkCandidate,
+) bool {
+	consensus := ls.loadConsensusSnapshot()
+	return consensus != nil && headerVerdictInContext(
+		candidate.generation,
+		consensus.contextGeneration,
+		consensus.generation,
+	)
+}
+
+// forkCandidateHolds reports whether point is on a fork candidate that is
+// being fetched or validated. The caller holds chainsyncMutex.
+func (ls *LedgerState) forkCandidateHolds(point ocommon.Point) bool {
+	ls.chainsyncBlockfetchMutex.Lock()
+	defer ls.chainsyncBlockfetchMutex.Unlock()
+	holds := func(candidate *forkCandidate) bool {
+		onPoint := func(e ChainsyncEvent) bool {
+			return pointMatches(e.Point, point)
+		}
+		return candidate != nil &&
+			(slices.ContainsFunc(candidate.path, onPoint) ||
+				slices.ContainsFunc(candidate.tail, onPoint))
+	}
+	if holds(ls.forkCandidate) {
+		return true
+	}
+	for candidate := range ls.forkCandidateWorkers {
+		if holds(candidate) {
+			return true
+		}
+	}
+	return false
+}
+
 func (ls *LedgerState) finishForkCandidate(candidate *forkCandidate) {
 	observation := ls.beginForkObservation(candidate)
 	outcome := "stale"
@@ -342,7 +382,7 @@ func (ls *LedgerState) finishForkCandidate(candidate *forkCandidate) {
 		}()
 	}
 	if candidate.discarded.Load() ||
-		!ls.headerCryptoVerificationGenerationCurrent(candidate.generation) {
+		!ls.forkCandidateContextCurrent(candidate) {
 		return
 	}
 	blocks := make([]gledger.Block, len(candidate.blocks))
@@ -383,7 +423,7 @@ func (ls *LedgerState) finishForkCandidate(candidate *forkCandidate) {
 			)
 		}
 	}
-	if !ls.headerCryptoVerificationGenerationCurrent(candidate.generation) {
+	if !ls.forkCandidateContextCurrent(candidate) {
 		return
 	}
 
@@ -403,7 +443,7 @@ func (ls *LedgerState) finishForkCandidate(candidate *forkCandidate) {
 		func() error {
 			if ls.forkCandidateUnavailable(candidate) ||
 				!pointMatches(ls.chain.Tip().Point, candidate.localTip.Point) ||
-				!ls.headerCryptoVerificationGenerationCurrent(candidate.generation) {
+				!ls.forkCandidateContextCurrent(candidate) {
 				return errors.New("validated fork candidate is stale")
 			}
 			return nil

@@ -376,9 +376,12 @@ A competing suffix does not replace the primary chain on header evidence
 alone. Its bodies are fetched into an isolated candidate and validated from
 the common ancestor in a ledger transaction that is always rolled back, while
 the primary chain and ledger tip stay unchanged. The switch proceeds only if
-the primary tip and consensus generation still match those used for
+the primary tip and header verification context still match those used for
 selection and validation; an incomplete, stale or invalid candidate is
-discarded.
+discarded. Applying an already selected block does not change that context.
+An authorized competing header that does not join the primary header queue
+stays in its peer's history, so later headers on that chain can be verified
+against it.
 
 Rollback below an imported Mithril trust boundary is refused. The node does
 not possess the earlier state needed to justify such a rewind. Recovery must
