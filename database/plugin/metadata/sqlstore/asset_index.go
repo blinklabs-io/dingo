@@ -260,10 +260,13 @@ func (s *Store) GetAssetMintBurnHistory(
 	}
 	dir := orderDirection(descending)
 	query := `
-SELECT id, tx_hash, policy_id, name, fingerprint, slot, quantity, tx_index
-FROM asset_mint_burn
-WHERE policy_id = ? AND name = ?
-ORDER BY slot ` + dir + `, tx_index ` + dir + `, id ` + dir
+SELECT t.hash, i.policy_id, i.name, m.slot, m.quantity, m.tx_index
+FROM asset_identity AS i
+JOIN asset_mint_burn AS m ON m.asset_id = i.id
+JOIN "transaction" AS t ON t.id = m.transaction_id
+WHERE i.policy_id = ? AND i.name = ?
+ORDER BY m.slot ` + dir + `, m.tx_index ` + dir +
+		`, m.transaction_id ` + dir
 	query, args := addLimitOffset(
 		query,
 		[]any{policyID[:], nonNilName(assetName)},
@@ -279,41 +282,37 @@ ORDER BY slot ` + dir + `, tx_index ` + dir + `, id ` + dir
 	for rows.Next() {
 		var (
 			row      models.AssetMintBurn
-			id       int64
-			slot     sql.NullInt64
-			quantity sql.NullString
-			txIndex  sql.NullInt64
+			slot     int64
+			quantity string
+			txIndex  int64
 		)
 		if err := rows.Scan(
-			&id,
 			&row.TxHash,
 			&row.PolicyId,
 			&row.Name,
-			&row.Fingerprint,
 			&slot,
 			&quantity,
 			&txIndex,
 		); err != nil {
 			return nil, fmt.Errorf("scan asset mint burn row: %w", err)
 		}
-		row.ID = uint(id) // #nosec G115 -- autoincrement ids are positive
-		if slot.Valid {
-			row.Slot, err = checkedUint64(slot.Int64)
-			if err != nil {
-				return nil, fmt.Errorf("asset mint burn slot: %w", err)
-			}
+		row.Slot, err = checkedUint64(slot)
+		if err != nil {
+			return nil, fmt.Errorf("asset mint burn slot: %w", err)
 		}
-		if txIndex.Valid {
-			index, err := checkedUint64(txIndex.Int64)
-			if err != nil || index > uint64(^uint32(0)) {
-				return nil, fmt.Errorf(
-					"asset mint burn tx index %d out of range",
-					txIndex.Int64,
-				)
-			}
-			row.TxIndex = uint32(index) // #nosec G115 -- range checked above
+		index, err := checkedUint64(txIndex)
+		if err != nil || index > uint64(^uint32(0)) {
+			return nil, fmt.Errorf(
+				"asset mint burn tx index %d out of range", txIndex,
+			)
 		}
-		row.Quantity = quantity.String
+		row.TxIndex = uint32(index) // #nosec G115 -- range checked above
+		row.Quantity = quantity
+		// The fingerprint derives from the policy and name, so it is not
+		// stored.
+		row.Fingerprint = []byte(
+			lcommon.NewAssetFingerprint(row.PolicyId, row.Name).String(),
+		)
 		ret = append(ret, row)
 	}
 	if err := rows.Err(); err != nil {
@@ -339,14 +338,15 @@ func (s *Store) GetAssetLatestMintTxWithMetadataLabel(
 	err = db.QueryRowContext(
 		ctx,
 		s.dialect.Rebind(`
-SELECT amb.tx_hash
-FROM asset_mint_burn AS amb
-JOIN "transaction" AS t ON t.hash = amb.tx_hash
+SELECT t.hash
+FROM asset_identity AS i
+JOIN asset_mint_burn AS amb ON amb.asset_id = i.id
+JOIN "transaction" AS t ON t.id = amb.transaction_id
 JOIN transaction_metadata_label AS ml
   ON ml.transaction_id = t.id AND ml.label = ?
-WHERE amb.policy_id = ? AND amb.name = ?
+WHERE i.policy_id = ? AND i.name = ?
   AND amb.quantity NOT LIKE '-%' AND amb.quantity <> '0'
-ORDER BY amb.slot DESC, amb.tx_index DESC, amb.id DESC
+ORDER BY amb.slot DESC, amb.tx_index DESC, amb.transaction_id DESC
 LIMIT 1`),
 		strconv.FormatUint(label, 10),
 		policyID[:],
@@ -375,7 +375,9 @@ func (s *Store) CountAssetMintBurnHistory(
 	if err := db.QueryRowContext(
 		ctx,
 		s.dialect.Rebind(
-			`SELECT COUNT(*) FROM asset_mint_burn WHERE policy_id = ? AND name = ?`,
+			`SELECT COUNT(*) FROM asset_mint_burn AS m
+JOIN asset_identity AS i ON i.id = m.asset_id
+WHERE i.policy_id = ? AND i.name = ?`,
 		),
 		policyID[:], nonNilName(assetName),
 	).Scan(&count); err != nil {
@@ -409,9 +411,10 @@ UNION
 SELECT t.hash, ` + appliedBlockHashSQL("a") + `, a.slot, a.block_index, t.id
 FROM "transaction" AS t
 JOIN applied_transaction AS a ON a.tx_id = t.id
-WHERE t.hash IN (
-    SELECT m.tx_hash FROM asset_mint_burn AS m
-    WHERE m.policy_id = ? AND m.name = ?
+WHERE t.id IN (
+    SELECT m.transaction_id FROM asset_identity AS i
+    JOIN asset_mint_burn AS m ON m.asset_id = i.id
+    WHERE i.policy_id = ? AND i.name = ?
 )`
 
 func assetTransactionsQuery(

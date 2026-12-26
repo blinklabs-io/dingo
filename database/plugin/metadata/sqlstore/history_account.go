@@ -244,7 +244,7 @@ FROM utxo u
 JOIN asset_holding a ON a.utxo_id = u.id
 JOIN asset_identity i ON i.id = a.asset_id
 LEFT JOIN utxo_spend s ON s.utxo_id = u.id
-WHERE u.credential_tag = ? AND u.staking_key = ?`
+WHERE u.credential_tag = ? AND u.staking_key_id = ` + credentialIDSubquery
 	if liveOnly {
 		query += " AND s.utxo_id IS NULL"
 	}
@@ -412,8 +412,8 @@ func (s *Store) GetAccountAddressTotals(
 		dest  **big.Int
 		query string
 	}{
-		{&ret.ReceivedLovelace, `SELECT amount FROM utxo WHERE credential_tag = ? AND staking_key = ?`},
-		{&ret.SentLovelace, `SELECT utxo.amount FROM utxo` + utxoSpentJoin + ` WHERE utxo.credential_tag = ? AND utxo.staking_key = ?`},
+		{&ret.ReceivedLovelace, `SELECT amount FROM utxo WHERE credential_tag = ? AND staking_key_id = ` + credentialIDSubquery},
+		{&ret.SentLovelace, `SELECT utxo.amount FROM utxo` + utxoSpentJoin + ` WHERE utxo.credential_tag = ? AND utxo.staking_key_id = ` + credentialIDSubquery},
 	} {
 		value, err := sumSignedRowsBounded(
 			ctx,
@@ -511,7 +511,7 @@ func countAccountTransactions(
 ) (int, error) {
 	query := `SELECT COUNT(*) FROM (SELECT DISTINCT transaction_id
 FROM address_transaction
-WHERE credential_tag = ? AND staking_key = ?`
+WHERE credential_tag = ? AND staking_key_id = ` + credentialIDSubquery
 	args := []any{credentialTag, stakingKey}
 	if limit > 0 {
 		query += " LIMIT ?"

@@ -310,7 +310,7 @@ func TestGetUtxosByRefsAsOfReturnsSameRows(t *testing.T) {
 	require.NoError(t, err)
 	ids := testutil.NewTransactionIDs(t, tx)
 	stmt, err := tx.Prepare(
-		"INSERT INTO utxo (tx_id, output_idx, staking_key, credential_tag, " +
+		"INSERT INTO utxo (tx_id, output_idx, staking_key_id, credential_tag, " +
 			"added_slot, amount) VALUES (?, ?, ?, ?, ?, ?)",
 	)
 	require.NoError(t, err)
@@ -318,7 +318,7 @@ func TestGetUtxosByRefsAsOfReturnsSameRows(t *testing.T) {
 		id := utxoIDAt(r.i)
 		key := make([]byte, 28)
 		key[0] = byte(r.i)
-		result, err := stmt.Exec(ids.ID(id.Hash), id.Idx, key, 0, r.addedSlot, "1000000")
+		result, err := stmt.Exec(ids.ID(id.Hash), id.Idx, testutil.CredentialID(t, tx, key), 0, r.addedSlot, "1000000")
 		require.NoError(t, err)
 		seedSpend(t, tx, result, r.deletedSlot)
 	}
@@ -364,9 +364,10 @@ func TestGetUtxosByRefsAsOfRejectsOutOfDomainSlot(t *testing.T) {
 
 	id := utxoIDAt(0)
 	_, err := store.writeDB.Exec(
-		"INSERT INTO utxo (tx_id, output_idx, staking_key, credential_tag, "+
+		"INSERT INTO utxo (tx_id, output_idx, staking_key_id, credential_tag, "+
 			"added_slot, amount) VALUES (?, ?, ?, ?, ?, ?)",
-		testutil.TransactionID(t, store.writeDB, id.Hash), id.Idx, make([]byte, 28), 0, 100, "1000000",
+		testutil.TransactionID(t, store.writeDB, id.Hash), id.Idx,
+		testutil.CredentialID(t, store.writeDB, make([]byte, 28)), 0, 100, "1000000",
 	)
 	require.NoError(t, err)
 	refs := []models.UtxoId{id}
@@ -523,11 +524,11 @@ func TestMarkUtxosDeletedAtSlotUpdatesOnlyRequestedLiveRows(t *testing.T) {
 	}
 	for i, row := range rows {
 		result, err := store.writeDB.Exec(
-			"INSERT INTO utxo (tx_id, output_idx, staking_key, credential_tag, "+
+			"INSERT INTO utxo (tx_id, output_idx, staking_key_id, credential_tag, "+
 				"added_slot, amount) VALUES (?, ?, ?, ?, ?, ?)",
 			testutil.TransactionID(t, store.writeDB, row.txID),
 			row.outputIdx,
-			[]byte{byte(i + 1)},
+			testutil.CredentialID(t, store.writeDB, []byte{byte(i + 1)}),
 			0,
 			1,
 			"1000000",
@@ -565,9 +566,9 @@ func TestMarkUtxosDeletedAtSlotUpdatesOnlyRequestedLiveRows(t *testing.T) {
 // slot index.
 const (
 	legacyDistinctAddedAfterSlotQuery = "SELECT DISTINCT credential_tag, " +
-		"staking_key FROM utxo WHERE added_slot > ?"
+		utxoStakingKeyExpr + " FROM utxo WHERE added_slot > ?"
 	legacyDistinctDeletedAfterSlotQuery = "SELECT DISTINCT credential_tag, " +
-		"staking_key FROM utxo" + utxoSpentJoin + " WHERE s.slot > ?"
+		utxoStakingKeyExpr + " FROM utxo" + utxoSpentJoin + " WHERE s.slot > ?"
 )
 
 // newMigratedSQLiteStore opens a SQLite store carrying the real migrated
@@ -624,7 +625,7 @@ func seedRollbackUtxos(
 	require.NoError(tb, err)
 	ids := testutil.NewTransactionIDs(tb, tx)
 	stmt, err := tx.Prepare(
-		"INSERT INTO utxo (tx_id, output_idx, staking_key, credential_tag, " +
+		"INSERT INTO utxo (tx_id, output_idx, staking_key_id, credential_tag, " +
 			"added_slot, amount) VALUES (?, ?, ?, ?, ?, ?)",
 	)
 	require.NoError(tb, err)
@@ -656,7 +657,7 @@ func seedRollbackUtxos(
 		result, err := stmt.Exec(
 			ids.ID(txID),
 			i%4,
-			key,
+			testutil.CredentialID(tb, tx, key),
 			int64(cred%2),
 			addedSlot,
 			"1000000",
@@ -845,7 +846,7 @@ func TestRollbackStakeRefsDedupeMatchesSQLDistinct(t *testing.T) {
 	require.NoError(t, err)
 	ids := testutil.NewTransactionIDs(t, tx)
 	stmt, err := tx.Prepare(
-		"INSERT INTO utxo (tx_id, output_idx, staking_key, credential_tag, " +
+		"INSERT INTO utxo (tx_id, output_idx, staking_key_id, credential_tag, " +
 			"added_slot, amount) VALUES (?, ?, ?, ?, ?, ?)",
 	)
 	require.NoError(t, err)
@@ -853,7 +854,7 @@ func TestRollbackStakeRefsDedupeMatchesSQLDistinct(t *testing.T) {
 		result, err := stmt.Exec(
 			ids.ID([]byte{byte(i)}),
 			0,
-			row.stakingKey,
+			testutil.CredentialID(t, tx, row.stakingKey),
 			row.credentialTag,
 			row.addedSlot,
 			"1000000",
@@ -1219,7 +1220,8 @@ func legacyUtxoStakeRefsQuery(
 	liveOnly bool,
 ) (string, []any) {
 	predicate, args := sqliteOrOfRefs(ids)
-	query := "SELECT DISTINCT credential_tag, staking_key FROM utxo WHERE (" +
+	query := "SELECT DISTINCT credential_tag, " + utxoStakingKeyExpr +
+		" FROM utxo WHERE (" +
 		predicate + ")"
 	if liveOnly {
 		query += " AND " + liveUtxo
@@ -1255,7 +1257,7 @@ func seedStakeRefLookupUtxos(
 	require.NoError(tb, err)
 	ids := testutil.NewTransactionIDs(tb, tx)
 	stmt, err := tx.Prepare(
-		"INSERT INTO utxo (tx_id, output_idx, staking_key, credential_tag, " +
+		"INSERT INTO utxo (tx_id, output_idx, staking_key_id, credential_tag, " +
 			"added_slot, amount) VALUES (?, ?, ?, ?, ?, ?)",
 	)
 	require.NoError(tb, err)
@@ -1279,7 +1281,7 @@ func seedStakeRefLookupUtxos(
 		result, err := stmt.Exec(
 			ids.ID(txID),
 			i%4,
-			key,
+			testutil.CredentialID(tb, tx, key),
 			int64(cred%2),
 			int64(i),
 			"1000000",

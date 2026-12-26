@@ -17,6 +17,7 @@
 package mysql
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"os"
@@ -83,6 +84,24 @@ func TestBackupToRestoreFromIntegration(t *testing.T) {
 	require.NoError(t, srcStore.SetSyncState("backup_probe", "4242", txn))
 	require.NoError(t, txn.Commit())
 
+	// An output address is held in the address dictionary, whose MySQL
+	// form carries a hash column beside the address; the dump must restore.
+	raw, err := sql.Open("mysql", srcDSN)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = raw.Close() })
+	_, err = raw.Exec(
+		"INSERT INTO `transaction` (id, hash) VALUES (1, ?)",
+		bytes.Repeat([]byte{0x01}, 32),
+	)
+	require.NoError(t, err)
+	_, err = raw.Exec(
+		"INSERT INTO utxo (id, tx_id, output_idx, added_slot, amount) " +
+			"VALUES (1, 1, 0, 1, '1')",
+	)
+	require.NoError(t, err)
+	address := bytes.Repeat([]byte{0x61}, 57)
+	require.NoError(t, srcStore.SetUtxoAddress(1, address, nil))
+
 	dumpPath := filepath.Join(t.TempDir(), "backup.sql")
 	require.NoError(t, srcStore.BackupTo(context.Background(), dumpPath))
 	require.FileExists(t, dumpPath)
@@ -102,6 +121,9 @@ func TestBackupToRestoreFromIntegration(t *testing.T) {
 	restoredTimestamp, err := dstStore.GetSyncState("backup_probe", nil)
 	require.NoError(t, err)
 	require.Equal(t, "4242", restoredTimestamp)
+	restoredAddresses, err := dstStore.GetUtxoAddresses([]uint{1}, nil)
+	require.NoError(t, err)
+	require.Equal(t, address, restoredAddresses[1])
 }
 
 // TestBackupRejectsExistingDestinationIntegration validates that a second

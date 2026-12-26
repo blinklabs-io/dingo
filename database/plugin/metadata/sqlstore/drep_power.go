@@ -192,7 +192,8 @@ func collectorOf(ctx context.Context) *drepPowerCollector {
 // would otherwise leave rows whose power differences were dropped. A savepoint
 // restores every write fn and the flush made when either fails. A read inside
 // fn can write the batch accumulator's queued rows through the read barrier,
-// so its in-memory state is restored with the savepoint, as sqlTxn.RollbackTo
+// so its in-memory state is restored with the savepoint, and the asset
+// identity ids the transaction resolved are dropped, as sqlTxn.RollbackTo
 // does.
 //
 // db must belong to a transaction: PostgreSQL and MySQL reject a savepoint
@@ -223,6 +224,11 @@ func (s drepPowerOps) withDRepPowerBatch(
 			err = errors.Join(err, rollbackErr)
 			if rollbackErr == nil && accumulator != nil {
 				accumulator.restore(before)
+			}
+			// The rollback may have undone identity inserts the flushed
+			// rows resolved, as sqlTxn.RollbackTo may.
+			if tx, ok := unwrapQueryer(db).(*sql.Tx); ok && s.store != nil {
+				s.store.assetIDs.discard(tx)
 			}
 		}
 		_, releaseErr := db.ExecContext(ctx, "RELEASE SAVEPOINT "+savepoint)

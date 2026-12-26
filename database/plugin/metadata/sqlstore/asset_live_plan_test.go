@@ -54,9 +54,9 @@ WITH RECURSIVE n(i) AS (
     SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < %d
 )
 INSERT INTO utxo
-    (id, tx_id, output_idx, credential_tag, staking_key,
+    (id, tx_id, output_idx, credential_tag, staking_key_id,
      added_slot, amount)
-SELECT i, i, 0, 0, randomblob(28), 1, '1'
+SELECT i, i, 0, 0, i, 1, '1'
 FROM n`, assetPlanUtxos))
 	exec(fmt.Sprintf(`
 WITH RECURSIVE n(i) AS (
@@ -67,7 +67,13 @@ INSERT INTO utxo_spend (utxo_id, slot) SELECT i, i FROM n`, assetPlanUtxos))
 WITH RECURSIVE n(i) AS (
     SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < %d
 )
-INSERT INTO utxo_address (utxo_id, address) SELECT i, randomblob(57) FROM n`,
+INSERT INTO address (id, address) SELECT i, randomblob(57) FROM n`,
+		assetPlanUtxos))
+	exec(fmt.Sprintf(`
+WITH RECURSIVE n(i) AS (
+    SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < %d
+)
+INSERT INTO utxo_address (utxo_id, address_id) SELECT i, i FROM n`,
 		assetPlanUtxos))
 	exec(fmt.Sprintf(`
 WITH RECURSIVE n(i) AS (

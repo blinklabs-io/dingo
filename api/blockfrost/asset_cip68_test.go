@@ -25,6 +25,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger/babbage"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -295,10 +296,7 @@ func TestNodeAdapterAssetFallsBackToCIP25OnInvalidCIP68(t *testing.T) {
 	}
 	insertAdapterTransaction(t, raw, mint)
 	insertCIP25LabelRow(t, raw, mint)
-	_, err := raw.Exec(`
-INSERT INTO asset_mint_burn (tx_hash, policy_id, name, fingerprint, slot, quantity, tx_index)
-VALUES (?, ?, ?, ?, 9, '1', 0)`, mint.Hash, policy, user, []byte("fp"))
-	require.NoError(t, err)
+	testutil.InsertAssetMintBurn(t, raw, mint.Hash, policy, user, 9, 0, "1")
 
 	holder, _, _ := testKeyAddress(t, 0x24, 0x25)
 	seedAddressOutput(

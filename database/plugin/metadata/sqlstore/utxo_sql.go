@@ -228,7 +228,7 @@ RETURNING id`
 	utxoAmountByOutputHead = "-- name: GetUtxoAmountByOutput :one\nSELECT amount FROM utxo WHERE "
 
 	spendScriptHashHead = `-- name: GetSpendScriptHashByOutput :one
-SELECT payment_key, payment_script FROM utxo
+SELECT ` + utxoPaymentKeyExpr + `, payment_script FROM utxo
 WHERE `
 
 	countUtxoByRefHead = `
@@ -259,7 +259,7 @@ WHERE utxo_id = (SELECT id FROM utxo WHERE `
 
 	utxoInsertColumns = `
     tx_id, output_idx, collateral_return_for_tx_id,
-    payment_key, staking_key, credential_tag, datum_hash, amount,
+    payment_key_id, staking_key_id, credential_tag, datum_id, amount,
     payment_script, added_slot, created_slot,
     created_block_index, cbor_offset`
 
@@ -451,8 +451,9 @@ func joinN(n int, sep, item string) string {
 // references the batch names.
 func utxoSpendLookupQuery(n int, sqlite bool) string {
 	return "-- name: GetUtxoSpendLookup :many\n" +
-		"SELECT t.hash, u.output_idx, u.id, u.credential_tag, u.staking_key, " +
-		"u.amount, s.spender_tx_id, s.utxo_id, s.slot, u.payment_key, u.payment_script" +
+		"SELECT t.hash, u.output_idx, u.id, u.credential_tag, " +
+		uStakingKeyExpr + ", u.amount, s.spender_tx_id, s.utxo_id, s.slot, " +
+		uPaymentKeyExpr + ", u.payment_script" +
 		utxoRowByHashJoin(sqlite) + bindPlaceholders(n) + ")"
 }
 
@@ -463,7 +464,7 @@ func utxoSpendLookupQuery(n int, sqlite bool) string {
 func utxoStakeRefsByTxIDQuery(n int, sqlite bool) string {
 	return "-- name: GetUtxoStakeRefsByTxIDs :many\n" +
 		"SELECT t.hash, u.output_idx, s.utxo_id, u.credential_tag, " +
-		"u.staking_key" + utxoRowByHashJoin(sqlite) + bindPlaceholders(n) + ")"
+		uStakingKeyExpr + utxoRowByHashJoin(sqlite) + bindPlaceholders(n) + ")"
 }
 
 // utxoDeletionRowsQuery is the lookup of every output row of the
@@ -476,7 +477,7 @@ func utxoDeletionRowsQuery(n int, lockRows, sqlite bool) string {
 	}
 	query := "-- name: " + name + " :many\n" +
 		"SELECT u.id, t.hash, u.output_idx, s.utxo_id, " +
-		"u.credential_tag, u.staking_key" +
+		"u.credential_tag, " + uStakingKeyExpr +
 		utxoRowByHashJoin(sqlite) + bindPlaceholders(n) + ")"
 	if lockRows {
 		query += " ORDER BY u.id FOR UPDATE OF u"

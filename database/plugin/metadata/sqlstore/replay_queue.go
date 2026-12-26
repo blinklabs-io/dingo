@@ -312,11 +312,23 @@ func (s *Store) stageReplayOutputs(
 		payments: make(map[overlayKey]replayPaymentCredential, len(utxos)),
 	}
 	inserted := make([]bool, len(utxos))
+	allParams := make([]utxoInsertParams, len(utxos))
+	paramRefs := make([]*utxoInsertParams, len(utxos))
 	for i, utxo := range utxos {
 		params, err := createUtxoParams(utxo)
 		if err != nil {
 			return nil, err
 		}
+		allParams[i] = params
+		paramRefs[i] = &allParams[i]
+	}
+	// The dictionary ids are resolved in the batch's transaction, so a
+	// rollback leaves none behind.
+	if err := s.resolveUtxoParams(ctx, db, paramRefs); err != nil {
+		return nil, err
+	}
+	for i, utxo := range utxos {
+		params := allParams[i]
 		staged.rows = append(
 			staged.rows, append([]any{ids[i]}, params.args()...),
 		)

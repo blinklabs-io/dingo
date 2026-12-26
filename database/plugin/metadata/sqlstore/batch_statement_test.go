@@ -85,10 +85,10 @@ func seedLiveOutput(t *testing.T, store *Store, seed byte) []byte {
 	hash := bytes.Repeat([]byte{seed}, 32)
 	_, err := store.writeDB.Exec(
 		`INSERT INTO utxo (tx_id, output_idx, credential_tag, added_slot, amount,
-    payment_key, payment_script)
+    payment_key_id, payment_script)
 VALUES (?, 0, 0, 1, '1000000', ?, FALSE)`,
 		testutilTransactionID(t, store, hash),
-		bytes.Repeat([]byte{seed}, 28),
+		fixtureCredentialID(t, store, bytes.Repeat([]byte{seed}, 28)),
 	)
 	require.NoError(t, err)
 	return hash
@@ -213,9 +213,11 @@ func TestBatchSpendsAreVisibleInsideTheBatch(t *testing.T) {
 func addressTransactionRows(t *testing.T, store *Store) []string {
 	t.Helper()
 	rows, err := store.writeDB.Query(`
-SELECT a.payment_key, a.payment_script, a.staking_key, a.credential_tag,
+SELECT pc.hash, a.payment_script, sc.hash, a.credential_tag,
     t.hash, a.slot, a.tx_index
-FROM address_transaction a JOIN "transaction" t ON t.id = a.transaction_id`)
+FROM address_transaction a JOIN "transaction" t ON t.id = a.transaction_id
+LEFT JOIN credential pc ON pc.id = a.payment_key_id
+LEFT JOIN credential sc ON sc.id = a.staking_key_id`)
 	require.NoError(t, err)
 	defer rows.Close()
 	var out []string
@@ -515,10 +517,10 @@ func TestReplayBatchRestampsAStoredTransaction(t *testing.T) {
 	require.NoError(t, store.SetTransaction(tx, stale, 7, nil, false, nil, 0))
 	_, err := store.writeDB.Exec(`
 INSERT INTO utxo (tx_id, output_idx, credential_tag, added_slot, amount,
-    payment_key, payment_script, created_slot, created_block_index)
+    payment_key_id, payment_script, created_slot, created_block_index)
 VALUES (?, 1, 0, 400, '1000000', ?, FALSE, 400, 7)`,
 		testutilTransactionID(t, store, tx.Hash().Bytes()),
-		bytes.Repeat([]byte{0x93}, 28),
+		fixtureCredentialID(t, store, bytes.Repeat([]byte{0x93}, 28)),
 	)
 	require.NoError(t, err)
 

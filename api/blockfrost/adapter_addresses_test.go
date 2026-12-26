@@ -57,6 +57,31 @@ func testKeyAddress(
 	return addr, payment, staking
 }
 
+// seedUtxoAddress stores the rendered address of a transaction's first output
+// as an API-mode writer does: once in the address dictionary, named by id from
+// the output's utxo_address row, which carries the output's page position as
+// the writers store it.
+func seedUtxoAddress(t *testing.T, raw *sql.DB, txID uint, address []byte) {
+	t.Helper()
+	_, err := raw.Exec(
+		`INSERT INTO address (address) VALUES (?)
+ON CONFLICT (address) DO NOTHING`, address,
+	)
+	require.NoError(t, err)
+	_, err = raw.Exec(
+		`INSERT INTO utxo_address
+    (utxo_id, address_id, tx_id, output_idx, slot, block_index)
+SELECT u.id, a.id, u.tx_id, u.output_idx,
+    COALESCE(ap.slot, u.added_slot), COALESCE(ap.block_index, 0)
+FROM utxo u
+JOIN address a ON a.address = ?
+LEFT JOIN applied_transaction ap ON ap.tx_id = u.tx_id
+WHERE u.tx_id = ? AND u.output_idx = 0`,
+		address, txID,
+	)
+	require.NoError(t, err)
+}
+
 // seedAddressOutput stores one output of a transaction, its output CBOR, and
 // optionally marks it spent by another transaction.
 func seedAddressOutput(
@@ -90,16 +115,7 @@ func seedAddressOutput(
 	}
 	insertAdapterTransaction(t, raw, tx)
 	storePointerOutputCbor(t, db, txHash, 0, addr, amount)
-	// An API-mode writer stores the rendered address with the output.
-	var utxoID uint
-	err := raw.QueryRow(
-		"SELECT id FROM utxo WHERE tx_id = ? AND output_idx = 0",
-		tx.ID,
-	).Scan(&utxoID)
-	require.NoError(t, err)
-	require.NoError(t, db.Metadata().SetUtxoAddress(
-		utxoID, []byte(addr.String()), nil,
-	))
+	seedUtxoAddress(t, raw, tx.ID, []byte(addr.String()))
 	if spentBy != nil {
 		_, err := raw.Exec(
 			`INSERT INTO utxo_spend (utxo_id, spender_tx_id, slot) SELECT id, (SELECT id FROM "transaction" WHERE hash = ?), ? FROM utxo WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?)`,
@@ -129,11 +145,12 @@ func linkAddressTransaction(
 	t.Helper()
 	_, err := raw.Exec(`
 INSERT INTO address_transaction (
-    payment_key, payment_script, staking_key, credential_tag,
+    payment_key_id, payment_script, staking_key_id, credential_tag,
     transaction_id, slot, tx_index
 ) VALUES (?, ?, ?, 0, ?, ?, 0)`,
-		addr.PaymentKeyHash().Bytes(), models.PaymentScriptFromAddress(addr),
-		stakingKeyOf(addr), transactionID, slot,
+		testutil.CredentialID(t, raw, addr.PaymentKeyHash().Bytes()),
+		models.PaymentScriptFromAddress(addr),
+		testutil.CredentialID(t, raw, stakingKeyOf(addr)), transactionID, slot,
 	)
 	require.NoError(t, err)
 }
@@ -387,10 +404,7 @@ func TestNodeAdapterAddressExtended(t *testing.T) {
 	}
 	insertAdapterTransaction(t, raw, mint)
 	insertCIP25LabelRow(t, raw, mint)
-	_, err = raw.Exec(`
-INSERT INTO asset_mint_burn (tx_hash, policy_id, name, fingerprint, slot, quantity, tx_index)
-VALUES (?, ?, ?, ?, 5, '1', 0)`, mint.Hash, policy, nft, []byte("fp"))
-	require.NoError(t, err)
+	testutil.InsertAssetMintBurn(t, raw, mint.Hash, policy, nft, 5, 0, "1")
 
 	_, err = db.Metadata().UpsertTokenRegistryEntries(
 		t.Context(),
@@ -780,7 +794,7 @@ func seedSiblingOutputs(
 	require.NoError(t, err)
 	txIDs := testutil.NewTransactionIDs(t, tx)
 	stmt, err := tx.Prepare(`
-INSERT INTO utxo (tx_id, payment_key, staking_key, credential_tag,
+INSERT INTO utxo (tx_id, payment_key_id, staking_key_id, credential_tag,
     added_slot, amount, output_idx, payment_script)
 VALUES (?, ?, ?, 0, ?, '1000000', 0, ?)`)
 	require.NoError(t, err)
@@ -792,8 +806,8 @@ VALUES (?, ?, ?, 0, ?, '1000000', 0, ?)`)
 		ids[i] = id
 		_, err = stmt.Exec(
 			txIDs.ID(id),
-			sibling.PaymentKeyHash().Bytes(),
-			stakingKeyOf(sibling),
+			testutil.CredentialID(t, tx, sibling.PaymentKeyHash().Bytes()),
+			testutil.CredentialID(t, tx, stakingKeyOf(sibling)),
 			uint64(i)+1,
 			models.PaymentScriptFromAddress(sibling),
 		)

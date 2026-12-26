@@ -35,10 +35,10 @@ func testHistoryAssetPathsAgree(t *testing.T, store *Store) {
 		)
 		_, err := store.writeDB.Exec(store.dialect.Rebind(
 			"INSERT INTO utxo (tx_id, output_idx, credential_tag, "+
-				"staking_key, added_slot, created_slot, "+
+				"staking_key_id, added_slot, created_slot, "+
 				"created_block_index, amount, payment_script) "+
 				"VALUES (?, 0, 0, ?, ?, ?, 0, '1', FALSE)",
-		), producer, []byte{9}, slot, slot)
+		), producer, fixtureCredentialID(t, store, []byte{9}), slot, slot)
 		require.NoError(t, err)
 		var id int64
 		require.NoError(t, store.writeDB.QueryRow(store.dialect.Rebind(

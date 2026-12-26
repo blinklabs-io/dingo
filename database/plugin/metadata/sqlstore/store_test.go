@@ -234,7 +234,7 @@ func TestCreateUtxoBindsEmptyNullableHashesAsSQLNull(t *testing.T) {
 	require.NoError(t, store.CreateUtxo(nil, utxo))
 	var datumHash, paymentKey, stakingKey any
 	require.NoError(t, store.writeDB.QueryRow(
-		"SELECT datum_hash, payment_key, staking_key FROM utxo WHERE id = ?",
+		"SELECT datum_id, payment_key_id, staking_key_id FROM utxo WHERE id = ?",
 		utxo.ID,
 	).Scan(&datumHash, &paymentKey, &stakingKey))
 	require.Nil(t, datumHash)

@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/types"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/stretchr/testify/require"
 )
@@ -178,9 +179,10 @@ func TestGetTransactionWithAddressesFillsCollateral(t *testing.T) {
 	require.NoError(t, err)
 	_, err = raw.Exec(`
 INSERT INTO utxo (
-    tx_id, collateral_return_for_tx_id, payment_key, added_slot, amount,
+    tx_id, collateral_return_for_tx_id, payment_key_id, added_slot, amount,
     output_idx, payment_script
-) VALUES (7, 7, ?, 7, '1000000', 1, FALSE)`, payment)
+) VALUES (7, 7, ?, 7, '1000000', 1, FALSE)`,
+		testutil.CredentialID(t, raw, payment))
 	require.NoError(t, err)
 	indexUtxoAddress(t, raw, 7, 1, pointer)
 
@@ -206,10 +208,10 @@ func indexUtxoAddress(
 	addr lcommon.Address,
 ) {
 	t.Helper()
-	_, err := raw.Exec(
-		`INSERT INTO utxo_address (utxo_id, address)
-SELECT id, ? FROM utxo WHERE tx_id = ? AND output_idx = ?`,
-		[]byte(addr.String()), producer, outputIdx,
-	)
-	require.NoError(t, err)
+	var utxoID int64
+	require.NoError(t, raw.QueryRow(
+		`SELECT id FROM utxo WHERE tx_id = ? AND output_idx = ?`,
+		producer, outputIdx,
+	).Scan(&utxoID))
+	testutil.InsertUtxoAddress(t, raw, utxoID, []byte(addr.String()))
 }

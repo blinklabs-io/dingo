@@ -43,7 +43,7 @@ func seedSkewedUtxos(tb testing.TB, store *Store, n int) {
 	require.NoError(tb, err)
 	ids := testutil.NewTransactionIDs(tb, tx)
 	stmt, err := tx.Prepare(
-		"INSERT INTO utxo (tx_id, output_idx, staking_key, credential_tag, " +
+		"INSERT INTO utxo (tx_id, output_idx, staking_key_id, credential_tag, " +
 			"added_slot, amount, payment_script) VALUES (?, ?, ?, ?, ?, ?, ?)",
 	)
 	require.NoError(tb, err)
@@ -54,7 +54,8 @@ func seedSkewedUtxos(tb testing.TB, store *Store, n int) {
 	require.NoError(tb, err)
 	for i := range n {
 		result, err := stmt.Exec(
-			ids.ID(skewedUtxoTxID(i)), i%4, make([]byte, 28), int64(i%2),
+			ids.ID(skewedUtxoTxID(i)), i%4,
+			testutil.CredentialID(tb, tx, make([]byte, 28)), int64(i%2),
 			int64(i), "1000000", i%2,
 		)
 		require.NoError(tb, err)

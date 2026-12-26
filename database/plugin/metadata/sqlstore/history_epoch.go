@@ -136,7 +136,7 @@ func (s *Store) GetBlockHashesInSlotRange(
 
 // poolBlocksJoin narrows block_nonce to the blocks a pool forged.
 const poolBlocksJoin = "JOIN pool_opcert_sequence pos " +
-	"ON pos.slot = bn.slot AND pos.pool_key_hash = ?"
+	"ON pos.slot = bn.slot AND pos.pool_key_id = " + credentialIDSubquery
 
 func (s *Store) GetPoolBlockHashesInSlotRange(
 	poolKeyHash []byte,
@@ -208,7 +208,7 @@ func blockHashesInSlotRangeQueries(
 		" WHERE " + slotColumn + " >= ? AND " + slotColumn + " <= ?"
 	return "SELECT COUNT(*)" + from,
 		"SELECT bn.hash" + from + " ORDER BY " + slotColumn + " " + dir +
-			", bn.id " + dir
+			", bn.ordinal " + dir
 }
 
 func (s *Store) blockHashesInSlotRange(

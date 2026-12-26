@@ -57,7 +57,6 @@ type AssetHolder struct {
 // full mint/burn history so the Blockfrost API can derive an asset's
 // initial_mint_tx_hash (earliest event) and mint_or_burn_count (row count).
 type AssetMintBurn struct {
-	ID          uint
 	TxHash      []byte
 	PolicyId    []byte
 	Name        []byte
@@ -75,7 +74,9 @@ type MintedAsset struct {
 
 // ConvertMintToAssetMintBurnModels converts a transaction's mint field into a
 // slice of AssetMintBurn models, one per (policy, asset name) pair with a
-// non-zero net quantity. Returns nil when there is nothing minted or burned.
+// non-zero net quantity. Fingerprint is left empty: it derives from the policy
+// and name and is computed where the history is read. Returns nil when there
+// is nothing minted or burned.
 func ConvertMintToAssetMintBurnModels(
 	mint *lcommon.MultiAsset[lcommon.MultiAssetTypeMint],
 	txHash []byte,
@@ -93,21 +94,16 @@ func ConvertMintToAssetMintBurnModels(
 			if amount == nil || amount.Sign() == 0 {
 				continue
 			}
-			fingerprint := lcommon.NewAssetFingerprint(
-				policyIdBytes,
-				assetNameBytes,
-			)
 			rows = append(rows, AssetMintBurn{
 				TxHash:   append([]byte(nil), txHash...),
 				PolicyId: policyIdBytes,
 				// Copying onto a nil slice would turn the empty asset name
 				// into nil, which a driver binds as NULL: the row would
 				// escape its unique key and every name = ? lookup.
-				Name:        append([]byte{}, assetNameBytes...),
-				Fingerprint: []byte(fingerprint.String()),
-				Slot:        slot,
-				Quantity:    amount.String(),
-				TxIndex:     txIndex,
+				Name:     append([]byte{}, assetNameBytes...),
+				Slot:     slot,
+				Quantity: amount.String(),
+				TxIndex:  txIndex,
 			})
 		}
 	}

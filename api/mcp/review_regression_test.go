@@ -162,10 +162,10 @@ func TestReviewAssetSupplyAndLiveRows(t *testing.T) {
 			t, db, int64(i+1), bytes.Repeat([]byte{byte(i + 1)}, 32),
 		)
 		_, err := db.Exec(
-			"INSERT INTO utxo(id,tx_id,output_idx,payment_key,added_slot) VALUES (?,?,0,?,100)",
+			"INSERT INTO utxo(id,tx_id,output_idx,payment_key_id,added_slot) VALUES (?,?,0,?,100)",
 			i+1,
 			txID,
-			policy,
+			testutil.CredentialID(t, db, policy),
 		)
 		require.NoError(t, err)
 		if spendSlot != 0 {
@@ -505,7 +505,7 @@ func TestReviewPolicyOnlyPagination(t *testing.T) {
 	db := newSchemaDB(t)
 	_, err := db.Exec(
 		`INSERT INTO "transaction"(id,hash) VALUES(1,zeroblob(32));
- INSERT INTO utxo(id,tx_id,output_idx,payment_key,amount) VALUES(1,1,0,zeroblob(28),'1');`,
+ INSERT INTO utxo(id,tx_id,output_idx,payment_key_id,amount) VALUES(1,1,0,NULL,'1');`,
 	)
 	require.NoError(t, err)
 	policy := make([]byte, 28)

@@ -575,10 +575,6 @@ INSERT INTO utxo (tx_id, added_slot, amount, output_idx, payment_script)
 VALUES (?, 1, '1', 0, FALSE)`)
 	require.NoError(t, err)
 	defer utxoStmt.Close()
-	addressStmt, err := txn.Prepare(`
-INSERT INTO utxo_address (utxo_id, address) VALUES (?, ?)`)
-	require.NoError(t, err)
-	defer addressStmt.Close()
 	for i := range addresses {
 		txID := make([]byte, 32)
 		binary.BigEndian.PutUint64(txID[24:], uint64(i+1))
@@ -586,8 +582,7 @@ INSERT INTO utxo_address (utxo_id, address) VALUES (?, ?)`)
 		require.NoError(t, err)
 		utxoID, err := result.LastInsertId()
 		require.NoError(t, err)
-		_, err = addressStmt.Exec(utxoID, []byte(addresses[i]))
-		require.NoError(t, err)
+		testutil.InsertUtxoAddress(t, txn, utxoID, []byte(addresses[i]))
 		testutil.InsertAssetHolding(
 			t, txn, utxoID, policyID, assetName, amounts[i],
 		)
@@ -1014,16 +1009,16 @@ func insertAdapterUtxo(
 	}
 	result, err := raw.Exec(`
 INSERT INTO utxo (
-    tx_id, collateral_return_for_tx_id, payment_key,
-    staking_key, credential_tag, added_slot, amount, output_idx,
+    tx_id, collateral_return_for_tx_id, payment_key_id,
+    staking_key_id, credential_tag, added_slot, amount, output_idx,
     payment_script, created_slot, created_block_index
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?,
     COALESCE((SELECT slot FROM applied_transaction WHERE tx_id = ?), ?),
     COALESCE((SELECT block_index FROM applied_transaction WHERE tx_id = ?), 0))`,
 		producer,
 		utxo.CollateralReturnForTxID,
-		utxo.PaymentKey,
-		utxo.StakingKey,
+		testutil.CredentialID(t, raw, utxo.PaymentKey),
+		testutil.CredentialID(t, raw, utxo.StakingKey),
 		utxo.CredentialTag,
 		utxo.AddedSlot,
 		strconv.FormatUint(uint64(utxo.Amount), 10),
@@ -1044,14 +1039,7 @@ INSERT INTO utxo (
 		require.NoError(t, err)
 	}
 	if len(utxo.Address) > 0 {
-		// Writers copy the producing transaction onto the row.
-		_, err = raw.Exec(`
-INSERT INTO utxo_address (utxo_id, address, tx_id)
-SELECT id, ?, tx_id FROM utxo WHERE id = ?`,
-			utxo.Address,
-			utxoID,
-		)
-		require.NoError(t, err)
+		testutil.InsertUtxoAddress(t, raw, utxoID, utxo.Address)
 	}
 	for i := range utxo.Assets {
 		asset := &utxo.Assets[i]
@@ -1631,18 +1619,13 @@ func TestAddressTransactionsApplyResolvedBoundsToCountAndPage(t *testing.T) {
 		}
 		insertAdapterTransaction(t, raw, tx)
 		storePointerOutputCbor(t, db, block.txHash, 0, addr, 1_000_000)
-		// An API-mode writer stores the rendered address and the producing
-		// transaction with the output.
+		seedUtxoAddress(t, raw, tx.ID, []byte(addr.String()))
 		_, err := raw.Exec(`
-INSERT INTO utxo_address (utxo_id, address, tx_id)
-SELECT id, ?, tx_id FROM utxo WHERE tx_id = ? AND output_idx = 0`,
-			[]byte(addr.String()), tx.ID)
-		require.NoError(t, err)
-		_, err = raw.Exec(`
 INSERT INTO address_transaction (
-    payment_key, payment_script, staking_key, credential_tag,
+    payment_key_id, payment_script, staking_key_id, credential_tag,
     transaction_id, slot, tx_index
-) VALUES (?, FALSE, NULL, 0, ?, ?, 0)`, payment, tx.ID, block.slot)
+) VALUES (?, FALSE, NULL, 0, ?, ?, 0)`,
+			testutil.CredentialID(t, raw, payment), tx.ID, block.slot)
 		require.NoError(t, err)
 		if i == len(blocks)-1 {
 			setIndexerTip(t, adapter, ochainsync.Tip{

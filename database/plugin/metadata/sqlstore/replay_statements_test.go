@@ -112,7 +112,7 @@ FROM ` + table + ` e
 JOIN utxo u ON u.id = e.utxo_id
 JOIN "transaction" p ON p.id = u.tx_id
 JOIN "transaction" n ON n.id = e.tx_id
-ORDER BY e.rowid`)
+ORDER BY e.tx_id, e.utxo_id`)
 		require.NoError(t, err)
 		for rows.Next() {
 			var row string

@@ -25,6 +25,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/labelcodec"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/stretchr/testify/assert"
@@ -294,10 +295,7 @@ func TestNodeAdapterAssetReadsLatestCIP25Mint(t *testing.T) {
 		if metadata != nil {
 			insertCIP25LabelRow(t, raw, tx)
 		}
-		_, err := raw.Exec(`
-INSERT INTO asset_mint_burn (tx_hash, policy_id, name, fingerprint, slot, quantity, tx_index)
-VALUES (?, ?, ?, ?, ?, ?, 0)`, tx.Hash, policy, name, []byte("fp"), slot, quantity)
-		require.NoError(t, err)
+		testutil.InsertAssetMintBurn(t, raw, tx.Hash, policy, name, slot, 0, quantity)
 	}
 	mintEvent(0x31, 5, label721(map[string]any{"nft": named("Old")}), nft, "1")
 	mintEvent(0x32, 7, label721(map[string]any{"nft": named("New")}), nft, "1")
@@ -391,10 +389,7 @@ func TestNodeAdapterAssetReadsCIP25LabelWithoutJSON(t *testing.T) {
 	insertAdapterTransaction(t, raw, tx)
 	insertCIP25LabelRow(t, raw, tx)
 	for _, name := range [][]byte{nft, bad} {
-		_, err := raw.Exec(`
-INSERT INTO asset_mint_burn (tx_hash, policy_id, name, fingerprint, slot, quantity, tx_index)
-VALUES (?, ?, ?, ?, ?, ?, 0)`, tx.Hash, policy, name, []byte("fp"), tx.Slot, "1")
-		require.NoError(t, err)
+		testutil.InsertAssetMintBurn(t, raw, tx.Hash, policy, name, tx.Slot, 0, "1")
 	}
 	holder, _, _ := testKeyAddress(t, 0x7d, 0x7e)
 	seedAddressOutput(

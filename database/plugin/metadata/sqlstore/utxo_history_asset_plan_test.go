@@ -43,9 +43,9 @@ WITH RECURSIVE n(i) AS (
     SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < %d
 )
 INSERT INTO utxo
-    (id, tx_id, output_idx, credential_tag, staking_key, added_slot,
+    (id, tx_id, output_idx, credential_tag, staking_key_id, added_slot,
      created_slot, created_block_index, amount)
-SELECT i, i, 0, 0, randomblob(28), i, i, 0, '1' FROM n`, n),
+SELECT i, i, 0, 0, i, i, i, 0, '1' FROM n`, n),
 		fmt.Sprintf(`
 WITH RECURSIVE n(i) AS (
     SELECT 5 UNION ALL SELECT i + 5 FROM n WHERE i + 5 <= %d

@@ -89,7 +89,7 @@ VALUES (?, ?, ?, ?, TRUE)`), id, block, 10+i, i)
 		want = append(want, fmt.Sprintf("%d/%X/%d", id, block, i))
 	}
 
-	registry := append([]migrations.Migration(nil), e.registry...)
+	registry := append([]migrations.Migration(nil), e.registry[:index+1]...)
 	registry[index].BatchSize = 5
 	e.run(t, registry)
 	require.Equal(t, want, engineBlockIdentityRows(t, e))
@@ -121,6 +121,8 @@ INSERT INTO block_identity (hash) VALUES (?)`), blockIdentityHash(0xa1))
 
 	// A crash before the migration completes replays every phase against a
 	// table whose block_hash column and index are already gone.
+	// A crash leaves every later migration unapplied, and the runner refuses
+	// to resume one whose successor is complete, so the registry ends here.
 	_, err = e.db.Exec(e.query(`
 UPDATE schema_migrations SET phase = 'expand', dirty = ?, completed_at = NULL
 WHERE version = ?`), true, blockIdentityVersion)

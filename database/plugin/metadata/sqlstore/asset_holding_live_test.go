@@ -56,8 +56,11 @@ func newChurnedAssetStore(t *testing.T, analyze bool) *Store {
 		fmt.Sprintf(`INSERT INTO utxo_spend (utxo_id, slot)
 SELECT id, %d + id FROM utxo WHERE id %% %d <> 0`,
 			churnedAssetOutputs, churnedAssetLiveEvery),
-		`INSERT INTO utxo_address (utxo_id, address)
-SELECT id, CAST(printf('addr%d', id % 3) AS BLOB) FROM utxo`,
+		`INSERT INTO address (address) VALUES (CAST('addr0' AS BLOB)),
+    (CAST('addr1' AS BLOB)), (CAST('addr2' AS BLOB))`,
+		`INSERT INTO utxo_address (utxo_id, address_id)
+SELECT u.id, a.id FROM utxo u
+JOIN address a ON a.address = CAST(printf('addr%d', u.id % 3) AS BLOB)`,
 		`INSERT INTO asset_identity (id, policy_id, name)
 VALUES (1, x'` + hex.EncodeToString(churnedAssetPolicy) + `', x'` +
 			hex.EncodeToString(churnedAssetName) + `'),

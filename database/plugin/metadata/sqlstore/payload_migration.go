@@ -273,7 +273,8 @@ JOIN applied_transaction a ON a.tx_id = p.transaction_id
 WHERE p.data = ?`, true},
 		{`SELECT DISTINCT a.slot FROM utxo u
 JOIN applied_transaction a ON a.tx_id = u.tx_id
-WHERE u.datum_hash = ?`, false},
+JOIN datum d ON d.id = u.datum_id
+WHERE d.hash = ?`, false},
 	},
 	"script": {
 		{`SELECT DISTINCT a.slot FROM witness_scripts w
@@ -430,8 +431,9 @@ type unresolvedOrphan struct {
 // those a transaction still carries somewhere the store keeps no row for, such
 // as a script in auxiliary data; each is re-pointed to the first such block, as
 // for any other carrier. The rest are deleted when the scan read every
-// canonical block, since no canonical transaction carries them; when it could
-// not read an expired block, which might carry them, they are kept as an
+// canonical block, since no canonical transaction carries them, except that a
+// datum row an output names by id reverts to unrevealed; when it could not
+// read an expired block, which might carry them, they are kept as an
 // expired-payload marker naming that block. A source that cannot read
 // transactions finds no carrier.
 func (s *Store) resolveUnindexedCarriers(
@@ -480,6 +482,21 @@ func (s *Store) resolveUnindexedCarriers(
 					continue
 				}
 				if !ok {
+					// An output names its datum by row id, so a row an
+					// output still names reverts to unrevealed instead.
+					named := false
+					if c.table == "datum" {
+						var err error
+						if named, err = datumNamedByOutput(ctx, db, o.row.key); err != nil {
+							return err
+						}
+					}
+					if named {
+						if _, err := db.ExecContext(ctx, update, []byte{}, 0, o.row.key); err != nil {
+							return err
+						}
+						continue
+					}
 					if _, err := db.ExecContext(ctx, remove, o.row.key); err != nil {
 						return err
 					}

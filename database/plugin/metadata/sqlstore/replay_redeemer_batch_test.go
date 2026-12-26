@@ -179,11 +179,15 @@ func TestReplayPaymentReadRollbackAndStoredRepair(t *testing.T) {
 	require.False(t, script)
 	require.NoError(t, store.FlushBatch(acc, txn))
 	repaired := bytes.Repeat([]byte{0x98}, 28)
+	_, err = rawDB(t, store, txn).ExecContext(context.Background(),
+		`INSERT INTO credential (hash) VALUES (?) ON CONFLICT (hash) DO NOTHING`,
+		repaired)
+	require.NoError(t, err)
 	_, err = rawDB(
 		t,
 		store,
 		txn,
-	).ExecContext(context.Background(), `UPDATE utxo SET payment_key = ?, payment_script = true WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?)`, repaired, bytes.Repeat([]byte{1}, 32))
+	).ExecContext(context.Background(), `UPDATE utxo SET payment_key_id = (SELECT id FROM credential WHERE hash = ?), payment_script = true WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?)`, repaired, bytes.Repeat([]byte{1}, 32))
 	require.NoError(t, err)
 	hash, script = read(1)
 	require.True(t, script)

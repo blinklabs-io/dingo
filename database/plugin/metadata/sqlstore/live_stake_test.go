@@ -474,10 +474,19 @@ INSERT INTO "transaction" (hash) VALUES (?) ON CONFLICT (hash) DO NOTHING`,
 	); err != nil {
 		return err
 	}
-	_, err := db.ExecContext(ctx, `
-INSERT INTO utxo (tx_id, output_idx, staking_key, credential_tag, added_slot, amount)
+	ids, err := credentialDictionary.ensure(ctx, db, [][]byte{ref.Key}, 100)
+	if err != nil {
+		return err
+	}
+	_, err = db.ExecContext(
+		ctx,
+		`
+INSERT INTO utxo (tx_id, output_idx, staking_key_id, credential_tag, added_slot, amount)
 VALUES ((SELECT id FROM "transaction" WHERE hash = ?), 0, ?, ?, 1, ?)`,
-		txID, ref.Key, int64(ref.Tag), decimalUint64(types.Uint64(amount)),
+		txID,
+		ids[string(ref.Key)],
+		int64(ref.Tag),
+		decimalUint64(types.Uint64(amount)),
 	)
 	return err
 }
@@ -498,7 +507,9 @@ func markUtxoDeletedTx(
 		`
 INSERT INTO utxo_spend (utxo_id, slot)
 SELECT id, ? FROM utxo
-WHERE credential_tag = ? AND staking_key = ? AND amount = ? AND `+liveUtxo,
+WHERE credential_tag = ? AND staking_key_id = (
+    SELECT id FROM credential WHERE hash = ?)
+  AND amount = ? AND `+liveUtxo,
 		deletedSlot,
 		int64(ref.Tag),
 		ref.Key,
@@ -808,7 +819,9 @@ func legacySumCredentialUtxoStake(
 	return sumUint64Rows(ctx, db, `
 SELECT amount
 FROM utxo
-WHERE credential_tag = ? AND staking_key = ? AND `+liveUtxo,
+WHERE credential_tag = ? AND staking_key_id = (
+    SELECT id FROM credential WHERE hash = ?)
+  AND `+liveUtxo,
 		ref.Tag, ref.Key)
 }
 
@@ -829,7 +842,7 @@ func seedCredentialUtxos(
 	ids := testutil.NewTransactionIDs(tb, tx)
 	require.NoError(tb, err)
 	stmt, err := tx.Prepare(
-		"INSERT INTO utxo (tx_id, output_idx, staking_key, credential_tag, " +
+		"INSERT INTO utxo (tx_id, output_idx, staking_key_id, credential_tag, " +
 			"added_slot, amount) VALUES (?, ?, ?, ?, ?, ?)",
 	)
 	require.NoError(tb, err)
@@ -850,7 +863,7 @@ func seedCredentialUtxos(
 		result, err := stmt.Exec(
 			ids.ID(txID),
 			0,
-			ref.Key,
+			testutil.CredentialID(tb, tx, ref.Key),
 			int64(ref.Tag),
 			int64(1),
 			decimalUint64(types.Uint64(amount)),

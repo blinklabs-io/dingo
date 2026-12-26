@@ -68,7 +68,7 @@ func TestBlockHoldsActivePayloads(t *testing.T) {
 		scriptHash, []byte{0x02}, slot,
 	)
 	exec("DELETE FROM utxo_spend")
-	exec("UPDATE utxo SET datum_hash = NULL")
+	exec("UPDATE utxo SET datum_id = NULL")
 	require.False(t, held(slot, blockHash))
 	var utxoID int64
 	require.NoError(t, db.QueryRow("SELECT id FROM utxo").Scan(&utxoID))

@@ -71,14 +71,15 @@ INSERT INTO "transaction" (
 	require.NoError(t, err)
 	_, err = raw.Exec(`
 INSERT INTO utxo (
-    tx_id, payment_key, added_slot, amount, output_idx, payment_script
-) VALUES (7, ?, 5, '1000000', 0, FALSE)`, payment)
+    tx_id, payment_key_id, added_slot, amount, output_idx, payment_script
+) VALUES (7, ?, 5, '1000000', 0, FALSE)`,
+		testutil.CredentialID(t, raw, payment))
 	require.NoError(t, err)
-	_, err = raw.Exec(`
-INSERT INTO utxo_address (utxo_id, address)
-SELECT id, ? FROM utxo WHERE tx_id = 7 AND output_idx = 0`,
-		[]byte(pointer.String()))
-	require.NoError(t, err)
+	var pointerUtxoID int64
+	require.NoError(t, raw.QueryRow(
+		`SELECT id FROM utxo WHERE tx_id = 7 AND output_idx = 0`,
+	).Scan(&pointerUtxoID))
+	testutil.InsertUtxoAddress(t, raw, pointerUtxoID, []byte(pointer.String()))
 	return indexerDB, pointer, blockHash, txHash
 }
 

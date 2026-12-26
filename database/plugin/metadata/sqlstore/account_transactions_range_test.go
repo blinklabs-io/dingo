@@ -62,10 +62,11 @@ func TestAccountTransactionsRangeKeepsFirstSeenOrder(t *testing.T) {
 		for _, payment := range a.payments {
 			_, err = store.writeDB.Exec(`
 INSERT INTO address_transaction (
-    payment_key, payment_script, staking_key, credential_tag,
+    payment_key_id, payment_script, staking_key_id, credential_tag,
     transaction_id, slot, tx_index
 ) VALUES (?, FALSE, ?, 0, ?, ?, 0)`,
-				payment, stake, txID, a.slot,
+				fixtureCredentialID(t, store, payment),
+				fixtureCredentialID(t, store, stake), txID, a.slot,
 			)
 			require.NoError(t, err)
 		}
@@ -138,10 +139,11 @@ func TestAccountTransactionsPagesMatchWholeListing(t *testing.T) {
 		for _, p := range a.payments {
 			_, err = store.writeDB.Exec(`
 INSERT INTO address_transaction (
-    payment_key, payment_script, staking_key, credential_tag,
+    payment_key_id, payment_script, staking_key_id, credential_tag,
     transaction_id, slot, tx_index
 ) VALUES (?, FALSE, ?, 0, ?, ?, ?)`,
-				payments[p], stake, txID, a.slot, i,
+				fixtureCredentialID(t, store, payments[p]),
+				fixtureCredentialID(t, store, stake), txID, a.slot, i,
 			)
 			require.NoError(t, err)
 		}
@@ -227,20 +229,22 @@ func TestAccountTransactionsKeepNullCredentialsAndOutputOrder(t *testing.T) {
 		for _, addr := range tx.addresses {
 			_, err = store.writeDB.Exec(`
 INSERT INTO address_transaction (
-    payment_key, payment_script, staking_key, credential_tag,
+    payment_key_id, payment_script, staking_key_id, credential_tag,
     transaction_id, slot, tx_index
 ) VALUES (?, ?, ?, 0, ?, ?, ?)`,
-				addr.key, addr.script, stake, txID, slot, i,
+				fixtureCredentialID(t, store, addr.key), addr.script,
+				fixtureCredentialID(t, store, stake), txID, slot, i,
 			)
 			require.NoError(t, err)
 		}
 		for idx, addr := range tx.outputs {
 			_, err = store.writeDB.Exec(`
 INSERT INTO utxo (
-    tx_id, output_idx, added_slot, amount, payment_key, payment_script,
-    staking_key, credential_tag
+    tx_id, output_idx, added_slot, amount, payment_key_id, payment_script,
+    staking_key_id, credential_tag
 ) VALUES (?, ?, ?, '1', ?, ?, ?, 0)`,
-				txID, idx, slot, addr.key, addr.script, stake,
+				txID, idx, slot, fixtureCredentialID(t, store, addr.key),
+				addr.script, fixtureCredentialID(t, store, stake),
 			)
 			require.NoError(t, err)
 		}

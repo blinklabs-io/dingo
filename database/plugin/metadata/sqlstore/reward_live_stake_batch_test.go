@@ -254,9 +254,12 @@ SELECT 0, CAST(X'017F' || printf('%08x', n) AS BLOB), 9, 9, '1', TRUE FROM paddi
 	require.NoError(t, store.RebuildRewardLiveStake(500, nil))
 	offset := int64(rewardLiveStakeRebuildBatch - 1)
 	tag := int64(prefix.Tag)
+	// The resumed cut binds the account arm's (tag, key) row bound and the
+	// credential-driven UTxO source's hash bound for the tag-0 arm; the
+	// tag-1 arm lies wholly after the bound and binds nothing.
 	require.Equal(t, [][]any{
 		{offset},
-		{tag, prefix.Key, tag, prefix.Key, offset},
+		{tag, prefix.Key, prefix.Key, offset},
 	}, cuts.args[before:], "the rebuild must resume from the 20,000th key")
 
 	got := readRewardLiveStakeSnapshot(t, store)

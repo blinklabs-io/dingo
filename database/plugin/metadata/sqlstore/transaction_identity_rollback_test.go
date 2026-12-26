@@ -15,6 +15,7 @@
 package sqlstore
 
 import (
+	"database/sql"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -42,6 +43,21 @@ func fixtureIdentityRow(t *testing.T, store *Store, id int64, hash []byte) int64
 	require.NoError(t, store.writeDB.QueryRow(store.dialect.Rebind(
 		"SELECT id FROM "+table+" WHERE hash = ?"), hash).Scan(&id))
 	return id
+}
+
+// storeTransactionID returns the identity row id of hash in the store's
+// dialect, creating the row on first use.
+func storeTransactionID(t *testing.T, store *Store, hash []byte) int64 {
+	t.Helper()
+	var id int64
+	err := store.writeDB.QueryRow(store.dialect.Rebind(
+		"SELECT id FROM "+store.dialect.QuoteIdentifier("transaction")+
+			" WHERE hash = ?"), hash).Scan(&id)
+	if err == nil {
+		return id
+	}
+	require.ErrorIs(t, err, sql.ErrNoRows)
+	return fixtureIdentityRow(t, store, 0, hash)
 }
 
 func identityCount(t *testing.T, store *Store, hash []byte) int {

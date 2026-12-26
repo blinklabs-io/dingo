@@ -20,14 +20,6 @@ import (
 	"strings"
 )
 
-// Column positions of an asset_mint_burn row as assetMintBurnShape queues it.
-const (
-	mintBurnPolicyCol  = 1
-	mintBurnNameCol    = 2
-	mintBurnSlotCol    = 4
-	mintBurnTxIndexCol = 6
-)
-
 // mintedAssetRow is the first event of one asset within a set of queued
 // asset_mint_burn rows.
 type mintedAssetRow struct {
@@ -44,14 +36,14 @@ func mintedAssetRows(rows [][]any) ([]mintedAssetRow, error) {
 	index := make(map[string]int, len(rows))
 	out := make([]mintedAssetRow, 0, len(rows))
 	for _, row := range rows {
-		policy, _ := row[mintBurnPolicyCol].([]byte)
-		name, _ := row[mintBurnNameCol].([]byte)
+		policy, _ := row[mintBurnRowPolicy].([]byte)
+		name, _ := row[mintBurnRowName].([]byte)
 		name = nonNilName(name)
-		slot, err := sqlInt64(row[mintBurnSlotCol])
+		slot, err := sqlInt64(row[mintBurnRowSlot])
 		if err != nil {
 			return nil, fmt.Errorf("minted asset slot: %w", err)
 		}
-		txIndex, err := sqlInt64(row[mintBurnTxIndexCol])
+		txIndex, err := sqlInt64(row[mintBurnRowTxIndex])
 		if err != nil {
 			return nil, fmt.Errorf("minted asset tx index: %w", err)
 		}

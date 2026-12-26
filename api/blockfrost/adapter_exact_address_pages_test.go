@@ -24,6 +24,7 @@ import (
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -79,16 +80,13 @@ func TestAddressTransactionsPagesMatchWholeHistory(t *testing.T) {
 			storePointerOutputCbor(t, db, txHash, 0, addr, 1_000_000)
 			// An API-mode writer stores the rendered address and the
 			// producing transaction with the output.
+			seedUtxoAddress(t, raw, tx.ID, []byte(addr.String()))
 			_, err := raw.Exec(`
-INSERT INTO utxo_address (utxo_id, address, tx_id)
-SELECT id, ?, tx_id FROM utxo WHERE tx_id = ? AND output_idx = 0`,
-				[]byte(addr.String()), tx.ID)
-			require.NoError(t, err)
-			_, err = raw.Exec(`
 INSERT INTO address_transaction (
-    payment_key, payment_script, staking_key, credential_tag,
+    payment_key_id, payment_script, staking_key_id, credential_tag,
     transaction_id, slot, tx_index
-) VALUES (?, FALSE, NULL, 0, ?, ?, ?)`, payment, tx.ID, slot, index)
+) VALUES (?, FALSE, NULL, 0, ?, ?, ?)`,
+				testutil.CredentialID(t, raw, payment), tx.ID, slot, index)
 			require.NoError(t, err)
 			history = append(history, hex.EncodeToString(txHash))
 		}

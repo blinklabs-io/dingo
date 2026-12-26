@@ -174,7 +174,9 @@ func (s *Store) queueTransactionContent(
 	locate locateFunc,
 ) error {
 	s.applyTransactionMetadataLabels(rows, transactionID, slot, labels)
-	s.applyTransactionAssetMintBurn(transaction, hash, slot, index, rows)
+	s.applyTransactionAssetMintBurn(
+		transaction, hash, transactionID, slot, index, rows,
+	)
 	if s.storageMode != types.StorageModeAPI {
 		return nil
 	}

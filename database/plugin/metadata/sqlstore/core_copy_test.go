@@ -76,11 +76,12 @@ func TestCoreCopyPlanCarriesCoreModeTables(t *testing.T) {
 	// is copied in one transaction.
 	require.Equal(t, []string{
 		"account_drep_clear", "account_import_baseline",
-		"account_inactivity_activation", "drep_expiring_pending_credit",
+		"account_inactivity_activation", "block_nonce",
+		"drep_expiring_pending_credit",
 		"drep_expiring_power", "drep_pending_credit", "drep_voting_power",
 		"imported_pool_block_count",
-		"pool_current_event", "pool_expiring_stake", "reward_seed_failure",
-		"reward_stake_dirty",
+		"pool_current_event", "pool_expiring_stake", "pool_opcert_sequence",
+		"reward_seed_failure", "reward_stake_dirty",
 		"utxo_collateral_edge", "utxo_reference_edge",
 	}, copiedWhole)
 }
@@ -144,9 +145,9 @@ func testConsensusCopyCarriesCoreModeState(
 	require.NoError(t, err)
 	_, err = raw.Exec(
 		source.dialect.Rebind(
-			`INSERT INTO address_transaction(id,payment_key,transaction_id,slot,tx_index) VALUES(1,?,1,12,0)`,
+			`INSERT INTO address_transaction(id,payment_key_id,transaction_id,slot,tx_index) VALUES(1,?,1,12,0)`,
 		),
-		[]byte{9},
+		int64(9),
 	)
 	require.NoError(t, err)
 	_, err = raw.Exec(
