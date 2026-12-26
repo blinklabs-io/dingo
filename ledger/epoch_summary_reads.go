@@ -119,7 +119,7 @@ func totalActiveStakeFrom(
 	snapshotType string,
 	snapshots []*models.PoolStakeSnapshot,
 ) (uint64, error) {
-	if summaryAnswersTotalActiveStake(sm, snapshotType) {
+	if sm != nil && summaryAnswersTotalActiveStake(sm, snapshotType) {
 		return uint64(sm.TotalActiveStake), nil
 	}
 	var total uint64
