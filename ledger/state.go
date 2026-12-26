@@ -1228,8 +1228,8 @@ type LedgerStateConfig struct {
 	CIP0203Enabled bool
 	EnableDijkstra bool
 	// LeiosStorage enables the Leios endorser-block store's lifecycle: the
-	// migration of legacy records out of the shared blob store at start. Only
-	// the leios run mode sets it.
+	// migration of legacy records out of the shared blob store at start. The
+	// node always sets it: any chain can reach Dijkstra.
 	LeiosStorage             bool
 	StartInDijkstra          bool
 	TrustedReplay            bool

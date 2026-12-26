@@ -56,7 +56,7 @@ func TestScriptLockedSupplyContractToleratesMissingIndexOnMySQL(t *testing.T) {
 
 	registry, err := migrations.MySQLRegistry()
 	require.NoError(t, err)
-	last := len(registry) - 1
+	last := registryPosition("script-locked-supply-aggregate") - 1
 	require.Equal(t, "script-locked-supply-aggregate", registry[last].Name)
 	runner := migrations.Runner{
 		DB:       db,

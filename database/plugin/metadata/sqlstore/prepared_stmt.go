@@ -85,6 +85,7 @@ func hotStatementsFor(u *utxoSQL) []string {
 		u.idByRef,
 		insertAssetHoldingQuery,
 		insertAssetIdentityQuery,
+		assetIdentityLookupQuery(assetIdentityLookupSize, false),
 		u.getLiveByRef,
 		u.getIncludingSpent,
 		transactionIdentityInsertSQL,
@@ -733,6 +734,8 @@ func (s *Store) closePreparedStatements() {
 	s.stmtFailed = nil
 	s.stmtsInvalidated = true
 	s.stmtMu.Unlock()
+	// The identity table may be replaced along with the statements.
+	s.assetIDs.reset()
 	for _, stmt := range idle {
 		_ = stmt.Close()
 	}

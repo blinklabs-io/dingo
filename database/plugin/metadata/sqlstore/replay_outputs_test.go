@@ -31,14 +31,16 @@ func outputTableRows(t *testing.T, store *Store) []string {
 	t.Helper()
 	rows, err := store.writeDB.Query(`
 SELECT u.id || ' ' || hex(t.hash) || ':' || u.output_idx || ' ' ||
-    u.amount || ' ' || hex(u.payment_key) || ' ' || u.added_slot || ' ' ||
+    u.amount || ' ' || hex(pc.hash) || ' ' || u.added_slot || ' ' ||
     COALESCE(u.created_slot, '-') || ' ' ||
     COALESCE(u.created_block_index, '-') || ' ' ||
-    COALESCE(s.slot, '-') || ' ' || COALESCE(hex(a.address), '-')
+    COALESCE(s.slot, '-') || ' ' || COALESCE(hex(ad.address), '-')
 FROM utxo u
 JOIN "transaction" t ON t.id = u.tx_id
+LEFT JOIN credential pc ON pc.id = u.payment_key_id
 LEFT JOIN utxo_spend s ON s.utxo_id = u.id
 LEFT JOIN utxo_address a ON a.utxo_id = u.id
+LEFT JOIN address ad ON ad.id = a.address_id
 ORDER BY u.id`)
 	require.NoError(t, err)
 	defer rows.Close()

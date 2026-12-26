@@ -15,6 +15,7 @@
 package mempool
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -118,12 +119,14 @@ type MempoolTransaction struct {
 	Seq uint64
 	// addresses are the addresses the pool indexes this transaction under.
 	addresses []string
+	selection *feeDensityMetadata
 }
 
 // retainedBytes is what the pool charges this transaction against its
 // capacity: its own CBOR and the decoded outputs the UTxO overlay keeps. The
-// address index is not charged, so capacity stays measured in CBOR; its
-// heap cost is bounded by the inputs and outputs that CBOR carries.
+// address index and selection metadata are not charged, so capacity stays
+// measured in CBOR; their heap cost is bounded by the inputs and outputs that
+// CBOR carries.
 func (tx *MempoolTransaction) retainedBytes() int64 {
 	return int64(len(tx.Cbor)) + tx.outputBytes
 }
@@ -2536,9 +2539,12 @@ func (m *Mempool) rebuildOverlayAttempt(
 				for _, hash := range invalidHashes {
 					m.logger.Warn(
 						"transaction failed re-validation and was dropped from the mempool",
-						"component", "mempool",
-						"tx_hash", hash,
-						"error", candidate.invalid[hash],
+						"component",
+						"mempool",
+						"tx_hash",
+						hash,
+						"error",
+						candidate.invalid[hash],
 					)
 				}
 
@@ -2837,7 +2843,10 @@ func (m *Mempool) preverifySignatures(
 				// A panic here would end the process. Validation meets the
 				// same transaction and rejects it under its own guard.
 				_ = guardValidation(func() error {
-					tmpTx, err := safedecode.Transaction(window[i].txType, tx.Cbor)
+					tmpTx, err := safedecode.Transaction(
+						window[i].txType,
+						tx.Cbor,
+					)
 					if err != nil {
 						return err
 					}
@@ -3651,6 +3660,11 @@ func (m *Mempool) addTransactionAttempt(
 		// transaction evicted for an admission that never happened.
 		txCbor := slices.Clone(txBytes)
 		at, changesState := newAppliedTx(txHash, txType, tmpTx, txCbor)
+		var selection *feeDensityMetadata
+		if m.config.Selection == SelectionFeeDensity &&
+			tmpTx.Type() == int(txType) && bytes.Equal(tmpTx.Cbor(), txCbor) {
+			selection = newFeeDensityMetadata(tmpTx)
+		}
 
 		committed, err := commitIfCurrent(func() error {
 			m.Lock()
@@ -3682,6 +3696,7 @@ func (m *Mempool) addTransactionAttempt(
 				outputBytes:           outputBytes,
 				addresses:             addresses,
 				Seq:                   m.nextSeq,
+				selection:             selection,
 			}
 			m.nextSeq++
 			if len(m.transactions) == 0 && m.held == nil &&

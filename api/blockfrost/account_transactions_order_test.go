@@ -23,6 +23,7 @@ import (
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -103,10 +104,11 @@ func TestNodeAdapterAccountTransactionsOrderAddressesByFirstSeen(t *testing.T) {
 		for _, payment := range s.payments {
 			_, err := raw.Exec(`
 INSERT INTO address_transaction (
-    payment_key, payment_script, staking_key, credential_tag,
+    payment_key_id, payment_script, staking_key_id, credential_tag,
     transaction_id, slot, tx_index
 ) VALUES (?, FALSE, ?, 0, ?, 0, ?)`,
-				payment, stake, tx.ID, i,
+				testutil.CredentialID(t, raw, payment),
+				testutil.CredentialID(t, raw, stake), tx.ID, i,
 			)
 			require.NoError(t, err)
 		}
@@ -217,10 +219,11 @@ func TestNodeAdapterAccountTransactionsKeepKeyAndScriptCredentialsApart(t *testi
 		for _, p := range slices.Backward(s.payments) {
 			_, err := raw.Exec(`
 INSERT INTO address_transaction (
-    payment_key, payment_script, staking_key, credential_tag,
+    payment_key_id, payment_script, staking_key_id, credential_tag,
     transaction_id, slot, tx_index
 ) VALUES (?, ?, ?, 0, ?, 0, ?)`,
-				p.key, p.script, stake, tx.ID, i,
+				testutil.CredentialID(t, raw, p.key), p.script,
+				testutil.CredentialID(t, raw, stake), tx.ID, i,
 			)
 			require.NoError(t, err)
 		}

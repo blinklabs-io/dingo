@@ -47,12 +47,17 @@ SELECT zeroblob(24) || char(i / 256 + 1, i % 256 + 1, 7, 7), i % 2, 10, 10,
   i % 25 != 0, CASE WHEN i % 7 = 0 THEN 5 ELSE 0 END
 FROM n`, []any{accounts, target}},
 		{`
+INSERT INTO credential (hash) SELECT DISTINCT staking_key FROM account
+WHERE true
+ON CONFLICT (hash) DO NOTHING`, nil},
+		{`
 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
-INSERT INTO utxo (id, tx_id, output_idx, staking_key, credential_tag,
+INSERT INTO utxo (id, tx_id, output_idx, staking_key_id, credential_tag,
   added_slot, amount)
 SELECT i, zeroblob(28) || char(i / 65536 + 1, i / 256 % 256 + 1, i % 256 + 1, 9),
-  0, a.staking_key, a.credential_tag, i, CAST(1000 + i AS TEXT)
-FROM n JOIN account a ON a.id = 1 + i % ?`, []any{utxos, accounts}},
+  0, c.id, a.credential_tag, i, CAST(1000 + i AS TEXT)
+FROM n JOIN account a ON a.id = 1 + i % ?
+JOIN credential c ON c.hash = a.staking_key`, []any{utxos, accounts}},
 		{`
 WITH RECURSIVE n(i) AS (SELECT 3 UNION ALL SELECT i + 3 FROM n WHERE i + 3 <= ?)
 INSERT INTO utxo_spend (utxo_id, slot) SELECT i, i + 1 FROM n`, []any{utxos}},
@@ -62,7 +67,7 @@ INSERT INTO reward_live_stake (staking_key, credential_tag, utxo_stake,
 SELECT a.staking_key, a.credential_tag,
   CAST(COALESCE((SELECT SUM(CAST(u.amount AS INTEGER)) FROM utxo u
     WHERE u.credential_tag = a.credential_tag
-      AND u.staking_key = a.staking_key AND ` + liveUtxoOf("u.id") + `), 0) AS TEXT),
+      AND u.staking_key_id = (SELECT id FROM credential WHERE hash = a.staking_key) AND ` + liveUtxoOf("u.id") + `), 0) AS TEXT),
   a.reward, '0', TRUE, 1, ?
 FROM account a`, []any{models.RewardStakeCalculationVersion}},
 		{"ANALYZE", nil},
@@ -90,7 +95,7 @@ func drepVotingPowerOracle(
 SELECT COALESCE(SUM(CAST(a.reward AS INTEGER) + COALESCE((
   SELECT SUM(CAST(u.amount AS INTEGER)) FROM utxo u
   WHERE u.credential_tag = a.credential_tag
-    AND u.staking_key = a.staking_key AND `+liveUtxoOf("u.id")+`), 0)), 0)
+    AND u.staking_key_id = (SELECT id FROM credential WHERE hash = a.staking_key) AND `+liveUtxoOf("u.id")+`), 0)), 0)
 FROM account a
 WHERE a.drep = ? AND a.drep_type = ? AND a.active
   AND (? = 0 OR a.expiration_epoch = 0 OR a.expiration_epoch >= ?)`,

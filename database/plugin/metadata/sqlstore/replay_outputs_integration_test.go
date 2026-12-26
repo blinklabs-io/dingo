@@ -161,14 +161,17 @@ func seedReplayChainOutput(t *testing.T, store *Store) []byte {
 func replayOutputRows(t *testing.T, db queryer) []string {
 	t.Helper()
 	rows, err := db.QueryContext(t.Context(), `
-SELECT u.id, t.hash, u.output_idx, u.amount, u.payment_key, u.staking_key,
+SELECT u.id, t.hash, u.output_idx, u.amount, pc.hash, sc.hash,
     u.credential_tag, u.added_slot, u.created_slot, u.created_block_index,
-    s.slot, st.hash, a.address, r.script_hash, i.policy_id, i.name, h.amount
+    s.slot, st.hash, ad.address, r.script_hash, i.policy_id, i.name, h.amount
 FROM utxo u
 JOIN transaction t ON t.id = u.tx_id
+LEFT JOIN credential pc ON pc.id = u.payment_key_id
+LEFT JOIN credential sc ON sc.id = u.staking_key_id
 LEFT JOIN utxo_spend s ON s.utxo_id = u.id
 LEFT JOIN transaction st ON st.id = s.spender_tx_id
 LEFT JOIN utxo_address a ON a.utxo_id = u.id
+LEFT JOIN address ad ON ad.id = a.address_id
 LEFT JOIN utxo_reference_script r ON r.utxo_id = u.id
 LEFT JOIN asset_holding h ON h.utxo_id = u.id
 LEFT JOIN asset_identity i ON i.id = h.asset_id
