@@ -2742,9 +2742,7 @@ func finalizePrecomputedRewardOutputs(
 	for _, ref := range refsByKey {
 		refs = append(refs, ref)
 	}
-	sort.Slice(refs, func(i, j int) bool {
-		return refs[i].MapKey() < refs[j].MapKey()
-	})
+	sortRewardCredentialRefs(refs)
 
 	activeAccounts, err := meta.GetAccountsByCredential(
 		ctx,
@@ -4412,7 +4410,7 @@ func (e *Engine) rewardCalculatorSnapshot(
 	); err != nil {
 		return rewards.Snapshot{}, err
 	}
-	activeAccounts, err := rewardActiveAccounts(ctx,
+	activeAccounts, refs, err := rewardActiveAccounts(ctx,
 		meta,
 		metaTxn,
 		poolInputs,
@@ -4421,11 +4419,10 @@ func (e *Engine) rewardCalculatorSnapshot(
 	if err != nil {
 		return rewards.Snapshot{}, err
 	}
-	prefilterAccounts, err := RewardPrefilterAccounts(
+	prefilterAccounts, err := rewardPrefilterAccountsForRefs(
 		meta,
 		metaTxn,
-		poolInputs,
-		stakeInputs,
+		refs,
 		prefilterSlot,
 		requiresRewardPrefilter,
 		activeAccounts,
@@ -4797,28 +4794,28 @@ func rewardActiveAccounts(
 	metaTxn ledgerdb.Txn,
 	poolInputs []*models.RewardPoolInput,
 	stakeInputs []*models.RewardStakeInput,
-) (map[string]struct{}, error) {
+) (map[string]struct{}, []models.StakeCredentialRef, error) {
 	refs := rewardCredentialRefs(poolInputs, stakeInputs)
 	if reader, ok := meta.(interface {
 		GetActiveAccountsByCredential(context.Context, []models.StakeCredentialRef, ledgerdb.Txn) (map[string]struct{}, error)
 	}); ok {
 		active, err := reader.GetActiveAccountsByCredential(ctx, refs, metaTxn)
 		if err != nil {
-			return nil, fmt.Errorf("get active reward accounts: %w", err)
+			return nil, nil, fmt.Errorf("get active reward accounts: %w", err)
 		}
-		return active, nil
+		return active, refs, nil
 	}
 	accounts, err := meta.GetAccountsByCredential(
 		ctx, refs, false, metaTxn,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("get active reward accounts: %w", err)
+		return nil, nil, fmt.Errorf("get active reward accounts: %w", err)
 	}
 	ret := make(map[string]struct{}, len(accounts))
 	for key := range accounts {
 		ret[key] = struct{}{}
 	}
-	return ret, nil
+	return ret, refs, nil
 }
 
 type rewardAccountHistoryReader interface {
@@ -4842,6 +4839,22 @@ func RewardPrefilterAccounts(
 		return activeAccounts, nil
 	}
 	refs := rewardCredentialRefs(poolInputs, stakeInputs)
+	return rewardPrefilterAccountsForRefs(
+		meta, metaTxn, refs, prefilterSlot, true, activeAccounts,
+	)
+}
+
+func rewardPrefilterAccountsForRefs(
+	meta rewardAccountHistoryReader,
+	metaTxn ledgerdb.Txn,
+	refs []models.StakeCredentialRef,
+	prefilterSlot uint64,
+	requiresRewardPrefilter bool,
+	activeAccounts map[string]struct{},
+) (map[string]struct{}, error) {
+	if !requiresRewardPrefilter {
+		return activeAccounts, nil
+	}
 	querySlot := uint64(0)
 	if prefilterSlot > 0 {
 		querySlot = prefilterSlot - 1
@@ -4887,10 +4900,17 @@ func rewardCredentialRefs(
 	for _, ref := range refsByKey {
 		refs = append(refs, ref)
 	}
-	sort.Slice(refs, func(i, j int) bool {
-		return refs[i].MapKey() < refs[j].MapKey()
-	})
+	sortRewardCredentialRefs(refs)
 	return refs
+}
+
+func sortRewardCredentialRefs(refs []models.StakeCredentialRef) {
+	sort.Slice(refs, func(i, j int) bool {
+		if refs[i].Tag != refs[j].Tag {
+			return refs[i].Tag < refs[j].Tag
+		}
+		return bytes.Compare(refs[i].Key, refs[j].Key) < 0
+	})
 }
 
 func rewardPoolOutputs(
