@@ -42,6 +42,12 @@ import (
 // applied to the live-stake aggregate rebuild.
 const rewardPrecomputeChunkPools = 100
 
+// rewardOutputResetRows bounds the reward_account_output rows one transaction
+// deletes while a round clears its epoch's previous outputs. A chunk writes a
+// row per delegator, up to this many, and one leader row per pool on top, so
+// a batch holds the writer for about as long as a chunk.
+const rewardOutputResetRows = rewardPrecomputeChunkDelegators
+
 // rewardPrecomputeChunkDelegators bounds the delegators processed per chunk
 // transaction. The transaction holds the only write connection while it
 // writes one reward_account_output row per delegator into a table with
@@ -77,8 +83,11 @@ func (e *Engine) RewardPrecomputeChunkSize() int {
 
 // rewardPrecomputeCursorFormatVersion is bumped whenever the cursor's shape
 // changes incompatibly; LoadRewardPrecomputeCursor treats an unknown version
-// as absent, which costs one restart of Pass 2 for the epoch.
-const rewardPrecomputeCursorFormatVersion = 2
+// as absent, which costs one restart of Pass 2 for the epoch. Version 3 added
+// the resetting phase: a writer that predates it reads a resetting cursor as
+// absent rather than as a round with no completed pool, which would skip the
+// clearing of the epoch's previous outputs.
+const rewardPrecomputeCursorFormatVersion = 3
 
 // RewardPrecomputeCursor is the resumable checkpoint for the per-pool member
 // reward split (Pass 2, rewards.ApplyPoolMemberRewards), persisted to
@@ -105,7 +114,11 @@ type RewardPrecomputeCursor struct {
 	EffectiveRewards   uint64 `json:"effective_rewards"`
 	UnspendableRewards uint64 `json:"unspendable_rewards"`
 	Done               bool   `json:"done"`
-	OutputFingerprint  string `json:"output_fingerprint,omitempty"`
+	// Resetting marks a round still clearing the epoch's previous outputs,
+	// a bounded batch per transaction. No pool has been computed yet, and
+	// the next run continues the clearing rather than starting it over.
+	Resetting         bool   `json:"resetting,omitempty"`
+	OutputFingerprint string `json:"output_fingerprint,omitempty"`
 	// CapturedSlot is the slot the round's snapshot was captured at, which
 	// the live set rolls the epoch's outputs back by.
 	CapturedSlot uint64 `json:"captured_slot,omitempty"`
@@ -568,16 +581,19 @@ func (e *Engine) StakeRewardPrecomputeChunksInTxn(ctx context.Context,
 	if cursor != nil && cursor.Done {
 		return true, nil
 	}
-	if cursor == nil {
-		if err := DeleteUncreditedRewardOutputs(
-			ldb, txn, round.Epochs.Snapshot,
-		); err != nil {
-			return false, fmt.Errorf(
-				"clear reward outputs for epoch %d: %w",
-				round.Epochs.Snapshot,
-				err,
-			)
+	if cursor == nil || cursor.Resetting {
+		cleared, err := e.resetRewardOutputsChunked(
+			ldb, txn, round, cursor, maxChunks,
+		)
+		if err != nil {
+			return false, err
 		}
+		if !cleared {
+			return false, nil
+		}
+		cursor = nil
+	}
+	if cursor == nil {
 		if len(round.ReconstructedStakeInputs) > 0 {
 			// Persisted once, up front, so every later chunk -- including
 			// one from a resumed run -- reads reward_stake_input normally.
@@ -652,6 +668,78 @@ func (e *Engine) StakeRewardPrecomputeChunksInTxn(ctx context.Context,
 	return false, nil
 }
 
+// resetRewardOutputsChunked clears the epoch's previous outputs, at most
+// rewardOutputResetRows account outputs per batch and at most maxChunks
+// batches per call (maxChunks <= 0 means until cleared). Deleting them all in
+// the first transaction held the writer for the whole epoch, and a
+// cancellation rolled that back, so the clearing restarted every time. Each
+// batch is saved with a Resetting cursor, which a later call resumes. It
+// reports whether the epoch is clear.
+//
+// The epoch boundary passes maxChunks 0 and clears in its own transaction:
+// it must apply the round atomically, so it cannot stop part way. That call
+// only clears what no background run has, since background runs reset under
+// a budget. The pool outputs and DRep pending credits that the last call deletes
+// are bounded by the pool and DRep counts, not by the batch size.
+func (e *Engine) resetRewardOutputsChunked(
+	ldb ledgerdb.LedgerDB,
+	txn ledgerdb.Txn,
+	round *StakeRewardPrecomputeRound,
+	cursor *RewardPrecomputeCursor,
+	maxChunks int,
+) (bool, error) {
+	epoch := round.Epochs.Snapshot
+	credited, err := ldb.HasAppliedRewardCreditRound(epoch, txn)
+	if err != nil {
+		return false, err
+	}
+	if credited {
+		return false, fmt.Errorf(
+			"clear reward outputs for epoch %d: it is a credited round",
+			epoch,
+		)
+	}
+	if cursor == nil {
+		seq, err := e.rewardRollbackSeq(txn)
+		if err != nil {
+			return false, err
+		}
+		cursor = &RewardPrecomputeCursor{
+			FormatVersion:    rewardPrecomputeCursorFormatVersion,
+			SnapshotEpoch:    epoch,
+			Generation:       round.Generation,
+			InputFingerprint: round.InputFingerprint,
+			CapturedSlot:     round.CapturedSlot,
+			RollbackSeq:      seq,
+			Resetting:        true,
+		}
+	}
+	for batches := 0; maxChunks <= 0 || batches < maxChunks; batches++ {
+		deleted, err := ldb.DeleteRewardAccountOutputBatchForEpoch(
+			epoch, rewardOutputResetRows, txn,
+		)
+		if err != nil {
+			return false, fmt.Errorf(
+				"clear reward outputs for epoch %d: %w", epoch, err,
+			)
+		}
+		if deleted < rewardOutputResetRows {
+			// What remains is the pool outputs, bounded by the pool count,
+			// and the DRep pending credits.
+			if err := ldb.DeleteRewardOutputsForEpoch(epoch, txn); err != nil {
+				return false, fmt.Errorf(
+					"clear reward outputs for epoch %d: %w", epoch, err,
+				)
+			}
+			return true, nil
+		}
+	}
+	if err := saveRewardPrecomputeCursor(ldb, txn, cursor); err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
 // ResumableRewardPrecomputeCursor returns the persisted cursor for round and
 // the pool index to resume from, or a nil cursor when Pass 2 must start over.
 // A resumed unfinished cursor's captured slot replaces round.CapturedSlot.
@@ -670,6 +758,16 @@ func (e *Engine) ResumableRewardPrecomputeCursor(
 	}
 	if cursor.InputFingerprint != round.InputFingerprint {
 		return nil, 0, nil
+	}
+	// A round still clearing its previous outputs has computed no pool, and
+	// the outputs left are the ones being deleted. It adopts the cursor's
+	// slot like any other resumed round, so the rows it then writes carry the
+	// slot the round started at.
+	if cursor.Resetting {
+		if cursor.CapturedSlot != 0 {
+			round.CapturedSlot = cursor.CapturedSlot
+		}
+		return cursor, 0, nil
 	}
 	poolOutputs, err := meta.GetRewardPoolOutputs(
 		round.Epochs.Snapshot, metaTxn,

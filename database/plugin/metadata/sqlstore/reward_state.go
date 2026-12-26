@@ -999,6 +999,79 @@ func (s *Store) DeleteRewardOutputsForEpoch(
 	return nil
 }
 
+// DeleteRewardAccountOutputBatchForEpoch deletes at most limit account output
+// rows of epoch by primary key, in the caller's transaction. A caller that
+// commits between batches bounds the rows, and the index entries they carry,
+// that one write transaction holds the writer for.
+func (s *Store) DeleteRewardAccountOutputBatchForEpoch(
+	epoch uint64,
+	limit int,
+	txn types.Txn,
+) (int, error) {
+	if limit <= 0 {
+		return 0, errors.New("reward output delete batch must be positive")
+	}
+	sqlEpoch, err := checkedInt64(epoch)
+	if err != nil {
+		return 0, err
+	}
+	deleted := 0
+	err = s.withWriteTransaction(
+		txn,
+		func(db queryer, ctx context.Context) error {
+			// Any rows of the epoch will do, so the batch reads them in index
+			// order of epoch rather than by id, which would walk the ids of
+			// other epochs below the epoch's own on every batch.
+			ids, err := s.selectRewardAccountOutputIDsForEpoch(
+				ctx, db, sqlEpoch, limit,
+			)
+			if err != nil {
+				return err
+			}
+			if err := s.deleteRewardRowsByID(
+				ctx, db, "reward_account_output", ids,
+			); err != nil {
+				return err
+			}
+			deleted = len(ids)
+			return nil
+		},
+	)
+	if err != nil {
+		return 0, fmt.Errorf("delete reward account output batch: %w", err)
+	}
+	return deleted, nil
+}
+
+func (s *Store) selectRewardAccountOutputIDsForEpoch(
+	ctx context.Context,
+	db queryer,
+	epoch int64,
+	limit int,
+) ([]int64, error) {
+	rows, err := db.QueryContext(
+		ctx,
+		s.dialect.Rebind(
+			`SELECT id FROM reward_account_output WHERE epoch = ? LIMIT ?`,
+		),
+		epoch,
+		limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ids := make([]int64, 0, limit)
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
 func (s *Store) SaveRewardPoolOutputs(
 	outputs []*models.RewardPoolOutput,
 	txn types.Txn,
@@ -1390,12 +1463,16 @@ func (s *Store) GetRewardAccountOutputs(
 // 32-byte discriminators, MIR a shorter synthetic one). The refund is credited
 // at the first slot of the retirement epoch, which names it, as db-sync's
 // earned epoch does. Binds credential_tag and staking_key twice.
-const rewardHistorySQL = `
+const rewardHistorySQL = rewardHistorySQLHead + `
+WHERE credential_tag = ? AND staking_key = ?
+  AND spendable AND NOT guarded` + rewardHistorySQLTail
+
+const rewardHistorySQLHead = `
 SELECT staking_key, pool_key_hash, reward_type, id, epoch, credential_tag,
        amount, spendable, guarded, captured_slot, boundary_slot
-FROM reward_account_output
-WHERE credential_tag = ? AND staking_key = ?
-  AND spendable AND NOT guarded
+FROM reward_account_output`
+
+const rewardHistorySQLTail = `
 UNION ALL
 SELECT d.staking_key, d.tx_hash, '` + models.RewardTypePoolDepositRefund + `',
        0, e.epoch_id, d.credential_tag, d.amount, d.post_snapshot,
@@ -1405,6 +1482,65 @@ JOIN epoch e ON e.start_slot = d.added_slot
 WHERE d.credential_tag = ? AND d.staking_key = ?
   AND d.post_snapshot = TRUE AND d.withdrawal = FALSE
   AND LENGTH(d.tx_hash) = 28`
+
+// rewardHistoryQuery returns rewardHistorySQL without the reward_account_output
+// rows of the epochs whose round is still clearing its previous outputs, which
+// a batched reset leaves partly deleted between transactions. The refund branch
+// is unaffected. The added placeholders follow the first branch's two binds.
+func rewardHistoryQuery(resetting []uint64) (string, []any) {
+	if len(resetting) == 0 {
+		return rewardHistorySQL, nil
+	}
+	marks := strings.TrimSuffix(strings.Repeat("?, ", len(resetting)), ", ")
+	args := make([]any, len(resetting))
+	for i, epoch := range resetting {
+		args[i] = epoch
+	}
+	return rewardHistorySQLHead + `
+WHERE credential_tag = ? AND staking_key = ?
+  AND spendable AND NOT guarded
+  AND epoch NOT IN (` + marks + `)` + rewardHistorySQLTail, args
+}
+
+// resettingRewardEpochs lists the snapshot epochs whose precompute cursor is in
+// its resetting phase. The cursor is a JSON record in sync_state whose
+// resetting field is omitted unless true.
+func (s *Store) resettingRewardEpochs(
+	ctx context.Context,
+	db queryer,
+) ([]uint64, error) {
+	rows, err := db.QueryContext(
+		ctx,
+		s.dialect.Rebind(
+			`SELECT sync_key FROM sync_state WHERE sync_key LIKE ? AND value LIKE ?`,
+		),
+		models.RewardPrecomputeCursorPrefix+"%",
+		`%"resetting":true%`,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list resetting reward rounds: %w", err)
+	}
+	defer rows.Close()
+	var epochs []uint64
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			return nil, fmt.Errorf("list resetting reward rounds: %w", err)
+		}
+		epoch, err := strconv.ParseUint(
+			strings.TrimPrefix(key, models.RewardPrecomputeCursorPrefix),
+			10, 64,
+		)
+		if err != nil {
+			continue
+		}
+		epochs = append(epochs, epoch)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list resetting reward rounds: %w", err)
+	}
+	return epochs, nil
+}
 
 func (s *Store) GetRewardAccountOutputsByCredential(
 	credentialTag uint8,
@@ -1422,10 +1558,15 @@ func (s *Store) GetRewardAccountOutputsByCredential(
 	if err != nil {
 		return nil, err
 	}
+	resetting, err := s.resettingRewardEpochs(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	history, extra := rewardHistoryQuery(resetting)
 	query := `
 SELECT staking_key, pool_key_hash, reward_type, id, epoch, credential_tag,
        amount, spendable, guarded, captured_slot, boundary_slot
-FROM (` + rewardHistorySQL + `) h`
+FROM (` + history + `) h`
 	// A refund row's epoch is already the earned epoch, a calculated row's
 	// is one below it; the history is ordered by earned epoch, then by type
 	// in db-sync's rewardtype enum order (leader, member, refund).
@@ -1438,7 +1579,10 @@ ORDER BY epoch + CASE WHEN reward_type = '` + models.RewardTypePoolDepositRefund
 		`' THEN 0 ELSE 1 END ` + direction + `,
   CASE reward_type WHEN 'leader' THEN 0 WHEN 'member' THEN 1 ELSE 2 END,
   pool_key_hash`
-	args := []any{credentialTag, stakingKey, credentialTag, stakingKey}
+	args := append(
+		[]any{credentialTag, stakingKey}, extra...,
+	)
+	args = append(args, credentialTag, stakingKey)
 	query, args = addLimitOffset(query, args, limit, offset)
 	rows, err := db.QueryContext(
 		ctx,
@@ -1507,14 +1651,18 @@ func (s *Store) CountRewardAccountOutputsByCredential(
 	if err != nil {
 		return 0, err
 	}
+	resetting, err := s.resettingRewardEpochs(ctx, db)
+	if err != nil {
+		return 0, err
+	}
+	history, extra := rewardHistoryQuery(resetting)
+	args := append([]any{credentialTag, stakingKey}, extra...)
+	args = append(args, credentialTag, stakingKey)
 	var count int
 	err = db.QueryRowContext(
 		ctx,
-		s.dialect.Rebind(`SELECT COUNT(*) FROM (`+rewardHistorySQL+`) h`),
-		credentialTag,
-		stakingKey,
-		credentialTag,
-		stakingKey,
+		s.dialect.Rebind(`SELECT COUNT(*) FROM (`+history+`) h`),
+		args...,
 	).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf(

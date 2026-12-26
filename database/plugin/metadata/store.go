@@ -3645,6 +3645,15 @@ type MetadataStore interface {
 
 	// DeleteRewardOutputsForEpoch deletes reward-calculation output rows for an epoch.
 	DeleteRewardOutputsForEpoch(uint64, types.Txn) error
+	// DeleteRewardAccountOutputBatchForEpoch deletes at most limit
+	// reward_account_output rows of an epoch and returns how many it deleted;
+	// fewer than limit means none remain. A limit that is not positive is an
+	// error.
+	DeleteRewardAccountOutputBatchForEpoch(
+		epoch uint64,
+		limit int,
+		txn types.Txn,
+	) (int, error)
 
 	// SaveRewardPoolOutputs saves per-pool reward calculation outputs.
 	SaveRewardPoolOutputs([]*models.RewardPoolOutput, types.Txn) error

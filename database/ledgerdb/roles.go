@@ -421,6 +421,18 @@ type RewardStore interface {
 	// DeleteRewardOutputsForEpoch deletes reward-calculation output rows for an
 	// epoch.
 	DeleteRewardOutputsForEpoch(epoch uint64, txn Txn) error
+	// DeleteRewardAccountOutputBatchForEpoch deletes at most limit account
+	// output rows of an epoch and returns how many it deleted, for a reset
+	// that commits between batches. A LedgerDB whose outputs are not rows
+	// removes the whole epoch and returns zero. A short count means no
+	// account output of the epoch remains; its pool outputs and DRep pending
+	// credits still do, for DeleteRewardOutputsForEpoch. limit must be
+	// positive.
+	DeleteRewardAccountOutputBatchForEpoch(
+		epoch uint64,
+		limit int,
+		txn Txn,
+	) (int, error)
 	// DeleteRewardStateBeforeEpoch deletes reward-state rows older than the
 	// retained snapshot window, in every storage mode: it deletes both
 	// reward_stake_input and reward_account_output, and the ledger's staging

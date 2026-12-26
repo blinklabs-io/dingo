@@ -531,6 +531,19 @@ func (a Adapter) DeleteRewardOutputsForEpoch(
 	return a.db.Metadata().DeleteRewardOutputsForEpoch(epoch, metaTxn(txn))
 }
 
+func (a Adapter) DeleteRewardAccountOutputBatchForEpoch(
+	epoch uint64,
+	limit int,
+	txn ledgerdb.Txn,
+) (int, error) {
+	if err := a.requireMetadata(nodesettings.FamilyRewardOutputs); err != nil {
+		return 0, err
+	}
+	return a.db.Metadata().DeleteRewardAccountOutputBatchForEpoch(
+		epoch, limit, metaTxn(txn),
+	)
+}
+
 func (a Adapter) DeleteRewardStateBeforeEpoch(
 	ctx context.Context,
 	epoch uint64,

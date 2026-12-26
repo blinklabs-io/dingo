@@ -191,6 +191,24 @@ type rewardPrecomputeDB struct {
 	ledgerdb.LedgerDB
 	beforePoolOutputs func([]*models.RewardPoolOutput)
 	onCursorCommit    func(epochengine.RewardPrecomputeCursor)
+	// fullBatches is how many account output delete batches report a full
+	// batch without deleting, as a SQL store does while more rows remain than
+	// one transaction clears. The staged set the ledger role keeps clears a
+	// round in one call, so this is the only way to reach the chunked reset
+	// from a ledger test.
+	fullBatches int
+}
+
+func (d *rewardPrecomputeDB) DeleteRewardAccountOutputBatchForEpoch(
+	epoch uint64,
+	limit int,
+	txn ledgerdb.Txn,
+) (int, error) {
+	if d.fullBatches > 0 {
+		d.fullBatches--
+		return limit, nil
+	}
+	return d.LedgerDB.DeleteRewardAccountOutputBatchForEpoch(epoch, limit, txn)
 }
 
 func (d *rewardPrecomputeDB) SaveRewardPoolOutputs(
@@ -1330,4 +1348,111 @@ func TestChunkedRewardPrecomputeLeavesCreditedRoundOutputs(t *testing.T) {
 		credited,
 		snapshotRewardPrecomputeOutputs(t, db, rewardSnapshotEpoch, potsEpoch),
 	)
+}
+
+// A round whose previous attempt left more account outputs than one
+// transaction clears spends several background steps on the clearing, and
+// each step commits its own transaction. Until the last, the old outputs and
+// the resetting cursor are all the round has written; afterwards the round
+// computes exactly what an uninterrupted run does, with none of the old rows.
+func TestChunkedRewardPrecomputeClearsOldOutputsAcrossSteps(t *testing.T) {
+	t.Parallel()
+
+	const (
+		rewardSnapshotEpoch = uint64(1)
+		potsEpoch           = uint64(3)
+		newEpoch            = rewardSnapshotEpoch + 3
+		capturedSlot        = uint64(200)
+		boundarySlot        = uint64(1_200)
+		clearingSteps       = 2
+	)
+	poolCount, delegatorsPerPool := rewardTestPoolLimit+1, 2
+
+	ls, db := seedMultiPoolRewardPrecomputeFixture(
+		t, poolCount, delegatorsPerPool, 7,
+	)
+	old := &models.RewardAccountOutput{
+		StakingKey:   chunkedFixtureCredential(0x70, 1),
+		PoolKeyHash:  chunkedFixtureCredential(0x40, 1),
+		RewardType:   "member",
+		Epoch:        rewardSnapshotEpoch,
+		Amount:       1,
+		Spendable:    true,
+		CapturedSlot: capturedSlot,
+		BoundarySlot: boundarySlot,
+	}
+	require.NoError(t, seedDB(t, db).SaveRewardAccountOutputs(
+		[]*models.RewardAccountOutput{old}, nil,
+	))
+	ls.ldb = &rewardPrecomputeDB{
+		LedgerDB:    ls.ledgerDB(),
+		fullBatches: clearingSteps,
+	}
+
+	round, ok, err := ls.engine().ResolveStakeRewardPrecomputeRound(
+		newEpoch, capturedSlot, boundarySlot,
+	)
+	require.NoError(t, err)
+	require.True(t, ok)
+	for step := 1; step <= clearingSteps; step++ {
+		done, err := ls.stakeRewardPrecomputeChunkStep(round)
+		require.NoError(t, err)
+		require.False(t, done)
+		cursor, err := epochengine.LoadRewardPrecomputeCursor(
+			ls.ledgerDB(), nil, rewardSnapshotEpoch,
+		)
+		require.NoError(t, err)
+		require.NotNil(t, cursor, "step %d saved no cursor", step)
+		require.True(t, cursor.Resetting, "step %d", step)
+		accounts, err := seedDB(t, db).GetRewardAccountOutputs(
+			rewardSnapshotEpoch, nil,
+		)
+		require.NoError(t, err)
+		require.Len(t, accounts, 1, "step %d cleared early", step)
+		pools, err := seedDB(t, db).GetRewardPoolOutputs(
+			rewardSnapshotEpoch, nil,
+		)
+		require.NoError(t, err)
+		require.Empty(t, pools, "step %d computed before the clearing ended", step)
+	}
+
+	require.NoError(t, ls.runChunkedStakeRewardPrecompute(
+		newEpoch, capturedSlot, boundarySlot,
+	))
+	got := snapshotRewardPrecomputeOutputs(
+		t, db, rewardSnapshotEpoch, potsEpoch,
+	)
+
+	fresh, freshDB := seedMultiPoolRewardPrecomputeFixture(
+		t, poolCount, delegatorsPerPool, 7,
+	)
+	require.NoError(t, fresh.runChunkedStakeRewardPrecompute(
+		newEpoch, capturedSlot, boundarySlot,
+	))
+	require.Equal(t, snapshotRewardPrecomputeOutputs(
+		t, freshDB, rewardSnapshotEpoch, potsEpoch,
+	), got)
+	require.Len(t, got.poolOutputs, poolCount)
+}
+
+// A batch limit that is not positive must not turn into a full wipe of the
+// epoch's staged outputs.
+func TestStagedRewardOutputBatchDeleteRejectsANonPositiveLimit(t *testing.T) {
+	t.Parallel()
+	_, db := seedMultiPoolRewardPrecomputeFixture(t, 1, 1, 7)
+	ldb := seedDB(t, db)
+	require.NoError(t, ldb.SaveRewardAccountOutputs(
+		[]*models.RewardAccountOutput{{
+			StakingKey:  chunkedFixtureCredential(0x70, 1),
+			PoolKeyHash: chunkedFixtureCredential(0x40, 1),
+			RewardType:  "member", Epoch: 1, Amount: 1, Spendable: true,
+		}}, nil,
+	))
+	for _, limit := range []int{0, -1} {
+		_, err := ldb.DeleteRewardAccountOutputBatchForEpoch(1, limit, nil)
+		require.Error(t, err)
+	}
+	kept, err := ldb.GetRewardAccountOutputs(1, nil)
+	require.NoError(t, err)
+	require.Len(t, kept, 1)
 }
