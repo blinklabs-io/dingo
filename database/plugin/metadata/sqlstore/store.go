@@ -604,7 +604,9 @@ func (s *Store) Start(ctx context.Context) error {
 	// SetMaxOpenConns(1). Best-effort: see prepareHotStatements for why a
 	// failure here does not abort Start.
 	if len(s.migrations) > 0 {
-		if err := s.loadHashIndexState(ctx); err != nil {
+		if err := s.loadHashIndexState(
+			ctx, s.instrumentedQueryer(s.readDB),
+		); err != nil {
 			return fmt.Errorf("sqlstore: %w", err)
 		}
 	}
@@ -1154,7 +1156,10 @@ func (s *Store) withWriteTransactionContext(
 			return err
 		}
 		//nolint:contextcheck // txnCtx is the caller transaction's own context
-		return fn(db, txnCtx)
+		if err := s.settleHashIndexState(txnCtx, db); err != nil {
+			return err
+		}
+		return fn(db, txnCtx) //nolint:contextcheck // as above
 	}
 	sqlTransaction, err := s.beginWriteTx(ctx)
 	if err != nil {
@@ -1173,7 +1178,11 @@ func (s *Store) runWriteTransaction(
 		tx:    sqlTransaction,
 		ctx:   ctx,
 	}
-	fnErr := fn(s.instrumentedQueryer(sqlTransaction), ctx)
+	db := s.instrumentedQueryer(sqlTransaction)
+	fnErr := s.settleHashIndexState(ctx, db)
+	if fnErr == nil {
+		fnErr = fn(db, ctx)
+	}
 	if fnErr != nil {
 		return errors.Join(fnErr, sqlTxnState.Rollback())
 	}

@@ -37,6 +37,9 @@ import (
 type liveOutputs struct {
 	mu      sync.Mutex
 	dropped bool
+	// unknown marks a state a failed drop could not confirm; the next
+	// write re-reads the marker.
+	unknown bool
 	// txs is nil until the map is read.
 	txs map[txHash]liveTx
 	// readInTxn marks a map read by the open transaction, which saw its
@@ -84,6 +87,31 @@ func (l *liveOutputs) disable() {
 	defer l.mu.Unlock()
 	l.dropped = false
 	l.discard()
+}
+
+func (l *liveOutputs) markUnknown() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.unknown = true
+}
+
+// mayBeEnabled reports whether the hash indexes are or may be dropped.
+func (l *liveOutputs) mayBeEnabled() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.dropped || l.unknown
+}
+
+func (l *liveOutputs) isUnknown() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.unknown
+}
+
+func (l *liveOutputs) settle() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.unknown = false
 }
 
 func (l *liveOutputs) enabled() bool {

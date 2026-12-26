@@ -116,7 +116,8 @@ type HashIndexDeferrer interface {
 	// BuildHashIndexesContext rebuilds them as unique indexes and clears the
 	// marker. It fails when the rows written without them repeat a hash.
 	BuildHashIndexesContext(ctx context.Context) error
-	// HashIndexesDeferred reports whether they are dropped.
+	// HashIndexesDeferred reports whether they are dropped, or may be after
+	// a failed drop whose outcome could not be read back.
 	HashIndexesDeferred() bool
 	// HasAppliedTransactionsAfterSlot reports whether the store holds a
 	// transaction applied after slot.

@@ -17,6 +17,7 @@ package sqlstore
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -487,6 +488,89 @@ func TestFailedHashIndexDropFollowsTheCommittedMarker(t *testing.T) {
 
 	require.Error(t, store.DropHashIndexesContext(ctx))
 	require.True(t, store.HashIndexesDeferred())
+}
+
+// failDropAndMarkerRead fails a hash index drop and the marker re-read that
+// follows it, as a lost MySQL connection does after a DROP INDEX committed.
+func failDropAndMarkerRead(t *testing.T, store *Store) {
+	t.Helper()
+	lost, err := sql.Open("sqlite", ":memory:")
+	require.NoError(t, err)
+	require.NoError(t, lost.Close())
+	readDB := store.readDB
+	store.readDB = lost
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.Error(t, store.DropHashIndexesContext(ctx))
+	store.readDB = readDB
+}
+
+func TestFailedDropAndMarkerReadKeepTheHashIndexStateUnknown(t *testing.T) {
+	t.Parallel()
+	store := newMigratedSQLiteStore(t)
+	// The state a MySQL drop leaves when a later DROP INDEX fails: its DDL
+	// commits implicitly, so the marker is already durable.
+	_, err := store.writeDB.ExecContext(
+		t.Context(),
+		`INSERT INTO sync_state (sync_key, value) VALUES (?, ?)`,
+		deferred.HashSyncStateKey, deferred.SyncStateValue,
+	)
+	require.NoError(t, err)
+	failDropAndMarkerRead(t, store)
+	require.True(
+		t, store.HashIndexesDeferred(),
+		"an unknown state counts as dropped, so a replay that needs the "+
+			"indexes rebuilds them",
+	)
+
+	// The next replay write re-reads the marker before it chooses a mode.
+	txID := bytes.Repeat([]byte{0xc2}, 32)
+	require.NoError(t, store.CreateUtxo(nil, &models.Utxo{
+		TxId: txID, OutputIdx: 0, AddedSlot: 7,
+	}))
+	require.False(t, store.live.isUnknown())
+	require.True(
+		t, store.live.enabled(),
+		"the durable marker puts the store back in map mode",
+	)
+}
+
+func TestFailedDropAndMarkerReadWithoutMarkerKeepTheIndexes(t *testing.T) {
+	t.Parallel()
+	store := newMigratedSQLiteStore(t)
+	failDropAndMarkerRead(t, store)
+	require.True(t, store.HashIndexesDeferred())
+
+	txID := bytes.Repeat([]byte{0xc3}, 32)
+	require.NoError(t, store.CreateUtxo(nil, &models.Utxo{
+		TxId: txID, OutputIdx: 0, AddedSlot: 7,
+	}))
+	require.False(t, store.live.isUnknown())
+	require.False(
+		t, store.HashIndexesDeferred(),
+		"no marker means the drop never committed",
+	)
+}
+
+// A rebuild ahead of a replay that needs the hash indexes settles an unknown
+// state too, whatever the failed drop left.
+func TestHashIndexRebuildSettlesAnUnknownState(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := newMigratedSQLiteStore(t)
+	require.NoError(t, store.DropHashIndexesContext(ctx))
+	store.live.disable()
+	failDropAndMarkerRead(t, store)
+	require.True(t, store.HashIndexesDeferred())
+
+	require.NoError(t, store.BuildHashIndexesContext(ctx))
+	require.False(t, store.live.isUnknown())
+	require.False(t, store.HashIndexesDeferred())
+	missing, err := store.missingDeferredIndexes(
+		ctx, store.writeDB, deferred.HashIndexes,
+	)
+	require.NoError(t, err)
+	require.Empty(t, missing)
 }
 
 func TestHashIndexDropPrunesUnreferencedBlockIdentities(t *testing.T) {

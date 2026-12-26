@@ -54,8 +54,11 @@ func (s *Store) DropHashIndexesContext(ctx context.Context) error {
 		// MySQL commits each DROP INDEX, so a failed later drop can leave
 		// the marker and the earlier drops durable: follow the marker.
 		if loadErr := s.loadHashIndexState(
-			context.WithoutCancel(ctx),
+			context.WithoutCancel(ctx), s.instrumentedQueryer(s.readDB),
 		); loadErr != nil {
+			// The drops may have committed with the marker, so the state is
+			// unknown until the next write transaction re-reads it.
+			s.live.markUnknown()
 			return errors.Join(err, loadErr)
 		}
 		return err
@@ -72,9 +75,11 @@ func (s *Store) BuildHashIndexesContext(ctx context.Context) error {
 	)
 }
 
-// HashIndexesDeferred implements metadata.HashIndexDeferrer.
+// HashIndexesDeferred implements metadata.HashIndexDeferrer. A state a
+// failed drop left unknown counts as dropped: the rebuild it triggers settles
+// the state and creates only the indexes that are missing.
 func (s *Store) HashIndexesDeferred() bool {
-	return s.live.enabled()
+	return s.live.mayBeEnabled()
 }
 
 // HasAppliedTransactionsAfterSlot implements metadata.HashIndexDeferrer.
@@ -106,11 +111,25 @@ func (s *Store) HasAppliedTransactionsAfterSlot(
 	return true, nil
 }
 
+// settleHashIndexState re-reads the marker when a failed drop left the state
+// unknown, so a replay never runs in the wrong mode. Every write transaction
+// calls it before fn sees the database; db must belong to that transaction.
+func (s *Store) settleHashIndexState(ctx context.Context, db queryer) error {
+	if !s.live.isUnknown() {
+		return nil
+	}
+	if err := s.loadHashIndexState(ctx, db); err != nil {
+		return err
+	}
+	s.live.settle()
+	return nil
+}
+
 // loadHashIndexState restores the map mode of a store whose hash indexes a
 // previous process dropped.
-func (s *Store) loadHashIndexState(ctx context.Context) error {
+func (s *Store) loadHashIndexState(ctx context.Context, db queryer) error {
 	var value string
-	err := s.instrumentedQueryer(s.readDB).QueryRowContext(
+	err := db.QueryRowContext(
 		ctx,
 		s.dialect.Rebind("SELECT value FROM sync_state WHERE sync_key = ?"),
 		deferred.HashSyncStateKey,
