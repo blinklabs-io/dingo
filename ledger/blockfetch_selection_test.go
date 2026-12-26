@@ -703,7 +703,8 @@ func TestBlockfetchFirstBlockInvalidatesExpiredNearTipWatchdog(t *testing.T) {
 
 	ls.chainsyncBlockfetchMutex.Lock()
 	ls.activeBlockfetchStart = time.Now()
-	ls.armBlockfetchTimeoutForLocked(connId, blockfetchNearTipTimeout)
+	ls.armBlockfetchTimeoutLocked(connId)
+	require.Equal(t, blockfetchNearTipTimeout, ls.activeBlockfetchTimeout)
 	expiredGeneration := ls.chainsyncBlockfetchTimerGeneration
 	ls.chainsyncBlockfetchMutex.Unlock()
 	require.NoError(t, handleEventBlockfetchBlockDeferred(
@@ -816,7 +817,8 @@ func TestBlockfetchFirstBlockRearmsBeforeVerificationUnlock(t *testing.T) {
 
 	ls.chainsyncBlockfetchMutex.Lock()
 	ls.activeBlockfetchStart = time.Now()
-	ls.armBlockfetchTimeoutForLocked(connId, blockfetchNearTipTimeout)
+	ls.armBlockfetchTimeoutLocked(connId)
+	require.Equal(t, blockfetchNearTipTimeout, ls.activeBlockfetchTimeout)
 	expiredGeneration = ls.chainsyncBlockfetchTimerGeneration
 	err := ls.handleEventBlockfetchBlockDeferredWhileLocked(
 		BlockfetchEvent{
