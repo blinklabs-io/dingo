@@ -90,10 +90,11 @@ func benchmarkRewardRound(b *testing.B, protocolMajor uint) {
 	for _, delegators := range []int{10_000, 100_000, 500_000} {
 		b.Run(fmt.Sprintf("delegators=%d", delegators), func(b *testing.B) {
 			const (
-				poolCount    = 100
-				newEpoch     = uint64(4)
-				capturedSlot = uint64(200)
-				boundarySlot = uint64(1_200)
+				poolCount           = 100
+				newEpoch            = uint64(4)
+				rewardSnapshotEpoch = uint64(1)
+				potsEpoch           = uint64(3)
+				boundarySlot        = uint64(1_200)
 			)
 			var calc, apply time.Duration
 			for range b.N {
@@ -103,13 +104,31 @@ func benchmarkRewardRound(b *testing.B, protocolMajor uint) {
 					b, 100_000_000+uint64(delegators)*uint64(100+4*perPool)*3,
 				)
 				seedMultiPoolRewardInputs(b, db, poolCount, perPool, protocolMajor)
+				capturedSlot := uint64(200)
+				if protocolMajor <= 6 {
+					prefilterSlot, err := ls.engine().RewardPrefilterSlot(
+						ls.ledgerDB(), nil, potsEpoch,
+					)
+					require.NoError(b, err)
+					require.Less(b, prefilterSlot, boundarySlot)
+					capturedSlot = prefilterSlot
+				}
 				b.StartTimer()
 
 				start := time.Now()
-				require.NoError(b, ls.runChunkedStakeRewardPrecompute(
-					newEpoch, capturedSlot, boundarySlot,
-				))
+				handled, err := ls.runChunkedStakeRewardPrecomputeRound(
+					newEpoch, capturedSlot, boundarySlot, ls.rewardInputVersion(),
+				)
 				calc += time.Since(start)
+				b.StopTimer()
+				require.NoError(b, err)
+				require.True(b, handled)
+				poolOutputs, err := ls.ledgerDB().GetRewardPoolOutputs(
+					rewardSnapshotEpoch, nil,
+				)
+				require.NoError(b, err)
+				require.Len(b, poolOutputs, poolCount)
+				b.StartTimer()
 
 				start = time.Now()
 				txn := ls.ledgerDB().Begin(context.Background(), true)
