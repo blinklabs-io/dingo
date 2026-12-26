@@ -98,15 +98,16 @@ func (w *Writer) dropHashIndexes(
 	if !ok {
 		return nil
 	}
-	block, err := w.src.BlockByHash(ctx, target.Point.Hash)
-	if errors.Is(err, models.ErrBlockNotFound) {
-		// The tip left the chain; its era is unknown, so keep the indexes.
-		return nil
-	}
+	tipDijkstra, err := w.dijkstraTip(ctx, target)
 	if err != nil {
-		return fmt.Errorf("load ledger tip block: %w", err)
+		if errors.Is(err, models.ErrBlockNotFound) {
+			// The tip left the chain; its era is unknown, so keep the
+			// indexes.
+			return nil
+		}
+		return err
 	}
-	if dijkstra(block) {
+	if tipDijkstra {
 		return nil
 	}
 	after, err := d.HasAppliedTransactionsAfterSlot(ctx, tip.Slot)
@@ -115,6 +116,54 @@ func (w *Writer) dropHashIndexes(
 	}
 	if err := d.DropHashIndexesContext(ctx); err != nil {
 		return fmt.Errorf("drop hash indexes: %w", err)
+	}
+	return nil
+}
+
+// dijkstraTip reports whether the ledger tip is a Dijkstra block. The error
+// wraps models.ErrBlockNotFound when the tip has left the chain.
+func (w *Writer) dijkstraTip(
+	ctx context.Context,
+	target ochainsync.Tip,
+) (bool, error) {
+	block, err := w.src.BlockByHash(ctx, target.Point.Hash)
+	if err != nil {
+		return false, fmt.Errorf("load ledger tip block: %w", err)
+	}
+	return dijkstra(block), nil
+}
+
+// resumeHashIndexes rebuilds the hash indexes a resumed cycle dropped when
+// the replay needs them: the store holds rows past the tip, which the replay
+// finds by hash, or the ledger tip is a Dijkstra block, under which the drop
+// keeps them.
+func (w *Writer) resumeHashIndexes(
+	ctx context.Context,
+	d metadata.HashIndexDeferrer,
+	tip indexerdb.Tip,
+	target ochainsync.Tip,
+) error {
+	if !d.HashIndexesDeferred() {
+		return nil
+	}
+	after, err := d.HasAppliedTransactionsAfterSlot(ctx, tip.Slot)
+	if err != nil {
+		return err
+	}
+	if after {
+		return w.buildHashIndexes(ctx, "rows past the tip")
+	}
+	tipDijkstra, err := w.dijkstraTip(ctx, target)
+	if errors.Is(err, models.ErrBlockNotFound) {
+		// The tip left the chain; a batch that reaches a Dijkstra block
+		// still rebuilds them before it is written.
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if tipDijkstra {
+		return w.buildHashIndexes(ctx, "Dijkstra ledger tip")
 	}
 	return nil
 }
@@ -172,15 +221,8 @@ func (w *Writer) manageDeferredIndexes(
 				}
 			}
 			if d, ok := mgr.(metadata.HashIndexDeferrer); ok {
-				after, err := d.HasAppliedTransactionsAfterSlot(ctx, tip.Slot)
-				if err != nil {
+				if err := w.resumeHashIndexes(ctx, d, tip, target); err != nil {
 					return err
-				}
-				if after {
-					err := w.buildHashIndexes(ctx, "rows past the tip")
-					if err != nil {
-						return err
-					}
 				}
 			}
 		}

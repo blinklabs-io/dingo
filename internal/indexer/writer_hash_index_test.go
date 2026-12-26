@@ -170,3 +170,31 @@ func TestDijkstraBatchRebuildsDroppedHashIndexes(t *testing.T) {
 	requireUniqueHashIndexes(t, probe.raw)
 	require.False(t, deferrer.HashIndexesDeferred())
 }
+
+// A resumed cycle under a Dijkstra ledger tip rebuilds the dropped hash
+// indexes before its first batch, as a cycle opened under that tip would not
+// have dropped them.
+func TestResumedCycleUnderDijkstraTipRebuildsHashIndexes(t *testing.T) {
+	t.Parallel()
+	store, probe := newHashProbe(t)
+	meta := store.Database().Metadata()
+	mgr, ok := meta.(metadata.ContextDeferredIndexDropper)
+	require.True(t, ok)
+	require.NoError(t, mgr.DropDeferredIndexesContext(t.Context()))
+	deferrer, ok := meta.(metadata.HashIndexDeferrer)
+	require.True(t, ok)
+	require.NoError(t, deferrer.DropHashIndexesContext(t.Context()))
+	chain := newFakeChain(30, "a")
+	last := len(chain.canonical) - 1
+	chain.canonical[last].Type = gledger.BlockTypeDijkstra
+	chain.stored[string(chain.canonical[last].Hash)] = chain.canonical[last]
+
+	w := NewWriter(store, chain, probe, nil, 5).WithDeferredIndexes(12, 6)
+	require.NoError(t, w.CatchUp(t.Context()))
+	require.Equal(
+		t, len(hashIndexNames), probe.present[0],
+		"the first batch of the resumed cycle has the hash indexes",
+	)
+	requireUniqueHashIndexes(t, probe.raw)
+	require.False(t, deferrer.HashIndexesDeferred())
+}
