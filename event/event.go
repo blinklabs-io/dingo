@@ -95,6 +95,19 @@ type Event struct {
 	Timestamp time.Time
 	Data      any
 	Type      EventType
+	// Sequence orders the event against other NextSequence values. NewEvent
+	// sets it. A handler that republishes an event under another type copies
+	// it, so that the result still dates from the original request.
+	// It means nothing outside this process, so it is not serialized.
+	Sequence uint64 `json:"-"`
+}
+
+var sequence atomic.Uint64
+
+// NextSequence returns a value greater than every earlier one in this process.
+// Unlike a timestamp it never ties, whatever the clock's resolution.
+func NextSequence() uint64 {
+	return sequence.Add(1)
 }
 
 func NewEvent(eventType EventType, eventData any) Event {
@@ -102,6 +115,7 @@ func NewEvent(eventType EventType, eventData any) Event {
 		Type:      eventType,
 		Timestamp: time.Now(),
 		Data:      eventData,
+		Sequence:  NextSequence(),
 	}
 }
 
