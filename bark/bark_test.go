@@ -655,3 +655,20 @@ func TestStartPreflightFailureDoesNotPublishServer(t *testing.T) {
 		require.Contains(t, err.Error(), "TLS keypair")
 	}
 }
+
+// TestResumeDBWithoutPauseDBDoesNotUnlockUnheldGate covers a ResumeDB that no
+// PauseDB preceded, which would otherwise unlock an unlocked RWMutex and kill
+// the process.
+func TestResumeDBWithoutPauseDBDoesNotUnlockUnheldGate(t *testing.T) {
+	t.Parallel()
+
+	db := &database.Database{}
+	b := newTestBark(t, db)
+
+	b.ResumeDB(db)
+
+	got, release, err := b.Acquire()
+	require.NoError(t, err)
+	require.Same(t, db, got)
+	release()
+}

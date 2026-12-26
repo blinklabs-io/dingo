@@ -1442,6 +1442,22 @@ func (n *Node) storageDependencies(
 	}, nil
 }
 
+// shutdownOnPanic, deferred by a live Restore or Truncate, brings the node down
+// when a panic unwinds it: storage is in an unknown state, so it cannot resume.
+// It also ends bark's pause, with no database, so a later PauseDB does not
+// block while the node stops. The panic continues to the caller.
+func (n *Node) shutdownOnPanic() {
+	r := recover()
+	if r == nil {
+		return
+	}
+	n.cancel()
+	if n.bark != nil {
+		n.bark.ResumeDB(nil)
+	}
+	panic(r)
+}
+
 // reinitializeAndResume reconstructs and restarts every component
 // quiesceForLiveLifecycleOp/closeStorageForLiveLifecycleOp tore down, in
 // dependency order. A failure partway through leaves the node with some
@@ -1815,9 +1831,11 @@ func (n *Node) Restore(
 	// DatabaseService.GetDatabaseInfo — see Bark.Acquire's doc comment) must
 	// stop being handed n.db before it's closed below, and must not resume
 	// until reinitializeAPIServers's ResumeDB call publishes the rebuilt
-	// n.db afterward. From here on, every exit path either reaches that
-	// ResumeDB call (success) or calls n.cancel() (process is coming down
-	// for a supervised restart, so a gate left paused is moot).
+	// n.db afterward. From here on, every return either reaches that ResumeDB
+	// call or calls n.cancel() (process is coming down for a supervised
+	// restart, so a gate left paused is moot), and shutdownOnPanic covers a
+	// panic, which bark recovers without ending the process.
+	defer n.shutdownOnPanic()
 	if n.bark != nil {
 		n.bark.PauseDB()
 	}
@@ -2443,8 +2461,9 @@ func (n *Node) Truncate(
 		return 0, fmt.Errorf("quiesce: %w", err)
 	}
 	// See Restore's identical PauseDB placement for why this must happen
-	// here, before storage is closed, and why every exit path from here on
-	// is safe with the gate left paused.
+	// here, before storage is closed, and how each exit from here on ends the
+	// pause or the process.
+	defer n.shutdownOnPanic()
 	if n.bark != nil {
 		n.bark.PauseDB()
 	}

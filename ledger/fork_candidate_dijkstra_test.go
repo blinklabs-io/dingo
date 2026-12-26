@@ -1,0 +1,339 @@
+// Copyright 2026 Blink Labs Software
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package ledger
+
+import (
+	"context"
+	"encoding/hex"
+	"math/big"
+	"testing"
+
+	"github.com/blinklabs-io/dingo/database/ledgerdb"
+	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/event"
+	"github.com/blinklabs-io/dingo/ledger/eras"
+	"github.com/blinklabs-io/dingo/ledger/snapshot"
+	"github.com/blinklabs-io/gouroboros/cbor"
+	gledger "github.com/blinklabs-io/gouroboros/ledger"
+	"github.com/blinklabs-io/gouroboros/ledger/babbage"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// dijkstraForkBlock returns an empty Dijkstra block as decoded from the wire.
+func dijkstraForkBlock(
+	t *testing.T,
+	number, slot uint64,
+	prevHash []byte,
+) gledger.Block {
+	t.Helper()
+	block := &dijkstra.DijkstraBlock{
+		BlockHeader: &dijkstra.DijkstraBlockHeader{
+			BabbageBlockHeader: babbage.BabbageBlockHeader{
+				Body: babbage.BabbageBlockHeaderBody{
+					BlockNumber: number,
+					Slot:        slot,
+					PrevHash:    lcommon.NewBlake2b256(prevHash),
+					VrfKey:      make([]byte, 32),
+					VrfResult: lcommon.VrfResult{
+						Output: make([]byte, 64),
+						Proof:  make([]byte, 80),
+					},
+					OpCert: babbage.BabbageOpCert{
+						HotVkey:   make([]byte, 32),
+						Signature: make([]byte, 64),
+					},
+					ProtoVersion: babbage.BabbageProtoVersion{
+						Major: uint64(dijkstra.MinProtocolVersionDijkstra),
+					},
+				},
+				Signature: make([]byte, 448),
+			},
+		},
+	}
+	body, err := block.BlockBody.MarshalCBOR()
+	require.NoError(t, err)
+	block.BlockHeader.Body.BlockBodySize = uint64(len(body))
+	block.BlockHeader.Body.BlockBodyHash = lcommon.Blake2b256Hash(body)
+	encoded, err := block.MarshalCBOR()
+	require.NoError(t, err)
+	decoded, err := gledger.NewBlockFromCbor(
+		dijkstra.BlockTypeDijkstra, encoded,
+	)
+	require.NoError(t, err)
+	return decoded
+}
+
+// TestForkCandidateRatifiesAtDijkstraBoundary validates a candidate that
+// crosses two Dijkstra epoch boundaries. A parameter change lowering the
+// header size limit is ratified at the first from the post-enactment mark
+// distribution, which alone holds enough SPO stake, and enacted at the second, where the candidate's block is then
+// too large. The selected chain's snapshot state is not touched.
+func TestForkCandidateRatifiesAtDijkstraBoundary(t *testing.T) {
+	t.Parallel()
+
+	const (
+		firstEpochLength = 100
+		genesisEpoch     = 432_000
+		yesPool          = "dfc-yes-pool-222222222222222"
+		silentPool       = "dfc-silent-pool-111111111111"
+	)
+	fixture := newForkCandidateFixture(t, firstEpochLength)
+	ls, db := fixture.ls, fixture.ls.db
+	ls.config.EnableDijkstra = true
+	ls.activeEras = eras.ActiveEras(true)
+	ls.config.CardanoNodeConfig = newTestEraHistoryCfg(t)
+	ls.config.CardanoNodeConfig.ShelleyGenesisHash = hex.EncodeToString(
+		testHashBytes("shelley-genesis"),
+	)
+
+	nonce := testHashBytes("dijkstra-fork-epoch")
+	require.NoError(t, seedDB(t, db).SetEpoch(
+		0, 0, nonce, nonce, nonce, nil, eras.DijkstraEraDesc.Id,
+		1000, firstEpochLength, nil,
+	))
+
+	rat := func(n, d int64) cbor.Rat { return cbor.Rat{Rat: big.NewRat(n, d)} }
+	pparams := &dijkstra.DijkstraProtocolParameters{}
+	pparams.ConwayProtocolParameters = *donationTestConwayPParams(
+		dijkstra.MinProtocolVersionDijkstra,
+	)
+	pparams.MinCommitteeSize = 1
+	pparams.MaxBlockBodySize = 100_000
+	pparams.MaxBlockHeaderSize = 100_000
+	pparams.DRepVotingThresholds = conway.DRepVotingThresholds{
+		MotionNoConfidence:    rat(0, 1),
+		CommitteeNormal:       rat(0, 1),
+		CommitteeNoConfidence: rat(0, 1),
+		UpdateToConstitution:  rat(0, 1),
+		HardForkInitiation:    rat(0, 1),
+		PpNetworkGroup:        rat(0, 1),
+		PpEconomicGroup:       rat(0, 1),
+		PpTechnicalGroup:      rat(0, 1),
+		PpGovGroup:            rat(0, 1),
+		TreasuryWithdrawal:    rat(0, 1),
+	}
+	encodedPParams, err := cbor.Encode(pparams)
+	require.NoError(t, err)
+	require.NoError(t, seedDB(t, db).SetPParams(
+		encodedPParams, 0, 0, eras.DijkstraEraDesc.Id, nil,
+	))
+
+	// The yes pool holds 3000 of 8000 until the withdrawal enacted at the
+	// first boundary credits its delegator, after which it clears 51%.
+	seedLiveDelegatedStakeAtSlot(t, db, yesPool, 3_000, 5)
+	seedLiveDelegatedStakeAtSlot(t, db, silentPool, 5_000, 5)
+	// Journal the delegated outputs as part of the ancestor's state, so the
+	// candidate's rollback to the ancestor keeps them.
+	require.NoError(t, OpenLiveSetForTest(t, db).ApplyUtxoChanges(
+		&fixture.ancestorTip.Point, nil,
+	))
+
+	coldCredential := repeatByte(28, 0xE1)
+	hotCredential := repeatByte(28, 0xE2)
+	require.NoError(
+		t,
+		seedDB(
+			t,
+			db,
+		).SetCommitteeMembers(context.Background(), []*models.CommitteeMember{{
+			ColdCredHash: coldCredential,
+			ExpiresEpoch: 1000,
+			AddedSlot:    1,
+		}}, nil),
+	)
+	require.NoError(
+		t,
+		seedDB(
+			t,
+			db,
+		).SetCommitteeQuorum(context.Background(), big.NewRat(1, 1), 1, nil),
+	)
+	committeeSeedAuthorization(
+		t, db,
+		lcommon.Credential{Credential: lcommon.NewBlake2b224(coldCredential)},
+		lcommon.Credential{Credential: lcommon.NewBlake2b224(hotCredential)},
+		1, 1,
+	)
+
+	// seedLiveDelegatedStakeAtSlot delegates the pool's own name as the
+	// staking key.
+	withdrawTo, err := lcommon.NewAddressFromParts(
+		lcommon.AddressTypeNoneKey, lcommon.AddressNetworkTestnet,
+		nil, []byte(yesPool),
+	)
+	require.NoError(t, err)
+	withdrawalCbor, err := cbor.Encode(&lcommon.TreasuryWithdrawalGovAction{
+		Type:        uint(lcommon.GovActionTypeTreasuryWithdrawal),
+		Withdrawals: map[*lcommon.Address]uint64{&withdrawTo: 10_000},
+	})
+	require.NoError(t, err)
+	require.NoError(
+		t,
+		seedDB(t, db).SetNetworkState(1_000_000, 1_000_000, 5, nil),
+	)
+	ratifiedEpoch, ratifiedSlot := uint64(0), uint64(5)
+	require.NoError(
+		t,
+		seedDB(
+			t,
+			db,
+		).SetGovernanceProposal(context.Background(), &models.GovernanceProposal{
+			TxHash:        repeatByte(32, 0x73),
+			ActionType:    uint8(lcommon.GovActionTypeTreasuryWithdrawal),
+			ProposedEpoch: 0,
+			ExpiresEpoch:  30,
+			ReturnAddress: append([]byte{0xe0}, repeatByte(28, 0)...),
+			AnchorURL:     "https://example.invalid/dijkstra-fork-withdrawal",
+			AnchorHash:    repeatByte(32, 0x74),
+			GovActionCbor: withdrawalCbor,
+			RatifiedEpoch: &ratifiedEpoch,
+			RatifiedSlot:  &ratifiedSlot,
+			AddedSlot:     1,
+		}, nil),
+	)
+
+	const enactedHeaderSize = uint(10)
+	headerSize := enactedHeaderSize
+	action := &dijkstra.DijkstraParameterChangeGovAction{}
+	action.ParamUpdate.MaxBlockHeaderSize = &headerSize
+	actionCbor, err := cbor.Encode(action)
+	require.NoError(t, err)
+	txHash := repeatByte(32, 0x71)
+	require.NoError(
+		t,
+		seedDB(
+			t,
+			db,
+		).SetGovernanceProposal(context.Background(), &models.GovernanceProposal{
+			TxHash:        txHash,
+			ActionType:    uint8(lcommon.GovActionTypeParameterChange),
+			ProposedEpoch: 0,
+			ExpiresEpoch:  30,
+			ReturnAddress: append([]byte{0xe1}, repeatByte(28, 0)...),
+			AnchorURL:     "https://example.invalid/dijkstra-fork",
+			AnchorHash:    repeatByte(32, 0x72),
+			GovActionCbor: actionCbor,
+			AddedSlot:     1,
+		}, nil),
+	)
+	proposal, err := seedDB(
+		t,
+		db,
+	).GetGovernanceProposal(context.Background(), txHash, 0, nil)
+	require.NoError(t, err)
+	for _, vote := range []*models.GovernanceVote{
+		{VoterType: models.VoterTypeCC, VoterCredential: hotCredential},
+		{VoterType: models.VoterTypeSPO, VoterCredential: []byte(yesPool)},
+	} {
+		vote.ProposalID = proposal.ID
+		vote.Vote = models.VoteYes
+		vote.AddedSlot = 2
+		require.NoError(
+			t,
+			seedDB(t, db).SetGovernanceVote(context.Background(), vote, nil),
+		)
+	}
+
+	mgr := snapshot.NewManager(ls.ledgerDB(), newTestEventBus(t, nil), nil)
+	liveCalls := 0
+	ls.SetEpochBoundarySnapshotStakeHook(
+		func(txn ledgerdb.Txn, evt event.EpochTransitionEvent) error {
+			liveCalls++
+			return mgr.ComputeEpochBoundarySnapshot(t.Context(), txn, evt)
+		},
+	)
+	ls.SetEpochBoundarySnapshotHook(
+		func(txn ledgerdb.Txn, evt event.EpochTransitionEvent) error {
+			liveCalls++
+			return mgr.CaptureEpochBoundarySnapshot(t.Context(), txn, evt)
+		},
+	)
+	ls.SetCurrentBoundarySPOStakeHook(
+		func(
+			txn ledgerdb.Txn,
+			evt event.EpochTransitionEvent,
+			incomingEraID uint,
+		) ([]*models.PoolStakeSnapshot, error) {
+			liveCalls++
+			return mgr.CurrentBoundarySPOStakeRows(
+				t.Context(),
+				txn,
+				evt,
+				incomingEraID,
+			)
+		},
+	)
+	var validationEpochs []uint64
+	ls.SetValidationBoundarySPOStakeHook(
+		func(
+			txn ledgerdb.Txn,
+			evt event.EpochTransitionEvent,
+			incomingEraID uint,
+		) ([]*models.PoolStakeSnapshot, error) {
+			validationEpochs = append(validationEpochs, evt.NewEpoch)
+			return mgr.ValidationBoundarySPOStakeRows(
+				t.Context(),
+				txn,
+				evt,
+				incomingEraID,
+			)
+		},
+	)
+
+	first := dijkstraForkBlock(
+		t, fixture.ancestorTip.BlockNumber+1, firstEpochLength+1,
+		fixture.ancestorTip.Point.Hash,
+	)
+	second := dijkstraForkBlock(
+		t, first.BlockNumber()+1, firstEpochLength+genesisEpoch+1,
+		first.Hash().Bytes(),
+	)
+	validate := func(blocks ...gledger.Block) error {
+		return ls.validateForkCandidate(
+			t.Context(), fixture.ancestorTip.Point, fixture.currentTip,
+			blocks, nil,
+		)
+	}
+
+	require.NoError(t, validate(first),
+		"the limit is unchanged in the epoch that ratifies it")
+	validationEpochs = nil
+	err = validate(first, second)
+	require.ErrorContains(t, err, "validate candidate block at slot 432101",
+		"the candidate must enact what it ratified at its own boundary")
+	require.ErrorContains(t, err, "header")
+	assert.Equal(t, []uint64{1, 2}, validationEpochs)
+
+	assert.Zero(t, liveCalls,
+		"validation must not use the snapshot manager's shared pending state")
+	after, err := seedDB(
+		t,
+		db,
+	).GetGovernanceProposal(context.Background(), txHash, 0, nil)
+	require.NoError(t, err)
+	assert.Nil(t, after.RatifiedEpoch)
+	for _, epoch := range []uint64{1, 2} {
+		rows, err := seedDB(
+			t,
+			db,
+		).GetPoolStakeSnapshotsByEpoch(epoch, "mark", nil)
+		require.NoError(t, err)
+		assert.Empty(t, rows)
+	}
+}
