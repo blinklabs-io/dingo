@@ -21,10 +21,13 @@ import (
 )
 
 // A block's hash is held once, in block_identity, and every transaction of the
-// block refers to it by integer id. Dictionary rows are never deleted, like
+// block refers to it by integer id. Dictionary rows are not deleted, like
 // asset_identity: a row left by a rolled-back block is unreachable because
 // every read starts from applied_transaction, and the same hash gets the same
-// row if the block is applied again. Ids are therefore resolved against the
+// row if the block is applied again. The exception is the dropped hash index
+// window: a block applied again would take a second row with the same hash,
+// so the drop prunes the rows no applied transaction names and a rollback
+// deletes those of the blocks it undoes. Ids are therefore resolved against the
 // database and remembered only by a batch accumulator, for its own SQL
 // transaction: every rollback resets the accumulator, so a rolled-back insert
 // cannot leave a stale id behind.

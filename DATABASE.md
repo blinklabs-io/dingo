@@ -388,7 +388,11 @@ user-visible change for anyone reading the metadata database with SQL:
   surfaces as a transaction.
 - `block_identity` is `id` and `hash` (unique, `NOT NULL`): one row per block
   hash ever written to `applied_transaction`, so each hash is stored once
-  instead of once per transaction row and index entry. Rows are never deleted.
+  instead of once per transaction row and index entry. A rollback deletes the
+  rows of the blocks it undoes while the hash indexes are dropped, and dropping
+  them deletes the rows no applied transaction names (see [Dropped hash
+  indexes](#dropped-hash-indexes-and-the-live-output-map)); otherwise rows are
+  never deleted.
 - `utxo` is `id`, `tx_id`, `output_idx`, `collateral_return_for_tx_id`,
   `payment_key_id`, `staking_key_id`, `credential_tag`, `datum_id`, `amount`,
   `payment_script`, `added_slot`, `created_slot`, `created_block_index` and
@@ -5603,15 +5607,20 @@ CONFLICT (hash)` inserts.
 They stay resident when the ledger tip is a Dijkstra block, because a closure
 replay looks up any stored transaction by hash, and when the store holds
 applied transactions past the IndexerDB tip, as an interrupted history backfill
-leaves it; a resumed cycle in either state rebuilds them before replaying, as
-does a batch that reaches a Dijkstra block.
+leaves it. A resumed cycle in either state rebuilds them before replaying, as
+does a batch that reaches a Dijkstra block. A resumed cycle whose ledger tip
+has left the chain cannot read the tip's era and keeps them dropped until such
+a batch.
 
 While they are dropped the writer keeps a map of every live output, keyed by
 transaction hash and output index, to the transaction and `utxo` row ids, and
 binds those ids where a statement would otherwise find rows by hash. It is read
 from the tables on the first write after a start, and again after a rollback or
-a row deletion. Consequences while it is in use: an output already spent does
-not resolve by reference, and a fully spent transaction is evicted, so a second
+a row deletion. A drop that fails and cannot re-read its marker leaves the
+mode unknown: every write transaction re-reads the marker before its first
+statement, and `HashIndexesDeferred` reports the indexes as dropped until then,
+so a replay that needs them rebuilds them. Consequences while it is in use: an
+output already spent does not resolve by reference, and a fully spent transaction is evicted, so a second
 spend of it in a later batch of an invalid chain is skipped rather than
 reported as `types.ErrUtxoConflict`. Block identities are inserted without a
 lookup, so the drop first deletes the `block_identity` rows no applied
