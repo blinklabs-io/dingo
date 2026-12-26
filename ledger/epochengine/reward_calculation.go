@@ -4928,13 +4928,19 @@ func rewardAccountOutputs(
 	boundarySlot uint64,
 	accountRewards []rewards.AccountReward,
 ) []*models.RewardAccountOutput {
-	ret := make([]*models.RewardAccountOutput, 0, len(accountRewards))
-	for _, reward := range accountRewards {
-		stakingKey := make([]byte, rewards.CredentialHashSize)
+	const keySize = rewards.CredentialHashSize
+	const stride = 2 * keySize
+	ret := make([]*models.RewardAccountOutput, len(accountRewards))
+	rows := make([]models.RewardAccountOutput, len(accountRewards))
+	keys := make([]byte, len(accountRewards)*stride)
+	for i, reward := range accountRewards {
+		start := i * stride
+		// Bound each key's capacity so an append cannot overwrite its neighbor.
+		stakingKey := keys[start : start+keySize : start+keySize]
+		poolKeyHash := keys[start+keySize : start+stride : start+stride]
 		copy(stakingKey, reward.Credential.Hash[:])
-		poolKeyHash := make([]byte, rewards.CredentialHashSize)
 		copy(poolKeyHash, reward.PoolID[:])
-		ret = append(ret, &models.RewardAccountOutput{
+		rows[i] = models.RewardAccountOutput{
 			Epoch:         epoch,
 			CredentialTag: reward.Credential.Tag,
 			StakingKey:    stakingKey,
@@ -4944,7 +4950,8 @@ func rewardAccountOutputs(
 			Spendable:     reward.Spendable,
 			CapturedSlot:  capturedSlot,
 			BoundarySlot:  boundarySlot,
-		})
+		}
+		ret[i] = &rows[i]
 	}
 	return ret
 }
