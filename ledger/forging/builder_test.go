@@ -2490,7 +2490,7 @@ func (m *mockEpochNonceProvider) EpochNonce(
 
 // setupTestCredentials creates a temporary directory with test key files
 // and returns loaded pool credentials for testing.
-func setupTestCredentials(t *testing.T) *PoolCredentials {
+func setupTestCredentials(t testing.TB) *PoolCredentials {
 	t.Helper()
 	vrfPath, kesPath, opCertPath := createTestKeys(t)
 	creds := NewPoolCredentials()
