@@ -2411,7 +2411,10 @@ type LedgerState struct {
 	ratificationJob              *ratificationJob
 	ratificationWG               sync.WaitGroup
 	ratificationSeq              atomic.Uint64
-	validationEnabled            bool
+	// ratificationTimers times the retry of a failed ratification write; nil
+	// uses the system timer.
+	ratificationTimers retryTimers
+	validationEnabled  bool
 	// Sync progress reporting (Fix 4)
 	syncProgressLastLog  time.Time     // last time we logged sync progress
 	syncProgressLastSlot uint64        // slot at last progress log (for rate calc)

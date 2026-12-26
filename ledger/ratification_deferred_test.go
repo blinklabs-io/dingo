@@ -38,6 +38,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/ledger/governance"
 	"github.com/blinklabs-io/dingo/ledger/snapshot"
@@ -111,9 +112,25 @@ func (d *ratificationWriteDB) wait(
 	return job
 }
 
-func (d *ratificationWriteDB) failAndWait(ls *LedgerState) {
+// failAndWait fails the held write and returns once the job waits to try
+// again, on a timer that never fires, so the record stays unwritten.
+func (d *ratificationWriteDB) failAndWait(
+	t *testing.T,
+	ls *LedgerState,
+) *heldRetryTimers {
+	t.Helper()
+	timers := &heldRetryTimers{armed: make(chan struct{}, 1)}
+	ls.ratificationTimers = timers
 	d.finish(errors.New("ratification write unavailable"))
-	ls.ratificationWG.Wait()
+	testutil.RequireReceive(t, timers.armed, testutil.AsyncWait,
+		"the failed write was not scheduled for another try")
+	// A hand-built ledger has no shutdown signal, so end the held retry
+	// before the cleanup that closes the ledger waits for it.
+	ls.ratificationMu.Lock()
+	job := ls.ratificationJob
+	ls.ratificationMu.Unlock()
+	t.Cleanup(job.settle)
+	return timers
 }
 
 func (s *govDiffScenario) proposalByMarker(
@@ -141,7 +158,7 @@ func TestNextBoundaryWritesUndeliveredRatification(t *testing.T) {
 	writer := holdRatificationWrite(t, s.ls)
 	s.run(t, 1, func(*LedgerState) {})
 	job := writer.wait(t, s.ls, 742)
-	writer.failAndWait(s.ls)
+	writer.failAndWait(t, s.ls)
 	stored, err := loadPendingRatification(s.ls.ledgerDB(), nil)
 	require.NoError(t, err)
 	require.Equal(t, &job.record, stored)
@@ -187,26 +204,30 @@ func TestDecidedRatificationWaitsForBoundaryWriter(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name       string
-		finish     func(release, settle, closeLedger func())
+		finish     func(release, settle, closeLedger, endJob func())
 		wantWrites int
 		retry      bool
 	}{
 		{
 			name:       "boundary releases its writer",
-			finish:     func(release, _, _ func()) { release() },
+			finish:     func(release, _, _, _ func()) { release() },
 			wantWrites: 1,
 		},
 		{
 			name:   "boundary applies the decision itself",
-			finish: func(_, settle, _ func()) { settle() },
+			finish: func(_, settle, _, _ func()) { settle() },
 		},
 		{
 			name:   "ledger closes",
-			finish: func(_, _, closeLedger func()) { closeLedger() },
+			finish: func(_, _, closeLedger, _ func()) { closeLedger() },
+		},
+		{
+			name:   "job's context ends",
+			finish: func(_, _, _, endJob func()) { endJob() },
 		},
 		{
 			name:       "rollback retries a retained decision",
-			finish:     func(release, _, _ func()) { release() },
+			finish:     func(release, _, _, _ func()) { release() },
 			wantWrites: 1,
 			retry:      true,
 		},
@@ -234,6 +255,8 @@ func TestDecidedRatificationWaitsForBoundaryWriter(t *testing.T) {
 				release := ls.beginRewardPrecomputeBoundary()
 				defer release()
 
+				ctx, endJob := context.WithCancel(t.Context())
+				defer endJob()
 				workerDone := make(chan struct{})
 				go func() {
 					defer close(workerDone)
@@ -242,7 +265,7 @@ func TestDecidedRatificationWaitsForBoundaryWriter(t *testing.T) {
 						ls.ratificationWG.Wait()
 						return
 					}
-					ls.applyRatificationJob(t.Context(), job)
+					ls.applyRatificationJob(ctx, job)
 				}()
 				synctest.Wait()
 				require.Empty(t, db.writes,
@@ -253,7 +276,7 @@ func TestDecidedRatificationWaitsForBoundaryWriter(t *testing.T) {
 				default:
 				}
 
-				tc.finish(release, job.settle, closeLedger)
+				tc.finish(release, job.settle, closeLedger, endJob)
 				synctest.Wait()
 				select {
 				case <-workerDone:
@@ -366,7 +389,7 @@ func TestRollbackDiscardsRatificationOfRemovedBoundary(t *testing.T) {
 			fxTip(t, s.ls, fxPoint(74_199))
 			s.run(t, 1, func(*LedgerState) {})
 			job := writer.wait(t, s.ls, 742)
-			writer.failAndWait(s.ls)
+			writer.failAndWait(t, s.ls)
 			fxTip(t, s.ls, fxPoint(74_200))
 
 			// The record goes with the set's rollback, so the rollback
