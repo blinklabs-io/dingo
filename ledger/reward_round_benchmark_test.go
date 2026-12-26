@@ -79,6 +79,14 @@ func newRewardBenchmarkLedger(
 // finished round. The credit write is measured by the IndexerDB deriver's
 // BenchmarkCreditRewardRounds.
 func BenchmarkRewardRound(b *testing.B) {
+	benchmarkRewardRound(b, 7)
+}
+
+func BenchmarkRewardRoundPrefilter(b *testing.B) {
+	benchmarkRewardRound(b, 6)
+}
+
+func benchmarkRewardRound(b *testing.B, protocolMajor uint) {
 	for _, delegators := range []int{10_000, 100_000, 500_000} {
 		b.Run(fmt.Sprintf("delegators=%d", delegators), func(b *testing.B) {
 			const (
@@ -94,7 +102,7 @@ func BenchmarkRewardRound(b *testing.B) {
 				ls, db, release := newRewardBenchmarkLedger(
 					b, 100_000_000+uint64(delegators)*uint64(100+4*perPool)*3,
 				)
-				seedMultiPoolRewardInputs(b, db, poolCount, perPool, 7)
+				seedMultiPoolRewardInputs(b, db, poolCount, perPool, protocolMajor)
 				b.StartTimer()
 
 				start := time.Now()
