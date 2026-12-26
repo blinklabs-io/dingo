@@ -1766,13 +1766,14 @@ type LedgerState struct {
 	// utxoSetApplyMu is held exclusively while a committed batch is applied
 	// to config.UtxoSet and dropped from the maps, and for reading while a
 	// reader merges committed batches over the set. The per-header snapshot
-	// row and ready summary reads do not take it (see snapshotRowView).
+	// row and ready summary reads do not take it (see readStableOfApplies).
 	utxoSetApplyMu sync.RWMutex
 	// utxoSetApplies counts the batches begun applying to config.UtxoSet. It
 	// is raised under utxoSetApplyMu held exclusively, before the set
 	// changes, so a reader that takes it with the staged batches under the
 	// read lock knows the set's ledger-driven rows changed since when it
-	// differs.
+	// differs. The lock-free header reads take it before listing the batches
+	// and read again when it changed by the end of the set read.
 	utxoSetApplies atomic.Uint64
 	tipDensity     densityObservation
 	cardinality    cardinalityObservation

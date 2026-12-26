@@ -165,11 +165,17 @@ func (s stagingLedgerDB) GetTotalActiveStake(
 	// Header verification asks for the total of every header a peer delivers,
 	// and a ready summary answers it alone. That read does not take
 	// utxoSetApplyMu, which a commit's apply holds exclusively for as long as
-	// the set takes to write it: like a snapshot row (see snapshotRowView),
-	// the summary row comes out the same as under the lock.
-	if sm, err := s.ls.summaryView(er, sr, txn, epoch); err == nil &&
-		summaryAnswersTotalActiveStake(sm, snapshotType) {
-		return totalActiveStakeFrom(sm, snapshotType, nil)
+	// the set takes to write it: like a snapshot row (see
+	// readStableOfApplies), the summary row comes out the same as under the
+	// lock.
+	var ready *models.EpochSummary
+	if err := s.ls.readStableOfApplies(func() error {
+		sm, err := s.ls.summaryView(er, sr, txn, epoch)
+		ready = sm
+		return err
+	}); err == nil &&
+		summaryAnswersTotalActiveStake(ready, snapshotType) {
+		return totalActiveStakeFrom(ready, snapshotType, nil)
 	}
 	// One lock hold, so a commit's set apply cannot land between the summary
 	// and the snapshot rows.
