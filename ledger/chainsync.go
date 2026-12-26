@@ -3820,15 +3820,23 @@ func (ls *LedgerState) clearRollbackHistory() {
 	ls.rollbackCounts = nil
 }
 
-// rollbackOffersNoLongerChain reports whether a peer's rollback is one the
-// local chain should not follow: the target is a block on our primary chain
-// below the header tip, and the peer advertises a tip whose block number is no
-// higher than ours, so Praos keeps the incumbent. The advertised block number
-// is trusted only in this direction; a peer understating it keeps us on our
-// own chain. A rollback the node can apply, or one past the security parameter
-// on a competing chain, is such a rollback; other refusals keep their own
-// handling.
-func (ls *LedgerState) rollbackOffersNoLongerChain(
+// rollbackDeferredToForkResolution reports whether a peer's rollback must not
+// truncate the selected chain when it arrives: the target is a block on our
+// primary chain below the header tip, and either the peer advertises a tip no
+// higher than ours, or the node can apply the rollback within the security
+// parameter and the rollback is shallow enough for the peer's suffix to
+// overtake our tip before the header mismatch limit resyncs the connection.
+//
+// A rollback only says where the peer's cursor moved. Truncating on it would
+// expose the primary chain and the applied ledger to a suffix that has not
+// been fetched, let alone validated, and a peer advertising no longer a chain
+// offers nothing to switch to at all. The chain stays; headers the peer sends
+// that beat our tip resolve as forks through tryResolveFork, which switches
+// only after the candidate validates and enforces the security parameter. The
+// advertised block number is trusted only to keep our chain; a peer
+// understating it stays on our own chain. A no-longer peer's rollback past the
+// security parameter is also deferred; other refusals keep their own handling.
+func (ls *LedgerState) rollbackDeferredToForkResolution(
 	e ChainsyncEvent,
 	localTip ochainsync.Tip,
 ) bool {
@@ -3839,15 +3847,28 @@ func (ls *LedgerState) rollbackOffersNoLongerChain(
 	if len(e.Point.Hash) == 0 || e.Point.Slot >= localTip.Point.Slot {
 		return false
 	}
-	if peerTip.BlockNumber > localTip.BlockNumber {
-		return false
-	}
 	onChain, err := ls.historicalPointOnPrimaryChain(e.Point, localTip)
 	if err != nil || !onChain {
 		return false
 	}
-	return ls.rollbackIsAppliable(e.Point) ||
-		ls.competingRollbackTooDeep(e, localTip)
+	peerNoLonger := peerTip.BlockNumber <= localTip.BlockNumber
+	if !ls.rollbackIsAppliable(e.Point) {
+		return peerNoLonger && ls.competingRollbackTooDeep(e, localTip)
+	}
+	if peerNoLonger {
+		return true
+	}
+	// A longer peer needs one header per block it forks below our applied
+	// tip, plus one, to overtake it, and each header that does not yet beat
+	// our tip counts as a mismatch. A mismatch clears the queued headers and
+	// resolves against the applied tip, so queued headers add no depth.
+	appliedTip := ls.chain.Tip()
+	target, err := ls.blockByHash(ls.lifecycleContext(), e.Point.Hash)
+	if err != nil || target.Number > appliedTip.BlockNumber {
+		return false
+	}
+	return appliedTip.BlockNumber-target.Number+1 <
+		headerMismatchResyncThreshold
 }
 
 // competingRollbackTooDeep reports whether e asks us to cross more than the
@@ -3938,17 +3959,20 @@ func (ls *LedgerState) handleEventChainsyncRollback(
 	}
 
 	// Praos never shrinks the selected chain because a peer rolled back. A
-	// peer that rolls back to an ancestor on our chain while advertising a
-	// tip no longer than ours offers nothing better, so applying its rollback
-	// would drop a preferred block (a slot-battle winner) and let a header
-	// replayed for the losing block extend the shortened chain. Keep the
-	// chain, even past the security parameter: the rollback only moves that
-	// peer's candidate, which is no reason to reject the peer. Headers it
-	// sends afterwards that do beat our tip are resolved as forks by
-	// tryResolveFork, which enforces the security parameter.
-	if ls.rollbackOffersNoLongerChain(e, localTip) {
+	// peer that rolls back to an ancestor on our chain offers a chain only
+	// once its headers beat our tip, and applying its rollback first would
+	// drop a preferred block (a slot-battle winner), let a header replayed
+	// for the losing block extend the shortened chain, and leave the primary
+	// chain and applied ledger on a suffix that never validated. Keep the
+	// chain, even past the security parameter when the peer's tip is no
+	// longer than ours: the rollback only moves that peer's candidate, which
+	// is no reason to reject the peer. Headers it sends afterwards that do
+	// beat our tip are resolved as forks by tryResolveFork, which validates
+	// the candidate and enforces the security parameter before it replaces
+	// anything.
+	if ls.rollbackDeferredToForkResolution(e, localTip) {
 		ls.config.Logger.Debug(
-			"ignoring rollback from peer whose tip is no longer than ours",
+			"deferring peer rollback to fork resolution, keeping local chain",
 			"component", "ledger",
 			"slot", e.Point.Slot,
 			"local_tip_slot", localTip.Point.Slot,
