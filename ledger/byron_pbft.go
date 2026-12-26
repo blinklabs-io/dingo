@@ -1007,14 +1007,37 @@ func (ls *LedgerState) validateByronShelleyTransition(
 	newEpoch uint64,
 	blockEraID uint,
 ) (uint64, bool, error) {
-	entry, ok := ls.eraShape().EraForID(ledgerbyron.EraIdByron)
-	if !ok || entry.NextEraTrigger.Kind != hardfork.TriggerAtVersion {
+	entry, ok := ls.byronVersionTriggerEntry()
+	if !ok {
 		return newEpoch, false, nil
 	}
 	state, err := ls.byronPBFTStateAtTip(ctx, ls.Tip())
 	if err != nil {
 		return 0, false, fmt.Errorf("check Byron transition: %w", err)
 	}
+	return ls.checkByronShelleyTransition(state, entry, newEpoch, blockEraID)
+}
+
+// byronVersionTriggerEntry returns the Byron era's shape entry when its
+// successor is triggered by a protocol version, the case the transition gate
+// covers.
+func (ls *LedgerState) byronVersionTriggerEntry() (hardfork.ShapeEntry, bool) {
+	entry, ok := ls.eraShape().EraForID(ledgerbyron.EraIdByron)
+	if !ok || entry.NextEraTrigger.Kind != hardfork.TriggerAtVersion {
+		return hardfork.ShapeEntry{}, false
+	}
+	return entry, true
+}
+
+// checkByronShelleyTransition applies the Byron-to-Shelley gate to state, the
+// Byron PBFT state after the last block before the boundary. Fork candidate
+// validation calls it with the state it has advanced along the candidate.
+func (ls *LedgerState) checkByronShelleyTransition(
+	state byronPBFTState,
+	entry hardfork.ShapeEntry,
+	newEpoch uint64,
+	blockEraID uint,
+) (uint64, bool, error) {
 	// A state rebuilt from a trusted start after genesis cannot see the
 	// candidate that start inherited, so it has no basis to refuse.
 	if !state.update.Initialized() || !state.update.Complete() {

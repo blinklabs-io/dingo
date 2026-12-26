@@ -15,12 +15,15 @@
 package ledger
 
 import (
+	"math/big"
 	"testing"
 	"time"
 
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
+	"github.com/blinklabs-io/dingo/ledger/byronupdate"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
@@ -90,4 +93,139 @@ func TestForkCandidateValidationEnforcesByronPBFTState(t *testing.T) {
 			require.ErrorContains(t, err, tc.wantErr)
 		})
 	}
+}
+
+// A Byron fork candidate is measured against the protocol parameters the
+// update state adopted at the point each block applies, as block application
+// does, and not against Byron genesis: a block whose header exceeds an
+// adopted limit is rejected before the selected chain is rolled back.
+func TestForkCandidateValidationUsesAdoptedByronParameters(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		// headerLimit returns the adopted maximum header size for a header
+		// of the given size.
+		headerLimit func(headerSize int64) int64
+		wantErr     string
+	}{
+		{
+			"header at the adopted limit",
+			func(size int64) int64 { return size },
+			"",
+		},
+		{
+			"header over the adopted limit",
+			func(size int64) int64 { return size - 1 },
+			"exceeds maxHeaderSize",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := newByronUpdateBlockfetchChain(t)
+			ancestor := c.signedBlock(
+				t, 6, 1, lcommon.NewBlake2b256(c.parent.Hash),
+				byronUpdatePayload(nil), false,
+			)
+			c.deliver(t, ancestor)
+			done, cancel := c.startApply(t)
+			defer cancel()
+			testutil.WaitForCondition(t, func() bool {
+				return string(c.ls.Tip().Point.Hash) ==
+					string(ancestor.Hash().Bytes())
+			}, 20*time.Second, "ledger tip must reach the ancestor")
+			cancel()
+			<-done
+
+			candidate := c.signedBlock(
+				t, 7, 2, ancestor.Hash(), byronUpdatePayload(nil), false,
+			)
+			// Genesis allows a 2 MB header; the update state adopted a
+			// limit at or just under the candidate's header.
+			genesis, err := c.ls.byronGenesisProtocolParameters()
+			require.NoError(t, err)
+			adopted := genesis.Clone()
+			adopted.MaxHeaderSize = big.NewInt(
+				tc.headerLimit(int64(len(candidate.Header().Cbor()))),
+			)
+			config, err := c.ls.byronPBFTConfig()
+			require.NoError(t, err)
+			state, err := newByronPBFTState(config, adopted)
+			require.NoError(t, err)
+			state.update = state.update.Advance(0, 0)
+			c.ls.Lock()
+			c.ls.byronPBFT.state = state
+			c.ls.byronPBFT.tip = ocommon.NewPoint(
+				ancestor.SlotNumber(), ancestor.Hash().Bytes(),
+			)
+			c.ls.byronPBFT.initialized = true
+			c.ls.publishSnapshotsLocked()
+			c.ls.Unlock()
+
+			point := ocommon.NewPoint(
+				ancestor.SlotNumber(), ancestor.Hash().Bytes(),
+			)
+			err = c.ls.validateForkCandidate(
+				t.Context(),
+				point,
+				ochainsync.Tip{
+					Point:       point,
+					BlockNumber: ancestor.BlockNumber(),
+				},
+				[]gledger.Block{candidate},
+				nil,
+			)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}
+
+// A fork candidate that leaves Byron is held to the same gate as block
+// application: the Byron update state holds no stable candidate for the next
+// era's protocol version, so a boundary block leaving Byron must be rejected
+// before the selected chain is rolled back.
+func TestForkCandidateValidationRejectsUnadoptedByronShelleyBoundary(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	c := newByronUpdateBlockfetchChain(t)
+	ancestor := c.signedBlock(
+		t, 6, 1, lcommon.NewBlake2b256(c.parent.Hash),
+		byronUpdatePayload(nil), false,
+	)
+	c.deliver(t, ancestor)
+	done, cancel := c.startApply(t)
+	defer cancel()
+	testutil.WaitForCondition(t, func() bool {
+		return string(c.ls.Tip().Point.Hash) ==
+			string(ancestor.Hash().Bytes())
+	}, 20*time.Second, "ledger tip must reach the ancestor")
+	cancel()
+	<-done
+
+	// Epoch 0 spans slots 0-99, so a block at slot 150 opens a later epoch.
+	boundary := &envelopeTestBlock{
+		header: &envelopeTestHeader{
+			cbor:   []byte{0x80},
+			slot:   150,
+			number: ancestor.BlockNumber() + 1,
+			era:    shelley.EraShelley,
+		},
+		cbor: []byte{0x80},
+	}
+	point := ocommon.NewPoint(ancestor.SlotNumber(), ancestor.Hash().Bytes())
+	err := c.ls.validateForkCandidate(
+		t.Context(),
+		point,
+		ochainsync.Tip{Point: point, BlockNumber: ancestor.BlockNumber()},
+		[]gledger.Block{boundary},
+		nil,
+	)
+	var notAdopted byronupdate.TransitionNotAdoptedError
+	require.ErrorAs(t, err, &notAdopted)
 }

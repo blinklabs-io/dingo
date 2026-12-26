@@ -3123,6 +3123,13 @@ func (ls *LedgerState) addHeaderMismatch(key string) int {
 	return ls.headerMismatchCounts[key]
 }
 
+// headerMismatchCount returns the connection key's consecutive mismatches.
+func (ls *LedgerState) headerMismatchCount(key string) uint64 {
+	ls.headerMismatchMu.Lock()
+	defer ls.headerMismatchMu.Unlock()
+	return uint64(max(ls.headerMismatchCounts[key], 0))
+}
+
 // undoHeaderMismatch reverts one addHeaderMismatch for the connection key.
 func (ls *LedgerState) undoHeaderMismatch(key string) {
 	ls.headerMismatchMu.Lock()
@@ -3862,12 +3869,15 @@ func (ls *LedgerState) rollbackDeferredToForkResolution(
 	// tip, plus one, to overtake it, and each header that does not yet beat
 	// our tip counts as a mismatch. A mismatch clears the queued headers and
 	// resolves against the applied tip, so queued headers add no depth.
+	// Deferring leaves the connection's held mismatches in place, and they
+	// count toward the same resync limit.
 	appliedTip := ls.chain.Tip()
 	target, err := ls.blockByHash(ls.lifecycleContext(), e.Point.Hash)
 	if err != nil || target.Number > appliedTip.BlockNumber {
 		return false
 	}
-	return appliedTip.BlockNumber-target.Number+1 <
+	return appliedTip.BlockNumber-target.Number+1+
+		ls.headerMismatchCount(connIdKey(e.ConnectionId)) <
 		headerMismatchResyncThreshold
 }
 

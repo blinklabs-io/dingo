@@ -686,7 +686,10 @@ func (ls *LedgerState) validateForkCandidate(
 		// rules fail against the PBFT state, which the rollback would leave
 		// the node holding: check the suffix against the state at the
 		// intersection first.
-		trackByronPBFT := batchContainsByronBlocks(blocks)
+		// The state is also needed when the suffix leaves Byron directly
+		// after the intersection, for the Byron-to-Shelley gate.
+		trackByronPBFT := batchContainsByronBlocks(blocks) ||
+			currentEra.Id == byron.EraIdByron
 		var byronPBFT byronPBFTState
 		if trackByronPBFT {
 			byronPBFT, err = ls.byronPBFTStateAtTip(ctx, runningTip)
@@ -704,7 +707,7 @@ func (ls *LedgerState) validateForkCandidate(
 				currentEpoch, currentEra, pparams, prevPParams, synthetic,
 					transitionErr = ls.tickForkCandidateEpoch(
 					ctx, txn, runningTip, block, currentEpoch, currentEra,
-					pparams, prevPParams, synthetic,
+					pparams, prevPParams, synthetic, byronPBFT,
 				)
 				if transitionErr != nil {
 					return transitionErr
@@ -756,9 +759,15 @@ func (ls *LedgerState) validateForkCandidate(
 					)
 				}
 			}
+			// A Byron block validates against the parameters its update
+			// state adopted for its epoch, as block application does.
+			blockPParams := pparams
+			if trackByronPBFT {
+				blockPParams = byronBlockPParams(block, byronPBFT, pparams)
+			}
 			delta, err := ls.ledgerProcessBlock(
 				ctx, txn, point, block, true, true, false,
-				expectedPrevHash, parent, offsets, currentEra, pparams,
+				expectedPrevHash, parent, offsets, currentEra, blockPParams,
 				prevPParams, currentEpoch.EpochId, currentEpoch.StartSlot,
 				synthetic,
 			)
@@ -827,6 +836,7 @@ func (ls *LedgerState) tickForkCandidateEpoch(
 	currentPParams lcommon.ProtocolParameters,
 	prevPParams lcommon.ProtocolParameters,
 	synthetic bool,
+	byronPBFT byronPBFTState,
 ) (
 	models.Epoch,
 	eras.EraDesc,
@@ -867,6 +877,21 @@ func (ls *LedgerState) tickForkCandidateEpoch(
 		headerMajorKnown,
 		targetEpoch.EpochId,
 	)
+	// Block application refuses a boundary that leaves Byron before its
+	// update state has a stable candidate for the next era, so the candidate
+	// must too, against the state advanced along the candidate.
+	if currentEra.Id == byron.EraIdByron {
+		if entry, ok := ls.byronVersionTriggerEntry(); ok {
+			if _, _, err := ls.checkByronShelleyTransition(
+				byronPBFT, entry, targetEpoch.EpochId, targetEraID,
+			); err != nil {
+				return currentEpoch, currentEra, currentPParams,
+					prevPParams, synthetic, fmt.Errorf(
+						"candidate byron transition: %w", err,
+					)
+			}
+		}
+	}
 	targetEraID, err = ls.authorizeBoundaryEra(
 		ctx,
 		boundaryEraInputs{

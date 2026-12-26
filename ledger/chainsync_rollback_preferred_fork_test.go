@@ -246,6 +246,69 @@ func TestHandleEventChainsyncRollbackQueuedHeadersKeepChainForLongerPeer(
 	f.requireNoResyncEvent(t)
 }
 
+// Deferring a rollback leaves the connection's header mismatch count in place,
+// and the first header of the peer's replacement chain that does not yet beat
+// our tip adds to it. A depth-1 rollback toward a longer peer is therefore
+// deferred only while the mismatches already held leave room for it under the
+// resync limit; otherwise the first tying header would resync the connection
+// with the chain still unshortened.
+func TestHandleEventChainsyncRollbackCountsHeldMismatchesForLongerPeer(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name     string
+		held     int
+		deferred bool
+	}{
+		{"no held mismatches", 0, true},
+		{"room for the rollback", headerMismatchResyncThreshold - 3, true},
+		{"no room for the rollback", headerMismatchResyncThreshold - 2, false},
+		{"one mismatch from resync", headerMismatchResyncThreshold - 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newBehindPeerFixture(t)
+			localTip := f.ls.chain.Tip()
+			f.ls.headerMismatchMu.Lock()
+			f.ls.headerMismatchCounts = map[string]int{
+				connIdKey(f.connId): tc.held,
+			}
+			f.ls.headerMismatchMu.Unlock()
+
+			err := f.ls.handleEventChainsyncRollback(
+				ChainsyncEvent{
+					ConnectionId: f.connId,
+					Point:        f.pointAtDepth(1),
+					Tip: ochainsync.Tip{
+						Point: ocommon.NewPoint(
+							localTip.Point.Slot+10,
+							testHashBytes("longer-competing-chain-tip"),
+						),
+						BlockNumber: localTip.BlockNumber + 1,
+					},
+				},
+				nil,
+			)
+			require.NoError(t, err)
+
+			if tc.deferred {
+				assert.Equal(t, localTip, f.ls.chain.Tip())
+				return
+			}
+			assert.Equal(
+				t,
+				f.pointAtDepth(1),
+				f.ls.chain.Tip().Point,
+				"a rollback the held mismatches leave no room to defer "+
+					"must be applied",
+			)
+		})
+	}
+}
+
 // The whole revert through the chainsync event path: the active peer, already
 // streaming, rolls back to the common ancestor while its tip is the losing
 // block A, then sends A. The local chain stays on the preferred block. The
