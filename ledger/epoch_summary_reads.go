@@ -63,9 +63,10 @@ func (ls *LedgerState) epochSummaryReader(txn ledgerdb.Txn) (
 	return er, sr, mode
 }
 
-// summaryViewLocked is epoch's summary row as txn sees the set, or nil. The
-// caller holds utxoSetApplyMu for reading.
-func (ls *LedgerState) summaryViewLocked(
+// summaryView is epoch's summary row as txn sees the set, or nil. A caller
+// that reads it together with other rows holds utxoSetApplyMu for reading, so
+// that no commit's apply lands between them.
+func (ls *LedgerState) summaryView(
 	er EpochStateReader,
 	sr EpochSummaryReader,
 	txn ledgerdb.Txn,
@@ -118,7 +119,7 @@ func totalActiveStakeFrom(
 	snapshotType string,
 	snapshots []*models.PoolStakeSnapshot,
 ) (uint64, error) {
-	if summaryAnswersTotalActiveStake(sm, snapshotType) {
+	if sm != nil && summaryAnswersTotalActiveStake(sm, snapshotType) {
 		return uint64(sm.TotalActiveStake), nil
 	}
 	var total uint64
@@ -144,7 +145,7 @@ func (s stagingLedgerDB) GetEpochSummary(
 		return nil, s.ls.setFamilyUnserved(nodesettings.FamilySummaries)
 	}
 	s.ls.utxoSetApplyMu.RLock()
-	fromSet, setErr := s.ls.summaryViewLocked(er, sr, txn, epoch)
+	fromSet, setErr := s.ls.summaryView(er, sr, txn, epoch)
 	s.ls.utxoSetApplyMu.RUnlock()
 	return fromSet, setErr
 }
@@ -161,11 +162,20 @@ func (s stagingLedgerDB) GetTotalActiveStake(
 	if er == nil || sr == nil {
 		return 0, s.ls.setFamilyUnserved(nodesettings.FamilySummaries)
 	}
+	// Header verification asks for the total of every header a peer delivers,
+	// and a ready summary answers it alone. That read does not take
+	// utxoSetApplyMu, which a commit's apply holds exclusively for as long as
+	// the set takes to write it: like a snapshot row (see snapshotRowView),
+	// the summary row comes out the same as under the lock.
+	if sm, err := s.ls.summaryView(er, sr, txn, epoch); err == nil &&
+		summaryAnswersTotalActiveStake(sm, snapshotType) {
+		return totalActiveStakeFrom(sm, snapshotType, nil)
+	}
 	// One lock hold, so a commit's set apply cannot land between the summary
 	// and the snapshot rows.
 	s.ls.utxoSetApplyMu.RLock()
 	fromSet, setErr := func() (uint64, error) {
-		sm, err := s.ls.summaryViewLocked(er, sr, txn, epoch)
+		sm, err := s.ls.summaryView(er, sr, txn, epoch)
 		if err != nil {
 			return 0, err
 		}

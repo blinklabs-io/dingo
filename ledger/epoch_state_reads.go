@@ -385,9 +385,18 @@ func applyStagedSnapshotOps(
 	}
 }
 
-// snapshotRowViewLocked is one pool's row of snapshotViewLocked's view, read
-// without the other rows. The caller holds utxoSetApplyMu for reading.
-func (ls *LedgerState) snapshotRowViewLocked(
+// snapshotRowView is one pool's row of snapshotViewLocked's view, read
+// without the other rows.
+//
+// It does not take utxoSetApplyMu, which a commit's apply holds exclusively
+// for as long as the set takes to write it. The staged batches are read
+// before the set, and an apply drops a batch from them only after the set has
+// it, so the set the row is read from holds every batch not in that list. A
+// batch in the list that the set already holds is applied over its own rows
+// again: a row put, or a delete of rows by epoch, type or rollback slot, ends
+// in the state its last change in the list left, wherever in the list the
+// set stood. The row therefore comes out the same as under the lock.
+func (ls *LedgerState) snapshotRowView(
 	r EpochStateReader,
 	txn ledgerdb.Txn,
 	epoch uint64,
@@ -622,10 +631,9 @@ func (s stagingLedgerDB) GetPoolStakeSnapshot(
 		return nil, s.ls.setFamilyUnserved(nodesettings.FamilyEpochs)
 	}
 	// Header verification reads one pool's row for every header a peer
-	// delivers, so this must not cost a read of the whole snapshot.
-	s.ls.utxoSetApplyMu.RLock()
-	defer s.ls.utxoSetApplyMu.RUnlock()
-	return s.ls.snapshotRowViewLocked(
+	// delivers, so this must not cost a read of the whole snapshot, nor wait
+	// for a commit's apply to the set.
+	return s.ls.snapshotRowView(
 		r, txn, epoch, snapshotType, poolKeyHash,
 	)
 }
