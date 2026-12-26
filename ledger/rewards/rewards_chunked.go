@@ -406,7 +406,23 @@ func ApplyPoolMemberRewards(
 		)
 	}
 
+	processedDelegators := 0
 	credit := func(reward AccountReward) error {
+		if len(out.Rewards) == cap(out.Rewards) && cap(out.Rewards) >= 256 &&
+			processedDelegators > 0 &&
+			len(out.Rewards) >= processedDelegators-processedDelegators/4 {
+			// Grow faster only when the observed reward density is high;
+			// sparse pools should not retain capacity for every delegator.
+			next := len(delegators)
+			if cap(out.Rewards) <= next/4 {
+				next = cap(out.Rewards) * 4
+			}
+			if next > cap(out.Rewards) {
+				grown := make([]AccountReward, len(out.Rewards), next)
+				copy(grown, out.Rewards)
+				out.Rewards = grown
+			}
+		}
 		out.Rewards = append(out.Rewards, reward)
 		accounted, overflow := addUint64(out.Accounted, reward.Amount)
 		if overflow {
@@ -467,7 +483,7 @@ func ApplyPoolMemberRewards(
 	effectiveCost := params.effectiveCost(pool.Cost)
 	var effectiveMargin *big.Rat
 	var calculator memberRewardCalculator
-	for _, delegator := range delegators {
+	for i, delegator := range delegators {
 		if _, owner := pool.Owners[delegator.Credential]; owner {
 			continue
 		}
@@ -494,6 +510,7 @@ func ApplyPoolMemberRewards(
 		if !params.rewardPassesPrefilter(delegator.Registered) {
 			continue
 		}
+		processedDelegators = i + 1
 		if err := credit(AccountReward{
 			Credential: delegator.Credential,
 			PoolID:     pool.ID,
