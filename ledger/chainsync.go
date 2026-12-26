@@ -5246,15 +5246,21 @@ func (ls *LedgerState) handleEventChainsyncBlockHeaderWithPending(
 	pending *pendingPublishes,
 ) error {
 	admissionResolved := false
+	// A fork header that is not admitted to our queue can still be the parent
+	// of headers that make its chain the better one. Those are verified
+	// against it, so it stays in the peer's history.
+	keepPeerHeaderHistory := false
 	defer func() {
 		if !admissionResolved {
-			if e.peerHeaderHistoryReplay {
-				ls.removePeerHeaderHistoryFrom(
-					connIdKey(e.ConnectionId),
-					e.Point,
-				)
+			if !keepPeerHeaderHistory {
+				if e.peerHeaderHistoryReplay {
+					ls.removePeerHeaderHistoryFrom(
+						connIdKey(e.ConnectionId),
+						e.Point,
+					)
+				}
+				queuePeerHeaderHistoryInvalidation(pending, e)
 			}
-			queuePeerHeaderHistoryInvalidation(pending, e)
 			ls.completeChainsyncHeaderAdmission(e, pending, false)
 		}
 	}()
@@ -5535,6 +5541,7 @@ func (ls *LedgerState) handleEventChainsyncBlockHeaderWithPending(
 					"chain_tip_hash", notFitErr.TipHash(),
 					"connection_id", e.ConnectionId.String(),
 				)
+				keepPeerHeaderHistory = producerAuthorized
 				return nil
 			}
 			// A header still on the authoritative primary chain is a
@@ -5632,6 +5639,8 @@ func (ls *LedgerState) handleEventChainsyncBlockHeaderWithPending(
 				}
 				if pointMatches(ls.chain.HeaderTip().Point, e.Point) {
 					completeAdmitted()
+				} else {
+					keepPeerHeaderHistory = ls.forkCandidateHolds(e.Point)
 				}
 				return nil
 			}
@@ -5656,7 +5665,9 @@ func (ls *LedgerState) handleEventChainsyncBlockHeaderWithPending(
 					event.ChainsyncResyncReasonPersistentFork,
 					pending,
 				)
+				return nil
 			}
+			keepPeerHeaderHistory = true
 			return nil
 		}
 		if errors.Is(err, chain.ErrHeaderQueueFull) {
