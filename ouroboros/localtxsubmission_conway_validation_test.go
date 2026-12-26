@@ -26,6 +26,7 @@ import (
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
+	"github.com/blinklabs-io/gouroboros/ledger/alonzo"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
@@ -665,4 +666,43 @@ func conwayRejectionTestReply(t *testing.T, era uint16, err error) []byte {
 	wire, err := cborReason.MarshalCBOR()
 	require.NoError(t, err)
 	return wire
+}
+
+// TestLocalTxSubmissionConwayUnelectedCommitteeVotesWire pins the refusal of
+// unelected committee votes as ConwayMempoolFailure, constructor 7, beside a
+// LEDGER failure.
+func TestLocalTxSubmissionConwayUnelectedCommitteeVotesWire(t *testing.T) {
+	t.Parallel()
+
+	refusal := &eras.UnelectedCommitteeVotesError{
+		Voters: []lcommon.Credential{{
+			CredType: lcommon.CredentialTypeScriptHash,
+		}},
+	}
+	for name, tc := range map[string]struct {
+		err      error
+		failures []any
+	}{
+		"alone": {
+			err:      refusal,
+			failures: []any{[]any{7, refusal.Error()}},
+		},
+		"after a LEDGER failure": {
+			err: errors.Join(alonzo.NoCollateralInputsError{}, refusal),
+			failures: []any{
+				[]any{1, []any{0, []any{gledger.ConwayUtxoNoCollateralInputs}}},
+				[]any{7, refusal.Error()},
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			expected, err := cbor.Encode([]any{[]any{6, tc.failures}})
+			require.NoError(t, err)
+			wire := conwayRejectionTestReply(t, gledger.EraIdConway, tc.err)
+			require.Equal(
+				t, hex.EncodeToString(expected), hex.EncodeToString(wire),
+			)
+		})
+	}
 }
