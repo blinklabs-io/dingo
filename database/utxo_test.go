@@ -191,7 +191,7 @@ func TestBackfillUtxoAddressesBatchesAndResumes(t *testing.T) {
 	require.Equal(t, 129, count)
 	var distinct int
 	require.NoError(t, raw.QueryRow(
-		`SELECT COUNT(DISTINCT address) FROM utxo_address`,
+		`SELECT COUNT(DISTINCT address_id) FROM utxo_address`,
 	).Scan(&distinct))
 	require.Equal(t, 1, distinct)
 
@@ -499,12 +499,12 @@ INSERT INTO "transaction" (
 	}
 	_, err = raw.Exec(`
 INSERT INTO utxo (
-    tx_id, payment_key, staking_key, credential_tag,
+    tx_id, payment_key_id, staking_key_id, credential_tag,
     added_slot, amount, output_idx, payment_script
 ) VALUES (?, ?, ?, ?, ?, ?, ?, FALSE)`,
 		txID,
-		paymentKey,
-		row.StakingKey,
+		testutil.CredentialID(t, raw, paymentKey),
+		testutil.CredentialID(t, raw, row.StakingKey),
 		row.CredentialTag,
 		row.AddedSlot,
 		strconv.FormatUint(uint64(row.Amount), 10),
@@ -513,12 +513,12 @@ INSERT INTO utxo (
 	require.NoError(t, err)
 	_, err = raw.Exec(`
 INSERT INTO address_transaction (
-    payment_key, payment_script, staking_key, credential_tag,
+    payment_key_id, payment_script, staking_key_id, credential_tag,
     transaction_id, slot, tx_index
 ) VALUES (?, ?, ?, ?, ?, ?, 0)`,
-		row.PaymentKey,
+		testutil.CredentialID(t, raw, row.PaymentKey),
 		row.PaymentScript,
-		row.StakingKey,
+		testutil.CredentialID(t, raw, row.StakingKey),
 		row.CredentialTag,
 		txID,
 		slot,
@@ -656,11 +656,7 @@ VALUES (?, 1, '1', 0, FALSE)`, testutil.TransactionID(t, txn, txID))
 		require.NoError(t, err)
 		utxoID, err := result.LastInsertId()
 		require.NoError(t, err)
-		_, err = txn.Exec(
-			`INSERT INTO utxo_address (utxo_id, address) VALUES (?, ?)`,
-			utxoID, []byte(addr.String()),
-		)
-		require.NoError(t, err)
+		testutil.InsertUtxoAddress(t, txn, utxoID, []byte(addr.String()))
 		if i == 1 {
 			testutil.InsertAssetHolding(
 				t, txn, utxoID, bytes.Repeat([]byte{0x48}, 28),
@@ -730,12 +726,7 @@ VALUES (?, 1, '1', 0, FALSE)`,
 	require.NoError(t, err)
 	utxoID, err := result.LastInsertId()
 	require.NoError(t, err)
-	_, err = raw.Exec(
-		`INSERT INTO utxo_address (utxo_id, address) VALUES (?, ?)`,
-		utxoID,
-		address,
-	)
-	require.NoError(t, err)
+	testutil.InsertUtxoAddress(t, raw, utxoID, address)
 	for assetName := range 3 {
 		testutil.InsertAssetHolding(
 			t, raw, utxoID, bytes.Repeat([]byte{0x4a}, 28),
@@ -1154,11 +1145,11 @@ func TestUtxosWithHistoryExactAddressHasNoTotalCandidateCap(t *testing.T) {
 			}
 			if _, err := metadataTxn.Exec(`
 INSERT INTO utxo (
-    tx_id, payment_key, staking_key, credential_tag,
+    tx_id, payment_key_id, staking_key_id, credential_tag,
     added_slot, amount, output_idx, payment_script
 ) VALUES (?, ?, NULL, 0, ?, '1000000', 0, FALSE)`,
 				testutil.TransactionID(t, metadataTxn, txHash),
-				payment,
+				testutil.CredentialID(t, metadataTxn, payment),
 				slot,
 			); err != nil {
 				return err
@@ -1646,12 +1637,12 @@ func seedExactAddressImportedUtxo(
 	}
 	_, err := raw.Exec(`
 INSERT INTO utxo (
-    tx_id, payment_key, staking_key, credential_tag,
+    tx_id, payment_key_id, staking_key_id, credential_tag,
     added_slot, amount, output_idx, payment_script
 ) VALUES (?, ?, ?, 0, ?, ?, ?, FALSE)`,
 		testutil.TransactionID(t, raw, txHash),
-		paymentKey,
-		stakingKey,
+		testutil.CredentialID(t, raw, paymentKey),
+		testutil.CredentialID(t, raw, stakingKey),
 		slot,
 		strconv.FormatUint(slot*1_000_000, 10),
 		outputIdx,
@@ -1942,10 +1933,12 @@ INSERT INTO "transaction" (
 			}
 			if _, err := raw.Exec(`
 INSERT INTO utxo (
-    tx_id, payment_key, staking_key, credential_tag,
+    tx_id, payment_key_id, staking_key_id, credential_tag,
     added_slot, amount, output_idx, payment_script
 ) VALUES (?, ?, ?, 0, ?, ?, 0, FALSE)`,
-				txID, paymentKey, stakingKey, uint64(i+1),
+				txID,
+				testutil.CredentialID(t, raw, paymentKey),
+				testutil.CredentialID(t, raw, stakingKey), uint64(i+1),
 				strconv.FormatUint(amount, 10),
 			); err != nil {
 				return err
@@ -2808,7 +2801,8 @@ SELECT id, (SELECT id FROM "transaction" WHERE hash = ?), 10 FROM utxo`, consume
 			require.NoError(t, err)
 			var gotAddress []byte
 			require.NoError(t, raw.QueryRow(
-				`SELECT address FROM utxo_address`,
+				`SELECT a.address FROM utxo_address ua
+JOIN address a ON a.id = ua.address_id`,
 			).Scan(&gotAddress))
 			require.Equal(t, wantAddress, string(gotAddress))
 			var deletedSlot uint64

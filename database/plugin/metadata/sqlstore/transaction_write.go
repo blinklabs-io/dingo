@@ -312,13 +312,18 @@ func (s *Store) insertUtxoModelsChecked(
 		end := min(start+utxoInsertBatchSize, len(utxos))
 		chunk := utxos[start:end]
 		args := make([]any, 0, len(chunk)*15)
-		chunkParams := make([]utxoInsertParams, len(chunk))
+		chunkParams := make([]*utxoInsertParams, len(chunk))
 		for i, utxo := range chunk {
 			params, err := createUtxoParams(utxo)
 			if err != nil {
 				return nil, err
 			}
-			chunkParams[i] = params
+			chunkParams[i] = &params
+		}
+		if err := s.resolveUtxoParams(ctx, db, chunkParams); err != nil {
+			return nil, err
+		}
+		for _, params := range chunkParams {
 			args = append(args, params.args()...)
 		}
 		rows, err := s.queryRowsCached(
@@ -368,7 +373,7 @@ func (s *Store) insertUtxoModelsChecked(
 			}
 			utxo.ID = id
 			inserted[start+i] = true
-			if err := locked.addInsertedOutput(chunkParams[i]); err != nil {
+			if err := locked.addInsertedOutput(*chunkParams[i]); err != nil {
 				return nil, err
 			}
 			if err := s.persistUtxoSpend(ctx, db, int64(id), utxo); err != nil {
@@ -1409,6 +1414,7 @@ func (s *Store) setTransactionWithAccumulator(
 				s.applyTransactionAssetMintBurn(
 					transaction,
 					hash,
+					transactionID,
 					point.Slot,
 					index,
 					&staged,
@@ -2099,7 +2105,7 @@ func (s *Store) insertUtxoModelCheckedWithRows(
 	); err != nil {
 		return false, err
 	}
-	params, err := createUtxoParams(&resolved)
+	params, err := s.utxoParams(ctx, db, &resolved)
 	if err != nil {
 		return false, err
 	}
@@ -2644,7 +2650,7 @@ func (s *Store) rollbackSpentStakeRefsQuery(
 		}
 	}
 	return "-- name: GetRollbackSpentStakeRefs\n" +
-		"SELECT utxo.credential_tag, utxo.staking_key " + from + "\n" +
+		"SELECT utxo.credential_tag, " + utxoStakingKeyExpr + " " + from + "\n" +
 		"JOIN utxo ON utxo.id = s.utxo_id\n" +
 		"WHERE s.spender_tx_id IN (" + bindPlaceholders(n) + ")", nil
 }

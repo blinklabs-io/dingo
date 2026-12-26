@@ -16,7 +16,11 @@ package mempool
 
 import (
 	"bytes"
+	"context"
+	"fmt"
 	"math/big"
+	"runtime"
+	"strings"
 	"testing"
 
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
@@ -77,12 +81,112 @@ func BenchmarkOrderByFeeDensityForForging(b *testing.B) {
 	b.StartTimer()
 	b.ReportAllocs()
 	for b.Loop() {
-		benchmarkFeeDensityOrdered, benchmarkDecodedTransactions = orderByFeeDensity(txs, true)
+		benchmarkFeeDensityOrdered, benchmarkDecodedTransactions = orderByFeeDensity(
+			txs,
+			true,
+			false,
+		)
 		for i, decoded := range benchmarkDecodedTransactions {
-			if decoded != nil && (decoded.Type() != int(benchmarkFeeDensityOrdered[i].Type) ||
-				!bytes.Equal(decoded.Cbor(), benchmarkFeeDensityOrdered[i].Cbor)) {
+			if decoded != nil &&
+				(decoded.Type() != int(benchmarkFeeDensityOrdered[i].Type) ||
+					!bytes.Equal(decoded.Cbor(), benchmarkFeeDensityOrdered[i].Cbor)) {
 				b.Fatal("decoded transaction differs from ordered CBOR")
 			}
+		}
+	}
+}
+
+func BenchmarkAdmittedFeeDensitySelection(b *testing.B) {
+	const candidateCount = 1000
+	txs := make([]MempoolTransaction, candidateCount)
+	for i := range txs {
+		input, err := shelley.NewShelleyTransactionInput(
+			strings.Repeat("0", 64),
+			i,
+		)
+		if err != nil {
+			b.Fatal(err)
+		}
+		txs[i] = newSelectionTx(b, selectionTxSpec{
+			fee: 200_000 + uint64(i), outputs: 1,
+			inputs: []shelley.ShelleyTransactionInput{input},
+		})
+	}
+	for _, consume := range []int{0, 100, 500, 1000} {
+		b.Run(fmt.Sprint(consume), func(b *testing.B) {
+			runtime.GC()
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			pool, err := NewFIFO(MempoolConfig{
+				Validator: newMockValidator(), MempoolCapacity: 1 << 24,
+				Selection: SelectionFeeDensity,
+			})
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(func() { _ = pool.Stop(context.Background()) })
+			for _, tx := range txs {
+				if err := pool.AddTransaction(b.Context(), tx.Type, tx.Cbor); err != nil {
+					b.Fatal(err)
+				}
+			}
+			runtime.GC()
+			runtime.ReadMemStats(&after)
+			retained := float64(
+				int64(after.HeapAlloc) - int64(before.HeapAlloc),
+			)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				ordered, decoded := pool.BlockCandidatesForForging()
+				for i := range min(consume, len(ordered)) {
+					if i < len(decoded) && decoded[i] != nil {
+						continue
+					}
+					if _, err := gledger.NewTransactionFromCbor(ordered[i].Type, ordered[i].Cbor); err != nil {
+						b.Fatal(err)
+					}
+				}
+				benchmarkFeeDensityOrdered = ordered
+			}
+			b.ReportMetric(retained, "retained-B")
+		})
+	}
+}
+
+func BenchmarkAdmittedFeeDensityAdmission(b *testing.B) {
+	const candidateCount = 1000
+	txs := make([]MempoolTransaction, candidateCount)
+	for i := range txs {
+		input, err := shelley.NewShelleyTransactionInput(
+			strings.Repeat("0", 64),
+			i,
+		)
+		if err != nil {
+			b.Fatal(err)
+		}
+		txs[i] = newSelectionTx(b, selectionTxSpec{
+			fee: 200_000 + uint64(i), outputs: 1,
+			inputs: []shelley.ShelleyTransactionInput{input},
+		})
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		pool, err := NewFIFO(MempoolConfig{
+			Validator: newMockValidator(), MempoolCapacity: 1 << 24,
+			Selection: SelectionFeeDensity,
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+		for _, tx := range txs {
+			if err := pool.AddTransaction(b.Context(), tx.Type, tx.Cbor); err != nil {
+				b.Fatal(err)
+			}
+		}
+		if err := pool.Stop(context.Background()); err != nil {
+			b.Fatal(err)
 		}
 	}
 }

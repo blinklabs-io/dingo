@@ -29,6 +29,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -48,14 +49,9 @@ func seedMintBurn(
 	quantity string,
 ) {
 	t.Helper()
-	_, err := raw.Exec(`
-INSERT INTO asset_mint_burn (tx_hash, policy_id, name, fingerprint, slot, quantity, tx_index)
-VALUES (?, ?, ?, ?, ?, ?, 0)`,
-		txHash, policy, []byte(name), []byte("fp"), slot, quantity,
-	)
-	require.NoError(t, err)
+	testutil.InsertAssetMintBurn(t, raw, txHash, policy, []byte(name), slot, 0, quantity)
 	// The asset listing reads minted_asset, which the row writer maintains.
-	_, err = raw.Exec(`
+	_, err := raw.Exec(`
 INSERT INTO minted_asset (policy_id, name, first_slot, first_tx_index)
 VALUES (?, ?, ?, 0)
 ON CONFLICT (policy_id, name) DO UPDATE SET

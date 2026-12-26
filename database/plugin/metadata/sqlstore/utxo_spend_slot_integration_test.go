@@ -33,9 +33,9 @@ func testSpendSlotIndex(t *testing.T, store *Store) {
 		producer := fixtureIdentityRow(t, store, 0, []byte{byte(i + 1)})
 		_, err := store.writeDB.Exec(store.dialect.Rebind(
 			"INSERT INTO utxo (tx_id, output_idx, credential_tag, "+
-				"staking_key, added_slot, amount, payment_script) "+
+				"staking_key_id, added_slot, amount, payment_script) "+
 				"VALUES (?, ?, 0, ?, 1, '100', FALSE)",
-		), producer, spendSlot, []byte{9})
+		), producer, spendSlot, 9)
 		require.NoError(t, err)
 	}
 	_, err := store.writeDB.Exec(
@@ -79,9 +79,8 @@ func requireSpendRangeUsesIndex(t *testing.T, store *Store) {
 				"SELECT decode(lpad(to_hex(g), 64, '0'), 'hex') " +
 				"FROM generate_series(1, 50000) g",
 			"INSERT INTO utxo (tx_id, output_idx, credential_tag, " +
-				"staking_key, added_slot, amount, payment_script) " +
-				"SELECT t.id, 100, 0, " +
-				"decode(lpad(to_hex(g % 997), 56, '0'), 'hex'), g, '100', FALSE " +
+				"staking_key_id, added_slot, amount, payment_script) " +
+				"SELECT t.id, 100, 0, g % 997 + 1, g, '100', FALSE " +
 				"FROM generate_series(1, 50000) g JOIN " + transaction +
 				" t ON t.hash = decode(lpad(to_hex(g), 64, '0'), 'hex')",
 			"INSERT INTO utxo_spend (utxo_id, slot) " +
@@ -96,9 +95,9 @@ func requireSpendRangeUsesIndex(t *testing.T, store *Store) {
 			"INSERT INTO " + transaction + " (hash) " + series +
 				"SELECT UNHEX(LPAD(HEX(n), 64, '0')) FROM g",
 			"INSERT INTO utxo (tx_id, output_idx, credential_tag, " +
-				"staking_key, added_slot, amount, payment_script) " +
-				series + "SELECT t.id, 100, 0, " +
-				"UNHEX(LPAD(HEX(n % 997), 56, '0')), n, '100', FALSE FROM g JOIN " +
+				"staking_key_id, added_slot, amount, payment_script) " +
+				series + "SELECT t.id, 100, 0, n % 997 + 1, n, '100', FALSE " +
+				"FROM g JOIN " +
 				transaction + " t ON t.hash = UNHEX(LPAD(HEX(n), 64, '0'))",
 			"INSERT INTO utxo_spend (utxo_id, slot) " +
 				"SELECT id, added_slot FROM utxo " +

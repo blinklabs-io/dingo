@@ -49,22 +49,18 @@ func insertIndexedUtxo(
 	}
 	result, err := raw.Exec(`
 INSERT INTO utxo (
-    tx_id, payment_key, staking_key, added_slot, amount, output_idx,
+    tx_id, payment_key_id, staking_key_id, added_slot, amount, output_idx,
     payment_script
 ) VALUES (?, ?, ?, 1, ?, 0, FALSE)`,
 		testutil.TransactionID(t, raw, testHash(txHash)),
-		addr.PaymentKeyHash().Bytes(),
-		stakingKey,
+		testutil.CredentialID(t, raw, addr.PaymentKeyHash().Bytes()),
+		testutil.CredentialID(t, raw, stakingKey),
 		amount,
 	)
 	require.NoError(t, err)
 	utxoID, err := result.LastInsertId()
 	require.NoError(t, err)
-	_, err = raw.Exec(
-		`INSERT INTO utxo_address (utxo_id, address) VALUES (?, ?)`,
-		utxoID, []byte(addr.String()),
-	)
-	require.NoError(t, err)
+	testutil.InsertUtxoAddress(t, raw, utxoID, []byte(addr.String()))
 	for _, asset := range assets {
 		testutil.InsertAssetHolding(
 			t, raw, utxoID, asset.PolicyId, asset.Name,

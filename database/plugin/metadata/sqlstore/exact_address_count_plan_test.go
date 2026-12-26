@@ -29,6 +29,7 @@ import (
 func TestExactAddressTransactionCountSearchesIndexes(t *testing.T) {
 	t.Parallel()
 	s := newFilePlannerStatsStore(t, prometheus.NewRegistry())
+	paymentID := fixtureCredentialID(t, s, []byte{0xaa})
 	for _, q := range []string{
 		`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<20000)
 INSERT INTO "transaction"(id,hash) SELECT i,randomblob(32) FROM n`,
@@ -39,16 +40,18 @@ SELECT id,0,id,'1' FROM "transaction"`,
 		// One output in 2,000 is at the counted address; the rest are at a
 		// pointer sibling sharing its payment key. Every writer copies the
 		// producer's id onto the row.
-		`INSERT INTO utxo_address(utxo_id,address,tx_id)
-SELECT id, CASE WHEN id % 2000 = 0 THEN x'01' ELSE x'02' END, tx_id FROM utxo`,
-		`INSERT INTO address_transaction(
-    payment_key,payment_script,staking_key,credential_tag,
-    transaction_id,slot,tx_index)
-SELECT x'aa',0,NULL,0,id,id,0 FROM "transaction"`,
+		`INSERT INTO address(id,address) VALUES (1,x'01'),(2,x'02')`,
+		`INSERT INTO utxo_address(utxo_id,address_id,tx_id)
+SELECT id, CASE WHEN id % 2000 = 0 THEN 1 ELSE 2 END, tx_id FROM utxo`,
 	} {
 		_, err := s.writeDB.Exec(q)
 		require.NoError(t, err)
 	}
+	_, err := s.writeDB.Exec(`INSERT INTO address_transaction(
+    payment_key_id,payment_script,staking_key_id,credential_tag,
+    transaction_id,slot,tx_index)
+SELECT ?,0,NULL,0,id,id,0 FROM "transaction"`, paymentID)
+	require.NoError(t, err)
 	predicate, keyArgs := addressTransactionPredicate([]byte{0xaa}, 0, nil)
 	query, args := exactAddressTransactionCountQuery(
 		predicate, keyArgs, []byte{0x01}, nil, nil,
@@ -60,7 +63,7 @@ SELECT x'aa',0,NULL,0,id,id,0 FROM "transaction"`,
 		}
 		plan := explainQueryPlan(t, s, query, args...)
 		require.Contains(t, plan,
-			"SEARCH utxo_address USING COVERING INDEX idx_utxo_address_order (address=?)")
+			"SEARCH utxo_address USING COVERING INDEX idx_utxo_address_order (address_id=?)")
 		require.Contains(t, plan, "SEARCH address_transaction USING")
 		for _, table := range []string{
 			"address_transaction", "utxo", "utxo_address", "applied_transaction",
@@ -74,6 +77,12 @@ SELECT x'aa',0,NULL,0,id,id,0 FROM "transaction"`,
 	require.NoError(t, err)
 	require.Equal(t, 10, got)
 
+	// An address the dictionary does not hold matches no output.
+	got, err = s.CountTransactionsByExactAddress(
+		[]byte{0x03}, []byte{0xaa}, 0, nil, nil, nil, nil,
+	)
+	require.NoError(t, err)
+	require.Zero(t, got)
 	// A page reaches the candidates through the same indexes, whichever side
 	// the planner drives from, and cuts the page before reading any
 	// transaction. Its sort covers only the candidates found at the address.
@@ -96,7 +105,7 @@ SELECT x'aa',0,NULL,0,id,id,0 FROM "transaction"`,
 			)
 			plan := explainQueryPlan(t, s, pageQuery, pageArgs...)
 			require.Contains(t, plan,
-				"SEARCH utxo_address USING COVERING INDEX idx_utxo_address_order (address=?)",
+				"SEARCH utxo_address USING COVERING INDEX idx_utxo_address_order (address_id=?)",
 				"%s analyzed=%v", order, analyzed)
 			// The page starts from the address's own transactions and probes
 			// the credential's rows by transaction id; walking the payment

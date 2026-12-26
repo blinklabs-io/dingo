@@ -63,9 +63,10 @@ func TestTransactionsByPaymentKeyListEveryAddressFormInChainOrder(
 		{other, false, nil, 0, 5, 40, 0},
 	} {
 		_, err := s.writeDB.Exec(`INSERT INTO address_transaction(
-    payment_key,payment_script,staking_key,credential_tag,
+    payment_key_id,payment_script,staking_key_id,credential_tag,
     transaction_id,slot,tx_index) VALUES (?,?,?,?,?,?,?)`,
-			row.payment, row.script, row.staking, row.tag, row.txID,
+			fixtureCredentialID(t, s, row.payment), row.script,
+			fixtureCredentialID(t, s, row.staking), row.tag, row.txID,
 			row.slot, row.index,
 		)
 		require.NoError(t, err)

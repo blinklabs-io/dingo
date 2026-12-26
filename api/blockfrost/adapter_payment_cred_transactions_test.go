@@ -22,6 +22,7 @@ import (
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -91,10 +92,11 @@ func TestNodeAdapterAddressTransactionsByPaymentCredential(t *testing.T) {
 		for _, row := range s.rows {
 			_, err := raw.Exec(`
 INSERT INTO address_transaction (
-    payment_key, payment_script, staking_key, credential_tag,
+    payment_key_id, payment_script, staking_key_id, credential_tag,
     transaction_id, slot, tx_index
 ) VALUES (?, ?, ?, 0, ?, ?, ?)`,
-				row.payment, row.script, row.staking, tx.ID,
+				testutil.CredentialID(t, raw, row.payment), row.script,
+				testutil.CredentialID(t, raw, row.staking), tx.ID,
 				(s.block+1)*10, s.index,
 			)
 			require.NoError(t, err)

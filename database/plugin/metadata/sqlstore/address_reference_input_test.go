@@ -51,11 +51,12 @@ VALUES (?, ?, 1, 6, ?, TRUE)`, producer, bytes.Repeat([]byte{0xaa}, 32), i)
 		require.NoError(t, err)
 		_, err = store.writeDB.ExecContext(ctx, `
 INSERT INTO utxo (
-    tx_id, output_idx, payment_key, payment_script, credential_tag,
+    tx_id, output_idx, payment_key_id, payment_script, credential_tag,
     added_slot, amount
 ) VALUES (?, 0, ?, ?, 0, 1, '1000000')`,
 			testutil.TransactionID(t, store.writeDB, producer),
-			payment, bytes.Equal(payment, referenced),
+			testutil.CredentialID(t, store.writeDB, payment),
+			bytes.Equal(payment, referenced),
 		)
 		require.NoError(t, err)
 		input, err := shelley.NewShelleyTransactionInput(
@@ -90,8 +91,9 @@ VALUES (?, ?, 2, 6, 0, TRUE)`, hash, bytes.Repeat([]byte{0xab}, 32))
 	))
 
 	found, err := store.readDB.QueryContext(ctx,
-		`SELECT payment_key FROM address_transaction WHERE transaction_id = ?
-ORDER BY payment_key`, id)
+		`SELECT c.hash FROM address_transaction at
+JOIN credential c ON c.id = at.payment_key_id
+WHERE at.transaction_id = ? ORDER BY c.hash`, id)
 	require.NoError(t, err)
 	defer found.Close()
 	var got [][]byte
