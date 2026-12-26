@@ -1677,6 +1677,9 @@ type LedgerState struct {
 	// there can deadlock with a publisher that holds the write lock and needs a
 	// database connection.
 	txValidationCommitMutex sync.RWMutex
+	// txValidationTransitions counts the open transitions, durable or not:
+	// every publication that can run beside header admission opens one. While
+	// it is above zero, no reader keeps txValidationCommitMutex.
 	txValidationTransitions atomic.Int64
 	leiosValidationPrefixes leiosValidationPrefixCache
 	leiosSelectionMu        sync.Mutex
@@ -3261,9 +3264,12 @@ func (ls *LedgerState) Start(ctx context.Context) error {
 	// TransitionImpossible here would leave every snapshot-based reader
 	// (CurrentTransitionInfo, ConsensusModeForEpoch, ...) on the stale
 	// pre-loadTip() value until the next unrelated write path republishes.
+	// Event handlers are subscribed by now, so drain header pins first.
+	finishValidationTransition := ls.beginTxValidationTransition()
 	ls.Lock()
 	ls.publishSnapshotsLocked()
 	ls.Unlock()
+	finishValidationTransition()
 	if err := ls.reconcilePrimaryChainTipWithLedgerTip(ctx); err != nil {
 		return fmt.Errorf("failed to reconcile primary chain tip: %w", err)
 	}
@@ -11637,6 +11643,11 @@ func (ls *LedgerState) runProtocolVersionBumpEvaluation(
 ) {
 	defer ls.protocolVersionEvalWG.Done()
 	detected := ls.protocolVersionBumpDetected(ctx, snapshot)
+	if detected {
+		// Registered before the deferred unlock, so it finishes after it.
+		finishValidationTransition := ls.beginTxValidationTransition()
+		defer finishValidationTransition()
+	}
 	ls.Lock()
 	defer ls.Unlock()
 	// Cleared under the write lock that every queue request also holds, so a
@@ -11929,6 +11940,9 @@ func (ls *LedgerState) evaluateHardForkInitiationStability(
 		if !ls.isHardForkTransition(currentVer, targetVer) {
 			return
 		}
+		// Registered before the deferred unlock, so it finishes after it.
+		finishValidationTransition := ls.beginTxValidationTransition()
+		defer finishValidationTransition()
 		ls.Lock()
 		shouldPublish := false
 		defer func() {
@@ -16175,8 +16189,18 @@ type txValidationResolveFunc func(refs []models.UtxoId) ([]models.Utxo, error)
 
 type txValidationAppliedFunc func(hash []byte) (bool, error)
 
-// beginTxValidationTransition excludes validation commits from a durable
-// state transition until its matching snapshots have been published.
+// beginTxValidationTransition excludes validation commits and header pins
+// from a state transition until its matching snapshots have been published.
+// The transition need not be durable: an evaluation or an epoch-cache advance
+// that only publishes opens one too.
+//
+// It waits for every held pin, and a pin holder can wait for a goroutine that
+// waits for the ledger lock. The order is therefore:
+//   - begin, holding neither the ledger lock nor, for a publication with no
+//     durable change, rollbackMutex;
+//   - rollbackMutex, where the publisher uses it, then ls.Lock;
+//   - publish, then release both locks;
+//   - call the returned finish, on every way out.
 func (ls *LedgerState) beginTxValidationTransition() func() {
 	ls.txValidationCommitMutex.Lock()
 	ls.txValidationTransitions.Add(1)

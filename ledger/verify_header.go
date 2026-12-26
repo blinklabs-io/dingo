@@ -4003,6 +4003,11 @@ func (ls *LedgerState) advanceEpochCacheToSlot(
 		newStartSlot,
 		lastEpoch,
 	)
+	// Drain header pins before taking any lock: a pin holder can wait for a
+	// goroutine that waits for the ledger lock. The deferred finish runs after
+	// every unlock below.
+	finishValidationTransition := ls.beginTxValidationTransition()
+	defer finishValidationTransition()
 	// The rollback boundary covers both raw-chain and ledger rewinds,
 	// including the gap between their commits. Recheck both generations
 	// while holding that boundary through publication: a same-epoch rollback
