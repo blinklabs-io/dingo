@@ -397,9 +397,12 @@ ledger actually applied. Undo must reach an ordered consumer before later
 forward effects from the replacement branch.
 
 The transaction event lane orders events of that type, but multiple publishing
-goroutines still require serialization before enqueueing. Rollback retains a
-durable intent across state truncation and event publication so interruption
-does not silently lose the undo. Recovery may redeliver effects, so consumers
+goroutines still require serialization before enqueueing. The ledger enqueues
+without waiting for lane capacity, so block apply and rollback hold no lock for
+a slow subscriber; the backlog is held in memory and is not bounded. Rollback
+retains a durable intent across state truncation, then keeps the undo payload
+until the lanes hand it to subscribers, so interruption does not silently lose
+it. That payload is size-limited. Recovery may redeliver effects, so consumers
 must account for the stream's recovery contract rather than assume exactly
 once delivery.
 

@@ -14,17 +14,18 @@
 
 package event
 
-import "context"
+import (
+	"context"
+	"sync"
+)
 
 // OrderedQueueSize is the per-event-type buffer behind PublishOrdered. It is
 // larger than AsyncQueueSize because an ordered lane is drained by exactly one
 // worker rather than by the shared pool, so it has to absorb the same bursts
-// with less drain throughput. The ledger publishes ledger.tx from an
-// after-commit callback, and a publisher that parks delays the block-apply
-// pipeline even though the transaction is already durable, so the buffer is
-// sized to swallow a bulk-sync batch's transactions rather than to bound
-// memory tightly. It is still bounded: past this point the publisher waits,
-// exactly as it already did on a full shared async queue.
+// with less drain throughput. It is sized to swallow a bulk-sync batch's
+// transactions rather than to bound memory tightly. Past this point a
+// publisher waits, as it does on a full shared async queue, except through
+// PublishOrderedNoWait, which holds the excess in memory.
 const OrderedQueueSize = 10000
 
 // orderedLane is one event type's FIFO plus the single worker that drains it.
@@ -38,11 +39,65 @@ type orderedLane struct {
 	// e.stopCh is swapped by a Stop/restart cycle, so the worker must watch
 	// the generation it was started under rather than re-reading the field.
 	stopCh chan struct{}
+
+	// overflow holds, in order, what PublishOrderedNoWait and AfterOrdered
+	// accepted while queue was full. The worker moves it into queue as room
+	// appears, and drained is closed when it empties.
+	mu       sync.Mutex
+	overflow []orderedItem
+	drained  chan struct{}
 }
 
 type orderedItem struct {
 	event Event
-	done  chan struct{}
+	after func()
+}
+
+// overflowDrained returns nil when nothing waits in overflow, and otherwise a
+// channel that closes when it empties.
+func (l *orderedLane) overflowDrained() <-chan struct{} {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.overflow) == 0 {
+		return nil
+	}
+	return l.drained
+}
+
+// offer appends item without waiting, and reports whether the queue had no
+// room for it.
+func (l *orderedLane) offer(item orderedItem) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.overflow) == 0 {
+		select {
+		case l.queue <- item:
+			return false
+		default:
+		}
+		l.drained = make(chan struct{})
+	}
+	l.overflow = append(l.overflow, item)
+	return true
+}
+
+func (l *orderedLane) refill() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.overflow) == 0 {
+		return
+	}
+	for len(l.overflow) > 0 {
+		select {
+		case l.queue <- l.overflow[0]:
+			l.overflow[0] = orderedItem{}
+			l.overflow = l.overflow[1:]
+		default:
+			return
+		}
+	}
+	l.overflow = nil
+	close(l.drained)
 }
 
 // PublishOrdered enqueues an event for asynchronous delivery that preserves
@@ -125,6 +180,18 @@ func (e *EventBus) PublishOrderedContext(
 	// and it is shutdown that releases us.
 	e.stopMu.RUnlock()
 
+	// Stay behind what was accepted without waiting.
+	for drained := lane.overflowDrained(); drained != nil; {
+		select {
+		case <-drained:
+			drained = lane.overflowDrained()
+		case <-stopCh:
+			return false
+		case <-ctx.Done():
+			return false
+		}
+	}
+
 	select {
 	case lane.queue <- orderedItem{event: evt}:
 	default:
@@ -153,42 +220,36 @@ func (e *EventBus) PublishOrderedContext(
 	return true
 }
 
-// FlushOrderedContext waits until every event already accepted by the
-// event-type's ordered lane has been handed to its subscribers. It does not
-// publish an event of its own.
-func (e *EventBus) FlushOrderedContext(
-	ctx context.Context,
+// PublishOrderedNoWait is PublishOrdered for a publisher that must not wait,
+// such as one holding a lock. When the lane is full the event is held in
+// memory behind it, in order, with no bound: the publisher is not slowed, so
+// the backlog grows for as long as publishing outpaces the subscribers.
+// Returns false when the EventBus is stopped or closed.
+func (e *EventBus) PublishOrderedNoWait(
 	eventType EventType,
+	evt Event,
 ) bool {
-	select {
-	case <-ctx.Done():
-		return false
-	default:
-	}
+	return e.offerOrdered(eventType, orderedItem{event: evt})
+}
+
+// AfterOrdered runs fn on the event type's lane worker once every event the
+// lane accepted before it has been handed to its subscribers. It does not
+// wait. The lane delivers nothing further until fn returns. fn does not run if
+// the EventBus stops first; the false return says it stopped already.
+func (e *EventBus) AfterOrdered(eventType EventType, fn func()) bool {
+	return e.offerOrdered(eventType, orderedItem{after: fn})
+}
+
+func (e *EventBus) offerOrdered(eventType EventType, item orderedItem) bool {
 	e.stopMu.RLock()
+	defer e.stopMu.RUnlock()
 	if e.stopped || e.closed {
-		e.stopMu.RUnlock()
 		return false
 	}
-	lane := e.orderedLane(eventType)
-	stopCh := lane.stopCh
-	e.stopMu.RUnlock()
-	done := make(chan struct{})
-	select {
-	case lane.queue <- orderedItem{done: done}:
-	case <-stopCh:
-		return false
-	case <-ctx.Done():
-		return false
+	if e.orderedLane(eventType).offer(item) && e.metrics != nil {
+		e.metrics.asyncEnqueueBlocked.WithLabelValues(string(eventType)).Inc()
 	}
-	select {
-	case <-done:
-		return true
-	case <-stopCh:
-		return false
-	case <-ctx.Done():
-		return false
-	}
+	return true
 }
 
 // orderedLane returns the lane for an event type, creating it and starting its
@@ -232,6 +293,7 @@ func (e *EventBus) orderedWorker(lane *orderedLane, eventType EventType) {
 		case <-lane.stopCh:
 			return
 		case item := <-lane.queue:
+			lane.refill()
 			// Drop queued work if shutdown began after the dequeue but
 			// before Publish ran, so Stop/Close do not deliver buffered
 			// events. This matches asyncWorker.
@@ -244,8 +306,8 @@ func (e *EventBus) orderedWorker(lane *orderedLane, eventType EventType) {
 			// drains, which is the backpressure that keeps events from
 			// being dropped; shutdown closes stopCh first, releasing any
 			// parked delivery.
-			if item.done != nil {
-				close(item.done)
+			if item.after != nil {
+				item.after()
 				continue
 			}
 			e.Publish(eventType, item.event)

@@ -176,6 +176,10 @@ func (ls *LedgerState) releaseRolledBackBlocks(ctx context.Context) {
 	if _, pending, err := ls.db.GetRollbackIntent(); err != nil || pending {
 		return
 	}
+	// A restart replays an undelivered undo from the bodies.
+	if held, err := ls.db.UndeliveredRollbacks(); err != nil || len(held) > 0 {
+		return
+	}
 	if _, err := ls.db.ReleaseRolledBackBlocks(ctx); err != nil {
 		ls.config.Logger.Warn(
 			"failed to release rolled-back blocks",
@@ -351,6 +355,19 @@ func loadIntentWithEndorser(
 	if !pending {
 		return ocommon.Point{}, nil, nil, false, nil
 	}
+	blocks, err := readIntentBlocks(db, intent)
+	if err != nil {
+		return ocommon.Point{}, nil, nil, false, err
+	}
+	return intent.Point, blocks, intentEndorserUndo(intent), true, nil
+}
+
+// readIntentBlocks returns the blocks intent names with their bodies read from
+// the block store.
+func readIntentBlocks(
+	db *database.Database,
+	intent database.RollbackIntent,
+) ([]models.Block, error) {
 	blocks := make([]models.Block, 0, len(intent.Blocks))
 	for _, named := range intent.Blocks {
 		block := models.Block{
@@ -359,16 +376,15 @@ func loadIntentWithEndorser(
 			Type: named.Type,
 		}
 		if len(named.Hash) > 0 {
+			var err error
 			block.Cbor, _, err = db.RolledBackBlock(named.Slot, named.Hash)
 			if err != nil {
-				return ocommon.Point{}, nil, nil, false, fmt.Errorf(
-					"load rollback intent: %w", err,
-				)
+				return nil, fmt.Errorf("load rollback intent: %w", err)
 			}
 		}
 		blocks = append(blocks, block)
 	}
-	return intent.Point, blocks, intentEndorserUndo(intent), true, nil
+	return blocks, nil
 }
 
 // intentEndorserUndo returns the endorser transactions the intent names per
@@ -411,6 +427,14 @@ func (ls *LedgerState) loadRollbackIntentEndorserUndo() (endorserUndo, error) {
 	if err != nil || !pending {
 		return nil, err
 	}
+	return ls.readEndorserUndo(intent), nil
+}
+
+// readEndorserUndo returns the endorser-block transactions intent names with
+// their CBOR read from the endorser blocks.
+func (ls *LedgerState) readEndorserUndo(
+	intent database.RollbackIntent,
+) endorserUndo {
 	named := intentEndorserUndo(intent)
 	for hash, applied := range named {
 		raws, err := ls.endorserBlockTxs(applied.ebHash, applied.ebSlot)
@@ -440,7 +464,7 @@ func (ls *LedgerState) loadRollbackIntentEndorserUndo() (endorserUndo, error) {
 		}
 		named[hash] = applied
 	}
-	return named, nil
+	return named
 }
 
 // endorserBlockTxs returns an endorser block's transactions from the
@@ -683,8 +707,11 @@ func (ls *LedgerState) repeatInterruptedTipRevert(ctx context.Context) error {
 	})
 }
 
+// finishRollbackIntent retires the intent of a completed rollback. It does not
+// wait for subscribers: an undo still on its way to them is first recorded as
+// undelivered, which a restart replays.
 func (ls *LedgerState) finishRollbackIntent(ctx context.Context) error {
-	_, blocks, pending, err := pendingRollbackIntent(ls.db)
+	_, count, pending, err := pendingRollbackIntent(ls.db)
 	if err != nil {
 		return err
 	}
@@ -692,32 +719,118 @@ func (ls *LedgerState) finishRollbackIntent(ctx context.Context) error {
 		ls.releaseRolledBackBlocks(ctx)
 		return nil
 	}
-	if blocks > 0 && ls.config.EventBus != nil {
-		publishCtx := ls.publishCtx //nolint:contextcheck // the ledger lifecycle context bounds the flush
-		if publishCtx == nil {
-			publishCtx = ctx
+	var held *database.RollbackIntent
+	if count > 0 && ls.config.EventBus != nil {
+		intent, _, err := ls.db.GetRollbackIntent()
+		if err != nil {
+			return wrapLoadIntentError(err)
 		}
-		if !ls.config.EventBus.FlushOrderedContext(
-			publishCtx,
-			TransactionEventType,
-		) || !ls.config.EventBus.FlushOrderedContext(
-			publishCtx,
-			UtxoEventType,
-		) {
+		ls.undeliveredMu.Lock()
+		err = ls.db.AddUndeliveredRollback(intent)
+		ls.undeliveredMu.Unlock()
+		switch {
+		case err == nil:
+			held = &intent
+		case errors.Is(err, errRollbackIntentTooLarge):
 			ls.config.Logger.Warn(
-				"retaining rollback intent until ordered undo delivery completes",
-				"component",
-				"ledger",
+				"undelivered rollback undo exceeds durable limit; continuing with live delivery",
+				"component", "ledger",
+				"error", err,
 			)
-			return nil
+		default:
+			return fmt.Errorf("record undelivered rollback undo: %w", err)
 		}
 	}
 	if err := clearRollbackIntent(ls.db); err != nil {
 		return err
 	}
+	if held != nil {
+		ls.removeUndeliveredOnDelivery(*held) //nolint:contextcheck // delivery outlives the caller; the ledger lifecycle bounds it
+	}
 	// Deleting the bodies comes after the clear: until then a restart still
 	// replays the undo from them.
 	ls.releaseRolledBackBlocks(ctx)
+	return nil
+}
+
+// removeUndeliveredOnDelivery removes intent's undelivered record once both
+// lanes have handed everything published so far to their subscribers. If the
+// bus stops or the ledger closes first, the record stays for the next start.
+func (ls *LedgerState) removeUndeliveredOnDelivery(
+	intent database.RollbackIntent,
+) {
+	bus := ls.config.EventBus
+	bus.AfterOrdered(TransactionEventType, func() {
+		bus.AfterOrdered(UtxoEventType, func() {
+			ls.retireDeliveredRollback(intent)
+		})
+	})
+}
+
+// retireDeliveredRollback removes a delivered undo's record and deletes the
+// bodies nothing names any more.
+func (ls *LedgerState) retireDeliveredRollback(intent database.RollbackIntent) {
+	_ = ls.withRollbackBoundary(func() error {
+		if !ls.lockTransactionEventsUntilClosed() {
+			return nil
+		}
+		defer ls.transactionEventMutex.Unlock()
+		ls.undeliveredMu.Lock()
+		defer ls.undeliveredMu.Unlock()
+		if ls.closed.Load() {
+			return nil
+		}
+		if err := ls.db.RemoveUndeliveredRollback(intent); err != nil {
+			ls.config.Logger.Warn(
+				"failed to remove delivered rollback undo record",
+				"component", "ledger",
+				"error", err,
+			)
+			return nil
+		}
+		ls.releaseRolledBackBlocks(ls.lifecycleContext())
+		return nil
+	})
+}
+
+// replayUndeliveredRollbacks publishes again the undo of every completed
+// rollback that had not reached subscribers when the ledger last stopped. It
+// runs at start, ahead of intent recovery and of any new block apply.
+func (ls *LedgerState) replayUndeliveredRollbacks(ctx context.Context) error {
+	if !rollbackIntentStore(ls.db) || ls.config.EventBus == nil {
+		return nil
+	}
+	ls.transactionEventMutex.Lock()
+	defer ls.transactionEventMutex.Unlock()
+	held, err := ls.db.UndeliveredRollbacks()
+	if errors.Is(err, errInvalidRollbackIntent) {
+		ls.config.Logger.Error(
+			"discarding unreadable undelivered rollback records",
+			"component", "ledger",
+			"error", err,
+		)
+		return ls.db.ClearUndeliveredRollbacks()
+	}
+	if err != nil {
+		return err
+	}
+	for _, intent := range held {
+		blocks, err := readIntentBlocks(ls.db, intent)
+		if err != nil {
+			return err
+		}
+		ls.config.Logger.Warn(
+			"replaying undelivered rollback undo",
+			"component", "ledger",
+			"slot", intent.Point.Slot,
+		)
+		if err := ls.emitRollbackUndo(
+			ctx, blocks, ls.readEndorserUndo(intent),
+		); err != nil {
+			return err
+		}
+		ls.removeUndeliveredOnDelivery(intent) //nolint:contextcheck // delivery outlives the caller; the ledger lifecycle bounds it
+	}
 	return nil
 }
 

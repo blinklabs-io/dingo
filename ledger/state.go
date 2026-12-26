@@ -2360,15 +2360,14 @@ type LedgerState struct {
 	// goroutine, the only caller of prepareBlockApplySnapshot.
 	leiosApplyAnnouncer ledger.BlockHeader
 
-	// publishCtx is cancelled at the top of Close so a ledger.tx publish
-	// parked on a full ordered lane cannot outlive shutdown. Only the
-	// EventBus stopping otherwise releases such a publisher, and a live
-	// restore/truncate closes the LedgerState while keeping the bus
-	// running, so without this the Close waits below are unbounded.
-	// Nil on a bare-struct LedgerState (tests), which reads as "no
-	// cancellation" and matches the pre-existing behaviour.
+	// publishCtx is cancelled at the top of Close so nothing more is
+	// published on the ledger's ordered lanes. Nil on a bare-struct
+	// LedgerState (tests), which reads as "no cancellation".
 	publishCtx    context.Context
 	publishCancel context.CancelFunc
+	// undeliveredMu serializes changes to the undelivered rollback records.
+	// It is never held while waiting for a subscriber.
+	undeliveredMu sync.Mutex
 	// externalIngest pauses the chain-iterator loop so ApplyTrustedBatch can
 	// be the only block-apply writer. See external_ingest.go.
 	externalIngest externalIngestState
@@ -3238,6 +3237,9 @@ func (ls *LedgerState) Start(ctx context.Context) error {
 			ls.handleRewardPrecomputeEpochTransition,
 		)
 	}
+	if err := ls.replayUndeliveredRollbacks(ctx); err != nil {
+		return fmt.Errorf("replay undelivered rollback undo: %w", err)
+	}
 	// Complete a rollback whose durable undo outbox survived an interrupted
 	// chain or metadata mutation before reconciliation can publish new work.
 	if err := ls.recoverRollbackIntent(ctx); err != nil {
@@ -3628,11 +3630,13 @@ func (ls *LedgerState) Close() (retErr error) {
 		ls.closeMu.Unlock()
 	}()
 
-	// Release any ledger.tx publish parked on a full ordered lane before
-	// waiting on the goroutines that might be doing the publishing.
+	// Stop publishing before waiting on the goroutines that publish, and
+	// wait out a delivery callback writing to the database.
 	if ls.publishCancel != nil {
 		ls.publishCancel()
 	}
+	ls.undeliveredMu.Lock()
+	ls.undeliveredMu.Unlock() //nolint:staticcheck // barrier: later callbacks see closed
 
 	// Accumulates errors from the two bounded waits below (rollback
 	// goroutines, database worker pool). Both used to only log a Warn on
@@ -12867,8 +12871,8 @@ func (ls *LedgerState) reconcilePrimaryChainTipWithLedgerTipLocked(
 			hex.EncodeToString(ledgerTip.Point.Hash),
 		)
 		// This branch handles a chain tip that is already behind the
-		// applied ledger tip. Capture its undo payload and keep the durable
-		// intent through metadata rollback and ordered delivery, using the
+		// applied ledger tip. Capture its undo payload and keep it durable
+		// through metadata rollback and ordered delivery, using the
 		// same gather/drain/transaction-event serialization as the
 		// common-ancestor branch. It is reachable during startup and live
 		// reconciliation, so it also excludes concurrent applies and
@@ -12890,8 +12894,8 @@ func (ls *LedgerState) reconcilePrimaryChainTipWithLedgerTipLocked(
 			ls.RUnlock()
 			// Reject the deterministic Mithril-boundary failure before
 			// recording or publishing undo events. The captured blocks are
-			// persisted with the metadata rollback and retained until their
-			// ordered undo delivery completes.
+			// persisted with the metadata rollback and kept until their
+			// undo is delivered.
 			if mithrilLedgerSlot > 0 &&
 				chainTip.Point.Slot < mithrilLedgerSlot {
 				return ErrRollbackExceedsMithrilBoundary
@@ -13170,7 +13174,7 @@ func (ls *LedgerState) reconcilePrimaryChainTipWithLedgerTipLocked(
 		// The intent was durably written before this chain rewind. Commit
 		// metadata before publishing while still holding
 		// transactionEventMutex: emitting here keeps forward transaction
-		// events ordered, and retaining the intent bridges a crash between
+		// events ordered, and the durable undo payload bridges a crash between
 		// the chain rewind, metadata commit, and ordered undo delivery.
 		// Avoid ls.rollback's synchronous resync publish while holding this
 		// mutex; its subscribers may re-enter ledger recovery.
