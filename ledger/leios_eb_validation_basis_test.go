@@ -22,6 +22,7 @@ import (
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
+	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
@@ -197,4 +198,34 @@ func TestLeiosEndorserBlockSpendsCertifiedEndorserBlockOutput(t *testing.T) {
 		LeiosEndorserBlockBasisHash(header),
 		announcedTxs,
 	))
+}
+
+// An output the announcing block itself spent is gone from the state that block
+// leaves, so an endorser block spending it again is invalid and earns no vote.
+func TestLeiosEndorserBlockRejectsInputAnnouncingBlockSpent(t *testing.T) {
+	t.Parallel()
+	produced := leiosBasisFirstTxHash(t)
+	// The TTL only makes this a different transaction from the block's spend.
+	respend := leiosBasisSpend(produced)
+	respend.top.fields[3] = uint64(1_000_000)
+	f := newPathFixture(
+		t,
+		nil,
+		[]pathTx{{}, leiosBasisSpend(produced)},
+		respend,
+	)
+	header := f.block.Header()
+
+	f.storeOriginAndBlock(true)
+	require.NoError(t, f.applyBlock())
+	leiosBasisSetTip(f.ls, f.block)
+	err := f.ls.ValidateLeiosEndorserBlockTransactions(
+		t.Context(),
+		header,
+		LeiosEndorserBlockBasisHash(header),
+		[][]byte{leiosBasisEndorserTx(t, f.txs[2])},
+	)
+	require.ErrorIs(t, err, ErrInvalidLeiosEndorserBlockTransactions)
+	var badInputs shelley.BadInputsUtxoError
+	require.ErrorAs(t, err, &badInputs)
 }

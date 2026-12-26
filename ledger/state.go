@@ -16878,9 +16878,9 @@ func (ls *LedgerState) withReusableResolvingTxValidationSession(
 			accounts *utxoref.StateOverlay,
 		) error {
 			if leiosClosureSemantics {
-				if err := ls.loadLeiosSpentInputs(
-					ctx,
+				if err := ls.loadLeiosBasisInputs(
 					txn,
+					snapshot.tipPoint.Slot,
 					tx,
 					consumedUtxos,
 					createdUtxos,
