@@ -652,6 +652,14 @@ func (e *EventBus) subscribeInternal(
 		// themselves a data race.
 		chSub.done = make(chan struct{})
 	}
+	// Resolved before the subscriber is registered: an invalid label panics
+	// here, and shutdown would panic again on a registered subscriber.
+	var subscribers prometheus.Gauge
+	if e.metrics != nil {
+		subscribers = e.metrics.subscribers.WithLabelValues(
+			string(eventType), "in-memory",
+		)
+	}
 	// Increment subscriber ID
 	subId := e.lastSubId + 1
 	e.lastSubId = subId
@@ -663,10 +671,43 @@ func (e *EventBus) subscribeInternal(
 	evtTypeSubs[subId] = chSub
 	e.channelSubsById[subId] = chSub
 	e.refreshSubscriberSnapshotLocked(eventType)
-	if e.metrics != nil {
-		e.metrics.subscribers.WithLabelValues(string(eventType), "in-memory").
-			Inc()
+	if subscribers != nil {
+		subscribers.Inc()
 	}
+	return subId, chSub
+}
+
+// subscribeDispatched creates a subscriber whose dispatch goroutine the caller
+// must start, and counts that goroutine in subscriberWg. It returns a nil
+// subscriber if the EventBus is stopped or closed.
+func (e *EventBus) subscribeDispatched(
+	eventType EventType,
+	buffer int,
+	backpressurePolicy SubscriberBackpressurePolicy,
+) (EventSubscriberId, *channelSubscriber) {
+	// Hold stopMu.RLock through Add(1) to prevent Stop() from calling Wait()
+	// before we increment the counter. This prevents the race where:
+	// 1. Stop() sets stopped=true and proceeds to subscriberWg.Wait()
+	// 2. SubscribeFunc() calls Add(1) after Wait() started with counter=0
+	// Which would cause a panic or leave the goroutine blocked forever.
+	e.stopMu.RLock()
+	defer e.stopMu.RUnlock()
+	if e.stopped || e.closed {
+		return 0, nil
+	}
+	// subscribeInternal(..., withDone: true) sets chSub.done, still under
+	// e.mu, before publishing chSub into channelSubsById -- see its doc
+	// comment for why that ordering (and not doing it here, after
+	// subscribeInternal has already returned and released e.mu) is
+	// required for a concurrent Unsubscribe/UnsubscribeAndWait to always
+	// observe a non-nil done once the subId is visible at all.
+	subId, chSub := e.subscribeInternal(
+		eventType,
+		buffer,
+		true,
+		backpressurePolicy,
+	)
+	e.subscriberWg.Add(1)
 	return subId, chSub
 }
 
@@ -703,8 +744,8 @@ func (e *EventBus) SubscribeWithBufferPolicy(
 	backpressurePolicy SubscriberBackpressurePolicy,
 ) (EventSubscriberId, <-chan Event) {
 	e.stopMu.RLock()
+	defer e.stopMu.RUnlock()
 	if e.stopped || e.closed {
-		e.stopMu.RUnlock()
 		return 0, nil
 	}
 	subId, chSub := e.subscribeInternal(
@@ -713,7 +754,6 @@ func (e *EventBus) SubscribeWithBufferPolicy(
 		false,
 		backpressurePolicy,
 	)
-	e.stopMu.RUnlock()
 	return subId, chSub.ch
 }
 
@@ -755,30 +795,14 @@ func (e *EventBus) SubscribeFuncWithBufferPolicy(
 	backpressurePolicy SubscriberBackpressurePolicy,
 	handlerFunc EventHandlerFunc,
 ) EventSubscriberId {
-	// Hold stopMu.RLock through Add(1) to prevent Stop() from calling Wait()
-	// before we increment the counter. This prevents the race where:
-	// 1. Stop() sets stopped=true and proceeds to subscriberWg.Wait()
-	// 2. SubscribeFunc() calls Add(1) after Wait() started with counter=0
-	// Which would cause a panic or leave the goroutine blocked forever.
-	e.stopMu.RLock()
-	if e.stopped || e.closed {
-		e.stopMu.RUnlock()
-		return 0
-	}
-	// subscribeInternal(..., withDone: true) sets chSub.done, still under
-	// e.mu, before publishing chSub into channelSubsById -- see its doc
-	// comment for why that ordering (and not doing it here, after
-	// subscribeInternal has already returned and released e.mu) is
-	// required for a concurrent Unsubscribe/UnsubscribeAndWait to always
-	// observe a non-nil done once the subId is visible at all.
-	subId, chSub := e.subscribeInternal(
+	subId, chSub := e.subscribeDispatched(
 		eventType,
 		buffer,
-		true,
 		backpressurePolicy,
 	)
-	e.subscriberWg.Add(1)
-	e.stopMu.RUnlock()
+	if chSub == nil {
+		return 0
+	}
 	e.observeHandlerProgress(eventType)
 
 	go func(evtCh <-chan Event, handlerFunc EventHandlerFunc, done chan struct{}) {
@@ -852,19 +876,14 @@ func (e *EventBus) SubscribeFuncStrict(
 	handlerFunc EventHandlerFunc,
 	onPanic EventPanicHandler,
 ) EventSubscriberId {
-	e.stopMu.RLock()
-	if e.stopped || e.closed {
-		e.stopMu.RUnlock()
-		return 0
-	}
-	subId, chSub := e.subscribeInternal(
+	subId, chSub := e.subscribeDispatched(
 		eventType,
 		buffer,
-		true,
 		backpressurePolicy,
 	)
-	e.subscriberWg.Add(1)
-	e.stopMu.RUnlock()
+	if chSub == nil {
+		return 0
+	}
 	e.observeHandlerProgress(eventType)
 
 	go func(evtCh <-chan Event, handlerFunc EventHandlerFunc, done chan struct{}) {
@@ -1407,6 +1426,13 @@ func (e *EventBus) RegisterSubscriber(
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	// Resolved before registering, as in subscribeInternal.
+	var subscribers prometheus.Gauge
+	if e.metrics != nil {
+		subscribers = e.metrics.subscribers.WithLabelValues(
+			string(eventType), "remote",
+		)
+	}
 	subId := e.lastSubId + 1
 	e.lastSubId = subId
 	if _, ok := e.subscribers[eventType]; !ok {
@@ -1414,8 +1440,8 @@ func (e *EventBus) RegisterSubscriber(
 	}
 	e.subscribers[eventType][subId] = sub
 	e.refreshSubscriberSnapshotLocked(eventType)
-	if e.metrics != nil {
-		e.metrics.subscribers.WithLabelValues(string(eventType), "remote").Inc()
+	if subscribers != nil {
+		subscribers.Inc()
 	}
 	return subId
 }
