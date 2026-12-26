@@ -381,9 +381,13 @@ A competing suffix does not replace the primary chain on header evidence
 alone. Its bodies are fetched into an isolated candidate and validated from
 the common ancestor in a ledger transaction that is always rolled back, while
 the primary chain and ledger tip stay unchanged. The switch proceeds only if
-the primary tip and consensus generation still match those used for
+the primary tip and header verification context still match those used for
 selection and validation; an incomplete, stale or invalid candidate is
-discarded.
+discarded. Applying an already selected block changes that context only when
+it moves the epoch, era or protocol parameters, as at an epoch boundary.
+An authorized competing header that does not join the primary header queue
+stays in its peer's history, so later headers on that chain can be verified
+against it.
 
 Rollback below an imported Mithril trust boundary is refused. The node does
 not possess the earlier state needed to justify such a rewind. Recovery must
@@ -467,6 +471,14 @@ Provider selection is not a way to reuse incompatible state silently.
 Leios separates ranking blocks from endorser blocks, votes and certificates.
 Ranking-chain synchronization alone does not establish the availability or
 validity of the transactions referenced by an endorser-block closure.
+
+Linear Leios is part of every Dijkstra-era chain, and any network may fork into
+Dijkstra while a node is running. Certificate verification, endorser-block
+tracking and the Leios mini-protocols are therefore always composed; the chain
+decides when they act. Leios requests to a peer wait until it has negotiated a
+node-to-node version carrying the mini-protocols and the ledger or that peer's
+headers have reached Dijkstra. Musashi, the leios run mode and a Dijkstra start
+era skip that wait. Forging endorser blocks stays an explicit opt-in.
 
 Announcements, body retrieval, validation, committee voting and certificate
 formation are separate stages. Only an authenticated, validated certified
@@ -763,9 +775,10 @@ answered as it is read, ahead of every request read after it. The
 reader never blocks on a busy protocol, so its queue is unbounded unless an
 operator sets a per-protocol count or byte bound, which closes a connection
 that exceeds it. A session
-holds its own mempool snapshot, chain cursor and acquired ledger state, so chain
-sync and ledger state acquisition are not served over HTTP, where the session
-ends with the response. The cursor serves a block only once the ledger has
+holds its own mempool snapshot, chain cursor and acquired ledger state. Over
+HTTP, as in Ogmios, every method is served on a session that ends with the
+response, so a cursor or acquired state a request opens is released with it.
+The cursor serves a block only once the ledger has
 applied it. An acquired ledger state is a database snapshot pinned at one chain
 point; it is closed after the node-to-client view lifetime and reopened at the
 same point by the next query, which is refused as expired if the point has been

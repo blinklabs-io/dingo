@@ -155,13 +155,6 @@ var (
 	ErrLedgerUnavailableInEra = errors.New("unavailable in the current era")
 )
 
-// ledgerStateHeldMethods are the methods that keep a ledger state between
-// requests, which an HTTP POST does not outlive.
-var ledgerStateHeldMethods = []string{
-	"acquireLedgerState",
-	"releaseLedgerState",
-}
-
 var errLedgerStateUnavailable = errors.New("ledger state queries unavailable")
 
 const (

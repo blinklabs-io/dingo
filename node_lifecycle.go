@@ -950,25 +950,23 @@ func (n *Node) reinitializeBackgroundManagers(ctx context.Context) error {
 		}
 	}
 
-	if n.config.leiosRuntimeEnabled() {
-		if err := n.initLeiosVoteManager(n.ctx); err != nil { //nolint:contextcheck
-			return fmt.Errorf(
-				"failed to reinitialize leios vote manager: %w",
-				err,
-			)
-		}
-		if err := n.initLeiosPipelineManager(n.ctx); err != nil { //nolint:contextcheck
-			return fmt.Errorf(
-				"failed to reinitialize leios pipeline manager: %w",
-				err,
-			)
-		}
-		if err := n.initLeiosAdaptiveEndorsements(n.ctx); err != nil { //nolint:contextcheck
-			return fmt.Errorf(
-				"failed to reinitialize leios adaptive endorsements: %w",
-				err,
-			)
-		}
+	if err := n.initLeiosVoteManager(n.ctx); err != nil { //nolint:contextcheck
+		return fmt.Errorf(
+			"failed to reinitialize leios vote manager: %w",
+			err,
+		)
+	}
+	if err := n.initLeiosPipelineManager(n.ctx); err != nil { //nolint:contextcheck
+		return fmt.Errorf(
+			"failed to reinitialize leios pipeline manager: %w",
+			err,
+		)
+	}
+	if err := n.initLeiosAdaptiveEndorsements(n.ctx); err != nil { //nolint:contextcheck
+		return fmt.Errorf(
+			"failed to reinitialize leios adaptive endorsements: %w",
+			err,
+		)
 	}
 
 	return nil

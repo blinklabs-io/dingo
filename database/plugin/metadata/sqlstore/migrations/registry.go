@@ -122,6 +122,12 @@ const (
 	indexerOffsetsSchemaRelease                         = "indexer-cbor-offsets"
 	activePayloadIndexSchemaRelease                     = "active-payload-indexes"
 	appliedTransactionBlockIdentitySchemaRelease        = "applied-transaction-block-identity"
+	utxoEdgeClusteredSchemaRelease                      = "utxo-edge-clustered"
+	assetMintBurnIDsSchemaRelease                       = "asset-mint-burn-ids"
+	utxoAddressDictionarySchemaRelease                  = "utxo-address-dictionary"
+	blockNonceClusteredSchemaRelease                    = "block-nonce-clustered"
+	utxoCredentialDictionarySchemaRelease               = "utxo-credential-dictionary" //nolint:gosec // a migration name, not a credential
+	poolOpCertClusteredSchemaRelease                    = "pool-opcert-clustered"
 	scriptLockedSupplySchemaRelease                     = "script-locked-supply-aggregate"
 	assetHoldingDeletedSlotSchemaRelease                = "asset-holding-deleted-slot"
 	drepVotingPowerSchemaRelease                        = "drep-voting-power"
@@ -137,6 +143,7 @@ const (
 	redeemerDataSchemaRelease                           = "redeemer-data-hash-index"
 	accountDRepDelegationPositionSchemaRelease          = "account-drep-delegation-position"
 	rewardOutputPendingRoundPartialSchemaRelease        = "reward-account-output-pending-round-partial-index"
+	rewardOutputCredentialUnfoldedSchemaRelease         = "reward-account-output-credential-unfolded-index"
 )
 
 const mithrilRewardRepairPendingKey = "mithril_reward_repair_pending"
@@ -593,6 +600,12 @@ func registryForDialect(dialect string) ([]Migration, error) {
 			dialect == "mysql" {
 			migration.SQL[dialect] = SQL{}
 		}
+		// MySQL has no partial indexes. It keeps the one credential index
+		// over every reward output and never defers it.
+		if version.Name == rewardOutputCredentialUnfoldedSchemaRelease &&
+			dialect == "mysql" {
+			migration.SQL[dialect] = SQL{}
+		}
 		// MySQL has no partial indexes and keeps the full indexes its
 		// foreign keys require.
 		if version.Name == utxoSpenderPartialIndexSchemaRelease &&
@@ -688,6 +701,36 @@ func registryForDialect(dialect string) ([]Migration, error) {
 			migration.BackfillRevision = "1"
 			migration.Backfill = appliedTransactionBlockIdentityBackfill(dialect)
 			migration.BatchSize = appliedTransactionBlockIdentityBatchSize
+		}
+		if version.Name == utxoEdgeClusteredSchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = utxoEdgeClusteredBackfill(dialect)
+			migration.BatchSize = utxoEdgeClusteredBatchSize
+		}
+		if version.Name == assetMintBurnIDsSchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = assetMintBurnIDsBackfill(dialect)
+			migration.BatchSize = assetMintBurnIDsBatchSize
+		}
+		if version.Name == utxoAddressDictionarySchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = utxoAddressDictionaryBackfill(dialect)
+			migration.BatchSize = utxoAddressDictionaryBatchSize
+		}
+		if version.Name == blockNonceClusteredSchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = blockNonceClusteredBackfill(dialect)
+			migration.BatchSize = blockNonceClusteredBatchSize
+		}
+		if version.Name == utxoCredentialDictionarySchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = utxoCredentialDictionaryBackfill(dialect)
+			migration.BatchSize = utxoCredentialDictionaryBatchSize
+		}
+		if version.Name == poolOpCertClusteredSchemaRelease {
+			migration.BackfillRevision = "1"
+			migration.Backfill = poolOpCertClusteredBackfill(dialect)
+			migration.BatchSize = poolOpCertClusteredBatchSize
 		}
 		if version.Name == accountDRepDelegationPositionSchemaRelease {
 			migration.BackfillRevision = "1"

@@ -759,7 +759,13 @@ func (s *State) ClearClientConnId(connId ouroboros.ConnectionId) {
 func (s *State) RemoveClientConnId(
 	connId ouroboros.ConnectionId,
 ) {
-	removedEvent, wasEligible := s.removeClientConnId(connId)
+	s.removeClient(connId, false)
+}
+
+// removeClient implements RemoveClientConnId. With keepActive it leaves the
+// active client tracked and selected.
+func (s *State) removeClient(connId ouroboros.ConnectionId, keepActive bool) {
+	removedEvent, wasEligible := s.removeClientConnId(connId, keepActive)
 	if wasEligible {
 		s.promoteObservedRoot(connId)
 	}
@@ -811,12 +817,16 @@ func (s *State) promoteObservedRoot(freed ouroboros.ConnectionId) {
 
 func (s *State) removeClientConnId(
 	connId ouroboros.ConnectionId,
+	keepActive bool,
 ) (*ClientRemovedEvent, bool) {
 	s.clientConnIdMutex.Lock()
 	defer s.clientConnIdMutex.Unlock()
 	tc, exists := s.trackedClients[connId]
 	wasPrimary := s.activeClientConnId != nil &&
 		*s.activeClientConnId == connId
+	if wasPrimary && keepActive {
+		return nil, false
+	}
 	wasEligible := exists && tc != nil && !tc.ObservabilityOnly
 	if exists && tc != nil && tc.ingestHeld {
 		s.ingestHeldClients.Add(-1)
@@ -858,13 +868,15 @@ func setDeliveryWatermark(tc *TrackedClient, point ocommon.Point) {
 }
 
 // HandleClientRemoveRequestedEvent removes a tracked client when
-// a component publishes a client removal request event.
+// a component publishes a client removal request event. Chain selection can
+// make the client active between the publisher's decision and this delivery;
+// the client then stays.
 func (s *State) HandleClientRemoveRequestedEvent(evt event.Event) {
 	e, ok := evt.Data.(ClientRemoveRequestedEvent)
 	if !ok {
 		return
 	}
-	s.RemoveClientConnId(e.ConnId)
+	s.removeClient(e.ConnId, true)
 }
 
 // addTrackedClientLocked registers a new tracked client and returns its

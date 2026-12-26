@@ -17,9 +17,11 @@ package ledger
 import (
 	"bytes"
 	"encoding/hex"
+	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -168,16 +170,15 @@ func utxoEncodingCases() []utxoEncodingCase {
 	}
 }
 
-// UTxO query replies write every output as the ledger serializes it from its
-// UTxO state, whatever form the transaction or a snapshot import stored: the
-// legacy array without an inline datum or reference script, the map
-// otherwise, and the multi-asset value in the ledger map's key order.
-func TestUtxoQueriesWriteLedgerOutputSerialization(t *testing.T) {
-	t.Parallel()
-	db := newTestDB(t)
+// seedUtxoEncodingCases stores the output of each case and returns the input
+// that names it, in case order, and the addresses the outputs pay to.
+func seedUtxoEncodingCases(
+	t *testing.T,
+	db *database.Database,
+) ([]ledger.ShelleyTransactionInput, []lcommon.Address) {
+	t.Helper()
 	cases := utxoEncodingCases()
 	txIns := make([]ledger.ShelleyTransactionInput, 0, len(cases))
-	ids := make([]olocalstatequery.UtxoId, 0, len(cases))
 	for i, tc := range cases {
 		stored := mustHex(t, tc.stored)
 		_, err := ledger.NewTransactionOutputFromCbor(stored)
@@ -189,9 +190,6 @@ func TestUtxoQueriesWriteLedgerOutputSerialization(t *testing.T) {
 		)
 		require.NoError(t, err)
 		txIns = append(txIns, txIn)
-		ids = append(ids, olocalstatequery.UtxoId{
-			Hash: ledger.NewBlake2b256(txID),
-		})
 	}
 	addr, err := lcommon.NewAddressFromBytes(
 		mustHex(t, "60"+strings.Repeat("aa", lcommon.AddressHashSize)),
@@ -201,6 +199,18 @@ func TestUtxoQueriesWriteLedgerOutputSerialization(t *testing.T) {
 		mustHex(t, "40"+strings.Repeat("aa", lcommon.AddressHashSize)+"000000"),
 	)
 	require.NoError(t, err)
+	return txIns, []lcommon.Address{addr, ptrAddr}
+}
+
+// UTxO query replies write every output as the ledger serializes it from its
+// UTxO state, whatever form the transaction or a snapshot import stored: the
+// legacy array without an inline datum or reference script, the map
+// otherwise, and the multi-asset value in the ledger map's key order.
+func TestUtxoQueriesWriteLedgerOutputSerialization(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	cases := utxoEncodingCases()
+	txIns, addrs := seedUtxoEncodingCases(t, db)
 	ls := newPoolDistr2Ledger(t, db)
 
 	replies := map[string]*olocalstatequery.BlockQuery{
@@ -214,7 +224,7 @@ func TestUtxoQueriesWriteLedgerOutputSerialization(t *testing.T) {
 		"GetUTxOByAddress": shelleyBlockQuery(
 			&olocalstatequery.ShelleyUtxoByAddressQuery{
 				Type:  olocalstatequery.QueryTypeShelleyUtxoByAddress,
-				Addrs: []lcommon.Address{addr, ptrAddr},
+				Addrs: addrs,
 			},
 		),
 	}
@@ -227,10 +237,109 @@ func TestUtxoQueriesWriteLedgerOutputSerialization(t *testing.T) {
 		require.Len(t, wire, 1, query)
 		require.Len(t, wire[0], len(cases), query)
 		for i, tc := range cases {
+			id := olocalstatequery.UtxoId{Hash: txIns[i].Id()}
 			assert.Equal(
-				t, tc.want, hex.EncodeToString(wire[0][ids[i]]),
+				t, tc.want, hex.EncodeToString(wire[0][id]),
 				"%s: %s", query, tc.name,
 			)
 		}
+	}
+}
+
+// outputContent is what a client reads from an output, whatever its encoding.
+type outputContent struct {
+	address, amount, assets, datumHash, datum, script string
+}
+
+func outputContentOf(
+	t *testing.T,
+	out lcommon.TransactionOutput,
+) outputContent {
+	t.Helper()
+	ret := outputContent{
+		address: out.Address().String(),
+		amount:  out.Amount().String(),
+	}
+	if assets := out.Assets(); assets != nil && assets.PolicyCount() > 0 {
+		encoded, err := assets.MarshalCBOR()
+		require.NoError(t, err)
+		ret.assets = hex.EncodeToString(encoded)
+	}
+	if hash := out.DatumHash(); hash != nil {
+		ret.datumHash = hash.String()
+	}
+	if datum := out.Datum(); datum != nil {
+		encoded, err := datum.MarshalCBOR()
+		require.NoError(t, err)
+		ret.datum = hex.EncodeToString(encoded)
+	}
+	if script := out.ScriptRef(); script != nil {
+		ret.script = fmt.Sprintf("%T %x", script, script.RawScriptBytes())
+	}
+	return ret
+}
+
+// A reply's encoding normalizes what the transaction stored, such as a pointer
+// address out of range. DecodedUtxosQuery skips that encoding, so its outputs
+// must still say the same as the reply's.
+func TestDecodedUtxosSayWhatTheRepliesSay(t *testing.T) {
+	t.Parallel()
+	db := newTestDB(t)
+	txIns, addrs := seedUtxoEncodingCases(t, db)
+	byronAddr, err := lcommon.NewAddress(
+		"Ae2tdPwUPEZKQuZh2UndEoTKEakMYHGNjJVYmNZgJk2qqgHouxDsA5oT83n",
+	)
+	require.NoError(t, err)
+	byronOut, err := cbor.Encode([]any{
+		cbor.RawMessage(mustAddressBytes(t, byronAddr)), uint64(2_000_000),
+	})
+	require.NoError(t, err)
+	byronID := bytes.Repeat([]byte{0xB1}, 32)
+	fxSeedOutput(t, db, byronID, 1, 100, byronOut)
+	byronIn, err := ledger.NewShelleyTransactionInput(
+		hex.EncodeToString(byronID), 1,
+	)
+	require.NoError(t, err)
+	txIns = append(txIns, byronIn)
+	addrs = append(addrs, byronAddr)
+	ls := newPoolDistr2Ledger(t, db)
+
+	for name, query := range map[string]any{
+		"GetUTxOWhole":  &olocalstatequery.ShelleyUtxoWholeQuery{},
+		"GetUTxOByTxIn": &olocalstatequery.ShelleyUtxoByTxinQuery{TxIns: txIns},
+		"GetUTxOByAddress": &olocalstatequery.ShelleyUtxoByAddressQuery{
+			Addrs: addrs,
+		},
+	} {
+		reply, err := ls.Query(
+			t.Context(), shelleyBlockQuery(query), QueryPoint{},
+		)
+		require.NoError(t, err, name)
+		var wire []map[olocalstatequery.UtxoId]cbor.RawMessage
+		_, err = cbor.Decode(encodeReply(t, reply), &wire)
+		require.NoError(t, err, name)
+		require.Len(t, wire, 1, name)
+		require.Len(t, wire[0], len(txIns), name)
+		want := make(map[olocalstatequery.UtxoId]outputContent, len(txIns))
+		for id, raw := range wire[0] {
+			out, err := ledger.NewTransactionOutputFromCbor(raw)
+			require.NoError(t, err, name)
+			want[id] = outputContentOf(t, out)
+		}
+
+		answer, err := ls.Query(
+			t.Context(), &DecodedUtxosQuery{Query: query}, QueryPoint{},
+		)
+		require.NoError(t, err, name)
+		utxos, ok := answer.([]lcommon.Utxo)
+		require.True(t, ok, "%s answered %T", name, answer)
+		require.Len(t, utxos, len(txIns), name)
+		got := make(map[olocalstatequery.UtxoId]outputContent, len(txIns))
+		for _, utxo := range utxos {
+			got[olocalstatequery.UtxoId{
+				Hash: utxo.Id.Id(), Idx: int(utxo.Id.Index()),
+			}] = outputContentOf(t, utxo.Output)
+		}
+		assert.Equal(t, want, got, name)
 	}
 }

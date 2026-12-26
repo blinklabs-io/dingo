@@ -134,6 +134,7 @@ INSERT INTO reward_account_output (
 	require.Equal(t, []string{
 		"idx_reward_account_output_captured_slot",
 		"idx_reward_account_output_credential_epoch",
+		"idx_reward_account_output_credential_unfolded",
 		"idx_reward_account_output_epoch_pool_cred_type",
 		"idx_reward_account_output_pending_round",
 	}, rewardOutputIndexNames(t, db))

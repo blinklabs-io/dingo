@@ -977,6 +977,34 @@ func awaitClientAdded(t *testing.T, bus *event.EventBus, register func()) {
 	)
 }
 
+// The recycler requests the removal of a client that is not active, and the
+// request is delivered later. Removing a client that a chain switch selected
+// in between would leave the node without an active client.
+func TestClientRemoveRequestKeepsTheActiveClient(t *testing.T) {
+	t.Parallel()
+	cfg := chainsync.DefaultConfig()
+	cfg.MaxClients = 2
+	s := newTestState(t, nil, cfg)
+	selected, other := newTestConnId(1), newTestConnId(2)
+	require.True(t, s.AddClientConnId(selected))
+	require.True(t, s.AddClientConnId(other))
+	s.SetClientConnId(selected)
+	for _, connId := range []ouroboros.ConnectionId{selected, other} {
+		s.HandleClientRemoveRequestedEvent(event.NewEvent(
+			chainsync.ClientRemoveRequestedEventType,
+			chainsync.ClientRemoveRequestedEvent{ConnId: connId},
+		))
+	}
+	require.True(t, s.HasClientConnId(selected))
+	require.Equal(t, &selected, s.GetClientConnId())
+	require.False(t, s.HasClientConnId(other))
+
+	// A disconnect removes the active client too.
+	s.RemoveClientConnId(selected)
+	require.False(t, s.HasClientConnId(selected))
+	require.Nil(t, s.GetClientConnId())
+}
+
 func TestClientRemoveRequestDoesNotWaitForAsyncQueueCapacity(t *testing.T) {
 	t.Parallel()
 	bus := newTestEventBus(t)

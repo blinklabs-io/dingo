@@ -24,7 +24,9 @@ import (
 )
 
 // A session owns the handlers and any protocol state they close over. A
-// WebSocket uses one session for its lifetime. Each HTTP POST gets a new one.
+// WebSocket uses one session for its lifetime. Each HTTP POST gets a new one,
+// released with the response, so a stateful method over HTTP answers as on a
+// fresh connection: Ogmios serves them the same way.
 type session struct {
 	methods map[string]rpcMethod
 	// protocols names the mini-protocol of each method that has one. A
@@ -38,22 +40,9 @@ type session struct {
 	// admitted this way has been answered.
 	admit    func(method string) *rpcError
 	finished func(method string)
-	// websocketOnly names the methods that keep state between requests. An
-	// HTTP POST ends its session with the response, so these are not served
-	// over HTTP rather than reporting state the next request would not find.
-	websocketOnly []string
 	// unrouted, when set, counts a request that names no method the session
 	// serves or whose envelope or params do not decode.
 	unrouted func()
-}
-
-// forHTTP removes the methods that need a connection to keep their state.
-func (s session) forHTTP() session {
-	for _, name := range s.websocketOnly {
-		delete(s.methods, name)
-		delete(s.protocols, name)
-	}
-	return s
 }
 
 // requestMethod returns the method a request names, or "" for a malformed

@@ -144,14 +144,32 @@ func TestHTTPRequestsHaveSeparateSessions(t *testing.T) {
 	require.Equal(t, 2, released)
 }
 
-func TestUnsupportedHTTPMethodListsAllowedMethods(t *testing.T) {
+// Official Ogmios v7.0.0 answers an HTTP method it does not serve with 406 and
+// an empty body, and an unknown path with 404 and an empty body.
+func TestUnsupportedHTTPRequestsAnswerAsOgmiosDoes(t *testing.T) {
 	t.Parallel()
-	transport := &transport{}
-	request := httptest.NewRequest(http.MethodPut, "/", nil)
-	response := httptest.NewRecorder()
-	transport.serve(response, request)
-	require.Equal(t, http.StatusMethodNotAllowed, response.Code)
-	require.Equal(t, "GET, POST, OPTIONS", response.Header().Get("Allow"))
+	transport := &transport{health: &health{}}
+	for _, c := range []struct {
+		method, path string
+		status       int
+	}{
+		{http.MethodPut, "/", http.StatusNotAcceptable},
+		{http.MethodDelete, "/", http.StatusNotAcceptable},
+		{http.MethodPatch, "/", http.StatusNotAcceptable},
+		{http.MethodHead, "/", http.StatusNotAcceptable},
+		{http.MethodPost, "/health", http.StatusNotAcceptable},
+		{http.MethodPut, "/health", http.StatusNotAcceptable},
+		{http.MethodGet, "/nope", http.StatusNotFound},
+		{http.MethodPost, "/nope", http.StatusNotFound},
+	} {
+		request := httptest.NewRequest(c.method, c.path, nil)
+		response := httptest.NewRecorder()
+		transport.serve(response, request)
+		require.Equal(t, c.status, response.Code, "%s %s", c.method, c.path)
+		require.Empty(t, response.Body.String(), "%s %s", c.method, c.path)
+		require.Empty(t, response.Header().Get("Allow"), "%s %s",
+			c.method, c.path)
+	}
 }
 
 // countingReader serves n zero bytes and records how many were read.

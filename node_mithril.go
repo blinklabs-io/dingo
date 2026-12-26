@@ -281,7 +281,8 @@ type mithrilCoordinator struct {
 	now    func() time.Time
 	// metrics is nil without a metrics registry.
 	metrics *mithrilNodeMetrics
-	// lifecycle is the node's liveLifecycleMu. live is called only under it.
+	// lifecycle is the read side of the node's liveLifecycleMu. live is called
+	// only under it.
 	lifecycle sync.Locker
 	live      func() mithrilLive
 
@@ -634,7 +635,7 @@ func (n *Node) startMithrilCoordinator(ctx context.Context) (stop func()) {
 		logger:          n.config.logger,
 		now:             time.Now,
 		metrics:         n.mithrilMetrics,
-		lifecycle:       &n.liveLifecycleMu,
+		lifecycle:       n.liveLifecycleMu.RLocker(),
 		live:            n.mithrilLive,
 		suppressedUntil: n.mithrilSuppressedUntil,
 	}

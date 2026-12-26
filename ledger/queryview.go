@@ -41,9 +41,9 @@ var errQueryViewSetPending = errors.New("committed live ledger changes pending")
 // A view pins a database read transaction for its whole lifetime, which holds
 // back WAL checkpoints and a read connection; owners must Close it promptly
 // and bound how long they let it live. The one exception is GetUTxOWhole,
-// which can run for minutes: it releases the view's transaction and answers
-// as of the view's block from short transactions, and a later query reopens
-// a snapshot pinned to that block (see detachForUtxoWhole).
+// which can run for minutes: it releases the view's transaction and reads only
+// the view's snapshot of the live UTxO set, and a later query reopens a
+// snapshot pinned to the view's block (see detachForUtxoWhole).
 type QueryView struct {
 	ls  *LedgerState
 	at  QueryPoint
@@ -305,24 +305,39 @@ func (v *QueryView) Query(
 	)
 }
 
+// detachedUtxoSet is the live UTxO set as of the block at, in the snapshot of a
+// query view that has released its read transaction.
+type detachedUtxoSet struct {
+	at  QueryPoint
+	set UtxoSetWriter
+	// release closes the snapshot. It waits for each view opened on set to
+	// close.
+	release func()
+}
+
 // detachForUtxoWhole releases the view's read transaction for a GetUTxOWhole
-// running on it and returns the block the view answers for, which the query
-// then reads as of from short transactions. It declines -- and the query
-// keeps the snapshot -- when another query is in flight on the view, or the
-// view has no block to answer for.
-func (v *QueryView) detachForUtxoWhole() (QueryPoint, bool) {
+// running on it and gives the query the view's snapshot of the live UTxO set,
+// which the query must release. That snapshot holds no database read
+// connection, and a rollback after Acquire does not change it. It declines with
+// nil -- and the query keeps the transaction -- when another query is in flight
+// on the view, or the view has no block or no snapshot to answer from.
+func (v *QueryView) detachForUtxoWhole() *detachedUtxoSet {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if v.closed || v.inFlight != 1 || v.txn == nil {
-		return QueryPoint{}, false
+		return nil
 	}
 	point := v.at
 	if !point.pinned() {
 		tip, err := v.ls.ledgerDB().GetTip(v.txn)
 		if err != nil || len(tip.Point.Hash) == 0 {
-			return QueryPoint{}, false
+			return nil
 		}
 		point = QueryPoint{Slot: tip.Point.Slot, Hash: tip.Point.Hash}
+	}
+	set, release := v.ls.takeSetSnapshot(v.txn)
+	if set == nil {
+		return nil
 	}
 	// A volatile-tip session has no connection-level acquired-point pin.
 	// Establish the view's pin before releasing the snapshot so pruning can
@@ -335,7 +350,7 @@ func (v *QueryView) detachForUtxoWhole() (QueryPoint, bool) {
 	v.txn = nil
 	v.cancel = nil
 	v.detachedAt = point
-	return point, true
+	return &detachedUtxoSet{at: point, set: set, release: release}
 }
 
 // reattach reopens a detached view's snapshot pinned to the block it answers
@@ -415,15 +430,15 @@ func (v *QueryView) release() {
 type utxoWholeDetachKey struct{}
 
 // withUtxoWholeDetach lets a GetUTxOWhole dispatched through a QueryView
-// release that view's snapshot; see QueryView.detachForUtxoWhole.
+// release that view's transaction; see QueryView.detachForUtxoWhole.
 func withUtxoWholeDetach(
 	ctx context.Context,
-	detach func() (QueryPoint, bool),
+	detach func() *detachedUtxoSet,
 ) context.Context {
 	return context.WithValue(ctx, utxoWholeDetachKey{}, detach)
 }
 
-func utxoWholeDetachFrom(ctx context.Context) func() (QueryPoint, bool) {
-	detach, _ := ctx.Value(utxoWholeDetachKey{}).(func() (QueryPoint, bool))
+func utxoWholeDetachFrom(ctx context.Context) func() *detachedUtxoSet {
+	detach, _ := ctx.Value(utxoWholeDetachKey{}).(func() *detachedUtxoSet)
 	return detach
 }

@@ -575,7 +575,8 @@ func (n *Node) startBlockProducer(
 		)
 	}
 	// Enable Leios vote emission when a vote signing key is
-	// configured (experimental, leios mode only)
+	// configured (experimental). Votes are cast only once the chain announces
+	// endorser blocks.
 	if err := n.enableLeiosVoting(creds); err != nil {
 		return started, fmt.Errorf("failed to enable leios voting: %w", err)
 	}

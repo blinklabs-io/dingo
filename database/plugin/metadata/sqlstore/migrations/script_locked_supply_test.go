@@ -25,9 +25,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The aggregate migration is the newest in the registry, so it runs after
-// every migration that shapes the utxo and utxo_spend rows it scans.
-func TestScriptLockedSupplyMigrationRunsLast(t *testing.T) {
+// The aggregate migration runs after every migration that shapes the utxo and
+// utxo_spend rows it scans. Only the dictionary migrations, which keep those
+// rows and the columns it reads, are chained after it.
+func TestScriptLockedSupplyMigrationRunsAfterTheUtxoShapingMigrations(t *testing.T) {
 	t.Parallel()
 	for dialect, load := range map[string]func() ([]migrations.Migration, error){
 		"sqlite":   migrations.SQLiteRegistry,
@@ -36,10 +37,25 @@ func TestScriptLockedSupplyMigrationRunsLast(t *testing.T) {
 	} {
 		registry, err := load()
 		require.NoError(t, err)
-		require.Equal(
-			t, "script-locked-supply-aggregate",
-			registry[len(registry)-1].Name, dialect,
-		)
+		position := -1
+		for i := range registry {
+			if registry[i].Name == "script-locked-supply-aggregate" {
+				position = i
+			}
+		}
+		require.GreaterOrEqual(t, position, 0, dialect)
+		var after []string
+		for _, migration := range registry[position+1:] {
+			after = append(after, migration.Name)
+		}
+		require.Equal(t, []string{
+			"utxo-edge-clustered",
+			"asset-mint-burn-ids",
+			"utxo-address-dictionary",
+			"block-nonce-clustered",
+			"utxo-credential-dictionary",
+			"pool-opcert-clustered",
+		}, after, dialect)
 	}
 }
 
@@ -60,7 +76,10 @@ func TestScriptLockedSupplyMigrationSeedsAggregate(t *testing.T) {
 			t.Parallel()
 			registry, err := migrations.SQLiteRegistry()
 			require.NoError(t, err)
-			last := len(registry) - 1
+			last := registryPosition("script-locked-supply-aggregate") - 1
+			// The dictionary migrations chained after the aggregate rebuild
+			// the rows it leaves alone, so the run ends at the aggregate.
+			registry = registry[:last+1]
 			path := filepath.Join(t.TempDir(), "metadata.sqlite")
 			migrations.SeedMigratedPrefix(t, path, last)
 			db, err := sql.Open("sqlite", "file:"+path+"?"+testDBPragmas)

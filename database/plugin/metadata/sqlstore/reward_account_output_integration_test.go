@@ -120,13 +120,19 @@ func exerciseRewardAccountOutput(
 	}
 	require.NoError(t, rows.Err())
 	require.NoError(t, rows.Close())
-	require.ElementsMatch(t, []string{
+	want := []string{
 		primary,
 		"idx_reward_account_output_captured_slot",
 		"idx_reward_account_output_credential_epoch",
 		"idx_reward_account_output_epoch_pool_cred_type",
 		"idx_reward_account_output_pending_round",
-	}, names)
+	}
+	// MySQL has no partial indexes, so only PostgreSQL builds the partial
+	// credential index over the unfolded rows.
+	if dialectName == "postgres" {
+		want = append(want, "idx_reward_account_output_credential_unfolded")
+	}
+	require.ElementsMatch(t, want, names)
 
 	require.Equal(t, rewardAccountOutputReaderDigest,
 		rewardAccountOutputReaderDigestOf(t, store))

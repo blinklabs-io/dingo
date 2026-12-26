@@ -10125,6 +10125,11 @@ func TestValidatePeerForkOpCertCountersAllowsQueuedLinearChild(
 		2,
 	)
 	ls := &LedgerState{db: db, chain: manager.PrimaryChain()}
+	ls.config.PeerHeaderLookupFunc = func(
+		ouroboros.ConnectionId, []byte,
+	) (ChainsyncEvent, []byte, bool) {
+		return ChainsyncEvent{}, nil, false
+	}
 	fxAttachLedgerDB(t, ls)
 	require.NoError(t, ls.validatePeerForkOpCertCounters(
 		context.Background(),

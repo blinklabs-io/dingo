@@ -46,8 +46,10 @@ const utxoRowColumns = "utxo.tx_id, " +
 	"AS tx_hash, utxo.collateral_return_for_tx_id, s.spender_tx_id, " +
 	`(SELECT spender.hash FROM "transaction" AS spender ` +
 	`WHERE spender.id = s.spender_tx_id) AS spent_at_tx_hash, ` +
-	"utxo.payment_key, utxo.staking_key, utxo.credential_tag, " +
-	"utxo.datum_hash, utxo.id, utxo.added_slot, COALESCE(s.slot, 0), " +
+	utxoPaymentKeyExpr + " AS payment_key, " + utxoStakingKeyExpr +
+	" AS staking_key, utxo.credential_tag, " +
+	utxoDatumHashExpr + " AS datum_hash, utxo.id, utxo.added_slot, " +
+	"COALESCE(s.slot, 0), " +
 	"utxo.amount, utxo.output_idx, utxo.payment_script"
 
 // storesUtxoAssets reports whether output asset rows are maintained. Core
@@ -71,7 +73,7 @@ func (s *Store) CreateUtxo(txn types.Txn, utxo *models.Utxo) error {
 			); err != nil {
 				return err
 			}
-			params, err := createUtxoParams(&resolved)
+			params, err := s.utxoParams(ctx, db, &resolved)
 			if err != nil {
 				return err
 			}
@@ -239,10 +241,11 @@ func (s *Store) sweepOrphanTransactionIdentities(
 // the slot by deleting their spend rows.
 const (
 	utxoUnspendAfterSlotQuery        = "DELETE FROM utxo_spend WHERE slot > ?"
-	utxoStakeRefsAddedAfterSlotQuery = "SELECT credential_tag, staking_key " +
-		"FROM utxo WHERE added_slot > ?"
-	utxoStakeRefsDeletedAfterSlotQuery = "SELECT credential_tag, staking_key " +
-		"FROM utxo" + utxoSpentJoin + " WHERE s.slot > ?"
+	utxoStakeRefsAddedAfterSlotQuery = "SELECT credential_tag, " +
+		utxoStakingKeyExpr + " FROM utxo WHERE added_slot > ?"
+	utxoStakeRefsDeletedAfterSlotQuery = "SELECT credential_tag, " +
+		utxoStakingKeyExpr + " FROM utxo" + utxoSpentJoin +
+		" WHERE s.slot > ?"
 )
 
 func (s *Store) DeleteUtxosAfterSlot(
@@ -258,7 +261,7 @@ func (s *Store) DeleteUtxosAfterSlot(
 		func(db queryer, ctx context.Context) error {
 			// No SQL DISTINCT here: it makes SQLite prefer
 			// idx_utxo_staking_amount (which already yields
-			// (credential_tag, staking_key) order, so the temp B-tree can
+			// (credential_tag, staking_key_id) order, so the temp B-tree can
 			// be skipped) over the purpose-built idx_utxo_added_slot. That
 			// index has no added_slot column, so the scan is not covering
 			// and every entry costs a row lookup just to test the
@@ -706,7 +709,8 @@ func (s *Store) GetUtxoBalanceByExactAddress(
 	// Liveness is tested on utxo_address.utxo_id so the spend probe runs from
 	// the address index entry, before the utxo row of a spent output is read.
 	return s.getUtxoBalanceByPredicate(
-		"utxo_address.address = ? AND "+liveUtxoOf("utxo_address.utxo_id"),
+		"utxo_address.address_id = "+addressIDSubquery+" AND "+
+			liveUtxoOf("utxo_address.utxo_id"),
 		[]any{address}, 0, txn,
 	)
 }
@@ -723,7 +727,7 @@ func (s *Store) GetUtxoBalanceByAddressAtSlot(
 		)
 	}
 	return s.getUtxoBalanceByPredicate(
-		"utxo_address.address = ? AND utxo.added_slot <= ? AND "+liveAtSlot,
+		"utxo_address.address_id = "+addressIDSubquery+" AND utxo.added_slot <= ? AND "+liveAtSlot,
 		[]any{address, slot, slot}, maxResults, txn,
 	)
 }
@@ -902,7 +906,7 @@ func (s *Store) importUtxos(
 					}
 				}
 				item := owned[i]
-				params, err := createUtxoParams(&item)
+				params, err := s.utxoParams(ctx, db, &item)
 				if err != nil {
 					return err
 				}
@@ -1439,7 +1443,7 @@ func queryStakeRefs(
 // queryStakeRefsDeduped runs query and returns its stake credential
 // references with duplicates removed, preserving the order of first
 // occurrence. It exists so range-scan queries over utxo can be written
-// without a SQL DISTINCT: DISTINCT over (credential_tag, staking_key)
+// without a SQL DISTINCT: DISTINCT over (credential_tag, staking_key_id)
 // pushes SQLite onto an index that supplies that ordering rather than onto
 // the index that satisfies the WHERE clause, turning a bounded range search
 // into a full table pass. queryStakeRefs already materialises every row, so
@@ -2113,7 +2117,7 @@ func utxoOrderingClauses(
 		// many spent ones, and reading the utxo row of every spent one cost
 		// more than half the scan.
 		predicate = liveUtxoOf("utxo_address.utxo_id") +
-			" AND utxo_address.address = ?"
+			" AND utxo_address.address_id = " + addressIDSubquery
 		slotExpr = utxoAddressSlotExpr
 		blockIndexExpr = utxoAddressBlockIndexExpr
 		args = append(args, query.IndexedExactAddress)
@@ -2633,7 +2637,7 @@ func (s *Store) GetUtxosWithHistory(
 	switch {
 	case query.MatchAllAddresses:
 	case len(indexedAddress) > 0:
-		predicate += " AND utxo_address.address = ?"
+		predicate += " AND utxo_address.address_id = " + addressIDSubquery
 		args = append(args, indexedAddress)
 	case len(query.AddressPatterns) == 0:
 		predicate += " AND 1 = 0"
@@ -2909,7 +2913,7 @@ func (s *Store) GetControlledAmountByCredential(
 	return s.sumWideUint64(ctx, db, `
 SELECT `+s.wideSumExpr("amount")+`
 FROM utxo
-WHERE credential_tag = ? AND staking_key = ? AND `+liveUtxo,
+WHERE credential_tag = ? AND staking_key_id = `+credentialIDSubquery+` AND `+liveUtxo,
 		credentialTag,
 		stakingKey,
 	)
@@ -2933,7 +2937,7 @@ func (s *Store) HasUtxoByCredential(
 		s.dialect.Rebind(`
 SELECT 1
 FROM utxo
-WHERE credential_tag = ? AND staking_key = ?
+WHERE credential_tag = ? AND staking_key_id = `+credentialIDSubquery+`
 LIMIT 1`),
 		credentialTag,
 		stakingKey,
@@ -2989,10 +2993,12 @@ func (s *Store) GetUtxoPaymentScriptByCredential(
 			rows, err := db.QueryContext(
 				ctx,
 				s.dialect.Rebind(`
-SELECT DISTINCT payment_key, payment_script
+SELECT DISTINCT pc.hash, utxo.payment_script
 FROM utxo
-WHERE credential_tag = ? AND staking_key = ?
-  AND payment_key IN (`+bindPlaceholders(len(chunk))+`)`),
+JOIN credential AS pc ON pc.id = utxo.payment_key_id
+WHERE utxo.credential_tag = ?
+  AND utxo.staking_key_id = `+credentialIDSubquery+`
+  AND pc.hash IN (`+bindPlaceholders(len(chunk))+`)`),
 				args...,
 			)
 			if err != nil {
@@ -3136,9 +3142,43 @@ const fillUtxoAddressOrderByTransactionSQL = `-- name: FillUtxoAddressOrderByTra
 UPDATE utxo_address` + utxoAddressOrderSet + `
 WHERE utxo_id IN (SELECT id FROM utxo WHERE tx_id = ?)`
 
+// addressIDSubquery selects the dictionary id of the address bound to its
+// placeholder. It is uncorrelated, so the planner evaluates it once and reads
+// utxo_address through idx_utxo_address_order; an address the dictionary does
+// not hold yields NULL and matches no row.
+const addressIDSubquery = "(SELECT id FROM address WHERE address = ?)"
+
+// upsertUtxoAddress writes the utxo_address row of one output, adding the
+// address to the dictionary when it is new, then fills the row's page
+// position.
+func upsertUtxoAddress(
+	ctx context.Context,
+	db queryer,
+	parameterLimit int,
+	utxoID int64,
+	address []byte,
+) error {
+	ids, err := ensureAddresses(ctx, db, [][]byte{address}, parameterLimit)
+	if err != nil {
+		return err
+	}
+	_, err = db.ExecContext(ctx,
+		"-- name: UpsertUtxoAddress :exec\n"+
+			"INSERT INTO utxo_address (utxo_id, address_id) VALUES (?, ?) "+
+			"ON CONFLICT (utxo_id) DO UPDATE SET address_id = excluded.address_id",
+		utxoID,
+		ids[string(address)],
+	)
+	if err != nil {
+		return fmt.Errorf("persist UTxO address: %w", err)
+	}
+	return fillUtxoAddressOrderByIDs(ctx, db, []int64{utxoID})
+}
+
 func persistUtxoAddress(
 	ctx context.Context,
 	db queryer,
+	parameterLimit int,
 	utxoID int64,
 	utxo *models.Utxo,
 ) error {
@@ -3149,17 +3189,7 @@ func persistUtxoAddress(
 	if len(address) == 0 {
 		return nil
 	}
-	_, err = db.ExecContext(ctx,
-		"-- name: UpsertUtxoAddress :exec\n"+
-			"INSERT INTO utxo_address (utxo_id, address) VALUES (?, ?) "+
-			"ON CONFLICT (utxo_id) DO UPDATE SET address = excluded.address",
-		utxoID,
-		address,
-	)
-	if err != nil {
-		return fmt.Errorf("persist UTxO address: %w", err)
-	}
-	return fillUtxoAddressOrderByIDs(ctx, db, []int64{utxoID})
+	return upsertUtxoAddress(ctx, db, parameterLimit, utxoID, address)
 }
 
 func (s *Store) persistUtxoAddress(
@@ -3171,7 +3201,9 @@ func (s *Store) persistUtxoAddress(
 	if s.storageMode != types.StorageModeAPI {
 		return nil
 	}
-	return persistUtxoAddress(ctx, db, utxoID, utxo)
+	return persistUtxoAddress(
+		ctx, db, s.dialect.ParameterLimit(), utxoID, utxo,
+	)
 }
 
 func utxoAddress(utxo *models.Utxo) ([]byte, error) {
@@ -3237,13 +3269,9 @@ func (s *Store) SetUtxoAddress(
 	return s.withWriteTransaction(
 		txn,
 		func(db queryer, ctx context.Context) error {
-			_, err := db.ExecContext(ctx, `
-INSERT INTO utxo_address (utxo_id, address) VALUES (?, ?)
-ON CONFLICT (utxo_id) DO UPDATE SET address = excluded.address`, utxoID, address)
-			if err != nil {
-				return err
-			}
-			return fillUtxoAddressOrderByIDs(ctx, db, []int64{int64(utxoID)})
+			return upsertUtxoAddress(
+				ctx, db, s.dialect.ParameterLimit(), int64(utxoID), address,
+			)
 		},
 	)
 }
@@ -3269,7 +3297,9 @@ func (s *Store) GetUtxoAddresses(
 		}
 		if err := func() error {
 			rows, err := db.QueryContext(ctx, s.dialect.Rebind(
-				`SELECT utxo_id, address FROM utxo_address WHERE utxo_id IN (`+
+				`SELECT ua.utxo_id, a.address FROM utxo_address AS ua `+
+					`JOIN address AS a ON a.id = ua.address_id `+
+					`WHERE ua.utxo_id IN (`+
 					bindPlaceholders(end-start)+`)`,
 			), args...)
 			if err != nil {
@@ -3842,6 +3872,13 @@ type utxoInsertParams struct {
 	Amount                  sql.NullString
 	PaymentScript           sql.NullBool
 	AddedSlot               sql.NullInt64
+	// PaymentKeyID, StakingKeyID and DatumID are the dictionary ids of
+	// PaymentKey, StakingKey and DatumHash. They are NULL until
+	// resolveUtxoParams fills them, and stay NULL for a value the output
+	// does not carry.
+	PaymentKeyID sql.NullInt64
+	StakingKeyID sql.NullInt64
+	DatumID      sql.NullInt64
 	// BlockIndex is the producer's position in its block when the writer
 	// knows it, else 0.
 	BlockIndex int64
@@ -3854,10 +3891,10 @@ func (p utxoInsertParams) args() []any {
 		p.TxID,
 		p.OutputIdx,
 		p.CollateralReturnForTxID,
-		p.PaymentKey,
-		p.StakingKey,
+		p.PaymentKeyID,
+		p.StakingKeyID,
 		p.CredentialTag,
-		p.DatumHash,
+		p.DatumID,
 		p.Amount,
 		p.PaymentScript,
 		p.AddedSlot,
@@ -3876,10 +3913,10 @@ func (p utxoInsertParams) overlayArgs() []any {
 		p.TxID,
 		p.OutputIdx,
 		p.CollateralReturnForTxID,
-		p.PaymentKey,
-		p.StakingKey,
+		p.PaymentKeyID,
+		p.StakingKeyID,
 		p.CredentialTag,
-		p.DatumHash,
+		p.DatumID,
 		p.Amount,
 		p.PaymentScript,
 		p.AddedSlot,
@@ -3942,6 +3979,64 @@ func createUtxoParams(
 		BlockIndex: blockIndex,
 		CborOffset: utxo.CborOffset,
 	}, nil
+}
+
+// resolveUtxoParams fills the dictionary ids of params, adding the
+// credentials and datum hashes that are missing. Ids are resolved inside the
+// caller's transaction, so a rollback leaves none behind.
+func (s *Store) resolveUtxoParams(
+	ctx context.Context,
+	db queryer,
+	params []*utxoInsertParams,
+) error {
+	limit := s.dialect.ParameterLimit()
+	credentials := make([][]byte, 0, 2*len(params))
+	datums := make([][]byte, 0, len(params))
+	for _, p := range params {
+		credentials = append(credentials, p.PaymentKey, p.StakingKey)
+		datums = append(datums, p.DatumHash)
+	}
+	credentialIDs, err := credentialDictionary.ensure(
+		ctx, db, credentials, limit,
+	)
+	if err != nil {
+		return err
+	}
+	datumIDs, err := datumDictionary.ensure(ctx, db, datums, limit)
+	if err != nil {
+		return err
+	}
+	lookup := func(ids map[string]int64, key []byte) sql.NullInt64 {
+		if id, ok := ids[string(key)]; ok && len(key) > 0 {
+			return sql.NullInt64{Int64: id, Valid: true}
+		}
+		return sql.NullInt64{}
+	}
+	for _, p := range params {
+		p.PaymentKeyID = lookup(credentialIDs, p.PaymentKey)
+		p.StakingKeyID = lookup(credentialIDs, p.StakingKey)
+		p.DatumID = lookup(datumIDs, p.DatumHash)
+	}
+	return nil
+}
+
+// utxoParams converts a model whose producer is resolved to its insert
+// values, with the dictionary ids resolved.
+func (s *Store) utxoParams(
+	ctx context.Context,
+	db queryer,
+	utxo *models.Utxo,
+) (utxoInsertParams, error) {
+	params, err := createUtxoParams(utxo)
+	if err != nil {
+		return utxoInsertParams{}, err
+	}
+	if err := s.resolveUtxoParams(
+		ctx, db, []*utxoInsertParams{&params},
+	); err != nil {
+		return utxoInsertParams{}, err
+	}
+	return params, nil
 }
 
 func nullableUint(value *uint) sql.NullInt64 {

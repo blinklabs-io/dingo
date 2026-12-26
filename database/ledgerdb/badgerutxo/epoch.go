@@ -19,7 +19,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"math"
 
 	"github.com/dgraph-io/badger/v4"
 )
@@ -379,34 +378,33 @@ func (s *Store) Epochs() ([]EpochRow, error) {
 	return out, err
 }
 
-// LatestEpoch returns the epoch row with the greatest epoch number, nil when
-// the store holds none.
-func (s *Store) LatestEpoch() (*EpochRow, error) {
-	var out *EpochRow
-	err := s.view(func(txn *badger.Txn) error {
+// EpochsDownFrom calls fn with the epoch rows from epoch down to the oldest,
+// until fn returns false.
+func (s *Store) EpochsDownFrom(epoch uint64, fn func(EpochRow) bool) error {
+	return s.view(func(txn *badger.Txn) error {
 		opts := badger.DefaultIteratorOptions
 		opts.Prefix = []byte{EpochTag}
 		opts.Reverse = true
-		// One row is read, so the default prefetch of 100 values is waste.
+		// Callers stop after a row or two, so the default prefetch of 100
+		// values is waste.
 		opts.PrefetchValues = false
 		it := txn.NewIterator(opts)
 		defer it.Close()
-		it.Seek(epochKey(math.MaxUint64))
-		if !it.Valid() {
-			return nil
+		for it.Seek(epochKey(epoch)); it.Valid(); it.Next() {
+			v, err := it.Item().ValueCopy(nil)
+			if err != nil {
+				return err
+			}
+			e, err := decodeEpoch(it.Item().Key(), v)
+			if err != nil {
+				return err
+			}
+			if !fn(e) {
+				return nil
+			}
 		}
-		v, err := it.Item().ValueCopy(nil)
-		if err != nil {
-			return err
-		}
-		e, err := decodeEpoch(it.Item().Key(), v)
-		if err != nil {
-			return err
-		}
-		out = &e
 		return nil
 	})
-	return out, err
 }
 
 // Snapshots returns the snapshot rows of epoch, of typ when it is not

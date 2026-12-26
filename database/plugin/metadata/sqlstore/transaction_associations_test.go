@@ -333,8 +333,8 @@ func TestCollateralInputsPreserveManyToManyOwnership(t *testing.T) {
 	_, err := store.writeDB.Exec(`CREATE TABLE utxo (
 id INTEGER PRIMARY KEY AUTOINCREMENT, tx_id INTEGER NOT NULL,
 output_idx INTEGER NOT NULL, collateral_return_for_tx_id INTEGER,
-payment_key BLOB, staking_key BLOB,
-credential_tag INTEGER, datum_hash BLOB, amount TEXT, payment_script BOOLEAN,
+payment_key_id INTEGER, staking_key_id INTEGER,
+credential_tag INTEGER, datum_id INTEGER, amount TEXT, payment_script BOOLEAN,
 added_slot INTEGER)`)
 	require.NoError(t, err)
 	_, err = store.writeDB.Exec(`CREATE TABLE utxo_spend (
@@ -342,6 +342,12 @@ utxo_id INTEGER PRIMARY KEY, spender_tx_id INTEGER, slot INTEGER NOT NULL)`)
 	require.NoError(t, err)
 	_, err = store.writeDB.Exec(`CREATE TABLE "transaction" (
 id INTEGER PRIMARY KEY AUTOINCREMENT, hash BLOB)`)
+	require.NoError(t, err)
+	_, err = store.writeDB.Exec(`CREATE TABLE credential (
+id INTEGER PRIMARY KEY AUTOINCREMENT, hash BLOB NOT NULL UNIQUE)`)
+	require.NoError(t, err)
+	_, err = store.writeDB.Exec(`CREATE TABLE datum (
+id INTEGER PRIMARY KEY AUTOINCREMENT, hash BLOB NOT NULL UNIQUE)`)
 	require.NoError(t, err)
 	_, err = store.writeDB.Exec(`CREATE TABLE utxo_collateral_edge (
 utxo_id INTEGER NOT NULL, tx_id INTEGER NOT NULL,

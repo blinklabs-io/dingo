@@ -760,25 +760,43 @@ func TestWebSocketMalformedNextBlockDoesNotLiftTheInterleaveGuard(t *testing.T) 
 	require.Contains(t, string(reply["error"]), "1001")
 }
 
-// An HTTP POST ends its session with the response, so a cursor opened by
-// findIntersection would be gone before the next nextBlock.
-func TestChainSyncIsNotServedOverHTTP(t *testing.T) {
+// Ogmios serves chain sync over HTTP POST, each request on a session of its
+// own: an intersection is found and dropped, and nextBlock starts at the
+// origin. The cursor each request opens is closed with its response.
+func TestChainSyncIsServedOverHTTPOneRequestAtATime(t *testing.T) {
 	t.Parallel()
-	source := &fakeChain{}
+	point := ChainPoint{Slot: 7, ID: hashA}
+	source := &fakeChain{
+		tip:   ChainTip{Slot: 9, ID: hashB, Height: 3},
+		known: map[ChainPoint]struct{}{point: {}},
+	}
 	transport := &transport{
 		newSession: newSessionFactory(&txSubmission{}, nil, source, nil, nil),
 	}
-	for _, method := range []string{"findIntersection", "nextBlock"} {
-		request := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(
-			`{"jsonrpc":"2.0","method":"`+method+`","params":`+
-				`{"points":[{"slot":7,"id":"`+hashA+`"}]},"id":1}`,
-		))
+	post := func(body string) string {
+		request := httptest.NewRequest(
+			http.MethodPost, "/", strings.NewReader(body),
+		)
 		response := httptest.NewRecorder()
 		transport.serve(response, request)
-		require.Contains(t, response.Body.String(), "unknown method", method)
-		require.NotContains(t, response.Body.String(), `"result"`, method)
+		require.Equal(t, http.StatusOK, response.Code, body)
+		return response.Body.String()
 	}
-	require.Zero(t, source.cursorCount(), "no cursor was opened")
+	tip := `{"slot":9,"id":"` + hashB + `","height":3}`
+	require.JSONEq(t,
+		`{"jsonrpc":"2.0","method":"findIntersection","result":`+
+			`{"intersection":{"slot":7,"id":"`+hashA+`"},"tip":`+tip+
+			`},"id":1}`,
+		post(`{"jsonrpc":"2.0","method":"findIntersection","params":`+
+			`{"points":[{"slot":7,"id":"`+hashA+`"}]},"id":1}`))
+	require.JSONEq(t,
+		`{"jsonrpc":"2.0","method":"nextBlock","result":`+
+			`{"direction":"backward","point":"origin","tip":`+tip+`},"id":2}`,
+		post(`{"jsonrpc":"2.0","method":"nextBlock","id":2}`))
+	require.Equal(t, 2, source.cursorCount())
+	for i := range 2 {
+		require.True(t, source.cursor(i).isClosed(), "cursor %d", i)
+	}
 }
 
 func TestWord64OfReadsOnlyTheNotation(t *testing.T) {

@@ -534,9 +534,10 @@ func TestSecondsOfIsExact(t *testing.T) {
 	require.Equal(t, "0", string(secondsOf(nil)))
 }
 
-// An HTTP POST ends its session with the response, so holding a ledger state
-// across POSTs is not possible, while a query reads the tip.
-func TestLedgerStateAcquireIsNotServedOverHTTP(t *testing.T) {
+// Ogmios serves acquireLedgerState and releaseLedgerState over HTTP POST, each
+// request on a session of its own, so an acquired state is released with the
+// response and the next request reads the tip.
+func TestLedgerStateAcquireIsServedOverHTTPOneRequestAtATime(t *testing.T) {
 	t.Parallel()
 	source := &fakeLedger{tip: ChainPoint{Slot: 99, ID: hashB}}
 	transport := &transport{
@@ -548,21 +549,23 @@ func TestLedgerStateAcquireIsNotServedOverHTTP(t *testing.T) {
 		)
 		response := httptest.NewRecorder()
 		transport.serve(response, request)
+		require.Equal(t, http.StatusOK, response.Code, body)
 		return response.Body.String()
 	}
-	for _, method := range []string{"acquireLedgerState", "releaseLedgerState"} {
-		reply := post(
-			`{"jsonrpc":"2.0","method":"` + method +
-				`","params":{"point":"origin"},"id":1}`,
-		)
-		require.Contains(t, reply, "unknown method", method)
-	}
-	require.Empty(t, source.acquired, "nothing was acquired")
-	require.Contains(
-		t,
-		post(`{"jsonrpc":"2.0","method":"queryLedgerState/epoch","id":1}`),
-		`"result":5`,
-	)
+	require.JSONEq(t,
+		`{"jsonrpc":"2.0","method":"acquireLedgerState","result":`+
+			`{"acquired":"ledgerState","point":{"slot":7,"id":"`+hashA+
+			`"}},"id":1}`,
+		post(`{"jsonrpc":"2.0","method":"acquireLedgerState","params":`+
+			`{"point":{"slot":7,"id":"`+hashA+`"}},"id":1}`))
+	require.Equal(t, 1, source.state(0).closes(), "released with the response")
+	require.JSONEq(t,
+		`{"jsonrpc":"2.0","method":"releaseLedgerState","result":`+
+			`{"released":"ledgerState"},"id":2}`,
+		post(`{"jsonrpc":"2.0","method":"releaseLedgerState","id":2}`))
+	require.Contains(t,
+		post(`{"jsonrpc":"2.0","method":"queryLedgerState/epoch","id":3}`),
+		`"result":5`)
 }
 
 func acquiredOverWebSocket(

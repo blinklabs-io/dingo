@@ -181,7 +181,7 @@ const (
 	RunModeLoad  RunMode = "load"  // Batch import from ImmutableDB
 	// Development mode is isolated and requires API storage and block production.
 	RunModeDev   RunMode = "dev"
-	RunModeLeios RunMode = "leios" // Full node with experimental Leios capabilities
+	RunModeLeios RunMode = "leios" // Full node that forges and fetches Leios from the start
 
 	// RunModeSync, RunModeMithril, RunModeMithrilServe, and
 	// RunModeDatabase are effective run modes used only for validation,
@@ -1615,7 +1615,7 @@ type Config struct {
 	DelegatorInactivityEnabled bool   `yaml:"delegatorInactivityEnabled"             envconfig:"DINGO_DELEGATOR_INACTIVITY_ENABLED"`
 	DelegatorInactivity        uint64 `yaml:"delegatorInactivity"                    envconfig:"DINGO_DELEGATOR_INACTIVITY"`
 
-	// Leios persistence retention (experimental, leios runMode only).
+	// Leios persistence retention (experimental).
 	// LeiosPersistenceRetentionSlots bounds how far behind the highest
 	// persisted Leios endorser block uncertified historical-serving records are
 	// kept. Zero uses the default: uncertified records are pruned once the
@@ -1624,9 +1624,8 @@ type Config struct {
 	// endorser blocks are never pruned.
 	LeiosPersistenceRetentionSlots uint64 `yaml:"leiosPersistenceRetentionSlots" envconfig:"DINGO_LEIOS_PERSISTENCE_RETENTION_SLOTS"`
 
-	// Leios voting configuration (experimental; runs with the Leios runtime:
-	// leios runMode, the Musashi or Dijkstra network, or a Dijkstra start
-	// era).
+	// Leios voting configuration (experimental; votes start once the chain
+	// reaches Dijkstra).
 	// LeiosVoteSigningKeyFile is the path to a Cardano text-envelope
 	// BLS12-381 vote signing key, a JSON array of such envelopes (a rotation
 	// pair or a bundle of pools' keys), or a legacy raw hex scalar. When set

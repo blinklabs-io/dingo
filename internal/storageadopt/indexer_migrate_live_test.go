@@ -100,8 +100,12 @@ func TestMigrateToIndexerDBKeepsADatumOfAnUnspentOutputInAnExpiredBlock(
 			"?_pragma=busy_timeout(30000)",
 	)
 	require.NoError(t, err)
+	// The output named the datum, so the dictionary already holds an
+	// unrevealed row for its hash.
 	_, err = raw.Exec(
-		"INSERT INTO datum (hash, raw_datum, added_slot) VALUES (?, ?, ?)",
+		"INSERT INTO datum (hash, raw_datum, added_slot) VALUES (?, ?, ?) "+
+			"ON CONFLICT (hash) DO UPDATE SET "+
+			"raw_datum = excluded.raw_datum, added_slot = excluded.added_slot",
 		datumHash.Bytes(), datum, first.Slot,
 	)
 	require.NoError(t, err)

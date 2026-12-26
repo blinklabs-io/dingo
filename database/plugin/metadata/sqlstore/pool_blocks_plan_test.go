@@ -32,14 +32,17 @@ func TestPoolBlockHashesPageReadsPoolIndexInOrder(t *testing.T) {
 	s := newFilePlannerStatsStore(t, prometheus.NewRegistry())
 	for _, q := range []string{
 		`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2000)
-INSERT INTO block_nonce(hash,nonce,slot,is_checkpoint)
-SELECT randomblob(32),randomblob(32),i,0 FROM n`,
-		// A second block at slot 10 orders after the first by id.
-		`INSERT INTO block_nonce(hash,nonce,slot,is_checkpoint)
-VALUES (x'ff',x'00',10,0)`,
-		`INSERT INTO pool_opcert_sequence(pool_key_hash,slot,sequence)
-SELECT CASE WHEN slot % 2 = 0 THEN x'aa' ELSE x'bb' END, slot, 0
-FROM block_nonce WHERE id <= 2000`,
+INSERT INTO block_nonce(hash,nonce,slot,ordinal,is_checkpoint)
+SELECT randomblob(32),randomblob(32),i,0,0 FROM n`,
+		// A second block at slot 10 orders after the first by ordinal.
+		`INSERT INTO block_nonce(hash,nonce,slot,ordinal,is_checkpoint)
+VALUES (x'ff',x'00',10,1,0)`,
+		`INSERT INTO credential(hash) VALUES (x'aa'), (x'bb')`,
+		`INSERT INTO pool_opcert_sequence(pool_key_id,slot,sequence)
+SELECT (SELECT id FROM credential
+        WHERE hash = CASE WHEN slot % 2 = 0 THEN x'aa' ELSE x'bb' END),
+       slot, 0
+FROM block_nonce WHERE slot <= 2000 AND ordinal = 0`,
 	} {
 		_, err := s.writeDB.Exec(q)
 		require.NoError(t, err)
@@ -52,7 +55,7 @@ FROM block_nonce WHERE id <= 2000`,
 		require.Contains(
 			t,
 			plan,
-			"SEARCH pos USING COVERING INDEX idx_pool_opcert_sequence_pool_slot",
+			"SEARCH pos USING PRIMARY KEY (pool_key_id=? AND slot>? AND slot<?)",
 			dir,
 		)
 		require.NotContains(t, plan, "USE TEMP B-TREE FOR ORDER BY", dir)
@@ -66,7 +69,7 @@ FROM block_nonce WHERE id <= 2000`,
 	require.Len(t, hashes, 3)
 	var want [][]byte
 	rows, err := s.readDB.Query(
-		`SELECT hash FROM block_nonce WHERE slot IN (10, 12) ORDER BY slot, id`,
+		`SELECT hash FROM block_nonce WHERE slot IN (10, 12) ORDER BY slot, ordinal`,
 	)
 	require.NoError(t, err)
 	for rows.Next() {
@@ -115,5 +118,5 @@ func TestCountPoolBlocksByPoolSkipsNetworkTotal(t *testing.T) {
 		}
 	}
 	require.Len(t, statements, 1, "expected only the per-pool count")
-	require.Contains(t, statements[0], "pool_key_hash IN")
+	require.Contains(t, statements[0], "pool.hash IN")
 }

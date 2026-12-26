@@ -527,7 +527,7 @@ func TestHealthIsServedBesideTheRPCPath(t *testing.T) {
 	response, err = http.Post(base+"health", "application/json", nil)
 	require.NoError(t, err)
 	require.NoError(t, response.Body.Close())
-	require.Equal(t, http.StatusMethodNotAllowed, response.StatusCode)
+	require.Equal(t, http.StatusNotAcceptable, response.StatusCode)
 
 	response, err = http.Get(base + "metrics")
 	require.NoError(t, err)

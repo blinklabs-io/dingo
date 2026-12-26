@@ -1228,8 +1228,8 @@ type LedgerStateConfig struct {
 	CIP0203Enabled bool
 	EnableDijkstra bool
 	// LeiosStorage enables the Leios endorser-block store's lifecycle: the
-	// migration of legacy records out of the shared blob store at start. Only
-	// the leios run mode sets it.
+	// migration of legacy records out of the shared blob store at start. The
+	// node always sets it: any chain can reach Dijkstra.
 	LeiosStorage             bool
 	StartInDijkstra          bool
 	TrustedReplay            bool
@@ -1694,8 +1694,15 @@ type LedgerState struct {
 	chainsyncBlockfetchTimeoutTimer    *time.Timer // timeout timer for blockfetch operations
 	chainsyncBlockfetchTimerGeneration uint64      // generation counter to detect stale timer callbacks
 	activeBlockfetchTimeout            time.Duration
-	currentPParams                     lcommon.ProtocolParameters
-	prevEraPParams                     lcommon.ProtocolParameters // pparams for historical blocks from the immediately previous era
+	// activeNearTipFirstBlockWatchdog is set while the armed watchdog is the
+	// near-tip first-block bound of the range dispatched at
+	// activeNearTipStart, independent of its escalated duration. Replacing
+	// the timer through armBlockfetchTimeoutForLocked clears it. Guarded by
+	// chainsyncBlockfetchMutex.
+	activeNearTipFirstBlockWatchdog bool
+	activeNearTipStart              ocommon.Point
+	currentPParams                  lcommon.ProtocolParameters
+	prevEraPParams                  lcommon.ProtocolParameters // pparams for historical blocks from the immediately previous era
 	// sigResults remembers the outcome of verifying each transaction's
 	// witness signatures, so the repeated validations of one transaction
 	// (mempool admission and revalidation, forging, block application)
@@ -2081,6 +2088,12 @@ type LedgerState struct {
 	// deliveries for other ranges and header-queue churn; discarded when
 	// the tracked range itself is delivered.
 	blockfetchRangeFailure blockfetchRangeFailureState
+	// nearTipTimeoutEscalation counts first-block timeouts of one near-tip
+	// range, keyed by its start point rather than by connection because a
+	// timeout recycles the connection. It lengthens that range's next
+	// first-block bound up to blockfetchBusyTimeout and is discarded when
+	// the range delivers. Guarded by chainsyncBlockfetchMutex.
+	nearTipTimeoutEscalation nearTipTimeoutEscalationState
 	// nonExtendingBlockRejections counts, per connection (keyed by
 	// connIdKey), recent "block does not fit chain tip" rejections inside
 	// nonExtendingBlockRejectionWindow. Guarded by chainsyncBlockfetchMutex,
@@ -2411,7 +2424,10 @@ type LedgerState struct {
 	ratificationJob              *ratificationJob
 	ratificationWG               sync.WaitGroup
 	ratificationSeq              atomic.Uint64
-	validationEnabled            bool
+	// ratificationTimers times the retry of a failed ratification write; nil
+	// uses the system timer.
+	ratificationTimers retryTimers
+	validationEnabled  bool
 	// Sync progress reporting (Fix 4)
 	syncProgressLastLog  time.Time     // last time we logged sync progress
 	syncProgressLastSlot uint64        // slot at last progress log (for rate calc)

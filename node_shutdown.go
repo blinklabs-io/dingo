@@ -18,7 +18,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
 	"time"
 
 	ouroborosPkg "github.com/blinklabs-io/dingo/ouroboros"
@@ -59,7 +58,10 @@ func (n *Node) Stop() error {
 	return err
 }
 
-func lockMutexContext(ctx context.Context, mutex *sync.Mutex) error {
+func lockMutexContext(
+	ctx context.Context,
+	mutex interface{ TryLock() bool },
+) error {
 	ticker := time.NewTicker(time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -193,7 +195,7 @@ func closeOuroborosForShutdown(ouro *ouroborosPkg.Ouroboros) error {
 // when its worker was never started. The selected-to-none worker must
 // finish before n.chainSelector is stopped below, since it reads the
 // selector's state. The recycler and that worker touch node components only
-// while holding liveLifecycleMu (via TryLock), which shutdown already holds by
+// while holding liveLifecycleMu (via TryRLock), which shutdown already holds by
 // phase 1, so bounding their wait cannot let teardown race a component they
 // are using. The peer disconnect worker uses n.peerGov and n.connManager under
 // networkingCoreMu, which only a Restore or Truncate holds for long, and

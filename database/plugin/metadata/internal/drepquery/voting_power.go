@@ -85,7 +85,8 @@ func VotingPowerBatchSQL(dialectName string, expiryEpoch uint64) string {
 			FROM account ax
 			` + dialect.utxoJoin + `
 			         ON utxo.credential_tag = ax.credential_tag
-			         AND utxo.staking_key = ax.staking_key
+			         AND utxo.staking_key_id = (
+			         SELECT id FROM credential WHERE hash = ax.staking_key)
 			         AND ` + liveUtxo + `
 		WHERE ax.active = ` + dialect.active + ` ` + innerExpiry + `AND ax.drep IN ?
 		GROUP BY ax.drep_type, ax.credential_tag, ax.staking_key
@@ -122,7 +123,8 @@ func VotingPowerByTypeSQL(dialectName string, expiryEpoch uint64) string {
 			FROM account ax
 			` + dialect.utxoJoin + `
 				     ON utxo.credential_tag = ax.credential_tag
-				     AND utxo.staking_key = ax.staking_key
+				     AND utxo.staking_key_id = (
+				         SELECT id FROM credential WHERE hash = ax.staking_key)
 				     AND ` + liveUtxo + `
 			WHERE ax.active = ` + dialect.active + ` ` + innerExpiry + `AND ax.drep_type IN ?
 			GROUP BY ax.credential_tag, ax.staking_key

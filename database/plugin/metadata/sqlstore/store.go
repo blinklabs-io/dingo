@@ -322,7 +322,9 @@ type Store struct {
 
 	// sqlOperations and sqlQueryDuration are nil when Config.PromRegistry
 	// was nil; see instrumentedQueryer and metrics.go.
-	plannerStats     sqlitePlannerStatsMetrics
+	plannerStats sqlitePlannerStatsMetrics
+	// assetIDs holds resolved asset_identity ids; see asset_identity_cache.go.
+	assetIDs         *assetIdentityCache
 	sqlOperations    *prometheus.CounterVec
 	sqlQueryDuration *prometheus.HistogramVec
 
@@ -423,6 +425,7 @@ func New(config Config) (*Store, error) {
 		plannerStats: newPlannerStatsMetrics(
 			config.PromRegistry,
 		),
+		assetIDs: newAssetIdentityCache(assetIdentityCacheSize),
 		sqlOperations: newSQLOperationsCounter(
 			config.PromRegistry,
 		),
@@ -1350,6 +1353,8 @@ func (t *sqlTxn) Commit() error {
 	err := t.commitTx()
 	if err != nil {
 		t.restoreBatches(t.batchBefore)
+	} else if t.owner != nil {
+		t.owner.assetIDs.commit(t.tx)
 	}
 	for accumulator := range t.batchBefore {
 		accumulator.resetStatement()
@@ -1400,6 +1405,8 @@ func (t *sqlTxn) releaseConnection() {
 	// to the store's concurrently open transactions rather than every
 	// transaction ever opened.
 	if t.owner != nil {
+		// A transaction that did not commit leaves no resolved id behind.
+		t.owner.assetIDs.discard(t.tx)
 		t.owner.evictTxStmts(t.tx)
 	}
 	if t.release != nil {
@@ -1452,6 +1459,9 @@ func (t *sqlTxn) execSavepoint(operation, name string) error {
 		t.batchSavepoints[name] = checkpoint
 		t.savepointOrder = append(t.savepointOrder, name)
 	case "ROLLBACK TO SAVEPOINT":
+		// The rollback may have undone identity inserts this transaction
+		// resolved; they are looked up again.
+		t.owner.assetIDs.discard(t.tx)
 		t.restoreBatches(t.batchSavepoints[name])
 		for i, savepointName := range slices.Backward(t.savepointOrder) {
 			if savepointName == name {

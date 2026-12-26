@@ -162,3 +162,38 @@ func TestManifestDefersRewardStakeInputCredentialIndex(t *testing.T) {
 	}
 	t.Fatal("idx_reward_stake_input_cred_epoch is not in the manifest")
 }
+
+// Each epoch of a replay inserts about a million rows into the full credential
+// index of reward_account_output at random positions among every earlier
+// epoch's, so it is deferred. The partial index of unfolded rows serves every
+// credential read a replay issues, so it must stay resident: neither deferred
+// nor retained under the full index's name.
+func TestManifestDefersRewardAccountOutputCredentialIndexOnly(t *testing.T) {
+	t.Parallel()
+	var found bool
+	for _, idx := range Manifest {
+		if idx.Name == "idx_reward_account_output_credential_unfolded" {
+			t.Fatal("the partial unfolded credential index must not be deferred")
+		}
+		if idx.Name != "idx_reward_account_output_credential_epoch" {
+			continue
+		}
+		found = true
+		if idx.Table != "reward_account_output" {
+			t.Fatalf("table = %q", idx.Table)
+		}
+		want := []string{
+			"credential_tag", "staking_key", "epoch", "pool_key_hash",
+			"reward_type",
+		}
+		if fmt.Sprint(idx.Columns) != fmt.Sprint(want) {
+			t.Fatalf("columns = %v, want %v", idx.Columns, want)
+		}
+		if idx.Where != "" {
+			t.Fatalf("the full index is not partial, where = %q", idx.Where)
+		}
+	}
+	if !found {
+		t.Fatal("idx_reward_account_output_credential_epoch is not in the manifest")
+	}
+}

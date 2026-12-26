@@ -16,6 +16,7 @@ package ledger
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"log/slog"
@@ -27,10 +28,42 @@ import (
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
+	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/stretchr/testify/require"
 )
+
+func BenchmarkStageRewardAccountOutputs(b *testing.B) {
+	const count = 1000
+	ls, _, release := newRewardBenchmarkLedger(b, 100_000_000)
+	defer release()
+	outputs := make([]*models.RewardAccountOutput, count)
+	for i := range outputs {
+		key := make([]byte, 28)
+		binary.BigEndian.PutUint32(key[24:], uint32(i))
+		outputs[i] = &models.RewardAccountOutput{
+			Epoch: 4, CredentialTag: 0, StakingKey: key,
+			PoolKeyHash: make([]byte, 28), RewardType: "member",
+			Amount: 1, Spendable: true, CapturedSlot: 200,
+			BoundarySlot: 1200,
+		}
+	}
+	ldb := ls.ledgerDB()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		b.StopTimer()
+		txn := ldb.Begin(context.Background(), true)
+		b.StartTimer()
+		if err := ldb.SaveRewardAccountOutputs(outputs, txn); err != nil {
+			b.Fatal(err)
+		}
+		b.StopTimer()
+		txn.Release()
+		b.StartTimer()
+	}
+}
 
 // newRewardBenchmarkLedger is newRewardCalculationTestLedger with a supply
 // large enough that the fixture's delegated stake stays below the circulation

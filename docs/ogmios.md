@@ -5,8 +5,9 @@ by default. Set `DINGO_PLUGINS_API_OGMIOS_CONFIG_PORT=1337` to enable WebSocket
 and HTTP JSON-RPC at `/`. It is available in both storage modes and uses the
 shared API TLS configuration.
 
-Methods marked WebSocket only keep state on the connection, so they are refused
-over HTTP.
+Every method is also served over HTTP POST, one request per session as Ogmios
+does: state a method keeps, such as a chain sync cursor or an acquired ledger
+state, is released with the response.
 
 ## Transactions
 
@@ -27,7 +28,8 @@ over HTTP.
 
 ## Chain synchronization
 
-These methods are WebSocket only, because the cursor lives on the connection.
+The cursor lives on the connection. Over HTTP, `nextBlock` therefore starts
+at the origin and an intersection found by `findIntersection` is not kept.
 
 | Method | Purpose |
 | --- | --- |
@@ -36,8 +38,9 @@ These methods are WebSocket only, because the cursor lives on the connection.
 
 ## Ledger state
 
-`acquireLedgerState` and `releaseLedgerState` are WebSocket only for the same
-reason. A `queryLedgerState` call made without an acquired state reads the tip.
+A `queryLedgerState` call made without an acquired state reads the tip. Over
+HTTP, a state acquired by `acquireLedgerState` is released with the response,
+so the next request reads the tip again.
 
 | Group | Methods |
 | --- | --- |
