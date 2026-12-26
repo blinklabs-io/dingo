@@ -378,7 +378,8 @@ the common ancestor in a ledger transaction that is always rolled back, while
 the primary chain and ledger tip stay unchanged. The switch proceeds only if
 the primary tip and header verification context still match those used for
 selection and validation; an incomplete, stale or invalid candidate is
-discarded. Applying an already selected block does not change that context.
+discarded. Applying an already selected block changes that context only when
+it moves the epoch, era or protocol parameters, as at an epoch boundary.
 An authorized competing header that does not join the primary header queue
 stays in its peer's history, so later headers on that chain can be verified
 against it.
