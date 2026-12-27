@@ -1584,8 +1584,11 @@
   # Default: true
   # verifyCertificates: true
   # Mithril signer: registers the pool with the aggregator each epoch and
-  # signs its Mithril stake distribution with the pool's KES key and
-  # operational certificate. Requires a synced node run by the pool operator:
+  # signs, with the pool's KES key and operational certificate, the Mithril
+  # stake distribution and whichever of the Cardano stake distribution,
+  # Cardano database and Cardano transactions the aggregator enables. The
+  # database needs a local ImmutableDB (not history expiry or an S3/GCS blob
+  # store). Requires a synced node run by the pool operator:
   # the signer checks each signer's stake against this node's ledger and
   # refuses to sign when the aggregator's differs. When blockProducer is also
   # enabled, kesKey and operationalCert must be the block producer's

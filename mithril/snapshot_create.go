@@ -113,7 +113,7 @@ func CreateSnapshot(
 	}
 	defer root.Close()
 
-	trios, err := countImmutableTrios(root)
+	trios, err := countImmutableTrios(root, immutableDirName)
 	if err != nil {
 		return nil, err
 	}
@@ -121,7 +121,9 @@ func CreateSnapshot(
 	// only the preceding complete trios and carries the open trio in the
 	// separately signed ancillary archive.
 	if trios < 2 {
-		return nil, errors.New("immutable directory holds no completed immutable trios")
+		return nil, errors.New(
+			"immutable directory holds no completed immutable trios",
+		)
 	}
 	certifiedTrios := trios - 1
 	// The ledger state is read first: it fixes the beacon epoch, and a
@@ -498,36 +500,54 @@ func digestImmutables(
 	archiveSums := map[uint64]string{}
 	var total int64
 	for num := range uint64(count) { // #nosec G115 -- count is non-negative
-		files, archiveSum, err := archivedImmutableFiles(immutableRoot, num)
+		trio, archiveSum, size, err := digestImmutableTrio(immutableRoot, num)
 		if err != nil {
 			return nil, nil, nil, 0, err
 		}
-		if files != nil {
+		if archiveSum != "" {
 			archiveSums[num] = archiveSum
 		}
-		for _, ext := range immutableFileExtensions {
-			name := fmt.Sprintf("%05d.%s", num, ext)
-			var sum string
-			var size int64
-			if files != nil {
-				sum, size, err = sha256Reader(bytes.NewReader(files[ext]), name)
-			} else {
-				sum, size, err = sha256FileInRoot(immutableRoot, name)
-			}
-			if err != nil {
-				return nil, nil, nil, 0, fmt.Errorf(
-					"digesting %s: %w", name, err,
-				)
-			}
-			byName[name] = sum
-			entries = append(entries, CardanoDatabaseDigestEntry{
-				ImmutableFileName: name,
-				Digest:            sum,
-			})
-			total += size
+		for _, entry := range trio {
+			byName[entry.ImmutableFileName] = entry.Digest
 		}
+		entries = append(entries, trio...)
+		total += size
 	}
 	return entries, byName, archiveSums, total, nil
+}
+
+// digestImmutableTrio returns the digests and total size of the three files of
+// immutable number num, and the SHA-256 of their archive when the ImmutableDB
+// keeps them as one.
+func digestImmutableTrio(
+	immutableRoot *os.Root,
+	num uint64,
+) ([]CardanoDatabaseDigestEntry, string, int64, error) {
+	files, archiveSum, err := archivedImmutableFiles(immutableRoot, num)
+	if err != nil {
+		return nil, "", 0, err
+	}
+	entries := make([]CardanoDatabaseDigestEntry, 0, 3)
+	var total int64
+	for _, ext := range immutableFileExtensions {
+		name := fmt.Sprintf("%05d.%s", num, ext)
+		var sum string
+		var size int64
+		if files != nil {
+			sum, size, err = sha256Reader(bytes.NewReader(files[ext]), name)
+		} else {
+			sum, size, err = sha256FileInRoot(immutableRoot, name)
+		}
+		if err != nil {
+			return nil, "", 0, fmt.Errorf("digesting %s: %w", name, err)
+		}
+		entries = append(entries, CardanoDatabaseDigestEntry{
+			ImmutableFileName: name,
+			Digest:            sum,
+		})
+		total += size
+	}
+	return entries, archiveSum, total, nil
 }
 
 // archivedImmutableFiles returns the three files of immutable number num,
@@ -564,10 +584,10 @@ func archivedImmutableFiles(
 }
 
 // countImmutableTrios returns how many immutable file numbers the immutable
-// directory holds, requiring numbers 0..N each to have their chunk, primary
-// and secondary file.
-func countImmutableTrios(root *os.Root) (int, error) {
-	entries, err := fs.ReadDir(root.FS(), immutableDirName)
+// directory dir of root holds, requiring numbers 0..N each to have their
+// chunk, primary and secondary file.
+func countImmutableTrios(root *os.Root, dir string) (int, error) {
+	entries, err := fs.ReadDir(root.FS(), dir)
 	if err != nil {
 		return 0, fmt.Errorf("reading immutable directory: %w", err)
 	}

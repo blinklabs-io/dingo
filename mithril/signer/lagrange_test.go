@@ -339,13 +339,14 @@ func TestLagrangeRefusesNextSignersWithoutSnarkKeys(t *testing.T) {
 		s.stub.next[i].ProofOfBoundPossessionSnark = ""
 	}
 	s.lagrangeEra.Store(true)
-	done, err := s.signStakeDistribution(t.Context(), &mithril.EpochSettings{
+	session, idle, err := s.signingSession(t.Context(), &mithril.EpochSettings{
 		Epoch:          testEpoch,
 		CurrentSigners: s.stub.current,
 		NextSigners:    s.stub.next,
 	})
 	require.Error(t, err)
-	assert.False(t, done)
+	assert.Nil(t, session)
+	assert.False(t, idle)
 	assert.Contains(t, err.Error(), "SNARK aggregate verification key")
 }
 
@@ -356,13 +357,14 @@ func TestLagrangeRefusesSnarkKeyWithoutValidProofOfPossession(t *testing.T) {
 	s.stub.next[1].ProofOfBoundPossessionSnark =
 		s.stub.next[2].ProofOfBoundPossessionSnark
 	s.lagrangeEra.Store(true)
-	done, err := s.signStakeDistribution(t.Context(), &mithril.EpochSettings{
+	session, idle, err := s.signingSession(t.Context(), &mithril.EpochSettings{
 		Epoch:          testEpoch,
 		CurrentSigners: s.stub.current,
 		NextSigners:    s.stub.next,
 	})
 	require.Error(t, err)
-	assert.False(t, done)
+	assert.Nil(t, session)
+	assert.False(t, idle)
 	assert.Contains(t, err.Error(), "proof of bound possession")
 }
 

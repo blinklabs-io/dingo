@@ -188,3 +188,68 @@ func (ls *LedgerState) NextEpochElectingPoolStake(
 	}
 	return uint64(row.TotalStake), nil
 }
+
+// NextEpochElectingStakeDistribution returns every pool's stake in the mark
+// snapshot NextEpochElectingPoolStake reads, under the same conditions: epoch
+// must be the epoch after the ledger's current one, and an empty snapshot, or
+// one reconstructed after its boundary, is an error.
+func (ls *LedgerState) NextEpochElectingStakeDistribution(
+	epoch uint64,
+) (map[lcommon.PoolKeyHash]uint64, error) {
+	epochCache := ls.epochCacheSnapshot()
+	if len(epochCache) == 0 {
+		return nil, fmt.Errorf(
+			"%w: the ledger has no epoch",
+			ErrLeaderStakeSnapshotUnavailable,
+		)
+	}
+	if next := epochCache[len(epochCache)-1].EpochId + 1; epoch != next {
+		return nil, fmt.Errorf(
+			"%w: epoch %d is not the epoch after the ledger's (%d)",
+			ErrLeaderStakeSnapshotUnavailable,
+			epoch,
+			next,
+		)
+	}
+	snapshotEpoch := leaderStakeSnapshotEpochInCache(epoch, epochCache)
+	rows, err := ls.ledgerDB().GetPoolStakeSnapshotsByEpoch(
+		snapshotEpoch,
+		models.PoolStakeSnapshotTypeMark,
+		nil,
+	)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"lookup stake distribution: %w",
+			headerStateLookupErr(err),
+		)
+	}
+	ret := make(map[lcommon.PoolKeyHash]uint64, len(rows))
+	for _, row := range rows {
+		if row.TotalStake == 0 {
+			continue
+		}
+		if !ls.config.SkipLeaderStakeThresholdCheck &&
+			ls.shouldSkipPostMithrilMarkEligibilityWithCache(
+				row, snapshotEpoch, epochCache,
+			) {
+			return nil, fmt.Errorf(
+				"%w: epoch %d mark snapshot was reconstructed after its "+
+					"boundary (captured slot %d)",
+				ErrLeaderStakeSnapshotUnavailable,
+				snapshotEpoch,
+				row.CapturedSlot,
+			)
+		}
+		ret[lcommon.PoolKeyHash(
+			lcommon.NewBlake2b224(row.PoolKeyHash),
+		)] = uint64(row.TotalStake)
+	}
+	if len(ret) == 0 {
+		return nil, fmt.Errorf(
+			"%w: epoch %d mark snapshot is empty",
+			ErrLeaderStakeSnapshotUnavailable,
+			snapshotEpoch,
+		)
+	}
+	return ret, nil
+}

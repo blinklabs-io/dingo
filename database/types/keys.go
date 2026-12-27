@@ -175,6 +175,12 @@ const (
 	// ChainStateKeyPrefix is the key prefix for chain state kept with the
 	// blocks it describes. Key format: "chainstate/" + name.
 	ChainStateKeyPrefix = "chainstate/"
+	// MithrilBlockRangeKeyPrefix is the key prefix for the Mithril signer's
+	// record of one range of block numbers. Key format: "mr" + first block
+	// number (8 bytes big-endian). The value is the hash of the range's last
+	// block (32 bytes) followed by the Merkle root of the range's transaction
+	// hashes (32 bytes), which a range without transactions omits.
+	MithrilBlockRangeKeyPrefix = "mr"
 	// ForgeFenceChainStatePrefix begins the chain state name of every pool's
 	// last-forged-slot fence. Name format: "forge_fence:" + pool id hex.
 	ForgeFenceChainStatePrefix = "forge_fence:"
