@@ -2490,7 +2490,7 @@ func (m *mockEpochNonceProvider) EpochNonce(
 
 // setupTestCredentials creates a temporary directory with test key files
 // and returns loaded pool credentials for testing.
-func setupTestCredentials(t *testing.T) *PoolCredentials {
+func setupTestCredentials(t testing.TB) *PoolCredentials {
 	t.Helper()
 	vrfPath, kesPath, opCertPath := createTestKeys(t)
 	creds := NewPoolCredentials()
@@ -3544,6 +3544,30 @@ func makeMinimalTxCborWithInput(
 	return txCbor
 }
 
+func makeMinimalTxCborWithInputs(
+	t *testing.T,
+	inputHashes ...[]byte,
+) []byte {
+	t.Helper()
+
+	inputs := make([]any, len(inputHashes))
+	for i, hash := range inputHashes {
+		inputs[i] = []any{hash, uint64(0)}
+	}
+	bodyMap := map[uint]any{
+		0: cbor.Tag{Number: 258, Content: inputs},
+		1: []any{
+			[]any{append([]byte{0x61}, make([]byte, 28)...), uint64(1000000)},
+		},
+		2: uint64(200000),
+	}
+	txCbor, err := cbor.Encode([]any{bodyMap, map[uint]any{}, true, nil})
+	require.NoError(t, err)
+	_, err = conway.NewConwayTransactionFromCbor(txCbor)
+	require.NoError(t, err)
+	return txCbor
+}
+
 func TestBuildBlockRevalidation(t *testing.T) {
 	creds := setupTestCredentials(t)
 
@@ -3823,6 +3847,46 @@ func TestBuildBlockDoubleSpendDetection(t *testing.T) {
 			)
 		},
 	)
+
+	t.Run("skipped inputs do not leak into later candidates", func(t *testing.T) {
+		inputA := testHash32(0x01)
+		inputB := testHash32(0x02)
+		inputC := testHash32(0x03)
+		mempool := &mockMempool{transactions: []MempoolTransaction{
+			{
+				Hash: "spends-a",
+				Cbor: makeMinimalTxCborWithInput(t, inputA, 0),
+				Type: conway.TxTypeConway,
+			},
+			{
+				Hash: "spends-b-then-a",
+				Cbor: makeMinimalTxCborWithInputs(t, inputB, inputA),
+				Type: conway.TxTypeConway,
+			},
+			{
+				Hash: "spends-c",
+				Cbor: makeMinimalTxCborWithInput(t, inputC, 0),
+				Type: conway.TxTypeConway,
+			},
+			{
+				Hash: "spends-b",
+				Cbor: makeMinimalTxCborWithInput(t, inputB, 0),
+				Type: conway.TxTypeConway,
+			},
+		}}
+		builder, err := NewDefaultBlockBuilder(BlockBuilderConfig{
+			Mempool:         mempool,
+			PParamsProvider: pparamsProvider,
+			ChainTip:        chainTip,
+			EpochNonce:      epochNonce,
+			Credentials:     creds,
+		})
+		require.NoError(t, err)
+
+		block, _, err := builder.BuildBlock(context.Background(), 1001, 0)
+		require.NoError(t, err)
+		require.Len(t, block.Transactions(), 3)
+	})
 
 }
 
