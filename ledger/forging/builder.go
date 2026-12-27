@@ -475,6 +475,17 @@ func (b *DefaultBlockBuilder) setTxValidationPanicReporter(
 
 // BuildBlock creates a new block for the given slot, extending the live chain
 // tip. Returns the block and its CBOR encoding.
+// TxValidationSettledChan forwards the TxValidator's settled channel, so the
+// forger can wait out a ledger transition that made selection stale. It
+// returns nil when the TxValidator cannot report one.
+func (b *DefaultBlockBuilder) TxValidationSettledChan() <-chan struct{} {
+	settler, ok := b.txValidator.(txValidationSettler)
+	if !ok {
+		return nil
+	}
+	return settler.TxValidationSettledChan()
+}
+
 func (b *DefaultBlockBuilder) BuildBlock(ctx context.Context,
 	slot uint64,
 	kesPeriod uint64,

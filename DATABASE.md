@@ -10008,6 +10008,19 @@ written.
   the chunk again and continues after the chain tip, including a kill inside
   the first chunk. A chunk missing any of its three certified
   digests, such as the ancillary archive's in-progress chunk, is not adopted.
+  The source
+  directory is read, moved from and removed from only through the handle the
+  bootstrap vetted. A source file is moved only when nobody but the node's user
+  can rewrite it: that user owns the file and its directory, and neither is
+  group- or other-writable. Any other file, as in a shared
+  `mithril.downloadDir`, is copied to `<name>.tmp` in the ImmutableDB
+  directory, and the copy is checked against the certified digests before a
+  file of its group is renamed into place; all such files are also checked
+  once before the run changes anything. A source entry that is not a regular
+  file is refused. The signed UTxO table follows the same rule: a table
+  another user can rewrite is copied to an unlinked file in the data directory,
+  which needs free space for the table, and that copy is hashed and parsed.
+  Windows treats every file as private.
   With an S3 or GCS ImmutableDB the staged trio is hashed against the
   certified digests before it is published, so uncertified bytes are never
   uploaded, and it is published before the read that precedes its markers. A

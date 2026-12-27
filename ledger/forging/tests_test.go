@@ -1209,6 +1209,147 @@ func TestForgeReportsLostSlotWhenEmptyFallbackAlsoFails(t *testing.T) {
 	)
 }
 
+// settlingTestBuilder fails selection with errTxValidationSnapshotChanged
+// while a durable ledger transition is in flight, as the ledger's validation
+// session does: every pass started during the transition sees it as stale.
+// The transition ends only after the forger has fetched the settled channel
+// and an attempt has failed, so a forger that retries without waiting on that
+// channel uses up its retries while the transition is still running.
+type settlingTestBuilder struct {
+	block ledger.Block
+	cbor  []byte
+
+	mu         sync.Mutex
+	calls      int
+	emptyCalls int
+	settled    bool
+	settledCh  chan struct{}
+	fetched    chan struct{}
+	failed     chan struct{}
+	fetchOnce  sync.Once
+	failOnce   sync.Once
+	settleOnce sync.Once
+}
+
+func newSettlingTestBuilder(block *forgerTestBlock) *settlingTestBuilder {
+	return &settlingTestBuilder{
+		block:     block,
+		cbor:      block.cbor,
+		settledCh: make(chan struct{}),
+		fetched:   make(chan struct{}),
+		failed:    make(chan struct{}),
+	}
+}
+
+func (b *settlingTestBuilder) TxValidationSettledChan() <-chan struct{} {
+	b.fetchOnce.Do(func() { close(b.fetched) })
+	return b.settledCh
+}
+
+// settle ends the transition once the forger holds the settled channel and a
+// selection pass has failed against it.
+func (b *settlingTestBuilder) settle() {
+	<-b.fetched
+	<-b.failed
+	b.settleOnce.Do(func() {
+		b.mu.Lock()
+		b.settled = true
+		b.mu.Unlock()
+		close(b.settledCh)
+	})
+}
+
+func (b *settlingTestBuilder) BuildBlock(context.Context,
+	uint64,
+	uint64,
+) (ledger.Block, []byte, error) {
+	return nil, nil, errors.New("settlingTestBuilder builds through the generation path")
+}
+
+func (b *settlingTestBuilder) buildBlockWithCredentialGeneration(
+	_ context.Context,
+	_ uint64,
+	_ uint64,
+	_ LeiosBlockData,
+	_ *credentialGeneration,
+	constraints blockSelectionConstraints,
+	_ *BlockContext,
+) (ledger.Block, []byte, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.calls++
+	if constraints.emptyBody {
+		b.emptyCalls++
+		return b.block, b.cbor, nil
+	}
+	if !b.settled {
+		b.failOnce.Do(func() { close(b.failed) })
+		return nil, nil, errTxValidationSnapshotChanged
+	}
+	return b.block, b.cbor, nil
+}
+
+// TestForgeWaitsForLedgerTransitionBeforeReselecting covers a leader slot that
+// starts while the node is still applying a peer block. Every selection pass
+// during that apply fails with errTxValidationSnapshotChanged. Retrying at
+// once spent the whole retry cap in a few milliseconds and forged a
+// transaction-free block with most of the slot left. The forger must wait
+// for the transition to settle, inside the slot's retry deadline, and then
+// fill the block.
+func TestForgeWaitsForLedgerTransitionBeforeReselecting(t *testing.T) {
+	t.Parallel()
+	block := newForgerTestBlock(10, 2)
+	builder := newSettlingTestBuilder(block)
+	go builder.settle()
+	broadcaster := &forgerTestBroadcaster{}
+	clock := &retryTestSlotClock{
+		currentSlot:       10,
+		chainTipSlot:      9,
+		slotsPerKESPeriod: 100,
+		slotEnd:           time.Now().Add(time.Hour),
+	}
+	forger := newRetryForger(t, clock, builder, broadcaster)
+
+	require.NoError(t, forger.checkAndForgeProduction(context.Background()))
+	builder.mu.Lock()
+	defer builder.mu.Unlock()
+	require.Equal(
+		t,
+		0,
+		builder.emptyCalls,
+		"the slot must not fall back to a transaction-free block while it has time to wait",
+	)
+	require.Equal(t, 2, builder.calls)
+	require.Equal(t, 1, broadcaster.calls)
+}
+
+// TestForgeWaitForLedgerTransitionStopsAtRetryDeadline bounds the wait above:
+// a ledger that never settles must not hold the forger past the slot's retry
+// deadline. The slot still falls back to a transaction-free block.
+func TestForgeWaitForLedgerTransitionStopsAtRetryDeadline(t *testing.T) {
+	t.Parallel()
+	block := newForgerTestBlock(10, 2)
+	// No settle goroutine: the transition never ends.
+	builder := newSettlingTestBuilder(block)
+	broadcaster := &forgerTestBroadcaster{}
+	clock := &retryTestSlotClock{
+		currentSlot:       10,
+		chainTipSlot:      9,
+		slotsPerKESPeriod: 100,
+		slotEnd: time.Now().Add(
+			defaultForgeSelectionRetryMargin + 50*time.Millisecond,
+		),
+	}
+	forger := newRetryForger(t, clock, builder, broadcaster)
+
+	require.NoError(t, forger.checkAndForgeProduction(context.Background()))
+	builder.mu.Lock()
+	defer builder.mu.Unlock()
+	require.Equal(t, 1, builder.emptyCalls)
+	require.Equal(t, 2, builder.calls, "one selection pass, then the fallback")
+	require.Equal(t, 1, broadcaster.calls)
+}
+
 // TestForgeSkipsEmptyFallbackForNonSelectionFailures keeps the fallback
 // scoped to the defect it exists for. A build that failed for an unrelated
 // reason gets no second attempt.
