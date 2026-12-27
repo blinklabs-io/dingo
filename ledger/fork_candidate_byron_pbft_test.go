@@ -19,8 +19,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/ledger/byronupdate"
+	"github.com/blinklabs-io/dingo/ledger/eras"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
@@ -228,4 +230,58 @@ func TestForkCandidateValidationRejectsUnadoptedByronShelleyBoundary(
 	)
 	var notAdopted byronupdate.TransitionNotAdoptedError
 	require.ErrorAs(t, err, &notAdopted)
+}
+
+// A Byron block extending a post-Byron intersection is rejected on era order
+// before any Byron PBFT state is read: the intersection holds no Byron tip to
+// rebuild that state at, and a rebuild would walk the stored chain for a
+// candidate that block validation refuses anyway.
+func TestForkCandidateValidationRejectsByronBlockAfterPostByronAncestor(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	c := newByronUpdateBlockfetchChain(t)
+	// The ancestor is a Shelley block in a Shelley epoch that follows the
+	// Byron epoch holding the stored parent.
+	ancestorRaw := chain.RawBlock{
+		Slot:        120,
+		Hash:        testHashBytes("post-byron-ancestor"),
+		BlockNumber: c.parent.BlockNumber + 1,
+		Type:        uint(gledger.BlockTypeShelley),
+		PrevHash:    c.parent.Hash,
+		Cbor:        []byte{0x80},
+	}
+	require.NoError(
+		t,
+		c.ls.chain.AddRawBlocks(t.Context(), []chain.RawBlock{ancestorRaw}),
+	)
+	require.NoError(t, seedDB(t, c.ls.db).SetEpoch(
+		100, 1, nil, nil, nil, nil, eras.ShelleyEraDesc.Id, 1_000, 100, nil,
+	))
+	require.NoError(t, seedBlockNonce(
+		t, c.ls.db, ancestorRaw.Hash, ancestorRaw.Slot,
+		testHashBytes("post-byron-ancestor-nonce"), true, nil,
+	))
+	ancestor := ocommon.NewPoint(ancestorRaw.Slot, ancestorRaw.Hash)
+	c.ls.Lock()
+	c.ls.currentTip = ochainsync.Tip{
+		Point: ancestor, BlockNumber: ancestorRaw.BlockNumber,
+	}
+	fxJournalChain(t, c.ls)
+	c.ls.Unlock()
+
+	candidate := c.signedBlock(
+		t, 121, ancestorRaw.BlockNumber+1,
+		lcommon.NewBlake2b256(ancestorRaw.Hash),
+		byronUpdatePayload(nil), false,
+	)
+	err := c.ls.validateForkCandidate(
+		t.Context(),
+		ancestor,
+		ochainsync.Tip{Point: ancestor, BlockNumber: ancestorRaw.BlockNumber},
+		[]gledger.Block{candidate},
+		nil,
+	)
+	require.ErrorIs(t, err, chain.ErrEraRegression)
 }

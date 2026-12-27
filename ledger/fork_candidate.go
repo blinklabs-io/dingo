@@ -687,9 +687,10 @@ func (ls *LedgerState) validateForkCandidate(
 		// the node holding: check the suffix against the state at the
 		// intersection first.
 		// The state is also needed when the suffix leaves Byron directly
-		// after the intersection, for the Byron-to-Shelley gate.
-		trackByronPBFT := batchContainsByronBlocks(blocks) ||
-			currentEra.Id == byron.EraIdByron
+		// after the intersection, for the Byron-to-Shelley gate. An
+		// intersection past Byron holds no Byron state to read: a Byron
+		// block extending it fails the era order check in block validation.
+		trackByronPBFT := currentEra.Id == byron.EraIdByron
 		var byronPBFT byronPBFTState
 		if trackByronPBFT {
 			byronPBFT, err = ls.byronPBFTStateAtTip(ctx, runningTip)
