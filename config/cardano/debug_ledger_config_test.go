@@ -32,15 +32,37 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The fixture is the result of a Debug Ledger Config query answered by
-// cardano-node 11.2.1 on Preview at node-to-client version 23, with the
-// MsgResult framing removed. That node ran the Preview configuration kept in
-// testdata-lsq/preview_config_11_2_1.json, which names no Dijkstra genesis
-// file, so it answered with its built-in empty Dijkstra genesis. The embedded
-// Preview configuration now names one.
+// The fixtures are results of a Debug Ledger Config query answered on Preview,
+// with the MsgResult framing removed.
+
+// cardano-node 12.0.1 at node-to-client version 24, running the embedded
+// Preview configuration, which names a Dijkstra genesis file.
 func TestDebugLedgerConfigCBORPreview(t *testing.T) {
 	t.Parallel()
-	want, err := os.ReadFile("testdata-lsq/debug_ledger_config_preview.cbor")
+	want, err := os.ReadFile(
+		"testdata-lsq/debug_ledger_config_preview_12_0_1.cbor",
+	)
+	require.NoError(t, err)
+	cfg, err := NewCardanoNodeConfigFromEmbedFS(
+		EmbeddedConfigFS,
+		"preview/config.json",
+	)
+	require.NoError(t, err)
+	require.NotNil(t, cfg.DijkstraGenesis())
+	got, err := cfg.DebugLedgerConfigCBOR()
+	require.NoError(t, err)
+	requireDebugLedgerConfigReply(t, want, got)
+}
+
+// cardano-node 11.2.1 at node-to-client version 23, running the Preview
+// configuration kept in testdata-lsq/preview_config_11_2_1.json. It names no
+// Dijkstra genesis file, so the node answered with its built-in empty
+// Dijkstra genesis.
+func TestDebugLedgerConfigCBORPreviewWithoutDijkstraGenesis(t *testing.T) {
+	t.Parallel()
+	want, err := os.ReadFile(
+		"testdata-lsq/debug_ledger_config_preview_11_2_1.cbor",
+	)
 	require.NoError(t, err)
 	dir := t.TempDir()
 	for _, name := range []string{
@@ -64,6 +86,11 @@ func TestDebugLedgerConfigCBORPreview(t *testing.T) {
 	require.Nil(t, cfg.DijkstraGenesis())
 	got, err := cfg.DebugLedgerConfigCBOR()
 	require.NoError(t, err)
+	requireDebugLedgerConfigReply(t, want, got)
+}
+
+func requireDebugLedgerConfigReply(t *testing.T, want, got []byte) {
+	t.Helper()
 	if !bytes.Equal(want, got) {
 		i := 0
 		for i < len(want) && i < len(got) && want[i] == got[i] {

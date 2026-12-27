@@ -266,7 +266,10 @@ func TestEmbeddedNetworksLoadDijkstraGenesis(t *testing.T) {
 				t.Errorf("%s declares no Dijkstra genesis hash", network)
 			}
 			if cfg.DijkstraGenesis() == nil {
-				t.Errorf("expected DijkstraGenesis to be loaded for %s", network)
+				t.Errorf(
+					"expected DijkstraGenesis to be loaded for %s",
+					network,
+				)
 			}
 		})
 	}

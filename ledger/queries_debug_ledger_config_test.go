@@ -26,33 +26,19 @@ import (
 )
 
 // TestQueryDebugLedgerConfigAnswersTopLevelQuery sends the top-level query
-// [4] through the query dispatch and expects cardano-node's Preview reply. The
-// node that recorded the reply ran the Preview configuration kept in
-// testdata-lsq/preview_config_11_2_1.json, which names no Dijkstra genesis.
+// [4] through the query dispatch and expects cardano-node 12.0.1's reply for
+// the embedded Preview configuration.
 func TestQueryDebugLedgerConfigAnswersTopLevelQuery(t *testing.T) {
 	t.Parallel()
 	want, err := os.ReadFile(
-		"../config/cardano/testdata-lsq/debug_ledger_config_preview.cbor",
+		"../config/cardano/testdata-lsq/debug_ledger_config_preview_12_0_1.cbor",
 	)
 	require.NoError(t, err)
-	dir := t.TempDir()
-	for _, name := range []string{
-		"byron-genesis.json",
-		"shelley-genesis.json",
-		"alonzo-genesis.json",
-		"conway-genesis.json",
-		"checkpoints.json",
-	} {
-		data, err := os.ReadFile("../config/cardano/preview/" + name)
-		require.NoError(t, err)
-		require.NoError(t, os.WriteFile(dir+"/"+name, data, 0o644))
-	}
-	data, err := os.ReadFile(
-		"../config/cardano/testdata-lsq/preview_config_11_2_1.json",
+	cfg, err := cardano.LoadCardanoNodeConfigWithFallback(
+		"preview/config.json",
+		"preview",
+		cardano.EmbeddedConfigFS,
 	)
-	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(dir+"/config.json", data, 0o644))
-	cfg, err := cardano.NewCardanoNodeConfigFromFile(dir + "/config.json")
 	require.NoError(t, err)
 	ls := &LedgerState{
 		db:         newTestDB(t),
