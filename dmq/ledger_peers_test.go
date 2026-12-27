@@ -487,6 +487,36 @@ func TestResolveLedgerPeersKeepsPeersAroundAMultiHomedName(t *testing.T) {
 	}, peers)
 }
 
+// Two names that resolve to the same several addresses, listed in a
+// different order and with a repeat, are one server: only the first stays.
+func TestResolveLedgerPeersCollapsesMultiAddressAliases(t *testing.T) {
+	t.Parallel()
+	resolver := &hostResolver{
+		fakeSRV: &fakeSRV{answers: map[string][]*net.SRV{
+			testPrefix + ".a.example.com": {
+				{Target: "first.a.example.com.", Port: 3141, Priority: 1},
+				{Target: "reordered.a.example.com.", Port: 3141, Priority: 2},
+				{Target: "subset.a.example.com.", Port: 3141, Priority: 3},
+			},
+		}},
+		hosts: map[string][]string{
+			"first.a.example.com":     {"192.0.2.1", "192.0.2.9"},
+			"reordered.a.example.com": {"192.0.2.9", "192.0.2.1", "192.0.2.9"},
+			"subset.a.example.com":    {"192.0.2.1"},
+		},
+	}
+	peers, err := ResolveLedgerPeers(
+		context.Background(),
+		LedgerPeerLookup{Resolver: resolver, Prefix: testPrefix},
+		[]string{"a.example.com"},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, []Peer{
+		{Host: "first.a.example.com", Port: 3141},
+		{Host: "subset.a.example.com", Port: 3141},
+	}, peers)
+}
+
 func TestResolveLedgerPeersKeepsPeersBridgedByALaterName(t *testing.T) {
 	t.Parallel()
 	resolver := &hostResolver{
