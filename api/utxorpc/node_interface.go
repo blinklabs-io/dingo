@@ -114,6 +114,9 @@ type UtxorpcLedgerState interface {
 	// VisibleTip is Tip, except during a fork switch, when it is the tip from
 	// before the switch until the fork's blocks are applied.
 	VisibleTip() ochainsync.Tip
+	// SettledTip is Tip, read once no fork switch holds readers, so it is
+	// never a switch's ancestor.
+	SettledTip(ctx context.Context) (ochainsync.Tip, error)
 	// ForkSwitchPrimaryChainTip is PrimaryChainTip, read once no fork switch
 	// is between rewinding the chain to the fork's ancestor and adding the
 	// fork's blocks.

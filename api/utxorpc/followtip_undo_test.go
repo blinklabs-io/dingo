@@ -22,7 +22,9 @@ import (
 	"connectrpc.com/connect"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
+	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
 	sync "github.com/utxorpc/go-codegen/utxorpc/v1alpha/sync"
@@ -236,4 +238,69 @@ func TestConnect_FollowTipUndoesWithExpiredRollbackPoint(t *testing.T) {
 	rollbackAndReadd(t, h, blocks[last-1], blocks[last])
 	requireFollowTipUndo(t, stream, blocks[last])
 	requireFollowTipApply(t, stream, blocks[last])
+}
+
+// switchingChainLedger holds ForkSwitchPrimaryChainTip until released, as the
+// ledger does while a fork switch has rewound the chain to the fork's
+// ancestor and not yet added the fork's blocks.
+type switchingChainLedger struct {
+	UtxorpcLedgerState
+	installed <-chan struct{}
+}
+
+func (l *switchingChainLedger) ForkSwitchPrimaryChainTip(
+	ctx context.Context,
+) (ochainsync.Tip, error) {
+	select {
+	case <-l.installed:
+	case <-ctx.Done():
+		return ochainsync.Tip{}, ctx.Err()
+	}
+	return l.UtxorpcLedgerState.ForkSwitchPrimaryChainTip(ctx)
+}
+
+// An undo waits for the fork switch to put the fork's blocks on the chain, and
+// reports the chain's tip after the switch, not the ancestor between.
+func TestConnect_FollowTipUndoWaitsForForkSwitch(t *testing.T) {
+	t.Parallel()
+
+	blocks := loadTestChainBlocks(t, followTipUndoBlocks)
+	h := newUtxorpcConnectHarness(t, utxorpcHarnessOptions{blocks: blocks})
+	installed := make(chan struct{})
+	h.U.config.LedgerState = &switchingChainLedger{
+		UtxorpcLedgerState: h.LS,
+		installed:          installed,
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	last := len(blocks) - 1
+	stream := followTipUndoStream(t, ctx, h, blocks[last-1])
+	requireFollowTipApply(t, stream, blocks[last])
+
+	require.NoError(t, h.LS.Chain().Rollback(
+		t.Context(), ocommon.NewPoint(blocks[last-1].Slot, blocks[last-1].Hash),
+	))
+	received := make(chan *sync.FollowTipResponse, 1)
+	go func() {
+		if stream.Receive() {
+			received <- stream.Msg()
+		}
+		close(received)
+	}()
+	testutil.RequireNoReceive(t, received, 200*time.Millisecond,
+		"the undo must wait for the fork's blocks to join the chain")
+
+	decoded, err := gledger.NewBlockFromCbor(
+		blocks[last].Type, blocks[last].Cbor,
+	)
+	require.NoError(t, err)
+	require.NoError(t, h.LS.Chain().AddBlock(t.Context(), decoded, nil))
+	close(installed)
+	msg := testutil.RequireReceive(t, received, testutil.AsyncWait,
+		"the undo must follow the switch")
+	require.NotNil(t, msg)
+	require.NotNil(t, msg.GetUndo())
+	require.Equal(t, blocks[last].Hash, msg.GetTip().GetHash(),
+		"the undo must carry the tip after the switch")
+	require.Equal(t, blocks[last].Number, msg.GetTip().GetHeight())
 }

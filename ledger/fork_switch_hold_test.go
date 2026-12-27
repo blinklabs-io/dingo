@@ -16,6 +16,7 @@ package ledger
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -176,4 +177,83 @@ func TestForkSwitchHoldOutlivesPriorTipPublication(t *testing.T) {
 	fixture.ls.Unlock()
 	assert.False(t, fixture.ls.forkSwitchHeld(),
 		"a tip at the fork's slot after the rewind must end the hold")
+}
+
+// A rollback that its preflight refuses changes nothing, so it must not end the
+// hold of a switch whose fork the ledger has yet to apply.
+func TestForkSwitchHoldOutlivesRefusedRollback(t *testing.T) {
+	t.Parallel()
+
+	fixture := newForkCandidateFixture(t, 432000)
+	fixture.ls.forkSwitchHoldMax = testutil.AsyncWait
+	switchToFork(t, fixture)
+	require.True(t, fixture.ls.forkSwitchHeld())
+
+	err := fixture.ls.rollbackChainAndStateDeferredIf(
+		t.Context(), fixture.ancestorTip.Point, nil,
+		func() error { return errors.New("refused") },
+	)
+	require.Error(t, err)
+	assert.True(t, fixture.ls.forkSwitchHeld(),
+		"a refused rollback must not release readers at the ancestor")
+	assert.Equal(t, fixture.currentTip.Point.Hash,
+		fixture.ls.VisibleTip().Point.Hash)
+}
+
+// A switch that supersedes one still in progress keeps showing readers the tip
+// from before the first, not the ancestor the first rewound to.
+func TestForkSwitchHoldReplacementKeepsFirstPriorTip(t *testing.T) {
+	t.Parallel()
+
+	fixture := newForkCandidateFixture(t, 432000)
+	fixture.ls.forkSwitchHoldMax = testutil.AsyncWait
+	switchToFork(t, fixture)
+
+	hold := fixture.ls.beginForkSwitchHold(0, fixture.currentTip.Point.Slot+20)
+	require.NotNil(t, hold)
+	t.Cleanup(func() { fixture.ls.endForkSwitchHold(hold) })
+	assert.Equal(t, fixture.currentTip.Point.Hash,
+		fixture.ls.VisibleTip().Point.Hash)
+	assert.Equal(t, fixture.currentTip.BlockNumber,
+		fixture.ls.VisibleTip().BlockNumber)
+}
+
+// UTxO RPC's ReadParams reports its tip with the parameters, so during a switch
+// that tip is the one readers are shown.
+func TestForkSwitchReportingParamsCarryVisibleTip(t *testing.T) {
+	t.Parallel()
+
+	fixture := newForkCandidateFixture(t, 432000)
+	fixture.ls.forkSwitchHoldMax = testutil.AsyncWait
+	switchToFork(t, fixture)
+
+	_, tip := fixture.ls.CurrentPParamsForReportingAndTip()
+	assert.Equal(t, fixture.currentTip.Point.Hash, tip.Point.Hash,
+		"reported parameters must not carry the fork's ancestor")
+	assert.Equal(t, fixture.currentTip.BlockNumber, tip.BlockNumber)
+}
+
+// A chain follower waits out a switch's rewind of the primary chain even when
+// the switch holds no readers, as when the ledger has not applied past the
+// fork's ancestor.
+func TestForkSwitchPrimaryChainTipWaitsWithoutReaderHold(t *testing.T) {
+	t.Parallel()
+
+	fixture := newForkCandidateFixture(t, 432000)
+	sw := fixture.ls.beginChainSwitch()
+	require.False(t, fixture.ls.forkSwitchHeld())
+
+	tips := make(chan ochainsync.Tip, 1)
+	go func() {
+		tip, err := fixture.ls.ForkSwitchPrimaryChainTip(t.Context())
+		if err == nil {
+			tips <- tip
+		}
+	}()
+	testutil.RequireNoReceive(t, tips, forkSwitchReaderSettle,
+		"the chain tip must not be read while the switch rewinds the chain")
+	fixture.ls.endChainSwitch(sw)
+	tip := testutil.RequireReceive(t, tips, testutil.AsyncWait,
+		"the chain tip must be read once the switch ends")
+	assert.Equal(t, fixture.ls.PrimaryChainTip().Point.Hash, tip.Point.Hash)
 }

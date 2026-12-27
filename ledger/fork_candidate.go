@@ -439,8 +439,12 @@ func (ls *LedgerState) finishForkCandidate(candidate *forkCandidate) {
 	// Readers are held from before the rewind commits until the ledger
 	// applies the fork's last block, so none sees the ancestor between the
 	// two commits. Every way out that leaves the fork unapplied ends the hold.
-	var hold *forkSwitchHold
-	if err := ls.rollbackChainAndStateDeferredIf(
+	// The chain switch spans the chain's rewind and the fork joining it.
+	var (
+		hold *forkSwitchHold
+		sw   *chainSwitch
+	)
+	if err := ls.rollbackChainAndStateForSwitch(
 		ls.lifecycleContext(),
 		candidate.ancestor,
 		&pending,
@@ -450,14 +454,18 @@ func (ls *LedgerState) finishForkCandidate(candidate *forkCandidate) {
 				!ls.forkCandidateContextCurrent(candidate) {
 				return errors.New("validated fork candidate is stale")
 			}
+			sw = ls.beginChainSwitch()
+			return nil
+		},
+		func() {
 			hold = ls.beginForkSwitchHold(
 				candidate.ancestor.Slot,
 				candidate.path[len(candidate.path)-1].Point.Slot,
 			)
-			return nil
 		},
 	); err != nil {
 		ls.endForkSwitchHold(hold)
+		ls.endChainSwitch(sw)
 		outcome, observationErr = "rollback_failed", err
 		ls.config.Logger.Warn(
 			"validated fork candidate became unavailable before switch",
@@ -468,7 +476,7 @@ func (ls *LedgerState) finishForkCandidate(candidate *forkCandidate) {
 	}
 	ls.forkSwitchRewound(hold)
 	tail, err := ls.installForkCandidate(candidate, &pending)
-	ls.forkSwitchInstalled(hold)
+	ls.endChainSwitch(sw)
 	if err != nil {
 		ls.endForkSwitchHold(hold)
 		outcome, observationErr = "install_failed", err

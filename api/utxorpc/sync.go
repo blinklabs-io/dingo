@@ -114,8 +114,13 @@ func (s *syncServiceServer) FetchBlock(
 			points = append(points, point)
 		}
 	} else {
-		point := s.utxorpc.config.LedgerState.Tip().Point
-		points = append(points, point)
+		// The tip block is never a fork switch's ancestor, which the
+		// switch is about to replace.
+		tip, err := s.utxorpc.config.LedgerState.SettledTip(ctx)
+		if err != nil {
+			return nil, err
+		}
+		points = append(points, tip.Point)
 	}
 
 	budget := byteBudget{limit: s.utxorpc.config.MaxResponseBytes}
@@ -324,8 +329,13 @@ func (s *syncServiceServer) FollowTip(
 			points = append(points, point)
 		}
 	} else {
-		point := s.utxorpc.config.LedgerState.Tip().Point
-		points = append(points, point)
+		// A follower starting at the tip is never reset to a fork
+		// switch's ancestor.
+		tip, err := s.utxorpc.config.LedgerState.SettledTip(ctx)
+		if err != nil {
+			return err
+		}
+		points = append(points, tip.Point)
 	}
 
 	// The points are in order of preference: start from the first one on the

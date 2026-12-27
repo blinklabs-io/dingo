@@ -1685,9 +1685,13 @@ type LedgerState struct {
 	// rewind to the fork's ancestor and the ledger applying the fork's
 	// blocks; see forkSwitchHold. forkSwitchSeq advances when a hold begins
 	// or ends, so a reader can tell its snapshot opened inside one.
-	forkSwitchMu  sync.Mutex
-	forkSwitch    *forkSwitchHold
-	forkSwitchSeq atomic.Uint64
+	// chainSwitch and chainSwitchSeq do the same for the primary chain's
+	// rewind and the fork's blocks joining it; see chainSwitch.
+	forkSwitchMu   sync.Mutex
+	forkSwitch     *forkSwitchHold
+	forkSwitchSeq  atomic.Uint64
+	chainSwitch    *chainSwitch
+	chainSwitchSeq atomic.Uint64
 	// forkSwitchHoldMax overrides forkSwitchHoldMax when positive.
 	forkSwitchHoldMax       time.Duration
 	leiosValidationPrefixes leiosValidationPrefixCache
@@ -5553,21 +5557,24 @@ func (ls *LedgerState) rollbackChainAndStateDeferredDepth(ctx context.Context,
 	point ocommon.Point,
 	pubs *pendingPublishes,
 ) (uint64, error) {
-	return ls.rollbackChainAndStateDeferredDepthIf(ctx, point, pubs, nil)
+	return ls.rollbackChainAndStateDeferredDepthIf(ctx, point, pubs, nil, nil)
 }
 
-// rollbackChainAndStateDeferredIf rewinds the chain and ledger with a
-// preflight run under the chain's mutation barrier immediately before the undo
-// emit and truncation, so no concurrent chain change can land between them.
-// Any previous intent is settled before the requested rollback's preflight.
-func (ls *LedgerState) rollbackChainAndStateDeferredIf(
+// rollbackChainAndStateForSwitch rewinds the chain and ledger for a fork
+// switch. preflight runs under the chain's mutation barrier immediately before
+// the undo emit and truncation, so no concurrent chain change can land between
+// them. accepted runs once the chain rollback is accepted and before the
+// ledger rewind commits, where the switch takes its hold on readers; any hold
+// the rollback supersedes is the switch's to replace.
+func (ls *LedgerState) rollbackChainAndStateForSwitch(
 	ctx context.Context,
 	point ocommon.Point,
 	pubs *pendingPublishes,
 	preflight func() error,
+	accepted func(),
 ) error {
 	_, err := ls.rollbackChainAndStateDeferredDepthIf(
-		ctx, point, pubs, preflight,
+		ctx, point, pubs, preflight, accepted,
 	)
 	return err
 }
@@ -5590,11 +5597,11 @@ func (ls *LedgerState) rollbackChainAndStateDeferredDepthIf(
 	point ocommon.Point,
 	pubs *pendingPublishes,
 	preflight func() error,
+	accepted func(),
 ) (uint64, error) {
 	var removed uint64
 	ls.rollbackMutex.Lock()
 	defer ls.rollbackMutex.Unlock()
-	ls.endAnyForkSwitchHold()
 	ls.RLock()
 	mithrilLedgerSlot := ls.mithrilLedgerSlot
 	currentTip := ls.currentTip
@@ -5786,6 +5793,13 @@ func (ls *LedgerState) rollbackChainAndStateDeferredDepthIf(
 		}
 		chainTruncated = true
 		releaseBlockfetch()
+		// A hold on readers ends only once the chain rollback is accepted:
+		// a refused one leaves the ledger where the hold found it.
+		if accepted != nil {
+			accepted()
+		} else {
+			ls.endAnyForkSwitchHold()
+		}
 		for _, evt := range events {
 			if rb, ok := evt.Data.(chain.ChainRollbackEvent); ok {
 				removed += uint64(len(rb.RolledBackBlocks))
@@ -14747,12 +14761,12 @@ func (ls *LedgerState) CurrentPParamsForReportingAndTip() (
 	lcommon.ProtocolParameters,
 	ochainsync.Tip,
 ) {
-	snapshot, tip := ls.loadStateSnapshots()
+	snapshot, tip := ls.visibleReportingState()
 	return withoutSyntheticV2CostModel(
 		snapshot.currentPParams,
 		snapshot.syntheticV2CostModelInEffect,
 		ls.config.Logger,
-	), cloneTip(tip.currentTip)
+	), tip
 }
 
 // GetCurrentPParamsForReporting returns the current protocol parameters with

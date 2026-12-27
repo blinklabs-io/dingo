@@ -31,9 +31,11 @@ const forkSwitchHoldMax = 3 * time.Second
 // application are separate commits, so a reader between them would see the
 // ancestor, which the reference node's atomic chain switch never shows.
 type forkSwitchHold struct {
-	// prior is the applied tip before the rewind, the tip VisibleTip reports
-	// until the hold ends.
-	prior ochainsync.Tip
+	// prior is the applied tip readers saw before the switch, the tip
+	// VisibleTip reports until the hold ends, and priorConsensus the state
+	// published with it.
+	prior          ochainsync.Tip
+	priorConsensus *consensusSnapshot
 	// targetSlot is the slot of the fork's last block. Once rewound is set,
 	// the hold ends when the ledger publishes a tip at or past it.
 	targetSlot uint64
@@ -41,38 +43,83 @@ type forkSwitchHold struct {
 	// it, the ledger can republish the prior tip, whose slot a fork of equal
 	// or shorter slot span already reaches.
 	rewound bool
-	// installed is closed once the fork's blocks are on the primary chain,
-	// or the switch failed to put them there.
-	installed chan struct{}
 	// done is closed when the hold ends.
 	done  chan struct{}
 	timer *time.Timer
 }
 
+// chainSwitch spans a fork switch from before it rewinds the primary chain to
+// the fork's ancestor until it has put the fork's blocks on the chain, or
+// failed to. Unlike a forkSwitchHold it is taken whatever the applied tip, so
+// a chain follower never reports the ancestor as the chain's tip.
+type chainSwitch struct {
+	// done is closed when the switch ends.
+	done chan struct{}
+}
+
+// beginChainSwitch marks a fork switch as about to rewind the primary chain.
+// It must be called before the chain rollback commits, and the switch ended
+// with endChainSwitch on every way out.
+func (ls *LedgerState) beginChainSwitch() *chainSwitch {
+	sw := &chainSwitch{done: make(chan struct{})}
+	ls.forkSwitchMu.Lock()
+	defer ls.forkSwitchMu.Unlock()
+	if previous := ls.chainSwitch; previous != nil {
+		close(previous.done)
+	}
+	ls.chainSwitch = sw
+	ls.chainSwitchSeq.Add(1)
+	return sw
+}
+
+// endChainSwitch ends sw if it is still the active switch. A nil sw ends
+// nothing.
+func (ls *LedgerState) endChainSwitch(sw *chainSwitch) {
+	if sw == nil {
+		return
+	}
+	ls.forkSwitchMu.Lock()
+	defer ls.forkSwitchMu.Unlock()
+	if ls.chainSwitch != sw {
+		return
+	}
+	ls.chainSwitch = nil
+	ls.chainSwitchSeq.Add(1)
+	close(sw.done)
+}
+
 // beginForkSwitchHold holds local readers until the ledger, rewound to the
 // ancestor, publishes a tip at or past targetSlot, the switch ends the hold
-// itself, or forkSwitchHoldMax passes. It must be called before the rewind commits. It returns nil, holding
-// nothing, when the applied tip is not past ancestorSlot: the rewind then does
-// not move the ledger back, and readers already see no more than the ancestor.
+// itself, or forkSwitchHoldMax passes. It must be called once the chain
+// rollback is accepted and before the ledger rewind commits. A hold still
+// active is replaced, keeping the tip it shows readers. Without one, it
+// returns nil, holding nothing, when the applied tip is not past
+// ancestorSlot: the rewind then does not move the ledger back, and readers
+// already see no more than the ancestor.
 func (ls *LedgerState) beginForkSwitchHold(
 	ancestorSlot uint64,
 	targetSlot uint64,
 ) *forkSwitchHold {
-	tip := ls.loadTipSnapshot()
-	if tip == nil || tip.currentTip.Point.Slot <= ancestorSlot {
-		return nil
-	}
-	hold := &forkSwitchHold{
-		prior:      cloneTip(tip.currentTip),
-		targetSlot: targetSlot,
-		installed:  make(chan struct{}),
-		done:       make(chan struct{}),
-	}
+	consensus, tip := ls.loadConsensusAndTipSnapshots()
 	maxHold := ls.forkSwitchHoldMax
 	if maxHold <= 0 {
 		maxHold = forkSwitchHoldMax
 	}
 	ls.forkSwitchMu.Lock()
+	hold := &forkSwitchHold{
+		targetSlot: targetSlot,
+		done:       make(chan struct{}),
+	}
+	if previous := ls.forkSwitch; previous != nil {
+		hold.prior = previous.prior
+		hold.priorConsensus = previous.priorConsensus
+	} else if tip != nil && tip.currentTip.Point.Slot > ancestorSlot {
+		hold.prior = cloneTip(tip.currentTip)
+		hold.priorConsensus = consensus
+	} else {
+		ls.forkSwitchMu.Unlock()
+		return nil
+	}
 	previous := ls.endForkSwitchHoldLocked(nil)
 	ls.forkSwitch = hold
 	ls.forkSwitchSeq.Add(1)
@@ -97,19 +144,6 @@ func (ls *LedgerState) forkSwitchRewound(hold *forkSwitchHold) {
 	hold.rewound = true
 }
 
-// forkSwitchInstalled records that the switch held by hold has put the fork's
-// blocks on the primary chain, or failed to.
-func (ls *LedgerState) forkSwitchInstalled(hold *forkSwitchHold) {
-	if hold == nil {
-		return
-	}
-	ls.forkSwitchMu.Lock()
-	defer ls.forkSwitchMu.Unlock()
-	if ls.forkSwitch == hold {
-		closeOnce(hold.installed)
-	}
-}
-
 // endForkSwitchHold ends hold if it is still active, and wakes the validation
 // sessions it kept from committing. A nil hold ends nothing.
 func (ls *LedgerState) endForkSwitchHold(hold *forkSwitchHold) {
@@ -124,9 +158,9 @@ func (ls *LedgerState) endForkSwitchHold(hold *forkSwitchHold) {
 	}
 }
 
-// endAnyForkSwitchHold ends whichever hold is active. A rollback calls it
-// before changing the chain: the switch it supersedes may never reach its
-// target.
+// endAnyForkSwitchHold ends whichever hold is active. A rollback that is not a
+// fork switch calls it once the chain rollback is accepted: the switch it
+// supersedes may never reach its target.
 func (ls *LedgerState) endAnyForkSwitchHold() {
 	ls.forkSwitchMu.Lock()
 	ended := ls.endForkSwitchHoldLocked(nil)
@@ -160,17 +194,8 @@ func (ls *LedgerState) endForkSwitchHoldLocked(hold *forkSwitchHold) bool {
 	if active.timer != nil {
 		active.timer.Stop()
 	}
-	closeOnce(active.installed)
 	close(active.done)
 	return true
-}
-
-func closeOnce(ch chan struct{}) {
-	select {
-	case <-ch:
-	default:
-		close(ch)
-	}
 }
 
 // activeForkSwitchHold returns the active hold, or nil, and the hold sequence
@@ -230,6 +255,40 @@ func (ls *LedgerState) VisibleTip() ochainsync.Tip {
 	}
 }
 
+// SettledTip returns the applied tip once no fork switch holds readers, so it
+// is never a switch's ancestor. Unlike VisibleTip, it names a block on the
+// chain. It returns ctx's error if ctx ends first.
+func (ls *LedgerState) SettledTip(ctx context.Context) (ochainsync.Tip, error) {
+	for {
+		seq, err := ls.awaitForkSwitch(ctx)
+		if err != nil {
+			return ochainsync.Tip{}, err
+		}
+		tip := ls.Tip()
+		if !ls.forkSwitchSince(seq) {
+			return tip, nil
+		}
+	}
+}
+
+// visibleReportingState returns the consensus state and applied tip local
+// readers are shown: during a fork switch, the pair published before it.
+func (ls *LedgerState) visibleReportingState() (
+	*consensusSnapshot,
+	ochainsync.Tip,
+) {
+	for {
+		hold, seq := ls.activeForkSwitchHold()
+		if hold != nil && hold.priorConsensus != nil {
+			return hold.priorConsensus, cloneTip(hold.prior)
+		}
+		consensus, tip := ls.loadStateSnapshots()
+		if !ls.forkSwitchSince(seq) {
+			return consensus, cloneTip(tip.currentTip)
+		}
+	}
+}
+
 // ForkSwitchPrimaryChainTip returns the primary chain's tip once no fork
 // switch is between rewinding the chain to the fork's ancestor and putting the
 // fork's blocks on it, so the tip is never that ancestor. It returns ctx's
@@ -238,20 +297,22 @@ func (ls *LedgerState) ForkSwitchPrimaryChainTip(
 	ctx context.Context,
 ) (ochainsync.Tip, error) {
 	for {
-		hold, seq := ls.activeForkSwitchHold()
-		if hold != nil {
+		ls.forkSwitchMu.Lock()
+		sw := ls.chainSwitch
+		seq := ls.chainSwitchSeq.Load()
+		ls.forkSwitchMu.Unlock()
+		if sw != nil {
 			select {
-			case <-hold.installed:
-			case <-hold.done:
+			case <-sw.done:
 				continue
 			case <-ctx.Done():
 				return ochainsync.Tip{}, ctx.Err()
 			}
 		}
-		// A switch begins its hold before rewinding the chain, so a tip read
-		// while the sequence stands is not a later switch's ancestor.
+		// A switch begins before rewinding the chain, so a tip read while
+		// the sequence stands is not a later switch's ancestor.
 		tip := ls.PrimaryChainTip()
-		if !ls.forkSwitchSince(seq) {
+		if ls.chainSwitchSeq.Load() == seq {
 			return tip, nil
 		}
 	}
