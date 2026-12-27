@@ -172,6 +172,33 @@ func TestChainsyncServerDoesNotRepeatTrapHeader(t *testing.T) {
 	f.requireRollForward(t, 1)
 }
 
+// Dropping only the child of the tentative header leaves the announced block
+// on the chain, so it stays tentative and fetchable and is not made a trap.
+func TestTentativeHeaderSurvivesChildRollback(t *testing.T) {
+	t.Parallel()
+
+	f := newPipeliningFixture(t, csmock.ModeNtN)
+	f.followFrom(t, 0)
+	f.addBlock(t, 1)
+	f.addBlock(t, 2)
+	require.NoError(t, f.h.RequestNext())
+	f.requireRollForward(t, 1)
+	require.True(t, f.o.isTentativeHeader(f.point(1)))
+
+	require.NoError(t, f.o.ledgerState.Chain().Rollback(
+		context.Background(), f.point(1),
+	))
+
+	require.True(
+		t, f.o.isTentativeHeader(f.point(1)),
+		"a held tentative header must stay fetchable after its child is dropped",
+	)
+	f.o.tentative.mu.Lock()
+	trapped := f.o.tentative.trapIssuers != nil
+	f.o.tentative.mu.Unlock()
+	require.False(t, trapped, "a held tentative header is not a trap header")
+}
+
 // A local client reads ledger state at the points it is sent, so it waits.
 func TestChainsyncServerDoesNotPipelineToLocalClient(t *testing.T) {
 	t.Parallel()

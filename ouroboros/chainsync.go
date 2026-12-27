@@ -1756,6 +1756,7 @@ func (o *Ouroboros) chainsyncServerRequestNext(
 		tip = o.refreshTip(next)
 		var sendSpan trace.Span
 		if next.Rollback {
+			o.settleTentative()
 			sendSpan = startChainsyncSend(
 				o.tracingContext(), ctx, next.Point, nil, tip, false,
 			)
@@ -2051,6 +2052,7 @@ func (o *Ouroboros) chainsyncServerServeAwaited(
 	}
 	tip := o.refreshTip(next)
 	if next.Rollback {
+		o.settleTentative()
 		sendSpan := startChainsyncSend(
 			o.tracingContext(), ctx, next.Point, nil, tip, true,
 		)

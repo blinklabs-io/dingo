@@ -85,23 +85,40 @@ func (t *tentativeHeaders) trap(header *tentativeHeader) {
 	}
 }
 
-// settleTentativeLocked retires the current tentative header once blocks have
-// left the chain: as applied if the ledger reached it and the chain still
-// holds it, otherwise as a trap. o.tentative.mu must be held.
+// settleTentativeLocked reconciles the current tentative header with blocks
+// that have left the chain. A header the chain still holds is kept while the
+// ledger is behind it, and retired as applied once the ledger reaches it; one
+// the chain dropped becomes a trap. o.tentative.mu must be held.
 func (o *Ouroboros) settleTentativeLocked(primary *chain.Chain) {
 	current := o.tentative.current
 	if current == nil {
 		return
 	}
-	if primary.BlockWithdrawalGeneration() == current.withdrawals {
+	// Read before the membership check, so a removal in between is seen by
+	// the next call.
+	withdrawals := primary.BlockWithdrawalGeneration()
+	if withdrawals == current.withdrawals {
+		return
+	}
+	if primary.HoldsPoint(context.Background(), current.point) {
+		if o.ledgerTip().Point.Slot >= current.point.Slot {
+			o.tentative.current = nil
+		} else {
+			current.withdrawals = withdrawals
+		}
 		return
 	}
 	o.tentative.current = nil
-	if o.ledgerTip().Point.Slot >= current.point.Slot &&
-		primary.HoldsPoint(context.Background(), current.point) {
-		return
-	}
 	o.tentative.trap(current)
+}
+
+// settleTentative settles the tentative header when a rollback is served, so a
+// header the chain dropped is a trap even if its block is added back before the
+// next announcement.
+func (o *Ouroboros) settleTentative() {
+	o.tentative.mu.Lock()
+	defer o.tentative.mu.Unlock()
+	o.settleTentativeLocked(o.ledgerState.Chain())
 }
 
 // chainsyncServerMayPipeline reports whether next may be sent to this server's
