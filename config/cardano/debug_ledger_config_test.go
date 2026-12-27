@@ -34,16 +34,34 @@ import (
 
 // The fixture is the result of a Debug Ledger Config query answered by
 // cardano-node 11.2.1 on Preview at node-to-client version 23, with the
-// MsgResult framing removed.
+// MsgResult framing removed. That node ran the Preview configuration kept in
+// testdata-lsq/preview_config_11_2_1.json, which names no Dijkstra genesis
+// file, so it answered with its built-in empty Dijkstra genesis. The embedded
+// Preview configuration now names one.
 func TestDebugLedgerConfigCBORPreview(t *testing.T) {
 	t.Parallel()
 	want, err := os.ReadFile("testdata-lsq/debug_ledger_config_preview.cbor")
 	require.NoError(t, err)
-	cfg, err := NewCardanoNodeConfigFromEmbedFS(
-		EmbeddedConfigFS,
-		"preview/config.json",
-	)
+	dir := t.TempDir()
+	for _, name := range []string{
+		"byron", "shelley", "alonzo", "conway",
+	} {
+		data, err := os.ReadFile("preview/" + name + "-genesis.json")
+		require.NoError(t, err)
+		require.NoError(
+			t,
+			os.WriteFile(dir+"/"+name+"-genesis.json", data, 0o644),
+		)
+	}
+	data, err := os.ReadFile("preview/checkpoints.json")
 	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(dir+"/checkpoints.json", data, 0o644))
+	data, err = os.ReadFile("testdata-lsq/preview_config_11_2_1.json")
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(dir+"/config.json", data, 0o644))
+	cfg, err := NewCardanoNodeConfigFromFile(dir + "/config.json")
+	require.NoError(t, err)
+	require.Nil(t, cfg.DijkstraGenesis())
 	got, err := cfg.DebugLedgerConfigCBOR()
 	require.NoError(t, err)
 	if !bytes.Equal(want, got) {
