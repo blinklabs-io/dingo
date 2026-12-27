@@ -30,16 +30,16 @@ import (
 // form is rejected rather than forwarded. A four-element input whose flag is
 // already last is a block_transaction and is returned unchanged.
 func leiosBlockTransactionCbor(txCbor []byte) ([]byte, error) {
-	parts, err := decodeTxCBORParts(txCbor)
+	parts, count, err := decodeTxCBORParts(txCbor)
 	if err != nil {
 		return nil, fmt.Errorf("decode transaction: %w", err)
 	}
 	isBool := func(raw txCBORView) bool {
 		return len(raw) == 1 && (raw[0] == 0xf4 || raw[0] == 0xf5)
 	}
-	switch len(parts) {
+	switch count {
 	case 3:
-		parts = append(parts, txCBORView{0xf5})
+		parts[3] = txCBORView{0xf5}
 	case 4:
 		switch {
 		case isBool(parts[2]):
@@ -55,7 +55,7 @@ func leiosBlockTransactionCbor(txCbor []byte) ([]byte, error) {
 	default:
 		return nil, fmt.Errorf(
 			"transaction has %d elements, expected 3 or 4",
-			len(parts),
+			count,
 		)
 	}
 	return encodeFourRawCBORParts(

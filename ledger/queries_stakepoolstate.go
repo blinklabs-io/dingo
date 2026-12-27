@@ -219,10 +219,7 @@ func (ls *LedgerState) queryShelleyStakePoolState(
 		// reported with an invented epoch.
 		if params.BlsKey != nil && reg.LeiosKeyRegistrationEpoch != nil {
 			entry.BlsKey = &olocalstatequery.BlsKeyState{
-				Key: olocalstatequery.BlsKey{
-					PublicKey:       params.BlsKey.PublicKey,
-					PossessionProof: params.BlsKey.PossessionProof,
-				},
+				Key:          params.BlsKey.PublicKey,
 				RegisteredIn: *reg.LeiosKeyRegistrationEpoch,
 			}
 		}

@@ -329,19 +329,21 @@ func (n *Node) handleChainSwitchEvent(evt event.Event) {
 	// database restore/truncate, which briefly nils n.chainsyncState while
 	// swapping in a rebuilt one and holds n.liveLifecycleMu for its entire
 	// quiesce-through-reinitialize duration -- so this event can still fire
-	// mid-operation. TryLock, not Lock, matching nodeRecyclerComponents'
+	// mid-operation. TryRLock, not RLock, matching nodeRecyclerComponents'
 	// identical guard below: this handler runs on the EventBus's own
 	// per-subscriber dispatch goroutine, so blocking it for a possibly
 	// long-running truncate is worse than dropping one update, since
 	// chainSelector re-evaluates and emits again once connections reattach
 	// after reinit.
-	if !n.liveLifecycleMu.TryLock() {
+	if !n.liveLifecycleMu.TryRLock() {
 		return
 	}
-	defer n.liveLifecycleMu.Unlock()
+	defer n.liveLifecycleMu.RUnlock()
 	if n.chainsyncState == nil {
 		return
 	}
+	n.activeConnectionMu.Lock()
+	defer n.activeConnectionMu.Unlock()
 	if n.chainSelector != nil {
 		best := n.chainSelector.GetBestPeer()
 		if best == nil || *best != e.NewConnectionId {
@@ -391,11 +393,11 @@ func (n *Node) handleChainSelectedNoneEvent(evt event.Event) {
 	// dropped on contention. A single
 	// context-owned worker below coalesces contended transitions instead of
 	// detaching an unbounded goroutine for every event.
-	if !n.liveLifecycleMu.TryLock() {
+	if !n.liveLifecycleMu.TryRLock() {
 		n.deferChainSelectedNoneEvent(e)
 		return
 	}
-	defer n.liveLifecycleMu.Unlock()
+	defer n.liveLifecycleMu.RUnlock()
 	n.handleChainSelectedNoneEventLocked(e)
 }
 
@@ -405,6 +407,8 @@ func (n *Node) handleChainSelectedNoneEventLocked(
 	if n.chainsyncState == nil {
 		return
 	}
+	n.activeConnectionMu.Lock()
+	defer n.activeConnectionMu.Unlock()
 	prevConn := "(none)"
 	if e.PreviousConnectionId.LocalAddr != nil &&
 		e.PreviousConnectionId.RemoteAddr != nil {
@@ -520,7 +524,7 @@ func (n *Node) runChainSelectedNoneWorker(
 			if !hasPending {
 				break
 			}
-			if !n.liveLifecycleMu.TryLock() {
+			if !n.liveLifecycleMu.TryRLock() {
 				retry := time.NewTimer(retryInterval)
 				select {
 				case <-ctx.Done():
@@ -552,7 +556,7 @@ func (n *Node) runChainSelectedNoneWorker(
 			n.chainSelectedNonePendingSet = false
 			n.chainSelectedNoneMu.Unlock()
 			n.handleChainSelectedNoneEventLocked(pending)
-			n.liveLifecycleMu.Unlock()
+			n.liveLifecycleMu.RUnlock()
 		}
 	}
 }
@@ -586,12 +590,13 @@ func (n *Node) recyclerComponents() chainsyncrecycler.ComponentProvider {
 // live database restore or truncate. Callers must tolerate a false result:
 // lifecycle work holds liveLifecycleMu while it discards and rebuilds the
 // state, and blocking a background ledger callback there can deadlock the
-// quiesce that waits for the callback's goroutine to exit.
+// quiesce that waits for the callback's goroutine to exit. Callbacks of
+// several connections run at the same time and share the lock.
 func (n *Node) withLiveChainsyncState(fn func(*chainsync.State)) bool {
-	if !n.liveLifecycleMu.TryLock() {
+	if !n.liveLifecycleMu.TryRLock() {
 		return false
 	}
-	defer n.liveLifecycleMu.Unlock()
+	defer n.liveLifecycleMu.RUnlock()
 	if n.chainsyncState == nil {
 		return false
 	}
@@ -605,12 +610,12 @@ func (n *Node) withLiveChainsyncState(fn func(*chainsync.State)) bool {
 //
 // A live restore/truncate briefly nils n.ledgerState and n.chainsyncState while
 // it swaps in rebuilt ones, and holds n.liveLifecycleMu for its entire
-// quiesce-through-reinitialize duration. TryLock, not Lock: the recycler's tick
-// is a best-effort periodic check, so it must skip a contended tick rather than
-// block waiting behind a possibly long-running truncate — and a blocking Lock()
-// cannot be interrupted by context cancellation, so shutdown (which waits for
-// the recycler) would hang behind it past its configured timeout. The lock is
-// held for the whole callback, not just the nil check, because the tick
+// quiesce-through-reinitialize duration. TryRLock, not RLock: the recycler's
+// tick is a best-effort periodic check, so it must skip a contended tick rather
+// than block waiting behind a possibly long-running truncate — and a blocking
+// RLock() cannot be interrupted by context cancellation, so shutdown (which
+// waits for the recycler) would hang behind it past its configured timeout. The
+// lock is held for the whole callback, not just the nil check, because the tick
 // dereferences both fields many more times after that check. The two fields are
 // also not nilled/reassigned atomically together — reinitializeCoreStorage
 // rebuilds n.ledgerState before reinitializeNetworkingCore rebuilds
@@ -619,10 +624,10 @@ func (c nodeRecyclerComponents) WithLiveComponents(
 	fn func(chainsyncrecycler.LiveComponents),
 ) bool {
 	n := c.node
-	if !n.liveLifecycleMu.TryLock() {
+	if !n.liveLifecycleMu.TryRLock() {
 		return false
 	}
-	defer n.liveLifecycleMu.Unlock()
+	defer n.liveLifecycleMu.RUnlock()
 	if n.ledgerState == nil || n.chainsyncState == nil {
 		return false
 	}
@@ -677,7 +682,7 @@ func (n *Node) buildChainsyncRecyclerConfig(
 // The wait itself is unbounded: advancing while the recycler is still active
 // can race dependency teardown. shutdown() bounds it from outside with
 // stopWithDeadline, which is safe only because the recycler reaches node
-// components solely through WithLiveComponents, whose TryLock on
+// components solely through WithLiveComponents, whose TryRLock on
 // liveLifecycleMu fails while shutdown holds that lock.
 func (n *Node) waitChainsyncStallRecycler() {
 	if n.chainsyncStallRecycler == nil {

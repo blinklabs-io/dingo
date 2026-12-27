@@ -372,3 +372,184 @@ func TestUtxosByAddressBoundedPage_ReadsASharedBodyOnce(t *testing.T) {
 		"patterns sharing one index body read its rows once",
 	)
 }
+
+// liveScanCountingSet passes a live set through, counting the walks of every
+// live output and the index bodies indexed reads open. With notIndexed set,
+// it reports an output index that is not built yet.
+type liveScanCountingSet struct {
+	UtxoSetWriter
+	scans      *atomic.Int32
+	bodyReads  *atomic.Int32
+	notIndexed bool
+}
+
+func (s liveScanCountingSet) EachUtxo(
+	fn func(txID []byte, index uint32, cbor []byte) error,
+) error {
+	s.scans.Add(1)
+	return s.UtxoSetWriter.(UtxoSetIterator).EachUtxo(fn)
+}
+
+func (s liveScanCountingSet) AddressIndexed() (bool, error) {
+	if s.notIndexed {
+		return false, nil
+	}
+	return s.UtxoSetWriter.(UtxoSetIndex).AddressIndexed()
+}
+
+func (s liveScanCountingSet) EachIndexedUtxo(
+	bodies [][]byte,
+	after *models.UtxoId,
+	fn func(txID []byte, index uint32, cbor []byte) (bool, error),
+) error {
+	s.bodyReads.Add(int32(len(bodies)))
+	return s.UtxoSetWriter.(UtxoSetIndex).EachIndexedUtxo(bodies, after, fn)
+}
+
+func (s liveScanCountingSet) EachUtxoAfter(
+	after *models.UtxoId,
+	fn func(txID []byte, index uint32, cbor []byte) (bool, error),
+) error {
+	s.scans.Add(1)
+	return s.UtxoSetWriter.(UtxoSetIndex).EachUtxoAfter(after, fn)
+}
+
+func (s liveScanCountingSet) UtxoSetAt(
+	point ocommon.Point,
+) (UtxoSetView, error) {
+	return s.UtxoSetWriter.(UtxoSetHistory).UtxoSetAt(point)
+}
+
+// unpinnedAddressFixture seeds a live set holding outputs of a wallet, of a
+// sibling sharing its payment credential, and of an unrelated address, and
+// returns the ledger, the set and the wallet.
+func unpinnedAddressFixture(
+	t *testing.T,
+) (*LedgerState, UtxoSetWriter, lcommon.Address, func(byte, uint64)) {
+	t.Helper()
+	db := newTestDB(t)
+	ls := newPoolDistr2Ledger(t, db)
+	tip := ocommon.NewPoint(1_000, repeatedBytes(32, 0x0B))
+	require.NoError(t, db.SetTip(ochainsync.Tip{Point: tip}, nil))
+	baseAddr := func(payment, stake byte) lcommon.Address {
+		addr, err := lcommon.NewAddressFromParts(
+			lcommon.AddressTypeKeyKey,
+			lcommon.AddressNetworkTestnet,
+			bytes.Repeat([]byte{payment}, lcommon.AddressHashSize),
+			bytes.Repeat([]byte{stake}, lcommon.AddressHashSize),
+		)
+		require.NoError(t, err)
+		return addr
+	}
+	wallet := baseAddr(0xB1, 0xC1)
+	var outs []UtxoOutput
+	for i, a := range []lcommon.Address{
+		wallet, baseAddr(0xB1, 0xC2), baseAddr(0xB2, 0xC1), wallet,
+	} {
+		txID := seedAddressUtxoAt(
+			t, db, a, byte(0x51+i), uint64(i+1)*1_000_000,
+		)
+		outs = append(outs, UtxoOutput{
+			Ref:  models.UtxoId{Hash: txID},
+			Cbor: queryTestOutputCBOR(t, db, txID, 0),
+		})
+	}
+	set := attachQueryUtxoHistory(t, ls, map[uint64][]UtxoEvent{
+		100: {{Added: outs}},
+	})
+	pay := func(txByte byte, amount uint64) {
+		txID := seedAddressUtxoAt(t, db, wallet, txByte, amount)
+		require.NoError(t, set.ApplyUtxoChanges(&tip, []UtxoEvent{{
+			Point: tip,
+			Added: []UtxoOutput{{
+				Ref:  models.UtxoId{Hash: txID},
+				Cbor: queryTestOutputCBOR(t, db, txID, 0),
+			}},
+		}}))
+	}
+	return ls, set, wallet, pay
+}
+
+// A query acquired at the volatile tip, with no point, reads the outputs of
+// the addresses it names through the live set's output index, not by walking
+// every live output, and a view answers from the snapshot it acquired.
+func TestQueryShelleyUtxoByAddress_UnpinnedReadsTheOutputIndex(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	ls, set, wallet, pay := unpinnedAddressFixture(t)
+	view, err := ls.AcquireQueryView(t.Context(), QueryPoint{})
+	require.NoError(t, err)
+	t.Cleanup(view.Close)
+	var scans, bodyReads atomic.Int32
+	count := func(s UtxoSetWriter) UtxoSetWriter {
+		return liveScanCountingSet{
+			UtxoSetWriter: s,
+			scans:         &scans,
+			bodyReads:     &bodyReads,
+		}
+	}
+	ls.utxoSetMu.Lock()
+	pin := ls.utxoSetPins[view.txn]
+	require.NotNil(t, pin)
+	pin.set = count(pin.set)
+	ls.utxoSetMu.Unlock()
+	ls.config.UtxoSet = count(set)
+	t.Cleanup(func() { ls.config.UtxoSet = set })
+
+	require.ElementsMatch(
+		t,
+		[]uint64{1_000_000, 4_000_000},
+		utxoByAddressAmounts(t, ls, wallet, QueryPoint{}),
+		"the sibling sharing the wallet's index body is not the wallet's",
+	)
+	pay(0x5F, 5_000_000)
+	result, err := ls.queryShelleyUtxoByAddress(
+		[]ledger.Address{wallet}, QueryPoint{}, view.txn,
+	)
+	require.NoError(t, err)
+	m, ok := result.([]any)[0].(map[olocalstatequery.UtxoId]ledger.
+		TransactionOutput)
+	require.True(t, ok)
+	require.Len(
+		t, m, 2,
+		"the view does not see an output created after it was acquired",
+	)
+	require.ElementsMatch(
+		t,
+		[]uint64{1_000_000, 4_000_000, 5_000_000},
+		utxoByAddressAmounts(t, ls, wallet, QueryPoint{}),
+	)
+	require.Zero(
+		t, scans.Load(),
+		"an unpinned address query walked the whole live UTxO set",
+	)
+	require.Equal(t, int32(3), bodyReads.Load())
+}
+
+// A set whose output index is still being built answers an unpinned address
+// query by walking the set, with the same outputs.
+func TestQueryShelleyUtxoByAddress_UnpinnedWithoutIndexWalksTheSet(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	ls, set, wallet, _ := unpinnedAddressFixture(t)
+	var scans, bodyReads atomic.Int32
+	ls.config.UtxoSet = liveScanCountingSet{
+		UtxoSetWriter: set,
+		scans:         &scans,
+		bodyReads:     &bodyReads,
+		notIndexed:    true,
+	}
+	t.Cleanup(func() { ls.config.UtxoSet = set })
+
+	require.ElementsMatch(
+		t,
+		[]uint64{1_000_000, 4_000_000},
+		utxoByAddressAmounts(t, ls, wallet, QueryPoint{}),
+	)
+	require.Equal(t, int32(1), scans.Load())
+	require.Zero(t, bodyReads.Load())
+}

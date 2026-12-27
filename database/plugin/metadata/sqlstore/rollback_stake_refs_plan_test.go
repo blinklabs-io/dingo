@@ -55,9 +55,9 @@ WITH RECURSIVE n(i) AS (
     SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < %d
 )
 INSERT INTO utxo
-    (tx_id, output_idx, credential_tag, staking_key,
+    (tx_id, output_idx, credential_tag, staking_key_id,
      added_slot, amount)
-SELECT i, 0, i %% 2, randomblob(28), 1, '1' FROM n`,
+SELECT i, 0, i %% 2, i, 1, '1' FROM n`,
 		importedUtxoRows))
 	exec(`INSERT INTO utxo_spend (utxo_id, spender_tx_id, slot)
 SELECT id, 1, 1 FROM utxo`)
@@ -148,7 +148,7 @@ func TestRollbackSpentStakeRefsQuerySearchesSpenderIndex(t *testing.T) {
 // lookup used before it named the spender index and moved DISTINCT into Go.
 func legacyDistinctSpentStakeRefsQuery(n int) string {
 	return `
-SELECT DISTINCT utxo.credential_tag, utxo.staking_key FROM utxo` +
+SELECT DISTINCT utxo.credential_tag, ` + utxoStakingKeyExpr + ` FROM utxo` +
 		utxoSpentJoin + `
 WHERE s.spender_tx_id IN (` + bindPlaceholders(n) + `)`
 }
@@ -188,10 +188,10 @@ func TestRollbackSpentStakeRefsMatchLegacyDistinct(t *testing.T) {
 	for i, row := range rows {
 		result, err := store.writeDB.Exec(
 			`INSERT INTO utxo
-    (tx_id, output_idx, credential_tag, staking_key, added_slot, amount)
+    (tx_id, output_idx, credential_tag, staking_key_id, added_slot, amount)
 VALUES (?, 0, ?, ?, 1, '1')`,
 			testutil.TransactionID(t, store.writeDB, []byte{byte(i)}),
-			row.tag, row.key,
+			row.tag, testutil.CredentialID(t, store.writeDB, row.key),
 		)
 		require.NoError(t, err)
 		if row.spender != nil {
@@ -263,10 +263,10 @@ func TestDeleteTransactionsAfterSlotRefreshesEachCredentialOnce(t *testing.T) {
 	for i, key := range [][]byte{keyA, keyA, keyB} {
 		result, err := store.writeDB.Exec(
 			`INSERT INTO utxo
-    (tx_id, output_idx, credential_tag, staking_key, added_slot, amount)
+    (tx_id, output_idx, credential_tag, staking_key_id, added_slot, amount)
 VALUES (?, 0, 0, ?, 1, '1')`,
 			testutil.TransactionID(t, store.writeDB, []byte{byte(i)}),
-			key,
+			testutil.CredentialID(t, store.writeDB, key),
 		)
 		require.NoError(t, err)
 		utxoID, err := result.LastInsertId()

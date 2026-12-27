@@ -492,15 +492,134 @@ func TestProviderScopesObjectsToDataDirNamespace(t *testing.T) {
 	dataDir := t.TempDir()
 	namespace := "0123456789abcdef0123456789abcdef"
 	require.NoError(t, blob.WriteNamespace(dataDir, namespace))
-	for _, configured := range []string{"configured", "configured/"} {
-		prefix, err := objectPrefix(configured, dataDir)
-		require.NoError(t, err)
-		require.Equal(
-			t,
-			"configured/.dingo-namespaces/"+namespace+"/",
-			prefix,
-		)
+	prefix, err := objectPrefix("configured/", dataDir)
+	require.NoError(t, err)
+	require.Equal(
+		t,
+		"configured/.dingo-namespaces/"+namespace+"/",
+		prefix,
+	)
+}
+
+func TestProviderRejectsConfiguredPrefixWithoutTrailingSlash(t *testing.T) {
+	t.Parallel()
+	namespaced := t.TempDir()
+	require.NoError(t, blob.WriteNamespace(
+		namespaced, "0123456789abcdef0123456789abcdef",
+	))
+	for name, dataDir := range map[string]string{
+		"without namespace": t.TempDir(),
+		"with namespace":    namespaced,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			_, err := objectPrefix("configured", dataDir)
+			require.ErrorContains(t, err, `must end in "/"`)
+			require.ErrorContains(t, err, "after renaming any objects")
+			require.ErrorContains(t, err, `"configured/"`)
+
+			prefix, err := objectPrefix("", dataDir)
+			require.NoError(t, err)
+			_, err = NewWithOptions(WithPrefix(prefix))
+			require.NoError(t, err)
+		})
 	}
+}
+
+// fakeStoreAt serves keys from a fake listing to a store whose prefix comes
+// through WithPrefix, as every construction path sets it.
+func fakeStoreAt(t *testing.T, prefix string, keys ...string) *BlobStoreS3 {
+	t.Helper()
+	fake := &fakeS3List{keys: keys}
+	sort.Strings(fake.keys)
+	srv := httptest.NewServer(http.HandlerFunc(fake.handler))
+	t.Cleanup(srv.Close)
+	base := storeOnFake(t, srv)
+	store, err := NewWithOptions(
+		WithBucket(base.bucket),
+		WithPrefix(prefix),
+	)
+	require.NoError(t, err)
+	store.client = base.client
+	return store
+}
+
+// requireOnlyKey asserts that forward iteration and the reverse key listing
+// both yield exactly want.
+func requireOnlyKey(t *testing.T, store *BlobStoreS3, want string) {
+	t.Helper()
+	txn := store.NewTransaction(false)
+	it := store.NewIterator(txn, types.BlobIteratorOptions{})
+	require.NotNil(t, it)
+	it.Rewind()
+	require.NoError(t, it.Err())
+	require.True(t, it.Valid())
+	require.Equal(t, []byte(want), it.Item().Key())
+	it.Next()
+	require.NoError(t, it.Err())
+	require.False(t, it.Valid())
+	it.Close()
+	require.NoError(t, txn.Rollback())
+
+	keys, err := store.listKeysToFile(types.BlobIteratorOptions{})
+	require.NoError(t, err)
+	t.Cleanup(func() { keys.Close() })
+	got, valid, err := keys.NextReverse()
+	require.NoError(t, err)
+	require.True(t, valid)
+	require.Equal(t, want, got)
+	_, valid, err = keys.NextReverse()
+	require.NoError(t, err)
+	require.False(t, valid)
+}
+
+func hexKey(key string) string { return hex.EncodeToString([]byte(key)) }
+
+func TestSegmentPrefixExcludesSiblingAndNestedObjects(t *testing.T) {
+	t.Parallel()
+	store := fakeStoreAt(t, "foo/",
+		"foo/"+hexKey("own-key"),
+		"foo/"+hexKey(immutableObjectPrefix+"own-chunk"),
+		"foo/nested/"+hexKey("nested"),
+		"fooab/not-hex",
+		"fooab/"+hexKey("sibling"),
+		"fooab/"+hexKey(immutableObjectPrefix+"sibling-chunk"),
+		"fooab"+hexKey("flat-sibling"),
+		"foo"+hexKey(immutableObjectPrefix+"flat-chunk"),
+	)
+	requireOnlyKey(t, store, "own-key")
+
+	files, err := store.ListImmutableFiles(context.Background())
+	require.NoError(t, err)
+	require.Equal(
+		t,
+		[]blob.ImmutableObject{{Name: "own-chunk", Size: 1}},
+		files,
+	)
+}
+
+func TestListingsSkipNonCanonicalHexObjectNames(t *testing.T) {
+	t.Parallel()
+	upperKey := strings.ToUpper(hexKey("upper-key"))
+	upperChunk := hexKey(immutableObjectPrefix) +
+		strings.ToUpper(hexKey("upper-chunk"))
+	require.NotEqual(t, hexKey("upper-key"), upperKey)
+	store := fakeStoreAt(t, "foo/",
+		"foo/"+hexKey("own-key"),
+		"foo/"+hexKey(immutableObjectPrefix+"own-chunk"),
+		"foo/"+upperKey,
+		"foo/"+upperChunk,
+		"foo/"+hexKey("odd")+"0",
+	)
+	requireOnlyKey(t, store, "own-key")
+
+	files, err := store.ListImmutableFiles(context.Background())
+	require.NoError(t, err)
+	require.Equal(
+		t,
+		[]blob.ImmutableObject{{Name: "own-chunk", Size: 1}},
+		files,
+	)
 }
 
 func TestLegacyPrefixExcludesNamespacedObjectsFromIterators(t *testing.T) {
@@ -874,4 +993,14 @@ func TestTombstoneBlockRetainsMetadata(t *testing.T) {
 	_, metadata, err := store.GetBlock(txn, slot, hash)
 	require.ErrorIs(t, err, types.ErrHistoryExpired)
 	require.Equal(t, uint64(7), metadata.ID)
+}
+
+func TestStoreKeyRejectsEmptyKeyAfterPrefix(t *testing.T) {
+	t.Parallel()
+	store := &BlobStoreS3{prefix: "foo/"}
+	_, ok := store.storeKey("foo/")
+	require.False(t, ok)
+	key, ok := store.storeKey("foo/" + hex.EncodeToString([]byte("k")))
+	require.True(t, ok)
+	require.Equal(t, "k", key)
 }

@@ -1905,6 +1905,42 @@ func TestValidateDatabaseLifecycleSnapshotMaxCommitPause(t *testing.T) {
 	assert.NoError(t, cfg.validate(cfg.RunMode, minUnprivilegedPort))
 }
 
+// An interrupted live restore swap leaves the old database at
+// <databasePath>.pre-restore and no databasePath, and recovery rolls back only
+// while databasePath is absent. Validation runs before recovery, so it must
+// not create a snapshotDir inside databasePath while that backup exists.
+func TestValidateSnapshotDirInsideDatabasePathWaitsForSwapRecovery(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	for name, interrupted := range map[string]bool{
+		"no interrupted swap creates the directory":   false,
+		"interrupted swap leaves databasePath absent": true,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			dbPath := filepath.Join(root, "db")
+			if interrupted {
+				require.NoError(t, os.Mkdir(dbPath+".pre-restore", 0o700))
+			}
+			cfg := validTestConfig()
+			cfg.DatabasePath = dbPath
+			cfg.DatabaseLifecycle.SnapshotEnabled = true
+			cfg.DatabaseLifecycle.SnapshotDir = filepath.Join(dbPath, "snapshots")
+			require.NoError(t, cfg.validate(cfg.RunMode, minUnprivilegedPort))
+
+			_, err := os.Lstat(dbPath)
+			if interrupted {
+				require.True(t, os.IsNotExist(err), "validation recreated databasePath")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
 // TestValidateDatabaseLifecycleSnapshotDirWritability guards against a raw
 // filesystem permission error surfacing deep inside a snapshot attempt
 // instead of a clean, actionable one at startup -- the failure mode for a

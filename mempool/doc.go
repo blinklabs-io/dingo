@@ -37,10 +37,11 @@
 // rule: a transaction none of whose spending inputs is in the pool's UTxO
 // view (the ledger's, less the inputs pending transactions spend, plus the
 // outputs they create) is rejected with that check's failure alone, as the
-// reference node reports it, rather than with the UTxO rules' failures. The
-// rule's other check, which rejects votes by unelected committee members
-// below protocol version 11, is not applied. Revalidation of pooled
-// transactions applies the UTxO rules alone.
+// reference node reports it, rather than with the UTxO rules' failures. Below
+// protocol version 11 the rule also rejects a vote by a committee hot
+// credential that no elected member authorizes before the transaction; block
+// validation accepts such a vote. Revalidation of pooled transactions and
+// selection for a block apply this vote check with the ledger rules.
 //
 // Admission also records what a transaction counts against a block besides
 // its bytes, as the reference mempool measures it: the execution units its
@@ -62,6 +63,33 @@
 // invalidates leaves the pool (with a remove event) without waiting for the
 // failure cooldown. A validator without it, and any other revalidation
 // failure, waits out the cooldown, during which chain updates do not rebuild.
+// A rebuild that commits before the ledger has applied the latest update is
+// retried the same way while the pool holds transactions.
+//
+// If the ledger moves during admission, an API submission (WithAPISubmission)
+// waits for a new state when the validator is a TxValidationSettledProvider.
+// The five-second retry limit starts with the first validation, not while
+// the submission waits for a slot. Work in progress can finish, but no new
+// attempt starts after the limit. Peer and local submissions do not wait
+// for a ledger publication.
+//
+// # Snapshots
+//
+// SnapshotTransactions and SnapshotHashes report the pool together with the
+// applied ledger tip it was judged against, as LocalTxMonitor serves it. A
+// chain update evicts the transactions its block confirmed at once, before the
+// ledger applies the block; the snapshot from before the eviction is reported
+// until a rebuild judges the pool against a ledger whose tip is the point of
+// the latest update the pool has seen: a ledger past it may have switched to
+// a fork without the confirming block, whose rollback the pool has yet to
+// see. The reference mempool syncs with a new ledger state in one step, so
+// the tip moves and the confirmed and invalidated transactions leave the
+// snapshot in one change. An admission into a pool judged against an older
+// tip than the ledger's applied one judges the pool again first, so every
+// listed transaction was judged against the snapshot's tip. An empty pool
+// reports the ledger's applied tip, and a validator that also implements
+// TxValidationSettledProvider lets the pool signal each tip the ledger
+// publishes as a snapshot change.
 //
 // # Eviction and watermarks
 //

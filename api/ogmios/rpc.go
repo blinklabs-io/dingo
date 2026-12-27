@@ -24,7 +24,9 @@ import (
 )
 
 // A session owns the handlers and any protocol state they close over. A
-// WebSocket uses one session for its lifetime. Each HTTP POST gets a new one.
+// WebSocket uses one session for its lifetime. Each HTTP POST gets a new one,
+// released with the response, so a stateful method over HTTP answers as on a
+// fresh connection: Ogmios serves them the same way.
 type session struct {
 	methods map[string]rpcMethod
 	// protocols names the mini-protocol of each method that has one. A
@@ -38,19 +40,9 @@ type session struct {
 	// admitted this way has been answered.
 	admit    func(method string) *rpcError
 	finished func(method string)
-	// websocketOnly names the methods that keep state between requests. An
-	// HTTP POST ends its session with the response, so these are not served
-	// over HTTP rather than reporting state the next request would not find.
-	websocketOnly []string
-}
-
-// forHTTP removes the methods that need a connection to keep their state.
-func (s session) forHTTP() session {
-	for _, name := range s.websocketOnly {
-		delete(s.methods, name)
-		delete(s.protocols, name)
-	}
-	return s
+	// unrouted, when set, counts a request that names no method the session
+	// serves or whose envelope or params do not decode.
+	unrouted func()
 }
 
 // requestMethod returns the method a request names, or "" for a malformed
@@ -69,10 +61,13 @@ func requestMethod(body []byte) string {
 }
 
 // wellFormed reports whether body is a request dispatch would run: it names a
-// known method and carries a valid envelope.
+// known method and carries a valid envelope. It refuses what dispatch refuses
+// before routing; json.Unmarshal alone would accept invalid UTF-8 by
+// substituting U+FFFD.
 func (s session) wellFormed(body []byte) bool {
 	var fields map[string]json.RawMessage
-	if json.Unmarshal(body, &fields) != nil || fields == nil {
+	if !utf8.Valid(body) || json.Unmarshal(body, &fields) != nil ||
+		fields == nil {
 		return false
 	}
 	_, fault := s.resolve(fields)
@@ -130,6 +125,7 @@ func (s session) dispatch(ctx context.Context, body []byte) ([]byte, bool) {
 	if !utf8.Valid(body) || json.Unmarshal(body, &fields) != nil ||
 		fields == nil {
 		reply.Error = invalidRequest("must be a well-formed JSON object")
+		s.countUnrouted()
 		return encodeResponse(reply, id)
 	}
 	if value, ok := fields["id"]; ok {
@@ -139,6 +135,7 @@ func (s session) dispatch(ctx context.Context, body []byte) ([]byte, bool) {
 	method, fault := s.resolve(fields)
 	if fault != nil {
 		reply.Error = fault
+		s.countUnrouted()
 		return encodeResponse(reply, id)
 	}
 	span.SetName("ogmios " + method)
@@ -148,6 +145,7 @@ func (s session) dispatch(ctx context.Context, body []byte) ([]byte, bool) {
 	if fault != nil {
 		if fault.unmatched {
 			reply.Method = ""
+			s.countUnrouted()
 		}
 		reply.Error = fault
 		return encodeResponse(reply, id)
@@ -157,6 +155,12 @@ func (s session) dispatch(ctx context.Context, body []byte) ([]byte, bool) {
 	}
 	reply.Result = result
 	return encodeResponse(reply, id)
+}
+
+func (s session) countUnrouted() {
+	if s.unrouted != nil {
+		s.unrouted()
+	}
 }
 
 func (s session) resolve(

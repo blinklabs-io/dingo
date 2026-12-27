@@ -96,10 +96,21 @@ configure_leios_dijkstra() {
         pool_hash="$(cardano-cli latest stake-pool id \
             --cold-verification-key-file "/configs/${pool_id}/keys/cold.vkey" \
             --output-hex)"
+        # Dingo reads leiosKey (base64); cardano-node reads blsKey (hex).
+        local bls_pub bls_pop
+        bls_pub="$(jq -r ".[${index}].registration.publicKey" /leios-credentials.json \
+            | base64 -d | od -An -v -tx1 | tr -d ' \n')"
+        bls_pop="$(jq -r ".[${index}].registration.possessionProof" /leios-credentials.json \
+            | base64 -d | od -An -v -tx1 | tr -d ' \n')"
         jq --arg pool_hash "${pool_hash}" --argjson leios_key \
             "$(jq ".[${index}].registration" /leios-credentials.json)" \
+            --arg bls_pub "${bls_pub}" --arg bls_pop "${bls_pop}" \
             'if (.staking.pools | has($pool_hash)) then
                 .staking.pools[$pool_hash].leiosKey = $leios_key
+                | .staking.pools[$pool_hash].blsKey = {
+                    blsPubKey: $bls_pub,
+                    blsPossessionProof: $bls_pop
+                }
             else
                 error("generated pool is missing from Shelley genesis")
             end' \
@@ -137,6 +148,10 @@ configure_leios_dijkstra() {
         | .LeiosAdaptiveEndorsements = {"Enabled": true}' \
         "${configs_dir}/config.json" \
         | write_file "${configs_dir}/config.json"
+    # The reference cardano-node rejects the empty Dijkstra genesis hash that
+    # Dingo accepts, so it reads a copy of the config without the key.
+    jq 'del(.DijkstraGenesisHash)' "${configs_dir}/config.json" \
+        | write_file "${configs_dir}/config-reference.json"
 }
 
 configure_byron_delegation() {

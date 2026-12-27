@@ -23,6 +23,7 @@ import (
 	"log/slog"
 	"math"
 	"math/big"
+	"net"
 	"net/http"
 	"slices"
 	"strconv"
@@ -294,7 +295,16 @@ type Node struct {
 	// tick only needs to know whether a REBUILD is in flight -- not
 	// whether an unrelated, non-rebuilding Snapshot happens to be
 	// running, which this mutex would otherwise make indistinguishable.
-	liveLifecycleMu sync.Mutex
+	// Code that only uses these components holds it for reading, through
+	// TryRLock. Refusal then always means a lifecycle operation. With an
+	// exclusive lock two users refuse each other, and each reads that as an
+	// operation in progress and drops its work.
+	liveLifecycleMu sync.RWMutex
+	// activeConnectionMu serializes the chain-switch and selected-to-none
+	// handlers. Each rechecks the chain selector before it changes the active
+	// connection, so a switch that lands between the recheck and the clear of
+	// the other handler would be erased.
+	activeConnectionMu sync.Mutex
 	// ingestHold carries the network ingest hold across chainsync state
 	// rebuilds. Created by networkIngestHold.
 	ingestHoldOnce sync.Once
@@ -758,7 +768,7 @@ func effectiveBarkHost(configuredHost string, lifecycleEnabled bool) string {
 // the live restore path rebuilds from that copy, so the settings cannot differ
 // between the two.
 func (n *Node) newOuroborosConfig(
-	enableLeiosNetworking bool,
+	leiosUnconditional bool,
 	leiosTxFetchTailBudget time.Duration,
 	keepAliveTimeout time.Duration,
 ) ouroborosPkg.OuroborosConfig {
@@ -784,7 +794,8 @@ func (n *Node) newOuroborosConfig(
 		IntersectPoints:                n.config.intersectPoints,
 		PromRegistry:                   n.retainedComponentPromRegistry(),
 		ChainsyncBlockTimeout:          n.config.chainsyncStallTimeout,
-		EnableLeios:                    enableLeiosNetworking,
+		EnableLeios:                    true,
+		LeiosFollowsChain:              !leiosUnconditional,
 		LeiosPersistenceRetentionSlots: n.config.leiosPersistenceRetentionSlots,
 		// Bounds how long a LocalStateQuery session holds one ledger snapshot.
 		LocalStateQueryViewMaxLifetime: n.config.LocalStateQueryViewMaxLifetimeDuration(),
@@ -801,7 +812,7 @@ func (n *Node) newOuroborosConfig(
 		// connection, so the fetch is gated on the txs offer, not the block
 		// offer. Best-effort: a fetch failure never tears down the shared
 		// connection.
-		EnableLeiosTxFetch:                   enableLeiosNetworking,
+		EnableLeiosTxFetch:                   true,
 		LeiosTxFetchTailBudget:               leiosTxFetchTailBudget,
 		ChainsyncIngressEligible:             n.isChainsyncIngressEligible,
 		ChainsyncHasBestPeer:                 n.chainsyncHasBestPeer,
@@ -1261,24 +1272,15 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 	n.chainsyncIngressEligibilityCache = make(
 		map[ouroboros.ConnectionId]bool,
 	)
-	// The Dijkstra ledger era and the Leios node-to-node mini-protocols are
-	// both enabled on the Leios testnet (and via explicit opt-in). The Leios
-	// protocols dingo offers beyond what the prototype relays serve — the
-	// standalone leios-votes protocol and leios-fetch BlockTxsRequest — are
-	// gated off for the prototype network below, since initiating them resets
-	// the connection. See Config.leiosRuntimeEnabled /
-	// experimentalLeiosNetworkingEnabled.
-	enableLeiosRuntime := n.config.leiosRuntimeEnabled()
-	enableLeiosNetworking := n.config.experimentalLeiosNetworkingEnabled()
+	leiosUnconditional := n.config.leiosNetworkingUnconditional()
 	// Initialize Ouroboros
 	// The endorser-block tx fetch keeps re-requesting an EB's still-diffusing
 	// tail for up to the Leios diffusion window before giving up (the relay
 	// diffuses an EB's transactions over several seconds, so the last partial
 	// window lags). Derived from the pipeline timing (DiffuseWindowSlots) and
-	// the Shelley slot length; zero disables the retry (e.g. networking off or
-	// unknown slot length).
+	// the Shelley slot length; zero disables the retry (unknown slot length).
 	var leiosTxFetchTailBudget time.Duration
-	if enableLeiosNetworking && n.config.cardanoNodeConfig != nil {
+	if n.config.cardanoNodeConfig != nil {
 		if sg := n.config.cardanoNodeConfig.ShelleyGenesis(); sg != nil {
 			if secs, _ := sg.SlotLength.Float64(); secs > 0 {
 				leiosTxFetchTailBudget = time.Duration(
@@ -1595,33 +1597,24 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 		)
 	}
 	started = append(started, func() { _ = n.dbLifecycleMgr.Stop() })
-	// Initialize Leios vote manager (experimental)
-	if enableLeiosRuntime {
-		//nolint:contextcheck // n.ctx is the node's lifecycle context
-		if err := n.initLeiosVoteManager(n.ctx); err != nil {
-			return fmt.Errorf(
-				"failed to initialize leios vote manager: %w",
-				err,
-			)
-		}
-		started = append(started, func() { _ = n.leiosVoteManager.Stop() })
-		// Initialize the Leios pipeline manager after the vote manager so
-		// it stops first (LIFO cleanup): it consumes the vote manager's
-		// EbQuorumEvent.
-		//nolint:contextcheck // n.ctx is the node's lifecycle context
-		if err := n.initLeiosPipelineManager(n.ctx); err != nil {
-			return fmt.Errorf(
-				"failed to initialize leios pipeline manager: %w",
-				err,
-			)
-		}
-		started = append(started, func() { _ = n.leiosPipelineManager.Stop() })
-	} else if n.config.leiosVoteSigningKeyFile != "" {
-		n.config.logger.Warn(
-			"leios vote signing key configured without leios mode; voting disabled",
-			"component", "node",
+	// The Leios managers verify certificates and track endorser blocks once
+	// the chain reaches Dijkstra, which any network may do while running.
+	//nolint:contextcheck // n.ctx is the node's lifecycle context
+	if err := n.initLeiosVoteManager(n.ctx); err != nil {
+		return fmt.Errorf("failed to initialize leios vote manager: %w", err)
+	}
+	started = append(started, func() { _ = n.leiosVoteManager.Stop() })
+	// Initialize the Leios pipeline manager after the vote manager so it
+	// stops first (LIFO cleanup): it consumes the vote manager's
+	// EbQuorumEvent.
+	//nolint:contextcheck // n.ctx is the node's lifecycle context
+	if err := n.initLeiosPipelineManager(n.ctx); err != nil {
+		return fmt.Errorf(
+			"failed to initialize leios pipeline manager: %w",
+			err,
 		)
 	}
+	started = append(started, func() { _ = n.leiosPipelineManager.Stop() })
 	// Resolve mempool only after ledger dependencies are available.
 	mempoolSelection := n.config.pluginSelections[plugin.CapabilityMempool]
 	n.mempool, err = plugin.Resolve[mempool.Service](
@@ -1735,20 +1728,18 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 	// The adaptive endorsement controller reads the chain selector's Genesis
 	// state, so it starts once the selector exists. It stops before the vote
 	// manager it queries.
-	if enableLeiosRuntime {
-		//nolint:contextcheck // n.ctx is the node's lifecycle context
-		if err := n.initLeiosAdaptiveEndorsements(n.ctx); err != nil {
-			return fmt.Errorf(
-				"failed to initialize leios adaptive endorsements: %w",
-				err,
-			)
-		}
-		started = append(started, func() {
-			if n.leiosAdaptiveEb != nil {
-				_ = n.leiosAdaptiveEb.Stop()
-			}
-		})
+	//nolint:contextcheck // n.ctx is the node's lifecycle context
+	if err := n.initLeiosAdaptiveEndorsements(n.ctx); err != nil {
+		return fmt.Errorf(
+			"failed to initialize leios adaptive endorsements: %w",
+			err,
+		)
 	}
+	started = append(started, func() {
+		if n.leiosAdaptiveEb != nil {
+			_ = n.leiosAdaptiveEb.Stop()
+		}
+	})
 	// Configure connection manager. The listener configs and outbound
 	// connection options come from ouroboros, which does not exist yet
 	// because it needs this ConnectionManager — so they are supplied as
@@ -1781,7 +1772,7 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 		return err
 	}
 	n.ouroborosConfig = n.newOuroborosConfig(
-		enableLeiosNetworking,
+		leiosUnconditional,
 		leiosTxFetchTailBudget,
 		keepAliveTimeout,
 	)
@@ -2623,17 +2614,21 @@ func (n *Node) subscribeLedgerConnectionRecycleTranslation() {
 			if !ok {
 				return
 			}
+			recycle := event.NewEvent(
+				connmanager.ConnectionRecycleRequestedEventType,
+				connmanager.ConnectionRecycleRequestedEvent{
+					ConnectionId: e.ConnectionId,
+					Reason:       e.Reason,
+					// ConnKey is intentionally omitted:
+					// HandleConnectionRecycleRequestedEvent never reads it.
+				},
+			)
+			// The request dates from the ledger's event, not this hop: the
+			// connection may have been replaced in between.
+			recycle.Sequence = evt.Sequence
 			n.eventBus.Publish(
 				connmanager.ConnectionRecycleRequestedEventType,
-				event.NewEvent(
-					connmanager.ConnectionRecycleRequestedEventType,
-					connmanager.ConnectionRecycleRequestedEvent{
-						ConnectionId: e.ConnectionId,
-						Reason:       e.Reason,
-						// ConnKey is intentionally omitted: HandleConnectionRecycleRequestedEvent
-						// closes the connection by ConnectionId alone and never reads ConnKey.
-					},
-				),
+				recycle,
 			)
 		},
 	)
@@ -2836,6 +2831,12 @@ func (n *Node) peerCorroborationIdentityByConnId(
 		return ""
 	}
 	return n.peerGov.CorroborationIdentityByConnId(connId)
+}
+
+func (n *Node) isLocalRootAddr(addr net.Addr) bool {
+	n.peerGovMu.RLock()
+	defer n.peerGovMu.RUnlock()
+	return n.peerGov != nil && n.peerGov.IsLocalRootAddr(addr)
 }
 
 func (n *Node) isConfiguredRootConnection(

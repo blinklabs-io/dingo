@@ -17,6 +17,8 @@ package node
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -33,6 +35,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/immutable"
 	datatypes "github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/internal/fsyncdir"
+	"github.com/blinklabs-io/dingo/internal/privatefile"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 )
 
@@ -52,11 +55,14 @@ var chunkFileExts = [...]string{".chunk", ".primary", ".secondary"}
 
 // AdoptChunksConfig configures AdoptImmutableChunks.
 type AdoptChunksConfig struct {
-	// SourceDir holds certified chunk trios and, for local storage, archives.
-	SourceDir string
+	// Source is an open handle on the directory holding certified chunk trios
+	// and, for local storage, archives. Every source file is read, moved and
+	// removed through it, so whatever takes the directory's name later is not
+	// touched.
+	Source *os.Root
 	// Digests is the certified SHA-256 of every file by name ("00000.chunk").
 	// Only chunks whose three files are all certified are adopted; anything
-	// else in SourceDir, such as a partial chunk that was never certified, is
+	// else in Source, such as a partial chunk that was never certified, is
 	// left alone.
 	Digests map[string]string
 	// OnChunkCommitted, when set, is called once every block of a group of
@@ -75,6 +81,11 @@ type AdoptChunksConfig struct {
 // files against the certified digests, advances the recorded tip and commits
 // the chunk's index entries, markers and UTxO offsets. The chunk files are in
 // place and durable before any marker that names them exists.
+//
+// A source file another user can rewrite is not moved: it is copied into a new
+// file in the ImmutableDB directory, and the copy is checked against the
+// certified digests before any file of its group is put in place. All such
+// files are checked once before anything is changed.
 //
 // It resumes: a chunk that is already in the ImmutableDB directory is verified
 // rather than moved again, a chain that stops inside a chunk continues from
@@ -171,10 +182,15 @@ func AdoptImmutableChunks(
 			chunkCommitted(db, c, st))) {
 			// Committed by an earlier run; only a duplicate left behind by a
 			// copy that was interrupted before its source was removed remains.
-			removeChunkFiles(cfg.SourceDir, num)
+			removeChunkFiles(cfg.Source, num)
 			continue
 		}
 		pending = append(pending, num)
+	}
+	if err := verifySharedSources(
+		ctx, cfg, destRoot, pending, !db.ImmutableChunksPublished(),
+	); err != nil {
+		return nil, err
 	}
 	for len(pending) > 0 {
 		if err := ctx.Err(); err != nil {
@@ -183,6 +199,19 @@ func AdoptImmutableChunks(
 		group := pending[:min(len(pending), adoptGroupChunks)]
 		files := make(map[uint64][]string, len(group))
 		pending = pending[len(group):]
+		for _, num := range group {
+			names, err := adoptionChunkNames(
+				cfg.Source, destRoot, num, !db.ImmutableChunksPublished(),
+			)
+			if err != nil {
+				return nil, err
+			}
+			files[num] = names
+		}
+		staged, err := stageSharedChunkFiles(cfg, destRoot, group, files)
+		if err != nil {
+			return nil, err
+		}
 		// Record the group before any file moves: from the first rename until
 		// a durable tip covers a chunk, reconciliation would read its files
 		// as bytes past the recorded tip and cut them. The tip is a blob-store
@@ -192,14 +221,9 @@ func AdoptImmutableChunks(
 			return nil, err
 		}
 		for _, num := range group {
-			names, err := adoptionChunkNames(
-				cfg.SourceDir, destDir, num, !db.ImmutableChunksPublished(),
-			)
-			if err != nil {
-				return nil, err
-			}
+			names := files[num]
 			if err := moveChunkFilesIn(
-				cfg.SourceDir, destDir, names,
+				cfg.Source, destRoot, names, staged,
 			); err != nil {
 				return nil, err
 			}
@@ -243,7 +267,7 @@ func AdoptImmutableChunks(
 				// record but no tip covers them. Return them to the source
 				// so the failed chunk is undone exactly as it would be alone.
 				if rerr := moveChunksBack(
-					cfg.SourceDir, destDir, group[i+1:], files,
+					cfg.Source, destRoot, group[i+1:], files,
 				); rerr != nil {
 					return nil, errors.Join(err, rerr)
 				}
@@ -255,7 +279,7 @@ func AdoptImmutableChunks(
 				); ferr != nil {
 					return nil, errors.Join(err, ferr)
 				}
-				return nil, discardAdoptedChunk(db, destDir, num, geom, err)
+				return nil, discardAdoptedChunk(db, destRoot, num, geom, err)
 			}
 			blocksCopied += n
 			adopted = true
@@ -496,17 +520,17 @@ func chunkFileName(num uint64, ext string) string {
 	return immutable.ChunkName(num) + ext
 }
 
-func removeChunkFiles(dir string, num uint64) {
+func removeChunkFiles(dir *os.Root, num uint64) {
 	for _, ext := range chunkFileExts {
-		_ = os.Remove(filepath.Join(dir, chunkFileName(num, ext)))
+		_ = dir.Remove(chunkFileName(num, ext))
 	}
-	_ = os.Remove(filepath.Join(dir, immutable.ArchiveName(num)))
+	_ = dir.Remove(immutable.ArchiveName(num))
 }
 
 // Seams a test swaps to observe or force the order of durability steps.
 // A test that swaps one is not t.Parallel.
 var (
-	renameFile = os.Rename
+	renameFile = renameBetween
 	syncDir    = fsyncdir.Sync
 )
 
@@ -521,61 +545,257 @@ func syncAdoptedTip(db *database.Database) error {
 	return store.Sync()
 }
 
-// moveChunkFile renames src to dst, copying through a temporary name when the
-// two are on different file systems so dst never appears partly written. A
-// copy makes dst's data and its directory entry durable before src is
-// removed, so a crash at any point leaves at least one durable copy.
-func moveChunkFile(src, dst string) error {
-	err := renameFile(src, dst)
+// moveChunkFile renames name from src to dst, copying through a temporary name
+// when the two are on different file systems so it never appears partly
+// written. A copy makes the data and its directory entry durable before the
+// source is removed, so a crash at any point leaves at least one durable copy.
+func moveChunkFile(src, dst *os.Root, name string) error {
+	err := renameFile(src, dst, name)
 	if err == nil || !errors.Is(err, syscall.EXDEV) {
 		return err
 	}
-	if err := copyChunkFile(src, dst); err != nil {
+	if err := copyChunkFile(src, dst, name, name+".tmp"); err != nil {
 		return err
 	}
-	if err := syncDir(filepath.Dir(dst)); err != nil {
+	if err := dst.Rename(name+".tmp", name); err != nil {
+		_ = dst.Remove(name + ".tmp")
 		return err
 	}
-	return os.Remove(src)
+	if err := syncDir(dst.Name()); err != nil {
+		return err
+	}
+	return src.Remove(name)
 }
 
-// copyChunkFile copies src to dst through a temporary name. It closes src
-// before returning, since Windows refuses to remove a file a handle still
-// holds open.
-func copyChunkFile(src, dst string) error {
-	in, err := os.Open(src)
+// openChunkSource opens name in src, refusing anything but the regular file
+// that name denotes: a symlink would make the adoption read some other file.
+func openChunkSource(src *os.Root, name string) (*os.File, error) {
+	named, err := src.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !named.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", name)
+	}
+	f, err := src.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	opened, err := f.Stat()
+	if err == nil && !os.SameFile(named, opened) {
+		err = fmt.Errorf("%s was replaced while being opened", name)
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+// copyChunkFile copies name from src into a new, synced file called tmp in
+// dst. It closes the source before returning, since Windows refuses to remove a
+// file a handle still holds open.
+func copyChunkFile(src, dst *os.Root, name, tmp string) error {
+	in, err := openChunkSource(src, name)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	tmp := dst + ".tmp"
-	out, err := os.OpenFile(
-		tmp,
-		os.O_WRONLY|os.O_CREATE|os.O_TRUNC,
-		0o644,
-	) // #nosec G302
+	// Removed rather than truncated, so the copy is never written into a
+	// file something else still holds open.
+	if err := dst.Remove(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	out, err := dst.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644) // #nosec G302
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(out, in); err != nil {
-		_ = out.Close()
-		_ = os.Remove(tmp)
+	_, err = io.Copy(out, in)
+	if err == nil {
+		err = out.Sync()
+	}
+	if err = errors.Join(err, out.Close()); err != nil {
+		_ = dst.Remove(tmp)
+	}
+	return err
+}
+
+// sharedSource reports whether another user can rewrite the file at name in
+// src, or replace it through the directory.
+func sharedSource(src *os.Root, name string) (bool, error) {
+	dirInfo, err := src.Stat(".")
+	if err != nil {
+		return false, err
+	}
+	info, err := src.Lstat(name)
+	if err != nil {
+		return false, err
+	}
+	return !privatefile.Exclusive(dirInfo) || !privatefile.Exclusive(info), nil
+}
+
+// sharedChunkNames returns the names among a chunk's files that still have to
+// come from the source and that another user can rewrite. A source entry that
+// is not a regular file is refused.
+func sharedChunkNames(src, dst *os.Root, names []string) ([]string, error) {
+	var shared []string
+	for _, name := range names {
+		if _, err := dst.Lstat(name); err == nil {
+			continue
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+		info, err := src.Lstat(name)
+		if errors.Is(err, fs.ErrNotExist) {
+			// In a directory only this user can write the move reports it,
+			// leaving an interrupted adoption to resume.
+			dirInfo, serr := src.Stat(".")
+			if serr != nil {
+				return nil, serr
+			}
+			if privatefile.Exclusive(dirInfo) {
+				continue
+			}
+			return nil, missingChunkFile(src, dst, name, err)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("%s is not a regular file", name)
+		}
+		isShared, err := sharedSource(src, name)
+		if err != nil {
+			return nil, err
+		}
+		if isShared {
+			shared = append(shared, name)
+		}
+	}
+	return shared, nil
+}
+
+func missingChunkFile(src, dst *os.Root, name string, err error) error {
+	if errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf(
+			"certified chunk file %s is missing from %s and %s: %w",
+			name, src.Name(), dst.Name(), err,
+		)
+	}
+	return err
+}
+
+// verifyChunkCopy checks the file called file in dir, holding what will be
+// name, against the certified digests. An archive is checked member by member.
+func verifyChunkCopy(
+	dir *os.Root,
+	file, name string,
+	num uint64,
+	digests map[string]string,
+) error {
+	f, err := openChunkSource(dir, file)
+	if err != nil {
 		return err
 	}
-	if err := out.Sync(); err != nil {
-		_ = out.Close()
-		_ = os.Remove(tmp)
-		return err
+	defer f.Close()
+	check := func(member string, r io.Reader) error {
+		h := sha256.New()
+		if _, err := io.Copy(h, r); err != nil {
+			return fmt.Errorf("hashing %s: %w", member, err)
+		}
+		if got := hex.EncodeToString(h.Sum(nil)); got != digests[member] {
+			return fmt.Errorf("%w: %s computed %s, certified %s",
+				immutable.ErrDigestMismatch, member, got, digests[member])
+		}
+		return nil
 	}
-	if err := out.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return err
+	if name != immutable.ArchiveName(num) {
+		return check(name, f)
 	}
-	if err := os.Rename(tmp, dst); err != nil {
-		_ = os.Remove(tmp)
-		return err
+	chunk, primary, secondary, err := immutable.ReadChunkArchive(f, num)
+	if err != nil {
+		return fmt.Errorf("reading %s: %w", name, err)
+	}
+	for i, data := range [][]byte{chunk, primary, secondary} {
+		if err := check(
+			chunkFileName(num, chunkFileExts[i]), bytes.NewReader(data),
+		); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+// verifySharedSources checks every source file another user can rewrite before
+// the adoption changes anything. Files only this user can write were verified
+// when they were downloaded and are checked again as they are adopted.
+func verifySharedSources(
+	ctx context.Context,
+	cfg AdoptChunksConfig,
+	dst *os.Root,
+	nums []uint64,
+	local bool,
+) error {
+	for _, num := range nums {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		names, err := adoptionChunkNames(cfg.Source, dst, num, local)
+		if err != nil {
+			return err
+		}
+		shared, err := sharedChunkNames(cfg.Source, dst, names)
+		if err != nil {
+			return err
+		}
+		for _, name := range shared {
+			if err := verifyChunkCopy(
+				cfg.Source, name, name, num, cfg.Digests,
+			); err != nil {
+				return fmt.Errorf("verifying chunk %d: %w", num, err)
+			}
+		}
+	}
+	return nil
+}
+
+// stageSharedChunkFiles copies a group's rewritable source files into
+// temporary files in dst and verifies those copies, which no other user can
+// change. It returns the names staged, and leaves none behind on error.
+func stageSharedChunkFiles(
+	cfg AdoptChunksConfig,
+	dst *os.Root,
+	group []uint64,
+	files map[uint64][]string,
+) (staged map[string]bool, err error) {
+	staged = map[string]bool{}
+	defer func() {
+		if err != nil {
+			for name := range staged {
+				_ = dst.Remove(name + ".tmp")
+			}
+		}
+	}()
+	for _, num := range group {
+		shared, err := sharedChunkNames(cfg.Source, dst, files[num])
+		if err != nil {
+			return staged, err
+		}
+		for _, name := range shared {
+			if err := copyChunkFile(
+				cfg.Source, dst, name, name+".tmp",
+			); err != nil {
+				return staged, fmt.Errorf("copying %s: %w", name, err)
+			}
+			staged[name] = true
+			if err := verifyChunkCopy(
+				dst, name+".tmp", name, num, cfg.Digests,
+			); err != nil {
+				return staged, fmt.Errorf("verifying chunk %d: %w", num, err)
+			}
+		}
+	}
+	return staged, nil
 }
 
 // adoptGroupChunks bounds how many chunks share one adopt record, one
@@ -627,7 +847,7 @@ func adoptGroupChunk(
 // store is synced, making that tip durable, the adopt record is cleared.
 func discardAdoptedChunk(
 	db *database.Database,
-	destDir string,
+	dest *os.Root,
 	num uint64,
 	geom immutable.Geometry,
 	err error,
@@ -651,7 +871,7 @@ func discardAdoptedChunk(
 		errors.Is(err, immutable.ErrStoreCorrupt) {
 		// Files that are not the certified ones are not worth keeping for
 		// a later run to resume with.
-		removeChunkFiles(destDir, num)
+		removeChunkFiles(dest, num)
 		if cerr := db.ClearImmutableAdopt(); cerr != nil {
 			return cerr
 		}
@@ -663,20 +883,20 @@ func discardAdoptedChunk(
 // Plain files are moved chunk-first, so a destination .chunk can also
 // represent an interrupted move that still needs its two indexes.
 func adoptionChunkNames(
-	srcDir, destDir string,
+	src, dst *os.Root,
 	num uint64,
 	local bool,
 ) ([]string, error) {
 	if local {
 		archive := immutable.ArchiveName(num)
 		chunk := chunkFileName(num, ".chunk")
-		for _, dir := range []string{destDir, srcDir} {
-			if _, err := os.Lstat(filepath.Join(dir, chunk)); err == nil {
+		for _, dir := range []*os.Root{dst, src} {
+			if _, err := dir.Lstat(chunk); err == nil {
 				break
 			} else if !errors.Is(err, fs.ErrNotExist) {
 				return nil, err
 			}
-			if _, err := os.Lstat(filepath.Join(dir, archive)); err == nil {
+			if _, err := dir.Lstat(archive); err == nil {
 				return []string{archive}, nil
 			} else if !errors.Is(err, fs.ErrNotExist) {
 				return nil, err
@@ -694,26 +914,29 @@ func plainChunkNames(num uint64) []string {
 	return names
 }
 
-// moveChunkFilesIn moves a chunk's certified files into destDir without
-// syncing the directory; the caller syncs it once for the group.
+// moveChunkFilesIn puts a chunk's certified files into dst without syncing the
+// directory; the caller syncs it once for the group. A staged name is taken
+// from its verified copy, leaving the source to be removed with the group.
 func moveChunkFilesIn(
-	srcDir, destDir string,
+	src, dst *os.Root,
 	names []string,
+	staged map[string]bool,
 ) error {
 	for _, name := range names {
-		dst := filepath.Join(destDir, name)
-		if _, err := os.Lstat(dst); err == nil {
+		if _, err := dst.Lstat(name); err == nil {
 			continue
 		} else if !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
-		src := filepath.Join(srcDir, name)
-		if err := moveChunkFile(src, dst); err != nil {
+		var err error
+		if staged[name] {
+			err = dst.Rename(name+".tmp", name)
+		} else {
+			err = moveChunkFile(src, dst, name)
+		}
+		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
-				return fmt.Errorf(
-					"certified chunk file %s is missing from %s and %s: %w",
-					name, srcDir, destDir, err,
-				)
+				return missingChunkFile(src, dst, name, err)
 			}
 			return fmt.Errorf("moving %s: %w", name, err)
 		}
@@ -721,10 +944,10 @@ func moveChunkFilesIn(
 	return nil
 }
 
-// moveChunksBack returns chunks' files from destDir to srcDir and syncs both
+// moveChunksBack returns chunks' files from dst to src and syncs both
 // directories, so no file of them remains past the recorded tip.
 func moveChunksBack(
-	srcDir, destDir string,
+	src, dst *os.Root,
 	nums []uint64,
 	files map[uint64][]string,
 ) error {
@@ -733,19 +956,16 @@ func moveChunksBack(
 	}
 	for _, num := range nums {
 		for _, name := range files[num] {
-			err := moveChunkFile(
-				filepath.Join(destDir, name),
-				filepath.Join(srcDir, name),
-			)
+			err := moveChunkFile(dst, src, name)
 			if err != nil && !errors.Is(err, fs.ErrNotExist) {
 				return fmt.Errorf("returning %s: %w", name, err)
 			}
 		}
 	}
-	if err := syncDir(destDir); err != nil {
+	if err := syncDir(dst.Name()); err != nil {
 		return err
 	}
-	return syncDir(srcDir)
+	return syncDir(src.Name())
 }
 
 // syncChunkFileData syncs a chunk's files but not their directory.
@@ -801,7 +1021,7 @@ func finishAdoptedGroup(
 		if err := db.ArchiveImmutableChunk(num); err != nil {
 			return fmt.Errorf("archiving adopted chunk %d: %w", num, err)
 		}
-		removeChunkFiles(cfg.SourceDir, num)
+		removeChunkFiles(cfg.Source, num)
 	}
 	if cfg.OnChunkCommitted != nil {
 		return cfg.OnChunkCommitted(lastNum + 1)

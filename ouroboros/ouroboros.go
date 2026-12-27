@@ -361,6 +361,17 @@ type Ouroboros struct {
 	deferredRecoveryCooldown time.Duration
 	deferredHeaderRecoveryMu sync.Mutex
 	deferredHeaderRecovery   map[ouroboros.ConnectionId]deferredHeaderRecoveryState
+	// withheldHeaders holds each connection's newest header parked before
+	// verification, guarded by deferredHeaderRecoveryMu.
+	withheldHeaders map[ouroboros.ConnectionId]*withheldHeader
+	// headerRetries holds the pending withheld-header retry timers, guarded
+	// by headerRetryMu.
+	headerRetryMu      sync.Mutex
+	headerRetries      map[headerRetryKey]*time.Timer
+	headerRetryStopped bool
+	// chainsyncCallbackLocks maps a connection to the *sync.RWMutex its
+	// chainsync callbacks share; see chainsyncCallbackLock.
+	chainsyncCallbackLocks sync.Map
 	// deferredHeaderIdleRetry records, per connection, the applied tip at
 	// which a deferred header last forced an immediate re-intersection.
 	deferredHeaderIdleRetry map[ouroboros.ConnectionId][]byte
@@ -378,6 +389,10 @@ type Ouroboros struct {
 	acceptedHeaderTips map[ouroboros.ConnectionId][]byte
 	// Per-peer rate limiter for TxSubmission server
 	txSubmissionRateLimiter *txSubmissionRateLimiter
+	// txsubmissionClaims keeps the tx-submission loops of different
+	// connections from fetching the same transaction body at once. Nil
+	// disables the coordination.
+	txsubmissionClaims *txsubmissionClaims
 	// txsubmissionTiers sets the pause between transaction ID requests per
 	// connection. Nil disables tiering.
 	txsubmissionTiers *txsubmissionPollTiers
@@ -465,6 +480,10 @@ type Ouroboros struct {
 
 	// Locally-forged EB broadcast log (cursors are owned by the log).
 	leiosEBLog *leiosForgedEBLog
+	// leiosNotifyStarted holds the connections whose leios-notify client is
+	// running: a second start would fail and drop the server cursor.
+	leiosNotifyStartedMu sync.Mutex
+	leiosNotifyStarted   map[ouroboros.ConnectionId]*ouroboros.Connection
 	// leiosVoteEnqueueCount counts EnqueueLeiosPrototypeVote calls -- see
 	// LeiosVoteEnqueueCount's doc comment for why this, not a queue-depth
 	// check, is what tests must use.
@@ -753,6 +772,11 @@ type OuroborosConfig struct {
 	ChainsyncObservePeerRollback func(chainselection.PeerRollbackEvent) bool
 	// Enable experimental Leios protocol support
 	EnableLeios bool
+	// LeiosFollowsChain holds Leios requests back until the peer negotiated a
+	// node-to-node version with the mini-protocols and the chain reached
+	// Dijkstra, by the applied ledger or a header from that peer. When false
+	// every connection with the mini-protocols starts them.
+	LeiosFollowsChain bool
 	// LeiosPersistenceRetentionSlots sets how many slots behind the highest
 	// persisted endorser block uncertified historical-serving Leios records
 	// are kept. Zero prunes an uncertified record once the immutable point of
@@ -783,7 +807,7 @@ type OuroborosConfig struct {
 	// leios-fetch in response to the peer's transactions offer
 	// (MsgBlockTxsOffer) — the relay's signal that the EB's transactions are
 	// ready. It is enabled on the Leios network (wired from
-	// enableLeiosNetworking in node.go). Fetching before that offer (e.g. right
+	// newOuroborosConfig in node.go). Fetching before that offer (e.g. right
 	// after the EB manifest) makes the IOG prototype relay reset the
 	// connection, so the fetch is gated on the txs offer rather than disabled
 	// outright. Best-effort: a fetch failure never tears down the shared
@@ -1088,6 +1112,8 @@ func newOuroboros(cfg OuroborosConfig) *Ouroboros {
 			burst,
 		)
 	}
+	o.txsubmissionClaims = newTxsubmissionClaims()
+	o.txsubmissionClaims.observe = o.recordTxsubmissionClaim
 	o.txsubmissionTiers = newTxsubmissionPollTiers()
 	if cfg.PromRegistry != nil {
 		o.initBlockfetchMetrics()
@@ -1100,6 +1126,7 @@ func newOuroboros(cfg OuroborosConfig) *Ouroboros {
 	o.subscribeLeiosAnnouncementRetries()
 	o.subscribeTracked(ledger.BlockEventType, o.signalLeiosGC)
 	o.subscribeDeferredHeaderRecovery()
+	o.subscribeLeiosActivation()
 	o.restoreLeiosVerifiedEbSlot()
 	return o
 }
@@ -1486,6 +1513,7 @@ func (o *Ouroboros) HandleConnClosedEvent(evt event.Event) {
 	connId := e.ConnectionId
 	o.cancelFutureHeaderResync(connId)
 	o.clearDeferredHeaderRecovery(connId)
+	o.chainsyncCallbackLocks.Delete(connId)
 	o.deferredHeaderRecoveryMu.Lock()
 	delete(o.withheldAncestryRetry, connId)
 	o.deferredHeaderRecoveryMu.Unlock()
@@ -1493,6 +1521,7 @@ func (o *Ouroboros) HandleConnClosedEvent(evt event.Event) {
 	o.forgetServedActivity(connId)
 	o.forgetChainsyncServerSession(connId)
 	o.forgetLeiosPeerOfferStates()
+	o.forgetLeiosNotifyStarted(connId)
 	o.chainsyncReintersectMu.Lock()
 	delete(o.chainsyncCursorEpochs, connId)
 	delete(o.chainsyncLostCursorReintersects, connId)

@@ -39,6 +39,37 @@ func BenchmarkApplyPoolMemberRewards(b *testing.B) {
 	}
 }
 
+func BenchmarkApplyPoolMemberRewardsOutputDensity(b *testing.B) {
+	pool := genChunkedPool(rand.New(rand.NewSource(1)), 1, 1000)
+	params := Parameters{
+		ProtocolMajorVersion: 12,
+		MinPoolMargin:        big.NewRat(1, 10),
+	}
+	for _, tc := range []struct {
+		name   string
+		reward PoolReward
+	}{
+		{name: "sparse", reward: PoolReward{PoolReward: pool.Cost + 1250}},
+		{name: "partial", reward: PoolReward{PoolReward: pool.Cost + 2000}},
+		{name: "zero", reward: PoolReward{PoolReward: pool.Cost}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			result, err := ApplyPoolMemberRewards(pool, tc.reward, params)
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				if _, err := ApplyPoolMemberRewards(pool, tc.reward, params); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportMetric(float64(len(result.Rewards)), "rewards/op")
+		})
+	}
+}
+
 func BenchmarkValidateSnapshot(b *testing.B) {
 	snapshot, _ := genChunkedSnapshot(rand.New(rand.NewSource(1)), 1, 1000)
 	if err := validateSnapshot(snapshot); err != nil {

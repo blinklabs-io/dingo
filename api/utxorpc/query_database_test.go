@@ -662,6 +662,25 @@ func TestCoreQueryServiceServesLiveSetOnlyOutputs(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, read.Msg.GetItems(), 1)
 	require.Equal(t, liveRef.GetHash(), read.Msg.GetItems()[0].GetTxoRef().GetHash())
+	// A key repeated in the request, even as a separate message, names one
+	// UTxO, which the response returns once in first-request order.
+	otherRef := &query.TxoRef{Hash: txid(0x11), Index: 0}
+	read, err = cli.ReadUtxos(ctx, connect.NewRequest(
+		&query.ReadUtxosRequest{Keys: []*query.TxoRef{
+			otherRef, liveRef, spentRef, liveRef,
+			{Hash: txid(0x11), Index: 0},
+		}},
+	))
+	require.NoError(t, err)
+	var readRefs []string
+	for _, item := range read.Msg.GetItems() {
+		readRefs = append(readRefs, fmt.Sprintf(
+			"%x#%d",
+			item.GetTxoRef().GetHash()[:1],
+			item.GetTxoRef().GetIndex(),
+		))
+	}
+	require.Equal(t, []string{"11#0", "10#1"}, readRefs)
 
 	// Paging over an address returns its live outputs in reference order,
 	// each once, and never the spent one.

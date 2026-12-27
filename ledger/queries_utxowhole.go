@@ -25,7 +25,6 @@ import (
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/models"
-	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	olocalstatequery "github.com/blinklabs-io/gouroboros/protocol/localstatequery"
 )
@@ -77,25 +76,16 @@ func appendCborHead(dst []byte, major byte, value uint64) []byte {
 
 func encodeUtxoWholeResult(
 	ctx context.Context,
-	utxos map[olocalstatequery.UtxoId]ledger.TransactionOutput,
+	utxos map[olocalstatequery.UtxoId][]byte,
 ) ([]byte, error) {
 	entries := make([]encodedUtxoWholeEntry, 0, len(utxos))
-	for id, txOut := range utxos {
+	for id, value := range utxos {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		key, err := id.MarshalCBOR()
 		if err != nil {
 			return nil, fmt.Errorf("encode whole UTxO key: %w", err)
-		}
-		// The stored bytes are the transaction's, which may write a large
-		// multi-asset map definite-length where the ledger does not.
-		value := txOut.Cbor()
-		if len(value) == 0 || hasLedgerIndefiniteAssets(txOut) {
-			value, err = cbor.Encode(txOut)
-			if err != nil {
-				return nil, fmt.Errorf("encode whole UTxO output: %w", err)
-			}
 		}
 		entries = append(entries, encodedUtxoWholeEntry{key: key, value: value})
 	}
@@ -140,38 +130,50 @@ func (ls *LedgerState) queryShelleyUtxoWhole(
 	at QueryPoint,
 	txn ledgerdb.Txn,
 ) (any, error) {
+	return ls.readUtxoWhole(ctx, at, txn, liveUtxoWhole)
+}
+
+// readUtxoWhole returns what read makes of every UTxO live at the tip, or at a
+// pinned at as of that exact point. It holds the admission until read returns.
+func (ls *LedgerState) readUtxoWhole(
+	ctx context.Context,
+	at QueryPoint,
+	txn ledgerdb.Txn,
+	read func(
+		ctx context.Context,
+		each func(func(*models.Utxo) error) error,
+	) (any, error),
+) (any, error) {
 	// Detach an acquired view before waiting for admission. Queued whole-UTxO
 	// queries must not retain database snapshots or read connections while the
 	// admitted query completes.
-	var detachedPoint *QueryPoint
+	var detached *detachedUtxoSet
 	if detach := utxoWholeDetachFrom(ctx); detach != nil {
-		if point, ok := detach(); ok {
-			detachedPoint = &point
-		}
+		detached = detach()
+	}
+	if detached != nil {
+		// Deferred first, so it runs after the view below is closed: release
+		// waits for that view.
+		defer detached.release()
 	}
 	releaseAdmission, err := ls.acquireUtxoWholeAdmission(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer releaseAdmission()
-	if detachedPoint != nil {
-		at = *detachedPoint
-		txn = nil
-		// The point could be rolled back while the query waited for
-		// admission.
-		if err := ls.VerifyPointQueryable(ctx, nil, at); err != nil {
-			return nil, err
-		}
+	set := ls.readSet(txn)
+	if detached != nil {
+		at, set = detached.at, detached.set
 	}
-	view, err := ls.liveUtxoView(at, txn)
+	view, err := ls.utxoSetViewAt(set, at)
 	if err != nil {
 		return nil, err
 	}
 	if view != nil {
 		defer view.Close()
-		return liveUtxoWhole(ctx, eachInView(view))
+		return read(ctx, eachInView(view))
 	}
-	return liveUtxoWhole(ctx, func(fn func(*models.Utxo) error) error {
+	return read(ctx, func(fn func(*models.Utxo) error) error {
 		return ls.iterateLiveUtxos(txn, fn)
 	})
 }
@@ -205,12 +207,12 @@ func (ls *LedgerState) acquireUtxoWholeAdmission(
 // that swaps it.
 var decodeUtxoWholeCborFunc = decodeUtxoWholeCbor
 
-// decodeUtxoWholeCbor decodes one UTxO's CBOR into GetUTxOWhole's reply
-// shape.
+// decodeUtxoWholeCbor decodes one UTxO's CBOR and returns the output as the
+// ledger serializes it in GetUTxOWhole's reply.
 func decodeUtxoWholeCbor(
 	ref database.UtxoRef,
 	cbor []byte,
-) (ledger.TransactionOutput, error) {
+) ([]byte, error) {
 	txOut, err := ledger.NewTransactionOutputFromCbor(cbor)
 	if err != nil {
 		// hex.EncodeToString rather than a %x-formatted slice of TxId: a
@@ -224,7 +226,16 @@ func decodeUtxoWholeCbor(
 			err,
 		)
 	}
-	return localStateQueryTransactionOutput(txOut), nil
+	encoded, err := encodeLedgerTransactionOutput(txOut)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"encode utxo %s#%d: %w",
+			hex.EncodeToString(ref.TxId[:]),
+			ref.OutputIdx,
+			err,
+		)
+	}
+	return encoded, nil
 }
 
 // liveUtxoWhole decodes and encodes the GetUTxOWhole reply for the outputs
@@ -243,7 +254,9 @@ func liveUtxoWhole(
 			)
 		}
 	}()
-	ret := make(map[olocalstatequery.UtxoId]ledger.TransactionOutput)
+	// Only each output's encoding is kept, not its decoded form, so the
+	// reply under construction holds one copy of every output.
+	ret := make(map[olocalstatequery.UtxoId][]byte)
 	err := each(func(u *models.Utxo) error {
 		if err := ctx.Err(); err != nil {
 			return err

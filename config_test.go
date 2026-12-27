@@ -852,99 +852,11 @@ func TestFullPotRewardsStandardNetworkValidation(t *testing.T) {
 	}
 }
 
-// TestLeiosRuntimeEnabled pins which configurations run the Leios vote and
-// pipeline managers, which the always-on Dijkstra era no longer implies.
-func TestLeiosRuntimeEnabled(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name     string
-		cfg      Config
-		expected bool
-	}{
-		{name: "default", cfg: Config{}, expected: false},
-		{
-			name: "leios run mode",
-			cfg: Config{cfg: &internalconfig.Config{
-				RunMode: internalconfig.RunModeLeios,
-			}},
-			expected: true,
-		},
-		{
-			name: "dijkstra start era",
-			cfg: Config{cfg: &internalconfig.Config{
-				StartEra: internalconfig.StartEraDijkstra,
-			}},
-			expected: true,
-		},
-		{
-			name: "leios and dijkstra",
-			cfg: Config{cfg: &internalconfig.Config{
-				RunMode:  internalconfig.RunModeLeios,
-				StartEra: internalconfig.StartEraDijkstra,
-			},
-			},
-			expected: true,
-		},
-		{
-			// `dingo -n musashi` sets the network name but leaves run
-			// mode at its default; the Musashi testnet still requires the
-			// Dijkstra era table to follow the chain.
-			name: "musashi network by name",
-			cfg: Config{cfg: &internalconfig.Config{
-				Network: "musashi",
-			}},
-			expected: true,
-		},
-		{
-			// Same network selected via its magic (e.g. --network-magic
-			// 164) with no network name.
-			name: "musashi network by magic",
-			cfg: Config{cfg: &internalconfig.Config{
-				NetworkMagic: 164,
-			}},
-			expected: true,
-		},
-		{
-			name: "dijkstra network by name",
-			cfg: Config{cfg: &internalconfig.Config{
-				Network: ouroboros.NetworkCardanoDijkstra.Name,
-			}},
-			expected: true,
-		},
-		{
-			name: "dijkstra network by magic",
-			cfg: Config{cfg: &internalconfig.Config{
-				NetworkMagic: ouroboros.NetworkCardanoDijkstra.NetworkMagic,
-			}},
-			expected: true,
-		},
-		{
-			name: "non-musashi network stays disabled",
-			cfg: Config{cfg: &internalconfig.Config{
-				Network:      "preview",
-				NetworkMagic: 2,
-			}},
-			expected: false,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(
-				t,
-				tt.expected,
-				tt.cfg.leiosRuntimeEnabled(),
-			)
-		})
-	}
-}
-
-// TestExperimentalLeiosNetworkingEnabled locks the decoupling between the
-// Dijkstra ledger era and the Leios node-to-node mini-protocols: the musashi
-// network enables the Dijkstra era so the chain can be followed, and now also
-// opens leios-notify / leios-fetch. The standalone leios-votes protocol stays
-// gated off for prototype interop.
-func TestExperimentalLeiosNetworkingEnabled(t *testing.T) {
+// TestLeiosNetworkingUnconditional pins which configurations start Leios
+// requests on every connection. All others wait for the peer and the chain to
+// show Leios; the Dijkstra era table is enabled either way. The standalone
+// leios-votes protocol stays gated off for prototype interop.
+func TestLeiosNetworkingUnconditional(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -1009,7 +921,7 @@ func TestExperimentalLeiosNetworkingEnabled(t *testing.T) {
 			assert.Equal(
 				t,
 				tt.expectNetworking,
-				tt.cfg.experimentalLeiosNetworkingEnabled(),
+				tt.cfg.leiosNetworkingUnconditional(),
 				"leios networking",
 			)
 			assert.Equal(

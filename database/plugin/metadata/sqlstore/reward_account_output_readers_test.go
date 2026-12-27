@@ -29,20 +29,31 @@ import (
 // reward_account_output that selects rows by predicate and checks the plan of
 // each statement it issues: every one must search an index, none may scan the
 // table, with and without planner statistics. The folds, claims and pending
-// lookups reach the table through the credential index; the epoch reads
-// through the unique index.
+// lookups reach the table through the partial credential index of unfolded
+// rows; the reward history through the full credential index; the epoch reads
+// through the unique index. The run with the full credential index dropped is
+// the IndexerDB's catch-up, where that index is deferred: every statement a
+// catch-up credential read issues must still run and seek the partial index.
 func TestRewardAccountOutputReadersUseIndexes(t *testing.T) {
 	t.Parallel()
 	for _, stats := range []struct {
-		name    string
-		analyze bool
+		name     string
+		analyze  bool
+		dropFull bool
 	}{
 		{name: "without_planner_stats"},
 		{name: "with_planner_stats", analyze: true},
+		{name: "full_credential_index_dropped", dropFull: true},
+		{name: "full_credential_index_dropped_with_planner_stats", analyze: true, dropFull: true},
 	} {
 		t.Run(stats.name, func(t *testing.T) {
 			t.Parallel()
 			store, recorder := newRecordingSQLiteStore(t)
+			if stats.dropFull {
+				_, err := store.writeDB.Exec(
+					`DROP INDEX idx_reward_account_output_credential_epoch`)
+				require.NoError(t, err)
+			}
 			require.NoError(t, store.SetPendingRewardCreditRounds(
 				[]models.RewardCreditRound{
 					{SnapshotEpoch: 1, BoundarySlot: 100},
@@ -168,9 +179,14 @@ FROM (SELECT 0 AS credential_tag, x'11' AS staking_key) a`)
 			// The readers that name a credential must reach the table through
 			// the credential index, not the (spendable, guarded, folded,
 			// epoch) index, whose flag prefix walks every unfolded row.
+			// The reward history reads every row of the credential, folded or
+			// not, so only the full index serves it; it is an API read that
+			// runs once the deferred index is rebuilt.
+			historySteps := map[string]bool{
+				"GetRewardAccountOutputsByCredential":   true,
+				"CountRewardAccountOutputsByCredential": true,
+			}
 			credentialSteps := map[string]bool{
-				"GetRewardAccountOutputsByCredential":         true,
-				"CountRewardAccountOutputsByCredential":       true,
 				"GetRewardAccountOutputsForCredential":        true,
 				"GetRewardAccountOutputsForEligibility":       true,
 				"GetPendingRewardAccountOutputsForCredential": true,
@@ -184,6 +200,9 @@ FROM (SELECT 0 AS credential_tag, x'11' AS staking_key) a`)
 				`(?m)^SCAN (reward_account_output|rao|prc|o)\b`,
 			)
 			for _, step := range steps {
+				if stats.dropFull && historySteps[step.name] {
+					continue
+				}
 				mark := len(recorder.snapshot())
 				require.NoError(t, step.run(), step.name)
 				var checked int
@@ -211,9 +230,14 @@ FROM (SELECT 0 AS credential_tag, x'11' AS staking_key) a`)
 							step.name, statement, plan)
 						continue
 					}
-					if credentialSteps[step.name] {
+					if historySteps[step.name] {
 						require.Contains(t, plan,
 							"idx_reward_account_output_credential_epoch",
+							"%s: statement %s\nplan %s", step.name, statement, plan)
+					}
+					if credentialSteps[step.name] {
+						require.Contains(t, plan,
+							"idx_reward_account_output_credential_unfolded",
 							"%s: statement %s\nplan %s", step.name, statement, plan)
 						require.NotContains(t, plan, "pending_round",
 							"%s: statement %s\nplan %s", step.name, statement, plan)

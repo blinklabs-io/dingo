@@ -122,6 +122,18 @@ type Host interface {
 	// RewardRollbackSeq returns the durable rollback counter of the derived
 	// reward rows, zero when the host keeps none.
 	RewardRollbackSeq(txn ledgerdb.Txn) (uint64, error)
+	// RewardRollbackStaged reports whether txn sees a rollback staged for the
+	// derived reward rows that has not reached them yet, and so has not
+	// moved the counter. A host that stages no rollbacks reports false.
+	RewardRollbackStaged(txn ledgerdb.Txn) bool
+	// RewardRolledBackCredentials returns the credentials whose accounts were
+	// undone by the rollbacks that moved the counter past after; complete is
+	// false when the host cannot list them all, as when txn sees a staged
+	// rollback, and then any account may have changed.
+	RewardRolledBackCredentials(
+		txn ledgerdb.Txn,
+		after uint64,
+	) (refs []models.StakeCredentialRef, complete bool, err error)
 	// AccountInactivityActivationFloors returns, keyed by
 	// StakeCredentialRef.MapKey, the activation epoch of every ref whose
 	// account carries a CIP-0163 activation stamp.

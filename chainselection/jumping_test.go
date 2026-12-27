@@ -15,6 +15,7 @@
 package chainselection
 
 import (
+	"context"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -288,7 +289,7 @@ func TestChainSyncJumpingObjectorForkBoundedByEagernessLimit(t *testing.T) {
 	require.False(t, cs.ShouldApplyIngress(objector),
 		"the fork past the Limit on Eagerness must not be applied")
 	within, tracked := cs.eagernessAdmissionStatus(
-		objector,
+		context.Background(), objector,
 		loeBase+14+loeTestK,
 		nil,
 	)

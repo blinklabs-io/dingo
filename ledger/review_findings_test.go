@@ -20,7 +20,6 @@ import (
 
 	"github.com/blinklabs-io/dingo/database/models"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
-	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
 )
@@ -61,27 +60,6 @@ func TestBlocksAppliedBetweenFollowsTipAncestry(t *testing.T) {
 
 	_, err = blocksAppliedBetween(nil, tip, target)
 	require.ErrorIs(t, err, errRollbackUndoAncestry)
-}
-
-func TestUtxoWholeDetachedPointOffChainIsRejected(t *testing.T) {
-	t.Parallel()
-
-	ls, db := newDiskTestLedger(t)
-	require.NoError(t, db.SetTip(ochainsync.Tip{
-		Point: ocommon.NewPoint(300, bytes.Repeat([]byte{0xAB}, 32)),
-	}, nil))
-	ctx := withUtxoWholeDetach(
-		t.Context(),
-		func() (QueryPoint, bool) {
-			return QueryPoint{
-				Slot: 200,
-				Hash: bytes.Repeat([]byte{0xCD}, 32),
-			}, true
-		},
-	)
-
-	_, err := ls.queryShelleyUtxoWhole(ctx, QueryPoint{}, nil)
-	require.ErrorIs(t, err, ErrPointNotOnChain)
 }
 
 // unencodableOutput has no original CBOR and cannot be encoded: the channel

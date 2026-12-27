@@ -92,11 +92,39 @@ func TestQueryAnytimeEraStart_AnswersEveryEra(t *testing.T) {
 		assert.Zero(t, *decoded.Bound.PerasRound, "era %d", tc.era)
 	}
 
-	// Dijkstra, and any era past the known ones, has not started.
-	for _, era := range []uint{eras.ConwayEraDesc.Id + 1, 20} {
-		encoded, decoded := queryEraStartResult(t, ls, era)
-		assert.Nil(t, decoded.Bound, "era %d", era)
-		assert.Equal(t, "80", hex.EncodeToString(encoded), "era %d", era)
+	// Dijkstra is in the era list but has not started.
+	encoded, decoded := queryEraStartResult(t, ls, eras.DijkstraEraDesc.Id)
+	assert.Nil(t, decoded.Bound)
+	assert.Equal(t, "80", hex.EncodeToString(encoded))
+}
+
+// TestQueryAnytimeEraStart_RejectsAnEraOutsideTheList covers era indexes
+// past the network's era list. The reference node cannot decode a
+// QueryAnytime for such an index and closes the connection, so the query
+// fails rather than answer Nothing, which would claim the era is merely
+// not yet entered.
+func TestQueryAnytimeEraStart_RejectsAnEraOutsideTheList(t *testing.T) {
+	t.Parallel()
+	const epochLen = uint(432_000)
+	ls := eraHistoryLedgerState(
+		t, newTestEraHistoryCfg(t), eras.ConwayEraDesc, 2*432_000+100,
+		[]eraHistoryRow{
+			{eras.AlonzoEraDesc.Id, 0, 0, 1_000, epochLen},
+			{eras.BabbageEraDesc.Id, 1, 432_000, 1_000, epochLen},
+			{eras.ConwayEraDesc.Id, 2, 2 * 432_000, 1_000, epochLen},
+		},
+	)
+	for _, era := range []uint{
+		eras.DijkstraEraDesc.Id + 1, 9, 10, 23, 100, 65535,
+	} {
+		result, err := ls.queryInTxn(t.Context(), &olocalstatequery.BlockQuery{
+			Query: &olocalstatequery.AnytimeQuery{
+				Era:   era,
+				Query: &olocalstatequery.AnytimeEraStartQuery{},
+			},
+		}, QueryPoint{}, 0, nil)
+		require.Error(t, err, "era %d", era)
+		assert.Nil(t, result, "era %d", era)
 	}
 }
 

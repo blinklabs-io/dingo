@@ -27,10 +27,33 @@ func (v *txCBORView) UnmarshalCBOR(data []byte) error {
 	return nil
 }
 
-func decodeTxCBORParts(data []byte) ([]txCBORView, error) {
+func decodeTxCBORParts(data []byte) ([4]txCBORView, int, error) {
+	count, _, indefinite := cbor.ArrayInfo(data)
+	if !indefinite {
+		switch count {
+		case 2:
+			var decoded [2]txCBORView
+			_, err := cbor.Decode(data, &decoded)
+			var parts [4]txCBORView
+			copy(parts[:], decoded[:])
+			return parts, count, err
+		case 3:
+			var decoded [3]txCBORView
+			_, err := cbor.Decode(data, &decoded)
+			var parts [4]txCBORView
+			copy(parts[:], decoded[:])
+			return parts, count, err
+		case 4:
+			var parts [4]txCBORView
+			_, err := cbor.Decode(data, &parts)
+			return parts, count, err
+		}
+	}
 	var parts []txCBORView
 	_, err := cbor.Decode(data, &parts)
-	return parts, err
+	var result [4]txCBORView
+	copy(result[:], parts)
+	return result, len(parts), err
 }
 
 func encodeFourRawCBORParts(a, b, c, d []byte) []byte {

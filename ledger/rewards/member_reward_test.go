@@ -113,6 +113,33 @@ func TestPreparedMemberRewardMatchesChecked(t *testing.T) {
 			}
 		}
 	}
+	wideDenominator := new(big.Int).Lsh(big.NewInt(1), 70)
+	wideMargin := new(big.Rat).SetFrac(big.NewInt(1), wideDenominator)
+	for _, tc := range []struct {
+		poolReward, cost, poolStake, memberStake uint64
+		margin                                   *big.Rat
+	}{
+		{math.MaxUint64, 0, math.MaxUint64, math.MaxUint64, big.NewRat(0, 1)},
+		{math.MaxUint64, 0, 1, math.MaxUint64, big.NewRat(0, 1)},
+		{10_000_000, 0, 100, 25, wideMargin},
+	} {
+		calculator := memberRewardCalculator{
+			poolReward: tc.poolReward,
+			cost:       tc.cost,
+			margin:     tc.margin,
+			poolStake:  tc.poolStake,
+		}
+		got, gotErr := calculator.reward(tc.memberStake)
+		want, wantErr := memberRewardChecked(
+			tc.poolReward, tc.cost, tc.margin,
+			tc.memberStake, tc.poolStake,
+		)
+		if got != want || (gotErr == nil) != (wantErr == nil) ||
+			(gotErr != nil && gotErr.Error() != wantErr.Error()) {
+			t.Fatalf("boundary %+v: prepared (%d, %v), checked (%d, %v)",
+				tc, got, gotErr, want, wantErr)
+		}
+	}
 
 	calculator := memberRewardCalculator{
 		poolReward: 10_000_000_000,

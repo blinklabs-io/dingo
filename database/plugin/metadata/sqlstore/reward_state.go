@@ -641,6 +641,24 @@ func (s *Store) saveRewardStakeInputRows(
 		latestIndex[key] = len(uniqueParams)
 		uniqueParams = append(uniqueParams, value)
 	}
+	// The credential-leading index takes one leaf walk instead of a random
+	// leaf per row when rows arrive in its key order. IDs are read back by
+	// key, so the order does not reach the caller.
+	slices.SortStableFunc(
+		uniqueParams,
+		func(a, b sqlitequery.SaveRewardStakeInputParams) int {
+			if c := cmp.Compare(a.CredentialTag, b.CredentialTag); c != 0 {
+				return c
+			}
+			if c := bytes.Compare(a.StakingKey, b.StakingKey); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(a.Epoch, b.Epoch); c != 0 {
+				return c
+			}
+			return bytes.Compare(a.PoolKeyHash, b.PoolKeyHash)
+		},
+	)
 	resolvedIDs := make(map[rewardStakeInputKey]uint, len(uniqueParams))
 	if err := s.saveRewardStakeInputChunks(
 		ctx, db, uniqueParams, resolvedIDs,
@@ -1082,10 +1100,11 @@ func (s *Store) SaveRewardAccountOutputs(
 		latestIndex[key] = len(uniqueParams)
 		uniqueParams = append(uniqueParams, value)
 	}
-	// reward_account_output_credential_epoch leads with the credential and
-	// holds every earlier epoch. Inserting in its key order walks its leaf
-	// pages once instead of seeking one random page per row. Row IDs follow
-	// this order; readers that order by ID only need it stable.
+	// reward_account_output_credential_epoch and the partial _unfolded index
+	// lead with the credential; the full one holds every earlier epoch.
+	// Inserting in their key order walks their leaf pages once instead of
+	// seeking one random page per row. Row IDs follow this order; readers
+	// that order by ID only need it stable.
 	slices.SortStableFunc(uniqueParams, compareRewardAccountOutputParams)
 	resolvedIDs := make(map[rewardAccountOutputKey]uint, len(uniqueParams))
 	err := s.withWriteTransaction(
@@ -1234,7 +1253,10 @@ boundary_slot = excluded.boundary_slot`
 		rows, err = db.QueryContext(ctx, s.dialect.Rebind(query+`
 RETURNING id, epoch, credential_tag, staking_key, pool_key_hash, reward_type`), args...)
 		if err != nil {
-			return nil, fmt.Errorf("insert reward account output batch: %w", err)
+			return nil, fmt.Errorf(
+				"insert reward account output batch: %w",
+				err,
+			)
 		}
 	} else {
 		if _, err := db.ExecContext(ctx, query, args...); err != nil {

@@ -24,7 +24,6 @@ import (
 	"slices"
 	"testing"
 
-	sqlitequery "github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/internal/query/sqlite"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
 	"github.com/stretchr/testify/require"
 )
@@ -121,12 +120,24 @@ VALUES (?, ?, ?, ?, 'fp', ?, '1', 0)`,
 	require.NoError(t, rows.Err())
 	require.Equal(t, []int{1, 2, 3, 5, 7, 9}, kept)
 
-	info, err := sqlitequery.New(db).GetAssetMintBurnInfo(ctx,
-		sqlitequery.GetAssetMintBurnInfoParams{
-			PolicyID: policy, Name: []byte{},
-			PolicyID_2: policy, Name_2: []byte{},
-		})
-	require.NoError(t, err)
-	require.Equal(t, tx(1), info.InitialTxHash)
-	require.EqualValues(t, 5, info.EventCount)
+	// The read this repair serves runs against the schema in force when the
+	// repair runs, which holds the events by transaction hash, policy and
+	// name; the dictionary migrations chained later re-key them by id.
+	var initialTxHash []byte
+	var eventCount int64
+	require.NoError(t, db.QueryRowContext(ctx, `
+SELECT
+    (SELECT first_event.tx_hash
+     FROM asset_mint_burn AS first_event
+     WHERE first_event.policy_id = ? AND first_event.name = ?
+     ORDER BY first_event.slot ASC, first_event.tx_index ASC,
+              first_event.id ASC
+     LIMIT 1),
+    COUNT(*)
+FROM asset_mint_burn AS events
+WHERE events.policy_id = ? AND events.name = ?`,
+		policy, []byte{}, policy, []byte{},
+	).Scan(&initialTxHash, &eventCount))
+	require.Equal(t, tx(1), initialTxHash)
+	require.EqualValues(t, 5, eventCount)
 }

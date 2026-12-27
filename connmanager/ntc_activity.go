@@ -15,7 +15,9 @@
 package connmanager
 
 import (
+	"errors"
 	"log/slog"
+	"net"
 	"sync"
 	"time"
 
@@ -110,7 +112,14 @@ func (a *trustedNtCActivity) responseProgress(protocolID uint16) {
 }
 
 func (a *trustedNtCActivity) applyDeadlineLocked() {
-	if err := a.updateDeadlineLocked(); err != nil {
+	err := a.updateDeadlineLocked()
+	// A request can finish after the client has gone and the connection
+	// closed. Such a connection has no deadline left to keep, and whatever
+	// closed it has already logged why.
+	if errors.Is(err, net.ErrClosed) {
+		return
+	}
+	if err != nil {
 		a.logger.Warn(
 			"trusted NtC deadline update failed",
 			"error",

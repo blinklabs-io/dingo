@@ -508,7 +508,7 @@ func (cs *ChainSelector) withinEagernessLimit(
 	appliedTip func() ochainsync.Tip,
 ) bool {
 	within, tracked := cs.eagernessAdmissionStatus(
-		connId, blockNumber, appliedTip,
+		context.Background(), connId, blockNumber, appliedTip,
 	)
 	return !tracked || within
 }

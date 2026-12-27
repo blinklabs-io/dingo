@@ -167,14 +167,14 @@ func (n *Node) tryLifecycleGates() (release func(), err error) {
 			"%w: node is starting or shutting down", errLifecycleBusy,
 		)
 	}
-	if !n.liveLifecycleMu.TryLock() {
+	if !n.liveLifecycleMu.TryRLock() {
 		n.startupLifecycleMu.Unlock()
 		return nil, fmt.Errorf(
 			"%w: database restore or truncate in progress", errLifecycleBusy,
 		)
 	}
 	return func() {
-		n.liveLifecycleMu.Unlock()
+		n.liveLifecycleMu.RUnlock()
 		n.startupLifecycleMu.Unlock()
 	}, nil
 }
@@ -184,12 +184,12 @@ func (n *Node) tryLifecycleGates() (release func(), err error) {
 // gates are released. A probe that cannot take the gates has found a node
 // that is not ready by definition.
 //
-// The check must not run under the gates: the chain-switch and chainsync
-// callback handlers TryLock liveLifecycleMu and drop their work when it is
-// held, so a probe waiting on a slow database read would make them drop
-// events on a healthy node. A component replaced after the release fails its
-// check (a closed database refuses the read, a stopped forger is not running),
-// which is the right answer for a node in mid-replacement.
+// The check must not run under the gates: a probe waiting on a slow database
+// read would hold off a shutdown or a live restore, and while one of these
+// waits for liveLifecycleMu the chain-switch and chainsync callback handlers
+// are refused it and drop their work. A component replaced after the release
+// fails its check (a closed database refuses the read, a stopped forger is not
+// running), which is the right answer for a node in mid-replacement.
 func (n *Node) checkSettledComponents(
 	capture func() (check func() error, err error),
 ) error {

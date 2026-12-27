@@ -312,11 +312,23 @@ func (s *Store) stageReplayOutputs(
 		payments: make(map[overlayKey]replayPaymentCredential, len(utxos)),
 	}
 	inserted := make([]bool, len(utxos))
+	allParams := make([]utxoInsertParams, len(utxos))
+	paramRefs := make([]*utxoInsertParams, len(utxos))
 	for i, utxo := range utxos {
 		params, err := createUtxoParams(utxo)
 		if err != nil {
 			return nil, err
 		}
+		allParams[i] = params
+		paramRefs[i] = &allParams[i]
+	}
+	// The dictionary ids are resolved in the batch's transaction, so a
+	// rollback leaves none behind.
+	if err := s.resolveUtxoParams(ctx, db, paramRefs); err != nil {
+		return nil, err
+	}
+	for i, utxo := range utxos {
+		params := allParams[i]
 		staged.rows = append(
 			staged.rows, append([]any{ids[i]}, params.args()...),
 		)
@@ -327,6 +339,7 @@ func (s *Store) stageReplayOutputs(
 			key:    utxo.PaymentKey,
 			script: utxo.PaymentScript,
 		}
+		s.live.addOutput(utxo.TxId, params.TxID, utxo.OutputIdx, ids[i])
 		id := uint(ids[i]) //nolint:gosec // row ids are positive
 		if err := s.queueUtxoRelations(
 			ctx, db, utxo, id, rows, &staged.relations,
@@ -970,6 +983,8 @@ func (s *Store) writeQueuedSpends(
 			return err
 		}
 		rows = append(rows, utxoSpendRow{
+			hash:        spend.ref.Hash,
+			index:       spend.ref.Idx,
 			utxoID:      id,
 			spenderTxID: sql.NullInt64{Int64: spend.spender, Valid: true},
 			slot:        slot,

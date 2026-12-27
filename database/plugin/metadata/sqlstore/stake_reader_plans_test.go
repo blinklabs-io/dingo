@@ -39,7 +39,22 @@ func stakeReaders(store *Store) []stakeReader {
 	key := make([]byte, 28)
 	withdrawalQuery, withdrawalArgs := withdrawalHistoryQuery(0, key)
 	hash := make([]byte, 32)
+	creditPredicate, creditArgs := historicalRewardCredentialPredicateFor(
+		map[historicalRewardKey]struct{}{{tag: 0, key: string(key)}: {}}, "rao",
+	)
 	return []stakeReader{
+		{
+			name: "unjournaled credits rollback", table: "rao",
+			wantIndex: "idx_reward_account_output_epoch_pool_cred_type",
+			query:     store.unjournaledRewardCreditsSQL(""),
+			args:      []any{0, 100},
+		},
+		{
+			name: "unjournaled credits historical", table: "rao",
+			wantIndex: "idx_reward_account_output_credential_epoch",
+			query:     store.unjournaledRewardCreditsSQL(creditPredicate),
+			args:      append([]any{0, 100}, creditArgs...),
+		},
 		{
 			name: "GetAccountSums withdrawals", table: "account_reward_delta",
 			wantIndex: "idx_account_reward_delta_credential_slot_kind_source",

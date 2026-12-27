@@ -59,18 +59,19 @@ func ValidRewardOutputKey(k RewardOutputKey) bool {
 
 // RewardCredentialPrefix is the prefix of every output row of one credential.
 func RewardCredentialPrefix(tag uint8, key []byte) []byte {
-	return appendLenPrefixed([]byte{RewardOutputTag, tag}, key)
-}
-
-func rewardOutputTail(k RewardOutputKey) []byte {
-	b := binary.BigEndian.AppendUint64(nil, k.Epoch)
-	b = appendLenPrefixed(b, k.Pool)
-	return appendLenPrefixed(b, []byte(k.Type))
+	b := make([]byte, 0, 3+len(key))
+	b = append(b, RewardOutputTag, tag)
+	return appendLenPrefixed(b, key)
 }
 
 // RewardOutputRowKey is the primary key of an output row.
 func RewardOutputRowKey(k RewardOutputKey) []byte {
-	return append(RewardCredentialPrefix(k.Tag, k.Key), rewardOutputTail(k)...)
+	b := make([]byte, 0, 13+len(k.Key)+len(k.Pool)+len(k.Type))
+	b = append(b, RewardOutputTag, k.Tag)
+	b = appendLenPrefixed(b, k.Key)
+	b = binary.BigEndian.AppendUint64(b, k.Epoch)
+	b = appendLenPrefixed(b, k.Pool)
+	return appendLenPrefixed(b, []byte(k.Type))
 }
 
 // RewardEpochPrefix is the prefix of every epoch index row of epoch.
@@ -80,10 +81,13 @@ func RewardEpochPrefix(epoch uint64) []byte {
 
 // RewardEpochRowKey is the key of an output's epoch index row.
 func RewardEpochRowKey(k RewardOutputKey) []byte {
-	b := appendLenPrefixed([]byte{k.Tag}, k.Key)
+	b := make([]byte, 0, 13+len(k.Key)+len(k.Pool)+len(k.Type))
+	b = append(b, RewardEpochTag)
+	b = binary.BigEndian.AppendUint64(b, k.Epoch)
+	b = append(b, k.Tag)
+	b = appendLenPrefixed(b, k.Key)
 	b = appendLenPrefixed(b, k.Pool)
-	b = appendLenPrefixed(b, []byte(k.Type))
-	return append(RewardEpochPrefix(k.Epoch), b...)
+	return appendLenPrefixed(b, []byte(k.Type))
 }
 
 // RewardOutputValue encodes an output row's value.

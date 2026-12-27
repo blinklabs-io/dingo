@@ -30,6 +30,7 @@ import (
 var (
 	_ mempool.TxSizeLimitProvider        = (*ledger.LedgerState)(nil)
 	_ mempool.CurrentTxSizeLimitProvider = (*ledger.LedgerState)(nil)
+	_ mempool.SignaturePreverifier       = (*ledger.LedgerState)(nil)
 )
 
 // leiosQuorumSource is the committee view the mempool capacity consults.

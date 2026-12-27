@@ -45,7 +45,6 @@ import (
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/ledger/governance"
 	"github.com/blinklabs-io/dingo/ledger/hardfork"
-	eventtypes "github.com/blinklabs-io/dingo/ledger/internal/events"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
@@ -3534,7 +3533,7 @@ func (ls *LedgerState) replayBufferedHeaderEvents(
 			ls.rejectBufferedHeaderEvents(events[i:], pending)
 			return nil
 		}
-		evt = eventtypes.Replay(evt)
+		evt.peerHeaderHistoryReplay = true
 		if err := ls.handleEventChainsyncBlockHeaderWithPending(evt, pending); err != nil {
 			ls.rejectBufferedHeaderEvents(events[i+1:], pending)
 			return err
@@ -3823,11 +3822,12 @@ func (ls *LedgerState) clearRollbackHistory() {
 
 // rollbackOffersNoLongerChain reports whether a peer's rollback is one the
 // local chain should not follow: the target is a block on our primary chain
-// below the header tip, the node can apply the rollback within the security
-// parameter, and the peer advertises a tip whose block number is no higher
-// than ours. The advertised block number is trusted only in this direction;
-// a peer understating it keeps us on our own chain. A rollback the node
-// cannot cross keeps its own handling.
+// below the header tip, and the peer advertises a tip whose block number is no
+// higher than ours, so Praos keeps the incumbent. The advertised block number
+// is trusted only in this direction; a peer understating it keeps us on our
+// own chain. A rollback the node can apply, or one past the security parameter
+// on a competing chain, is such a rollback; other refusals keep their own
+// handling.
 func (ls *LedgerState) rollbackOffersNoLongerChain(
 	e ChainsyncEvent,
 	localTip ochainsync.Tip,
@@ -3846,7 +3846,29 @@ func (ls *LedgerState) rollbackOffersNoLongerChain(
 	if err != nil || !onChain {
 		return false
 	}
-	return ls.rollbackIsAppliable(e.Point)
+	return ls.rollbackIsAppliable(e.Point) ||
+		ls.competingRollbackTooDeep(e, localTip)
+}
+
+// competingRollbackTooDeep reports whether e asks us to cross more than the
+// security parameter toward a competing chain. A peer advertising our own tip
+// is not competing, one behind on our own chain is classified by
+// chainsyncPeerBehindOnOurChain, and a point below the Mithril boundary is
+// classified by handleMithrilBoundaryRollback.
+func (ls *LedgerState) competingRollbackTooDeep(
+	e ChainsyncEvent,
+	localTip ochainsync.Tip,
+) bool {
+	if pointMatches(e.Tip.Point, localTip.Point) ||
+		e.Point.Slot < ls.mithrilLedgerSlotSnapshot() {
+		return false
+	}
+	if _, behind := ls.chainsyncPeerBehindOnOurChain(e); behind {
+		return false
+	}
+	return rollbackRefusedAsTooDeep(
+		ls.chain.ValidateRollback(ls.lifecycleContext(), e.Point),
+	)
 }
 
 func (ls *LedgerState) handleEventChainsyncRollback(
@@ -3920,8 +3942,10 @@ func (ls *LedgerState) handleEventChainsyncRollback(
 	// tip no longer than ours offers nothing better, so applying its rollback
 	// would drop a preferred block (a slot-battle winner) and let a header
 	// replayed for the losing block extend the shortened chain. Keep the
-	// chain; headers the peer sends afterwards that do beat our tip are
-	// resolved as forks by tryResolveFork.
+	// chain, even past the security parameter: the rollback only moves that
+	// peer's candidate, which is no reason to reject the peer. Headers it
+	// sends afterwards that do beat our tip are resolved as forks by
+	// tryResolveFork, which enforces the security parameter.
 	if ls.rollbackOffersNoLongerChain(e, localTip) {
 		ls.config.Logger.Debug(
 			"ignoring rollback from peer whose tip is no longer than ours",
@@ -4428,6 +4452,19 @@ func (ls *LedgerState) localTipPraosViewOK(ctx context.Context,
 	if ls == nil || ls.db == nil || len(localTip.Point.Hash) == 0 {
 		return praos.PraosTiebreakerView{}, false
 	}
+	if ctx != nil && ctx.Err() != nil {
+		return praos.PraosTiebreakerView{}, false
+	}
+	snapshot := ls.tip.Load()
+	withdrawals := ls.chain.BlockWithdrawalGeneration()
+	if cached := ls.localTipPraosViewCache.Load(); cached != nil {
+		if cached.newest.matches(snapshot, withdrawals, localTip.Point.Hash) {
+			return cloneLocalTipPraosView(cached.newest.view), true
+		}
+		if cached.previous.matches(snapshot, withdrawals, localTip.Point.Hash) {
+			return cloneLocalTipPraosView(cached.previous.view), true
+		}
+	}
 	block, err := database.BlockByHash(
 		ctx,
 		ls.db,
@@ -4462,7 +4499,38 @@ func (ls *LedgerState) localTipPraosViewOK(ctx context.Context,
 		return praos.PraosTiebreakerView{}, false
 	}
 	view, _ := praos.GetPraosTiebreakerView(decoded.Header())
+	entry := localTipPraosViewCacheEntry{
+		snapshot:    snapshot,
+		withdrawals: withdrawals,
+		hash:        bytes.Clone(localTip.Point.Hash),
+		view:        cloneLocalTipPraosView(view),
+	}
+	next := &localTipPraosViewCache{newest: entry}
+	if cached := ls.localTipPraosViewCache.Load(); cached != nil &&
+		cached.newest.snapshot == snapshot &&
+		cached.newest.withdrawals == withdrawals {
+		next.previous = cached.newest
+	}
+	ls.localTipPraosViewCache.Store(next)
 	return view, true
+}
+
+func (entry localTipPraosViewCacheEntry) matches(
+	snapshot *tipSnapshot,
+	withdrawals uint64,
+	hash []byte,
+) bool {
+	return len(entry.hash) != 0 && entry.snapshot == snapshot &&
+		entry.withdrawals == withdrawals &&
+		bytes.Equal(entry.hash, hash)
+}
+
+func cloneLocalTipPraosView(
+	view praos.PraosTiebreakerView,
+) praos.PraosTiebreakerView {
+	view.Issuer = bytes.Clone(view.Issuer)
+	view.TieBreakVRF = bytes.Clone(view.TieBreakVRF)
+	return view
 }
 
 func (ls *LedgerState) incomingHeaderTipComparison(
@@ -5103,13 +5171,14 @@ func queuePeerHeaderHistoryInvalidation(
 // verdict that expired says nothing about the header, but a fresh failure is
 // the same rejection as the first verification's.
 //
-// With no verdict pinned, a header that mustAuthorize is withheld and the
-// expired generation is returned. Any other header is queued without producer
-// authorization and zero is returned, as for a verdict that had expired
-// before admission began. Withholding it would leave a hole in the
-// connection's headers: the next one does not fit the queue, which is then
-// discarded and the peer re-intersected. A block publication waiting on the
-// pin's lock expires the verdict between the currency check and the pin.
+// With no verdict pinned, the header is queued without producer authorization
+// and zero is returned, as for a verdict that had expired before admission
+// began: a block publication waiting on the pin's lock expires the verdict
+// between the currency check and the pin, and one under way defers the second
+// verification. Withholding the header would leave a hole in the connection's
+// headers: the next one does not fit the queue, which is then discarded and
+// the peer re-intersected. Only a header that mustAuthorize and cannot be
+// verified again is withheld, and the expired generation is returned.
 func (ls *LedgerState) pinChainsyncHeaderVerdict(
 	e ChainsyncEvent,
 	pending *pendingPublishes,
@@ -5121,7 +5190,7 @@ func (ls *LedgerState) pinChainsyncHeaderVerdict(
 	if err != nil && !IsHeaderVerificationDeferred(err) {
 		return 0, nil, ls.rejectChainsyncHeaderVerification(e, pending, err)
 	}
-	if release == nil && !mustAuthorize {
+	if release == nil && (!mustAuthorize || reverify != nil) {
 		ls.config.Logger.Debug(
 			"queueing chainsync header without producer authorization after it expired before admission",
 			"component", "ledger",
@@ -5136,7 +5205,6 @@ func (ls *LedgerState) pinChainsyncHeaderVerdict(
 			"component", "ledger",
 			"slot", e.Point.Slot,
 			"hash", hex.EncodeToString(e.Point.Hash),
-			"error", err,
 		)
 		return generation, nil, nil
 	}
@@ -5178,15 +5246,21 @@ func (ls *LedgerState) handleEventChainsyncBlockHeaderWithPending(
 	pending *pendingPublishes,
 ) error {
 	admissionResolved := false
+	// A fork header that is not admitted to our queue can still be the parent
+	// of headers that make its chain the better one. Those are verified
+	// against it, so it stays in the peer's history.
+	keepPeerHeaderHistory := false
 	defer func() {
 		if !admissionResolved {
-			if eventtypes.IsReplay(e) {
-				ls.removePeerHeaderHistoryFrom(
-					connIdKey(e.ConnectionId),
-					e.Point,
-				)
+			if !keepPeerHeaderHistory {
+				if e.peerHeaderHistoryReplay {
+					ls.removePeerHeaderHistoryFrom(
+						connIdKey(e.ConnectionId),
+						e.Point,
+					)
+				}
+				queuePeerHeaderHistoryInvalidation(pending, e)
 			}
-			queuePeerHeaderHistoryInvalidation(pending, e)
 			ls.completeChainsyncHeaderAdmission(e, pending, false)
 		}
 	}()
@@ -5467,6 +5541,7 @@ func (ls *LedgerState) handleEventChainsyncBlockHeaderWithPending(
 					"chain_tip_hash", notFitErr.TipHash(),
 					"connection_id", e.ConnectionId.String(),
 				)
+				keepPeerHeaderHistory = producerAuthorized
 				return nil
 			}
 			// A header still on the authoritative primary chain is a
@@ -5564,6 +5639,8 @@ func (ls *LedgerState) handleEventChainsyncBlockHeaderWithPending(
 				}
 				if pointMatches(ls.chain.HeaderTip().Point, e.Point) {
 					completeAdmitted()
+				} else {
+					keepPeerHeaderHistory = ls.forkCandidateHolds(e.Point)
 				}
 				return nil
 			}
@@ -5588,7 +5665,9 @@ func (ls *LedgerState) handleEventChainsyncBlockHeaderWithPending(
 					event.ChainsyncResyncReasonPersistentFork,
 					pending,
 				)
+				return nil
 			}
+			keepPeerHeaderHistory = true
 			return nil
 		}
 		if errors.Is(err, chain.ErrHeaderQueueFull) {
@@ -7286,8 +7365,12 @@ func (ls *LedgerState) handleEventBlockfetchBlockDeferredInternal(
 				time.Since(ls.activeBlockfetchStart),
 			)
 		}
+		// The armed timer is the near-tip first-block watchdog whatever its
+		// escalated duration: after repeated misses that duration equals
+		// blockfetchBusyTimeout, and the first block must still start a fresh
+		// streaming window rather than leave only the remainder.
 		if ls.chainsyncBlockfetchTimeoutTimer != nil &&
-			ls.activeBlockfetchTimeout == blockfetchNearTipTimeout {
+			ls.activeNearTipFirstBlockWatchdog {
 			ls.armBlockfetchTimeoutForLocked(
 				ls.activeBlockfetchConnId,
 				blockfetchBusyTimeout,
@@ -7836,6 +7919,9 @@ func (s blockfetchRangeFailureState) matches(point ocommon.Point) bool {
 func (ls *LedgerState) noteBlockfetchRangeProgress(point ocommon.Point) {
 	if ls.blockfetchRangeFailure.matches(point) {
 		ls.blockfetchRangeFailure = blockfetchRangeFailureState{}
+	}
+	if ls.nearTipTimeoutEscalation.matches(point) {
+		ls.nearTipTimeoutEscalation = nearTipTimeoutEscalationState{}
 	}
 }
 
@@ -9843,9 +9929,9 @@ func (ls *LedgerState) saveBoundarySnapshot(
 // metrics. Under fork candidate validation it runs RATIFY at once in the
 // transaction, so the candidate's next boundary enacts what the candidate
 // ratified, reading the boundary's mark distribution through the validation
-// stake hook rather than the snapshot manager's shared pending one. Any other
-// validation rollover, and a Dijkstra boundary, which needs the mark
-// distribution taken after enactment, skips RATIFY.
+// stake hook rather than the snapshot manager's shared pending one. At a
+// Dijkstra boundary that read follows enactment, as SNAP does. Any other
+// validation rollover skips RATIFY.
 func (ls *LedgerState) processEpochRolloverWithOptions(
 	ctx context.Context,
 	txn ledgerdb.Txn,
@@ -10348,7 +10434,7 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 	if err := timePhase(
 		currentEpoch.EpochId+1, "pool_reap", func() error {
 			return ls.engine().ApplyPoolRetirements(ctx,
-				txn, currentEpoch.EpochId+1, epochStartSlot,
+				txn, currentEpoch.EpochId+1, epochStartSlot, currentEra.Id,
 			)
 		},
 	); err != nil {
@@ -10478,12 +10564,10 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 	applyRatification := func() error {
 		// Only fork candidate validation can reach the boundary that enacts
 		// what this one ratifies; a transaction validation session ticks a
-		// single boundary. A Dijkstra boundary ratifies against the mark
-		// distribution taken after enactment, which a validation rollover
-		// does not capture, and without a validation stake hook there is no
+		// single boundary. Without a validation stake hook there is no
 		// distribution to tally.
 		if validationOnly && replay == nil &&
-			(!forkCandidateValidationFrom(ctx) || snapshotAfterEnactment ||
+			(!forkCandidateValidationFrom(ctx) ||
 				ls.validationBoundarySPOStakeHookFn() == nil) {
 			return nil
 		}
@@ -10798,6 +10882,13 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 		if plan := govOut.Ratification; plan != nil {
 			plan.SetBoundarySPOState(currentBoundarySPOState)
 		}
+		if err := applyRatification(); err != nil {
+			return nil, err
+		}
+	} else if snapshotAfterEnactment {
+		// The same post-enactment, post-HARDFORK point as the live rollover.
+		// No SNAP is captured: the validation stake hook reconstructs the
+		// distribution from this transaction.
 		if err := applyRatification(); err != nil {
 			return nil, err
 		}
@@ -11264,6 +11355,86 @@ func blockfetchTimeout(headerCount int) time.Duration {
 	return blockfetchBusyTimeout
 }
 
+// nearTipTimeoutEscalationState counts first-block timeouts of one near-tip
+// range, identified by its start point. Each miss doubles that range's
+// first-block bound, capped at blockfetchBusyTimeout, so a link whose latency
+// exceeds the base bound is eventually given time to answer instead of being
+// recycled at the same bound forever. Unlike blockfetchRangeFailureState this
+// counts timeouts, and it never drops the queue or forces a re-sync: it only
+// lengthens the wait.
+type nearTipTimeoutEscalationState struct {
+	slot   uint64
+	hash   string
+	misses int
+}
+
+func (s nearTipTimeoutEscalationState) matches(point ocommon.Point) bool {
+	return s.misses > 0 &&
+		s.slot == point.Slot &&
+		s.hash == string(point.Hash)
+}
+
+// nearTipFirstBlockTimeout returns the first-block bound after the given
+// number of timeouts of the same range: the base bound doubled per miss,
+// never above blockfetchBusyTimeout.
+func nearTipFirstBlockTimeout(misses int) time.Duration {
+	timeout := blockfetchNearTipTimeout
+	for i := 0; i < misses && timeout < blockfetchBusyTimeout; i++ {
+		timeout *= 2
+	}
+	return min(timeout, blockfetchBusyTimeout)
+}
+
+// blockfetchTimeoutLocked is blockfetchTimeout for the queued header range,
+// applying the escalation recorded for that range.
+//
+// The caller must hold chainsyncBlockfetchMutex.
+func (ls *LedgerState) blockfetchTimeoutLocked() time.Duration {
+	timeout, _, _ := ls.blockfetchDispatchPolicyLocked()
+	return timeout
+}
+
+// blockfetchDispatchPolicyLocked returns the first watchdog bound for the
+// queued header range, whether that range takes the near-tip first-block
+// policy, and the range's start point.
+//
+// The caller must hold chainsyncBlockfetchMutex.
+func (ls *LedgerState) blockfetchDispatchPolicyLocked() (
+	time.Duration,
+	bool,
+	ocommon.Point,
+) {
+	timeout := blockfetchTimeout(ls.chain.HeaderCount())
+	if timeout != blockfetchNearTipTimeout {
+		return timeout, false, ocommon.Point{}
+	}
+	start, _ := ls.chain.HeaderRange(BlockfetchBatchSize)
+	if ls.nearTipTimeoutEscalation.matches(start) {
+		timeout = nearTipFirstBlockTimeout(
+			ls.nearTipTimeoutEscalation.misses,
+		)
+	}
+	return timeout, true, start
+}
+
+// noteNearTipFirstBlockTimeoutLocked records a first-block timeout of the
+// near-tip range starting at start.
+//
+// The caller must hold chainsyncBlockfetchMutex.
+func (ls *LedgerState) noteNearTipFirstBlockTimeoutLocked(
+	start ocommon.Point,
+) {
+	if ls.nearTipTimeoutEscalation.matches(start) {
+		ls.nearTipTimeoutEscalation.misses++
+		return
+	}
+	ls.nearTipTimeoutEscalation = nearTipTimeoutEscalationState{
+		slot:   start.Slot,
+		hash:   string(start.Hash),
+		misses: 1,
+	}
+}
+
 // armBlockfetchTimeoutLocked arms the timeout before the request leaves the
 // blockfetch mutex. A peer can send StartBatch and blocks immediately, so the
 // timer must exist before the external request is allowed to run.
@@ -11272,10 +11443,10 @@ func blockfetchTimeout(headerCount int) time.Duration {
 func (ls *LedgerState) armBlockfetchTimeoutLocked(
 	connId ouroboros.ConnectionId,
 ) {
-	ls.armBlockfetchTimeoutForLocked(
-		connId,
-		blockfetchTimeout(ls.chain.HeaderCount()),
-	)
+	timeout, nearTip, start := ls.blockfetchDispatchPolicyLocked()
+	ls.armBlockfetchTimeoutForLocked(connId, timeout)
+	ls.activeNearTipFirstBlockWatchdog = nearTip
+	ls.activeNearTipStart = start
 }
 
 // armBlockfetchTimeoutForLocked replaces the active watchdog. Replacing the
@@ -11297,6 +11468,7 @@ func (ls *LedgerState) armBlockfetchTimeoutForLocked(
 	ls.chainsyncBlockfetchTimerGeneration++
 	currentGeneration := ls.chainsyncBlockfetchTimerGeneration
 	ls.activeBlockfetchTimeout = timeout
+	ls.activeNearTipFirstBlockWatchdog = false
 
 	// Start timeout timer for blockfetch operation. Near-tip windows use the
 	// stricter first-block policy; bulk windows keep the catch-up bound. The
@@ -11333,7 +11505,7 @@ func (ls *LedgerState) activeBlockfetchWatchdog() time.Duration {
 	if ls.activeBlockfetchTimeout > 0 {
 		return ls.activeBlockfetchTimeout
 	}
-	return blockfetchTimeout(ls.chain.HeaderCount())
+	return ls.blockfetchTimeoutLocked()
 }
 
 // waitForBlockfetchRequestLocked drains a previous request before allowing
@@ -11852,6 +12024,11 @@ func (ls *LedgerState) handleBlockfetchTimeoutLocked(
 		BlockfetchBatchSize,
 		BlockfetchMaxRangeBytes,
 	)
+	// Classify from the range as dispatched: headers queued while the request
+	// was in flight must not hide a genuine first-block miss.
+	if !ls.firstBlockReceived && ls.activeNearTipFirstBlockWatchdog {
+		ls.noteNearTipFirstBlockTimeoutLocked(ls.activeNearTipStart)
+	}
 	excluded := []ouroboros.ConnectionId{currentConnId}
 	shadowConnId := ls.shadowBlockfetchConnId
 	if connIdKey(shadowConnId) != "" &&

@@ -265,3 +265,78 @@ func TestStateOverlayViewReportsMovedBase(t *testing.T) {
 	require.False(t, none.Moved())
 	require.Zero(t, none.Empty().Len())
 }
+
+// errorOnceBase fails the first DRep lookup and answers every later one.
+type errorOnceBase struct {
+	*countingBase
+	failed bool
+}
+
+func (b *errorOnceBase) DRepRegistration(
+	lcommon.Credential,
+) (*lcommon.DRepRegistration, error) {
+	if !b.failed {
+		b.failed = true
+		return nil, errors.New("DRep lookup failed")
+	}
+	return nil, nil
+}
+
+// TestStateOverlayViewRefoldsAfterError fails a View part way through its
+// second transaction, after that transaction's withdrawal was applied, and
+// expects the next View to fold again from the first transaction.
+func TestStateOverlayViewRefoldsAfterError(t *testing.T) {
+	t.Parallel()
+
+	// A withdrawal of 40 followed by a DRep update, which looks up the DRep.
+	second, err := cbor.Encode([]any{map[uint]any{
+		0: cbor.Tag{Number: 258, Content: []any{
+			[]any{make([]byte, 32), uint64(0)},
+		}},
+		1: []any{[]any{append([]byte{0x61}, make([]byte, 28)...), uint64(1)}},
+		2: uint64(1),
+		4: cbor.Tag{Number: 258, Content: []any{
+			[]any{uint64(18), []any{uint64(0), make([]byte, 28)}, nil},
+		}},
+		5: map[cbor.ByteString]uint64{
+			cbor.NewByteString(append([]byte{0xe1}, foldStakeKey...)): 40,
+		},
+	}, map[uint]any{}, true, nil})
+	require.NoError(t, err)
+	overlay := utxoref.NewStateOverlay()
+	overlay.ApplyEncoded(
+		uint(conway.EraIdConway),
+		foldWithdrawalCbor(t, 0x01),
+	)
+	overlay.ApplyEncoded(uint(conway.EraIdConway), second)
+	base := &errorOnceBase{countingBase: newCountingBase()} // balance 100
+
+	// The resolver is asked once for each transaction a View folds.
+	var folded []lcommon.Blake2b256
+	resolve := func(
+		tx lcommon.Transaction,
+	) (lcommon.ProtocolParameters, error) {
+		folded = append(folded, tx.Hash())
+		return nil, nil
+	}
+
+	_, err = overlay.View(base, resolve, 0)
+	require.ErrorContains(t, err, "DRep lookup failed")
+	require.Len(t, folded, 2)
+	firstFold := folded
+
+	folded = nil
+	view, err := overlay.View(base, resolve, 0)
+	require.NoError(t, err)
+	require.Equal(
+		t,
+		firstFold,
+		folded,
+		"the View after an error must start again from the first transaction",
+	)
+	var cred lcommon.Credential
+	copy(cred.Credential[:], foldStakeKey)
+	balance, err := view.RewardAccountBalance(cred)
+	require.NoError(t, err)
+	require.Equal(t, uint64(60), *balance)
+}

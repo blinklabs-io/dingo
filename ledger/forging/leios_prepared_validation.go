@@ -172,7 +172,15 @@ func selectPreparedLeiosTransactions(
 					uint64(len(candidate.Cbor)) > limits.ranking.maxTxSize {
 					selectingRanking = false
 				}
-				tx, err := validate(raw, consumed, created)
+				var tx lcommon.Transaction
+				err = guardTxValidation(
+					candidate.Hash,
+					basis.onTxValidationPanic,
+					func() (err error) {
+						tx, err = validate(raw, consumed, created)
+						return err
+					},
+				)
 				if err != nil {
 					continue
 				}
@@ -335,7 +343,15 @@ func selectParallelPreparedLeiosTransactions(
 					) > limits.ranking.maxTxSize {
 					selectingRanking = false
 				}
-				tx, err := validate(candidate.prepared, consumed, created)
+				var tx lcommon.Transaction
+				err = guardTxValidation(
+					candidate.mempool.Hash,
+					basis.onTxValidationPanic,
+					func() (err error) {
+						tx, err = validate(candidate.prepared, consumed, created)
+						return err
+					},
+				)
 				if err != nil {
 					continue
 				}

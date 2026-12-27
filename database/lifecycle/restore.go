@@ -634,6 +634,9 @@ func restoreValidated(
 	if err := validateRestoreWorkParent(workParent); err != nil {
 		return Manifest{}, err
 	}
+	if err := CheckRestoreLayout(targetDataDir); err != nil {
+		return Manifest{}, err
+	}
 	workRoot, err := os.OpenRoot(workParent)
 	if err != nil {
 		return Manifest{}, fmt.Errorf(

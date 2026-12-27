@@ -85,6 +85,15 @@ type Manager struct {
 	// persist it once the new epoch row (nonce, boundary slot, protocol version)
 	// exists. See ComputeEpochBoundarySnapshot.
 	pendingBoundary *pendingBoundarySnapshot
+
+	// cleanedEpoch is the newest epoch whose post-boundary cleanup finished;
+	// hasCleanedEpoch is false until one has. The ledger announces each
+	// boundary twice (slot clock, then the committed rollover), so a
+	// notification at or below it is a repeat and is skipped. A failed
+	// cleanup leaves it unchanged so the next notification retries.
+	// Guarded by mu.
+	cleanedEpoch    uint64
+	hasCleanedEpoch bool
 }
 
 // pendingBoundarySnapshot is a SNAP-point stake distribution plus the exact
@@ -501,8 +510,8 @@ func (m *Manager) Start(ctx context.Context) error {
 	m.cancel = cancel
 	m.running = true
 
-	// Subscribe to epoch transitions using a channel so we can drain
-	// stale events during rapid sync (e.g., devnet with 500ms epochs).
+	// Subscribe by channel: every transition is handled in order, and
+	// handleEpochTransition skips the repeat of a finished epoch.
 	var evtCh <-chan event.Event
 	m.subscriptionId, evtCh = m.eventBus.Subscribe(
 		event.EpochTransitionEventType,
@@ -633,8 +642,10 @@ func (m *Manager) epochTransitionLoop(
 }
 
 // handleEpochTransition rotates and prunes the snapshots after an epoch
-// boundary. The boundary's mark snapshot is captured by the ledger inside its
-// rollover transaction (CaptureEpochBoundarySnapshot), the only capture.
+// boundary, once per epoch: a repeat notification for a finished epoch is a
+// no-op, and one after a failure retries. The boundary's mark snapshot is
+// captured by the ledger inside its rollover transaction
+// (CaptureEpochBoundarySnapshot), the only capture.
 func (m *Manager) handleEpochTransition(
 	ctx context.Context,
 	evt event.EpochTransitionEvent,
@@ -648,6 +659,18 @@ func (m *Manager) handleEpochTransition(
 		"snapshot_slot", evt.SnapshotSlot,
 	)
 
+	m.mu.RLock()
+	done := m.hasCleanedEpoch && evt.NewEpoch <= m.cleanedEpoch
+	m.mu.RUnlock()
+	if done {
+		m.logger.Debug(
+			"epoch transition already handled, skipping",
+			"component", "snapshot",
+			"epoch", evt.NewEpoch,
+		)
+		return nil
+	}
+
 	// Rotate snapshots (Mark→Set→Go)
 	m.rotateSnapshots(ctx, evt.NewEpoch)
 
@@ -655,6 +678,13 @@ func (m *Manager) handleEpochTransition(
 	if err := m.cleanupOldSnapshots(ctx, evt.NewEpoch); err != nil {
 		return fmt.Errorf("cleanup old snapshots: %w", err)
 	}
+
+	m.mu.Lock()
+	if !m.hasCleanedEpoch || evt.NewEpoch > m.cleanedEpoch {
+		m.cleanedEpoch = evt.NewEpoch
+		m.hasCleanedEpoch = true
+	}
+	m.mu.Unlock()
 
 	m.logger.Info(
 		"epoch transition complete",

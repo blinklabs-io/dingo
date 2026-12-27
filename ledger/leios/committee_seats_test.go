@@ -48,6 +48,13 @@ func TestCommitteeSeatsForEpoch(t *testing.T) {
 			"seat %d key",
 			i,
 		)
+		require.Equal(
+			t,
+			member.PoolKeyHash,
+			seats[i].PoolKeyHash.Bytes(),
+			"seat %d pool id",
+			i,
+		)
 		total.Add(total, seats[i].Weight)
 	}
 	// Every pool is seated, so the weights make up the whole stake.

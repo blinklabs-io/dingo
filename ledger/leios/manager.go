@@ -379,6 +379,9 @@ type VoteManagerConfig struct {
 	// which a relayed vote can no longer contribute to a usable certificate.
 	// Zero falls back to DefaultPipelineTiming().CertifyByDeadlineSlots.
 	CertifyByDeadlineSlots uint64
+	// CertificationGap is PipelineManagerConfig.CertificationGap: the
+	// deadline above is moved out to stay past it.
+	CertificationGap func(announcingSlot uint64) (uint64, error)
 }
 
 // resolvedVote is a vote resolved to the election it counts in: the
@@ -623,6 +626,7 @@ type VoteManager struct {
 	// Relayed votes remain useful after local vote production closes, while
 	// the pipeline can still build and accept a certificate.
 	certifyByDeadlineSlots uint64
+	certificationGap       func(uint64) (uint64, error)
 	metrics                *voteManagerMetrics
 	// scheduledVotes holds the timer of each announcement waiting for its
 	// vote window to open, guarded by mu. A timer fires at most once, and
@@ -788,6 +792,7 @@ func NewVoteManager(cfg VoteManagerConfig) (*VoteManager, error) {
 		scheduledVotes:         make(map[lcommon.Blake2b256]scheduledVote),
 		voteWindows:            make(map[lcommon.Blake2b256]*voteWindowRecord),
 		certifyByDeadlineSlots: certifyByDeadlineSlots,
+		certificationGap:       cfg.CertificationGap,
 		committees:             make(map[uint64]*epochEntry),
 		committeeInFlight:      make(map[uint64]*committeeComputation),
 		committeeStopCh:        make(chan struct{}),
@@ -1499,8 +1504,8 @@ func (m *VoteManager) CommitteeForEpoch(epoch uint64) (*Committee, error) {
 }
 
 // CommitteeSeat is one seat of an epoch's voting committee as served over
-// local state query: the seat's share of the active stake and the BLS key
-// that votes for it.
+// local state query: the seat's share of the active stake, the BLS key that
+// votes for it, and the pool holding it.
 type CommitteeSeat struct {
 	// Weight is the member's stake over the total active stake, the same
 	// fraction certificate quorum is measured against.
@@ -1508,6 +1513,8 @@ type CommitteeSeat struct {
 	// PublicKey is the compressed BLS verification key, nil while the seat
 	// has no resolved key.
 	PublicKey []byte
+	// PoolKeyHash is the key hash of the pool holding the seat.
+	PoolKeyHash lcommon.PoolKeyHash
 }
 
 // CommitteeSeatsForEpoch returns the seats of an epoch's voting committee in
@@ -1531,11 +1538,20 @@ func (m *VoteManager) CommitteeSeatsForEpoch(
 	}
 	seats := make([]CommitteeSeat, 0, len(committee.Members))
 	for _, member := range committee.Members {
+		poolKeyHash, err := lcommon.NewBlake2b224Checked(member.PoolKeyHash)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"leios committee voter %d pool key hash: %w",
+				member.VoterId,
+				err,
+			)
+		}
 		seat := CommitteeSeat{
 			Weight: new(big.Rat).SetFrac(
 				new(big.Int).SetUint64(member.Stake),
 				new(big.Int).SetUint64(committee.TotalActiveStake),
 			),
+			PoolKeyHash: poolKeyHash,
 		}
 		if pub, ok := m.resolveVoterKey(entry, member.PoolKeyHash); ok &&
 			pub != nil {
@@ -2038,6 +2054,19 @@ func (m *VoteManager) resolveVoterKey(
 	return key, ok
 }
 
+// voteAdmissionSlots is how far behind the current slot a vote for the
+// endorser block announced at slot is still admitted: its certification
+// deadline.
+func (m *VoteManager) voteAdmissionSlots(slot uint64) uint64 {
+	return timingForSlot(
+		PipelineTiming{CertifyByDeadlineSlots: m.certifyByDeadlineSlots},
+		slot,
+		m.slotProvider.CurrentOrTipSlot(),
+		m.epochProvider,
+		m.certificationGap,
+	).CertifyByDeadlineSlots
+}
+
 // slotWindowCheck reports whether a vote slot falls within the supplied past
 // bound and the shared future bound around the current (or tip) slot.
 func (m *VoteManager) slotWindowCheck(slot, pastBound uint64) error {
@@ -2251,7 +2280,7 @@ func (m *VoteManager) HandleLegacyVote(
 	// out-of-window slots must not get that far.
 	if err := m.slotWindowCheck(
 		vote.slotNo,
-		m.certifyByDeadlineSlots,
+		m.voteAdmissionSlots(vote.slotNo),
 	); err != nil {
 		return m.rejectIncomingVote(connKey, "slot_window", vote, err)
 	}
@@ -2362,7 +2391,7 @@ func (m *VoteManager) handleResolvedPrototypeVote(
 	}
 	if err := m.slotWindowCheck(
 		record.slot,
-		m.certifyByDeadlineSlots,
+		m.voteAdmissionSlots(record.slot),
 	); err != nil {
 		return m.rejectIncomingVote(
 			connKey,

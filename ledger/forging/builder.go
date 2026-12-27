@@ -23,6 +23,7 @@ import (
 	"hash"
 	"log/slog"
 	"math"
+	"runtime/debug"
 	"time"
 
 	"github.com/blinklabs-io/dingo/internal/tracing"
@@ -48,6 +49,9 @@ type MempoolTransaction struct {
 	Hash string
 	Cbor []byte
 	Type uint
+	// Decoded may carry the transaction parsed while ordering a forging snapshot.
+	// Its CBOR must match Cbor; otherwise the builder decodes Cbor itself.
+	Decoded ledger.Transaction
 }
 
 // MempoolProvider provides access to mempool transactions.
@@ -381,6 +385,10 @@ type DefaultBlockBuilder struct {
 	// every ranking block, not only those carrying Leios data.
 	leiosHeaderExtension bool
 	protocolMinor        uint64
+	// onTxValidationPanic receives a panic recovered from re-validating one
+	// transaction. It logs it until NewBlockForger replaces it with the
+	// forger's reporter, which also counts it.
+	onTxValidationPanic func(recovered any)
 }
 
 // BlockBuilderConfig holds configuration for the DefaultBlockBuilder.
@@ -446,11 +454,38 @@ func NewDefaultBlockBuilder(
 		txValidator:     cfg.TxValidator,
 
 		leiosHeaderExtension: cfg.LeiosHeaderExtension,
+		onTxValidationPanic: func(recovered any) {
+			cfg.Logger.Error(
+				"transaction validation panic recovered",
+				"component", "forging",
+				"panic", recovered,
+				"stack", string(debug.Stack()),
+			)
+		},
 	}, nil
+}
+
+// setTxValidationPanicReporter replaces the reporter of re-validation panics.
+// It must be called before the first build.
+func (b *DefaultBlockBuilder) setTxValidationPanicReporter(
+	report func(recovered any),
+) {
+	b.onTxValidationPanic = report
 }
 
 // BuildBlock creates a new block for the given slot, extending the live chain
 // tip. Returns the block and its CBOR encoding.
+// TxValidationSettledChan forwards the TxValidator's settled channel, so the
+// forger can wait out a ledger transition that made selection stale. It
+// returns nil when the TxValidator cannot report one.
+func (b *DefaultBlockBuilder) TxValidationSettledChan() <-chan struct{} {
+	settler, ok := b.txValidator.(txValidationSettler)
+	if !ok {
+		return nil
+	}
+	return settler.TxValidationSettledChan()
+}
+
 func (b *DefaultBlockBuilder) BuildBlock(ctx context.Context,
 	slot uint64,
 	kesPeriod uint64,
@@ -853,6 +888,7 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 	) error {
 		endSelection := beginForgePhase(ctx, "block.forge.select")
 		defer endSelection()
+		var txInputKeys []utxoref.Key
 		if limits.era == eraDijkstra {
 			// Base the cheap screen on the encoded size of an empty
 			// body rather than on zero, so it accounts for the body
@@ -914,12 +950,20 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 				continue
 			}
 
-			// Decode the transaction CBOR into a typed era-specific
-			// transaction via the mempool's tx-type tag. The decoded
+			// Use the transaction parsed during fee-density ordering when it
+			// belongs to these bytes; otherwise decode via the mempool's tag. The typed
 			// instance is used only for in-memory inspection (Inputs,
 			// Witnesses, AuxiliaryData) — its raw body / witness CBOR
 			// is what gets stitched into the block below.
-			fullTx, err := decodeMempoolTx(mempoolTx)
+			fullTx := mempoolTx.Decoded
+			var err error
+			if fullTx != nil && (fullTx.Type() != int(mempoolTx.Type) ||
+				!bytes.Equal(fullTx.Cbor(), mempoolTx.Cbor)) {
+				fullTx = nil
+			}
+			if fullTx == nil {
+				fullTx, err = decodeMempoolTx(mempoolTx)
+			}
 			if err != nil {
 				b.logger.Debug(
 					"failed to decode full transaction, skipping",
@@ -1004,11 +1048,17 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 			// withTxValidationSession above/below), so every
 			// transaction in this candidate is checked against the
 			// same UTxO set and protocol parameters.
-			if err := validate(
-				fullTx,
-				consumedInputs,
-				createdOutputs,
-				pendingAccounts,
+			if err := guardTxValidation(
+				mempoolTx.Hash,
+				b.onTxValidationPanic,
+				func() error {
+					return validate(
+						fullTx,
+						consumedInputs,
+						createdOutputs,
+						pendingAccounts,
+					)
+				},
 			); err != nil {
 				b.logger.Debug(
 					"skipping transaction - failed re-validation",
@@ -1022,9 +1072,10 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 			// Check for intra-block double-spends using the consensus spent
 			// set. A phase-2-invalid transaction consumes collateral, not
 			// its regular inputs.
-			txInputKeys := make([]utxoref.Key, 0, len(fullTx.Consumed()))
+			consumed := fullTx.Consumed()
+			txInputKeys = txInputKeys[:0]
 			doubleSpend := false
-			for _, input := range fullTx.Consumed() {
+			for _, input := range consumed {
 				key := utxoref.ForInput(input)
 				if _, exists := consumedInputs[key]; exists {
 					b.logger.Debug(
@@ -1106,29 +1157,11 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 				// block, so letting it stop selection would shorten the
 				// block for a reason unrelated to fullness -- on a
 				// mempool re-validating badly, that is most of it.
-				candidateTransactions := make(
-					[]cbor.RawMessage,
-					0,
-					len(transactions)+1,
-				)
-				candidateTransactions = append(
-					candidateTransactions,
-					transactions...)
-				candidateTransactions = append(
-					candidateTransactions,
+				candidateBodySize := dijkstraBodySizeWithTransaction(
+					dijkstraBodySize,
+					len(transactions),
 					blockTxCbor,
 				)
-				candidateBodyCbor, encodeErr := encodeDijkstraBlockBodyCbor(
-					candidateTransactions,
-					nil,
-				)
-				if encodeErr != nil {
-					return fmt.Errorf(
-						"failed to encode candidate Dijkstra block body: %w",
-						encodeErr,
-					)
-				}
-				candidateBodySize := uint64(len(candidateBodyCbor))
 				if candidateBodySize > maxBlockSize {
 					b.logger.Debug(
 						"block body size limit reached",

@@ -575,7 +575,8 @@ func (n *Node) startBlockProducer(
 		)
 	}
 	// Enable Leios vote emission when a vote signing key is
-	// configured (experimental, leios mode only)
+	// configured (experimental). Votes are cast only once the chain announces
+	// endorser blocks.
 	if err := n.enableLeiosVoting(creds); err != nil {
 		return started, fmt.Errorf("failed to enable leios voting: %w", err)
 	}
@@ -938,14 +939,15 @@ func classifyLeiosAnnouncementValidationError(err error) error {
 }
 
 type mempoolTxView struct {
-	Hash string
-	Cbor []byte
-	Type uint
+	Hash    string
+	Cbor    []byte
+	Type    uint
+	Decoded gledger.Transaction
 }
 
 type mempoolTransactionSource interface {
 	Transactions() []mempool.MempoolTransaction
-	RemoveTxsByHash(hashes []string)
+	RemoveTxsConfirmedAt(slot uint64, hashes []string)
 }
 
 // blockCandidateSource is implemented by mempools that order transactions for
@@ -993,8 +995,11 @@ func (a *ledgerMempoolAdapter) Transactions() []ledger.PendingTransaction {
 	return result
 }
 
-func (a *ledgerMempoolAdapter) RemoveTxsByHash(hashes []string) {
-	a.source.RemoveTxsByHash(hashes)
+func (a *ledgerMempoolAdapter) RemoveTxsConfirmedAt(
+	slot uint64,
+	hashes []string,
+) {
+	a.source.RemoveTxsConfirmedAt(slot, hashes)
 }
 
 // forgingMempoolAdapter adapts mempool.Mempool to forging.MempoolProvider.
@@ -1003,20 +1008,38 @@ type forgingMempoolAdapter struct {
 }
 
 func (a *forgingMempoolAdapter) Transactions() []forging.MempoolTransaction {
-	txs := mempoolTransactions(a.source)
+	var txs []mempoolTxView
+	if candidates, ok := a.source.(interface {
+		BlockCandidatesForForging() ([]mempool.MempoolTransaction, []gledger.Transaction)
+	}); ok {
+		ordered, decoded := candidates.BlockCandidatesForForging()
+		txs = make([]mempoolTxView, len(ordered))
+		for i, tx := range ordered {
+			txs[i] = mempoolTxView{Hash: tx.Hash, Cbor: tx.Cbor, Type: tx.Type}
+			if i < len(decoded) {
+				txs[i].Decoded = decoded[i]
+			}
+		}
+	} else {
+		txs = mempoolTransactions(a.source)
+	}
 	result := make([]forging.MempoolTransaction, len(txs))
 	for i, tx := range txs {
 		result[i] = forging.MempoolTransaction{
-			Hash: tx.Hash,
-			Cbor: tx.Cbor,
-			Type: tx.Type,
+			Hash:    tx.Hash,
+			Cbor:    tx.Cbor,
+			Type:    tx.Type,
+			Decoded: tx.Decoded,
 		}
 	}
 	return result
 }
 
-func (a *forgingMempoolAdapter) RemoveTxsByHash(hashes []string) {
-	a.source.RemoveTxsByHash(hashes)
+func (a *forgingMempoolAdapter) RemoveTxsConfirmedAt(
+	slot uint64,
+	hashes []string,
+) {
+	a.source.RemoveTxsConfirmedAt(slot, hashes)
 }
 
 // The equal-slot alternative path is wired from two existing components

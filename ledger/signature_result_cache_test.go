@@ -33,7 +33,7 @@ import (
 func TestBlockSignaturePreverifyReusesCachedResults(t *testing.T) {
 	t.Parallel()
 	tx := preverifyTestTransactionWithWitness(t, 11, 1)
-	cache := eras.NewSignatureResultCache()
+	cache := eras.NewSignatureResultCache(0)
 	admitted := cache.Verify(tx)
 	require.NotNil(t, admitted)
 

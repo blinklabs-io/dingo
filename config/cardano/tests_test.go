@@ -340,6 +340,18 @@ var pinnedEmbeddedGenesisHashes = map[string]embeddedGenesisHashes{
 		alonzo:  "0f715ff78fcab739c6cb2cc1073eb87d0ffe3514218bfa0337d416f6fbaf7886",
 		conway:  "01649daebfc1ae5646c6aab2bf07533cdf626fd49e270ac4258be7fe253c3cc1",
 	},
+	"vector-mainnet": {
+		byron:   "4f0f35eb49562354c5b686e381ff6159d651616e6b83efee2f6d8bcc60d0cded",
+		shelley: "2dc036ec7f13994762414806fd83efe6e04086b8b978d0f8093cfa33e5668eea",
+		alonzo:  "501e2702bddac606c398acf9733af26857de5c0424f6e421ea524cf7a0c30f99",
+		conway:  "94f5a0eaa77b789bdae334137413b4729fa04926410d4394c2c41fd3754cfb73",
+	},
+	"vector-testnet": {
+		byron:   "c0629408cdd5e92063e217cb0ec9c3d663203fd4a62fa4569b8d9adb80d82d9b",
+		shelley: "e0cee684c016ea3bb360b48878f48c2cc5961939bca0943be9e5162b186c039c",
+		alonzo:  "501e2702bddac606c398acf9733af26857de5c0424f6e421ea524cf7a0c30f99",
+		conway:  "08eba59c8a725375761de7d8a690a6a6d3e14c82020b18f6014dacaca7b4445e",
+	},
 }
 
 // unpinnableEmbeddedNetworks lists embedded networks that deliberately ship no

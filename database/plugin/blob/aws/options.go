@@ -55,8 +55,10 @@ func WithRegion(region string) BlobStoreS3OptionFunc {
 	}
 }
 
-// WithPrefix specifies the S3 object prefix. The prefix is used verbatim so
-// existing configurations retain their object-key layout.
+// WithPrefix specifies the S3 object prefix. A non-empty prefix must end in
+// "/": with a bare prefix such as "foo", the object for a key would be
+// indistinguishable from an object of a sibling prefix that begins with "foo",
+// so NewWithOptions returns an error for it.
 func WithPrefix(prefix string) BlobStoreS3OptionFunc {
 	return func(b *BlobStoreS3) {
 		b.prefix = prefix

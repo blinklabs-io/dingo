@@ -1588,7 +1588,7 @@ func (ls *LedgerState) utxosByAddress(
 	addrs []gledger.Address,
 	limit int,
 	txn ledgerdb.Txn,
-) ([]models.Utxo, error) {
+) ([]lcommon.Utxo, error) {
 	return utxosByAddressFrom(
 		addrs,
 		limit,
@@ -1598,13 +1598,50 @@ func (ls *LedgerState) utxosByAddress(
 	)
 }
 
+// liveUtxosByAddress returns the outputs paid to any of addrs as txn sees the
+// live UTxO set. It reads the set's output index, so its cost follows the
+// outputs filed under the addresses' index bodies, not the size of the set,
+// and walks every live output only while the set has no complete index.
+// Both reads see txn's set snapshot under the batches committed at its pin,
+// so the answer is one state of the set whichever read serves it.
+func (ls *LedgerState) liveUtxosByAddress(
+	addrs []gledger.Address,
+	txn ledgerdb.Txn,
+) ([]lcommon.Utxo, error) {
+	collected := newIndexBodies(len(addrs))
+	for _, addr := range addrs {
+		body, err := addressIndexBody(addr)
+		if err != nil {
+			return nil, fmt.Errorf("address index body: %w", err)
+		}
+		collected.add(body)
+	}
+	bodies := collected.bodies
+	utxos, err := utxosByAddressFrom(
+		addrs, 0,
+		func(fn func(*models.Utxo) error) error {
+			return ls.scanLive(
+				txn, bodies, false, nil,
+				func(u models.Utxo) (bool, error) {
+					return false, fn(&u)
+				},
+			)
+		},
+	)
+	if !errors.Is(err, ErrUtxoSetNotIndexed) &&
+		!errors.Is(err, ErrUtxoSetUnserved) {
+		return utxos, err
+	}
+	return ls.utxosByAddress(addrs, 0, txn)
+}
+
 // utxosByAddressFrom returns up to limit outputs each yields that pay to one
 // of addrs.
 func utxosByAddressFrom(
 	addrs []gledger.Address,
 	limit int,
 	each func(func(*models.Utxo) error) error,
-) ([]models.Utxo, error) {
+) ([]lcommon.Utxo, error) {
 	want := make(map[string]struct{}, len(addrs))
 	for _, a := range addrs {
 		raw, err := a.Bytes()
@@ -1613,21 +1650,21 @@ func utxosByAddressFrom(
 		}
 		want[string(raw)] = struct{}{}
 	}
-	var ret []models.Utxo
+	var ret []lcommon.Utxo
 	errLimit := errors.New("limit reached")
 	err := each(func(u *models.Utxo) error {
-		out, err := u.Decode()
+		utxo, err := decodeLiveUtxo(u)
 		if err != nil {
-			return fmt.Errorf("decode utxo %x#%d: %w", u.TxId, u.OutputIdx, err)
+			return err
 		}
-		raw, err := out.Address().Bytes()
+		raw, err := utxo.Output.Address().Bytes()
 		if err != nil {
 			return err
 		}
 		if _, ok := want[string(raw)]; !ok {
 			return nil
 		}
-		ret = append(ret, *u)
+		ret = append(ret, utxo)
 		if limit > 0 && len(ret) >= limit {
 			return errLimit
 		}
@@ -1642,6 +1679,18 @@ func utxosByAddressFrom(
 // UtxoSetSums walks a live UTxO set's committed stake sums.
 type UtxoSetSums interface {
 	EachSum(fn func(key []byte, lovelace uint64) error) error
+}
+
+// UtxoSetPastSums is implemented by a view of the set at a past point that
+// can move the set's running sums back to that point. EachSumContext calls fn
+// for every non-zero sum as of the point, in key order, and stops once ctx is
+// cancelled, including while it reconstructs the sums before the first call.
+// A view whose set keeps no sums returns ErrUtxoSetUnserved.
+type UtxoSetPastSums interface {
+	EachSumContext(
+		ctx context.Context,
+		fn func(key []byte, lovelace uint64) error,
+	) error
 }
 
 // LivePointerStakes implements types.LiveUtxoSource: the lovelace at each
@@ -1743,16 +1792,17 @@ type UtxoSetIndexedView interface {
 func utxosByAddressInView(
 	addrs []gledger.Address,
 	v UtxoSetView,
-) ([]models.Utxo, error) {
+) ([]lcommon.Utxo, error) {
 	if idx, ok := v.(UtxoSetIndexedView); ok {
-		bodies := make([][]byte, 0, len(addrs))
+		collected := newIndexBodies(len(addrs))
 		for _, addr := range addrs {
 			body, err := addressIndexBody(addr)
 			if err != nil {
 				return nil, fmt.Errorf("address index body: %w", err)
 			}
-			bodies = addIndexBody(bodies, body)
+			collected.add(body)
 		}
+		bodies := collected.bodies
 		utxos, err := utxosByAddressFrom(
 			addrs, 0,
 			func(fn func(*models.Utxo) error) error {
@@ -1776,13 +1826,22 @@ func utxosByAddressInView(
 // liveUtxoView opens the transaction's live set snapshot as of at. An unpinned
 // query returns nil and reads the transaction's current set instead.
 func (ls *LedgerState) liveUtxoView(at QueryPoint, txn ledgerdb.Txn) (UtxoSetView, error) {
+	return ls.utxoSetViewAt(ls.readSet(txn), at)
+}
+
+// utxoSetViewAt opens a view of set as of at, or returns nil for an unpinned
+// at.
+func (ls *LedgerState) utxoSetViewAt(
+	set UtxoSetWriter,
+	at QueryPoint,
+) (UtxoSetView, error) {
 	if !at.pinned() {
 		return nil, nil
 	}
 	if ls.utxoSetFailed.Load() {
 		return nil, errLiveUtxoSetUnavailable
 	}
-	h, ok := ls.readSet(txn).(UtxoSetHistory)
+	h, ok := set.(UtxoSetHistory)
 	if !ok {
 		return nil, ErrUtxoAsOfUnavailable
 	}

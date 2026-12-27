@@ -319,17 +319,17 @@ WHERE epoch = 2 AND folded`,
 	// unfolded, spendable, unguarded credits, so an unrelated grouped read
 	// cannot stand in for it.
 	// SQLite drives it from the unfolded epochs, so it searches the
-	// credential index on (credential, epoch).
+	// partial credential index on (credential, epoch).
 	maintenanceRead := regexp.MustCompile(
 		`(?s)FROM (unfolded_round CROSS JOIN reward_account_output\s+` +
-			`INDEXED BY idx_reward_account_output_credential_epoch|` +
+			`INDEXED BY idx_reward_account_output_credential_unfolded|` +
 			`reward_account_output)\s+WHERE \(credential_tag = \? AND ` +
 			`staking_key IN \(\?(,\?)*\)\) AND spendable AND NOT guarded ` +
 			`AND NOT folded(\s+AND epoch( IN \(\?(,\?)*\)| = round_epoch))?\s+` +
 			`GROUP BY credential_tag, staking_key, epoch`,
 	)
 	pendingSeek := regexp.MustCompile(
-		`idx_reward_account_output_credential_epoch ` +
+		`idx_reward_account_output_credential_unfolded ` +
 			`\(credential_tag=\? AND staking_key=\? AND epoch=\?\)`,
 	)
 	// The pending-credit read first finds the epochs holding an unfolded
@@ -492,7 +492,7 @@ func TestCredentialClaimSeeksOnlyUnfoldedCreditedEpochs(t *testing.T) {
 		require.Contains(
 			t,
 			plan,
-			"idx_reward_account_output_credential_epoch",
+			"idx_reward_account_output_credential_unfolded",
 			plan,
 		)
 		// A full credited-round IN iterator probes folded history too. The

@@ -159,6 +159,12 @@ func MatchesUtxoAddressPatterns(
 	return false, nil
 }
 
+// CredentialIDSubquery selects the dictionary id of the credential hash bound
+// to its placeholder. utxo and address_transaction name their credentials by
+// id; the subquery is uncorrelated, so the planner evaluates it once, and a
+// hash the dictionary does not hold yields NULL and matches no row.
+const CredentialIDSubquery = "(SELECT id FROM credential WHERE hash = ?)" //nolint:gosec // SQL text, not a credential
+
 // AppendUtxoAddressPatternOrBranch appends one coarse SQL branch. Exact
 // addresses are narrowed by their stored credentials and later compared by
 // complete serialized bytes after CBOR resolution.
@@ -187,7 +193,7 @@ func AppendUtxoAddressPatternOrBranch(
 		if len(exactOrs) == 0 {
 			ands = append(
 				ands,
-				"((utxo.payment_key IS NULL OR LENGTH(utxo.payment_key) = 0) AND (utxo.staking_key IS NULL OR LENGTH(utxo.staking_key) = 0))",
+				"(utxo.payment_key_id IS NULL AND utxo.staking_key_id IS NULL)",
 			)
 		} else {
 			ands = append(ands, exactOrs[0])
@@ -202,7 +208,7 @@ func AppendUtxoAddressPatternOrBranch(
 				lcommon.AddressHashSize,
 			)
 		}
-		ands = append(ands, "utxo.payment_key = ?")
+		ands = append(ands, "utxo.payment_key_id = "+CredentialIDSubquery)
 		branchArgs = append(branchArgs, pattern.PaymentPart)
 		if pattern.PaymentScript != nil {
 			ands = append(ands, "utxo.payment_script = ?")
@@ -217,7 +223,7 @@ func AppendUtxoAddressPatternOrBranch(
 				lcommon.AddressHashSize,
 			)
 		}
-		ands = append(ands, "utxo.staking_key = ?")
+		ands = append(ands, "utxo.staking_key_id = "+CredentialIDSubquery)
 		branchArgs = append(branchArgs, pattern.DelegationPart)
 		if pattern.DelegationTag != nil {
 			ands = append(ands, "utxo.credential_tag = ?")
@@ -303,7 +309,8 @@ func AppendIndexedUtxoAddressPatternOrBranch(
 		*ors,
 		"("+branch[0]+" AND EXISTS (SELECT 1 FROM utxo_address"+
 			" WHERE utxo_address.utxo_id = utxo.id"+
-			" AND utxo_address.address = ?))",
+			" AND utxo_address.address_id ="+
+			" (SELECT id FROM address WHERE address = ?)))",
 	)
 	*args = append(append(*args, branchArgs...), rendered)
 	return nil
@@ -363,7 +370,9 @@ func AppendUtxoAddressOrBranchMode(
 		}
 		*ors = append(
 			*ors,
-			"(utxo.payment_script = ? AND utxo.payment_key = ? AND utxo.credential_tag = ? AND utxo.staking_key = ?)",
+			"(utxo.payment_script = ? AND utxo.payment_key_id = "+
+				CredentialIDSubquery+" AND utxo.credential_tag = ? AND "+
+				"utxo.staking_key_id = "+CredentialIDSubquery+")",
 		)
 		*args = append(
 			*args,
@@ -375,7 +384,8 @@ func AppendUtxoAddressOrBranchMode(
 	case hasPayment:
 		*ors = append(
 			*ors,
-			"(utxo.payment_script = ? AND utxo.payment_key = ?)",
+			"(utxo.payment_script = ? AND utxo.payment_key_id = "+
+				CredentialIDSubquery+")",
 		)
 		*args = append(*args, paymentScript, pk.Bytes())
 	case hasStake:
@@ -385,7 +395,8 @@ func AppendUtxoAddressOrBranchMode(
 		}
 		*ors = append(
 			*ors,
-			"(utxo.credential_tag = ? AND utxo.staking_key = ?)",
+			"(utxo.credential_tag = ? AND utxo.staking_key_id = "+
+				CredentialIDSubquery+")",
 		)
 		*args = append(*args, credentialTag, sk.Bytes())
 	}
@@ -510,6 +521,20 @@ const (
 	UtxoHistoryStatusSpent
 )
 
+// UtxoHistoryAssetPath is the access path of a FilterByAsset history read
+// with MatchAllAddresses. Both paths return the same rows.
+type UtxoHistoryAssetPath uint8
+
+const (
+	// UtxoHistoryAssetPathUnset lets the store choose the path.
+	UtxoHistoryAssetPathUnset UtxoHistoryAssetPath = iota
+	// UtxoHistoryAssetPathHoldings reads the asset's holdings first.
+	UtxoHistoryAssetPathHoldings
+	// UtxoHistoryAssetPathCreationOrder reads outputs in creation order from
+	// the cursor.
+	UtxoHistoryAssetPathCreationOrder
+)
+
 // UtxoHistoryQuery selects historical UTxOs in producing-chain order.
 // Created and spent slot bounds are inclusive. A non-nil AssetName matches
 // that exact asset name; nil matches every name under AssetPolicyID. Spent
@@ -538,6 +563,13 @@ type UtxoHistoryQuery struct {
 	// coordinated Database sets it; a store must not assume it otherwise,
 	// because an incomplete index would drop rows.
 	ExactAddressIndexed bool
+	// AssetPath is the access path of a FilterByAsset read with
+	// MatchAllAddresses. When it is unset the store chooses one by counting
+	// the asset's holdings, spent ones included, unless the query names a
+	// transaction, and records the choice here, so a caller paging with the
+	// same query keeps one path and counts once. A caller that changes any field other than After and
+	// Limit resets it.
+	AssetPath UtxoHistoryAssetPath
 }
 
 // UtxoOrderingCursor is the keyset position for SearchUtxos.

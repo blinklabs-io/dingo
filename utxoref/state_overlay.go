@@ -182,8 +182,9 @@ func (o *StateOverlay) Moved() bool {
 // generation of the same ledger, because the folded state caches reads from
 // base and is refolded whenever generation changes.
 //
-// A failure to decode or apply a recorded transaction fails the View, and
-// the next View refolds from the first transaction.
+// A failure to decode, resolve or apply a recorded transaction fails the View,
+// and after such a failure, or a panic in any of those steps, the next View
+// refolds from the first transaction.
 func (o *StateOverlay) View(
 	base lcommon.LedgerState,
 	resolve ProtocolParametersResolver,
@@ -216,6 +217,16 @@ func (o *StateOverlay) View(
 		o.folded = 0
 	}
 	o.base.LedgerState = base
+
+	// If the fold stops early, by error or panic, then discard the state, which
+	// may hold part of a transaction, so that no later View applies it twice.
+	completed := false
+	defer func() {
+		if !completed {
+			o.state = nil
+		}
+	}()
+
 	for o.folded < len(o.entries) {
 		entry := o.entries[o.folded]
 		tx := entry.tx
@@ -223,7 +234,6 @@ func (o *StateOverlay) View(
 			var err error
 			tx, err = safedecode.Transaction(entry.txType, entry.cbor)
 			if err != nil {
-				o.state = nil
 				return nil, fmt.Errorf("decode pending transaction: %w", err)
 			}
 		}
@@ -232,7 +242,6 @@ func (o *StateOverlay) View(
 			var err error
 			pp, err = resolve(tx)
 			if err != nil {
-				o.state = nil
 				return nil, fmt.Errorf(
 					"resolve pending transaction %s parameters: %w",
 					tx.Hash(), err,
@@ -240,8 +249,6 @@ func (o *StateOverlay) View(
 			}
 		}
 		if err := o.state.ApplyTransaction(effectsOnly(tx), pp); err != nil {
-			// A failed application can leave the transaction half applied.
-			o.state = nil
 			return nil, fmt.Errorf(
 				"apply pending transaction %s: %w",
 				tx.Hash(),
@@ -250,6 +257,9 @@ func (o *StateOverlay) View(
 		}
 		o.folded++
 	}
+
+	completed = true
+
 	return o.state, nil
 }
 

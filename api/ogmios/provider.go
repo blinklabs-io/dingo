@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
-	"slices"
 	"strconv"
 
 	"github.com/blinklabs-io/dingo/internal/apiconfig"
@@ -83,6 +82,8 @@ type ProviderDependencies struct {
 	// queryNetwork/genesisConfiguration answers with. Nil leaves it answering
 	// an internal error.
 	Genesis GenesisSource
+	// NetworkMagic identifies the network GET /health names.
+	NetworkMagic uint32
 }
 
 // RegisterProvider registers the built-in Ogmios transport.
@@ -138,6 +139,9 @@ func RegisterProvider(host *plugin.Host) error {
 				maxRequestBytes:   cfg.MaxRequestBytes,
 				maxQueuedRequests: cfg.MaxQueuedRequests,
 				maxQueuedBytes:    cfg.MaxQueuedBytes,
+				health: newHealth(
+					deps.Chain, deps.LedgerState, deps.NetworkMagic,
+				),
 				newSession: newSessionFactory(
 					&txSubmission{mempool: deps.Mempool, ledger: deps.Ledger},
 					deps.MempoolMonitor,
@@ -181,9 +185,6 @@ func newSessionFactory(
 			},
 			admit:    sync.admit,
 			finished: sync.finished,
-			websocketOnly: append(
-				slices.Clone(chainSyncMethods), ledgerStateHeldMethods...,
-			),
 		}
 	}
 }

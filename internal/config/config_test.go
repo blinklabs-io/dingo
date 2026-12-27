@@ -24,8 +24,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/config/cardano"
 	hostplugin "github.com/blinklabs-io/dingo/plugin"
 	"github.com/blinklabs-io/dingo/topology"
+	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -437,6 +439,41 @@ func TestLoadConfig_EmbeddedDefaults(t *testing.T) {
 	}
 	if !topologyConfig.PeerSnapshot.HasRelays() {
 		t.Fatal("expected embedded peer snapshot to contain relays")
+	}
+}
+
+// TestLoadTopologyConfigForEmbeddedNetworks checks that the name of every
+// embedded network gives a peer. A topology file in cardano-node's legacy
+// "Producers" format loads without an error but has no peers, so a node with
+// such an embedded file starts and never connects.
+func TestLoadTopologyConfigForEmbeddedNetworks(t *testing.T) {
+	t.Parallel()
+
+	entries, err := cardano.EmbeddedConfigFS.ReadDir(".")
+	if err != nil {
+		t.Fatalf("reading the embedded root: %v", err)
+	}
+	for _, entry := range entries {
+		network := entry.Name()
+		if network == ouroboros.NetworkDevnet.Name {
+			// A local network has no public peers.
+			continue
+		}
+		tc, err := LoadTopologyConfigFor(&Config{Network: network})
+		if err != nil {
+			t.Errorf("%s: %v", network, err)
+			continue
+		}
+		peers := len(tc.BootstrapPeers)
+		for _, root := range tc.LocalRoots {
+			peers += len(root.AccessPoints)
+		}
+		for _, root := range tc.PublicRoots {
+			peers += len(root.AccessPoints)
+		}
+		if peers == 0 {
+			t.Errorf("%s: the topology has no peers", network)
+		}
 	}
 }
 

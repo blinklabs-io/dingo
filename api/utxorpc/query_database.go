@@ -106,12 +106,25 @@ type committedTransactionLookup interface {
 	) (map[string]uint64, error)
 }
 
+// LiveUtxoReader reads outputs by reference from the ledger's live UTxO set.
+type LiveUtxoReader interface {
+	// UtxosByRefsBounded returns the live outputs of refs and the ledger tip
+	// of the state they were read from.
+	UtxosByRefsBounded(
+		ctx context.Context,
+		refs []models.UtxoId,
+		maxBytes int64,
+	) ([]models.Utxo, ochainsync.Tip, error)
+}
+
 // indexerQueryDatabase reads UTxOs, datums and transactions from the
-// IndexerDB db, reporting store's tip and ready's readiness.
+// IndexerDB db, reporting store's tip and ready's readiness. With live set,
+// outputs by reference come from the ledger's live UTxO set instead.
 type indexerQueryDatabase struct {
 	db    *database.Database
 	store *indexerdb.Store
 	ready apiready.Check
+	live  LiveUtxoReader
 }
 
 // NewIndexerQueryDatabase returns the QueryDatabase over the IndexerDB db,
@@ -122,6 +135,24 @@ func NewIndexerQueryDatabase(
 	ready apiready.Check,
 ) QueryDatabase {
 	return &indexerQueryDatabase{db: db, store: store, ready: ready}
+}
+
+// NewAPIQueryDatabase is the QueryDatabase of an API-tier node: as
+// NewIndexerQueryDatabase, except that outputs by reference are read from
+// live, the ledger's live UTxO set. The IndexerDB follows the ledger, so after
+// a fork it rolls back to the fork point and applies the replacing block in
+// separate commits, seconds after the ledger switched in one; reading the
+// live set answers from the ledger's chain throughout, as node-to-client
+// does.
+func NewAPIQueryDatabase(
+	db *database.Database,
+	store *indexerdb.Store,
+	ready apiready.Check,
+	live LiveUtxoReader,
+) QueryDatabase {
+	return &indexerQueryDatabase{
+		db: db, store: store, ready: ready, live: live,
+	}
 }
 
 func (q *indexerQueryDatabase) Datums(
@@ -174,6 +205,9 @@ func (q *indexerQueryDatabase) UtxosByRefsBounded(
 	refs []models.UtxoId,
 	maxBytes int64,
 ) ([]models.Utxo, ochainsync.Tip, error) {
+	if q.live != nil {
+		return q.live.UtxosByRefsBounded(ctx, refs, maxBytes)
+	}
 	var utxos []models.Utxo
 	tip, err := q.readAtTip(ctx, func(txn *database.Txn) error {
 		var err error
@@ -296,6 +330,17 @@ func (s *queryServiceServer) requireReady(kind ReadinessKind) error {
 		)
 	}
 	return nil
+}
+
+// requireReadyRefs is requireReady for outputs by reference. A store that
+// reads them from the ledger's live UTxO set answers whatever the IndexerDB's
+// lag: the IndexerDB trails the ledger through every fork it rolls back.
+func (s *queryServiceServer) requireReadyRefs() error {
+	if db, ok := s.utxorpc.queryDB().(*indexerQueryDatabase); ok &&
+		db.live != nil {
+		return nil
+	}
+	return s.requireReady(ReadinessCurrent)
 }
 
 func indexerReadinessKind(kind ReadinessKind) indexerdb.Kind {

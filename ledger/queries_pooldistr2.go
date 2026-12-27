@@ -43,15 +43,14 @@ func (ls *LedgerState) queryShelleyPoolDistr2(ctx context.Context, q *olocalstat
 	at QueryPoint,
 	txn ledgerdb.Txn,
 ) (any, error) {
-	// PoolFilter reports all=true with a nil pool list when the query's
-	// StrictMaybe was SNothing, and all=false otherwise -- including for an
-	// explicit SJust of the empty set, which asks for no pools rather than
-	// every pool. PoolStakeDistribution draws that same distinction between a
-	// nil filter and an empty non-nil one, so the filter is built as a non-nil
-	// slice whenever all is false.
-	requested, all := q.PoolFilter()
+	// The reference node hands the ledger the empty set for SNothing
+	// (GetPoolDistr2 in Ouroboros/Consensus/Shelley/Ledger/Query.hs), and the
+	// ledger reads the empty set as every pool, so SJust of the empty set
+	// asks for every pool too. PoolStakeDistribution reads an empty non-nil
+	// filter as no pools, so an empty set maps to the nil filter.
+	requested, _ := q.PoolFilter()
 	var poolFilter []lcommon.PoolKeyHash
-	if !all {
+	if len(requested) > 0 {
 		poolFilter = make([]lcommon.PoolKeyHash, 0, len(requested))
 		for _, poolId := range requested {
 			poolFilter = append(poolFilter, lcommon.PoolKeyHash(poolId))
@@ -86,7 +85,9 @@ func (ls *LedgerState) queryShelleyPoolDistr2(ctx context.Context, q *olocalstat
 
 // queryShelleyPoolDistr answers the legacy GetPoolDistr query. Its distribution
 // is the same point-aware stake snapshot as GetPoolDistr2; the older reply
-// carries only each pool's fraction and VRF hash.
+// carries only each pool's fraction and VRF hash. Unlike GetPoolDistr2, Just
+// the empty set asks for no pools: the reference node filtered by set
+// membership, so it maps to an empty non-nil filter.
 func (ls *LedgerState) queryShelleyPoolDistr(
 	ctx context.Context,
 	q *olocalstatequery.ShelleyPoolDistrQuery,

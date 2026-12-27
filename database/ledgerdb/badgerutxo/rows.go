@@ -513,11 +513,15 @@ func rollbackRowsWithin(
 	if err != nil {
 		return false, nil, err
 	}
+	var undoneAccounts [][]byte
 	for _, e := range entries {
 		if len(e.key) < 10 || len(e.value) < 1 {
 			return false, nil, errors.New(
 				"badgerutxo: malformed state journal entry",
 			)
+		}
+		if row := e.key[9:]; row[0] == AccountTag {
+			undoneAccounts = append(undoneAccounts, row)
 		}
 		if e.value[0] == tombstoneMark {
 			if err := deletePrefixKeys(txn, e.key[9:]); err != nil {
@@ -531,6 +535,9 @@ func rollbackRowsWithin(
 		if err := txn.Delete(e.key); err != nil {
 			return false, nil, err
 		}
+	}
+	if err := noteRolledBackAccounts(txn, undoneAccounts); err != nil {
+		return false, nil, err
 	}
 	if len(entries) > 0 {
 		last = entries[len(entries)-1].key

@@ -615,10 +615,14 @@ func (ls *LedgerState) queryInTxnWithTransition(
 		return ls.queryChainBlockNo(at, txn)
 	case *olocalstatequery.ChainPointQuery:
 		return ls.queryChainPoint(at, txn)
+	case *olocalstatequery.DebugLedgerConfigQuery:
+		return ls.queryDebugLedgerConfig(ctx)
 	case *ChainDepNoncesQuery:
 		return ls.queryChainDepNonces(ctx, at, txn)
 	case *RewardsProvenanceQuery:
 		return ls.queryRewardsProvenance(ctx, q, at, txn)
+	case *DecodedUtxosQuery:
+		return ls.queryDecodedUtxos(ctx, q, at, txn)
 	default:
 		return nil, fmt.Errorf("unsupported query type: %T", q)
 	}
@@ -668,6 +672,28 @@ func (ls *LedgerState) querySystemStart(ctx context.Context) (any, error) {
 		Picoseconds: *big.NewInt(dayPicoseconds),
 	}
 	return ret, nil
+}
+
+// queryDebugLedgerConfig answers the top-level Debug Ledger Config local
+// state query with the hard fork combinator ledger config in cardano-node's
+// encoding. The reply depends only on the node configuration, not on the
+// acquired point.
+func (ls *LedgerState) queryDebugLedgerConfig(
+	ctx context.Context,
+) (cbor.RawMessage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if ls.config.CardanoNodeConfig == nil {
+		return nil, errors.New(
+			"unable to answer debug ledger config without a node configuration",
+		)
+	}
+	ret, err := ls.config.CardanoNodeConfig.DebugLedgerConfigCBOR()
+	if err != nil {
+		return nil, err
+	}
+	return cbor.RawMessage(ret), nil
 }
 
 func (ls *LedgerState) queryChainBlockNo(
@@ -878,13 +904,23 @@ type eraBoundData struct {
 }
 
 // queryAnytime answers the hard-fork combinator's QueryAnytime, which asks
-// about one era whatever the current one is.
+// about one era whatever the current one is. The era index must name an era
+// the node knows: the reference node decodes it against its compiled era
+// list, which holds Dijkstra whether or not the network has enabled it, and
+// closes the connection for any other index, as for an era-tagged block
+// query, so it is an error here rather than an era not yet entered.
 func (ls *LedgerState) queryAnytime(
 	ctx context.Context,
 	query *olocalstatequery.AnytimeQuery,
 	txn ledgerdb.Txn,
 	transitionInfo *hardfork.TransitionInfo,
 ) (any, error) {
+	if eras.GetEraById(query.Era) == nil {
+		return nil, fmt.Errorf(
+			"anytime query for era index %d, which is not in the era list",
+			query.Era,
+		)
+	}
 	switch q := query.Query.(type) {
 	case *olocalstatequery.AnytimeEraStartQuery:
 		return ls.queryEraStart(ctx, query.Era, txn, transitionInfo)
@@ -1029,12 +1065,10 @@ func (ls *LedgerState) eraHistoryBounds(
 		return nil, 0, dbErr
 	}
 	eraEpochs := make([][]models.Epoch, currentIdx+1)
-	for i, entry := range shape.Eras[:currentIdx+1] {
-		epochs, dbErr := ls.ledgerDB().GetEpochsByEra(entry.EraID, txn)
-		if dbErr != nil {
-			return nil, 0, dbErr
+	for _, epoch := range allEpochs {
+		if i, ok := shape.EraIndex(epoch.EraId); ok && i <= currentIdx {
+			eraEpochs[i] = append(eraEpochs[i], epoch)
 		}
-		eraEpochs[i] = epochs
 	}
 	var gapStart []any
 	for i, entry := range shape.Eras[:currentIdx+1] {
@@ -1709,7 +1743,9 @@ func (ls *LedgerState) queryShelleyLeaf(ctx context.Context, query any,
 			),
 		)
 	case *olocalstatequery.ShelleyGetProposalsQuery:
-		return ls.queryShelleyGetProposals(ctx, q.ActionIds.Items(), at, txn)
+		return ledgerProposalsReply(
+			ls.queryShelleyGetProposals(ctx, q.ActionIds.Items(), at, txn),
+		)
 	case *olocalstatequery.ShelleyGovStateQuery:
 		return ls.queryShelleyGovState(ctx, at, txn)
 	case *olocalstatequery.ShelleyDebugChainDepStateQuery:
@@ -2562,7 +2598,7 @@ func (ls *LedgerState) queryShelleyDRepState(
 		if err != nil {
 			return nil, err
 		}
-		allDelegators, err = ls.allDRepDelegators(ctx, txn)
+		allDelegators, err = ls.drepDelegatorsOf(ctx, txn, all)
 		if err != nil {
 			return nil, err
 		}
@@ -2781,6 +2817,27 @@ func (ls *LedgerState) drepRecordedDeposit(ctx context.Context, drep *models.Dre
 		return 0, nil
 	}
 	return *recorded, nil
+}
+
+// drepDelegatorsOf groups the voting delegations to dreps by DRep. When the
+// set serves accounts it reads the accounts its DRep index names for dreps,
+// and the staged ones, rather than every active account; otherwise it is
+// allDRepDelegators.
+func (ls *LedgerState) drepDelegatorsOf(
+	ctx context.Context,
+	txn ledgerdb.Txn,
+	dreps []*models.Drep,
+) (map[string][]olocalstatequery.StakeCredential, error) {
+	if _, ok := ls.ledgerDB().(stagingLedgerDB); !ok {
+		return ls.allDRepDelegators(ctx, txn)
+	}
+	txn, release := ls.readTxn(ctx, txn)
+	defer release()
+	src, ok := ls.accountListSource(txn)
+	if !ok {
+		return ls.allDRepDelegators(ctx, txn)
+	}
+	return src.drepDelegatorsOf(dreps)
 }
 
 // allDRepDelegators groups the voting delegations of the active accounts by
@@ -3058,49 +3115,56 @@ func (ls *LedgerState) queryShelleyUtxoByAddress(
 	at QueryPoint,
 	txn ledgerdb.Txn,
 ) (any, error) {
-	ret := make(map[olocalstatequery.UtxoId]ledger.TransactionOutput)
+	utxos, err := ls.utxosByAddressAt(addrs, at, txn)
+	if err != nil {
+		return nil, err
+	}
+	return utxoMapReply(utxos)
+}
+
+// utxosByAddressAt returns the outputs that pay to one of addrs, live at the
+// tip or at a pinned at.
+func (ls *LedgerState) utxosByAddressAt(
+	addrs []ledger.Address,
+	at QueryPoint,
+	txn ledgerdb.Txn,
+) ([]lcommon.Utxo, error) {
 	if len(addrs) == 0 {
-		return []any{ret}, nil
+		return nil, nil
 	}
 	addrs, err := dedupeAddresses(addrs)
 	if err != nil {
 		return nil, err
 	}
-	var utxos []models.Utxo
 	view, err := ls.liveUtxoView(at, txn)
 	if err != nil {
 		return nil, err
 	}
 	if view != nil {
 		defer view.Close()
-		utxos, err = utxosByAddressInView(addrs, view)
-	} else if at.pinned() {
+		return utxosByAddressInView(addrs, view)
+	}
+	if at.pinned() {
 		return nil, ErrUtxoAsOfUnavailable
-	} else {
-		utxos, err = ls.utxosByAddress(
-			addrs,
-			0,
-			txn,
-		)
 	}
-	if err != nil {
-		return nil, err
-	}
+	return ls.liveUtxosByAddress(addrs, txn)
+}
+
+// utxoMapReply is the GetUTxOByAddress and GetUTxOByTxIn reply holding utxos.
+func utxoMapReply(utxos []lcommon.Utxo) (any, error) {
+	ret := make(
+		map[olocalstatequery.UtxoId]ledger.TransactionOutput,
+		len(utxos),
+	)
 	for _, utxo := range utxos {
-		txOut, err := utxo.Decode()
+		txOut, err := localStateQueryTransactionOutput(utxo.Output)
 		if err != nil {
 			return nil, err
 		}
-		txOut = localStateQueryTransactionOutput(txOut)
-		txId, err := lcommon.NewBlake2b256Checked(utxo.TxId)
-		if err != nil {
-			return nil, fmt.Errorf("utxo by address tx id: %w", err)
-		}
-		utxoId := olocalstatequery.UtxoId{
-			Hash: txId,
-			Idx:  int(utxo.OutputIdx),
-		}
-		ret[utxoId] = txOut
+		ret[olocalstatequery.UtxoId{
+			Hash: utxo.Id.Id(),
+			Idx:  int(utxo.Id.Index()),
+		}] = txOut
 	}
 	return []any{ret}, nil
 }
@@ -3498,9 +3562,22 @@ func (ls *LedgerState) queryShelleyUtxoByTxIn(
 	at QueryPoint,
 	txn ledgerdb.Txn,
 ) (any, error) {
-	ret := make(map[olocalstatequery.UtxoId]ledger.TransactionOutput)
+	utxos, err := ls.utxosByTxInAt(txIns, at, txn)
+	if err != nil {
+		return nil, err
+	}
+	return utxoMapReply(utxos)
+}
+
+// utxosByTxInAt returns the outputs txIns name that are live at the tip or at
+// a pinned at.
+func (ls *LedgerState) utxosByTxInAt(
+	txIns []ledger.ShelleyTransactionInput,
+	at QueryPoint,
+	txn ledgerdb.Txn,
+) ([]lcommon.Utxo, error) {
 	if len(txIns) == 0 {
-		return []any{ret}, nil
+		return nil, nil
 	}
 	refs := make([]models.UtxoId, len(txIns))
 	for i, txIn := range txIns {
@@ -3535,21 +3612,13 @@ func (ls *LedgerState) queryShelleyUtxoByTxIn(
 	if err != nil {
 		return nil, err
 	}
-	for _, utxo := range utxos {
-		txOut, err := utxo.Decode()
+	ret := make([]lcommon.Utxo, 0, len(utxos))
+	for i := range utxos {
+		utxo, err := decodeLiveUtxo(&utxos[i])
 		if err != nil {
 			return nil, err
 		}
-		txOut = localStateQueryTransactionOutput(txOut)
-		txId, err := lcommon.NewBlake2b256Checked(utxo.TxId)
-		if err != nil {
-			return nil, fmt.Errorf("utxo by tx in tx id: %w", err)
-		}
-		utxoId := olocalstatequery.UtxoId{
-			Hash: txId,
-			Idx:  int(utxo.OutputIdx),
-		}
-		ret[utxoId] = txOut
+		ret = append(ret, utxo)
 	}
-	return []any{ret}, nil
+	return ret, nil
 }

@@ -34,6 +34,7 @@ import (
 	rtrace "runtime/trace"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -42,6 +43,7 @@ import (
 	"github.com/blinklabs-io/dingo/chainselection"
 	"github.com/blinklabs-io/dingo/config/cardano"
 	nodeconsensus "github.com/blinklabs-io/dingo/consensus"
+	"github.com/blinklabs-io/dingo/consensus/praos"
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/ledgerdb/dbadapter"
@@ -1018,11 +1020,15 @@ type LedgerStateConfig struct {
 	// MaxConcurrentEvaluations bounds transaction evaluations running at
 	// once across every API front end. Zero, the default, is unlimited.
 	MaxConcurrentEvaluations int
-	PromRegistry             prometheus.Registerer
-	Logger                   *slog.Logger
-	Database                 *database.Database
-	ChainManager             *chain.ChainManager
-	EventBus                 *event.EventBus
+	// MempoolCapacity is the mempool's configured capacity in bytes. It sizes
+	// the signature result cache so that pending transactions stay cached;
+	// zero keeps the minimum size.
+	MempoolCapacity int64
+	PromRegistry    prometheus.Registerer
+	Logger          *slog.Logger
+	Database        *database.Database
+	ChainManager    *chain.ChainManager
+	EventBus        *event.EventBus
 	// UtxoSet is the live UTxO set, the only copy of it: the metadata store
 	// keeps no utxo rows, validation reads only the set, rollbacks roll the
 	// set back from its own journal, and UTxO stake is read from the set.
@@ -1222,8 +1228,8 @@ type LedgerStateConfig struct {
 	CIP0203Enabled bool
 	EnableDijkstra bool
 	// LeiosStorage enables the Leios endorser-block store's lifecycle: the
-	// migration of legacy records out of the shared blob store at start. Only
-	// the leios run mode sets it.
+	// migration of legacy records out of the shared blob store at start. The
+	// node always sets it: any chain can reach Dijkstra.
 	LeiosStorage             bool
 	StartInDijkstra          bool
 	TrustedReplay            bool
@@ -1503,9 +1509,10 @@ type PendingTransaction struct {
 // MempoolProvider provides pending transactions without exposing mempool DTOs.
 type MempoolProvider interface {
 	Transactions() []PendingTransaction
-	// RemoveTxsByHash removes confirmed transactions without cascading to
-	// chained descendants, which remain valid against the updated ledger.
-	RemoveTxsByHash(hashes []string)
+	// RemoveTxsConfirmedAt removes the transactions a block at slot
+	// confirmed, without cascading to chained descendants, which remain
+	// valid against the updated ledger.
+	RemoveTxsConfirmedAt(slot uint64, hashes []string)
 }
 
 // resyncCoalesceRecord tracks when a connection's resync request was last
@@ -1573,6 +1580,20 @@ type tipSnapshot struct {
 	currentTipBlockNonce []byte
 }
 
+// A cached view is tied to one tip publication and primary-chain block
+// withdrawal generation. Some primary rollbacks leave the ledger tip unchanged.
+type localTipPraosViewCacheEntry struct {
+	snapshot    *tipSnapshot
+	withdrawals uint64
+	hash        []byte
+	view        praos.PraosTiebreakerView
+}
+
+type localTipPraosViewCache struct {
+	newest   localTipPraosViewCacheEntry
+	previous localTipPraosViewCacheEntry
+}
+
 type blockDecodePipeline interface {
 	Start(context.Context) error
 	Stop(context.Context) error
@@ -1585,6 +1606,7 @@ type blockDecodePipeline interface {
 }
 
 type LedgerState struct {
+	localTipPraosViewCache atomic.Pointer[localTipPraosViewCache]
 	// A single successful-decode receipt retains only a manifest hash. Count
 	// readers still reload and hash every body before reusing that proof.
 	certifiedClosureReceipt atomic.Pointer[lcommon.Blake2b256]
@@ -1655,6 +1677,9 @@ type LedgerState struct {
 	// there can deadlock with a publisher that holds the write lock and needs a
 	// database connection.
 	txValidationCommitMutex sync.RWMutex
+	// txValidationTransitions counts the open transitions, durable or not:
+	// every publication that can run beside header admission opens one. While
+	// it is above zero, no reader keeps txValidationCommitMutex.
 	txValidationTransitions atomic.Int64
 	leiosValidationPrefixes leiosValidationPrefixCache
 	leiosSelectionMu        sync.Mutex
@@ -1672,8 +1697,15 @@ type LedgerState struct {
 	chainsyncBlockfetchTimeoutTimer    *time.Timer // timeout timer for blockfetch operations
 	chainsyncBlockfetchTimerGeneration uint64      // generation counter to detect stale timer callbacks
 	activeBlockfetchTimeout            time.Duration
-	currentPParams                     lcommon.ProtocolParameters
-	prevEraPParams                     lcommon.ProtocolParameters // pparams for historical blocks from the immediately previous era
+	// activeNearTipFirstBlockWatchdog is set while the armed watchdog is the
+	// near-tip first-block bound of the range dispatched at
+	// activeNearTipStart, independent of its escalated duration. Replacing
+	// the timer through armBlockfetchTimeoutForLocked clears it. Guarded by
+	// chainsyncBlockfetchMutex.
+	activeNearTipFirstBlockWatchdog bool
+	activeNearTipStart              ocommon.Point
+	currentPParams                  lcommon.ProtocolParameters
+	prevEraPParams                  lcommon.ProtocolParameters // pparams for historical blocks from the immediately previous era
 	// sigResults remembers the outcome of verifying each transaction's
 	// witness signatures, so the repeated validations of one transaction
 	// (mempool admission and revalidation, forging, block application)
@@ -2059,6 +2091,12 @@ type LedgerState struct {
 	// deliveries for other ranges and header-queue churn; discarded when
 	// the tracked range itself is delivered.
 	blockfetchRangeFailure blockfetchRangeFailureState
+	// nearTipTimeoutEscalation counts first-block timeouts of one near-tip
+	// range, keyed by its start point rather than by connection because a
+	// timeout recycles the connection. It lengthens that range's next
+	// first-block bound up to blockfetchBusyTimeout and is discarded when
+	// the range delivers. Guarded by chainsyncBlockfetchMutex.
+	nearTipTimeoutEscalation nearTipTimeoutEscalationState
 	// nonExtendingBlockRejections counts, per connection (keyed by
 	// connIdKey), recent "block does not fit chain tip" rejections inside
 	// nonExtendingBlockRejectionWindow. Guarded by chainsyncBlockfetchMutex,
@@ -2389,7 +2427,10 @@ type LedgerState struct {
 	ratificationJob              *ratificationJob
 	ratificationWG               sync.WaitGroup
 	ratificationSeq              atomic.Uint64
-	validationEnabled            bool
+	// ratificationTimers times the retry of a failed ratification write; nil
+	// uses the system timer.
+	ratificationTimers retryTimers
+	validationEnabled  bool
 	// Sync progress reporting (Fix 4)
 	syncProgressLastLog  time.Time     // last time we logged sync progress
 	syncProgressLastSlot uint64        // slot at last progress log (for rate calc)
@@ -2584,7 +2625,7 @@ func NewLedgerState(cfg LedgerStateConfig) (*LedgerState, error) {
 		db:                 cfg.Database,
 		chain:              cfg.ChainManager.PrimaryChain(),
 		epochNonceHexCache: make(map[uint64]epochNonceHexCacheEntry),
-		sigResults:         eras.NewSignatureResultCache(),
+		sigResults:         eras.NewSignatureResultCache(cfg.MempoolCapacity),
 		validationEnabled:  cfg.ValidateHistorical,
 		plutusEvalCtxCache: eras.NewPlutusEvalContextCache(),
 		phase2Results:      eras.NewPhase2ResultCache(),
@@ -3239,9 +3280,12 @@ func (ls *LedgerState) Start(ctx context.Context) error {
 	// TransitionImpossible here would leave every snapshot-based reader
 	// (CurrentTransitionInfo, ConsensusModeForEpoch, ...) on the stale
 	// pre-loadTip() value until the next unrelated write path republishes.
+	// Event handlers are subscribed by now, so drain header pins first.
+	finishValidationTransition := ls.beginTxValidationTransition()
 	ls.Lock()
 	ls.publishSnapshotsLocked()
 	ls.Unlock()
+	finishValidationTransition()
 	if err := ls.reconcilePrimaryChainTipWithLedgerTip(ctx); err != nil {
 		return fmt.Errorf("failed to reconcile primary chain tip: %w", err)
 	}
@@ -9030,9 +9074,10 @@ func (ls *LedgerState) processBlocksFromSource(
 				// Always emit block-based epoch transitions. Even if the
 				// slot clock already emitted an event for this epoch, the
 				// block-based event is needed because it fires AFTER the
-				// epoch nonce has been computed. Subscribers (leader
-				// election, snapshot manager) use drain logic to handle
-				// duplicates, keeping only the latest event.
+				// epoch nonce has been computed. Subscribers must tolerate
+				// the repeat: the leader election keeps only the latest
+				// event, and the snapshot manager, planner statistics and
+				// reward precompute each skip or collapse the duplicate.
 				if ls.slotClock != nil {
 					ls.slotClock.MarkEpochEmitted(newEpochId)
 				}
@@ -11614,6 +11659,11 @@ func (ls *LedgerState) runProtocolVersionBumpEvaluation(
 ) {
 	defer ls.protocolVersionEvalWG.Done()
 	detected := ls.protocolVersionBumpDetected(ctx, snapshot)
+	if detected {
+		// Registered before the deferred unlock, so it finishes after it.
+		finishValidationTransition := ls.beginTxValidationTransition()
+		defer finishValidationTransition()
+	}
 	ls.Lock()
 	defer ls.Unlock()
 	// Cleared under the write lock that every queue request also holds, so a
@@ -11906,6 +11956,9 @@ func (ls *LedgerState) evaluateHardForkInitiationStability(
 		if !ls.isHardForkTransition(currentVer, targetVer) {
 			return
 		}
+		// Registered before the deferred unlock, so it finishes after it.
+		finishValidationTransition := ls.beginTxValidationTransition()
+		defer finishValidationTransition()
 		ls.Lock()
 		shouldPublish := false
 		defer func() {
@@ -12217,16 +12270,42 @@ func (ls *LedgerState) warnOnPreByronPrefixEpochCache() {
 	)
 }
 
-// dijkstraScheduledAfterGenesis reports whether the configuration schedules
-// the Dijkstra hard fork at an epoch after genesis. HardForkEpoch ignores the
-// override unless ExperimentalHardForksEnabled is set, as the era shape does,
-// so the start era and the transition trigger always agree.
-func dijkstraScheduledAfterGenesis(cfg *cardano.CardanoNodeConfig) bool {
+// scheduledStartEra returns the era a fresh database starts in when the
+// genesis protocol major names startEraId. The reference node's hard-fork
+// combinator enters exactly the eras whose hard fork fires at epoch 0, so the
+// configured schedule wins over the major in both directions: the start stops
+// before the first era, from Allegra up to startEraId, scheduled after epoch
+// 0, and moves on through each following era scheduled at epoch 0, Shelley
+// included when the major is Byron's. An era past startEraId with no schedule
+// ends the walk. A Shelley fork after epoch 0 is left to the Byron prefix
+// check. HardForkEpoch is what the era shape turns into at-epoch triggers, so
+// the start era and the later transitions always agree.
+func scheduledStartEra(
+	cfg *cardano.CardanoNodeConfig,
+	eraList []eras.EraDesc,
+	startEraId uint,
+) uint {
 	if cfg == nil {
-		return false
+		return startEraId
 	}
-	epoch, scheduled := cfg.HardForkEpoch("dijkstra")
-	return scheduled && epoch > 0
+	start := startEraId
+	for _, era := range eraList {
+		if era.Id == eras.ByronEraDesc.Id {
+			continue
+		}
+		epoch, scheduled := cfg.HardForkEpoch(strings.ToLower(era.Name))
+		if era.Id <= startEraId {
+			if era.Id > eras.ShelleyEraDesc.Id && scheduled && epoch > 0 {
+				return era.Id - 1
+			}
+			continue
+		}
+		if era.Id != start+1 || !scheduled || epoch > 0 {
+			break
+		}
+		start = era.Id
+	}
+	return start
 }
 
 // shelleyDeclaredAtGenesis reports whether the configuration declares that
@@ -12314,14 +12393,16 @@ func (ls *LedgerState) setEpochCache(
 		!shelleyDeclaredAtGenesis(ls.config.CardanoNodeConfig) {
 		startEraId = eras.ByronEraDesc.Id
 	}
-	// A Shelley genesis protocol major of 12 identifies Dijkstra, but a
-	// configuration that schedules the Dijkstra hard fork at a later epoch
-	// keeps the earlier epochs in Conway. Starting in Dijkstra would forge
-	// Dijkstra blocks before the fork, which a reference node rejects.
-	if startEraId == eras.DijkstraEraDesc.Id &&
-		!ls.config.StartInDijkstra &&
-		dijkstraScheduledAfterGenesis(ls.config.CardanoNodeConfig) {
-		startEraId = eras.ConwayEraDesc.Id
+	// A configured hard-fork schedule decides the start era, as it does for a
+	// reference node. Starting in a later era would forge blocks of an era the
+	// network has not reached, and starting in an earlier one blocks of an
+	// era it has left; a reference node rejects both.
+	if !ls.config.StartInDijkstra {
+		startEraId = scheduledStartEra(
+			ls.config.CardanoNodeConfig,
+			ls.eraList(),
+			startEraId,
+		)
 	}
 	if ls.config.StartInDijkstra {
 		startEraId = eras.DijkstraEraDesc.Id
@@ -14614,6 +14695,16 @@ func (ls *LedgerState) persistedMaxBlockSize() uint64 {
 	return size
 }
 
+// PreverifyTransactionSignatures verifies tx's witness signatures into the
+// signature result cache, so that a later validation of tx only looks the
+// outcome up. It reads no ledger state, rejects nothing, and is safe to call
+// concurrently, including during a validation session.
+func (ls *LedgerState) PreverifyTransactionSignatures(tx lcommon.Transaction) {
+	if ls.sigResults != nil {
+		ls.sigResults.Verify(tx)
+	}
+}
+
 // SignatureResultCache returns the cache of witness signature verification
 // outcomes. Returns nil for a bare-constructed LedgerState that skipped
 // NewLedgerState (test-only), which validation treats as no cache.
@@ -15874,17 +15965,22 @@ func resolveSubmittedValidationEra(
 type txValidationMode uint8
 
 const (
-	// txValidationForge applies the LEDGER rules at the snapshot's reference
-	// slot: the current wall-clock slot, or the tip when the clock is behind
-	// it, which is the slot a block forged now would carry.
+	// txValidationForge validates at the snapshot's reference slot: the
+	// current wall-clock slot, or the tip when the clock is behind it, which
+	// is the slot a block forged now would carry. Selecting transactions
+	// applies eras.RevalidateMempoolTx; validating a block applies the LEDGER
+	// rules alone.
 	txValidationForge txValidationMode = iota
-	// txValidationMempool applies the LEDGER rules at the slot after the
-	// applied tip, as the reference mempool does when it re-validates its
+	// txValidationMempool applies eras.RevalidateMempoolTx at the slot after
+	// the applied tip, as the reference mempool does when it re-validates its
 	// transactions against a new ledger state.
 	txValidationMempool
 	// txValidationMempoolAdmission is txValidationMempool preceded by the
 	// MEMPOOL rule's all-inputs-spent check.
 	txValidationMempoolAdmission
+	// txValidationApplied is ValidateTx: the LEDGER rules alone at the slot
+	// after the applied tip.
+	txValidationApplied
 )
 
 func validationReferenceSlot(
@@ -16114,10 +16210,44 @@ type txValidationResolveFunc func(refs []models.UtxoId) ([]models.Utxo, error)
 
 type txValidationAppliedFunc func(hash []byte) (bool, error)
 
-// beginTxValidationTransition excludes validation commits from a durable
-// state transition until its matching snapshots have been published.
+// beginTxValidationTransition excludes validation commits and header pins
+// from a state transition until its matching snapshots have been published.
+// The transition need not be durable: an evaluation or an epoch-cache advance
+// that only publishes opens one too.
+//
+// It waits for every held pin, and a pin holder can wait for a goroutine that
+// waits for the ledger lock or for the metadata writer. The order is therefore:
+//   - begin, holding neither the ledger lock, nor an open metadata write
+//     transaction, nor, for a publication with no durable change,
+//     rollbackMutex;
+//   - rollbackMutex, where the publisher uses it, then ls.Lock;
+//   - publish, then release both locks;
+//   - call the returned finish, on every way out.
+//
+// An epoch-cache advance can run inside a metadata write transaction. Under
+// block apply, an outer transition opened before that transaction, so no pin
+// is left to wait for. Under fork candidate validation there is none, so the
+// advance calls tryBeginTxValidationTransition instead.
 func (ls *LedgerState) beginTxValidationTransition() func() {
 	ls.txValidationCommitMutex.Lock()
+
+	return ls.openTxValidationTransition()
+}
+
+// tryBeginTxValidationTransition is beginTxValidationTransition for a caller
+// that must not wait for a pin. While txValidationCommitMutex is held, by a pin
+// or by anyone else, it opens no transition and reports false.
+func (ls *LedgerState) tryBeginTxValidationTransition() (func(), bool) {
+	if !ls.txValidationCommitMutex.TryLock() {
+		return nil, false
+	}
+
+	return ls.openTxValidationTransition(), true
+}
+
+// openTxValidationTransition counts a transition and returns its finish. The
+// caller has locked txValidationCommitMutex, which this releases.
+func (ls *LedgerState) openTxValidationTransition() func() {
 	ls.txValidationTransitions.Add(1)
 	ls.txValidationCommitMutex.Unlock()
 	ls.cancelLeiosSelectionsForTransition()
@@ -16229,7 +16359,8 @@ func (ls *LedgerState) WithTxValidationSessionAtSlot(
 
 // WithResolvingTxValidationSession is WithTxValidationSession for mempool
 // admission. Its validate applies the MEMPOOL rule's all-inputs-spent check
-// before the LEDGER rules (eras.ValidateMempoolTx), judging inputs against the session's ledger
+// and unelected-committee-vote checks before the LEDGER rules
+// (eras.ValidateMempoolTx), judging inputs against the session's ledger
 // with the pending overlays. resolve returns the live confirmed outputs among
 // refs from the session's database transaction, the snapshot its validations
 // read.
@@ -16256,9 +16387,10 @@ func (ls *LedgerState) WithResolvingTxValidationSession(ctx context.Context,
 }
 
 // WithResolvingTxRevalidationSession is WithResolvingTxValidationSession for
-// revalidating pooled transactions: its validate applies the LEDGER rules
-// alone, as WithTxValidationSession's does, so revalidation reports the same
-// failures whichever of the two sessions it opens.
+// revalidating pooled transactions: its validate applies
+// eras.RevalidateMempoolTx, as WithTxValidationSession's does, so
+// revalidation reports the same failures whichever of the two sessions it
+// opens.
 func (ls *LedgerState) WithResolvingTxRevalidationSession(ctx context.Context,
 	fn func(
 		validate func(
@@ -16508,8 +16640,8 @@ func nextLedgerSlotOpensEpoch(snapshot txValidationSnapshot) bool {
 }
 
 // txValidationSnapshotCurrent reports whether the published ledger state is
-// still the generation a validation snapshot was taken at, with no durable
-// state transition in flight.
+// still the generation a validation snapshot was taken at, with no state
+// transition in flight.
 func (ls *LedgerState) txValidationSnapshotCurrent(generation uint64) bool {
 	currentConsensus, currentTip := ls.loadStateSnapshots()
 	return ls.txValidationTransitions.Load() == 0 &&
@@ -16870,6 +17002,14 @@ func (ls *LedgerState) withReusableResolvingTxValidationSession(
 					state,
 					pp,
 				)
+			case mode != txValidationApplied && validationBlock == nil:
+				err = eras.RevalidateMempoolTx(
+					validationEra,
+					tx,
+					snapshot.referenceSlot,
+					state,
+					pp,
+				)
 			default:
 				err = validationEra.ValidateTxFunc(
 					tx,
@@ -16979,7 +17119,13 @@ func (ls *LedgerState) withReusableResolvingTxValidationSession(
 			// transaction's inputs and reference inputs only. The
 			// sub-transaction-inclusive sum is the per-transaction
 			// ledger limit, not the endorser-block measure.
-			size, err := lcommon.ConsumedReferenceScriptSize(tx, lv)
+			measured, err := ls.newLeiosRefScriptState(
+				ctx, txn, lv, tx, createdUtxos,
+			)
+			if err != nil {
+				return 0, storageFaultOrErr(lv, err)
+			}
+			size, err := lcommon.ConsumedReferenceScriptSize(tx, measured)
 			return size, storageFaultOrErr(lv, err)
 		}
 		if err := fn(
@@ -17441,7 +17587,7 @@ func (ls *LedgerState) validateTxCore(
 func (ls *LedgerState) ValidateTx(
 	tx lcommon.Transaction,
 ) error {
-	return ls.validateTxWithOverlay(tx, txValidationMempool, nil, nil, nil)
+	return ls.validateTxWithOverlay(tx, txValidationApplied, nil, nil, nil)
 }
 
 // ValidateTxWithOverlay runs ledger validation with a UTxO overlay from pending
@@ -18329,7 +18475,10 @@ func (ls *LedgerState) forgeBlock() {
 	// rebuild cycle.
 	if mempool := ls.mempoolProvider(); mempool != nil &&
 		len(includedTxHashes) > 0 {
-		mempool.RemoveTxsByHash(includedTxHashes)
+		mempool.RemoveTxsConfirmedAt(
+			ledgerBlock.SlotNumber(),
+			includedTxHashes,
+		)
 	}
 
 	// Wake chainsync server iterators so connected peers discover

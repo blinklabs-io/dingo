@@ -223,15 +223,17 @@ const defaultForgeEBSelectionBudget = 350 * time.Millisecond
 // Backstops on the endorser-block manifest, applied when ForgerConfig
 // leaves the cap unset. They exist so that an embedder constructing a
 // forger without going through the node configuration still gets a bound;
-// an explicit 0 disables the cap. Kept far above observed block sizes so
-// they never become the binding constraint on throughput -- the slot
-// deadline is the operative bound.
+// an explicit 0 disables the cap. The reference cap defaults to off: an
+// endorser block is bounded by its size and execution units, not by its
+// transaction count. The byte cap is a runaway backstop above any endorser
+// block size the protocol allows, so it never binds before the chain's own
+// limit -- the slot deadline is the operative bound.
 //
 // internal/config declares the same numbers for its yaml/env defaults and
 // cannot import this package; TestForgeEBCapDefaultsArePinned, in each
 // package, guards the two copies against drift.
 const (
-	defaultForgeEBMaxTxRefs uint64 = 20000
+	defaultForgeEBMaxTxRefs uint64 = 0
 	defaultForgeEBMaxBytes  uint64 = 25165824 // 24 MiB
 )
 
@@ -443,6 +445,16 @@ type credentialGenerationBlockBuilder interface {
 	) (ledger.Block, []byte, error)
 }
 
+// txValidationSettler reports when a stale transaction validation snapshot
+// can become current again. TxValidationSettledChan returns a channel closed
+// by the next ledger snapshot publication or finished validation transition;
+// a caller obtains it before the attempt whose staleness it waits out, so a
+// publication during the attempt still wakes it. LedgerState implements it,
+// and DefaultBlockBuilder forwards it from its TxValidator.
+type txValidationSettler interface {
+	TxValidationSettledChan() <-chan struct{}
+}
+
 // BlockBroadcaster submits built blocks to the chain.
 type BlockBroadcaster interface {
 	// AddBlock adds a block to the local chain and propagates to peers.
@@ -480,7 +492,9 @@ type SiblingBlockAdopter interface {
 // ConfirmedTxRemover removes transactions after the block containing them has
 // been adopted locally.
 type ConfirmedTxRemover interface {
-	RemoveTxsByHash(hashes []string)
+	// RemoveTxsConfirmedAt removes the transactions the block at slot
+	// confirmed.
+	RemoveTxsConfirmedAt(slot uint64, hashes []string)
 }
 
 // BlockForgedObserver observes blocks after they are successfully built and
@@ -832,7 +846,8 @@ type ForgerConfig struct {
 	// the built-in default, so a forger built without node configuration
 	// is still bounded; a non-nil 0 disables the cap. These are
 	// backstops: the slot deadline is the operative bound whenever the
-	// slot clock can answer.
+	// slot clock can answer. The protocol parameters and the endorser
+	// block encoding's own limits bound the block whatever these say.
 	ForgeEBMaxTxRefs *uint64
 	ForgeEBMaxBytes  *uint64
 
@@ -1092,6 +1107,13 @@ func NewBlockForger(cfg ForgerConfig) (*BlockForger, error) {
 		generation := f.creds.acquireCredentialGeneration()
 		f.updateKESPolicyMetrics(generation)
 		generation.release()
+	}
+
+	// If the builder re-validates transactions, then its panics are counted
+	// beside the forger's own, so that an operator sees a pooled transaction
+	// that keeps panicking.
+	if builder, ok := cfg.BlockBuilder.(txPanicReportingBuilder); ok {
+		builder.setTxValidationPanicReporter(f.reportTxValidationPanic)
 	}
 
 	return f, nil
@@ -2546,7 +2568,7 @@ func (f *BlockForger) checkAndForgeProduction(
 			hashes = append(hashes, tx.Hash().String())
 		}
 		if len(hashes) > 0 {
-			f.confirmedTxs.RemoveTxsByHash(hashes)
+			f.confirmedTxs.RemoveTxsConfirmedAt(block.SlotNumber(), hashes)
 		}
 	}
 
@@ -3485,7 +3507,9 @@ func (f *BlockForger) slotSelectionDeadline(slot uint64) (time.Time, bool) {
 // The retry is bounded twice over: by the slot deadline, because a block
 // finished after its slot has passed helps nobody, and by an attempt cap,
 // because a producer applying a burst of peer blocks can invalidate
-// selection repeatedly and must still reach the fallback.
+// selection repeatedly and must still reach the fallback. After a stale
+// snapshot the next attempt waits for the ledger to settle, so the cap counts
+// ledger publications rather than passes made while one is still in flight.
 //
 // entry is the tip gates' verdict from the start of this forge cycle. Every
 // attempt re-reads the local frontiers and decides the slot again with the same
@@ -3659,6 +3683,13 @@ func (f *BlockForger) buildBlockForSlot(
 	// Leios payload was resolved before this slot's endorser-block production
 	// and the KES step, and the chain tip can move across that work, so the
 	// first build is no more entitled to reuse it than a retry is.
+	//
+	// capped counts the attempts the retry cap governs. A stale pass the
+	// forger waited out is not one of them: the ledger can signal settled
+	// more than once for one block apply (its publication precedes the end
+	// of the durable transition), each wake costs one pass, and those
+	// passes are bounded by the slot's retry deadline instead.
+	capped := 0
 	for {
 		// Re-apply the entry tip gates before every attempt, including
 		// the first: the reading that cleared them happened before leader
@@ -3675,7 +3706,11 @@ func (f *BlockForger) buildBlockForSlot(
 			return nil, nil, stats, tipErr
 		}
 		refreshLeiosForBuild()
+		// Taken before the attempt, so a ledger transition that ends
+		// while this pass runs still wakes the wait below.
+		settled := f.txValidationSettledChan()
 		stats.attempts++
+		capped++
 		block, blockCbor, err := f.buildBlock(ctx,
 			slot,
 			kesPeriod,
@@ -3701,7 +3736,12 @@ func (f *BlockForger) buildBlockForSlot(
 			return lost(err)
 		}
 		stats.aborted = true
-		if stats.attempts > f.forgeSelectionMaxRetries {
+		waitable := settled != nil &&
+			errors.Is(err, errTxValidationSnapshotChanged)
+		if waitable {
+			capped--
+		}
+		if capped > f.forgeSelectionMaxRetries {
 			f.logger.Warn(
 				"forge selection retry cap reached",
 				"slot", slot,
@@ -3741,10 +3781,43 @@ func (f *BlockForger) buildBlockForSlot(
 			"error",
 			err,
 		)
+		// A stale snapshot means a ledger publication or durable
+		// transition is in flight, and every pass started before it ends
+		// is stale from its first transaction. Retrying at once spends
+		// the whole retry cap in a few milliseconds, so wait for the
+		// ledger to settle, bounded by the slot's retry deadline.
+		if waitable {
+			timer := time.NewTimer(remaining)
+			select {
+			case <-settled:
+				timer.Stop()
+			case <-timer.C:
+				f.logger.Warn(
+					"forge selection aborted and the ledger did not settle before the slot's retry deadline",
+					"slot", slot,
+					"attempts", stats.attempts,
+					"error", err,
+				)
+				return lost(err)
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, nil, stats, ctx.Err()
+			}
+		}
 		// The next iteration re-reads the tip gates, refreshes an
 		// alternative context if needed, and then resolves Leios data for
 		// the parent that will actually be used.
 	}
+}
+
+// txValidationSettledChan returns the block builder's settled channel, or nil
+// when the builder cannot report one and a retry has nothing to wait on.
+func (f *BlockForger) txValidationSettledChan() <-chan struct{} {
+	settler, ok := f.blockBuilder.(txValidationSettler)
+	if !ok {
+		return nil
+	}
+	return settler.TxValidationSettledChan()
 }
 
 func (f *BlockForger) buildBlock(ctx context.Context,
@@ -4605,6 +4678,20 @@ func (f *BlockForger) addBlockSafe(ctx context.Context,
 	return f.blockBroadcaster.AddBlock(ctx, block, blockCbor)
 }
 
+// txPanicReportingBuilder is a BlockBuilder that recovers panics from
+// transaction re-validation and lets the forger report them.
+type txPanicReportingBuilder interface {
+	// setTxValidationPanicReporter replaces the builder's reporter. It is
+	// called once, during forger construction.
+	setTxValidationPanicReporter(report func(recovered any))
+}
+
+// reportTxValidationPanic logs and counts a panic from re-validating one
+// transaction.
+func (f *BlockForger) reportTxValidationPanic(recovered any) {
+	f.reportForgeCallbackPanic(forgePanicPhaseTxValidation, recovered)
+}
+
 // reportForgeCallbackPanic logs and records metrics for a panic
 // recovered from a pluggable forging callback. Safe to call when
 // metrics are nil.
@@ -5137,6 +5224,7 @@ func (f *BlockForger) prepareLeiosEndorserBlock(
 	var rankingBodies [][]byte
 	basis.preparedBodies = &preparedBodies
 	basis.rankingBodies = &rankingBodies
+	basis.onTxValidationPanic = f.reportTxValidationPanic
 	var truncated bool
 	if provider, ok := f.leiosValidator.(PreparedLeiosSelectionProvider); ok &&
 		basis.receipt != nil &&
@@ -5385,7 +5473,13 @@ func selectValidLeiosTransactions(ctx context.Context,
 					continue
 				}
 				tx, blockTx := candidate.tx, candidate.blockTx
-				if validate(tx, consumed, created, accounts) != nil {
+				if guardTxValidation(
+					mempoolTx.Hash,
+					basis.onTxValidationPanic,
+					func() error {
+						return validate(tx, consumed, created, accounts)
+					},
+				) != nil {
 					continue
 				}
 				measure, err := leiosEBTxMeasure(
@@ -5445,6 +5539,9 @@ type leiosSelectionBasis struct {
 	// closure is the certified closure applied by the announcing ranking
 	// block, or nil when it certifies nothing.
 	closure *leiosCertifiedClosure
+	// onTxValidationPanic, when non-nil, receives a panic recovered from
+	// validating one candidate.
+	onTxValidationPanic func(recovered any)
 }
 
 // leiosCertifiedClosure summarizes a certified endorser-block closure for
@@ -5736,8 +5833,13 @@ func buildLeiosEB(
 }
 
 func validLeiosTransactionHash(hash string) bool {
-	raw, err := hex.DecodeString(hash)
-	return err == nil && len(raw) == 32
+	if len(hash) != 64 {
+		return false
+	}
+	// The decoded bytes are discarded; keep them on the stack.
+	var raw [32]byte
+	_, err := hex.Decode(raw[:], []byte(hash))
+	return err == nil
 }
 
 func validLeiosTransactionReference(tx MempoolTransaction) bool {

@@ -473,7 +473,9 @@ func runFixture(
 		)
 	}
 	provider := conformance.NewDingoStateProvider(manager)
-	provider.SetForecastHorizon(fixture.Point.Slot, eraHistory.StabilityWindow)
+	provider.SetForecastHorizon(
+		forecastHorizon(eraHistory, fixture.Point.Slot),
+	)
 	validationErr := eras.ValidateTxConway(
 		tx,
 		fixture.Point.Slot,
@@ -1368,6 +1370,29 @@ func protocolParametersToLedger(
 		DRepInactivityPeriod:       doc.DelegateRepresentativeMaxIdleTime,
 		MinFeeRefScriptCostPerByte: refScriptPrice,
 	}, nil
+}
+
+// forecastHorizon returns the first slot the era history cannot convert to
+// time from a ledger tip at tipSlot. The bound is exclusive. A bounded last
+// era ends at its own end. An unbounded one extends to the end of the epoch
+// containing the slot one stability window past the tip: the tip's successor
+// is used because era bounds are exclusive, so a tip on the edge of the
+// stable area already sees into the next epoch.
+func forecastHorizon(history eraHistoryDoc, tipSlot uint64) uint64 {
+	if len(history.Eras) == 0 {
+		return tipSlot + history.StabilityWindow
+	}
+	last := history.Eras[len(history.Eras)-1]
+	if last.End != nil {
+		return last.End.Slot
+	}
+	epochSize := last.Params.EpochSizeSlots
+	if epochSize == 0 {
+		return tipSlot + history.StabilityWindow
+	}
+	stableEnd := max(last.Start.Slot, tipSlot+1) + history.StabilityWindow
+	epochs := (stableEnd - last.Start.Slot + epochSize - 1) / epochSize
+	return last.Start.Slot + epochs*epochSize
 }
 
 func loadEraHistory(root string, raw json.RawMessage) (eraHistoryDoc, error) {

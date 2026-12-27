@@ -614,6 +614,73 @@ func TestTxSubmissionFlowMetricsHeadroomUnavailable(t *testing.T) {
 	)
 }
 
+// TestTxSubmissionFlowMetricsMempoolStopped stops the mempool after node A
+// asked for a body, so the admission that follows ends the loop as
+// mempool_stopped rather than as a failed request.
+func TestTxSubmissionFlowMetricsMempoolStopped(t *testing.T) {
+	t.Parallel()
+
+	fixture := txsubmissionTestFixtures(t)[0]
+	asked := make(chan struct{})
+	release := make(chan struct{})
+	h := newTxSubmissionRelayHarnessWithOpts(t, txSubmissionRelayHarnessOpts{
+		promRegistryA: prometheus.NewRegistry(),
+		holdRequestTxsB: func([]txsubmission.TxId) {
+			close(asked)
+			<-release
+		},
+	})
+	defer h.close(t)
+	addTxSubmissionTestFixtures(t, h.mB, fixture)
+	require.NoError(t, h.nodeB.txsubmissionClientStart(h.connB.Id()))
+	<-asked
+	require.NoError(t, h.mA.Stop(context.Background()))
+	close(release)
+
+	m := h.nodeA.protocolMetrics
+	requireTxsubmissionCounterEventually(
+		t, m.txsubmissionLoopExits, txsubmissionLoopExitMempoolStopped, 1,
+	)
+	require.Zero(t, txsubmissionCounter(m.txsubmissionAdmissions, txsubmissionAdmissionAccepted))
+}
+
+// TestTxSubmissionFlowMetricsRequestTxIdsFailed sends an empty reply to a
+// blocking request for transaction IDs, a protocol violation that fails the
+// request and closes the connection. The loop must report the failed request,
+// not the close that follows it.
+func TestTxSubmissionFlowMetricsRequestTxIdsFailed(t *testing.T) {
+	t.Parallel()
+
+	var blockingWaits atomic.Int32
+	h := newTxSubmissionRelayHarnessWithOpts(t, txSubmissionRelayHarnessOpts{
+		promRegistryA:     prometheus.NewRegistry(),
+		onBlockingNextTxB: func() { blockingWaits.Add(1) },
+	})
+	defer h.close(t)
+	require.NoError(t, h.nodeB.txsubmissionClientStart(h.connB.Id()))
+	require.Eventually(
+		t,
+		func() bool { return blockingWaits.Load() >= 1 },
+		5*time.Second,
+		10*time.Millisecond,
+	)
+	payload, err := cbor.Encode(txsubmission.NewMsgReplyTxIds(nil))
+	require.NoError(t, err)
+	require.NoError(t, h.connB.Muxer().Send(&muxer.Segment{
+		SegmentHeader: muxer.SegmentHeader{
+			ProtocolId:    txsubmission.ProtocolId,
+			PayloadLength: uint16(len(payload)), // #nosec G115 -- tiny message
+		},
+		Payload: payload,
+	}))
+
+	m := h.nodeA.protocolMetrics
+	requireTxsubmissionCounterEventually(
+		t, m.txsubmissionLoopExits, txsubmissionLoopExitRequestTxIds, 1,
+	)
+	require.Zero(t, txsubmissionCounter(m.txsubmissionLoopExits, txsubmissionLoopExitConnectionClosed))
+}
+
 // TestTxSubmissionFlowMetricsTooLargeAdmission checks a body the mempool can
 // never hold is counted as too_large and does not stop intake of the next one.
 func TestTxSubmissionFlowMetricsTooLargeAdmission(t *testing.T) {
@@ -649,10 +716,15 @@ func TestTxSubmissionFlowMetricsTooLargeAdmission(t *testing.T) {
 func TestTxSubmissionFlowMetricsGouroborosRejectedReply(t *testing.T) {
 	t.Parallel()
 
-	fixture := txsubmissionTestFixtures(t)[0]
+	fixtures := txsubmissionTestFixtures(t)
+	fixture := fixtures[0]
 	wanted := txsubmission.TxBody{
 		EraId:  fixture.txId.EraId,
 		TxBody: fixture.body,
+	}
+	unrequested := txsubmission.TxBody{
+		EraId:  fixtures[1].txId.EraId,
+		TxBody: fixtures[1].body,
 	}
 	for _, tc := range []struct {
 		name  string
@@ -660,9 +732,14 @@ func TestTxSubmissionFlowMetricsGouroborosRejectedReply(t *testing.T) {
 		want  string
 		// bodies is how many bodies the rejected reply carried.
 		bodies float64
+		// offered is how many of the fixtures the peer offers, and so how
+		// many bodies node A requests. Zero means one.
+		offered int
+		// advertiseDelta skews the sizes the peer announces.
+		advertiseDelta int64
 	}{
 		{
-			name: "body that does not match its id",
+			name: "body that does not decode",
 			reply: []txsubmission.TxBody{{
 				EraId:  fixture.txId.EraId,
 				TxBody: append([]byte{}, fixture.body[:len(fixture.body)-1]...),
@@ -676,14 +753,45 @@ func TestTxSubmissionFlowMetricsGouroborosRejectedReply(t *testing.T) {
 			want:   txsubmissionRejectCountExceeded,
 			bodies: 2,
 		},
+		{
+			name: "empty body",
+			reply: []txsubmission.TxBody{{
+				EraId:  fixture.txId.EraId,
+				TxBody: []byte{},
+			}},
+			want:   txsubmissionRejectSizeMismatch,
+			bodies: 1,
+		},
+		{
+			name:           "size far from the advertised size",
+			reply:          []txsubmission.TxBody{wanted},
+			want:           txsubmissionRejectSizeMismatch,
+			bodies:         1,
+			advertiseDelta: 1000,
+		},
+		{
+			name:   "body of a transaction that was not requested",
+			reply:  []txsubmission.TxBody{unrequested},
+			want:   txsubmissionRejectHashMismatch,
+			bodies: 1,
+		},
+		{
+			name:    "same transaction twice",
+			reply:   []txsubmission.TxBody{wanted, wanted},
+			want:    txsubmissionRejectDuplicate,
+			bodies:  2,
+			offered: 2,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
+			offered := max(tc.offered, 1)
 			asked := make(chan struct{})
 			release := make(chan struct{})
 			h := newTxSubmissionRelayHarnessWithOpts(t, txSubmissionRelayHarnessOpts{
-				promRegistryA: prometheus.NewRegistry(),
+				promRegistryA:      prometheus.NewRegistry(),
+				advertiseSizeDelta: tc.advertiseDelta,
 				holdRequestTxsB: func([]txsubmission.TxId) {
 					close(asked)
 					<-release
@@ -691,7 +799,7 @@ func TestTxSubmissionFlowMetricsGouroborosRejectedReply(t *testing.T) {
 			})
 			defer h.close(t)
 			defer close(release)
-			addTxSubmissionTestFixtures(t, h.mB, fixture)
+			addTxSubmissionTestFixtures(t, h.mB, fixtures[:offered]...)
 			require.NoError(t, h.nodeB.txsubmissionClientStart(h.connB.Id()))
 			<-asked
 
@@ -712,9 +820,13 @@ func TestTxSubmissionFlowMetricsGouroborosRejectedReply(t *testing.T) {
 			requireTxsubmissionCounterEventually(
 				t, m.txsubmissionLoopExits, txsubmissionLoopExitRequestTxs, 1,
 			)
-			require.Equal(t, float64(1), txsubmissionCounter(m.txsubmissionBodies, txsubmissionBodyRequested))
+			require.Equal(t, float64(offered), txsubmissionCounter(m.txsubmissionBodies, txsubmissionBodyRequested))
 			require.Equal(t, tc.bodies, txsubmissionCounter(m.txsubmissionBodies, txsubmissionBodyReturned))
-			require.Zero(t, txsubmissionCounter(m.txsubmissionBodies, txsubmissionBodyOmitted))
+			require.Equal(
+				t,
+				float64(max(offered-int(tc.bodies), 0)),
+				txsubmissionCounter(m.txsubmissionBodies, txsubmissionBodyOmitted),
+			)
 			require.Zero(t, txsubmissionCounter(m.txsubmissionAdmissions, txsubmissionAdmissionAccepted))
 		})
 	}

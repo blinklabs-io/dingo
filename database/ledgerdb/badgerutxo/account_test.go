@@ -16,12 +16,190 @@ package badgerutxo_test
 
 import (
 	"bytes"
+	"encoding/binary"
+	"slices"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb/badgerutxo"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
 )
+
+func BenchmarkAccountsByCredential(b *testing.B) {
+	const count = 10_000
+	s, err := badgerutxo.Open(b.TempDir())
+	require.NoError(b, err)
+	b.Cleanup(func() { require.NoError(b, s.Close()) })
+	require.NoError(
+		b,
+		s.Bootstrap(point(1, 1), func(func(badgerutxo.Output) error) error {
+			return nil
+		}),
+	)
+	refs := make([]badgerutxo.AccountRef, 0, count)
+	require.NoError(
+		b,
+		s.LoadAccounts(func(put func(badgerutxo.AccountRow) error) error {
+			for i := range count {
+				key := make([]byte, 28)
+				binary.BigEndian.PutUint32(
+					key[24:],
+					uint32(i),
+				) //nolint:gosec // bounded benchmark index
+				refs = append(refs, badgerutxo.AccountRef{Key: key})
+				if err := put(badgerutxo.AccountRow{Key: key, Active: true}); err != nil {
+					return err
+				}
+			}
+			return nil
+		}),
+	)
+	sparse := make([]badgerutxo.AccountRef, 0, count/100)
+	for i := 0; i < count; i += 100 {
+		sparse = append(sparse, refs[i])
+	}
+	reversed := slices.Clone(sparse)
+	slices.Reverse(reversed)
+	for _, tc := range []struct {
+		name string
+		refs []badgerutxo.AccountRef
+	}{
+		{"dense", refs}, {"sparse", sparse}, {"sparse-reversed", reversed},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for range b.N {
+				seen := 0
+				err := s.AccountsByCredential(
+					tc.refs,
+					func(badgerutxo.AccountRow) error {
+						seen++
+						return nil
+					},
+				)
+				if err != nil || seen != len(tc.refs) {
+					b.Fatalf(
+						"read %d of %d accounts: %v",
+						seen,
+						len(tc.refs),
+						err,
+					)
+				}
+			}
+		})
+	}
+}
+
+// Not t.Parallel: AllocsPerRun measures process-wide allocations.
+func TestAccountsByCredentialDenseAllocations(t *testing.T) {
+	const count = 128
+	s := open(t, t.TempDir())
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	bootstrap(t, s, point(1, 1))
+	refs := make([]badgerutxo.AccountRef, 0, count)
+	rows := make([]badgerutxo.AccountRow, 0, count)
+	for i := range count {
+		key := binary.BigEndian.AppendUint32(
+			nil,
+			uint32(i),
+		) //nolint:gosec // bounded test index
+		refs = append(refs, badgerutxo.AccountRef{Key: key})
+		rows = append(rows, badgerutxo.AccountRow{Key: key, Active: true})
+	}
+	applyAccounts(t, s, point(10, 10), rows...)
+	var seen int
+	var readErr error
+	allocs := testing.AllocsPerRun(3, func() {
+		seen = 0
+		readErr = s.AccountsByCredential(
+			refs,
+			func(badgerutxo.AccountRow) error {
+				seen++
+				return nil
+			},
+		)
+	})
+	require.NoError(t, readErr)
+	require.Equal(t, count, seen)
+	require.Less(
+		t,
+		allocs,
+		float64(500),
+		"dense account reads allocated per key",
+	)
+}
+
+func TestAccountsByCredentialOrderedRowsAndGaps(t *testing.T) {
+	t.Parallel()
+	s := open(t, t.TempDir())
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	bootstrap(t, s, point(1, 1))
+	var rows []badgerutxo.AccountRow
+	for i := range 100 {
+		rows = append(rows, badgerutxo.AccountRow{
+			Tag: 0, Key: binary.BigEndian.AppendUint32(nil, uint32(i)), //nolint:gosec // bounded test index
+			Active: i%2 == 0,
+		})
+	}
+	rows = append(rows, badgerutxo.AccountRow{
+		Tag: 1, Key: binary.BigEndian.AppendUint32(nil, 0), Active: false,
+	})
+	applyAccounts(t, s, point(10, 10), rows...)
+	refs := make([]badgerutxo.AccountRef, 0, 54)
+	for i := range 50 {
+		refs = append(refs, badgerutxo.AccountRef{
+			Key: binary.BigEndian.AppendUint32(
+				nil,
+				uint32(2*i),
+			), //nolint:gosec // bounded test index
+		})
+	}
+	refs = append(
+		refs,
+		refs[len(refs)-1],
+		badgerutxo.AccountRef{Key: binary.BigEndian.AppendUint32(nil, 99)},
+		badgerutxo.AccountRef{Key: binary.BigEndian.AppendUint32(nil, 100)},
+		badgerutxo.AccountRef{
+			Tag: 1,
+			Key: binary.BigEndian.AppendUint32(nil, 0),
+		},
+	)
+	type observed struct {
+		tag    uint8
+		key    uint32
+		active bool
+	}
+	var got []observed
+	err := s.AccountsByCredential(refs, func(row badgerutxo.AccountRow) error {
+		got = append(
+			got,
+			observed{row.Tag, binary.BigEndian.Uint32(row.Key), row.Active},
+		)
+		return nil
+	})
+	require.NoError(t, err)
+	want := make([]observed, 0, 53)
+	for i := range 50 {
+		want = append(
+			want,
+			observed{0, uint32(2 * i), true},
+		) //nolint:gosec // bounded test index
+	}
+	want = append(
+		want,
+		observed{0, 98, true},
+		observed{0, 99, false},
+		observed{1, 0, false},
+	)
+	require.Equal(t, want, got)
+	var active []observed
+	err = s.ActiveAccountsByCredential(refs, func(ref badgerutxo.AccountRef) error {
+		active = append(active, observed{ref.Tag, binary.BigEndian.Uint32(ref.Key), true})
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, want[:51], active)
+}
 
 func acct(key byte, pool, drep byte, active bool, reward uint64) badgerutxo.AccountRow {
 	r := badgerutxo.AccountRow{
@@ -69,6 +247,52 @@ func byDrep(t *testing.T, s *badgerutxo.Store, drep byte) []byte {
 		return nil
 	}))
 	return keys
+}
+
+func TestAccountRefsByDrepsFollowsActiveDelegation(t *testing.T) {
+	t.Parallel()
+	s := open(t, t.TempDir())
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	bootstrap(t, s, point(1, 0x01))
+	read := func(dreps ...byte) []badgerutxo.AccountRef {
+		t.Helper()
+		keys := make([]badgerutxo.AccountRef, 0, len(dreps))
+		for _, drep := range dreps {
+			keys = append(keys, badgerutxo.AccountRef{Key: []byte{drep}})
+		}
+		var refs []badgerutxo.AccountRef
+		require.NoError(t, s.AccountRefsByDreps(keys, func(ref badgerutxo.AccountRef) error {
+			refs = append(refs, ref)
+			return nil
+		}))
+		return refs
+	}
+	applyAccounts(t, s, point(10, 0x10),
+		acct(1, 0, 'd', true, 0),
+		acct(2, 0, 'd', true, 0),
+		acct(3, 0, 'd', false, 0),
+		acct(4, 0, 'e', true, 0),
+	)
+	require.Equal(t, []badgerutxo.AccountRef{
+		{Tag: 0, Key: []byte{1, 1}},
+		{Tag: 0, Key: []byte{2, 2}},
+	}, read('d'))
+	require.Equal(t, []badgerutxo.AccountRef{
+		{Tag: 0, Key: []byte{4, 4}},
+		{Tag: 0, Key: []byte{1, 1}},
+		{Tag: 0, Key: []byte{2, 2}},
+	}, read('e', 'd', 'd'))
+	require.Empty(t, read())
+	require.Empty(t, read('f'))
+	applyAccounts(t, s, point(20, 0x20),
+		acct(1, 0, 'e', true, 0),
+		acct(2, 0, 'd', false, 0),
+	)
+	require.Empty(t, read('d'))
+	require.Equal(t, []badgerutxo.AccountRef{
+		{Tag: 0, Key: []byte{1, 1}},
+		{Tag: 0, Key: []byte{4, 4}},
+	}, read('e'))
 }
 
 // The secondary keys follow an account's delegation and drop it when it
@@ -121,6 +345,119 @@ func TestAccountsByCredentialMatchesIndividualReads(t *testing.T) {
 		if ok {
 			require.Equal(t, row, batched)
 		}
+	}
+}
+
+func TestActiveAccountsByCredentialExcludesInactiveAndMissing(t *testing.T) {
+	t.Parallel()
+	s := open(t, t.TempDir())
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	bootstrap(t, s, point(1, 0x01))
+	applyAccounts(t, s, point(10, 0x10),
+		acct(1, 'p', 0, true, 5),
+		acct(2, 'q', 0, false, 7),
+	)
+	refs := []badgerutxo.AccountRef{
+		{Tag: 0, Key: []byte{2, 2}},
+		{Tag: 0, Key: []byte{3, 3}},
+		{Tag: 0, Key: []byte{1, 1}},
+	}
+	var got []byte
+	err := s.ActiveAccountsByCredential(refs, func(ref badgerutxo.AccountRef) error {
+		got = append(got, ref.Key[0])
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, []byte{1}, got)
+}
+
+func TestActiveAccountsByCredentialMatchesAccountDecoder(t *testing.T) {
+	t.Parallel()
+	s := open(t, t.TempDir())
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	bootstrap(t, s, point(1, 0x01))
+
+	ref := badgerutxo.AccountRef{Key: []byte{16}}
+	key := badgerutxo.AccountRowKey(ref.Tag, ref.Key)
+	legacy := make([]byte, 42) // fixed fields and two empty byte strings
+	legacy[1] = 1
+	current := append(bytes.Clone(legacy), make([]byte, 9)...)
+	activated := bytes.Clone(current)
+	activated[42] = 1
+	binary.BigEndian.PutUint64(activated[43:], 7)
+	badPool := bytes.Clone(legacy)
+	binary.BigEndian.PutUint32(badPool[34:], 1)
+	badDrep := bytes.Clone(legacy)
+	binary.BigEndian.PutUint32(badDrep[38:], 1)
+	badFlag := bytes.Clone(current)
+	badFlag[42] = 2
+	badEpoch := bytes.Clone(current)
+	binary.BigEndian.PutUint64(badEpoch[43:], 1)
+
+	cases := []struct {
+		name            string
+		value           []byte
+		active          bool
+		activation      bool
+		activationEpoch uint64
+		malformed       bool
+	}{
+		{"legacy active", legacy, true, false, 0, false},
+		{"legacy inactive", append([]byte{0, 0}, legacy[2:]...), false, false, 0, false},
+		{"current unactivated", current, true, false, 0, false},
+		{"current activated", activated, true, true, 7, false},
+		{"short header", legacy[:33], false, false, 0, true},
+		{"truncated pool", badPool, false, false, 0, true},
+		{"truncated drep", badDrep, false, false, 0, true},
+		{"short tail", append(bytes.Clone(legacy), 1), false, false, 0, true},
+		{"invalid tail flag", badFlag, false, false, 0, true},
+		{"inactive tail with epoch", badEpoch, false, false, 0, true},
+		{"extra tail byte", append(bytes.Clone(current), 0), false, false, 0, true},
+	}
+
+	ordered := make([]badgerutxo.AccountRef, 32)
+	for i := range ordered {
+		ordered[i].Key = []byte{byte(i)} //nolint:gosec // bounded test index
+	}
+	for _, path := range []struct {
+		name string
+		refs []badgerutxo.AccountRef
+	}{{"point", []badgerutxo.AccountRef{ref}}, {"scan", ordered}} {
+		t.Run(path.name, func(t *testing.T) {
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					require.NoError(t, s.PutRawForTest(key, tc.value))
+					var rows []badgerutxo.AccountRow
+					fullErr := s.AccountsByCredential(path.refs, func(row badgerutxo.AccountRow) error {
+						rows = append(rows, row)
+						return nil
+					})
+					var active []badgerutxo.AccountRef
+					fastErr := s.ActiveAccountsByCredential(path.refs, func(got badgerutxo.AccountRef) error {
+						active = append(active, got)
+						return nil
+					})
+					if tc.malformed {
+						require.Error(t, fullErr)
+						require.EqualError(t, fastErr, fullErr.Error())
+						require.Empty(t, rows)
+						require.Empty(t, active)
+						return
+					}
+					require.NoError(t, fullErr)
+					require.NoError(t, fastErr)
+					require.Len(t, rows, 1)
+					require.Equal(t, tc.active, rows[0].Active)
+					require.Equal(t, tc.activation, rows[0].InactivityActivation)
+					require.Equal(t, tc.activationEpoch, rows[0].InactivityActivationEpoch)
+					if tc.active {
+						require.Equal(t, []badgerutxo.AccountRef{ref}, active)
+					} else {
+						require.Empty(t, active)
+					}
+				})
+			}
+		})
 	}
 }
 

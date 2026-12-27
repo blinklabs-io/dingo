@@ -82,12 +82,46 @@ func readBlobBodyWithLimit(r io.Reader, maxBytes int64) ([]byte, error) {
 	return data, nil
 }
 
-func (d *BlobStoreS3) isNamespacedObject(key string) bool {
-	namespacePrefix := strings.TrimSuffix(d.prefix, "/")
-	if namespacePrefix != "" {
-		namespacePrefix += "/"
+// storeKey returns the store key encoded in an object name. This store only
+// writes lowercase hex after its prefix, so any other name, such as a
+// namespace directory below the prefix, belongs to something else sharing the
+// bucket and reports false rather than failing the listing. Uppercase hex
+// decodes to the same key but is not the object fullKey names for it, so a
+// lookup of the decoded key would miss it.
+func (d *BlobStoreS3) storeKey(fullObjectKey string) (string, bool) {
+	encoded, ok := strings.CutPrefix(fullObjectKey, d.prefix)
+	if !ok {
+		return "", false
 	}
-	return strings.HasPrefix(key, namespacePrefix+".dingo-namespaces/")
+	// A zero-byte folder marker named exactly the prefix leaves nothing
+	// after it. Empty hex decodes without error, but an empty key is not a
+	// storable key.
+	if encoded == "" {
+		return "", false
+	}
+	raw, err := hex.DecodeString(encoded)
+	if err != nil || hex.EncodeToString(raw) != encoded {
+		return "", false
+	}
+	return string(raw), true
+}
+
+// validatePrefix rejects a non-empty object prefix that does not end in "/".
+// Object names are the prefix followed by hex, so a bare prefix "foo" cannot
+// tell its own key "ab0c..." from key "0c..." of a store at "fooab".
+func validatePrefix(prefix string) error {
+	if prefix != "" && !strings.HasSuffix(prefix, "/") {
+		return fmt.Errorf(
+			"s3 blob: object prefix %q must end in \"/\"; use %q, "+
+				"after renaming any objects already stored as %s<hex-key> "+
+				"to %s<hex-key>",
+			prefix,
+			prefix+"/",
+			prefix,
+			prefix+"/",
+		)
+	}
+	return nil
 }
 
 // s3Txn stages S3 operations until commit. Commit applies the staged object
@@ -152,6 +186,9 @@ func NewWithOptions(opts ...BlobStoreS3OptionFunc) (*BlobStoreS3, error) {
 	// Apply options
 	for _, opt := range opts {
 		opt(db)
+	}
+	if err := validatePrefix(db.prefix); err != nil {
+		return nil, err
 	}
 
 	// Set defaults (no side effects)
@@ -552,18 +589,11 @@ func (it *s3StreamIterator) advance(ctx context.Context) {
 		}
 		fullObjectKey := aws.ToString(it.page[it.pageIdx].Key)
 		it.pageIdx++
-		if it.store.isNamespacedObject(fullObjectKey) ||
-			it.store.isImmutableObject(fullObjectKey) {
+		externalKey, ok := it.store.storeKey(fullObjectKey)
+		if !ok || strings.HasPrefix(externalKey, immutableObjectPrefix) {
 			continue
 		}
-		objectKey := strings.TrimPrefix(fullObjectKey, it.store.prefix)
-		externalKey, err := hex.DecodeString(objectKey)
-		if err != nil {
-			it.err = fmt.Errorf("error decoding s3 key: %w", err)
-			it.valid = false
-			return
-		}
-		it.key = string(externalKey)
+		it.key = externalKey
 		if it.seek != "" && it.key < it.seek {
 			continue
 		}
@@ -1275,18 +1305,11 @@ func (d *BlobStoreS3) listKeysToFile(
 		}
 		for _, obj := range page.Contents {
 			fullObjectKey := aws.ToString(obj.Key)
-			if d.isNamespacedObject(fullObjectKey) ||
-				d.isImmutableObject(fullObjectKey) {
+			externalKey, ok := d.storeKey(fullObjectKey)
+			if !ok || strings.HasPrefix(externalKey, immutableObjectPrefix) {
 				continue
 			}
-			key := strings.TrimPrefix(fullObjectKey, d.prefix)
-			externalKey, err := hex.DecodeString(key)
-			if err != nil {
-				return nil, cleanup(
-					fmt.Errorf("error decoding s3 key: %w", err),
-				)
-			}
-			if err := reversekey.Write(file, string(externalKey)); err != nil {
+			if err := reversekey.Write(file, externalKey); err != nil {
 				return nil, cleanup(err)
 			}
 		}

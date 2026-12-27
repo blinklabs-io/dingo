@@ -416,7 +416,7 @@ func TestHistoricalPoolStakeScopeMatchesUnscoped(t *testing.T) {
 				require.Contains(
 					t,
 					strings.Join(newPlan, "\n"),
-					"SEARCH utxo USING INDEX idx_utxo_staking_amount (credential_tag=? AND staking_key=?)",
+					"SEARCH utxo USING INDEX idx_utxo_staking_amount (credential_tag=? AND staking_key_id=?)",
 				)
 				require.Contains(
 					t,

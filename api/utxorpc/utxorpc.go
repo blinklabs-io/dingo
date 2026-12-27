@@ -369,7 +369,10 @@ func (u *Utxorpc) newServeMux() *http.ServeMux {
 			connect.WithReadMaxBytes(u.config.MaxRequestBody),
 		)
 	}
-	compress1KB := connect.WithOptions(handlerOpts...)
+	compress1KB := connect.WithHandlerOptions(
+		connect.WithOptions(handlerOpts...),
+		withDeflateCompression(),
+	)
 	queryPath, queryHandler := queryconnect.NewQueryServiceHandler(
 		&queryServiceServer{utxorpc: u},
 		compress1KB,
@@ -391,10 +394,13 @@ func (u *Utxorpc) newServeMux() *http.ServeMux {
 	// responses through betaCodec (see beta_encoding.go). The request path is
 	// rewritten to the v1alpha service path so all protocols and streaming
 	// behavior are served by one implementation.
-	betaCompress1KB := connect.WithOptions(append(
-		slices.Clone(handlerOpts),
-		betaCodecOptions()...,
-	)...)
+	betaCompress1KB := connect.WithHandlerOptions(
+		connect.WithOptions(append(
+			slices.Clone(handlerOpts),
+			betaCodecOptions()...,
+		)...),
+		withDeflateCompression(),
+	)
 	_, betaQueryAlphaHandler := queryconnect.NewQueryServiceHandler(
 		&queryServiceServer{utxorpc: u, version: wireV1Beta},
 		betaCompress1KB,

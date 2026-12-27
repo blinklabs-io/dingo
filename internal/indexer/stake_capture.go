@@ -23,12 +23,40 @@ import (
 // stake capture, so the epoch-boundary capture reads the changed credentials.
 var _ ledgerdb.RewardStakeCapture = indexedTipDB{}
 
+// BeginRewardStakeCapture starts the capture in the store, which empties the
+// dirty set, but hands back no base while the deferred-index cycle is open:
+// the capture then reads every credential and saves through
+// SaveRewardStakeInputSet as full rows. A stored full-row epoch is never a
+// usable base, so the following captures of the cycle read in full as well.
 func (db indexedTipDB) BeginRewardStakeCapture(
 	epoch uint64,
 	expiryEpoch uint64,
 	txn ledgerdb.Txn,
 ) (*models.RewardStakeCaptureBase, error) {
-	return db.d.adapter.BeginRewardStakeCapture(epoch, expiryEpoch, txn)
+	base, err := db.d.adapter.BeginRewardStakeCapture(epoch, expiryEpoch, txn)
+	if err != nil || db.d.fullRowStakeInputs.Load() {
+		return nil, err
+	}
+	return base, nil
+}
+
+// SaveRewardStakeInputSet stores the epoch's stake inputs as full
+// reward_stake_input rows while the deferred indexes are dropped, and as
+// spans otherwise. On mainnet nearly every delegator's stake changes every
+// epoch, so spans compress nothing; while the credential-and-epoch index is
+// dropped the full rows insert several times faster, but once it exists they
+// are slower than spans. The snapshot manager has already
+// deleted the epoch's inputs when it saves the set, so adding the rows
+// replaces it.
+func (db indexedTipDB) SaveRewardStakeInputSet(
+	epoch uint64,
+	inputs []*models.RewardStakeInput,
+	txn ledgerdb.Txn,
+) error {
+	if db.d.fullRowStakeInputs.Load() {
+		return db.d.adapter.SaveRewardStakeInputs(inputs, txn)
+	}
+	return db.LedgerDB.SaveRewardStakeInputSet(epoch, inputs, txn)
 }
 
 func (db indexedTipDB) GetLiveStakeInputsForCredentials(

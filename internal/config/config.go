@@ -150,11 +150,12 @@ const (
 	// offer rate used when txSubmissionMaxPerSecond is unset.
 	DefaultTxSubmissionMaxPerSecond = 100
 	// Backstops on endorser-block construction. The slot deadline is the
-	// operative bound in normal operation; these cap the manifest when the
-	// slot clock cannot answer, and are deliberately far above the block
-	// sizes seen in practice so they never become the binding constraint
-	// on throughput.
-	DefaultForgeEBMaxTxRefs = 20000
+	// operative bound in normal operation. An endorser block is bounded by
+	// its size and execution units, never by how many transactions it
+	// references, so the reference cap is off unless an operator sets one.
+	// The byte cap is a runaway backstop above any endorser block size the
+	// protocol allows, so it never binds before the chain's own limit.
+	DefaultForgeEBMaxTxRefs = 0
 	DefaultForgeEBMaxBytes  = 25165824 // 24 MiB, just under the Leios mempool default
 	// DefaultForgeEBSelectionReserve is what endorser-block selection
 	// leaves of the slot for ranking-block assembly, signing, adoption
@@ -180,7 +181,7 @@ const (
 	RunModeLoad  RunMode = "load"  // Batch import from ImmutableDB
 	// Development mode is isolated and requires API storage and block production.
 	RunModeDev   RunMode = "dev"
-	RunModeLeios RunMode = "leios" // Full node with experimental Leios capabilities
+	RunModeLeios RunMode = "leios" // Full node that forges and fetches Leios from the start
 
 	// RunModeSync, RunModeMithril, RunModeMithrilServe, and
 	// RunModeDatabase are effective run modes used only for validation,
@@ -1614,7 +1615,7 @@ type Config struct {
 	DelegatorInactivityEnabled bool   `yaml:"delegatorInactivityEnabled"             envconfig:"DINGO_DELEGATOR_INACTIVITY_ENABLED"`
 	DelegatorInactivity        uint64 `yaml:"delegatorInactivity"                    envconfig:"DINGO_DELEGATOR_INACTIVITY"`
 
-	// Leios persistence retention (experimental, leios runMode only).
+	// Leios persistence retention (experimental).
 	// LeiosPersistenceRetentionSlots bounds how far behind the highest
 	// persisted Leios endorser block uncertified historical-serving records are
 	// kept. Zero uses the default: uncertified records are pruned once the
@@ -1623,9 +1624,8 @@ type Config struct {
 	// endorser blocks are never pruned.
 	LeiosPersistenceRetentionSlots uint64 `yaml:"leiosPersistenceRetentionSlots" envconfig:"DINGO_LEIOS_PERSISTENCE_RETENTION_SLOTS"`
 
-	// Leios voting configuration (experimental; runs with the Leios runtime:
-	// leios runMode, the Musashi or Dijkstra network, or a Dijkstra start
-	// era).
+	// Leios voting configuration (experimental; votes start once the chain
+	// reaches Dijkstra).
 	// LeiosVoteSigningKeyFile is the path to a Cardano text-envelope
 	// BLS12-381 vote signing key, a JSON array of such envelopes (a rotation
 	// pair or a bundle of pools' keys), or a legacy raw hex scalar. When set

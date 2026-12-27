@@ -30,6 +30,84 @@ func rewardRef(epoch uint64, key byte, typ string) badgerutxo.RewardOutputKey {
 	}
 }
 
+var rewardKeySink []byte
+
+func TestRewardOutputKeyBytesAtLengthBoundaries(t *testing.T) {
+	t.Parallel()
+	for _, n := range []int{0, 23, 24, 255, 256} {
+		key := bytes.Repeat([]byte{0x11}, n)
+		pool := bytes.Repeat([]byte{0x22}, n)
+		typ := bytes.Repeat([]byte{0x33}, n)
+		ref := badgerutxo.RewardOutputKey{
+			Tag: 1, Key: key, Epoch: 7, Pool: pool, Type: string(typ),
+		}
+		require.Equal(t, n <= 255, badgerutxo.ValidRewardOutputKey(ref))
+		epoch := make([]byte, 8)
+		binary.BigEndian.PutUint64(epoch, ref.Epoch)
+		parts := []byte{ref.Tag, byte(n)}
+		parts = append(parts, key...)
+		parts = append(parts, byte(n))
+		parts = append(parts, pool...)
+		parts = append(parts, byte(n))
+		parts = append(parts, typ...)
+
+		wantOutput := append([]byte{badgerutxo.RewardOutputTag}, parts[:2+n]...)
+		wantOutput = append(wantOutput, epoch...)
+		wantOutput = append(wantOutput, parts[2+n:]...)
+		require.Equal(t, wantOutput, badgerutxo.RewardOutputRowKey(ref))
+
+		wantEpoch := append([]byte{badgerutxo.RewardEpochTag}, epoch...)
+		wantEpoch = append(wantEpoch, parts...)
+		require.Equal(t, wantEpoch, badgerutxo.RewardEpochRowKey(ref))
+
+		wantAccount := append([]byte{badgerutxo.RewardDerivedTag}, epoch...)
+		wantAccount = append(wantAccount, badgerutxo.RewardAccountOutputKind)
+		wantAccount = append(wantAccount, parts...)
+		require.Equal(t, wantAccount, badgerutxo.RewardAccountOutputKey(ref))
+		require.Equal(
+			t, wantOutput[:3+n],
+			badgerutxo.RewardCredentialPrefix(ref.Tag, key),
+		)
+		require.Equal(
+			t, wantAccount[:12+n],
+			badgerutxo.RewardAccountCredentialPrefix(ref.Epoch, ref.Tag, key),
+		)
+	}
+}
+
+// Not t.Parallel: AllocsPerRun measures process-wide allocations.
+func TestRewardOutputKeySingleAllocation(t *testing.T) {
+	ref := rewardRef(7, 0x11, "member")
+	for name, encode := range map[string]func(badgerutxo.RewardOutputKey) []byte{
+		"output":  badgerutxo.RewardOutputRowKey,
+		"epoch":   badgerutxo.RewardEpochRowKey,
+		"account": badgerutxo.RewardAccountOutputKey,
+	} {
+		t.Run(name, func(t *testing.T) {
+			allocs := testing.AllocsPerRun(100, func() {
+				rewardKeySink = encode(ref)
+			})
+			require.Equal(t, 1.0, allocs)
+		})
+	}
+}
+
+func BenchmarkRewardOutputKeyConstruction(b *testing.B) {
+	ref := rewardRef(7, 0x11, "member")
+	for name, encode := range map[string]func(badgerutxo.RewardOutputKey) []byte{
+		"output":  badgerutxo.RewardOutputRowKey,
+		"epoch":   badgerutxo.RewardEpochRowKey,
+		"account": badgerutxo.RewardAccountOutputKey,
+	} {
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				rewardKeySink = encode(ref)
+			}
+		})
+	}
+}
+
 func rewardPuts(slot uint64, refs ...badgerutxo.RewardOutputKey) []badgerutxo.RowPut {
 	var out []badgerutxo.RowPut
 	for _, r := range refs {

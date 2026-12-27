@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -183,6 +184,13 @@ const (
 )
 
 type PeerGovernor struct {
+	// localRootAddrs is the set of IPs the configured local roots resolve
+	// to, read lock-free by IsLocalRootAddr.
+	localRootAddrs atomic.Pointer[map[netip.Addr]struct{}]
+	// localRootRefreshMu serializes refreshLocalRootAddrs and guards
+	// localRootHostAddrs, the last resolved addresses per host.
+	localRootRefreshMu sync.Mutex
+	localRootHostAddrs map[string][]netip.Addr
 	// demotionReleases holds each peer's pending demotion release.
 	demotionReleases        map[*Peer]*demotionRelease
 	metrics                 *peerGovernorMetrics
@@ -606,6 +614,25 @@ func (p *PeerGovernor) Start(ctx context.Context) error {
 			}
 		}
 	}(ticker, stopCh)
+
+	// Local root address refresh loop. It runs apart from reconcile so
+	// slow lookups never delay peer selection.
+	p.wg.Add(1)
+	go func(stop <-chan struct{}) {
+		defer p.wg.Done()
+		t := time.NewTicker(p.config.ReconcileInterval)
+		defer t.Stop()
+		for {
+			select {
+			case <-t.C:
+				p.refreshLocalRootAddrs(runCtx)
+			case <-stop:
+				return
+			case <-runCtx.Done():
+				return
+			}
+		}
+	}(stopCh)
 
 	// Gossip churn loop
 	p.wg.Add(1)

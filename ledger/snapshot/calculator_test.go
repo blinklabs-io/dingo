@@ -1283,7 +1283,7 @@ func runHistoricalBoundaryStakeIncludesUntickedClosure(t *testing.T, collateralR
 	}
 	_, err := raw.Exec(`INSERT INTO leios_transaction_context (transaction_id, slot) SELECT id, 990 FROM "transaction" WHERE hash = ?`, closureHash)
 	require.NoError(t, err)
-	_, err = raw.Exec(`INSERT INTO utxo_spend (utxo_id, spender_tx_id, slot) SELECT id, (SELECT id FROM "transaction" WHERE hash = ?), 1020 FROM utxo WHERE staking_key = ?`, closureHash, key)
+	_, err = raw.Exec(`INSERT INTO utxo_spend (utxo_id, spender_tx_id, slot) SELECT id, (SELECT id FROM "transaction" WHERE hash = ?), 1020 FROM utxo WHERE staking_key_id = (SELECT id FROM credential WHERE hash = ?)`, closureHash, key)
 	require.NoError(t, err)
 	for i, hash := range [][]byte{closureHash, rankingHash} {
 		var id uint

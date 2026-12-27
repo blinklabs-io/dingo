@@ -271,7 +271,13 @@ func (l genesisLedger) CardanoNodeConfig() *cardano.CardanoNodeConfig {
 
 func TestReadGenesisChainIdentity(t *testing.T) {
 	t.Parallel()
-	for _, name := range []string{"mainnet", "prime-mainnet", "prime-testnet"} {
+	for _, name := range []string{
+		"mainnet",
+		"prime-mainnet",
+		"prime-testnet",
+		"vector-mainnet",
+		"vector-testnet",
+	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			cfg, err := cardano.NewCardanoNodeConfigFromEmbedFS(

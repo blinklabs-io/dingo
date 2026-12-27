@@ -166,6 +166,15 @@ func TestSearchUtxosEvaluatesCompositePredicates(t *testing.T) {
 		ours[fmt.Sprintf("%x#%d", a.Ref.Hash[:1], a.Ref.Idx)] = true
 	}
 
+	// A part of the wrong length, or an exact address that does not decode,
+	// equals no address component: it matches nothing rather than failing
+	// the request, so not() of it matches every output.
+	shortPaymentPart := addressPredicate(
+		&utxorpcCardano.AddressPattern{PaymentPart: []byte{1, 2, 3}},
+	)
+	addrABytes, err := addrA.Bytes()
+	require.NoError(t, err)
+
 	search := func(pred *query.UtxoPredicate) []string {
 		var got []string
 		token := ""
@@ -365,6 +374,63 @@ func TestSearchUtxosEvaluatesCompositePredicates(t *testing.T) {
 				{Not: []*query.UtxoPredicate{{}}},
 			}},
 		},
+		"short payment part matches nothing": {
+			pred: shortPaymentPart,
+		},
+		"short payment part beside an exact address matches nothing": {
+			pred: addressPredicate(&utxorpcCardano.AddressPattern{
+				ExactAddress: addrABytes,
+				PaymentPart:  addrABytes[1:lcommon.AddressHashSize],
+			}),
+		},
+		"short delegation part matches nothing": {
+			pred: addressPredicate(&utxorpcCardano.AddressPattern{
+				DelegationPart: []byte{1, 2, 3},
+			}),
+		},
+		"undecodable exact address matches nothing": {
+			pred: addressPredicate(&utxorpcCardano.AddressPattern{
+				ExactAddress: []byte{0x01},
+			}),
+		},
+		"all of address and short payment part": {
+			pred: &query.UtxoPredicate{AllOf: []*query.UtxoPredicate{
+				exactAddressPredicate(t, addrA), shortPaymentPart,
+			}},
+		},
+		"any of address and short payment part": {
+			pred: &query.UtxoPredicate{AnyOf: []*query.UtxoPredicate{
+				exactAddressPredicate(t, addrA), shortPaymentPart,
+			}},
+			want: []string{key(0x10, 0), key(0x10, 1), key(0x11, 0)},
+		},
+		"not short payment part matches every output": {
+			pred: &query.UtxoPredicate{Not: []*query.UtxoPredicate{
+				shortPaymentPart,
+			}},
+			want: []string{
+				key(0x10, 0), key(0x10, 1), key(0x11, 0),
+				key(0x12, 0), key(0x13, 0), key(0x13, 1),
+			},
+			fullScan: true,
+		},
+		"any of address and not short payment part": {
+			pred: &query.UtxoPredicate{AnyOf: []*query.UtxoPredicate{
+				exactAddressPredicate(t, addrA),
+				{Not: []*query.UtxoPredicate{shortPaymentPart}},
+			}},
+			want: []string{
+				key(0x10, 0), key(0x10, 1), key(0x11, 0),
+				key(0x12, 0), key(0x13, 0), key(0x13, 1),
+			},
+			fullScan: true,
+		},
+		"match without a chain and all of short payment part": {
+			pred: &query.UtxoPredicate{
+				Match: &query.AnyUtxoPattern{},
+				AllOf: []*query.UtxoPredicate{shortPaymentPart},
+			},
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			counting.fullScans.Store(0)
@@ -373,27 +439,6 @@ func TestSearchUtxosEvaluatesCompositePredicates(t *testing.T) {
 				t, tc.fullScan, counting.fullScans.Load() > 0,
 				"full scan of the live set",
 			)
-		})
-	}
-
-	malformed := addressPredicate(
-		&utxorpcCardano.AddressPattern{PaymentPart: []byte{1, 2, 3}},
-	)
-	for name, pred := range map[string]*query.UtxoPredicate{
-		"under not": {AnyOf: []*query.UtxoPredicate{
-			exactAddressPredicate(t, addrA),
-			{Not: []*query.UtxoPredicate{malformed}},
-		}},
-		"under a match without a chain": {
-			Match: &query.AnyUtxoPattern{},
-			AllOf: []*query.UtxoPredicate{malformed},
-		},
-	} {
-		t.Run("malformed pattern "+name, func(t *testing.T) {
-			_, err := cli.SearchUtxos(ctx, connect.NewRequest(
-				&query.SearchUtxosRequest{Predicate: pred},
-			))
-			require.Equal(t, connect.CodeInvalidArgument, connect.CodeOf(err))
 		})
 	}
 }
