@@ -212,15 +212,23 @@ type connectionManagerMetrics struct {
 
 type peerConnectionSummary struct {
 	inboundCount int
-	hasOutbound  bool
+	// duplexInbound counts the inbound connections that negotiated full
+	// duplex, each of which is a duplex peer on its own.
+	duplexInbound int
+	hasOutbound   bool
 }
 
 func (s peerConnectionSummary) hasInbound() bool {
 	return s.inboundCount > 0
 }
 
-func (s peerConnectionSummary) withInbound() peerConnectionSummary {
+func (s peerConnectionSummary) withInbound(
+	duplex bool,
+) peerConnectionSummary {
 	s.inboundCount++
+	if duplex {
+		s.duplexInbound++
+	}
 	return s
 }
 
@@ -229,9 +237,14 @@ func (s peerConnectionSummary) withOutbound() peerConnectionSummary {
 	return s
 }
 
-func (s peerConnectionSummary) withoutInbound() peerConnectionSummary {
+func (s peerConnectionSummary) withoutInbound(
+	duplex bool,
+) peerConnectionSummary {
 	if s.inboundCount > 0 {
 		s.inboundCount--
+	}
+	if duplex && s.duplexInbound > 0 {
+		s.duplexInbound--
 	}
 	return s
 }
@@ -423,7 +436,8 @@ func connectionSummaryTotals(summary peerConnectionSummary) (int, int, int) {
 	duplexCount := 0
 	unidirectionalCount := 0
 	prunableCount := 0
-	if summary.hasInbound() && summary.hasOutbound {
+	if summary.duplexInbound > 0 ||
+		(summary.hasInbound() && summary.hasOutbound) {
 		duplexCount = 1
 	} else if summary.hasInbound() || summary.hasOutbound {
 		unidirectionalCount = 1
@@ -466,6 +480,7 @@ func (c *ConnectionManager) tracksInboundPeerAddresses() bool {
 func (c *ConnectionManager) updatePeerConnectivityLocked(
 	peerAddr string,
 	isInbound bool,
+	duplex bool,
 	add bool,
 ) {
 	if peerAddr == "" {
@@ -476,12 +491,12 @@ func (c *ConnectionManager) updatePeerConnectivityLocked(
 	after := before
 	if add {
 		if isInbound {
-			after = after.withInbound()
+			after = after.withInbound(duplex)
 		} else {
 			after = after.withOutbound()
 		}
 	} else if isInbound {
-		after = after.withoutInbound()
+		after = after.withoutInbound(duplex)
 	} else {
 		after = after.withoutOutbound()
 	}
@@ -515,20 +530,22 @@ func (c *ConnectionManager) updateConnectionMetricsLocked(
 		} else {
 			c.outboundCount++
 		}
-		if c.hasFullDuplex(info) {
+		duplex := c.hasFullDuplex(info)
+		if duplex {
 			c.fullDuplexCount++
 		}
-		c.updatePeerConnectivityLocked(info.peerAddr, info.isInbound, true)
+		c.updatePeerConnectivityLocked(info.peerAddr, info.isInbound, duplex, true)
 	} else {
 		if info.isInbound {
 			c.inboundCount--
 		} else {
 			c.outboundCount--
 		}
-		if c.hasFullDuplex(info) {
+		duplex := c.hasFullDuplex(info)
+		if duplex {
 			c.fullDuplexCount--
 		}
-		c.updatePeerConnectivityLocked(info.peerAddr, info.isInbound, false)
+		c.updatePeerConnectivityLocked(info.peerAddr, info.isInbound, duplex, false)
 	}
 	c.trackedConnCount = len(c.connections)
 }
@@ -550,10 +567,11 @@ func (c *ConnectionManager) rebuildConnectionMetricsLocked() {
 		} else {
 			c.outboundCount++
 		}
-		if c.hasFullDuplex(info) {
+		duplex := c.hasFullDuplex(info)
+		if duplex {
 			c.fullDuplexCount++
 		}
-		c.updatePeerConnectivityLocked(info.peerAddr, info.isInbound, true)
+		c.updatePeerConnectivityLocked(info.peerAddr, info.isInbound, duplex, true)
 	}
 	c.trackedConnCount = len(c.connections)
 }

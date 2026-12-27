@@ -331,6 +331,17 @@ func (ls *LedgerState) ShouldVerifyChainSelectionHeaderCrypto(
 	return !ls.pointCoveredByMithril(point)
 }
 
+// HeaderVerificationPending reports whether the header of the block at point
+// still has to be verified when the ledger applies it, so nothing may rely on
+// the header being valid before then.
+func (ls *LedgerState) HeaderVerificationPending(point ocommon.Point) bool {
+	ls.deferredHeaderValidationMu.Lock()
+	_, deferred := ls.deferredHeaderValidation[headerValidationPointKey(point)]
+	belowFloor := point.Slot < ls.deferredHeaderValidationFloor
+	ls.deferredHeaderValidationMu.Unlock()
+	return deferred || (belowFloor && !ls.slotCoveredByMithril(point.Slot))
+}
+
 // ValidateChainSelectionHeaderCrypto verifies a header's VRF/KES cryptography
 // and, where the local ledger's stake/pool state has already caught up to
 // the header's epoch, its leader eligibility. It lets chain selection require

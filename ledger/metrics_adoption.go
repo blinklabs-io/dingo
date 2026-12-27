@@ -147,21 +147,42 @@ type adoptedBlock struct {
 	hash   []byte
 }
 
+// adoptionLiveDelay is the adoption delay under which a block is at the head of
+// the chain whatever the upstream tip says, as for a producer with no upstream.
+const adoptionLiveDelay = 5 * time.Second
+
 // observeBlockAdoptions records the adoption delay of every block in a chunk
 // whose new tip was just published. It runs after the chunk's tip is visible
 // to readers, which is the moment the ledger "adopts" the block, and only
-// while the ledger is at tip: during catch-up every block is naturally late
-// relative to wall-clock time and would poison the history. The at-tip signal
-// is the same one the blockfetch delay metrics use (IsAtTip), so the
-// transition batch that first reaches tip is included.
+// for live blocks: during catch-up every block is naturally late relative to
+// wall-clock time and would poison the history. IsAtTip is not enough, as it
+// covers the whole stability window, so a node replaying the blocks it missed
+// while restarting is "at tip" too. Recording starts once the ledger has
+// reached the upstream head or adopted a block on time, and covers every later
+// block however long it takes.
 func (ls *LedgerState) observeBlockAdoptions(blocks []adoptedBlock) {
 	if len(blocks) == 0 || !ls.IsAtTip() {
 		return
 	}
 	now := time.Now()
+	upstream := ls.UpstreamTipSlot()
 	for _, b := range blocks {
 		slotTime, err := ls.SlotToTime(b.slot)
 		if err != nil {
+			continue
+		}
+		liveFrom := ls.adoptionLiveFromSlot.Load()
+		if liveFrom == 0 {
+			onTime := now.Sub(slotTime) <= adoptionLiveDelay
+			if !onTime && (upstream == 0 || b.slot < upstream) {
+				continue
+			}
+			ls.adoptionLiveFromSlot.Store(b.slot)
+			// A block adopted late only marks where catch-up ended.
+			if !onTime {
+				continue
+			}
+		} else if b.slot <= liveFrom {
 			continue
 		}
 		ls.metrics.observeBlockAdoption(

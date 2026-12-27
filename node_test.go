@@ -4668,7 +4668,7 @@ func TestNewOuroborosConfigDoesNotInitiateLegacyLeiosVotes(t *testing.T) {
 	t.Parallel()
 
 	n := &Node{config: NewConfig()}
-	cfg := n.newOuroborosConfig(true, 0, 0)
+	cfg := n.newOuroborosConfig(true, 0)
 
 	assert.False(t, cfg.EnableLeiosVotes,
 		"prototype nodes must diffuse votes over leios-notify")
@@ -4701,7 +4701,7 @@ func TestNewOuroborosConfigCarriesTxSubmissionRate(t *testing.T) {
 			assert.Equal(
 				t,
 				tc.want,
-				n.newOuroborosConfig(false, 0, 0).MaxTxSubmissionsPerSecond,
+				n.newOuroborosConfig(false, 0).MaxTxSubmissionsPerSecond,
 			)
 		})
 	}
@@ -4721,7 +4721,7 @@ func TestNewOuroborosConfigCarriesMempoolRole(t *testing.T) {
 	role := &configTestMempoolRole{}
 	n := &Node{config: NewConfig(), chainMempool: role}
 
-	assert.Same(t, role, n.newOuroborosConfig(false, 0, 0).ChainMempool)
+	assert.Same(t, role, n.newOuroborosConfig(false, 0).ChainMempool)
 }
 
 // The behind-tip chainsync resync is gated on chain selection having no best
@@ -4730,7 +4730,7 @@ func TestNewOuroborosConfigReportsChainSelectionBestPeer(t *testing.T) {
 	t.Parallel()
 
 	n := &Node{config: NewConfig()}
-	cfg := n.newOuroborosConfig(false, 0, 0)
+	cfg := n.newOuroborosConfig(false, 0)
 	require.NotNil(t, cfg.ChainsyncHasBestPeer)
 	assert.False(t, cfg.ChainsyncHasBestPeer(), "no chain selector")
 

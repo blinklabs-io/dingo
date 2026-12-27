@@ -943,8 +943,9 @@ func (o *Ouroboros) chainsyncConnectionConfigOption(
 }
 
 // waitForLedger selects the local-client wrapper. Both local clients and peers
-// wait for ledger application before a roll-forward is served; the wrappers
-// differ only in whether trusted local activity is tracked.
+// wait for ledger application before a roll-forward is served, apart from the
+// tentative header a node-to-node peer is sent early; the wrappers differ only
+// in whether trusted local activity is tracked.
 func (o *Ouroboros) chainsyncServerConnOpts(
 	ctx context.Context,
 	limiter *chainsyncFindIntersectRateLimiter,
@@ -1664,14 +1665,13 @@ func (o *Ouroboros) chainsyncServerRequestNextTrustedLocal(
 // client.
 //
 // With waitForLedger set a roll-forward is held
-// until the ledger has applied the block. A local client follows chainsync to
+// until the ledger has applied the block, except that a node-to-node peer is
+// sent the tentative header early (see chainsync_pipelining.go). A local client follows chainsync to
 // read ledger state at the points it receives, and cardano-node serves its
 // local clients only blocks on its selected chain, which it adopts after
 // validating them against the ledger, so every point it delivers can be
 // acquired by LocalStateQuery. Serving a block the ledger has not reached yet
 // makes Acquire of that point fail with AcquireFailurePointNotOnChain.
-// Node-to-node peers use the same gate because they must only receive blocks
-// on the validated selected chain.
 func (o *Ouroboros) chainsyncServerRequestNext(
 	ctx ochainsync.CallbackContext,
 	waitForLedger bool,
@@ -1747,7 +1747,8 @@ func (o *Ouroboros) chainsyncServerRequestNext(
 	// rather than waited for here: the client's CanAwait timeout is 10s and
 	// the ledger can lag longer than that.
 	var pending *chain.ChainIteratorResult
-	if waitForLedger && o.chainsyncServerAheadOfLedger(next) {
+	if waitForLedger && o.chainsyncServerAheadOfLedger(next) &&
+		!o.chainsyncServerMayPipeline(ctx, next) {
 		pending = next
 		next = nil
 	}
@@ -1849,7 +1850,8 @@ func (o *Ouroboros) chainsyncServerAwaitNext(
 		}
 	}
 	if nextErr == nil && next != nil && waitForLedger &&
-		o.chainsyncServerAheadOfLedger(next) {
+		o.chainsyncServerAheadOfLedger(next) &&
+		!o.chainsyncServerMayPipeline(ctx, next) {
 		waitCtx, cancel := context.WithCancel(context.Background())
 		applied := make(chan error, 1)
 		go func() {
@@ -1870,7 +1872,8 @@ func (o *Ouroboros) chainsyncServerAwaitNext(
 					o.chainsyncServerServeAwaited(ctx, conn, next, nextErr)
 					return
 				}
-				if !o.chainsyncServerAheadOfLedger(next) {
+				if !o.chainsyncServerAheadOfLedger(next) ||
+					o.chainsyncServerMayPipeline(ctx, next) {
 					cancel()
 					o.chainsyncServerServeAwaited(ctx, conn, next, nextErr)
 					return

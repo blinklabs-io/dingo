@@ -10267,3 +10267,15 @@ func TestGenesisDelegateKeyHashesForSlotsMatchesPerSlot(t *testing.T) {
 		})
 	}
 }
+
+func TestHeaderVerificationPendingForDeferredHeader(t *testing.T) {
+	t.Parallel()
+
+	ls := &LedgerState{}
+	point := ocommon.NewPoint(10, []byte{1})
+	require.False(t, ls.HeaderVerificationPending(point))
+
+	ls.markDeferredHeaderValidationFrom(point, ouroboros.ConnectionId{})
+	require.True(t, ls.HeaderVerificationPending(point))
+	require.False(t, ls.HeaderVerificationPending(ocommon.NewPoint(10, []byte{2})))
+}

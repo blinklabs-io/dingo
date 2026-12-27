@@ -1895,11 +1895,14 @@ type LedgerState struct {
 	validationBoundarySPOStakeHook atomic.Pointer[currentBoundarySPOStakeHookHolder] // optional same-boundary SPO stake rows for RATIFY in a validation-only rollover, read without touching the snapshot manager's shared pending state
 	currentBoundarySPOStakeHook    atomic.Pointer[currentBoundarySPOStakeHookHolder] // optional same-boundary SPO stake rows for governance's RATIFY phase (nil = governance falls back to reading the not-yet-written persisted row)
 	reachedTip                     atomic.Bool
-	catchup                        catchupTrace
-	currentTip                     ochainsync.Tip
-	electingVrfMemo                electingVrfMemo // immutable electing VRF key hashes below the stability window (see electing_vrf_memo.go)
-	byronPBFT                      byronPBFTCache
-	currentEpoch                   models.Epoch
+	// adoptionLiveFromSlot is the block that ended catch-up, at or before
+	// which adoption delays are not recorded; zero until then.
+	adoptionLiveFromSlot atomic.Uint64
+	catchup              catchupTrace
+	currentTip           ochainsync.Tip
+	electingVrfMemo      electingVrfMemo // immutable electing VRF key hashes below the stability window (see electing_vrf_memo.go)
+	byronPBFT            byronPBFTCache
+	currentEpoch         models.Epoch
 	// ledgerEpoch is the epoch label carried by cardano-ledger's
 	// NewEpochState. It normally equals currentEpoch.EpochId, but remains at
 	// the last sequential transition when a block jumps over an empty epoch.
