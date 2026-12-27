@@ -579,7 +579,7 @@ func (s *Store) claimUnfoldedRewardCreditsIn(
 	// Folding writes reward_account_output only; the claimed amounts reach
 	// account.reward through the caller's own bracketed write.
 	err = s.drepPower().
-		trackDRepPendingKeys(ctx, db, refs, s.foldAccountKeys(reads), func(ctx context.Context) error {
+		trackDRepPendingClaim(ctx, db, ret, refs, s.foldAccountKeys(reads), func(ctx context.Context) error {
 			for start := 0; start < len(ret); start += chunk {
 				end := min(start+chunk, len(ret))
 				ids := make([]any, 0, end-start)
