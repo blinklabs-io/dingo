@@ -1681,6 +1681,15 @@ type LedgerState struct {
 	// every publication that can run beside header admission opens one. While
 	// it is above zero, no reader keeps txValidationCommitMutex.
 	txValidationTransitions atomic.Int64
+	// forkSwitch is the hold a fork switch keeps on local readers between its
+	// rewind to the fork's ancestor and the ledger applying the fork's
+	// blocks; see forkSwitchHold. forkSwitchSeq advances when a hold begins
+	// or ends, so a reader can tell its snapshot opened inside one.
+	forkSwitchMu  sync.Mutex
+	forkSwitch    *forkSwitchHold
+	forkSwitchSeq atomic.Uint64
+	// forkSwitchHoldMax overrides forkSwitchHoldMax when positive.
+	forkSwitchHoldMax       time.Duration
 	leiosValidationPrefixes leiosValidationPrefixCache
 	leiosSelectionMu        sync.Mutex
 	leiosSelections         map[*leiosSelectionCancellation]struct{}
@@ -2793,6 +2802,7 @@ func (ls *LedgerState) publishSnapshotsWithDiagnosticsLocked(
 		currentTip:           cloneTip(ls.currentTip),
 		currentTipBlockNonce: cloneSnapshotBytes(ls.currentTipBlockNonce),
 	})
+	ls.endForkSwitchHoldAt(ls.currentTip)
 	var publishedAt time.Time
 	if tracing.Complete() {
 		publishedAt = time.Now()
@@ -5584,6 +5594,7 @@ func (ls *LedgerState) rollbackChainAndStateDeferredDepthIf(
 	var removed uint64
 	ls.rollbackMutex.Lock()
 	defer ls.rollbackMutex.Unlock()
+	ls.endAnyForkSwitchHold()
 	ls.RLock()
 	mithrilLedgerSlot := ls.mithrilLedgerSlot
 	currentTip := ls.currentTip
@@ -15849,6 +15860,12 @@ func (ls *LedgerState) readLiveAtTip(
 	read func(ledgerdb.Txn) error,
 ) (ochainsync.Tip, error) {
 	for {
+		holdSeq, err := ls.awaitForkSwitch(ctx)
+		if err != nil {
+			return ochainsync.Tip{}, fmt.Errorf(
+				"wait for fork switch: %w", err,
+			)
+		}
 		txn, tip, err := database.NewReadSnapshotWithAnchorContext(
 			ctx, ls.db, func(txn *database.Txn) error {
 				return ls.pinSetReadsResult(txn, true)
@@ -15868,6 +15885,10 @@ func (ls *LedgerState) readLiveAtTip(
 		}
 		if err != nil {
 			return ochainsync.Tip{}, err
+		}
+		if ls.forkSwitchSince(holdSeq) {
+			txn.Release()
+			continue
 		}
 		defer txn.Release()
 		if err := read(txn); err != nil {
@@ -17040,8 +17061,13 @@ func (ls *LedgerState) withReusableResolvingTxValidationSession(
 			}
 			return nil
 		}
+		// A mempool judged during a fork switch would report the ancestor
+		// as its snapshot's tip, so it waits for the switch to finish.
+		mempoolMode := mode == txValidationMempool ||
+			mode == txValidationMempoolAdmission
 		stillCurrent := func() bool {
-			return ls.txValidationSnapshotCurrent(snapshot.generation)
+			return ls.txValidationSnapshotCurrent(snapshot.generation) &&
+				(!mempoolMode || !ls.forkSwitchHeld())
 		}
 		commitIfCurrent := func(commit func() error) (bool, error) {
 			ls.txValidationCommitMutex.RLock()

@@ -418,6 +418,17 @@ func (s *syncServiceServer) FollowTip(
 			)
 			return s.utxorpc.historyExpiredError(err)
 		}
+		if next != nil && next.Rollback {
+			// A fork switch rewinds the chain to the fork's ancestor before
+			// adding the fork's blocks. The undo reports the chain's tip after
+			// the switch, as the reference node's atomic switch does, not the
+			// ancestor between the two.
+			if err := s.utxorpc.config.LedgerState.AwaitForkSwitchChain(
+				ctx,
+			); err != nil {
+				return err
+			}
+		}
 		if next != nil {
 			// The tip is the primary chain's, the stage the iterator reads:
 			// the ledger tip lags it while blocks are still being applied.
@@ -696,7 +707,9 @@ func (s *syncServiceServer) ReadTip(
 	s.utxorpc.config.Logger.Info("Got a ReadTip request")
 	resp := &sync.ReadTipResponse{}
 
-	br, err := s.utxorpc.blockRefFromTip(s.utxorpc.config.LedgerState.Tip())
+	br, err := s.utxorpc.blockRefFromTip(
+		s.utxorpc.config.LedgerState.VisibleTip(),
+	)
 	if err != nil {
 		return nil, err
 	}

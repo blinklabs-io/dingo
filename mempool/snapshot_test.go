@@ -20,12 +20,14 @@ import (
 	"log/slog"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
@@ -301,5 +303,85 @@ func TestSnapshotForgedBlockReleasedAtItsSlot(t *testing.T) {
 		snapshot, hashes = f.m.SnapshotHashes()
 		require.Equal(t, uint64(100), snapshot.Tip.Point.Slot)
 		require.Equal(t, []string{childHash}, hashes)
+	})
+}
+
+// visibleTipLedgerValidator is a publishingLedgerValidator whose ledger holds
+// readers at an earlier tip while visible is set, as a ledger switching forks
+// does between its rewind to the fork's ancestor and applying the fork.
+type visibleTipLedgerValidator struct {
+	*publishingLedgerValidator
+	visibleMu sync.Mutex
+	visible   *uint64
+}
+
+func (v *visibleTipLedgerValidator) VisibleTip() ochainsync.Tip {
+	v.visibleMu.Lock()
+	visible := v.visible
+	v.visibleMu.Unlock()
+	if visible != nil {
+		return ochainsync.Tip{Point: ocommon.Point{Slot: *visible}}
+	}
+	return v.Tip()
+}
+
+func (v *visibleTipLedgerValidator) holdVisible(slot *uint64) {
+	v.visibleMu.Lock()
+	defer v.visibleMu.Unlock()
+	v.visible = slot
+}
+
+// An empty pool reports the tip the ledger shows readers, so a fork switch's
+// rewind to the ancestor never moves the snapshot back.
+func TestSnapshotEmptyPoolReportsVisibleTipDuringForkSwitch(t *testing.T) {
+	t.Parallel()
+	forBothPools(t, func(t *testing.T, useDAG bool) {
+		v := &visibleTipLedgerValidator{
+			publishingLedgerValidator: &publishingLedgerValidator{
+				laggingLedgerValidator: newLaggingLedgerValidator(100),
+				settled:                make(chan struct{}),
+			},
+		}
+		cfg := MempoolConfig{
+			Logger:          slog.New(slog.NewJSONHandler(io.Discard, nil)),
+			EventBus:        event.NewEventBus(nil, nil),
+			PromRegistry:    prometheus.NewRegistry(),
+			Validator:       v,
+			MempoolCapacity: 1024 * 1024,
+		}
+		var m *Mempool
+		if useDAG {
+			pool, err := NewDAG(cfg)
+			require.NoError(t, err)
+			m = pool.Mempool
+		} else {
+			var err error
+			m, err = newTestFIFOMempool(cfg)
+			require.NoError(t, err)
+		}
+		t.Cleanup(func() {
+			require.NoError(t, m.Stop(context.Background()))
+			cfg.EventBus.Close()
+		})
+		require.NoError(t, m.Start(context.Background()))
+
+		prior := uint64(100)
+		v.holdVisible(&prior)
+		snapshot, _ := m.SnapshotHashes()
+		v.publishBlock(99)
+		testutil.RequireNever(t, func() bool {
+			snapshot, _ := m.SnapshotHashes()
+			return snapshot.Tip.Point.Slot != prior
+		}, 200*time.Millisecond, 5*time.Millisecond,
+			"the snapshot must not report the fork's ancestor")
+
+		v.holdVisible(nil)
+		v.publishBlock(101)
+		testutil.RequireReceive(
+			t, snapshot.Changed, testutil.AsyncWait,
+			"applying the fork must move the snapshot",
+		)
+		snapshot, _ = m.SnapshotHashes()
+		require.Equal(t, uint64(101), snapshot.Tip.Point.Slot)
 	})
 }

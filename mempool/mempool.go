@@ -241,6 +241,15 @@ type AppliedTipProvider interface {
 	Tip() ochainsync.Tip
 }
 
+// VisibleTipProvider optionally reports the applied tip the ledger shows
+// local readers. It differs from AppliedTipProvider's Tip only while the
+// ledger switches forks, when it is the tip from before the switch until the
+// fork's blocks are applied. An empty pool reports it, so its snapshot never
+// shows the fork's ancestor. LedgerState implements this interface.
+type VisibleTipProvider interface {
+	VisibleTip() ochainsync.Tip
+}
+
 // TxValidationSettledProvider optionally reports when a validation session
 // that found the ledger state moving can become current again. A chain update
 // is announced before the ledger applies its block, so the revalidation it

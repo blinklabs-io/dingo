@@ -151,7 +151,7 @@ func (m *Mempool) orderedTransactionsLocked() []MempoolTransaction {
 
 // snapshotTipLocked returns the tip the reported transactions were judged
 // against. An empty pool holds nothing a tip could contradict, so it reports
-// the ledger's applied tip. The caller must hold the pool lock.
+// the ledger's applied tip, as the ledger shows it to readers. The caller must hold the pool lock.
 func (m *Mempool) snapshotTipLocked() (ochainsync.Tip, bool) {
 	if m.held != nil {
 		return m.held.tip, m.held.haveTip
@@ -162,6 +162,9 @@ func (m *Mempool) snapshotTipLocked() (ochainsync.Tip, bool) {
 	provider, ok := m.validator.(AppliedTipProvider)
 	if !ok {
 		return ochainsync.Tip{}, false
+	}
+	if visible, ok := m.validator.(VisibleTipProvider); ok {
+		return visible.VisibleTip(), true
 	}
 	return provider.Tip(), true
 }

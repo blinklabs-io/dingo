@@ -436,6 +436,10 @@ func (ls *LedgerState) finishForkCandidate(candidate *forkCandidate) {
 		!pointMatches(ls.chain.Tip().Point, candidate.localTip.Point) {
 		return
 	}
+	// Readers are held from before the rewind commits until the ledger
+	// applies the fork's last block, so none sees the ancestor between the
+	// two commits. Every way out that leaves the fork unapplied ends the hold.
+	var hold *forkSwitchHold
 	if err := ls.rollbackChainAndStateDeferredIf(
 		ls.lifecycleContext(),
 		candidate.ancestor,
@@ -446,9 +450,14 @@ func (ls *LedgerState) finishForkCandidate(candidate *forkCandidate) {
 				!ls.forkCandidateContextCurrent(candidate) {
 				return errors.New("validated fork candidate is stale")
 			}
+			hold = ls.beginForkSwitchHold(
+				candidate.ancestor.Slot,
+				candidate.path[len(candidate.path)-1].Point.Slot,
+			)
 			return nil
 		},
 	); err != nil {
+		ls.endForkSwitchHold(hold)
 		outcome, observationErr = "rollback_failed", err
 		ls.config.Logger.Warn(
 			"validated fork candidate became unavailable before switch",
@@ -458,7 +467,9 @@ func (ls *LedgerState) finishForkCandidate(candidate *forkCandidate) {
 		return
 	}
 	tail, err := ls.installForkCandidate(candidate, &pending)
+	ls.forkSwitchInstalled(hold)
 	if err != nil {
+		ls.endForkSwitchHold(hold)
 		outcome, observationErr = "install_failed", err
 		// The chain now sits at the ancestor with the suffix dropped, and the
 		// peer will not resend it on its own: drop what was queued and
