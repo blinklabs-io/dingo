@@ -338,3 +338,36 @@ func TestPipelineIdentityRefusesLeiosCertifyingBlock(t *testing.T) {
 		t, 5, make([]byte, lcommon.Blake2b256Size),
 	)))
 }
+
+// A membership read that could not settle says nothing about the tentative
+// header: it is neither trapped nor refreshed, so the next call retries.
+func TestSettleTentativeKeepsHeaderWhenMembershipUnsettled(t *testing.T) {
+	t.Parallel()
+
+	f := newPipeliningFixture(t, csmock.ModeNtN)
+	f.followFrom(t, 0)
+	f.addBlock(t, 1)
+	f.addBlock(t, 2)
+	require.NoError(t, f.h.RequestNext())
+	f.requireRollForward(t, 1)
+	require.NoError(t, f.o.ledgerState.Chain().Rollback(
+		context.Background(), f.point(1),
+	))
+
+	f.o.tentative.mu.Lock()
+	defer f.o.tentative.mu.Unlock()
+	announced := f.o.tentative.current.withdrawals
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	f.o.settleTentativeLocked(cancelled, f.o.ledgerState.Chain())
+	require.NotNil(t, f.o.tentative.current, "an unsettled read must not retire the header")
+	require.Nil(t, f.o.tentative.trapIssuers, "an unsettled read must not trap the header")
+	require.Equal(t, announced, f.o.tentative.current.withdrawals,
+		"an unsettled read must leave the withdrawal generation for a retry")
+
+	f.o.settleTentativeLocked(context.Background(), f.o.ledgerState.Chain())
+	require.NotNil(t, f.o.tentative.current)
+	require.Nil(t, f.o.tentative.trapIssuers)
+	require.NotEqual(t, announced, f.o.tentative.current.withdrawals,
+		"the retry must refresh the generation of a held header")
+}

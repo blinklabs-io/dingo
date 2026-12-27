@@ -88,8 +88,12 @@ func (t *tentativeHeaders) trap(header *tentativeHeader) {
 // settleTentativeLocked reconciles the current tentative header with blocks
 // that have left the chain. A header the chain still holds is kept while the
 // ledger is behind it, and retired as applied once the ledger reaches it; one
-// the chain dropped becomes a trap. o.tentative.mu must be held.
-func (o *Ouroboros) settleTentativeLocked(primary *chain.Chain) {
+// the chain dropped becomes a trap. A membership read that cannot settle
+// changes nothing. o.tentative.mu must be held.
+func (o *Ouroboros) settleTentativeLocked(
+	ctx context.Context,
+	primary *chain.Chain,
+) {
 	current := o.tentative.current
 	if current == nil {
 		return
@@ -100,7 +104,13 @@ func (o *Ouroboros) settleTentativeLocked(primary *chain.Chain) {
 	if withdrawals == current.withdrawals {
 		return
 	}
-	if primary.HoldsPoint(context.Background(), current.point) {
+	held, settled := primary.HoldsPointSettled(ctx, current.point)
+	if !settled {
+		// A removal overlapped the read, so the point may still be held.
+		// Leave the header and its generation for the next call to retry.
+		return
+	}
+	if held {
 		if o.ledgerTip().Point.Slot >= current.point.Slot {
 			o.tentative.current = nil
 		} else {
@@ -118,7 +128,7 @@ func (o *Ouroboros) settleTentativeLocked(primary *chain.Chain) {
 func (o *Ouroboros) settleTentative() {
 	o.tentative.mu.Lock()
 	defer o.tentative.mu.Unlock()
-	o.settleTentativeLocked(o.ledgerState.Chain())
+	o.settleTentativeLocked(context.Background(), o.ledgerState.Chain())
 }
 
 // chainsyncServerMayPipeline reports whether next may be sent to this server's
@@ -145,7 +155,7 @@ func (o *Ouroboros) chainsyncServerMayPipeline(
 	primary := o.ledgerState.Chain()
 	o.tentative.mu.Lock()
 	defer o.tentative.mu.Unlock()
-	o.settleTentativeLocked(primary)
+	o.settleTentativeLocked(context.Background(), primary)
 	if current := o.tentative.current; current != nil &&
 		bytes.Equal(current.point.Hash, next.Point.Hash) {
 		return true
@@ -212,7 +222,7 @@ func (o *Ouroboros) pipelineIdentity(
 func (o *Ouroboros) isTentativeHeader(point ocommon.Point) bool {
 	o.tentative.mu.Lock()
 	defer o.tentative.mu.Unlock()
-	o.settleTentativeLocked(o.ledgerState.Chain())
+	o.settleTentativeLocked(context.Background(), o.ledgerState.Chain())
 	current := o.tentative.current
 	return current != nil && current.point.Slot == point.Slot &&
 		bytes.Equal(current.point.Hash, point.Hash)
