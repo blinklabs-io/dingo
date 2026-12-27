@@ -877,6 +877,7 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 	) error {
 		endSelection := beginForgePhase(ctx, "block.forge.select")
 		defer endSelection()
+		var txInputKeys []utxoref.Key
 		if limits.era == eraDijkstra {
 			// Base the cheap screen on the encoded size of an empty
 			// body rather than on zero, so it accounts for the body
@@ -1060,9 +1061,10 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 			// Check for intra-block double-spends using the consensus spent
 			// set. A phase-2-invalid transaction consumes collateral, not
 			// its regular inputs.
-			txInputKeys := make([]utxoref.Key, 0, len(fullTx.Consumed()))
+			consumed := fullTx.Consumed()
+			txInputKeys = txInputKeys[:0]
 			doubleSpend := false
-			for _, input := range fullTx.Consumed() {
+			for _, input := range consumed {
 				key := utxoref.ForInput(input)
 				if _, exists := consumedInputs[key]; exists {
 					b.logger.Debug(

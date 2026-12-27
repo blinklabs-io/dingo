@@ -55,6 +55,9 @@ func conwayLedgerRuleFailure(cause error) (any, bool, error) {
 		return []any{conwayLedgerMempoolFailure, eras.AllInputsSpentMessage},
 			true, nil
 	}
+	if e, ok := errors.AsType[*eras.UnelectedCommitteeVotesError](cause); ok {
+		return []any{conwayLedgerMempoolFailure, e.Error()}, true, nil
+	}
 	if e, ok := errors.AsType[*eras.MissingVKeyWitnessesError](cause); ok {
 		return conwayUtxowMissingVKeyWitnesses(e.KeyHashes), true, nil
 	}

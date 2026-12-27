@@ -339,6 +339,7 @@ func (s *Store) stageReplayOutputs(
 			key:    utxo.PaymentKey,
 			script: utxo.PaymentScript,
 		}
+		s.live.addOutput(utxo.TxId, params.TxID, utxo.OutputIdx, ids[i])
 		id := uint(ids[i]) //nolint:gosec // row ids are positive
 		if err := s.queueUtxoRelations(
 			ctx, db, utxo, id, rows, &staged.relations,
@@ -982,6 +983,8 @@ func (s *Store) writeQueuedSpends(
 			return err
 		}
 		rows = append(rows, utxoSpendRow{
+			hash:        spend.ref.Hash,
+			index:       spend.ref.Idx,
 			utxoID:      id,
 			spenderTxID: sql.NullInt64{Int64: spend.spender, Valid: true},
 			slot:        slot,
