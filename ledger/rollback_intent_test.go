@@ -651,6 +651,17 @@ func (f *rollbackCrashFixture) requireBodiesReleased(t *testing.T) {
 	}, testutil.AsyncWait, "rolled-back bodies were not released")
 }
 
+// requireUndeliveredCleared waits for the delivered undo to leave the
+// undelivered record, which happens after its subscribers received it.
+func (f *rollbackCrashFixture) requireUndeliveredCleared(t *testing.T) {
+	t.Helper()
+	testutil.WaitForCondition(t, func() bool {
+		records, err := f.db.UndeliveredRollbacks()
+		require.NoError(t, err)
+		return len(records) == 0
+	}, testutil.AsyncWait, "the delivered undo stayed in the undelivered record")
+}
+
 // rolledBackBlockBodies counts the rolled-back bodies the block store keeps.
 func rolledBackBlockBodies(t *testing.T, db *database.Database) int {
 	t.Helper()
@@ -934,6 +945,8 @@ func TestRollbackResumesAfterAStopBetweenIntentClearAndBodyDeletion(
 		context.Background(), f.target.Point, nil,
 	))
 	f.requireUndo(t, "live undo")
+	// The stop comes after delivery, so the undelivered record is empty.
+	f.requireUndeliveredCleared(t)
 	require.NoError(t, f.db.RetainRolledBackBlock(
 		f.blocks[1].Slot, f.blocks[1].Hash, f.blocks[1].Cbor,
 	))
