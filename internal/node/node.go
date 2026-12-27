@@ -375,13 +375,20 @@ func serveAuxiliaryListenerOn(
 
 // newMetricsServer builds the Prometheus listener on its own dedicated
 // mux so pprof or other handlers registered on DefaultServeMux are never
-// exposed, or returns nil when metricsPort is 0.
-func newMetricsServer(cfg *config.Config) *http.Server {
+// exposed, or returns nil when metricsPort is 0. leaderSchedule is routed
+// only when leaderScheduleEndpoint is enabled.
+func newMetricsServer(
+	cfg *config.Config,
+	leaderSchedule http.Handler,
+) *http.Server {
 	if cfg.MetricsPort == 0 {
 		return nil
 	}
 	metricsMux := http.NewServeMux()
 	metricsMux.Handle("/metrics", promhttp.Handler())
+	if cfg.LeaderScheduleEndpoint {
+		metricsMux.Handle("GET /leader/schedule", leaderSchedule)
+	}
 	return &http.Server{
 		Addr:              cfg.MetricsListenAddress(),
 		Handler:           metricsMux,
@@ -678,7 +685,7 @@ func Run(
 	if err != nil {
 		return err
 	}
-	metricsServer := newMetricsServer(cfg)
+	metricsServer := newMetricsServer(cfg, d.LeaderScheduleHandler())
 	// Optional debug listener with pprof handlers, on a separate port from
 	// metrics so monitoring scrapers never see profiling endpoints.
 	debugServer := newPprofDebugServer(cfg)

@@ -2635,7 +2635,8 @@ different eligibility or persistence rules. Praos records recheck their nonce
 and stake inputs. Tachys records additionally require an exact range, era, and
 full-distribution commitment match.
 The evaluator is not serialized, and the version change needs no SQL schema
-migration.
+migration. The opt-in `GET /leader/schedule` endpoint returns these records
+with the same JSON field names.
 
 **Rollback notification outbox.** `chainstate/ledger.rollback.pending`
 (`database.RollbackIntentKey`) is a version-2 JSON record in the block store,

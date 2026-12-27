@@ -296,6 +296,7 @@ var logPlainConfigFields = []string{
 	"MaxKESEvolutions",
 	"MetricsBindAddr",
 	"MetricsPort",
+	"LeaderScheduleEndpoint",
 	"DMQ.Enabled",
 	"DMQ.ListenAddress",
 	"DMQ.ListenIPv6Address",
