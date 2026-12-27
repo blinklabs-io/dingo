@@ -48,6 +48,7 @@ func deliverForkCandidate(
 	t *testing.T,
 	fixture *chainsyncRollbackFixture,
 	blocks []gledger.Block,
+	duringFetch ...func(),
 ) {
 	t.Helper()
 	request := captureForkCandidateRequest(t, fixture)
@@ -86,6 +87,9 @@ func deliverForkCandidate(
 	require.True(t, resolved)
 	require.Equal(t, blocks[0].SlotNumber(), request.start.Slot)
 	require.Equal(t, tipBlock.SlotNumber(), request.end.Slot)
+	for _, hook := range duringFetch {
+		hook()
+	}
 
 	for _, block := range blocks {
 		fixture.ls.handleEventBlockfetch(event.NewEvent(

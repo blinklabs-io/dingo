@@ -67,8 +67,20 @@ func (s *Store) transactionIdentityIDs(
 		seen[string(hash)] = struct{}{}
 		pending = append(pending, hash)
 	}
-	for start := 0; start < len(pending); start += maxIdentityLookupHashes {
-		chunk := pending[start:min(start+maxIdentityLookupHashes, len(pending))]
+	if err := s.loadLiveOutputs(ctx, db); err != nil {
+		return nil, err
+	}
+	stored := pending
+	if s.live.loaded() {
+		stored = nil
+		for _, hash := range pending {
+			if id, ok := s.live.txID(hash); ok {
+				ids[string(hash)] = id
+			}
+		}
+	}
+	for start := 0; start < len(stored); start += maxIdentityLookupHashes {
+		chunk := stored[start:min(start+maxIdentityLookupHashes, len(stored))]
 		size := sizeFor(identityLookupSizes[:], len(chunk))
 		args := make([]any, 0, size)
 		for _, hash := range chunk {
@@ -186,6 +198,9 @@ func (s *Store) spenderTxID(
 ) (sql.NullInt64, error) {
 	if len(hash) == 0 {
 		return sql.NullInt64{}, nil
+	}
+	if id, ok := s.live.txID(hash); ok {
+		return sql.NullInt64{Int64: id, Valid: true}, nil
 	}
 	var id int64
 	err := db.QueryRowContext(ctx, s.dialect.Rebind(

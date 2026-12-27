@@ -221,19 +221,18 @@ func (o *Ouroboros) scheduleHeaderResyncChoosing(
 		return false
 	}
 	o.futureHeaderResyncMu.Lock()
+	// Deferred, as is every release of this lock: a panic in a chain-sync
+	// callback is recovered by the protocol, and the lock guards all
+	// connections.
+	defer o.futureHeaderResyncMu.Unlock()
 	if o.futureHeaderResyncClosed {
-		o.futureHeaderResyncMu.Unlock()
 		return false
 	}
 	if current := o.futureHeaderResyncs[connId]; current != nil {
-		if current.fired {
-			o.futureHeaderResyncMu.Unlock()
+		if current.fired || !onset.Before(current.onset) {
 			return false
 		}
-		if !onset.Before(current.onset) {
-			o.futureHeaderResyncMu.Unlock()
-			return false
-		}
+		delete(o.futureHeaderResyncs, connId)
 		current.cancel()
 	}
 	scheduled := &scheduledChainsyncResync{onset: onset}
@@ -242,6 +241,8 @@ func (o *Ouroboros) scheduleHeaderResyncChoosing(
 	// function are installed, or that callback can observe no current timer and
 	// strand the connection in the withheld state without a recovery event.
 	armed := make(chan struct{})
+	// Closed on every exit, or a fired timer's goroutine waits forever.
+	defer close(armed)
 	scheduled.cancel = o.chainsyncScheduleAt(onset, func() {
 		go func() {
 			<-armed
@@ -275,23 +276,27 @@ func (o *Ouroboros) scheduleHeaderResyncChoosing(
 		}()
 	})
 	o.futureHeaderResyncs[connId] = scheduled
+	// A marker left without a reason would withhold the connection's headers,
+	// so drop it unless this call finishes arming it.
+	kept := false
+	defer func() {
+		if !kept {
+			delete(o.futureHeaderResyncs, connId)
+			scheduled.cancel()
+		}
+	}()
 	// Connection removal publishes its close event only after removing the
 	// connection from connManager. Re-check that authoritative state while the
 	// timer marker is installed and still protected: the close handler may have
 	// run between the optimistic lookup above and this insertion, when there was
 	// not yet a marker for it to cancel.
 	if o.connManager != nil && o.connManager.GetConnectionById(connId) == nil {
-		scheduled.cancel()
-		delete(o.futureHeaderResyncs, connId)
-		close(armed)
-		o.futureHeaderResyncMu.Unlock()
 		return false
 	}
 	// The timer callback reads the reason only after armed closes, and
 	// cancelPendingIngressPromotionResync reads it under the same lock.
 	scheduled.reason = chooseReason()
-	close(armed)
-	o.futureHeaderResyncMu.Unlock()
+	kept = true
 	return true
 }
 
@@ -337,11 +342,11 @@ func (o *Ouroboros) cancelFutureHeaderResync(
 	connId ouroboros.ConnectionId,
 ) {
 	o.futureHeaderResyncMu.Lock()
+	defer o.futureHeaderResyncMu.Unlock()
 	if scheduled := o.futureHeaderResyncs[connId]; scheduled != nil {
-		scheduled.cancel()
 		delete(o.futureHeaderResyncs, connId)
+		scheduled.cancel()
 	}
-	o.futureHeaderResyncMu.Unlock()
 }
 
 // cancelPendingIngressPromotionResync drops connId's promotion fallback timer
@@ -357,8 +362,8 @@ func (o *Ouroboros) cancelPendingIngressPromotionResync(
 		scheduled.reason != event.ChainsyncResyncReasonIngressPromotion {
 		return
 	}
-	scheduled.cancel()
 	delete(o.futureHeaderResyncs, connId)
+	scheduled.cancel()
 }
 
 func (o *Ouroboros) markDeferredHeaderRecovery(
@@ -880,14 +885,18 @@ func (o *Ouroboros) stopFutureHeaderResyncs() {
 	if o.futureHeaderResyncCancel != nil {
 		o.futureHeaderResyncCancel()
 	}
+	o.closeFutureHeaderResyncs()
+	o.stopHeaderRetries()
+}
+
+func (o *Ouroboros) closeFutureHeaderResyncs() {
 	o.futureHeaderResyncMu.Lock()
+	defer o.futureHeaderResyncMu.Unlock()
 	o.futureHeaderResyncClosed = true
 	for connId, scheduled := range o.futureHeaderResyncs {
-		scheduled.cancel()
 		delete(o.futureHeaderResyncs, connId)
+		scheduled.cancel()
 	}
-	o.futureHeaderResyncMu.Unlock()
-	o.stopHeaderRetries()
 }
 
 func effectiveChainsyncBlockTimeout(timeout time.Duration) time.Duration {
@@ -2273,13 +2282,7 @@ func (o *Ouroboros) clearObserverHeaderGapAtRollback(
 		!o.chainsyncState.ClearClientObserverHeaderGap(connId, session) {
 		return
 	}
-	o.futureHeaderResyncMu.Lock()
-	if scheduled := o.futureHeaderResyncs[connId]; scheduled != nil &&
-		!scheduled.fired && scheduled.reason == event.ChainsyncResyncReasonIngressPromotion {
-		scheduled.cancel()
-		delete(o.futureHeaderResyncs, connId)
-	}
-	o.futureHeaderResyncMu.Unlock()
+	o.cancelPendingIngressPromotionResync(connId)
 }
 
 // clearObserverHeaderGapAtAppliedExtension clears connId's observer gap when

@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"connectrpc.com/connect"
@@ -67,6 +68,8 @@ type Bark struct {
 	// read-locks it (via TryRLock, never blocking) for the duration of one
 	// request. See Acquire's doc comment for the full race this prevents.
 	dbGate sync.RWMutex
+	// paused records that PauseDB holds dbGate and no ResumeDB has released it.
+	paused atomic.Bool
 	// archiveSlots holds one token per in-flight ArchiveService.FetchBlock.
 	archiveSlots chan struct{}
 	// archiveBudget rations the storage lookups FetchBlock performs.
@@ -288,14 +291,20 @@ func (b *Bark) Acquire() (db *database.Database, release func(), err error) {
 // database access is left paused permanently.
 func (b *Bark) PauseDB() {
 	b.dbGate.Lock()
+	b.paused.Store(true)
 }
 
 // ResumeDB publishes db as what Acquire hands out going forward, then
 // releases the pause PauseDB put in place. Call this only once the
 // replacement database is fully initialized and ready to serve — e.g.
 // from a live Restore/Truncate's reinitializeAPIServers step — so no
-// Acquire caller ever observes a database that's still mid-setup.
+// Acquire caller ever observes a database that's still mid-setup. A nil db
+// leaves Acquire returning ErrDBUnavailable. Without a preceding PauseDB it
+// pauses for the duration of the publish.
 func (b *Bark) ResumeDB(db *database.Database) {
+	if !b.paused.CompareAndSwap(true, false) {
+		b.dbGate.Lock()
+	}
 	b.mu.Lock()
 	b.config.DB = db
 	b.mu.Unlock()

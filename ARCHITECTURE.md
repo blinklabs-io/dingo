@@ -315,7 +315,9 @@ While the IndexerDB is far behind the ledger, as on a replay from genesis, its
 writer drops the deferred secondary indexes the replay does not read and
 rebuilds them once the lag is small. A durable marker spans the cycle so a
 restart resumes it, and the API stays unready until the rebuild finishes. The
-indexes the epoch engine and the row writer read during replay stay resident.
+indexes the epoch engine and the row writer read during replay stay resident,
+except the transaction and block hash indexes before Dijkstra: the writer
+replaces those with an in-memory map of live outputs.
 
 The IndexerDB keeps no copy of the payloads its blocks carry: datum, script,
 metadata and similar columns hold offsets that readers resolve through the
@@ -376,9 +378,13 @@ A competing suffix does not replace the primary chain on header evidence
 alone. Its bodies are fetched into an isolated candidate and validated from
 the common ancestor in a ledger transaction that is always rolled back, while
 the primary chain and ledger tip stay unchanged. The switch proceeds only if
-the primary tip and consensus generation still match those used for
+the primary tip and header verification context still match those used for
 selection and validation; an incomplete, stale or invalid candidate is
-discarded.
+discarded. Applying an already selected block changes that context only when
+it moves the epoch, era or protocol parameters, as at an epoch boundary.
+An authorized competing header that does not join the primary header queue
+stays in its peer's history, so later headers on that chain can be verified
+against it.
 
 Rollback below an imported Mithril trust boundary is refused. The node does
 not possess the earlier state needed to justify such a rewind. Recovery must
