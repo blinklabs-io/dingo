@@ -248,8 +248,9 @@ func startRelay(t *testing.T, cfg relayConfig) *testRelay {
 		dingo.WithStorageMode(dingo.StorageModeCore),
 		dingo.WithIndexerWriterFactory(node.NewIndexerService),
 		dingo.WithIntersectTip(false),
-		// Praos selection: with Genesis selection, headers that arrive before
-		// peer governance has classified the connection are not replayed.
+		// Praos selection: Genesis selection treats a peer whose tip is more
+		// than one Genesis window behind the wall clock as stale, and the
+		// capture's tip is older than that.
 		dingo.WithGenesisBootstrap(false),
 		// One promotion attempt at startup and none afterwards, so that the
 		// held write is the only one.
