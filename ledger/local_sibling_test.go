@@ -24,6 +24,7 @@ import (
 	"github.com/blinklabs-io/dingo/consensus"
 	"github.com/blinklabs-io/dingo/consensus/praos"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
@@ -801,4 +802,38 @@ func TestPraosPrefersCandidateSiblingUsesTheStandardRule(t *testing.T) {
 			assert.Equal(t, tt.want, got)
 		})
 	}
+}
+
+// Adopting our sibling rewinds the ledger off the rival before it applies our
+// block. Readers keep seeing the rival until it does, never the shared parent.
+func TestAdoptLocalForgedSiblingShowsReadersRivalOrOurs(t *testing.T) {
+	t.Parallel()
+
+	f := newSiblingFixture(t)
+	f.ls.forkSwitchHoldMax = testutil.AsyncWait
+	ours := f.newSibling(t, siblingRivalVrfSeed-1)
+
+	adopted, err := f.ls.AdoptLocalForgedSibling(t.Context(), ours)
+	require.NoError(t, err)
+	require.True(t, adopted)
+	require.Equal(t, f.parent.Hash().Bytes(), f.ls.Tip().Point.Hash,
+		"the ledger sits at the parent until it applies our block")
+	assert.Equal(t, f.rival.Hash().Bytes(), f.ls.VisibleTip().Point.Hash,
+		"readers must not see the shared parent")
+	ctx, cancel := context.WithTimeout(t.Context(), testutil.AsyncWait)
+	defer cancel()
+	chainTip, err := f.ls.ForkSwitchPrimaryChainTip(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, ours.Hash().Bytes(), chainTip.Point.Hash)
+
+	f.ls.Lock()
+	f.ls.currentTip = ochainsync.Tip{
+		Point:       ocommon.NewPoint(ours.SlotNumber(), ours.Hash().Bytes()),
+		BlockNumber: ours.BlockNumber(),
+	}
+	f.ls.publishSnapshotsLocked()
+	f.ls.Unlock()
+	assert.False(t, f.ls.forkSwitchHeld(),
+		"applying our block must end the hold")
+	assert.Equal(t, ours.Hash().Bytes(), f.ls.VisibleTip().Point.Hash)
 }

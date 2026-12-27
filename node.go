@@ -985,6 +985,11 @@ var _ mempool.CertifiedClosureProvider = (*ledger.LedgerState)(nil)
 // let revalidation drop their descendants while the ledger lags the chain.
 var _ mempool.AppliedTipProvider = (*ledger.LedgerState)(nil)
 
+// An empty pool reports the tip the ledger shows readers, which during a fork
+// switch stays at the old tip; losing the method would let the snapshot report
+// the fork's ancestor.
+var _ mempool.VisibleTipProvider = (*ledger.LedgerState)(nil)
+
 // A chain-update revalidation that overlaps the ledger applying the block is
 // retried when the ledger settles, through the same validator by interface
 // assertion; losing the method would hold its verdicts (an expired validity

@@ -386,6 +386,18 @@ An authorized competing header that does not join the primary header queue
 stays in its peer's history, so later headers on that chain can be verified
 against it.
 
+The switch itself is two commits: the rewind to the common ancestor, then the
+ledger applying the fork's blocks. Local readers see the old tip or the new
+one, never the ancestor between them, as with the reference node's atomic
+chain switch. From before the rewind until the ledger publishes the fork's
+tip, ledger read snapshots (state queries, live UTxO reads) wait, the tip shown
+to readers, the protocol parameters reported with it and an empty mempool's
+snapshot stay at the old tip, mempool
+revalidation does not commit, and a chain follower's undo reports the tip
+after the fork's blocks join the chain. A switch whose blocks are never
+applied releases readers after a bounded wait, at the state the ledger
+reached.
+
 Rollback below an imported Mithril trust boundary is refused. The node does
 not possess the earlier state needed to justify such a rewind. Recovery must
 respect that boundary instead of truncating until a local inconsistency
@@ -427,7 +439,8 @@ alone as evidence of a competing producer or stale state.
 A selected rival at the leader slot can be contested before the ledger applies
 it when its direct predecessor is the applied tip. The forger builds a sibling
 on that shared parent, and the consensus provider decides which block wins
-before the chain changes.
+before the chain changes. Adopting the sibling is a one-block fork switch, with
+the same guarantee to local readers and chain followers.
 
 A node may manage several pool producers. Their credential ownership and
 slot arbitration must prevent conflicting signing attempts and preserve

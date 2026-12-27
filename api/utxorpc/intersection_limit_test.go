@@ -54,6 +54,12 @@ func (l *intersectionLimitLedger) Tip() ochainsync.Tip {
 	}
 }
 
+func (l *intersectionLimitLedger) SettledTip(
+	context.Context,
+) (ochainsync.Tip, error) {
+	return l.Tip(), nil
+}
+
 func TestStreamingIntersectionLimit(t *testing.T) {
 	t.Parallel()
 
