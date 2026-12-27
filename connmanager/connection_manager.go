@@ -80,6 +80,9 @@ type connectionInfo struct {
 	closeErr error
 	// Protected by connectionsMutex and scoped to this connection owner.
 	localCloseReason string
+	// registeredSeq tells this connection apart from earlier holders of its
+	// ConnectionId: an event sequenced before it was made against one of them.
+	registeredSeq uint64
 }
 
 type ConnectionManager struct {
@@ -1065,6 +1068,7 @@ func (c *ConnectionManager) addConnectionImplWithAdmission(
 		ipKey:        ipKey,
 		done:         make(chan struct{}),
 	}
+	info.registeredSeq = event.NextSequence()
 	if isNtC {
 		info.ntcBufferTracker = &ntcBufferTracker{
 			conn:         conn,
@@ -1397,6 +1401,21 @@ func (c *ConnectionManager) GetConnectionById(
 	return nil // nil indicates connection not found
 }
 
+// connectionRegisteredBefore returns the connection registered under connId if
+// it was registered before seq, and nil otherwise.
+func (c *ConnectionManager) connectionRegisteredBefore(
+	connId ouroboros.ConnectionId,
+	seq uint64,
+) *ouroboros.Connection {
+	c.connectionsMutex.Lock()
+	defer c.connectionsMutex.Unlock()
+	if info, exists := c.connections[connId]; exists &&
+		info.registeredSeq < seq {
+		return info.conn
+	}
+	return nil
+}
+
 // IsStaleClose reports whether e describes a connection that has already been
 // replaced by a live connection with the same ConnectionId. Such a close must
 // not tear down state belonging to the replacement. An event with no
@@ -1505,8 +1524,10 @@ func (c *ConnectionManager) IsInboundConnection(
 	return false
 }
 
-// HandleConnectionRecycleRequestedEvent closes a connection when
-// a recycle request event is received.
+// HandleConnectionRecycleRequestedEvent closes the connection that was
+// registered under the requested ConnectionId when the request was made. A
+// replacement registered since then, which has an equal id, stays open. The
+// event must come from event.NewEvent, or carry the Sequence of one that did.
 func (c *ConnectionManager) HandleConnectionRecycleRequestedEvent(
 	evt event.Event,
 ) {
@@ -1514,7 +1535,7 @@ func (c *ConnectionManager) HandleConnectionRecycleRequestedEvent(
 	if !ok {
 		return
 	}
-	conn := c.GetConnectionById(e.ConnectionId)
+	conn := c.connectionRegisteredBefore(e.ConnectionId, evt.Sequence)
 	if conn != nil {
 		c.config.Logger.Info(
 			"recycling connection on request",

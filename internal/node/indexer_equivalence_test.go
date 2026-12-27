@@ -171,9 +171,10 @@ var dumpProjections = map[string]string{
 		"ua.slot, ua.block_index FROM utxo_address ua " +
 		"JOIN address a ON a.id = ua.address_id",
 	"utxo": "SELECT u.tx_id, u.output_idx, u.collateral_return_for_tx_id, " +
-		"u.spent_at_tx_id, pc.hash AS payment_key, sc.hash AS staking_key, " +
+		"pc.hash AS payment_key, sc.hash AS staking_key, " +
 		"u.credential_tag, d.hash AS datum_hash, u.amount, u.payment_script, " +
-		"u.added_slot, u.deleted_slot FROM utxo u " +
+		"u.added_slot, u.created_slot, u.created_block_index, u.cbor_offset " +
+		"FROM utxo u " +
 		"LEFT JOIN credential pc ON pc.id = u.payment_key_id " +
 		"LEFT JOIN credential sc ON sc.id = u.staking_key_id " +
 		"LEFT JOIN datum d ON d.id = u.datum_id",

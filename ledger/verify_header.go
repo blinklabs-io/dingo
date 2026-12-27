@@ -4014,6 +4014,33 @@ func (ls *LedgerState) advanceEpochCacheToSlot(
 		newStartSlot,
 		lastEpoch,
 	)
+	// If a rollback holds the boundary, then give up before the drain, so that
+	// a forecast that cannot publish does not wait for pins.
+	if !ls.rollbackMutex.TryLock() {
+		return errHeaderVerificationContextChanged
+	}
+	ls.rollbackMutex.Unlock()
+
+	// Drain header pins before taking the ledger lock or rollbackMutex: a pin
+	// holder can wait for a goroutine that waits for either.
+	//
+	// Fork candidate validation calls this with its metadata write transaction
+	// open, and a pin holder can wait for a goroutine that needs that writer.
+	// So it never waits for a pin: if one is held, it gives up, and the
+	// candidate is dropped with no verdict on its headers.
+	//
+	// The deferred finish runs after every unlock below.
+	var finishValidationTransition func()
+	if forkCandidateValidationFrom(ctx) {
+		finish, begun := ls.tryBeginTxValidationTransition()
+		if !begun {
+			return errHeaderVerificationContextUnavailable
+		}
+		finishValidationTransition = finish
+	} else {
+		finishValidationTransition = ls.beginTxValidationTransition()
+	}
+	defer finishValidationTransition()
 	// The rollback boundary covers both raw-chain and ledger rewinds,
 	// including the gap between their commits. Recheck both generations
 	// while holding that boundary through publication: a same-epoch rollback

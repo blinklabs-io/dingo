@@ -21,6 +21,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/internal/indexer"
+	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/stretchr/testify/require"
 )
 
@@ -291,6 +292,119 @@ func TestDerivedFactsEqualTheLedgersWithDeferredIndexes(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, names)
 	requireGoldenFacts(t, idx, raw)
+}
+
+// hashProbe records whether each batch ran with the hash indexes dropped.
+type hashProbe struct {
+	*Backfill
+	idx     *database.Database
+	dropped []bool
+	// failAt, when positive, makes that batch fail, as an interruption does.
+	failAt int
+}
+
+func (p *hashProbe) IndexBlocks(
+	ctx context.Context,
+	txn *database.Txn,
+	prepared indexer.PreparedBlocks,
+	blocks []models.Block,
+) error {
+	d, ok := p.idx.Metadata().(metadata.HashIndexDeferrer)
+	p.dropped = append(p.dropped, ok && d.HashIndexesDeferred())
+	if len(p.dropped) == p.failAt {
+		return errInterrupted
+	}
+	return p.Backfill.IndexBlocks(ctx, txn, prepared, blocks)
+}
+
+var errInterrupted = errors.New("interrupted")
+
+// keptHashSource reports a Dijkstra ledger tip, under which a catch-up defers
+// the manifest and keeps the hash indexes.
+type keptHashSource struct {
+	indexer.ChainSource
+}
+
+func (s keptHashSource) BlockByHash(
+	ctx context.Context,
+	hash []byte,
+) (models.Block, error) {
+	block, err := s.ChainSource.BlockByHash(ctx, hash)
+	block.Type = gledger.BlockTypeDijkstra
+	return block, err
+}
+
+// A replay that finds rows through the live output map, with the hash indexes
+// dropped, must store what a replay that finds them by hash stores.
+func TestReplayWithoutHashIndexesStoresTheSameRows(t *testing.T) {
+	t.Parallel()
+	consensus := chainStoreTemplate.openEquivalence(t)
+	replay := func(src indexer.ChainSource) (map[string][]string, []bool) {
+		idx, raw := newEquivalenceIndexer(t, consensus)
+		store, bf, d := deriveParts(t, idx)
+		probe := &hashProbe{Backfill: bf, idx: idx}
+		w := deriveWriterOver(
+			store, src, probe, bf, d, 700,
+		).WithDeferredIndexes(1, 0)
+		require.NoError(t, w.CatchUp(context.Background()))
+		return dumpTables(t, raw), probe.dropped
+	}
+	src := indexer.NewDatabaseSource(consensus)
+	want, kept := replay(keptHashSource{src})
+	require.NotContains(t, kept, true)
+	got, dropped := replay(src)
+	require.NotEmpty(t, dropped)
+	require.NotContains(t, dropped, false)
+	require.NotEmpty(t, want["utxo"])
+	requireSameTables(t, want, got)
+}
+
+// A catch-up interrupted and then rolled back while the hash indexes are
+// dropped must store what one that finds rows by hash stores, and must be able
+// to rebuild the unique indexes.
+func TestRollbackWithoutHashIndexesStoresTheSameRows(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	consensus := chainStoreTemplate.openEquivalence(t)
+	src := indexer.NewDatabaseSource(consensus)
+	tip, err := consensus.GetTip(nil)
+	require.NoError(t, err)
+	replay := func(
+		src indexer.ChainSource,
+		rolledBack models.Block,
+	) (map[string][]string, []bool) {
+		idx, raw := newEquivalenceIndexer(t, consensus)
+		store, bf, d := deriveParts(t, idx)
+		probe := &hashProbe{Backfill: bf, idx: idx, failAt: 11}
+		writer := func(src indexer.ChainSource) *indexer.Writer {
+			return deriveWriterOver(store, src, probe, bf, d, 700).
+				WithDeferredIndexes(1, 0)
+		}
+		require.ErrorIs(t, writer(src).CatchUp(ctx), errInterrupted)
+		interrupted, err := store.Tip(nil)
+		require.NoError(t, err)
+		require.Greater(t, interrupted.Slot, uint64(100000), "rolls back")
+		require.NoError(t, writer(&truncatedSource{
+			ChainSource: src, limit: rolledBack,
+		}).CatchUp(ctx))
+		require.NoError(t, writer(src).CatchUp(ctx))
+		// A block identity removed by the rollback takes a new row id when
+		// applied again, so name each transaction's block by its hash.
+		_, err = raw.Exec(`UPDATE applied_transaction SET block_id =
+(SELECT hex(hash) FROM block_identity b WHERE b.id = block_id)`)
+		require.NoError(t, err)
+		return dumpTables(t, raw), probe.dropped
+	}
+	// Ten batches of 700 blocks precede the interruption, past a block with
+	// a transaction that the rollback then undoes.
+	rolledBack := pointAt(t, src, tip.Point.Slot, 1, 20)
+	want, kept := replay(keptHashSource{src}, rolledBack)
+	require.NotContains(t, kept, true)
+	got, dropped := replay(src, rolledBack)
+	require.Greater(t, len(dropped), 11)
+	require.True(t, dropped[0])
+	require.NotEmpty(t, want["utxo"])
+	requireSameTables(t, want, got)
 }
 
 // pointAt is the last canonical block at or below the given fraction of the
