@@ -358,6 +358,9 @@ func (b *Blockfrost) handleEpochParams(
 	}
 	info, err := b.node.EpochProtocolParams(r.Context(), epoch)
 	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return
+		}
 		// Log after classifying, not before: an epoch the node does not
 		// hold and a Byron epoch that has no parameters are both expected
 		// answers, and logging them at error level fills the log with
@@ -715,6 +718,9 @@ func (b *Blockfrost) handlePoolMetadata(
 	poolID := r.PathValue("pool_id")
 	info, err := b.node.PoolMetadata(r.Context(), poolID)
 	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return
+		}
 		if errors.Is(err, ErrInvalidPoolID) {
 			writeError(
 				w,
