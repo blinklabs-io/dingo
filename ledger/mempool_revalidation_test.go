@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"log/slog"
 	"testing"
@@ -29,6 +30,7 @@ import (
 	dingomempool "github.com/blinklabs-io/dingo/mempool"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	"github.com/prometheus/client_golang/prometheus"
@@ -181,4 +183,127 @@ func TestMempoolRevalidationKeepsDescendantOfConfirmedParent(t *testing.T) {
 			})
 		}
 	}
+}
+
+func (fx *unelectedVotesFixture) newPool(
+	t *testing.T,
+	bus *event.EventBus,
+) *dingomempool.Mempool {
+	t.Helper()
+	pool, err := dingomempool.NewFIFO(dingomempool.MempoolConfig{
+		Validator:       fx.ls,
+		EventBus:        bus,
+		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
+		PromRegistry:    prometheus.NewRegistry(),
+		MempoolCapacity: 1 << 20,
+	})
+	require.NoError(t, err)
+	require.NoError(t, pool.Start(context.Background()))
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		require.NoError(t, pool.Stop(ctx))
+	})
+	return pool.Mempool
+}
+
+func (fx *unelectedVotesFixture) admit(
+	t *testing.T,
+	tx lcommon.Transaction,
+) error {
+	t.Helper()
+	pool := fx.newPool(t, nil)
+	err := pool.AddTransaction(
+		t.Context(), uint(conway.EraIdConway), tx.Cbor(),
+	)
+	if err == nil {
+		require.Len(t, pool.Transactions(), 1)
+	} else {
+		require.Empty(t, pool.Transactions())
+	}
+	return err
+}
+
+// Below protocol version 11 the reference MEMPOOL rule refuses a vote by a hot
+// credential that no elected member authorizes in the state before the
+// transaction, while its GOV rule, and so block validation, accepts it.
+func TestMempoolRefusesUnelectedCommitteeVotesBelowPV11(t *testing.T) {
+	t.Parallel()
+
+	cases := map[string]func(*testing.T, *unelectedVotesFixture) lcommon.Certificate{
+		"hot credential of a pending member": func(
+			t *testing.T,
+			fx *unelectedVotesFixture,
+		) lcommon.Certificate {
+			committeeSeedAuthorization(t, fx.db, fx.pending, fx.hot, 1, 1)
+			return nil
+		},
+		"elected member authorizes in the same transaction": func(
+			_ *testing.T,
+			fx *unelectedVotesFixture,
+		) lcommon.Certificate {
+			return authorizeHotCertificate(fx.elected, fx.hot)
+		},
+	}
+	for name, setup := range cases {
+		for _, major := range []uint{
+			lcommon.ProtocolVersionConway,
+			lcommon.ProtocolVersionPlomin,
+		} {
+			t.Run(fmt.Sprintf("%s/PV%d", name, major), func(t *testing.T) {
+				t.Parallel()
+				fx := newUnelectedVotesFixture(t, major)
+				tx := fx.voteTx(t, setup(t, fx))
+
+				require.NoError(t, fx.validateBlock(t, tx))
+				require.ErrorContains(t, fx.admit(t, tx), unelectedVotesRefusal)
+				require.ErrorContains(
+					t, fx.selectForForging(t, tx), unelectedVotesRefusal,
+				)
+			})
+		}
+	}
+}
+
+func TestMempoolAdmitsElectedCommitteeVoteBelowPV11(t *testing.T) {
+	t.Parallel()
+
+	fx := newUnelectedVotesFixture(t, lcommon.ProtocolVersionPlomin)
+	committeeSeedAuthorization(t, fx.db, fx.elected, fx.hot, 1, 1)
+	tx := fx.voteTx(t, nil)
+
+	require.NoError(t, fx.validateBlock(t, tx))
+	require.NoError(t, fx.admit(t, tx))
+	require.NoError(t, fx.selectForForging(t, tx))
+}
+
+// A pooled vote must leave the pool once its hot credential stops being
+// authorized by an elected member, even though a block could still carry it.
+func TestMempoolRevalidationDropsUnelectedCommitteeVote(t *testing.T) {
+	t.Parallel()
+
+	fx := newUnelectedVotesFixture(t, lcommon.ProtocolVersionPlomin)
+	committeeSeedAuthorization(t, fx.db, fx.elected, fx.hot, 1, 1)
+	committeeSeedAuthorization(t, fx.db, fx.pending, fx.hot, 2, 2)
+	tx := fx.voteTx(t, nil)
+	bus := event.NewEventBus(nil, nil)
+	t.Cleanup(bus.Close)
+	pool := fx.newPool(t, bus)
+	require.NoError(t, pool.AddTransaction(
+		t.Context(), uint(conway.EraIdConway), tx.Cbor(),
+	))
+
+	committeeSeedAuthorization(
+		t, fx.db, fx.elected, committeeTestCredential(0x87), 3, 3,
+	)
+	require.NoError(t, fx.validateBlock(t, tx))
+	bus.Publish(
+		chain.ChainUpdateEventType,
+		event.NewEvent(chain.ChainUpdateEventType, nil),
+	)
+	require.Eventually(t, func() bool {
+		_, ok := pool.GetTransaction(tx.Hash().String())
+		return !ok
+	}, 5*time.Second, 5*time.Millisecond,
+		"revalidation must drop the unelected vote")
 }

@@ -1349,8 +1349,8 @@ func Sync(
 			)
 			loadResult, loadErr = node.AdoptImmutableChunks(
 				ctx, logger, db, node.AdoptChunksConfig{
-					SourceDir: bootstrapResult.ImmutableDir,
-					Digests:   bootstrapResult.ImmutableDigests,
+					Source:  bootstrapResult.ImmutableRoot,
+					Digests: bootstrapResult.ImmutableDigests,
 					OnChunkCommitted: func(firstUnadopted uint64) error {
 						return setImmutableRetiredBelow(db, firstUnadopted)
 					},

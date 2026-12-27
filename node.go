@@ -2614,17 +2614,21 @@ func (n *Node) subscribeLedgerConnectionRecycleTranslation() {
 			if !ok {
 				return
 			}
+			recycle := event.NewEvent(
+				connmanager.ConnectionRecycleRequestedEventType,
+				connmanager.ConnectionRecycleRequestedEvent{
+					ConnectionId: e.ConnectionId,
+					Reason:       e.Reason,
+					// ConnKey is intentionally omitted:
+					// HandleConnectionRecycleRequestedEvent never reads it.
+				},
+			)
+			// The request dates from the ledger's event, not this hop: the
+			// connection may have been replaced in between.
+			recycle.Sequence = evt.Sequence
 			n.eventBus.Publish(
 				connmanager.ConnectionRecycleRequestedEventType,
-				event.NewEvent(
-					connmanager.ConnectionRecycleRequestedEventType,
-					connmanager.ConnectionRecycleRequestedEvent{
-						ConnectionId: e.ConnectionId,
-						Reason:       e.Reason,
-						// ConnKey is intentionally omitted: HandleConnectionRecycleRequestedEvent
-						// closes the connection by ConnectionId alone and never reads ConnKey.
-					},
-				),
+				recycle,
 			)
 		},
 	)

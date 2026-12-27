@@ -15965,17 +15965,22 @@ func resolveSubmittedValidationEra(
 type txValidationMode uint8
 
 const (
-	// txValidationForge applies the LEDGER rules at the snapshot's reference
-	// slot: the current wall-clock slot, or the tip when the clock is behind
-	// it, which is the slot a block forged now would carry.
+	// txValidationForge validates at the snapshot's reference slot: the
+	// current wall-clock slot, or the tip when the clock is behind it, which
+	// is the slot a block forged now would carry. Selecting transactions
+	// applies eras.RevalidateMempoolTx; validating a block applies the LEDGER
+	// rules alone.
 	txValidationForge txValidationMode = iota
-	// txValidationMempool applies the LEDGER rules at the slot after the
-	// applied tip, as the reference mempool does when it re-validates its
+	// txValidationMempool applies eras.RevalidateMempoolTx at the slot after
+	// the applied tip, as the reference mempool does when it re-validates its
 	// transactions against a new ledger state.
 	txValidationMempool
 	// txValidationMempoolAdmission is txValidationMempool preceded by the
 	// MEMPOOL rule's all-inputs-spent check.
 	txValidationMempoolAdmission
+	// txValidationApplied is ValidateTx: the LEDGER rules alone at the slot
+	// after the applied tip.
+	txValidationApplied
 )
 
 func validationReferenceSlot(
@@ -16354,7 +16359,8 @@ func (ls *LedgerState) WithTxValidationSessionAtSlot(
 
 // WithResolvingTxValidationSession is WithTxValidationSession for mempool
 // admission. Its validate applies the MEMPOOL rule's all-inputs-spent check
-// before the LEDGER rules (eras.ValidateMempoolTx), judging inputs against the session's ledger
+// and unelected-committee-vote checks before the LEDGER rules
+// (eras.ValidateMempoolTx), judging inputs against the session's ledger
 // with the pending overlays. resolve returns the live confirmed outputs among
 // refs from the session's database transaction, the snapshot its validations
 // read.
@@ -16381,9 +16387,10 @@ func (ls *LedgerState) WithResolvingTxValidationSession(ctx context.Context,
 }
 
 // WithResolvingTxRevalidationSession is WithResolvingTxValidationSession for
-// revalidating pooled transactions: its validate applies the LEDGER rules
-// alone, as WithTxValidationSession's does, so revalidation reports the same
-// failures whichever of the two sessions it opens.
+// revalidating pooled transactions: its validate applies
+// eras.RevalidateMempoolTx, as WithTxValidationSession's does, so
+// revalidation reports the same failures whichever of the two sessions it
+// opens.
 func (ls *LedgerState) WithResolvingTxRevalidationSession(ctx context.Context,
 	fn func(
 		validate func(
@@ -16995,6 +17002,14 @@ func (ls *LedgerState) withReusableResolvingTxValidationSession(
 					state,
 					pp,
 				)
+			case mode != txValidationApplied && validationBlock == nil:
+				err = eras.RevalidateMempoolTx(
+					validationEra,
+					tx,
+					snapshot.referenceSlot,
+					state,
+					pp,
+				)
 			default:
 				err = validationEra.ValidateTxFunc(
 					tx,
@@ -17572,7 +17587,7 @@ func (ls *LedgerState) validateTxCore(
 func (ls *LedgerState) ValidateTx(
 	tx lcommon.Transaction,
 ) error {
-	return ls.validateTxWithOverlay(tx, txValidationMempool, nil, nil, nil)
+	return ls.validateTxWithOverlay(tx, txValidationApplied, nil, nil, nil)
 }
 
 // ValidateTxWithOverlay runs ledger validation with a UTxO overlay from pending

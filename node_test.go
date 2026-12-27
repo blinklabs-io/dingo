@@ -2333,6 +2333,31 @@ func TestNodeRunPublicAPIsUseSharedBindAddress(t *testing.T) {
 	}
 }
 
+// connmanager ignores a request sequenced before the connection it names was
+// registered, so the translation must not date the request from its own hop.
+func TestLedgerConnectionRecycleTranslationKeepsRequestSequence(t *testing.T) {
+	t.Parallel()
+	bus := event.NewEventBus(nil, nil)
+	defer bus.Close()
+	translated := make(chan event.Event, 1)
+	n := &Node{eventBus: bus}
+	n.subscribeConnectionRecycleRequests(func(evt event.Event) {
+		translated <- evt
+	})
+	n.subscribeLedgerConnectionRecycleTranslation()
+
+	request := event.NewEvent(
+		ledger.ConnectionRecycleRequestedEventType,
+		ledger.ConnectionRecycleRequestedEvent{Reason: "test"},
+	)
+	bus.Publish(ledger.ConnectionRecycleRequestedEventType, request)
+
+	got := testutil.RequireReceive(
+		t, translated, testutil.AsyncWait, "no translated recycle request",
+	)
+	require.Equal(t, request.Sequence, got.Sequence)
+}
+
 // TestConnectionRecycleSubscriptionsRemainLossless verifies the production
 // wiring of both hops of the connection-recycle stream, not EventBus in
 // isolation: the ledger-to-connmanager translation and the connmanager handler

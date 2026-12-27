@@ -4713,3 +4713,42 @@ func TestLeiosSelectionHonorsCancellationAfterLastCandidate(t *testing.T) {
 		})
 	}
 }
+
+// settlingSessionValidator is a session validator that also reports when a
+// stale snapshot can become current, as LedgerState does.
+type settlingSessionValidator struct {
+	sessionMockTxValidator
+	settled chan struct{}
+}
+
+func (v *settlingSessionValidator) TxValidationSettledChan() <-chan struct{} {
+	return v.settled
+}
+
+// TestDefaultBlockBuilderForwardsTxValidationSettledChan covers the link the
+// forger's wait depends on in production: the default builder hands back its
+// TxValidator's settled channel, and nil when the validator has none, so the
+// forger retries without waiting rather than blocking on a nil channel.
+func TestDefaultBlockBuilderForwardsTxValidationSettledChan(t *testing.T) {
+	t.Parallel()
+	settled := make(chan struct{})
+	builder := newSelectionTestBuilder(
+		t,
+		threeTxMempoolForSelection(t),
+		selectionTestChainTip(),
+		&settlingSessionValidator{settled: settled},
+	)
+	require.Equal(
+		t,
+		(<-chan struct{})(settled),
+		builder.TxValidationSettledChan(),
+	)
+
+	plain := newSelectionTestBuilder(
+		t,
+		threeTxMempoolForSelection(t),
+		selectionTestChainTip(),
+		&sessionMockTxValidator{},
+	)
+	require.Nil(t, plain.TxValidationSettledChan())
+}

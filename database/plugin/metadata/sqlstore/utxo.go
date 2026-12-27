@@ -62,6 +62,10 @@ func (s *Store) CreateUtxo(txn types.Txn, utxo *models.Utxo) error {
 	if utxo == nil {
 		return errors.New("create UTxO: UTxO is nil")
 	}
+	// The live map does not follow this write, which may read it, so it
+	// is discarded before and after.
+	s.live.invalidate()
+	defer s.live.invalidate()
 	err := s.withWriteTransaction(
 		txn,
 		func(db queryer, ctx context.Context) error {
@@ -153,6 +157,10 @@ func (s *Store) DeleteUtxos(
 	if len(utxoIDs) == 0 {
 		return nil
 	}
+	// The live map does not follow this write, which may read it, so it
+	// is discarded before and after.
+	s.live.invalidate()
+	defer s.live.invalidate()
 	return s.withWriteTransaction(
 		txn,
 		func(db queryer, ctx context.Context) error {
@@ -256,6 +264,10 @@ func (s *Store) DeleteUtxosAfterSlot(
 	if err != nil {
 		return err
 	}
+	// The live map does not follow this write, which may read it, so it
+	// is discarded before and after.
+	s.live.invalidate()
+	defer s.live.invalidate()
 	return s.withWriteTransaction(
 		txn,
 		func(db queryer, ctx context.Context) error {
@@ -316,6 +328,7 @@ func (s *Store) SetUtxoDeletedAtSlot(
 			case !target.spent:
 				if err := s.insertUtxoSpends(ctx, db, []utxoSpendRow{{
 					utxoID: target.id, spenderTxID: spender, slot: slotValue,
+					hash: txID, index: outputIndex,
 				}}); err != nil {
 					return err
 				}
@@ -431,6 +444,10 @@ func (s *Store) SetUtxosNotDeletedAfterSlot(
 	if err != nil {
 		return err
 	}
+	// The live map does not follow this write, which may read it, so it
+	// is discarded before and after.
+	s.live.invalidate()
+	defer s.live.invalidate()
 	return s.withWriteTransaction(
 		txn,
 		func(db queryer, ctx context.Context) error {
@@ -867,6 +884,10 @@ func (s *Store) importUtxos(
 	if len(utxos) == 0 {
 		return nil
 	}
+	// The live map does not follow this write, which may read it, so it
+	// is discarded before and after.
+	s.live.invalidate()
+	defer s.live.invalidate()
 	return s.withWriteTransaction(
 		txn,
 		func(db queryer, ctx context.Context) error {
