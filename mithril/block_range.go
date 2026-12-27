@@ -34,6 +34,10 @@ const (
 	blockRangeBatch = 1000
 )
 
+// errBlockRangeOffChain reports that the stored range a computation extends
+// left the chain after it was checked.
+var errBlockRangeOffChain = errors.New("block range left the chain")
+
 // TransactionsRoot returns the Merkle root a Cardano transactions round
 // certifies for the blocks up to latestBlock, which must end a block range.
 //
@@ -63,6 +67,8 @@ func TransactionsRoot(
 		}
 		next := uint64(0)
 		if last != nil {
+			// A range computed now would extend this one, so it is checked
+			// again in that computation's transaction.
 			onChain, err := blockRangeOnChain(ctx, db, last)
 			if err != nil {
 				return "", err
@@ -85,7 +91,10 @@ func TransactionsRoot(
 			(latestBlock+1-next)/blockRangeLength,
 			uint64(min(maxRanges, blockRangeBatch)), // #nosec G115 -- positive
 		)
-		ranges, err := computeBlockRanges(ctx, db, next, count)
+		ranges, err := computeBlockRanges(ctx, db, last, next, count)
+		if errors.Is(err, errBlockRangeOffChain) {
+			continue
+		}
 		if err != nil {
 			return "", err
 		}
@@ -126,30 +135,42 @@ func blockRangeOnChain(
 		if err != nil {
 			return err
 		}
-		end := r.Start + blockRangeLength - 1
-		if !bound.Resolved || bound.HighestNumber < end {
-			return nil
-		}
-		block, err := database.BlockNumberBoundaryTxn(
-			ctx, txn, end, bound, false,
-		)
-		if errors.Is(err, models.ErrBlockNotFound) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		onChain = bytes.Equal(block.Hash, r.EndHash)
-		return nil
+		onChain, err = blockRangeOnChainTxn(ctx, txn, bound, r)
+		return err
 	})
 	return onChain, err
 }
 
+// blockRangeOnChainTxn reports whether the range's last block is the last
+// block of its range on the chain txn reads.
+func blockRangeOnChainTxn(
+	ctx context.Context,
+	txn *database.Txn,
+	bound database.BlockNumberBound,
+	r *database.MithrilBlockRange,
+) (bool, error) {
+	end := r.Start + blockRangeLength - 1
+	if !bound.Resolved || bound.HighestNumber < end {
+		return false, nil
+	}
+	block, err := database.BlockNumberBoundaryTxn(ctx, txn, end, bound, false)
+	if errors.Is(err, models.ErrBlockNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return bytes.Equal(block.Hash, r.EndHash), nil
+}
+
 // computeBlockRanges reads count ranges of blocks starting at block number
-// start.
+// start, which follow the stored range prev, or begin the chain when prev is
+// nil. It returns errBlockRangeOffChain when prev is no longer on the chain it
+// reads, so ranges of two chains are never stored together.
 func computeBlockRanges(
 	ctx context.Context,
 	db *database.Database,
+	prev *database.MithrilBlockRange,
 	start, count uint64,
 ) ([]database.MithrilBlockRange, error) {
 	ret := make([]database.MithrilBlockRange, 0, count)
@@ -158,6 +179,15 @@ func computeBlockRanges(
 		bound, err := database.ResolveBlockNumberBoundTxn(txn)
 		if err != nil {
 			return err
+		}
+		if prev != nil {
+			onChain, err := blockRangeOnChainTxn(ctx, txn, bound, prev)
+			if err != nil {
+				return err
+			}
+			if !onChain {
+				return errBlockRangeOffChain
+			}
 		}
 		if !bound.Resolved ||
 			bound.HighestNumber < start+count*blockRangeLength-1 {

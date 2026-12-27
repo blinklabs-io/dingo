@@ -70,7 +70,9 @@ type CardanoTransactionsSigningConfig struct {
 }
 
 // Beacon returns the latest block number of the round opened at tip, and false
-// while the chain is too short to have one.
+// while the chain is too short to have one. It is one less than the highest
+// multiple of the step at least SecurityParameter blocks behind tip, where the
+// step is Step rounded down to a multiple of 15, and at least 15.
 func (c CardanoTransactionsSigningConfig) Beacon(tip uint64) (uint64, bool) {
 	// The step is rounded down to whole block ranges, at least one.
 	step := max(c.Step/blockRangeLength*blockRangeLength, blockRangeLength)

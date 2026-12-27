@@ -17,6 +17,8 @@ package mithril
 import (
 	"bytes"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database"
@@ -50,6 +52,68 @@ func TestCardanoDatabaseRootMatchesUpstream(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, want, got, "through chunk %d", through)
 	}
+}
+
+// writeImmutableFiles creates empty immutable files named in dir.
+func writeImmutableFiles(t *testing.T, dir string, names ...string) {
+	t.Helper()
+	for _, name := range names {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), nil, 0o600))
+	}
+}
+
+func TestLastCompletedImmutableWithIncompleteChunks(t *testing.T) {
+	t.Parallel()
+	// No chunk exists before the first block is stored.
+	dir := t.TempDir()
+	_, ok, err := LastCompletedImmutable(dir)
+	require.NoError(t, err)
+	assert.False(t, ok)
+
+	// The writer creates the files of a new chunk one after another.
+	writeImmutableFiles(t, dir,
+		"00000.chunk", "00000.primary", "00000.secondary", "00001.chunk",
+	)
+	number, ok, err := LastCompletedImmutable(dir)
+	require.NoError(t, err)
+	assert.True(t, ok)
+	assert.Equal(t, uint64(0), number)
+	// A snapshot still refuses the incomplete chunk.
+	root, err := os.OpenRoot(dir)
+	require.NoError(t, err)
+	defer root.Close()
+	_, err = countImmutableTrios(root, ".")
+	require.Error(t, err)
+
+	// A completed chunk missing a file is still an error.
+	dir = t.TempDir()
+	writeImmutableFiles(t, dir,
+		"00000.chunk", "00000.primary",
+		"00001.chunk", "00001.primary", "00001.secondary",
+		"00002.chunk",
+	)
+	_, _, err = LastCompletedImmutable(dir)
+	require.Error(t, err)
+}
+
+func TestImmutableDigesterKeepsDirectoriesApart(t *testing.T) {
+	t.Parallel()
+	other := t.TempDir()
+	writeImmutableFiles(t, other,
+		"00000.chunk", "00000.primary", "00000.secondary",
+	)
+	want, err := (&ImmutableDigester{}).CardanoDatabaseRoot(
+		t.Context(), other, 0, 1,
+	)
+	require.NoError(t, err)
+	digester := &ImmutableDigester{}
+	_, err = digester.CardanoDatabaseRoot(
+		t.Context(), "../database/immutable/testdata", 0, 1,
+	)
+	require.NoError(t, err)
+	got, err := digester.CardanoDatabaseRoot(t.Context(), other, 0, 1)
+	require.NoError(t, err)
+	assert.Equal(t, want, got)
 }
 
 func TestCardanoStakeDistributionRootMatchesUpstream(t *testing.T) {
@@ -237,4 +301,21 @@ func TestTransactionsRootMatchesUpstream(t *testing.T) {
 
 	_, err = TransactionsRoot(t.Context(), db, 29430, 1)
 	require.Error(t, err, "a beacon inside a range")
+}
+
+func TestComputeBlockRangesChecksPredecessor(t *testing.T) {
+	t.Parallel()
+	db := testdataChain(t, 44)
+	first, err := computeBlockRanges(t.Context(), db, nil, 0, 1)
+	require.NoError(t, err)
+	require.Len(t, first, 1)
+	// The predecessor is checked in the transaction that reads the blocks
+	// after it, so a range of another chain is never extended.
+	moved := first[0]
+	moved.EndHash = bytes.Repeat([]byte{1}, 32)
+	_, err = computeBlockRanges(t.Context(), db, &moved, 15, 2)
+	require.ErrorIs(t, err, errBlockRangeOffChain)
+	ranges, err := computeBlockRanges(t.Context(), db, &first[0], 15, 2)
+	require.NoError(t, err)
+	assert.Len(t, ranges, 2)
 }

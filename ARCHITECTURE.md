@@ -441,8 +441,8 @@ distribution and, when the protocol configuration of the previous epoch enables
 them and the node's tip is in the aggregator's epoch, the Cardano stake
 distribution (the mark snapshot that elects the next epoch's leaders), the
 Cardano database (the digests of the completed local ImmutableDB chunks) and
-the Cardano transactions (the Merkle root over 15-block ranges, kept in the
-block store; see DATABASE.md). A node without the data a root covers skips that
+the Cardano transactions (a Merkle root over per-range transaction roots, kept
+in the block store; see DATABASE.md). A node without the data a root covers skips that
 type, and reading a long chain for the first time is spread over rounds, so the
 other signatures are not delayed. The signer does not sign
 CardanoBlocksTransactions.

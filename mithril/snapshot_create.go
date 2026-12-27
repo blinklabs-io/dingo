@@ -584,12 +584,31 @@ func archivedImmutableFiles(
 }
 
 // countImmutableTrios returns how many immutable file numbers the immutable
-// directory dir of root holds, requiring numbers 0..N each to have their
-// chunk, primary and secondary file.
+// directory holds, after checking that the numbers are contiguous from 0 and
+// every one has all three files.
 func countImmutableTrios(root *os.Root, dir string) (int, error) {
+	byNum, err := immutableFileSets(root, dir)
+	if err != nil {
+		return 0, err
+	}
+	if len(byNum) == 0 {
+		return 0, errors.New("immutable directory holds no immutable files")
+	}
+	if err := checkImmutableTrios(byNum, len(byNum)); err != nil {
+		return 0, err
+	}
+	return len(byNum), nil
+}
+
+// immutableFileSets returns the immutable files the immutable directory
+// holds, keyed by immutable file number and then by extension.
+func immutableFileSets(
+	root *os.Root,
+	dir string,
+) (map[uint64]map[string]bool, error) {
 	entries, err := fs.ReadDir(root.FS(), dir)
 	if err != nil {
-		return 0, fmt.Errorf("reading immutable directory: %w", err)
+		return nil, fmt.Errorf("reading immutable directory: %w", err)
 	}
 	byNum := map[uint64]map[string]bool{}
 	for _, e := range entries {
@@ -615,20 +634,28 @@ func countImmutableTrios(root *os.Root, dir string) (int, error) {
 		}
 		byNum[num][ext] = true
 	}
-	if len(byNum) == 0 {
-		return 0, errors.New("immutable directory holds no immutable files")
-	}
+	return byNum, nil
+}
+
+// checkImmutableTrios checks that the immutable file numbers in byNum are
+// contiguous from 0 and that the first complete of them have all three files.
+func checkImmutableTrios(byNum map[uint64]map[string]bool, complete int) error {
 	for num := range uint64(len(byNum)) { // #nosec G115 -- len is non-negative
+		// A number past the complete ones needs only one of its files.
+		if num >= uint64(complete) && // #nosec G115 -- non-negative
+			len(byNum[num]) > 0 {
+			continue
+		}
 		for _, ext := range immutableFileExtensions {
 			if !byNum[num][ext] {
-				return 0, fmt.Errorf(
+				return fmt.Errorf(
 					"immutable file %05d.%s is missing: numbers must be "+
 						"contiguous from 0", num, ext,
 				)
 			}
 		}
 	}
-	return len(byNum), nil
+	return nil
 }
 
 // tarEntry is one file of a produced archive. When sum is set it receives the

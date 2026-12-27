@@ -68,30 +68,35 @@ func CardanoStakeDistributionRoot(
 }
 
 // ImmutableDigester computes the roots Cardano database rounds certify over a
-// local ImmutableDB. It keeps the digests of completed chunks, which never
-// change, so each is read once per process.
+// local ImmutableDB. It keeps the digests of the completed chunks of the
+// directory it last read, which never change, so each is read once per
+// process.
 type ImmutableDigester struct {
 	mu      sync.Mutex
+	dir     string
 	digests map[uint64][]CardanoDatabaseDigestEntry
 }
 
 // LastCompletedImmutable returns the number of the newest completed chunk in
 // the ImmutableDB directory dir, and false while it holds none. The newest
-// chunk is still being appended to.
+// chunk is still being appended to, so its files may not all exist yet.
 func LastCompletedImmutable(dir string) (uint64, bool, error) {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return 0, false, fmt.Errorf("opening immutable directory: %w", err)
 	}
 	defer root.Close()
-	trios, err := countImmutableTrios(root, ".")
+	byNum, err := immutableFileSets(root, ".")
 	if err != nil {
 		return 0, false, err
 	}
-	if trios < 2 {
+	if len(byNum) < 2 {
 		return 0, false, nil
 	}
-	return uint64(trios - 2), true, nil // #nosec G115 -- trios is at least 2
+	if err := checkImmutableTrios(byNum, len(byNum)-1); err != nil {
+		return 0, false, err
+	}
+	return uint64(len(byNum) - 2), true, nil // #nosec G115 -- at least 2
 }
 
 // CardanoDatabaseRoot returns the Merkle root of the digests of the files of
@@ -110,7 +115,8 @@ func (d *ImmutableDigester) CardanoDatabaseRoot(
 	defer root.Close()
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.digests == nil {
+	if d.digests == nil || d.dir != dir {
+		d.dir = dir
 		d.digests = map[uint64][]CardanoDatabaseDigestEntry{}
 	}
 	var entries []CardanoDatabaseDigestEntry

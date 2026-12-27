@@ -8529,13 +8529,17 @@ deletes them, through `blob.ImmutableObjects`.
 
 The Mithril signer keeps one key per complete range of 15 block numbers, `mr` +
 the range's first block number (8 bytes big-endian). The value is the 32-byte
-hash of the range's last block followed by the 32-byte Merkle root of the
-range's transaction hashes; a range without transactions has only the hash.
+hash of the range's last block followed by the Merkle root of the range's
+transaction hashes: 32 bytes, or the 64-byte hex hash when the range holds one
+transaction, whose leaf is its own root. A range without transactions has only
+the hash.
 The keys are derived from the stored blocks. The signer writes them when it
 computes a Cardano transactions root, at most 10,000 ranges per round, so the
 first round on an existing database backfills from block 0. Before using them
 it compares the highest key's hash with the chain's and deletes keys until one
 matches, which discards the ranges a rollback, truncate or restore removed.
+It computes new ranges in the read transaction that checks the hash of the
+range they follow, so the keys never hold ranges of two chains.
 Block application and rollback do not write them. A node whose block bodies
 have expired cannot index the expired ranges and does not sign Cardano
 transactions.

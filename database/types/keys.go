@@ -179,7 +179,8 @@ const (
 	// record of one range of block numbers. Key format: "mr" + first block
 	// number (8 bytes big-endian). The value is the hash of the range's last
 	// block (32 bytes) followed by the Merkle root of the range's transaction
-	// hashes (32 bytes), which a range without transactions omits.
+	// hashes: 32 bytes, or the 64-byte hex hash of a range's only
+	// transaction, and omitted for a range without transactions.
 	MithrilBlockRangeKeyPrefix = "mr"
 	// ForgeFenceChainStatePrefix begins the chain state name of every pool's
 	// last-forged-slot fence. Name format: "forge_fence:" + pool id hex.
