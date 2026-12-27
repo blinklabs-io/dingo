@@ -4859,7 +4859,13 @@ so a batch that stopped between transactions, by error or by crash, starts
 with the marker and `Reconcile` rewinds the journal records past the tip, which
 `Rollback` undoes whether or not they are above the tip. A read transaction
 begins only when no chunked batch is part written (`Store.gate`), so a reader
-sees the set before the batch or after it. If Badger still refuses a
+sees the set before the batch or after it. The two reads header verification
+makes, `SnapshotRowFor` and `Summary`, do not wait: the batch opens a read
+transaction under the gate before its first transaction commits and drops it
+before releasing the gate, and these two reads use it while it is open. They
+see the set as it was before the batch until the batch ends, and the set after
+it for every read that begins once the batch has returned. Every other read
+still waits for the gate. If Badger still refuses a
 transaction, the budget is halved and the plan redone; a single point it
 refuses is cut into smaller parts. A transaction whose journal record could
 not be undone in one transaction is refused the same way (`appendUndoable`):

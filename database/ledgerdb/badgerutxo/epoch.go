@@ -452,7 +452,7 @@ func (s *Store) SnapshotRowFor(
 	pool []byte,
 ) (*SnapshotRow, error) {
 	var out *SnapshotRow
-	err := s.view(func(txn *badger.Txn) error {
+	err := s.viewUnlessChunked(func(txn *badger.Txn) error {
 		item, err := txn.Get(snapshotKey(SnapshotRow{
 			Epoch: epoch, Type: typ, Pool: pool,
 		}))

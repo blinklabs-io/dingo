@@ -99,6 +99,11 @@ type Store struct {
 	// gate keeps a read transaction from beginning while a chunked batch is
 	// part written; see applyChunked.
 	gate sync.RWMutex
+	// preApply is a read transaction applyChunked opens, under gate, before
+	// its first transaction commits, and drops before it releases gate. It
+	// reads the set as it was before the batch, which the pool stake snapshot
+	// and epoch summary reads use instead of waiting on gate.
+	preApply atomic.Pointer[snapshot]
 	// onReadBlocked runs when a read has to wait on gate. Only tests set it.
 	onReadBlocked func()
 	// txIndexBackfillMu serializes transaction-index backfill merges and a

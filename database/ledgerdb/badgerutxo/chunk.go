@@ -264,7 +264,10 @@ func takeUnits(units []pointUnit, base cost, entries, bytes int64) int {
 // starts with the mark, and the rewind it triggers undoes the journal
 // records past the tip, which Rollback does whether or not they are below
 // it. Reads that begin while chunks are being written wait for the last one,
-// so a reader never sees part of a batch.
+// so a reader never sees part of a batch. The exceptions are the pool stake
+// snapshot row and epoch summary reads: they read through a transaction
+// opened before the first chunk, so they see the set as it was before the
+// batch until it ends and do not wait.
 func (s *Store) applyChunked(
 	tip *ocommon.Point,
 	batch LedgerBatch,
@@ -347,6 +350,7 @@ func (s *Store) applyChunked(
 	)
 	defer func() {
 		if locked {
+			s.closePreApplyView()
 			s.gate.Unlock()
 		}
 	}()
@@ -472,6 +476,7 @@ func (s *Store) applyChunked(
 		if !locked {
 			s.gate.Lock()
 			locked = true
+			s.openPreApplyView()
 		}
 		next, nextTip := LedgerBatch{}, (*ocommon.Point)(nil)
 		if leading {

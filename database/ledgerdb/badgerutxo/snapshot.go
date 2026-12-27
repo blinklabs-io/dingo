@@ -157,6 +157,41 @@ func (s *Store) readTxn() (*badger.Txn, error) {
 	return s.beginRead(), nil
 }
 
+// openPreApplyView opens the transaction the pool stake snapshot and epoch
+// summary reads use while a chunked batch is part written. The caller holds
+// gate, so no earlier chunked batch is part written and the transaction reads
+// the set as it was before this one.
+func (s *Store) openPreApplyView() {
+	sn := &snapshot{txn: s.db.NewTransaction(false)}
+	sn.idle = sync.NewCond(&sn.mu)
+	s.preApply.Store(sn)
+}
+
+// closePreApplyView drops the view before the caller releases gate. A read
+// that already holds it finishes first; a later one reads through the store.
+func (s *Store) closePreApplyView() {
+	if sn := s.preApply.Swap(nil); sn != nil {
+		sn.release()
+	}
+}
+
+// viewUnlessChunked is view for the reads that must not wait for a chunked
+// batch: while one is part written they read the set as it was before it.
+func (s *Store) viewUnlessChunked(fn func(txn *badger.Txn) error) error {
+	if s.snap == nil {
+		if sn := s.preApply.Load(); sn != nil {
+			if txn, err := sn.acquire(); err == nil {
+				defer sn.done()
+				if err := checkBootstrapComplete(txn); err != nil {
+					return err
+				}
+				return fn(txn)
+			}
+		}
+	}
+	return s.view(fn)
+}
+
 // beginRead starts a read transaction once no chunked batch is part
 // written. The transaction then reads its own version, so the wait covers
 // only its start.
