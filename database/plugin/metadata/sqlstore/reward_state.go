@@ -1075,38 +1075,19 @@ func (s *Store) SaveRewardAccountOutputs(
 		}
 		params[index] = value
 	}
-	// PostgreSQL rejects a multi-row upsert when two input rows target the
-	// same unique key. Row-at-a-time behavior historically accepted that shape
-	// (the last row won), so collapse duplicates while retaining the latest
-	// value and restore the resulting ID onto every original model below.
-	uniqueParams := make(
-		[]sqlitequery.SaveRewardAccountOutputParams,
-		0,
-		len(params),
-	)
-	latestIndex := make(map[rewardAccountOutputKey]int, len(params))
-	for _, value := range params {
-		key := rewardAccountOutputKey{
-			value.Epoch,
-			value.CredentialTag,
-			string(value.StakingKey),
-			string(value.PoolKeyHash),
-			value.RewardType,
-		}
-		if index, ok := latestIndex[key]; ok {
-			uniqueParams[index] = value
-			continue
-		}
-		latestIndex[key] = len(uniqueParams)
-		uniqueParams = append(uniqueParams, value)
-	}
 	// reward_account_output_credential_epoch and the partial _unfolded index
 	// lead with the credential; the full one holds every earlier epoch.
 	// Inserting in their key order walks their leaf pages once instead of
 	// seeking one random page per row. Row IDs follow this order; readers
 	// that order by ID only need it stable.
-	slices.SortStableFunc(uniqueParams, compareRewardAccountOutputParams)
-	resolvedIDs := make(map[rewardAccountOutputKey]uint, len(uniqueParams))
+	order := make([]int, len(params))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortStableFunc(order, func(a, b int) int {
+		return compareRewardAccountOutputParams(params[a], params[b])
+	})
+	idsByOriginal := make([]uint, len(params))
 	err := s.withWriteTransaction(
 		txn,
 		func(db queryer, ctx context.Context) error {
@@ -1114,33 +1095,67 @@ func (s *Store) SaveRewardAccountOutputs(
 			// deployment. Keep each statement bounded while reducing the million-row
 			// reward import from one round trip per row to one per chunk.
 			chunkSize := min(1000, max(1, s.dialect.ParameterLimit()/10))
-			for start := 0; start < len(uniqueParams); start += chunkSize {
-				end := min(start+chunkSize, len(uniqueParams))
-				ids, err := s.saveRewardAccountOutputChunk(
-					ctx,
-					db,
-					uniqueParams[start:end],
-				)
+			type groupSpan struct{ start, end int }
+			chunkParams := make(
+				[]sqlitequery.SaveRewardAccountOutputParams,
+				0,
+				min(chunkSize, len(params)),
+			)
+			chunkGroups := make([]groupSpan, 0, cap(chunkParams))
+			flush := func() error {
+				if len(chunkParams) == 0 {
+					return nil
+				}
+				ids, err := s.saveRewardAccountOutputChunk(ctx, db, chunkParams)
 				if err != nil {
 					return err
 				}
-				for index, id := range ids {
-					value := uniqueParams[start+index]
-					resolvedIDs[rewardAccountOutputKey{value.Epoch, value.CredentialTag, string(value.StakingKey), string(value.PoolKeyHash), value.RewardType}] = uint(
-						id,
+				if len(ids) != len(chunkGroups) {
+					return fmt.Errorf(
+						"save reward account outputs: got %d IDs for %d rows",
+						len(ids), len(chunkGroups),
 					)
 				}
+				for i, id := range ids {
+					for j := chunkGroups[i].start; j < chunkGroups[i].end; j++ {
+						idsByOriginal[order[j]] = uint(id)
+					}
+				}
+				chunkParams = chunkParams[:0]
+				chunkGroups = chunkGroups[:0]
+				return nil
 			}
-			// Outputs are normally saved before their round is credited.
-			// Written into a credited round, they change pending credits.
+			// Stable sorting leaves duplicate keys in input order, so the last
+			// row in each group supplies the upsert value while all original rows
+			// receive its ID.
 			epochs := make([]int64, 0, 1)
 			seenEpochs := make(map[int64]struct{}, 1)
-			for _, value := range uniqueParams {
+			for start := 0; start < len(order); {
+				end := start + 1
+				first := params[order[start]]
+				for end < len(order) &&
+					compareRewardAccountOutputParams(first, params[order[end]]) == 0 {
+					end++
+				}
+				value := params[order[end-1]]
+				chunkParams = append(chunkParams, value)
+				chunkGroups = append(chunkGroups, groupSpan{start, end})
 				if _, ok := seenEpochs[value.Epoch]; !ok {
 					seenEpochs[value.Epoch] = struct{}{}
 					epochs = append(epochs, value.Epoch)
 				}
+				if len(chunkParams) == chunkSize {
+					if err := flush(); err != nil {
+						return err
+					}
+				}
+				start = end
 			}
+			if err := flush(); err != nil {
+				return err
+			}
+			// Outputs are normally saved before their round is credited.
+			// Written into a credited round, they change pending credits.
 			credited, err := s.creditedEpochsIntersect(ctx, db, epochs)
 			if err != nil {
 				return err
@@ -1154,15 +1169,8 @@ func (s *Store) SaveRewardAccountOutputs(
 	if err != nil {
 		return fmt.Errorf("save reward account outputs: %w", err)
 	}
-	for index, value := range params {
-		id, ok := resolvedIDs[rewardAccountOutputKey{value.Epoch, value.CredentialTag, string(value.StakingKey), string(value.PoolKeyHash), value.RewardType}]
-		if !ok {
-			return fmt.Errorf(
-				"save reward account outputs: missing ID at index %d",
-				index,
-			)
-		}
-		outputs[index].ID = id
+	for i, id := range idsByOriginal {
+		outputs[i].ID = id
 	}
 	return nil
 }

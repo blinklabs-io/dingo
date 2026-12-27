@@ -10612,15 +10612,16 @@ bytes above `0x7f`.
 
 ### `SaveRewardAccountOutputs` ID resolution
 
-Outputs repeating a natural key `(epoch, credential_tag, staking_key,
-pool_key_hash, reward_type)` are first collapsed to the latest one, since
-PostgreSQL rejects a multi-row upsert that targets one unique key twice. The
-remaining outputs are then sorted by `(credential_tag, staking_key, epoch,
-pool_key_hash, reward_type)`, the key order of the credential-leading indexes, so
-the upserts touch their pages in order. Each chunk of the remaining outputs is one
-multi-row upsert into
-`reward_account_output`, conflicting on that key. Its IDs are
-resolved one of two ways, chosen by the dialect's `SupportsReturning`:
+The original output positions are sorted by `(credential_tag, staking_key,
+epoch, pool_key_hash, reward_type)`, the key order of the credential-leading
+indexes, so the upserts touch their pages in order. Adjacent outputs repeating
+the natural key `(epoch, credential_tag, staking_key, pool_key_hash,
+reward_type)` form one group; its last input supplies the upsert value because
+PostgreSQL rejects a multi-row upsert that targets one unique key twice. Each
+chunk of distinct groups is one multi-row upsert into `reward_account_output`,
+conflicting on that key. Returned IDs are assigned to every original position
+in the corresponding group. The dialect's `SupportsReturning` selects one of
+two ID lookup paths:
 
 - SQLite and PostgreSQL append `RETURNING id, epoch, credential_tag,
   staking_key, pool_key_hash, reward_type` to the upsert, so one statement
