@@ -224,3 +224,42 @@ func TestLeiosUntickedClosureSpanJoinsCertifyingBlockTrace(t *testing.T) {
 		attrs["leios.endorser_block.outcome"].AsString())
 	require.True(t, attrs["leios.endorser_block.validation_ran"].AsBool())
 }
+
+// With ratio sampling off, a certifying block sampled only because its issuer
+// is on the pool list must have its boundary closure traced too. The closure
+// applies before the block's own header stages could force the decision.
+func TestLeiosUntickedClosureSpanFollowsIssuerPoolSampling(t *testing.T) {
+	// Not t.Parallel: replaces the process-wide tracer provider and block
+	// tracing configuration.
+	recorder := testutil.RecordSpans(t)
+	f := newLeiosCertApplyFixture(t)
+	parent := f.announce()
+	certifier, _, _ := f.certifyingChild(parent)
+	require.NoError(t, f.ls.ensureReferencedEndorserBlocks(
+		t.Context(), []gledger.Block{certifier},
+	))
+	testutil.ConfigureBlockTracing(t, tracing.Config{
+		SampleRatio: 0,
+		AlwaysSamplePools: [][28]byte{
+			[28]byte(tracing.IssuerKeyHash(certifier.Header())),
+		},
+	})
+
+	require.NoError(t, f.db.Transaction(t.Context(), true).Do(
+		func(txn *database.Txn) error {
+			return f.ls.applyUntickedBoundaryClosure(
+				t.Context(), txn, certifier,
+				ocommon.Point{
+					Slot: parent.SlotNumber(),
+					Hash: parent.Hash().Bytes(),
+				},
+			)
+		},
+	))
+
+	spans := spansNamed(recorder.Ended(), leiosEndorserSpanName)
+	require.Len(t, spans, 1)
+	require.Equal(t,
+		tracing.BlockTraceID(certifier.Hash().Bytes()),
+		spans[0].SpanContext().TraceID())
+}

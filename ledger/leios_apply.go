@@ -221,6 +221,7 @@ func (ls *LedgerState) applyEndorserBlock(
 		rawTxs,
 		nil,
 		&reserved,
+		nil,
 	)
 	return applied, donation, reserved, err
 }
@@ -234,6 +235,7 @@ func (ls *LedgerState) applyEndorserBlockInContext(
 	ebHashBytes []byte,
 	rawTxs []cbor.RawMessage,
 	contextSlot *uint64,
+	certifyingHeader lcommon.BlockHeader,
 ) (int, uint64, error) {
 	return ls.applyEndorserBlockWithReservation(
 		ctx,
@@ -245,6 +247,7 @@ func (ls *LedgerState) applyEndorserBlockInContext(
 		rawTxs,
 		contextSlot,
 		nil,
+		certifyingHeader,
 	)
 }
 
@@ -275,8 +278,9 @@ func (ls *LedgerState) applyEndorserBlockWithReservation(
 	rawTxs []cbor.RawMessage,
 	contextSlot *uint64,
 	reserved *uint64,
+	certifyingHeader lcommon.BlockHeader,
 ) (int, uint64, error) {
-	ctx, span := startLeiosEndorserBlockSpan(ctx, rbPoint)
+	ctx, span := startLeiosEndorserBlockSpan(ctx, rbPoint, certifyingHeader)
 	var timing leiosEndorserBlockTiming
 	applied, donation, err := ls.applyEndorserBlockClosure(
 		ctx,
@@ -2400,6 +2404,7 @@ func (ls *LedgerState) applyUntickedBoundaryClosure(
 		hash.Bytes(),
 		txs,
 		&parentPoint.Slot,
+		block.Header(),
 	)
 	if err != nil {
 		if validationErr, ok := errors.AsType[*leiosEndorserBlockValidationError](err); ok {

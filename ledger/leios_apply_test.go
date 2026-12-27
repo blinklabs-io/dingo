@@ -2683,7 +2683,7 @@ func TestUntickedClosureEventsWaitForCertifyingBlockCommit(t *testing.T) {
 		}
 	}
 	require.NoError(t, db.Transaction(t.Context(), true).Do(func(txn *database.Txn) error {
-		_, _, err := ls.applyEndorserBlockInContext(t.Context(), txn, point, 1, 990, leiosApplyTestEbHash(0xB3), []cbor.RawMessage{closure}, &contextSlot)
+		_, _, err := ls.applyEndorserBlockInContext(t.Context(), txn, point, 1, 990, leiosApplyTestEbHash(0xB3), []cbor.RawMessage{closure}, &contextSlot, nil)
 		return err
 	}))
 	require.Empty(t, readPublished(), "rollover alone must not publish certifying-block transaction events")
@@ -2719,7 +2719,7 @@ func TestRollbackSameTipRemovesUntickedClosure(t *testing.T) {
 	closure, tx := leiosApplyTestProducerTx(t, 0xC1)
 	contextSlot := fixture.ancestorTip.Point.Slot
 	require.NoError(t, ls.db.Transaction(t.Context(), true).Do(func(txn *database.Txn) error {
-		_, _, err := ls.applyEndorserBlockInContext(t.Context(), txn, fixture.currentTip.Point, fixture.currentTip.BlockNumber, contextSlot, leiosApplyTestEbHash(0xC2), []cbor.RawMessage{closure}, &contextSlot)
+		_, _, err := ls.applyEndorserBlockInContext(t.Context(), txn, fixture.currentTip.Point, fixture.currentTip.BlockNumber, contextSlot, leiosApplyTestEbHash(0xC2), []cbor.RawMessage{closure}, &contextSlot, nil)
 		return err
 	}))
 	require.NotNil(t, ls.untickedClosure)
@@ -2742,7 +2742,7 @@ func TestRollbackAheadOfParentRemovesUntickedClosure(t *testing.T) {
 	closure, tx := leiosApplyTestProducerTx(t, 0xC1)
 	contextSlot := fixture.ancestorTip.Point.Slot
 	require.NoError(t, ls.db.Transaction(t.Context(), true).Do(func(txn *database.Txn) error {
-		_, _, err := ls.applyEndorserBlockInContext(t.Context(), txn, fixture.currentTip.Point, fixture.currentTip.BlockNumber, contextSlot, leiosApplyTestEbHash(0xC2), []cbor.RawMessage{closure}, &contextSlot)
+		_, _, err := ls.applyEndorserBlockInContext(t.Context(), txn, fixture.currentTip.Point, fixture.currentTip.BlockNumber, contextSlot, leiosApplyTestEbHash(0xC2), []cbor.RawMessage{closure}, &contextSlot, nil)
 		return err
 	}))
 	require.NotNil(t, ls.untickedClosure)

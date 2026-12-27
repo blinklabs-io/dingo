@@ -76,6 +76,7 @@ func applyFixtureEndorserBlock(
 				ebHash,
 				[]cbor.RawMessage{raw},
 				nil,
+				nil,
 			)
 			return err
 		}),

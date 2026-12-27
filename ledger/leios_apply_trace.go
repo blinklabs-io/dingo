@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/dingo/internal/tracing"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
@@ -41,13 +42,24 @@ type leiosEndorserBlockTiming struct {
 // startLeiosEndorserBlockSpan starts the span of one endorser-block
 // application under the certifying ranking block's block.apply span. An
 // unticked boundary closure applies before that span exists, so its span joins
-// the certifying block's trace directly.
+// the certifying block's trace directly. header is that certifying block's
+// header, which lets the pool list decide sampling before any header stage
+// has; it is nil when the closure applies under the block's own span.
 func startLeiosEndorserBlockSpan(
 	ctx context.Context,
 	rbPoint ocommon.Point,
+	header lcommon.BlockHeader,
 ) (context.Context, trace.Span) {
 	if trace.SpanFromContext(ctx).IsRecording() {
 		return tracing.Start(ctx, leiosEndorserBlockSpanName)
+	}
+	if header != nil {
+		return tracing.StartHeader(
+			ctx,
+			tracing.StageApply,
+			leiosEndorserBlockSpanName,
+			header,
+		)
 	}
 	return tracing.StartBlock(
 		ctx,
