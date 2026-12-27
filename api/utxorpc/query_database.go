@@ -571,7 +571,17 @@ func (q *ledgerQueryDatabase) UtxoByRefIncludingSpent(
 	return nil, needsAPIStorage()
 }
 
+// visibleTipLedger is implemented by a ledger that can hold readers at the
+// tip before a fork switch while it rewinds to the fork's ancestor.
+type visibleTipLedger interface {
+	VisibleTip() ochainsync.Tip
+}
+
+// Tip is the tip readers are shown, never a fork switch's ancestor.
 func (q *ledgerQueryDatabase) Tip() (ochainsync.Tip, error) {
+	if v, ok := q.ledger.(visibleTipLedger); ok {
+		return v.VisibleTip(), nil
+	}
 	return q.ledger.Tip(), nil
 }
 

@@ -849,3 +849,29 @@ func TestStubQueryDBServesLedgerReadsAtTheirTip(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, readTip, tip)
 }
+
+// heldTipLedger is a core ledger mid fork switch: its raw tip is the
+// fork's ancestor while readers are shown the tip from before the switch.
+type heldTipLedger struct {
+	datumFallbackLedger
+	visible ochainsync.Tip
+}
+
+func (l *heldTipLedger) VisibleTip() ochainsync.Tip { return l.visible }
+
+// A core node's query tip is the one readers are shown, so SearchUtxos and
+// ReadData never report a fork switch's ancestor.
+func TestLedgerQueryDatabaseTipIsVisibleTip(t *testing.T) {
+	t.Parallel()
+	ancestor := ochainsync.Tip{
+		Point: ocommon.NewPoint(10, bytes.Repeat([]byte{0xa}, 32)), BlockNumber: 5,
+	}
+	prior := ochainsync.Tip{
+		Point: ocommon.NewPoint(12, bytes.Repeat([]byte{0xb}, 32)), BlockNumber: 6,
+	}
+	l := &heldTipLedger{visible: prior}
+	l.tip = func() ochainsync.Tip { return ancestor }
+	tip, err := NewLedgerQueryDatabase(l).Tip()
+	require.NoError(t, err)
+	require.Equal(t, prior, tip)
+}

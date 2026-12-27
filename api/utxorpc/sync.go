@@ -376,10 +376,16 @@ func (s *syncServiceServer) FollowTip(
 
 	// Open with a reset to the point the stream follows from: a client that
 	// offered several intersect candidates cannot otherwise tell which one
-	// matched, and one that offered none learns the tip it starts at.
+	// matched, and one that offered none learns the tip it starts at. A
+	// stream opened during a fork switch reports the tip after the switch,
+	// not the ancestor the chain was rewound to.
+	openTip, err := s.utxorpc.config.LedgerState.ForkSwitchPrimaryChainTip(ctx)
+	if err != nil {
+		return err
+	}
 	resetResp, err := s.followTipResponse(
 		&chain.ChainIteratorResult{Point: *point, Rollback: true},
-		s.utxorpc.config.LedgerState.PrimaryChainTip(),
+		openTip,
 	)
 	if err != nil {
 		return s.utxorpc.historyExpiredError(err)

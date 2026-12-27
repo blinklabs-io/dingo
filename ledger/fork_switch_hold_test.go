@@ -257,3 +257,27 @@ func TestForkSwitchPrimaryChainTipWaitsWithoutReaderHold(t *testing.T) {
 		"the chain tip must be read once the switch ends")
 	assert.Equal(t, fixture.ls.PrimaryChainTip().Point.Hash, tip.Point.Hash)
 }
+
+// SettledTip waits out a switch and then names the fork's tip, never the
+// ancestor the ledger was rewound to.
+func TestForkSwitchSettledTipWaitsForFork(t *testing.T) {
+	t.Parallel()
+
+	fixture := newForkCandidateFixture(t, 432000)
+	fixture.ls.forkSwitchHoldMax = testutil.AsyncWait
+	winning := switchToFork(t, fixture)
+
+	tips := make(chan ochainsync.Tip, 1)
+	go func() {
+		tip, err := fixture.ls.SettledTip(t.Context())
+		if err == nil {
+			tips <- tip
+		}
+	}()
+	testutil.RequireNoReceive(t, tips, forkSwitchReaderSettle,
+		"the settled tip must not be read at the ancestor")
+	runLedgerPipeline(t, fixture)
+	tip := testutil.RequireReceive(t, tips, testutil.AsyncWait,
+		"the settled tip must be read once the fork is applied")
+	assert.Equal(t, winning.Hash().Bytes(), tip.Point.Hash)
+}
