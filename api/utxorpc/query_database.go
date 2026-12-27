@@ -463,7 +463,10 @@ func (q *ledgerQueryDatabase) Datums(
 			connect.CodeUnavailable, errIndexerNotReady,
 		)
 	}
-	before := q.ledger.Tip()
+	before, err := q.settledTip(ctx)
+	if err != nil {
+		return nil, ochainsync.Tip{}, err
+	}
 	indexed, err := q.datumDB.GetDatums(ctx, hashes)
 	if err != nil {
 		return nil, ochainsync.Tip{}, err
@@ -490,7 +493,10 @@ func (q *ledgerQueryDatabase) Datums(
 		if err := ctx.Err(); err != nil {
 			return nil, ochainsync.Tip{}, err
 		}
-		tip = q.ledger.Tip()
+		tip, err = q.settledTip(ctx)
+		if err != nil {
+			return nil, ochainsync.Tip{}, err
+		}
 	} else {
 		var live []*models.Datum
 		live, tip, err = q.ledger.InlineDatumsAtTip(ctx, missing)
@@ -575,6 +581,23 @@ func (q *ledgerQueryDatabase) UtxoByRefIncludingSpent(
 // tip before a fork switch while it rewinds to the fork's ancestor.
 type visibleTipLedger interface {
 	VisibleTip() ochainsync.Tip
+}
+
+// settledLedger is implemented by a ledger that can hold readers while a
+// fork switch rewinds it to the fork's ancestor.
+type settledLedger interface {
+	SettledTip(ctx context.Context) (ochainsync.Tip, error)
+}
+
+// settledTip is the ledger tip once no fork switch holds readers, the tip a
+// read of the live set brackets.
+func (q *ledgerQueryDatabase) settledTip(
+	ctx context.Context,
+) (ochainsync.Tip, error) {
+	if s, ok := q.ledger.(settledLedger); ok {
+		return s.SettledTip(ctx)
+	}
+	return q.ledger.Tip(), nil
 }
 
 // Tip is the tip readers are shown, never a fork switch's ancestor.

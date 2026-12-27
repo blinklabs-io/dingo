@@ -875,3 +875,40 @@ func TestLedgerQueryDatabaseTipIsVisibleTip(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, prior, tip)
 }
+
+func (l *heldTipLedger) SettledTip(context.Context) (ochainsync.Tip, error) {
+	return l.visible, nil
+}
+
+// Datums answered wholly from the datum index bracket the read with the
+// settled tip, so ReadData never reports a fork switch's ancestor.
+func TestFeatureQueryDatabaseIndexedDatumsReportSettledTip(t *testing.T) {
+	t.Parallel()
+	core, err := dbtest.NewDatabase(t, &database.Config{})
+	require.NoError(t, err)
+	datumDB, err := dbtest.NewIndexerDatabase(t, core, dbtest.IndexerOptions{})
+	require.NoError(t, err)
+	raw := []byte{0x01}
+	hash := lcommon.Blake2b256Hash(raw).Bytes()
+	archive := testutil.NewPayloadArchive()
+	datumDB.Metadata().(types.PayloadResolverSetter).SetPayloadResolver(archive)
+	txn := datumDB.Transaction(t.Context(), true)
+	defer txn.Rollback() //nolint:errcheck
+	txn.Metadata().(types.PayloadLocatorSetter).SetPayloadLocator(archive)
+	require.NoError(t, datumDB.SetDatum(raw, 1, txn))
+	require.NoError(t, txn.Commit())
+	ancestor := ochainsync.Tip{
+		Point: ocommon.NewPoint(10, bytes.Repeat([]byte{0xa}, 32)), BlockNumber: 5,
+	}
+	prior := ochainsync.Tip{
+		Point: ocommon.NewPoint(12, bytes.Repeat([]byte{0xb}, 32)), BlockNumber: 6,
+	}
+	l := &heldTipLedger{visible: prior}
+	l.tip = func() ochainsync.Tip { return ancestor }
+	db := NewFeatureLedgerQueryDatabase(l, datumDB, stableDatumGeneration, false, nil)
+
+	got, tip, err := db.Datums(t.Context(), [][]byte{hash})
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	require.Equal(t, prior, tip)
+}
