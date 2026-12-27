@@ -3683,6 +3683,13 @@ func (f *BlockForger) buildBlockForSlot(
 	// Leios payload was resolved before this slot's endorser-block production
 	// and the KES step, and the chain tip can move across that work, so the
 	// first build is no more entitled to reuse it than a retry is.
+	//
+	// capped counts the attempts the retry cap governs. A stale pass the
+	// forger waited out is not one of them: the ledger can signal settled
+	// more than once for one block apply (its publication precedes the end
+	// of the durable transition), each wake costs one pass, and those
+	// passes are bounded by the slot's retry deadline instead.
+	capped := 0
 	for {
 		// Re-apply the entry tip gates before every attempt, including
 		// the first: the reading that cleared them happened before leader
@@ -3703,6 +3710,7 @@ func (f *BlockForger) buildBlockForSlot(
 		// while this pass runs still wakes the wait below.
 		settled := f.txValidationSettledChan()
 		stats.attempts++
+		capped++
 		block, blockCbor, err := f.buildBlock(ctx,
 			slot,
 			kesPeriod,
@@ -3728,7 +3736,12 @@ func (f *BlockForger) buildBlockForSlot(
 			return lost(err)
 		}
 		stats.aborted = true
-		if stats.attempts > f.forgeSelectionMaxRetries {
+		waitable := settled != nil &&
+			errors.Is(err, errTxValidationSnapshotChanged)
+		if waitable {
+			capped--
+		}
+		if capped > f.forgeSelectionMaxRetries {
 			f.logger.Warn(
 				"forge selection retry cap reached",
 				"slot", slot,
@@ -3773,8 +3786,7 @@ func (f *BlockForger) buildBlockForSlot(
 		// is stale from its first transaction. Retrying at once spends
 		// the whole retry cap in a few milliseconds, so wait for the
 		// ledger to settle, bounded by the slot's retry deadline.
-		if settled != nil &&
-			errors.Is(err, errTxValidationSnapshotChanged) {
+		if waitable {
 			timer := time.NewTimer(remaining)
 			select {
 			case <-settled:
