@@ -1677,6 +1677,9 @@ type LedgerState struct {
 	// there can deadlock with a publisher that holds the write lock and needs a
 	// database connection.
 	txValidationCommitMutex sync.RWMutex
+	// txValidationTransitions counts the open transitions, durable or not:
+	// every publication that can run beside header admission opens one. While
+	// it is above zero, no reader keeps txValidationCommitMutex.
 	txValidationTransitions atomic.Int64
 	leiosValidationPrefixes leiosValidationPrefixCache
 	leiosSelectionMu        sync.Mutex
@@ -3277,9 +3280,12 @@ func (ls *LedgerState) Start(ctx context.Context) error {
 	// TransitionImpossible here would leave every snapshot-based reader
 	// (CurrentTransitionInfo, ConsensusModeForEpoch, ...) on the stale
 	// pre-loadTip() value until the next unrelated write path republishes.
+	// Event handlers are subscribed by now, so drain header pins first.
+	finishValidationTransition := ls.beginTxValidationTransition()
 	ls.Lock()
 	ls.publishSnapshotsLocked()
 	ls.Unlock()
+	finishValidationTransition()
 	if err := ls.reconcilePrimaryChainTipWithLedgerTip(ctx); err != nil {
 		return fmt.Errorf("failed to reconcile primary chain tip: %w", err)
 	}
@@ -11653,6 +11659,11 @@ func (ls *LedgerState) runProtocolVersionBumpEvaluation(
 ) {
 	defer ls.protocolVersionEvalWG.Done()
 	detected := ls.protocolVersionBumpDetected(ctx, snapshot)
+	if detected {
+		// Registered before the deferred unlock, so it finishes after it.
+		finishValidationTransition := ls.beginTxValidationTransition()
+		defer finishValidationTransition()
+	}
 	ls.Lock()
 	defer ls.Unlock()
 	// Cleared under the write lock that every queue request also holds, so a
@@ -11945,6 +11956,9 @@ func (ls *LedgerState) evaluateHardForkInitiationStability(
 		if !ls.isHardForkTransition(currentVer, targetVer) {
 			return
 		}
+		// Registered before the deferred unlock, so it finishes after it.
+		finishValidationTransition := ls.beginTxValidationTransition()
+		defer finishValidationTransition()
 		ls.Lock()
 		shouldPublish := false
 		defer func() {
@@ -15951,17 +15965,22 @@ func resolveSubmittedValidationEra(
 type txValidationMode uint8
 
 const (
-	// txValidationForge applies the LEDGER rules at the snapshot's reference
-	// slot: the current wall-clock slot, or the tip when the clock is behind
-	// it, which is the slot a block forged now would carry.
+	// txValidationForge validates at the snapshot's reference slot: the
+	// current wall-clock slot, or the tip when the clock is behind it, which
+	// is the slot a block forged now would carry. Selecting transactions
+	// applies eras.RevalidateMempoolTx; validating a block applies the LEDGER
+	// rules alone.
 	txValidationForge txValidationMode = iota
-	// txValidationMempool applies the LEDGER rules at the slot after the
-	// applied tip, as the reference mempool does when it re-validates its
+	// txValidationMempool applies eras.RevalidateMempoolTx at the slot after
+	// the applied tip, as the reference mempool does when it re-validates its
 	// transactions against a new ledger state.
 	txValidationMempool
 	// txValidationMempoolAdmission is txValidationMempool preceded by the
 	// MEMPOOL rule's all-inputs-spent check.
 	txValidationMempoolAdmission
+	// txValidationApplied is ValidateTx: the LEDGER rules alone at the slot
+	// after the applied tip.
+	txValidationApplied
 )
 
 func validationReferenceSlot(
@@ -16191,10 +16210,44 @@ type txValidationResolveFunc func(refs []models.UtxoId) ([]models.Utxo, error)
 
 type txValidationAppliedFunc func(hash []byte) (bool, error)
 
-// beginTxValidationTransition excludes validation commits from a durable
-// state transition until its matching snapshots have been published.
+// beginTxValidationTransition excludes validation commits and header pins
+// from a state transition until its matching snapshots have been published.
+// The transition need not be durable: an evaluation or an epoch-cache advance
+// that only publishes opens one too.
+//
+// It waits for every held pin, and a pin holder can wait for a goroutine that
+// waits for the ledger lock or for the metadata writer. The order is therefore:
+//   - begin, holding neither the ledger lock, nor an open metadata write
+//     transaction, nor, for a publication with no durable change,
+//     rollbackMutex;
+//   - rollbackMutex, where the publisher uses it, then ls.Lock;
+//   - publish, then release both locks;
+//   - call the returned finish, on every way out.
+//
+// An epoch-cache advance can run inside a metadata write transaction. Under
+// block apply, an outer transition opened before that transaction, so no pin
+// is left to wait for. Under fork candidate validation there is none, so the
+// advance calls tryBeginTxValidationTransition instead.
 func (ls *LedgerState) beginTxValidationTransition() func() {
 	ls.txValidationCommitMutex.Lock()
+
+	return ls.openTxValidationTransition()
+}
+
+// tryBeginTxValidationTransition is beginTxValidationTransition for a caller
+// that must not wait for a pin. While txValidationCommitMutex is held, by a pin
+// or by anyone else, it opens no transition and reports false.
+func (ls *LedgerState) tryBeginTxValidationTransition() (func(), bool) {
+	if !ls.txValidationCommitMutex.TryLock() {
+		return nil, false
+	}
+
+	return ls.openTxValidationTransition(), true
+}
+
+// openTxValidationTransition counts a transition and returns its finish. The
+// caller has locked txValidationCommitMutex, which this releases.
+func (ls *LedgerState) openTxValidationTransition() func() {
 	ls.txValidationTransitions.Add(1)
 	ls.txValidationCommitMutex.Unlock()
 	ls.cancelLeiosSelectionsForTransition()
@@ -16306,7 +16359,8 @@ func (ls *LedgerState) WithTxValidationSessionAtSlot(
 
 // WithResolvingTxValidationSession is WithTxValidationSession for mempool
 // admission. Its validate applies the MEMPOOL rule's all-inputs-spent check
-// before the LEDGER rules (eras.ValidateMempoolTx), judging inputs against the session's ledger
+// and unelected-committee-vote checks before the LEDGER rules
+// (eras.ValidateMempoolTx), judging inputs against the session's ledger
 // with the pending overlays. resolve returns the live confirmed outputs among
 // refs from the session's database transaction, the snapshot its validations
 // read.
@@ -16333,9 +16387,10 @@ func (ls *LedgerState) WithResolvingTxValidationSession(ctx context.Context,
 }
 
 // WithResolvingTxRevalidationSession is WithResolvingTxValidationSession for
-// revalidating pooled transactions: its validate applies the LEDGER rules
-// alone, as WithTxValidationSession's does, so revalidation reports the same
-// failures whichever of the two sessions it opens.
+// revalidating pooled transactions: its validate applies
+// eras.RevalidateMempoolTx, as WithTxValidationSession's does, so
+// revalidation reports the same failures whichever of the two sessions it
+// opens.
 func (ls *LedgerState) WithResolvingTxRevalidationSession(ctx context.Context,
 	fn func(
 		validate func(
@@ -16585,8 +16640,8 @@ func nextLedgerSlotOpensEpoch(snapshot txValidationSnapshot) bool {
 }
 
 // txValidationSnapshotCurrent reports whether the published ledger state is
-// still the generation a validation snapshot was taken at, with no durable
-// state transition in flight.
+// still the generation a validation snapshot was taken at, with no state
+// transition in flight.
 func (ls *LedgerState) txValidationSnapshotCurrent(generation uint64) bool {
 	currentConsensus, currentTip := ls.loadStateSnapshots()
 	return ls.txValidationTransitions.Load() == 0 &&
@@ -16941,6 +16996,14 @@ func (ls *LedgerState) withReusableResolvingTxValidationSession(
 			case err != nil:
 			case mode == txValidationMempoolAdmission:
 				err = eras.ValidateMempoolTx(
+					validationEra,
+					tx,
+					snapshot.referenceSlot,
+					state,
+					pp,
+				)
+			case mode != txValidationApplied && validationBlock == nil:
+				err = eras.RevalidateMempoolTx(
 					validationEra,
 					tx,
 					snapshot.referenceSlot,
@@ -17524,7 +17587,7 @@ func (ls *LedgerState) validateTxCore(
 func (ls *LedgerState) ValidateTx(
 	tx lcommon.Transaction,
 ) error {
-	return ls.validateTxWithOverlay(tx, txValidationMempool, nil, nil, nil)
+	return ls.validateTxWithOverlay(tx, txValidationApplied, nil, nil, nil)
 }
 
 // ValidateTxWithOverlay runs ledger validation with a UTxO overlay from pending
