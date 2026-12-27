@@ -53,7 +53,7 @@ func TestCoreCopyPlanCarriesCoreModeTables(t *testing.T) {
 	for _, table := range copied {
 		key, err := store.primaryKey(ctx, table)
 		require.NoError(t, err)
-		if key == "" {
+		if len(key) == 0 {
 			copiedWhole = append(copiedWhole, table)
 		}
 	}
@@ -72,19 +72,9 @@ func TestCoreCopyPlanCarriesCoreModeTables(t *testing.T) {
 		t.Logf("dropped by foreign keys: %v", droppedByForeignKey)
 		t.Logf("copied whole: %v", copiedWhole)
 	}
-	// A table without a single-column key has no resumable cursor and
-	// is copied in one transaction.
-	require.Equal(t, []string{
-		"account_drep_clear", "account_import_baseline",
-		"account_inactivity_activation", "block_nonce",
-		"drep_expiring_pending_credit",
-		"drep_expiring_power", "drep_pending_credit", "drep_voting_power",
-		"imported_pool_block_count",
-		"pool_current_event", "pool_expiring_stake", "pool_opcert_sequence", "reward_account_output",
-		"reward_account_output_slot",
-		"reward_seed_failure", "reward_stake_dirty",
-		"utxo_collateral_edge", "utxo_reference_edge",
-	}, copiedWhole)
+	// A table with any primary key, composite included, has a resumable
+	// cursor; only a table without one is copied in one transaction.
+	require.Empty(t, copiedWhole)
 }
 
 func TestConsensusCopyCarriesCoreModeState(t *testing.T) {
@@ -155,7 +145,7 @@ func testConsensusCopyCarriesCoreModeState(
 		`INSERT INTO epoch(id,epoch_id,start_slot,era_id,slot_length,length_in_slots) VALUES(1,4,1000,1,1000,432000)`,
 	)
 	require.NoError(t, err)
-	// A table without a single-column key, larger than one batch.
+	// A table with a composite key, larger than one batch.
 	for i := 0; i <= coreCopyBatchRows; i++ {
 		_, err = raw.Exec(
 			source.dialect.Rebind(
@@ -295,4 +285,72 @@ func TestCoreCopyPlanSkipsMigrationLockTable(t *testing.T) {
 	copied, err := store.coreCopyTables(ctx)
 	require.NoError(t, err)
 	require.NotContains(t, copied, migrations.LockTableName)
+}
+
+// TestConsensusCopyResumesCompositeKeyTable proves a table keyed by several
+// columns commits in batches with a cursor, so an interrupted copy resumes
+// after the last committed batch rather than from the first row.
+func TestConsensusCopyResumesCompositeKeyTable(t *testing.T) {
+	t.Parallel()
+	source, _ := newManagementTestStoreWithRawDB(t)
+	dest, target := newManagementTestStoreWithRawDB(t)
+	ctx := t.Context()
+	total := coreCopyBatchRows*2 + 7
+	want := make([]string, 0, total)
+	for i := range total {
+		// Epoch, pool and credential vary so the batch boundary falls
+		// between rows that differ in different key columns.
+		epoch := i % 3
+		pool := []byte{byte(i % 5)}
+		staking := []byte{byte(i >> 8), byte(i)}
+		rewardType := []string{"member", "leader"}[i%2]
+		_, err := source.writeDB.Exec(
+			source.dialect.Rebind(
+				`INSERT INTO reward_account_output(staking_key,pool_key_hash,reward_type,epoch,credential_tag,amount,spendable,captured_slot,boundary_slot) VALUES(?,?,?,?,?,'1',TRUE,1,1)`,
+			),
+			staking, pool, rewardType, epoch, i%2,
+		)
+		require.NoError(t, err)
+		want = append(want, fmt.Sprintf(
+			"%d/%x/%d/%x/%s", epoch, pool, i%2, staking, rewardType,
+		))
+	}
+	slices.Sort(want)
+	injected := errors.New("interrupted after durable batch")
+	err := source.CopyConsensusStateTo(ctx, dest, func(table string) error {
+		if table == "reward_account_output" {
+			return injected
+		}
+		return nil
+	})
+	require.ErrorIs(t, err, injected)
+	var count int
+	require.NoError(t, target.QueryRow(
+		`SELECT count(*) FROM reward_account_output`,
+	).Scan(&count))
+	require.Equal(
+		t, coreCopyBatchRows, count,
+		"an interrupted composite-key copy commits one batch at a time",
+	)
+	require.NoError(t, source.CopyConsensusStateTo(ctx, dest, nil))
+	rows, err := target.Query(
+		`SELECT epoch, pool_key_hash, credential_tag, staking_key, reward_type FROM reward_account_output`,
+	)
+	require.NoError(t, err)
+	defer rows.Close()
+	var got []string
+	for rows.Next() {
+		var (
+			epoch, tag    int
+			pool, staking []byte
+			rewardType    string
+		)
+		require.NoError(t, rows.Scan(&epoch, &pool, &tag, &staking, &rewardType))
+		got = append(got, fmt.Sprintf(
+			"%d/%x/%d/%x/%s", epoch, pool, tag, staking, rewardType,
+		))
+	}
+	require.NoError(t, rows.Err())
+	slices.Sort(got)
+	require.Equal(t, want, got, "resume neither skips nor repeats a row")
 }

@@ -5272,9 +5272,10 @@ between any two leaves a node that starts and continues:
    3. Copy the consensus state into the namespace, table by table, parents
       before the tables whose foreign keys reference them. Each batch of
       500 rows commits with its cursor, so a stop resumes after the last
-      committed batch; a table without a single-column primary key has no
-      cursor and is copied in one transaction, read and written 500 rows at
-      a time. The copy carries every table of the schema except the API-only
+      committed batch, whose cursor is the last primary key, composite
+      keys included; a table without a primary key has no cursor and is
+      copied in one transaction, read and written 500 rows at a time. The
+      copy carries every table of the schema except the API-only
       tables (`address_transaction`, `address_transaction_rebuild_source`,
       `asset_holding`, `asset_identity`, `minted_asset`, `redeemer_data`,
       `redeemer_script`,
