@@ -30,6 +30,10 @@ type utxoSpendRow struct {
 	utxoID      int64
 	spenderTxID sql.NullInt64
 	slot        int64
+	// hash and index name the spent output for the live map; hash is nil
+	// when the writer does not know them.
+	hash  []byte
+	index uint32
 }
 
 // insertUtxoSpends appends spend rows. The primary key is the output's id, so
@@ -57,6 +61,11 @@ func (s *Store) insertUtxoSpends(
 				)
 			}
 			return fmt.Errorf("insert UTxO spends: %w", err)
+		}
+	}
+	for _, row := range rows {
+		if row.hash != nil {
+			s.live.spend(row.hash, row.index)
 		}
 	}
 	return s.removeSpentScriptLocked(ctx, db, rows)
@@ -144,6 +153,8 @@ func (s *Store) persistUtxoSpend(
 		return err
 	}
 	return s.insertUtxoSpends(ctx, db, []utxoSpendRow{{
+		hash:        utxo.TxId,
+		index:       utxo.OutputIdx,
 		utxoID:      id,
 		spenderTxID: nullableUint(utxo.SpentAtTxID),
 		slot:        slot,
@@ -205,6 +216,8 @@ func (s *Store) spendUtxos(
 			continue
 		}
 		rows = append(rows, utxoSpendRow{
+			hash:        ref.Hash,
+			index:       ref.Idx,
 			utxoID:      target.id,
 			spenderTxID: sql.NullInt64{Int64: spenderTxID, Valid: true},
 			slot:        slotValue,
