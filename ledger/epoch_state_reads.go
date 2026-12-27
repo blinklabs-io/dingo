@@ -398,6 +398,10 @@ func applyStagedSnapshotOps(
 // set, so a count taken before the listing and unchanged after the set read
 // shows no apply began in between, and read repeats otherwise. After a few
 // repeats read runs once under the read lock, which no apply can interrupt.
+//
+// This frees the read of the ledger's apply lock only. A store that applies a
+// large batch in chunks keeps its own gate until the last chunk, and the read
+// starts its store transaction behind that gate.
 func (ls *LedgerState) readStableOfApplies(read func() error) error {
 	for range 4 {
 		applies := ls.utxoSetApplies.Load()

@@ -8197,10 +8197,16 @@ listing and the set read; after four repeats it reads under the lock. A
 commit's apply drops its batch only once the set has it, so a listed batch the
 set already holds is applied over its rows again, and snapshot and summary
 rows are puts and deletes by epoch, type or rollback slot, which end in the
-state the last listed change left. The read waits for no apply, such as the
-ratification job's write of the reward stake inputs, unless it exhausts its
-repeats. A total the summary does not answer sums snapshot rows and still reads
-under the lock.
+state the last listed change left. The read does not wait for the ledger's
+apply lock, so it does not wait out the ledger's own work in an apply, such as
+the ratification job's write of the reward stake inputs, unless it exhausts its
+repeats. It still waits for the store: a batch too large for one store
+transaction applies in chunks under the Badger store's gate, held from the
+first chunk to the last, and every store read transaction, these two reads
+included, starts only once the gate is free. So with a chunked store the read
+returns once the chunked apply finishes, and a batch that fits one transaction
+holds no gate. A total the summary does not answer sums snapshot rows and still
+reads under the lock.
 
 Retained for the life of the database: `epoch`, `epoch_summary`,
 `reward_ada_pots`, `reward_snapshot`, `reward_seed_failure`,
