@@ -754,7 +754,8 @@ func (ls *LedgerState) finishRollbackIntent(ctx context.Context) error {
 }
 
 // removeUndeliveredOnDelivery removes intent's undelivered record once both
-// lanes have handed everything published so far to their subscribers. If the
+// lanes have finished delivery attempts for everything published so far,
+// including a subscriber detached after timing out. If the
 // bus stops or the ledger closes first, the record stays for the next start.
 func (ls *LedgerState) removeUndeliveredOnDelivery(
 	intent database.RollbackIntent,

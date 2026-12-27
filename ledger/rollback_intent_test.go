@@ -947,6 +947,9 @@ func TestRollbackResumesAfterAStopBetweenIntentClearAndBodyDeletion(
 	f.requireUndo(t, "live undo")
 	// The stop comes after delivery, so the undelivered record is empty.
 	f.requireUndeliveredCleared(t)
+	// Delivery removes the record before it releases the bodies; wait for
+	// that, or the release deletes the body retained below.
+	f.requireBodiesReleased(t)
 	require.NoError(t, f.db.RetainRolledBackBlock(
 		f.blocks[1].Slot, f.blocks[1].Hash, f.blocks[1].Cbor,
 	))

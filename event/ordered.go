@@ -233,9 +233,11 @@ func (e *EventBus) PublishOrderedNoWait(
 }
 
 // AfterOrdered runs fn on the event type's lane worker once every event the
-// lane accepted before it has been handed to its subscribers. It does not
-// wait. The lane delivers nothing further until fn returns. fn does not run if
-// the EventBus stops first; the false return says it stopped already.
+// lane accepted before it has completed its delivery attempts. A subscriber
+// detached after timing out counts as attempted, so fn is not an
+// acknowledgement from every subscriber. It does not wait. The lane delivers
+// nothing further until fn returns. fn does not run if the EventBus stops
+// first; the false return says it stopped already.
 func (e *EventBus) AfterOrdered(eventType EventType, fn func()) bool {
 	return e.offerOrdered(eventType, orderedItem{after: fn})
 }

@@ -404,7 +404,9 @@ without waiting for lane capacity, so block apply and rollback hold no lock for
 a slow subscriber; the backlog is held in memory and is not bounded. Rollback
 retains a durable intent across state truncation, then keeps the undo payload
 until the lanes hand it to subscribers, so interruption does not silently lose
-it. That payload is size-limited. Recovery may redeliver effects, so consumers
+it. That payload is size-limited: when earlier undelivered records fill the
+aggregate limit, a new rollback is not recorded and relies on live delivery,
+so an interruption before that delivery loses its undo. Recovery may redeliver effects, so consumers
 must account for the stream's recovery contract rather than assume exactly
 once delivery.
 
