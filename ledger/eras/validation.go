@@ -989,6 +989,7 @@ func validatePreAlonzoTx(
 			rule.validationFunc(tx, slot, ls, pp), tx, slot, ls, pp,
 		))
 	}
+	errs = withSkippedMissingWitnesses(errs, tx, slot, ls, pp)
 	errs = append(errs, ValidateTxSize(tx, maxTxSize))
 	errs = append(errs, ValidateTxFee(tx, minFeeA, minFeeB, nil, nil))
 	return errors.Join(errs...)
