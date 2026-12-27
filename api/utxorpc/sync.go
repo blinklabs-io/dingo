@@ -418,23 +418,25 @@ func (s *syncServiceServer) FollowTip(
 			)
 			return s.utxorpc.historyExpiredError(err)
 		}
-		if next != nil && next.Rollback {
-			// A fork switch rewinds the chain to the fork's ancestor before
-			// adding the fork's blocks. The undo reports the chain's tip after
-			// the switch, as the reference node's atomic switch does, not the
-			// ancestor between the two.
-			if err := s.utxorpc.config.LedgerState.AwaitForkSwitchChain(
-				ctx,
-			); err != nil {
-				return err
-			}
-		}
 		if next != nil {
 			// The tip is the primary chain's, the stage the iterator reads:
 			// the ledger tip lags it while blocks are still being applied.
 			// Read once, it both charges this block and is the tip the
 			// response reports, so the two cannot disagree.
-			tip := s.utxorpc.config.LedgerState.PrimaryChainTip()
+			var tip ochainsync.Tip
+			if next.Rollback {
+				// A fork switch rewinds the chain to the fork's ancestor
+				// before adding the fork's blocks. The undo reports the
+				// chain's tip after the switch, as the reference node's
+				// atomic switch does, not the ancestor between the two.
+				tip, err = s.utxorpc.config.LedgerState.
+					ForkSwitchPrimaryChainTip(ctx)
+				if err != nil {
+					return err
+				}
+			} else {
+				tip = s.utxorpc.config.LedgerState.PrimaryChainTip()
+			}
 			// A block behind the tip is replayed history and is charged
 			// against the replay limits; a block at the tip is live
 			// following and is not. Rollbacks are not charged.

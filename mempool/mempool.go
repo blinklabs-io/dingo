@@ -470,12 +470,15 @@ type Mempool struct {
 	journalActive   bool
 	journalOverflow bool
 
-	// syncedTip is the applied tip the pool was last judged against, and
+	// syncedTip is the applied tip the pool was last judged against,
+	// reportedTip the snapshot tip that judgement left readers, and
 	// chainTarget the point of the latest chain update. held is the snapshot
 	// reported while a chain update's confirmations wait for the ledger. All
 	// are guarded by the pool lock; see snapshot.go.
 	syncedTip       ochainsync.Tip
 	haveSyncedTip   bool
+	reportedTip     ochainsync.Tip
+	haveReportedTip bool
 	chainTarget     ocommon.Point
 	haveChainTarget bool
 	held            *heldSnapshot

@@ -74,7 +74,9 @@ func TestForkSwitchShowsReadersOldTipOrNewTip(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), testutil.AsyncWait)
 	defer cancel()
-	require.NoError(t, fixture.ls.AwaitForkSwitchChain(ctx))
+	chainTip, err := fixture.ls.ForkSwitchPrimaryChainTip(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, winning.Hash().Bytes(), chainTip.Point.Hash)
 
 	var stillCurrent bool
 	require.NoError(t, fixture.ls.WithResolvingTxRevalidationSession(ctx, func(
@@ -142,4 +144,36 @@ func TestForkSwitchHoldEndsWhenForkIsNotApplied(t *testing.T) {
 	require.NoError(t, err)
 	view.Close()
 	assert.Equal(t, fixture.ancestorTip.Point.Hash, at.Hash)
+}
+
+// A fork may end at or before the old tip's slot. A publication of the
+// unchanged tip between the hold beginning and the rewind committing then
+// reaches the fork's slot, but must not end the hold: the rewind to the
+// ancestor has yet to happen.
+func TestForkSwitchHoldOutlivesPriorTipPublication(t *testing.T) {
+	t.Parallel()
+
+	fixture := newForkCandidateFixture(t, 432000)
+	fixture.ls.forkSwitchHoldMax = testutil.AsyncWait
+	hold := fixture.ls.beginForkSwitchHold(
+		fixture.ancestorTip.Point.Slot,
+		fixture.currentTip.Point.Slot,
+	)
+	require.NotNil(t, hold)
+	t.Cleanup(func() { fixture.ls.endForkSwitchHold(hold) })
+
+	fixture.ls.Lock()
+	fixture.ls.publishSnapshotsLocked()
+	fixture.ls.Unlock()
+	assert.True(t, fixture.ls.forkSwitchHeld(),
+		"republishing the old tip must not end the hold before the rewind")
+	assert.Equal(t, fixture.currentTip.Point.Hash,
+		fixture.ls.VisibleTip().Point.Hash)
+
+	fixture.ls.forkSwitchRewound(hold)
+	fixture.ls.Lock()
+	fixture.ls.publishSnapshotsLocked()
+	fixture.ls.Unlock()
+	assert.False(t, fixture.ls.forkSwitchHeld(),
+		"a tip at the fork's slot after the rewind must end the hold")
 }

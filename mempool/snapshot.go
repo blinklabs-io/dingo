@@ -151,7 +151,8 @@ func (m *Mempool) orderedTransactionsLocked() []MempoolTransaction {
 
 // snapshotTipLocked returns the tip the reported transactions were judged
 // against. An empty pool holds nothing a tip could contradict, so it reports
-// the ledger's applied tip, as the ledger shows it to readers. The caller must hold the pool lock.
+// the ledger's applied tip, as the ledger shows it to readers. The caller
+// must hold the pool lock.
 func (m *Mempool) snapshotTipLocked() (ochainsync.Tip, bool) {
 	if m.held != nil {
 		return m.held.tip, m.held.haveTip
@@ -259,11 +260,13 @@ func (m *Mempool) noteSyncedTipLocked() bool {
 		return false
 	}
 	// An empty pool's snapshot reads the ledger's live tip, which may have
-	// moved since the pool was last judged, so the recorded tip is the one
-	// a reader may hold.
+	// moved since the pool was last judged, so the tip last reported is the
+	// one a reader may hold. It is not syncedTip: during a fork switch an
+	// empty pool reports the tip from before the switch while it is judged
+	// at the fork's ancestor.
 	before, _ := m.snapshotTipLocked()
-	if m.held == nil && m.haveSyncedTip {
-		before = m.syncedTip
+	if m.held == nil && m.haveReportedTip {
+		before = m.reportedTip
 	}
 	m.syncedTip = provider.Tip()
 	m.haveSyncedTip = true
@@ -274,6 +277,8 @@ func (m *Mempool) noteSyncedTipLocked() bool {
 		released = true
 	}
 	after, _ := m.snapshotTipLocked()
+	m.reportedTip = after
+	m.haveReportedTip = true
 	return released || !samePoint(before.Point, after.Point)
 }
 

@@ -466,6 +466,7 @@ func (ls *LedgerState) finishForkCandidate(candidate *forkCandidate) {
 		)
 		return
 	}
+	ls.forkSwitchRewound(hold)
 	tail, err := ls.installForkCandidate(candidate, &pending)
 	ls.forkSwitchInstalled(hold)
 	if err != nil {

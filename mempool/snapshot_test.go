@@ -385,3 +385,61 @@ func TestSnapshotEmptyPoolReportsVisibleTipDuringForkSwitch(t *testing.T) {
 		require.Equal(t, uint64(101), snapshot.Tip.Point.Slot)
 	})
 }
+
+// A fork switch that ends without applying the fork leaves the ledger at the
+// ancestor. An empty pool reported the old tip throughout the switch while it
+// recorded the ancestor it was judged at, so the end of the switch must still
+// move the snapshot.
+func TestSnapshotEmptyPoolSignalsForkSwitchEndingAtAncestor(t *testing.T) {
+	t.Parallel()
+	forBothPools(t, func(t *testing.T, useDAG bool) {
+		v := &visibleTipLedgerValidator{
+			publishingLedgerValidator: &publishingLedgerValidator{
+				laggingLedgerValidator: newLaggingLedgerValidator(100),
+				settled:                make(chan struct{}),
+			},
+		}
+		cfg := MempoolConfig{
+			Logger:          slog.New(slog.NewJSONHandler(io.Discard, nil)),
+			EventBus:        event.NewEventBus(nil, nil),
+			PromRegistry:    prometheus.NewRegistry(),
+			Validator:       v,
+			MempoolCapacity: 1024 * 1024,
+		}
+		var m *Mempool
+		if useDAG {
+			pool, err := NewDAG(cfg)
+			require.NoError(t, err)
+			m = pool.Mempool
+		} else {
+			var err error
+			m, err = newTestFIFOMempool(cfg)
+			require.NoError(t, err)
+		}
+		t.Cleanup(func() {
+			require.NoError(t, m.Stop(context.Background()))
+			cfg.EventBus.Close()
+		})
+		require.NoError(t, m.Start(context.Background()))
+
+		prior := uint64(100)
+		v.holdVisible(&prior)
+		v.publishBlock(99)
+		testutil.WaitForCondition(t, func() bool {
+			m.RLock()
+			defer m.RUnlock()
+			return m.haveSyncedTip && m.syncedTip.Point.Slot == 99
+		}, testutil.AsyncWait, "the pool must be judged at the ancestor")
+		snapshot, _ := m.SnapshotHashes()
+		require.Equal(t, prior, snapshot.Tip.Point.Slot)
+
+		v.holdVisible(nil)
+		v.publishBlock(99)
+		testutil.RequireReceive(
+			t, snapshot.Changed, testutil.AsyncWait,
+			"the switch ending at the ancestor must move the snapshot",
+		)
+		snapshot, _ = m.SnapshotHashes()
+		require.Equal(t, uint64(99), snapshot.Tip.Point.Slot)
+	})
+}
