@@ -10279,3 +10279,37 @@ func TestHeaderVerificationPendingForDeferredHeader(t *testing.T) {
 	require.True(t, ls.HeaderVerificationPending(point))
 	require.False(t, ls.HeaderVerificationPending(ocommon.NewPoint(10, []byte{2})))
 }
+
+// The in-memory marker is consumed when apply starts verifying, so a header
+// whose check is running or failed is pending only through its durable marker.
+func TestHeaderVerificationPendingTracksDurableMarker(t *testing.T) {
+	t.Parallel()
+
+	tb := createTestBlock(t, [32]byte{56}, 0, tamperNone)
+	ls, db := newEligibilityTestLedger(t, tb.epochNonce)
+	point := ocommon.NewPoint(tb.block.SlotNumber(), tb.block.Hash().Bytes())
+	require.False(t, ls.HeaderVerificationPending(point))
+
+	ls.markDeferredHeaderValidationFrom(point, ouroboros.ConnectionId{})
+	require.NoError(t, ls.persistDeferredHeaderValidation(point))
+	require.True(t, ls.HeaderVerificationPending(point))
+
+	// Apply consumes the in-memory entry before verifying.
+	required, _, err := ls.deferredHeaderValidationRequired(point)
+	require.NoError(t, err)
+	require.True(t, required)
+	require.True(
+		t,
+		ls.HeaderVerificationPending(point),
+		"header being verified, or rejected, must stay pending",
+	)
+
+	require.NoError(t, ls.clearPersistentDeferredHeaderValidation(point, nil))
+	require.False(t, ls.HeaderVerificationPending(point))
+
+	// An unreadable marker fails closed.
+	require.NoError(t, db.SetDeferredHeaderMarkerWithValue(
+		headerValidationPointKey(point), []byte("truejunk"),
+	))
+	require.True(t, ls.HeaderVerificationPending(point))
+}
