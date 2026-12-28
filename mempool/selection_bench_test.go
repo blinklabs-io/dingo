@@ -36,8 +36,8 @@ var (
 func BenchmarkFeeDensityHeapLess(b *testing.B) {
 	h := feeDensityHeap{
 		candidates: []feeDensityCandidate{
-			{fee: big.NewInt(200_000), size: big.NewInt(300)},
-			{fee: big.NewInt(300_000), size: big.NewInt(400)},
+			{fee: big.NewInt(200_000), size: 300},
+			{fee: big.NewInt(300_000), size: 400},
 		},
 		items: []int{0, 1},
 	}

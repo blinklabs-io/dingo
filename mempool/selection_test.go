@@ -235,29 +235,33 @@ func TestFeeDensityHeapComparisonMatchesWideProducts(t *testing.T) {
 	}{
 		{
 			name: "wide products",
-			a:    feeDensityCandidate{fee: max, size: max, index: 0},
-			b:    feeDensityCandidate{fee: nearMax, size: max, index: 1},
+			a:    feeDensityCandidate{fee: max, size: math.MaxUint64, index: 0},
+			b:    feeDensityCandidate{fee: nearMax, size: math.MaxUint64, index: 1},
 		},
 		{
 			name: "equal densities",
-			a:    feeDensityCandidate{fee: big.NewInt(2), size: big.NewInt(4), index: 1},
-			b:    feeDensityCandidate{fee: big.NewInt(1), size: big.NewInt(2), index: 0},
+			a:    feeDensityCandidate{fee: big.NewInt(2), size: 4, index: 1},
+			b:    feeDensityCandidate{fee: big.NewInt(1), size: 2, index: 0},
 		},
 		{
 			name: "fee beyond uint64",
-			a:    feeDensityCandidate{fee: tooWide, size: big.NewInt(2), index: 0},
-			b:    feeDensityCandidate{fee: max, size: big.NewInt(1), index: 1},
+			a:    feeDensityCandidate{fee: tooWide, size: 2, index: 0},
+			b:    feeDensityCandidate{fee: max, size: 1, index: 1},
 		},
 		{
-			name: "size beyond uint64",
-			a:    feeDensityCandidate{fee: big.NewInt(2), size: tooWide, index: 0},
-			b:    feeDensityCandidate{fee: big.NewInt(1), size: big.NewInt(2), index: 1},
+			name: "max uint64 size",
+			a:    feeDensityCandidate{fee: big.NewInt(2), size: math.MaxUint64, index: 0},
+			b:    feeDensityCandidate{fee: big.NewInt(1), size: 2, index: 1},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			left := new(big.Int).Mul(tc.a.fee, tc.b.size)
-			right := new(big.Int).Mul(tc.b.fee, tc.a.size)
+			left := new(big.Int).Mul(
+				tc.a.fee, new(big.Int).SetUint64(tc.b.size),
+			)
+			right := new(big.Int).Mul(
+				tc.b.fee, new(big.Int).SetUint64(tc.a.size),
+			)
 			cmp := left.Cmp(right)
 			want := cmp > 0 || (cmp == 0 && tc.a.index < tc.b.index)
 			h := feeDensityHeap{
