@@ -1986,7 +1986,7 @@ func TestEpochProtocolParams_ByronEpochReportsParamsNotEpoch(t *testing.T) {
 	adapter, store, _ := newDBBackedAdapter(t)
 	insertByronEpoch(t, store, 0)
 
-	info, err := adapter.EpochProtocolParams(0)
+	info, err := adapter.EpochProtocolParams(t.Context(), 0)
 
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrProtocolParamsUnavailable)
@@ -2007,7 +2007,7 @@ func TestEpochProtocolParams_MissingEpochStillNotFound(t *testing.T) {
 
 	adapter, _, _ := newDBBackedAdapter(t)
 
-	_, err := adapter.EpochProtocolParams(999)
+	_, err := adapter.EpochProtocolParams(t.Context(), 999)
 
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrEpochNotFound)
@@ -2034,7 +2034,7 @@ VALUES (?, ?, ?, ?)`,
 	require.NoError(t, err)
 
 	require.NotPanics(t, func() {
-		_, err := adapter.EpochProtocolParams(0)
+		_, err := adapter.EpochProtocolParams(t.Context(), 0)
 		require.Error(t, err)
 		assert.ErrorIs(t, err, ErrProtocolParamsUnavailable)
 	})
