@@ -386,7 +386,9 @@ func (b *rowBatch) flush(
 		}
 		rows := entry.rows
 		if entry.shape.resolveAddress {
-			resolved, err := resolveAddressRows(ctx, db, rows, parameterLimit)
+			resolved, err := resolveAddressRows(
+				ctx, db, s, rows, parameterLimit,
+			)
 			if err != nil {
 				return err
 			}
@@ -396,6 +398,7 @@ func (b *rowBatch) flush(
 			resolved, err := resolveCredentialRows(
 				ctx,
 				db,
+				s,
 				rows,
 				parameterLimit,
 			)

@@ -423,9 +423,7 @@ func (s *Store) copyConsensusTableWhole(
 	); err != nil {
 		return err
 	}
-	if name == "asset_identity" {
-		dst.assetIDs.reset()
-	}
+	dst.resetIDCacheFor(name)
 	batch := make([][]any, 0, coreCopyBatchRows)
 	flush := func() error {
 		err := dst.insertCopyRows(ctx, tx, name, columns, batch)
@@ -583,9 +581,7 @@ func (s *Store) writeCopyBatch(
 			if _, err := tx.ExecContext(ctx, clear); err != nil {
 				return err
 			}
-			if name == "asset_identity" {
-				s.assetIDs.reset()
-			}
+			s.resetIDCacheFor(name)
 		}
 		if err := s.insertCopyRows(ctx, tx, name, columns, batch); err != nil {
 			return err

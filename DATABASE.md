@@ -7704,8 +7704,12 @@ swaps the copy in under the original name with the last batch, after a row
 count reconciliation in the same transaction. `address.id` is a node-local
 surrogate. Dictionary rows are never deleted, by rollback, pruning or the
 cascade from `utxo`; an address with no output is invisible because every read
-drives from `utxo_address`. Writers resolve ids inside the writing transaction
-and keep no id cache, so a rolled back write leaves neither a row nor an id.
+drives from `utxo_address`. Writers resolve ids inside the writing transaction.
+The Store keeps the ids it resolved in a bounded cache (262,144 addresses),
+published only when the transaction commits and dropped on a rollback or a
+rollback to a savepoint, so a rolled back write leaves neither a row nor a
+cached id; see `id_cache.go`. The datum dictionary, whose rows are deleted on
+rollback, is not cached.
 `TestUtxoAddressDictionaryKeepsRowsAndPositions` pins the rebuild and
 `TestOrderedUtxoAddressRowIsWrittenOnce` pins the single write.
 
@@ -7781,8 +7785,12 @@ key would add a lookup to every output written and an implicit index on MySQL.
 `credential.id` and `datum.id` are node-local surrogates. Dictionary rows are
 never deleted, by rollback, pruning or the cascade from `utxo`; a credential
 with no output is invisible because every read drives from `utxo` or
-`address_transaction`. Writers resolve ids inside the writing transaction and
-keep no id cache, so a rolled back write leaves neither a row nor an id.
+`address_transaction`. Writers resolve ids inside the writing transaction. The
+Store keeps the credential ids it resolved in a bounded cache (524,288
+entries), published only when the transaction commits and dropped on a
+rollback or a rollback to a savepoint, so a rolled back write leaves neither a
+row nor a cached id; see `id_cache.go`. `datum` rows are deleted on rollback
+and are not cached.
 `resolveUtxoParams` resolves the ids of every output a statement writes, and
 the address-transaction rows resolve theirs when the row batch flushes.
 

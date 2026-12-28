@@ -42,6 +42,7 @@ func fixtureDictionaryID(
 	ids, err := dict.ensure(
 		context.Background(),
 		newDialectQueryer(store.writeDB, store.dialect.Name()),
+		nil,
 		[][]byte{hash},
 		store.dialect.ParameterLimit(),
 	)

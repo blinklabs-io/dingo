@@ -325,8 +325,12 @@ type Store struct {
 	// sqlOperations and sqlQueryDuration are nil when Config.PromRegistry
 	// was nil; see instrumentedQueryer and metrics.go.
 	plannerStats sqlitePlannerStatsMetrics
-	// assetIDs holds resolved asset_identity ids; see asset_identity_cache.go.
-	assetIDs         *assetIdentityCache
+	// assetIDs holds resolved asset_identity ids; see id_cache.go.
+	assetIDs *idCache[assetIdentityKey]
+	// addressIDs and credentialIDs hold resolved address and credential
+	// dictionary ids; see id_cache.go.
+	addressIDs       *idCache[string]
+	credentialIDs    *idCache[string]
 	sqlOperations    *prometheus.CounterVec
 	sqlQueryDuration *prometheus.HistogramVec
 
@@ -427,7 +431,9 @@ func New(config Config) (*Store, error) {
 		plannerStats: newPlannerStatsMetrics(
 			config.PromRegistry,
 		),
-		assetIDs: newAssetIdentityCache(assetIdentityCacheSize),
+		assetIDs:      newIDCache[assetIdentityKey](assetIdentityCacheSize),
+		addressIDs:    newIDCache[string](addressIDCacheSize),
+		credentialIDs: newIDCache[string](credentialIDCacheSize),
 		sqlOperations: newSQLOperationsCounter(
 			config.PromRegistry,
 		),
@@ -1377,7 +1383,7 @@ func (t *sqlTxn) Commit() error {
 	if err != nil {
 		t.restoreBatches(t.batchBefore)
 	} else if t.owner != nil {
-		t.owner.assetIDs.commit(t.tx)
+		t.owner.commitPendingIDs(t.tx)
 	}
 	for accumulator := range t.batchBefore {
 		accumulator.resetStatement()
@@ -1434,7 +1440,7 @@ func (t *sqlTxn) releaseConnection() {
 	// transaction ever opened.
 	if t.owner != nil {
 		// A transaction that did not commit leaves no resolved id behind.
-		t.owner.assetIDs.discard(t.tx)
+		t.owner.discardPendingIDs(t.tx)
 		t.owner.evictTxStmts(t.tx)
 	}
 	if t.release != nil {
@@ -1490,7 +1496,7 @@ func (t *sqlTxn) execSavepoint(operation, name string) error {
 		t.owner.live.invalidate()
 		// The rollback may have undone identity inserts this transaction
 		// resolved; they are looked up again.
-		t.owner.assetIDs.discard(t.tx)
+		t.owner.discardPendingIDs(t.tx)
 		t.restoreBatches(t.batchSavepoints[name])
 		for i, savepointName := range slices.Backward(t.savepointOrder) {
 			if savepointName == name {
