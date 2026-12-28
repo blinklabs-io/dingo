@@ -5087,6 +5087,9 @@ func (o *Ouroboros) chainsyncClientRollForwardRaw(
 			blockType,
 		)
 	}
+	if blockType == gledger.BlockTypeDijkstra {
+		o.startLeiosForDijkstraPeer(ctx.ConnectionId)
+	}
 	return o.chainsyncClientRollForwardAt(
 		ctx,
 		blockType,
