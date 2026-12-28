@@ -2817,8 +2817,10 @@ output rows in an applied round with `spendable = TRUE`, `guarded = FALSE` and
 database) and the Blockfrost account endpoint report that sum.
 `GetLiveStakeInputsForPools`, DRep voting-power reads and historical stake
 reconstruction join through this table, so the set of applied rounds does not
-consume a growing SQL bind list. Historical reads include only rounds whose
-`boundary_slot` is at or before the requested slot.
+consume a growing SQL bind list. `GetPoolDelegators` and
+`GetDRepDelegatorStakes` add these outputs to `reward_live_stake.total_stake`
+for the credentials of the page they return. Historical reads include only
+rounds whose `boundary_slot` is at or before the requested slot.
 `ClaimPendingRewardCreditsForCredential` (one stake credential's rows) and
 `ClaimUnfoldedRewardCredits` (up to a limit of one round's rows, in natural-key order)
 select a credited round's unfolded rows, with `FOR UPDATE` on PostgreSQL and
@@ -11629,7 +11631,10 @@ as a redeemer argument is never a datum.
 
 `GET /api/v0/addresses/{address}/total` sums every output ever paid to the
 address, spent or not, as `received_sum`, and the spent ones as `sent_sum`,
-keyset-paging `UtxosWithHistory` over the retained spent-output history; its
+keyset-paging `UtxosWithHistory` over the retained spent-output history. The
+sums need only stored amounts and holdings, so the query sets
+`UtxoHistoryQuery.SkipCbor`: output CBOR is read only for an exact address
+while the `utxo_address` backfill is unfinished, to complete the match. Its
 `tx_count` is the `address_transaction` count, restricted for a bare
 credential to its key or script kind as `CountTransactionsByPaymentCred`
 describes. API mode retains spent outputs,

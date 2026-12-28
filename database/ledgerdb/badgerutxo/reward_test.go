@@ -134,6 +134,10 @@ func TestRewardKeysRoundTripAndSeparateCredentials(t *testing.T) {
 	got, err = badgerutxo.DecodeRewardEpochRowKey(badgerutxo.RewardEpochRowKey(ref))
 	require.NoError(t, err)
 	require.Equal(t, ref, got)
+	tag, key, err := badgerutxo.RewardEpochCredential(badgerutxo.RewardEpochRowKey(ref))
+	require.NoError(t, err)
+	require.Equal(t, ref.Tag, tag)
+	require.Equal(t, ref.Key, key)
 
 	longer := ref
 	longer.Key = append(bytes.Clone(ref.Key), 0x99)
@@ -153,6 +157,12 @@ func TestRewardKeysRoundTripAndSeparateCredentials(t *testing.T) {
 	require.Equal(t, []byte{0xa1, 0xa2}, source)
 
 	_, err = badgerutxo.DecodeRewardOutputRowKey([]byte{'O', 0, 28})
+	require.Error(t, err)
+	_, _, err = badgerutxo.RewardEpochCredential([]byte{'F', 0, 0, 0})
+	require.Error(t, err)
+	_, _, err = badgerutxo.RewardEpochCredential(append(
+		badgerutxo.RewardEpochRowKey(ref), 0x99,
+	))
 	require.Error(t, err)
 }
 
