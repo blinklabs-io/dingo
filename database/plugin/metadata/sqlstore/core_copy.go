@@ -336,6 +336,47 @@ func queryStrings(
 	return out, rows.Err()
 }
 
+// compositeKeyColumns is the number of cursor Keys a table keyed by keys
+// carries: none for a single-column key, which the cursor holds in After.
+func compositeKeyColumns(keys []string) int {
+	if len(keys) > 1 {
+		return len(keys)
+	}
+	return 0
+}
+
+// copyKeyBound is the condition selecting the rows whose key sorts after
+// bound. MySQL does not turn a row-value comparison into an index range: it
+// walks the primary key from its first row, so every batch would reread all
+// the rows already copied. It gets the expanded form behind a range on the
+// leading column, which the index serves. Other dialects keep the row value.
+func copyKeyBound(
+	dialect string,
+	quotedKeys []string,
+	bound []any,
+) (string, []any) {
+	if dialect != "mysql" || len(quotedKeys) == 1 {
+		placeholders := strings.TrimSuffix(
+			strings.Repeat("?, ", len(quotedKeys)), ", ",
+		)
+		return "(" + strings.Join(quotedKeys, ", ") + ") > (" +
+			placeholders + ")", bound
+	}
+	var expand func(i int) (string, []any)
+	expand = func(i int) (string, []any) {
+		if i == len(quotedKeys)-1 {
+			return quotedKeys[i] + " > ?", []any{bound[i]}
+		}
+		rest, restArgs := expand(i + 1)
+		return "(" + quotedKeys[i] + " > ? OR (" + quotedKeys[i] +
+				" = ? AND " + rest + "))",
+			append([]any{bound[i], bound[i]}, restArgs...)
+	}
+	expanded, args := expand(0)
+	return quotedKeys[0] + " >= ? AND " + expanded,
+		append([]any{bound[0]}, args...)
+}
+
 func (s *Store) copyConsensusTable(
 	ctx context.Context,
 	dst *Store,
@@ -371,6 +412,13 @@ func (s *Store) copyConsensusTable(
 		}
 		return nil
 	}
+	// A cursor written before the table's key took its present shape (a
+	// single id before a five-column natural key) names no position in
+	// this key. Clear the cursor: the first batch empties the table and the
+	// copy restarts from the first row.
+	if cursor.started() && len(cursor.Keys) != compositeKeyColumns(keys) {
+		cursor = coreCopyCursor{}
+	}
 	sourceTable := s.dialect.QuoteIdentifier(name)
 	for {
 		if err := ctx.Err(); err != nil {
@@ -386,9 +434,6 @@ func (s *Store) copyConsensusTable(
 		if cursor.started() {
 			var bound []any
 			if len(keys) > 1 {
-				if len(cursor.Keys) != len(keys) {
-					return errors.New("invalid migration cursor")
-				}
 				for _, k := range cursor.Keys {
 					value, err := k.bound()
 					if err != nil {
@@ -406,11 +451,11 @@ func (s *Store) copyConsensusTable(
 				}
 				bound = []any{value}
 			}
-			placeholders := strings.TrimSuffix(
-				strings.Repeat("?, ", len(keys)), ", ",
+			clause, clauseArgs := copyKeyBound(
+				s.dialect.Name(), quotedKeys, bound,
 			)
-			query += " WHERE (" + sourceKey + ") > (" + placeholders + ")"
-			args = append(args, bound...)
+			query += " WHERE " + clause
+			args = append(args, clauseArgs...)
 		}
 		query += fmt.Sprintf(
 			" ORDER BY %s LIMIT %d",
