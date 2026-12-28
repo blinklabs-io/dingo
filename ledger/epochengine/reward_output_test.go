@@ -58,8 +58,6 @@ func TestRewardAccountOutputsBatchStorage(t *testing.T) {
 		require.Len(t, output.PoolKeyHash, rewards.CredentialHashSize)
 		require.Equal(t, len(output.PoolKeyHash), cap(output.PoolKeyHash))
 	}
-	got[0].ID = 42
-	require.Zero(t, got[1].ID)
 	got[0].StakingKey[0] = 9
 	got[0].PoolKeyHash[0] = 9
 	require.Equal(t, byte(1), input[0].Credential.Hash[0])

@@ -473,8 +473,7 @@ func (s drepPowerOps) rewardOutputEpochs(
 }
 
 // rewardOutputEpochsAfterSlot lists the distinct epochs of the reward outputs
-// captured after slot. SQLite is told to use the captured-slot index: left to
-// itself it walks the epoch index for the DISTINCT.
+// captured after slot.
 func (s drepPowerOps) rewardOutputEpochsAfterSlot(
 	ctx context.Context,
 	db queryer,
@@ -482,9 +481,9 @@ func (s drepPowerOps) rewardOutputEpochsAfterSlot(
 ) ([]int64, error) {
 	table := "reward_account_output"
 	if s.dialect.Name() == "sqlite" {
-		table += " INDEXED BY idx_reward_account_output_captured_slot"
+		table += rewardOutputByPrimaryKey
 	}
-	return s.rewardOutputEpochs(ctx, db, table, "captured_slot > ?", slot)
+	return s.rewardOutputEpochs(ctx, db, table, rewardOutputsAfterSlot, slot, slot)
 }
 
 // rebuildDRepPendingAll recomputes every epoch.

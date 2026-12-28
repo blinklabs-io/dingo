@@ -17,6 +17,7 @@ package sqlstore
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -75,6 +76,58 @@ type coreCopyCursor struct {
 	After string `json:"after"`
 	Int   bool   `json:"int,omitempty"`
 	Done  bool   `json:"done"`
+	// Keys is the last primary key of a table keyed by several columns, in
+	// key order. After and Int serve a single-column key.
+	Keys []coreCopyKeyValue `json:"keys,omitempty"`
+}
+
+// coreCopyKeyValue is one column of a composite key in a copy cursor. Kind is
+// "i" for an integer, "b" for bytes, "s" for text and "t" for a boolean.
+type coreCopyKeyValue struct {
+	Kind  string `json:"kind"`
+	Value string `json:"value"`
+}
+
+func (c coreCopyCursor) started() bool {
+	return c.After != "" || len(c.Keys) != 0
+}
+
+func (v coreCopyKeyValue) bound() (any, error) {
+	switch v.Kind {
+	case "i":
+		return strconv.ParseInt(v.Value, 10, 64)
+	case "b":
+		return base64.StdEncoding.DecodeString(v.Value)
+	case "s":
+		return v.Value, nil
+	case "t":
+		return strconv.ParseBool(v.Value)
+	}
+	return nil, fmt.Errorf("unknown migration key kind %q", v.Kind)
+}
+
+// newCoreCopyKeyValue encodes one scanned key column. A driver returns text
+// as bytes on some providers, so textual is the column's declared type name.
+func newCoreCopyKeyValue(value any, typeName string) (coreCopyKeyValue, error) {
+	switch v := value.(type) {
+	case int64:
+		return coreCopyKeyValue{"i", strconv.FormatInt(v, 10)}, nil
+	case bool:
+		return coreCopyKeyValue{"t", strconv.FormatBool(v)}, nil
+	case string:
+		return coreCopyKeyValue{"s", v}, nil
+	case []byte:
+		name := strings.ToUpper(typeName)
+		if strings.Contains(name, "TEXT") || strings.Contains(name, "CHAR") {
+			return coreCopyKeyValue{"s", string(v)}, nil
+		}
+		return coreCopyKeyValue{
+			"b", base64.StdEncoding.EncodeToString(v),
+		}, nil
+	}
+	return coreCopyKeyValue{}, fmt.Errorf(
+		"unexpected migration key type %T", value,
+	)
 }
 
 // CopyConsensusStateTo copies the rows a core-mode store reads from this
@@ -240,29 +293,25 @@ pragma_foreign_key_list(m.name) f WHERE m.type = 'table'`
 	return edges, rows.Err()
 }
 
-// primaryKey returns the single column of table's primary key, or "" when the
-// table has none or a composite one.
-func (s *Store) primaryKey(ctx context.Context, table string) (string, error) {
+// primaryKey returns the columns of table's primary key in key order, or none
+// when the table has no primary key.
+func (s *Store) primaryKey(ctx context.Context, table string) ([]string, error) {
 	var query string
 	switch s.dialect.Name() {
 	case "postgres":
 		query = `SELECT a.attname FROM pg_index i
-JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
-WHERE i.indrelid = to_regclass(quote_ident($1)) AND i.indisprimary`
+CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)
+JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+WHERE i.indrelid = to_regclass(quote_ident($1)) AND i.indisprimary
+ORDER BY k.ord`
 	case "mysql":
 		query = `SELECT column_name FROM information_schema.key_column_usage
-WHERE table_schema = DATABASE() AND table_name = ? AND constraint_name = 'PRIMARY'`
+WHERE table_schema = DATABASE() AND table_name = ? AND constraint_name = 'PRIMARY'
+ORDER BY ordinal_position`
 	default:
-		query = `SELECT name FROM pragma_table_info(?) WHERE pk > 0`
+		query = `SELECT name FROM pragma_table_info(?) WHERE pk > 0 ORDER BY pk`
 	}
-	columns, err := queryStrings(ctx, s.writeDB, query, table)
-	if err != nil {
-		return "", err
-	}
-	if len(columns) != 1 {
-		return "", nil
-	}
-	return columns[0], nil
+	return queryStrings(ctx, s.writeDB, query, table)
 }
 
 func queryStrings(
@@ -287,6 +336,47 @@ func queryStrings(
 	return out, rows.Err()
 }
 
+// compositeKeyColumns is the number of cursor Keys a table keyed by keys
+// carries: none for a single-column key, which the cursor holds in After.
+func compositeKeyColumns(keys []string) int {
+	if len(keys) > 1 {
+		return len(keys)
+	}
+	return 0
+}
+
+// copyKeyBound is the condition selecting the rows whose key sorts after
+// bound. MySQL does not turn a row-value comparison into an index range: it
+// walks the primary key from its first row, so every batch would reread all
+// the rows already copied. It gets the expanded form behind a range on the
+// leading column, which the index serves. Other dialects keep the row value.
+func copyKeyBound(
+	dialect string,
+	quotedKeys []string,
+	bound []any,
+) (string, []any) {
+	if dialect != "mysql" || len(quotedKeys) == 1 {
+		placeholders := strings.TrimSuffix(
+			strings.Repeat("?, ", len(quotedKeys)), ", ",
+		)
+		return "(" + strings.Join(quotedKeys, ", ") + ") > (" +
+			placeholders + ")", bound
+	}
+	var expand func(i int) (string, []any)
+	expand = func(i int) (string, []any) {
+		if i == len(quotedKeys)-1 {
+			return quotedKeys[i] + " > ?", []any{bound[i]}
+		}
+		rest, restArgs := expand(i + 1)
+		return "(" + quotedKeys[i] + " > ? OR (" + quotedKeys[i] +
+				" = ? AND " + rest + "))",
+			append([]any{bound[i], bound[i]}, restArgs...)
+	}
+	expanded, args := expand(0)
+	return quotedKeys[0] + " >= ? AND " + expanded,
+		append([]any{bound[0]}, args...)
+}
+
 func (s *Store) copyConsensusTable(
 	ctx context.Context,
 	dst *Store,
@@ -309,11 +399,11 @@ func (s *Store) copyConsensusTable(
 	if cursor.Done {
 		return nil
 	}
-	key, err := dst.primaryKey(ctx, name)
+	keys, err := dst.primaryKey(ctx, name)
 	if err != nil {
 		return fmt.Errorf("read primary key: %w", err)
 	}
-	if key == "" {
+	if len(keys) == 0 {
 		if err := s.copyConsensusTableWhole(ctx, dst, name, marker); err != nil {
 			return err
 		}
@@ -322,6 +412,13 @@ func (s *Store) copyConsensusTable(
 		}
 		return nil
 	}
+	// A cursor written before the table's key took its present shape (a
+	// single id before a five-column natural key) names no position in
+	// this key. Clear the cursor: the first batch empties the table and the
+	// copy restarts from the first row.
+	if cursor.started() && len(cursor.Keys) != compositeKeyColumns(keys) {
+		cursor = coreCopyCursor{}
+	}
 	sourceTable := s.dialect.QuoteIdentifier(name)
 	for {
 		if err := ctx.Err(); err != nil {
@@ -329,30 +426,58 @@ func (s *Store) copyConsensusTable(
 		}
 		query := "SELECT * FROM " + sourceTable
 		var args []any
-		sourceKey := s.dialect.QuoteIdentifier(key)
-		if cursor.After != "" {
-			var bound any = cursor.After
-			if cursor.Int {
-				bound, err = strconv.ParseInt(cursor.After, 10, 64)
-				if err != nil {
-					return fmt.Errorf("invalid migration cursor: %w", err)
+		quotedKeys := make([]string, len(keys))
+		for i, key := range keys {
+			quotedKeys[i] = s.dialect.QuoteIdentifier(key)
+		}
+		sourceKey := strings.Join(quotedKeys, ", ")
+		if cursor.started() {
+			bound := make([]any, 0, len(keys))
+			if len(keys) > 1 {
+				for _, k := range cursor.Keys {
+					value, err := k.bound()
+					if err != nil {
+						return fmt.Errorf("invalid migration cursor: %w", err)
+					}
+					bound = append(bound, value)
 				}
+			} else {
+				var value any = cursor.After
+				if cursor.Int {
+					value, err = strconv.ParseInt(cursor.After, 10, 64)
+					if err != nil {
+						return fmt.Errorf("invalid migration cursor: %w", err)
+					}
+				}
+				bound = []any{value}
 			}
-			query += " WHERE " + sourceKey + " > ?"
-			args = append(args, bound)
+			clause, clauseArgs := copyKeyBound(
+				s.dialect.Name(), quotedKeys, bound,
+			)
+			query += " WHERE " + clause
+			args = append(args, clauseArgs...)
 		}
 		query += fmt.Sprintf(
 			" ORDER BY %s LIMIT %d",
 			sourceKey,
 			coreCopyBatchRows,
 		)
-		columns, batch, err := s.readCopyBatch(ctx, query, args, name, key)
+		columns, batch, err := s.readCopyBatch(ctx, query, args, name, keys)
 		if err != nil {
 			return err
 		}
 		next := cursor
-		if len(batch.rows) != 0 {
-			switch value := batch.lastKey.(type) {
+		if len(batch.rows) != 0 && len(keys) > 1 {
+			next.Keys = next.Keys[:0:0]
+			for i, value := range batch.lastKeys {
+				encoded, err := newCoreCopyKeyValue(value, batch.keyTypes[i])
+				if err != nil {
+					return err
+				}
+				next.Keys = append(next.Keys, encoded)
+			}
+		} else if len(batch.rows) != 0 {
+			switch value := batch.lastKeys[0].(type) {
 			case int64:
 				next.After = strconv.FormatInt(value, 10)
 				next.Int = true
@@ -368,7 +493,7 @@ func (s *Store) copyConsensusTable(
 			}
 		}
 		next.Done = batch.read < coreCopyBatchRows
-		if err := dst.writeCopyBatch(ctx, name, columns, batch.rows, cursor.After == "", next, marker); err != nil {
+		if err := dst.writeCopyBatch(ctx, name, columns, batch.rows, !cursor.started(), next, marker); err != nil {
 			return err
 		}
 		if afterBatch != nil {
@@ -383,7 +508,7 @@ func (s *Store) copyConsensusTable(
 	}
 }
 
-// copyConsensusTableWhole copies a table without a single-column key, which
+// copyConsensusTableWhole copies a table without a primary key, which
 // has no cursor to resume from, in one destination transaction: a stop leaves
 // the table absent rather than partial. The rows are read and written
 // coreCopyBatchRows at a time, so the table is never held in memory.
@@ -491,16 +616,20 @@ func scanCopyRow(rows *sql.Rows, columns int) ([]any, error) {
 }
 
 type copyBatch struct {
-	rows    [][]any
-	read    int
-	lastKey any
+	rows [][]any
+	read int
+	// lastKeys and keyTypes hold the key columns of the last row read, in
+	// key order, with each column's declared type name.
+	lastKeys []any
+	keyTypes []string
 }
 
 func (s *Store) readCopyBatch(
 	ctx context.Context,
 	query string,
 	args []any,
-	name, key string,
+	name string,
+	keys []string,
 ) ([]string, copyBatch, error) {
 	var batch copyBatch
 	rows, err := s.writeDB.QueryContext(ctx, s.dialect.Rebind(query), args...)
@@ -512,17 +641,23 @@ func (s *Store) readCopyBatch(
 	if err != nil {
 		return nil, batch, err
 	}
-	keyIndex, syncKeyIndex := -1, -1
-	for i, column := range columns {
-		if key != "" && column == key {
-			keyIndex = i
+	types, err := rows.ColumnTypes()
+	if err != nil {
+		return nil, batch, err
+	}
+	keyIndexes := make([]int, len(keys))
+	for i, key := range keys {
+		keyIndexes[i] = slices.Index(columns, key)
+		if keyIndexes[i] < 0 {
+			return nil, batch, fmt.Errorf("missing migration key %q", key)
 		}
+		batch.keyTypes = append(batch.keyTypes, types[keyIndexes[i]].DatabaseTypeName())
+	}
+	syncKeyIndex := -1
+	for i, column := range columns {
 		if name == "sync_state" && column == "sync_key" {
 			syncKeyIndex = i
 		}
-	}
-	if key != "" && keyIndex < 0 {
-		return nil, batch, fmt.Errorf("missing migration key %q", key)
 	}
 	for rows.Next() {
 		values, err := scanCopyRow(rows, len(columns))
@@ -530,8 +665,9 @@ func (s *Store) readCopyBatch(
 			return nil, batch, err
 		}
 		batch.read++
-		if keyIndex >= 0 {
-			batch.lastKey = values[keyIndex]
+		batch.lastKeys = batch.lastKeys[:0]
+		for _, index := range keyIndexes {
+			batch.lastKeys = append(batch.lastKeys, values[index])
 		}
 		if syncKeyIndex >= 0 &&
 			strings.HasPrefix(stringValue(values[syncKeyIndex]), coreCopyPrefix) {

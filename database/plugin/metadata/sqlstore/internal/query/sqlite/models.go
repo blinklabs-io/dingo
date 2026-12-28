@@ -442,7 +442,6 @@ type RewardAccountOutput struct {
 	StakingKey    []byte
 	PoolKeyHash   []byte
 	RewardType    string
-	ID            int64
 	Epoch         int64
 	CredentialTag int64
 	Amount        string
@@ -451,6 +450,11 @@ type RewardAccountOutput struct {
 	CapturedSlot  int64
 	BoundarySlot  int64
 	Folded        bool
+}
+
+type RewardAccountOutputSlot struct {
+	CapturedSlot int64
+	Epoch        int64
 }
 
 type RewardAdaPot struct {

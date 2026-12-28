@@ -88,8 +88,7 @@ func TestGetRewardAccountOutputsAfterPagesTheEpoch(t *testing.T) {
 		args := make([]any, strings.Count(statement, "?"))
 		plan := queryPlan(t, store.writeDB, statement, args...)
 		require.Contains(t, plan,
-			"SEARCH reward_account_output USING INDEX "+
-				"idx_reward_account_output_epoch_pool_cred_type",
+			"SEARCH reward_account_output USING PRIMARY KEY",
 			"statement: %s", statement)
 		require.NotContains(t, plan, "TEMP B-TREE", "statement: %s", statement)
 	}
