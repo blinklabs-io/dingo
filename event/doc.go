@@ -58,8 +58,10 @@
 // themselves sequenced: concurrent publishers still race to enqueue,
 // and nothing is promised across different event types.
 //
-// ledger.tx uses PublishOrdered. A subscriber deriving state from it can
-// rely on a block's transactions arriving in index order, and on a
+// ledger.tx, ledger.utxo and ledger.tip use PublishOrderedNoWait, which holds
+// the event behind a full lane instead of making the publisher wait, so the
+// backlog is not bounded by OrderedQueueSize. A subscriber deriving state from
+// ledger.tx can rely on a block's transactions arriving in index order, and on a
 // rollback's undo events (Rollback: true) arriving before any
 // transaction event the ledger emits afterwards. Forward Apply events are
 // registered with the database transaction's AfterCommit hook, so a rollback
@@ -85,7 +87,8 @@
 // The bus does not drop events for a live subscriber. When a subscriber's
 // channel buffer or the shared async queue is full, the publisher waits for
 // capacity rather than discarding the event, so ingestion slows instead of
-// losing work that subscribers derive state from. A subscriber that remains
+// losing work that subscribers derive state from; PublishOrderedNoWait holds it
+// in memory instead. A subscriber that remains
 // full for the delivery timeout is detached by the ordinary subscription
 // policy: events already accepted into its channel retain their order, while
 // the event that cannot be accepted and later events continue only to healthy

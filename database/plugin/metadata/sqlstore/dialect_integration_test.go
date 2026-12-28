@@ -559,9 +559,11 @@ INSERT INTO reward_live_stake (
 		}
 	}
 	require.NoError(t, store.SaveRewardAccountOutputs(outputs, nil))
-	for _, output := range outputs {
-		require.NotZero(t, output.ID)
-	}
+	var saved int
+	require.NoError(t, store.writeDB.QueryRow(
+		`SELECT COUNT(*) FROM reward_account_output`,
+	).Scan(&saved))
+	require.Equal(t, len(outputs), saved)
 
 	// Exercise the shared RETURNING adapter against a reserved table name and
 	// a reserved column name.  MySQL must quote both identifiers even when

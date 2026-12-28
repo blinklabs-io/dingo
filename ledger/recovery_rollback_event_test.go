@@ -149,7 +149,7 @@ func requireRecoveryRollbackEvents(
 		want += len(decoded.Transactions())
 	}
 	require.Positive(t, want)
-	require.True(t, f.bus.FlushOrderedContext(t.Context(), TransactionEventType))
+	requireLaneDelivered(t, f.bus, TransactionEventType)
 
 	got := make([]TransactionEvent, 0, want)
 	for range want {

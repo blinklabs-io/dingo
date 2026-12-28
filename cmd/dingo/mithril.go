@@ -644,6 +644,8 @@ func runMithrilSyncWithRepair(
 		DownloadIdleTimeout:     cfg.Mithril.DownloadIdleTimeout,
 		DownloadMaxIdleRetries:  cfg.Mithril.DownloadMaxIdleRetries,
 		DownloadMaxBytes:        cfg.Mithril.DownloadMaxBytes,
+		WindowChunks:            cfg.Mithril.WindowChunks,
+		DownloadWorkers:         cfg.Mithril.DownloadWorkers,
 		VerifyCertChain:         cfg.Mithril.VerifyCertificates,
 		CleanupAfterLoad:        cfg.Mithril.CleanupAfterLoad,
 		KeepChunks:              !cfg.HistoryExpiry.Enabled,

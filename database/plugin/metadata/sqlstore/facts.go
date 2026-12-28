@@ -216,7 +216,12 @@ func (s *Store) DeleteFactRowsAfter(
 			return fmt.Errorf("delete %s facts: %w", t.Name, err)
 		}
 	}
-	if _, err := db.ExecContext(txCtx, query, args...); err != nil {
+	if t.Name == "reward_account_output" {
+		err = s.deleteRewardAccountOutputsAfterSlot(txCtx, db, sqlSlot)
+	} else {
+		_, err = db.ExecContext(txCtx, query, args...)
+	}
+	if err != nil {
 		return fmt.Errorf("delete %s facts: %w", t.Name, err)
 	}
 	if t.Name == "reward_stake_input" {

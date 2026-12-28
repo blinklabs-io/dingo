@@ -19,6 +19,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"strconv"
 
@@ -37,7 +38,7 @@ var (
 )
 
 // round brings the signer up to date with the aggregator's current epoch: it
-// registers once per epoch and signs the epoch's stake distribution once.
+// registers once per epoch and signs each open round once.
 func (s *Signer) round(ctx context.Context) error {
 	settings, err := s.cfg.Client.GetEpochSettings(ctx)
 	if err != nil {
@@ -62,24 +63,48 @@ func (s *Signer) round(ctx context.Context) error {
 			registerErr = err
 		}
 	}
-	if s.progress.isSigned(epoch) {
+	if s.progress.isIdle(epoch) {
 		return registerErr
+	}
+	entities, entityErr := s.pendingEntities(ctx, epoch)
+	errs := []error{registerErr, entityErr}
+	if len(entities) == 0 {
+		return errors.Join(errs...)
 	}
 	// Only signing depends on the era; registration is the same in every
 	// one, so a status the aggregator cannot serve leaves it unaffected.
 	lagrange, err := s.lagrange(ctx)
 	if err != nil {
-		return errors.Join(registerErr, err)
+		return errors.Join(append(errs, err)...)
 	}
 	s.lagrangeEra.Store(lagrange)
-	done, err := s.signStakeDistribution(ctx, settings)
-	if err != nil {
-		return errors.Join(registerErr, err)
+	session, idle, err := s.signingSession(ctx, settings)
+	if idle {
+		s.progress.markIdle(epoch)
 	}
-	if done {
-		s.progress.markSigned(epoch)
+	if session == nil {
+		return errors.Join(append(errs, err)...)
 	}
-	return registerErr
+	for _, entity := range entities {
+		done, err := s.sign(ctx, session, entity)
+		switch {
+		case errors.Is(err, mithril.ErrBackfillInProgress),
+			errors.Is(err, mithril.ErrSignedDataUnavailable):
+			// Neither is a failed round: the next one tries again.
+			s.cfg.Logger.Info(
+				"mithril signer cannot sign yet",
+				"component", "mithril-signer",
+				"entity_type", entity.kind,
+				"epoch", epoch,
+				"reason", err,
+			)
+		case err != nil:
+			errs = append(errs, fmt.Errorf("sign %s: %w", entity.kind, err))
+		case done:
+			s.progress.markSigned(entity.kind, entity.beacon)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // lagrange reports whether the aggregator runs the Lagrange era, in which
@@ -262,14 +287,27 @@ func (s *Signer) register(ctx context.Context, epoch uint64) error {
 	return nil
 }
 
-// signStakeDistribution signs the Mithril stake distribution of the epoch and
-// submits the signature. It reports whether the epoch needs no further
-// attempt: the signature was accepted, the signer has nothing to sign this
-// epoch, or the aggregator will no longer take it.
-func (s *Signer) signStakeDistribution(
+// signingSession is what every signature of one epoch is made with.
+type signingSession struct {
+	epoch    uint64
+	lagrange bool
+	params   mithril.ProtocolParameters
+	current  *mithril.STMClosedRegistration
+	// currentSnark is nil outside the Lagrange era, and when no current
+	// signer registered a SNARK key.
+	currentSnark *mithril.SnarkClosedRegistration
+	// parts are the message parts every message of the epoch carries.
+	parts      map[string]string
+	hashScheme string
+}
+
+// signingSession closes the epoch's signer registrations. It returns no
+// session while the aggregator's signer sets are unusable, and reports idle
+// when the signer is not registered to sign in this epoch.
+func (s *Signer) signingSession(
 	ctx context.Context,
 	settings *mithril.EpochSettings,
-) (bool, error) {
+) (*signingSession, bool, error) {
 	epoch := settings.Epoch
 	if epoch < 2 || len(settings.CurrentSigners) == 0 ||
 		len(settings.NextSigners) == 0 {
@@ -278,19 +316,19 @@ func (s *Signer) signStakeDistribution(
 			"component", "mithril-signer",
 			"epoch", epoch,
 		)
-		return false, nil
+		return nil, false, nil
 	}
 	lagrange := s.lagrangeEra.Load()
 	params, err := s.cfg.Client.GetProtocolConfiguration(ctx, epoch)
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 	nextParams, err := s.cfg.Client.GetProtocolConfiguration(ctx, epoch+1)
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 	if err := nextParams.ProtocolParameters.Validate(); err != nil {
-		return false, fmt.Errorf("next protocol parameters: %w", err)
+		return nil, false, fmt.Errorf("next protocol parameters: %w", err)
 	}
 	// The SNARK registrations are closed with the parameters of the epoch
 	// they sign in, which set their lottery targets.
@@ -309,7 +347,7 @@ func (s *Signer) signStakeDistribution(
 		currentParams,
 	)
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 	if _, _, ok := current.SignerIndex(s.stmVK.VK); !ok {
 		s.cfg.Logger.Info(
@@ -318,7 +356,7 @@ func (s *Signer) signStakeDistribution(
 			"party_id", s.partyID,
 			"epoch", epoch,
 		)
-		return true, nil
+		return nil, true, nil
 	}
 	next, nextSnark, err := s.closeRegistration(
 		ctx,
@@ -328,49 +366,78 @@ func (s *Signer) signStakeDistribution(
 		nextSnarkParams,
 	)
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 	nextAVK, err := next.AggregateVerificationKey()
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
-	message := mithril.ProtocolMessage{MessageParts: map[string]string{
-		"next_aggregate_verification_key": nextAVK,
-		"next_protocol_parameters":        nextParams.ProtocolParameters.ComputeHash(),
-		"current_epoch":                   strconv.FormatUint(epoch, 10),
-	}}
+	session := &signingSession{
+		epoch:        epoch,
+		lagrange:     lagrange,
+		params:       params.ProtocolParameters,
+		current:      current,
+		currentSnark: currentSnark,
+		parts: map[string]string{
+			"next_aggregate_verification_key": nextAVK,
+			"next_protocol_parameters":        nextParams.ProtocolParameters.ComputeHash(),
+			"current_epoch":                   strconv.FormatUint(epoch, 10),
+		},
+	}
 	if lagrange {
 		// The Lagrange era commits to the SNARK registration as well and
 		// hashes the message with the fixed-layout scheme; without a SNARK
 		// commitment there is no valid message to sign.
 		if nextSnark == nil {
-			return false, errors.New(
+			return nil, false, errors.New(
 				"lagrange era requires a SNARK aggregate verification key, " +
 					"but no next signer registered a SNARK key",
 			)
 		}
-		snarkAVK := nextSnark.AggregateVerificationKey()
-		message.MessageParts[mithril.MessagePartNextSnarkAVK] = snarkAVK
-		message.HashScheme = mithril.HashSchemeRigid
+		session.parts[mithril.MessagePartNextSnarkAVK] = nextSnark.AggregateVerificationKey()
+		session.hashScheme = mithril.HashSchemeRigid
+	}
+	return session, false, nil
+}
+
+// sign signs one entity and submits the signature. It reports whether the
+// entity needs no further attempt: the signature was accepted, the signer won
+// no lottery for it, or the aggregator will no longer take it.
+func (s *Signer) sign(
+	ctx context.Context,
+	session *signingSession,
+	entity signingEntity,
+) (bool, error) {
+	message := mithril.ProtocolMessage{
+		MessageParts: maps.Clone(session.parts),
+		HashScheme:   session.hashScheme,
+	}
+	if entity.parts != nil {
+		parts, err := entity.parts(ctx)
+		if err != nil {
+			return false, err
+		}
+		maps.Copy(message.MessageParts, parts)
 	}
 	signedMessage := message.ComputeHash()
 
 	// The aggregator verifies the signature over the hash's text form.
 	signature, err := s.stmKey.Sign(
 		[]byte(signedMessage),
-		current,
-		params.ProtocolParameters,
+		session.current,
+		session.params,
 	)
 	if err != nil {
 		return false, err
 	}
-	if lagrange && currentSnark != nil && len(signature.Indexes) > 0 {
+	if session.lagrange && session.currentSnark != nil &&
+		len(signature.Indexes) > 0 {
 		key, err := s.snarkSigningKey()
 		if err != nil {
 			return false, err
 		}
 		signature.Snark, err = key.SignSnark(
-			[]byte(signedMessage), currentSnark, params.ProtocolParameters,
+			[]byte(signedMessage), session.currentSnark, session.params,
 		)
 		if err != nil {
 			return false, err
@@ -380,7 +447,8 @@ func (s *Signer) signStakeDistribution(
 		s.cfg.Logger.Info(
 			"mithril signer won no lottery indexes, nothing to submit",
 			"component", "mithril-signer",
-			"epoch", epoch,
+			"entity_type", entity.kind,
+			"epoch", session.epoch,
 		)
 		return true, nil
 	}
@@ -388,7 +456,7 @@ func (s *Signer) signStakeDistribution(
 	err = s.cfg.Client.RegisterSingleSignature(
 		ctx,
 		mithril.SingleSignatureRegistration{
-			EntityType:    mithril.MithrilStakeDistributionEntityType(epoch),
+			EntityType:    entity.entity,
 			PartyID:       s.partyID,
 			Signature:     encodedSignature,
 			Indexes:       signature.Indexes,
@@ -402,7 +470,8 @@ func (s *Signer) signStakeDistribution(
 		s.cfg.Logger.Info(
 			"mithril signer submitted signature",
 			"component", "mithril-signer",
-			"epoch", epoch,
+			"entity_type", entity.kind,
+			"epoch", session.epoch,
 			"indexes", len(signature.Indexes),
 		)
 		return true, nil
@@ -415,7 +484,8 @@ func (s *Signer) signStakeDistribution(
 		s.cfg.Logger.Warn(
 			"mithril signer signature came too late",
 			"component", "mithril-signer",
-			"epoch", epoch,
+			"entity_type", entity.kind,
+			"epoch", session.epoch,
 		)
 		return true, nil
 	default:

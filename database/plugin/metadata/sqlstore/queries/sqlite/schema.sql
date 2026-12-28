@@ -295,7 +295,6 @@ CREATE TABLE reward_account_output (
     staking_key BLOB NOT NULL,
     pool_key_hash BLOB NOT NULL,
     reward_type TEXT NOT NULL,
-    id INTEGER PRIMARY KEY,
     epoch INTEGER NOT NULL,
     credential_tag INTEGER NOT NULL DEFAULT 0,
     amount TEXT NOT NULL,
@@ -304,10 +303,10 @@ CREATE TABLE reward_account_output (
     captured_slot INTEGER NOT NULL,
     boundary_slot INTEGER NOT NULL,
     folded BOOLEAN NOT NULL DEFAULT FALSE,
-    UNIQUE (
+    PRIMARY KEY (
         epoch, pool_key_hash, credential_tag, staking_key, reward_type
     )
-);
+) WITHOUT ROWID;
 
 CREATE TABLE midnight_asset_creates (
     id INTEGER PRIMARY KEY,
@@ -708,3 +707,9 @@ CREATE INDEX IF NOT EXISTS `idx_reward_stake_input_span_last_pool_first`
     ON `reward_stake_input_span`(`last_epoch`,`pool_key_hash`,`first_epoch`);
 CREATE INDEX IF NOT EXISTS `idx_reward_stake_input_span_pool_first_last`
     ON `reward_stake_input_span`(`pool_key_hash`,`first_epoch`,`last_epoch`);
+
+CREATE TABLE `reward_account_output_slot` (
+    `captured_slot` integer NOT NULL,
+    `epoch` integer NOT NULL,
+    PRIMARY KEY (`captured_slot`, `epoch`)
+) WITHOUT ROWID;

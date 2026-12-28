@@ -335,6 +335,7 @@ func (a *NodeAdapter) AddressTotal(
 	query := &models.UtxoHistoryQuery{
 		AddressPatterns: []models.UtxoAddressPattern{pattern},
 		Status:          models.UtxoHistoryStatusAll,
+		SkipCbor:        true,
 	}
 	for {
 		// One row past the budget is enough to know it was exceeded.

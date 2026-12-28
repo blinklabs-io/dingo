@@ -631,7 +631,7 @@ FROM reward_pool_output
 WHERE epoch = ?
 ORDER BY pool_key_hash ASC;
 
--- name: SaveRewardAccountOutput :one
+-- name: SaveRewardAccountOutput :exec
 INSERT INTO reward_account_output (
     staking_key, pool_key_hash, reward_type, epoch, credential_tag,
     amount, spendable, guarded, captured_slot, boundary_slot
@@ -643,11 +643,10 @@ ON CONFLICT (
     spendable = excluded.spendable,
     guarded = excluded.guarded,
     captured_slot = excluded.captured_slot,
-    boundary_slot = excluded.boundary_slot
-RETURNING id;
+    boundary_slot = excluded.boundary_slot;
 
 -- name: GetRewardAccountOutputs :many
-SELECT staking_key, pool_key_hash, reward_type, id, epoch, credential_tag,
+SELECT staking_key, pool_key_hash, reward_type, epoch, credential_tag,
        amount, spendable, guarded, captured_slot, boundary_slot
 FROM reward_account_output
 WHERE epoch = ?
@@ -689,9 +688,6 @@ WHERE captured_slot > ? OR boundary_slot > ?;
 
 -- name: DeleteRewardPoolOutputsAfterSlot :exec
 DELETE FROM reward_pool_output WHERE captured_slot > ?;
-
--- name: DeleteRewardAccountOutputsAfterSlot :exec
-DELETE FROM reward_account_output WHERE captured_slot > ?;
 
 -- name: DeleteRewardStakeInputsBeforeEpoch :exec
 DELETE FROM reward_stake_input WHERE epoch < ?;

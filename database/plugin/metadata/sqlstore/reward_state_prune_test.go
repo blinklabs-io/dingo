@@ -282,14 +282,19 @@ func (c *rewardPruneConn) BeginTx(
 func (c *rewardPruneConn) QueryContext(
 	ctx context.Context, query string, args []driver.NamedValue,
 ) (driver.Rows, error) {
-	for _, table := range []string{"reward_stake_input", "reward_account_output"} {
-		if strings.HasPrefix(query, "SELECT id FROM "+table+"\nWHERE id > ") {
-			if len(args) != 3 {
-				return nil, fmt.Errorf("reward prune SELECT has %d arguments, want 3", len(args))
-			}
-			limit, ok := args[2].Value.(int64)
+	for table, prefix := range map[string]string{
+		"reward_stake_input":    "SELECT id FROM reward_stake_input\nWHERE id > ",
+		"reward_account_output": "\nSELECT epoch, pool_key_hash, credential_tag, staking_key, reward_type\nFROM reward_account_output INDEXED BY sqlite_autoindex_reward_account_output_1",
+	} {
+		if strings.HasPrefix(query, prefix) {
+			// Both end with the batch size: stake inputs as LIMIT, reward
+			// outputs as the OFFSET of the batch's last key.
+			limit, ok := args[len(args)-1].Value.(int64)
 			if !ok {
-				return nil, fmt.Errorf("reward prune LIMIT has type %T, want int64", args[2].Value)
+				return nil, fmt.Errorf("reward prune size has type %T, want int64", args[len(args)-1].Value)
+			}
+			if table == "reward_account_output" {
+				limit++
 			}
 			c.observation.selects++
 			c.batch = &rewardPruneBatch{
@@ -311,7 +316,8 @@ func (c *rewardPruneConn) ExecContext(
 ) (driver.Result, error) {
 	result, err := c.recordingConn.ExecContext(ctx, query, args)
 	if err != nil || c.batch == nil ||
-		!strings.HasPrefix(query, "DELETE FROM "+c.batch.table+" WHERE id IN (") {
+		!(strings.HasPrefix(query, "DELETE FROM reward_stake_input WHERE id IN (") ||
+			strings.HasPrefix(query, "DELETE FROM reward_account_output INDEXED BY sqlite_autoindex_reward_account_output_1 WHERE ")) {
 		return result, err
 	}
 	rows, err := result.RowsAffected()

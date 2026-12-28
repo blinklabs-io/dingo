@@ -42,8 +42,7 @@ type TipEvent struct {
 }
 
 // publishTipEvent publishes a TipEvent on the ordered ledger.tip lane. It
-// must be called after the commit it describes and with no ledger lock held:
-// the ordered lane can wait on a full subscriber.
+// must be called after the commit it describes.
 func (ls *LedgerState) publishTipEvent(
 	ctx context.Context,
 	tip ochainsync.Tip,
@@ -52,12 +51,8 @@ func (ls *LedgerState) publishTipEvent(
 	if ls.config.EventBus == nil {
 		return
 	}
-	publishCtx := ls.publishCtx //nolint:contextcheck // the ledger lifecycle context bounds the publish
-	if publishCtx == nil {
-		publishCtx = ctx
-	}
-	ls.config.EventBus.PublishOrderedContext(
-		publishCtx,
+	ls.publishLedgerEvent(
+		ctx,
 		TipEventType,
 		event.NewEvent(TipEventType, TipEvent{
 			Tip:        tip,

@@ -97,6 +97,17 @@ func newSnapshotFixture(
 	mutate func(*v2FixtureOptions),
 ) snapshotFixture {
 	t.Helper()
+	return newSnapshotFixtureWithUTxOs(t, mutate, singleUTxOMap(t))
+}
+
+// newSnapshotFixtureWithUTxOs is newSnapshotFixture whose ledger state holds
+// utxoMap as its UTxO set.
+func newSnapshotFixtureWithUTxOs(
+	t *testing.T,
+	mutate func(*v2FixtureOptions),
+	utxoMap cbor.RawMessage,
+) snapshotFixture {
+	t.Helper()
 	opts := v2FixtureOptions{
 		immutableFileNumber: 9,
 		validAllImmutables:  true,
@@ -108,7 +119,7 @@ func newSnapshotFixture(
 	chain := readStreamChain(t, opts)
 	ledger := chain.last[opts.immutableFileNumber]
 	opts.ancillaryLedgerState = minimalLedgerStateWithUTxOMap(
-		t, ledger.Slot, ledger.Hash, singleUTxOMap(t),
+		t, ledger.Slot, ledger.Hash, utxoMap,
 	)
 	opts.ancillaryLedgerSlot = ledger.Slot
 	return snapshotFixture{
@@ -181,20 +192,60 @@ func requireEmptyDB(t *testing.T, db *database.Database) {
 	assert.Equal(t, SnapshotStartupFresh, state)
 }
 
+// requestedBeforeChainBytes makes cfg record the immutable files f served
+// before the restore began restoring imported outputs' chain bytes, which
+// reads the files below the cutoff once more, after the ledger import,
+// without storing them.
+func requestedBeforeChainBytes(
+	t *testing.T,
+	cfg *SnapshotConfig,
+	f *v2Fixture,
+) func() []uint64 {
+	t.Helper()
+	var mu sync.Mutex
+	var requested []uint64
+	seen := false
+	next := cfg.OnProgress
+	cfg.OnProgress = func(p SyncProgress) {
+		if next != nil {
+			next(p)
+		}
+		if p.Phase != PhasePostLedger || !p.Active {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if !seen {
+			seen = true
+			requested = f.requestedImmutables()
+		}
+	}
+	return func() []uint64 {
+		t.Helper()
+		mu.Lock()
+		defer mu.Unlock()
+		require.True(t, seen, "the restore never restored chain bytes")
+		require.NotEmpty(t, requested)
+		return requested
+	}
+}
+
 // History expiry keeps the blocks at or above ledger slot minus the stability
 // window. With the ledger state at slot 999 and a window of 150 the cutoff is
 // slot 849, inside file 7 (first block 798, file 8 starts at 898), so the
-// restore probes 9, 8 and 7 and never asks for anything below 7.
+// restore probes 9, 8 and 7 and loads nothing below 7.
 func TestSnapshotBackfillSkipsExpiredHistory(t *testing.T) {
 	t.Parallel()
 	f := newSnapshotFixture(t, nil)
 	db := newSyncModeTestDB(t)
+	cfg := f.config(t, db, 150)
+	loaded := requestedBeforeChainBytes(t, &cfg, f.v2Fixture)
 
-	tip, err := RunSnapshotBackfill(t.Context(), f.config(t, db, 150))
+	tip, err := RunSnapshotBackfill(t.Context(), cfg)
 	require.NoError(t, err)
 	assert.True(t, samePoint(f.ledger, tip), "returned the ledger point")
 
-	requested := f.requestedImmutables()
+	requested := loaded()
 	require.NotEmpty(t, requested)
 	assert.GreaterOrEqual(t, slices.Min(requested), uint64(7),
 		"requested a file wholly below the retention cutoff: %v", requested)
@@ -334,10 +385,12 @@ func TestSnapshotBackfillSkipsEmptyFiles(t *testing.T) {
 		}
 	})
 	db := newSyncModeTestDB(t)
+	cfg := f.config(t, db, 150)
+	loaded := requestedBeforeChainBytes(t, &cfg, f.v2Fixture)
 
-	_, err := RunSnapshotBackfill(t.Context(), f.config(t, db, 150))
+	_, err := RunSnapshotBackfill(t.Context(), cfg)
 	require.NoError(t, err)
-	assert.Equal(t, uint64(7), slices.Min(f.requestedImmutables()))
+	assert.Equal(t, uint64(7), slices.Min(loaded()))
 	var want []uint64
 	for _, p := range f.chain.points {
 		if f.chain.chunkOf(p) >= 7 {
@@ -543,15 +596,16 @@ func TestSnapshotBackfillRepinsBeforeLedgerImport(t *testing.T) {
 
 	b := newLaterSnapshotFixture(t, 11, 0x40)
 	cfg := b.config(t, db, 150)
+	loaded := requestedBeforeChainBytes(t, &cfg, b.v2Fixture)
 	tip, err := RunSnapshotBackfill(t.Context(), cfg)
 	require.NoError(t, err)
 	// Ledger at slot 1199, cutoff 1049: file 9 is the first kept.
 	requireRestoreComplete(t, db, b, tip, 9)
-	assert.GreaterOrEqual(t, slices.Min(b.requestedImmutables()), uint64(9))
+	assert.GreaterOrEqual(t, slices.Min(loaded()), uint64(9))
 }
 
 // A re-pin whose stored blocks lie far below the latest artifact's cutoff,
-// beyond the probe bound, still downloads nothing below that cutoff.
+// beyond the probe bound, still loads nothing below that cutoff.
 func TestSnapshotBackfillRepinFarBelowCutoff(t *testing.T) {
 	t.Parallel()
 	a := newSnapshotFixture(t, nil)
@@ -563,12 +617,15 @@ func TestSnapshotBackfillRepinFarBelowCutoff(t *testing.T) {
 	// state is at slot 1819 and the cutoff at 1669, so file 22 (first
 	// block 1608) is the first kept.
 	c := newChainSnapshotFixture(t, 25, 70, 0x40)
-	tip, err := RunSnapshotBackfill(t.Context(), c.config(t, db, 150))
+	cfg := c.config(t, db, 150)
+	loaded := requestedBeforeChainBytes(t, &cfg, c.v2Fixture)
+	tip, err := RunSnapshotBackfill(t.Context(), cfg)
 	require.NoError(t, err)
 	requireRestoreComplete(t, db, c, tip, 22)
+	requested := loaded()
 	assert.GreaterOrEqual(
-		t, slices.Min(c.requestedImmutables()), uint64(22),
-		"downloaded below the new cutoff: %v", c.requestedImmutables(),
+		t, slices.Min(requested), uint64(22),
+		"downloaded below the new cutoff: %v", requested,
 	)
 }
 

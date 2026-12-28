@@ -186,7 +186,14 @@ view is exact only within the forecast horizon of the intersection, one
 stability window past it, so a fork header beyond the horizon is deferred
 until its intersection advances. Fork candidate validation checks again, at
 the intersection, every non-Byron header whose admission verdict the switch
-keeps.
+keeps, and checks a Byron suffix against the PBFT state at the intersection,
+including the parameters its update state adopted and the Byron-to-Shelley
+transition gate. Both run before the selected chain is rolled back. A peer's
+rollback to an ancestor on the selected chain moves only the peer's cursor: the
+selected chain and the applied ledger change when a fork candidate has
+validated, never on the rollback alone, unless the rollback is deeper than fork resolution can follow
+before the header mismatch limit resyncs the connection, counting the
+mismatches the connection already holds.
 
 The ledger has one serialized block-apply authority. Decode and prefetch work
 may run ahead, but stateful execution observes block order and the effects of
@@ -420,9 +427,14 @@ ledger actually applied. Undo must reach an ordered consumer before later
 forward effects from the replacement branch.
 
 The transaction event lane orders events of that type, but multiple publishing
-goroutines still require serialization before enqueueing. Rollback retains a
-durable intent across state truncation and event publication so interruption
-does not silently lose the undo. Recovery may redeliver effects, so consumers
+goroutines still require serialization before enqueueing. The ledger enqueues
+without waiting for lane capacity, so block apply and rollback hold no lock for
+a slow subscriber; the backlog is held in memory and is not bounded. Rollback
+retains a durable intent across state truncation, then keeps the undo payload
+until the lanes hand it to subscribers, so interruption does not silently lose
+it. That payload is size-limited: when earlier undelivered records fill the
+aggregate limit, a new rollback is not recorded and relies on live delivery,
+so an interruption before that delivery loses its undo. Recovery may redeliver effects, so consumers
 must account for the stream's recovery contract rather than assume exactly
 once delivery.
 
@@ -457,9 +469,18 @@ shared KES state. A remote KES agent moves signing authority behind an
 explicit signing interface without moving block validation out of the node.
 
 A pool's Mithril signer registers an STM key bound to the pool by its KES key
-and signs each epoch's Mithril stake distribution for an aggregator that
-serves the reference Mithril aggregator API; Dingo's own aggregator does not.
-The message it signs commits to the next epoch's signer set, so the signer
+and signs for an aggregator that serves the reference Mithril aggregator API;
+Dingo's own aggregator does not. It signs each epoch's Mithril stake
+distribution and, when the protocol configuration of the previous epoch enables
+them and the node's tip is in the aggregator's epoch, the Cardano stake
+distribution (the mark snapshot that elects the next epoch's leaders), the
+Cardano database (the digests of the completed local ImmutableDB chunks) and
+the Cardano transactions (a Merkle root over per-range transaction roots, kept
+in the block store; see DATABASE.md). A node without the data a root covers skips that
+type, and reading a long chain for the first time is spread over rounds, so the
+other signatures are not delayed. The signer does not sign
+CardanoBlocksTransactions.
+Every message commits to the next epoch's signer set, so the signer
 does not take that set from the aggregator on trust: each signer's key must
 carry its pool's operational certificate and KES signature and a valid proof
 of possession, and each stake must equal the leader-election stake the node's
@@ -633,6 +654,17 @@ bootstrap's vetted directory handle, checked against their certified digests,
 and its tip must match the certified slot and hash, or the bootstrap fails and
 stays resumable. That ledger trusts no snapshot state, so no trust boundary is
 recorded.
+
+An imported ledger state carries each output re-encoded, not as its block
+carries it. Every import, a snapshot restore, a sync bootstrap or catch-up
+and a node's re-import, gives every imported output still live back its
+bytes from its producing block before it completes, and so before the node
+serves the state: from the stored blocks, and for the blocks history expiry
+removed or a restore never stored, from the imported artifact's verified
+immutable files, read once more and not stored. An import that cannot read
+a producing block fails rather than serve its outputs re-encoded. A resumed
+import imports again and restores the bytes again. Outputs no block produced
+keep the re-encoding.
 
 Certified stream catch-up and manual loading reuse the ledger's execution
 engine. External ingest pauses normal application and checks the expected
@@ -825,12 +857,18 @@ The Ogmios transport depends only on provider interfaces. The package
 
 Dingo implements upstream API contracts. Client-facing APIs support anonymous
 requests over plaintext HTTP and retain their wildcard/all-interface binding
-behavior. TLS remains optional. An operator may pin client certificates for
-Bark's database or lifecycle service, which control the node: a service with
-a non-empty fingerprint list then requires mutual TLS with one of those
-certificates, and the Bark listener serves TLS. With no fingerprint set, the
-default, both services accept anonymous callers, as ArchiveService and
-EventService always do.
+behavior. TLS remains optional. An operator may opt Bark's database service,
+lifecycle service, or EventService `Publish`/`PublishBatch` into client
+authorization by listing certificate fingerprints or client common names for
+it. Such a service then requires mutual TLS with a client certificate the
+configured client CA verified, whose fingerprint is listed or whose subject is
+a listed common name alone with explicit client-auth extended key usage; the CA
+by itself never authorizes a caller, and the Bark listener serves TLS. With
+both lists empty, the default, every Bark service accepts anonymous callers. ArchiveService, EventService `Subscribe`,
+`SubscribeWithAck`, `ListEventTypes` and `GetEventSchema`, health and
+reflection stay anonymous even when another service is opted in. Bark's TLS
+key pair and client CA bundle are reloaded when their files change on disk; a
+change that fails to load keeps the previous files in use.
 
 APIs are unrestricted by default: there is no default-on rate limit,
 admission pool, client/stream/session cap, concurrency cap or work budget.

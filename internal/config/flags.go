@@ -242,6 +242,11 @@ var flagSpecs = []flagSpec{
 		"metrics bind address (wildcard exposure requires an explicit override)",
 	),
 	uintFlag("MetricsPort", "metrics-port", "metrics port"),
+	boolFlag(
+		"LeaderScheduleEndpoint",
+		"leader-schedule-endpoint",
+		"serve GET /leader/schedule on the metrics listener; reveals when this producer forges, so keep the listener private",
+	),
 	stringFlag(
 		"DebugBindAddr",
 		"debug-bind-addr",
@@ -578,7 +583,19 @@ var flagSpecs = []flagSpec{
 		"BarkClientCAFilePath",
 		"bark-client-ca-file-path",
 		"",
-		"PEM CA bundle for client certificates of the Bark database and lifecycle services; needed when fingerprints are set",
+		"PEM CA bundle for client certificates of the Bark database, lifecycle and event publish services; needed when fingerprints or client common names are set",
+	),
+	stringFlag(
+		"BarkTlsCertFilePath",
+		"bark-tls-cert-file-path",
+		"",
+		"path to the TLS certificate Bark serves, paired with --bark-tls-key-file-path (defaults to --tls-cert-file-path)",
+	),
+	stringFlag(
+		"BarkTlsKeyFilePath",
+		"bark-tls-key-file-path",
+		"",
+		"path to the TLS private key Bark serves, paired with --bark-tls-cert-file-path (defaults to --tls-key-file-path)",
 	),
 	intFlag(
 		"BarkArchiveMaxConcurrentFetches",
@@ -603,7 +620,12 @@ var flagSpecs = []flagSpec{
 	stringSliceFlag(
 		"BarkOperatorCertificateFingerprints",
 		"bark-operator-certificate-fingerprints",
-		"SHA-256 fingerprints of client certificates allowed to call the Bark database service; empty allows anonymous callers",
+		"SHA-256 fingerprints of client certificates allowed to call the Bark database service; empty with no common names allows anonymous callers",
+	),
+	stringSliceFlag(
+		"BarkOperatorClientCommonNames",
+		"bark-operator-client-common-names",
+		"common names of CN-only client-auth certificates from the client CA allowed to call the Bark database service",
 	),
 	boolFlag(
 		"BarkLifecycleEnabled",
@@ -619,6 +641,16 @@ var flagSpecs = []flagSpec{
 		"BarkEventPublishEnabled",
 		"bark-event-publish-enabled",
 		"let Bark EventService accept Publish and PublishBatch",
+	),
+	stringSliceFlag(
+		"BarkEventPublishOperatorCertificateFingerprints",
+		"bark-event-publish-operator-certificate-fingerprints",
+		"SHA-256 fingerprints of client certificates allowed to call Bark EventService Publish and PublishBatch; empty with no common names allows anonymous callers",
+	),
+	stringSliceFlag(
+		"BarkEventPublishOperatorClientCommonNames",
+		"bark-event-publish-operator-client-common-names",
+		"common names of CN-only client-auth certificates from the client CA allowed to call Bark EventService Publish and PublishBatch",
 	),
 	stringFlag(
 		"BarkEventNodeID",
@@ -644,7 +676,12 @@ var flagSpecs = []flagSpec{
 	stringSliceFlag(
 		"BarkLifecycleOperatorCertificateFingerprints",
 		"bark-lifecycle-operator-certificate-fingerprints",
-		"SHA-256 fingerprints of client certificates allowed to call the Bark lifecycle service; empty allows anonymous callers",
+		"SHA-256 fingerprints of client certificates allowed to call the Bark lifecycle service; empty with no common names allows anonymous callers",
+	),
+	stringSliceFlag(
+		"BarkLifecycleOperatorClientCommonNames",
+		"bark-lifecycle-operator-client-common-names",
+		"common names of CN-only client-auth certificates from the client CA allowed to call the Bark lifecycle service",
 	),
 
 	// History expiry
@@ -1098,6 +1135,12 @@ var flagSpecs = []flagSpec{
 		"shelley-kes-agent-server-spki-sha256",
 		"",
 		"hex SHA-256 of the remote KES agent's TLS server key (SubjectPublicKeyInfo), logged by the agent as server_spki_sha256",
+	),
+	stringFlag(
+		"ShelleyKESAgentCAFile",
+		"shelley-kes-agent-ca-file",
+		"",
+		"path to a PEM CA bundle that verifies the remote KES agent's TLS server certificate in place of the system roots; reloaded when it changes",
 	),
 	boolFlag(
 		"ShelleyKESAgentPlaintext",

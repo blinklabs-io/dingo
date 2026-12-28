@@ -419,7 +419,7 @@ func stakeStateDigest(tb testing.TB, db *sql.DB) string {
 		`SELECT epoch, hex(pool_key_hash), credential_tag, hex(staking_key), reward_type, amount, spendable, guarded, folded, captured_slot, boundary_slot FROM reward_account_output ORDER BY epoch, pool_key_hash, credential_tag, staking_key, reward_type`,
 		`SELECT withdrawal, hex(tx_hash), credential_tag, hex(staking_key), added_slot, amount, coalesce(previous_reward,''), post_snapshot FROM account_reward_delta ORDER BY withdrawal, tx_hash, credential_tag, staking_key, added_slot`,
 		`SELECT hex(staking_key), credential_tag, hex(coalesce(pool_key_hash,x'')), added_slot FROM stake_delegation ORDER BY credential_tag, staking_key, added_slot, hex(coalesce(pool_key_hash,x''))`,
-		`SELECT name, seq FROM sqlite_sequence WHERE name IN ('account', 'reward_live_stake', 'account_reward_delta', 'reward_stake_input', 'reward_account_output') ORDER BY name`,
+		`SELECT name, seq FROM sqlite_sequence WHERE name IN ('account', 'reward_live_stake', 'account_reward_delta', 'reward_stake_input') ORDER BY name`,
 		`SELECT id, hex(staking_key), credential_tag FROM account ORDER BY id`,
 		`SELECT id, hex(staking_key), credential_tag FROM reward_live_stake ORDER BY id`,
 	}

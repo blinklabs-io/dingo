@@ -324,21 +324,23 @@ func decodeChainPoint(
 				"encountered " + jsonKind(raw),
 		)
 	}
+	// Ogmios reads the slot, then the id (parsePoint), so a malformed slot is
+	// reported before a missing id.
 	slotRaw, ok := fields["slot"]
 	if !ok {
 		return ChainPoint{}, paramsRejected(
 			prefix + fmt.Sprintf(notFound, "slot"),
 		)
 	}
+	slot, fault := decodeWord64(slotRaw, slotAt)
+	if fault != nil {
+		return ChainPoint{}, fault
+	}
 	idRaw, ok := fields["id"]
 	if !ok {
 		return ChainPoint{}, paramsRejected(
 			prefix + fmt.Sprintf(notFound, "id"),
 		)
-	}
-	slot, fault := decodeWord64(slotRaw, slotAt)
-	if fault != nil {
-		return ChainPoint{}, fault
 	}
 	var id string
 	if jsonKind(idRaw) != "String" || json.Unmarshal(idRaw, &id) != nil {
