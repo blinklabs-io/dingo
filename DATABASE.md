@@ -2801,8 +2801,10 @@ output rows in an applied round with `spendable = TRUE`, `guarded = FALSE` and
 database) and the Blockfrost account endpoint report that sum.
 `GetLiveStakeInputsForPools`, DRep voting-power reads and historical stake
 reconstruction join through this table, so the set of applied rounds does not
-consume a growing SQL bind list. Historical reads include only rounds whose
-`boundary_slot` is at or before the requested slot.
+consume a growing SQL bind list. `GetPoolDelegators` and
+`GetDRepDelegatorStakes` add these outputs to `reward_live_stake.total_stake`
+for the credentials of the page they return. Historical reads include only
+rounds whose `boundary_slot` is at or before the requested slot.
 `ClaimPendingRewardCreditsForCredential` (one stake credential's rows) and
 `ClaimUnfoldedRewardCredits` (up to a limit of one round's rows, in `id` order)
 select a credited round's unfolded rows, with `FOR UPDATE` on PostgreSQL and

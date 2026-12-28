@@ -37,3 +37,19 @@ func TestMySQLRewardCreditSetMatchesPerAccountPath(t *testing.T) {
 		newIntegrationSQLStore(t, "mysql", dsnB, "mysql", dbB),
 	)
 }
+
+func TestPostgresDelegatorListsIncludeUnfoldedRewardCredits(t *testing.T) {
+	t.Parallel()
+	dsn, schema := newPostgresIntegrationSchema(t)
+	testDelegatorListsIncludeUnfoldedRewardCredits(
+		t, newIntegrationSQLStore(t, "pgx", dsn, "postgres", schema),
+	)
+}
+
+func TestMySQLDelegatorListsIncludeUnfoldedRewardCredits(t *testing.T) {
+	t.Parallel()
+	dsn, database := newMySQLIntegrationDatabase(t)
+	testDelegatorListsIncludeUnfoldedRewardCredits(
+		t, newIntegrationSQLStore(t, "mysql", dsn, "mysql", database),
+	)
+}

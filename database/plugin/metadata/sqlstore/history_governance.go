@@ -565,6 +565,11 @@ func (s *Store) GetDRepDelegatorStakes(
 	txn types.Txn,
 ) ([]models.PoolDelegatorRow, int, error) {
 	ret := []models.PoolDelegatorRow{}
+	txn, end, err := s.readSnapshot(txn)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer end()
 	db, ctx, err := s.readDBFromTxn(txn)
 	if err != nil {
 		return nil, 0, err
@@ -644,6 +649,9 @@ WHERE d.drep_credential_tag = ? AND d.drep_credential = ?
 	}
 	if err := rows.Err(); err != nil {
 		return nil, 0, err
+	}
+	if err := s.addUnfoldedRewardCredits(ctx, db, ret); err != nil {
+		return nil, 0, fmt.Errorf("drep delegators: %w", err)
 	}
 	return ret, total, nil
 }
