@@ -30,6 +30,7 @@ import (
 	"github.com/blinklabs-io/dingo/chainsync"
 	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/event"
+	"github.com/blinklabs-io/dingo/internal/ntnprofile"
 	"github.com/blinklabs-io/dingo/internal/ratewindow"
 	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/mempool"
@@ -614,7 +615,7 @@ type OuroborosConfig struct {
 	EventBus        *event.EventBus
 	ConnManager     *connmanager.ConnectionManager
 	IntersectPoints []ocommon.Point
-	// LegacyNodeToNodeV16 retains the historical five-field proposal for a
+	// LegacyNodeToNodeV16 starts with the historical five-field proposal for a
 	// chain whose exact genesis identity selected that compatibility profile.
 	LegacyNodeToNodeV16 bool
 	// NetworkMagic is the Cardano network identity used by node-to-client
@@ -1303,26 +1304,23 @@ func isTrustedNtCListener(l connmanager.ListenerConfig) bool {
 	return addr.IP.IsLoopback()
 }
 
+func (o *Ouroboros) nodeToNodeProfile() ntnprofile.NodeToNodeProfile {
+	return ntnprofile.NodeToNodeProfile{
+		NetworkMagic: o.nodeToNodeNetworkMagic(),
+		FullDuplex:   true,
+		PeerSharing:  o.config.PeerSharing,
+		LegacyV16:    o.config.LegacyNodeToNodeV16,
+	}
+}
+
 func (o *Ouroboros) legacyNodeToNodeV16Option() ouroboros.ConnectionOptionFunc {
-	magic := o.nodeToNodeNetworkMagic()
-	versions := oprotocol.GetProtocolVersionMap(
-		oprotocol.ProtocolModeNodeToNode,
-		magic,
-		oprotocol.DiffusionModeInitiatorAndResponder,
-		o.config.PeerSharing,
-		false,
-	)
-	sharing := uint(oprotocol.PeerSharingModeNoPeerSharing)
-	if o.config.PeerSharing {
-		sharing = oprotocol.PeerSharingModePeerSharingPublic
-	}
-	versions[16] = oprotocol.VersionDataNtN16andUp{
-		CborNetworkMagic:                       magic,
-		CborInitiatorAndResponderDiffusionMode: oprotocol.DiffusionModeInitiatorAndResponder,
-		CborPeerSharing:                        sharing,
-		CborQuery:                              false,
-	}
-	return ouroboros.WithProtocolVersionMap(versions)
+	return o.nodeToNodeProfile().Option()
+}
+
+func (o *Ouroboros) OutboundConnRetryOpts(
+	err error,
+) []ouroboros.ConnectionOptionFunc {
+	return o.nodeToNodeProfile().RetryOptions(err)
 }
 
 func (o *Ouroboros) ConfigureListeners(

@@ -26,6 +26,8 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/dingo/connmanager"
+	connhandshake "github.com/blinklabs-io/dingo/internal/handshake"
+	"github.com/blinklabs-io/dingo/internal/ntnprofile"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/ledger"
@@ -105,36 +107,33 @@ func NewEraStream(
 	}
 	s.cond = sync.NewCond(&s.mu)
 
-	rawConn, err := net.DialTimeout("tcp", endpoint.Address, 10*time.Second)
-	require.NoError(
-		t, err,
-		"EraStream: dial %s (%s)", endpoint.Name, endpoint.Address,
-	)
-	s.rawTC = rawConn
-
 	chainSyncCfg, err := chainsync.NewConfig(
 		chainsync.WithRollForwardFunc(s.onRollForward),
 		chainsync.WithRollBackwardFunc(s.onRollBackward),
 	)
-	if err != nil {
-		_ = rawConn.Close()
-		t.Fatalf("EraStream: chain-sync configuration failed: %v", err)
-	}
-
-	conn, err := ouroboros.NewConnection(
-		ouroboros.WithConnection(rawConn),
-		ouroboros.WithNetworkMagic(s.networkMagic),
-		ouroboros.WithNodeToNode(true),
-		ouroboros.WithKeepAlive(true),
-		ouroboros.WithChainSyncConfig(chainSyncCfg),
+	require.NoError(t, err)
+	profile := ntnprofile.NodeToNodeProfile{NetworkMagic: s.networkMagic}
+	conn, raw, err := connhandshake.Dial(t.Context(),
+		func(ctx context.Context) (net.Conn, error) {
+			return (&net.Dialer{Timeout: 10 * time.Second}).DialContext(
+				ctx,
+				"tcp",
+				endpoint.Address,
+			)
+		}, []ouroboros.ConnectionOptionFunc{
+			ouroboros.WithNetworkMagic(s.networkMagic),
+			ouroboros.WithNodeToNode(true),
+			ouroboros.WithKeepAlive(true),
+			ouroboros.WithChainSyncConfig(chainSyncCfg),
+		}, profile.RetryOptions,
 	)
-	if err != nil {
-		_ = rawConn.Close()
-		t.Fatalf(
-			"EraStream: ouroboros handshake to %s failed: %v",
-			endpoint.Name, err,
-		)
-	}
+	require.NoError(
+		t,
+		err,
+		"EraStream: ouroboros handshake to %s",
+		endpoint.Name,
+	)
+	s.rawTC = raw
 	s.conn = conn
 
 	if err := conn.ChainSync().Client.Sync(
