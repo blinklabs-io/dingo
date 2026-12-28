@@ -40,6 +40,7 @@ import (
 	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/chainselection"
 	"github.com/blinklabs-io/dingo/chainsync"
+	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/connmanager"
 	nodeconsensus "github.com/blinklabs-io/dingo/consensus"
 	"github.com/blinklabs-io/dingo/database"
@@ -810,6 +811,9 @@ func (n *Node) newOuroborosConfig(
 		EnableLeios:                    true,
 		LeiosFollowsChain:              !leiosUnconditional,
 		LeiosPersistenceRetentionSlots: n.config.leiosPersistenceRetentionSlots,
+		LegacyNodeToNodeV16: cardano.DijkstraLegacyNodeToNodeV16(
+			n.config.cardanoNodeConfig, n.config.network, n.config.networkMagic,
+		),
 		// Bounds how long a LocalStateQuery session holds one ledger snapshot.
 		LocalStateQueryViewMaxLifetime: n.config.LocalStateQueryViewMaxLifetimeDuration(),
 		// Current prototype votes sign their announcing ranking-block hash and
@@ -977,7 +981,9 @@ var _ mempool.ResolvingTxValidationSessionProvider = (*ledger.LedgerState)(nil)
 
 // Revalidation finds that session by interface assertion; without it,
 // revalidation would fall back to the admission session and its rules.
-var _ mempool.ResolvingTxRevalidationSessionProvider = (*ledger.LedgerState)(nil)
+var _ mempool.ResolvingTxRevalidationSessionProvider = (*ledger.LedgerState)(
+	nil,
+)
 
 // The mempool evicts a Leios certifying ranking block's certified closure as
 // confirmed (and restores it on rollback) through the same validator, again
@@ -1007,7 +1013,9 @@ var _ mempool.TxValidationSettledProvider = (*ledger.LedgerState)(nil)
 // the network genesis hash. Every manager the node runs on needs that hash:
 // without it a chain rolled back to origin checks only the block number of its
 // first header, not its previous hash.
-func (n *Node) newChainManager(ctx context.Context) (*chain.ChainManager, error) {
+func (n *Node) newChainManager(
+	ctx context.Context,
+) (*chain.ChainManager, error) {
 	cm, err := chain.NewManager(
 		ctx,
 		n.db,

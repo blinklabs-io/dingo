@@ -195,6 +195,29 @@ func watchSession(
 	stopDialCancel := context.AfterFunc(
 		dialCtx, func() { rawConn.Close() },
 	) //nolint:errcheck
+	chainSyncConfig, configErr := chainsync.NewConfig(
+		chainsync.WithRollForwardFunc(
+			func(
+				_ chainsync.CallbackContext, _ uint, _ any, _ chainsync.Tip,
+			) error {
+				notify()
+				return nil
+			},
+		),
+		chainsync.WithRollBackwardFunc(
+			func(
+				_ chainsync.CallbackContext, _ pcommon.Point, _ chainsync.Tip,
+			) error {
+				notify()
+				return nil
+			},
+		),
+	)
+	if configErr != nil {
+		stopDialCancel()
+		rawConn.Close() //nolint:errcheck
+		return false, fmt.Errorf("create ChainSync config: %w", configErr)
+	}
 	conn, connErr := ouroboros.New(
 		ouroboros.WithConnection(rawConn),
 		ouroboros.WithNetworkMagic(magic),
@@ -208,24 +231,7 @@ func watchSession(
 		// exactly this before the fix). Same trusted-channel rationale as
 		// dial.go's identical option.
 		ouroboros.WithMuxerSegmentReadTimeout(0),
-		ouroboros.WithChainSyncConfig(chainsync.NewConfig(
-			chainsync.WithRollForwardFunc(
-				func(
-					_ chainsync.CallbackContext, _ uint, _ any, _ chainsync.Tip,
-				) error {
-					notify()
-					return nil
-				},
-			),
-			chainsync.WithRollBackwardFunc(
-				func(
-					_ chainsync.CallbackContext, _ pcommon.Point, _ chainsync.Tip,
-				) error {
-					notify()
-					return nil
-				},
-			),
-		)),
+		ouroboros.WithChainSyncConfig(chainSyncConfig),
 	)
 	stopDialCancel()
 	if connErr != nil {

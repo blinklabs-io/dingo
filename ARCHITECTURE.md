@@ -526,10 +526,10 @@ even without Leios content: the certificate flag is false and the announcement
 is null. The exact historical DijkstraNet genesis identities retain Node 11's
 ten-field Praos body through the canonical configuration policy; Musashi keeps
 its twelve-field body. Relaying and storage preserve the original signed bytes.
-This header profile does not select node-to-node handshake compatibility:
-legacy Node 11 DijkstraNet also requires a five-field version-16 proposal,
-whereas native Node 12 requires four. A codec repair validated on Preview
-therefore does not establish compatibility with the historical network.
+Handshake compatibility is selected independently from the exact historical
+genesis identity: legacy Node 11 DijkstraNet requires a five-field version-16
+proposal, whereas native Node 12 requires four. The selection applies to both
+inbound and outbound connections; other chains keep the library defaults.
 
 Announcements, body retrieval, validation, committee voting and certificate
 formation are separate stages. Only an authenticated, validated certified

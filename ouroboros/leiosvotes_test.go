@@ -242,11 +242,12 @@ func TestLeiosVotesServerRequestNextCanceledByProtocolStop(t *testing.T) {
 	o := newOuroboros(OuroborosConfig{EnableLeios: true})
 	started := make(chan struct{})
 	o.leiosVotes = &fakeLeiosVoteHandler{waitStarted: started}
-	serverConfig := oleiosvotes.NewConfig()
-	server := oleiosvotes.NewServer(
+	serverConfig := leiosvotesConfig()
+	server, err := oleiosvotes.NewServer(
 		protocol.ProtocolOptions{},
 		&serverConfig,
 	)
+	require.NoError(t, err)
 	result := make(chan error, 1)
 	go func() {
 		_, err := o.leiosvotesServerRequestNext(

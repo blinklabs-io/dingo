@@ -35,7 +35,6 @@ import (
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	dledger "github.com/blinklabs-io/dingo/ledger"
-
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gconnection "github.com/blinklabs-io/gouroboros/connection"
@@ -46,7 +45,9 @@ import (
 	"github.com/blinklabs-io/gouroboros/protocol"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
+	"github.com/blinklabs-io/gouroboros/protocol/handshake"
 	"github.com/blinklabs-io/gouroboros/protocol/leiosfetch"
+	ouroboros_mock "github.com/blinklabs-io/ouroboros-mock"
 	csmock "github.com/blinklabs-io/ouroboros-mock/chainsync"
 	"github.com/blinklabs-io/ouroboros-mock/consensus"
 	"github.com/blinklabs-io/ouroboros-mock/consensus/format"
@@ -2071,7 +2072,11 @@ func fillLeiosTestCache(
 	t.Helper()
 	tx := testDijkstraTx(t, 0)
 	point, manifest := leiosTestEntry(t, firstSlot, tx, testDijkstraTx(t, 1))
-	backing := make(cbor.RawMessage, len(tx), leiosEndorserBlockCacheMaxEntryBytes)
+	backing := make(
+		cbor.RawMessage,
+		len(tx),
+		leiosEndorserBlockCacheMaxEntryBytes,
+	)
 	copy(backing, tx)
 	entries := (retainedBytes + leiosEndorserBlockCacheMaxEntryBytes - 1) /
 		leiosEndorserBlockCacheMaxEntryBytes
@@ -2108,7 +2113,12 @@ func TestStoreLeiosEndorserBlockRejectsOversizedEntry(t *testing.T) {
 	before, ok := o.lookupLeiosEndorserBlock(point.Slot, point.Hash)
 	require.True(t, ok)
 
-	err := o.storeLeiosEndorserBlock(point, manifest, txs, leiosStoreAuthoritative)
+	err := o.storeLeiosEndorserBlock(
+		point,
+		manifest,
+		txs,
+		leiosStoreAuthoritative,
+	)
 	require.ErrorContains(t, err, "exceeds max")
 	after, ok := o.lookupLeiosEndorserBlock(point.Slot, point.Hash)
 	require.True(t, ok)
@@ -2149,7 +2159,11 @@ func TestLeiosEndorserBlockCacheCountsSparseTransactionStorage(t *testing.T) {
 	o.retainLeiosPartialTxs(point1.Slot, point1.Hash, partial1, nil)
 	first, ok := o.lookupLeiosEndorserBlock(point1.Slot, point1.Hash)
 	require.True(t, ok)
-	require.Equal(t, cap(slices.Clone(blockRaw1))+partialBytes, first.approxBytes())
+	require.Equal(
+		t,
+		cap(slices.Clone(blockRaw1))+partialBytes,
+		first.approxBytes(),
+	)
 
 	// Leave room for the second manifest and its transaction bytes alone.
 	// Retaining the full sparse transaction slice must evict the oldest entry.
@@ -2193,8 +2207,14 @@ func TestLeiosEndorserBlockCacheEvictionOrdersBySeqNotInsertedAt(t *testing.T) {
 		newPoint, manifest, nil, leiosStoreAuthoritative,
 	))
 
-	_, firstStillCached := o.lookupLeiosEndorserBlock(firstPoint.Slot, firstPoint.Hash)
-	_, secondStillCached := o.lookupLeiosEndorserBlock(secondPoint.Slot, secondPoint.Hash)
+	_, firstStillCached := o.lookupLeiosEndorserBlock(
+		firstPoint.Slot,
+		firstPoint.Hash,
+	)
+	_, secondStillCached := o.lookupLeiosEndorserBlock(
+		secondPoint.Slot,
+		secondPoint.Hash,
+	)
 	require.False(t, firstStillCached)
 	require.True(t, secondStillCached)
 }
@@ -2202,7 +2222,13 @@ func TestLeiosEndorserBlockCacheEvictionOrdersBySeqNotInsertedAt(t *testing.T) {
 func TestRetainLeiosPartialTxsRejectsMergeOverEntryByteBudget(t *testing.T) {
 	firstTx := testDijkstraTx(t, 0)
 	secondTx := testDijkstraTx(t, 1)
-	point, manifest := leiosTestEntry(t, 21, firstTx, secondTx, testDijkstraTx(t, 2))
+	point, manifest := leiosTestEntry(
+		t,
+		21,
+		firstTx,
+		secondTx,
+		testDijkstraTx(t, 2),
+	)
 	o := newOuroboros(OuroborosConfig{EnableLeios: true})
 	require.NoError(t, o.storeLeiosEndorserBlock(
 		point, manifest, nil, leiosStoreAuthoritative,
@@ -2210,9 +2236,17 @@ func TestRetainLeiosPartialTxsRejectsMergeOverEntryByteBudget(t *testing.T) {
 
 	// Each body fits by itself. Retaining both backing arrays plus the
 	// manifest and partial-slice headers would exceed the entry budget.
-	first := make(cbor.RawMessage, len(firstTx), leiosEndorserBlockCacheMaxEntryBytes/2)
+	first := make(
+		cbor.RawMessage,
+		len(firstTx),
+		leiosEndorserBlockCacheMaxEntryBytes/2,
+	)
 	copy(first, firstTx)
-	second := make(cbor.RawMessage, len(secondTx), leiosEndorserBlockCacheMaxEntryBytes/2)
+	second := make(
+		cbor.RawMessage,
+		len(secondTx),
+		leiosEndorserBlockCacheMaxEntryBytes/2,
+	)
 	copy(second, secondTx)
 	o.retainLeiosPartialTxs(
 		point.Slot, point.Hash, []cbor.RawMessage{first, nil, nil}, nil,
@@ -2228,7 +2262,11 @@ func TestRetainLeiosPartialTxsRejectsMergeOverEntryByteBudget(t *testing.T) {
 	after, ok := o.lookupLeiosEndorserBlock(point.Slot, point.Hash)
 	require.True(t, ok)
 	require.Same(t, before, after)
-	require.LessOrEqual(t, after.approxBytes(), leiosEndorserBlockCacheMaxEntryBytes)
+	require.LessOrEqual(
+		t,
+		after.approxBytes(),
+		leiosEndorserBlockCacheMaxEntryBytes,
+	)
 }
 
 // leiosTestEntry builds the content-addressed manifest for the supplied
@@ -2247,20 +2285,27 @@ func leiosTestEntry(
 			TransactionSize: uint32(len(tx)),
 		}
 	}
-	manifest, err := lcommon.LeiosEndorserBlock{TransactionReferences: refs}.MarshalCBOR()
+	manifest, err := lcommon.LeiosEndorserBlock{
+		TransactionReferences: refs,
+	}.MarshalCBOR()
 	require.NoError(t, err)
 	point := ocommon.NewPoint(slot, lcommon.Blake2b256Hash(manifest).Bytes())
 	return point, manifest
 }
 
-func leiosOversizedTestEntry(t *testing.T) (ocommon.Point, []byte, []cbor.RawMessage) {
+func leiosOversizedTestEntry(
+	t *testing.T,
+) (ocommon.Point, []byte, []cbor.RawMessage) {
 	t.Helper()
 	// Use a set of decodable historical transactions whose combined bodies
 	// exceed the byte budget. The reload path checks their CBOR structure,
 	// hashes, and sizes. Splitting the data bounds transient decode memory.
 	const payloadSize = 64 << 10
 	metadata := mustCbor(t, map[uint64][]byte{0: make([]byte, payloadSize)})
-	txs := make([]cbor.RawMessage, leiosEndorserBlockCacheMaxEntryBytes/payloadSize+1)
+	txs := make(
+		[]cbor.RawMessage,
+		leiosEndorserBlockCacheMaxEntryBytes/payloadSize+1,
+	)
 	for i := range txs {
 		var components []cbor.RawMessage
 		_, err := cbor.Decode(testDijkstraTxIndex(t, i), &components)
@@ -2308,7 +2353,10 @@ func TestLoadLeiosEBFromDBPrunesAggregateBudgetAfterReload(t *testing.T) {
 	firstTx := testDijkstraTx(t, 3)
 	firstPoint, firstManifest := leiosTestEntry(t, 1, firstTx)
 	require.NoError(t, db.SetLeiosEB(
-		firstPoint.Slot, firstPoint.Hash, firstManifest, []cbor.RawMessage{firstTx},
+		firstPoint.Slot,
+		firstPoint.Hash,
+		firstManifest,
+		[]cbor.RawMessage{firstTx},
 	))
 	oldest, ok := o.lookupLeiosEndorserBlock(firstPoint.Slot, firstPoint.Hash)
 	require.True(t, ok)
@@ -2329,8 +2377,16 @@ func TestLoadLeiosEBFromDBPrunesAggregateBudgetAfterReload(t *testing.T) {
 
 	// Inspect the in-memory cache directly. A lookup of the evicted entry
 	// would load it from the database again.
-	require.NotContains(t, o.leiosEndorserBlocks, leiosBlockKey(firstPoint.Slot, firstPoint.Hash))
-	require.Contains(t, o.leiosEndorserBlocks, leiosBlockKey(lastPoint.Slot, lastPoint.Hash))
+	require.NotContains(
+		t,
+		o.leiosEndorserBlocks,
+		leiosBlockKey(firstPoint.Slot, firstPoint.Hash),
+	)
+	require.Contains(
+		t,
+		o.leiosEndorserBlocks,
+		leiosBlockKey(lastPoint.Slot, lastPoint.Hash),
+	)
 	require.Len(t, o.leiosEndorserBlocks, len(points)+1)
 }
 
@@ -4278,4 +4334,115 @@ func TestConfigureListeners_NormalizesTCPListenAddressToNumeric(t *testing.T) {
 		"the rewritten ListenAddress %q must have a literal IP host",
 		configured[0].ListenAddress,
 	)
+}
+
+func TestLegacyNodeToNodeV16ConnectionProfile(t *testing.T) {
+	t.Parallel()
+	for _, legacy := range []bool{false, true} {
+		for _, sharing := range []bool{false, true} {
+			for _, inbound := range []bool{false, true} {
+				t.Run(
+					fmt.Sprintf(
+						"legacy=%t/sharing=%t/inbound=%t",
+						legacy,
+						sharing,
+						inbound,
+					),
+					func(t *testing.T) {
+						o := newOuroboros(
+							OuroborosConfig{
+								NetworkMagic:        6,
+								LegacyNodeToNodeV16: legacy,
+								PeerSharing:         sharing,
+							},
+						)
+						versions := protocol.GetProtocolVersionMap(
+							protocol.ProtocolModeNodeToNode,
+							6,
+							protocol.DiffusionModeInitiatorAndResponder,
+							sharing,
+							false,
+						)
+						if legacy {
+							data := versions[16]
+							peerSharing := uint(
+								protocol.PeerSharingModeNoPeerSharing,
+							)
+							if sharing {
+								peerSharing = protocol.PeerSharingModePeerSharingPublic
+							}
+							versions[16] = protocol.VersionDataNtN16andUp{
+								CborNetworkMagic: 6, CborInitiatorAndResponderDiffusionMode: data.DiffusionMode(),
+								CborPeerSharing: peerSharing, CborQuery: data.Query(),
+							}
+						}
+						options := o.OutboundConnOpts(t.Context())
+						role := ouroboros_mock.ProtocolRoleClient
+						conversation := []ouroboros_mock.ConversationEntry{
+							ouroboros_mock.ConversationEntryInput{
+								ProtocolId:      handshake.ProtocolId,
+								MsgFromCborFunc: handshake.NewMsgFromCbor,
+								Message: handshake.NewMsgProposeVersions(
+									versions,
+								),
+							},
+							ouroboros_mock.ConversationEntryOutput{
+								ProtocolId: handshake.ProtocolId,
+								IsResponse: true,
+								Messages: []protocol.Message{
+									handshake.NewMsgAcceptVersion(
+										16,
+										versions[16],
+									),
+								},
+							},
+						}
+						if inbound {
+							options = o.ConfigureListeners(t.Context(), []connmanager.ListenerConfig{{}})[0].ConnectionOpts
+							role = ouroboros_mock.ProtocolRoleServer
+							conversation = []ouroboros_mock.ConversationEntry{
+								ouroboros_mock.ConversationEntryOutput{
+									ProtocolId: handshake.ProtocolId,
+									Messages: []protocol.Message{
+										handshake.NewMsgProposeVersions(
+											protocol.ProtocolVersionMap{
+												16: versions[16],
+											},
+										),
+									},
+								},
+								ouroboros_mock.ConversationEntryInput{
+									ProtocolId:      handshake.ProtocolId,
+									IsResponse:      true,
+									MsgFromCborFunc: handshake.NewMsgFromCbor,
+									Message: handshake.NewMsgAcceptVersion(
+										16,
+										versions[16],
+									),
+								},
+							}
+						}
+						raw := ouroboros_mock.NewConnection(role, conversation)
+						options = append(
+							options,
+							ouroboros.WithConnection(raw),
+							ouroboros.WithNodeToNode(true),
+							ouroboros.WithServer(
+								inbound,
+							),
+							ouroboros.WithDelayProtocolStart(true),
+						)
+						connection, err := ouroboros.NewConnection(options...)
+						require.NoError(t, err)
+						t.Cleanup(
+							func() { require.NoError(t, connection.Close(context.Background())) },
+						)
+						version, data := connection.ProtocolVersion()
+						require.EqualValues(t, 16, version)
+						require.Equal(t, versions[16], data)
+					},
+				)
+			}
+		}
+	}
 }

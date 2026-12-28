@@ -1507,6 +1507,10 @@ func evaluateConwayPlutusScript(
 	switch s := plutusScript.(type) {
 	case lcommon.PlutusV3Script:
 		ctx := script.NewScriptContextV3(txInfo, redeemer, purpose)
+		contextData, err := ctx.ToPlutusData()
+		if err != nil {
+			return lcommon.ExUnits{}, nil, localRuleValidationErrorFor(fmt.Errorf("build script context: %w", err))
+		}
 		costModel, err := requiredCostModel(pp.CostModels, 2, "PlutusV3")
 		if err != nil {
 			return lcommon.ExUnits{}, nil, localRuleValidationErrorFor(err)
@@ -1528,7 +1532,7 @@ func evaluateConwayPlutusScript(
 		}
 		usedBudget, logs, err := s.EvaluateContextWithLogs(
 			machineCtx,
-			ctx.ToPlutusData(),
+			contextData,
 			budget,
 			evalContext,
 		)
@@ -1543,7 +1547,7 @@ func evaluateConwayPlutusScript(
 				protocolMajorVersion(pp),
 				plutusLanguageV3,
 				[]byte(s),
-				data.Normalize(ctx.ToPlutusData()),
+				data.Normalize(contextData),
 				budget,
 				costModel,
 			), nil
@@ -1551,6 +1555,10 @@ func evaluateConwayPlutusScript(
 		return usedBudget, nil, nil
 	case lcommon.PlutusV2Script:
 		ctx := script.NewScriptContextV1V2(txInfo, purpose)
+		contextData, err := ctx.ToPlutusData()
+		if err != nil {
+			return lcommon.ExUnits{}, nil, localRuleValidationErrorFor(fmt.Errorf("build script context: %w", err))
+		}
 		costModel, err := requiredCostModel(pp.CostModels, 1, "PlutusV2")
 		if err != nil {
 			return lcommon.ExUnits{}, nil, localRuleValidationErrorFor(err)
@@ -1574,7 +1582,7 @@ func evaluateConwayPlutusScript(
 			machineCtx,
 			datum,
 			redeemer.Data,
-			ctx.ToPlutusData(),
+			contextData,
 			budget,
 			evalContext,
 		)
@@ -1589,7 +1597,7 @@ func evaluateConwayPlutusScript(
 				protocolMajorVersion(pp),
 				plutusLanguageV2,
 				[]byte(s),
-				legacyPlutusArguments(datum, redeemer.Data, ctx.ToPlutusData()),
+				legacyPlutusArguments(datum, redeemer.Data, contextData),
 				budget,
 				costModel,
 			), nil
@@ -1597,6 +1605,10 @@ func evaluateConwayPlutusScript(
 		return usedBudget, nil, nil
 	case lcommon.PlutusV1Script:
 		ctx := script.NewScriptContextV1V2(txInfo, purpose)
+		contextData, err := ctx.ToPlutusData()
+		if err != nil {
+			return lcommon.ExUnits{}, nil, localRuleValidationErrorFor(fmt.Errorf("build script context: %w", err))
+		}
 		costModel, err := requiredCostModel(pp.CostModels, 0, "PlutusV1")
 		if err != nil {
 			return lcommon.ExUnits{}, nil, localRuleValidationErrorFor(err)
@@ -1620,7 +1632,7 @@ func evaluateConwayPlutusScript(
 			machineCtx,
 			datum,
 			redeemer.Data,
-			ctx.ToPlutusData(),
+			contextData,
 			budget,
 			evalContext,
 		)
@@ -1635,7 +1647,7 @@ func evaluateConwayPlutusScript(
 				protocolMajorVersion(pp),
 				plutusLanguageV1,
 				[]byte(s),
-				legacyPlutusArguments(datum, redeemer.Data, ctx.ToPlutusData()),
+				legacyPlutusArguments(datum, redeemer.Data, contextData),
 				budget,
 				costModel,
 			), nil

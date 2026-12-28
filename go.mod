@@ -21,9 +21,9 @@ require (
 	github.com/blinklabs-io/bursa v0.32.0
 	github.com/blinklabs-io/dingo/sdk v0.1.0
 	github.com/blinklabs-io/go-scls v0.2.0
-	github.com/blinklabs-io/gouroboros v0.229.0
-	github.com/blinklabs-io/ouroboros-mock v0.22.1
-	github.com/blinklabs-io/plutigo v0.13.5
+	github.com/blinklabs-io/gouroboros v0.233.1
+	github.com/blinklabs-io/ouroboros-mock v0.23.0
+	github.com/blinklabs-io/plutigo v0.13.6
 	github.com/blockfrost/blockfrost-go v0.5.0
 	github.com/btcsuite/btcd/btcutil v1.2.0
 	github.com/consensys/gnark-crypto v0.22.0
@@ -47,7 +47,7 @@ require (
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/pflag v1.1.0
 	github.com/stretchr/testify v1.12.1
-	github.com/utxorpc/go-codegen v0.19.2
+	github.com/utxorpc/go-codegen v0.20.0-dev.1
 	go.opentelemetry.io/contrib/bridges/otelslog v0.21.0
 	go.opentelemetry.io/contrib/bridges/prometheus v0.72.0
 	go.opentelemetry.io/contrib/exporters/autoexport v0.72.0

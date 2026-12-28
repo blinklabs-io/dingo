@@ -141,9 +141,12 @@ func TestChainsyncDeferredPublicationWaitPreservesPendingWork(t *testing.T) {
 			}
 			switch name {
 			case "queued-header":
-				require.NoError(t, c.AddBlockHeader(t.Context(), &testBlockHeader{
-					hash: pending, prevHash: applied, slotNumber: 200, blockNumber: 2,
-				}))
+				require.NoError(
+					t,
+					c.AddBlockHeader(t.Context(), &testBlockHeader{
+						hash: pending, prevHash: applied, slotNumber: 200, blockNumber: 2,
+					}),
+				)
 			case "unapplied-block":
 				appendTestChainTip(t, c, testChainTip(200, 2, pending))
 			}
@@ -783,18 +786,27 @@ func TestChainsyncDeferredVerificationEndsOnRealTransportClose(t *testing.T) {
 	require.NoError(t, err)
 	block := blocks[0]
 	require.NotEmpty(t, block.Cbor())
-	tip := ochainsync.Tip{Point: ocommon.NewPoint(block.SlotNumber(), block.Hash().Bytes()), BlockNumber: block.BlockNumber()}
+	tip := ochainsync.Tip{
+		Point:       ocommon.NewPoint(block.SlotNumber(), block.Hash().Bytes()),
+		BlockNumber: block.BlockNumber(),
+	}
 	serverPipe, clientPipe := net.Pipe()
 	t.Cleanup(func() { _ = serverPipe.Close(); _ = clientPipe.Close() })
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
-	serverConfig := ochainsync.NewConfig(
-		ochainsync.WithFindIntersectFunc(func(ochainsync.CallbackContext, []ocommon.Point) (ocommon.Point, ochainsync.Tip, error) {
-			return ocommon.NewPointOrigin(), tip, nil
-		},
+	serverConfig := chainsyncConfig(
+		ochainsync.WithFindIntersectFunc(
+			func(ochainsync.CallbackContext, []ocommon.Point) (ocommon.Point, ochainsync.Tip, error) {
+				return ocommon.NewPointOrigin(), tip, nil
+			},
 		),
-		ochainsync.WithRequestNextFunc(func(cb ochainsync.CallbackContext) error {
-			return cb.Server.RollForward(gledger.BlockTypeBabbage, block.Cbor(), tip)
-		},
+		ochainsync.WithRequestNextFunc(
+			func(cb ochainsync.CallbackContext) error {
+				return cb.Server.RollForward(
+					gledger.BlockTypeBabbage,
+					block.Cbor(),
+					tip,
+				)
+			},
 		),
 	)
 	type serverResult struct {
@@ -803,20 +815,43 @@ func TestChainsyncDeferredVerificationEndsOnRealTransportClose(t *testing.T) {
 	}
 	serverReady := make(chan serverResult, 1)
 	go func() {
-		c, err := ouroboros.New(ouroboros.WithConnection(serverPipe), ouroboros.WithServer(true), ouroboros.WithNodeToNode(true), ouroboros.WithNetworkMagic(42), ouroboros.WithDelayProtocolStart(true), ouroboros.WithLogger(logger), ouroboros.WithChainSyncConfig(serverConfig))
+		c, err := ouroboros.New(
+			ouroboros.WithConnection(serverPipe),
+			ouroboros.WithServer(true),
+			ouroboros.WithNodeToNode(true),
+			ouroboros.WithNetworkMagic(42),
+			ouroboros.WithDelayProtocolStart(true),
+			ouroboros.WithLogger(logger),
+			ouroboros.WithChainSyncConfig(serverConfig),
+		)
 		serverReady <- serverResult{c, err}
 	}()
-	clientConfig := ochainsync.NewConfig(ochainsync.WithPipelineLimit(1), ochainsync.WithRollForwardFunc(func(cb ochainsync.CallbackContext, typ uint, v any, tip ochainsync.Tip) error {
-		err := f.o.chainsyncClientRollForward(cb, typ, v, tip)
-		// Observe the first callback without blocking any subsequent delivery.
-		signalReturned.Do(func() { close(returned) })
-		return err
-	},
-	),
+	clientConfig := chainsyncConfig(
+		ochainsync.WithPipelineLimit(1),
+		ochainsync.WithRollForwardFunc(
+			func(cb ochainsync.CallbackContext, typ uint, v any, tip ochainsync.Tip) error {
+				err := f.o.chainsyncClientRollForward(cb, typ, v, tip)
+				// Observe the first callback without blocking any subsequent delivery.
+				signalReturned.Do(func() { close(returned) })
+				return err
+			},
+		),
 	)
-	client, err := ouroboros.New(ouroboros.WithConnection(clientPipe), ouroboros.WithNodeToNode(true), ouroboros.WithNetworkMagic(42), ouroboros.WithDelayProtocolStart(true), ouroboros.WithLogger(logger), ouroboros.WithChainSyncConfig(clientConfig))
+	client, err := ouroboros.New(
+		ouroboros.WithConnection(clientPipe),
+		ouroboros.WithNodeToNode(true),
+		ouroboros.WithNetworkMagic(42),
+		ouroboros.WithDelayProtocolStart(true),
+		ouroboros.WithLogger(logger),
+		ouroboros.WithChainSyncConfig(clientConfig),
+	)
 	require.NoError(t, err)
-	server := testutil.RequireReceive(t, serverReady, 5*time.Second, "server handshake")
+	server := testutil.RequireReceive(
+		t,
+		serverReady,
+		5*time.Second,
+		"server handshake",
+	)
 	require.NoError(t, server.err)
 	// Close joins the protocol callbacks, so bound it: a callback that never
 	// returns fails the test instead of stalling the package.
@@ -829,7 +864,10 @@ func TestChainsyncDeferredVerificationEndsOnRealTransportClose(t *testing.T) {
 		cleanupRelease.Store(true)
 		settle.publish()
 		for _, c := range []*ouroboros.Connection{client, server.conn} {
-			if err := closeBounded(c); errors.Is(err, context.DeadlineExceeded) {
+			if err := closeBounded(c); errors.Is(
+				err,
+				context.DeadlineExceeded,
+			) {
 				t.Errorf("connection close did not finish: %v", err)
 			}
 		}
@@ -846,10 +884,34 @@ func TestChainsyncDeferredVerificationEndsOnRealTransportClose(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("wire-delivered header never entered deferred verification")
 	}
-	testutil.RequireNoReceive(t, returned, 100*time.Millisecond, "callback must really be parked before disconnect")
+	testutil.RequireNoReceive(
+		t,
+		returned,
+		100*time.Millisecond,
+		"callback must really be parked before disconnect",
+	)
 	closed := make(chan error, 1)
 	go func() { closed <- closeBounded(client) }()
-	testutil.RequireReceive(t, returned, 5*time.Second, "connection shutdown must release verification before protocol completion")
-	require.NoError(t, testutil.RequireReceive(t, closed, 10*time.Second, "connection close must join the protocol callback"), "connection close must join the protocol callback")
-	testutil.RequireNoReceive(t, ledgerCh, 100*time.Millisecond, "a disconnected unverified header must not reach the ledger")
+	testutil.RequireReceive(
+		t,
+		returned,
+		5*time.Second,
+		"connection shutdown must release verification before protocol completion",
+	)
+	require.NoError(
+		t,
+		testutil.RequireReceive(
+			t,
+			closed,
+			10*time.Second,
+			"connection close must join the protocol callback",
+		),
+		"connection close must join the protocol callback",
+	)
+	testutil.RequireNoReceive(
+		t,
+		ledgerCh,
+		100*time.Millisecond,
+		"a disconnected unverified header must not reach the ledger",
+	)
 }

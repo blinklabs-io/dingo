@@ -20,10 +20,11 @@ import (
 )
 
 type dijkstraProtocolPolicy struct {
-	proofDomain       lcommon.DijkstraBlsProofDomain
-	keyEncoding       lcommon.DijkstraBlsKeyEncoding
-	headerHash        lcommon.DijkstraHeaderHashEncoding
-	legacyPraosHeader bool
+	proofDomain         lcommon.DijkstraBlsProofDomain
+	keyEncoding         lcommon.DijkstraBlsKeyEncoding
+	headerHash          lcommon.DijkstraHeaderHashEncoding
+	legacyPraosHeader   bool
+	legacyNodeToNodeV16 bool
 }
 
 // DijkstraPoolBlsProofDomain selects the proof domain for the configured
@@ -69,6 +70,17 @@ func DijkstraLegacyPraosHeader(
 	return dijkstraProtocolPolicyFor(c, network, magic).legacyPraosHeader
 }
 
+// DijkstraLegacyNodeToNodeV16 selects the five-field version-16 proposal only
+// for exact historical DijkstraNet genesis identities. Current chains keep the
+// reference four-field proposal independently of their block-header encoding.
+func DijkstraLegacyNodeToNodeV16(
+	c *CardanoNodeConfig,
+	network string,
+	magic uint32,
+) bool {
+	return dijkstraProtocolPolicyFor(c, network, magic).legacyNodeToNodeV16
+}
+
 func dijkstraProtocolPolicyFor(
 	c *CardanoNodeConfig,
 	network string,
@@ -112,10 +124,11 @@ func dijkstraProtocolPolicyFor(
 			"ad58e282eff1f48c241faf6319f88ed54843821627a6be69470f05d7904e4601",
 		)) {
 		return dijkstraProtocolPolicy{
-			proofDomain:       lcommon.DijkstraBlsProofDomainLegacySig,
-			legacyPraosHeader: true,
-			keyEncoding:       lcommon.DijkstraBlsKeyEncodingCompressed,
-			headerHash:        lcommon.DijkstraHeaderHashFullCbor,
+			proofDomain:         lcommon.DijkstraBlsProofDomainLegacySig,
+			legacyPraosHeader:   true,
+			legacyNodeToNodeV16: true,
+			keyEncoding:         lcommon.DijkstraBlsKeyEncodingCompressed,
+			headerHash:          lcommon.DijkstraHeaderHashFullCbor,
 		}
 	}
 	musashi := ouroboros.NetworkCardanoMusashi

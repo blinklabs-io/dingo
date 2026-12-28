@@ -155,8 +155,10 @@ func TestValidateDelegationConwayBootstrapAware_UnregisteredDRep(t *testing.T) {
 		0x2f, 0x93, 0xc2, 0x69, 0x86, 0xec, 0xaa, 0x79,
 	}
 	stakeCred := lcommon.Credential{
-		CredType:   lcommon.CredentialTypeAddrKeyHash,
-		Credential: lcommon.NewBlake2b224([]byte("some-registered-stake-key-hash")),
+		CredType: lcommon.CredentialTypeAddrKeyHash,
+		Credential: lcommon.NewBlake2b224(
+			[]byte("some-registered-stake-key-hash"),
+		),
 	}
 	cert := &lcommon.VoteDelegationCertificate{
 		CertType:        9,
@@ -169,70 +171,99 @@ func TestValidateDelegationConwayBootstrapAware_UnregisteredDRep(t *testing.T) {
 	tx := &voteDelegationTx{certs: []lcommon.Certificate{cert}}
 	ls := &stakeRegisteredLedgerState{mockLedgerState: newMockLedgerState()}
 
-	t.Run("PV9 bootstrap phase accepts delegation to a not-yet-registered DRep", func(t *testing.T) {
-		err := validateDelegationConwayBootstrapAware(
-			tx, 55847379, ls, mkConwayPpMajor(lcommon.ProtocolVersionConway),
-		)
-		require.NoError(
-			t,
-			err,
-			"PV9 must accept a vote delegation to an unregistered DRep, matching "+
-				"cardano-ledger's checkDRepRegistered, which is skipped "+
-				"`unless (hardforkConwayBootstrapPhase ...)`",
-		)
-	})
+	t.Run(
+		"PV9 bootstrap phase accepts delegation to a not-yet-registered DRep",
+		func(t *testing.T) {
+			err := validateDelegationConwayBootstrapAware(
+				tx,
+				55847379,
+				ls,
+				mkConwayPpMajor(lcommon.ProtocolVersionConway),
+			)
+			require.NoError(
+				t,
+				err,
+				"PV9 must accept a vote delegation to an unregistered DRep, matching "+
+					"cardano-ledger's checkDRepRegistered, which is skipped "+
+					"`unless (hardforkConwayBootstrapPhase ...)`",
+			)
+		},
+	)
 
-	t.Run("PV10 rejects delegation to an unregistered DRep", func(t *testing.T) {
-		err := validateDelegationConwayBootstrapAware(
-			tx, 55847379, ls, mkConwayPpMajor(lcommon.ProtocolVersionPlomin),
-		)
-		var drepErr conway.DelegateVoteToUnregisteredDRepError
-		require.ErrorAs(
-			t,
-			err,
-			&drepErr,
-			"PV10 (Plomin) and later must still reject delegation to an "+
-				"unregistered DRep",
-		)
-	})
+	t.Run(
+		"PV10 rejects delegation to an unregistered DRep",
+		func(t *testing.T) {
+			err := validateDelegationConwayBootstrapAware(
+				tx,
+				55847379,
+				ls,
+				mkConwayPpMajor(lcommon.ProtocolVersionPlomin),
+			)
+			var drepErr conway.DelegateVoteToUnregisteredDRepError
+			require.ErrorAs(
+				t,
+				err,
+				&drepErr,
+				"PV10 (Plomin) and later must still reject delegation to an "+
+					"unregistered DRep",
+			)
+		},
+	)
 
-	t.Run("unrelated delegation failures are not swallowed at PV9", func(t *testing.T) {
-		unregisteredStakeCert := &lcommon.VoteDelegationCertificate{
-			CertType: 9,
-			StakeCredential: lcommon.Credential{
-				CredType: lcommon.CredentialTypeAddrKeyHash,
-				Credential: lcommon.NewBlake2b224(
-					[]byte("unregistered-stake-key-hash"),
-				),
-			},
-			Drep: lcommon.Drep{
-				Type:       lcommon.DrepTypeAddrKeyHash,
-				Credential: unregisteredDRepCred,
-			},
-		}
-		badTx := &voteDelegationTx{
-			certs: []lcommon.Certificate{unregisteredStakeCert},
-		}
-		plainLs := newMockLedgerState()
-		err := validateDelegationConwayBootstrapAware(
-			badTx, 55847379, plainLs, mkConwayPpMajor(lcommon.ProtocolVersionConway),
-		)
-		var stakeErr conway.DelegateUnregisteredStakeCredentialError
-		require.ErrorAs(
-			t,
-			err,
-			&stakeErr,
-			"the bootstrap relaxation must be scoped to the DRep-registration "+
-				"check only; an unregistered stake credential must still fail "+
-				"at PV9",
-		)
-	})
+	t.Run(
+		"unrelated delegation failures are not swallowed at PV9",
+		func(t *testing.T) {
+			unregisteredStakeCert := &lcommon.VoteDelegationCertificate{
+				CertType: 9,
+				StakeCredential: lcommon.Credential{
+					CredType: lcommon.CredentialTypeAddrKeyHash,
+					Credential: lcommon.NewBlake2b224(
+						[]byte("unregistered-stake-key-hash"),
+					),
+				},
+				Drep: lcommon.Drep{
+					Type:       lcommon.DrepTypeAddrKeyHash,
+					Credential: unregisteredDRepCred,
+				},
+			}
+			badTx := &voteDelegationTx{
+				certs: []lcommon.Certificate{unregisteredStakeCert},
+			}
+			plainLs := newMockLedgerState()
+			err := validateDelegationConwayBootstrapAware(
+				badTx,
+				55847379,
+				plainLs,
+				mkConwayPpMajor(lcommon.ProtocolVersionConway),
+			)
+			var stakeErr conway.DelegateUnregisteredStakeCredentialError
+			require.ErrorAs(
+				t,
+				err,
+				&stakeErr,
+				"the bootstrap relaxation must be scoped to the DRep-registration "+
+					"check only; an unregistered stake credential must still fail "+
+					"at PV9",
+			)
+		},
+	)
 }
 
 func TestIsConwayBootstrapPhase(t *testing.T) {
-	assert.True(t, isConwayBootstrapPhase(mkConwayPpMajor(lcommon.ProtocolVersionConway)))
-	assert.False(t, isConwayBootstrapPhase(mkConwayPpMajor(lcommon.ProtocolVersionPlomin)))
-	assert.False(t, isConwayBootstrapPhase(mkConwayPpMajor(lcommon.ProtocolVersionConway-1)))
+	assert.True(
+		t,
+		isConwayBootstrapPhase(mkConwayPpMajor(lcommon.ProtocolVersionConway)),
+	)
+	assert.False(
+		t,
+		isConwayBootstrapPhase(mkConwayPpMajor(lcommon.ProtocolVersionPlomin)),
+	)
+	assert.False(
+		t,
+		isConwayBootstrapPhase(
+			mkConwayPpMajor(lcommon.ProtocolVersionConway-1),
+		),
+	)
 	assert.False(t, isConwayBootstrapPhase(&conway.ConwayProtocolParameters{}))
 }
 
@@ -680,7 +711,9 @@ func TestConwayScriptPurposeUsesActiveProtocolMajor(t *testing.T) {
 				protocolMajorVersion(pp),
 			)
 			require.True(t, ok)
-			fields := purpose.ToPlutusData().(*data.Constr).Fields()
+			purposeData, err := purpose.ToPlutusData()
+			require.NoError(t, err)
+			fields := purposeData.(*data.Constr).Fields()
 			certificateData := fields[1].(*data.Constr).Fields()
 			require.Equal(t, tc.want, certificateData[1])
 		})
@@ -921,7 +954,9 @@ func TestConwayPlutusBudgetComparisonIncludesFinalSlippageBatch(t *testing.T) {
 	require.ErrorAs(t, plutusErr.Err, &reconstructor)
 	reconstruction, err := reconstructor.PlutusFailureReconstruction()
 	require.NoError(t, err)
-	reconstructionWire, err := base64.StdEncoding.DecodeString(string(reconstruction))
+	reconstructionWire, err := base64.StdEncoding.DecodeString(
+		string(reconstruction),
+	)
 	require.NoError(t, err)
 	var reconstructionRecord []cbor.RawMessage
 	_, err = cbor.Decode(reconstructionWire, &reconstructionRecord)
@@ -1054,7 +1089,9 @@ func (m *mockProducedValidityTx) IsValid() bool {
 // swapped or maximum budget is visible.
 //
 // Not t.Parallel: this test swaps the package-level Conway validation rule sets.
-func TestConwayPlutusFailureReconstructionCarriesLanguageAndDeclaredExUnits(t *testing.T) {
+func TestConwayPlutusFailureReconstructionCarriesLanguageAndDeclaredExUnits(
+	t *testing.T,
+) {
 	origAll := conwayUtxoValidationRules
 	origPhase1 := conwayPhase1UtxoValidationRules
 	t.Cleanup(func() {
@@ -1082,21 +1119,36 @@ func TestConwayPlutusFailureReconstructionCarriesLanguageAndDeclaredExUnits(t *t
 		language uint
 		witness  func(*mockWitnessSet, []byte) lcommon.Script
 	}{
-		{"PlutusV1", lang.LanguageVersionV1, 0, func(w *mockWitnessSet, b []byte) lcommon.Script {
-			s := lcommon.PlutusV1Script(b)
-			w.plutusV1Scripts = []lcommon.PlutusV1Script{s}
-			return s
-		}},
-		{"PlutusV2", lang.LanguageVersionV2, 1, func(w *mockWitnessSet, b []byte) lcommon.Script {
-			s := lcommon.PlutusV2Script(b)
-			w.plutusV2Scripts = []lcommon.PlutusV2Script{s}
-			return s
-		}},
-		{"PlutusV3", lang.LanguageVersionV3, 2, func(w *mockWitnessSet, b []byte) lcommon.Script {
-			s := lcommon.PlutusV3Script(b)
-			w.plutusV3Scripts = []lcommon.PlutusV3Script{s}
-			return s
-		}},
+		{
+			"PlutusV1",
+			lang.LanguageVersionV1,
+			0,
+			func(w *mockWitnessSet, b []byte) lcommon.Script {
+				s := lcommon.PlutusV1Script(b)
+				w.plutusV1Scripts = []lcommon.PlutusV1Script{s}
+				return s
+			},
+		},
+		{
+			"PlutusV2",
+			lang.LanguageVersionV2,
+			1,
+			func(w *mockWitnessSet, b []byte) lcommon.Script {
+				s := lcommon.PlutusV2Script(b)
+				w.plutusV2Scripts = []lcommon.PlutusV2Script{s}
+				return s
+			},
+		},
+		{
+			"PlutusV3",
+			lang.LanguageVersionV3,
+			2,
+			func(w *mockWitnessSet, b []byte) lcommon.Script {
+				s := lcommon.PlutusV3Script(b)
+				w.plutusV3Scripts = []lcommon.PlutusV3Script{s}
+				return s
+			},
+		},
 	}
 	failures := []struct {
 		name     string
@@ -1140,7 +1192,9 @@ func TestConwayPlutusFailureReconstructionCarriesLanguageAndDeclaredExUnits(t *t
 							key lcommon.RedeemerKey
 							val lcommon.RedeemerValue
 						}{{
-							key: lcommon.RedeemerKey{Tag: lcommon.RedeemerTagMint},
+							key: lcommon.RedeemerKey{
+								Tag: lcommon.RedeemerTagMint,
+							},
 							val: lcommon.RedeemerValue{ExUnits: declared},
 						}},
 					},
@@ -1171,7 +1225,9 @@ func TestConwayPlutusFailureReconstructionCarriesLanguageAndDeclaredExUnits(t *t
 				require.ErrorAs(t, plutusErr.Err, &reconstructor)
 				reconstruction, err := reconstructor.PlutusFailureReconstruction()
 				require.NoError(t, err)
-				wire, err := base64.StdEncoding.DecodeString(string(reconstruction))
+				wire, err := base64.StdEncoding.DecodeString(
+					string(reconstruction),
+				)
 				require.NoError(t, err)
 				var record []cbor.RawMessage
 				_, err = cbor.Decode(wire, &record)
@@ -1258,14 +1314,29 @@ func TestInvalidPlutusTxInfoUsesBodyOutputs(t *testing.T) {
 						nil,
 					)
 					ls := newMockLedgerState()
-					ls.addUtxo(input, newTestOutputWithAddress(10_000_000, newTestKeyAddress(t)))
+					ls.addUtxo(
+						input,
+						newTestOutputWithAddress(
+							10_000_000,
+							newTestKeyAddress(t),
+						),
+					)
 					pp := &babbage.BabbageProtocolParameters{
 						ProtocolMajor: 7,
 						CostModels: map[uint][]int64{
-							0: defaultMachineCostModel(t, lang.LanguageVersionV1),
-							1: defaultMachineCostModel(t, lang.LanguageVersionV2),
+							0: defaultMachineCostModel(
+								t,
+								lang.LanguageVersionV1,
+							),
+							1: defaultMachineCostModel(
+								t,
+								lang.LanguageVersionV2,
+							),
 						},
-						MaxTxExUnits: lcommon.ExUnits{Memory: 10_000_000, Steps: 100_000_000},
+						MaxTxExUnits: lcommon.ExUnits{
+							Memory: 10_000_000,
+							Steps:  100_000_000,
+						},
 					}
 					require.NoError(t, ValidateTxBabbage(tx, 0, ls, pp))
 				})
@@ -1282,7 +1353,13 @@ func TestInvalidPlutusTxInfoUsesBodyOutputs(t *testing.T) {
 						nil,
 					)
 					ls := newMockLedgerState()
-					ls.addUtxo(input, newTestOutputWithAddress(10_000_000, newTestKeyAddress(t)))
+					ls.addUtxo(
+						input,
+						newTestOutputWithAddress(
+							10_000_000,
+							newTestKeyAddress(t),
+						),
+					)
 					modelIndex := uint(0)
 					if tc.version == lang.LanguageVersionV2 {
 						modelIndex = 1
@@ -1296,7 +1373,10 @@ func TestInvalidPlutusTxInfoUsesBodyOutputs(t *testing.T) {
 						CostModels: map[uint][]int64{
 							modelIndex: defaultMachineCostModel(t, tc.version),
 						},
-						MaxTxExUnits: lcommon.ExUnits{Memory: 10_000_000, Steps: 100_000_000},
+						MaxTxExUnits: lcommon.ExUnits{
+							Memory: 10_000_000,
+							Steps:  100_000_000,
+						},
 					}
 					require.NoError(t, ValidateTxConway(tx, 0, ls, pp))
 				})
@@ -1319,19 +1399,39 @@ func TestInvalidPlutusTxInfoUsesBodyOutputs(t *testing.T) {
 						t,
 						txInfoOutputCountScript(t, tc.version, 1, false),
 						false,
-						[]lcommon.TransactionOutput{newTestOutputWithAddress(1_000_000, newTestKeyAddress(t))},
+						[]lcommon.TransactionOutput{
+							newTestOutputWithAddress(
+								1_000_000,
+								newTestKeyAddress(t),
+							),
+						},
 						nil,
 						nil,
 					)
 					ls := newMockLedgerState()
-					ls.addUtxo(input, newTestOutputWithAddress(10_000_000, newTestKeyAddress(t)))
+					ls.addUtxo(
+						input,
+						newTestOutputWithAddress(
+							10_000_000,
+							newTestKeyAddress(t),
+						),
+					)
 					pp := &babbage.BabbageProtocolParameters{
 						ProtocolMajor: 7,
 						CostModels: map[uint][]int64{
-							0: defaultMachineCostModel(t, lang.LanguageVersionV1),
-							1: defaultMachineCostModel(t, lang.LanguageVersionV2),
+							0: defaultMachineCostModel(
+								t,
+								lang.LanguageVersionV1,
+							),
+							1: defaultMachineCostModel(
+								t,
+								lang.LanguageVersionV2,
+							),
 						},
-						MaxTxExUnits: lcommon.ExUnits{Memory: 10_000_000, Steps: 100_000_000},
+						MaxTxExUnits: lcommon.ExUnits{
+							Memory: 10_000_000,
+							Steps:  100_000_000,
+						},
 					}
 					require.ErrorContains(
 						t,
@@ -1346,12 +1446,20 @@ func TestInvalidPlutusTxInfoUsesBodyOutputs(t *testing.T) {
 					t,
 					txInfoOutputCountScript(t, tc.version, 1, false),
 					false,
-					[]lcommon.TransactionOutput{newTestOutputWithAddress(1_000_000, newTestKeyAddress(t))},
+					[]lcommon.TransactionOutput{
+						newTestOutputWithAddress(
+							1_000_000,
+							newTestKeyAddress(t),
+						),
+					},
 					nil,
 					nil,
 				)
 				ls := newMockLedgerState()
-				ls.addUtxo(input, newTestOutputWithAddress(10_000_000, newTestKeyAddress(t)))
+				ls.addUtxo(
+					input,
+					newTestOutputWithAddress(10_000_000, newTestKeyAddress(t)),
+				)
 				modelIndex := uint(0)
 				if tc.version == lang.LanguageVersionV2 {
 					modelIndex = 1
@@ -1365,7 +1473,10 @@ func TestInvalidPlutusTxInfoUsesBodyOutputs(t *testing.T) {
 					CostModels: map[uint][]int64{
 						modelIndex: defaultMachineCostModel(t, tc.version),
 					},
-					MaxTxExUnits: lcommon.ExUnits{Memory: 10_000_000, Steps: 100_000_000},
+					MaxTxExUnits: lcommon.ExUnits{
+						Memory: 10_000_000,
+						Steps:  100_000_000,
+					},
 				}
 				require.ErrorContains(
 					t,
@@ -1469,7 +1580,10 @@ func newContextMintTx(
 				val lcommon.RedeemerValue
 			}{
 				{
-					key: lcommon.RedeemerKey{Tag: lcommon.RedeemerTagMint, Index: 0},
+					key: lcommon.RedeemerKey{
+						Tag:   lcommon.RedeemerTagMint,
+						Index: 0,
+					},
 					val: redeemerValue,
 				},
 			},
@@ -1520,11 +1634,36 @@ func TestConwayV3TreasuryWithdrawalsSerializeInReferenceOrder(t *testing.T) {
 	withoutConwayUtxoValidationRules(t)
 
 	addresses := []*lcommon.Address{
-		newConwayRewardAddressOnNetwork(t, lcommon.AddressTypeNoneScript, lcommon.AddressNetworkTestnet, 0x02),
-		newConwayRewardAddressOnNetwork(t, lcommon.AddressTypeNoneKey, lcommon.AddressNetworkMainnet, 0x02),
-		newConwayRewardAddressOnNetwork(t, lcommon.AddressTypeNoneKey, lcommon.AddressNetworkTestnet, 0x01),
-		newConwayRewardAddressOnNetwork(t, lcommon.AddressTypeNoneScript, lcommon.AddressNetworkMainnet, 0x01),
-		newConwayRewardAddressOnNetwork(t, lcommon.AddressTypeNoneScript, lcommon.AddressNetworkTestnet, 0x01),
+		newConwayRewardAddressOnNetwork(
+			t,
+			lcommon.AddressTypeNoneScript,
+			lcommon.AddressNetworkTestnet,
+			0x02,
+		),
+		newConwayRewardAddressOnNetwork(
+			t,
+			lcommon.AddressTypeNoneKey,
+			lcommon.AddressNetworkMainnet,
+			0x02,
+		),
+		newConwayRewardAddressOnNetwork(
+			t,
+			lcommon.AddressTypeNoneKey,
+			lcommon.AddressNetworkTestnet,
+			0x01,
+		),
+		newConwayRewardAddressOnNetwork(
+			t,
+			lcommon.AddressTypeNoneScript,
+			lcommon.AddressNetworkMainnet,
+			0x01,
+		),
+		newConwayRewardAddressOnNetwork(
+			t,
+			lcommon.AddressTypeNoneScript,
+			lcommon.AddressNetworkTestnet,
+			0x01,
+		),
 	}
 	withdrawalAmounts := map[*lcommon.Address]uint64{
 		addresses[0]: 5,
@@ -1610,7 +1749,9 @@ func TestConwayV3TreasuryWithdrawalsSerializeInReferenceOrder(t *testing.T) {
 			lcommon.ProtocolVersionVanRossem,
 		)
 		require.NoError(t, err)
-		serialized, err := data.Encode(txInfo.ProposalProcedures[0].ToPlutusData())
+		proposalData, err := txInfo.ProposalProcedures[0].ToPlutusData()
+		require.NoError(t, err)
+		serialized, err := data.Encode(proposalData)
 		require.NoError(t, err)
 		require.Equal(t, expectedBytes, serialized)
 		require.NoError(t, ValidateTxConway(tx, 0, ls, pp))
@@ -1675,9 +1816,11 @@ func TestUnusedPlutusScriptsDoNotRequireCostModels(t *testing.T) {
 	t.Run("Alonzo unused V1 witness", func(t *testing.T) {
 		tx := &mockConwayFeeTx{
 			mockFeeTx: mockFeeTx{
-				txType:    txTypeAlonzo,
-				fee:       big.NewInt(0),
-				witnesses: &mockWitnessSet{plutusV1Scripts: []lcommon.PlutusV1Script{{0x01}}},
+				txType: txTypeAlonzo,
+				fee:    big.NewInt(0),
+				witnesses: &mockWitnessSet{
+					plutusV1Scripts: []lcommon.PlutusV1Script{{0x01}},
+				},
 			},
 		}
 		pp := &alonzo.AlonzoProtocolParameters{MaxTxSize: 16_384}
@@ -1720,8 +1863,12 @@ func TestUnusedPlutusScriptsDoNotRequireCostModels(t *testing.T) {
 								txType: txTypeAlonzo,
 								fee:    big.NewInt(0),
 								witnesses: &mockWitnessSet{
-									plutusV1Scripts: unusedPlutusV1Scripts(unusedScript),
-									plutusV2Scripts: unusedPlutusV2Scripts(unusedScript),
+									plutusV1Scripts: unusedPlutusV1Scripts(
+										unusedScript,
+									),
+									plutusV2Scripts: unusedPlutusV2Scripts(
+										unusedScript,
+									),
 								},
 							},
 						}
@@ -1729,7 +1876,9 @@ func TestUnusedPlutusScriptsDoNotRequireCostModels(t *testing.T) {
 						switch source {
 						case "reference input":
 							input := newTestInput(0xe1, 0)
-							tx.referenceInputs = []lcommon.TransactionInput{input}
+							tx.referenceInputs = []lcommon.TransactionInput{
+								input,
+							}
 							ls.addUtxo(input, testAddressScriptOutput{
 								testOutput: newTestOutput(1_000_000),
 								addr:       newTestKeyAddress(t),
@@ -1744,13 +1893,22 @@ func TestUnusedPlutusScriptsDoNotRequireCostModels(t *testing.T) {
 								scriptRef:  unusedScript,
 							})
 						}
-						pp := &babbage.BabbageProtocolParameters{ProtocolMajor: 7}
+						pp := &babbage.BabbageProtocolParameters{
+							ProtocolMajor: 7,
+						}
 						require.NoError(t, ValidateTxBabbage(tx, 0, ls, pp))
 					})
 				}
 
 				usedScript, _ := newConwayOverlapMintScript(t, tc.version)
-				usedTx, input := newContextMintTx(t, usedScript, true, nil, nil, nil)
+				usedTx, input := newContextMintTx(
+					t,
+					usedScript,
+					true,
+					nil,
+					nil,
+					nil,
+				)
 				ls := newMockLedgerState()
 				ls.addUtxo(input, newTestOutput(10_000_000))
 				require.ErrorContains(
@@ -1770,7 +1928,10 @@ func TestUnusedPlutusScriptsDoNotRequireCostModels(t *testing.T) {
 	t.Run("Conway unused V3 reference and needed V3", func(t *testing.T) {
 		refInput := newTestInput(0xe3, 0)
 		tx := &mockConwayFeeTx{
-			mockFeeTx:       mockFeeTx{txType: txTypeAlonzo, fee: big.NewInt(0)},
+			mockFeeTx: mockFeeTx{
+				txType: txTypeAlonzo,
+				fee:    big.NewInt(0),
+			},
 			referenceInputs: []lcommon.TransactionInput{refInput},
 		}
 		ls := newMockLedgerState()
@@ -1809,34 +1970,42 @@ func TestConwayTreasuryDonationUsesNeededPlutusScripts(t *testing.T) {
 		{name: "PlutusV1", script: lcommon.PlutusV1Script{0x04}},
 		{name: "PlutusV2", script: lcommon.PlutusV2Script{0x04}},
 	} {
-		t.Run("unrelated "+tc.name+" reference script is allowed", func(t *testing.T) {
-			input := newTestInput(0xe4, 0)
-			refInput := newTestInput(0xe5, 0)
-			tx := &mockTreasuryDonationTx{
-				mockConwayFeeTx: mockConwayFeeTx{
-					mockFeeTx: mockFeeTx{txType: txTypeAlonzo, fee: big.NewInt(0)},
-					inputs:    []lcommon.TransactionInput{input},
-					referenceInputs: []lcommon.TransactionInput{
-						refInput,
+		t.Run(
+			"unrelated "+tc.name+" reference script is allowed",
+			func(t *testing.T) {
+				input := newTestInput(0xe4, 0)
+				refInput := newTestInput(0xe5, 0)
+				tx := &mockTreasuryDonationTx{
+					mockConwayFeeTx: mockConwayFeeTx{
+						mockFeeTx: mockFeeTx{
+							txType: txTypeAlonzo,
+							fee:    big.NewInt(0),
+						},
+						inputs: []lcommon.TransactionInput{input},
+						referenceInputs: []lcommon.TransactionInput{
+							refInput,
+						},
+						outputs: []lcommon.TransactionOutput{
+							newTestOutput(1_000_000),
+						},
 					},
-					outputs: []lcommon.TransactionOutput{newTestOutput(1_000_000)},
-				},
-				donation: big.NewInt(1_000_000),
-			}
-			ls := newMockLedgerState()
-			ls.addUtxo(input, newTestOutput(2_000_000))
-			ls.addUtxo(refInput, testAddressScriptOutput{
-				testOutput: newTestOutput(1_000_000),
-				addr:       newTestKeyAddress(t),
-				scriptRef:  tc.script,
-			})
-			pp := &conway.ConwayProtocolParameters{
-				ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-					Major: lcommon.ProtocolVersionVanRossem,
-				},
-			}
-			require.NoError(t, ValidateTxConway(tx, 0, ls, pp))
-		})
+					donation: big.NewInt(1_000_000),
+				}
+				ls := newMockLedgerState()
+				ls.addUtxo(input, newTestOutput(2_000_000))
+				ls.addUtxo(refInput, testAddressScriptOutput{
+					testOutput: newTestOutput(1_000_000),
+					addr:       newTestKeyAddress(t),
+					scriptRef:  tc.script,
+				})
+				pp := &conway.ConwayProtocolParameters{
+					ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+						Major: lcommon.ProtocolVersionVanRossem,
+					},
+				}
+				require.NoError(t, ValidateTxConway(tx, 0, ls, pp))
+			},
+		)
 	}
 
 	for _, tc := range []struct {
@@ -1860,10 +2029,16 @@ func TestConwayTreasuryDonationUsesNeededPlutusScripts(t *testing.T) {
 				val lcommon.RedeemerValue
 			}{
 				{
-					key: lcommon.RedeemerKey{Tag: lcommon.RedeemerTagReward, Index: 0},
+					key: lcommon.RedeemerKey{
+						Tag:   lcommon.RedeemerTagReward,
+						Index: 0,
+					},
 					val: lcommon.RedeemerValue{
-						Data:    lcommon.Datum{Data: data.NewConstr(0)},
-						ExUnits: lcommon.ExUnits{Memory: 5_000_000, Steps: 50_000_000},
+						Data: lcommon.Datum{Data: data.NewConstr(0)},
+						ExUnits: lcommon.ExUnits{
+							Memory: 5_000_000,
+							Steps:  50_000_000,
+						},
 					},
 				},
 			}}
@@ -1884,7 +2059,9 @@ func TestConwayTreasuryDonationUsesNeededPlutusScripts(t *testing.T) {
 					withdrawals: map[*lcommon.Address]*big.Int{
 						rewardAddress: big.NewInt(1_000_000),
 					},
-					outputs: []lcommon.TransactionOutput{newTestOutput(1_000_000)},
+					outputs: []lcommon.TransactionOutput{
+						newTestOutput(1_000_000),
+					},
 				},
 				donation: big.NewInt(1_000_000),
 			}
@@ -1897,9 +2074,16 @@ func TestConwayTreasuryDonationUsesNeededPlutusScripts(t *testing.T) {
 				CostModels: map[uint][]int64{
 					uint(tc.version[1]): defaultMachineCostModel(t, tc.version),
 				},
-				MaxTxExUnits: lcommon.ExUnits{Memory: 10_000_000, Steps: 100_000_000},
+				MaxTxExUnits: lcommon.ExUnits{
+					Memory: 10_000_000,
+					Steps:  100_000_000,
+				},
 			}
-			require.ErrorContains(t, ValidateTxConway(tx, 0, ls, pp), "treasury donation")
+			require.ErrorContains(
+				t,
+				ValidateTxConway(tx, 0, ls, pp),
+				"treasury donation",
+			)
 		})
 	}
 }
@@ -1924,14 +2108,18 @@ func plutusScriptVersionFixture(version lang.LanguageVersion) lcommon.Script {
 	}
 }
 
-func unusedPlutusV1Scripts(plutusScript lcommon.Script) []lcommon.PlutusV1Script {
+func unusedPlutusV1Scripts(
+	plutusScript lcommon.Script,
+) []lcommon.PlutusV1Script {
 	if scriptValue, ok := plutusScript.(lcommon.PlutusV1Script); ok {
 		return []lcommon.PlutusV1Script{scriptValue}
 	}
 	return nil
 }
 
-func unusedPlutusV2Scripts(plutusScript lcommon.Script) []lcommon.PlutusV2Script {
+func unusedPlutusV2Scripts(
+	plutusScript lcommon.Script,
+) []lcommon.PlutusV2Script {
 	if scriptValue, ok := plutusScript.(lcommon.PlutusV2Script); ok {
 		return []lcommon.PlutusV2Script{scriptValue}
 	}
@@ -2095,7 +2283,9 @@ func (mainnetFixtureLedgerState) TimeToSlot(t time.Time) (uint64, error) {
 	return mainnetByronSlots + uint64(t.Unix()-byronEnd), nil
 }
 
-func mainnetFixtureProtocolParams(t *testing.T) *conway.ConwayProtocolParameters {
+func mainnetFixtureProtocolParams(
+	t *testing.T,
+) *conway.ConwayProtocolParameters {
 	t.Helper()
 	var costModels struct {
 		PlutusV1 []int64 `json:"PlutusV1"`
@@ -2891,7 +3081,9 @@ func decodeConwayTreasuryTx(
 			[]shelley.ShelleyTransactionInput{input},
 			true,
 		),
-		1: []any{[]any{append([]byte{0x61}, make([]byte, 28)...), uint64(1_000_000)}},
+		1: []any{
+			[]any{append([]byte{0x61}, make([]byte, 28)...), uint64(1_000_000)},
+		},
 		2: uint64(200_000),
 	}
 	if treasuryValue != nil {
@@ -3737,7 +3929,9 @@ func TestEvaluateTxConwaySkipsScriptContextWithoutRedeemers(t *testing.T) {
 				[]any{inputHash, uint64(0)},
 			},
 		},
-		1: []any{[]any{append([]byte{0x61}, make([]byte, 28)...), uint64(1_000_000)}},
+		1: []any{
+			[]any{append([]byte{0x61}, make([]byte, 28)...), uint64(1_000_000)},
+		},
 		2: uint64(200_000),
 		3: uint64(testPastHorizonSlot),
 	}
@@ -3824,7 +4018,10 @@ func TestEvaluateTxConwayStopsAfterCanceledInputLookup(t *testing.T) {
 			stored, err := gledger.NewTransactionOutputFromCbor(output.Cbor())
 			require.NoError(t, err)
 			base.addUtxo(
-				shelley.MustNewShelleyTransactionInput(inputTx.Hash().String(), idx),
+				shelley.MustNewShelleyTransactionInput(
+					inputTx.Hash().String(),
+					idx,
+				),
 				stored,
 			)
 		}
