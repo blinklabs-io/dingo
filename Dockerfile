@@ -42,7 +42,7 @@ FROM ghcr.io/blinklabs-io/cardano-configs:20261227-1@sha256:5046aae65a85677dcfd9
 FROM ghcr.io/blinklabs-io/nview:0.17.0@sha256:9b3c78702d3074cae7fe410e8594d98dbac7414ffb5512b00877558964a956b8 AS nview
 FROM ghcr.io/blinklabs-io/txtop:0.17.0@sha256:ac64eec8467f579d01a7cf070e9d006b7b509e31cd1d701b5882933f3b8f7b42 AS txtop
 
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS dingo
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS dingo
 # pg_dump/pg_restore version compatibility is asymmetric and narrower than
 # it first appears, confirmed by actually running both directions against
 # real Postgres 16/17 servers while building this image:
