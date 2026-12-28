@@ -702,7 +702,7 @@ func TestMetricsServerUsesDedicatedBindAddress(t *testing.T) {
 				BindAddr:        "0.0.0.0",
 				MetricsBindAddr: tc.bindAddr,
 				MetricsPort:     12798,
-			})
+			}, http.NotFoundHandler())
 			if srv.Addr != tc.want {
 				t.Fatalf("metrics address = %q, want %q", srv.Addr, tc.want)
 			}
@@ -716,7 +716,7 @@ func TestMetricsServerDisabledByZeroPort(t *testing.T) {
 	srv := newMetricsServer(&config.Config{
 		MetricsBindAddr: "0.0.0.0",
 		MetricsPort:     0,
-	})
+	}, http.NotFoundHandler())
 	if srv != nil {
 		t.Fatalf("metricsPort 0 must start no listener, got %q", srv.Addr)
 	}
@@ -727,7 +727,9 @@ func TestShutdownNodeResourcesSkipsDisabledMetrics(t *testing.T) {
 
 	stopped := false
 	err := shutdownNodeResources(
-		optionalShutdown(newMetricsServer(&config.Config{})),
+		optionalShutdown(newMetricsServer(
+			&config.Config{}, http.NotFoundHandler(),
+		)),
 		nil,
 		nil,
 		func() error {
