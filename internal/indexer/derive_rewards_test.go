@@ -618,8 +618,15 @@ func TestDeriverPendingCreditsAnswerDoesNotOutliveTransaction(t *testing.T) {
 	// that follows a rolled-back transaction.
 	creditedRound(t, d, db, 6, 40, a)
 	before := counter.probes.Load()
+	requireCleared := func(msg string) {
+		d.pendingMu.Lock()
+		defer d.pendingMu.Unlock()
+		require.Nil(t, d.pendingTxn, msg)
+	}
 	fold(0x85, true)
+	requireCleared("a rolled-back transaction's answer is cleared")
 	fold(0x86, false)
+	requireCleared("a committed transaction's answer is cleared")
 	fold(0x87, false)
 	require.Equal(t, before+3, counter.probes.Load(),
 		"one probe per write transaction")
