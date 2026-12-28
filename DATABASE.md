@@ -1325,10 +1325,12 @@ back the identities it inserted: ids a transaction resolves are visible to that
 transaction alone, published to the cache only when its commit succeeds, and
 dropped on rollback, on a failed commit, and on `ROLLBACK TO SAVEPOINT`. A
 restore, reset or core-copy replacement of the table empties the cache. The
-address, credential and datum dictionaries keep no such cache. Concurrent writers that create
-the same identity converge on PostgreSQL; on MySQL InnoDB aborts one of them
-with a deadlock that only a retry of the whole transaction recovers from. The
-node runs one metadata writer.
+address and credential dictionaries keep their own caches of the same kind (see
+the `utxo-address-dictionary` and `utxo-credential-dictionary` sections); the
+datum dictionary keeps none, because its rows are deleted on rollback.
+Concurrent writers that create the same identity converge on PostgreSQL; on
+MySQL InnoDB aborts one of them with a deadlock that only a retry of the whole
+transaction recovers from. The node runs one metadata writer.
 
 Every hot asset read resolves the asset through the `asset_identity` unique
 key and reads its holdings through `idx_asset_holding_asset_id` or the
