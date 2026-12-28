@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"slices"
 	"time"
 
 	connhandshake "github.com/blinklabs-io/dingo/internal/handshake"
@@ -86,7 +87,10 @@ func (c *ConnectionManager) CreateOutboundConn(
 				return nil
 			}
 			// Every attempt keeps protocol callbacks behind registration.
-			return append(extra, ouroboros.WithDelayMuxerStart(true))
+			return append(
+				slices.Clone(extra),
+				ouroboros.WithDelayMuxerStart(true),
+			)
 		}
 	}
 	c.config.Logger.Debug(

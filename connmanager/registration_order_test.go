@@ -355,6 +355,12 @@ func TestOutboundV16RetryRegistersOnlySuccessfulAttempt(t *testing.T) {
 						t.Cleanup(func() { _ = wire.Close() })
 					}
 					attempts := 0
+					cachedOptions := make(
+						[]ouroboros.ConnectionOptionFunc,
+						2,
+						3,
+					)
+					cachedOptions[1] = ouroboros.WithDelayMuxerStart(false)
 					var cm *ConnectionManager
 					cm = NewConnectionManager(ConnectionManagerConfig{
 						OutboundConnOpts: []ouroboros.ConnectionOptionFunc{
@@ -365,10 +371,10 @@ func TestOutboundV16RetryRegistersOnlySuccessfulAttempt(t *testing.T) {
 							profile.Option(),
 						},
 						OutboundConnRetryOpts: func(err error) []ouroboros.ConnectionOptionFunc {
-							return append(
-								profile.RetryOptions(err),
-								ouroboros.WithDelayMuxerStart(false),
-							)
+							opts := profile.RetryOptions(err)
+							require.Len(t, opts, 1)
+							cachedOptions[0] = opts[0]
+							return cachedOptions
 						},
 						OutboundDialer: func(context.Context, string) (net.Conn, error) {
 							require.Less(
@@ -410,6 +416,11 @@ func TestOutboundV16RetryRegistersOnlySuccessfulAttempt(t *testing.T) {
 					conn, err := cm.CreateOutboundConn(t.Context(), "peer:3001")
 					require.NoError(t, err)
 					require.Equal(t, 2, attempts)
+					require.Nil(
+						t,
+						cachedOptions[:cap(cachedOptions)][2],
+						"callback-owned options must not be modified",
+					)
 					require.Equal(t, 1, starts)
 					require.Len(t, cm.PeerConnections(), 1)
 					version, data := conn.ProtocolVersion()
