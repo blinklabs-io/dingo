@@ -1538,21 +1538,29 @@ func (cs *ChainSelector) appendPeerTipAdmissionFrontierLocked(
 
 func (cs *ChainSelector) rebuildPendingAdmissionStateLocked() {
 	cs.truncateStalePendingPeerTipsLocked()
-	type staged struct {
+	type peer struct {
 		connId  ouroboros.ConnectionId
 		connKey string
-		index   int
-		id      uint64
 	}
-	var stagedUpdates []staged
+	type staged struct {
+		peerIndex int
+		index     int
+		id        uint64
+	}
+	totalPending := 0
+	for _, pending := range cs.pendingPeerTips {
+		totalPending += len(pending)
+	}
+	peers := make([]peer, 0, len(cs.pendingPeerTips))
+	stagedUpdates := make([]staged, 0, totalPending)
 	for connId, pending := range cs.pendingPeerTips {
-		connKey := connId.String()
+		peerIndex := len(peers)
+		peers = append(peers, peer{connId: connId, connKey: connId.String()})
 		for i, candidate := range pending {
 			stagedUpdates = append(stagedUpdates, staged{
-				connId:  connId,
-				connKey: connKey,
-				index:   i,
-				id:      candidate.update.AdmissionID,
+				peerIndex: peerIndex,
+				index:     i,
+				id:        candidate.update.AdmissionID,
 			})
 		}
 	}
@@ -1560,7 +1568,7 @@ func (cs *ChainSelector) rebuildPendingAdmissionStateLocked() {
 		if result := cmp.Compare(a.id, b.id); result != 0 {
 			return result
 		}
-		return cmp.Compare(a.connKey, b.connKey)
+		return cmp.Compare(peers[a.peerIndex].connKey, peers[b.peerIndex].connKey)
 	})
 	previousFrontiers := cs.pendingPeerTipFrontiers
 	cs.pendingPeerTipFrontiers = make(
@@ -1569,7 +1577,7 @@ func (cs *ChainSelector) rebuildPendingAdmissionStateLocked() {
 	)
 	claims := cloneFarTipClaims(cs.farTipClaims)
 	for _, stagedUpdate := range stagedUpdates {
-		pending := cs.pendingPeerTips[stagedUpdate.connId]
+		pending := cs.pendingPeerTips[peers[stagedUpdate.peerIndex].connId]
 		if stagedUpdate.index >= len(pending) {
 			continue
 		}
