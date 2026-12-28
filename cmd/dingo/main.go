@@ -552,6 +552,15 @@ Database Workers:
 		if err != nil {
 			return err
 		}
+		// `dingo plugin` manages the plugin directory and needs only the
+		// plugin store settings: no network, database or listener.
+		if top != nil && top.Name() == "plugin" {
+			if err := cfg.PluginStore.Validate(); err != nil {
+				return fmt.Errorf("invalid plugin store configuration: %w", err)
+			}
+			cmd.SetContext(config.WithContext(cmd.Context(), cfg))
+			return nil
+		}
 		if err := validateChainsCommand(cmd, cfg); err != nil {
 			return err
 		}
@@ -677,6 +686,7 @@ Database Workers:
 	rootCmd.AddCommand(mithrilCommand())
 	rootCmd.AddCommand(syncCommand())
 	rootCmd.AddCommand(databaseCommand())
+	rootCmd.AddCommand(pluginCommand())
 
 	// Execute cobra command
 	exitCode := 0

@@ -897,6 +897,31 @@ var flagSpecs = []flagSpec{
 		"max node-to-client connections per IP (0 = unlimited)",
 	),
 
+	// Plugin store
+	stringFlag(
+		"PluginStore.Dir",
+		"plugin-dir",
+		"",
+		"directory for installed external plugins",
+	),
+	stringFlag(
+		"PluginStore.LockFile",
+		"plugin-lock-file",
+		"",
+		"path of plugins.lock (default <plugin-dir>/plugins.lock)",
+	),
+	boolFlag(
+		"PluginStore.AllowDev",
+		"plugin-allow-dev",
+		"allow file:// plugin providers that skip installation and signature verification",
+	),
+	stringFlag(
+		"PluginStore.Trust.TrustedRoot",
+		"plugin-trusted-root",
+		"",
+		"Sigstore trusted_root.json for offline plugin signature verification",
+	),
+
 	// Cache
 	intFlag(
 		"Cache.HotUtxoEntries",

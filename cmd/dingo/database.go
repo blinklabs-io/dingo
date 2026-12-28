@@ -31,6 +31,7 @@ import (
 	"github.com/blinklabs-io/dingo/internal/config"
 	"github.com/blinklabs-io/dingo/internal/dblifecycle"
 	"github.com/blinklabs-io/dingo/internal/node"
+	internalplugins "github.com/blinklabs-io/dingo/internal/plugins"
 	"github.com/blinklabs-io/dingo/internal/version"
 	"github.com/blinklabs-io/dingo/ledgerstate"
 	"github.com/blinklabs-io/dingo/plugin"
@@ -39,10 +40,15 @@ import (
 
 func newCLIDestinationRegistry(
 	ctx context.Context,
+	store config.PluginStoreConfig,
 	selection plugin.Selection,
 	destination string,
 	logger *slog.Logger,
 ) (*lifecycle.DestinationRegistry, func(), error) {
+	selection, err := internalplugins.ResolveInstalled(store, selection, logger)
+	if err != nil {
+		return nil, nil, err
+	}
 	registry := lifecycle.NewDestinationRegistry()
 	// Built-in registration records factories without opening resources.
 	lifecycle.RegisterBuiltinDestinations(registry) //nolint:contextcheck
@@ -214,7 +220,7 @@ func runDatabaseSnapshot(
 	}
 
 	registry, closeBackup, err := newCLIDestinationRegistry(
-		cmd.Context(), cfg.Plugins.Storage.Backup,
+		cmd.Context(), cfg.PluginStore, cfg.Plugins.Storage.Backup,
 		cfg.DatabaseLifecycle.SnapshotCloudDestination, logger,
 	)
 	if err != nil {
@@ -250,7 +256,8 @@ func databaseRestoreCommand() *cobra.Command {
 				return err
 			}
 			registry, closeBackup, err := newCLIDestinationRegistry(
-				cmd.Context(), cfg.Plugins.Storage.Backup, args[0], logger,
+				cmd.Context(), cfg.PluginStore, cfg.Plugins.Storage.Backup,
+				args[0], logger,
 			)
 			if err != nil {
 				return fmt.Errorf("resolve backup destination: %w", err)

@@ -21,6 +21,7 @@ current branch.
 | How does secure from-origin synchronization work? | [Ouroboros Genesis operator guide](../GENESIS_SYNC.md) |
 | What does a Go package or exported symbol do? | [Go code reference](code-reference.md), package `doc.go` files, and `go doc` |
 | How do I add a compiled-in provider? | [Plugin development](../database/plugin/PLUGIN_DEVELOPMENT.md) |
+| How do I install, verify and update signed external plugins? | [Plugin distribution](plugins.md) |
 | How do I run the multi-node DevNet test harness? | [DevNet harness](../internal/test/devnet/README.md) |
 | How do I run Dingo locally against a single-node devnet? | [Single-node local DevNet](devnet.md) |
 | How do I run benchmarks or collect profiles? | [Benchmarks and profiling](benchmarks.md) |

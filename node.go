@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"math"
 	"math/big"
 	"net"
@@ -417,6 +418,18 @@ func New(cfg Config) (*Node, error) {
 	destinationRegistry := lifecycle.NewDestinationRegistry()
 	lifecycle.RegisterBuiltinDestinations(destinationRegistry)
 	if backupSelection, ok := cfg.pluginSelections[plugin.CapabilityStorageBackup]; ok {
+		var storeConfig internalconfig.PluginStoreConfig
+		if cfg.cfg != nil {
+			storeConfig = cfg.cfg.PluginStore
+		}
+		backupSelection, err = internalplugins.ResolveInstalled(
+			storeConfig, backupSelection, cfg.logger,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("resolve backup plugin: %w", err)
+		}
+		cfg.pluginSelections = maps.Clone(cfg.pluginSelections)
+		cfg.pluginSelections[plugin.CapabilityStorageBackup] = backupSelection
 		if err := lifecycle.RegisterExternalDestination(pluginHost, backupSelection.Provider); err != nil {
 			return nil, fmt.Errorf("register backup destination: %w", err)
 		}

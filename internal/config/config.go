@@ -918,6 +918,58 @@ func DefaultHistoryExpiryConfig() HistoryExpiryConfig {
 	}
 }
 
+// DefaultPluginDir is where `dingo plugin install` puts plugins when
+// pluginStore.dir is unset.
+const DefaultPluginDir = ".dingo-plugins"
+
+// PluginStoreConfig configures signed plugin distribution.
+type PluginStoreConfig struct {
+	// Dir is the plugin directory, <dir>/<name>/<digest>/. It also holds
+	// plugins.lock unless LockFile is set. Empty means DefaultPluginDir.
+	Dir string `yaml:"dir"      envconfig:"DINGO_PLUGIN_STORE_DIR"`
+	// LockFile is the path of plugins.lock. Empty means <Dir>/plugins.lock.
+	LockFile string `yaml:"lockFile" envconfig:"DINGO_PLUGIN_STORE_LOCK_FILE"`
+	// AllowDev permits file:// plugin providers, which run a local executable
+	// with no installation, signature check or lock. Leave it off in
+	// production.
+	AllowDev bool `yaml:"allowDev" envconfig:"DINGO_PLUGIN_STORE_ALLOW_DEV"`
+	// Trust says whose signatures an install accepts.
+	Trust PluginTrustConfig `yaml:"trust"`
+}
+
+// PluginTrustConfig is the plugin signature trust policy.
+type PluginTrustConfig struct {
+	// Identities are the accepted signers. Empty accepts only Blink Labs'
+	// release signing identity.
+	Identities []PluginTrustIdentity `yaml:"identities"`
+	// TrustedRoot is a Sigstore trusted_root.json for offline verification.
+	// Empty fetches the public-good root over TUF.
+	TrustedRoot string `yaml:"trustedRoot" envconfig:"DINGO_PLUGIN_STORE_TRUSTED_ROOT"`
+}
+
+// PluginTrustIdentity is one accepted signer: the OIDC issuer of the signing
+// certificate and a pattern its subject must match in full.
+type PluginTrustIdentity struct {
+	Issuer  string `yaml:"issuer"`
+	Subject string `yaml:"subject"`
+}
+
+// DirOrDefault returns the plugin directory, DefaultPluginDir when unset.
+func (c PluginStoreConfig) DirOrDefault() string {
+	if c.Dir == "" {
+		return DefaultPluginDir
+	}
+	return c.Dir
+}
+
+// LockPath returns the path of plugins.lock.
+func (c PluginStoreConfig) LockPath() string {
+	if c.LockFile != "" {
+		return c.LockFile
+	}
+	return filepath.Join(c.DirOrDefault(), "plugins.lock")
+}
+
 // CacheConfig holds configuration for the tiered CBOR cache system.
 type CacheConfig struct {
 	// HotUtxoEntries is the maximum number of UTxO CBOR entries in the hot
@@ -1132,6 +1184,9 @@ type Config struct {
 	ServerCoreNamespace bool `yaml:"-"`
 
 	Plugins PluginsConfig `yaml:"plugins"`
+	// PluginStore configures where installed external plugins live, whose
+	// signatures an install accepts, and the lock that pins what runs.
+	PluginStore PluginStoreConfig `yaml:"pluginStore"`
 	// API holds shared TLS policy defaults for every selected
 	// plugins.api.* provider. See APIConfig's own doc comment.
 	API                    APIConfig `yaml:"api"`
@@ -2695,6 +2750,7 @@ func newDefaultConfig() *Config {
 		BackfillBatchSize: 200,
 		// CIP-50 default L (feature disabled by default via PledgeLeverageEnabled)
 		PledgeLeverage: 100,
+		PluginStore:    PluginStoreConfig{Dir: DefaultPluginDir},
 		// Cache configuration defaults
 		Cache: DefaultCacheConfig(),
 		// Chainsync configuration defaults

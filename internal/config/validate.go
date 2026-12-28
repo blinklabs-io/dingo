@@ -26,6 +26,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -784,6 +785,8 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 			c.StorageMode, storageModeCore, storageModeAPI,
 		))
 	}
+
+	errs = append(errs, c.PluginStore.validate()...)
 
 	if c.LedgerUtxoCheckpointEpochs < 0 {
 		errs = append(errs, errors.New(
@@ -2179,6 +2182,30 @@ func (c *Config) validateMithrilSigner() []error {
 				"be the shelleyKesKey and shelleyOperationalCertificate of "+
 				"one block producer pool",
 		))
+	}
+	return errs
+}
+
+// Validate reports every problem with the plugin store settings.
+func (p PluginStoreConfig) Validate() error {
+	return errors.Join(p.validate()...)
+}
+
+func (p PluginStoreConfig) validate() []error {
+	var errs []error
+	for i, id := range p.Trust.Identities {
+		if id.Issuer == "" || id.Subject == "" {
+			errs = append(errs, fmt.Errorf(
+				"pluginStore.trust.identities[%d] needs both issuer and subject", i,
+			))
+			continue
+		}
+		if _, err := regexp.Compile(id.Subject); err != nil {
+			errs = append(errs, fmt.Errorf(
+				"pluginStore.trust.identities[%d].subject is not a valid pattern: %w",
+				i, err,
+			))
+		}
 	}
 	return errs
 }
