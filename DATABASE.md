@@ -3452,9 +3452,11 @@ staking_key)`, the value `reward_live_stake.utxo_stake` holds.
 ### Imported outputs' bytes on chain
 
 An output row (`u`) holds the output's full CBOR, in every storage mode,
-never a `DOFF` reference: the ledger, validation and the core-mode UTxO RPC
-QueryService read the row as it is. An output a block added holds the bytes
-its block carries. A ledger-state import (`ledgerstate` into
+never a `DOFF` reference: the ledger, validation, the core-mode UTxO RPC
+QueryService and an API node's `ReadUtxos` (`utxorpc.NewAPIQueryDatabase`
+reads outputs by reference from the live set) read the row as it is, so the
+rewrite below runs in every storage mode. An output a block added holds the
+bytes its block carries. A ledger-state import (`ledgerstate` into
 `Set.LoadUtxoSet` or `Set.LoadUtxoSetCatchUp`) writes each output
 re-encoded from the snapshot: a MemPack output becomes the post-Alonzo map
 `{0: address, 1: value, ...}`, since MemPack keeps no encoding (array or map
@@ -3477,10 +3479,16 @@ of the first indexed block's slot and `chainstate/history_expiry_cursor`.
 A block at or above the cursor found expired raises the floor past it. The
 blocks below the floor are read once more from the imported artifact's
 immutable files through a chunk feed, verified against the artifact's digest
-list as the import verified its own files; the feed deletes each file after
-reading and stores none of its blocks, and stops at the first block at the
-floor. The snapshot restore reads the files below its cutoff that way; a
-bootstrap has stored every block and reads none. The block bodies are not
+list as the import verified its own files (the digests the import's download
+returned, or the artifact's list fetched again); the feed deletes each file
+after reading and stores none of its blocks, its window
+(`mithril.windowChunks`, 64 when unset) bounds the files on disk, and it
+stops at the first block at the floor. The snapshot restore reads the files
+below its cutoff that way; a bootstrap has stored every block from the
+chain's first, so only the cursor sets its floor. A fill that would leave
+blocks below the floor unread, because the caller has no artifact to read
+them from or the certified files end below the floor, fails the import
+instead of leaving their outputs re-encoded. The block bodies are not
 verified again, since both sources are verified. An output no block produced,
 a genesis output, keeps the import's re-encoding. There is no progress key: a
 resumed restore, sync or re-import runs the import again, which replaces every

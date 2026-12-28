@@ -1231,7 +1231,7 @@ func restoreSnapshotChainBytes(
 	found bool,
 	ledgerSlot uint64,
 ) error {
-	source := noCertifiedSource
+	var source certifiedSource
 	if found && start > 0 {
 		source = func(context.Context) (*certifiedFiles, error) {
 			return &certifiedFiles{

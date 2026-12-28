@@ -132,7 +132,7 @@ func (f *reimportFixture) config(t *testing.T, localTip uint64) ReimportConfig {
 			return f.artifact, nil
 		},
 		// The fixture's aggregator serves no immutable file.
-		certified: noCertifiedSource,
+		chainFromFirstBlock: true,
 		bootstrap: func(
 			_ context.Context, cfg BootstrapConfig,
 		) (*BootstrapResult, error) {

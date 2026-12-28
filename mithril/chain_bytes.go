@@ -99,6 +99,18 @@ func (f *chainBytesFill) immutableBlocks(blocks []immutable.Block) error {
 	return nil
 }
 
+// defaultCertifiedFilesWindow bounds the immutable files a fill holds on disk
+// when its caller configures no window; it is the default of the node's
+// mithril.windowChunks.
+const defaultCertifiedFilesWindow = 64
+
+// errChainBytesUnavailable reports imported outputs whose producing blocks
+// the database does not hold and no certified file supplies, so they would
+// keep the import's re-encoding.
+var errChainBytesUnavailable = errors.New(
+	"blocks below the stored ones are unavailable",
+)
+
 // certifiedFiles reads the blocks of one verified artifact's immutable files
 // through a chunk feed, whose window bounds the files on disk and which
 // deletes each file once read. Nothing it reads is stored.
@@ -228,7 +240,7 @@ func (c *certifiedFiles) blocksBelow(
 ) error {
 	feed, err := newVerifiedChunkFeed(ctx, ChunkFeedConfig{
 		Bootstrap:    c.bcfg,
-		WindowChunks: c.window,
+		WindowChunks: windowOrDefault(c.window),
 		Workers:      c.workers,
 		RawBlocks:    true,
 	}, c.bcfg, c.client, c.artifact, c.digests)
@@ -239,7 +251,13 @@ func (c *certifiedFiles) blocksBelow(
 	for {
 		chunk, err := feed.Next(ctx)
 		if errors.Is(err, io.EOF) {
-			return nil
+			if c.hasEnd {
+				return nil
+			}
+			return fmt.Errorf(
+				"%w: the certified files end below slot %d",
+				errChainBytesUnavailable, bound,
+			)
 		}
 		if err != nil {
 			return err
@@ -266,16 +284,24 @@ func (c *certifiedFiles) blocksBelow(
 	}
 }
 
+func windowOrDefault(window int) int {
+	if window > 0 {
+		return window
+	}
+	return defaultCertifiedFilesWindow
+}
+
 // certifiedSource opens the certified files a fill reads the blocks the
-// database no longer holds from. It returns nil when the caller knows that
-// no certified block lies below the blocks the database holds.
+// database does not hold from.
 type certifiedSource func(context.Context) (*certifiedFiles, error)
 
 // run fills from the blocks db holds at or below ledgerSlot, the imported
 // ledger state's slot, no later block having produced an output the import
 // holds, and from source for the blocks below them that db does not hold:
 // those below its first indexed block, below the history expiry cursor, or
-// expired at or above it.
+// expired at or above it. A nil source is a caller whose database holds the
+// chain from its first block, so only expiry can leave blocks out; when it
+// has, run fails rather than leave their outputs re-encoded.
 func (f *chainBytesFill) run(
 	ctx context.Context,
 	db *database.Database,
@@ -284,7 +310,7 @@ func (f *chainBytesFill) run(
 ) error {
 	f.emit(SyncProgress{Phase: PhasePostLedger, Active: true})
 	defer f.emit(SyncProgress{Phase: PhasePostLedger, Active: false})
-	floor, startIndex, held, err := storedFloor(ctx, db)
+	floor, startIndex, held, err := storedFloor(ctx, db, source != nil)
 	if err != nil {
 		return err
 	}
@@ -300,25 +326,30 @@ func (f *chainBytesFill) run(
 	if bound == 0 {
 		return nil
 	}
+	if source == nil {
+		return fmt.Errorf(
+			"%w: history expiry removed blocks below slot %d",
+			errChainBytesUnavailable, bound,
+		)
+	}
 	src, err := source(ctx)
 	if err != nil {
 		return fmt.Errorf("opening certified immutable files: %w", err)
-	}
-	if src == nil {
-		return nil
 	}
 	defer src.close()
 	return src.blocksBelow(ctx, bound, f.immutableBlocks)
 }
 
 // storedFloor returns the slot below which db holds no block body: the
-// higher of its first indexed block's slot and the history expiry cursor,
-// every block below which history expiry has expired or holds. startIndex
+// history expiry cursor, every block below which history expiry has expired
+// or holds, or with first the first indexed block's slot when that is
+// higher. startIndex
 // is the index of the first block at or above floor; held is false when no
 // block at or above it is indexed.
 func storedFloor(
 	ctx context.Context,
 	db *database.Database,
+	first bool,
 ) (floor, startIndex uint64, held bool, err error) {
 	raw, err := db.GetChainState(database.HistoryExpiryCursorKey, nil)
 	if err != nil {
@@ -335,7 +366,7 @@ func storedFloor(
 	}
 	txn := db.BlobTxn(false)
 	err = txn.Do(func(txn *database.Txn) error {
-		firstIndex, first, err := db.BlockPointAtOrAfterIndex(0, txn)
+		firstIndex, firstPoint, err := db.BlockPointAtOrAfterIndex(0, txn)
 		if errors.Is(err, models.ErrBlockNotFound) {
 			floor = cursor
 			return nil
@@ -343,8 +374,11 @@ func storedFloor(
 		if err != nil {
 			return err
 		}
-		floor = max(cursor, first.Slot)
-		if floor == first.Slot {
+		floor = cursor
+		if first {
+			floor = max(floor, firstPoint.Slot)
+		}
+		if floor <= firstPoint.Slot {
 			startIndex, held = firstIndex, true
 			return nil
 		}
@@ -439,12 +473,6 @@ func (f *chainBytesFill) log(logger *slog.Logger) {
 		"blocks_read", f.blocks,
 		"outputs_replaced", f.outputs,
 	)
-}
-
-// noCertifiedSource is the source of a caller that stored every block from
-// the chain's first.
-func noCertifiedSource(context.Context) (*certifiedFiles, error) {
-	return nil, nil
 }
 
 // chainBytesBootstrapConfig is b, a bootstrap's configuration, without the

@@ -50,12 +50,30 @@ func (s *Store) HasOutputsOf(txID []byte) (bool, error) {
 // no journal record and leaves the tip and the count alone. It refuses while
 // a rollback is pending.
 func (s *Store) ReplaceCbor(outputs []Output) (int, error) {
-	entries, _ := s.txnBudget()
-	// Two index rows, two sum writes at most and the output per output.
-	chunk := int(max(entries/5, 1))
+	maxEntries, maxBytes := s.txnBudget()
 	replaced := 0
-	for start := 0; start < len(outputs); start += chunk {
-		part := outputs[start:min(start+chunk, len(outputs))]
+	for start := 0; start < len(outputs); {
+		// An output deletes and writes up to three index rows each (address,
+		// stake and inline datum bodies, ledger.UtxoIndexBodies), writes
+		// itself and moves at most two sums, the old output's and the new
+		// one's: nine entries. Each is counted at the CBOR's size plus a
+		// generous key, so one transaction never outgrows Badger's batch.
+		const perOutput = 9
+		const perEntryBytes = 128
+		end := start
+		var entries, size int64
+		for end < len(outputs) {
+			e := int64(perOutput)
+			b := int64(len(outputs[end].Cbor)) + perOutput*perEntryBytes
+			if end > start && (entries+e > maxEntries || size+b > maxBytes) {
+				break
+			}
+			entries += e
+			size += b
+			end++
+		}
+		part := outputs[start:end]
+		start = end
 		n := 0
 		err := s.update(func(txn *badger.Txn) error {
 			n = 0

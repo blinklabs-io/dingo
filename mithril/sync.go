@@ -510,6 +510,14 @@ type SyncConfig struct {
 	// UtxoSet is the LedgerDB set that receives the ledger state's UTxO set
 	// and families; see ledgerstate.ImportConfig.UtxoSet.
 	UtxoSet ledgerstate.CatchUpLoader
+	// WindowChunks bounds the immutable files on disk while a catch-up reads
+	// the files below the blocks the database holds, to restore imported
+	// outputs' bytes, as ChunkFeedConfig.WindowChunks does; zero selects a
+	// window of 64.
+	WindowChunks int
+	// DownloadWorkers is the number of concurrent downloads of those files,
+	// as ChunkFeedConfig.Workers.
+	DownloadWorkers int
 	// ReplayLedger rebuilds the ledger of db by replaying the blocks of the
 	// ImmutableDB in immutableDir from genesis, as an ImmutableDB load does.
 	// A fresh bootstrap whose ancillary ledger state is refused as
@@ -1474,13 +1482,14 @@ func Sync(
 	// without history expiry, which removes old blocks only once the node
 	// runs. A catch-up's database may lack the oldest ones, which the
 	// artifact it imported certifies.
-	source := noCertifiedSource
+	var source certifiedSource
 	if catchUp {
 		source = func(ctx context.Context) (*certifiedFiles, error) {
 			return openCertifiedFiles(
 				ctx, chainBytesBootstrapConfig(bootCfg),
 				bootstrapResult.Snapshot.Digest,
-				bootstrapResult.ImmutableDigests, 0, 0,
+				bootstrapResult.ImmutableDigests,
+				cfg.WindowChunks, cfg.DownloadWorkers,
 			)
 		}
 	}

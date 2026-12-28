@@ -17,12 +17,17 @@ package mithril
 import (
 	"bytes"
 	"context"
+	"io/fs"
 	"log/slog"
+	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/immutable"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/internal/utxoset"
@@ -485,11 +490,23 @@ func TestSyncCatchUpRestoresChainBytesOfExpiredBlocks(t *testing.T) {
 		"the expired block was stored again")
 }
 
-// A node's ledger-state re-import loads the artifact's UTxO set re-encoded
-// into the set. On a snapshot-restored database it restores the bytes from
-// the blocks it keeps and from the certified files below them.
-func TestReimportLedgerStateRestoresImportedChainBytes(t *testing.T) {
-	t.Parallel()
+// reimportChainBytesRun is a re-import of f's state into the set of a
+// database the snapshot restore built from f, with the Bootstrap result
+// carrying digests, as the real re-import's does, or none.
+type reimportChainBytesRun struct {
+	f        chainBytesFixture
+	set      *utxoset.Set
+	db       *database.Database
+	cfg      ReimportConfig
+	restored int
+	atImport []byte
+}
+
+func newReimportChainBytesRun(
+	t *testing.T,
+	digests func(chainBytesFixture) map[string]string,
+) *reimportChainBytesRun {
+	t.Helper()
 	f := newChainBytesFixture(t)
 	db := newSyncModeTestDB(t)
 	cfg := f.config(t, db, 150)
@@ -497,20 +514,20 @@ func TestReimportLedgerStateRestoresImportedChainBytes(t *testing.T) {
 	cfg.UtxoSet = set
 	_, err := RunSnapshotBackfill(t.Context(), cfg)
 	require.NoError(t, err)
-	restored := len(f.requestedImmutables())
-
-	bcfg := f.bootstrapConfig("")
+	r := &reimportChainBytesRun{
+		f: f, set: set, db: db, restored: len(f.requestedImmutables()),
+	}
+	bcfg := f.bootstrapConfig(t.TempDir())
 	bcfg.Logger = slog.New(slog.DiscardHandler)
-	var atImport []byte
-	point, err := ReimportLedgerState(t.Context(), ReimportConfig{
+	r.cfg = ReimportConfig{
 		Bootstrap:         bcfg,
 		DB:                db,
 		CardanoNodeConfig: cfg.CardanoNodeConfig,
 		UtxoSet: reimportProbeSet{set, func() {
-			if atImport == nil {
+			if r.atImport == nil {
 				got, _, err := set.Get(f.kept.id, 0)
 				assert.NoError(t, err)
-				atImport = got
+				r.atImport = got
 			}
 		}},
 		LocalTip: f.ledger,
@@ -518,26 +535,155 @@ func TestReimportLedgerStateRestoresImportedChainBytes(t *testing.T) {
 			return samePoint(p, f.ledger), nil
 		},
 		Logger: slog.New(slog.DiscardHandler),
-		// The ledger state alone, as Bootstrap downloads it for a
-		// re-import; the digest list is left to the restore to fetch.
+		// The ledger state, and no immutable file, as Bootstrap downloads
+		// them for a re-import.
 		bootstrap: func(
 			context.Context, BootstrapConfig,
 		) (*BootstrapResult, error) {
-			return verifiedAncillaryStateAt(
+			res := verifiedAncillaryStateAt(
 				t, strconv.FormatUint(f.ledger.Slot, 10),
 				minimalLedgerStateWithUTxOMap(
 					t, f.ledger.Slot, f.ledger.Hash, f.utxos,
 				),
-			), nil
+			)
+			if digests != nil {
+				res.ImmutableDigests = digests(f)
+			}
+			return res, nil
 		},
-	})
+	}
+	return r
+}
+
+func fixtureDigests(f chainBytesFixture) map[string]string {
+	out := make(map[string]string, len(f.digestEntries))
+	for _, e := range f.digestEntries {
+		out[e.ImmutableFileName] = e.Digest
+	}
+	return out
+}
+
+// A node's ledger-state re-import loads the artifact's UTxO set re-encoded
+// into the set. On a snapshot-restored database it restores the bytes from
+// the blocks it keeps and from the certified files below them, checked
+// against the digests the re-import's Bootstrap returned or, without them,
+// the artifact's digest list.
+func TestReimportLedgerStateRestoresImportedChainBytes(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		digests func(chainBytesFixture) map[string]string
+	}{
+		{"digest list fetched", nil},
+		{"digests from bootstrap", fixtureDigests},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := newReimportChainBytesRun(t, tc.digests)
+			f := r.f
+			point, err := ReimportLedgerState(t.Context(), r.cfg)
+			require.NoError(t, err)
+			require.True(t, samePoint(f.ledger, point))
+			f.requireChainBytes(t, r.set)
+			require.Equal(t, f.kept.outputs[0].reencoded(t), r.atImport,
+				"the re-import did not load the re-encoding")
+			assert.Contains(t, f.requestedImmutables()[r.restored:], uint64(2),
+				"the files below the restore's cutoff were not read")
+		})
+	}
+}
+
+// The digests the re-import's Bootstrap returned are the ones the files
+// below the stored blocks are checked against: a wrong one fails the
+// re-import rather than restoring unverified bytes.
+func TestReimportLedgerStateChecksFilesAgainstBootstrapDigests(t *testing.T) {
+	t.Parallel()
+	r := newReimportChainBytesRun(
+		t,
+		func(f chainBytesFixture) map[string]string {
+			d := fixtureDigests(f)
+			d["00002.chunk"] = strings.Repeat("0", 64)
+			return d
+		},
+	)
+	_, err := ReimportLedgerState(t.Context(), r.cfg)
+	require.ErrorContains(t, err, "restoring imported outputs' chain bytes")
+	require.ErrorContains(t, err, "digest mismatch for 00002.chunk")
+}
+
+// The re-import reads the files below the stored blocks through a feed
+// whose window bounds the trios on disk.
+func TestReimportLedgerStateBoundsFilesOnDisk(t *testing.T) {
+	t.Parallel()
+	const window = 2
+	r := newReimportChainBytesRun(t, nil)
+	r.cfg.WindowChunks = window
+	dir := r.cfg.Bootstrap.DownloadDir
+	var (
+		mu      sync.Mutex
+		maxSeen int
+	)
+	r.f.immutableServe = func(uint64) {
+		n := 0
+		_ = filepath.WalkDir(
+			dir,
+			func(p string, d fs.DirEntry, err error) error {
+				if err == nil && !d.IsDir() && filepath.Ext(p) == ".chunk" {
+					n++
+				}
+				return nil
+			},
+		)
+		mu.Lock()
+		maxSeen = max(maxSeen, n+1)
+		mu.Unlock()
+	}
+	_, err := ReimportLedgerState(t.Context(), r.cfg)
 	require.NoError(t, err)
-	require.True(t, samePoint(f.ledger, point))
-	f.requireChainBytes(t, set)
-	require.Equal(t, f.kept.outputs[0].reencoded(t), atImport,
-		"the re-import did not load the re-encoding")
-	assert.Contains(t, f.requestedImmutables()[restored:], uint64(2),
-		"the files below the restore's cutoff were not read")
+	r.f.requireChainBytes(t, r.set)
+	mu.Lock()
+	defer mu.Unlock()
+	require.Positive(t, maxSeen, "no file was read")
+	require.LessOrEqual(t, maxSeen, window)
+}
+
+// Expired blocks with no certified file to read them from fail the fill: the
+// outputs they produced would keep the import's re-encoding.
+func TestChainBytesFillRefusesExpiredBlocksWithoutFiles(t *testing.T) {
+	t.Parallel()
+	db := newSyncModeTestDB(t)
+	require.NoError(t, db.SetChainState(
+		database.HistoryExpiryCursorKey, "500", nil,
+	))
+	err := restoreImportedChainBytes(
+		t.Context(), db, newSyncTestSet(t), 999, nil,
+		func(SyncProgress) {}, slog.New(slog.DiscardHandler),
+	)
+	require.ErrorIs(t, err, errChainBytesUnavailable)
+}
+
+// Certified files that end before the blocks the database holds begin fail
+// the fill rather than leave the outputs between them re-encoded.
+func TestChainBytesFillRefusesFilesEndingBelowTheStoredBlocks(t *testing.T) {
+	t.Parallel()
+	f := newChainBytesFixture(t)
+	bcfg := f.bootstrapConfig(t.TempDir())
+	bcfg.Logger = slog.New(slog.DiscardHandler)
+	files, err := openCertifiedFiles(
+		t.Context(), bcfg, f.artifact.Hash, nil, 2, 1,
+	)
+	require.NoError(t, err)
+	defer files.close()
+	read := 0
+	err = files.blocksBelow(
+		t.Context(), f.ledger.Slot+1000,
+		func(b []immutable.Block) error {
+			read += len(b)
+			return nil
+		},
+	)
+	require.ErrorIs(t, err, errChainBytesUnavailable)
+	require.Equal(t, len(f.chain.points), read, "not every file was read")
 }
 
 // reimportProbeSet is a set that calls loaded once a re-import has loaded
