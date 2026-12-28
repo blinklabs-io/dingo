@@ -432,7 +432,7 @@ func (s *Store) copyConsensusTable(
 		}
 		sourceKey := strings.Join(quotedKeys, ", ")
 		if cursor.started() {
-			var bound []any
+			bound := make([]any, 0, len(keys))
 			if len(keys) > 1 {
 				for _, k := range cursor.Keys {
 					value, err := k.bound()
