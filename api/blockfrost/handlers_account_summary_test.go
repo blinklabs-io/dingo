@@ -307,6 +307,7 @@ func TestNodeAdapterLiveStakeIncludesRewards(t *testing.T) {
 	require.NoError(t, db.CreateAccount(context.Background(), nil, &models.Account{
 		StakingKey: stakingKey,
 		Pool:       pool,
+		DrepType:   models.DrepTypeAlwaysAbstain,
 		Active:     true,
 		Reward:     types.Uint64(folded),
 		AddedSlot:  1,
@@ -346,6 +347,26 @@ func TestNodeAdapterLiveStakeIncludesRewards(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, pools, 1)
 	require.Equal(t, strconv.Itoa(want), pools[0].LiveStake)
+	page := PaginationParams{Count: 10, Page: 1}
+	t.Run("pool delegators", func(t *testing.T) {
+		got, _, err := adapter.PoolDelegators(
+			context.Background(), poolID, page,
+		)
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		require.Equal(t, strconv.Itoa(want), got[0].LiveStake)
+	})
+	t.Run("drep delegators", func(t *testing.T) {
+		abstain := models.DrepTypeAlwaysAbstain
+		got, _, err := adapter.DRepDelegators(
+			context.Background(),
+			DRepCredential{ID: "drep_always_abstain", Predefined: &abstain},
+			page,
+		)
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		require.Equal(t, strconv.Itoa(want), got[0].Amount)
+	})
 	// Pool detail and PoolsExtended read each pool's live stake from the
 	// maintained pool_live_stake rows; the per-pool reward balance join is
 	// too slow to serve a request. Network's aggregate totals are not
