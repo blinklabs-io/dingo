@@ -3227,41 +3227,27 @@ func newBatchBenchmarkLedgerState(
 }
 
 // newIterationBatchBenchmarkLedgerState is newBatchBenchmarkLedgerState for a
-// benchmark that builds a fresh ledger every iteration. The testing package
-// keeps a benchmark's temp directories and cleanups until the benchmark ends,
-// and the untimed setup lets b.N grow without bound, so each iteration's set
-// directory and open set would otherwise accumulate on disk and in memory.
-// teardown closes the set and database and removes the directory.
+// benchmark that builds a fresh ledger every iteration. The ledger's
+// resources belong to a benchmarkScope that the returned teardown releases,
+// because the untimed setup lets b.N grow without bound.
 func newIterationBatchBenchmarkLedgerState(
 	b *testing.B,
 	seedModels []models.Block,
 ) (*LedgerState, func() error) {
 	b.Helper()
 
-	dataDir, err := os.MkdirTemp("", "dingo-batch-benchmark-")
-	if err != nil {
-		b.Fatal(err)
-	}
-	var closeSet func() error
-	db, ledgerState := openBatchBenchmarkLedgerState(
-		b, seedModels,
+	scope := newBenchmarkScope(b)
+	_, ledgerState := openBatchBenchmarkLedgerState(
+		scope, seedModels,
 		func(db *database.Database) UtxoSetWriter {
-			var set UtxoSetWriter
-			set, closeSet = OpenLiveSetAtForTest(b, db, dataDir)
-			return set
+			return OpenLiveSetForTest(scope, db)
 		},
 	)
-	return ledgerState, func() error {
-		return errors.Join(
-			closeSet(),
-			dbtest.CloseDatabase(db),
-			os.RemoveAll(dataDir),
-		)
-	}
+	return ledgerState, scope.release
 }
 
 func openBatchBenchmarkLedgerState(
-	b *testing.B,
+	b testing.TB,
 	seedModels []models.Block,
 	openSet func(*database.Database) UtxoSetWriter,
 ) (*database.Database, *LedgerState) {
@@ -3311,42 +3297,23 @@ func newBlockProcessingBenchmarkLedgerState(
 
 // newIterationBlockProcessingBenchmarkLedgerState is
 // newBlockProcessingBenchmarkLedgerState for a benchmark that rebuilds its
-// ledger inside the b.Loop body. The testing package keeps a benchmark's temp
-// directories and cleanups until the benchmark ends, and a cheap iteration
-// lets b.N grow without bound, so each rebuild's set directory and open set
-// would otherwise accumulate on disk and in memory. teardown closes the set
-// and database and removes the directory; calling it again does nothing.
+// ledger inside the b.Loop body. The ledger's resources belong to a
+// benchmarkScope that the returned teardown releases, because a cheap
+// iteration lets b.N grow without bound. Calling teardown again does nothing.
 func newIterationBlockProcessingBenchmarkLedgerState(
 	b *testing.B,
 	seedModels []models.Block,
 ) (*LedgerState, func() error) {
 	b.Helper()
 
-	dataDir, err := os.MkdirTemp("", "dingo-block-benchmark-")
-	if err != nil {
-		b.Fatal(err)
-	}
-	var closeSet func() error
-	db, ledgerState := openBlockProcessingBenchmarkLedgerState(
-		b, seedModels,
+	scope := newBenchmarkScope(b)
+	_, ledgerState := openBlockProcessingBenchmarkLedgerState(
+		scope, seedModels,
 		func(db *database.Database) UtxoSetWriter {
-			var set UtxoSetWriter
-			set, closeSet = OpenLiveSetAtForTest(b, db, dataDir)
-			return set
+			return OpenLiveSetForTest(scope, db)
 		},
 	)
-	done := false
-	return ledgerState, func() error {
-		if done {
-			return nil
-		}
-		done = true
-		return errors.Join(
-			closeSet(),
-			dbtest.CloseDatabase(db),
-			os.RemoveAll(dataDir),
-		)
-	}
+	return ledgerState, scope.release
 }
 
 func openBlockProcessingBenchmarkLedgerState(
@@ -3750,12 +3717,74 @@ func loadStorageModeBenchmarkFixture(
 	return ret
 }
 
+// benchmarkScope owns the cleanups and temp directories that test helpers
+// register on it. The testing package keeps a benchmark's own cleanups and
+// temp directories until the benchmark ends, so a helper run once per
+// iteration takes a scope instead and releases it each iteration. A failure
+// reported through the scope releases it before the benchmark stops.
+type benchmarkScope struct {
+	testing.TB
+	cleanups []func()
+	dirs     []string
+}
+
+func newBenchmarkScope(b testing.TB) *benchmarkScope {
+	b.Helper()
+	return &benchmarkScope{TB: b}
+}
+
+func (s *benchmarkScope) Cleanup(f func()) {
+	s.cleanups = append(s.cleanups, f)
+}
+
+func (s *benchmarkScope) TempDir() string {
+	s.Helper()
+	dir, err := os.MkdirTemp("", "dingo-benchmark-")
+	if err != nil {
+		s.Fatalf("create benchmark temp dir: %v", err)
+	}
+	s.dirs = append(s.dirs, dir)
+	return dir
+}
+
+func (s *benchmarkScope) FailNow() {
+	_ = s.release()
+	s.TB.FailNow()
+}
+
+func (s *benchmarkScope) Fatal(args ...any) {
+	s.Helper()
+	s.Log(args...)
+	s.FailNow()
+}
+
+func (s *benchmarkScope) Fatalf(format string, args ...any) {
+	s.Helper()
+	s.Logf(format, args...)
+	s.FailNow()
+}
+
+// release runs the registered cleanups in reverse order, then removes the
+// temp directories. Calling it again does nothing.
+func (s *benchmarkScope) release() error {
+	cleanups, dirs := s.cleanups, s.dirs
+	s.cleanups, s.dirs = nil, nil
+	for _, cleanup := range slices.Backward(cleanups) {
+		cleanup()
+	}
+	var err error
+	for _, dir := range dirs {
+		err = errors.Join(err, os.RemoveAll(dir))
+	}
+	return err
+}
+
 // newStorageModeBenchmarkDatabase opens an in-memory indexer-role database for
 // the storage-mode benchmarks. The fixture is ingested in one transaction, so
 // the blob store needs a memtable larger than dbtest's bounded test default,
 // which caps a single transaction near 2 MiB.
 func newStorageModeBenchmarkDatabase(
-	b *testing.B,
+	b testing.TB,
 	mode string,
 ) (*database.Database, error) {
 	b.Helper()
@@ -3830,16 +3859,16 @@ func BenchmarkStorageModeIngest(b *testing.B) {
 			totalTxs := 0
 			for b.Loop() {
 				b.StopTimer()
-				db, err := newStorageModeBenchmarkDatabase(b, mode)
+				scope := newBenchmarkScope(b)
+				db, err := newStorageModeBenchmarkDatabase(scope, mode)
 				if err != nil {
-					b.Fatal(err)
+					scope.Fatal(err)
 				}
 				if _, err := ingestStorageModeBenchmarkBlocks(
 					db,
 					fixture.seedBlocks,
 				); err != nil {
-					_ = dbtest.CloseDatabase(db)
-					b.Fatalf("seed storage mode benchmark blocks: %v", err)
+					scope.Fatalf("seed storage mode benchmark blocks: %v", err)
 				}
 
 				b.StartTimer()
@@ -3849,7 +3878,10 @@ func BenchmarkStorageModeIngest(b *testing.B) {
 				)
 
 				b.StopTimer()
-				closeErr := dbtest.CloseDatabase(db)
+				closeErr := errors.Join(
+					dbtest.CloseDatabase(db),
+					scope.release(),
+				)
 				if err != nil {
 					b.Fatal(err)
 				}
