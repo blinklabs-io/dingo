@@ -188,23 +188,14 @@ func decodeMempoolTx(mempoolTx MempoolTransaction) (ledger.Transaction, error) {
 	return tx, nil
 }
 
-// splitTxCbor decomposes a transaction's CBOR into the raw body and
-// witness-set bytes. Working at the byte level keeps block assembly
-// era-agnostic: we don't need typed body / witness slices once we
-// have the canonical encoded forms.
+// splitTxCborParts returns the raw transaction components used by block
+// assembly. Working at the byte level keeps block assembly era-agnostic:
+// we don't need typed body / witness slices once we have the encoded forms.
 //
 // Pre-Alonzo (Shelley/Allegra/Mary) txs are 2- or 3-element arrays
 // ([body, witnesses] or [body, witnesses, metadata]); Alonzo+ txs are
 // 4-element arrays ([body, witnesses, isValid, auxData]). We accept
 // both and always pull positions 0 and 1.
-func splitTxCbor(txCbor []byte) (body, witnesses cbor.RawMessage, err error) {
-	parts, _, err := splitTxCborParts(txCbor)
-	if err != nil {
-		return nil, nil, err
-	}
-	return cbor.RawMessage(parts[0]), cbor.RawMessage(parts[1]), nil
-}
-
 func splitTxCborParts(txCbor []byte) ([4]txCBORView, int, error) {
 	parts, count, decErr := decodeTxCBORParts(txCbor)
 	if decErr != nil {
@@ -218,22 +209,12 @@ func splitTxCborParts(txCbor []byte) ([4]txCBORView, int, error) {
 	return parts, count, nil
 }
 
-// dijkstraBlockTransactionCbor returns the Dijkstra block-body form of a
+// dijkstraBlockTransactionParts returns the Dijkstra block-body form of a
 // transaction. Local tx submission uses [body, witnesses, is_valid, aux],
 // while Dijkstra blocks use [body, witnesses, aux, is_valid]. Dijkstra
 // removed the block-body invalid transaction index field but keeps validity
 // per transaction. Older mempool encodings without the validity flag are
 // normalized to that form.
-func dijkstraBlockTransactionCbor(
-	txCbor []byte,
-) (cbor.RawMessage, error) {
-	parts, count, decErr := decodeTxCBORParts(txCbor)
-	if decErr != nil {
-		return nil, fmt.Errorf("decode Dijkstra tx as array: %w", decErr)
-	}
-	return dijkstraBlockTransactionParts(parts, count)
-}
-
 func dijkstraBlockTransactionParts(
 	parts [4]txCBORView,
 	count int,
