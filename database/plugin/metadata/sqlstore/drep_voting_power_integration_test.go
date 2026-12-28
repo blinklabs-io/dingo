@@ -16,7 +16,12 @@
 
 package sqlstore
 
-import "testing"
+import (
+	"context"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
 
 // The Postgres and MySQL twins run the maintenance scenario, including the
 // full-table rebuild statement, on a schema migrated through the registry.
@@ -34,6 +39,44 @@ func TestPostgresDRepPendingCreditMaintained(t *testing.T) {
 
 func TestMySQLDRepPendingCreditMaintained(t *testing.T) {
 	testDRepPendingCreditScenario(t, newAssetIntegrationStore(t, "mysql"))
+}
+
+func TestPostgresRewardOutputSaveDRepDelta(t *testing.T) {
+	t.Parallel()
+	testRewardOutputSaveDeltaScenarios(t, "postgres")
+}
+
+func TestMySQLRewardOutputSaveDRepDelta(t *testing.T) {
+	t.Parallel()
+	testRewardOutputSaveDeltaScenarios(t, "mysql")
+}
+
+// testRewardOutputSaveDeltaScenarios applies the scenarios in turn to one
+// store, since migrating a store takes minutes on MySQL, and requires the
+// pending tables after each save to equal their rebuild from the outputs and
+// accounts. TestRewardOutputSaveDRepDeltaMatchesPendingReads compares the same
+// scenarios with the reads the save replaced.
+func testRewardOutputSaveDeltaScenarios(t *testing.T, engine string) {
+	t.Helper()
+	store := newAssetIntegrationStore(t, engine)
+	seedSaveDelta(t, store)
+	seeded, _ := readClaimDRepPending(t, store)
+	require.NotEmpty(t, seeded, "seed left no pending credit")
+	for _, scenario := range saveDeltaScenarios() {
+		require.NoError(t, store.SaveRewardAccountOutputs(scenario.prior, nil))
+		require.NoError(t, store.SaveRewardAccountOutputs(scenario.outputs, nil),
+			scenario.name)
+		gotPending, gotExpiring := readClaimDRepPending(t, store)
+		require.NoError(t, store.withWriteTransaction(nil,
+			func(db queryer, ctx context.Context) error {
+				return store.drepPower().rebuildDRepPendingAll(ctx, db)
+			}))
+		wantPending, wantExpiring := readClaimDRepPending(t, store)
+		require.Equal(t, wantPending, gotPending,
+			"%s: drep_pending_credit", scenario.name)
+		require.Equal(t, wantExpiring, gotExpiring,
+			"%s: drep_expiring_pending_credit", scenario.name)
+	}
 }
 
 func TestPostgresGatedDRepVotingPowerMatchesTheDelegatorScan(t *testing.T) {
