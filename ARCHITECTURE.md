@@ -171,6 +171,11 @@ independently of the runtime mode. Version-triggered networks and those that
 start before Conway keep empty bootstrap Set/Go snapshots, so their first reward
 rounds pay nothing.
 
+Only the ledger's own transitions publish an epoch. Verifying a header of the
+next epoch before the boundary block is applied uses a forecast private to
+header verification; readers of the published state do not see it, and a
+rollback discards it.
+
 Header validation uses the network's consensus provider and ledger view,
 including the applicable nonce, stake distribution and protocol parameters.
 A header beyond the available forecast horizon is deferred rather than

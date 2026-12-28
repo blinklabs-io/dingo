@@ -4988,7 +4988,7 @@ func (ls *LedgerState) RecoverAfterLocalRollback(
 		return LocalRollbackRecoveryResult{}
 	}
 	ls.RLock()
-	lastLocalRollbackSeq := ls.lastLocalRollbackSeq
+	lastLocalRollbackSeq := ls.lastLocalRollbackSeq.Load()
 	lastLocalRollbackPoint := ls.lastLocalRollbackPoint
 	ls.RUnlock()
 	if lastLocalRollbackSeq > 0 &&
@@ -6756,7 +6756,7 @@ func (ls *LedgerState) shouldEnforceBlockPipelineCrypto(slot uint64) bool {
 }
 
 func (ls *LedgerState) hasCachedEpochNonceForSlot(slot uint64) bool {
-	epoch, err := ls.epochForSlot(slot)
+	epoch, err := ls.headerEpochForSlot(slot)
 	return err == nil && len(epoch.Nonce) > 0
 }
 

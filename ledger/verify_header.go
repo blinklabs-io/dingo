@@ -349,7 +349,7 @@ func (ls *LedgerState) HeaderVerificationPending(point ocommon.Point) bool {
 // corroboration, independent of whether that header will ever
 // be applied to the ledger.
 //
-// It never advances the shared epoch cache (matching ValidateBlockHeaderCrypto's
+// It never forecasts an epoch (matching ValidateBlockHeaderCrypto's
 // no-mutation contract for header-only validation), but unlike
 // ValidateBlockHeaderCrypto it tolerates ledger state that has not yet caught
 // up to the header's slot: that is the normal condition for a peer
@@ -982,8 +982,8 @@ func (ls *LedgerState) headerVerificationEpoch(
 	// Resolve known epochs without requiring forecast configuration. Only
 	// future slots need the immutable summary before cache mutation, and
 	// checking it first surfaces ErrPastHorizon before ensureEpochForSlot
-	// mutates any forecasted nonce state.
-	_, cachedEpochErr := ls.epochForSlot(blockSlot)
+	// computes a forecast nonce.
+	_, cachedEpochErr := ls.headerEpochForSlot(blockSlot)
 	if snapshot := ls.loadConsensusSnapshot(); cachedEpochErr != nil &&
 		snapshot != nil && len(snapshot.epochCache) > 0 {
 		summary, err := ls.HardForkSummary()
@@ -1042,7 +1042,7 @@ func (ls *LedgerState) headerVerificationEpoch(
 	// This is an epoch-aware lookup that searches through all known
 	// epochs rather than only the current one, ensuring that blocks
 	// at epoch boundaries are verified against the correct nonce.
-	epoch, err := ls.epochForSlot(blockSlot)
+	epoch, err := ls.headerEpochForSlot(blockSlot)
 	if err != nil {
 		if !allowEpochCacheAdvance {
 			return models.Epoch{}, fmt.Errorf(
@@ -1055,7 +1055,7 @@ func (ls *LedgerState) headerVerificationEpoch(
 		// Epoch cache doesn't cover this slot yet. Blockfetch can
 		// deliver blocks past the epoch boundary before the ledger
 		// processing goroutine runs the full epoch rollover. Eagerly
-		// compute the next epoch(s) so verification can proceed.
+		// forecast the next epoch so verification can proceed.
 		epoch, err = ls.ensureEpochForSlot(ctx, blockSlot)
 		if err != nil {
 			if IsHeaderVerificationContextTransient(err) {
@@ -1094,8 +1094,8 @@ func (ls *LedgerState) headerVerificationEpoch(
 	return epoch, nil
 }
 
-// headerVerificationEpochWithCache pairs the epoch result with the immutable
-// cache that produced it. Retry if an epoch rollover publishes a new cache
+// headerVerificationEpochWithCache pairs the epoch result with an immutable
+// cache holding it. Retry if an epoch rollover publishes a new cache
 // during the lookup.
 func (ls *LedgerState) headerVerificationEpochWithCache(
 	blockSlot uint64,
@@ -1109,7 +1109,12 @@ func (ls *LedgerState) headerVerificationEpochWithCache(
 		}
 		after := ls.loadConsensusSnapshot()
 		if before == after {
-			return epoch, after.epochCache, nil
+			cache := ls.headerEpochCache(after)
+			if _, ok := epochByIDInCache(cache, epoch.EpochId); !ok {
+				// The forecast was replaced since it resolved this epoch.
+				cache = appendForecastEpoch(after.epochCache, epoch)
+			}
+			return epoch, cache, nil
 		}
 	}
 	// Every attempt resolved the epoch; only the snapshot pairing failed, which
@@ -2351,7 +2356,7 @@ func activeSlotCoeffInverse(activeSlotsCoeff *big.Rat) uint64 {
 func (ls *LedgerState) genesisOverlayProtocolParamsForBlock(
 	block ledger.Block,
 ) lcommon.ProtocolParameters {
-	epoch, err := ls.epochForSlot(block.SlotNumber())
+	epoch, err := ls.headerEpochForSlot(block.SlotNumber())
 	if err != nil {
 		return ls.ProtocolParamsForSlot(block.SlotNumber())
 	}
@@ -2399,7 +2404,7 @@ func (ls *LedgerState) genesisOverlayProtocolParamsForBlockInEpoch(
 }
 
 // genesisOverlayProtocolParamsForFutureEpoch resolves overlay parameters for
-// an epoch the ledger has not rolled into yet. The published epoch cache can
+// an epoch the ledger has not rolled into yet. The header forecast can
 // describe that epoch before its rollover persists its parameters, and the
 // persisted lookup returns the newest row at or before the epoch, which is an
 // older epoch's parameters without the update the rollover will enact. Reading
@@ -3885,31 +3890,32 @@ func slotFromHeaderValidationKey(key string) (uint64, error) {
 	return strconv.ParseUint(before, 10, 64)
 }
 
-// ensureEpochForSlot advances the epoch cache until it covers the target
-// slot, then returns the epoch. This handles the case where blockfetch
-// delivers blocks past an epoch boundary before the ledger processing
-// goroutine has run the full epoch rollover. The epoch nonce is computed
-// from chain data (the last block before the boundary), which is available
-// because blockfetch delivers blocks in order.
+// ensureEpochForSlot returns the epoch containing the target slot, forecasting
+// it if the published epoch cache does not reach it. This handles the case
+// where blockfetch delivers blocks past an epoch boundary before the ledger
+// processing goroutine has run the full epoch rollover. The epoch nonce is
+// computed from chain data (the last block before the boundary), which is
+// available because blockfetch delivers blocks in order.
 func (ls *LedgerState) ensureEpochForSlot(
 	ctx context.Context,
 	targetSlot uint64,
 ) (models.Epoch, error) {
-	if epoch, err := ls.epochForSlot(targetSlot); err == nil {
+	if epoch, err := ls.headerEpochForSlot(targetSlot); err == nil {
 		return epoch, nil
 	}
-	if err := ls.advanceEpochCacheToSlot(ctx, targetSlot); err != nil {
-		return models.Epoch{}, fmt.Errorf("advance epoch cache: %w", err)
+	if err := ls.forecastHeaderEpoch(ctx, targetSlot); err != nil {
+		return models.Epoch{}, fmt.Errorf("forecast epoch: %w", err)
 	}
-	return ls.epochForSlot(targetSlot)
+	return ls.headerEpochForSlot(targetSlot)
 }
 
-// advanceEpochCacheToSlot computes a same-era target epoch's parameters and
-// nonce from chain data and appends it to the in-memory epoch cache. This is a
-// lightweight alternative to the full processEpochRollover: it only populates
-// the nonce and epoch boundaries needed for header verification, without
-// running pparam updates, snapshot rotation, or DB writes.
-func (ls *LedgerState) advanceEpochCacheToSlot(
+// forecastHeaderEpoch computes a same-era target epoch's parameters and nonce
+// from chain data and keeps it as the header verifier's private forecast. This
+// is a lightweight alternative to the full processEpochRollover: it only
+// populates the nonce and epoch boundaries needed for header verification,
+// without running pparam updates, snapshot rotation, or DB writes. It takes no
+// ledger lock and publishes nothing.
+func (ls *LedgerState) forecastHeaderEpoch(
 	ctx context.Context,
 	targetSlot uint64,
 ) error {
@@ -3918,11 +3924,10 @@ func (ls *LedgerState) advanceEpochCacheToSlot(
 	if !ls.rollbackMutex.TryLock() {
 		return errHeaderVerificationContextUnavailable
 	}
-	ls.RLock()
 	snapshot := ls.loadConsensusSnapshot()
-	rollbackSeq := ls.lastLocalRollbackSeq
+	rollbackSeq := ls.lastLocalRollbackSeq.Load()
 	withdrawal := ls.chain.WithdrawalGeneration()
-	ls.RUnlock()
+	blockWithdrawals := ls.chain.BlockWithdrawalGeneration()
 	ls.rollbackMutex.Unlock()
 	if snapshot == nil {
 		return errors.New("epoch cache snapshot not yet published")
@@ -3960,52 +3965,19 @@ func (ls *LedgerState) advanceEpochCacheToSlot(
 		newStartSlot,
 		lastEpoch,
 	)
-	// If a rollback holds the boundary, then give up before the drain, so that
-	// a forecast that cannot publish does not wait for pins.
-	if !ls.rollbackMutex.TryLock() {
-		return errHeaderVerificationContextChanged
-	}
-	ls.rollbackMutex.Unlock()
-
-	// Drain header pins before taking the ledger lock or rollbackMutex: a pin
-	// holder can wait for a goroutine that waits for either.
-	//
-	// Fork candidate validation calls this with its metadata write transaction
-	// open, and a pin holder can wait for a goroutine that needs that writer.
-	// So it never waits for a pin: if one is held, it gives up, and the
-	// candidate is dropped with no verdict on its headers.
-	//
-	// The deferred finish runs after every unlock below.
-	var finishValidationTransition func()
-	if forkCandidateValidationFrom(ctx) {
-		finish, begun := ls.tryBeginTxValidationTransition()
-		if !begun {
-			return errHeaderVerificationContextUnavailable
-		}
-		finishValidationTransition = finish
-	} else {
-		finishValidationTransition = ls.beginTxValidationTransition()
-	}
-	defer finishValidationTransition()
 	// The rollback boundary covers both raw-chain and ledger rewinds,
 	// including the gap between their commits. Recheck both generations
-	// while holding that boundary through publication: a same-epoch rollback
-	// can change nonce inputs while leaving every cache-tail field unchanged.
+	// while holding it: a same-epoch rollback can change nonce inputs while
+	// leaving every cache-tail field unchanged.
 	if !ls.rollbackMutex.TryLock() {
 		return errHeaderVerificationContextChanged
 	}
-	ls.Lock()
-	unlock := func() {
-		ls.Unlock()
-		ls.rollbackMutex.Unlock()
-	}
-	if ls.lastLocalRollbackSeq != rollbackSeq ||
+	defer ls.rollbackMutex.Unlock()
+	if ls.lastLocalRollbackSeq.Load() != rollbackSeq ||
 		ls.chain.WithdrawalGeneration() != withdrawal {
-		unlock()
 		return errHeaderVerificationContextChanged
 	}
 	if nonceErr != nil {
-		unlock()
 		return fmt.Errorf(
 			"compute epoch nonce for epoch %d: %w",
 			targetEpoch.EpochId,
@@ -4025,46 +3997,30 @@ func (ls *LedgerState) advanceEpochCacheToSlot(
 		LastEpochBlockNonce: labNonce,
 	}
 
-	if len(ls.epochCache) == 0 {
-		unlock()
+	// An epoch rollover or reload may have replaced the cache during the
+	// computation, and TransitionInfo can become known without changing it.
+	current := ls.loadConsensusSnapshot()
+	if !sameEpochCache(current.epochCache, cache) {
 		return nil
 	}
-	lastCached := ls.epochCache[len(ls.epochCache)-1]
-	if lastCached.EpochId >= newEpoch.EpochId {
-		// Another goroutine or ledger processing already advanced
-		unlock()
-		return nil
-	}
-	// Verify the base epoch we used for computation is still the cache
-	// tail. An epoch rollover could have replaced it during computation.
-	if lastCached.EpochId != lastEpoch.EpochId ||
-		lastCached.StartSlot != lastEpoch.StartSlot ||
-		lastCached.LengthInSlots != lastEpoch.LengthInSlots ||
-		!bytes.Equal(lastCached.Nonce, lastEpoch.Nonce) {
-		unlock()
-		return nil
-	}
-	// TransitionInfo can become known without changing the cache tail while
-	// nonce computation is in flight. Recheck under the writer lock so that
-	// publication cannot race a newly-confirmed boundary and append a row with
-	// the source era's parameters on the other side.
 	if err := ls.validateEpochCacheForecastTo(
-		lastCached,
+		lastEpoch,
 		newEpoch.EpochId,
-		ls.currentEra.Id,
-		ls.transitionInfo,
+		current.currentEra.Id,
+		current.transitionInfo,
 	); err != nil {
-		unlock()
 		return err
 	}
-	newCache := make([]models.Epoch, len(ls.epochCache), len(ls.epochCache)+1)
-	copy(newCache, ls.epochCache)
-	ls.epochCache = append(newCache, newEpoch)
-	ls.publishSnapshotsLocked()
-	unlock()
+	ls.headerForecast.Store(&headerEpochForecast{
+		base:        cache,
+		cache:       appendForecastEpoch(cache, newEpoch),
+		eraID:       current.currentEra.Id,
+		transition:  current.transitionInfo,
+		withdrawals: blockWithdrawals,
+	})
 
 	ls.config.Logger.Debug(
-		"eagerly advanced epoch cache for header verification",
+		"forecast next epoch for header verification",
 		"new_epoch", newEpoch.EpochId,
 		"start_slot", newEpoch.StartSlot,
 		"nonce", hex.EncodeToString(newEpoch.Nonce),
@@ -4076,7 +4032,7 @@ func (ls *LedgerState) advanceEpochCacheToSlot(
 	return nil
 }
 
-// validateEpochCacheForecast rejects an eager cache advance that would cross
+// validateEpochCacheForecast rejects a forecast epoch that would cross
 // an era boundary. A configured TriggerAtEpoch is authoritative for the cache
 // tail's era. Otherwise TransitionKnown applies only when the tail still
 // belongs to the current era whose transition state was published.

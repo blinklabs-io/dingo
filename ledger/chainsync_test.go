@@ -5557,7 +5557,7 @@ func TestRollbackAtCurrentTipIsNoop(t *testing.T) {
 		bus.Unsubscribe(event.ChainsyncResyncEventType, subId)
 	})
 
-	preSeq := fixture.ls.lastLocalRollbackSeq
+	preSeq := fixture.ls.lastLocalRollbackSeq.Load()
 	require.NoError(
 		t,
 		fixture.ls.rollback(context.Background(), fixture.currentTip.Point),
@@ -5567,7 +5567,7 @@ func TestRollbackAtCurrentTipIsNoop(t *testing.T) {
 	assert.Equal(
 		t,
 		preSeq,
-		fixture.ls.lastLocalRollbackSeq,
+		fixture.ls.lastLocalRollbackSeq.Load(),
 		"lastLocalRollbackSeq should not advance for a no-op rollback",
 	)
 	testutil.RequireNoReceive(
@@ -10245,7 +10245,7 @@ func TestTryResolveForkDoesNotAdvanceLaggingLedgerTip(t *testing.T) {
 		[]byte(nil),
 		fixture.ancestorNonce...,
 	)
-	preRollbackSeq := fixture.ls.lastLocalRollbackSeq
+	preRollbackSeq := fixture.ls.lastLocalRollbackSeq.Load()
 
 	forkParentHash := testHashBytes("ahead-raw-chain-fork-parent")
 	forkParent := mockHeader{
@@ -10288,7 +10288,7 @@ func TestTryResolveForkDoesNotAdvanceLaggingLedgerTip(t *testing.T) {
 		t,
 		bytes.Equal(fixture.ancestorNonce, fixture.ls.currentTipBlockNonce),
 	)
-	assert.Equal(t, preRollbackSeq, fixture.ls.lastLocalRollbackSeq)
+	assert.Equal(t, preRollbackSeq, fixture.ls.lastLocalRollbackSeq.Load())
 	assert.Zero(t, fixture.ls.chain.HeaderCount())
 	assert.Equal(t, forkParent.slot, request.start.Slot)
 	assert.Equal(t, header.slot, request.end.Slot)
@@ -11271,7 +11271,7 @@ func TestRecoverAfterLocalRollbackSkipsConnectionCloseWhenPrimaryChainTipPastRol
 		fixture.ancestorNonce...,
 	)
 	fixture.ls.headerMismatchCounts = map[string]int{connIdKey(fixture.connId): 7}
-	fixture.ls.lastLocalRollbackSeq = 1
+	fixture.ls.lastLocalRollbackSeq.Store(1)
 	fixture.ls.lastLocalRollbackPoint = ocommon.Point{
 		Slot: fixture.ancestorTip.Point.Slot,
 		Hash: append([]byte(nil), fixture.ancestorTip.Point.Hash...),

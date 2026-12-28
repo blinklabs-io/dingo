@@ -37,7 +37,11 @@ func (ls *LedgerState) ElectingPoolStake(
 	slot uint64,
 	poolKeyHash lcommon.PoolKeyHash,
 ) (uint64, error) {
-	epochCache := ls.epochCacheSnapshot()
+	var epochCache []models.Epoch
+	if snapshot := ls.loadConsensusSnapshot(); snapshot != nil {
+		// The same epochs header verification resolves the slot against.
+		epochCache = ls.headerEpochCache(snapshot)
+	}
 	epoch, err := epochForSlotInCache(epochCache, slot)
 	if err != nil {
 		return 0, fmt.Errorf(
