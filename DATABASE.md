@@ -10735,12 +10735,12 @@ bytes above `0x7f`.
 
 ### `SaveRewardAccountOutputs` upsert
 
-Outputs repeating a natural key `(epoch, credential_tag, staking_key,
-pool_key_hash, reward_type)` are first collapsed to the latest one, since
-PostgreSQL rejects a multi-row upsert that targets one unique key twice. The
-remaining outputs are then sorted by `(credential_tag, staking_key, epoch,
+Outputs are first stably sorted by `(credential_tag, staking_key, epoch,
 pool_key_hash, reward_type)`, the key order of the credential-leading indexes, so
-the upserts touch their pages in order. Each chunk of the remaining outputs is one
+the upserts touch their pages in order. Outputs repeating a natural key `(epoch,
+credential_tag, staking_key, pool_key_hash, reward_type)` are then collapsed in one
+pass over adjacent rows to the latest one, since PostgreSQL rejects a multi-row
+upsert that targets one unique key twice; no map of the batch is built. Each chunk of the remaining outputs is one
 multi-row upsert into `reward_account_output`, conflicting on the primary key,
 then records each `(captured_slot, epoch)` pair of the chunk in
 `reward_account_output_slot`. Nothing is read back: a row is named by its
