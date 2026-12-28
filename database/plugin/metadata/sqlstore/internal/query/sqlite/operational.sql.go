@@ -851,15 +851,6 @@ func (q *Queries) DeleteProvisionalRewardSnapshot(ctx context.Context, arg Delet
 	return err
 }
 
-const deleteRewardAccountOutputsAfterSlot = `-- name: DeleteRewardAccountOutputsAfterSlot :exec
-DELETE FROM reward_account_output WHERE captured_slot > ?
-`
-
-func (q *Queries) DeleteRewardAccountOutputsAfterSlot(ctx context.Context, capturedSlot int64) error {
-	_, err := q.db.ExecContext(ctx, deleteRewardAccountOutputsAfterSlot, capturedSlot)
-	return err
-}
-
 const deleteRewardAccountOutputsForEpoch = `-- name: DeleteRewardAccountOutputsForEpoch :exec
 DELETE FROM reward_account_output WHERE epoch = ?
 `
@@ -2839,7 +2830,7 @@ func (q *Queries) GetPoolStakeSnapshotsByEpoch(ctx context.Context, arg GetPoolS
 }
 
 const getRewardAccountOutputs = `-- name: GetRewardAccountOutputs :many
-SELECT staking_key, pool_key_hash, reward_type, id, epoch, credential_tag,
+SELECT staking_key, pool_key_hash, reward_type, epoch, credential_tag,
        amount, spendable, guarded, captured_slot, boundary_slot
 FROM reward_account_output
 WHERE epoch = ?
@@ -2851,7 +2842,6 @@ type GetRewardAccountOutputsRow struct {
 	StakingKey    []byte
 	PoolKeyHash   []byte
 	RewardType    string
-	ID            int64
 	Epoch         int64
 	CredentialTag int64
 	Amount        string
@@ -2874,7 +2864,6 @@ func (q *Queries) GetRewardAccountOutputs(ctx context.Context, epoch int64) ([]G
 			&i.StakingKey,
 			&i.PoolKeyHash,
 			&i.RewardType,
-			&i.ID,
 			&i.Epoch,
 			&i.CredentialTag,
 			&i.Amount,
@@ -3940,7 +3929,7 @@ func (q *Queries) SavePoolStakeSnapshot(ctx context.Context, arg SavePoolStakeSn
 	return id, err
 }
 
-const saveRewardAccountOutput = `-- name: SaveRewardAccountOutput :one
+const saveRewardAccountOutput = `-- name: SaveRewardAccountOutput :exec
 INSERT INTO reward_account_output (
     staking_key, pool_key_hash, reward_type, epoch, credential_tag,
     amount, spendable, guarded, captured_slot, boundary_slot
@@ -3953,7 +3942,6 @@ ON CONFLICT (
     guarded = excluded.guarded,
     captured_slot = excluded.captured_slot,
     boundary_slot = excluded.boundary_slot
-RETURNING id
 `
 
 type SaveRewardAccountOutputParams struct {
@@ -3969,8 +3957,8 @@ type SaveRewardAccountOutputParams struct {
 	BoundarySlot  int64
 }
 
-func (q *Queries) SaveRewardAccountOutput(ctx context.Context, arg SaveRewardAccountOutputParams) (int64, error) {
-	row := q.db.QueryRowContext(ctx, saveRewardAccountOutput,
+func (q *Queries) SaveRewardAccountOutput(ctx context.Context, arg SaveRewardAccountOutputParams) error {
+	_, err := q.db.ExecContext(ctx, saveRewardAccountOutput,
 		arg.StakingKey,
 		arg.PoolKeyHash,
 		arg.RewardType,
@@ -3982,9 +3970,7 @@ func (q *Queries) SaveRewardAccountOutput(ctx context.Context, arg SaveRewardAcc
 		arg.CapturedSlot,
 		arg.BoundarySlot,
 	)
-	var id int64
-	err := row.Scan(&id)
-	return id, err
+	return err
 }
 
 const saveRewardAdaPots = `-- name: SaveRewardAdaPots :one

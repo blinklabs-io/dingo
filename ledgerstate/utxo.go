@@ -21,9 +21,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/internal/privatefile"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -706,12 +708,38 @@ func parseUTxOsFromFileWithProgress(
 // parseUTxOsFromOpenFileWithProgress is parseUTxOsFromFileWithProgress reading
 // an already-open file, for callers that resolved it through a directory handle
 // and must not have the name resolved again here. The caller closes f.
+//
+// A signed table that another user can rewrite is first copied into
+// scratchDir, so the digest and the decoder see bytes nobody else can change.
 func parseUTxOsFromOpenFileWithProgress(
 	f *os.File,
 	expectedDigest string,
+	scratchDir string,
 	callback UTxOCallback,
 	progress func(UTxOParseProgress),
 ) (int, error) {
+	// An empty digest is the unsigned path: v1, and any tree nothing vouched
+	// for. Those have nothing to check against, not permission to skip a check
+	// they have.
+	if expectedDigest != "" {
+		info, err := f.Stat()
+		if err != nil {
+			return 0, fmt.Errorf("inspecting tvar file: %w", err)
+		}
+		if !privatefile.Exclusive(info) {
+			private, err := copyTablePrivately(f, scratchDir)
+			if err != nil {
+				return 0, fmt.Errorf("copying tvar file: %w", err)
+			}
+			defer func() {
+				_ = private.Close()
+				// Already unlinked except where the platform refuses
+				// that for an open file.
+				_ = os.Remove(private.Name())
+			}()
+			f = private
+		}
+	}
 	data, cleanup, err := mmapFile(f)
 	if err != nil {
 		return 0, fmt.Errorf("reading tvar file: %w", err)
@@ -721,11 +749,8 @@ func parseUTxOsFromOpenFileWithProgress(
 	// is gigabytes, so it cannot be read into a buffer the way the state file
 	// is; mapping it once and hashing what was mapped is the nearest thing —
 	// the decoder below walks these same bytes, so nothing re-reads the file
-	// between the check and the parse.
-	//
-	// An empty digest is the unsigned path: v1, and any tree nothing vouched
-	// for. Those have nothing to check against, not permission to skip a check
-	// they have.
+	// between the check and the parse. A mapping still follows writes to its
+	// file, which is why only an exclusive file is mapped here.
 	if expectedDigest != "" {
 		sum := sha256.Sum256(data)
 		if got := hex.EncodeToString(sum[:]); got != expectedDigest {
@@ -736,6 +761,25 @@ func parseUTxOsFromOpenFileWithProgress(
 		}
 	}
 	return parseUTxOsFromMapped(data, callback, progress)
+}
+
+// copyTablePrivately copies src into a new file only this user can open,
+// unlinked at once so it goes away with its descriptor.
+func copyTablePrivately(src *os.File, dir string) (*os.File, error) {
+	if _, err := src.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	dst, err := os.CreateTemp(dir, "utxo-table-*.tmp")
+	if err != nil {
+		return nil, err
+	}
+	_ = os.Remove(dst.Name())
+	if _, err := io.Copy(dst, src); err != nil {
+		_ = dst.Close()
+		_ = os.Remove(dst.Name())
+		return nil, err
+	}
+	return dst, nil
 }
 
 // ErrTableDigestMismatch reports a UTxO-HD table whose mapped contents are not

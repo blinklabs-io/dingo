@@ -989,6 +989,7 @@ func validatePreAlonzoTx(
 			rule.validationFunc(tx, slot, ls, pp), tx, slot, ls, pp,
 		))
 	}
+	errs = withSkippedMissingWitnesses(errs, tx, slot, ls, pp)
 	errs = append(errs, ValidateTxSize(tx, maxTxSize))
 	errs = append(errs, ValidateTxFee(tx, minFeeA, minFeeB, nil, nil))
 	return errors.Join(errs...)
@@ -1415,6 +1416,11 @@ func referencedScriptUtxos(
 func DeclaredExUnits(
 	tx lcommon.Transaction,
 ) (lcommon.ExUnits, error) {
+	if dijkstraTx, ok := tx.(*gdijkstra.DijkstraTransaction); ok {
+		if total, valid := declaredDijkstraExUnits(dijkstraTx); valid {
+			return total, nil
+		}
+	}
 	mem, steps, err := declaredExUnitsBig(tx)
 	if err != nil {
 		return lcommon.ExUnits{}, err
@@ -1428,6 +1434,38 @@ func DeclaredExUnits(
 		)
 	}
 	return lcommon.ExUnits{Memory: mem.Int64(), Steps: steps.Int64()}, nil
+}
+
+// declaredDijkstraExUnits reads concrete witness maps without boxing witness
+// sets or redeemer iterators. Invalid values use the general path for its
+// detailed error.
+func declaredDijkstraExUnits(
+	tx *gdijkstra.DijkstraTransaction,
+) (lcommon.ExUnits, bool) {
+	var total lcommon.ExUnits
+	add := func(redeemers map[lcommon.RedeemerKey]lcommon.RedeemerValue) bool {
+		for _, redeemer := range redeemers {
+			units := redeemer.ExUnits
+			if units.Memory < 0 || units.Steps < 0 ||
+				units.Memory > math.MaxInt64-total.Memory ||
+				units.Steps > math.MaxInt64-total.Steps {
+				return false
+			}
+			total.Memory += units.Memory
+			total.Steps += units.Steps
+		}
+		return true
+	}
+	if !add(tx.WitnessSet.WsRedeemers.Redeemers) {
+		return lcommon.ExUnits{}, false
+	}
+	subTxs := tx.Body.TxSubTransactions.Items()
+	for i := range subTxs {
+		if !add(subTxs[i].WitnessSet.WsRedeemers.Redeemers) {
+			return lcommon.ExUnits{}, false
+		}
+	}
+	return total, true
 }
 
 // declaredExUnitsBig sums the declared redeemer execution units without an

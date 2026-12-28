@@ -45,7 +45,7 @@ func stakeReaders(store *Store) []stakeReader {
 	return []stakeReader{
 		{
 			name: "unjournaled credits rollback", table: "rao",
-			wantIndex: "idx_reward_account_output_epoch_pool_cred_type",
+			wantIndex: "PRIMARY KEY",
 			query:     store.unjournaledRewardCreditsSQL(""),
 			args:      []any{0, 100},
 		},

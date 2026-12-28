@@ -66,7 +66,8 @@ func blockStoreChainState(key string) bool {
 	switch key {
 	case DeferredHeaderFloorKey, HistoryExpiryCursorKey, HistoryExpiryHeldKey,
 		ConsensusProviderIdentityKey, ImmutableUtxoOffsetsTipKey,
-		RollbackHighWaterKey, PendingTruncateKey, RollbackIntentKey:
+		RollbackHighWaterKey, PendingTruncateKey, RollbackIntentKey,
+		UndeliveredRollbackKey:
 		return true
 	}
 	return strings.HasPrefix(key, legacyDeferredHeaderMarkerSyncPrefix) ||
@@ -228,6 +229,7 @@ func (d *Database) ClearImportedChainState() error {
 		RollbackHighWaterKey,
 		PendingTruncateKey,
 		RollbackIntentKey,
+		UndeliveredRollbackKey,
 		TipRevertPendingKey,
 	} {
 		if err := d.DeleteChainState(name, nil); err != nil {

@@ -676,6 +676,24 @@ func (c *Chain) originHeaderPrevHashValid(
 	return !slices.ContainsFunc(prevHash, func(b byte) bool { return b != 0 })
 }
 
+// CheckOriginHeader reports whether header may be queued as the first header
+// of this chain once it has been rolled back to origin, by the rules the
+// header queue applies there: the block number must be firstBlockNumber, and
+// the previous hash must satisfy originHeaderPrevHashValid. It returns the
+// error the queue would return, so a caller can refuse a replacement chain
+// before discarding the selected one.
+func (c *Chain) CheckOriginHeader(header ledger.BlockHeader) error {
+	prevHash := header.PrevHash()
+	if !firstBlockNumberValid(header.BlockNumber()) ||
+		!c.originHeaderPrevHashValid(header, prevHash.Bytes()) {
+		return newBlockNotFitChainOriginError(
+			header.Hash().String(),
+			prevHash.String(),
+		)
+	}
+	return nil
+}
+
 func (c *Chain) headerTip() ochainsync.Tip {
 	if len(c.headers) == 0 {
 		return c.currentTip

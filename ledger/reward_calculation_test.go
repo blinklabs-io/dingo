@@ -6615,9 +6615,7 @@ func rewardCalcNormalizeAccountOutputs(
 ) []models.RewardAccountOutput {
 	ret := make([]models.RewardAccountOutput, len(outputs))
 	for i, output := range outputs {
-		normalized := *output
-		normalized.ID = 0
-		ret[i] = normalized
+		ret[i] = *output
 	}
 	return ret
 }

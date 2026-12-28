@@ -923,6 +923,7 @@ func (a *NodeAdapter) LatestProtocolParamsJSON() ([]byte, error) {
 // EpochProtocolParams returns protocol parameters for the
 // requested epoch.
 func (a *NodeAdapter) EpochProtocolParams(
+	ctx context.Context,
 	epoch uint64,
 ) (ProtocolParamsInfo, error) {
 	// Resolve the era active at the requested epoch via the epoch
@@ -936,7 +937,7 @@ func (a *NodeAdapter) EpochProtocolParams(
 	// epoch-rollover commit landing between them can't surface a
 	// row whose era_id disagrees with the era chosen by GetEpoch.
 	db := a.db()
-	txn := db.Transaction(context.Background(), false)
+	txn := db.Transaction(ctx, false)
 	defer txn.Release()
 	epochRow, err := db.GetEpoch(epoch, txn)
 	if err != nil {
@@ -1012,7 +1013,7 @@ func (a *NodeAdapter) EpochProtocolParams(
 	}
 	if a.ledgerState != nil {
 		pparams, err = a.ledgerState.EpochPParamsForReporting(
-			context.Background(), db, txn, epoch, pparams,
+			ctx, db, txn, epoch, pparams,
 		)
 		if err != nil {
 			return ProtocolParamsInfo{}, fmt.Errorf(
@@ -2625,6 +2626,7 @@ func (a *NodeAdapter) PoolsRetiring(
 // the on-chain anchor from the latest registration plus the off-chain
 // document fields when the cached fetch succeeded.
 func (a *NodeAdapter) PoolMetadata(
+	ctx context.Context,
 	poolID string,
 ) (PoolMetadataInfo, error) {
 	poolKeyHash, err := parsePoolID(poolID)
@@ -2633,7 +2635,7 @@ func (a *NodeAdapter) PoolMetadata(
 	}
 
 	db := a.db()
-	txn := db.Transaction(context.Background(), false)
+	txn := db.Transaction(ctx, false)
 	defer txn.Release()
 
 	pool, err := db.Metadata().GetPool(

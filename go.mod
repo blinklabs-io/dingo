@@ -16,7 +16,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/credentials v1.22.2
 	github.com/aws/aws-sdk-go-v2/feature/s3/manager v1.23.13
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.114.10
-	github.com/aws/smithy-go v1.31.2
+	github.com/aws/smithy-go v1.32.1
 	github.com/blinklabs-io/bark v0.7.0
 	github.com/blinklabs-io/bursa v0.32.0
 	github.com/blinklabs-io/dingo/sdk v0.1.0
@@ -32,7 +32,7 @@ require (
 	github.com/fxamacker/cbor/v2 v2.10.0
 	github.com/getsops/sops/v3 v3.13.3
 	github.com/go-sql-driver/mysql v1.11.0
-	github.com/google/jsonschema-go v0.4.3
+	github.com/google/jsonschema-go v0.4.4
 	github.com/google/uuid v1.6.0
 	github.com/gorilla/websocket v1.5.4-0.20240701034025-d67f41855da4
 	github.com/ipfs/go-cid v0.6.2

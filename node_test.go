@@ -2936,6 +2936,119 @@ func TestEffectiveBarkHostDefaultsToLoopbackWhenLifecycleEnabled(t *testing.T) {
 	require.Equal(t, "10.0.0.5", effectiveBarkHost("10.0.0.5", false))
 }
 
+// TestEffectiveBarkTLSFilePaths covers Bark's own key pair: it wins whole
+// over the shared tlsCertFilePath/tlsKeyFilePath pair when either half is
+// set, and leaving both empty serves the shared pair as before.
+func TestEffectiveBarkTLSFilePaths(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name                      string
+		barkCert, barkKey         string
+		sharedCert, sharedKey     string
+		wantCertFile, wantKeyFile string
+	}{
+		{
+			name:         "bark pair overrides shared pair",
+			barkCert:     "/bark/tls.crt",
+			barkKey:      "/bark/tls.key",
+			sharedCert:   "/shared/tls.crt",
+			sharedKey:    "/shared/tls.key",
+			wantCertFile: "/bark/tls.crt",
+			wantKeyFile:  "/bark/tls.key",
+		},
+		{
+			name:         "empty bark pair falls back to shared pair",
+			sharedCert:   "/shared/tls.crt",
+			sharedKey:    "/shared/tls.key",
+			wantCertFile: "/shared/tls.crt",
+			wantKeyFile:  "/shared/tls.key",
+		},
+		{
+			name:         "bark pair without a shared pair",
+			barkCert:     "/bark/tls.crt",
+			barkKey:      "/bark/tls.key",
+			wantCertFile: "/bark/tls.crt",
+			wantKeyFile:  "/bark/tls.key",
+		},
+		{
+			name: "nothing set serves plaintext",
+		},
+		{
+			// Never paired with the shared key: configValidate refuses
+			// the half pair.
+			name:         "half bark pair is not completed from shared pair",
+			barkCert:     "/bark/tls.crt",
+			sharedCert:   "/shared/tls.crt",
+			sharedKey:    "/shared/tls.key",
+			wantCertFile: "/bark/tls.crt",
+		},
+	} {
+		certFile, keyFile := effectiveBarkTLSFilePaths(
+			tc.barkCert, tc.barkKey, tc.sharedCert, tc.sharedKey,
+		)
+		assert.Equalf(t, tc.wantCertFile, certFile, "%s: cert", tc.name)
+		assert.Equalf(t, tc.wantKeyFile, keyFile, "%s: key", tc.name)
+	}
+}
+
+// TestBarkTLSOptionsLeaveUtxorpcTLS checks the options end to end: Bark's own
+// key pair reaches Bark, while UTxO RPC keeps the shared pair from
+// WithUtxorpcTlsCertFilePath/WithUtxorpcTlsKeyFilePath.
+func TestBarkTLSOptionsLeaveUtxorpcTLS(t *testing.T) {
+	t.Parallel()
+
+	utxorpcCertFile := func(t *testing.T, cfg Config) string {
+		t.Helper()
+		merged, err := cfg.apiProviderConfig(
+			plugin.CapabilityAPIUtxorpc,
+			plugin.Selection{
+				Provider: "builtin",
+				Config:   map[string]any{"port": uint(9090)},
+			},
+		)
+		require.NoError(t, err)
+		tlsPolicy, err := apiconfig.DecodeTLSPolicy(merged.Config)
+		require.NoError(t, err)
+		effective, err := tlsPolicy.Resolve("test")
+		require.NoError(t, err)
+		require.True(t, effective.Enabled)
+		return effective.CertFilePath
+	}
+
+	cfg := NewConfig(
+		WithUtxorpcTlsCertFilePath("/shared/tls.crt"),
+		WithUtxorpcTlsKeyFilePath("/shared/tls.key"),
+		WithBarkTlsCertFilePath("/bark/tls.crt"),
+		WithBarkTlsKeyFilePath("/bark/tls.key"),
+	)
+	certFile, keyFile := effectiveBarkTLSFilePaths(
+		cfg.barkTlsCertFilePath,
+		cfg.barkTlsKeyFilePath,
+		cfg.tlsCertFilePath,
+		cfg.tlsKeyFilePath,
+	)
+	assert.Equal(t, "/bark/tls.crt", certFile)
+	assert.Equal(t, "/bark/tls.key", keyFile)
+	assert.Equal(t, "/shared/tls.crt", cfg.TlsCertFilePath())
+	assert.Equal(t, "/shared/tls.key", cfg.TlsKeyFilePath())
+	assert.Equal(t, "/shared/tls.crt", utxorpcCertFile(t, cfg))
+
+	shared := NewConfig(
+		WithUtxorpcTlsCertFilePath("/shared/tls.crt"),
+		WithUtxorpcTlsKeyFilePath("/shared/tls.key"),
+	)
+	certFile, keyFile = effectiveBarkTLSFilePaths(
+		shared.barkTlsCertFilePath,
+		shared.barkTlsKeyFilePath,
+		shared.tlsCertFilePath,
+		shared.tlsKeyFilePath,
+	)
+	assert.Equal(t, "/shared/tls.crt", certFile)
+	assert.Equal(t, "/shared/tls.key", keyFile)
+	assert.Equal(t, "/shared/tls.crt", utxorpcCertFile(t, shared))
+}
+
 func newNodeTestConnId(id uint) ouroboros.ConnectionId {
 	return connection.NewConnectionId(
 		&net.TCPAddr{
@@ -4693,7 +4806,7 @@ func TestNewOuroborosConfigDoesNotInitiateLegacyLeiosVotes(t *testing.T) {
 	t.Parallel()
 
 	n := &Node{config: NewConfig()}
-	cfg := n.newOuroborosConfig(true, 0, 0)
+	cfg := n.newOuroborosConfig(true, 0)
 
 	assert.False(t, cfg.EnableLeiosVotes,
 		"prototype nodes must diffuse votes over leios-notify")
@@ -4726,7 +4839,7 @@ func TestNewOuroborosConfigCarriesTxSubmissionRate(t *testing.T) {
 			assert.Equal(
 				t,
 				tc.want,
-				n.newOuroborosConfig(false, 0, 0).MaxTxSubmissionsPerSecond,
+				n.newOuroborosConfig(false, 0).MaxTxSubmissionsPerSecond,
 			)
 		})
 	}
@@ -4746,7 +4859,7 @@ func TestNewOuroborosConfigCarriesMempoolRole(t *testing.T) {
 	role := &configTestMempoolRole{}
 	n := &Node{config: NewConfig(), chainMempool: role}
 
-	assert.Same(t, role, n.newOuroborosConfig(false, 0, 0).ChainMempool)
+	assert.Same(t, role, n.newOuroborosConfig(false, 0).ChainMempool)
 }
 
 // The behind-tip chainsync resync is gated on chain selection having no best
@@ -4755,7 +4868,7 @@ func TestNewOuroborosConfigReportsChainSelectionBestPeer(t *testing.T) {
 	t.Parallel()
 
 	n := &Node{config: NewConfig()}
-	cfg := n.newOuroborosConfig(false, 0, 0)
+	cfg := n.newOuroborosConfig(false, 0)
 	require.NotNil(t, cfg.ChainsyncHasBestPeer)
 	assert.False(t, cfg.ChainsyncHasBestPeer(), "no chain selector")
 
@@ -4890,6 +5003,23 @@ func TestConfigValidateRejectsMagicOutsideGenesis(t *testing.T) {
 		WithNetworkMagic(2), WithCardanoNodeConfig(nodeCfg), listener,
 	)}
 	require.NoError(t, n.configValidate())
+}
+
+// A half-set Bark key pair must fail validation: Bark serves TLS only when
+// both files are set, so it would otherwise serve plaintext with no error.
+func TestConfigValidateRejectsHalfBarkTLSKeyPair(t *testing.T) {
+	t.Parallel()
+	for _, opt := range []ConfigOptionFunc{
+		WithBarkTlsCertFilePath("/bark/tls.crt"),
+		WithBarkTlsKeyFilePath("/bark/tls.key"),
+	} {
+		n := &Node{config: NewConfig(opt)}
+		require.ErrorContains(
+			t, n.configValidate(),
+			"WithBarkTlsCertFilePath and WithBarkTlsKeyFilePath must be "+
+				"set together",
+		)
+	}
 }
 
 // The operator minimum pool margin must reach the ledger the node builds, or

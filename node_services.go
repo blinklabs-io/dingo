@@ -21,7 +21,9 @@ import (
 	"log/slog"
 	"slices"
 
+	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/ledger/forging"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
@@ -46,6 +48,16 @@ type NodeServiceEnv struct {
 	// PoolStakes returns each pool's leader-election stake in epoch, in the
 	// order given; a pool without stake there has zero.
 	PoolStakes func(epoch uint64, pools []lcommon.PoolKeyHash) ([]uint64, error)
+	// ImmutableDir returns the local ImmutableDB directory, and false when
+	// the node keeps none.
+	ImmutableDir func() (string, bool)
+	// StakeDistribution returns every pool's leader-election stake in the
+	// epoch after the ledger's current one.
+	StakeDistribution func(epoch uint64) (map[lcommon.PoolKeyHash]uint64, error)
+	// ChainTip returns the epoch and block number of the ledger tip.
+	ChainTip func() (epoch, block uint64, err error)
+	// Database is the node's database, open for as long as the service runs.
+	Database *database.Database
 }
 
 // NodeService is a component that runs for the lifetime of the node. It
@@ -90,6 +102,11 @@ func (n *Node) startNodeServices(
 		WallClockSlot:  n.ledgerState.WallClockSlotFromConfirmedHistory,
 		ChainName:      n.config.chainInstanceName,
 		PoolStakes:     ledgerPoolStakes(n.ledgerState),
+
+		ImmutableDir:      n.localImmutableDir(n.db),
+		StakeDistribution: n.ledgerState.NextEpochElectingStakeDistribution,
+		ChainTip:          ledgerChainTip(n.ledgerState),
+		Database:          n.db,
 	}
 	for _, service := range n.config.services {
 		stop, err := service(ctx, env)
@@ -188,5 +205,32 @@ func ledgerPoolStakes(
 			}
 		}
 		return stakes, nil
+	}
+}
+
+// localImmutableDir reports db's ImmutableDB directory when it holds the whole
+// immutable chain: history expiry keeps no ImmutableDB, and a remote provider
+// does not keep the chunk files local.
+func (n *Node) localImmutableDir(
+	db *database.Database,
+) func() (string, bool) {
+	enabled := n.immutableEnabled()
+	return func() (string, bool) {
+		if _, ok := db.ImmutableState(); !ok || !enabled ||
+			db.ImmutableChunksPublished() {
+			return "", false
+		}
+		return db.ImmutableDir(), true
+	}
+}
+
+func ledgerChainTip(ls *ledger.LedgerState) func() (uint64, uint64, error) {
+	return func() (uint64, uint64, error) {
+		tip := ls.Tip()
+		epoch, err := ls.SlotToEpoch(tip.Point.Slot)
+		if err != nil {
+			return 0, 0, err
+		}
+		return epoch.EpochId, tip.BlockNumber, nil
 	}
 }

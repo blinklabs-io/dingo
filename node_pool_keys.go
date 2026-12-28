@@ -40,6 +40,7 @@ type producerKeys struct {
 	agentClientCertFile   string
 	agentClientKeyFile    string
 	agentServerSPKISHA256 string
+	agentCAFile           string
 	agentProfile          string
 	agentShared           bool
 }
@@ -77,6 +78,7 @@ func producerKeysFromPool(p BlockProducerPool) producerKeys {
 		agentClientCertFile:   p.ShelleyKESAgentClientCertFile,
 		agentClientKeyFile:    p.ShelleyKESAgentClientKeyFile,
 		agentServerSPKISHA256: p.ShelleyKESAgentServerSPKISHA256,
+		agentCAFile:           p.ShelleyKESAgentCAFile,
 		agentProfile:          p.ShelleyKESAgentProfile,
 		agentShared:           p.ShelleyKESAgentShared,
 	}
@@ -126,6 +128,7 @@ func (n *Node) primaryKeySource() *poolKeySource {
 			agentClientCertFile:   n.config.shelleyKESAgentClientCertFile,
 			agentClientKeyFile:    n.config.shelleyKESAgentClientKeyFile,
 			agentServerSPKISHA256: n.config.shelleyKESAgentServerSPKISHA256,
+			agentCAFile:           n.config.shelleyKESAgentCAFile,
 			agentProfile:          n.config.shelleyKESAgentProfile,
 			agentShared:           n.config.shelleyKESAgentShared,
 		},
@@ -514,6 +517,7 @@ func (ks *poolKeySource) newKESAgentSignClient(
 		ClientCertFile:    ks.keys.agentClientCertFile,
 		ClientKeyFile:     ks.keys.agentClientKeyFile,
 		ServerSPKISHA256:  ks.keys.agentServerSPKISHA256,
+		ServerCAFile:      ks.keys.agentCAFile,
 		Plaintext:         ks.keys.agentPlaintext,
 		Profile:           ks.keys.agentProfile,
 		KESVKey:           opCertKey.VKey,

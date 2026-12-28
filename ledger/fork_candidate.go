@@ -436,7 +436,15 @@ func (ls *LedgerState) finishForkCandidate(candidate *forkCandidate) {
 		!pointMatches(ls.chain.Tip().Point, candidate.localTip.Point) {
 		return
 	}
-	if err := ls.rollbackChainAndStateDeferredIf(
+	// Readers are held from before the rewind commits until the ledger
+	// applies the fork's last block, so none sees the ancestor between the
+	// two commits. Every way out that leaves the fork unapplied ends the hold.
+	// The chain switch spans the chain's rewind and the fork joining it.
+	var (
+		hold *forkSwitchHold
+		sw   *chainSwitch
+	)
+	if err := ls.rollbackChainAndStateForSwitch(
 		ls.lifecycleContext(),
 		candidate.ancestor,
 		&pending,
@@ -446,9 +454,18 @@ func (ls *LedgerState) finishForkCandidate(candidate *forkCandidate) {
 				!ls.forkCandidateContextCurrent(candidate) {
 				return errors.New("validated fork candidate is stale")
 			}
+			sw = ls.beginChainSwitch()
 			return nil
 		},
+		func() {
+			hold = ls.beginForkSwitchHold(
+				candidate.ancestor.Slot,
+				candidate.path[len(candidate.path)-1].Point.Slot,
+			)
+		},
 	); err != nil {
+		ls.endForkSwitchHold(hold)
+		ls.endChainSwitch(sw)
 		outcome, observationErr = "rollback_failed", err
 		ls.config.Logger.Warn(
 			"validated fork candidate became unavailable before switch",
@@ -457,8 +474,11 @@ func (ls *LedgerState) finishForkCandidate(candidate *forkCandidate) {
 		)
 		return
 	}
+	ls.forkSwitchRewound(hold)
 	tail, err := ls.installForkCandidate(candidate, &pending)
+	ls.endChainSwitch(sw)
 	if err != nil {
+		ls.endForkSwitchHold(hold)
 		outcome, observationErr = "install_failed", err
 		// The chain now sits at the ancestor with the suffix dropped, and the
 		// peer will not resend it on its own: drop what was queued and
@@ -592,6 +612,14 @@ func (ls *LedgerState) validateForkCandidate(
 	if !pointMatches(ls.chain.Tip().Point, localTip.Point) {
 		return errors.New("selected chain changed during fork candidate fetch")
 	}
+	// Installing an origin-rooted candidate first rewinds the selected chain
+	// to origin, so a first header the chain would refuse there must be
+	// refused here. validateBlockOrder has no parent to check it against.
+	if ancestor.Slot == 0 && len(ancestor.Hash) == 0 {
+		if err := ls.chain.CheckOriginHeader(blocks[0].Header()); err != nil {
+			return fmt.Errorf("fork candidate cannot start at origin: %w", err)
+		}
+	}
 	ctx = context.WithValue(ctx, forkCandidateValidationContextKey{}, true)
 	// The floor is read before the transaction opens: a writer holding the
 	// ledger lock may wait for a database connection this transaction holds.
@@ -642,11 +670,15 @@ func (ls *LedgerState) validateForkCandidate(
 			return err
 		}
 		synthetic := resolveSyntheticV2CostModel(syntheticValue, pparams)
-		parentBlock, err := database.BlockByPointTxn(
-			dbadapter.Unwrap(txn), ancestor,
-		)
-		if err != nil {
-			return fmt.Errorf("load fork validation ancestor: %w", err)
+		// The zero block describes an origin ancestor, which is not stored.
+		var parentBlock models.Block
+		if ancestor.Slot > 0 || len(ancestor.Hash) > 0 {
+			parentBlock, err = database.BlockByPointTxn(
+				dbadapter.Unwrap(txn), ancestor,
+			)
+			if err != nil {
+				return fmt.Errorf("load fork validation ancestor: %w", err)
+			}
 		}
 		parent := envelopeParentFromTip(
 			parentBlock.Slot,
@@ -682,6 +714,25 @@ func (ls *LedgerState) validateForkCandidate(
 			ls.setValidationConsensus(txn, &candidate)
 		}
 		stageConsensus()
+		// Block application rejects a Byron block whose issuer or update
+		// rules fail against the PBFT state, which the rollback would leave
+		// the node holding: check the suffix against the state at the
+		// intersection first.
+		// The state is also needed when the suffix leaves Byron directly
+		// after the intersection, for the Byron-to-Shelley gate. An
+		// intersection past Byron holds no Byron state to read: a Byron
+		// block extending it fails the era order check in block validation.
+		trackByronPBFT := currentEra.Id == byron.EraIdByron
+		var byronPBFT byronPBFTState
+		if trackByronPBFT {
+			byronPBFT, err = ls.byronPBFTStateAtTip(ctx, runningTip)
+			if err != nil {
+				return fmt.Errorf(
+					"load fork validation Byron PBFT state: %w",
+					err,
+				)
+			}
+		}
 		for i, block := range blocks {
 			if block.SlotNumber() >= currentEpoch.StartSlot+
 				uint64(currentEpoch.LengthInSlots) {
@@ -689,7 +740,7 @@ func (ls *LedgerState) validateForkCandidate(
 				currentEpoch, currentEra, pparams, prevPParams, synthetic,
 					transitionErr = ls.tickForkCandidateEpoch(
 					ctx, txn, runningTip, block, currentEpoch, currentEra,
-					pparams, prevPParams, synthetic,
+					pparams, prevPParams, synthetic, byronPBFT,
 				)
 				if transitionErr != nil {
 					return transitionErr
@@ -721,6 +772,14 @@ func (ls *LedgerState) validateForkCandidate(
 				}
 			}
 			point := ocommon.NewPoint(block.SlotNumber(), block.Hash().Bytes())
+			if trackByronPBFT && block.Era().Id == byron.EraIdByron {
+				byronPBFT, err = ls.advanceByronPBFTState(
+					ctx, byronPBFT, block, true,
+				)
+				if err != nil {
+					return classifyByronPBFTApplyError(point, err, true)
+				}
+			}
 			var offsets *database.BlockIngestionResult
 			if len(block.Transactions()) > 0 {
 				indexer := database.NewBlockIndexer(point.Slot, point.Hash)
@@ -733,9 +792,15 @@ func (ls *LedgerState) validateForkCandidate(
 					)
 				}
 			}
+			// A Byron block validates against the parameters its update
+			// state adopted for its epoch, as block application does.
+			blockPParams := pparams
+			if trackByronPBFT {
+				blockPParams = byronBlockPParams(block, byronPBFT, pparams)
+			}
 			delta, err := ls.ledgerProcessBlock(
 				ctx, txn, point, block, true, true, false,
-				expectedPrevHash, parent, offsets, currentEra, pparams,
+				expectedPrevHash, parent, offsets, currentEra, blockPParams,
 				prevPParams, currentEpoch.EpochId, currentEpoch.StartSlot,
 				synthetic,
 			)
@@ -804,6 +869,7 @@ func (ls *LedgerState) tickForkCandidateEpoch(
 	currentPParams lcommon.ProtocolParameters,
 	prevPParams lcommon.ProtocolParameters,
 	synthetic bool,
+	byronPBFT byronPBFTState,
 ) (
 	models.Epoch,
 	eras.EraDesc,
@@ -844,6 +910,21 @@ func (ls *LedgerState) tickForkCandidateEpoch(
 		headerMajorKnown,
 		targetEpoch.EpochId,
 	)
+	// Block application refuses a boundary that leaves Byron before its
+	// update state has a stable candidate for the next era, so the candidate
+	// must too, against the state advanced along the candidate.
+	if currentEra.Id == byron.EraIdByron {
+		if entry, ok := ls.byronVersionTriggerEntry(); ok {
+			if _, _, err := ls.checkByronShelleyTransition(
+				byronPBFT, entry, targetEpoch.EpochId, targetEraID,
+			); err != nil {
+				return currentEpoch, currentEra, currentPParams,
+					prevPParams, synthetic, fmt.Errorf(
+						"candidate byron transition: %w", err,
+					)
+			}
+		}
+	}
 	targetEraID, err = ls.authorizeBoundaryEra(
 		ctx,
 		boundaryEraInputs{

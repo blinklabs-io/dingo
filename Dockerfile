@@ -37,12 +37,12 @@ RUN GOFLAGS="-tags=dingo_extra_plugins,antithesis" `go env GOPATH`/bin/antithesi
 WORKDIR /antithesis/customer
 RUN make CGO_ENABLED=1 BUILD_TAGS="dingo_extra_plugins antithesis" build
 
-FROM ghcr.io/blinklabs-io/cardano-cli:11.4.0.0-2@sha256:a406a55bb9bbf730879c97e2bc8bfe66fbc531afea86115850a7102bb2d46c88 AS cardano-cli
-FROM ghcr.io/blinklabs-io/cardano-configs:20261223-1@sha256:874e4125ed0f2e8c4d38a18c40f17634ccef0f19839fdc3eb703ca7115cdc07c AS cardano-configs
+FROM ghcr.io/blinklabs-io/cardano-cli:12.0.0.0-1@sha256:cead48115b749b013937fef6d70efa888a48b9cb5ba46c1c0ef2a2c92533cd6d AS cardano-cli
+FROM ghcr.io/blinklabs-io/cardano-configs:20261227-1@sha256:5046aae65a85677dcfd90be0c9af10004db5b9a316a975e501bfb002f9f84672 AS cardano-configs
 FROM ghcr.io/blinklabs-io/nview:0.17.0@sha256:9b3c78702d3074cae7fe410e8594d98dbac7414ffb5512b00877558964a956b8 AS nview
-FROM ghcr.io/blinklabs-io/txtop:0.17.0@sha256:ac64eec8467f579d01a7cf070e9d006b7b509e31cd1d701b5882933f3b8f7b42 AS txtop
+FROM ghcr.io/blinklabs-io/txtop:0.17.1@sha256:cb02c5bc236fbf996cf34f9ebfe952dbd8ec396c3a208ab38840fb460fb410f9 AS txtop
 
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS dingo
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS dingo
 # pg_dump/pg_restore version compatibility is asymmetric and narrower than
 # it first appears, confirmed by actually running both directions against
 # real Postgres 16/17 servers while building this image:

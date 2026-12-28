@@ -114,8 +114,13 @@ func (s *syncServiceServer) FetchBlock(
 			points = append(points, point)
 		}
 	} else {
-		point := s.utxorpc.config.LedgerState.Tip().Point
-		points = append(points, point)
+		// The tip block is never a fork switch's ancestor, which the
+		// switch is about to replace.
+		tip, err := s.utxorpc.config.LedgerState.SettledTip(ctx)
+		if err != nil {
+			return nil, err
+		}
+		points = append(points, tip.Point)
 	}
 
 	budget := byteBudget{limit: s.utxorpc.config.MaxResponseBytes}
@@ -324,8 +329,13 @@ func (s *syncServiceServer) FollowTip(
 			points = append(points, point)
 		}
 	} else {
-		point := s.utxorpc.config.LedgerState.Tip().Point
-		points = append(points, point)
+		// A follower starting at the tip is never reset to a fork
+		// switch's ancestor.
+		tip, err := s.utxorpc.config.LedgerState.SettledTip(ctx)
+		if err != nil {
+			return err
+		}
+		points = append(points, tip.Point)
 	}
 
 	// The points are in order of preference: start from the first one on the
@@ -366,10 +376,16 @@ func (s *syncServiceServer) FollowTip(
 
 	// Open with a reset to the point the stream follows from: a client that
 	// offered several intersect candidates cannot otherwise tell which one
-	// matched, and one that offered none learns the tip it starts at.
+	// matched, and one that offered none learns the tip it starts at. A
+	// stream opened during a fork switch reports the tip after the switch,
+	// not the ancestor the chain was rewound to.
+	openTip, err := s.utxorpc.config.LedgerState.ForkSwitchPrimaryChainTip(ctx)
+	if err != nil {
+		return err
+	}
 	resetResp, err := s.followTipResponse(
 		&chain.ChainIteratorResult{Point: *point, Rollback: true},
-		s.utxorpc.config.LedgerState.PrimaryChainTip(),
+		openTip,
 	)
 	if err != nil {
 		return s.utxorpc.historyExpiredError(err)
@@ -423,7 +439,20 @@ func (s *syncServiceServer) FollowTip(
 			// the ledger tip lags it while blocks are still being applied.
 			// Read once, it both charges this block and is the tip the
 			// response reports, so the two cannot disagree.
-			tip := s.utxorpc.config.LedgerState.PrimaryChainTip()
+			var tip ochainsync.Tip
+			if next.Rollback {
+				// A fork switch rewinds the chain to the fork's ancestor
+				// before adding the fork's blocks. The undo reports the
+				// chain's tip after the switch, as the reference node's
+				// atomic switch does, not the ancestor between the two.
+				tip, err = s.utxorpc.config.LedgerState.
+					ForkSwitchPrimaryChainTip(ctx)
+				if err != nil {
+					return err
+				}
+			} else {
+				tip = s.utxorpc.config.LedgerState.PrimaryChainTip()
+			}
 			// A block behind the tip is replayed history and is charged
 			// against the replay limits; a block at the tip is live
 			// following and is not. Rollbacks are not charged.
@@ -696,7 +725,9 @@ func (s *syncServiceServer) ReadTip(
 	s.utxorpc.config.Logger.Info("Got a ReadTip request")
 	resp := &sync.ReadTipResponse{}
 
-	br, err := s.utxorpc.blockRefFromTip(s.utxorpc.config.LedgerState.Tip())
+	br, err := s.utxorpc.blockRefFromTip(
+		s.utxorpc.config.LedgerState.VisibleTip(),
+	)
 	if err != nil {
 		return nil, err
 	}

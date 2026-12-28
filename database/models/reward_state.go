@@ -208,7 +208,6 @@ type RewardAccountOutput struct {
 	StakingKey    []byte
 	PoolKeyHash   []byte
 	RewardType    string
-	ID            uint
 	Epoch         uint64
 	CredentialTag uint8
 	Amount        types.Uint64

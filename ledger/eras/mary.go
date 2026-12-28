@@ -164,5 +164,6 @@ func ValidateTxMary(
 			),
 		)
 	}
+	errs = withSkippedMissingWitnesses(errs, tx, slot, ls, pp)
 	return errors.Join(errs...)
 }

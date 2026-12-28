@@ -1711,7 +1711,7 @@ INSERT INTO pool_registration (
 
 	// Sanity check: with an intact store and no cached document, the lookup
 	// succeeds as a URL/hash-only partial response.
-	info, err := adapter.PoolMetadata(poolID)
+	info, err := adapter.PoolMetadata(t.Context(), poolID)
 	require.NoError(t, err)
 	require.NotNil(t, info.URL)
 	assert.Equal(t, "https://example.com/pool.json", *info.URL)
@@ -1721,7 +1721,7 @@ INSERT INTO pool_registration (
 	// instead of producing a successful partial response.
 	_, err = store.Exec("DROP TABLE offchain_metadata")
 	require.NoError(t, err)
-	_, err = adapter.PoolMetadata(poolID)
+	_, err = adapter.PoolMetadata(t.Context(), poolID)
 	require.ErrorContains(t, err, "get offchain metadata")
 }
 

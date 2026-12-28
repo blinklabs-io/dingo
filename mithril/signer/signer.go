@@ -15,7 +15,9 @@
 // Package signer runs a Mithril signer for a Cardano stake pool. It reuses the
 // pool's KES key and operational certificate, registers an STM verification
 // key with the aggregator each epoch and submits individual signatures of the
-// Mithril stake distribution.
+// signed entities the aggregator opens: the Mithril stake distribution, the
+// Cardano stake distribution, the Cardano database and the Cardano
+// transactions.
 package signer
 
 import (
@@ -73,9 +75,19 @@ type Config struct {
 	// PoolStakes returns pools' leader-election stake in an epoch from the
 	// node's own ledger. The aggregator's published stakes are checked
 	// against it, never taken on trust.
-	PoolStakes   func(epoch uint64, pools []lcommon.PoolKeyHash) ([]uint64, error)
-	Logger       *slog.Logger
-	PromRegistry prometheus.Registerer
+	PoolStakes func(epoch uint64, pools []lcommon.PoolKeyHash) ([]uint64, error)
+	// ImmutableDir returns the node's local ImmutableDB directory, and false
+	// when it keeps none. The Cardano database is signed only with one.
+	ImmutableDir func() (string, bool)
+	// StakeDistribution returns every pool's leader-election stake in epoch.
+	StakeDistribution func(epoch uint64) (map[lcommon.PoolKeyHash]uint64, error)
+	// ChainTip returns the epoch and block number of the node's ledger tip.
+	ChainTip func() (epoch, block uint64, err error)
+	// TransactionsRoot returns the root that certifies the transactions of
+	// the blocks up to latestBlock.
+	TransactionsRoot func(ctx context.Context, latestBlock uint64) (string, error)
+	Logger           *slog.Logger
+	PromRegistry     prometheus.Registerer
 	// PollInterval is the wait after a successful round; MinBackoff and
 	// MaxBackoff bound the exponential wait after a failed one. Zero selects
 	// a default.
@@ -104,6 +116,8 @@ type Signer struct {
 	lagrangeEra atomic.Bool
 
 	progress *roundProgress
+	// immutables caches the digests behind the Cardano database roots.
+	immutables mithril.ImmutableDigester
 }
 
 // New loads the pool's key material and the signer's STM key and checks them:
@@ -331,7 +345,12 @@ type epochMark struct {
 type roundProgress struct {
 	mu         sync.Mutex
 	registered epochMark
-	signed     epochMark
+	// idle is the epoch the signer turned out not to be registered to sign
+	// in.
+	idle epochMark
+	// signed maps each entity type to the last beacon it needs no further
+	// attempt for.
+	signed map[string]string
 }
 
 func (p *roundProgress) isRegistered(epoch uint64) bool {
@@ -346,16 +365,31 @@ func (p *roundProgress) markRegistered(epoch uint64) {
 	p.registered.mark(epoch)
 }
 
-func (p *roundProgress) isSigned(epoch uint64) bool {
+func (p *roundProgress) isIdle(epoch uint64) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.signed.is(epoch)
+	return p.idle.is(epoch)
 }
 
-func (p *roundProgress) markSigned(epoch uint64) {
+func (p *roundProgress) markIdle(epoch uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.signed.mark(epoch)
+	p.idle.mark(epoch)
+}
+
+func (p *roundProgress) isSigned(kind, beacon string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.signed[kind] == beacon
+}
+
+func (p *roundProgress) markSigned(kind, beacon string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.signed == nil {
+		p.signed = map[string]string{}
+	}
+	p.signed[kind] = beacon
 }
 
 func (m *epochMark) is(epoch uint64) bool { return m.set && m.epoch == epoch }

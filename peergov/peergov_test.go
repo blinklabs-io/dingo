@@ -6098,7 +6098,7 @@ func TestPeerGovernor_Reconcile_DoesNotCooldownSecondInboundArrival(
 	assert.False(t, denied, "single reconnect should not apply cooldown deny")
 }
 
-func TestPeerGovernor_Reconcile_InboundLimitExceededReasonMetric(t *testing.T) {
+func TestPeerGovernor_Reconcile_InboundColdLimitReasonMetric(t *testing.T) {
 	t.Parallel()
 
 	reg := prometheus.NewRegistry()
@@ -6135,9 +6135,16 @@ func TestPeerGovernor_Reconcile_InboundLimitExceededReasonMetric(t *testing.T) {
 		t,
 		float64(1),
 		testutil.ToFloat64(
+			pg.metrics.inboundPrunedByReason.WithLabelValues("cold_limit_exceeded"),
+		),
+		"forgetting a cold inbound entry has its own reason",
+	)
+	assert.Zero(
+		t,
+		testutil.ToFloat64(
 			pg.metrics.inboundPrunedByReason.WithLabelValues("limit_exceeded"),
 		),
-		"limit exceeded inbound prune should increment reason metric",
+		"limit_exceeded means a live inbound peer was dropped",
 	)
 }
 

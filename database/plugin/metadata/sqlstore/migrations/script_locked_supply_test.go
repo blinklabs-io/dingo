@@ -55,6 +55,7 @@ func TestScriptLockedSupplyMigrationRunsAfterTheUtxoShapingMigrations(t *testing
 			"block-nonce-clustered",
 			"utxo-credential-dictionary",
 			"pool-opcert-clustered",
+			"reward-account-output-natural-key",
 		}, after, dialect)
 	}
 }

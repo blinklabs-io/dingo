@@ -159,10 +159,10 @@ jobs:
       # are written out by hand.
       - name: golangci-lint (root)
         if: steps.detect.outputs.run-ci == 'true'
-        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0 https://github.com/golangci/golangci-lint-action/releases/tag/v9.3.0
+        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0 https://github.com/golangci/golangci-lint-action/releases/tag/v10.0.0
       - name: golangci-lint (sdk)
         if: steps.detect.outputs.run-ci == 'true'
-        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0 https://github.com/golangci/golangci-lint-action/releases/tag/v9.3.0
+        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0 https://github.com/golangci/golangci-lint-action/releases/tag/v10.0.0
         with:
           working-directory: sdk
       # Unpinned like golangci-lint above, so a new analyzer release's findings
