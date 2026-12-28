@@ -30,7 +30,9 @@ import (
 	"github.com/blinklabs-io/dingo/database/immutable"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/internal/utxoset"
+	"github.com/blinklabs-io/dingo/plugin"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
@@ -403,7 +405,11 @@ func (f chainBytesFixture) syncConfig(
 		AggregatorURL:     f.server.URL,
 		AllowInsecureHTTP: true,
 		VerifyCertChain:   true,
-		Logger:            slog.New(slog.DiscardHandler),
+		StoragePlugins: StoragePlugins{Blob: plugin.Selection{
+			Provider: "badger",
+			Config:   testutil.BadgerBlobConfig(),
+		}},
+		Logger: slog.New(slog.DiscardHandler),
 	}
 }
 

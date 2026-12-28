@@ -42,8 +42,10 @@ var ErrNoReimportState = errors.New(
 // ReimportConfig configures ReimportLedgerState.
 type ReimportConfig struct {
 	// Bootstrap carries the network, aggregator, trust keys and download
-	// limits. The certificate chain is always verified, and no immutable file
-	// is downloaded: the chain's blocks are the ones already stored.
+	// limits. The certificate chain is always verified. The ledger replays
+	// the blocks already stored; immutable files are downloaded only for
+	// blocks history expiry has removed, to restore the bytes of imported
+	// outputs they produced, and are not stored.
 	Bootstrap BootstrapConfig
 	DB        *database.Database
 	// CardanoNodeConfig supplies era epoch lengths to the ledger import.
@@ -99,9 +101,11 @@ var errBlocksNotStored = errors.New(
 
 // ReimportLedgerState loads the ledger state of the newest Mithril artifact
 // that holds one at or below cfg.LocalTip, on the local chain, into the live
-// UTxO set and the metadata store, and returns its point. Only the signed
-// ledger state is downloaded: the ledger replays the blocks it already stores
-// from the returned point.
+// UTxO set and the metadata store, and returns its point. The ledger replays
+// the blocks it already stores from the returned point. When history expiry
+// has removed blocks that produced imported outputs, the artifact's certified
+// immutable files for them are downloaded, read for those outputs' bytes and
+// deleted, at most WindowChunks of them on disk at once.
 //
 // The run is marked in progress before it writes, so a start that finds it
 // unfinished runs it again; a run that stops part way is resumed the same way
