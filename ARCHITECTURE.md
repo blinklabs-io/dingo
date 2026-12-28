@@ -186,7 +186,14 @@ view is exact only within the forecast horizon of the intersection, one
 stability window past it, so a fork header beyond the horizon is deferred
 until its intersection advances. Fork candidate validation checks again, at
 the intersection, every non-Byron header whose admission verdict the switch
-keeps.
+keeps, and checks a Byron suffix against the PBFT state at the intersection,
+including the parameters its update state adopted and the Byron-to-Shelley
+transition gate. Both run before the selected chain is rolled back. A peer's
+rollback to an ancestor on the selected chain moves only the peer's cursor: the
+selected chain and the applied ledger change when a fork candidate has
+validated, never on the rollback alone, unless the rollback is deeper than fork resolution can follow
+before the header mismatch limit resyncs the connection, counting the
+mismatches the connection already holds.
 
 The ledger has one serialized block-apply authority. Decode and prefetch work
 may run ahead, but stateful execution observes block order and the effects of
