@@ -614,11 +614,11 @@ type OuroborosConfig struct {
 	EventBus        *event.EventBus
 	ConnManager     *connmanager.ConnectionManager
 	IntersectPoints []ocommon.Point
-	// NetworkMagic is the Cardano network identity used by node-to-client
-	// connections. NodeToNodeNetworkMagic may separate a consensus network
 	// LegacyNodeToNodeV16 retains the historical five-field proposal for a
 	// chain whose exact genesis identity selected that compatibility profile.
 	LegacyNodeToNodeV16 bool
+	// NetworkMagic is the Cardano network identity used by node-to-client
+	// connections. NodeToNodeNetworkMagic may separate a consensus network
 	// while preserving the standard local-client contract.
 	NetworkMagic           uint32
 	NodeToNodeNetworkMagic uint32

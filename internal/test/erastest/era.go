@@ -112,10 +112,14 @@ func NewEraStream(
 	)
 	s.rawTC = rawConn
 
-	chainSyncCfg := chainsync.NewConfig(
+	chainSyncCfg, err := chainsync.NewConfig(
 		chainsync.WithRollForwardFunc(s.onRollForward),
 		chainsync.WithRollBackwardFunc(s.onRollBackward),
 	)
+	if err != nil {
+		_ = rawConn.Close()
+		t.Fatalf("EraStream: chain-sync configuration failed: %v", err)
+	}
 
 	conn, err := ouroboros.NewConnection(
 		ouroboros.WithConnection(rawConn),

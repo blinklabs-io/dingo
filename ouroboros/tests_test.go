@@ -4446,3 +4446,95 @@ func TestLegacyNodeToNodeV16ConnectionProfile(t *testing.T) {
 		}
 	}
 }
+
+func TestLegacyNodeToNodeV16ListenerQueryReply(t *testing.T) {
+	t.Parallel()
+	for _, legacy := range []bool{false, true} {
+		for _, sharing := range []bool{false, true} {
+			t.Run(
+				fmt.Sprintf("legacy=%t/sharing=%t", legacy, sharing),
+				func(t *testing.T) {
+					o := newOuroboros(
+						OuroborosConfig{
+							NetworkMagic:        6,
+							LegacyNodeToNodeV16: legacy,
+							PeerSharing:         sharing,
+						},
+					)
+					versions := protocol.GetProtocolVersionMap(
+						protocol.ProtocolModeNodeToNode,
+						6,
+						protocol.DiffusionModeInitiatorAndResponder,
+						sharing,
+						false,
+					)
+					if legacy {
+						peerSharing := uint(
+							protocol.PeerSharingModeNoPeerSharing,
+						)
+						if sharing {
+							peerSharing = protocol.PeerSharingModePeerSharingPublic
+						}
+						versions[16] = protocol.VersionDataNtN16andUp{
+							CborNetworkMagic:                       6,
+							CborInitiatorAndResponderDiffusionMode: protocol.DiffusionModeInitiatorAndResponder,
+							CborPeerSharing:                        peerSharing,
+						}
+					}
+					query := protocol.VersionDataNtN13andUp{
+						VersionDataNtN11to12: protocol.VersionDataNtN11to12{
+							CborNetworkMagic: 6,
+							CborQuery:        true,
+						},
+					}
+					raw := ouroboros_mock.NewConnection(
+						ouroboros_mock.ProtocolRoleServer,
+						[]ouroboros_mock.ConversationEntry{
+							ouroboros_mock.ConversationEntryOutput{
+								ProtocolId: handshake.ProtocolId,
+								Messages: []protocol.Message{
+									handshake.NewMsgProposeVersions(
+										protocol.ProtocolVersionMap{16: query},
+									),
+								},
+							},
+							ouroboros_mock.ConversationEntryInput{
+								ProtocolId:      handshake.ProtocolId,
+								IsResponse:      true,
+								MsgFromCborFunc: handshake.NewMsgFromCbor,
+								Message: handshake.NewMsgQueryReply(
+									versions,
+								),
+							},
+						},
+					)
+					options := o.ConfigureListeners(t.Context(), []connmanager.ListenerConfig{{}})[0].ConnectionOpts
+					options = append(
+						options,
+						ouroboros.WithConnection(raw),
+						ouroboros.WithNodeToNode(true),
+						ouroboros.WithServer(true),
+						ouroboros.WithDelayProtocolStart(true),
+					)
+					connection, err := ouroboros.NewConnection(options...)
+					if connection != nil {
+						t.Cleanup(
+							func() { _ = connection.Close(context.Background()) },
+						)
+					}
+					require.ErrorContains(t, err, "handshake query mode")
+					select {
+					case err := <-raw.(*ouroboros_mock.Connection).ErrorChan():
+						require.NoError(
+							t,
+							err,
+							"listener must advertise its configured version map",
+						)
+					case <-time.After(5 * time.Second):
+						t.Fatal("query conversation did not finish")
+					}
+				},
+			)
+		}
+	}
+}
