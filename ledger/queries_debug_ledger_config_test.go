@@ -26,11 +26,12 @@ import (
 )
 
 // TestQueryDebugLedgerConfigAnswersTopLevelQuery sends the top-level query
-// [4] through the query dispatch and expects cardano-node's Preview reply.
+// [4] through the query dispatch and expects cardano-node 12.0.1's reply for
+// the embedded Preview configuration.
 func TestQueryDebugLedgerConfigAnswersTopLevelQuery(t *testing.T) {
 	t.Parallel()
 	want, err := os.ReadFile(
-		"../config/cardano/testdata-lsq/debug_ledger_config_preview.cbor",
+		"../config/cardano/testdata-lsq/debug_ledger_config_preview_12_0_1.cbor",
 	)
 	require.NoError(t, err)
 	cfg, err := cardano.LoadCardanoNodeConfigWithFallback(
