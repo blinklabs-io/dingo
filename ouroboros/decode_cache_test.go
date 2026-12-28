@@ -470,10 +470,10 @@ func testConcurrentCachedHash[T gledger.BlockHeader](
 // LocalAddr/RemoteAddr directly and panics on the zero value -- a bare
 // ConnectionId{} is not a safe stand-in for "no particular connection" here.
 func decodeCacheTestConnId() ouroboros_conn.ConnectionId {
-	return ouroboros_conn.ConnectionId{
-		LocalAddr:  &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
-		RemoteAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3002},
-	}
+	return ouroboros_conn.NewConnectionId(
+		&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
+		&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3002},
+	)
 }
 
 // --- Part 1: pure decodeCache[T] unit tests -------------------------------

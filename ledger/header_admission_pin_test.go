@@ -50,8 +50,8 @@ func TestPinHeaderVerdictReverifiesExpiredVerdict(t *testing.T) {
 	require.NotEqual(t, stale, generation)
 }
 
-// Re-verification is bounded: a verdict that expires on every attempt is
-// withheld and never pinned.
+// Re-verification is bounded: a verdict that expires on every attempt is never
+// pinned.
 func TestPinHeaderVerdictBoundsReverification(t *testing.T) {
 	t.Parallel()
 	f := newForkPathFreshnessFixture(t, 0)
@@ -92,8 +92,9 @@ func TestPinHeaderVerdictReturnsVerificationFailure(t *testing.T) {
 
 // A header whose expired verdict fails verification again is rejected the way
 // a first verification failure is: the error reaches the handler and its
-// connection is recycled. A deferral on the second verification only withholds
-// the header.
+// connection is recycled. A second verification that a publication deferred or
+// expired on every attempt says nothing about the header, which is queued
+// without its verdict: withholding it leaves the hole described below.
 func TestPinChainsyncHeaderVerdictRejectsVerificationFailure(t *testing.T) {
 	t.Parallel()
 	f := newForkPathFreshnessFixture(t, 0)
@@ -118,15 +119,26 @@ func TestPinChainsyncHeaderVerdictRejectsVerificationFailure(t *testing.T) {
 	require.Equal(t, e.ConnectionId, recycle.ConnectionId)
 	require.Equal(t, "header_verification_failure", recycle.Reason)
 
-	pending = &pendingPublishes{}
-	_, release, err = f.ls.pinChainsyncHeaderVerdict(
-		e, pending, stale, func() (uint64, error) {
-			return 0, errHeaderVerificationContextChanged
-		}, true,
-	)
-	require.NoError(t, err, "a deferred verification withholds the header")
-	require.Nil(t, release)
-	require.Empty(t, pending.events)
+	for name, reverify := range map[string]func() (uint64, error){
+		"deferred": func() (uint64, error) {
+			return 0, errHeaderVerificationContextUnavailable
+		},
+		"expired on every attempt": func() (uint64, error) {
+			generation := f.ls.CurrentHeaderCryptoVerificationGeneration()
+			f.ls.publishSnapshotsLocked()
+			return generation, nil
+		},
+	} {
+		pending = &pendingPublishes{}
+		generation, release, err := f.ls.pinChainsyncHeaderVerdict(
+			e, pending, stale, reverify, true,
+		)
+		require.NoError(t, err, name)
+		require.Nil(t, release, name)
+		require.Zero(t, generation,
+			"%s: the verdict must be dropped, not the header", name)
+		require.Empty(t, pending.events, name)
+	}
 }
 
 // Withholding a header leaves a hole in its connection's headers: the next
@@ -134,7 +146,7 @@ func TestPinChainsyncHeaderVerdictRejectsVerificationFailure(t *testing.T) {
 // A header that queue admission does not have to authorize is queued without
 // its verdict when a publication expires it between the currency check and
 // the pin, as one whose verdict had already expired is. One that must be
-// authorized is still withheld.
+// authorized and cannot be verified again is still withheld.
 func TestPinChainsyncHeaderVerdictDropsOptionalExpiredVerdict(t *testing.T) {
 	t.Parallel()
 	f := newForkPathFreshnessFixture(t, 0)

@@ -3521,10 +3521,15 @@ type forgerTestLeiosChecker struct {
 }
 
 type forgerTestConfirmedTxRemover struct {
+	slots  []uint64
 	hashes []string
 }
 
-func (r *forgerTestConfirmedTxRemover) RemoveTxsByHash(hashes []string) {
+func (r *forgerTestConfirmedTxRemover) RemoveTxsConfirmedAt(
+	slot uint64,
+	hashes []string,
+) {
+	r.slots = append(r.slots, slot)
 	r.hashes = append(r.hashes, hashes...)
 }
 
@@ -3557,6 +3562,7 @@ func TestCheckAndForgeProductionRemovesConfirmedTransactions(t *testing.T) {
 
 	require.NoError(t, forger.checkAndForgeProduction(context.Background()))
 	require.Equal(t, []string{tx.Hash().String()}, remover.hashes)
+	require.Equal(t, []uint64{block.SlotNumber()}, remover.slots)
 }
 
 func TestCheckAndForgeProductionUsesRetainedReconnectFrontier(t *testing.T) {
@@ -3759,6 +3765,36 @@ func (p *forgerTestLeiosParentAnnouncement) ParentLeiosAnnouncement(
 		return *p.rbHashAfterFirst, p.hash, p.ok, p.err
 	}
 	return p.rbHash, p.hash, p.ok, p.err
+}
+
+// TestCheckAndForgeProductionLostSelectionIsNotAFailure pins the outcome of a
+// forged block that chain selection refused in favour of the in-flight peer
+// block at the same height: like a lost slot battle it is not published and
+// not counted as a slot the node could not forge.
+func TestCheckAndForgeProductionLostSelectionIsNotAFailure(t *testing.T) {
+	var logs bytes.Buffer
+	forger, builder, broadcaster := newStaleTipTestForger(t, 10, 9, 9, &logs)
+	broadcaster.err = fmt.Errorf(
+		"chain rejected proposed block: %w",
+		ErrForgedBlockLostSelection,
+	)
+	var observed int
+	forger.blockForged = func(ledger.Block, []byte, time.Duration) {
+		observed++
+	}
+
+	require.NoError(t, forger.checkAndForgeProduction(context.Background()))
+
+	require.Equal(t, 1, builder.calls)
+	require.Equal(t, 1, broadcaster.calls)
+	require.Zero(t, observed)
+	require.Zero(t, testutil.ToFloat64(forger.metrics.forgeAdopted))
+	require.Zero(t, testutil.ToFloat64(forger.metrics.forgeCouldNot))
+	require.Contains(
+		t,
+		logs.String(),
+		"forged block lost chain selection to the in-flight peer block",
+	)
 }
 
 // TestCheckAndForgeProductionSkipsObserverWhenNotAdopted holds the

@@ -30,7 +30,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
-	ouroboros "github.com/blinklabs-io/gouroboros"
+	gouroboros_connection "github.com/blinklabs-io/gouroboros/connection"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/dns/dnsmessage"
@@ -293,16 +293,16 @@ func cloneBenchmarkPeers(peers []*Peer) []*Peer {
 
 func benchmarkPeerConnection(i int) *PeerConnection {
 	return &PeerConnection{
-		Id: ouroboros.ConnectionId{
-			LocalAddr: &net.TCPAddr{
+		Id: gouroboros_connection.NewConnectionId(
+			&net.TCPAddr{
 				IP:   net.IPv4(127, 0, 0, 1),
 				Port: 3001 + i,
 			},
-			RemoteAddr: &net.TCPAddr{
+			&net.TCPAddr{
 				IP:   net.IPv4(198, 51, 100, byte(i%250+1)),
 				Port: 4001 + i,
 			},
-		},
+		),
 		IsClient: true,
 	}
 }

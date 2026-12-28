@@ -37,6 +37,7 @@ import (
 	"github.com/blinklabs-io/dingo/ledger"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/cbor"
+	gouroboros_connection "github.com/blinklabs-io/gouroboros/connection"
 	"github.com/blinklabs-io/gouroboros/protocol"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -59,10 +60,10 @@ func TestReleaseLocalStateQueryAcquiredPointOwnerKeepsReplacement(
 ) {
 	t.Parallel()
 
-	connID := ouroboros.ConnectionId{
-		LocalAddr:  &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
-		RemoteAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3002},
-	}
+	connID := gouroboros_connection.NewConnectionId(
+		&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
+		&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3002},
+	)
 	oldOwner := olocalstatequery.NewServer(protocol.ProtocolOptions{}, nil)
 	replacement := olocalstatequery.NewServer(protocol.ProtocolOptions{}, nil)
 	o := &Ouroboros{

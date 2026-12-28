@@ -283,7 +283,8 @@
   # format: text
   # level: info
 
-# TLS certificate file path. Also used by Bark (bark/) when barkPort is set.
+# TLS certificate file path. Also used by Bark (bark/) when barkPort is set,
+# unless barkTlsCertFilePath/barkTlsKeyFilePath give Bark its own pair.
 #
 # For the built-in UTxO RPC listener specifically, this is a compatibility
 # default equivalent to setting plugins.api.utxorpc.config.tls (mode: server,
@@ -316,6 +317,17 @@
 # over this setting.
 # CLI: --metrics-bind-addr  Env: DINGO_METRICS_BIND_ADDR
 # metricsBindAddr: "127.0.0.1"
+
+# Serve GET /leader/schedule on the metrics listener: for each of this block
+# producer's pools, the leader schedule record persisted for the current epoch,
+# or for ?epoch=N, as {"schedules":[...]}. Nothing is computed on request; 404
+# when no record is persisted. A future schedule tells anyone who can read it
+# when this node forges, so it is off by default and the metrics listener must
+# stay private while it is on. Needs a non-zero metricsPort. With several
+# chains, only the first one's metrics listener exists, so only its schedules
+# are served.
+# CLI: --leader-schedule-endpoint  Env: DINGO_LEADER_SCHEDULE_ENDPOINT
+# leaderScheduleEndpoint: false
 
 # TCP port for the liveness/readiness probe listener. 0 disables it.
 # Binds bindAddr, like the relay listener: a kubelet or
@@ -509,17 +521,35 @@
 # CLI: --bark-host
 # barkHost: ""
 
+# Optional: a TLS key pair for Bark alone, set together. Unset (the default),
+# Bark serves tlsCertFilePath/tlsKeyFilePath, the pair UTxO RPC also reads;
+# set these to give Bark its own certificate (for example one a private
+# cluster CA issued) without changing UTxO RPC's. Setting only one of the two
+# is a configuration error. Bark reads them again when the files change.
+# Can be overridden with DINGO_BARK_TLS_CERT_FILE_PATH
+# CLI: --bark-tls-cert-file-path
+# barkTlsCertFilePath: ""
+# Can be overridden with DINGO_BARK_TLS_KEY_FILE_PATH
+# CLI: --bark-tls-key-file-path
+# barkTlsKeyFilePath: ""
+
 # Optional: pin client certificates for Bark's database service (snapshot,
 # restore, truncate) or lifecycle service (stop, restart). Both serve anonymous
 # callers by default. Listing SHA-256 fingerprints for a service makes it
-# require mutual TLS with one of those certificates, and then
-# tlsCertFilePath/tlsKeyFilePath and a client CA bundle must be set too, or
-# Dingo refuses to start. The CA alone, which may be a public one, never
+# require mutual TLS with one of those certificates, and then a server key pair
+# (barkTlsCertFilePath/barkTlsKeyFilePath, or tlsCertFilePath/tlsKeyFilePath
+# when those are unset) and a client CA bundle must be set too, or Dingo
+# refuses to start. The CA alone, which may be a public one, never
 # authorizes a caller: only a listed certificate does. The listener then serves
 # TLS and asks every client for a certificate, but only a service with
-# fingerprints requires one: ArchiveService and EventService still accept
-# anonymous callers. Bark is meant for private networks; to offer
-# ArchiveService publicly, put a proxy in front that forwards only it.
+# fingerprints or common names requires one: ArchiveService and EventService
+# subscriptions still accept anonymous callers. Bark is meant for private
+# networks; to offer ArchiveService publicly, put a proxy in front that
+# forwards only it.
+# The TLS key pair and the client CA bundle are read again whenever they change
+# on disk, so a renewed certificate or a bundle that adds an incoming CA beside
+# the outgoing one takes effect without a restart; a change that fails to load
+# is logged and the previous files stay in use.
 # Can be overridden with DINGO_BARK_CLIENT_CA_FILE_PATH
 # CLI: --bark-client-ca-file-path
 # barkClientCaFilePath: ""
@@ -530,6 +560,20 @@
 # Can be overridden with DINGO_BARK_LIFECYCLE_OPERATOR_CERTIFICATE_FINGERPRINTS
 # CLI: --bark-lifecycle-operator-certificate-fingerprints
 # barkLifecycleOperatorCertificateFingerprints: []
+# Optional: client certificate common names admitted beside the fingerprints,
+# for a private CA that issues the operator's client certificates. A listed
+# name is admitted only from a certificate the client CA verified whose subject
+# is that common name alone (no O, OU or other attribute) and whose extended
+# key usage explicitly includes client authentication, so the client can renew
+# its certificate without a configuration change. Both lists empty (the
+# default) leaves the service open to anonymous callers. Setting either
+# requires the same TLS key pair and client CA bundle.
+# Can be overridden with DINGO_BARK_OPERATOR_CLIENT_COMMON_NAMES
+# CLI: --bark-operator-client-common-names
+# barkOperatorClientCommonNames: []
+# Can be overridden with DINGO_BARK_LIFECYCLE_OPERATOR_CLIENT_COMMON_NAMES
+# CLI: --bark-lifecycle-operator-client-common-names
+# barkLifecycleOperatorClientCommonNames: []
 
 # Optional: maximum ArchiveService FetchBlock requests Bark serves at once. A
 # request over the limit is refused rather than queued. 0 (the default) is
@@ -573,6 +617,16 @@
 # Can be overridden with DINGO_BARK_EVENT_PUBLISH_ENABLED
 # CLI: --bark-event-publish-enabled
 # barkEventPublishEnabled: false
+# Optional: limit Publish and PublishBatch to listed client certificates, by
+# fingerprint or by CN-only common name, as for the database service above.
+# Subscriptions and schema calls stay open. Both empty (the default) leaves
+# publishing open to anonymous callers.
+# Can be overridden with DINGO_BARK_EVENT_PUBLISH_OPERATOR_CERTIFICATE_FINGERPRINTS
+# CLI: --bark-event-publish-operator-certificate-fingerprints
+# barkEventPublishOperatorCertificateFingerprints: []
+# Can be overridden with DINGO_BARK_EVENT_PUBLISH_OPERATOR_CLIENT_COMMON_NAMES
+# CLI: --bark-event-publish-operator-client-common-names
+# barkEventPublishOperatorClientCommonNames: []
 
 # Optional: the origin_node_id the EventService puts on this node's events,
 # which every subscriber sees. Empty (the default) selects a random identifier
@@ -874,7 +928,12 @@
 #   # shelleyKesAgentClientCertFile: "/keys/kes-client.crt"
 #   # shelleyKesAgentClientKeyFile: "/keys/kes-client.key"
 #   # shelleyKesAgentServerSpkiSha256: "<64 hex characters>"
-#   # Or plain TCP, taking no pin or client certificate (the agent's
+#   # Optional private CA bundle that verifies the agent's certificate in
+#   # place of the system roots (with the pin too, both must pass). It and the
+#   # client certificate and key are read again for a new session whenever
+#   # they change, so they rotate without a restart.
+#   # shelleyKesAgentCaFile: "/keys/kes-agent-ca.crt"
+#   # Or plain TCP, taking no pin, CA or client certificate (the agent's
 #   # counterpart is kes_agent.attested_plaintext):
 #   # shelleyKesAgentPlaintext: true
 #   # Or list several agents in order, in place of shelleyKesAgentAddress:
@@ -933,7 +992,7 @@
 #         config:
 #           bucket: "dingo-archive"
 #           region: "us-east-1"
-#           prefix: "preview"
+#           prefix: "preview/" # must end in "/"
 #   barkPort: 9091
 #
 # History-expiry node (local blobs plus remote archive fallback):
@@ -1009,8 +1068,7 @@
 # CLI: --start-era
 # startEra: ""
 
-# Leios voting (experimental; runs with the Leios runtime: leios runMode,
-# the Musashi or Dijkstra network, or a Dijkstra startEra)
+# Leios voting (experimental; votes start once the chain reaches Dijkstra)
 #
 # leiosVoteSigningKeyFile is the path to a Cardano text-envelope BLS12-381
 # vote signing key generated by `cardano-cli dijkstra node key-gen-BLS`, or to
@@ -1259,10 +1317,12 @@
 # Current behavior remains conservative; these values are surfaced in metrics and
 # quota/status output to make inbound policy visible.
 #
-# Target number of inbound peers to keep in warm state.
+# Target number of inbound peers to keep in warm state. 0 uses 384, the
+# accepted-connections soft limit that bounds inbound peers in cardano-node.
+# maxInboundConns still caps connections.
 # CLI: --inbound-warm-target
 # inboundWarmTarget: 0
-# Quota for inbound peers in hot state.
+# Quota for inbound peers in hot state. 0 uses 384, as above.
 # CLI: --inbound-hot-quota
 # inboundHotQuota: 0
 # Minimum tenure before inbound peers are eligible for hot promotion.
@@ -1302,10 +1362,17 @@
 # Env: DINGO_TRUSTED_NTC_IDLE_TIMEOUT
 # trustedNtCIdleTimeout: 0s
 
+# Maximum transaction offers per second accepted from each inbound peer on
+# TxSubmission. The limiter allows a burst of twice this rate. 0 disables the
+# limiter; negative values are rejected.
+# CLI: --tx-submission-max-per-second
+# Env: DINGO_TX_SUBMISSION_MAX_PER_SECOND
+# txSubmissionMaxPerSecond: 100
+
 # Genesis bootstrap configuration
 # Used only for from-origin sync. Default behavior keeps this enabled and
 # exits Genesis mode automatically near the best known peer tip. A Cardano node
-# configuration with ConsensusMode set to PraosMode (for example Musashi) turns
+# configuration with ConsensusMode set to PraosMode turns
 # Genesis mode off whatever this section says, as for the reference node.
 # genesisBootstrap:
   # Enable/disable Genesis bootstrap mode (default: true).
@@ -1578,8 +1645,11 @@
   # Default: true
   # verifyCertificates: true
   # Mithril signer: registers the pool with the aggregator each epoch and
-  # signs its Mithril stake distribution with the pool's KES key and
-  # operational certificate. Requires a synced node run by the pool operator:
+  # signs, with the pool's KES key and operational certificate, the Mithril
+  # stake distribution and whichever of the Cardano stake distribution,
+  # Cardano database and Cardano transactions the aggregator enables. The
+  # database needs a local ImmutableDB (not history expiry or an S3/GCS blob
+  # store). Requires a synced node run by the pool operator:
   # the signer checks each signer's stake against this node's ledger and
   # refuses to sign when the aggregator's differs. When blockProducer is also
   # enabled, kesKey and operationalCert must be the block producer's
@@ -1600,6 +1670,8 @@
     # coldVkey: "/path/to/cold.vkey"
     # File holding the signer's own Mithril signing key. It is created on
     # first start; keep it, since the aggregator registers its public key.
+    # A second key is kept beside it, in the file with ".snark" appended;
+    # keep that one too.
     # stmKey: "/path/to/mithril-signer.key"
     # Aggregator to register with and submit to. It must serve the reference
     # Mithril aggregator API, which Dingo's own aggregator does not. If empty,
@@ -1671,15 +1743,23 @@
 
 
 # ---
-# Minimum pool margin (accepted for compatibility; no effect on ledger rules)
+# CIP-23 minimum pool margin / minimum variable fee (experimental, consensus-affecting)
 #
-# Dijkstra reward calculation uses the minPoolMargin and minPoolCost protocol
-# parameters enacted on chain, so this setting affects neither validation nor
-# rewards. A pool registration is never rejected for a margin or cost below
-# the minimums. From protocol major version 12 the reward split uses
-# max(declared, minimum) for both; the first Dijkstra round, whose previous
-# parameters are still Conway's, applies neither. The value is still persisted
-# as a startup gate: changing it on an existing database fails startup.
+# Sets a floor on the pool margin (variable fee): a pool's effective margin in
+# the staking-reward split becomes the greatest of its declared margin, this
+# floor, and the enacted minPoolMargin protocol parameter (which applies from
+# protocol major version 12), and pool registration certificates below the
+# floor are rejected. Reward-account registration and eligibility still apply:
+# some or all of a pool allocation can return to reserves when omitted by the
+# reward prefilter, or go to treasury when calculated for an account that
+# cannot receive it. Expressed in basis points (150 = 1.5%), range 0..10000.
+# This changes the ledger reward calculation and certificate validation, so it
+# MUST only be enabled (nonzero) on a network where every node also enables the
+# same value (a devnet or custom network). Enabling it off-consensus, e.g. on
+# mainnet or the public testnets, will fork this node. It takes effect only in
+# the Dijkstra era and later. The non-myopic reward estimates use only the
+# enacted protocol minimum, not this floor. Disabled by default. The value is persisted as a
+# startup gate: changing it on an existing database fails startup.
 #
 # CLI: --min-pool-margin
 # Env: DINGO_MIN_POOL_MARGIN
@@ -1785,7 +1865,10 @@
   # Docker image note: the container always runs as a non-root user with a
   # pinned UID:GID of 1000:1000 (see Dockerfile) and never chowns anything
   # at startup. /data/db is chowned to 1000:1000 at image build time, so a
-  # snapshotDir left under /data/db works with no extra steps. A
+  # snapshotDir left under /data/db works with no extra steps. Keep it outside
+  # the database directory itself: a restore replaces that whole directory,
+  # snapshots included (for a database at /data/db/current, /data/db/snapshots
+  # is outside it). A
   # snapshotDir bind-mounted from a separate host directory must be
   # pre-chowned to 1000:1000 on the host before mounting, or dingo will
   # fail to start with a clear "not writable" error instead of a raw

@@ -174,8 +174,8 @@ func deleteImportProgress(db *database.Database, txn *database.Txn) error {
 // A state later than immutableTipSlot is passed over for an older one, and
 // when the tree holds no older one the error is ErrLedgerStateTooRecent. The
 // ancillary signature does not change that: a state is loaded only where the
-// blocks behind it are in the ImmutableDB. When the newest state is a
-// pre-Conway one the error also wraps ErrPreConwaySnapshotUnsupported, since
+// blocks behind it are in the ImmutableDB. When the newest state is any
+// pre-Conway one, the error also wraps ErrPreConwaySnapshotUnsupported, since
 // a fresh bootstrap replaces that state by a replay wherever it lies.
 func selectLedgerStateSnapshot(
 	logger *slog.Logger,
@@ -240,8 +240,8 @@ func selectLedgerStateSnapshot(
 		)
 	}
 	defer newest.Close()
-	// A pre-Conway state is never imported: the bootstrap replays the
-	// immutable files instead, so its position past the tip is irrelevant.
+	// A pre-Conway state that cannot be imported is replaced by a replay of
+	// the immutable files, so its position past the tip is irrelevant.
 	// The era is read from the signature-checked bytes, and the error then
 	// carries both facts so only a fresh bootstrap replays it.
 	if isPreConwayState(newest, result.AncillaryDigests) {
@@ -266,10 +266,11 @@ func selectLedgerStateSnapshot(
 }
 
 // isPreConwayState reports whether newest, the state later than the
-// ImmutableDB tip, is a pre-Conway one. A state that cannot be read, fails its
-// manifest digest, or is any other era reports false, which leaves the caller's
-// ErrLedgerStateTooRecent in place. A signed tree's state is checked against
-// the manifest before its era is trusted.
+// ImmutableDB tip, is a pre-Conway one: a ledger replay replaces it whether
+// or not the import could read it. A state that cannot be read, fails its
+// manifest digest, or is any other era reports false, which leaves the
+// caller's ErrLedgerStateTooRecent in place. A signed tree's state is checked
+// against the manifest before its era is trusted.
 func isPreConwayState(
 	newest *ledgerstate.SnapshotFiles,
 	signedBy map[string]string,
@@ -282,8 +283,37 @@ func isPreConwayState(
 		verifySignedState(newest.StatePath, stateBytes, signedBy) != nil {
 		return false
 	}
-	_, err = ledgerstate.ParseSnapshotBytes(stateBytes)
-	return errors.Is(err, ledgerstate.ErrPreConwaySnapshotUnsupported)
+	state, err := ledgerstate.ParseSnapshotBytes(stateBytes)
+	if err != nil {
+		return errors.Is(err, ledgerstate.ErrPreConwaySnapshotUnsupported)
+	}
+	return state.EraIndex < ledgerstate.EraConway
+}
+
+// requireGenesisDelegates refuses a pre-Conway state whose genesis delegates
+// are not those of the Shelley genesis in nodeCfg: the import records no
+// genesis delegation certificate, so the ledger would take the wrong set. With
+// no node configuration there is no genesis delegate either, so only a state
+// with no delegates passes. The error wraps
+// ledgerstate.ErrPreConwaySnapshotUnsupported.
+func requireGenesisDelegates(
+	state *ledgerstate.RawLedgerState,
+	nodeCfg *cardano.CardanoNodeConfig,
+) error {
+	if state.GenDelegs == nil {
+		return nil
+	}
+	if nodeCfg == nil || nodeCfg.ShelleyGenesis() == nil {
+		if len(state.GenDelegs) == 0 {
+			return nil
+		}
+		return fmt.Errorf(
+			"%w: the genesis delegates differ from the Shelley genesis: "+
+				"no Shelley genesis to compare with",
+			ledgerstate.ErrPreConwaySnapshotUnsupported,
+		)
+	}
+	return state.RequireGenesisDelegates(nodeCfg.ShelleyGenesis().GenDelegs)
 }
 
 // importLedgerState finds, parses, and imports the ledger state
@@ -470,6 +500,13 @@ func importPreparedLedgerState(
 	// through import, so the UTxO table and state are the checked files.
 	state := prepared.state
 
+	// The backstop for the re-import: Sync and the snapshot restore check
+	// right after preparing, before their first write, where a Sync refusal
+	// can still be replayed.
+	if err := requireGenesisDelegates(state, nodeCfg); err != nil {
+		return 0, nil, err
+	}
+
 	// Build import key for resume tracking. A catch-up reconcile must run the
 	// full import pass (so its snapshot key set is complete), so resume is
 	// disabled by leaving the import key empty.
@@ -616,7 +653,8 @@ func verifySignedState(
 // The table is mapped rather than read — it is gigabytes — so the state's
 // read-once-and-hash-the-buffer does not transfer. The digest travels down
 // instead and is checked against the mapping the decoder walks, which keeps
-// the check and the parse on one set of bytes. Carrying it is therefore not
+// the check and the parse on one set of bytes; a table another user can rewrite
+// is copied first, since a mapping follows writes. Carrying it is therefore not
 // bookkeeping: an absent digest is how an unsigned table is decoded, so a
 // signed one that failed to arrive would be decoded unchecked.
 func attachSignedTable(

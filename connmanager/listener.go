@@ -430,7 +430,12 @@ func (c *ConnectionManager) setupAcceptedConnection(
 
 	ipKey := ""
 	if inboundSlotReserved {
-		ipKey = ipKeyFromAddr(conn.RemoteAddr())
+		// An empty key is exempt from the per-IP limit, which is how a
+		// configured local root skips it.
+		if c.config.IsLocalRootAddr == nil ||
+			!c.config.IsLocalRootAddr(conn.RemoteAddr()) {
+			ipKey = ipKeyFromAddr(conn.RemoteAddr())
+		}
 		if !c.acquireIPSlot(ipKey) {
 			c.config.Logger.Warn(
 				"listener: inbound connection rejected by per-IP limit",

@@ -44,9 +44,11 @@ func OpenDB(
 	if !tracingEnabled {
 		return sql.Open(driverName, dataSourceName)
 	}
-	return otelsql.Open(
-		driverName,
-		dataSourceName,
+	return otelsql.Open(driverName, dataSourceName, otelOptions(systemName)...)
+}
+
+func otelOptions(systemName string) []otelsql.Option {
+	return []otelsql.Option{
 		otelsql.WithAttributes(
 			semconv.DBSystemNameKey.String(systemName),
 		),
@@ -64,5 +66,5 @@ func OpenDB(
 				return sc.IsValid() && sc.IsSampled()
 			},
 		}),
-	)
+	}
 }

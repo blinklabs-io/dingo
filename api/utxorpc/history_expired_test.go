@@ -89,7 +89,7 @@ func (l *expiredHistoryLedger) GetChainFromPointContext(
 	return nil, l.expired
 }
 
-func (l *expiredHistoryLedger) GetIntersectPoint(
+func (l *expiredHistoryLedger) GetFirstIntersectPoint(
 	_ context.Context,
 	points []ocommon.Point,
 ) (*ocommon.Point, error) {

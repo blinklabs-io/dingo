@@ -19,12 +19,14 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"net"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
+	"weak"
 
 	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/event"
@@ -288,6 +290,10 @@ type ObservedHeader struct {
 	Rollback                           bool
 }
 
+// errClientOwnerClosed refuses a registration by a server whose connection has
+// already been cleaned up.
+var errClientOwnerClosed = errors.New("chainsync client owner is closed")
+
 // State manages chainsync client connections and header
 // tracking for both server-side (N2C) and outbound (N2N)
 // connections.
@@ -299,12 +305,21 @@ type State struct {
 	// Server-side clients (node-to-client connections)
 	clients      map[ouroboros.ConnectionId]*ChainsyncClientState
 	clientOwners map[ouroboros.ConnectionId]*ochainsync.Server
+	// closedOwners records the servers RemoveClientOwner was called for, so a
+	// callback still running for one registers nothing. The keys are weak, so
+	// the record keeps no server alive. Guarded by State's lock.
+	closedOwners map[weak.Pointer[ochainsync.Server]]struct{}
 
 	// Tracked outbound clients (node-to-node connections)
 	trackedClients     map[ouroboros.ConnectionId]*TrackedClient
 	activeClientConnId *ouroboros.ConnectionId
-	clientConnIdMutex  sync.RWMutex
-	promotionWaits     promotionWaits
+	// pendingClientConnId is the latest chain-selection decision that named a
+	// tracked client with no header yet. It becomes active on that client's
+	// first header, since the selector does not repeat an unchanged
+	// selection. Guarded by clientConnIdMutex.
+	pendingClientConnId *ouroboros.ConnectionId
+	clientConnIdMutex   sync.RWMutex
+	promotionWaits      promotionWaits
 	// roundRobinIndex is the rotation cursor for the round-robin header-sync
 	// strategy. Guarded by clientConnIdMutex.
 	roundRobinIndex uint64
@@ -419,11 +434,14 @@ func NewStateWithConfig(
 	}
 	cfg.Patience = cfg.Patience.withDefaults()
 	s := &State{
-		eventBus:       eventBus,
-		chainProvider:  chainProvider,
-		config:         cfg,
-		clients:        make(map[ouroboros.ConnectionId]*ChainsyncClientState),
-		clientOwners:   make(map[ouroboros.ConnectionId]*ochainsync.Server),
+		eventBus:      eventBus,
+		chainProvider: chainProvider,
+		config:        cfg,
+		clients:       make(map[ouroboros.ConnectionId]*ChainsyncClientState),
+		clientOwners:  make(map[ouroboros.ConnectionId]*ochainsync.Server),
+		closedOwners: make(
+			map[weak.Pointer[ochainsync.Server]]struct{},
+		),
 		trackedClients: make(map[ouroboros.ConnectionId]*TrackedClient),
 		seenHeaders:    make(map[uint64][]headerRecord),
 		observedHeaders: make(
@@ -492,6 +510,9 @@ func (s *State) AddClient(
 	if len(owners) > 0 {
 		owner = owners[0]
 	}
+	if _, closed := s.closedOwners[weak.Make(owner)]; closed {
+		return nil, errClientOwnerClosed
+	}
 	// Return existing client state if already registered
 	if existing, ok := s.clients[connId]; ok {
 		if owner != nil {
@@ -539,6 +560,15 @@ func (s *State) ResetClient(
 ) (*ChainsyncClientState, error) {
 	s.Lock()
 	defer s.Unlock()
+	var owner *ochainsync.Server
+	if len(owners) > 0 {
+		owner = owners[0]
+	}
+	// Refuse before the existing entry's iterator is cancelled: it may belong
+	// to another server.
+	if _, closed := s.closedOwners[weak.Make(owner)]; closed {
+		return nil, errClientOwnerClosed
+	}
 	if s.chainProvider == nil {
 		return nil, errors.New("no chain provider available")
 	}
@@ -560,8 +590,8 @@ func (s *State) ResetClient(
 		ChainIter:            chainIter,
 		NeedsInitialRollback: true,
 	}
-	if len(owners) > 0 && owners[0] != nil {
-		s.clientOwners[connId] = owners[0]
+	if owner != nil {
+		s.clientOwners[connId] = owner
 	}
 	return s.clients[connId], nil
 }
@@ -616,12 +646,25 @@ func (s *State) RemoveClient(connId connection.ConnectionId) {
 // currently registered server instance. An entry created without an owner is
 // still removable, closing the AddClient-to-owner registration race for legacy
 // and test callers.
+//
+// The owner is closed from this call on, whether or not it held the entry: it
+// can no longer register a client through AddClient or ResetClient.
 func (s *State) RemoveClientOwner(
 	connId connection.ConnectionId,
 	owner *ochainsync.Server,
 ) {
 	s.Lock()
 	defer s.Unlock()
+	// A collected server can make no further call, so drop its record.
+	maps.DeleteFunc(
+		s.closedOwners,
+		func(closed weak.Pointer[ochainsync.Server], _ struct{}) bool {
+			return closed.Value() == nil
+		},
+	)
+	if owner != nil {
+		s.closedOwners[weak.Make(owner)] = struct{}{}
+	}
 	if current, ok := s.clientOwners[connId]; ok && current != owner {
 		return
 	}
@@ -648,20 +691,51 @@ func (s *State) GetClientConnId() *ouroboros.ConnectionId {
 func (s *State) SetClientConnId(connId ouroboros.ConnectionId) {
 	s.clientConnIdMutex.Lock()
 	defer s.clientConnIdMutex.Unlock()
+	s.pendingClientConnId = nil
 	s.activeClientConnId = &connId
 }
 
 // TrySetClientConnId sets the active chainsync client after a chain-selection
-// decision and reports whether the client was still tracked and eligible.
+// decision and reports whether the client was still tracked and eligible. A
+// tracked client that has not delivered a header is refused, and the decision
+// is held until its first header arrives. Each call supersedes any held
+// decision.
 func (s *State) TrySetClientConnId(connId ouroboros.ConnectionId) bool {
 	s.clientConnIdMutex.Lock()
 	defer s.clientConnIdMutex.Unlock()
+	s.pendingClientConnId = nil
 	tc, exists := s.trackedClients[connId]
-	if !exists || tc == nil || tc.ObservabilityOnly || tc.HeadersRecv == 0 {
+	if !exists || tc == nil || tc.ObservabilityOnly {
+		return false
+	}
+	if tc.HeadersRecv == 0 {
+		s.pendingClientConnId = &connId
 		return false
 	}
 	s.activeClientConnId = &connId
 	return true
+}
+
+// activatePendingClientLocked makes tc the active client when a held
+// chain-selection decision names it. The held decision is the latest one, so
+// it replaces any earlier active client. The caller holds clientConnIdMutex.
+func (s *State) activatePendingClientLocked(tc *TrackedClient) {
+	if s.pendingClientConnId == nil ||
+		*s.pendingClientConnId != tc.ConnId ||
+		tc.ObservabilityOnly {
+		return
+	}
+	s.pendingClientConnId = nil
+	connId := tc.ConnId
+	s.activeClientConnId = &connId
+}
+
+// ClearPendingClientConnId drops any held chain-selection decision, whichever
+// client it names.
+func (s *State) ClearPendingClientConnId() {
+	s.clientConnIdMutex.Lock()
+	defer s.clientConnIdMutex.Unlock()
+	s.pendingClientConnId = nil
 }
 
 // ClearClientConnId clears connId as the active chainsync client. The
@@ -670,6 +744,9 @@ func (s *State) TrySetClientConnId(connId ouroboros.ConnectionId) bool {
 func (s *State) ClearClientConnId(connId ouroboros.ConnectionId) {
 	s.clientConnIdMutex.Lock()
 	defer s.clientConnIdMutex.Unlock()
+	if s.pendingClientConnId != nil && *s.pendingClientConnId == connId {
+		s.pendingClientConnId = nil
+	}
 	if s.activeClientConnId != nil && *s.activeClientConnId == connId {
 		s.activeClientConnId = nil
 	}
@@ -682,7 +759,13 @@ func (s *State) ClearClientConnId(connId ouroboros.ConnectionId) {
 func (s *State) RemoveClientConnId(
 	connId ouroboros.ConnectionId,
 ) {
-	removedEvent, wasEligible := s.removeClientConnId(connId)
+	s.removeClient(connId, false)
+}
+
+// removeClient implements RemoveClientConnId. With keepActive it leaves the
+// active client tracked and selected.
+func (s *State) removeClient(connId ouroboros.ConnectionId, keepActive bool) {
+	removedEvent, wasEligible := s.removeClientConnId(connId, keepActive)
 	if wasEligible {
 		s.promoteObservedRoot(connId)
 	}
@@ -734,17 +817,24 @@ func (s *State) promoteObservedRoot(freed ouroboros.ConnectionId) {
 
 func (s *State) removeClientConnId(
 	connId ouroboros.ConnectionId,
+	keepActive bool,
 ) (*ClientRemovedEvent, bool) {
 	s.clientConnIdMutex.Lock()
 	defer s.clientConnIdMutex.Unlock()
 	tc, exists := s.trackedClients[connId]
 	wasPrimary := s.activeClientConnId != nil &&
 		*s.activeClientConnId == connId
+	if wasPrimary && keepActive {
+		return nil, false
+	}
 	wasEligible := exists && tc != nil && !tc.ObservabilityOnly
 	if exists && tc != nil && tc.ingestHeld {
 		s.ingestHeldClients.Add(-1)
 	}
 	delete(s.trackedClients, connId)
+	if s.pendingClientConnId != nil && *s.pendingClientConnId == connId {
+		s.pendingClientConnId = nil
+	}
 	peer, connectionID := blockfetchLatencyMetricLabels(connId)
 	s.blockfetchLatencyGauge.DeleteLabelValues(peer, connectionID)
 	s.clearObservedHeaderHistory(connId)
@@ -778,13 +868,15 @@ func setDeliveryWatermark(tc *TrackedClient, point ocommon.Point) {
 }
 
 // HandleClientRemoveRequestedEvent removes a tracked client when
-// a component publishes a client removal request event.
+// a component publishes a client removal request event. Chain selection can
+// make the client active between the publisher's decision and this delivery;
+// the client then stays.
 func (s *State) HandleClientRemoveRequestedEvent(evt event.Event) {
 	e, ok := evt.Data.(ClientRemoveRequestedEvent)
 	if !ok {
 		return
 	}
-	s.RemoveClientConnId(e.ConnId)
+	s.removeClient(e.ConnId, true)
 }
 
 // addTrackedClientLocked registers a new tracked client and returns its
@@ -1367,6 +1459,10 @@ func (s *State) setClientObservabilityOnly(
 		if wasPrimary && observabilityOnly {
 			s.activeClientConnId = nil
 		}
+		if observabilityOnly && s.pendingClientConnId != nil &&
+			*s.pendingClientConnId == connId {
+			s.pendingClientConnId = nil
+		}
 
 		if s.eventBus != nil && wasEligible && observabilityOnly {
 			notifyType = ClientRemovedEventType
@@ -1658,6 +1754,7 @@ func (s *State) recordClientDeliveryLocked(
 	point ocommon.Point,
 ) {
 	tc.HeadersRecv++
+	s.activatePendingClientLocked(tc)
 	if tc.deliverySeen && point.Slot <= tc.deliveryWatermark.Slot {
 		return
 	}
@@ -2125,6 +2222,7 @@ func (s *State) updateTrackedClientTip(
 	setDeliveryWatermark(tc, point)
 	tc.LastActivity = s.now()
 	tc.HeadersRecv++
+	s.activatePendingClientLocked(tc)
 	if tc.Status == ClientStatusStalled {
 		tc.Status = ClientStatusSyncing
 	}

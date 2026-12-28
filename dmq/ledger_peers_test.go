@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -416,6 +417,7 @@ func TestResolveLedgerPeersCollapsesAliasesOfOneEndpoint(t *testing.T) {
 		{Host: "one.a.example.com", Port: 3141},
 		{Host: "other-port.a.example.com", Port: 3142},
 		{Host: "unresolved.a.example.com", Port: 3141},
+		{Host: "alias.b.example.com", Port: 3141},
 		{Host: "two.b.example.com", Port: 3141},
 	}, peers)
 }
@@ -456,7 +458,7 @@ func TestResolveLedgerPeersCollapsesAliasesWrittenDifferently(t *testing.T) {
 	}, peers)
 }
 
-func TestResolveLedgerPeersCollapsesAliasesThroughDroppedMultiHomedAlias(t *testing.T) {
+func TestResolveLedgerPeersKeepsPeersAroundAMultiHomedName(t *testing.T) {
 	t.Parallel()
 	resolver := &hostResolver{
 		fakeSRV: &fakeSRV{answers: map[string][]*net.SRV{
@@ -480,10 +482,42 @@ func TestResolveLedgerPeersCollapsesAliasesThroughDroppedMultiHomedAlias(t *test
 	require.NoError(t, err)
 	assert.Equal(t, []Peer{
 		{Host: "one.a.example.com", Port: 3141},
+		{Host: "multi.a.example.com", Port: 3141},
+		{Host: "second.a.example.com", Port: 3141},
 	}, peers)
 }
 
-func TestResolveLedgerPeersCollapsesKeptPeersBridgedByLaterAlias(t *testing.T) {
+// Two names that resolve to the same several addresses, listed in a
+// different order and with a repeat, are one server: only the first stays.
+func TestResolveLedgerPeersCollapsesMultiAddressAliases(t *testing.T) {
+	t.Parallel()
+	resolver := &hostResolver{
+		fakeSRV: &fakeSRV{answers: map[string][]*net.SRV{
+			testPrefix + ".a.example.com": {
+				{Target: "first.a.example.com.", Port: 3141, Priority: 1},
+				{Target: "reordered.a.example.com.", Port: 3141, Priority: 2},
+				{Target: "subset.a.example.com.", Port: 3141, Priority: 3},
+			},
+		}},
+		hosts: map[string][]string{
+			"first.a.example.com":     {"192.0.2.1", "192.0.2.9"},
+			"reordered.a.example.com": {"192.0.2.9", "192.0.2.1", "192.0.2.9"},
+			"subset.a.example.com":    {"192.0.2.1"},
+		},
+	}
+	peers, err := ResolveLedgerPeers(
+		context.Background(),
+		LedgerPeerLookup{Resolver: resolver, Prefix: testPrefix},
+		[]string{"a.example.com"},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, []Peer{
+		{Host: "first.a.example.com", Port: 3141},
+		{Host: "subset.a.example.com", Port: 3141},
+	}, peers)
+}
+
+func TestResolveLedgerPeersKeepsPeersBridgedByALaterName(t *testing.T) {
 	t.Parallel()
 	resolver := &hostResolver{
 		fakeSRV: &fakeSRV{answers: map[string][]*net.SRV{
@@ -509,6 +543,70 @@ func TestResolveLedgerPeersCollapsesKeptPeersBridgedByLaterAlias(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []Peer{
 		{Host: "one.a.example.com", Port: 3141},
+		{Host: "second.a.example.com", Port: 3141},
+		{Host: "bridge.a.example.com", Port: 3141},
 		{Host: "elsewhere.a.example.com", Port: 3141},
 	}, peers)
+}
+
+// Pools a and b publish one address each, and a third pool publishes a name
+// that resolves to both. The shared addresses do not make a and b one server,
+// so each stays a dial candidate whichever order the pools are in.
+func TestLedgerPeerSourceKeepsEveryPoolsAddressWhenAnswersOverlap(
+	t *testing.T,
+) {
+	t.Parallel()
+	for _, order := range [][]string{
+		{"a", "b", "bridge"},
+		{"a", "bridge", "b"},
+		{"b", "a", "bridge"},
+		{"b", "bridge", "a"},
+		{"bridge", "a", "b"},
+		{"bridge", "b", "a"},
+	} {
+		t.Run(strings.Join(order, "_"), func(t *testing.T) {
+			t.Parallel()
+			resolver := &hostResolver{
+				fakeSRV: &fakeSRV{answers: map[string][]*net.SRV{
+					testPrefix + ".a.example.com": {
+						{Target: "relay.a.example.com.", Port: 3141},
+					},
+					testPrefix + ".b.example.com": {
+						{Target: "relay.b.example.com.", Port: 3141},
+					},
+					testPrefix + ".bridge.example.com": {
+						{Target: "relay.bridge.example.com.", Port: 3141},
+					},
+				}},
+				hosts: map[string][]string{
+					"relay.a.example.com": {"192.0.2.1"},
+					"relay.b.example.com": {"192.0.2.9"},
+					"relay.bridge.example.com": {
+						"192.0.2.1", "192.0.2.9",
+					},
+				},
+			}
+			var pools [][]olocalstatequery.RelayAccessPoint
+			for _, name := range order {
+				pools = append(pools, []olocalstatequery.RelayAccessPoint{
+					srvRelay(name + ".example.com"),
+				})
+			}
+			source := LedgerPeerSource(
+				func(context.Context) (
+					olocalstatequery.LedgerPeerSnapshotResult, error,
+				) {
+					return snapshotOf(pools...), nil
+				},
+				LedgerPeerLookup{Resolver: resolver, Prefix: testPrefix},
+			)
+			peers, err := source(t.Context())
+			require.NoError(t, err)
+			assert.ElementsMatch(t, []Peer{
+				{Host: "relay.a.example.com", Port: 3141},
+				{Host: "relay.b.example.com", Port: 3141},
+				{Host: "relay.bridge.example.com", Port: 3141},
+			}, peers)
+		})
+	}
 }

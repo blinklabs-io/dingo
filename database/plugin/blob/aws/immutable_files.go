@@ -18,7 +18,6 @@ package aws
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -99,22 +98,11 @@ func (d *BlobStoreS3) ListImmutableFiles(
 			if item.Key == nil {
 				continue
 			}
-			encoded, ok := strings.CutPrefix(*item.Key, d.prefix)
+			key, ok := d.storeKey(*item.Key)
 			if !ok {
-				return nil, fmt.Errorf(
-					"ImmutableDB object outside prefix %q",
-					*item.Key,
-				)
+				continue
 			}
-			raw, err := hex.DecodeString(encoded)
-			if err != nil {
-				return nil, fmt.Errorf(
-					"decode ImmutableDB object key %q: %w",
-					*item.Key,
-					err,
-				)
-			}
-			name, ok := strings.CutPrefix(string(raw), immutableObjectPrefix)
+			name, ok := strings.CutPrefix(key, immutableObjectPrefix)
 			if !ok || name == "" || item.Size == nil {
 				continue
 			}
@@ -141,12 +129,6 @@ func (d *BlobStoreS3) DeleteImmutableFile(
 		return fmt.Errorf("delete ImmutableDB object %q: %w", name, err)
 	}
 	return nil
-}
-
-func (d *BlobStoreS3) isImmutableObject(fullObjectKey string) bool {
-	encoded := strings.TrimPrefix(fullObjectKey, d.prefix)
-	raw, err := hex.DecodeString(encoded)
-	return err == nil && strings.HasPrefix(string(raw), immutableObjectPrefix)
 }
 
 func (d *BlobStoreS3) ResetImmutableFiles(ctx context.Context) error {

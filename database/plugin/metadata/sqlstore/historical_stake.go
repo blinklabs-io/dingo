@@ -26,6 +26,7 @@ import (
 	"strings"
 
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/plugin/metadata/deferred"
 	"github.com/blinklabs-io/dingo/database/types"
 	gcbor "github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -138,6 +139,26 @@ func (s *Store) historicalRewardsAtBoundary(
 		}
 		return keys[i].key < keys[j].key
 	})
+	// With the full credential index dropped, a credential-keyed read of the
+	// folded credits would search each credited round's epoch for every batch
+	// of credentials. The rounds are read once instead and filtered here.
+	var unjournaled map[historicalRewardKey][]unjournaledRewardCredit
+	if len(keys) > 0 {
+		resident, err := s.deferredIndexExists(ctx, db, deferred.Index{
+			Name: rewardCredentialEpochIndex, Table: "reward_account_output",
+		})
+		if err != nil {
+			return nil, err
+		}
+		if !resident {
+			unjournaled, err = s.unjournaledRewardCreditsOf(
+				ctx, db, visibleAt, selected,
+			)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
 	ret := make(map[historicalRewardKey]uint64, len(selected))
 	for start := 0; start < len(keys); start += 400 {
 		end := min(start+400, len(keys))
@@ -145,12 +166,13 @@ func (s *Store) historicalRewardsAtBoundary(
 		for _, key := range keys[start:end] {
 			batchSelected[key] = struct{}{}
 		}
-		batch, err := historicalRewardsBatch(
+		batch, err := s.historicalRewardsBatch(
 			ctx,
 			db,
 			slot,
 			boundarySlot,
 			batchSelected,
+			unjournaled,
 		)
 		if err != nil {
 			return nil, err
@@ -177,12 +199,13 @@ func (s *Store) historicalRewardsAtBoundary(
 // historicalRewardsBatch evaluates future reward credits in Go. Amounts are
 // persisted as decimal text and can exceed a signed SQL integer; keeping the
 // ordering logic here avoids lossy CAST/SUM arithmetic in SQLite.
-func historicalRewardsBatch(
+func (s *Store) historicalRewardsBatch(
 	ctx context.Context,
 	db queryer,
 	slot uint64,
 	boundarySlot uint64,
 	selected map[historicalRewardKey]struct{},
+	preloaded map[historicalRewardKey][]unjournaledRewardCredit,
 ) (map[historicalRewardKey]uint64, error) {
 	slotValue, err := checkedInt64(slot)
 	if err != nil {
@@ -193,6 +216,10 @@ func historicalRewardsBatch(
 	deltaPredicate, deltaPredicateArgs := historicalRewardCredentialPredicateFor(
 		selected,
 		"d",
+	)
+	outputPredicate, outputPredicateArgs := historicalRewardCredentialPredicateFor(
+		selected,
+		"rao",
 	)
 	rows, err := db.QueryContext(
 		ctx,
@@ -358,6 +385,40 @@ func historicalRewardsBatch(
 	if err := rows.Close(); err != nil {
 		return nil, err
 	}
+	// Credits of folded outputs whose journal row was omitted count as the
+	// journal row would have: at the round's boundary slot, ahead of any
+	// withdrawal at that slot.
+	threshold := slot
+	if boundarySlot > 0 {
+		threshold = boundarySlot
+	}
+	var unjournaled []unjournaledRewardCredit
+	if preloaded != nil {
+		for ref := range selected {
+			unjournaled = append(unjournaled, preloaded[ref]...)
+		}
+	} else {
+		unjournaled, err = s.unjournaledRewardCreditsAfter(
+			ctx, db, threshold, outputPredicate, outputPredicateArgs,
+		)
+		if err != nil {
+			return nil, err
+		}
+	}
+	for _, credit := range unjournaled {
+		ref := historicalRewardKey{tag: credit.tag, key: string(credit.key)}
+		if ^uint64(0)-total[ref] < credit.amount {
+			return nil, errors.New("historical reward credit overflow")
+		}
+		total[ref] += credit.amount
+		withdrawal, hasWithdrawal := withdrawals[ref]
+		if hasWithdrawal && int64(credit.slot) <= withdrawal.slot { //nolint:gosec // read back from an int64 column
+			if ^uint64(0)-beforeWithdrawal[ref] < credit.amount {
+				return nil, errors.New("historical reward credit overflow")
+			}
+			beforeWithdrawal[ref] += credit.amount
+		}
+	}
 
 	ret := make(map[historicalRewardKey]uint64, len(base)+len(total))
 	maps.Copy(ret, base)
@@ -384,11 +445,6 @@ func historicalRewardsBatch(
 	return ret, nil
 }
 
-// historicalRewardEffectiveSlot is the slot a reward delta counts at: the
-// Leios transaction context slot when one exists, else the delta's own slot.
-// The LEFT JOINs in the queries below supply lc and tx. The transaction hash
-// index is unique and leios_transaction_context is keyed by transaction_id, so
-// each delta row joins at most one context row.
 // liveAtSlotClosure is liveAtSlot with each spend's effective slot: the slot
 // of the Leios transaction context its spender belongs to, else the slot it
 // was recorded at. It takes the same one argument.
@@ -396,13 +452,27 @@ const liveAtSlotClosure = utxoLiveHead + "utxo.id AND (s.slot IS NULL OR COALESC
 	"(SELECT lc.slot FROM leios_transaction_context lc " +
 	"WHERE lc.transaction_id = s.spender_tx_id), s.slot) <= ?))"
 
-const historicalRewardEffectiveSlot = "COALESCE(lc.slot, d.added_slot)"
+// The context slot of the Leios closure transaction with the hash in a
+// column, NULL when there is none: leiosSlotByHashHead, the column, then
+// leiosSlotByHashTail. The transaction is looked up by hash only when any
+// context row exists. A catch-up drops the transaction hash index only while
+// none can, and without the index the lookup reads the whole table.
+const (
+	leiosSlotByHashHead = "CASE WHEN EXISTS " +
+		"(SELECT 1 FROM leios_transaction_context) THEN " +
+		"(SELECT lc.slot FROM leios_transaction_context lc " +
+		`JOIN "transaction" tx ON tx.id = lc.transaction_id ` +
+		"WHERE tx.hash = "
+	leiosSlotByHashTail = ") END"
+)
+
+// historicalRewardEffectiveSlot is the slot a reward delta counts at: the
+// Leios transaction context slot when one exists, else the delta's own slot.
+const historicalRewardEffectiveSlot = "COALESCE(" + leiosSlotByHashHead +
+	"d.tx_hash" + leiosSlotByHashTail + ", d.added_slot)"
 
 const historicalRewardDeltaJoins = `
-FROM account_reward_delta d
-LEFT JOIN "transaction" th ON th.hash = d.tx_hash
-LEFT JOIN applied_transaction tx ON tx.tx_id = th.id
-LEFT JOIN leios_transaction_context lc ON lc.transaction_id = tx.tx_id`
+FROM account_reward_delta d`
 
 // historicalRewardCreditQuery selects the credits that land after the
 // snapshot slot. The first argument is the slot, repeated a second time when
@@ -1143,7 +1213,8 @@ active_delegator_stake AS (
  FROM ` + delegationSource + `
  LEFT JOIN utxo
    ON utxo.credential_tag = active_delegation.credential_tag
-  AND utxo.staking_key = active_delegation.staking_key
+  AND utxo.staking_key_id = (
+      SELECT id FROM credential WHERE hash = active_delegation.staking_key)
   AND COALESCE((SELECT lc.slot FROM leios_transaction_context lc WHERE lc.transaction_id = utxo.tx_id), utxo.added_slot) <= ?
   AND ` + liveAtSlotClosure + `
  WHERE ` + expiryPredicate + predicate
@@ -1639,12 +1710,12 @@ LIMIT 1`).Scan(&value)
 	// predicate lets SQLite choose the (withdrawal, ...) index and scan every
 	// withdrawal row once per credential.
 	parts = append(parts, `
-  SELECT COALESCE((SELECT lc.slot FROM leios_transaction_context lc JOIN "transaction" tx ON tx.id = lc.transaction_id WHERE tx.hash = witness.tx_hash), witness.added_slot) AS added_slot
+  SELECT COALESCE(`+leiosSlotByHashHead+"witness.tx_hash"+leiosSlotByHashTail+`, witness.added_slot) AS added_slot
   FROM account_withdrawal_witness witness
   WHERE witness.credential_tag = active.credential_tag
     AND witness.staking_key = active.staking_key`, `
   SELECT CASE WHEN witness.withdrawal = TRUE
-         THEN COALESCE((SELECT lc.slot FROM leios_transaction_context lc JOIN "transaction" tx ON tx.id = lc.transaction_id WHERE tx.hash = witness.tx_hash), witness.added_slot)
+         THEN COALESCE(`+leiosSlotByHashHead+"witness.tx_hash"+leiosSlotByHashTail+`, witness.added_slot)
          END AS added_slot
   FROM account_reward_delta witness
   WHERE witness.credential_tag = active.credential_tag
@@ -1828,19 +1899,19 @@ func (s *Store) IterateLeiosClosureUtxoEffects(
 	}{
 		{false, `
 SELECT t.hash, utxo.output_idx, utxo.added_slot, lc.slot,
-       utxo.credential_tag, utxo.staking_key, utxo.amount
+       utxo.credential_tag, ` + utxoStakingKeyExpr + `, utxo.amount
 FROM utxo
 JOIN "transaction" t ON t.id = utxo.tx_id
 JOIN leios_transaction_context lc ON lc.transaction_id = utxo.tx_id
-WHERE utxo.staking_key IS NOT NULL AND length(utxo.staking_key) > 0
+WHERE utxo.staking_key_id IS NOT NULL
   AND lc.slot <> utxo.added_slot`},
 		{true, `
 SELECT t.hash, utxo.output_idx, s.slot, lc.slot,
-       utxo.credential_tag, utxo.staking_key, utxo.amount
+       utxo.credential_tag, ` + utxoStakingKeyExpr + `, utxo.amount
 FROM utxo` + utxoSpentJoin + `
 JOIN "transaction" t ON t.id = utxo.tx_id
 JOIN leios_transaction_context lc ON lc.transaction_id = s.spender_tx_id
-WHERE utxo.staking_key IS NOT NULL AND length(utxo.staking_key) > 0
+WHERE utxo.staking_key_id IS NOT NULL
   AND lc.slot <> s.slot`},
 	} {
 		if err := func() error {

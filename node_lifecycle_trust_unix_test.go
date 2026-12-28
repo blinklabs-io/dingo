@@ -158,3 +158,24 @@ func TestSwapInRestoredDataDirRefusesUntrustedParentWithoutBackup(
 	requireMarkerFile(t, stagingDir, "restored")
 	requireNoDir(t, dataDir+preRestoreBackupSuffix)
 }
+
+// A data directory whose parent the node cannot write to is refused before
+// the node is paused or any work directory is touched.
+func TestLiveRestoreRefusesUnwritableDataDirParent(t *testing.T) {
+	t.Parallel()
+	if os.Getuid() == 0 {
+		t.Skip("root bypasses the directory permissions this exercises")
+	}
+	n, _ := newLiveLifecycleTestNode(t, 1)
+	stagingDir := n.config.dataDir + restoreStagingSuffix
+	writeMarkerFile(t, stagingDir, "earlier-attempt")
+	snapshotDir := filepath.Join(t.TempDir(), "missing-snapshot")
+	parent := filepath.Dir(n.config.dataDir)
+	require.NoError(t, os.Chmod(parent, 0o500))
+	t.Cleanup(func() { _ = os.Chmod(parent, 0o700) })
+
+	_, err := n.Restore(context.Background(), snapshotDir)
+	require.ErrorContains(t, err, "cannot write to")
+	requireMarkerFile(t, stagingDir, "earlier-attempt")
+	require.NoError(t, n.ctx.Err())
+}

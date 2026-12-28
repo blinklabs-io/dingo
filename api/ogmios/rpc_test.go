@@ -73,6 +73,48 @@ func TestOgmiosV7Envelope(t *testing.T) {
 			status: http.StatusBadRequest,
 		},
 		{
+			name:   "wrong jsonrpc version",
+			input:  `{"jsonrpc":"1.0","method":"test","id":1}`,
+			want:   `{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid request: invalid value for field 'jsonrpc': should be '2.0'."},"id":1}`,
+			status: http.StatusBadRequest,
+		},
+		{
+			name:   "unknown ledger state query",
+			input:  `{"jsonrpc":"2.0","method":"queryLedgerState/nope","params":5,"id":1}`,
+			want:   `{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid request: Error in $.params: unknown query name."},"id":1}`,
+			status: http.StatusBadRequest,
+		},
+		{
+			name:   "unknown network query",
+			input:  `{"jsonrpc":"2.0","method":"queryNetworkX","id":1}`,
+			want:   `{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid request: Error in $.params: unknown query name."},"id":1}`,
+			status: http.StatusBadRequest,
+		},
+		{
+			name:   "unknown query checks the version first",
+			input:  `{"jsonrpc":"1.0","method":"queryLedgerState/nope","id":1}`,
+			want:   `{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid request: invalid value for field 'jsonrpc': should be '2.0'."},"id":1}`,
+			status: http.StatusBadRequest,
+		},
+		{
+			name:   "unknown query without a version",
+			input:  `{"method":"queryNetwork/nope","id":1}`,
+			want:   `{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid request: missing required field 'jsonrpc'."},"id":1}`,
+			status: http.StatusBadRequest,
+		},
+		{
+			name:   "query name not at the start",
+			input:  `{"jsonrpc":"2.0","method":"xqueryNetwork/tip","id":1}`,
+			want:   `{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid request: invalid value for field 'method': should be 'queryLedgerState'."},"id":1}`,
+			status: http.StatusBadRequest,
+		},
+		{
+			name:   "other unknown query-like method",
+			input:  `{"jsonrpc":"2.0","method":"queryFoo","id":1}`,
+			want:   `{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid request: unknown method in 'method' (beware names are case-sensitive)."},"id":1}`,
+			status: http.StatusBadRequest,
+		},
+		{
 			name:   "missing method reflects ID",
 			input:  `{"jsonrpc":"2.0","id":false}`,
 			want:   `{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid request: field 'method' must be present and be a string."},"id":false}`,
@@ -144,14 +186,32 @@ func TestHTTPRequestsHaveSeparateSessions(t *testing.T) {
 	require.Equal(t, 2, released)
 }
 
-func TestUnsupportedHTTPMethodListsAllowedMethods(t *testing.T) {
+// Official Ogmios v7.0.0 answers an HTTP method it does not serve with 406 and
+// an empty body, and an unknown path with 404 and an empty body.
+func TestUnsupportedHTTPRequestsAnswerAsOgmiosDoes(t *testing.T) {
 	t.Parallel()
-	transport := &transport{}
-	request := httptest.NewRequest(http.MethodPut, "/", nil)
-	response := httptest.NewRecorder()
-	transport.serve(response, request)
-	require.Equal(t, http.StatusMethodNotAllowed, response.Code)
-	require.Equal(t, "GET, POST, OPTIONS", response.Header().Get("Allow"))
+	transport := &transport{health: &health{}}
+	for _, c := range []struct {
+		method, path string
+		status       int
+	}{
+		{http.MethodPut, "/", http.StatusNotAcceptable},
+		{http.MethodDelete, "/", http.StatusNotAcceptable},
+		{http.MethodPatch, "/", http.StatusNotAcceptable},
+		{http.MethodHead, "/", http.StatusNotAcceptable},
+		{http.MethodPost, "/health", http.StatusNotAcceptable},
+		{http.MethodPut, "/health", http.StatusNotAcceptable},
+		{http.MethodGet, "/nope", http.StatusNotFound},
+		{http.MethodPost, "/nope", http.StatusNotFound},
+	} {
+		request := httptest.NewRequest(c.method, c.path, nil)
+		response := httptest.NewRecorder()
+		transport.serve(response, request)
+		require.Equal(t, c.status, response.Code, "%s %s", c.method, c.path)
+		require.Empty(t, response.Body.String(), "%s %s", c.method, c.path)
+		require.Empty(t, response.Header().Get("Allow"), "%s %s",
+			c.method, c.path)
+	}
 }
 
 // countingReader serves n zero bytes and records how many were read.

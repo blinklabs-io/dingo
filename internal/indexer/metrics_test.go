@@ -49,6 +49,29 @@ func TestMetricsReportTipAndLag(t *testing.T) {
 	require.Zero(t, promtestutil.ToFloat64(m.lagSeconds))
 }
 
+// An IndexerDB with no block is behind every block of the ledger, the first
+// one included, so a ledger at block 0 is one block ahead.
+func TestMetricsCountBlockZeroWhenNothingIsIndexed(t *testing.T) {
+	t.Parallel()
+	m, err := NewMetrics(prometheus.NewRegistry(), nil)
+	require.NoError(t, err)
+	m.Observe(
+		indexerdb.Tip{},
+		ochainsync.Tip{Point: ocommon.Point{Slot: 0, Hash: []byte{1}}},
+	)
+	require.InDelta(t, 1, promtestutil.ToFloat64(m.lagBlocks), 0)
+
+	m.Observe(
+		indexerdb.Tip{},
+		ochainsync.Tip{Point: ocommon.Point{Slot: 90, Hash: []byte{2}}, BlockNumber: 7},
+	)
+	require.InDelta(t, 8, promtestutil.ToFloat64(m.lagBlocks), 0)
+
+	m.Observe(indexerdb.Tip{}, ochainsync.Tip{})
+	require.Zero(t, promtestutil.ToFloat64(m.lagBlocks),
+		"no ledger block means nothing to index")
+}
+
 func TestMetricsLagSecondsUseTheSlotClock(t *testing.T) {
 	t.Parallel()
 	epoch := time.Unix(0, 0)

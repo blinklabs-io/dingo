@@ -20,6 +20,7 @@ import (
 	"errors"
 	"math/big"
 	"strings"
+	"time"
 
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
@@ -40,6 +41,11 @@ type LedgerStateSource interface {
 type LedgerState interface {
 	// Point is the chain point the state answers for.
 	Point(ctx context.Context) (ChainPoint, error)
+	// BlockHeight is the block number at the state's point. ok is false at
+	// the origin, before any block.
+	BlockHeight(ctx context.Context) (height uint64, ok bool, err error)
+	// StartTime is the network's system start.
+	StartTime(ctx context.Context) (time.Time, error)
 	// Epoch is the epoch number the state is in. It returns
 	// ErrLedgerUnavailableInEra for an era the ledger keeps no epochs for.
 	Epoch(ctx context.Context) (uint64, error)
@@ -63,6 +69,16 @@ type LedgerState interface {
 		ctx context.Context,
 		request ProjectedRewardsRequest,
 	) ([]ProjectedReward, error)
+	// UTxO is the unspent outputs the request selects, in any order.
+	UTxO(ctx context.Context, request UTxORequest) ([]UTxO, error)
+	// RewardAccounts is what the ledger holds for the credentials.
+	RewardAccounts(
+		ctx context.Context,
+		credentials []StakeCredential,
+	) (RewardAccounts, error)
+	// RewardsProvenance is the reward calculation carried out during the
+	// state's epoch.
+	RewardsProvenance(ctx context.Context) (RewardsProvenance, error)
 	// StakePools are the registered pools the request selects. It returns
 	// ErrLedgerUnavailableInEra when stake is asked for before Conway.
 	StakePools(
@@ -77,6 +93,23 @@ type LedgerState interface {
 	OperationalCertificates(
 		ctx context.Context,
 	) (map[lcommon.Blake2b224]uint64, error)
+	// Constitution is the constitution in force. It returns
+	// ErrLedgerUnavailableInEra before Conway.
+	Constitution(ctx context.Context) (Constitution, error)
+	// ConstitutionalCommittee is the committee and each member's standing.
+	// It returns ErrLedgerUnavailableInEra before Conway.
+	ConstitutionalCommittee(ctx context.Context) (ConstitutionalCommittee, error)
+	// GovernanceProposals are the proposals under vote, in the order the
+	// ledger keeps them. It returns ErrLedgerUnavailableInEra before Conway.
+	GovernanceProposals(ctx context.Context) ([]GovernanceProposal, error)
+	// DelegateRepresentatives answers the DRep delegation, state and stake
+	// queries for the given credentials and the two predefined DReps, or for
+	// every DRep when credentials is empty. It returns
+	// ErrLedgerUnavailableInEra before Conway.
+	DelegateRepresentatives(
+		ctx context.Context,
+		credentials []lcommon.Credential,
+	) (DelegateRepresentatives, error)
 	// Close releases the state and everything it holds back.
 	Close()
 }
@@ -122,13 +155,6 @@ var (
 	ErrLedgerUnavailableInEra = errors.New("unavailable in the current era")
 )
 
-// ledgerStateHeldMethods are the methods that keep a ledger state between
-// requests, which an HTTP POST does not outlive.
-var ledgerStateHeldMethods = []string{
-	"acquireLedgerState",
-	"releaseLedgerState",
-}
-
 var errLedgerStateUnavailable = errors.New("ledger state queries unavailable")
 
 const (
@@ -149,6 +175,9 @@ const (
 // answered in order.
 type ledgerState struct {
 	source LedgerStateSource
+	// genesis answers queryNetwork/genesisConfiguration, which needs no
+	// acquired state.
+	genesis GenesisSource
 	// held is the state acquireLedgerState froze, if any.
 	held LedgerState
 }
@@ -174,6 +203,21 @@ func (l *ledgerState) register(
 		"queryLedgerState/stakePools":              l.stakePools,
 		"queryLedgerState/stakePoolsPerformances":  l.stakePoolsPerformances,
 		"queryLedgerState/operationalCertificates": l.operationalCertificates,
+
+		"queryLedgerState/utxo":                    l.utxo,
+		"queryLedgerState/rewardAccountSummaries":  l.rewardAccountSummaries,
+		"queryLedgerState/rewardsProvenance":       l.rewardsProvenance,
+		"queryLedgerState/constitution":            l.constitution,
+		"queryLedgerState/constitutionalCommittee": l.constitutionalCommittee,
+		"queryLedgerState/governanceProposals":     l.governanceProposals,
+		"queryLedgerState/delegateRepresentatives": l.delegateRepresentatives,
+		"queryLedgerState/dump":                    l.dump,
+
+		"queryNetwork/tip":         l.tip,
+		"queryNetwork/blockHeight": l.blockHeight,
+		"queryNetwork/startTime":   l.startTime,
+
+		"queryNetwork/genesisConfiguration": l.genesisConfiguration,
 	} {
 		methods[name] = method
 		protocols[name] = ledgerStateProtocol
@@ -328,6 +372,47 @@ func (l *ledgerState) tip(
 		}
 		return encodeChainPoint(point), nil
 	})
+}
+
+func (l *ledgerState) blockHeight(
+	ctx context.Context,
+	raw json.RawMessage,
+) (any, *rpcError) {
+	if fault := noQueryParams(raw, "blockHeight"); fault != nil {
+		return nil, fault
+	}
+	return l.query(ctx, func(state LedgerState) (any, error) {
+		height, ok, err := state.BlockHeight(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return "origin", nil
+		}
+		return height, nil
+	})
+}
+
+func (l *ledgerState) startTime(
+	ctx context.Context,
+	raw json.RawMessage,
+) (any, *rpcError) {
+	if fault := noQueryParams(raw, "startTime"); fault != nil {
+		return nil, fault
+	}
+	return l.query(ctx, func(state LedgerState) (any, error) {
+		start, err := state.StartTime(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return encodeUTCTime(start), nil
+	})
+}
+
+// encodeUTCTime writes t in ISO 8601 in UTC, with fractional seconds only
+// when there are any.
+func encodeUTCTime(t time.Time) string {
+	return t.UTC().Format(time.RFC3339Nano)
 }
 
 func (l *ledgerState) epoch(

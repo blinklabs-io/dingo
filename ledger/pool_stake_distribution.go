@@ -250,9 +250,9 @@ type PoolStakeDistribution struct {
 // poolFilter restricts which pools are reported. A nil filter reports every
 // delegated pool in the snapshot. A non-nil filter reports only the pools it
 // names, which for an empty non-nil filter is no pools at all -- the
-// distinction matters because GetPoolDistr2's wire form can carry an explicit
-// empty set, which means "no pools" rather than "every pool" (see
-// olocalstatequery.ShelleyPoolDistr2Query.PoolFilter). Filtering never
+// distinction matters because the legacy GetPoolDistr reads Just the empty
+// set as no pools. Callers whose empty set means every pool, as
+// GetPoolDistr2's and UTxO RPC ReadState's do, pass nil. Filtering never
 // renormalises: TotalActiveStake stays the whole snapshot's total and each
 // fraction stays a share of it.
 //

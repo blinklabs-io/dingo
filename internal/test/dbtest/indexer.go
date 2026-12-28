@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/plugin/blob"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlite"
 	"github.com/blinklabs-io/dingo/database/types"
@@ -36,8 +37,14 @@ type IndexerOptions struct {
 	// WrapMetadata, when set, receives the metadata store before it is
 	// injected into the database.
 	WrapMetadata func(metadata.MetadataStore) metadata.MetadataStore
+	// WrapBlocks, when set, receives the consensus database's block store
+	// before the IndexerDB reads blocks through it.
+	WrapBlocks func(blob.BlobStore) blob.BlobStore
 	// PromRegistry, when set, receives the database's metrics.
 	PromRegistry prometheus.Registerer
+	// TracingEnabled opens the metadata store with statement tracing, on the
+	// tracer provider installed when the database is composed.
+	TracingEnabled bool
 }
 
 // NewIndexerDatabase composes an IndexerDB over consensus for a test, as a
@@ -75,6 +82,7 @@ func NewIndexerDatabase(
 			StorageMode:    types.StorageModeAPI,
 			MaxConnections: opts.MaxConnections,
 			Logger:         consensusConfig.Logger,
+			TracingEnabled: opts.TracingEnabled,
 		},
 	)
 	if err != nil {
@@ -83,7 +91,11 @@ func NewIndexerDatabase(
 	}
 	// The offsets go to the provider's store itself: a wrapper that embeds
 	// metadata.MetadataStore hides the optional capability.
-	blocks, err := database.NewIndexerBlobStore(consensus.Blob(), store)
+	source := consensus.Blob()
+	if opts.WrapBlocks != nil {
+		source = opts.WrapBlocks(source)
+	}
+	blocks, err := database.NewIndexerBlobStore(source, store)
 	if err != nil {
 		_ = host.Stop(context.Background())
 		return nil, err

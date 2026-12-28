@@ -322,6 +322,8 @@ func (a staleBatchApplier) ApplyTrustedBatch(
 // reimporter implements dingo.MithrilLedgerReimporter.
 type reimporter struct {
 	bootstrap mithril.BootstrapConfig
+	window    int
+	workers   int
 	nodeCfg   *cardano.CardanoNodeConfig
 	logger    *slog.Logger
 	run       func(context.Context, mithril.ReimportConfig) (ocommon.Point, error)
@@ -394,6 +396,8 @@ func NewReimporter(
 			DownloadMaxBytes:         p.Mithril.DownloadMaxBytes,
 			CertificateCache:         mithril.NewCertificateCache(),
 		},
+		window:  p.Mithril.WindowChunks,
+		workers: p.Mithril.DownloadWorkers,
 		nodeCfg: p.CardanoNodeConfig,
 		logger:  logger,
 		run:     mithril.ReimportLedgerState,
@@ -413,6 +417,8 @@ func (r *reimporter) ReimportLedgerState(
 		LocalTip:          p.LocalTip,
 		OnChain:           p.OnChain,
 		EpochOf:           p.EpochOf,
+		WindowChunks:      r.window,
+		Workers:           r.workers,
 		Logger:            r.logger,
 	})
 }

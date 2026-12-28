@@ -419,7 +419,7 @@ func TestNodeRestartsOverItsDataDirectory(t *testing.T) {
 	dbPath := testutil.OwnerOnlyTempDir(t)
 	stop := runIndexerNode(t, dbPath)
 	crashImage := filepath.Join(testutil.OwnerOnlyTempDir(t), "image")
-	require.NoError(t, os.CopyFS(crashImage, os.DirFS(dbPath)))
+	require.NoError(t, testutil.CopyDirSparse(crashImage, dbPath))
 	require.NoError(t, os.Chmod(crashImage, 0o700))
 	stop()
 

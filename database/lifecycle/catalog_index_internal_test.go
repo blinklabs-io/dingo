@@ -1194,3 +1194,33 @@ func TestSnapshotCatalogScanCapsReportedProblems(t *testing.T) {
 	require.ErrorContains(t, resultErr, "second provider problem")
 	require.NotContains(t, resultErr.Error(), "unreported provider problem")
 }
+
+func TestMirrorToCloudRefusesAnSCLSSnapshot(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	snapshotDir := filepath.Join(base, "scls-one")
+	require.NoError(t, os.Mkdir(snapshotDir, 0o755))
+	payload := []byte("scls")
+	require.NoError(t, os.WriteFile(
+		filepath.Join(snapshotDir, SCLSFileName), payload, 0o600,
+	))
+	sum := sha256.Sum256(payload)
+	require.NoError(t, WriteManifest(snapshotDir, Manifest{
+		CreatedAt:  time.Unix(10, 0).UTC(),
+		Trigger:    TriggerManual,
+		Format:     SnapshotFormatSCLS,
+		SCLSBytes:  int64(len(payload)),
+		SCLSSHA256: hex.EncodeToString(sum[:]),
+	}, WithManifestKey(catalogTestTrustKey)))
+	dest := &catalogScriptedLister{}
+	registry := NewDestinationRegistry()
+	registry.Register("sclsmirror", func(*url.URL) (CloudDestination, error) {
+		return dest, nil
+	})
+	err := MirrorToCloud(
+		t.Context(), registry, snapshotDir, "sclsmirror://bucket/snapshots",
+		WithManifestKey(catalogTestTrustKey),
+	)
+	require.ErrorIs(t, err, ErrSnapshotNotMirrorable)
+	require.NoFileExists(t, CloudMirrorMarkerPath(snapshotDir))
+}

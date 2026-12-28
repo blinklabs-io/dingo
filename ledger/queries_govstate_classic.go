@@ -100,6 +100,8 @@ func (ls *LedgerState) queryClassicGovState(
 	if err != nil {
 		return nil, err
 	}
+	// The enactment translates the stored proposals itself.
+	stored := slices.Clone(rows)
 	if err := heldClassicUpdates(
 		rows, epoch, prevEra, era.DecodePParamsUpdateFunc,
 	); err != nil {
@@ -118,10 +120,10 @@ func (ls *LedgerState) queryClassicGovState(
 	if err != nil {
 		return nil, err
 	}
-	// The enactment reads the epoch's start slot only to tell carried-over
-	// proposals apart.
+	// The enactment reads the epoch records to tell carried-over proposals
+	// apart and translate them.
 	enactment, err := database.ComputeClassicPParamEnactmentFromRows(
-		rows, epoch.EpochId+1, quorum, current,
+		stored, epoch.EpochId+1, quorum, current,
 		era.DecodePParamsUpdateFunc, era.PParamsUpdateFunc, nil,
 		func(id uint64) (*models.Epoch, error) {
 			return ls.ledgerDB().GetEpoch(id, txn)
@@ -223,7 +225,7 @@ func heldClassicUpdates(
 		if rows[i].AddedSlot < epoch.StartSlot {
 			from = prevEra
 		}
-		translated, err := translateClassicUpdate(
+		translated, err := database.TranslateClassicUpdate(
 			rows[i].Cbor, from, epoch.EraId,
 		)
 		if err != nil {
@@ -232,47 +234,6 @@ func heldClassicUpdates(
 		rows[i].Cbor = reencodeClassicUpdate(translated, decode)
 	}
 	return nil
-}
-
-// translateClassicUpdate translates the CBOR of a parameter update made in
-// era from to era to, through each era between, as the reference's era
-// translation of the proposals does: Alonzo removes minUTxOValue (key 15);
-// Babbage removes d (key 12) and extraEntropy (key 13) and turns
-// coinsPerUTxOWord into coinsPerUTxOByte (key 17) by integer division by 8.
-// The eras up to Mary keep the update as it is. An update that is not a map
-// is returned as it is.
-func translateClassicUpdate(raw []byte, from, to uint) ([]byte, error) {
-	if from >= to {
-		return raw, nil
-	}
-	fields, ok := classicUpdateFields(raw)
-	if !ok {
-		// Left for the era decoder to refuse.
-		return raw, nil
-	}
-	for id := from + 1; id <= to; id++ {
-		switch id {
-		case eras.AlonzoEraDesc.Id:
-			delete(fields, 15)
-		case eras.BabbageEraDesc.Id:
-			delete(fields, 12)
-			delete(fields, 13)
-			if word, ok := fields[17]; ok {
-				var perWord uint64
-				if _, err := cbor.Decode(word, &perWord); err != nil {
-					return nil, fmt.Errorf(
-						"translate coinsPerUTxOWord: %w", err,
-					)
-				}
-				perByte, err := cbor.Encode(perWord / 8)
-				if err != nil {
-					return nil, err
-				}
-				fields[17] = perByte
-			}
-		}
-	}
-	return encodeClassicUpdateMap(fields)
 }
 
 // reencodeClassicUpdate encodes the parameter update raw from the value

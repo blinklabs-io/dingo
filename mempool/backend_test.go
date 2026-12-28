@@ -20,6 +20,7 @@ import (
 	"encoding/hex"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -127,8 +128,11 @@ func runBackendContract(t *testing.T, factory backendContractFactory) {
 		stored, ok := pool.GetTransaction(hash)
 		require.True(t, ok)
 		assert.Equal(t, txBytes, stored.Cbor, "snapshots must be immutable")
+		assert.True(t, pool.HasTransaction(hash))
+		assert.False(t, pool.HasTransaction(strings.Repeat("00", 32)))
 
 		pool.RemoveTxsByHash([]string{hash})
+		assert.False(t, pool.HasTransaction(hash))
 		assert.Empty(t, pool.Transactions())
 		require.NoError(
 			t,

@@ -81,6 +81,7 @@ func (n *Node) newConnectionManager() *connmanager.ConnectionManager {
 			},
 			PromRegistry:            n.config.promRegistry,
 			MaxConnectionsPerIP:     n.config.maxConnectionsPerIP,
+			IsLocalRootAddr:         n.isLocalRootAddr,
 			MaxInboundConns:         n.config.maxInboundConns,
 			MaxNtCConns:             n.config.maxNtCConns,
 			MaxNtCConnectionsPerIP:  n.config.maxNtCConnectionsPerIP,

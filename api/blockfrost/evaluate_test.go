@@ -29,8 +29,10 @@ import (
 	"github.com/blinklabs-io/dingo/database"
 	dbtypes "github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/ledger"
+	"github.com/blinklabs-io/dingo/ledger/eras"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/common/script"
 	mockledger "github.com/blinklabs-io/ouroboros-mock/ledger"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -996,4 +998,146 @@ func TestHasRedeemersReadsSubTransactionWitnessSets(t *testing.T) {
 		Transaction: outer,
 		sub:         withRedeemers.Witnesses(),
 	}))
+}
+
+// A transaction whose scripts fail is reported as Ogmios v5 reports it, which
+// Blockfrost relays with a 200: an EvaluationFailure naming each failed
+// redeemer by purpose and index. Clients tell a refusing validator from any
+// other evaluation problem by this result alone.
+func TestHandleTransactionEvaluateScriptFailures(t *testing.T) {
+	t.Parallel()
+
+	node := &mockNode{
+		transactionEvaluationErr: fmt.Errorf(
+			"%w: %w",
+			ErrTransactionEvaluation,
+			&eras.RedeemerEvaluationError{
+				Failures: []eras.RedeemerFailure{
+					{
+						Key: lcommon.RedeemerKey{
+							Tag:   lcommon.RedeemerTagMint,
+							Index: 1,
+						},
+						Err: eras.ErrRedeemerScriptMissing,
+					},
+					{
+						Key: lcommon.RedeemerKey{
+							Tag:   lcommon.RedeemerTagSpend,
+							Index: 0,
+						},
+						Err: errors.New("validator crashed / exited prematurely"),
+					},
+				},
+			},
+		),
+	}
+	w := postEvaluate(
+		t,
+		node,
+		"/api/v0/utils/txs/evaluate",
+		"application/cbor",
+		hex.EncodeToString(rawEvaluateTxCbor),
+	)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	var got map[string]any
+	require.NoError(t, json.NewDecoder(w.Body).Decode(&got))
+	assert.Equal(t, "jsonwsp/response", got["type"])
+	assert.Equal(
+		t,
+		map[string]any{
+			"EvaluationFailure": map[string]any{
+				"ScriptFailures": map[string]any{
+					"spend:0": []any{
+						map[string]any{
+							"validatorFailed": map[string]any{
+								"error":  "validator crashed / exited prematurely",
+								"traces": []any{},
+							},
+						},
+					},
+					"mint:1": []any{
+						map[string]any{
+							"missingRequiredScripts": map[string]any{
+								"missing":  []any{"mint:1"},
+								"resolved": map[string]any{},
+							},
+						},
+					},
+				},
+			},
+		},
+		got["result"],
+	)
+}
+
+// The other per-redeemer failures keep their Ogmios v5 names, and a script
+// context that cannot be built replaces the per-redeemer report, as Ogmios
+// gives it no redeemer to name.
+func TestScriptFailuresNameEachFailureKind(t *testing.T) {
+	t.Parallel()
+
+	input, err := mockledger.NewSimpleTransactionInput(
+		mustDecodeHex(t, suppliedTxID),
+		3,
+	)
+	require.NoError(t, err)
+	spend := lcommon.RedeemerKey{Tag: lcommon.RedeemerTagSpend, Index: 2}
+	cert := lcommon.RedeemerKey{Tag: lcommon.RedeemerTagCert, Index: 0}
+	encode := func(e *eras.RedeemerEvaluationError) map[string]any {
+		raw, err := json.Marshal(scriptFailures(e))
+		require.NoError(t, err)
+		var out map[string]any
+		require.NoError(t, json.Unmarshal(raw, &out))
+		return out
+	}
+
+	assert.Equal(
+		t,
+		map[string]any{
+			"ScriptFailures": map[string]any{
+				"spend:2": []any{map[string]any{
+					"nonScriptInputReferencedByRedeemer": map[string]any{
+						"txId":  suppliedTxID,
+						"index": float64(3),
+					},
+				}},
+				"cert:0": []any{map[string]any{
+					"extraRedeemers": []any{"cert:0"},
+				}},
+			},
+		},
+		encode(&eras.RedeemerEvaluationError{
+			Failures: []eras.RedeemerFailure{
+				{
+					Key: spend,
+					Err: eras.RedeemerInputNotScriptLockedError{Input: input},
+				},
+				{
+					Key: cert,
+					Err: script.UnmatchedRedeemerError{RedeemerKey: cert},
+				},
+			},
+		}),
+	)
+
+	assert.Equal(
+		t,
+		map[string]any{
+			"CannotCreateEvaluationContext": map[string]any{
+				"reason": "failed to construct script context: bad interval",
+			},
+		},
+		encode(&eras.RedeemerEvaluationError{
+			Failures: []eras.RedeemerFailure{
+				{Key: cert, Err: script.UnmatchedRedeemerError{RedeemerKey: cert}},
+				{
+					Key: spend,
+					Err: lcommon.ScriptContextConstructionError{
+						Err: errors.New("bad interval"),
+					},
+				},
+			},
+		}),
+	)
 }

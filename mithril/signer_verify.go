@@ -40,26 +40,9 @@ func VerifySignerRegistration(
 	signer AggregatorSigner,
 ) (lcommon.PoolKeyHash, error) {
 	var none lcommon.PoolKeyHash
-	poolID, err := lcommon.NewPoolIdFromBech32(signer.PartyID)
-	if err != nil {
-		return none, fmt.Errorf("party ID is not a pool ID: %w", err)
-	}
-	opCert, coldVKey, err := decodeOperationalCertificate(
-		signer.OperationalCertificate,
-	)
+	pool, opCert, err := verifySignerCertificate(signer)
 	if err != nil {
 		return none, err
-	}
-	pool := lcommon.PoolKeyHash(poolID)
-	if hash := lcommon.Blake2b224Hash(coldVKey); !bytes.Equal(
-		hash.Bytes(), pool.Bytes(),
-	) {
-		return none, errors.New(
-			"operational certificate cold key does not hash to the pool ID",
-		)
-	}
-	if err := ledger.VerifyOpCertSignature(opCert, coldVKey); err != nil {
-		return none, fmt.Errorf("operational certificate: %w", err)
 	}
 	signature, err := decodeKESSignature(signer.VerificationKeySignature)
 	if err != nil {
@@ -91,6 +74,83 @@ func VerifySignerRegistration(
 		)
 	}
 	return pool, nil
+}
+
+// verifySignerCertificate checks the pool ID and operational certificate a
+// registration names: the certificate is signed by a cold key that hashes to
+// the pool ID.
+func verifySignerCertificate(
+	signer AggregatorSigner,
+) (lcommon.PoolKeyHash, *ledger.OpCert, error) {
+	var none lcommon.PoolKeyHash
+	poolID, err := lcommon.NewPoolIdFromBech32(signer.PartyID)
+	if err != nil {
+		return none, nil, fmt.Errorf("party ID is not a pool ID: %w", err)
+	}
+	opCert, coldVKey, err := decodeOperationalCertificate(
+		signer.OperationalCertificate,
+	)
+	if err != nil {
+		return none, nil, err
+	}
+	pool := lcommon.PoolKeyHash(poolID)
+	if hash := lcommon.Blake2b224Hash(coldVKey); !bytes.Equal(
+		hash.Bytes(), pool.Bytes(),
+	) {
+		return none, nil, errors.New(
+			"operational certificate cold key does not hash to the pool ID",
+		)
+	}
+	if err := ledger.VerifyOpCertSignature(opCert, coldVKey); err != nil {
+		return none, nil, fmt.Errorf("operational certificate: %w", err)
+	}
+	return pool, opCert, nil
+}
+
+// VerifySignerSnarkRegistration checks the SNARK key a signer registered. It
+// returns nil for a signer that registered none. A key must carry a KES
+// signature at the signer's published KES period and a proof of bound
+// possession for the pool's stake and the epoch the registration was
+// recorded at; either failing is an error, as the reference refuses the
+// whole registration then.
+func VerifySignerSnarkRegistration(
+	signer AggregatorSigner,
+	stake uint64,
+	registrationEpoch uint64,
+) (*SnarkVerificationKey, error) {
+	if signer.VerificationKeySnark == "" {
+		return nil, nil
+	}
+	pool, opCert, err := verifySignerCertificate(signer)
+	if err != nil {
+		return nil, err
+	}
+	vk, err := ParseSnarkVerificationKey(signer.VerificationKeySnark)
+	if err != nil {
+		return nil, err
+	}
+	signature, err := decodeKESSignature(signer.VerificationKeySignatureSnark)
+	if err != nil {
+		return nil, fmt.Errorf("SNARK verification key signature: %w", err)
+	}
+	if !kes.VerifySignedKES(
+		opCert.KesVkey, signer.KESPeriod, vk.Bytes(), signature,
+	) {
+		return nil, errors.New(
+			"KES signature over the SNARK verification key does not verify",
+		)
+	}
+	proof, ok := decodePrimaryEncodedBytes(signer.ProofOfBoundPossessionSnark)
+	if !ok {
+		return nil, errors.New("could not decode SNARK proof of bound possession")
+	}
+	var poolBytes [28]byte
+	copy(poolBytes[:], pool.Bytes())
+	prefix := ProofOfBoundPossessionPrefix(stake, registrationEpoch, poolBytes)
+	if err := vk.VerifyProofOfBoundPossession(prefix, proof); err != nil {
+		return nil, err
+	}
+	return vk, nil
 }
 
 // decodeOperationalCertificate reads the wire form EncodeOperationalCertificate

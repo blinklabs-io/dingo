@@ -17,7 +17,9 @@ package eras
 import (
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -244,6 +246,74 @@ func feeTestDijkstraTx(
 	decoded, err := gdijkstra.NewDijkstraTransactionFromCbor(txCbor)
 	require.NoError(t, err)
 	return decoded
+}
+
+func TestDeclaredDijkstraExUnits(t *testing.T) {
+	tx := feeTestDijkstraTx(
+		t, feeTestBaseFee,
+		[]lcommon.ExUnits{{Memory: 5, Steps: 7}},
+		[]lcommon.ExUnits{{Memory: 11, Steps: 13}},
+	)
+	got, err := DeclaredExUnits(tx)
+	require.NoError(t, err)
+	require.Equal(t, lcommon.ExUnits{Memory: 16, Steps: 20}, got)
+
+	key := lcommon.RedeemerKey{Tag: lcommon.RedeemerTagSpend, Index: 42}
+	tx.WitnessSet.WsRedeemers.Redeemers[key] = lcommon.RedeemerValue{
+		ExUnits: lcommon.ExUnits{Memory: -1},
+	}
+	_, err = DeclaredExUnits(tx)
+	require.ErrorIs(t, err, ErrExUnitsOverflow)
+
+	tx.WitnessSet.WsRedeemers.Redeemers[key] = lcommon.RedeemerValue{
+		ExUnits: lcommon.ExUnits{Memory: math.MaxInt64},
+	}
+	_, err = DeclaredExUnits(tx)
+	require.ErrorIs(t, err, ErrExUnitsOverflow)
+}
+
+// AllocsPerRun measures process-wide allocations, so this test stays serial.
+func TestDeclaredDijkstraExUnitsAllocationBound(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		top       []lcommon.ExUnits
+		sub       []lcommon.ExUnits
+		withChild bool
+		maxAllocs float64
+	}{
+		{name: "empty"},
+		{
+			name: "top",
+			top:  []lcommon.ExUnits{{Memory: 5, Steps: 7}},
+		},
+		{
+			name:      "top and child",
+			top:       []lcommon.ExUnits{{Memory: 5, Steps: 7}},
+			sub:       []lcommon.ExUnits{{Memory: 11, Steps: 13}},
+			withChild: true,
+			// SetType.Items defensively copies a nonempty child set.
+			maxAllocs: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var tx *gdijkstra.DijkstraTransaction
+			if tc.withChild {
+				tx = feeTestDijkstraTx(t, feeTestBaseFee, tc.top, tc.sub)
+			} else {
+				tx = feeTestDijkstraTx(t, feeTestBaseFee, tc.top)
+			}
+			var total lcommon.ExUnits
+			allocs := testing.AllocsPerRun(1000, func() {
+				var err error
+				total, err = DeclaredExUnits(tx)
+				if err != nil {
+					panic(err)
+				}
+			})
+			runtime.KeepAlive(total)
+			require.LessOrEqual(t, allocs, tc.maxAllocs)
+		})
+	}
 }
 
 func feeTestDijkstraPParams() *gdijkstra.DijkstraProtocolParameters {

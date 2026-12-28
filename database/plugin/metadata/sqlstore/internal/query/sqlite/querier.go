@@ -30,10 +30,10 @@ type Querier interface {
 	CreateMidnightRegistration(ctx context.Context, arg CreateMidnightRegistrationParams) (int64, error)
 	CreatePoolStakeSnapshot(ctx context.Context, arg CreatePoolStakeSnapshotParams) (int64, error)
 	DeleteAddressTransactionsAfterSlot(ctx context.Context, slot sql.NullInt64) error
-	DeleteBlockNoncesAfterOrigin(ctx context.Context, slot sql.NullInt64) error
+	DeleteBlockNoncesAfterOrigin(ctx context.Context, slot int64) error
 	DeleteBlockNoncesAfterPoint(ctx context.Context, arg DeleteBlockNoncesAfterPointParams) error
-	DeleteBlockNoncesBeforeSlot(ctx context.Context, slot sql.NullInt64) error
-	DeleteBlockNoncesBeforeSlotWithoutCheckpoints(ctx context.Context, slot sql.NullInt64) error
+	DeleteBlockNoncesBeforeSlot(ctx context.Context, slot int64) error
+	DeleteBlockNoncesBeforeSlotWithoutCheckpoints(ctx context.Context, slot int64) error
 	DeleteCommitteeMembersAddedAfterSlot(ctx context.Context, addedSlot int64) error
 	DeleteCommitteeQuorumsAfterSlot(ctx context.Context, addedSlot int64) error
 	DeleteConstitutionsAddedAfterSlot(ctx context.Context, addedSlot int64) error
@@ -68,7 +68,6 @@ type Querier interface {
 	DeletePoolStakeSnapshotsBeforeEpoch(ctx context.Context, epoch int64) error
 	DeletePoolStakeSnapshotsForEpoch(ctx context.Context, arg DeletePoolStakeSnapshotsForEpochParams) error
 	DeleteProvisionalRewardSnapshot(ctx context.Context, arg DeleteProvisionalRewardSnapshotParams) error
-	DeleteRewardAccountOutputsAfterSlot(ctx context.Context, capturedSlot int64) error
 	DeleteRewardAccountOutputsForEpoch(ctx context.Context, epoch int64) error
 	DeleteRewardAdaPotsAfterSlot(ctx context.Context, capturedSlot int64) error
 	DeleteRewardPoolInputsAfterSlot(ctx context.Context, arg DeleteRewardPoolInputsAfterSlotParams) error
@@ -94,7 +93,7 @@ type Querier interface {
 	GetAssetMintBurnInfo(ctx context.Context, arg GetAssetMintBurnInfoParams) (GetAssetMintBurnInfoRow, error)
 	GetBackfillCheckpoint(ctx context.Context, phase string) (BackfillCheckpoint, error)
 	GetBlockNonce(ctx context.Context, arg GetBlockNonceParams) ([]byte, error)
-	GetBlockNoncesInSlotRange(ctx context.Context, arg GetBlockNoncesInSlotRangeParams) ([]BlockNonce, error)
+	GetBlockNoncesInSlotRange(ctx context.Context, arg GetBlockNoncesInSlotRangeParams) ([]GetBlockNoncesInSlotRangeRow, error)
 	GetBlockSlotRangeStats(ctx context.Context, arg GetBlockSlotRangeStatsParams) (GetBlockSlotRangeStatsRow, error)
 	GetCommitteeMembers(ctx context.Context) ([]CommitteeMember, error)
 	GetCommitteeMembersIncludeDeleted(ctx context.Context) ([]CommitteeMember, error)
@@ -165,7 +164,6 @@ type Querier interface {
 	GetRewardStakeInputs(ctx context.Context, epoch int64) ([]RewardStakeInput, error)
 	GetRewardStakeInputsInPoolKeyHashRange(ctx context.Context, arg GetRewardStakeInputsInPoolKeyHashRangeParams) ([]RewardStakeInput, error)
 	GetScript(ctx context.Context, hash []byte) (Script, error)
-	GetScriptLockedSupply(ctx context.Context) ([]sql.NullString, error)
 	GetSyncState(ctx context.Context, syncKey string) (string, error)
 	GetTip(ctx context.Context) (GetTipRow, error)
 	GetTokenRegistryEntry(ctx context.Context, subject string) (GetTokenRegistryEntryRow, error)
@@ -196,7 +194,7 @@ type Querier interface {
 	SaveImportedEpochBlockTotal(ctx context.Context, arg SaveImportedEpochBlockTotalParams) error
 	SaveImportedPoolBlockCount(ctx context.Context, arg SaveImportedPoolBlockCountParams) error
 	SavePoolStakeSnapshot(ctx context.Context, arg SavePoolStakeSnapshotParams) (int64, error)
-	SaveRewardAccountOutput(ctx context.Context, arg SaveRewardAccountOutputParams) (int64, error)
+	SaveRewardAccountOutput(ctx context.Context, arg SaveRewardAccountOutputParams) error
 	SaveRewardAdaPots(ctx context.Context, arg SaveRewardAdaPotsParams) (int64, error)
 	SaveRewardPoolInput(ctx context.Context, arg SaveRewardPoolInputParams) (int64, error)
 	SaveRewardPoolOutput(ctx context.Context, arg SaveRewardPoolOutputParams) (int64, error)

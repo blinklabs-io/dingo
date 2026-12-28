@@ -18,7 +18,6 @@ import (
 	"reflect"
 
 	"github.com/blinklabs-io/gouroboros/cbor"
-	"github.com/blinklabs-io/gouroboros/ledger"
 	olocalstatequery "github.com/blinklabs-io/gouroboros/protocol/localstatequery"
 )
 
@@ -103,29 +102,4 @@ func ledgerMapHeader(enc []byte) []byte {
 	ret = append(ret, 0xbf)
 	ret = append(ret, enc[headLen:]...)
 	return append(ret, 0xff)
-}
-
-// hasLedgerIndefiniteAssets reports whether the ledger writes txOut's
-// multi-asset value with an indefinite-length map: more than 23 policies, or
-// more than 23 assets under one policy.
-func hasLedgerIndefiniteAssets(txOut ledger.TransactionOutput) bool {
-	assets := txOut.Assets()
-	if assets == nil {
-		return false
-	}
-	if assets.PolicyCount() > ledgerLengthThreshold {
-		return true
-	}
-	counts := make(map[ledger.Blake2b224]int, assets.PolicyCount())
-	found := false
-	assets.RangeUnordered(func(
-		policy ledger.Blake2b224,
-		_ []byte,
-		_ ledger.MultiAssetTypeOutput,
-	) bool {
-		counts[policy]++
-		found = counts[policy] > ledgerLengthThreshold
-		return !found
-	})
-	return found
 }

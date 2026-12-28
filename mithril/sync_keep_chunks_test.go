@@ -15,6 +15,7 @@
 package mithril
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"io"
@@ -29,9 +30,17 @@ import (
 	"github.com/blinklabs-io/dingo/database/immutable"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/plugin/immutable/chunkfile"
+	"github.com/blinklabs-io/dingo/internal/node"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/plugin"
 	"github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/stretchr/testify/require"
+)
+
+const (
+	adoptChunksLog      = `msg="attempting ImmutableDB chunk adoption"`
+	copyBlocksLog       = `msg="loading ImmutableDB blocks into blob store"`
+	adoptUnavailableLog = "database already holds block bodies; copying them"
 )
 
 func TestSyncConfigKeepsChunks(t *testing.T) {
@@ -130,40 +139,61 @@ func syncedBlocks(
 	return runtime.Database, blocks
 }
 
+func newKeepChunksSyncConfig(t *testing.T, layoutIndex bool) SyncConfig {
+	t.Helper()
+	source := newSyncableDB(t)
+	if layoutIndex {
+		layoutPrimaryIndex(t, source, "preprod", 0)
+	}
+	_, key := newSigningKey(t)
+	store, _ := newLocalStore(t)
+	_, err := CreateSnapshot(
+		t.Context(), newSnapshotConfig(t, source, store, key),
+	)
+	require.NoError(t, err)
+	srv := newMithrilTestServer(t, ServerConfig{Store: store})
+	return SyncConfig{
+		UtxoSet:           newSyncTestSet(t),
+		Network:           "preprod",
+		DataDir:           t.TempDir(),
+		Backend:           BackendV2,
+		AggregatorURL:     srv.URL,
+		AllowInsecureHTTP: true,
+		StoragePlugins: StoragePlugins{Blob: plugin.Selection{
+			Provider: "badger",
+			Config:   testutil.BadgerBlobConfig(),
+		}},
+	}
+}
+
 // Syncing one snapshot with and without keeping the chunk files gives the same
 // blocks; with the flag the bodies stay in the extracted chunk files, which
 // moved under the database's own directory.
 func TestSyncKeepChunksMatchesBodyCopy(t *testing.T) {
 	t.Parallel()
-	db := newSyncableDB(t)
-	layoutPrimaryIndex(t, db, "preprod", 0)
-	_, key := newSigningKey(t)
-	store, _ := newLocalStore(t)
-	_, err := CreateSnapshot(
-		context.Background(), newSnapshotConfig(t, db, store, key),
-	)
-	require.NoError(t, err)
-	srv := newMithrilTestServer(t, ServerConfig{Store: store})
-
-	run := func(keep bool) SyncConfig {
-		cfg := SyncConfig{
-			UtxoSet:           newSyncTestSet(t),
-			Network:           "preprod",
-			DataDir:           t.TempDir(),
-			Backend:           BackendV2,
-			AggregatorURL:     srv.URL,
-			AllowInsecureHTTP: true,
-			CleanupAfterLoad:  true,
-			KeepChunks:        keep,
-			Logger:            slog.New(slog.DiscardHandler),
-		}
-		result, err := Sync(context.Background(), cfg)
+	cfg := newKeepChunksSyncConfig(t, true)
+	cfg.CleanupAfterLoad = true
+	run := func(cfg SyncConfig, keep bool) SyncConfig {
+		var logs bytes.Buffer
+		cfg.KeepChunks = keep
+		cfg.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+		result, err := Sync(t.Context(), cfg)
 		require.NoError(t, err)
 		require.Equal(t, uint64(1000), result.LedgerSlot)
+		output := logs.String()
+		if keep {
+			require.Contains(t, output, adoptChunksLog)
+			require.NotContains(t, output, copyBlocksLog)
+		} else {
+			require.NotContains(t, output, adoptChunksLog)
+			require.Contains(t, output, copyBlocksLog)
+		}
 		return cfg
 	}
-	copied := run(false)
-	kept := run(true)
+	copied := run(cfg, false)
+	cfg.UtxoSet = newSyncTestSet(t)
+	cfg.DataDir = t.TempDir()
+	kept := run(cfg, true)
 
 	_, wantBlocks := syncedBlocks(t, copied)
 	keptDB, gotBlocks := syncedBlocks(t, kept)
@@ -183,9 +213,59 @@ func TestSyncKeepChunksMatchesBodyCopy(t *testing.T) {
 		_, err := os.Stat(filepath.Join(kept.DataDir, "immutable", "00000"+ext))
 		require.NoError(t, err, ext)
 	}
-	_, err = os.Stat(filepath.Join(copied.DataDir, "immutable"))
+	_, err := os.Stat(filepath.Join(copied.DataDir, "immutable"))
 	require.ErrorIs(t, err, os.ErrNotExist,
 		"without the flag nothing is placed in an ImmutableDB")
+}
+
+func TestSyncKeepChunksLogsCopyAfterUnavailableAdoption(t *testing.T) {
+	t.Parallel()
+	cfg := newKeepChunksSyncConfig(t, true)
+	cfg.Logger = slog.New(slog.DiscardHandler)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	enteredLedgerImport := false
+	cfg.OnProgress = func(p SyncProgress) {
+		// Interrupt after block bodies are copied, while sync is resumable.
+		if p.Phase == PhaseLedgerImport && p.Active &&
+			p.Description == "governance" {
+			enteredLedgerImport = true
+			cancel()
+		}
+	}
+	_, err := Sync(ctx, cfg)
+	require.ErrorIs(t, err, context.Canceled)
+	require.True(t, enteredLedgerImport)
+
+	var logs bytes.Buffer
+	cfg.OnProgress = nil
+	cfg.KeepChunks = true
+	cfg.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+	result, err := Sync(t.Context(), cfg)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1000), result.LedgerSlot)
+	output := logs.String()
+	require.Equal(t, 1, strings.Count(output, adoptChunksLog))
+	require.Equal(t, 1, strings.Count(output, adoptUnavailableLog))
+	require.Equal(t, 1, strings.Count(output, copyBlocksLog))
+	require.Less(t, strings.Index(output, adoptChunksLog),
+		strings.Index(output, adoptUnavailableLog))
+	require.Less(t, strings.Index(output, adoptUnavailableLog),
+		strings.Index(output, copyBlocksLog))
+}
+
+func TestSyncKeepChunksSkipsCopyLogOnAdoptionError(t *testing.T) {
+	t.Parallel()
+	cfg := newKeepChunksSyncConfig(t, false)
+	var logs bytes.Buffer
+	cfg.KeepChunks = true
+	cfg.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+	_, err := Sync(t.Context(), cfg)
+	require.ErrorIs(t, err, node.ErrAdoptGeometry)
+	output := logs.String()
+	require.Equal(t, 1, strings.Count(output, adoptChunksLog))
+	require.NotContains(t, output, adoptUnavailableLog)
+	require.NotContains(t, output, copyBlocksLog)
 }
 
 func TestSyncRetainsCompressedImmutableArchives(t *testing.T) {

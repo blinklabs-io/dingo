@@ -236,8 +236,9 @@ executable and serves its capability over gRPC. Its `bind` function turns the
 connection into the capability's service type (typically a generated client),
 so `Resolve[S, D]` returns the same typed value a compiled-in provider does;
 the provider ignores `D`. Its typed configuration is `plugin.ExternalConfig`:
-`command`, `args`, `env`, `runtimeDir` and the start, stop and keepalive
-timeouts. The plugin's environment is exactly `env`; the host's is not
+`command`, `args`, `env`, `runtimeDir`, the start, stop and keepalive
+timeouts, and the plugin's own `settings`, `settingsFiles`, `settingsEnv` and
+`permissions` described below. The plugin's environment is exactly `env`; the host's is not
 inherited. Plugin authors serve with `sdk/plugin.Serve(manifest, impls...)`
 from a module that imports only the SDK.
 
@@ -261,6 +262,57 @@ negotiating fails `Resolve` at once with its exit status and the tail of its
 standard error. A failed start stops the process and removes the runtime
 directory. A process that fails verification never receives the token, so it
 is stopped with signals only.
+
+### Manifest, configuration and permissions
+
+`Negotiate` also returns the plugin's manifest (`sdk/plugin.Manifest`): name,
+version, sdk version, required host services (`log`, `metrics`), permissions,
+`storage_tier` and `storage_features` (the tier and feature names of
+`plugin/storage.go`), a JSON Schema for its configuration, and supported
+platforms as `<GOOS>/<GOARCH>`. The capabilities field of the response is the
+list of provided capabilities and contract versions. After verification the
+host refuses a plugin whose platforms exclude the host, that requires a host
+service the host lacks, or that names an unknown storage tier or feature.
+
+The plugin's configuration is `settings`, plus fields the host reads itself:
+`settingsFiles` maps a field to a file (read with the same checks as other
+secret files) and `settingsEnv` maps a field to a variable of the host's
+environment. A field set in more than one place is an error. These are read
+before the process is launched. After negotiation the host validates the
+resolved document against the manifest's schema; a mismatch fails startup
+with the schema location and keyword of each violated rule, never the rejected
+value, and the plugin never receives any configuration. A
+valid document is sent with the granted permissions in `Control.Configure`,
+and the manifest's `Configure` hook runs before the plugin counts as ready. A
+plugin that predates `Control.Configure` still starts when the host has no
+settings or permissions to deliver. A plugin never reads configuration from
+host files or variables.
+
+The manifest permissions are a ceiling. `permissions` in `ExternalConfig`
+narrows them: an omitted list keeps the manifest's, a listed one replaces it
+and must stay within it (a filesystem path must equal or lie under a manifest
+path; other entries must match exactly; a resource limit must not exceed a
+declared one), and an empty list revokes. A request beyond the manifest fails
+startup. The host passes the granted permissions to the plugin; it does not
+sandbox the process, which remains the job of the `CommandFunc`.
+
+### Logs and metrics
+
+The host passes the plugin's standard error through its own logger. A JSON
+line with `level` and `msg` keys, as `sdk/plugin.NewLogger` writes, keeps its
+level and attributes; any other line is logged as written. A line longer than
+64 KiB is logged truncated to that length and the rest of it is dropped. Every record carries
+`plugin`, `plugin_version` and `capability`. A manifest's `Metrics` set
+(`sdk/plugin.NewMetrics`, counters and gauges) is scraped over `Control.Metrics`
+whenever the registry is gathered, until the plugin stops or fails, and
+re-exported with a `plugin` label
+naming the capability and provider. Call `Host.SetMetrics` to enable this;
+`Node.New` does with the node's registry. The host also counts lifecycle events
+in `dingo_plugin_lifecycle_events_total` (`launch`, `negotiate`, `ready`,
+`failed`) and failures in `dingo_plugin_failures_total` by reason (`launch`,
+`negotiate`, `manifest`, `config`, `exit`, `keepalive`), and logs each event.
+Every series of a configured plugin exists at zero from the moment the host
+creates its instance.
 
 After start the host pings the plugin every `keepaliveInterval` and watches the
 process. An exit or a failed ping is logged with the capability, provider and

@@ -17,7 +17,9 @@ package ledger
 import (
 	"context"
 	"testing"
+	"time"
 
+	ouroboros "github.com/blinklabs-io/gouroboros"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -25,6 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/blinklabs-io/dingo/event"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 )
 
 // peerTipAhead is the tip a peer far ahead of a syncing node advertises: it
@@ -75,6 +78,48 @@ func (f *behindPeerFixture) sendHeader(parentDepth int, hashSeed string) {
 	})
 }
 
+// fetchRequests records the candidate body fetches the ledger asks for, which
+// is how a fork the ledger decided to follow shows itself before any block of
+// it has been applied.
+func (f *behindPeerFixture) fetchRequests() <-chan ocommon.Point {
+	requests := make(chan ocommon.Point, 4)
+	f.ls.config.BlockfetchRequestRangeFunc = func(
+		_ ouroboros.ConnectionId,
+		_, end ocommon.Point,
+	) (uint64, error) {
+		requests <- end
+		return 1, nil
+	}
+	return requests
+}
+
+// sendForkHeader delivers a header that leaves our chain below parentDepth,
+// its producer authorized for fork resolution by ingress verification.
+func (f *behindPeerFixture) sendForkHeader(
+	parentDepth int,
+	hashSeed string,
+) ocommon.Point {
+	parent := f.tipAtDepth(parentDepth)
+	hash := testHashBytes(hashSeed)
+	point := ocommon.NewPoint(parent.Point.Slot+10, hash)
+	f.sendChainsync(ChainsyncEvent{
+		Point: point,
+		Tip: ochainsync.Tip{
+			Point:       point,
+			BlockNumber: f.tipAtDepth(0).BlockNumber + 1,
+		},
+		BlockHeader: mockHeader{
+			hash:        lcommon.NewBlake2b256(hash),
+			prevHash:    lcommon.NewBlake2b256(parent.Point.Hash),
+			blockNumber: f.tipAtDepth(0).BlockNumber + 1,
+			slot:        point.Slot,
+		},
+		BlockNumber:                        f.tipAtDepth(0).BlockNumber + 1,
+		HeaderCryptoVerificationGeneration: f.ls.loadConsensusSnapshot().generation,
+	})
+	return point
+}
+
 // A peer that reconnects intersects at our tip as of its FindIntersect. Our
 // tip moves on before its opening MsgRollBackward arrives, so that rollback
 // names a point on our own chain behind our applied tip. It must move only the
@@ -107,23 +152,32 @@ func TestOpeningRollbackBehindOurTipKeepsOurChain(t *testing.T) {
 	f.requireNoResyncEvent(t)
 }
 
-// The deferral must not change fork following: a peer whose first header
-// leaves our chain at its intersection gets the rollback it asked for.
-func TestOpeningRollbackAppliedWhenPeerLeavesOurChain(t *testing.T) {
+// The deferral must not change fork following, and fork following must not
+// touch the selected chain before the candidate validates: a peer whose first
+// header leaves our chain at its intersection keeps our chain in place while
+// the candidate's bodies are fetched for validation.
+func TestOpeningRollbackKeepsChainWhileForkCandidateFetches(t *testing.T) {
 	t.Parallel()
 
 	f := newBehindPeerFixture(t)
-	ancestor := f.pointAtDepth(2)
+	localTip := f.ls.chain.Tip()
+	requests := f.fetchRequests()
 
 	f.sendOpeningRollback(2)
-	f.sendHeader(2, "opening-rollback-fork-block")
+	forkPoint := f.sendForkHeader(2, "opening-rollback-fork-block")
 
-	assert.Equal(
+	require.Equal(
 		t,
-		ancestor,
-		f.ls.chain.Tip().Point,
-		"a peer diverging at its intersection must roll our chain back to it",
+		localTip,
+		f.ls.chain.Tip(),
+		"a peer diverging at its intersection must not roll our chain back before its candidate validates",
 	)
+	select {
+	case end := <-requests:
+		assert.Equal(t, forkPoint, end)
+	case <-time.After(testutil.AsyncWait):
+		t.Fatal("a peer diverging at its intersection must start a candidate fetch")
+	}
 	assert.Empty(t, f.ls.chainsyncOpeningRollbacks)
 }
 
@@ -210,11 +264,16 @@ func TestOpeningRollbackToQueuedHeaderKeepsQueue(t *testing.T) {
 }
 
 // Once a session has delivered a header, a rollback is the peer moving off a
-// chain it already showed us and applies at once, as before.
-func TestStreamingSessionRollbackStillApplies(t *testing.T) {
+// chain it already showed us. It reaches fork handling at once, but the
+// selected chain stays until a candidate validates.
+func TestStreamingSessionRollbackKeepsChainWhileForkCandidateFetches(
+	t *testing.T,
+) {
 	t.Parallel()
 
 	f := newBehindPeerFixture(t)
+	localTip := f.ls.chain.Tip()
+	requests := f.fetchRequests()
 
 	f.sendHeader(1, "")
 	f.sendChainsync(ChainsyncEvent{
@@ -222,8 +281,21 @@ func TestStreamingSessionRollbackStillApplies(t *testing.T) {
 		Point:    f.pointAtDepth(2),
 		Tip:      f.peerTipAhead(),
 	})
+	require.Equal(
+		t,
+		localTip,
+		f.ls.chain.Tip(),
+		"a streaming peer's rollback must not roll our chain back",
+	)
+	forkPoint := f.sendForkHeader(2, "streaming-rollback-fork-block")
 
-	assert.Equal(t, f.pointAtDepth(2), f.ls.chain.Tip().Point)
+	require.Equal(t, localTip, f.ls.chain.Tip())
+	select {
+	case end := <-requests:
+		assert.Equal(t, forkPoint, end)
+	case <-time.After(testutil.AsyncWait):
+		t.Fatal("a streaming peer's fork must start a candidate fetch")
+	}
 	assert.Empty(t, f.ls.chainsyncOpeningRollbacks)
 }
 
@@ -277,20 +349,28 @@ func TestReintersectOpeningRollbackBehindOurTipKeepsOurChain(t *testing.T) {
 }
 
 // A re-intersected peer whose first header leaves our chain at the
-// intersection still gets the rollback it asked for.
-func TestReintersectOpeningRollbackAppliedWhenPeerLeavesOurChain(
+// intersection keeps our chain in place while its candidate is fetched.
+func TestReintersectOpeningRollbackKeepsChainWhileForkCandidateFetches(
 	t *testing.T,
 ) {
 	t.Parallel()
 
 	f := newBehindPeerFixture(t)
+	localTip := f.ls.chain.Tip()
+	requests := f.fetchRequests()
 	f.sendHeader(1, "")
 
 	f.sendChainsync(ChainsyncEvent{SessionReopened: true})
 	f.sendOpeningRollback(2)
-	f.sendHeader(2, "reintersect-fork-block")
+	forkPoint := f.sendForkHeader(2, "reintersect-fork-block")
 
-	assert.Equal(t, f.pointAtDepth(2), f.ls.chain.Tip().Point)
+	require.Equal(t, localTip, f.ls.chain.Tip())
+	select {
+	case end := <-requests:
+		assert.Equal(t, forkPoint, end)
+	case <-time.After(testutil.AsyncWait):
+		t.Fatal("a re-intersected peer's fork must start a candidate fetch")
+	}
 }
 
 // Resync requests for one connection are coalesced because the subscriber

@@ -375,13 +375,20 @@ func serveAuxiliaryListenerOn(
 
 // newMetricsServer builds the Prometheus listener on its own dedicated
 // mux so pprof or other handlers registered on DefaultServeMux are never
-// exposed, or returns nil when metricsPort is 0.
-func newMetricsServer(cfg *config.Config) *http.Server {
+// exposed, or returns nil when metricsPort is 0. leaderSchedule is routed
+// only when leaderScheduleEndpoint is enabled.
+func newMetricsServer(
+	cfg *config.Config,
+	leaderSchedule http.Handler,
+) *http.Server {
 	if cfg.MetricsPort == 0 {
 		return nil
 	}
 	metricsMux := http.NewServeMux()
 	metricsMux.Handle("/metrics", promhttp.Handler())
+	if cfg.LeaderScheduleEndpoint {
+		metricsMux.Handle("GET /leader/schedule", leaderSchedule)
+	}
 	return &http.Server{
 		Addr:              cfg.MetricsListenAddress(),
 		Handler:           metricsMux,
@@ -678,7 +685,7 @@ func Run(
 	if err != nil {
 		return err
 	}
-	metricsServer := newMetricsServer(cfg)
+	metricsServer := newMetricsServer(cfg, d.LeaderScheduleHandler())
 	// Optional debug listener with pprof handlers, on a separate port from
 	// metrics so monitoring scrapers never see profiling endpoints.
 	debugServer := newPprofDebugServer(cfg)
@@ -837,6 +844,15 @@ func applyRootPeerTargetFallback(cfg *config.Config, target int) {
 	}
 }
 
+// txSubmissionRate returns the configured per-peer TxSubmission offer rate.
+// Unset takes the default; an explicit 0 is kept and disables the limiter.
+func txSubmissionRate(cfg *config.Config) int {
+	if cfg.TxSubmissionMaxPerSecond == nil {
+		return config.DefaultTxSubmissionMaxPerSecond
+	}
+	return *cfg.TxSubmissionMaxPerSecond
+}
+
 // forgeEBCap resolves an optional endorser-block cap. Load applies the
 // defaults, so nil here means the Config was built directly rather than
 // loaded; an explicit 0 is preserved and disables the cap.
@@ -956,6 +972,8 @@ func buildDingoConfig(
 		dingo.WithBarkPort(cfg.BarkPort),
 		dingo.WithBarkHost(cfg.BarkHost),
 		dingo.WithBarkClientCAFilePath(cfg.BarkClientCAFilePath),
+		dingo.WithBarkTlsCertFilePath(cfg.BarkTlsCertFilePath),
+		dingo.WithBarkTlsKeyFilePath(cfg.BarkTlsKeyFilePath),
 		dingo.WithBarkArchiveMaxConcurrentFetches(
 			cfg.BarkArchiveMaxConcurrentFetches,
 		),
@@ -967,6 +985,15 @@ func buildDingoConfig(
 		),
 		dingo.WithBarkOperatorCertificateFingerprints(
 			cfg.BarkOperatorCertificateFingerprints,
+		),
+		dingo.WithBarkOperatorClientCommonNames(
+			cfg.BarkOperatorClientCommonNames,
+		),
+		dingo.WithBarkEventPublishOperatorCertificateFingerprints(
+			cfg.BarkEventPublishOperatorCertificateFingerprints,
+		),
+		dingo.WithBarkEventPublishOperatorClientCommonNames(
+			cfg.BarkEventPublishOperatorClientCommonNames,
 		),
 		dingo.WithBarkEventService(
 			cfg.BarkEventEnabled,
@@ -981,6 +1008,9 @@ func buildDingoConfig(
 		dingo.WithBarkLifecycleEnabled(cfg.BarkLifecycleEnabled),
 		dingo.WithBarkLifecycleOperatorCertificateFingerprints(
 			cfg.BarkLifecycleOperatorCertificateFingerprints,
+		),
+		dingo.WithBarkLifecycleOperatorClientCommonNames(
+			cfg.BarkLifecycleOperatorClientCommonNames,
 		),
 		dingo.WithMithrilConfig(cfg.Mithril),
 		dingo.WithDMQConfig(cfg.DMQ),
@@ -1140,6 +1170,7 @@ func buildDingoConfig(
 		dingo.WithMaxConnectionsPerIP(cfg.MaxConnectionsPerIP),
 		dingo.WithMaxInboundConns(cfg.MaxInboundConns),
 		dingo.WithMaxNtCConns(cfg.MaxNtCConns),
+		dingo.WithTxSubmissionMaxPerSecond(txSubmissionRate(cfg)),
 		dingo.WithMaxNtCConnectionsPerIP(cfg.MaxNtCConnectionsPerIP),
 		dingo.WithMaxTrustedLocalNtCConns(cfg.MaxTrustedLocalNtCConns),
 		dingo.WithTrustedNtCIdleTimeout(cfg.TrustedNtCIdleTimeout),
@@ -1165,7 +1196,7 @@ func buildDingoConfig(
 		dingo.WithStorageMode(storageMode),
 		dingo.WithIndexerWriterFactory(NewIndexerService),
 		dingo.WithIndexerMaxReadyLagBlocks(cfg.Indexer.MaxReadyLagBlocks),
-		// Persisted as a gate; the value no longer affects the ledger.
+		// CIP-23 minimum pool margin (consensus-affecting)
 		dingo.WithMinPoolMargin(cfg.MinPoolMargin),
 		dingo.WithCIP0203(cfg.CIP0203Enabled),
 		// CIP-50 pledge-leverage staking rewards (consensus-affecting)
@@ -1206,6 +1237,7 @@ func buildDingoConfig(
 			cfg.ShelleyKESAgentClientKeyFile,
 			cfg.ShelleyKESAgentServerSPKISHA256,
 		),
+		dingo.WithShelleyKESAgentCAFile(cfg.ShelleyKESAgentCAFile),
 		dingo.WithShelleyKESAgentPlaintext(cfg.ShelleyKESAgentPlaintext),
 		dingo.WithShelleyKESAgentAddresses(cfg.ShelleyKESAgentAddresses...),
 		dingo.WithShelleyKESAgentProfile(cfg.ShelleyKESAgentProfile),

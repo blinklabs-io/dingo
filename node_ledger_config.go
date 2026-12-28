@@ -25,6 +25,7 @@ import (
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/ledger/leios"
+	hostplugin "github.com/blinklabs-io/dingo/plugin"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -56,7 +57,7 @@ func (n *Node) chainsyncSyncTarget(
 // Truncate rebuilds the ledger, so a field added here reaches both paths.
 // The two were previously written out separately, and every divergence
 // silently disabled operator-configured behavior until the process
-// restarted: the CIP-50/CIP-0163 reward flags, then the block
+// restarted: the CIP-23/CIP-50/CIP-0163 reward flags, then the block
 // pipeline flags, then GenesisSelectionStateFunc, which left
 // a restored or truncated node resolving deep forks by Praos length alone
 // with Ouroboros Genesis density selection switched off. Building the
@@ -114,9 +115,14 @@ func (n *Node) ledgerStateConfigBase() ledger.LedgerStateConfig {
 		),
 		PromRegistry:       n.config.promRegistry,
 		ValidateHistorical: n.config.validateHistorical,
-		EnableDijkstra:     n.config.experimentalDijkstraEnabled(),
-		LeiosStorage:       n.config.leiosRuntimeEnabled(),
-		StartInDijkstra:    n.config.startEra.IsDijkstra(),
+		// The configured capacity, which a quorum-gated Leios mempool can
+		// grow to.
+		MempoolCapacity: pluginInt64(
+			n.config.pluginSelections[hostplugin.CapabilityMempool].Config["capacity"],
+		),
+		EnableDijkstra:  n.config.experimentalDijkstraEnabled(),
+		LeiosStorage:    true,
+		StartInDijkstra: n.config.startEra.IsDijkstra(),
 		// Parallel block-decode pipeline for the chainsync replay loop
 		// (phase 1 of the pipeline). Not consensus-affecting; off by default.
 		BlockPipelineEnabled: n.config.blockPipelineEnabled,
@@ -277,6 +283,9 @@ func (n *Node) ledgerStateConfigBase() ledger.LedgerStateConfig {
 		// never on the era or a run mode alone: a released node runs Dijkstra
 		// on plain Praos.
 		Praos2ChainDepState: n.config.musashiPrototypeIdentity(),
+		// CIP-23 minimum pool margin (minimum variable fee). Operator-set,
+		// off by default (0), effective only in Dijkstra and later.
+		MinPoolMargin: n.config.minPoolMargin,
 		// CIP-50 pledge-leverage reward cap. Operator-set (not derived from
 		// the network) and off by default; enable only where every node
 		// also enables it.
@@ -526,14 +535,28 @@ func (n *Node) leiosCommitteeQuery() func(
 		if err != nil {
 			return nil, leiosCommitteeQueryError(err)
 		}
-		// Never nil, so a committee with no seats is not read as absent.
-		out := make([]olocalstatequery.LeiosCommitteeSeat, 0, len(seats))
-		for _, seat := range seats {
-			out = append(out, olocalstatequery.LeiosCommitteeSeat{
-				Weight: seat.Weight,
-				VKey:   seat.PublicKey,
-			})
-		}
-		return out, nil
+		return leiosCommitteeReplySeats(seats), nil
 	}
+}
+
+// leiosCommitteeReplySeats maps the manager's seats to the query reply. A seat
+// with no resolved key keeps a nil VKey, which encodes as StrictMaybe Nothing;
+// an empty byte string would be rejected as a key of the wrong size.
+func leiosCommitteeReplySeats(
+	seats []leios.CommitteeSeat,
+) []olocalstatequery.LeiosCommitteeSeat {
+	// Never nil, so a committee with no seats is not read as absent.
+	out := make([]olocalstatequery.LeiosCommitteeSeat, 0, len(seats))
+	for _, seat := range seats {
+		var vkey []byte
+		if len(seat.PublicKey) > 0 {
+			vkey = seat.PublicKey
+		}
+		out = append(out, olocalstatequery.LeiosCommitteeSeat{
+			Weight: seat.Weight,
+			VKey:   vkey,
+			PoolId: seat.PoolKeyHash,
+		})
+	}
+	return out
 }

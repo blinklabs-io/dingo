@@ -33,6 +33,7 @@ import (
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/internal/utxoset"
 	"github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
@@ -130,6 +131,8 @@ func (f *reimportFixture) config(t *testing.T, localTip uint64) ReimportConfig {
 		) ([]CardanoDatabaseSnapshotListItem, error) {
 			return f.artifact, nil
 		},
+		// The fixture's aggregator serves no immutable file.
+		chainFromFirstBlock: true,
 		bootstrap: func(
 			_ context.Context, cfg BootstrapConfig,
 		) (*BootstrapResult, error) {
@@ -231,7 +234,8 @@ func (f *reimportFixture) storeBlocks(t *testing.T, slots ...uint64) {
 		}
 		require.NoError(t, f.db.BlockCreate(models.Block{
 			Slot: slot, Hash: stateHash(slot), PrevHash: stateHash(prev),
-			Cbor: []byte{0x80}, Number: slot, Type: 6,
+			Cbor:   emptyBlockCbor(t, shelley.BlockTypeShelley),
+			Number: slot, Type: shelley.BlockTypeShelley,
 		}, nil))
 	}
 }

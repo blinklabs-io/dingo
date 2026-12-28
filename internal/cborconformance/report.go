@@ -340,6 +340,10 @@ func evaluateSample(era Era, corpusRoot *os.Root, file sample) Result {
 			)
 		}
 	}
+	if !byteExact {
+		reencoded = orderCostModels(file.rule, reencoded)
+		reference = orderCostModels(file.rule, reference)
+	}
 	if !bytes.Equal(reencoded, reference) {
 		return Result(
 			encodeCategory + "re-encoding differs from the expected output",

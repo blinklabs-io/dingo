@@ -703,6 +703,8 @@ func (s *Server) writeNodeError(w http.ResponseWriter, err error) {
 		status = http.StatusBadRequest
 	} else if errors.Is(err, ErrNotFound) {
 		status = http.StatusNotFound
+	} else if errors.Is(err, ErrChainChanged) {
+		status = http.StatusServiceUnavailable
 	}
 	if status == http.StatusInternalServerError {
 		s.logger.Error("Kupo request failed", "error", err)

@@ -16,10 +16,12 @@ package connmanager
 
 import (
 	"encoding/binary"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -319,4 +321,90 @@ func (c *recordingConn) SetWriteDeadline(
 ) error {
 	c.writeDeadline = t
 	return nil
+}
+
+// closeCountingConn counts Close calls and can fail SetReadDeadline.
+type closeCountingConn struct {
+	net.Conn
+	mu          sync.Mutex
+	closes      int
+	deadlineErr error
+}
+
+func (c *closeCountingConn) Close() error {
+	c.mu.Lock()
+	c.closes++
+	c.mu.Unlock()
+	return c.Conn.Close()
+}
+
+func (c *closeCountingConn) SetReadDeadline(t time.Time) error {
+	if c.deadlineErr != nil {
+		return c.deadlineErr
+	}
+	return c.Conn.SetReadDeadline(t)
+}
+
+func (c *closeCountingConn) closeCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closes
+}
+
+// trustedActivityOverTCP attaches a trusted activity, logging into out, to
+// the server end of a real TCP connection, so a closed socket fails as one
+// does in production.
+func trustedActivityOverTCP(
+	t *testing.T,
+	out *syncBuffer,
+) (*trustedNtCActivity, *closeCountingConn) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer listener.Close()
+	client, err := net.Dial("tcp", listener.Addr().String())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	server, err := listener.Accept()
+	require.NoError(t, err)
+	counted := &closeCountingConn{Conn: server}
+	t.Cleanup(func() { _ = server.Close() })
+	activity := &trustedNtCActivity{
+		writes:           make(map[uint16]uint64),
+		pendingResponses: make(map[uint16]uint64),
+	}
+	logger := slog.New(slog.NewJSONHandler(out, &slog.HandlerOptions{
+		Level: slog.LevelDebug,
+	}))
+	require.NoError(
+		t, activity.attach(withHandshakeDeadline(counted), time.Minute, logger),
+	)
+	return activity, counted
+}
+
+func TestTrustedNtCDeadlineOnAClosedConnectionIsNotAWarning(t *testing.T) {
+	t.Parallel()
+	out := &syncBuffer{}
+	activity, conn := trustedActivityOverTCP(t, out)
+	token := activity.begin(7)
+	require.NoError(t, conn.Close())
+
+	token.end(true)
+	activity.readProgress()
+	activity.responseProgress(7)
+
+	require.NotContains(t, out.String(), "trusted NtC deadline update failed")
+	require.Equal(t, 1, conn.closeCount(), "a closed connection is closed again")
+}
+
+func TestTrustedNtCDeadlineFailureOnAnOpenConnectionClosesIt(t *testing.T) {
+	t.Parallel()
+	out := &syncBuffer{}
+	activity, conn := trustedActivityOverTCP(t, out)
+	conn.deadlineErr = errors.New("deadline unsupported")
+
+	activity.readProgress()
+
+	require.Contains(t, out.String(), "trusted NtC deadline update failed")
+	require.Equal(t, 1, conn.closeCount())
 }

@@ -64,24 +64,15 @@ func (ls *LedgerState) epochBoundarySnapshot(
 	if err != nil {
 		return models.Epoch{}, nil, err
 	}
-	r := ls.governanceBoundaryReader()
-	if r == nil {
-		return models.Epoch{}, nil, queryNotAnswered(
-			name, missingBoundarySnapshot,
-		)
-	}
 	var asOf *uint64
 	if at.pinned() {
 		asOf = &at.Slot
 	}
-	snapshot, ok, err := r.GovernanceBoundarySnapshotAt(epoch.EpochId, asOf)
+	snapshot, err := ls.boundarySnapshot(epoch, asOf)
 	if err != nil {
-		return models.Epoch{}, nil, fmt.Errorf(
-			"read governance boundary snapshot of epoch %d: %w",
-			epoch.EpochId, err,
-		)
+		return models.Epoch{}, nil, err
 	}
-	if !ok || snapshot == nil || snapshot.Epoch != epoch.EpochId {
+	if snapshot == nil {
 		return models.Epoch{}, nil, queryNotAnswered(
 			name, missingBoundarySnapshot,
 		)

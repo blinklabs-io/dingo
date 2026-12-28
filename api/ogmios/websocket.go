@@ -59,7 +59,9 @@ func (t *transport) runWebSocket(
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer t.health.sessionStarted()()
 	s := t.newSession()
+	s.unrouted = t.health.messageUnrouted
 	if s.release != nil {
 		defer s.release()
 	}
@@ -128,8 +130,24 @@ func (t *transport) runWebSocket(
 				return
 			}
 			unanswered.Store(0)
+			t.health.messageReceived()
 			method := requestMethod(body)
-			if s.admit != nil && s.wellFormed(body) {
+			routed := s.wellFormed(body)
+			if !routed {
+				// A request that names no method this session serves runs
+				// nothing, so it is answered here, in read order. Queued on a
+				// lane of its own it could be answered after a later request,
+				// which Ogmios never does.
+				response, _ := s.dispatch(ctx, body)
+				writeMu.Lock()
+				err := conn.WriteMessage(websocket.TextMessage, response)
+				writeMu.Unlock()
+				if err != nil {
+					return
+				}
+				continue
+			}
+			if s.admit != nil {
 				writeMu.Lock()
 				fault := s.admit(method)
 				var err error

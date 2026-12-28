@@ -331,6 +331,17 @@ func (ls *LedgerState) ShouldVerifyChainSelectionHeaderCrypto(
 	return !ls.pointCoveredByMithril(point)
 }
 
+// HeaderVerificationPending reports whether the header of the block at point
+// still has to be verified when the ledger applies it, so nothing may rely on
+// the header being valid before then. Apply consumes the in-memory marker
+// before it verifies, so the durable marker, cleared only once the check
+// passes, keeps a header pending while it is checked and after it is rejected.
+// An unreadable marker counts as pending.
+func (ls *LedgerState) HeaderVerificationPending(point ocommon.Point) bool {
+	required, _, err := ls.deferredHeaderValidationRequiredWithMode(point, false)
+	return err != nil || required
+}
+
 // ValidateChainSelectionHeaderCrypto verifies a header's VRF/KES cryptography
 // and, where the local ledger's stake/pool state has already caught up to
 // the header's epoch, its leader eligibility. It lets chain selection require
@@ -4003,6 +4014,33 @@ func (ls *LedgerState) advanceEpochCacheToSlot(
 		newStartSlot,
 		lastEpoch,
 	)
+	// If a rollback holds the boundary, then give up before the drain, so that
+	// a forecast that cannot publish does not wait for pins.
+	if !ls.rollbackMutex.TryLock() {
+		return errHeaderVerificationContextChanged
+	}
+	ls.rollbackMutex.Unlock()
+
+	// Drain header pins before taking the ledger lock or rollbackMutex: a pin
+	// holder can wait for a goroutine that waits for either.
+	//
+	// Fork candidate validation calls this with its metadata write transaction
+	// open, and a pin holder can wait for a goroutine that needs that writer.
+	// So it never waits for a pin: if one is held, it gives up, and the
+	// candidate is dropped with no verdict on its headers.
+	//
+	// The deferred finish runs after every unlock below.
+	var finishValidationTransition func()
+	if forkCandidateValidationFrom(ctx) {
+		finish, begun := ls.tryBeginTxValidationTransition()
+		if !begun {
+			return errHeaderVerificationContextUnavailable
+		}
+		finishValidationTransition = finish
+	} else {
+		finishValidationTransition = ls.beginTxValidationTransition()
+	}
+	defer finishValidationTransition()
 	// The rollback boundary covers both raw-chain and ledger rewinds,
 	// including the gap between their commits. Recheck both generations
 	// while holding that boundary through publication: a same-epoch rollback

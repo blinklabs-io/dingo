@@ -18,12 +18,14 @@ import (
 	"bytes"
 	"context"
 	"strconv"
+	"sync/atomic"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 
 	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
@@ -182,6 +184,64 @@ func TestDeriverCompactsOldRewardRounds(t *testing.T) {
 	stored, pending := rewardBalance(t, d, db, key)
 	require.Equal(t, uint64(30), stored, "rounds 1 and 2 are folded")
 	require.Equal(t, uint64(70), pending, "the newest two rounds stay unfolded")
+}
+
+// The first fold of credits that name their round sets the journal watermark
+// above the rounds the store holds. Rounds credited later fold without
+// journal rows, and a rollback reverts their credits from the folded outputs.
+func TestDeriverFoldsRoundsAfterTheWatermarkWithoutJournalRows(t *testing.T) {
+	t.Parallel()
+	d, db := newRewardDeriver(t)
+	key := bytes.Repeat([]byte{0x62}, 28)
+	require.NoError(t, db.Transaction(t.Context(), true).Do(
+		func(txn *database.Txn) error {
+			return db.CreateAccount(t.Context(), txn, &models.Account{
+				StakingKey: key, Active: true,
+			})
+		},
+	))
+	compact := func() {
+		t.Helper()
+		require.NoError(t, db.Transaction(t.Context(), true).Do(
+			func(txn *database.Txn) error {
+				return d.compactRewardCredits(t.Context(), txn)
+			},
+		))
+	}
+	for epoch := uint64(1); epoch <= 3; epoch++ {
+		creditedRound(t, d, db, epoch, 10*epoch, key)
+	}
+	compact() // folds round 1 and sets the watermark at epoch 4
+	for epoch := uint64(4); epoch <= 6; epoch++ {
+		creditedRound(t, d, db, epoch, 10*epoch, key)
+	}
+	compact() // folds rounds 2 and 3 through the journal, round 4 without it
+
+	var slots []uint64
+	txn := db.Transaction(t.Context(), false)
+	require.NoError(t, d.adapter.EachRewardJournalRow(
+		txn, func(row ledgerdb.RewardJournalRow) error {
+			if !row.Withdrawal {
+				slots = append(slots, row.Slot)
+			}
+			return nil
+		},
+	))
+	txn.Release()
+	require.ElementsMatch(t, []uint64{1_000, 2_000, 3_000}, slots,
+		"only the rounds below the watermark are journaled")
+	stored, pending := rewardBalance(t, d, db, key)
+	require.Equal(t, [2]uint64{100, 110}, [2]uint64{stored, pending})
+
+	// Round 4's credit has no journal row, and a rollback to before its
+	// boundary still takes it back.
+	require.NoError(t, db.Transaction(t.Context(), true).Do(
+		func(txn *database.Txn) error {
+			return db.DeleteAccountRewardsAfterSlot(t.Context(), 3_999, txn)
+		},
+	))
+	stored, _ = rewardBalance(t, d, db, key)
+	require.Equal(t, uint64(60), stored)
 }
 
 // A batch whose blocks first pass the reward update window of their epoch
@@ -361,4 +421,213 @@ func TestWriterJudgesThePrecomputeWindowByTheBatchBeforeTheBoundary(t *testing.T
 	require.Error(t, w.CatchUp(t.Context()))
 	require.Equal(t, []uint64{70_000}, tips,
 		"the window was not judged by the last block before the boundary")
+}
+
+// countingLedger counts the pending-existence probes the real ledger DB
+// answers.
+type countingLedger struct {
+	ledgerdb.LedgerDB
+	probes atomic.Int32
+}
+
+func (c *countingLedger) HasPendingRewardCreditRounds(
+	txn ledgerdb.Txn,
+) (bool, error) {
+	c.probes.Add(1)
+	return c.LedgerDB.HasPendingRewardCreditRounds(txn)
+}
+
+func newCountingDeriver(t *testing.T) (*Deriver, *database.Database, *countingLedger) {
+	t.Helper()
+	d, db := newRewardDeriver(t)
+	counter := &countingLedger{LedgerDB: d.ldb}
+	d.ldb = counter
+	return d, db, counter
+}
+
+func createRewardAccounts(
+	t *testing.T, db *database.Database, keys ...[]byte,
+) {
+	t.Helper()
+	require.NoError(t, db.Transaction(t.Context(), true).Do(
+		func(txn *database.Txn) error {
+			for _, key := range keys {
+				if err := db.CreateAccount(t.Context(), txn, &models.Account{
+					StakingKey: key, Active: true,
+				}); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	))
+}
+
+func withdrawalTx(
+	t *testing.T, seed byte, key []byte, amount uint64,
+) lcommon.Transaction {
+	t.Helper()
+	address, err := lcommon.NewAddressFromParts(
+		lcommon.AddressTypeKeyKey, lcommon.AddressNetworkTestnet,
+		bytes.Repeat([]byte{0x53}, 28), key,
+	)
+	require.NoError(t, err)
+	input, err := mockledger.NewTransactionInputBuilder().
+		WithTxId(bytes.Repeat([]byte{seed}, 32)).WithIndex(0).Build()
+	require.NoError(t, err)
+	output, err := mockledger.NewTransactionOutputBuilder().
+		WithAddress(address.String()).WithLovelace(1_000_000).Build()
+	require.NoError(t, err)
+	builder := mockledger.NewTransactionBuilder()
+	builder.WithInputs(input)
+	builder.WithOutputs(output)
+	builder.WithWithdrawals(map[*lcommon.Address]uint64{&address: amount})
+	tx, err := builder.Build()
+	require.NoError(t, err)
+	return tx
+}
+
+// One write transaction probes for pending credits once while the answer is
+// true, whatever the number of withdrawing transactions, and the folded
+// balances match what a probe per transaction produces. A credential with
+// nothing pending, and a pending set that empties mid-batch, change neither.
+func TestDeriverProbesPendingCreditsOncePerWriteTransaction(t *testing.T) {
+	t.Parallel()
+	d, db, counter := newCountingDeriver(t)
+	a := bytes.Repeat([]byte{0x61}, 28)
+	b := bytes.Repeat([]byte{0x62}, 28)
+	none := bytes.Repeat([]byte{0x63}, 28)
+	createRewardAccounts(t, db, a, b, none)
+	creditedRound(t, d, db, 5, 300, a, b)
+	creditedRound(t, d, db, 6, 40, a, b)
+
+	txs := []lcommon.Transaction{
+		withdrawalTx(t, 0x71, a, 340),
+		withdrawalTx(t, 0x72, none, 0),
+		withdrawalTx(t, 0x73, a, 0),
+		// b is the last credential with pending credits: the pending set
+		// is empty after this one, and later transactions still skip it.
+		withdrawalTx(t, 0x74, b, 340),
+		withdrawalTx(t, 0x75, a, 0),
+		withdrawalTx(t, 0x76, none, 0),
+	}
+	require.NoError(t, db.Transaction(t.Context(), true).Do(
+		func(txn *database.Txn) error {
+			for _, tx := range txs {
+				if err := d.FoldWithdrawalCredits(
+					t.Context(), txn, tx,
+				); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	))
+	require.Equal(t, int32(1), counter.probes.Load(),
+		"pending-credit probes in one write transaction")
+	for _, key := range [][]byte{a, b} {
+		stored, pending := rewardBalance(t, d, db, key)
+		require.Equal(t, uint64(340), stored)
+		require.Zero(t, pending)
+	}
+	stored, pending := rewardBalance(t, d, db, none)
+	require.Zero(t, stored)
+	require.Zero(t, pending)
+}
+
+// The remembered answer ends with its transaction: a new transaction probes
+// again, a rolled-back one leaves nothing behind, and a first answer of false
+// is never remembered, so a round credited afterwards is folded.
+func TestDeriverPendingCreditsAnswerDoesNotOutliveTransaction(t *testing.T) {
+	t.Parallel()
+	d, db, counter := newCountingDeriver(t)
+	a := bytes.Repeat([]byte{0x64}, 28)
+	createRewardAccounts(t, db, a)
+	fold := func(seed byte, fail bool) {
+		t.Helper()
+		err := db.Transaction(t.Context(), true).Do(
+			func(txn *database.Txn) error {
+				if err := d.FoldWithdrawalCredits(
+					t.Context(), txn, withdrawalTx(t, seed, a, 0),
+				); err != nil {
+					return err
+				}
+				if fail {
+					return context.Canceled
+				}
+				return nil
+			},
+		)
+		if fail {
+			require.ErrorIs(t, err, context.Canceled)
+		} else {
+			require.NoError(t, err)
+		}
+	}
+
+	// Nothing credited: false, probed again by every withdrawal.
+	require.NoError(t, db.Transaction(t.Context(), true).Do(
+		func(txn *database.Txn) error {
+			for _, seed := range []byte{0x81, 0x82} {
+				if err := d.FoldWithdrawalCredits(
+					t.Context(), txn, withdrawalTx(t, seed, a, 0),
+				); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	))
+	require.Equal(t, int32(2), counter.probes.Load())
+
+	// A round credited inside a transaction that last answered false is
+	// folded by the next withdrawal in that same transaction.
+	require.NoError(t, db.Transaction(t.Context(), true).Do(
+		func(txn *database.Txn) error {
+			if err := d.FoldWithdrawalCredits(
+				t.Context(), txn, withdrawalTx(t, 0x83, a, 0),
+			); err != nil {
+				return err
+			}
+			if err := d.ldb.SaveRewardAccountOutputs(
+				[]*models.RewardAccountOutput{{
+					StakingKey: a, PoolKeyHash: bytes.Repeat([]byte{8}, 28),
+					RewardType: "member", Epoch: 5, Amount: 70,
+					Spendable: true, BoundarySlot: 5_000,
+				}}, txn,
+			); err != nil {
+				return err
+			}
+			if err := d.ldb.AddAppliedRewardCreditRound(
+				models.RewardCreditRound{
+					SnapshotEpoch: 5, BoundarySlot: 5_000,
+				}, txn,
+			); err != nil {
+				return err
+			}
+			return d.FoldWithdrawalCredits(
+				t.Context(), txn, withdrawalTx(t, 0x84, a, 70),
+			)
+		},
+	))
+	stored, pending := rewardBalance(t, d, db, a)
+	require.Equal(t, uint64(70), stored)
+	require.Zero(t, pending)
+
+	// A true answer is probed afresh by each new transaction, including one
+	// that follows a rolled-back transaction.
+	creditedRound(t, d, db, 6, 40, a)
+	before := counter.probes.Load()
+	requireCleared := func(msg string) {
+		d.pendingMu.Lock()
+		defer d.pendingMu.Unlock()
+		require.Nil(t, d.pendingTxn, msg)
+	}
+	fold(0x85, true)
+	requireCleared("a rolled-back transaction's answer is cleared")
+	fold(0x86, false)
+	requireCleared("a committed transaction's answer is cleared")
+	fold(0x87, false)
+	require.Equal(t, before+3, counter.probes.Load(),
+		"one probe per write transaction")
 }

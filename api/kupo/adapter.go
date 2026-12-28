@@ -43,7 +43,10 @@ func isMetadataBlockUnavailable(err error) bool {
 }
 
 // metadataBlockAtOrAfterSlot resolves the block a Kupo metadata request
-// answers with: the first canonical block whose slot is at least slot.
+// answers with: the first canonical block whose slot is at least slot and at
+// most maxSlot, the checkpoint the response advertises. The shared block store
+// can hold blocks beyond the IndexerDB tip, and a response must not name a
+// block newer than its own checkpoint.
 //
 // Point and block lookups are separate because the point index survives local
 // history expiry while the block CBOR does not. An expired target is reported
@@ -55,10 +58,14 @@ func metadataBlockAtOrAfterSlot(
 	ctx context.Context,
 	txn *database.Txn,
 	slot uint64,
+	maxSlot uint64,
 ) (models.Block, error) {
 	point, err := database.BlockPointAtOrAfterSlotTxn(ctx, txn, slot)
 	if err != nil {
 		return models.Block{}, err
+	}
+	if point.Slot > maxSlot {
+		return models.Block{}, models.ErrBlockNotFound
 	}
 	return database.BlockByPointTxn(txn, point)
 }
@@ -256,6 +263,79 @@ func (i *nodeMatchIterator) Next() (Match, bool, error) {
 	}
 }
 
+// checkSameChain verifies that the response's first snapshot is still part of
+// the chain a later page snapshot observes: that snapshot's tip is the same
+// point, or a newer one. Headers and earlier pages are already with the
+// client, so a rolled-back chain cannot be repaired mid-stream; the stream
+// ends with ErrChainChanged rather than mixing matches from two chains under
+// one checkpoint.
+//
+// A newer tip is accepted only when the ledger block index, read in the same
+// snapshot, holds both the original tip and the new tip. The page rows come
+// from the chain ending at the new tip; the original tip being canonical is not
+// enough, because the indexer can still sit on an abandoned fork that the
+// ledger has already left, and that fork need not contain the original tip.
+// Two points on one canonical chain are ordered by slot, so the original tip is
+// then an ancestor of the new one.
+//
+// A GCS or S3 block store does not pin a read version, so each membership read
+// sees the index as it is when it runs and a rollback can commit between two
+// of them. The original tip is therefore read again after the new tip, which
+// catches a switch away from the original tip's chain. A switch that leaves
+// every membership read true, or lands between the ID and index reads of one,
+// is caught by loadPage, which fails the page when a destructive transition
+// began or finished at any point after the snapshot was opened.
+func (i *nodeMatchIterator) checkSameChain(current ocommon.Point) error {
+	want := i.tip
+	if want.HeaderHash == "" {
+		return nil
+	}
+	wantHash, err := hex.DecodeString(want.HeaderHash)
+	if err != nil {
+		return fmt.Errorf("decode Kupo response tip hash: %w", err)
+	}
+	if current.Slot == want.SlotNo && bytes.Equal(current.Hash, wantHash) {
+		return nil
+	}
+	if current.Slot <= want.SlotNo {
+		return ErrChainChanged
+	}
+	original := ocommon.NewPoint(want.SlotNo, wantHash)
+	for _, point := range []ocommon.Point{original, current, original} {
+		canonical, err := i.ledgerIndexContains(point)
+		if err != nil {
+			return err
+		}
+		if !canonical {
+			return ErrChainChanged
+		}
+	}
+	return nil
+}
+
+// ledgerIndexContains reports whether the ledger block index names point at
+// the index position of its block.
+func (i *nodeMatchIterator) ledgerIndexContains(
+	point ocommon.Point,
+) (bool, error) {
+	id, err := database.BlockIDByPointLocalTxn(i.txn, point)
+	if errors.Is(err, models.ErrBlockNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read Kupo response tip block: %w", err)
+	}
+	indexed, err := i.txn.DB().BlockPointByIndex(id, i.txn)
+	if errors.Is(err, models.ErrBlockNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read Kupo response tip index: %w", err)
+	}
+	return indexed.Slot == point.Slot &&
+		bytes.Equal(indexed.Hash, point.Hash), nil
+}
+
 // loadPage reads and fully hydrates the next storage page, then releases its
 // read snapshot before any of it is handed to the client. A stream is paced
 // by its client's reads, so holding the snapshot across them would let one
@@ -264,7 +344,7 @@ func (i *nodeMatchIterator) Next() (Match, bool, error) {
 // first page shares the snapshot that produced the response's tip headers.
 func (i *nodeMatchIterator) loadPage() error {
 	if i.txn == nil {
-		txn, _, err := database.NewReadSnapshotContext(
+		txn, tip, err := database.NewReadSnapshotContext(
 			i.ctx,
 			i.adapter.db(),
 		)
@@ -272,6 +352,12 @@ func (i *nodeMatchIterator) loadPage() error {
 			return fmt.Errorf("open Kupo query page snapshot: %w", err)
 		}
 		i.txn = txn
+		if err := i.checkSameChain(tip.Point); err != nil {
+			// A snapshot left in place would make a retried Next skip the
+			// check and serve rows from the chain that was just refused.
+			i.releaseSnapshot()
+			return err
+		}
 	}
 	defer i.releaseSnapshot()
 	pageSize := i.adapter.matchPageLimit()
@@ -334,6 +420,13 @@ func (i *nodeMatchIterator) loadPage() error {
 			match.SpentAt.Redeemer = redeemer
 		}
 		matches = append(matches, match)
+	}
+	// A block store without snapshot reads serves the membership and row
+	// reads above from the live store, so a rollback committed during them
+	// leaves rows of a chain the check did not see. Nothing of the page has
+	// reached the client yet, so it is discarded.
+	if err := i.txn.CheckNoDestructiveTransition(); err != nil {
+		return fmt.Errorf("%w: %w", ErrChainChanged, err)
 	}
 	i.matches = matches
 	i.matchIndex = 0
@@ -822,7 +915,9 @@ func (a *NodeAdapter) Metadata(
 	// the block itself; where it does not, it is the next block on chain,
 	// not the previous one. Selecting the first canonical block at or after
 	// slot_no reproduces both cases.
-	block, err := metadataBlockAtOrAfterSlot(ctx, txn, slot)
+	block, err := metadataBlockAtOrAfterSlot(
+		ctx, txn, slot, tip.Point.Slot,
+	)
 	if err != nil {
 		if isMetadataBlockUnavailable(err) {
 			return nil, "", Point{}, fmt.Errorf(

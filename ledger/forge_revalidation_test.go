@@ -42,9 +42,10 @@ import (
 // forgeMempool is a fixed MempoolProvider that records which transactions
 // forgeBlock evicted as confirmed.
 type forgeMempool struct {
-	mu      sync.Mutex
-	pending []PendingTransaction
-	removed []string
+	mu           sync.Mutex
+	pending      []PendingTransaction
+	removed      []string
+	removedSlots []uint64
 }
 
 func (m *forgeMempool) Transactions() []PendingTransaction {
@@ -53,9 +54,10 @@ func (m *forgeMempool) Transactions() []PendingTransaction {
 	return append([]PendingTransaction(nil), m.pending...)
 }
 
-func (m *forgeMempool) RemoveTxsByHash(hashes []string) {
+func (m *forgeMempool) RemoveTxsConfirmedAt(slot uint64, hashes []string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.removedSlots = append(m.removedSlots, slot)
 	m.removed = append(m.removed, hashes...)
 }
 
@@ -238,6 +240,12 @@ func TestForgeBlockRevalidatesMempoolTransactions(t *testing.T) {
 		tx := f.pendingSpend(t, f.seedUtxo(t, value), value, fee, f.key)
 		require.Equal(t, []string{tx.Hash}, f.forge(t, tx))
 		require.Equal(t, []string{tx.Hash}, f.mempool.removed)
+		require.Equal(
+			t,
+			[]uint64{f.ls.chain.Tip().Point.Slot},
+			f.mempool.removedSlots,
+			"the forged block's slot is the confirmation slot",
+		)
 	})
 
 	t.Run("rejected unknown input", func(t *testing.T) {

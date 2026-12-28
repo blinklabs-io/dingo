@@ -15,6 +15,7 @@
 package utxorpc
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -22,6 +23,7 @@ import (
 	"connectrpc.com/connect"
 	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/types"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -112,8 +114,13 @@ func (s *syncServiceServer) FetchBlock(
 			points = append(points, point)
 		}
 	} else {
-		point := s.utxorpc.config.LedgerState.Tip().Point
-		points = append(points, point)
+		// The tip block is never a fork switch's ancestor, which the
+		// switch is about to replace.
+		tip, err := s.utxorpc.config.LedgerState.SettledTip(ctx)
+		if err != nil {
+			return nil, err
+		}
+		points = append(points, tip.Point)
 	}
 
 	budget := byteBudget{limit: s.utxorpc.config.MaxResponseBytes}
@@ -230,26 +237,23 @@ func (s *syncServiceServer) DumpHistory(
 		)
 	}
 
-	chainIter, err := s.utxorpc.config.LedgerState.GetChainFromPointContext(
+	blocks, next, err := collectDumpHistoryPageConsistent(
 		ctx,
-		startPoint,
-		true,
-	)
-	if err != nil {
-		if errors.Is(err, models.ErrBlockNotFound) {
-			return nil, connect.NewError(
-				connect.CodeNotFound,
-				fmt.Errorf("start_token not on chain: %w", err),
-			)
-		}
-		return nil, s.utxorpc.historyExpiredError(err)
-	}
-	defer chainIter.Cancel()
-
-	blocks, next, err := collectDumpHistoryPage(
+		func() (dumpHistoryIterator, func(), error) {
+			chainIter, err := s.utxorpc.config.LedgerState.
+				GetChainFromPointContext(ctx, startPoint, true)
+			if err != nil {
+				if errors.Is(err, models.ErrBlockNotFound) {
+					return nil, nil, connect.NewError(
+						connect.CodeNotFound,
+						fmt.Errorf("start_token not on chain: %w", err),
+					)
+				}
+				return nil, nil, err
+			}
+			return chainIter, chainIter.Cancel, nil
+		},
 		s.version,
-		ctx,
-		chainIter,
 		maxItems,
 		defaultItems,
 		s.utxorpc.config.MaxHistoryBytes,
@@ -325,12 +329,21 @@ func (s *syncServiceServer) FollowTip(
 			points = append(points, point)
 		}
 	} else {
-		point := s.utxorpc.config.LedgerState.Tip().Point
-		points = append(points, point)
+		// A follower starting at the tip is never reset to a fork
+		// switch's ancestor.
+		tip, err := s.utxorpc.config.LedgerState.SettledTip(ctx)
+		if err != nil {
+			return err
+		}
+		points = append(points, tip.Point)
 	}
 
-	// Get our starting point matching our chain
-	point, err := s.utxorpc.config.LedgerState.GetIntersectPoint(ctx, points)
+	// The points are in order of preference: start from the first one on the
+	// chain, as ChainSync FindIntersect does, not from the highest.
+	point, err := s.utxorpc.config.LedgerState.GetFirstIntersectPoint(
+		ctx,
+		points,
+	)
 	if err != nil {
 		s.utxorpc.config.Logger.Error(
 			"failed to get points",
@@ -363,10 +376,16 @@ func (s *syncServiceServer) FollowTip(
 
 	// Open with a reset to the point the stream follows from: a client that
 	// offered several intersect candidates cannot otherwise tell which one
-	// matched, and one that offered none learns the tip it starts at.
+	// matched, and one that offered none learns the tip it starts at. A
+	// stream opened during a fork switch reports the tip after the switch,
+	// not the ancestor the chain was rewound to.
+	openTip, err := s.utxorpc.config.LedgerState.ForkSwitchPrimaryChainTip(ctx)
+	if err != nil {
+		return err
+	}
 	resetResp, err := s.followTipResponse(
 		&chain.ChainIteratorResult{Point: *point, Rollback: true},
-		s.utxorpc.config.LedgerState.PrimaryChainTip(),
+		openTip,
 	)
 	if err != nil {
 		return s.utxorpc.historyExpiredError(err)
@@ -385,6 +404,12 @@ func (s *syncServiceServer) FollowTip(
 			releaseReplay()
 		}
 	}()
+	// floor is the oldest point the client holds a position on: the stream's
+	// start, or the target of a rollback answered with a reset. Undoing past
+	// it would undo blocks the client was never sent. cursor is the hash of
+	// the client's current position, where a rollback's undo walk starts.
+	floor := *point
+	cursor := append([]byte(nil), point.Hash...)
 	// caughtUp is set once the stream has served a block at the tip. A live
 	// follower that then falls behind, after a fork switch rolls forward
 	// several blocks or while blocks arrive faster than it reads, is still
@@ -414,7 +439,20 @@ func (s *syncServiceServer) FollowTip(
 			// the ledger tip lags it while blocks are still being applied.
 			// Read once, it both charges this block and is the tip the
 			// response reports, so the two cannot disagree.
-			tip := s.utxorpc.config.LedgerState.PrimaryChainTip()
+			var tip ochainsync.Tip
+			if next.Rollback {
+				// A fork switch rewinds the chain to the fork's ancestor
+				// before adding the fork's blocks. The undo reports the
+				// chain's tip after the switch, as the reference node's
+				// atomic switch does, not the ancestor between the two.
+				tip, err = s.utxorpc.config.LedgerState.
+					ForkSwitchPrimaryChainTip(ctx)
+				if err != nil {
+					return err
+				}
+			} else {
+				tip = s.utxorpc.config.LedgerState.PrimaryChainTip()
+			}
 			// A block behind the tip is replayed history and is charged
 			// against the replay limits; a block at the tip is live
 			// following and is not. Rollbacks are not charged.
@@ -439,23 +477,37 @@ func (s *syncServiceServer) FollowTip(
 					}
 				}
 			}
-			resp, err := s.followTipResponse(next, tip)
-			if err != nil {
-				return s.utxorpc.historyExpiredError(err)
+			var msgs []*sync.FollowTipResponse
+			if next.Rollback {
+				msgs, err = s.followTipRollback(
+					ctx, next.Point, &floor, cursor, tip,
+				)
+				cursor = append([]byte(nil), next.Point.Hash...)
+			} else {
+				var resp *sync.FollowTipResponse
+				resp, err = s.followTipResponse(next, tip)
+				msgs = []*sync.FollowTipResponse{resp}
+				cursor = append([]byte(nil), next.Block.Hash...)
 			}
-			mask.apply(resp.GetApply())
-			mask.apply(resp.GetUndo())
-
-			err = stream.Send(resp)
 			if err != nil {
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
-				s.utxorpc.config.Logger.Error(
-					"failed to send message to client",
-					"error", err,
-				)
-				return err
+				return s.utxorpc.historyExpiredError(err)
+			}
+			for _, resp := range msgs {
+				mask.apply(resp.GetApply())
+				mask.apply(resp.GetUndo())
+				if err := stream.Send(resp); err != nil {
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					s.utxorpc.config.Logger.Error(
+						"failed to send message to client",
+						"error", err,
+					)
+					return err
+				}
 			}
 		}
 	}
@@ -516,54 +568,137 @@ func (s *syncServiceServer) followTipResponse(
 			},
 		}
 	} else {
-		// Forward block - emit Apply action
-		block, err := models.DecodeBlockCbor(
-			next.Block.Type,
-			next.Block.Cbor,
-		)
-		if err != nil {
-			s.utxorpc.config.Logger.Error(
-				"failed to get block",
-				"error", err,
-			)
-			return nil, err
-		}
-		tmpBlock, err := s.version.cardanoBlock(block)
-		if err != nil {
-			return nil, fmt.Errorf("convert block: %w", err)
-		}
-		timestamp, err := s.utxorpc.pointTimestamp(
-			next.Point.Slot,
-			next.Point.Hash,
-		)
-		if err != nil {
-			s.utxorpc.config.Logger.Error(
-				"failed to convert block slot to time",
-				"error", err,
-				"slot", next.Point.Slot,
-			)
-			return nil, err
-		}
-		if tmpBlock != nil {
-			tmpBlock.Timestamp = timestamp
-		}
-		native, err := nativeBlockBytes(next.Block.Type, next.Block.Cbor)
+		block, err := s.followTipBlock(next.Block)
 		if err != nil {
 			return nil, err
 		}
-		var acb sync.AnyChainBlock
-		acbc := sync.AnyChainBlock_Cardano{
-			Cardano: tmpBlock,
-		}
-		acb.Chain = &acbc
-		acb.NativeBytes = native
 		resp = &sync.FollowTipResponse{
-			Action: &sync.FollowTipResponse_Apply{
-				Apply: &acb,
-			},
+			Action: &sync.FollowTipResponse_Apply{Apply: block},
 		}
 	}
 
+	if err := s.setFollowTipTip(resp, tip); err != nil {
+		return nil, err
+	}
+	return resp, nil
+}
+
+// followTipBlock builds the block an apply or undo carries.
+func (s *syncServiceServer) followTipBlock(
+	stored models.Block,
+) (*sync.AnyChainBlock, error) {
+	block, err := models.DecodeBlockCbor(stored.Type, stored.Cbor)
+	if err != nil {
+		s.utxorpc.config.Logger.Error(
+			"failed to get block",
+			"error", err,
+		)
+		return nil, err
+	}
+	tmpBlock, err := s.version.cardanoBlock(block)
+	if err != nil {
+		return nil, fmt.Errorf("convert block: %w", err)
+	}
+	timestamp, err := s.utxorpc.pointTimestamp(stored.Slot, stored.Hash)
+	if err != nil {
+		s.utxorpc.config.Logger.Error(
+			"failed to convert block slot to time",
+			"error", err,
+			"slot", stored.Slot,
+		)
+		return nil, err
+	}
+	if tmpBlock != nil {
+		tmpBlock.Timestamp = timestamp
+	}
+	native, err := nativeBlockBytes(stored.Type, stored.Cbor)
+	if err != nil {
+		return nil, err
+	}
+	return &sync.AnyChainBlock{
+		Chain:       &sync.AnyChainBlock_Cardano{Cardano: tmpBlock},
+		NativeBytes: native,
+	}, nil
+}
+
+// followTipRollback answers a rollback to point as cardano-node does: an undo
+// carrying each block from cursor back to point, newest first. When there is
+// nothing to undo, when point is below floor, or when an orphaned block can no
+// longer be read, it answers with a single reset to point instead; a reset
+// for the last two moves floor to point. Every orphaned block is read and
+// converted before anything is returned, so the client never receives a
+// partial undo.
+func (s *syncServiceServer) followTipRollback(
+	ctx context.Context,
+	point ocommon.Point,
+	floor *ocommon.Point,
+	cursor []byte,
+	tip ochainsync.Tip,
+) ([]*sync.FollowTipResponse, error) {
+	reset := func(moveFloor bool) ([]*sync.FollowTipResponse, error) {
+		if moveFloor {
+			*floor = point
+		}
+		resp, err := s.followTipResponse(
+			&chain.ChainIteratorResult{Point: point, Rollback: true},
+			tip,
+		)
+		if err != nil {
+			return nil, err
+		}
+		return []*sync.FollowTipResponse{resp}, nil
+	}
+	if point.Slot < floor.Slot ||
+		(point.Slot == floor.Slot && !bytes.Equal(point.Hash, floor.Hash)) {
+		return reset(true)
+	}
+	blocks, err := s.utxorpc.rolledBackBlocks(ctx, cursor, point)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if errors.Is(err, models.ErrBlockNotFound) ||
+			errors.Is(err, types.ErrHistoryExpired) ||
+			errors.Is(err, errRollbackWalkExceeded) {
+			s.utxorpc.config.Logger.Warn(
+				"FollowTip rollback blocks unavailable, sending reset",
+				"error", err,
+				"slot", point.Slot,
+			)
+			return reset(true)
+		}
+		return nil, err
+	}
+	if len(blocks) == 0 {
+		return reset(false)
+	}
+	if !bytes.Equal(blocks[len(blocks)-1].PrevHash, point.Hash) {
+		// The walk passed the rollback slot without meeting point, so point
+		// is not an ancestor of the client's position.
+		return reset(true)
+	}
+	out := make([]*sync.FollowTipResponse, 0, len(blocks))
+	for _, stored := range blocks {
+		block, err := s.followTipBlock(stored)
+		if err != nil {
+			return nil, err
+		}
+		resp := &sync.FollowTipResponse{
+			Action: &sync.FollowTipResponse_Undo{Undo: block},
+		}
+		if err := s.setFollowTipTip(resp, tip); err != nil {
+			return nil, err
+		}
+		out = append(out, resp)
+	}
+	return out, nil
+}
+
+// setFollowTipTip reports tip as the chain tip after resp's action.
+func (s *syncServiceServer) setFollowTipTip(
+	resp *sync.FollowTipResponse,
+	tip ochainsync.Tip,
+) error {
 	tipRef, err := s.utxorpc.blockRefFromTip(tip)
 	if err != nil {
 		s.utxorpc.config.Logger.Error(
@@ -571,7 +706,7 @@ func (s *syncServiceServer) followTipResponse(
 			"error", err,
 			"slot", tip.Point.Slot,
 		)
-		return nil, err
+		return err
 	}
 	resp.Tip = &sync.BlockRef{
 		Slot:      tipRef.Slot,
@@ -579,8 +714,7 @@ func (s *syncServiceServer) followTipResponse(
 		Height:    tipRef.Height,
 		Timestamp: tipRef.Timestamp,
 	}
-
-	return resp, nil
+	return nil
 }
 
 // ReadTip
@@ -591,7 +725,9 @@ func (s *syncServiceServer) ReadTip(
 	s.utxorpc.config.Logger.Info("Got a ReadTip request")
 	resp := &sync.ReadTipResponse{}
 
-	br, err := s.utxorpc.blockRefFromTip(s.utxorpc.config.LedgerState.Tip())
+	br, err := s.utxorpc.blockRefFromTip(
+		s.utxorpc.config.LedgerState.VisibleTip(),
+	)
 	if err != nil {
 		return nil, err
 	}

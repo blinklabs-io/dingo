@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/plugin/blob"
@@ -78,6 +79,10 @@ var (
 		"rollback intent exceeds durable limit",
 	)
 )
+
+// UndeliveredRollbackKey names the chain state record of the completed
+// rollbacks whose undo notification has not reached subscribers yet.
+const UndeliveredRollbackKey = "ledger.rollback.undelivered"
 
 // RollbackIntent is a rollback to Point and the blocks it removes, newest
 // first.
@@ -388,6 +393,120 @@ func (d *Database) ClearRollbackIntent() error {
 		return nil
 	}
 	return d.DeleteChainState(RollbackIntentKey, nil)
+}
+
+// AddUndeliveredRollback records a completed rollback whose undo notification
+// is still waiting for subscribers, after those already recorded. All records
+// together hold at most MaxRollbackIntentBlocks blocks; one that does not fit
+// is refused with ErrRollbackIntentTooLarge. Callers serialize this with
+// RemoveUndeliveredRollback.
+func (d *Database) AddUndeliveredRollback(intent RollbackIntent) error {
+	if d.isIndexer() {
+		return nil
+	}
+	value, err := encodeRollbackIntent(intent)
+	if err != nil {
+		return err
+	}
+	records, err := d.undeliveredRollbackRecords()
+	if err != nil {
+		return err
+	}
+	blocks, size := len(intent.Blocks), len(value)
+	for _, record := range records {
+		held, err := decodeRollbackIntent(record)
+		if err != nil {
+			return err
+		}
+		blocks += len(held.Blocks)
+		size += len(record)
+	}
+	if blocks > MaxRollbackIntentBlocks || size > maxRollbackIntentEncodedBytes {
+		return fmt.Errorf(
+			"%w: %d undelivered blocks in %d bytes",
+			ErrRollbackIntentTooLarge, blocks, size,
+		)
+	}
+	return d.setUndeliveredRollbackRecords(append(records, value))
+}
+
+// UndeliveredRollbacks returns the recorded rollbacks, oldest first. An
+// unreadable record is reported as ErrInvalidRollbackIntent.
+func (d *Database) UndeliveredRollbacks() ([]RollbackIntent, error) {
+	if d.isIndexer() {
+		return nil, nil
+	}
+	records, err := d.undeliveredRollbackRecords()
+	if err != nil {
+		return nil, err
+	}
+	ret := make([]RollbackIntent, 0, len(records))
+	for _, record := range records {
+		intent, err := decodeRollbackIntent(record)
+		if err != nil {
+			return nil, err
+		}
+		ret = append(ret, intent)
+	}
+	return ret, nil
+}
+
+// RemoveUndeliveredRollback removes the oldest record equal to intent, if any.
+func (d *Database) RemoveUndeliveredRollback(intent RollbackIntent) error {
+	if d.isIndexer() {
+		return nil
+	}
+	value, err := encodeRollbackIntent(intent)
+	if err != nil {
+		return err
+	}
+	records, err := d.undeliveredRollbackRecords()
+	if err != nil {
+		return err
+	}
+	i := slices.Index(records, value)
+	if i < 0 {
+		return nil
+	}
+	return d.setUndeliveredRollbackRecords(slices.Delete(records, i, i+1))
+}
+
+// ClearUndeliveredRollbacks removes every record.
+func (d *Database) ClearUndeliveredRollbacks() error {
+	if d.isIndexer() {
+		return nil
+	}
+	return d.DeleteChainState(UndeliveredRollbackKey, nil)
+}
+
+func (d *Database) undeliveredRollbackRecords() ([]string, error) {
+	raw, err := d.GetChainState(UndeliveredRollbackKey, nil)
+	if err != nil || raw == "" {
+		return nil, err
+	}
+	var records []string
+	// The quoting of the array at most doubles what its records encode to.
+	if len(raw) > 2*maxRollbackIntentEncodedBytes {
+		return nil, fmt.Errorf(
+			"%w: undelivered records are %d bytes",
+			ErrInvalidRollbackIntent, len(raw),
+		)
+	}
+	if err := json.Unmarshal([]byte(raw), &records); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidRollbackIntent, err)
+	}
+	return records, nil
+}
+
+func (d *Database) setUndeliveredRollbackRecords(records []string) error {
+	if len(records) == 0 {
+		return d.ClearUndeliveredRollbacks()
+	}
+	value, err := json.Marshal(records)
+	if err != nil {
+		return fmt.Errorf("encode undelivered rollbacks: %w", err)
+	}
+	return d.SetChainState(UndeliveredRollbackKey, string(value), nil)
 }
 
 func rolledBackBlockKey(slot uint64, hash []byte) ([]byte, error) {

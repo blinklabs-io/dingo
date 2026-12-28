@@ -68,7 +68,12 @@ const (
 	// past bound because they can still complete a usable certificate after
 	// local vote production closes. Both bounds keep the forgeable vote-id
 	// space (window x committee size) small.
-	slotWindowFutureTolerance  = 60
+	slotWindowFutureTolerance = 60
+	// voteVerificationMaxPerPeer bounds the signature verifications per
+	// connection and window, except that a prototype or CIP-0164 vote
+	// stored after verification returns its unit (see creditVerifiedVote).
+	// voteVerificationMaxProcess bounds every verification across all
+	// connections.
 	voteVerificationWindow     = time.Minute
 	voteVerificationMaxPerPeer = 128
 	voteVerificationMaxProcess = 4096
@@ -374,6 +379,9 @@ type VoteManagerConfig struct {
 	// which a relayed vote can no longer contribute to a usable certificate.
 	// Zero falls back to DefaultPipelineTiming().CertifyByDeadlineSlots.
 	CertifyByDeadlineSlots uint64
+	// CertificationGap is PipelineManagerConfig.CertificationGap: the
+	// deadline above is moved out to stay past it.
+	CertificationGap func(announcingSlot uint64) (uint64, error)
 }
 
 // resolvedVote is a vote resolved to the election it counts in: the
@@ -386,6 +394,16 @@ type resolvedVote struct {
 	ebHash    lcommon.Blake2b256
 	voterId   uint64
 	signature []byte
+}
+
+// voteVerificationReservation is one vote id's in-flight signature
+// verification: the endorser block it names, for the equivocation check, and
+// the connection and time its verification budget was admitted, so a vote
+// that verifies can return that connection's per-peer unit.
+type voteVerificationReservation struct {
+	ebHash     lcommon.Blake2b256
+	connKey    string
+	admittedAt time.Time
 }
 
 // storedVote is one retained vote with its serving metadata. wire and raw
@@ -608,6 +626,7 @@ type VoteManager struct {
 	// Relayed votes remain useful after local vote production closes, while
 	// the pipeline can still build and accept a certificate.
 	certifyByDeadlineSlots uint64
+	certificationGap       func(uint64) (uint64, error)
 	metrics                *voteManagerMetrics
 	// scheduledVotes holds the timer of each announcement waiting for its
 	// vote window to open, guarded by mu. A timer fires at most once, and
@@ -619,7 +638,7 @@ type VoteManager struct {
 	voteWindows               map[lcommon.Blake2b256]*voteWindowRecord
 	nextVoteTimer             uint64
 	voteVerificationBudget    *ratewindow.FixedWindow
-	voteVerificationsInFlight map[lcommon.LeiosVoteId]lcommon.Blake2b256
+	voteVerificationsInFlight map[lcommon.LeiosVoteId]voteVerificationReservation
 	// keylessSeatDrops remembers (slot, voter) ids whose vote was dropped
 	// because the seat has no verified key. Such votes are never stored, so
 	// without this a repeated copy would pass the dedup check and spend the
@@ -773,6 +792,7 @@ func NewVoteManager(cfg VoteManagerConfig) (*VoteManager, error) {
 		scheduledVotes:         make(map[lcommon.Blake2b256]scheduledVote),
 		voteWindows:            make(map[lcommon.Blake2b256]*voteWindowRecord),
 		certifyByDeadlineSlots: certifyByDeadlineSlots,
+		certificationGap:       cfg.CertificationGap,
 		committees:             make(map[uint64]*epochEntry),
 		committeeInFlight:      make(map[uint64]*committeeComputation),
 		committeeStopCh:        make(chan struct{}),
@@ -805,7 +825,7 @@ func NewVoteManager(cfg VoteManagerConfig) (*VoteManager, error) {
 		),
 		keylessSeatDrops: make(map[lcommon.LeiosVoteId]time.Time),
 		voteVerificationsInFlight: make(
-			map[lcommon.LeiosVoteId]lcommon.Blake2b256,
+			map[lcommon.LeiosVoteId]voteVerificationReservation,
 		),
 		voteInvalidBudget: ratewindow.NewFixedWindow(
 			voteVerificationWindow,
@@ -1484,8 +1504,8 @@ func (m *VoteManager) CommitteeForEpoch(epoch uint64) (*Committee, error) {
 }
 
 // CommitteeSeat is one seat of an epoch's voting committee as served over
-// local state query: the seat's share of the active stake and the BLS key
-// that votes for it.
+// local state query: the seat's share of the active stake, the BLS key that
+// votes for it, and the pool holding it.
 type CommitteeSeat struct {
 	// Weight is the member's stake over the total active stake, the same
 	// fraction certificate quorum is measured against.
@@ -1493,6 +1513,8 @@ type CommitteeSeat struct {
 	// PublicKey is the compressed BLS verification key, nil while the seat
 	// has no resolved key.
 	PublicKey []byte
+	// PoolKeyHash is the key hash of the pool holding the seat.
+	PoolKeyHash lcommon.PoolKeyHash
 }
 
 // CommitteeSeatsForEpoch returns the seats of an epoch's voting committee in
@@ -1516,11 +1538,20 @@ func (m *VoteManager) CommitteeSeatsForEpoch(
 	}
 	seats := make([]CommitteeSeat, 0, len(committee.Members))
 	for _, member := range committee.Members {
+		poolKeyHash, err := lcommon.NewBlake2b224Checked(member.PoolKeyHash)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"leios committee voter %d pool key hash: %w",
+				member.VoterId,
+				err,
+			)
+		}
 		seat := CommitteeSeat{
 			Weight: new(big.Rat).SetFrac(
 				new(big.Int).SetUint64(member.Stake),
 				new(big.Int).SetUint64(committee.TotalActiveStake),
 			),
+			PoolKeyHash: poolKeyHash,
 		}
 		if pub, ok := m.resolveVoterKey(entry, member.PoolKeyHash); ok &&
 			pub != nil {
@@ -2023,6 +2054,19 @@ func (m *VoteManager) resolveVoterKey(
 	return key, ok
 }
 
+// voteAdmissionSlots is how far behind the current slot a vote for the
+// endorser block announced at slot is still admitted: its certification
+// deadline.
+func (m *VoteManager) voteAdmissionSlots(slot uint64) uint64 {
+	return timingForSlot(
+		PipelineTiming{CertifyByDeadlineSlots: m.certifyByDeadlineSlots},
+		slot,
+		m.slotProvider.CurrentOrTipSlot(),
+		m.epochProvider,
+		m.certificationGap,
+	).CertifyByDeadlineSlots
+}
+
 // slotWindowCheck reports whether a vote slot falls within the supplied past
 // bound and the shared future bound around the current (or tip) slot.
 func (m *VoteManager) slotWindowCheck(slot, pastBound uint64) error {
@@ -2092,9 +2136,9 @@ func (m *VoteManager) reserveIncomingVoteVerification(
 		m.mu.Unlock()
 		return false, nil
 	}
-	if inFlightHash, ok := m.voteVerificationsInFlight[id]; ok {
+	if inFlight, ok := m.voteVerificationsInFlight[id]; ok {
 		m.mu.Unlock()
-		if inFlightHash != vote.ebHash {
+		if inFlight.ebHash != vote.ebHash {
 			return false, fmt.Errorf(
 				"%w during verification",
 				errVoteEquivocation,
@@ -2114,9 +2158,30 @@ func (m *VoteManager) reserveIncomingVoteVerification(
 		m.mu.Unlock()
 		return false, errVoteVerificationPeerTrackingBudget
 	}
-	m.voteVerificationsInFlight[id] = vote.ebHash
+	m.voteVerificationsInFlight[id] = voteVerificationReservation{
+		ebHash:     vote.ebHash,
+		connKey:    connKey,
+		admittedAt: now,
+	}
 	m.mu.Unlock()
 	return true, nil
+}
+
+// creditVerifiedVote returns the per-peer verification unit of a prototype
+// or CIP-0164 vote that verified and was stored by insertVote. Such a vote's
+// slot comes from an observed announcement and each vote id is stored at most
+// once per voteStoreTTL, so one connection's refunds are bounded by the
+// committee size times the announcements in the window. The process-wide unit
+// is kept. Legacy votes name their own slot and are never credited.
+func (m *VoteManager) creditVerifiedVote(vote resolvedVote) {
+	id := lcommon.LeiosVoteId{SlotNo: vote.slotNo, VoterId: vote.voterId}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	inFlight, ok := m.voteVerificationsInFlight[id]
+	if !ok || inFlight.ebHash != vote.ebHash {
+		return
+	}
+	m.voteVerificationBudget.ReleasePeer(inFlight.connKey, inFlight.admittedAt)
 }
 
 // rejectKeylessSeatVote drops a vote for a seat without a verified key and
@@ -2215,7 +2280,7 @@ func (m *VoteManager) HandleLegacyVote(
 	// out-of-window slots must not get that far.
 	if err := m.slotWindowCheck(
 		vote.slotNo,
-		m.certifyByDeadlineSlots,
+		m.voteAdmissionSlots(vote.slotNo),
 	); err != nil {
 		return m.rejectIncomingVote(connKey, "slot_window", vote, err)
 	}
@@ -2326,7 +2391,7 @@ func (m *VoteManager) handleResolvedPrototypeVote(
 	}
 	if err := m.slotWindowCheck(
 		record.slot,
-		m.certifyByDeadlineSlots,
+		m.voteAdmissionSlots(record.slot),
 	); err != nil {
 		return m.rejectIncomingVote(
 			connKey,
@@ -2393,6 +2458,7 @@ func (m *VoteManager) handleResolvedPrototypeVote(
 	// other peers instead of stopping it at the connection that delivered
 	// it, without re-broadcasting a resubmission or an equivocation attempt.
 	if inserted {
+		m.creditVerifiedVote(resolved)
 		m.eventBus.Publish(VoteReceivedEventType, event.NewEvent(
 			VoteReceivedEventType,
 			VoteReceivedEvent{Vote: vote, OriginConnKey: connKey},

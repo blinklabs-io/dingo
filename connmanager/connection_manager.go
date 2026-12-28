@@ -80,6 +80,9 @@ type connectionInfo struct {
 	closeErr error
 	// Protected by connectionsMutex and scoped to this connection owner.
 	localCloseReason string
+	// registeredSeq tells this connection apart from earlier holders of its
+	// ConnectionId: an event sequenced before it was made against one of them.
+	registeredSeq uint64
 }
 
 type ConnectionManager struct {
@@ -174,7 +177,14 @@ type ConnectionManagerConfig struct {
 	// MaxConnectionsPerIP limits the number of concurrent inbound
 	// connections from the same IP address. IPv6 addresses are grouped
 	// by /64 prefix. A value of 0 means use DefaultMaxConnectionsPerIP.
+	// Connections from IsLocalRootAddr addresses are exempt.
 	MaxConnectionsPerIP int
+	// IsLocalRootAddr reports whether a remote address belongs to a
+	// configured local root. Inbound node-to-node connections from such an
+	// address are exempt from MaxConnectionsPerIP, because several local
+	// roots can share one NAT address or IPv6 /64. They still count against
+	// MaxInboundConns. Nil exempts nothing.
+	IsLocalRootAddr func(net.Addr) bool
 	// MaxNtCConns, MaxNtCConnectionsPerIP and MaxTrustedLocalNtCConns are
 	// optional node-to-client connection caps. Zero means unlimited.
 	MaxNtCConns             int
@@ -205,15 +215,23 @@ type connectionManagerMetrics struct {
 
 type peerConnectionSummary struct {
 	inboundCount int
-	hasOutbound  bool
+	// duplexInbound counts the inbound connections that negotiated full
+	// duplex, each of which is a duplex peer on its own.
+	duplexInbound int
+	hasOutbound   bool
 }
 
 func (s peerConnectionSummary) hasInbound() bool {
 	return s.inboundCount > 0
 }
 
-func (s peerConnectionSummary) withInbound() peerConnectionSummary {
+func (s peerConnectionSummary) withInbound(
+	duplex bool,
+) peerConnectionSummary {
 	s.inboundCount++
+	if duplex {
+		s.duplexInbound++
+	}
 	return s
 }
 
@@ -222,9 +240,14 @@ func (s peerConnectionSummary) withOutbound() peerConnectionSummary {
 	return s
 }
 
-func (s peerConnectionSummary) withoutInbound() peerConnectionSummary {
+func (s peerConnectionSummary) withoutInbound(
+	duplex bool,
+) peerConnectionSummary {
 	if s.inboundCount > 0 {
 		s.inboundCount--
+	}
+	if duplex && s.duplexInbound > 0 {
+		s.duplexInbound--
 	}
 	return s
 }
@@ -416,7 +439,8 @@ func connectionSummaryTotals(summary peerConnectionSummary) (int, int, int) {
 	duplexCount := 0
 	unidirectionalCount := 0
 	prunableCount := 0
-	if summary.hasInbound() && summary.hasOutbound {
+	if summary.duplexInbound > 0 ||
+		(summary.hasInbound() && summary.hasOutbound) {
 		duplexCount = 1
 	} else if summary.hasInbound() || summary.hasOutbound {
 		unidirectionalCount = 1
@@ -459,6 +483,7 @@ func (c *ConnectionManager) tracksInboundPeerAddresses() bool {
 func (c *ConnectionManager) updatePeerConnectivityLocked(
 	peerAddr string,
 	isInbound bool,
+	duplex bool,
 	add bool,
 ) {
 	if peerAddr == "" {
@@ -469,12 +494,12 @@ func (c *ConnectionManager) updatePeerConnectivityLocked(
 	after := before
 	if add {
 		if isInbound {
-			after = after.withInbound()
+			after = after.withInbound(duplex)
 		} else {
 			after = after.withOutbound()
 		}
 	} else if isInbound {
-		after = after.withoutInbound()
+		after = after.withoutInbound(duplex)
 	} else {
 		after = after.withoutOutbound()
 	}
@@ -508,20 +533,22 @@ func (c *ConnectionManager) updateConnectionMetricsLocked(
 		} else {
 			c.outboundCount++
 		}
-		if c.hasFullDuplex(info) {
+		duplex := c.hasFullDuplex(info)
+		if duplex {
 			c.fullDuplexCount++
 		}
-		c.updatePeerConnectivityLocked(info.peerAddr, info.isInbound, true)
+		c.updatePeerConnectivityLocked(info.peerAddr, info.isInbound, duplex, true)
 	} else {
 		if info.isInbound {
 			c.inboundCount--
 		} else {
 			c.outboundCount--
 		}
-		if c.hasFullDuplex(info) {
+		duplex := c.hasFullDuplex(info)
+		if duplex {
 			c.fullDuplexCount--
 		}
-		c.updatePeerConnectivityLocked(info.peerAddr, info.isInbound, false)
+		c.updatePeerConnectivityLocked(info.peerAddr, info.isInbound, duplex, false)
 	}
 	c.trackedConnCount = len(c.connections)
 }
@@ -543,10 +570,11 @@ func (c *ConnectionManager) rebuildConnectionMetricsLocked() {
 		} else {
 			c.outboundCount++
 		}
-		if c.hasFullDuplex(info) {
+		duplex := c.hasFullDuplex(info)
+		if duplex {
 			c.fullDuplexCount++
 		}
-		c.updatePeerConnectivityLocked(info.peerAddr, info.isInbound, true)
+		c.updatePeerConnectivityLocked(info.peerAddr, info.isInbound, duplex, true)
 	}
 	c.trackedConnCount = len(c.connections)
 }
@@ -1040,6 +1068,7 @@ func (c *ConnectionManager) addConnectionImplWithAdmission(
 		ipKey:        ipKey,
 		done:         make(chan struct{}),
 	}
+	info.registeredSeq = event.NextSequence()
 	if isNtC {
 		info.ntcBufferTracker = &ntcBufferTracker{
 			conn:         conn,
@@ -1372,6 +1401,21 @@ func (c *ConnectionManager) GetConnectionById(
 	return nil // nil indicates connection not found
 }
 
+// connectionRegisteredBefore returns the connection registered under connId if
+// it was registered before seq, and nil otherwise.
+func (c *ConnectionManager) connectionRegisteredBefore(
+	connId ouroboros.ConnectionId,
+	seq uint64,
+) *ouroboros.Connection {
+	c.connectionsMutex.Lock()
+	defer c.connectionsMutex.Unlock()
+	if info, exists := c.connections[connId]; exists &&
+		info.registeredSeq < seq {
+		return info.conn
+	}
+	return nil
+}
+
 // IsStaleClose reports whether e describes a connection that has already been
 // replaced by a live connection with the same ConnectionId. Such a close must
 // not tear down state belonging to the replacement. An event with no
@@ -1480,8 +1524,10 @@ func (c *ConnectionManager) IsInboundConnection(
 	return false
 }
 
-// HandleConnectionRecycleRequestedEvent closes a connection when
-// a recycle request event is received.
+// HandleConnectionRecycleRequestedEvent closes the connection that was
+// registered under the requested ConnectionId when the request was made. A
+// replacement registered since then, which has an equal id, stays open. The
+// event must come from event.NewEvent, or carry the Sequence of one that did.
 func (c *ConnectionManager) HandleConnectionRecycleRequestedEvent(
 	evt event.Event,
 ) {
@@ -1489,7 +1535,7 @@ func (c *ConnectionManager) HandleConnectionRecycleRequestedEvent(
 	if !ok {
 		return
 	}
-	conn := c.GetConnectionById(e.ConnectionId)
+	conn := c.connectionRegisteredBefore(e.ConnectionId, evt.Sequence)
 	if conn != nil {
 		c.config.Logger.Info(
 			"recycling connection on request",

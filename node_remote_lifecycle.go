@@ -165,8 +165,8 @@ func (n *Node) LifecycleStatus() *lifecyclev1alpha1.GetStatusResponse {
 	// A live restore or truncate replaces n.ledgerState while holding this
 	// lock, so a status poll omits the tip rather than race it or wait out
 	// the operation.
-	if n.liveLifecycleMu.TryLock() {
-		defer n.liveLifecycleMu.Unlock()
+	if n.liveLifecycleMu.TryRLock() {
+		defer n.liveLifecycleMu.RUnlock()
 		if n.ledgerState != nil {
 			tip := n.ledgerState.Tip()
 			if len(tip.Point.Hash) > 0 {

@@ -97,6 +97,21 @@ type manifestConfig struct {
 	indexerBackup *indexerBackupSource
 }
 
+// SnapshotFormatSCLS is Manifest.Format of an SCLS (CIP-0165) parity export.
+const SnapshotFormatSCLS = "scls"
+
+// SCLSFileName is the export file of an SCLS-format snapshot.
+const SCLSFileName = "utxo.scls"
+
+// ErrManifestUnsupportedFormat is returned for a manifest whose Format is
+// neither empty (native) nor a format this build knows.
+var ErrManifestUnsupportedFormat = errors.New(
+	"manifest declares an unsupported snapshot format",
+)
+
+// IsSCLS reports whether m describes an SCLS-format snapshot.
+func (m Manifest) IsSCLS() bool { return m.Format == SnapshotFormatSCLS }
+
 // UtxoSetBackuper is a live UTxO set that can stream a consistent copy of
 // itself.
 type UtxoSetBackuper interface {
@@ -445,6 +460,15 @@ type Manifest struct {
 	// snapshot of a node that has no LeiosDB, which then carries no such file.
 	LeiosBytes  int64  `json:"leiosBytes,omitempty"`
 	LeiosSHA256 string `json:"leiosSha256,omitempty"`
+
+	// Format names the snapshot representation. Empty is the native format;
+	// SnapshotFormatSCLS is a parity export of the live UTxO set that holds
+	// only SCLSFileName and can never be restored.
+	Format string `json:"format,omitempty"`
+
+	// SCLSBytes/SCLSSHA256 describe SCLSFileName in an SCLS-format snapshot.
+	SCLSBytes  int64  `json:"sclsBytes,omitempty"`
+	SCLSSHA256 string `json:"sclsSha256,omitempty"`
 
 	// Authentication is the hex HMAC-SHA256, under the operator trust key
 	// (WithManifestKey), of the manifest's JSON encoding with Checksum and
@@ -901,6 +925,11 @@ func ParseManifest(data []byte, opts ...ManifestOption) (Manifest, error) {
 			"manifest has format version %d, newest supported is %d",
 			m.FormatVersion,
 			ManifestFormatVersionIndexer,
+		)
+	}
+	if m.Format != "" && m.Format != SnapshotFormatSCLS {
+		return Manifest{}, fmt.Errorf(
+			"%w: %q", ErrManifestUnsupportedFormat, m.Format,
 		)
 	}
 	if err := m.validateIndexerPayload(); err != nil {

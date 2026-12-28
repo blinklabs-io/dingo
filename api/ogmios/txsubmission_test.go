@@ -15,6 +15,7 @@
 package ogmios
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -152,7 +153,7 @@ func call(
 		"id":      1,
 	})
 	require.NoError(t, err)
-	wire, _ := newSessionFactory(txs, nil, nil, nil)().dispatch(t.Context(), body)
+	wire, _ := newSessionFactory(txs, nil, nil, nil, nil)().dispatch(t.Context(), body)
 	var ret response
 	require.NoError(t, json.Unmarshal(wire, &ret))
 	return ret
@@ -216,22 +217,105 @@ func TestSubmitTransactionAcceptsTag24WrappedCbor(t *testing.T) {
 	assert.Equal(t, txCbor, pool.txBytes)
 }
 
-func TestSubmitTransactionRejectsInvalidParams(t *testing.T) {
+// The expected messages are official Ogmios v7.0.0's replies to the same
+// params. Ogmios decodes params before routing, so a rejection is an Invalid
+// Request naming no method.
+func TestTransactionParamsRejectedAsOgmiosDoes(t *testing.T) {
 	t.Parallel()
-	for name, params := range map[string]any{
-		"missing transaction": map[string]any{},
-		"non-hex cbor":        txParams("zz"),
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			pool := &stubMempool{}
-			got := call(t, &txSubmission{mempool: pool},
-				"submitTransaction", params)
-			require.NotNil(t, got.Error)
-			assert.Equal(t, -32602, got.Error.Code)
-			assert.Zero(t, pool.calls)
-		})
+	cases := []struct{ params, message string }{
+		{"", `field \"params\" not found`},
+		{`null`, "Error in $.params: parsing KeyMap failed, expected " +
+			"Object, but encountered Null"},
+		{`[1]`, "Error in $.params: parsing KeyMap failed, expected " +
+			"Object, but encountered Array"},
+		{`"x"`, "Error in $.params: parsing KeyMap failed, expected " +
+			"Object, but encountered String"},
+		{`{}`, `field \"transaction\" not found`},
+		{`{"transaction":null}`, `field \"transaction\" not found`},
+		{`{"transaction":"abc"}`, "parsing CBOR failed, expected Object, " +
+			"but encountered String"},
+		{`{"transaction":{}}`, `field \"cbor\" not found`},
+		{`{"transaction":{"cbor":7}}`, "parsing Transaction failed, " +
+			"expected String, but encountered Number"},
+		{`{"transaction":{"cbor":null}}`, "parsing Transaction failed, " +
+			"expected String, but encountered Null"},
+		{`{"transaction":{"cbor":"zz"}}`,
+			"failed to decode base16-encoded payload"},
+		{`{"transaction":{"cbor":"abc"}}`,
+			"failed to decode base16-encoded payload"},
 	}
+	for _, method := range []string{"submitTransaction", "evaluateTransaction"} {
+		for _, c := range cases {
+			pool := &stubMempool{}
+			got := dispatchRaw(t, &txSubmission{mempool: pool}, method, c.params)
+			require.JSONEq(t,
+				`{"jsonrpc":"2.0","error":{"code":-32600,"message":`+
+					`"Invalid request: `+c.message+`."},"id":1}`,
+				got, "%s %s", method, c.params)
+			assert.Zero(t, pool.calls)
+		}
+	}
+}
+
+func TestEvaluateTransactionRejectsANonArrayAdditionalUtxoAsOgmiosDoes(
+	t *testing.T,
+) {
+	t.Parallel()
+	got := dispatchRaw(t, &txSubmission{}, "evaluateTransaction",
+		`{"transaction":{"cbor":"00"},"additionalUtxo":"x"}`)
+	require.JSONEq(t,
+		`{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid `+
+			`request: parsing [] failed, expected Array, but encountered `+
+			`String."},"id":1}`,
+		got)
+}
+
+// Ogmios keeps its own messages for a malformed additionalUtxo entry; Dingo's
+// differ, but the reply has Ogmios's shape.
+func TestEvaluateTransactionRejectsAMalformedAdditionalUtxoEntryAsAnInvalidRequest(
+	t *testing.T,
+) {
+	t.Parallel()
+	got := dispatchRaw(t, &txSubmission{}, "evaluateTransaction",
+		`{"transaction":{"cbor":"00"},"additionalUtxo":[{}]}`)
+	var reply map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal([]byte(got), &reply))
+	require.NotContains(t, reply, "method")
+	require.Contains(t, string(reply["error"]), `"code":-32600`)
+	require.Contains(t, string(reply["error"]), "Invalid request: ")
+}
+
+// Ogmios reads empty CBOR as a transaction and fails to decode it in every
+// era, rather than as a malformed payload.
+func TestSubmitTransactionDecodesEmptyCBORAsOgmiosDoes(t *testing.T) {
+	t.Parallel()
+	for _, method := range []string{"submitTransaction", "evaluateTransaction"} {
+		pool := &stubMempool{}
+		got := call(t, &txSubmission{mempool: pool}, method, txParams(""))
+		require.NotNil(t, got.Error, method)
+		assert.Equal(t, -32602, got.Error.Code, method)
+		assert.Contains(t, got.Error.Message,
+			"It looks like the given transaction wasn't well-formed", method)
+		var perEra map[string]string
+		require.NoError(t, json.Unmarshal(got.Error.Data, &perEra), method)
+		assert.ElementsMatch(t,
+			[]string{"conway", "babbage", "alonzo", "dijkstra"},
+			keys(perEra), method)
+		assert.Zero(t, pool.calls, method)
+	}
+}
+
+// dispatchRaw sends params verbatim, or no params field when params is empty,
+// and returns the wire reply.
+func dispatchRaw(t *testing.T, txs *txSubmission, method, params string) string {
+	t.Helper()
+	body := `{"jsonrpc":"2.0","method":"` + method + `","id":1`
+	if params != "" {
+		body += `,"params":` + params
+	}
+	wire, _ := newSessionFactory(txs, nil, nil, nil, nil)().
+		dispatch(t.Context(), []byte(body+"}"))
+	return string(wire)
 }
 
 func TestSubmitTransactionReportsDeserialisationFailurePerEra(t *testing.T) {
@@ -939,7 +1023,7 @@ func TestCancelledRequestStopsAdmissionAndEvaluation(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan []byte, 1)
 		go func() {
-			wire, _ := newSessionFactory(txs, nil, nil, nil)().dispatch(ctx, body)
+			wire, _ := newSessionFactory(txs, nil, nil, nil, nil)().dispatch(ctx, body)
 			done <- wire
 		}()
 		var nodeCtx context.Context
@@ -1153,4 +1237,79 @@ func mustHex(t *testing.T, s string) []byte {
 	ret, err := hex.DecodeString(s)
 	require.NoError(t, err)
 	return ret
+}
+
+// sizeCheckingMempool applies a MaxTxSize to submitted bytes as the node's
+// mempool does, recording the bytes it measured.
+type sizeCheckingMempool struct {
+	stubMempool
+	maxSize uint
+	checked [][]byte
+}
+
+func (m *sizeCheckingMempool) CheckSubmittedTxSize(txBytes []byte) error {
+	m.checked = append(m.checked, txBytes)
+	if uint(len(txBytes)) <= m.maxSize {
+		return nil
+	}
+	return fmt.Errorf("validate transaction: %w", shelley.MaxTxSizeUtxoError{
+		TxSize:    uint(len(txBytes)),
+		MaxTxSize: m.maxSize,
+	})
+}
+
+func TestSubmitTransactionRefusesAnOversizedTransactionBeforeDecoding(
+	t *testing.T,
+) {
+	t.Parallel()
+	// Bytes no era decoder accepts: a decode would answer -32602, so the
+	// size refusal shows the size was checked first.
+	oversized := hex.EncodeToString(bytes.Repeat([]byte{0xff}, 200))
+	pool := &sizeCheckingMempool{maxSize: 100}
+	got := call(t, &txSubmission{mempool: pool}, "submitTransaction",
+		txParams(oversized))
+
+	require.NotNil(t, got.Error)
+	assert.Equal(t, 3119, got.Error.Code)
+	assert.JSONEq(t,
+		`{"measuredTransactionSize":{"bytes":200},"maximumTransactionSize":{"bytes":100}}`,
+		string(got.Error.Data))
+	assert.Zero(t, pool.calls, "an oversized transaction reached the mempool")
+}
+
+func TestSubmitTransactionMeasuresTheTransactionInsideTag24(t *testing.T) {
+	t.Parallel()
+	txCbor, err := hex.DecodeString(testTxHex)
+	require.NoError(t, err)
+	wrapped := append([]byte{
+		0xd8, 0x18, 0x59, byte(len(txCbor) >> 8), byte(len(txCbor)),
+	}, txCbor...)
+	// The limit admits the transaction but not its wrapper, which the
+	// ledger never sees.
+	pool := &sizeCheckingMempool{maxSize: uint(len(txCbor))}
+	got := call(t, &txSubmission{mempool: pool}, "submitTransaction",
+		txParams(hex.EncodeToString(wrapped)))
+
+	require.Nil(t, got.Error)
+	assert.Equal(t, [][]byte{txCbor}, pool.checked)
+	assert.Equal(t, 1, pool.calls)
+	assert.Equal(t, txCbor, pool.txBytes)
+}
+
+func TestSubmitTransactionOpensOnlyOneTag24Wrapper(t *testing.T) {
+	t.Parallel()
+	txCbor, err := hex.DecodeString(testTxHex)
+	require.NoError(t, err)
+	wrap := func(inner []byte) []byte {
+		return append([]byte{
+			0xd8, 0x18, 0x59, byte(len(inner) >> 8), byte(len(inner)),
+		}, inner...)
+	}
+	pool := &sizeCheckingMempool{maxSize: 1 << 16}
+	got := call(t, &txSubmission{mempool: pool}, "submitTransaction",
+		txParams(hex.EncodeToString(wrap(wrap(txCbor)))))
+
+	require.NotNil(t, got.Error)
+	assert.Equal(t, -32602, got.Error.Code)
+	assert.Zero(t, pool.calls)
 }

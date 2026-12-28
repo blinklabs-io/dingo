@@ -40,8 +40,8 @@ func (m *Manager) verifyIncrementalDistribution(
 	evt event.EpochTransitionEvent,
 	got *StakeDistribution,
 ) (*StakeDistribution, error) {
-	want, err := NewCalculator(m.db, m.logger).calculateStakeDistributionInTxn(
-		ctx, txn, evt.SnapshotSlot, evt.BoundarySlot, m.expiryEpoch(evt.NewEpoch),
+	want, err := NewCalculator(m.db, m.logger).calculateStakeDistributionForEraInTxn(
+		ctx, txn, evt.SnapshotSlot, evt.BoundarySlot, m.expiryEpoch(evt.NewEpoch), evt.IncomingEraID,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("check incremental stake capture: %w", err)

@@ -16,11 +16,14 @@
 package sqlstore
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -638,6 +641,24 @@ func (s *Store) saveRewardStakeInputRows(
 		latestIndex[key] = len(uniqueParams)
 		uniqueParams = append(uniqueParams, value)
 	}
+	// The credential-leading index takes one leaf walk instead of a random
+	// leaf per row when rows arrive in its key order. IDs are read back by
+	// key, so the order does not reach the caller.
+	slices.SortStableFunc(
+		uniqueParams,
+		func(a, b sqlitequery.SaveRewardStakeInputParams) int {
+			if c := cmp.Compare(a.CredentialTag, b.CredentialTag); c != 0 {
+				return c
+			}
+			if c := bytes.Compare(a.StakingKey, b.StakingKey); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(a.Epoch, b.Epoch); c != 0 {
+				return c
+			}
+			return bytes.Compare(a.PoolKeyHash, b.PoolKeyHash)
+		},
+	)
 	resolvedIDs := make(map[rewardStakeInputKey]uint, len(uniqueParams))
 	if err := s.saveRewardStakeInputChunks(
 		ctx, db, uniqueParams, resolvedIDs,
@@ -978,10 +999,14 @@ func (s *Store) DeleteRewardOutputsForEpoch(
 	return nil
 }
 
+// rewardOutputKeyOrder names the natural key of reward_account_output after its
+// epoch, in primary-key order.
+const rewardOutputKeyOrder = "pool_key_hash, credential_tag, staking_key, reward_type"
+
 // DeleteRewardAccountOutputBatchForEpoch deletes at most limit account output
-// rows of epoch by primary key, in the caller's transaction. A caller that
-// commits between batches bounds the rows, and the index entries they carry,
-// that one write transaction holds the writer for.
+// rows of epoch, in the caller's transaction, walking them in primary-key
+// order. A caller that commits between batches bounds the rows, and the index
+// entries they carry, that one write transaction holds the writer for.
 func (s *Store) DeleteRewardAccountOutputBatchForEpoch(
 	epoch uint64,
 	limit int,
@@ -998,21 +1023,56 @@ func (s *Store) DeleteRewardAccountOutputBatchForEpoch(
 	err = s.withWriteTransaction(
 		txn,
 		func(db queryer, ctx context.Context) error {
-			// Any rows of the epoch will do, so the batch reads them in index
-			// order of epoch rather than by id, which would walk the ids of
-			// other epochs below the epoch's own on every batch.
-			ids, err := s.selectRewardAccountOutputIDsForEpoch(
-				ctx, db, sqlEpoch, limit,
+			table := "reward_account_output"
+			if s.dialect.Name() == "sqlite" {
+				table += rewardOutputByPrimaryKey
+			}
+			// The limit-th row of the epoch in key order bounds the batch.
+			// With fewer rows left the whole epoch goes.
+			var (
+				pool, staking []byte
+				tag           int64
+				rewardType    string
 			)
+			err := db.QueryRowContext(
+				ctx,
+				s.dialect.Rebind(
+					"SELECT "+rewardOutputKeyOrder+" FROM "+table+
+						" WHERE epoch = ? ORDER BY "+rewardOutputKeyOrder+
+						" LIMIT 1 OFFSET ?",
+				),
+				sqlEpoch, limit-1,
+			).Scan(&pool, &tag, &staking, &rewardType)
+			var result sql.Result
+			switch {
+			case errors.Is(err, sql.ErrNoRows):
+				result, err = db.ExecContext(
+					ctx,
+					s.dialect.Rebind(
+						"DELETE FROM "+table+" WHERE epoch = ?",
+					),
+					sqlEpoch,
+				)
+			case err != nil:
+				return err
+			default:
+				result, err = db.ExecContext(
+					ctx,
+					s.dialect.Rebind(
+						"DELETE FROM "+table+" WHERE epoch = ? AND ("+
+							rewardOutputKeyOrder+") <= (?, ?, ?, ?)",
+					),
+					sqlEpoch, pool, tag, staking, rewardType,
+				)
+			}
 			if err != nil {
 				return err
 			}
-			if err := s.deleteRewardRowsByID(
-				ctx, db, "reward_account_output", ids,
-			); err != nil {
+			n, err := result.RowsAffected()
+			if err != nil {
 				return err
 			}
-			deleted = len(ids)
+			deleted = int(n)
 			return nil
 		},
 	)
@@ -1020,35 +1080,6 @@ func (s *Store) DeleteRewardAccountOutputBatchForEpoch(
 		return 0, fmt.Errorf("delete reward account output batch: %w", err)
 	}
 	return deleted, nil
-}
-
-func (s *Store) selectRewardAccountOutputIDsForEpoch(
-	ctx context.Context,
-	db queryer,
-	epoch int64,
-	limit int,
-) ([]int64, error) {
-	rows, err := db.QueryContext(
-		ctx,
-		s.dialect.Rebind(
-			`SELECT id FROM reward_account_output WHERE epoch = ? LIMIT ?`,
-		),
-		epoch,
-		limit,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	ids := make([]int64, 0, limit)
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	return ids, rows.Err()
 }
 
 func (s *Store) SaveRewardPoolOutputs(
@@ -1130,7 +1161,7 @@ func (s *Store) SaveRewardAccountOutputs(
 	// PostgreSQL rejects a multi-row upsert when two input rows target the
 	// same unique key. Row-at-a-time behavior historically accepted that shape
 	// (the last row won), so collapse duplicates while retaining the latest
-	// value and restore the resulting ID onto every original model below.
+	// value.
 	uniqueParams := make(
 		[]sqlitequery.SaveRewardAccountOutputParams,
 		0,
@@ -1152,7 +1183,11 @@ func (s *Store) SaveRewardAccountOutputs(
 		latestIndex[key] = len(uniqueParams)
 		uniqueParams = append(uniqueParams, value)
 	}
-	resolvedIDs := make(map[rewardAccountOutputKey]uint, len(uniqueParams))
+	// reward_account_output_credential_epoch and the partial _unfolded index
+	// lead with the credential; the full one holds every earlier epoch.
+	// Inserting in their key order walks their leaf pages once instead of
+	// seeking one random page per row.
+	slices.SortStableFunc(uniqueParams, compareRewardAccountOutputParams)
 	err := s.withWriteTransaction(
 		txn,
 		func(db queryer, ctx context.Context) error {
@@ -1162,19 +1197,12 @@ func (s *Store) SaveRewardAccountOutputs(
 			chunkSize := min(1000, max(1, s.dialect.ParameterLimit()/10))
 			for start := 0; start < len(uniqueParams); start += chunkSize {
 				end := min(start+chunkSize, len(uniqueParams))
-				ids, err := s.saveRewardAccountOutputChunk(
+				if err := s.saveRewardAccountOutputChunk(
 					ctx,
 					db,
 					uniqueParams[start:end],
-				)
-				if err != nil {
+				); err != nil {
 					return err
-				}
-				for index, id := range ids {
-					value := uniqueParams[start+index]
-					resolvedIDs[rewardAccountOutputKey{value.Epoch, value.CredentialTag, string(value.StakingKey), string(value.PoolKeyHash), value.RewardType}] = uint(
-						id,
-					)
 				}
 			}
 			// Outputs are normally saved before their round is credited.
@@ -1200,17 +1228,21 @@ func (s *Store) SaveRewardAccountOutputs(
 	if err != nil {
 		return fmt.Errorf("save reward account outputs: %w", err)
 	}
-	for index, value := range params {
-		id, ok := resolvedIDs[rewardAccountOutputKey{value.Epoch, value.CredentialTag, string(value.StakingKey), string(value.PoolKeyHash), value.RewardType}]
-		if !ok {
-			return fmt.Errorf(
-				"save reward account outputs: missing ID at index %d",
-				index,
-			)
-		}
-		outputs[index].ID = id
-	}
 	return nil
+}
+
+// compareRewardAccountOutputParams orders by the key of
+// idx_reward_account_output_credential_epoch.
+func compareRewardAccountOutputParams(
+	a, b sqlitequery.SaveRewardAccountOutputParams,
+) int {
+	return cmp.Or(
+		cmp.Compare(a.CredentialTag, b.CredentialTag),
+		bytes.Compare(a.StakingKey, b.StakingKey),
+		cmp.Compare(a.Epoch, b.Epoch),
+		bytes.Compare(a.PoolKeyHash, b.PoolKeyHash),
+		cmp.Compare(a.RewardType, b.RewardType),
+	)
 }
 
 type rewardAccountOutputKey struct {
@@ -1227,7 +1259,7 @@ func (s *Store) saveRewardAccountOutputChunk(
 	ctx context.Context,
 	db queryer,
 	params []sqlitequery.SaveRewardAccountOutputParams,
-) ([]int64, error) {
+) error {
 	refs := make([]models.StakeCredentialRef, len(params))
 	for i, p := range params {
 		refs[i] = models.NewStakeCredentialRef(
@@ -1235,23 +1267,19 @@ func (s *Store) saveRewardAccountOutputChunk(
 			p.StakingKey,
 		) //nolint:gosec // stored from uint8
 	}
-	var ids []int64
-	err := s.drepPower().
+	return s.drepPower().
 		trackDRepPending(ctx, db, refs, func(ctx context.Context) error {
-			var err error
-			ids, err = s.insertRewardAccountOutputChunk(ctx, db, params)
-			return err
+			return s.insertRewardAccountOutputChunk(ctx, db, params)
 		})
-	return ids, err
 }
 
 func (s *Store) insertRewardAccountOutputChunk(
 	ctx context.Context,
 	db queryer,
 	params []sqlitequery.SaveRewardAccountOutputParams,
-) ([]int64, error) {
+) error {
 	if len(params) == 0 {
-		return nil, nil
+		return nil
 	}
 	const columns = "staking_key, pool_key_hash, reward_type, epoch, credential_tag, amount, spendable, guarded, captured_slot, boundary_slot"
 	values := make([]string, len(params))
@@ -1278,106 +1306,68 @@ ON CONFLICT (epoch, credential_tag, staking_key, pool_key_hash, reward_type)
 DO UPDATE SET amount = excluded.amount, spendable = excluded.spendable,
 guarded = excluded.guarded, captured_slot = excluded.captured_slot,
 boundary_slot = excluded.boundary_slot`
-	var rows *sql.Rows
-	var err error
-	if s.dialect.SupportsReturning() {
-		// Return natural keys too: SQLite does not promise RETURNING row order.
-		rows, err = db.QueryContext(ctx, s.dialect.Rebind(query+`
-RETURNING id, epoch, credential_tag, staking_key, pool_key_hash, reward_type`), args...)
-		if err != nil {
-			return nil, fmt.Errorf("insert reward account output batch: %w", err)
-		}
-	} else {
-		if _, err := db.ExecContext(ctx, query, args...); err != nil {
-			return nil, fmt.Errorf("insert reward account output batch: %w", err)
-		}
+	if _, err := db.ExecContext(ctx, s.dialect.Rebind(query), args...); err != nil {
+		return fmt.Errorf("insert reward account output batch: %w", err)
+	}
+	return s.recordRewardOutputSlots(ctx, db, params)
+}
 
-		// Multi-row upserts do not expose all generated IDs portably. Resolve them
-		// by their natural key in one bounded query and assign IDs only after the
-		// write succeeds.
-		//
-		// Looked up via a join against a derived table of literal
-		// (epoch, credential_tag, staking_key, pool_key_hash, reward_type) rows,
-		// not an OR-chain of five-way equality predicates -- the same
-		// GetAccountsByCredential planner limitation applies here:
-		// idx_reward_account_output_epoch_pool_cred_type exists on exactly these
-		// five columns, but a long OR-chain over it is not reliably compiled into
-		// per-term index seeks, and this runs on every epoch boundary for every
-		// account earning a reward.
-		rowSelectTemplate := "SELECT ? AS epoch, ? AS credential_tag, ? AS staking_key, ? AS pool_key_hash, ? AS reward_type"
-		if s.dialect.Name() == "mysql" {
-			// See saveRewardStakeInputChunk: an uncast parameter takes the
-			// connection character set and loses hash bytes above 0x7f.
-			rowSelectTemplate = "SELECT ? AS epoch, ? AS credential_tag, CAST(? AS BINARY) AS staking_key, CAST(? AS BINARY) AS pool_key_hash, ? AS reward_type"
-		}
-		rowSelects := make([]string, len(params))
-		lookupArgs := make([]any, 0, len(params)*5)
-		for index, value := range params {
-			rowSelects[index] = rowSelectTemplate
-			lookupArgs = append(
-				lookupArgs,
-				value.Epoch,
-				value.CredentialTag,
-				value.StakingKey,
-				value.PoolKeyHash,
-				value.RewardType,
-			)
-		}
-		lookupQuery := s.dialect.Rebind(
-			`SELECT o.id, o.epoch, o.credential_tag, o.staking_key, o.pool_key_hash, o.reward_type
-	FROM reward_account_output o JOIN (` + strings.Join(
-				rowSelects,
-				" UNION ALL ",
-			) + `) v
-	ON o.epoch = v.epoch AND o.credential_tag = v.credential_tag AND
-	   o.staking_key = v.staking_key AND o.pool_key_hash = v.pool_key_hash AND
-	   o.reward_type = v.reward_type`,
-		)
-		rows, err = db.QueryContext(ctx, lookupQuery, lookupArgs...)
-		if err != nil {
-			return nil, fmt.Errorf(
-				"lookup reward account output batch IDs: %w",
-				err,
-			)
+// recordRewardOutputSlots records each (captured slot, epoch) of params in
+// reward_account_output_slot, where a rollback looks up the epochs to visit.
+func (s *Store) recordRewardOutputSlots(
+	ctx context.Context,
+	db queryer,
+	params []sqlitequery.SaveRewardAccountOutputParams,
+) error {
+	type pair struct{ capturedSlot, epoch int64 }
+	seen := make(map[pair]bool)
+	var args []any
+	for _, value := range params {
+		key := pair{value.CapturedSlot, value.Epoch}
+		if !seen[key] {
+			seen[key] = true
+			args = append(args, key.capturedSlot, key.epoch)
 		}
 	}
-	defer rows.Close()
-	ids := make(map[rewardAccountOutputKey]int64, len(params))
-	for rows.Next() {
-		var id, epoch, credentialTag int64
-		var stakingKey, poolKeyHash []byte
-		var rewardType string
-		if err := rows.Scan(&id, &epoch, &credentialTag, &stakingKey, &poolKeyHash, &rewardType); err != nil {
-			_ = rows.Close()
-			return nil, fmt.Errorf(
-				"scan reward account output batch IDs: %w",
-				err,
-			)
-		}
-		ids[rewardAccountOutputKey{epoch, credentialTag, string(stakingKey), string(poolKeyHash), rewardType}] = id
+	insert := "INSERT INTO"
+	suffix := " ON CONFLICT DO NOTHING"
+	if s.dialect.Name() == "mysql" {
+		insert, suffix = "INSERT IGNORE INTO", ""
 	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return nil, fmt.Errorf(
-			"iterate reward account output batch IDs: %w",
-			err,
-		)
+	query := insert + " reward_account_output_slot (captured_slot, epoch) VALUES " +
+		strings.TrimSuffix(strings.Repeat("(?, ?),", len(seen)), ",") + suffix
+	if _, err := db.ExecContext(ctx, s.dialect.Rebind(query), args...); err != nil {
+		return fmt.Errorf("record reward output slots: %w", err)
 	}
-	if err := rows.Close(); err != nil {
-		return nil, fmt.Errorf("close reward account output batch IDs: %w", err)
+	return nil
+}
+
+// rewardOutputsAfterSlot selects the outputs captured after a slot, bound
+// twice. It names their epochs first, so the primary key serves it.
+const rewardOutputsAfterSlot = `captured_slot > ?
+  AND epoch IN (
+      SELECT epoch FROM reward_account_output_slot WHERE captured_slot > ?
+  )`
+
+// deleteRewardAccountOutputsAfterSlot deletes the outputs captured after slot.
+func (s *Store) deleteRewardAccountOutputsAfterSlot(
+	ctx context.Context,
+	db queryer,
+	slot int64,
+) error {
+	table := "reward_account_output"
+	if s.dialect.Name() == "sqlite" {
+		table += rewardOutputByPrimaryKey
 	}
-	result := make([]int64, len(params))
-	for index, value := range params {
-		id, ok := ids[rewardAccountOutputKey{value.Epoch, value.CredentialTag, string(value.StakingKey), string(value.PoolKeyHash), value.RewardType}]
-		if !ok {
-			return nil, fmt.Errorf(
-				"reward account output batch missing key at index %d",
-				index,
-			)
-		}
-		result[index] = id
+	if _, err := db.ExecContext(ctx, s.dialect.Rebind(
+		"DELETE FROM "+table+" WHERE "+rewardOutputsAfterSlot,
+	), slot, slot); err != nil {
+		return err
 	}
-	return result, nil
+	_, err := db.ExecContext(ctx, s.dialect.Rebind(
+		"DELETE FROM reward_account_output_slot WHERE captured_slot > ?",
+	), slot)
+	return err
 }
 
 func (s *Store) GetRewardAccountOutputs(
@@ -1424,14 +1414,14 @@ WHERE credential_tag = ? AND staking_key = ?
   AND spendable AND NOT guarded` + rewardHistorySQLTail
 
 const rewardHistorySQLHead = `
-SELECT staking_key, pool_key_hash, reward_type, id, epoch, credential_tag,
+SELECT staking_key, pool_key_hash, reward_type, epoch, credential_tag,
        amount, spendable, guarded, captured_slot, boundary_slot
 FROM reward_account_output`
 
 const rewardHistorySQLTail = `
 UNION ALL
 SELECT d.staking_key, d.tx_hash, '` + models.RewardTypePoolDepositRefund + `',
-       0, e.epoch_id, d.credential_tag, d.amount, d.post_snapshot,
+       e.epoch_id, d.credential_tag, d.amount, d.post_snapshot,
        d.withdrawal, d.added_slot, d.added_slot
 FROM account_reward_delta d
 JOIN epoch e ON e.start_slot = d.added_slot
@@ -1520,7 +1510,7 @@ func (s *Store) GetRewardAccountOutputsByCredential(
 	}
 	history, extra := rewardHistoryQuery(resetting)
 	query := `
-SELECT staking_key, pool_key_hash, reward_type, id, epoch, credential_tag,
+SELECT staking_key, pool_key_hash, reward_type, epoch, credential_tag,
        amount, spendable, guarded, captured_slot, boundary_slot
 FROM (` + history + `) h`
 	// A refund row's epoch is already the earned epoch, a calculated row's
@@ -1556,7 +1546,6 @@ ORDER BY epoch + CASE WHEN reward_type = '` + models.RewardTypePoolDepositRefund
 		var (
 			output       models.RewardAccountOutput
 			amount       string
-			id           int64
 			epoch        int64
 			sqlTag       int64
 			capturedSlot int64
@@ -1566,7 +1555,6 @@ ORDER BY epoch + CASE WHEN reward_type = '` + models.RewardTypePoolDepositRefund
 			&output.StakingKey,
 			&output.PoolKeyHash,
 			&output.RewardType,
-			&id,
 			&epoch,
 			&sqlTag,
 			&amount,
@@ -1581,7 +1569,6 @@ ORDER BY epoch + CASE WHEN reward_type = '` + models.RewardTypePoolDepositRefund
 		if err != nil {
 			return nil, err
 		}
-		output.ID = uint(id)
 		output.Epoch = uint64(epoch)
 		output.CredentialTag = uint8(sqlTag)
 		output.Amount = types.Uint64(value)
@@ -1726,8 +1713,8 @@ func (s *Store) DeleteRewardStateAfterSlot(
 			if err != nil {
 				return err
 			}
-			if err := q.DeleteRewardAccountOutputsAfterSlot(
-				ctx, sqlSlot,
+			if err := s.deleteRewardAccountOutputsAfterSlot(
+				ctx, db, sqlSlot,
 			); err != nil {
 				return err
 			}
@@ -1881,12 +1868,22 @@ func (s *Store) DeleteRewardStateBeforeEpoch(
 	}); err != nil {
 		return fmt.Errorf("list pruned reward output epochs: %w", err)
 	}
+	var after *rewardAccountOutputKey
 	if err := s.pruneRewardRowsBeforeEpoch(
 		ctx,
 		"reward_account_output",
 		rewardAccountOutputPrunePredicate,
 		epoch,
 		txn,
+		func(
+			ctx context.Context, db queryer, epoch int64, limit int,
+		) (int, error) {
+			deleted, next, err := s.pruneRewardAccountOutputBatch(
+				ctx, db, after, epoch, limit,
+			)
+			after = next
+			return deleted, err
+		},
 	); err != nil {
 		return fmt.Errorf("delete reward account outputs before epoch: %w", err)
 	}
@@ -1909,12 +1906,33 @@ func (s *Store) DeleteRewardStakeInputBeforeEpoch(
 	epoch uint64,
 	txn types.Txn,
 ) error {
+	var afterID int64
 	if err := s.pruneRewardRowsBeforeEpoch(
 		ctx,
 		"reward_stake_input",
 		rewardStakeInputPrunePredicate,
 		epoch,
 		txn,
+		func(
+			ctx context.Context, db queryer, epoch int64, limit int,
+		) (int, error) {
+			ids, err := s.selectRewardRowIDs(
+				ctx, db, "reward_stake_input",
+				rewardStakeInputPrunePredicate, afterID, epoch, limit,
+			)
+			if err != nil {
+				return 0, err
+			}
+			if err := s.deleteRewardRowsByID(
+				ctx, db, "reward_stake_input", ids,
+			); err != nil {
+				return 0, err
+			}
+			if len(ids) > 0 {
+				afterID = ids[len(ids)-1]
+			}
+			return len(ids), nil
+		},
 	); err != nil {
 		return fmt.Errorf("delete reward stake input before epoch: %w", err)
 	}
@@ -1936,12 +1954,13 @@ func (s *Store) DeleteRewardStakeInputBeforeEpoch(
 
 // pruneRewardRowsBeforeEpoch removes the rows of table that predicate (with
 // a single epoch placeholder) selects. Inside a caller's txn it is one
-// DELETE; on its own it deletes by primary key in batches sized by
+// DELETE; on its own it calls batch with sizes from
 // nextRewardStatePruneBatchRows, one write transaction each, until a batch
-// comes back short. Selecting the keys first and deleting by key is the one
-// shape of a bounded delete that SQLite, PostgreSQL and MySQL all accept.
+// comes back short. batch removes up to limit selected rows and reports how
+// many; selecting keys first and then deleting by key is the one shape of a
+// bounded delete that SQLite, PostgreSQL and MySQL all accept.
 //
-// The key select walks the table in primary-key order from the last key the
+// Each batch walks the table in primary-key order from the last key the
 // previous batch removed, so the whole prune is a single forward pass: a
 // select that restarted from the beginning would re-read every surviving row
 // below the cutoff on every batch, which on mainnet is millions of credited
@@ -1952,6 +1971,9 @@ func (s *Store) pruneRewardRowsBeforeEpoch(
 	predicate string,
 	epoch uint64,
 	txn types.Txn,
+	batch func(
+		ctx context.Context, db queryer, epoch int64, limit int,
+	) (int, error),
 ) error {
 	sqlEpoch, err := checkedInt64(epoch)
 	if err != nil {
@@ -1977,7 +1999,6 @@ func (s *Store) pruneRewardRowsBeforeEpoch(
 		return err
 	}
 	rows := s.rewardStatePruneBatchRows(table)
-	var afterID int64
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1993,23 +2014,14 @@ func (s *Store) pruneRewardRowsBeforeEpoch(
 			ctx:   ctx,
 		}
 		db := s.instrumentedQueryer(sqlTransaction)
-		ids, err := s.selectRewardRowIDs(
-			ctx, db, table, predicate, afterID, sqlEpoch, rows,
-		)
+		deleted, err := batch(ctx, db, sqlEpoch, rows)
 		if err != nil {
-			return errors.Join(err, state.Rollback())
-		}
-		if err := s.deleteRewardRowsByID(ctx, db, table, ids); err != nil {
 			return errors.Join(err, state.Rollback())
 		}
 		if err := state.Commit(); err != nil {
 			return err
 		}
 		hold := time.Since(started)
-		deleted := len(ids)
-		if deleted > 0 {
-			afterID = ids[deleted-1]
-		}
 		requested := rows
 		// A short batch ends the prune and its hold reflects fewer rows than
 		// were asked for, so only a full batch measures the size.
@@ -2023,6 +2035,89 @@ func (s *Store) pruneRewardRowsBeforeEpoch(
 			return nil
 		}
 	}
+}
+
+// pruneRewardAccountOutputBatch removes up to limit prunable outputs that
+// follow after in natural-key order, and returns how many it removed with the
+// key the next batch starts from. The rows are a key range: the select finds
+// its last key and the delete repeats the predicate over the range.
+func (s *Store) pruneRewardAccountOutputBatch(
+	ctx context.Context,
+	db queryer,
+	after *rewardAccountOutputKey,
+	epoch int64,
+	limit int,
+) (int, *rewardAccountOutputKey, error) {
+	table := "reward_account_output"
+	if s.dialect.Name() == "sqlite" {
+		table += rewardOutputByPrimaryKey
+	}
+	where := rewardAccountOutputPrunePredicate
+	args := []any{epoch}
+	if after != nil {
+		clause, clauseArgs := s.rewardOutputKeyBound(">", after)
+		where += " AND " + clause
+		args = append(args, clauseArgs...)
+	}
+	var upper rewardAccountOutputKey
+	var poolKeyHash, stakingKey []byte
+	err := db.QueryRowContext(ctx, s.dialect.Rebind(`
+SELECT epoch, pool_key_hash, credential_tag, staking_key, reward_type
+FROM `+table+`
+WHERE `+where+`
+ORDER BY epoch, pool_key_hash, credential_tag, staking_key, reward_type
+LIMIT 1 OFFSET ?`), append(args, limit-1)...).Scan(
+		&upper.epoch, &poolKeyHash, &upper.credentialTag, &stakingKey,
+		&upper.rewardType,
+	)
+	bounded := err == nil
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, after, err
+	}
+	next := after
+	if bounded {
+		upper.poolKeyHash = string(poolKeyHash)
+		upper.stakingKey = string(stakingKey)
+		clause, clauseArgs := s.rewardOutputKeyBound("<=", &upper)
+		where += " AND " + clause
+		args = append(args, clauseArgs...)
+		next = &upper
+	}
+	result, err := db.ExecContext(ctx, s.dialect.Rebind(
+		`DELETE FROM `+table+` WHERE `+where), args...)
+	if err != nil {
+		return 0, after, err
+	}
+	deleted, err := result.RowsAffected()
+	if err != nil {
+		return 0, after, err
+	}
+	return int(deleted), next, nil
+}
+
+// rewardOutputKeyBound is the condition that a row's natural key compares to
+// key by op, ">" or "<=". MySQL does not turn a row-value comparison into an
+// index range, so it gets the expanded form behind a range on the epoch.
+func (s *Store) rewardOutputKeyBound(
+	op string,
+	key *rewardAccountOutputKey,
+) (string, []any) {
+	pool, staking := []byte(key.poolKeyHash), []byte(key.stakingKey)
+	if s.dialect.Name() != "mysql" {
+		return "(epoch, pool_key_hash, credential_tag, staking_key, " +
+				"reward_type) " + op + " (?, ?, ?, ?, ?)",
+			[]any{key.epoch, pool, key.credentialTag, staking, key.rewardType}
+	}
+	strict := op[:1]
+	return "epoch " + strict + "= ? AND (epoch " + strict + " ? OR " +
+			"pool_key_hash " + strict + " ? OR (pool_key_hash = ? AND " +
+			"(credential_tag " + strict + " ? OR (credential_tag = ? AND " +
+			"(staking_key " + strict + " ? OR (staking_key = ? AND " +
+			"reward_type " + op + " ?))))))",
+		[]any{
+			key.epoch, key.epoch, pool, pool, key.credentialTag,
+			key.credentialTag, staking, staking, key.rewardType,
+		}
 }
 
 func (s *Store) selectRewardRowIDs(
@@ -2468,7 +2563,6 @@ func rewardAccountOutputFromSQLite(
 		StakingKey:    row.StakingKey,
 		PoolKeyHash:   row.PoolKeyHash,
 		RewardType:    row.RewardType,
-		ID:            uint(row.ID),
 		Epoch:         uint64(row.Epoch),
 		CredentialTag: uint8(row.CredentialTag),
 		Amount:        types.Uint64(amount),

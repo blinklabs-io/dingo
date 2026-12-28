@@ -807,6 +807,37 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		{
+			name: "bark tls cert without key",
+			modify: func(c *Config) {
+				c.BarkTlsCertFilePath = "/certs/bark.crt"
+			},
+			wantErr: "barkTlsCertFilePath and barkTlsKeyFilePath must both be set",
+		},
+		{
+			name: "bark tls key without cert",
+			modify: func(c *Config) {
+				c.BarkTlsKeyFilePath = "/certs/bark.key"
+			},
+			wantErr: "barkTlsCertFilePath and barkTlsKeyFilePath must both be set",
+		},
+		{
+			// The shared pair does not complete a half-set Bark pair.
+			name: "bark tls cert without key beside a shared pair",
+			modify: func(c *Config) {
+				c.TlsCertFilePath = "/certs/tls.crt"
+				c.TlsKeyFilePath = "/certs/tls.key"
+				c.BarkTlsCertFilePath = "/certs/bark.crt"
+			},
+			wantErr: "barkTlsCertFilePath and barkTlsKeyFilePath must both be set",
+		},
+		{
+			name: "bark tls cert and key together",
+			modify: func(c *Config) {
+				c.BarkTlsCertFilePath = "/certs/bark.crt"
+				c.BarkTlsKeyFilePath = "/certs/bark.key"
+			},
+		},
+		{
 			name:    "negative mempool capacity",
 			modify:  func(c *Config) { setMempoolSetting(c, "capacity", -1) },
 			wantErr: "invalid plugins.mempool.config.capacity",
@@ -1903,6 +1934,42 @@ func TestValidateDatabaseLifecycleSnapshotMaxCommitPause(t *testing.T) {
 	cfg = validTestConfig()
 	cfg.DatabaseLifecycle.SnapshotMaxCommitPause = time.Minute
 	assert.NoError(t, cfg.validate(cfg.RunMode, minUnprivilegedPort))
+}
+
+// An interrupted live restore swap leaves the old database at
+// <databasePath>.pre-restore and no databasePath, and recovery rolls back only
+// while databasePath is absent. Validation runs before recovery, so it must
+// not create a snapshotDir inside databasePath while that backup exists.
+func TestValidateSnapshotDirInsideDatabasePathWaitsForSwapRecovery(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	for name, interrupted := range map[string]bool{
+		"no interrupted swap creates the directory":   false,
+		"interrupted swap leaves databasePath absent": true,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			dbPath := filepath.Join(root, "db")
+			if interrupted {
+				require.NoError(t, os.Mkdir(dbPath+".pre-restore", 0o700))
+			}
+			cfg := validTestConfig()
+			cfg.DatabasePath = dbPath
+			cfg.DatabaseLifecycle.SnapshotEnabled = true
+			cfg.DatabaseLifecycle.SnapshotDir = filepath.Join(dbPath, "snapshots")
+			require.NoError(t, cfg.validate(cfg.RunMode, minUnprivilegedPort))
+
+			_, err := os.Lstat(dbPath)
+			if interrupted {
+				require.True(t, os.IsNotExist(err), "validation recreated databasePath")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 }
 
 // TestValidateDatabaseLifecycleSnapshotDirWritability guards against a raw
@@ -3092,4 +3159,51 @@ func TestPathInsideResolvesMissingFileBelowSymlinkedDirectory(t *testing.T) {
 	assert.True(t, pathInside(missing, realDir))
 	assert.True(t, sameFilePath(missing, filepath.Join(realDir, "not-created-yet.key")))
 	assert.False(t, pathInside(missing, filepath.Join(root, "elsewhere")))
+}
+
+func TestValidateTxSubmissionMaxPerSecond(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name    string
+		rate    *int
+		wantErr bool
+	}{
+		{name: "unset", rate: nil},
+		{name: "zero disables the limiter", rate: new(0)},
+		{name: "positive", rate: new(250)},
+		{name: "negative", rate: new(-1), wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := validTestConfig()
+			cfg.TxSubmissionMaxPerSecond = tc.rate
+			err := cfg.validate(cfg.RunMode, minUnprivilegedPort)
+			if tc.wantErr {
+				assert.ErrorContains(t, err, "invalid txSubmissionMaxPerSecond")
+				return
+			}
+			assert.NoError(t, err)
+		})
+	}
+}
+
+func TestTxSubmissionMaxPerSecondUnsetTakesTheDefault(t *testing.T) {
+	t.Parallel()
+
+	unset := &Config{}
+	unset.ApplyDefaults()
+	require.NotNil(t, unset.TxSubmissionMaxPerSecond)
+	assert.Equal(
+		t,
+		DefaultTxSubmissionMaxPerSecond,
+		*unset.TxSubmissionMaxPerSecond,
+	)
+
+	zero := &Config{TxSubmissionMaxPerSecond: new(0)}
+	zero.ApplyDefaults()
+	require.NotNil(t, zero.TxSubmissionMaxPerSecond)
+	assert.Zero(t, *zero.TxSubmissionMaxPerSecond,
+		"an explicit 0 must survive defaulting")
 }

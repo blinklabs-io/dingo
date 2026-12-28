@@ -200,6 +200,14 @@ func (c *consumer) client() *localmessagenotification.Client {
 	return c.conn.LocalMessageNotification().Client
 }
 
+// endRun sends the message that ends a client's run and blocks until the
+// connection has written it. Client.Stop bounds that wait with a fixed
+// deadline, so a slow writer would fail the test regardless of what it checks.
+func endRun(t *testing.T, p *protocol.Protocol, msg protocol.Message) {
+	t.Helper()
+	require.NoError(t, p.SendMessageContextAndWait(t.Context(), msg))
+}
+
 func (c *consumer) reply(t *testing.T) []ocommon.DmqMessage {
 	t.Helper()
 	select {
@@ -697,8 +705,8 @@ func TestStackHandlesClientDone(t *testing.T) {
 	require.NotNil(t, server)
 	submissionRun := server.LocalMessageSubmission().Server.ProtocolInstance()
 	notificationRun := server.LocalMessageNotification().Server.ProtocolInstance()
-	require.NoError(t, done.conn.LocalMessageSubmission().Client.Stop(context.Background()))
-	require.NoError(t, done.client().Stop(context.Background()))
+	endRun(t, done.conn.LocalMessageSubmission().Client.Protocol, localmessagesubmission.NewMsgDone())
+	endRun(t, done.client().Protocol, localmessagenotification.NewMsgClientDone())
 	// Each server passes through Done before its restart installs a new run,
 	// so wait for a live run other than the one the client ended.
 	require.Eventually(t, func() bool {
@@ -753,7 +761,7 @@ func TestStackStopsFeederOnClientDone(t *testing.T) {
 		return false
 	}, 10*time.Second, 10*time.Millisecond)
 
-	require.NoError(t, c.client().Stop(context.Background()))
+	endRun(t, c.client().Protocol, localmessagenotification.NewMsgClientDone())
 	require.Nil(t, submit(newTestMessage(testBody("after"), soonExpiry())))
 	require.True(t, hasCursor(consumerID))
 	require.NoError(t, c.conn.Close(context.Background()))
@@ -797,7 +805,7 @@ func TestStackReleasesCursorOnIdleClientDone(t *testing.T) {
 		s.mu.Unlock()
 		return hasCursor()
 	}, 10*time.Second, 10*time.Millisecond)
-	require.NoError(t, c.client().Stop(context.Background()))
+	endRun(t, c.client().Protocol, localmessagenotification.NewMsgClientDone())
 	require.True(t, hasCursor())
 	require.NoError(t, c.conn.Close(context.Background()))
 	require.Eventually(t, func() bool {

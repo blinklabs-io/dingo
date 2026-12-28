@@ -146,6 +146,16 @@ var referenceDivergences = map[string]referenceDivergence{
 		"certificate after genesis must be in the next epoch", false,
 		"certificate chain epoch 10 follows genesis epoch 10",
 	},
+	// The rigid hash scheme is behind Mithril's snark feature, which the
+	// recorded build left off and release 2650.0 enables by default in
+	// mithril-client, mithril-common and mithril-aggregator.
+	"certs.jsonl#54": {
+		"rigid hash scheme accepted as in release 2650.0", true,
+		"74dc1ad17e9eb0cf1fc1f05cd31a4fd91cb0c8e4c65c362f46749a955615bed7",
+	},
+	"chain.jsonl#14": {
+		"rigid hash scheme accepted as in release 2650.0", true, "",
+	},
 	"proofs.jsonl#34": {
 		"lottery index must be below m", false,
 		"lottery index 12 exceeds parameter m=12",

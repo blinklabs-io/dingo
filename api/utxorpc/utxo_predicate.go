@@ -145,17 +145,17 @@ func (c utxoCandidates) intersect(other utxoCandidates) utxoCandidates {
 	return out
 }
 
-// utxoPredicateCandidates returns the candidates a node can match and rejects
-// a malformed pattern anywhere in it, including under not. A not part bounds
-// nothing; an all_of child or the match bounds the whole node, since every
-// part must hold; an any_of part is the union of its children, bounded by
-// address or by asset only when every child that can match is.
+// utxoPredicateCandidates returns the candidates a node can match. A not part
+// bounds nothing; an all_of child or the match bounds the whole node, since
+// every part must hold; an any_of part is the union of its children, bounded
+// by address or by asset only when every child that can match is. A pattern
+// no address can satisfy bounds its node to nothing.
 func utxoPredicateCandidates(
 	n *utxoPredicateNode,
 	depth int,
-) (utxoCandidates, error) {
+) utxoCandidates {
 	if n == nil || depth >= maxTxPredicateDepth {
-		return utxoCandidates{}, nil
+		return utxoCandidates{}
 	}
 	var bound *utxoCandidates
 	consider := func(c utxoCandidates) {
@@ -166,33 +166,19 @@ func utxoPredicateCandidates(
 		*bound = bound.intersect(c)
 	}
 	if n.match != nil {
-		c, err := outputPatternCandidates(n.match)
-		if err != nil {
-			return utxoCandidates{}, err
-		}
-		consider(c)
+		consider(outputPatternCandidates(n.match))
 	}
-	for _, c := range n.not {
-		if _, err := utxoPredicateCandidates(c, depth+1); err != nil {
-			return utxoCandidates{}, err
-		}
+	if len(n.not) > 0 {
 		consider(utxoCandidates{all: true})
 	}
 	for _, c := range n.allOf {
-		sub, err := utxoPredicateCandidates(c, depth+1)
-		if err != nil {
-			return utxoCandidates{}, err
-		}
-		consider(sub)
+		consider(utxoPredicateCandidates(c, depth+1))
 	}
 	if len(n.anyOf) > 0 {
 		var union utxoCandidates
 		matchable, assetUnbounded := false, false
 		for _, c := range n.anyOf {
-			sub, err := utxoPredicateCandidates(c, depth+1)
-			if err != nil {
-				return utxoCandidates{}, err
-			}
+			sub := utxoPredicateCandidates(c, depth+1)
 			if sub.none() {
 				continue
 			}
@@ -218,9 +204,9 @@ func utxoPredicateCandidates(
 	}
 	if bound == nil {
 		// No part bounds the node, so it matches every output.
-		return utxoCandidates{all: true}, nil
+		return utxoCandidates{all: true}
 	}
-	return *bound, nil
+	return *bound
 }
 
 // outputPatternCandidates bounds a TxOutputPattern by its address and by its
@@ -230,20 +216,19 @@ func utxoPredicateCandidates(
 // with no field set bounds nothing either.
 func outputPatternCandidates(
 	pat *utxorpcCardano.TxOutputPattern,
-) (utxoCandidates, error) {
+) utxoCandidates {
 	var assets []models.UtxoAssetPattern
 	if asset := pat.GetAsset(); asset != nil {
 		assets = []models.UtxoAssetPattern{utxoAssetPattern(asset)}
 	}
 	addr := pat.GetAddress()
 	if !addressPatternHasConstraint(addr) {
-		return utxoCandidates{all: true, assets: assets}, nil
+		return utxoCandidates{all: true, assets: assets}
 	}
-	patterns, err := searchUtxoAddressPatterns(addr)
-	if err != nil {
-		return utxoCandidates{}, err
+	return utxoCandidates{
+		patterns: searchUtxoAddressPatterns(addr),
+		assets:   assets,
 	}
-	return utxoCandidates{patterns: patterns, assets: assets}, nil
 }
 
 // utxoAssetPattern is the asset holding query form of an AssetPattern. An

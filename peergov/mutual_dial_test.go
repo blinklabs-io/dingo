@@ -28,6 +28,7 @@ import (
 	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/event"
 	ouroboros "github.com/blinklabs-io/gouroboros"
+	gouroboros_connection "github.com/blinklabs-io/gouroboros/connection"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -120,7 +121,10 @@ func (n *mutualDialNode) peerDials(t *testing.T) {
 // inbound connection.
 func (n *mutualDialNode) peerDialsFrom(t *testing.T, remote *net.TCPAddr) {
 	t.Helper()
-	id := ouroboros.ConnectionId{LocalAddr: n.local, RemoteAddr: remote}
+	id := gouroboros_connection.NewConnectionId(
+		n.local,
+		remote,
+	)
 	server, _ := newGovernorTestConnectionPair(t, id)
 	n.serverConn = server
 	require.True(t, n.connMgr.AddConnection(server, true, remote.String()))
@@ -143,10 +147,10 @@ func (n *mutualDialNode) peerDialsFrom(t *testing.T, remote *net.TCPAddr) {
 // dial leaves from dialPort.
 func (n *mutualDialNode) dialsPeer(t *testing.T) {
 	t.Helper()
-	id := ouroboros.ConnectionId{
-		LocalAddr:  &net.TCPAddr{IP: n.local.IP, Port: n.dialPort},
-		RemoteAddr: n.remote,
-	}
+	id := gouroboros_connection.NewConnectionId(
+		&net.TCPAddr{IP: n.local.IP, Port: n.dialPort},
+		n.remote,
+	)
 	server, _ := newGovernorTestConnectionPair(t, id)
 	n.serverConn = server
 	n.pg.mu.Lock()

@@ -957,9 +957,10 @@ func newUtxorpcConnectHarness(
 		Logger:      slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		EventBus:    apiBus,
 		LedgerState: ls,
-		QueryDatabase: NewIndexerQueryDatabase(
+		QueryDatabase: NewAPIQueryDatabase(
 			indexerDB, indexerStore,
 			func(indexerdb.Kind) (bool, error) { return true, nil },
+			ls,
 		),
 		Mempool:         mp,
 		MaxHistoryItems: maxHist,
@@ -1895,15 +1896,17 @@ func followTipStreamErr(
 	return "stream closed without error"
 }
 
-func TestConnect_FollowTip_RollbackEmitsReset(t *testing.T) {
+// A rollback below the stream's start has no block the client was sent to
+// undo, so it is a reset naming the rollback point.
+func TestConnect_FollowTip_RollbackBelowStartEmitsReset(t *testing.T) {
 	t.Parallel()
 
 	const n = 8
 	h := newUtxorpcConnectHarness(t, utxorpcHarnessOptions{numBlocks: n})
 	blocks := loadTestChainBlocks(t, n)
 	require.Len(t, blocks, n)
-	inter := blocks[5]
-	roll := ocommon.NewPoint(inter.Slot, inter.Hash)
+	inter := blocks[6]
+	roll := ocommon.NewPoint(blocks[5].Slot, blocks[5].Hash)
 	require.NoError(
 		t,
 		h.LS.Chain().ValidateRollback(context.Background(), roll),
@@ -1929,22 +1932,18 @@ func TestConnect_FollowTip_RollbackEmitsReset(t *testing.T) {
 	require.NoError(t, err)
 	requireFollowTipOpeningReset(t, stream, inter)
 
-	for i := range 2 {
-		require.True(
-			t,
-			stream.Receive(),
-			"expected two Apply frames before rollback: %s",
-			followTipStreamErr(t, stream),
-		)
-		apply, ok := stream.Msg().Action.(*sync.FollowTipResponse_Apply)
-		require.True(t, ok, "expected Apply, got %T", stream.Msg().Action)
-		require.NotNil(t, apply.Apply)
-		require.NotEmpty(t, apply.Apply.GetNativeBytes())
-		requireNativeBlockEnvelope(
-			t, blocks[6+i], apply.Apply.GetNativeBytes(),
-		)
-		require.NotNil(t, stream.Msg().GetTip())
-	}
+	require.True(
+		t,
+		stream.Receive(),
+		"expected an Apply frame before rollback: %s",
+		followTipStreamErr(t, stream),
+	)
+	apply, ok := stream.Msg().Action.(*sync.FollowTipResponse_Apply)
+	require.True(t, ok, "expected Apply, got %T", stream.Msg().Action)
+	require.NotNil(t, apply.Apply)
+	require.NotEmpty(t, apply.Apply.GetNativeBytes())
+	requireNativeBlockEnvelope(t, blocks[7], apply.Apply.GetNativeBytes())
+	require.NotNil(t, stream.Msg().GetTip())
 
 	require.NoError(t, h.LS.Chain().Rollback(context.Background(), roll))
 
@@ -2562,6 +2561,9 @@ type tipHeightLedgerStub struct {
 	UtxorpcLedgerState
 
 	tip ochainsync.Tip
+	// visible, when set, is the tip the ledger shows readers in place of tip,
+	// as during a fork switch.
+	visible *ochainsync.Tip
 	// blockLookups counts reads of the stored block. The tip carries its own
 	// height, so building a chain point must not need one at all.
 	blockLookups int
@@ -2572,6 +2574,13 @@ func (s *tipHeightLedgerStub) SlotToTime(slot uint64) (time.Time, error) {
 }
 
 func (s *tipHeightLedgerStub) Tip() ochainsync.Tip {
+	return s.tip
+}
+
+func (s *tipHeightLedgerStub) VisibleTip() ochainsync.Tip {
+	if s.visible != nil {
+		return *s.visible
+	}
 	return s.tip
 }
 
@@ -2635,6 +2644,35 @@ func TestReadTip_HeightComesFromTheLedgerTip(t *testing.T) {
 		"the height must be the one the ledger tip reports")
 	assert.Zero(t, stub.blockLookups,
 		"the tip carries its height; no block read should be needed")
+}
+
+// TestReadTip_ReportsVisibleTipDuringForkSwitch requires ReadTip to report the
+// tip the ledger shows readers: during a fork switch that is the tip from
+// before the switch, never the fork's ancestor the ledger passes through.
+func TestReadTip_ReportsVisibleTipDuringForkSwitch(t *testing.T) {
+	t.Parallel()
+
+	stub := &tipHeightLedgerStub{
+		tip: ochainsync.Tip{
+			Point:       ocommon.NewPoint(4300, []byte{0xA1}),
+			BlockNumber: 6,
+		},
+		visible: &ochainsync.Tip{
+			Point:       ocommon.NewPoint(4321, []byte{0xBE, 0xEF}),
+			BlockNumber: 7,
+		},
+	}
+	syncSrv, _ := newTipHeightServers(t, stub)
+
+	out, err := syncSrv.ReadTip(
+		context.Background(),
+		connect.NewRequest(&sync.ReadTipRequest{}),
+	)
+	require.NoError(t, err)
+	tip := out.Msg.GetTip()
+	require.NotNil(t, tip)
+	assert.Equal(t, uint64(4321), tip.GetSlot())
+	assert.Equal(t, uint64(7), tip.GetHeight())
 }
 
 // TestReadTip_OriginTipStaysZero is the negative case. Height 0 is the correct

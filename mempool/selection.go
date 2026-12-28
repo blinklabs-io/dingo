@@ -17,6 +17,7 @@ package mempool
 import (
 	"container/heap"
 	"math/big"
+	"math/bits"
 
 	"github.com/blinklabs-io/dingo/utxoref"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
@@ -57,6 +58,27 @@ func (m *Mempool) BlockCandidates() []MempoolTransaction {
 	return OrderByFeeDensity(txs)
 }
 
+// BlockCandidatesForForging returns an ordered snapshot backed by immutable
+// admission CBOR. The parallel decoded slice contains transactions only when
+// selection had to parse an entry without admission metadata. Callers must
+// never modify the borrowed bytes. Copied headers keep the buffers alive after
+// eviction.
+func (m *Mempool) BlockCandidatesForForging() ([]MempoolTransaction, []gledger.Transaction) {
+	read := m.readBounded(0, 0)
+	if read.dagErr != nil {
+		m.logger.Error(
+			"falling back to admission order for mempool snapshot",
+			"component", "mempool",
+			"error", read.dagErr,
+		)
+	}
+	txs := read.items
+	if m.config.Selection != SelectionFeeDensity {
+		return txs, nil
+	}
+	return orderByFeeDensity(txs, true, true)
+}
+
 // OrderByFeeDensity reorders txs, given in admission order, so that among the
 // transactions whose pending parents are already placed, the one paying the
 // most fee per CBOR byte comes next. Equal densities keep admission order.
@@ -71,17 +93,61 @@ func (m *Mempool) BlockCandidates() []MempoolTransaction {
 // A transaction that cannot be decoded ranks as paying no fee and depending on
 // nothing. The block builder skips it either way.
 func OrderByFeeDensity(txs []MempoolTransaction) []MempoolTransaction {
+	ordered, _ := orderByFeeDensity(txs, false, false)
+	return ordered
+}
+
+type feeDensityMetadata struct {
+	fee      *big.Int
+	produced []utxoref.Key
+	depends  []utxoref.Key
+}
+
+func newFeeDensityMetadata(tx gledger.Transaction) *feeDensityMetadata {
+	ret := &feeDensityMetadata{fee: new(big.Int)}
+	if fee := tx.Fee(); fee != nil && fee.Sign() > 0 {
+		ret.fee.Set(fee)
+	}
+	for _, produced := range tx.Produced() {
+		ret.produced = append(ret.produced, utxoref.ForInput(produced.Id))
+	}
+	for _, inputs := range [][]lcommon.TransactionInput{
+		tx.Inputs(), tx.ReferenceInputs(), tx.Collateral(),
+	} {
+		for _, input := range inputs {
+			ret.depends = append(ret.depends, utxoref.ForInput(input))
+		}
+	}
+	return ret
+}
+
+func orderByFeeDensity(
+	txs []MempoolTransaction,
+	keepDecoded, useMetadata bool,
+) ([]MempoolTransaction, []gledger.Transaction) {
 	if len(txs) < 2 {
-		return txs
+		return txs, nil
 	}
 	candidates := make([]feeDensityCandidate, len(txs))
 	producer := make(map[utxoref.Key]int)
 	decoded := make([]gledger.Transaction, len(txs))
 	for i, tx := range txs {
+		var fee *big.Int
+		if useMetadata && tx.selection != nil {
+			fee = tx.selection.fee
+		} else {
+			fee = new(big.Int)
+		}
 		candidates[i] = feeDensityCandidate{
 			index: i,
-			fee:   new(big.Int),
-			size:  big.NewInt(int64(max(len(tx.Cbor), 1))),
+			fee:   fee,
+			size:  uint64(max(len(tx.Cbor), 1)),
+		}
+		if useMetadata && tx.selection != nil {
+			for _, key := range tx.selection.produced {
+				producer[key] = i
+			}
+			continue
 		}
 		ledgerTx, err := gledger.NewTransactionFromCbor(tx.Type, tx.Cbor)
 		if err != nil {
@@ -99,26 +165,34 @@ func OrderByFeeDensity(txs []MempoolTransaction) []MempoolTransaction {
 	children := make([][]int, len(txs))
 	pendingParents := make([]int, len(txs))
 	for i, ledgerTx := range decoded {
-		if ledgerTx == nil {
+		metadata := txs[i].selection
+		if ledgerTx == nil && (!useMetadata || metadata == nil) {
 			continue
 		}
 		parents := make(map[int]struct{})
-		for _, inputs := range [][]lcommon.TransactionInput{
-			ledgerTx.Inputs(),
-			ledgerTx.ReferenceInputs(),
-			ledgerTx.Collateral(),
-		} {
-			for _, input := range inputs {
-				parent, ok := producer[utxoref.ForInput(input)]
-				if !ok || parent == i {
-					continue
+		addParent := func(key utxoref.Key) {
+			parent, ok := producer[key]
+			if !ok || parent == i {
+				return
+			}
+			if _, seen := parents[parent]; seen {
+				return
+			}
+			parents[parent] = struct{}{}
+			children[parent] = append(children[parent], i)
+			pendingParents[i]++
+		}
+		if ledgerTx == nil {
+			for _, key := range metadata.depends {
+				addParent(key)
+			}
+		} else {
+			for _, inputs := range [][]lcommon.TransactionInput{
+				ledgerTx.Inputs(), ledgerTx.ReferenceInputs(), ledgerTx.Collateral(),
+			} {
+				for _, input := range inputs {
+					addParent(utxoref.ForInput(input))
 				}
-				if _, seen := parents[parent]; seen {
-					continue
-				}
-				parents[parent] = struct{}{}
-				children[parent] = append(children[parent], i)
-				pendingParents[i]++
 			}
 		}
 	}
@@ -130,10 +204,17 @@ func OrderByFeeDensity(txs []MempoolTransaction) []MempoolTransaction {
 		}
 	}
 	ordered := make([]MempoolTransaction, 0, len(txs))
+	var orderedDecoded []gledger.Transaction
+	if keepDecoded {
+		orderedDecoded = make([]gledger.Transaction, 0, len(txs))
+	}
 	placed := make([]bool, len(txs))
 	for ready.Len() > 0 {
 		i := heap.Pop(ready).(int)
 		ordered = append(ordered, txs[i])
+		if keepDecoded {
+			orderedDecoded = append(orderedDecoded, decoded[i])
+		}
 		placed[i] = true
 		for _, child := range children[i] {
 			pendingParents[child]--
@@ -147,14 +228,17 @@ func OrderByFeeDensity(txs []MempoolTransaction) []MempoolTransaction {
 	for i, tx := range txs {
 		if !placed[i] {
 			ordered = append(ordered, tx)
+			if keepDecoded {
+				orderedDecoded = append(orderedDecoded, decoded[i])
+			}
 		}
 	}
-	return ordered
+	return ordered, orderedDecoded
 }
 
 type feeDensityCandidate struct {
 	fee   *big.Int
-	size  *big.Int
+	size  uint64
 	index int
 }
 
@@ -171,8 +255,22 @@ func (h *feeDensityHeap) Len() int { return len(h.items) }
 func (h *feeDensityHeap) Less(i, j int) bool {
 	a := h.candidates[h.items[i]]
 	b := h.candidates[h.items[j]]
-	left := new(big.Int).Mul(a.fee, b.size)
-	right := new(big.Int).Mul(b.fee, a.size)
+	if a.fee.IsUint64() && b.fee.IsUint64() {
+		leftHi, leftLo := bits.Mul64(a.fee.Uint64(), b.size)
+		rightHi, rightLo := bits.Mul64(b.fee.Uint64(), a.size)
+		if leftHi != rightHi {
+			return leftHi > rightHi
+		}
+		if leftLo != rightLo {
+			return leftLo > rightLo
+		}
+		return a.index < b.index
+	}
+	var aSize, bSize big.Int
+	aSize.SetUint64(a.size)
+	bSize.SetUint64(b.size)
+	left := new(big.Int).Mul(a.fee, &bSize)
+	right := new(big.Int).Mul(b.fee, &aSize)
 	if cmp := left.Cmp(right); cmp != 0 {
 		return cmp > 0
 	}

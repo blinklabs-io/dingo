@@ -65,6 +65,7 @@ func (s *Store) applyTransactionMetadataLabels(
 func (s *Store) applyTransactionAssetMintBurn(
 	transaction lcommon.Transaction,
 	hash []byte,
+	transactionID int64,
 	slot uint64,
 	index uint32,
 	rows *rowBatch,
@@ -80,10 +81,9 @@ func (s *Store) applyTransactionAssetMintBurn(
 	) {
 		rows.add(
 			assetMintBurnShape,
-			asset.TxHash,
+			transactionID,
 			asset.PolicyId,
-			nonNilName(asset.Name),
-			asset.Fingerprint,
+			asset.Name,
 			asset.Slot,
 			asset.Quantity,
 			asset.TxIndex,
@@ -302,7 +302,8 @@ func addressTransactionInputQuery(size int) string {
 			query.WriteString(" UNION ALL ")
 		}
 		query.WriteString(`
-SELECT payment_key, payment_script, credential_tag, staking_key
+SELECT ` + utxoPaymentKeyExpr + `, payment_script, credential_tag,
+       ` + utxoStakingKeyExpr + `
 FROM utxo WHERE ` + refEq)
 	}
 	return query.String()

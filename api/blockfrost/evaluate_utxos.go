@@ -36,8 +36,26 @@ var errInvalidAdditionalUtxo = errors.New("invalid additionalUtxoSet entry")
 
 // ogmiosTxIn is the input half of an Ogmios v5 additionalUtxoSet entry.
 type ogmiosTxIn struct {
-	TxID  string  `json:"txId"`
-	Index *uint32 `json:"index"`
+	TxID  string     `json:"txId"`
+	Index *txInIndex `json:"index"`
+}
+
+// txInIndex is a transaction output index. Clients that serialize integers
+// as strings send "0" where Ogmios sends 0, so both forms decode.
+type txInIndex uint32
+
+func (i *txInIndex) UnmarshalJSON(data []byte) error {
+	text := string(data)
+	if unquoted, err := strconv.Unquote(text); err == nil {
+		text = unquoted
+	}
+	// ParseUint refuses a sign, fraction, exponent or value over uint32.
+	value, err := strconv.ParseUint(text, 10, 32)
+	if err != nil {
+		return fmt.Errorf("index must be a uint32: %q", string(data))
+	}
+	*i = txInIndex(value)
+	return nil
 }
 
 // ogmiosValue is an Ogmios v5 output value. Asset keys are a hex policy ID,
@@ -48,15 +66,20 @@ type ogmiosValue struct {
 }
 
 // ogmiosTxOut is the output half of an Ogmios v5 additionalUtxoSet entry.
-// Script maps one language key to the script: "plutus:v1", "plutus:v2" or
-// "plutus:v3" to the hex script, CBOR-wrapped as a transaction witness
-// carries it, or "native" to an Ogmios native script object.
+// Script is either an object mapping one language key to the script --
+// "plutus:v1", "plutus:v2" or "plutus:v3" to the hex script, CBOR-wrapped as
+// a transaction witness carries it, or "native" to an Ogmios native script
+// object -- or the hex CBOR of a [language, script] reference script, the
+// form Blaze sends. Address is a string, or an empty object when the client
+// could not serialize it; DatumHashSnake is the snake_case spelling of
+// DatumHash that Blaze sends.
 type ogmiosTxOut struct {
-	Address   string                     `json:"address"`
-	Value     ogmiosValue                `json:"value"`
-	DatumHash *string                    `json:"datumHash"`
-	Datum     *string                    `json:"datum"`
-	Script    map[string]json.RawMessage `json:"script"`
+	Address        json.RawMessage `json:"address"`
+	Value          ogmiosValue     `json:"value"`
+	DatumHash      *string         `json:"datumHash"`
+	DatumHashSnake *string         `json:"datum_hash"`
+	Datum          *string         `json:"datum"`
+	Script         json.RawMessage `json:"script"`
 }
 
 var ogmiosScriptRefTypes = map[string]uint{
@@ -107,10 +130,6 @@ func parseAdditionalUtxo(entry json.RawMessage) (lcommon.Utxo, error) {
 	if err := decoder.Decode(&out); err != nil {
 		return lcommon.Utxo{}, fmt.Errorf("txOut: %w", err)
 	}
-	output, err := out.toTransactionOutput()
-	if err != nil {
-		return lcommon.Utxo{}, fmt.Errorf("txOut: %w", err)
-	}
 	input, err := shelley.NewShelleyTransactionInput(
 		hex.EncodeToString(txID),
 		int(*in.Index),
@@ -118,14 +137,35 @@ func parseAdditionalUtxo(entry json.RawMessage) (lcommon.Utxo, error) {
 	if err != nil {
 		return lcommon.Utxo{}, fmt.Errorf("txIn: %w", err)
 	}
+	if out.addressUnspecified() {
+		// Blaze serializes its address object as {}, so the entry names the
+		// input and nothing else. The caller resolves it from the ledger or
+		// refuses it; a nil Output must never reach evaluation.
+		return lcommon.Utxo{Id: input}, nil
+	}
+	output, err := out.toTransactionOutput()
+	if err != nil {
+		return lcommon.Utxo{}, fmt.Errorf("txOut: %w", err)
+	}
 	return lcommon.Utxo{Id: input, Output: output}, nil
+}
+
+// addressUnspecified reports an address the client sent as an empty object or
+// null, or omitted.
+func (o ogmiosTxOut) addressUnspecified() bool {
+	trimmed := strings.TrimSpace(string(o.Address))
+	return trimmed == "" || trimmed == "null" || trimmed == "{}"
 }
 
 // toTransactionOutput builds the output in the Babbage map form and decodes
 // it back, so the result carries the CBOR the script context is built from,
 // exactly as an output read from the ledger does.
 func (o ogmiosTxOut) toTransactionOutput() (lcommon.TransactionOutput, error) {
-	addr, err := ogmiosAddress(o.Address)
+	var addressText string
+	if err := json.Unmarshal(o.Address, &addressText); err != nil {
+		return nil, errors.New("address must be a string")
+	}
+	addr, err := ogmiosAddress(addressText)
 	if err != nil {
 		return nil, fmt.Errorf("address: %w", err)
 	}
@@ -138,11 +178,15 @@ func (o ogmiosTxOut) toTransactionOutput() (lcommon.TransactionOutput, error) {
 		return nil, err
 	}
 	fields := map[uint]any{0: addrBytes, 1: value}
-	if o.DatumHash != nil && o.Datum != nil {
+	datumHash := o.DatumHash
+	if datumHash == nil {
+		datumHash = o.DatumHashSnake
+	}
+	if datumHash != nil && o.Datum != nil {
 		return nil, errors.New("datumHash and datum are exclusive")
 	}
-	if o.DatumHash != nil {
-		hash, err := hex.DecodeString(*o.DatumHash)
+	if datumHash != nil {
+		hash, err := hex.DecodeString(*datumHash)
 		if err != nil || len(hash) != lcommon.Blake2b256Size {
 			return nil, errors.New("datumHash must be 32 bytes of hex")
 		}
@@ -158,7 +202,7 @@ func (o ogmiosTxOut) toTransactionOutput() (lcommon.TransactionOutput, error) {
 			cbor.WrappedCbor(datum),
 		}
 	}
-	if len(o.Script) > 0 {
+	if len(o.Script) > 0 && string(o.Script) != "null" {
 		scriptRef, err := ogmiosScriptRef(o.Script)
 		if err != nil {
 			return nil, err
@@ -186,7 +230,32 @@ func ogmiosAddress(text string) (lcommon.Address, error) {
 	return lcommon.NewAddressFromBytes(raw)
 }
 
-func ogmiosScriptRef(script map[string]json.RawMessage) ([]byte, error) {
+// ogmiosScriptRef returns the CBOR of a [language, script] reference script
+// from either request form.
+func ogmiosScriptRef(raw json.RawMessage) ([]byte, error) {
+	var scriptHex string
+	if err := json.Unmarshal(raw, &scriptHex); err == nil {
+		body, err := hex.DecodeString(scriptHex)
+		if err != nil || len(body) == 0 {
+			return nil, errors.New("script must be hex")
+		}
+		var pair []cbor.RawMessage
+		used, err := cbor.Decode(body, &pair)
+		if err != nil || used != len(body) || len(pair) != 2 {
+			return nil, errors.New("script must be CBOR [language, script]")
+		}
+		return body, nil
+	}
+	var script map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &script); err != nil {
+		return nil, errors.New("script must be hex or an object")
+	}
+	return ogmiosScriptRefFromObject(script)
+}
+
+func ogmiosScriptRefFromObject(
+	script map[string]json.RawMessage,
+) ([]byte, error) {
 	if len(script) != 1 {
 		return nil, errors.New("script must name exactly one language")
 	}

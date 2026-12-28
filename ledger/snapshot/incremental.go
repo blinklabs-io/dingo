@@ -56,11 +56,12 @@ func (c *Calculator) calculateSnapPointStakeDistributionInTxn(
 	slot uint64,
 	boundarySlot uint64,
 	expiryEpoch uint64,
+	incomingEraID *uint,
 ) (*StakeDistribution, error) {
 	capture, ok := c.db.(ledgerdb.RewardStakeCapture)
 	if !ok {
-		dist, err := c.calculateStakeDistributionInTxn(
-			ctx, txn, slot, boundarySlot, expiryEpoch,
+		dist, err := c.calculateStakeDistributionForEraInTxn(
+			ctx, txn, slot, boundarySlot, expiryEpoch, incomingEraID,
 		)
 		if dist != nil {
 			dist.fullReason = "the ledger database keeps no stake capture"
@@ -74,15 +75,15 @@ func (c *Calculator) calculateSnapPointStakeDistributionInTxn(
 	reason := "no usable previous capture"
 	if base != nil {
 		dist, why := c.incrementalSnapPointInTxn(
-			ctx, txn, capture, base, epoch, slot, boundarySlot, expiryEpoch,
+			ctx, txn, capture, base, epoch, slot, boundarySlot, expiryEpoch, incomingEraID,
 		)
 		if dist != nil {
 			return dist, nil
 		}
 		reason = why
 	}
-	dist, err := c.calculateStakeDistributionInTxn(
-		ctx, txn, slot, boundarySlot, expiryEpoch,
+	dist, err := c.calculateStakeDistributionForEraInTxn(
+		ctx, txn, slot, boundarySlot, expiryEpoch, incomingEraID,
 	)
 	if err != nil {
 		return nil, err
@@ -105,9 +106,10 @@ func (c *Calculator) incrementalSnapPointInTxn(
 	slot uint64,
 	boundarySlot uint64,
 	expiryEpoch uint64,
+	incomingEraID *uint,
 ) (*StakeDistribution, string) {
 	dist, err := c.incrementalLiveStakeDistributionInTxn(
-		ctx, txn, capture, base, slot, boundarySlot, expiryEpoch,
+		ctx, txn, capture, base, slot, boundarySlot, expiryEpoch, incomingEraID,
 	)
 	if err == nil {
 		dist.liveSnapPoint = true
@@ -132,6 +134,7 @@ func (c *Calculator) incrementalLiveStakeDistributionInTxn(
 	slot uint64,
 	boundarySlot uint64,
 	expiryEpoch uint64,
+	incomingEraID *uint,
 ) (*StakeDistribution, error) {
 	active, err := c.getActivePoolsAtBoundary(ctx, c.db, txn, slot, boundarySlot)
 	if err != nil {
@@ -195,9 +198,12 @@ func (c *Calculator) incrementalLiveStakeDistributionInTxn(
 	if err != nil {
 		return nil, err
 	}
-	pointerInputs, err := c.db.GetPointerStakeInputsForPools(
-		fetch, slot, boundarySlot, expiryEpoch, txn,
-	)
+	var pointerInputs []*models.RewardStakeInput
+	if incomingEraID == nil || models.PointerStakeCountedInEra(*incomingEraID) {
+		pointerInputs, err = c.db.GetPointerStakeInputsForPools(
+			fetch, slot, boundarySlot, expiryEpoch, txn,
+		)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("get pointer stake inputs: %w", err)
 	}

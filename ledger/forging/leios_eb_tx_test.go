@@ -112,6 +112,18 @@ func TestLeiosBlockTransactionCbor(t *testing.T) {
 	}
 }
 
+func BenchmarkLeiosBlockTransactionCbor(b *testing.B) {
+	txs := preparationCandidates(b, 1)
+	input := txs[0].Cbor
+	b.ReportAllocs()
+	b.SetBytes(int64(len(input)))
+	for range b.N {
+		if _, err := leiosBlockTransactionCbor(input); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 // The manifest reference and the served body must both be the
 // block_transaction bytes, not the mempool encoding the transaction arrived in.
 func TestBuildLeiosEBBindsBlockTransactionBytes(t *testing.T) {

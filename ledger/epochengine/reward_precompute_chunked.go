@@ -123,9 +123,11 @@ type RewardPrecomputeCursor struct {
 	// the live set rolls the epoch's outputs back by.
 	CapturedSlot uint64 `json:"captured_slot,omitempty"`
 	// RollbackSeq is the live set's durable rollback counter when the round
-	// began. A boundary that finds it changed re-reads the registration of
-	// every credential with an output, as a rollback may have restored any
-	// of them after its chunk read it.
+	// began. A boundary that finds it changed, or whose transaction sees a
+	// staged rollback, re-reads the registration of the credentials those
+	// rollbacks undid, or of every credential with an output when the host
+	// cannot list them, as a rollback may have restored any of them after
+	// its chunk read it.
 	RollbackSeq uint64 `json:"rollback_seq,omitempty"`
 }
 
@@ -452,14 +454,14 @@ func (e *Engine) resolveStakeRewardPrecomputeRound(
 		return nil, false, nil
 	}
 
-	activeAccounts, err := rewardActiveAccounts(ctx,
+	activeAccounts, refs, err := rewardActiveAccounts(ctx,
 		ldb, txn, poolInputs, nil,
 	)
 	if err != nil {
 		return nil, false, err
 	}
-	prefilterAccounts, err := RewardPrefilterAccounts(
-		ldb, txn, poolInputs, nil,
+	prefilterAccounts, err := rewardPrefilterAccountsForRefs(
+		ldb, txn, refs,
 		prefilterSlot, params.RequiresRewardPrefilter(), activeAccounts,
 	)
 	if err != nil {
@@ -849,14 +851,14 @@ func (e *Engine) stakeRewardPrecomputeChunk(ctx context.Context,
 		key := string(input.PoolKeyHash)
 		stakeByPool[key] = append(stakeByPool[key], input)
 	}
-	activeAccounts, err := rewardActiveAccounts(ctx,
+	activeAccounts, refs, err := rewardActiveAccounts(ctx,
 		ldb, txn, chunkPools, stakeInputs,
 	)
 	if err != nil {
 		return 0, err
 	}
-	prefilterAccounts, err := RewardPrefilterAccounts(
-		ldb, txn, chunkPools, stakeInputs,
+	prefilterAccounts, err := rewardPrefilterAccountsForRefs(
+		ldb, txn, refs,
 		round.PrefilterSlot, round.Params.RequiresRewardPrefilter(),
 		activeAccounts,
 	)
@@ -1008,14 +1010,14 @@ func (e *Engine) saveDegenerateZeroLeaderOutputs(
 		return nil
 	}
 	ldb := e.ledgerDB()
-	activeAccounts, err := rewardActiveAccounts(ctx,
+	activeAccounts, refs, err := rewardActiveAccounts(ctx,
 		ldb, txn, producers, nil,
 	)
 	if err != nil {
 		return err
 	}
-	prefilterAccounts, err := RewardPrefilterAccounts(
-		ldb, txn, producers, nil,
+	prefilterAccounts, err := rewardPrefilterAccountsForRefs(
+		ldb, txn, refs,
 		round.PrefilterSlot, round.Params.RequiresRewardPrefilter(),
 		activeAccounts,
 	)

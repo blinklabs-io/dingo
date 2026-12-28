@@ -72,11 +72,14 @@ var expectedCardanoNodeConfig = &CardanoNodeConfig{
 	ByronGenesisFile:                           "byron-genesis.json",
 	ByronGenesisHash:                           "83de1d7302569ad56cf9139a41e2e11346d4cb4a31c00142557b6ab3fa550761",
 	ConwayGenesisFile:                          "conway-genesis.json",
-	ConwayGenesisHash:                          "bc6cb085231ed83c97319512750e0e2be9db328a786bdb300cca58f6a0524f25",
+	ConwayGenesisHash:                          "9cc5084f02e27210eacba47af0872e3dba8946ad9460b6072d793e1d2f3987ef",
+	DijkstraGenesisFile:                        "dijkstra-genesis.json",
+	DijkstraGenesisHash:                        "f1d98b8cc0e1f7bbd628c5cb5f7accf8f3c6496027d4d71e5d85374cbdd15ee3",
 	MithrilGenesisVerificationKey:              "5b3132372c37332c3132342c3136312c362c3133372c3133312c3231332c3230372c3131372c3139382c38352c3137362c3139392c3136322c3234312c36382c3132332c3131392c3134352c31332c3233322c3234332c34392c3232392c322c3234392c3230352c3230352c33392c3233352c34345d",
 	MithrilGenesisVerificationKeyFile:          "genesis.vkey",
 	MithrilGenesisAncillaryVerificationKey:     "5b3138392c3139322c3231362c3135302c3131342c3231362c3233372c3231302c34352c31382c32312c3139362c3230382c3234362c3134362c322c3235322c3234332c3235312c3139372c32382c3135372c3230342c3134352c33302c31342c3232382c3136382c3132392c38332c3133362c33365d",
 	MithrilGenesisAncillaryVerificationKeyFile: "ancillary.vkey",
+	RequiresNetworkMagic:                       "RequiresMagic",
 	ShelleyGenesisFile:                         "shelley-genesis.json",
 	ShelleyGenesisHash:                         "363498d1024f84bb39d3fa9593ce391483cb40d479b87233f868d6e57c3a400d",
 	CheckpointsFile:                            "checkpoints.json",
@@ -153,6 +156,7 @@ func TestCardanoNodeConfig(t *testing.T) {
 	tmpCfg.shelleyGenesis = nil
 	tmpCfg.alonzoGenesis = nil
 	tmpCfg.conwayGenesis = nil
+	tmpCfg.dijkstraGenesis = nil
 	tmpCfg.checkpoints = nil
 	if !reflect.DeepEqual(&tmpCfg, expectedCardanoNodeConfig) {
 		t.Fatalf(
@@ -744,7 +748,7 @@ func TestCardanoNodeConfigConsensusMode(t *testing.T) {
 		praos    bool
 	}{
 		{network: "dijkstra", wantMode: "GenesisMode", praos: false},
-		{network: "musashi", wantMode: "PraosMode", praos: true},
+		{network: "musashi", wantMode: "GenesisMode", praos: false},
 		{network: "preview", wantMode: "GenesisMode"},
 		{network: "preprod", wantMode: "GenesisMode"},
 		{network: "mainnet", wantMode: "GenesisMode"},
@@ -785,6 +789,31 @@ func TestGenesisHashMismatch(t *testing.T) {
 			err = cfg.loadGenesisConfigs()
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), era+" genesis hash mismatch")
+		})
+	}
+}
+
+// TestVectorNetwork identifies the Apex Fusion Vector networks from their
+// Shelley genesis, and no other network that has Cardano mainnet's magic.
+func TestVectorNetwork(t *testing.T) {
+	t.Parallel()
+
+	for network, want := range map[string]string{
+		"vector-mainnet": "vector-mainnet",
+		"vector-testnet": "vector-testnet",
+		"mainnet":        "",
+		"prime-mainnet":  "",
+	} {
+		t.Run(network, func(t *testing.T) {
+			t.Parallel()
+
+			cfg, err := NewCardanoNodeConfigFromEmbedFS(
+				EmbeddedConfigFS, EmbeddedConfigPath(network),
+			)
+			require.NoError(t, err)
+			got, ok := cfg.VectorNetwork()
+			assert.Equal(t, want, got)
+			assert.Equal(t, want != "", ok)
 		})
 	}
 }

@@ -787,8 +787,8 @@ WHERE pool_key_hash IN (`+bindPlaceholders(len(args))+`)`), args...)
 
 // rollbackChangesPendingReward reports whether a rollback to slot changes a
 // pending credit: it drops a credited round, or an output of one captured
-// after slot. The output probe is driven from the captured slot, so it
-// visits only the outputs the rollback deletes.
+// after slot. The output probe visits only the epochs with outputs captured
+// after it.
 func (s *Store) rollbackChangesPendingReward(
 	ctx context.Context,
 	db queryer,
@@ -796,7 +796,7 @@ func (s *Store) rollbackChangesPendingReward(
 ) (bool, error) {
 	outputs := "reward_account_output AS rao"
 	if s.dialect.Name() == "sqlite" {
-		outputs += " INDEXED BY idx_reward_account_output_captured_slot"
+		outputs += rewardOutputByPrimaryKey
 	}
 	var changed bool
 	if err := db.QueryRowContext(ctx, s.dialect.Rebind(`
@@ -805,8 +805,11 @@ SELECT EXISTS (
 ) OR EXISTS (
     SELECT 1 FROM `+outputs+`
     WHERE rao.captured_slot > ?
+      AND rao.epoch IN (
+          SELECT epoch FROM reward_account_output_slot WHERE captured_slot > ?
+      )
       AND rao.epoch IN (SELECT snapshot_epoch FROM reward_credit_round)
-)`), slot, slot).Scan(&changed); err != nil {
+)`), slot, slot, slot).Scan(&changed); err != nil {
 		return false, fmt.Errorf("check rolled-back pending credits: %w", err)
 	}
 	return changed, nil

@@ -3891,10 +3891,10 @@ func newMuxerServerPeer(
 	m := muxer.New(serverConn)
 	errChan := make(chan error, 4)
 	opts = protocol.ProtocolOptions{
-		ConnectionId: gconnection.ConnectionId{
-			LocalAddr:  serverConn.LocalAddr(),
-			RemoteAddr: serverConn.RemoteAddr(),
-		},
+		ConnectionId: gconnection.NewConnectionId(
+			serverConn.LocalAddr(),
+			serverConn.RemoteAddr(),
+		),
 		ErrorChan: errChan,
 		Muxer:     m,
 		Logger:    slog.New(slog.NewJSONHandler(io.Discard, nil)),

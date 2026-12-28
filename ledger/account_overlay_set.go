@@ -35,8 +35,14 @@ type accountOverlay struct {
 // until it has made its reads from the set, so a batch is not applied to the
 // set between the fold and a read.
 func (ls *LedgerState) newAccountOverlay(txn ledgerdb.Txn) accountOverlay {
+	return foldAccountOverlay(ls.stagedEpochStateOps(txn))
+}
+
+// foldAccountOverlay is newAccountOverlay over staged operations the caller
+// already captured under utxoSetApplyMu.
+func foldAccountOverlay(all []epochStateOps) accountOverlay {
 	o := accountOverlay{staged: make(map[string][]AccountChange)}
-	for _, ops := range ls.stagedEpochStateOps(txn) {
+	for _, ops := range all {
 		if ops.rollbackTo != nil {
 			to := *ops.rollbackTo
 			if o.ceiling == nil || to < *o.ceiling {

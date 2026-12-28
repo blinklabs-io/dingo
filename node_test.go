@@ -70,6 +70,7 @@ import (
 	"github.com/blinklabs-io/dingo/topology"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/cbor"
+	"github.com/blinklabs-io/gouroboros/connection"
 	"github.com/blinklabs-io/gouroboros/kes"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -290,6 +291,126 @@ func TestNewAllowsUnauthenticatedPublicAPI(t *testing.T) {
 	t.Cleanup(func() {
 		assert.NoError(t, node.Stop())
 	})
+}
+
+func TestNewRegistersExternalPluginMetrics(t *testing.T) {
+	t.Parallel()
+	cardanoCfg := newNodeTestCardanoNodeCfg(t)
+	registry := prometheus.NewRegistry()
+	node, err := New(NewConfig(
+		WithDatabasePath(t.TempDir()),
+		WithNetwork("devnet"),
+		WithCardanoNodeConfig(cardanoCfg),
+		WithNetworkMagic(cardanoCfg.ShelleyGenesis().NetworkMagic),
+		WithPrometheusRegistry(registry),
+		WithListeners(ListenerConfig{
+			ListenNetwork: "tcp",
+			ListenAddress: "127.0.0.1:0",
+		}),
+		WithShutdownTimeout(5*time.Second),
+	))
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, node.Stop()) })
+
+	// The plugin host registered its lifecycle counter on the node's registry
+	// under chain and network const labels, so a second collector with the
+	// same descriptor is refused as a duplicate.
+	err = registry.Register(prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			ConstLabels: prometheus.Labels{
+				"chain": "cardano", "network": "devnet",
+			},
+			Name: "dingo_plugin_lifecycle_events_total",
+			Help: "External plugin lifecycle events by plugin and event.",
+		},
+		[]string{"plugin", "event"},
+	))
+	require.ErrorAs(t, err, new(prometheus.AlreadyRegisteredError))
+}
+
+// A plugin metrics registration failure ends New before the EventBus, whose
+// workers nothing could stop, is created.
+func TestNewDoesNotStartTheEventBusWhenPluginMetricsFail(t *testing.T) {
+	t.Parallel()
+	cardanoCfg := newNodeTestCardanoNodeCfg(t)
+	registry := prometheus.NewRegistry()
+	require.NoError(t, registry.Register(prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "dingo_plugin_lifecycle_events_total",
+			Help: "External plugin lifecycle events by plugin and event.",
+		},
+		[]string{"plugin", "event"},
+	)))
+	node, err := New(NewConfig(
+		WithDatabasePath(t.TempDir()),
+		WithCardanoNodeConfig(cardanoCfg),
+		WithNetworkMagic(cardanoCfg.ShelleyGenesis().NetworkMagic),
+		WithPrometheusRegistry(registry),
+		WithListeners(ListenerConfig{
+			ListenNetwork: "tcp",
+			ListenAddress: "127.0.0.1:0",
+		}),
+		WithShutdownTimeout(5*time.Second),
+	))
+	require.ErrorContains(t, err, "register plugin metrics")
+	require.Nil(t, node)
+
+	// The bus registers its collectors when it is created, so a registry
+	// that still accepts one of its names never saw a bus.
+	require.NoError(t, registry.Register(prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{Name: "event_subscribers", Help: "x"},
+		[]string{"type", "kind"},
+	)))
+}
+
+// An EventBus registration failure after the plugin host registered its
+// metrics leaves neither the plugin collectors nor the node's own registered.
+func TestNewEventBusMetricsFailureLeavesPluginMetricsUnregistered(
+	t *testing.T,
+) {
+	t.Parallel()
+	cardanoCfg := newNodeTestCardanoNodeCfg(t)
+	registry := prometheus.NewRegistry()
+	require.NoError(t, registry.Register(prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "event_delivery_blocked_total",
+			Help: "conflicting caller collector",
+		},
+	)))
+	node, err := New(NewConfig(
+		WithDatabasePath(t.TempDir()),
+		WithNetwork("devnet"),
+		WithCardanoNodeConfig(cardanoCfg),
+		WithNetworkMagic(cardanoCfg.ShelleyGenesis().NetworkMagic),
+		WithPrometheusRegistry(registry),
+		WithListeners(ListenerConfig{
+			ListenNetwork: "tcp",
+			ListenAddress: "127.0.0.1:0",
+		}),
+		WithShutdownTimeout(5*time.Second),
+	))
+	require.ErrorContains(t, err, "register event bus metrics")
+	require.Nil(t, node)
+
+	// The node registers under chain and network const labels. The probes
+	// carry the same ones, so a leftover collector collides with them.
+	consts := prometheus.Labels{"chain": "cardano", "network": "devnet"}
+	require.NoError(t, registry.Register(prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			ConstLabels: consts,
+			Name:        "dingo_plugin_lifecycle_events_total",
+			Help:        "External plugin lifecycle events by plugin and event.",
+		},
+		[]string{"plugin", "event"},
+	)), "failed construction left the lifecycle counter registered")
+	require.NoError(t, registry.Register(prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			ConstLabels: consts,
+			Name:        "dingo_plugin_failures_total",
+			Help:        "External plugin failures by plugin and reason.",
+		},
+		[]string{"plugin", "reason"},
+	)), "failed construction left the failures counter registered")
 }
 
 // TestChainsyncConfigCarriesLimitOnPatience pins the composition the live
@@ -2212,6 +2333,31 @@ func TestNodeRunPublicAPIsUseSharedBindAddress(t *testing.T) {
 	}
 }
 
+// connmanager ignores a request sequenced before the connection it names was
+// registered, so the translation must not date the request from its own hop.
+func TestLedgerConnectionRecycleTranslationKeepsRequestSequence(t *testing.T) {
+	t.Parallel()
+	bus := event.NewEventBus(nil, nil)
+	defer bus.Close()
+	translated := make(chan event.Event, 1)
+	n := &Node{eventBus: bus}
+	n.subscribeConnectionRecycleRequests(func(evt event.Event) {
+		translated <- evt
+	})
+	n.subscribeLedgerConnectionRecycleTranslation()
+
+	request := event.NewEvent(
+		ledger.ConnectionRecycleRequestedEventType,
+		ledger.ConnectionRecycleRequestedEvent{Reason: "test"},
+	)
+	bus.Publish(ledger.ConnectionRecycleRequestedEventType, request)
+
+	got := testutil.RequireReceive(
+		t, translated, testutil.AsyncWait, "no translated recycle request",
+	)
+	require.Equal(t, request.Sequence, got.Sequence)
+}
+
 // TestConnectionRecycleSubscriptionsRemainLossless verifies the production
 // wiring of both hops of the connection-recycle stream, not EventBus in
 // isolation: the ledger-to-connmanager translation and the connmanager handler
@@ -2790,17 +2936,130 @@ func TestEffectiveBarkHostDefaultsToLoopbackWhenLifecycleEnabled(t *testing.T) {
 	require.Equal(t, "10.0.0.5", effectiveBarkHost("10.0.0.5", false))
 }
 
+// TestEffectiveBarkTLSFilePaths covers Bark's own key pair: it wins whole
+// over the shared tlsCertFilePath/tlsKeyFilePath pair when either half is
+// set, and leaving both empty serves the shared pair as before.
+func TestEffectiveBarkTLSFilePaths(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name                      string
+		barkCert, barkKey         string
+		sharedCert, sharedKey     string
+		wantCertFile, wantKeyFile string
+	}{
+		{
+			name:         "bark pair overrides shared pair",
+			barkCert:     "/bark/tls.crt",
+			barkKey:      "/bark/tls.key",
+			sharedCert:   "/shared/tls.crt",
+			sharedKey:    "/shared/tls.key",
+			wantCertFile: "/bark/tls.crt",
+			wantKeyFile:  "/bark/tls.key",
+		},
+		{
+			name:         "empty bark pair falls back to shared pair",
+			sharedCert:   "/shared/tls.crt",
+			sharedKey:    "/shared/tls.key",
+			wantCertFile: "/shared/tls.crt",
+			wantKeyFile:  "/shared/tls.key",
+		},
+		{
+			name:         "bark pair without a shared pair",
+			barkCert:     "/bark/tls.crt",
+			barkKey:      "/bark/tls.key",
+			wantCertFile: "/bark/tls.crt",
+			wantKeyFile:  "/bark/tls.key",
+		},
+		{
+			name: "nothing set serves plaintext",
+		},
+		{
+			// Never paired with the shared key: configValidate refuses
+			// the half pair.
+			name:         "half bark pair is not completed from shared pair",
+			barkCert:     "/bark/tls.crt",
+			sharedCert:   "/shared/tls.crt",
+			sharedKey:    "/shared/tls.key",
+			wantCertFile: "/bark/tls.crt",
+		},
+	} {
+		certFile, keyFile := effectiveBarkTLSFilePaths(
+			tc.barkCert, tc.barkKey, tc.sharedCert, tc.sharedKey,
+		)
+		assert.Equalf(t, tc.wantCertFile, certFile, "%s: cert", tc.name)
+		assert.Equalf(t, tc.wantKeyFile, keyFile, "%s: key", tc.name)
+	}
+}
+
+// TestBarkTLSOptionsLeaveUtxorpcTLS checks the options end to end: Bark's own
+// key pair reaches Bark, while UTxO RPC keeps the shared pair from
+// WithUtxorpcTlsCertFilePath/WithUtxorpcTlsKeyFilePath.
+func TestBarkTLSOptionsLeaveUtxorpcTLS(t *testing.T) {
+	t.Parallel()
+
+	utxorpcCertFile := func(t *testing.T, cfg Config) string {
+		t.Helper()
+		merged, err := cfg.apiProviderConfig(
+			plugin.CapabilityAPIUtxorpc,
+			plugin.Selection{
+				Provider: "builtin",
+				Config:   map[string]any{"port": uint(9090)},
+			},
+		)
+		require.NoError(t, err)
+		tlsPolicy, err := apiconfig.DecodeTLSPolicy(merged.Config)
+		require.NoError(t, err)
+		effective, err := tlsPolicy.Resolve("test")
+		require.NoError(t, err)
+		require.True(t, effective.Enabled)
+		return effective.CertFilePath
+	}
+
+	cfg := NewConfig(
+		WithUtxorpcTlsCertFilePath("/shared/tls.crt"),
+		WithUtxorpcTlsKeyFilePath("/shared/tls.key"),
+		WithBarkTlsCertFilePath("/bark/tls.crt"),
+		WithBarkTlsKeyFilePath("/bark/tls.key"),
+	)
+	certFile, keyFile := effectiveBarkTLSFilePaths(
+		cfg.barkTlsCertFilePath,
+		cfg.barkTlsKeyFilePath,
+		cfg.tlsCertFilePath,
+		cfg.tlsKeyFilePath,
+	)
+	assert.Equal(t, "/bark/tls.crt", certFile)
+	assert.Equal(t, "/bark/tls.key", keyFile)
+	assert.Equal(t, "/shared/tls.crt", cfg.TlsCertFilePath())
+	assert.Equal(t, "/shared/tls.key", cfg.TlsKeyFilePath())
+	assert.Equal(t, "/shared/tls.crt", utxorpcCertFile(t, cfg))
+
+	shared := NewConfig(
+		WithUtxorpcTlsCertFilePath("/shared/tls.crt"),
+		WithUtxorpcTlsKeyFilePath("/shared/tls.key"),
+	)
+	certFile, keyFile = effectiveBarkTLSFilePaths(
+		shared.barkTlsCertFilePath,
+		shared.barkTlsKeyFilePath,
+		shared.tlsCertFilePath,
+		shared.tlsKeyFilePath,
+	)
+	assert.Equal(t, "/shared/tls.crt", certFile)
+	assert.Equal(t, "/shared/tls.key", keyFile)
+	assert.Equal(t, "/shared/tls.crt", utxorpcCertFile(t, shared))
+}
+
 func newNodeTestConnId(id uint) ouroboros.ConnectionId {
-	return ouroboros.ConnectionId{
-		LocalAddr: &net.TCPAddr{
+	return connection.NewConnectionId(
+		&net.TCPAddr{
 			IP:   net.IPv4(127, 0, 0, 1),
 			Port: 6000,
 		},
-		RemoteAddr: &net.TCPAddr{
+		&net.TCPAddr{
 			IP:   net.IPv4(127, 0, 0, 1),
 			Port: int(id),
 		},
-	}
+	)
 }
 
 type nodeTestSecurityParamLedger struct {
@@ -4547,10 +4806,43 @@ func TestNewOuroborosConfigDoesNotInitiateLegacyLeiosVotes(t *testing.T) {
 	t.Parallel()
 
 	n := &Node{config: NewConfig()}
-	cfg := n.newOuroborosConfig(true, 0, 0)
+	cfg := n.newOuroborosConfig(true, 0)
 
 	assert.False(t, cfg.EnableLeiosVotes,
 		"prototype nodes must diffuse votes over leios-notify")
+}
+
+func TestNewOuroborosConfigCarriesTxSubmissionRate(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		opts []ConfigOptionFunc
+		want int
+	}{
+		{name: "unset takes the default", want: 100},
+		{
+			name: "configured value",
+			opts: []ConfigOptionFunc{WithTxSubmissionMaxPerSecond(250)},
+			want: 250,
+		},
+		{
+			name: "explicit zero disables the limiter",
+			opts: []ConfigOptionFunc{WithTxSubmissionMaxPerSecond(0)},
+			want: 0,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			n := &Node{config: NewConfig(tc.opts...)}
+			assert.Equal(
+				t,
+				tc.want,
+				n.newOuroborosConfig(false, 0).MaxTxSubmissionsPerSecond,
+			)
+		})
+	}
 }
 
 type configTestMempoolRole struct{}
@@ -4567,27 +4859,7 @@ func TestNewOuroborosConfigCarriesMempoolRole(t *testing.T) {
 	role := &configTestMempoolRole{}
 	n := &Node{config: NewConfig(), chainMempool: role}
 
-	assert.Same(t, role, n.newOuroborosConfig(false, 0, 0).ChainMempool)
-}
-
-func TestNewOuroborosConfigCarriesLeiosMinOfferLead(t *testing.T) {
-	t.Parallel()
-
-	lead := uint64(1200)
-	n := &Node{config: NewConfig(
-		WithCardanoNodeConfig(&cardano.CardanoNodeConfig{
-			LeiosMinOfferLead: &lead,
-		}),
-	)}
-	assert.Equal(t, lead, n.newOuroborosConfig(true, 0, 0).LeiosMinOfferLead)
-
-	n = &Node{config: NewConfig()}
-	assert.Equal(
-		t,
-		cardano.DefaultLeiosMinOfferLead,
-		n.newOuroborosConfig(true, 0, 0).LeiosMinOfferLead,
-		"an unconfigured node uses the reference default",
-	)
+	assert.Same(t, role, n.newOuroborosConfig(false, 0).ChainMempool)
 }
 
 // The behind-tip chainsync resync is gated on chain selection having no best
@@ -4596,7 +4868,7 @@ func TestNewOuroborosConfigReportsChainSelectionBestPeer(t *testing.T) {
 	t.Parallel()
 
 	n := &Node{config: NewConfig()}
-	cfg := n.newOuroborosConfig(false, 0, 0)
+	cfg := n.newOuroborosConfig(false, 0)
 	require.NotNil(t, cfg.ChainsyncHasBestPeer)
 	assert.False(t, cfg.ChainsyncHasBestPeer(), "no chain selector")
 
@@ -4731,4 +5003,160 @@ func TestConfigValidateRejectsMagicOutsideGenesis(t *testing.T) {
 		WithNetworkMagic(2), WithCardanoNodeConfig(nodeCfg), listener,
 	)}
 	require.NoError(t, n.configValidate())
+}
+
+// A half-set Bark key pair must fail validation: Bark serves TLS only when
+// both files are set, so it would otherwise serve plaintext with no error.
+func TestConfigValidateRejectsHalfBarkTLSKeyPair(t *testing.T) {
+	t.Parallel()
+	for _, opt := range []ConfigOptionFunc{
+		WithBarkTlsCertFilePath("/bark/tls.crt"),
+		WithBarkTlsKeyFilePath("/bark/tls.key"),
+	} {
+		n := &Node{config: NewConfig(opt)}
+		require.ErrorContains(
+			t, n.configValidate(),
+			"WithBarkTlsCertFilePath and WithBarkTlsKeyFilePath must be "+
+				"set together",
+		)
+	}
+}
+
+// The operator minimum pool margin must reach the ledger the node builds, or
+// the Dijkstra certificate rule and the reward split silently run without it.
+func TestLedgerStateConfigBaseCarriesMinPoolMargin(t *testing.T) {
+	t.Parallel()
+
+	n := &Node{config: Config{minPoolMargin: 150}}
+	require.Equal(t, uint(150), n.ledgerStateConfigBase().MinPoolMargin)
+
+	unset := &Node{}
+	require.Zero(t, unset.ledgerStateConfigBase().MinPoolMargin)
+}
+
+func TestHandleChainSwitchEventActivatesPeerOnFirstHeader(t *testing.T) {
+	t.Parallel()
+
+	state := chainsync.NewStateWithConfig(
+		nil,
+		nil,
+		chainsync.DefaultConfig(),
+	)
+	selector := chainselection.NewChainSelector(
+		chainselection.ChainSelectorConfig{},
+	)
+	conn := newNodeTestConnId(3201)
+	require.True(t, state.AddClientConnId(conn))
+	tip := ochainsync.Tip{
+		Point:       ocommon.NewPoint(100, []byte("selected")),
+		BlockNumber: 10,
+	}
+	require.True(t, selector.UpdatePeerTip(conn, tip, nil))
+	n := &Node{
+		config: Config{
+			logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		},
+		chainsyncState: state,
+		chainSelector:  selector,
+	}
+	switchEvt := event.NewEvent(
+		chainselection.ChainSwitchEventType,
+		chainselection.ChainSwitchEvent{
+			NewConnectionId: conn,
+			NewTip:          tip,
+		},
+	)
+
+	n.handleChainSwitchEvent(switchEvt)
+	require.Nil(t, state.GetClientConnId())
+
+	state.UpdateClientTipWithoutDedup(conn, tip.Point, tip)
+	active := state.GetClientConnId()
+	require.NotNil(t, active)
+	require.Equal(t, conn, *active)
+}
+
+func TestHandleChainSelectedNoneEventDropsHeldSwitch(t *testing.T) {
+	t.Parallel()
+
+	state := chainsync.NewStateWithConfig(
+		nil,
+		nil,
+		chainsync.DefaultConfig(),
+	)
+	selector := chainselection.NewChainSelector(
+		chainselection.ChainSelectorConfig{},
+	)
+	conn := newNodeTestConnId(3202)
+	require.True(t, state.AddClientConnId(conn))
+	tip := ochainsync.Tip{
+		Point:       ocommon.NewPoint(100, []byte("selected")),
+		BlockNumber: 10,
+	}
+	require.True(t, selector.UpdatePeerTip(conn, tip, nil))
+	n := &Node{
+		config: Config{
+			logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		},
+		chainsyncState: state,
+		chainSelector:  selector,
+	}
+	n.handleChainSwitchEvent(event.NewEvent(
+		chainselection.ChainSwitchEventType,
+		chainselection.ChainSwitchEvent{NewConnectionId: conn, NewTip: tip},
+	))
+	selector.RemovePeer(conn)
+	require.Nil(t, selector.GetBestPeer())
+
+	n.handleChainSelectedNoneEvent(event.NewEvent(
+		chainselection.ChainSelectedNoneEventType,
+		chainselection.ChainSelectedNoneEvent{PreviousConnectionId: conn},
+	))
+	state.UpdateClientTipWithoutDedup(conn, tip.Point, tip)
+
+	require.Nil(t, state.GetClientConnId())
+}
+
+func TestHandleChainSelectedNoneEventDropsHeldSwitchForOtherPeer(t *testing.T) {
+	t.Parallel()
+
+	state := chainsync.NewStateWithConfig(
+		nil,
+		nil,
+		chainsync.DefaultConfig(),
+	)
+	selector := chainselection.NewChainSelector(
+		chainselection.ChainSelectorConfig{},
+	)
+	held := newNodeTestConnId(3203)
+	other := newNodeTestConnId(3204)
+	require.True(t, state.AddClientConnId(held))
+	tip := ochainsync.Tip{
+		Point:       ocommon.NewPoint(100, []byte("selected")),
+		BlockNumber: 10,
+	}
+	require.True(t, selector.UpdatePeerTip(held, tip, nil))
+	n := &Node{
+		config: Config{
+			logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		},
+		chainsyncState: state,
+		chainSelector:  selector,
+	}
+	n.handleChainSwitchEvent(event.NewEvent(
+		chainselection.ChainSwitchEventType,
+		chainselection.ChainSwitchEvent{NewConnectionId: held, NewTip: tip},
+	))
+	selector.RemovePeer(held)
+	require.Nil(t, selector.GetBestPeer())
+
+	// A coalesced selected-to-none event can name a later previous peer
+	// than the one whose switch is held.
+	n.handleChainSelectedNoneEvent(event.NewEvent(
+		chainselection.ChainSelectedNoneEventType,
+		chainselection.ChainSelectedNoneEvent{PreviousConnectionId: other},
+	))
+	state.UpdateClientTipWithoutDedup(held, tip.Point, tip)
+
+	require.Nil(t, state.GetClientConnId())
 }

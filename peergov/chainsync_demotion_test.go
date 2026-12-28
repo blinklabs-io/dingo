@@ -26,6 +26,7 @@ import (
 	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/event"
 	ouroboros "github.com/blinklabs-io/gouroboros"
+	gouroboros_connection "github.com/blinklabs-io/gouroboros/connection"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -223,10 +224,10 @@ func publishInboundFrom(pg *PeerGovernor, addr string) {
 	pg.handleInboundConnectionEvent(event.Event{
 		Type: connmanager.InboundConnectionEventType,
 		Data: connmanager.InboundConnectionEvent{
-			ConnectionId: ouroboros.ConnectionId{
-				LocalAddr:  localAddr,
-				RemoteAddr: remoteAddr,
-			},
+			ConnectionId: gouroboros_connection.NewConnectionId(
+				localAddr,
+				remoteAddr,
+			),
 			LocalAddr:            localAddr,
 			RemoteAddr:           remoteAddr,
 			NormalizedRemoteAddr: connmanager.NormalizePeerAddr(addr),

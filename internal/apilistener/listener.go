@@ -340,6 +340,30 @@ func (l *Listener) shutdown(
 	return errors.Join(waitErr, stopErr)
 }
 
+// dropClosedListener removes the already-closed-listener condition from a
+// shutdown result and keeps everything else, including a deadline or
+// cancellation joined with it by a shutdown callback.
+func dropClosedListener(err error) error {
+	if err == nil {
+		return nil
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		var kept []error
+		for _, member := range joined.Unwrap() {
+			if member = dropClosedListener(member); member != nil {
+				kept = append(kept, member)
+			}
+		}
+		return errors.Join(kept...)
+	}
+	if errors.Is(err, net.ErrClosed) &&
+		!errors.Is(err, context.DeadlineExceeded) &&
+		!errors.Is(err, context.Canceled) {
+		return nil
+	}
+	return err
+}
+
 // shutdownServer drains in-flight requests, then closes the listening socket.
 // Closing after the drain, not before, keeps Serve's exit quiet: Shutdown marks
 // the server as shutting down first, so the resulting accept failure surfaces
@@ -350,7 +374,11 @@ func (l *Listener) shutdownServer(
 	ln net.Listener,
 	fn ShutdownFunc,
 ) error {
-	err := fn(ctx, srv)
+	// Shutdown returns the close error of the listener Serve registered, so a
+	// socket already closed by a teardown racing the bind surfaces here as
+	// net.ErrClosed. That is the expected case, not a failure. A callback may
+	// join it with a drain or deadline error, which must still be reported.
+	err := dropClosedListener(fn(ctx, srv))
 	if ln != nil {
 		// Serve closes the listener on its own way out, so an already-closed
 		// listener is the expected case, not a failure.

@@ -105,7 +105,7 @@ VALUES (?, ?, ?, ?)`,
 	)
 	require.NoError(t, err)
 
-	info, err := adapter.EpochProtocolParams(210)
+	info, err := adapter.EpochProtocolParams(t.Context(), 210)
 	require.NoError(t, err)
 	resp := protocolParamsResponse(info)
 
@@ -329,7 +329,7 @@ VALUES (?, ?, ?, ?)`,
 		9:  {"PlutusV1": v1, "PlutusV2": eras.DefaultPlutusV2CostModel},
 		10: {"PlutusV1": v1, "PlutusV2": eras.DefaultPlutusV2CostModel},
 	} {
-		info, err := adapter.EpochProtocolParams(epoch)
+		info, err := adapter.EpochProtocolParams(t.Context(), epoch)
 		require.NoError(t, err)
 		require.NotNil(t, info.CostModelsRaw)
 		assert.Equal(t, want, *info.CostModelsRaw, "epoch %d", epoch)

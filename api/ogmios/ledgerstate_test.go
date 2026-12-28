@@ -36,17 +36,28 @@ type fakeLedgerState struct {
 	epoch  uint64
 	failed error
 
-	pparams  ProtocolParameters
-	pots     TreasuryAndReserves
-	nonces   Nonces
-	stake    []PoolStake
-	rewards  []ProjectedReward
-	requests []ProjectedRewardsRequest
+	pparams    ProtocolParameters
+	pots       TreasuryAndReserves
+	nonces     Nonces
+	stake      []PoolStake
+	rewards    []ProjectedReward
+	requests   []ProjectedRewardsRequest
+	utxos      []UTxO
+	utxoAsks   []UTxORequest
+	accounts   RewardAccounts
+	accAsks    [][]StakeCredential
+	provenance RewardsProvenance
 
 	pools        []StakePool
 	poolRequests []StakePoolsRequest
 	performances StakePoolsPerformances
 	opcerts      map[lcommon.Blake2b224]uint64
+
+	constitution Constitution
+	committee    ConstitutionalCommittee
+	proposals    []GovernanceProposal
+	dreps        DelegateRepresentatives
+	drepRequests [][]lcommon.Credential
 
 	mu     sync.Mutex
 	closed int
@@ -55,6 +66,17 @@ type fakeLedgerState struct {
 func (f *fakeLedgerState) Point(context.Context) (ChainPoint, error) {
 	return f.point, nil
 }
+
+// BlockHeight is ten blocks per slot, so a test can tell it from the slot.
+func (f *fakeLedgerState) BlockHeight(context.Context) (uint64, bool, error) {
+	return f.point.Slot * 10, !f.point.Origin, f.failed
+}
+
+func (f *fakeLedgerState) StartTime(context.Context) (time.Time, error) {
+	return fakeStartTime, f.failed
+}
+
+var fakeStartTime = time.Date(2022, time.October, 25, 0, 0, 0, 0, time.UTC)
 
 func (f *fakeLedgerState) Epoch(context.Context) (uint64, error) {
 	return f.epoch, f.failed
@@ -123,6 +145,32 @@ func (f *fakeLedgerState) ProjectedRewards(
 	return f.rewards, f.failed
 }
 
+func (f *fakeLedgerState) UTxO(
+	_ context.Context,
+	request UTxORequest,
+) ([]UTxO, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.utxoAsks = append(f.utxoAsks, request)
+	return f.utxos, f.failed
+}
+
+func (f *fakeLedgerState) RewardAccounts(
+	_ context.Context,
+	credentials []StakeCredential,
+) (RewardAccounts, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.accAsks = append(f.accAsks, credentials)
+	return f.accounts, f.failed
+}
+
+func (f *fakeLedgerState) RewardsProvenance(
+	context.Context,
+) (RewardsProvenance, error) {
+	return f.provenance, f.failed
+}
+
 func (f *fakeLedgerState) StakePools(
 	_ context.Context,
 	request StakePoolsRequest,
@@ -143,6 +191,34 @@ func (f *fakeLedgerState) OperationalCertificates(
 	context.Context,
 ) (map[lcommon.Blake2b224]uint64, error) {
 	return f.opcerts, f.failed
+}
+
+func (f *fakeLedgerState) Constitution(
+	context.Context,
+) (Constitution, error) {
+	return f.constitution, f.failed
+}
+
+func (f *fakeLedgerState) ConstitutionalCommittee(
+	context.Context,
+) (ConstitutionalCommittee, error) {
+	return f.committee, f.failed
+}
+
+func (f *fakeLedgerState) GovernanceProposals(
+	context.Context,
+) ([]GovernanceProposal, error) {
+	return f.proposals, f.failed
+}
+
+func (f *fakeLedgerState) DelegateRepresentatives(
+	_ context.Context,
+	credentials []lcommon.Credential,
+) (DelegateRepresentatives, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.drepRequests = append(f.drepRequests, credentials)
+	return f.dreps, f.failed
 }
 
 func (f *fakeLedgerState) Close() {
@@ -194,7 +270,7 @@ func (f *fakeLedger) state(i int) *fakeLedgerState {
 func newLedgerSession(t *testing.T, source LedgerStateSource) monitorSession {
 	t.Helper()
 	return monitorSession{
-		t, newSessionFactory(&txSubmission{}, nil, nil, source)(),
+		t, newSessionFactory(&txSubmission{}, nil, nil, source, nil)(),
 	}
 }
 
@@ -264,7 +340,7 @@ func TestLedgerStateReleaseAndReacquire(t *testing.T) {
 func TestLedgerStateIsReleasedWhenTheSessionEnds(t *testing.T) {
 	t.Parallel()
 	source := &fakeLedger{}
-	session := newSessionFactory(&txSubmission{}, nil, nil, source)()
+	session := newSessionFactory(&txSubmission{}, nil, nil, source, nil)()
 	s := monitorSession{t, session}
 	s.requireResult(
 		"acquireLedgerState",
@@ -338,6 +414,7 @@ func TestLedgerStateAcquireParams(t *testing.T) {
 		`{"point":{"slot":1,"id":"00"}}`:   `cannot decode given hash digest from base16 text`,
 		`{"point":{"slot":"x","id":"` + hashA + `"}}`: `Error in $.slot: parsing Word64 failed, expected Number, but encountered String`,
 		`{"point":{"slot":1.5,"id":"` + hashA + `"}}`: `Error in $.slot: parsing Word64 failed, value is either floating or will cause over or underflow 1.5`,
+		`{"point":{"slot":"x"}}`:                      `Error in $.slot: parsing Word64 failed, expected Number, but encountered String`,
 	} {
 		reply := s.call("acquireLedgerState", params)
 		require.Contains(t, reply, "-32600", params)
@@ -458,13 +535,14 @@ func TestSecondsOfIsExact(t *testing.T) {
 	require.Equal(t, "0", string(secondsOf(nil)))
 }
 
-// An HTTP POST ends its session with the response, so holding a ledger state
-// across POSTs is not possible, while a query reads the tip.
-func TestLedgerStateAcquireIsNotServedOverHTTP(t *testing.T) {
+// Ogmios serves acquireLedgerState and releaseLedgerState over HTTP POST, each
+// request on a session of its own, so an acquired state is released with the
+// response and the next request reads the tip.
+func TestLedgerStateAcquireIsServedOverHTTPOneRequestAtATime(t *testing.T) {
 	t.Parallel()
 	source := &fakeLedger{tip: ChainPoint{Slot: 99, ID: hashB}}
 	transport := &transport{
-		newSession: newSessionFactory(&txSubmission{}, nil, nil, source),
+		newSession: newSessionFactory(&txSubmission{}, nil, nil, source, nil),
 	}
 	post := func(body string) string {
 		request := httptest.NewRequest(
@@ -472,21 +550,23 @@ func TestLedgerStateAcquireIsNotServedOverHTTP(t *testing.T) {
 		)
 		response := httptest.NewRecorder()
 		transport.serve(response, request)
+		require.Equal(t, http.StatusOK, response.Code, body)
 		return response.Body.String()
 	}
-	for _, method := range []string{"acquireLedgerState", "releaseLedgerState"} {
-		reply := post(
-			`{"jsonrpc":"2.0","method":"` + method +
-				`","params":{"point":"origin"},"id":1}`,
-		)
-		require.Contains(t, reply, "unknown method", method)
-	}
-	require.Empty(t, source.acquired, "nothing was acquired")
-	require.Contains(
-		t,
-		post(`{"jsonrpc":"2.0","method":"queryLedgerState/epoch","id":1}`),
-		`"result":5`,
-	)
+	require.JSONEq(t,
+		`{"jsonrpc":"2.0","method":"acquireLedgerState","result":`+
+			`{"acquired":"ledgerState","point":{"slot":7,"id":"`+hashA+
+			`"}},"id":1}`,
+		post(`{"jsonrpc":"2.0","method":"acquireLedgerState","params":`+
+			`{"point":{"slot":7,"id":"`+hashA+`"}},"id":1}`))
+	require.Equal(t, 1, source.state(0).closes(), "released with the response")
+	require.JSONEq(t,
+		`{"jsonrpc":"2.0","method":"releaseLedgerState","result":`+
+			`{"released":"ledgerState"},"id":2}`,
+		post(`{"jsonrpc":"2.0","method":"releaseLedgerState","id":2}`))
+	require.Contains(t,
+		post(`{"jsonrpc":"2.0","method":"queryLedgerState/epoch","id":3}`),
+		`"result":5`)
 }
 
 func acquiredOverWebSocket(
@@ -495,7 +575,7 @@ func acquiredOverWebSocket(
 ) (*Server, *websocket.Conn) {
 	t.Helper()
 	server, url := startTestServer(
-		t, newSessionFactory(&txSubmission{}, nil, nil, source),
+		t, newSessionFactory(&txSubmission{}, nil, nil, source, nil),
 	)
 	conn := dialWebSocket(t, url)
 	require.NoError(t, conn.WriteMessage(
@@ -533,4 +613,35 @@ func TestServerStopReleasesTheAcquiredLedgerState(t *testing.T) {
 	require.Equal(
 		t, 1, source.state(0).closes(), "stopping the server releases it",
 	)
+}
+
+func TestNetworkQueriesAnswerFromTheAcquiredPoint(t *testing.T) {
+	t.Parallel()
+	source := &fakeLedger{tip: ChainPoint{Slot: 99, ID: hashB}}
+	s := newLedgerSession(t, source)
+
+	s.requireResult(
+		"queryNetwork/tip", "", `{"slot":99,"id":"`+hashB+`"}`,
+	)
+	s.requireResult("queryNetwork/blockHeight", "", `990`)
+	s.requireResult(
+		"acquireLedgerState",
+		`{"point":{"slot":7,"id":"`+hashA+`"}}`,
+		`{"acquired":"ledgerState","point":{"slot":7,"id":"`+hashA+`"}}`,
+	)
+	s.requireResult(
+		"queryNetwork/tip", "", `{"slot":7,"id":"`+hashA+`"}`,
+	)
+	s.requireResult("queryNetwork/blockHeight", "", `70`)
+	s.requireResult(
+		"queryNetwork/startTime", "", `"2022-10-25T00:00:00Z"`,
+	)
+}
+
+func TestNetworkQueriesAtTheOrigin(t *testing.T) {
+	t.Parallel()
+	s := newLedgerSession(t, &fakeLedger{tip: ChainPoint{Origin: true}})
+
+	s.requireResult("queryNetwork/tip", "", `"origin"`)
+	s.requireResult("queryNetwork/blockHeight", "", `"origin"`)
 }

@@ -128,6 +128,130 @@ func TestBuildBlockAccountsForSelectedWithdrawals(t *testing.T) {
 	require.Equal(t, txs[0].Hash, block.Transactions()[0].Hash().String())
 }
 
+// panicOnceDRepBase panics on the first DRep lookup, which the overlay makes
+// part way through applying a DRep update, and answers every later one.
+type panicOnceDRepBase struct {
+	lcommon.LedgerState
+
+	// panicked is set by the lookup that panicked.
+	panicked bool
+}
+
+func (b *panicOnceDRepBase) DRepRegistration(
+	lcommon.Credential,
+) (*lcommon.DRepRegistration, error) {
+	if !b.panicked {
+		b.panicked = true
+		panic("read panicked")
+	}
+
+	return nil, nil
+}
+
+// balanceRecorder accepts every transaction and records the reward balance
+// each one is validated against.
+type balanceRecorder struct {
+	base     lcommon.LedgerState
+	stakeKey lcommon.Blake2b224
+	balances []uint64
+}
+
+func (v *balanceRecorder) ValidateTx(tx ledger.Transaction) error {
+	return v.ValidateTxWithOverlay(tx, nil, nil, nil)
+}
+
+func (v *balanceRecorder) ValidateTxWithOverlay(
+	_ ledger.Transaction,
+	_ map[utxoref.Key]struct{},
+	_ map[utxoref.Key]lcommon.Utxo,
+	pending *utxoref.StateOverlay,
+) error {
+	state, err := pending.View(v.base, nil, 0)
+	if err != nil {
+		return err
+	}
+
+	balance, err := state.RewardAccountBalance(
+		lcommon.Credential{Credential: v.stakeKey},
+	)
+	if err != nil {
+		return err
+	}
+
+	v.balances = append(v.balances, *balance)
+
+	return nil
+}
+
+// TestBuildBlockRefoldsPendingStateAfterPanic panics while the second
+// candidate's validation folds the first one, and expects every later
+// candidate to see the first withdrawal applied once.
+func TestBuildBlockRefoldsPendingStateAfterPanic(t *testing.T) {
+	t.Parallel()
+	stakeKey := bytes.Repeat([]byte{0xa1}, 28)
+	plain := func(seed byte) map[uint]any {
+		return map[uint]any{
+			0: cbor.Tag{
+				Number: 258,
+				Content: []any{
+					[]any{bytes.Repeat([]byte{seed}, 32), uint64(0)},
+				},
+			},
+			1: []any{[]any{
+				append([]byte{0x61}, make([]byte, 28)...),
+				uint64(1_000_000),
+			}},
+			2: uint64(200_000),
+		}
+	}
+	// The first withdraws 40 and updates a DRep, so that its fold reads the
+	// base after the withdrawal is already applied.
+	first := plain(0x61)
+	first[4] = cbor.Tag{
+		Number: 258,
+		Content: []any{[]any{
+			uint64(18), []any{uint64(0), make([]byte, 28)}, nil,
+		}},
+	}
+	first[5] = map[cbor.ByteString]uint64{
+		cbor.NewByteString(append([]byte{0xe1}, stakeKey...)): 40,
+	}
+
+	var txs []MempoolTransaction
+	for _, body := range []map[uint]any{
+		first, plain(0x62), plain(0x63), plain(0x64),
+	} {
+		txCbor, err := cbor.Encode([]any{body, map[uint]any{}, true, nil})
+		require.NoError(t, err)
+		tx, err := conway.NewConwayTransactionFromCbor(txCbor)
+		require.NoError(t, err)
+		txs = append(txs, MempoolTransaction{
+			Hash: tx.Hash().String(),
+			Cbor: txCbor,
+			Type: conway.TxTypeConway,
+		})
+	}
+
+	validator := &balanceRecorder{}
+	copy(validator.stakeKey[:], stakeKey)
+	validator.base = &panicOnceDRepBase{
+		LedgerState: mockledger.NewLedgerStateBuilder().
+			WithRewardAccountBalance(validator.stakeKey, 100).
+			Build(),
+	}
+	builder := newSelectionTestBuilder(
+		t,
+		&mockMempool{transactions: txs},
+		selectionTestChainTip(),
+		validator,
+	)
+
+	block, _, err := builder.BuildBlock(t.Context(), 1001, 0)
+	require.NoError(t, err)
+	require.Len(t, block.Transactions(), 3)
+	require.Equal(t, []uint64{100, 60, 60}, validator.balances)
+}
+
 func TestSelectValidLeiosTransactionsAccountsForSelectedWithdrawals(
 	t *testing.T,
 ) {

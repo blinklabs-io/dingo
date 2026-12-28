@@ -807,3 +807,66 @@ func TestDRepDelegatorsAtSlotUseLedgerCredentialOrder(t *testing.T) {
 		models.NewStakeCredentialRef(0, keyHash),
 	}, refs)
 }
+
+// TestGovernanceQueriesAnswerTheGenesisEpoch pins the genesis epoch of a
+// chain that starts in Conway: no boundary opened it to record a snapshot,
+// and the ledger starts with a complete DRep pulser over an empty one, so the
+// queries reading the snapshot answer with no stake and nothing ratified.
+func TestGovernanceQueriesAnswerTheGenesisEpoch(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	ls, db := newGovStateLedger(t, models.Epoch{EpochId: 0})
+	cold := repeatedBytes(28, 0x63)
+	require.NoError(
+		t,
+		seedDB(t, db).SetCommitteeMembers(ctx, []*models.CommitteeMember{{
+			ColdCredHash: cold,
+			ExpiresEpoch: 42,
+		}}, nil),
+	)
+
+	reply, err := ls.queryShelleyGovState(ctx, QueryPoint{}, nil)
+	require.NoError(t, err)
+	state := decodeGovStateReply(t, reply)
+	assert.Empty(t, state.Proposals)
+	pulsing, err := state.DecodeDRepPulsingState()
+	require.NoError(t, err)
+	assert.Empty(t, pulsing.Snapshot.DRepDistr)
+	assert.Empty(t, pulsing.Snapshot.DRepState)
+	assert.Empty(t, pulsing.Snapshot.PoolDistr)
+	assert.Empty(t, pulsing.RatifyState.Enacted)
+	assert.Empty(t, pulsing.RatifyState.Expired)
+
+	reply, err = ls.queryShelleyCommitteeMembersState(
+		ctx, committeeMembersStateQuery(nil, nil, nil), QueryPoint{}, nil,
+	)
+	require.NoError(t, err)
+	committee, ok := reply.([]any)[0].(olocalstatequery.CommitteeMembersStateResult)
+	require.True(t, ok)
+	member, ok := committee.Members[olocalstatequery.StakeCredential{
+		Bytes: lcommon.NewBlake2b224(cold),
+	}]
+	require.True(t, ok)
+	assert.Equal(t, olocalstatequery.MemberStatusActive, member.Status)
+	assert.Equal(
+		t,
+		olocalstatequery.NextEpochNoChange,
+		member.NextEpochChange.Change,
+	)
+
+	reply, err = ls.queryShelleyDRepStakeDistr(ctx, nil, QueryPoint{}, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []any{cbor.RawMessage{0xa0}}, reply)
+	_, err = ls.queryShelleySPOStakeDistr(ctx, nil, QueryPoint{}, nil)
+	require.NoError(t, err)
+	_, err = ls.queryShelleyRatifyState(ctx, QueryPoint{}, nil)
+	require.NoError(t, err)
+	_, err = ls.queryShelleyFuturePParams(ctx, QueryPoint{}, nil)
+	require.NoError(t, err)
+
+	// Every later epoch had a boundary, whose snapshot nothing stands in for.
+	later, _ := newGovStateLedger(t, models.Epoch{EpochId: 1, StartSlot: 500})
+	_, err = later.queryShelleyGovState(ctx, QueryPoint{}, nil)
+	require.ErrorContains(t, err, missingBoundarySnapshot)
+}

@@ -112,6 +112,33 @@ func (ls *LedgerState) queryShelleyGetProposals(
 	return []any{ret}, nil
 }
 
+// ledgerProposalsReply re-encodes queryShelleyGetProposals' reply with the
+// ledger's list header rule: ProposalsResult encodes as a Go slice, with a
+// definite-length header at any size, where the ledger writes more than 23
+// proposals indefinite-length.
+func ledgerProposalsReply(reply any, err error) (any, error) {
+	if err != nil {
+		return nil, err
+	}
+	wrapped, ok := reply.([]any)
+	if !ok || len(wrapped) != 1 {
+		return nil, fmt.Errorf("GetProposals answered %T", reply)
+	}
+	proposals, ok := wrapped[0].(olocalstatequery.ProposalsResult)
+	if !ok {
+		return nil, fmt.Errorf("GetProposals answered %T", wrapped[0])
+	}
+	items := make([][]byte, 0, len(proposals))
+	for _, proposal := range proposals {
+		enc, err := proposal.MarshalCBOR()
+		if err != nil {
+			return nil, fmt.Errorf("encode governance action state: %w", err)
+		}
+		items = append(items, enc)
+	}
+	return []any{cbor.RawMessage(encodeLedgerList(items))}, nil
+}
+
 // proposalsEpoch returns the epoch holding the query point: the epoch of the
 // pinned slot, or the epoch at the tip of the read transaction.
 func (ls *LedgerState) proposalsEpoch(
@@ -161,25 +188,11 @@ func (ls *LedgerState) recordedBoundarySnapshot(
 	epoch models.Epoch,
 	at QueryPoint,
 ) (*models.GovernanceBoundarySnapshot, error) {
-	r := ls.governanceBoundaryReader()
-	if r == nil {
-		return nil, nil
-	}
 	var asOf *uint64
 	if at.pinned() {
 		asOf = &at.Slot
 	}
-	snapshot, ok, err := r.GovernanceBoundarySnapshotAt(epoch.EpochId, asOf)
-	if err != nil {
-		return nil, fmt.Errorf(
-			"read governance boundary snapshot of epoch %d: %w",
-			epoch.EpochId, err,
-		)
-	}
-	if !ok || snapshot == nil || snapshot.Epoch != epoch.EpochId {
-		return nil, nil
-	}
-	return snapshot, nil
+	return ls.boundarySnapshot(epoch, asOf)
 }
 
 // boundaryVotes returns the votes on each proposal, keyed by govKey, as they
@@ -220,8 +233,7 @@ func (ls *LedgerState) boundaryVotes(
 				// First cast within the epoch.
 			case last >= start:
 				changed[key] = proposal
-			case vote.DeletedSlot != nil && *vote.DeletedSlot < start:
-				// Removed before the epoch began.
+			case deletedBeforeEpoch(vote, start):
 			default:
 				out[key] = append(out[key], vote)
 			}
@@ -256,6 +268,22 @@ func (ls *LedgerState) boundaryVotes(
 		out[key] = votes
 	}
 	return out, nil
+}
+
+// deletedBeforeEpoch reports whether vote was removed before the epoch
+// beginning at slot start held it. The pool reap soft-deletes a retired
+// pool's vote at start itself, before the epoch's view is taken, so an SPO
+// vote deleted at start is gone; any other vote deleted at start, as a ledger
+// state import or a DRep deregistration in the block at start leaves one, was
+// still held when the epoch began.
+func deletedBeforeEpoch(vote *models.GovernanceVote, start uint64) bool {
+	if vote.DeletedSlot == nil {
+		return false
+	}
+	if vote.VoterType == models.VoterTypeSPO {
+		return *vote.DeletedSlot <= start
+	}
+	return *vote.DeletedSlot < start
 }
 
 // recordedProposalVotes keys the votes a boundary snapshot recorded by
@@ -293,17 +321,16 @@ func (ls *LedgerState) boundaryProposalVotes(
 	if len(proposals) == 0 {
 		return nil, nil
 	}
+	byProposal, err := ls.governanceVoteRowsByProposal(txn, proposals)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]models.GovernanceBoundaryProposalVotes, 0, len(proposals))
 	for _, proposal := range proposals {
 		if proposal == nil {
 			continue
 		}
-		rows, err := ls.governanceVoteRows(
-			txn, proposal.TxHash, proposal.ActionIndex,
-		)
-		if err != nil {
-			return nil, err
-		}
+		rows := byProposal[govKey(proposal.TxHash, proposal.ActionIndex)]
 		// Not nil, so a proposal without votes reads back the same.
 		votes := make([]models.GovernanceBoundaryVote, 0, len(rows))
 		for _, vote := range rows {

@@ -23,6 +23,7 @@ import (
 	"time"
 
 	ouroboros "github.com/blinklabs-io/gouroboros"
+	gouroboros_connection "github.com/blinklabs-io/gouroboros/connection"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
@@ -30,13 +31,13 @@ import (
 )
 
 func starvationConnId(i int) ouroboros.ConnectionId {
-	return ouroboros.ConnectionId{
-		LocalAddr: &net.TCPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 3001},
-		RemoteAddr: &net.TCPAddr{
+	return gouroboros_connection.NewConnectionId(
+		&net.TCPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 3001},
+		&net.TCPAddr{
 			IP:   net.IPv4(10, 1, byte(i/250), byte(i%250+1)),
 			Port: 3001,
 		},
-	}
+	)
 }
 
 func starvationPeer(
@@ -528,4 +529,14 @@ func TestReconcileRefillExcludesInboundHot(t *testing.T) {
 
 	assert.Equal(t, 4, hotCountBySource(pg, PeerSourceP2PGossip),
 		"outbound refill must reach the active target regardless of inbound hot")
+}
+
+// cardano-node has no separate inbound warm or hot target: inbound peers are
+// bounded by the accepted-connections soft limit of 384.
+func TestInboundBudgetDefaultsMatchCardanoNode(t *testing.T) {
+	t.Parallel()
+
+	pg := NewPeerGovernor(PeerGovernorConfig{})
+	assert.Equal(t, 384, pg.config.InboundWarmTarget)
+	assert.Equal(t, 384, pg.config.InboundHotQuota)
 }

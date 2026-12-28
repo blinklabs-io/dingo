@@ -39,7 +39,7 @@ type intersectionLimitLedger struct {
 	err    error
 }
 
-func (l *intersectionLimitLedger) GetIntersectPoint(
+func (l *intersectionLimitLedger) GetFirstIntersectPoint(
 	_ context.Context,
 	points []ocommon.Point,
 ) (*ocommon.Point, error) {
@@ -52,6 +52,12 @@ func (l *intersectionLimitLedger) Tip() ochainsync.Tip {
 	return ochainsync.Tip{
 		Point: ocommon.NewPoint(42, bytes.Repeat([]byte{1}, 32)),
 	}
+}
+
+func (l *intersectionLimitLedger) SettledTip(
+	context.Context,
+) (ochainsync.Tip, error) {
+	return l.Tip(), nil
 }
 
 func TestStreamingIntersectionLimit(t *testing.T) {

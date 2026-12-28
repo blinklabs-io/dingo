@@ -65,6 +65,59 @@ var dijkstraTextRules = map[string][2]int{
 	"url":      {0, 128},
 }
 
+// dijkstraRecordRules are the rules whose values are ledger records that the
+// Dijkstra decoders read through the shared decoders of the earlier eras.
+// From protocol version 12 the reference ledger reads a record's array or map
+// in either length form (decodeRecordNamed with the fields in its body), while
+// before it the record arrays are definite-only (Coders' RecD), which is what
+// the shared decoders enforce. The Dijkstra block, transaction, output and
+// governance decoders rewrite their input to the definite form first; a sample
+// of one of these rules is a record on its own, so it is rewritten here.
+// Plutus data, metadata, scripts and the byte-exact rules keep their encoding
+// and are not listed.
+var dijkstraRecordRules = map[string]struct{}{
+	"alonzo-transaction-output":  {},
+	"anchor":                     {},
+	"babbage-transaction-output": {},
+	"bootstrap-witness":          {},
+	"certificate":                {},
+	"certificates":               {},
+	"constitution":               {},
+	"cost-models":                {},
+	"credential":                 {},
+	"drep":                       {},
+	"drep-voting-thresholds":     {},
+	"ex-unit-prices":             {},
+	"ex-units":                   {},
+	"gov-action-id":              {},
+	"mint":                       {},
+	"multiasset-positive-coin":   {},
+	"operational-cert":           {},
+	"pool-metadata":              {},
+	"pool-voting-thresholds":     {},
+	"proposal-procedures":        {},
+	"protocol-version":           {},
+	"relay":                      {},
+	"transaction-input":          {},
+	"transaction-output":         {},
+	"value":                      {},
+	"vkeywitness":                {},
+	"voter":                      {},
+	"voting-procedure":           {},
+	"voting-procedures":          {},
+	"withdrawals":                {},
+}
+
+// dijkstraRecordForm returns raw with its indefinite-length arrays and maps
+// rewritten to the definite form when rule is a Dijkstra record rule, and raw
+// unchanged otherwise.
+func dijkstraRecordForm(rule string, raw []byte) ([]byte, error) {
+	if _, ok := dijkstraRecordRules[rule]; !ok {
+		return raw, nil
+	}
+	return dijkstra.DefiniteLengthContainers(raw)
+}
+
 // reencodeDijkstra decodes and re-encodes a sample of a rule whose Dijkstra
 // form differs from Conway's. It reports false for the rules that follow the
 // Conway implementation.

@@ -16,6 +16,22 @@ package forging
 
 import "github.com/blinklabs-io/gouroboros/cbor"
 
+// dijkstraBodySizeWithTransaction accounts for the raw transaction and any
+// growth in the transaction array's CBOR header. An empty RawMessage encodes
+// as CBOR null.
+func dijkstraBodySizeWithTransaction(
+	current uint64,
+	txCount int,
+	transaction cbor.RawMessage,
+) uint64 {
+	txBytes := len(transaction)
+	if txBytes == 0 {
+		txBytes = 1
+	}
+	return current + uint64(txBytes) +
+		uint64(cbor.ArrayHeaderSize(txCount+1)-cbor.ArrayHeaderSize(txCount))
+}
+
 type segmentedBodySize struct {
 	payloadSize   uint64
 	txCount       int

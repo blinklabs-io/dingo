@@ -17,6 +17,7 @@ package sqlstore
 import (
 	"cmp"
 	"context"
+	"database/sql"
 	"fmt"
 	"slices"
 	"strings"
@@ -29,9 +30,11 @@ import (
 // never deleted: a rollback or prune removes holdings only, so every read
 // joins holdings and an identity with none is invisible.
 //
-// No identity id is cached across statements. The store has no hook for a
-// rolled-back transaction or savepoint, so a cached id could name an identity
-// that was never committed.
+// Resolved ids are cached on the Store (asset_identity_cache.go). An id is
+// published to other transactions only once its own transaction commits, and
+// a rollback or a rollback to a savepoint drops what that transaction
+// resolved, so the cache never names an identity that was not committed.
+// Misses are looked up by assetIdentityLookupQuery, one text for every batch.
 
 // insertAssetHoldingQuery stores one holding when the asset's identity
 // already exists. It affects no row when the identity is missing or the
@@ -117,49 +120,59 @@ const (
 	holdingRowAmount
 )
 
+const (
+	mintBurnRowTransaction = iota
+	mintBurnRowPolicy
+	mintBurnRowName
+	mintBurnRowSlot
+	mintBurnRowQuantity
+	mintBurnRowTxIndex
+)
+
 type assetIdentityKey struct {
 	policy string
 	name   string
 }
 
-// flushAssetHoldings writes queued holdings. It resolves the distinct assets
-// with chunked selects, inserts the identities that are missing, resolves
-// those again, then inserts the holdings in (utxo_id, asset_id) order so they
-// append to the primary key.
-func flushAssetHoldings(
+// ensureAssetIdentities returns the id of every asset in keys, creating the
+// identities that are missing. It resolves the distinct assets with chunked
+// selects, inserts the missing ones in key order and resolves those again.
+func ensureAssetIdentities(
 	ctx context.Context,
 	db queryer,
 	s *Store,
-	rows [][]any,
+	all []assetIdentityKey,
 	parameterLimit int,
-) error {
-	if len(rows) == 0 {
-		return nil
-	}
-	seen := make(map[assetIdentityKey]struct{}, len(rows))
-	keys := make([]assetIdentityKey, 0, len(rows))
-	for _, row := range rows {
-		key := assetIdentityKey{
-			policy: string(
-				row[holdingRowPolicy].([]byte),
-			), //nolint:forcetypeassert
-			name: string(
-				row[holdingRowName].([]byte),
-			), //nolint:forcetypeassert
-		}
+) (map[assetIdentityKey]int64, error) {
+	seen := make(map[assetIdentityKey]struct{}, len(all))
+	keys := make([]assetIdentityKey, 0, len(all))
+	for _, key := range all {
 		if _, ok := seen[key]; !ok {
 			seen[key] = struct{}{}
 			keys = append(keys, key)
 		}
 	}
+	tx, _ := unwrapQueryer(db).(*sql.Tx)
+	_, plainDB := unwrapQueryer(db).(*sql.DB)
+	cacheable := s != nil && (tx != nil || plainDB)
 	ids := make(map[assetIdentityKey]int64, len(keys))
+	var uncached []assetIdentityKey
+	for _, key := range keys {
+		if cacheable {
+			if id, ok := s.assetIDs.get(tx, key); ok {
+				ids[key] = id
+				continue
+			}
+		}
+		uncached = append(uncached, key)
+	}
 	if err := resolveAssetIdentities(
-		ctx, db, keys, ids, parameterLimit, false,
+		ctx, db, s, uncached, ids, parameterLimit, false,
 	); err != nil {
-		return err
+		return nil, err
 	}
 	var missing []assetIdentityKey
-	for _, key := range keys {
+	for _, key := range uncached {
 		if _, ok := ids[key]; !ok {
 			missing = append(missing, key)
 		}
@@ -176,7 +189,7 @@ func flushAssetHoldings(
 		if err := insertAssetIdentities(
 			ctx, db, s, missing, parameterLimit,
 		); err != nil {
-			return err
+			return nil, err
 		}
 		// A concurrent writer may have created an identity this call's
 		// insert skipped. On the engines with snapshot reads that row is
@@ -184,10 +197,128 @@ func flushAssetHoldings(
 		wrapped, wrappedOK := unwrapDialectQueryer(db)
 		lock := wrappedOK && wrapped.dialect != "sqlite"
 		if err := resolveAssetIdentities(
-			ctx, db, missing, ids, parameterLimit, lock,
+			ctx, db, s, missing, ids, parameterLimit, lock,
 		); err != nil {
-			return err
+			return nil, err
 		}
+	}
+	if cacheable {
+		for _, key := range uncached {
+			if id, ok := ids[key]; ok {
+				s.assetIDs.stage(tx, key, id)
+			}
+		}
+	}
+	return ids, nil
+}
+
+// flushAssetMintBurn writes queued mint and burn events keyed by transaction
+// and asset id, in key order so they append to the primary key. A transaction
+// that names an asset twice keeps its first event, as the unique key did. It
+// then folds the events' first positions into minted_asset.
+func flushAssetMintBurn(
+	ctx context.Context,
+	db queryer,
+	s *Store,
+	rows [][]any,
+	parameterLimit int,
+) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	keys := make([]assetIdentityKey, 0, len(rows))
+	for _, row := range rows {
+		keys = append(keys, assetIdentityKey{
+			policy: string(
+				row[mintBurnRowPolicy].([]byte),
+			), //nolint:forcetypeassert
+			name: string(
+				row[mintBurnRowName].([]byte),
+			), //nolint:forcetypeassert
+		})
+	}
+	ids, err := ensureAssetIdentities(ctx, db, s, keys, parameterLimit)
+	if err != nil {
+		return err
+	}
+	type event struct {
+		transaction int64
+		asset       int64
+		row         []any
+	}
+	events := make([]event, len(rows))
+	for i, row := range rows {
+		id, ok := ids[keys[i]]
+		if !ok {
+			return fmt.Errorf(
+				"resolve asset identity %x/%x: not found after insert",
+				keys[i].policy, keys[i].name,
+			)
+		}
+		transaction, _ := row[mintBurnRowTransaction].(int64)
+		events[i] = event{transaction: transaction, asset: id, row: row}
+	}
+	slices.SortStableFunc(events, func(a, b event) int {
+		return cmp.Or(
+			cmp.Compare(a.transaction, b.transaction),
+			cmp.Compare(a.asset, b.asset),
+		)
+	})
+	const width = 5
+	perStatement := max(1, parameterLimit/width)
+	for start := 0; start < len(events); start += perStatement {
+		end := min(start+perStatement, len(events))
+		args := make([]any, 0, (end-start)*width)
+		for _, item := range events[start:end] {
+			args = append(args,
+				item.transaction, item.asset,
+				item.row[mintBurnRowSlot],
+				item.row[mintBurnRowTxIndex],
+				item.row[mintBurnRowQuantity],
+			)
+		}
+		query := "-- name: InsertAssetMintBurnBatch :exec\n" +
+			"INSERT INTO asset_mint_burn " +
+			"(transaction_id, asset_id, slot, tx_index, quantity) VALUES " +
+			strings.TrimSuffix(
+				strings.Repeat("(?, ?, ?, ?, ?), ", end-start), ", ",
+			) +
+			"\nON CONFLICT (transaction_id, asset_id) DO NOTHING"
+		if err := s.execBatch(ctx, db, query, args...); err != nil {
+			return fmt.Errorf("insert asset_mint_burn rows: %w", err)
+		}
+	}
+	return s.recordMintedAssets(ctx, db, rows, parameterLimit)
+}
+
+// flushAssetHoldings writes queued holdings. It resolves the distinct assets
+// with chunked selects, inserts the identities that are missing, resolves
+// those again, then inserts the holdings in (utxo_id, asset_id) order so they
+// append to the primary key.
+func flushAssetHoldings(
+	ctx context.Context,
+	db queryer,
+	s *Store,
+	rows [][]any,
+	parameterLimit int,
+) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	keys := make([]assetIdentityKey, 0, len(rows))
+	for _, row := range rows {
+		keys = append(keys, assetIdentityKey{
+			policy: string(
+				row[holdingRowPolicy].([]byte),
+			), //nolint:forcetypeassert
+			name: string(
+				row[holdingRowName].([]byte),
+			), //nolint:forcetypeassert
+		})
+	}
+	ids, err := ensureAssetIdentities(ctx, db, s, keys, parameterLimit)
+	if err != nil {
+		return err
 	}
 	type holding struct {
 		utxo   any
@@ -257,35 +388,66 @@ func flushAssetHoldings(
 	return nil
 }
 
-// resolveAssetIdentities adds the id of each key that exists to ids. With lock
-// set the select reads the latest committed identities, not the transaction's
-// snapshot.
+// assetIdentityLookupSize is the number of assets one identity lookup asks
+// about. Every lookup binds exactly this many pairs, padded with NULLs that
+// match nothing, so the statement text is the same for every batch and the
+// store prepares it once.
+const assetIdentityLookupSize = 64
+
+func assetIdentityLookupRows(parameterLimit int) int {
+	return max(1, min(assetIdentityLookupSize, parameterLimit/2))
+}
+
+// assetIdentityLookupQuery returns the lookup of rows assets, which with lock
+// set reads the latest committed identities, not the transaction's snapshot.
+func assetIdentityLookupQuery(rows int, lock bool) string {
+	query := "-- name: ResolveAssetIdentityBatch :many\n" +
+		"SELECT id, policy_id, name FROM asset_identity WHERE " +
+		strings.TrimSuffix(
+			strings.Repeat("(policy_id = ? AND name = ?) OR ", rows),
+			" OR ",
+		)
+	if lock {
+		query += "\nFOR SHARE"
+	}
+	return query
+}
+
+// resolveAssetIdentities adds the id of each key that exists to ids, in
+// lookups of a fixed size.
 func resolveAssetIdentities(
 	ctx context.Context,
 	db queryer,
+	s *Store,
 	keys []assetIdentityKey,
 	ids map[assetIdentityKey]int64,
 	parameterLimit int,
 	lock bool,
 ) error {
-	perStatement := max(1, parameterLimit/2)
+	perStatement := assetIdentityLookupRows(parameterLimit)
+	query := assetIdentityLookupQuery(perStatement, lock)
 	for start := 0; start < len(keys); start += perStatement {
 		end := min(start+perStatement, len(keys))
-		args := make([]any, 0, (end-start)*2)
+		args := make([]any, 0, perStatement*2)
 		for _, key := range keys[start:end] {
 			args = append(args, []byte(key.policy), []byte(key.name))
 		}
-		query := "-- name: ResolveAssetIdentityBatch :many\n" +
-			"SELECT id, policy_id, name FROM asset_identity WHERE " +
-			strings.TrimSuffix(
-				strings.Repeat("(policy_id = ? AND name = ?) OR ", end-start),
-				" OR ",
-			)
-		if lock {
-			query += "\nFOR SHARE"
+		for len(args) < perStatement*2 {
+			args = append(args, nil)
 		}
 		if err := func() error {
-			rows, err := db.QueryContext(ctx, query, args...)
+			var (
+				rows *sql.Rows
+				err  error
+			)
+			switch {
+			case s == nil:
+				rows, err = db.QueryContext(ctx, query, args...)
+			case lock:
+				rows, err = s.queryBatch(ctx, db, query, args...)
+			default:
+				rows, err = s.queryRowsCached(ctx, db, query, args...)
+			}
 			if err != nil {
 				return fmt.Errorf("resolve asset identities: %w", err)
 			}

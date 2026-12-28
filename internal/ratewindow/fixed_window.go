@@ -78,6 +78,21 @@ func (w *FixedWindow) Admit(peer string, now time.Time) Decision {
 	return Admitted
 }
 
+// ReleasePeer returns one unit of a peer's admission that was granted by
+// Admit at admittedAt, leaving the process-wide count unchanged. Callers use
+// it when the admitted work proved productive and should not count toward
+// the peer's own share, while the process-wide limit keeps bounding the total
+// work done. It is a no-op once the window that granted the unit has ended,
+// so a release can never credit a peer in a later window.
+func (w *FixedWindow) ReleasePeer(peer string, admittedAt time.Time) {
+	if w.started.IsZero() || w.started.After(admittedAt) {
+		return
+	}
+	if count := w.counts[peer]; count > 0 {
+		w.counts[peer] = count - 1
+	}
+}
+
 // Record increments one peer's counter. It returns false when the peer map is
 // full and the key is new; this keeps misbehavior tracking bounded without
 // scanning stale entries on each update.

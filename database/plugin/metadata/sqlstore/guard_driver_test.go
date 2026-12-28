@@ -16,8 +16,11 @@ package sqlstore
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -104,4 +107,64 @@ func TestOpenGuardedDBWithoutAGuardIsPlain(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
 	_, err = db.Exec("CREATE TABLE forbidden (id INTEGER)")
 	require.NoError(t, err)
+}
+
+// stallingDriver opens SQLite connections, stalling the first open after the
+// connection exists until release is closed.
+type stallingDriver struct {
+	inner   driver.Driver
+	opened  chan struct{}
+	release chan struct{}
+	opens   atomic.Int64
+}
+
+func (d *stallingDriver) Open(dsn string) (driver.Conn, error) {
+	conn, err := d.inner.Open(dsn)
+	if err != nil {
+		return nil, err
+	}
+	if d.opens.Add(1) == 1 {
+		close(d.opened)
+		<-d.release
+	}
+	return conn, nil
+}
+
+var stallingDriverSequence atomic.Int64
+
+func TestRetirableDBRefusesConnectionOpenedAcrossAdvance(t *testing.T) {
+	t.Parallel()
+	probe, err := sql.Open("sqlite", ":memory:")
+	require.NoError(t, err)
+	drv := &stallingDriver{
+		inner:   probe.Driver(),
+		opened:  make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	require.NoError(t, probe.Close())
+	name := fmt.Sprintf("sqlite_stalling_%d", stallingDriverSequence.Add(1))
+	sql.Register(name, drv)
+
+	epoch := &ConnEpoch{}
+	dsn := "file:" + filepath.Join(t.TempDir(), "retire.sqlite")
+	db, err := OpenRetirableDB(name, dsn, "sqlite", false, nil, epoch)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+
+	// The first connection has opened, and so may have loaded statistics,
+	// when the epoch advances; database/sql then hands it to this query
+	// without calling IsValid or ResetSession.
+	done := make(chan error, 1)
+	go func() {
+		var one int
+		done <- db.QueryRowContext(context.Background(), "SELECT 1").Scan(&one)
+	}()
+	<-drv.opened
+	epoch.Advance()
+	close(drv.release)
+	require.NoError(t, <-done)
+	require.Equal(
+		t, int64(2), drv.opens.Load(),
+		"the query must run on a connection opened after the advance",
+	)
 }

@@ -110,7 +110,10 @@ type BlockfrostNode interface {
 
 	// EpochProtocolParams returns protocol parameters for a
 	// specific epoch.
-	EpochProtocolParams(epoch uint64) (ProtocolParamsInfo, error)
+	EpochProtocolParams(
+		ctx context.Context,
+		epoch uint64,
+	) (ProtocolParamsInfo, error)
 
 	// Network returns current network supply and stake information.
 	Network(ctx context.Context) (NetworkInfo, error)
@@ -283,7 +286,10 @@ type BlockfrostNode interface {
 	) ([]PoolUpdateInfo, int, error)
 
 	// PoolMetadata returns the registered metadata for a pool.
-	PoolMetadata(poolID string) (PoolMetadataInfo, error)
+	PoolMetadata(
+		ctx context.Context,
+		poolID string,
+	) (PoolMetadataInfo, error)
 
 	// PoolDetail returns the OpenAPI pool detail object for the requested
 	// pool (bech32 or hex ID), computing epoch-sensitive aggregates
@@ -345,7 +351,11 @@ type BlockfrostNode interface {
 
 	// TransactionEvaluate evaluates script execution units for raw transaction
 	// CBOR without submitting the transaction. Inputs found in the
-	// additional UTxOs resolve to them before the ledger's UTxO set. Shelley
+	// additional UTxOs resolve to them before the ledger's UTxO set, except
+	// that an entry the ledger also holds is dropped when it agrees with the
+	// ledger's output or names no output, so the ledger's own is used; a
+	// disagreeing entry is reported as an overlap, and an entry with no
+	// output that the ledger lacks returns ErrAdditionalUtxoUnresolved. Shelley
 	// through Mary transactions return an *IncompatibleEraError, and Byron
 	// transactions return ErrInvalidTransaction.
 	TransactionEvaluate(

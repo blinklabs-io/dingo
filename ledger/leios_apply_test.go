@@ -443,51 +443,85 @@ func TestApplyEndorserBlockRejectsSameClosureDoubleConsume(t *testing.T) {
 	}
 }
 
-func TestLeiosAnnouncementValidationAcceptsPriorClosureConsume(t *testing.T) {
+// An endorser block is validated against the ledger state its announcing
+// ranking block leaves. An input consumed at or before that block is gone. One
+// consumed by a later block, as when a certified closure is committed while the
+// announcing block is still the ledger tip, was live in that state.
+func TestLeiosAnnouncementValidationSeesAnnouncingBlockState(t *testing.T) {
 	t.Parallel()
 
-	ls, db := newLeiosApplyTestLedger(t)
-	enableLeiosApplyInputValidation(ls)
-	rawProducer, producerTx := leiosApplyTestProducerTx(t, 0xd1)
-	producerHash := producerTx.Hash().Bytes()
-	rawFirst, _ := leiosApplyTestSpendingTx(t, 0xd2, producerHash, 0)
-	rawSecond, _ := leiosApplyTestSpendingTx(t, 0xd3, producerHash, 0)
+	const announcingSlot = uint64(10_100)
+	for _, tc := range []struct {
+		name      string
+		spendSlot uint64
+		spent     bool
+	}{
+		{name: "consumed before", spendSlot: announcingSlot - 1, spent: true},
+		{name: "consumed by it", spendSlot: announcingSlot, spent: true},
+		{name: "consumed after", spendSlot: announcingSlot + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-	_, err := leiosApplyTestApplyEndorserBlock(
-		t, ls, db, leiosApplyTestRankingPoint(0x31), 1, 920,
-		leiosApplyTestEbHash(0xd4), rawProducer,
-	)
-	require.NoError(t, err)
-	_, err = leiosApplyTestApplyEndorserBlock(
-		t, ls, db, leiosApplyTestRankingPoint(0x32), 2, 921,
-		leiosApplyTestEbHash(0xd5), rawFirst,
-	)
-	require.NoError(t, err)
+			ls, db := newLeiosApplyTestLedger(t)
+			enableLeiosApplyBadInputsValidation(ls)
+			rawProducer, producerTx := leiosApplyTestProducerTx(t, 0xd1)
+			producerHash := producerTx.Hash().Bytes()
+			rawFirst, _ := leiosApplyTestSpendingTx(t, 0xd2, producerHash, 0)
+			rawSecond, _ := leiosApplyTestSpendingTx(t, 0xd3, producerHash, 0)
 
-	parentHash := bytes.Repeat([]byte{0xd6}, lcommon.Blake2b256Size)
-	ls.currentTip = ochainsync.Tip{
-		Point:       ocommon.NewPoint(922, parentHash),
-		BlockNumber: 3,
-	}
-	ls.publishSnapshotsLocked()
-	header := &dijkstra.DijkstraBlockHeader{
-		BabbageBlockHeader: babbage.BabbageBlockHeader{
-			Body: babbage.BabbageBlockHeaderBody{
-				BlockNumber: 4,
-				Slot:        923,
-				PrevHash:    lcommon.NewBlake2b256(parentHash),
-				ProtoVersion: babbage.BabbageProtoVersion{
-					Major: dijkstra.MinProtocolVersionDijkstra,
+			_, err := leiosApplyTestApplyEndorserBlock(
+				t, ls, db, leiosApplyTestRankingPoint(0x31), 1, 920,
+				leiosApplyTestEbHash(0xd4), rawProducer,
+			)
+			require.NoError(t, err)
+			spendPoint := leiosApplyTestRankingPoint(0x32)
+			spendPoint.Slot = tc.spendSlot
+			_, err = leiosApplyTestApplyEndorserBlock(
+				t, ls, db, spendPoint, 2, 921,
+				leiosApplyTestEbHash(0xd5), rawFirst,
+			)
+			require.NoError(t, err)
+
+			header := &dijkstra.DijkstraBlockHeader{
+				BabbageBlockHeader: babbage.BabbageBlockHeader{
+					Body: babbage.BabbageBlockHeaderBody{
+						BlockNumber: 3,
+						Slot:        announcingSlot,
+						PrevHash: lcommon.NewBlake2b256(
+							bytes.Repeat([]byte{0xd6}, lcommon.Blake2b256Size),
+						),
+						ProtoVersion: babbage.BabbageProtoVersion{
+							Major: dijkstra.MinProtocolVersionDijkstra,
+						},
+					},
 				},
-			},
-		},
+			}
+			ls.currentTip = ochainsync.Tip{
+				Point: ocommon.NewPoint(
+					announcingSlot, header.Hash().Bytes(),
+				),
+				BlockNumber: 3,
+			}
+			ls.publishSnapshotsLocked()
+
+			err = ls.ValidateLeiosEndorserBlockTransactions(
+				t.Context(),
+				header,
+				LeiosEndorserBlockBasisHash(header),
+				[][]byte{rawSecond},
+			)
+			if tc.spent {
+				var badInputs shelley.BadInputsUtxoError
+				require.ErrorAs(
+					t, err, &badInputs,
+					"an input already consumed must be rejected",
+				)
+				return
+			}
+			require.NoError(t, err)
+		})
 	}
-	require.NoError(t, ls.ValidateLeiosEndorserBlockTransactions(
-		t.Context(),
-		header,
-		LeiosValidationParentHash(header),
-		[][]byte{rawSecond},
-	))
 }
 
 func TestApplyEndorserBlockKeepsProtocolParamFaultRetryable(t *testing.T) {
@@ -2683,7 +2717,7 @@ func TestUntickedClosureEventsWaitForCertifyingBlockCommit(t *testing.T) {
 		}
 	}
 	require.NoError(t, db.Transaction(t.Context(), true).Do(func(txn *database.Txn) error {
-		_, _, err := ls.applyEndorserBlockInContext(t.Context(), txn, point, 1, 990, leiosApplyTestEbHash(0xB3), []cbor.RawMessage{closure}, &contextSlot)
+		_, _, err := ls.applyEndorserBlockInContext(t.Context(), txn, point, 1, 990, leiosApplyTestEbHash(0xB3), []cbor.RawMessage{closure}, &contextSlot, nil)
 		return err
 	}))
 	require.Empty(t, readPublished(), "rollover alone must not publish certifying-block transaction events")
@@ -2719,7 +2753,7 @@ func TestRollbackSameTipRemovesUntickedClosure(t *testing.T) {
 	closure, tx := leiosApplyTestProducerTx(t, 0xC1)
 	contextSlot := fixture.ancestorTip.Point.Slot
 	require.NoError(t, ls.db.Transaction(t.Context(), true).Do(func(txn *database.Txn) error {
-		_, _, err := ls.applyEndorserBlockInContext(t.Context(), txn, fixture.currentTip.Point, fixture.currentTip.BlockNumber, contextSlot, leiosApplyTestEbHash(0xC2), []cbor.RawMessage{closure}, &contextSlot)
+		_, _, err := ls.applyEndorserBlockInContext(t.Context(), txn, fixture.currentTip.Point, fixture.currentTip.BlockNumber, contextSlot, leiosApplyTestEbHash(0xC2), []cbor.RawMessage{closure}, &contextSlot, nil)
 		return err
 	}))
 	require.NotNil(t, ls.untickedClosure)
@@ -2742,7 +2776,7 @@ func TestRollbackAheadOfParentRemovesUntickedClosure(t *testing.T) {
 	closure, tx := leiosApplyTestProducerTx(t, 0xC1)
 	contextSlot := fixture.ancestorTip.Point.Slot
 	require.NoError(t, ls.db.Transaction(t.Context(), true).Do(func(txn *database.Txn) error {
-		_, _, err := ls.applyEndorserBlockInContext(t.Context(), txn, fixture.currentTip.Point, fixture.currentTip.BlockNumber, contextSlot, leiosApplyTestEbHash(0xC2), []cbor.RawMessage{closure}, &contextSlot)
+		_, _, err := ls.applyEndorserBlockInContext(t.Context(), txn, fixture.currentTip.Point, fixture.currentTip.BlockNumber, contextSlot, leiosApplyTestEbHash(0xC2), []cbor.RawMessage{closure}, &contextSlot, nil)
 		return err
 	}))
 	require.NotNil(t, ls.untickedClosure)
@@ -2801,6 +2835,245 @@ func TestApplyEndorserBlockPreverifiesSignaturesAndRollsBackInvalidClosure(t *te
 				require.Equal(t, 2, applied)
 				requireLeiosApplyTestTxCount(t, ls, 2)
 			}
+		})
+	}
+}
+
+// leiosApplyTestReferencingTx builds a Dijkstra endorser transaction that
+// only references refTxId#0, producing a single output.
+func leiosApplyTestReferencingTx(
+	t *testing.T,
+	seed byte,
+	refTxId []byte,
+) (cbor.RawMessage, lcommon.Transaction) {
+	t.Helper()
+	addr := append([]byte{0x60}, bytes.Repeat([]byte{seed}, 28)...)
+	bodyCbor, err := cbor.Encode(map[uint]any{
+		0:  cbor.Tag{Number: 258, Content: []any{}},
+		1:  []any{map[uint]any{0: addr, 1: uint64(500_000)}},
+		2:  uint64(200_000) + uint64(seed),
+		18: cbor.Tag{Number: 258, Content: []any{[]any{refTxId, uint64(0)}}},
+	})
+	require.NoError(t, err)
+	return leiosApplyTestTxFromBody(t, bodyCbor)
+}
+
+// A closure [B, A, B] where B references output R and A spends R takes
+// capacity for every entry, including the final B that is not applied again.
+// The final B is measured after A spent R, so its reference script must
+// resolve from the closure's own state: counting it as zero would admit a
+// closure one reference script over the bound.
+func TestApplyEndorserBlockClosureCountsSkippedTxReferenceScript(t *testing.T) {
+	t.Parallel()
+
+	const scriptSize = 1000
+	script := bytes.Repeat([]byte{0x51}, scriptSize)
+	scriptRef, err := cbor.Encode([]any{uint(3), script})
+	require.NoError(t, err)
+
+	cases := []struct {
+		name         string
+		refScriptCap uint32
+		accepted     bool
+	}{
+		// B, A and the repeated B each count the script once.
+		{"cap holds three measurements", 3 * scriptSize, true},
+		{"cap one short of three measurements", 3*scriptSize - 1, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ls, db := newLeiosApplyTestLedger(t)
+			pparams, ok := ls.currentPParams.(*dijkstra.DijkstraProtocolParameters)
+			require.True(t, ok)
+			pparams.MaxRefScriptSizePerEndorserBlock = tc.refScriptCap
+			ls.publishSnapshotsLocked()
+
+			refTxId := bytes.Repeat([]byte{0xd1}, lcommon.Blake2b256Size)
+			addr := append([]byte{0x60}, bytes.Repeat([]byte{0xd2}, 28)...)
+			output, err := cbor.Encode(map[uint]any{
+				0: addr,
+				1: uint64(2_000_000),
+				3: cbor.Tag{Number: 24, Content: scriptRef},
+			})
+			require.NoError(t, err)
+			fxSeedOutput(t, db, refTxId, 0, 1, output)
+
+			rawB, _ := leiosApplyTestReferencingTx(t, 0xd3, refTxId)
+			rawA, txA := leiosApplyTestSpendingTx(t, 0xd4, refTxId, 0)
+
+			_, err = leiosApplyTestApplyEndorserBlock(
+				t, ls, db, leiosApplyTestRankingPoint(0x31), 1, 920,
+				leiosApplyTestEbHash(0xd5), rawB, rawA, rawB,
+			)
+			if tc.accepted {
+				require.NoError(t, err)
+				require.False(t, outputLiveIn(t, ls, refTxId, 0))
+				requireLeiosApplyTestApplied(t, ls, txA.Hash().Bytes())
+				return
+			}
+			require.ErrorIs(t, err, ErrInvalidLeiosEndorserBlockTransactions)
+			require.ErrorContains(t, err, "exceeds protocol capacity")
+		})
+	}
+}
+
+// A transaction an earlier endorser block already applied is skipped in a
+// later closure but still takes capacity. Its reference script may sit in an
+// output that block also spent, so it resolves from stored state, spent
+// outputs included.
+func TestApplyEndorserBlockClosureCountsHeldTxWithSpentReferenceScript(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	const scriptSize = 1000
+	scriptRef, err := cbor.Encode([]any{
+		uint(3), bytes.Repeat([]byte{0x51}, scriptSize),
+	})
+	require.NoError(t, err)
+
+	cases := []struct {
+		name         string
+		refScriptCap uint32
+		accepted     bool
+	}{
+		{"cap holds one measurement", scriptSize, true},
+		{"cap one short of one measurement", scriptSize - 1, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ls, db := newLeiosApplyTestLedger(t)
+			addr := append([]byte{0x60}, bytes.Repeat([]byte{0xe2}, 28)...)
+			// The producer's body is what resolves R once it is spent.
+			producerBody, err := cbor.Encode(map[uint]any{
+				0: cbor.Tag{Number: 258, Content: []any{}},
+				1: []any{map[uint]any{
+					0: addr,
+					1: uint64(2_000_000),
+					3: cbor.Tag{Number: 24, Content: scriptRef},
+				}},
+				2: uint64(200_000),
+			})
+			require.NoError(t, err)
+			rawP, txP := leiosApplyTestTxFromBody(t, producerBody)
+			refTxId := txP.Hash().Bytes()
+			rawB, _ := leiosApplyTestReferencingTx(t, 0xe3, refTxId)
+			rawA, _ := leiosApplyTestSpendingTx(t, 0xe4, refTxId, 0)
+			_, err = leiosApplyTestApplyEndorserBlock(
+				t, ls, db, leiosApplyTestRankingPoint(0x40), 1, 929,
+				leiosApplyTestEbHash(0xe7), rawP,
+			)
+			require.NoError(t, err)
+
+			// The first block applies B and A, so R is spent when the second
+			// block holds B again. Its bound is the one under test.
+			_, err = leiosApplyTestApplyEndorserBlock(
+				t, ls, db, leiosApplyTestRankingPoint(0x41), 2, 930,
+				leiosApplyTestEbHash(0xe5), rawB, rawA,
+			)
+			require.NoError(t, err)
+			require.False(t, outputLiveIn(t, ls, refTxId, 0))
+
+			pparams, ok := ls.currentPParams.(*dijkstra.DijkstraProtocolParameters)
+			require.True(t, ok)
+			pparams.MaxRefScriptSizePerEndorserBlock = tc.refScriptCap
+			ls.publishSnapshotsLocked()
+
+			_, err = leiosApplyTestApplyEndorserBlock(
+				t, ls, db, leiosApplyTestRankingPoint(0x42), 3, 931,
+				leiosApplyTestEbHash(0xe6), rawB,
+			)
+			if tc.accepted {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, ErrInvalidLeiosEndorserBlockTransactions)
+			require.ErrorContains(t, err, "exceeds protocol capacity")
+		})
+	}
+}
+
+// A transaction that fails phase-2 validation consumes only its collateral,
+// yet the reference-script measure reads its regular inputs. When a later
+// closure transaction spends that regular input, the repeated invalid
+// transaction is skipped but must still resolve it from stored state, as its
+// first application did.
+func TestApplyEndorserBlockClosureCountsSkippedInvalidTxRegularInput(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	const scriptSize = 1000
+	scriptRef, err := cbor.Encode([]any{
+		uint(3), bytes.Repeat([]byte{0x51}, scriptSize),
+	})
+	require.NoError(t, err)
+
+	cases := []struct {
+		name         string
+		refScriptCap uint32
+		accepted     bool
+	}{
+		// I, A and the repeated I each count the script once.
+		{"cap holds three measurements", 3 * scriptSize, true},
+		{"cap one short of three measurements", 3*scriptSize - 1, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ls, db := newLeiosApplyTestLedger(t)
+			pparams, ok := ls.currentPParams.(*dijkstra.DijkstraProtocolParameters)
+			require.True(t, ok)
+			pparams.MaxRefScriptSizePerEndorserBlock = tc.refScriptCap
+			ls.publishSnapshotsLocked()
+
+			scriptTxId := bytes.Repeat([]byte{0xf1}, lcommon.Blake2b256Size)
+			collateralTxId := bytes.Repeat([]byte{0xf2}, lcommon.Blake2b256Size)
+			addr := append([]byte{0x60}, bytes.Repeat([]byte{0xf3}, 28)...)
+			scriptOutput, err := cbor.Encode(map[uint]any{
+				0: addr,
+				1: uint64(2_000_000),
+				3: cbor.Tag{Number: 24, Content: scriptRef},
+			})
+			require.NoError(t, err)
+			fxSeedOutput(t, db, scriptTxId, 0, 1, scriptOutput)
+			collateralOutput, err := cbor.Encode(map[uint]any{
+				0: addr,
+				1: uint64(5_000_000),
+			})
+			require.NoError(t, err)
+			fxSeedOutput(t, db, collateralTxId, 0, 1, collateralOutput)
+
+			invalidBody, err := cbor.Encode(map[uint]any{
+				0:  cbor.Tag{Number: 258, Content: []any{[]any{scriptTxId, uint64(0)}}},
+				1:  []any{map[uint]any{0: addr, 1: uint64(500_000)}},
+				2:  uint64(200_000),
+				13: cbor.Tag{Number: 258, Content: []any{[]any{collateralTxId, uint64(0)}}},
+			})
+			require.NoError(t, err)
+			rawI, err := cbor.Encode([]any{
+				cbor.RawMessage(invalidBody), map[uint]any{}, nil, false,
+			})
+			require.NoError(t, err)
+			rawA, _ := leiosApplyTestSpendingTx(t, 0xf4, scriptTxId, 0)
+
+			_, err = leiosApplyTestApplyEndorserBlock(
+				t, ls, db, leiosApplyTestRankingPoint(0x33), 1, 940,
+				leiosApplyTestEbHash(0xf5),
+				cbor.RawMessage(rawI), rawA, cbor.RawMessage(rawI),
+			)
+			if tc.accepted {
+				require.NoError(t, err)
+				require.False(t, outputLiveIn(t, ls, scriptTxId, 0))
+				return
+			}
+			require.ErrorIs(t, err, ErrInvalidLeiosEndorserBlockTransactions)
+			require.ErrorContains(t, err, "exceeds protocol capacity")
 		})
 	}
 }

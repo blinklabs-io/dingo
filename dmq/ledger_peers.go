@@ -96,8 +96,8 @@ type LedgerPeerLookup struct {
 // has no usable record is skipped and logged, because a pool that registered
 // an SRV relay need not run a DMQ node. An SRV record whose target is "." says
 // the service is unavailable and is skipped, as is a record with port 0. When
-// the resolver also has LookupHost, a peer whose name resolves to an address
-// and port an earlier peer already has is dropped as an alias.
+// the resolver also has LookupHost, a peer whose name resolves to the same
+// addresses and port as an earlier peer's is dropped as an alias.
 //
 // It returns an error only when ctx ends before the lookups finish.
 func ResolveLedgerPeers(
@@ -155,7 +155,8 @@ type hostLookuper interface {
 }
 
 // dropAliasedPeers removes a peer when an earlier one has the same port and
-// shares a resolved address, so two names for one server count as one peer.
+// resolves to the same addresses, so two names for one server count as one
+// peer. Every resolved address stays reachable through some kept peer.
 // A resolver without host lookups, and a name that does not resolve, leave
 // the peer in place: dropping on a failed lookup could discard a reachable
 // peer.
@@ -193,44 +194,28 @@ func dropAliasedPeers(
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("dmq: resolve ledger peers: %w", err)
 	}
-	// Peers sharing any resolved endpoint are one server, and so is every
-	// peer linked to it through a chain of shared endpoints: a multi-homed
-	// name can join two peers that resolved to different addresses, even
-	// when it comes after both. Union-find over the peers groups them, and
-	// the first peer of each group is kept.
-	parent := make([]int, len(peers))
-	for i := range parent {
-		parent[i] = i
-	}
-	find := func(i int) int {
-		for parent[i] != i {
-			parent[i] = parent[parent[i]]
-			i = parent[i]
-		}
-		return i
-	}
-	owner := make(map[string]int)
-	for i, p := range peers {
-		for _, a := range addrs[i] {
-			key := hostPortKey(a, p.Port)
-			if j, ok := owner[key]; ok {
-				ri, rj := find(i), find(j)
-				// The earlier peer stays the root, so it is the one kept.
-				if ri < rj {
-					parent[rj] = ri
-				} else if rj < ri {
-					parent[ri] = rj
-				}
-				continue
-			}
-			owner[key] = i
-		}
-	}
+	// Only peers that resolve to the same set of endpoints are dropped as
+	// aliases. Sharing some endpoints is not enough: one pool's answer can
+	// name other pools' addresses, and merging on that would discard peers
+	// that are needed when the retained one is down.
+	seen := make(map[string]struct{}, len(peers))
 	kept := make([]Peer, 0, len(peers))
 	for i, p := range peers {
-		if find(i) == i {
+		if len(addrs[i]) == 0 {
 			kept = append(kept, p)
+			continue
 		}
+		keys := make([]string, len(addrs[i]))
+		for j, a := range addrs[i] {
+			keys[j] = hostPortKey(a, p.Port)
+		}
+		slices.Sort(keys)
+		set := strings.Join(slices.Compact(keys), ",")
+		if _, ok := seen[set]; ok {
+			continue
+		}
+		seen[set] = struct{}{}
+		kept = append(kept, p)
 	}
 	return kept, nil
 }

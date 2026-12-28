@@ -1416,3 +1416,57 @@ func TestEventClientAckRecoversFromDroppedConnection(t *testing.T) {
 		)
 	}
 }
+
+// An event appended while a subscriber counts as active must come after the
+// subscriber's start position, or the subscriber never receives it.
+func TestEventHubAdmitAckStartPrecedesEveryCountedEvent(t *testing.T) {
+	t.Parallel()
+	h := newEventHub(BarkConfig{
+		Logger:      slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		EventNodeID: "node-a",
+	})
+	const host = "host"
+	// firstCounted is guarded by h.mu: the first sequence appended since the
+	// last reset while a subscriber was counted, or 0.
+	var firstCounted uint64
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			h.mu.Lock()
+			h.appendLocked(&eventv1alpha1.Event{})
+			if h.active > 0 && firstCounted == 0 {
+				firstCounted = h.last
+			}
+			h.mu.Unlock()
+		}
+	}()
+	defer func() {
+		close(stop)
+		<-done
+	}()
+
+	for i := range 5000 {
+		h.mu.Lock()
+		firstCounted = 0
+		h.mu.Unlock()
+		adm, err := h.admitAck(host, fmt.Sprintf("sub-%d", i), 0, "")
+		require.NoError(t, err)
+		adm.release()
+		adm.releaseID()
+		h.mu.Lock()
+		counted := firstCounted
+		h.mu.Unlock()
+		if counted != 0 && counted <= adm.cursor {
+			require.FailNowf(t, "event skipped",
+				"iteration %d: event %d appended while counted, start %d",
+				i, counted, adm.cursor)
+		}
+	}
+}

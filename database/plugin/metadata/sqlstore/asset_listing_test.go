@@ -97,23 +97,28 @@ func newMintedListingStore(t *testing.T) (*Store, *listingStatementRecorder) {
 // block apply takes, one transaction hash per event.
 func writeMintEvents(t *testing.T, store *Store, events []mintEvent) {
 	t.Helper()
-	txn := store.Transaction(t.Context())
-	t.Cleanup(func() { _ = txn.Rollback() })
-	db, ctx, err := store.dbFromTxn(txn)
-	require.NoError(t, err)
-	var rows rowBatch
+	// The transaction identity rows exist before the writer's transaction
+	// opens, as they do when block apply names the transaction by row id.
+	txIDs := make([]int64, len(events))
 	for i, event := range events {
 		txHash := make([]byte, 32)
 		txHash[0] = byte(event.slot)
 		txHash[1] = byte(event.slot >> 8)
 		txHash[2] = byte(i)
 		txHash[3] = byte(i >> 8)
+		txIDs[i] = storeTransactionID(t, store, txHash)
+	}
+	txn := store.Transaction(t.Context())
+	t.Cleanup(func() { _ = txn.Rollback() })
+	db, ctx, err := store.dbFromTxn(txn)
+	require.NoError(t, err)
+	var rows rowBatch
+	for i, event := range events {
 		rows.add(
 			assetMintBurnShape,
-			txHash,
+			txIDs[i],
 			bytes.Repeat([]byte{event.policy}, 28),
 			[]byte(event.name),
-			[]byte("fp"),
 			event.slot,
 			"1",
 			event.txIndex,

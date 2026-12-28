@@ -76,4 +76,8 @@ func TestGovernanceReadsFailWhenTheSetCannotServe(t *testing.T) {
 	), ledger.ErrLedgerStateUnserved)
 	_, err = ldb.DeleteGovernanceVotesForDrep(ctx, 0, hash[:28], 1, 5, txn)
 	require.ErrorIs(t, err, ledger.ErrLedgerStateUnserved)
+	_, err = ldb.DeleteGovernanceVotesForPools(
+		ctx, [][]byte{hash[:28]}, 1, 5, txn,
+	)
+	require.ErrorIs(t, err, ledger.ErrLedgerStateUnserved)
 }

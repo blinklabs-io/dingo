@@ -262,7 +262,13 @@ func (ls *LedgerState) AdoptLocalForgedSibling(ctx context.Context,
 		return false, nil
 	}
 
-	if err := ls.rollbackChainAndStateDeferredIf(ctx, parent, &pending, func() error {
+	// Adoption is a one-block fork switch: readers and chain followers see
+	// the rival or our block, never the parent between the two.
+	var (
+		hold *forkSwitchHold
+		sw   *chainSwitch
+	)
+	if err := ls.rollbackChainAndStateForSwitch(ctx, parent, &pending, func() error {
 		// Blockfetch can finish while the apply pipeline drains. Check the
 		// compared tip again, under the chain mutation barrier, so the
 		// rollback cannot remove a continuation of the rival.
@@ -273,15 +279,27 @@ func (ls *LedgerState) AdoptLocalForgedSibling(ctx context.Context,
 				ErrNotChainTipSibling,
 			)
 		}
-		return checkAppliedTip()
+		if err := checkAppliedTip(); err != nil {
+			return err
+		}
+		sw = ls.beginChainSwitch()
+		return nil
+	}, func() {
+		hold = ls.beginForkSwitchHold(parent.Slot, block.SlotNumber())
 	}); err != nil {
+		ls.endForkSwitchHold(hold)
+		ls.endChainSwitch(sw)
 		return false, fmt.Errorf(
 			"roll back to fork point %x for locally forged sibling: %w",
 			parent.Hash,
 			err,
 		)
 	}
-	if _, err := ls.chain.AddLocalBlockDeferred(ctx, block); err != nil {
+	ls.forkSwitchRewound(hold)
+	_, err = ls.chain.AddLocalBlockDeferred(ctx, block)
+	ls.endChainSwitch(sw)
+	if err != nil {
+		ls.endForkSwitchHold(hold)
 		// The chain is now at the fork point with neither candidate on it.
 		// That is recoverable -- chainsync re-offers the rival's header,
 		// which no longer conflicts with our tip -- but it is not a state

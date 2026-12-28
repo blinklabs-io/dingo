@@ -57,7 +57,12 @@ BUILD_TAGS ?= dingo_extra_plugins
 CGO_ENABLED ?= 0
 BENCH_GATE_OUT ?= bench-gate.txt
 BENCH_GATE_ROUNDS ?= 10
-GO_TAG_FLAGS=$(if $(strip $(BUILD_TAGS)),-tags "$(BUILD_TAGS)",)
+# EXTRA_BUILD_TAGS is empty for release builds. Test image builds set it to
+# dingo_debug, which turns on the internal/check assertions.
+EXTRA_BUILD_TAGS ?=
+GO_TAG_FLAGS=$(if $(strip $(BUILD_TAGS) $(EXTRA_BUILD_TAGS)),-tags "$(strip $(BUILD_TAGS) $(EXTRA_BUILD_TAGS))",)
+# Test targets add dingo_debug so the assertions run under make test.
+TEST_TAG_FLAGS=-tags "$(strip $(BUILD_TAGS) dingo_debug)"
 # The race detector remains enabled for modernc packages; only checkptr is
 # disabled because translated C performs pointer arithmetic on every access.
 RACE_GCFLAGS=-gcflags=modernc.org/...=-d=checkptr=0
@@ -222,14 +227,14 @@ $(PROTOC):
 # first with a 40m -timeout and the rest with 60m. ./ledger alone runs 9-13
 # minutes here.
 test: mod-tidy ## Run mod-tidy, then all tests with race detection
-	go test $(GO_TAG_FLAGS) -v -race $(RACE_GCFLAGS) -timeout 60m ./...
+	go test $(TEST_TAG_FLAGS) -v -race $(RACE_GCFLAGS) -timeout 60m ./...
 	@for dir in $(NESTED_GO_MODULE_DIRS); do \
 		echo "go test -race ./... ($$dir)"; \
 		(cd $$dir && go test -v -race $(RACE_GCFLAGS) -timeout 60m ./...) || exit 1; \
 	done
 
 test-live-lifecycle: ## Run the live two-node lifecycle integration tests with race detection
-	go test -tags "$(BUILD_TAGS) dingo_db_integration" -v -race $(RACE_GCFLAGS) -timeout 20m -count=1 -run '^TestLive.*UnderRealForgingAndNetworking$$' .
+	go test -tags "$(BUILD_TAGS) dingo_debug dingo_db_integration" -v -race $(RACE_GCFLAGS) -timeout 20m -count=1 -run '^TestLive.*UnderRealForgingAndNetworking$$' .
 
 bench: mod-tidy ## Run mod-tidy, then benchmarks
 	go test $(GO_TAG_FLAGS) -run=^$$ -bench=. -benchmem ./...

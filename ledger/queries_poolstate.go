@@ -70,6 +70,11 @@ func (ls *LedgerState) queryShelleyPoolState(
 	if !all && len(filter) == 0 {
 		return reply(), nil
 	}
+	// The era is the one the dispatcher checked the query in.
+	tagSets, includeBlsKey, err := ls.poolParamsEncodingAt(ctx, at, txn)
+	if err != nil {
+		return nil, err
+	}
 	txn, release := ls.readTxn(ctx, txn)
 	defer release()
 
@@ -115,11 +120,6 @@ func (ls *LedgerState) queryShelleyPoolState(
 		return reply(), nil
 	}
 
-	pparams, err := ls.snapshotProtocolParameters(consensus, epochRow, txn)
-	if err != nil {
-		return nil, err
-	}
-	tagSets, includeBlsKey := poolParamsEncoding(pparams)
 	networkID := uint8(ls.NewView(txn).NetworkId()) // #nosec G115 -- 0 or 1
 
 	effective, err := ldb.GetPoolRegistrationsAppliedEffectiveForEpoch(

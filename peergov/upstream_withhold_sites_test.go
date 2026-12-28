@@ -22,6 +22,7 @@ import (
 	"time"
 
 	ouroboros "github.com/blinklabs-io/gouroboros"
+	gouroboros_connection "github.com/blinklabs-io/gouroboros/connection"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -43,13 +44,13 @@ func newWithholdSiteGov(
 		MinLedgerPeersForExit: 1,
 		MinScoreThreshold:     0.5,
 	})
-	connId := ouroboros.ConnectionId{
-		LocalAddr: &net.TCPAddr{IP: net.ParseIP("10.0.0.9"), Port: 3001},
-		RemoteAddr: &net.TCPAddr{
+	connId := gouroboros_connection.NewConnectionId(
+		&net.TCPAddr{IP: net.ParseIP("10.0.0.9"), Port: 3001},
+		&net.TCPAddr{
 			IP:   net.ParseIP("10.2.0.1"),
 			Port: 3001,
 		},
-	}
+	)
 	expiry := time.Now().Add(-time.Second)
 	if denied {
 		expiry = time.Now().Add(time.Minute)

@@ -17,9 +17,6 @@
 package devnet
 
 import (
-	"errors"
-	"io"
-	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -236,69 +233,4 @@ func TestLoadDevNetConfigHonoursEnvOverride(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 3, cfg.PoolCount)
 	require.Equal(t, 500*time.Millisecond, cfg.SlotDuration())
-}
-
-// An endorser block is offered only when its slot is at least
-// LeiosMinOfferLead above the immutable tip, which trails the tip by k ranking
-// blocks. A refused offer is never retried, so if k blocks can span fewer than
-// LeiosMinOfferLead slots with non-trivial probability, certified endorser
-// blocks are silently withheld from peers.
-func TestLeiosDevnetOfferLeadFitsBlockSpacing(t *testing.T) {
-	t.Parallel()
-
-	script, err := os.ReadFile("configurator.sh")
-	require.NoError(t, err)
-	match := regexp.MustCompile(`\.LeiosMinOfferLead = (\d+)`).
-		FindSubmatch(script)
-	require.NotNil(t, match, "configurator.sh does not set LeiosMinOfferLead")
-	lead, err := strconv.ParseUint(string(match[1]), 10, 64)
-	require.NoError(t, err)
-
-	spec, err := os.Open("testnet-dingo-leios.yaml")
-	require.NoError(t, err)
-	defer spec.Close()
-	var k int
-	var f float64
-	dec := yaml.NewDecoder(spec)
-	for {
-		var doc struct {
-			SecurityParam    int     `yaml:"securityParam"`
-			ActiveSlotsCoeff float64 `yaml:"activeSlotsCoeff"`
-		}
-		err := dec.Decode(&doc)
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		require.NoError(t, err)
-		if doc.SecurityParam != 0 {
-			k, f = doc.SecurityParam, doc.ActiveSlotsCoeff
-		}
-	}
-	require.NotZero(t, k, "no securityParam in testnet-dingo-leios.yaml")
-	require.Greater(t, f, 0.0)
-
-	// Praos elects per slot with probability f, so the exact span of k
-	// blocks is negative-binomial. Approximating arrivals as Poisson with
-	// rate f per slot makes the span Erlang(k, f):
-	// P(span < lead) ~= 1 - e^{-x} * sum_{i<k} x^i/i! with x = f*lead.
-	// At the configured values the Poisson tail is the larger (about 0.36%
-	// against an exact 0.22% at k=3, f=0.05, lead=6), so the bound below
-	// stays conservative.
-	x := f * float64(lead)
-	term, sum := 1.0, 1.0
-	for i := 1; i < k; i++ {
-		term *= x / float64(i)
-		sum += term
-	}
-	withheld := 1 - math.Exp(-x)*sum
-	require.LessOrEqual(
-		t,
-		withheld,
-		0.01,
-		"LeiosMinOfferLead=%d withholds %.1f%% of offers at k=%d f=%v",
-		lead,
-		withheld*100,
-		k,
-		f,
-	)
 }

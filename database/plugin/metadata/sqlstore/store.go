@@ -62,8 +62,15 @@ type Config struct {
 	LazyHotStatements bool
 	WriteDB           *sql.DB
 	ReadDB            *sql.DB
-	Dialect           Dialect
-	Logger            *slog.Logger
+	// ReadConnEpoch retires ReadDB's connections when planner statistics
+	// change, so none opened before the change is reused after it. ReadDB
+	// must be opened with OpenRetirableDB and this epoch. Without one, a
+	// separate ReadDB's connections are closed after readConnMaxLifetime
+	// instead, so a connection checked out across a change keeps the old
+	// statistics until then.
+	ReadConnEpoch *ConnEpoch
+	Dialect       Dialect
+	Logger        *slog.Logger
 	// StorageMode controls retention of API-only transaction detail. Empty
 	// selects the consensus-focused core mode.
 	StorageMode string
@@ -173,6 +180,7 @@ type Store struct {
 	sqliteOverlayInsertRows int
 	writeDB                 *sql.DB
 	readDB                  *sql.DB
+	readConnEpoch           *ConnEpoch
 	dialect                 Dialect
 	logger                  *slog.Logger
 	storageMode             string
@@ -181,6 +189,8 @@ type Store struct {
 	// liveUtxo, when set, holds the live UTxO set: the store writes no utxo
 	// rows and resolves inputs through it. Set before the first write.
 	liveUtxo types.LiveUtxoSource
+	// live resolves replayed rows while the hash indexes are dropped.
+	live liveOutputs
 	// payloads resolves the CBOR offsets the payload columns hold. Set
 	// before the first read.
 	payloads types.PayloadResolver
@@ -281,15 +291,20 @@ type Store struct {
 	// stmtMu guards stmts, the prepared-statement cache, and the borrow
 	// state that keeps a retired statement open until its callers finish;
 	// see prepared_stmt.go for the mechanism and correctness argument.
-	stmtMu      sync.Mutex
-	stmts       map[string]*sql.Stmt
+	stmtMu sync.Mutex
+	stmts  map[string]*sql.Stmt
+	// readStmts holds the hot SELECT statements prepared against readDB, for
+	// a store whose read pool is separate from its write pool.
+	readStmts   map[string]*sql.Stmt
 	stmtBorrows map[*sql.Stmt]int
 	stmtRetired map[*sql.Stmt]struct{}
-	// stmtHits counts, per query text, the borrows of a cached statement.
+	// stmtHits counts, per query text, the borrows of a statement in stmts.
 	// It exists for test and benchmark observability: it shows that a
 	// statement was served from the cache rather than merely absent from the
 	// driver's record of uncached calls.
 	stmtHits map[string]uint64
+	// readStmtHits is stmtHits for readStmts.
+	readStmtHits map[string]uint64
 	// stmtFailed holds hot queries whose lazy prepare failed; stmtsInvalidated
 	// is set once closePreparedStatements has emptied the cache for good.
 	stmtFailed       map[string]struct{}
@@ -309,15 +324,19 @@ type Store struct {
 
 	// sqlOperations and sqlQueryDuration are nil when Config.PromRegistry
 	// was nil; see instrumentedQueryer and metrics.go.
-	plannerStats     sqlitePlannerStatsMetrics
+	plannerStats sqlitePlannerStatsMetrics
+	// assetIDs holds resolved asset_identity ids; see asset_identity_cache.go.
+	assetIDs         *assetIdentityCache
 	sqlOperations    *prometheus.CounterVec
 	sqlQueryDuration *prometheus.HistogramVec
 
 	// txStmtMu and txStmts back the per-transaction Tx-scoped statement
 	// cache; see prepared_stmt.go's txScopedStmt/evictTxStmts for the
 	// mechanism and correctness argument.
-	txStmtMu    sync.Mutex
-	txStmts     map[*sql.Tx]map[*sql.Stmt]*sql.Stmt
+	txStmtMu sync.Mutex
+	txStmts  map[*sql.Tx]map[*sql.Stmt]*sql.Stmt
+	// readTxs holds the open transactions begun on the read pool.
+	readTxs     map[*sql.Tx]struct{}
 	lazyTxStmts map[*sql.Tx]map[string]*sql.Stmt
 }
 
@@ -375,6 +394,7 @@ func New(config Config) (*Store, error) {
 	store := &Store{
 		writeDB:                     config.WriteDB,
 		readDB:                      config.ReadDB,
+		readConnEpoch:               config.ReadConnEpoch,
 		sqlitePath:                  config.SQLitePath,
 		scratchDir:                  config.ScratchDir,
 		sqliteOverlayInsertRows:     config.SQLiteOverlayInsertRows,
@@ -407,6 +427,7 @@ func New(config Config) (*Store, error) {
 		plannerStats: newPlannerStatsMetrics(
 			config.PromRegistry,
 		),
+		assetIDs: newAssetIdentityCache(assetIdentityCacheSize),
 		sqlOperations: newSQLOperationsCounter(
 			config.PromRegistry,
 		),
@@ -414,7 +435,7 @@ func New(config Config) (*Store, error) {
 			config.PromRegistry,
 		),
 	}
-	if store.readDB != store.writeDB {
+	if store.readDB != store.writeDB && store.readConnEpoch == nil {
 		store.readDB.SetConnMaxLifetime(readConnMaxLifetime)
 	}
 	// Registered against store.WritePoolStats/ReadPoolStats (not
@@ -582,6 +603,13 @@ func (s *Store) Start(ctx context.Context) error {
 	// prepare against writeDB without risking a self-deadlock under
 	// SetMaxOpenConns(1). Best-effort: see prepareHotStatements for why a
 	// failure here does not abort Start.
+	if len(s.migrations) > 0 {
+		if err := s.loadHashIndexState(
+			ctx, s.instrumentedQueryer(s.readDB),
+		); err != nil {
+			return fmt.Errorf("sqlstore: %w", err)
+		}
+	}
 	s.prepareHotStatements(ctx)
 	s.ready.Store(true)
 	// The maintenance, vacuum, and checkpoint tickers own their own
@@ -658,6 +686,9 @@ func (s *Store) transaction(
 		tx, err = s.readDB.BeginTx(ctx, s.dialect.BeginOptions(true))
 	} else {
 		tx, err = s.beginWriteTx(ctx)
+	}
+	if readOnly {
+		s.markReadTx(tx)
 	}
 	return &sqlTxn{
 		owner:    s,
@@ -1125,7 +1156,10 @@ func (s *Store) withWriteTransactionContext(
 			return err
 		}
 		//nolint:contextcheck // txnCtx is the caller transaction's own context
-		return fn(db, txnCtx)
+		if err := s.settleHashIndexState(txnCtx, db); err != nil {
+			return err
+		}
+		return fn(db, txnCtx) //nolint:contextcheck // as above
 	}
 	sqlTransaction, err := s.beginWriteTx(ctx)
 	if err != nil {
@@ -1144,7 +1178,11 @@ func (s *Store) runWriteTransaction(
 		tx:    sqlTransaction,
 		ctx:   ctx,
 	}
-	fnErr := fn(s.instrumentedQueryer(sqlTransaction), ctx)
+	db := s.instrumentedQueryer(sqlTransaction)
+	fnErr := s.settleHashIndexState(ctx, db)
+	if fnErr == nil {
+		fnErr = fn(db, ctx)
+	}
 	if fnErr != nil {
 		return errors.Join(fnErr, sqlTxnState.Rollback())
 	}
@@ -1215,9 +1253,10 @@ func (r *readReservation) Begin() types.Txn {
 		r.releaseConn()
 		return &sqlTxn{owner: r.owner, ctx: r.ctx, beginErr: err}
 	}
-	// readOnly marks tx as running on the read pool, which
-	// readCanUseWriteCache relies on: statements prepared on the write pool
-	// cannot be derived into it.
+	// readOnly marks tx as running on the read pool, whose statements come
+	// from the read-pool cache: statements prepared on the write pool cannot
+	// be derived into it.
+	r.owner.markReadTx(tx)
 	return &sqlTxn{
 		owner:    r.owner,
 		tx:       tx,
@@ -1328,8 +1367,17 @@ func (t *sqlTxn) Commit() error {
 		return nil
 	}
 	err := t.commitTx()
+	if !t.readOnly && t.owner != nil {
+		if err != nil {
+			t.owner.live.rollback(len(t.batchBefore) > 0)
+		} else {
+			t.owner.live.commit()
+		}
+	}
 	if err != nil {
 		t.restoreBatches(t.batchBefore)
+	} else if t.owner != nil {
+		t.owner.assetIDs.commit(t.tx)
 	}
 	for accumulator := range t.batchBefore {
 		accumulator.resetStatement()
@@ -1360,6 +1408,11 @@ func (t *sqlTxn) Rollback() error {
 	}
 	t.finished = true
 	defer t.releaseConnection()
+	// Only a replay transaction binds an accumulator, so only its changes
+	// to the live map can be told apart and undone.
+	if !t.readOnly && t.owner != nil {
+		t.owner.live.rollback(len(t.batchBefore) > 0)
+	}
 	t.restoreBatches(t.batchBefore)
 	t.batchBefore = nil
 	t.batchSavepoints = nil
@@ -1380,6 +1433,8 @@ func (t *sqlTxn) releaseConnection() {
 	// to the store's concurrently open transactions rather than every
 	// transaction ever opened.
 	if t.owner != nil {
+		// A transaction that did not commit leaves no resolved id behind.
+		t.owner.assetIDs.discard(t.tx)
 		t.owner.evictTxStmts(t.tx)
 	}
 	if t.release != nil {
@@ -1432,6 +1487,10 @@ func (t *sqlTxn) execSavepoint(operation, name string) error {
 		t.batchSavepoints[name] = checkpoint
 		t.savepointOrder = append(t.savepointOrder, name)
 	case "ROLLBACK TO SAVEPOINT":
+		t.owner.live.invalidate()
+		// The rollback may have undone identity inserts this transaction
+		// resolved; they are looked up again.
+		t.owner.assetIDs.discard(t.tx)
 		t.restoreBatches(t.batchSavepoints[name])
 		for i, savepointName := range slices.Backward(t.savepointOrder) {
 			if savepointName == name {

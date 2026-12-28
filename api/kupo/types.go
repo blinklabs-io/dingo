@@ -22,6 +22,9 @@ import (
 var (
 	ErrInvalidRequest = errors.New("invalid request")
 	ErrNotFound       = errors.New("not found")
+	// ErrChainChanged reports that the chain a streaming response began on
+	// was rolled back before the response finished.
+	ErrChainChanged = errors.New("chain changed during response")
 )
 
 type Point struct {

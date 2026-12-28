@@ -58,6 +58,12 @@ type AccountPut struct {
 	Row  AccountRow
 }
 
+// AccountRef identifies an account for a batch read.
+type AccountRef struct {
+	Tag uint8
+	Key []byte
+}
+
 func credKey(tag uint8, key []byte) []byte {
 	return append([]byte{tag}, key...)
 }
@@ -171,13 +177,14 @@ func readBytes(v []byte) ([]byte, []byte, error) {
 		return nil, nil, errMalformedAccount
 	}
 	n := int(binary.BigEndian.Uint32(v))
-	if len(v) < 4+n {
+	if n < 0 || n > len(v)-4 {
 		return nil, nil, errMalformedAccount
 	}
+	end := 4 + n
 	if n == 0 {
 		return nil, v[4:], nil
 	}
-	return bytes.Clone(v[4 : 4+n]), v[4+n:], nil
+	return bytes.Clone(v[4:end]), v[end:], nil
 }
 
 // decodeAccount decodes v, the value of the account of cred (tag then key).
@@ -215,6 +222,33 @@ func decodeAccount(cred, v []byte) (AccountRow, error) {
 		return AccountRow{}, errMalformedAccount
 	}
 	return r, nil
+}
+
+func validateAccountValue(v []byte) error {
+	if len(v) < 34 {
+		return errMalformedAccount
+	}
+	rest := v[34:]
+	for range 2 {
+		if len(rest) < 4 {
+			return errMalformedAccount
+		}
+		n := int(binary.BigEndian.Uint32(rest))
+		if n < 0 || n > len(rest)-4 {
+			return errMalformedAccount
+		}
+		rest = rest[4+n:]
+	}
+	if len(rest) == 0 {
+		return nil
+	}
+	if len(rest) != 9 || rest[0] > 1 {
+		return errMalformedAccount
+	}
+	if rest[0] == 0 && binary.BigEndian.Uint64(rest[1:]) != 0 {
+		return errMalformedAccount
+	}
+	return nil
 }
 
 // getAccount returns the account of (tag, key) as txn sees it.
@@ -309,6 +343,211 @@ func (s *Store) Account(tag uint8, key []byte) (AccountRow, bool, error) {
 	return r, ok, err
 }
 
+// AccountsByCredential reads the requested accounts in one consistent view.
+func (s *Store) AccountsByCredential(
+	refs []AccountRef,
+	visit func(AccountRow) error,
+) error {
+	return s.view(func(txn *badger.Txn) error {
+		// Iterator setup pays off for ordered batches, while short and
+		// unordered reads keep their point-lookup path.
+		if len(refs) >= 32 && accountRefsOrdered(refs) {
+			return scanAccountsByCredential(txn, refs, visit)
+		}
+		for _, ref := range refs {
+			row, ok, err := getAccount(txn, ref.Tag, ref.Key)
+			if err != nil {
+				return err
+			}
+			if ok {
+				if err := visit(row); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+}
+
+func accountRefsOrdered(refs []AccountRef) bool {
+	for i := 1; i < len(refs); i++ {
+		prev, next := refs[i-1], refs[i]
+		if prev.Tag > next.Tag ||
+			(prev.Tag == next.Tag && bytes.Compare(prev.Key, next.Key) > 0) {
+			return false
+		}
+	}
+	return true
+}
+
+func compareAccountRef(key []byte, ref AccountRef) int {
+	if len(key) < 2 {
+		return -1
+	}
+	if key[1] < ref.Tag {
+		return -1
+	}
+	if key[1] > ref.Tag {
+		return 1
+	}
+	return bytes.Compare(key[2:], ref.Key)
+}
+
+func scanAccountsByCredential(
+	txn *badger.Txn,
+	refs []AccountRef,
+	visit func(AccountRow) error,
+) error {
+	prefix := []byte{AccountTag}
+	opts := badger.DefaultIteratorOptions
+	opts.Prefix = prefix
+	opts.PrefetchValues = false
+	it := txn.NewIterator(opts)
+	defer it.Close()
+	it.Seek(accountKey(refs[0].Tag, refs[0].Key))
+	for _, ref := range refs {
+		if !it.ValidForPrefix(prefix) {
+			return nil
+		}
+		cmp := compareAccountRef(it.Item().Key(), ref)
+		if cmp < 0 {
+			// A single step handles adjacent keys; seek past larger gaps.
+			it.Next()
+			if !it.ValidForPrefix(prefix) {
+				return nil
+			}
+			cmp = compareAccountRef(it.Item().Key(), ref)
+			if cmp < 0 {
+				it.Seek(accountKey(ref.Tag, ref.Key))
+				if !it.ValidForPrefix(prefix) {
+					return nil
+				}
+				cmp = compareAccountRef(it.Item().Key(), ref)
+			}
+		}
+		if cmp != 0 {
+			continue
+		}
+		item := it.Item()
+		var row AccountRow
+		if err := item.Value(func(value []byte) error {
+			var err error
+			row, err = decodeAccount(item.Key()[1:], value)
+			return err
+		}); err != nil {
+			return err
+		}
+		if err := visit(row); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ActiveAccountsByCredential visits active accounts in one consistent view.
+func (s *Store) ActiveAccountsByCredential(
+	refs []AccountRef,
+	visit func(AccountRef) error,
+) error {
+	return s.view(func(txn *badger.Txn) error {
+		if len(refs) >= 32 && accountRefsOrdered(refs) {
+			return scanActiveAccountsByCredential(txn, refs, visit)
+		}
+		for _, ref := range refs {
+			item, err := txn.Get(accountKey(ref.Tag, ref.Key))
+			if errors.Is(err, badger.ErrKeyNotFound) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if err := item.Value(func(value []byte) error {
+				active, err := accountValueActive(value)
+				if err != nil || !active {
+					return err
+				}
+				return visit(ref)
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func scanActiveAccountsByCredential(
+	txn *badger.Txn,
+	refs []AccountRef,
+	visit func(AccountRef) error,
+) error {
+	prefix := []byte{AccountTag}
+	opts := badger.DefaultIteratorOptions
+	opts.Prefix = prefix
+	opts.PrefetchValues = false
+	it := txn.NewIterator(opts)
+	defer it.Close()
+	it.Seek(accountKey(refs[0].Tag, refs[0].Key))
+	for _, ref := range refs {
+		if !it.ValidForPrefix(prefix) {
+			return nil
+		}
+		cmp := compareAccountRef(it.Item().Key(), ref)
+		if cmp < 0 {
+			it.Next()
+			if !it.ValidForPrefix(prefix) {
+				return nil
+			}
+			cmp = compareAccountRef(it.Item().Key(), ref)
+			if cmp < 0 {
+				it.Seek(accountKey(ref.Tag, ref.Key))
+				if !it.ValidForPrefix(prefix) {
+					return nil
+				}
+				cmp = compareAccountRef(it.Item().Key(), ref)
+			}
+		}
+		if cmp != 0 {
+			continue
+		}
+		if err := it.Item().Value(func(value []byte) error {
+			active, err := accountValueActive(value)
+			if err != nil || !active {
+				return err
+			}
+			return visit(ref)
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func accountValueActive(value []byte) (bool, error) {
+	// Check the complete encoding so a damaged tail still stops reward
+	// precompute as the full account decoder would.
+	if len(value) < 42 {
+		return false, errMalformedAccount
+	}
+	rest := value[34:]
+	for range 2 {
+		if len(rest) < 4 {
+			return false, errMalformedAccount
+		}
+		n := int(binary.BigEndian.Uint32(rest))
+		if n < 0 || n > len(rest)-4 {
+			return false, errMalformedAccount
+		}
+		rest = rest[4+n:]
+	}
+	if len(rest) != 0 {
+		if len(rest) != 9 || rest[0] > 1 ||
+			rest[0] == 0 && binary.BigEndian.Uint64(rest[1:]) != 0 {
+			return false, errMalformedAccount
+		}
+	}
+	return value[1] == 1, nil
+}
+
 // AccountAt returns the account of (tag, key) as a rollback to slot would
 // leave it, from the state journal.
 func (s *Store) AccountAt(tag uint8, key []byte, slot uint64) (AccountRow, bool, error) {
@@ -401,6 +640,58 @@ func (s *Store) AccountsByDrep(
 		return err
 	}
 	return s.eachAccountUnder(prefix, fn)
+}
+
+// AccountRefsByDreps calls fn with the active account credentials delegating
+// to any of the DReps.
+func (s *Store) AccountRefsByDreps(
+	dreps []AccountRef,
+	fn func(AccountRef) error,
+) error {
+	prefixes := make([][]byte, 0, len(dreps))
+	seen := make(map[string]struct{}, len(dreps))
+	for _, drep := range dreps {
+		prefix, err := accountDrepPrefix(drep.Tag, drep.Key)
+		if err != nil {
+			return err
+		}
+		if _, ok := seen[string(prefix)]; !ok {
+			seen[string(prefix)] = struct{}{}
+			prefixes = append(prefixes, prefix)
+		}
+	}
+	if len(prefixes) == 0 {
+		return nil
+	}
+	return s.view(func(txn *badger.Txn) error {
+		opts := badger.DefaultIteratorOptions
+		opts.Prefix = []byte{AccountDRepTag}
+		opts.PrefetchValues = false
+		it := txn.NewIterator(opts)
+		defer it.Close()
+		for _, prefix := range prefixes {
+			for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
+				cred := it.Item().Key()[len(prefix):]
+				if len(cred) < 1 {
+					return errMalformedAccount
+				}
+				item, err := txn.Get(accountKey(cred[0], cred[1:]))
+				if errors.Is(err, badger.ErrKeyNotFound) {
+					return fmt.Errorf("badgerutxo: secondary key names a missing account %x", cred)
+				}
+				if err != nil {
+					return err
+				}
+				if err := item.Value(validateAccountValue); err != nil {
+					return err
+				}
+				if err := fn(AccountRef{Tag: cred[0], Key: bytes.Clone(cred[1:])}); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
 }
 
 // Accounts calls fn with every account, in key order.

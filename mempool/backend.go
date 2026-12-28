@@ -60,10 +60,12 @@ type Pool interface {
 	Stop(ctx context.Context) error
 	AddTransaction(ctx context.Context, txType uint, txBytes []byte) error
 	GetTransaction(txHash string) (MempoolTransaction, bool)
+	HasTransaction(txHash string) bool
 	Transactions() []MempoolTransaction
 	CapacityBytes() int64
 	RemoveTransaction(txHash string)
 	RemoveTxsByHash(hashes []string)
+	RemoveTxsConfirmedAt(slot uint64, hashes []string)
 	AddConsumer(connId ouroboros.ConnectionId) RelayConsumer
 	RemoveConsumer(connId ouroboros.ConnectionId)
 	Consumer(connId ouroboros.ConnectionId) RelayConsumer

@@ -107,7 +107,7 @@ func TestMCPPromptsGet(t *testing.T) {
 	assert.Contains(
 		t,
 		errSimMissing.Error(),
-		"missing required argument 'tx_cbor'",
+		`missing required argument "tx_cbor"`,
 	)
 
 	// 3. audit_pool_rewards (success & missing pool_id)
@@ -135,7 +135,7 @@ func TestMCPPromptsGet(t *testing.T) {
 	assert.Contains(
 		t,
 		errAuditMissing.Error(),
-		"missing required argument 'pool_id'",
+		`missing required argument "pool_id"`,
 	)
 
 	// 4. track_asset_portfolio (success & missing policy_id)
@@ -163,6 +163,17 @@ func TestMCPPromptsGet(t *testing.T) {
 	assert.Contains(
 		t,
 		errAssetMissing.Error(),
+		`missing required argument "policy_id"`,
+	)
+
+	_, errAssetInvalid := cs.GetPrompt(ctx, &mcp.GetPromptParams{
+		Name:      "track_asset_portfolio",
+		Arguments: map[string]string{"policy_id": "not-hex"},
+	})
+	assert.Error(t, errAssetInvalid)
+	assert.Contains(
+		t,
+		errAssetInvalid.Error(),
 		"policy_id' must be a 56-character hex policy ID",
 	)
 
@@ -219,7 +230,7 @@ func TestMCPPromptsGet(t *testing.T) {
 	assert.Contains(
 		t,
 		errAddrMissing.Error(),
-		"missing required argument 'address'",
+		`missing required argument "address"`,
 	)
 }
 

@@ -26,8 +26,10 @@ import (
 
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
+	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/internal/safedecode"
+	"github.com/blinklabs-io/dingo/ledger/forging"
 	"github.com/blinklabs-io/dingo/utxoref"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger"
@@ -220,6 +222,7 @@ func (ls *LedgerState) applyEndorserBlock(
 		rawTxs,
 		nil,
 		&reserved,
+		nil,
 	)
 	return applied, donation, reserved, err
 }
@@ -233,6 +236,7 @@ func (ls *LedgerState) applyEndorserBlockInContext(
 	ebHashBytes []byte,
 	rawTxs []cbor.RawMessage,
 	contextSlot *uint64,
+	certifyingHeader lcommon.BlockHeader,
 ) (int, uint64, error) {
 	return ls.applyEndorserBlockWithReservation(
 		ctx,
@@ -244,6 +248,7 @@ func (ls *LedgerState) applyEndorserBlockInContext(
 		rawTxs,
 		contextSlot,
 		nil,
+		certifyingHeader,
 	)
 }
 
@@ -260,8 +265,10 @@ func endorserBlockStorageSpan(txs []lcommon.Transaction) uint64 {
 	return span
 }
 
-// applyEndorserBlockWithReservation applies the closure. reserved, when not
-// nil, is set to endorserBlockStorageSpan once the closure decodes.
+// applyEndorserBlockWithReservation applies the closure under its trace span.
+// reserved, when not nil, is set to endorserBlockStorageSpan once the closure
+// decodes. The span starts after the closure has been fetched, so no wait for
+// it is counted.
 func (ls *LedgerState) applyEndorserBlockWithReservation(
 	ctx context.Context,
 	txn ledgerdb.Txn,
@@ -272,6 +279,39 @@ func (ls *LedgerState) applyEndorserBlockWithReservation(
 	rawTxs []cbor.RawMessage,
 	contextSlot *uint64,
 	reserved *uint64,
+	certifyingHeader lcommon.BlockHeader,
+) (int, uint64, error) {
+	ctx, span := startLeiosEndorserBlockSpan(ctx, rbPoint, certifyingHeader)
+	var timing leiosEndorserBlockTiming
+	applied, donation, err := ls.applyEndorserBlockClosure(
+		ctx,
+		txn,
+		rbPoint,
+		rbBlockNumber,
+		ebSlot,
+		ebHashBytes,
+		rawTxs,
+		contextSlot,
+		reserved,
+		&timing,
+	)
+	endLeiosEndorserBlockSpan(
+		span, rbPoint, ebSlot, ebHashBytes, len(rawTxs), timing, err,
+	)
+	return applied, donation, err
+}
+
+func (ls *LedgerState) applyEndorserBlockClosure(
+	ctx context.Context,
+	txn ledgerdb.Txn,
+	rbPoint ocommon.Point,
+	rbBlockNumber uint64,
+	ebSlot uint64,
+	ebHashBytes []byte,
+	rawTxs []cbor.RawMessage,
+	contextSlot *uint64,
+	reserved *uint64,
+	timing *leiosEndorserBlockTiming,
 ) (int, uint64, error) {
 	if len(rawTxs) == 0 {
 		return 0, 0, nil
@@ -290,6 +330,7 @@ func (ls *LedgerState) applyEndorserBlockWithReservation(
 	// (the first array element) for the transaction-offset entry.
 	txs := make([]lcommon.Transaction, len(rawTxs))
 	bodyCbors := make([][]byte, len(rawTxs))
+	txSizes := make([]uint64, len(rawTxs))
 	for i, raw := range rawTxs {
 		txCbor, elems, err := decodeEndorserTxEnvelope(raw)
 		if err != nil {
@@ -318,6 +359,7 @@ func (ls *LedgerState) applyEndorserBlockWithReservation(
 		}
 		txs[i] = tx
 		bodyCbors[i] = []byte(elems[0])
+		txSizes[i] = uint64(len(txCbor))
 	}
 	if reserved != nil {
 		*reserved = endorserBlockStorageSpan(txs)
@@ -375,7 +417,9 @@ func (ls *LedgerState) applyEndorserBlockWithReservation(
 		contextSlot,
 		offsets,
 		txs,
+		txSizes,
 		keepIndexes,
+		timing,
 	)
 	if err != nil {
 		return 0, 0, err
@@ -385,6 +429,7 @@ func (ls *LedgerState) applyEndorserBlockWithReservation(
 	// the offsets written below resolve into it through the offset resolver's
 	// LeiosDB fallback. It is written before the offsets that point at it.
 	// See DATABASE.md, "Leios endorser-block storage".
+	storageStart := time.Now()
 	var backingErr error
 	if useTransactionBacking {
 		backingErr = ls.db.PutLeiosTransactionBacking(
@@ -394,6 +439,7 @@ func (ls *LedgerState) applyEndorserBlockWithReservation(
 		backingErr = ls.db.PutLeiosClosure(ebSlot, ebHash[:], backing)
 	}
 	if backingErr != nil {
+		timing.storage = time.Since(storageStart)
 		return 0, 0, &leiosEndorserBlockStorageError{
 			err: fmt.Errorf(
 				"store endorser block backing: %w", backingErr,
@@ -407,11 +453,13 @@ func (ls *LedgerState) applyEndorserBlockWithReservation(
 	for _, idx := range keepIndexes {
 		levels = append(levels, TransactionLevelsForApply(txs[idx])...)
 	}
-	if err := ls.ledgerDB().PersistTransactionOffsets(
+	err = ls.ledgerDB().PersistTransactionOffsets(
 		txn,
 		levels,
 		offsets,
-	); err != nil {
+	)
+	timing.storage = time.Since(storageStart)
+	if err != nil {
 		return 0, 0, &leiosEndorserBlockStorageError{
 			err: fmt.Errorf("store endorser block offsets: %w", err),
 		}
@@ -440,12 +488,24 @@ func (ls *LedgerState) validateAndApplyEndorserBlockTransactions(
 	contextSlot *uint64,
 	offsets *database.BlockIngestionResult,
 	txs []lcommon.Transaction,
+	txSizes []uint64,
 	indexes []int,
+	timing *leiosEndorserBlockTiming,
 ) (int, uint64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, 0, err
 	}
 	snapshot := ls.txValidationSnapshot()
+	capacity, err := forging.NewLeiosClosureCapacityValidator(
+		snapshot.currentPParams,
+	)
+	if err != nil {
+		return 0, 0, &leiosEndorserBlockValidationError{err: fmt.Errorf(
+			"%w: %w",
+			ErrInvalidLeiosEndorserBlockTransactions,
+			err,
+		)}
+	}
 	selected := make([]lcommon.Transaction, len(indexes))
 	for i, index := range indexes {
 		selected[i] = txs[index]
@@ -458,8 +518,86 @@ func (ls *LedgerState) validateAndApplyEndorserBlockTransactions(
 		donation            uint64
 		expandedIndexOffset uint64
 	)
-	for _, idx := range indexes {
+	apply := make([]bool, len(txs))
+	for _, index := range indexes {
+		apply[index] = true
+	}
+	// The closure is bounded as a whole by the size, execution-unit and
+	// reference-script parameters. Every entry counts, including a repeat and
+	// a transaction the ledger already holds, as every entry of the endorser
+	// block takes capacity. The reference measure counts a reference script
+	// per input without distinct.
+	addToCapacity := func(
+		idx int,
+		tx lcommon.Transaction,
+		resolved map[utxoref.Key]lcommon.Utxo,
+	) error {
+		measureView := &LedgerView{
+			ctx:             ctx,
+			txn:             txn,
+			ls:              ls,
+			intraBlockUtxos: resolved,
+		}
+		refScriptBytes, err := lcommon.ConsumedReferenceScriptSize(
+			tx, measureView,
+		)
+		if faultErr := storageFaultOrErr(measureView, err); faultErr != nil {
+			return fmt.Errorf(
+				"measure endorser tx %d reference scripts: %w",
+				idx,
+				faultErr,
+			)
+		}
+		if err := capacity.AddTransaction(
+			txSizes[idx], tx, refScriptBytes,
+		); err != nil {
+			return &leiosEndorserBlockValidationError{err: fmt.Errorf(
+				"%w: endorser tx %d: %w",
+				ErrInvalidLeiosEndorserBlockTransactions,
+				idx,
+				err,
+			)}
+		}
+		return nil
+	}
+	for idx := range txs {
 		tx := txs[idx]
+		if !apply[idx] {
+			// Not applied again, so the inputs it resolves stay out of the
+			// state later transactions validate against.
+			// The measure reads the transaction's regular inputs and its
+			// reference inputs, not what it consumes: a transaction that
+			// failed phase-2 validation consumes only its collateral. An
+			// earlier closure transaction may have spent either kind of
+			// output, and the live set no longer holds it.
+			measured := slices.Concat(
+				tx.Consumed(), tx.Inputs(), tx.ReferenceInputs(),
+			)
+			resolved := make(map[utxoref.Key]lcommon.Utxo, len(measured))
+			for _, input := range measured {
+				key := utxoref.ForInput(input)
+				if utxo, ok := created[key]; ok {
+					resolved[key] = utxo
+				}
+			}
+			if err := ls.loadLeiosInputs(
+				ctx,
+				txn,
+				measured,
+				nil,
+				resolved,
+			); err != nil {
+				return 0, 0, fmt.Errorf(
+					"load endorser tx %d input state: %w",
+					idx,
+					err,
+				)
+			}
+			if err := addToCapacity(idx, tx, resolved); err != nil {
+				return 0, 0, err
+			}
+			continue
+		}
 		if err := ls.loadLeiosSpentInputs(
 			ctx,
 			txn,
@@ -521,15 +659,18 @@ func (ls *LedgerState) validateAndApplyEndorserBlockTransactions(
 			}).pinCommitteeState(snapshot.currentEpoch, pp).
 				pinSyntheticV2CostModel(synthetic).
 				sharePoolHistory()
+			timing.validationRan = true
 			err = validationEra.ValidateTxFunc(
 				tx,
 				referenceSlot,
 				lv,
 				pp,
 			)
+			validateDuration := time.Since(validateStart)
+			timing.validation += validateDuration
 			ls.metrics.observeBlockStage(
 				blockStageValidate,
-				time.Since(validateStart),
+				validateDuration,
 			)
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return 0, 0, ctxErr
@@ -559,6 +700,13 @@ func (ls *LedgerState) validateAndApplyEndorserBlockTransactions(
 			}
 		}
 
+		// This view leaves consumedUtxos unset so an input an earlier closure
+		// transaction spent still resolves from created, as the tolerated
+		// cross-closure double consume requires.
+		if err := addToCapacity(idx, tx, created); err != nil {
+			return 0, 0, err
+		}
+
 		delta := NewLedgerDelta(
 			rbPoint,
 			uint(dijkstra.EraIdDijkstra),
@@ -576,7 +724,9 @@ func (ls *LedgerState) validateAndApplyEndorserBlockTransactions(
 		delta.addTransaction(tx, idx)
 		applyStart := time.Now()
 		err = delta.applyWithoutRecordingDonations(ctx, ls, txn)
-		ls.metrics.observeBlockStage(blockStageApply, time.Since(applyStart))
+		applyDuration := time.Since(applyStart)
+		timing.apply += applyDuration
+		ls.metrics.observeBlockStage(blockStageApply, applyDuration)
 		if err == nil {
 			donation, err = addUint64(donation, delta.donation)
 		}
@@ -637,7 +787,107 @@ func (ls *LedgerState) loadLeiosSpentInputs(
 	consumed map[utxoref.Key]struct{},
 	created map[utxoref.Key]lcommon.Utxo,
 ) error {
+	return ls.loadLeiosInputs(ctx, txn, tx.Consumed(), consumed, created)
+}
+
+// leiosBasisView lazily opens one historical UTxO view for a validation
+// session. A view replays every change after its slot, so the session shares
+// it across transactions rather than opening one per transaction.
+type leiosBasisView struct {
+	ls   *LedgerState
+	txn  ledgerdb.Txn
+	slot uint64
+	view UtxoSetView
+	done bool
+}
+
+// get returns the view, opening it on first use. It returns nil when the slot
+// has no point to view.
+func (b *leiosBasisView) get() (UtxoSetView, error) {
+	if b.done {
+		return b.view, nil
+	}
+	view, err := b.ls.utxoSetViewAt(
+		b.ls.readSet(b.txn), QueryPoint{Slot: b.slot},
+	)
+	if err != nil {
+		return nil, fmt.Errorf("open UTxO set at slot %d: %w", b.slot, err)
+	}
+	b.view, b.done = view, true
+	return view, nil
+}
+
+func (b *leiosBasisView) close() {
+	if b.view != nil {
+		b.view.Close()
+		b.view = nil
+	}
+}
+
+// loadLeiosBasisInputs adds to created each input of tx that the live UTxO set
+// no longer holds but did as of basis.slot, the slot of the block tx's
+// endorser block is validated on. Only a later block can have consumed such an
+// input, as a certified closure committed ahead of the ledger tip does. An
+// input consumed at or before that slot stays unresolved, so validation rejects
+// tx.
+func (ls *LedgerState) loadLeiosBasisInputs(
+	txn ledgerdb.Txn,
+	basis *leiosBasisView,
+	tx lcommon.Transaction,
+	consumed map[utxoref.Key]struct{},
+	created map[utxoref.Key]lcommon.Utxo,
+) error {
 	for _, input := range tx.Consumed() {
+		key := utxoref.ForInput(input)
+		if _, ok := consumed[key]; ok {
+			continue
+		}
+		if _, ok := created[key]; ok {
+			continue
+		}
+		txID := input.Id().Bytes()
+		_, err := ls.utxoByRefForValidation(txID, input.Index(), txn)
+		if err == nil {
+			continue
+		}
+		if !errors.Is(err, database.ErrUtxoNotFound) {
+			return err
+		}
+		view, err := basis.get()
+		if err != nil {
+			return err
+		}
+		// The origin has no point to view, and nothing precedes it.
+		if view == nil {
+			return nil
+		}
+		outputCbor, live, err := view.Get(txID, input.Index())
+		if err != nil {
+			return fmt.Errorf("read input at slot %d: %w", basis.slot, err)
+		}
+		if !live {
+			continue
+		}
+		output, err := (&models.Utxo{Cbor: outputCbor}).Decode()
+		if err != nil {
+			return fmt.Errorf("decode input state: %w", err)
+		}
+		created[key] = lcommon.Utxo{Id: input, Output: output}
+	}
+	return nil
+}
+
+// loadLeiosInputs adds to created the stored state of each input that neither
+// consumed nor created already holds, including an output that has since been
+// spent.
+func (ls *LedgerState) loadLeiosInputs(
+	ctx context.Context,
+	txn ledgerdb.Txn,
+	inputs []lcommon.TransactionInput,
+	consumed map[utxoref.Key]struct{},
+	created map[utxoref.Key]lcommon.Utxo,
+) error {
+	for _, input := range inputs {
 		key := utxoref.ForInput(input)
 		if _, alreadyConsumed := consumed[key]; alreadyConsumed {
 			continue
@@ -2242,6 +2492,7 @@ func (ls *LedgerState) applyUntickedBoundaryClosure(
 		hash.Bytes(),
 		txs,
 		&parentPoint.Slot,
+		block.Header(),
 	)
 	if err != nil {
 		if validationErr, ok := errors.AsType[*leiosEndorserBlockValidationError](err); ok {

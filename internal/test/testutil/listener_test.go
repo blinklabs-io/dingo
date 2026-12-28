@@ -45,6 +45,36 @@ func TestBoundLoopbackKeepsTheAddressHeldUntilHandedOver(t *testing.T) {
 	require.NoError(t, again.Close())
 }
 
+func TestBoundLoopbackLeavesAHandedListenerToItsServer(t *testing.T) {
+	t.Parallel()
+
+	var ln net.Listener
+	t.Run("handoff", func(t *testing.T) {
+		addr, listen := BoundLoopback(t)
+		var err error
+		ln, err = listen("tcp", addr)
+		require.NoError(t, err)
+	})
+
+	// The subtest's cleanups have run. The server owns the socket, so its
+	// own close must be the first one.
+	require.NoError(t, ln.Close())
+}
+
+func TestBoundLoopbackClosesAListenerNeverHandedOver(t *testing.T) {
+	t.Parallel()
+
+	var addr string
+	t.Run("no handoff", func(t *testing.T) {
+		addr, _ = BoundLoopback(t)
+	})
+
+	// Released by the subtest's cleanup, so the address binds again.
+	ln, err := net.Listen("tcp", addr)
+	require.NoError(t, err, "an unused listener must be closed at cleanup")
+	require.NoError(t, ln.Close())
+}
+
 func TestBoundLoopbackRefusesAForeignAddress(t *testing.T) {
 	t.Parallel()
 

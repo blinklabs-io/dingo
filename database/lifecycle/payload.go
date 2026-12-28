@@ -57,6 +57,11 @@ func (m Manifest) hasMetadataPayload() bool {
 // node that has one. A snapshot with promoted blocks also holds the chunk
 // files its immutable index declares; see Manifest.immutablePayloadFiles.
 func (m Manifest) payloadFiles() []payloadFile {
+	if m.IsSCLS() {
+		return []payloadFile{
+			{SCLSFileName, m.SCLSBytes, m.SCLSSHA256},
+		}
+	}
 	files := []payloadFile{
 		{BlobBackupFileName, m.BlobBytes, m.BlobSHA256},
 	}

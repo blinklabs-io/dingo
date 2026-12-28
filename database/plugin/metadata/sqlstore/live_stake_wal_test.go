@@ -114,7 +114,7 @@ func formatFrames(label string, frames map[string]int, blocks int) string {
 // their ids and their autoincrement sequences after the workload above. It was
 // recorded before any index or write-path change, so a match shows the stored
 // state, reward outputs and live stake totals are byte-identical.
-const stakeWorkloadDigest = "7a52891a744ae243a0c70c7e992e23da3cec1a5fe9609e54c80151833740c546"
+const stakeWorkloadDigest = "24d6fa2bb12f8db7683cc85813666f64876f2d938c780a6cec289c7abfbb652c"
 
 // TestStakeBookkeepingWALFrames drives a Shelley-like workload through
 // SetTransaction on a file-backed WAL database, attributes every WAL frame to

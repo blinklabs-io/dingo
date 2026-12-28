@@ -57,6 +57,13 @@ type LiveNode interface {
 		name string,
 		description string,
 	) (lifecycle.Manifest, error)
+	// SnapshotSCLS exports the node's live UTxO set as an SCLS snapshot.
+	SnapshotSCLS(
+		ctx context.Context,
+		destDir string,
+		name string,
+		description string,
+	) (lifecycle.Manifest, error)
 	Restore(ctx context.Context, snapshotDir string) (lifecycle.Manifest, error)
 	Truncate(
 		ctx context.Context,

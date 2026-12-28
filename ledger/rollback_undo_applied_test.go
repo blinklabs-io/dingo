@@ -294,3 +294,28 @@ func TestAppliedAncestryIncludesRetainedSameSlotParent(t *testing.T) {
 	require.Equal(t, ebb.Hash, blocks[1].Hash)
 	require.Equal(t, f.ancestorTip.Point.Hash, blocks[1].PrevHash)
 }
+
+// Origin shares slot 0 with a slot-0 block, so a rollback to origin from a
+// slot-0 tip must still publish the slot-0 block's undo: it is the block the
+// rollback removes, not the ancestor it keeps.
+func TestRollbackUndoFromSlotZeroTipToOrigin(t *testing.T) {
+	t.Parallel()
+	ls, slotZeroTip, _ := newSlotZeroRollbackLedger(
+		t,
+		conway.BlockTypeConway,
+	)
+	t.Cleanup(func() { require.NoError(t, ls.Close()) })
+	require.NoError(t, ls.rollback(t.Context(), slotZeroTip.Point))
+	require.Equal(t, slotZeroTip.Point, ls.Tip().Point)
+
+	bus := newTestEventBus(t, nil)
+	t.Cleanup(bus.Stop)
+	ls.config.EventBus = bus
+	subID, errCh := bus.SubscribeWithBuffer(LedgerErrorEventType, 4)
+	t.Cleanup(func() { bus.Unsubscribe(LedgerErrorEventType, subID) })
+
+	require.NoError(t, ls.rollback(t.Context(), ocommon.NewPointOrigin()))
+
+	requireUndoOnlyFor(t, errCh, slotZeroTip.Point)
+	require.Equal(t, ocommon.NewPointOrigin(), ls.Tip().Point)
+}

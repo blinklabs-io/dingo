@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -93,11 +94,15 @@ const (
 	// Default inbound peer validation configuration
 	defaultInboundHotScoreThreshold = 0.6 // Higher threshold for inbound peers
 	defaultInboundMinTenure         = 10 * time.Minute
-	defaultInboundWarmTarget        = 10
-	defaultInboundHotQuota          = 2
-	defaultInboundPruneAfter        = 15 * time.Minute
-	defaultInboundDuplexOnlyForHot  = false
-	defaultInboundCooldown          = 5 * time.Minute
+	// cardano-node has no separate inbound warm or hot target: inbound peers
+	// are bounded by its accepted-connections soft limit
+	// (defaultAcceptedConnectionsLimit), which both defaults use. The
+	// connection manager's MaxInboundConns still applies.
+	defaultInboundWarmTarget       = 384
+	defaultInboundHotQuota         = 384
+	defaultInboundPruneAfter       = 15 * time.Minute
+	defaultInboundDuplexOnlyForHot = false
+	defaultInboundCooldown         = 5 * time.Minute
 	// defaultInboundProvisionalWindow is the grace period during which a
 	// freshly-arrived inbound peer is not counted toward the inbound
 	// warm/hot budgets. It filters half-opens and scanner traffic
@@ -183,6 +188,13 @@ const (
 )
 
 type PeerGovernor struct {
+	// localRootAddrs is the set of IPs the configured local roots resolve
+	// to, read lock-free by IsLocalRootAddr.
+	localRootAddrs atomic.Pointer[map[netip.Addr]struct{}]
+	// localRootRefreshMu serializes refreshLocalRootAddrs and guards
+	// localRootHostAddrs, the last resolved addresses per host.
+	localRootRefreshMu sync.Mutex
+	localRootHostAddrs map[string][]netip.Addr
 	// demotionReleases holds each peer's pending demotion release.
 	demotionReleases        map[*Peer]*demotionRelease
 	metrics                 *peerGovernorMetrics
@@ -355,8 +367,8 @@ type PeerGovernorConfig struct {
 	// - Active enforcement tied to these budgets is deferred to later
 	//   phases; this phase focuses on configuration and
 	//   observability surfaces only.
-	InboundWarmTarget        int           // Warm inbound budget (0 = default 10)
-	InboundHotQuota          int           // Hot inbound budget (0 = default 2)
+	InboundWarmTarget        int           // Warm inbound budget (0 = default 384)
+	InboundHotQuota          int           // Hot inbound budget (0 = default 384)
 	InboundHotScoreThreshold float64       // Min score for inbound hot (0 = default 0.6)
 	InboundMinTenure         time.Duration // Min time as warm before hot (0 = default 10min)
 	InboundPruneAfter        time.Duration // Future prune grace (0 = default 15min)
@@ -606,6 +618,25 @@ func (p *PeerGovernor) Start(ctx context.Context) error {
 			}
 		}
 	}(ticker, stopCh)
+
+	// Local root address refresh loop. It runs apart from reconcile so
+	// slow lookups never delay peer selection.
+	p.wg.Add(1)
+	go func(stop <-chan struct{}) {
+		defer p.wg.Done()
+		t := time.NewTicker(p.config.ReconcileInterval)
+		defer t.Stop()
+		for {
+			select {
+			case <-t.C:
+				p.refreshLocalRootAddrs(runCtx)
+			case <-stop:
+				return
+			case <-runCtx.Done():
+				return
+			}
+		}
+	}(stopCh)
 
 	// Gossip churn loop
 	p.wg.Add(1)

@@ -662,6 +662,25 @@ func TestCoreQueryServiceServesLiveSetOnlyOutputs(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, read.Msg.GetItems(), 1)
 	require.Equal(t, liveRef.GetHash(), read.Msg.GetItems()[0].GetTxoRef().GetHash())
+	// A key repeated in the request, even as a separate message, names one
+	// UTxO, which the response returns once in first-request order.
+	otherRef := &query.TxoRef{Hash: txid(0x11), Index: 0}
+	read, err = cli.ReadUtxos(ctx, connect.NewRequest(
+		&query.ReadUtxosRequest{Keys: []*query.TxoRef{
+			otherRef, liveRef, spentRef, liveRef,
+			{Hash: txid(0x11), Index: 0},
+		}},
+	))
+	require.NoError(t, err)
+	var readRefs []string
+	for _, item := range read.Msg.GetItems() {
+		readRefs = append(readRefs, fmt.Sprintf(
+			"%x#%d",
+			item.GetTxoRef().GetHash()[:1],
+			item.GetTxoRef().GetIndex(),
+		))
+	}
+	require.Equal(t, []string{"11#0", "10#1"}, readRefs)
 
 	// Paging over an address returns its live outputs in reference order,
 	// each once, and never the spent one.
@@ -829,4 +848,67 @@ func TestStubQueryDBServesLedgerReadsAtTheirTip(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.Equal(t, readTip, tip)
+}
+
+// heldTipLedger is a core ledger mid fork switch: its raw tip is the
+// fork's ancestor while readers are shown the tip from before the switch.
+type heldTipLedger struct {
+	datumFallbackLedger
+	visible ochainsync.Tip
+}
+
+func (l *heldTipLedger) VisibleTip() ochainsync.Tip { return l.visible }
+
+// A core node's query tip is the one readers are shown, so SearchUtxos and
+// ReadData never report a fork switch's ancestor.
+func TestLedgerQueryDatabaseTipIsVisibleTip(t *testing.T) {
+	t.Parallel()
+	ancestor := ochainsync.Tip{
+		Point: ocommon.NewPoint(10, bytes.Repeat([]byte{0xa}, 32)), BlockNumber: 5,
+	}
+	prior := ochainsync.Tip{
+		Point: ocommon.NewPoint(12, bytes.Repeat([]byte{0xb}, 32)), BlockNumber: 6,
+	}
+	l := &heldTipLedger{visible: prior}
+	l.tip = func() ochainsync.Tip { return ancestor }
+	tip, err := NewLedgerQueryDatabase(l).Tip()
+	require.NoError(t, err)
+	require.Equal(t, prior, tip)
+}
+
+func (l *heldTipLedger) SettledTip(context.Context) (ochainsync.Tip, error) {
+	return l.visible, nil
+}
+
+// Datums answered wholly from the datum index bracket the read with the
+// settled tip, so ReadData never reports a fork switch's ancestor.
+func TestFeatureQueryDatabaseIndexedDatumsReportSettledTip(t *testing.T) {
+	t.Parallel()
+	core, err := dbtest.NewDatabase(t, &database.Config{})
+	require.NoError(t, err)
+	datumDB, err := dbtest.NewIndexerDatabase(t, core, dbtest.IndexerOptions{})
+	require.NoError(t, err)
+	raw := []byte{0x01}
+	hash := lcommon.Blake2b256Hash(raw).Bytes()
+	archive := testutil.NewPayloadArchive()
+	datumDB.Metadata().(types.PayloadResolverSetter).SetPayloadResolver(archive)
+	txn := datumDB.Transaction(t.Context(), true)
+	defer txn.Rollback() //nolint:errcheck
+	txn.Metadata().(types.PayloadLocatorSetter).SetPayloadLocator(archive)
+	require.NoError(t, datumDB.SetDatum(raw, 1, txn))
+	require.NoError(t, txn.Commit())
+	ancestor := ochainsync.Tip{
+		Point: ocommon.NewPoint(10, bytes.Repeat([]byte{0xa}, 32)), BlockNumber: 5,
+	}
+	prior := ochainsync.Tip{
+		Point: ocommon.NewPoint(12, bytes.Repeat([]byte{0xb}, 32)), BlockNumber: 6,
+	}
+	l := &heldTipLedger{visible: prior}
+	l.tip = func() ochainsync.Tip { return ancestor }
+	db := NewFeatureLedgerQueryDatabase(l, datumDB, stableDatumGeneration, false, nil)
+
+	got, tip, err := db.Datums(t.Context(), [][]byte{hash})
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	require.Equal(t, prior, tip)
 }

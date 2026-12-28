@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	ouroboros "github.com/blinklabs-io/gouroboros"
+	gouroboros_connection "github.com/blinklabs-io/gouroboros/connection"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -30,13 +31,13 @@ func TestIsConfiguredRootConnection(t *testing.T) {
 		Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
 	})
 	connId := func(host string) ouroboros.ConnectionId {
-		return ouroboros.ConnectionId{
-			LocalAddr: &net.TCPAddr{IP: net.ParseIP("10.0.0.9"), Port: 3001},
-			RemoteAddr: &net.TCPAddr{
+		return gouroboros_connection.NewConnectionId(
+			&net.TCPAddr{IP: net.ParseIP("10.0.0.9"), Port: 3001},
+			&net.TCPAddr{
 				IP:   net.ParseIP(host),
 				Port: 3001,
 			},
-		}
+		)
 	}
 	local, public := connId("10.1.0.1"), connId("10.1.0.2")
 	gossip, inbound := connId("10.1.0.3"), connId("10.1.0.4")

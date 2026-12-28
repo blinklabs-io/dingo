@@ -69,7 +69,7 @@ func TestSignatureResultCacheReusesVerdictsThroughValidation(t *testing.T) {
 	t.Parallel()
 	ls := signatureCachingLedgerState{
 		mockLedgerState: newMockLedgerState(),
-		cache:           NewSignatureResultCache(),
+		cache:           NewSignatureResultCache(0),
 	}
 	rule := reusePreverifiedSignatures(lcommon.UtxoValidateSignatures)
 	valid := signedConwayTestTransaction(t, 1, 1, false)
@@ -110,7 +110,7 @@ func TestSignatureResultCacheResultCoversOnlyItsWitnesses(t *testing.T) {
 	for _, first := range []*conway.ConwayTransaction{good, forged} {
 		ls := signatureCachingLedgerState{
 			mockLedgerState: newMockLedgerState(),
-			cache:           NewSignatureResultCache(),
+			cache:           NewSignatureResultCache(0),
 		}
 		warmed := ls.cache.Verify(first)
 		require.NoError(t, rule(good, 0, ls, nil))
@@ -121,8 +121,8 @@ func TestSignatureResultCacheResultCoversOnlyItsWitnesses(t *testing.T) {
 
 func TestSignatureResultCacheKeepsRecentEntries(t *testing.T) {
 	t.Parallel()
-	c := NewSignatureResultCache()
-	txs := make([]lcommon.Transaction, 2*signatureResultCacheGeneration+1)
+	c := NewSignatureResultCache(0)
+	txs := make([]lcommon.Transaction, 2*minSignatureResultCacheGeneration+1)
 	for i := range txs {
 		// Unsigned transactions verify trivially, which keeps this fast.
 		tx := &conway.ConwayTransaction{}
@@ -133,20 +133,20 @@ func TestSignatureResultCacheKeepsRecentEntries(t *testing.T) {
 		txs[i] = tx
 	}
 	retained, evicted := c.Verify(txs[0]), c.Verify(txs[1])
-	for _, tx := range txs[2:signatureResultCacheGeneration] {
+	for _, tx := range txs[2:minSignatureResultCacheGeneration] {
 		c.Verify(tx)
 	}
-	c.Verify(txs[signatureResultCacheGeneration])
+	c.Verify(txs[minSignatureResultCacheGeneration])
 	require.Same(t, retained, c.Verify(txs[0]))
-	recentIndex := 2*signatureResultCacheGeneration - 1
-	for _, tx := range txs[signatureResultCacheGeneration+1 : recentIndex] {
+	recentIndex := 2*minSignatureResultCacheGeneration - 1
+	for _, tx := range txs[minSignatureResultCacheGeneration+1 : recentIndex] {
 		c.Verify(tx)
 	}
 	recentTx := txs[recentIndex]
 	recent := c.Verify(recentTx)
 	// One more starts a third generation and drops the first, except txs[0],
 	// which the lookup moved forward.
-	c.Verify(txs[2*signatureResultCacheGeneration])
+	c.Verify(txs[2*minSignatureResultCacheGeneration])
 	require.Same(t, retained, c.Verify(txs[0]))
 	require.Same(t, recent, c.Verify(recentTx))
 	require.NotSame(t, evicted, c.Verify(txs[1]))
@@ -160,4 +160,31 @@ func TestSignatureResultCacheNilVerifiesWithoutCaching(t *testing.T) {
 	require.NotNil(t, first)
 	require.NotNil(t, second)
 	require.NotSame(t, first, second)
+}
+
+// A mempool far larger than the minimum generation must keep every pending
+// transaction's outcome, or each revalidation verifies it again.
+func TestSignatureResultCacheHoldsAMempoolsTransactions(t *testing.T) {
+	t.Parallel()
+	const pending = 20_000
+	c := NewSignatureResultCache(26_214_400)
+	txs := make([]lcommon.Transaction, pending)
+	first := make([]*lcommon.PreverifiedSignatures, pending)
+	for i := range txs {
+		// Unsigned transactions verify trivially, which keeps this fast.
+		tx := &conway.ConwayTransaction{}
+		tx.Body.TxFee = uint64(i) + 1000 // #nosec G115 -- small test index
+		bodyCbor, err := cbor.Encode(&tx.Body)
+		require.NoError(t, err)
+		tx.Body.SetCbor(bodyCbor)
+		txs[i] = tx
+		first[i] = c.Verify(tx)
+	}
+	reverified := 0
+	for i, tx := range txs {
+		if c.Verify(tx) != first[i] {
+			reverified++
+		}
+	}
+	require.Zero(t, reverified, "pending transactions verified a second time")
 }

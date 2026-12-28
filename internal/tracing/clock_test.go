@@ -29,10 +29,9 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-type clockJSONAttribute struct {
-	Key   string
-	Value struct{ Value json.RawMessage }
-}
+// clockJSONAttribute is one exported attribute: an object holding its key and
+// value.
+type clockJSONAttribute map[string]json.RawMessage
 
 type clockJSONSpan struct {
 	Name       string
@@ -53,8 +52,11 @@ func clockJSONAttributes(
 	t.Helper()
 	result := make(map[string]json.RawMessage, len(attrs))
 	for _, attr := range attrs {
-		require.NotContains(t, result, attr.Key)
-		result[attr.Key] = attr.Value.Value
+		require.Len(t, attr, 1)
+		for key, value := range attr {
+			require.NotContains(t, result, key)
+			result[key] = value
+		}
 	}
 	return result
 }

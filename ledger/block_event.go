@@ -91,11 +91,17 @@ func (ls *LedgerState) emitRollbackTransactionEvents(
 	if ls.config.EventBus == nil {
 		return nil
 	}
-	undoBlocks := ls.rollbackUndoBlocks(
-		ctx,
-		blocks,
-		ls.rollbackEndorserUndo(blocks),
-	)
+	return ls.emitRollbackUndo(ctx, blocks, ls.rollbackEndorserUndo(blocks))
+}
+
+// emitRollbackUndo is emitRollbackTransactionEvents with the endorser
+// transactions the caller's rollback record names.
+func (ls *LedgerState) emitRollbackUndo(
+	ctx context.Context,
+	blocks []models.Block,
+	endorser endorserUndo,
+) error {
+	undoBlocks := ls.rollbackUndoBlocks(ctx, blocks, endorser)
 	// Resolve every certifying block's endorser transactions before publishing
 	// anything so the successfully resolved undo events retain their ordering.
 	for _, u := range undoBlocks {
@@ -462,20 +468,30 @@ func (ls *LedgerState) publishTransactionEventOnly(
 	if ls.config.EventBus == nil {
 		return
 	}
-	// publishCtx is cancelled as Close begins. Without it a publish parked
-	// on a full lane is released only by the EventBus stopping, and a live
-	// restore/truncate closes the LedgerState while deliberately keeping
-	// the bus running -- so Close would wait unbounded on a subscriber that
-	// stopped draining.
+	ls.publishLedgerEvent(
+		ctx,
+		TransactionEventType,
+		event.NewEvent(TransactionEventType, evt),
+	)
+}
+
+// publishLedgerEvent appends evt to eventType's ordered lane without waiting
+// for room, so a caller may hold ledger locks and a slow subscriber does not
+// delay block apply or rollback. Lane order is call order. Nothing is
+// published once Close has begun.
+func (ls *LedgerState) publishLedgerEvent(
+	ctx context.Context,
+	eventType event.EventType,
+	evt event.Event,
+) {
 	publishCtx := ls.publishCtx //nolint:contextcheck // the ledger lifecycle context bounds the publish
 	if publishCtx == nil {
 		publishCtx = ctx
 	}
-	ls.config.EventBus.PublishOrderedContext(
-		publishCtx,
-		TransactionEventType,
-		event.NewEvent(TransactionEventType, evt),
-	)
+	if publishCtx.Err() != nil {
+		return
+	}
+	ls.config.EventBus.PublishOrderedNoWait(eventType, evt)
 }
 
 func (ls *LedgerState) publishBlockEvent(
@@ -898,7 +914,10 @@ func (ls *LedgerState) reconciliationUndoBlocks(
 		!ls.config.EventBus.HasSubscribers(LedgerErrorEventType) {
 		return nil
 	}
-	if ledgerTipSlot <= ancestor.Slot {
+	// Origin shares slot 0 with a slot-0 block but keeps nothing: a rollback
+	// to it undoes the block at slot 0 too.
+	toOrigin := ancestor.Slot == 0 && len(ancestor.Hash) == 0
+	if ledgerTipSlot <= ancestor.Slot && !toOrigin {
 		return nil
 	}
 	nonceTxn := ls.ledgerDB().BeginLedgerOnly(ctx, false)
@@ -925,7 +944,7 @@ func (ls *LedgerState) reconciliationUndoBlocks(
 	blocks := make([]models.Block, 0, len(nonceRows))
 	accountedRows := 0
 	for _, row := range slices.Backward(nonceRows) {
-		if row.Slot <= ancestor.Slot {
+		if row.Slot <= ancestor.Slot && !toOrigin {
 			// The ancestor's own row: it is being kept, not undone.
 			continue
 		}
@@ -1042,12 +1061,8 @@ func (ls *LedgerState) publishUtxoEvent(ctx context.Context, evt UtxoEvent) {
 		(len(evt.Added) == 0 && len(evt.Removed) == 0) {
 		return
 	}
-	publishCtx := ls.publishCtx //nolint:contextcheck // the ledger lifecycle context bounds the publish
-	if publishCtx == nil {
-		publishCtx = ctx
-	}
-	ls.config.EventBus.PublishOrderedContext(
-		publishCtx,
+	ls.publishLedgerEvent(
+		ctx,
 		UtxoEventType,
 		event.NewEvent(UtxoEventType, evt),
 	)

@@ -17,6 +17,7 @@ package signer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -29,6 +30,8 @@ import (
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/internal/config"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
+	"github.com/blinklabs-io/dingo/ledger"
+	"github.com/blinklabs-io/dingo/mithril"
 	hostplugin "github.com/blinklabs-io/dingo/plugin"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/prometheus/client_golang/prometheus"
@@ -62,10 +65,16 @@ func serviceEnv(slot func() (uint64, bool, error)) dingo.NodeServiceEnv {
 		ShelleyGenesis: testGenesis(),
 		LedgerView:     fakeLedger{},
 		WallClockSlot:  slot,
+		// The signer reads its own pool's stake to register; no signer set
+		// is published here, so nothing else is asked.
 		PoolStakes: func(
-			uint64, []lcommon.PoolKeyHash,
+			_ uint64, pools []lcommon.PoolKeyHash,
 		) ([]uint64, error) {
-			return nil, errors.New("no stake in this test")
+			stakes := make([]uint64, len(pools))
+			for i := range stakes {
+				stakes[i] = 1000
+			}
+			return stakes, nil
 		},
 	}
 }
@@ -215,12 +224,51 @@ func TestSignerEndpoint(t *testing.T) {
 	)
 }
 
+// A ledger that cannot answer for the epoch yet leaves the Cardano stake
+// distribution for a later round instead of failing this one; any other error
+// still fails it.
+func TestStakeDistributionReportsAnUnavailableSnapshotAsMissingData(
+	t *testing.T,
+) {
+	t.Parallel()
+	failWith := func(
+		err error,
+	) func(uint64) (map[lcommon.PoolKeyHash]uint64, error) {
+		return func(uint64) (map[lcommon.PoolKeyHash]uint64, error) {
+			return nil, err
+		}
+	}
+	_, err := stakeDistribution(failWith(fmt.Errorf(
+		"%w: epoch 7 mark snapshot is empty",
+		ledger.ErrLeaderStakeSnapshotUnavailable,
+	)))(7)
+	require.ErrorIs(t, err, mithril.ErrSignedDataUnavailable)
+	require.ErrorIs(t, err, ledger.ErrLeaderStakeSnapshotUnavailable)
+
+	closed := errors.New("database closed")
+	_, err = stakeDistribution(failWith(closed))(7)
+	require.ErrorIs(t, err, closed)
+	require.NotErrorIs(t, err, mithril.ErrSignedDataUnavailable)
+}
+
 // TestNodeRunsTheSigner starts a node with the signer service enabled against
-// a stub aggregator: the signer registers once the node's slot clock is
-// usable, and the node stops it on shutdown.
+// a stub aggregator: the signer reaches the aggregator once the node's slot
+// clock is usable, and the node stops it on shutdown. The stub answers 404 to
+// every request, and the first request, to /epoch-settings, is what shows the
+// service ran.
 func TestNodeRunsTheSigner(t *testing.T) {
 	t.Parallel()
-	srv, registrations := registrationAggregator(t)
+	requests := make(chan string, 16)
+	srv := httptest.NewServer(http.HandlerFunc(
+		func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case requests <- r.URL.Path:
+			default:
+			}
+			http.NotFound(w, r)
+		},
+	))
+	t.Cleanup(srv.Close)
 	keys := newPoolKeys(t, 0)
 
 	cardanoCfg, err := cardano.NewCardanoNodeConfigFromFile(
@@ -261,18 +309,16 @@ func TestNodeRunsTheSigner(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- node.Run(ctx) }()
 
-	// Run returning before the signer registers means the node failed to
-	// start; report its error instead of waiting out the registration.
-	var got map[string]any
+	// Run returning before the signer calls the aggregator means the node
+	// failed to start; report its error instead of waiting out the request.
 	select {
-	case got = <-registrations:
+	case path := <-requests:
+		assert.Equal(t, "/epoch-settings", path, "the signer's first request")
 	case err := <-done:
-		require.FailNow(t, "node stopped before the signer registered", "Run: %v", err)
+		require.FailNow(t, "node stopped before the signer called the aggregator", "Run: %v", err)
 	case <-time.After(testutil.AsyncWait):
-		require.FailNow(t, "timeout waiting for registration")
+		require.FailNow(t, "timeout waiting for the signer's first request")
 	}
-	assert.Equal(t, float64(testEpoch+1), got["epoch"])
-	assert.Contains(t, got["party_id"], "pool1")
 
 	require.NoError(t, node.Stop())
 	cancel()

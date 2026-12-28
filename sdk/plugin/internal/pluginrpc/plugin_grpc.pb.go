@@ -28,6 +28,8 @@ const _ = grpc.SupportPackageIsVersion9
 const (
 	Control_Negotiate_FullMethodName = "/dingo.plugin.v0.Control/Negotiate"
 	Control_Ping_FullMethodName      = "/dingo.plugin.v0.Control/Ping"
+	Control_Configure_FullMethodName = "/dingo.plugin.v0.Control/Configure"
+	Control_Metrics_FullMethodName   = "/dingo.plugin.v0.Control/Metrics"
 	Control_Stop_FullMethodName      = "/dingo.plugin.v0.Control/Stop"
 )
 
@@ -40,6 +42,14 @@ type ControlClient interface {
 	Negotiate(ctx context.Context, in *NegotiateRequest, opts ...grpc.CallOption) (*NegotiateResponse, error)
 	// Ping is the keepalive probe.
 	Ping(ctx context.Context, in *PingRequest, opts ...grpc.CallOption) (*PingResponse, error)
+	// Configure delivers the configuration the node resolved, after the node
+	// validated it against the manifest's schema, together with the permissions
+	// the node granted. A plugin never reads configuration from the node's files
+	// or environment.
+	Configure(ctx context.Context, in *ConfigureRequest, opts ...grpc.CallOption) (*ConfigureResponse, error)
+	// Metrics returns the plugin's current metric values for the node to
+	// re-export.
+	Metrics(ctx context.Context, in *MetricsRequest, opts ...grpc.CallOption) (*MetricsResponse, error)
 	// Stop asks the plugin to finish in-flight calls and exit.
 	Stop(ctx context.Context, in *StopRequest, opts ...grpc.CallOption) (*StopResponse, error)
 }
@@ -72,6 +82,26 @@ func (c *controlClient) Ping(ctx context.Context, in *PingRequest, opts ...grpc.
 	return out, nil
 }
 
+func (c *controlClient) Configure(ctx context.Context, in *ConfigureRequest, opts ...grpc.CallOption) (*ConfigureResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ConfigureResponse)
+	err := c.cc.Invoke(ctx, Control_Configure_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *controlClient) Metrics(ctx context.Context, in *MetricsRequest, opts ...grpc.CallOption) (*MetricsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(MetricsResponse)
+	err := c.cc.Invoke(ctx, Control_Metrics_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *controlClient) Stop(ctx context.Context, in *StopRequest, opts ...grpc.CallOption) (*StopResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(StopResponse)
@@ -91,6 +121,14 @@ type ControlServer interface {
 	Negotiate(context.Context, *NegotiateRequest) (*NegotiateResponse, error)
 	// Ping is the keepalive probe.
 	Ping(context.Context, *PingRequest) (*PingResponse, error)
+	// Configure delivers the configuration the node resolved, after the node
+	// validated it against the manifest's schema, together with the permissions
+	// the node granted. A plugin never reads configuration from the node's files
+	// or environment.
+	Configure(context.Context, *ConfigureRequest) (*ConfigureResponse, error)
+	// Metrics returns the plugin's current metric values for the node to
+	// re-export.
+	Metrics(context.Context, *MetricsRequest) (*MetricsResponse, error)
 	// Stop asks the plugin to finish in-flight calls and exit.
 	Stop(context.Context, *StopRequest) (*StopResponse, error)
 	mustEmbedUnimplementedControlServer()
@@ -108,6 +146,12 @@ func (UnimplementedControlServer) Negotiate(context.Context, *NegotiateRequest) 
 }
 func (UnimplementedControlServer) Ping(context.Context, *PingRequest) (*PingResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Ping not implemented")
+}
+func (UnimplementedControlServer) Configure(context.Context, *ConfigureRequest) (*ConfigureResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method Configure not implemented")
+}
+func (UnimplementedControlServer) Metrics(context.Context, *MetricsRequest) (*MetricsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method Metrics not implemented")
 }
 func (UnimplementedControlServer) Stop(context.Context, *StopRequest) (*StopResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Stop not implemented")
@@ -169,6 +213,42 @@ func _Control_Ping_Handler(srv interface{}, ctx context.Context, dec func(interf
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Control_Configure_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ConfigureRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlServer).Configure(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Control_Configure_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlServer).Configure(ctx, req.(*ConfigureRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Control_Metrics_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(MetricsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ControlServer).Metrics(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Control_Metrics_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ControlServer).Metrics(ctx, req.(*MetricsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _Control_Stop_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(StopRequest)
 	if err := dec(in); err != nil {
@@ -201,6 +281,14 @@ var Control_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Ping",
 			Handler:    _Control_Ping_Handler,
+		},
+		{
+			MethodName: "Configure",
+			Handler:    _Control_Configure_Handler,
+		},
+		{
+			MethodName: "Metrics",
+			Handler:    _Control_Metrics_Handler,
 		},
 		{
 			MethodName: "Stop",

@@ -351,7 +351,7 @@ func (s *Store) GetTransactionHashesAfterSlot(
 const countTransactionsByPaymentCredSQL = `
 SELECT COUNT(DISTINCT transaction_id)
 FROM address_transaction
-WHERE payment_key = ? AND payment_script = ?`
+WHERE payment_key_id = ` + credentialIDSubquery + ` AND payment_script = ?`
 
 func (s *Store) CountTransactionsByPaymentCred(
 	paymentKey []byte,
@@ -538,8 +538,8 @@ func (s *Store) GetBlockSlotRangeStats(
 	row, err := q.GetBlockSlotRangeStats(
 		ctx,
 		sqlitequery.GetBlockSlotRangeStatsParams{
-			Slot:   sql.NullInt64{Int64: start, Valid: true},
-			Slot_2: sql.NullInt64{Int64: end, Valid: true},
+			Slot:   start,
+			Slot_2: end,
 		},
 	)
 	if err != nil {
@@ -648,15 +648,17 @@ FROM address_transaction WHERE `+predicate),
 // include it.
 const exactAddressTouchedTransactions = `
 SELECT utxo_address.tx_id FROM utxo_address
-WHERE utxo_address.address = ? AND utxo_address.tx_id IS NOT NULL
+WHERE utxo_address.address_id = ` + addressIDSubquery + `
+  AND utxo_address.tx_id IS NOT NULL
 UNION
 SELECT s.spender_tx_id FROM utxo_address
 JOIN utxo_spend AS s ON s.utxo_id = utxo_address.utxo_id
-WHERE utxo_address.address = ? AND s.spender_tx_id IS NOT NULL
+WHERE utxo_address.address_id = ` + addressIDSubquery + `
+  AND s.spender_tx_id IS NOT NULL
 UNION
 SELECT edge.tx_id FROM utxo_address
 JOIN utxo_collateral_edge AS edge ON edge.utxo_id = utxo_address.utxo_id
-WHERE utxo_address.address = ?
+WHERE utxo_address.address_id = ` + addressIDSubquery + `
 `
 
 const exactAddressTouchedBinds = 3
@@ -841,7 +843,7 @@ func paymentKeyTransactionRows(
 	from *models.AddressTransactionPosition,
 	to *models.AddressTransactionPosition,
 ) (string, []any) {
-	query := `address_transaction WHERE payment_key = ?`
+	query := `address_transaction WHERE payment_key_id = ` + credentialIDSubquery
 	args := []any{paymentKey}
 	if from != nil {
 		query += " AND (slot, tx_index) >= (?, ?)"
@@ -1014,46 +1016,49 @@ func (s *Store) GetAddressesByCredential(
 	// transaction.
 	direction := orderDirectionFromString(order)
 	query := `
-SELECT q.id, q.payment_key, q.transaction_id, q.slot, q.tx_index,
-       CASE WHEN q.payment_script THEN 1 ELSE 0 END
+SELECT q.id, ` + paymentKeyHashExpr("q") + `, q.transaction_id, q.slot,
+       q.tx_index, CASE WHEN q.payment_script THEN 1 ELSE 0 END
 FROM (
-  SELECT p.id, p.payment_key, p.payment_script, p.transaction_id, p.slot,
+  SELECT p.id, p.payment_key_id, p.payment_script, p.transaction_id, p.slot,
          p.tx_index,
          (SELECT MIN(u.output_idx) FROM utxo u
           WHERE u.tx_id = p.transaction_id AND u.credential_tag = ?
-            AND u.staking_key = ? AND u.payment_key = p.payment_key
+            AND u.staking_key_id = ` + credentialIDSubquery + `
+            AND u.payment_key_id = p.payment_key_id
             AND u.payment_script = p.payment_script
          ) AS first_output
   FROM (
-    SELECT f.payment_key, f.payment_script, f.slot, f.tx_index,
+    SELECT f.payment_key_id, f.payment_script, f.slot, f.tx_index,
            MIN(a.id) AS id, MIN(a.transaction_id) AS transaction_id
     FROM (
-      SELECT g.payment_key, g.payment_script, g.slot,
+      SELECT g.payment_key_id, g.payment_script, g.slot,
              MIN(b.tx_index) AS tx_index
       FROM (
-        SELECT payment_key, payment_script, MIN(slot) AS slot
+        SELECT payment_key_id, payment_script, MIN(slot) AS slot
         FROM address_transaction
-        WHERE credential_tag = ? AND staking_key = ?
-          AND LENGTH(payment_key) > 0
-        GROUP BY payment_key, payment_script
+        WHERE credential_tag = ? AND staking_key_id = ` + credentialIDSubquery + `
+          AND payment_key_id IS NOT NULL
+        GROUP BY payment_key_id, payment_script
       ) g
       JOIN address_transaction b
-        ON b.credential_tag = ? AND b.staking_key = ?
-       AND b.slot = g.slot AND b.payment_key = g.payment_key
+        ON b.credential_tag = ?
+       AND b.staking_key_id = ` + credentialIDSubquery + `
+       AND b.slot = g.slot AND b.payment_key_id = g.payment_key_id
        AND b.payment_script = g.payment_script
-      GROUP BY g.payment_key, g.payment_script, g.slot
+      GROUP BY g.payment_key_id, g.payment_script, g.slot
     ) f
     JOIN address_transaction a
-      ON a.credential_tag = ? AND a.staking_key = ?
+      ON a.credential_tag = ?
+     AND a.staking_key_id = ` + credentialIDSubquery + `
      AND a.slot = f.slot AND a.tx_index = f.tx_index
-     AND a.payment_key = f.payment_key
+     AND a.payment_key_id = f.payment_key_id
      AND a.payment_script = f.payment_script
-    GROUP BY f.payment_key, f.payment_script, f.slot, f.tx_index
+    GROUP BY f.payment_key_id, f.payment_script, f.slot, f.tx_index
   ) p
 ) q
 ORDER BY q.slot ` + direction + `, q.tx_index ` + direction +
 		`, COALESCE(q.first_output, 0) ` + direction +
-		`, q.payment_key ` + direction +
+		`, ` + paymentKeyHashExpr("q") + ` ` + direction +
 		`, CASE WHEN q.payment_script THEN 1 ELSE 0 END ` + direction
 	args := make([]any, 0, 10)
 	for range 4 {
@@ -1104,10 +1109,10 @@ func (s *Store) CountAddressesByCredential(
 	var count int64
 	err = db.QueryRowContext(ctx, `
 SELECT COUNT(*) FROM (
-  SELECT DISTINCT payment_key, payment_script
+  SELECT DISTINCT payment_key_id, payment_script
   FROM address_transaction
-  WHERE credential_tag = ? AND staking_key = ?
-    AND LENGTH(payment_key) > 0
+  WHERE credential_tag = ? AND staking_key_id = `+credentialIDSubquery+`
+    AND payment_key_id IS NOT NULL
 ) d`,
 		credentialTag,
 		stakingKey,
@@ -1254,50 +1259,50 @@ func accountTransactionsQuery(
 	// filters utxo on tx_id alone for the same reason.
 	query := `
 WITH first_slots AS (
-  SELECT payment_key, payment_script, MIN(slot) AS first_slot
+  SELECT payment_key_id, payment_script, MIN(slot) AS first_slot
   FROM address_transaction
-  WHERE credential_tag = ? AND staking_key = ?
-  GROUP BY payment_key, payment_script
+  WHERE credential_tag = ? AND staking_key_id = ` + credentialIDSubquery + `
+  GROUP BY payment_key_id, payment_script
 ), first_positions AS (
-  SELECT g.payment_key, g.payment_script, g.first_slot,
+  SELECT g.payment_key_id, g.payment_script, g.first_slot,
          (SELECT MIN(CASE WHEN ` + sameAddressSQL("b", "g") + `
                      THEN b.tx_index END)
           FROM address_transaction b
-          WHERE b.credential_tag = ? AND b.staking_key = ?
+          WHERE b.credential_tag = ? AND b.staking_key_id = ` + credentialIDSubquery + `
             AND b.slot = g.first_slot) AS first_tx_index
   FROM first_slots g
 ), first_seen AS (
-  SELECT f.payment_key, f.payment_script, f.first_slot, f.first_tx_index,
+  SELECT f.payment_key_id, f.payment_script, f.first_slot, f.first_tx_index,
          (SELECT MIN(CASE WHEN ` + sameAddressSQL("c", "f") + `
                            AND c.tx_index = f.first_tx_index
                      THEN c.transaction_id END)
           FROM address_transaction c
-          WHERE c.credential_tag = ? AND c.staking_key = ?
+          WHERE c.credential_tag = ? AND c.staking_key_id = ` + credentialIDSubquery + `
             AND c.slot = f.first_slot) AS first_tx_id
   FROM first_positions f
 ), address_order AS (
-  SELECT s.payment_key, s.payment_script, s.first_slot, s.first_tx_index,
+  SELECT s.payment_key_id, s.payment_script, s.first_slot, s.first_tx_index,
          COALESCE((SELECT MIN(CASE WHEN u.credential_tag = ?
-                                AND u.staking_key = ?
-                                AND u.payment_key = s.payment_key
+                                AND u.staking_key_id = ` + credentialIDSubquery + `
+                                AND u.payment_key_id = s.payment_key_id
                                 AND u.payment_script = s.payment_script
                               THEN u.output_idx END)
                    FROM utxo u WHERE u.tx_id = s.first_tx_id), 0)
            AS first_output,
          ` + addressNullCodeSQL("s") + ` AS null_code
   FROM first_seen s
-  GROUP BY s.payment_key, s.payment_script, s.first_slot, s.first_tx_index,
+  GROUP BY s.payment_key_id, s.payment_script, s.first_slot, s.first_tx_index,
            s.first_tx_id
 )
-SELECT at.payment_key, at.payment_script, th.hash, at.slot, at.tx_index, ` +
+SELECT ` + paymentKeyHashExpr("at") + ` AS payment_key, at.payment_script, th.hash, at.slot, at.tx_index, ` +
 		appliedBlockHashSQL("tx") + `
 FROM address_transaction at
 JOIN address_order ao ON ao.null_code = ` + addressNullCodeSQL("at") + `
- AND (ao.payment_key = at.payment_key OR ao.payment_key IS NULL)
+ AND (ao.payment_key_id = at.payment_key_id OR ao.payment_key_id IS NULL)
  AND (ao.payment_script = at.payment_script OR ao.payment_script IS NULL)
 JOIN "transaction" th ON th.id = at.transaction_id
 JOIN applied_transaction tx ON tx.tx_id = th.id
-WHERE at.credential_tag = ? AND at.staking_key = ?`
+WHERE at.credential_tag = ? AND at.staking_key_id = ` + credentialIDSubquery
 	args := make([]any, 0, 14)
 	for range 5 {
 		args = append(args, credentialTag, stakingKey)
@@ -1313,26 +1318,26 @@ WHERE at.credential_tag = ? AND at.staking_key = ?`
 	query += `
 ORDER BY at.slot ` + direction + `, at.tx_index ` + direction +
 		`, ao.first_slot ` + direction + `, ao.first_tx_index ` + direction +
-		`, ao.first_output ` + direction + `, at.payment_key ` + direction +
+		`, ao.first_output ` + direction + `, ` + paymentKeyHashExpr("at") + ` ` + direction +
 		`, at.payment_script ` + direction
 	return query, args
 }
 
-// sameAddressSQL compares the payment_key and payment_script of two row
+// sameAddressSQL compares the payment_key_id and payment_script of two row
 // aliases, a NULL matching a NULL as it does within one GROUP BY group.
 func sameAddressSQL(a, b string) string {
-	return `(` + a + `.payment_key = ` + b + `.payment_key
-       OR (` + a + `.payment_key IS NULL AND ` + b + `.payment_key IS NULL))
+	return `(` + a + `.payment_key_id = ` + b + `.payment_key_id
+       OR (` + a + `.payment_key_id IS NULL AND ` + b + `.payment_key_id IS NULL))
    AND (` + a + `.payment_script = ` + b + `.payment_script
        OR (` + a + `.payment_script IS NULL AND ` + b + `.payment_script IS NULL))`
 }
 
-// addressNullCodeSQL encodes which of an alias's payment_key and
+// addressNullCodeSQL encodes which of an alias's payment_key_id and
 // payment_script are NULL. Equal codes leave only the non-NULL columns to
 // compare, and the equality lets the planner index the small address_order
 // result once instead of re-reading it for every row.
 func addressNullCodeSQL(alias string) string {
-	return `(CASE WHEN ` + alias + `.payment_key IS NULL THEN 1 ELSE 0 END
+	return `(CASE WHEN ` + alias + `.payment_key_id IS NULL THEN 1 ELSE 0 END
           + CASE WHEN ` + alias + `.payment_script IS NULL THEN 2 ELSE 0 END)`
 }
 
@@ -1343,12 +1348,13 @@ func addressTransactionRangeQuery(
 	to *models.AddressTransactionPosition,
 ) (string, []any) {
 	query := `
-SELECT at.payment_key, th.hash, at.slot, at.tx_index, ` +
+SELECT ` + paymentKeyHashExpr("at") + ` AS payment_key,
+       th.hash, at.slot, at.tx_index, ` +
 		appliedBlockHashSQL("tx") + `
 FROM address_transaction at
 JOIN "transaction" th ON th.id = at.transaction_id
 JOIN applied_transaction tx ON tx.tx_id = th.id
-WHERE at.credential_tag = ? AND at.staking_key = ?`
+WHERE at.credential_tag = ? AND at.staking_key_id = ` + credentialIDSubquery
 	args := []any{credentialTag, stakingKey}
 	if from != nil {
 		query += " AND (at.slot, at.tx_index) >= (?, ?)"
@@ -1407,15 +1413,19 @@ func addressTransactionPredicate(
 ) (string, []any) {
 	switch {
 	case len(paymentKey) > 0 && len(stakingKey) > 0:
-		return "payment_key = ? AND credential_tag = ? AND staking_key = ?",
+		return "payment_key_id = " + credentialIDSubquery +
+				" AND credential_tag = ? AND staking_key_id = " +
+				credentialIDSubquery,
 			[]any{paymentKey, credentialTag, stakingKey}
 	case len(paymentKey) > 0:
-		return "payment_key = ? AND (staking_key IS NULL OR LENGTH(staking_key) = 0)",
+		return "payment_key_id = " + credentialIDSubquery +
+				" AND staking_key_id IS NULL",
 			[]any{
 				paymentKey,
 			}
 	case len(stakingKey) > 0:
-		return "credential_tag = ? AND staking_key = ?",
+		return "credential_tag = ? AND staking_key_id = " +
+				credentialIDSubquery,
 			[]any{credentialTag, stakingKey}
 	default:
 		return "", nil

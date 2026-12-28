@@ -99,13 +99,10 @@ func (ls *LedgerState) peerChainSelectionEpochNonce(
 			return nil, models.Epoch{}, ocommon.Point{}, false, nil
 		}
 		// A deferred header remains in per-connection history with generation
-		// zero. Its child extends a local queued parent, so the local verifier
-		// checks it instead of withholding it as a competing candidate. The
-		// parent may itself still be on its way to the queue, because queueing
-		// is asynchronous; the retained history then links the header to a
-		// queued ancestor.
-		if ls.chain.HoldsQueuedHeaderHash(header.PrevHash().Bytes()) ||
-			ls.peerHistoryReachesQueuedHeader(connId, header) {
+		// zero. Its child extends a header queued on the local chain, so the
+		// local verifier checks it instead of withholding it as a competing
+		// candidate.
+		if len(forkHeaders) > 0 {
 			return nil, models.Epoch{}, ocommon.Point{}, false, nil
 		}
 		return nil, models.Epoch{}, ocommon.Point{}, false, fmt.Errorf(
@@ -256,11 +253,21 @@ func (ls *LedgerState) verifyPeerForkTargetEpochAncestors(
 			!bytes.Equal(event.Point.Hash, hash) ||
 			!bytes.Equal(event.BlockHeader.Hash().Bytes(), hash) {
 			// The connection's history is bounded and trimmed independently
-			// of the ledger's header queue, which holds only headers the
-			// ledger admitted. A queued ancestor needs no retained record to
-			// be part of this path, but it has no verdict either, so it is
-			// verified below exactly like a retained header with an old one.
-			if !ls.chain.HoldsQueuedHeaderHash(hash) {
+			// of the ledger's header queue and chain, which hold only headers
+			// the ledger admitted. An ancestor held there needs no retained
+			// record to be part of this path, but it has no verdict either, so
+			// it is verified below exactly like a retained header with an old
+			// one. A queued header leaves the queue only for the chain, so the
+			// queue is read first.
+			if !ls.chain.HoldsQueuedHeaderHash(hash) &&
+				!ls.chain.HoldsPoint(
+					ctx,
+					ocommon.NewPoint(header.SlotNumber(), hash),
+				) {
+				// A cancelled read reports the ancestor absent.
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				return fmt.Errorf(
 					"%w: candidate ancestor at slot %d is no longer available",
 					ErrHeaderAncestryUnavailable,
@@ -914,6 +921,12 @@ func (ls *LedgerState) verifyByronTransitionAncestry(
 	return nil
 }
 
+// peerHeaderForkPathContext follows header's ancestry through the headers
+// retained for connId. When it reaches the primary chain, found is true, and
+// that block's point and the headers after it, through header, are returned.
+// When it ends at a header queued on the local chain instead, which follows
+// the local admission path, found is false and the headers after the queued
+// one are returned. An ancestry that reaches neither returns no headers.
 func (ls *LedgerState) peerHeaderForkPathContext(
 	ctx context.Context,
 	connId ouroboros.ConnectionId,
@@ -1068,7 +1081,8 @@ func (ls *LedgerState) peerHeaderForkPathContext(
 				)
 			if !parentVerdictCurrent {
 				if ls.chain.HoldsQueuedHeaderHash(parentPoint.Hash) {
-					return ocommon.Point{}, nil, false, nil
+					return ocommon.Point{}, []gledger.BlockHeader{header},
+						false, nil
 				}
 				if !ok && !ls.chain.HoldsPoint(ctx, parentPoint) {
 					if err := ctx.Err(); err != nil {
@@ -1135,7 +1149,15 @@ func (ls *LedgerState) peerHeaderForkPathContext(
 			)
 			return origin, pathReversed, true, nil
 		}
-		block, err := ls.blockByHash(ctx, prevHash)
+		// A queued header is not on the chain yet, and it leaves the queue
+		// only for the chain. Reading the queue first finds a header that
+		// moves between the two reads; the other order misses it.
+		queued := ls.chain.HoldsQueuedHeaderHash(prevHash)
+		var block models.Block
+		err := models.ErrBlockNotFound
+		if !queued {
+			block, err = ls.blockByHash(ctx, prevHash)
+		}
 		if err == nil {
 			point := ocommon.NewPoint(block.Slot, block.Hash)
 			if ls.chain.HoldsPoint(ctx, point) {
@@ -1201,19 +1223,22 @@ func (ls *LedgerState) peerHeaderForkPathContext(
 				event.BlockHeader.PrevHash().Bytes(),
 				nextPrevHash,
 			) {
+			if queued {
+				slices.Reverse(pathReversed)
+				return ocommon.Point{}, pathReversed, false, nil
+			}
 			return ocommon.Point{}, nil, false, nil
 		}
 		// A queued header follows the local admission path. A retained peer
 		// header may have an old verdict; the caller rechecks it before using
 		// this path for chain selection.
-		if !headerVerdictInContext(
+		if queued && !headerVerdictInContext(
 			event.HeaderCryptoVerificationGeneration,
 			contextGeneration,
 			verificationGeneration,
 		) {
-			if ls.chain.HoldsQueuedHeaderHash(prevHash) {
-				return ocommon.Point{}, nil, false, nil
-			}
+			slices.Reverse(pathReversed)
+			return ocommon.Point{}, pathReversed, false, nil
 		}
 		pathReversed = append(pathReversed, event.BlockHeader)
 		prevHash = append(prevHash[:0], nextPrevHash...)
@@ -1238,35 +1263,6 @@ func (ls *LedgerState) storeDeferredPeerForkPathPrefix(
 		headers:    slices.Clone(headers),
 		generation: generation,
 	}
-}
-
-// peerHistoryReachesQueuedHeader reports whether the connection's retained
-// headers link header, through consecutive parents, to a header queued on the
-// local chain.
-func (ls *LedgerState) peerHistoryReachesQueuedHeader(
-	connId ouroboros.ConnectionId,
-	header gledger.BlockHeader,
-) bool {
-	prevHash := header.PrevHash().Bytes()
-	for range ls.peerHeaderHistoryLimit() {
-		event, nextPrevHash, ok := ls.config.PeerHeaderLookupFunc(
-			connId,
-			prevHash,
-		)
-		if !ok || event.BlockHeader == nil ||
-			!bytes.Equal(event.BlockHeader.Hash().Bytes(), prevHash) ||
-			!bytes.Equal(
-				event.BlockHeader.PrevHash().Bytes(),
-				nextPrevHash,
-			) {
-			return false
-		}
-		if ls.chain.HoldsQueuedHeaderHash(prevHash) {
-			return true
-		}
-		prevHash = nextPrevHash
-	}
-	return false
 }
 
 // markPeerForkPathOverflow records header as the deferred tail of the cached

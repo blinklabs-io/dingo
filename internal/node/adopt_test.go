@@ -64,6 +64,8 @@ func adoptGeometry(t *testing.T) database.ImmutableConfig {
 func adoptSource(t *testing.T, n int) (string, map[string]string) {
 	t.Helper()
 	dir := copyImmutableChunkPrefix(t, n)
+	// Private whatever the umask, as Mithril extraction leaves its tree.
+	require.NoError(t, os.Chmod(dir, 0o750))
 	return dir, adoptDigests(t, dir)
 }
 
@@ -79,6 +81,14 @@ func adoptDigests(t *testing.T, dir string) map[string]string {
 		digests[f.Name] = hex.EncodeToString(sum[:])
 	}
 	return digests
+}
+
+func removeSourceChunk(t *testing.T, dir string, num uint64) {
+	t.Helper()
+	root, err := os.OpenRoot(dir)
+	require.NoError(t, err)
+	defer root.Close()
+	removeChunkFiles(root, num)
 }
 
 func newAdoptDB(t *testing.T, mode string) *database.Database {
@@ -105,7 +115,10 @@ func adopt(
 	unlock, err := db.LockImmutable(ctx)
 	require.NoError(t, err)
 	defer unlock()
-	cfg := AdoptChunksConfig{SourceDir: dir, Digests: digests}
+	source, err := os.OpenRoot(dir)
+	require.NoError(t, err)
+	defer source.Close()
+	cfg := AdoptChunksConfig{Source: source, Digests: digests}
 	if mutate != nil {
 		mutate(&cfg)
 	}
@@ -1238,14 +1251,20 @@ func TestMoveChunkFileAcrossFileSystemsSyncsBeforeRemove(t *testing.T) {
 	dst := filepath.Join(dstDir, "00000.chunk")
 	data := []byte("chunk bytes")
 	require.NoError(t, os.WriteFile(src, data, 0o600))
+	srcRoot, err := os.OpenRoot(srcDir)
+	require.NoError(t, err)
+	defer srcRoot.Close()
+	dstRoot, err := os.OpenRoot(dstDir)
+	require.NoError(t, err)
+	defer dstRoot.Close()
 
-	renameFile = func(oldpath, newpath string) error {
-		if oldpath == src {
+	renameFile = func(from, to *os.Root, name string) error {
+		if from == srcRoot {
 			return &os.LinkError{
-				Op: "rename", Old: oldpath, New: newpath, Err: syscall.EXDEV,
+				Op: "rename", Old: name, New: name, Err: syscall.EXDEV,
 			}
 		}
-		return priorRename(oldpath, newpath)
+		return priorRename(from, to, name)
 	}
 	var synced []string
 	syncDir = func(d string) error {
@@ -1260,9 +1279,9 @@ func TestMoveChunkFileAcrossFileSystemsSyncsBeforeRemove(t *testing.T) {
 		return priorSync(d)
 	}
 
-	require.NoError(t, moveChunkFile(src, dst))
+	require.NoError(t, moveChunkFile(srcRoot, dstRoot, "00000.chunk"))
 	require.Equal(t, []string{dstDir}, synced)
-	_, err := os.Stat(src)
+	_, err = os.Stat(src)
 	require.ErrorIs(t, err, os.ErrNotExist)
 	got, err := os.ReadFile(dst)
 	require.NoError(t, err)
@@ -1354,7 +1373,7 @@ func TestAdoptImmutableChunksResumesWithRetainedArchive(t *testing.T) {
 	blocks := fixtureBlocks(t, dir)
 	var archive bytes.Buffer
 	require.NoError(t, immutable.WriteChunkArchive(&archive, dir, 0))
-	removeChunkFiles(dir, 0)
+	removeSourceChunk(t, dir, 0)
 	name := immutable.ArchiveName(0)
 	archivePath := filepath.Join(dir, name)
 	db, err := dbtest.NewDatabaseWithOptions(t, dbtest.Options{
@@ -1423,7 +1442,7 @@ func TestAdoptImmutableChunksUnpacksARetainedHighestArchive(t *testing.T) {
 	for n := range uint64(chunks) {
 		var archive bytes.Buffer
 		require.NoError(t, immutable.WriteChunkArchive(&archive, dir, n))
-		removeChunkFiles(dir, n)
+		removeSourceChunk(t, dir, n)
 		require.NoError(t, os.WriteFile(
 			filepath.Join(dir, immutable.ArchiveName(n)),
 			archive.Bytes(), 0o640,

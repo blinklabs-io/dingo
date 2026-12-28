@@ -243,6 +243,18 @@ func ValidateTxConway(
 			rank, validationRule, err, detail, tx, slot, ls, pp,
 		)...)
 	}
+	found := make([]error, 0, len(failures))
+	for _, failure := range failures {
+		found = append(found, failure.err)
+	}
+	if missing := skippedMissingWitnesses(found, tx, ls); missing != nil {
+		failures = append(failures, rankedRuleFailure{
+			rank: conwayRuleIdRank(
+				lcommon.UtxoValidationRuleRequiredVKeyWitnesses,
+			),
+			err: conwayRuleFailureDetail(missing, tx, slot, ls, tmpPparams),
+		})
+	}
 	failures = missingRedeemerFailures(failures)
 	if failure, ok := otherNetworkWithdrawalsFailure(failures, tx, ls, tmpPparams); ok {
 		failures = append(failures, failure)
@@ -692,6 +704,12 @@ func validateTxPlutusConwayWithContext(
 		protocolMajorVersion(pp),
 	)
 	synthetic := syntheticV2CostModelInEffect(ls)
+	// The first script failure is held back rather than returned: the
+	// reference ledger translates every script context before running any
+	// script, so a context error from a later redeemer takes precedence over
+	// an earlier execution failure. Scripts after the first failure are not
+	// run; only the checks conwayScriptTxInfo makes before execution are.
+	var firstFailure error
 	for redeemerKey, redeemerValue := range plutusCtx.redeemers.Iter() {
 		purpose, ok := buildConwayScriptPurpose(
 			redeemerKey,
@@ -765,6 +783,16 @@ func validateTxPlutusConwayWithContext(
 				}
 			}
 		}
+		if firstFailure != nil {
+			if _, err := conwayScriptTxInfo(
+				plutusScript,
+				txInfos,
+				synthetic,
+			); err != nil {
+				return err
+			}
+			continue
+		}
 		redeemer := script.Redeemer{
 			Tag:   redeemerKey.Tag,
 			Index: redeemerKey.Index,
@@ -790,7 +818,7 @@ func validateTxPlutusConwayWithContext(
 			return err
 		}
 		if execErr != nil {
-			return conway.PlutusScriptFailedError{
+			firstFailure = conway.PlutusScriptFailedError{
 				ScriptHash: scriptHash,
 				Tag:        redeemerKey.Tag,
 				Index:      redeemerKey.Index,
@@ -798,7 +826,7 @@ func validateTxPlutusConwayWithContext(
 			}
 		}
 	}
-	return nil
+	return firstFailure
 }
 
 func validateConwayRequiredPlutusRedeemers(
@@ -1404,6 +1432,44 @@ func (c *txInfoCache) v3Context() (*script.CachedTxInfo, error) {
 	return c.contextV3, nil
 }
 
+// conwayScriptTxInfo returns the TxInfo a script of this language runs with,
+// after the checks collectPlutusScriptsWithContext (Alonzo/Plutus/Evaluate.hs)
+// makes for every script before any script runs: the cost model lookup, here
+// only the synthetic PlutusV2 model since a missing one fails an earlier
+// rule, then the context translation. It returns nil for a non-Plutus script.
+func conwayScriptTxInfo(
+	plutusScript lcommon.Script,
+	txInfos *txInfoCache,
+	syntheticV2CostModel bool,
+) (*script.CachedTxInfo, error) {
+	switch s := plutusScript.(type) {
+	case lcommon.PlutusV3Script:
+		if err := script.ValidatePlutusV3ReferenceInputs(
+			txInfos.tx,
+			txInfos.protocolMajor,
+		); err != nil {
+			return nil, conway.ScriptContextConstructionError{Err: err}
+		}
+		return txInfos.v3Context()
+	case lcommon.PlutusV2Script:
+		// Real cardano-ledger rejects this transaction outright at the
+		// UTXOW level, before any script runs, when PlutusV2 has no real
+		// cost model yet -- see ErrNoCostModelForPlutusV2.
+		if syntheticV2CostModel {
+			return nil, fmt.Errorf(
+				"script %s: %w",
+				s.Hash(),
+				ErrNoCostModelForPlutusV2,
+			)
+		}
+		return txInfos.v2Context()
+	case lcommon.PlutusV1Script:
+		return txInfos.v1Context()
+	default:
+		return nil, nil
+	}
+}
+
 func evaluateConwayPlutusScript(
 	plutusScript lcommon.Script,
 	purpose script.ScriptPurpose,
@@ -1430,21 +1496,17 @@ func evaluateConwayPlutusScript(
 	if !restrictive {
 		machineCtx = evaluationContext(txInfos.ls)
 	}
+	txInfo, err := conwayScriptTxInfo(
+		plutusScript,
+		txInfos,
+		syntheticV2CostModel,
+	)
+	if err != nil {
+		return lcommon.ExUnits{}, nil, err
+	}
 	switch s := plutusScript.(type) {
 	case lcommon.PlutusV3Script:
-		if err := script.ValidatePlutusV3ReferenceInputs(
-			txInfos.tx,
-			txInfos.protocolMajor,
-		); err != nil {
-			return lcommon.ExUnits{}, nil, conway.ScriptContextConstructionError{
-				Err: err,
-			}
-		}
-		txInfoV3, err := txInfos.v3Context()
-		if err != nil {
-			return lcommon.ExUnits{}, nil, err
-		}
-		ctx := script.NewScriptContextV3(txInfoV3, redeemer, purpose)
+		ctx := script.NewScriptContextV3(txInfo, redeemer, purpose)
 		costModel, err := requiredCostModel(pp.CostModels, 2, "PlutusV3")
 		if err != nil {
 			return lcommon.ExUnits{}, nil, localRuleValidationErrorFor(err)
@@ -1488,21 +1550,7 @@ func evaluateConwayPlutusScript(
 		}
 		return usedBudget, nil, nil
 	case lcommon.PlutusV2Script:
-		// Real cardano-ledger rejects this transaction outright at the
-		// UTXOW level, before any script runs, when PlutusV2 has no real
-		// cost model yet -- see ErrNoCostModelForPlutusV2.
-		if syntheticV2CostModel {
-			return lcommon.ExUnits{}, nil, fmt.Errorf(
-				"script %s: %w",
-				s.Hash(),
-				ErrNoCostModelForPlutusV2,
-			)
-		}
-		txInfoV2, err := txInfos.v2Context()
-		if err != nil {
-			return lcommon.ExUnits{}, nil, err
-		}
-		ctx := script.NewScriptContextV1V2(txInfoV2, purpose)
+		ctx := script.NewScriptContextV1V2(txInfo, purpose)
 		costModel, err := requiredCostModel(pp.CostModels, 1, "PlutusV2")
 		if err != nil {
 			return lcommon.ExUnits{}, nil, localRuleValidationErrorFor(err)
@@ -1548,11 +1596,7 @@ func evaluateConwayPlutusScript(
 		}
 		return usedBudget, nil, nil
 	case lcommon.PlutusV1Script:
-		txInfoV1, err := txInfos.v1Context()
-		if err != nil {
-			return lcommon.ExUnits{}, nil, err
-		}
-		ctx := script.NewScriptContextV1V2(txInfoV1, purpose)
+		ctx := script.NewScriptContextV1V2(txInfo, purpose)
 		costModel, err := requiredCostModel(pp.CostModels, 0, "PlutusV1")
 		if err != nil {
 			return lcommon.ExUnits{}, nil, localRuleValidationErrorFor(err)

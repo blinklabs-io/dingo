@@ -27,7 +27,6 @@ import (
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
-	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	olocalstatequery "github.com/blinklabs-io/gouroboros/protocol/localstatequery"
@@ -275,15 +274,15 @@ func TestQueryPoolState_OwnersSetTagFollowsProtocolVersion(t *testing.T) {
 	} {
 		t.Run(fmt.Sprintf("pv%d", tc.major), func(t *testing.T) {
 			ls := newPoolStateTimeline(t)
-			pp := &conway.ConwayProtocolParameters{}
-			pp.ProtocolVersion.Major = tc.major
-			ls.currentPParams = pp
-			ls.publishSnapshotsLocked()
+			setProtocolMajorEra(t, ls, tc.major)
 			require.Equal(
 				t,
 				tc.want,
 				runPoolStateHex(
-					t, ls, poolStateQuery([][]byte{pool}), QueryPoint{},
+					t,
+					ls,
+					inLedgerEra(t, ls, poolStateQuery([][]byte{pool})),
+					QueryPoint{},
 				),
 			)
 		})

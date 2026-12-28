@@ -32,6 +32,7 @@ import (
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
+	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	olocalstatequery "github.com/blinklabs-io/gouroboros/protocol/localstatequery"
 	"github.com/stretchr/testify/require"
@@ -383,4 +384,198 @@ func TestQueryViewWaitsForCommittedSetChanges(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.Zero(t, utxoMapLen(t, asOf))
+}
+
+// TestQueryViewUtxoWholeAnswersForARolledBackBlock proves a GetUTxOWhole on a
+// view answers for the view's block after a rollback took that block off the
+// chain, whether before the query or while it waited for another one, and that
+// it holds no database read transaction while it waits.
+func TestQueryViewUtxoWholeAnswersForARolledBackBlock(t *testing.T) {
+	t.Parallel()
+
+	parent := ocommon.NewPoint(200, bytes.Repeat([]byte{0x20}, 32))
+	tip := ocommon.NewPoint(300, bytes.Repeat([]byte{0x30}, 32))
+	acquireTip := func(ls *LedgerState) (*QueryView, error) {
+		view, _, err := ls.AcquireTipQueryView(t.Context())
+		return view, err
+	}
+	for name, tc := range map[string]struct {
+		acquire       func(*LedgerState) (*QueryView, error)
+		rolledBackYet bool
+	}{
+		"tip view, rollback before the query": {
+			acquire: acquireTip, rolledBackYet: true,
+		},
+		"tip view, rollback in the queue": {acquire: acquireTip},
+		"volatile tip, rollback in the queue": {
+			acquire: func(ls *LedgerState) (*QueryView, error) {
+				return ls.AcquireQueryView(t.Context(), QueryPoint{})
+			},
+		},
+		"named point, rollback in the queue": {
+			acquire: func(ls *LedgerState) (*QueryView, error) {
+				return ls.AcquireQueryView(
+					t.Context(), QueryPoint{Slot: tip.Slot, Hash: tip.Hash},
+				)
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			ls, db := newDiskTestLedger(t)
+			require.NoError(t, seedDB(t, db).SetEpoch(
+				0, 0, nil, nil, nil, nil, testQueryEra, 1, 1000, nil,
+			))
+			require.NoError(t, seedDB(t, db).SetNetworkState(0, 0, 0, nil))
+			output := func(seed byte) UtxoOutput {
+				id := seedBabbageUtxoCbor(
+					t, db, seed, 0, queryViewTestAddress(t), 2_000_000,
+				)
+				return UtxoOutput{
+					Ref:  models.UtxoId{Hash: id},
+					Cbor: queryTestOutputCBOR(t, db, id, 0),
+				}
+			}
+			spent, created := output(0xC1), output(0xC2)
+			for _, block := range []UtxoEvent{
+				{Point: parent, Added: []UtxoOutput{spent}},
+				{
+					Point:   tip,
+					Removed: []models.UtxoId{spent.Ref},
+					Added:   []UtxoOutput{created},
+				},
+			} {
+				require.NoError(t, db.BlockCreate(models.Block{
+					ID:   block.Point.Slot,
+					Slot: block.Point.Slot,
+					Hash: block.Point.Hash,
+				}, nil))
+				fxCommitAt(
+					t, db, block.Point, LedgerChanges{Utxo: []UtxoEvent{block}},
+				)
+			}
+			require.NoError(t, db.SetTip(ochainsync.Tip{Point: tip}, nil))
+
+			view, err := tc.acquire(ls)
+			require.NoError(t, err)
+			t.Cleanup(view.Close)
+			detached := make(chan struct{})
+			view.txn.OnFinish(func() { close(detached) })
+			admitNext, err := ls.acquireUtxoWholeAdmission(t.Context())
+			require.NoError(t, err)
+			admitNext = sync.OnceFunc(admitNext)
+			t.Cleanup(admitNext)
+			rollBack := func() {
+				require.NoError(t, db.SetTip(
+					ochainsync.Tip{Point: parent}, nil,
+				))
+				_, err := ls.config.UtxoSet.(UtxoSetRollbacker).
+					RollbackUtxoSet(parent)
+				require.NoError(t, err)
+			}
+
+			if tc.rolledBackYet {
+				rollBack()
+			}
+			type reply struct {
+				value any
+				err   error
+			}
+			replies := make(chan reply, 1)
+			go func() {
+				value, err := view.Query(t.Context(), utxoWholeQuery(), 0)
+				replies <- reply{value, err}
+			}()
+			testutil.RequireReceive(
+				t, detached, testutil.AsyncWait,
+				"a waiting query must release the view's read transaction",
+			)
+			if !tc.rolledBackYet {
+				rollBack()
+			}
+			admitNext()
+
+			got := testutil.RequireReceive(
+				t, replies, testutil.AsyncWait,
+				"whole-UTxO query must complete",
+			)
+			require.NoError(t, got.err)
+			utxos := requireUtxoWholeMap(t, got.value)
+			require.Len(t, utxos, 1)
+			require.Contains(t, utxos, olocalstatequery.UtxoId{
+				Hash: gledger.NewBlake2b256(created.Ref.Hash),
+			})
+		})
+	}
+}
+
+// TestQueryViewUtxoWholeReleasesItsLiveSetSnapshot proves a GetUTxOWhole on a
+// view keeps the view's snapshot of the live set until it ends, and then
+// releases it once, also when its client goes away while it waits.
+func TestQueryViewUtxoWholeReleasesItsLiveSetSnapshot(t *testing.T) {
+	t.Parallel()
+
+	for name, clientLeaves := range map[string]bool{
+		"answered":                   false,
+		"client leaves in the queue": true,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			ls, db := newDiskTestLedger(t)
+			tip := ocommon.NewPoint(300, bytes.Repeat([]byte{0x30}, 32))
+			seedBlockAtSlot(t, ls, tip.Slot, tip.Hash)
+			require.NoError(t, db.SetTip(ochainsync.Tip{Point: tip}, nil))
+			var releases atomic.Int64
+			ls.config.UtxoSet = &querySnapshotSet{
+				epochs: []models.Epoch{{
+					EraId:         eras.ConwayEraDesc.Id,
+					SlotLength:    1000,
+					LengthInSlots: 1000,
+				}},
+				releases: &releases,
+			}
+			view, _, err := ls.AcquireTipQueryView(t.Context())
+			require.NoError(t, err)
+			t.Cleanup(view.Close)
+			detached := make(chan struct{})
+			view.txn.OnFinish(func() { close(detached) })
+			admitNext, err := ls.acquireUtxoWholeAdmission(t.Context())
+			require.NoError(t, err)
+			admitNext = sync.OnceFunc(admitNext)
+			t.Cleanup(admitNext)
+
+			ctx, leave := context.WithCancel(t.Context())
+			defer leave()
+			done := make(chan error, 1)
+			go func() {
+				_, err := view.Query(ctx, utxoWholeQuery(), 0)
+				done <- err
+			}()
+			testutil.RequireReceive(
+				t, detached, testutil.AsyncWait,
+				"a waiting query must release the view's read transaction",
+			)
+			require.Zero(
+				t, releases.Load(), "a waiting query must keep its snapshot",
+			)
+			if clientLeaves {
+				leave()
+			} else {
+				admitNext()
+			}
+			err = testutil.RequireReceive(
+				t, done, testutil.AsyncWait, "whole-UTxO query must end",
+			)
+			if clientLeaves {
+				require.ErrorIs(t, err, context.Canceled)
+			} else {
+				require.NoError(t, err)
+			}
+			require.EqualValues(t, 1, releases.Load())
+			view.Close()
+			require.EqualValues(t, 1, releases.Load())
+		})
+	}
 }

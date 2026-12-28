@@ -232,6 +232,11 @@ func openSnapshotUploadFiles(
 			"parse snapshot manifest for upload: %w", err,
 		)
 	}
+	if manifest.IsSCLS() {
+		return nil, Manifest{}, nil, fmt.Errorf(
+			"%w: an SCLS export stays on the local disk", ErrSnapshotNotMirrorable,
+		)
+	}
 	if _, err := manifestFile.Seek(0, io.SeekStart); err != nil {
 		return nil, Manifest{}, nil, fmt.Errorf(
 			"rewind snapshot manifest for upload: %w", err,

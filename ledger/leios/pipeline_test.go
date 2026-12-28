@@ -1011,3 +1011,106 @@ func TestMarkEmbeddedPreservesOtherOccurrence(t *testing.T) {
 	f.mgr.MarkEmbedded(101, hash)
 	require.Empty(t, f.mgr.EligibleCertifiedEbs())
 }
+
+// certifyAtTip observes an endorser block at slot, records its announcing
+// ranking block as the chain tip at the same slot, and certifies it.
+func certifyAtTip(
+	t *testing.T,
+	f *pipelineFixture,
+	slot uint64,
+	ebHash, rbHash lcommon.Blake2b256,
+) *lcommon.LeiosEbCertificate {
+	t.Helper()
+	cert := &lcommon.LeiosEbCertificate{SlotNo: slot, EndorserBlockHash: ebHash}
+	f.slot.slot = slot
+	f.mgr.ObserveEndorserBlock(slot, ebHash)
+	observeCanonicalRb(t, f.mgr, slot, rbHash)
+	f.mgr.handleEbQuorum(EbQuorumEvent{
+		SlotNo:            slot,
+		EndorserBlockHash: ebHash,
+		Certificate:       cert,
+		AnnouncingRbHash:  rbHash,
+	})
+	return cert
+}
+
+// TestTipCertifiedEbEligibleUntilTipHasSuccessor covers a certified endorser
+// block whose announcing ranking block is still the chain tip: only the next
+// ranking block can certify it and the ledger bounds only the minimum gap, so
+// it stays offered past the inclusion window and the instance TTL, and is
+// dropped once another ranking block extends the chain.
+func TestTipCertifiedEbEligibleUntilTipHasSuccessor(t *testing.T) {
+	t.Parallel()
+
+	tm := DefaultPipelineTiming()
+	f := newPipelineFixture(t, tm)
+	const slot = 300
+	ebHash := ebHashFor("eb-tip")
+	rbHash := ebHashFor("rb-tip")
+	cert := certifyAtTip(t, f, slot, ebHash, rbHash)
+
+	for _, offset := range []uint64{
+		tm.RbInclusionWindowSlots,
+		tm.RbInclusionWindowSlots + 30,
+		tm.InstanceTTLSlots + 62,
+	} {
+		f.slot.slot = slot + offset
+		eligible := f.mgr.EligibleCertifiedEbs()
+		require.Len(t, eligible, 1, "offset %d", offset)
+		assert.Equal(t, uint64(slot), eligible[0].SlotNo)
+		assert.Equal(t, ebHash, eligible[0].EndorserBlockHash)
+		assert.Equal(t, rbHash, eligible[0].AnnouncingRbHash)
+		assert.Same(t, cert, eligible[0].Certificate)
+	}
+
+	// The next ranking block did not certify it; it can no longer be.
+	observeCanonicalRb(
+		t,
+		f.mgr,
+		slot+tm.InstanceTTLSlots+63,
+		ebHashFor("rb-next"),
+	)
+	assert.Empty(t, f.mgr.EligibleCertifiedEbs())
+	f.mgr.mu.Lock()
+	_, retained := f.mgr.instances[slot]
+	f.mgr.mu.Unlock()
+	assert.False(t, retained, "the instance is pruned once the tip moves on")
+}
+
+func TestTipCertifiedEbNotOfferedOnceEmbedded(t *testing.T) {
+	t.Parallel()
+
+	tm := DefaultPipelineTiming()
+	f := newPipelineFixture(t, tm)
+	const slot = 300
+	ebHash := ebHashFor("eb-embedded")
+	certifyAtTip(t, f, slot, ebHash, ebHashFor("rb-embedded"))
+	f.mgr.MarkEmbedded(slot, ebHash)
+
+	f.slot.slot = slot + tm.RbInclusionWindowSlots + 10
+	assert.Empty(t, f.mgr.EligibleCertifiedEbs())
+}
+
+// TestTipCertifiedEbEligibleAgainAfterRollbackToAnnouncer rolls the chain
+// back to the announcing ranking block, which makes it the tip again.
+func TestTipCertifiedEbEligibleAgainAfterRollbackToAnnouncer(t *testing.T) {
+	t.Parallel()
+
+	tm := DefaultPipelineTiming()
+	f := newPipelineFixture(t, tm)
+	const slot = 300
+	ebHash := ebHashFor("eb-rollback")
+	rbHash := ebHashFor("rb-rollback")
+	certifyAtTip(t, f, slot, ebHash, rbHash)
+
+	f.slot.slot = slot + tm.RbInclusionWindowSlots + 5
+	observeCanonicalRb(t, f.mgr, f.slot.slot, ebHashFor("rb-orphaned"))
+	require.Empty(t, f.mgr.EligibleCertifiedEbs())
+
+	f.mgr.handleRollback(chain.ChainRollbackEvent{
+		Point: ocommon.Point{Slot: slot, Hash: rbHash.Bytes()},
+	})
+	eligible := f.mgr.EligibleCertifiedEbs()
+	require.Len(t, eligible, 1)
+	assert.Equal(t, rbHash, eligible[0].AnnouncingRbHash)
+}

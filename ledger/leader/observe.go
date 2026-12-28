@@ -93,6 +93,7 @@ func (e *Election) countObservedSlot(
 		obs.counted = make(map[uint64]uint64)
 	}
 	obs.last = max(obs.last, slot)
+	e.gaugeVersion.Add(1)
 	var elapsed uint64
 	for epoch, schedule := range schedules {
 		if epoch < obs.closed {
@@ -132,37 +133,82 @@ func (e *Election) observedLast() (bool, uint64) {
 	return e.obs.started, e.obs.last
 }
 
-// gaugeEpoch is the epoch the schedule gauges describe: the epoch of the
-// slot clock's last reading, or the ledger's current epoch before the first.
-func (e *Election) gaugeEpoch() (epoch, lastSlot uint64, observed bool) {
-	observed, lastSlot = e.observedLast()
-	if observed {
+// gaugeReading is what a publisher worked out, without holding gaugeMu, to
+// describe the slot clock's current state. version is the gaugeVersion it was
+// taken at.
+type gaugeReading struct {
+	version  uint64
+	epoch    uint64
+	observed bool
+	schedule *Schedule
+	next     uint64
+}
+
+// readGauges resolves everything the gauges show. Every call into the epoch
+// provider happens here, before gaugeMu is taken: a slow provider delays only
+// its own publisher, and a panic out of it leaves no lock held.
+func (e *Election) readGauges() gaugeReading {
+	// The version is read first, so any change the reading below could have
+	// missed is a change of the version.
+	r := gaugeReading{version: e.gaugeVersion.Load()}
+	var lastSlot uint64
+	r.observed, lastSlot = e.observedLast()
+	r.epoch = e.epochProvider.CurrentEpoch()
+	if r.observed {
 		if epoch, err := e.epochProvider.EpochForSlot(lastSlot); err == nil {
-			return epoch, lastSlot, true
+			r.epoch = epoch
 		}
 	}
-	return e.epochProvider.CurrentEpoch(), lastSlot, observed
+	e.mu.RLock()
+	r.schedule = e.schedules[r.epoch]
+	e.mu.RUnlock()
+	if r.observed {
+		r.next, _ = e.NextLeaderSlot(lastSlot + 1)
+	}
+	return r
 }
 
 // publishScheduleGauges sets the current-epoch schedule gauges from the
 // cached schedule of the current epoch, when there is one, and the
 // next-leader-slot gauge when the slot clock has been read. The schedule
 // gauges keep their last values until the current epoch's schedule is cached.
+//
+// ObserveSlot, the epoch transition and the background schedule store all
+// publish, so a reading taken while another publisher worked can be older than
+// what that publisher set. gaugeVersion changes with every slot reading,
+// every cached schedule and every epoch transition, and the gauges are set
+// under gaugeMu only if it still holds the value the reading started at;
+// otherwise the publisher starts over from a fresh reading.
 func (e *Election) publishScheduleGauges() {
 	m := e.metrics
 	if m == nil {
 		return
 	}
-	epoch, lastSlot, observed := e.gaugeEpoch()
-	e.mu.RLock()
-	schedule := e.schedules[epoch]
-	e.mu.RUnlock()
-	if schedule != nil {
-		m.scheduleEpoch.Set(float64(epoch))
-		m.scheduleLeaderSlots.Set(float64(schedule.SlotCount()))
+	for {
+		if e.setScheduleGauges(m, e.readGauges()) {
+			return
+		}
 	}
-	if observed {
-		next, _ := e.NextLeaderSlot(lastSlot + 1)
-		m.nextLeaderSlot.Set(float64(next))
+}
+
+// setScheduleGauges sets the gauges from r and reports false, setting
+// nothing, when something r depends on has changed since it was read. It
+// calls nothing outside this package.
+func (e *Election) setScheduleGauges(
+	m *electionMetrics,
+	r gaugeReading,
+) bool {
+	e.gaugeMu.Lock()
+	defer e.gaugeMu.Unlock()
+	if e.gaugeVersion.Load() != r.version {
+		return false
 	}
+	if r.schedule != nil {
+		m.scheduleEpoch.Set(float64(r.epoch))
+		m.scheduleLeaderSlots.Set(float64(r.schedule.SlotCount()))
+	}
+	if r.observed {
+		m.nextLeaderSlot.Set(float64(r.next))
+	}
+	return true
 }

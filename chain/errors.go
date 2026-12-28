@@ -35,6 +35,13 @@ var (
 	ErrBlockAddNotAdmitted = errors.New(
 		"block add was not admitted by the caller's predicate",
 	)
+	// ErrLocalBlockNotPreferred is returned, together with
+	// ErrBlockAddNotAdmitted, by AddLocalBlockIfHeaderCurrent when chain
+	// selection prefers the in-flight peer block at the same height. Losing
+	// chain selection is an outcome, not a failure of the local block.
+	ErrLocalBlockNotPreferred = errors.New(
+		"chain selection prefers the in-flight peer block",
+	)
 	ErrRollbackBeyondEphemeralChain = errors.New(
 		"cannot rollback ephemeral chain beyond memory buffer",
 	)

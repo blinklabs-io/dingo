@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
+	"github.com/blinklabs-io/gouroboros/connection"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
@@ -198,7 +199,14 @@ func TestPeerNegotiatesVersionThreeAndPacesOnlyVersionTwo(t *testing.T) {
 			if tt.b != nil {
 				b.peerTune.versions = tt.b
 			}
-			addMessages(t, a, "m", 1)
+			// Two messages of one pool: only a paced peer holds the second.
+			for _, m := range []ocommon.DmqMessage{
+				poolMessage(t, "m1", 1),
+				poolMessage(t, "m2", 1),
+			} {
+				_, err := a.pool.Add(m)
+				require.NoError(t, err)
+			}
 
 			pa, pb := attachPair(t, a, b)
 			// Neither version has an Init state; the pull has to work
@@ -207,9 +215,23 @@ func TestPeerNegotiatesVersionThreeAndPacesOnlyVersionTwo(t *testing.T) {
 			require.Equal(t, tt.want, pb.Version())
 			require.Equal(t, tt.want == 2, pa.pace != nil)
 			require.Equal(t, tt.want == 2, pb.pace != nil)
-			waitFor(t, "b receives a's message", func() bool {
-				return b.pool.Len() == 1
-			})
+			if tt.want == 2 {
+				waitFor(t, "b receives the first message", func() bool {
+					return b.pool.Len() >= 1
+				})
+				// The second message was held in the same pass that
+				// announced the first, so it is already held here and
+				// stays held for the whole interval.
+				_, held := pa.pace.nextRelease(time.Now())
+				require.True(t, held, "version 2 holds the second message")
+				require.Equal(t, 1, b.pool.Len())
+			} else {
+				waitFor(t, "b receives both messages", func() bool {
+					return b.pool.Len() == 2
+				})
+			}
+			require.False(t, closed(pa.Done()))
+			require.False(t, closed(pb.Done()))
 		})
 	}
 }
@@ -772,4 +794,38 @@ func TestIDSetIgnoresMalformedIDs(t *testing.T) {
 	assert.False(t, set.has([]byte("short")))
 	assert.False(t, set.has(nil))
 	assert.Empty(t, set.set)
+}
+
+// freshAddrConn returns newly allocated, equal TCP addresses on every call,
+// as a socket does.
+type freshAddrConn struct {
+	net.Conn
+	local, remote net.TCPAddr
+}
+
+func (c *freshAddrConn) LocalAddr() net.Addr  { a := c.local; return &a }
+func (c *freshAddrConn) RemoteAddr() net.Addr { a := c.remote; return &a }
+
+// A reconnect on the same 4-tuple must have an id equal to the connection it
+// replaces, and to the id of an ouroboros connection on that socket.
+func TestPeerConnectionIDEqualForSameTuple(t *testing.T) {
+	t.Parallel()
+	newConn := func() *freshAddrConn {
+		return &freshAddrConn{
+			local:  net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
+			remote: net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3002},
+		}
+	}
+	first, second := newConn(), newConn()
+	idFirst, idSecond := peerConnectionID(first), peerConnectionID(second)
+	require.True(t, idFirst == idSecond,
+		"same-tuple reconnect id differs: %s vs %s", idFirst, idSecond)
+	require.True(t,
+		idFirst == connection.NewConnectionId(first.LocalAddr(), first.RemoteAddr()),
+		"id differs from the one an ouroboros connection builds")
+
+	other := newConn()
+	other.remote.Port = 3003
+	require.False(t, idFirst == peerConnectionID(other),
+		"different tuples must have different ids")
 }

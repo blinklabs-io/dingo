@@ -24,6 +24,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/nodesettings"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	olocalstatequery "github.com/blinklabs-io/gouroboros/protocol/localstatequery"
 )
 
 // accountListSource returns the source answering a list read from the set,
@@ -178,6 +179,42 @@ func (src accountSource) drepDelegators(
 		}
 	}
 	return out, nil
+}
+
+// drepDelegatorsOf groups the voting delegations to dreps by DRep, from the
+// accounts the set's DRep index names for each and those the batches txn
+// sees staged, each confirmed against txn's view as eachActiveAccount does.
+func (src accountSource) drepDelegatorsOf(
+	dreps []*models.Drep,
+) (map[string][]olocalstatequery.StakeCredential, error) {
+	listed := make([]models.StakeCredentialRef, 0, len(dreps))
+	for _, drep := range dreps {
+		if drep != nil {
+			listed = append(listed, models.NewStakeCredentialRef(
+				drep.CredentialTag, drep.Credential,
+			))
+		}
+	}
+	refs, err := src.ar.AccountsByDreps(listed)
+	if err != nil {
+		return nil, err
+	}
+	refs, err = src.stagedAccountRefs(refs, refSet(refs))
+	if err != nil {
+		return nil, err
+	}
+	ret := make(map[string][]olocalstatequery.StakeCredential)
+	err = src.eachActiveOf(
+		refs,
+		func(ref models.StakeCredentialRef, a *models.Account) error {
+			return addDRepDelegator(ret, ref, a)
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+	sortDRepDelegators(ret)
+	return ret, nil
 }
 
 // compareRefs orders credentials by tag, then key.

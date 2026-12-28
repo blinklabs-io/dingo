@@ -157,9 +157,11 @@ func (s drepPowerOps) nextUnfoldedCreditEpoch(
 // pendingByEpochQuery sums the unfolded credits of the credentials predicate
 // names by round epoch, and returns the query with its arguments. With epochs
 // it also names each epoch that holds an unfolded credit, so
-// idx_reward_account_output_credential_epoch is searched on (credential, epoch)
-// instead of returning each credential's whole history of folded credits to
-// be fetched and discarded.
+// idx_reward_account_output_credential_unfolded is searched on (credential,
+// epoch) instead of returning each credential's unfolded credits of every
+// epoch to be filtered. The partial index holds only unfolded rows, which is
+// all this read wants, and it stays resident while the full credential index
+// is deferred, so the read names it.
 //
 // SQLite searches the index on (credential, epoch) only while its statistics
 // count a credential's history as long. Statistics taken early in a sync
@@ -186,7 +188,7 @@ GROUP BY credential_tag, staking_key, epoch`
 			strings.TrimSuffix(strings.Repeat("(?),", len(epochs)), ",") + `)
 ` + sum + `
 FROM unfolded_round CROSS JOIN reward_account_output
-    INDEXED BY idx_reward_account_output_credential_epoch
+    INDEXED BY idx_reward_account_output_credential_unfolded
 WHERE ` + predicate + ` AND ` + credentialUnfoldedRewardCreditPredicate + `
   AND epoch = round_epoch` + group, args
 	}
@@ -471,8 +473,7 @@ func (s drepPowerOps) rewardOutputEpochs(
 }
 
 // rewardOutputEpochsAfterSlot lists the distinct epochs of the reward outputs
-// captured after slot. SQLite is told to use the captured-slot index: left to
-// itself it walks the epoch index for the DISTINCT.
+// captured after slot.
 func (s drepPowerOps) rewardOutputEpochsAfterSlot(
 	ctx context.Context,
 	db queryer,
@@ -480,9 +481,9 @@ func (s drepPowerOps) rewardOutputEpochsAfterSlot(
 ) ([]int64, error) {
 	table := "reward_account_output"
 	if s.dialect.Name() == "sqlite" {
-		table += " INDEXED BY idx_reward_account_output_captured_slot"
+		table += rewardOutputByPrimaryKey
 	}
-	return s.rewardOutputEpochs(ctx, db, table, "captured_slot > ?", slot)
+	return s.rewardOutputEpochs(ctx, db, table, rewardOutputsAfterSlot, slot, slot)
 }
 
 // rebuildDRepPendingAll recomputes every epoch.
@@ -547,24 +548,9 @@ func (s drepPowerOps) trackDRepPendingKeys(
 	) error,
 	fn func(context.Context) error,
 ) error {
-	covered, _ := ctx.Value(trackedDRepPowerKey{}).(map[string]struct{})
-	uncovered := make([]models.StakeCredentialRef, 0, len(refs))
-	for _, ref := range uniqueRefs(refs) {
-		if _, ok := covered[ref.MapKey()]; !ok {
-			uncovered = append(uncovered, ref)
-		}
-	}
-	keys := map[string]drepPowerKey{}
-	var delegated []models.StakeCredentialRef
-	for _, part := range chunkByTag(uncovered, s.credentialChunk()) {
-		if err := readKeys(ctx, db, part, keys); err != nil {
-			return err
-		}
-	}
-	for _, ref := range uncovered {
-		if _, ok := keys[ref.MapKey()]; ok {
-			delegated = append(delegated, ref)
-		}
+	keys, delegated, err := s.delegatedPendingRefs(ctx, db, refs, readKeys)
+	if err != nil {
+		return err
 	}
 	if len(delegated) == 0 {
 		return fn(ctx)
@@ -601,6 +587,91 @@ func (s drepPowerOps) trackDRepPendingKeys(
 		k := ref.MapKey()
 		pending.addAll(keys[k], before[k].pending, -1)
 		pending.addAll(keys[k], after[k].pending, 1)
+	}
+	return s.flushDRepPending(ctx, db, pending)
+}
+
+// delegatedPendingRefs returns the DRep key of every ref, which the
+// credentials a trackDRepPower bracket covers are left out of, that
+// contributes to a DRep, and those refs in order.
+func (s drepPowerOps) delegatedPendingRefs(
+	ctx context.Context,
+	db queryer,
+	refs []models.StakeCredentialRef,
+	readKeys func(
+		context.Context, queryer, []models.StakeCredentialRef,
+		map[string]drepPowerKey,
+	) error,
+) (map[string]drepPowerKey, []models.StakeCredentialRef, error) {
+	covered, _ := ctx.Value(trackedDRepPowerKey{}).(map[string]struct{})
+	uncovered := make([]models.StakeCredentialRef, 0, len(refs))
+	for _, ref := range uniqueRefs(refs) {
+		if _, ok := covered[ref.MapKey()]; !ok {
+			uncovered = append(uncovered, ref)
+		}
+	}
+	keys := map[string]drepPowerKey{}
+	var delegated []models.StakeCredentialRef
+	for _, part := range chunkByTag(uncovered, s.credentialChunk()) {
+		if err := readKeys(ctx, db, part, keys); err != nil {
+			return nil, nil, err
+		}
+	}
+	for _, ref := range uncovered {
+		if _, ok := keys[ref.MapKey()]; ok {
+			delegated = append(delegated, ref)
+		}
+	}
+	return keys, delegated, nil
+}
+
+// trackDRepPendingClaim is trackDRepPendingKeys for fn, which marks exactly
+// the claimed rows folded and writes nothing else. Those rows are the
+// unfolded credits of their credentials that the claim selected, so each
+// (credential, epoch) pending sum falls by the sum of its claimed amounts and
+// the pending credits need not be read before and after.
+func (s drepPowerOps) trackDRepPendingClaim(
+	ctx context.Context,
+	db queryer,
+	claimed []*models.RewardAccountOutput,
+	refs []models.StakeCredentialRef,
+	readKeys func(
+		context.Context, queryer, []models.StakeCredentialRef,
+		map[string]drepPowerKey,
+	) error,
+	fn func(context.Context) error,
+) error {
+	keys, delegated, err := s.delegatedPendingRefs(ctx, db, refs, readKeys)
+	if err != nil {
+		return err
+	}
+	if len(delegated) == 0 {
+		return fn(ctx)
+	}
+	if err := fn(ctx); err != nil {
+		return err
+	}
+	isDelegated := make(map[string]struct{}, len(delegated))
+	for _, ref := range delegated {
+		isDelegated[ref.MapKey()] = struct{}{}
+	}
+	pending := drepPendingBatch{}
+	for _, output := range claimed {
+		k := models.NewStakeCredentialRef(
+			output.CredentialTag, output.StakingKey,
+		).MapKey()
+		if _, ok := isDelegated[k]; !ok {
+			continue
+		}
+		amount, err := checkedInt64(uint64(output.Amount))
+		if err != nil {
+			return fmt.Errorf("claimed reward credit amount: %w", err)
+		}
+		epoch, err := checkedInt64(output.Epoch)
+		if err != nil {
+			return fmt.Errorf("claimed reward credit epoch: %w", err)
+		}
+		pending[pendingKey{epoch: epoch, key: keys[k]}] -= amount
 	}
 	return s.flushDRepPending(ctx, db, pending)
 }

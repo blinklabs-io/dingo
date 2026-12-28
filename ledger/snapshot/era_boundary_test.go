@@ -216,42 +216,142 @@ func TestCurrentBoundarySPOStakeRowsUsesIncomingEraBeforeEpochRowExists(
 	t *testing.T,
 ) {
 	t.Parallel()
+	babbage := eras.BabbageEraDesc.Id
+	for _, tc := range []struct {
+		name string
+		era  *uint
+	}{
+		{name: "untagged"}, {name: "incompatible_capture", era: &babbage},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-	ctx := context.Background()
-	db := setupTestDB(t)
-	seedEpochRow(t, db, nil, 0, 0, 300, eras.BabbageEraDesc.Id)
-	poolHash := bytes.Repeat([]byte{0xb7}, 28)
-	seedPointerStakeFixture(t, db, poolHash)
+			ctx := context.Background()
+			db := setupTestDB(t)
+			seedEpochRow(t, db, nil, 0, 0, 300, eras.BabbageEraDesc.Id)
+			poolHash := bytes.Repeat([]byte{0xb7}, 28)
+			seedPointerStakeFixture(t, db, poolHash)
 
-	mgr := NewManager(dbadapter.New(db), event.NewEventBus(nil, nil), nil)
-	evt := event.EpochTransitionEvent{
-		PreviousEpoch:   0,
-		NewEpoch:        1,
-		BoundarySlot:    300,
-		EpochNonce:      []byte{0x0a, 0x0b},
-		ProtocolVersion: 8,
-		SnapshotSlot:    299,
+			mgr := NewManager(dbadapter.New(db), event.NewEventBus(nil, nil), nil)
+			evt := event.EpochTransitionEvent{
+				PreviousEpoch:   0,
+				NewEpoch:        1,
+				BoundarySlot:    300,
+				EpochNonce:      []byte{0x0a, 0x0b},
+				ProtocolVersion: 8,
+				SnapshotSlot:    299,
+				IncomingEraID:   tc.era,
+			}
+			txn := db.Transaction(ctx, true)
+			require.NoError(t, mgr.ComputeEpochBoundarySnapshot(ctx, txn, evt))
+
+			rows, err := mgr.CurrentBoundarySPOStakeRows(
+				ctx, txn, evt, eras.ConwayEraDesc.Id,
+			)
+			require.NoError(t, err)
+			require.Len(t, rows, 1)
+			require.Equal(t, uint64(700), uint64(rows[0].TotalStake),
+				"the Conway tally must exclude pointer stake before its epoch row exists")
+
+			seedEpochRow(t, db, txn, 300, 1, 300, eras.ConwayEraDesc.Id)
+			require.NoError(t, mgr.CaptureEpochBoundarySnapshot(ctx, txn, evt))
+			require.NoError(t, txn.Commit())
+
+			persisted, err := db.Metadata().GetPoolStakeSnapshot(
+				1, "mark", poolHash, nil,
+			)
+			require.NoError(t, err)
+			require.NotNil(t, persisted)
+			require.Equal(t, uint64(rows[0].TotalStake), uint64(persisted.TotalStake),
+				"RATIFY and the persisted boundary must use the same incoming-era stake")
+
+		})
 	}
-	txn := db.Transaction(ctx, true)
-	require.NoError(t, mgr.ComputeEpochBoundarySnapshot(ctx, txn, evt))
+}
 
-	rows, err := mgr.CurrentBoundarySPOStakeRows(
-		ctx, txn, evt, eras.ConwayEraDesc.Id,
-	)
-	require.NoError(t, err)
-	require.Len(t, rows, 1)
-	require.Equal(t, uint64(700), uint64(rows[0].TotalStake),
-		"the Conway tally must exclude pointer stake before its epoch row exists")
+func TestIncomingEraSnapCaptureReusesConwayStake(t *testing.T) {
+	t.Parallel()
+	for _, incremental := range []bool{false, true} {
+		name := "full"
+		if incremental {
+			name = "incremental"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			db := setupTestDB(t)
+			seedEpochRow(t, db, nil, 0, 0, 300, eras.BabbageEraDesc.Id)
+			pool := bytes.Repeat([]byte{0xb8}, 28)
+			credential := seedPointerStakeFixture(t, db, pool)
+			raw := snapshotSQLDB(t, db)
+			rewardAccount := bytes.Repeat([]byte{0xd1}, 28)
+			for _, table := range []string{"pool", "pool_registration"} {
+				_, err := raw.Exec("UPDATE "+table+" SET reward_account = ? WHERE pool_key_hash = ?", rewardAccount, pool)
+				require.NoError(t, err)
+			}
 
-	seedEpochRow(t, db, txn, 300, 1, 300, eras.ConwayEraDesc.Id)
-	require.NoError(t, mgr.CaptureEpochBoundarySnapshot(ctx, txn, evt))
-	require.NoError(t, txn.Commit())
-
-	persisted, err := db.Metadata().GetPoolStakeSnapshot(
-		1, "mark", poolHash, nil,
-	)
-	require.NoError(t, err)
-	require.NotNil(t, persisted)
-	require.Equal(t, uint64(rows[0].TotalStake), uint64(persisted.TotalStake),
-		"RATIFY and the persisted boundary must use the same incoming-era stake")
+			manager := NewManager(dbadapter.New(db), event.NewEventBus(nil, nil), nil)
+			babbage, conway := eras.BabbageEraDesc.Id, eras.ConwayEraDesc.Id
+			if incremental {
+				first := event.EpochTransitionEvent{PreviousEpoch: 0, NewEpoch: 1,
+					BoundarySlot: 300, SnapshotSlot: 299, ProtocolVersion: 8, IncomingEraID: &babbage}
+				txn := db.Transaction(ctx, true)
+				require.NoError(t, manager.ComputeEpochBoundarySnapshot(ctx, txn, first))
+				require.Equal(t, uint64(1300), manager.pendingBoundary.distribution.TotalStake)
+				seedEpochRow(t, db, txn, 300, 1, 300, babbage)
+				require.NoError(t, manager.CaptureEpochBoundarySnapshot(ctx, txn, first))
+				if deferred, ok := manager.TakeDeferredRewardStakeInputs(txn); ok {
+					require.NoError(t, deferred.Write(txn))
+				}
+				require.NoError(t, txn.Commit())
+			} else {
+				seedEpochRow(t, db, nil, 300, 1, 300, babbage)
+			}
+			evt := event.EpochTransitionEvent{PreviousEpoch: 1, NewEpoch: 2,
+				BoundarySlot: 600, SnapshotSlot: 599, ProtocolVersion: 9, IncomingEraID: &conway}
+			// An abandoned capture must not leak into the transaction that retries it.
+			abandoned := db.Transaction(ctx, true)
+			require.NoError(t, manager.ComputeEpochBoundarySnapshot(ctx, abandoned, evt))
+			stale := manager.pendingBoundary.distribution
+			require.NoError(t, abandoned.Rollback())
+			txn := db.Transaction(ctx, true)
+			require.NoError(t, manager.ComputeEpochBoundarySnapshot(ctx, txn, evt))
+			captured := manager.pendingBoundary.distribution
+			require.NotSame(t, stale, captured)
+			require.Equal(t, incremental, captured.Incremental != nil)
+			require.Equal(t, uint64(700), captured.TotalStake)
+			historical, err := NewCalculator(dbadapter.New(db), nil).calculateHistoricalBoundaryStakeDistributionInTxn(
+				ctx, txn, 599, 600, 0, 0, &conway)
+			require.NoError(t, err)
+			require.Equal(t, historical.PoolStakes, captured.PoolStakes)
+			require.Equal(t, historical.DelegatorCount, captured.DelegatorCount)
+			require.Equal(t, historical.TotalActiveStake, captured.TotalActiveStake)
+			// POOLREAP and governance credits occur after this capture and cannot
+			// change either RATIFY's distribution or the persisted mark snapshot.
+			require.NoError(t, db.AddPostSnapshotAccountRewardByCredential(
+				ctx, 0, credential, 1000, 600, bytes.Repeat([]byte{0xc2}, 32), txn))
+			rows, err := manager.CurrentBoundarySPOStakeRows(ctx, txn, evt, conway)
+			require.NoError(t, err)
+			require.Len(t, rows, 1)
+			require.Equal(t, uint64(700), uint64(rows[0].TotalStake))
+			require.Same(t, captured, manager.pendingBoundary.distribution,
+				"a compatible capture must not be reconstructed historically")
+			seedEpochRow(t, db, txn, 600, 2, 300, conway)
+			require.NoError(t, manager.CaptureEpochBoundarySnapshot(ctx, txn, evt))
+			if deferred, ok := manager.TakeDeferredRewardStakeInputs(txn); ok {
+				require.NoError(t, deferred.Write(txn))
+			}
+			require.NoError(t, txn.Commit())
+			persisted, err := db.Metadata().GetPoolStakeSnapshot(2, "mark", pool, nil)
+			require.NoError(t, err)
+			require.NotNil(t, persisted)
+			require.Equal(t, types.Uint64(700), persisted.TotalStake)
+			inputs, err := db.Metadata().GetRewardStakeInputs(2, nil)
+			require.NoError(t, err)
+			require.NotEmpty(t, inputs)
+			for _, input := range inputs {
+				require.Equal(t, types.Uint64(700), input.Stake)
+			}
+		})
+	}
 }

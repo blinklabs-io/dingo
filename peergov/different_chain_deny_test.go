@@ -23,7 +23,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/event"
-	ouroboros "github.com/blinklabs-io/gouroboros"
+	gouroboros_connection "github.com/blinklabs-io/gouroboros/connection"
 	"github.com/blinklabs-io/gouroboros/protocol/handshake"
 	"github.com/stretchr/testify/require"
 )
@@ -173,10 +173,10 @@ func TestDifferentChainDenialSparesTopologyPeerOnSameEndpoint(t *testing.T) {
 	pg := NewPeerGovernor(PeerGovernorConfig{
 		Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
 	})
-	connId := ouroboros.ConnectionId{
-		LocalAddr:  &net.TCPAddr{IP: net.ParseIP("44.0.0.250"), Port: 3001},
-		RemoteAddr: &net.TCPAddr{IP: net.ParseIP("44.0.0.1"), Port: 3001},
-	}
+	connId := gouroboros_connection.NewConnectionId(
+		&net.TCPAddr{IP: net.ParseIP("44.0.0.250"), Port: 3001},
+		&net.TCPAddr{IP: net.ParseIP("44.0.0.1"), Port: 3001},
+	)
 	gossip := &Peer{
 		Address:           endpoint,
 		NormalizedAddress: endpoint,
@@ -285,10 +285,10 @@ func TestDenyDifferentChainPeerCoversLedgerRelayHostname(t *testing.T) {
 	pg := NewPeerGovernor(PeerGovernorConfig{
 		Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
 	})
-	connId := ouroboros.ConnectionId{
-		LocalAddr:  &net.TCPAddr{IP: net.ParseIP("44.0.0.250"), Port: 3001},
-		RemoteAddr: &net.TCPAddr{IP: net.ParseIP("44.0.0.2"), Port: 3001},
-	}
+	connId := gouroboros_connection.NewConnectionId(
+		&net.TCPAddr{IP: net.ParseIP("44.0.0.250"), Port: 3001},
+		&net.TCPAddr{IP: net.ParseIP("44.0.0.2"), Port: 3001},
+	)
 	peer := &Peer{
 		Address:           endpoint,
 		NormalizedAddress: endpoint,

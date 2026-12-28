@@ -220,6 +220,56 @@ func TestParseSnapShotsAcceptsUTxOHDStakeWithPool(t *testing.T) {
 	require.Equal(t, poolHash[:], snapshots.Go.Delegations[credKey])
 }
 
+func TestParseSnapShotsAcceptsWrappedSnapshotPositions(t *testing.T) {
+	t.Parallel()
+
+	credHash := toFixed28([]byte("credential hash for wrapped"))
+	poolHash := toFixed28([]byte("pool hash for wrapped"))
+	stakeMap := encodeCredentialMapEntry(
+		t,
+		[]any{uint64(0), credHash[:]},
+		[]any{uint64(42), poolHash[:]},
+	)
+	emptyMap, err := cbor.Encode(map[uint64]uint64{})
+	require.NoError(t, err)
+
+	inner, err := cbor.Encode([]any{
+		cbor.RawMessage(stakeMap),
+		cbor.RawMessage(emptyMap),
+	})
+	require.NoError(t, err)
+	mark, err := cbor.Encode([]any{
+		cbor.RawMessage(inner), uint64(1516), uint64(0),
+	})
+	require.NoError(t, err)
+	set, err := cbor.Encode([]any{cbor.RawMessage(inner), []any{}})
+	require.NoError(t, err)
+	goSnap, err := cbor.Encode([]any{cbor.RawMessage(inner)})
+	require.NoError(t, err)
+
+	data, err := cbor.Encode([]any{
+		cbor.RawMessage(mark),
+		cbor.RawMessage(set),
+		cbor.RawMessage(goSnap),
+		uint64(7),
+	})
+	require.NoError(t, err)
+
+	snapshots, err := ParseSnapShots(data)
+	require.NoError(t, err)
+
+	credKey := hex.EncodeToString(credHash[:])
+	for name, snap := range map[string]ParsedSnapShot{
+		"mark": snapshots.Mark,
+		"set":  snapshots.Set,
+		"go":   snapshots.Go,
+	} {
+		require.Equal(t, uint64(42), snap.Stake[credKey], name)
+		require.Equal(t, poolHash[:], snap.Delegations[credKey], name)
+	}
+	require.Equal(t, uint64(7), snapshots.Fee)
+}
+
 func TestParsePoolParamsMapAcceptsPoolDistrEntry(t *testing.T) {
 	t.Parallel()
 

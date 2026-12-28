@@ -16,12 +16,17 @@ package uplcconformance
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -32,7 +37,7 @@ import (
 )
 
 func TestMeasureTurboCaseEvaluatesClosureWithoutMaterializingResult(t *testing.T) {
-	t.Parallel()
+	// Not t.Parallel: measures process-wide heap and changes the GC percent.
 	body := "(lam y y)"
 	for range 22 {
 		body = "[(lam x (lam y [x x])) " + body + "]"
@@ -63,7 +68,7 @@ func TestMeasureTurboCaseEvaluatesClosureWithoutMaterializingResult(t *testing.T
 }
 
 func TestGenerateTurboReportMeasuresFlatPrograms(t *testing.T) {
-	t.Parallel()
+	// Not t.Parallel: measures process-wide heap and changes the GC percent.
 	if runtime.GOOS != "linux" {
 		t.Skip("UPLC turbo reports are Linux-only")
 	}
@@ -331,7 +336,7 @@ func TestMakeTurboBenchmarkUsesBestThirtySamples(t *testing.T) {
 }
 
 func TestGenerateTurboReportOmitsFailedBenchmarks(t *testing.T) {
-	t.Parallel()
+	// Not t.Parallel: measures process-wide heap and changes the GC percent.
 	if runtime.GOOS != "linux" {
 		t.Skip("UPLC turbo reports are Linux-only")
 	}
@@ -416,7 +421,7 @@ func writeTurboTestProgram(path string, program []byte) error {
 }
 
 func TestWriteTurboReportOmitsFailedProgramFromPartialReport(t *testing.T) {
-	t.Parallel()
+	// Not t.Parallel: measures process-wide heap and changes the GC percent.
 	if runtime.GOOS != "linux" {
 		t.Skip("UPLC turbo reports are Linux-only")
 	}
@@ -462,5 +467,257 @@ func TestWriteTurboReportOmitsFailedProgramFromPartialReport(t *testing.T) {
 	}
 	if strings.Contains(string(reportJSON), root) {
 		t.Fatalf("partial report leaks corpus path: %s", reportJSON)
+	}
+}
+
+// bigSquareBody returns a program body for 3^(2^squarings), an integer of about
+// 1.6*2^squarings bits.
+func bigSquareBody(squarings int) string {
+	body := "(con integer 3)"
+	for range squarings {
+		body = "[(lam a [(builtin multiplyInteger) a a]) " + body + "]"
+	}
+	return body
+}
+
+func flatForBody(t *testing.T, body string) []byte {
+	t.Helper()
+	named, err := syn.Parse("(program 1.0.0 " + body + ")")
+	if err != nil {
+		t.Fatal(err)
+	}
+	program, err := syn.NameToDeBruijn(named)
+	if err != nil {
+		t.Fatal(err)
+	}
+	flat, err := syn.Encode(program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return flat
+}
+
+func measureTurboMemory(t *testing.T, body string) []turboSample {
+	t.Helper()
+	samples, err := measureTurboCase(turboCase{
+		version:       lang.LanguageVersionV2,
+		protocolMajor: 8,
+	}, flatForBody(t, body), 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return samples
+}
+
+func TestMeasureTurboCaseMemoryExcludesTransientGarbage(t *testing.T) {
+	// Not t.Parallel: measures process-wide heap and changes the GC percent.
+	// 3^(2^18) is about 52 KiB; each square allocates ~100 KiB that is dead
+	// as soon as equalsInteger returns. 60 of them allocate ~6 MiB in total
+	// while the live heap stays near 150 KiB.
+	const rounds = 60
+	body := "(con bool True)"
+	for range rounds {
+		body = "[(lam b " + body + ") [(builtin equalsInteger) [(builtin multiplyInteger) x x] (con integer 0)]]"
+	}
+	body = "[(lam x " + body + ") " + bigSquareBody(18) + "]"
+	samples := measureTurboMemory(t, body)
+	got := samples[0].memBytes
+	if got > 1<<20 {
+		t.Fatalf("memory = %d bytes, want live heap (< 1 MiB) not cumulative allocation", got)
+	}
+}
+
+func TestMeasureTurboCaseMemoryCountsLiveData(t *testing.T) {
+	// Not t.Parallel: measures process-wide heap and changes the GC percent.
+	// Forty products of ~100 KiB are all still referenced by the final sum.
+	const kept = 40
+	sum := "(con integer 0)"
+	for i := range kept {
+		sum = "[(builtin addInteger) p" + strconv.Itoa(i) + " " + sum + "]"
+	}
+	body := sum
+	for i := kept - 1; i >= 0; i-- {
+		body = "[(lam p" + strconv.Itoa(i) + " " + body + ") [(builtin multiplyInteger) x x]]"
+	}
+	body = "[(lam x " + body + ") " + bigSquareBody(18) + "]"
+	samples := measureTurboMemory(t, body)
+	got := samples[0].memBytes
+	if got < 3<<20 {
+		t.Fatalf("memory = %d bytes, want at least the ~4 MiB kept live", got)
+	}
+}
+
+// recursionBody returns a program body that sums depth..0 by non-tail
+// recursion, so every level keeps its environment and frame in the machine's
+// arenas until the recursion unwinds.
+func recursionBody(depth int) string {
+	return `[ [ (lam f [(lam x [f (lam v [[x x] v])]) (lam x [f (lam v [[x x] v])])])
+	(lam rec (lam n (force [[[(force (builtin ifThenElse)) [[(builtin equalsInteger) n] (con integer 0)]]
+	(delay (con integer 0))] (delay [[(builtin addInteger) n] [rec [[(builtin subtractInteger) n] (con integer 1)]]])]))) ]
+	(con integer ` + strconv.Itoa(depth) + `) ]`
+}
+
+func TestMeasureTurboCaseMemoryCountsMachineArenas(t *testing.T) {
+	// Not t.Parallel: measures process-wide heap and changes the GC percent.
+	// Recursion 2000 deep needs about 1.5 MiB of arenas. A machine warmed by
+	// the timed samples already holds them, so measuring on it reports
+	// nothing.
+	samples := measureTurboMemory(t, recursionBody(2000))
+	got := samples[0].memBytes
+	if got < 512<<10 {
+		t.Fatalf("memory = %d bytes, want the arena memory a fresh evaluation needs", got)
+	}
+}
+
+func TestMeasureTurboPeakHeapIgnoresPooledArenas(t *testing.T) {
+	// Not t.Parallel: measures process-wide heap and changes the GC percent.
+	// The evaluator returns a new machine's env chunks to a process-wide
+	// pool when its first run ends, and the next new machine takes them. A
+	// measurement that let its machine take chunks pooled by an earlier
+	// evaluation would not count about 400 KiB this program needs.
+	//
+	// A reading can only be inflated by allocation that overlaps a collection
+	// cycle, never deflated by it, so each side takes the smallest of several
+	// measurements to keep one inflated reading from deciding the comparison.
+	const measurements = 12
+	tc := turboCase{version: lang.LanguageVersionV2, protocolMajor: 8}
+	flat := flatForBody(t, recursionBody(1000))
+	program, err := syn.Decode[syn.DeBruijn](flat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := cek.PrepareDecodedProgram(program, syn.ProgramContext{
+		LedgerLanguage: tc.version,
+		ProtocolMajor:  uint(tc.protocolMajor),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var unpooled, afterPooling uint64
+	for i := range measurements {
+		peak, err := measureTurboPeakHeap(tc, flat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 || peak < unpooled {
+			unpooled = peak
+		}
+		machine := newTurboMachine(tc)
+		machine.ExBudget = cek.ExBudget{Cpu: math.MaxInt64, Mem: math.MaxInt64}
+		if _, err := cek.RunPreparedScriptContext(
+			context.Background(),
+			machine,
+			prepared,
+		); err != nil {
+			t.Fatal(err)
+		}
+		peak, err = measureTurboPeakHeap(tc, flat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 || peak < afterPooling {
+			afterPooling = peak
+		}
+	}
+	if afterPooling*10 < unpooled*9 {
+		t.Fatalf(
+			"memory after an earlier evaluation = %d bytes, want about the %d bytes measured without one",
+			afterPooling,
+			unpooled,
+		)
+	}
+}
+
+func TestMeasureTurboCaseMemoryCountsEvaluationShorterThanCycle(t *testing.T) {
+	// Not t.Parallel: measures process-wide heap and changes the GC percent.
+	// Recursion 500 deep needs about 340 KiB of arenas and finishes before a
+	// collection cycle started during it can complete, so the sampled gauge
+	// never moves above the baseline.
+	for range 5 {
+		samples := measureTurboMemory(t, recursionBody(500))
+		if got := samples[0].memBytes; got < 128<<10 {
+			t.Fatalf("memory = %d bytes, want the arenas still held after evaluation", got)
+		}
+	}
+}
+
+func TestSmallestTurboPeak(t *testing.T) {
+	t.Parallel()
+	errMeasure := errors.New("measure failed")
+	tests := []struct {
+		name    string
+		peaks   []uint64
+		errAt   int
+		want    uint64
+		wantErr bool
+	}{
+		{name: "smallest is not first or last", peaks: []uint64{5, 3, 9}, errAt: -1, want: 3},
+		{name: "smallest is last", peaks: []uint64{7, 8, 2}, errAt: -1, want: 2},
+		{name: "all equal", peaks: []uint64{4, 4, 4}, errAt: -1, want: 4},
+		{name: "zero peak", peaks: []uint64{6, 0, 1}, errAt: -1, want: 0},
+		{name: "error stops the runs", peaks: []uint64{5, 3, 9}, errAt: 1, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			calls := 0
+			got, err := smallestTurboPeak(len(tt.peaks), func() (uint64, error) {
+				i := calls
+				calls++
+				if i == tt.errAt {
+					return 0, errMeasure
+				}
+				return tt.peaks[i], nil
+			})
+			if tt.wantErr {
+				if !errors.Is(err, errMeasure) {
+					t.Fatalf("err = %v, want %v", err, errMeasure)
+				}
+				if calls != tt.errAt+1 {
+					t.Fatalf("measured %d times, want to stop after the error", calls)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tt.want {
+				t.Fatalf("smallest peak = %d, want %d", got, tt.want)
+			}
+			if calls != len(tt.peaks) {
+				t.Fatalf("measured %d times, want %d", calls, len(tt.peaks))
+			}
+		})
+	}
+}
+
+func TestMeasureTurboPeakHeapRestoresGCPercentUnderConcurrency(t *testing.T) {
+	// Not t.Parallel: measures process-wide heap and changes the GC percent.
+	// Overlapping measurements each save the GC percent the other set, so the
+	// last to restore leaves the process at 1 unless they are serialized.
+	const want = 137
+	original := debug.SetGCPercent(want)
+	t.Cleanup(func() { debug.SetGCPercent(original) })
+	tc := turboCase{version: lang.LanguageVersionV2, protocolMajor: 8}
+	flat := flatForBody(t, recursionBody(300))
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for range 8 {
+		wg.Go(func() {
+			for range 5 {
+				if _, err := measureTurboPeakHeap(tc, flat); err != nil {
+					errs <- err
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	if got := debug.SetGCPercent(want); got != want {
+		t.Fatalf("GC percent after concurrent measurements = %d, want %d", got, want)
 	}
 }

@@ -30,6 +30,7 @@ import (
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/topology"
 	ouroboros "github.com/blinklabs-io/gouroboros"
+	gouroboros_connection "github.com/blinklabs-io/gouroboros/connection"
 	"github.com/blinklabs-io/gouroboros/protocol/blockfetch"
 	pcommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
@@ -108,10 +109,10 @@ func registerCloseLockConnection(
 }
 
 func closeLockConnId(n int) ouroboros.ConnectionId {
-	return ouroboros.ConnectionId{
-		LocalAddr:  &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 7000 + n},
-		RemoteAddr: &net.TCPAddr{IP: net.ParseIP("44.0.1.1"), Port: 3001 + n},
-	}
+	return gouroboros_connection.NewConnectionId(
+		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 7000 + n},
+		&net.TCPAddr{IP: net.ParseIP("44.0.1.1"), Port: 3001 + n},
+	)
 }
 
 // A governor pass that drops a peer's connection must call Close with p.mu
@@ -354,10 +355,10 @@ func TestHandleInboundConnection_ClosesReplacedConnectionOutsideLock(
 		pg.peers[0].Connection = &PeerConnection{Id: outboundId, IsClient: true}
 		obs := registerCloseLockConnection(t, pg, outboundId)
 
-		inboundId := ouroboros.ConnectionId{
-			LocalAddr:  &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3001},
-			RemoteAddr: outboundId.RemoteAddr,
-		}
+		inboundId := gouroboros_connection.NewConnectionId(
+			&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 3001},
+			outboundId.RemoteAddr,
+		)
 		inbound, _ := newGovernorTestConnectionPair(t, inboundId)
 		require.True(t, pg.config.ConnManager.AddConnection(
 			inbound, true, peerAddr,

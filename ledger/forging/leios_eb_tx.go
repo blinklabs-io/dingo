@@ -17,8 +17,6 @@ package forging
 import (
 	"errors"
 	"fmt"
-
-	"github.com/blinklabs-io/gouroboros/cbor"
 )
 
 // leiosBlockTransactionCbor converts a mempool transaction into the Dijkstra
@@ -32,16 +30,16 @@ import (
 // form is rejected rather than forwarded. A four-element input whose flag is
 // already last is a block_transaction and is returned unchanged.
 func leiosBlockTransactionCbor(txCbor []byte) ([]byte, error) {
-	var parts []cbor.RawMessage
-	if _, err := cbor.Decode(txCbor, &parts); err != nil {
+	parts, count, err := decodeTxCBORParts(txCbor)
+	if err != nil {
 		return nil, fmt.Errorf("decode transaction: %w", err)
 	}
-	isBool := func(raw cbor.RawMessage) bool {
+	isBool := func(raw txCBORView) bool {
 		return len(raw) == 1 && (raw[0] == 0xf4 || raw[0] == 0xf5)
 	}
-	switch len(parts) {
+	switch count {
 	case 3:
-		parts = append(parts, cbor.RawMessage{0xf5})
+		parts[3] = txCBORView{0xf5}
 	case 4:
 		switch {
 		case isBool(parts[2]):
@@ -57,12 +55,10 @@ func leiosBlockTransactionCbor(txCbor []byte) ([]byte, error) {
 	default:
 		return nil, fmt.Errorf(
 			"transaction has %d elements, expected 3 or 4",
-			len(parts),
+			count,
 		)
 	}
-	out, err := cbor.Encode(parts)
-	if err != nil {
-		return nil, fmt.Errorf("encode block transaction: %w", err)
-	}
-	return out, nil
+	return encodeFourRawCBORParts(
+		parts[0], parts[1], parts[2], parts[3],
+	), nil
 }

@@ -174,6 +174,8 @@ type Host struct {
 	logger                 *slog.Logger
 	// failureHandler receives failures of started external plugins.
 	failureHandler func(Failure)
+	// metrics exports external plugin lifecycle and scraped metrics.
+	metrics *hostMetrics
 	// progressInterval overrides defaultDurableCloseProgressInterval when
 	// positive.
 	progressInterval time.Duration

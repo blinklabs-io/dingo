@@ -144,7 +144,7 @@ func TestStreamPreservesMultilineNativeRecordsWithoutTokenLimit(t *testing.T) {
 	object, err := json.MarshalIndent(
 		map[string]any{
 			"Name":       "chain.receive",
-			"Attributes": []any{map[string]any{"Key": "large", "Value": large}},
+			"Attributes": []any{map[string]any{"large": large}},
 		},
 		"",
 		"  ",

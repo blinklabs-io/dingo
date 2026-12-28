@@ -1752,7 +1752,7 @@ func TestValidationBoundarySPOStakeRowsIgnoresPendingBoundary(t *testing.T) {
 		"the validation read must not replace the pending boundary")
 	require.Same(t, stashed, mgr.pendingBoundary.distribution,
 		"the validation read must not replace the stashed distribution")
-	require.False(t, mgr.pendingBoundary.incomingEraApplied,
+	require.Nil(t, mgr.pendingBoundary.stakeEraID,
 		"the validation read must not mark the stash as reconstructed")
 	for _, stake := range mgr.pendingBoundary.distribution.PoolStakes {
 		require.Equal(t, sentinelStake, stake)

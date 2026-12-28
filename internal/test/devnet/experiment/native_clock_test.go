@@ -364,7 +364,7 @@ func TestNativeStatusSurvivesActualSDKExport(t *testing.T) {
 	require.Nil(t, observations[0].Status)
 }
 
-func TestNativeObservationsRejectMissingNestedAttributeValue(t *testing.T) {
+func TestNativeObservationsRejectMalformedAttribute(t *testing.T) {
 	t.Parallel()
 	raw := capturedClockRecords(t)[2]
 	for _, site := range []string{"span", "event"} {
@@ -372,7 +372,7 @@ func TestNativeObservationsRejectMissingNestedAttributeValue(t *testing.T) {
 			var record map[string]json.RawMessage
 			require.NoError(t, json.Unmarshal(raw, &record))
 			attribute := json.RawMessage(
-				`{"Key":"user.malformed","Value":{"Type":"INT64"}}`,
+				`{"user.malformed":1,"user.extra":2}`,
 			)
 			if site == "span" {
 				var attrs []json.RawMessage
@@ -395,7 +395,7 @@ func TestNativeObservationsRejectMissingNestedAttributeValue(t *testing.T) {
 			changed, err := json.Marshal(record)
 			require.NoError(t, err)
 			_, err = NativeObservations(changed)
-			require.ErrorContains(t, err, "nested value")
+			require.ErrorContains(t, err, "exactly one key")
 		})
 	}
 }

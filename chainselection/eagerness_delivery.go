@@ -26,6 +26,9 @@ import (
 
 type eagernessDelivery struct {
 	fragment CandidateFragment
+	// rebuildMatch remembers the verified prefix when the admitted frontier
+	// advances past this delivery. The selector lock protects this value.
+	rebuildMatch fragmentMatch
 	// fragmentRef locates fragment.points in a window this entry owns
 	// exclusively. Its points and hash bytes are copies, never shared with the
 	// admitted frontier, so the entry stays an independent record of what the
@@ -193,7 +196,7 @@ func (cs *ChainSelector) recordEagernessDeliveryLocked(
 		entry, exists = eagernessDelivery{}, false
 	}
 	if !exists || !entry.extends(base) {
-		entry = rebuildEagernessDelivery(entry.fragment, entry.fragmentRef, base)
+		entry = rebuildEagernessDelivery(entry, base)
 	}
 	fragment := entry.fragment
 	headBlock, ok := eagernessFragmentHead(fragment)
@@ -249,13 +252,14 @@ func (cs *ChainSelector) recordEagernessDeliveryLocked(
 // frontier by a header does not re-copy the whole window. The result is equal
 // in value to a full copy of base.
 func rebuildEagernessDelivery(
-	previous CandidateFragment,
-	ref windowRef[ocommon.Point],
+	entry eagernessDelivery,
 	base CandidateFragment,
 ) eagernessDelivery {
+	previous := entry.fragment
+	ref := entry.fragmentRef
 	previousHead, ok := eagernessFragmentHead(previous)
 	if !ok || previous.baseBlock > base.baseBlock ||
-		!extendsFragment(base, previous) {
+		!extendsFragmentFrom(base, previous, &entry.rebuildMatch) {
 		return eagernessDelivery{fragment: CandidateFragment{
 			points: cloneObservedPoints(base.points), baseBlock: base.baseBlock,
 		}}
@@ -274,8 +278,10 @@ func rebuildEagernessDelivery(
 		points = windowAppend(&ref, points, clonePoint(point), pointsEqual)
 	}
 	return eagernessDelivery{
-		fragment:    CandidateFragment{points: points, baseBlock: base.baseBlock},
-		fragmentRef: ref,
+		fragment:     CandidateFragment{points: points, baseBlock: base.baseBlock},
+		fragmentRef:  ref,
+		rebuildMatch: entry.rebuildMatch,
+		join:         entry.join,
 	}
 }
 

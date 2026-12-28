@@ -21,7 +21,7 @@ import (
 	"testing"
 	"time"
 
-	ouroboros "github.com/blinklabs-io/gouroboros"
+	gouroboros_connection "github.com/blinklabs-io/gouroboros/connection"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	oleiosnotify "github.com/blinklabs-io/gouroboros/protocol/leiosnotify"
 	"github.com/stretchr/testify/require"
@@ -350,18 +350,18 @@ func TestLeiosOfferBudgetIsPerHost(t *testing.T) {
 func TestLeiosOfferBudgetSurvivesReconnect(t *testing.T) {
 	t.Parallel()
 	local := &net.TCPAddr{IP: net.ParseIP("10.0.0.1"), Port: 3001}
-	connA := ouroboros.ConnectionId{
-		LocalAddr:  local,
-		RemoteAddr: &net.TCPAddr{IP: net.ParseIP("192.0.2.7"), Port: 40001},
-	}
-	connB := ouroboros.ConnectionId{
-		LocalAddr:  local,
-		RemoteAddr: &net.TCPAddr{IP: net.ParseIP("192.0.2.7"), Port: 40002},
-	}
-	other := ouroboros.ConnectionId{
-		LocalAddr:  local,
-		RemoteAddr: &net.TCPAddr{IP: net.ParseIP("192.0.2.8"), Port: 40001},
-	}
+	connA := gouroboros_connection.NewConnectionId(
+		local,
+		&net.TCPAddr{IP: net.ParseIP("192.0.2.7"), Port: 40001},
+	)
+	connB := gouroboros_connection.NewConnectionId(
+		local,
+		&net.TCPAddr{IP: net.ParseIP("192.0.2.7"), Port: 40002},
+	)
+	other := gouroboros_connection.NewConnectionId(
+		local,
+		&net.TCPAddr{IP: net.ParseIP("192.0.2.8"), Port: 40001},
+	)
 	require.Equal(t, leiosOfferBudgetKey(connA), leiosOfferBudgetKey(connB))
 	require.NotEqual(t, leiosOfferBudgetKey(connA), leiosOfferBudgetKey(other))
 	o := newOuroboros(OuroborosConfig{})

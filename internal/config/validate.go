@@ -147,8 +147,9 @@ func kesAgentAddressKey(addr string) string {
 
 // validateRemoteKESAgent checks a pool's remote KES agent configuration: one
 // KES source only, sign mode, every address host:port, and a transport that
-// can work: the server pin and the client certificate are optional, but need
-// TLS, so plain TCP takes neither, and a client certificate is set as a pair.
+// can work: the server pin, the server CA and the client certificate are
+// optional, but need TLS, so plain TCP takes none of them, and a client
+// certificate is set as a pair.
 // Without an address, any remote transport option is refused, so a mistyped
 // remote configuration cannot fall back to local or Unix-socket signing.
 // prefix is prepended to every setting name, so errors name the list entry
@@ -183,6 +184,7 @@ func validateRemoteKESAgent(p BlockProducerPool, prefix string) []error {
 				"shelleyKesAgentServerSpkiSha256",
 				strings.TrimSpace(p.ShelleyKESAgentServerSPKISHA256) != "",
 			},
+			{"shelleyKesAgentCaFile", p.ShelleyKESAgentCAFile != ""},
 		} {
 			if opt.set {
 				errs = append(errs, fmt.Errorf(
@@ -248,6 +250,13 @@ func validateRemoteKESAgent(p BlockProducerPool, prefix string) []error {
 			errs = append(errs, fmt.Errorf(
 				"%s and a client certificate need TLS, so %s takes neither",
 				field("shelleyKesAgentServerSpkiSha256"),
+				field("shelleyKesAgentPlaintext"),
+			))
+		}
+		if p.ShelleyKESAgentCAFile != "" {
+			errs = append(errs, fmt.Errorf(
+				"%s needs TLS, so %s does not take it",
+				field("shelleyKesAgentCaFile"),
 				field("shelleyKesAgentPlaintext"),
 			))
 		}
@@ -790,6 +799,13 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 		c.LedgerUtxoBlockCacheSize, c.LedgerUtxoMemTableSize,
 	)...)
 
+	if c.TxSubmissionMaxPerSecond != nil && *c.TxSubmissionMaxPerSecond < 0 {
+		errs = append(errs, fmt.Errorf(
+			"invalid txSubmissionMaxPerSecond: %d (must be zero or positive)",
+			*c.TxSubmissionMaxPerSecond,
+		))
+	}
+
 	if c.TrustedNtCIdleTimeout < 0 {
 		errs = append(errs, fmt.Errorf(
 			"invalid trustedNtCIdleTimeout: %s (must be zero or positive)",
@@ -1030,6 +1046,13 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 		errs = append(errs, errors.New(
 			"tlsCertFilePath and tlsKeyFilePath must both be set to enable TLS "+
 				"(only one is set)",
+		))
+	}
+	// Bark's own key pair overrides the shared one only as a pair.
+	if (c.BarkTlsCertFilePath == "") != (c.BarkTlsKeyFilePath == "") {
+		errs = append(errs, errors.New(
+			"barkTlsCertFilePath and barkTlsKeyFilePath must both be set to "+
+				"give Bark its own TLS key pair (only one is set)",
 		))
 	}
 
@@ -1654,7 +1677,8 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 	// (see checkDirWritable) for a subsystem they never start.
 	if serving &&
 		(c.DatabaseLifecycle.SnapshotEnabled || c.BarkPort > 0) &&
-		c.DatabaseLifecycle.SnapshotDir != "" {
+		c.DatabaseLifecycle.SnapshotDir != "" &&
+		!c.snapshotDirWaitsForSwapRecovery() {
 		if err := checkDirWritable(c.DatabaseLifecycle.SnapshotDir); err != nil {
 			errs = append(errs, fmt.Errorf(
 				"databaseLifecycle.snapshotDir %q is not usable: %w (if "+
@@ -1939,6 +1963,22 @@ func resolveFilePath(path string) string {
 		missing = filepath.Join(filepath.Base(current), missing)
 		current = parent
 	}
+}
+
+// snapshotDirWaitsForSwapRecovery reports whether creating snapshotDir now
+// could recreate a database directory that an interrupted live restore swap
+// removed. The swap leaves the old database at <databasePath>.pre-restore and
+// no databasePath, and recovery rolls back only while databasePath is absent,
+// so a snapshotDir inside it must not be created before recovery runs. The
+// snapshot code creates the directory itself when it takes a snapshot. The
+// suffix is the node package's preRestoreBackupSuffix.
+func (c *Config) snapshotDirWaitsForSwapRecovery() bool {
+	if !pathInside(c.DatabaseLifecycle.SnapshotDir, c.DatabasePath) {
+		return false
+	}
+	backup := resolveFilePath(c.DatabasePath) + ".pre-restore"
+	_, err := os.Lstat(backup)
+	return err == nil
 }
 
 // pathInside reports whether path is dir or lies under it.

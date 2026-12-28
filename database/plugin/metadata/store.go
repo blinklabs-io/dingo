@@ -367,6 +367,15 @@ type GovernanceStore interface {
 		types.Txn,
 	) (int, error)
 
+	// DeleteGovernanceVotesForPools removes current votes of the given stake
+	// pools from proposals active in the supplied epoch when the pools retire.
+	DeleteGovernanceVotesForPools(
+		[][]byte, // poolKeyHashes
+		uint64, // epoch
+		uint64, // deletedSlot
+		types.Txn,
+	) (int, error)
+
 	// Committee methods
 
 	// GetCommitteeMember retrieves a committee member by cold key.
@@ -927,18 +936,9 @@ type UtxoStore interface {
 
 	// GetScriptLockedSupply returns the sum of lovelace held in live
 	// UTxOs whose payment credential is a script. This is the network's
-	// script-locked supply (blockfrost /network supply.locked).
+	// script-locked supply (blockfrost /network supply.locked), read from
+	// the running total the UTxO writers maintain.
 	GetScriptLockedSupply(types.Txn) (uint64, error)
-
-	// GetScriptLockedSupplyChange returns the lovelace of script-addressed
-	// outputs added in the slots after afterSlot through throughSlot, and of
-	// script-addressed outputs spent in those slots. The script-locked supply
-	// at throughSlot is the supply at afterSlot plus added less spent.
-	GetScriptLockedSupplyChange(
-		afterSlot uint64,
-		throughSlot uint64,
-		txn types.Txn,
-	) (added uint64, spent uint64, err error)
 
 	// GetUtxoBalanceByAddress returns the live-UTxO lovelace balance,
 	// per-asset balances (ordered by policy id then name), and live UTxO
@@ -1002,7 +1002,8 @@ type UtxoStore interface {
 	// and completed by the coordinated Database after it resolves output
 	// CBOR, unless q.ExactAddressIndexed is set: then they are matched on the
 	// utxo_address index, which drives the read when the query is a single
-	// exact address. q must be non-nil.
+	// exact address. It sets an unset q.AssetPath to the asset access path
+	// it chose, so later pages of q keep that path. q must be non-nil.
 	GetUtxosWithHistory(
 		*models.UtxoHistoryQuery,
 		types.Txn,
@@ -1425,7 +1426,7 @@ type TransactionStore interface {
 
 	// GetAddressTransactionsByCredential retrieves one page of (payment
 	// address, transaction) association rows for a stake credential
-	// tag/hash pair, ordered by (slot, tx_index, payment_key) and
+	// tag/hash pair, ordered by (slot, tx_index, payment key hash) and
 	// optionally bounded by an inclusive from/to (slot, tx_index) range
 	// (nil = unconstrained on that side). This is the direct SQL page: no
 	// caller-side fan-out or filtering is needed, so cost is bounded by
@@ -2851,8 +2852,10 @@ type MetadataStore interface {
 	// held. Pool and DRep come from the live row when it was last written at
 	// or before slot, otherwise from the derivation RestoreAccountStateAtSlot
 	// applies on rollback. Reward is the balance reconstructed from the
-	// account_reward_delta journal, including credits of a pending reward
-	// round applied at or before slot.
+	// account_reward_delta journal and the folded reward_account_output rows
+	// of credited rounds at or above the journal watermark, which have no
+	// journal row, including credits of a pending reward round applied at or
+	// before slot.
 	GetAccountsByCredentialAtSlot(
 		[]models.StakeCredentialRef, // stakeCredentials
 		uint64, // slot
@@ -2903,9 +2906,13 @@ type MetadataStore interface {
 
 	// AddAccountRewardsByCredential applies a batch of credits with exactly
 	// the effect of calling AddAccountRewardByCredential for each in order:
-	// a credit whose journal row already exists is skipped, every other
-	// credit is journaled and added to its account's reward balance, and the
-	// credited credentials' reward_live_stake rows are refreshed. It fails
+	// a credit whose journal row already exists is skipped, a repeated credit
+	// counts once, every other credit is journaled and added to its account's
+	// reward balance, and the credited credentials' reward_live_stake rows
+	// are refreshed. A credit whose FoldedRoundEpoch is at or above the
+	// store's journal watermark (models.RewardCreditJournalWatermarkKey) is
+	// added without a journal row: its folded reward_account_output row is
+	// its record. It fails
 	// with models.ErrAccountNotFound before writing anything when a credited
 	// account is missing or inactive.
 	AddAccountRewardsByCredential(

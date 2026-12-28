@@ -75,6 +75,7 @@ import (
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/ledgerdb/badgerutxo"
 	"github.com/blinklabs-io/dingo/database/lifecycle"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/nodesettings"
@@ -949,25 +950,23 @@ func (n *Node) reinitializeBackgroundManagers(ctx context.Context) error {
 		}
 	}
 
-	if n.config.leiosRuntimeEnabled() {
-		if err := n.initLeiosVoteManager(n.ctx); err != nil { //nolint:contextcheck
-			return fmt.Errorf(
-				"failed to reinitialize leios vote manager: %w",
-				err,
-			)
-		}
-		if err := n.initLeiosPipelineManager(n.ctx); err != nil { //nolint:contextcheck
-			return fmt.Errorf(
-				"failed to reinitialize leios pipeline manager: %w",
-				err,
-			)
-		}
-		if err := n.initLeiosAdaptiveEndorsements(n.ctx); err != nil { //nolint:contextcheck
-			return fmt.Errorf(
-				"failed to reinitialize leios adaptive endorsements: %w",
-				err,
-			)
-		}
+	if err := n.initLeiosVoteManager(n.ctx); err != nil { //nolint:contextcheck
+		return fmt.Errorf(
+			"failed to reinitialize leios vote manager: %w",
+			err,
+		)
+	}
+	if err := n.initLeiosPipelineManager(n.ctx); err != nil { //nolint:contextcheck
+		return fmt.Errorf(
+			"failed to reinitialize leios pipeline manager: %w",
+			err,
+		)
+	}
+	if err := n.initLeiosAdaptiveEndorsements(n.ctx); err != nil { //nolint:contextcheck
+		return fmt.Errorf(
+			"failed to reinitialize leios adaptive endorsements: %w",
+			err,
+		)
 	}
 
 	return nil
@@ -1443,6 +1442,22 @@ func (n *Node) storageDependencies(
 	}, nil
 }
 
+// shutdownOnPanic, deferred by a live Restore or Truncate, brings the node down
+// when a panic unwinds it: storage is in an unknown state, so it cannot resume.
+// It also ends bark's pause, with no database, so a later PauseDB does not
+// block while the node stops. The panic continues to the caller.
+func (n *Node) shutdownOnPanic() {
+	r := recover()
+	if r == nil {
+		return
+	}
+	n.cancel()
+	if n.bark != nil {
+		n.bark.ResumeDB(nil)
+	}
+	panic(r)
+}
+
 // reinitializeAndResume reconstructs and restarts every component
 // quiesceForLiveLifecycleOp/closeStorageForLiveLifecycleOp tore down, in
 // dependency order. A failure partway through leaves the node with some
@@ -1581,6 +1596,48 @@ func (n *Node) Snapshot(
 	return manifest, err
 }
 
+// SnapshotSCLS exports the live UTxO set as an SCLS snapshot in destDir. It
+// reads one checkpointable read transaction of the set and never quiesces the
+// node. It takes snapshotMu, so it never runs beside a Snapshot, Restore or
+// Truncate.
+func (n *Node) SnapshotSCLS(
+	ctx context.Context,
+	destDir string,
+	name string,
+	description string,
+) (lifecycle.Manifest, error) {
+	n.snapshotMu.Lock()
+	defer n.snapshotMu.Unlock()
+
+	if n.db == nil || n.utxoSet == nil {
+		return lifecycle.Manifest{}, errors.New(
+			"node has no live UTxO set to export",
+		)
+	}
+	manifestOpts, err := dblifecycle.ManifestOptions(n.config.databaseLifecycle)
+	if err != nil {
+		return lifecycle.Manifest{}, err
+	}
+	identity := dblifecycle.SCLSSnapshotIdentity{
+		StorageMode: n.db.Config().StorageMode,
+		Network:     n.db.Config().Network,
+		BlobPlugin: n.config.pluginSelections[plugin.CapabilityStorageBlob].
+			Provider,
+		MetadataPlugin: n.config.pluginSelections[plugin.CapabilityStorageMetadata].
+			Provider,
+	}
+	var manifest lifecycle.Manifest
+	err = n.utxoSet.WithStore(func(store *badgerutxo.Store) error {
+		var exportErr error
+		manifest, exportErr = dblifecycle.WriteSCLSSnapshot(
+			ctx, store, identity, destDir, name, description,
+			manifestOpts...,
+		)
+		return exportErr
+	})
+	return manifest, err
+}
+
 func (n *Node) stopForPendingRestoreRollback(
 	err error,
 	recovery *lifecycle.RestoreRecovery,
@@ -1692,6 +1749,11 @@ func (n *Node) Restore(
 	); err != nil {
 		return lifecycle.Manifest{}, fmt.Errorf("restore: %w", err)
 	}
+	// The swap renames dataDir itself aside, which fails with EBUSY when it
+	// is a mount point, and the staging directory is created beside it.
+	if err := lifecycle.CheckRestoreLayout(n.config.dataDir); err != nil {
+		return lifecycle.Manifest{}, fmt.Errorf("restore: %w", err)
+	}
 	stagingDir := n.config.dataDir + restoreStagingSuffix
 	if err := lifecycle.RemoveRestoreWorkDir(stagingDir); err != nil {
 		return lifecycle.Manifest{}, fmt.Errorf(
@@ -1769,9 +1831,11 @@ func (n *Node) Restore(
 	// DatabaseService.GetDatabaseInfo — see Bark.Acquire's doc comment) must
 	// stop being handed n.db before it's closed below, and must not resume
 	// until reinitializeAPIServers's ResumeDB call publishes the rebuilt
-	// n.db afterward. From here on, every exit path either reaches that
-	// ResumeDB call (success) or calls n.cancel() (process is coming down
-	// for a supervised restart, so a gate left paused is moot).
+	// n.db afterward. From here on, every return either reaches that ResumeDB
+	// call or calls n.cancel() (process is coming down for a supervised
+	// restart, so a gate left paused is moot), and shutdownOnPanic covers a
+	// panic, which bark recovers without ending the process.
+	defer n.shutdownOnPanic()
 	if n.bark != nil {
 		n.bark.PauseDB()
 	}
@@ -2397,8 +2461,9 @@ func (n *Node) Truncate(
 		return 0, fmt.Errorf("quiesce: %w", err)
 	}
 	// See Restore's identical PauseDB placement for why this must happen
-	// here, before storage is closed, and why every exit path from here on
-	// is safe with the gate left paused.
+	// here, before storage is closed, and how each exit from here on ends the
+	// pause or the process.
+	defer n.shutdownOnPanic()
 	if n.bark != nil {
 		n.bark.PauseDB()
 	}

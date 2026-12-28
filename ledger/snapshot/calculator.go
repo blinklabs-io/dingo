@@ -217,8 +217,19 @@ func (c *Calculator) calculateStakeDistributionInTxn(
 	boundarySlot uint64,
 	expiryEpoch uint64,
 ) (*StakeDistribution, error) {
-	dist, err := c.calculateLiveStakeDistributionInTxn(
-		ctx, txn, slot, boundarySlot, expiryEpoch,
+	return c.calculateStakeDistributionForEraInTxn(
+		ctx, txn, slot, boundarySlot, expiryEpoch, nil,
+	)
+}
+
+func (c *Calculator) calculateStakeDistributionForEraInTxn(
+	ctx context.Context,
+	txn ledgerdb.Txn,
+	slot, boundarySlot, expiryEpoch uint64,
+	incomingEraID *uint,
+) (*StakeDistribution, error) {
+	dist, err := c.calculateAdjustedLiveStakeDistributionInTxn(
+		ctx, txn, slot, boundarySlot, expiryEpoch, incomingEraID, nil,
 	)
 	if err != nil {
 		return nil, err
@@ -314,18 +325,6 @@ func (c *Calculator) calculateHistoricalBoundaryStakeDistributionInTxn(
 	return dist, nil
 }
 
-func (c *Calculator) calculateLiveStakeDistributionInTxn(
-	ctx context.Context,
-	txn ledgerdb.Txn,
-	slot uint64,
-	boundarySlot uint64,
-	expiryEpoch uint64,
-) (*StakeDistribution, error) {
-	return c.calculateAdjustedLiveStakeDistributionInTxn(
-		ctx, txn, slot, boundarySlot, expiryEpoch, nil,
-	)
-}
-
 // calculateAdjustedLiveStakeDistributionInTxn is the live SNAP-point read
 // with adjust applied to the per-credential rows before they are summed.
 func (c *Calculator) calculateAdjustedLiveStakeDistributionInTxn(
@@ -334,6 +333,7 @@ func (c *Calculator) calculateAdjustedLiveStakeDistributionInTxn(
 	slot uint64,
 	boundarySlot uint64,
 	expiryEpoch uint64,
+	incomingEraID *uint,
 	adjust func(
 		[]*models.RewardStakeInput,
 	) ([]*models.RewardStakeInput, error),
@@ -380,21 +380,24 @@ func (c *Calculator) calculateAdjustedLiveStakeDistributionInTxn(
 	if err != nil {
 		return nil, fmt.Errorf("get live stake inputs: %w", err)
 	}
-	// reward_live_stake never carries pointer-derived UTxO stake (see
-	// database/plugin/metadata/sqlstore/pointer_stake.go): a registration or
-	// de-registration anywhere can change which credential an existing
-	// pointer output belongs to, which an incrementally maintained aggregate
-	// keyed on (credential_tag, staking_key) cannot express without reacting
-	// to every certificate event out of band. Add it back from the same
-	// slot-evaluated resolution the historical fallback uses, so this path
-	// and calculateHistoricalBoundaryStakeDistributionInTxn agree for the
-	// same (slot, boundarySlot) -- including at the era cutover, since both
-	// now resolve pointerStakeCounted from the same two arguments.
-	pointerInputs, err := ldb.GetPointerStakeInputsForPools(
-		poolKeyHashBytes, slot, boundarySlot, expiryEpoch, txn,
-	)
+	// The live aggregate excludes pointer stake. An explicit incoming Conway
+	// era drops it before SNAP, even while the SQL epoch lookup still resolves
+	// Babbage; otherwise resolve the overlay from historical certificates.
+	var pointerInputs []*models.RewardStakeInput
+	if incomingEraID == nil || models.PointerStakeCountedInEra(*incomingEraID) {
+		pointerInputs, err = ldb.GetPointerStakeInputsForPools(
+			poolKeyHashBytes, slot, boundarySlot, expiryEpoch, txn,
+		)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("get pointer stake inputs: %w", err)
+	}
+	for _, input := range pointerInputs {
+		if input != nil {
+			dist.pointerRefs = append(dist.pointerRefs, models.NewStakeCredentialRef(
+				input.CredentialTag, input.StakingKey,
+			))
+		}
 	}
 	rawInputs, err = mergePointerStakeInputs(rawInputs, pointerInputs)
 	if err != nil {

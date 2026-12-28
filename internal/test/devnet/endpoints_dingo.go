@@ -77,3 +77,32 @@ func DingoNtcAddrs() map[string]string {
 		"dingo-relay": addr("DEVNET_DINGO_RELAY_NTC_ADDR", "localhost:3023"),
 	}
 }
+
+// LoadLeiosReferenceEndpoint returns the cardano-node 11.3.0 follower that
+// run-tests.sh --leios --conformance adds to the Leios network. It reports
+// false on any other run, so scenarios that need the reference node skip.
+func LoadLeiosReferenceEndpoint() (NodeEndpoint, bool) {
+	if os.Getenv("DEVNET_LEIOS_REFERENCE_ENABLED") != "1" {
+		return NodeEndpoint{}, false
+	}
+	address := os.Getenv("DEVNET_LEIOS_REFERENCE_ADDR")
+	if address == "" {
+		address = "localhost:3016"
+	}
+	return NodeEndpoint{
+		Name:        "cardano-leios-reference",
+		Container:   "cardano-leios-reference",
+		Address:     address,
+		Role:        "relay",
+		IsReference: true,
+	}, true
+}
+
+// LeiosReferenceNtcAddr returns the host TCP address of the reference node's
+// node-to-client bridge.
+func LeiosReferenceNtcAddr() string {
+	if v := os.Getenv("DEVNET_LEIOS_REFERENCE_NTC_ADDR"); v != "" {
+		return v
+	}
+	return "localhost:3032"
+}

@@ -75,7 +75,7 @@ func TestMetadataBlockAtOrAfterSlotSelectsTheFollowingBlock(t *testing.T) {
 			t.Parallel()
 			txn := db.BlobTxn(false)
 			defer txn.Release()
-			block, err := metadataBlockAtOrAfterSlot(t.Context(), txn, tc.slot)
+			block, err := metadataBlockAtOrAfterSlot(t.Context(), txn, tc.slot, 1000)
 			require.NoError(t, err)
 			require.Equal(t, tc.want, block.Slot)
 			require.Equal(
@@ -96,7 +96,7 @@ func TestMetadataBlockAtOrAfterSlotReportsMissingTarget(t *testing.T) {
 	txn := db.BlobTxn(false)
 	defer txn.Release()
 
-	_, err := metadataBlockAtOrAfterSlot(t.Context(), txn, 31)
+	_, err := metadataBlockAtOrAfterSlot(t.Context(), txn, 31, 1000)
 	require.ErrorIs(t, err, models.ErrBlockNotFound)
 	require.True(
 		t,
@@ -136,11 +136,30 @@ func TestMetadataBlockAtOrAfterSlotReportsExpiredTarget(t *testing.T) {
 	txn := db.BlobTxn(false)
 	defer txn.Release()
 
-	_, err := metadataBlockAtOrAfterSlot(t.Context(), txn, 15)
+	_, err := metadataBlockAtOrAfterSlot(t.Context(), txn, 15, 1000)
 	require.ErrorIs(t, err, types.ErrHistoryExpired)
 	require.True(
 		t,
 		isMetadataBlockUnavailable(err),
 		"the handler maps this to the request-level error",
 	)
+}
+
+// TestMetadataBlockAtOrAfterSlotStaysWithinTheCheckpoint pins that a block
+// stored beyond the response's checkpoint is not named by the response, even
+// though the shared block store already holds it.
+func TestMetadataBlockAtOrAfterSlotStaysWithinTheCheckpoint(t *testing.T) {
+	t.Parallel()
+
+	db := newMetadataChainDB(t)
+	txn := db.BlobTxn(false)
+	defer txn.Release()
+
+	block, err := metadataBlockAtOrAfterSlot(t.Context(), txn, 15, 20)
+	require.NoError(t, err)
+	require.Equal(t, uint64(20), block.Slot, "at the checkpoint")
+
+	_, err = metadataBlockAtOrAfterSlot(t.Context(), txn, 15, 19)
+	require.ErrorIs(t, err, models.ErrBlockNotFound)
+	require.True(t, isMetadataBlockUnavailable(err))
 }

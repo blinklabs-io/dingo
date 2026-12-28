@@ -287,6 +287,40 @@ func TestQueryShelleyPoolDistr2_FilterReportsOnlyRequestedPools(t *testing.T) {
 		entryA.StakeFraction.Rat)
 }
 
+// TestQueryShelleyPoolDistr2_EmptyFilterReportsEveryPool covers a filter
+// that is present but names no pools. The reference node passes the
+// filter to the ledger with the empty set standing in for an absent one
+// (GetPoolDistr2 in Ouroboros/Consensus/Shelley/Ledger/Query.hs), and the
+// ledger reads the empty set as every pool, so the reply is the same bytes
+// as the unfiltered one.
+func TestQueryShelleyPoolDistr2_EmptyFilterReportsEveryPool(t *testing.T) {
+	t.Parallel()
+
+	db := fxOpenDB(t)
+	const snapshotEpoch = 0
+	pkhA := seedPoolDistr2Fixture(t, db, bytes.Repeat([]byte{0x11}, 28),
+		bytes.Repeat([]byte{0xAA}, 32), 3_000_000, snapshotEpoch)
+	pkhB := seedPoolDistr2Fixture(t, db, bytes.Repeat([]byte{0x22}, 28),
+		bytes.Repeat([]byte{0xBB}, 32), 1_000_000, snapshotEpoch)
+	ls := newPoolDistr2Ledger(t, db)
+
+	unfiltered, err := ls.Query(t.Context(), poolDistr2Query(), QueryPoint{})
+	require.NoError(t, err)
+	empty, err := ls.Query(t.Context(), poolDistr2QueryFor(), QueryPoint{})
+	require.NoError(t, err)
+
+	distr := decodePoolDistr2Result(t, empty)
+	require.Len(t, distr.Pools, 2, "an empty filter reports every pool")
+	assert.Contains(t, distr.Pools, lcommon.PoolId(pkhA))
+	assert.Contains(t, distr.Pools, lcommon.PoolId(pkhB))
+
+	wantBytes, err := cbor.Encode(&unfiltered)
+	require.NoError(t, err)
+	gotBytes, err := cbor.Encode(&empty)
+	require.NoError(t, err)
+	assert.Equal(t, wantBytes, gotBytes)
+}
+
 // TestQueryShelleyPoolDistr2_FilterOmitsPoolAbsentFromSnapshot covers a filter
 // naming a pool the snapshot has no row for.
 //

@@ -23,6 +23,8 @@ import (
 	"math/big"
 	"slices"
 	"strconv"
+	"sync"
+	"sync/atomic"
 
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database"
@@ -51,6 +53,7 @@ type DeriveConfig struct {
 	// Eras is the era table the node runs; nil selects the default.
 	Eras []eras.EraDesc
 
+	MinPoolMargin              uint
 	PledgeLeverageEnabled      bool
 	PledgeLeverage             uint
 	FullPotRewardsEnabled      bool
@@ -90,9 +93,19 @@ type Deriver struct {
 	// batch's last block before that boundary, so the chunks run ahead of
 	// the batch judge the reward update window as the batch will.
 	indexed *ochainsync.Tip
+	// pendingMu guards pendingTxn, which FoldWithdrawalCredits sets from the
+	// writer's goroutine and the transaction's OnFinish callback clears.
+	pendingMu sync.Mutex
+	// pendingTxn is the write transaction in which credited reward rounds
+	// were last found waiting unfolded. Only a true answer is cached: a
+	// boundary in the same transaction can credit a round after a false one.
+	pendingTxn *database.Txn
 	// precompute is the reward round being computed ahead of the boundary
 	// that applies it.
 	precompute rewardPrecompute
+	// fullRowStakeInputs is whether the writer's deferred-index cycle is
+	// open, which makes the epoch's stake inputs save as full rows.
+	fullRowStakeInputs atomic.Bool
 }
 
 // NewDeriver builds the deriver over the IndexerDB.
@@ -111,6 +124,7 @@ func NewDeriver(db *database.Database, cfg DeriveConfig) (*Deriver, error) {
 	d.engine = epochengine.New(epochengine.Config{
 		Logger:                     cfg.Logger,
 		CardanoNodeConfig:          cfg.NodeConfig,
+		MinPoolMargin:              cfg.MinPoolMargin,
 		PledgeLeverageEnabled:      cfg.PledgeLeverageEnabled,
 		PledgeLeverage:             cfg.PledgeLeverage,
 		FullPotRewardsEnabled:      cfg.FullPotRewardsEnabled,
@@ -536,11 +550,13 @@ func (d *Deriver) successorEpoch(
 		return fmt.Errorf("apply MIR certs: %w", err)
 	}
 
+	snapshotEraID := currentEra.Id
 	evt := event.EpochTransitionEvent{
 		PreviousEpoch: prev.EpochId,
 		NewEpoch:      newEpoch,
 		BoundarySlot:  boundary,
 		SnapshotSlot:  boundary - 1,
+		IncomingEraID: &snapshotEraID,
 	}
 	// The SNAP-point read, from the live reward-stake aggregate the block
 	// rows maintain: its cost does not grow with the chain's history. The
@@ -573,7 +589,7 @@ func (d *Deriver) successorEpoch(
 			return fmt.Errorf("apply pparam updates: %w", err)
 		}
 	}
-	if err := eng.ApplyPoolRetirements(ctx, txn, newEpoch, boundary); err != nil {
+	if err := eng.ApplyPoolRetirements(ctx, txn, newEpoch, boundary, currentEra.Id); err != nil {
 		return fmt.Errorf("apply pool retirements: %w", err)
 	}
 	if err := d.activateDelegatorInactivity(ctx, txn, newEpoch); err != nil {
@@ -679,6 +695,7 @@ func (d *Deriver) successorEpoch(
 	evt.EpochNonce = nonce
 	evt.ProtocolVersion = protocolMajor(newPParams)
 	if afterEnactment {
+		snapshotEraID = currentEra.Id
 		// Dijkstra's SNAP follows POOLREAP, enactment and HARDFORK, so its read
 		// is taken here, replacing the one above, which only a Conway rule
 		// set's SNAP point wants.

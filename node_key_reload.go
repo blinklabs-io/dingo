@@ -129,11 +129,11 @@ func (a *agentOfferState) shouldTry(opCert []byte, now time.Time) bool {
 //
 // Each sign-mode pool's KES agent is asked to admit that pool's new
 // certificate before the lifecycle gates are taken. That check can wait on
-// the network for up to the client's hello timeout, and the chainsync and
-// chain-switch handlers drop their work while liveLifecycleMu is held (see
-// checkSettledComponents). The check only involves the agent and a client
-// nothing else uses yet, so it needs no gate; everything it was checked
-// against is read again under the gates before the swap.
+// the network for up to the client's hello timeout, and a held gate holds off
+// a shutdown or a live restore for as long (see checkSettledComponents). The
+// check only involves the agent and a client nothing else uses yet, so it
+// needs no gate; everything it was checked against is read again under the
+// gates before the swap.
 func (n *Node) reloadCredentials(trigger string, agentOpCert []byte) error {
 	if agentOpCert != nil {
 		return n.reloadAgentOpCert(n.primaryReloadTarget(), agentOpCert)

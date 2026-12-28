@@ -68,7 +68,7 @@ func TestSameTipRollbackPublishesNoTipEvent(t *testing.T) {
 	require.NoError(
 		t, ls.rollback(context.Background(), fixture.currentTip.Point),
 	)
-	require.True(t, bus.FlushOrderedContext(t.Context(), TipEventType))
+	requireLaneDelivered(t, bus, TipEventType)
 	require.Empty(t, tipCh)
 }
 

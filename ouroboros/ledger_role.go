@@ -45,6 +45,7 @@ type ProtocolLedger interface {
 		ledger.ChainsyncEvent,
 	) (bool, error)
 	AwaitChainsyncHeaderCapacity(context.Context, int) error
+	CheckChainsyncHeaderClockSkew(context.Context, ledger.ChainsyncEvent) (bool, error)
 	AwaitObserverHeaderHorizon(context.Context, ledger.ChainsyncEvent) error
 	BlockByHash(context.Context, []byte) (models.Block, error)
 	BlockfetchRangeExpectedBytes(ocommon.Point, ocommon.Point) uint64
@@ -57,6 +58,7 @@ type ProtocolLedger interface {
 	GetBlock(ocommon.Point) (models.Block, error)
 	GetChainFromPoint(ocommon.Point, bool) (*chain.ChainIterator, error)
 	GetCurrentPParams() lcommon.ProtocolParameters
+	HeaderVerificationPending(ocommon.Point) bool
 	GetFirstIntersectPoint(
 		context.Context,
 		[]ocommon.Point,

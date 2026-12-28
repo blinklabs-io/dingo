@@ -82,6 +82,9 @@ type STMSingleSignature struct {
 	Sigma       []byte   `json:"sigma"`
 	Indexes     []uint64 `json:"indexes"`
 	SignerIndex uint64   `json:"signer_index"`
+	// Snark is the SNARK signature a signer attaches in the Lagrange era;
+	// nil leaves the encoding that Pythagoras aggregators expect.
+	Snark *SnarkSingleSignature `json:"-"`
 }
 
 type stmClosedRegistrationEntry struct {
@@ -446,6 +449,11 @@ const (
 	minSigSize = 8 + stmMinSigWithPartySize
 )
 
+// parseSTMAggregateSignatureBytes decodes a binary aggregate signature as
+// mithril-stm's AggregateSignature::from_bytes does: a payload starting with
+// the CBOR v1 version byte is tried as a CBOR envelope first and falls back to
+// the legacy type-prefixed layout, where that byte names the SNARK type, which
+// is refused.
 func parseSTMAggregateSignatureBytes(
 	raw []byte,
 ) (*stmAggregateSignature, error) {
@@ -455,13 +463,47 @@ func parseSTMAggregateSignatureBytes(
 			len(raw),
 		)
 	}
+	if raw[0] != codecVersionCBORV1 {
+		return parseSTMAggregateSignatureLegacy(raw)
+	}
+	sig, cborErr := parseSTMAggregateSignatureCBOR(raw[1:])
+	if cborErr == nil {
+		return sig, nil
+	}
+	if errors.Is(cborErr, errCertificateChainBudget) ||
+		errors.Is(cborErr, errSTMUnsupportedProofSystem) {
+		return nil, cborErr
+	}
+	_, legacyErr := parseSTMAggregateSignatureLegacy(raw)
+	return nil, fmt.Errorf("%w (CBOR v1 decode: %w)", legacyErr, cborErr)
+}
+
+// parseSTMAggregateSignatureLegacy decodes the type-prefixed layout, whose
+// concatenation proof follows a zero type byte.
+func parseSTMAggregateSignatureLegacy(
+	raw []byte,
+) (*stmAggregateSignature, error) {
 	if raw[0] != 0 {
 		return nil, fmt.Errorf(
 			"unsupported aggregate signature proof type prefix %d",
 			raw[0],
 		)
 	}
-	offset := 1
+	return parseSTMConcatenationProofLegacy(raw, 1)
+}
+
+// parseSTMConcatenationProofLegacy decodes the byte-packed concatenation proof
+// that starts at raw[offset].
+func parseSTMConcatenationProofLegacy(
+	raw []byte,
+	offset int,
+) (*stmAggregateSignature, error) {
+	if offset+8 > len(raw) {
+		return nil, fmt.Errorf(
+			"concatenation proof payload too short: got %d bytes",
+			len(raw)-offset,
+		)
+	}
 	totalSigs, err := readUint64BE(raw[offset : offset+8])
 	if err != nil {
 		return nil, err
