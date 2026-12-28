@@ -42,6 +42,9 @@ type IndexerOptions struct {
 	WrapBlocks func(blob.BlobStore) blob.BlobStore
 	// PromRegistry, when set, receives the database's metrics.
 	PromRegistry prometheus.Registerer
+	// TracingEnabled opens the metadata store with statement tracing, on the
+	// tracer provider installed when the database is composed.
+	TracingEnabled bool
 }
 
 // NewIndexerDatabase composes an IndexerDB over consensus for a test, as a
@@ -79,6 +82,7 @@ func NewIndexerDatabase(
 			StorageMode:    types.StorageModeAPI,
 			MaxConnections: opts.MaxConnections,
 			Logger:         consensusConfig.Logger,
+			TracingEnabled: opts.TracingEnabled,
 		},
 	)
 	if err != nil {

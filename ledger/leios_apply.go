@@ -222,6 +222,7 @@ func (ls *LedgerState) applyEndorserBlock(
 		rawTxs,
 		nil,
 		&reserved,
+		nil,
 	)
 	return applied, donation, reserved, err
 }
@@ -235,6 +236,7 @@ func (ls *LedgerState) applyEndorserBlockInContext(
 	ebHashBytes []byte,
 	rawTxs []cbor.RawMessage,
 	contextSlot *uint64,
+	certifyingHeader lcommon.BlockHeader,
 ) (int, uint64, error) {
 	return ls.applyEndorserBlockWithReservation(
 		ctx,
@@ -246,6 +248,7 @@ func (ls *LedgerState) applyEndorserBlockInContext(
 		rawTxs,
 		contextSlot,
 		nil,
+		certifyingHeader,
 	)
 }
 
@@ -262,8 +265,10 @@ func endorserBlockStorageSpan(txs []lcommon.Transaction) uint64 {
 	return span
 }
 
-// applyEndorserBlockWithReservation applies the closure. reserved, when not
-// nil, is set to endorserBlockStorageSpan once the closure decodes.
+// applyEndorserBlockWithReservation applies the closure under its trace span.
+// reserved, when not nil, is set to endorserBlockStorageSpan once the closure
+// decodes. The span starts after the closure has been fetched, so no wait for
+// it is counted.
 func (ls *LedgerState) applyEndorserBlockWithReservation(
 	ctx context.Context,
 	txn ledgerdb.Txn,
@@ -274,6 +279,39 @@ func (ls *LedgerState) applyEndorserBlockWithReservation(
 	rawTxs []cbor.RawMessage,
 	contextSlot *uint64,
 	reserved *uint64,
+	certifyingHeader lcommon.BlockHeader,
+) (int, uint64, error) {
+	ctx, span := startLeiosEndorserBlockSpan(ctx, rbPoint, certifyingHeader)
+	var timing leiosEndorserBlockTiming
+	applied, donation, err := ls.applyEndorserBlockClosure(
+		ctx,
+		txn,
+		rbPoint,
+		rbBlockNumber,
+		ebSlot,
+		ebHashBytes,
+		rawTxs,
+		contextSlot,
+		reserved,
+		&timing,
+	)
+	endLeiosEndorserBlockSpan(
+		span, rbPoint, ebSlot, ebHashBytes, len(rawTxs), timing, err,
+	)
+	return applied, donation, err
+}
+
+func (ls *LedgerState) applyEndorserBlockClosure(
+	ctx context.Context,
+	txn ledgerdb.Txn,
+	rbPoint ocommon.Point,
+	rbBlockNumber uint64,
+	ebSlot uint64,
+	ebHashBytes []byte,
+	rawTxs []cbor.RawMessage,
+	contextSlot *uint64,
+	reserved *uint64,
+	timing *leiosEndorserBlockTiming,
 ) (int, uint64, error) {
 	if len(rawTxs) == 0 {
 		return 0, 0, nil
@@ -381,6 +419,7 @@ func (ls *LedgerState) applyEndorserBlockWithReservation(
 		txs,
 		txSizes,
 		keepIndexes,
+		timing,
 	)
 	if err != nil {
 		return 0, 0, err
@@ -390,6 +429,7 @@ func (ls *LedgerState) applyEndorserBlockWithReservation(
 	// the offsets written below resolve into it through the offset resolver's
 	// LeiosDB fallback. It is written before the offsets that point at it.
 	// See DATABASE.md, "Leios endorser-block storage".
+	storageStart := time.Now()
 	var backingErr error
 	if useTransactionBacking {
 		backingErr = ls.db.PutLeiosTransactionBacking(
@@ -399,6 +439,7 @@ func (ls *LedgerState) applyEndorserBlockWithReservation(
 		backingErr = ls.db.PutLeiosClosure(ebSlot, ebHash[:], backing)
 	}
 	if backingErr != nil {
+		timing.storage = time.Since(storageStart)
 		return 0, 0, &leiosEndorserBlockStorageError{
 			err: fmt.Errorf(
 				"store endorser block backing: %w", backingErr,
@@ -412,11 +453,13 @@ func (ls *LedgerState) applyEndorserBlockWithReservation(
 	for _, idx := range keepIndexes {
 		levels = append(levels, TransactionLevelsForApply(txs[idx])...)
 	}
-	if err := ls.ledgerDB().PersistTransactionOffsets(
+	err = ls.ledgerDB().PersistTransactionOffsets(
 		txn,
 		levels,
 		offsets,
-	); err != nil {
+	)
+	timing.storage = time.Since(storageStart)
+	if err != nil {
 		return 0, 0, &leiosEndorserBlockStorageError{
 			err: fmt.Errorf("store endorser block offsets: %w", err),
 		}
@@ -447,6 +490,7 @@ func (ls *LedgerState) validateAndApplyEndorserBlockTransactions(
 	txs []lcommon.Transaction,
 	txSizes []uint64,
 	indexes []int,
+	timing *leiosEndorserBlockTiming,
 ) (int, uint64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, 0, err
@@ -615,15 +659,18 @@ func (ls *LedgerState) validateAndApplyEndorserBlockTransactions(
 			}).pinCommitteeState(snapshot.currentEpoch, pp).
 				pinSyntheticV2CostModel(synthetic).
 				sharePoolHistory()
+			timing.validationRan = true
 			err = validationEra.ValidateTxFunc(
 				tx,
 				referenceSlot,
 				lv,
 				pp,
 			)
+			validateDuration := time.Since(validateStart)
+			timing.validation += validateDuration
 			ls.metrics.observeBlockStage(
 				blockStageValidate,
-				time.Since(validateStart),
+				validateDuration,
 			)
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return 0, 0, ctxErr
@@ -677,7 +724,9 @@ func (ls *LedgerState) validateAndApplyEndorserBlockTransactions(
 		delta.addTransaction(tx, idx)
 		applyStart := time.Now()
 		err = delta.applyWithoutRecordingDonations(ctx, ls, txn)
-		ls.metrics.observeBlockStage(blockStageApply, time.Since(applyStart))
+		applyDuration := time.Since(applyStart)
+		timing.apply += applyDuration
+		ls.metrics.observeBlockStage(blockStageApply, applyDuration)
 		if err == nil {
 			donation, err = addUint64(donation, delta.donation)
 		}
@@ -2443,6 +2492,7 @@ func (ls *LedgerState) applyUntickedBoundaryClosure(
 		hash.Bytes(),
 		txs,
 		&parentPoint.Slot,
+		block.Header(),
 	)
 	if err != nil {
 		if validationErr, ok := errors.AsType[*leiosEndorserBlockValidationError](err); ok {
