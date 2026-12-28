@@ -495,11 +495,27 @@ func TestReclaimSpaceCountsBacklogAcrossCalls(t *testing.T) {
 		require.NotZero(t, staleBytes(t, store))
 	}
 
-	replaceRange(t, store, 2*step, 3*step)
+	// Cross the share with room to spare: stopping a hair over it lets a
+	// small shift in the measured tree size, from a background flush or
+	// compaction between calls, decide whether the rewrite runs.
+	replaceRange(t, store, 2*step, 4*step)
 	require.NoError(t, store.ReclaimSpace())
 	require.Zero(
 		t, staleBytes(t, store),
-		"backlog of 30 percent still on disk after the reclaim that crossed the share",
+		"backlog of 40 percent still on disk after the reclaim that crossed the share: %s",
+		reclaimState(t, store),
+	)
+}
+
+// reclaimState describes the measurements a reclaim decides on, for a failed
+// assertion to report.
+func reclaimState(t *testing.T, store *BlobStoreBadger) string {
+	t.Helper()
+	superseded, lsm, _, err := supersededSince(store.DB(), 0)
+	require.NoError(t, err)
+	return fmt.Sprintf(
+		"superseded=%d lsm=%d carried=%d tables=%d",
+		superseded, lsm, store.reclaimCarried, len(store.DB().Tables()),
 	)
 }
 
