@@ -398,6 +398,38 @@ func (o *ChainObservers) session(
 		return nil
 	}
 
+	chainSyncConfig, err := chainsync.NewConfig(
+		chainsync.WithAwaitReplyFunc(
+			func(_ chainsync.CallbackContext) error {
+				if !o.nodeToClient {
+					return nil
+				}
+				if err := o.record(ep.Name, session, "chain.await_reply", time.Now(), chain.Snapshot().Tip); err != nil {
+					return err
+				}
+				o.readyMu.Lock()
+				defer o.readyMu.Unlock()
+				if !o.selectedAtTip[ep.Name] {
+					o.selectedAtTip[ep.Name] = true
+					if len(o.selectedAtTip) == len(o.endpoints) {
+						close(o.selectedReady)
+					}
+				}
+				return nil
+			},
+		),
+		chainsync.WithRollForwardFunc(rollForward),
+		chainsync.WithRollBackwardFunc(rollBackward),
+		chainsync.WithIntersectFoundFunc(intersectFound),
+	)
+	if err != nil {
+		stop()
+		_ = rawConn.Close()
+		return false, fmt.Errorf(
+			"observer %s: chain-sync config: %w", ep.Name, err,
+		)
+	}
+
 	conn, err := ouroboros.NewConnection(
 		ouroboros.WithConnection(rawConn),
 		ouroboros.WithNetworkMagic(o.magic),
@@ -406,30 +438,7 @@ func (o *ChainObservers) session(
 		// up through the quiet stretches the scenario creates when it
 		// stops a producer.
 		ouroboros.WithKeepAlive(!o.nodeToClient),
-		ouroboros.WithChainSyncConfig(chainsync.NewConfig(
-			chainsync.WithAwaitReplyFunc(
-				func(_ chainsync.CallbackContext) error {
-					if !o.nodeToClient {
-						return nil
-					}
-					if err := o.record(ep.Name, session, "chain.await_reply", time.Now(), chain.Snapshot().Tip); err != nil {
-						return err
-					}
-					o.readyMu.Lock()
-					defer o.readyMu.Unlock()
-					if !o.selectedAtTip[ep.Name] {
-						o.selectedAtTip[ep.Name] = true
-						if len(o.selectedAtTip) == len(o.endpoints) {
-							close(o.selectedReady)
-						}
-					}
-					return nil
-				},
-			),
-			chainsync.WithRollForwardFunc(rollForward),
-			chainsync.WithRollBackwardFunc(rollBackward),
-			chainsync.WithIntersectFoundFunc(intersectFound),
-		)),
+		ouroboros.WithChainSyncConfig(chainSyncConfig),
 	)
 	if err != nil {
 		_ = rawConn.Close()
