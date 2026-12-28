@@ -47,6 +47,7 @@ import (
 	"github.com/blinklabs-io/dingo/ledger/epochengine"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/ledger/governance"
+	"github.com/blinklabs-io/dingo/ledger/hardfork"
 	"github.com/blinklabs-io/dingo/mempool"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
@@ -1266,105 +1267,51 @@ func (a *NodeAdapter) Network(ctx context.Context) (NetworkInfo, error) {
 	}, nil
 }
 
-// NetworkEras returns hard-fork era summaries. Times are seconds since the
-// system start, as Blockfrost reports them. An era the chain forked through
-// at once, as Preview does from Byron to Alonzo at slot 0, has no epochs but
-// still has a summary of zero length at the end of the era before it; eras
-// after the latest one with epochs have not begun and are left out.
-func (a *NodeAdapter) NetworkEras() ([]NetworkEraInfo, error) {
-	activeEras := a.ledgerState.ActiveEras()
-	eraEpochs := make([][]models.Epoch, len(activeEras))
-	reached := 0
-	for i, era := range activeEras {
-		epochs, err := a.db().Metadata().
-			GetEpochsByEra(era.Id, nil)
-		if err != nil {
-			return nil, fmt.Errorf(
-				"get epochs for era %s: %w",
-				era.Name,
-				err,
-			)
-		}
-		eraEpochs[i] = epochs
-		if len(epochs) > 0 {
-			reached = i + 1
-		}
-	}
-	if reached == 0 {
-		return []NetworkEraInfo{}, nil
-	}
-	systemStart, err := a.ledgerState.SystemStart()
+// NetworkEras returns hard-fork era summaries, bounded as the node-to-client
+// era history is. Times are seconds since the system start, as Blockfrost
+// reports them. An era the chain forked through at once, as Preview does from
+// Byron to Alonzo at slot 0, has a summary of zero length; eras after the
+// current one have not begun and are left out.
+func (a *NodeAdapter) NetworkEras(
+	ctx context.Context,
+) ([]NetworkEraInfo, error) {
+	history, err := a.ledgerState.EraHistory(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("get system start: %w", err)
+		return nil, fmt.Errorf("get era history: %w", err)
 	}
-	ret := make([]NetworkEraInfo, 0, reached)
-	var bound NetworkEraBoundInfo
-	for i, era := range activeEras[:reached] {
-		params, err := eras.BuildEraParams(
-			a.ledgerState.CardanoNodeConfig(),
-			era,
-		)
-		if err != nil {
-			return nil, fmt.Errorf(
-				"build era params for %s: %w",
-				era.Name,
-				err,
-			)
+	ret := make([]NetworkEraInfo, 0, len(history))
+	for _, summary := range history {
+		era := eras.GetEraById(summary.EraID)
+		if era == nil {
+			return nil, fmt.Errorf("unknown era %d in history", summary.EraID)
 		}
-		epochs := eraEpochs[i]
-		if len(epochs) == 0 {
-			end := bound
-			ret = append(ret, NetworkEraInfo{
-				Era:   era.Name,
-				Start: bound,
-				End:   &end,
-				Params: NetworkEraParamsInfo{
-					EpochLength: params.EpochSize,
-					SlotLength: wholeSlotSeconds(
-						uint64(params.SlotLength.Milliseconds()), // #nosec G115 -- slot lengths are positive
-					),
-					SafeZone: params.SafeZoneSlots,
-				},
-			})
-			continue
+		var end *NetworkEraBoundInfo
+		if summary.End != nil {
+			bound := networkEraBound(*summary.End)
+			end = &bound
 		}
-		first := epochs[0]
-		last := epochs[len(epochs)-1]
-		startTime, err := a.ledgerState.SlotToTime(first.StartSlot)
-		if err != nil {
-			return nil, fmt.Errorf(
-				"get era %s start time: %w",
-				era.Name,
-				err,
-			)
-		}
-		endTime := startTime
-		for _, epoch := range epochs {
-			endTime = epochEndTime(endTime, epoch)
-		}
-		start := NetworkEraBoundInfo{
-			Time:  int64(startTime.Sub(systemStart) / time.Second),
-			Slot:  first.StartSlot,
-			Epoch: first.EpochId,
-		}
-		bound = NetworkEraBoundInfo{
-			Time:  int64(endTime.Sub(systemStart) / time.Second),
-			Slot:  last.StartSlot + uint64(last.LengthInSlots),
-			Epoch: last.EpochId + 1,
-		}
-		end := bound
+		slotLength := summary.Params.SlotLength.Milliseconds()
 		ret = append(ret, NetworkEraInfo{
 			Era:   era.Name,
-			Start: start,
-			End:   &end,
+			Start: networkEraBound(summary.Start),
+			End:   end,
 			Params: NetworkEraParamsInfo{
-				EpochLength: uint64(last.LengthInSlots),
-				SlotLength:  wholeSlotSeconds(uint64(last.SlotLength)),
-				SafeZone:    params.SafeZoneSlots,
+				EpochLength: summary.Params.EpochSize,
+				// #nosec G115 -- slot lengths are positive
+				SlotLength: wholeSlotSeconds(uint64(slotLength)),
+				SafeZone:   summary.Params.SafeZoneSlots,
 			},
 		})
 	}
 	return ret, nil
+}
+
+func networkEraBound(bound hardfork.Bound) NetworkEraBoundInfo {
+	return NetworkEraBoundInfo{
+		Time:  int64(bound.RelativeTime / time.Second),
+		Slot:  bound.Slot,
+		Epoch: bound.Epoch,
+	}
 }
 
 // wholeSlotSeconds rounds a slot length in milliseconds to the whole seconds
