@@ -141,7 +141,7 @@ func orderByFeeDensity(
 		candidates[i] = feeDensityCandidate{
 			index: i,
 			fee:   fee,
-			size:  big.NewInt(int64(max(len(tx.Cbor), 1))),
+			size:  uint64(max(len(tx.Cbor), 1)),
 		}
 		if useMetadata && tx.selection != nil {
 			for _, key := range tx.selection.produced {
@@ -238,7 +238,7 @@ func orderByFeeDensity(
 
 type feeDensityCandidate struct {
 	fee   *big.Int
-	size  *big.Int
+	size  uint64
 	index int
 }
 
@@ -255,10 +255,9 @@ func (h *feeDensityHeap) Len() int { return len(h.items) }
 func (h *feeDensityHeap) Less(i, j int) bool {
 	a := h.candidates[h.items[i]]
 	b := h.candidates[h.items[j]]
-	if a.fee.IsUint64() && b.fee.IsUint64() &&
-		a.size.IsUint64() && b.size.IsUint64() {
-		leftHi, leftLo := bits.Mul64(a.fee.Uint64(), b.size.Uint64())
-		rightHi, rightLo := bits.Mul64(b.fee.Uint64(), a.size.Uint64())
+	if a.fee.IsUint64() && b.fee.IsUint64() {
+		leftHi, leftLo := bits.Mul64(a.fee.Uint64(), b.size)
+		rightHi, rightLo := bits.Mul64(b.fee.Uint64(), a.size)
 		if leftHi != rightHi {
 			return leftHi > rightHi
 		}
@@ -267,8 +266,11 @@ func (h *feeDensityHeap) Less(i, j int) bool {
 		}
 		return a.index < b.index
 	}
-	left := new(big.Int).Mul(a.fee, b.size)
-	right := new(big.Int).Mul(b.fee, a.size)
+	var aSize, bSize big.Int
+	aSize.SetUint64(a.size)
+	bSize.SetUint64(b.size)
+	left := new(big.Int).Mul(a.fee, &bSize)
+	right := new(big.Int).Mul(b.fee, &aSize)
 	if cmp := left.Cmp(right); cmp != 0 {
 		return cmp > 0
 	}
