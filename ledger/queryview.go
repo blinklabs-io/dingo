@@ -124,6 +124,12 @@ func (ls *LedgerState) acquireQueryView(
 		if err := ls.WaitEpochBoundaryJob(ctx); err != nil {
 			return nil, QueryPoint{}, err
 		}
+		holdSeq, err := ls.awaitForkSwitch(ctx)
+		if err != nil {
+			return nil, QueryPoint{}, fmt.Errorf(
+				"wait for fork switch: %w", err,
+			)
+		}
 		txn, tip, cancelView, err := ls.openQueryViewSnapshot(ctx)
 		if errors.Is(err, errQueryViewSetPending) {
 			// Historical views need the journal entries as well as the
@@ -140,6 +146,11 @@ func (ls *LedgerState) acquireQueryView(
 		}
 		if err != nil {
 			return nil, QueryPoint{}, err
+		}
+		if ls.forkSwitchSince(holdSeq) {
+			txn.Release()
+			cancelView()
+			continue
 		}
 		// A boundary can commit before its AfterCommit callback publishes
 		// the job, so the wait above may have seen no job. The pending

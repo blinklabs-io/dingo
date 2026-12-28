@@ -653,7 +653,8 @@ func verifySignedState(
 // The table is mapped rather than read — it is gigabytes — so the state's
 // read-once-and-hash-the-buffer does not transfer. The digest travels down
 // instead and is checked against the mapping the decoder walks, which keeps
-// the check and the parse on one set of bytes. Carrying it is therefore not
+// the check and the parse on one set of bytes; a table another user can rewrite
+// is copied first, since a mapping follows writes. Carrying it is therefore not
 // bookkeeping: an absent digest is how an unsigned table is decoded, so a
 // signed one that failed to arrive would be decoded unchecked.
 func attachSignedTable(

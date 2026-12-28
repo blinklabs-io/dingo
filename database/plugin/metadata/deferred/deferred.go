@@ -30,9 +30,10 @@ package deferred
 //
 //   - Primary keys (autoincrement IDs).
 //   - Unique indexes that back ON CONFLICT clauses used during
-//     import (e.g. utxo.idx_utxo_tx_id_output_idx, transaction.hash,
+//     import (e.g. utxo.idx_utxo_tx_id_output_idx,
 //     asset_identity.(policy_id, name), datum.hash, script.hash,
-//     certs.uniq_tx_cert).
+//     certs.uniq_tx_cert). transaction.hash is one for every import but the
+//     IndexerDB writer's catch-up, so it is in HashIndexes instead.
 //   - Indexes on resume-checkpoint tables
 //     (import_checkpoint.import_key, backfill_checkpoint.phase).
 //   - The utxo (tx_id, output_idx) lookup index, required to
@@ -76,6 +77,9 @@ type Index struct {
 	// column names that the rebuild appends as the index's WHERE clause.
 	// MySQL has no partial indexes and builds the full index instead.
 	Where string
+	// Unique makes the rebuild create a unique index, so it fails when the
+	// rows written without the index repeat a key.
+	Unique bool
 	// Notes documents why this index is safe to defer. Surfaces
 	// in the manifest test failure message when the
 	// classification is questioned.
@@ -114,6 +118,28 @@ const SyncStateKey = "metadata_indexes_pending"
 // SyncStateValue is the literal sync_state value written while a
 // drop/rebuild cycle is outstanding.
 const SyncStateValue = "true"
+
+// HashSyncStateKey is the sync_state row that is set while the HashIndexes are
+// dropped. A store opened with it set resolves the identity rows without them.
+const HashSyncStateKey = "metadata_hash_indexes_pending"
+
+// HashIndexes are the unique indexes keyed by random hashes. Only the
+// IndexerDB writer drops them, while it replays blocks older than Dijkstra:
+// it resolves its rows from an in-memory map of the live outputs and inserts
+// identity rows without a conflict clause. Every other import keeps them,
+// because it relies on ON CONFLICT (hash). A full rebuild creates them.
+var HashIndexes = []Index{
+	{
+		Name: "idx_transaction_hash", Table: "transaction",
+		Columns: []string{"hash"}, Unique: true, Critical: true,
+		Notes: "Transaction lookup by hash",
+	},
+	{
+		Name: "idx_block_identity_hash", Table: "block_identity",
+		Columns: []string{"hash"}, Unique: true, Critical: true,
+		Notes: "Block lookup by hash",
+	},
+}
 
 // Manifest is the canonical list of metadata-store indexes that are
 // dropped before bulk load and rebuilt before the database is

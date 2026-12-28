@@ -189,6 +189,8 @@ type Store struct {
 	// liveUtxo, when set, holds the live UTxO set: the store writes no utxo
 	// rows and resolves inputs through it. Set before the first write.
 	liveUtxo types.LiveUtxoSource
+	// live resolves replayed rows while the hash indexes are dropped.
+	live liveOutputs
 	// payloads resolves the CBOR offsets the payload columns hold. Set
 	// before the first read.
 	payloads types.PayloadResolver
@@ -601,6 +603,13 @@ func (s *Store) Start(ctx context.Context) error {
 	// prepare against writeDB without risking a self-deadlock under
 	// SetMaxOpenConns(1). Best-effort: see prepareHotStatements for why a
 	// failure here does not abort Start.
+	if len(s.migrations) > 0 {
+		if err := s.loadHashIndexState(
+			ctx, s.instrumentedQueryer(s.readDB),
+		); err != nil {
+			return fmt.Errorf("sqlstore: %w", err)
+		}
+	}
 	s.prepareHotStatements(ctx)
 	s.ready.Store(true)
 	// The maintenance, vacuum, and checkpoint tickers own their own
@@ -1147,7 +1156,10 @@ func (s *Store) withWriteTransactionContext(
 			return err
 		}
 		//nolint:contextcheck // txnCtx is the caller transaction's own context
-		return fn(db, txnCtx)
+		if err := s.settleHashIndexState(txnCtx, db); err != nil {
+			return err
+		}
+		return fn(db, txnCtx) //nolint:contextcheck // as above
 	}
 	sqlTransaction, err := s.beginWriteTx(ctx)
 	if err != nil {
@@ -1166,7 +1178,11 @@ func (s *Store) runWriteTransaction(
 		tx:    sqlTransaction,
 		ctx:   ctx,
 	}
-	fnErr := fn(s.instrumentedQueryer(sqlTransaction), ctx)
+	db := s.instrumentedQueryer(sqlTransaction)
+	fnErr := s.settleHashIndexState(ctx, db)
+	if fnErr == nil {
+		fnErr = fn(db, ctx)
+	}
 	if fnErr != nil {
 		return errors.Join(fnErr, sqlTxnState.Rollback())
 	}
@@ -1351,6 +1367,13 @@ func (t *sqlTxn) Commit() error {
 		return nil
 	}
 	err := t.commitTx()
+	if !t.readOnly && t.owner != nil {
+		if err != nil {
+			t.owner.live.rollback(len(t.batchBefore) > 0)
+		} else {
+			t.owner.live.commit()
+		}
+	}
 	if err != nil {
 		t.restoreBatches(t.batchBefore)
 	} else if t.owner != nil {
@@ -1385,6 +1408,11 @@ func (t *sqlTxn) Rollback() error {
 	}
 	t.finished = true
 	defer t.releaseConnection()
+	// Only a replay transaction binds an accumulator, so only its changes
+	// to the live map can be told apart and undone.
+	if !t.readOnly && t.owner != nil {
+		t.owner.live.rollback(len(t.batchBefore) > 0)
+	}
 	t.restoreBatches(t.batchBefore)
 	t.batchBefore = nil
 	t.batchSavepoints = nil
@@ -1459,6 +1487,7 @@ func (t *sqlTxn) execSavepoint(operation, name string) error {
 		t.batchSavepoints[name] = checkpoint
 		t.savepointOrder = append(t.savepointOrder, name)
 	case "ROLLBACK TO SAVEPOINT":
+		t.owner.live.invalidate()
 		// The rollback may have undone identity inserts this transaction
 		// resolved; they are looked up again.
 		t.owner.assetIDs.discard(t.tx)

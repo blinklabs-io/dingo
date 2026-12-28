@@ -1280,6 +1280,7 @@ func parseImportUTxOs(
 		_, err = parseUTxOsFromOpenFileWithProgress(
 			cfg.State.UTxOTableFile,
 			cfg.State.UTxOTableDigest,
+			cfg.Database.DataDir(),
 			batchCallback,
 			reportProgress,
 		)

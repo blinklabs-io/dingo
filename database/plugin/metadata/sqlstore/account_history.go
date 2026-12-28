@@ -617,10 +617,10 @@ FROM `+table+` witness`)
 	}
 	parts = append(parts, `
 SELECT witness.credential_tag, witness.staking_key, witness.added_slot,
-       COALESCE((SELECT lc.slot FROM leios_transaction_context lc JOIN "transaction" tx ON tx.id = lc.transaction_id WHERE tx.hash = witness.tx_hash), witness.added_slot) AS effective_slot
+       COALESCE(`+leiosSlotByHashHead+"witness.tx_hash"+leiosSlotByHashTail+`, witness.added_slot) AS effective_slot
 FROM account_withdrawal_witness witness`, `
 SELECT witness.credential_tag, witness.staking_key, witness.added_slot,
-       COALESCE((SELECT lc.slot FROM leios_transaction_context lc JOIN "transaction" tx ON tx.id = lc.transaction_id WHERE tx.hash = witness.tx_hash), witness.added_slot) AS effective_slot
+       COALESCE(`+leiosSlotByHashHead+"witness.tx_hash"+leiosSlotByHashTail+`, witness.added_slot) AS effective_slot
 FROM account_reward_delta witness WHERE witness.withdrawal = TRUE`)
 	rows, err := db.QueryContext(ctx,
 		"SELECT DISTINCT credential_tag, staking_key, added_slot, effective_slot FROM ("+
@@ -657,11 +657,11 @@ func (s *Store) IterateAccountWithdrawalEffectiveSlots(
 	rows, err := db.QueryContext(ctx, `
 SELECT DISTINCT credential_tag, staking_key, added_slot, effective_slot FROM (
 SELECT witness.credential_tag, witness.staking_key, witness.added_slot,
-       (SELECT lc.slot FROM leios_transaction_context lc JOIN "transaction" tx ON tx.id = lc.transaction_id WHERE tx.hash = witness.tx_hash) AS effective_slot
+       `+leiosSlotByHashHead+"witness.tx_hash"+leiosSlotByHashTail+` AS effective_slot
 FROM account_withdrawal_witness witness
 UNION ALL
 SELECT witness.credential_tag, witness.staking_key, witness.added_slot,
-       (SELECT lc.slot FROM leios_transaction_context lc JOIN "transaction" tx ON tx.id = lc.transaction_id WHERE tx.hash = witness.tx_hash) AS effective_slot
+       `+leiosSlotByHashHead+"witness.tx_hash"+leiosSlotByHashTail+` AS effective_slot
 FROM account_reward_delta witness WHERE witness.withdrawal = TRUE
 ) withdrawals
 WHERE effective_slot IS NOT NULL AND effective_slot <> added_slot`)

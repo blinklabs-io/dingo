@@ -236,3 +236,41 @@ func isEmbeddedSigningKey(name string) bool {
 		return false
 	}
 }
+
+// Every network that ships a Dijkstra genesis loads it from the embedded
+// filesystem, including the Version 5 mainnet, preprod and preview configs,
+// and the loaded genesis matches the file the config names.
+func TestEmbeddedNetworksLoadDijkstraGenesis(t *testing.T) {
+	t.Parallel()
+
+	for _, network := range []string{
+		"mainnet", "preprod", "preview", "dijkstra", "musashi",
+	} {
+		t.Run(network, func(t *testing.T) {
+			t.Parallel()
+			cfg, err := NewCardanoNodeConfigFromEmbedFS(
+				EmbeddedConfigFS,
+				EmbeddedConfigPath(network),
+			)
+			if err != nil {
+				t.Fatalf("failed to load %s config: %v", network, err)
+			}
+			if cfg.DijkstraGenesisFile != "dijkstra-genesis.json" {
+				t.Errorf(
+					"%s names Dijkstra genesis file %q",
+					network,
+					cfg.DijkstraGenesisFile,
+				)
+			}
+			if cfg.DijkstraGenesisHash == "" {
+				t.Errorf("%s declares no Dijkstra genesis hash", network)
+			}
+			if cfg.DijkstraGenesis() == nil {
+				t.Errorf(
+					"expected DijkstraGenesis to be loaded for %s",
+					network,
+				)
+			}
+		})
+	}
+}
