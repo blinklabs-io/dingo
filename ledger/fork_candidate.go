@@ -612,6 +612,14 @@ func (ls *LedgerState) validateForkCandidate(
 	if !pointMatches(ls.chain.Tip().Point, localTip.Point) {
 		return errors.New("selected chain changed during fork candidate fetch")
 	}
+	// Installing an origin-rooted candidate first rewinds the selected chain
+	// to origin, so a first header the chain would refuse there must be
+	// refused here. validateBlockOrder has no parent to check it against.
+	if ancestor.Slot == 0 && len(ancestor.Hash) == 0 {
+		if err := ls.chain.CheckOriginHeader(blocks[0].Header()); err != nil {
+			return fmt.Errorf("fork candidate cannot start at origin: %w", err)
+		}
+	}
 	ctx = context.WithValue(ctx, forkCandidateValidationContextKey{}, true)
 	// The floor is read before the transaction opens: a writer holding the
 	// ledger lock may wait for a database connection this transaction holds.
