@@ -1724,19 +1724,29 @@ func leaderRewardChecked(
 	if poolStake == 0 {
 		return poolReward, nil
 	}
-	ownerStakeRatio := new(big.Rat).SetFrac(
-		new(big.Int).SetUint64(ownerStake),
-		new(big.Int).SetUint64(poolStake),
-	)
-	oneMinusMargin := new(big.Rat).Sub(oneRat(), margin)
-	factor := new(big.Rat).Add(
-		margin,
-		new(big.Rat).Mul(oneMinusMargin, ownerStakeRatio),
-	)
-	variableReward := poolReward - cost
-	marginReward, err := floorMulChecked(factor, uintRat(variableReward))
-	if err != nil {
-		return 0, err
+	// Combine margin + (1-margin)*owner/pool before flooring the variable
+	// reward; flooring either term separately changes the payout.
+	var owner, pool, numerator, denominator, scratch big.Int
+	owner.SetUint64(ownerStake)
+	pool.SetUint64(poolStake)
+	numerator.Mul(margin.Num(), &pool)
+	scratch.Sub(margin.Denom(), margin.Num())
+	scratch.Mul(&scratch, &owner)
+	numerator.Add(&numerator, &scratch)
+	var marginReward uint64
+	if numerator.Sign() > 0 {
+		scratch.SetUint64(poolReward - cost)
+		numerator.Mul(&numerator, &scratch)
+		denominator.Mul(margin.Denom(), &pool)
+		scratch.Quo(&numerator, &denominator)
+		if !scratch.IsUint64() {
+			return 0, fmt.Errorf(
+				"%w: floor %s",
+				ErrRewardAmountOverflow,
+				scratch.String(),
+			)
+		}
+		marginReward = scratch.Uint64()
 	}
 	ret, overflow := addUint64(cost, marginReward)
 	if overflow {
