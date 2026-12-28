@@ -646,6 +646,17 @@ and its tip must match the certified slot and hash, or the bootstrap fails and
 stays resumable. That ledger trusts no snapshot state, so no trust boundary is
 recorded.
 
+An imported ledger state carries each output re-encoded, not as its block
+carries it. Every import, a snapshot restore, a sync bootstrap or catch-up
+and a node's re-import, gives every imported output still live back its
+bytes from its producing block before it completes, and so before the node
+serves the state: from the stored blocks, and for the blocks history expiry
+removed or a restore never stored, from the imported artifact's verified
+immutable files, read once more and not stored. An import that cannot read
+a producing block fails rather than serve its outputs re-encoded. A resumed
+import imports again and restores the bytes again. Outputs no block produced
+keep the re-encoding.
+
 Certified stream catch-up and manual loading reuse the ledger's execution
 engine. External ingest pauses normal application and checks the expected
 applied point so two writers cannot commit competing continuations. Blocks
