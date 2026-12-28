@@ -81,9 +81,13 @@ or everything.
 
 Select an installed plugin by name where its capability is configured. The
 node currently starts external providers for `plugins.storage.backup`, so that
-is where a plugin's name goes: `plugins.storage.backup.provider: <name>`. Do not set `command` or
-`permissions` for it: they come from the lock, and a selection that sets them
-is refused so the lock cannot be bypassed.
+is where a plugin's name goes: `plugins.storage.backup.provider: <name>`. Do
+not set `command` or `permissions` for it: they come from the lock, and a
+selection that sets them is refused so the lock cannot be bypassed.
+
+The lock is checked for every plugin selection, whatever its capability. A
+provider that sets its own `command` but is not in the lock is refused unless
+`pluginStore.allowDev` is on, because nothing has verified that executable.
 
 ### Permissions
 

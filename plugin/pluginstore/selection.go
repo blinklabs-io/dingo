@@ -53,9 +53,9 @@ type Resolved struct {
 
 // Apply returns the selection with its launch settings filled in. A provider
 // that the lock names gets its verified executable as `command` and its
-// granted permissions; a file:// provider is accepted only with AllowDev. Any
-// other provider is returned unchanged, as a built-in or an operator-managed
-// command.
+// granted permissions; a file:// provider, or an unlocked provider with a
+// hand-set `command`, is accepted only with AllowDev. Any other provider is
+// returned unchanged, as a built-in.
 //
 // A selection that already sets `command` or `permissions` for a locked or
 // file:// provider is refused: two sources for the executable would let the
@@ -73,7 +73,7 @@ func (r Resolver) Apply(sel plugin.Selection) (plugin.Selection, Resolved, error
 		return sel, Resolved{}, err
 	}
 	if _, ok := lock.Plugins[sel.Provider]; !ok {
-		return sel, Resolved{}, nil
+		return r.applyUnlocked(sel)
 	}
 	if err := refuseOverrides(sel); err != nil {
 		return sel, Resolved{}, err
@@ -88,6 +88,23 @@ func (r Resolver) Apply(sel plugin.Selection) (plugin.Selection, Resolved, error
 	return out, Resolved{
 		Name: launch.Name, Locked: true, Digest: launch.Digest,
 	}, nil
+}
+
+// applyUnlocked handles a provider the lock does not name. A built-in has no
+// `command` and passes through; a hand-set `command` starts an executable that
+// nothing verified, so it is allowed only with the development opt-in.
+func (r Resolver) applyUnlocked(sel plugin.Selection) (plugin.Selection, Resolved, error) {
+	if _, set := sel.Config["command"]; !set {
+		return sel, Resolved{}, nil
+	}
+	if !r.AllowDev {
+		return sel, Resolved{}, fmt.Errorf(
+			"provider %q sets a command that the plugin lock does not pin; "+
+				"install the plugin, or enable development plugins in the plugin store configuration",
+			sel.Provider,
+		)
+	}
+	return sel, Resolved{Name: sel.Provider, Dev: true}, nil
 }
 
 func (r Resolver) applyDev(

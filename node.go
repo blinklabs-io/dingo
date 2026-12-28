@@ -417,19 +417,27 @@ func New(cfg Config) (*Node, error) {
 	// comment.
 	destinationRegistry := lifecycle.NewDestinationRegistry()
 	lifecycle.RegisterBuiltinDestinations(destinationRegistry)
-	if backupSelection, ok := cfg.pluginSelections[plugin.CapabilityStorageBackup]; ok {
-		var storeConfig internalconfig.PluginStoreConfig
-		if cfg.cfg != nil {
-			storeConfig = cfg.cfg.PluginStore
-		}
-		backupSelection, err = internalplugins.ResolveInstalled(
-			storeConfig, backupSelection, cfg.logger,
+	var storeConfig internalconfig.PluginStoreConfig
+	if cfg.cfg != nil {
+		storeConfig = cfg.cfg.PluginStore
+	}
+	// Every selection is checked against the plugin lock before anything
+	// starts, so an executable that does not match its pinned digest is
+	// refused whichever capability it serves.
+	resolvedSelections := maps.Clone(cfg.pluginSelections)
+	for capability, selection := range cfg.pluginSelections {
+		resolved, err := internalplugins.ResolveInstalled(
+			storeConfig, selection, cfg.logger,
 		)
 		if err != nil {
-			return nil, fmt.Errorf("resolve backup plugin: %w", err)
+			return nil, fmt.Errorf(
+				"resolve %s plugin: %w", capability.Name(), err,
+			)
 		}
-		cfg.pluginSelections = maps.Clone(cfg.pluginSelections)
-		cfg.pluginSelections[plugin.CapabilityStorageBackup] = backupSelection
+		resolvedSelections[capability] = resolved
+	}
+	cfg.pluginSelections = resolvedSelections
+	if backupSelection, ok := cfg.pluginSelections[plugin.CapabilityStorageBackup]; ok {
 		if err := lifecycle.RegisterExternalDestination(pluginHost, backupSelection.Provider); err != nil {
 			return nil, fmt.Errorf("register backup destination: %w", err)
 		}

@@ -153,3 +153,29 @@ func TestTrustPolicyValidation(t *testing.T) {
 	require.Error(t, TrustPolicy{Identities: []Identity{{Issuer: "i"}}}.Validate())
 	require.Error(t, TrustPolicy{Identities: []Identity{{Issuer: "i", Subject: "("}}}.Validate())
 }
+
+func TestResolverRefusesUnpinnedCommandWithoutDevOptIn(t *testing.T) {
+	t.Parallel()
+	r := Resolver{
+		Store:    Store{Dir: t.TempDir()},
+		LockPath: filepath.Join(t.TempDir(), DefaultLockName),
+	}
+	builtin := plugin.Selection{Provider: "badger"}
+	got, res, err := r.Apply(builtin)
+	require.NoError(t, err)
+	require.Equal(t, builtin, got)
+	require.False(t, res.Dev)
+
+	hand := plugin.Selection{
+		Provider: "custom",
+		Config:   map[string]any{"command": "/usr/local/bin/custom"},
+	}
+	_, _, err = r.Apply(hand)
+	require.ErrorContains(t, err, "does not pin")
+
+	r.AllowDev = true
+	got, res, err = r.Apply(hand)
+	require.NoError(t, err)
+	require.True(t, res.Dev)
+	require.Equal(t, hand, got)
+}
