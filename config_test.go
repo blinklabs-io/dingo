@@ -1022,10 +1022,8 @@ func TestExperimentalLeiosNetworkingEnabled(t *testing.T) {
 	}
 }
 
-// TestLeiosForgingEnabled pins which configurations forge the 12-field Leios
-// prototype header body and endorser blocks. A Dijkstra start era selects the
-// ledger era only: cardano-node peers on such a chain decode only the
-// 10-field Praos header body.
+// Selecting Dijkstra does not opt into endorser-block forging. The native
+// header format is selected independently by the canonical chain policy.
 func TestLeiosForgingEnabled(t *testing.T) {
 	t.Parallel()
 

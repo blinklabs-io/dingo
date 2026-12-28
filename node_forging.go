@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/dingo/chain"
+	"github.com/blinklabs-io/dingo/config/cardano"
 	nodeconsensus "github.com/blinklabs-io/dingo/consensus"
 	"github.com/blinklabs-io/dingo/consensus/praos"
 	"github.com/blinklabs-io/dingo/database"
@@ -666,19 +667,24 @@ func (n *Node) newPoolForger(
 
 	// Create block builder
 	builder, err := forging.NewDefaultBlockBuilder(forging.BlockBuilderConfig{
-		Logger:          n.config.logger,
-		Mempool:         mempoolAdapter,
-		PParamsProvider: n.ledgerState,
-		ChainTip:        n.chainManager.PrimaryChain(),
-		EpochNonce:      epochNonceAdapter,
-		Credentials:     creds,
-		CIP0203Enabled:  n.config.cip0203Enabled,
-		TxValidator:     n.ledgerState,
-		// The 12-field prototype header body belongs to Leios networks only.
+		Logger:               n.config.logger,
+		Mempool:              mempoolAdapter,
+		PParamsProvider:      n.ledgerState,
+		ChainTip:             n.chainManager.PrimaryChain(),
+		EpochNonce:           epochNonceAdapter,
+		Credentials:          creds,
+		CIP0203Enabled:       n.config.cip0203Enabled,
+		TxValidator:          n.ledgerState,
 		LeiosHeaderExtension: n.config.leiosForgingEnabled(),
+		DijkstraLegacyPraosHeader: cardano.DijkstraLegacyPraosHeader(
+			n.config.cardanoNodeConfig, n.config.network, n.config.networkMagic,
+		),
 	})
 	if err != nil {
-		return poolForging{}, fmt.Errorf("failed to create block builder: %w", err)
+		return poolForging{}, fmt.Errorf(
+			"failed to create block builder: %w",
+			err,
+		)
 	}
 
 	// Create block broadcaster for synchronous local chain adoption.

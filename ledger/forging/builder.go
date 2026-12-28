@@ -381,10 +381,11 @@ type DefaultBlockBuilder struct {
 	epochNonce      EpochNonceProvider
 	creds           *PoolCredentials
 	txValidator     TxValidator
-	// leiosHeaderExtension selects the 12-field Dijkstra header body for
-	// every ranking block, not only those carrying Leios data.
-	leiosHeaderExtension bool
-	protocolMinor        uint64
+	// Legacy chains may still use the old Praos body until Leios data requires
+	// the extension; current Dijkstra always signs the twelve-field body.
+	leiosHeaderExtension      bool
+	dijkstraLegacyPraosHeader bool
+	protocolMinor             uint64
 	// onTxValidationPanic receives a panic recovered from re-validating one
 	// transaction. It logs it until NewBlockForger replaces it with the
 	// forger's reporter, which also counts it.
@@ -404,14 +405,12 @@ type BlockBuilderConfig struct {
 	// When nil, ledger-level re-validation is skipped (but
 	// intra-block double-spend detection still applies).
 	TxValidator TxValidator
-	// LeiosHeaderExtension makes every Dijkstra ranking block carry the
-	// ouroboros-leios prototype header extension (leios_certified and
-	// leios_announcement, a 12-field header body). Set it only on a network
-	// whose peers expect the prototype header (Musashi, or leios run mode).
-	// Left unset, a Dijkstra block gets the 12-field body only when
-	// it carries Leios data; any other block gets the 10-field Praos body
-	// that cardano-node 11.2.0 produces and requires.
+	// LeiosHeaderExtension forces the twelve-field header on a legacy chain
+	// when it carries the Leios prototype. Current Dijkstra always uses it.
 	LeiosHeaderExtension bool
+	// DijkstraLegacyPraosHeader preserves the ten-field header body only for
+	// an exact historical chain selected by its canonical configuration.
+	DijkstraLegacyPraosHeader bool
 	// CIP0203Enabled includes the linker-populated Dingo release version.
 	CIP0203Enabled bool
 }
@@ -453,7 +452,8 @@ func NewDefaultBlockBuilder(
 		creds:           cfg.Credentials,
 		txValidator:     cfg.TxValidator,
 
-		leiosHeaderExtension: cfg.LeiosHeaderExtension,
+		leiosHeaderExtension:      cfg.LeiosHeaderExtension,
+		dijkstraLegacyPraosHeader: cfg.DijkstraLegacyPraosHeader,
 		onTxValidationPanic: func(recovered any) {
 			cfg.Logger.Error(
 				"transaction validation panic recovered",
@@ -1532,7 +1532,7 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 			ProtoMinorVersion:    b.protocolMinor,
 		}
 	} else if limits.era == eraDijkstra &&
-		(b.leiosHeaderExtension || !leios.empty() || leiosCert != nil) {
+		(!b.dijkstraLegacyPraosHeader || b.leiosHeaderExtension || !leios.empty() || leiosCert != nil) {
 		leiosAnnouncement, err := dijkstraLeiosAnnouncementForHeader(leios)
 		if err != nil {
 			return nil, nil, err

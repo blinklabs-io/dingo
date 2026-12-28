@@ -635,13 +635,8 @@ func (c *Config) experimentalLeiosNetworkingEnabled() bool {
 		c.cfg.StartEra.IsDijkstra()
 }
 
-// leiosForgingEnabled reports whether the forger emits the ouroboros-leios
-// prototype header extension (the 12-field Dijkstra header body) on every
-// ranking block and produces endorser blocks. Only a network that runs the
-// Leios prototype expects that header: Musashi, or an explicit leios run
-// mode. A Dijkstra start era is not a Leios opt-in here, because it is also
-// how a plain Dijkstra devnet starts, and cardano-node peers on such a chain
-// decode only the 10-field Praos header body.
+// leiosForgingEnabled reports whether the forger produces endorser blocks.
+// The required Dijkstra header format is independent of this runtime opt-in.
 func (c *Config) leiosForgingEnabled() bool {
 	if c.cfg == nil {
 		return false

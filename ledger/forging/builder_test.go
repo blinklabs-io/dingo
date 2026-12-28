@@ -30,6 +30,7 @@ import (
 	dingoversion "github.com/blinklabs-io/dingo/internal/version"
 	"github.com/blinklabs-io/dingo/utxoref"
 	"github.com/blinklabs-io/gouroboros/cbor"
+	"github.com/blinklabs-io/gouroboros/kes"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/blinklabs-io/gouroboros/ledger/allegra"
 	"github.com/blinklabs-io/gouroboros/ledger/alonzo"
@@ -1002,30 +1003,25 @@ func TestBuildBlockSupportsAllEras(t *testing.T) {
 	}
 }
 
-// TestBuildBlockSupportsDijkstraEra verifies BuildBlock forges on the
-// Dijkstra (Leios) era: a musashi block producer must build a block from
-// *dijkstra.DijkstraProtocolParameters instead of failing the forge with
-// "unsupported protocol parameter type". Dijkstra shares Conway's Praos
-// block/header layout, so the forged block round-trips through the
-// Dijkstra block constructor.
 func TestBuildBlockSupportsDijkstraEra(t *testing.T) {
-	// cardano-node 11.2.0 forges and requires the 10-field Praos header body
-	// on a Dijkstra chain; the 12-field Leios prototype body is rejected
-	// ("Size mismatch when decoding Record HeaderBody"). The extension is
-	// emitted only on a Leios network.
+	// Native Node 12 requires twelve fields even with false/null extension
+	// values. Only the exact historical Node 11 chain retains ten fields.
 	for _, tc := range []struct {
 		name            string
 		leiosExtension  bool
+		legacyPraos     bool
 		wantBodyFields  int
 		wantExtensionOK bool
 	}{
-		{"praos header body", false, 10, false},
-		{"leios header extension", true, 12, true},
+		{"native dijkstra", false, false, 12, true},
+		{"legacy praos header body", false, true, 10, false},
+		{"legacy leios header extension", true, true, 12, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			testBuildBlockSupportsDijkstraEra(
 				t,
 				tc.leiosExtension,
+				tc.legacyPraos,
 				tc.wantBodyFields,
 				tc.wantExtensionOK,
 			)
@@ -1036,6 +1032,7 @@ func TestBuildBlockSupportsDijkstraEra(t *testing.T) {
 func testBuildBlockSupportsDijkstraEra(
 	t *testing.T,
 	leiosExtension bool,
+	legacyPraos bool,
 	wantBodyFields int,
 	wantExtension bool,
 ) {
@@ -1048,7 +1045,7 @@ func testBuildBlockSupportsDijkstraEra(
 			MaxTxSize:        16384,
 			MaxBlockBodySize: 90112,
 			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-				Major: 10,
+				Major: 12,
 			},
 			MaxBlockExUnits: lcommon.ExUnits{
 				Memory: 62000000,
@@ -1075,7 +1072,8 @@ func testBuildBlockSupportsDijkstraEra(
 		},
 		Credentials: creds,
 
-		LeiosHeaderExtension: leiosExtension,
+		LeiosHeaderExtension:      leiosExtension,
+		DijkstraLegacyPraosHeader: legacyPraos,
 	})
 	require.NoError(t, err)
 
@@ -1123,7 +1121,21 @@ func testBuildBlockSupportsDijkstraEra(
 	require.NoError(t, err)
 	_, err = cbor.Decode(headerItems[0], &headerBody)
 	require.NoError(t, err)
-	assert.Len(t, headerBody, wantBodyFields, "header body field count")
+	require.Len(t, headerBody, wantBodyFields, "header body field count")
+	require.True(
+		t,
+		kes.VerifySignedKES(
+			creds.GetKESVKey(),
+			0,
+			headerItems[0],
+			dblock.BlockHeader.Signature,
+		),
+		"KES signs the original selected header body",
+	)
+	if wantExtension {
+		require.Equal(t, cbor.RawMessage{0xf4}, headerBody[10])
+		require.Equal(t, cbor.RawMessage{0xf6}, headerBody[11])
+	}
 	assert.False(t, certified)
 	_, _, announced := dblock.BlockHeader.LeiosAnnouncement()
 	assert.False(t, announced)
