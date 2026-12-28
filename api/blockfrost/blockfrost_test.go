@@ -1188,7 +1188,7 @@ func (m *mockNode) Network(
 	return m.network, m.networkErr
 }
 
-func (m *mockNode) NetworkEras() (
+func (m *mockNode) NetworkEras(context.Context) (
 	[]NetworkEraInfo, error,
 ) {
 	return m.networkEras, m.networkErasErr
