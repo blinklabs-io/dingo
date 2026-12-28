@@ -157,6 +157,47 @@ func isInvalidSignatureFailure(err error) bool {
 		slices.Contains(invalidSignatureMessages, validationErr.Message)
 }
 
+// skippedMissingWitnesses returns the missing input witness failure that the
+// signature rule did not report. gouroboros checks that every key-locked
+// input has a witness in the same rule as the signatures, after them, so a
+// bad signature hides a missing witness. The ledger checks the two
+// separately (validateVerifiedWits and validateNeededWitnesses) and reports
+// both. It returns nil unless failures holds an invalid signature and no
+// missing witness.
+func skippedMissingWitnesses(
+	failures []error,
+	tx lcommon.Transaction,
+	ls lcommon.LedgerState,
+) error {
+	if tx == nil || ls == nil ||
+		!slices.ContainsFunc(failures, isInvalidSignatureFailure) ||
+		slices.ContainsFunc(failures, isMissingVKeyWitnessFailure) {
+		return nil
+	}
+	return lcommon.ValidateInputVKeyWitnesses(tx, ls)
+}
+
+// withSkippedMissingWitnesses adds the missing input witness failure the
+// signature rule did not report to a pre-Conway rejection, before the
+// invalid signature: cardano-node lists MissingVKeyWitnessesUTXOW ahead of
+// InvalidWitnessesUTXOW.
+func withSkippedMissingWitnesses(
+	errs []error,
+	tx lcommon.Transaction,
+	slot uint64,
+	ls lcommon.LedgerState,
+	pp lcommon.ProtocolParameters,
+) []error {
+	missing := skippedMissingWitnesses(errs, tx, ls)
+	if missing == nil {
+		return errs
+	}
+	at := slices.IndexFunc(errs, isInvalidSignatureFailure)
+	return slices.Insert(
+		errs, at, preConwayRuleFailureDetail(missing, tx, slot, ls, pp),
+	)
+}
+
 type witnessKey struct {
 	hash lcommon.Blake2b224
 	vkey []byte

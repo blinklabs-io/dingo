@@ -243,6 +243,18 @@ func ValidateTxConway(
 			rank, validationRule, err, detail, tx, slot, ls, pp,
 		)...)
 	}
+	found := make([]error, 0, len(failures))
+	for _, failure := range failures {
+		found = append(found, failure.err)
+	}
+	if missing := skippedMissingWitnesses(found, tx, ls); missing != nil {
+		failures = append(failures, rankedRuleFailure{
+			rank: conwayRuleIdRank(
+				lcommon.UtxoValidationRuleRequiredVKeyWitnesses,
+			),
+			err: conwayRuleFailureDetail(missing, tx, slot, ls, tmpPparams),
+		})
+	}
 	failures = missingRedeemerFailures(failures)
 	if failure, ok := otherNetworkWithdrawalsFailure(failures, tx, ls, tmpPparams); ok {
 		failures = append(failures, failure)
