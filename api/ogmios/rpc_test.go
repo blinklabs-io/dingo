@@ -73,6 +73,48 @@ func TestOgmiosV7Envelope(t *testing.T) {
 			status: http.StatusBadRequest,
 		},
 		{
+			name:   "wrong jsonrpc version",
+			input:  `{"jsonrpc":"1.0","method":"test","id":1}`,
+			want:   `{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid request: invalid value for field 'jsonrpc': should be '2.0'."},"id":1}`,
+			status: http.StatusBadRequest,
+		},
+		{
+			name:   "unknown ledger state query",
+			input:  `{"jsonrpc":"2.0","method":"queryLedgerState/nope","params":5,"id":1}`,
+			want:   `{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid request: Error in $.params: unknown query name."},"id":1}`,
+			status: http.StatusBadRequest,
+		},
+		{
+			name:   "unknown network query",
+			input:  `{"jsonrpc":"2.0","method":"queryNetworkX","id":1}`,
+			want:   `{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid request: Error in $.params: unknown query name."},"id":1}`,
+			status: http.StatusBadRequest,
+		},
+		{
+			name:   "unknown query checks the version first",
+			input:  `{"jsonrpc":"1.0","method":"queryLedgerState/nope","id":1}`,
+			want:   `{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid request: invalid value for field 'jsonrpc': should be '2.0'."},"id":1}`,
+			status: http.StatusBadRequest,
+		},
+		{
+			name:   "unknown query without a version",
+			input:  `{"method":"queryNetwork/nope","id":1}`,
+			want:   `{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid request: missing required field 'jsonrpc'."},"id":1}`,
+			status: http.StatusBadRequest,
+		},
+		{
+			name:   "query name not at the start",
+			input:  `{"jsonrpc":"2.0","method":"xqueryNetwork/tip","id":1}`,
+			want:   `{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid request: invalid value for field 'method': should be 'queryLedgerState'."},"id":1}`,
+			status: http.StatusBadRequest,
+		},
+		{
+			name:   "other unknown query-like method",
+			input:  `{"jsonrpc":"2.0","method":"queryFoo","id":1}`,
+			want:   `{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid request: unknown method in 'method' (beware names are case-sensitive)."},"id":1}`,
+			status: http.StatusBadRequest,
+		},
+		{
 			name:   "missing method reflects ID",
 			input:  `{"jsonrpc":"2.0","id":false}`,
 			want:   `{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid request: field 'method' must be present and be a string."},"id":false}`,
