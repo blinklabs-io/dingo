@@ -3449,6 +3449,44 @@ apply, rollback and rebuild, so a credential's sum equals the sum of
 `amount` over the metadata store's live rows with that `(credential_tag,
 staking_key)`, the value `reward_live_stake.utxo_stake` holds.
 
+### Imported outputs' bytes on chain
+
+An output row (`u`) holds the output's full CBOR, in every storage mode,
+never a `DOFF` reference: the ledger, validation and the core-mode UTxO RPC
+QueryService read the row as it is. An output a block added holds the bytes
+its block carries. A ledger-state import (`ledgerstate` into
+`Set.LoadUtxoSet` or `Set.LoadUtxoSetCatchUp`) writes each output
+re-encoded from the snapshot: a MemPack output becomes the post-Alonzo map
+`{0: address, 1: value, ...}`, since MemPack keeps no encoding (array or map
+form, integer and length encodings, multi-asset key order). Every import puts
+the bytes back once it has loaded the set and before it completes: the
+Mithril snapshot restore and a `dingo mithril sync` bootstrap or catch-up
+(reward repair included) before the completion clear, and a node's
+ledger-state re-import before `Commit` makes the loaded set the live one
+(`Set.RestoreChainBytes`, `mithril.restoreImportedChainBytes`). For every
+block at or below the imported state's slot, each transaction whose outputs
+are live in the set (`Store.HasOutputsOf`, one read per transaction) has its
+outputs located with `BlockIndexer.ComputeOffsets` and their rows rewritten
+with the block's bytes (`Store.ReplaceCbor`). The rewrite leaves the tip, the
+count and the journal alone and rewrites the output's index rows and stake
+sums with it. Outputs spent before the snapshot are not in the set and are
+skipped.
+
+The blocks come from the block store from the stored floor up: the higher
+of the first indexed block's slot and `chainstate/history_expiry_cursor`.
+A block at or above the cursor found expired raises the floor past it. The
+blocks below the floor are read once more from the imported artifact's
+immutable files through a chunk feed, verified against the artifact's digest
+list as the import verified its own files; the feed deletes each file after
+reading and stores none of its blocks, and stops at the first block at the
+floor. The snapshot restore reads the files below its cutoff that way; a
+bootstrap has stored every block and reads none. The block bodies are not
+verified again, since both sources are verified. An output no block produced,
+a genesis output, keeps the import's re-encoding. There is no progress key: a
+resumed restore, sync or re-import runs the import again, which replaces every
+output whole (`Store.BootstrapImport` keeps a stopped import's outputs only
+while `mimport` holds them), and the rewrite runs after it again.
+
 ### Ledger state in the live UTxO set
 
 The live set also keeps copies of metadata-store rows that a rollback
@@ -5058,8 +5096,9 @@ Outputs stream from the set in key order (`u <txid:32> <index:4 BE>`, which is
 the `utxo/v0` key order) one at a time into the go-scls writer, which holds one
 chunk, and the Merkle state is logarithmic, so memory does not grow with the
 set. An output index above 65535 does not fit the 34-byte `utxo/v0` key and
-fails the export. The set keeps each output as a transaction wrote it, or as
-the MemPack import's map, and a Byron output in its Byron encoding with the
+fails the export. The set keeps each output as its block carries it, or, for
+a genesis output an import loaded (see "Imported outputs' bytes on chain"),
+as the MemPack import's map, and a Byron output in its Byron encoding with the
 address structure inline. The export first translates a Byron output to the
 Shelley form later eras hold, its address as a byte string, then re-encodes
 each output the way cardano-ledger serializes a Conway UTxO entry, which is
@@ -6567,7 +6606,9 @@ retire governance proposals, so rows of the pruned artifact could outlive
 it. The node stops instead, and the database has to be removed.
 
 A snapshot-restored database stores no block below the first block of the
-immutable file holding `ledger slot − StabilityWindow`. Those blocks are
+immutable file holding `ledger slot − StabilityWindow`. The restore reads
+those files once more after the ledger import, for imported outputs' bytes on
+chain, and stores none of their blocks. Those blocks are
 absent, not tombstoned: their `bi`, `bh` and `bp` keys were never written, and
 the first stored block takes block index 1. History expiry then tombstones
 the stored blocks as they age past the window, as it does on any node.

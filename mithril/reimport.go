@@ -76,6 +76,9 @@ type ReimportConfig struct {
 	list      func(
 		context.Context, BootstrapConfig, string,
 	) ([]CardanoDatabaseSnapshotListItem, error)
+	// certified, when set, replaces the artifact's certified immutable files
+	// the chain bytes restore reads the blocks the database lacks from.
+	certified certifiedSource
 }
 
 var errNotOnLocalChain = errors.New(
@@ -270,6 +273,27 @@ func reimportFromArtifact(
 	)
 	if err != nil {
 		return ocommon.Point{}, err
+	}
+	// Before Commit makes the set live: a run stopped here imports again.
+	// History expiry may have removed the oldest blocks; the artifact the
+	// state came from certifies them.
+	digests := result.ImmutableDigests
+	source := cfg.certified
+	if source == nil {
+		source = func(ctx context.Context) (*certifiedFiles, error) {
+			return openCertifiedFiles(
+				ctx, chainBytesBootstrapConfig(bcfg), artifact.Hash,
+				digests, 0, 0,
+			)
+		}
+	}
+	if err := restoreImportedChainBytes(
+		ctx, cfg.DB, cfg.UtxoSet, slot, source,
+		func(SyncProgress) {}, logger,
+	); err != nil {
+		return ocommon.Point{}, fmt.Errorf(
+			"restoring imported outputs' chain bytes: %w", err,
+		)
 	}
 	return ocommon.Point{Slot: slot, Hash: hash}, nil
 }
