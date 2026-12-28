@@ -857,12 +857,18 @@ The Ogmios transport depends only on provider interfaces. The package
 
 Dingo implements upstream API contracts. Client-facing APIs support anonymous
 requests over plaintext HTTP and retain their wildcard/all-interface binding
-behavior. TLS remains optional. An operator may pin client certificates for
-Bark's database or lifecycle service, which control the node: a service with
-a non-empty fingerprint list then requires mutual TLS with one of those
-certificates, and the Bark listener serves TLS. With no fingerprint set, the
-default, both services accept anonymous callers, as ArchiveService and
-EventService always do.
+behavior. TLS remains optional. An operator may opt Bark's database service,
+lifecycle service, or EventService `Publish`/`PublishBatch` into client
+authorization by listing certificate fingerprints or client common names for
+it. Such a service then requires mutual TLS with a client certificate the
+configured client CA verified, whose fingerprint is listed or whose subject is
+a listed common name alone with explicit client-auth extended key usage; the CA
+by itself never authorizes a caller, and the Bark listener serves TLS. With
+both lists empty, the default, every Bark service accepts anonymous callers. ArchiveService, EventService `Subscribe`,
+`SubscribeWithAck`, `ListEventTypes` and `GetEventSchema`, health and
+reflection stay anonymous even when another service is opted in. Bark's TLS
+key pair and client CA bundle are reloaded when their files change on disk; a
+change that fails to load keeps the previous files in use.
 
 APIs are unrestricted by default: there is no default-on rate limit,
 admission pool, client/stream/session cap, concurrency cap or work budget.

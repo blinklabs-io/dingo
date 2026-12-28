@@ -948,6 +948,45 @@ func TestBuildDingoConfigWiresBarkMaxRequestBytes(t *testing.T) {
 // TestBuildDingoConfigWiresBarkOperatorFingerprints pins the production
 // composition boundary between loaded YAML/env/CLI configuration and the root
 // configuration that Run passes to dingo.New and, in turn, Bark.
+// TestBuildDingoConfigWiresBarkTlsKeyPair checks Bark's own key pair reaches
+// dingo.Config beside, not over, the shared pair UTxO RPC reads.
+func TestBuildDingoConfigWiresBarkTlsKeyPair(t *testing.T) {
+	t.Parallel()
+
+	cfg := &config.Config{
+		TlsCertFilePath:     "/shared/tls.crt",
+		TlsKeyFilePath:      "/shared/tls.key",
+		BarkTlsCertFilePath: "/bark/tls.crt",
+		BarkTlsKeyFilePath:  "/bark/tls.key",
+	}
+	built := buildDingoConfig(
+		cfg,
+		slog.New(slog.NewTextHandler(new(bytes.Buffer), nil)),
+		nil,
+		nil,
+		false,
+		dingo.StorageModeCore,
+		30*time.Second,
+		chainsync.DefaultStallTimeout,
+		chainsync.HeaderSyncStrategyPrimary,
+	)
+
+	builtVal := reflect.ValueOf(built)
+	for field, want := range map[string]string{
+		"barkTlsCertFilePath": "/bark/tls.crt",
+		"barkTlsKeyFilePath":  "/bark/tls.key",
+		"tlsCertFilePath":     "/shared/tls.crt",
+		"tlsKeyFilePath":      "/shared/tls.key",
+	} {
+		if got := builtVal.FieldByName(field).String(); got != want {
+			t.Errorf("dingo.Config.%s = %q, want %q", field, got, want)
+		}
+	}
+	if got := built.TlsCertFilePath(); got != "/shared/tls.crt" {
+		t.Errorf("TlsCertFilePath() = %q, want the shared certificate", got)
+	}
+}
+
 func TestBuildDingoConfigWiresBarkOperatorFingerprints(t *testing.T) {
 	t.Parallel()
 

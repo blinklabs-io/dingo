@@ -972,6 +972,8 @@ func buildDingoConfig(
 		dingo.WithBarkPort(cfg.BarkPort),
 		dingo.WithBarkHost(cfg.BarkHost),
 		dingo.WithBarkClientCAFilePath(cfg.BarkClientCAFilePath),
+		dingo.WithBarkTlsCertFilePath(cfg.BarkTlsCertFilePath),
+		dingo.WithBarkTlsKeyFilePath(cfg.BarkTlsKeyFilePath),
 		dingo.WithBarkArchiveMaxConcurrentFetches(
 			cfg.BarkArchiveMaxConcurrentFetches,
 		),
@@ -983,6 +985,15 @@ func buildDingoConfig(
 		),
 		dingo.WithBarkOperatorCertificateFingerprints(
 			cfg.BarkOperatorCertificateFingerprints,
+		),
+		dingo.WithBarkOperatorClientCommonNames(
+			cfg.BarkOperatorClientCommonNames,
+		),
+		dingo.WithBarkEventPublishOperatorCertificateFingerprints(
+			cfg.BarkEventPublishOperatorCertificateFingerprints,
+		),
+		dingo.WithBarkEventPublishOperatorClientCommonNames(
+			cfg.BarkEventPublishOperatorClientCommonNames,
 		),
 		dingo.WithBarkEventService(
 			cfg.BarkEventEnabled,
@@ -997,6 +1008,9 @@ func buildDingoConfig(
 		dingo.WithBarkLifecycleEnabled(cfg.BarkLifecycleEnabled),
 		dingo.WithBarkLifecycleOperatorCertificateFingerprints(
 			cfg.BarkLifecycleOperatorCertificateFingerprints,
+		),
+		dingo.WithBarkLifecycleOperatorClientCommonNames(
+			cfg.BarkLifecycleOperatorClientCommonNames,
 		),
 		dingo.WithMithrilConfig(cfg.Mithril),
 		dingo.WithDMQConfig(cfg.DMQ),
@@ -1223,6 +1237,7 @@ func buildDingoConfig(
 			cfg.ShelleyKESAgentClientKeyFile,
 			cfg.ShelleyKESAgentServerSPKISHA256,
 		),
+		dingo.WithShelleyKESAgentCAFile(cfg.ShelleyKESAgentCAFile),
 		dingo.WithShelleyKESAgentPlaintext(cfg.ShelleyKESAgentPlaintext),
 		dingo.WithShelleyKESAgentAddresses(cfg.ShelleyKESAgentAddresses...),
 		dingo.WithShelleyKESAgentProfile(cfg.ShelleyKESAgentProfile),

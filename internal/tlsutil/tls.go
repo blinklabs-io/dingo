@@ -71,21 +71,25 @@ func ServerConfig(config *tls.Config) *tls.Config {
 // Serve) after this returns successfully -- this only prepares the
 // config, it does not decide whether the caller wants a TLS listener at
 // all (see EffectiveTLS.Enabled in package apiconfig).
+//
+// The pair is loaded here, so a missing or invalid file fails the caller's
+// startup, and again on a later handshake whenever either file changes on
+// disk (see Reloader): a renewed certificate is served without a restart,
+// and one that fails to load leaves the previous pair in service.
 func ConfigureServerTLS(
 	server *http.Server,
 	certFilePath, keyFilePath string,
 ) error {
-	cert, err := tls.LoadX509KeyPair(certFilePath, keyFilePath)
+	keyPair, err := NewKeyPairReloader(certFilePath, keyFilePath, nil)
 	if err != nil {
 		return fmt.Errorf("loading TLS keypair: %w", err)
 	}
-	server.TLSConfig = ServerConfig(server.TLSConfig)
-	// Assign a fresh single-element slice rather than appending: every
-	// caller loads exactly one keypair, and appending to whatever
-	// Certificates already held could silently accumulate a stale entry
-	// (from a reused/reinitialized *http.Server or a pre-populated
-	// TLSConfig) alongside the new one, letting Go's SNI cert selection
-	// pick the wrong certificate.
-	server.TLSConfig.Certificates = []tls.Certificate{cert}
+	// InstallServerTLS assigns a fresh single-element Certificates slice
+	// rather than appending: every caller loads exactly one keypair, and
+	// appending to whatever Certificates already held could silently
+	// accumulate a stale entry (from a reused/reinitialized *http.Server or
+	// a pre-populated TLSConfig) alongside the new one, letting Go's SNI
+	// cert selection pick the wrong certificate.
+	InstallServerTLS(server, ReloadableServerTLS{KeyPair: keyPair})
 	return nil
 }
