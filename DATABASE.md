@@ -4862,10 +4862,12 @@ begins only when no chunked batch is part written (`Store.gate`), so a reader
 sees the set before the batch or after it. The two reads header verification
 makes, `SnapshotRowFor` and `Summary`, do not wait: the batch opens a read
 transaction under the gate before its first transaction commits and drops it
-before releasing the gate, and these two reads use it while it is open. They
-see the set as it was before the batch until the batch ends, and the set after
-it for every read that begins once the batch has returned. Every other read
-still waits for the gate. If Badger still refuses a
+once it has released the gate, and these two reads use it while it is open. A
+read that begins while the batch takes the gate waits for the view to be
+opened, not for the batch, and one that begins while the batch drops the view
+reads through a new transaction. They see the set as it was before the batch
+until the batch ends, and the set after it for every read that begins once the
+batch has returned. Every other read still waits for the gate. If Badger still refuses a
 transaction, the budget is halved and the plan redone; a single point it
 refuses is cut into smaller parts. A transaction whose journal record could
 not be undone in one transaction is refused the same way (`appendUndoable`):

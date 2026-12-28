@@ -341,7 +341,7 @@ func (s *Store) applyChunked(
 	var (
 		chain  = chainState{advances: tip != nil}
 		chunks int
-		locked bool
+		view   *snapshot
 		// familyAlone keeps the family rows out of any transaction that
 		// also holds a point, after one that did failed to commit.
 		familyAlone bool
@@ -349,9 +349,8 @@ func (s *Store) applyChunked(
 		hadPrior    bool
 	)
 	defer func() {
-		if locked {
-			s.closePreApplyView()
-			s.gate.Unlock()
+		if view != nil {
+			s.endChunked(view)
 		}
 	}()
 	for {
@@ -473,10 +472,9 @@ func (s *Store) applyChunked(
 			}
 			return err
 		}
-		if !locked {
-			s.gate.Lock()
-			locked = true
-			s.openPreApplyView()
+		if view == nil {
+			s.lockForChunked()
+			view = s.openPreApplyView()
 		}
 		next, nextTip := LedgerBatch{}, (*ocommon.Point)(nil)
 		if leading {
