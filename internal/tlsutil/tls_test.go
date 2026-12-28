@@ -15,8 +15,15 @@
 package tlsutil
 
 import (
+	"bytes"
 	"crypto/tls"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
@@ -171,4 +178,246 @@ func TestConfigureServerTLSReplacesRatherThanAccumulatesCertificates(
 	// leave exactly one certificate, not accumulate further.
 	require.NoError(t, ConfigureServerTLS(server, certPath, keyPath))
 	require.Len(t, server.TLSConfig.Certificates, 1)
+}
+
+// discardLogger keeps the reload warnings these tests provoke out of the test
+// output.
+func discardLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+// replaceFile writes data to path the way a Kubernetes Secret volume or an
+// atomic writer does: into a new file renamed over the old one, so the path
+// names a different inode afterwards. No wait is needed for the change to be
+// seen: the next Get, or handshake, stats the file.
+func replaceFile(t *testing.T, path string, data []byte) {
+	t.Helper()
+	tmp := path + ".tmp"
+	require.NoError(t, os.WriteFile(tmp, data, 0o600))
+	require.NoError(t, os.Rename(tmp, path))
+}
+
+// copyFile replaces dst with src's contents.
+func copyFile(t *testing.T, src, dst string) {
+	t.Helper()
+	data, err := os.ReadFile(src)
+	require.NoError(t, err)
+	replaceFile(t, dst, data)
+}
+
+// TestReloaderReloadsChangedFilesAndKeepsTheLastGoodValue pins the reload
+// contract every TLS file relies on: an unchanged file is not read again, a
+// replaced one is, and one that fails to load leaves the previous value in
+// service and is not retried until it changes again.
+func TestReloaderReloadsChangedFilesAndKeepsTheLastGoodValue(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "value")
+	require.NoError(t, os.WriteFile(path, []byte("v1"), 0o600))
+	loads := 0
+	r, err := NewReloader(
+		"test value",
+		[]string{path},
+		func() (string, error) {
+			loads++
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return "", err
+			}
+			if bytes.HasPrefix(data, []byte("bad")) {
+				return "", errors.New("half-written value")
+			}
+			return string(data), nil
+		},
+		discardLogger(),
+	)
+	require.NoError(t, err)
+	require.Equal(t, "v1", r.Get())
+	require.Equal(t, "v1", r.Get())
+	require.Equal(t, 1, loads, "an unchanged file must not be read again")
+
+	// Each value has its own length: a replacement can reuse a freed inode
+	// within one tick of the file system's clock, and only the size then
+	// tells it apart (see Reloader).
+	replaceFile(t, path, []byte("v22"))
+	require.Equal(t, "v22", r.Get())
+	require.Equal(t, 2, loads)
+
+	replaceFile(t, path, []byte("bad write"))
+	require.Equal(t, "v22", r.Get(), "a failed load keeps the last good value")
+	require.Equal(t, "v22", r.Get())
+	require.Equal(t, 3, loads, "a failed state is not retried until it changes")
+
+	require.NoError(t, os.Remove(path))
+	require.Equal(t, "v22", r.Get(), "a missing file keeps the last good value")
+
+	replaceFile(t, path, []byte("v4444"))
+	require.Equal(t, "v4444", r.Get())
+	require.Equal(t, 4, loads)
+}
+
+// TestNewReloaderReportsTheInitialLoadError pins that a bad file still fails
+// startup, and with the error a one-time load reported.
+func TestNewReloaderReportsTheInitialLoadError(t *testing.T) {
+	t.Parallel()
+
+	certPath, keyPath := testutil.GenerateTestTLSCertKey(t)
+	missing := filepath.Join(t.TempDir(), "missing.key")
+	_, direct := tls.LoadX509KeyPair(certPath, missing)
+	require.Error(t, direct)
+
+	err := ConfigureServerTLS(&http.Server{}, certPath, missing)
+	require.EqualError(t, err, "loading TLS keypair: "+direct.Error())
+
+	otherCert, _ := testutil.GenerateTestTLSCertKey(t)
+	_, direct = tls.LoadX509KeyPair(otherCert, keyPath)
+	require.Error(t, direct)
+	err = ConfigureServerTLS(&http.Server{}, otherCert, keyPath)
+	require.EqualError(t, err, "loading TLS keypair: "+direct.Error())
+
+	_, err = NewCertPoolReloader("test CA", missing, nil, nil)
+	require.Error(t, err)
+}
+
+// startTLSServer serves server on a loopback listener with ServeTLS, as the
+// API listeners do.
+func startTLSServer(t *testing.T, server *http.Server) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	go func() { _ = server.ServeTLS(ln, "", "") }()
+	t.Cleanup(func() { _ = server.Close() })
+	return ln.Addr().String()
+}
+
+// servedCertificate opens a new TLS connection, offering h2 and http/1.1 as
+// an HTTP client does, and returns the server's leaf certificate and the
+// negotiated protocol. A new connection each time makes a new handshake.
+func servedCertificate(t *testing.T, addr string) ([]byte, string) {
+	t.Helper()
+	conn, err := tls.Dial("tcp", addr, &tls.Config{
+		InsecureSkipVerify: true, //nolint:gosec // test-only, throwaway certificates
+		NextProtos:         []string{"h2", "http/1.1"},
+	})
+	require.NoError(t, err)
+	defer conn.Close()
+	state := conn.ConnectionState()
+	require.NotEmpty(t, state.PeerCertificates)
+	return state.PeerCertificates[0].Raw, state.NegotiatedProtocol
+}
+
+func leafDER(t *testing.T, certPath, keyPath string) []byte {
+	t.Helper()
+	cert, err := tls.LoadX509KeyPair(certPath, keyPath)
+	require.NoError(t, err)
+	return cert.Certificate[0]
+}
+
+// TestConfigureServerTLSServesRotatedKeyPair drives a real listener: a
+// replaced certificate and key are served from the next handshake on, with no
+// restart, and a client that dials the IP address (no server name) sees the
+// rotation too. A certificate replaced before its key, or a corrupt write,
+// leaves the last pair that loaded in service. HTTP/2 stays negotiated.
+func TestConfigureServerTLSServesRotatedKeyPair(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, "tls.crt")
+	keyPath := filepath.Join(dir, "tls.key")
+	cert1, key1 := testutil.GenerateTestTLSCertKey(t)
+	cert2, key2 := testutil.GenerateTestTLSCertKey(t)
+	cert3, key3 := testutil.GenerateTestTLSCertKey(t)
+	copyFile(t, cert1, certPath)
+	copyFile(t, key1, keyPath)
+
+	server := &http.Server{
+		Handler: http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}),
+	}
+	keyPair, err := NewKeyPairReloader(certPath, keyPath, discardLogger())
+	require.NoError(t, err)
+	InstallServerTLS(server, ReloadableServerTLS{KeyPair: keyPair})
+	addr := startTLSServer(t, server)
+
+	served, proto := servedCertificate(t, addr)
+	require.Equal(t, leafDER(t, cert1, key1), served)
+	require.Equal(t, "h2", proto)
+
+	copyFile(t, cert2, certPath)
+	copyFile(t, key2, keyPath)
+	served, proto = servedCertificate(t, addr)
+	require.Equal(t, leafDER(t, cert2, key2), served)
+	require.Equal(t, "h2", proto, "a reloaded config must still offer h2")
+
+	// The certificate lands before its key: the pair does not match, so the
+	// previous pair stays in service until the key follows.
+	copyFile(t, cert3, certPath)
+	served, _ = servedCertificate(t, addr)
+	require.Equal(t, leafDER(t, cert2, key2), served)
+	copyFile(t, key3, keyPath)
+	served, _ = servedCertificate(t, addr)
+	require.Equal(t, leafDER(t, cert3, key3), served)
+
+	replaceFile(t, certPath, []byte("not a certificate"))
+	served, _ = servedCertificate(t, addr)
+	require.Equal(t, leafDER(t, cert3, key3), served)
+
+	// An HTTP client gets a response over HTTP/2 from the rotated pair.
+	resp, err := (&http.Client{Transport: &http.Transport{
+		TLSClientConfig: &tls.Config{
+			InsecureSkipVerify: true, //nolint:gosec // test-only, throwaway certificates
+		},
+		ForceAttemptHTTP2: true,
+	}}).Get("https://" + addr + "/")
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	require.Equal(t, "HTTP/2.0", resp.Proto)
+}
+
+// TestConfigureServerTLSReplacesAnEarlierCall pins that configuring a reused
+// server again serves the new files, not the ones an earlier call installed.
+func TestConfigureServerTLSReplacesAnEarlierCall(t *testing.T) {
+	t.Parallel()
+
+	cert1, key1 := testutil.GenerateTestTLSCertKey(t)
+	cert2, key2 := testutil.GenerateTestTLSCertKey(t)
+	server := &http.Server{
+		Handler: http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}),
+	}
+	require.NoError(t, ConfigureServerTLS(server, cert1, key1))
+	require.NoError(t, ConfigureServerTLS(server, cert2, key2))
+	addr := startTLSServer(t, server)
+
+	served, _ := servedCertificate(t, addr)
+	require.Equal(t, leafDER(t, cert2, key2), served)
+}
+
+// TestServerNextProtosFollowsTheServerProtocols pins the ALPN list a reloaded
+// handshake config offers: h2 only when the server registered HTTP/2, and
+// http/1.1 unless the server turned HTTP/1 off.
+func TestServerNextProtosFollowsTheServerProtocols(t *testing.T) {
+	t.Parallel()
+
+	h2 := func(*http.Server, *tls.Conn, http.Handler) {}
+	http1Only := &http.Protocols{}
+	http1Only.SetHTTP1(true)
+	http2Only := &http.Protocols{}
+	http2Only.SetHTTP2(true)
+
+	require.Equal(
+		t, []string{"http/1.1"}, serverNextProtos(&http.Server{}, nil),
+	)
+	require.Equal(t, []string{"acme-tls/1", "h2", "http/1.1"},
+		serverNextProtos(&http.Server{
+			TLSNextProto: map[string]func(
+				*http.Server, *tls.Conn, http.Handler,
+			){"h2": h2},
+		}, []string{"acme-tls/1", "http/1.1"}))
+	require.Equal(t, []string{"http/1.1"},
+		serverNextProtos(&http.Server{Protocols: http1Only}, []string{"h2"}))
+	require.Equal(t, []string{"h2"}, serverNextProtos(&http.Server{
+		Protocols: http2Only,
+		TLSNextProto: map[string]func(
+			*http.Server, *tls.Conn, http.Handler,
+		){"h2": h2},
+	}, nil))
 }

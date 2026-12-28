@@ -762,6 +762,21 @@ func effectiveBarkHost(configuredHost string, lifecycleEnabled bool) string {
 	return ""
 }
 
+// effectiveBarkTLSFilePaths returns the TLS key pair Bark serves: its own
+// barkTlsCertFilePath/barkTlsKeyFilePath pair when either is set, otherwise
+// the shared tlsCertFilePath/tlsKeyFilePath pair, which UTxO RPC also reads.
+// The pair is chosen whole, never field by field, so a half-set Bark pair is
+// never completed with the shared key; configValidate refuses such a pair
+// before Run gets here.
+func effectiveBarkTLSFilePaths(
+	barkCertFile, barkKeyFile, sharedCertFile, sharedKeyFile string,
+) (certFile, keyFile string) {
+	if barkCertFile != "" || barkKeyFile != "" {
+		return barkCertFile, barkKeyFile
+	}
+	return sharedCertFile, sharedKeyFile
+}
+
 // newOuroborosConfig builds the ouroboros configuration from the node's
 // dependencies and settings. Run stores the result in n.ouroborosConfig, and
 // the live restore path rebuilds from that copy, so the settings cannot differ
@@ -1929,14 +1944,22 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 			n.config.barkHost,
 			lifecycleEnabled || remoteLifecycleEnabled || eventEnabled,
 		)
+		barkCertFile, barkKeyFile := effectiveBarkTLSFilePaths(
+			n.config.barkTlsCertFilePath,
+			n.config.barkTlsKeyFilePath,
+			n.config.tlsCertFilePath,
+			n.config.tlsKeyFilePath,
+		)
 		barkConfig := bark.BarkConfig{
 			Logger:                                   n.config.logger,
 			DB:                                       db,
-			TlsCertFilePath:                          n.config.tlsCertFilePath,
-			TlsKeyFilePath:                           n.config.tlsKeyFilePath,
+			TlsCertFilePath:                          barkCertFile,
+			TlsKeyFilePath:                           barkKeyFile,
 			TlsClientCAFilePath:                      n.config.barkClientCAFilePath,
 			OperatorCertificateFingerprints:          n.config.barkOperatorCertificateFingerprints,
 			LifecycleOperatorCertificateFingerprints: n.config.barkLifecycleOperatorCertificateFingerprints,
+			OperatorClientCommonNames:                n.config.barkOperatorClientCommonNames,
+			LifecycleOperatorClientCommonNames:       n.config.barkLifecycleOperatorClientCommonNames,
 			Host:                                     barkHost,
 			Port:                                     n.config.barkPort,
 			CORSAllowedOrigins:                       n.config.corsAllowedOrigins,
@@ -1952,6 +1975,8 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 		if eventEnabled {
 			barkConfig.EventBus = n.eventBus
 			barkConfig.EventPublishEnabled = n.config.cfg.BarkEventPublishEnabled
+			barkConfig.EventPublishOperatorCertificateFingerprints = n.config.barkEventPublishOperatorCertificateFingerprints
+			barkConfig.EventPublishOperatorClientCommonNames = n.config.barkEventPublishOperatorClientCommonNames
 			barkConfig.EventNodeID = n.eventNodeID()
 			barkConfig.EventBufferSize = n.config.cfg.BarkEventBufferSize
 			barkConfig.EventMaxSubscribers = n.config.cfg.BarkEventMaxSubscribers
