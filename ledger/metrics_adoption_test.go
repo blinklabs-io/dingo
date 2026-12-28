@@ -122,6 +122,8 @@ func TestBlockAdoptionRecordedOnlyAtTip(t *testing.T) {
 			ls, _, firstShelley := newByronShelleyBoundaryLedger(t)
 			if tc.atTip {
 				ls.reachedTip.Store(true)
+				// Catch-up ended before this block.
+				ls.adoptionLiveFromSlot.Store(1)
 			}
 			results := make(chan readChainResult, 1)
 			results <- readChainResult{
@@ -168,4 +170,34 @@ func TestBlockAdoptionRecordedOnlyAtTip(t *testing.T) {
 			require.Greater(t, delays[idx], 1e6)
 		})
 	}
+}
+
+// After a restart the ledger is inside the stability window, and so "at tip",
+// while still replaying the blocks it missed. Those are not adoption delays.
+func TestBlockAdoptionSkipsCatchUpAfterRestart(t *testing.T) {
+	t.Parallel()
+
+	ls, _, firstShelley := newByronShelleyBoundaryLedger(t)
+	ls.reachedTip.Store(true)
+	head := firstShelley.SlotNumber() + 100
+	ls.syncUpstreamTipSlot.Store(head)
+	observe := func(number, slot uint64) {
+		ls.observeBlockAdoptions([]adoptedBlock{{
+			number: number, slot: slot, hash: []byte{byte(number)},
+		}})
+	}
+
+	observe(1, head-20)
+	observe(2, head)
+	require.Zero(
+		t,
+		adoptionHistogramCount(t, ls.metrics.blockAdoptionDelay),
+		"blocks behind the upstream head are catch-up",
+	)
+
+	// A later block is live however long it takes to adopt.
+	observe(3, head+20)
+	require.EqualValues(
+		t, 1, adoptionHistogramCount(t, ls.metrics.blockAdoptionDelay),
+	)
 }

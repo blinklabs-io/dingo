@@ -746,7 +746,9 @@ func (o *Ouroboros) blockfetchServerRequestRange(
 		appliedTip.Point,
 	)
 	endIter.Cancel()
-	if !endApplied {
+	// A peer sent the tentative header fetches its block before the ledger
+	// applies it.
+	if !endApplied && !o.isTentativeHeader(end) {
 		o.config.Logger.Debug(
 			"blockfetch: end point is ahead of the applied ledger tip, sending NoBlocks",
 			"connection_id", ctx.ConnectionId.String(),

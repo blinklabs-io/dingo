@@ -834,8 +834,12 @@ func (p *PeerGovernor) enforceStateLimit(
 			p.inboundPruned++
 			if p.metrics != nil {
 				p.metrics.inboundPruned.Inc()
-				p.metrics.inboundPrunedByReason.WithLabelValues("limit_exceeded").
-					Inc()
+				// A cold entry is a peer that already disconnected.
+				reason := "limit_exceeded"
+				if state == PeerStateCold {
+					reason = "cold_limit_exceeded"
+				}
+				p.metrics.inboundPrunedByReason.WithLabelValues(reason).Inc()
 			}
 		}
 	}

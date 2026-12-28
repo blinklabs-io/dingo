@@ -744,6 +744,22 @@ func newBlockfetchRangeFixtureWithSlotsConfigAndTypes(
 		})
 		prevHash = hash
 	}
+	return newBlockfetchRangeFixtureForBlocks(
+		t, db, cm, cardanoConfig, blocks, len(blocks)-1,
+	)
+}
+
+// newBlockfetchRangeFixtureForBlocks serves blocks with the applied ledger tip
+// at blocks[tipIdx].
+func newBlockfetchRangeFixtureForBlocks(
+	t *testing.T,
+	db *database.Database,
+	cm *chain.ChainManager,
+	cardanoConfig *cardano.CardanoNodeConfig,
+	blocks []chain.RawBlock,
+	tipIdx int,
+) *blockfetchRangeFixture {
+	t.Helper()
 	require.NoError(
 		t,
 		cm.PrimaryChain().AddRawBlocks(context.Background(), blocks),
@@ -760,10 +776,10 @@ func newBlockfetchRangeFixtureWithSlotsConfigAndTypes(
 		Logger:            slog.New(slog.NewJSONHandler(io.Discard, nil)),
 	})
 	require.NoError(t, err)
-	lastBlock := blocks[len(blocks)-1]
+	tipBlock := blocks[tipIdx]
 	publishTestAppliedTip(t, ls, ochainsync.Tip{
-		Point:       ocommon.NewPoint(lastBlock.Slot, lastBlock.Hash),
-		BlockNumber: lastBlock.BlockNumber,
+		Point:       ocommon.NewPoint(tipBlock.Slot, tipBlock.Hash),
+		BlockNumber: tipBlock.BlockNumber,
 	})
 
 	bus := event.NewEventBus(nil, logger)

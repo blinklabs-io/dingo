@@ -239,3 +239,32 @@ func TestAddBlockHeaderAtOriginAcceptsPreviewFirstHeader(t *testing.T) {
 	require.NoError(t, c.AddBlockHeader(context.Background(), block.Header()))
 	require.Equal(t, 1, c.HeaderCount())
 }
+
+// CheckOriginHeader gives the verdict the header queue gives the first header
+// of an empty chain, without queueing it.
+func TestCheckOriginHeaderMatchesHeaderQueue(t *testing.T) {
+	t.Parallel()
+	for name, header := range map[string]ledger.BlockHeader{
+		"post-Byron first header":   conwayOriginHeader(0, ""),
+		"post-Byron block number 1": conwayOriginHeader(1, ""),
+		"post-Byron naming a block": conwayOriginHeader(0, testHashPrefix+"0001"),
+		"Byron EBB":                 byronEBBOriginHeader(0, originTestGenesisHash),
+		"Byron EBB block number 1":  byronEBBOriginHeader(1, originTestGenesisHash),
+		"Byron EBB with null hash":  byronEBBOriginHeader(0, bytes32(0x00)),
+		"Byron main header":         byronMainOriginHeader(0, originTestGenesisHash),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c := freshOriginChain(t, true)
+			checked := c.CheckOriginHeader(header)
+			require.Zero(t, c.HeaderCount())
+			queued := c.AddBlockHeader(context.Background(), header)
+			if queued == nil {
+				require.NoError(t, checked)
+				return
+			}
+			requireOriginReject(t, queued)
+			requireOriginReject(t, checked)
+		})
+	}
+}

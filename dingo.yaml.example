@@ -1258,10 +1258,12 @@
 # Current behavior remains conservative; these values are surfaced in metrics and
 # quota/status output to make inbound policy visible.
 #
-# Target number of inbound peers to keep in warm state.
+# Target number of inbound peers to keep in warm state. 0 uses 384, the
+# accepted-connections soft limit that bounds inbound peers in cardano-node.
+# maxInboundConns still caps connections.
 # CLI: --inbound-warm-target
 # inboundWarmTarget: 0
-# Quota for inbound peers in hot state.
+# Quota for inbound peers in hot state. 0 uses 384, as above.
 # CLI: --inbound-hot-quota
 # inboundHotQuota: 0
 # Minimum tenure before inbound peers are eligible for hot promotion.
