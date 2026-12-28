@@ -83,7 +83,6 @@ import (
 	oblockfetch "github.com/blinklabs-io/gouroboros/protocol/blockfetch"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
-	okeepalive "github.com/blinklabs-io/gouroboros/protocol/keepalive"
 	olocalstatequery "github.com/blinklabs-io/gouroboros/protocol/localstatequery"
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -770,7 +769,6 @@ func effectiveBarkHost(configuredHost string, lifecycleEnabled bool) string {
 func (n *Node) newOuroborosConfig(
 	leiosUnconditional bool,
 	leiosTxFetchTailBudget time.Duration,
-	keepAliveTimeout time.Duration,
 ) ouroborosPkg.OuroborosConfig {
 	return ouroborosPkg.OuroborosConfig{
 		TracingContext:                 n.ctx,
@@ -835,13 +833,6 @@ func (n *Node) newOuroborosConfig(
 		ChainsyncObserveRollForward:          n.chainsyncObserveRollForward,
 		ChainsyncSyncTarget:                  n.chainsyncSyncTarget,
 		ChainsyncObservePeerRollback:         n.chainsyncObservePeerRollback,
-		// On the Musashi prototype network every mini-protocol shares one muxer
-		// to a single relay; block/EB traffic can delay the relay's keep-alive
-		// pong past the tight 10s gouroboros default, making dingo drop the
-		// only relay and pay a reconnect + fork rollback. Wait up to the
-		// keep-alive server timeout there so a slow-but-alive relay is not
-		// dropped. Unset on other networks (fast dead-peer eviction retained).
-		KeepAliveTimeout: keepAliveTimeout,
 		// Per-peer bound on inbound TxSubmission offers. The ouroboros
 		// package leaves the limiter off at zero, so the Config default must
 		// stay non-zero; zero reaches here only when an operator sets it.
@@ -984,6 +975,11 @@ var _ mempool.CertifiedClosureProvider = (*ledger.LedgerState)(nil)
 // tip from the same validator by interface assertion; losing the method would
 // let revalidation drop their descendants while the ledger lags the chain.
 var _ mempool.AppliedTipProvider = (*ledger.LedgerState)(nil)
+
+// An empty pool reports the tip the ledger shows readers, which during a fork
+// switch stays at the old tip; losing the method would let the snapshot report
+// the fork's ancestor.
+var _ mempool.VisibleTipProvider = (*ledger.LedgerState)(nil)
 
 // A chain-update revalidation that overlaps the ledger applying the block is
 // retried when the ledger settles, through the same validator by interface
@@ -1289,13 +1285,6 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 				)
 			}
 		}
-	}
-	// On Musashi wait up to the same keep-alive server timeout bound that the
-	// ouroboros layer enforces; elsewhere leave it 0 so gouroboros keeps its
-	// default.
-	var keepAliveTimeout time.Duration
-	if n.config.isMusashiNetwork() {
-		keepAliveTimeout = okeepalive.ServerTimeout
 	}
 	// n.ouroboros is constructed further down, once every dependency it
 	// requires exists. Nothing between here and there dereferences it: the
@@ -1774,7 +1763,6 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 	n.ouroborosConfig = n.newOuroborosConfig(
 		leiosUnconditional,
 		leiosTxFetchTailBudget,
-		keepAliveTimeout,
 	)
 	ouro, err := ouroborosPkg.NewOuroboros(n.ouroborosConfig)
 	if err != nil {

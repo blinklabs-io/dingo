@@ -194,6 +194,7 @@ func ValidateTxAlonzo(
 			)
 		}
 	}
+	errs = withSkippedMissingWitnesses(errs, tx, slot, ls, pp)
 	if len(errs) > 0 {
 		return errors.Join(preConwayCollectFailures(errs)...)
 	}

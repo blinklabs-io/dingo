@@ -74,7 +74,7 @@ func TestNodeEagernessRecoveryUsesProductionCallback(t *testing.T) {
 				before,
 				"the admitted anchor must constrain the pre-repair limit",
 			)
-			wire := n.newOuroborosConfig(false, 0, 0)
+			wire := n.newOuroborosConfig(false, 0)
 			require.NotNil(t, wire.ChainsyncRecoverDeliveredPeerTip)
 			blocks, err := fixtures.GenerateBabbageChainAt(1, 2, 5)
 			require.NoError(t, err)

@@ -195,9 +195,9 @@ func (d *Deriver) FoldWithdrawalCredits(
 	if len(withdrawals) == 0 {
 		return nil
 	}
-	pending, err := d.ldb.HasPendingRewardCreditRounds(txn)
+	pending, err := d.hasPendingRewardCredits(txn)
 	if err != nil {
-		return fmt.Errorf("check pending reward credits: %w", err)
+		return err
 	}
 	if !pending {
 		return nil
@@ -232,6 +232,39 @@ func (d *Deriver) FoldWithdrawalCredits(
 		}
 	}
 	return nil
+}
+
+// hasPendingRewardCredits reports whether credited rounds wait unfolded. A
+// true answer is remembered until txn finishes: later claims in txn only
+// find fewer pending outputs, so it stays safe, and an empty claim writes
+// nothing. A false answer is never remembered.
+func (d *Deriver) hasPendingRewardCredits(txn *database.Txn) (bool, error) {
+	if txn != nil {
+		d.pendingMu.Lock()
+		cached := d.pendingTxn == txn
+		d.pendingMu.Unlock()
+		if cached {
+			return true, nil
+		}
+	}
+	pending, err := d.ldb.HasPendingRewardCreditRounds(txn)
+	if err != nil {
+		return false, fmt.Errorf("check pending reward credits: %w", err)
+	}
+	if pending && txn != nil {
+		d.pendingMu.Lock()
+		d.pendingTxn = txn
+		d.pendingMu.Unlock()
+		// Registered outside the lock: on a finished txn it runs at once.
+		txn.OnFinish(func() {
+			d.pendingMu.Lock()
+			if d.pendingTxn == txn {
+				d.pendingTxn = nil
+			}
+			d.pendingMu.Unlock()
+		})
+	}
+	return pending, nil
 }
 
 // writeClaimedCredits writes claimed credits to their accounts, each at its

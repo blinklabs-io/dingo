@@ -57,6 +57,11 @@ func TestDijkstraPoolBlsProofDomainCanonicalIdentity(t *testing.T) {
 			if tc.mutate != nil {
 				tc.mutate(c)
 			}
+			require.Equal(
+				t,
+				tc.legacy,
+				DijkstraLegacyPraosHeader(c, tc.network, tc.magic),
+			)
 			want := lcommon.DijkstraBlsProofDomainPop
 			wantKeyEncoding := lcommon.DijkstraBlsKeyEncodingUncompressed
 			wantHeaderHash := lcommon.DijkstraHeaderHashBodyAndSignature
@@ -87,11 +92,13 @@ func TestDijkstraPoolBlsProofDomainCanonicalIdentity(t *testing.T) {
 		lcommon.DijkstraBlsProofDomainPop,
 		DijkstraPoolBlsProofDomain(nil, "dijkstra", 6),
 	)
+	require.False(t, DijkstraLegacyPraosHeader(nil, "preview", 2))
 	musashi, err := NewCardanoNodeConfigFromEmbedFS(
 		EmbeddedConfigFS,
 		EmbeddedConfigPath("musashi"),
 	)
 	require.NoError(t, err)
+	require.False(t, DijkstraLegacyPraosHeader(musashi, "musashi", 164))
 	require.Equal(
 		t,
 		lcommon.DijkstraBlsProofDomainPop,

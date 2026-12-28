@@ -436,7 +436,15 @@ func (ls *LedgerState) finishForkCandidate(candidate *forkCandidate) {
 		!pointMatches(ls.chain.Tip().Point, candidate.localTip.Point) {
 		return
 	}
-	if err := ls.rollbackChainAndStateDeferredIf(
+	// Readers are held from before the rewind commits until the ledger
+	// applies the fork's last block, so none sees the ancestor between the
+	// two commits. Every way out that leaves the fork unapplied ends the hold.
+	// The chain switch spans the chain's rewind and the fork joining it.
+	var (
+		hold *forkSwitchHold
+		sw   *chainSwitch
+	)
+	if err := ls.rollbackChainAndStateForSwitch(
 		ls.lifecycleContext(),
 		candidate.ancestor,
 		&pending,
@@ -446,9 +454,18 @@ func (ls *LedgerState) finishForkCandidate(candidate *forkCandidate) {
 				!ls.forkCandidateContextCurrent(candidate) {
 				return errors.New("validated fork candidate is stale")
 			}
+			sw = ls.beginChainSwitch()
 			return nil
 		},
+		func() {
+			hold = ls.beginForkSwitchHold(
+				candidate.ancestor.Slot,
+				candidate.path[len(candidate.path)-1].Point.Slot,
+			)
+		},
 	); err != nil {
+		ls.endForkSwitchHold(hold)
+		ls.endChainSwitch(sw)
 		outcome, observationErr = "rollback_failed", err
 		ls.config.Logger.Warn(
 			"validated fork candidate became unavailable before switch",
@@ -457,8 +474,11 @@ func (ls *LedgerState) finishForkCandidate(candidate *forkCandidate) {
 		)
 		return
 	}
+	ls.forkSwitchRewound(hold)
 	tail, err := ls.installForkCandidate(candidate, &pending)
+	ls.endChainSwitch(sw)
 	if err != nil {
+		ls.endForkSwitchHold(hold)
 		outcome, observationErr = "install_failed", err
 		// The chain now sits at the ancestor with the suffix dropped, and the
 		// peer will not resend it on its own: drop what was queued and
@@ -592,6 +612,14 @@ func (ls *LedgerState) validateForkCandidate(
 	if !pointMatches(ls.chain.Tip().Point, localTip.Point) {
 		return errors.New("selected chain changed during fork candidate fetch")
 	}
+	// Installing an origin-rooted candidate first rewinds the selected chain
+	// to origin, so a first header the chain would refuse there must be
+	// refused here. validateBlockOrder has no parent to check it against.
+	if ancestor.Slot == 0 && len(ancestor.Hash) == 0 {
+		if err := ls.chain.CheckOriginHeader(blocks[0].Header()); err != nil {
+			return fmt.Errorf("fork candidate cannot start at origin: %w", err)
+		}
+	}
 	ctx = context.WithValue(ctx, forkCandidateValidationContextKey{}, true)
 	// The floor is read before the transaction opens: a writer holding the
 	// ledger lock may wait for a database connection this transaction holds.
@@ -642,11 +670,15 @@ func (ls *LedgerState) validateForkCandidate(
 			return err
 		}
 		synthetic := resolveSyntheticV2CostModel(syntheticValue, pparams)
-		parentBlock, err := database.BlockByPointTxn(
-			dbadapter.Unwrap(txn), ancestor,
-		)
-		if err != nil {
-			return fmt.Errorf("load fork validation ancestor: %w", err)
+		// The zero block describes an origin ancestor, which is not stored.
+		var parentBlock models.Block
+		if ancestor.Slot > 0 || len(ancestor.Hash) > 0 {
+			parentBlock, err = database.BlockByPointTxn(
+				dbadapter.Unwrap(txn), ancestor,
+			)
+			if err != nil {
+				return fmt.Errorf("load fork validation ancestor: %w", err)
+			}
 		}
 		parent := envelopeParentFromTip(
 			parentBlock.Slot,

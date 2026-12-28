@@ -315,32 +315,15 @@ WHERE epoch = 2 AND folded`,
 	rowSeek := regexp.MustCompile(`SEARCH rao USING INTEGER PRIMARY KEY`)
 	idFrom := regexp.MustCompile(`\bFROM reward_account_output o\b`)
 	rowFrom := regexp.MustCompile(`\bFROM reward_account_output rao\b`)
-	// The maintenance read is scoped to the folded credentials and to the
-	// unfolded, spendable, unguarded credits, so an unrelated grouped read
-	// cannot stand in for it.
-	// SQLite drives it from the unfolded epochs, so it searches the
-	// partial credential index on (credential, epoch).
-	maintenanceRead := regexp.MustCompile(
-		`(?s)FROM (unfolded_round CROSS JOIN reward_account_output\s+` +
-			`INDEXED BY idx_reward_account_output_credential_unfolded|` +
-			`reward_account_output)\s+WHERE \(credential_tag = \? AND ` +
-			`staking_key IN \(\?(,\?)*\)\) AND spendable AND NOT guarded ` +
-			`AND NOT folded(\s+AND epoch( IN \(\?(,\?)*\)| = round_epoch))?\s+` +
-			`GROUP BY credential_tag, staking_key, epoch`,
-	)
-	pendingSeek := regexp.MustCompile(
-		`idx_reward_account_output_credential_unfolded ` +
-			`\(credential_tag=\? AND staking_key=\? AND epoch=\?\)`,
-	)
-	// The pending-credit read first finds the epochs holding an unfolded
-	// credit, one seek of the pending-round index per epoch.
+	// The claim's own probe finds the epochs holding an unfolded credit, one
+	// seek of the pending-round index per epoch.
 	epochProbe := regexp.MustCompile(
 		`^SELECT MIN\(epoch\) FROM reward_account_output`,
 	)
 	epochSeek := regexp.MustCompile(
 		`idx_reward_account_output_pending_round .*epoch>\?`,
 	)
-	var idStatements, rowStatements, maintenanceStatements int
+	var idStatements, rowStatements int
 	for _, statement := range claimSQL {
 		if !strings.Contains(statement, "reward_account_output") ||
 			strings.HasPrefix(strings.TrimSpace(statement), "UPDATE") {
@@ -350,19 +333,14 @@ WHERE epoch = 2 AND folded`,
 		plan := queryPlan(t, store.writeDB, statement, args...)
 		require.NotRegexp(t, prefixOnly, plan, "statement: %s", statement)
 		require.NotRegexp(t, tableScan, plan, "statement: %s", statement)
-		// A claim also keeps drep_pending_credit equal: it reads the pending
-		// credits of each DRep-delegating credential it folds by their
-		// credential index. The checks above already require neither to scan
-		// the table.
+		// A claim keeps drep_pending_credit equal from the rows it claims, so
+		// no grouped read of the pending credits may appear.
 		if epochProbe.MatchString(strings.TrimSpace(statement)) {
 			require.Regexp(t, epochSeek, plan, "statement: %s", statement)
 			continue
 		}
 		if strings.Contains(statement, "GROUP BY") {
-			require.Regexp(t, maintenanceRead, statement)
-			require.Regexp(t, pendingSeek, plan, "statement: %s", statement)
-			maintenanceStatements++
-			continue
+			require.Failf(t, "claim read the pending credits", "%s", statement)
 		}
 		switch {
 		case idFrom.MatchString(statement):
@@ -384,8 +362,6 @@ WHERE epoch = 2 AND folded`,
 	}
 	require.Equal(t, 3, idStatements, "one id selection per claim")
 	require.Equal(t, 2, rowStatements, "one row read per non-empty claim")
-	require.Positive(t, maintenanceStatements,
-		"a claim must read the credits it moves between DRep totals")
 }
 
 // Statistics taken when reward_account_output was small put a few rows behind

@@ -348,7 +348,11 @@ func selectParallelPreparedLeiosTransactions(
 					candidate.mempool.Hash,
 					basis.onTxValidationPanic,
 					func() (err error) {
-						tx, err = validate(candidate.prepared, consumed, created)
+						tx, err = validate(
+							candidate.prepared,
+							consumed,
+							created,
+						)
 						return err
 					},
 				)
@@ -431,7 +435,8 @@ func selectParallelPreparedLeiosTransactions(
 
 type dijkstraRankingBlockCapacity struct {
 	limits         pparamsLimits
-	transactions   []cbor.RawMessage
+	bodySize       uint64
+	txCount        int
 	exUnits        lcommon.ExUnits
 	refScriptBytes uint64
 }
@@ -447,7 +452,14 @@ func newDijkstraRankingBlockCapacity(
 			"leios transaction partition requires Dijkstra protocol parameters",
 		)
 	}
-	return &dijkstraRankingBlockCapacity{limits: *limits}, nil
+	emptyBody, err := encodeDijkstraBlockBodyCbor(nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	return &dijkstraRankingBlockCapacity{
+		limits:   *limits,
+		bodySize: uint64(len(emptyBody)),
+	}, nil
 }
 
 // admit mirrors the Dijkstra builder's block-body, execution-unit, and
@@ -478,21 +490,16 @@ func (c *dijkstraRankingBlockCapacity) admit(
 		c.refScriptBytes+refScriptBytes > c.limits.maxRefScriptSize {
 		return false, nil
 	}
-	candidateTransactions := make(
-		[]cbor.RawMessage,
-		0,
-		len(c.transactions)+1,
+	candidateBodySize := dijkstraBodySizeWithTransaction(
+		c.bodySize,
+		c.txCount,
+		cbor.RawMessage(raw),
 	)
-	candidateTransactions = append(candidateTransactions, c.transactions...)
-	candidateTransactions = append(candidateTransactions, cbor.RawMessage(raw))
-	body, err := encodeDijkstraBlockBodyCbor(candidateTransactions, nil)
-	if err != nil {
-		return false, err
-	}
-	if uint64(len(body)) > c.limits.maxBlockSize {
+	if candidateBodySize > c.limits.maxBlockSize {
 		return false, nil
 	}
-	c.transactions = candidateTransactions
+	c.bodySize = candidateBodySize
+	c.txCount++
 	c.exUnits = candidateExUnits
 	c.refScriptBytes += refScriptBytes
 	return true, nil

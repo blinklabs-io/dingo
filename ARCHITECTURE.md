@@ -152,6 +152,15 @@ sequenceDiagram
     Ledger-->>Consumers: Publish committed effects/progress
 ```
 
+Serving a downstream peer follows the chain but waits for the ledger, with one
+exception for node-to-node peers: block diffusion pipelining. The header of the
+block that directly extends the applied tip is announced, and its body served,
+once its header and body hash have been verified and before ledger validation.
+There is at most one such tentative header. If the block is then rejected,
+removing it from the chain rolls peers back, and only a higher block, or a
+different producer at that height, is announced early again. Local clients are
+sent applied blocks only.
+
 A test network that explicitly starts Shelley at epoch zero in Conway or later
 seeds its initial Set/Go snapshots from genesis staking. The first reward rounds
 read them, and the stake-snapshot query reports the stored genesis Mark for
@@ -386,6 +395,18 @@ An authorized competing header that does not join the primary header queue
 stays in its peer's history, so later headers on that chain can be verified
 against it.
 
+The switch itself is two commits: the rewind to the common ancestor, then the
+ledger applying the fork's blocks. Local readers see the old tip or the new
+one, never the ancestor between them, as with the reference node's atomic
+chain switch. From before the rewind until the ledger publishes the fork's
+tip, ledger read snapshots (state queries, live UTxO reads) wait, the tip shown
+to readers, the protocol parameters reported with it and an empty mempool's
+snapshot stay at the old tip, mempool
+revalidation does not commit, and a chain follower's undo reports the tip
+after the fork's blocks join the chain. A switch whose blocks are never
+applied releases readers after a bounded wait, at the state the ledger
+reached.
+
 Rollback below an imported Mithril trust boundary is refused. The node does
 not possess the earlier state needed to justify such a rewind. Recovery must
 respect that boundary instead of truncating until a local inconsistency
@@ -427,7 +448,8 @@ alone as evidence of a competing producer or stale state.
 A selected rival at the leader slot can be contested before the ledger applies
 it when its direct predecessor is the applied tip. The forger builds a sibling
 on that shared parent, and the consensus provider decides which block wins
-before the chain changes.
+before the chain changes. Adopting the sibling is a one-block fork switch, with
+the same guarantee to local readers and chain followers.
 
 A node may manage several pool producers. Their credential ownership and
 slot arbitration must prevent conflicting signing attempts and preserve
@@ -476,6 +498,17 @@ decides when they act. Leios requests to a peer wait until it has negotiated a
 node-to-node version carrying the mini-protocols and the ledger or that peer's
 headers have reached Dijkstra. Musashi, the leios run mode and a Dijkstra start
 era skip that wait. Forging endorser blocks stays an explicit opt-in.
+
+Dijkstra header encoding is selected before KES signing, independently of
+that forging opt-in. Native Node 12 chains require a twelve-field header body
+even without Leios content: the certificate flag is false and the announcement
+is null. The exact historical DijkstraNet genesis identities retain Node 11's
+ten-field Praos body through the canonical configuration policy; Musashi keeps
+its twelve-field body. Relaying and storage preserve the original signed bytes.
+This header profile does not select node-to-node handshake compatibility:
+legacy Node 11 DijkstraNet also requires a five-field version-16 proposal,
+whereas native Node 12 requires four. A codec repair validated on Preview
+therefore does not establish compatibility with the historical network.
 
 Announcements, body retrieval, validation, committee voting and certificate
 formation are separate stages. Only an authenticated, validated certified
