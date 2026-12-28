@@ -177,6 +177,27 @@ func DecodeRewardEpochRowKey(pk []byte) (RewardOutputKey, error) {
 	return k, nil
 }
 
+// RewardEpochCredential reads the credential from an epoch index key. The
+// returned key aliases pk and is valid only while pk is held by the caller.
+func RewardEpochCredential(pk []byte) (uint8, []byte, error) {
+	if len(pk) == 0 || pk[0] != RewardEpochTag {
+		return 0, nil, errors.New("badgerutxo: not a reward epoch key")
+	}
+	r := rewardKeyReader{b: pk[1:]}
+	r.epoch()
+	t := r.take(1)
+	if t == nil {
+		return 0, nil, errors.New("badgerutxo: malformed reward epoch key")
+	}
+	key := r.prefixed()
+	r.prefixed()
+	r.prefixed()
+	if r.bad || len(r.b) != 0 {
+		return 0, nil, errors.New("badgerutxo: malformed reward epoch key")
+	}
+	return t[0], key, nil
+}
+
 // RewardRoundRowKey is the key of a credited round.
 func RewardRoundRowKey(epoch uint64) []byte {
 	return binary.BigEndian.AppendUint64([]byte{RewardRoundTag}, epoch)
