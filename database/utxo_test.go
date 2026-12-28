@@ -996,15 +996,20 @@ SELECT id, (SELECT id FROM "transaction" WHERE hash = ?), 30 FROM utxo WHERE tx_
 
 	pattern, err := models.ExactUtxoAddressPattern(enterprise)
 	require.NoError(t, err)
-	got, err := db.UtxosWithHistory(&models.UtxoHistoryQuery{
-		AddressPatterns: []models.UtxoAddressPattern{pattern},
-	}, nil)
-	require.NoError(t, err)
-	require.Len(t, got, 1)
-	require.Equal(t, enterpriseUtxo.TxId, got[0].TxId)
-	require.NotEmpty(t, got[0].Cbor)
-	require.Equal(t, uint64(30), got[0].DeletedSlot)
-	require.Equal(t, spenderBlockHash, got[0].SpentBlockHash)
+	// Without the address index only the CBOR tells the two addresses apart,
+	// so SkipCbor must not skip it.
+	for _, skipCbor := range []bool{false, true} {
+		got, err := db.UtxosWithHistory(&models.UtxoHistoryQuery{
+			AddressPatterns: []models.UtxoAddressPattern{pattern},
+			SkipCbor:        skipCbor,
+		}, nil)
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		require.Equal(t, enterpriseUtxo.TxId, got[0].TxId)
+		require.NotEmpty(t, got[0].Cbor)
+		require.Equal(t, uint64(30), got[0].DeletedSlot)
+		require.Equal(t, spenderBlockHash, got[0].SpentBlockHash)
+	}
 }
 
 // TestUtxosWithHistoryExactAddressLimitFillsPage proves Limit applies after

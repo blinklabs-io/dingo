@@ -11631,7 +11631,10 @@ as a redeemer argument is never a datum.
 
 `GET /api/v0/addresses/{address}/total` sums every output ever paid to the
 address, spent or not, as `received_sum`, and the spent ones as `sent_sum`,
-keyset-paging `UtxosWithHistory` over the retained spent-output history; its
+keyset-paging `UtxosWithHistory` over the retained spent-output history. The
+sums need only stored amounts and holdings, so the query sets
+`UtxoHistoryQuery.SkipCbor`: output CBOR is read only for an exact address
+while the `utxo_address` backfill is unfinished, to complete the match. Its
 `tx_count` is the `address_transaction` count, restricted for a bare
 credential to its key or script kind as `CountTransactionsByPaymentCred`
 describes. API mode retains spent outputs,

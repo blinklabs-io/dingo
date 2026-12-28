@@ -563,6 +563,11 @@ type UtxoHistoryQuery struct {
 	// coordinated Database sets it; a store must not assume it otherwise,
 	// because an incomplete index would drop rows.
 	ExactAddressIndexed bool
+	// SkipCbor leaves the output CBOR of the rows unloaded, for a caller that
+	// reads only their stored columns and assets. The coordinated Database
+	// still loads it where an exact address can be matched only on the
+	// decoded output.
+	SkipCbor bool
 	// AssetPath is the access path of a FilterByAsset read with
 	// MatchAllAddresses. When it is unset the store chooses one by counting
 	// the asset's holdings, spent ones included, unless the query names a
