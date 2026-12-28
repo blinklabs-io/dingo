@@ -2894,6 +2894,12 @@ func (ls *LedgerState) findPeerForkPath(
 	currentGeneration, contextGeneration := ls.currentHeaderVerificationContext()
 	for depth := 0; depth < limit &&
 		len(prevHash) > 0; depth++ {
+		// Origin is every chain's ancestor and has no stored block.
+		if isOriginHash(prevHash) {
+			point := ocommon.NewPointOrigin()
+			slices.Reverse(pathReversed)
+			return &point, pathReversed, nil
+		}
 		// Resolve the ancestor by O(1) hash index only: database.BlockByHash
 		// no longer falls back to a sequential blob scan on a miss, so this
 		// lock-held walk over mostly-unpersisted peer-header hashes stays cheap
@@ -4730,9 +4736,18 @@ func (ls *LedgerState) findPeerForkPathCached(
 			return &entry.ancestor, path, nil
 		}
 
-		ancestorBlock, err := ls.blockByHash(ctx, prevHash)
+		var (
+			ancestorBlock models.Block
+			err           error
+		)
+		atOrigin := isOriginHash(prevHash)
+		if !atOrigin {
+			ancestorBlock, err = ls.blockByHash(ctx, prevHash)
+		}
 		switch {
-		case err == nil && ancestorBlock.Slot <= expectedAncestor.Slot:
+		case atOrigin ||
+			(err == nil && ancestorBlock.Slot <= expectedAncestor.Slot):
+			// Origin leaves ancestorBlock zero, which is the origin point.
 			ancestor := ocommon.NewPoint(ancestorBlock.Slot, ancestorBlock.Hash)
 			cachePeerHeaderHistoryPath(steps, cache, ancestor, 0)
 			if !pointMatches(ancestor, expectedAncestor) {
@@ -4809,13 +4824,15 @@ func (ls *LedgerState) recoverPeerHeaderHistoryFromPointLocked(
 	}
 	pathCache := make(map[string]peerHeaderHistoryPathCacheEntry,
 		len(history.order))
+	// Origin shares slot 0 with a chain's first block, which is above it.
+	fromOrigin := point.Slot == 0 && len(point.Hash) == 0
 	for _, v := range slices.Backward(history.order) {
 		record, ok := history.byHash[v]
 		if !ok {
 			continue
 		}
 		recordEvent, ok := record.chainsyncEvent()
-		if !ok || recordEvent.Point.Slot <= point.Slot {
+		if !ok || (!fromOrigin && recordEvent.Point.Slot <= point.Slot) {
 			continue
 		}
 		ancestorPoint, forkPath, err := ls.findPeerForkPathCached(
@@ -4840,13 +4857,13 @@ func (ls *LedgerState) recoverPeerHeaderHistoryFromPointLocked(
 		// and breaks the chainsync session permanently. Use the larger
 		// of the rollback point and the live header tip so concurrent
 		// progress past `point` does not regress recovery.
-		cutoffSlot := point.Slot
-		if tipSlot := ls.chain.HeaderTip().Point.Slot; tipSlot > cutoffSlot {
-			cutoffSlot = tipSlot
-		}
+		headerTip := ls.chain.HeaderTip().Point
+		cutoffSlot := max(point.Slot, headerTip.Slot)
+		// A header tip still at origin holds no slot-0 block.
+		tipAtOrigin := headerTip.Slot == 0 && len(headerTip.Hash) == 0
 		added := 0
 		for _, evt := range forkPath {
-			if evt.Point.Slot <= cutoffSlot {
+			if !tipAtOrigin && evt.Point.Slot <= cutoffSlot {
 				continue
 			}
 			release, current := ls.PinHeaderCryptoVerificationGeneration(
@@ -7090,18 +7107,6 @@ func (ls *LedgerState) tryResolveForkPinned(
 			return false, nil
 		}
 	}
-	ancestorBlock, err := ls.blockByHash(
-		ls.lifecycleContext(),
-		ancestorPoint.Hash,
-	)
-	if err != nil {
-		return false, fmt.Errorf(
-			"failed to reload common ancestor block %s: %w",
-			hex.EncodeToString(ancestorPoint.Hash),
-			err,
-		)
-	}
-
 	rollbackPoint := *ancestorPoint
 
 	// If the ancestor IS the local tip, the peer's fork segment extends
@@ -7180,8 +7185,8 @@ func (ls *LedgerState) tryResolveForkPinned(
 				"fork ancestor is no longer on the local chain, triggering chainsync re-sync",
 				"component", "ledger",
 				"error", err,
-				"ancestor_slot", ancestorBlock.Slot,
-				"ancestor_hash", hex.EncodeToString(ancestorBlock.Hash),
+				"ancestor_slot", rollbackPoint.Slot,
+				"ancestor_hash", hex.EncodeToString(rollbackPoint.Hash),
 				"local_tip_slot", ls.chain.Tip().Point.Slot,
 				"connection_id", e.ConnectionId.String(),
 			)
@@ -7221,7 +7226,7 @@ func (ls *LedgerState) tryResolveForkPinned(
 			ls.config.Logger.Error(
 				"fork exceeds security parameter K, rejecting fork resolution",
 				"component", "ledger",
-				"ancestor_slot", ancestorBlock.Slot,
+				"ancestor_slot", rollbackPoint.Slot,
 				"local_tip_slot", ls.chain.Tip().Point.Slot,
 				"peer_tip_slot", e.Tip.Point.Slot,
 			)
@@ -7247,8 +7252,8 @@ func (ls *LedgerState) tryResolveForkPinned(
 		"component", "ledger",
 		"local_tip_slot", localTip.Point.Slot,
 		"peer_tip_slot", e.Tip.Point.Slot,
-		"ancestor_slot", ancestorBlock.Slot,
-		"ancestor_hash", hex.EncodeToString(ancestorBlock.Hash),
+		"ancestor_slot", rollbackPoint.Slot,
+		"ancestor_hash", hex.EncodeToString(rollbackPoint.Hash),
 		"connection_id", e.ConnectionId.String(),
 	)
 	if err := ls.startForkCandidateValidation(

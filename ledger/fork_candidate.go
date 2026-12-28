@@ -662,11 +662,15 @@ func (ls *LedgerState) validateForkCandidate(
 			return err
 		}
 		synthetic := resolveSyntheticV2CostModel(syntheticValue, pparams)
-		parentBlock, err := database.BlockByPointTxn(
-			dbadapter.Unwrap(txn), ancestor,
-		)
-		if err != nil {
-			return fmt.Errorf("load fork validation ancestor: %w", err)
+		// The zero block describes an origin ancestor, which is not stored.
+		var parentBlock models.Block
+		if ancestor.Slot > 0 || len(ancestor.Hash) > 0 {
+			parentBlock, err = database.BlockByPointTxn(
+				dbadapter.Unwrap(txn), ancestor,
+			)
+			if err != nil {
+				return fmt.Errorf("load fork validation ancestor: %w", err)
+			}
 		}
 		parent := envelopeParentFromTip(
 			parentBlock.Slot,
