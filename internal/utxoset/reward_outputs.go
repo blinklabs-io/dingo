@@ -414,6 +414,25 @@ func (s *Set) EpochRewardOutputs(
 	return out, err
 }
 
+// ForEachEpochRewardCredential visits the credentials of an epoch's output
+// rows. The callback must not retain a key without copying it.
+func (s *Set) ForEachEpochRewardCredential(
+	epoch uint64,
+	ceiling *uint64,
+	fn func(uint8, []byte) error,
+) error {
+	return s.eachRewardRow(
+		badgerutxo.RewardEpochPrefix(epoch), ceiling,
+		func(k, _ []byte) error {
+			tag, key, err := badgerutxo.RewardEpochCredential(k)
+			if err != nil {
+				return err
+			}
+			return fn(tag, key)
+		},
+	)
+}
+
 // PostSnapshotCredits returns the credits at slot.
 func (s *Set) PostSnapshotCredits(
 	slot uint64,

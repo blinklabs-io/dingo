@@ -431,21 +431,39 @@ func (src liveStakeSource) pendingCreditRefs() ([]models.StakeCredentialRef, err
 	var refs []models.StakeCredentialRef
 	seen := make(map[string]struct{})
 	add := func(tag uint8, key []byte) {
-		ref := models.NewStakeCredentialRef(tag, bytes.Clone(key))
-		if _, ok := seen[ref.MapKey()]; !ok {
-			seen[ref.MapKey()] = struct{}{}
-			refs = append(refs, ref)
+		ref := models.NewStakeCredentialRef(tag, key)
+		mapKey := ref.MapKey()
+		if _, ok := seen[mapKey]; ok {
+			return
 		}
+		seen[mapKey] = struct{}{}
+		refs = append(refs, models.NewStakeCredentialRef(tag, bytes.Clone(key)))
 	}
 	for _, round := range rounds {
-		outputs, err := src.rr.EpochRewardOutputs(
-			round.SnapshotEpoch, math.MaxInt, staged.ceiling,
-		)
+		var err error
+		if scanner, ok := src.rr.(interface {
+			ForEachEpochRewardCredential(uint64, *uint64, func(uint8, []byte) error) error
+		}); ok {
+			err = scanner.ForEachEpochRewardCredential(
+				round.SnapshotEpoch, staged.ceiling,
+				func(tag uint8, key []byte) error {
+					add(tag, key)
+					return nil
+				},
+			)
+		} else {
+			var outputs []RewardOutputRef
+			outputs, err = src.rr.EpochRewardOutputs(
+				round.SnapshotEpoch, math.MaxInt, staged.ceiling,
+			)
+			if err == nil {
+				for _, o := range outputs {
+					add(o.Tag, o.Key)
+				}
+			}
+		}
 		if err != nil {
 			return nil, err
-		}
-		for _, o := range outputs {
-			add(o.Tag, o.Key)
 		}
 		for _, c := range staged.outputs {
 			if c.Kind == RewardOutputPut &&
