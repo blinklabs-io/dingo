@@ -1226,7 +1226,9 @@ type peerSubmissionKey struct{}
 
 // WithAPISubmission marks ctx as belonging to a transaction submitted through
 // an API. AddTransaction validates such a transaction in the API slot pool
-// instead of the pool shared by peer relay and local submission.
+// instead of the pool shared by peer relay and local submission. An API
+// client names no era, so AddTransaction judges bytes that were read as of a
+// later era than the ledger's in the ledger's era, when they belong to it.
 func WithAPISubmission(ctx context.Context) context.Context {
 	return context.WithValue(ctx, apiSubmissionKey{}, struct{}{})
 }
@@ -3279,6 +3281,13 @@ func (m *Mempool) AddTransaction(
 		originalHash := tmpTx.Hash()
 		originalType := txType
 		tmpTx, err = translator.TranslateSubmittedTx(tmpTx)
+		if err != nil && isAPISubmission(ctx) {
+			// txType is our decoder's guess, which tries the newest eras
+			// first. A ledger before that era judges the bytes in its own.
+			if older, ok := safedecode.InLedgerEra(err, txBytes); ok {
+				tmpTx, err = older, nil
+			}
+		}
 		if err != nil {
 			var eraError interface{ SubmissionEra() uint }
 			invalidSubmission = errors.As(err, &eraError)

@@ -17855,7 +17855,13 @@ func (ls *LedgerState) EvaluateTxWithUtxosContext(
 		ls.eraList(),
 	)
 	if err != nil {
-		return 0, lcommon.ExUnits{}, nil, err
+		// An evaluation request names no era: tx is what the API's decoder
+		// made of the bytes, trying the newest eras first.
+		older, ok := safedecode.InLedgerEra(err, tx.Cbor())
+		if !ok {
+			return 0, lcommon.ExUnits{}, nil, err
+		}
+		translated = older
 	}
 	tx = translated
 	validationEra, err := resolveSubmittedValidationEra(tx, snapshotEra)
