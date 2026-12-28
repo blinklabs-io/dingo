@@ -5290,9 +5290,13 @@ between any two leaves a node that starts and continues:
       before the tables whose foreign keys reference them. Each batch of
       500 rows commits with its cursor, so a stop resumes after the last
       committed batch, whose cursor is the last primary key, composite
-      keys included; a table without a primary key has no cursor and is
-      copied in one transaction, read and written 500 rows at a time. The
-      copy carries every table of the schema except the API-only
+      keys included. A cursor whose key shape is not the table's present
+      primary key (a single `id` kept from before a table took a composite
+      key) is discarded and the table is copied again from its first row.
+      MySQL reads each batch as a range on the leading key column, as it
+      does not turn a row-value comparison into an index range. A table
+      without a primary key has no cursor and is copied in one transaction,
+      read and written 500 rows at a time. The copy carries every table of the schema except the API-only
       tables (`address_transaction`, `address_transaction_rebuild_source`,
       `asset_holding`, `asset_identity`, `minted_asset`, `redeemer_data`,
       `redeemer_script`,
@@ -8182,8 +8186,9 @@ Pruned from the LedgerDB at `epoch < current-3`:
 | `reward_account_output` | delegators per epoch | `DeleteRewardStateBeforeEpoch` |
 
 `cleanupOldSnapshots` calls both reward prunes with no transaction, so the
-store deletes by primary key in batches, each in its own write transaction,
-walking the table forward from the last key removed. A batch is sized from how
+store deletes by primary key in batches (`reward_account_output` by a range of
+its natural key), each in its own write transaction, walking the table forward
+from the last key removed. A batch is sized from how
 long the previous full batch held the write connection, aiming at 750ms, and
 each table's settled size carries to the next prune. Block application can take
 the connection between batches. Cancelling the caller's context stops the prune
@@ -10648,8 +10653,10 @@ PostgreSQL rejects a multi-row upsert that targets one unique key twice. The
 remaining outputs are then sorted by `(credential_tag, staking_key, epoch,
 pool_key_hash, reward_type)`, the key order of the credential-leading indexes, so
 the upserts touch their pages in order. Each chunk of the remaining outputs is one
-multi-row upsert into `reward_account_output`, conflicting on the primary key.
-Nothing is read back: a row is named by its natural key.
+multi-row upsert into `reward_account_output`, conflicting on the primary key,
+then records each `(captured_slot, epoch)` pair of the chunk in
+`reward_account_output_slot`. Nothing is read back: a row is named by its
+natural key.
 
 ### `GetTransactionsByAddress` and `CountTransactionsByAddress`
 
