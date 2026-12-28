@@ -1067,19 +1067,7 @@ func (b *Blockfrost) handleAddressTransactions(
 	address := r.PathValue("address")
 	txs, total, err := b.node.AddressTransactions(r.Context(), address, params)
 	if err != nil {
-		if b.writeTipUnavailable(w, err) {
-			return
-		}
-		b.logger.Error(
-			"failed to get address transactions",
-			"address", address,
-			"error", err,
-		)
-		writeNodeQueryError(
-			w,
-			err,
-			"failed to retrieve address transactions",
-		)
+		b.writeAddressQueryError(w, err, address, "address transactions")
 		return
 	}
 
@@ -1119,6 +1107,10 @@ func (b *Blockfrost) handleMetadataTransactions(
 	)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
+			return
+		}
+		if errors.Is(err, ErrMetadataLabelNotFound) {
+			writeComponentNotFound(w)
 			return
 		}
 		b.logger.Error(
@@ -1166,6 +1158,10 @@ func (b *Blockfrost) handleMetadataTransactionsCBOR(
 	)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
+			return
+		}
+		if errors.Is(err, ErrMetadataLabelNotFound) {
+			writeComponentNotFound(w)
 			return
 		}
 		b.logger.Error(

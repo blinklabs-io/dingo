@@ -307,20 +307,9 @@ func (a *NodeAdapter) AddressTotal(
 	if err != nil {
 		return AddressTotalInfo{}, err
 	}
-	var pattern models.UtxoAddressPattern
-	if isPaymentCred {
-		// Key and script hashes share one namespace; the credential's
-		// prefix says which one it names.
-		paymentScript := models.PaymentScriptFromAddress(addr)
-		pattern = models.UtxoAddressPattern{
-			PaymentPart:   addr.PaymentKeyHash().Bytes(),
-			PaymentScript: &paymentScript,
-		}
-	} else {
-		pattern, err = models.ExactUtxoAddressPattern(addr)
-		if err != nil {
-			return AddressTotalInfo{}, err
-		}
+	pattern, err := utxoAddressPattern(addr, isPaymentCred)
+	if err != nil {
+		return AddressTotalInfo{}, err
 	}
 
 	db := a.db()

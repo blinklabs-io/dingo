@@ -505,6 +505,7 @@ func TestNodeAdapterEpochBlocks(t *testing.T) {
 	assert.Equal(t, 1, total)
 	assert.Equal(t, []string{hexOf(0x14)}, hashes)
 
+	fx.addPool(t, fx.poolA, nil)
 	hashes, total, err = fx.adapter.EpochPoolBlocks(ctx, 0, poolA, PaginationParams{Count: 100, Page: 1, Order: PaginationOrderAsc})
 	require.NoError(t, err)
 	assert.Equal(t, 0, total)
@@ -764,6 +765,10 @@ func TestNodeAdapterEpochStakes(t *testing.T) {
 	assert.ErrorIs(t, err, ErrHistoryNotRetained)
 	_, _, err = fx.adapter.EpochPoolStakes(ctx, 2, poolA, PaginationParams{Count: 100, Page: 1})
 	assert.ErrorIs(t, err, ErrHistoryNotRetained)
+
+	_, _, err = fx.adapter.EpochPoolStakes(ctx, 1, poolC, PaginationParams{Count: 100, Page: 1})
+	assert.ErrorIs(t, err, models.ErrPoolNotFound, "a pool that never registered")
+	fx.addPool(t, bytes32of(28, 0xc3), nil)
 
 	// A pool with no delegators in a retained distribution is a genuine
 	// empty answer, not a pruned one.
@@ -1029,6 +1034,7 @@ func TestNodeAdapterEpochWithoutStakeDistribution(t *testing.T) {
 	assert.Empty(t, stakes)
 	poolA, err := poolIDString(fx.poolA)
 	require.NoError(t, err)
+	fx.addPool(t, fx.poolA, nil)
 	poolStakes, total, err := fx.adapter.EpochPoolStakes(
 		ctx, 2, poolA, PaginationParams{Count: 100, Page: 1},
 	)

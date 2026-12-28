@@ -123,6 +123,9 @@ var (
 	ErrProtocolParamsUnavailable = errors.New(
 		"protocol parameters not available",
 	)
+	// ErrMetadataLabelNotFound reports a metadata label no transaction
+	// carries.
+	ErrMetadataLabelNotFound = errors.New("metadata label not found")
 )
 
 // drepInactivityFromPParams reads the Conway-era drep_activity parameter from
@@ -4558,18 +4561,9 @@ func (a *NodeAdapter) addressUTXOs(ctx context.Context,
 		return nil, 0, err
 	}
 
-	var pattern models.UtxoAddressPattern
-	if isPaymentCred {
-		paymentScript := models.PaymentScriptFromAddress(addr)
-		pattern = models.UtxoAddressPattern{
-			PaymentPart:   addr.PaymentKeyHash().Bytes(),
-			PaymentScript: &paymentScript,
-		}
-	} else {
-		pattern, err = models.ExactUtxoAddressPattern(addr)
-		if err != nil {
-			return nil, 0, err
-		}
+	pattern, err := utxoAddressPattern(addr, isPaymentCred)
+	if err != nil {
+		return nil, 0, err
 	}
 	db := a.db()
 	txn := db.Transaction(ctx, false)
@@ -4678,7 +4672,7 @@ func (a *NodeAdapter) addressUTXOs(ctx context.Context,
 	}
 	if len(paged) == 0 {
 		//nolint:contextcheck // UtxosWithHistory takes its context from txn
-		if err := a.checkUTxOListingTarget(
+		if err := a.checkListingTarget(
 			address, pattern, filter, txn,
 		); err != nil {
 			return nil, 0, err
@@ -4846,10 +4840,28 @@ func (a *NodeAdapter) lovelaceOnlyUtxoRefs(
 	return kept, nil
 }
 
-// checkUTxOListingTarget runs Blockfrost's existence checks for a UTxO
-// listing with no rows: an address no output ever paid is not found, and so
-// is an asset never minted, checked after the address.
-func (a *NodeAdapter) checkUTxOListingTarget(
+// utxoAddressPattern matches the outputs of an exact address, or of every
+// address of a bare payment credential.
+func utxoAddressPattern(
+	addr lcommon.Address,
+	isPaymentCred bool,
+) (models.UtxoAddressPattern, error) {
+	if !isPaymentCred {
+		return models.ExactUtxoAddressPattern(addr)
+	}
+	// Key and script hashes share one namespace; the credential's prefix
+	// says which one it names.
+	paymentScript := models.PaymentScriptFromAddress(addr)
+	return models.UtxoAddressPattern{
+		PaymentPart:   addr.PaymentKeyHash().Bytes(),
+		PaymentScript: &paymentScript,
+	}, nil
+}
+
+// checkListingTarget runs Blockfrost's existence checks for a listing with no
+// rows: an address no output ever paid is not found, and so is an asset never
+// minted, checked after the address.
+func (a *NodeAdapter) checkListingTarget(
 	address string,
 	pattern models.UtxoAddressPattern,
 	filter *assetFilter,
@@ -5038,9 +5050,6 @@ func (a *NodeAdapter) AddressTransactions(
 			err,
 		)
 	}
-	if !fromSatisfiable {
-		return []AddressTransactionInfo{}, 0, nil
-	}
 	to, toSatisfiable, err := a.resolveBlockRangeBound(
 		ctx, txn, params.To, false,
 	)
@@ -5050,18 +5059,36 @@ func (a *NodeAdapter) AddressTransactions(
 			err,
 		)
 	}
-	if !toSatisfiable {
-		return []AddressTransactionInfo{}, 0, nil
-	}
 
-	if isPaymentCred {
-		return a.paymentCredTransactions(
-			ctx, txn, addr, params.Pagination, from, to,
-		)
-	}
-	return a.exactAddressTransactions(
-		ctx, txn, address, addr, params.Pagination, from, to,
+	var (
+		txs   []AddressTransactionInfo
+		total int
 	)
+	if fromSatisfiable && toSatisfiable {
+		if isPaymentCred {
+			txs, total, err = a.paymentCredTransactions(
+				ctx, txn, addr, params.Pagination, from, to,
+			)
+		} else {
+			txs, total, err = a.exactAddressTransactions(
+				ctx, txn, address, addr, params.Pagination, from, to,
+			)
+		}
+	}
+	if err != nil || total > 0 {
+		return txs, total, err
+	}
+	// A listing without a transaction is empty for an address that was on
+	// chain; Blockfrost answers 404 for any other.
+	pattern, err := utxoAddressPattern(addr, isPaymentCred)
+	if err != nil {
+		return nil, 0, err
+	}
+	//nolint:contextcheck // checkListingTarget takes its context from txn
+	if err := a.checkListingTarget(address, pattern, nil, txn); err != nil {
+		return nil, 0, err
+	}
+	return []AddressTransactionInfo{}, 0, nil
 }
 
 // exactAddressTransactions pages the transactions of an exact address. Count
@@ -5240,6 +5267,12 @@ func (a *NodeAdapter) metadataLabelPage(
 			"count transactions by metadata label %d: %w",
 			label,
 			err,
+		)
+	}
+	// Blockfrost answers 404 for a label no transaction carries.
+	if total == 0 {
+		return nil, 0, fmt.Errorf(
+			"metadata label %d: %w", label, ErrMetadataLabelNotFound,
 		)
 	}
 	offset, ok := paginationOffset(params)
