@@ -8538,8 +8538,10 @@ computes a Cardano transactions root, at most 10,000 ranges per round, so the
 first round on an existing database backfills from block 0. Before using them
 it compares the highest key's hash with the chain's and deletes keys until one
 matches, which discards the ranges a rollback, truncate or restore removed.
-It computes new ranges in the read transaction that checks the hash of the
-range they follow, so the keys never hold ranges of two chains.
+Every block it reads for new ranges must name the block before it, the first
+naming the last block of the range they follow, so the keys never hold ranges
+of two chains, even on a blob store whose transactions read live data; a chain
+that changes during the read leaves the ranges to the next round.
 Block application and rollback do not write them. A node whose block bodies
 have expired cannot index the expired ranges and does not sign Cardano
 transactions.

@@ -213,6 +213,17 @@ func TestSignedEntityMessagesMatchUpstream(t *testing.T) {
 // testdataChain stores the testdata blocks numbered up to last.
 func testdataChain(t *testing.T, last uint64) *database.Database {
 	t.Helper()
+	return testdataChainWith(t, last, nil)
+}
+
+// testdataChainWith stores the testdata blocks numbered up to last, passing
+// each to edit, when set, before it is stored.
+func testdataChainWith(
+	t *testing.T,
+	last uint64,
+	edit func(*models.Block),
+) *database.Database {
+	t.Helper()
 	db, err := dbtest.NewDatabase(t, &database.Config{DataDir: t.TempDir()})
 	require.NoError(t, err)
 	chunks, err := immutable.New("../database/immutable/testdata")
@@ -246,6 +257,9 @@ func testdataChain(t *testing.T, last uint64) *database.Database {
 				if block.Number > last {
 					done = true
 					return nil
+				}
+				if edit != nil {
+					edit(&block)
 				}
 				if err := db.BlockCreate(block, txn); err != nil {
 					return err
@@ -318,4 +332,25 @@ func TestComputeBlockRangesChecksPredecessor(t *testing.T) {
 	ranges, err := computeBlockRanges(t.Context(), db, &first[0], 15, 2)
 	require.NoError(t, err)
 	assert.Len(t, ranges, 2)
+}
+
+func TestTransactionsRootRejectsAChainChangedWhileRead(t *testing.T) {
+	t.Parallel()
+	// Block 19 read from one chain and block 20 from another, as a store
+	// whose transactions read live data can return during a rollback.
+	db := testdataChainWith(t, 44, func(b *models.Block) {
+		if b.Number == 19 {
+			b.Hash = bytes.Repeat([]byte{1}, 32)
+		}
+	})
+	_, err := TransactionsRoot(t.Context(), db, 14, 10)
+	require.NoError(t, err)
+	_, err = TransactionsRoot(t.Context(), db, 44, 10)
+	require.ErrorIs(t, err, ErrBackfillInProgress)
+	require.ErrorIs(t, err, errBlockRangeOffChain)
+	// No range read across the change is stored.
+	last, err := db.LastMithrilBlockRange()
+	require.NoError(t, err)
+	require.NotNil(t, last)
+	assert.Equal(t, uint64(0), last.Start)
 }
