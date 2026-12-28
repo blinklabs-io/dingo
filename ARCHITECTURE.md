@@ -152,6 +152,15 @@ sequenceDiagram
     Ledger-->>Consumers: Publish committed effects/progress
 ```
 
+Serving a downstream peer follows the chain but waits for the ledger, with one
+exception for node-to-node peers: block diffusion pipelining. The header of the
+block that directly extends the applied tip is announced, and its body served,
+once its header and body hash have been verified and before ledger validation.
+There is at most one such tentative header. If the block is then rejected,
+removing it from the chain rolls peers back, and only a higher block, or a
+different producer at that height, is announced early again. Local clients are
+sent applied blocks only.
+
 A test network that explicitly starts Shelley at epoch zero in Conway or later
 seeds its initial Set/Go snapshots from genesis staking. The first reward rounds
 read them, and the stake-snapshot query reports the stored genesis Mark for

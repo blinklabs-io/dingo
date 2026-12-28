@@ -530,3 +530,13 @@ func TestReconcileRefillExcludesInboundHot(t *testing.T) {
 	assert.Equal(t, 4, hotCountBySource(pg, PeerSourceP2PGossip),
 		"outbound refill must reach the active target regardless of inbound hot")
 }
+
+// cardano-node has no separate inbound warm or hot target: inbound peers are
+// bounded by the accepted-connections soft limit of 384.
+func TestInboundBudgetDefaultsMatchCardanoNode(t *testing.T) {
+	t.Parallel()
+
+	pg := NewPeerGovernor(PeerGovernorConfig{})
+	assert.Equal(t, 384, pg.config.InboundWarmTarget)
+	assert.Equal(t, 384, pg.config.InboundHotQuota)
+}

@@ -381,16 +381,6 @@ func (n *Node) shutdown() error {
 		}
 	}
 
-	if n.blockPromoter != nil {
-		if stopErr := n.blockPromoter.Stop(ctx); stopErr != nil {
-			// Stop fails only while a ceiling lookup is still running, and
-			// that lookup reads the blob store when it returns.
-			storageDrainConfirmed = false
-			err = errors.Join(err, errStorageDrainUnconfirmed,
-				fmt.Errorf("block promotion shutdown: %w", stopErr))
-		}
-	}
-
 	// API providers are stopped before consumers and stateful dependencies.
 	if n.pluginHost != nil {
 		for _, capability := range []plugin.Capability{
@@ -540,6 +530,29 @@ func (n *Node) shutdown() error {
 				storageDrainConfirmed = false
 			}
 			err = errors.Join(err, stopErr)
+		}
+	}
+
+	// The block promoter stops after every drain the deadline bounds: its
+	// Stop outlasts the deadline for a running write, which ends with that
+	// batch, and the stops after it would be left no time. n.cancel has
+	// already ended its loop.
+	if n.blockPromoter != nil {
+		inTime := ctx.Err() == nil
+		if stopErr := n.blockPromoter.Stop(ctx); stopErr != nil {
+			// Stop fails only while a ceiling lookup is still running, and
+			// that lookup reads the blob store when it returns.
+			storageDrainConfirmed = false
+			err = errors.Join(err, errStorageDrainUnconfirmed,
+				fmt.Errorf("block promotion shutdown: %w", stopErr))
+		} else if inTime && ctx.Err() != nil {
+			// The wait for that write is not charged to the deadline, so
+			// the closes that follow it still have one.
+			var cancelClose context.CancelFunc
+			ctx, cancelClose = context.WithTimeout(
+				context.Background(), shutdownTimeout,
+			)
+			defer cancelClose()
 		}
 	}
 

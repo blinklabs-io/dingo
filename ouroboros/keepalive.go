@@ -53,7 +53,10 @@ func classifyKeepaliveTimeoutClose(err error) bool {
 }
 
 func (o *Ouroboros) keepaliveConnOpts() []okeepalive.KeepAliveOptionFunc {
-	opts := []okeepalive.KeepAliveOptionFunc{
+	return []okeepalive.KeepAliveOptionFunc{
+		// The spec's Server-state limit, which cardano-node uses too. The
+		// gouroboros default of 10s drops peers that are slow, not dead.
+		okeepalive.WithTimeout(okeepalive.ServerTimeout),
 		// Server side: a downstream peer pinging us is not idle.
 		okeepalive.WithOnKeepAliveReceived(
 			func(connId connection.ConnectionId, _ uint16) {
@@ -64,20 +67,6 @@ func (o *Ouroboros) keepaliveConnOpts() []okeepalive.KeepAliveOptionFunc {
 			o.instrumentKeepaliveResponse(o.keepaliveClientResponse),
 		),
 	}
-	// Raise the client's wait-for-pong deadline when configured (Musashi). The
-	// gouroboros default is a tight 10s (DefaultKeepAliveTimeout), so on a
-	// single relay whose shared muxer is saturated by block/EB traffic a pong
-	// delayed past 10s makes dingo drop the connection and pay a
-	// reconnect+fork-rollback — even though the relay is merely slow, not dead.
-	// The configured value is bounded to okeepalive.ServerTimeout, the longest
-	// a client may wait for a server pong, so dingo tolerates a muxer-delayed
-	// pong instead of a false-positive drop.
-	// Zero leaves the gouroboros default in place (unchanged on other networks).
-	if o.config.KeepAliveTimeout > 0 {
-		timeout := min(o.config.KeepAliveTimeout, okeepalive.ServerTimeout)
-		opts = append(opts, okeepalive.WithTimeout(timeout))
-	}
-	return opts
 }
 
 func (o *Ouroboros) instrumentKeepaliveResponse(
