@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 
 	"connectrpc.com/connect"
@@ -37,8 +38,9 @@ import (
 // service. An operator who lists client certificate fingerprints or client
 // common names for one of them opts it into mutual TLS: every call to it then
 // needs a client certificate that the configured client CA verified, and
-// either its fingerprint is listed or its common name is listed and its
-// subject holds nothing but that common name.
+// either its fingerprint is listed or its common name is listed, its subject
+// holds nothing but that common name, and its extended key usage explicitly
+// includes client authentication.
 //
 // The CA alone never authorizes a caller: trusting it would admit every
 // certificate it ever issued, which for a public CA is everyone. A common name
@@ -64,6 +66,9 @@ type peerIdentity struct {
 	// CNOnlySubject reports that the subject is a single, non-empty common
 	// name and no other attribute.
 	CNOnlySubject bool
+	// ClientAuthEKU reports that the leaf certificate's extended key usage
+	// explicitly includes x509.ExtKeyUsageClientAuth.
+	ClientAuthEKU bool
 }
 
 type peerIdentityContextKey struct{}
@@ -116,6 +121,9 @@ func peerCertContextMiddleware(next http.Handler) http.Handler {
 				CommonName:    leaf.Subject.CommonName,
 				Fingerprint:   certFingerprint(leaf),
 				CNOnlySubject: cnOnlySubject(leaf),
+				ClientAuthEKU: slices.Contains(
+					leaf.ExtKeyUsage, x509.ExtKeyUsageClientAuth,
+				),
 			}
 		}
 		next.ServeHTTP(w, r.WithContext(withPeerIdentity(r.Context(), id)))
@@ -132,6 +140,10 @@ var errUnpinnedClientCertificate = errors.New(
 
 var errClientSubjectNotCNOnly = errors.New(
 	"the client certificate's subject must be its common name alone",
+)
+
+var errClientMissingClientAuthEKU = errors.New(
+	"the client certificate must explicitly allow client authentication",
 )
 
 // normalizeOperatorCertificateFingerprints accepts hex SHA-256 fingerprints
@@ -231,6 +243,20 @@ func (i *pinnedClientCertInterceptor) authorize(
 			return connect.NewError(
 				connect.CodePermissionDenied,
 				errClientSubjectNotCNOnly,
+			)
+		}
+		if !id.ClientAuthEKU {
+			i.logger.Warn(
+				"rejected bark RPC from a client certificate without "+
+					"explicit client-auth extended key usage",
+				"component", "bark",
+				"procedure", procedure,
+				"client_cn", id.CommonName,
+				"client_cert_fingerprint", id.Fingerprint,
+			)
+			return connect.NewError(
+				connect.CodePermissionDenied,
+				errClientMissingClientAuthEKU,
 			)
 		}
 		authorizedBy = "common_name"

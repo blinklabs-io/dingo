@@ -830,9 +830,9 @@ lifecycle service, or EventService `Publish`/`PublishBatch` into client
 authorization by listing certificate fingerprints or client common names for
 it. Such a service then requires mutual TLS with a client certificate the
 configured client CA verified, whose fingerprint is listed or whose subject is
-a listed common name alone; the CA by itself never authorizes a caller, and
-the Bark listener serves TLS. With nothing listed, the default, every Bark
-service accepts anonymous callers. ArchiveService, EventService `Subscribe`,
+a listed common name alone with explicit client-auth extended key usage; the CA
+by itself never authorizes a caller, and the Bark listener serves TLS. With
+both lists empty, the default, every Bark service accepts anonymous callers. ArchiveService, EventService `Subscribe`,
 `SubscribeWithAck`, `ListEventTypes` and `GetEventSchema`, health and
 reflection stay anonymous even when another service is opted in. Bark's TLS
 key pair and client CA bundle are reloaded when their files change on disk; a

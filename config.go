@@ -2568,7 +2568,8 @@ func WithBarkArchiveCallerLookupsPerSecond(rate int) ConfigOptionFunc {
 }
 
 // WithBarkOperatorCertificateFingerprints pins the client certificates that
-// may call Bark's database service. Empty leaves the service anonymous.
+// may call Bark's database service. Empty, with no common names either, leaves
+// the service anonymous.
 func WithBarkOperatorCertificateFingerprints(
 	fingerprints []string,
 ) ConfigOptionFunc {
@@ -2581,7 +2582,8 @@ func WithBarkOperatorCertificateFingerprints(
 // WithBarkOperatorClientCommonNames lists the client certificate common
 // names that may call Bark's database service. A listed name is admitted
 // only from a certificate the Bark client CA verified whose subject is that
-// common name alone, so the client can renew its certificate without a
+// common name alone and whose extended key usage explicitly includes client
+// authentication, so the client can renew its certificate without a
 // configuration change. Empty adds nothing; with no fingerprints either the
 // service stays anonymous.
 func WithBarkOperatorClientCommonNames(names []string) ConfigOptionFunc {
@@ -2665,8 +2667,8 @@ func WithBarkLifecycleEnabled(enabled bool) ConfigOptionFunc {
 }
 
 // WithBarkLifecycleOperatorCertificateFingerprints pins the client
-// certificates that may call Bark's lifecycle service. Empty leaves the
-// service anonymous.
+// certificates that may call Bark's lifecycle service. Empty, with no common
+// names either, leaves the service anonymous.
 func WithBarkLifecycleOperatorCertificateFingerprints(
 	fingerprints []string,
 ) ConfigOptionFunc {

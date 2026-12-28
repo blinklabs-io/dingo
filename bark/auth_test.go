@@ -33,6 +33,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -467,6 +468,10 @@ func TestLoadClientCAPoolRejectsMalformedCertificates(t *testing.T) {
 	})
 	for name, data := range map[string][]byte{
 		"good then malformed": append(append([]byte{}, good...), badCert...),
+		"good then truncated": append(
+			append([]byte{}, good...),
+			[]byte("-----BEGIN CERTIFICATE-----\nMIIB")...,
+		),
 		"wrong block type": append(append([]byte{}, good...), pem.EncodeToMemory(
 			&pem.Block{Type: "PUBLIC KEY", Bytes: []byte{1}},
 		)...),
@@ -486,6 +491,20 @@ func writeTestClientCertSubject(
 	subject pkix.Name,
 ) (certPath, keyPath string) {
 	t.Helper()
+	return writeTestClientCertWithEKU(
+		t, caCert, caKey, subject,
+		[]x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	)
+}
+
+func writeTestClientCertWithEKU(
+	t *testing.T,
+	caCert *x509.Certificate,
+	caKey *ecdsa.PrivateKey,
+	subject pkix.Name,
+	ekus []x509.ExtKeyUsage,
+) (certPath, keyPath string) {
+	t.Helper()
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
 	serial, err := rand.Int(rand.Reader, big.NewInt(1<<62))
@@ -496,7 +515,7 @@ func writeTestClientCertSubject(
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(time.Hour),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		ExtKeyUsage:  ekus,
 	}, caCert, &priv.PublicKey, caKey)
 	require.NoError(t, err)
 	keyDER, err := x509.MarshalECPrivateKey(priv)
@@ -613,17 +632,39 @@ func TestCNOnlySubject(t *testing.T) {
 func TestPinnedClientCertInterceptorAuthorizesCommonNames(t *testing.T) {
 	t.Parallel()
 	ca, caKey, _ := writeTestCA(t)
-	identity := func(subject pkix.Name) peerIdentity {
-		certPath, _ := writeTestClientCertSubject(t, ca, caKey, subject)
+	identityWithEKU := func(
+		subject pkix.Name, ekus []x509.ExtKeyUsage,
+	) peerIdentity {
+		certPath, _ := writeTestClientCertWithEKU(t, ca, caKey, subject, ekus)
 		leaf := parseTestCert(t, certPath)
 		return peerIdentity{
 			Verified:      true,
 			CommonName:    leaf.Subject.CommonName,
 			Fingerprint:   certFingerprint(leaf),
 			CNOnlySubject: cnOnlySubject(leaf),
+			ClientAuthEKU: slices.Contains(
+				leaf.ExtKeyUsage, x509.ExtKeyUsageClientAuth,
+			),
 		}
 	}
+	identity := func(subject pkix.Name) peerIdentity {
+		return identityWithEKU(
+			subject, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		)
+	}
 	admin := identity(pkix.Name{CommonName: "operator-admin"})
+	absentEKU := identityWithEKU(pkix.Name{CommonName: "operator-admin"}, nil)
+	anyEKU := identityWithEKU(
+		pkix.Name{CommonName: "operator-admin"},
+		[]x509.ExtKeyUsage{x509.ExtKeyUsageAny},
+	)
+	serverOnlyEKU := identityWithEKU(
+		pkix.Name{CommonName: "operator-admin"},
+		[]x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	)
+	pinnedAbsentEKU := identityWithEKU(
+		pkix.Name{CommonName: "operator-admin"}, nil,
+	)
 	spoof := identity(pkix.Name{
 		CommonName: "operator-admin", Organization: []string{"Spoof"},
 	})
@@ -632,8 +673,11 @@ func TestPinnedClientCertInterceptorAuthorizesCommonNames(t *testing.T) {
 	})
 	other := identity(pkix.Name{CommonName: "someone-else"})
 	interceptor := &pinnedClientCertInterceptor{
-		logger:      slog.New(slog.NewJSONHandler(io.Discard, nil)),
-		pinned:      map[string]struct{}{pinnedSpoof.Fingerprint: {}},
+		logger: slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		pinned: map[string]struct{}{
+			pinnedSpoof.Fingerprint:     {},
+			pinnedAbsentEKU.Fingerprint: {},
+		},
 		commonNames: map[string]struct{}{"operator-admin": {}},
 		procedures:  eventPublishProcedures,
 	}
@@ -656,6 +700,14 @@ func TestPinnedClientCertInterceptorAuthorizesCommonNames(t *testing.T) {
 		code(peerIdentity{}, publishBatch))
 	require.NoError(t, authorize(admin, publish))
 	require.NoError(t, authorize(admin, publishBatch))
+	require.Equal(t, connect.CodePermissionDenied, code(absentEKU, publish),
+		"common-name authorization requires explicit client-auth EKU")
+	require.Equal(t, connect.CodePermissionDenied, code(anyEKU, publish),
+		"ExtKeyUsageAny alone must not satisfy common-name client-auth EKU")
+	require.Equal(t, connect.CodePermissionDenied, code(serverOnlyEKU, publish),
+		"server-auth-only EKU must not satisfy common-name client-auth EKU")
+	require.NoError(t, authorize(pinnedAbsentEKU, publish),
+		"a pinned fingerprint remains admitted without client-auth EKU")
 	require.Equal(t, connect.CodePermissionDenied, code(spoof, publish))
 	require.NoError(t, authorize(pinnedSpoof, publish),
 		"a pinned fingerprint is admitted whatever its subject")
@@ -848,6 +900,12 @@ func TestCommonNamePrincipalsOverTLS(t *testing.T) {
 	spoofCert, spoofKey := writeTestClientCertSubject(t, ca, caKey, pkix.Name{
 		CommonName: "operator-admin", Organization: []string{"Spoof"},
 	})
+	noEKUCert, noEKUKey := writeTestClientCertWithEKU(
+		t, ca, caKey, adminSubject, nil,
+	)
+	anyEKUCert, anyEKUKey := writeTestClientCertWithEKU(
+		t, ca, caKey, adminSubject, []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
+	)
 	otherCert, otherKey := writeTestClientCertSubject(
 		t, ca, caKey, pkix.Name{CommonName: "someone-else"},
 	)
@@ -945,6 +1003,12 @@ func TestCommonNamePrincipalsOverTLS(t *testing.T) {
 			require.Equal(t, connect.CodePermissionDenied,
 				connect.CodeOf(call(spoof)),
 				"a subject with more than the common name is denied")
+			require.Equal(t, connect.CodePermissionDenied,
+				connect.CodeOf(call(creds{noEKUCert, noEKUKey})),
+				"a certificate without explicit client-auth EKU is denied")
+			require.Equal(t, connect.CodePermissionDenied,
+				connect.CodeOf(call(creds{anyEKUCert, anyEKUKey})),
+				"ExtKeyUsageAny alone is denied")
 			require.Equal(t, connect.CodePermissionDenied,
 				connect.CodeOf(call(other)))
 			// The handshake may reject the chain, or the client may go on
@@ -1175,12 +1239,20 @@ func TestBarkReloadsServerCertificateAndClientCABundle(t *testing.T) {
 	require.NoError(t, call(newCert, newKey))
 
 	// Writes that do not load leave the previous files in service: a CA
-	// bundle cut short, and a certificate that lands before its key.
+	// bundle cut short (either malformed DER or an unterminated PEM block),
+	// and a certificate that lands before its key.
+	overlapBundle := readTestFile(t, caPath)
 	replaceTestFile(t, caPath, append(
-		readTestFile(t, caPath),
+		append([]byte{}, overlapBundle...),
 		pem.EncodeToMemory(&pem.Block{
 			Type: "CERTIFICATE", Bytes: []byte("truncated"),
 		})...,
+	))
+	require.NoError(t, call(oldCert, oldKey))
+	require.NoError(t, call(newCert, newKey))
+	replaceTestFile(t, caPath, append(
+		append([]byte{}, overlapBundle...),
+		[]byte("-----BEGIN CERTIFICATE-----\nMIIB")...,
 	))
 	require.NoError(t, call(oldCert, oldKey))
 	require.NoError(t, call(newCert, newKey))

@@ -1202,15 +1202,17 @@ type Config struct {
 	BarkArchiveCallerLookupsPerSecond int `yaml:"barkArchiveCallerLookupsPerSecond"            envconfig:"DINGO_BARK_ARCHIVE_CALLER_LOOKUPS_PER_SECOND"`
 	// BarkOperatorCertificateFingerprints pins the client certificates, as
 	// hex SHA-256 of their DER bytes, that may call Bark's database service.
-	// Empty (the default) leaves the service open to anonymous callers.
+	// Empty (the default), with no client common names either, leaves the
+	// service open to anonymous callers.
 	BarkOperatorCertificateFingerprints []string `yaml:"barkOperatorCertificateFingerprints"          envconfig:"DINGO_BARK_OPERATOR_CERTIFICATE_FINGERPRINTS"`
 	// BarkOperatorClientCommonNames lists the client certificate common
 	// names that may call Bark's database service, admitted only from a
 	// certificate the client CA verified whose subject is the common name
-	// alone. Unlike a fingerprint it survives the certificate's renewal, so
-	// it suits a private CA that issues the operator's client certificates.
-	// Empty (the default) adds nothing; with both lists empty the service
-	// stays open to anonymous callers.
+	// alone and whose extended key usage explicitly includes client
+	// authentication. Unlike a fingerprint it survives the certificate's
+	// renewal, so it suits a private CA that issues the operator's client
+	// certificates. Empty (the default) adds nothing; with both lists empty
+	// the service stays open to anonymous callers.
 	BarkOperatorClientCommonNames []string `yaml:"barkOperatorClientCommonNames" envconfig:"DINGO_BARK_OPERATOR_CLIENT_COMMON_NAMES"`
 	// BarkLifecycleEnabled explicitly mounts Bark's remote node lifecycle
 	// service. It defaults to false.
@@ -1255,8 +1257,8 @@ type Config struct {
 	BarkEventSources []BarkEventSource `yaml:"barkEventSources" ignored:"true"`
 	// BarkLifecycleOperatorCertificateFingerprints pins the client
 	// certificates, as hex SHA-256 of their DER bytes, that may call Bark's
-	// lifecycle service. Empty (the default) leaves it open to anonymous
-	// callers.
+	// lifecycle service. Empty (the default), with no client common names
+	// either, leaves it open to anonymous callers.
 	BarkLifecycleOperatorCertificateFingerprints []string `yaml:"barkLifecycleOperatorCertificateFingerprints" envconfig:"DINGO_BARK_LIFECYCLE_OPERATOR_CERTIFICATE_FINGERPRINTS"`
 	// BarkLifecycleOperatorClientCommonNames lists the client certificate
 	// common names that may call Bark's lifecycle service, as

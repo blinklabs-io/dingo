@@ -17,6 +17,8 @@ package tlsutil
 import (
 	"bytes"
 	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"io"
 	"log/slog"
@@ -361,6 +363,21 @@ func TestConfigureServerTLSServesRotatedKeyPair(t *testing.T) {
 	served, _ = servedCertificate(t, addr)
 	require.Equal(t, leafDER(t, cert3, key3), served)
 
+	// A valid leaf followed by an unterminated PEM block (e.g. a partially
+	// written intermediate certificate chain) must also be rejected and leave
+	// the previous pair in service.
+	cert1Bytes, err := os.ReadFile(cert1)
+	require.NoError(t, err)
+	copyFile(t, key1, keyPath)
+	replaceFile(
+		t, certPath,
+		append(cert1Bytes, []byte("-----BEGIN CERTIFICATE-----\nMIIB")...),
+	)
+	served, _ = servedCertificate(t, addr)
+	require.Equal(t, leafDER(t, cert3, key3), served)
+	copyFile(t, key3, keyPath)
+	copyFile(t, cert3, certPath)
+
 	// An HTTP client gets a response over HTTP/2 from the rotated pair.
 	resp, err := (&http.Client{Transport: &http.Transport{
 		TLSClientConfig: &tls.Config{
@@ -420,4 +437,52 @@ func TestServerNextProtosFollowsTheServerProtocols(t *testing.T) {
 			*http.Server, *tls.Conn, http.Handler,
 		){"h2": h2},
 	}, nil))
+}
+
+// TestCertPoolReloaderRejectsTruncatedSecondCertificate verifies that a CA
+// bundle starting with a valid certificate followed by an unterminated second
+// PEM block returns an error from LoadCertPool and leaves the previous multi-CA
+// pool active on reload instead of silently dropping the second CA.
+func TestCertPoolReloaderRejectsTruncatedSecondCertificate(t *testing.T) {
+	t.Parallel()
+
+	caA, _ := testutil.GenerateTestTLSCertKey(t)
+	caB, _ := testutil.GenerateTestTLSCertKey(t)
+	caABytes, err := os.ReadFile(caA)
+	require.NoError(t, err)
+	caBBytes, err := os.ReadFile(caB)
+	require.NoError(t, err)
+	certBBlock, _ := pem.Decode(caBBytes)
+	require.NotNil(t, certBBlock)
+	certB, err := x509.ParseCertificate(certBBlock.Bytes)
+	require.NoError(t, err)
+
+	bundlePath := filepath.Join(t.TempDir(), "ca.crt")
+	replaceFile(t, bundlePath, append(append([]byte{}, caABytes...), caBBytes...))
+
+	reloader, err := NewCertPoolReloader(
+		"test CA bundle", bundlePath, nil, discardLogger(),
+	)
+	require.NoError(t, err)
+	initialPool := reloader.Get()
+	require.True(t, initialPool.Equal(reloader.Get()))
+
+	truncated := append(
+		append([]byte{}, caABytes...),
+		[]byte("-----BEGIN CERTIFICATE-----\nMIIB")...,
+	)
+	replaceFile(t, bundlePath, truncated)
+	_, err = LoadCertPool(bundlePath)
+	require.ErrorContains(t, err, "trailing or truncated PEM data")
+
+	// Reload must keep the previous two-CA pool (which includes certB) rather
+	// than replacing it with a one-CA pool containing only caA.
+	keptPool := reloader.Get()
+	onlyA := x509.NewCertPool()
+	require.True(t, onlyA.AppendCertsFromPEM(caABytes))
+	require.False(t, keptPool.Equal(onlyA))
+	both := x509.NewCertPool()
+	require.True(t, both.AppendCertsFromPEM(caABytes))
+	both.AddCert(certB)
+	require.True(t, keptPool.Equal(both))
 }

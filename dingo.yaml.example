@@ -552,9 +552,11 @@
 # Optional: client certificate common names admitted beside the fingerprints,
 # for a private CA that issues the operator's client certificates. A listed
 # name is admitted only from a certificate the client CA verified whose subject
-# is that common name alone (no O, OU or other attribute), so the client can
-# renew its certificate without a configuration change. Setting one requires
-# the same TLS key pair and client CA bundle as a fingerprint.
+# is that common name alone (no O, OU or other attribute) and whose extended
+# key usage explicitly includes client authentication, so the client can renew
+# its certificate without a configuration change. Both lists empty (the
+# default) leaves the service open to anonymous callers. Setting either
+# requires the same TLS key pair and client CA bundle.
 # Can be overridden with DINGO_BARK_OPERATOR_CLIENT_COMMON_NAMES
 # CLI: --bark-operator-client-common-names
 # barkOperatorClientCommonNames: []

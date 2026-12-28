@@ -615,12 +615,12 @@ var flagSpecs = []flagSpec{
 	stringSliceFlag(
 		"BarkOperatorCertificateFingerprints",
 		"bark-operator-certificate-fingerprints",
-		"SHA-256 fingerprints of client certificates allowed to call the Bark database service; empty allows anonymous callers",
+		"SHA-256 fingerprints of client certificates allowed to call the Bark database service; empty with no common names allows anonymous callers",
 	),
 	stringSliceFlag(
 		"BarkOperatorClientCommonNames",
 		"bark-operator-client-common-names",
-		"common names of CN-only client certificates from the client CA allowed to call the Bark database service",
+		"common names of CN-only client-auth certificates from the client CA allowed to call the Bark database service",
 	),
 	boolFlag(
 		"BarkLifecycleEnabled",
@@ -645,7 +645,7 @@ var flagSpecs = []flagSpec{
 	stringSliceFlag(
 		"BarkEventPublishOperatorClientCommonNames",
 		"bark-event-publish-operator-client-common-names",
-		"common names of CN-only client certificates from the client CA allowed to call Bark EventService Publish and PublishBatch",
+		"common names of CN-only client-auth certificates from the client CA allowed to call Bark EventService Publish and PublishBatch",
 	),
 	stringFlag(
 		"BarkEventNodeID",
@@ -671,12 +671,12 @@ var flagSpecs = []flagSpec{
 	stringSliceFlag(
 		"BarkLifecycleOperatorCertificateFingerprints",
 		"bark-lifecycle-operator-certificate-fingerprints",
-		"SHA-256 fingerprints of client certificates allowed to call the Bark lifecycle service; empty allows anonymous callers",
+		"SHA-256 fingerprints of client certificates allowed to call the Bark lifecycle service; empty with no common names allows anonymous callers",
 	),
 	stringSliceFlag(
 		"BarkLifecycleOperatorClientCommonNames",
 		"bark-lifecycle-operator-client-common-names",
-		"common names of CN-only client certificates from the client CA allowed to call the Bark lifecycle service",
+		"common names of CN-only client-auth certificates from the client CA allowed to call the Bark lifecycle service",
 	),
 
 	// History expiry

@@ -15,6 +15,7 @@
 package tlsutil
 
 import (
+	"bytes"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
@@ -157,7 +158,9 @@ func sameFiles(a, b []os.FileInfo) bool {
 
 // NewKeyPairReloader loads the PEM certificate and key at certFile and
 // keyFile, and loads them again whenever either changes. The initial load
-// returns tls.LoadX509KeyPair's error unchanged.
+// returns tls.LoadX509KeyPair's error unchanged, and rejects files with
+// trailing non-PEM or unterminated PEM blocks so a partially written chain
+// never replaces the last good keypair.
 func NewKeyPairReloader(
 	certFile, keyFile string,
 	logger *slog.Logger,
@@ -166,14 +169,43 @@ func NewKeyPairReloader(
 		"TLS keypair",
 		[]string{certFile, keyFile},
 		func() (*tls.Certificate, error) {
-			cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+			certPEM, err := os.ReadFile(certFile)
 			if err != nil {
+				return nil, err
+			}
+			keyPEM, err := os.ReadFile(keyFile)
+			if err != nil {
+				return nil, err
+			}
+			cert, err := tls.X509KeyPair(certPEM, keyPEM)
+			if err != nil {
+				return nil, err
+			}
+			if err := checkNoTrailingPEM(certFile, certPEM); err != nil {
+				return nil, err
+			}
+			if err := checkNoTrailingPEM(keyFile, keyPEM); err != nil {
 				return nil, err
 			}
 			return &cert, nil
 		},
 		logger,
 	)
+}
+
+func checkNoTrailingPEM(path string, pemBytes []byte) error {
+	for rest := pemBytes; ; {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			if len(bytes.TrimSpace(rest)) > 0 {
+				return fmt.Errorf(
+					"%s holds trailing or truncated PEM data", path,
+				)
+			}
+			return nil
+		}
+	}
 }
 
 // LoadCertPool reads a PEM bundle of CA certificates. Unlike
@@ -191,6 +223,11 @@ func LoadCertPool(path string) (*x509.CertPool, error) {
 		var block *pem.Block
 		block, rest = pem.Decode(rest)
 		if block == nil {
+			if len(bytes.TrimSpace(rest)) > 0 {
+				return nil, fmt.Errorf(
+					"%s holds trailing or truncated PEM data", path,
+				)
+			}
 			break
 		}
 		if block.Type != "CERTIFICATE" {
