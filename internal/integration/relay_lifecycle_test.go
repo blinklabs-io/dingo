@@ -73,7 +73,11 @@ const (
 	lateTx = "b5e24f45432c1714b17dbfb78951389a174af491908a3daa2c2b18316b9e0515"
 
 	promotionStartLog = "moving block bodies into the ImmutableDB"
-	promotionWaitLog  = "waiting for the running promotion write past the stop deadline"
+	// promotionHoldLog is logged inside a promotion write, between syncing
+	// the appended chunk bytes and committing the markers that replace the
+	// bodies.
+	promotionHoldLog = "committing ImmutableDB markers for promoted blocks"
+	promotionWaitLog = "waiting for the running promotion write past the stop deadline"
 )
 
 // TestRelayLifecycle runs a core-mode relay through sync, a competing-chain
@@ -93,7 +97,6 @@ func TestRelayLifecycle(t *testing.T) {
 	cardanoCfg := referenceCardanoConfig(t, ref, two[len(two)-1].SlotNumber())
 	logs := newRelayLog()
 	defer logs.dumpOnFailure(t)
-	defer logs.releasePromotion()
 
 	upstreamA, lnA, addrA := newUpstream(t, one)
 	require.NoError(t, upstreamA.Accept(lnA))
@@ -110,7 +113,12 @@ func TestRelayLifecycle(t *testing.T) {
 	}
 
 	relay := startRelay(t, relayCfg)
-	defer func() { relay.abandon() }()
+	// A startup that fails while the write is held waits for that write, so
+	// the hold is released before the relay is abandoned.
+	defer func() {
+		logs.releasePromotion()
+		relay.abandon()
+	}()
 
 	// Sync from the deterministic upstream.
 	relay.requireTip(t, one[forkPointLen-1])
@@ -170,7 +178,8 @@ func TestRelayLifecycle(t *testing.T) {
 	relay.stop(t)
 
 	// The restarted relay promotes the blocks now behind its immutable point.
-	// Hold that write until the shutdown deadline has passed.
+	// Hold its first batch inside the write, chunk bytes synced and markers
+	// not committed, until shutdown waits for it past the deadline.
 	held := logs.holdPromotion()
 	relay = startRelay(t, relayCfg)
 	relay.requireTip(t, two[restartLen-1])
@@ -191,6 +200,10 @@ func TestRelayLifecycle(t *testing.T) {
 	// Restart on the same database: same tip and state, and sync resumes.
 	relay = startRelay(t, relayCfg)
 	relay.requireTip(t, two[restartLen-1])
+	// The held batch committed before storage closed: the next promotion,
+	// against the same ceiling, starts after it.
+	pending := logs.requirePending(t, 2)
+	require.Equal(t, pending[0]-logs.heldTip(), pending[1])
 	// Spent by block 16.
 	relay.requireUtxo(t, sharedTx, false)
 	relay.requireUtxo(t, lateTx, true)
@@ -573,8 +586,9 @@ func referenceCardanoConfig(
 }
 
 // relayLog records what the relay logged and can hold the block promotion
-// goroutine at the start of a write, releasing it once shutdown reports that
-// it is waiting past its deadline for that write.
+// goroutine inside a write, releasing it once shutdown reports that it is
+// waiting past its deadline for that write. Debug records are enabled only
+// while a hold is armed, for the one the hold waits on.
 type relayLog struct {
 	state *relayLogState
 	slog.Handler
@@ -584,10 +598,14 @@ type relayLogState struct {
 	mu       sync.Mutex
 	messages []string
 	tail     strings.Builder
-	armed    atomic.Bool
-	held     chan struct{}
-	release  chan struct{}
-	once     sync.Once
+	// pending is blocks_pending of each promotionStartLog record.
+	pending []uint64
+	// tip is tip_index of the held write.
+	tip     uint64
+	armed   atomic.Bool
+	held    chan struct{}
+	release chan struct{}
+	once    sync.Once
 }
 
 func (s *relayLogState) Write(p []byte) (int, error) {
@@ -610,20 +628,55 @@ func newRelayLog() relayLog {
 	}
 }
 
+func (l relayLog) Enabled(ctx context.Context, level slog.Level) bool {
+	return l.Handler.Enabled(ctx, level) || l.state.armed.Load()
+}
+
 func (l relayLog) Handle(ctx context.Context, record slog.Record) error {
-	l.state.mu.Lock()
-	l.state.messages = append(l.state.messages, record.Message)
-	l.state.mu.Unlock()
-	err := l.Handler.Handle(ctx, record)
-	switch {
-	case record.Message == promotionStartLog &&
-		l.state.armed.CompareAndSwap(true, false):
+	if record.Message == promotionHoldLog &&
+		l.state.armed.CompareAndSwap(true, false) {
+		l.state.mu.Lock()
+		l.state.messages = append(l.state.messages, record.Message)
+		l.state.tip = recordUint(record, "tip_index")
+		l.state.mu.Unlock()
 		close(l.state.held)
 		<-l.state.release
-	case record.Message == promotionWaitLog:
+		return nil
+	}
+	if !l.Handler.Enabled(ctx, record.Level) {
+		return nil
+	}
+	l.state.mu.Lock()
+	l.state.messages = append(l.state.messages, record.Message)
+	if record.Message == promotionStartLog {
+		l.state.pending = append(
+			l.state.pending,
+			recordUint(record, "blocks_pending"),
+		)
+	}
+	l.state.mu.Unlock()
+	err := l.Handler.Handle(ctx, record)
+	if record.Message == promotionWaitLog {
 		l.releasePromotion()
 	}
 	return err
+}
+
+func recordUint(record slog.Record, key string) uint64 {
+	var v uint64
+	record.Attrs(func(attr slog.Attr) bool {
+		if attr.Key != key {
+			return true
+		}
+		switch attr.Value.Kind() {
+		case slog.KindUint64:
+			v = attr.Value.Uint64()
+		case slog.KindInt64:
+			v = uint64(max(attr.Value.Int64(), 0))
+		}
+		return false
+	})
+	return v
 }
 
 func (l relayLog) WithAttrs(attrs []slog.Attr) slog.Handler {
@@ -645,6 +698,27 @@ func (l relayLog) holdPromotion() <-chan struct{} {
 
 func (l relayLog) releasePromotion() {
 	l.state.once.Do(func() { close(l.state.release) })
+}
+
+func (l relayLog) heldTip() uint64 {
+	l.state.mu.Lock()
+	defer l.state.mu.Unlock()
+	return l.state.tip
+}
+
+// requirePending waits for count promotionStartLog records and returns their
+// blocks_pending values.
+func (l relayLog) requirePending(t *testing.T, count int) []uint64 {
+	t.Helper()
+	var pending []uint64
+	require.Eventually(t, func() bool {
+		l.state.mu.Lock()
+		defer l.state.mu.Unlock()
+		pending = slices.Clone(l.state.pending)
+		return len(pending) >= count
+	}, relayWait, 10*time.Millisecond, "%d promotion steps", count)
+	require.Len(t, pending, count)
+	return pending
 }
 
 func (l relayLog) saw(message string) bool {
