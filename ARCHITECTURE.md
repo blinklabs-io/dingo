@@ -499,6 +499,17 @@ node-to-node version carrying the mini-protocols and the ledger or that peer's
 headers have reached Dijkstra. Musashi, the leios run mode and a Dijkstra start
 era skip that wait. Forging endorser blocks stays an explicit opt-in.
 
+Dijkstra header encoding is selected before KES signing, independently of
+that forging opt-in. Native Node 12 chains require a twelve-field header body
+even without Leios content: the certificate flag is false and the announcement
+is null. The exact historical DijkstraNet genesis identities retain Node 11's
+ten-field Praos body through the canonical configuration policy; Musashi keeps
+its twelve-field body. Relaying and storage preserve the original signed bytes.
+This header profile does not select node-to-node handshake compatibility:
+legacy Node 11 DijkstraNet also requires a five-field version-16 proposal,
+whereas native Node 12 requires four. A codec repair validated on Preview
+therefore does not establish compatibility with the historical network.
+
 Announcements, body retrieval, validation, committee voting and certificate
 formation are separate stages. Only an authenticated, validated certified
 closure may contribute ledger effects. Pending work and rollback handling
