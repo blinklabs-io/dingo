@@ -16961,6 +16961,10 @@ func (ls *LedgerState) withReusableResolvingTxValidationSession(
 			)
 		}
 		validationIndex := 0
+		basis := &leiosBasisView{
+			ls: ls, txn: txn, slot: snapshot.tipPoint.Slot,
+		}
+		defer basis.close()
 		validate := func(
 			tx ledger.Transaction,
 			consumedUtxos map[utxoref.Key]struct{},
@@ -16968,9 +16972,9 @@ func (ls *LedgerState) withReusableResolvingTxValidationSession(
 			accounts *utxoref.StateOverlay,
 		) error {
 			if leiosClosureSemantics {
-				if err := ls.loadLeiosSpentInputs(
-					ctx,
+				if err := ls.loadLeiosBasisInputs(
 					txn,
+					basis,
 					tx,
 					consumedUtxos,
 					createdUtxos,

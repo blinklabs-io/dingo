@@ -26,6 +26,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
+	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/internal/safedecode"
 	"github.com/blinklabs-io/dingo/ledger/forging"
@@ -738,6 +739,93 @@ func (ls *LedgerState) loadLeiosSpentInputs(
 	created map[utxoref.Key]lcommon.Utxo,
 ) error {
 	return ls.loadLeiosInputs(ctx, txn, tx.Consumed(), consumed, created)
+}
+
+// leiosBasisView lazily opens one historical UTxO view for a validation
+// session. A view replays every change after its slot, so the session shares
+// it across transactions rather than opening one per transaction.
+type leiosBasisView struct {
+	ls   *LedgerState
+	txn  ledgerdb.Txn
+	slot uint64
+	view UtxoSetView
+	done bool
+}
+
+// get returns the view, opening it on first use. It returns nil when the slot
+// has no point to view.
+func (b *leiosBasisView) get() (UtxoSetView, error) {
+	if b.done {
+		return b.view, nil
+	}
+	view, err := b.ls.utxoSetViewAt(
+		b.ls.readSet(b.txn), QueryPoint{Slot: b.slot},
+	)
+	if err != nil {
+		return nil, fmt.Errorf("open UTxO set at slot %d: %w", b.slot, err)
+	}
+	b.view, b.done = view, true
+	return view, nil
+}
+
+func (b *leiosBasisView) close() {
+	if b.view != nil {
+		b.view.Close()
+		b.view = nil
+	}
+}
+
+// loadLeiosBasisInputs adds to created each input of tx that the live UTxO set
+// no longer holds but did as of basis.slot, the slot of the block tx's
+// endorser block is validated on. Only a later block can have consumed such an
+// input, as a certified closure committed ahead of the ledger tip does. An
+// input consumed at or before that slot stays unresolved, so validation rejects
+// tx.
+func (ls *LedgerState) loadLeiosBasisInputs(
+	txn ledgerdb.Txn,
+	basis *leiosBasisView,
+	tx lcommon.Transaction,
+	consumed map[utxoref.Key]struct{},
+	created map[utxoref.Key]lcommon.Utxo,
+) error {
+	for _, input := range tx.Consumed() {
+		key := utxoref.ForInput(input)
+		if _, ok := consumed[key]; ok {
+			continue
+		}
+		if _, ok := created[key]; ok {
+			continue
+		}
+		txID := input.Id().Bytes()
+		_, err := ls.utxoByRefForValidation(txID, input.Index(), txn)
+		if err == nil {
+			continue
+		}
+		if !errors.Is(err, database.ErrUtxoNotFound) {
+			return err
+		}
+		view, err := basis.get()
+		if err != nil {
+			return err
+		}
+		// The origin has no point to view, and nothing precedes it.
+		if view == nil {
+			return nil
+		}
+		outputCbor, live, err := view.Get(txID, input.Index())
+		if err != nil {
+			return fmt.Errorf("read input at slot %d: %w", basis.slot, err)
+		}
+		if !live {
+			continue
+		}
+		output, err := (&models.Utxo{Cbor: outputCbor}).Decode()
+		if err != nil {
+			return fmt.Errorf("decode input state: %w", err)
+		}
+		created[key] = lcommon.Utxo{Id: input, Output: output}
+	}
+	return nil
 }
 
 // loadLeiosInputs adds to created the stored state of each input that neither
