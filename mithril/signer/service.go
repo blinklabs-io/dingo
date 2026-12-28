@@ -16,12 +16,16 @@ package signer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 
 	dingo "github.com/blinklabs-io/dingo"
+	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/internal/config"
+	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/mithril"
+	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
 
 // Service runs the Mithril signer for the node's lifetime. It is a
@@ -97,6 +101,11 @@ func serviceWithProgress(
 			PoolStakes:   env.PoolStakes,
 			Logger:       env.Logger,
 			PromRegistry: env.PromRegistry,
+
+			ImmutableDir:      env.ImmutableDir,
+			StakeDistribution: stakeDistribution(env.StakeDistribution),
+			ChainTip:          env.ChainTip,
+			TransactionsRoot:  transactionsRoot(env.Database),
 		}, progress)
 		if err != nil {
 			return nil, fmt.Errorf("mithril signer: %w", err)
@@ -121,6 +130,31 @@ func serviceWithProgress(
 			cancel()
 			wg.Wait()
 		}, nil
+	}
+}
+
+// transactionRangesPerRound bounds the block ranges one round indexes.
+const transactionRangesPerRound = 10_000
+
+func stakeDistribution(
+	read func(uint64) (map[lcommon.PoolKeyHash]uint64, error),
+) func(uint64) (map[lcommon.PoolKeyHash]uint64, error) {
+	return func(epoch uint64) (map[lcommon.PoolKeyHash]uint64, error) {
+		stakes, err := read(epoch)
+		if errors.Is(err, ledger.ErrLeaderStakeSnapshotUnavailable) {
+			err = fmt.Errorf("%w: %w", mithril.ErrSignedDataUnavailable, err)
+		}
+		return stakes, err
+	}
+}
+
+func transactionsRoot(
+	db *database.Database,
+) func(context.Context, uint64) (string, error) {
+	return func(ctx context.Context, latestBlock uint64) (string, error) {
+		return mithril.TransactionsRoot(
+			ctx, db, latestBlock, transactionRangesPerRound,
+		)
 	}
 }
 

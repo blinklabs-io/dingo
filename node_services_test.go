@@ -22,7 +22,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
+	dbtest "github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/stretchr/testify/assert"
@@ -266,4 +268,24 @@ func TestLedgerPoolStakesReadsTheEpochsElectingDistribution(t *testing.T) {
 	// A pool with no stake in it is an error, not a zero.
 	_, err = stakes(13, []lcommon.PoolKeyHash{poolA, missing})
 	require.ErrorContains(t, err, "no distribution elects epoch 13")
+}
+
+// Only a database holding a local ImmutableDB of the whole chain offers its
+// directory to services.
+func TestLocalImmutableDir(t *testing.T) {
+	t.Parallel()
+	db, err := dbtest.NewDatabase(t, &database.Config{
+		DataDir: t.TempDir(),
+		Immutable: database.ImmutableConfig{
+			Enabled: true, ChunkSlots: 21600,
+		},
+	})
+	require.NoError(t, err)
+	node := &Node{}
+	dir, ok := node.localImmutableDir(db)()
+	require.True(t, ok)
+	assert.Equal(t, db.ImmutableDir(), dir)
+	node.config.historyExpiry.Enabled = true
+	_, ok = node.localImmutableDir(db)()
+	assert.False(t, ok, "history expiry keeps no ImmutableDB")
 }

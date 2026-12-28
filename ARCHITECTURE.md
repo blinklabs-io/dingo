@@ -469,9 +469,18 @@ shared KES state. A remote KES agent moves signing authority behind an
 explicit signing interface without moving block validation out of the node.
 
 A pool's Mithril signer registers an STM key bound to the pool by its KES key
-and signs each epoch's Mithril stake distribution for an aggregator that
-serves the reference Mithril aggregator API; Dingo's own aggregator does not.
-The message it signs commits to the next epoch's signer set, so the signer
+and signs for an aggregator that serves the reference Mithril aggregator API;
+Dingo's own aggregator does not. It signs each epoch's Mithril stake
+distribution and, when the protocol configuration of the previous epoch enables
+them and the node's tip is in the aggregator's epoch, the Cardano stake
+distribution (the mark snapshot that elects the next epoch's leaders), the
+Cardano database (the digests of the completed local ImmutableDB chunks) and
+the Cardano transactions (a Merkle root over per-range transaction roots, kept
+in the block store; see DATABASE.md). A node without the data a root covers skips that
+type, and reading a long chain for the first time is spread over rounds, so the
+other signatures are not delayed. The signer does not sign
+CardanoBlocksTransactions.
+Every message commits to the next epoch's signer set, so the signer
 does not take that set from the aggregator on trust: each signer's key must
 carry its pool's operational certificate and KES signature and a valid proof
 of possession, and each stake must equal the leader-election stake the node's

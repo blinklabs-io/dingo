@@ -8612,6 +8612,27 @@ logical blob backup does not contain them and the blob store's `Reset` does
 not delete them. Only the ImmutableDB provider reads, writes, lists and
 deletes them, through `blob.ImmutableObjects`.
 
+### Mithril block ranges
+
+The Mithril signer keeps one key per complete range of 15 block numbers, `mr` +
+the range's first block number (8 bytes big-endian). The value is the 32-byte
+hash of the range's last block followed by the Merkle root of the range's
+transaction hashes: 32 bytes, or the 64-byte hex hash when the range holds one
+transaction, whose leaf is its own root. A range without transactions has only
+the hash.
+The keys are derived from the stored blocks. The signer writes them when it
+computes a Cardano transactions root, at most 10,000 ranges per round, so the
+first round on an existing database backfills from block 0. Before using them
+it compares the highest key's hash with the chain's and deletes keys until one
+matches, which discards the ranges a rollback, truncate or restore removed.
+Every block it reads for new ranges must name the block before it, the first
+naming the last block of the range they follow, so the keys never hold ranges
+of two chains, even on a blob store whose transactions read live data; a chain
+that changes during the read leaves the ranges to the next round.
+Block application and rollback do not write them. A node whose block bodies
+have expired cannot index the expired ranges and does not sign Cardano
+transactions.
+
 ### Sync and Leios value placement
 
 Mithril sync (run mode `sync`) uses a 1 KiB Badger value threshold by default
