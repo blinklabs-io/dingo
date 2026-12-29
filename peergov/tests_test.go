@@ -1597,3 +1597,62 @@ func TestResolveDialAddress_UnusableResolutionFallsBack(t *testing.T) {
 	}
 
 }
+
+// A discovered peer whose address another peer already reaches over a live
+// connection fails its dial because of that connection, not because it is
+// unreachable. Dropping the duplicate record must not deny the address, which
+// would withhold the live connection from chain selection.
+func TestCreateOutboundConnection_DuplicateOfLiveConnectionIsNotDenied(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	pg := newReconnectGateTestGovernor(t, 0)
+	target := setupReconnectGateTest(pg, PeerSourceP2PGossip, false, false)
+	live := &Peer{
+		Address:           "relay.example:3001",
+		NormalizedAddress: "relay.example:3001",
+		Source:            PeerSourceTopologyPublicRoot,
+		State:             PeerStateHot,
+		EverConnected:     true,
+		Connection: &PeerConnection{
+			IsClient: true,
+			Id: gouroboros_connection.ConnectionId{
+				LocalAddr: &net.TCPAddr{
+					IP:   net.ParseIP("127.0.0.1"),
+					Port: 3001,
+				},
+				RemoteAddr: &net.TCPAddr{
+					IP:   net.ParseIP("127.0.0.1"),
+					Port: 1,
+				},
+			},
+		},
+	}
+	pg.mu.Lock()
+	pg.peers = append(pg.peers, live)
+	pg.mu.Unlock()
+
+	go pg.createOutboundConnection(target, false)
+
+	require.Eventually(
+		t,
+		func() bool {
+			pg.mu.Lock()
+			defer pg.mu.Unlock()
+			return !peersContainAddress(pg.peers, deadDialAddress)
+		},
+		5*time.Second,
+		10*time.Millisecond,
+		"duplicate discovered peer must be dropped after a failed dial",
+	)
+	pg.mu.Lock()
+	defer pg.mu.Unlock()
+	_, denied := pg.denyList[deadDialAddress]
+	require.False(t, denied, "address of a live connection was denied")
+	require.False(
+		t,
+		pg.isPeerDeniedLocked(live),
+		"live connection to the same address is withheld",
+	)
+}

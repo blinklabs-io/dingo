@@ -767,9 +767,15 @@ func (p *PeerGovernor) createOutboundConnection(
 		//     emergency-redialed rather than dropped (avoids self-stranding,
 		//     matching redialCandidatesLocked's emergency budget).
 		if p.shouldDropNeverConnectedPeerAfterDialFailureLocked(currentPeer) {
-			p.denyList[peerNormalizedAddress] = time.Now().Add(
-				p.config.DenyDuration,
-			)
+			// Another record already reaching this address over a live
+			// connection makes the dial fail on that connection, which says
+			// nothing about the address. Denying it would also withhold the
+			// live connection from chain selection.
+			if !p.liveConnectionReachesLocked(peerIdx, currentPeer) {
+				p.denyList[peerNormalizedAddress] = time.Now().Add(
+					p.config.DenyDuration,
+				)
+			}
 			p.peers = append(p.peers[:peerIdx], p.peers[peerIdx+1:]...)
 			p.updatePeerMetrics()
 			p.mu.Unlock()
@@ -865,6 +871,20 @@ func (p *PeerGovernor) shouldDropNeverConnectedPeerAfterDialFailureLocked(
 		return false
 	}
 	return p.countEligibleUpstreamsLocked() > 0
+}
+
+// liveConnectionReachesLocked reports whether a peer record other than the one
+// at peerIdx holds a live connection to peer's address. Must be called with
+// p.mu held.
+func (p *PeerGovernor) liveConnectionReachesLocked(
+	peerIdx int,
+	peer *Peer,
+) bool {
+	idx := p.peerIndexByConnectionRemoteAddressLocked(
+		peer.NormalizedAddress,
+		p.normalizeAddress(peer.Address),
+	)
+	return idx != -1 && idx != peerIdx
 }
 
 // closeRejectedInbound closes the registered connection of an inbound peer
