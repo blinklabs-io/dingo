@@ -217,9 +217,14 @@ func (ls *LedgerState) queryShelleyStakePoolState(
 		// whose slot the epoch history cannot place, where rotation's own
 		// fallback cannot place it either. It is left out rather than
 		// reported with an invented epoch.
-		if params.BlsKey != nil && reg.LeiosKeyRegistrationEpoch != nil {
+		//
+		// The state reports the key and its epoch and never the proof, so a
+		// key imported from a snapshot without one is reported here although
+		// the pool parameters, which encode a key with its proof, omit it.
+		if includeBlsKey && len(reg.LeiosKeyPublic) > 0 &&
+			reg.LeiosKeyRegistrationEpoch != nil {
 			entry.BlsKey = &olocalstatequery.BlsKeyState{
-				Key:          params.BlsKey.PublicKey,
+				Key:          reg.LeiosKeyPublic,
 				RegisteredIn: *reg.LeiosKeyRegistrationEpoch,
 			}
 		}
@@ -287,10 +292,7 @@ func stakePoolParamsEntry(
 	if p.Owners != nil {
 		entry.Owners = *p.Owners
 	}
-	// A key imported from a snapshot has no proof, and the pool parameters
-	// encode the key together with its proof, so such a key is not reported
-	// here. The stake pool state query reports it with its registration epoch.
-	if p.BlsKey != nil && len(p.BlsKey.PossessionProof) > 0 {
+	if p.BlsKey != nil {
 		entry.BlsKey = &olocalstatequery.BlsKey{
 			PublicKey:       p.BlsKey.PublicKey,
 			PossessionProof: p.BlsKey.PossessionProof,

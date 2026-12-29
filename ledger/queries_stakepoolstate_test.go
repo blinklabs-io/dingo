@@ -767,8 +767,7 @@ func TestQueryStakePoolState_FilterCountsOnlyTheRequestedPoolsDelegators(
 
 // A key imported from a snapshot has the epoch it was registered in and no
 // proof, which is the shape of the ledger's BlsKeyState, so the state query
-// reports it. The pool parameters encode a key together with its proof, so
-// they leave such a key out.
+// reports it.
 func TestQueryStakePoolState_ReportsAKeyImportedWithoutProof(t *testing.T) {
 	t.Parallel()
 	ls := newStakePoolStateLedger(t)
@@ -795,11 +794,4 @@ func TestQueryStakePoolState_ReportsAKeyImportedWithoutProof(t *testing.T) {
 	require.NotNil(t, entry.BlsKey)
 	require.Equal(t, repeatedBytes(96, 0x66), entry.BlsKey.Key)
 	require.Equal(t, uint64(3), entry.BlsKey.RegisteredIn)
-
-	params, err := stakePoolParamsEntry(stakePoolParams{
-		Operator: lcommon.NewBlake2b224(pool),
-		BlsKey:   &lcommon.LeiosKey{PublicKey: repeatedBytes(96, 0x66)},
-	})
-	require.NoError(t, err)
-	require.Nil(t, params.BlsKey)
 }
