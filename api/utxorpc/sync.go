@@ -131,7 +131,13 @@ func (s *syncServiceServer) FetchBlock(
 		}
 		// The primary chain holds blocks before the ledger applies them,
 		// and keeps one the ledger rejected; cardano-node holds neither.
-		if point.Slot > applied.Point.Slot {
+		// The block store also keeps blocks the chain rolled back, so the
+		// point must be on the primary chain as well.
+		onChain, err := s.utxorpc.onPrimaryChain(point)
+		if err != nil {
+			return nil, s.utxorpc.historyExpiredError(err)
+		}
+		if !onChain || point.Slot > applied.Point.Slot {
 			return nil, connect.NewError(
 				connect.CodeNotFound,
 				fmt.Errorf("block not found at slot %d", point.Slot),
@@ -601,6 +607,16 @@ func (u *Utxorpc) awaitApplied(
 		case <-ticker.C:
 		}
 	}
+}
+
+// onPrimaryChain reports whether point is on the primary chain, from
+// retained metadata, so it answers for a block whose body has expired.
+func (u *Utxorpc) onPrimaryChain(point ocommon.Point) (bool, error) {
+	_, err := u.config.LedgerState.BlockNumberAtPoint(point)
+	if errors.Is(err, models.ErrBlockNotFound) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // appliedAt reports whether the ledger, at applied tip tip, has applied the

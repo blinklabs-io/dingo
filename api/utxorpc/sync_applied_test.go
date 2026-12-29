@@ -302,3 +302,96 @@ func TestConnect_FollowTipRollbackOfHeldBlockSendsNothing(t *testing.T) {
 		"the stream goes on with an apply, not a reset or an undo",
 	)
 }
+
+// FetchBlock answers NOT_FOUND for a block the chain rolled back, even one
+// below the applied tip whose body is still stored.
+func TestConnect_FetchBlockRolledBackBlockIsNotFound(t *testing.T) {
+	t.Parallel()
+	h, blocks, _ := laggingHarness(t, followTipReplayBlocks-1)
+	require.NoError(t, h.LS.Chain().Rollback(t.Context(), ocommon.NewPoint(
+		blocks[3].Slot, blocks[3].Hash,
+	)))
+	client := syncconnect.NewSyncServiceClient(
+		h.Client, h.Server.URL, connect.WithGRPC(),
+	)
+	_, err := client.FetchBlock(t.Context(), connect.NewRequest(
+		&sync.FetchBlockRequest{
+			Ref: []*sync.BlockRef{{Slot: blocks[5].Slot, Hash: blocks[5].Hash}},
+		},
+	))
+	require.Equal(t, connect.CodeNotFound, connect.CodeOf(err))
+}
+
+// A WatchTx intersect the ledger has not applied is not on its chain.
+func TestConnect_WatchTxIntersectAboveAppliedTipIsNotFound(t *testing.T) {
+	t.Parallel()
+	h, blocks, _ := laggingHarness(t, 3)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	client := watchconnect.NewWatchServiceClient(
+		h.Client, h.Server.URL, connect.WithGRPC(),
+	)
+	stream, err := client.WatchTx(ctx, connect.NewRequest(
+		&watch.WatchTxRequest{
+			Intersect: []*watch.BlockRef{{
+				Slot: blocks[4].Slot, Hash: blocks[4].Hash,
+			}},
+		},
+	))
+	require.NoError(t, err)
+	require.False(t, stream.Receive())
+	require.Equal(t, connect.CodeNotFound, connect.CodeOf(stream.Err()))
+}
+
+// A rollback that removes only the block WatchTx holds for the ledger undoes
+// nothing the client was sent, so the stream sends nothing for it and goes on
+// with the block that replaces it once the ledger applies that.
+func TestConnect_WatchTxRollbackOfHeldBlockSendsNothing(t *testing.T) {
+	t.Parallel()
+	const applied = 3
+	h, blocks, lagging := laggingHarness(t, applied)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	client := watchconnect.NewWatchServiceClient(
+		h.Client, h.Server.URL, connect.WithGRPC(),
+	)
+	stream, err := client.WatchTx(ctx, connect.NewRequest(&watch.WatchTxRequest{
+		Intersect: []*watch.BlockRef{
+			{Slot: blocks[0].Slot, Hash: blocks[0].Hash},
+		},
+	}))
+	require.NoError(t, err)
+	msgs := make(chan *watch.WatchTxResponse, 4*len(blocks))
+	go func() {
+		defer close(msgs)
+		for stream.Receive() {
+			msgs <- stream.Msg()
+		}
+	}()
+	for i := 1; i <= applied; i++ {
+		msg := testutil.RequireReceive(t, msgs, testutil.AsyncWait,
+			fmt.Sprintf("block %d", i))
+		require.Equal(t, blocks[i].Slot,
+			msg.GetApply().GetBlock().GetCardano().GetHeader().GetSlot())
+	}
+	testutil.RequireNoReceive(t, msgs, 200*time.Millisecond,
+		"the held block must not be watched")
+
+	require.NoError(t, h.LS.Chain().Rollback(t.Context(), ocommon.NewPoint(
+		blocks[applied].Slot, blocks[applied].Hash,
+	)))
+	testutil.RequireNoReceive(t, msgs, 200*time.Millisecond,
+		"a rollback of only the held block undoes nothing the client has")
+
+	next := blocks[applied+1]
+	decoded, err := gledger.NewBlockFromCbor(next.Type, next.Cbor)
+	require.NoError(t, err)
+	require.NoError(t, h.LS.Chain().AddBlock(t.Context(), decoded, nil))
+	lagging.setTip(tipOf(next))
+	msg := testutil.RequireReceive(t, msgs, testutil.AsyncWait,
+		"the replacing block")
+	require.NotNil(t, msg)
+	require.Equal(t, next.Slot,
+		msg.GetApply().GetBlock().GetCardano().GetHeader().GetSlot(),
+		"the stream goes on with an apply, not an undo")
+}

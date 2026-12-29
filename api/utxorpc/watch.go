@@ -520,7 +520,6 @@ func (s *watchServiceServer) WatchTx(
 	// blocks it falls behind on are charged but never need a replay slot.
 	caughtUp := false
 	cursorHash := append([]byte(nil), point.Hash...)
-	cursorSlot := point.Slot
 
 	for {
 		next, err := chainIter.Next(true)
@@ -552,8 +551,6 @@ func (s *watchServiceServer) WatchTx(
 			if !ok {
 				continue
 			}
-		} else if rollbackUndoesNothingSent(next.Point, cursorSlot, cursorHash) {
-			continue
 		}
 		var msgs []*watch.WatchTxResponse
 		if next.Rollback {
@@ -585,7 +582,6 @@ func (s *watchServiceServer) WatchTx(
 				msgs = append(msgs, fetchedMsgs...)
 			}
 			cursorHash = append([]byte(nil), next.Point.Hash...)
-			cursorSlot = next.Point.Slot
 			s.utxorpc.config.Logger.Debug(
 				"WatchTx processed rollback",
 				"slot", next.Point.Slot,
@@ -641,7 +637,6 @@ func (s *watchServiceServer) WatchTx(
 				appliedTxs: appliedTxs,
 			})
 			cursorHash = append([]byte(nil), next.Block.Hash...)
-			cursorSlot = next.Block.Slot
 		}
 		for _, resp := range msgs {
 			// An undo can carry the transaction its apply already masked;

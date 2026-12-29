@@ -54,6 +54,10 @@ func (s *blockLookupStub) SettledTip(
 	return ochainsync.Tip{Point: ocommon.NewPoint(1_000, make([]byte, 32))}, nil
 }
 
+func (s *blockLookupStub) BlockNumberAtPoint(ocommon.Point) (uint64, error) {
+	return 1, nil
+}
+
 // fetchBlockWith runs one FetchBlock for a single block ref against a server
 // whose only bulk slot is the one that request takes, and returns the server
 // so the caller can check the slot afterwards.

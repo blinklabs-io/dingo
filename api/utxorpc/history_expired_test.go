@@ -74,6 +74,12 @@ func (l *expiredHistoryLedger) SettledTip(
 	return l.Tip(), nil
 }
 
+// BlockNumberAtPoint reads retained metadata, which outlives an expired
+// body, so every point is on the chain.
+func (l *expiredHistoryLedger) BlockNumberAtPoint(ocommon.Point) (uint64, error) {
+	return 1, nil
+}
+
 func (l *expiredHistoryLedger) GetBlock(
 	ocommon.Point,
 ) (models.Block, error) {
