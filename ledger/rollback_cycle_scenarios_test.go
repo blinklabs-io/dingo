@@ -706,7 +706,7 @@ func TestLedgerRollbackDiscardsUndeliveredRatification(t *testing.T) {
 	writer := holdRatificationWrite(t, s.ls)
 	_, _ = s.commitRollover(t, epoch, pparams, func(*LedgerState) {})
 	staleJob := writer.wait(t, s.ls, epoch.EpochId+1)
-	writer.failAndWait(s.ls)
+	writer.failAndWait(t, s.ls)
 	c.setTip(t, next)
 	rec, err := loadPendingRatification(s.ls.ledgerDB(), nil)
 	require.NoError(t, err)

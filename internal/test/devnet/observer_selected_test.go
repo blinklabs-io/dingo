@@ -79,7 +79,7 @@ func TestSelectedChainObserverRetainsEveryNtCBlockAndItsOriginalCBOR(
 			ouroboros.WithNetworkMagic(42),
 			ouroboros.WithNodeToNode(false),
 			ouroboros.WithServer(true),
-			ouroboros.WithChainSyncConfig(chainsync.NewConfig(
+			ouroboros.WithChainSyncConfig(mustChainSyncConfig(t,
 				chainsync.WithFindIntersectFunc(
 					func(_ chainsync.CallbackContext, _ []pcommon.Point) (pcommon.Point, chainsync.Tip, error) {
 						return pcommon.NewPointOrigin(), tip, nil
@@ -183,4 +183,14 @@ func TestSelectedChainObserverWithoutMembersIsReady(t *testing.T) {
 	headers := StartObservers(ctx, nil, 42, nil)
 	defer headers.Stop()
 	require.ErrorContains(t, headers.AwaitSelectedReady(ctx), "NtC mode")
+}
+
+func mustChainSyncConfig(
+	t *testing.T,
+	options ...chainsync.ChainSyncOptionFunc,
+) chainsync.Config {
+	t.Helper()
+	config, err := chainsync.NewConfig(options...)
+	require.NoError(t, err)
+	return config
 }

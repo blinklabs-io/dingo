@@ -437,7 +437,7 @@ func (o *Ouroboros) fetchEndorserBlockWithCandidates(
 			counted[connId] = true
 		}
 		if conn == nil || conn.LeiosFetch() == nil ||
-			conn.LeiosFetch().Client == nil {
+			conn.LeiosFetch().Client == nil || !o.leiosPeerSpeaks(conn) {
 			continue
 		}
 		usableConnection = true

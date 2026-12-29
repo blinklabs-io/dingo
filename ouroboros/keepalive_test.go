@@ -61,40 +61,6 @@ func TestKeepaliveClientResponsePublishesPeerActivity(t *testing.T) {
 	}
 }
 
-// keepaliveTimeoutFor builds an Ouroboros with the given KeepAliveTimeout and
-// returns the pong-wait Timeout that its keepaliveConnOpts produce, resolved
-// through gouroboros' NewConfig (which starts from the 10s default).
-func keepaliveTimeoutFor(cfgTimeout time.Duration) time.Duration {
-	o := newOuroboros(OuroborosConfig{KeepAliveTimeout: cfgTimeout})
-	return okeepalive.NewConfig(o.keepaliveConnOpts()...).Timeout
-}
-
-func TestKeepaliveConnOptsTimeout(t *testing.T) {
-	t.Parallel()
-
-	// Unset: gouroboros default (10s) is left in place.
-	assert.Equal(
-		t,
-		time.Duration(okeepalive.DefaultKeepAliveTimeout)*time.Second,
-		keepaliveTimeoutFor(0),
-	)
-	// Set below the spec maximum: applied verbatim.
-	belowServerTimeout := okeepalive.ServerTimeout / 2
-	assert.Equal(t, belowServerTimeout, keepaliveTimeoutFor(belowServerTimeout))
-	// The Musashi value (spec maximum) is applied.
-	assert.Equal(
-		t,
-		okeepalive.ServerTimeout,
-		keepaliveTimeoutFor(okeepalive.ServerTimeout),
-	)
-	// Above the spec maximum: clamped down to it.
-	assert.Equal(
-		t,
-		okeepalive.ServerTimeout,
-		keepaliveTimeoutFor(okeepalive.ServerTimeout+30*time.Second),
-	)
-}
-
 // TestClassifyKeepaliveTimeoutClose pins which close reasons count as a
 // keep-alive pong timeout: only the client's Server-state transition timeout,
 // bare or wrapped. Another protocol's timeout and the server's ping-wait
@@ -400,4 +366,17 @@ func TestRecordServedActivityReportsAgainAfterInterval(t *testing.T) {
 		require.Equal(t, time.Now(), servedActivityAt(t, o, connId),
 			"the throttle must re-arm once the interval has passed")
 	})
+}
+
+// A peer has the whole spec Server-state time limit to answer a keep-alive on
+// every network, not only on Musashi.
+func TestKeepaliveConnOptsUsesServerTimeoutOnMainnet(t *testing.T) {
+	t.Parallel()
+
+	o := newOuroboros(OuroborosConfig{NetworkMagic: 764824073})
+	assert.Equal(
+		t,
+		okeepalive.ServerTimeout,
+		okeepalive.NewConfig(o.keepaliveConnOpts()...).Timeout,
+	)
 }

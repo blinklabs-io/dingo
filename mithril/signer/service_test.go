@@ -17,6 +17,7 @@ package signer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -29,6 +30,8 @@ import (
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/internal/config"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
+	"github.com/blinklabs-io/dingo/ledger"
+	"github.com/blinklabs-io/dingo/mithril"
 	hostplugin "github.com/blinklabs-io/dingo/plugin"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/prometheus/client_golang/prometheus"
@@ -219,6 +222,33 @@ func TestSignerEndpoint(t *testing.T) {
 		err,
 		"mithril.signer.aggregatorEndpoint is required",
 	)
+}
+
+// A ledger that cannot answer for the epoch yet leaves the Cardano stake
+// distribution for a later round instead of failing this one; any other error
+// still fails it.
+func TestStakeDistributionReportsAnUnavailableSnapshotAsMissingData(
+	t *testing.T,
+) {
+	t.Parallel()
+	failWith := func(
+		err error,
+	) func(uint64) (map[lcommon.PoolKeyHash]uint64, error) {
+		return func(uint64) (map[lcommon.PoolKeyHash]uint64, error) {
+			return nil, err
+		}
+	}
+	_, err := stakeDistribution(failWith(fmt.Errorf(
+		"%w: epoch 7 mark snapshot is empty",
+		ledger.ErrLeaderStakeSnapshotUnavailable,
+	)))(7)
+	require.ErrorIs(t, err, mithril.ErrSignedDataUnavailable)
+	require.ErrorIs(t, err, ledger.ErrLeaderStakeSnapshotUnavailable)
+
+	closed := errors.New("database closed")
+	_, err = stakeDistribution(failWith(closed))(7)
+	require.ErrorIs(t, err, closed)
+	require.NotErrorIs(t, err, mithril.ErrSignedDataUnavailable)
 }
 
 // TestNodeRunsTheSigner starts a node with the signer service enabled against

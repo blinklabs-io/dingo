@@ -63,7 +63,16 @@ func genesisDelegateNodeConfig(
 			}
 		})
 	rewriteJSON(t, filepath.Join(dir, "config.json"),
-		func(doc map[string]any) { delete(doc, "ShelleyGenesisHash") })
+		func(doc map[string]any) {
+			// The hash sits under Configuration.Protocol in the
+			// Version 5 layout the preview config uses.
+			delete(doc, "ShelleyGenesisHash")
+			if cfg, ok := doc["Configuration"].(map[string]any); ok {
+				if proto, ok := cfg["Protocol"].(map[string]any); ok {
+					delete(proto, "ShelleyGenesisHash")
+				}
+			}
+		})
 	cfg, err := cardano.NewCardanoNodeConfigFromFile(
 		filepath.Join(dir, "config.json"),
 	)

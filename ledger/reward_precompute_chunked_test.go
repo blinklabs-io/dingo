@@ -591,7 +591,6 @@ func snapshotRewardPrecomputeOutputs(
 	)
 	for _, output := range accountOutputs {
 		cp := *output
-		cp.ID = 0
 		key := strconv.Itoa(int(output.CredentialTag)) + ":" +
 			string(output.StakingKey) + ":" + string(output.PoolKeyHash) +
 			":" + output.RewardType

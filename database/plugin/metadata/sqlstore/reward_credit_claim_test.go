@@ -268,12 +268,11 @@ func TestClaimUnfoldedRewardCreditsDoesNotScanEveryUnfoldedRow(t *testing.T) {
 		})
 	}
 	require.NoError(t, store.SaveRewardAccountOutputs(outputs, nil))
-	var firstID int64
-	require.NoError(t, store.writeDB.QueryRow(
-		`SELECT MIN(id) FROM reward_account_output WHERE epoch = 1`,
-	).Scan(&firstID))
+	// Rows claim in natural-key order, and every output of epoch 1 shares a
+	// pool and credential tag, so the lowest staking key is first.
 	_, err := store.writeDB.Exec(
-		`UPDATE reward_account_output SET folded = TRUE WHERE id = ?`, firstID,
+		`UPDATE reward_account_output SET folded = TRUE
+WHERE epoch = 1 AND staking_key = ?`, bytesRepeat(0x10, 28),
 	)
 	require.NoError(t, err)
 
@@ -290,7 +289,8 @@ func TestClaimUnfoldedRewardCreditsDoesNotScanEveryUnfoldedRow(t *testing.T) {
 	require.Empty(t, third)
 	for i, output := range append(first, second...) {
 		require.Equal(t, uint64(1), output.Epoch)
-		require.Equal(t, firstID+int64(i)+1, int64(output.ID), "row order")
+		require.Equal(t, bytesRepeat(byte(0x11+i), 28), output.StakingKey,
+			"natural-key order")
 	}
 	var otherEpochFolded int
 	require.NoError(t, store.writeDB.QueryRow(
@@ -305,42 +305,22 @@ WHERE epoch = 2 AND folded`,
 	// A plan that loses the index entirely scans the table instead, which
 	// the prefix pattern above does not match.
 	tableScan := regexp.MustCompile(`(?m)^SCAN (rao|o)\b`)
-	// The id step must be answered from the index alone, seeking all four
-	// columns, and in id order without a sort; the row step must then read
-	// each claimed row by primary key.
-	idSeek := regexp.MustCompile(
-		`SEARCH o USING COVERING INDEX idx_reward_account_output_pending_round ` +
+	// A claim reads its rows from the pending-round index, seeking all four
+	// columns, in natural-key order without a sort.
+	claimSeek := regexp.MustCompile(
+		`SEARCH rao USING INDEX idx_reward_account_output_pending_round ` +
 			`\(spendable=\? AND guarded=\? AND folded=\? AND epoch=\?\)`,
 	)
-	rowSeek := regexp.MustCompile(`SEARCH rao USING INTEGER PRIMARY KEY`)
-	idFrom := regexp.MustCompile(`\bFROM reward_account_output o\b`)
-	rowFrom := regexp.MustCompile(`\bFROM reward_account_output rao\b`)
-	// The maintenance read is scoped to the folded credentials and to the
-	// unfolded, spendable, unguarded credits, so an unrelated grouped read
-	// cannot stand in for it.
-	// SQLite drives it from the unfolded epochs, so it searches the
-	// partial credential index on (credential, epoch).
-	maintenanceRead := regexp.MustCompile(
-		`(?s)FROM (unfolded_round CROSS JOIN reward_account_output\s+` +
-			`INDEXED BY idx_reward_account_output_credential_unfolded|` +
-			`reward_account_output)\s+WHERE \(credential_tag = \? AND ` +
-			`staking_key IN \(\?(,\?)*\)\) AND spendable AND NOT guarded ` +
-			`AND NOT folded(\s+AND epoch( IN \(\?(,\?)*\)| = round_epoch))?\s+` +
-			`GROUP BY credential_tag, staking_key, epoch`,
-	)
-	pendingSeek := regexp.MustCompile(
-		`idx_reward_account_output_credential_unfolded ` +
-			`\(credential_tag=\? AND staking_key=\? AND epoch=\?\)`,
-	)
-	// The pending-credit read first finds the epochs holding an unfolded
-	// credit, one seek of the pending-round index per epoch.
+	claimFrom := regexp.MustCompile(`\bFROM reward_account_output AS rao\b`)
+	// The claim's own probe finds the epochs holding an unfolded credit, one
+	// seek of the pending-round index per epoch.
 	epochProbe := regexp.MustCompile(
 		`^SELECT MIN\(epoch\) FROM reward_account_output`,
 	)
 	epochSeek := regexp.MustCompile(
 		`idx_reward_account_output_pending_round .*epoch>\?`,
 	)
-	var idStatements, rowStatements, maintenanceStatements int
+	var claimStatements int
 	for _, statement := range claimSQL {
 		if !strings.Contains(statement, "reward_account_output") ||
 			strings.HasPrefix(strings.TrimSpace(statement), "UPDATE") {
@@ -350,49 +330,28 @@ WHERE epoch = 2 AND folded`,
 		plan := queryPlan(t, store.writeDB, statement, args...)
 		require.NotRegexp(t, prefixOnly, plan, "statement: %s", statement)
 		require.NotRegexp(t, tableScan, plan, "statement: %s", statement)
-		// A claim also keeps drep_pending_credit equal: it reads the pending
-		// credits of each DRep-delegating credential it folds by their
-		// credential index. The checks above already require neither to scan
-		// the table.
+		// A claim keeps drep_pending_credit equal from the rows it claims, so
+		// no grouped read of the pending credits may appear.
 		if epochProbe.MatchString(strings.TrimSpace(statement)) {
 			require.Regexp(t, epochSeek, plan, "statement: %s", statement)
 			continue
 		}
 		if strings.Contains(statement, "GROUP BY") {
-			require.Regexp(t, maintenanceRead, statement)
-			require.Regexp(t, pendingSeek, plan, "statement: %s", statement)
-			maintenanceStatements++
-			continue
+			require.Failf(t, "claim read the pending credits", "%s", statement)
 		}
-		switch {
-		case idFrom.MatchString(statement):
-			idStatements++
-			require.Regexp(t, idSeek, plan, "statement: %s", statement)
-			require.NotContains(
-				t,
-				plan,
-				"TEMP B-TREE",
-				"statement: %s",
-				statement,
-			)
-		case rowFrom.MatchString(statement):
-			rowStatements++
-			require.Regexp(t, rowSeek, plan, "statement: %s", statement)
-		default:
-			require.Failf(t, "unexpected claim statement", "%s", statement)
-		}
+		require.Regexp(t, claimFrom, statement, "unexpected claim statement")
+		claimStatements++
+		require.Regexp(t, claimSeek, plan, "statement: %s", statement)
+		require.NotContains(t, plan, "TEMP B-TREE", "statement: %s", statement)
 	}
-	require.Equal(t, 3, idStatements, "one id selection per claim")
-	require.Equal(t, 2, rowStatements, "one row read per non-empty claim")
-	require.Positive(t, maintenanceStatements,
-		"a claim must read the credits it moves between DRep totals")
+	require.Equal(t, 3, claimStatements, "one row read per claim")
 }
 
 // Statistics taken when reward_account_output was small put a few rows behind
-// each epoch. With them SQLite searched the epoch index for every credited
-// round to keep the listed ids, which visits every credit of every round; a
-// claim by id must read its rows by primary key whatever the statistics say.
-func TestClaimByIDReadsByPrimaryKeyUnderStaleStatistics(t *testing.T) {
+// each epoch. Whatever they say, a claim of a round's next rows must come from
+// the pending-round index, not the primary key, which would pass every folded
+// row first.
+func TestRoundClaimUsesPendingIndexUnderStaleStatistics(t *testing.T) {
 	t.Parallel()
 	store := newManagementTestStore(t)
 	conn, err := store.writeDB.Conn(t.Context())
@@ -402,7 +361,7 @@ func TestClaimByIDReadsByPrimaryKeyUnderStaleStatistics(t *testing.T) {
 		"ANALYZE",
 		"DELETE FROM sqlite_stat1 WHERE tbl = 'reward_account_output'",
 		`INSERT INTO sqlite_stat1 (tbl, idx, stat) VALUES
- ('reward_account_output', 'idx_reward_account_output_epoch_pool_cred_type', '3426181 3 1 1 1 1'),
+ ('reward_account_output', 'reward_account_output', '3426181 3 1 1 1 1'),
  ('reward_account_output', 'idx_reward_account_output_credential_epoch', '3426181 12 12 3 1 1'),
  ('reward_account_output', 'idx_reward_account_output_pending_round', '3426181 12 12 12 3'),
  ('reward_account_output', 'idx_reward_account_output_captured_slot', '3426181 3')`,
@@ -411,17 +370,10 @@ func TestClaimByIDReadsByPrimaryKeyUnderStaleStatistics(t *testing.T) {
 		_, err := conn.ExecContext(t.Context(), statement)
 		require.NoError(t, err, statement)
 	}
-	ids := make([]any, 4_000)
-	for i := range ids {
-		ids[i] = int64(i + 1)
-	}
-	query := store.claimUnfoldedRewardCreditsSQL(
-		store.claimByIDFrom(), "rao.id IN ("+bindPlaceholders(len(ids))+")", 0,
-	)
-	rows, err := conn.QueryContext(
-		t.Context(),
-		"EXPLAIN QUERY PLAN "+query,
-		ids...)
+	rows, err := conn.QueryContext(t.Context(), "EXPLAIN QUERY PLAN "+
+		store.claimUnfoldedRewardCreditsSQL(
+			store.claimRoundFrom(), claimRoundWhere, 0, true,
+		), 1, 500)
 	require.NoError(t, err)
 	var plan []string
 	for rows.Next() {
@@ -433,8 +385,9 @@ func TestClaimByIDReadsByPrimaryKeyUnderStaleStatistics(t *testing.T) {
 	require.NoError(t, rows.Err())
 	require.NoError(t, rows.Close())
 	joined := strings.Join(plan, "; ")
-	require.Contains(t, joined, "SEARCH rao USING INTEGER PRIMARY KEY", joined)
-	require.NotContains(t, joined, "epoch_pool_cred_type", joined)
+	require.Contains(t, joined,
+		"SEARCH rao USING INDEX idx_reward_account_output_pending_round", joined)
+	require.NotContains(t, joined, "TEMP B-TREE", joined)
 }
 
 func TestCredentialClaimSeeksOnlyUnfoldedCreditedEpochs(t *testing.T) {
@@ -482,9 +435,9 @@ func TestCredentialClaimSeeksOnlyUnfoldedCreditedEpochs(t *testing.T) {
 	for _, execution := range recorder.executions()[mark:] {
 		if !strings.Contains(
 			execution.query,
-			"FROM reward_account_output rao",
+			"FROM reward_account_output AS rao",
 		) ||
-			!strings.Contains(execution.query, "ORDER BY rao.id") {
+			!strings.Contains(execution.query, "ORDER BY rao.epoch") {
 			continue
 		}
 		claims++
@@ -657,7 +610,7 @@ func TestCredentialClaimRollbackPreservesCommittedCredits(t *testing.T) {
 	restored, err := store.ClaimPendingRewardCreditsForCredential(0, key, nil)
 	require.NoError(t, err)
 	require.Len(t, restored, 1)
-	require.Equal(t, claimed[0].ID, restored[0].ID)
+	require.Equal(t, claimed[0], restored[0])
 	require.Equal(t, claimed[0].Amount, restored[0].Amount)
 }
 

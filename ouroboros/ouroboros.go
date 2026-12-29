@@ -30,6 +30,7 @@ import (
 	"github.com/blinklabs-io/dingo/chainsync"
 	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/event"
+	"github.com/blinklabs-io/dingo/internal/ntnprofile"
 	"github.com/blinklabs-io/dingo/internal/ratewindow"
 	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/mempool"
@@ -119,6 +120,24 @@ func blockfetchConfig(
 	return cfg
 }
 
+func chainsyncConfig(opts ...ochainsync.ChainSyncOptionFunc) ochainsync.Config {
+	cfg, err := ochainsync.NewConfig(opts...)
+	if err != nil {
+		panic(fmt.Sprintf("invalid chainsync config: %v", err))
+	}
+	return cfg
+}
+
+func leiosvotesConfig(
+	opts ...oleiosvotes.LeiosVotesOptionFunc,
+) oleiosvotes.Config {
+	cfg, err := oleiosvotes.NewConfig(opts...)
+	if err != nil {
+		panic(fmt.Sprintf("invalid leiosvotes config: %v", err))
+	}
+	return cfg
+}
+
 type Ouroboros struct {
 	// Dependencies are supplied to NewOuroboros, validated there, and never
 	// reassigned. They are unexported and exposed read-only by the accessors
@@ -138,6 +157,7 @@ type Ouroboros struct {
 	eventBus       *event.EventBus
 	mempool        mempool.Service
 	ledgerState    ProtocolLedger
+	tentative      tentativeHeaders
 	chainLedger    sdkchain.Ledger
 	chainMempool   sdkchain.Mempool
 	// lastOriginOnlyIntersectWarn throttles warnOriginOnlyIntersectRescued.
@@ -480,6 +500,10 @@ type Ouroboros struct {
 
 	// Locally-forged EB broadcast log (cursors are owned by the log).
 	leiosEBLog *leiosForgedEBLog
+	// leiosNotifyStarted holds the connections whose leios-notify client is
+	// running: a second start would fail and drop the server cursor.
+	leiosNotifyStartedMu sync.Mutex
+	leiosNotifyStarted   map[ouroboros.ConnectionId]*ouroboros.Connection
 	// leiosVoteEnqueueCount counts EnqueueLeiosPrototypeVote calls -- see
 	// LeiosVoteEnqueueCount's doc comment for why this, not a queue-depth
 	// check, is what tests must use.
@@ -591,6 +615,9 @@ type OuroborosConfig struct {
 	EventBus        *event.EventBus
 	ConnManager     *connmanager.ConnectionManager
 	IntersectPoints []ocommon.Point
+	// LegacyNodeToNodeV16 starts with the historical five-field proposal for a
+	// chain whose exact genesis identity selected that compatibility profile.
+	LegacyNodeToNodeV16 bool
 	// NetworkMagic is the Cardano network identity used by node-to-client
 	// connections. NodeToNodeNetworkMagic may separate a consensus network
 	// while preserving the standard local-client contract.
@@ -773,6 +800,11 @@ type OuroborosConfig struct {
 	ChainsyncObservePeerRollback func(chainselection.PeerRollbackEvent) bool
 	// Enable experimental Leios protocol support
 	EnableLeios bool
+	// LeiosFollowsChain holds Leios requests back until the peer negotiated a
+	// node-to-node version with the mini-protocols and the chain reached
+	// Dijkstra, by the applied ledger or a header from that peer. When false
+	// every connection with the mini-protocols starts them.
+	LeiosFollowsChain bool
 	// LeiosPersistenceRetentionSlots sets how many slots behind the highest
 	// persisted endorser block uncertified historical-serving Leios records
 	// are kept. Zero prunes an uncertified record once the immutable point of
@@ -803,7 +835,7 @@ type OuroborosConfig struct {
 	// leios-fetch in response to the peer's transactions offer
 	// (MsgBlockTxsOffer) — the relay's signal that the EB's transactions are
 	// ready. It is enabled on the Leios network (wired from
-	// enableLeiosNetworking in node.go). Fetching before that offer (e.g. right
+	// newOuroborosConfig in node.go). Fetching before that offer (e.g. right
 	// after the EB manifest) makes the IOG prototype relay reset the
 	// connection, so the fetch is gated on the txs offer rather than disabled
 	// outright. Best-effort: a fetch failure never tears down the shared
@@ -816,15 +848,6 @@ type OuroborosConfig struct {
 	// Zero disables tail-retry (fetch aborts on the first miss). Sourced from
 	// the Leios diffusion window in node.go.
 	LeiosTxFetchTailBudget time.Duration
-	// KeepAliveTimeout overrides how long the keep-alive client waits for a
-	// peer's pong before treating the connection as failed. Zero uses the
-	// gouroboros default (10s). It is raised on the Musashi prototype network
-	// (to okeepalive.ServerTimeout) so a pong delayed by the single relay's
-	// saturated shared muxer does not trigger a false-positive drop and an
-	// expensive reconnect + fork rollback; see keepaliveConnOpts. Values above
-	// that bound are clamped there. Unset (0) on other networks, so dead peers
-	// are still evicted quickly.
-	KeepAliveTimeout time.Duration
 
 	// Node dependencies, installed and validated by Wire rather than by
 	// NewOuroboros. They live here rather than in a separate type so there is
@@ -1052,9 +1075,11 @@ func newOuroboros(cfg OuroborosConfig) *Ouroboros {
 		leiosServeWaiters: make(
 			map[ouroboros.ConnectionId][]leiosServeWaiter,
 		),
-		leiosEBLog:                newLeiosForgedEBLog(),
-		leiosAnnouncements:        make(map[string]leiosAnnouncement),
-		leiosAnnouncementInFlight: make(map[string]*leiosAnnouncementValidation),
+		leiosEBLog:         newLeiosForgedEBLog(),
+		leiosAnnouncements: make(map[string]leiosAnnouncement),
+		leiosAnnouncementInFlight: make(
+			map[string]*leiosAnnouncementValidation,
+		),
 		leiosInvalidAnnouncements: ratewindow.NewFixedWindow(
 			leiosInvalidAnnouncementWindow,
 			0,
@@ -1122,6 +1147,7 @@ func newOuroboros(cfg OuroborosConfig) *Ouroboros {
 	o.subscribeLeiosAnnouncementRetries()
 	o.subscribeTracked(ledger.BlockEventType, o.signalLeiosGC)
 	o.subscribeDeferredHeaderRecovery()
+	o.subscribeLeiosActivation()
 	o.restoreLeiosVerifiedEbSlot()
 	return o
 }
@@ -1283,6 +1309,25 @@ func isTrustedNtCListener(l connmanager.ListenerConfig) bool {
 	return addr.IP.IsLoopback()
 }
 
+func (o *Ouroboros) nodeToNodeProfile() ntnprofile.NodeToNodeProfile {
+	return ntnprofile.NodeToNodeProfile{
+		NetworkMagic: o.nodeToNodeNetworkMagic(),
+		FullDuplex:   true,
+		PeerSharing:  o.config.PeerSharing,
+		LegacyV16:    o.config.LegacyNodeToNodeV16,
+	}
+}
+
+func (o *Ouroboros) legacyNodeToNodeV16Option() ouroboros.ConnectionOptionFunc {
+	return o.nodeToNodeProfile().Option()
+}
+
+func (o *Ouroboros) OutboundConnRetryOpts(
+	err error,
+) []ouroboros.ConnectionOptionFunc {
+	return o.nodeToNodeProfile().RetryOptions(err)
+}
+
 func (o *Ouroboros) ConfigureListeners(
 	ctx context.Context,
 	listeners []connmanager.ListenerConfig,
@@ -1395,6 +1440,9 @@ func (o *Ouroboros) ConfigureListeners(
 					),
 				),
 			)
+			if o.config.LegacyNodeToNodeV16 {
+				l.ConnectionOpts = append(l.ConnectionOpts, o.legacyNodeToNodeV16Option())
+			}
 			if o.config.EnableLeios {
 				l.ConnectionOpts = append(
 					l.ConnectionOpts,
@@ -1415,7 +1463,7 @@ func (o *Ouroboros) ConfigureListeners(
 						),
 					),
 					ouroboros.WithLeiosVotesConfig(
-						oleiosvotes.NewConfig(
+						leiosvotesConfig(
 							slices.Concat(
 								o.leiosvotesClientConnOpts(),
 								o.leiosvotesServerConnOpts(),
@@ -1463,6 +1511,9 @@ func (o *Ouroboros) OutboundConnOpts(
 			),
 		),
 	}
+	if o.config.LegacyNodeToNodeV16 {
+		opts = append(opts, o.legacyNodeToNodeV16Option())
+	}
 	if o.config.EnableLeios {
 		opts = append(
 			opts,
@@ -1483,7 +1534,7 @@ func (o *Ouroboros) OutboundConnOpts(
 				),
 			),
 			ouroboros.WithLeiosVotesConfig(
-				oleiosvotes.NewConfig(
+				leiosvotesConfig(
 					slices.Concat(
 						o.leiosvotesClientConnOpts(),
 						o.leiosvotesServerConnOpts(),
@@ -1516,6 +1567,7 @@ func (o *Ouroboros) HandleConnClosedEvent(evt event.Event) {
 	o.forgetServedActivity(connId)
 	o.forgetChainsyncServerSession(connId)
 	o.forgetLeiosPeerOfferStates()
+	o.forgetLeiosNotifyStarted(connId)
 	o.chainsyncReintersectMu.Lock()
 	delete(o.chainsyncCursorEpochs, connId)
 	delete(o.chainsyncLostCursorReintersects, connId)

@@ -18,8 +18,10 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"slices"
 	"time"
 
+	connhandshake "github.com/blinklabs-io/dingo/internal/handshake"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 )
 
@@ -45,56 +47,61 @@ func (c *ConnectionManager) CreateOutboundConn(
 		"establishing TCP connection to: "+address,
 		"role", "client",
 	)
-	var tmpConn net.Conn
-	var err error
-	if c.config.OutboundDialer != nil {
-		tmpConn, err = c.config.OutboundDialer(ctx, address)
-	} else {
-		tmpConn, err = dialer.DialContext(ctx, "tcp", address)
+	dial := func(ctx context.Context) (net.Conn, error) {
+		var raw net.Conn
+		var err error
+		if c.config.OutboundDialer != nil {
+			raw, err = c.config.OutboundDialer(ctx, address)
+		} else {
+			raw, err = dialer.DialContext(ctx, "tcp", address)
+		}
+		if err != nil {
+			return nil, err
+		}
+		// Source-port reuse needs RST on close so the next attempt can reuse
+		// the same four-tuple rather than waiting for TIME_WAIT.
+		if c.config.OutboundSourcePort > 0 {
+			if lingerErr := enableTCPLingerZero(raw); lingerErr != nil {
+				c.config.Logger.Warn(
+					"outbound: failed to enable SO_LINGER 0 on dialed connection",
+					"role",
+					"client",
+					"address",
+					address,
+					"error",
+					lingerErr,
+				)
+			}
+		}
+		return withSocketDeadlines(raw), nil
 	}
-	if err != nil {
-		return nil, err
-	}
-	// When source-port reuse is in use, force RST on close so the
-	// 4-tuple does not get stuck in TIME_WAIT and block a subsequent
-	// dial to the same peer with EADDRNOTAVAIL.
-	if c.config.OutboundSourcePort > 0 {
-		if lingerErr := enableTCPLingerZero(tmpConn); lingerErr != nil {
-			c.config.Logger.Warn(
-				"outbound: failed to enable SO_LINGER 0 on dialed connection",
-				"role", "client",
-				"address", address,
-				"error", lingerErr,
+	connOpts := append([]ouroboros.ConnectionOptionFunc{
+		ouroboros.WithLogger(c.config.Logger),
+	}, c.outboundConnOptList()...)
+	connOpts = append(connOpts, ouroboros.WithDelayMuxerStart(true))
+	var retryOptions func(error) []ouroboros.ConnectionOptionFunc
+	if c.config.OutboundConnRetryOpts != nil {
+		retryOptions = func(err error) []ouroboros.ConnectionOptionFunc {
+			extra := c.config.OutboundConnRetryOpts(err)
+			if len(extra) == 0 {
+				return nil
+			}
+			// Every attempt keeps protocol callbacks behind registration.
+			return append(
+				slices.Clone(extra),
+				ouroboros.WithDelayMuxerStart(true),
 			)
 		}
 	}
-	tmpConn = withSocketDeadlines(tmpConn)
-	// Build connection options
-	connOpts := make(
-		[]ouroboros.ConnectionOptionFunc,
-		0,
-		3+len(c.outboundConnOptList()),
-	)
-	connOpts = append(connOpts,
-		ouroboros.WithConnection(tmpConn),
-		ouroboros.WithLogger(c.config.Logger),
-	)
-	connOpts = append(
-		connOpts,
-		c.outboundConnOptList()...,
-	)
-	// Protocol callbacks must not run until their connection has an owner.
-	connOpts = append(connOpts, ouroboros.WithDelayMuxerStart(true))
-	// Setup Ouroboros connection
 	c.config.Logger.Debug(
-		"establishing ouroboros protocol to "+address,
-		"role", "client",
+		"establishing ouroboros protocol to "+address, "role", "client",
 	)
-	oConn, err := ouroboros.NewConnection(
-		connOpts...,
-	)
+	oConn, tmpConn, err := connhandshake.Dial(ctx, dial, connOpts, retryOptions)
 	if err != nil {
-		return nil, joinCloseErr(err, tmpConn)
+		return nil, err
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, joinCloseErr(ctxErr, OuroborosCloser{Conn: oConn})
 	}
 	c.config.Logger.Info(
 		"connected ouroboros to "+address,

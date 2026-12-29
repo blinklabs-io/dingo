@@ -108,9 +108,9 @@ func TestRewardOutputSaveReadsOnlyDRepDelegatedCredentials(t *testing.T) {
 
 // TestRewardCreditClaimReadsOnlyDRepDelegatedCredentials claims a credited
 // round's outputs for accounts of which one delegates to a DRep. Folding the
-// claimed outputs moves only that DRep's pending credit, so the claim must not
-// read DRep power state or the pending credits of the accounts without a
-// DRep.
+// claimed outputs moves only that DRep's pending credit by the claimed
+// amounts, so the claim must read neither DRep power state nor the pending
+// credits of any account.
 func TestRewardCreditClaimReadsOnlyDRepDelegatedCredentials(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -141,26 +141,14 @@ func TestRewardCreditClaimReadsOnlyDRepDelegatedCredentials(t *testing.T) {
 	claimed, err := store.ClaimUnfoldedRewardCredits(5, 10, nil)
 	require.NoError(t, err)
 	require.Len(t, claimed, 3)
-	// The delegated credential's pending read is the control: it shows the
-	// recorder sees the bound credentials of these reads at all.
-	sawDelegated := false
+	// TestRewardOutputSaveReadsOnlyDRepDelegatedCredentials is the control
+	// that the recorder sees these pending reads at all.
 	for _, exec := range recorder.executions()[start:] {
 		require.NotContains(t, exec.query, "FROM account a\nLEFT JOIN reward_live_stake",
 			"claim read DRep power state")
-		if !strings.Contains(exec.query, "SUM(CAST(amount") {
-			continue
-		}
-		for _, arg := range exec.args {
-			if b, ok := arg.([]byte); ok && strings.HasPrefix(string(b), "stake-key-") {
-				require.Equal(t, string(powerKey(1)), string(b),
-					"claim read the pending credits of an account without a DRep")
-				sawDelegated = true
-			}
-		}
+		require.NotContains(t, exec.query, "SUM(CAST(amount",
+			"claim read the pending credits")
 	}
-	require.True(t, sawDelegated,
-		"claim recorded no pending credit read of the delegated account")
-
 	var amount int64
 	require.NoError(t, store.writeDB.QueryRowContext(ctx,
 		`SELECT COALESCE(SUM(amount), 0) FROM drep_pending_credit WHERE epoch = 5 AND drep = ?`, drep,

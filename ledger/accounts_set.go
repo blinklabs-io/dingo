@@ -389,12 +389,10 @@ func (ls *LedgerState) stageAccountTransactionErr(
 		}
 		key := address.StakeKeyHash()
 		ref := models.NewStakeCredentialRef(tag, key.Bytes())
-		// The metadata store witnesses a withdrawal through the reward
-		// journal row of a positive one, and through the withdrawal witness
-		// row unless the write is elided, which keeps a zero one.
-		if amount.Sign() > 0 || !opts.SkipWithdrawalWitnessWrite {
-			ls.stageWitness(txn, ref, slot, effectiveSlot, true)
-		}
+		// Every withdrawal has a reward journal row in the metadata store,
+		// a zero one included, and that row is a witness whether or not the
+		// withdrawal witness write is elided.
+		ls.stageWitness(txn, ref, slot, effectiveSlot, true)
 		if opts.HistoricalBackfill {
 			continue
 		}

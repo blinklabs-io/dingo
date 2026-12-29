@@ -57,6 +57,31 @@ func testKeyAddress(
 	return addr, payment, staking
 }
 
+// seedUtxoAddress stores the rendered address of a transaction's first output
+// as an API-mode writer does: once in the address dictionary, named by id from
+// the output's utxo_address row, which carries the output's page position as
+// the writers store it.
+func seedUtxoAddress(t *testing.T, raw *sql.DB, txID uint, address []byte) {
+	t.Helper()
+	_, err := raw.Exec(
+		`INSERT INTO address (address) VALUES (?)
+ON CONFLICT (address) DO NOTHING`, address,
+	)
+	require.NoError(t, err)
+	_, err = raw.Exec(
+		`INSERT INTO utxo_address
+    (utxo_id, address_id, tx_id, output_idx, slot, block_index)
+SELECT u.id, a.id, u.tx_id, u.output_idx,
+    COALESCE(ap.slot, u.added_slot), COALESCE(ap.block_index, 0)
+FROM utxo u
+JOIN address a ON a.address = ?
+LEFT JOIN applied_transaction ap ON ap.tx_id = u.tx_id
+WHERE u.tx_id = ? AND u.output_idx = 0`,
+		address, txID,
+	)
+	require.NoError(t, err)
+}
+
 // seedAddressOutput stores one output of a transaction, its output CBOR, and
 // optionally marks it spent by another transaction.
 func seedAddressOutput(
@@ -90,16 +115,7 @@ func seedAddressOutput(
 	}
 	insertAdapterTransaction(t, raw, tx)
 	storePointerOutputCbor(t, db, txHash, 0, addr, amount)
-	// An API-mode writer stores the rendered address with the output.
-	var utxoID uint
-	err := raw.QueryRow(
-		"SELECT id FROM utxo WHERE tx_id = ? AND output_idx = 0",
-		tx.ID,
-	).Scan(&utxoID)
-	require.NoError(t, err)
-	require.NoError(t, db.Metadata().SetUtxoAddress(
-		utxoID, []byte(addr.String()), nil,
-	))
+	seedUtxoAddress(t, raw, tx.ID, []byte(addr.String()))
 	if spentBy != nil {
 		_, err := raw.Exec(
 			`INSERT INTO utxo_spend (utxo_id, spender_tx_id, slot) SELECT id, (SELECT id FROM "transaction" WHERE hash = ?), ? FROM utxo WHERE tx_id = (SELECT id FROM "transaction" WHERE hash = ?)`,
@@ -129,11 +145,12 @@ func linkAddressTransaction(
 	t.Helper()
 	_, err := raw.Exec(`
 INSERT INTO address_transaction (
-    payment_key, payment_script, staking_key, credential_tag,
+    payment_key_id, payment_script, staking_key_id, credential_tag,
     transaction_id, slot, tx_index
 ) VALUES (?, ?, ?, 0, ?, ?, 0)`,
-		addr.PaymentKeyHash().Bytes(), models.PaymentScriptFromAddress(addr),
-		stakingKeyOf(addr), transactionID, slot,
+		testutil.CredentialID(t, raw, addr.PaymentKeyHash().Bytes()),
+		models.PaymentScriptFromAddress(addr),
+		testutil.CredentialID(t, raw, stakingKeyOf(addr)), transactionID, slot,
 	)
 	require.NoError(t, err)
 }
@@ -387,10 +404,7 @@ func TestNodeAdapterAddressExtended(t *testing.T) {
 	}
 	insertAdapterTransaction(t, raw, mint)
 	insertCIP25LabelRow(t, raw, mint)
-	_, err = raw.Exec(`
-INSERT INTO asset_mint_burn (tx_hash, policy_id, name, fingerprint, slot, quantity, tx_index)
-VALUES (?, ?, ?, ?, 5, '1', 0)`, mint.Hash, policy, nft, []byte("fp"))
-	require.NoError(t, err)
+	testutil.InsertAssetMintBurn(t, raw, mint.Hash, policy, nft, 5, 0, "1")
 
 	_, err = db.Metadata().UpsertTokenRegistryEntries(
 		t.Context(),
@@ -562,10 +576,11 @@ func TestNodeAdapterAddressTransactionsRejectForeignNetwork(t *testing.T) {
 		nil,
 	)
 	require.NoError(t, err)
+	// The testnet address is accepted and, never seen, is not found.
 	_, _, err = adapter.AddressTransactions(
 		context.Background(), testnet.String(), params,
 	)
-	require.NoError(t, err)
+	require.ErrorIs(t, err, ErrAddressNotFound)
 
 	mainnet, err := lcommon.NewAddressFromParts(
 		lcommon.AddressTypeKeyNone,
@@ -780,7 +795,7 @@ func seedSiblingOutputs(
 	require.NoError(t, err)
 	txIDs := testutil.NewTransactionIDs(t, tx)
 	stmt, err := tx.Prepare(`
-INSERT INTO utxo (tx_id, payment_key, staking_key, credential_tag,
+INSERT INTO utxo (tx_id, payment_key_id, staking_key_id, credential_tag,
     added_slot, amount, output_idx, payment_script)
 VALUES (?, ?, ?, 0, ?, '1000000', 0, ?)`)
 	require.NoError(t, err)
@@ -792,8 +807,8 @@ VALUES (?, ?, ?, 0, ?, '1000000', 0, ?)`)
 		ids[i] = id
 		_, err = stmt.Exec(
 			txIDs.ID(id),
-			sibling.PaymentKeyHash().Bytes(),
-			stakingKeyOf(sibling),
+			testutil.CredentialID(t, tx, sibling.PaymentKeyHash().Bytes()),
+			testutil.CredentialID(t, tx, stakingKeyOf(sibling)),
 			uint64(i)+1,
 			models.PaymentScriptFromAddress(sibling),
 		)
@@ -990,6 +1005,69 @@ func TestNodeAdapterAddressTotalReadBudget(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// The totals sum stored columns, so output CBOR is read only where an exact
+// address has to be matched on it: neither with the address index complete nor
+// for a bare payment credential.
+func TestNodeAdapterAddressTotalReadsCborOnlyToMatch(t *testing.T) {
+	t.Parallel()
+	for name, indexed := range map[string]bool{
+		"complete address index":   true,
+		"incomplete address index": false,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			adapter, raw, db := newDBBackedAdapter(t)
+			addr, payment, _ := testKeyAddress(t, 0xd4, 0)
+			sibling, _, _ := testKeyAddress(t, 0xd4, 0xd5)
+			credential, err := bech32EncodeData("addr_vkh", payment)
+			require.NoError(t, err)
+			insertAdapterTransaction(t, raw, &models.Transaction{
+				Hash: fill32(0x70), Slot: 9, Valid: true,
+			})
+			seedAddressOutput(
+				t, raw, db, addr, fill32(0x71), 10, 2_000_000,
+				[]models.Asset{
+					{PolicyId: payment, Name: []byte("T"), Amount: 4},
+				},
+				fill32(0x70),
+			)
+			seedAddressOutput(
+				t, raw, db, addr, fill32(0x72), 11, 3_000_000, nil, nil,
+			)
+			seedAddressOutput(
+				t, raw, db, sibling, fill32(0x73), 12, 7_000_000, nil, nil,
+			)
+			if indexed {
+				for _, hash := range []byte{0x71, 0x72, 0x73} {
+					require.NoError(t, db.BlobTxn(true).Do(
+						func(txn *database.Txn) error {
+							return db.Blob().DeleteUtxo(
+								txn.Blob(), fill32(hash), 0,
+							)
+						},
+					))
+				}
+			} else {
+				markAddressIndexIncomplete(t, db)
+			}
+
+			for address, received := range map[string]string{
+				addr.String(): "5000000",
+				credential:    "12000000",
+			} {
+				got, err := adapter.AddressTotal(t.Context(), address)
+				require.NoError(t, err)
+				require.Len(t, got.ReceivedSum, 2)
+				require.Equal(t, received, got.ReceivedSum[0].Quantity)
+				require.Equal(t, "4", got.ReceivedSum[1].Quantity)
+				require.Len(t, got.SentSum, 2)
+				require.Equal(t, "2000000", got.SentSum[0].Quantity)
+				require.Equal(t, "4", got.SentSum[1].Quantity)
+			}
+		})
+	}
+}
+
 func TestNodeAdapterAddressTotalStopsOnCancelledContext(t *testing.T) {
 	t.Parallel()
 	adapter, raw, db := newDBBackedAdapter(t)
@@ -1047,4 +1125,27 @@ func TestNodeAdapterAddressAssetUTXOsByPaymentCredential(t *testing.T) {
 	require.Len(t, lovelace, 1)
 	require.Equal(t, base.String(), lovelace[0].Address)
 	require.Equal(t, "3000000", lovelace[0].Amount[0].Quantity)
+}
+
+func TestNodeAdapterAddressWithZeroPaymentHash(t *testing.T) {
+	t.Parallel()
+	for name, paymentByte := range map[string]byte{
+		"other hash (control)": 0x81,
+		"zero hash":            0x00,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			adapter, raw, db := newDBBackedAdapter(t)
+			addr, _, _ := testKeyAddress(t, paymentByte, 0)
+			tx := seedAddressOutput(
+				t, raw, db, addr, fill32(0x11), 10, 5_000_000, nil, nil,
+			)
+			linkAddressTransaction(t, raw, addr, tx.ID, 10)
+
+			got, err := adapter.AddressTotal(t.Context(), addr.String())
+			require.NoError(t, err)
+			require.Equal(t, "5000000", got.ReceivedSum[0].Quantity)
+			require.Equal(t, 1, got.TxCount)
+		})
+	}
 }

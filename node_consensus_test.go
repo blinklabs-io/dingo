@@ -293,7 +293,7 @@ func TestConsensusNetworkMagicSeparatesProviders(t *testing.T) {
 		config:            NewConfig(WithNetworkMagic(base)),
 		consensusProvider: nodeconsensus.NewTachysProvider(),
 	}
-	wireConfig := n.newOuroborosConfig(false, 0, 0)
+	wireConfig := n.newOuroborosConfig(false, 0)
 	require.Equal(t, base, wireConfig.NetworkMagic)
 	require.Equal(t, tachysMagic, wireConfig.NodeToNodeNetworkMagic)
 }

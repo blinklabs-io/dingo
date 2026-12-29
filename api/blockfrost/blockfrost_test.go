@@ -21,6 +21,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"log/slog"
 	"math"
 	"math/big"
@@ -980,22 +981,18 @@ func TestMetadataTransactionsEmptyLabel(t *testing.T) {
 	adapter, _ := newMetadataLabelAdapter(t, 0)
 	params := PaginationParams{Count: 10, Page: 1, Order: PaginationOrderAsc}
 
-	rows, total, err := adapter.MetadataTransactions(
+	_, _, err := adapter.MetadataTransactions(
 		context.Background(),
 		721,
 		params,
 	)
-	require.NoError(t, err)
-	require.Zero(t, total)
-	require.Empty(t, rows)
-	cborRows, total, err := adapter.MetadataTransactionsCBOR(
+	require.ErrorIs(t, err, ErrMetadataLabelNotFound)
+	_, _, err = adapter.MetadataTransactionsCBOR(
 		context.Background(),
 		721,
 		params,
 	)
-	require.NoError(t, err)
-	require.Zero(t, total)
-	require.Empty(t, cborRows)
+	require.ErrorIs(t, err, ErrMetadataLabelNotFound)
 }
 
 func TestMetadataTransactionsCancelledContext(t *testing.T) {
@@ -1175,6 +1172,7 @@ func (m *mockNode) CurrentProtocolParams() (
 }
 
 func (m *mockNode) EpochProtocolParams(
+	_ context.Context,
 	_ uint64,
 ) (ProtocolParamsInfo, error) {
 	return m.epochParams, m.epochParamsErr
@@ -1186,7 +1184,7 @@ func (m *mockNode) Network(
 	return m.network, m.networkErr
 }
 
-func (m *mockNode) NetworkEras() (
+func (m *mockNode) NetworkEras(context.Context) (
 	[]NetworkEraInfo, error,
 ) {
 	return m.networkEras, m.networkErasErr
@@ -1233,6 +1231,7 @@ func (m *mockNode) PoolsRetiring(
 }
 
 func (m *mockNode) PoolMetadata(
+	_ context.Context,
 	_ string,
 ) (PoolMetadataInfo, error) {
 	return m.poolMetadata, m.poolMetadataErr
@@ -3227,12 +3226,17 @@ func TestNodeAdapterAddressPaymentCredTransactionFallback(t *testing.T) {
 	// Spent history recorded against the payment credential (via a base
 	// address, so the synthetic enterprise form never matches) resolves
 	// with a zero lovelace balance.
-	_, err = store.Exec(`
+	_, err = store.Exec(
+		`
 INSERT INTO address_transaction (
-    payment_key, payment_script, staking_key, transaction_id, slot
+    payment_key_id, payment_script, staking_key_id, transaction_id, slot
 ) VALUES (?, FALSE, ?, ?, ?)`,
-		paymentKey,
-		bytes.Repeat([]byte{0x33}, lcommon.AddressHashSize),
+		testutil.CredentialID(t, store, paymentKey),
+		testutil.CredentialID(
+			t,
+			store,
+			bytes.Repeat([]byte{0x33}, lcommon.AddressHashSize),
+		),
 		1,
 		10,
 	)

@@ -30,6 +30,7 @@ import (
 	dingoversion "github.com/blinklabs-io/dingo/internal/version"
 	"github.com/blinklabs-io/dingo/utxoref"
 	"github.com/blinklabs-io/gouroboros/cbor"
+	"github.com/blinklabs-io/gouroboros/kes"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/blinklabs-io/gouroboros/ledger/allegra"
 	"github.com/blinklabs-io/gouroboros/ledger/alonzo"
@@ -1002,30 +1003,25 @@ func TestBuildBlockSupportsAllEras(t *testing.T) {
 	}
 }
 
-// TestBuildBlockSupportsDijkstraEra verifies BuildBlock forges on the
-// Dijkstra (Leios) era: a musashi block producer must build a block from
-// *dijkstra.DijkstraProtocolParameters instead of failing the forge with
-// "unsupported protocol parameter type". Dijkstra shares Conway's Praos
-// block/header layout, so the forged block round-trips through the
-// Dijkstra block constructor.
 func TestBuildBlockSupportsDijkstraEra(t *testing.T) {
-	// cardano-node 11.2.0 forges and requires the 10-field Praos header body
-	// on a Dijkstra chain; the 12-field Leios prototype body is rejected
-	// ("Size mismatch when decoding Record HeaderBody"). The extension is
-	// emitted only on a Leios network.
+	// Native Node 12 requires twelve fields even with false/null extension
+	// values. Only the exact historical Node 11 chain retains ten fields.
 	for _, tc := range []struct {
 		name            string
 		leiosExtension  bool
+		legacyPraos     bool
 		wantBodyFields  int
 		wantExtensionOK bool
 	}{
-		{"praos header body", false, 10, false},
-		{"leios header extension", true, 12, true},
+		{"native dijkstra", false, false, 12, true},
+		{"legacy praos header body", false, true, 10, false},
+		{"legacy leios header extension", true, true, 12, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			testBuildBlockSupportsDijkstraEra(
 				t,
 				tc.leiosExtension,
+				tc.legacyPraos,
 				tc.wantBodyFields,
 				tc.wantExtensionOK,
 			)
@@ -1036,6 +1032,7 @@ func TestBuildBlockSupportsDijkstraEra(t *testing.T) {
 func testBuildBlockSupportsDijkstraEra(
 	t *testing.T,
 	leiosExtension bool,
+	legacyPraos bool,
 	wantBodyFields int,
 	wantExtension bool,
 ) {
@@ -1044,14 +1041,16 @@ func testBuildBlockSupportsDijkstraEra(
 	// DijkstraProtocolParameters embeds ConwayProtocolParameters, so the
 	// shared limits are set via the embedded field.
 	pparams := &dijkstra.DijkstraProtocolParameters{
-		MaxTxSize:        16384,
-		MaxBlockBodySize: 90112,
-		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-			Major: 10,
-		},
-		MaxBlockExUnits: lcommon.ExUnits{
-			Memory: 62000000,
-			Steps:  20000000000,
+		ConwayProtocolParameters: conway.ConwayProtocolParameters{
+			MaxTxSize:        16384,
+			MaxBlockBodySize: 90112,
+			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+				Major: 12,
+			},
+			MaxBlockExUnits: lcommon.ExUnits{
+				Memory: 62000000,
+				Steps:  20000000000,
+			},
 		},
 	}
 
@@ -1073,7 +1072,8 @@ func testBuildBlockSupportsDijkstraEra(
 		},
 		Credentials: creds,
 
-		LeiosHeaderExtension: leiosExtension,
+		LeiosHeaderExtension:      leiosExtension,
+		DijkstraLegacyPraosHeader: legacyPraos,
 	})
 	require.NoError(t, err)
 
@@ -1121,7 +1121,21 @@ func testBuildBlockSupportsDijkstraEra(
 	require.NoError(t, err)
 	_, err = cbor.Decode(headerItems[0], &headerBody)
 	require.NoError(t, err)
-	assert.Len(t, headerBody, wantBodyFields, "header body field count")
+	require.Len(t, headerBody, wantBodyFields, "header body field count")
+	require.True(
+		t,
+		kes.VerifySignedKES(
+			creds.GetKESVKey(),
+			0,
+			headerItems[0],
+			dblock.BlockHeader.Signature,
+		),
+		"KES signs the original selected header body",
+	)
+	if wantExtension {
+		require.Equal(t, cbor.RawMessage{0xf4}, headerBody[10])
+		require.Equal(t, cbor.RawMessage{0xf6}, headerBody[11])
+	}
 	assert.False(t, certified)
 	_, _, announced := dblock.BlockHeader.LeiosAnnouncement()
 	assert.False(t, announced)
@@ -2470,7 +2484,7 @@ func (m *mockEpochNonceProvider) EpochNonce(
 
 // setupTestCredentials creates a temporary directory with test key files
 // and returns loaded pool credentials for testing.
-func setupTestCredentials(t *testing.T) *PoolCredentials {
+func setupTestCredentials(t testing.TB) *PoolCredentials {
 	t.Helper()
 	vrfPath, kesPath, opCertPath := createTestKeys(t)
 	creds := NewPoolCredentials()
@@ -3518,6 +3532,30 @@ func makeMinimalTxCborWithInput(
 	return txCbor
 }
 
+func makeMinimalTxCborWithInputs(
+	t *testing.T,
+	inputHashes ...[]byte,
+) []byte {
+	t.Helper()
+
+	inputs := make([]any, len(inputHashes))
+	for i, hash := range inputHashes {
+		inputs[i] = []any{hash, uint64(0)}
+	}
+	bodyMap := map[uint]any{
+		0: cbor.Tag{Number: 258, Content: inputs},
+		1: []any{
+			[]any{append([]byte{0x61}, make([]byte, 28)...), uint64(1000000)},
+		},
+		2: uint64(200000),
+	}
+	txCbor, err := cbor.Encode([]any{bodyMap, map[uint]any{}, true, nil})
+	require.NoError(t, err)
+	_, err = conway.NewConwayTransactionFromCbor(txCbor)
+	require.NoError(t, err)
+	return txCbor
+}
+
 func TestBuildBlockRevalidation(t *testing.T) {
 	creds := setupTestCredentials(t)
 
@@ -3797,6 +3835,46 @@ func TestBuildBlockDoubleSpendDetection(t *testing.T) {
 			)
 		},
 	)
+
+	t.Run("skipped inputs do not leak into later candidates", func(t *testing.T) {
+		inputA := testHash32(0x01)
+		inputB := testHash32(0x02)
+		inputC := testHash32(0x03)
+		mempool := &mockMempool{transactions: []MempoolTransaction{
+			{
+				Hash: "spends-a",
+				Cbor: makeMinimalTxCborWithInput(t, inputA, 0),
+				Type: conway.TxTypeConway,
+			},
+			{
+				Hash: "spends-b-then-a",
+				Cbor: makeMinimalTxCborWithInputs(t, inputB, inputA),
+				Type: conway.TxTypeConway,
+			},
+			{
+				Hash: "spends-c",
+				Cbor: makeMinimalTxCborWithInput(t, inputC, 0),
+				Type: conway.TxTypeConway,
+			},
+			{
+				Hash: "spends-b",
+				Cbor: makeMinimalTxCborWithInput(t, inputB, 0),
+				Type: conway.TxTypeConway,
+			},
+		}}
+		builder, err := NewDefaultBlockBuilder(BlockBuilderConfig{
+			Mempool:         mempool,
+			PParamsProvider: pparamsProvider,
+			ChainTip:        chainTip,
+			EpochNonce:      epochNonce,
+			Credentials:     creds,
+		})
+		require.NoError(t, err)
+
+		block, _, err := builder.BuildBlock(context.Background(), 1001, 0)
+		require.NoError(t, err)
+		require.Len(t, block.Transactions(), 3)
+	})
 
 }
 
@@ -4622,4 +4700,43 @@ func TestLeiosSelectionHonorsCancellationAfterLastCandidate(t *testing.T) {
 			require.Equal(t, ctx, validator.sessionContext)
 		})
 	}
+}
+
+// settlingSessionValidator is a session validator that also reports when a
+// stale snapshot can become current, as LedgerState does.
+type settlingSessionValidator struct {
+	sessionMockTxValidator
+	settled chan struct{}
+}
+
+func (v *settlingSessionValidator) TxValidationSettledChan() <-chan struct{} {
+	return v.settled
+}
+
+// TestDefaultBlockBuilderForwardsTxValidationSettledChan covers the link the
+// forger's wait depends on in production: the default builder hands back its
+// TxValidator's settled channel, and nil when the validator has none, so the
+// forger retries without waiting rather than blocking on a nil channel.
+func TestDefaultBlockBuilderForwardsTxValidationSettledChan(t *testing.T) {
+	t.Parallel()
+	settled := make(chan struct{})
+	builder := newSelectionTestBuilder(
+		t,
+		threeTxMempoolForSelection(t),
+		selectionTestChainTip(),
+		&settlingSessionValidator{settled: settled},
+	)
+	require.Equal(
+		t,
+		(<-chan struct{})(settled),
+		builder.TxValidationSettledChan(),
+	)
+
+	plain := newSelectionTestBuilder(
+		t,
+		threeTxMempoolForSelection(t),
+		selectionTestChainTip(),
+		&sessionMockTxValidator{},
+	)
+	require.Nil(t, plain.TxValidationSettledChan())
 }

@@ -716,6 +716,16 @@ func TestRemoteClientRefusesConflictingTransportOptions(t *testing.T) {
 			RemoteConfig{ServerSPKISHA256: pin, ClientCertFile: certFile},
 			"set together",
 		},
+		{
+			"plain TCP with a server CA",
+			RemoteConfig{Plaintext: true, ServerCAFile: certFile},
+			"plain TCP",
+		},
+		{
+			"server CA that does not load",
+			RemoteConfig{ServerCAFile: keyFile},
+			"load server CA",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -1679,4 +1689,210 @@ func TestRemoteClientReplacementKeepsItsAdmissionTime(t *testing.T) {
 	require.True(t, replaced)
 	require.Equal(t, admittedAt, lastUsed,
 		"the successor's freshness must count from its admission")
+}
+
+// newTestCertSignedBy is a throwaway Ed25519 server certificate for
+// 127.0.0.1 issued by ca.
+func newTestCertSignedBy(t *testing.T, name string, ca testCert) testCert {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	serial, err := rand.Int(rand.Reader, big.NewInt(1<<62))
+	require.NoError(t, err)
+	der, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: name},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1)},
+	}, ca.x509, pub, ca.tls.PrivateKey)
+	require.NoError(t, err)
+	parsed, err := x509.ParseCertificate(der)
+	require.NoError(t, err)
+	sum := sha256.Sum256(parsed.RawSubjectPublicKeyInfo)
+	return testCert{
+		tls:  tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv},
+		x509: parsed,
+		spki: hex.EncodeToString(sum[:]),
+	}
+}
+
+func (c testCert) certPEM() []byte {
+	return pem.EncodeToMemory(&pem.Block{
+		Type: "CERTIFICATE", Bytes: c.tls.Certificate[0],
+	})
+}
+
+func (c testCert) keyPEM(t *testing.T) []byte {
+	t.Helper()
+	der, err := x509.MarshalPKCS8PrivateKey(c.tls.PrivateKey)
+	require.NoError(t, err)
+	return pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+}
+
+// replaceFile writes data over path through a rename, as a Kubernetes Secret
+// volume or an atomic writer does. The next dial reads it; no wait is needed.
+func replaceFile(t *testing.T, path string, data []byte) {
+	t.Helper()
+	tmp := path + ".tmp"
+	require.NoError(t, os.WriteFile(tmp, data, 0o600))
+	require.NoError(t, os.Rename(tmp, path))
+}
+
+// TestRemoteClientReloadsRotatedClientCertificateAndServerCA rotates the
+// client certificate and the server CA bundle of a running client, with no
+// restart: every new session reads them as they are on disk. A certificate
+// that lands before its key, or a bundle that does not parse, leaves the
+// previous files in use; the agent moving to a certificate from a new CA is
+// accepted once the bundle holds that CA.
+func TestRemoteClientReloadsRotatedClientCertificateAndServerCA(t *testing.T) {
+	t.Parallel()
+	skeyData, vkey, opCert := testKESMaterial(t)
+	oldCA := newTestCert(t, "old agent CA")
+	newCA := newTestCert(t, "new agent CA")
+	oldServer := newTestCertSignedBy(t, "agent", oldCA)
+	newServer := newTestCertSignedBy(t, "agent", newCA)
+	clientA := newTestCert(t, "node-a")
+	clientB := newTestCert(t, "node-b")
+
+	// The agent requires a client certificate from either client and
+	// records the one each session presented.
+	var serving atomic.Pointer[tls.Certificate]
+	serving.Store(&oldServer.tls)
+	clients := x509.NewCertPool()
+	clients.AddCert(clientA.x509)
+	clients.AddCert(clientB.x509)
+	var peersMu sync.Mutex
+	var peers [][]byte
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		MinVersion: tls.VersionTLS13,
+		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			return serving.Load(), nil
+		},
+		ClientAuth: tls.RequireAndVerifyClientCert,
+		ClientCAs:  clients,
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			peersMu.Lock()
+			defer peersMu.Unlock()
+			peers = append(peers, cs.PeerCertificates[0].Raw)
+			return nil
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	agent := &fakeRemoteAgent{addr: ln.Addr().String()}
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go agent.serve(conn, skeyData, vkey, opCert)
+		}
+	}()
+	lastPeer := func() []byte {
+		peersMu.Lock()
+		defer peersMu.Unlock()
+		require.NotEmpty(t, peers)
+		return peers[len(peers)-1]
+	}
+
+	dir := t.TempDir()
+	certFile := filepath.Join(dir, "client.crt")
+	keyFile := filepath.Join(dir, "client.key")
+	caFile := filepath.Join(dir, "ca.crt")
+	replaceFile(t, certFile, clientA.certPEM())
+	replaceFile(t, keyFile, clientA.keyPEM(t))
+	replaceFile(t, caFile, oldCA.certPEM())
+	c, err := NewRemoteClient(RemoteConfig{
+		Address:        agent.addr,
+		ClientCertFile: certFile,
+		ClientKeyFile:  keyFile,
+		ServerCAFile:   caFile,
+		KESVKey:        vkey,
+		OpCert:         opCert,
+		SignTimeout:    2 * time.Second,
+		// Every sign opens a new session, so each one reads the files.
+		SessionFreshFor: time.Nanosecond,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+	sign := func() error {
+		sig, err := c.Sign(0, []byte("header"))
+		if err == nil {
+			require.True(t, kes.VerifySignedKES(vkey, 0, []byte("header"), sig))
+		}
+		return err
+	}
+
+	require.NoError(t, sign())
+	require.Equal(t, clientA.tls.Certificate[0], lastPeer())
+
+	// The renewed certificate lands before its key: the pair does not match,
+	// so the previous pair stays in use until the key follows.
+	replaceFile(t, certFile, clientB.certPEM())
+	require.NoError(t, sign())
+	require.Equal(t, clientA.tls.Certificate[0], lastPeer())
+	replaceFile(t, keyFile, clientB.keyPEM(t))
+	require.NoError(t, sign())
+	require.Equal(t, clientB.tls.Certificate[0], lastPeer())
+
+	// The agent moves to a certificate from a new CA, which the bundle does
+	// not hold yet.
+	serving.Store(&newServer.tls)
+	require.Error(t, sign())
+	replaceFile(t, caFile, append(oldCA.certPEM(), newCA.certPEM()...))
+	require.NoError(t, sign())
+
+	// A bundle that does not parse leaves the previous one in use.
+	replaceFile(t, caFile, append(
+		append(oldCA.certPEM(), newCA.certPEM()...),
+		pem.EncodeToMemory(
+			&pem.Block{Type: "CERTIFICATE", Bytes: []byte{1}},
+		)...,
+	))
+	require.NoError(t, sign())
+
+	// The old CA leaves the bundle: the agent's old certificate is refused.
+	replaceFile(t, caFile, newCA.certPEM())
+	require.NoError(t, sign())
+	serving.Store(&oldServer.tls)
+	require.Error(t, sign())
+}
+
+// TestRemoteClientServerCAWithPin pins that a server CA and a server pin set
+// together must both pass.
+func TestRemoteClientServerCAWithPin(t *testing.T) {
+	t.Parallel()
+	skeyData, vkey, opCert := testKESMaterial(t)
+	a := startFakeRemoteAgentOn(
+		t, fakeServerTLS, newTestCert(t, "node"), skeyData, vkey, opCert,
+	)
+	// The fake agent's self-signed certificate is its own CA.
+	caFile := filepath.Join(t.TempDir(), "ca.crt")
+	replaceFile(t, caFile, a.server.certPEM())
+	newClient := func(pin string) *RemoteClient {
+		c, err := NewRemoteClient(RemoteConfig{
+			Address:          a.addr,
+			ServerCAFile:     caFile,
+			ServerSPKISHA256: pin,
+			KESVKey:          vkey,
+			OpCert:           opCert,
+			SignTimeout:      2 * time.Second,
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = c.Close() })
+		require.False(t, c.tlsConfig.InsecureSkipVerify,
+			"a server CA keeps x509 verification on")
+		return c
+	}
+
+	require.NoError(t, newClient("").Prepare())
+	require.NoError(t, newClient(a.server.spki).Prepare())
+	require.ErrorIs(
+		t, newClient(newTestCert(t, "impostor").spki).Prepare(),
+		ErrServerPinMismatch,
+	)
 }

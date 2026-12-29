@@ -79,6 +79,21 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// rollbackChainAndStateDeferredIf rewinds the chain and ledger as a rollback
+// that is not a fork switch, with a preflight run under the chain's mutation
+// barrier immediately before the undo emit and truncation.
+func (ls *LedgerState) rollbackChainAndStateDeferredIf(
+	ctx context.Context,
+	point ocommon.Point,
+	pubs *pendingPublishes,
+	preflight func() error,
+) error {
+	_, err := ls.rollbackChainAndStateDeferredDepthIf(
+		ctx, point, pubs, preflight, nil,
+	)
+	return err
+}
+
 func (ls *LedgerState) rollbackChainAndStateDeferred(ctx context.Context,
 	point ocommon.Point,
 	pubs *pendingPublishes,

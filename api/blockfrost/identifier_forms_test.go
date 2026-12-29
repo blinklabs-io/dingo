@@ -194,3 +194,20 @@ func TestNodeAdapterStakeNetwork(t *testing.T) {
 		})
 	}
 }
+
+// An address carrying a payment credential is not a stake address, even when
+// the credential's hash is 28 zero bytes.
+func TestParseStakeAddressRejectsZeroPaymentHash(t *testing.T) {
+	t.Parallel()
+	for name, paymentByte := range map[string]byte{
+		"other hash (control)": 0x81,
+		"zero hash":            0x00,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			addr, _, _ := testKeyAddress(t, paymentByte, 0x31)
+			_, _, _, err := parseStakeAddress(addr.String())
+			require.ErrorIs(t, err, ErrInvalidStakeAddress)
+		})
+	}
+}

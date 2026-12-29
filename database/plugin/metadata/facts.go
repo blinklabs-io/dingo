@@ -125,7 +125,6 @@ var FactTables = []FactTable{
 	},
 	{
 		Name: "reward_account_output", SlotColumns: []string{"captured_slot"},
-		Paged: true,
 	},
 	{
 		Name: "reward_seed_failure", SlotColumns: []string{"captured_slot"},

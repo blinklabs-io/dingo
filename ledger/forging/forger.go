@@ -445,6 +445,16 @@ type credentialGenerationBlockBuilder interface {
 	) (ledger.Block, []byte, error)
 }
 
+// txValidationSettler reports when a stale transaction validation snapshot
+// can become current again. TxValidationSettledChan returns a channel closed
+// by the next ledger snapshot publication or finished validation transition;
+// a caller obtains it before the attempt whose staleness it waits out, so a
+// publication during the attempt still wakes it. LedgerState implements it,
+// and DefaultBlockBuilder forwards it from its TxValidator.
+type txValidationSettler interface {
+	TxValidationSettledChan() <-chan struct{}
+}
+
 // BlockBroadcaster submits built blocks to the chain.
 type BlockBroadcaster interface {
 	// AddBlock adds a block to the local chain and propagates to peers.
@@ -3497,7 +3507,9 @@ func (f *BlockForger) slotSelectionDeadline(slot uint64) (time.Time, bool) {
 // The retry is bounded twice over: by the slot deadline, because a block
 // finished after its slot has passed helps nobody, and by an attempt cap,
 // because a producer applying a burst of peer blocks can invalidate
-// selection repeatedly and must still reach the fallback.
+// selection repeatedly and must still reach the fallback. After a stale
+// snapshot the next attempt waits for the ledger to settle, so the cap counts
+// ledger publications rather than passes made while one is still in flight.
 //
 // entry is the tip gates' verdict from the start of this forge cycle. Every
 // attempt re-reads the local frontiers and decides the slot again with the same
@@ -3671,6 +3683,13 @@ func (f *BlockForger) buildBlockForSlot(
 	// Leios payload was resolved before this slot's endorser-block production
 	// and the KES step, and the chain tip can move across that work, so the
 	// first build is no more entitled to reuse it than a retry is.
+	//
+	// capped counts the attempts the retry cap governs. A stale pass the
+	// forger waited out is not one of them: the ledger can signal settled
+	// more than once for one block apply (its publication precedes the end
+	// of the durable transition), each wake costs one pass, and those
+	// passes are bounded by the slot's retry deadline instead.
+	capped := 0
 	for {
 		// Re-apply the entry tip gates before every attempt, including
 		// the first: the reading that cleared them happened before leader
@@ -3687,7 +3706,11 @@ func (f *BlockForger) buildBlockForSlot(
 			return nil, nil, stats, tipErr
 		}
 		refreshLeiosForBuild()
+		// Taken before the attempt, so a ledger transition that ends
+		// while this pass runs still wakes the wait below.
+		settled := f.txValidationSettledChan()
 		stats.attempts++
+		capped++
 		block, blockCbor, err := f.buildBlock(ctx,
 			slot,
 			kesPeriod,
@@ -3713,7 +3736,12 @@ func (f *BlockForger) buildBlockForSlot(
 			return lost(err)
 		}
 		stats.aborted = true
-		if stats.attempts > f.forgeSelectionMaxRetries {
+		waitable := settled != nil &&
+			errors.Is(err, errTxValidationSnapshotChanged)
+		if waitable {
+			capped--
+		}
+		if capped > f.forgeSelectionMaxRetries {
 			f.logger.Warn(
 				"forge selection retry cap reached",
 				"slot", slot,
@@ -3753,10 +3781,43 @@ func (f *BlockForger) buildBlockForSlot(
 			"error",
 			err,
 		)
+		// A stale snapshot means a ledger publication or durable
+		// transition is in flight, and every pass started before it ends
+		// is stale from its first transaction. Retrying at once spends
+		// the whole retry cap in a few milliseconds, so wait for the
+		// ledger to settle, bounded by the slot's retry deadline.
+		if waitable {
+			timer := time.NewTimer(remaining)
+			select {
+			case <-settled:
+				timer.Stop()
+			case <-timer.C:
+				f.logger.Warn(
+					"forge selection aborted and the ledger did not settle before the slot's retry deadline",
+					"slot", slot,
+					"attempts", stats.attempts,
+					"error", err,
+				)
+				return lost(err)
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, nil, stats, ctx.Err()
+			}
+		}
 		// The next iteration re-reads the tip gates, refreshes an
 		// alternative context if needed, and then resolves Leios data for
 		// the parent that will actually be used.
 	}
+}
+
+// txValidationSettledChan returns the block builder's settled channel, or nil
+// when the builder cannot report one and a retry has nothing to wait on.
+func (f *BlockForger) txValidationSettledChan() <-chan struct{} {
+	settler, ok := f.blockBuilder.(txValidationSettler)
+	if !ok {
+		return nil
+	}
+	return settler.TxValidationSettledChan()
 }
 
 func (f *BlockForger) buildBlock(ctx context.Context,

@@ -38,8 +38,9 @@ func assetHolderGroups() string {
 FROM asset_identity AS i
 INNER JOIN asset_holding AS a ON a.asset_id = i.id
 INNER JOIN utxo_address AS ua ON ua.utxo_id = a.utxo_id
+INNER JOIN address AS ad ON ad.id = ua.address_id
 WHERE i.policy_id = ? AND i.name = ? AND ` + liveUtxoOf("a.utxo_id") + `
-GROUP BY ua.address`
+GROUP BY ad.address`
 }
 
 func assetHolderAddressCheckQuery() string {
@@ -63,9 +64,9 @@ func (s *Store) assetHolderPageQuery(descending bool) string {
 		orderTerms = `LENGTH(quantity) ` + direction + `, quantity ` +
 			direction
 	}
-	return `SELECT ua.address, ` + s.wideSumExpr("a.amount") +
+	return `SELECT ad.address, ` + s.wideSumExpr("a.amount") +
 		` AS quantity` + assetHolderGroups() + ` ORDER BY ` + orderTerms +
-		`, ua.address ` + direction + ` LIMIT ? OFFSET ?`
+		`, ad.address ` + direction + ` LIMIT ? OFFSET ?`
 }
 
 func (s *Store) GetAssetHolders(

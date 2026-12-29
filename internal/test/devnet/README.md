@@ -825,13 +825,14 @@ enter Dijkstra on a private network) and network magic 6, because Dingo only
 enables the Dijkstra era for that magic or the `dijkstra` network.
 `run-tests.sh` passes the spec's `networkMagic` to txpump, so the spec is the
 only place the magic is set. On this spec `dingo-producer` follows the chain
-without forging: `cardano-node` 11.2.0 cannot decode the Dijkstra block headers
-Dingo produces (it expects 12 header body fields where Dingo writes 10), so
-Dingo-forged blocks would never reach it and Dingo would stay on its own fork.
+without forging by default: Dingo does not agree on the chain with `cardano-node`
+11.2.0 here, and its forged blocks have led Dingo onto its own fork.
 `run-tests.sh` sets `DEVNET_DINGO_BLOCK_PRODUCER=false` for any spec whose
 Dijkstra hard fork is at epoch 0, unless `DEVNET_FORCE_DINGO_BLOCK_PRODUCER=true`
-keeps `dingo-producer` forging (Dingo writes the 10-field Praos header body, which
-`cardano-node` 11.2.0 accepts). These limits are specific to 11.2.0, whose
+keeps `dingo-producer` forging. This private magic-6 spec is not the historical
+DijkstraNet genesis, so Dingo writes the 12-field Dijkstra header body (certificate
+flag false, announcement null); only the exact historical DijkstraNet genesis
+identities keep the 10-field Praos body. These limits are specific to 11.2.0, whose
 Dijkstra header and block formats differ from 11.3.0; the `--leios --conformance`
 run above uses 11.3.0 and follows Dingo-forged Dijkstra blocks.
 

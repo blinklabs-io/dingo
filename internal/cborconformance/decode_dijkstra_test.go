@@ -271,17 +271,20 @@ func TestDijkstraScriptContainersAcceptDijkstraForms(t *testing.T) {
 		make([]byte, 28)...,
 	)
 	indefiniteKeyHashScripts = append(indefiniteKeyHashScripts, 0xff)
+	// The reference ledger's decodeBytes reads only a definite-length byte
+	// string, so a chunked key hash in an auxiliary script is refused in
+	// Dijkstra as it is in Conway.
+	for _, era := range []Era{EraDijkstra, EraConway} {
+		if _, err := reencode(era, "auxiliary-scripts", indefiniteKeyHashScripts); err == nil {
+			t.Errorf("%s accepted an indefinite key hash in an auxiliary script", era)
+		}
+	}
 	for _, test := range []struct {
 		name string
 		rule string
 		raw  []byte
 	}{
 		{name: "Plutus V4 language", rule: "language", raw: []byte{0x03}},
-		{
-			name: "indefinite key hash in auxiliary script",
-			rule: "auxiliary-scripts",
-			raw:  indefiniteKeyHashScripts,
-		},
 		{
 			name: "guard in auxiliary-data array",
 			rule: "auxiliary-data-array",

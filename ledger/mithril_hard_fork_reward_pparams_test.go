@@ -223,9 +223,7 @@ func runHardForkRewardRound(
 	)
 	require.NoError(t, err)
 	for _, account := range accounts {
-		row := *account
-		row.ID = 0
-		round.accounts = append(round.accounts, row)
+		round.accounts = append(round.accounts, *account)
 	}
 	nextPots, err := seedDB(t, db).GetRewardAdaPots(snapshotEpoch+1, nil)
 	require.NoError(t, err)

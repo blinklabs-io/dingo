@@ -99,8 +99,11 @@ func TestFarBehindCatchUpRunsWithoutDeferredIndexes(t *testing.T) {
 
 	for _, first := range []uint64{0, 5, 10, 15, 20} {
 		require.Equal(
-			t, len(deferred.Manifest), probe.missing[first],
-			"batch at block %d runs with the manifest dropped", first,
+			t,
+			len(deferred.Manifest)+len(deferred.HashIndexes),
+			probe.missing[first],
+			"batch at block %d runs with the manifest dropped",
+			first,
 		)
 	}
 	require.Zero(
@@ -147,7 +150,7 @@ func TestRestartMidReplayResumesAndRebuilds(t *testing.T) {
 	require.NoError(t, w2.CatchUp(t.Context()))
 	requireMatchesChain(t, store, chain)
 	require.Equal(
-		t, len(deferred.Manifest), second.missing[20],
+		t, len(deferred.Manifest)+len(deferred.HashIndexes), second.missing[20],
 		"the restarted writer continues the open cycle",
 	)
 	require.Zero(t, second.missing[25])
@@ -249,7 +252,11 @@ func TestRebuildLagAtOrAboveDropLagDoesNotReopenTheCycle(t *testing.T) {
 	probe := newIndexProbe(store)
 	w := NewWriter(store, chain, probe, nil, 5).WithDeferredIndexes(6, 20)
 	require.NoError(t, w.CatchUp(t.Context()))
-	require.Equal(t, len(deferred.Manifest), probe.missing[0])
+	require.Equal(
+		t,
+		len(deferred.Manifest)+len(deferred.HashIndexes),
+		probe.missing[0],
+	)
 	rebuilt := false
 	for first := uint64(0); first < 30; first += 5 {
 		if probe.missing[first] == 0 {

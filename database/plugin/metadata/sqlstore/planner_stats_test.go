@@ -112,7 +112,7 @@ SELECT tx_id, MIN(added_slot) FROM utxo GROUP BY tx_id`,
 // probe so these tests keep observing the statistics refresh whatever shape
 // the production queries take.
 const statsSensitiveSQL = `SELECT id FROM utxo
-WHERE credential_tag = ? AND staking_key IS NOT NULL
+WHERE credential_tag = ? AND staking_key_id IS NOT NULL
   AND (tx_id, output_idx) IN ((?,?),(?,?))`
 
 // statsSensitivePlan returns the plan statsSensitiveSQL gets on conn.
@@ -249,8 +249,8 @@ func TestOptimizePlannerStatsRefreshesAfterUpdateOnlyRun(t *testing.T) {
 	_, err = tx.Exec(
 		"WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c " +
 			"WHERE i < 3000) INSERT INTO utxo (tx_id, output_idx, " +
-			"staking_key, credential_tag, added_slot, amount) " +
-			"SELECT 1000000 + i, i % 4, randomblob(28), 0, i, '1' FROM c",
+			"staking_key_id, credential_tag, added_slot, amount) " +
+			"SELECT 1000000 + i, i % 4, i, 0, i, '1' FROM c",
 	)
 	require.NoError(t, err)
 	require.NoError(t, tx.Commit())
@@ -371,7 +371,7 @@ func TestPreparedStatementReplansAfterOptimizeOnSameConnection(t *testing.T) {
 	stmt, err := store.writeDB.PrepareContext(
 		ctx,
 		"SELECT COUNT(*) FROM utxo WHERE credential_tag = 0 AND "+
-			"staking_key IS NOT NULL AND "+
+			"staking_key_id IS NOT NULL AND "+
 			"(tx_id, output_idx) IN ((?, ?), (?, ?)) AND "+
 			name+" = 1",
 	)
@@ -585,8 +585,8 @@ func BenchmarkPlannerStatsResume(b *testing.B) {
 		seedStakeRefLookupUtxos(b, store, rows, 4096)
 		require.NoError(b, store.UpdatePlannerStats())
 		_, err := store.writeDB.Exec(`INSERT INTO utxo (tx_id, output_idx,
-  staking_key, credential_tag, added_slot, amount)
-SELECT tx_id, output_idx + 4, staking_key, credential_tag,
+  staking_key_id, credential_tag, added_slot, amount)
+SELECT tx_id, output_idx + 4, staking_key_id, credential_tag,
   added_slot + ?, amount FROM utxo`, rows)
 		require.NoError(b, err)
 		return store
@@ -637,8 +637,8 @@ func TestResumedPlannerStatsKeepFullAnalyzeSpendPlan(t *testing.T) {
 	// Grow utxo 32x so the resumed statistics describe a much smaller table.
 	for shift := range 5 {
 		_, err := store.writeDB.Exec(`INSERT INTO utxo (tx_id, output_idx,
-  staking_key, credential_tag, added_slot, amount)
-SELECT tx_id, output_idx + ?, staking_key, credential_tag,
+  staking_key_id, credential_tag, added_slot, amount)
+SELECT tx_id, output_idx + ?, staking_key_id, credential_tag,
   added_slot + ?, amount FROM utxo`,
 			4<<shift, 3000<<shift)
 		require.NoError(t, err)
@@ -1047,7 +1047,7 @@ func TestOptimizePlannerStatsCatchUpAnalyzesAnIndexRecordedEmpty(t *testing.T) {
 	store := newFilePlannerStatsStore(t, nil)
 	ctx := t.Context()
 	seedStakeRefLookupUtxos(t, store, 3_000, 256)
-	_, err := store.writeDB.Exec("UPDATE utxo SET staking_key = NULL")
+	_, err := store.writeDB.Exec("UPDATE utxo SET staking_key_id = NULL")
 	require.NoError(t, err)
 	_, err = store.OptimizePlannerStatsContext(ctx, PlannerStatsTriggerStartup)
 	require.NoError(t, err)
@@ -1062,8 +1062,8 @@ func TestOptimizePlannerStatsCatchUpAnalyzesAnIndexRecordedEmpty(t *testing.T) {
 		"fixture must record the partial index as empty: %s", stat())
 
 	_, err = store.writeDB.Exec(`INSERT INTO utxo
- (tx_id, output_idx, staking_key, credential_tag, added_slot, amount)
-SELECT tx_id, output_idx + 100000, randomblob(28), 0, added_slot, amount
+ (tx_id, output_idx, staking_key_id, credential_tag, added_slot, amount)
+SELECT tx_id, output_idx + 100000, id + 1000000, 0, added_slot, amount
 FROM utxo`)
 	require.NoError(t, err)
 	result, err := store.OptimizePlannerStatsContext(ctx, PlannerStatsTriggerCatchUp)

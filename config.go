@@ -310,12 +310,17 @@ type Config struct {
 	barkBlockDownloadAllowPrivateAddresses                                              bool
 	barkHost                                                                            string
 	barkClientCAFilePath                                                                string
+	barkTlsCertFilePath, barkTlsKeyFilePath                                             string
 	barkArchiveMaxConcurrentFetches                                                     int
 	barkArchiveLookupsPerSecond                                                         int
 	barkArchiveCallerLookupsPerSecond                                                   int
 	barkOperatorCertificateFingerprints                                                 []string
 	barkLifecycleEnabled                                                                bool
 	barkLifecycleOperatorCertificateFingerprints                                        []string
+	barkOperatorClientCommonNames                                                       []string
+	barkLifecycleOperatorClientCommonNames                                              []string
+	barkEventPublishOperatorCertificateFingerprints                                     []string
+	barkEventPublishOperatorClientCommonNames                                           []string
 	databaseLifecycle                                                                   internalconfig.DatabaseLifecycleConfig
 	historyExpiry                                                                       HistoryExpiryConfig
 	immutableDB                                                                         ImmutableDBConfig
@@ -358,6 +363,7 @@ type Config struct {
 	shelleyKeyWatchInterval                                                             time.Duration
 	shelleyKESAgentAddress, shelleyKESAgentClientCertFile, shelleyKESAgentClientKeyFile string
 	shelleyKESAgentServerSPKISHA256                                                     string
+	shelleyKESAgentCAFile                                                               string
 	blockProducerPools                                                                  []BlockProducerPool
 	shelleyKESAgentPlaintext                                                            bool
 	shelleyKESAgentProfile                                                              string
@@ -614,19 +620,13 @@ func (c *Config) musashiPrototypeIdentity() bool {
 	)
 }
 
-// experimentalLeiosNetworkingEnabled reports whether the Leios node-to-node
-// mini-protocols (leios-fetch / leios-notify) should be offered on outbound
-// and inbound connections.
-//
-// This is enabled on the Musashi testnet (so `dingo -n musashi` fetches
-// endorser blocks and follows the Leios overlay) as well as via explicit
-// opt-in (leios run mode or a Dijkstra start era). Earlier prototype relays
-// reset any connection that opened the standalone leios-votes mini-protocol
-// (protocol 20), which the prototype does not run; that protocol is now gated
-// off for the prototype network (see EnableLeiosVotes wiring in node.go), and
-// the leios-notify / leios-fetch codecs decode the prototype's wire dialect,
-// so the Leios protocols can stay active on the Musashi testnet.
-func (c *Config) experimentalLeiosNetworkingEnabled() bool {
+// leiosNetworkingUnconditional reports whether leios-notify and leios-fetch
+// requests start on every connection, without waiting for the peer and the
+// chain to show Leios. Prototype relays on Musashi may negotiate an older
+// node-to-node version, and a leios run mode or Dijkstra start era opts in
+// explicitly. Every other node follows the chain: see
+// ouroboros.OuroborosConfig.LeiosFollowsChain.
+func (c *Config) leiosNetworkingUnconditional() bool {
 	if c.cfg == nil {
 		return false
 	}
@@ -635,13 +635,8 @@ func (c *Config) experimentalLeiosNetworkingEnabled() bool {
 		c.cfg.StartEra.IsDijkstra()
 }
 
-// leiosForgingEnabled reports whether the forger emits the ouroboros-leios
-// prototype header extension (the 12-field Dijkstra header body) on every
-// ranking block and produces endorser blocks. Only a network that runs the
-// Leios prototype expects that header: Musashi, or an explicit leios run
-// mode. A Dijkstra start era is not a Leios opt-in here, because it is also
-// how a plain Dijkstra devnet starts, and cardano-node peers on such a chain
-// decode only the 10-field Praos header body.
+// leiosForgingEnabled reports whether the forger produces endorser blocks.
+// The required Dijkstra header format is independent of this runtime opt-in.
 func (c *Config) leiosForgingEnabled() bool {
 	if c.cfg == nil {
 		return false
@@ -654,22 +649,10 @@ func (c *Config) leiosForgingEnabled() bool {
 // active. It is active on every network: a node that serves a chain carrying
 // Dijkstra's hard fork, or a private network that schedules it, must know the
 // era, and without a Dijkstra block or an enacted hard fork the era is never
-// entered. Leios runtime components stay gated by leiosRuntimeEnabled.
+// entered. Linear Leios is part of that era, so its runtime components run on
+// every network too and stay idle until the chain carries Dijkstra blocks.
 func (*Config) experimentalDijkstraEnabled() bool {
 	return true
-}
-
-// leiosRuntimeEnabled reports whether the Leios vote and pipeline managers
-// run. Beyond the explicit opt-ins, the Musashi and Dijkstra testnets
-// hard-fork into Dijkstra and run them. DijkstraNet keeps the base Ouroboros
-// protocols unless Leios is explicitly enabled.
-func (c *Config) leiosRuntimeEnabled() bool {
-	if c.cfg == nil {
-		return false
-	}
-	return c.experimentalLeiosNetworkingEnabled() ||
-		c.cfg.Network == ouroboros.NetworkCardanoDijkstra.Name ||
-		c.cfg.NetworkMagic == ouroboros.NetworkCardanoDijkstra.NetworkMagic
 }
 
 func (n *Node) configValidate() error {
@@ -710,8 +693,18 @@ func (n *Node) configValidate() error {
 			"WithBlockProducerPools replaces WithShelleyVRFKey, " +
 				"WithShelleyKESKey, WithShelleyOperationalCertificate, " +
 				"WithShelleyKESAgentSocket, WithShelleyKESAgentMode, " +
-				"WithShelleyKESAgentRemote, WithShelleyKESAgentPlaintext and " +
+				"WithShelleyKESAgentRemote, WithShelleyKESAgentCAFile, " +
+				"WithShelleyKESAgentPlaintext and " +
 				"WithShelleyKESAgentProfile and WithShelleyKESAgentShared; set them in each pool",
+		)
+	}
+	// Bark's own key pair replaces the shared one only as a pair: a half
+	// pair would otherwise leave Bark serving plaintext with no error.
+	if (n.config.cfg.BarkTlsCertFilePath == "") !=
+		(n.config.cfg.BarkTlsKeyFilePath == "") {
+		return errors.New(
+			"WithBarkTlsCertFilePath and WithBarkTlsKeyFilePath must be " +
+				"set together (only one is set)",
 		)
 	}
 	if n.config.cfg.ShelleyKESAgentShared && !sharedKESAgentUsesSignMode(
@@ -1061,6 +1054,8 @@ func (c *Config) syncCompatFields() {
 	c.barkBlockDownloadAllowPrivateAddresses = c.cfg.BarkBlockDownloadAllowPrivateAddresses
 	c.barkHost = c.cfg.BarkHost
 	c.barkClientCAFilePath = c.cfg.BarkClientCAFilePath
+	c.barkTlsCertFilePath = c.cfg.BarkTlsCertFilePath
+	c.barkTlsKeyFilePath = c.cfg.BarkTlsKeyFilePath
 	c.barkArchiveMaxConcurrentFetches = c.cfg.BarkArchiveMaxConcurrentFetches
 	c.barkArchiveLookupsPerSecond = c.cfg.BarkArchiveLookupsPerSecond
 	c.barkArchiveCallerLookupsPerSecond = c.cfg.BarkArchiveCallerLookupsPerSecond
@@ -1070,6 +1065,18 @@ func (c *Config) syncCompatFields() {
 	c.barkLifecycleEnabled = c.cfg.BarkLifecycleEnabled
 	c.barkLifecycleOperatorCertificateFingerprints = slices.Clone(
 		c.cfg.BarkLifecycleOperatorCertificateFingerprints,
+	)
+	c.barkOperatorClientCommonNames = slices.Clone(
+		c.cfg.BarkOperatorClientCommonNames,
+	)
+	c.barkLifecycleOperatorClientCommonNames = slices.Clone(
+		c.cfg.BarkLifecycleOperatorClientCommonNames,
+	)
+	c.barkEventPublishOperatorCertificateFingerprints = slices.Clone(
+		c.cfg.BarkEventPublishOperatorCertificateFingerprints,
+	)
+	c.barkEventPublishOperatorClientCommonNames = slices.Clone(
+		c.cfg.BarkEventPublishOperatorClientCommonNames,
 	)
 	c.databaseLifecycle = c.cfg.DatabaseLifecycle
 	c.corsAllowedOrigins, c.intersectTip = c.cfg.CORSAllowedOrigins, c.cfg.IntersectTip
@@ -1199,6 +1206,7 @@ func (c *Config) syncCompatFields() {
 	c.shelleyKESAgentSocket, c.shelleyKESAgentMode, c.shelleyKESAgentSignTimeout = c.cfg.ShelleyKESAgentSocket, c.cfg.ShelleyKESAgentMode, c.cfg.ShelleyKESAgentSignTimeout
 	c.shelleyKESAgentAddress, c.shelleyKESAgentClientCertFile, c.shelleyKESAgentClientKeyFile = c.cfg.ShelleyKESAgentAddress, c.cfg.ShelleyKESAgentClientCertFile, c.cfg.ShelleyKESAgentClientKeyFile
 	c.shelleyKESAgentServerSPKISHA256 = c.cfg.ShelleyKESAgentServerSPKISHA256
+	c.shelleyKESAgentCAFile = c.cfg.ShelleyKESAgentCAFile
 	c.shelleyKeyWatchInterval = c.cfg.ShelleyKeyWatchInterval
 	c.blockProducerPools = slices.Clone(c.cfg.BlockProducerPools)
 	c.shelleyKESAgentPlaintext = c.cfg.ShelleyKESAgentPlaintext
@@ -2144,6 +2152,20 @@ func WithShelleyKESAgentRemote(
 	}
 }
 
+// WithShelleyKESAgentCAFile sets a PEM bundle of the CAs that may sign the
+// remote KES agent's server certificate (CARDANO_SHELLEY_KES_AGENT_CA_FILE),
+// verified for the address's host name in place of the system roots; with a
+// server SPKI pin from WithShelleyKESAgentRemote the agent must pass both.
+// The bundle, and the client certificate and key, are read again for a new
+// session whenever they change on disk. Empty, the default, uses the system
+// roots or the pin alone.
+func WithShelleyKESAgentCAFile(path string) ConfigOptionFunc {
+	return func(c *Config) {
+		c.cfg.ShelleyKESAgentCAFile = path
+		c.shelleyKESAgentCAFile = path
+	}
+}
+
 // BarkEventSource names one node whose Bark EventService this node follows.
 type BarkEventSource = internalconfig.BarkEventSource
 
@@ -2166,7 +2188,8 @@ type BlockProducerPool = internalconfig.BlockProducerPool
 // the single-pool WithShelleyVRFKey, WithShelleyKESKey,
 // WithShelleyOperationalCertificate, WithShelleyKESAgentSocket,
 // WithShelleyKESAgentMode, WithShelleyKESAgentRemote,
-// WithShelleyKESAgentPlaintext, WithShelleyKESAgentProfile and
+// WithShelleyKESAgentCAFile, WithShelleyKESAgentPlaintext,
+// WithShelleyKESAgentProfile and
 // WithShelleyKESAgentShared options; New
 // refuses a config that sets any of them beside the pools.
 // WithShelleyKESAgentSignTimeout and WithShelleyKeyWatchInterval apply to
@@ -2224,8 +2247,8 @@ func WithShelleyKESAgentShared(shared bool) ConfigOptionFunc {
 // signing key file (DINGO_LEIOS_VOTE_SIGNING_KEY_FILE): a Cardano text
 // envelope, a JSON array of envelopes, or a legacy raw hex scalar. When set on
 // a block producer, the node emits votes for endorser blocks for the committee
-// seats the keys hold. Experimental; runs with the Leios runtime (leios
-// runMode, the Musashi or Dijkstra network, or a Dijkstra start era).
+// seats the keys hold. Experimental; votes start once the chain reaches
+// Dijkstra.
 func WithLeiosVoteSigningKeyFile(path string) ConfigOptionFunc {
 	return func(c *Config) {
 		c.cfg.LeiosVoteSigningKeyFile = path
@@ -2247,7 +2270,7 @@ func WithLeiosPersistenceRetentionSlots(slots uint64) ConfigOptionFunc {
 // kept off-chain and overridable here rather than as protocol parameters.
 // When unset, the one-second reference defaults are converted to the Shelley
 // slot duration, rounding up to whole slots. Explicit overrides remain slot
-// counts. Experimental, leios runMode only.
+// counts. Experimental.
 func WithLeiosPipelineTiming(timing leios.PipelineTiming) ConfigOptionFunc {
 	return func(c *Config) {
 		t := timing
@@ -2494,6 +2517,27 @@ func WithBarkClientCAFilePath(path string) ConfigOptionFunc {
 	}
 }
 
+// WithBarkTlsCertFilePath sets the TLS certificate Bark serves, paired with
+// WithBarkTlsKeyFilePath. Empty, Bark serves the shared certificate set by
+// WithUtxorpcTlsCertFilePath; setting it leaves UTxO RPC's certificate
+// unchanged.
+func WithBarkTlsCertFilePath(path string) ConfigOptionFunc {
+	return func(c *Config) {
+		c.cfg.BarkTlsCertFilePath = path
+		c.barkTlsCertFilePath = path
+	}
+}
+
+// WithBarkTlsKeyFilePath sets the TLS private key Bark serves, paired with
+// WithBarkTlsCertFilePath. Empty, Bark serves the shared key set by
+// WithUtxorpcTlsKeyFilePath; setting it leaves UTxO RPC's key unchanged.
+func WithBarkTlsKeyFilePath(path string) ConfigOptionFunc {
+	return func(c *Config) {
+		c.cfg.BarkTlsKeyFilePath = path
+		c.barkTlsKeyFilePath = path
+	}
+}
+
 // WithBarkArchiveMaxConcurrentFetches bounds how many Bark ArchiveService
 // FetchBlock requests are served at once. Zero selects Bark's default.
 func WithBarkArchiveMaxConcurrentFetches(limit int) ConfigOptionFunc {
@@ -2524,13 +2568,57 @@ func WithBarkArchiveCallerLookupsPerSecond(rate int) ConfigOptionFunc {
 }
 
 // WithBarkOperatorCertificateFingerprints pins the client certificates that
-// may call Bark's database service. Empty leaves the service anonymous.
+// may call Bark's database service. Empty, with no common names either, leaves
+// the service anonymous.
 func WithBarkOperatorCertificateFingerprints(
 	fingerprints []string,
 ) ConfigOptionFunc {
 	return func(c *Config) {
 		c.cfg.BarkOperatorCertificateFingerprints = slices.Clone(fingerprints)
 		c.barkOperatorCertificateFingerprints = slices.Clone(fingerprints)
+	}
+}
+
+// WithBarkOperatorClientCommonNames lists the client certificate common
+// names that may call Bark's database service. A listed name is admitted
+// only from a certificate the Bark client CA verified whose subject is that
+// common name alone and whose extended key usage explicitly includes client
+// authentication, so the client can renew its certificate without a
+// configuration change. Empty adds nothing; with no fingerprints either the
+// service stays anonymous.
+func WithBarkOperatorClientCommonNames(names []string) ConfigOptionFunc {
+	return func(c *Config) {
+		c.cfg.BarkOperatorClientCommonNames = slices.Clone(names)
+		c.barkOperatorClientCommonNames = slices.Clone(names)
+	}
+}
+
+// WithBarkEventPublishOperatorCertificateFingerprints pins the client
+// certificates that may call Bark EventService's Publish and PublishBatch
+// once publishing is enabled. Subscriptions and schema calls stay open.
+// Empty, with no common names either, leaves publishing anonymous.
+func WithBarkEventPublishOperatorCertificateFingerprints(
+	fingerprints []string,
+) ConfigOptionFunc {
+	return func(c *Config) {
+		c.cfg.BarkEventPublishOperatorCertificateFingerprints = slices.Clone(
+			fingerprints,
+		)
+		c.barkEventPublishOperatorCertificateFingerprints = slices.Clone(
+			fingerprints,
+		)
+	}
+}
+
+// WithBarkEventPublishOperatorClientCommonNames lists the client certificate
+// common names that may call Bark EventService's Publish and PublishBatch,
+// as WithBarkOperatorClientCommonNames does for the database service.
+func WithBarkEventPublishOperatorClientCommonNames(
+	names []string,
+) ConfigOptionFunc {
+	return func(c *Config) {
+		c.cfg.BarkEventPublishOperatorClientCommonNames = slices.Clone(names)
+		c.barkEventPublishOperatorClientCommonNames = slices.Clone(names)
 	}
 }
 
@@ -2579,8 +2667,8 @@ func WithBarkLifecycleEnabled(enabled bool) ConfigOptionFunc {
 }
 
 // WithBarkLifecycleOperatorCertificateFingerprints pins the client
-// certificates that may call Bark's lifecycle service. Empty leaves the
-// service anonymous.
+// certificates that may call Bark's lifecycle service. Empty, with no common
+// names either, leaves the service anonymous.
 func WithBarkLifecycleOperatorCertificateFingerprints(
 	fingerprints []string,
 ) ConfigOptionFunc {
@@ -2591,6 +2679,18 @@ func WithBarkLifecycleOperatorCertificateFingerprints(
 		c.barkLifecycleOperatorCertificateFingerprints = slices.Clone(
 			fingerprints,
 		)
+	}
+}
+
+// WithBarkLifecycleOperatorClientCommonNames lists the client certificate
+// common names that may call Bark's lifecycle service, as
+// WithBarkOperatorClientCommonNames does for the database service.
+func WithBarkLifecycleOperatorClientCommonNames(
+	names []string,
+) ConfigOptionFunc {
+	return func(c *Config) {
+		c.cfg.BarkLifecycleOperatorClientCommonNames = slices.Clone(names)
+		c.barkLifecycleOperatorClientCommonNames = slices.Clone(names)
 	}
 }
 

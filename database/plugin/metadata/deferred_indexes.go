@@ -104,3 +104,25 @@ type DeferredIndexProgressBuilder interface {
 		after func(string, time.Duration),
 	) error
 }
+
+// HashIndexDeferrer is the IndexerDB writer's control of deferred.HashIndexes.
+// While they are dropped the store resolves replayed rows from an in-memory
+// map of the live outputs, so only a single sequential replay writer may
+// write identity rows.
+type HashIndexDeferrer interface {
+	// DropHashIndexesContext records the durable marker and drops the hash
+	// indexes.
+	DropHashIndexesContext(ctx context.Context) error
+	// BuildHashIndexesContext rebuilds them as unique indexes and clears the
+	// marker. It fails when the rows written without them repeat a hash.
+	BuildHashIndexesContext(ctx context.Context) error
+	// HashIndexesDeferred reports whether they are dropped, or may be after
+	// a failed drop whose outcome could not be read back.
+	HashIndexesDeferred() bool
+	// HasAppliedTransactionsAfterSlot reports whether the store holds a
+	// transaction applied after slot.
+	HasAppliedTransactionsAfterSlot(
+		ctx context.Context,
+		slot uint64,
+	) (bool, error)
+}

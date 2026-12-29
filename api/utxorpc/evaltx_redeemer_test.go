@@ -30,6 +30,7 @@ import (
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	gdijkstra "github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	mockledger "github.com/blinklabs-io/ouroboros-mock/ledger"
 	pdata "github.com/blinklabs-io/plutigo/data"
@@ -251,7 +252,9 @@ func evalTxWithLimit(
 	for _, version := range []wireVersion{wireV1Alpha, wireV1Beta} {
 		srv := &submitServiceServer{
 			utxorpc: NewUtxorpc(UtxorpcConfig{
-				Logger:           slog.New(slog.NewJSONHandler(io.Discard, nil)),
+				Logger: slog.New(
+					slog.NewJSONHandler(io.Discard, nil),
+				),
 				LedgerState:      stub,
 				QueryDatabase:    stubQueryDB(stub),
 				MaxResponseBytes: maxResponseBytes,
@@ -553,7 +556,7 @@ func TestEvalTxBoundsScriptTraceBytes(t *testing.T) {
 	const bigSize = 400 << 10
 	big := func(c byte) string { return strings.Repeat(string(c), bigSize) }
 	bigTraces := [][]string{{big('a'), big('b'), big('c')}, {"tail"}}
-	// Empty messages encode to nothing but their tag and length prefix.
+	// Empty messages isolate the per-trace protobuf overhead.
 	emptyTraces := [][]string{make([]string, 100), {"tail"}}
 	for _, tc := range []struct {
 		name             string
@@ -578,8 +581,9 @@ func TestEvalTxBoundsScriptTraceBytes(t *testing.T) {
 			traces:           emptyTraces,
 			maxResponseBytes: 100,
 			// A v1alpha trace with an empty message is 2 bytes, its tag and
-			// length; a v1beta one adds 2 bytes for its spend purpose.
-			wantLen: [2]int{50, 25},
+			// length; v1beta adds 2 bytes each for its spend purpose and
+			// explicitly present zero index.
+			wantLen: [2]int{50, 16},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -704,8 +708,10 @@ func dijkstraTracingFailureEval(
 	redeemers := map[lcommon.RedeemerKey]lcommon.RedeemerValue{}
 	for i, script := range scripts {
 		keys[i] = lcommon.RedeemerKey{
-			Tag:   lcommon.RedeemerTagMint,
-			Index: uint32(slices.Index(sorted, script.Hash())), //nolint:gosec // two policies
+			Tag: lcommon.RedeemerTagMint,
+			Index: uint32(
+				slices.Index(sorted, script.Hash()),
+			), //nolint:gosec // two policies
 		}
 		assets[script.Hash()] = map[cbor.ByteString]lcommon.MultiAssetTypeMint{
 			cbor.NewByteString([]byte("t")): big.NewInt(1),
@@ -743,11 +749,16 @@ func dijkstraTracingFailureEval(
 		costModels[key] = model
 	}
 	pp := &gdijkstra.DijkstraProtocolParameters{
-		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-			Major: gdijkstra.MinProtocolVersionDijkstra,
+		ConwayProtocolParameters: conway.ConwayProtocolParameters{
+			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+				Major: gdijkstra.MinProtocolVersionDijkstra,
+			},
+			CostModels: costModels,
+			MaxTxExUnits: lcommon.ExUnits{
+				Memory: 10_000_000,
+				Steps:  10_000_000,
+			},
 		},
-		CostModels:   costModels,
-		MaxTxExUnits: lcommon.ExUnits{Memory: 10_000_000, Steps: 10_000_000},
 	}
 	return func(ctx context.Context) error {
 		_, _, _, err := eras.EvaluateTxDijkstra(

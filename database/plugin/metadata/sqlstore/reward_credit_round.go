@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -522,8 +523,8 @@ func (s *Store) claimUnfoldedRewardCredits(
 			reads := newFoldReads()
 			var err error
 			ret, err = s.claimUnfoldedRewardCreditsIn(
-				db, ctx, reads, "reward_account_output rao", where, epochs,
-				args...,
+				db, ctx, reads, "reward_account_output AS rao", where, epochs,
+				0, args...,
 			)
 			if err != nil {
 				return err
@@ -537,7 +538,8 @@ func (s *Store) claimUnfoldedRewardCredits(
 
 // claimUnfoldedRewardCreditsIn claims the unfolded credits of the credited
 // rounds that the where condition selects. from is the source the query reads
-// them from, reward_account_output under the alias rao. The account and
+// them from, reward_account_output under the alias rao, and a positive limit
+// claims only the first limit of them in key order. The account and
 // reward_live_stake rows of the claimed credentials are read once and kept in
 // reads, for the credit that follows the claim.
 func (s *Store) claimUnfoldedRewardCreditsIn(
@@ -547,6 +549,7 @@ func (s *Store) claimUnfoldedRewardCreditsIn(
 	from string,
 	where string,
 	epochs []any,
+	limit int,
 	args ...any,
 ) ([]*models.RewardAccountOutput, error) {
 	if len(epochs) > 0 {
@@ -554,8 +557,12 @@ func (s *Store) claimUnfoldedRewardCreditsIn(
 		bound = append(bound, args...)
 		args = append(bound, epochs...)
 	}
-	query := s.claimUnfoldedRewardCreditsSQL(from, where, len(epochs))
-	rows, err := db.QueryContext(ctx, s.dialect.Rebind(query), args...)
+	query := s.claimUnfoldedRewardCreditsSQL(from, where, len(epochs), limit > 0)
+	selectArgs := args
+	if limit > 0 {
+		selectArgs = append(slices.Clip(args), limit)
+	}
+	rows, err := db.QueryContext(ctx, s.dialect.Rebind(query), selectArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("claim unfolded reward credits: %w", err)
 	}
@@ -575,25 +582,19 @@ func (s *Store) claimUnfoldedRewardCreditsIn(
 			refs = append(refs, ref)
 		}
 	}
-	chunk := max(1, s.dialect.ParameterLimit())
 	// Folding writes reward_account_output only; the claimed amounts reach
 	// account.reward through the caller's own bracketed write.
 	err = s.drepPower().
-		trackDRepPendingKeys(ctx, db, refs, s.foldAccountKeys(reads), func(ctx context.Context) error {
-			for start := 0; start < len(ret); start += chunk {
-				end := min(start+chunk, len(ret))
-				ids := make([]any, 0, end-start)
-				for _, output := range ret[start:end] {
-					ids = append(ids, output.ID)
-				}
-				if _, err := db.ExecContext(ctx, s.dialect.Rebind(
-					`UPDATE reward_account_output SET folded = TRUE WHERE id IN (`+
-						bindPlaceholders(len(ids))+`)`,
-				), ids...); err != nil {
-					return fmt.Errorf("fold claimed reward credits: %w", err)
-				}
+		trackDRepPendingClaim(ctx, db, ret, refs, s.foldAccountKeys(reads), func(ctx context.Context) error {
+			if len(ret) == 0 {
+				return nil
 			}
-			return nil
+			if s.dialect.Name() != "sqlite" {
+				return s.foldRewardAccountOutputs(ctx, db, ret)
+			}
+			return s.foldSelectedRewardCredits(
+				ctx, db, from, where, len(epochs), limit > 0, args, ret,
+			)
 		})
 	if err != nil {
 		return nil, err
@@ -622,7 +623,7 @@ func (s *Store) ClaimPendingRewardCreditsForCredential(
 }
 
 // ClaimUnfoldedRewardCredits claims up to limit unfolded credits of one
-// credited round, in row order.
+// credited round, in natural-key order.
 func (s *Store) ClaimUnfoldedRewardCredits(
 	snapshotEpoch uint64,
 	limit int,
@@ -639,34 +640,14 @@ func (s *Store) ClaimUnfoldedRewardCredits(
 	err = s.withWriteTransaction(
 		txn,
 		func(db queryer, ctx context.Context) error {
-			// The ids are selected on their own, from the pending-round index
-			// down to the epoch, and the rows are then read by primary key.
-			// Folded into one statement, SQLite drives it from the (spendable,
-			// guarded) prefix of that index, which visits every spendable,
-			// unguarded row, folded or not, for each claim.
-			rows, err := db.QueryContext(ctx, s.dialect.Rebind(
-				unfoldedRewardOutputIDsSQL,
-			), epoch, limit)
-			if err != nil {
-				return fmt.Errorf("select unfolded reward credits: %w", err)
-			}
-			ids, err := scanRewardCreditIDs(rows)
+			reads := newFoldReads()
+			var err error
+			ret, err = s.claimUnfoldedRewardCreditsIn(
+				db, ctx, reads, s.claimRoundFrom(), claimRoundWhere, nil,
+				limit, epoch,
+			)
 			if err != nil {
 				return err
-			}
-			chunk := max(1, s.dialect.ParameterLimit())
-			reads := newFoldReads()
-			for start := 0; start < len(ids); start += chunk {
-				end := min(start+chunk, len(ids))
-				claimed, err := s.claimUnfoldedRewardCreditsIn(
-					db, ctx, reads, s.claimByIDFrom(),
-					"rao.id IN ("+bindPlaceholders(end-start)+")", nil,
-					ids[start:end]...,
-				)
-				if err != nil {
-					return err
-				}
-				ret = append(ret, claimed...)
 			}
 			s.stashFoldReads(txn, reads)
 			return nil
@@ -677,72 +658,139 @@ func (s *Store) ClaimUnfoldedRewardCredits(
 
 // claimUnfoldedRewardCreditsSQL selects the unfolded credits of the credited
 // rounds that the where condition selects, read from from, which names
-// reward_account_output under the alias rao.
+// reward_account_output under the alias rao. A limited claim names one epoch
+// and takes its first rows in natural-key order.
 func (s *Store) claimUnfoldedRewardCreditsSQL(
 	from, where string,
 	epochCount int,
+	limited bool,
 ) string {
-	credited := "SELECT snapshot_epoch FROM reward_credit_round"
-	if epochCount > 0 {
-		credited += " WHERE snapshot_epoch IN (" +
-			bindPlaceholders(epochCount) + ")"
-	}
 	query := `-- name: ClaimUnfoldedRewardCredits :many
 SELECT ` + rewardAccountOutputColumns + `
 FROM ` + from + `
-WHERE ` + where + `
-  AND rao.spendable AND NOT rao.guarded AND NOT rao.folded
-  AND rao.epoch IN (` + credited + `)
-ORDER BY rao.id`
+WHERE ` + claimableRewardCredits(where, epochCount) + `
+ORDER BY rao.epoch, rao.pool_key_hash, rao.credential_tag, rao.staking_key,
+    rao.reward_type`
+	if limited {
+		query += `
+LIMIT ?`
+	}
 	if s.dialect.Name() != "sqlite" {
 		query += " FOR UPDATE"
 	}
 	return query
 }
 
-// claimByIDFrom is the source of a claim that names its credits by id. The
-// rows are read by primary key: SQLite otherwise weighs the round-epoch
-// subquery against idx_reward_account_output_epoch_pool_cred_type on
-// statistics taken when the table was small, which put a few rows behind each
-// epoch, and can search every credit of every credited round to keep the
-// listed ids. NOT INDEXED leaves SQLite only the primary key.
-func (s *Store) claimByIDFrom() string {
-	if s.dialect.Name() == "sqlite" {
-		return "reward_account_output rao NOT INDEXED"
+// claimableRewardCredits narrows where to the unfolded credits of the
+// credited rounds.
+func claimableRewardCredits(where string, epochCount int) string {
+	credited := "SELECT snapshot_epoch FROM reward_credit_round"
+	if epochCount > 0 {
+		credited += " WHERE snapshot_epoch IN (" +
+			bindPlaceholders(epochCount) + ")"
 	}
-	return "reward_account_output rao"
+	return where + `
+  AND rao.spendable AND NOT rao.guarded AND NOT rao.folded
+  AND rao.epoch IN (` + credited + `)`
 }
 
-const unfoldedRewardOutputIDsSQL = `
-SELECT o.id FROM reward_account_output o
-WHERE o.epoch = ? AND o.spendable = TRUE AND o.guarded = FALSE
-  AND o.folded = FALSE
-ORDER BY o.id LIMIT ?`
+// foldSelectedRewardCredits marks folded the rows a SQLite claim has just
+// selected, by repeating its condition, bounded for a limited claim by the
+// last key it returned. SQLite serializes writers, so both see the same rows.
+// A list of keys would leave the planner free to scan the table instead of
+// seeking it.
+func (s *Store) foldSelectedRewardCredits(
+	ctx context.Context,
+	db queryer,
+	from, where string,
+	epochCount int,
+	limited bool,
+	args []any,
+	selected []*models.RewardAccountOutput,
+) error {
+	condition := claimableRewardCredits(where, epochCount)
+	if limited {
+		last := selected[len(selected)-1]
+		condition += `
+  AND (rao.pool_key_hash, rao.credential_tag, rao.staking_key,
+    rao.reward_type) <= (?, ?, ?, ?)`
+		args = append(slices.Clip(args), last.PoolKeyHash, last.CredentialTag,
+			last.StakingKey, last.RewardType)
+	}
+	if _, err := db.ExecContext(ctx, s.dialect.Rebind(
+		"UPDATE "+from+" SET folded = TRUE WHERE "+condition), args...,
+	); err != nil {
+		return fmt.Errorf("fold claimed reward credits: %w", err)
+	}
+	return nil
+}
 
-func scanRewardCreditIDs(rows *sql.Rows) ([]any, error) {
-	defer rows.Close()
-	var ids []any
-	for rows.Next() {
-		var id uint
-		if err := rows.Scan(&id); err != nil {
-			return nil, fmt.Errorf("scan unfolded reward credit id: %w", err)
+// claimRoundFrom is the source of a claim of one round's next credits. The
+// pending-round index holds the unfolded rows of an epoch in natural-key
+// order; reading the epoch through the primary key would visit every folded
+// row ahead of them on each claim. SQLite and MySQL are told the index, as
+// their statistics can favour the primary key.
+func (s *Store) claimRoundFrom() string {
+	switch s.dialect.Name() {
+	case "sqlite":
+		return "reward_account_output AS rao INDEXED BY idx_reward_account_output_pending_round"
+	case "mysql":
+		return "reward_account_output AS rao FORCE INDEX (idx_reward_account_output_pending_round)"
+	default:
+		return "reward_account_output AS rao"
+	}
+}
+
+// claimRoundWhere names the flags as equalities so the pending-round index
+// matches them.
+const claimRoundWhere = `rao.epoch = ? AND rao.spendable = TRUE
+  AND rao.guarded = FALSE AND rao.folded = FALSE`
+
+// rewardOutputByPrimaryKey makes SQLite read reward_account_output through
+// its primary key, which is the table itself; NOT INDEXED does not on a
+// WITHOUT ROWID table. The name is the one SQLite gives that key.
+const rewardOutputByPrimaryKey = " INDEXED BY sqlite_autoindex_reward_account_output_1"
+
+// rewardOutputKeyColumns is the number of columns in the natural key of
+// reward_account_output.
+const rewardOutputKeyColumns = 5
+
+// foldRewardAccountOutputs marks the named outputs folded by natural key, on
+// PostgreSQL and MySQL, where the claim locked exactly those rows.
+func (s *Store) foldRewardAccountOutputs(
+	ctx context.Context,
+	db queryer,
+	outputs []*models.RewardAccountOutput,
+) error {
+	chunk := max(1, s.dialect.ParameterLimit()/rewardOutputKeyColumns)
+	for start := 0; start < len(outputs); start += chunk {
+		part := outputs[start:min(start+chunk, len(outputs))]
+		args := make([]any, 0, len(part)*rewardOutputKeyColumns)
+		for _, output := range part {
+			args = append(args, output.Epoch, output.PoolKeyHash,
+				output.CredentialTag, output.StakingKey, output.RewardType)
 		}
-		ids = append(ids, id)
+		keys := strings.TrimSuffix(
+			strings.Repeat("(?, ?, ?, ?, ?),", len(part)), ",",
+		)
+		if _, err := db.ExecContext(ctx, s.dialect.Rebind(`
+UPDATE reward_account_output SET folded = TRUE
+WHERE (epoch, pool_key_hash, credential_tag, staking_key, reward_type)
+  IN (`+keys+`)`), args...); err != nil {
+			return fmt.Errorf("fold claimed reward credits: %w", err)
+		}
 	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("read unfolded reward credit ids: %w", err)
-	}
-	return ids, nil
+	return nil
 }
 
 // rollbackUnfoldRewardAccountOutputsSQL unfolds the outputs of the rounds a
-// rollback undoes, found through the epoch-leading unique index. With current
+// rollback undoes, found through the epoch-leading primary key. With current
 // planner statistics SQLite scans the whole table for it, so SQLite is told
 // to use the index.
 func (s *Store) rollbackUnfoldRewardAccountOutputsSQL() string {
 	table := "reward_account_output"
 	if s.dialect.Name() == "sqlite" {
-		table += " INDEXED BY idx_reward_account_output_epoch_pool_cred_type"
+		table += rewardOutputByPrimaryKey
 	}
 	return `
 UPDATE ` + table + ` SET folded = FALSE
@@ -844,7 +892,7 @@ func (s *Store) pendingRewardCreditTotals(
 // pendingRewardCreditRowsSQL selects the unfolded credits of the credited
 // rounds. The flag equalities and the epoch IN list are the four columns of
 // idx_reward_account_output_pending_round, so only the credited rounds'
-// unfolded rows are visited, in row-id order, and no credential-keyed index
+// unfolded rows are visited, in natural-key order, and no credential-keyed index
 // is involved. Totalling in Go avoids a sort for GROUP BY. With current
 // planner statistics SQLite judges the low-cardinality flag columns useless
 // and scans the table, so SQLite is told to use the index.
@@ -899,11 +947,11 @@ func scanRewardAccountOutputRow(
 	rows *sql.Rows,
 ) (*models.RewardAccountOutput, error) {
 	var output models.RewardAccountOutput
-	var id, epoch, tag, captured, boundary int64
+	var epoch, tag, captured, boundary int64
 	var amount string
 	if err := rows.Scan(
 		&output.StakingKey, &output.PoolKeyHash, &output.RewardType,
-		&id, &epoch, &tag, &amount, &output.Spendable, &output.Guarded,
+		&epoch, &tag, &amount, &output.Spendable, &output.Guarded,
 		&captured, &boundary,
 	); err != nil {
 		return nil, err
@@ -912,7 +960,6 @@ func scanRewardAccountOutputRow(
 	if err != nil {
 		return nil, err
 	}
-	output.ID = uint(id)                   //nolint:gosec
 	output.Epoch = uint64(epoch)           //nolint:gosec
 	output.CredentialTag = uint8(tag)      //nolint:gosec
 	output.CapturedSlot = uint64(captured) //nolint:gosec
@@ -922,7 +969,7 @@ func scanRewardAccountOutputRow(
 }
 
 const rewardAccountOutputColumns = `staking_key, pool_key_hash, reward_type,
-    id, epoch, credential_tag, amount, spendable, guarded, captured_slot,
+    epoch, credential_tag, amount, spendable, guarded, captured_slot,
     boundary_slot`
 
 func (s *Store) GetRewardAccountOutputsForCredential(
@@ -1015,7 +1062,7 @@ ORDER BY rao.epoch, rao.pool_key_hash, rao.reward_type`),
 }
 
 // IterateUnfoldedRewardAccountOutputs calls fn with every spendable,
-// unguarded output not yet folded, of any epoch, in row order.
+// unguarded output not yet folded, of any epoch, in natural-key order.
 func (s *Store) IterateUnfoldedRewardAccountOutputs(
 	txn types.Txn,
 	fn func(*models.RewardAccountOutput) error,
@@ -1028,7 +1075,7 @@ func (s *Store) IterateUnfoldedRewardAccountOutputs(
 SELECT `+rewardAccountOutputColumns+`
 FROM reward_account_output
 WHERE spendable = TRUE AND guarded = FALSE AND folded = FALSE
-ORDER BY id`)
+ORDER BY epoch, pool_key_hash, credential_tag, staking_key, reward_type`)
 	if err != nil {
 		return fmt.Errorf("iterate unfolded reward account outputs: %w", err)
 	}
@@ -1072,8 +1119,8 @@ ORDER BY pool_key_hash, credential_tag, staking_key, reward_type`),
 // GetRewardAccountOutputsAfter returns up to limit of the epoch's reward
 // account outputs that follow after in pool key hash, credential tag, staking
 // key and reward type order; a nil after starts at the first. The order is
-// that of idx_reward_account_output_epoch_pool_cred_type, so each page seeks
-// the index from after instead of sorting the rest of the epoch.
+// that of the primary key, so each page seeks it from after instead of sorting
+// the rest of the epoch.
 func (s *Store) GetRewardAccountOutputsAfter(
 	epoch uint64,
 	after *models.RewardAccountOutput,
@@ -1093,7 +1140,7 @@ func (s *Store) GetRewardAccountOutputsAfter(
 	}
 	table := "reward_account_output"
 	if s.dialect.Name() == "sqlite" {
-		table += " INDEXED BY idx_reward_account_output_epoch_pool_cred_type"
+		table += rewardOutputByPrimaryKey
 	}
 	query := `
 SELECT ` + rewardAccountOutputColumns + `

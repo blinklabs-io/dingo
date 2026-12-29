@@ -242,7 +242,7 @@ FROM (SELECT 0 AS credential_tag, x'11' AS staking_key) a`)
 						require.NotContains(t, plan, "pending_round",
 							"%s: statement %s\nplan %s", step.name, statement, plan)
 					}
-					require.Regexp(t, `INDEX|INTEGER PRIMARY KEY`, plan,
+					require.Regexp(t, `INDEX|PRIMARY KEY`, plan,
 						"%s: statement %s\nplan %s", step.name, statement, plan)
 				}
 				require.Positive(t, checked, step.name)

@@ -414,6 +414,7 @@ func TestLedgerStateAcquireParams(t *testing.T) {
 		`{"point":{"slot":1,"id":"00"}}`:   `cannot decode given hash digest from base16 text`,
 		`{"point":{"slot":"x","id":"` + hashA + `"}}`: `Error in $.slot: parsing Word64 failed, expected Number, but encountered String`,
 		`{"point":{"slot":1.5,"id":"` + hashA + `"}}`: `Error in $.slot: parsing Word64 failed, value is either floating or will cause over or underflow 1.5`,
+		`{"point":{"slot":"x"}}`:                      `Error in $.slot: parsing Word64 failed, expected Number, but encountered String`,
 	} {
 		reply := s.call("acquireLedgerState", params)
 		require.Contains(t, reply, "-32600", params)

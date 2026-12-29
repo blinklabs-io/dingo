@@ -249,6 +249,52 @@ func byDrep(t *testing.T, s *badgerutxo.Store, drep byte) []byte {
 	return keys
 }
 
+func TestAccountRefsByDrepsFollowsActiveDelegation(t *testing.T) {
+	t.Parallel()
+	s := open(t, t.TempDir())
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	bootstrap(t, s, point(1, 0x01))
+	read := func(dreps ...byte) []badgerutxo.AccountRef {
+		t.Helper()
+		keys := make([]badgerutxo.AccountRef, 0, len(dreps))
+		for _, drep := range dreps {
+			keys = append(keys, badgerutxo.AccountRef{Key: []byte{drep}})
+		}
+		var refs []badgerutxo.AccountRef
+		require.NoError(t, s.AccountRefsByDreps(keys, func(ref badgerutxo.AccountRef) error {
+			refs = append(refs, ref)
+			return nil
+		}))
+		return refs
+	}
+	applyAccounts(t, s, point(10, 0x10),
+		acct(1, 0, 'd', true, 0),
+		acct(2, 0, 'd', true, 0),
+		acct(3, 0, 'd', false, 0),
+		acct(4, 0, 'e', true, 0),
+	)
+	require.Equal(t, []badgerutxo.AccountRef{
+		{Tag: 0, Key: []byte{1, 1}},
+		{Tag: 0, Key: []byte{2, 2}},
+	}, read('d'))
+	require.Equal(t, []badgerutxo.AccountRef{
+		{Tag: 0, Key: []byte{4, 4}},
+		{Tag: 0, Key: []byte{1, 1}},
+		{Tag: 0, Key: []byte{2, 2}},
+	}, read('e', 'd', 'd'))
+	require.Empty(t, read())
+	require.Empty(t, read('f'))
+	applyAccounts(t, s, point(20, 0x20),
+		acct(1, 0, 'e', true, 0),
+		acct(2, 0, 'd', false, 0),
+	)
+	require.Empty(t, read('d'))
+	require.Equal(t, []badgerutxo.AccountRef{
+		{Tag: 0, Key: []byte{1, 1}},
+		{Tag: 0, Key: []byte{4, 4}},
+	}, read('e'))
+}
+
 // The secondary keys follow an account's delegation and drop it when it
 // stops being active.
 func TestAccountSecondaryKeysFollowTheAccount(t *testing.T) {

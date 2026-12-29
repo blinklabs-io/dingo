@@ -357,20 +357,20 @@ func (s *Set) AccountsByDreps(
 ) ([]models.StakeCredentialRef, error) {
 	var refs []models.StakeCredentialRef
 	seen := make(map[string]struct{})
+	keys := make([]badgerutxo.AccountRef, 0, len(dreps))
 	for _, drep := range dreps {
-		err := s.store.AccountsByDrep(
-			drep.Tag, drep.Key, func(r badgerutxo.AccountRow) error {
-				ref := models.NewStakeCredentialRef(r.Tag, r.Key)
-				if _, ok := seen[ref.MapKey()]; !ok {
-					seen[ref.MapKey()] = struct{}{}
-					refs = append(refs, ref)
-				}
-				return nil
-			},
-		)
-		if err != nil {
-			return nil, err
+		keys = append(keys, badgerutxo.AccountRef{Tag: drep.Tag, Key: drep.Key})
+	}
+	err := s.store.AccountRefsByDreps(keys, func(r badgerutxo.AccountRef) error {
+		ref := models.NewStakeCredentialRef(r.Tag, r.Key)
+		if _, ok := seen[ref.MapKey()]; !ok {
+			seen[ref.MapKey()] = struct{}{}
+			refs = append(refs, ref)
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return refs, nil
 }

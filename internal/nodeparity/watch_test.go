@@ -203,14 +203,20 @@ func (s *testChainSyncServer) serve(listener net.Listener, magic uint32) {
 				return
 			}
 			go func() {
+				config, err := chainsync.NewConfig(
+					chainsync.WithFindIntersectFunc(s.findIntersect),
+					chainsync.WithRequestNextFunc(s.requestNext),
+				)
+				if err != nil {
+					_ = conn.Close()
+					return
+				}
+
 				oconn, err := ouroboros.New(
 					ouroboros.WithConnection(conn),
 					ouroboros.WithServer(true),
 					ouroboros.WithNetworkMagic(magic),
-					ouroboros.WithChainSyncConfig(chainsync.NewConfig(
-						chainsync.WithFindIntersectFunc(s.findIntersect),
-						chainsync.WithRequestNextFunc(s.requestNext),
-					)),
+					ouroboros.WithChainSyncConfig(config),
 				)
 				if err != nil {
 					_ = conn.Close()
@@ -635,7 +641,7 @@ func TestWatchBlocks_CloseStopsPromptlyAgainstUnresponsivePeer(t *testing.T) {
 			ouroboros.WithConnection(conn),
 			ouroboros.WithServer(true),
 			ouroboros.WithNetworkMagic(magic),
-			ouroboros.WithChainSyncConfig(chainsync.NewConfig(
+			ouroboros.WithChainSyncConfig(mustChainSyncConfig(t,
 				chainsync.WithFindIntersectFunc(
 					func(
 						ctx chainsync.CallbackContext, _ []pcommon.Point,
@@ -766,4 +772,14 @@ func TestWatchBlocks_StalledHandshakeTriggersReconnectWithinDialTimeout(
 		defer mu.Unlock()
 		return len(logs) >= 1
 	}, dialTimeout+5*time.Second, "watcher must log a reconnect attempt within dialTimeout+margin against a stalled handshake, with no external cancellation")
+}
+
+func mustChainSyncConfig(
+	t *testing.T,
+	options ...chainsync.ChainSyncOptionFunc,
+) chainsync.Config {
+	t.Helper()
+	config, err := chainsync.NewConfig(options...)
+	require.NoError(t, err)
+	return config
 }

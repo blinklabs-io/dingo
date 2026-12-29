@@ -1068,7 +1068,7 @@ func TestParseUTxOsFromOpenFileChecksTheMappedBytes(t *testing.T) {
 	// Control: the signed table parses, so the refusal below is about the
 	// digest and not about the fixture.
 	if _, err := parseUTxOsFromOpenFileWithProgress(
-		open(t), signed, func([]ParsedUTxO) error { return nil }, nil,
+		open(t), signed, "", func([]ParsedUTxO) error { return nil }, nil,
 	); err != nil {
 		t.Fatalf("the signed table must parse: %s", err)
 	}
@@ -1076,6 +1076,7 @@ func TestParseUTxOsFromOpenFileChecksTheMappedBytes(t *testing.T) {
 	_, err := parseUTxOsFromOpenFileWithProgress(
 		open(t),
 		hex.EncodeToString(make([]byte, 32)),
+		"",
 		func([]ParsedUTxO) error { return nil },
 		nil,
 	)
@@ -1085,7 +1086,7 @@ func TestParseUTxOsFromOpenFileChecksTheMappedBytes(t *testing.T) {
 
 	// No digest is the unsigned path — v1, and any tree nothing vouched for.
 	if _, err := parseUTxOsFromOpenFileWithProgress(
-		open(t), "", func([]ParsedUTxO) error { return nil }, nil,
+		open(t), "", "", func([]ParsedUTxO) error { return nil }, nil,
 	); err != nil {
 		t.Fatalf("an unsigned table must still parse: %s", err)
 	}

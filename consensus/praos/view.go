@@ -170,7 +170,7 @@ func GetPraosTiebreakerView(
 			Byron: kind,
 		}, false
 	}
-	issueNo, ok := headerIssueNo(header)
+	issueNo, ok := HeaderIssueNo(header)
 	if !ok {
 		return PraosTiebreakerView{}, false
 	}
@@ -210,7 +210,9 @@ func byronBlockKind(header ledger.BlockHeader) ByronBlockKind {
 	}
 }
 
-func headerIssueNo(header ledger.BlockHeader) (uint64, bool) {
+// HeaderIssueNo returns the operational certificate issue number carried by
+// header, and false for a header without one (Byron).
+func HeaderIssueNo(header ledger.BlockHeader) (uint64, bool) {
 	header = unwrapDijkstraHeader(header)
 	switch h := header.(type) {
 	case *shelley.ShelleyBlockHeader:

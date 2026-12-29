@@ -16,14 +16,47 @@ package ledger
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/stretchr/testify/require"
 )
+
+func BenchmarkPendingCreditRefs(b *testing.B) {
+	h := newStakeCaptureHarness(b, false)
+	const count = 10_000
+	credits := make(map[string]uint64, count)
+	for i := range count {
+		name := fmt.Sprint(i)
+		h.keys[name] = binary.BigEndian.AppendUint32(make([]byte, 24), uint32(i))
+		credits[name] = 1
+	}
+	h.credit(1, h.poolA, credits)
+	read := h.db.Transaction(context.Background(), false)
+	require.NoError(b, read.Do(func(txn *database.Txn) error {
+		src := liveStakeSource{accountSource: accountSource{
+			ls: h.ls, txn: txn, rr: h.ls.rewardOutputReader(txn),
+		}}
+		require.NotNil(b, src.rr)
+		b.ResetTimer()
+		for range b.N {
+			refs, err := src.pendingCreditRefs()
+			if err != nil {
+				return err
+			}
+			if len(refs) != count {
+				b.Fatalf("got %d refs, want %d", len(refs), count)
+			}
+		}
+		b.StopTimer()
+		return nil
+	}))
+}
 
 // BenchmarkSetBoundaryCapture measures an epoch-boundary capture through the
 // LedgerDB set after 100 of 100,000 credentials changed since the previous

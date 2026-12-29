@@ -150,10 +150,12 @@ INSERT INTO "transaction" (
 				}
 				result, err := tx.Exec(`
 INSERT INTO utxo (
-    tx_id, payment_key, staking_key, credential_tag, added_slot, amount,
-    output_idx, payment_script
+    tx_id, payment_key_id, staking_key_id, credential_tag, added_slot,
+    amount, output_idx, payment_script
 ) VALUES (?, ?, ?, ?, ?, '1000000', ?, ?)`,
-					txRowID, addr.PaymentKeyHash().Bytes(), stakingKey,
+					txRowID,
+					testutil.CredentialID(t, tx, addr.PaymentKeyHash().Bytes()),
+					testutil.CredentialID(t, tx, stakingKey),
 					credentialTag, slot, output,
 					models.PaymentScriptFromAddress(addr),
 				)
@@ -161,11 +163,15 @@ INSERT INTO utxo (
 				utxoID, err := result.LastInsertId()
 				require.NoError(t, err)
 				_, err = tx.Exec(`
+INSERT INTO address (address) VALUES (?)
+ON CONFLICT (address) DO NOTHING`, []byte(addr.String()))
+				require.NoError(t, err)
+				_, err = tx.Exec(`
 INSERT INTO utxo_address (
-    utxo_id, address, tx_id, output_idx, slot, block_index
-) VALUES (?, ?, ?, ?, ?, ?)`,
-					utxoID, []byte(addr.String()), txRowID, output, slot,
-					blockIndex,
+    utxo_id, address_id, tx_id, output_idx, slot, block_index
+) SELECT ?, id, ?, ?, ?, ? FROM address WHERE address = ?`,
+					utxoID, txRowID, output, slot, blockIndex,
+					[]byte(addr.String()),
 				)
 				require.NoError(t, err)
 				refs = append(

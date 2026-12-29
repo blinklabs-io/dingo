@@ -224,10 +224,12 @@ func pinnedArtifactPruned(
 // continue the certified chain, and whether the state's block is then stored,
 // is checked only after the certified blocks are loaded.
 //
-// It then loads the blocks, imports the ledger state, records the Mithril
-// trust boundary and the bootstrap marker, and clears the sync state, in the
-// order `dingo mithril sync` does. A failure from the first write on leaves
-// the restore resumable: SnapshotStartupState reports it as
+// It then loads the blocks, imports the ledger state, gives every imported
+// output still live the bytes its producing block carries (reading the files
+// below the cutoff once more, without storing their blocks), records the
+// Mithril trust boundary and the bootstrap marker, and clears the sync state,
+// in the order `dingo mithril sync` does. A failure from the first write on
+// leaves the restore resumable: SnapshotStartupState reports it as
 // SnapshotStartupResume, and a later call resumes it against the same
 // artifact. When the aggregator no longer serves that artifact, a restore
 // that stored only blocks discards them and starts afresh on the latest one;
@@ -625,6 +627,13 @@ func RunSnapshotBackfill(
 	cfg.emit(SyncProgress{Phase: PhaseLedgerImport, Active: false})
 	if err != nil {
 		return ocommon.Point{}, fmt.Errorf("importing ledger state: %w", err)
+	}
+	if err := restoreSnapshotChainBytes(
+		ctx, cfg, bcfg, probes, start, found, ledgerPoint.Slot,
+	); err != nil {
+		return ocommon.Point{}, fmt.Errorf(
+			"restoring imported outputs' chain bytes: %w", err,
+		)
 	}
 	// The block copy stores produced-UTxO offsets only outside Core mode, so
 	// only then may the marker claim them.
@@ -1208,8 +1217,43 @@ func loadSnapshotBlocks(
 	return loaded, tipOnChain, nil
 }
 
-// loadFeedRange stores the certified files from first up to, not including,
-// end through a feed whose window bounds the trios on disk.
+// restoreSnapshotChainBytes gives every imported output still live the
+// bytes its producing block carries it in. The files below the history
+// expiry cutoff are read again through a certified feed and their blocks not
+// stored; the rest are the restore's stored blocks. When the cutoff was not
+// found, the load stored every file from 0.
+func restoreSnapshotChainBytes(
+	ctx context.Context,
+	cfg SnapshotConfig,
+	bcfg BootstrapConfig,
+	probes *snapshotProbes,
+	start uint64,
+	found bool,
+	ledgerSlot uint64,
+) error {
+	var source certifiedSource
+	if found && start > 0 {
+		source = func(context.Context) (*certifiedFiles, error) {
+			return &certifiedFiles{
+				bcfg:     bcfg,
+				client:   probes.client,
+				artifact: probes.artifact,
+				digests:  probes.digests,
+				window:   cfg.Feed.WindowChunks,
+				workers:  cfg.Feed.Workers,
+				end:      start,
+				hasEnd:   true,
+			}, nil
+		}
+	}
+	return restoreImportedChainBytes(
+		ctx, cfg.DB, cfg.UtxoSet, ledgerSlot, source, cfg.emit, cfg.Logger,
+	)
+}
+
+// loadFeedRange passes store the blocks of the certified files from first up
+// to, not including, end, through a feed whose window bounds the trios on
+// disk.
 func loadFeedRange(
 	ctx context.Context,
 	cfg SnapshotConfig,

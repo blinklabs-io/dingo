@@ -30,9 +30,10 @@ func TestChainsyncConnOptsSizeIngressForPostQuantum(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			o := &Ouroboros{config: OuroborosConfig{PostQuantum: postQuantum}}
-			cfg := ochainsync.NewConfig(
+			cfg, err := ochainsync.NewConfig(
 				o.chainsyncServerConnOpts(t.Context(), nil, false)...,
 			)
+			require.NoError(t, err)
 			require.Equal(t, postQuantum, cfg.PostQuantum)
 		})
 	}

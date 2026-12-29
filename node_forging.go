@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/blinklabs-io/dingo/chain"
+	"github.com/blinklabs-io/dingo/config/cardano"
 	nodeconsensus "github.com/blinklabs-io/dingo/consensus"
 	"github.com/blinklabs-io/dingo/consensus/praos"
 	"github.com/blinklabs-io/dingo/database"
@@ -610,7 +611,8 @@ func (n *Node) startBlockProducer(
 		)
 	}
 	// Enable Leios vote emission when a vote signing key is
-	// configured (experimental, leios mode only)
+	// configured (experimental). Votes are cast only once the chain announces
+	// endorser blocks.
 	if err := n.enableLeiosVoting(creds); err != nil {
 		return started, fmt.Errorf("failed to enable leios voting: %w", err)
 	}
@@ -713,9 +715,15 @@ func (n *Node) newPoolForger(
 		// The 12-field prototype header body belongs to Leios networks only.
 		LeiosHeaderExtension: n.config.leiosForgingEnabled(),
 		VRFFree:              n.selectedConsensusProvider().VRFFree(),
+		DijkstraLegacyPraosHeader: cardano.DijkstraLegacyPraosHeader(
+			n.config.cardanoNodeConfig, n.config.network, n.config.networkMagic,
+		),
 	})
 	if err != nil {
-		return poolForging{}, fmt.Errorf("failed to create block builder: %w", err)
+		return poolForging{}, fmt.Errorf(
+			"failed to create block builder: %w",
+			err,
+		)
 	}
 
 	// Create block broadcaster for synchronous local chain adoption.

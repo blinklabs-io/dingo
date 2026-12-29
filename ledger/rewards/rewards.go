@@ -1651,15 +1651,17 @@ func optimalPoolRewardCheckedWithFactors(
 		return new(big.Int)
 	}
 	z0 := &factors.z0
-	sigma := new(big.Rat).SetFrac(
-		new(big.Int).SetUint64(poolStake),
-		new(big.Int).SetUint64(totalStake),
-	)
-	pledgeRatio := new(big.Rat).SetFrac(
-		new(big.Int).SetUint64(pledge),
-		new(big.Int).SetUint64(totalStake),
-	)
-	s := minRat(sigma, z0)
+	var stakeInt, pledgeInt, totalInt big.Int
+	stakeInt.SetUint64(poolStake)
+	pledgeInt.SetUint64(pledge)
+	totalInt.SetUint64(totalStake)
+	var sigma, pledgeRatio big.Rat
+	sigma.SetFrac(&stakeInt, &totalInt)
+	pledgeRatio.SetFrac(&pledgeInt, &totalInt)
+	s := &sigma
+	if s.Cmp(z0) > 0 {
+		s = z0
+	}
 	// CIP-50: when pledgeLeverage (L) is set, a pool's reward-eligible stake is
 	// additionally capped at L*p (the pledge fraction times L), so sigma' =
 	// min(sigma, z0, L*p). A zero-pledge pool then has sigma' = 0 and earns no
@@ -1667,23 +1669,46 @@ func optimalPoolRewardCheckedWithFactors(
 	// the pledge-influence term negative; with a0 > 0 and L = 0 (or any L below
 	// about a0*p'/z0) the whole product is negative, and so is the result.
 	if pledgeLeverage != nil {
-		leverageCap := new(big.Rat).Mul(pledgeLeverage, pledgeRatio)
-		s = minRat(s, leverageCap)
+		var leverageCap big.Rat
+		leverageCap.Mul(pledgeLeverage, &pledgeRatio)
+		if leverageCap.Cmp(s) < 0 {
+			s = &leverageCap
+		}
 	}
-	p := minRat(pledgeRatio, z0)
+	p := &pledgeRatio
+	if p.Cmp(z0) > 0 {
+		p = z0
+	}
 
-	z0MinusS := new(big.Rat).Sub(z0, s)
-	pledgeDiscount := new(big.Rat).Quo(
-		new(big.Rat).Mul(p, z0MinusS),
-		z0,
-	)
-	inner := new(big.Rat).Sub(s, pledgeDiscount)
-	z0Factor := new(big.Rat).Quo(inner, z0)
-	right := new(big.Rat).Add(
-		s,
-		new(big.Rat).Mul(new(big.Rat).Mul(p, a0), z0Factor),
-	)
-	return floorRat(new(big.Rat).Mul(&factors.left, right))
+	// With z0 = 1/k, right = s + a0*k*p*(s-p+k*p*s).
+	// Keep one common denominator and divide only after multiplying by left;
+	// reducing each intermediate fraction creates most of this path's work.
+	sn, sd := s.Num(), s.Denom()
+	pn, pd := p.Num(), p.Denom()
+	k := z0.Denom()
+	a, b := a0.Num(), a0.Denom()
+	var inner, scratch, numerator, denominator big.Int
+	inner.Mul(sn, pd)
+	scratch.Mul(pn, sd)
+	inner.Sub(&inner, &scratch)
+	scratch.Mul(k, pn)
+	scratch.Mul(&scratch, sn)
+	inner.Add(&inner, &scratch)
+
+	numerator.Mul(sn, b)
+	numerator.Mul(&numerator, pd)
+	numerator.Mul(&numerator, pd)
+	scratch.Mul(pn, a)
+	scratch.Mul(&scratch, k)
+	scratch.Mul(&scratch, &inner)
+	numerator.Add(&numerator, &scratch)
+
+	denominator.Mul(b, sd)
+	denominator.Mul(&denominator, pd)
+	denominator.Mul(&denominator, pd)
+	numerator.Mul(&numerator, factors.left.Num())
+	denominator.Mul(&denominator, factors.left.Denom())
+	return new(big.Int).Div(&numerator, &denominator)
 }
 
 func leaderRewardChecked(
@@ -1699,19 +1724,29 @@ func leaderRewardChecked(
 	if poolStake == 0 {
 		return poolReward, nil
 	}
-	ownerStakeRatio := new(big.Rat).SetFrac(
-		new(big.Int).SetUint64(ownerStake),
-		new(big.Int).SetUint64(poolStake),
-	)
-	oneMinusMargin := new(big.Rat).Sub(oneRat(), margin)
-	factor := new(big.Rat).Add(
-		margin,
-		new(big.Rat).Mul(oneMinusMargin, ownerStakeRatio),
-	)
-	variableReward := poolReward - cost
-	marginReward, err := floorMulChecked(factor, uintRat(variableReward))
-	if err != nil {
-		return 0, err
+	// Combine margin + (1-margin)*owner/pool before flooring the variable
+	// reward; flooring either term separately changes the payout.
+	var owner, pool, numerator, denominator, scratch big.Int
+	owner.SetUint64(ownerStake)
+	pool.SetUint64(poolStake)
+	numerator.Mul(margin.Num(), &pool)
+	scratch.Sub(margin.Denom(), margin.Num())
+	scratch.Mul(&scratch, &owner)
+	numerator.Add(&numerator, &scratch)
+	var marginReward uint64
+	if numerator.Sign() > 0 {
+		scratch.SetUint64(poolReward - cost)
+		numerator.Mul(&numerator, &scratch)
+		denominator.Mul(margin.Denom(), &pool)
+		scratch.Quo(&numerator, &denominator)
+		if !scratch.IsUint64() {
+			return 0, fmt.Errorf(
+				"%w: floor %s",
+				ErrRewardAmountOverflow,
+				scratch.String(),
+			)
+		}
+		marginReward = scratch.Uint64()
 	}
 	ret, overflow := addUint64(cost, marginReward)
 	if overflow {

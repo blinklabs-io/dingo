@@ -218,7 +218,7 @@ const (
 )
 
 // createTestKeys creates temp key files for testing and returns their paths.
-func createTestKeys(t *testing.T) (string, string, string) {
+func createTestKeys(t testing.TB) (string, string, string) {
 	t.Helper()
 
 	tmpDir := t.TempDir()

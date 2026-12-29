@@ -15,6 +15,7 @@
 package mempool
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -118,12 +119,14 @@ type MempoolTransaction struct {
 	Seq uint64
 	// addresses are the addresses the pool indexes this transaction under.
 	addresses []string
+	selection *feeDensityMetadata
 }
 
 // retainedBytes is what the pool charges this transaction against its
 // capacity: its own CBOR and the decoded outputs the UTxO overlay keeps. The
-// address index is not charged, so capacity stays measured in CBOR; its
-// heap cost is bounded by the inputs and outputs that CBOR carries.
+// address index and selection metadata are not charged, so capacity stays
+// measured in CBOR; their heap cost is bounded by the inputs and outputs that
+// CBOR carries.
 func (tx *MempoolTransaction) retainedBytes() int64 {
 	return int64(len(tx.Cbor)) + tx.outputBytes
 }
@@ -236,6 +239,15 @@ type CertifiedClosureProvider interface {
 // releases confirmed transactions' outputs as soon as they leave the pool.
 type AppliedTipProvider interface {
 	Tip() ochainsync.Tip
+}
+
+// VisibleTipProvider optionally reports the applied tip the ledger shows
+// local readers. It differs from AppliedTipProvider's Tip only while the
+// ledger switches forks, when it is the tip from before the switch until the
+// fork's blocks are applied. An empty pool reports it, so its snapshot never
+// shows the fork's ancestor. LedgerState implements this interface.
+type VisibleTipProvider interface {
+	VisibleTip() ochainsync.Tip
 }
 
 // TxValidationSettledProvider optionally reports when a validation session
@@ -458,12 +470,15 @@ type Mempool struct {
 	journalActive   bool
 	journalOverflow bool
 
-	// syncedTip is the applied tip the pool was last judged against, and
+	// syncedTip is the applied tip the pool was last judged against,
+	// reportedTip the snapshot tip that judgement left readers, and
 	// chainTarget the point of the latest chain update. held is the snapshot
 	// reported while a chain update's confirmations wait for the ledger. All
 	// are guarded by the pool lock; see snapshot.go.
 	syncedTip       ochainsync.Tip
 	haveSyncedTip   bool
+	reportedTip     ochainsync.Tip
+	haveReportedTip bool
 	chainTarget     ocommon.Point
 	haveChainTarget bool
 	held            *heldSnapshot
@@ -1211,7 +1226,9 @@ type peerSubmissionKey struct{}
 
 // WithAPISubmission marks ctx as belonging to a transaction submitted through
 // an API. AddTransaction validates such a transaction in the API slot pool
-// instead of the pool shared by peer relay and local submission.
+// instead of the pool shared by peer relay and local submission. An API
+// client names no era, so AddTransaction judges bytes that were read as of a
+// later era than the ledger's in the ledger's era, when they belong to it.
 func WithAPISubmission(ctx context.Context) context.Context {
 	return context.WithValue(ctx, apiSubmissionKey{}, struct{}{})
 }
@@ -2536,9 +2553,12 @@ func (m *Mempool) rebuildOverlayAttempt(
 				for _, hash := range invalidHashes {
 					m.logger.Warn(
 						"transaction failed re-validation and was dropped from the mempool",
-						"component", "mempool",
-						"tx_hash", hash,
-						"error", candidate.invalid[hash],
+						"component",
+						"mempool",
+						"tx_hash",
+						hash,
+						"error",
+						candidate.invalid[hash],
 					)
 				}
 
@@ -2837,7 +2857,10 @@ func (m *Mempool) preverifySignatures(
 				// A panic here would end the process. Validation meets the
 				// same transaction and rejects it under its own guard.
 				_ = guardValidation(func() error {
-					tmpTx, err := safedecode.Transaction(window[i].txType, tx.Cbor)
+					tmpTx, err := safedecode.Transaction(
+						window[i].txType,
+						tx.Cbor,
+					)
 					if err != nil {
 						return err
 					}
@@ -3250,6 +3273,13 @@ func (m *Mempool) AddTransaction(
 		invalidSubmission = true
 		return fmt.Errorf("decode transaction: %w", err)
 	}
+	if isAPISubmission(ctx) {
+		// The guess is an older era when the newer ones refuse the bytes, yet
+		// the older decoder reads what only a newer era introduced.
+		if newer, ok := safedecode.InNewerEra(txType, tmpTx, txBytes); ok {
+			tmpTx, txType = newer, uint(newer.Type()) // #nosec G115 -- era index
+		}
+	}
 	if admission != nil {
 		admissionHash = tmpTx.Hash().String()
 		admission.SetHash(admissionHash)
@@ -3258,6 +3288,13 @@ func (m *Mempool) AddTransaction(
 		originalHash := tmpTx.Hash()
 		originalType := txType
 		tmpTx, err = translator.TranslateSubmittedTx(tmpTx)
+		if err != nil && isAPISubmission(ctx) {
+			// txType is our decoder's guess, which tries the newest eras
+			// first. A ledger before that era judges the bytes in its own.
+			if older, ok := safedecode.InLedgerEra(err, txBytes); ok {
+				tmpTx, err = older, nil
+			}
+		}
 		if err != nil {
 			var eraError interface{ SubmissionEra() uint }
 			invalidSubmission = errors.As(err, &eraError)
@@ -3651,6 +3688,11 @@ func (m *Mempool) addTransactionAttempt(
 		// transaction evicted for an admission that never happened.
 		txCbor := slices.Clone(txBytes)
 		at, changesState := newAppliedTx(txHash, txType, tmpTx, txCbor)
+		var selection *feeDensityMetadata
+		if m.config.Selection == SelectionFeeDensity &&
+			tmpTx.Type() == int(txType) && bytes.Equal(tmpTx.Cbor(), txCbor) {
+			selection = newFeeDensityMetadata(tmpTx)
+		}
 
 		committed, err := commitIfCurrent(func() error {
 			m.Lock()
@@ -3682,6 +3724,7 @@ func (m *Mempool) addTransactionAttempt(
 				outputBytes:           outputBytes,
 				addresses:             addresses,
 				Seq:                   m.nextSeq,
+				selection:             selection,
 			}
 			m.nextSeq++
 			if len(m.transactions) == 0 && m.held == nil &&

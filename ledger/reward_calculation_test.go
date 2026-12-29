@@ -3817,6 +3817,34 @@ func TestPrecomputedRewardOutputsRejectDuplicateAccountIdentities(
 	)
 	require.NoError(t, err)
 	require.False(t, ok)
+
+	ok, err = epochengine.PrecomputedRewardOutputsComplete(
+		[]*models.RewardPoolOutput{
+			{
+				PoolKeyHash:       poolA,
+				TotalReward:       90,
+				LeaderReward:      40,
+				MemberRewardTotal: 50,
+			},
+		},
+		[]*models.RewardAccountOutput{
+			{
+				PoolKeyHash: poolA,
+				StakingKey:  accountA,
+				RewardType:  string(rewards.RewardTypeLeader),
+				Amount:      40,
+			},
+			{
+				PoolKeyHash: poolA,
+				StakingKey:  accountA,
+				RewardType:  string(rewards.RewardTypeMember),
+				Amount:      50,
+			},
+		},
+		false,
+	)
+	require.NoError(t, err)
+	require.True(t, ok)
 }
 
 func TestPrecomputedRewardAccountOutputsMatchPoolInputs(t *testing.T) {
@@ -6615,9 +6643,7 @@ func rewardCalcNormalizeAccountOutputs(
 ) []models.RewardAccountOutput {
 	ret := make([]models.RewardAccountOutput, len(outputs))
 	for i, output := range outputs {
-		normalized := *output
-		normalized.ID = 0
-		ret[i] = normalized
+		ret[i] = *output
 	}
 	return ret
 }
@@ -8401,7 +8427,7 @@ INSERT INTO reward_live_stake (pool_key_hash, staking_key, credential_tag,
 VALUES (?, ?, 0, ?, ?, ?, 1, 1, 1, ?)`)
 	txStmt := prepare(`INSERT INTO "transaction" (hash) VALUES (?)`)
 	utxoStmt := prepare(`
-INSERT INTO utxo (tx_id, output_idx, payment_key, staking_key, credential_tag,
+INSERT INTO utxo (tx_id, output_idx, payment_key_id, staking_key_id, credential_tag,
     added_slot, amount, payment_script)
 VALUES (?, ?, ?, ?, 0, 1, ?, 0)`)
 	stakeInputStmt := prepare(`
@@ -8418,7 +8444,7 @@ INSERT INTO pool_stake_snapshot (epoch, snapshot_type, pool_key_hash,
     total_stake, delegator_count, captured_slot, calculation_version)
 VALUES (?, 'mark', ?, ?, ?, ?, ?)`)
 	blockStmt := prepare(`
-INSERT INTO pool_opcert_sequence (pool_key_hash, slot, sequence)
+INSERT INTO pool_opcert_sequence (pool_key_id, slot, sequence)
 VALUES (?, ?, ?)`)
 
 	// Every pool's own reward account delegates its pledge to the pool, so
@@ -8486,7 +8512,11 @@ VALUES (?, ?, ?)`)
 			txRowID, err := txRes.LastInsertId()
 			require.NoError(tb, err)
 			_, err = utxoStmt.Exec(
-				txRowID, 0, epochBoundaryBenchHash(0x50, nextUtxo), key,
+				txRowID, 0,
+				testutil.CredentialID(
+					tb, tx, epochBoundaryBenchHash(0x50, nextUtxo),
+				),
+				testutil.CredentialID(tb, tx, key),
 				strconv.FormatUint(amount, 10),
 			)
 			require.NoError(tb, err)
@@ -8589,8 +8619,9 @@ VALUES (?, ?, ?, ?, ?, ?, 1)`,
 			float64(epochBoundaryBenchBlocks) *
 				float64(pools[p].stake) / float64(totalStake),
 		)
+		poolKeyID := testutil.CredentialID(tb, tx, pools[p].key)
 		for range share {
-			_, err := blockStmt.Exec(pools[p].key, slot, int64(math.MinInt64))
+			_, err := blockStmt.Exec(poolKeyID, slot, int64(math.MinInt64))
 			require.NoError(tb, err)
 			slot += 20
 		}

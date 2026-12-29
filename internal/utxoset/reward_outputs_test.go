@@ -106,6 +106,17 @@ func TestAccountsWithRewardOutputsAtReadsARepeatedCredentialOnce(t *testing.T) {
 	}))
 
 	ref := models.NewStakeCredentialRef(0, key)
+	var scanned []models.StakeCredentialRef
+	scan := func(tag uint8, key []byte) error {
+		scanned = append(scanned, models.NewStakeCredentialRef(tag, bytes.Clone(key)))
+		return nil
+	}
+	require.NoError(t, set.ForEachEpochRewardCredential(5, nil, scan))
+	require.Equal(t, []models.StakeCredentialRef{ref}, scanned)
+	scanned = nil
+	beforeOutput := uint64(5)
+	require.NoError(t, set.ForEachEpochRewardCredential(5, &beforeOutput, scan))
+	require.Empty(t, scanned)
 	accounts, outputs, rounds, err := set.AccountsWithRewardOutputsAt(
 		t.Context(), []models.StakeCredentialRef{ref, ref}, 30,
 	)

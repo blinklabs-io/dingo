@@ -642,6 +642,26 @@ func TestEnsureRollbackIntentRetainsSupersededPayload(t *testing.T) {
 	)
 }
 
+// requireBodiesReleased waits for the rolled-back bodies to be deleted, which
+// follows delivery of their undo.
+func (f *rollbackCrashFixture) requireBodiesReleased(t *testing.T) {
+	t.Helper()
+	testutil.WaitForCondition(t, func() bool {
+		return rolledBackBlockBodies(t, f.db) == 0
+	}, testutil.AsyncWait, "rolled-back bodies were not released")
+}
+
+// requireUndeliveredCleared waits for the delivered undo to leave the
+// undelivered record, which happens after its subscribers received it.
+func (f *rollbackCrashFixture) requireUndeliveredCleared(t *testing.T) {
+	t.Helper()
+	testutil.WaitForCondition(t, func() bool {
+		records, err := f.db.UndeliveredRollbacks()
+		require.NoError(t, err)
+		return len(records) == 0
+	}, testutil.AsyncWait, "the delivered undo stayed in the undelivered record")
+}
+
 // rolledBackBlockBodies counts the rolled-back bodies the block store keeps.
 func rolledBackBlockBodies(t *testing.T, db *database.Database) int {
 	t.Helper()
@@ -867,8 +887,7 @@ func TestRollbackResumesAfterAStopBetweenChainTruncationAndLedgerUndo(
 	_, _, pending, err := loadRollbackIntent(f.db)
 	require.NoError(t, err)
 	require.False(t, pending)
-	require.Zero(t, rolledBackBlockBodies(t, f.db),
-		"the body outlived the intent that named it")
+	f.requireBodiesReleased(t)
 	durable, err = f.db.GetTip(nil)
 	require.NoError(t, err)
 	require.Equal(t, f.target, durable)
@@ -892,7 +911,7 @@ func TestRollbackResumesAfterAStopBetweenLedgerUndoAndIntentClear(
 	_, _, pending, err := loadRollbackIntent(f.db)
 	require.NoError(t, err)
 	require.False(t, pending)
-	require.Zero(t, rolledBackBlockBodies(t, f.db))
+	f.requireBodiesReleased(t)
 
 	// Put back what the stop would have left: the intent and the body it
 	// names, with the chain and the ledger already at the target.
@@ -908,7 +927,7 @@ func TestRollbackResumesAfterAStopBetweenLedgerUndoAndIntentClear(
 	_, _, pending, err = loadRollbackIntent(f.db)
 	require.NoError(t, err)
 	require.False(t, pending)
-	require.Zero(t, rolledBackBlockBodies(t, f.db))
+	f.requireBodiesReleased(t)
 	durable, err = f.db.GetTip(nil)
 	require.NoError(t, err)
 	require.Equal(t, f.target, durable)
@@ -926,6 +945,11 @@ func TestRollbackResumesAfterAStopBetweenIntentClearAndBodyDeletion(
 		context.Background(), f.target.Point, nil,
 	))
 	f.requireUndo(t, "live undo")
+	// The stop comes after delivery, so the undelivered record is empty.
+	f.requireUndeliveredCleared(t)
+	// Delivery removes the record before it releases the bodies; wait for
+	// that, or the release deletes the body retained below.
+	f.requireBodiesReleased(t)
 	require.NoError(t, f.db.RetainRolledBackBlock(
 		f.blocks[1].Slot, f.blocks[1].Hash, f.blocks[1].Cbor,
 	))
@@ -933,8 +957,7 @@ func TestRollbackResumesAfterAStopBetweenIntentClearAndBodyDeletion(
 
 	f.restart(t)
 	require.NoError(t, f.ls.recoverRollbackIntent(context.Background()))
-	require.Zero(t, rolledBackBlockBodies(t, f.db),
-		"a body no intent names survived the restart")
+	f.requireBodiesReleased(t)
 	testutil.RequireNoReceive(t, f.txCh, 100*time.Millisecond,
 		"a cleared intent was replayed")
 	durable, err := f.db.GetTip(nil)
@@ -1029,7 +1052,7 @@ func TestRollbackResumesAfterAStopBetweenTipRetreatAndRevertCommit(
 	_, _, pending, err := loadRollbackIntent(f.db)
 	require.NoError(t, err)
 	require.False(t, pending)
-	require.Zero(t, rolledBackBlockBodies(t, f.db))
+	f.requireBodiesReleased(t)
 	durable, err := f.db.GetTip(nil)
 	require.NoError(t, err)
 	require.Equal(t, f.target, durable)
@@ -1084,7 +1107,7 @@ func TestRecoverRollbackIntentDiscardsAnUnreadableRecord(t *testing.T) {
 	durable, err := f.db.GetTip(nil)
 	require.NoError(t, err)
 	require.Equal(t, f.tip, durable)
-	require.Zero(t, rolledBackBlockBodies(t, f.db))
+	f.requireBodiesReleased(t)
 }
 
 // Recovering a pending intent rewinds the primary chain, so it must advance the

@@ -98,18 +98,72 @@ func TestHandleEventChainsyncRollbackKeepsPreferredForkTip(t *testing.T) {
 	}
 }
 
-// Control: a peer advertising a longer chain than ours still gets its
-// rollback applied, so the guard does not stop a real reorganisation.
-func TestHandleEventChainsyncRollbackStillAppliedForLongerPeer(t *testing.T) {
+// A peer advertising a longer chain does not get its rollback applied either:
+// the selected chain and the applied ledger stay put until the peer's suffix
+// is a fork candidate that beat our tip and validated, so a rollback alone
+// never exposes committed state to an unvalidated chain.
+func TestHandleEventChainsyncRollbackKeepsChainForLongerPeer(t *testing.T) {
 	t.Parallel()
 
 	f := newBehindPeerFixture(t)
-	local := f.tipAtDepth(0)
+	localTip := f.ls.chain.Tip()
+	localHeaderTip := f.ls.chain.HeaderTip()
+	appliedTip := f.ls.currentTip
 
 	err := f.ls.handleEventChainsyncRollback(
 		ChainsyncEvent{
 			ConnectionId: f.connId,
 			Point:        f.pointAtDepth(1),
+			Tip: ochainsync.Tip{
+				Point: ocommon.NewPoint(
+					localTip.Point.Slot+10,
+					testHashBytes("longer-competing-chain-tip"),
+				),
+				BlockNumber: localTip.BlockNumber + 1,
+			},
+		},
+		nil,
+	)
+	require.NoError(t, err)
+
+	assert.Equal(
+		t,
+		localTip,
+		f.ls.chain.Tip(),
+		"a rollback toward an unvalidated longer chain must not shrink ours",
+	)
+	assert.Equal(t, localHeaderTip, f.ls.chain.HeaderTip())
+	assert.Equal(
+		t,
+		appliedTip,
+		f.ls.currentTip,
+		"the applied ledger must not roll back before the candidate validates",
+	)
+	f.requireNoResyncEvent(t)
+}
+
+// Control: a rollback deeper than a fork resolution can cross before the
+// header mismatch limit still applies to a longer peer, since keeping the
+// chain would only end in a resync.
+func TestHandleEventChainsyncRollbackDeepStillAppliedForLongerPeer(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	f := newBehindPeerFixture(t)
+	require.NoError(
+		t,
+		f.ls.config.ChainManager.SetLedger(
+			testSecurityParamLedger{securityParam: behindPeerChainLength},
+		),
+	)
+	local := f.tipAtDepth(0)
+	const depth = headerMismatchResyncThreshold - 1
+
+	err := f.ls.handleEventChainsyncRollback(
+		ChainsyncEvent{
+			ConnectionId: f.connId,
+			Point:        f.pointAtDepth(depth),
 			Tip: ochainsync.Tip{
 				Point: ocommon.NewPoint(
 					local.Point.Slot+10,
@@ -124,10 +178,135 @@ func TestHandleEventChainsyncRollbackStillAppliedForLongerPeer(t *testing.T) {
 
 	assert.Equal(
 		t,
-		f.pointAtDepth(1),
+		f.pointAtDepth(depth),
 		f.ls.chain.Tip().Point,
-		"a rollback toward a longer peer chain must still be applied",
+		"a rollback too deep for fork resolution must still be applied",
 	)
+}
+
+// Queued headers extend the header tip past the applied tip, but a header
+// mismatch clears them and resolves the fork against the applied tip. The
+// depth a rollback must be shallow enough for is therefore measured from the
+// applied tip: a depth-1 rollback toward a longer peer keeps the chain however
+// many headers are queued.
+func TestHandleEventChainsyncRollbackQueuedHeadersKeepChainForLongerPeer(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	f := newBehindPeerFixture(t)
+	localTip := f.ls.chain.Tip()
+	queuedHash := localTip.Point.Hash
+	queuedNumber := localTip.BlockNumber
+	queuedSlot := localTip.Point.Slot
+	for range headerMismatchResyncThreshold {
+		hash := testHashBytes(fmt.Sprintf("queued-header-%d", queuedNumber))
+		header := mockHeader{
+			hash:        lcommon.NewBlake2b256(hash),
+			prevHash:    lcommon.NewBlake2b256(queuedHash),
+			blockNumber: queuedNumber + 1,
+			slot:        queuedSlot + 10,
+		}
+		require.NoError(
+			t,
+			f.ls.chain.AddBlockHeader(t.Context(), header),
+		)
+		queuedHash, queuedNumber, queuedSlot = hash, header.blockNumber, header.slot
+	}
+	headerTip := f.ls.chain.HeaderTip()
+	require.Equal(t, localTip, f.ls.chain.Tip())
+	require.Equal(
+		t,
+		localTip.BlockNumber+headerMismatchResyncThreshold,
+		headerTip.BlockNumber,
+	)
+
+	err := f.ls.handleEventChainsyncRollback(
+		ChainsyncEvent{
+			ConnectionId: f.connId,
+			Point:        f.pointAtDepth(1),
+			Tip: ochainsync.Tip{
+				Point: ocommon.NewPoint(
+					headerTip.Point.Slot+10,
+					testHashBytes("longer-competing-chain-tip"),
+				),
+				BlockNumber: headerTip.BlockNumber + 1,
+			},
+		},
+		nil,
+	)
+	require.NoError(t, err)
+
+	assert.Equal(
+		t,
+		localTip,
+		f.ls.chain.Tip(),
+		"queued headers must not make a depth-1 rollback look too deep to defer",
+	)
+	f.requireNoResyncEvent(t)
+}
+
+// Deferring a rollback leaves the connection's header mismatch count in place,
+// and the first header of the peer's replacement chain that does not yet beat
+// our tip adds to it. A depth-1 rollback toward a longer peer is therefore
+// deferred only while the mismatches already held leave room for it under the
+// resync limit; otherwise the first tying header would resync the connection
+// with the chain still unshortened.
+func TestHandleEventChainsyncRollbackCountsHeldMismatchesForLongerPeer(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name     string
+		held     int
+		deferred bool
+	}{
+		{"no held mismatches", 0, true},
+		{"room for the rollback", headerMismatchResyncThreshold - 3, true},
+		{"no room for the rollback", headerMismatchResyncThreshold - 2, false},
+		{"one mismatch from resync", headerMismatchResyncThreshold - 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newBehindPeerFixture(t)
+			localTip := f.ls.chain.Tip()
+			f.ls.headerMismatchMu.Lock()
+			f.ls.headerMismatchCounts = map[string]int{
+				connIdKey(f.connId): tc.held,
+			}
+			f.ls.headerMismatchMu.Unlock()
+
+			err := f.ls.handleEventChainsyncRollback(
+				ChainsyncEvent{
+					ConnectionId: f.connId,
+					Point:        f.pointAtDepth(1),
+					Tip: ochainsync.Tip{
+						Point: ocommon.NewPoint(
+							localTip.Point.Slot+10,
+							testHashBytes("longer-competing-chain-tip"),
+						),
+						BlockNumber: localTip.BlockNumber + 1,
+					},
+				},
+				nil,
+			)
+			require.NoError(t, err)
+
+			if tc.deferred {
+				assert.Equal(t, localTip, f.ls.chain.Tip())
+				return
+			}
+			assert.Equal(
+				t,
+				f.pointAtDepth(1),
+				f.ls.chain.Tip().Point,
+				"a rollback the held mismatches leave no room to defer "+
+					"must be applied",
+			)
+		})
+	}
 }
 
 // The whole revert through the chainsync event path: the active peer, already

@@ -382,12 +382,13 @@ type DefaultBlockBuilder struct {
 	epochNonce      EpochNonceProvider
 	creds           *PoolCredentials
 	txValidator     TxValidator
-	// leiosHeaderExtension selects the 12-field Dijkstra header body for
-	// every ranking block, not only those carrying Leios data.
-	leiosHeaderExtension bool
-	protocolMinor        uint64
-	opCertChain          OpCertIntroductionChecker
-	vrfFree              bool
+	// Legacy chains may still use the old Praos body until Leios data requires
+	// the extension; current Dijkstra always signs the twelve-field body.
+	leiosHeaderExtension      bool
+	dijkstraLegacyPraosHeader bool
+	protocolMinor             uint64
+	opCertChain               OpCertIntroductionChecker
+	vrfFree                   bool
 	// onTxValidationPanic receives a panic recovered from re-validating one
 	// transaction. It logs it until NewBlockForger replaces it with the
 	// forger's reporter, which also counts it.
@@ -422,14 +423,12 @@ type BlockBuilderConfig struct {
 	// When nil, ledger-level re-validation is skipped (but
 	// intra-block double-spend detection still applies).
 	TxValidator TxValidator
-	// LeiosHeaderExtension makes every Dijkstra ranking block carry the
-	// ouroboros-leios prototype header extension (leios_certified and
-	// leios_announcement, a 12-field header body). Set it only on a network
-	// whose peers expect the prototype header (Musashi, or leios run mode).
-	// Left unset, a Dijkstra block gets the 12-field body only when
-	// it carries Leios data; any other block gets the 10-field Praos body
-	// that cardano-node 11.2.0 produces and requires.
+	// LeiosHeaderExtension forces the twelve-field header on a legacy chain
+	// when it carries the Leios prototype. Current Dijkstra always uses it.
 	LeiosHeaderExtension bool
+	// DijkstraLegacyPraosHeader preserves the ten-field header body only for
+	// an exact historical chain selected by its canonical configuration.
+	DijkstraLegacyPraosHeader bool
 	// CIP0203Enabled includes the linker-populated Dingo release version.
 	CIP0203Enabled bool
 	// OpCertChain decides, under operational certificate reuse, whether the
@@ -479,9 +478,10 @@ func NewDefaultBlockBuilder(
 		creds:           cfg.Credentials,
 		txValidator:     cfg.TxValidator,
 
-		leiosHeaderExtension: cfg.LeiosHeaderExtension,
-		opCertChain:          cfg.OpCertChain,
-		vrfFree:              cfg.VRFFree,
+		leiosHeaderExtension:      cfg.LeiosHeaderExtension,
+		dijkstraLegacyPraosHeader: cfg.DijkstraLegacyPraosHeader,
+		opCertChain:               cfg.OpCertChain,
+		vrfFree:                   cfg.VRFFree,
 		onTxValidationPanic: func(recovered any) {
 			cfg.Logger.Error(
 				"transaction validation panic recovered",
@@ -503,6 +503,17 @@ func (b *DefaultBlockBuilder) setTxValidationPanicReporter(
 
 // BuildBlock creates a new block for the given slot, extending the live chain
 // tip. Returns the block and its CBOR encoding.
+// TxValidationSettledChan forwards the TxValidator's settled channel, so the
+// forger can wait out a ledger transition that made selection stale. It
+// returns nil when the TxValidator cannot report one.
+func (b *DefaultBlockBuilder) TxValidationSettledChan() <-chan struct{} {
+	settler, ok := b.txValidator.(txValidationSettler)
+	if !ok {
+		return nil
+	}
+	return settler.TxValidationSettledChan()
+}
+
 func (b *DefaultBlockBuilder) BuildBlock(ctx context.Context,
 	slot uint64,
 	kesPeriod uint64,
@@ -905,6 +916,7 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 	) error {
 		endSelection := beginForgePhase(ctx, "block.forge.select")
 		defer endSelection()
+		var txInputKeys []utxoref.Key
 		if limits.era == eraDijkstra {
 			// Base the cheap screen on the encoded size of an empty
 			// body rather than on zero, so it accounts for the body
@@ -1003,7 +1015,7 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 			// Dijkstra normalizes those bytes before placing the tx inline
 			// in the block body.
 			fullTxCbor := fullTx.Cbor()
-			bodyBytes, witnessBytes, extractErr := splitTxCbor(fullTxCbor)
+			parts, partCount, extractErr := splitTxCborParts(fullTxCbor)
 			if extractErr != nil {
 				b.logger.Debug(
 					"failed to split tx CBOR into body+witnesses, skipping",
@@ -1013,11 +1025,13 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 				)
 				continue
 			}
+			bodyBytes := cbor.RawMessage(parts[0])
+			witnessBytes := cbor.RawMessage(parts[1])
 			blockTxCbor := cbor.RawMessage(fullTxCbor)
 			if limits.era == eraDijkstra {
 				var normalizeErr error
-				blockTxCbor, normalizeErr = dijkstraBlockTransactionCbor(
-					fullTxCbor,
+				blockTxCbor, normalizeErr = dijkstraBlockTransactionParts(
+					parts, partCount,
 				)
 				if normalizeErr != nil {
 					b.logger.Debug(
@@ -1088,9 +1102,10 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 			// Check for intra-block double-spends using the consensus spent
 			// set. A phase-2-invalid transaction consumes collateral, not
 			// its regular inputs.
-			txInputKeys := make([]utxoref.Key, 0, len(fullTx.Consumed()))
+			consumed := fullTx.Consumed()
+			txInputKeys = txInputKeys[:0]
 			doubleSpend := false
-			for _, input := range fullTx.Consumed() {
+			for _, input := range consumed {
 				key := utxoref.ForInput(input)
 				if _, exists := consumedInputs[key]; exists {
 					b.logger.Debug(
@@ -1598,7 +1613,7 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 			ProtoMinorVersion:    b.protocolMinor,
 		}
 	} else if limits.era == eraDijkstra &&
-		(b.leiosHeaderExtension || !leios.empty() || leiosCert != nil) {
+		(!b.dijkstraLegacyPraosHeader || b.leiosHeaderExtension || !leios.empty() || leiosCert != nil) {
 		leiosAnnouncement, err := dijkstraLeiosAnnouncementForHeader(leios)
 		if err != nil {
 			return nil, nil, err

@@ -510,6 +510,14 @@ type SyncConfig struct {
 	// UtxoSet is the LedgerDB set that receives the ledger state's UTxO set
 	// and families; see ledgerstate.ImportConfig.UtxoSet.
 	UtxoSet ledgerstate.CatchUpLoader
+	// WindowChunks bounds the immutable files on disk while a catch-up reads
+	// the files below the blocks the database holds, to restore imported
+	// outputs' bytes, as ChunkFeedConfig.WindowChunks does; zero selects a
+	// window of 64.
+	WindowChunks int
+	// DownloadWorkers is the number of concurrent downloads of those files,
+	// as ChunkFeedConfig.Workers.
+	DownloadWorkers int
 	// ReplayLedger rebuilds the ledger of db by replaying the blocks of the
 	// ImmutableDB in immutableDir from genesis, as an ImmutableDB load does.
 	// A fresh bootstrap whose ancillary ledger state is refused as
@@ -966,92 +974,90 @@ func Sync(
 	}
 
 	cfg.emit(SyncProgress{Phase: PhaseBootstrap, Active: true})
-	bootstrapResult, err := Bootstrap(
-		ctx,
-		BootstrapConfig{
-			OnChunkContiguous:       chunkHook,
-			retainImmutableArchives: retainArchives,
-			OnArtifactSelected: func(sel SelectedArtifact) error {
-				if resumeArtifactIdentityValidationEnabled(resumePin) {
-					if (resumePin.Backend != "" &&
-						normalizeBackend(sel.Backend) != resumePin.Backend) ||
-						(resumePin.Network != "" && sel.Network != resumePin.Network) ||
-						sel.Digest != resumePin.Digest ||
-						sel.Beacon.Epoch != resumePin.Epoch ||
-						sel.Beacon.ImmutableFileNumber != resumePin.ImmutableFileNumber ||
-						(resumePin.CertificateHash != "" &&
-							sel.CertificateHash != resumePin.CertificateHash) {
-						return fmt.Errorf(
-							"resuming pinned Mithril artifact %s: selected artifact changed",
-							pinnedDigest,
-						)
-					}
+	bootCfg := BootstrapConfig{
+		OnChunkContiguous:       chunkHook,
+		retainImmutableArchives: retainArchives,
+		OnArtifactSelected: func(sel SelectedArtifact) error {
+			if resumeArtifactIdentityValidationEnabled(resumePin) {
+				if (resumePin.Backend != "" &&
+					normalizeBackend(sel.Backend) != resumePin.Backend) ||
+					(resumePin.Network != "" && sel.Network != resumePin.Network) ||
+					sel.Digest != resumePin.Digest ||
+					sel.Beacon.Epoch != resumePin.Epoch ||
+					sel.Beacon.ImmutableFileNumber != resumePin.ImmutableFileNumber ||
+					(resumePin.CertificateHash != "" &&
+						sel.CertificateHash != resumePin.CertificateHash) {
+					return fmt.Errorf(
+						"resuming pinned Mithril artifact %s: selected artifact changed",
+						pinnedDigest,
+					)
 				}
-				return setPinnedArtifact(db, pinnedArtifact{
-					Backend:             normalizeBackend(sel.Backend),
-					Network:             sel.Network,
-					Digest:              sel.Digest,
-					Epoch:               sel.Beacon.Epoch,
-					ImmutableFileNumber: sel.Beacon.ImmutableFileNumber,
-					CertificateHash:     sel.CertificateHash,
-					CertifiedTipSlot:    resumePin.CertifiedTipSlot,
-					CertifiedTipSlotSet: resumePin.CertifiedTipSlotSet,
-				})
-			},
-			PinnedDigest:           pinnedDigest,
-			StartImmutable:         catchUpStart,
-			Network:                network,
-			Backend:                cfg.Backend,
-			AggregatorURL:          aggregatorURL,
-			AllowInsecureHTTP:      cfg.AllowInsecureHTTP,
-			DownloadDir:            downloadDir,
-			CleanupAfterLoad:       cfg.CleanupAfterLoad,
-			VerifyCertificateChain: cfg.VerifyCertChain,
-			GenesisVerificationKey: nodeCfg.MithrilGenesisVerificationKey,
-			AncillaryVerificationKey: nodeCfg.
-				MithrilGenesisAncillaryVerificationKey,
-			Logger:                 logger,
-			DownloadIdleTimeout:    downloadIdleTimeout,
-			DownloadMaxIdleRetries: cfg.DownloadMaxIdleRetries,
-			DownloadMaxBytes:       cfg.DownloadMaxBytes,
-			Metrics:                cfg.Metrics,
-			OnProgress: func() func(DownloadProgress) {
-				const progressLogInterval = 10 * time.Second
-				const progressLogPercentStep = 5.0
-
-				lastLogTime := time.Time{}
-				lastLoggedPercent := -progressLogPercentStep
-
-				return func(p DownloadProgress) {
-					cfg.emit(SyncProgress{
-						Phase:           PhaseBootstrap,
-						Active:          true,
-						BytesDownloaded: p.BytesDownloaded,
-						TotalBytes:      p.TotalBytes,
-						BytesPerSecond:  p.BytesPerSecond,
-						Percent:         pctOf(p.BytesDownloaded, p.TotalBytes),
-					})
-					if p.TotalBytes <= 0 {
-						return
-					}
-					now := time.Now()
-					if !lastLogTime.IsZero() &&
-						now.Sub(lastLogTime) < progressLogInterval &&
-						p.Percent < 100 &&
-						(p.Percent-lastLoggedPercent) < progressLogPercentStep {
-						return
-					}
-					artifact := p.Artifact
-					if artifact == "" {
-						artifact = "unknown"
-					}
-					logDownloadProgress(logger, network, artifact, p)
-					lastLogTime = now
-					lastLoggedPercent = p.Percent
-				}
-			}(),
+			}
+			return setPinnedArtifact(db, pinnedArtifact{
+				Backend:             normalizeBackend(sel.Backend),
+				Network:             sel.Network,
+				Digest:              sel.Digest,
+				Epoch:               sel.Beacon.Epoch,
+				ImmutableFileNumber: sel.Beacon.ImmutableFileNumber,
+				CertificateHash:     sel.CertificateHash,
+				CertifiedTipSlot:    resumePin.CertifiedTipSlot,
+				CertifiedTipSlotSet: resumePin.CertifiedTipSlotSet,
+			})
 		},
-	)
+		PinnedDigest:           pinnedDigest,
+		StartImmutable:         catchUpStart,
+		Network:                network,
+		Backend:                cfg.Backend,
+		AggregatorURL:          aggregatorURL,
+		AllowInsecureHTTP:      cfg.AllowInsecureHTTP,
+		DownloadDir:            downloadDir,
+		CleanupAfterLoad:       cfg.CleanupAfterLoad,
+		VerifyCertificateChain: cfg.VerifyCertChain,
+		GenesisVerificationKey: nodeCfg.MithrilGenesisVerificationKey,
+		AncillaryVerificationKey: nodeCfg.
+			MithrilGenesisAncillaryVerificationKey,
+		Logger:                 logger,
+		DownloadIdleTimeout:    downloadIdleTimeout,
+		DownloadMaxIdleRetries: cfg.DownloadMaxIdleRetries,
+		DownloadMaxBytes:       cfg.DownloadMaxBytes,
+		Metrics:                cfg.Metrics,
+		OnProgress: func() func(DownloadProgress) {
+			const progressLogInterval = 10 * time.Second
+			const progressLogPercentStep = 5.0
+
+			lastLogTime := time.Time{}
+			lastLoggedPercent := -progressLogPercentStep
+
+			return func(p DownloadProgress) {
+				cfg.emit(SyncProgress{
+					Phase:           PhaseBootstrap,
+					Active:          true,
+					BytesDownloaded: p.BytesDownloaded,
+					TotalBytes:      p.TotalBytes,
+					BytesPerSecond:  p.BytesPerSecond,
+					Percent:         pctOf(p.BytesDownloaded, p.TotalBytes),
+				})
+				if p.TotalBytes <= 0 {
+					return
+				}
+				now := time.Now()
+				if !lastLogTime.IsZero() &&
+					now.Sub(lastLogTime) < progressLogInterval &&
+					p.Percent < 100 &&
+					(p.Percent-lastLoggedPercent) < progressLogPercentStep {
+					return
+				}
+				artifact := p.Artifact
+				if artifact == "" {
+					artifact = "unknown"
+				}
+				logDownloadProgress(logger, network, artifact, p)
+				lastLogTime = now
+				lastLoggedPercent = p.Percent
+			}
+		}(),
+	}
+	bootstrapResult, err := Bootstrap(ctx, bootCfg)
 	cfg.emit(SyncProgress{Phase: PhaseBootstrap, Active: false})
 	if err != nil {
 		return SyncResult{}, fmt.Errorf("mithril bootstrap failed: %w", err)
@@ -1349,8 +1355,8 @@ func Sync(
 			)
 			loadResult, loadErr = node.AdoptImmutableChunks(
 				ctx, logger, db, node.AdoptChunksConfig{
-					SourceDir: bootstrapResult.ImmutableDir,
-					Digests:   bootstrapResult.ImmutableDigests,
+					Source:  bootstrapResult.ImmutableRoot,
+					Digests: bootstrapResult.ImmutableDigests,
 					OnChunkCommitted: func(firstUnadopted uint64) error {
 						return setImmutableRetiredBelow(db, firstUnadopted)
 					},
@@ -1471,6 +1477,28 @@ func Sync(
 	}
 	if err := importLedgerStatePhase(); err != nil {
 		return SyncResult{}, err
+	}
+	// A bootstrap has stored every block from the chain's first, with or
+	// without history expiry, which removes old blocks only once the node
+	// runs. A catch-up's database may lack the oldest ones, which the
+	// artifact it imported certifies.
+	var source certifiedSource
+	if catchUp {
+		source = func(ctx context.Context) (*certifiedFiles, error) {
+			return openCertifiedFiles(
+				ctx, chainBytesBootstrapConfig(bootCfg),
+				bootstrapResult.Snapshot.Digest,
+				bootstrapResult.ImmutableDigests,
+				cfg.WindowChunks, cfg.DownloadWorkers,
+			)
+		}
+	}
+	if err := restoreImportedChainBytes(
+		ctx, db, cfg.UtxoSet, ledgerStateSlot, source, cfg.emit, logger,
+	); err != nil {
+		return SyncResult{}, fmt.Errorf(
+			"restoring imported outputs' chain bytes: %w", err,
+		)
 	}
 	// The pipelined copy stores produced-UTxO offsets per block but does not
 	// advance the offsets-complete marker, and the post-bootstrap copy only

@@ -840,6 +840,7 @@ func (d *Database) UtxosByAddress(
 // matches exact addresses on it, so outputs that only share an address's
 // credentials are neither read nor decoded. For a bounded exact-address
 // query, Limit applies to exact matches rather than coarse SQL candidates.
+// With q.SkipCbor, CBOR is resolved only to complete a match.
 func (d *Database) UtxosWithHistory(
 	q *models.UtxoHistoryQuery,
 	txn *Txn,
@@ -912,6 +913,9 @@ func (d *Database) utxosWithHistory(
 		}
 		if maxCandidates >= 0 && len(utxos) > maxCandidates {
 			return nil, len(utxos), ErrUtxoHistoryCandidateLimit
+		}
+		if q.SkipCbor && (!requiresExact || q.ExactAddressIndexed) {
+			return utxos, len(utxos), nil
 		}
 		patterns := q.AddressPatterns
 		if !requiresExact {

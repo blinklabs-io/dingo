@@ -19,7 +19,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -78,7 +77,7 @@ func TestRewardAccountOutputsExcludeUncreditedRows(t *testing.T) {
 	require.True(t, all[0].Guarded)
 }
 
-func TestSaveRewardAccountOutputsBatchesAndAssignsIDs(t *testing.T) {
+func TestSaveRewardAccountOutputsBatchesAndUpserts(t *testing.T) {
 	t.Parallel()
 	store := newManagementTestStore(t)
 	outputs := make([]*models.RewardAccountOutput, 250)
@@ -93,21 +92,17 @@ func TestSaveRewardAccountOutputsBatchesAndAssignsIDs(t *testing.T) {
 		}
 	}
 	require.NoError(t, store.SaveRewardAccountOutputs(outputs, nil))
-	for _, output := range outputs {
-		require.NotZero(t, output.ID)
-	}
 	rows, err := store.GetRewardAccountOutputs(249, nil)
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
-	// Replaying the same natural keys updates in place and retains IDs.
-	ids := make([]uint, len(outputs))
-	for index, output := range outputs {
-		ids[index] = output.ID
-	}
+	require.Equal(t, types.Uint64(250), rows[0].Amount)
+	// Replaying the same natural keys updates in place.
+	outputs[249].Amount = 1000
 	require.NoError(t, store.SaveRewardAccountOutputs(outputs, nil))
-	for index, output := range outputs {
-		require.Equal(t, ids[index], output.ID)
-	}
+	rows, err = store.GetRewardAccountOutputs(249, nil)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, types.Uint64(1000), rows[0].Amount)
 	duplicateA := &models.RewardAccountOutput{
 		Epoch: 500, StakingKey: []byte{1}, PoolKeyHash: []byte{2},
 		RewardType: "member", Amount: 1, Spendable: true,
@@ -123,7 +118,6 @@ func TestSaveRewardAccountOutputsBatchesAndAssignsIDs(t *testing.T) {
 			nil,
 		),
 	)
-	require.Equal(t, duplicateA.ID, duplicateB.ID)
 	rows, err = store.GetRewardAccountOutputs(500, nil)
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
@@ -247,62 +241,38 @@ func TestImportedBlockCountRollbackRemovesBothTables(t *testing.T) {
 		"per-pool rows captured above the rollback slot are deleted too")
 }
 
-// lookupRewardDialect exercises the portable fallback without a MySQL server.
-type lookupRewardDialect struct{ Dialect }
-
-func (lookupRewardDialect) SupportsReturning() bool { return false }
-
 func TestSaveRewardAccountOutputsMixedInsertUpdate(t *testing.T) {
 	t.Parallel()
-	for _, fallback := range []bool{false, true} {
-		t.Run(fmt.Sprintf("fallback=%t", fallback), func(t *testing.T) {
-			t.Parallel()
-			store := newManagementTestStore(t)
-			if fallback {
-				store.dialect = lookupRewardDialect{store.dialect}
-			}
-			output := func(key byte, amount uint64) *models.RewardAccountOutput {
-				return &models.RewardAccountOutput{
-					Epoch:       414,
-					StakingKey:  []byte{key},
-					PoolKeyHash: []byte{2},
-					RewardType:  "member",
-					Amount:      types.Uint64(amount),
-				}
-			}
-			old := output(2, 10)
-			require.NoError(
-				t,
-				store.SaveRewardAccountOutputs(
-					[]*models.RewardAccountOutput{old},
-					nil,
-				),
-			)
-			oldID := old.ID
-			rows := []*models.RewardAccountOutput{
-				output(3, 30),
-				output(2, 20),
-				output(1, 40),
-				output(2, 50),
-			}
-			require.NoError(t, store.SaveRewardAccountOutputs(rows, nil))
-			require.Equal(t, oldID, rows[1].ID)
-			require.Equal(t, oldID, rows[3].ID)
-			require.NotEqual(t, rows[0].ID, rows[2].ID)
-			saved, err := store.GetRewardAccountOutputs(414, nil)
-			require.NoError(t, err)
-			require.Len(t, saved, 3)
-			byKey := make(map[string]*models.RewardAccountOutput, len(saved))
-			for _, row := range saved {
-				byKey[string(row.StakingKey)] = row
-			}
-			for _, row := range rows {
-				require.NotNil(t, byKey[string(row.StakingKey)])
-				require.Equal(t, byKey[string(row.StakingKey)].ID, row.ID)
-			}
-			require.Equal(t, types.Uint64(50), byKey[string([]byte{2})].Amount)
-		})
+	store := newManagementTestStore(t)
+	output := func(key byte, amount uint64) *models.RewardAccountOutput {
+		return &models.RewardAccountOutput{
+			Epoch:       414,
+			StakingKey:  []byte{key},
+			PoolKeyHash: []byte{2},
+			RewardType:  "member",
+			Amount:      types.Uint64(amount),
+		}
 	}
+	require.NoError(t, store.SaveRewardAccountOutputs(
+		[]*models.RewardAccountOutput{output(2, 10)}, nil,
+	))
+	require.NoError(t, store.SaveRewardAccountOutputs(
+		[]*models.RewardAccountOutput{
+			output(3, 30), output(2, 20), output(1, 40), output(2, 50),
+		}, nil,
+	))
+	saved, err := store.GetRewardAccountOutputs(414, nil)
+	require.NoError(t, err)
+	amounts := make(map[string]types.Uint64, len(saved))
+	for _, row := range saved {
+		amounts[string(row.StakingKey)] = row.Amount
+	}
+	require.Len(t, saved, 3)
+	require.Equal(t, map[string]types.Uint64{
+		string([]byte{1}): 40,
+		string([]byte{2}): 50,
+		string([]byte{3}): 30,
+	}, amounts)
 }
 
 // failingWriteQueryer fails every statement, as a rejected upsert does.
@@ -324,53 +294,37 @@ func (failingWriteQueryer) QueryContext(
 
 func TestInsertRewardAccountOutputChunkLabelsWriteFailure(t *testing.T) {
 	t.Parallel()
-	for _, fallback := range []bool{false, true} {
-		t.Run(fmt.Sprintf("fallback=%t", fallback), func(t *testing.T) {
-			t.Parallel()
-			store := newManagementTestStore(t)
-			if fallback {
-				store.dialect = lookupRewardDialect{store.dialect}
-			}
-			_, err := store.insertRewardAccountOutputChunk(
-				t.Context(),
-				failingWriteQueryer{},
-				[]sqlitequery.SaveRewardAccountOutputParams{{
-					Epoch:       414,
-					StakingKey:  []byte{1},
-					PoolKeyHash: []byte{2},
-					RewardType:  "member",
-				}},
-			)
-			require.ErrorIs(t, err, errRewardOutputWrite)
-			require.ErrorContains(t, err, "insert reward account output batch")
-			require.NotContains(t, err.Error(), "lookup")
-		})
-	}
+	store := newManagementTestStore(t)
+	err := store.insertRewardAccountOutputChunk(
+		t.Context(),
+		failingWriteQueryer{},
+		[]sqlitequery.SaveRewardAccountOutputParams{{
+			Epoch:       414,
+			StakingKey:  []byte{1},
+			PoolKeyHash: []byte{2},
+			RewardType:  "member",
+		}},
+	)
+	require.ErrorIs(t, err, errRewardOutputWrite)
+	require.ErrorContains(t, err, "insert reward account output batch")
 }
 
 func BenchmarkRewardAccountOutputUpsert(b *testing.B) {
-	for _, fallback := range []bool{false, true} {
-		b.Run(fmt.Sprintf("fallback=%t", fallback), func(b *testing.B) {
-			store := newBenchmarkStore(b)
-			if fallback {
-				store.dialect = lookupRewardDialect{store.dialect}
-			}
-			rows := make([]*models.RewardAccountOutput, 1000)
-			for i := range rows {
-				rows[i] = &models.RewardAccountOutput{
-					Epoch:       414,
-					StakingKey:  deltaCredKey(i),
-					PoolKeyHash: deltaPoolKey(i % 4),
-					RewardType:  "member",
-					Amount:      100,
-				}
-			}
-			require.NoError(b, store.SaveRewardAccountOutputs(rows, nil))
-			b.ReportAllocs()
-			b.ResetTimer()
-			for range b.N {
-				require.NoError(b, store.SaveRewardAccountOutputs(rows, nil))
-			}
-		})
+	store := newBenchmarkStore(b)
+	rows := make([]*models.RewardAccountOutput, 1000)
+	for i := range rows {
+		rows[i] = &models.RewardAccountOutput{
+			Epoch:       414,
+			StakingKey:  deltaCredKey(i),
+			PoolKeyHash: deltaPoolKey(i % 4),
+			RewardType:  "member",
+			Amount:      100,
+		}
+	}
+	require.NoError(b, store.SaveRewardAccountOutputs(rows, nil))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		require.NoError(b, store.SaveRewardAccountOutputs(rows, nil))
 	}
 }

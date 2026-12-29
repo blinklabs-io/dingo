@@ -73,8 +73,8 @@ func TestUpdatePeerConnectivityLockedNormalizesPeerAddress(t *testing.T) {
 
 	cm := NewConnectionManager(ConnectionManagerConfig{})
 
-	cm.updatePeerConnectivityLocked("Relay.Example.Com:3001", true, true)
-	cm.updatePeerConnectivityLocked("relay.example.com:3001", false, true)
+	cm.updatePeerConnectivityLocked("Relay.Example.Com:3001", true, false, true)
+	cm.updatePeerConnectivityLocked("relay.example.com:3001", false, false, true)
 
 	if got := cm.duplexPeers; got != 1 {
 		t.Fatalf("duplexPeers = %d, want 1", got)
@@ -202,4 +202,52 @@ func TestFullDuplexConnsCountsBothDirections(t *testing.T) {
 	if got := testutil.ToFloat64(cm.metrics.fullDuplexConns); got != 0 {
 		t.Fatalf("fullDuplexConns after remove = %v, want 0", got)
 	}
+}
+
+// A full-duplex inbound connection carries both directions, so its peer is a
+// duplex peer without a second, outbound connection.
+func TestDuplexConnsCountsFullDuplexInbound(t *testing.T) {
+	t.Parallel()
+
+	cm := NewConnectionManager(ConnectionManagerConfig{
+		PromRegistry: prometheus.NewRegistry(),
+	})
+	infos := []*connectionInfo{
+		{
+			conn:      negotiatedConnForMetricsTest(t, true),
+			peerAddr:  "198.51.100.30:3001",
+			isInbound: true,
+		},
+		{
+			conn:      negotiatedConnForMetricsTest(t, false),
+			peerAddr:  "198.51.100.31:3001",
+			isInbound: true,
+		},
+	}
+	check := func(stage string, duplex, unidirectional float64) {
+		t.Helper()
+		cm.updateConnectionMetrics()
+		if got := testutil.ToFloat64(cm.metrics.duplexConns); got != duplex {
+			t.Fatalf("duplexConns after %s = %v, want %v", stage, got, duplex)
+		}
+		got := testutil.ToFloat64(cm.metrics.unidirectionalConns)
+		if got != unidirectional {
+			t.Fatalf(
+				"unidirectionalConns after %s = %v, want %v",
+				stage, got, unidirectional,
+			)
+		}
+	}
+	for i, info := range infos {
+		cm.connections[connectionIDForMetricsTest(40+i)] = info
+		cm.updateConnectionMetricsLocked(info, true)
+	}
+	check("add", 1, 1)
+	cm.trackedConnCount = -1
+	check("rebuild", 1, 1)
+	for i, info := range infos {
+		delete(cm.connections, connectionIDForMetricsTest(40+i))
+		cm.updateConnectionMetricsLocked(info, false)
+	}
+	check("remove", 0, 0)
 }

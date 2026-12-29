@@ -21,6 +21,8 @@ import (
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/ledger/eras"
+	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
+	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
 )
 
@@ -41,8 +43,11 @@ func TestNodeAdapterNetworkErasIncludesDijkstra(t *testing.T) {
 	)
 	seedEpochsInEra(t, fx.adapter, fx.raw, 0, 2, eras.ConwayEraDesc.Id)
 	seedEpochsInEra(t, fx.adapter, fx.raw, 2, 4, eras.DijkstraEraDesc.Id)
+	setChainTip(t, fx.adapter, ochainsync.Tip{
+		Point: ocommon.NewPoint(3*86400+100, fill32(0x01)), BlockNumber: 1,
+	})
 
-	got, err := fx.adapter.NetworkEras()
+	got, err := fx.adapter.NetworkEras(t.Context())
 	require.NoError(t, err)
 	names := make([]string, 0, len(got))
 	for _, era := range got {
@@ -90,8 +95,11 @@ func TestNodeAdapterNetworkErasPreviewSummaries(t *testing.T) {
 	)
 	seedEpochsInEra(t, fx.adapter, fx.raw, 0, 3, eras.AlonzoEraDesc.Id)
 	seedEpochsInEra(t, fx.adapter, fx.raw, 3, 5, eras.BabbageEraDesc.Id)
+	setChainTip(t, fx.adapter, ochainsync.Tip{
+		Point: ocommon.NewPoint(4*86400+100, fill32(0x01)), BlockNumber: 1,
+	})
 
-	got, err := fx.adapter.NetworkEras()
+	got, err := fx.adapter.NetworkEras(t.Context())
 	require.NoError(t, err)
 	zero := NetworkEraBoundInfo{}
 	shelleyParams := NetworkEraParamsInfo{
@@ -113,4 +121,56 @@ func TestNodeAdapterNetworkErasPreviewSummaries(t *testing.T) {
 		{Era: eras.BabbageEraDesc.Name, Start: alonzoEnd, End: &babbageEnd, Params: shelleyParams},
 	}
 	require.Equal(t, want, got)
+}
+
+// The current era ends at the first epoch boundary at or past the safe zone
+// from the tip, as the node-to-client era history reports it, not at the end
+// of the current epoch. Preview's safe zone is 25920 slots, so the last tip
+// of epoch 4 that keeps the end at epoch 5 is slot 406079.
+func TestNodeAdapterNetworkErasCurrentEraEnd(t *testing.T) {
+	t.Parallel()
+	nodeConfig, err := cardano.NewCardanoNodeConfigFromEmbedFS(
+		cardano.EmbeddedConfigFS,
+		cardano.EmbeddedConfigPath("preview"),
+	)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name    string
+		tipSlot uint64
+		epoch   uint64
+	}{
+		{"safe zone ends in the current epoch", 406079, 5},
+		{"safe zone ends in the next epoch", 406080, 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fx := newAdapterFixtureWithLedgerConfig(
+				t,
+				dbtest.IndexerOptions{},
+				ledger.LedgerStateConfig{CardanoNodeConfig: nodeConfig},
+			)
+			seedEpochsInEra(
+				t, fx.adapter, fx.raw, 0, 5, eras.BabbageEraDesc.Id,
+			)
+			setChainTip(t, fx.adapter, ochainsync.Tip{
+				Point:       ocommon.NewPoint(tc.tipSlot, fill32(0x01)),
+				BlockNumber: 1,
+			})
+
+			got, err := fx.adapter.NetworkEras(t.Context())
+			require.NoError(t, err)
+			require.NotEmpty(t, got)
+			current := got[len(got)-1]
+			require.Equal(t, eras.BabbageEraDesc.Name, current.Era)
+			require.Equal(
+				t,
+				&NetworkEraBoundInfo{
+					Time:  int64(tc.epoch * 86400),
+					Slot:  tc.epoch * 86400,
+					Epoch: tc.epoch,
+				},
+				current.End,
+			)
+		})
+	}
 }

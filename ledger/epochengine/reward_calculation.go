@@ -2438,9 +2438,9 @@ func PrecomputedRewardOutputsComplete(
 	accountOutputs []*models.RewardAccountOutput,
 	allowMissingLeaderOutputs bool,
 ) (bool, error) {
-	expectedByPool := make(map[string]uint64, len(poolOutputs))
-	expectedLeaderByPool := make(map[string]uint64, len(poolOutputs))
-	expectedMemberByPool := make(map[string]uint64, len(poolOutputs))
+	expectedByPool := make(map[[rewards.CredentialHashSize]byte]uint64, len(poolOutputs))
+	expectedLeaderByPool := make(map[[rewards.CredentialHashSize]byte]uint64, len(poolOutputs))
+	expectedMemberByPool := make(map[[rewards.CredentialHashSize]byte]uint64, len(poolOutputs))
 	var expected uint64
 	for _, output := range poolOutputs {
 		if output == nil {
@@ -2461,7 +2461,7 @@ func PrecomputedRewardOutputsComplete(
 		if overflow || distributed > totalReward {
 			return false, nil
 		}
-		poolKey := string(output.PoolKeyHash)
+		poolKey := rewardPoolHashKey(output.PoolKeyHash)
 		expectedLeaderByPool[poolKey] = leaderReward
 		expectedMemberByPool[poolKey] = memberReward
 		expectedByPool[poolKey], overflow = AddRewardUint64(
@@ -2477,10 +2477,13 @@ func PrecomputedRewardOutputsComplete(
 		}
 	}
 
-	actualByPool := make(map[string]uint64, len(expectedByPool))
-	actualLeaderByPool := make(map[string]uint64, len(expectedLeaderByPool))
-	actualMemberByPool := make(map[string]uint64, len(expectedMemberByPool))
-	seenAccountOutputs := make(map[string]struct{}, len(accountOutputs))
+	actualByPool := make(map[[rewards.CredentialHashSize]byte]uint64, len(expectedByPool))
+	actualLeaderByPool := make(map[[rewards.CredentialHashSize]byte]uint64, len(expectedLeaderByPool))
+	actualMemberByPool := make(map[[rewards.CredentialHashSize]byte]uint64, len(expectedMemberByPool))
+	seenAccountOutputs := make(
+		map[[2*rewards.CredentialHashSize + 2]byte]struct{},
+		len(accountOutputs),
+	)
 	var actual uint64
 	for _, output := range accountOutputs {
 		if output == nil {
@@ -2505,7 +2508,7 @@ func PrecomputedRewardOutputsComplete(
 			rewards.RewardType(output.RewardType) != rewards.RewardTypeLeader {
 			return false, nil
 		}
-		poolKey := string(output.PoolKeyHash)
+		poolKey := rewardPoolHashKey(output.PoolKeyHash)
 		var overflow bool
 		actualByPool[poolKey], overflow = AddRewardUint64(
 			actualByPool[poolKey],
@@ -2568,6 +2571,12 @@ func PrecomputedRewardOutputsComplete(
 		delete(actualMemberByPool, poolKey)
 	}
 	return len(actualMemberByPool) == 0, nil
+}
+
+func rewardPoolHashKey(poolHash []byte) [rewards.CredentialHashSize]byte {
+	var key [rewards.CredentialHashSize]byte
+	copy(key[:], poolHash)
+	return key
 }
 
 func precomputedMissingPrefilterLeaderOutput(
@@ -2644,12 +2653,18 @@ func precomputedMissingPrefilterLeaderOutput(
 	return false, nil
 }
 
-func rewardAccountOutputIdentityKey(output *models.RewardAccountOutput) string {
-	return string([]byte{output.CredentialTag}) +
-		string(output.StakingKey) +
-		string(output.PoolKeyHash) +
-		"\x00" +
-		output.RewardType
+func rewardAccountOutputIdentityKey(
+	output *models.RewardAccountOutput,
+) [2*rewards.CredentialHashSize + 2]byte {
+	var key [2*rewards.CredentialHashSize + 2]byte
+	key[0] = output.CredentialTag
+	copy(key[1:1+rewards.CredentialHashSize], output.StakingKey)
+	copy(key[1+rewards.CredentialHashSize:], output.PoolKeyHash)
+	// The caller validates that only leader and member reward types reach here.
+	if rewards.RewardType(output.RewardType) == rewards.RewardTypeMember {
+		key[len(key)-1] = 1
+	}
+	return key
 }
 
 func rewardAvailableRewards(
@@ -2742,9 +2757,7 @@ func finalizePrecomputedRewardOutputs(
 	for _, ref := range refsByKey {
 		refs = append(refs, ref)
 	}
-	sort.Slice(refs, func(i, j int) bool {
-		return refs[i].MapKey() < refs[j].MapKey()
-	})
+	sortRewardCredentialRefs(refs)
 
 	activeAccounts, err := meta.GetAccountsByCredential(
 		ctx,
@@ -4412,7 +4425,7 @@ func (e *Engine) rewardCalculatorSnapshot(
 	); err != nil {
 		return rewards.Snapshot{}, err
 	}
-	activeAccounts, err := rewardActiveAccounts(ctx,
+	activeAccounts, refs, err := rewardActiveAccounts(ctx,
 		meta,
 		metaTxn,
 		poolInputs,
@@ -4421,11 +4434,10 @@ func (e *Engine) rewardCalculatorSnapshot(
 	if err != nil {
 		return rewards.Snapshot{}, err
 	}
-	prefilterAccounts, err := RewardPrefilterAccounts(
+	prefilterAccounts, err := rewardPrefilterAccountsForRefs(
 		meta,
 		metaTxn,
-		poolInputs,
-		stakeInputs,
+		refs,
 		prefilterSlot,
 		requiresRewardPrefilter,
 		activeAccounts,
@@ -4797,28 +4809,28 @@ func rewardActiveAccounts(
 	metaTxn ledgerdb.Txn,
 	poolInputs []*models.RewardPoolInput,
 	stakeInputs []*models.RewardStakeInput,
-) (map[string]struct{}, error) {
+) (map[string]struct{}, []models.StakeCredentialRef, error) {
 	refs := rewardCredentialRefs(poolInputs, stakeInputs)
 	if reader, ok := meta.(interface {
 		GetActiveAccountsByCredential(context.Context, []models.StakeCredentialRef, ledgerdb.Txn) (map[string]struct{}, error)
 	}); ok {
 		active, err := reader.GetActiveAccountsByCredential(ctx, refs, metaTxn)
 		if err != nil {
-			return nil, fmt.Errorf("get active reward accounts: %w", err)
+			return nil, nil, fmt.Errorf("get active reward accounts: %w", err)
 		}
-		return active, nil
+		return active, refs, nil
 	}
 	accounts, err := meta.GetAccountsByCredential(
 		ctx, refs, false, metaTxn,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("get active reward accounts: %w", err)
+		return nil, nil, fmt.Errorf("get active reward accounts: %w", err)
 	}
 	ret := make(map[string]struct{}, len(accounts))
 	for key := range accounts {
 		ret[key] = struct{}{}
 	}
-	return ret, nil
+	return ret, refs, nil
 }
 
 type rewardAccountHistoryReader interface {
@@ -4842,6 +4854,22 @@ func RewardPrefilterAccounts(
 		return activeAccounts, nil
 	}
 	refs := rewardCredentialRefs(poolInputs, stakeInputs)
+	return rewardPrefilterAccountsForRefs(
+		meta, metaTxn, refs, prefilterSlot, true, activeAccounts,
+	)
+}
+
+func rewardPrefilterAccountsForRefs(
+	meta rewardAccountHistoryReader,
+	metaTxn ledgerdb.Txn,
+	refs []models.StakeCredentialRef,
+	prefilterSlot uint64,
+	requiresRewardPrefilter bool,
+	activeAccounts map[string]struct{},
+) (map[string]struct{}, error) {
+	if !requiresRewardPrefilter {
+		return activeAccounts, nil
+	}
 	querySlot := uint64(0)
 	if prefilterSlot > 0 {
 		querySlot = prefilterSlot - 1
@@ -4861,7 +4889,24 @@ func rewardCredentialRefs(
 	poolInputs []*models.RewardPoolInput,
 	stakeInputs []*models.RewardStakeInput,
 ) []models.StakeCredentialRef {
-	refsByKey := make(map[string]models.StakeCredentialRef)
+	validCount := 0
+	for _, input := range poolInputs {
+		if input != nil &&
+			len(input.RewardAccount) == rewards.CredentialHashSize {
+			validCount++
+		}
+	}
+	for _, input := range stakeInputs {
+		if input != nil && len(input.StakingKey) == rewards.CredentialHashSize {
+			validCount++
+		}
+	}
+	refsByKey := make(map[[1 + rewards.CredentialHashSize]byte]int)
+	refs := make(
+		[]models.StakeCredentialRef,
+		0,
+		validCount,
+	)
 	for _, input := range poolInputs {
 		if input == nil ||
 			len(input.RewardAccount) != rewards.CredentialHashSize {
@@ -4871,7 +4916,7 @@ func rewardCredentialRefs(
 			input.RewardAccountCredentialTag,
 			input.RewardAccount,
 		)
-		refsByKey[ref.MapKey()] = ref
+		refs = appendRewardCredentialRef(refs, refsByKey, ref)
 	}
 	for _, input := range stakeInputs {
 		if input == nil || len(input.StakingKey) != rewards.CredentialHashSize {
@@ -4881,16 +4926,40 @@ func rewardCredentialRefs(
 			input.CredentialTag,
 			input.StakingKey,
 		)
-		refsByKey[ref.MapKey()] = ref
+		refs = appendRewardCredentialRef(refs, refsByKey, ref)
 	}
-	refs := make([]models.StakeCredentialRef, 0, len(refsByKey))
-	for _, ref := range refsByKey {
-		refs = append(refs, ref)
-	}
-	sort.Slice(refs, func(i, j int) bool {
-		return refs[i].MapKey() < refs[j].MapKey()
-	})
+	sortRewardCredentialRefs(refs)
 	return refs
+}
+
+func appendRewardCredentialRef(
+	refs []models.StakeCredentialRef,
+	refsByKey map[[1 + rewards.CredentialHashSize]byte]int,
+	ref models.StakeCredentialRef,
+) []models.StakeCredentialRef {
+	key := rewardCredentialRefKey(ref)
+	if idx, ok := refsByKey[key]; ok {
+		refs[idx] = ref
+		return refs
+	}
+	refsByKey[key] = len(refs)
+	return append(refs, ref)
+}
+
+func rewardCredentialRefKey(ref models.StakeCredentialRef) [1 + rewards.CredentialHashSize]byte {
+	var key [1 + rewards.CredentialHashSize]byte
+	key[0] = ref.Tag
+	copy(key[1:], ref.Key)
+	return key
+}
+
+func sortRewardCredentialRefs(refs []models.StakeCredentialRef) {
+	sort.Slice(refs, func(i, j int) bool {
+		if refs[i].Tag != refs[j].Tag {
+			return refs[i].Tag < refs[j].Tag
+		}
+		return bytes.Compare(refs[i].Key, refs[j].Key) < 0
+	})
 }
 
 func rewardPoolOutputs(
@@ -4928,13 +4997,19 @@ func rewardAccountOutputs(
 	boundarySlot uint64,
 	accountRewards []rewards.AccountReward,
 ) []*models.RewardAccountOutput {
-	ret := make([]*models.RewardAccountOutput, 0, len(accountRewards))
-	for _, reward := range accountRewards {
-		stakingKey := make([]byte, rewards.CredentialHashSize)
+	const keySize = rewards.CredentialHashSize
+	const stride = 2 * keySize
+	ret := make([]*models.RewardAccountOutput, len(accountRewards))
+	rows := make([]models.RewardAccountOutput, len(accountRewards))
+	keys := make([]byte, len(accountRewards)*stride)
+	for i, reward := range accountRewards {
+		start := i * stride
+		// Bound each key's capacity so an append cannot overwrite its neighbor.
+		stakingKey := keys[start : start+keySize : start+keySize]
+		poolKeyHash := keys[start+keySize : start+stride : start+stride]
 		copy(stakingKey, reward.Credential.Hash[:])
-		poolKeyHash := make([]byte, rewards.CredentialHashSize)
 		copy(poolKeyHash, reward.PoolID[:])
-		ret = append(ret, &models.RewardAccountOutput{
+		rows[i] = models.RewardAccountOutput{
 			Epoch:         epoch,
 			CredentialTag: reward.Credential.Tag,
 			StakingKey:    stakingKey,
@@ -4944,7 +5019,8 @@ func rewardAccountOutputs(
 			Spendable:     reward.Spendable,
 			CapturedSlot:  capturedSlot,
 			BoundarySlot:  boundarySlot,
-		})
+		}
+		ret[i] = &rows[i]
 	}
 	return ret
 }

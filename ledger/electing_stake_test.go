@@ -175,6 +175,35 @@ func TestNextEpochElectingPoolStakeReportsAnEmptySnapshot(t *testing.T) {
 	require.ErrorContains(t, err, "mark snapshot is empty")
 }
 
+// The whole distribution comes from the same snapshot as one pool's stake,
+// and is refused under the same conditions.
+func TestNextEpochElectingStakeDistribution(t *testing.T) {
+	t.Parallel()
+	ls, db := newEligibilityTestLedger(t, nil)
+	first, second := electingTestPool(1), electingTestPool(2)
+	seedPoolStakeSnapshotOfType(
+		t, db, 4, models.PoolStakeSnapshotTypeMark, first[:], 700, 0,
+	)
+	_, err := ls.NextEpochElectingStakeDistribution(6)
+	require.ErrorIs(t, err, ErrLeaderStakeSnapshotUnavailable)
+	require.ErrorContains(t, err, "mark snapshot is empty")
+
+	seedPoolStakeSnapshotOfType(
+		t, db, 5, models.PoolStakeSnapshotTypeMark, first[:], 900, 0,
+	)
+	seedPoolStakeSnapshotOfType(
+		t, db, 5, models.PoolStakeSnapshotTypeMark, second[:], 300, 0,
+	)
+	stakes, err := ls.NextEpochElectingStakeDistribution(6)
+	require.NoError(t, err)
+	require.Equal(t, map[lcommon.PoolKeyHash]uint64{
+		first: 900, second: 300,
+	}, stakes)
+
+	_, err = ls.NextEpochElectingStakeDistribution(5)
+	require.ErrorIs(t, err, ErrLeaderStakeSnapshotUnavailable)
+}
+
 // The caller names the epoch it classified as the next one. A ledger that has
 // since moved on, or one asked for any epoch but the next, must refuse rather
 // than answer from the snapshot of a different epoch.

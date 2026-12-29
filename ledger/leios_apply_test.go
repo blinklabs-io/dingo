@@ -443,49 +443,85 @@ func TestApplyEndorserBlockRejectsSameClosureDoubleConsume(t *testing.T) {
 	}
 }
 
-func TestLeiosAnnouncementValidationAcceptsPriorClosureConsume(t *testing.T) {
+// An endorser block is validated against the ledger state its announcing
+// ranking block leaves. An input consumed at or before that block is gone. One
+// consumed by a later block, as when a certified closure is committed while the
+// announcing block is still the ledger tip, was live in that state.
+func TestLeiosAnnouncementValidationSeesAnnouncingBlockState(t *testing.T) {
 	t.Parallel()
 
-	ls, db := newLeiosApplyTestLedger(t)
-	enableLeiosApplyInputValidation(ls)
-	rawProducer, producerTx := leiosApplyTestProducerTx(t, 0xd1)
-	producerHash := producerTx.Hash().Bytes()
-	rawFirst, _ := leiosApplyTestSpendingTx(t, 0xd2, producerHash, 0)
-	rawSecond, _ := leiosApplyTestSpendingTx(t, 0xd3, producerHash, 0)
+	const announcingSlot = uint64(10_100)
+	for _, tc := range []struct {
+		name      string
+		spendSlot uint64
+		spent     bool
+	}{
+		{name: "consumed before", spendSlot: announcingSlot - 1, spent: true},
+		{name: "consumed by it", spendSlot: announcingSlot, spent: true},
+		{name: "consumed after", spendSlot: announcingSlot + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-	_, err := leiosApplyTestApplyEndorserBlock(
-		t, ls, db, leiosApplyTestRankingPoint(0x31), 1, 920,
-		leiosApplyTestEbHash(0xd4), rawProducer,
-	)
-	require.NoError(t, err)
-	_, err = leiosApplyTestApplyEndorserBlock(
-		t, ls, db, leiosApplyTestRankingPoint(0x32), 2, 921,
-		leiosApplyTestEbHash(0xd5), rawFirst,
-	)
-	require.NoError(t, err)
+			ls, db := newLeiosApplyTestLedger(t)
+			enableLeiosApplyBadInputsValidation(ls)
+			rawProducer, producerTx := leiosApplyTestProducerTx(t, 0xd1)
+			producerHash := producerTx.Hash().Bytes()
+			rawFirst, _ := leiosApplyTestSpendingTx(t, 0xd2, producerHash, 0)
+			rawSecond, _ := leiosApplyTestSpendingTx(t, 0xd3, producerHash, 0)
 
-	parentHash := bytes.Repeat([]byte{0xd6}, lcommon.Blake2b256Size)
-	ls.currentTip = ochainsync.Tip{
-		Point:       ocommon.NewPoint(922, parentHash),
-		BlockNumber: 3,
+			_, err := leiosApplyTestApplyEndorserBlock(
+				t, ls, db, leiosApplyTestRankingPoint(0x31), 1, 920,
+				leiosApplyTestEbHash(0xd4), rawProducer,
+			)
+			require.NoError(t, err)
+			spendPoint := leiosApplyTestRankingPoint(0x32)
+			spendPoint.Slot = tc.spendSlot
+			_, err = leiosApplyTestApplyEndorserBlock(
+				t, ls, db, spendPoint, 2, 921,
+				leiosApplyTestEbHash(0xd5), rawFirst,
+			)
+			require.NoError(t, err)
+
+			header := &dijkstra.DijkstraBlockHeader{
+				BabbageBlockHeader: babbage.BabbageBlockHeader{
+					Body: babbage.BabbageBlockHeaderBody{
+						BlockNumber: 3,
+						Slot:        announcingSlot,
+						PrevHash: lcommon.NewBlake2b256(
+							bytes.Repeat([]byte{0xd6}, lcommon.Blake2b256Size),
+						),
+						ProtoVersion: babbage.BabbageProtoVersion{
+							Major: dijkstra.MinProtocolVersionDijkstra,
+						},
+					},
+				},
+			}
+			ls.currentTip = ochainsync.Tip{
+				Point: ocommon.NewPoint(
+					announcingSlot, header.Hash().Bytes(),
+				),
+				BlockNumber: 3,
+			}
+			ls.publishSnapshotsLocked()
+
+			err = ls.ValidateLeiosEndorserBlockTransactions(
+				t.Context(),
+				header,
+				LeiosEndorserBlockBasisHash(header),
+				[][]byte{rawSecond},
+			)
+			if tc.spent {
+				var badInputs shelley.BadInputsUtxoError
+				require.ErrorAs(
+					t, err, &badInputs,
+					"an input already consumed must be rejected",
+				)
+				return
+			}
+			require.NoError(t, err)
+		})
 	}
-	ls.publishSnapshotsLocked()
-	header := &dijkstra.DijkstraBlockHeader{
-		Body: babbage.BabbageBlockHeaderBody{
-			BlockNumber: 4,
-			Slot:        923,
-			PrevHash:    lcommon.NewBlake2b256(parentHash),
-			ProtoVersion: babbage.BabbageProtoVersion{
-				Major: dijkstra.MinProtocolVersionDijkstra,
-			},
-		},
-	}
-	require.NoError(t, ls.ValidateLeiosEndorserBlockTransactions(
-		t.Context(),
-		header,
-		LeiosValidationParentHash(header),
-		[][]byte{rawSecond},
-	))
 }
 
 func TestApplyEndorserBlockKeepsProtocolParamFaultRetryable(t *testing.T) {
@@ -2671,7 +2707,7 @@ func TestUntickedClosureEventsWaitForCertifyingBlockCommit(t *testing.T) {
 		}
 	}
 	require.NoError(t, db.Transaction(t.Context(), true).Do(func(txn *database.Txn) error {
-		_, _, err := ls.applyEndorserBlockInContext(t.Context(), txn, point, 1, 990, leiosApplyTestEbHash(0xB3), []cbor.RawMessage{closure}, &contextSlot)
+		_, _, err := ls.applyEndorserBlockInContext(t.Context(), txn, point, 1, 990, leiosApplyTestEbHash(0xB3), []cbor.RawMessage{closure}, &contextSlot, nil)
 		return err
 	}))
 	require.Empty(t, readPublished(), "rollover alone must not publish certifying-block transaction events")
@@ -2707,7 +2743,7 @@ func TestRollbackSameTipRemovesUntickedClosure(t *testing.T) {
 	closure, tx := leiosApplyTestProducerTx(t, 0xC1)
 	contextSlot := fixture.ancestorTip.Point.Slot
 	require.NoError(t, ls.db.Transaction(t.Context(), true).Do(func(txn *database.Txn) error {
-		_, _, err := ls.applyEndorserBlockInContext(t.Context(), txn, fixture.currentTip.Point, fixture.currentTip.BlockNumber, contextSlot, leiosApplyTestEbHash(0xC2), []cbor.RawMessage{closure}, &contextSlot)
+		_, _, err := ls.applyEndorserBlockInContext(t.Context(), txn, fixture.currentTip.Point, fixture.currentTip.BlockNumber, contextSlot, leiosApplyTestEbHash(0xC2), []cbor.RawMessage{closure}, &contextSlot, nil)
 		return err
 	}))
 	require.NotNil(t, ls.untickedClosure)
@@ -2730,7 +2766,7 @@ func TestRollbackAheadOfParentRemovesUntickedClosure(t *testing.T) {
 	closure, tx := leiosApplyTestProducerTx(t, 0xC1)
 	contextSlot := fixture.ancestorTip.Point.Slot
 	require.NoError(t, ls.db.Transaction(t.Context(), true).Do(func(txn *database.Txn) error {
-		_, _, err := ls.applyEndorserBlockInContext(t.Context(), txn, fixture.currentTip.Point, fixture.currentTip.BlockNumber, contextSlot, leiosApplyTestEbHash(0xC2), []cbor.RawMessage{closure}, &contextSlot)
+		_, _, err := ls.applyEndorserBlockInContext(t.Context(), txn, fixture.currentTip.Point, fixture.currentTip.BlockNumber, contextSlot, leiosApplyTestEbHash(0xC2), []cbor.RawMessage{closure}, &contextSlot, nil)
 		return err
 	}))
 	require.NotNil(t, ls.untickedClosure)
