@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/blinklabs-io/gouroboros"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
@@ -66,4 +67,46 @@ func TestPeerTipAdmissionDefersExpiredGeneration(t *testing.T) {
 			require.Nil(t, cs.GetPeerTip(update.ConnectionId))
 		})
 	}
+}
+
+func TestReplayGenerationSummaryRechecksDistinctGenerations(t *testing.T) {
+	t.Parallel()
+	validSecond := true
+	checks := make(map[uint64]int)
+	cs := NewChainSelector(ChainSelectorConfig{
+		HeaderCryptoVerificationGenerationCurrent: func(generation uint64) bool {
+			checks[generation]++
+			return generation == 7 || (generation == 8 && validSecond)
+		},
+	})
+	connID := newTestConnectionId(2)
+	pending := []peerTipAdmissionCandidate{
+		{update: PeerTipUpdateEvent{HeaderCryptoVerificationGeneration: 0}},
+		{update: PeerTipUpdateEvent{HeaderCryptoVerificationGeneration: 7}},
+		{update: PeerTipUpdateEvent{HeaderCryptoVerificationGeneration: 7}},
+		{update: PeerTipUpdateEvent{HeaderCryptoVerificationGeneration: 8}},
+	}
+	frontier := &PeerChainTip{ConnectionId: connID}
+	cs.pendingPeerTips[connID] = pending
+	cs.pendingPeerTipFrontiers[connID] = frontier
+	cs.replayGenerations = map[ouroboros.ConnectionId]pendingGenerationSummary{
+		connID: {
+			first:       &pending[0],
+			count:       len(pending),
+			generations: []uint64{7, 8},
+		},
+	}
+
+	require.Same(t, frontier, cs.latestPeerTipCandidateLocked(connID))
+	require.Equal(t, map[uint64]int{7: 1, 8: 1}, checks)
+	validSecond = false
+	require.Nil(t, cs.latestPeerTipCandidateLocked(connID))
+	require.Equal(t, map[uint64]int{7: 2, 8: 2}, checks)
+
+	validSecond = true
+	cs.pendingPeerTips[connID] = append(pending, peerTipAdmissionCandidate{
+		update: PeerTipUpdateEvent{HeaderCryptoVerificationGeneration: 9},
+	})
+	require.Nil(t, cs.latestPeerTipCandidateLocked(connID))
+	require.Equal(t, map[uint64]int{7: 4, 8: 3, 9: 1}, checks)
 }

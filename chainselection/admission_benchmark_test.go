@@ -124,6 +124,23 @@ func BenchmarkRebuildPendingPeerTipAdmissions(b *testing.B) {
 }
 
 func BenchmarkRebuildPendingPeerTipAdmissionsMaxBacklog(b *testing.B) {
+	benchmarkRebuildPendingPeerTipAdmissions(b, maxBacklogAdmissionFixture(b))
+}
+
+func BenchmarkRebuildPendingPeerTipAdmissionsMaxBacklogNonzeroGeneration(b *testing.B) {
+	cs := maxBacklogAdmissionFixture(b)
+	for _, pending := range cs.pendingPeerTips {
+		for i := range pending {
+			pending[i].update.HeaderCryptoVerificationGeneration = 1
+		}
+	}
+	cs.config.HeaderCryptoVerificationGenerationCurrent = func(generation uint64) bool {
+		return generation == 1
+	}
+	benchmarkRebuildPendingPeerTipAdmissions(b, cs)
+}
+
+func maxBacklogAdmissionFixture(b *testing.B) *ChainSelector {
 	cs, _ := admissionCostFixture(2161)
 	cs.mutex.RLock()
 	maxAdmissions := cs.pendingPeerTipAdmissionLimitLocked()
@@ -150,7 +167,7 @@ func BenchmarkRebuildPendingPeerTipAdmissionsMaxBacklog(b *testing.B) {
 			}
 		}
 	}
-	benchmarkRebuildPendingPeerTipAdmissions(b, cs)
+	return cs
 }
 
 func benchmarkRebuildPendingPeerTipAdmissions(b *testing.B, cs *ChainSelector) {
