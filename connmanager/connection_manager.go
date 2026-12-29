@@ -108,10 +108,12 @@ type ConnectionManager struct {
 	// messages. Protocol callbacks look their connection up in the manager,
 	// so this must not run before the connection is registered.
 	startMuxer func(*ouroboros.Connection)
-	// connectionWatcherExited, when set, runs as a connection's close watcher
-	// exits, after the close event and callbacks that watcher itself handles.
-	// Eviction callbacks run on the goroutine that replaces a connection and
-	// are not ordered against this hook.
+	// connectionWatcherExited, when set, runs once a connection's close
+	// watcher has handled the close, after the close event and callbacks that
+	// watcher itself handles, and before the watcher waits for the
+	// connection's mini-protocol callbacks to return. Eviction callbacks run
+	// on the goroutine that replaces a connection and are not ordered against
+	// this hook.
 	connectionWatcherExited func(*ouroboros.Connection)
 	// resolveDeferredOnce guards the one-time evaluation of
 	// ListenersProvider/OutboundConnOptsProvider. Using sync.Once also
@@ -1123,6 +1125,20 @@ func (c *ConnectionManager) addConnectionImplWithAdmission(
 	c.updateConnectionMetrics()
 	go func() {
 		defer c.goroutineWg.Done()
+		// The connection error can arrive before the connection's
+		// mini-protocol callbacks have returned. Stop waits on goroutineWg,
+		// so hold it until they have, or Stop reports success while a
+		// callback still runs. The wait has no bound of its own: Stop's
+		// context is the bound, so a callback that outlasts
+		// ouroborosCloseTimeout makes Stop fail rather than succeed. This
+		// runs after the connection is removed and its close handlers have
+		// run, so it delays nothing but Stop.
+		defer closeConnAndLog(
+			c.config.Logger,
+			OuroborosCloser{Conn: conn, Unbounded: true},
+			"error waiting for connection callbacks",
+			"peer_addr", peerAddr,
+		)
 		if exited := c.connectionWatcherExited; exited != nil {
 			defer exited(conn)
 		}
