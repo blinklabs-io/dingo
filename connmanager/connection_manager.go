@@ -108,10 +108,12 @@ type ConnectionManager struct {
 	// messages. Protocol callbacks look their connection up in the manager,
 	// so this must not run before the connection is registered.
 	startMuxer func(*ouroboros.Connection)
-	// connectionWatcherExited, when set, runs as a connection's close watcher
-	// exits, after the close event and callbacks that watcher itself handles.
-	// Eviction callbacks run on the goroutine that replaces a connection and
-	// are not ordered against this hook.
+	// connectionWatcherExited, when set, runs once a connection's close
+	// watcher has handled the close, after the close event and callbacks that
+	// watcher itself handles, and before the watcher waits for the
+	// connection's mini-protocol callbacks to return. Eviction callbacks run
+	// on the goroutine that replaces a connection and are not ordered against
+	// this hook.
 	connectionWatcherExited func(*ouroboros.Connection)
 	// resolveDeferredOnce guards the one-time evaluation of
 	// ListenersProvider/OutboundConnOptsProvider. Using sync.Once also
