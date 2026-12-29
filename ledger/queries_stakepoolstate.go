@@ -287,7 +287,10 @@ func stakePoolParamsEntry(
 	if p.Owners != nil {
 		entry.Owners = *p.Owners
 	}
-	if p.BlsKey != nil {
+	// A key imported from a snapshot has no proof, and the pool parameters
+	// encode the key together with its proof, so such a key is not reported
+	// here. The stake pool state query reports it with its registration epoch.
+	if p.BlsKey != nil && len(p.BlsKey.PossessionProof) > 0 {
 		entry.BlsKey = &olocalstatequery.BlsKey{
 			PublicKey:       p.BlsKey.PublicKey,
 			PossessionProof: p.BlsKey.PossessionProof,

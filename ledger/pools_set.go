@@ -284,11 +284,10 @@ func (ls *LedgerState) stampLeiosKeyRegistration(
 	}
 	if prev != nil && prev.Params != nil &&
 		len(prev.Params.LeiosKeyPublic) > 0 &&
-		bytes.Equal(prev.Params.LeiosKeyPublic, reg.LeiosKeyPublic) &&
-		bytes.Equal(
-			prev.Params.LeiosKeyPossessionProof,
-			reg.LeiosKeyPossessionProof,
-		) {
+		// The reference ledger's mkStakePoolState compares the key alone, so
+		// a pool that re-registers the key it holds keeps its epoch. A key
+		// imported from a snapshot has no proof to compare in any case.
+		bytes.Equal(prev.Params.LeiosKeyPublic, reg.LeiosKeyPublic) {
 		active := prev.Params
 		if e := active.LeiosKeyRegistrationEpoch; e != nil {
 			epoch := *e

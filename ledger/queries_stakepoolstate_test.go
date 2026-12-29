@@ -427,7 +427,7 @@ func stakePoolBlsRegistrationTx(
 	tb.WithOutputs(output)
 	tb.WithCertificates(&lcommon.PoolRegistrationCertificate{
 		CertType: uint(lcommon.CertificateTypePoolRegistration),
-		Operator: lcommon.PoolKeyHash(lcommon.NewBlake2b224(pool)),
+		Operator: lcommon.NewBlake2b224(pool),
 		VrfKeyHash: lcommon.VrfKeyHash(
 			lcommon.NewBlake2b256(repeatedBytes(32, 0xAA)),
 		),
@@ -763,4 +763,43 @@ func TestQueryStakePoolState_FilterCountsOnlyTheRequestedPoolsDelegators(
 	items := entry.Delegators.Items()
 	require.Len(t, items, 1)
 	require.Equal(t, delegator, items[0].Credential[:])
+}
+
+// A key imported from a snapshot has the epoch it was registered in and no
+// proof, which is the shape of the ledger's BlsKeyState, so the state query
+// reports it. The pool parameters encode a key together with its proof, so
+// they leave such a key out.
+func TestQueryStakePoolState_ReportsAKeyImportedWithoutProof(t *testing.T) {
+	t.Parallel()
+	ls := newStakePoolStateLedger(t)
+	placeStakePoolStateTip(t, ls, 160)
+	setProtocolMajorEra(t, ls, 12)
+	pool := repeatedBytes(28, 0x41)
+	epoch := uint64(3)
+	require.NoError(t, fxImportPool(t, ls.db, t.Context(), nil, &models.Pool{
+		PoolKeyHash:   pool,
+		VrfKeyHash:    repeatedBytes(32, 0xAA),
+		RewardAccount: repeatedBytes(28, 0x22),
+	}, &models.PoolRegistration{
+		PoolKeyHash:               pool,
+		VrfKeyHash:                repeatedBytes(32, 0xAA),
+		RewardAccount:             repeatedBytes(28, 0x22),
+		Pledge:                    dbtypes.Uint64(1_000_000),
+		AddedSlot:                 5,
+		LeiosKeyPublic:            repeatedBytes(96, 0x66),
+		LeiosKeyRegistrationEpoch: &epoch,
+	}))
+
+	got := runStakePoolState(t, ls, stakePoolStateQuery(false, [][]byte{pool}))
+	entry := got[gledger.PoolId(pool)]
+	require.NotNil(t, entry.BlsKey)
+	require.Equal(t, repeatedBytes(96, 0x66), entry.BlsKey.Key)
+	require.Equal(t, uint64(3), entry.BlsKey.RegisteredIn)
+
+	params, err := stakePoolParamsEntry(stakePoolParams{
+		Operator: lcommon.NewBlake2b224(pool),
+		BlsKey:   &lcommon.LeiosKey{PublicKey: repeatedBytes(96, 0x66)},
+	})
+	require.NoError(t, err)
+	require.Nil(t, params.BlsKey)
 }

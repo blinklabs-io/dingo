@@ -178,9 +178,7 @@ func stakePoolParamsFromRegistration(
 	if err != nil {
 		return stakePoolParams{}, err
 	}
-	if includeBlsKey &&
-		len(reg.LeiosKeyPublic) > 0 &&
-		len(reg.LeiosKeyPossessionProof) > 0 {
+	if includeBlsKey && len(reg.LeiosKeyPublic) > 0 {
 		cert.LeiosKey = &lcommon.LeiosKey{
 			PublicKey:       slices.Clone(reg.LeiosKeyPublic),
 			PossessionProof: slices.Clone(reg.LeiosKeyPossessionProof),
