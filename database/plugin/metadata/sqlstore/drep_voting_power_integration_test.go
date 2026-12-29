@@ -64,8 +64,11 @@ func testRewardOutputSaveDeltaScenarios(t *testing.T, engine string) {
 	require.NotEmpty(t, seeded, "seed left no pending credit")
 	for _, scenario := range saveDeltaScenarios() {
 		require.NoError(t, store.SaveRewardAccountOutputs(scenario.prior, nil))
-		require.NoError(t, store.SaveRewardAccountOutputs(scenario.outputs, nil),
-			scenario.name)
+		require.NoError(
+			t,
+			store.SaveRewardAccountOutputs(scenario.outputs, nil),
+			scenario.name,
+		)
 		gotPending, gotExpiring := readClaimDRepPending(t, store)
 		require.NoError(t, store.withWriteTransaction(nil,
 			func(db queryer, ctx context.Context) error {

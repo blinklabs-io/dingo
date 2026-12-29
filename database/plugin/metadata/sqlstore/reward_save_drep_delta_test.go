@@ -16,6 +16,7 @@ package sqlstore
 
 import (
 	"context"
+	"math"
 	"strings"
 	"testing"
 
@@ -257,6 +258,18 @@ func saveDeltaScenarios() []saveDeltaScenario {
 			},
 			moves: true,
 		},
+		{
+			// PostgreSQL fails a cast of the stored amount to BIGINT; the
+			// row counts toward no pending credit, so it is not cast.
+			name: "replace non-spendable beyond int64",
+			prior: []*models.RewardAccountOutput{
+				unspendable(deltaOutput(0, 1, 10, 0, math.MaxUint64)),
+			},
+			outputs: []*models.RewardAccountOutput{
+				unspendable(deltaOutput(0, 1, 10, 0, math.MaxUint64-1)),
+			},
+			moves: false,
+		},
 		{name: "many new rows", outputs: manyRows(1000), moves: true},
 		{
 			name: "many replaced rows", prior: manyRows(1000),
@@ -351,4 +364,24 @@ func TestRewardOutputSaveDoesNotReadPendingCredits(t *testing.T) {
 	plan := queryPlan(t, store.writeDB, lookups[0].query, lookups[0].args...)
 	require.Contains(t, plan, "SEARCH o USING")
 	require.NotContains(t, plan, "SCAN o")
+}
+
+// TestRewardOutputSaveRejectsPendingOverflow saves two counted outputs of one
+// delegated credential and epoch whose sum exceeds int64, which each fits
+// alone. The save must fail and leave neither output nor any pending credit.
+func TestRewardOutputSaveRejectsPendingOverflow(t *testing.T) {
+	t.Parallel()
+	store := newMigratedSQLiteStore(t)
+	seedSaveDelta(t, store)
+	seeded, _ := readClaimDRepPending(t, store)
+	require.Error(t, store.SaveRewardAccountOutputs(
+		[]*models.RewardAccountOutput{
+			deltaOutput(0, 1, 9, 1, 1<<62), deltaOutput(0, 1, 9, 2, 1<<62),
+		}, nil,
+	))
+	got, _ := readClaimDRepPending(t, store)
+	require.Equal(t, seeded, got)
+	outputs, err := store.GetRewardAccountOutputs(9, nil)
+	require.NoError(t, err)
+	require.Empty(t, outputs)
 }

@@ -17,6 +17,7 @@ package sqlstore
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"math/bits"
 	"slices"
@@ -620,10 +621,26 @@ func (s drepPowerOps) trackDRepPendingSave(
 		if change == 0 {
 			continue
 		}
-		key := keys[rewardOutputCredential(p).MapKey()]
-		pending[pendingKey{epoch: p.Epoch, key: key}] += change
+		key := pendingKey{
+			epoch: p.Epoch,
+			key:   keys[rewardOutputCredential(p).MapKey()],
+		}
+		sum, err := addInt64(pending[key], change)
+		if err != nil {
+			return fmt.Errorf("saved reward credit pending change: %w", err)
+		}
+		pending[key] = sum
 	}
 	return s.flushDRepPending(ctx, db, pending)
+}
+
+// addInt64 returns a+b, or an error when the sum does not fit in int64.
+func addInt64(a, b int64) (int64, error) {
+	sum := a + b
+	if (b > 0 && sum < a) || (b < 0 && sum > a) {
+		return 0, errors.New("integer overflow")
+	}
+	return sum, nil
 }
 
 func rewardOutputCredential(
@@ -673,12 +690,13 @@ func (s drepPowerOps) readReplacedRewardOutputs(
 }
 
 // replacedRewardOutputsQuery selects the outputs named by size keys, under one
-// statement name for every size and dialect. SQLite
-// and PostgreSQL join the keys as a table, so that each is one primary key
-// search: SQLite takes a row-value list no other way (CROSS JOIN fixes the key
-// list as the outer loop), and PostgreSQL plans a list of hundreds of rows an
-// order of magnitude slower than the join. PostgreSQL types the table's
-// columns by its first row, which is therefore cast.
+// statement name for every size and dialect. SQLite and PostgreSQL join the
+// keys as a table, so that each is one primary key search: SQLite takes a
+// row-value list no other way (CROSS JOIN fixes the key list as the outer
+// loop), and PostgreSQL plans a list of hundreds of rows an order of magnitude
+// slower than the join. PostgreSQL types the table's columns by its first row,
+// which is therefore cast. Only a counted row's amount is cast, as the pending
+// credit sums do: PostgreSQL fails a cast beyond BIGINT.
 func (s drepPowerOps) replacedRewardOutputsQuery(size int) string {
 	const (
 		name = "-- name: GetReplacedRewardAccountOutputs :many\n"
@@ -686,7 +704,8 @@ func (s drepPowerOps) replacedRewardOutputsQuery(size int) string {
 	)
 	rest := strings.Repeat(","+row, size-1)
 	columns := `SELECT o.epoch, o.pool_key_hash, o.credential_tag, o.staking_key,
-       o.reward_type, CAST(o.amount AS ` + s.castType() + `),
+       o.reward_type, CASE WHEN ` + credentialUnfoldedRewardCreditPredicate +
+		` THEN CAST(o.amount AS ` + s.castType() + `) ELSE 0 END,
        o.spendable, o.guarded, o.folded
 `
 	first := row
