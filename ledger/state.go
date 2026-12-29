@@ -2407,6 +2407,9 @@ type LedgerState struct {
 	protocolVersionEvalMu     sync.Mutex
 	protocolVersionEvalClosed bool
 	protocolVersionEvalWG     sync.WaitGroup
+	// hfiStabilityEvalWG tracks the asynchronous hardfork-initiation stability
+	// scan. It registers under protocolVersionEvalMu so Close's wait sees it.
+	hfiStabilityEvalWG sync.WaitGroup
 	// rewardPrecomputeMu serializes rewardPrecomputeWG.Add with Close's
 	// rewardPrecomputeWG.Wait and protects the latest-event coalescing state so
 	// Close cannot return while precompute is still issuing database reads/writes.
@@ -3863,6 +3866,9 @@ func (ls *LedgerState) Close() (retErr error) {
 	ls.protocolVersionEvalClosed = true
 	ls.protocolVersionEvalMu.Unlock()
 	ls.protocolVersionEvalWG.Wait()
+	// The stability scan reads the database from its own goroutine, so Close
+	// waits for it before the owner closes the database.
+	ls.hfiStabilityEvalWG.Wait()
 
 	ls.config.Logger.Info("waiting for in-flight reward precompute handlers")
 	rewardStart := time.Now()
@@ -11897,6 +11903,14 @@ func (ls *LedgerState) evaluateHardForkInitiationStability(
 	if !ls.hfiStabilityEvalInFlight.CompareAndSwap(false, true) {
 		return
 	}
+	ls.protocolVersionEvalMu.Lock()
+	if ls.protocolVersionEvalClosed {
+		ls.protocolVersionEvalMu.Unlock()
+		ls.hfiStabilityEvalInFlight.Store(false)
+		return
+	}
+	ls.hfiStabilityEvalWG.Add(1)
+	ls.protocolVersionEvalMu.Unlock()
 	ls.hfiEvalDoneEpoch = ls.currentEpoch.EpochId
 	gen := ls.hfiEvalGeneration.Load()
 	// Snapshot inputs while we hold the caller's write lock, then run
@@ -11929,6 +11943,7 @@ func (ls *LedgerState) evaluateHardForkInitiationStability(
 		decodeFailures.Inc()
 	}
 	go func() {
+		defer ls.hfiStabilityEvalWG.Done()
 		defer ls.hfiStabilityEvalInFlight.Store(false)
 		// The scan reads active proposals, which the latest boundary's
 		// RATIFY decision filters by its expiry marks.
