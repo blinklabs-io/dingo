@@ -1818,31 +1818,50 @@ func decodeOptionalLeiosKey(data []byte) (
 	return &key, registrationEpoch, nil
 }
 
+// decodeActiveLeiosKeyState recognizes the active pool state tuple
+// [publicKey, effectiveEpoch]. The boolean reports whether data has that
+// shape; a value of any other shape is not an error here because the caller
+// decodes it as a registered key pair and reports a failure from that path.
+// A tuple with the right shape but an unsupported key length is an error.
 func decodeActiveLeiosKeyState(
 	data []byte,
 ) (*lcommon.LeiosKey, *uint64, bool, error) {
-	fields, err := decodeRawArray(data)
-	if err != nil || len(fields) != 2 {
+	publicKey, epoch, ok := splitActiveLeiosKeyState(data)
+	if !ok {
 		return nil, nil, false, nil
 	}
-	var publicKey []byte
-	if _, err := cbor.Decode(fields[0], &publicKey); err != nil {
-		return nil, nil, false, nil
-	}
-	var epoch uint64
-	if _, err := cbor.Decode(fields[1], &epoch); err != nil {
-		return nil, nil, false, nil
-	}
-	if len(publicKey) != lcommon.LeiosBlsPublicKeySize {
+	if len(publicKey) != lcommon.LeiosBlsCompressedPublicKeySize &&
+		len(publicKey) != lcommon.LeiosBlsUncompressedPublicKeySize {
 		return nil, nil, true, fmt.Errorf(
-			"active Leios public key is %d bytes, expected %d",
-			len(publicKey), lcommon.LeiosBlsPublicKeySize,
+			"active Leios public key is %d bytes, expected %d or %d",
+			len(publicKey),
+			lcommon.LeiosBlsCompressedPublicKeySize,
+			lcommon.LeiosBlsUncompressedPublicKeySize,
 		)
 	}
 	// The ledger validates proof of possession when a key is registered and
 	// retains only the public key and effective epoch in active pool state.
 	key := &lcommon.LeiosKey{PublicKey: slices.Clone(publicKey)}
 	return key, &epoch, true, nil
+}
+
+// splitActiveLeiosKeyState returns the public key bytes and epoch of an
+// active key tuple. The epoch must be a CBOR unsigned integer, since the
+// decoder reads null and undefined as zero.
+func splitActiveLeiosKeyState(data []byte) ([]byte, uint64, bool) {
+	var items []cbor.RawMessage
+	if _, err := cbor.Decode(data, &items); err != nil || len(items) != 2 {
+		return nil, 0, false
+	}
+	epoch, ok := parseUint64(items[1])
+	if !ok {
+		return nil, 0, false
+	}
+	var publicKey []byte
+	if _, err := cbor.Decode(items[0], &publicKey); err != nil {
+		return nil, 0, false
+	}
+	return publicKey, epoch, true
 }
 
 // parseSnapshotPoolOwners decodes the owner set, which is a CBOR set (tag
