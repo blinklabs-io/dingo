@@ -119,7 +119,7 @@ type BlockfrostNode interface {
 	Network(ctx context.Context) (NetworkInfo, error)
 
 	// NetworkEras returns hard-fork era summaries.
-	NetworkEras() ([]NetworkEraInfo, error)
+	NetworkEras(ctx context.Context) ([]NetworkEraInfo, error)
 
 	// Genesis returns Shelley genesis configuration values.
 	Genesis() (GenesisInfo, error)
