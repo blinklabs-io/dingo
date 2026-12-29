@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"math/big"
 	"slices"
 
@@ -346,8 +347,15 @@ func parseCurrentEra(
 		BlocksPrev:    blocksPrev,
 		BlocksCur:     blocksCur,
 	}
-	if len(nes) > 5 {
-		result.PoolDistrData = nes[5]
+	result.PoolDistrData = poolDistrData(nes)
+	if result.PoolDistrData == nil {
+		derived, err := derivePoolDistrFromSetSnapshot(result.SnapShotsData)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"deriving active pool distribution: %w", err,
+			)
+		}
+		result.PoolDistrData = derived
 	}
 
 	// GovState (index 3 in UTxOState)
@@ -630,23 +638,36 @@ func parsePraosNonces(headerStateData []byte) (*praosNonces, error) {
 //
 // Older snapshots predating `previousEpochNonce` had a 7-element
 // PraosState; in that shape `lastEpochBlockNonce` was at index 6.
-// We dispatch on length so a Mithril snapshot from either shape
-// produces the right value in `result.LastEpochBlockNonce`.
+// Snapshots taken once the Dijkstra era begins carry a ninth element after
+// `lastEpochBlockNonce`: praosStateLeiosAnnouncement, the Leios announcement
+// the next header may certify or the reason it may certify none. Indices 0
+// through 7 keep their meaning, and Dingo does not use the ninth element. We
+// dispatch on length so a Mithril snapshot from any of these shapes produces
+// the right value in `result.LastEpochBlockNonce`.
 func extractPraosNonces(praosState [][]byte) (*praosNonces, error) {
-	// lastEpochBlockNonce is always the final element of PraosState —
-	// index 7 in the 8-field shape, index 6 in the older 7-field shape.
-	// Reject unknown lengths rather than guess: a future shape that
-	// extends the array would push the final element past index 7, and
-	// silently reading index 7 would yield the wrong nonce.
+	// Pick the index of lastEpochBlockNonce for each known shape and reject
+	// every other length rather than guess: reading the wrong index yields
+	// the wrong nonce without any error. It is index 7 in the 8-field and
+	// 9-field shapes and index 6 in the older 7-field shape.
 	var lastEpochBlockNonceIdx int
 	switch len(praosState) {
+	case 9:
+		lastEpochBlockNonceIdx = 7
+		// The ninth element is not read, but it must have the shape of a
+		// Leios announcement so a different ninth field is not mistaken for
+		// this one.
+		if err := checkLeiosAnnouncement(praosState[8]); err != nil {
+			return nil, fmt.Errorf(
+				"decoding PraosState Leios announcement: %w", err,
+			)
+		}
 	case 8:
 		lastEpochBlockNonceIdx = 7
 	case 7:
 		lastEpochBlockNonceIdx = 6
 	default:
 		return nil, fmt.Errorf(
-			"unsupported PraosState length %d, expected 7 or 8",
+			"unsupported PraosState length %d, expected 7, 8 or 9",
 			len(praosState),
 		)
 	}
@@ -717,6 +738,35 @@ func extractPraosNonces(praosState [][]byte) (*praosNonces, error) {
 	result.LastEpochBlockNonce = lastEpochBlockNonce
 
 	return result, nil
+}
+
+// checkLeiosAnnouncement verifies the outer shape of a PraosState
+// praosStateLeiosAnnouncement item (Either WhyNotCertifiable
+// LeiosAnnouncement): [0], [1] or [3] for the reasons nothing can be certified,
+// and [2, announcement] when an announcement can be. The announcement itself is
+// not inspected.
+func checkLeiosAnnouncement(item []byte) error {
+	arr, err := decodeRawArray(item)
+	if err != nil {
+		return err
+	}
+	if len(arr) == 0 {
+		return errors.New("empty Leios announcement item")
+	}
+	var tag uint64
+	if _, err := cbor.Decode(arr[0], &tag); err != nil {
+		return fmt.Errorf("decoding Leios announcement tag: %w", err)
+	}
+	switch {
+	case len(arr) == 1 && (tag == 0 || tag == 1 || tag == 3):
+		return nil
+	case len(arr) == 2 && tag == 2:
+		return nil
+	}
+	return fmt.Errorf(
+		"unknown Leios announcement item: tag %d with %d elements",
+		tag, len(arr),
+	)
 }
 
 // decodeOpCertCounters decodes the Praos ocertCounters map. Every key is a
@@ -1615,6 +1665,156 @@ func decodeExtLedgerState(data []byte) ([][]byte, bool, error) {
 	return outer, isUTxOHD, nil
 }
 
+// derivePoolDistrFromSetSnapshot builds the active pool distribution of a
+// ledger state that does not store one. cardano-ledger derives it from the
+// set snapshot (nesStakePoolDistrG): every pool of the snapshot with at least
+// one delegator, with the stake ratio, stake and VRF key the snapshot holds
+// for it, over the total active stake. The result has the layout
+// ParseActivePoolDistribution reads, [{pool: [ratio, stake, vrf, bls?]}, total],
+// and is nil when the snapshot is not in the form that carries those fields.
+func derivePoolDistrFromSetSnapshot(
+	snapShotsData cbor.RawMessage,
+) (cbor.RawMessage, error) {
+	activeStakeData, poolEntries, poolFields, ok := newFormSetSnapshot(
+		snapShotsData,
+	)
+	if !ok {
+		return nil, nil
+	}
+	// From here the state is in the newer form, so a bad value is an error.
+	stakeEntries, err := decodeMapEntries(activeStakeData)
+	if err != nil {
+		return nil, fmt.Errorf("decoding active stake: %w", err)
+	}
+	var total uint64
+	for idx, entry := range stakeEntries {
+		fields, err := decodeRawArray(entry.ValueRaw)
+		if err != nil || len(fields) < 1 {
+			return nil, fmt.Errorf("active stake entry %d: bad value", idx)
+		}
+		var stake uint64
+		if _, err := cbor.Decode(fields[0], &stake); err != nil {
+			return nil, fmt.Errorf(
+				"active stake entry %d: decoding stake: %w", idx, err,
+			)
+		}
+		if total > math.MaxUint64-stake {
+			return nil, errors.New("total active stake overflows uint64")
+		}
+		total += stake
+	}
+
+	var pools []byte
+	count := 0
+	for idx, entry := range poolEntries {
+		fields := poolFields[idx]
+		var delegators uint64
+		if _, err := cbor.Decode(fields[9], &delegators); err != nil {
+			return nil, fmt.Errorf(
+				"stake pool snapshot %d: decoding delegators: %w", idx, err,
+			)
+		}
+		if delegators == 0 {
+			continue
+		}
+		value := [][]byte{fields[1], fields[0], fields[4]}
+		// An unset BLS key is an empty array; a set one is a one-item array.
+		if len(fields[5]) > 0 && fields[5][0] != 0x80 {
+			value = append(value, fields[5])
+		}
+		pools = append(pools, entry.KeyRaw...)
+		pools = appendRawArray(pools, value)
+		count++
+	}
+	if count == 0 || total == 0 {
+		return nil, nil
+	}
+
+	out := appendCBORHead(nil, 4, 2)
+	out = appendCBORHead(out, 5, uint64(count))
+	out = append(out, pools...)
+	out = appendCBORHead(out, 0, total)
+	return out, nil
+}
+
+// newFormSetSnapshot splits the set snapshot of a SnapShots item into its
+// active stake map, its per-pool map entries and the 11 fields of each pool
+// record. ok is false for anything that is not the newer form, which this runs
+// on for every state without a stored pool distribution, including ones the
+// snapshot parser rejects: its error is the one to report, not this one's.
+func newFormSetSnapshot(
+	snapShotsData cbor.RawMessage,
+) (activeStake []byte, poolEntries []MapEntry, poolFields [][][]byte, ok bool) {
+	if len(snapShotsData) == 0 {
+		return nil, nil, nil, false
+	}
+	snapshots, err := decodeRawArray(snapShotsData)
+	if err != nil || len(snapshots) < 2 {
+		return nil, nil, nil, false
+	}
+	snap, err := decodeRawArray(snapshots[1])
+	if err != nil {
+		return nil, nil, nil, false
+	}
+	// The set position holds [SnapShot, committee] in the newer ledger.
+	if len(snap) > 0 && len(snap[0]) > 0 && snap[0][0]>>5 == 4 {
+		if snap, err = decodeRawArray(snap[0]); err != nil {
+			return nil, nil, nil, false
+		}
+	}
+	// [ActiveStake, StakePoolsSnapShot] is the form with per-pool stake
+	// records; older snapshots have three items and no such records.
+	if len(snap) != 2 {
+		return nil, nil, nil, false
+	}
+	poolEntries, err = decodeMapEntries(snap[1])
+	if err != nil {
+		return nil, nil, nil, false
+	}
+	// StakePoolSnapShot: [stake, stake ratio, self-delegated owners, their
+	// stake, vrf, bls key, pledge, cost, margin, delegators, account]
+	poolFields = make([][][]byte, len(poolEntries))
+	for idx, entry := range poolEntries {
+		fields, err := decodeRawArray(entry.ValueRaw)
+		if err != nil || len(fields) != 11 {
+			return nil, nil, nil, false
+		}
+		poolFields[idx] = fields
+	}
+	return snap[0], poolEntries, poolFields, true
+}
+
+// appendRawArray appends a definite-length array of already-encoded items.
+func appendRawArray(dst []byte, items [][]byte) []byte {
+	dst = appendCBORHead(dst, 4, uint64(len(items)))
+	for _, item := range items {
+		dst = append(dst, item...)
+	}
+	return dst
+}
+
+// poolDistrData returns the pool-distr item of a NewEpochState, or nil when
+// the state stores none. A null item counts as none: parseNewEpochStateHead
+// puts one there for ledger states that no longer store the distribution.
+func poolDistrData(nes [][]byte) cbor.RawMessage {
+	if len(nes) <= 5 || isCborNullOrUndefined(nes[5]) {
+		return nil
+	}
+	return nes[5]
+}
+
+// isCborNullOrUndefined reports whether the CBOR item is null or undefined.
+func isCborNullOrUndefined(item []byte) bool {
+	return len(item) == 1 && (item[0] == 0xf6 || item[0] == 0xf7)
+}
+
+// isUnsignedInt reports whether the CBOR item is an unsigned integer
+// (major type 0). A null or undefined item decodes into a uint64 without
+// error, so callers that need a real integer check the major type first.
+func isUnsignedInt(item []byte) bool {
+	return len(item) > 0 && item[0]>>5 == 0
+}
+
 // parseNewEpochStateHead decodes the current era wrapper down to the epoch of
 // its NewEpochState. It returns the era bound slot and epoch, the ledger tip,
 // the NewEpochState fields and the epoch.
@@ -1723,6 +1923,22 @@ func parseNewEpochStateHead(
 			err,
 		)
 	}
+	// Newer ledger states start the array with the slot of the state
+	// (nesLastTickSlotNo) and no longer store the pool distribution:
+	//   [slot, epoch, blocks-prev, blocks-cur, EpochState, reward-update,
+	//    stashed-AVVM-addresses]
+	// Both of the first two items are then unsigned integers, while the
+	// older layout has the blocks-made map second. Drop the slot, and put a
+	// null where the pool distribution used to be, so every later index
+	// means what it does in the older layout:
+	//   [epoch, blocks-prev, blocks-cur, EpochState, reward-update,
+	//    pool-distr, stashed-AVVM-addresses]
+	if len(nes) >= 5 && isUnsignedInt(nes[0]) && isUnsignedInt(nes[1]) {
+		nes = nes[1:]
+		if len(nes) == 6 {
+			nes = slices.Insert(nes, 5, []byte{0xf6})
+		}
+	}
 	if len(nes) < 4 {
 		return 0, 0, nil, nil, 0, fmt.Errorf(
 			"NewEpochState has %d elements, expected at least 4",
@@ -1733,7 +1949,7 @@ func parseNewEpochStateHead(
 	// Decode epoch number. A CBOR null or undefined decodes into a uint64
 	// without error and leaves it zero, so the item must be an unsigned
 	// integer (major type 0).
-	if len(nes[0]) == 0 || nes[0][0]>>5 != 0 {
+	if !isUnsignedInt(nes[0]) {
 		return 0, 0, nil, nil, 0, errors.New(
 			"decoding epoch: not an unsigned integer",
 		)
