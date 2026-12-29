@@ -3797,6 +3797,22 @@ func TestSharedSQLStoreWithdrawalHistoryListsZeroAmount(t *testing.T) {
 			require.Equal(t, amount, rows[0].Amount)
 			account := requireTransactionWriteAccount(t, store, 0, stakeKey)
 			require.Equal(t, uint64(12)-amount, uint64(account.Reward))
+			// The witness write is elided above, so the journal row is the
+			// withdrawal's only witness, a zero one included.
+			witnessed, err := store.AccountLastWitnessSlots(
+				[]models.StakeCredentialRef{
+					models.NewStakeCredentialRef(0, stakeKey),
+				},
+				100,
+				nil,
+			)
+			require.NoError(t, err)
+			require.Equal(t,
+				map[string]uint64{
+					models.NewStakeCredentialRef(0, stakeKey).MapKey(): 40,
+				},
+				witnessed,
+			)
 		})
 	}
 }
