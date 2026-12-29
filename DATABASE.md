@@ -7049,10 +7049,9 @@ transaction ingestion independently checks the era-neutral upper bound,
 subtracts the amount from `account.reward`, and inserts the matching
 `account_reward_delta` row in the same metadata transaction. A zero withdrawal
 in a phase-2-valid
-transaction does not change the balance or create a reward-delta row; when
-delegator inactivity tracking is enabled, it can still create an
-`account_withdrawal_witness` row because witnessing and balance mutation are
-separate concerns. Phase-2-invalid transactions persist neither the reward
+transaction does not change the balance but still inserts a reward-delta row
+with amount 0, so withdrawal history lists it; when delegator inactivity
+tracking is enabled, it also creates an `account_withdrawal_witness` row. Phase-2-invalid transactions persist neither the reward
 debit nor the witness.
 
 Re-ingesting an already-applied withdrawal checks for the existing logical
