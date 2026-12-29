@@ -32,6 +32,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
+	olocalstatequery "github.com/blinklabs-io/gouroboros/protocol/localstatequery"
 )
 
 // stakeSnapshotRetentionEpochs mirrors ledger/snapshot/rotation.go's pool
@@ -202,6 +203,10 @@ type PoolStakeShare struct {
 	StakeFraction *cbor.Rat
 	// VrfKeyHash is the key block validation will hold this pool to.
 	VrfKeyHash ledger.Blake2b256
+	// BlsKey is the pool's BLS key and the epoch it was registered in, as
+	// the snapshot froze them, or nil when the pool had no key or the
+	// snapshot holds no registration epoch for it.
+	BlsKey *olocalstatequery.BlsKeyState
 }
 
 // PoolStakeDistribution is the stake distribution across block-producing pools
@@ -414,6 +419,7 @@ func (ls *LedgerState) poolStakeDistribution(
 		)
 	}
 	stakeByPool := delegatedStakeByPool(snapshots)
+	blsKeyByPool := snapshotBlsKeys(snapshots)
 
 	// Via the shared helper rather than the store directly: it clamps a zero
 	// total up to one, which matters because the node-to-client reply types
@@ -542,6 +548,7 @@ func (ls *LedgerState) poolStakeDistribution(
 			Stake:         stake,
 			StakeFraction: stakeFraction(stake, totalActiveStake),
 			VrfKeyHash:    vrf,
+			BlsKey:        blsKeyByPool[string(pkh.Bytes())],
 		})
 	}
 	return dist, nil
@@ -563,6 +570,26 @@ func delegatedStakeByPool(
 			continue
 		}
 		byPool[string(snapshot.PoolKeyHash)] = uint64(snapshot.TotalStake)
+	}
+	return byPool
+}
+
+// snapshotBlsKeys indexes the BLS key state each snapshot row froze. The
+// ledger's key state always carries its registration epoch, so a key whose
+// row has none is left out rather than reported with an invented epoch.
+func snapshotBlsKeys(
+	snapshots []*models.PoolStakeSnapshot,
+) map[string]*olocalstatequery.BlsKeyState {
+	byPool := make(map[string]*olocalstatequery.BlsKeyState)
+	for _, snapshot := range snapshots {
+		if snapshot == nil || len(snapshot.LeiosKeyPublic) == 0 ||
+			snapshot.LeiosKeyRegistrationEpoch == nil {
+			continue
+		}
+		byPool[string(snapshot.PoolKeyHash)] = &olocalstatequery.BlsKeyState{
+			Key:          bytes.Clone(snapshot.LeiosKeyPublic),
+			RegisteredIn: *snapshot.LeiosKeyRegistrationEpoch,
+		}
 	}
 	return byPool
 }

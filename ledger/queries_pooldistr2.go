@@ -18,6 +18,7 @@ import (
 	"context"
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
+	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	olocalstatequery "github.com/blinklabs-io/gouroboros/protocol/localstatequery"
@@ -66,12 +67,23 @@ func (ls *LedgerState) queryShelleyPoolDistr2(ctx context.Context, q *olocalstat
 	if err != nil {
 		return nil, err
 	}
+	// From the Dijkstra era each entry also carries the pool's BLS key
+	// state, as frozen in the snapshot with its stake. GetStakeDistribution2
+	// drops the field when a pool has no key, so it keeps three elements.
+	withBlsKey, err := ls.queryReplyEraAtLeast(
+		ctx, at, txn, eras.DijkstraEraDesc.Id,
+	)
+	if err != nil {
+		return nil, err
+	}
 	pools := make(map[ledger.PoolId]poolStakeEntry, len(dist.Pools))
 	for _, pool := range dist.Pools {
 		pools[ledger.PoolId(pool.PoolKeyHash)] = poolStakeEntry{
-			Fraction: queryRatio{rat: pool.StakeFraction.Rat, tagged: tagged},
-			Stake:    pool.Stake,
-			VrfHash:  pool.VrfKeyHash,
+			Fraction:   queryRatio{rat: pool.StakeFraction.Rat, tagged: tagged},
+			Stake:      pool.Stake,
+			VrfHash:    pool.VrfKeyHash,
+			WithBlsKey: withBlsKey,
+			BlsKey:     pool.BlsKey,
 		}
 	}
 	// Client.GetPoolDistr2 decodes the wire reply into a
