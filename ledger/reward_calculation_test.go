@@ -3817,6 +3817,34 @@ func TestPrecomputedRewardOutputsRejectDuplicateAccountIdentities(
 	)
 	require.NoError(t, err)
 	require.False(t, ok)
+
+	ok, err = epochengine.PrecomputedRewardOutputsComplete(
+		[]*models.RewardPoolOutput{
+			{
+				PoolKeyHash:       poolA,
+				TotalReward:       90,
+				LeaderReward:      40,
+				MemberRewardTotal: 50,
+			},
+		},
+		[]*models.RewardAccountOutput{
+			{
+				PoolKeyHash: poolA,
+				StakingKey:  accountA,
+				RewardType:  string(rewards.RewardTypeLeader),
+				Amount:      40,
+			},
+			{
+				PoolKeyHash: poolA,
+				StakingKey:  accountA,
+				RewardType:  string(rewards.RewardTypeMember),
+				Amount:      50,
+			},
+		},
+		false,
+	)
+	require.NoError(t, err)
+	require.True(t, ok)
 }
 
 func TestPrecomputedRewardAccountOutputsMatchPoolInputs(t *testing.T) {
