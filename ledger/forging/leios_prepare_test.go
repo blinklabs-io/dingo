@@ -278,6 +278,55 @@ func TestLeiosPreparationReturnsHeadBeforeLaterCandidate(t *testing.T) {
 	require.Equal(t, txs[1].Hash, second.mempool.Hash)
 }
 
+func TestLeiosPreparationOutOfOrderBatchCompletion(t *testing.T) {
+	t.Parallel()
+	txs := preparationCandidates(t, leiosPreparationWindow)
+	p := newLeiosCandidatePreparation(txs, 4)
+	defer p.close()
+	releaseHead := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(releaseHead) }) }
+	defer unblock()
+	laterDone := make(chan struct{})
+	var laterCount atomic.Int64
+	original := p.prepare
+	p.prepare = func(tx MempoolTransaction) preparedLeiosCandidate {
+		if tx.Hash == txs[0].Hash {
+			<-releaseHead
+		}
+		result := original(tx)
+		if tx.Hash != txs[0].Hash &&
+			laterCount.Add(1) == int64(len(txs)-1) {
+			close(laterDone)
+		}
+		return result
+	}
+	type result struct {
+		candidate preparedLeiosCandidate
+		err       error
+	}
+	first := make(chan result, 1)
+	go func() {
+		candidate, err := p.next(t.Context())
+		first <- result{candidate: candidate, err: err}
+	}()
+	testutil.RequireReceive(
+		t, laterDone, 5*time.Second,
+		"later candidates complete while the head is blocked",
+	)
+	unblock()
+	ready := testutil.RequireReceive(
+		t, first, 5*time.Second, "blocked head becomes available",
+	)
+	require.NoError(t, ready.err)
+	require.Equal(t, txs[0].Hash, ready.candidate.mempool.Hash)
+	for i := 1; i < len(txs); i++ {
+		candidate, err := p.next(t.Context())
+		require.NoError(t, err)
+		require.Equal(t, txs[i].Hash, candidate.mempool.Hash)
+	}
+}
+
 func TestLeiosPreparationCloseJoinsRunningWorkers(t *testing.T) {
 	t.Parallel()
 	txs := preparationCandidates(t, 2)
