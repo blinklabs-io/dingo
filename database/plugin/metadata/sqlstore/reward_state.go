@@ -1056,13 +1056,22 @@ func (s *Store) DeleteRewardAccountOutputBatchForEpoch(
 			case err != nil:
 				return err
 			default:
+				clause, clauseArgs := s.rewardOutputKeyBound(
+					"<=",
+					&rewardAccountOutputKey{
+						epoch:         sqlEpoch,
+						poolKeyHash:   string(pool),
+						credentialTag: tag,
+						stakingKey:    string(staking),
+						rewardType:    rewardType,
+					},
+				)
 				result, err = db.ExecContext(
 					ctx,
 					s.dialect.Rebind(
-						"DELETE FROM "+table+" WHERE epoch = ? AND ("+
-							rewardOutputKeyOrder+") <= (?, ?, ?, ?)",
+						"DELETE FROM "+table+" WHERE "+clause,
 					),
-					sqlEpoch, pool, tag, staking, rewardType,
+					clauseArgs...,
 				)
 			}
 			if err != nil {
