@@ -591,7 +591,9 @@ type v2Fixture struct {
 	immutableGate func()
 	// immutableServe, when set, runs on each immutable archive request with
 	// the requested file number before the response is written, so a test can
-	// delay a chosen chunk. Set it before the first request.
+	// delay a chosen chunk. Set it before the first request, or with
+	// immutableMu held: a run cancels the downloads it no longer needs and
+	// does not wait for their handlers.
 	immutableServe func(num uint64)
 	// immutableRequests records the file number of every immutable archive
 	// request, in arrival order.
@@ -1100,9 +1102,10 @@ func newV2Fixture(t *testing.T, opts v2FixtureOptions) *v2Fixture {
 				fixture.immutableRequests = append(
 					fixture.immutableRequests, num,
 				)
+				serve := fixture.immutableServe
 				fixture.immutableMu.Unlock()
-				if fixture.immutableServe != nil {
-					fixture.immutableServe(num)
+				if serve != nil {
+					serve(num)
 				}
 				if fixture.immutableGate != nil {
 					fixture.immutableGate()
