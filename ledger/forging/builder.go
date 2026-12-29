@@ -987,7 +987,7 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 			// Dijkstra normalizes those bytes before placing the tx inline
 			// in the block body.
 			fullTxCbor := fullTx.Cbor()
-			bodyBytes, witnessBytes, extractErr := splitTxCbor(fullTxCbor)
+			parts, partCount, extractErr := splitTxCborParts(fullTxCbor)
 			if extractErr != nil {
 				b.logger.Debug(
 					"failed to split tx CBOR into body+witnesses, skipping",
@@ -997,11 +997,13 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 				)
 				continue
 			}
+			bodyBytes := cbor.RawMessage(parts[0])
+			witnessBytes := cbor.RawMessage(parts[1])
 			blockTxCbor := cbor.RawMessage(fullTxCbor)
 			if limits.era == eraDijkstra {
 				var normalizeErr error
-				blockTxCbor, normalizeErr = dijkstraBlockTransactionCbor(
-					fullTxCbor,
+				blockTxCbor, normalizeErr = dijkstraBlockTransactionParts(
+					parts, partCount,
 				)
 				if normalizeErr != nil {
 					b.logger.Debug(
