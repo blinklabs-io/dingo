@@ -3795,6 +3795,17 @@ func TestUtxoAddressReadsMatchZeroPaymentHashWithoutPaymentKey(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.Len(t, got, 2)
+
+	keyHash := false
+	got, err = store.GetUtxosByAddress(
+		[]models.UtxoAddressPattern{
+			{PaymentPart: zero, PaymentScript: &keyHash},
+		},
+		10,
+		nil,
+	)
+	require.NoError(t, err)
+	require.Len(t, got, 2, "payment credential pattern")
 }
 
 func TestSharedSQLStoreWithdrawalHistoryListsZeroAmount(t *testing.T) {

@@ -208,7 +208,10 @@ func AppendUtxoAddressPatternOrBranch(
 				lcommon.AddressHashSize,
 			)
 		}
-		ands = append(ands, "utxo.payment_key_id = "+CredentialIDSubquery)
+		ands = append(
+			ands,
+			paymentKeyPredicate(lcommon.NewBlake2b224(pattern.PaymentPart)),
+		)
 		branchArgs = append(branchArgs, pattern.PaymentPart)
 		if pattern.PaymentScript != nil {
 			ands = append(ands, "utxo.payment_script = ?")
