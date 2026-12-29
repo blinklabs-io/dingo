@@ -25,6 +25,7 @@ import (
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/ledger/eras"
+	"github.com/blinklabs-io/dingo/ledger/hardfork"
 	"github.com/blinklabs-io/dingo/mempool"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
@@ -82,6 +83,11 @@ type UtxorpcLedgerState interface {
 		ochainsync.Tip,
 	)
 	GetEpochs() ([]models.Epoch, error)
+	// NextEraStart returns the era after the current one and the bound it
+	// starts at, with ok=false while the transition into it is not known.
+	NextEraStart(
+		ctx context.Context,
+	) (eraID uint, start hardfork.Bound, ok bool, err error)
 	GetFirstIntersectPoint(
 		ctx context.Context,
 		points []ocommon.Point,

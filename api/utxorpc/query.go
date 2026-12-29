@@ -386,6 +386,33 @@ func (s *queryServiceServer) ReadEraSummary(
 		)
 		timespanMs += epochDurationMs
 	}
+	// A known transition bounds the current era and lists the next from that
+	// bound, before the chain has any epoch of it.
+	nextEraID, nextStart, known, err := s.utxorpc.config.LedgerState.
+		NextEraStart(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("get next era start: %w", err)
+	}
+	if known && nextEraID > lastEraId {
+		nextEra := eras.GetEraById(nextEraID)
+		if nextEra == nil {
+			return nil, fmt.Errorf("unknown era ID %d", nextEraID)
+		}
+		// #nosec G115 -- a bound is never before the system start
+		boundMs := baseMs + uint64(nextStart.RelativeTime/time.Millisecond)
+		bound := func() *utxorpcCardano.EraBoundary {
+			return &utxorpcCardano.EraBoundary{
+				Time:  boundMs,
+				Slot:  nextStart.Slot,
+				Epoch: nextStart.Epoch,
+			}
+		}
+		summaries[len(summaries)-1].End = bound()
+		summaries = append(summaries, &utxorpcCardano.EraSummary{
+			Name:  strings.ToLower(nextEra.Name),
+			Start: bound(),
+		})
+	}
 
 	resp := &query.ReadEraSummaryResponse{
 		Summary: &query.ReadEraSummaryResponse_Cardano{
