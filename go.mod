@@ -18,7 +18,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.119.3
 	github.com/aws/smithy-go v1.32.1
 	github.com/blinklabs-io/bark v0.7.0
-	github.com/blinklabs-io/bursa v0.32.1-0.20261223155746-5278661e5dcb
+	github.com/blinklabs-io/bursa v0.33.2-0.20261229150247-a0e21e328078
 	github.com/blinklabs-io/dingo/sdk v0.1.0
 	github.com/blinklabs-io/go-scls v0.2.0
 	github.com/blinklabs-io/gouroboros v0.234.1-0.20261229145050-21666a82aa0f
