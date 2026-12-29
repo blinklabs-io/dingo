@@ -25,6 +25,7 @@ import (
 	"github.com/blinklabs-io/dingo/event"
 	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/ledger/eras"
+	"github.com/blinklabs-io/dingo/ledger/hardfork"
 	"github.com/blinklabs-io/dingo/mempool"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
@@ -82,6 +83,11 @@ type UtxorpcLedgerState interface {
 		ochainsync.Tip,
 	)
 	GetEpochs() ([]models.Epoch, error)
+	// NextEraStart returns the era after the current one and the bound it
+	// starts at, with ok=false while the transition into it is not known.
+	NextEraStart(
+		ctx context.Context,
+	) (eraID uint, start hardfork.Bound, ok bool, err error)
 	GetFirstIntersectPoint(
 		ctx context.Context,
 		points []ocommon.Point,
@@ -102,14 +108,14 @@ type UtxorpcLedgerState interface {
 		txn ledgerdb.Txn,
 		maxPools int,
 	) (*ledger.PoolStakeDistribution, error)
-	// PrimaryChainTip is the tip of the chain FollowTip's iterator reads. It
-	// can be ahead of Tip while the ledger is still applying blocks.
-	PrimaryChainTip() ochainsync.Tip
 	// SecurityParam is the configured security parameter k, the deepest
 	// rollback a chain follower can be asked to undo.
 	SecurityParam() int
 	SlotToTime(slot uint64) (time.Time, error)
 	SystemStart() (time.Time, error)
+	// Tip is the applied ledger tip. The chain iterators read the primary
+	// chain, which can hold blocks past it: ones the ledger has yet to apply
+	// and ones it rejected.
 	Tip() ochainsync.Tip
 	// VisibleTip is Tip, except during a fork switch, when it is the tip from
 	// before the switch until the fork's blocks are applied.
@@ -117,10 +123,6 @@ type UtxorpcLedgerState interface {
 	// SettledTip is Tip, read once no fork switch holds readers, so it is
 	// never a switch's ancestor.
 	SettledTip(ctx context.Context) (ochainsync.Tip, error)
-	// ForkSwitchPrimaryChainTip is PrimaryChainTip, read once no fork switch
-	// is between rewinding the chain to the fork's ancestor and adding the
-	// fork's blocks.
-	ForkSwitchPrimaryChainTip(ctx context.Context) (ochainsync.Tip, error)
 	// UtxoByRefIncludingSpent returns an output whether or not it has been
 	// spent, so transaction predicates can resolve the inputs of
 	// transactions replayed from history.
