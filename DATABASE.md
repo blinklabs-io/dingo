@@ -1325,10 +1325,12 @@ back the identities it inserted: ids a transaction resolves are visible to that
 transaction alone, published to the cache only when its commit succeeds, and
 dropped on rollback, on a failed commit, and on `ROLLBACK TO SAVEPOINT`. A
 restore, reset or core-copy replacement of the table empties the cache. The
-address, credential and datum dictionaries keep no such cache. Concurrent writers that create
-the same identity converge on PostgreSQL; on MySQL InnoDB aborts one of them
-with a deadlock that only a retry of the whole transaction recovers from. The
-node runs one metadata writer.
+address and credential dictionaries keep their own caches of the same kind (see
+the `utxo-address-dictionary` and `utxo-credential-dictionary` sections); the
+datum dictionary keeps none, because its rows are deleted on rollback.
+Concurrent writers that create the same identity converge on PostgreSQL; on
+MySQL InnoDB aborts one of them with a deadlock that only a retry of the whole
+transaction recovers from. The node runs one metadata writer.
 
 Every hot asset read resolves the asset through the `asset_identity` unique
 key and reads its holdings through `idx_asset_holding_asset_id` or the
@@ -7776,8 +7778,12 @@ swaps the copy in under the original name with the last batch, after a row
 count reconciliation in the same transaction. `address.id` is a node-local
 surrogate. Dictionary rows are never deleted, by rollback, pruning or the
 cascade from `utxo`; an address with no output is invisible because every read
-drives from `utxo_address`. Writers resolve ids inside the writing transaction
-and keep no id cache, so a rolled back write leaves neither a row nor an id.
+drives from `utxo_address`. Writers resolve ids inside the writing transaction.
+The Store keeps the ids it resolved in a bounded cache (262,144 addresses),
+published only when the transaction commits and dropped on a rollback or a
+rollback to a savepoint, so a rolled back write leaves neither a row nor a
+cached id; see `id_cache.go`. The datum dictionary, whose rows are deleted on
+rollback, is not cached.
 `TestUtxoAddressDictionaryKeepsRowsAndPositions` pins the rebuild and
 `TestOrderedUtxoAddressRowIsWrittenOnce` pins the single write.
 
@@ -7853,8 +7859,12 @@ key would add a lookup to every output written and an implicit index on MySQL.
 `credential.id` and `datum.id` are node-local surrogates. Dictionary rows are
 never deleted, by rollback, pruning or the cascade from `utxo`; a credential
 with no output is invisible because every read drives from `utxo` or
-`address_transaction`. Writers resolve ids inside the writing transaction and
-keep no id cache, so a rolled back write leaves neither a row nor an id.
+`address_transaction`. Writers resolve ids inside the writing transaction. The
+Store keeps the credential ids it resolved in a bounded cache (524,288
+entries), published only when the transaction commits and dropped on a
+rollback or a rollback to a savepoint, so a rolled back write leaves neither a
+row nor a cached id; see `id_cache.go`. `datum` rows are deleted on rollback
+and are not cached.
 `resolveUtxoParams` resolves the ids of every output a statement writes, and
 the address-transaction rows resolve theirs when the row batch flushes.
 

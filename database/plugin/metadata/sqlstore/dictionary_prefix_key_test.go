@@ -41,7 +41,7 @@ func TestEnsureAddressesKeepsAddressesThatShareAPrefixApart(t *testing.T) {
 	ids, err := ensureAddresses(
 		t.Context(),
 		newDialectQueryer(store.writeDB, store.dialect.Name()),
-		addresses, store.dialect.ParameterLimit(),
+		nil, addresses, store.dialect.ParameterLimit(),
 	)
 	require.NoError(t, err)
 	seen := map[int64]struct{}{}
@@ -89,7 +89,7 @@ BEGIN SELECT RAISE(IGNORE); END`,
 	ids, err := prefixKeyed.ensure(
 		t.Context(),
 		newDialectQueryer(store.writeDB, store.dialect.Name()),
-		sharedPrefixAddresses(2), store.dialect.ParameterLimit(),
+		nil, sharedPrefixAddresses(2), store.dialect.ParameterLimit(),
 	)
 	require.Error(t, err, "a value the dictionary could not key is an error")
 	require.Nil(t, ids)

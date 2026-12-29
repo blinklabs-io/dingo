@@ -34,7 +34,7 @@ func testConsensusCopyCarriesAddressDictionary(
 	address := append(bytes.Repeat([]byte{0x61}, 255), 'q', 1)
 	sourceDB := newDialectQueryer(source.writeDB, source.dialect.Name())
 	ids, err := ensureAddresses(
-		ctx, sourceDB, [][]byte{address}, source.dialect.ParameterLimit(),
+		ctx, sourceDB, nil, [][]byte{address}, source.dialect.ParameterLimit(),
 	)
 	require.NoError(t, err)
 	want := ids[string(address)]
@@ -44,7 +44,7 @@ func testConsensusCopyCarriesAddressDictionary(
 
 	destDB := newDialectQueryer(dest.writeDB, dest.dialect.Name())
 	got, err := ensureAddresses(
-		ctx, destDB, [][]byte{address}, dest.dialect.ParameterLimit(),
+		ctx, destDB, nil, [][]byte{address}, dest.dialect.ParameterLimit(),
 	)
 	require.NoError(t, err)
 	require.Equal(t, want, got[string(address)])
