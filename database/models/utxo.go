@@ -370,8 +370,8 @@ func AppendUtxoAddressOrBranchMode(
 		}
 		*ors = append(
 			*ors,
-			"(utxo.payment_script = ? AND utxo.payment_key_id = "+
-				CredentialIDSubquery+" AND utxo.credential_tag = ? AND "+
+			"(utxo.payment_script = ? AND "+paymentKeyPredicate(pk)+
+				" AND utxo.credential_tag = ? AND "+
 				"utxo.staking_key_id = "+CredentialIDSubquery+")",
 		)
 		*args = append(
@@ -384,8 +384,7 @@ func AppendUtxoAddressOrBranchMode(
 	case hasPayment:
 		*ors = append(
 			*ors,
-			"(utxo.payment_script = ? AND utxo.payment_key_id = "+
-				CredentialIDSubquery+")",
+			"(utxo.payment_script = ? AND "+paymentKeyPredicate(pk)+")",
 		)
 		*args = append(*args, paymentScript, pk.Bytes())
 	case hasStake:
@@ -401,6 +400,19 @@ func AppendUtxoAddressOrBranchMode(
 		*args = append(*args, credentialTag, sk.Bytes())
 	}
 	return nil
+}
+
+// paymentKeyPredicate matches utxo.payment_key_id against the credential
+// pk. An output whose payment hash is 28 zero bytes may be stored with no
+// payment key, as older indexing treated that hash as no credential, so a zero
+// pk also matches a NULL payment_key_id; the caller's other conditions still
+// bound the match.
+func paymentKeyPredicate(pk lcommon.Blake2b224) string {
+	if pk == lcommon.NewBlake2b224(nil) {
+		return "(utxo.payment_key_id = " + CredentialIDSubquery +
+			" OR utxo.payment_key_id IS NULL)"
+	}
+	return "utxo.payment_key_id = " + CredentialIDSubquery
 }
 
 // UtxoSpendState records whether a stored output has been consumed, without
