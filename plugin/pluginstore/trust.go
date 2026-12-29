@@ -89,8 +89,10 @@ func (p TrustPolicy) certificateIdentities() ([]verify.CertificateIdentity, erro
 	ids := p.EffectiveIdentities()
 	out := make([]verify.CertificateIdentity, 0, len(ids))
 	for _, id := range ids {
+		// sigstore-go matches the pattern anywhere in the subject, so it
+		// is anchored here to make "match in full" true.
 		ci, err := verify.NewShortCertificateIdentity(
-			id.Issuer, "", "", id.Subject,
+			id.Issuer, "", "", "^(?:"+id.Subject+")$",
 		)
 		if err != nil {
 			return nil, fmt.Errorf("build trust identity: %w", err)

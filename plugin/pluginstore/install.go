@@ -18,7 +18,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"runtime"
 
 	"github.com/blinklabs-io/dingo/plugin"
@@ -75,6 +77,15 @@ func (c *Candidate) Declared() plugin.Permissions { return c.Manifest.Permission
 // only after the signature on the index digest verifies; the platform layer is
 // then covered by that digest.
 func (m *Manager) Prepare(ctx context.Context, ref string) (*Candidate, error) {
+	return m.prepare(ctx, ref, m.platform())
+}
+
+func (m *Manager) prepare(
+	ctx context.Context, ref, platform string,
+) (*Candidate, error) {
+	if platform == "" {
+		platform = m.platform()
+	}
 	repository, reference, err := SplitReference(ref)
 	if err != nil {
 		return nil, err
@@ -95,7 +106,7 @@ func (m *Manager) Prepare(ctx context.Context, ref string) (*Candidate, error) {
 	if err != nil {
 		return nil, err
 	}
-	art, err := fetchPlatform(ctx, repo, desc, index, name, m.platform())
+	art, err := fetchPlatform(ctx, repo, desc, index, name, platform)
 	if err != nil {
 		return nil, err
 	}
@@ -114,6 +125,11 @@ func (m *Manager) Install(
 	if err != nil {
 		return LockEntry{}, fmt.Errorf("granted permissions: %w", err)
 	}
+	unlock, err := m.lockGuard()
+	if err != nil {
+		return LockEntry{}, err
+	}
+	defer unlock() //nolint:errcheck // nothing to do if releasing fails
 	lock, err := LoadLock(m.LockPath)
 	if err != nil {
 		return LockEntry{}, err
@@ -139,6 +155,16 @@ func (m *Manager) Install(
 		return entry, err
 	}
 	return entry, nil
+}
+
+// lockGuard serializes read-modify-write cycles on the lock across processes,
+// so two commands cannot each load the same lock and the later save drop the
+// earlier command's entry.
+func (m *Manager) lockGuard() (func() error, error) {
+	if err := os.MkdirAll(filepath.Dir(m.LockPath), 0o755); err != nil { //nolint:gosec // see Lock.Save
+		return nil, fmt.Errorf("create plugin lock directory: %w", err)
+	}
+	return lockFile(m.LockPath + ".guard")
 }
 
 // State is how an installed plugin compares with the lock.
@@ -175,7 +201,7 @@ func (m *Manager) List() ([]Installed, error) {
 			item.State = StateMismatch
 			item.Detail = err.Error()
 			if dir, perr := m.Store.Path(name, entry.Digest); perr == nil {
-				if _, serr := statDir(dir); serr != nil {
+				if _, serr := statDir(dir); errors.Is(serr, fs.ErrNotExist) {
 					item.State = StateMissing
 				}
 			}
@@ -203,6 +229,11 @@ func (m *Manager) Remove(name string) error {
 	if err := ValidateName(name); err != nil {
 		return err
 	}
+	unlock, err := m.lockGuard()
+	if err != nil {
+		return err
+	}
+	defer unlock() //nolint:errcheck // nothing to do if releasing fails
 	lock, err := LoadLock(m.LockPath)
 	if err != nil {
 		return err
@@ -245,7 +276,7 @@ func (m *Manager) Verify(ctx context.Context, name string, online bool) error {
 	if !online {
 		return nil
 	}
-	c, err := m.Prepare(ctx, entry.Reference+"@"+entry.Digest)
+	c, err := m.prepare(ctx, entry.Reference+"@"+entry.Digest, entry.Platform)
 	if err != nil {
 		return err
 	}
@@ -288,7 +319,7 @@ func (m *Manager) CheckUpdate(
 			return nil, err
 		}
 	}
-	c, err := m.Prepare(ctx, entry.Reference+":"+tag)
+	c, err := m.prepare(ctx, entry.Reference+":"+tag, entry.Platform)
 	if err != nil {
 		return nil, err
 	}

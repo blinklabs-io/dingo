@@ -28,7 +28,7 @@ import (
 
 // DevScheme prefixes a provider that runs a local executable, as in
 // file:///path/to/dingo-plugin-name.
-const DevScheme = "file://"
+const DevScheme = plugin.DevProviderScheme
 
 // Resolver turns a provider selection into one the plugin host can start,
 // using only plugins that plugins.lock pins and whose files still match it.
@@ -65,8 +65,9 @@ func (r Resolver) Apply(sel plugin.Selection) (plugin.Selection, Resolved, error
 		return r.applyDev(sel, path)
 	}
 	if !nameRE.MatchString(sel.Provider) {
-		// Not a plugin name, so not something the lock can pin.
-		return sel, Resolved{}, nil
+		// Not a plugin name, so the lock cannot pin it; a hand-set command
+		// still needs the development opt-in.
+		return r.applyUnlocked(sel)
 	}
 	lock, err := LoadLock(r.LockPath)
 	if err != nil {
@@ -124,9 +125,7 @@ func (r Resolver) applyDev(
 			sel.Provider,
 		)
 	}
-	name := strings.TrimSuffix(
-		strings.TrimPrefix(filepath.Base(path), "dingo-plugin-"), ".exe",
-	)
+	name, _ := plugin.DevProviderName(sel.Provider)
 	if err := ValidateName(name); err != nil {
 		return sel, Resolved{}, fmt.Errorf("provider %q: %w", sel.Provider, err)
 	}

@@ -1871,6 +1871,17 @@ func TestValidateDatabaseLifecycleSnapshotCloudDestination(t *testing.T) {
 			backup: "backup",
 		},
 		{
+			name:   "development provider registers under its executable's name",
+			dest:   "myplugin://bucket/prefix",
+			backup: "file:///opt/plugins/dingo-plugin-myplugin",
+		},
+		{
+			name:    "development provider does not claim another scheme",
+			dest:    "other://bucket/prefix",
+			backup:  "file:///opt/plugins/dingo-plugin-myplugin",
+			wantErr: "snapshotCloudDestination",
+		},
+		{
 			name:    "typoed scheme",
 			dest:    "s33://bucket/prefix",
 			wantErr: "snapshotCloudDestination",

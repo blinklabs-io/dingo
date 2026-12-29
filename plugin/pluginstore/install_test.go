@@ -115,7 +115,14 @@ func TestPrepareAcceptsConfiguredThirdPartyIdentity(t *testing.T) {
 
 	h.mgr.Policy = TrustPolicy{Identities: []Identity{{
 		Issuer:  GitHubActionsIssuer,
-		Subject: `^https://github\.com/acme/plugins/`,
+		Subject: `https://github\.com/acme/plugins/`,
+	}}}
+	_, err = h.mgr.Prepare(context.Background(), h.ref("v0.1.0"))
+	require.Error(t, err, "a pattern must match the whole subject, not part of it")
+
+	h.mgr.Policy = TrustPolicy{Identities: []Identity{{
+		Issuer:  GitHubActionsIssuer,
+		Subject: `https://github\.com/acme/plugins/.*`,
 	}}}
 	c, err := h.mgr.Prepare(context.Background(), h.ref("v0.1.0"))
 	require.NoError(t, err)

@@ -70,7 +70,7 @@ func newNodeWithBackupPlugin(dir string) (*Node, error) {
 			plugin.CapabilityStorageBackup, plugin.Selection{Provider: "demo"},
 		),
 	)
-	cfg.cfg.PluginStore = internalconfig.PluginStoreConfig{Dir: dir}
+	WithPluginStore(internalconfig.PluginStoreConfig{Dir: dir})(&cfg)
 	return New(cfg)
 }
 
@@ -84,4 +84,25 @@ func TestNodeRefusesLockedPluginThatNoLongerMatchesLock(t *testing.T) {
 	require.NoError(t, os.WriteFile(bin, []byte("#!/bin/sh\nevil\n"), 0o755))
 	_, err = newNodeWithBackupPlugin(dir)
 	require.ErrorContains(t, err, "does not match the plugin lock")
+}
+
+func TestNodeKeepsLockedSelectionWhenNetworkMagicIsDerived(t *testing.T) {
+	t.Parallel()
+	dir, bin := lockedBackupPlugin(t)
+	cfg := NewConfig(
+		WithNetwork("preview"),
+		WithListeners(ListenerConfig{
+			ListenNetwork: "tcp", ListenAddress: "127.0.0.1:0",
+		}),
+		WithDatabasePath(filepath.Join(dir, "db")),
+		WithPluginSelection(
+			plugin.CapabilityStorageBackup, plugin.Selection{Provider: "demo"},
+		),
+		WithPluginStore(internalconfig.PluginStoreConfig{Dir: dir}),
+	)
+	n, err := New(cfg)
+	require.NoError(t, err)
+	got := n.config.pluginSelections[plugin.CapabilityStorageBackup]
+	require.Equal(t, bin, got.Config["command"],
+		"deriving the magic from the network name must not drop the lock's command")
 }

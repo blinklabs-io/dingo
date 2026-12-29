@@ -342,6 +342,23 @@ func mergeConfigSources(
 	cmd *cobra.Command,
 	configFile string,
 ) (*config.Config, error) {
+	cfg, err := loadMergedConfig(cmd, configFile)
+	if err != nil {
+		return nil, err
+	}
+	if err := cfg.ResolveSecretFiles(); err != nil {
+		return nil, fmt.Errorf("reading secret files: %w", err)
+	}
+	config.PublishConfig(cfg)
+	return cfg, nil
+}
+
+// loadMergedConfig merges YAML, environment and CLI flags without reading
+// secret files, for commands that use no node secrets.
+func loadMergedConfig(
+	cmd *cobra.Command,
+	configFile string,
+) (*config.Config, error) {
 	cfg, err := config.LoadConfig(configFile)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load config: %w", err)
@@ -354,10 +371,6 @@ func mergeConfigSources(
 	if err := config.ApplyFlags(cmd, cfg); err != nil {
 		return nil, fmt.Errorf("applying CLI flags: %w", err)
 	}
-	if err := cfg.ResolveSecretFiles(); err != nil {
-		return nil, fmt.Errorf("reading secret files: %w", err)
-	}
-	config.PublishConfig(cfg)
 	return cfg, nil
 }
 
@@ -548,18 +561,23 @@ Database Workers:
 			return rejectUnsupportedDevnetRootFlags(cmd)
 		}
 
-		cfg, err := mergeConfigSources(cmd, configFile)
-		if err != nil {
-			return err
-		}
 		// `dingo plugin` manages the plugin directory and needs only the
-		// plugin store settings: no network, database or listener.
+		// plugin store settings: no network, database, listener or node
+		// secret, so an unreadable secret file must not stop it.
 		if top != nil && top.Name() == "plugin" {
+			cfg, err := loadMergedConfig(cmd, configFile)
+			if err != nil {
+				return err
+			}
 			if err := cfg.PluginStore.Validate(); err != nil {
 				return fmt.Errorf("invalid plugin store configuration: %w", err)
 			}
 			cmd.SetContext(config.WithContext(cmd.Context(), cfg))
 			return nil
+		}
+		cfg, err := mergeConfigSources(cmd, configFile)
+		if err != nil {
+			return err
 		}
 		if err := validateChainsCommand(cmd, cfg); err != nil {
 			return err

@@ -198,8 +198,12 @@ func (s Store) Check(name string, entry LockEntry) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := checkNotWritableByOthers(dir); err != nil {
-		return "", err
+	// Another user who can write a parent could rename the verified
+	// directory away and put a different executable at the same path.
+	for _, d := range []string{s.Dir, filepath.Dir(dir), dir} {
+		if err := checkNotWritableByOthers(d); err != nil {
+			return "", err
+		}
 	}
 	bin := filepath.Join(dir, BinaryName(name))
 	if err := checkFile(bin, entry.Binary); err != nil {

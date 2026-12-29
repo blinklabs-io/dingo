@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -146,6 +147,9 @@ func LoadLock(path string) (*Lock, error) {
 	lock.Version = 0
 	if err := dec.Decode(lock); err != nil {
 		return nil, fmt.Errorf("decode plugin lock %s: %w", path, err)
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("plugin lock %s has content after the lock document", path)
 	}
 	if lock.Version != LockVersion {
 		return nil, fmt.Errorf(

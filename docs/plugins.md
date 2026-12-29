@@ -40,7 +40,7 @@ dingo plugin install ghcr.io/blinklabs-io/dingo-plugin-<name>:v0.1.0
 | `dingo plugin list` | List locked plugins and whether their files match the lock (`ok`, `mismatch`, `missing`), plus directories the lock does not name (`unlocked`). |
 | `dingo plugin remove <name>` | Delete the plugin and its lock entry. |
 | `dingo plugin verify [name]` | Check files on disk against the lock, which is what the node checks at start. `--online` also fetches the locked digest, verifies its signature again, and confirms the installed files are what that signed release contains. |
-| `dingo plugin update [name]` | Move to the highest `vX.Y.Z` tag, or to `--to <tag>`. The new release must be signed by a trusted identity. An update that requests permissions beyond what you granted is shown and needs approval again; otherwise your earlier grant is kept. |
+| `dingo plugin update [name]` | Move to the highest `vX.Y.Z` tag, or to `--to <tag>`. The new release must be signed by a trusted identity. An update that requests permissions beyond what you granted is shown and needs approval again; otherwise the new release gets what it declares, which is within your earlier grant. `verify --online` and `update` use the platform recorded in the lock. |
 
 `verify` and `update` without a name act on every locked plugin.
 
@@ -66,6 +66,8 @@ Registries are accessed anonymously. Private registries are not supported.
 `dingo plugin`. For each plugin it records the repository, version, platform,
 the signed index digest, the SHA-256 of the installed executable and
 `manifest.json`, and the permissions you granted. It is safe to commit.
+Commands that change it hold an exclusive lock on `plugins.lock.guard` next to
+it, so two concurrent installs cannot overwrite each other's entry.
 
 The node resolves a plugin's executable only from the lock. At start, and in
 `dingo plugin verify`, a plugin is refused unless:
@@ -73,7 +75,9 @@ The node resolves a plugin's executable only from the lock. At start, and in
 - the plugin is in the lock;
 - `<dir>/<name>/<digest>/` exists and holds regular files (not symlinks);
 - the executable and manifest hashes equal the lock's;
-- the files are not writable by group or others (Unix).
+- the files, the release directory, `<dir>/<name>/` and `<dir>` itself are not
+  writable by group or others (Unix), so no other user can swap the verified
+  executable for another.
 
 A refusal stops the node before the plugin runs. An unreadable or
 unrecognised lock is also an error, never an empty lock that permits nothing
@@ -111,7 +115,9 @@ plugins:
 A `file://` provider runs a local executable with no installation, signature
 check or lock. It works only with `pluginStore.allowDev` (`--plugin-allow-dev`)
 and logs a warning at start. The plugin's name is taken from the file name
-without the `dingo-plugin-` prefix. Do not enable it in production.
+without the `dingo-plugin-` prefix, and a backup destination URI uses that
+name as its scheme (`myplugin://bucket/prefix`). Do not enable it in
+production.
 
 ## Configuration
 

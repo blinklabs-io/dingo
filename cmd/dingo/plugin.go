@@ -89,12 +89,13 @@ func pluginInstallCommand() *cobra.Command {
 				return err
 			}
 			out := cmd.OutOrStdout()
+			in := bufio.NewReader(cmd.InOrStdin())
 			c, err := mgr.Prepare(cmd.Context(), args[0])
 			if err != nil {
 				return fmt.Errorf("install %s: %w", args[0], err)
 			}
 			printCandidate(out, c)
-			ok, err := confirm(cmd, yes, "Install and grant these permissions?")
+			ok, err := confirm(cmd, in, yes, "Install and grant these permissions?")
 			if err != nil {
 				return err
 			}
@@ -241,9 +242,12 @@ approval again. Without a name, every locked plugin is updated.`,
 				}
 			}
 			out := cmd.OutOrStdout()
+			// One reader for every prompt: a second reader would lose the
+			// answers the first one had already buffered.
+			in := bufio.NewReader(cmd.InOrStdin())
 			var failed []error
 			for _, name := range names {
-				if err := updateOne(cmd, mgr, name, to, yes); err != nil {
+				if err := updateOne(cmd, in, mgr, name, to, yes); err != nil {
 					fmt.Fprintf(out, "FAIL  %s: %v\n", name, err)
 					failed = append(failed, err)
 				}
@@ -260,7 +264,8 @@ approval again. Without a name, every locked plugin is updated.`,
 }
 
 func updateOne(
-	cmd *cobra.Command, mgr *pluginstore.Manager, name, tag string, yes bool,
+	cmd *cobra.Command, in *bufio.Reader, mgr *pluginstore.Manager,
+	name, tag string, yes bool,
 ) error {
 	out := cmd.OutOrStdout()
 	up, err := mgr.CheckUpdate(cmd.Context(), name, tag)
@@ -271,20 +276,20 @@ func updateOne(
 		fmt.Fprintf(out, "ok    %s is up to date (%s)\n", name, up.Current.Version)
 		return nil
 	}
+	// A release that is not wider is already within the earlier grant, so its
+	// own declaration is the grant; reusing the old grant would fail when the
+	// release asks for less.
 	granted := up.Candidate.Declared()
 	if up.Wider {
 		fmt.Fprintf(out, "%s %s asks for more than was granted:\n", name, up.Candidate.Manifest.Version)
 		printCandidate(out, up.Candidate)
-		ok, err := confirm(cmd, yes, "Grant these permissions?")
+		ok, err := confirm(cmd, in, yes, "Grant these permissions?")
 		if err != nil {
 			return err
 		}
 		if !ok {
 			return errors.New("update cancelled")
 		}
-	} else {
-		// Nothing beyond the earlier grant: keep what the operator granted.
-		granted = up.Current.Permissions.Permissions()
 	}
 	entry, err := mgr.Install(up.Candidate, granted)
 	if err != nil {
@@ -358,12 +363,14 @@ func shortDigest(d string) string {
 
 // confirm asks a yes/no question on the command's input. Without --yes and
 // without an answer to read, it refuses rather than assume consent.
-func confirm(cmd *cobra.Command, yes bool, question string) (bool, error) {
+func confirm(
+	cmd *cobra.Command, in *bufio.Reader, yes bool, question string,
+) (bool, error) {
 	if yes {
 		return true, nil
 	}
 	fmt.Fprintf(cmd.OutOrStdout(), "%s [y/N] ", question)
-	line, err := bufio.NewReader(cmd.InOrStdin()).ReadString('\n')
+	line, err := in.ReadString('\n')
 	if err != nil && line == "" {
 		fmt.Fprintln(cmd.OutOrStdout())
 		return false, errors.New("no confirmation given; rerun with --yes to approve non-interactively")
