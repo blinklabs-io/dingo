@@ -696,3 +696,72 @@ func TestQueryShelleyGovStateRefusesWithoutAnEra(t *testing.T) {
 		require.Error(t, err)
 	})
 }
+
+// The reference solidifies the future parameters on each tick before the
+// epoch boundary sets them potential again, so the state after an epoch's
+// first block reports a potential update even past the slot of no return. Only
+// a later block of the epoch makes it definite.
+func TestQueryShelleyGovStateFirstBlockOfEpochIsPotential(t *testing.T) {
+	t.Parallel()
+
+	current := classicGovBabbagePParams(16384)
+	previous := classicGovBabbagePParams(16000)
+	adopted := classicGovBabbagePParams(20000)
+	for _, tc := range []struct {
+		name     string
+		prevSlot uint64
+		future   []byte
+	}{
+		{
+			name:     "first block of the epoch",
+			prevSlot: classicGovEpochStart - 10,
+			future: classicGovJoin(
+				[]byte{0x82, 0x02, 0x81}, classicGovEncode(t, adopted),
+			),
+		},
+		{
+			name:     "later block of the epoch",
+			prevSlot: classicGovBeforeNoRet,
+			future: classicGovJoin(
+				[]byte{0x82, 0x01}, classicGovEncode(t, adopted),
+			),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ls, db := classicGovLedger(
+				t, eras.BabbageEraDesc, current, previous,
+				classicGovAfterNoRet,
+			)
+			seedClassicGovProposals(t, db,
+				classicGovProposal{0x01, 1500, classicGovEpoch, classicGovMaxTx(20000)},
+				classicGovProposal{0x02, 1600, classicGovEpoch, classicGovMaxTx(20000)},
+			)
+			prevHash := repeatedBytes(32, 0x0a)
+			require.NoError(t, db.BlockCreate(models.Block{
+				Slot: tc.prevSlot, Hash: prevHash,
+				PrevHash: repeatedBytes(32, 0x09), Cbor: []byte{0x80},
+				Number: 1, Type: babbage.BlockTypeBabbage,
+			}, nil))
+			require.NoError(t, db.BlockCreate(models.Block{
+				Slot: classicGovAfterNoRet, Hash: repeatedBytes(32, 0x0b),
+				PrevHash: prevHash, Cbor: []byte{0x80},
+				Number: 2, Type: babbage.BlockTypeBabbage,
+			}, nil))
+
+			got := classicGovAsk(t, ls, QueryPoint{})
+
+			want := classicGovJoin(
+				[]byte{0x81, 0x85},
+				[]byte{0xa2},
+				classicGovKey(0x01), classicGovMaxTx(20000),
+				classicGovKey(0x02), classicGovMaxTx(20000),
+				[]byte{0xa0},
+				classicGovEncode(t, current),
+				classicGovEncode(t, previous),
+				tc.future,
+			)
+			require.Equal(t, want, got)
+		})
+	}
+}
