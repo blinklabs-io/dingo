@@ -4237,8 +4237,12 @@ rows. `GetEpochBoundaryActivePoolKeyHashes`,
 `GetEpochBoundaryRewardStakeInputsForPools` and `GetPointerStakeInputsForPools`
 are answered from the accounts, pool states, stake sums, pointer
 sums and reward rows, as the transaction sees them while the set's tip is at
-or before the snapshot slot. Once the set has moved past it, they are answered
-from the journals: accounts, pools, pending credits and the post-snapshot
+or before the snapshot slot. The same holds, whatever the set's tip, when a
+batch the transaction sees stages a rollback to or before the snapshot slot and
+nothing staged from that rollback on is past it, as in fork-candidate
+validation: the transaction's view applies the rollback, and the journals
+cannot be read over staged changes. Otherwise, once the set has moved past it,
+they are answered from the journals: accounts, pools, pending credits and the post-snapshot
 credits as a rollback to the snapshot slot would leave them, and UTxO stake
 and pointer sums as the outputs `Store.AsOf` shows live there hold them.
 `AsOf.EachSum` reads those sums from the view's snapshot of the running sums,
