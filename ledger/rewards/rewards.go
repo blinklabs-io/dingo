@@ -1443,30 +1443,30 @@ func CalculatePoolReward(
 // caller is expected to guard this case explicitly.
 func ApportionFullPot(baseRewards []uint64, availableRewards uint64) []uint64 {
 	scaled := make([]uint64, len(baseRewards))
-	w := new(big.Int)
+	var w, base big.Int
 	for _, b := range baseRewards {
-		w.Add(w, new(big.Int).SetUint64(b))
+		base.SetUint64(b)
+		w.Add(&w, &base)
 	}
 	if w.Sign() == 0 {
 		copy(scaled, baseRewards)
 		return scaled
 	}
-	r := new(big.Int).SetUint64(availableRewards)
-	remainders := make([]*big.Int, len(baseRewards))
-	allocated := new(big.Int)
+	var r, prod, q, allocated big.Int
+	r.SetUint64(availableRewards)
+	remainders := make([]big.Int, len(baseRewards))
 	for i, b := range baseRewards {
 		// prod = B_i * R; q = floor(prod / W); rem = prod mod W.
-		prod := new(big.Int).Mul(new(big.Int).SetUint64(b), r)
-		q := new(big.Int)
-		rem := new(big.Int)
-		q.QuoRem(prod, w, rem)
+		base.SetUint64(b)
+		prod.Mul(&base, &r)
+		q.QuoRem(&prod, &w, &remainders[i])
 		// q <= B_i*R/W <= R (B_i <= W), so it fits uint64.
 		scaled[i] = q.Uint64()
-		remainders[i] = rem
-		allocated.Add(allocated, q)
+		allocated.Add(&allocated, &q)
 	}
 	// D = R - sum(floor); 0 <= D <= number of pools with B_i > 0.
-	d := new(big.Int).Sub(r, allocated)
+	var d big.Int
+	d.Sub(&r, &allocated)
 	if d.Sign() <= 0 {
 		return scaled
 	}
@@ -1476,7 +1476,7 @@ func ApportionFullPot(baseRewards []uint64, availableRewards uint64) []uint64 {
 	}
 	sort.Slice(order, func(a, b int) bool {
 		ia, ib := order[a], order[b]
-		if cmp := remainders[ia].Cmp(remainders[ib]); cmp != 0 {
+		if cmp := remainders[ia].Cmp(&remainders[ib]); cmp != 0 {
 			// Larger remainder first.
 			return cmp > 0
 		}
