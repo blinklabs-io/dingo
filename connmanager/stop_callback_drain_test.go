@@ -126,8 +126,8 @@ func TestStopWaitsForCallbackOfPeerClosedConnection(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
-	require.Error(
-		t, cm.Stop(ctx),
+	require.ErrorIs(
+		t, cm.Stop(ctx), context.DeadlineExceeded,
 		"Stop returned nil while a connection callback was still running",
 	)
 
@@ -153,8 +153,8 @@ func TestStopFailsWhenPeerClosedConnCallbackOutlastsCloseTimeout(t *testing.T) {
 		context.Background(), ouroborosCloseTimeout+2*time.Second,
 	)
 	defer cancel()
-	require.Error(
-		t, cm.Stop(ctx),
+	require.ErrorIs(
+		t, cm.Stop(ctx), context.DeadlineExceeded,
 		"Stop returned nil after the close timeout while a callback was still running",
 	)
 }

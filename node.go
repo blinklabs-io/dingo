@@ -1888,8 +1888,14 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 	// silently failing) to reuse the original, by-then-permanently-closed
 	// object. See ConnectionManager.ResolvedListeners's doc comment.
 	n.config.listeners = n.connManager.ResolvedListeners()
+	// Bounded: Stop waits for every connection's callbacks, and one that
+	// never returns would otherwise keep Node.Run from returning its error.
 	started = append(started, func() { //nolint:contextcheck
-		if err := n.connManager.Stop(context.Background()); err != nil {
+		stopCtx, cancel := context.WithTimeout(
+			context.Background(), n.configuredShutdownTimeout(),
+		)
+		defer cancel()
+		if err := n.connManager.Stop(stopCtx); err != nil {
 			n.config.logger.Error(
 				"failed to stop connection manager during cleanup",
 				"error",
@@ -2066,7 +2072,11 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 	}
 	if n.dmqStack != nil {
 		started = append(started, func() { //nolint:contextcheck
-			if err := n.dmqStack.Stop(context.Background()); err != nil {
+			stopCtx, cancel := context.WithTimeout(
+				context.Background(), n.configuredShutdownTimeout(),
+			)
+			defer cancel()
+			if err := n.dmqStack.Stop(stopCtx); err != nil {
 				n.config.logger.Error(
 					"failed to stop dmq stack during cleanup",
 					"error",
