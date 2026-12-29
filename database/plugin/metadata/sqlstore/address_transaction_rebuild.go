@@ -123,12 +123,18 @@ func (s *Store) RebuildAddressTransactionIndex(
 			s, s.dialect.ParameterLimit(),
 		); err != nil {
 			_ = tx.Rollback()
+			s.discardPendingIDs(tx)
 			s.evictTxStmts(tx)
 			return fmt.Errorf("write address transaction rebuild batch: %w", err)
 		}
 		// This transaction bypasses sqlTxn, which would otherwise drop the
-		// statements prepared on it.
+		// statements prepared on it and publish or drop the ids it resolved.
 		err = tx.Commit()
+		if err != nil {
+			s.discardPendingIDs(tx)
+		} else {
+			s.commitPendingIDs(tx)
+		}
 		s.evictTxStmts(tx)
 		if err != nil {
 			return fmt.Errorf("commit address transaction rebuild batch: %w", err)

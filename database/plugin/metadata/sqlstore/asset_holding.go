@@ -30,7 +30,7 @@ import (
 // never deleted: a rollback or prune removes holdings only, so every read
 // joins holdings and an identity with none is invisible.
 //
-// Resolved ids are cached on the Store (asset_identity_cache.go). An id is
+// Resolved ids are cached on the Store (id_cache.go). An id is
 // published to other transactions only once its own transaction commits, and
 // a rollback or a rollback to a savepoint drops what that transaction
 // resolved, so the cache never names an identity that was not committed.

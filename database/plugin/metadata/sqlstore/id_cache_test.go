@@ -193,7 +193,7 @@ func TestEnsureAssetIdentitiesLookupTextDoesNotVaryWithBatchSize(t *testing.T) {
 
 func TestAssetIdentityCacheStaysBounded(t *testing.T) {
 	t.Parallel()
-	cache := newAssetIdentityCache(16)
+	cache := newIDCache[assetIdentityKey](16)
 	for i := range 1000 {
 		cache.put(assetIdentityKey{name: fmt.Sprintf("n%d", i)}, int64(i))
 	}

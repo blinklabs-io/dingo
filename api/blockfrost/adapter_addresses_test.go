@@ -576,10 +576,11 @@ func TestNodeAdapterAddressTransactionsRejectForeignNetwork(t *testing.T) {
 		nil,
 	)
 	require.NoError(t, err)
+	// The testnet address is accepted and, never seen, is not found.
 	_, _, err = adapter.AddressTransactions(
 		context.Background(), testnet.String(), params,
 	)
-	require.NoError(t, err)
+	require.ErrorIs(t, err, ErrAddressNotFound)
 
 	mainnet, err := lcommon.NewAddressFromParts(
 		lcommon.AddressTypeKeyNone,

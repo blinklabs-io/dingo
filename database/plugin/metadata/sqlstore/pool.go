@@ -1167,7 +1167,7 @@ func (s *Store) flushPoolOpCertSequences(
 		hashes = append(hashes, key.poolKeyHash.Bytes())
 	}
 	poolIDs, err := credentialDictionary.ensure(
-		ctx, db, hashes, s.dialect.ParameterLimit(),
+		ctx, db, s, hashes, s.dialect.ParameterLimit(),
 	)
 	if err != nil {
 		return err

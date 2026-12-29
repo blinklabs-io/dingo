@@ -16,6 +16,7 @@ package connmanager
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"time"
@@ -90,11 +91,23 @@ func (c *ConnectionManager) CreateOutboundConn(
 		"establishing ouroboros protocol to "+address,
 		"role", "client",
 	)
+	// NewConnection runs the handshake without a context, so closing the
+	// socket is the only way to interrupt it when ctx is cancelled.
+	stopOnCancel := context.AfterFunc(ctx, func() {
+		_ = tmpConn.Close()
+	})
 	oConn, err := ouroboros.NewConnection(
 		connOpts...,
 	)
+	stopOnCancel()
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			err = errors.Join(ctxErr, err)
+		}
 		return nil, joinCloseErr(err, tmpConn)
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, joinCloseErr(ctxErr, OuroborosCloser{Conn: oConn})
 	}
 	c.config.Logger.Info(
 		"connected ouroboros to "+address,

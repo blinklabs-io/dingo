@@ -2632,7 +2632,9 @@ func (s *Store) applyTransactionWithdrawals(
 			)
 		}
 		if amount.Sign() == 0 {
-			continue
+			// A zero withdrawal changes no balance but is still a
+			// withdrawal of the transaction, so its history row is kept.
+			debit = false
 		}
 		// Historical replay applies withdrawals before the imported
 		// snapshot balance's intervening credits are available. Record the

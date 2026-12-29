@@ -2016,10 +2016,11 @@ type MetadataStore interface {
 
 	// AccountLastWitnessSlots returns, per requested credential, the greatest
 	// witnessing added_slot <= maxSlot across the stake-witnessing certificate
-	// tables and reward-withdrawal history. Withdrawal history includes
-	// account_withdrawal_witness (which preserves zero-amount withdrawals) and
-	// legacy account_reward_delta rows where withdrawal = TRUE — together with
-	// the certificate tables, this is the CIP-0163 witness set. The result is
+	// tables and reward-withdrawal history. Withdrawal history is the
+	// account_reward_delta rows where withdrawal = TRUE, one per withdrawal
+	// with zero-amount ones included, and account_withdrawal_witness rows —
+	// together with the certificate tables, this is the CIP-0163 witness set.
+	// The result is
 	// keyed by StakeCredentialRef.MapKey(); a credential with no witness <=
 	// maxSlot is absent from the map. Used by the ledger's rollback expiration
 	// recomputation to find each affected account's surviving witness slot.
@@ -2032,8 +2033,8 @@ type MetadataStore interface {
 	// AccountsWitnessedAfterSlot returns the distinct reward-account
 	// credentials with a stake-witnessing certificate OR a reward withdrawal
 	// at added_slot > slot — the CIP-0163 rollback affected set. Withdrawals
-	// come from account_withdrawal_witness (including zero-amount withdrawals)
-	// and legacy account_reward_delta withdrawal rows. Callers must invoke it
+	// come from account_reward_delta withdrawal rows (zero-amount ones
+	// included) and account_withdrawal_witness rows. Callers must invoke it
 	// before deleting rolled-back certificate, withdrawal-witness, and
 	// reward-delta rows, since those are exactly the rows it inspects.
 	AccountsWitnessedAfterSlot(
