@@ -2480,7 +2480,10 @@ func PrecomputedRewardOutputsComplete(
 	actualByPool := make(map[string]uint64, len(expectedByPool))
 	actualLeaderByPool := make(map[string]uint64, len(expectedLeaderByPool))
 	actualMemberByPool := make(map[string]uint64, len(expectedMemberByPool))
-	seenAccountOutputs := make(map[string]struct{}, len(accountOutputs))
+	seenAccountOutputs := make(
+		map[[2*rewards.CredentialHashSize + 2]byte]struct{},
+		len(accountOutputs),
+	)
 	var actual uint64
 	for _, output := range accountOutputs {
 		if output == nil {
@@ -2644,12 +2647,18 @@ func precomputedMissingPrefilterLeaderOutput(
 	return false, nil
 }
 
-func rewardAccountOutputIdentityKey(output *models.RewardAccountOutput) string {
-	return string([]byte{output.CredentialTag}) +
-		string(output.StakingKey) +
-		string(output.PoolKeyHash) +
-		"\x00" +
-		output.RewardType
+func rewardAccountOutputIdentityKey(
+	output *models.RewardAccountOutput,
+) [2*rewards.CredentialHashSize + 2]byte {
+	var key [2*rewards.CredentialHashSize + 2]byte
+	key[0] = output.CredentialTag
+	copy(key[1:1+rewards.CredentialHashSize], output.StakingKey)
+	copy(key[1+rewards.CredentialHashSize:], output.PoolKeyHash)
+	// The caller validates that only leader and member reward types reach here.
+	if rewards.RewardType(output.RewardType) == rewards.RewardTypeMember {
+		key[len(key)-1] = 1
+	}
+	return key
 }
 
 func rewardAvailableRewards(
