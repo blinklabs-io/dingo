@@ -366,6 +366,21 @@ func (p *PeerChainTip) recordObservedTipHistory(
 	tip ochainsync.Tip,
 	maxEntries uint64,
 ) {
+	p.recordObservedTipHistoryWithOwnership(tip, maxEntries, false)
+}
+
+func (p *PeerChainTip) recordOwnedObservedTipHistory(
+	tip ochainsync.Tip,
+	maxEntries uint64,
+) {
+	p.recordObservedTipHistoryWithOwnership(tip, maxEntries, true)
+}
+
+func (p *PeerChainTip) recordObservedTipHistoryWithOwnership(
+	tip ochainsync.Tip,
+	maxEntries uint64,
+	owned bool,
+) {
 	if p == nil {
 		return
 	}
@@ -382,10 +397,10 @@ func (p *PeerChainTip) recordObservedTipHistory(
 			tip.Point.Slot {
 		p.observedTipHistory = p.observedTipHistory[:len(p.observedTipHistory)-1]
 	}
-	p.observedTipHistory = append(
-		p.observedTipHistory,
-		cloneObservedTip(tip),
-	)
+	if !owned {
+		tip = cloneObservedTip(tip)
+	}
+	p.observedTipHistory = append(p.observedTipHistory, tip)
 	// #nosec G115 -- a slice length is non-negative and always fits uint64.
 	for maxEntries > 0 &&
 		uint64(len(p.observedTipHistory)) > maxEntries {
