@@ -20,6 +20,8 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -70,4 +72,93 @@ func TestCreateOutboundConnCancelInterruptsHandshake(t *testing.T) {
 	)
 	require.Error(t, err)
 	require.True(t, errors.Is(err, context.Canceled), "got %v", err)
+}
+
+// handshakeRaceConn delivers the peer's handshake reply only after the
+// cancel-close has been requested, and defers that first close, so the
+// handshake completes after ctx is cancelled and its close has run.
+type handshakeRaceConn struct {
+	net.Conn
+	cancel     context.CancelFunc
+	readOnce   sync.Once
+	closeCalls atomic.Int32
+	firstClose chan struct{}
+}
+
+func (c *handshakeRaceConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if n > 0 {
+		c.readOnce.Do(func() {
+			c.cancel()
+			select {
+			case <-c.firstClose:
+			case <-time.After(testutil.AsyncWait):
+			}
+		})
+	}
+	return n, err
+}
+
+func (c *handshakeRaceConn) Close() error {
+	if c.closeCalls.Add(1) == 1 {
+		close(c.firstClose)
+		return nil
+	}
+	return c.Conn.Close()
+}
+
+func TestCreateOutboundConnCancelAfterHandshakeClosesConn(t *testing.T) {
+	t.Parallel()
+	pipeWire, peerWire := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	managedWire := &handshakeRaceConn{
+		Conn:       pipeWire,
+		cancel:     cancel,
+		firstClose: make(chan struct{}),
+	}
+	cm := NewConnectionManager(ConnectionManagerConfig{
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		OutboundConnOpts: []ouroboros.ConnectionOptionFunc{
+			ouroboros.WithNetworkMagic(42),
+			ouroboros.WithNodeToNode(true),
+		},
+		OutboundDialer: func(context.Context, string) (net.Conn, error) {
+			return managedWire, nil
+		},
+	})
+	cm.startMuxer = func(*ouroboros.Connection) {
+		t.Error("muxer started for a connection whose context was cancelled")
+	}
+	peerCreated := make(chan *ouroboros.Connection, 1)
+	go func() {
+		conn, _ := ouroboros.NewConnection(
+			ouroboros.WithConnection(peerWire),
+			ouroboros.WithNetworkMagic(42),
+			ouroboros.WithNodeToNode(true),
+			ouroboros.WithServer(true),
+		)
+		peerCreated <- conn
+	}()
+	t.Cleanup(func() {
+		_ = pipeWire.Close()
+		_ = peerWire.Close()
+		if peer := <-peerCreated; peer != nil {
+			_ = CloseOuroborosConn(context.Background(), peer)
+		}
+	})
+	result := make(chan error, 1)
+	go func() {
+		_, err := cm.CreateOutboundConn(ctx, "peer:3001")
+		result <- err
+	}()
+	err := testutil.RequireReceive(
+		t, result, outboundCancelBound,
+		"CreateOutboundConn did not return after context cancel",
+	)
+	require.ErrorIs(t, err, context.Canceled)
+	require.GreaterOrEqual(
+		t, managedWire.closeCalls.Load(), int32(2),
+		"the handshaken connection must be closed",
+	)
 }
