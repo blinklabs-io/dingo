@@ -988,6 +988,72 @@ func (ls *LedgerState) queryHardForkEraHistory(
 	return cbor.IndefLengthList(retData), nil
 }
 
+// EraHistory returns the summaries of the eras up to the current one, bounded
+// as the node-to-client HardForkEraHistory query bounds them: the current era
+// ends where its safe zone or its announced transition puts it. Unlike the
+// query it leaves out an announced next era.
+func (ls *LedgerState) EraHistory(
+	ctx context.Context,
+) ([]hardfork.EraSummary, error) {
+	if err := ls.WaitEpochBoundaryJob(ctx); err != nil {
+		return nil, err
+	}
+	perEra, currentIdx, err := ls.eraHistoryBounds(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	shape := ls.eraShape()
+	ret := make([]hardfork.EraSummary, 0, currentIdx+1)
+	for i, data := range perEra[:currentIdx+1] {
+		if data.start == nil {
+			continue
+		}
+		start, err := boundFromCBOR(data.start)
+		if err != nil {
+			return nil, fmt.Errorf("era %d start: %w", i, err)
+		}
+		summary := hardfork.EraSummary{
+			EraID:  shape.Eras[i].EraID,
+			Start:  start,
+			Params: shape.Eras[i].Params,
+		}
+		if data.end != nil {
+			tuple, ok := data.end.([]any)
+			if !ok {
+				return nil, fmt.Errorf("era %d end: unexpected %T", i, data.end)
+			}
+			end, err := boundFromCBOR(tuple)
+			if err != nil {
+				return nil, fmt.Errorf("era %d end: %w", i, err)
+			}
+			summary.End = &end
+		}
+		ret = append(ret, summary)
+	}
+	return ret, nil
+}
+
+// boundFromCBOR reads a [relTime in picoseconds, slot, epoch] bound of
+// eraHistoryBounds.
+func boundFromCBOR(bound []any) (hardfork.Bound, error) {
+	if len(bound) != 3 {
+		return hardfork.Bound{}, fmt.Errorf("bound has %d fields", len(bound))
+	}
+	relTime, timeOK := bound[0].(*big.Int)
+	slot, slotOK := bound[1].(uint64)
+	epoch, epochOK := bound[2].(uint64)
+	if !timeOK || !slotOK || !epochOK {
+		return hardfork.Bound{}, fmt.Errorf(
+			"bound %v has unexpected types", bound,
+		)
+	}
+	return hardfork.Bound{
+		RelativeTime: picosecondsToDuration(relTime),
+		Slot:         slot,
+		Epoch:        epoch,
+	}, nil
+}
+
 // eraHistoryBounds computes the bounds of each era up to the current one and,
 // when its transition is known, its successor, indexed by era position in the
 // shape. An era left with a nil start is not in the history. It also returns

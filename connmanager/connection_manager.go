@@ -1054,6 +1054,29 @@ func (c *ConnectionManager) addConnectionImplWithAdmission(
 			c.releaseCloseBarrierLocked(connId, barrier)
 		}
 	}
+	// Stop may have snapshotted the connection map while this registration was
+	// waiting or evicting with connectionsMutex released. Stop sets closing
+	// before it takes connectionsMutex to snapshot, so a false reading here,
+	// under connectionsMutex, means the snapshot is still ahead and will
+	// include this connection.
+	c.listenersMutex.Lock()
+	closing := c.closing
+	c.listenersMutex.Unlock()
+	if closing {
+		if inboundSlotReserved {
+			c.inboundReserved--
+		}
+		c.connectionsMutex.Unlock()
+		c.releaseIPSlot(ipKey)
+		closeConnAndLog(
+			c.config.Logger,
+			OuroborosCloser{Conn: conn},
+			"error closing connection rejected during shutdown",
+			"peer_addr", peerAddr,
+		)
+		c.goroutineWg.Done()
+		return false
+	}
 	if inboundSlotReserved {
 		c.inboundReserved--
 	}

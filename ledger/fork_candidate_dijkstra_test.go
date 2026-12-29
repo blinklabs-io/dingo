@@ -86,6 +86,24 @@ func dijkstraForkBlock(
 // too large. The selected chain's snapshot state is not touched.
 func TestForkCandidateRatifiesAtDijkstraBoundary(t *testing.T) {
 	t.Parallel()
+	testForkCandidateRatifiesAtDijkstraBoundary(t, false)
+}
+
+// TestForkCandidateRatifiesAfterSelectedChainPoolChange runs the same
+// candidate when the selected chain registered a pool after the boundary's
+// snapshot slot. The candidate's rollback discards that registration, so the
+// boundary stake is read from the candidate's own view and the validation must
+// not fail on the staged rollback.
+func TestForkCandidateRatifiesAfterSelectedChainPoolChange(t *testing.T) {
+	t.Parallel()
+	testForkCandidateRatifiesAtDijkstraBoundary(t, true)
+}
+
+func testForkCandidateRatifiesAtDijkstraBoundary(
+	t *testing.T,
+	selectedChainRegistersPool bool,
+) {
+	t.Helper()
 
 	const (
 		firstEpochLength = 100
@@ -144,6 +162,14 @@ func TestForkCandidateRatifiesAtDijkstraBoundary(t *testing.T) {
 		&fixture.ancestorTip.Point, nil,
 	))
 
+	if selectedChainRegistersPool {
+		// After the boundary's snapshot slot (99), on the chain the
+		// candidate rolls back.
+		seedPoolRegistrationAtSlot(
+			t, db, []byte("late-pool-1111111111111111"),
+			repeatByte(32, 0x55), 150,
+		)
+	}
 	coldCredential := repeatByte(28, 0xE1)
 	hotCredential := repeatByte(28, 0xE2)
 	require.NoError(
