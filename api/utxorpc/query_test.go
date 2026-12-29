@@ -260,9 +260,9 @@ func TestCaip2FromNetworkMagic_KnownNetworks(t *testing.T) {
 	}
 }
 
-// cardano-node names only mainnet, preprod and preview and writes the magic
-// for every other network, including the
-// testnets gouroboros knows by name.
+// TestCaip2FromNetworkMagic_OtherNamedNetworksUseMagic checks that, as in
+// cardano-node, only mainnet, preprod and preview are named and every other
+// network, including the testnets gouroboros knows by name, is its magic.
 func TestCaip2FromNetworkMagic_OtherNamedNetworksUseMagic(t *testing.T) {
 	t.Parallel()
 

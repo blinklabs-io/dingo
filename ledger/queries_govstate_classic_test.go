@@ -23,7 +23,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/chain"
 	"github.com/blinklabs-io/dingo/database"
+	"github.com/blinklabs-io/dingo/database/ledgerdb/dbadapter"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/gouroboros/cbor"
@@ -764,4 +766,61 @@ func TestQueryShelleyGovStateFirstBlockOfEpochIsPotential(t *testing.T) {
 			require.Equal(t, want, got)
 		})
 	}
+}
+
+// A query that holds a transaction reads the epoch's previous block from that
+// transaction, not the live primary chain: a rollback after a LocalStateQuery
+// acquire must not change the acquired view's FuturePParams. The live chain
+// here holds no blocks, so reading it would report the first block of the
+// epoch as a later one.
+func TestQueryShelleyGovStateHeldTxnIgnoresLiveChain(t *testing.T) {
+	t.Parallel()
+
+	current := classicGovBabbagePParams(16384)
+	previous := classicGovBabbagePParams(16000)
+	adopted := classicGovBabbagePParams(20000)
+	ls, db := classicGovLedger(
+		t, eras.BabbageEraDesc, current, previous, classicGovAfterNoRet,
+	)
+	seedClassicGovProposals(t, db,
+		classicGovProposal{0x01, 1500, classicGovEpoch, classicGovMaxTx(20000)},
+		classicGovProposal{0x02, 1600, classicGovEpoch, classicGovMaxTx(20000)},
+	)
+	prevHash := repeatedBytes(32, 0x0a)
+	require.NoError(t, db.BlockCreate(models.Block{
+		Slot: classicGovEpochStart - 10, Hash: prevHash,
+		PrevHash: repeatedBytes(32, 0x09), Cbor: []byte{0x80},
+		Number: 1, Type: babbage.BlockTypeBabbage,
+	}, nil))
+	require.NoError(t, db.BlockCreate(models.Block{
+		Slot: classicGovAfterNoRet, Hash: repeatedBytes(32, 0x0b),
+		PrevHash: prevHash, Cbor: []byte{0x80},
+		Number: 2, Type: babbage.BlockTypeBabbage,
+	}, nil))
+	cm, err := chain.NewManager(context.Background(), newTestDB(t), nil)
+	require.NoError(t, err)
+	ls.chain = cm.PrimaryChain()
+
+	txn := db.Transaction(context.Background(), false)
+	t.Cleanup(func() { _ = txn.Rollback() })
+	reply, err := ls.queryShelleyLeaf(
+		context.Background(),
+		&olocalstatequery.ShelleyGovStateQuery{},
+		QueryPoint{},
+		dbadapter.Txn(txn),
+		0,
+	)
+	require.NoError(t, err)
+
+	want := classicGovJoin(
+		[]byte{0x81, 0x85},
+		[]byte{0xa2},
+		classicGovKey(0x01), classicGovMaxTx(20000),
+		classicGovKey(0x02), classicGovMaxTx(20000),
+		[]byte{0xa0},
+		classicGovEncode(t, current),
+		classicGovEncode(t, previous),
+		classicGovJoin([]byte{0x82, 0x02, 0x81}, classicGovEncode(t, adopted)),
+	)
+	require.Equal(t, want, classicGovEncode(t, reply))
 }

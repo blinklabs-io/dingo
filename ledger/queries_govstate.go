@@ -24,6 +24,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
+	"github.com/blinklabs-io/dingo/database/ledgerdb/dbadapter"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/ledger/governance"
@@ -273,7 +274,7 @@ func (ls *LedgerState) govStateFuturePParamsReply(
 	nextEpochStart := epoch.StartSlot + uint64(epoch.LengthInSlots)
 	definite := slot+2*window >= nextEpochStart
 	if definite && slot >= epoch.StartSlot {
-		prev, err := ls.canonicalBlockBeforeSlot(ctx, txn, slot)
+		prev, err := ls.blockBeforeSlotInView(ctx, txn, slot)
 		switch {
 		case errors.Is(err, models.ErrBlockNotFound):
 		case err != nil:
@@ -293,6 +294,20 @@ func (ls *LedgerState) govStateFuturePParamsReply(
 		maybe = []any{predicted}
 	}
 	return cbor.Encode([]any{uint64(2), maybe})
+}
+
+// blockBeforeSlotInView returns the last block before slot as txn sees it.
+// A held query view's answer must not move with a later rollback, so the
+// lookup reads txn rather than the live primary chain whenever there is one.
+func (ls *LedgerState) blockBeforeSlotInView(
+	ctx context.Context,
+	txn ledgerdb.Txn,
+	slot uint64,
+) (models.Block, error) {
+	if dbadapter.Unwrap(txn) != nil {
+		return lookupBlockBeforeSlot(ctx, ls.db, txn, slot)
+	}
+	return ls.canonicalBlockBeforeSlot(ctx, nil, slot)
 }
 
 // govStateBoundarySlot returns the last slot before the epoch began, the point
