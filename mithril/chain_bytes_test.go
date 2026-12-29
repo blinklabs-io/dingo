@@ -629,6 +629,7 @@ func TestReimportLedgerStateBoundsFilesOnDisk(t *testing.T) {
 		mu      sync.Mutex
 		maxSeen int
 	)
+	r.f.immutableMu.Lock()
 	r.f.immutableServe = func(uint64) {
 		n := 0
 		_ = filepath.WalkDir(
@@ -644,6 +645,7 @@ func TestReimportLedgerStateBoundsFilesOnDisk(t *testing.T) {
 		maxSeen = max(maxSeen, n+1)
 		mu.Unlock()
 	}
+	r.f.immutableMu.Unlock()
 	_, err := ReimportLedgerState(t.Context(), r.cfg)
 	require.NoError(t, err)
 	r.f.requireChainBytes(t, r.set)

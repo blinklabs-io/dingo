@@ -241,17 +241,16 @@ func TestConnect_FollowTipUndoesWithExpiredRollbackPoint(t *testing.T) {
 	requireFollowTipApply(t, stream, blocks[last])
 }
 
-// switchingChainLedger holds ForkSwitchPrimaryChainTip, once switching is
-// set, until installed is closed, as the ledger does while a fork switch has
-// rewound the chain to the fork's ancestor and not yet added the fork's
-// blocks.
+// switchingChainLedger holds SettledTip, once switching is set, until
+// installed is closed, as the ledger does while a fork switch has rewound to
+// the fork's ancestor and not yet applied the fork's blocks.
 type switchingChainLedger struct {
 	UtxorpcLedgerState
 	switching atomic.Bool
 	installed <-chan struct{}
 }
 
-func (l *switchingChainLedger) ForkSwitchPrimaryChainTip(
+func (l *switchingChainLedger) SettledTip(
 	ctx context.Context,
 ) (ochainsync.Tip, error) {
 	if l.switching.Load() {
@@ -261,11 +260,11 @@ func (l *switchingChainLedger) ForkSwitchPrimaryChainTip(
 			return ochainsync.Tip{}, ctx.Err()
 		}
 	}
-	return l.UtxorpcLedgerState.ForkSwitchPrimaryChainTip(ctx)
+	return l.UtxorpcLedgerState.SettledTip(ctx)
 }
 
-// An undo waits for the fork switch to put the fork's blocks on the chain, and
-// reports the chain's tip after the switch, not the ancestor between.
+// An undo waits for the fork switch to apply the fork's blocks, and reports
+// the tip after the switch, not the ancestor between.
 func TestConnect_FollowTipUndoWaitsForForkSwitch(t *testing.T) {
 	t.Parallel()
 
@@ -331,17 +330,16 @@ func (l *heldSwitchLedger) await(ctx context.Context) (ochainsync.Tip, error) {
 	}
 }
 
-func (l *heldSwitchLedger) Tip() ochainsync.Tip { return l.ancestor }
-
-func (l *heldSwitchLedger) PrimaryChainTip() ochainsync.Tip { return l.ancestor }
-
-func (l *heldSwitchLedger) SettledTip(
-	ctx context.Context,
-) (ochainsync.Tip, error) {
-	return l.await(ctx)
+func (l *heldSwitchLedger) Tip() ochainsync.Tip {
+	select {
+	case <-l.released:
+		return l.fork
+	default:
+		return l.ancestor
+	}
 }
 
-func (l *heldSwitchLedger) ForkSwitchPrimaryChainTip(
+func (l *heldSwitchLedger) SettledTip(
 	ctx context.Context,
 ) (ochainsync.Tip, error) {
 	return l.await(ctx)

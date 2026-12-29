@@ -948,7 +948,8 @@ func (ls *LedgerState) queryEraStart(
 		return nil, err
 	}
 	if era < uint(len(perEra)) && perEra[era].start != nil {
-		return []any{boundCBOR(perEra[era].start)}, nil
+		rounds, _ := eraHistoryPerasRounds(ls.eraShape(), perEra)
+		return []any{boundCBOR(perEra[era].start, rounds[era])}, nil
 	}
 	// An earlier era has a start, but this node may not hold its history,
 	// as below a ledger state import, and Nothing would claim it never began.
@@ -970,6 +971,7 @@ func (ls *LedgerState) queryHardForkEraHistory(
 		return nil, err
 	}
 	shape := ls.eraShape()
+	startRounds, endRounds := eraHistoryPerasRounds(shape, perEra)
 	retData := make([]any, 0, len(perEra))
 	for i, data := range perEra {
 		entry := shape.Eras[i]
@@ -979,10 +981,10 @@ func (ls *LedgerState) queryHardForkEraHistory(
 		}
 		end := data.end
 		if bound, ok := data.end.([]any); ok {
-			end = boundCBOR(bound)
+			end = boundCBOR(bound, endRounds[i])
 		}
 		retData = append(retData, []any{
-			boundCBOR(data.start), end, tmpParams,
+			boundCBOR(data.start, startRounds[i]), end, tmpParams,
 		})
 	}
 	return cbor.IndefLengthList(retData), nil
@@ -1031,6 +1033,32 @@ func (ls *LedgerState) EraHistory(
 		ret = append(ret, summary)
 	}
 	return ret, nil
+}
+
+// NextEraStart returns the era after the current one and the bound it starts
+// at, once the ledger knows the transition into it, as the node-to-client
+// era history lists it. ok is false while the transition is not known.
+func (ls *LedgerState) NextEraStart(
+	ctx context.Context,
+) (eraID uint, start hardfork.Bound, ok bool, err error) {
+	if err := ls.WaitEpochBoundaryJob(ctx); err != nil {
+		return 0, hardfork.Bound{}, false, err
+	}
+	perEra, currentIdx, err := ls.eraHistoryBounds(ctx, nil)
+	if err != nil {
+		return 0, hardfork.Bound{}, false, err
+	}
+	next := currentIdx + 1
+	if next >= len(perEra) || perEra[next].start == nil {
+		return 0, hardfork.Bound{}, false, nil
+	}
+	start, err = boundFromCBOR(perEra[next].start)
+	if err != nil {
+		return 0, hardfork.Bound{}, false, fmt.Errorf(
+			"era %d start: %w", next, err,
+		)
+	}
+	return ls.eraShape().Eras[next].EraID, start, true, nil
 }
 
 // boundFromCBOR reads a [relTime in picoseconds, slot, epoch] bound of
@@ -1328,11 +1356,40 @@ func (ls *LedgerState) eraHistoryBounds(
 }
 
 // boundCBOR encodes a [relTime, slot, epoch] bound as consensus serialises
-// Bound: [relTime, slot, epoch, perasRound]. The round is 0 while Peras is not
-// enabled. The reference decoder still accepts three fields, but the node
-// writes four.
-func boundCBOR(bound []any) []any {
-	return append(slices.Clone(bound), uint64(0))
+// Bound: [relTime, slot, epoch, perasRound], with perasRound the next Peras
+// round at the bound. The reference decoder still accepts three fields, but
+// the node writes four.
+func boundCBOR(bound []any, perasRound uint64) []any {
+	return append(slices.Clone(bound), perasRound)
+}
+
+// eraHistoryPerasRounds returns the next Peras round at the start and at the
+// end of each era in perEra, as consensus counts it: zero before the first
+// era with Peras, then advanced at each era end by the era's slots over its
+// round length. An era without an end leaves the later rounds unset.
+func eraHistoryPerasRounds(
+	shape hardfork.Shape,
+	perEra []eraBoundData,
+) (start, end []uint64) {
+	start = make([]uint64, len(perEra))
+	end = make([]uint64, len(perEra))
+	var round uint64
+	for i, data := range perEra {
+		start[i] = round
+		bound, ok := data.end.([]any)
+		if data.start == nil || !ok {
+			end[i] = round
+			continue
+		}
+		roundLength := shape.Eras[i].Params.PerasRoundLength
+		startSlot, _ := data.start[1].(uint64)
+		endSlot, _ := bound[1].(uint64)
+		if roundLength > 0 && endSlot > startSlot {
+			round += (endSlot - startSlot) / roundLength
+		}
+		end[i] = round
+	}
+	return start, end
 }
 
 // fillZeroLengthEras bounds each era without epoch rows that the chain went
@@ -1512,9 +1569,10 @@ func eraHistorySuccessor(
 	}, nil
 }
 
-// eraParamsCBOR encodes p as consensus serialises EraParams without Peras:
-// [epochSize, slotLengthMs, safeZone, genesisWindow]. A safe zone of n slots
-// is StandardSafeZone, [0, n, [0]], whose trailing [0] is the retired
+// eraParamsCBOR encodes p as consensus serialises EraParams:
+// [epochSize, slotLengthMs, safeZone, genesisWindow], followed by the Peras
+// round length for an era with Peras. A safe zone of n slots is
+// StandardSafeZone, [0, n, [0]], whose trailing [0] is the retired
 // safe-before-epoch field consensus still writes; zero slots is
 // UnsafeIndefiniteSafeZone, [1].
 func eraParamsCBOR(p hardfork.EraParams) []any {
@@ -1522,12 +1580,16 @@ func eraParamsCBOR(p hardfork.EraParams) []any {
 	if p.SafeZoneSlots > 0 {
 		safeZone = []any{uint64(0), p.SafeZoneSlots, []any{uint64(0)}}
 	}
-	return []any{
+	params := []any{
 		uint(p.EpochSize),                     // #nosec G115
 		uint(p.SlotLength / time.Millisecond), // #nosec G115
 		safeZone,
 		p.GenesisWindow,
 	}
+	if p.PerasRoundLength > 0 {
+		params = append(params, p.PerasRoundLength)
+	}
+	return params
 }
 
 // durationToPicoseconds converts a time.Duration (ns) to picoseconds as a

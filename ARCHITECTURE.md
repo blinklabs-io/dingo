@@ -159,7 +159,9 @@ once its header and body hash have been verified and before ledger validation.
 There is at most one such tentative header. If the block is then rejected,
 removing it from the chain rolls peers back, and only a higher block, or a
 different producer at that height, is announced early again. Local clients are
-sent applied blocks only.
+sent applied blocks only: node-to-client ChainSync and the UTxO RPC sync and
+watch services hold a block until the ledger applies it, and never serve one
+it rejected.
 
 A test network that explicitly starts Shelley at epoch zero in Conway or later
 seeds its initial Set/Go snapshots from genesis staking. The first reward rounds

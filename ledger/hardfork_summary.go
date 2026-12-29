@@ -510,12 +510,7 @@ func (ls *LedgerState) buildHardForkSummaryFrom(
 			summary.Eras = append(summary.Eras, hardfork.SuccessorEra(
 				*bounded.End,
 				succEraID,
-				hardfork.EraParams{
-					EpochSize:     succParams.EpochSize,
-					SlotLength:    succParams.SlotLength,
-					SafeZoneSlots: succParams.SafeZoneSlots,
-					GenesisWindow: succParams.GenesisWindow,
-				},
+				succParams,
 				tipSlot,
 			))
 		}

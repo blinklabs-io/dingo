@@ -273,9 +273,9 @@ func TestConnect_FollowTipReplayIsPaced(t *testing.T) {
 	}
 }
 
-// scriptedTipLedger reports a primary chain tip chosen per call, so a test can
-// move the tip between the blocks FollowTip serves. The ledger tip stays the
-// real one.
+// scriptedTipLedger reports an applied ledger tip chosen per call, so a test
+// can move the tip between the blocks FollowTip serves. FollowTip reads it
+// once per block it serves.
 type scriptedTipLedger struct {
 	UtxorpcLedgerState
 	mu       gosync.Mutex
@@ -283,7 +283,7 @@ type scriptedTipLedger struct {
 	chainTip func(call int) ochainsync.Tip
 }
 
-func (l *scriptedTipLedger) PrimaryChainTip() ochainsync.Tip {
+func (l *scriptedTipLedger) Tip() ochainsync.Tip {
 	l.mu.Lock()
 	l.calls++
 	call := l.calls
@@ -336,12 +336,11 @@ func TestConnect_FollowTipCaughtUpStreamNeedsNoReplaySlot(t *testing.T) {
 			// Blocks 1..4 are behind a tip at block 5, which the stream
 			// then reaches. From block 6 the tip has moved to the last
 			// block, as after a fork switch, and another client holds the
-			// only replay slot. The opening reset reads the tip once
-			// before any block.
+			// only replay slot.
 			cfg.LedgerState = &scriptedTipLedger{
 				UtxorpcLedgerState: cfg.LedgerState,
 				chainTip: func(call int) ochainsync.Tip {
-					if call <= caughtUpAt+1 {
+					if call <= caughtUpAt {
 						return tipOf(blocks[caughtUpAt])
 					}
 					holdOnce.Do(func() {
@@ -359,74 +358,5 @@ func TestConnect_FollowTipCaughtUpStreamNeedsNoReplaySlot(t *testing.T) {
 	stream := followTipFrom(t, ctx, h, blocks[0])
 	for i := 1; i < len(blocks); i++ {
 		require.True(t, stream.Receive(), "block %d: %v", i, stream.Err())
-	}
-}
-
-func TestConnect_FollowTipChargesBlocksAheadOfLedgerTip(t *testing.T) {
-	t.Parallel()
-
-	const budget = 5
-	blocks := loadTestChainBlocks(t, followTipReplayBlocks)
-	h := newUtxorpcConnectHarness(t, utxorpcHarnessOptions{
-		numBlocks: followTipReplayBlocks,
-		tune: func(cfg *UtxorpcConfig) {
-			cfg.MaxReplayBlocksPerClient = budget
-			cfg.ReplayBudgetWindow = time.Hour
-			// The ledger has applied only the first block while the chain
-			// holds them all, as while the ledger catches up.
-			cfg.LedgerState = &laggingLedger{
-				UtxorpcLedgerState: cfg.LedgerState,
-				tip:                tipOf(blocks[0]),
-			}
-		},
-	})
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-
-	stream := followTipFrom(t, ctx, h, blocks[0])
-	for i := range budget {
-		require.True(t, stream.Receive(), "block %d: %v", i, stream.Err())
-	}
-	require.False(t, stream.Receive())
-	require.Equal(t, connect.CodeResourceExhausted, connect.CodeOf(stream.Err()))
-}
-
-// laggingLedger reports a ledger tip behind the primary chain tip.
-type laggingLedger struct {
-	UtxorpcLedgerState
-	tip ochainsync.Tip
-}
-
-func (l *laggingLedger) Tip() ochainsync.Tip { return l.tip }
-
-// The tip in a FollowTip response is the chain's, never behind the block the
-// response applies. The ledger tip lags the primary chain while blocks are
-// still being applied, so it cannot stand in for it.
-func TestConnect_FollowTipTipIsNotBehindAppliedBlock(t *testing.T) {
-	t.Parallel()
-
-	blocks := loadTestChainBlocks(t, followTipReplayBlocks)
-	h := newUtxorpcConnectHarness(t, utxorpcHarnessOptions{
-		numBlocks: followTipReplayBlocks,
-		tune: func(cfg *UtxorpcConfig) {
-			cfg.LedgerState = &laggingLedger{
-				UtxorpcLedgerState: cfg.LedgerState,
-				tip:                tipOf(blocks[0]),
-			}
-		},
-	})
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-
-	stream := followTipFrom(t, ctx, h, blocks[0])
-	last := blocks[len(blocks)-1]
-	for i := 1; i < len(blocks); i++ {
-		require.True(t, stream.Receive(), "block %d: %v", i, stream.Err())
-		msg := stream.Msg()
-		apply := msg.GetApply().GetCardano().GetHeader()
-		require.NotNil(t, apply, "block %d is not an apply", i)
-		require.GreaterOrEqual(t, msg.GetTip().GetHeight(), apply.GetHeight())
-		require.Equal(t, last.Number, msg.GetTip().GetHeight())
-		require.Equal(t, last.Hash, msg.GetTip().GetHash())
 	}
 }

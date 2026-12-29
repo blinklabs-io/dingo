@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"connectrpc.com/connect"
 	"github.com/blinklabs-io/dingo/chain"
@@ -98,6 +99,12 @@ func (s *syncServiceServer) FetchBlock(
 	}
 	defer release()
 
+	// The tip block is never a fork switch's ancestor, which the switch is
+	// about to replace. A block above it is not one the ledger has applied.
+	applied, err := s.utxorpc.config.LedgerState.SettledTip(ctx)
+	if err != nil {
+		return nil, err
+	}
 	// Get our points
 	var points []ocommon.Point
 	if len(ref) > 0 {
@@ -114,19 +121,27 @@ func (s *syncServiceServer) FetchBlock(
 			points = append(points, point)
 		}
 	} else {
-		// The tip block is never a fork switch's ancestor, which the
-		// switch is about to replace.
-		tip, err := s.utxorpc.config.LedgerState.SettledTip(ctx)
-		if err != nil {
-			return nil, err
-		}
-		points = append(points, tip.Point)
+		points = append(points, applied.Point)
 	}
 
 	budget := byteBudget{limit: s.utxorpc.config.MaxResponseBytes}
 	for _, point := range points {
 		if err := ctx.Err(); err != nil {
 			return nil, readStateContextError(err)
+		}
+		// The primary chain holds blocks before the ledger applies them,
+		// and keeps one the ledger rejected; cardano-node holds neither.
+		// The block store also keeps blocks the chain rolled back, so the
+		// point must be on the primary chain as well.
+		onChain, err := s.utxorpc.onPrimaryChain(point)
+		if err != nil {
+			return nil, s.utxorpc.historyExpiredError(err)
+		}
+		if !onChain || point.Slot > applied.Point.Slot {
+			return nil, connect.NewError(
+				connect.CodeNotFound,
+				fmt.Errorf("block not found at slot %d", point.Slot),
+			)
 		}
 		block, err := s.utxorpc.config.LedgerState.GetBlockContext(
 			ctx,
@@ -240,6 +255,16 @@ func (s *syncServiceServer) DumpHistory(
 	blocks, next, err := collectDumpHistoryPageConsistent(
 		ctx,
 		func() (dumpHistoryIterator, func(), error) {
+			applied, err := s.utxorpc.config.LedgerState.SettledTip(ctx)
+			if err != nil {
+				return nil, nil, err
+			}
+			if startPoint.Slot > applied.Point.Slot {
+				return nil, nil, connect.NewError(
+					connect.CodeNotFound,
+					errors.New("start_token not on chain"),
+				)
+			}
 			chainIter, err := s.utxorpc.config.LedgerState.
 				GetChainFromPointContext(ctx, startPoint, true)
 			if err != nil {
@@ -251,7 +276,10 @@ func (s *syncServiceServer) DumpHistory(
 				}
 				return nil, nil, err
 			}
-			return chainIter, chainIter.Cancel, nil
+			return appliedChainIterator{
+				dumpHistoryIterator: chainIter,
+				appliedSlot:         applied.Point.Slot,
+			}, chainIter.Cancel, nil
 		},
 		s.version,
 		maxItems,
@@ -313,6 +341,13 @@ func (s *syncServiceServer) FollowTip(
 		"intersect", len(intersect),
 	)
 
+	// A follower starting at the tip is never reset to a fork switch's
+	// ancestor, and an intersect above it names a block the ledger has not
+	// applied.
+	applied, err := s.utxorpc.config.LedgerState.SettledTip(ctx)
+	if err != nil {
+		return err
+	}
 	// Get our points
 	var points []ocommon.Point
 	if len(intersect) > 0 {
@@ -322,20 +357,21 @@ func (s *syncServiceServer) FollowTip(
 			); err != nil {
 				return err
 			}
-			blockIdx := blockRef.GetSlot()
-			blockHash := blockRef.GetHash()
-			slot := blockIdx
-			point := ocommon.NewPoint(slot, blockHash)
-			points = append(points, point)
+			if blockRef.GetSlot() > applied.Point.Slot {
+				continue
+			}
+			points = append(points, ocommon.NewPoint(
+				blockRef.GetSlot(), blockRef.GetHash(),
+			))
+		}
+		if len(points) == 0 {
+			return connect.NewError(
+				connect.CodeNotFound,
+				errors.New("no intersection found"),
+			)
 		}
 	} else {
-		// A follower starting at the tip is never reset to a fork
-		// switch's ancestor.
-		tip, err := s.utxorpc.config.LedgerState.SettledTip(ctx)
-		if err != nil {
-			return err
-		}
-		points = append(points, tip.Point)
+		points = append(points, applied.Point)
 	}
 
 	// The points are in order of preference: start from the first one on the
@@ -379,13 +415,9 @@ func (s *syncServiceServer) FollowTip(
 	// matched, and one that offered none learns the tip it starts at. A
 	// stream opened during a fork switch reports the tip after the switch,
 	// not the ancestor the chain was rewound to.
-	openTip, err := s.utxorpc.config.LedgerState.ForkSwitchPrimaryChainTip(ctx)
-	if err != nil {
-		return err
-	}
 	resetResp, err := s.followTipResponse(
 		&chain.ChainIteratorResult{Point: *point, Rollback: true},
-		openTip,
+		applied,
 	)
 	if err != nil {
 		return s.utxorpc.historyExpiredError(err)
@@ -410,6 +442,7 @@ func (s *syncServiceServer) FollowTip(
 	// the client's current position, where a rollback's undo walk starts.
 	floor := *point
 	cursor := append([]byte(nil), point.Hash...)
+	cursorSlot := point.Slot
 	// caughtUp is set once the stream has served a block at the tip. A live
 	// follower that then falls behind, after a fork switch rolls forward
 	// several blocks or while blocks arrive faster than it reads, is still
@@ -434,24 +467,36 @@ func (s *syncServiceServer) FollowTip(
 			)
 			return s.utxorpc.historyExpiredError(err)
 		}
+		// The tip is the applied ledger tip, which never names a block the
+		// ledger has not applied, read once so it both charges this block
+		// and is the tip the response reports.
+		var tip ochainsync.Tip
+		if next != nil && !next.Rollback {
+			var ok bool
+			tip, ok, err = s.utxorpc.awaitApplied(ctx, chainIter, next)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				// A rollback replaced the block before the ledger applied
+				// it; the iterator yields that rollback next.
+				continue
+			}
+		}
+		if next != nil && next.Rollback &&
+			rollbackUndoesNothingSent(next.Point, cursorSlot, cursor) {
+			continue
+		}
 		if next != nil {
-			// The tip is the primary chain's, the stage the iterator reads:
-			// the ledger tip lags it while blocks are still being applied.
-			// Read once, it both charges this block and is the tip the
-			// response reports, so the two cannot disagree.
-			var tip ochainsync.Tip
 			if next.Rollback {
 				// A fork switch rewinds the chain to the fork's ancestor
-				// before adding the fork's blocks. The undo reports the
-				// chain's tip after the switch, as the reference node's
-				// atomic switch does, not the ancestor between the two.
-				tip, err = s.utxorpc.config.LedgerState.
-					ForkSwitchPrimaryChainTip(ctx)
+				// and then applies the fork's blocks. The undo reports the
+				// tip after the switch, as the reference node's atomic
+				// switch does, not the ancestor between the two.
+				tip, err = s.utxorpc.config.LedgerState.SettledTip(ctx)
 				if err != nil {
 					return err
 				}
-			} else {
-				tip = s.utxorpc.config.LedgerState.PrimaryChainTip()
 			}
 			// A block behind the tip is replayed history and is charged
 			// against the replay limits; a block at the tip is live
@@ -483,11 +528,13 @@ func (s *syncServiceServer) FollowTip(
 					ctx, next.Point, &floor, cursor, tip,
 				)
 				cursor = append([]byte(nil), next.Point.Hash...)
+				cursorSlot = next.Point.Slot
 			} else {
 				var resp *sync.FollowTipResponse
 				resp, err = s.followTipResponse(next, tip)
 				msgs = []*sync.FollowTipResponse{resp}
 				cursor = append([]byte(nil), next.Block.Hash...)
+				cursorSlot = next.Block.Slot
 			}
 			if err != nil {
 				if ctx.Err() != nil {
@@ -511,6 +558,89 @@ func (s *syncServiceServer) FollowTip(
 			}
 		}
 	}
+}
+
+// rollbackUndoesNothingSent reports whether a rollback to point undoes only a
+// block held for the ledger, which the client at cursor was never sent: point
+// is the client's position or past it.
+func rollbackUndoesNothingSent(
+	point ocommon.Point,
+	cursorSlot uint64,
+	cursor []byte,
+) bool {
+	return point.Slot > cursorSlot ||
+		(point.Slot == cursorSlot && bytes.Equal(point.Hash, cursor))
+}
+
+// appliedPoll is how often a stream holding a block rereads the applied
+// ledger tip.
+const appliedPoll = 10 * time.Millisecond
+
+// awaitApplied holds next, a roll-forward the primary chain yielded,
+// until the ledger has applied it, as node-to-client ChainSync does, and
+// returns the applied tip that released it. The primary chain takes a block
+// before the ledger applies it and keeps one the ledger rejected, which
+// cardano-node never serves. It returns false when a rollback replaced the
+// block first: the ledger reaching its slot on another fork leaves that
+// rollback pending on the iterator.
+func (u *Utxorpc) awaitApplied(
+	ctx context.Context,
+	iter *chain.ChainIterator,
+	next *chain.ChainIteratorResult,
+) (ochainsync.Tip, bool, error) {
+	ticker := time.NewTicker(appliedPoll)
+	defer ticker.Stop()
+	for {
+		if iter.HasPendingRollback() {
+			return ochainsync.Tip{}, false, nil
+		}
+		tip := u.config.LedgerState.Tip()
+		if u.appliedAt(ctx, tip.Point, next.Point) {
+			if iter.HasPendingRollback() {
+				return ochainsync.Tip{}, false, nil
+			}
+			return tip, true, nil
+		}
+		select {
+		case <-ctx.Done():
+			return ochainsync.Tip{}, false, ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+// onPrimaryChain reports whether point is on the primary chain, from
+// retained metadata, so it answers for a block whose body has expired.
+func (u *Utxorpc) onPrimaryChain(point ocommon.Point) (bool, error) {
+	_, err := u.config.LedgerState.BlockNumberAtPoint(point)
+	if errors.Is(err, models.ErrBlockNotFound) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// appliedAt reports whether the ledger, at applied tip tip, has applied the
+// block at point: it is the tip or behind it. The origin has applied nothing,
+// even a block at slot 0.
+func (u *Utxorpc) appliedAt(
+	ctx context.Context,
+	tip ocommon.Point,
+	point ocommon.Point,
+) bool {
+	switch {
+	case len(tip.Hash) == 0:
+		return false
+	case tip.Slot > point.Slot:
+		return true
+	case tip.Slot < point.Slot:
+		return false
+	case bytes.Equal(tip.Hash, point.Hash):
+		return true
+	}
+	// A Byron epoch-boundary block shares its slot with the block after it,
+	// so a tip at the same slot can be the held block's child.
+	child, err := u.config.LedgerState.GetBlockContext(ctx, tip)
+	return err == nil && bytes.Equal(child.PrevHash, point.Hash)
 }
 
 // followTipResponse builds the FollowTipResponse for one chain iterator

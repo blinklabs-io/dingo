@@ -28,10 +28,10 @@ import (
 	"github.com/blinklabs-io/gouroboros/cbor"
 )
 
-// dijkstraPerasRoundLength is the Peras round length, in slots, that
+// DijkstraPerasRoundLength is the Peras round length, in slots, that
 // ouroboros-consensus gives the Dijkstra era's EraParams
 // (Ouroboros.Consensus.Peras.Params.dijkstraPerasRoundLength).
-const dijkstraPerasRoundLength = 90
+const DijkstraPerasRoundLength = 90
 
 // cardanoEra names an era of the Cardano hard fork combinator, with the
 // lowest major protocol version that opens it.
@@ -188,7 +188,7 @@ func writeEraParams(
 	w.uint(0)
 	w.uint(safeZone)
 	if peras {
-		w.uint(dijkstraPerasRoundLength)
+		w.uint(DijkstraPerasRoundLength)
 	}
 }
 

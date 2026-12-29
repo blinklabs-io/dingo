@@ -23,6 +23,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/blinklabs-io/dingo/database/models"
+	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/stretchr/testify/require"
 	sync "github.com/utxorpc/go-codegen/utxorpc/v1alpha/sync"
@@ -43,6 +44,18 @@ func (s *blockLookupStub) GetBlockContext(
 ) (models.Block, error) {
 	s.calls.Add(1)
 	return s.lookup(ctx, point)
+}
+
+// SettledTip is above every block the tests fetch, so each is one the
+// ledger has applied.
+func (s *blockLookupStub) SettledTip(
+	context.Context,
+) (ochainsync.Tip, error) {
+	return ochainsync.Tip{Point: ocommon.NewPoint(1_000, make([]byte, 32))}, nil
+}
+
+func (s *blockLookupStub) BlockNumberAtPoint(ocommon.Point) (uint64, error) {
+	return 1, nil
 }
 
 // fetchBlockWith runs one FetchBlock for a single block ref against a server
