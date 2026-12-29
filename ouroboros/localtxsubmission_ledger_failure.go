@@ -136,6 +136,28 @@ func conwayLedgerRuleFailure(cause error) (any, bool, error) {
 			ledgerList(missing),
 		), true, nil
 	}
+	if e, ok := errors.AsType[*eras.ScriptsNotPaidError](cause); ok {
+		// ScriptsNotPaidUTxO (UTxO era): the collateral outputs by input.
+		pairs := make([][2]any, 0, len(e.Utxos))
+		for _, utxo := range e.Utxos {
+			out, err := ledgerTxOut(utxo.Output)
+			if err != nil {
+				return nil, true, err
+			}
+			pairs = append(pairs, [2]any{
+				[]any{utxo.Id.Id().Bytes(), utxo.Id.Index()},
+				out,
+			})
+		}
+		utxo, err := ledgerMap(pairs)
+		if err != nil {
+			return nil, true, err
+		}
+		return conwayUtxoFailure([]any{
+			gledger.ConwayUtxoScriptsNotPaidUTxO,
+			utxo,
+		}), true, nil
+	}
 	if e, ok := errors.AsType[*eras.CollateralValueError](cause); ok {
 		value, err := ledgerValue(e.Value, "collateral value")
 		if err != nil {

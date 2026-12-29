@@ -61,17 +61,22 @@ const (
 	conwayGovCertDRepIncorrectRefund       = 4
 	conwayGovCertCommitteeIsUnknown        = 5
 	shelleyPoolNotRegisteredOnKey          = 0
+	shelleyPoolRetirementWrongEpoch        = 1
 	shelleyPoolCostTooLow                  = 3
 	shelleyPoolWrongNetwork                = 4
+	shelleyPoolMetadataHashTooBig          = 5
 	shelleyPoolVRFKeyHashAlreadyRegistered = 6
 
+	conwayGovActionsDoNotExist            = 0
 	conwayGovMalformedProposal            = 1
 	conwayGovProposalNetworkIdMismatch    = 2
 	conwayGovTreasuryNetworkIdMismatch    = 3
 	conwayGovProposalDepositIncorrect     = 4
+	conwayGovDisallowedVoters             = 5
 	conwayGovConflictingCommitteeUpdate   = 6
 	conwayGovExpirationEpochTooSmall      = 7
 	conwayGovInvalidPrevGovActionId       = 8
+	conwayGovVotingOnExpiredGovAction     = 9
 	conwayGovProposalCantFollow           = 10
 	conwayGovInvalidGuardrailsScriptHash  = 11
 	conwayGovVotersDoNotExist             = 14
@@ -366,6 +371,17 @@ func conwayPoolFailure(cause error) ([]any, bool) {
 	if e, ok := errorValue[shelley.StakePoolNotRegisteredOnKeyError](cause); ok {
 		return []any{shelleyPoolNotRegisteredOnKey, e.PoolKeyHash.Bytes()}, true
 	}
+	if e, ok := errorValue[shelley.StakePoolRetirementWrongEpochError](cause); ok {
+		// Two Mismatch values encoded as three fields: the current epoch
+		// the retirement must follow, the supplied epoch, and the last
+		// epoch it may name.
+		return []any{
+			shelleyPoolRetirementWrongEpoch,
+			e.CurrentEpoch,
+			e.Supplied,
+			e.LimitEpoch,
+		}, true
+	}
 	if e, ok := errorValue[shelley.StakePoolCostTooLowError](cause); ok {
 		return []any{shelleyPoolCostTooLow, e.Supplied, e.Min}, true
 	}
@@ -376,6 +392,11 @@ func conwayPoolFailure(cause error) ([]any, bool) {
 			e.Expected,
 			e.Supplied,
 			e.PoolKeyHash.Bytes(),
+		}, true
+	}
+	if e, ok := errorValue[shelley.PoolMetadataHashTooBigError](cause); ok {
+		return []any{
+			shelleyPoolMetadataHashTooBig, e.PoolKeyHash.Bytes(), e.Supplied,
 		}, true
 	}
 	if e, ok := errorValue[shelley.VrfKeyHashAlreadyRegisteredError](cause); ok {
@@ -389,6 +410,37 @@ func conwayPoolFailure(cause error) ([]any, bool) {
 }
 
 func conwayGovFailure(cause error) ([]any, bool, error) {
+	if e, ok := errorValue[conway.UnknownGovActionIdError](cause); ok {
+		if len(e.ActionIds) == 0 {
+			return nil, false, nil
+		}
+		ids := make([]any, 0, len(e.ActionIds))
+		for _, id := range e.ActionIds {
+			ids = append(ids, govActionIdItem(id))
+		}
+		return []any{conwayGovActionsDoNotExist, ids}, true, nil
+	}
+	if e, ok := errorValue[conway.StakePoolVotingRestrictionError](cause); ok {
+		return []any{
+			conwayGovDisallowedVoters,
+			[]any{[]any{
+				[]any{
+					lcommon.VoterTypeStakingPoolKeyHash,
+					bytes.Clone(e.VoterId[:]),
+				},
+				govActionIdItem(e.ActionId),
+			}},
+		}, true, nil
+	}
+	if e, ok := errorValue[conway.VotingOnExpiredGovActionError](cause); ok {
+		return []any{
+			conwayGovVotingOnExpiredGovAction,
+			[]any{[]any{
+				[]any{e.Voter.Type, bytes.Clone(e.Voter.Hash[:])},
+				govActionIdItem(e.ActionId),
+			}},
+		}, true, nil
+	}
 	if e, ok := errorValue[conway.ProposalDepositIncorrectError](cause); ok {
 		return []any{conwayGovProposalDepositIncorrect, e.Supplied, e.Expected}, true, nil
 	}
@@ -567,6 +619,12 @@ func conwayProposalFailure(e *eras.ProposalError) ([]any, bool) {
 }
 
 // ledgerCredential encodes a Credential as [0, key hash] or [1, script hash].
+// govActionIdItem encodes a GovActionId as the ledger does: the
+// transaction id, then the action's index.
+func govActionIdItem(id lcommon.GovActionId) []any {
+	return []any{bytes.Clone(id.TransactionId[:]), id.GovActionIdx}
+}
+
 func ledgerCredential(cred lcommon.Credential) []any {
 	return []any{cred.CredType, cred.Credential.Bytes()}
 }
