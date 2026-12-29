@@ -195,12 +195,10 @@ func (fx *unelectedVotesFixture) validateBlock(
 	require.True(t, ok)
 	block := &conway.ConwayBlock{
 		BlockHeader: &conway.ConwayBlockHeader{
-			BabbageBlockHeader: babbage.BabbageBlockHeader{
-				Body: babbage.BabbageBlockHeaderBody{
-					BlockNumber: 2,
-					Slot:        unelectedVotesTipSlot + 1,
-					PrevHash:    lcommon.NewBlake2b256(fx.tipHash),
-				},
+			Body: babbage.BabbageBlockHeaderBody{
+				BlockNumber: 2,
+				Slot:        unelectedVotesTipSlot + 1,
+				PrevHash:    lcommon.NewBlake2b256(fx.tipHash),
 			},
 		},
 		TransactionBodies: []conway.ConwayTransactionBody{conwayTx.Body},

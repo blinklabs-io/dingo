@@ -86,12 +86,10 @@ func (p NodeToNodeProfile) RetryOptions(
 			return nil
 		}
 		alternate[16] = protocol.VersionDataNtN13andUp{
-			VersionDataNtN11to12: protocol.VersionDataNtN11to12{
-				CborNetworkMagic:                       data.NetworkMagic(),
-				CborInitiatorAndResponderDiffusionMode: data.DiffusionMode(),
-				CborPeerSharing:                        data.CborPeerSharing,
-				CborQuery:                              data.Query(),
-			},
+			CborNetworkMagic:                       data.NetworkMagic(),
+			CborInitiatorAndResponderDiffusionMode: data.DiffusionMode(),
+			CborPeerSharing:                        data.CborPeerSharing,
+			CborQuery:                              data.Query(),
 		}
 	default:
 		return nil

@@ -39,9 +39,8 @@ func BenchmarkPendingCreditRefs(b *testing.B) {
 	h.credit(1, h.poolA, credits)
 	read := h.db.Transaction(context.Background(), false)
 	require.NoError(b, read.Do(func(txn *database.Txn) error {
-		src := liveStakeSource{accountSource: accountSource{
-			ls: h.ls, txn: txn, rr: h.ls.rewardOutputReader(txn),
-		}}
+		src := liveStakeSource{
+			ls: h.ls, txn: txn, rr: h.ls.rewardOutputReader(txn)}
 		require.NotNil(b, src.rr)
 		b.ResetTimer()
 		for range b.N {

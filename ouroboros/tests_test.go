@@ -4482,10 +4482,8 @@ func TestLegacyNodeToNodeV16ListenerQueryReply(t *testing.T) {
 						}
 					}
 					query := protocol.VersionDataNtN13andUp{
-						VersionDataNtN11to12: protocol.VersionDataNtN11to12{
-							CborNetworkMagic: 6,
-							CborQuery:        true,
-						},
+						CborNetworkMagic: 6,
+						CborQuery:        true,
 					}
 					raw := ouroboros_mock.NewConnection(
 						ouroboros_mock.ProtocolRoleServer,

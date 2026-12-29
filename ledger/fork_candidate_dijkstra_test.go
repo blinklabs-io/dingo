@@ -44,26 +44,24 @@ func dijkstraForkBlock(
 	t.Helper()
 	block := &dijkstra.DijkstraBlock{
 		BlockHeader: &dijkstra.DijkstraBlockHeader{
-			BabbageBlockHeader: babbage.BabbageBlockHeader{
-				Body: babbage.BabbageBlockHeaderBody{
-					BlockNumber: number,
-					Slot:        slot,
-					PrevHash:    lcommon.NewBlake2b256(prevHash),
-					VrfKey:      make([]byte, 32),
-					VrfResult: lcommon.VrfResult{
-						Output: make([]byte, 64),
-						Proof:  make([]byte, 80),
-					},
-					OpCert: babbage.BabbageOpCert{
-						HotVkey:   make([]byte, 32),
-						Signature: make([]byte, 64),
-					},
-					ProtoVersion: babbage.BabbageProtoVersion{
-						Major: uint64(dijkstra.MinProtocolVersionDijkstra),
-					},
+			Body: babbage.BabbageBlockHeaderBody{
+				BlockNumber: number,
+				Slot:        slot,
+				PrevHash:    lcommon.NewBlake2b256(prevHash),
+				VrfKey:      make([]byte, 32),
+				VrfResult: lcommon.VrfResult{
+					Output: make([]byte, 64),
+					Proof:  make([]byte, 80),
 				},
-				Signature: make([]byte, 448),
+				OpCert: babbage.BabbageOpCert{
+					HotVkey:   make([]byte, 32),
+					Signature: make([]byte, 64),
+				},
+				ProtoVersion: babbage.BabbageProtoVersion{
+					Major: uint64(dijkstra.MinProtocolVersionDijkstra),
+				},
 			},
+			Signature: make([]byte, 448),
 		},
 	}
 	body, err := block.BlockBody.MarshalCBOR()

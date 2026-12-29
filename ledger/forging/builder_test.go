@@ -1041,16 +1041,14 @@ func testBuildBlockSupportsDijkstraEra(
 	// DijkstraProtocolParameters embeds ConwayProtocolParameters, so the
 	// shared limits are set via the embedded field.
 	pparams := &dijkstra.DijkstraProtocolParameters{
-		ConwayProtocolParameters: conway.ConwayProtocolParameters{
-			MaxTxSize:        16384,
-			MaxBlockBodySize: 90112,
-			ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
-				Major: 12,
-			},
-			MaxBlockExUnits: lcommon.ExUnits{
-				Memory: 62000000,
-				Steps:  20000000000,
-			},
+		MaxTxSize:        16384,
+		MaxBlockBodySize: 90112,
+		ProtocolVersion: lcommon.ProtocolParametersProtocolVersion{
+			Major: 12,
+		},
+		MaxBlockExUnits: lcommon.ExUnits{
+			Memory: 62000000,
+			Steps:  20000000000,
 		},
 	}
 

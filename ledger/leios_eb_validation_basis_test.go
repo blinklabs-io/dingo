@@ -321,16 +321,14 @@ func TestLeiosEndorserBlockValidationSharesBasisView(t *testing.T) {
 	require.NoError(t, err)
 
 	header := &dijkstra.DijkstraBlockHeader{
-		BabbageBlockHeader: babbage.BabbageBlockHeader{
-			Body: babbage.BabbageBlockHeaderBody{
-				BlockNumber: 3,
-				Slot:        announcingSlot,
-				PrevHash: lcommon.NewBlake2b256(
-					bytes.Repeat([]byte{0xd6}, lcommon.Blake2b256Size),
-				),
-				ProtoVersion: babbage.BabbageProtoVersion{
-					Major: dijkstra.MinProtocolVersionDijkstra,
-				},
+		Body: babbage.BabbageBlockHeaderBody{
+			BlockNumber: 3,
+			Slot:        announcingSlot,
+			PrevHash: lcommon.NewBlake2b256(
+				bytes.Repeat([]byte{0xd6}, lcommon.Blake2b256Size),
+			),
+			ProtoVersion: babbage.BabbageProtoVersion{
+				Major: dijkstra.MinProtocolVersionDijkstra,
 			},
 		},
 	}

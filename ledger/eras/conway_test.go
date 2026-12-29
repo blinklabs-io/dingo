@@ -1804,12 +1804,10 @@ func TestUnusedPlutusScriptsDoNotRequireCostModels(t *testing.T) {
 
 	t.Run("Alonzo unused V1 witness", func(t *testing.T) {
 		tx := &mockConwayFeeTx{
-			mockFeeTx: mockFeeTx{
-				txType: txTypeAlonzo,
-				fee:    big.NewInt(0),
-				witnesses: &mockWitnessSet{
-					plutusV1Scripts: []lcommon.PlutusV1Script{{0x01}},
-				},
+			txType: txTypeAlonzo,
+			fee:    big.NewInt(0),
+			witnesses: &mockWitnessSet{
+				plutusV1Scripts: []lcommon.PlutusV1Script{{0x01}},
 			},
 		}
 		pp := &alonzo.AlonzoProtocolParameters{MaxTxSize: 16_384}
@@ -1848,17 +1846,15 @@ func TestUnusedPlutusScriptsDoNotRequireCostModels(t *testing.T) {
 				for _, source := range []string{"witness", "reference input", "spent input"} {
 					t.Run(source, func(t *testing.T) {
 						tx := &mockConwayFeeTx{
-							mockFeeTx: mockFeeTx{
-								txType: txTypeAlonzo,
-								fee:    big.NewInt(0),
-								witnesses: &mockWitnessSet{
-									plutusV1Scripts: unusedPlutusV1Scripts(
-										unusedScript,
-									),
-									plutusV2Scripts: unusedPlutusV2Scripts(
-										unusedScript,
-									),
-								},
+							txType: txTypeAlonzo,
+							fee:    big.NewInt(0),
+							witnesses: &mockWitnessSet{
+								plutusV1Scripts: unusedPlutusV1Scripts(
+									unusedScript,
+								),
+								plutusV2Scripts: unusedPlutusV2Scripts(
+									unusedScript,
+								),
 							},
 						}
 						ls := newMockLedgerState()
@@ -1917,10 +1913,8 @@ func TestUnusedPlutusScriptsDoNotRequireCostModels(t *testing.T) {
 	t.Run("Conway unused V3 reference and needed V3", func(t *testing.T) {
 		refInput := newTestInput(0xe3, 0)
 		tx := &mockConwayFeeTx{
-			mockFeeTx: mockFeeTx{
-				txType: txTypeAlonzo,
-				fee:    big.NewInt(0),
-			},
+			txType:          txTypeAlonzo,
+			fee:             big.NewInt(0),
 			referenceInputs: []lcommon.TransactionInput{refInput},
 		}
 		ls := newMockLedgerState()
@@ -1965,18 +1959,14 @@ func TestConwayTreasuryDonationUsesNeededPlutusScripts(t *testing.T) {
 				input := newTestInput(0xe4, 0)
 				refInput := newTestInput(0xe5, 0)
 				tx := &mockTreasuryDonationTx{
-					mockConwayFeeTx: mockConwayFeeTx{
-						mockFeeTx: mockFeeTx{
-							txType: txTypeAlonzo,
-							fee:    big.NewInt(0),
-						},
-						inputs: []lcommon.TransactionInput{input},
-						referenceInputs: []lcommon.TransactionInput{
-							refInput,
-						},
-						outputs: []lcommon.TransactionOutput{
-							newTestOutput(1_000_000),
-						},
+					txType: txTypeAlonzo,
+					fee:    big.NewInt(0),
+					inputs: []lcommon.TransactionInput{input},
+					referenceInputs: []lcommon.TransactionInput{
+						refInput,
+					},
+					outputs: []lcommon.TransactionOutput{
+						newTestOutput(1_000_000),
 					},
 					donation: big.NewInt(1_000_000),
 				}
@@ -2038,19 +2028,15 @@ func TestConwayTreasuryDonationUsesNeededPlutusScripts(t *testing.T) {
 			)
 			input := newTestInput(0xe6, 0)
 			tx := &mockTreasuryDonationTx{
-				mockConwayFeeTx: mockConwayFeeTx{
-					mockFeeTx: mockFeeTx{
-						txType:    txTypeAlonzo,
-						fee:       big.NewInt(0),
-						witnesses: witnesses,
-					},
-					inputs: []lcommon.TransactionInput{input},
-					withdrawals: map[*lcommon.Address]*big.Int{
-						rewardAddress: big.NewInt(1_000_000),
-					},
-					outputs: []lcommon.TransactionOutput{
-						newTestOutput(1_000_000),
-					},
+				txType:    txTypeAlonzo,
+				fee:       big.NewInt(0),
+				witnesses: witnesses,
+				inputs:    []lcommon.TransactionInput{input},
+				withdrawals: map[*lcommon.Address]*big.Int{
+					rewardAddress: big.NewInt(1_000_000),
+				},
+				outputs: []lcommon.TransactionOutput{
+					newTestOutput(1_000_000),
 				},
 				donation: big.NewInt(1_000_000),
 			}
