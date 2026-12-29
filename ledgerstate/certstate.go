@@ -1608,7 +1608,7 @@ func parsePoolRegistration(
 //	2  owners (set of addr_keyhash)
 //	3  reserved: a second stake-shaped figure, unused here
 //	4  vrf_keyhash
-//	5  optional Leios key (w32 and later only)
+//	5  optional active Leios key state (w32 and later only)
 //	6  pledge (coin)
 //	7  cost (coin)
 //	8  margin (unit interval)
@@ -1773,6 +1773,9 @@ func decodeOptionalLeiosKey(data []byte) (
 	if len(data) == 0 || (len(data) == 1 && data[0] == 0xf6) {
 		return nil, nil, nil
 	}
+	if key, epoch, active, err := decodeActiveLeiosKeyState(data); active {
+		return key, epoch, err
+	}
 	fields, err := decodeRawArray(data)
 	if err != nil {
 		return nil, nil, fmt.Errorf("decoding optional Leios key: %w", err)
@@ -1797,11 +1800,49 @@ func decodeOptionalLeiosKey(data []byte) (
 			len(fields),
 		)
 	}
+	if key, epoch, active, err := decodeActiveLeiosKeyState(keyData); active {
+		if err != nil {
+			return nil, nil, err
+		}
+		if registrationEpoch != nil && *registrationEpoch != *epoch {
+			return nil, nil, errors.New(
+				"active Leios key has conflicting registration epochs",
+			)
+		}
+		return key, epoch, nil
+	}
 	var key lcommon.LeiosKey
 	if _, err := cbor.Decode(keyData, &key); err != nil {
 		return nil, nil, fmt.Errorf("decoding Leios key: %w", err)
 	}
 	return &key, registrationEpoch, nil
+}
+
+func decodeActiveLeiosKeyState(
+	data []byte,
+) (*lcommon.LeiosKey, *uint64, bool, error) {
+	fields, err := decodeRawArray(data)
+	if err != nil || len(fields) != 2 {
+		return nil, nil, false, nil
+	}
+	var publicKey []byte
+	if _, err := cbor.Decode(fields[0], &publicKey); err != nil {
+		return nil, nil, false, nil
+	}
+	var epoch uint64
+	if _, err := cbor.Decode(fields[1], &epoch); err != nil {
+		return nil, nil, false, nil
+	}
+	if len(publicKey) != lcommon.LeiosBlsPublicKeySize {
+		return nil, nil, true, fmt.Errorf(
+			"active Leios public key is %d bytes, expected %d",
+			len(publicKey), lcommon.LeiosBlsPublicKeySize,
+		)
+	}
+	// The ledger validates proof of possession when a key is registered and
+	// retains only the public key and effective epoch in active pool state.
+	key := &lcommon.LeiosKey{PublicKey: slices.Clone(publicKey)}
+	return key, &epoch, true, nil
 }
 
 // parseSnapshotPoolOwners decodes the owner set, which is a CBOR set (tag

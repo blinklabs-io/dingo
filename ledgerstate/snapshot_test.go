@@ -364,6 +364,51 @@ func TestParseW32SnapshotPoolParamsCarriesLeiosKeyIntoStakeRows(
 	require.Equal(t, possessionProof, rows[0].LeiosKeyPossessionProof)
 }
 
+func TestParseW32SnapshotPoolParamsCarriesActiveLeiosKeyState(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	poolHash := toFixed28([]byte("active snapshot pool key hash"))
+	rewardHash := toFixed28([]byte("active snapshot reward account"))
+	vrfHash := [32]byte{}
+	copy(vrfHash[:], []byte("active snapshot vrf key hash"))
+	publicKey := make([]byte, 96)
+	copy(publicKey, []byte("active snapshot Leios public key"))
+
+	for _, activeKeyValue := range []any{
+		[]any{publicKey, uint64(7)},
+		[]any{[]any{publicKey, uint64(7)}},
+		[]any{[]any{publicKey, uint64(7)}, uint64(7)},
+	} {
+		poolMap := encodeCredentialMapEntry(
+			t,
+			poolHash[:],
+			[]any{
+				uint64(42),
+				&cbor.Rat{Rat: big.NewRat(1, 1)},
+				[]any{},
+				uint64(0),
+				vrfHash[:],
+				activeKeyValue,
+				uint64(1),
+				uint64(2),
+				&cbor.Rat{Rat: big.NewRat(1, 100)},
+				uint64(1),
+				[]any{uint64(0), rewardHash[:]},
+			},
+		)
+		pools, err := parsePoolParamsMap(poolMap)
+		require.NoError(t, err)
+		pool := pools[hex.EncodeToString(poolHash[:])]
+		require.NotNil(t, pool)
+		require.Equal(t, publicKey, pool.LeiosKeyPublic)
+		require.Empty(t, pool.LeiosKeyPossessionProof)
+		require.NotNil(t, pool.LeiosKeyRegistrationEpoch)
+		require.Equal(t, uint64(7), *pool.LeiosKeyRegistrationEpoch)
+	}
+}
+
 // TestAggregatePoolStakeKeepsZeroStakePool is the
 // regression: a pool whose only delegator has zero stake at snapshot time
 // (registered and delegated, but with no lovelace behind the credential --
