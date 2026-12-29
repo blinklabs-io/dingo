@@ -21,6 +21,7 @@ import (
 	"github.com/blinklabs-io/dingo/internal/blsstate"
 	"github.com/blinklabs-io/dingo/internal/safedecode"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 )
 
 // StateOverlay holds, in order, the transactions that are pending or already
@@ -96,6 +97,16 @@ func ChangesState(tx lcommon.Transaction) bool {
 	if tx == nil || !tx.IsValid() {
 		return false
 	}
+	switch dtx := tx.(type) {
+	case dijkstra.DijkstraTransaction:
+		if !dijkstraHasOverlayEffects(&dtx.Body) {
+			return false
+		}
+	case *dijkstra.DijkstraTransaction:
+		if !dijkstraHasOverlayEffects(&dtx.Body) {
+			return false
+		}
+	}
 	bodies := []lcommon.TransactionBody{tx}
 	if leveled, ok := tx.(lcommon.LeveledTransaction); ok {
 		levels, err := leveled.LedgerEffectLevels()
@@ -115,6 +126,23 @@ func ChangesState(tx lcommon.Transaction) bool {
 		if len(body.Withdrawals()) > 0 ||
 			len(body.Certificates()) > 0 ||
 			len(body.ProposalProcedures()) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func dijkstraHasOverlayEffects(body *dijkstra.DijkstraTransactionBody) bool {
+	if len(body.TxDirectDeposits) > 0 || len(body.TxWithdrawals) > 0 ||
+		len(body.TxCertificates) > 0 || len(body.TxProposalProcedures) > 0 {
+		return true
+	}
+	for _, subTx := range body.TxSubTransactions.Items() {
+		subBody := &subTx.Body
+		if len(subBody.TxDirectDeposits) > 0 ||
+			len(subBody.TxWithdrawals) > 0 ||
+			len(subBody.TxCertificates) > 0 ||
+			len(subBody.TxProposalProcedures) > 0 {
 			return true
 		}
 	}
