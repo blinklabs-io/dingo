@@ -474,7 +474,7 @@ INSERT INTO "transaction" (hash) VALUES (?) ON CONFLICT (hash) DO NOTHING`,
 	); err != nil {
 		return err
 	}
-	ids, err := credentialDictionary.ensure(ctx, db, [][]byte{ref.Key}, 100)
+	ids, err := credentialDictionary.ensure(ctx, db, nil, [][]byte{ref.Key}, 100)
 	if err != nil {
 		return err
 	}

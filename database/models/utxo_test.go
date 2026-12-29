@@ -170,3 +170,60 @@ func TestMatchesUtxoAddressPatternsRejectsEmptyPattern(t *testing.T) {
 	require.ErrorIs(t, err, ErrEmptyUtxoAddressPattern)
 	require.False(t, match)
 }
+
+func TestUtxoLedgerToModelZeroPaymentKeyHash(t *testing.T) {
+	t.Parallel()
+	for name, paymentByte := range map[string]byte{
+		"other hash (control)": 0x81,
+		"zero hash":            0x00,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			payment := bytes.Repeat([]byte{paymentByte}, lcommon.AddressHashSize)
+			addr, err := lcommon.NewAddressFromParts(
+				lcommon.AddressTypeKeyNone,
+				lcommon.AddressNetworkMainnet,
+				payment,
+				nil,
+			)
+			require.NoError(t, err)
+			model, err := UtxoLedgerToModel(ledger.Utxo{
+				Id: shelley.MustNewShelleyTransactionInput(
+					"0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+					0,
+				),
+				Output: &shelley.ShelleyTransactionOutput{
+					OutputAddress: addr,
+					OutputAmount:  1_000_000,
+				},
+			}, 42)
+			require.NoError(t, err)
+			require.Equal(t, payment, model.PaymentKey)
+		})
+	}
+}
+
+func TestAppendUtxoAddressOrBranchZeroPaymentKeyHash(t *testing.T) {
+	t.Parallel()
+	for name, paymentByte := range map[string]byte{
+		"other hash (control)": 0x81,
+		"zero hash":            0x00,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			payment := bytes.Repeat([]byte{paymentByte}, lcommon.AddressHashSize)
+			addr, err := lcommon.NewAddressFromParts(
+				lcommon.AddressTypeKeyNone,
+				lcommon.AddressNetworkMainnet,
+				payment,
+				nil,
+			)
+			require.NoError(t, err)
+			var ors []string
+			var args []any
+			require.NoError(t, AppendUtxoAddressOrBranch(&ors, &args, addr))
+			require.Len(t, ors, 1)
+			require.Equal(t, []any{false, payment}, args)
+		})
+	}
+}

@@ -222,8 +222,10 @@ type AccountRewardDelta struct {
 }
 
 // AccountWithdrawalWitness records every valid reward-withdrawal map entry,
-// including zero-amount withdrawals. It is separate from balance deltas because
-// CIP-0163 treats the credential witness as activity even when no reward moves.
+// including zero-amount withdrawals, for CIP-0163, which treats the credential
+// witness as activity even when no reward moves. Each such entry also has an
+// AccountRewardDelta withdrawal row; the ledger elides this one while the
+// delegator-inactivity gate is off.
 type AccountWithdrawalWitness struct {
 	StakingKey    []byte
 	CredentialTag uint8

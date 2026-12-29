@@ -160,9 +160,9 @@ SELECT id FROM credential WHERE hash = ?)`, stake),
 }
 
 // TestRolledBackUtxoWriteLeavesNoDictionaryRows pins the rollback rule: ids
-// are resolved inside the writing transaction and never cached across it, so
-// a rolled back write leaves no dictionary row, and a later write of the same
-// hash creates it again.
+// are resolved inside the writing transaction and published to the id cache
+// only when it commits, so a rolled back write leaves no dictionary row and
+// no cached id, and a later write of the same hash creates it again.
 func TestRolledBackUtxoWriteLeavesNoDictionaryRows(t *testing.T) {
 	t.Parallel()
 	store := newMigratedSQLiteStore(t)

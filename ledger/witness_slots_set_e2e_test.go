@@ -76,7 +76,7 @@ func requireWitnessSlots(
 		{"payee at the kept delegation", s.Payee, s.Kept, s.Kept, true},
 		{"payee before any withdrawal", s.Payee, s.Credit, s.Kept, true},
 		{"payee at a withdrawal", s.Payee, s.Withdraw, s.Withdraw, true},
-		{"payee after a skipped zero withdrawal", s.Payee, s.ZeroSkipped, s.Withdraw, true},
+		{"payee at a skipped zero withdrawal", s.Payee, s.ZeroSkipped, s.ZeroSkipped, true},
 		{"payee at a recorded zero withdrawal", s.Payee, s.ZeroRecorded, s.ZeroRecorded, true},
 		{"c before registering", s.C, s.Register - 1, 0, false},
 		{"c at registering", s.C, s.Register, s.Register, true},

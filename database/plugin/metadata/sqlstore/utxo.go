@@ -3175,11 +3175,12 @@ const addressIDSubquery = "(SELECT id FROM address WHERE address = ?)"
 func upsertUtxoAddress(
 	ctx context.Context,
 	db queryer,
+	s *Store,
 	parameterLimit int,
 	utxoID int64,
 	address []byte,
 ) error {
-	ids, err := ensureAddresses(ctx, db, [][]byte{address}, parameterLimit)
+	ids, err := ensureAddresses(ctx, db, s, [][]byte{address}, parameterLimit)
 	if err != nil {
 		return err
 	}
@@ -3199,6 +3200,7 @@ func upsertUtxoAddress(
 func persistUtxoAddress(
 	ctx context.Context,
 	db queryer,
+	s *Store,
 	parameterLimit int,
 	utxoID int64,
 	utxo *models.Utxo,
@@ -3210,7 +3212,7 @@ func persistUtxoAddress(
 	if len(address) == 0 {
 		return nil
 	}
-	return upsertUtxoAddress(ctx, db, parameterLimit, utxoID, address)
+	return upsertUtxoAddress(ctx, db, s, parameterLimit, utxoID, address)
 }
 
 func (s *Store) persistUtxoAddress(
@@ -3223,7 +3225,7 @@ func (s *Store) persistUtxoAddress(
 		return nil
 	}
 	return persistUtxoAddress(
-		ctx, db, s.dialect.ParameterLimit(), utxoID, utxo,
+		ctx, db, s, s.dialect.ParameterLimit(), utxoID, utxo,
 	)
 }
 
@@ -3291,7 +3293,7 @@ func (s *Store) SetUtxoAddress(
 		txn,
 		func(db queryer, ctx context.Context) error {
 			return upsertUtxoAddress(
-				ctx, db, s.dialect.ParameterLimit(), int64(utxoID), address,
+				ctx, db, s, s.dialect.ParameterLimit(), int64(utxoID), address,
 			)
 		},
 	)
@@ -4018,12 +4020,12 @@ func (s *Store) resolveUtxoParams(
 		datums = append(datums, p.DatumHash)
 	}
 	credentialIDs, err := credentialDictionary.ensure(
-		ctx, db, credentials, limit,
+		ctx, db, s, credentials, limit,
 	)
 	if err != nil {
 		return err
 	}
-	datumIDs, err := datumDictionary.ensure(ctx, db, datums, limit)
+	datumIDs, err := datumDictionary.ensure(ctx, db, s, datums, limit)
 	if err != nil {
 		return err
 	}

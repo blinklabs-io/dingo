@@ -2667,11 +2667,16 @@ func TestSharedSQLStoreWithdrawalAllowsPartialBalance(t *testing.T) {
 	require.NoError(t, store.DeleteAccountRewardsAfterSlot(29, nil))
 	account = requireTransactionWriteAccount(t, store, 0, stakeKey)
 	require.Equal(t, uint64(1234), uint64(account.Reward))
+	// Only the zero withdrawal at slot 20 survives the rollback to slot 29.
 	var deltas int
+	require.NoError(t, raw.QueryRow(
+		"SELECT COUNT(*) FROM account_reward_delta WHERE amount = '0' AND added_slot = 20",
+	).Scan(&deltas))
+	require.Equal(t, 1, deltas)
 	require.NoError(t, raw.QueryRow(
 		"SELECT COUNT(*) FROM account_reward_delta",
 	).Scan(&deltas))
-	require.Zero(t, deltas)
+	require.Equal(t, 1, deltas)
 }
 
 func TestSharedSQLStoreZeroWithdrawalValidatesAccountAndBalance(t *testing.T) {
@@ -3749,4 +3754,117 @@ SELECT id, NULL FROM "transaction" WHERE hash = ?`, noBlock)
 	empty, err := store.GetTransactionBlockHashes(nil, nil)
 	require.NoError(t, err)
 	require.Empty(t, empty)
+}
+
+// An output with an all-zero payment hash may be stored with no payment key;
+// address reads for that credential must still find it next to one stored
+// with the key, and must not pick up a NULL-key row of the other script kind.
+func TestUtxoAddressReadsMatchZeroPaymentHashWithoutPaymentKey(t *testing.T) {
+	t.Parallel()
+	store, _ := newSharedSQLStore(t)
+	zero := make([]byte, lcommon.AddressHashSize)
+	addr, err := lcommon.NewAddressFromParts(
+		lcommon.AddressTypeKeyNone,
+		lcommon.AddressNetworkMainnet,
+		zero,
+		nil,
+	)
+	require.NoError(t, err)
+	for i, u := range []models.Utxo{
+		{Amount: 7},
+		{PaymentKey: zero, Amount: 5},
+		{PaymentScript: true, Amount: 1000},
+	} {
+		u.TxId = bytes.Repeat([]byte{byte(0x90 + i)}, 32)
+		require.NoError(t, store.CreateUtxo(nil, &u))
+	}
+
+	balance, err := store.GetUtxoBalanceByAddress(
+		addr,
+		models.UtxoAddressMatchPaymentCred,
+		models.AddressBalanceLimits{MaxUtxos: 10, MaxAssets: 10},
+		nil,
+	)
+	require.NoError(t, err)
+	require.Equal(t, uint64(12), balance.Lovelace)
+
+	pattern, err := models.ExactUtxoAddressPattern(addr)
+	require.NoError(t, err)
+	got, err := store.GetUtxosByAddress(
+		[]models.UtxoAddressPattern{pattern}, 10, nil,
+	)
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+
+	keyHash := false
+	got, err = store.GetUtxosByAddress(
+		[]models.UtxoAddressPattern{
+			{PaymentPart: zero, PaymentScript: &keyHash},
+		},
+		10,
+		nil,
+	)
+	require.NoError(t, err)
+	require.Len(t, got, 2, "payment credential pattern")
+}
+
+func TestSharedSQLStoreWithdrawalHistoryListsZeroAmount(t *testing.T) {
+	t.Parallel()
+	for name, amount := range map[string]uint64{
+		"positive (control)": 5,
+		"zero":               0,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			store, _ := newSharedSQLStore(t)
+			stakeKey := bytes.Repeat([]byte{0xf7}, lcommon.AddressHashSize)
+			require.NoError(t, store.CreateAccount(nil, &models.Account{
+				StakingKey: stakeKey,
+				Reward:     types.Uint64(12),
+				Active:     true,
+			}))
+			address, err := lcommon.NewAddressFromParts(
+				lcommon.AddressTypeNoneKey,
+				lcommon.AddressNetworkTestnet,
+				nil,
+				stakeKey,
+			)
+			require.NoError(t, err)
+			require.NoError(t, store.SetTransaction(
+				&mockTransaction{
+					hash:    lcommon.Blake2b256{0xf8},
+					isValid: true,
+					withdrawals: map[*lcommon.Address]*big.Int{
+						&address: new(big.Int).SetUint64(amount),
+					},
+				},
+				ocommon.Point{Slot: 40, Hash: bytes.Repeat([]byte{0xf9}, 32)},
+				0, nil, true, nil, 0,
+			))
+			rows, err := store.GetAccountWithdrawalHistoryByCredential(
+				0, stakeKey, 10, 0, "asc", nil,
+			)
+			require.NoError(t, err)
+			require.Len(t, rows, 1)
+			require.Equal(t, amount, rows[0].Amount)
+			account := requireTransactionWriteAccount(t, store, 0, stakeKey)
+			require.Equal(t, uint64(12)-amount, uint64(account.Reward))
+			// The witness write is elided above, so the journal row is the
+			// withdrawal's only witness, a zero one included.
+			witnessed, err := store.AccountLastWitnessSlots(
+				[]models.StakeCredentialRef{
+					models.NewStakeCredentialRef(0, stakeKey),
+				},
+				100,
+				nil,
+			)
+			require.NoError(t, err)
+			require.Equal(t,
+				map[string]uint64{
+					models.NewStakeCredentialRef(0, stakeKey).MapKey(): 40,
+				},
+				witnessed,
+			)
+		})
+	}
 }

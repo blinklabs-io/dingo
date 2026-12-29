@@ -1075,36 +1075,7 @@ func (s *Store) SaveRewardAccountOutputs(
 		}
 		params[index] = value
 	}
-	// PostgreSQL rejects a multi-row upsert when two input rows target the
-	// same unique key. Row-at-a-time behavior historically accepted that shape
-	// (the last row won), so collapse duplicates while retaining the latest
-	// value.
-	uniqueParams := make(
-		[]sqlitequery.SaveRewardAccountOutputParams,
-		0,
-		len(params),
-	)
-	latestIndex := make(map[rewardAccountOutputKey]int, len(params))
-	for _, value := range params {
-		key := rewardAccountOutputKey{
-			value.Epoch,
-			value.CredentialTag,
-			string(value.StakingKey),
-			string(value.PoolKeyHash),
-			value.RewardType,
-		}
-		if index, ok := latestIndex[key]; ok {
-			uniqueParams[index] = value
-			continue
-		}
-		latestIndex[key] = len(uniqueParams)
-		uniqueParams = append(uniqueParams, value)
-	}
-	// reward_account_output_credential_epoch and the partial _unfolded index
-	// lead with the credential; the full one holds every earlier epoch.
-	// Inserting in their key order walks their leaf pages once instead of
-	// seeking one random page per row.
-	slices.SortStableFunc(uniqueParams, compareRewardAccountOutputParams)
+	uniqueParams := sortRewardAccountOutputParams(params)
 	err := s.withWriteTransaction(
 		txn,
 		func(db queryer, ctx context.Context) error {
@@ -1146,6 +1117,35 @@ func (s *Store) SaveRewardAccountOutputs(
 		return fmt.Errorf("save reward account outputs: %w", err)
 	}
 	return nil
+}
+
+// sortRewardAccountOutputParams orders params for insertion and collapses
+// rows repeating a natural key to the last one, in place.
+//
+// PostgreSQL rejects a multi-row upsert when two input rows target the same
+// unique key. Row-at-a-time behavior historically accepted that shape (the
+// last row won). The sort is stable, so rows with equal keys stay in input
+// order and the last of each equal run is the latest value; one pass over
+// adjacent rows keeps it without a map of the batch.
+//
+// reward_account_output_credential_epoch and the partial _unfolded index lead
+// with the credential; the full one holds every earlier epoch. Inserting in
+// their key order walks their leaf pages once instead of seeking one random
+// page per row.
+func sortRewardAccountOutputParams(
+	params []sqlitequery.SaveRewardAccountOutputParams,
+) []sqlitequery.SaveRewardAccountOutputParams {
+	slices.SortStableFunc(params, compareRewardAccountOutputParams)
+	kept := 0
+	for i := range params {
+		if i+1 < len(params) &&
+			compareRewardAccountOutputParams(params[i], params[i+1]) == 0 {
+			continue
+		}
+		params[kept] = params[i]
+		kept++
+	}
+	return params[:kept]
 }
 
 // compareRewardAccountOutputParams orders by the key of
