@@ -1774,7 +1774,10 @@ func decodeOptionalLeiosKey(data []byte) (
 		return nil, nil, nil
 	}
 	if key, epoch, active, err := decodeActiveLeiosKeyState(data); active {
-		return key, epoch, err
+		if err != nil {
+			return nil, nil, err
+		}
+		return key, &epoch, nil
 	}
 	fields, err := decodeRawArray(data)
 	if err != nil {
@@ -1804,12 +1807,12 @@ func decodeOptionalLeiosKey(data []byte) (
 		if err != nil {
 			return nil, nil, err
 		}
-		if registrationEpoch != nil && *registrationEpoch != *epoch {
+		if registrationEpoch != nil && *registrationEpoch != epoch {
 			return nil, nil, errors.New(
 				"active Leios key has conflicting registration epochs",
 			)
 		}
-		return key, epoch, nil
+		return key, &epoch, nil
 	}
 	var key lcommon.LeiosKey
 	if _, err := cbor.Decode(keyData, &key); err != nil {
@@ -1825,14 +1828,14 @@ func decodeOptionalLeiosKey(data []byte) (
 // A tuple with the right shape but an unsupported key length is an error.
 func decodeActiveLeiosKeyState(
 	data []byte,
-) (*lcommon.LeiosKey, *uint64, bool, error) {
+) (*lcommon.LeiosKey, uint64, bool, error) {
 	publicKey, epoch, ok := splitActiveLeiosKeyState(data)
 	if !ok {
-		return nil, nil, false, nil
+		return nil, 0, false, nil
 	}
 	if len(publicKey) != lcommon.LeiosBlsCompressedPublicKeySize &&
 		len(publicKey) != lcommon.LeiosBlsUncompressedPublicKeySize {
-		return nil, nil, true, fmt.Errorf(
+		return nil, 0, true, fmt.Errorf(
 			"active Leios public key is %d bytes, expected %d or %d",
 			len(publicKey),
 			lcommon.LeiosBlsCompressedPublicKeySize,
@@ -1842,7 +1845,7 @@ func decodeActiveLeiosKeyState(
 	// The ledger validates proof of possession when a key is registered and
 	// retains only the public key and effective epoch in active pool state.
 	key := &lcommon.LeiosKey{PublicKey: slices.Clone(publicKey)}
-	return key, &epoch, true, nil
+	return key, epoch, true, nil
 }
 
 // splitActiveLeiosKeyState returns the public key bytes and epoch of an
