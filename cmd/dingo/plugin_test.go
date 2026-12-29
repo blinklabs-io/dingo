@@ -16,6 +16,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"strings"
 	"testing"
 
@@ -37,4 +38,18 @@ func TestConfirmReadsEveryAnswerFromOneReader(t *testing.T) {
 	}
 	_, err := confirm(cmd, in, false, "Proceed?")
 	require.ErrorContains(t, err, "no confirmation given")
+}
+
+func TestConfirmAbortsWhenTheCommandIsCancelled(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	cmd := &cobra.Command{}
+	cmd.SetContext(ctx)
+	cmd.SetOut(&strings.Builder{})
+	in := bufio.NewReader(strings.NewReader("y\n"))
+
+	ok, err := confirm(cmd, in, false, "Proceed?")
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, ok)
 }

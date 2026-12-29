@@ -135,7 +135,8 @@ func (m *Manager) Install(
 		return LockEntry{}, err
 	}
 	name := c.Manifest.Name
-	if err := m.Store.put(name, c.Digest, c.files); err != nil {
+	placed, err := m.Store.put(name, c.Digest, c.files)
+	if err != nil {
 		return LockEntry{}, err
 	}
 	entry := LockEntry{
@@ -149,8 +150,10 @@ func (m *Manager) Install(
 	}
 	lock.Plugins[name] = entry
 	if err := lock.Save(m.LockPath); err != nil {
+		placed.Rollback()
 		return LockEntry{}, err
 	}
+	placed.Commit()
 	if _, err := m.Store.Prune(name, c.Digest); err != nil {
 		return entry, err
 	}

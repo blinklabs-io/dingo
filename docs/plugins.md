@@ -75,9 +75,11 @@ The node resolves a plugin's executable only from the lock. At start, and in
 - the plugin is in the lock;
 - `<dir>/<name>/<digest>/` exists and holds regular files (not symlinks);
 - the executable and manifest hashes equal the lock's;
-- the files, the release directory, `<dir>/<name>/` and `<dir>` itself are not
-  writable by group or others (Unix), so no other user can swap the verified
-  executable for another.
+- the files are not writable by group or others, and every directory from the
+  release directory up to the filesystem root is owned by the current user or
+  root and is not writable by group or others unless it has the sticky bit
+  (Unix). A symlinked store directory is followed and both chains are checked.
+  No other user can then swap the verified executable for another.
 
 A refusal stops the node before the plugin runs. An unreadable or
 unrecognised lock is also an error, never an empty lock that permits nothing

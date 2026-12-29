@@ -15,6 +15,7 @@
 package pluginstore
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
@@ -147,4 +148,56 @@ func TestResolverRefusesCommandOnNamesThePluginStoreCannotPin(t *testing.T) {
 		_, _, err := r.Apply(sel)
 		require.ErrorContains(t, err, "does not pin", provider)
 	}
+}
+
+func TestCheckRefusesWritableDirectoryAboveTheStore(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has no group or other write bits")
+	}
+	h := newHarness(t)
+	entry := installDemo(t, h, "linux/amd64")
+
+	require.NoError(t, os.Chmod(h.dir, 0o777)) //nolint:gosec // the case under test
+	_, err := h.mgr.Store.Check("demo", entry)
+	require.ErrorContains(t, err, "writable")
+}
+
+func TestCheckFollowsSymlinkedStoreDirectory(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need privileges on Windows")
+	}
+	h := newHarness(t)
+	entry := installDemo(t, h, "linux/amd64")
+	link := filepath.Join(h.dir, "link")
+	require.NoError(t, os.Symlink(h.mgr.Store.Dir, link))
+
+	linked := Store{Dir: link}
+	_, err := linked.Check("demo", entry)
+	require.NoError(t, err)
+}
+
+func TestPutRollbackRestoresThePreviousRelease(t *testing.T) {
+	t.Parallel()
+	s := Store{Dir: filepath.Join(t.TempDir(), "plugins")}
+	digest := "sha256:" + string(bytes.Repeat([]byte("a"), 64))
+	_, err := s.put("demo", digest, layerFiles{binary: []byte("old"), manifest: []byte("{}")})
+	require.NoError(t, err)
+
+	p, err := s.put("demo", digest, layerFiles{binary: []byte("new"), manifest: []byte("{}")})
+	require.NoError(t, err)
+	dir, err := s.Path("demo", digest)
+	require.NoError(t, err)
+	got, err := os.ReadFile(filepath.Join(dir, BinaryName("demo")))
+	require.NoError(t, err)
+	require.Equal(t, "new", string(got))
+
+	p.Rollback()
+	got, err = os.ReadFile(filepath.Join(dir, BinaryName("demo")))
+	require.NoError(t, err)
+	require.Equal(t, "old", string(got))
+	entries, err := os.ReadDir(filepath.Dir(dir))
+	require.NoError(t, err)
+	require.Len(t, entries, 1, "no leftover backup or temporary directory")
 }

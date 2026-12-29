@@ -62,43 +62,70 @@ func (s Store) Path(name, digest string) (string, error) {
 // put writes a release into the store. The files are written to a temporary
 // directory first and moved into place, so an interrupted install never
 // leaves a directory that looks complete. An existing directory for the same
-// digest is replaced, which repairs a damaged install.
-func (s Store) put(name, digest string, files layerFiles) error {
+// digest is replaced, which repairs a damaged install. The replaced directory
+// is kept until the caller commits, so a failure after put can restore it.
+func (s Store) put(name, digest string, files layerFiles) (*placed, error) {
 	final, err := s.Path(name, digest)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	parent := filepath.Dir(final)
 	if err := os.MkdirAll(parent, 0o755); err != nil { //nolint:gosec // plugin directories are not secret
-		return fmt.Errorf("create plugin directory: %w", err)
+		return nil, fmt.Errorf("create plugin directory: %w", err)
 	}
 	tmp, err := os.MkdirTemp(parent, ".install-*")
 	if err != nil {
-		return fmt.Errorf("create install directory: %w", err)
+		return nil, fmt.Errorf("create install directory: %w", err)
 	}
 	defer os.RemoveAll(tmp)                      //nolint:errcheck // gone after the rename
 	if err := os.Chmod(tmp, 0o755); err != nil { //nolint:gosec // see above
-		return fmt.Errorf("chmod install directory: %w", err)
+		return nil, fmt.Errorf("chmod install directory: %w", err)
 	}
 	//nolint:gosec // an executable
 	if err := os.WriteFile(
 		filepath.Join(tmp, BinaryName(name)), files.binary, 0o755,
 	); err != nil {
-		return fmt.Errorf("write plugin executable: %w", err)
+		return nil, fmt.Errorf("write plugin executable: %w", err)
 	}
 	//nolint:gosec // not secret
 	if err := os.WriteFile(
 		filepath.Join(tmp, "manifest.json"), files.manifest, 0o644,
 	); err != nil {
-		return fmt.Errorf("write plugin manifest: %w", err)
+		return nil, fmt.Errorf("write plugin manifest: %w", err)
 	}
-	if err := os.RemoveAll(final); err != nil {
-		return fmt.Errorf("replace installed plugin: %w", err)
+	p := &placed{final: final}
+	if _, err := os.Lstat(final); err == nil {
+		p.backup = tmp + ".previous"
+		if err := os.Rename(final, p.backup); err != nil {
+			return nil, fmt.Errorf("replace installed plugin: %w", err)
+		}
 	}
 	if err := os.Rename(tmp, final); err != nil {
-		return fmt.Errorf("install plugin: %w", err)
+		p.Rollback()
+		return nil, fmt.Errorf("install plugin: %w", err)
 	}
-	return nil
+	return p, nil
+}
+
+// placed is a release put into the store that the lock does not yet name.
+type placed struct {
+	final  string
+	backup string
+}
+
+// Rollback removes the new release and restores the one it replaced.
+func (p *placed) Rollback() {
+	_ = os.RemoveAll(p.final)
+	if p.backup != "" {
+		_ = os.Rename(p.backup, p.final)
+	}
+}
+
+// Commit discards the replaced release.
+func (p *placed) Commit() {
+	if p.backup != "" {
+		_ = os.RemoveAll(p.backup)
+	}
 }
 
 // Prune removes every installed release of name except keep, and reports the
@@ -198,12 +225,11 @@ func (s Store) Check(name string, entry LockEntry) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// Another user who can write a parent could rename the verified
-	// directory away and put a different executable at the same path.
-	for _, d := range []string{s.Dir, filepath.Dir(dir), dir} {
-		if err := checkNotWritableByOthers(d); err != nil {
-			return "", err
-		}
+	// Another user who can write any directory above the release could
+	// rename the verified tree away and put a different executable at the
+	// same path, so the whole chain to the root is checked.
+	if err := checkDirChain(dir); err != nil {
+		return "", err
 	}
 	bin := filepath.Join(dir, BinaryName(name))
 	if err := checkFile(bin, entry.Binary); err != nil {

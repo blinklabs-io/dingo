@@ -16,6 +16,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -369,8 +370,31 @@ func confirm(
 	if yes {
 		return true, nil
 	}
+	ctx := cmd.Context()
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	fmt.Fprintf(cmd.OutOrStdout(), "%s [y/N] ", question)
-	line, err := in.ReadString('\n')
+	type answer struct {
+		line string
+		err  error
+	}
+	read := make(chan answer, 1)
+	go func() {
+		line, err := in.ReadString('\n')
+		read <- answer{line, err}
+	}()
+	var a answer
+	select {
+	case a = <-read:
+	case <-ctx.Done():
+		fmt.Fprintln(cmd.OutOrStdout())
+		return false, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	line, err := a.line, a.err
 	if err != nil && line == "" {
 		fmt.Fprintln(cmd.OutOrStdout())
 		return false, errors.New("no confirmation given; rerun with --yes to approve non-interactively")
