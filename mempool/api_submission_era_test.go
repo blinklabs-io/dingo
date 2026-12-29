@@ -306,7 +306,11 @@ func TestAPISubmissionWithLaterEraContentKeepsTheMismatch(t *testing.T) {
 			raw := eraTestTx(t, tc.ledgerEra, func(body map[uint]any) {
 				tc.change(t, body)
 			})
-			sent, err := safedecode.Transaction(conway.EraIdConway, raw)
+			// The era the API guesses is the newest the decoder reads these
+			// bytes in; Conway refuses what only Dijkstra introduced.
+			guess, err := safedecode.TransactionType(raw)
+			require.NoError(t, err)
+			sent, err := safedecode.Transaction(guess, raw)
 			require.NoError(t, err, "a later era must read these bytes")
 
 			m := newTestMempoolWithValidator(t, &eraLedger{era: tc.ledgerEra})
@@ -314,7 +318,7 @@ func TestAPISubmissionWithLaterEraContentKeepsTheMismatch(t *testing.T) {
 				func() { require.NoError(t, m.Stop(context.Background())) },
 			)
 			err = m.AddTransaction(
-				WithAPISubmission(t.Context()), conway.EraIdConway, raw,
+				WithAPISubmission(t.Context()), guess, raw,
 			)
 
 			var mismatch *gledger.EraMismatch
