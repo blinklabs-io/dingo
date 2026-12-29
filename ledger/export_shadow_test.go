@@ -311,6 +311,12 @@ type BoundaryEpochStateScenario struct {
 	// post-commit job prepares from the committed boundary, as a Conway
 	// node does.
 	DeferredBoundaryRows func(f BoundaryStakeFixture) []*models.PoolStakeSnapshot
+	// ResolvedBoundaryRows captures the fixture's boundary at its SNAP
+	// point, applies the boundary, then resolves the capture in a
+	// transaction that sees the applied boundary and returns the mark rows
+	// that boundary would tally and persist, as a Conway boundary that finds
+	// it enacts a hard fork does.
+	ResolvedBoundaryRows func(f BoundaryStakeFixture) []*models.PoolStakeSnapshot
 	// HideStoreReads makes the named LedgerDB reads fail against the
 	// metadata store from now on, and returns the count of reads that
 	// reached it and a switch for the hiding. A read the live UTxO set
@@ -1464,6 +1470,33 @@ func NewSeededBoundaryEpochStateScenarioForTest(
 			)
 			require.NoError(t, err)
 			return prepared.SPOStakeRows()
+		},
+		ResolvedBoundaryRows: func(f BoundaryStakeFixture) []*models.PoolStakeSnapshot {
+			conwayID := eras.ConwayEraDesc.Id
+			evt := event.EpochTransitionEvent{
+				PreviousEpoch: f.Boundary/2 - 1,
+				NewEpoch:      f.Boundary / 2,
+				BoundarySlot:  f.Boundary,
+				SnapshotSlot:  f.Slot,
+				IncomingEraID: &conwayID,
+			}
+			ldb := h.ls.LedgerDB()
+			txn := ldb.Begin(t.Context(), true)
+			deferred, err := h.mgr.DeferEpochBoundaryCapture(txn, evt)
+			require.NoError(t, err)
+			require.True(t, deferred)
+			txn.Release()
+			h.applyBoundary()
+			txn = ldb.Begin(t.Context(), true)
+			defer txn.Release()
+			require.NoError(t, h.mgr.ResolveEpochBoundaryCapture(
+				t.Context(), txn, evt,
+			))
+			rows, err := h.mgr.CurrentBoundarySPOStakeRows(
+				t.Context(), txn, evt, conwayID,
+			)
+			require.NoError(t, err)
+			return rows
 		},
 		HideStoreReads: func(names ...string) (func() int64, func(bool)) {
 			blind := h.blind

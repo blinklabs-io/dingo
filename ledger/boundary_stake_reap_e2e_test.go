@@ -15,8 +15,10 @@
 package ledger_test
 
 import (
+	"bytes"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/stretchr/testify/require"
 )
 
@@ -85,6 +87,36 @@ func TestDeferredBoundarySnapshotHoldsAPoolTheBoundaryReaped(t *testing.T) {
 			require.Equal(t, want.DelegatorCount, rows[0].DelegatorCount)
 		})
 	}
+}
+
+// TestResolvedBoundarySnapshotHoldsAPoolTheBoundaryReaped resolves the
+// SNAP-point capture after POOLREAP, as a Conway boundary that enacts a hard
+// fork does. Conway's SNAP precedes POOLREAP, so the mark it tallies and
+// persists holds the retiring pool's stake, as the boundary's own snapshot
+// does.
+func TestResolvedBoundarySnapshotHoldsAPoolTheBoundaryReaped(t *testing.T) {
+	t.Parallel()
+	own := newBoundaryStakeHarness(t, "set")
+	ownFixture := own.scenario.BoundaryStake(6)
+	own.scenario.ApplyBoundary()
+	want, err := own.scenario.LedgerDB().GetPoolStakeSnapshot(
+		6, "mark", ownFixture.Pool, nil,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, want, "the boundary's own snapshot holds the pool")
+
+	h := newBoundaryStakeHarness(t, "set")
+	f := h.scenario.BoundaryStake(6)
+	rows := h.scenario.ResolvedBoundaryRows(f)
+	var got *models.PoolStakeSnapshot
+	for _, row := range rows {
+		if bytes.Equal(row.PoolKeyHash, f.Pool) {
+			got = row
+		}
+	}
+	require.NotNil(t, got, "the reaped pool is in the snapshot")
+	require.Equal(t, want.TotalStake, got.TotalStake)
+	require.Equal(t, want.DelegatorCount, got.DelegatorCount)
 }
 
 // TestDijkstraBoundarySnapshotsAfterPoolReap drives the production rollover

@@ -8046,10 +8046,11 @@ func (f *hardForkRatifyFixture) rollover(
 }
 
 // A hard fork is found only after the SNAP point has registered the deferred
-// capture, so the boundary must withdraw it when it keeps the capture itself;
-// a leftover entry stops the epoch-transition fallback from writing mark[743]
-// if the boundary's own capture does not persist.
-func TestHardForkBoundaryDiscardsDeferredSnapshotCapture(t *testing.T) {
+// capture and POOLREAP has run, so a Conway boundary that keeps its mark
+// snapshot itself resolves the capture into the SNAP-point stake rather than
+// withdrawing it: the capture holds the stake of the pools POOLREAP retired,
+// which a read after POOLREAP no longer sees.
+func TestHardForkBoundaryResolvesDeferredSnapshotCapture(t *testing.T) {
 	t.Parallel()
 
 	f := newHardForkRatifyFixture(t)
@@ -8066,13 +8067,17 @@ func TestHardForkBoundaryDiscardsDeferredSnapshotCapture(t *testing.T) {
 			return nil, nil
 		},
 	)
-	var captured, discarded []uint64
+	var captured, discarded, resolved []uint64
 	f.ls.SetDeferredEpochBoundarySnapshotHooks(
 		func(_ ledgerdb.Txn, evt event.EpochTransitionEvent) (bool, error) {
 			captured = append(captured, evt.NewEpoch)
 			return true, nil
 		},
 		func(epoch uint64) { discarded = append(discarded, epoch) },
+		func(_ ledgerdb.Txn, evt event.EpochTransitionEvent) error {
+			resolved = append(resolved, evt.NewEpoch)
+			return nil
+		},
 		func(
 			ledgerdb.Txn, event.EpochTransitionEvent,
 		) (DeferredBoundarySnapshot, error) {
@@ -8084,7 +8089,8 @@ func TestHardForkBoundaryDiscardsDeferredSnapshotCapture(t *testing.T) {
 	require.Equal(t, uint64(743), enactResult.NewCurrentEpoch.EpochId)
 	require.Equal(t, []uint64{743}, captured,
 		"the SNAP point must register the capture before the hard fork is known")
-	require.Equal(t, []uint64{743}, discarded)
+	require.Equal(t, []uint64{743}, resolved)
+	require.Empty(t, discarded)
 }
 
 // TestHealEmptyLabNoncesRepairsAndRecomputes verifies that healEmptyLabNonces

@@ -10588,16 +10588,30 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 		return nil, errors.New("process governance epoch: nil output")
 	}
 	hardForkHere := majorVersionChanges(currentPParams, govOut.UpdatedPParams)
-	if hardForkHere && snapDeferred {
-		// This boundary captures its mark snapshot itself, so the SNAP-point
-		// capture registered above is not written.
-		ls.discardDeferredBoundarySnapshot(currentEpoch.EpochId + 1)
-		snapDeferred = false
-	}
 	snapshotAfterEnactment := currentEra.Id >= eras.DijkstraEraDesc.Id
 	if version, err := GetProtocolVersion(govOut.UpdatedPParams); err == nil &&
 		version.Major >= lcommon.ProtocolVersionDijkstra {
 		snapshotAfterEnactment = true
+	}
+	if hardForkHere && snapDeferred {
+		// This boundary captures its mark snapshot itself. A fork into
+		// Dijkstra reads it after enactment below, so the SNAP-point capture
+		// registered above is not used. Otherwise the mark is the stake the
+		// SNAP point saw, which POOLREAP has since changed: the capture still
+		// holds the stake of the pools it retired, so it is resolved into
+		// the SNAP-point read that RATIFY tallies and the boundary persists.
+		if snapshotAfterEnactment {
+			ls.discardDeferredBoundarySnapshot(currentEpoch.EpochId + 1)
+		} else if err := timePhase(
+			currentEpoch.EpochId+1, "snap_resolve", func() error {
+				return ls.resolveDeferredBoundarySnapshot(
+					txn, currentEpoch.EpochId, epochStartSlot, currentEra.Id,
+				)
+			},
+		); err != nil {
+			return nil, fmt.Errorf("resolve SNAP-point stake: %w", err)
+		}
+		snapDeferred = false
 	}
 	var deferredPlan *governance.RatificationPlan
 	applyRatification := func() error {
