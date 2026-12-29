@@ -879,9 +879,18 @@ reads, so it gets the larger write cache and memory map:
 
 | Setting (`plugins.storage.metadata.config.*`) | Applies to | Core default | API default |
 |---|---|---|---|
-| `writeCacheSizeMb` | the write connection's `cache_size` | 128 MiB | 256 MiB |
+| `writeCacheSizeMb` | the write connection's `cache_size` | 128 MiB | host memory / 16, from 256 MiB to 2048 MiB |
 | `readCacheSizeMb` | each read connection's `cache_size` | 32 MiB | 32 MiB |
 | `mmapSizeMb` | every connection's `mmap_size` | 256 MiB | 1024 MiB |
+
+The API write cache scales with the host because an API store's epoch-boundary
+write transactions spill into the WAL once they outgrow it. On Linux, host
+memory is the smaller of physical memory and the cgroup memory limit (v2
+`memory.max` or v1 `memory.limit_in_bytes`, including limits set on ancestor
+cgroups), bounded by what a 32-bit process can address. On other platforms, or
+when physical memory cannot be read, the API default is 256 MiB. A partial
+IndexerDB profile store, such as the `datum_index` one a core-mode node opens,
+is opened in API mode but keeps the fixed 256 MiB default.
 
 Zero or unset selects the default; a value above 1048576 is refused. They are
 set through YAML or the generic plugin environment variables, such as
