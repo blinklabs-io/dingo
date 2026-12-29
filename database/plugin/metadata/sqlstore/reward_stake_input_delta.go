@@ -112,7 +112,11 @@ func (s *Store) saveRewardStakeInputSet(
 	if err != nil {
 		return err
 	}
-	if later || !rewardStakeInputsDeltaEligible(inputs) {
+	var seen map[string]struct{}
+	if !later {
+		seen = rewardStakeInputsDeltaKeys(inputs)
+	}
+	if later || seen == nil {
 		if len(inputs) > 0 {
 			s.logger.Warn(
 				"reward stake input set written as full rows",
@@ -138,12 +142,10 @@ func (s *Store) saveRewardStakeInputSet(
 	}
 	var closeIDs []int64
 	var write []*models.RewardStakeInput
-	seen := make(map[string]struct{}, len(inputs))
 	for _, input := range inputs {
 		key := rewardStakeInputCredentialKey(
 			int64(input.CredentialTag), input.StakingKey,
 		)
-		seen[key] = struct{}{}
 		if span, ok := open[key]; ok {
 			if span.equals(input) {
 				continue
@@ -185,12 +187,14 @@ func (s *Store) saveRewardStakeInputSet(
 	return nil
 }
 
-// rewardStakeInputsDeltaEligible reports whether inputs can be held as spans:
-// a set is non-empty, shares one slot pair, which the marker records for every
-// credential, and names each credential once.
-func rewardStakeInputsDeltaEligible(inputs []*models.RewardStakeInput) bool {
+// rewardStakeInputsDeltaKeys returns the unique credentials in a non-empty set
+// sharing one slot pair that the epoch marker can record. Duplicate credentials
+// or slot pairs that cannot be stored make it return nil.
+func rewardStakeInputsDeltaKeys(
+	inputs []*models.RewardStakeInput,
+) map[string]struct{} {
 	if len(inputs) == 0 {
-		return false
+		return nil
 	}
 	seen := make(map[string]struct{}, len(inputs))
 	for _, input := range inputs {
@@ -198,17 +202,17 @@ func rewardStakeInputsDeltaEligible(inputs []*models.RewardStakeInput) bool {
 			input.BoundarySlot != inputs[0].BoundarySlot ||
 			input.CapturedSlot > math.MaxInt64 ||
 			input.BoundarySlot > math.MaxInt64 {
-			return false
+			return nil
 		}
 		key := rewardStakeInputCredentialKey(
 			int64(input.CredentialTag), input.StakingKey,
 		)
 		if _, dup := seen[key]; dup {
-			return false
+			return nil
 		}
 		seen[key] = struct{}{}
 	}
-	return true
+	return seen
 }
 
 func rewardStakeInputCredentialKey(tag int64, stakingKey []byte) string {
