@@ -284,6 +284,10 @@ func ValidateTxAlonzo(
 				datum = tmp.Datum
 			}
 			sc := script.NewScriptContextV1V2(txInfoV1Context, purpose)
+			contextData, err := sc.ToPlutusData()
+			if err != nil {
+				return fmt.Errorf("build script context: %w", err)
+			}
 			costModel, err := requiredCostModel(tmpPparams.CostModels, 0, "PlutusV1")
 			if err != nil {
 				return err
@@ -304,7 +308,7 @@ func ValidateTxAlonzo(
 			_, err = s.Evaluate(
 				datum,
 				redeemer.Data,
-				sc.ToPlutusData(),
+				contextData,
 				redeemer.ExUnits,
 				evalContext,
 			)
@@ -321,7 +325,7 @@ func ValidateTxAlonzo(
 							plutusLanguageV1,
 							[]byte(s),
 							legacyPlutusArguments(
-								datum, redeemer.Data, sc.ToPlutusData(),
+								datum, redeemer.Data, contextData,
 							),
 							redeemer.ExUnits,
 							costModel,
@@ -476,6 +480,10 @@ func EvaluateTxAlonzo(
 				datum = tmp.Datum
 			}
 			sc := script.NewScriptContextV1V2(txInfoV1Context, purpose)
+			contextData, err := sc.ToPlutusData()
+			if err != nil {
+				return 0, lcommon.ExUnits{}, nil, fmt.Errorf("build script context: %w", err)
+			}
 			costModel, err := requiredCostModel(tmpPparams.CostModels, 0, "PlutusV1")
 			if err != nil {
 				return 0, lcommon.ExUnits{}, nil, err
@@ -497,7 +505,7 @@ func EvaluateTxAlonzo(
 				evaluationContext(ls),
 				datum,
 				redeemer.Data,
-				sc.ToPlutusData(),
+				contextData,
 				remainingExUnits(tmpPparams.MaxTxExUnits, retTotalExUnits),
 				evalContext,
 			)

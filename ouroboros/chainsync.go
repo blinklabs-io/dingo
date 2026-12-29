@@ -426,10 +426,14 @@ func (o *Ouroboros) parkDeferredHeader(
 	if o.peerTipBelowLocalTip(tip) {
 		o.config.Logger.Debug(
 			"chainsync: withholding deferred header from peer behind the local tip",
-			"component", "ouroboros",
-			"slot", point.Slot,
-			"peer_tip_block_number", tip.BlockNumber,
-			"connection_id", connId.String(),
+			"component",
+			"ouroboros",
+			"slot",
+			point.Slot,
+			"peer_tip_block_number",
+			tip.BlockNumber,
+			"connection_id",
+			connId.String(),
 		)
 		return
 	}
@@ -937,7 +941,7 @@ func (o *Ouroboros) chainsyncConnectionConfigOption(
 			opts = slices.Concat(o.chainsyncClientConnOpts(), opts)
 		}
 		ouroboros.WithChainSyncConfig(
-			ochainsync.NewConfig(opts...),
+			chainsyncConfig(opts...),
 		)(c)
 	}
 }
@@ -2354,7 +2358,8 @@ func (o *Ouroboros) chainsyncCursorFarBehindLocalTip(
 	if o.chainLedger == nil {
 		return false
 	}
-	if hasBestPeer := o.config.ChainsyncHasBestPeer; hasBestPeer != nil && hasBestPeer() {
+	if hasBestPeer := o.config.ChainsyncHasBestPeer; hasBestPeer != nil &&
+		hasBestPeer() {
 		return false
 	}
 	tipBlock, k := o.chainsyncLocalTipBlock()
@@ -3892,8 +3897,10 @@ func (o *Ouroboros) dropPromotedObserverHeader(
 	}
 	o.config.Logger.Debug(
 		"chainsync: observer header dropped, connection promoted while it waited",
-		"component", "ouroboros",
-		"connection_id", ctx.ConnectionId.String(),
+		"component",
+		"ouroboros",
+		"connection_id",
+		ctx.ConnectionId.String(),
 	)
 	o.updateChainsyncMetrics(ctx.ConnectionId, tip)
 	return nil
@@ -4566,10 +4573,17 @@ func (o *Ouroboros) SubscribeChainsyncResync(ctx context.Context) {
 					// AwaitReply. Keep the ordered stream that already continues
 					// from the authoritative rollback point instead.
 					if o.chainsyncState != nil &&
-						o.chainsyncState.ClientProtocolChainContains(connId, e.Point) {
+						o.chainsyncState.ClientProtocolChainContains(
+							connId,
+							e.Point,
+						) {
 						continue
 					}
-					if o.localRollbackReintersectsInbound(ctx, connId, e.Reason) {
+					if o.localRollbackReintersectsInbound(
+						ctx,
+						connId,
+						e.Reason,
+					) {
 						continue
 					}
 					if o.chainsyncState != nil {
@@ -4842,8 +4856,10 @@ func (o *Ouroboros) reintersectChainsyncClient(
 	for err == nil && o.takeChainsyncReintersectAgain(connId, client) {
 		o.config.Logger.Debug(
 			"chainsync re-intersect absorbed a resync, re-intersecting with fresh points",
-			"connection_id", connId.String(),
-			"reason", reason,
+			"connection_id",
+			connId.String(),
+			"reason",
+			reason,
 		)
 		point, err = o.reintersectWithWatchdog(ctx, connId, client)
 	}

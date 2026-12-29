@@ -104,7 +104,7 @@ func TestChainsyncServerGouroborosClientReintersectMovesReadPointer(
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = listener.Close() })
-	serverCfg := ochainsync.NewConfig(
+	serverCfg := chainsyncConfig(
 		f.o.chainsyncServerConnOpts(context.Background(), f.limiter, false)...,
 	)
 	serverReady := make(chan *ouroboros.Connection, 1)
@@ -133,7 +133,7 @@ func TestChainsyncServerGouroborosClientReintersectMovesReadPointer(
 
 	updates := make(chan clientUpdate, 32)
 	intersected := make(chan struct{}, 2)
-	clientCfg := ochainsync.NewConfig(
+	clientCfg := chainsyncConfig(
 		ochainsync.WithPipelineLimit(1),
 		ochainsync.WithAwaitReplyFunc(func(ochainsync.CallbackContext) error {
 			parked <- struct{}{}

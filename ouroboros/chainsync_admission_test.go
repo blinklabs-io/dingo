@@ -70,7 +70,7 @@ func TestChainsyncAdmissionContextCancelledByClientStopDuringCallback(
 	waitResult := make(chan error, 1)
 	release := make(chan struct{})
 	defer close(release)
-	cfg := ochainsync.NewConfig(
+	cfg := chainsyncConfig(
 		ochainsync.WithPipelineLimit(1),
 		ochainsync.WithRollForwardRawFunc(func(
 			ctx ochainsync.CallbackContext,

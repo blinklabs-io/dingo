@@ -64,7 +64,11 @@ func TestCallbackErr(t *testing.T) {
 	shuttingDown := fmt.Errorf(
 		"GetEpochNo: %w", protocol.ErrProtocolShuttingDown,
 	)
-	got := callbackErr("determine current epoch at slot %d: %w", 42, shuttingDown)
+	got := callbackErr(
+		"determine current epoch at slot %d: %w",
+		42,
+		shuttingDown,
+	)
 	require.Error(t, got)
 	assert.False(
 		t,
@@ -202,7 +206,10 @@ func TestRunFromGenesis_EpochNoFailureDoesNotHangSession(t *testing.T) {
 
 	require.True(
 		t,
-		logs.waitFor("chainsync session ended, resuming from slot", 20*time.Second),
+		logs.waitFor(
+			"chainsync session ended, resuming from slot",
+			20*time.Second,
+		),
 		"the failed session never reached the reconnect loop; logs: %v",
 		logs.all(),
 	)
@@ -288,7 +295,10 @@ func TestRunFromGenesis_EpochNoFailureDoesNotSkipEpoch(t *testing.T) {
 
 	require.True(
 		t,
-		logs.waitFor("chainsync session ended, resuming from slot", 20*time.Second),
+		logs.waitFor(
+			"chainsync session ended, resuming from slot",
+			20*time.Second,
+		),
 		"the failed session never reached the reconnect loop; logs: %v",
 		logs.all(),
 	)
@@ -451,7 +461,10 @@ func TestRunFromGenesis_StartsValidatingAtFirstAnswerablePoint(t *testing.T) {
 		case r := <-results:
 			return r
 		case <-time.After(20 * time.Second):
-			t.Fatalf("timed out waiting for an epoch result; logs: %v", logs.all())
+			t.Fatalf(
+				"timed out waiting for an epoch result; logs: %v",
+				logs.all(),
+			)
 			return EpochResult{}
 		}
 	}
@@ -641,7 +654,9 @@ func TestIsRetryableDingoConnErr(t *testing.T) {
 // nothing redials, so stakeErr is non-nil and require.NoError below fails.
 // Confirmed by temporarily hardcoding protocolParamsAndStakeRetries's loop
 // bound to 1 attempt and re-running this test: it fails exactly this way.
-func TestRunProtocolParamsAndStake_RecoversFromMidSequenceConnDeath(t *testing.T) {
+func TestRunProtocolParamsAndStake_RecoversFromMidSequenceConnDeath(
+	t *testing.T,
+) {
 	const magic = 764824073
 	const epoch = uint64(500)
 	const dingoStake = uint64(1_000_000)
@@ -710,12 +725,22 @@ func TestRunProtocolParamsAndStake_RecoversFromMidSequenceConnDeath(t *testing.T
 	point := pcommon.NewPointOrigin()
 
 	_, ppErr, stakeMismatches, stakeErr := runProtocolParamsAndStake(
-		ctx, listener.Addr().String(), magic, point, koios, nil, "preview", epoch,
+		ctx,
+		listener.Addr().String(),
+		magic,
+		point,
+		koios,
+		nil,
+		"preview",
+		epoch,
 	)
 	require.NoError(t, ppErr,
 		"protocol params must succeed on the attempt before the kill")
-	require.NoError(t, stakeErr,
-		"runProtocolParamsAndStake must recover once the retry redials a fresh connection")
+	require.NoError(
+		t,
+		stakeErr,
+		"runProtocolParamsAndStake must recover once the retry redials a fresh connection",
+	)
 	require.Empty(t, stakeMismatches,
 		"dingo and koios report identical stake once the retry succeeds")
 }
@@ -740,7 +765,9 @@ func TestRunProtocolParamsAndStake_RecoversFromMidSequenceConnDeath(t *testing.T
 // shutting down"), even though protocol params was never actually failing.
 // Reverting to that conflated-return shape in place makes this test's
 // ppErr assertion fail.
-func TestRunProtocolParamsAndStake_ExhaustedRetriesReportsOwnErrorsSeparately(t *testing.T) {
+func TestRunProtocolParamsAndStake_ExhaustedRetriesReportsOwnErrorsSeparately(
+	t *testing.T,
+) {
 	const magic = 764824073
 	const epoch = uint64(600)
 
@@ -759,15 +786,22 @@ func TestRunProtocolParamsAndStake_ExhaustedRetriesReportsOwnErrorsSeparately(t 
 	t.Cleanup(func() { _ = listener.Close() })
 	lsq.serve(t, listener, magic)
 
-	koiosURL, _ := countingKoiosServer(t, func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/epoch_params":
-			w.WriteHeader(http.StatusOK)
-			_, _ = fmt.Fprintf(w, `[{"epoch_no":%d,"era":"Shelley"}]`, epoch)
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	})
+	koiosURL, _ := countingKoiosServer(
+		t,
+		func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/epoch_params":
+				w.WriteHeader(http.StatusOK)
+				_, _ = fmt.Fprintf(
+					w,
+					`[{"epoch_no":%d,"era":"Shelley"}]`,
+					epoch,
+				)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		},
+	)
 	koios, err := NewKoiosClient("preview", "", koiosURL, true, true)
 	require.NoError(t, err)
 
@@ -778,12 +812,25 @@ func TestRunProtocolParamsAndStake_ExhaustedRetriesReportsOwnErrorsSeparately(t 
 	point := pcommon.NewPointOrigin()
 
 	ppMismatches, ppErr, stakeMismatches, stakeErr := runProtocolParamsAndStake(
-		ctx, listener.Addr().String(), magic, point, koios, nil, "preview", epoch,
+		ctx,
+		listener.Addr().String(),
+		magic,
+		point,
+		koios,
+		nil,
+		"preview",
+		epoch,
 	)
-	require.NoError(t, ppErr,
-		"protocol params succeeded on every attempt and must not inherit the stake check's failure")
-	require.NotNil(t, ppMismatches,
-		"a genuinely successful protocol-params comparison must still return its own (possibly empty) result")
+	require.NoError(
+		t,
+		ppErr,
+		"protocol params succeeded on every attempt and must not inherit the stake check's failure",
+	)
+	require.NotNil(
+		t,
+		ppMismatches,
+		"a genuinely successful protocol-params comparison must still return its own (possibly empty) result",
+	)
 	require.Error(t, stakeErr,
 		"stake distribution never recovered and must report its own real error")
 	require.Nil(t, stakeMismatches)
@@ -812,13 +859,16 @@ func TestResolveStartPoint(t *testing.T) {
 		assert.NotEqual(t, pcommon.NewPointOrigin(), got)
 	})
 
-	t.Run("invalid hash is rejected immediately, not left to fail later", func(t *testing.T) {
-		_, err := resolveStartPoint(&Tip{
-			Slot: 100,
-			Hash: "not-hex",
-		})
-		require.Error(t, err)
-	})
+	t.Run(
+		"invalid hash is rejected immediately, not left to fail later",
+		func(t *testing.T) {
+			_, err := resolveStartPoint(&Tip{
+				Slot: 100,
+				Hash: "not-hex",
+			})
+			require.Error(t, err)
+		},
+	)
 }
 
 // TestUTxOVerdict pins the fix for a Koios outage during tx_info
@@ -873,14 +923,21 @@ func TestNextSessionRetryDelay(t *testing.T) {
 			"the following attempt should back off further")
 	})
 
-	t.Run("repeated failure without progress grows toward the cap", func(t *testing.T) {
-		delay := base
-		for range 10 {
-			_, delay = nextSessionRetryDelay(delay, false, base, max)
-		}
-		assert.Equal(t, max, delay,
-			"backoff must not exceed maxDelay however many times it doubles")
-	})
+	t.Run(
+		"repeated failure without progress grows toward the cap",
+		func(t *testing.T) {
+			delay := base
+			for range 10 {
+				_, delay = nextSessionRetryDelay(delay, false, base, max)
+			}
+			assert.Equal(
+				t,
+				max,
+				delay,
+				"backoff must not exceed maxDelay however many times it doubles",
+			)
+		},
+	)
 
 	t.Run("progress resets the backoff to base", func(t *testing.T) {
 		// A session that ran for a while (grown delay from prior failures)
@@ -1430,7 +1487,10 @@ func (s *genesisFakeServer) lsqConfig() localstatequery.Config {
 			) (any, error) {
 				block, ok := q.Query.(*localstatequery.BlockQuery)
 				if !ok {
-					return nil, fmt.Errorf("unexpected top-level query %T", q.Query)
+					return nil, fmt.Errorf(
+						"unexpected top-level query %T",
+						q.Query,
+					)
 				}
 				switch inner := block.Query.(type) {
 				case *localstatequery.HardForkQuery:
@@ -1543,7 +1603,11 @@ func (s *genesisFakeServer) lsqConfig() localstatequery.Config {
 // and LocalStateQuery (the many short-lived Acquire-query-Release
 // connections RunFromGenesis dials via Dial) on every accepted connection,
 // exactly like a real Dingo node does.
-func (s *genesisFakeServer) serve(t *testing.T, listener net.Listener, magic uint32) {
+func (s *genesisFakeServer) serve(
+	t *testing.T,
+	listener net.Listener,
+	magic uint32,
+) {
 	t.Helper()
 	go func() {
 		for {
@@ -1564,7 +1628,7 @@ func (s *genesisFakeServer) serve(t *testing.T, listener net.Listener, magic uin
 					ouroboros.WithNetworkMagic(magic),
 					ouroboros.WithNodeToNode(false),
 					ouroboros.WithMuxerSegmentReadTimeout(0),
-					ouroboros.WithChainSyncConfig(chainsync.NewConfig(
+					ouroboros.WithChainSyncConfig(mustChainSyncConfig(t,
 						chainsync.WithFindIntersectFunc(s.findIntersect),
 						chainsync.WithRequestNextFunc(s.requestNext),
 					)),
@@ -2018,7 +2082,11 @@ func TestRunFromGenesis_UTxOComparisonRetriesConnectionFailure(t *testing.T) {
 	assert.NoError(t, report2.UTxOErr, "a dropped Acquire must be retried")
 	assert.Equal(t, 4, utxoWholeCalls())
 	server.mu.Lock()
-	assert.Zero(t, server.acquireFailuresArmed, "the armed Acquire failure must have fired")
+	assert.Zero(
+		t,
+		server.acquireFailuresArmed,
+		"the armed Acquire failure must have fired",
+	)
 	server.mu.Unlock()
 
 	server.allowStep(t)
@@ -2142,7 +2210,10 @@ func TestRunFromGenesis_ResumeKeepsUTxOComparison(t *testing.T) {
 	server.allowStep(t)
 	require.True(
 		t,
-		logs.waitFor("chainsync session ended, resuming from slot", 20*time.Second),
+		logs.waitFor(
+			"chainsync session ended, resuming from slot",
+			20*time.Second,
+		),
 		"the failed session never reached the reconnect loop; logs: %v",
 		logs.all(),
 	)
@@ -2202,7 +2273,9 @@ func TestRunFromGenesis_ResumeKeepsUTxOComparison(t *testing.T) {
 // fetch /tx_info for every transaction from genesis. No GetUTxOWhole is
 // issued, no /tx_info is requested, and each epoch reports UTxOSkipped rather
 // than a missing baseline.
-func TestRunFromGenesis_SkipUTxOCapturesNoBaselineAndFetchesNoTxInfo(t *testing.T) {
+func TestRunFromGenesis_SkipUTxOCapturesNoBaselineAndFetchesNoTxInfo(
+	t *testing.T,
+) {
 	t.Parallel()
 	const magic = 42
 	const blockCount = 3
@@ -2265,7 +2338,11 @@ func TestRunFromGenesis_SkipUTxOCapturesNoBaselineAndFetchesNoTxInfo(t *testing.
 	server.mu.Lock()
 	utxoWholeCalls := server.utxoWholeCalls
 	server.mu.Unlock()
-	assert.Zero(t, utxoWholeCalls, "no baseline or comparison may query the UTxO set")
+	assert.Zero(
+		t,
+		utxoWholeCalls,
+		"no baseline or comparison may query the UTxO set",
+	)
 	assert.Zero(t, txInfoRequests.Load(), "no /tx_info may be fetched")
 	for _, line := range logs.all() {
 		assert.NotContains(t, line, "baseline")
@@ -2346,7 +2423,10 @@ func TestRunFromGenesis_ReconnectsAfterDingoClosesConnection(t *testing.T) {
 				err, logs.all(),
 			)
 		case <-time.After(30 * time.Second):
-			t.Fatalf("timed out waiting for an epoch result; logs: %v", logs.all())
+			t.Fatalf(
+				"timed out waiting for an epoch result; logs: %v",
+				logs.all(),
+			)
 		}
 		return EpochResult{}
 	}
@@ -2362,8 +2442,12 @@ func TestRunFromGenesis_ReconnectsAfterDingoClosesConnection(t *testing.T) {
 	assert.GreaterOrEqual(t, sessions, 2)
 	assert.True(
 		t,
-		logs.waitFor("chainsync session ended, resuming from slot", time.Second),
-		"logs: %v", logs.all(),
+		logs.waitFor(
+			"chainsync session ended, resuming from slot",
+			time.Second,
+		),
+		"logs: %v",
+		logs.all(),
 	)
 
 	select {
@@ -2477,7 +2561,9 @@ func runUntilEpoch3(
 // connection has no query timeout, so the run stayed up with no reconnect
 // and no further epoch. Ending the session must close the lookup's
 // connection.
-func TestRunFromGenesis_ReconnectsWhenSessionEndsDuringEpochLookup(t *testing.T) {
+func TestRunFromGenesis_ReconnectsWhenSessionEndsDuringEpochLookup(
+	t *testing.T,
+) {
 	t.Parallel()
 	const magic = 42
 	server, addr, closeAt := newEpochLookupStallServer(t, magic)
@@ -2613,7 +2699,11 @@ func runWithStalledEpochCheck(
 	server.mu.Lock()
 	sessions = server.sessions
 	assert.Nil(t, server.stallUtxoWholeAtSlot, "the UTxO stall must have fired")
-	assert.Nil(t, server.stallPoolDistrAtSlot, "the stake stall must have fired")
+	assert.Nil(
+		t,
+		server.stallPoolDistrAtSlot,
+		"the stake stall must have fired",
+	)
 	server.mu.Unlock()
 	return results, sessions, logc.all()
 }
@@ -2648,7 +2738,11 @@ func assertEpochChecksInterruptedAndRerun(
 	assert.Empty(t, epoch2.UTxOMissing)
 	assert.Empty(t, epoch2.UTxOExtra)
 	assert.Empty(t, epoch2.UTxODiffers)
-	assert.Equal(t, epoch3.ProtocolParamsErr == nil, epoch2.ProtocolParamsErr == nil)
+	assert.Equal(
+		t,
+		epoch3.ProtocolParamsErr == nil,
+		epoch2.ProtocolParamsErr == nil,
+	)
 	assert.Equal(t, epoch3.StakeErr == nil, epoch2.StakeErr == nil)
 	assert.Equal(t, epoch3.UTxOAttempted, epoch2.UTxOAttempted)
 	assert.NoError(t, epoch3.UTxOErr)
@@ -2988,7 +3082,10 @@ func TestRunFromGenesis_AllegraCrossingReturnsRedeemUTxOs(t *testing.T) {
 		}
 	}
 	redeemRef := localstatequery.UtxoId{Hash: lcommon.Blake2b256{0xaa}}
-	ordinaryRef := localstatequery.UtxoId{Hash: lcommon.Blake2b256{0xbb}, Idx: 1}
+	ordinaryRef := localstatequery.UtxoId{
+		Hash: lcommon.Blake2b256{0xbb},
+		Idx:  1,
+	}
 	server.utxoWholeBySlot = map[uint64]map[localstatequery.UtxoId]ledger.BabbageTransactionOutput{
 		chain.Points[0].Slot: {
 			redeemRef:   output(redeemAddr(0x01), 1_000_000),
@@ -3101,8 +3198,11 @@ func TestAllegraCrossingCountsAgainAfterRollbackBeforeHardFork(t *testing.T) {
 		"a rollback to the first Allegra block keeps the crossing applied")
 
 	c.rollback(100)
-	assert.True(t, c.crosses(allegra.EraIdAllegra),
-		"a rollback before the hard fork must make the next Allegra block cross again")
+	assert.True(
+		t,
+		c.crosses(allegra.EraIdAllegra),
+		"a rollback before the hard fork must make the next Allegra block cross again",
+	)
 	c.forward(allegra.EraIdAllegra, 121)
 	assert.False(t, c.crosses(allegra.EraIdAllegra))
 }

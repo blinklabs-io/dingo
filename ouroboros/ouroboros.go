@@ -30,6 +30,7 @@ import (
 	"github.com/blinklabs-io/dingo/chainsync"
 	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/event"
+	"github.com/blinklabs-io/dingo/internal/ntnprofile"
 	"github.com/blinklabs-io/dingo/internal/ratewindow"
 	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/mempool"
@@ -115,6 +116,24 @@ func blockfetchConfig(
 	cfg, err := oblockfetch.NewConfig(opts...)
 	if err != nil {
 		panic(fmt.Sprintf("invalid blockfetch config: %v", err))
+	}
+	return cfg
+}
+
+func chainsyncConfig(opts ...ochainsync.ChainSyncOptionFunc) ochainsync.Config {
+	cfg, err := ochainsync.NewConfig(opts...)
+	if err != nil {
+		panic(fmt.Sprintf("invalid chainsync config: %v", err))
+	}
+	return cfg
+}
+
+func leiosvotesConfig(
+	opts ...oleiosvotes.LeiosVotesOptionFunc,
+) oleiosvotes.Config {
+	cfg, err := oleiosvotes.NewConfig(opts...)
+	if err != nil {
+		panic(fmt.Sprintf("invalid leiosvotes config: %v", err))
 	}
 	return cfg
 }
@@ -596,6 +615,9 @@ type OuroborosConfig struct {
 	EventBus        *event.EventBus
 	ConnManager     *connmanager.ConnectionManager
 	IntersectPoints []ocommon.Point
+	// LegacyNodeToNodeV16 starts with the historical five-field proposal for a
+	// chain whose exact genesis identity selected that compatibility profile.
+	LegacyNodeToNodeV16 bool
 	// NetworkMagic is the Cardano network identity used by node-to-client
 	// connections. NodeToNodeNetworkMagic may separate a consensus network
 	// while preserving the standard local-client contract.
@@ -1048,9 +1070,11 @@ func newOuroboros(cfg OuroborosConfig) *Ouroboros {
 		leiosServeWaiters: make(
 			map[ouroboros.ConnectionId][]leiosServeWaiter,
 		),
-		leiosEBLog:                newLeiosForgedEBLog(),
-		leiosAnnouncements:        make(map[string]leiosAnnouncement),
-		leiosAnnouncementInFlight: make(map[string]*leiosAnnouncementValidation),
+		leiosEBLog:         newLeiosForgedEBLog(),
+		leiosAnnouncements: make(map[string]leiosAnnouncement),
+		leiosAnnouncementInFlight: make(
+			map[string]*leiosAnnouncementValidation,
+		),
 		leiosInvalidAnnouncements: ratewindow.NewFixedWindow(
 			leiosInvalidAnnouncementWindow,
 			0,
@@ -1280,6 +1304,25 @@ func isTrustedNtCListener(l connmanager.ListenerConfig) bool {
 	return addr.IP.IsLoopback()
 }
 
+func (o *Ouroboros) nodeToNodeProfile() ntnprofile.NodeToNodeProfile {
+	return ntnprofile.NodeToNodeProfile{
+		NetworkMagic: o.nodeToNodeNetworkMagic(),
+		FullDuplex:   true,
+		PeerSharing:  o.config.PeerSharing,
+		LegacyV16:    o.config.LegacyNodeToNodeV16,
+	}
+}
+
+func (o *Ouroboros) legacyNodeToNodeV16Option() ouroboros.ConnectionOptionFunc {
+	return o.nodeToNodeProfile().Option()
+}
+
+func (o *Ouroboros) OutboundConnRetryOpts(
+	err error,
+) []ouroboros.ConnectionOptionFunc {
+	return o.nodeToNodeProfile().RetryOptions(err)
+}
+
 func (o *Ouroboros) ConfigureListeners(
 	ctx context.Context,
 	listeners []connmanager.ListenerConfig,
@@ -1392,6 +1435,9 @@ func (o *Ouroboros) ConfigureListeners(
 					),
 				),
 			)
+			if o.config.LegacyNodeToNodeV16 {
+				l.ConnectionOpts = append(l.ConnectionOpts, o.legacyNodeToNodeV16Option())
+			}
 			if o.config.EnableLeios {
 				l.ConnectionOpts = append(
 					l.ConnectionOpts,
@@ -1412,7 +1458,7 @@ func (o *Ouroboros) ConfigureListeners(
 						),
 					),
 					ouroboros.WithLeiosVotesConfig(
-						oleiosvotes.NewConfig(
+						leiosvotesConfig(
 							slices.Concat(
 								o.leiosvotesClientConnOpts(),
 								o.leiosvotesServerConnOpts(),
@@ -1460,6 +1506,9 @@ func (o *Ouroboros) OutboundConnOpts(
 			),
 		),
 	}
+	if o.config.LegacyNodeToNodeV16 {
+		opts = append(opts, o.legacyNodeToNodeV16Option())
+	}
 	if o.config.EnableLeios {
 		opts = append(
 			opts,
@@ -1480,7 +1529,7 @@ func (o *Ouroboros) OutboundConnOpts(
 				),
 			),
 			ouroboros.WithLeiosVotesConfig(
-				oleiosvotes.NewConfig(
+				leiosvotesConfig(
 					slices.Concat(
 						o.leiosvotesClientConnOpts(),
 						o.leiosvotesServerConnOpts(),

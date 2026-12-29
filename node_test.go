@@ -37,8 +37,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/blinklabs-io/dingo/internal/test/livesettest"
-
 	"github.com/blinklabs-io/bursa"
 	"github.com/blinklabs-io/dingo/api/blockfrost"
 	"github.com/blinklabs-io/dingo/api/mcp"
@@ -57,6 +55,7 @@ import (
 	internalconfig "github.com/blinklabs-io/dingo/internal/config"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	testfixtures "github.com/blinklabs-io/dingo/internal/test/fixtures"
+	"github.com/blinklabs-io/dingo/internal/test/livesettest"
 	"github.com/blinklabs-io/dingo/internal/test/pluginfixture"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/kesagent"
@@ -1479,7 +1478,8 @@ func newHandleConnManagerClosedOwnerConnPair(
 		options := append([]ouroboros.ConnectionOptionFunc{
 			ouroboros.WithConnection(localWire),
 		}, listener.ConnectionOpts...)
-		conn, err := ouroboros.NewConnection(append(options, clientOptions...)...)
+		conn, err := ouroboros.NewConnection(
+			append(options, clientOptions...)...)
 		localResult <- result{conn: conn, err: err}
 	}()
 	go func() {
@@ -1664,11 +1664,17 @@ func testHandleConnManagerClosedReleasesLeiosServeWaiters(
 			Type: uint(block.Type()), Cbor: block.Cbor(),
 		}, nil))
 		point := ocommon.NewPoint(block.SlotNumber(), block.Hash().Bytes())
-		require.NoError(t, set.ApplyUtxoChanges(&point, []ledger.UtxoEvent{{Point: point}}))
+		require.NoError(
+			t,
+			set.ApplyUtxoChanges(&point, []ledger.UtxoEvent{{Point: point}}),
+		)
 	}
 	certifier := fixture.Certifier
 	require.NoError(t, db.SetTip(ochainsync.Tip{
-		Point:       ocommon.NewPoint(certifier.SlotNumber(), certifier.Hash().Bytes()),
+		Point: ocommon.NewPoint(
+			certifier.SlotNumber(),
+			certifier.Hash().Bytes(),
+		),
 		BlockNumber: certifier.BlockNumber(),
 	}, nil))
 	chainManager, err := chain.NewManager(t.Context(), db, nil)
@@ -1709,8 +1715,12 @@ func testHandleConnManagerClosedReleasesLeiosServeWaiters(
 		LeiosAnnouncementLedger: ledgerState,
 		NetworkMagic:            ouroboros_mock.MockNetworkMagic,
 		Mempool:                 harnessMempool,
-		ChainsyncState:          chainsync.NewStateWithConfig(bus, ledgerState, chainsync.DefaultConfig()),
-		ConnManager:             connManager,
+		ChainsyncState: chainsync.NewStateWithConfig(
+			bus,
+			ledgerState,
+			chainsync.DefaultConfig(),
+		),
+		ConnManager: connManager,
 		PeerGov: peergov.NewPeerGovernor(peergov.PeerGovernorConfig{
 			Logger:      logger,
 			EventBus:    bus,
@@ -1722,10 +1732,13 @@ func testHandleConnManagerClosedReleasesLeiosServeWaiters(
 
 	t.Cleanup(func() { require.NoError(t, o.Close()) })
 	server, client := newHandleConnManagerClosedOwnerConnPair(
-		t, o, ouroboros.WithChainSyncConfig(ochainsync.NewConfig(
-			ochainsync.WithRollBackwardFunc(func(ochainsync.CallbackContext, ocommon.Point, ochainsync.Tip) error {
-				return nil
-			}),
+		t, o, ouroboros.WithChainSyncConfig(mustChainSyncConfig(
+			t,
+			ochainsync.WithRollBackwardFunc(
+				func(ochainsync.CallbackContext, ocommon.Point, ochainsync.Tip) error {
+					return nil
+				},
+			),
 		)),
 	)
 	require.True(t, connManager.AddConnection(server, isNtC, "127.0.0.1:3002"))
@@ -1787,8 +1800,14 @@ func TestHandleConnManagerClosedOwner_NtC_ReleasesLocalStateQueryAcquiredPoint(
 		Type: 1, Cbor: []byte{0x80},
 	}, nil))
 	set := livesettest.OpenLedgerDB(t, db)
-	require.NoError(t, set.ApplyUtxoChanges(&point, []ledger.UtxoEvent{{Point: point}}))
-	require.NoError(t, db.SetTip(ochainsync.Tip{Point: point, BlockNumber: 1}, nil))
+	require.NoError(
+		t,
+		set.ApplyUtxoChanges(&point, []ledger.UtxoEvent{{Point: point}}),
+	)
+	require.NoError(
+		t,
+		db.SetTip(ochainsync.Tip{Point: point, BlockNumber: 1}, nil),
+	)
 	chainManager, err := chain.NewManager(context.Background(), db, nil)
 	require.NoError(t, err)
 	ledgerState, err := ledger.NewLedgerState(ledger.LedgerStateConfig{
@@ -1814,14 +1833,18 @@ func TestHandleConnManagerClosedOwner_NtC_ReleasesLocalStateQueryAcquiredPoint(
 	)
 	pinned := &acquiredPointTrackingLedger{ProtocolLedger: ledgerState}
 	o, err := ouroborosPkg.NewOuroboros(ouroborosPkg.OuroborosConfig{
-		Logger:         logger,
-		EventBus:       bus,
-		LedgerState:    pinned,
-		NetworkMagic:   ouroboros_mock.MockNetworkMagic,
-		ChainLedger:    newSDKLedgerRole(ledgerState),
-		Mempool:        harnessMempool,
-		ChainsyncState: chainsync.NewStateWithConfig(bus, ledgerState, chainsync.DefaultConfig()),
-		ConnManager:    connManager,
+		Logger:       logger,
+		EventBus:     bus,
+		LedgerState:  pinned,
+		NetworkMagic: ouroboros_mock.MockNetworkMagic,
+		ChainLedger:  newSDKLedgerRole(ledgerState),
+		Mempool:      harnessMempool,
+		ChainsyncState: chainsync.NewStateWithConfig(
+			bus,
+			ledgerState,
+			chainsync.DefaultConfig(),
+		),
+		ConnManager: connManager,
 		PeerGov: peergov.NewPeerGovernor(peergov.PeerGovernorConfig{
 			Logger:      logger,
 			EventBus:    bus,
@@ -1836,7 +1859,12 @@ func TestHandleConnManagerClosedOwner_NtC_ReleasesLocalStateQueryAcquiredPoint(
 	query := client.LocalStateQuery().Client
 	require.NotNil(t, query)
 	require.NoError(t, query.Acquire(&point))
-	require.EqualValues(t, 1, pinned.pins.Load(), "Acquire pins the ledger point")
+	require.EqualValues(
+		t,
+		1,
+		pinned.pins.Load(),
+		"Acquire pins the ledger point",
+	)
 
 	n.handleConnManagerClosedOwner(server, true, nil)
 
@@ -4432,7 +4460,10 @@ func TestNodeRequiredSubscriptionsKeepPublishersBlocked(t *testing.T) {
 			n.subscribeRequiredEvent(testCase.eventType, func(event.Event) {
 				logger.Warn("blocked test subscriber")
 			})
-			bus.Publish(testCase.eventType, event.NewEvent(testCase.eventType, nil))
+			bus.Publish(
+				testCase.eventType,
+				event.NewEvent(testCase.eventType, nil),
+			)
 			testutil.RequireReceive(
 				t,
 				testCase.logger.entered,
@@ -4474,7 +4505,9 @@ func TestNodeRequiredSubscriptionsKeepPublishersBlocked(t *testing.T) {
 		}()
 		select {
 		case <-allPublished:
-			t.Fatal("a required subscriber detached while its handler was stalled")
+			t.Fatal(
+				"a required subscriber detached while its handler was stalled",
+			)
 		case <-time.After(event.RemoteDeliverTimeout + 250*time.Millisecond):
 		}
 
@@ -4484,7 +4517,9 @@ func TestNodeRequiredSubscriptionsKeepPublishersBlocked(t *testing.T) {
 		select {
 		case <-allPublished:
 		case <-time.After(5 * time.Second):
-			t.Fatal("publishers did not resume after required subscribers drained")
+			t.Fatal(
+				"publishers did not resume after required subscribers drained",
+			)
 		}
 		for _, testCase := range cases {
 			require.Eventually(t, func() bool {
@@ -4505,10 +4540,12 @@ func TestNodeRequiredChainSelectorSubscriberRecoversAfterSaturation(
 			release: make(chan struct{}),
 		}
 		defer loggerHandler.unblock()
-		cs := chainselection.NewChainSelector(chainselection.ChainSelectorConfig{
-			Logger:        slog.New(loggerHandler),
-			SecurityParam: 1,
-		})
+		cs := chainselection.NewChainSelector(
+			chainselection.ChainSelectorConfig{
+				Logger:        slog.New(loggerHandler),
+				SecurityParam: 1,
+			},
+		)
 		referenceConn := newNodeTestConnId(5101)
 		cs.UpdatePeerTip(referenceConn, ochainsync.Tip{
 			Point:       ocommon.NewPoint(10, []byte("reference")),
@@ -4547,7 +4584,10 @@ func TestNodeRequiredChainSelectorSubscriberRecoversAfterSaturation(
 			for i := range event.DefaultSubscriberBuffer + 2 {
 				bus.Publish(
 					chainselection.PeerTipUpdateEventType,
-					event.NewEvent(chainselection.PeerTipUpdateEventType, stalled),
+					event.NewEvent(
+						chainselection.PeerTipUpdateEventType,
+						stalled,
+					),
 				)
 				if i == event.DefaultSubscriberBuffer-1 {
 					close(queueFilled)
@@ -4654,10 +4694,15 @@ func TestNodeChainForkDiagnosticSubscriberDetachesAfterSaturation(
 		// Detachment preserves events accepted before the timeout, so wait for that
 		// backlog to drain before checking that later publications have no observer.
 		acceptedCallbacks := int32(event.DefaultSubscriberBuffer + 1)
-		require.Eventually(t, func() bool {
-			return loggerHandler.calls.Load() == acceptedCallbacks
-		}, time.Second, 5*time.Millisecond,
-			"accepted diagnostic events should drain after the callback returns")
+		require.Eventually(
+			t,
+			func() bool {
+				return loggerHandler.calls.Load() == acceptedCallbacks
+			},
+			time.Second,
+			5*time.Millisecond,
+			"accepted diagnostic events should drain after the callback returns",
+		)
 		bus.Publish(forkEvent, fork)
 		require.Never(t, func() bool {
 			return loggerHandler.calls.Load() > acceptedCallbacks
@@ -5159,4 +5204,14 @@ func TestHandleChainSelectedNoneEventDropsHeldSwitchForOtherPeer(t *testing.T) {
 	state.UpdateClientTipWithoutDedup(held, tip.Point, tip)
 
 	require.Nil(t, state.GetClientConnId())
+}
+
+func mustChainSyncConfig(
+	t *testing.T,
+	options ...ochainsync.ChainSyncOptionFunc,
+) ochainsync.Config {
+	t.Helper()
+	config, err := ochainsync.NewConfig(options...)
+	require.NoError(t, err)
+	return config
 }

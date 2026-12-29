@@ -62,6 +62,8 @@ func TestDijkstraPoolBlsProofDomainCanonicalIdentity(t *testing.T) {
 				tc.legacy,
 				DijkstraLegacyPraosHeader(c, tc.network, tc.magic),
 			)
+			require.Equal(t, tc.legacy,
+				DijkstraLegacyNodeToNodeV16(c, tc.network, tc.magic))
 			want := lcommon.DijkstraBlsProofDomainPop
 			wantKeyEncoding := lcommon.DijkstraBlsKeyEncodingUncompressed
 			wantHeaderHash := lcommon.DijkstraHeaderHashBodyAndSignature

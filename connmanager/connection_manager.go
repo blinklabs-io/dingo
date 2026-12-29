@@ -170,7 +170,11 @@ type ConnectionManagerConfig struct {
 	// take every dependency in its constructor.
 	ListenersProvider        func() []ListenerConfig
 	OutboundConnOptsProvider func() []ouroboros.ConnectionOptionFunc
-	OutboundSourcePort       uint
+	// OutboundConnRetryOpts supplies one alternative handshake option set.
+	// The first failed socket is closed before retrying; registration still
+	// precedes all mini-protocol callbacks.
+	OutboundConnRetryOpts func(error) []ouroboros.ConnectionOptionFunc
+	OutboundSourcePort    uint
 	// OutboundDialer overrides TCP dialing for controlled tests.
 	OutboundDialer  func(context.Context, string) (net.Conn, error)
 	MaxInboundConns int // 0 means use DefaultMaxInboundConnections
@@ -537,7 +541,12 @@ func (c *ConnectionManager) updateConnectionMetricsLocked(
 		if duplex {
 			c.fullDuplexCount++
 		}
-		c.updatePeerConnectivityLocked(info.peerAddr, info.isInbound, duplex, true)
+		c.updatePeerConnectivityLocked(
+			info.peerAddr,
+			info.isInbound,
+			duplex,
+			true,
+		)
 	} else {
 		if info.isInbound {
 			c.inboundCount--
@@ -574,7 +583,12 @@ func (c *ConnectionManager) rebuildConnectionMetricsLocked() {
 		if duplex {
 			c.fullDuplexCount++
 		}
-		c.updatePeerConnectivityLocked(info.peerAddr, info.isInbound, duplex, true)
+		c.updatePeerConnectivityLocked(
+			info.peerAddr,
+			info.isInbound,
+			duplex,
+			true,
+		)
 	}
 	c.trackedConnCount = len(c.connections)
 }

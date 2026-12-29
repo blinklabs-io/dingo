@@ -22,7 +22,6 @@ import (
 	"github.com/blinklabs-io/dingo/connmanager"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	ouroboros "github.com/blinklabs-io/gouroboros"
-	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	csmock "github.com/blinklabs-io/ouroboros-mock/chainsync"
 	"github.com/stretchr/testify/require"
@@ -43,7 +42,7 @@ func TestHandleConnManagerClosedOwnerRefusesLateRegistration(t *testing.T) {
 		},
 	})
 	t.Cleanup(func() { require.NoError(t, cm.Stop(context.Background())) })
-	cfg := ochainsync.NewConfig()
+	cfg := mustChainSyncConfig(t)
 	h, err := csmock.New(csmock.Config{Mode: csmock.ModeNtC, ChainSync: cfg})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = h.Close() })

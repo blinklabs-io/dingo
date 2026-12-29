@@ -140,7 +140,10 @@ func currentEpochNo(
 		return 0, fmt.Errorf("GetEpochNo: %w", err)
 	}
 	if epochNo < 0 {
-		return 0, fmt.Errorf("GetEpochNo: node reported a negative epoch %d", epochNo)
+		return 0, fmt.Errorf(
+			"GetEpochNo: node reported a negative epoch %d",
+			epochNo,
+		)
 	}
 	_ = lsq.Client.Release() //nolint:errcheck
 	return uint64(epochNo), nil
@@ -222,7 +225,9 @@ var errDingoClosedConnection = errors.New(
 // acquireWithRetry's attempts.
 const epochLookupTimeout = 5 * time.Minute
 
-var errEpochLookupTimedOut = errors.New("no answer from Dingo to the epoch lookup")
+var errEpochLookupTimedOut = errors.New(
+	"no answer from Dingo to the epoch lookup",
+)
 
 // errEpochChecksInterrupted ends a chainsync session whose roll-forward
 // callback was running an epoch's checks when the session ended. The epoch is
@@ -311,7 +316,14 @@ func runProtocolParamsAndStake(
 		// attempting CheckStakeDistribution even when CheckProtocolParams
 		// errored (e.g. a non-connection era-resolution failure leaves the
 		// connection itself perfectly usable for the stake query).
-		ppMismatches, ppErr = CheckProtocolParams(ctx, lsq.Client, koios, cache, network, epoch)
+		ppMismatches, ppErr = CheckProtocolParams(
+			ctx,
+			lsq.Client,
+			koios,
+			cache,
+			network,
+			epoch,
+		)
 		stakeMismatches, stakeErr = CheckStakeDistribution(
 			ctx, lsq.Client, koios, cache, network, epoch,
 		)
@@ -502,15 +514,23 @@ func acquireWithRetry(
 		}
 		dialConn.Close(context.WithoutCancel(ctx)) //nolint:errcheck
 		lastErr = fmt.Errorf("acquire: %w", acquireErr)
-		tooOld := errors.Is(acquireErr, localstatequery.ErrAcquireFailurePointTooOld)
+		tooOld := errors.Is(
+			acquireErr,
+			localstatequery.ErrAcquireFailurePointTooOld,
+		)
 		if tooOld && retryTooOld {
 			lastErr = fmt.Errorf(
 				"acquire: Dingo still refused slot %d as too old after %d attempts: %w",
-				point.Slot, acquireRetries, acquireErr,
+				point.Slot,
+				acquireRetries,
+				acquireErr,
 			)
 			continue
 		}
-		if !errors.Is(acquireErr, localstatequery.ErrAcquireFailurePointNotOnChain) {
+		if !errors.Is(
+			acquireErr,
+			localstatequery.ErrAcquireFailurePointNotOnChain,
+		) {
 			return nil, nil, lastErr
 		}
 	}
@@ -634,7 +654,11 @@ func utxoVerdict(
 ) (mode utxoVerdictMode, err error) {
 	switch {
 	case taintCause != "":
-		return utxoVerdictTainted, fmt.Errorf("%s: %w", taintCause, errUTxOTainted)
+		return utxoVerdictTainted, fmt.Errorf(
+			"%s: %w",
+			taintCause,
+			errUTxOTainted,
+		)
 	case utxoRefs != nil:
 		return utxoVerdictCompare, nil
 	default:
@@ -683,7 +707,8 @@ func (c *allegraCrossing) crosses(era uint8) bool {
 
 // forward records a block whose roll-forward succeeded.
 func (c *allegraCrossing) forward(era uint8, slot uint64) {
-	if era >= allegra.EraIdAllegra && (!c.havePrev || c.prevEra < allegra.EraIdAllegra) {
+	if era >= allegra.EraIdAllegra &&
+		(!c.havePrev || c.prevEra < allegra.EraIdAllegra) {
 		c.firstSlot, c.haveFirst = slot, true
 	}
 	c.prevEra, c.havePrev = era, true
@@ -765,7 +790,11 @@ func RunFromGenesis(
 
 	var captures *boundaryCaptures
 	if options.captureDir != "" && !skipUTxO {
-		captures, err = openBoundaryCaptures(options.captureDir, startPoint, logf)
+		captures, err = openBoundaryCaptures(
+			options.captureDir,
+			startPoint,
+			logf,
+		)
 		if err != nil {
 			return err
 		}
@@ -777,12 +806,17 @@ func RunFromGenesis(
 			captures.close()
 		}()
 		// Its own oracle: the main loop's is not safe for concurrent use.
-		followerOracle := newEpochOracle(func(ctx context.Context) ([]eraSpan, error) {
-			return fetchEraSpans(ctx, dingoAddr, magic)
-		})
+		followerOracle := newEpochOracle(
+			func(ctx context.Context) ([]eraSpan, error) {
+				return fetchEraSpans(ctx, dingoAddr, magic)
+			},
+		)
 		followerDone.Go(func() {
 			runBoundaryFollower(
-				followerCtx, dingoAddr, magic, startPoint,
+				followerCtx,
+				dingoAddr,
+				magic,
+				startPoint,
 				followerOracle.epoch,
 				func(ctx context.Context, point pcommon.Point, epoch uint64) *boundaryCapture {
 					return captureBoundary(
@@ -790,7 +824,8 @@ func RunFromGenesis(
 						network, options.captureDir,
 					)
 				},
-				captures, logf,
+				captures,
+				logf,
 			)
 		})
 	}
@@ -996,7 +1031,8 @@ func replayFromGenesis(
 				logf(
 					"nodeparity: Dingo cannot answer for the point at slot %d; "+
 						"skipping blocks until it can: %v",
-					point.Slot, err,
+					point.Slot,
+					err,
 				)
 			}
 			return 0, true, nil
@@ -1167,537 +1203,551 @@ func replayFromGenesis(
 		}
 
 		sessionCtx, endSession := context.WithCancel(ctx)
-		csConn, connErr := ouroboros.New(
-			ouroboros.WithConnection(rawConn),
-			ouroboros.WithNetworkMagic(magic),
-			ouroboros.WithNodeToNode(false),
-			ouroboros.WithMuxerSegmentReadTimeout(0),
-			ouroboros.WithChainSyncConfig(chainsync.NewConfig(
-				chainsync.WithPipelineLimit(1),
-				chainsync.WithRollForwardFunc(
-					func(
-						_ chainsync.CallbackContext,
-						_ uint,
-						blockData any,
-						_ chainsync.Tip,
-					) (retErr error) {
-						if err := enterCallback(); err != nil {
-							return err
-						}
-						defer sessionMu.Unlock()
-						block, ok := blockData.(lcommon.Block)
-						if !ok {
-							return fmt.Errorf(
-								"unexpected roll-forward payload type %T",
-								blockData,
-							)
-						}
-						point := pcommon.NewPoint(
-							block.SlotNumber(), block.Hash().Bytes(),
+		chainSyncConfig, configErr := chainsync.NewConfig(
+			chainsync.WithPipelineLimit(1),
+			chainsync.WithRollForwardFunc(
+				func(
+					_ chainsync.CallbackContext,
+					_ uint,
+					blockData any,
+					_ chainsync.Tip,
+				) (retErr error) {
+					if err := enterCallback(); err != nil {
+						return err
+					}
+					defer sessionMu.Unlock()
+					block, ok := blockData.(lcommon.Block)
+					if !ok {
+						return fmt.Errorf(
+							"unexpected roll-forward payload type %T",
+							blockData,
 						)
-						// Recorded before any of this block's own work runs --
-						// see lastPoint's doc comment above.
-						parentPoint := lastPoint
-						lastPoint = point
-						// A boundary block whose capture, held or still
-						// being made, failed before being reported is
-						// delivered again: the capture answers only for this
-						// exact block, and the next block of its epoch would
-						// be checked live, which Dingo refuses as too old.
-						// Registered first, so it runs after the capture is
-						// handed back. This block's hashes stay queued on the
-						// pipeline, whose fetches outlive the session, and the
-						// redelivery does not queue them again, so each is
-						// fetched once.
-						blockKey := fmt.Sprintf("%d/%x", point.Slot, point.Hash)
-						ownPending := false
-						defer func() {
-							if retErr == nil {
-								return
-							}
-							if _, ok := captures.epochAt(point); !ok {
-								return
-							}
-							lastPoint = parentPoint
-							if ownPending {
-								txInfos.hold(blockKey)
-							}
-						}()
-						// Only a block whose callback succeeded counts: a
-						// failed one is delivered again by the resumed
-						// session, which must still see the crossing.
-						defer func() {
-							if retErr == nil {
-								crossing.forward(block.Era().Id, block.SlotNumber())
-							}
-						}()
+					}
+					point := pcommon.NewPoint(
+						block.SlotNumber(), block.Hash().Bytes(),
+					)
+					// Recorded before any of this block's own work runs --
+					// see lastPoint's doc comment above.
+					parentPoint := lastPoint
+					lastPoint = point
+					// A boundary block whose capture, held or still
+					// being made, failed before being reported is
+					// delivered again: the capture answers only for this
+					// exact block, and the next block of its epoch would
+					// be checked live, which Dingo refuses as too old.
+					// Registered first, so it runs after the capture is
+					// handed back. This block's hashes stay queued on the
+					// pipeline, whose fetches outlive the session, and the
+					// redelivery does not queue them again, so each is
+					// fetched once.
+					blockKey := fmt.Sprintf("%d/%x", point.Slot, point.Hash)
+					ownPending := false
+					defer func() {
+						if retErr == nil {
+							return
+						}
+						if _, ok := captures.epochAt(point); !ok {
+							return
+						}
+						lastPoint = parentPoint
+						if ownPending {
+							txInfos.hold(blockKey)
+						}
+					}()
+					// Only a block whose callback succeeded counts: a
+					// failed one is delivered again by the resumed
+					// session, which must still see the crossing.
+					defer func() {
+						if retErr == nil {
+							crossing.forward(block.Era().Id, block.SlotNumber())
+						}
+					}()
 
-						if !utxoAttempted && !skipUTxO {
-							utxoAttempted = true
-							refs, err := captureGenesisBaseline(
-								sessionCtx, dingoAddr, magic, point,
+					if !utxoAttempted && !skipUTxO {
+						utxoAttempted = true
+						refs, err := captureGenesisBaseline(
+							sessionCtx, dingoAddr, magic, point,
+						)
+						if sessionErr := sessionCtx.Err(); sessionErr != nil {
+							// Not a failed capture: the next session
+							// captures at its first block instead, which
+							// covers this one, since a resumed session
+							// starts after it.
+							utxoAttempted = false
+							return callbackErr(
+								"capture UTxO baseline at slot %d: %w",
+								point.Slot, sessionErr,
 							)
-							if sessionErr := sessionCtx.Err(); sessionErr != nil {
-								// Not a failed capture: the next session
-								// captures at its first block instead, which
-								// covers this one, since a resumed session
-								// starts after it.
-								utxoAttempted = false
-								return callbackErr(
-									"capture UTxO baseline at slot %d: %w",
-									point.Slot, sessionErr,
-								)
-							}
-							if err != nil {
-								logf(
-									"nodeparity: genesis UTxO baseline unavailable "+
-										"(UTxO comparison skipped until a retry "+
-										"succeeds, at the next epoch boundary): %v",
-									err,
-								)
-							} else {
-								utxoRefs = refs
-								logf(
-									"nodeparity: genesis UTxO baseline captured: %d refs",
-									len(refs),
-								)
-							}
-						} else if utxoRefs != nil {
-							if crossing.crosses(block.Era().Id) {
-								// The pre-hard-fork transactions still
-								// buffered are applied first, so a redeem
-								// output one of them created is removed too.
-								if err := flushPendingTxInfos(
-									sessionCtx, point,
-								); err != nil {
-									return callbackErr(
-										"flush tx_info at slot %d: %w",
-										point.Slot, err,
-									)
-								}
-								if utxoRefs != nil {
-									removed := ReturnRedeemUTxOs(utxoRefs)
-									logf(
-										"nodeparity: applied the Allegra hard "+
-											"fork's redeem-address UTxO removal "+
-											"at slot %d: %d refs removed",
-										point.Slot, len(removed),
-									)
-								}
-							}
-							// Fetched while later blocks are read,
-							// rather than in rounds between them: a
-							// round waits on its slowest request, and on
-							// any retry wait, with every other slot idle.
-							var hashes []string
-							if !txInfos.redelivered(blockKey) {
-								for _, tx := range block.Transactions() {
-									hashes = append(hashes, tx.Hash().String())
-								}
-							}
-							failed, err := txInfos.add(
-								sessionCtx, utxoRefs, hashes...,
+						}
+						if err != nil {
+							logf(
+								"nodeparity: genesis UTxO baseline unavailable "+
+									"(UTxO comparison skipped until a retry "+
+									"succeeds, at the next epoch boundary): %v",
+								err,
 							)
-							if err == nil && failed {
-								err = rebaselineAfterTxInfoFailure(
-									sessionCtx, point,
-								)
-							}
-							ownPending = true
-							if err != nil {
+						} else {
+							utxoRefs = refs
+							logf(
+								"nodeparity: genesis UTxO baseline captured: %d refs",
+								len(refs),
+							)
+						}
+					} else if utxoRefs != nil {
+						if crossing.crosses(block.Era().Id) {
+							// The pre-hard-fork transactions still
+							// buffered are applied first, so a redeem
+							// output one of them created is removed too.
+							if err := flushPendingTxInfos(
+								sessionCtx, point,
+							); err != nil {
 								return callbackErr(
 									"flush tx_info at slot %d: %w",
 									point.Slot, err,
 								)
 							}
+							if utxoRefs != nil {
+								removed := ReturnRedeemUTxOs(utxoRefs)
+								logf(
+									"nodeparity: applied the Allegra hard "+
+										"fork's redeem-address UTxO removal "+
+										"at slot %d: %d refs removed",
+									point.Slot, len(removed),
+								)
+							}
 						}
-
-						// Byron has no protocol parameters or stake
-						// distribution in Dingo or Koios, so its epochs are
-						// never compared. Deciding by the block's own era,
-						// not by Dingo refusing the point, keeps a Byron
-						// point from ever being acquired here, and leaving
-						// lastEpoch unset lets the first Shelley-era epoch
-						// be checked.
-						if block.Era().Id == byron.EraIdByron {
-							skippedByron++
-							progressed = true
-							return nil
+						// Fetched while later blocks are read,
+						// rather than in rounds between them: a
+						// round waits on its slowest request, and on
+						// any retry wait, with every other slot idle.
+						var hashes []string
+						if !txInfos.redelivered(blockKey) {
+							for _, tx := range block.Transactions() {
+								hashes = append(hashes, tx.Hash().String())
+							}
 						}
-
-						epoch, skip, err := epochAt(sessionCtx, point)
+						failed, err := txInfos.add(
+							sessionCtx, utxoRefs, hashes...,
+						)
+						if err == nil && failed {
+							err = rebaselineAfterTxInfoFailure(
+								sessionCtx, point,
+							)
+						}
+						ownPending = true
 						if err != nil {
-							// callbackErr, not fmt.Errorf: GetEpochNo's own
-							// connection dying returns an error wrapping
-							// protocol.ErrProtocolShuttingDown, which %w would
-							// carry out of this callback and silently end the
-							// session -- see callbackErr's doc comment.
 							return callbackErr(
-								"determine current epoch at slot %d: %w",
-								block.SlotNumber(), err,
+								"flush tx_info at slot %d: %w",
+								point.Slot, err,
 							)
 						}
-						progressed = true
-						if skip {
-							return nil
-						}
-						acquirable = true
-						if haveLastEpoch && (epoch < lastEpoch ||
-							epoch == lastEpoch && !lastEpochInterrupted) {
-							return nil
-						}
-						if lastEpochInterrupted && epoch != lastEpoch {
-							logf(
-								"nodeparity: epoch %d is not checked: its "+
-									"checks were interrupted by the session "+
-									"ending, and the resumed session's next "+
-									"block is in epoch %d",
-								lastEpoch, epoch,
-							)
-						}
-						lastEpochInterrupted = false
-						haveLastEpoch = true
-						lastEpoch = epoch
-						// interrupted abandons this epoch's checks when the
-						// session ends while they run. Every check below
-						// queries Dingo or Koios under sessionCtx, so a
-						// cancelled one fails with the cancellation rather
-						// than a finding; reporting it would record a
-						// verdict for a check that never ran. The next
-						// block of this epoch runs them again.
-						//
-						// Logged here because the reconnect loop usually
-						// reports the session's own end instead: the
-						// callback error arrives after it.
-						var capture *boundaryCapture
-						interrupted := func() error {
-							lastEpochInterrupted = true
-							err := callbackErr(
-								"%w: epoch %d at slot %d: %w",
-								errEpochChecksInterrupted, epoch,
-								point.Slot, context.Cause(sessionCtx),
-							)
-							logf(
-								"nodeparity: %v (they run again at the "+
-									"next block of epoch %d)",
-								err, epoch,
-							)
-							return err
-						}
-						if skippedByron > 0 {
-							logf(
-								"nodeparity: validation starts at slot "+
-									"%d (epoch %d): the %d earlier Byron "+
-									"block(s) have no protocol parameters "+
-									"or stake distribution, so they are not "+
-									"compared against Koios",
-								point.Slot, epoch, skippedByron,
-							)
-							skippedByron = 0
-						}
+					}
 
-						// About to Acquire and compare at this exact point --
-						// flush any hashes still buffered below the threshold
-						// above so the reconstruction is current through this
-						// block, not just through the last flush.
-						if err := flushPendingTxInfos(
-							sessionCtx, point,
-						); err != nil {
+					// Byron has no protocol parameters or stake
+					// distribution in Dingo or Koios, so its epochs are
+					// never compared. Deciding by the block's own era,
+					// not by Dingo refusing the point, keeps a Byron
+					// point from ever being acquired here, and leaving
+					// lastEpoch unset lets the first Shelley-era epoch
+					// be checked.
+					if block.Era().Id == byron.EraIdByron {
+						skippedByron++
+						progressed = true
+						return nil
+					}
+
+					epoch, skip, err := epochAt(sessionCtx, point)
+					if err != nil {
+						// callbackErr, not fmt.Errorf: GetEpochNo's own
+						// connection dying returns an error wrapping
+						// protocol.ErrProtocolShuttingDown, which %w would
+						// carry out of this callback and silently end the
+						// session -- see callbackErr's doc comment.
+						return callbackErr(
+							"determine current epoch at slot %d: %w",
+							block.SlotNumber(), err,
+						)
+					}
+					progressed = true
+					if skip {
+						return nil
+					}
+					acquirable = true
+					if haveLastEpoch && (epoch < lastEpoch ||
+						epoch == lastEpoch && !lastEpochInterrupted) {
+						return nil
+					}
+					if lastEpochInterrupted && epoch != lastEpoch {
+						logf(
+							"nodeparity: epoch %d is not checked: its "+
+								"checks were interrupted by the session "+
+								"ending, and the resumed session's next "+
+								"block is in epoch %d",
+							lastEpoch, epoch,
+						)
+					}
+					lastEpochInterrupted = false
+					haveLastEpoch = true
+					lastEpoch = epoch
+					// interrupted abandons this epoch's checks when the
+					// session ends while they run. Every check below
+					// queries Dingo or Koios under sessionCtx, so a
+					// cancelled one fails with the cancellation rather
+					// than a finding; reporting it would record a
+					// verdict for a check that never ran. The next
+					// block of this epoch runs them again.
+					//
+					// Logged here because the reconnect loop usually
+					// reports the session's own end instead: the
+					// callback error arrives after it.
+					var capture *boundaryCapture
+					interrupted := func() error {
+						lastEpochInterrupted = true
+						err := callbackErr(
+							"%w: epoch %d at slot %d: %w",
+							errEpochChecksInterrupted, epoch,
+							point.Slot, context.Cause(sessionCtx),
+						)
+						logf(
+							"nodeparity: %v (they run again at the "+
+								"next block of epoch %d)",
+							err, epoch,
+						)
+						return err
+					}
+					if skippedByron > 0 {
+						logf(
+							"nodeparity: validation starts at slot "+
+								"%d (epoch %d): the %d earlier Byron "+
+								"block(s) have no protocol parameters "+
+								"or stake distribution, so they are not "+
+								"compared against Koios",
+							point.Slot, epoch, skippedByron,
+						)
+						skippedByron = 0
+					}
+
+					// About to Acquire and compare at this exact point --
+					// flush any hashes still buffered below the threshold
+					// above so the reconstruction is current through this
+					// block, not just through the last flush.
+					if err := flushPendingTxInfos(
+						sessionCtx, point,
+					); err != nil {
+						return interrupted()
+					}
+
+					result := EpochResult{Epoch: epoch}
+					if captures != nil {
+						var err error
+						capture, err = captures.await(
+							sessionCtx, epoch, point, logf,
+						)
+						if err != nil {
+							return interrupted()
+						}
+					}
+					return captures.use(capture, logf, func() error {
+						// Protocol params and stake share one connection/Acquire
+						// per attempt, separate from UTxO's own -- see
+						// koios_check.go's doc comment for why sharing with
+						// UTxO would needlessly cut them off at its much
+						// tighter retention floor, and runProtocolParamsAndStake's
+						// own doc comment for why a connection that dies
+						// during or between the two calls is retried, not
+						// reported as an immediate hard failure.
+						if capture != nil {
+							result.ProtocolParamsMismatches = capture.ppMismatches
+							result.ProtocolParamsErr = capture.ppErr
+							result.StakeMismatches = capture.stakeMismatches
+							result.StakeErr = capture.stakeErr
+							result.ProtocolParamsAndStakeElapsed = capture.psElapsed
+						} else {
+							psStart := time.Now()
+							result.ProtocolParamsMismatches, result.ProtocolParamsErr,
+								result.StakeMismatches, result.StakeErr = runProtocolParamsAndStake(
+								sessionCtx, dingoAddr, magic, point, koios, cache, network, epoch,
+							)
+							result.ProtocolParamsAndStakeElapsed = time.Since(psStart)
+						}
+						if sessionCtx.Err() != nil {
 							return interrupted()
 						}
 
-						result := EpochResult{Epoch: epoch}
-						if captures != nil {
-							var err error
-							capture, err = captures.await(
-								sessionCtx, epoch, point, logf,
+						utxoStart := time.Now()
+						// No trustworthy baseline is currently held -- either
+						// the initial capture above never succeeded, or a
+						// later re-baseline (flushPendingTxInfos or the
+						// roll-backward callback below) itself failed. Retry
+						// now, at this epoch boundary, instead of leaving
+						// UTxO comparison permanently disabled for the rest
+						// of the run once any single captureGenesisBaseline
+						// call fails: confirmed live that a
+						// one-off transient dial error ("can't assign
+						// requested address") during a re-baseline attempt
+						// otherwise wedged utxoRefs at nil for the rest of a
+						// multi-hour run, even though the connectivity issue
+						// itself cleared within seconds. utxoAttempted gates
+						// this so the very first, still-in-progress capture
+						// attempt above (same block, same point) is not
+						// immediately redialed a second time here.
+						if !skipUTxO && utxoAttempted && utxoRefs == nil {
+							var (
+								refs UTxOSet
+								err  error
 							)
-							if err != nil {
-								return interrupted()
-							}
-						}
-						return captures.use(capture, logf, func() error {
-							// Protocol params and stake share one connection/Acquire
-							// per attempt, separate from UTxO's own -- see
-							// koios_check.go's doc comment for why sharing with
-							// UTxO would needlessly cut them off at its much
-							// tighter retention floor, and runProtocolParamsAndStake's
-							// own doc comment for why a connection that dies
-							// during or between the two calls is retried, not
-							// reported as an immediate hard failure.
 							if capture != nil {
-								result.ProtocolParamsMismatches = capture.ppMismatches
-								result.ProtocolParamsErr = capture.ppErr
-								result.StakeMismatches = capture.stakeMismatches
-								result.StakeErr = capture.stakeErr
-								result.ProtocolParamsAndStakeElapsed = capture.psElapsed
+								refs, err = capture.readUTxO()
 							} else {
-								psStart := time.Now()
-								result.ProtocolParamsMismatches, result.ProtocolParamsErr,
-									result.StakeMismatches, result.StakeErr = runProtocolParamsAndStake(
-									sessionCtx, dingoAddr, magic, point, koios, cache, network, epoch,
+								refs, err = captureGenesisBaseline(
+									sessionCtx, dingoAddr, magic, point,
 								)
-								result.ProtocolParamsAndStakeElapsed = time.Since(psStart)
 							}
 							if sessionCtx.Err() != nil {
+								// utxoRefs is still nil, so the rerun
+								// retries the capture.
 								return interrupted()
 							}
-
-							utxoStart := time.Now()
-							// No trustworthy baseline is currently held -- either
-							// the initial capture above never succeeded, or a
-							// later re-baseline (flushPendingTxInfos or the
-							// roll-backward callback below) itself failed. Retry
-							// now, at this epoch boundary, instead of leaving
-							// UTxO comparison permanently disabled for the rest
-							// of the run once any single captureGenesisBaseline
-							// call fails: confirmed live that a
-							// one-off transient dial error ("can't assign
-							// requested address") during a re-baseline attempt
-							// otherwise wedged utxoRefs at nil for the rest of a
-							// multi-hour run, even though the connectivity issue
-							// itself cleared within seconds. utxoAttempted gates
-							// this so the very first, still-in-progress capture
-							// attempt above (same block, same point) is not
-							// immediately redialed a second time here.
-							if !skipUTxO && utxoAttempted && utxoRefs == nil {
-								var (
-									refs UTxOSet
-									err  error
-								)
-								if capture != nil {
-									refs, err = capture.readUTxO()
-								} else {
-									refs, err = captureGenesisBaseline(
-										sessionCtx, dingoAddr, magic, point,
-									)
-								}
-								if sessionCtx.Err() != nil {
-									// utxoRefs is still nil, so the rerun
-									// retries the capture.
-									return interrupted()
-								}
-								if err != nil {
-									logf(
-										"nodeparity: UTxO baseline retry failed this "+
-											"epoch (comparison skipped again, will "+
-											"retry next epoch boundary): %v",
-										err,
-									)
-								} else {
-									utxoRefs = refs
-									// Freshly captured directly from Dingo at
-									// this exact point -- comparing it against
-									// Dingo's own answer for the same point right
-									// below would trivially match by
-									// construction, exactly like the
-									// tx_info-chunk-failure and rollback
-									// re-baselines elsewhere in this function --
-									// taint this recovery epoch too.
-									taint(taintCauseBaseline)
-									logf(
-										"nodeparity: UTxO baseline retry "+
-											"succeeded, comparison resumes next "+
-											"epoch: %d refs",
-										len(refs),
-									)
-								}
-							}
-							mode, verdictErr := utxoVerdict(utxoTaintCause, utxoRefs)
-							if skipUTxO {
-								result.UTxOSkipped = true
-								mode = utxoVerdictNoBaseline
-							}
-							switch mode {
-							case utxoVerdictTainted:
-								result.UTxOAttempted = true
-								result.UTxOErr = verdictErr
-							case utxoVerdictCompare:
-								result.UTxOAttempted = true
-								var (
-									cmp utxoComparison
-									err error
-								)
-								if capture != nil {
-									var got UTxOSet
-									if got, err = capture.readUTxO(); err == nil {
-										cmp.refCount = len(got)
-										cmp.missing, cmp.extra, cmp.differs = UTxODiff(utxoRefs, got)
-									}
-								} else {
-									cmp, err = compareUTxOWithRetry(
-										sessionCtx, dingoAddr, magic, point, utxoRefs,
-									)
-								}
-								if sessionCtx.Err() != nil {
-									// The comparison only reads utxoRefs, and
-									// utxoTaintCause is reset only once a
-									// result is reported, so the rerun compares
-									// the same reconstruction.
-									return interrupted()
-								}
-								if err != nil {
-									result.UTxOErr = err
-								} else {
-									result.UTxORefCount = cmp.refCount
-									result.UTxOMissing = cmp.missing
-									result.UTxOExtra = cmp.extra
-									result.UTxODiffers = cmp.differs
-								}
-							case utxoVerdictNoBaseline:
-								result.UTxOAttempted = false
-							}
-							result.UTxOElapsed = time.Since(utxoStart)
-							utxoTaintCause = ""
-
-							result.TxInfoFlushCount, result.TxInfoFlushElapsed = txInfos.takeWaits()
-
-							report(result)
-							return nil
-						})
-					},
-				),
-				chainsync.WithRollBackwardFunc(
-					func(_ chainsync.CallbackContext, point pcommon.Point, _ chainsync.Tip) error {
-						if err := enterCallback(); err != nil {
-							return err
-						}
-						defer sessionMu.Unlock()
-						// A rollback to lastPoint itself invalidates nothing.
-						// Every reconnect opens with exactly this rollback,
-						// since the session resumes from lastPoint, the block
-						// last fully processed: the roll-forward callback
-						// buffers a block's transactions immediately after
-						// recording its point, and can fail only later, so
-						// utxoRefs plus the queued hashes are exact through it.
-						// ChainSync resumes after the intersection, so that
-						// block is not delivered again.
-						rollbackInvalidates := !pointsEqual(point, lastPoint)
-						// Recorded before any of this rollback's own work runs
-						// -- see lastPoint's doc comment above.
-						lastPoint = point
-
-						// A rollback invalidates every transaction the running
-						// UTxO reconstruction applied from the now-abandoned
-						// fork -- it must not keep silently building on top of
-						// them. Genesis bulk replay against multiple competing
-						// peers makes short rollbacks a routine occurrence
-						// (confirmed live via Dingo's own "chain switch:
-						// updating active connection" log lines throughout this
-						// tool's own validation runs), so this is not a rare
-						// edge case to leave unhandled.
-						//
-						// Re-baselining at the rollback point -- the same
-						// trusted-from-Dingo approach captureGenesisBaseline
-						// already uses for the very first block -- is simpler
-						// and safer than trying to precisely unwind only the
-						// rolled-back blocks' own changes, and costs only one
-						// GetUTxOWhole call, not repeated per rollback depth.
-						// Any buffered hashes belong to blocks on the
-						// now-abandoned fork -- discard them rather than
-						// applying them on top of the re-baselined (or
-						// disabled) reconstruction below.
-						if rollbackInvalidates {
-							txInfos.reset()
-							crossing.rollback(point.Slot)
-						}
-
-						if rollbackInvalidates && utxoRefs != nil {
-							// A rollback-triggered re-baseline replaces utxoRefs
-							// with Dingo's own current answer, same as the
-							// tx_info-chunk-failure re-baseline in
-							// flushPendingTxInfos above -- comparing this epoch's
-							// result against that would trivially match by
-							// construction, not confirm anything against Koios.
-							// Taint this epoch the same way so the verdict
-							// reports "not run" instead of a false match.
-							taint(taintCauseRollback(point.Slot))
-							refs, err := captureGenesisBaseline(
-								sessionCtx, dingoAddr, magic, point,
-							)
 							if err != nil {
-								// The reconstruction is invalid whether or
-								// not the session ended, and nil makes the
-								// next epoch boundary capture a baseline.
-								utxoRefs = nil
-								if sessionErr := sessionCtx.Err(); sessionErr != nil {
-									return callbackErr(
-										"re-baseline UTxO at rollback slot %d: %w",
-										point.Slot, sessionErr,
-									)
-								}
 								logf(
-									"nodeparity: rollback to slot %d invalidated the "+
-										"UTxO reconstruction and re-baselining failed "+
-										"(UTxO comparison skipped this epoch, will "+
-										"retry at the next epoch boundary): %v",
-									point.Slot, err,
+									"nodeparity: UTxO baseline retry failed this "+
+										"epoch (comparison skipped again, will "+
+										"retry next epoch boundary): %v",
+									err,
 								)
 							} else {
 								utxoRefs = refs
+								// Freshly captured directly from Dingo at
+								// this exact point -- comparing it against
+								// Dingo's own answer for the same point right
+								// below would trivially match by
+								// construction, exactly like the
+								// tx_info-chunk-failure and rollback
+								// re-baselines elsewhere in this function --
+								// taint this recovery epoch too.
+								taint(taintCauseBaseline)
 								logf(
-									"nodeparity: rolled back to slot %d, "+
-										"UTxO reconstruction re-baselined: %d refs",
-									point.Slot, len(refs),
+									"nodeparity: UTxO baseline retry "+
+										"succeeded, comparison resumes next "+
+										"epoch: %d refs",
+									len(refs),
 								)
 							}
 						}
-						// lastEpoch tracks the highest epoch confirmed on the
-						// canonical chain -- a rollback across an epoch
-						// boundary (possible, if rare, given how far apart
-						// preview/preprod epoch boundaries are relative to a
-						// typical bulk-replay rollback depth) must retreat it
-						// too, or a re-crossing of that same boundary on the
-						// new fork would be silently skipped as already seen.
-						// Every session opens with a RollBackward to the origin
-						// when it starts from genesis. Dingo refuses to acquire
-						// that point -- slot 0 reads as "live" in its query
-						// model -- and the origin lies in epoch 0 by definition,
-						// so it is not asked.
-						var epoch uint64
-						if point.Slot != 0 || len(point.Hash) != 0 {
+						mode, verdictErr := utxoVerdict(
+							utxoTaintCause,
+							utxoRefs,
+						)
+						if skipUTxO {
+							result.UTxOSkipped = true
+							mode = utxoVerdictNoBaseline
+						}
+						switch mode {
+						case utxoVerdictTainted:
+							result.UTxOAttempted = true
+							result.UTxOErr = verdictErr
+						case utxoVerdictCompare:
+							result.UTxOAttempted = true
 							var (
-								skip bool
-								err  error
+								cmp utxoComparison
+								err error
 							)
-							epoch, skip, err = epochAt(sessionCtx, point)
-							if err != nil {
-								// callbackErr for the same reason as the
-								// roll-forward callback above.
-								return callbackErr(
-									"determine current epoch at rollback slot %d: %w",
-									point.Slot, err,
+							if capture != nil {
+								var got UTxOSet
+								if got, err = capture.readUTxO(); err == nil {
+									cmp.refCount = len(got)
+									cmp.missing, cmp.extra, cmp.differs = UTxODiff(
+										utxoRefs,
+										got,
+									)
+								}
+							} else {
+								cmp, err = compareUTxOWithRetry(
+									sessionCtx, dingoAddr, magic, point, utxoRefs,
 								)
 							}
-							if skip {
-								progressed = true
-								return nil
+							if sessionCtx.Err() != nil {
+								// The comparison only reads utxoRefs, and
+								// utxoTaintCause is reset only once a
+								// result is reported, so the rerun compares
+								// the same reconstruction.
+								return interrupted()
 							}
+							if err != nil {
+								result.UTxOErr = err
+							} else {
+								result.UTxORefCount = cmp.refCount
+								result.UTxOMissing = cmp.missing
+								result.UTxOExtra = cmp.extra
+								result.UTxODiffers = cmp.differs
+							}
+						case utxoVerdictNoBaseline:
+							result.UTxOAttempted = false
 						}
-						progressed = true
-						// Retreat only. Raising lastEpoch here would skip an
-						// epoch entirely: every reconnect opens with a
-						// RollBackward to lastPoint, which is already the
-						// block the failed session died on, so assigning
-						// unconditionally would mark that block's own epoch as
-						// confirmed without ever running its checks, and the
-						// roll-forward callback's `epoch <= lastEpoch` guard
-						// would then return early for every remaining block in
-						// it. An epoch is confirmed by being checked, which
-						// only happens in the roll-forward callback.
-						//
-						// A retreat also drops an interrupted epoch's pending
-						// re-run: the chain crosses into that epoch again and
-						// checks it then.
-						if !haveLastEpoch || epoch < lastEpoch {
-							haveLastEpoch = true
-							lastEpoch = epoch
-							lastEpochInterrupted = false
-						}
+						result.UTxOElapsed = time.Since(utxoStart)
+						utxoTaintCause = ""
+
+						result.TxInfoFlushCount, result.TxInfoFlushElapsed = txInfos.takeWaits()
+
+						report(result)
 						return nil
-					},
-				),
-			)),
+					})
+				},
+			),
+			chainsync.WithRollBackwardFunc(
+				func(_ chainsync.CallbackContext, point pcommon.Point, _ chainsync.Tip) error {
+					if err := enterCallback(); err != nil {
+						return err
+					}
+					defer sessionMu.Unlock()
+					// A rollback to lastPoint itself invalidates nothing.
+					// Every reconnect opens with exactly this rollback,
+					// since the session resumes from lastPoint, the block
+					// last fully processed: the roll-forward callback
+					// buffers a block's transactions immediately after
+					// recording its point, and can fail only later, so
+					// utxoRefs plus the queued hashes are exact through it.
+					// ChainSync resumes after the intersection, so that
+					// block is not delivered again.
+					rollbackInvalidates := !pointsEqual(point, lastPoint)
+					// Recorded before any of this rollback's own work runs
+					// -- see lastPoint's doc comment above.
+					lastPoint = point
+
+					// A rollback invalidates every transaction the running
+					// UTxO reconstruction applied from the now-abandoned
+					// fork -- it must not keep silently building on top of
+					// them. Genesis bulk replay against multiple competing
+					// peers makes short rollbacks a routine occurrence
+					// (confirmed live via Dingo's own "chain switch:
+					// updating active connection" log lines throughout this
+					// tool's own validation runs), so this is not a rare
+					// edge case to leave unhandled.
+					//
+					// Re-baselining at the rollback point -- the same
+					// trusted-from-Dingo approach captureGenesisBaseline
+					// already uses for the very first block -- is simpler
+					// and safer than trying to precisely unwind only the
+					// rolled-back blocks' own changes, and costs only one
+					// GetUTxOWhole call, not repeated per rollback depth.
+					// Any buffered hashes belong to blocks on the
+					// now-abandoned fork -- discard them rather than
+					// applying them on top of the re-baselined (or
+					// disabled) reconstruction below.
+					if rollbackInvalidates {
+						txInfos.reset()
+						crossing.rollback(point.Slot)
+					}
+
+					if rollbackInvalidates && utxoRefs != nil {
+						// A rollback-triggered re-baseline replaces utxoRefs
+						// with Dingo's own current answer, same as the
+						// tx_info-chunk-failure re-baseline in
+						// flushPendingTxInfos above -- comparing this epoch's
+						// result against that would trivially match by
+						// construction, not confirm anything against Koios.
+						// Taint this epoch the same way so the verdict
+						// reports "not run" instead of a false match.
+						taint(taintCauseRollback(point.Slot))
+						refs, err := captureGenesisBaseline(
+							sessionCtx, dingoAddr, magic, point,
+						)
+						if err != nil {
+							// The reconstruction is invalid whether or
+							// not the session ended, and nil makes the
+							// next epoch boundary capture a baseline.
+							utxoRefs = nil
+							if sessionErr := sessionCtx.Err(); sessionErr != nil {
+								return callbackErr(
+									"re-baseline UTxO at rollback slot %d: %w",
+									point.Slot, sessionErr,
+								)
+							}
+							logf(
+								"nodeparity: rollback to slot %d invalidated the "+
+									"UTxO reconstruction and re-baselining failed "+
+									"(UTxO comparison skipped this epoch, will "+
+									"retry at the next epoch boundary): %v",
+								point.Slot,
+								err,
+							)
+						} else {
+							utxoRefs = refs
+							logf(
+								"nodeparity: rolled back to slot %d, "+
+									"UTxO reconstruction re-baselined: %d refs",
+								point.Slot, len(refs),
+							)
+						}
+					}
+					// lastEpoch tracks the highest epoch confirmed on the
+					// canonical chain -- a rollback across an epoch
+					// boundary (possible, if rare, given how far apart
+					// preview/preprod epoch boundaries are relative to a
+					// typical bulk-replay rollback depth) must retreat it
+					// too, or a re-crossing of that same boundary on the
+					// new fork would be silently skipped as already seen.
+					// Every session opens with a RollBackward to the origin
+					// when it starts from genesis. Dingo refuses to acquire
+					// that point -- slot 0 reads as "live" in its query
+					// model -- and the origin lies in epoch 0 by definition,
+					// so it is not asked.
+					var epoch uint64
+					if point.Slot != 0 || len(point.Hash) != 0 {
+						var (
+							skip bool
+							err  error
+						)
+						epoch, skip, err = epochAt(sessionCtx, point)
+						if err != nil {
+							// callbackErr for the same reason as the
+							// roll-forward callback above.
+							return callbackErr(
+								"determine current epoch at rollback slot %d: %w",
+								point.Slot,
+								err,
+							)
+						}
+						if skip {
+							progressed = true
+							return nil
+						}
+					}
+					progressed = true
+					// Retreat only. Raising lastEpoch here would skip an
+					// epoch entirely: every reconnect opens with a
+					// RollBackward to lastPoint, which is already the
+					// block the failed session died on, so assigning
+					// unconditionally would mark that block's own epoch as
+					// confirmed without ever running its checks, and the
+					// roll-forward callback's `epoch <= lastEpoch` guard
+					// would then return early for every remaining block in
+					// it. An epoch is confirmed by being checked, which
+					// only happens in the roll-forward callback.
+					//
+					// A retreat also drops an interrupted epoch's pending
+					// re-run: the chain crosses into that epoch again and
+					// checks it then.
+					if !haveLastEpoch || epoch < lastEpoch {
+						haveLastEpoch = true
+						lastEpoch = epoch
+						lastEpochInterrupted = false
+					}
+					return nil
+				},
+			),
+		)
+		if configErr != nil {
+			endSession()
+			rawConn.Close() //nolint:errcheck
+			return fmt.Errorf("create ChainSync config: %w", configErr)
+		}
+		csConn, connErr := ouroboros.New(
+			ouroboros.WithConnection(rawConn),
+			ouroboros.WithNetworkMagic(magic),
+			ouroboros.WithNodeToNode(false),
+			ouroboros.WithMuxerSegmentReadTimeout(0),
+			ouroboros.WithChainSyncConfig(chainSyncConfig),
 		)
 		if connErr != nil {
 			endSession()
@@ -1715,7 +1765,10 @@ func replayFromGenesis(
 		// single-shot predecessor: a ctx cancellation during cs.Client.Sync
 		// itself (not just during the final select below) must still close
 		// csConn to unblock it, not wait for Sync to return on its own.
-		stopOnCancel := context.AfterFunc(ctx, func() { csConn.Close(context.WithoutCancel(ctx)) }) //nolint:errcheck
+		stopOnCancel := context.AfterFunc(
+			ctx,
+			func() { csConn.Close(context.WithoutCancel(ctx)) },
+		) //nolint:errcheck
 
 		cs := csConn.ChainSync()
 		if cs == nil || cs.Client == nil {

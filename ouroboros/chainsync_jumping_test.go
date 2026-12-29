@@ -157,7 +157,11 @@ func newCsjHarness(t *testing.T, enabled bool) *csjHarness {
 	// their connections close and before the ledger closes: it stops the
 	// refresh loop and waits for in-flight jump work, which reads the ledger.
 	t.Cleanup(o.outboundChainsyncLifecycle.close)
-	o.chainsyncState = dchainsync.NewStateWithConfig(bus, nil, dchainsync.DefaultConfig())
+	o.chainsyncState = dchainsync.NewStateWithConfig(
+		bus,
+		nil,
+		dchainsync.DefaultConfig(),
+	)
 	h := &csjHarness{
 		t:          t,
 		o:          o,
@@ -234,7 +238,7 @@ func (h *csjHarness) addPeer(name string, tipBlock uint64) *csjPeer {
 		requestNexts: make(chan *ochainsync.Server, 64),
 	}
 	peer.tipBlock.Store(tipBlock)
-	serverCfg := ochainsync.NewConfig(
+	serverCfg := chainsyncConfig(
 		ochainsync.WithFindIntersectFunc(
 			func(
 				_ ochainsync.CallbackContext,
@@ -990,7 +994,12 @@ func TestChainsyncJumpingRefreshAdoptsUnidentifiedStreamer(t *testing.T) {
 		h.fragment.Store(10)
 		h.o.csjRefresh()
 		synctest.Wait()
-		server := testutil.RequireReceive(t, other.requestNexts, 5*time.Second, "streamer RequestNext")
+		server := testutil.RequireReceive(
+			t,
+			other.requestNexts,
+			5*time.Second,
+			"streamer RequestNext",
+		)
 		lsTip := testLedgerState(t, h.o).PrimaryChainTip()
 		require.NoError(t, server.RollBackward(lsTip.Point, lsTip))
 		other.requireMessage(t, ochainsync.MessageTypeDone, "drained streamer")

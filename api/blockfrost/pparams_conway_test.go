@@ -78,7 +78,9 @@ func TestBlockfrostRedeemerPurposeUsesActiveProtocolMajor(t *testing.T) {
 				major,
 			)
 			require.NoError(t, err)
-			certificateData := purpose.ToPlutusData().(*data.Constr).Fields()[1].(*data.Constr)
+			purposeData, err := purpose.ToPlutusData()
+			require.NoError(t, err)
+			certificateData := purposeData.(*data.Constr).Fields()[1].(*data.Constr)
 			require.Equal(t, tc.want, certificateData.Fields()[1])
 		})
 	}

@@ -262,7 +262,9 @@ func (b *boundaryCaptures) handBack(c *boundaryCapture) error {
 // An interrupted comparison returns the capture whole for the next session,
 // which may reach the same boundary after Dingo can no longer answer for it.
 func (b *boundaryCaptures) use(
-	c *boundaryCapture, logf func(format string, args ...any), compareAndReport func() error,
+	c *boundaryCapture,
+	logf func(format string, args ...any),
+	compareAndReport func() error,
 ) error {
 	if c == nil {
 		return compareAndReport()
@@ -454,7 +456,11 @@ func writeCaptureRecord(dir string, c *boundaryCapture) (string, error) {
 		_, err := f.Write(data)
 		return err
 	}); err != nil {
-		return "", fmt.Errorf("store epoch %d boundary capture record: %w", c.epoch, err)
+		return "", fmt.Errorf(
+			"store epoch %d boundary capture record: %w",
+			c.epoch,
+			err,
+		)
 	}
 	return path, nil
 }
@@ -478,7 +484,9 @@ func readCaptureRecord(
 			rec.Version, captureRecordVersion)
 	case rec.Epoch != epoch || rec.Slot != point.Slot ||
 		rec.Hash != hex.EncodeToString(point.Hash):
-		return nil, time.Time{}, errors.New("record does not match its file name")
+		return nil, time.Time{}, errors.New(
+			"record does not match its file name",
+		)
 	case (rec.UTxOFile == "") == (rec.UTxOErr == nil):
 		return nil, time.Time{}, errors.New(
 			"record names neither a UTxO file nor why it has none",
@@ -743,7 +751,14 @@ func captureBoundary(
 		},
 		func(c *boundaryCapture) {
 			c.ppMismatches, c.ppErr, c.stakeMismatches, c.stakeErr = runProtocolParamsAndStake(
-				ctx, dingoAddr, magic, point, koios, cache, network, epoch,
+				ctx,
+				dingoAddr,
+				magic,
+				point,
+				koios,
+				cache,
+				network,
+				epoch,
 			)
 		},
 	)
@@ -775,11 +790,19 @@ func captureUTxOSetFile(
 ) (string, error) {
 	set, err := captureGenesisBaseline(ctx, dingoAddr, magic, point)
 	if err != nil {
-		return "", fmt.Errorf("read Dingo's UTxO set at slot %d: %w", point.Slot, err)
+		return "", fmt.Errorf(
+			"read Dingo's UTxO set at slot %d: %w",
+			point.Slot,
+			err,
+		)
 	}
 	path := filepath.Join(dir, captureUTxOFileName(epoch, point))
 	if err := writeUTxOSetFile(path, set); err != nil {
-		return "", fmt.Errorf("store Dingo's UTxO set at slot %d: %w", point.Slot, err)
+		return "", fmt.Errorf(
+			"store Dingo's UTxO set at slot %d: %w",
+			point.Slot,
+			err,
+		)
 	}
 	return path, nil
 }
@@ -815,7 +838,12 @@ func runBoundaryFollower(
 	}
 	for ctx.Err() == nil {
 		sessionCtx, endSession := context.WithCancel(ctx)
-		err := followBoundariesOnce(sessionCtx, dingoAddr, magic, &mu, &lastPoint,
+		err := followBoundariesOnce(
+			sessionCtx,
+			dingoAddr,
+			magic,
+			&mu,
+			&lastPoint,
 			func(cbCtx context.Context, block lcommon.Block) error {
 				if block.Era().Id == byron.EraIdByron {
 					return nil
@@ -826,12 +854,19 @@ func runBoundaryFollower(
 				// main loop never asks for.
 				epoch, err := epochOf(cbCtx, block.SlotNumber())
 				if err != nil {
-					return fmt.Errorf("epoch of slot %d: %w", block.SlotNumber(), err)
+					return fmt.Errorf(
+						"epoch of slot %d: %w",
+						block.SlotNumber(),
+						err,
+					)
 				}
 				if haveEpoch && epoch <= prevEpoch {
 					return nil
 				}
-				point := pcommon.NewPoint(block.SlotNumber(), block.Hash().Bytes())
+				point := pcommon.NewPoint(
+					block.SlotNumber(),
+					block.Hash().Bytes(),
+				)
 				// A capture an earlier run left for this very block answers
 				// for it already, and Dingo may no longer.
 				if captures.holds(epoch, point) {
@@ -859,7 +894,9 @@ func runBoundaryFollower(
 					logf(
 						"nodeparity: captured Dingo's epoch %d boundary checks at "+
 							"slot %d, but not its UTxO set: %v",
-						epoch, point.Slot, c.utxoErr,
+						epoch,
+						point.Slot,
+						c.utxoErr,
 					)
 				} else {
 					logf(
@@ -885,7 +922,10 @@ func runBoundaryFollower(
 		if ctx.Err() != nil {
 			return
 		}
-		logf("nodeparity: boundary follower session ended, reconnecting: %v", err)
+		logf(
+			"nodeparity: boundary follower session ended, reconnecting: %v",
+			err,
+		)
 		select {
 		case <-ctx.Done():
 			return
@@ -910,45 +950,61 @@ func followBoundariesOnce(
 	if err != nil {
 		return err
 	}
+	chainSyncConfig, configErr := chainsync.NewConfig(
+		chainsync.WithPipelineLimit(1),
+		chainsync.WithRollForwardFunc(func(
+			_ chainsync.CallbackContext, _ uint, blockData any, _ chainsync.Tip,
+		) error {
+			block, ok := blockData.(lcommon.Block)
+			if !ok {
+				return fmt.Errorf(
+					"unexpected roll-forward payload type %T",
+					blockData,
+				)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if err := onBlock(ctx, block); err != nil {
+				return err
+			}
+			*lastPoint = pcommon.NewPoint(
+				block.SlotNumber(),
+				block.Hash().Bytes(),
+			)
+			return nil
+		}),
+		chainsync.WithRollBackwardFunc(func(
+			_ chainsync.CallbackContext, point pcommon.Point, _ chainsync.Tip,
+		) error {
+			mu.Lock()
+			defer mu.Unlock()
+			*lastPoint = point
+			onRollback(ctx, point)
+			return nil
+		}),
+	)
+	if configErr != nil {
+		rawConn.Close() //nolint:errcheck
+		return fmt.Errorf("create ChainSync config: %w", configErr)
+	}
 	conn, err := ouroboros.New(
 		ouroboros.WithConnection(rawConn),
 		ouroboros.WithNetworkMagic(magic),
 		ouroboros.WithNodeToNode(false),
 		ouroboros.WithMuxerSegmentReadTimeout(0),
-		ouroboros.WithChainSyncConfig(chainsync.NewConfig(
-			chainsync.WithPipelineLimit(1),
-			chainsync.WithRollForwardFunc(func(
-				_ chainsync.CallbackContext, _ uint, blockData any, _ chainsync.Tip,
-			) error {
-				block, ok := blockData.(lcommon.Block)
-				if !ok {
-					return fmt.Errorf("unexpected roll-forward payload type %T", blockData)
-				}
-				mu.Lock()
-				defer mu.Unlock()
-				if err := onBlock(ctx, block); err != nil {
-					return err
-				}
-				*lastPoint = pcommon.NewPoint(block.SlotNumber(), block.Hash().Bytes())
-				return nil
-			}),
-			chainsync.WithRollBackwardFunc(func(
-				_ chainsync.CallbackContext, point pcommon.Point, _ chainsync.Tip,
-			) error {
-				mu.Lock()
-				defer mu.Unlock()
-				*lastPoint = point
-				onRollback(ctx, point)
-				return nil
-			}),
-		)),
+		ouroboros.WithChainSyncConfig(chainSyncConfig),
 	)
 	if err != nil {
 		rawConn.Close() //nolint:errcheck
 		return err
 	}
-	defer conn.Close(context.WithoutCancel(ctx))                                      //nolint:errcheck
-	stop := context.AfterFunc(ctx, func() { conn.Close(context.WithoutCancel(ctx)) }) //nolint:errcheck
+	defer conn.Close(
+		context.WithoutCancel(ctx),
+	) //nolint:errcheck
+	stop := context.AfterFunc(
+		ctx,
+		func() { conn.Close(context.WithoutCancel(ctx)) },
+	) //nolint:errcheck
 	defer stop()
 	cs := conn.ChainSync()
 	if cs == nil || cs.Client == nil {

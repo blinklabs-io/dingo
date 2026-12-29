@@ -3273,6 +3273,13 @@ func (m *Mempool) AddTransaction(
 		invalidSubmission = true
 		return fmt.Errorf("decode transaction: %w", err)
 	}
+	if isAPISubmission(ctx) {
+		// The guess is an older era when the newer ones refuse the bytes, yet
+		// the older decoder reads what only a newer era introduced.
+		if newer, ok := safedecode.InNewerEra(txType, tmpTx, txBytes); ok {
+			tmpTx, txType = newer, uint(newer.Type()) // #nosec G115 -- era index
+		}
+	}
 	if admission != nil {
 		admissionHash = tmpTx.Hash().String()
 		admission.SetHash(admissionHash)

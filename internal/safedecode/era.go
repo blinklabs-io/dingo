@@ -42,6 +42,26 @@ func InLedgerEra(refusal error, txCbor []byte) (ledger.Transaction, bool) {
 	return tx, true
 }
 
+// InNewerEra re-reads tx in Dijkstra when it carries what a later era than
+// txType introduced. The decoder's guess falls back to an older era once the
+// newer ones refuse the bytes, and that older era's decoder reads the newer
+// content all the same. It returns false when tx is what its era says, or when
+// Dijkstra does not read the bytes either.
+func InNewerEra(
+	txType uint,
+	tx ledger.Transaction,
+	txCbor []byte,
+) (ledger.Transaction, bool) {
+	if txType >= gdijkstra.EraIdDijkstra || !usesLaterEra(txType, tx, txCbor) {
+		return nil, false
+	}
+	newer, err := Transaction(gdijkstra.EraIdDijkstra, txCbor)
+	if err != nil {
+		return nil, false
+	}
+	return newer, true
+}
+
 // usesLaterEra looks for what a later era introduced and gouroboros decodes
 // in an earlier one all the same: a certificate set with a tag, a pool
 // registration with a Leios key field, and a reference script in a Plutus
