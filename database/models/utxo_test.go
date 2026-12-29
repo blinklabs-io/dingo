@@ -202,3 +202,28 @@ func TestUtxoLedgerToModelZeroPaymentKeyHash(t *testing.T) {
 		})
 	}
 }
+
+func TestAppendUtxoAddressOrBranchZeroPaymentKeyHash(t *testing.T) {
+	t.Parallel()
+	for name, paymentByte := range map[string]byte{
+		"other hash (control)": 0x81,
+		"zero hash":            0x00,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			payment := bytes.Repeat([]byte{paymentByte}, lcommon.AddressHashSize)
+			addr, err := lcommon.NewAddressFromParts(
+				lcommon.AddressTypeKeyNone,
+				lcommon.AddressNetworkMainnet,
+				payment,
+				nil,
+			)
+			require.NoError(t, err)
+			var ors []string
+			var args []any
+			require.NoError(t, AppendUtxoAddressOrBranch(&ors, &args, addr))
+			require.Len(t, ors, 1)
+			require.Equal(t, []any{false, payment}, args)
+		})
+	}
+}
