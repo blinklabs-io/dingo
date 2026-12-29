@@ -338,13 +338,16 @@ func dropInertImmutableFragments(
 	if len(extending) == 0 || len(extending) == len(fragments) {
 		return fragments
 	}
-	var kept []CandidateFragment
+	// The caller owns this slice; forward compaction never overwrites an
+	// unread fragment.
+	kept := fragments[:0]
 	for i, fragment := range fragments {
 		if i == keep || fragmentHeadBlock(fragment) != immutableBlock ||
 			!inertAgainst(fragment, extending) {
 			kept = append(kept, fragment)
 		}
 	}
+	clear(fragments[len(kept):])
 	return kept
 }
 

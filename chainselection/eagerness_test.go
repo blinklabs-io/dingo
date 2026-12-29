@@ -32,6 +32,71 @@ import (
 
 const loeTestK = 5
 
+func inertFragmentsFixture(count int) []CandidateFragment {
+	fragments := make([]CandidateFragment, count)
+	for i := range count - 1 {
+		if i%2 == 0 {
+			fragments[i] = CandidateFragment{
+				baseBlock: 10,
+				points: []ocommon.Point{{
+					Slot: 1, Hash: []byte{byte(i)},
+				}},
+			}
+		} else {
+			fragments[i] = CandidateFragment{
+				baseBlock: 9,
+				points: []ocommon.Point{
+					{Slot: 1, Hash: []byte{0xfe}},
+					{Slot: 2, Hash: []byte{byte(i)}},
+				},
+			}
+		}
+	}
+	fragments[count-1] = CandidateFragment{
+		baseBlock: 9,
+		points: []ocommon.Point{
+			{Slot: 1, Hash: []byte{0xfe}},
+			{Slot: 2, Hash: []byte{0xff}},
+			{Slot: 3, Hash: []byte{0xfd}},
+		},
+	}
+	return fragments
+}
+
+func BenchmarkDropInertImmutableFragments(b *testing.B) {
+	for _, count := range []int{50, 200} {
+		b.Run(fmt.Sprint(count), func(b *testing.B) {
+			fragments := inertFragmentsFixture(count)
+			working := make([]CandidateFragment, count)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				copy(working, fragments)
+				if got := dropInertImmutableFragments(working, 10, -1); len(got) != count/2 {
+					b.Fatalf("retained %d fragments", len(got))
+				}
+			}
+		})
+	}
+}
+
+func TestDropInertImmutableFragmentsAllocationBound(t *testing.T) {
+	const count = 50
+	fragments := inertFragmentsFixture(count)
+	working := make([]CandidateFragment, count)
+	allocs := testing.AllocsPerRun(100, func() {
+		copy(working, fragments)
+		if got := dropInertImmutableFragments(working, 10, -1); len(got) != count/2 {
+			t.Fatal("retained wrong fragment count")
+		}
+	})
+	require.LessOrEqual(t, allocs, float64(25))
+	copy(working, fragments)
+	kept := dropInertImmutableFragments(working, 10, 0)
+	require.Len(t, kept, count/2+1)
+	require.Equal(t, fragments[0], kept[0])
+}
+
 func loeTip(prefix string, block uint64) ochainsync.Tip {
 	return ochainsync.Tip{
 		Point: ocommon.Point{
