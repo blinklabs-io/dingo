@@ -334,6 +334,9 @@ type ChainSelector struct {
 	deliveredPeerTips   map[ouroboros.ConnectionId]*PeerChainTip
 	eagernessDeliveries map[ouroboros.ConnectionId]eagernessDelivery
 	pendingPeerTips     map[ouroboros.ConnectionId][]peerTipAdmissionCandidate
+	// Replay stores generation IDs, never freshness results; every lookup
+	// rechecks the current ledger generation while the selector lock is held.
+	replayGenerations map[ouroboros.ConnectionId]pendingGenerationSummary
 	// One rolling snapshot per peer; candidate events retain only the bounded
 	// admission updates needed to promote or rebuild that snapshot.
 	pendingPeerTipFrontiers map[ouroboros.ConnectionId]*PeerChainTip
@@ -540,6 +543,36 @@ type peerTipAdmissionCandidate struct {
 	hasFarTipClaim bool
 }
 
+type pendingGenerationSummary struct {
+	// A replaced or resized slice falls back to checking each update directly.
+	first       *peerTipAdmissionCandidate
+	count       int
+	generations []uint64
+}
+
+func summarizePendingGenerations(
+	pending []peerTipAdmissionCandidate,
+) pendingGenerationSummary {
+	summary := pendingGenerationSummary{count: len(pending)}
+	if len(pending) == 0 {
+		return summary
+	}
+	summary.first = &pending[0]
+	seenGenerations := make(map[uint64]struct{})
+	for _, candidate := range pending {
+		generation := candidate.update.HeaderCryptoVerificationGeneration
+		if generation == 0 {
+			continue
+		}
+		if _, seen := seenGenerations[generation]; seen {
+			continue
+		}
+		seenGenerations[generation] = struct{}{}
+		summary.generations = append(summary.generations, generation)
+	}
+	return summary
+}
+
 // peerTipRejectionKey identifies a candidate for rejection reporting: the
 // connection, the observed header point and the claimed tip block.
 type peerTipRejectionKey struct {
@@ -689,7 +722,7 @@ func (cs *ChainSelector) applyPeerTipAdmissionUpdateWithOwnershipLocked(
 		update.PraosView,
 	)
 	trackHashes := cs.trackHashesLocked()
-	peerTip.recordObservedLinkedPoint(
+	peerTip.recordObservedLinkedPointWithOwnership(
 		update.ObservedTip.Point,
 		update.ObservedTip.BlockNumber,
 		cs.genesisWindowSlotsLocked(),
@@ -699,6 +732,7 @@ func (cs *ChainSelector) applyPeerTipAdmissionUpdateWithOwnershipLocked(
 			prevHash: update.ObservedPrevHash,
 			boundary: update.ObservedBoundary,
 		},
+		owned,
 	)
 	if owned {
 		peerTip.recordOwnedObservedTipHistory(
@@ -1464,7 +1498,18 @@ func (cs *ChainSelector) admittedPeerTipPointLocked(
 func (cs *ChainSelector) latestPeerTipCandidateLocked(
 	connId ouroboros.ConnectionId,
 ) *PeerChainTip {
-	for _, candidate := range cs.pendingPeerTips[connId] {
+	pending := cs.pendingPeerTips[connId]
+	if summary, ok := cs.replayGenerations[connId]; ok &&
+		summary.count == len(pending) &&
+		(len(pending) == 0 || summary.first == &pending[0]) {
+		for _, generation := range summary.generations {
+			if !cs.peerTipAdmissionGenerationValueCurrent(generation) {
+				return nil
+			}
+		}
+		return cs.pendingPeerTipFrontiers[connId]
+	}
+	for _, candidate := range pending {
 		if !cs.peerTipAdmissionGenerationCurrent(candidate.update) {
 			return nil
 		}
@@ -1475,7 +1520,14 @@ func (cs *ChainSelector) latestPeerTipCandidateLocked(
 func (cs *ChainSelector) peerTipAdmissionGenerationCurrent(
 	update PeerTipUpdateEvent,
 ) bool {
-	generation := update.HeaderCryptoVerificationGeneration
+	return cs.peerTipAdmissionGenerationValueCurrent(
+		update.HeaderCryptoVerificationGeneration,
+	)
+}
+
+func (cs *ChainSelector) peerTipAdmissionGenerationValueCurrent(
+	generation uint64,
+) bool {
 	if generation == 0 {
 		return true
 	}
@@ -1565,6 +1617,12 @@ func (cs *ChainSelector) appendPeerTipAdmissionFrontierLocked(
 
 func (cs *ChainSelector) rebuildPendingAdmissionStateLocked() {
 	cs.truncateStalePendingPeerTipsLocked()
+	previousGenerations := cs.replayGenerations
+	cs.replayGenerations = make(
+		map[ouroboros.ConnectionId]pendingGenerationSummary,
+		len(cs.pendingPeerTips),
+	)
+	defer func() { cs.replayGenerations = previousGenerations }()
 	type peer struct {
 		connId  ouroboros.ConnectionId
 		connKey string
@@ -1581,6 +1639,7 @@ func (cs *ChainSelector) rebuildPendingAdmissionStateLocked() {
 	peers := make([]peer, 0, len(cs.pendingPeerTips))
 	stagedUpdates := make([]staged, 0, totalPending)
 	for connId, pending := range cs.pendingPeerTips {
+		cs.replayGenerations[connId] = summarizePendingGenerations(pending)
 		peerIndex := len(peers)
 		peers = append(peers, peer{connId: connId, connKey: connId.String()})
 		for i, candidate := range pending {
