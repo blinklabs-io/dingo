@@ -68,6 +68,12 @@ func (l *expiredHistoryLedger) Tip() ochainsync.Tip {
 	}
 }
 
+func (l *expiredHistoryLedger) SettledTip(
+	context.Context,
+) (ochainsync.Tip, error) {
+	return l.Tip(), nil
+}
+
 func (l *expiredHistoryLedger) GetBlock(
 	ocommon.Point,
 ) (models.Block, error) {

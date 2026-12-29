@@ -25,6 +25,7 @@ import (
 	"connectrpc.com/connect"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/gouroboros/ledger"
+	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/utxorpc/go-codegen/utxorpc/v1alpha/cardano"
 	watch "github.com/utxorpc/go-codegen/utxorpc/v1alpha/watch"
@@ -432,6 +433,9 @@ func (s *watchServiceServer) WatchTx(
 		predTree = txPredicateFromWatch(predicate)
 	}
 
+	// An intersect above the applied ledger tip names a block the ledger has
+	// not applied.
+	applied := s.utxorpc.config.LedgerState.Tip()
 	// Get our points
 	var points []ocommon.Point
 	if len(intersect) > 0 {
@@ -441,15 +445,21 @@ func (s *watchServiceServer) WatchTx(
 			); err != nil {
 				return err
 			}
-			blockIdx := blockRef.GetSlot()
-			blockHash := blockRef.GetHash()
-			slot := blockIdx
-			point := ocommon.NewPoint(slot, blockHash)
-			points = append(points, point)
+			if blockRef.GetSlot() > applied.Point.Slot {
+				continue
+			}
+			points = append(points, ocommon.NewPoint(
+				blockRef.GetSlot(), blockRef.GetHash(),
+			))
+		}
+		if len(points) == 0 {
+			return connect.NewError(
+				connect.CodeNotFound,
+				errors.New("no intersection found"),
+			)
 		}
 	} else {
-		point := s.utxorpc.config.LedgerState.Tip().Point
-		points = append(points, point)
+		points = append(points, applied.Point)
 	}
 
 	// The points are in order of preference: start from the first one on the
@@ -510,6 +520,7 @@ func (s *watchServiceServer) WatchTx(
 	// blocks it falls behind on are charged but never need a replay slot.
 	caughtUp := false
 	cursorHash := append([]byte(nil), point.Hash...)
+	cursorSlot := point.Slot
 
 	for {
 		next, err := chainIter.Next(true)
@@ -527,6 +538,21 @@ func (s *watchServiceServer) WatchTx(
 			return s.utxorpc.historyExpiredError(err)
 		}
 		if next == nil {
+			continue
+		}
+		// Only blocks the ledger has applied are watched, as FollowTip
+		// serves them.
+		var tip ochainsync.Tip
+		if !next.Rollback {
+			var ok bool
+			tip, ok, err = s.utxorpc.awaitApplied(ctx, chainIter, next)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				continue
+			}
+		} else if rollbackUndoesNothingSent(next.Point, cursorSlot, cursorHash) {
 			continue
 		}
 		var msgs []*watch.WatchTxResponse
@@ -559,6 +585,7 @@ func (s *watchServiceServer) WatchTx(
 				msgs = append(msgs, fetchedMsgs...)
 			}
 			cursorHash = append([]byte(nil), next.Point.Hash...)
+			cursorSlot = next.Point.Slot
 			s.utxorpc.config.Logger.Debug(
 				"WatchTx processed rollback",
 				"slot", next.Point.Slot,
@@ -566,11 +593,10 @@ func (s *watchServiceServer) WatchTx(
 				"undo_count", len(msgs),
 			)
 		} else {
-			// A block behind the primary chain tip is replayed history and
-			// is charged against the replay limits shared with FollowTip,
+			// A block behind the applied tip is replayed history and is
+			// charged against the replay limits shared with FollowTip,
 			// before it is decoded; a block at the tip is live following.
-			tipNumber := s.utxorpc.config.LedgerState.PrimaryChainTip().BlockNumber
-			if next.Block.Number < tipNumber {
+			if next.Block.Number < tip.BlockNumber {
 				if !caughtUp && releaseReplay == nil {
 					releaseReplay, err = s.utxorpc.replays.acquireSlot(
 						peerAddr,
@@ -615,6 +641,7 @@ func (s *watchServiceServer) WatchTx(
 				appliedTxs: appliedTxs,
 			})
 			cursorHash = append([]byte(nil), next.Block.Hash...)
+			cursorSlot = next.Block.Slot
 		}
 		for _, resp := range msgs {
 			// An undo can carry the transaction its apply already masked;
