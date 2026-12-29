@@ -15,6 +15,7 @@
 package models
 
 import (
+	"errors"
 	"fmt"
 	"math"
 
@@ -22,6 +23,23 @@ import (
 	gcbor "github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
+
+// ErrLeiosKeyWithoutProof is returned for a pool registration certificate whose
+// Leios key has no possession proof. A stored key with no proof means a key
+// that was verified when it registered and was read back from a ledger state
+// snapshot, so a certificate must never produce one.
+var ErrLeiosKeyWithoutProof = errors.New(
+	"pool registration Leios key has no possession proof",
+)
+
+// CheckCertificateLeiosKey rejects a pool registration certificate whose Leios
+// key carries no possession proof.
+func CheckCertificateLeiosKey(cert *lcommon.PoolRegistrationCertificate) error {
+	if cert.LeiosKey != nil && len(cert.LeiosKey.PossessionProof) == 0 {
+		return ErrLeiosKeyWithoutProof
+	}
+	return nil
+}
 
 // PoolRewardAccount extracts the credential tag and pure 28-byte hash from a
 // pool registration certificate's reward account.
@@ -114,6 +132,9 @@ func PoolRegistrationFromCertificate(
 	cert *lcommon.PoolRegistrationCertificate,
 	slot uint64,
 ) (PoolRegistration, error) {
+	if err := CheckCertificateLeiosKey(cert); err != nil {
+		return PoolRegistration{}, err
+	}
 	rewardTag, rewardAccount, err := PoolRewardAccount(cert)
 	if err != nil {
 		return PoolRegistration{}, err

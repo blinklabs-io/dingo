@@ -16,6 +16,8 @@ package leios
 
 import (
 	"encoding/hex"
+	"io"
+	"log/slog"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -686,4 +688,38 @@ func TestVoteManagerPoolBoundKeyStopsVotingWhenRegistrationRotates(
 			) == 1
 		}, testutil.AsyncWait, 10*time.Millisecond)
 	})
+}
+
+// A registered key read from ledger state has no possession proof: the state
+// keeps the key and the epoch it was registered in, and the proof was checked
+// when it was registered. The committee must count such a key, while a key
+// that does carry a proof still has to verify.
+func TestResolveOnChainKeysCountsAKeyWithoutProof(t *testing.T) {
+	t.Parallel()
+
+	stateKey := testLeiosKey(t, 21)
+	certKey := testLeiosKey(t, 22)
+	forged := testLeiosKey(t, 23)
+	forged.PossessionProof = certKey.PossessionProof
+	provider := &fakeLeiosKeyProvider{
+		keys: map[string]*lcommon.LeiosKey{
+			"state":  {PublicKey: stateKey.PublicKey},
+			"cert":   certKey,
+			"forged": forged,
+		},
+	}
+	mgr := &VoteManager{
+		keyProvider:    provider,
+		keyProofDomain: lcommon.DijkstraBlsProofDomainPop,
+		logger:         slog.New(slog.NewJSONHandler(io.Discard, nil)),
+	}
+
+	verified, err := mgr.resolveOnChainKeys(
+		9,
+		[]string{"state", "cert", "forged"},
+	)
+	require.NoError(t, err)
+	require.Contains(t, verified, "state")
+	require.Contains(t, verified, "cert")
+	require.NotContains(t, verified, "forged")
 }

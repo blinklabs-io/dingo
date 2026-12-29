@@ -1765,6 +1765,52 @@ func parseSnapshotPoolParams(
 	return pool, nil
 }
 
+// decodeLeiosKeyState decodes a registered key as a pool state record holds
+// it: [publicKey, registrationEpoch]. It reports false when data is not that
+// shape, which is how a key with its possession proof is told apart.
+func decodeLeiosKeyState(data []byte) (
+	*lcommon.LeiosKey,
+	*uint64,
+	bool,
+	error,
+) {
+	if len(data) == 0 || data[0]>>5 != 4 {
+		return nil, nil, false, nil
+	}
+	fields, err := decodeRawArray(data)
+	if err != nil {
+		return nil, nil, true, fmt.Errorf(
+			"decoding pool state Leios key: %w", err,
+		)
+	}
+	if len(fields) != 2 || len(fields[0]) == 0 || len(fields[1]) == 0 ||
+		fields[0][0]>>5 != 2 || fields[1][0]>>5 != 0 {
+		return nil, nil, false, nil
+	}
+	var publicKey []byte
+	if _, err := cbor.Decode(fields[0], &publicKey); err != nil {
+		return nil, nil, true, fmt.Errorf(
+			"decoding pool state Leios public key: %w", err,
+		)
+	}
+	var epoch uint64
+	if _, err := cbor.Decode(fields[1], &epoch); err != nil {
+		return nil, nil, true, fmt.Errorf(
+			"decoding pool state Leios registration epoch: %w", err,
+		)
+	}
+	if len(publicKey) != lcommon.LeiosBlsUncompressedPublicKeySize &&
+		len(publicKey) != lcommon.LeiosBlsCompressedPublicKeySize {
+		return nil, nil, true, fmt.Errorf(
+			"pool state Leios key has a %d-byte public key, expected %d or %d",
+			len(publicKey),
+			lcommon.LeiosBlsUncompressedPublicKeySize,
+			lcommon.LeiosBlsCompressedPublicKeySize,
+		)
+	}
+	return &lcommon.LeiosKey{PublicKey: publicKey}, &epoch, true, nil
+}
+
 func decodeOptionalLeiosKey(data []byte) (
 	*lcommon.LeiosKey,
 	*uint64,
@@ -1784,6 +1830,14 @@ func decodeOptionalLeiosKey(data []byte) (
 	var registrationEpoch *uint64
 	switch len(fields) {
 	case 1:
+		// A pool state record stores its registered key as a one-entry
+		// list holding the proven public key and the epoch it was
+		// registered in. The proof is not kept once it has been verified.
+		if key, epoch, ok, stateErr := decodeLeiosKeyState(
+			fields[0],
+		); ok || stateErr != nil {
+			return key, epoch, stateErr
+		}
 		keyData = fields[0]
 	case 2:
 		var epoch uint64
