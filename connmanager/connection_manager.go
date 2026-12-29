@@ -1089,11 +1089,14 @@ func (c *ConnectionManager) addConnectionImplWithAdmission(
 		// The connection error can arrive before the connection's
 		// mini-protocol callbacks have returned. Stop waits on goroutineWg,
 		// so hold it until they have, or Stop reports success while a
-		// callback still runs. This runs after the connection is removed and
-		// its close handlers have run, so it delays nothing but Stop.
+		// callback still runs. The wait has no bound of its own: Stop's
+		// context is the bound, so a callback that outlasts
+		// ouroborosCloseTimeout makes Stop fail rather than succeed. This
+		// runs after the connection is removed and its close handlers have
+		// run, so it delays nothing but Stop.
 		defer closeConnAndLog(
 			c.config.Logger,
-			OuroborosCloser{Conn: conn},
+			OuroborosCloser{Conn: conn, Unbounded: true},
 			"error waiting for connection callbacks",
 			"peer_addr", peerAddr,
 		)

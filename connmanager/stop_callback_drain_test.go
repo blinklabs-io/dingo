@@ -28,17 +28,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Stop must not report success while a mini-protocol callback of a managed
-// connection is still running, even when the peer already dropped the
-// connection and the watcher removed it from the connection map.
-func TestStopWaitsForCallbackOfPeerClosedConnection(t *testing.T) {
-	t.Parallel()
+// startPeerClosedConnWithBlockedCallback registers a connection whose
+// keepalive callback is blocked, then has the peer drop the connection and
+// waits for the watcher to remove it from the connection map. It returns the
+// manager, an idempotent release for the callback, and a wait for the
+// callback to return.
+func startPeerClosedConnWithBlockedCallback(
+	t *testing.T,
+) (*ConnectionManager, func(), func()) {
+	t.Helper()
 
 	inCallback := make(chan struct{})
 	release := make(chan struct{})
 	var releaseOnce sync.Once
 	releaseCallback := func() { releaseOnce.Do(func() { close(release) }) }
-	defer releaseCallback()
 	var enterOnce sync.Once
 	var callbackReturned sync.WaitGroup
 	callbackReturned.Add(1)
@@ -109,6 +112,18 @@ func TestStopWaitsForCallbackOfPeerClosedConnection(t *testing.T) {
 		"watcher never removed the peer-closed connection",
 	)
 
+	return cm, releaseCallback, callbackReturned.Wait
+}
+
+// Stop must not report success while a mini-protocol callback of a managed
+// connection is still running, even when the peer already dropped the
+// connection and the watcher removed it from the connection map.
+func TestStopWaitsForCallbackOfPeerClosedConnection(t *testing.T) {
+	t.Parallel()
+
+	cm, releaseCallback, waitCallback := startPeerClosedConnWithBlockedCallback(t)
+	defer releaseCallback()
+
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
 	require.Error(
@@ -117,10 +132,29 @@ func TestStopWaitsForCallbackOfPeerClosedConnection(t *testing.T) {
 	)
 
 	releaseCallback()
-	callbackReturned.Wait()
+	waitCallback()
 	stopCtx, stopCancel := context.WithTimeout(
 		context.Background(), testutil.AsyncWait,
 	)
 	defer stopCancel()
 	require.NoError(t, cm.Stop(stopCtx))
+}
+
+// The watcher must not give up on a callback after ouroborosCloseTimeout:
+// Stop's context is the only bound, so a callback that outlasts the close
+// timeout still makes Stop fail instead of report success.
+func TestStopFailsWhenPeerClosedConnCallbackOutlastsCloseTimeout(t *testing.T) {
+	t.Parallel()
+
+	cm, releaseCallback, _ := startPeerClosedConnWithBlockedCallback(t)
+	defer releaseCallback()
+
+	ctx, cancel := context.WithTimeout(
+		context.Background(), ouroborosCloseTimeout+2*time.Second,
+	)
+	defer cancel()
+	require.Error(
+		t, cm.Stop(ctx),
+		"Stop returned nil after the close timeout while a callback was still running",
+	)
 }
