@@ -48,6 +48,25 @@ func syncTargetAvailable(cs *ChainSelector, conn ouroboros.ConnectionId) bool {
 	return ok
 }
 
+func TestBestKnownBlockNumberGenesisAboveInlineCapacity(t *testing.T) {
+	t.Parallel()
+	cs := NewChainSelector(ChainSelectorConfig{
+		GenesisMode:        true,
+		SecurityParam:      20,
+		GenesisWindowSlots: 100,
+		MaxTrackedPeers:    100,
+	})
+	for i := 1; i <= 2; i++ {
+		feedChain(cs, corrConn(i), "shared", 910, 1000, 10)
+	}
+	for i := 3; i <= 66; i++ {
+		tip := genesisTip(1000, fmt.Sprintf("unconfirmed-%d", i), uint64(100+i))
+		cs.peerTips[corrConn(i)] = &PeerChainTip{Tip: tip}
+	}
+	require.Len(t, cs.peerTips, 66)
+	assert.Equal(t, uint64(100), cs.bestKnownBlockNumber())
+}
+
 // A frontier no other peer confirms must not make other candidates look
 // behind, and the default configuration (no corroboration threshold) must hold
 // the same line.
