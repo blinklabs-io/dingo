@@ -100,6 +100,13 @@ type RewardWithdrawalReader interface {
 // the boundary slot, which no block advances the tip to, so a tip at the
 // snapshot slot does not show that the pool states are still SNAP's.
 func (ls *LedgerState) boundaryCurrent(txn ledgerdb.Txn, slot uint64) bool {
+	// A transaction that staged a rollback to or before slot has discarded
+	// every committed change past the target, so the set's tip and journals
+	// describe a chain it no longer sees. Its pool view applies the rollback
+	// itself, and a history read cannot be answered over staged changes.
+	if ls.stagedRollbackAtOrBefore(txn, slot) {
+		return true
+	}
 	tr, ok := ls.readSet(txn).(UtxoSetTipReader)
 	if !ok {
 		return false
@@ -127,6 +134,20 @@ func (ls *LedgerState) boundaryCurrent(txn ledgerdb.Txn, slot uint64) bool {
 	}
 	ls.utxoSetMu.Unlock()
 	return !ls.poolsChangedAfter(txn, slot)
+}
+
+// stagedRollbackAtOrBefore reports whether a batch txn sees staged a rollback
+// to slot or earlier.
+func (ls *LedgerState) stagedRollbackAtOrBefore(
+	txn ledgerdb.Txn,
+	slot uint64,
+) bool {
+	for _, o := range ls.stagedOps(txn) {
+		if o.rollbackTo != nil && *o.rollbackTo <= slot {
+			return true
+		}
+	}
+	return false
 }
 
 // poolsChangedAfter reports whether a pool changed after slot in the set's
