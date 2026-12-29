@@ -110,3 +110,22 @@ func TestReplayGenerationSummaryRechecksDistinctGenerations(t *testing.T) {
 	require.Nil(t, cs.latestPeerTipCandidateLocked(connID))
 	require.Equal(t, map[uint64]int{7: 4, 8: 3, 9: 1}, checks)
 }
+
+func TestSummarizePendingGenerations(t *testing.T) {
+	t.Parallel()
+	var empty []peerTipAdmissionCandidate
+	require.Equal(t, pendingGenerationSummary{}, summarizePendingGenerations(empty))
+
+	pending := []peerTipAdmissionCandidate{
+		{update: PeerTipUpdateEvent{HeaderCryptoVerificationGeneration: 0}},
+		{update: PeerTipUpdateEvent{HeaderCryptoVerificationGeneration: 7}},
+		{update: PeerTipUpdateEvent{HeaderCryptoVerificationGeneration: 7}},
+		{update: PeerTipUpdateEvent{HeaderCryptoVerificationGeneration: 0}},
+		{update: PeerTipUpdateEvent{HeaderCryptoVerificationGeneration: 8}},
+		{update: PeerTipUpdateEvent{HeaderCryptoVerificationGeneration: 7}},
+	}
+	summary := summarizePendingGenerations(pending)
+	require.Same(t, &pending[0], summary.first)
+	require.Equal(t, len(pending), summary.count)
+	require.Equal(t, []uint64{7, 8}, summary.generations)
+}

@@ -549,6 +549,29 @@ type pendingGenerationSummary struct {
 	generations []uint64
 }
 
+func summarizePendingGenerations(
+	pending []peerTipAdmissionCandidate,
+) pendingGenerationSummary {
+	summary := pendingGenerationSummary{count: len(pending)}
+	if len(pending) == 0 {
+		return summary
+	}
+	summary.first = &pending[0]
+	seenGenerations := make(map[uint64]struct{})
+	for _, candidate := range pending {
+		generation := candidate.update.HeaderCryptoVerificationGeneration
+		if generation == 0 {
+			continue
+		}
+		if _, seen := seenGenerations[generation]; seen {
+			continue
+		}
+		seenGenerations[generation] = struct{}{}
+		summary.generations = append(summary.generations, generation)
+	}
+	return summary
+}
+
 // peerTipRejectionKey identifies a candidate for rejection reporting: the
 // connection, the observed header point and the claimed tip block.
 type peerTipRejectionKey struct {
@@ -1581,19 +1604,8 @@ func (cs *ChainSelector) rebuildPendingAdmissionStateLocked() {
 	var stagedUpdates []staged
 	for connId, pending := range cs.pendingPeerTips {
 		connKey := connId.String()
-		summary := pendingGenerationSummary{count: len(pending)}
-		seenGenerations := make(map[uint64]struct{})
-		if len(pending) > 0 {
-			summary.first = &pending[0]
-		}
+		cs.replayGenerations[connId] = summarizePendingGenerations(pending)
 		for i, candidate := range pending {
-			generation := candidate.update.HeaderCryptoVerificationGeneration
-			if generation != 0 {
-				if _, seen := seenGenerations[generation]; !seen {
-					seenGenerations[generation] = struct{}{}
-					summary.generations = append(summary.generations, generation)
-				}
-			}
 			stagedUpdates = append(stagedUpdates, staged{
 				connId:  connId,
 				connKey: connKey,
@@ -1601,7 +1613,6 @@ func (cs *ChainSelector) rebuildPendingAdmissionStateLocked() {
 				id:      candidate.update.AdmissionID,
 			})
 		}
-		cs.replayGenerations[connId] = summary
 	}
 	slices.SortFunc(stagedUpdates, func(a, b staged) int {
 		if result := cmp.Compare(a.id, b.id); result != 0 {
