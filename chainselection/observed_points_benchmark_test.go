@@ -130,6 +130,38 @@ func BenchmarkObservedPointFrontierPerHeader(b *testing.B) {
 	}
 }
 
+func TestObservedPointFrontierHashOwnership(t *testing.T) {
+	t.Run("staged update", func(t *testing.T) {
+		f := newObservedBenchFixture(20, 100)
+		update := observedBenchUpdate(f, 1)
+		wantHash := append([]byte(nil), update.ObservedTip.Point.Hash...)
+		require.Equal(t, PeerTipUpdateAccepted,
+			f.selector.PreparePeerTipAdmissionDisposition(update))
+		candidate := f.selector.pendingPeerTips[update.ConnectionId][0]
+		frontier := f.selector.pendingPeerTipFrontiers[update.ConnectionId]
+		require.Len(t, frontier.observedPoints, 1)
+		require.True(t,
+			&frontier.observedPoints[0].Hash[0] ==
+				&candidate.update.ObservedTip.Point.Hash[0])
+
+		update.ObservedTip.Point.Hash[0] ^= 0xff
+		require.Equal(t, wantHash, frontier.observedPoints[0].Hash)
+		update.ObservedTip.Point.Hash[0] ^= 0xff
+		f.selector.RecordDeliveredPeerTip(update)
+		require.True(t, f.selector.CommitPeerTipAdmission(update))
+		require.Equal(t, wantHash,
+			f.selector.peerTips[update.ConnectionId].observedPoints[0].Hash)
+	})
+
+	t.Run("external point", func(t *testing.T) {
+		point := ocommon.Point{Slot: 1, Hash: []byte{1, 2, 3}}
+		peer := &PeerChainTip{}
+		peer.recordObservedLinkedPoint(point, 1, 100, 20, true, deliveredLink{})
+		point.Hash[0] = 9
+		require.Equal(t, []byte{1, 2, 3}, peer.observedPoints[0].Hash)
+	})
+}
+
 // measureObservedPointFrontierAllocs returns allocated objects and bytes per
 // header. Bytes are needed as well as objects: a regression that copies the
 // retained frontier into one new array per header allocates few objects.

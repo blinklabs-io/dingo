@@ -722,7 +722,7 @@ func (cs *ChainSelector) applyPeerTipAdmissionUpdateWithOwnershipLocked(
 		update.PraosView,
 	)
 	trackHashes := cs.trackHashesLocked()
-	peerTip.recordObservedLinkedPoint(
+	peerTip.recordObservedLinkedPointWithOwnership(
 		update.ObservedTip.Point,
 		update.ObservedTip.BlockNumber,
 		cs.genesisWindowSlotsLocked(),
@@ -732,6 +732,7 @@ func (cs *ChainSelector) applyPeerTipAdmissionUpdateWithOwnershipLocked(
 			prevHash: update.ObservedPrevHash,
 			boundary: update.ObservedBoundary,
 		},
+		owned,
 	)
 	if owned {
 		peerTip.recordOwnedObservedTipHistory(
