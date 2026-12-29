@@ -4874,7 +4874,24 @@ func rewardCredentialRefs(
 	poolInputs []*models.RewardPoolInput,
 	stakeInputs []*models.RewardStakeInput,
 ) []models.StakeCredentialRef {
-	refsByKey := make(map[string]models.StakeCredentialRef)
+	validCount := 0
+	for _, input := range poolInputs {
+		if input != nil &&
+			len(input.RewardAccount) == rewards.CredentialHashSize {
+			validCount++
+		}
+	}
+	for _, input := range stakeInputs {
+		if input != nil && len(input.StakingKey) == rewards.CredentialHashSize {
+			validCount++
+		}
+	}
+	refsByKey := make(map[[1 + rewards.CredentialHashSize]byte]int)
+	refs := make(
+		[]models.StakeCredentialRef,
+		0,
+		validCount,
+	)
 	for _, input := range poolInputs {
 		if input == nil ||
 			len(input.RewardAccount) != rewards.CredentialHashSize {
@@ -4884,7 +4901,7 @@ func rewardCredentialRefs(
 			input.RewardAccountCredentialTag,
 			input.RewardAccount,
 		)
-		refsByKey[ref.MapKey()] = ref
+		refs = appendRewardCredentialRef(refs, refsByKey, ref)
 	}
 	for _, input := range stakeInputs {
 		if input == nil || len(input.StakingKey) != rewards.CredentialHashSize {
@@ -4894,14 +4911,31 @@ func rewardCredentialRefs(
 			input.CredentialTag,
 			input.StakingKey,
 		)
-		refsByKey[ref.MapKey()] = ref
-	}
-	refs := make([]models.StakeCredentialRef, 0, len(refsByKey))
-	for _, ref := range refsByKey {
-		refs = append(refs, ref)
+		refs = appendRewardCredentialRef(refs, refsByKey, ref)
 	}
 	sortRewardCredentialRefs(refs)
 	return refs
+}
+
+func appendRewardCredentialRef(
+	refs []models.StakeCredentialRef,
+	refsByKey map[[1 + rewards.CredentialHashSize]byte]int,
+	ref models.StakeCredentialRef,
+) []models.StakeCredentialRef {
+	key := rewardCredentialRefKey(ref)
+	if idx, ok := refsByKey[key]; ok {
+		refs[idx] = ref
+		return refs
+	}
+	refsByKey[key] = len(refs)
+	return append(refs, ref)
+}
+
+func rewardCredentialRefKey(ref models.StakeCredentialRef) [1 + rewards.CredentialHashSize]byte {
+	var key [1 + rewards.CredentialHashSize]byte
+	key[0] = ref.Tag
+	copy(key[1:], ref.Key)
+	return key
 }
 
 func sortRewardCredentialRefs(refs []models.StakeCredentialRef) {
