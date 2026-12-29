@@ -629,9 +629,8 @@ func parseCborTxOut(
 	}
 
 	addr := txOut.Address()
-	pkh := addr.PaymentKeyHash()
-	if pkh != zeroBlake2b224 {
-		result.PaymentKey = pkh.Bytes()
+	if models.HasPaymentCredential(addr) {
+		result.PaymentKey = addr.PaymentKeyHash().Bytes()
 	}
 	skh := addr.StakeKeyHash()
 	if skh != zeroBlake2b224 {

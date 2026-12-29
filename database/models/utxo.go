@@ -359,7 +359,7 @@ func AppendUtxoAddressOrBranchMode(
 	zeroHash := lcommon.NewBlake2b224(nil)
 	pk := addr.PaymentKeyHash()
 	sk := addr.StakeKeyHash()
-	hasPayment := pk != zeroHash
+	hasPayment := HasPaymentCredential(addr)
 	hasStake := sk != zeroHash
 	paymentScript := PaymentScriptFromAddress(addr)
 	switch {
@@ -700,9 +700,8 @@ func UtxoLedgerToModel(
 		OutputIdx: utxo.Id.Index(),
 	}
 	var zeroHash ledger.Blake2b224
-	pkh := outAddr.PaymentKeyHash()
-	if pkh != zeroHash {
-		ret.PaymentKey = pkh.Bytes()
+	if HasPaymentCredential(outAddr) {
+		ret.PaymentKey = outAddr.PaymentKeyHash().Bytes()
 	}
 	// The low bit of the address type distinguishes a script payment
 	// credential from a key-hash credential. Byron addresses (type
@@ -761,6 +760,22 @@ func StakeCredentialTagFromAddress(addr ledger.Address) (uint8, bool) {
 		return 1, true
 	default:
 		return 0, false
+	}
+}
+
+// HasPaymentCredential reports whether addr carries a payment credential.
+// PaymentKeyHash returns the zero hash both for an address with no payment
+// part and for a credential whose hash is 28 zero bytes, so it cannot tell the
+// two apart. A Byron root hash counts only when non-zero.
+func HasPaymentCredential(addr ledger.Address) bool {
+	if addr.Type() == lcommon.AddressTypeByron {
+		return addr.PaymentKeyHash() != lcommon.NewBlake2b224(nil)
+	}
+	switch addr.PayloadPayload().(type) {
+	case lcommon.AddressPayloadKeyHash, lcommon.AddressPayloadScriptHash:
+		return true
+	default:
+		return false
 	}
 }
 

@@ -4124,7 +4124,7 @@ func parseAddressOrPaymentCred(
 	}
 	// Reject inputs without a payment part (e.g. stake addresses), which
 	// the Blockfrost address endpoints treat as malformed.
-	if addr.PaymentKeyHash() == lcommon.NewBlake2b224(nil) {
+	if !models.HasPaymentCredential(addr) {
 		return lcommon.Address{}, false, fmt.Errorf(
 			"address has no payment part: %w",
 			ErrInvalidAddress,
@@ -4141,9 +4141,9 @@ func exactAddressCandidates(
 ) (models.UtxoAddressPattern, bool) {
 	var pattern models.UtxoAddressPattern
 	zero := lcommon.NewBlake2b224(nil)
-	if pk := addr.PaymentKeyHash(); pk != zero {
+	if models.HasPaymentCredential(addr) {
 		script := models.PaymentScriptFromAddress(addr)
-		pattern.PaymentPart = pk.Bytes()
+		pattern.PaymentPart = addr.PaymentKeyHash().Bytes()
 		pattern.PaymentScript = &script
 	}
 	if sk := addr.StakeKeyHash(); sk != zero {

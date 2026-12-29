@@ -1125,3 +1125,26 @@ func TestNodeAdapterAddressAssetUTXOsByPaymentCredential(t *testing.T) {
 	require.Equal(t, base.String(), lovelace[0].Address)
 	require.Equal(t, "3000000", lovelace[0].Amount[0].Quantity)
 }
+
+func TestNodeAdapterAddressWithZeroPaymentHash(t *testing.T) {
+	t.Parallel()
+	for name, paymentByte := range map[string]byte{
+		"other hash (control)": 0x81,
+		"zero hash":            0x00,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			adapter, raw, db := newDBBackedAdapter(t)
+			addr, _, _ := testKeyAddress(t, paymentByte, 0)
+			tx := seedAddressOutput(
+				t, raw, db, addr, fill32(0x11), 10, 5_000_000, nil, nil,
+			)
+			linkAddressTransaction(t, raw, addr, tx.ID, 10)
+
+			got, err := adapter.AddressTotal(t.Context(), addr.String())
+			require.NoError(t, err)
+			require.Equal(t, "5000000", got.ReceivedSum[0].Quantity)
+			require.Equal(t, 1, got.TxCount)
+		})
+	}
+}
