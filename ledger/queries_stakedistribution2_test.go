@@ -24,6 +24,7 @@ import (
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
 	dbtypes "github.com/blinklabs-io/dingo/database/types"
+	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
@@ -461,4 +462,95 @@ func TestQueryShelleyStakeDistributions_KeepPoolWhoseDelegatorsHoldNoStake(
 	assert.True(t, ok, "GetStakeDistribution: pool whose delegator holds no stake missing")
 	_, ok = dist.Results[lcommon.PoolId(pkhD)]
 	assert.False(t, ok, "GetStakeDistribution: an undelegated pool is not reported")
+}
+
+// The ledger's IndividualPoolStake writes a pool's BLS key state as a fourth
+// element only when the pool has registered one, and GetStakeDistribution2
+// carries it from the live registration. A keyless pool keeps three elements,
+// and no pool has a key before the Dijkstra era.
+func TestQueryShelleyStakeDistribution2_KeyedDijkstraPoolCarriesBlsKey(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	blsKey := bytes.Repeat([]byte{0x5a}, 96)
+	registeredIn := uint64(0)
+	for _, tc := range []struct {
+		name  string
+		era   eras.EraDesc
+		keyed []any
+	}{
+		{name: "conway", era: eras.ConwayEraDesc},
+		{
+			name:  "dijkstra",
+			era:   eras.DijkstraEraDesc,
+			keyed: []any{[]any{blsKey, registeredIn}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			db := fxOpenDB(t)
+			ls := newPoolDistr2Ledger(t, db)
+			keylessID := bytes.Repeat([]byte{0x11}, 28)
+			keyedID := bytes.Repeat([]byte{0x22}, 28)
+			keyless := seedLiveStakeFixture(
+				t, ls.db, keylessID, bytes.Repeat([]byte{0xaa}, 32),
+				1_000_000, 1,
+			)
+			keyed := seedLiveStakeFixtureRegistration(t, ls.db,
+				&models.PoolRegistration{
+					PoolKeyHash:               keyedID,
+					VrfKeyHash:                bytes.Repeat([]byte{0xbb}, 32),
+					AddedSlot:                 1,
+					Pledge:                    dbtypes.Uint64(1),
+					Cost:                      dbtypes.Uint64(1),
+					LeiosKeyPublic:            blsKey,
+					LeiosKeyPossessionProof:   bytes.Repeat([]byte{0x5b}, 48),
+					LeiosKeyRegistrationEpoch: &registeredIn,
+					Owners: []models.PoolRegistrationOwner{
+						{KeyHash: keyedID},
+					},
+				},
+				3_000_000,
+			)
+			seedTestStakedOutput(t, ls, append(bytes.Clone(keylessID), 0, 0, 0, 0), 0, keylessID, 1_000_000)
+			seedTestStakedOutput(t, ls, append(bytes.Clone(keyedID), 0, 0, 0, 0), 0, keyedID, 3_000_000)
+			seedLiveTip(t, ls)
+			ls.currentEra = tc.era
+			ls.publishSnapshotsLocked()
+
+			result, err := ls.Query(
+				t.Context(), inLedgerEra(t, ls, stakeDistribution2Query()),
+				QueryPoint{},
+			)
+			require.NoError(t, err)
+			encoded, err := cbor.Encode(&result)
+			require.NoError(t, err)
+			var reply []struct {
+				cbor.StructAsArray
+				Pools map[lcommon.PoolId]cbor.RawMessage
+				Total uint64
+			}
+			_, err = cbor.Decode(encoded, &reply)
+			require.NoError(t, err)
+			require.Len(t, reply, 1)
+
+			for pool, maybe := range map[lcommon.PoolKeyHash][]any{
+				keyless: nil,
+				keyed:   tc.keyed,
+			} {
+				var fields []cbor.RawMessage
+				_, err := cbor.Decode(reply[0].Pools[lcommon.PoolId(pool)], &fields)
+				require.NoError(t, err)
+				if maybe == nil {
+					require.Len(t, fields, 3)
+					continue
+				}
+				require.Len(t, fields, 4)
+				want, err := cbor.Encode(maybe)
+				require.NoError(t, err)
+				require.Equal(t, want, []byte(fields[3]))
+			}
+		})
+	}
 }

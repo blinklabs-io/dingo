@@ -68,8 +68,7 @@ func (ls *LedgerState) queryShelleyPoolDistr2(ctx context.Context, q *olocalstat
 		return nil, err
 	}
 	// From the Dijkstra era each entry also carries the pool's BLS key
-	// state, as frozen in the snapshot with its stake. GetStakeDistribution2
-	// drops the field when a pool has no key, so it keeps three elements.
+	// state, as frozen in the snapshot with its stake.
 	withBlsKey, err := ls.queryReplyEraAtLeast(
 		ctx, at, txn, eras.DijkstraEraDesc.Id,
 	)
@@ -168,6 +167,10 @@ func (ls *LedgerState) queryShelleyStakeDistribution2(
 			Fraction: live.fraction(pool.stake, tagged),
 			Stake:    pool.stake,
 			VrfHash:  pool.vrfKeyHash,
+			// The ledger's IndividualPoolStake writes the BLS key as a
+			// fourth element only when the pool has one.
+			WithBlsKey: pool.blsKey != nil,
+			BlsKey:     pool.blsKey,
 		}
 	}
 	return []any{[]any{pools, live.totalActiveStake}}, nil
