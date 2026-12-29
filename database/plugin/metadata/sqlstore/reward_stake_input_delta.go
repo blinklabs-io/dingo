@@ -480,14 +480,21 @@ WHERE first_epoch <= ? AND `
 		capacity = min(capacity, 1024)
 	}
 	ret := make([]*models.RewardStakeInput, 0, capacity)
+	var slab []models.RewardStakeInput
+	nextSlabSize := 1
 	for rows.Next() {
 		var id, tag int64
 		var stake string
-		input := &models.RewardStakeInput{
-			Epoch:        uint64(epoch),
-			CapturedSlot: uint64(mark.capturedSlot),
-			BoundarySlot: uint64(mark.boundarySlot),
+		if len(slab) == 0 {
+			// Growing slabs keep short range reads small and returned pointers stable.
+			slab = make([]models.RewardStakeInput, nextSlabSize)
+			nextSlabSize = min(nextSlabSize*2, 256)
 		}
+		input := &slab[0]
+		slab = slab[1:]
+		input.Epoch = uint64(epoch)
+		input.CapturedSlot = uint64(mark.capturedSlot)
+		input.BoundarySlot = uint64(mark.boundarySlot)
 		if err := rows.Scan(
 			&id, &input.PoolKeyHash, &input.StakingKey, &tag, &stake,
 			&input.Owner, &input.Registered,
