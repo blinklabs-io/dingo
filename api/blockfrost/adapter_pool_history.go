@@ -37,23 +37,32 @@ func (a *NodeAdapter) knownPool(
 	if err != nil {
 		return nil, nil, err
 	}
-	db := a.db()
-	txn := db.Transaction(ctx, false)
+	txn := a.db().Transaction(ctx, false)
 	defer txn.Release()
-	pool, err := db.Metadata().GetPool(
+	pool, err := a.registeredPool(poolKeyHash, txn)
+	if err != nil {
+		return nil, nil, err
+	}
+	return poolKeyHash, pool, nil
+}
+
+// registeredPool is knownPool in the caller's transaction.
+func (a *NodeAdapter) registeredPool(
+	poolKeyHash []byte,
+	txn *database.Txn,
+) (*models.Pool, error) {
+	pool, err := a.db().Metadata().GetPool(
 		lcommon.PoolKeyHash(poolKeyHash), true, txn.Metadata(),
 	)
 	if err != nil {
-		return nil, nil, fmt.Errorf("get pool %x: %w", poolKeyHash, err)
+		return nil, fmt.Errorf("get pool %x: %w", poolKeyHash, err)
 	}
 	if pool == nil {
-		return nil, nil, fmt.Errorf(
-			"pool %x: %w",
-			poolKeyHash,
-			models.ErrPoolNotFound,
+		return nil, fmt.Errorf(
+			"pool %x: %w", poolKeyHash, models.ErrPoolNotFound,
 		)
 	}
-	return poolKeyHash, pool, nil
+	return pool, nil
 }
 
 // PoolsRetired returns the pools whose retirement has taken effect.

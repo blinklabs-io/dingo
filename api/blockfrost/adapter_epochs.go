@@ -663,6 +663,12 @@ func (a *NodeAdapter) EpochPoolStakes(
 	if err != nil {
 		return nil, 0, err
 	}
+	// Blockfrost answers 404 for a pool that never registered.
+	if total == 0 {
+		if _, _, err := a.knownPool(ctx, poolID); err != nil {
+			return nil, 0, err
+		}
+	}
 	ret := make([]EpochPoolStakeInfo, 0, len(rows))
 	for _, row := range rows {
 		address, err := a.stakeAddressFromTag(row.CredentialTag, row.StakingKey)
@@ -815,6 +821,12 @@ func (a *NodeAdapter) EpochPoolBlocks(
 	)
 	if err != nil {
 		return nil, 0, fmt.Errorf("get epoch %d pool blocks: %w", epoch, err)
+	}
+	// Blockfrost answers 404 for a pool that never registered.
+	if total == 0 {
+		if _, err := a.registeredPool(poolKeyHash, txn); err != nil {
+			return nil, 0, err
+		}
 	}
 	return hexHashes(hashes), total, nil
 }

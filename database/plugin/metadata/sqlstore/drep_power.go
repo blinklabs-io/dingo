@@ -228,7 +228,7 @@ func (s drepPowerOps) withDRepPowerBatch(
 			// The rollback may have undone identity inserts the flushed
 			// rows resolved, as sqlTxn.RollbackTo may.
 			if tx, ok := unwrapQueryer(db).(*sql.Tx); ok && s.store != nil {
-				s.store.assetIDs.discard(tx)
+				s.store.discardPendingIDs(tx)
 			}
 		}
 		_, releaseErr := db.ExecContext(ctx, "RELEASE SAVEPOINT "+savepoint)

@@ -735,7 +735,7 @@ func (s *Store) closePreparedStatements() {
 	s.stmtsInvalidated = true
 	s.stmtMu.Unlock()
 	// The identity table may be replaced along with the statements.
-	s.assetIDs.reset()
+	s.resetIDCaches()
 	for _, stmt := range idle {
 		_ = stmt.Close()
 	}

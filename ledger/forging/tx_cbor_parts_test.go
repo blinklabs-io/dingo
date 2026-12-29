@@ -16,10 +16,28 @@ package forging
 
 import (
 	"encoding/hex"
+	"fmt"
 	"testing"
 
+	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/stretchr/testify/require"
 )
+
+func splitTxCbor(txCbor []byte) (cbor.RawMessage, cbor.RawMessage, error) {
+	parts, _, err := splitTxCborParts(txCbor)
+	if err != nil {
+		return nil, nil, err
+	}
+	return cbor.RawMessage(parts[0]), cbor.RawMessage(parts[1]), nil
+}
+
+func dijkstraBlockTransactionCbor(txCbor []byte) (cbor.RawMessage, error) {
+	parts, count, err := decodeTxCBORParts(txCbor)
+	if err != nil {
+		return nil, fmt.Errorf("decode Dijkstra tx as array: %w", err)
+	}
+	return dijkstraBlockTransactionParts(parts, count)
+}
 
 func TestSplitTxCborViewsDoNotOverwriteAdjacentParts(t *testing.T) {
 	t.Parallel()

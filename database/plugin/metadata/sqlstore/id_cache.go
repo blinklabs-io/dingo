@@ -25,29 +25,43 @@ import (
 // a few tens of megabytes.
 const assetIdentityCacheSize = 1 << 17
 
-// assetIdentityCache maps an asset to its asset_identity id. Rows are never
+// addressIDCacheSize bounds the resolved address ids a Store keeps. Mainnet
+// holds tens of millions of addresses, but a sync touches a hot working set
+// of exchange, script and active wallet addresses. An entry costs a key of
+// about 60 bytes, a map slot and an id, so this holds that set in about 30
+// MB.
+const addressIDCacheSize = 1 << 18
+
+// credentialIDCacheSize bounds the resolved credential ids a Store keeps.
+// Every output names a payment and a stake credential, and a 28-byte key is
+// cheaper than an address, so this holds twice as many entries in about 40
+// MB.
+const credentialIDCacheSize = 1 << 19
+
+// idCache maps a dictionary key to its row id: an asset to its asset_identity
+// id, or an address or credential to its dictionary id. Rows are never
 // updated or deleted, so a committed id stays correct; only an id from a
 // transaction that has not committed can be wrong, because the transaction
 // may roll back, wholly or to a savepoint. A transaction therefore records
 // what it resolves in a pending set of its own, read by that transaction
 // alone, which the store publishes here only once the commit succeeds.
-type assetIdentityCache struct {
+type idCache[K comparable] struct {
 	mu      sync.Mutex
 	max     int
-	ids     map[assetIdentityKey]int64
-	pending map[*sql.Tx]map[assetIdentityKey]int64
+	ids     map[K]int64
+	pending map[*sql.Tx]map[K]int64
 }
 
-func newAssetIdentityCache(limit int) *assetIdentityCache {
-	return &assetIdentityCache{
+func newIDCache[K comparable](limit int) *idCache[K] {
+	return &idCache[K]{
 		max:     limit,
-		ids:     make(map[assetIdentityKey]int64),
-		pending: make(map[*sql.Tx]map[assetIdentityKey]int64),
+		ids:     make(map[K]int64),
+		pending: make(map[*sql.Tx]map[K]int64),
 	}
 }
 
 // putLocked stores an id, first evicting an eighth of the entries when full.
-func (c *assetIdentityCache) putLocked(key assetIdentityKey, id int64) {
+func (c *idCache[K]) putLocked(key K, id int64) {
 	if _, ok := c.ids[key]; !ok && len(c.ids) >= c.max {
 		drop := max(1, c.max/8)
 		for victim := range c.ids {
@@ -61,16 +75,16 @@ func (c *assetIdentityCache) putLocked(key assetIdentityKey, id int64) {
 }
 
 // put stores an id known to be committed.
-func (c *assetIdentityCache) put(key assetIdentityKey, id int64) {
+func (c *idCache[K]) put(key K, id int64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.putLocked(key, id)
 }
 
 // get returns the id of key as tx may see it: committed, or its own.
-func (c *assetIdentityCache) get(
+func (c *idCache[K]) get(
 	tx *sql.Tx,
-	key assetIdentityKey,
+	key K,
 ) (int64, bool) {
 	if c == nil {
 		return 0, false
@@ -87,9 +101,9 @@ func (c *assetIdentityCache) get(
 }
 
 // stage records an id resolved inside tx, or a committed one when tx is nil.
-func (c *assetIdentityCache) stage(
+func (c *idCache[K]) stage(
 	tx *sql.Tx,
-	key assetIdentityKey,
+	key K,
 	id int64,
 ) {
 	if c == nil {
@@ -102,13 +116,13 @@ func (c *assetIdentityCache) stage(
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.pending[tx] == nil {
-		c.pending[tx] = make(map[assetIdentityKey]int64)
+		c.pending[tx] = make(map[K]int64)
 	}
 	c.pending[tx][key] = id
 }
 
 // commit publishes tx's ids.
-func (c *assetIdentityCache) commit(tx *sql.Tx) {
+func (c *idCache[K]) commit(tx *sql.Tx) {
 	if c == nil {
 		return
 	}
@@ -121,7 +135,7 @@ func (c *assetIdentityCache) commit(tx *sql.Tx) {
 }
 
 // discard drops tx's ids: the transaction rolled back, or its commit failed.
-func (c *assetIdentityCache) discard(tx *sql.Tx) {
+func (c *idCache[K]) discard(tx *sql.Tx) {
 	if c == nil {
 		return
 	}
@@ -130,9 +144,9 @@ func (c *assetIdentityCache) discard(tx *sql.Tx) {
 	delete(c.pending, tx)
 }
 
-// reset drops every id, committed or pending, for a store whose
-// asset_identity table was replaced.
-func (c *assetIdentityCache) reset() {
+// reset drops every id, committed or pending, for a store whose table was
+// replaced.
+func (c *idCache[K]) reset() {
 	if c == nil {
 		return
 	}
@@ -140,4 +154,38 @@ func (c *assetIdentityCache) reset() {
 	defer c.mu.Unlock()
 	clear(c.ids)
 	clear(c.pending)
+}
+
+// commitPendingIDs publishes the ids tx resolved, once its commit succeeded.
+func (s *Store) commitPendingIDs(tx *sql.Tx) {
+	s.assetIDs.commit(tx)
+	s.addressIDs.commit(tx)
+	s.credentialIDs.commit(tx)
+}
+
+// discardPendingIDs drops the ids tx resolved: it rolled back, wholly or to a
+// savepoint, or its commit failed.
+func (s *Store) discardPendingIDs(tx *sql.Tx) {
+	s.assetIDs.discard(tx)
+	s.addressIDs.discard(tx)
+	s.credentialIDs.discard(tx)
+}
+
+// resetIDCaches drops every cached id, for a store whose tables were replaced.
+func (s *Store) resetIDCaches() {
+	s.assetIDs.reset()
+	s.addressIDs.reset()
+	s.credentialIDs.reset()
+}
+
+// resetIDCacheFor drops the ids cached for table, which a copy is clearing.
+func (s *Store) resetIDCacheFor(table string) {
+	switch table {
+	case "asset_identity":
+		s.assetIDs.reset()
+	case "address":
+		s.addressIDs.reset()
+	case "credential":
+		s.credentialIDs.reset()
+	}
 }

@@ -100,6 +100,9 @@ func (c *ConnectionManager) CreateOutboundConn(
 	if err != nil {
 		return nil, err
 	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, joinCloseErr(ctxErr, OuroborosCloser{Conn: oConn})
+	}
 	c.config.Logger.Info(
 		"connected ouroboros to "+address,
 		"role", "client",

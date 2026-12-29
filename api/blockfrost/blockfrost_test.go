@@ -981,22 +981,18 @@ func TestMetadataTransactionsEmptyLabel(t *testing.T) {
 	adapter, _ := newMetadataLabelAdapter(t, 0)
 	params := PaginationParams{Count: 10, Page: 1, Order: PaginationOrderAsc}
 
-	rows, total, err := adapter.MetadataTransactions(
+	_, _, err := adapter.MetadataTransactions(
 		context.Background(),
 		721,
 		params,
 	)
-	require.NoError(t, err)
-	require.Zero(t, total)
-	require.Empty(t, rows)
-	cborRows, total, err := adapter.MetadataTransactionsCBOR(
+	require.ErrorIs(t, err, ErrMetadataLabelNotFound)
+	_, _, err = adapter.MetadataTransactionsCBOR(
 		context.Background(),
 		721,
 		params,
 	)
-	require.NoError(t, err)
-	require.Zero(t, total)
-	require.Empty(t, cborRows)
+	require.ErrorIs(t, err, ErrMetadataLabelNotFound)
 }
 
 func TestMetadataTransactionsCancelledContext(t *testing.T) {
