@@ -3693,7 +3693,7 @@ func parseStakeAddress(
 		return lcommon.Address{}, 0, nil, ErrInvalidStakeAddress
 	}
 	zeroHash := lcommon.NewBlake2b224(nil)
-	if addr.PaymentKeyHash() != zeroHash ||
+	if models.HasPaymentCredential(addr) ||
 		addr.StakeKeyHash() == zeroHash {
 		return lcommon.Address{}, 0, nil, ErrInvalidStakeAddress
 	}
