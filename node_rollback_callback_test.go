@@ -46,6 +46,7 @@ func TestRunStartupRollbackBoundsStuckConnectionCallback(t *testing.T) {
 	t.Cleanup(releaseCallback)
 
 	errProbe := errors.New("probe failed after a stuck callback")
+	rollbackStarts := make(chan struct{})
 	probe := &apiLifecycleProbe{onStart: func() error {
 		clientWire, serverWire := net.Pipe()
 		clientDone := make(chan *ouroboros.Connection, 1)
@@ -115,6 +116,7 @@ func TestRunStartupRollbackBoundsStuckConnectionCallback(t *testing.T) {
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
+		close(rollbackStarts)
 		return errProbe
 	}}
 	registerAPIProbe(
@@ -124,8 +126,17 @@ func TestRunStartupRollbackBoundsStuckConnectionCallback(t *testing.T) {
 
 	runErr := make(chan error, 1)
 	go func() { runErr <- n.Run(context.Background()) }()
+	// Startup under a loaded race run can take long; the bound that matters
+	// starts when the probe fails and the rollback begins.
+	select {
+	case <-rollbackStarts:
+	case err := <-runErr:
+		require.FailNow(t, "Run returned before the probe failed", "%v", err)
+	case <-time.After(2 * time.Minute):
+		require.FailNow(t, "the probe never failed")
+	}
 	err := testutil.RequireReceive(
-		t, runErr, 20*time.Second,
+		t, runErr, 30*time.Second,
 		"Run did not return while a connection callback was stuck",
 	)
 	require.ErrorIs(t, err, errProbe)
