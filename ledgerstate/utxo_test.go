@@ -297,3 +297,30 @@ func TestParseCborTxOut_PreservesPointerPosition(t *testing.T) {
 		Slot: 100, TxIndex: 2, CertIndex: 3,
 	}, parsed.Pointer)
 }
+
+func TestParseCborTxOut_ZeroPaymentKeyHash(t *testing.T) {
+	t.Parallel()
+	for name, paymentByte := range map[string]byte{
+		"other hash (control)": 0x11,
+		"zero hash":            0x00,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			payment := bytes.Repeat([]byte{paymentByte}, 28)
+			txOut, err := cbor.Encode([]any{
+				buildShelleyAddr(6, 1, payment, nil),
+				uint64(1_000_000),
+			})
+			require.NoError(t, err)
+
+			parsed, err := parseCborTxOut(
+				bytes.Repeat([]byte{0xab}, 32),
+				0,
+				cbor.RawMessage(txOut),
+				cbor.RawMessage(txOut),
+			)
+			require.NoError(t, err)
+			require.Equal(t, payment, parsed.PaymentKey)
+		})
+	}
+}

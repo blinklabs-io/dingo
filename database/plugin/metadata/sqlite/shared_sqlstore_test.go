@@ -3756,6 +3756,58 @@ SELECT id, NULL FROM "transaction" WHERE hash = ?`, noBlock)
 	require.Empty(t, empty)
 }
 
+// An output with an all-zero payment hash may be stored with no payment key;
+// address reads for that credential must still find it next to one stored
+// with the key, and must not pick up a NULL-key row of the other script kind.
+func TestUtxoAddressReadsMatchZeroPaymentHashWithoutPaymentKey(t *testing.T) {
+	t.Parallel()
+	store, _ := newSharedSQLStore(t)
+	zero := make([]byte, lcommon.AddressHashSize)
+	addr, err := lcommon.NewAddressFromParts(
+		lcommon.AddressTypeKeyNone,
+		lcommon.AddressNetworkMainnet,
+		zero,
+		nil,
+	)
+	require.NoError(t, err)
+	for i, u := range []models.Utxo{
+		{Amount: 7},
+		{PaymentKey: zero, Amount: 5},
+		{PaymentScript: true, Amount: 1000},
+	} {
+		u.TxId = bytes.Repeat([]byte{byte(0x90 + i)}, 32)
+		require.NoError(t, store.CreateUtxo(nil, &u))
+	}
+
+	balance, err := store.GetUtxoBalanceByAddress(
+		addr,
+		models.UtxoAddressMatchPaymentCred,
+		models.AddressBalanceLimits{MaxUtxos: 10, MaxAssets: 10},
+		nil,
+	)
+	require.NoError(t, err)
+	require.Equal(t, uint64(12), balance.Lovelace)
+
+	pattern, err := models.ExactUtxoAddressPattern(addr)
+	require.NoError(t, err)
+	got, err := store.GetUtxosByAddress(
+		[]models.UtxoAddressPattern{pattern}, 10, nil,
+	)
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+
+	keyHash := false
+	got, err = store.GetUtxosByAddress(
+		[]models.UtxoAddressPattern{
+			{PaymentPart: zero, PaymentScript: &keyHash},
+		},
+		10,
+		nil,
+	)
+	require.NoError(t, err)
+	require.Len(t, got, 2, "payment credential pattern")
+}
+
 func TestSharedSQLStoreWithdrawalHistoryListsZeroAmount(t *testing.T) {
 	t.Parallel()
 	for name, amount := range map[string]uint64{
