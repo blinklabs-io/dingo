@@ -225,14 +225,17 @@ func dijkstraBlockTransactionParts(
 			parts[0], parts[1], parts[2], []byte{0xf5},
 		), nil
 	case 4:
-		var isValid bool
-		if _, decErr := cbor.Decode(parts[2], &isValid); decErr != nil {
-			return nil, fmt.Errorf("decode Dijkstra is_valid: %w", decErr)
-		}
-		if !isValid {
-			return nil, errors.New(
-				"dijkstra admitted transaction has is_valid=false",
-			)
+		if len(parts[2]) != 1 || parts[2][0] != 0xf5 {
+			// Preserve decoder errors for every other encoding.
+			var isValid bool
+			if _, decErr := cbor.Decode(parts[2], &isValid); decErr != nil {
+				return nil, fmt.Errorf("decode Dijkstra is_valid: %w", decErr)
+			}
+			if !isValid {
+				return nil, errors.New(
+					"dijkstra admitted transaction has is_valid=false",
+				)
+			}
 		}
 		return encodeFourRawCBORParts(
 			parts[0], parts[1], parts[3], parts[2],
