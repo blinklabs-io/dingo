@@ -1170,22 +1170,27 @@ type rewardAccountOutputKey struct {
 	rewardType    string
 }
 
-// saveRewardAccountOutputChunk writes a chunk of outputs and keeps the pending
-// credits of their credentials' DReps equal.
+func rewardAccountOutputKeyOf(
+	value sqlitequery.SaveRewardAccountOutputParams,
+) rewardAccountOutputKey {
+	return rewardAccountOutputKey{
+		value.Epoch,
+		value.CredentialTag,
+		string(value.StakingKey),
+		string(value.PoolKeyHash),
+		value.RewardType,
+	}
+}
+
+// saveRewardAccountOutputChunk writes a chunk of outputs, whose keys are
+// distinct, and keeps the pending credits of their credentials' DReps equal.
 func (s *Store) saveRewardAccountOutputChunk(
 	ctx context.Context,
 	db queryer,
 	params []sqlitequery.SaveRewardAccountOutputParams,
 ) error {
-	refs := make([]models.StakeCredentialRef, len(params))
-	for i, p := range params {
-		refs[i] = models.NewStakeCredentialRef(
-			uint8(p.CredentialTag),
-			p.StakingKey,
-		) //nolint:gosec // stored from uint8
-	}
 	return s.drepPower().
-		trackDRepPending(ctx, db, refs, func(ctx context.Context) error {
+		trackDRepPendingSave(ctx, db, params, func(ctx context.Context) error {
 			return s.insertRewardAccountOutputChunk(ctx, db, params)
 		})
 }
