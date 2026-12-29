@@ -758,9 +758,7 @@ func cloneFarTipClaims(
 ) map[ouroboros.ConnectionId]farTipClaim {
 	clone := make(map[ouroboros.ConnectionId]farTipClaim, len(claims))
 	// Claim hashes are owned when inserted and replaced, never mutated in place.
-	for connId, claim := range claims {
-		clone[connId] = claim
-	}
+	maps.Copy(clone, claims)
 	return clone
 }
 
