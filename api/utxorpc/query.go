@@ -1126,13 +1126,22 @@ func (s *queryServiceServer) ReadGenesis(
 	return connect.NewResponse(resp), nil
 }
 
+// caip2FromNetworkMagic names mainnet, preprod and preview, as cardano-node
+// does, and the Apex Fusion Prime testnet, whose magic is its own. It writes
+// the network magic for every other network: gouroboros also knows sanchonet
+// and devnet by name, but the node does not use those names.
 func caip2FromNetworkMagic(networkMagic uint32) string {
-	network, ok := ouroboros.NetworkByNetworkMagic(networkMagic)
-	if !ok {
-		return fmt.Sprintf("cardano:%d", networkMagic)
+	for _, network := range []ouroboros.Network{
+		ouroboros.NetworkMainnet,
+		ouroboros.NetworkPreprod,
+		ouroboros.NetworkPreview,
+		ouroboros.NetworkPrimeTestnet,
+	} {
+		if network.NetworkMagic == networkMagic {
+			return "cardano:" + network.String()
+		}
 	}
-
-	return "cardano:" + network.String()
+	return fmt.Sprintf("cardano:%d", networkMagic)
 }
 
 func buildCardanoGenesis(
