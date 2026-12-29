@@ -822,6 +822,22 @@ func TestExtractPraosNonces_RejectsUnknownShapes(t *testing.T) {
 		_, err = extractPraosNonces(state(encoded))
 		require.ErrorContains(t, err, "Leios announcement", name)
 	}
+
+	// null and undefined decode into a uint64 without error, so they must
+	// be refused on their major type rather than read as tag 0.
+	for name, encoded := range map[string][]byte{
+		"null tag":      {0x81, 0xf6},
+		"undefined tag": {0x81, 0xf7},
+	} {
+		_, err = extractPraosNonces(state(encoded))
+		require.ErrorContains(t, err, "Leios announcement", name)
+	}
+
+	// Control: the valid reason tag [0] is still accepted.
+	valid, err := cbor.Encode([]any{uint64(0)})
+	require.NoError(t, err)
+	_, err = extractPraosNonces(state(valid))
+	require.NoError(t, err)
 }
 
 func encodeTestOpCertCounters(

@@ -753,6 +753,9 @@ func checkLeiosAnnouncement(item []byte) error {
 	if len(arr) == 0 {
 		return errors.New("empty Leios announcement item")
 	}
+	if !isUnsignedInt(arr[0]) {
+		return errors.New("non-integer tag in Leios announcement item")
+	}
 	var tag uint64
 	if _, err := cbor.Decode(arr[0], &tag); err != nil {
 		return fmt.Errorf("decoding Leios announcement tag: %w", err)
