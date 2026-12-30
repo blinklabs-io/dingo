@@ -2591,6 +2591,42 @@ func (ls *LedgerState) removePeerHeaderHistoryFrom(
 	}
 }
 
+// withdrawPeerHeaderHistory drops the headers a peer's rollback to point took
+// off its chain. Replaying one after the local rollback would rebuild a chain
+// the peer has left; whatever it still holds past point, it sends again. A
+// record sharing point's slot is dropped only when it builds on point, as the
+// block after a Byron epoch-boundary block does.
+func (ls *LedgerState) withdrawPeerHeaderHistory(
+	historyKey string,
+	point ocommon.Point,
+) {
+	ls.peerHeaderHistoryMu.Lock()
+	defer ls.peerHeaderHistoryMu.Unlock()
+	history := ls.peerHeaderHistory[historyKey]
+	if history == nil {
+		return
+	}
+	fromOrigin := point.Slot == 0 && len(point.Hash) == 0
+	history.order = slices.DeleteFunc(history.order, func(key string) bool {
+		record, ok := history.byHash[key]
+		if !ok {
+			return true
+		}
+		slot := record.event.Point.Slot
+		if !fromOrigin && (slot < point.Slot ||
+			(slot == point.Slot && !bytes.Equal(record.prevHash, point.Hash))) {
+			return false
+		}
+		history.retainedBytes -= record.bytes
+		ls.peerHeaderHistoryBytes -= record.bytes
+		delete(history.byHash, key)
+		return true
+	})
+	if len(history.order) == 0 {
+		delete(ls.peerHeaderHistory, historyKey)
+	}
+}
+
 // peerHeaderHistorySnapshot returns a copy of historyKey's chain, or nil. A
 // reader that walks a chain across storage lookups works on the copy, so it
 // neither holds peerHeaderHistoryMu that long nor sees a concurrent removal
@@ -3914,6 +3950,7 @@ func (ls *LedgerState) handleEventChainsyncRollback(
 ) error {
 	connKey := connIdKey(e.ConnectionId)
 	ls.removePeerForkNoncePrefix(connKey)
+	ls.withdrawPeerHeaderHistory(connKey, e.Point)
 
 	// Filter events from non-active connections when chain selection is enabled
 	if activeConnId, configured := ls.detectConnectionSwitch(pending); configured {

@@ -939,6 +939,54 @@ func TestDeferredRecoveryKeepsDrainedCandidateReplies(t *testing.T) {
 	require.NotNil(t, evt.Data.(ledger.ChainsyncEvent).BlockHeader)
 }
 
+// An intersection made stale by an absorbed resync is re-done, so no reply of
+// its session may reach the ledger: its opening rollback would arrive without
+// the session-reopen marker and, built from points older than the drained
+// headers, cross more than the security parameter. A verification recovery's
+// exemption covers only the replies requested before that FindIntersect.
+func TestStaleIntersectionDropsItsRepliesAfterVerificationRecovery(
+	t *testing.T,
+) {
+	t.Parallel()
+	f := newPromotionGapFixture(t)
+	f.o.chainsyncState.RemoveClientConnId(f.fillers[0])
+	f.rollback(t, ocommon.Point{})
+	for {
+		select {
+		case <-f.ledgerCh:
+			continue
+		default:
+		}
+		break
+	}
+	client := &ochainsync.Client{}
+	cb := ochainsync.CallbackContext{ConnectionId: f.conn, Client: client}
+	f.o.chainsyncReintersectMu.Lock()
+	f.o.chainsyncReintersecting[f.conn] = &chainsyncReintersectRun{
+		client: client,
+		preserveReplies: chainsyncReintersectPreservesReplies(
+			event.ChainsyncResyncReasonHeaderAuthorizationChanged,
+		),
+		absorbed: true,
+	}
+	f.o.chainsyncReintersectMu.Unlock()
+	tip := ochainsync.Tip{
+		Point:       ocommon.NewPoint(200, []byte("advertised")),
+		BlockNumber: 2,
+	}
+	stale := ocommon.NewPoint(50, []byte("stale-intersection"))
+
+	require.NoError(t, f.o.chainsyncClientIntersectFound(cb, stale, tip))
+	require.NoError(t, f.o.chainsyncClientRollBackward(cb, stale, tip))
+
+	select {
+	case evt := <-f.ledgerCh:
+		t.Fatalf("a reply of the stale session reached the ledger: %+v",
+			evt.Data)
+	default:
+	}
+}
+
 // "Rollback point not found" means the peer's cursor and the local view of its
 // chain no longer line up: a header that does not fit and whose ancestry the
 // node does not hold, or a rollback to a point it does not hold. A fresh

@@ -1046,9 +1046,14 @@ func (o *Ouroboros) chainsyncClientIntersectFound(
 		// A resync arrived after the points this intersection answers may
 		// have been built, so the point may no longer be on the local chain.
 		// The run stays unsettled, which drops this session's replies as
-		// the old cursor's are, and re-intersects with fresh points.
+		// the old cursor's are, and re-intersects with fresh points. A
+		// verification recovery keeps only the replies requested before
+		// this FindIntersect: the opening rollback that follows it can be
+		// older than headers drained since, and arrives with no reopen
+		// marker to defer it.
 		run.absorbed = false
 		run.again = true
+		run.preserveReplies = false
 	case reintersecting:
 		run.settled = true
 	}
