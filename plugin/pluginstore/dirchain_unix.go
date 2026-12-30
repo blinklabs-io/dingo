@@ -29,7 +29,12 @@ import (
 // checked for its owner, and the chain of its resolved target is checked as
 // well, because the link's own mode bits carry no meaning.
 func checkDirChain(path string) error {
-	path = filepath.Clean(path)
+	// A relative path, such as the default store directory, would otherwise
+	// stop the walk at the working directory.
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return fmt.Errorf("resolve %s: %w", path, err)
+	}
 	if err := walkTrusted(path); err != nil {
 		return err
 	}

@@ -201,3 +201,21 @@ func TestPutRollbackRestoresThePreviousRelease(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, entries, 1, "no leftover backup or temporary directory")
 }
+
+func TestCheckWalksAncestorsOfARelativeStorePath(t *testing.T) {
+	// Not t.Parallel: t.Chdir changes the process working directory.
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has no group or other write bits")
+	}
+	h := newHarness(t)
+	entry := installDemo(t, h, "linux/amd64")
+	t.Chdir(filepath.Join(h.dir, "plugins"))
+	rel := Store{Dir: "."}
+
+	_, err := rel.Check("demo", entry)
+	require.NoError(t, err)
+
+	require.NoError(t, os.Chmod(h.dir, 0o777)) //nolint:gosec // the case under test
+	_, err = rel.Check("demo", entry)
+	require.ErrorContains(t, err, "writable")
+}
