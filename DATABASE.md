@@ -4845,7 +4845,8 @@ Invariants:
   Dijkstra, makes that read itself in its own transaction after POOLREAP
   (`ResolveEpochBoundaryCapture`), the same way the job does: the live rows less
   the post-snapshot credits, plus the rows of the retired pools that the capture
-  read before POOLREAP cleared them.
+  read before POOLREAP cleared them. That transaction already sees those pools
+  as retired, so the read counts them as active, as the SNAP point did.
 - `LoadRewardInputs` drops the `*` rows with the stake spans and clears
   `mspanindex`, which the next open builds from the spans it loaded.
 
