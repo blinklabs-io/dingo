@@ -77,9 +77,9 @@ func (s *Store) CountScripts(txn types.Txn) (int, error) {
 	return count, nil
 }
 
-// GetScriptRedeemers implements metadata.MetadataStore. Vote redeemers are
-// excluded in SQL, so limit and offset page over the remaining rows: db-sync
-// stores no script hash for them and Blockfrost leaves them out.
+// GetScriptRedeemers implements metadata.MetadataStore. Vote and propose
+// redeemers are excluded in SQL, so limit and offset page over the remaining
+// rows: db-sync stores no script hash for them and Blockfrost leaves them out.
 func (s *Store) GetScriptRedeemers(
 	hash lcommon.ScriptHash,
 	limit int,
@@ -97,9 +97,13 @@ func (s *Store) GetScriptRedeemers(
 		`SELECT t.hash, rs.slot, rs.tx_index, rs.`+index+`, rs.tag
 FROM redeemer_script AS rs
 JOIN "transaction" AS t ON t.id = rs.transaction_id
-WHERE rs.script_hash = ? AND rs.tag <> ?
+WHERE rs.script_hash = ? AND rs.tag NOT IN (?, ?)
 ORDER BY rs.slot `+dir+`, rs.tx_index `+dir+`, rs.tag `+dir+`, rs.`+index+` `+dir,
-		[]any{hash[:], uint8(lcommon.RedeemerTagVoting)},
+		[]any{
+			hash[:],
+			uint8(lcommon.RedeemerTagVoting),
+			uint8(lcommon.RedeemerTagProposing),
+		},
 		limit,
 		offset,
 	)
@@ -145,7 +149,7 @@ ORDER BY rs.slot `+dir+`, rs.tx_index `+dir+`, rs.tag `+dir+`, rs.`+index+` `+di
 }
 
 // CountScriptRedeemers implements metadata.MetadataStore. It counts the rows
-// GetScriptRedeemers lists, vote redeemers excluded.
+// GetScriptRedeemers lists, vote and propose redeemers excluded.
 func (s *Store) CountScriptRedeemers(
 	hash lcommon.ScriptHash,
 	txn types.Txn,
@@ -158,10 +162,11 @@ func (s *Store) CountScriptRedeemers(
 	if err := db.QueryRowContext(
 		ctx,
 		s.dialect.Rebind(
-			`SELECT COUNT(*) FROM redeemer_script WHERE script_hash = ? AND tag <> ?`,
+			`SELECT COUNT(*) FROM redeemer_script WHERE script_hash = ? AND tag NOT IN (?, ?)`,
 		),
 		hash[:],
 		uint8(lcommon.RedeemerTagVoting),
+		uint8(lcommon.RedeemerTagProposing),
 	).Scan(&count); err != nil {
 		return 0, fmt.Errorf("count script redeemers: %w", err)
 	}
