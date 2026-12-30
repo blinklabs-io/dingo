@@ -16,13 +16,9 @@ package epochengine
 
 import (
 	"fmt"
-	"maps"
-	"math/big"
-	"slices"
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/ledger/eras"
-	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 )
@@ -65,45 +61,7 @@ func (e *Engine) loadPersistedProtocolParametersWith(
 			pparams,
 		)
 	}
-	if e.config.CardanoNodeConfig != nil {
-		genesis := e.config.CardanoNodeConfig.DijkstraGenesis()
-		if genesis != nil {
-			// Cost-model updates merge languages, so an absent V4 entry
-			// cannot supersede the model introduced by this genesis.
-			// Preserve an explicitly stored model, including an empty one.
-			if _, present := dijkstraPParams.CostModels[3]; !present &&
-				len(genesis.PlutusV4CostModel) > 0 {
-				dijkstraPParams.CostModels = maps.Clone(
-					dijkstraPParams.CostModels,
-				)
-				if dijkstraPParams.CostModels == nil {
-					dijkstraPParams.CostModels = make(map[uint][]int64)
-				}
-				dijkstraPParams.CostModels[3] = slices.Clone(
-					genesis.PlutusV4CostModel,
-				)
-			}
-			if dijkstraPParams.CommitteeStakeCoverage == nil {
-				dijkstraPParams.CommitteeStakeCoverage = cloneGenesisRat(
-					genesis.CommitteeStakeCoverage,
-				)
-			}
-			if dijkstraPParams.QuorumStakeThreshold == nil {
-				dijkstraPParams.QuorumStakeThreshold = cloneGenesisRat(
-					genesis.QuorumStakeThreshold,
-				)
-			}
-		}
-	}
-	if err := dijkstraPParams.ValidateLeiosCommitteeParameters(); err != nil {
-		return nil, fmt.Errorf("validate persisted Dijkstra pparams: %w", err)
-	}
-	return dijkstraPParams, nil
-}
-
-func cloneGenesisRat(value *lcommon.GenesisRat) *cbor.Rat {
-	if value == nil || value.Rat == nil {
-		return nil
-	}
-	return &cbor.Rat{Rat: new(big.Rat).Set(value.Rat)}
+	return eras.RehydratePersistedPParams(
+		e.config.CardanoNodeConfig, dijkstraPParams,
+	)
 }

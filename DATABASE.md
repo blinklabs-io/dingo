@@ -4209,11 +4209,13 @@ set's proposals and epoch records with `database.ComputeClassicPParamEnactmentFr
 over a copy of the current parameters, and stages the `pparams` row that
 results. A set that does not hold the proposals refuses the enactment. The
 set's result is returned.
-When the epoch engine loads persisted Dijkstra parameters, an absent Plutus V4
-cost-model entry is supplied from the configured Dijkstra genesis. Cost-model
+Every reader that decodes a stored Dijkstra `pparams` row (the epoch engine,
+the indexer and backfill carry-forward, and the Blockfrost epoch parameters
+endpoint) completes it through `eras.RehydratePersistedPParams`: an absent
+Plutus V4 cost-model entry is supplied from the configured Dijkstra genesis. Cost-model
 updates merge individual language entries, so this fallback preserves every
 explicitly stored model, including an empty model, and all other enacted
-parameters. Loading does not rewrite the stored CBOR row.
+parameters. Loading does not rewrite the stored row it read.
 The selection is a function of the proposals and the epoch records, so the
 proposals are also compared: for each genesis key the same proposals in the same order, newest
 first, as the store's row IDs give. The order between keys is not compared,

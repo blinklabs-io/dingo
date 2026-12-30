@@ -453,7 +453,11 @@ func (d *Deriver) currentPParams(
 			prev.EpochId, prev.EraId,
 		)
 	}
-	return era.DecodePParamsFunc(rows[0].Cbor)
+	pparams, err := era.DecodePParamsFunc(rows[0].Cbor)
+	if err != nil {
+		return nil, err
+	}
+	return eras.RehydratePersistedPParams(d.cfg.NodeConfig, pparams)
 }
 
 // jumpEpoch writes the sparse row of an epoch reached after epochs that held
