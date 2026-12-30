@@ -7054,11 +7054,10 @@ func seedActiveDrepWithoutRegistration(
 	require.Nil(t, recorded, "the DRep must have no recorded deposit")
 }
 
-// TestDrepDeregistrationKeepsRecordedZeroAuthoritative pins the distinction
-// the fallback must preserve. A zero dRepDeposit is a legitimate
-// configuration, so a recorded zero is a real value: folding it into the
-// unrecorded case would refund the current parameter and reject a valid
-// deregistration.
+// TestDrepDeregistrationKeepsRecordedZeroAuthoritative pins that a recorded
+// zero is a deposit. A zero dRepDeposit is a legitimate configuration, so
+// folding a recorded zero into the unrecorded case would fail the read and
+// reject a valid deregistration.
 func TestDrepDeregistrationKeepsRecordedZeroAuthoritative(t *testing.T) {
 	t.Parallel()
 

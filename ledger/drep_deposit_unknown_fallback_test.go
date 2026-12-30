@@ -21,11 +21,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestDrepDeregistrationPrefersRecordedDepositOverFallback is the second
-// mandatory negative case. The recorded deposit and the current parameter are
-// deliberately different values, so the two possible answers give opposite
-// outcomes and the test cannot pass by accident: a recorded deposit must win,
-// and the fallback must not be reached.
+// TestDrepDeregistrationPrefersRecordedDepositOverFallback pins that a DRep
+// deregistration refund is judged against the recorded deposit, never the
+// current protocol parameter. The two are deliberately different values, so
+// the two possible answers give opposite outcomes and the test cannot pass by
+// accident.
 func TestDrepDeregistrationPrefersRecordedDepositOverFallback(t *testing.T) {
 	t.Parallel()
 
