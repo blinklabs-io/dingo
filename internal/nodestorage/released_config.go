@@ -101,17 +101,36 @@ func resolveReleasedMetadataDataDir(
 	cfg *config.Config,
 	dbConfig *database.Config,
 ) (string, error) {
-	if dbConfig == nil || dbConfig.MetadataPlugin != sqlite.ProviderName {
+	if dbConfig == nil {
+		return "", nil
+	}
+	return ResolveReleasedMetadataDataDir(
+		dbConfig.MetadataPlugin,
+		cfg.Plugins.Storage.Metadata.Config,
+		cfg.DatabasePath,
+	)
+}
+
+// ResolveReleasedMetadataDataDir resolves the directory holding the v0.94.2
+// SQLite metadata database files for metadataPlugin and rawMetadataConfig,
+// falling back to defaultDataDir when no provider-level dataDir override is
+// configured. Returns "" when metadataPlugin is not "sqlite".
+func ResolveReleasedMetadataDataDir(
+	metadataPlugin string,
+	rawMetadataConfig map[string]any,
+	defaultDataDir string,
+) (string, error) {
+	if metadataPlugin != sqlite.ProviderName {
 		return "", nil
 	}
 	var sqliteCfg sqlite.Config
 	if err := hostplugin.DecodeConfig(
-		cfg.Plugins.Storage.Metadata.Config,
+		rawMetadataConfig,
 		&sqliteCfg,
 	); err != nil {
 		return "", fmt.Errorf("decode sqlite metadata config: %w", err)
 	}
-	return sqlite.ResolveDataDir(sqliteCfg, cfg.DatabasePath), nil
+	return sqlite.ResolveDataDir(sqliteCfg, defaultDataDir), nil
 }
 
 // releasedUtxoSetConfig is the live UTxO set a v0.94.2 migration moves the

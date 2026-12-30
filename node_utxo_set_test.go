@@ -19,12 +19,18 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database"
 	internalconfig "github.com/blinklabs-io/dingo/internal/config"
+	"github.com/blinklabs-io/dingo/internal/nodestorage"
+	internalplugins "github.com/blinklabs-io/dingo/internal/plugins"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/internal/utxoset"
+	"github.com/blinklabs-io/dingo/plugin"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/prometheus/client_golang/prometheus"
@@ -313,4 +319,141 @@ func TestBarkLifecycleServiceCarriesTheStorageSizes(t *testing.T) {
 	got := n.barkLifecycleService().RestoreStorageConfig()
 	require.Equal(t, int64(5<<20), got.UtxoSetBlockCacheSize)
 	require.Equal(t, int64(12<<20), got.UtxoSetMemTableSize)
+}
+
+func TestNodeReleasedMigrationPopulatesMetadataDataDirOverride(t *testing.T) {
+	t.Parallel()
+	utxoDir := t.TempDir()
+	metaDir := t.TempDir()
+
+	n := &Node{
+		config: Config{
+			dataDir: utxoDir,
+			pluginSelections: map[plugin.Capability]plugin.Selection{
+				plugin.CapabilityStorageBlob: {Provider: "badger"},
+				plugin.CapabilityStorageMetadata: {
+					Provider: "sqlite",
+					Config:   map[string]any{"dataDir": metaDir},
+				},
+			},
+		},
+	}
+	m, err := n.releasedMigration()
+	require.NoError(t, err)
+	require.Equal(t, utxoDir, m.UtxoSet.DataDir)
+	require.Equal(t, metaDir, m.MetadataDataDir)
+
+	// Non-SQLite providers must not fail or populate MetadataDataDir.
+	for _, provider := range []string{"", "postgres", "mysql"} {
+		n.config.pluginSelections[plugin.CapabilityStorageMetadata] = plugin.Selection{
+			Provider: provider,
+			Config:   map[string]any{"unknownSQLiteField": "ignored"},
+		}
+		m, err := n.releasedMigration()
+		require.NoError(t, err)
+		require.Empty(t, m.MetadataDataDir)
+	}
+}
+
+func TestNodeMigrateReleasedLedgerCleansOverriddenMetadataDir(t *testing.T) {
+	t.Parallel()
+	utxoDir := t.TempDir()
+	metaDir := t.TempDir()
+	indexerDir := filepath.Join(utxoDir, internalplugins.IndexerDirName)
+	require.NoError(t, os.MkdirAll(indexerDir, 0o755))
+	indexerDB := filepath.Join(indexerDir, "metadata.sqlite")
+	require.NoError(t, os.WriteFile(indexerDB, []byte("indexer"), 0o600))
+
+	// Seed a released-state blob store in utxoDir.
+	blobDB, err := dbtest.NewDatabase(t, &database.Config{
+		DataDir:        utxoDir,
+		BlobPlugin:     "badger",
+		MetadataPlugin: "sqlite",
+	})
+	require.NoError(t, err)
+	require.NoError(t, blobDB.DeleteChainState(database.LedgerMigratedKey, nil))
+	require.NoError(t, dbtest.CloseDatabase(blobDB))
+
+	// Seed a legacy metadata.sqlite in the overridden metaDir.
+	metaDB, err := dbtest.NewDatabase(t, &database.Config{
+		DataDir:        metaDir,
+		Network:        "preview",
+		Role:           database.RoleReleased,
+		BlobPlugin:     "badger",
+		MetadataPlugin: "sqlite",
+	})
+	require.NoError(t, err)
+	require.NoError(t, dbtest.CloseDatabase(metaDB))
+	for _, suffix := range []string{"-wal", "-shm"} {
+		require.NoError(t, os.WriteFile(
+			filepath.Join(metaDir, "metadata.sqlite"+suffix),
+			[]byte("stale"),
+			0o600,
+		))
+	}
+
+	// Place sentinel files in utxoDir to ensure they are not touched.
+	for _, name := range []string{
+		"metadata.sqlite",
+		"metadata.sqlite-wal",
+		"metadata.sqlite-shm",
+	} {
+		require.NoError(t, os.WriteFile(
+			filepath.Join(utxoDir, name),
+			[]byte("utxo-sentinel"),
+			0o600,
+		))
+	}
+
+	nodeCfg, err := cardano.LoadCardanoNodeConfigWithFallback(
+		cardano.EmbeddedConfigPath("preview"),
+		"preview",
+		cardano.EmbeddedConfigFS,
+	)
+	require.NoError(t, err)
+
+	host, err := internalplugins.NewHost()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = host.Stop(context.Background()) })
+
+	n := &Node{
+		pluginHost: host,
+		config: Config{
+			dataDir:           utxoDir,
+			network:           "preview",
+			cardanoNodeConfig: nodeCfg,
+			logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+			pluginSelections: map[plugin.Capability]plugin.Selection{
+				plugin.CapabilityStorageBlob: {Provider: "badger"},
+				plugin.CapabilityStorageMetadata: {
+					Provider: "sqlite",
+					Config:   map[string]any{"dataDir": metaDir},
+				},
+			},
+		},
+	}
+
+	deps, err := n.storageDependencies(utxoDir)
+	require.NoError(t, err)
+	stores, err := internalplugins.ResolveStorage(
+		t.Context(), host, n.storageSelections(), deps,
+	)
+	require.NoError(t, err)
+
+	require.NoError(t, n.migrateReleasedLedger(t.Context(), stores, deps))
+
+	pending, err := nodestorage.HasReleasedSQLiteCleanupPending(stores.Blob)
+	require.NoError(t, err)
+	require.False(t, pending)
+
+	for _, name := range []string{
+		"metadata.sqlite",
+		"metadata.sqlite-wal",
+		"metadata.sqlite-shm",
+	} {
+		_, statErr := os.Stat(filepath.Join(metaDir, name))
+		require.ErrorIs(t, statErr, os.ErrNotExist, "%s in overridden dir should be removed", name)
+		require.FileExists(t, filepath.Join(utxoDir, name), "sentinel %s in UTxO dir must remain untouched", name)
+	}
+	require.FileExists(t, indexerDB)
 }
