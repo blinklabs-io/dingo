@@ -181,6 +181,17 @@ func TestLimitedMemoryBytesResolvesAgainstTheMountRoot(t *testing.T) {
 			want: 256 << 20,
 		},
 		{
+			name:       "tightest limit across matching mounts",
+			procCgroup: "0::/a\n",
+			mountinfo: "40 31 0:34 / {root}/full rw - cgroup2 none rw\n" +
+				"41 31 0:34 /a {root}/sub rw - cgroup2 none rw\n",
+			files: map[string]string{
+				"full/a/memory.max": twoGiB,
+				"sub/memory.max":    quarter,
+			},
+			want: 256 << 20,
+		},
+		{
 			name:       "mount point other than the default",
 			procCgroup: "0::/a\n",
 			mountinfo:  "40 31 0:34 / {root}/unified rw - cgroup2 none rw\n",
