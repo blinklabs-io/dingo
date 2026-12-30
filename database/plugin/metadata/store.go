@@ -3269,11 +3269,11 @@ type MetadataStore interface {
 	// CountScripts returns the number of stored scripts.
 	CountScripts(txn types.Txn) (int, error)
 
-	// GetScriptRedeemers returns the redeemers that executed a script in
-	// chain order (oldest first, or newest first when descending). API
-	// storage mode only, and only for transactions applied after the
-	// redeemer_script index existed. A limit of zero or less applies no
-	// limit.
+	// GetScriptRedeemers returns the redeemers that executed a script,
+	// vote redeemers excluded as Blockfrost does, in chain order (oldest
+	// first, or newest first when descending). API storage mode only, and
+	// only for transactions applied after the redeemer_script index
+	// existed. A limit of zero or less applies no limit.
 	GetScriptRedeemers(
 		hash lcommon.ScriptHash,
 		limit int,
@@ -3283,7 +3283,7 @@ type MetadataStore interface {
 	) ([]models.ScriptRedeemerRef, error)
 
 	// CountScriptRedeemers returns the number of redeemers that executed a
-	// script.
+	// script, vote redeemers excluded.
 	CountScriptRedeemers(hash lcommon.ScriptHash, txn types.Txn) (int, error)
 
 	// GetScriptReferenceUtxos returns the live UTxOs carrying the script as a

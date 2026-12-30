@@ -483,6 +483,76 @@ func TestSetTransactionIndexesGuardingRedeemerScripts(t *testing.T) {
 	require.Equal(t, 1, rows)
 }
 
+// db-sync attributes no script to a vote redeemer, so Blockfrost leaves it out
+// of a script's listing and every later row moves up one position. Page
+// boundaries and the total are taken after the exclusion, in either order.
+func TestGetScriptRedeemersSkipsVoteRedeemers(t *testing.T) {
+	t.Parallel()
+	store, db := newManagementTestStoreWithRawDB(t)
+	hash := lcommon.NewBlake2b224(bytes.Repeat([]byte{0x83}, 28))
+	// Chain order: spend, vote, cert, vote, mint. The votes sit on the
+	// boundaries of a page of two.
+	for _, row := range []struct {
+		tx   byte
+		slot int
+		tag  int
+	}{
+		{0xb1, 10, int(lcommon.RedeemerTagSpend)},
+		{0xb2, 20, int(lcommon.RedeemerTagVoting)},
+		{0xb3, 30, int(lcommon.RedeemerTagCert)},
+		{0xb4, 40, int(lcommon.RedeemerTagVoting)},
+		{0xb5, 50, int(lcommon.RedeemerTagMint)},
+	} {
+		_, err := testutil.ExecTransactionInsert(db,
+			`INSERT INTO "transaction" (hash, block_hash, slot, block_index, valid, fee) VALUES (?, ?, ?, 0, 1, '0')`,
+			bytes.Repeat([]byte{row.tx}, 32),
+			credentialHash(0xee),
+			row.slot,
+		)
+		require.NoError(t, err)
+		var id int64
+		require.NoError(t, db.QueryRow(
+			`SELECT id FROM "transaction" WHERE hash = ?`,
+			bytes.Repeat([]byte{row.tx}, 32),
+		).Scan(&id))
+		_, err = db.Exec(
+			"INSERT INTO redeemer_script (transaction_id, tag, `index`, script_hash, slot, tx_index) VALUES (?, ?, 0, ?, ?, 0)",
+			id, row.tag, hash.Bytes(), row.slot,
+		)
+		require.NoError(t, err)
+	}
+	txs := func(refs []models.ScriptRedeemerRef) []byte {
+		out := make([]byte, 0, len(refs))
+		for _, ref := range refs {
+			out = append(out, ref.TxHash[0])
+		}
+		return out
+	}
+	total, err := store.CountScriptRedeemers(hash, nil)
+	require.NoError(t, err)
+	require.Equal(t, 3, total)
+	for _, tc := range []struct {
+		name       string
+		limit      int
+		offset     int
+		descending bool
+		want       []byte
+	}{
+		{"all ascending", 0, 0, false, []byte{0xb1, 0xb3, 0xb5}},
+		{"first page", 2, 0, false, []byte{0xb1, 0xb3}},
+		{"second page", 2, 2, false, []byte{0xb5}},
+		{"offset one", 2, 1, false, []byte{0xb3, 0xb5}},
+		{"first page descending", 2, 0, true, []byte{0xb5, 0xb3}},
+		{"second page descending", 2, 2, true, []byte{0xb1}},
+	} {
+		refs, err := store.GetScriptRedeemers(
+			hash, tc.limit, tc.offset, tc.descending, nil,
+		)
+		require.NoError(t, err, tc.name)
+		require.Equal(t, tc.want, txs(refs), tc.name)
+	}
+}
+
 func TestGetScriptRedeemersOrdersByChainPosition(t *testing.T) {
 	t.Parallel()
 	store, db := newManagementTestStoreWithRawDB(t)
@@ -500,7 +570,8 @@ func TestGetScriptRedeemersOrdersByChainPosition(t *testing.T) {
 		{0xa1, 10, 2, 0, 1},
 		{0xa1, 10, 2, 0, 0},
 		{0xa2, 10, 3, 0, 0},
-		// Vote and propose redeemers are listed under their script too.
+		// A propose redeemer is listed under its script; a vote redeemer is
+		// not.
 		{0xa1, 10, 2, 4, 0},
 		{0xa4, 20, 0, 5, 0},
 	} {
@@ -546,7 +617,7 @@ func TestGetScriptRedeemersOrdersByChainPosition(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(
 		t,
-		[]string{"1/0/0", "1/0/1", "1/1/0", "1/4/0", "2/0/0", "4/5/0", "3/0/0"},
+		[]string{"1/0/0", "1/0/1", "1/1/0", "2/0/0", "4/5/0", "3/0/0"},
 		order(refs),
 	)
 	refs, err = store.GetScriptRedeemers(hash, 2, 1, true, nil)
@@ -556,7 +627,7 @@ func TestGetScriptRedeemersOrdersByChainPosition(t *testing.T) {
 	require.Equal(t, uint32(3), refs[1].TxIndex)
 	total, err := store.CountScriptRedeemers(hash, nil)
 	require.NoError(t, err)
-	require.Equal(t, 7, total)
+	require.Equal(t, 6, total)
 	other := lcommon.NewBlake2b224(bytes.Repeat([]byte{0x82}, 28))
 	total, err = store.CountScriptRedeemers(other, nil)
 	require.NoError(t, err)
