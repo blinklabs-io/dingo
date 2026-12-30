@@ -3567,11 +3567,14 @@ func TestSQLiteMemoryPragmasReachEachPool(t *testing.T) {
 			mmapBytes:     256 * mib,
 		},
 		{
-			name:          "api defaults",
-			storageMode:   types.StorageModeAPI,
-			writeCacheKiB: 256 * kib,
-			readCacheKiB:  32 * kib,
-			mmapBytes:     1024 * mib,
+			name:        "api defaults",
+			storageMode: types.StorageModeAPI,
+			// Sized from this host; the sizing tests pin the values.
+			writeCacheKiB: int64( //nolint:gosec // bounded by the cap
+				apiWriteCacheSizeMb(hostMemoryBytes()),
+			) * kib,
+			readCacheKiB: 32 * kib,
+			mmapBytes:    1024 * mib,
 		},
 		{
 			name: "configured",
