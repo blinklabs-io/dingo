@@ -47,8 +47,18 @@ func MigrateReleased(
 		openMetadata func(context.Context) (metadata.MetadataStore, func() error, error),
 	) error {
 		state, err := database.ReadLedgerStoreState(stores.Blob)
-		if err != nil || state != database.LedgerStoreReleased {
+		if err != nil {
 			return err
+		}
+		pendingCleanup := false
+		if state == database.LedgerStoreCurrent {
+			pendingCleanup, err = HasReleasedSQLiteCleanupPending(stores.Blob)
+			if err != nil {
+				return err
+			}
+		}
+		if state != database.LedgerStoreReleased && !pendingCleanup {
+			return nil
 		}
 		if nodeCfg == nil {
 			if nodeCfg, err = LoadNodeConfig(cfg); err != nil {

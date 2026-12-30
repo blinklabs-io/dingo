@@ -21,6 +21,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -28,6 +29,7 @@ import (
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
+	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/internal/config"
 	"github.com/blinklabs-io/dingo/internal/nodestorage"
 	internalplugins "github.com/blinklabs-io/dingo/internal/plugins"
@@ -201,7 +203,7 @@ func TestReleasedMigrationResumesAfterAStopAtEachStep(t *testing.T) {
 
 // The migration is one-way: it upgrades the v0.94.2 metadata store's schema
 // past the last version v0.94.2 knows, so that release refuses the store it
-// leaves rather than opening a ledger the migration has rewound.
+// leaves if the migration is interrupted before completion and cleanup.
 func TestReleasedMigrationLeavesAStoreV0942Refuses(t *testing.T) {
 	t.Parallel()
 	dir := unpackLegacyDatabase(t, legacyParityArchive)
@@ -212,9 +214,13 @@ func TestReleasedMigrationLeavesAStoreV0942Refuses(t *testing.T) {
 		slog.New(slog.NewTextHandler(io.Discard, nil)),
 	))
 
-	rt, err := releasedOpen(t, dir, nil)
-	require.NoError(t, err)
-	require.NoError(t, rt.Close(context.Background()))
+	_, err = releasedOpen(t, dir, func(step string) error {
+		if step == nodestorage.ReleasedStepVerified {
+			return errMigrationStopped
+		}
+		return nil
+	})
+	require.ErrorIs(t, err, errMigrationStopped)
 
 	_, err = dbtest.ReleasedMetadataSyncStatus(dir)
 	require.ErrorIs(t, err, migrations.ErrNewerSchema)
@@ -302,4 +308,288 @@ func TestReleasedMigrationRetainsInlineParameterUpdates(t *testing.T) {
 			require.Equal(t, want, got, "migration retains every proposal and its original payload")
 		})
 	}
+}
+
+func TestReleasedMigrationRemovesObsoleteSQLiteFiles(t *testing.T) {
+	t.Parallel()
+	dir := adoptedReleasedDatabase(t)
+	for _, suffix := range []string{"-wal", "-shm"} {
+		require.NoError(t, os.WriteFile(
+			filepath.Join(dir, "metadata.sqlite"+suffix),
+			[]byte("stale"),
+			0o600,
+		))
+	}
+	indexerDB := filepath.Join(dir, internalplugins.IndexerDirName, "metadata.sqlite")
+	require.FileExists(t, indexerDB)
+
+	rt, err := releasedOpen(t, dir, nil)
+	require.NoError(t, err)
+	require.NoError(t, rt.Close(context.Background()))
+
+	for _, name := range []string{
+		"metadata.sqlite",
+		"metadata.sqlite-wal",
+		"metadata.sqlite-shm",
+	} {
+		_, err := os.Stat(filepath.Join(dir, name))
+		require.ErrorIs(t, err, os.ErrNotExist, "%s should be removed", name)
+	}
+	require.FileExists(t, indexerDB, "indexer/metadata.sqlite must never be removed")
+}
+
+func TestReleasedMigrationSQLiteCleanupIgnoresMissingFiles(t *testing.T) {
+	t.Parallel()
+	dir := adoptedReleasedDatabase(t)
+	for _, suffix := range []string{"-wal", "-shm"} {
+		err := os.Remove(filepath.Join(dir, "metadata.sqlite"+suffix))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			require.NoError(t, err)
+		}
+	}
+
+	rt, err := releasedOpen(t, dir, nil)
+	require.NoError(t, err)
+	require.NoError(t, rt.Close(context.Background()))
+
+	_, err = os.Stat(filepath.Join(dir, "metadata.sqlite"))
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestReleasedMigrationNonSQLiteProviderPreservesSQLiteFiles(t *testing.T) {
+	t.Parallel()
+	dir := adoptedReleasedDatabase(t)
+	for _, suffix := range []string{"-wal", "-shm"} {
+		require.NoError(t, os.WriteFile(
+			filepath.Join(dir, "metadata.sqlite"+suffix),
+			[]byte("keep"),
+			0o600,
+		))
+	}
+
+	cfg := parityConfig(dir)
+	dbConfig := &database.Config{
+		DataDir:       dir,
+		StorageMode:   "core",
+		Network:       "preview",
+		IndexerLayout: config.IndexerLayoutIndexerDB,
+		BlobPlugin:    cfg.Plugins.Storage.Blob.Provider,
+		// Non-sqlite MetadataPlugin must not trigger SQLite file cleanup.
+		MetadataPlugin: "",
+	}
+	selections := internalplugins.StorageSelections{
+		Blob:     cfg.Plugins.Storage.Blob,
+		Metadata: cfg.Plugins.Storage.Metadata,
+	}
+	deps := internalplugins.StorageDependencies{
+		DataDir:     dir,
+		StorageMode: "core",
+		MigrateReleased: func(
+			ctx context.Context,
+			stores database.Stores,
+			openMetadata func(context.Context) (metadata.MetadataStore, func() error, error),
+		) error {
+			migrated, err := nodestorage.ReleasedMigration{
+				Config:       dbConfig,
+				Blob:         stores.Blob,
+				Immutable:    stores.Immutable,
+				OpenMetadata: openMetadata,
+				UtxoSet: nodestorage.UtxoSetConfig{
+					DataDir:           dir,
+					CardanoNodeConfig: previewNodeConfig(t),
+				},
+				RewindBlocks: previewSecurityParam(t),
+			}.Run(ctx)
+			require.NoError(t, err)
+			require.True(t, migrated)
+			pending, pendingErr := nodestorage.HasReleasedSQLiteCleanupPending(stores.Blob)
+			require.NoError(t, pendingErr)
+			require.False(t, pending)
+			return nil
+		},
+	}
+
+	rt, err := internalplugins.OpenDatabase(t.Context(), dbConfig, selections, deps)
+	require.NoError(t, err)
+	require.NoError(t, rt.Close(context.Background()))
+
+	require.FileExists(t, filepath.Join(dir, "metadata.sqlite"))
+
+	// Also verify explicit non-sqlite providers ("postgres", "mysql") never
+	// delete SQLite files even if cleanup is invoked on a migrated store.
+	for _, suffix := range []string{"-wal", "-shm"} {
+		require.NoError(t, os.WriteFile(
+			filepath.Join(dir, "metadata.sqlite"+suffix),
+			[]byte("keep"),
+			0o600,
+		))
+	}
+	for _, provider := range []string{"postgres", "mysql"} {
+		_, err := nodestorage.ReleasedMigration{
+			Config: &database.Config{MetadataPlugin: provider},
+			Blob:   nil,
+			UtxoSet: nodestorage.UtxoSetConfig{
+				DataDir: dir,
+			},
+		}.Run(t.Context())
+		require.ErrorIs(t, err, types.ErrBlobStoreUnavailable)
+		for _, name := range []string{
+			"metadata.sqlite",
+			"metadata.sqlite-wal",
+			"metadata.sqlite-shm",
+		} {
+			require.FileExists(t, filepath.Join(dir, name))
+		}
+	}
+}
+
+func TestReleasedMigrationInterruptedBeforeCommitRetainsSourceDB(t *testing.T) {
+	t.Parallel()
+	dir := adoptedReleasedDatabase(t)
+
+	_, err := releasedOpen(t, dir, func(step string) error {
+		if step == nodestorage.ReleasedStepVerified {
+			return errMigrationStopped
+		}
+		return nil
+	})
+	require.ErrorIs(t, err, errMigrationStopped)
+
+	require.FileExists(t, filepath.Join(dir, "metadata.sqlite"))
+
+	cfg := parityConfig(dir)
+	_, err = internalplugins.OpenDatabase(
+		t.Context(),
+		&database.Config{
+			DataDir: dir, StorageMode: "core", Network: "preview",
+			IndexerLayout: config.IndexerLayoutIndexerDB,
+		},
+		internalplugins.StorageSelections{
+			Blob:     cfg.Plugins.Storage.Blob,
+			Metadata: cfg.Plugins.Storage.Metadata,
+		},
+		internalplugins.StorageDependencies{DataDir: dir, StorageMode: "core"},
+	)
+	require.ErrorIs(t, err, database.ErrLedgerNotMigrated)
+}
+
+func TestReleasedMigrationResumesCleanupAfterInterruption(t *testing.T) {
+	t.Parallel()
+	dir := adoptedReleasedDatabase(t)
+	indexerDB := filepath.Join(dir, internalplugins.IndexerDirName, "metadata.sqlite")
+	require.FileExists(t, indexerDB)
+
+	_, err := releasedOpen(t, dir, func(step string) error {
+		if step == nodestorage.ReleasedStepMigrated {
+			return errMigrationStopped
+		}
+		return nil
+	})
+	require.ErrorIs(t, err, errMigrationStopped)
+
+	// Migration committed, so the source DB remains until cleanup resumes.
+	// Recreate -wal and -shm to simulate an unclean crash before file removal.
+	require.FileExists(t, filepath.Join(dir, "metadata.sqlite"))
+	for _, suffix := range []string{"-wal", "-shm"} {
+		require.NoError(t, os.WriteFile(
+			filepath.Join(dir, "metadata.sqlite"+suffix),
+			[]byte("stale"),
+			0o600,
+		))
+	}
+
+	cfg := parityConfig(dir)
+	dbConfig := &database.Config{
+		DataDir: dir, StorageMode: "core", Network: "preview",
+		IndexerLayout:  config.IndexerLayoutIndexerDB,
+		BlobPlugin:     cfg.Plugins.Storage.Blob.Provider,
+		MetadataPlugin: cfg.Plugins.Storage.Metadata.Provider,
+	}
+	cfg.CardanoConfig = ""
+	rt, err := internalplugins.OpenDatabase(
+		t.Context(),
+		dbConfig,
+		internalplugins.ConfiguredStorageSelections(cfg),
+		internalplugins.StorageDependencies{
+			DataDir: dir, StorageMode: "core",
+			MigrateReleased: nodestorage.MigrateReleased(
+				cfg, dbConfig, previewNodeConfig(t), nil,
+			),
+		},
+	)
+	require.NoError(t, err)
+	pending, err := nodestorage.HasReleasedSQLiteCleanupPending(rt.Database.Blob())
+	require.NoError(t, err)
+	require.False(t, pending)
+	require.NoError(t, rt.Close(context.Background()))
+
+	for _, name := range []string{
+		"metadata.sqlite",
+		"metadata.sqlite-wal",
+		"metadata.sqlite-shm",
+	} {
+		_, err := os.Stat(filepath.Join(dir, name))
+		require.ErrorIs(t, err, os.ErrNotExist, "%s should be removed on resume", name)
+	}
+	require.FileExists(t, indexerDB)
+}
+
+func TestReleasedMigrationCleanupFailureDoesNotInvalidateLedger(t *testing.T) {
+	t.Parallel()
+	dir := adoptedReleasedDatabase(t)
+	walPath := filepath.Join(dir, "metadata.sqlite-wal")
+
+	_, err := releasedOpen(t, dir, func(step string) error {
+		if step == nodestorage.ReleasedStepMigrated {
+			// Replace metadata.sqlite-wal with a non-empty directory after
+			// MarkLedgerMigrated so os.Remove fails during cleanup.
+			_ = os.Remove(walPath)
+			return os.MkdirAll(filepath.Join(walPath, "keep"), 0o755)
+		}
+		return nil
+	})
+	require.Error(t, err)
+
+	// The ledger is already marked migrated and opens without MigrateReleased.
+	cfg := parityConfig(dir)
+	dbConfig := &database.Config{
+		DataDir: dir, StorageMode: "core", Network: "preview",
+		IndexerLayout:  config.IndexerLayoutIndexerDB,
+		BlobPlugin:     cfg.Plugins.Storage.Blob.Provider,
+		MetadataPlugin: cfg.Plugins.Storage.Metadata.Provider,
+	}
+	rt, err := internalplugins.OpenDatabase(
+		t.Context(),
+		dbConfig,
+		internalplugins.StorageSelections{
+			Blob:     cfg.Plugins.Storage.Blob,
+			Metadata: cfg.Plugins.Storage.Metadata,
+		},
+		internalplugins.StorageDependencies{DataDir: dir, StorageMode: "core"},
+	)
+	require.NoError(t, err)
+	pending, err := nodestorage.HasReleasedSQLiteCleanupPending(rt.Database.Blob())
+	require.NoError(t, err)
+	require.True(t, pending)
+	require.NoError(t, rt.Close(context.Background()))
+
+	// Once the filesystem blocker is cleared, MigrateReleased finishes cleanup.
+	require.NoError(t, os.RemoveAll(walPath))
+	cfg.CardanoConfig = ""
+	rt, err = internalplugins.OpenDatabase(
+		t.Context(),
+		dbConfig,
+		internalplugins.ConfiguredStorageSelections(cfg),
+		internalplugins.StorageDependencies{
+			DataDir: dir, StorageMode: "core",
+			MigrateReleased: nodestorage.MigrateReleased(
+				cfg, dbConfig, previewNodeConfig(t), nil,
+			),
+		},
+	)
+	require.NoError(t, err)
+	pending, err = nodestorage.HasReleasedSQLiteCleanupPending(rt.Database.Blob())
+	require.NoError(t, err)
+	require.False(t, pending)
+	require.NoError(t, rt.Close(context.Background()))
 }
