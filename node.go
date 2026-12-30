@@ -836,10 +836,11 @@ func (n *Node) newOuroborosConfig(
 		PromRegistry:            n.retainedComponentPromRegistry(),
 		ChainsyncBlockTimeout:   n.config.chainsyncStallTimeout,
 		PostQuantum:             n.config.cardanoNodeConfig.PQConfig().Active(),
-		// A post-quantum network runs Leios networking only by explicit
-		// opt-in: its relays negotiate node-to-node version 17 without
-		// running the Leios mini-protocols, and reset a connection that
-		// sends them a Leios request.
+		// A post-quantum network initiates Leios only by explicit opt-in:
+		// its relays negotiate node-to-node version 17 without running the
+		// Leios mini-protocols, and reset a connection that sends them a
+		// Leios request. Peers that send Leios requests to this node are
+		// answered either way.
 		EnableLeios: leiosUnconditional ||
 			!n.config.cardanoNodeConfig.PQConfig().Active(),
 		LeiosFollowsChain:              !leiosUnconditional,

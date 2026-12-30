@@ -4536,3 +4536,76 @@ func TestLegacyNodeToNodeV16ListenerQueryReply(t *testing.T) {
 		}
 	}
 }
+
+// A node that does not initiate Leios still answers a peer that speaks it:
+// without the Leios protocols registered, a peer's first Leios message ends
+// the connection with an unknown protocol ID.
+func TestLeiosProtocolsAnswerPeersWhenLeiosIsNotInitiated(t *testing.T) {
+	t.Parallel()
+	for _, inbound := range []bool{false, true} {
+		t.Run(fmt.Sprintf("inbound=%t", inbound), func(t *testing.T) {
+			t.Parallel()
+			o := newOuroboros(OuroborosConfig{NetworkMagic: 6, EnableLeios: false})
+			versions := protocol.GetProtocolVersionMap(
+				protocol.ProtocolModeNodeToNode,
+				6,
+				protocol.DiffusionModeInitiatorAndResponder,
+				false,
+				false,
+			)
+			require.Contains(t, versions, uint16(17))
+			options := o.OutboundConnOpts(t.Context())
+			role := ouroboros_mock.ProtocolRoleClient
+			conversation := []ouroboros_mock.ConversationEntry{
+				ouroboros_mock.ConversationEntryInput{
+					ProtocolId:      handshake.ProtocolId,
+					MsgFromCborFunc: handshake.NewMsgFromCbor,
+					Message:         handshake.NewMsgProposeVersions(versions),
+				},
+				ouroboros_mock.ConversationEntryOutput{
+					ProtocolId: handshake.ProtocolId,
+					IsResponse: true,
+					Messages: []protocol.Message{
+						handshake.NewMsgAcceptVersion(17, versions[17]),
+					},
+				},
+			}
+			if inbound {
+				options = o.ConfigureListeners(
+					t.Context(), []connmanager.ListenerConfig{{}},
+				)[0].ConnectionOpts
+				role = ouroboros_mock.ProtocolRoleServer
+				conversation = []ouroboros_mock.ConversationEntry{
+					ouroboros_mock.ConversationEntryOutput{
+						ProtocolId: handshake.ProtocolId,
+						Messages: []protocol.Message{
+							handshake.NewMsgProposeVersions(
+								protocol.ProtocolVersionMap{17: versions[17]},
+							),
+						},
+					},
+					ouroboros_mock.ConversationEntryInput{
+						ProtocolId:      handshake.ProtocolId,
+						IsResponse:      true,
+						MsgFromCborFunc: handshake.NewMsgFromCbor,
+						Message:         handshake.NewMsgAcceptVersion(17, versions[17]),
+					},
+				}
+			}
+			options = append(
+				options,
+				ouroboros.WithConnection(ouroboros_mock.NewConnection(role, conversation)),
+				ouroboros.WithNodeToNode(true),
+				ouroboros.WithServer(inbound),
+				ouroboros.WithDelayProtocolStart(true),
+			)
+			connection, err := ouroboros.NewConnection(options...)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = connection.Close(context.Background()) })
+			version, _ := connection.ProtocolVersion()
+			require.EqualValues(t, 17, version)
+			require.NotNil(t, connection.LeiosNotify(), "leios-notify must be registered")
+			require.NotNil(t, connection.LeiosFetch(), "leios-fetch must be registered")
+		})
+	}
+}

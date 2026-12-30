@@ -1443,35 +1443,9 @@ func (o *Ouroboros) ConfigureListeners(
 			if o.config.LegacyNodeToNodeV16 {
 				l.ConnectionOpts = append(l.ConnectionOpts, o.legacyNodeToNodeV16Option())
 			}
-			if o.config.EnableLeios {
-				l.ConnectionOpts = append(
-					l.ConnectionOpts,
-					ouroboros.WithLeiosFetchConfig(
-						oleiosfetch.NewConfig(
-							slices.Concat(
-								o.leiosfetchClientConnOpts(),
-								o.leiosfetchServerConnOpts(),
-							)...,
-						),
-					),
-					ouroboros.WithLeiosNotifyConfig(
-						oleiosnotify.NewConfig(
-							slices.Concat(
-								o.leiosnotifyClientConnOpts(),
-								o.leiosnotifyServerConnOpts(),
-							)...,
-						),
-					),
-					ouroboros.WithLeiosVotesConfig(
-						leiosvotesConfig(
-							slices.Concat(
-								o.leiosvotesClientConnOpts(),
-								o.leiosvotesServerConnOpts(),
-							)...,
-						),
-					),
-				)
-			}
+			l.ConnectionOpts = append(
+				l.ConnectionOpts, o.leiosConnOpts()...,
+			)
 		}
 		tmpListeners[idx] = l
 	}
@@ -1514,36 +1488,41 @@ func (o *Ouroboros) OutboundConnOpts(
 	if o.config.LegacyNodeToNodeV16 {
 		opts = append(opts, o.legacyNodeToNodeV16Option())
 	}
-	if o.config.EnableLeios {
-		opts = append(
-			opts,
-			ouroboros.WithLeiosFetchConfig(
-				oleiosfetch.NewConfig(
-					slices.Concat(
-						o.leiosfetchClientConnOpts(),
-						o.leiosfetchServerConnOpts(),
-					)...,
-				),
+	return append(opts, o.leiosConnOpts()...)
+}
+
+// leiosConnOpts registers the Leios mini-protocols on a connection whether or
+// not this node initiates Leios. Registration only lets a peer's Leios
+// requests be answered; this node sends Leios requests only from the clients
+// started when EnableLeios is set. Without it, a peer that speaks Leios to
+// this node loses the connection to an unknown protocol ID.
+func (o *Ouroboros) leiosConnOpts() []ouroboros.ConnectionOptionFunc {
+	return []ouroboros.ConnectionOptionFunc{
+		ouroboros.WithLeiosFetchConfig(
+			oleiosfetch.NewConfig(
+				slices.Concat(
+					o.leiosfetchClientConnOpts(),
+					o.leiosfetchServerConnOpts(),
+				)...,
 			),
-			ouroboros.WithLeiosNotifyConfig(
-				oleiosnotify.NewConfig(
-					slices.Concat(
-						o.leiosnotifyClientConnOpts(),
-						o.leiosnotifyServerConnOpts(),
-					)...,
-				),
+		),
+		ouroboros.WithLeiosNotifyConfig(
+			oleiosnotify.NewConfig(
+				slices.Concat(
+					o.leiosnotifyClientConnOpts(),
+					o.leiosnotifyServerConnOpts(),
+				)...,
 			),
-			ouroboros.WithLeiosVotesConfig(
-				leiosvotesConfig(
-					slices.Concat(
-						o.leiosvotesClientConnOpts(),
-						o.leiosvotesServerConnOpts(),
-					)...,
-				),
+		),
+		ouroboros.WithLeiosVotesConfig(
+			leiosvotesConfig(
+				slices.Concat(
+					o.leiosvotesClientConnOpts(),
+					o.leiosvotesServerConnOpts(),
+				)...,
 			),
-		)
+		),
 	}
-	return opts
 }
 
 func (o *Ouroboros) HandleConnClosedEvent(evt event.Event) {
