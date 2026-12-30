@@ -342,6 +342,12 @@ type ParsedPool struct {
 	// UTxO-HD snapshot shapes do not, so the presence is not known.
 	MetadataPresent *bool
 	Deposit         uint64
+	// DepositUnknown is set by the PState parser when the snapshot names the
+	// pool but carries no deposit for it, in which case Deposit is not the
+	// amount the pool paid.
+	DepositUnknown bool
+	// depositSeen records that Deposit was read from the snapshot.
+	depositSeen bool
 	// RetiringEpoch is the epoch this pool is scheduled to retire at, from
 	// the PState `retiring` map, or nil when no retirement is pending. The
 	// pool is still live: it keeps its deposit, earns rewards and leads
@@ -1587,6 +1593,11 @@ func importAccounts(
 		if acct.Deposit != nil {
 			deposit := types.Uint64(*acct.Deposit)
 			model.ImportDeposit = &deposit
+		} else if acct.Active {
+			return fmt.Errorf(
+				"importing account %x: snapshot entry has no stake deposit",
+				acct.StakingKey.Hash,
+			)
 		}
 
 		if err := store.ImportAccount(
@@ -1768,6 +1779,32 @@ func importPools(
 		// force, then the staged ones, which the epoch boundary promotes.
 		// Stable indexes preserve this order when both synthetic rows share
 		// the snapshot anchor and make replay of the snapshot idempotent.
+		if pool.DepositUnknown {
+			// A pool already in the set keeps the deposit it was written
+			// with; one the set does not hold has none to import.
+			held, err := store.GetPoolDepositsHeld(
+				[]lcommon.PoolKeyHash{
+					lcommon.PoolKeyHash(
+						lcommon.NewBlake2b224(pool.PoolKeyHash),
+					),
+				},
+				txn,
+			)
+			if err != nil {
+				return fmt.Errorf(
+					"importing pool %x: reading its deposit: %w",
+					pool.PoolKeyHash, err,
+				)
+			}
+			deposit, ok := held[string(pool.PoolKeyHash)]
+			if !ok {
+				return fmt.Errorf(
+					"importing pool %x: snapshot entry has no pool deposit",
+					pool.PoolKeyHash,
+				)
+			}
+			pool.Deposit = deposit
+		}
 		imports := []ParsedPool{pool}
 		if pool.FutureParams != nil {
 			imports = append(imports, *pool.FutureParams)
@@ -2962,7 +2999,10 @@ func collectPoolsFromSnapshots(
 			// auto-vote resolver, which must read the current (Mark)
 			// reward account, not a historical one.
 			if _, ok := seen[hexKey]; !ok {
-				seen[hexKey] = *pool
+				p := *pool
+				// Snapshot pool parameters carry no deposit.
+				p.Deposit, p.DepositUnknown = 0, true
+				seen[hexKey] = p
 			}
 		}
 	}
