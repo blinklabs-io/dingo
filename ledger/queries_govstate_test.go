@@ -711,6 +711,7 @@ func TestQueryShelleyGovStateWalksTheJournalOncePerRead(t *testing.T) {
 		}}
 	}
 	var seeded LedgerChanges
+	drepDeposit := uint64(500_000_000)
 	for i := range dreps {
 		seeded.DReps = append(seeded.DReps, DRepChange{
 			Slot: 10,
@@ -718,6 +719,9 @@ func TestQueryShelleyGovStateWalksTheJournalOncePerRead(t *testing.T) {
 				Credential: credential(0xd0, i), Active: true,
 				AddedSlot: 10, ExpiryEpoch: 20,
 			},
+		})
+		seeded.DRepDeposits = append(seeded.DRepDeposits, DRepDepositChange{
+			Slot: 10, Credential: credential(0xd0, i), Deposit: &drepDeposit,
 		})
 	}
 	for i := range accounts {

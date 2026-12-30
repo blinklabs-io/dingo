@@ -571,19 +571,27 @@ func TestQueryPoolState_PinnedPointIgnoresClosureAppliedLater(t *testing.T) {
 	placeStakePoolStateTip(t, ls, 160)
 	seedBlockAtSlot(t, ls, 130, repeatedBytes(32, 130))
 	pool := repeatedBytes(28, 0x11)
-	fxSeed(t, ls.db, LedgerChanges{PoolEvents: []PoolEventChange{{
-		Pool: pool,
-		Event: PoolEvent{
-			Slot:          150,
-			EffectiveSlot: 120,
-			Registration: &models.PoolRegistration{
-				PoolKeyHash:   pool,
-				VrfKeyHash:    repeatedBytes(32, 0xAA),
-				RewardAccount: repeatedBytes(28, 0x22),
-				AddedSlot:     150,
+	reg := &models.PoolRegistration{
+		PoolKeyHash:   pool,
+		VrfKeyHash:    repeatedBytes(32, 0xAA),
+		RewardAccount: repeatedBytes(28, 0x22),
+		AddedSlot:     150,
+	}
+	deposit := uint64(500_000_000)
+	fxSeed(t, ls.db, LedgerChanges{
+		Pools: []PoolChange{{Slot: 150, State: PoolState{
+			Pool: pool, Params: CleanPoolRegistration(reg),
+			DepositHeld: &deposit,
+		}}},
+		PoolEvents: []PoolEventChange{{
+			Pool: pool,
+			Event: PoolEvent{
+				Slot:          150,
+				EffectiveSlot: 120,
+				Registration:  reg,
 			},
-		},
-	}}})
+		}},
+	})
 	decode := func(at QueryPoint) olocalstatequery.PoolStateResult {
 		t.Helper()
 		got, err := ls.Query(t.Context(), poolStateQuery([][]byte{pool}), at)
