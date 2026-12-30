@@ -25,10 +25,13 @@ import (
 
 	"github.com/blinklabs-io/dingo/internal/safedecode"
 	"github.com/blinklabs-io/dingo/internal/tracing"
+	"github.com/blinklabs-io/dingo/internal/txsize"
 	"github.com/blinklabs-io/dingo/mempool"
 	sdkchain "github.com/blinklabs-io/dingo/sdk/chain"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/ledger"
+	"github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	"github.com/blinklabs-io/gouroboros/protocol"
 	"github.com/blinklabs-io/gouroboros/protocol/txsubmission"
 )
@@ -224,7 +227,10 @@ type txsubmissionTxDecoder func(txType uint, txCbor []byte) (ledger.Transaction,
 
 type validatedTxsubmissionBody struct {
 	body txsubmission.TxBody
-	tx   ledger.Transaction
+	hash ledger.Blake2b256
+	// rejection is the ledger's verdict on a body that matched its requested
+	// ID but was refused before the full decode (MaxTxSize).
+	rejection error
 	// wireSizeAdvertised records that the peer advertised the wrapped wire
 	// size for this body rather than the unwrapped body size.
 	wireSizeAdvertised bool
@@ -238,6 +244,10 @@ type validatedTxsubmissionBody struct {
 // within the reference TxSubmission V2 discrepancy in either direction. The
 // aggregate predecode allowance accounts for the same bounded discrepancy
 // without removing the byte-budget guard.
+//
+// A body over MaxTxSize does not fail the reply: once its ID is checked it is
+// returned with the ledger's rejection set, so the rest of the reply is still
+// admitted.
 //
 // A body whose bytes panic the decoder is contained here and reported as an
 // ordinary decode failure wrapping safedecode.ErrDecodePanic, so it leaves by
@@ -301,7 +311,17 @@ func validateTxsubmissionReply(
 		tx, err := safedecode.Guard(func() (ledger.Transaction, error) {
 			return decode(uint(txBody.EraId), txBody.TxBody)
 		})
-		if err != nil {
+		var txHash ledger.Blake2b256
+		var rejection error
+		if err == nil {
+			txHash = tx.Hash()
+		} else if hash, ok := oversizedTxsubmissionTxHash(
+			uint(txBody.EraId),
+			txBody.TxBody,
+			err,
+		); ok {
+			txHash, rejection = hash, err
+		} else {
 			return nil, rejectTxsubmissionReply(
 				txsubmissionRejectDecode,
 				fmt.Errorf(
@@ -311,7 +331,6 @@ func validateTxsubmissionReply(
 				),
 			)
 		}
-		txHash := tx.Hash()
 		matched, found := requestedIndex[[32]byte(txHash)]
 		if !found {
 			return nil, rejectTxsubmissionReply(
@@ -374,7 +393,8 @@ func validateTxsubmissionReply(
 		}
 		validatedByIndex[matched] = validatedTxsubmissionBody{
 			body:               txBody,
-			tx:                 tx,
+			hash:               txHash,
+			rejection:          rejection,
 			wireSizeAdvertised: wireSizeAdvertised,
 		}
 	}
@@ -387,6 +407,27 @@ func validateTxsubmissionReply(
 		}
 	}
 	return ret, nil
+}
+
+// oversizedTxsubmissionTxHash reports the ID of a body the decoder refused for
+// exceeding MaxTxSize. That refusal is the ledger's MaxTxSizeUTxO verdict on
+// a transaction the peer was asked for, which cardano-node's mempool gives
+// for that transaction alone, so it is not a protocol violation; the ID is
+// still read from the body bytes and checked against the request like any
+// other. Bytes that are not a transaction envelope stay a decode failure.
+func oversizedTxsubmissionTxHash(
+	txType uint,
+	txCbor []byte,
+	err error,
+) (ledger.Blake2b256, bool) {
+	if _, ok := errorValue[shelley.MaxTxSizeUtxoError](err); !ok {
+		return ledger.Blake2b256{}, false
+	}
+	body, ok := txsize.Body(txType, txCbor)
+	if !ok {
+		return ledger.Blake2b256{}, false
+	}
+	return common.Blake2b256Hash(body), true
 }
 
 // txsubmissionSizeMatches implements Ouroboros Network's inclusive +/-32
@@ -1032,7 +1073,7 @@ func (o *Ouroboros) txsubmissionServerInit(
 				if tracing.Complete() && len(validatedTxs) > 0 {
 					hashes := make([]string, len(validatedTxs))
 					for i, tx := range validatedTxs {
-						hashes[i] = tx.tx.Hash().String()
+						hashes[i] = tx.hash.String()
 					}
 					admissionGroup = tracing.BeginAdmissionGroup(
 						"tx-submission",
@@ -1045,22 +1086,22 @@ func (o *Ouroboros) txsubmissionServerInit(
 				var acceptedTxs, rejectedTxs, novelTxs int
 				for _, validatedTx := range validatedTxs {
 					txBody := validatedTx.body
-					tx := validatedTx.tx
+					txHash := validatedTx.hash
 					submissionCtx := validationCtx
 					var submission *tracing.AdmissionSubmission
 					if admissionGroup != nil {
 						submissionCtx, submission = admissionGroup.Submission(
 							validationCtx,
-							tx.Hash().String(),
+							txHash.String(),
 						)
 					}
 					// Admitting a transaction the mempool already holds
 					// succeeds without adding it, so novelty is read first.
 					alreadyHeld := o.mempool != nil &&
-						o.mempool.HasTransaction(tx.Hash().String())
+						o.mempool.HasTransaction(txHash.String())
 					o.config.Logger.Debug(
 						"received tx",
-						"tx_hash", tx.Hash(),
+						"tx_hash", txHash,
 						"protocol", "tx-submission",
 						"role", "server",
 						"connection_id", ctx.ConnectionId.String(),
@@ -1084,7 +1125,10 @@ func (o *Ouroboros) txsubmissionServerInit(
 					}
 					transientFailureBursts := 0
 					permanentlyRejected := false
-					for {
+					// A body refused before its decode already has the
+					// ledger's verdict and goes no further than this.
+					err = validatedTx.rejection
+					for validatedTx.rejection == nil {
 						err = retryTxsubmissionAdmission(
 							func() error {
 								return o.admitObservedTx(
@@ -1114,7 +1158,7 @@ func (o *Ouroboros) txsubmissionServerInit(
 									"protocol", "tx-submission",
 									"role", "server",
 									"connection_id", ctx.ConnectionId.String(),
-									"tx_hash", tx.Hash(),
+									"tx_hash", txHash,
 									"tx_size", full.TxSize,
 									"max_admission_bytes", maxAdmissionBytes,
 								)
@@ -1136,7 +1180,7 @@ func (o *Ouroboros) txsubmissionServerInit(
 								"connection_id",
 								ctx.ConnectionId.String(),
 								"tx_hash",
-								tx.Hash(),
+								txHash,
 								"retry_bursts",
 								transientFailureBursts,
 								"error",
@@ -1179,7 +1223,7 @@ func (o *Ouroboros) txsubmissionServerInit(
 							txsubmissionAdmissionAlreadyApplied,
 						)
 						o.txsubmissionClaims.settle(
-							[32]byte(tx.Hash()),
+							[32]byte(txHash),
 							ctx.ConnectionId,
 						)
 						o.config.Logger.Debug(
@@ -1193,7 +1237,7 @@ func (o *Ouroboros) txsubmissionServerInit(
 							"connection_id",
 							ctx.ConnectionId.String(),
 							"tx_hash",
-							tx.Hash().String(),
+							txHash.String(),
 						)
 						continue
 					}
@@ -1207,7 +1251,7 @@ func (o *Ouroboros) txsubmissionServerInit(
 						o.config.Logger.Error(
 							fmt.Sprintf(
 								"failed to add tx %x to mempool: %s",
-								tx.Hash().Bytes(),
+								txHash.Bytes(),
 								err,
 							),
 							"component", "network",
@@ -1222,7 +1266,7 @@ func (o *Ouroboros) txsubmissionServerInit(
 					)
 					acceptedTxs++
 					o.txsubmissionClaims.settle(
-						[32]byte(tx.Hash()),
+						[32]byte(txHash),
 						ctx.ConnectionId,
 					)
 					if !alreadyHeld {
