@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // This test lives in the external package because it drives the stream
-// runner through internal/nodemithril, which imports mithril, so package
+// runner through mithril/nodemithril, which imports mithril, so package
 // mithril's own tests cannot import it.
 package mithril_test
 
@@ -35,10 +35,10 @@ import (
 	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/event"
 	internalconfig "github.com/blinklabs-io/dingo/internal/config"
-	"github.com/blinklabs-io/dingo/internal/nodemithril"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/ledger"
 	"github.com/blinklabs-io/dingo/mithril"
+	"github.com/blinklabs-io/dingo/mithril/nodemithril"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/prometheus/client_golang/prometheus"

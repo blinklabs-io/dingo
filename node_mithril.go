@@ -73,7 +73,8 @@ type MithrilDecision struct {
 // other half: when to check, holding Ouroboros off the ledger during a run,
 // and falling back. The mithril package depends on internal/node, which
 // composes this package, so it cannot be imported here, and the composition
-// layer passes an implementation through WithMithrilCatchUp.
+// layer passes an implementation through WithMithrilCatchUp. The
+// mithril/nodemithril package provides it.
 type MithrilCatchUp interface {
 	// SnapshotMode reports whether the node expires history, so a fresh
 	// database restores a snapshot rather than streaming from genesis.
@@ -151,7 +152,7 @@ const (
 
 // MithrilCatchUpParams is what the node knows that a MithrilCatchUp needs.
 type MithrilCatchUpParams struct {
-	Mithril       internalconfig.MithrilConfig
+	Mithril       MithrilConfig
 	HistoryExpiry bool
 	// StorageMode is the mode the node runs in, after run-mode overrides
 	// such as dev mode forcing API storage.
