@@ -183,7 +183,8 @@ func (s session) resolve(
 			"unknown method in 'method' (beware names are case-sensitive)",
 		)
 	}
-	if _, ok := fields["jsonrpc"]; !ok {
+	// Ogmios reads the version as an optional field, so null counts as absent.
+	if raw, ok := fields["jsonrpc"]; !ok || string(raw) == "null" {
 		return "", invalidRequest("missing required field 'jsonrpc'")
 	}
 	var version string
