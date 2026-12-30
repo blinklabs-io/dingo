@@ -199,6 +199,7 @@ func (d *LedgerDelta) applyWithDonationRecording(
 	// certificate-free validation deltas may run before snapshots are
 	// initialized during startup.
 	var pparams lcommon.ProtocolParameters
+	var certEraId uint
 	var protocolMajor uint64
 	var snapshotLoaded bool
 	appliedTxs := make([]bool, len(d.Transactions))
@@ -246,6 +247,13 @@ func (d *LedgerDelta) applyWithDonationRecording(
 					)
 				}
 				pparams = snapshot.currentPParams
+				// The certificates are applied under the ledger's
+				// parameters, so their deposits come from the era those
+				// parameters belong to. A block of the era before the
+				// ledger's, which the boundary block can be, is not
+				// charged by its own era's function on the new era's
+				// parameters.
+				certEraId = snapshot.currentEra.Id
 				version, err := GetProtocolVersion(pparams)
 				if err != nil {
 					certDepositsMapPool.Put(certDeposits)
@@ -260,9 +268,12 @@ func (d *LedgerDelta) applyWithDonationRecording(
 			for certIndex, cert := range certs {
 				deposit, err := ls.calculateCertificateDeposit(
 					cert,
-					d.BlockEraId,
+					certEraId,
 					pparams,
 				)
+				if err == nil {
+					err = requireCertificateDeposit(cert, certEraId, deposit)
+				}
 				if err != nil {
 					certDepositsMapPool.Put(certDeposits)
 					return fmt.Errorf("calculate certificate deposit: %w", err)
