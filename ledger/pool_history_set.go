@@ -29,6 +29,11 @@ import (
 // without a certificate: it follows every other event of its slot.
 const PoolEventSyntheticPosition = math.MaxUint64
 
+// poolEventInForcePosition positions a registration ImportPoolsInForce wrote
+// without a certificate: it follows every certificate of its slot, so it
+// replaces none of them, and precedes a synthetic retirement.
+const poolEventInForcePosition = PoolEventSyntheticPosition - 1
+
 // PoolEventPosition orders the events of one slot as the metadata store
 // does: by the transaction's index in the block, then the certificate's
 // index in the transaction.

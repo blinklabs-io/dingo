@@ -2682,8 +2682,11 @@ type MetadataStore interface {
 	// GetPoolsRetiringAtEpoch returns the pools whose effective retirement
 	// (the latest retirement not cancelled by a later re-registration, as of
 	// the boundary slot) takes effect at the given epoch, along with the
-	// reward account and deposit from their active registration. Used to apply
-	// POOLREAP deposit refunds at the epoch boundary.
+	// reward account and deposit from their latest registration, a
+	// re-registration still waiting for the boundary included. Used to apply
+	// POOLREAP deposit refunds at the epoch boundary; from the Dijkstra era the
+	// refund's reward account is that of the registration in effect in the
+	// ended epoch, from GetPoolRegistrationsEffectiveForEpoch.
 	GetPoolsRetiringAtEpoch(
 		epoch uint64,
 		boundarySlot uint64,
