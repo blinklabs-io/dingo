@@ -1021,6 +1021,7 @@ func validateSnapshot(snapshot Snapshot) error {
 	seenPools := make(map[PoolID]struct{}, len(snapshot.Pools))
 	seenDelegators := make(map[Credential]PoolID)
 	credentialEligibility := make(map[Credential]bool)
+	mapsSized := false
 	var totalDelegated uint64
 	for _, pool := range snapshot.Pools {
 		if _, ok := seenPools[pool.ID]; ok {
@@ -1106,6 +1107,22 @@ func validateSnapshot(snapshot Snapshot) error {
 				computedOwnerStake,
 				pool.OwnerStake,
 			)
+		}
+		if !mapsSized && len(pool.Delegators) >= 64 {
+			// A validated pool with many delegators gives a useful size hint
+			// without reserving large maps for an early invalid snapshot.
+			hint := len(seenDelegators) + len(pool.Delegators)
+			resizedDelegators := make(map[Credential]PoolID, hint)
+			for key, id := range seenDelegators {
+				resizedDelegators[key] = id
+			}
+			seenDelegators = resizedDelegators
+			resizedEligibility := make(map[Credential]bool, hint+len(credentialEligibility))
+			for key, eligible := range credentialEligibility {
+				resizedEligibility[key] = eligible
+			}
+			credentialEligibility = resizedEligibility
+			mapsSized = true
 		}
 		for _, delegator := range pool.Delegators {
 			if err := validateCredentialEligibility(
