@@ -971,6 +971,23 @@ func mergePoolDeposits(
 	ps [][]byte,
 	poolParamsIdx int,
 ) error {
+	// The Shelley PState is [poolParams, futurePoolParams, retiring,
+	// poolDeposits]. Its deposits are taken by position, as its retirements
+	// are: the magnitude test below cannot recognize a network whose pool
+	// deposit is below one ADA, and a zero deposit is a real one.
+	if len(ps) == 4 && poolParamsIdx == 0 {
+		deposits, malformed := parsePoolUint64Map(ps[3])
+		if deposits != nil {
+			if malformed > 0 {
+				return fmt.Errorf(
+					"pool deposit map: %d malformed entries",
+					malformed,
+				)
+			}
+			applyPoolDeposits(pools, deposits)
+			return nil
+		}
+	}
 	for i, elem := range ps {
 		if i == poolParamsIdx {
 			continue
@@ -985,17 +1002,21 @@ func mergePoolDeposits(
 				malformed,
 			)
 		}
-		for j := range pools {
-			if dep, ok := deposits[hex.EncodeToString(
-				pools[j].PoolKeyHash,
-			)]; ok {
-				pools[j].Deposit = dep
-				pools[j].depositSeen = true
-			}
-		}
+		applyPoolDeposits(pools, deposits)
 		return nil
 	}
 	return nil
+}
+
+func applyPoolDeposits(pools []ParsedPool, deposits map[string]uint64) {
+	for j := range pools {
+		if dep, ok := deposits[hex.EncodeToString(
+			pools[j].PoolKeyHash,
+		)]; ok {
+			pools[j].Deposit = dep
+			pools[j].depositSeen = true
+		}
+	}
 }
 
 // parsePoolUint64Map decodes a CBOR map of pool key hash -> unsigned

@@ -3290,6 +3290,45 @@ func TestImportPoolsFailsWithoutPoolDeposit(t *testing.T) {
 	), "no pool deposit")
 }
 
+// A Shelley PState's deposits map is read by its position, so a network whose
+// pool deposit is zero imports its pools with that deposit rather than failing
+// them as having none.
+func TestImportPoolsReadsZeroDepositsOfShelleyPState(t *testing.T) {
+	t.Parallel()
+
+	first := bytes.Repeat([]byte{0x31}, 28)
+	second := bytes.Repeat([]byte{0x41}, 28)
+	poolParams := encodeCborMap(
+		t,
+		first, testPoolParams(0x31)[:8],
+		second, testPoolParams(0x41)[:8],
+	)
+	emptyMap := encodeCborMap(t)
+	deposits := encodeCborMap(t, first, uint64(0), second, uint64(0))
+
+	pools, _, err := parsePStateWithRetirements(
+		encodeTestPState(t, poolParams, emptyMap, emptyMap, deposits),
+	)
+	require.NoError(t, err)
+	require.Len(t, pools, 2)
+	for _, hash := range [][]byte{first, second} {
+		require.False(t, poolByHash(pools, hash).DepositUnknown)
+		require.Zero(t, poolByHash(pools, hash).Deposit)
+	}
+
+	db, err := dbtest.NewDatabase(t, &database.Config{DataDir: ""})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, dbtest.CloseDatabase(db))
+	})
+	cfg := importTargetForTest(t, ImportConfig{
+		UtxoSet:  importSetFor(t, db),
+		Database: db,
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	require.NoError(t, importPools(context.Background(), cfg, pools, 456, nil))
+}
+
 // seedFallbackPoolDeposits writes the pools of the snapshots into the set
 // with a deposit, as an earlier run of the same import would have, because the
 // snapshots' pool parameters carry none for the fallback import to use.
