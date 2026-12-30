@@ -437,7 +437,8 @@ func TestLeiosEvictedBatchDeliveredIsNotRepeated(t *testing.T) {
 	for voter := range uint64(leiosEBLogMaxVoteEntries - 1) {
 		log.append(leiosForgedEBEntry{vote: testVoteFor(rbHash, 100+voter)})
 	}
-	require.True(t, log.ownsReservation("peer", nil), "vote 2 is retained")
+	_, reserved := log.reservations["peer"]
+	require.True(t, reserved, "vote 2 keeps the reservation in flight")
 	entry, _ := log.next("peer")
 	require.Nil(t, entry, "the delivery is still in flight")
 	log.complete("peer", nil, true)

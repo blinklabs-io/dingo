@@ -2392,6 +2392,7 @@ func (m *VoteManager) HandleLegacyVote(
 		entry.tau,
 		lcommon.Blake2b256{},
 		nil,
+		nil,
 	)
 	return nil
 }
@@ -2417,7 +2418,7 @@ func (m *VoteManager) HandlePrototypeVote(
 	m.mu.Lock()
 	record, ok := m.announcements[vote.AnnouncingRbHash]
 	if !ok {
-		m.queuePrototypeVoteLocked(connKey, vote)
+		m.queuePrototypeVoteLocked(connKey, vote, receivedAt)
 	}
 	m.mu.Unlock()
 	if !ok {
@@ -2550,6 +2551,7 @@ func (m *VoteManager) handleResolvedPrototypeVote(
 func (m *VoteManager) queuePrototypeVoteLocked(
 	connKey string,
 	vote lcommon.LeiosPrototypeVote,
+	receivedAt time.Time,
 ) {
 	now := time.Now()
 	// Reject a resubmission before pruning: pruning scans all retained
@@ -2562,7 +2564,9 @@ func (m *VoteManager) queuePrototypeVoteLocked(
 	for i, candidate := range queued {
 		if !candidate.seenAt.Before(cutoff) &&
 			slices.Equal(candidate.vote.VoteSignature, vote.VoteSignature) {
-			queued[i].repeatConn, queued[i].repeatAt = connKey, now
+			if receivedAt.After(queued[i].repeatAt) {
+				queued[i].repeatConn, queued[i].repeatAt = connKey, receivedAt
+			}
 			return
 		}
 	}
@@ -2626,7 +2630,7 @@ func (m *VoteManager) queuePrototypeVoteLocked(
 	byVoter[vote.VoterId] = append(candidates, pendingPrototypeVote{
 		connKey: connKey,
 		vote:    copyVote,
-		seenAt:  now,
+		seenAt:  receivedAt,
 	})
 	m.pendingVoteCount++
 	m.pendingVoteCountByConn[connKey]++
@@ -2776,6 +2780,7 @@ func (m *VoteManager) insertVote(
 	tau *big.Rat,
 	announcingRbHash lcommon.Blake2b256,
 	expectedVoting *votingConfigurationSnapshot,
+	heldBatch *heldVoteBatch,
 ) bool {
 	var (
 		wire lcommon.LeiosVote
@@ -2795,6 +2800,10 @@ func (m *VoteManager) insertVote(
 	}
 
 	m.mu.Lock()
+	if heldBatch != nil && m.heldVotes[announcingRbHash] != heldBatch {
+		m.mu.Unlock()
+		return false
+	}
 	// Read the clock under the lock: the vote deadline below must hold at
 	// the commit, not before waiting for the lock.
 	now := time.Now()
@@ -3868,7 +3877,7 @@ func (m *VoteManager) commitLocalVote(
 	}
 	inserted := m.insertVote(
 		"", vote, record.epoch, plan.entry.committee, candidate.member, true,
-		plan.entry.tau, plan.rbHash, snapshot,
+		plan.entry.tau, plan.rbHash, snapshot, nil,
 	)
 	if inserted {
 		if m.metrics != nil {

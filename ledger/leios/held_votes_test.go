@@ -251,6 +251,25 @@ func TestVoteManagerDiscardsHeldVotes(t *testing.T) {
 	}
 }
 
+func TestVoteManagerStopCancelsDequeuedHeldVote(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		h := newPeerVoteHarness(t)
+		h.deliverPeerVote(t, -time.Second, false)
+		batch := h.heldBatch()
+		require.NotNil(t, batch)
+		require.True(t, batch.timer.Stop())
+		// Advance the fake clock to the opening without letting the stopped
+		// timer fire, dequeue the vote, then stop before acceptPeerVote commits.
+		h.at(0)
+		held, ok := h.mgr.nextHeldVote(voteWindowRbHash, batch)
+		require.True(t, ok)
+		require.NoError(t, h.mgr.Stop())
+		require.False(t, h.mgr.acceptPeerVote(held))
+		h.requireNothingAccepted(t)
+	})
+}
+
 // The timer of a discarded batch must not release, early or twice, the votes
 // held after the same header was admitted again.
 func TestVoteManagerHoldsVoteAgainAfterReadmission(t *testing.T) {

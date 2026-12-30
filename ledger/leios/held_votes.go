@@ -63,6 +63,9 @@ type heldVote struct {
 	// relayUntil is when the vote may no longer be relayed, or zero when no
 	// vote timing is configured.
 	relayUntil time.Time
+	// heldBatch is the batch releasing this vote, checked under mu at insert
+	// time so cancelling the batch stops an already-dequeued vote too.
+	heldBatch *heldVoteBatch
 }
 
 // heldVoteBatch holds the early votes of one announcement in arrival order,
@@ -156,6 +159,7 @@ func (m *VoteManager) holdVote(
 		})
 		m.heldVotes[rbHash] = batch
 	}
+	vote.heldBatch = batch
 	batch.votes = append(batch.votes, vote)
 	m.creditVerifiedVoteLocked(vote.resolved)
 	return true
@@ -193,8 +197,10 @@ func (m *VoteManager) releaseHeldVotes(
 		}
 		m.acceptPeerVote(held)
 		m.mu.Lock()
-		batch.votes[0] = heldVote{}
-		batch.votes = batch.votes[1:]
+		if m.heldVotes[rbHash] == batch && len(batch.votes) > 0 {
+			batch.votes[0] = heldVote{}
+			batch.votes = batch.votes[1:]
+		}
 		m.mu.Unlock()
 	}
 }
@@ -250,6 +256,7 @@ func (m *VoteManager) acceptPeerVote(accepted heldVote) bool {
 		accepted.tau,
 		accepted.vote.AnnouncingRbHash,
 		nil,
+		accepted.heldBatch,
 	) {
 		return false
 	}

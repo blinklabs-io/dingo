@@ -349,12 +349,20 @@ func TestLeiosNotifyClientContinuesAfterFirstNotification(t *testing.T) {
 	}, testutil.AsyncWait, "notification request to register the server cursor")
 	markLeiosRbAnnounced(sender.leiosEBLog, serverKey, lcommon.Blake2b256{})
 
-	for voterID := range uint64(4) {
-		vote := lcommon.LeiosPrototypeVote{
+	enqueue := func(voterID uint64) {
+		sender.EnqueueLeiosPrototypeVote(lcommon.LeiosPrototypeVote{
 			VoterId:       voterID,
 			VoteSignature: make([]byte, lcommon.LeiosBlsSignatureSize),
-		}
-		sender.EnqueueLeiosPrototypeVote(vote, time.Time{})
+		}, time.Time{})
+	}
+	enqueue(0)
+	testutil.WaitForCondition(t, func() bool {
+		sender.leiosEBLog.mu.Lock()
+		defer sender.leiosEBLog.mu.Unlock()
+		return sender.leiosEBLog.base == 1 && len(sender.leiosEBLog.items) == 0
+	}, testutil.AsyncWait, "client to consume the first notification response")
+	for voterID := uint64(1); voterID < 4; voterID++ {
+		enqueue(voterID)
 	}
 	testutil.WaitForCondition(t, func() bool {
 		sender.leiosEBLog.mu.Lock()
