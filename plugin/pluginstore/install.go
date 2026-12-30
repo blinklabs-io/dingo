@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 
 	"github.com/blinklabs-io/dingo/plugin"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
@@ -108,6 +109,9 @@ func (m *Manager) prepare(
 	}
 	art, err := fetchPlatform(ctx, repo, desc, index, name, platform)
 	if err != nil {
+		return nil, err
+	}
+	if err := checkTagVersion(reference, art.Manifest.Version); err != nil {
 		return nil, err
 	}
 	art.Repository = repository
@@ -313,6 +317,7 @@ func (m *Manager) CheckUpdate(
 	if !ok {
 		return nil, fmt.Errorf("plugin %q is not in the plugin lock", name)
 	}
+	explicit := tag
 	if tag == "" {
 		repo, err := m.connect(ctx, entry.Reference)
 		if err != nil {
@@ -326,6 +331,11 @@ func (m *Manager) CheckUpdate(
 	if err != nil {
 		return nil, err
 	}
+	if explicit == "" {
+		if err := checkNotOlder(entry, c); err != nil {
+			return nil, err
+		}
+	}
 	wider := widerThan(c.Declared(), entry.Permissions.Permissions())
 	return &Update{
 		Name:      name,
@@ -334,6 +344,49 @@ func (m *Manager) CheckUpdate(
 		Newer:     c.Digest != entry.Digest,
 		Wider:     wider,
 	}, nil
+}
+
+// checkTagVersion refuses a release reached through a vX.Y.Z tag whose signed
+// manifest names another version. A digest or any other reference is not a
+// version claim and is left alone.
+func checkTagVersion(reference, manifestVersion string) error {
+	if _, ok := parseSemver(reference); !ok {
+		return nil
+	}
+	if v, ok := parseSemver("v" + strings.TrimPrefix(manifestVersion, "v")); ok {
+		if t, _ := parseSemver(reference); t == v {
+			return nil
+		}
+	}
+	return fmt.Errorf(
+		"tag %q resolves to a release whose signed manifest names version %q; "+
+			"refusing a release published under a tag for a different version",
+		reference, manifestVersion,
+	)
+}
+
+// checkNotOlder refuses an update chosen without an explicit tag when the
+// candidate is older than the installed release, so a stale release is never
+// offered as an update. A candidate of the same version, or an installed
+// version that is not vX.Y.Z, is left to the digest comparison. Naming a tag
+// with --to still allows moving to an older release.
+func checkNotOlder(current LockEntry, c *Candidate) error {
+	if c.Digest == current.Digest {
+		return nil
+	}
+	cur, ok := parseSemver("v" + strings.TrimPrefix(current.Version, "v"))
+	if !ok {
+		return nil
+	}
+	cand, _ := parseSemver("v" + strings.TrimPrefix(c.Manifest.Version, "v"))
+	if compareVersions(cand, cur) < 0 {
+		return fmt.Errorf(
+			"latest release %s is older than installed %s; "+
+				"name the release to install with --to to downgrade",
+			c.Manifest.Version, current.Version,
+		)
+	}
+	return nil
 }
 
 func statDir(path string) (os.FileInfo, error) {

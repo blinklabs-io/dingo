@@ -40,7 +40,7 @@ dingo plugin install ghcr.io/blinklabs-io/dingo-plugin-<name>:v0.1.0
 | `dingo plugin list` | List locked plugins and whether their files match the lock (`ok`, `mismatch`, `missing`), plus directories the lock does not name (`unlocked`). |
 | `dingo plugin remove <name>` | Delete the plugin and its lock entry. |
 | `dingo plugin verify [name]` | Check files on disk against the lock, which is what the node checks at start. `--online` also fetches the locked digest, verifies its signature again, and confirms the installed files are what that signed release contains. |
-| `dingo plugin update [name]` | Move to the highest `vX.Y.Z` tag, or to `--to <tag>`. The new release must be signed by a trusted identity. An update that requests permissions beyond what you granted is shown and needs approval again; otherwise the new release gets what it declares, which is within your earlier grant. `verify --online` and `update` use the platform recorded in the lock. |
+| `dingo plugin update [name]` | Move to the highest `vX.Y.Z` tag, or to `--to <tag>`. Without `--to`, a release that is older than the installed one is refused; name it with `--to` to move back. A `vX.Y.Z` tag is accepted only when the signed manifest names that same version. The new release must be signed by a trusted identity. An update that requests permissions beyond what you granted is shown and needs approval again; otherwise the new release gets what it declares, which is within your earlier grant. `verify --online` and `update` use the platform recorded in the lock. |
 
 `verify` and `update` without a name act on every locked plugin.
 
