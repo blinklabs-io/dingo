@@ -364,6 +364,88 @@ func TestParseW32SnapshotPoolParamsCarriesLeiosKeyIntoStakeRows(
 	require.Equal(t, possessionProof, rows[0].LeiosKeyPossessionProof)
 }
 
+func TestParseW32SnapshotPoolParamsCarriesActiveLeiosKeyState(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	poolHash := toFixed28([]byte("active snapshot pool key hash"))
+	rewardHash := toFixed28([]byte("active snapshot reward account"))
+	vrfHash := [32]byte{}
+	copy(vrfHash[:], []byte("active snapshot vrf key hash"))
+	for _, keySize := range []int{
+		lcommon.LeiosBlsCompressedPublicKeySize,
+		lcommon.LeiosBlsUncompressedPublicKeySize,
+	} {
+		publicKey := make([]byte, keySize)
+		copy(publicKey, []byte("active snapshot Leios public key"))
+		for _, activeKeyValue := range []any{
+			[]any{publicKey, uint64(7)},
+			[]any{[]any{publicKey, uint64(7)}},
+			[]any{[]any{publicKey, uint64(7)}, uint64(7)},
+		} {
+			poolMap := encodeCredentialMapEntry(
+				t,
+				poolHash[:],
+				[]any{
+					uint64(42),
+					&cbor.Rat{Rat: big.NewRat(1, 1)},
+					[]any{},
+					uint64(0),
+					vrfHash[:],
+					activeKeyValue,
+					uint64(1),
+					uint64(2),
+					&cbor.Rat{Rat: big.NewRat(1, 100)},
+					uint64(1),
+					[]any{uint64(0), rewardHash[:]},
+				},
+			)
+			pools, err := parsePoolParamsMap(poolMap)
+			require.NoError(t, err)
+			pool := pools[hex.EncodeToString(poolHash[:])]
+			require.NotNil(t, pool)
+			require.Equal(t, publicKey, pool.LeiosKeyPublic)
+			require.Empty(t, pool.LeiosKeyPossessionProof)
+			require.NotNil(t, pool.LeiosKeyRegistrationEpoch)
+			require.Equal(t, uint64(7), *pool.LeiosKeyRegistrationEpoch)
+		}
+	}
+}
+
+func TestDecodeOptionalLeiosKeyRejectsNonIntegerActiveEpoch(t *testing.T) {
+	t.Parallel()
+
+	publicKey := make([]byte, lcommon.LeiosBlsCompressedPublicKeySize)
+	copy(publicKey, []byte("active snapshot Leios public key"))
+	for name, epoch := range map[string][]byte{
+		"null":      {0xf6},
+		"undefined": {0xf7},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			keyBytes, err := cbor.Encode(publicKey)
+			require.NoError(t, err)
+			data := append([]byte{0x82}, keyBytes...)
+			data = append(data, epoch...)
+			key, regEpoch, err := decodeOptionalLeiosKey(data)
+			require.Error(t, err)
+			require.Nil(t, key)
+			require.Nil(t, regEpoch)
+		})
+	}
+}
+
+func TestDecodeOptionalLeiosKeyRejectsWrongActiveKeySize(t *testing.T) {
+	t.Parallel()
+
+	data, err := cbor.Encode([]any{make([]byte, 95), uint64(7)})
+	require.NoError(t, err)
+	_, _, err = decodeOptionalLeiosKey(data)
+	require.ErrorContains(t, err, "active Leios public key is 95 bytes")
+}
+
 // TestAggregatePoolStakeKeepsZeroStakePool is the
 // regression: a pool whose only delegator has zero stake at snapshot time
 // (registered and delegated, but with no lovelace behind the credential --
