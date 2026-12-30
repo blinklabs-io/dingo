@@ -18,10 +18,12 @@
 package snapshot
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -959,6 +961,21 @@ type deferredCapture struct {
 	retiringRows []*models.RewardStakeInput
 }
 
+// retiringPools returns the pools POOLREAP retires at the capture's boundary,
+// in a fixed order.
+func (c *deferredCapture) retiringPools() []lcommon.PoolKeyHash {
+	pools := make([]lcommon.PoolKeyHash, 0, len(c.retiring))
+	for key := range c.retiring {
+		var pool lcommon.PoolKeyHash
+		copy(pool[:], key)
+		pools = append(pools, pool)
+	}
+	slices.SortFunc(pools, func(a, b lcommon.PoolKeyHash) int {
+		return bytes.Compare(a[:], b[:])
+	})
+	return pools
+}
+
 // DeferEpochBoundaryCapture runs in the boundary transaction at the SNAP point,
 // before POOLREAP, when the ledger builds evt.NewEpoch's mark snapshot after
 // the boundary commits. POOLREAP clears the delegations to the pools it
@@ -1102,6 +1119,7 @@ func (m *Manager) ResolveEpochBoundaryCapture(
 			evt.BoundarySlot,
 			expiryEpoch,
 			evt.IncomingEraID,
+			capture.retiringPools(),
 			func(
 				rows []*models.RewardStakeInput,
 			) ([]*models.RewardStakeInput, error) {
@@ -1201,6 +1219,7 @@ func (m *Manager) PrepareEpochBoundarySnapshot(
 		evt.BoundarySlot,
 		expiryEpoch,
 		evt.IncomingEraID,
+		capture.retiringPools(),
 		func(
 			rows []*models.RewardStakeInput,
 		) ([]*models.RewardStakeInput, error) {
