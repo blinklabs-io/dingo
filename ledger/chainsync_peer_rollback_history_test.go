@@ -25,8 +25,8 @@ import (
 )
 
 // A peer's rollback withdraws the headers it sent past the rollback point.
-// Replaying one after the local rollback would rebuild a chain the peer has
-// already left.
+// Replaying them after the local rollback would rebuild the chain the peer has
+// just left.
 func TestPeerRollbackWithdrawsHeaderHistoryPastItsPoint(t *testing.T) {
 	t.Parallel()
 
@@ -38,17 +38,16 @@ func TestPeerRollbackWithdrawsHeaderHistoryPastItsPoint(t *testing.T) {
 			t.Parallel()
 
 			fixture := newChainsyncRollbackFixtureFromOrigin(t)
-			peerChain := originPeerChain(fixture, 3)
 			point := ocommon.NewPointOrigin()
-			kept := 0
+			keep := 0
+			require.NoError(t, fixture.ls.chain.Rollback(
+				context.Background(), point,
+			))
+			peerChain := originPeerChain(fixture, 3)
 			if !toOrigin {
 				point = peerChain[0].Point
-				kept = 1
+				keep = 1
 			}
-			require.NoError(t, fixture.ls.chain.Rollback(
-				context.Background(),
-				ocommon.NewPointOrigin(),
-			))
 
 			var pending pendingPublishes
 			fixture.ls.chainsyncMutex.Lock()
@@ -63,24 +62,20 @@ func TestPeerRollbackWithdrawsHeaderHistoryPastItsPoint(t *testing.T) {
 			history := fixture.ls.peerHeaderHistorySnapshot(
 				connIdKey(fixture.connId),
 			)
-			if kept == 0 {
-				assert.Nil(t, history, "no withdrawn header is retained")
+			if keep == 0 {
+				assert.True(t, history == nil, "no withdrawn header is retained")
 			} else {
 				require.NotNil(t, history)
-				assert.Len(t, history.order, kept)
+				assert.Len(t, history.order, keep)
 			}
-			if kept == 0 {
-				fixture.ls.RecoverAfterLocalRollback(
-					context.Background(),
-					[]ouroboros.ConnectionId{fixture.connId},
-					point,
-				)
-				assert.Zero(
-					t,
-					fixture.ls.chain.HeaderCount(),
-					"withdrawn headers are not queued again",
-				)
-			}
+			result := fixture.ls.RecoverAfterLocalRollback(
+				context.Background(),
+				[]ouroboros.ConnectionId{fixture.connId},
+				point,
+			)
+			assert.False(t, result.Recovered)
+			assert.Zero(t, fixture.ls.chain.HeaderCount(),
+				"withdrawn headers must not be queued again")
 		})
 	}
 }
