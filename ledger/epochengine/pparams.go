@@ -16,7 +16,9 @@ package epochengine
 
 import (
 	"fmt"
+	"maps"
 	"math/big"
+	"slices"
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/ledger/eras"
@@ -26,8 +28,8 @@ import (
 )
 
 // LoadPersistedProtocolParameters decodes the era-owned CBOR row and restores
-// Dijkstra's genesis-only stake thresholds, which are intentionally absent
-// from the on-chain protocol-parameter CBOR representation.
+// Dijkstra's genesis-only stake thresholds and an absent genesis V4 cost model.
+// Explicitly stored cost models always take precedence over genesis.
 func (e *Engine) LoadPersistedProtocolParameters(
 	epoch uint64,
 	era eras.EraDesc,
@@ -66,6 +68,21 @@ func (e *Engine) loadPersistedProtocolParametersWith(
 	if e.config.CardanoNodeConfig != nil {
 		genesis := e.config.CardanoNodeConfig.DijkstraGenesis()
 		if genesis != nil {
+			// Cost-model updates merge languages, so an absent V4 entry
+			// cannot supersede the model introduced by this genesis.
+			// Preserve an explicitly stored model, including an empty one.
+			if _, present := dijkstraPParams.CostModels[3]; !present &&
+				len(genesis.PlutusV4CostModel) > 0 {
+				dijkstraPParams.CostModels = maps.Clone(
+					dijkstraPParams.CostModels,
+				)
+				if dijkstraPParams.CostModels == nil {
+					dijkstraPParams.CostModels = make(map[uint][]int64)
+				}
+				dijkstraPParams.CostModels[3] = slices.Clone(
+					genesis.PlutusV4CostModel,
+				)
+			}
 			if dijkstraPParams.CommitteeStakeCoverage == nil {
 				dijkstraPParams.CommitteeStakeCoverage = cloneGenesisRat(
 					genesis.CommitteeStakeCoverage,
