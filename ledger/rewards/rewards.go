@@ -26,6 +26,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"math/big"
 	"math/bits"
@@ -1113,14 +1114,10 @@ func validateSnapshot(snapshot Snapshot) error {
 			// without reserving large maps for an early invalid snapshot.
 			hint := len(seenDelegators) + len(pool.Delegators)
 			resizedDelegators := make(map[Credential]PoolID, hint)
-			for key, id := range seenDelegators {
-				resizedDelegators[key] = id
-			}
+			maps.Copy(resizedDelegators, seenDelegators)
 			seenDelegators = resizedDelegators
 			resizedEligibility := make(map[Credential]bool, hint+len(credentialEligibility))
-			for key, eligible := range credentialEligibility {
-				resizedEligibility[key] = eligible
-			}
+			maps.Copy(resizedEligibility, credentialEligibility)
 			credentialEligibility = resizedEligibility
 			mapsSized = true
 		}
