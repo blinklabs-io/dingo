@@ -758,6 +758,8 @@ func processVotes(
 					// A valid DRep vote proves the credential exists on-chain.
 					// If metadata lost the DRep row during recovery/bootstrap,
 					// recreate a minimal active record so replay can continue.
+					// The LedgerDB set refuses this, as the deposit the DRep
+					// paid is not recoverable, and the vote fails.
 					// InsertDrepIfAbsent never overwrites an existing row, so
 					// any real registration metadata (added_slot, anchor_url,
 					// anchor_hash, active) is preserved and rollback semantics

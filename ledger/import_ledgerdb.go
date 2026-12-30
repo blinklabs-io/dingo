@@ -216,7 +216,8 @@ func (s *ImportLedgerDB) RetirePools(
 
 // ImportDrep writes a DRep as the snapshot holds it, with its deposit and
 // the accounts the snapshot lists as delegating to it. A DRep the set
-// already holds keeps the slot and activity epoch it was written with.
+// already holds keeps the slot, activity epoch and deposit it was written
+// with, and takes the snapshot's deposit only when it has none.
 func (s *ImportLedgerDB) ImportDrep(
 	drep *models.Drep,
 	deposit uint64,
@@ -241,7 +242,22 @@ func (s *ImportLedgerDB) ImportDrep(
 		next.LastActivityEpoch = held.LastActivityEpoch
 	}
 	s.ls.stageDrep(txn, slot, next)
-	if held == nil {
+	needsDeposit := held == nil
+	if held != nil {
+		// A held DRep keeps a deposit it recorded; one held without it, as a
+		// database that predates deposit tracking leaves it, takes the
+		// snapshot's.
+		if h := s.ls.registrationHistoryReader(txn); h != nil {
+			recorded, err := s.ls.drepDepositView(
+				h, txn, drep.CredentialTag, drep.Credential,
+			)
+			if err != nil {
+				return fmt.Errorf("import drep: %w", err)
+			}
+			needsDeposit = recorded == nil
+		}
+	}
+	if needsDeposit {
 		// The registration predates the snapshot by an unknown span; at slot
 		// zero it stands for any slot the set can be read as of.
 		s.ls.stageDRepDeposit(

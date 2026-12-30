@@ -2861,17 +2861,20 @@ func (ls *LedgerState) queryShelleyDRepStateAt(
 	if err != nil {
 		return nil, err
 	}
-	// An absent deposit is reported as 0, as drepRecordedDeposit does.
+	// An absent deposit fails the read, as drepRecordedDeposit does.
 	deposits, err := ls.ledgerDB().
 		GetDrepRegistrationDepositsAtSlot(ctx, filter, slot, txn)
 	if err != nil {
 		return nil, err
 	}
 	for _, drep := range dreps {
-		deposit := deposits[models.DrepDepositKey(
+		deposit, ok := deposits[models.DrepDepositKey(
 			drep.CredentialTag,
 			drep.Credential,
 		)]
+		if !ok {
+			return nil, registeredDepositMissing("drep", drep.Credential)
+		}
 		var delegators []olocalstatequery.StakeCredential
 		for _, ref := range delegatorRefs[models.StakeCredentialRef{
 			Tag: drep.CredentialTag,
@@ -2914,23 +2917,26 @@ func (ls *LedgerState) queryShelleyDRepStateAt(
 // the deposit is read for this DRep alone.
 //
 // DRepStateEntry.Deposit is a plain uint64 with no representation for an
-// unknown amount, so an absent record is reported as 0. This is the same
-// choice queryShelleyStakeDelegDeposits documents for a NULL deposit on a
-// stake registration row, and for the same reason: preserving the existing
-// local-state-query wire shape. It is not a claim that the DRep paid
-// nothing. cardano-ledger's DRepState carries a non-optional deposit, so a
-// registered DRep without one is a state the reference cannot hold;
-// validation reads the same row through LedgerView.DRepRegistration, which
-// reports the same recorded amount.
+// unknown amount, and cardano-ledger's DRepState carries a non-optional
+// deposit, so a registered DRep without one is a state the reference cannot
+// hold. The read fails with ErrRegisteredDepositMissing rather than report
+// zero, which claims the DRep paid nothing. The epoch boundary reads the DRep
+// state through this too: a DRep without a deposit there is corrupt or legacy
+// state, and the boundary fails rather than snapshot a deposit that was never
+// recorded.
 func (ls *LedgerState) drepRecordedDeposit(ctx context.Context, drep *models.Drep,
 	deposits map[string]uint64,
 	txn ledgerdb.Txn,
 ) (uint64, error) {
 	if deposits != nil {
-		return deposits[models.DrepDepositKey(
+		deposit, ok := deposits[models.DrepDepositKey(
 			drep.CredentialTag,
 			drep.Credential,
-		)], nil
+		)]
+		if !ok {
+			return 0, registeredDepositMissing("drep", drep.Credential)
+		}
+		return deposit, nil
 	}
 	recorded, err := ls.ledgerDB().GetDrepLastRegistrationDeposit(
 		ctx,
@@ -2942,7 +2948,7 @@ func (ls *LedgerState) drepRecordedDeposit(ctx context.Context, drep *models.Dre
 		return 0, err
 	}
 	if recorded == nil {
-		return 0, nil
+		return 0, registeredDepositMissing("drep", drep.Credential)
 	}
 	return *recorded, nil
 }
@@ -3465,16 +3471,13 @@ func (ls *LedgerState) queryShelleyStakeDelegDeposits(
 		if !registered {
 			continue
 		}
-		// StakeDelegDeposits has no representation for an unknown deposit,
-		// so a NULL is reported as 0 here, preserving the existing
-		// local-state-query wire behaviour. Value conservation reads the same
-		// row through LedgerView.StakeCredentialDeposit, where the nil is
-		// preserved and falls back to KeyDeposit.
-		if deposit != nil {
-			ret[cred] = *deposit
-		} else {
-			ret[cred] = 0
+		// StakeDelegDeposits has no representation for an unknown deposit.
+		// A registered account always holds the deposit it paid, so its
+		// absence fails the read rather than reporting a zero deposit.
+		if deposit == nil {
+			return nil, registeredDepositMissing("stake account", cred.Bytes[:])
 		}
+		ret[cred] = *deposit
 	}
 	return []any{ret}, nil
 }

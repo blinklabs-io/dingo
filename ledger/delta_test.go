@@ -839,6 +839,9 @@ func TestLedgerDeltaPersistsMultipleCertificateDepositsFromOneSnapshot(
 		ls.epochCache = []models.Epoch{{EpochId: ls.currentEpoch.EpochId, StartSlot: 0, LengthInSlots: 10_000, EraId: conway.EraIdConway}}
 		ls.currentEra = eras.ConwayEraDesc
 	}
+	// The deposits are computed under the ledger's era, which these
+	// parameters belong to.
+	ls.currentEra = eras.ShelleyEraDesc
 	ls.publishSnapshotsLocked()
 	secondPParams := &shelley.ShelleyProtocolParameters{KeyDeposit: 4_000_000}
 
