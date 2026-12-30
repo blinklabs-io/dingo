@@ -85,6 +85,25 @@ func TestCheckUpdateWithoutTagRefusesReleaseNotNewerThanInstalled(t *testing.T) 
 		require.Equal(t, "v0.3.0", up.Candidate.Manifest.Version)
 	})
 
+	t.Run("installed version cannot be ordered", func(t *testing.T) {
+		t.Parallel()
+		h := newHarness(t)
+		h.signer.signIndex(t, h.repo, publish(t, h.repo, demoRelease("v0.5.0")))
+		// A release with a prerelease suffix is installed by its own tag, so
+		// the plain v0.5.0 tag is the highest version tag and looks older.
+		install(t, h, "v0.6.0-rc1")
+
+		_, err := h.mgr.CheckUpdate(context.Background(), "demo", "")
+		require.Error(t, err)
+		require.ErrorContains(t, err, "v0.6.0-rc1")
+		require.ErrorContains(t, err, "--to")
+
+		// Naming the release is still allowed.
+		up, err := h.mgr.CheckUpdate(context.Background(), "demo", "v0.5.0")
+		require.NoError(t, err)
+		require.Equal(t, "v0.5.0", up.Candidate.Manifest.Version)
+	})
+
 	t.Run("same release", func(t *testing.T) {
 		t.Parallel()
 		h := newHarness(t)

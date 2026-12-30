@@ -367,16 +367,21 @@ func checkTagVersion(reference, manifestVersion string) error {
 
 // checkNotOlder refuses an update chosen without an explicit tag when the
 // candidate is older than the installed release, so a stale release is never
-// offered as an update. A candidate of the same version, or an installed
-// version that is not vX.Y.Z, is left to the digest comparison. Naming a tag
-// with --to still allows moving to an older release.
+// offered as an update. An installed version that is not vX.Y.Z cannot be
+// ordered against it, so that is refused too, and a candidate of the same
+// version is left to the digest comparison. Naming a tag with --to still
+// allows moving to an older release.
 func checkNotOlder(current LockEntry, c *Candidate) error {
 	if c.Digest == current.Digest {
 		return nil
 	}
 	cur, ok := parseSemver("v" + strings.TrimPrefix(current.Version, "v"))
 	if !ok {
-		return nil
+		return fmt.Errorf(
+			"installed version %q is not vX.Y.Z, so latest release %s "+
+				"cannot be compared with it; name the release to install with --to",
+			current.Version, c.Manifest.Version,
+		)
 	}
 	cand, _ := parseSemver("v" + strings.TrimPrefix(c.Manifest.Version, "v"))
 	if compareVersions(cand, cur) < 0 {
