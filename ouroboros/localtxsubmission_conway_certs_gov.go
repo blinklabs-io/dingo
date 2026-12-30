@@ -432,6 +432,15 @@ func conwayGovFailure(cause error) ([]any, bool, error) {
 			}},
 		}, true, nil
 	}
+	if e, ok := errorValue[conway.CCVotingRestrictionError](cause); ok {
+		return []any{
+			conwayGovDisallowedVoters,
+			[]any{[]any{
+				[]any{e.Voter.Type, bytes.Clone(e.Voter.Hash[:])},
+				govActionIdItem(e.ActionId),
+			}},
+		}, true, nil
+	}
 	if e, ok := errorValue[conway.VotingOnExpiredGovActionError](cause); ok {
 		return []any{
 			conwayGovVotingOnExpiredGovAction,

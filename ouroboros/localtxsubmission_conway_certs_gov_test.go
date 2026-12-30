@@ -298,6 +298,23 @@ func TestLocalTxSubmissionRejectReason_ConwayCertsAndGovWire(t *testing.T) {
 				[]any{[]any{4, pool[:]}, govActionIDWire},
 			}),
 		},
+		"committee voting restriction": {
+			cause: conway.CCVotingRestrictionError{
+				Voter: lcommon.Voter{
+					Type: lcommon.VoterTypeConstitutionalCommitteeHotScriptHash,
+					Hash: ledgerTestHash28(0x0c),
+				},
+				VoterId:  ledgerTestHash28(0x0c),
+				ActionId: govActionID,
+			},
+			// DisallowedVoters (5): NonEmpty (Voter, GovActionId).
+			expected: ledgerTestGov(5, []any{
+				[]any{
+					[]any{1, bytes.Repeat([]byte{0x0c}, 28)},
+					govActionIDWire,
+				},
+			}),
+		},
 		"vote on expired governance action": {
 			cause: conway.VotingOnExpiredGovActionError{
 				Voter: lcommon.Voter{
