@@ -806,9 +806,21 @@ func (ls *LedgerState) CheckTxExUnits(
 // era has no transaction validator or Dijkstra validation is skipped, and for
 // parameters of an unexpected type, so the ledger reports those itself.
 func (ls *LedgerState) MaxRefScriptSizePerTx(txEraId uint) (uint64, bool) {
-	consensusState := ls.loadConsensusSnapshot()
+	consensusState, tipState := ls.loadStateSnapshots()
 	validationEra := consensusState.currentEra
 	if txEraId != validationEra.Id {
+		return 0, false
+	}
+	// With the tip on an epoch's last slot, the admission session ticks into
+	// the next epoch and validates with its parameters, which may raise the
+	// limit or begin a new era. Only the published ones are known here, so
+	// the ledger rule decides.
+	next := txValidationSnapshot{
+		tipPoint:         tipState.currentTip.Point,
+		currentEpochInfo: consensusState.currentEpoch,
+	}
+	next.referenceSlot = next.nextLedgerSlot()
+	if nextLedgerSlotOpensEpoch(next) {
 		return 0, false
 	}
 	if validationEra.ValidateTxFunc == nil ||

@@ -15,8 +15,10 @@
 package ledger
 
 import (
+	"bytes"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
@@ -25,6 +27,7 @@ import (
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
+	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	"github.com/blinklabs-io/plutigo/data"
 	"github.com/stretchr/testify/require"
 )
@@ -218,4 +221,23 @@ func TestLedgerStateMaxRefScriptSizePerTx(t *testing.T) {
 	ls.publishSnapshotsLocked()
 	_, ok = ls.MaxRefScriptSizePerTx(dijkstra.EraIdDijkstra)
 	require.False(t, ok, "skipped Dijkstra validation")
+
+	// The tip on the epoch's last slot: the session validates with the next
+	// epoch's parameters, which the published state does not know.
+	ls = &LedgerState{
+		activeEras:     active,
+		currentEra:     eraDesc(t, active, dijkstra.EraIdDijkstra),
+		currentPParams: dpp,
+		currentEpoch: models.Epoch{
+			EpochId: 3, StartSlot: 300, LengthInSlots: 100,
+		},
+	}
+	ls.currentTip.Point = ocommon.NewPoint(398, bytes.Repeat([]byte{0x01}, 32))
+	ls.publishSnapshotsLocked()
+	_, ok = ls.MaxRefScriptSizePerTx(dijkstra.EraIdDijkstra)
+	require.True(t, ok, "the next slot stays in the epoch")
+	ls.currentTip.Point = ocommon.NewPoint(399, bytes.Repeat([]byte{0x01}, 32))
+	ls.publishSnapshotsLocked()
+	_, ok = ls.MaxRefScriptSizePerTx(dijkstra.EraIdDijkstra)
+	require.False(t, ok, "the next slot opens an epoch")
 }
