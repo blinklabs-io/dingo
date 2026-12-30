@@ -1364,7 +1364,7 @@ func applyRatification(
 		snapshot := *decision.BoundarySnapshot
 		snapshot.Expired = boundaryExpiredRefs(
 			decision.Expired,
-			replayedExpired,
+			timeExpiredAt(replayedExpired),
 		)
 		if err := in.SaveBoundarySnapshot(
 			ctx,
@@ -1375,6 +1375,27 @@ func applyRatification(
 		}
 	}
 	return expiredOrphanCount, nil
+}
+
+// timeExpiredAt keeps the proposals stored as expired at a boundary that
+// RATIFY found expired by time (LedgerExpiredEpoch). The boundary also stamps
+// the expired mark on every proposal it removes from the proposals set: the
+// descendants of the actions expiring now, and the siblings of an enacted
+// action and the subtrees of dropped ones, which are refunded at once and so
+// carry the drop mark even when their lifetime has also lapsed. The ratify
+// state's expired set lists none of those.
+func timeExpiredAt(
+	stored []*models.GovernanceProposal,
+) []*models.GovernanceProposal {
+	ret := make([]*models.GovernanceProposal, 0, len(stored))
+	for _, p := range stored {
+		if p == nil || p.LedgerExpiredEpoch() == nil ||
+			p.DroppedEpoch != nil || p.RatifiedEpoch != nil {
+			continue
+		}
+		ret = append(ret, p)
+	}
+	return ret
 }
 
 // boundaryExpiredRefs lists the decided expirations in decision order,
