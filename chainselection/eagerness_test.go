@@ -80,6 +80,7 @@ func BenchmarkDropInertImmutableFragments(b *testing.B) {
 	}
 }
 
+// Not t.Parallel: testing.AllocsPerRun is a process-wide measurement.
 func TestDropInertImmutableFragmentsAllocationBound(t *testing.T) {
 	const count = 50
 	fragments := inertFragmentsFixture(count)
@@ -95,6 +96,11 @@ func TestDropInertImmutableFragmentsAllocationBound(t *testing.T) {
 	kept := dropInertImmutableFragments(working, 10, 0)
 	require.Len(t, kept, count/2+1)
 	require.Equal(t, fragments[0], kept[0])
+	// Entries past the kept prefix are cleared so their point buffers are
+	// not kept alive by the caller's backing array.
+	for i := len(kept); i < len(working); i++ {
+		require.Equal(t, CandidateFragment{}, working[i])
+	}
 }
 
 func loeTip(prefix string, block uint64) ochainsync.Tip {
