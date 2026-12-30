@@ -23,6 +23,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
+	dbtypes "github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
@@ -387,4 +388,71 @@ func TestEpochBoundaryFailsOnADRepWithoutDeposit(t *testing.T) {
 	})
 	require.ErrorIs(t, err, ErrRegisteredDepositMissing)
 	require.ErrorContains(t, err, "read boundary DRep state")
+}
+
+// A pool registered with no recorded deposit fails GetStakePoolState instead
+// of reporting a zero deposit.
+func TestQueryStakePoolStateFailsWithoutPoolDeposit(t *testing.T) {
+	t.Parallel()
+
+	ls := newStakePoolStateLedger(t)
+	pool := repeatedBytes(28, 0x12)
+	reg := &models.PoolRegistration{
+		PoolKeyHash:   pool,
+		VrfKeyHash:    repeatedBytes(32, 0xAA),
+		RewardAccount: repeatedBytes(28, 0x22),
+		AddedSlot:     1,
+	}
+	fxSeed(t, ls.db, LedgerChanges{
+		Pools: []PoolChange{{Slot: 1, State: PoolState{
+			Pool: pool, Params: CleanPoolRegistration(reg),
+		}}},
+		PoolEvents: []PoolEventChange{{
+			Pool: pool, Event: PoolEvent{Slot: 1, Registration: reg},
+		}},
+	})
+
+	_, err := ls.Query(
+		t.Context(),
+		inLedgerEra(t, ls, stakePoolStateQuery(false, [][]byte{pool})),
+		QueryPoint{},
+	)
+	require.ErrorIs(t, err, ErrRegisteredDepositMissing)
+}
+
+// A DRep the set holds without a recorded deposit takes the snapshot's on
+// import, so reads of it stop failing; a held DRep keeps a deposit it
+// recorded.
+func TestImportDrepStagesDepositOnlyForAHeldDRepWithoutOne(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		held *uint64
+		want uint64
+	}{
+		"held without a deposit": {held: nil, want: 700},
+		"held with a deposit":    {held: new(uint64(500)), want: 500},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			db := newTestDBAwaitingSet(t, dbtypes.StorageModeCore)
+			imp := fxImporter(t, db)
+			key := repeatedBytes(28, 0xD3)
+			drepSeedRegistered(t, db, lcommon.Credential{
+				CredType:   lcommon.CredentialTypeAddrKeyHash,
+				Credential: lcommon.NewBlake2b224(key),
+			}, tc.held, 50, true)
+
+			require.NoError(t, imp.ImportDrep(&models.Drep{
+				CredentialTag: 0, Credential: key, AddedSlot: 100, Active: true,
+			}, 700, nil))
+
+			got, err := seedDB(t, db).GetDrepLastRegistrationDeposit(
+				context.Background(), 0, key, nil,
+			)
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			require.Equal(t, tc.want, *got)
+		})
+	}
 }

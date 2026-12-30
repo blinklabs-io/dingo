@@ -4020,7 +4020,10 @@ import (`ImportLedgerState`, which a catch-up import also runs with
 deposit and on a pool the snapshot names without one; a pool taken from the
 stake snapshots, whose parameters carry no deposit, keeps the deposit the set
 already holds for it and fails the import when the set holds none. DReps are
-imported with the deposit the snapshot holds, and genesis staking and
+imported with the deposit the snapshot holds; a DRep the set already holds
+keeps the deposit it recorded and takes the snapshot's only when it has none.
+A held pool is rewritten with the snapshot's deposit and an account's import
+baseline is always rewritten, so neither keeps a missing one. Genesis staking and
 governance stage theirs with the entity. A DRep that vote processing finds
 missing from the set is not recreated, as the deposit it paid is not
 recoverable: the vote fails with `ledger.ErrRegisteredDepositMissing`. The

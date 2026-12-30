@@ -320,6 +320,7 @@ func TestDijkstraBatchLaterChildVotesOnEarlierChildProposal(t *testing.T) {
 func TestDijkstraBatchChildVoteBeforeProposalIsRejected(t *testing.T) {
 	t.Parallel()
 	ls, db := newSubGovLedger(t)
+	seedSubGovDRep(t, db, 0x53)
 	proposing := dijkstra.DijkstraSubTransactionBody{
 		TxProposalProcedures: []dijkstra.DijkstraProposalProcedure{
 			subGovInfoProposal(t, 0x03),
@@ -334,7 +335,11 @@ func TestDijkstraBatchChildVoteBeforeProposalIsRejected(t *testing.T) {
 		TxVotingProcedures: subGovVote(drep, proposalID, 0),
 	}
 	tx := subGovTx(t, true, nil, voting, proposing)
-	require.Error(t, applySubGovBlock(t, ls, 1, tx))
+	err := applySubGovBlock(t, ls, 1, tx)
+	// The voter is registered, so the vote fails on the missing proposal, not
+	// on the DRep's deposit.
+	require.ErrorContains(t, err, "governance proposal not found")
+	require.NotErrorIs(t, err, ErrRegisteredDepositMissing)
 	requireNoSubGovProposal(t, db, proposalID)
 }
 
