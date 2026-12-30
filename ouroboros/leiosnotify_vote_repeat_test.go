@@ -181,7 +181,7 @@ func newVoteRelay(
 		func(evt event.Event) {
 			received := evt.Data.(dingleios.VoteReceivedEvent)
 			o.EnqueueLeiosPrototypeVoteFromPeer(
-				received.Vote, received.OriginConnKey,
+				received.Vote, received.OriginConnKey, received.RelayUntil,
 			)
 		},
 	)

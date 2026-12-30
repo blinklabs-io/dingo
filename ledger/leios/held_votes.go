@@ -20,6 +20,26 @@ import (
 // (Ouroboros.Consensus.MiniProtocol.LeiosNotify.Client.State, checkLeiosVotes).
 const voteClockSkew = 2 * time.Second
 
+const (
+	// voteLateGrace is how long after a vote's deadline the Haskell node
+	// still accepts it. It disconnects a peer whose vote arrives later by its
+	// own clock (checkLeiosVotes, ExnLeiosVoteTooLate), and makes no further
+	// allowance for clock skew or transmission.
+	voteLateGrace = time.Minute
+	// voteRelayMargin is how long before that limit a vote stops being sent:
+	// the peer's clock may be voteClockSkew ahead of this node's, and the
+	// vote still has to reach it.
+	voteRelayMargin = voteClockSkew + 3*time.Second
+)
+
+// voteRelayUntil returns when a vote stops being relayed, given the end of its
+// vote period. The Haskell node counts voteLateGrace from the end of the
+// diffusion period, L_diff later (leiosVoteWindow), so leaving L_diff out can
+// only stop the relay sooner.
+func voteRelayUntil(deadline time.Time) time.Time {
+	return deadline.Add(voteLateGrace - voteRelayMargin)
+}
+
 var (
 	// errVoteTooEarly marks a vote that arrived more than voteClockSkew
 	// before votes for its announcement may be cast. No honest peer sends
@@ -40,6 +60,9 @@ type heldVote struct {
 	committee *Committee
 	member    CommitteeMember
 	tau       *big.Rat
+	// relayUntil is when the vote may no longer be relayed, or zero when no
+	// vote timing is configured.
+	relayUntil time.Time
 }
 
 // heldVoteBatch holds the early votes of one announcement in arrival order,
@@ -71,24 +94,28 @@ func voteTooEarlyError(receivedAt, opens time.Time) error {
 		errVoteTooEarly, opens.Sub(receivedAt))
 }
 
-// retryVotesFrom resolves the opening of a vote window that could not be
-// resolved when the announcement was armed, and keeps it for later votes.
-func (m *VoteManager) retryVotesFrom(
+// retryVoteWindow resolves a vote window that could not be resolved when the
+// announcement was armed. It returns the record with the window's timing, and
+// keeps that timing for later votes.
+func (m *VoteManager) retryVoteWindow(
 	rbHash lcommon.Blake2b256,
 	record announcementRecord,
-) (time.Time, error) {
+) (announcementRecord, error) {
 	timing, _ := m.resolveVoteWindow(record.slot, record.epoch, time.Now())
 	if timing.opens.IsZero() {
-		return time.Time{}, errVoteTimingUnavailable
+		return record, errVoteTimingUnavailable
 	}
+	record.votesFrom = timing.opens
+	record.relayUntil = voteRelayUntil(timing.deadline)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if current, ok := m.announcements[rbHash]; ok &&
 		current.slot == record.slot && current.ebHash == record.ebHash {
-		current.votesFrom = timing.opens
+		current.votesFrom = record.votesFrom
+		current.relayUntil = record.relayUntil
 		m.announcements[rbHash] = current
 	}
-	return timing.opens, nil
+	return record, nil
 }
 
 // holdVote keeps a verified vote until its window opens at opens, and reports
@@ -209,7 +236,8 @@ func (m *VoteManager) cancelHeldVotesLocked(rbHash lcommon.Blake2b256) {
 // insertVote's dedup and equivocation gate means this relays each distinct
 // vote once, so a relay forwards it to its other peers instead of stopping it
 // at the connection that delivered it, without re-broadcasting a resubmission
-// or an equivocation attempt.
+// or an equivocation attempt. A vote past its relayUntil is stored, as it can
+// still complete a certificate, but not relayed: a peer would disconnect.
 func (m *VoteManager) acceptPeerVote(accepted heldVote) bool {
 	const verified = true
 	if !m.insertVote(
@@ -225,11 +253,22 @@ func (m *VoteManager) acceptPeerVote(accepted heldVote) bool {
 	) {
 		return false
 	}
+	if !accepted.relayUntil.IsZero() &&
+		!time.Now().Before(accepted.relayUntil) {
+		m.logger.Debug(
+			"not relaying leios vote received too late",
+			"slot", accepted.resolved.slotNo,
+			"voter_id", accepted.resolved.voterId,
+			"announcing_rb_hash", accepted.vote.AnnouncingRbHash.String(),
+		)
+		return true
+	}
 	m.eventBus.Publish(VoteReceivedEventType, event.NewEvent(
 		VoteReceivedEventType,
 		VoteReceivedEvent{
 			Vote:          accepted.vote,
 			OriginConnKey: accepted.connKey,
+			RelayUntil:    accepted.relayUntil,
 		},
 	))
 	return true

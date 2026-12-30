@@ -1202,14 +1202,25 @@ func (l *leiosForgedEBLog) rememberAnnouncementLocked(
 	}
 }
 
+// ownsReservation reports whether connKey's reserved entry may still be sent:
+// it was not evicted, and is not a vote that expired since it was reserved.
 func (l *leiosForgedEBLog) ownsReservation(
 	connKey string,
 	owner *oleiosnotify.Server,
 ) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	_, reserved := l.reservations[connKey]
-	return reserved && (owner == nil || l.owners[connKey] == owner)
+	reserved, ok := l.reservations[connKey]
+	if !ok || (owner != nil && l.owners[connKey] != owner) {
+		return false
+	}
+	if len(reserved.votes) == 0 {
+		return true
+	}
+	item, found := l.itemAtOrAfterLocked(reserved.index)
+	return found && item.index == reserved.index &&
+		(item.entry.expiresAt.IsZero() ||
+			time.Now().Before(item.entry.expiresAt))
 }
 
 // discardReservation gives up a delivery that was not sent and will not be. A
@@ -1414,7 +1425,8 @@ const (
 	// would otherwise be sent votes so old that it disconnects: the reference
 	// node does so for a vote more than a minute past its deadline
 	// (voteLateGrace, ExnLeiosVoteTooLate). Half of that leaves room for
-	// transmission.
+	// transmission. A vote queued late in its window is sent for less long:
+	// see enqueueLeiosPrototypeVote.
 	leiosNotifyRelayVoteAge = 30 * time.Second
 )
 
@@ -4578,7 +4590,7 @@ func (o *Ouroboros) leiosnotifyServerRequestNext(
 			default:
 			}
 			if !o.leiosEBLog.ownsReservation(connKey, ctx.Server) {
-				// The entry was evicted before it was sent.
+				// The entry was evicted, or expired, before it was sent.
 				o.leiosEBLog.discardReservation(connKey, ctx.Server)
 				continue
 			}
@@ -4644,32 +4656,49 @@ func (o *Ouroboros) RemoveLeiosNotifyConnectionOwner(
 
 // EnqueueLeiosPrototypeVote queues a locally emitted vote for diffusion to
 // every registered peer over the LeiosNotify stream used by the reference
-// implementation.
-func (o *Ouroboros) EnqueueLeiosPrototypeVote(vote lcommon.LeiosPrototypeVote) {
-	o.enqueueLeiosPrototypeVote(vote, "")
+// implementation. The vote is not sent at or after relayUntil; zero sets no
+// such limit.
+func (o *Ouroboros) EnqueueLeiosPrototypeVote(
+	vote lcommon.LeiosPrototypeVote,
+	relayUntil time.Time,
+) {
+	o.enqueueLeiosPrototypeVote(vote, "", relayUntil)
 }
 
 // EnqueueLeiosPrototypeVoteFromPeer queues a newly accepted peer vote for
 // diffusion to every registered LeiosNotify peer except the connection that
-// supplied it.
+// supplied it. relayUntil is as for EnqueueLeiosPrototypeVote.
 func (o *Ouroboros) EnqueueLeiosPrototypeVoteFromPeer(
 	vote lcommon.LeiosPrototypeVote,
 	originConnKey string,
+	relayUntil time.Time,
 ) {
-	o.enqueueLeiosPrototypeVote(vote, originConnKey)
+	o.enqueueLeiosPrototypeVote(vote, originConnKey, relayUntil)
 }
 
+// enqueueLeiosPrototypeVote queues a vote until leiosNotifyRelayVoteAge from
+// now or relayUntil, whichever comes first, and drops it if that has passed.
+// The queue time alone does not bound a vote that was already late.
 func (o *Ouroboros) enqueueLeiosPrototypeVote(
 	vote lcommon.LeiosPrototypeVote,
 	excludeConnKey string,
+	relayUntil time.Time,
 ) {
+	now := time.Now()
+	expiresAt := now.Add(leiosNotifyRelayVoteAge)
+	if !relayUntil.IsZero() && relayUntil.Before(expiresAt) {
+		expiresAt = relayUntil
+	}
+	if !now.Before(expiresAt) {
+		return
+	}
 	o.leiosVoteEnqueueCount.Add(1)
 	copyVote := vote
 	copyVote.VoteSignature = slices.Clone(vote.VoteSignature)
 	o.leiosEBLog.append(leiosForgedEBEntry{
 		vote:           &copyVote,
 		excludeConnKey: excludeConnKey,
-		expiresAt:      time.Now().Add(leiosNotifyRelayVoteAge),
+		expiresAt:      expiresAt,
 	})
 }
 

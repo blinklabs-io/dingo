@@ -155,7 +155,7 @@ func TestLeiosCommitteeVoteBurstIsBatched(t *testing.T) {
 		for voter := range uint64(seats) {
 			vote := testVoteFor(rbHash, voter)
 			votes = append(votes, *vote)
-			o.EnqueueLeiosPrototypeVote(*vote)
+			o.EnqueueLeiosPrototypeVote(*vote, time.Time{})
 		}
 		start := time.Now()
 		peer.read(100 * time.Millisecond)
@@ -189,7 +189,9 @@ func TestLeiosStaleVotesAreNotSent(t *testing.T) {
 	}
 	enqueue := func(o *Ouroboros, voters ...uint64) {
 		for _, voter := range voters {
-			o.EnqueueLeiosPrototypeVote(*testVoteFor(rbHash, voter))
+			o.EnqueueLeiosPrototypeVote(
+				*testVoteFor(rbHash, voter), time.Time{},
+			)
 		}
 	}
 	drain := func(t *testing.T, o *Ouroboros, connKey string) []uint64 {

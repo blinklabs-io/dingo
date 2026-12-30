@@ -354,7 +354,7 @@ func TestLeiosNotifyClientContinuesAfterFirstNotification(t *testing.T) {
 			VoterId:       voterID,
 			VoteSignature: make([]byte, lcommon.LeiosBlsSignatureSize),
 		}
-		sender.EnqueueLeiosPrototypeVote(vote)
+		sender.EnqueueLeiosPrototypeVote(vote, time.Time{})
 	}
 	testutil.WaitForCondition(t, func() bool {
 		sender.leiosEBLog.mu.Lock()
@@ -661,12 +661,12 @@ func TestLeiosNotifyRequestDuringInFlightSendServesNextEntry(t *testing.T) {
 			vote.AnnouncingRbHash,
 		)
 	}
-	o.EnqueueLeiosPrototypeVote(first)
+	o.EnqueueLeiosPrototypeVote(first, time.Time{})
 
 	sent, err := o.leiosnotifyServerRequestNext(ctx)
 	require.NoError(t, err)
 	// Queued only now, so that it is not sent along with the first.
-	o.EnqueueLeiosPrototypeVote(second)
+	o.EnqueueLeiosPrototypeVote(second, time.Time{})
 	require.Equal(
 		t,
 		[]lcommon.LeiosPrototypeVote{first},

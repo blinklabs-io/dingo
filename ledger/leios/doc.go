@@ -40,6 +40,10 @@
 // stops first. A vote queued for its announcement is judged by when it
 // arrived. Legacy votes are never relayed and are not held.
 //
+// A vote stops being relayed before it could reach a peer late enough for the
+// peer to disconnect (see voteRelayUntil). One accepted after that is still
+// stored and tallied.
+//
 // A manager retains the newest election it emitted a local vote in, its
 // announcing ranking-block hash and voted seats. This bounded signing
 // history survives rollback and TTL cleanup: the manager never emits a

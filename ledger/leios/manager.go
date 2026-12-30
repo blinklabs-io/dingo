@@ -471,6 +471,9 @@ type announcementRecord struct {
 	// header periods into its slot. It is zero when the timing could not be
 	// resolved, or when no timing providers are configured.
 	votesFrom time.Time
+	// relayUntil is when votes for the announcement stop being relayed (see
+	// voteRelayUntil). It is set together with votesFrom.
+	relayUntil time.Time
 	// headerSeq is the chain-mutation sequence number of the header
 	// admission that armed this announcement, or zero when it was armed
 	// from the apply-path backstop rather than the ordered header stream.
@@ -2476,22 +2479,21 @@ func (m *VoteManager) handleResolvedPrototypeVote(
 		return nil
 	}
 	defer m.releaseIncomingVoteVerification(resolved)
-	opens := record.votesFrom
-	if opens.IsZero() && m.voteTimingConfigured() {
+	if record.votesFrom.IsZero() && m.voteTimingConfigured() {
 		// Resolving reads the protocol parameters, so it is done only for a
 		// vote admitted to the verification budget. Relaying a vote without
 		// knowing its window could break the peers' timing rule.
-		opens, err = m.retryVotesFrom(vote.AnnouncingRbHash, record)
+		record, err = m.retryVoteWindow(vote.AnnouncingRbHash, record)
 		if err != nil {
 			m.rejectVote("timing", resolved, err)
 			return nil
 		}
 		// Without the opening, arrival could not tell an early copy from a
 		// timely one.
-		connKey, receivedAt = received.arrival(opens)
-		if voteArrivedTooEarly(receivedAt, opens) {
+		connKey, receivedAt = received.arrival(record.votesFrom)
+		if voteArrivedTooEarly(receivedAt, record.votesFrom) {
 			return m.rejectIncomingVote(connKey, "too_early", resolved,
-				voteTooEarlyError(receivedAt, opens))
+				voteTooEarlyError(receivedAt, record.votesFrom))
 		}
 	}
 	entry, err := m.committeeAndParamsForEpoch(record.epoch)
@@ -2527,15 +2529,16 @@ func (m *VoteManager) handleResolvedPrototypeVote(
 		return m.rejectIncomingVote(connKey, "signature", resolved, err)
 	}
 	accepted := heldVote{
-		connKey:   connKey,
-		vote:      vote,
-		resolved:  resolved,
-		epoch:     record.epoch,
-		committee: committee,
-		member:    member,
-		tau:       entry.tau,
+		connKey:    connKey,
+		vote:       vote,
+		resolved:   resolved,
+		epoch:      record.epoch,
+		committee:  committee,
+		member:     member,
+		tau:        entry.tau,
+		relayUntil: record.relayUntil,
 	}
-	if m.holdVote(accepted, opens, lifecycle) {
+	if m.holdVote(accepted, record.votesFrom, lifecycle) {
 		return nil
 	}
 	if m.acceptPeerVote(accepted) {
@@ -3880,11 +3883,14 @@ func (m *VoteManager) commitLocalVote(
 		)
 		m.eventBus.Publish(VoteEmittedEventType, event.NewEvent(
 			VoteEmittedEventType,
-			VoteEmittedEvent{Vote: lcommon.LeiosPrototypeVote{
-				AnnouncingRbHash: plan.rbHash,
-				VoterId:          voterId,
-				VoteSignature:    sig,
-			}},
+			VoteEmittedEvent{
+				Vote: lcommon.LeiosPrototypeVote{
+					AnnouncingRbHash: plan.rbHash,
+					VoterId:          voterId,
+					VoteSignature:    sig,
+				},
+				RelayUntil: voteRelayUntil(plan.deadline),
+			},
 		))
 	} else if snapshot.rejection != "" {
 		m.noteVoteNotEmitted(snapshot.rejection)
@@ -4660,6 +4666,9 @@ func (m *VoteManager) armAnnouncement(
 		arrivalAuthenticated: authenticated,
 		votesFrom:            window.opens,
 	}
+	if !window.opens.IsZero() {
+		record.relayUntil = voteRelayUntil(window.deadline)
+	}
 	m.mu.Lock()
 	m.prunePrototypeStateLocked(record.seenAt)
 	// An authenticated header that reached this node before the chain armed
@@ -4690,6 +4699,7 @@ func (m *VoteManager) armAnnouncement(
 		}
 		if record.votesFrom.IsZero() {
 			record.votesFrom = existing.votesFrom
+			record.relayUntil = existing.relayUntil
 		}
 	}
 	m.announcements[rbHash] = record

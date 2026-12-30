@@ -47,6 +47,13 @@ func (h *peerVoteHarness) at(offset time.Duration) {
 	synctest.Wait()
 }
 
+// relayUntil is when a vote for the harness's announcement stops being
+// relayed: five seconds before the reference node's limit with no diffusion
+// period.
+func (h *peerVoteHarness) relayUntil() time.Time {
+	return h.onset.Add(voteWindowOpens + voteWindowLength + 55*time.Second)
+}
+
 func (h *peerVoteHarness) relayed() []VoteReceivedEvent {
 	synctest.Wait()
 	var ret []VoteReceivedEvent
@@ -154,7 +161,11 @@ func TestVoteManagerHoldsEarlyPeerVoteUntilWindowOpens(t *testing.T) {
 
 				h.at(0)
 				require.Equal(t, []VoteReceivedEvent{
-					{Vote: vote, OriginConnKey: "conn-a"},
+					{
+						Vote:          vote,
+						OriginConnKey: "conn-a",
+						RelayUntil:    h.relayUntil(),
+					},
 				}, h.relayed())
 				require.Len(t, h.mgr.VotesByIds([]lcommon.LeiosVoteId{{
 					SlotNo: headerArmingRbSlot, VoterId: peerVoteVoterId,
@@ -264,7 +275,7 @@ func TestVoteManagerHoldsVoteAgainAfterReadmission(t *testing.T) {
 		h.requireNothingAccepted(t)
 		h.at(0)
 		require.Equal(t, []VoteReceivedEvent{
-			{Vote: vote, OriginConnKey: "conn-b"},
+			{Vote: vote, OriginConnKey: "conn-b", RelayUntil: h.relayUntil()},
 		}, h.relayed())
 	})
 }
@@ -351,8 +362,8 @@ func TestVoteManagerHoldsOneVotePerSeat(t *testing.T) {
 
 		h.at(0)
 		require.Equal(t, []VoteReceivedEvent{
-			{Vote: vote, OriginConnKey: "conn-a"},
-			{Vote: other, OriginConnKey: "conn-b"},
+			{Vote: vote, OriginConnKey: "conn-a", RelayUntil: h.relayUntil()},
+			{Vote: other, OriginConnKey: "conn-b", RelayUntil: h.relayUntil()},
 		}, h.relayed())
 	})
 }
@@ -395,7 +406,11 @@ func TestVoteManagerQueuedEarlyCopyDoesNotSuppressTimelyCopy(t *testing.T) {
 
 		h.at(0)
 		require.Equal(t, []VoteReceivedEvent{
-			{Vote: vote, OriginConnKey: "conn-timely"},
+			{
+				Vote:          vote,
+				OriginConnKey: "conn-timely",
+				RelayUntil:    h.relayUntil(),
+			},
 		}, h.relayed())
 	})
 }
@@ -444,7 +459,11 @@ func TestVoteManagerQueuedEarlyCopyDoesNotSuppressTimelyCopyWithoutTiming(
 
 		h.at(0)
 		require.Equal(t, []VoteReceivedEvent{
-			{Vote: vote, OriginConnKey: "conn-timely"},
+			{
+				Vote:          vote,
+				OriginConnKey: "conn-timely",
+				RelayUntil:    h.relayUntil(),
+			},
 		}, h.relayed())
 	})
 }
