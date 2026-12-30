@@ -364,7 +364,8 @@ func replaceAlonzoAdaPerUtxoByte(stored []byte, value uint64) ([]byte, error) {
 		return nil, err
 	}
 	index, ok := alonzoAdaPerUtxoByteIndexByLen[len(items)]
-	if !ok || (!indefinite && count != len(items)) {
+	if !ok || index >= len(items) ||
+		(!indefinite && count != len(items)) {
 		return nil, fmt.Errorf(
 			"row has %d items, want 24 or 26",
 			len(items),
