@@ -151,3 +151,29 @@ func TestClassifyRejections(t *testing.T) {
 		require.Equal(t, want, classify(errors.New(msg)), msg)
 	}
 }
+
+func TestBuildSpendFoldsExtraInputs(t *testing.T) {
+	t.Parallel()
+	_, ed, _ := testSigners(t)
+	dust := utxo{txID: [32]byte{9}, index: 1, value: 812_166}
+	tx, err := buildSpend(ed, testFee, testInput(), testAddr(), 1, 0, dust)
+	require.NoError(t, err)
+	dec := decode(t, tx)
+	require.Len(t, dec.Inputs(), 2, "the extra output is spent alongside the lane output")
+	require.Len(t, tx.outputs, 1)
+	require.Equal(t, testInput().value+dust.value, tx.outputs[0].value+tx.fee,
+		"value is not conserved")
+}
+
+func TestOutputTooSmallRejections(t *testing.T) {
+	t.Parallel()
+	for msg, want := range map[string]bool{
+		"validate transaction: TX ab failed validation: dijkstra utxo validation rule 40: output too small: (BabbageTransactionOutput address=addr amount=812166)": true,
+		"ApplyTxError ([BabbageOutputTooSmallUTxO [...]])": true,
+		"FeeTooSmallUTxO":     false,
+		"BadInputsUTxO":       false,
+		"the mempool is full": false,
+	} {
+		require.Equal(t, want, outputTooSmall(errors.New(msg)), msg)
+	}
+}

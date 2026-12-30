@@ -86,6 +86,7 @@ func buildSpend(
 	addr []byte,
 	outputs int,
 	payload int,
+	extra ...utxo,
 ) (*builtTx, error) {
 	if outputs < 1 {
 		return nil, errors.New("a transaction needs an output")
@@ -108,7 +109,7 @@ func buildSpend(
 	// guess until the fee sits just above the minimum for the size it produced.
 	fee := p.b + p.a*2048
 	for range 8 {
-		tx, err := assemble(s, in, addr, outputs, fee, aux, auxHash)
+		tx, err := assemble(s, append([]utxo{in}, extra...), addr, outputs, fee, aux, auxHash)
 		if err != nil {
 			return nil, err
 		}
@@ -141,20 +142,26 @@ func minFee(txCbor []byte, p feeParams) (uint64, error) {
 
 func assemble(
 	s signer,
-	in utxo,
+	ins []utxo,
 	addr []byte,
 	outputs int,
 	fee uint64,
 	aux []byte,
 	auxHash lcommon.Blake2b256,
 ) (*builtTx, error) {
-	if in.value <= fee || in.value-fee < uint64(outputs) { //nolint:gosec // outputs is positive
+	var value uint64
+	inputList := make([]any, 0, len(ins))
+	for _, in := range ins {
+		value += in.value
+		inputList = append(inputList, []any{in.txID[:], in.index})
+	}
+	if value <= fee || value-fee < uint64(outputs) { //nolint:gosec // outputs is positive
 		return nil, fmt.Errorf(
-			"input of %d lovelace cannot pay a fee of %d", in.value, fee,
+			"inputs of %d lovelace cannot pay a fee of %d", value, fee,
 		)
 	}
 	count := uint64(outputs) //nolint:gosec // outputs is positive
-	total := in.value - fee
+	total := value - fee
 	each := total / count
 	values := make([]uint64, outputs)
 	for i := range values {
@@ -165,7 +172,7 @@ func assemble(
 	for i, v := range values {
 		outs[i] = map[uint]any{0: addr, 1: v}
 	}
-	inputs, err := cbor.Encode([]any{[]any{in.txID[:], in.index}})
+	inputs, err := cbor.Encode(inputList)
 	if err != nil {
 		return nil, err
 	}

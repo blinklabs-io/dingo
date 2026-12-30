@@ -51,6 +51,16 @@ func classify(err error) string {
 	return "other"
 }
 
+// outputTooSmall reports a refusal of an output under the ledger's minimum,
+// which is what spending an output too small to pay its own fee produces.
+// Dingo words it "output too small"; the reference ledger names it
+// OutputTooSmallUTxO.
+func outputTooSmall(err error) bool {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "output too small") ||
+		strings.Contains(msg, "outputtoosmall")
+}
+
 type stats struct {
 	submitted, accepted, rejected, connErrors atomic.Uint64
 	byKind                                    [5]atomic.Uint64
@@ -64,6 +74,9 @@ type pump struct {
 
 	mu    sync.Mutex
 	lanes [][]utxo
+	// dust holds outputs too small to spend alone, each folded into the
+	// next lane spend; guarded by mu.
+	dust  []utxo
 	stats stats
 
 	resync atomic.Bool
@@ -337,20 +350,19 @@ func (p *pump) worker(ctx context.Context, idx int, conn *nodeConn) {
 			return
 		case <-tick.C:
 		}
-		p.mu.Lock()
-		if len(p.lanes[idx]) == 0 {
-			p.mu.Unlock()
+		in, extra, ok := p.take(idx)
+		if !ok {
 			continue
 		}
-		in := p.lanes[idx][0]
-		p.lanes[idx] = p.lanes[idx][1:]
-		p.mu.Unlock()
 
 		tx, err := buildSpend(
 			p.net.signer, p.net.fee, in, p.net.addrRaw, 1, p.cfg.payload,
+			extra...,
 		)
 		if err != nil {
 			p.sample("build", err)
+			// Alone, an input that cannot pay its own fee is too small.
+			p.giveBack(idx, in, extra, len(extra) == 0)
 			continue
 		}
 		p.stats.submitted.Add(1)
@@ -375,17 +387,13 @@ func (p *pump) worker(ctx context.Context, idx int, conn *nodeConn) {
 			if kind == "inputs" {
 				p.resync.Store(true)
 			} else {
-				p.mu.Lock()
-				p.lanes[idx] = append(p.lanes[idx], in)
-				p.mu.Unlock()
+				p.giveBack(idx, in, extra, outputTooSmall(err))
 			}
 		default:
 			result = "connection_error"
 			p.stats.connErrors.Add(1)
 			p.sample("connection", err)
-			p.mu.Lock()
-			p.lanes[idx] = append(p.lanes[idx], in)
-			p.mu.Unlock()
+			p.giveBack(idx, in, extra, false)
 		}
 		p.logMu.Lock()
 		fmt.Fprintf(p.txs, "%d,%s,%s,%d,%d,%d,%s\n", time.Now().UnixMilli(),
@@ -422,6 +430,9 @@ func (p *pump) resyncLoop(ctx context.Context) {
 		}
 		p.mu.Lock()
 		p.lanes = distributeLanes(us, len(p.lanes), p.chained)
+		// The outputs read include any too small to spend alone; each is
+		// set aside again the first time it is refused.
+		p.dust = nil
 		p.mu.Unlock()
 		fmt.Printf("pump: resynced %d outputs from the ledger\n", len(us))
 	}
@@ -486,4 +497,36 @@ func (p *pump) sample(kind string, err error) {
 		p.samples[key] = true
 		fmt.Printf("pump: %s: %s\n", kind, msg)
 	}
+}
+
+// take removes the next output of lane idx, together with one output too
+// small to spend alone, if there is one, for the same transaction to absorb.
+func (p *pump) take(idx int) (utxo, []utxo, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.lanes[idx]) == 0 {
+		return utxo{}, nil, false
+	}
+	in := p.lanes[idx][0]
+	p.lanes[idx] = p.lanes[idx][1:]
+	var extra []utxo
+	if len(p.dust) > 0 {
+		extra = []utxo{p.dust[0]}
+		p.dust = p.dust[1:]
+	}
+	return in, extra, true
+}
+
+// giveBack returns the inputs of a refused transaction that did not lose
+// them. A lone output refused as too small leaves its lane, where it would
+// be refused again on every pass, and waits to be spent with another.
+func (p *pump) giveBack(idx int, in utxo, extra []utxo, tooSmall bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if tooSmall && len(extra) == 0 {
+		p.dust = append(p.dust, in)
+		return
+	}
+	p.lanes[idx] = append(p.lanes[idx], in)
+	p.dust = append(p.dust, extra...)
 }

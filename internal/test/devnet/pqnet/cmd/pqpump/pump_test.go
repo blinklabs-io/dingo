@@ -112,3 +112,30 @@ func TestPlanLedgerStartSplitsTheLargestOutputOrReusesEnoughLanes(t *testing.T) 
 	require.Nil(t, split)
 	require.Equal(t, lanes, keep)
 }
+
+func TestAnOutputTooSmallToSpendAloneIsSpentWithALaneOutput(t *testing.T) {
+	t.Parallel()
+	small := utxo{index: 0, value: 1_136_683}
+	big := utxo{index: 1, value: 993_348_339_202}
+	p := &pump{lanes: [][]utxo{{small, big}}}
+
+	in, extra, ok := p.take(0)
+	require.True(t, ok)
+	require.Equal(t, small, in)
+	require.Empty(t, extra)
+	// Refused because its change would be under the minimum: it must not
+	// go back on the lane, where it would be refused forever.
+	p.giveBack(0, in, extra, true)
+	require.Equal(t, [][]utxo{{big}}, p.lanes)
+
+	in, extra, ok = p.take(0)
+	require.True(t, ok)
+	require.Equal(t, big, in)
+	require.Equal(t, []utxo{small}, extra, "the next spend absorbs it")
+
+	// Any other refusal puts both back where they came from.
+	p.giveBack(0, in, extra, false)
+	require.Equal(t, [][]utxo{{big}}, p.lanes)
+	_, extra, _ = p.take(0)
+	require.Equal(t, []utxo{small}, extra)
+}
