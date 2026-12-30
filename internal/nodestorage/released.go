@@ -29,6 +29,7 @@ import (
 	immplugin "github.com/blinklabs-io/dingo/database/plugin/immutable"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata"
 	"github.com/blinklabs-io/dingo/database/types"
+	"github.com/blinklabs-io/dingo/internal/fsyncdir"
 	"github.com/blinklabs-io/dingo/internal/utxoset"
 	"github.com/blinklabs-io/dingo/ledger"
 )
@@ -89,6 +90,10 @@ type ReleasedMigration struct {
 	// volume the set must fit in, and its CardanoNodeConfig names the
 	// zero-coin Byron genesis outputs removed before the outputs are copied.
 	UtxoSet UtxoSetConfig
+	// MetadataDataDir is the resolved directory holding the v0.94.2 SQLite
+	// metadata database files when MetadataPlugin is "sqlite". When empty,
+	// cleanup falls back to UtxoSet.DataDir.
+	MetadataDataDir string
 	// Set, when non-nil, is the live UTxO set already open in
 	// UtxoSet.DataDir; the migration uses it and leaves it open.
 	Set    *utxoset.Set
@@ -103,7 +108,8 @@ type ReleasedMigration struct {
 	DelegatorInactivity        uint64
 	// Hook, when non-nil, runs after each step; an error it returns stops the
 	// migration there, as a crash would.
-	Hook func(step string) error
+	Hook           func(step string) error
+	syncCleanupDir func(string) error
 }
 
 // Run migrates the data directory when its block store says v0.94.2 opened
@@ -114,23 +120,7 @@ func (m ReleasedMigration) Run(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	if state == database.LedgerStoreCurrent {
-		pending, err := HasReleasedSQLiteCleanupPending(m.Blob)
-		if err != nil {
-			return false, err
-		}
-		if !pending {
-			return false, nil
-		}
-		if m.UtxoSet.DataDir == "" {
-			return false, errors.New(
-				"the database has pending SQLite cleanup and has no data directory",
-			)
-		}
-		logger := m.Logger
-		if logger == nil {
-			logger = slog.New(slog.DiscardHandler)
-		}
-		if err := m.cleanupSQLiteFiles(logger); err != nil {
+		if err := m.ResumeSQLiteCleanup(); err != nil {
 			return false, err
 		}
 		return false, nil
@@ -212,19 +202,70 @@ func (m ReleasedMigration) Run(ctx context.Context) (bool, error) {
 	return true, nil
 }
 
+// ResumeSQLiteCleanup removes any obsolete v0.94.2 SQLite metadata files left
+// behind after a committed migration when the configured provider is sqlite.
+func (m ReleasedMigration) ResumeSQLiteCleanup() error {
+	pending, err := HasReleasedSQLiteCleanupPending(m.Blob)
+	if err != nil || !pending {
+		return err
+	}
+	if !m.shouldCleanSQLite() {
+		return nil
+	}
+	if m.metadataCleanupDir() == "" {
+		return errors.New(
+			"the database has pending SQLite cleanup and has no data directory",
+		)
+	}
+	logger := m.Logger
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	return m.cleanupSQLiteFiles(logger)
+}
+
+func (m ReleasedMigration) metadataCleanupDir() string {
+	if m.MetadataDataDir != "" {
+		return m.MetadataDataDir
+	}
+	return m.UtxoSet.DataDir
+}
+
 func (m ReleasedMigration) shouldCleanSQLite() bool {
 	return m.Config != nil && m.Config.MetadataPlugin == "sqlite"
 }
 
 func (m ReleasedMigration) cleanupSQLiteFiles(logger *slog.Logger) error {
 	if !m.shouldCleanSQLite() {
-		return clearReleasedSQLiteCleanupPending(m.Blob)
+		return nil
 	}
+	cleanupDir := m.metadataCleanupDir()
+	hadErr := false
 	for _, name := range releasedSQLiteFiles {
-		path := filepath.Join(m.UtxoSet.DataDir, name)
+		path := filepath.Join(cleanupDir, name)
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("remove obsolete %s: %w", name, err)
+			hadErr = true
+			logger.Warn(
+				"failed to remove obsolete v0.94.2 SQLite metadata file",
+				"component", "database",
+				"file", name,
+				"error", err,
+			)
 		}
+	}
+	if hadErr {
+		return nil
+	}
+	syncDir := m.syncCleanupDir
+	if syncDir == nil {
+		syncDir = fsyncdir.SyncStrict
+	}
+	if err := syncDir(cleanupDir); err != nil {
+		return fmt.Errorf(
+			"sync obsolete SQLite metadata directory %q: %w",
+			cleanupDir,
+			err,
+		)
 	}
 	if err := clearReleasedSQLiteCleanupPending(m.Blob); err != nil {
 		return err
@@ -232,7 +273,7 @@ func (m ReleasedMigration) cleanupSQLiteFiles(logger *slog.Logger) error {
 	logger.Info(
 		"removed obsolete v0.94.2 SQLite metadata files",
 		"component", "database",
-		"data_dir", m.UtxoSet.DataDir,
+		"data_dir", cleanupDir,
 	)
 	return nil
 }

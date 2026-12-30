@@ -922,10 +922,7 @@ func openSQLStoreWithDialectProfile(
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	dataDir := dependencies.DataDir
-	if config.DataDir != "" {
-		dataDir = config.DataDir
-	}
+	dataDir := ResolveDataDir(config, dependencies.DataDir)
 	maxConnections := dependencies.MaxConnections
 	if config.MaxConnections > 0 {
 		maxConnections = config.MaxConnections
