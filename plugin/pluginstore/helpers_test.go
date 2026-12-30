@@ -167,8 +167,8 @@ func publish(t *testing.T, repo *fakeRepo, rel release) ocispec.Descriptor {
 	index := ocispec.Index{
 		MediaType:    ocispec.MediaTypeImageIndex,
 		ArtifactType: ArtifactType,
-	}
-	index.SchemaVersion = 2
+
+		SchemaVersion: 2}
 	for _, p := range platforms {
 		os, arch := splitPlatform(p)
 		m := ocispec.Manifest{
@@ -177,8 +177,8 @@ func publish(t *testing.T, repo *fakeRepo, rel release) ocispec.Descriptor {
 			Config:       empty,
 			Layers:       []ocispec.Descriptor{layer},
 			Annotations:  map[string]string{"platform": p},
-		}
-		m.SchemaVersion = 2
+
+			SchemaVersion: 2}
 		data, err := json.Marshal(m)
 		require.NoError(t, err)
 		md := push(t, repo, ocispec.MediaTypeImageManifest, data)
@@ -247,8 +247,8 @@ func (s *signer) sign(
 		Config:       empty,
 		Layers:       []ocispec.Descriptor{layer},
 		Subject:      &index,
-	}
-	m.SchemaVersion = 2
+
+		SchemaVersion: 2}
 	data, err := json.Marshal(m)
 	require.NoError(t, err)
 	// A registry lists referrers with their artifact type, and the in-memory
