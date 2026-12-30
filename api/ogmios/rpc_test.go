@@ -91,6 +91,12 @@ func TestOgmiosV7Envelope(t *testing.T) {
 			status: http.StatusBadRequest,
 		},
 		{
+			name:   "null version is missing",
+			input:  `{"jsonrpc":null,"method":"queryNetwork/startTime","id":1}`,
+			want:   `{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid request: missing required field 'jsonrpc'."},"id":1}`,
+			status: http.StatusBadRequest,
+		},
+		{
 			name:   "unknown query checks the version first",
 			input:  `{"jsonrpc":"1.0","method":"queryLedgerState/nope","id":1}`,
 			want:   `{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid request: invalid value for field 'jsonrpc': should be '2.0'."},"id":1}`,
