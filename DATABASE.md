@@ -4851,7 +4851,12 @@ Invariants:
   Without one it leaves the read of every credential to a job after the boundary
   commits; the write that stores the mark finishes the capture, so the stored
   set is the base of the next one and the `&` rows below the cutoff are
-  dropped.
+  dropped. A boundary that turns out to enact a hard fork, other than one into
+  Dijkstra, makes that read itself in its own transaction after POOLREAP
+  (`ResolveEpochBoundaryCapture`), the same way the job does: the live rows less
+  the post-snapshot credits, plus the rows of the retired pools that the capture
+  read before POOLREAP cleared them. That transaction already sees those pools
+  as retired, so the read counts them as active, as the SNAP point did.
 - `LoadRewardInputs` drops the `*` rows with the stake spans and clears
   `mspanindex`, which the next open builds from the spans it loaded.
 

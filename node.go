@@ -1524,6 +1524,9 @@ func (n *Node) Run(ctx context.Context) (runErr error) {
 	n.ledgerState.SetDeferredEpochBoundarySnapshotHooks(
 		n.snapshotMgr.DeferEpochBoundaryCapture,
 		n.snapshotMgr.DiscardEpochBoundaryCapture,
+		func(txn ledgerdb.Txn, evt event.EpochTransitionEvent) error {
+			return n.snapshotMgr.ResolveEpochBoundaryCapture(n.ctx, txn, evt)
+		},
 		func(
 			txn ledgerdb.Txn,
 			evt event.EpochTransitionEvent,

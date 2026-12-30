@@ -7952,6 +7952,11 @@ func wireDeferredBoundarySnapshot(ls *LedgerState, mgr *snapshot.Manager) {
 	ls.SetDeferredEpochBoundarySnapshotHooks(
 		mgr.DeferEpochBoundaryCapture,
 		mgr.DiscardEpochBoundaryCapture,
+		func(txn ledgerdb.Txn, evt event.EpochTransitionEvent) error {
+			return mgr.ResolveEpochBoundaryCapture(
+				context.Background(), txn, evt,
+			)
+		},
 		func(
 			txn ledgerdb.Txn,
 			evt event.EpochTransitionEvent,

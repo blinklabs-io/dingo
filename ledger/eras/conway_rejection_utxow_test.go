@@ -699,3 +699,45 @@ func TestValidateTxConwayCollectErrorsAfterUtxoFailures(t *testing.T) {
 		})
 	}
 }
+
+// A Plutus transaction's collateral at an address not locked by a key fails
+// the UTXO rule's ScriptsNotPaidUTxO, which carries the offending collateral
+// UTxO; a key-locked collateral input beside it is not reported.
+func TestConwayRuleFailureDetail_ScriptsNotPaid(t *testing.T) {
+	t.Parallel()
+	owner := rejectionTestHash28(0x44)
+	script := rejectionTestHash28(0x55)
+	keyLocked := rejectionTestInput(0x01)
+	scriptLocked := rejectionTestInput(0x02)
+	scriptOutCbor, err := cbor.Encode([]any{
+		append([]byte{0x70}, script[:]...), uint64(5_000_000),
+	})
+	require.NoError(t, err)
+	scriptOut, err := babbage.NewBabbageTransactionOutputFromCbor(scriptOutCbor)
+	require.NoError(t, err)
+	ls := newMockLedgerState()
+	ls.addUtxo(keyLocked, rejectionTestOutput(t, owner, 4_000_000, nil))
+	ls.addUtxo(scriptLocked, scriptOut)
+	tx := rejectionTestTx(t, map[uint]any{
+		0:  rejectionTestInputSet(rejectionTestInput(0x09)),
+		1:  []any{},
+		2:  uint64(200_000),
+		13: rejectionTestInputSet(keyLocked, scriptLocked),
+	})
+	cause := lcommon.NewValidationError(
+		lcommon.ValidationErrorTypeTransaction,
+		"collateral input must be key-locked",
+		map[string]any{"input": scriptLocked.String()},
+		nil,
+	)
+
+	detail := conwayRuleFailureDetail(
+		cause, tx, 0, ls, &conway.ConwayProtocolParameters{},
+	)
+
+	var notPaid *ScriptsNotPaidError
+	require.ErrorAs(t, detail, &notPaid)
+	require.ErrorIs(t, detail, cause)
+	require.Len(t, notPaid.Utxos, 1)
+	assert.Equal(t, scriptLocked.String(), notPaid.Utxos[0].Id.String())
+}

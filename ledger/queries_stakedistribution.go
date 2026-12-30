@@ -19,14 +19,17 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"math/big"
 	"slices"
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/database/types"
+	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/ledger/snapshot"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	olocalstatequery "github.com/blinklabs-io/gouroboros/protocol/localstatequery"
 )
 
 // queryShelleyStakeDistribution answers GetStakeDistribution: the stake
@@ -98,6 +101,9 @@ type livePoolStake struct {
 	poolKeyHash lcommon.PoolKeyHash
 	stake       uint64
 	vrfKeyHash  ledger.Blake2b256
+	// blsKey is the pool's registered BLS key state in force at the queried
+	// point, nil for a keyless pool and before the Dijkstra era.
+	blsKey *olocalstatequery.BlsKeyState
 }
 
 // liveStakeDistribution is dingo's equivalent of cardano-ledger's
@@ -228,6 +234,11 @@ func (ls *LedgerState) liveStakeDistribution(
 		return nil, err
 	}
 
+	blsByPool, err := ls.livePoolBlsKeys(ctx, keyHashes, at, targetSlot, txn)
+	if err != nil {
+		return nil, err
+	}
+
 	dist := &liveStakeDistribution{
 		pools:            make([]livePoolStake, 0, len(keyHashes)),
 		totalActiveStake: totalActiveStake,
@@ -255,7 +266,59 @@ func (ls *LedgerState) liveStakeDistribution(
 			poolKeyHash: pkh,
 			stake:       stake,
 			vrfKeyHash:  vrf,
+			blsKey:      blsByPool[string(pkh.Bytes())],
 		})
 	}
 	return dist, nil
+}
+
+// livePoolBlsKeys returns the BLS key state of each pool's registration in
+// force at targetSlot, as the ledger's current snapshot carries it into
+// GetStakeDistribution2. Before the Dijkstra era no pool has one. A key with
+// no stored registration epoch is left out, as GetStakePoolState leaves it.
+func (ls *LedgerState) livePoolBlsKeys(
+	ctx context.Context,
+	keyHashes []lcommon.PoolKeyHash,
+	at QueryPoint,
+	targetSlot uint64,
+	txn ledgerdb.Txn,
+) (map[string]*olocalstatequery.BlsKeyState, error) {
+	if len(keyHashes) == 0 {
+		return nil, nil
+	}
+	dijkstra, err := ls.queryReplyEraAtLeast(
+		ctx, at, txn, eras.DijkstraEraDesc.Id,
+	)
+	if err != nil || !dijkstra {
+		return nil, err
+	}
+	epoch, err := ls.ledgerDB().GetEpochBySlot(targetSlot, txn)
+	if err != nil {
+		return nil, fmt.Errorf("epoch of slot %d: %w", targetSlot, err)
+	}
+	if epoch == nil {
+		return nil, nil
+	}
+	effective, err := ls.ledgerDB().GetPoolRegistrationsEffectiveForEpoch(
+		keyHashes,
+		epoch.StartSlot,
+		epoch.EpochId,
+		targetSlot,
+		txn,
+	)
+	if err != nil {
+		return nil, err
+	}
+	byPool := make(map[string]*olocalstatequery.BlsKeyState)
+	for _, reg := range effective {
+		if len(reg.LeiosKeyPublic) == 0 ||
+			reg.LeiosKeyRegistrationEpoch == nil {
+			continue
+		}
+		byPool[string(reg.PoolKeyHash)] = &olocalstatequery.BlsKeyState{
+			Key:          bytes.Clone(reg.LeiosKeyPublic),
+			RegisteredIn: *reg.LeiosKeyRegistrationEpoch,
+		}
+	}
+	return byPool, nil
 }

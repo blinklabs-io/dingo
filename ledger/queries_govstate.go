@@ -24,6 +24,7 @@ import (
 
 	"github.com/blinklabs-io/dingo/config/cardano"
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
+	"github.com/blinklabs-io/dingo/database/ledgerdb/dbadapter"
 	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/ledger/governance"
@@ -108,7 +109,7 @@ func (ls *LedgerState) queryShelleyGovState(
 			return nil, err
 		}
 	}
-	future, err := ls.govStateFuturePParams(txn, at, epoch, snapshot, outcome)
+	future, err := ls.govStateFuturePParams(ctx, txn, at, epoch, snapshot, outcome)
 	if err != nil {
 		return nil, err
 	}
@@ -203,6 +204,7 @@ func (ls *LedgerState) proposalSetAt(
 // prediction definite: a potential update of nothing becomes no update and
 // one of parameters a definite update.
 func (ls *LedgerState) govStateFuturePParams(
+	ctx context.Context,
 	txn ledgerdb.Txn,
 	at QueryPoint,
 	epoch models.Epoch,
@@ -235,15 +237,19 @@ func (ls *LedgerState) govStateFuturePParams(
 			predicted = pparams
 		}
 	}
-	return ls.govStateFuturePParamsReply(txn, at, epoch, predicted)
+	return ls.govStateFuturePParamsReply(ctx, txn, at, epoch, predicted)
 }
 
 // govStateFuturePParamsReply encodes the reference's FuturePParams for the
 // parameters the next boundary is predicted to adopt, nil when none: [0] when
 // there is no update, [1, pp] when an update is definite, [2, [] | [pp]] when
 // it is only potential. An update is definite from two stability windows
-// before the next epoch, the slot of no return.
+// before the next epoch, the slot of no return, but never at the epoch's first
+// block: the reference's tick solidifies the prediction before the epoch
+// boundary resets it to potential, so only a later block's tick makes it
+// definite.
 func (ls *LedgerState) govStateFuturePParamsReply(
+	ctx context.Context,
 	txn ledgerdb.Txn,
 	at QueryPoint,
 	epoch models.Epoch,
@@ -266,7 +272,18 @@ func (ls *LedgerState) govStateFuturePParamsReply(
 		slot = tip.Point.Slot
 	}
 	nextEpochStart := epoch.StartSlot + uint64(epoch.LengthInSlots)
-	if slot+2*window >= nextEpochStart {
+	definite := slot+2*window >= nextEpochStart
+	if definite && slot >= epoch.StartSlot {
+		prev, err := ls.blockBeforeSlotInView(ctx, txn, slot)
+		switch {
+		case errors.Is(err, models.ErrBlockNotFound):
+		case err != nil:
+			return nil, fmt.Errorf("get block before query point: %w", err)
+		case prev.Slot < epoch.StartSlot:
+			definite = false
+		}
+	}
+	if definite {
 		if predicted == nil {
 			return cbor.Encode([]any{uint64(0)})
 		}
@@ -277,6 +294,20 @@ func (ls *LedgerState) govStateFuturePParamsReply(
 		maybe = []any{predicted}
 	}
 	return cbor.Encode([]any{uint64(2), maybe})
+}
+
+// blockBeforeSlotInView returns the last block before slot as txn sees it.
+// A held query view's answer must not move with a later rollback, so the
+// lookup reads txn rather than the live primary chain whenever there is one.
+func (ls *LedgerState) blockBeforeSlotInView(
+	ctx context.Context,
+	txn ledgerdb.Txn,
+	slot uint64,
+) (models.Block, error) {
+	if dbadapter.Unwrap(txn) != nil {
+		return lookupBlockBeforeSlot(ctx, ls.db, txn, slot)
+	}
+	return ls.canonicalBlockBeforeSlot(ctx, nil, slot)
 }
 
 // govStateBoundarySlot returns the last slot before the epoch began, the point

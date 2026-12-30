@@ -34,37 +34,6 @@ var (
 	}
 )
 
-// dijkstraByteRules are the byte-string rules and their length bounds. The
-// Dijkstra reference decoders accept the indefinite-length form of a byte
-// string, which the Conway ones refuse.
-var dijkstraByteRules = map[string][2]int{
-	"addr-keyhash":           {28, 28},
-	"guardrails-script-hash": {28, 28},
-	"hash28":                 {28, 28},
-	"policy-id":              {28, 28},
-	"pool-keyhash":           {28, 28},
-	"script-hash":            {28, 28},
-	"auxiliary-data-hash":    {32, 32},
-	"hash32":                 {32, 32},
-	"script-data-hash":       {32, 32},
-	"transaction-id":         {32, 32},
-	"vrf-keyhash":            {32, 32},
-	"kes-vkey":               {32, 32},
-	"vrf-vkey":               {32, 32},
-	"vkey":                   {32, 32},
-	"signature":              {64, 64},
-	"asset-name":             {0, 32},
-	"ipv4":                   {4, 4},
-	"ipv6":                   {16, 16},
-}
-
-// dijkstraTextRules are the text-string rules and their length bounds. Like
-// the byte-string rules, they accept the indefinite-length form in Dijkstra.
-var dijkstraTextRules = map[string][2]int{
-	"dns-name": {0, 128},
-	"url":      {0, 128},
-}
-
 // dijkstraRecordRules are the rules whose values are ledger records that the
 // Dijkstra decoders read through the shared decoders of the earlier eras.
 // From protocol version 12 the reference ledger reads a record's array or map
@@ -122,14 +91,6 @@ func dijkstraRecordForm(rule string, raw []byte) ([]byte, error) {
 // form differs from Conway's. It reports false for the rules that follow the
 // Conway implementation.
 func reencodeDijkstra(rule string, raw []byte) ([]byte, bool, error) {
-	if bounds, ok := dijkstraByteRules[rule]; ok {
-		encoded, err := reencodeByteString(raw, bounds[0], bounds[1], false)
-		return encoded, true, err
-	}
-	if bounds, ok := dijkstraTextRules[rule]; ok {
-		encoded, err := reencodeText(raw, bounds[0], bounds[1], false)
-		return encoded, true, err
-	}
 	if _, ok := dijkstraRationalRules[rule]; ok {
 		if err := common.ValidateNonNegativeBoundedRatCBORForVersion(
 			raw, dijkstraProtocolVersion,

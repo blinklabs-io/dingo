@@ -222,6 +222,9 @@ func ValidateTxConway(
 	// the transaction's script view are computed once instead of once per
 	// rule. Dingo's capability lookups unwrap it (stateCapability).
 	ls = lcommon.NewTransactionScopedLedgerState(ls)
+	if ls == nil {
+		return ErrNilLedgerState
+	}
 	// Validate TX through ledger validation rules (Phase-1).
 	// These must run even for isValid=false transactions, which still
 	// require valid structure, fees, and UTxO references for collateral.

@@ -18,10 +18,12 @@
 package snapshot
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -959,6 +961,21 @@ type deferredCapture struct {
 	retiringRows []*models.RewardStakeInput
 }
 
+// retiringPools returns the pools POOLREAP retires at the capture's boundary,
+// in a fixed order.
+func (c *deferredCapture) retiringPools() []lcommon.PoolKeyHash {
+	pools := make([]lcommon.PoolKeyHash, 0, len(c.retiring))
+	for key := range c.retiring {
+		var pool lcommon.PoolKeyHash
+		copy(pool[:], key)
+		pools = append(pools, pool)
+	}
+	slices.SortFunc(pools, func(a, b lcommon.PoolKeyHash) int {
+		return bytes.Compare(a[:], b[:])
+	})
+	return pools
+}
+
 // DeferEpochBoundaryCapture runs in the boundary transaction at the SNAP point,
 // before POOLREAP, when the ledger builds evt.NewEpoch's mark snapshot after
 // the boundary commits. POOLREAP clears the delegations to the pools it
@@ -1062,6 +1079,63 @@ func (m *Manager) DiscardEpochBoundaryCapture(epoch uint64) {
 	m.mu.Unlock()
 }
 
+// ResolveEpochBoundaryCapture turns the SNAP-point capture
+// DeferEpochBoundaryCapture registered for evt.NewEpoch into the SNAP-point
+// distribution, for a boundary that finds after POOLREAP that it must capture
+// its mark snapshot itself. txn is that boundary's own transaction, so the
+// stake is read as PrepareEpochBoundarySnapshot reads it from the committed
+// boundary: the live rows less the credits marked PostSnapshot, with the
+// retired pools' rows the capture read before POOLREAP cleared them. The
+// distribution is stashed for the rest of the rollover, which tallies and
+// persists it as it does a distribution read at SNAP.
+func (m *Manager) ResolveEpochBoundaryCapture(
+	ctx context.Context,
+	txn ledgerdb.Txn,
+	evt event.EpochTransitionEvent,
+) error {
+	m.lockConfiguration()
+	m.mu.Lock()
+	capture := m.deferredCaptures[evt.NewEpoch]
+	delete(m.deferredCaptures, evt.NewEpoch)
+	m.mu.Unlock()
+	if capture == nil || capture.boundarySlot != evt.BoundarySlot {
+		return fmt.Errorf(
+			"no SNAP-point capture for epoch %d at slot %d",
+			evt.NewEpoch, evt.BoundarySlot,
+		)
+	}
+	postSnapshot, err := m.db.GetPostSnapshotRewardCredits(
+		evt.BoundarySlot, txn,
+	)
+	if err != nil {
+		return fmt.Errorf("get post-snapshot credits: %w", err)
+	}
+	expiryEpoch := m.expiryEpoch(evt.NewEpoch)
+	distribution, err := NewCalculator(m.db, m.logger).
+		calculateAdjustedLiveStakeDistributionInTxn(
+			ctx,
+			txn,
+			evt.SnapshotSlot,
+			evt.BoundarySlot,
+			expiryEpoch,
+			evt.IncomingEraID,
+			capture.retiringPools(),
+			func(
+				rows []*models.RewardStakeInput,
+			) ([]*models.RewardStakeInput, error) {
+				return deferredSnapPointRows(rows, capture, postSnapshot)
+			},
+		)
+	if err != nil {
+		return fmt.Errorf("calculate stake distribution: %w", err)
+	}
+	distribution.liveSnapPoint = true
+	distribution.fullReason = "the boundary enacts a hard fork"
+	m.noteStakeCaptureRead(evt.NewEpoch, distribution)
+	m.stashSnapPointDistribution(txn, evt, expiryEpoch, distribution)
+	return nil
+}
+
 // deferredSnapPointRows turns the live rows a committed boundary leaves into
 // the rows its SNAP point read: less each stake credential's PostSnapshot
 // credits, and with the delegations to the pools POOLREAP retired as the SNAP
@@ -1145,6 +1219,7 @@ func (m *Manager) PrepareEpochBoundarySnapshot(
 		evt.BoundarySlot,
 		expiryEpoch,
 		evt.IncomingEraID,
+		capture.retiringPools(),
 		func(
 			rows []*models.RewardStakeInput,
 		) ([]*models.RewardStakeInput, error) {
