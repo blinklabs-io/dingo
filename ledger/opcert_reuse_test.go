@@ -391,3 +391,73 @@ func TestVerifyHeaderCryptoOpCertReuseWithoutVRF(t *testing.T) {
 	require.ErrorContains(t, verify(nil, true), "no ancestor lookup")
 	require.Error(t, verify(reuseLookup(c, introHash), false))
 }
+
+// longChainWithoutIntroduction builds n blocks of another pool on top of g,
+// all after the certificate's start, and returns the tip's hash.
+func longChainWithoutIntroduction(c *chainOf, n int) string {
+	c.add("g", opCertAncestor{slot: 1})
+	prev := "g"
+	for i := range n {
+		h := fmt.Sprintf("b%d", i)
+		c.add(h, issuedBy(lcommon.PoolKeyHash{9}, prev, uint64(10+i), 0, 0, 1))
+		prev = h
+	}
+	return prev
+}
+
+func TestForgeOpCertAncestryGivesUpWithinItsBudgetOnAColdMemo(t *testing.T) {
+	t.Parallel()
+	c := newChainOf()
+	tip := longChainWithoutIntroduction(c, 10*opCertForgeLoadBudget)
+	a := c.ancestry()
+	a.maxLoads = opCertForgeLoadBudget
+	a.maxSteps = opCertForgeStepBudget
+
+	_, err := askIntroduced(a, tip, 0, 0, 7)
+	require.ErrorIs(t, err, errOpCertLookupBudget)
+	loads := 0
+	for _, n := range c.loads {
+		loads += n
+	}
+	require.LessOrEqual(t, loads, opCertForgeLoadBudget,
+		"a pool with no introduction must not read the whole chain")
+
+	// Validation keeps walking to the certificate's start.
+	ok, err := askIntroduced(c.ancestry(), tip, 0, 0, 7)
+	require.NoError(t, err)
+	require.False(t, ok)
+}
+
+func TestForgeOpCertAncestryStepBudgetBoundsAWarmWalk(t *testing.T) {
+	t.Parallel()
+	c := newChainOf()
+	tip := longChainWithoutIntroduction(c, 3*opCertForgeStepBudget)
+	a := c.ancestry()
+	// Warm the memo with an unbounded walk first.
+	_, err := askIntroduced(a, tip, 0, 0, 7)
+	require.NoError(t, err)
+	a.maxLoads = opCertForgeLoadBudget
+	a.maxSteps = opCertForgeStepBudget
+	_, err = askIntroduced(a, tip, 0, 0, 7)
+	require.ErrorIs(t, err, errOpCertLookupBudget)
+}
+
+func TestForgeOpCertAncestryFindsANearbyIntroductionOnEachFork(t *testing.T) {
+	t.Parallel()
+	c := newChainOf()
+	c.add("g", opCertAncestor{slot: 1})
+	c.add("pre", opCertAncestor{prev: []byte("g"), slot: 5})
+	c.add("intro", issuedBy(ancestryPool, "pre", 10, 0, 0, 7))
+	c.add("tip", opCertAncestor{prev: []byte("intro"), slot: 20})
+	c.add("forkpoint", opCertAncestor{prev: []byte("pre"), slot: 12})
+	a := c.ancestry()
+	a.maxLoads = opCertForgeLoadBudget
+	a.maxSteps = opCertForgeStepBudget
+
+	ok, err := askIntroduced(a, "tip", 0, 0, 7)
+	require.NoError(t, err)
+	require.True(t, ok, "a cold memo still finds an introduction within budget")
+	ok, err = askIntroduced(a, "forkpoint", 0, 0, 7)
+	require.NoError(t, err)
+	require.False(t, ok, "a fork from before the introduction does not see it")
+}

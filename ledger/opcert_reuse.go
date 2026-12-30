@@ -101,6 +101,22 @@ func (m *opCertAncestorMemo) put(hash []byte, a opCertAncestor) {
 	m.entries[string(hash)] = a
 }
 
+// errOpCertLookupBudget reports a walk that stopped at its budget before it
+// could decide. Only the forger sets a budget: for it, no answer means
+// including the certificate's auth, which is valid whatever the chain holds.
+var errOpCertLookupBudget = errors.New(
+	"operational certificate lookup budget exhausted",
+)
+
+// The forger's walk runs inside the slot, so it is bounded independently of
+// the chain's length: a pool with no earlier introduction would otherwise
+// read every block back to the certificate's start. A block read and decode
+// costs far more than a memo hit, so reads have the tighter bound.
+const (
+	opCertForgeLoadBudget = 64
+	opCertForgeStepBudget = 1 << 13
+)
+
 // errOpCertAncestorMissing reports a block the walk needs that no source
 // holds, so the verdict is unknown rather than negative.
 var errOpCertAncestorMissing = errors.New("block is unavailable")
@@ -112,6 +128,10 @@ type opCertAncestry struct {
 	// load reads a block that is not memoized. It returns
 	// errOpCertAncestorMissing when the block is held nowhere.
 	load func(ctx context.Context, hash []byte) (opCertAncestor, error)
+	// maxSteps and maxLoads, when non-zero, bound the blocks the walk visits
+	// and the blocks it reads; past either it returns errOpCertLookupBudget.
+	maxSteps int
+	maxLoads int
 }
 
 // introduced reports whether the nearest block issued by pool at or before
@@ -128,12 +148,21 @@ func (a *opCertAncestry) introduced(
 	}
 	floor := period * a.slotsPerKES
 	hash := prev
+	steps, loads := 0, 0
 	for len(hash) > 0 {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
+		steps++
+		if a.maxSteps > 0 && steps > a.maxSteps {
+			return false, errOpCertLookupBudget
+		}
 		anc, ok := a.memo.get(hash)
 		if !ok {
+			loads++
+			if a.maxLoads > 0 && loads > a.maxLoads {
+				return false, errOpCertLookupBudget
+			}
 			var err error
 			anc, err = a.load(ctx, hash)
 			if err != nil {
@@ -213,6 +242,8 @@ func (ls *LedgerState) loadOpCertAncestor(
 // OpCertIntroducedOnChain reports whether the chain ending at parentHash
 // holds an introduction of the certificate for pool. The block forger asks
 // before omitting auth from a header; a false or an error means include it.
+// The walk is bounded so the answer arrives within the slot; when the budget
+// runs out it returns errOpCertLookupBudget and the forger includes auth.
 func (ls *LedgerState) OpCertIntroducedOnChain(
 	ctx context.Context,
 	parentHash []byte,
@@ -220,9 +251,10 @@ func (ls *LedgerState) OpCertIntroducedOnChain(
 	hot []byte,
 	seq, period uint64,
 ) (bool, error) {
-	return ls.opCertAncestry().introduced(
-		ctx, parentHash, pool, hot, seq, period,
-	)
+	a := ls.opCertAncestry()
+	a.maxSteps = opCertForgeStepBudget
+	a.maxLoads = opCertForgeLoadBudget
+	return a.introduced(ctx, parentHash, pool, hot, seq, period)
 }
 
 // opCertReuseLookup is the lookup VerifyBlock calls to authorize a header
