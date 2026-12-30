@@ -1608,7 +1608,7 @@ func parsePoolRegistration(
 //	2  owners (set of addr_keyhash)
 //	3  reserved: a second stake-shaped figure, unused here
 //	4  vrf_keyhash
-//	5  optional Leios key (w32 and later only)
+//	5  optional active Leios key state (w32 and later only)
 //	6  pledge (coin)
 //	7  cost (coin)
 //	8  margin (unit interval)
@@ -1819,6 +1819,12 @@ func decodeOptionalLeiosKey(data []byte) (
 	if len(data) == 0 || (len(data) == 1 && data[0] == 0xf6) {
 		return nil, nil, nil
 	}
+	if key, epoch, active, err := decodeActiveLeiosKeyState(data); active {
+		if err != nil {
+			return nil, nil, err
+		}
+		return key, &epoch, nil
+	}
 	fields, err := decodeRawArray(data)
 	if err != nil {
 		return nil, nil, fmt.Errorf("decoding optional Leios key: %w", err)
@@ -1851,11 +1857,68 @@ func decodeOptionalLeiosKey(data []byte) (
 			len(fields),
 		)
 	}
+	if key, epoch, active, err := decodeActiveLeiosKeyState(keyData); active {
+		if err != nil {
+			return nil, nil, err
+		}
+		if registrationEpoch != nil && *registrationEpoch != epoch {
+			return nil, nil, errors.New(
+				"active Leios key has conflicting registration epochs",
+			)
+		}
+		return key, &epoch, nil
+	}
 	var key lcommon.LeiosKey
 	if _, err := cbor.Decode(keyData, &key); err != nil {
 		return nil, nil, fmt.Errorf("decoding Leios key: %w", err)
 	}
 	return &key, registrationEpoch, nil
+}
+
+// decodeActiveLeiosKeyState recognizes the active pool state tuple
+// [publicKey, effectiveEpoch]. The boolean reports whether data has that
+// shape; a value of any other shape is not an error here because the caller
+// decodes it as a registered key pair and reports a failure from that path.
+// A tuple with the right shape but an unsupported key length is an error.
+func decodeActiveLeiosKeyState(
+	data []byte,
+) (*lcommon.LeiosKey, uint64, bool, error) {
+	publicKey, epoch, ok := splitActiveLeiosKeyState(data)
+	if !ok {
+		return nil, 0, false, nil
+	}
+	if len(publicKey) != lcommon.LeiosBlsCompressedPublicKeySize &&
+		len(publicKey) != lcommon.LeiosBlsUncompressedPublicKeySize {
+		return nil, 0, true, fmt.Errorf(
+			"active Leios public key is %d bytes, expected %d or %d",
+			len(publicKey),
+			lcommon.LeiosBlsCompressedPublicKeySize,
+			lcommon.LeiosBlsUncompressedPublicKeySize,
+		)
+	}
+	// The ledger validates proof of possession when a key is registered and
+	// retains only the public key and effective epoch in active pool state.
+	key := &lcommon.LeiosKey{PublicKey: slices.Clone(publicKey)}
+	return key, epoch, true, nil
+}
+
+// splitActiveLeiosKeyState returns the public key bytes and epoch of an
+// active key tuple. The epoch must be a CBOR unsigned integer, since the
+// decoder reads null and undefined as zero.
+func splitActiveLeiosKeyState(data []byte) ([]byte, uint64, bool) {
+	var items []cbor.RawMessage
+	if _, err := cbor.Decode(data, &items); err != nil || len(items) != 2 {
+		return nil, 0, false
+	}
+	epoch, ok := parseUint64(items[1])
+	if !ok {
+		return nil, 0, false
+	}
+	var publicKey []byte
+	if _, err := cbor.Decode(items[0], &publicKey); err != nil {
+		return nil, 0, false
+	}
+	return publicKey, epoch, true
 }
 
 // parseSnapshotPoolOwners decodes the owner set, which is a CBOR set (tag
