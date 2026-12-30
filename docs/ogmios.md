@@ -49,6 +49,12 @@ cardano-node differs from Dingo only on a new network. Dingo answers a query
 as of a block it has applied and keeps no state from before the first block.
 Its node-to-client local state query refuses `origin` the same way.
 
+Other points are acquired as far back as the ledger's retained history reaches,
+which can be further back than the `k` blocks cardano-node allows. For an old
+point that is not on the chain, Dingo answers "Target doesn't or no longer
+exist." where cardano-node, which refuses the point for its age before looking
+for it, answers "Target point is too old."
+
 | Group | Methods |
 | --- | --- |
 | Chain position | `queryLedgerState/tip`, `queryLedgerState/epoch`, `queryLedgerState/eraStart`, `queryLedgerState/eraSummaries` |
