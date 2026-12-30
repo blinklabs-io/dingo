@@ -42,6 +42,13 @@ A `queryLedgerState` call made without an acquired state reads the tip. Over
 HTTP, a state acquired by `acquireLedgerState` is released with the response,
 so the next request reads the tip again.
 
+`acquireLedgerState` at `origin` is refused with error 2000 and "Target point
+is too old.", however young the chain. cardano-node accepts `origin` while the
+chain holds no more than `k` blocks, the security parameter, so Ogmios on
+cardano-node differs from Dingo only on a new network. Dingo answers a query
+as of a block it has applied and keeps no state from before the first block.
+Its node-to-client local state query refuses `origin` the same way.
+
 | Group | Methods |
 | --- | --- |
 | Chain position | `queryLedgerState/tip`, `queryLedgerState/epoch`, `queryLedgerState/eraStart`, `queryLedgerState/eraSummaries` |
