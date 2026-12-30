@@ -1175,7 +1175,7 @@ func TestReconcileKeepsIntentWhenMetadataRollbackFailsAfterChainRewind(
 	require.Equal(t, fixture.currentTip.Point.Hash, intentBlocks[0].Hash)
 }
 
-func TestRollbackRetainsIntentUntilOrderedDelivery(t *testing.T) {
+func TestRollbackRetainsUndoUntilOrderedDelivery(t *testing.T) {
 	t.Parallel()
 
 	fixture := newChainsyncRollbackFixture(t)
@@ -1217,7 +1217,7 @@ func TestRollbackRetainsIntentUntilOrderedDelivery(t *testing.T) {
 		TransactionEventType,
 		event.NewEvent(TransactionEventType, TransactionEvent{}),
 	))
-	require.True(t, bus.FlushOrderedContext(t.Context(), TransactionEventType))
+	requireLaneDelivered(t, bus, TransactionEventType)
 
 	done := make(chan error, 1)
 	go func() {
@@ -1248,33 +1248,27 @@ func TestRollbackRetainsIntentUntilOrderedDelivery(t *testing.T) {
 		}
 		done <- ls.finishRollbackIntentForPoint(context.Background(), fixture.ancestorTip.Point)
 	}()
-	testutil.WaitForCondition(
-		t,
-		func() bool {
-			ls.RLock()
-			defer ls.RUnlock()
-			return pointMatches(ls.currentTip.Point, fixture.ancestorTip.Point)
-		},
-		testutil.AsyncWait,
-		"rollback must commit metadata before waiting for undo delivery",
-	)
 
-	intentPoint, intentBlocks, pending, err := loadRollbackIntent(ls.db)
-	require.NoError(t, err)
-	require.True(t, pending)
-	require.Equal(t, fixture.ancestorTip.Point, intentPoint)
-	require.Len(t, intentBlocks, 1)
-
-	releaseHandler()
 	require.NoError(t, testutil.RequireReceive(
 		t,
 		done,
 		testutil.AsyncWait,
-		"rollback must finish after the ordered subscriber drains",
+		"rollback must finish without waiting for the ordered subscriber",
 	))
-	_, _, pending, err = loadRollbackIntent(ls.db)
+	_, _, pending, err := loadRollbackIntent(ls.db)
 	require.NoError(t, err)
 	require.False(t, pending)
+	held, err := ls.db.UndeliveredRollbacks()
+	require.NoError(t, err)
+	require.Len(t, held, 1)
+	require.Equal(t, fixture.ancestorTip.Point, held[0].Point)
+	require.Len(t, held[0].Blocks, 1)
+
+	releaseHandler()
+	testutil.WaitForCondition(t, func() bool {
+		held, err := ls.db.UndeliveredRollbacks()
+		return err == nil && len(held) == 0
+	}, testutil.AsyncWait, "undo record must clear once delivered")
 }
 
 // TestReconcilePrimaryChainTipWithLedgerTipDeclinesMithrilBoundaryWithoutEmitting

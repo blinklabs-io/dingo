@@ -17,11 +17,15 @@ package sqlstore
 import (
 	"bytes"
 	"context"
+	"database/sql"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/blinklabs-io/dingo/database/models"
 	"github.com/blinklabs-io/dingo/database/plugin/metadata/deferred"
+	"github.com/blinklabs-io/dingo/database/plugin/metadata/sqlstore/migrations"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/stretchr/testify/require"
 )
@@ -192,7 +196,7 @@ func TestDeferredRebuildKeepsUtxoIndexesPartial(t *testing.T) {
 		"SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
 		"idx_utxo_staking_amount",
 	).Scan(&retained))
-	require.Contains(t, retained, "WHERE staking_key IS NOT NULL")
+	require.Contains(t, retained, "WHERE staking_key_id IS NOT NULL")
 
 	require.NoError(t, store.BuildDeferredIndexes())
 
@@ -205,7 +209,7 @@ func TestDeferredRebuildKeepsUtxoIndexesPartial(t *testing.T) {
 			"SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
 			name,
 		).Scan(&definition))
-		require.Contains(t, definition, "WHERE staking_key IS NOT NULL",
+		require.Contains(t, definition, "WHERE staking_key_id IS NOT NULL",
 			"rebuilt %s must stay partial: %s", name, definition)
 	}
 }
@@ -360,4 +364,261 @@ func TestMySQLDeferredIndexDDLPrefixesEveryBlobColumn(t *testing.T) {
 			)
 		}
 	}
+}
+
+func TestHashIndexRebuildFailsOnADuplicateHash(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := newMigratedSQLiteStore(t)
+	require.NoError(t, store.DropHashIndexesContext(ctx))
+	const insert = `INSERT INTO "transaction" (hash) VALUES (x'01')`
+	for range 2 {
+		_, err := store.writeDB.ExecContext(ctx, insert)
+		require.NoError(t, err)
+	}
+
+	err := store.BuildHashIndexesContext(ctx)
+	require.ErrorContains(t, err, "idx_transaction_hash")
+	require.ErrorContains(t, err, "UNIQUE constraint failed")
+	require.True(t, store.HashIndexesDeferred(), "the rebuild stays pending")
+
+	_, err = store.writeDB.ExecContext(
+		ctx,
+		`DELETE FROM "transaction" WHERE id = (SELECT max(id) FROM "transaction")`,
+	)
+	require.NoError(t, err)
+	require.NoError(t, store.BuildHashIndexesContext(ctx))
+	require.False(t, store.HashIndexesDeferred())
+	_, err = store.writeDB.ExecContext(ctx, insert)
+	require.ErrorContains(t, err, "UNIQUE constraint failed")
+}
+
+func TestDroppedHashIndexesAreSeenAfterRestart(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "metadata.sqlite")
+	open := func() *Store {
+		db, err := OpenDB("sqlite", "file:"+path, "sqlite", false)
+		require.NoError(t, err)
+		registry, err := migrations.SQLiteRegistry()
+		require.NoError(t, err)
+		store, err := New(Config{
+			WriteDB:         db,
+			Dialect:         SQLiteDialect(),
+			Migrations:      registry,
+			MigrationLocker: migrations.NewProcessLocker(),
+		})
+		require.NoError(t, err)
+		require.NoError(t, store.Start(ctx))
+		return store
+	}
+	first := open()
+	require.False(t, first.HashIndexesDeferred())
+	require.NoError(t, first.DropHashIndexesContext(ctx))
+	require.NoError(t, first.Close())
+
+	second := open()
+	t.Cleanup(func() { require.NoError(t, second.Close()) })
+	require.True(t, second.HashIndexesDeferred())
+}
+
+func TestLiveOutputsFollowCommitAndRollback(t *testing.T) {
+	t.Parallel()
+	a, b := []byte{0xa}, []byte{0xb}
+	live := &liveOutputs{txs: map[txHash]liveTx{
+		toTxHash(a): {id: 1, outputs: []liveOutput{{id: 10, index: 0}}},
+	}}
+
+	live.addTx(b, 2)
+	live.addOutput(b, 2, 3, 11)
+	live.spend(a, 0)
+	live.rollback(true)
+	_, ok := live.txID(b)
+	require.False(t, ok, "a rolled back transaction is forgotten")
+	id, ok := live.outputID(a, 0)
+	require.True(t, ok, "a rolled back spend leaves the output live")
+	require.Equal(t, int64(10), id)
+
+	live.addTx(b, 2)
+	live.addOutput(b, 2, 3, 11)
+	live.spend(a, 0)
+	live.commit()
+	id, ok = live.outputID(b, 3)
+	require.True(t, ok)
+	require.Equal(t, int64(11), id)
+	_, ok = live.txID(a)
+	require.False(t, ok, "a fully spent transaction is evicted")
+
+	live.spend(b, 3)
+	live.rollback(false)
+	require.False(t, live.loaded(), "an untracked rollback discards the map")
+}
+
+func TestCreateUtxoIsFoundWhileHashIndexesAreDropped(t *testing.T) {
+	t.Parallel()
+	store := newMigratedSQLiteStore(t)
+	require.NoError(t, store.DropHashIndexesContext(t.Context()))
+	txID := bytes.Repeat([]byte{0xc1}, 32)
+
+	// The producer is named only by hash, so the write resolves its
+	// identity and reads the live map first.
+	require.NoError(t, store.CreateUtxo(nil, &models.Utxo{
+		TxId: txID, OutputIdx: 2, AddedSlot: 7,
+	}))
+
+	utxo, err := store.GetUtxo(txID, 2, nil)
+	require.NoError(t, err)
+	require.NotNil(t, utxo)
+	require.Equal(t, uint64(7), utxo.AddedSlot)
+}
+
+func TestFailedHashIndexDropFollowsTheCommittedMarker(t *testing.T) {
+	t.Parallel()
+	store := newMigratedSQLiteStore(t)
+	// The state a MySQL drop leaves when a later DROP INDEX fails: its DDL
+	// commits implicitly, so the marker is already durable.
+	_, err := store.writeDB.ExecContext(
+		t.Context(),
+		`INSERT INTO sync_state (sync_key, value) VALUES (?, ?)`,
+		deferred.HashSyncStateKey, deferred.SyncStateValue,
+	)
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	require.Error(t, store.DropHashIndexesContext(ctx))
+	require.True(t, store.HashIndexesDeferred())
+}
+
+// failDropAndMarkerRead fails a hash index drop and the marker re-read that
+// follows it, as a lost MySQL connection does after a DROP INDEX committed.
+func failDropAndMarkerRead(t *testing.T, store *Store) {
+	t.Helper()
+	lost, err := sql.Open("sqlite", ":memory:")
+	require.NoError(t, err)
+	require.NoError(t, lost.Close())
+	readDB := store.readDB
+	store.readDB = lost
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.Error(t, store.DropHashIndexesContext(ctx))
+	store.readDB = readDB
+}
+
+func TestFailedDropAndMarkerReadKeepTheHashIndexStateUnknown(t *testing.T) {
+	t.Parallel()
+	store := newMigratedSQLiteStore(t)
+	// The state a MySQL drop leaves when a later DROP INDEX fails: its DDL
+	// commits implicitly, so the marker is already durable.
+	_, err := store.writeDB.ExecContext(
+		t.Context(),
+		`INSERT INTO sync_state (sync_key, value) VALUES (?, ?)`,
+		deferred.HashSyncStateKey, deferred.SyncStateValue,
+	)
+	require.NoError(t, err)
+	failDropAndMarkerRead(t, store)
+	require.True(
+		t, store.HashIndexesDeferred(),
+		"an unknown state counts as dropped, so a replay that needs the "+
+			"indexes rebuilds them",
+	)
+
+	// The next replay write re-reads the marker before it chooses a mode.
+	txID := bytes.Repeat([]byte{0xc2}, 32)
+	require.NoError(t, store.CreateUtxo(nil, &models.Utxo{
+		TxId: txID, OutputIdx: 0, AddedSlot: 7,
+	}))
+	require.False(t, store.live.isUnknown())
+	require.True(
+		t, store.live.enabled(),
+		"the durable marker puts the store back in map mode",
+	)
+}
+
+func TestFailedDropAndMarkerReadWithoutMarkerKeepTheIndexes(t *testing.T) {
+	t.Parallel()
+	store := newMigratedSQLiteStore(t)
+	failDropAndMarkerRead(t, store)
+	require.True(t, store.HashIndexesDeferred())
+
+	txID := bytes.Repeat([]byte{0xc3}, 32)
+	require.NoError(t, store.CreateUtxo(nil, &models.Utxo{
+		TxId: txID, OutputIdx: 0, AddedSlot: 7,
+	}))
+	require.False(t, store.live.isUnknown())
+	require.False(
+		t, store.HashIndexesDeferred(),
+		"no marker means the drop never committed",
+	)
+}
+
+// A rebuild ahead of a replay that needs the hash indexes settles an unknown
+// state too, whatever the failed drop left.
+func TestHashIndexRebuildSettlesAnUnknownState(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := newMigratedSQLiteStore(t)
+	require.NoError(t, store.DropHashIndexesContext(ctx))
+	store.live.disable()
+	failDropAndMarkerRead(t, store)
+	require.True(t, store.HashIndexesDeferred())
+
+	require.NoError(t, store.BuildHashIndexesContext(ctx))
+	require.False(t, store.live.isUnknown())
+	require.False(t, store.HashIndexesDeferred())
+	missing, err := store.missingDeferredIndexes(
+		ctx, store.writeDB, deferred.HashIndexes,
+	)
+	require.NoError(t, err)
+	require.Empty(t, missing)
+}
+
+func TestHashIndexDropPrunesUnreferencedBlockIdentities(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := newMigratedSQLiteStore(t)
+	kept := bytes.Repeat([]byte{0xb6}, 32)
+	orphan := bytes.Repeat([]byte{0xb7}, 32)
+	exec := func(query string, args ...any) {
+		_, err := store.writeDB.ExecContext(ctx, query, args...)
+		require.NoError(t, err)
+	}
+	countRows := func(hash []byte) int {
+		var n int
+		require.NoError(t, store.writeDB.QueryRowContext(ctx,
+			`SELECT count(*) FROM block_identity WHERE hash = ?`, hash,
+		).Scan(&n))
+		return n
+	}
+	exec(`INSERT INTO block_identity (hash) VALUES (?), (?)`, kept, orphan)
+	for slot, block := range map[int][]byte{5: kept, 9: orphan} {
+		exec(`INSERT INTO "transaction" (hash) VALUES (?)`, block[:1])
+		exec(`INSERT INTO applied_transaction (tx_id, slot, block_index, block_id)
+			VALUES ((SELECT id FROM "transaction" WHERE hash = ?), ?, 0,
+				(SELECT id FROM block_identity WHERE hash = ?))`,
+			block[:1], slot, block)
+	}
+	// A rollback with the hash indexes resident keeps the identity row of
+	// the block it undoes.
+	require.NoError(t, store.DeleteTransactionsAfterSlot(5, nil))
+	require.Equal(t, 1, countRows(orphan))
+
+	require.NoError(t, store.DropHashIndexesContext(ctx))
+	require.NoError(t, store.withWriteTransaction(
+		nil,
+		func(db queryer, ctx context.Context) error {
+			_, err := store.resolveBlockIdentityRows(
+				ctx, db, [][]byte{orphan}, nil,
+			)
+			return err
+		},
+	))
+
+	require.NoError(t, store.BuildHashIndexesContext(ctx))
+	var referenced int
+	require.NoError(t, store.writeDB.QueryRowContext(ctx, `
+		SELECT count(*) FROM applied_transaction AS a
+		JOIN block_identity AS b ON b.id = a.block_id
+		WHERE b.hash = ?`, kept).Scan(&referenced))
+	require.Equal(t, 1, referenced, "a block identity in use is kept")
 }

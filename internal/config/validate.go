@@ -26,6 +26,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -35,6 +36,7 @@ import (
 	"github.com/blinklabs-io/dingo/internal/apiconfig"
 	dingoversion "github.com/blinklabs-io/dingo/internal/version"
 	"github.com/blinklabs-io/dingo/peergov"
+	hostplugin "github.com/blinklabs-io/dingo/plugin"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 )
 
@@ -147,8 +149,9 @@ func kesAgentAddressKey(addr string) string {
 
 // validateRemoteKESAgent checks a pool's remote KES agent configuration: one
 // KES source only, sign mode, every address host:port, and a transport that
-// can work: the server pin and the client certificate are optional, but need
-// TLS, so plain TCP takes neither, and a client certificate is set as a pair.
+// can work: the server pin, the server CA and the client certificate are
+// optional, but need TLS, so plain TCP takes none of them, and a client
+// certificate is set as a pair.
 // Without an address, any remote transport option is refused, so a mistyped
 // remote configuration cannot fall back to local or Unix-socket signing.
 // prefix is prepended to every setting name, so errors name the list entry
@@ -183,6 +186,7 @@ func validateRemoteKESAgent(p BlockProducerPool, prefix string) []error {
 				"shelleyKesAgentServerSpkiSha256",
 				strings.TrimSpace(p.ShelleyKESAgentServerSPKISHA256) != "",
 			},
+			{"shelleyKesAgentCaFile", p.ShelleyKESAgentCAFile != ""},
 		} {
 			if opt.set {
 				errs = append(errs, fmt.Errorf(
@@ -248,6 +252,13 @@ func validateRemoteKESAgent(p BlockProducerPool, prefix string) []error {
 			errs = append(errs, fmt.Errorf(
 				"%s and a client certificate need TLS, so %s takes neither",
 				field("shelleyKesAgentServerSpkiSha256"),
+				field("shelleyKesAgentPlaintext"),
+			))
+		}
+		if p.ShelleyKESAgentCAFile != "" {
+			errs = append(errs, fmt.Errorf(
+				"%s needs TLS, so %s does not take it",
+				field("shelleyKesAgentCaFile"),
 				field("shelleyKesAgentPlaintext"),
 			))
 		}
@@ -776,6 +787,8 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 		))
 	}
 
+	errs = append(errs, c.PluginStore.validate()...)
+
 	if c.LedgerUtxoCheckpointEpochs < 0 {
 		errs = append(errs, errors.New(
 			"ledgerUtxoCheckpointEpochs must not be negative",
@@ -1037,6 +1050,13 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 		errs = append(errs, errors.New(
 			"tlsCertFilePath and tlsKeyFilePath must both be set to enable TLS "+
 				"(only one is set)",
+		))
+	}
+	// Bark's own key pair overrides the shared one only as a pair.
+	if (c.BarkTlsCertFilePath == "") != (c.BarkTlsKeyFilePath == "") {
+		errs = append(errs, errors.New(
+			"barkTlsCertFilePath and barkTlsKeyFilePath must both be set to "+
+				"give Bark its own TLS key pair (only one is set)",
 		))
 	}
 
@@ -1661,7 +1681,8 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 	// (see checkDirWritable) for a subsystem they never start.
 	if serving &&
 		(c.DatabaseLifecycle.SnapshotEnabled || c.BarkPort > 0) &&
-		c.DatabaseLifecycle.SnapshotDir != "" {
+		c.DatabaseLifecycle.SnapshotDir != "" &&
+		!c.snapshotDirWaitsForSwapRecovery() {
 		if err := checkDirWritable(c.DatabaseLifecycle.SnapshotDir); err != nil {
 			errs = append(errs, fmt.Errorf(
 				"databaseLifecycle.snapshotDir %q is not usable: %w (if "+
@@ -1701,7 +1722,8 @@ func (c *Config) validate(effectiveMode RunMode, minBindable uint) error {
 			errs = append(errs, errors.New(
 				"invalid databaseLifecycle.snapshotCloudDestination: must be a URI like s3://bucket/prefix or gcs://bucket/prefix",
 			))
-		} else if !snapshotCloudSchemeSupported(u.Scheme) && u.Scheme != c.Plugins.Storage.Backup.Provider {
+		} else if !snapshotCloudSchemeSupported(u.Scheme) &&
+			u.Scheme != backupProviderName(c.Plugins.Storage.Backup.Provider) {
 			errs = append(errs, fmt.Errorf(
 				"invalid databaseLifecycle.snapshotCloudDestination: cloud scheme %q is unavailable in this build (configure plugins.storage.backup or build with -tags dingo_extra_plugins for s3/gcs)",
 				u.Scheme,
@@ -1948,6 +1970,22 @@ func resolveFilePath(path string) string {
 	}
 }
 
+// snapshotDirWaitsForSwapRecovery reports whether creating snapshotDir now
+// could recreate a database directory that an interrupted live restore swap
+// removed. The swap leaves the old database at <databasePath>.pre-restore and
+// no databasePath, and recovery rolls back only while databasePath is absent,
+// so a snapshotDir inside it must not be created before recovery runs. The
+// snapshot code creates the directory itself when it takes a snapshot. The
+// suffix is the node package's preRestoreBackupSuffix.
+func (c *Config) snapshotDirWaitsForSwapRecovery() bool {
+	if !pathInside(c.DatabaseLifecycle.SnapshotDir, c.DatabasePath) {
+		return false
+	}
+	backup := resolveFilePath(c.DatabasePath) + ".pre-restore"
+	_, err := os.Lstat(backup)
+	return err == nil
+}
+
 // pathInside reports whether path is dir or lies under it.
 func pathInside(path, dir string) bool {
 	if path == "" || dir == "" {
@@ -2148,4 +2186,37 @@ func (c *Config) validateMithrilSigner() []error {
 		))
 	}
 	return errs
+}
+
+// Validate reports every problem with the plugin store settings.
+func (p PluginStoreConfig) Validate() error {
+	return errors.Join(p.validate()...)
+}
+
+func (p PluginStoreConfig) validate() []error {
+	var errs []error
+	for i, id := range p.Trust.Identities {
+		if id.Issuer == "" || id.Subject == "" {
+			errs = append(errs, fmt.Errorf(
+				"pluginStore.trust.identities[%d] needs both issuer and subject", i,
+			))
+			continue
+		}
+		if _, err := regexp.Compile(id.Subject); err != nil {
+			errs = append(errs, fmt.Errorf(
+				"pluginStore.trust.identities[%d].subject is not a valid pattern: %w",
+				i, err,
+			))
+		}
+	}
+	return errs
+}
+
+// backupProviderName is the name a backup provider registers its URI scheme
+// under: a file:// development provider takes it from the executable's name.
+func backupProviderName(provider string) string {
+	if name, ok := hostplugin.DevProviderName(provider); ok {
+		return name
+	}
+	return provider
 }

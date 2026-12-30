@@ -441,14 +441,14 @@ func (e *Engine) resolveStakeRewardPrecomputeRound(
 		return nil, false, nil
 	}
 
-	activeAccounts, err := rewardActiveAccounts(ctx,
+	activeAccounts, refs, err := rewardActiveAccounts(ctx,
 		ldb, txn, poolInputs, nil,
 	)
 	if err != nil {
 		return nil, false, err
 	}
-	prefilterAccounts, err := RewardPrefilterAccounts(
-		ldb, txn, poolInputs, nil,
+	prefilterAccounts, err := rewardPrefilterAccountsForRefs(
+		ldb, txn, refs,
 		prefilterSlot, params.RequiresRewardPrefilter(), activeAccounts,
 	)
 	if err != nil {
@@ -753,14 +753,14 @@ func (e *Engine) stakeRewardPrecomputeChunk(ctx context.Context,
 		key := string(input.PoolKeyHash)
 		stakeByPool[key] = append(stakeByPool[key], input)
 	}
-	activeAccounts, err := rewardActiveAccounts(ctx,
+	activeAccounts, refs, err := rewardActiveAccounts(ctx,
 		ldb, txn, chunkPools, stakeInputs,
 	)
 	if err != nil {
 		return 0, err
 	}
-	prefilterAccounts, err := RewardPrefilterAccounts(
-		ldb, txn, chunkPools, stakeInputs,
+	prefilterAccounts, err := rewardPrefilterAccountsForRefs(
+		ldb, txn, refs,
 		round.PrefilterSlot, round.Params.RequiresRewardPrefilter(),
 		activeAccounts,
 	)
@@ -912,14 +912,14 @@ func (e *Engine) saveDegenerateZeroLeaderOutputs(
 		return nil
 	}
 	ldb := e.ledgerDB()
-	activeAccounts, err := rewardActiveAccounts(ctx,
+	activeAccounts, refs, err := rewardActiveAccounts(ctx,
 		ldb, txn, producers, nil,
 	)
 	if err != nil {
 		return err
 	}
-	prefilterAccounts, err := RewardPrefilterAccounts(
-		ldb, txn, producers, nil,
+	prefilterAccounts, err := rewardPrefilterAccountsForRefs(
+		ldb, txn, refs,
 		round.PrefilterSlot, round.Params.RequiresRewardPrefilter(),
 		activeAccounts,
 	)

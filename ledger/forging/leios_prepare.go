@@ -15,6 +15,7 @@
 package forging
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -67,7 +68,14 @@ func newLeiosCandidatePreparation(
 func prepareLeiosCandidate(tx MempoolTransaction) preparedLeiosCandidate {
 	result := prepareLeiosCandidateBytes(tx)
 	if result.err == nil {
-		result.tx, result.err = decodeMempoolTx(tx)
+		result.tx = tx.Decoded
+		if result.tx != nil && (result.tx.Type() != int(tx.Type) ||
+			!bytes.Equal(result.tx.Cbor(), tx.Cbor)) {
+			result.tx = nil
+		}
+		if result.tx == nil {
+			result.tx, result.err = decodeMempoolTx(tx)
+		}
 	}
 	return result
 }
@@ -91,7 +99,8 @@ func prepareLeiosCandidateBytes(tx MempoolTransaction) preparedLeiosCandidate {
 
 type leiosPreparationBatch struct {
 	results []preparedLeiosCandidate
-	ready   []chan struct{}
+	ready   []atomic.Bool
+	notify  chan struct{}
 	done    chan struct{}
 	cancel  context.CancelFunc
 }
@@ -118,7 +127,6 @@ func (p *leiosCandidatePreparation) next(
 		p.start(ctx)
 	}
 	batch := p.batch
-	ready := batch.ready[p.position]
 	consume := func() (preparedLeiosCandidate, error) {
 		if err := ctx.Err(); err != nil {
 			p.close()
@@ -130,34 +138,29 @@ func (p *leiosCandidatePreparation) next(
 		p.index++
 		return result, nil
 	}
-	select {
-	case <-ready:
-		return consume()
-	default:
-	}
-	if p.isExpired() {
-		select {
-		case <-ready:
+	for {
+		if batch.ready[p.position].Load() {
 			return consume()
-		default:
 		}
-		p.close()
-		return preparedLeiosCandidate{}, errLeiosPreparationExpired
-	}
-	select {
-	case <-ctx.Done():
-		p.close()
-		return preparedLeiosCandidate{}, ctx.Err()
-	case <-ready:
-		return consume()
-	case <-batch.done:
+		if p.isExpired() {
+			if batch.ready[p.position].Load() {
+				return consume()
+			}
+			p.close()
+			return preparedLeiosCandidate{}, errLeiosPreparationExpired
+		}
 		select {
-		case <-ready:
-			return consume()
-		default:
+		case <-ctx.Done():
+			p.close()
+			return preparedLeiosCandidate{}, ctx.Err()
+		case <-batch.notify:
+		case <-batch.done:
+			if batch.ready[p.position].Load() {
+				return consume()
+			}
+			p.close()
+			return preparedLeiosCandidate{}, errLeiosPreparationExpired
 		}
-		p.close()
-		return preparedLeiosCandidate{}, errLeiosPreparationExpired
 	}
 }
 
@@ -184,11 +187,9 @@ func (p *leiosCandidatePreparation) start(parent context.Context) {
 		results: make(
 			[]preparedLeiosCandidate,
 			size,
-		), ready: make([]chan struct{}, size),
-		done: make(chan struct{}), cancel: cancel,
-	}
-	for i := range batch.ready {
-		batch.ready[i] = make(chan struct{})
+		), ready: make([]atomic.Bool, size),
+		notify: make(chan struct{}, 1),
+		done:   make(chan struct{}), cancel: cancel,
 	}
 	p.batch = batch
 	txs := p.txs[p.index : p.index+size]
@@ -205,7 +206,12 @@ func (p *leiosCandidatePreparation) start(parent context.Context) {
 				return
 			}
 			batch.results[i] = p.prepare(txs[i])
-			close(batch.ready[i])
+			batch.ready[i].Store(true)
+			// Readiness lives in the atomic flag; one pending wakeup is enough.
+			select {
+			case batch.notify <- struct{}{}:
+			default:
+			}
 		}
 	}
 	count := min(p.workers, size)

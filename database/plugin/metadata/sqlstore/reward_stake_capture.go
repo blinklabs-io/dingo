@@ -1018,7 +1018,18 @@ func (s *Store) saveRewardStakeInputDelta(
 	if err := s.undoRewardStakeInputDeltaFrom(ctx, db, epoch); err != nil {
 		return err
 	}
-	open, err := s.openRewardStakeInputSpansFor(ctx, db, refs)
+	var open map[string]rewardStakeInputSpan
+	if int64(len(refs)) >= prior.rowCount {
+		// The candidates may name every open credential (credential tags are 0
+		// or 1, so both span keys agree). One pass over the
+		// open spans then replaces a keyed seek per credential, which on a
+		// long span history touches pages far apart. The map may hold spans
+		// of credentials that are not candidates; the loop below reads only
+		// candidates.
+		open, err = s.openRewardStakeInputSpans(ctx, db)
+	} else {
+		open, err = s.openRewardStakeInputSpansFor(ctx, db, refs)
+	}
 	if err != nil {
 		return err
 	}

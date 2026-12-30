@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"connectrpc.com/connect"
@@ -67,15 +68,24 @@ type Bark struct {
 	// read-locks it (via TryRLock, never blocking) for the duration of one
 	// request. See Acquire's doc comment for the full race this prevents.
 	dbGate sync.RWMutex
+	// paused records that PauseDB holds dbGate and no ResumeDB has released it.
+	paused atomic.Bool
 	// archiveSlots holds one token per in-flight ArchiveService.FetchBlock.
 	archiveSlots chan struct{}
 	// archiveBudget rations the storage lookups FetchBlock performs.
 	archiveBudget *archiveBudget
 	// operatorFingerprints and lifecycleOperatorFingerprints pin the client
-	// certificates the database and lifecycle services accept. An empty set
-	// leaves that service anonymous.
-	operatorFingerprints          map[string]struct{}
-	lifecycleOperatorFingerprints map[string]struct{}
+	// certificates the database and lifecycle services accept, and the
+	// matching *CommonNames sets list the common names they accept from a
+	// CN-only subject; the eventPublish sets do the same for EventService's
+	// Publish and PublishBatch. A service whose two sets are empty stays
+	// anonymous.
+	operatorFingerprints             map[string]struct{}
+	operatorCommonNames              map[string]struct{}
+	lifecycleOperatorFingerprints    map[string]struct{}
+	lifecycleOperatorCommonNames     map[string]struct{}
+	eventPublishOperatorFingerprints map[string]struct{}
+	eventPublishOperatorCommonNames  map[string]struct{}
 }
 
 // lifecycleMutex keeps preflight and publication atomic while allowing Stop
@@ -160,20 +170,34 @@ type BarkConfig struct {
 	// code owns constructing it; nil is valid when no cloud destination
 	// is ever configured.
 	DestinationRegistry *lifecycle.DestinationRegistry
-	TlsCertFilePath     string
-	TlsKeyFilePath      string
+	// TlsCertFilePath, TlsKeyFilePath and TlsClientCAFilePath are read at
+	// Start, which fails if they do not load, and read again on a later
+	// handshake whenever one of them changes on disk: a renewed server
+	// certificate, or a CA bundle that adds an incoming CA beside the
+	// outgoing one, takes effect without a restart. A change that fails to
+	// load is logged and the previous files stay in service.
+	TlsCertFilePath string
+	TlsKeyFilePath  string
 	// TlsClientCAFilePath is a PEM bundle of the CAs that may sign client
-	// certificates. OperatorCertificateFingerprints (database service) and
-	// LifecycleOperatorCertificateFingerprints (lifecycle service) are each
-	// a list of hex SHA-256 of a certificate's DER bytes. A service whose
-	// list is empty serves anonymous callers. A service whose list is set
-	// admits only a certificate the CA verified and the list names, and
-	// then needs the CA and a TLS key pair. Other services never require a
-	// certificate.
-	TlsClientCAFilePath                      string
-	OperatorCertificateFingerprints          []string
-	LifecycleOperatorCertificateFingerprints []string
-	Host                                     string
+	// certificates. OperatorCertificateFingerprints (database service),
+	// LifecycleOperatorCertificateFingerprints (lifecycle service) and
+	// EventPublishOperatorCertificateFingerprints (EventService Publish and
+	// PublishBatch) are each a list of hex SHA-256 of a certificate's DER
+	// bytes. The matching *ClientCommonNames lists name the common names
+	// admitted from a certificate whose subject is that common name alone,
+	// which survive the certificate's renewal. A service whose two lists are
+	// empty serves anonymous callers. A service with either list set admits
+	// only a certificate the CA verified and a list names, and then needs
+	// the CA and a TLS key pair. Other services, and EventService's
+	// subscriptions and schema calls, never require a certificate.
+	TlsClientCAFilePath                         string
+	OperatorCertificateFingerprints             []string
+	OperatorClientCommonNames                   []string
+	LifecycleOperatorCertificateFingerprints    []string
+	LifecycleOperatorClientCommonNames          []string
+	EventPublishOperatorCertificateFingerprints []string
+	EventPublishOperatorClientCommonNames       []string
+	Host                                        string
 	// Port is the TCP port to listen on. 0 selects a free port, which Addr
 	// reports once Start has bound it.
 	Port uint
@@ -288,14 +312,20 @@ func (b *Bark) Acquire() (db *database.Database, release func(), err error) {
 // database access is left paused permanently.
 func (b *Bark) PauseDB() {
 	b.dbGate.Lock()
+	b.paused.Store(true)
 }
 
 // ResumeDB publishes db as what Acquire hands out going forward, then
 // releases the pause PauseDB put in place. Call this only once the
 // replacement database is fully initialized and ready to serve — e.g.
 // from a live Restore/Truncate's reinitializeAPIServers step — so no
-// Acquire caller ever observes a database that's still mid-setup.
+// Acquire caller ever observes a database that's still mid-setup. A nil db
+// leaves Acquire returning ErrDBUnavailable. Without a preceding PauseDB it
+// pauses for the duration of the publish.
 func (b *Bark) ResumeDB(db *database.Database) {
+	if !b.paused.CompareAndSwap(true, false) {
+		b.dbGate.Lock()
+	}
 	b.mu.Lock()
 	b.config.DB = db
 	b.mu.Unlock()
@@ -354,32 +384,43 @@ func NewBark(cfg BarkConfig) (*Bark, error) {
 	if cfg.Host == "" {
 		cfg.Host = "0.0.0.0"
 	}
-	operatorFingerprints, err := normalizeOperatorCertificateFingerprints(
+	dbFPs, dbCNs, err := normalizeOperatorPrincipals(
+		"operator",
 		cfg.OperatorCertificateFingerprints,
+		cfg.OperatorClientCommonNames,
 	)
 	if err != nil {
-		return nil, fmt.Errorf(
-			"bark: invalid operator certificate fingerprint: %w", err,
-		)
+		return nil, err
 	}
-	lifecycleOperatorFingerprints, err := normalizeOperatorCertificateFingerprints(
+	lifecycleFPs, lifecycleCNs, err := normalizeOperatorPrincipals(
+		"lifecycle operator",
 		cfg.LifecycleOperatorCertificateFingerprints,
+		cfg.LifecycleOperatorClientCommonNames,
 	)
 	if err != nil {
-		return nil, fmt.Errorf(
-			"bark: invalid lifecycle operator certificate fingerprint: %w",
-			err,
-		)
+		return nil, err
+	}
+	publishFPs, publishCNs, err := normalizeOperatorPrincipals(
+		"event publish operator",
+		cfg.EventPublishOperatorCertificateFingerprints,
+		cfg.EventPublishOperatorClientCommonNames,
+	)
+	if err != nil {
+		return nil, err
 	}
 	var archiveSlots chan struct{}
 	if cfg.ArchiveMaxConcurrentFetches > 0 {
 		archiveSlots = make(chan struct{}, cfg.ArchiveMaxConcurrentFetches)
 	}
 	return &Bark{
-		config:                        cfg,
-		archiveSlots:                  archiveSlots,
-		operatorFingerprints:          operatorFingerprints,
-		lifecycleOperatorFingerprints: lifecycleOperatorFingerprints,
+		config:                           cfg,
+		archiveSlots:                     archiveSlots,
+		operatorFingerprints:             dbFPs,
+		operatorCommonNames:              dbCNs,
+		lifecycleOperatorFingerprints:    lifecycleFPs,
+		lifecycleOperatorCommonNames:     lifecycleCNs,
+		eventPublishOperatorFingerprints: publishFPs,
+		eventPublishOperatorCommonNames:  publishCNs,
 		archiveBudget: newArchiveBudget(
 			cfg.ArchiveLookupsPerSecond,
 			cfg.ArchiveCallerLookupsPerSecond,
@@ -431,7 +472,9 @@ func (b *Bark) Start(ctx context.Context) error {
 				commonHandlerOptions,
 			),
 			connect.WithHandlerOptions(
-				b.pinnedClientCertOptions(b.operatorFingerprints)...,
+				b.pinnedClientCertOptions(
+					b.operatorFingerprints, b.operatorCommonNames, nil,
+				)...,
 			),
 		)
 		mux.Handle(databasePath, databaseHandler)
@@ -445,7 +488,11 @@ func (b *Bark) Start(ctx context.Context) error {
 				commonHandlerOptions,
 			),
 			connect.WithHandlerOptions(
-				b.pinnedClientCertOptions(b.lifecycleOperatorFingerprints)...,
+				b.pinnedClientCertOptions(
+					b.lifecycleOperatorFingerprints,
+					b.lifecycleOperatorCommonNames,
+					nil,
+				)...,
 			),
 		)
 		mux.Handle(lifecyclePath, lifecycleHandler)
@@ -458,12 +505,21 @@ func (b *Bark) Start(ctx context.Context) error {
 	var eventHub *eventHub
 	if b.config.EventBus != nil {
 		eventHub = newEventHub(b.config)
+		var eventPublishOptions []connect.HandlerOption
+		if b.pinsEventPublish() {
+			eventPublishOptions = b.pinnedClientCertOptions(
+				b.eventPublishOperatorFingerprints,
+				b.eventPublishOperatorCommonNames,
+				eventPublishProcedures,
+			)
+		}
 		eventPath, eventHandler := newEventServiceHTTPHandler(
 			&eventServiceHandler{
 				hub:            eventHub,
 				publishEnabled: b.config.EventPublishEnabled,
 			},
 			commonHandlerOptions,
+			connect.WithHandlerOptions(eventPublishOptions...),
 		)
 		mux.Handle(eventPath, eventHandler)
 		serviceNames = append(serviceNames, eventconnect.EventServiceName)
@@ -586,9 +642,10 @@ func (b *Bark) startServer(server *http.Server) error {
 	serverType := "non-TLS"
 	if useTLS {
 		serverType = "TLS"
-		cert, err := tls.LoadX509KeyPair(
+		keyPair, err := tlsutil.NewKeyPairReloader(
 			b.config.TlsCertFilePath,
 			b.config.TlsKeyFilePath,
+			b.config.Logger,
 		)
 		if err != nil {
 			return fmt.Errorf(
@@ -596,22 +653,14 @@ func (b *Bark) startServer(server *http.Server) error {
 				serverType, err,
 			)
 		}
-		server.TLSConfig = tlsutil.ServerConfig(server.TLSConfig)
-		// Pin the preflight-loaded keypair onto the config so the
-		// serving goroutine's ServeTLS call below (passed "", "" for
-		// certFile/keyFile) reuses it instead of reloading the same
-		// files from disk a second time. Without this, ServeTLS always
-		// reloads regardless of configHasCert whenever it's passed
-		// non-empty cert/key paths, and if that redundant reload failed
-		// (e.g. the files changed or became unreadable between here and
-		// the goroutine running), ServeTLS returns before ever calling
-		// srv.Serve — meaning it returns before Serve's own
-		// `defer l.Close()` is installed, leaking ln and leaving
-		// b.listenerAddr/b.server reporting a listener that is open but
-		// nobody is Accept-ing on.
-		server.TLSConfig.Certificates = []tls.Certificate{cert}
+		material := tlsutil.ReloadableServerTLS{KeyPair: keyPair}
 		if b.config.TlsClientCAFilePath != "" {
-			pool, caErr := loadClientCAPool(b.config.TlsClientCAFilePath)
+			clientCAs, caErr := tlsutil.NewCertPoolReloader(
+				"bark client CA bundle",
+				b.config.TlsClientCAFilePath,
+				loadClientCAPool,
+				b.config.Logger,
+			)
 			if caErr != nil {
 				return fmt.Errorf(
 					"failed to load client CA for bark gRPC %s server: %w",
@@ -620,9 +669,20 @@ func (b *Bark) startServer(server *http.Server) error {
 			}
 			// A certificate is asked for but not required, so ArchiveService
 			// keeps serving anonymous clients on this listener.
-			server.TLSConfig.ClientCAs = pool
-			server.TLSConfig.ClientAuth = tls.VerifyClientCertIfGiven
+			material.ClientCAs = clientCAs
+			material.ClientAuth = tls.VerifyClientCertIfGiven
 		}
+		// The keypair loaded above stays in the config, so the serving
+		// goroutine's ServeTLS call below (passed "", "" for
+		// certFile/keyFile) never loads the files itself. If it did and that
+		// load failed (e.g. the files changed or became unreadable between
+		// here and the goroutine running), ServeTLS would return before ever
+		// calling srv.Serve — meaning before Serve's own `defer l.Close()` is
+		// installed, leaking ln and leaving b.listenerAddr/b.server
+		// reporting a listener that is open but nobody is Accept-ing on.
+		// Later changes to the files are picked up per handshake instead
+		// (see tlsutil.InstallServerTLS).
+		tlsutil.InstallServerTLS(server, material)
 	}
 	ln, err := net.Listen("tcp", server.Addr)
 	if err != nil {

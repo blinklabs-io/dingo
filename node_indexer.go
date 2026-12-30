@@ -369,7 +369,8 @@ func (c *indexerMeshChain) Tip() ochainsync.Tip {
 }
 
 // utxorpcQueryDatabase is the store UTxO RPC queries read: the IndexerDB when
-// present, otherwise the ledger's live UTxO set. The ledger's database holds
+// present, with outputs by reference from the ledger's live UTxO set,
+// otherwise the ledger's live UTxO set alone. The ledger's database holds
 // no UTxO, datum or transaction rows to read.
 func (n *Node) utxorpcQueryDatabase() utxorpc.QueryDatabase {
 	if n.indexerDB == nil {
@@ -401,8 +402,13 @@ func (n *Node) utxorpcQueryDatabase() utxorpc.QueryDatabase {
 			ready,
 		)
 	}
-	return utxorpc.NewIndexerQueryDatabase(
-		n.indexerDB, n.indexerStore, n.apiReadiness(),
+	if n.ledgerState == nil {
+		return utxorpc.NewIndexerQueryDatabase(
+			n.indexerDB, n.indexerStore, n.apiReadiness(),
+		)
+	}
+	return utxorpc.NewAPIQueryDatabase(
+		n.indexerDB, n.indexerStore, n.apiReadiness(), n.ledgerState,
 	)
 }
 

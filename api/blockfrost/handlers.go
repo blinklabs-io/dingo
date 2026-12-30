@@ -356,8 +356,11 @@ func (b *Blockfrost) handleEpochParams(
 	if !ok {
 		return
 	}
-	info, err := b.node.EpochProtocolParams(epoch)
+	info, err := b.node.EpochProtocolParams(r.Context(), epoch)
 	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return
+		}
 		// Log after classifying, not before: an epoch the node does not
 		// hold and a Byron epoch that has no parameters are both expected
 		// answers, and logging them at error level fills the log with
@@ -448,10 +451,14 @@ func (b *Blockfrost) handleNetwork(
 // handleNetworkEras handles GET /api/v0/network/eras.
 func (b *Blockfrost) handleNetworkEras(
 	w http.ResponseWriter,
-	_ *http.Request,
+	r *http.Request,
 ) {
-	eras, err := b.node.NetworkEras()
+	eras, err := b.node.NetworkEras(r.Context())
 	if err != nil {
+		// The client is gone, so there is nobody to answer.
+		if errors.Is(err, context.Canceled) {
+			return
+		}
 		b.logger.Error(
 			"failed to get network eras",
 			"error", err,
@@ -713,8 +720,11 @@ func (b *Blockfrost) handlePoolMetadata(
 	r *http.Request,
 ) {
 	poolID := r.PathValue("pool_id")
-	info, err := b.node.PoolMetadata(poolID)
+	info, err := b.node.PoolMetadata(r.Context(), poolID)
 	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return
+		}
 		if errors.Is(err, ErrInvalidPoolID) {
 			writeError(
 				w,
@@ -1061,19 +1071,7 @@ func (b *Blockfrost) handleAddressTransactions(
 	address := r.PathValue("address")
 	txs, total, err := b.node.AddressTransactions(r.Context(), address, params)
 	if err != nil {
-		if b.writeTipUnavailable(w, err) {
-			return
-		}
-		b.logger.Error(
-			"failed to get address transactions",
-			"address", address,
-			"error", err,
-		)
-		writeNodeQueryError(
-			w,
-			err,
-			"failed to retrieve address transactions",
-		)
+		b.writeAddressQueryError(w, err, address, "address transactions")
 		return
 	}
 
@@ -1113,6 +1111,10 @@ func (b *Blockfrost) handleMetadataTransactions(
 	)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
+			return
+		}
+		if errors.Is(err, ErrMetadataLabelNotFound) {
+			writeComponentNotFound(w)
 			return
 		}
 		b.logger.Error(
@@ -1160,6 +1162,10 @@ func (b *Blockfrost) handleMetadataTransactionsCBOR(
 	)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
+			return
+		}
+		if errors.Is(err, ErrMetadataLabelNotFound) {
+			writeComponentNotFound(w)
 			return
 		}
 		b.logger.Error(

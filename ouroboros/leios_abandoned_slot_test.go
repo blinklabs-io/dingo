@@ -33,8 +33,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const abandonedLeiosFetchError = "leios-fetch request slot awaiting abandoned response"
-
 func newLeiosFetchConversation(
 	t *testing.T,
 	conversation []ouroboros_mock.ConversationEntry,
@@ -171,7 +169,7 @@ func TestLeiosBlockTxsAbandonedSlotFailsOverAndBecomesAvailable(t *testing.T) {
 		deadline,
 	)
 	require.Empty(t, txs)
-	require.EqualError(t, err, abandonedLeiosFetchError)
+	require.ErrorIs(t, err, leiosfetch.ErrRequestSlotAbandoned)
 
 	// Make the poisoned connection the first backfill candidate. Its bounded
 	// abandoned-slot error must cool it down (or retire the connection) and let

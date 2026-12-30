@@ -1740,8 +1740,8 @@ func addressTransactionKeys(
 	var paymentKey []byte
 	var credentialTag uint8
 	var stakingKey []byte
-	if pkh := addr.PaymentKeyHash(); pkh != zeroHash {
-		paymentKey = pkh.Bytes()
+	if models.HasPaymentCredential(addr) {
+		paymentKey = addr.PaymentKeyHash().Bytes()
 	}
 	if skh := addr.StakeKeyHash(); skh != zeroHash {
 		var ok bool

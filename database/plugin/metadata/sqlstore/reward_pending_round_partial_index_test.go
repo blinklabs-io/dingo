@@ -52,7 +52,7 @@ func TestPendingRoundIndexHoldsOnlyUnfoldedCredits(t *testing.T) {
 	require.NoError(t, store.SaveRewardAccountOutputs(outputs, nil))
 	// Fold most of the history, as a withdrawal or a fold of old epochs does.
 	_, err := store.writeDB.Exec(
-		`UPDATE reward_account_output SET folded = (id % 3 <> 0)`,
+		`UPDATE reward_account_output SET folded = (amount % 3 <> 0)`,
 	)
 	require.NoError(t, err)
 
@@ -110,8 +110,10 @@ WHERE name = 'idx_reward_account_output_pending_round'
 			"pending credit rows": {
 				sql: store.pendingRewardCreditRowsSQL(),
 			},
-			"unfolded ids of an epoch": {
-				sql:  store.dialect.Rebind(unfoldedRewardOutputIDsSQL),
+			"next unfolded rows of an epoch": {
+				sql: store.claimUnfoldedRewardCreditsSQL(
+					store.claimRoundFrom(), claimRoundWhere, 0, true,
+				),
 				args: []any{1, 10},
 			},
 			"next unfolded epoch": {

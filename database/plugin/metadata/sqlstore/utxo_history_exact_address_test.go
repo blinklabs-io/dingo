@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/stretchr/testify/require"
 )
@@ -71,19 +72,24 @@ VALUES (?, ?, 0, TRUE)`,
 		}
 		res, err = tx.Exec(`
 INSERT INTO utxo (
-    tx_id, output_idx, payment_key, staking_key, credential_tag,
+    tx_id, output_idx, payment_key_id, staking_key_id, credential_tag,
     payment_script, added_slot, amount, created_slot, created_block_index
 ) VALUES (?, 0, ?, ?, ?, ?, ?, '1000000', ?, 0)`,
-			txID, paymentKey, stakingKey, credentialTag,
+			txID, testutil.CredentialID(t, tx, paymentKey),
+			testutil.CredentialID(t, tx, stakingKey), credentialTag,
 			models.PaymentScriptFromAddress(addr), slot, slot,
 		)
 		require.NoError(t, err)
 		utxoID, err := res.LastInsertId()
 		require.NoError(t, err)
 		_, err = tx.Exec(`
-INSERT INTO utxo_address (utxo_id, address, tx_id, output_idx, slot, block_index)
-VALUES (?, ?, ?, 0, ?, 0)`,
-			utxoID, []byte(addr.String()), txID, slot,
+INSERT INTO address (address) VALUES (?)
+ON CONFLICT (address) DO NOTHING`, []byte(addr.String()))
+		require.NoError(t, err)
+		_, err = tx.Exec(`
+INSERT INTO utxo_address (utxo_id, address_id, tx_id, output_idx, slot, block_index)
+SELECT ?, id, ?, 0, ?, 0 FROM address WHERE address = ?`,
+			utxoID, txID, slot, []byte(addr.String()),
 		)
 		require.NoError(t, err)
 		if i%3 == 0 {

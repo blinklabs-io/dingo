@@ -133,6 +133,8 @@ type deferredHeaderRecoveryState struct {
 	// resolvable is cleared when the peer rolls back: its protocol cursor no
 	// longer sits at point, so applying point must not become its cursor.
 	resolvable bool
+	// refused marks a re-intersection the cooldown turned down.
+	refused bool
 }
 
 // chainsyncAdmissionContext ends when the peer's chainsync client is asked to
@@ -219,19 +221,18 @@ func (o *Ouroboros) scheduleHeaderResyncChoosing(
 		return false
 	}
 	o.futureHeaderResyncMu.Lock()
+	// Deferred, as is every release of this lock: a panic in a chain-sync
+	// callback is recovered by the protocol, and the lock guards all
+	// connections.
+	defer o.futureHeaderResyncMu.Unlock()
 	if o.futureHeaderResyncClosed {
-		o.futureHeaderResyncMu.Unlock()
 		return false
 	}
 	if current := o.futureHeaderResyncs[connId]; current != nil {
-		if current.fired {
-			o.futureHeaderResyncMu.Unlock()
+		if current.fired || !onset.Before(current.onset) {
 			return false
 		}
-		if !onset.Before(current.onset) {
-			o.futureHeaderResyncMu.Unlock()
-			return false
-		}
+		delete(o.futureHeaderResyncs, connId)
 		current.cancel()
 	}
 	scheduled := &scheduledChainsyncResync{onset: onset}
@@ -240,6 +241,8 @@ func (o *Ouroboros) scheduleHeaderResyncChoosing(
 	// function are installed, or that callback can observe no current timer and
 	// strand the connection in the withheld state without a recovery event.
 	armed := make(chan struct{})
+	// Closed on every exit, or a fired timer's goroutine waits forever.
+	defer close(armed)
 	scheduled.cancel = o.chainsyncScheduleAt(onset, func() {
 		go func() {
 			<-armed
@@ -273,23 +276,27 @@ func (o *Ouroboros) scheduleHeaderResyncChoosing(
 		}()
 	})
 	o.futureHeaderResyncs[connId] = scheduled
+	// A marker left without a reason would withhold the connection's headers,
+	// so drop it unless this call finishes arming it.
+	kept := false
+	defer func() {
+		if !kept {
+			delete(o.futureHeaderResyncs, connId)
+			scheduled.cancel()
+		}
+	}()
 	// Connection removal publishes its close event only after removing the
 	// connection from connManager. Re-check that authoritative state while the
 	// timer marker is installed and still protected: the close handler may have
 	// run between the optimistic lookup above and this insertion, when there was
 	// not yet a marker for it to cancel.
 	if o.connManager != nil && o.connManager.GetConnectionById(connId) == nil {
-		scheduled.cancel()
-		delete(o.futureHeaderResyncs, connId)
-		close(armed)
-		o.futureHeaderResyncMu.Unlock()
 		return false
 	}
 	// The timer callback reads the reason only after armed closes, and
 	// cancelPendingIngressPromotionResync reads it under the same lock.
 	scheduled.reason = chooseReason()
-	close(armed)
-	o.futureHeaderResyncMu.Unlock()
+	kept = true
 	return true
 }
 
@@ -299,6 +306,22 @@ func (o *Ouroboros) futureHeaderResyncPending(
 	o.futureHeaderResyncMu.Lock()
 	defer o.futureHeaderResyncMu.Unlock()
 	return o.futureHeaderResyncs[connId] != nil
+}
+
+// headerWithheldForResync reports whether a pending re-intersection withholds
+// an admitted header. Headers received after it was scheduled would advance
+// the peer's cursor across the gap being recovered. A header-validation
+// recovery does not: it may wait for the peer's next block, and the replies
+// already requested are still validated meanwhile (see
+// chainsyncReintersectPreservesReplies), each against its complete ancestry.
+func (o *Ouroboros) headerWithheldForResync(
+	connId ouroboros.ConnectionId,
+) bool {
+	o.futureHeaderResyncMu.Lock()
+	defer o.futureHeaderResyncMu.Unlock()
+	scheduled := o.futureHeaderResyncs[connId]
+	return scheduled != nil &&
+		scheduled.reason != event.ChainsyncResyncReasonHeaderValidationRecovery
 }
 
 // headerResyncDueOrFired reports whether connId has a re-intersection that
@@ -319,11 +342,11 @@ func (o *Ouroboros) cancelFutureHeaderResync(
 	connId ouroboros.ConnectionId,
 ) {
 	o.futureHeaderResyncMu.Lock()
+	defer o.futureHeaderResyncMu.Unlock()
 	if scheduled := o.futureHeaderResyncs[connId]; scheduled != nil {
-		scheduled.cancel()
 		delete(o.futureHeaderResyncs, connId)
+		scheduled.cancel()
 	}
-	o.futureHeaderResyncMu.Unlock()
 }
 
 // cancelPendingIngressPromotionResync drops connId's promotion fallback timer
@@ -339,8 +362,8 @@ func (o *Ouroboros) cancelPendingIngressPromotionResync(
 		scheduled.reason != event.ChainsyncResyncReasonIngressPromotion {
 		return
 	}
-	scheduled.cancel()
 	delete(o.futureHeaderResyncs, connId)
+	scheduled.cancel()
 }
 
 func (o *Ouroboros) markDeferredHeaderRecovery(
@@ -349,6 +372,19 @@ func (o *Ouroboros) markDeferredHeaderRecovery(
 	point ocommon.Point,
 	tip ochainsync.Tip,
 	delivered bool,
+) {
+	o.parkDeferredHeader(connId, baseline, point, tip, delivered, nil)
+}
+
+// parkDeferredHeader is markDeferredHeaderRecovery for a header that may be
+// redelivered from withheld.
+func (o *Ouroboros) parkDeferredHeader(
+	connId ouroboros.ConnectionId,
+	baseline ochainsync.Tip,
+	point ocommon.Point,
+	tip ochainsync.Tip,
+	delivered bool,
+	withheld *withheldHeader,
 ) {
 	if o.ledgerState == nil {
 		return
@@ -390,16 +426,22 @@ func (o *Ouroboros) markDeferredHeaderRecovery(
 	if o.peerTipBelowLocalTip(tip) {
 		o.config.Logger.Debug(
 			"chainsync: withholding deferred header from peer behind the local tip",
-			"component", "ouroboros",
-			"slot", point.Slot,
-			"peer_tip_block_number", tip.BlockNumber,
-			"connection_id", connId.String(),
+			"component",
+			"ouroboros",
+			"slot",
+			point.Slot,
+			"peer_tip_block_number",
+			tip.BlockNumber,
+			"connection_id",
+			connId.String(),
 		)
 		return
 	}
 	// Reaching here means the header is parked, not resolved as an applied
-	// deferral above.
-	o.recordDeferredHeaderParked()
+	// deferral above. A redelivered header was counted when first parked.
+	if withheld == nil || withheld.redeliveries == 0 {
+		o.recordDeferredHeaderParked()
+	}
 	o.deferredHeaderRecoveryMu.Lock()
 	if o.deferredHeaderRecovery == nil {
 		o.deferredHeaderRecovery = make(
@@ -427,7 +469,21 @@ func (o *Ouroboros) markDeferredHeaderRecovery(
 			o.deferredHeaderRecovery[connId] = recovery
 		}
 	}
+	redeliver := false
+	if withheld != nil {
+		withheld.point, withheld.tip = point, tip
+		if o.withheldHeaders == nil {
+			o.withheldHeaders = make(
+				map[ouroboros.ConnectionId]*withheldHeader,
+			)
+		}
+		o.withheldHeaders[connId] = withheld
+		redeliver = withheld.redeliveries < maxWithheldHeaderRedeliveries
+	}
 	o.deferredHeaderRecoveryMu.Unlock()
+	if redeliver {
+		o.armDeferredHeaderRetry(connId)
+	}
 	current := o.ledgerTip().Point
 	if current.Slot != baseline.Point.Slot ||
 		!bytes.Equal(current.Hash, baseline.Point.Hash) {
@@ -440,21 +496,30 @@ func (o *Ouroboros) markDeferredHeaderRecovery(
 		return
 	}
 	retryNow := false
+	refused := false
 	retryAt := time.Now()
 	if idle {
 		o.deferredHeaderRecoveryMu.Lock()
 		retried, seen := o.deferredHeaderIdleRetry[connId]
-		if (!seen || !bytes.Equal(retried, baseline.Point.Hash)) &&
-			o.claimDeferredRecoveryRecycle(connId, retryAt) {
-			if o.deferredHeaderIdleRetry == nil {
-				o.deferredHeaderIdleRetry = make(
-					map[ouroboros.ConnectionId][]byte,
-				)
+		if !seen || !bytes.Equal(retried, baseline.Point.Hash) {
+			if o.claimDeferredRecoveryRecycle(connId, retryAt) {
+				if o.deferredHeaderIdleRetry == nil {
+					o.deferredHeaderIdleRetry = make(
+						map[ouroboros.ConnectionId][]byte,
+					)
+				}
+				o.deferredHeaderIdleRetry[connId] = baseline.Point.Hash
+				retryNow = true
+			} else if state, ok := o.deferredHeaderRecovery[connId]; ok {
+				state.refused = true
+				o.deferredHeaderRecovery[connId] = state
+				refused = true
 			}
-			o.deferredHeaderIdleRetry[connId] = baseline.Point.Hash
-			retryNow = true
 		}
 		o.deferredHeaderRecoveryMu.Unlock()
+	}
+	if refused {
+		o.armDeferredHeaderRetry(connId)
 	}
 	if retryNow &&
 		!o.scheduleHeaderResync(
@@ -495,9 +560,16 @@ func (o *Ouroboros) recoverWithheldHeaderAncestry(
 	now := time.Now()
 	o.deferredHeaderRecoveryMu.Lock()
 	retried, seen := o.withheldAncestryRetry[connId]
-	if (seen && bytes.Equal(retried, tipHash)) ||
-		!o.claimDeferredRecoveryRecycle(connId, now) {
+	if seen && bytes.Equal(retried, tipHash) {
 		o.deferredHeaderRecoveryMu.Unlock()
+		return
+	}
+	if !o.claimDeferredRecoveryRecycle(connId, now) {
+		o.deferredHeaderRecoveryMu.Unlock()
+		o.armHeaderRetry(
+			headerRetryKey{conn: connId, ancestry: true},
+			func() { o.recoverWithheldHeaderAncestry(connId, header) },
+		)
 		return
 	}
 	if o.withheldAncestryRetry == nil {
@@ -552,6 +624,7 @@ func (o *Ouroboros) resolveDeferredHeaderRecovery(
 	o.deferredHeaderRecoveryMu.Lock()
 	delete(o.deferredHeaderRecovery, connId)
 	delete(o.deferredHeaderIdleRetry, connId)
+	delete(o.withheldHeaders, connId)
 	o.deferredHeaderRecoveryMu.Unlock()
 	if o.chainsyncState != nil {
 		o.chainsyncState.AdmitDeferredClientTip(connId, point, tip, !delivered)
@@ -566,6 +639,7 @@ func (o *Ouroboros) invalidateDeferredHeaderResolution(
 		state.resolvable = false
 		o.deferredHeaderRecovery[connId] = state
 	}
+	delete(o.withheldHeaders, connId)
 	o.deferredHeaderRecoveryMu.Unlock()
 }
 
@@ -575,7 +649,9 @@ func (o *Ouroboros) clearDeferredHeaderRecovery(
 	o.deferredHeaderRecoveryMu.Lock()
 	delete(o.deferredHeaderRecovery, connId)
 	delete(o.deferredHeaderIdleRetry, connId)
+	delete(o.withheldHeaders, connId)
 	o.deferredHeaderRecoveryMu.Unlock()
+	o.cancelHeaderRetries(connId)
 }
 
 func (o *Ouroboros) recordAcceptedHeaderTip(
@@ -663,6 +739,7 @@ func (o *Ouroboros) retryDeferredHeadersAfterLedgerAdvance(evt event.Event) {
 			resolved = append(resolved, candidate)
 			delete(o.deferredHeaderRecovery, conn)
 			delete(o.deferredHeaderIdleRetry, conn)
+			delete(o.withheldHeaders, conn)
 			continue
 		}
 		pending = append(pending, candidate)
@@ -697,12 +774,17 @@ func (o *Ouroboros) retryDeferredHeadersAfterLedgerAdvance(evt event.Event) {
 			continue
 		}
 		now := time.Now()
+		refused := true
 		if o.claimDeferredRecoveryRecycle(candidate.conn, now) {
+			refused = false
 			if o.scheduleHeaderResync(
 				candidate.conn,
 				now,
 				event.ChainsyncResyncReasonHeaderValidationRecovery,
 			) {
+				// The re-intersection waits for the peer's next block, so
+				// the header is still redelivered meanwhile.
+				o.armWithheldHeaderRetry(candidate.conn)
 				continue
 			}
 			o.releaseDeferredRecoveryRecycle(candidate.conn, now)
@@ -710,6 +792,7 @@ func (o *Ouroboros) retryDeferredHeadersAfterLedgerAdvance(evt event.Event) {
 		if o.futureHeaderResyncPending(candidate.conn) {
 			continue
 		}
+		candidate.state.refused = refused
 		o.deferredHeaderRecoveryMu.Lock()
 		connectionClosed := o.connManager != nil &&
 			o.connManager.GetConnectionById(candidate.conn) == nil
@@ -719,6 +802,9 @@ func (o *Ouroboros) retryDeferredHeadersAfterLedgerAdvance(evt event.Event) {
 			}
 		}
 		o.deferredHeaderRecoveryMu.Unlock()
+		if !connectionClosed && refused {
+			o.armDeferredHeaderRetry(candidate.conn)
+		}
 	}
 }
 
@@ -735,10 +821,7 @@ func (o *Ouroboros) claimDeferredRecoveryRecycle(
 		return true
 	}
 	key := connId.RemoteAddr.String()
-	cooldown := o.deferredRecoveryCooldown
-	if cooldown <= 0 {
-		cooldown = chainsyncDeferredRecoveryRepeatCooldown
-	}
+	cooldown := o.deferredRecoveryWindow()
 	o.deferredRecoveryRecycleMu.Lock()
 	defer o.deferredRecoveryRecycleMu.Unlock()
 	if at, ok := o.deferredRecoveryRecycleAt[key]; ok &&
@@ -755,6 +838,14 @@ func (o *Ouroboros) claimDeferredRecoveryRecycle(
 	}
 	o.deferredRecoveryRecycleAt[key] = now
 	return true
+}
+
+// deferredRecoveryWindow is the per-address spacing of deferred recoveries.
+func (o *Ouroboros) deferredRecoveryWindow() time.Duration {
+	if o.deferredRecoveryCooldown <= 0 {
+		return chainsyncDeferredRecoveryRepeatCooldown
+	}
+	return o.deferredRecoveryCooldown
 }
 
 // deferredRecoveryCooldownFor returns the recovery window for a network with
@@ -798,13 +889,18 @@ func (o *Ouroboros) stopFutureHeaderResyncs() {
 	if o.futureHeaderResyncCancel != nil {
 		o.futureHeaderResyncCancel()
 	}
+	o.closeFutureHeaderResyncs()
+	o.stopHeaderRetries()
+}
+
+func (o *Ouroboros) closeFutureHeaderResyncs() {
 	o.futureHeaderResyncMu.Lock()
+	defer o.futureHeaderResyncMu.Unlock()
 	o.futureHeaderResyncClosed = true
 	for connId, scheduled := range o.futureHeaderResyncs {
-		scheduled.cancel()
 		delete(o.futureHeaderResyncs, connId)
+		scheduled.cancel()
 	}
-	o.futureHeaderResyncMu.Unlock()
 }
 
 func effectiveChainsyncBlockTimeout(timeout time.Duration) time.Duration {
@@ -845,14 +941,15 @@ func (o *Ouroboros) chainsyncConnectionConfigOption(
 			opts = slices.Concat(o.chainsyncClientConnOpts(), opts)
 		}
 		ouroboros.WithChainSyncConfig(
-			ochainsync.NewConfig(opts...),
+			chainsyncConfig(opts...),
 		)(c)
 	}
 }
 
 // waitForLedger selects the local-client wrapper. Both local clients and peers
-// wait for ledger application before a roll-forward is served; the wrappers
-// differ only in whether trusted local activity is tracked.
+// wait for ledger application before a roll-forward is served, apart from the
+// tentative header a node-to-node peer is sent early; the wrappers differ only
+// in whether trusted local activity is tracked.
 func (o *Ouroboros) chainsyncServerConnOpts(
 	ctx context.Context,
 	limiter *chainsyncFindIntersectRateLimiter,
@@ -937,6 +1034,9 @@ func (o *Ouroboros) chainsyncClientIntersectFound(
 	point ocommon.Point,
 	_ ochainsync.Tip,
 ) error {
+	lock := o.chainsyncCallbackLock(ctx.ConnectionId)
+	lock.RLock()
+	defer lock.RUnlock()
 	o.chainsyncReintersectMu.Lock()
 	run := o.chainsyncReintersecting[ctx.ConnectionId]
 	reintersecting := run != nil && run.client == ctx.Client && !run.settled
@@ -987,6 +1087,9 @@ func (o *Ouroboros) chainsyncClientIntersectFound(
 func (o *Ouroboros) chainsyncClientAwaitReply(
 	ctx ochainsync.CallbackContext,
 ) error {
+	lock := o.chainsyncCallbackLock(ctx.ConnectionId)
+	lock.RLock()
+	defer lock.RUnlock()
 	if o.chainsyncState == nil {
 		return nil
 	}
@@ -1566,14 +1669,13 @@ func (o *Ouroboros) chainsyncServerRequestNextTrustedLocal(
 // client.
 //
 // With waitForLedger set a roll-forward is held
-// until the ledger has applied the block. A local client follows chainsync to
+// until the ledger has applied the block, except that a node-to-node peer is
+// sent the tentative header early (see chainsync_pipelining.go). A local client follows chainsync to
 // read ledger state at the points it receives, and cardano-node serves its
 // local clients only blocks on its selected chain, which it adopts after
 // validating them against the ledger, so every point it delivers can be
 // acquired by LocalStateQuery. Serving a block the ledger has not reached yet
 // makes Acquire of that point fail with AcquireFailurePointNotOnChain.
-// Node-to-node peers use the same gate because they must only receive blocks
-// on the validated selected chain.
 func (o *Ouroboros) chainsyncServerRequestNext(
 	ctx ochainsync.CallbackContext,
 	waitForLedger bool,
@@ -1649,7 +1751,8 @@ func (o *Ouroboros) chainsyncServerRequestNext(
 	// rather than waited for here: the client's CanAwait timeout is 10s and
 	// the ledger can lag longer than that.
 	var pending *chain.ChainIteratorResult
-	if waitForLedger && o.chainsyncServerAheadOfLedger(next) {
+	if waitForLedger && o.chainsyncServerAheadOfLedger(next) &&
+		!o.chainsyncServerMayPipeline(ctx, next) {
 		pending = next
 		next = nil
 	}
@@ -1657,6 +1760,7 @@ func (o *Ouroboros) chainsyncServerRequestNext(
 		tip = o.refreshTip(next)
 		var sendSpan trace.Span
 		if next.Rollback {
+			o.settleTentative()
 			sendSpan = startChainsyncSend(
 				o.tracingContext(), ctx, next.Point, nil, tip, false,
 			)
@@ -1751,7 +1855,8 @@ func (o *Ouroboros) chainsyncServerAwaitNext(
 		}
 	}
 	if nextErr == nil && next != nil && waitForLedger &&
-		o.chainsyncServerAheadOfLedger(next) {
+		o.chainsyncServerAheadOfLedger(next) &&
+		!o.chainsyncServerMayPipeline(ctx, next) {
 		waitCtx, cancel := context.WithCancel(context.Background())
 		applied := make(chan error, 1)
 		go func() {
@@ -1772,7 +1877,8 @@ func (o *Ouroboros) chainsyncServerAwaitNext(
 					o.chainsyncServerServeAwaited(ctx, conn, next, nextErr)
 					return
 				}
-				if !o.chainsyncServerAheadOfLedger(next) {
+				if !o.chainsyncServerAheadOfLedger(next) ||
+					o.chainsyncServerMayPipeline(ctx, next) {
 					cancel()
 					o.chainsyncServerServeAwaited(ctx, conn, next, nextErr)
 					return
@@ -1950,6 +2056,7 @@ func (o *Ouroboros) chainsyncServerServeAwaited(
 	}
 	tip := o.refreshTip(next)
 	if next.Rollback {
+		o.settleTentative()
 		sendSpan := startChainsyncSend(
 			o.tracingContext(), ctx, next.Point, nil, tip, true,
 		)
@@ -2061,6 +2168,9 @@ func (o *Ouroboros) chainsyncClientRollBackward(
 	point ocommon.Point,
 	tip ochainsync.Tip,
 ) (err error) {
+	lock := o.chainsyncCallbackLock(ctx.ConnectionId)
+	lock.RLock()
+	defer lock.RUnlock()
 	if o.chainsyncCursorCondemned(ctx) {
 		return nil
 	}
@@ -2181,13 +2291,7 @@ func (o *Ouroboros) clearObserverHeaderGapAtRollback(
 		!o.chainsyncState.ClearClientObserverHeaderGap(connId, session) {
 		return
 	}
-	o.futureHeaderResyncMu.Lock()
-	if scheduled := o.futureHeaderResyncs[connId]; scheduled != nil &&
-		!scheduled.fired && scheduled.reason == event.ChainsyncResyncReasonIngressPromotion {
-		scheduled.cancel()
-		delete(o.futureHeaderResyncs, connId)
-	}
-	o.futureHeaderResyncMu.Unlock()
+	o.cancelPendingIngressPromotionResync(connId)
 }
 
 // clearObserverHeaderGapAtAppliedExtension clears connId's observer gap when
@@ -2254,7 +2358,8 @@ func (o *Ouroboros) chainsyncCursorFarBehindLocalTip(
 	if o.chainLedger == nil {
 		return false
 	}
-	if hasBestPeer := o.config.ChainsyncHasBestPeer; hasBestPeer != nil && hasBestPeer() {
+	if hasBestPeer := o.config.ChainsyncHasBestPeer; hasBestPeer != nil &&
+		hasBestPeer() {
 		return false
 	}
 	tipBlock, k := o.chainsyncLocalTipBlock()
@@ -2436,6 +2541,25 @@ func (o *Ouroboros) chainsyncClientRollForwardAt(
 	blockData any,
 	tip ochainsync.Tip,
 	arrivalTime time.Time,
+) error {
+	lock := o.chainsyncCallbackLock(ctx.ConnectionId)
+	lock.RLock()
+	defer lock.RUnlock()
+	return o.chainsyncClientRollForwardLocked(
+		ctx, blockType, blockData, tip, arrivalTime, nil,
+	)
+}
+
+// chainsyncClientRollForwardLocked admits one roll-forward header. The caller
+// holds the connection's callback lock. redelivery is the parked header being
+// admitted again, and nil for a header the peer has just sent.
+func (o *Ouroboros) chainsyncClientRollForwardLocked(
+	ctx ochainsync.CallbackContext,
+	blockType uint,
+	blockData any,
+	tip ochainsync.Tip,
+	arrivalTime time.Time,
+	redelivery *withheldHeader,
 ) (err error) {
 	switch v := blockData.(type) {
 	case gledger.BlockHeader:
@@ -2525,7 +2649,8 @@ func (o *Ouroboros) chainsyncClientRollForwardAt(
 		// A header whose slot the ledger cannot place yet may still turn out to
 		// exceed the permitted skew once admission or the observer horizon wait
 		// learns its onset, so it is recorded only after one of them clears it.
-		recordPending := true
+		// A redelivered header was recorded when the peer sent it.
+		recordPending := redelivery == nil
 		recordHeader := func() {
 			if !recordPending {
 				return
@@ -2597,7 +2722,7 @@ func (o *Ouroboros) chainsyncClientRollForwardAt(
 		// verification resumes the leak when the callback returns.
 		patienceGrant := false
 		patienceResume := false
-		if o.chainsyncState != nil {
+		if o.chainsyncState != nil && redelivery == nil {
 			o.chainsyncState.PatienceMessageArrived(
 				ctx.ConnectionId,
 				arrivalTime,
@@ -2856,6 +2981,15 @@ func (o *Ouroboros) chainsyncClientRollForwardAt(
 		withheldAncestry := false
 		deferredVerification := false
 		transientVerification := false
+		withheld := redelivery
+		if withheld == nil {
+			withheld = &withheldHeader{
+				ctx:       ctx,
+				blockType: blockType,
+				header:    v,
+				arrival:   arrivalTime,
+			}
+		}
 		shouldVerifyHeader := o.ledgerState != nil &&
 			o.ledgerState.ShouldVerifyChainSelectionHeaderCrypto(point)
 		deliveryVerified := !shouldVerifyHeader
@@ -3043,12 +3177,13 @@ func (o *Ouroboros) chainsyncClientRollForwardAt(
 			if !extendsLocalChain || transientVerification {
 				// Do not advance peer cursors, dedup state, or publish to
 				// selector/ledger until this header passes strict verification.
-				o.markDeferredHeaderRecovery(
+				o.parkDeferredHeader(
 					ctx.ConnectionId,
 					verificationTipBaseline,
 					point,
 					tip,
 					false,
+					withheld,
 				)
 				o.updateChainsyncMetrics(ctx.ConnectionId, tip)
 				return nil
@@ -3126,7 +3261,7 @@ func (o *Ouroboros) chainsyncClientRollForwardAt(
 			case chainselection.PeerTipUpdateRejected:
 				return errChainsyncCandidateRejected
 			case chainselection.PeerTipUpdateDeferred:
-				o.markDeferredHeaderRecovery(ctx.ConnectionId, verificationTipBaseline, point, tip, false)
+				o.parkDeferredHeader(ctx.ConnectionId, verificationTipBaseline, point, tip, false, withheld)
 				o.updateChainsyncMetrics(ctx.ConnectionId, tip)
 				return nil
 			default:
@@ -3516,7 +3651,8 @@ func (o *Ouroboros) recordHeldChainsyncTip(
 }
 
 // maxDeferredVerificationWaits bounds how many ledger settle signals one
-// roll-forward waits out before its deferral is parked for recovery.
+// roll-forward waits out before a deferral that those signals do not resolve
+// is parked for recovery.
 const maxDeferredVerificationWaits = 4
 
 // verifyHeaderAwaitingLedger verifies header for chain selection. A deferred
@@ -3531,8 +3667,12 @@ const maxDeferredVerificationWaits = 4
 // its verification context. Other local-extension deferrals are returned at
 // once: missing epoch data may need its own block applied to settle. wait bounds
 // every wait of one roll-forward to catchUpBandWaitTimeout, which stays under
-// the protocol state timers, and to maxDeferredVerificationWaits, and ends at
-// connection close. A header beyond the forecast horizon has its own
+// the protocol state timers, and ends at connection close. Waits for a deferral
+// that is not transient are also bounded to maxDeferredVerificationWaits. A
+// transient deferral does not use that budget: the ledger publishes every few
+// milliseconds while it catches up, so any number of checks in a row can
+// overlap a publication, and parking the header for it would discard the
+// headers queued before it. A header beyond the forecast horizon has its own
 // admission wait and is returned immediately. When a bound is reached the
 // last result is returned unchanged. baseline receives the applied tip
 // observed before the last attempt.
@@ -3561,12 +3701,16 @@ func (o *Ouroboros) verifyHeaderAwaitingLedger(
 		if err == nil || settled == nil ||
 			!ledger.IsHeaderVerificationDeferred(err) ||
 			errors.Is(err, ledger.ErrHeaderAncestryUnavailable) ||
-			errors.Is(err, ledger.ErrHeaderBeyondForecastHorizon) ||
-			wait.waits >= maxDeferredVerificationWaits ||
-			(!ledger.IsHeaderVerificationContextTransient(err) &&
-				(o.deferredHeaderExtendsLocalChain(ctx.ConnectionId, header) ||
-					o.chainsyncLedgerIdleAt(*baseline))) {
+			errors.Is(err, ledger.ErrHeaderBeyondForecastHorizon) {
 			return generation, err
+		}
+		if !ledger.IsHeaderVerificationContextTransient(err) {
+			if wait.waits >= maxDeferredVerificationWaits ||
+				o.deferredHeaderExtendsLocalChain(ctx.ConnectionId, header) ||
+				o.chainsyncLedgerIdleAt(*baseline) {
+				return generation, err
+			}
+			wait.waits++
 		}
 		region := rtrace.StartRegion(
 			context.Background(), tracing.RegionChainsyncHeaderSettleWait,
@@ -3598,7 +3742,7 @@ func (o *Ouroboros) chainsyncLedgerIdleAt(applied ochainsync.Tip) bool {
 
 // deferredVerificationWait is the bounded context shared by every wait of one
 // roll-forward, created on the first wait so a header that verifies pays
-// nothing.
+// nothing. waits counts the waits for deferrals that are not transient.
 type deferredVerificationWait struct {
 	ctx    context.Context
 	cancel func()
@@ -3627,7 +3771,6 @@ func (w *deferredVerificationWait) await(
 			cancelAdmission()
 		}
 	}
-	w.waits++
 	select {
 	case <-settled:
 		return true
@@ -3754,8 +3897,10 @@ func (o *Ouroboros) dropPromotedObserverHeader(
 	}
 	o.config.Logger.Debug(
 		"chainsync: observer header dropped, connection promoted while it waited",
-		"component", "ouroboros",
-		"connection_id", ctx.ConnectionId.String(),
+		"component",
+		"ouroboros",
+		"connection_id",
+		ctx.ConnectionId.String(),
 	)
 	o.updateChainsyncMetrics(ctx.ConnectionId, tip)
 	return nil
@@ -3860,7 +4005,7 @@ func (o *Ouroboros) admitChainsyncHeader(
 		// protocol terminates the peer connection.
 		return false, nil
 	}
-	if o.futureHeaderResyncPending(ctx.ConnectionId) {
+	if o.headerWithheldForResync(ctx.ConnectionId) {
 		o.config.Logger.Debug(
 			"chainsync: header withheld pending future-header re-intersection",
 			"component", "ouroboros",
@@ -4260,7 +4405,9 @@ func (o *Ouroboros) settleReintersectedCursor(
 	// that defers again at the same tip is not recycled in a loop.
 	o.deferredHeaderRecoveryMu.Lock()
 	delete(o.deferredHeaderRecovery, connId)
+	delete(o.withheldHeaders, connId)
 	o.deferredHeaderRecoveryMu.Unlock()
+	o.cancelHeaderRetries(connId)
 	o.forgetAcceptedHeaderTip(connId)
 }
 
@@ -4297,8 +4444,8 @@ func (o *Ouroboros) chainsyncCursorEpoch(
 // defaultChainsyncReintersectTimeout bounds an in-place re-intersect. A client
 // parked at the peer's tip drains only when the next block arrives, so the
 // bound must stay well below the MustReply timer the protocol enforces. On a
-// connection the peer dialed, or for a recovery that keeps the connection's
-// replies, it bounds only building the intersect points; see
+// connection the peer dialed, or for a header recovery, it bounds only
+// building the intersect points; see
 // reintersectWithWatchdog.
 const defaultChainsyncReintersectTimeout = 5 * time.Second
 
@@ -4426,10 +4573,17 @@ func (o *Ouroboros) SubscribeChainsyncResync(ctx context.Context) {
 					// AwaitReply. Keep the ordered stream that already continues
 					// from the authoritative rollback point instead.
 					if o.chainsyncState != nil &&
-						o.chainsyncState.ClientProtocolChainContains(connId, e.Point) {
+						o.chainsyncState.ClientProtocolChainContains(
+							connId,
+							e.Point,
+						) {
 						continue
 					}
-					if o.localRollbackReintersectsInbound(ctx, connId, e.Reason) {
+					if o.localRollbackReintersectsInbound(
+						ctx,
+						connId,
+						e.Reason,
+					) {
 						continue
 					}
 					if o.chainsyncState != nil {
@@ -4604,6 +4758,17 @@ type chainsyncReintersectRun struct {
 	// request window drains. Cursor-gap and rollback recoveries leave this
 	// false because their old replies no longer describe a usable cursor.
 	preserveReplies bool
+	// awaitsPeer leaves the drain of an outbound connection to the
+	// protocol's own timers: the recovery comes from a healthy peer, which
+	// may have nothing new to send for longer than the watchdog.
+	awaitsPeer bool
+}
+
+// chainsyncReintersectAwaitsPeer reports whether a re-intersect for reason
+// must not be timed out while it waits for the peer's next block.
+func chainsyncReintersectAwaitsPeer(reason string) bool {
+	return chainsyncReintersectPreservesReplies(reason) ||
+		reason == event.ChainsyncResyncReasonWithheldCandidateAncestry
 }
 
 func chainsyncReintersectPreservesReplies(reason string) bool {
@@ -4646,6 +4811,8 @@ func (o *Ouroboros) startChainsyncReintersect(
 		prev.absorbed = true
 		prev.preserveReplies = prev.preserveReplies &&
 			chainsyncReintersectPreservesReplies(reason)
+		prev.awaitsPeer = prev.awaitsPeer &&
+			chainsyncReintersectAwaitsPeer(reason)
 		o.chainsyncReintersectMu.Unlock()
 		o.config.Logger.Debug(
 			"chainsync re-intersect already running",
@@ -4657,6 +4824,7 @@ func (o *Ouroboros) startChainsyncReintersect(
 	run := &chainsyncReintersectRun{
 		client:          client,
 		preserveReplies: chainsyncReintersectPreservesReplies(reason),
+		awaitsPeer:      chainsyncReintersectAwaitsPeer(reason),
 	}
 	o.chainsyncReintersecting[connId] = run
 	o.chainsyncReintersectMu.Unlock()
@@ -4688,8 +4856,10 @@ func (o *Ouroboros) reintersectChainsyncClient(
 	for err == nil && o.takeChainsyncReintersectAgain(connId, client) {
 		o.config.Logger.Debug(
 			"chainsync re-intersect absorbed a resync, re-intersecting with fresh points",
-			"connection_id", connId.String(),
-			"reason", reason,
+			"connection_id",
+			connId.String(),
+			"reason",
+			reason,
 		)
 		point, err = o.reintersectWithWatchdog(ctx, connId, client)
 	}
@@ -4752,8 +4922,8 @@ func (o *Ouroboros) takeChainsyncReintersectAgain(
 // Reintersect on client, returning its intersection point. Building the points
 // is bounded by chainsyncReintersectTimeout, since the ledger read behind them
 // can block. Reintersect is bounded by it too, unless the peer dialed the
-// connection or the run still keeps the replies it drains (see
-// chainsyncReintersectPreservesReplies).
+// connection or the run still awaits the peer (see
+// chainsyncReintersectAwaitsPeer).
 //
 // Reintersect first drains every request already sent, and a client parked
 // at the peer's tip drains only when the peer sends its next block, which can
@@ -4762,14 +4932,13 @@ func (o *Ouroboros) takeChainsyncReintersectAgain(
 // inbound re-intersect is left to the chainsync protocol's own state timers:
 // MustReply bounds a peer that never sends the block, and the intersect
 // timeout bounds its answer to FindIntersect. Either expiring closes the
-// connection. A run that keeps its replies is a local verification-context
-// recovery, not a peer fault, and the block it waits for is validated, so an
-// outbound connection is left to the same timers rather than closed for a
-// block gap longer than the watchdog. The watchdog re-arms while the run keeps
-// its replies and waits on the peer: a resync absorbed meanwhile that drops
-// them restores the bound, and once the peer has answered FindIntersect the
-// local handoff of the new cursor gets one more period. On a watchdog expiry the abandoned call returns once the caller closes the
-// connection.
+// connection. A header recovery is not a peer fault, so an outbound
+// connection is left to the same timers rather than closed for a block gap
+// longer than the watchdog. The watchdog re-arms while the run awaits the
+// peer: a resync absorbed meanwhile for another reason restores the bound,
+// and once the peer has answered FindIntersect the local handoff of the new
+// cursor gets one more period. On a watchdog expiry the abandoned call returns
+// once the caller closes the connection.
 func (o *Ouroboros) reintersectWithWatchdog(
 	ctx context.Context,
 	connId ouroboros.ConnectionId,
@@ -4800,7 +4969,7 @@ func (o *Ouroboros) reintersectWithWatchdog(
 		done <- result{point: point, err: err}
 	}()
 	watchdog := opCtx.Done()
-	// recheck re-arms the watchdog while the run keeps its replies.
+	// recheck re-arms the watchdog while the run awaits the peer.
 	var recheck <-chan time.Time
 	handoffArmed := false
 	for {
@@ -4823,11 +4992,11 @@ func (o *Ouroboros) reintersectWithWatchdog(
 				recheck = nil
 				continue
 			}
-			keeps, settled := o.chainsyncReintersectKeepsReplies(
+			waits, settled := o.chainsyncReintersectAwaitingPeer(
 				connId,
 				client,
 			)
-			if keeps && (!settled || !handoffArmed) {
+			if waits && (!settled || !handoffArmed) {
 				handoffArmed = settled
 				recheck = time.After(o.chainsyncReintersectTimeout)
 				continue
@@ -4838,21 +5007,21 @@ func (o *Ouroboros) reintersectWithWatchdog(
 	}
 }
 
-// chainsyncReintersectKeepsReplies reports whether connId's running
-// re-intersect of client still keeps the replies it drains, and whether the
-// run has settled at the peer's intersection. A resync absorbed by the run
-// clears keeps unless its reason keeps the replies too.
-func (o *Ouroboros) chainsyncReintersectKeepsReplies(
+// chainsyncReintersectAwaitingPeer reports whether connId's running
+// re-intersect of client still awaits the peer without a bound, and whether
+// the run has settled at the peer's intersection. A resync absorbed by the run
+// clears waits unless its reason awaits the peer too.
+func (o *Ouroboros) chainsyncReintersectAwaitingPeer(
 	connId ouroboros.ConnectionId,
 	client *ochainsync.Client,
-) (keeps, settled bool) {
+) (waits, settled bool) {
 	o.chainsyncReintersectMu.Lock()
 	defer o.chainsyncReintersectMu.Unlock()
 	run := o.chainsyncReintersecting[connId]
 	if run == nil || run.client != client {
 		return false, false
 	}
-	return run.preserveReplies, run.settled
+	return run.awaitsPeer, run.settled
 }
 
 // chainsyncReintersectBoundsDrain reports whether the watchdog bounds connId's
@@ -5086,6 +5255,9 @@ func (o *Ouroboros) chainsyncClientRollForwardRaw(
 			"decode chain-sync header (block type %d): decoded nil header with no error",
 			blockType,
 		)
+	}
+	if blockType == gledger.BlockTypeDijkstra {
+		o.startLeiosForDijkstraPeer(ctx.ConnectionId)
 	}
 	return o.chainsyncClientRollForwardAt(
 		ctx,

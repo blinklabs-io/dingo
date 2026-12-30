@@ -148,6 +148,9 @@ func (t *transport) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	t.handler.ServeHTTP(w, r)
 }
 
+// serve routes a request as official Ogmios does: an HTTP method a path does
+// not serve gets 406 rather than 405, and an unknown path gets 404, both with
+// an empty body and no Allow header.
 func (t *transport) serve(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/health" && t.health != nil {
 		switch r.Method {
@@ -156,13 +159,12 @@ func (t *transport) serve(w http.ResponseWriter, r *http.Request) {
 		case http.MethodOptions:
 			w.WriteHeader(http.StatusOK)
 		default:
-			w.Header().Set("Allow", "GET, OPTIONS")
-			w.WriteHeader(http.StatusMethodNotAllowed)
+			w.WriteHeader(http.StatusNotAcceptable)
 		}
 		return
 	}
 	if r.URL.Path != "/" {
-		http.NotFound(w, r)
+		w.WriteHeader(http.StatusNotFound)
 		return
 	}
 	switch r.Method {
@@ -173,8 +175,7 @@ func (t *transport) serve(w http.ResponseWriter, r *http.Request) {
 	case http.MethodOptions:
 		w.WriteHeader(http.StatusOK)
 	default:
-		w.Header().Set("Allow", "GET, POST, OPTIONS")
-		w.WriteHeader(http.StatusMethodNotAllowed)
+		w.WriteHeader(http.StatusNotAcceptable)
 	}
 }
 
@@ -198,7 +199,7 @@ func (t *transport) serveHTTPRPC(w http.ResponseWriter, r *http.Request) {
 	}
 	defer t.health.sessionStarted()()
 	t.health.messageReceived()
-	s := t.newSession().forHTTP()
+	s := t.newSession()
 	s.unrouted = t.health.messageUnrouted
 	if s.release != nil {
 		defer s.release()

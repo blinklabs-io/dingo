@@ -453,12 +453,12 @@ type SignedEntityType struct {
 }
 
 const (
-	signedEntityTypeMithrilStakeDistribution  = "MithrilStakeDistribution"
-	signedEntityTypeCardanoStakeDistribution  = "CardanoStakeDistribution"
+	signedEntityTypeMithrilStakeDistribution  = SignedEntityKindMithrilStakeDistribution
+	signedEntityTypeCardanoStakeDistribution  = SignedEntityKindCardanoStakeDistribution
 	signedEntityTypeCardanoImmutableFilesFull = "CardanoImmutableFilesFull"
-	signedEntityTypeCardanoTransactions       = "CardanoTransactions"
+	signedEntityTypeCardanoTransactions       = SignedEntityKindCardanoTransactions
 	signedEntityTypeCardanoBlocksTransactions = "CardanoBlocksTransactions"
-	signedEntityTypeCardanoDatabase           = "CardanoDatabase"
+	signedEntityTypeCardanoDatabase           = SignedEntityKindCardanoDatabase
 )
 
 // UnmarshalJSON implements json.Unmarshaler for SignedEntityType.

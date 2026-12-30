@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
@@ -36,11 +37,42 @@ import (
 // it, journaled at the boundary's slot.
 const pendingRatificationSyncKey = database.PendingRatificationSyncKey
 
+const (
+	// ratificationRetryInitial is the wait after the first failed write of a
+	// decided ratification. Readers of the boundary's marks wait through it,
+	// so it is short.
+	ratificationRetryInitial = time.Second
+
+	// ratificationRetryMax caps the wait, which doubles with each failure, so
+	// that a write that keeps failing is still tried once a minute.
+	ratificationRetryMax = time.Minute
+)
+
+// errRollbackInFlight is a try that wrote nothing because a rollback is
+// running, which may delete the record.
+var errRollbackInFlight = errors.New("a rollback is in flight")
+
 type pendingRatificationRecord = epochengine.PendingRatificationRecord
 
 // DeferredBoundarySnapshot is a boundary's mark snapshot prepared on a read
 // transaction pinned at the boundary's commit, written through another.
 type DeferredBoundarySnapshot = epochengine.DeferredBoundarySnapshot
+
+// retryTimers makes the timers of a ratification write's retry wait.
+type retryTimers interface {
+	// NewTimer returns a channel that receives once after d, and a function
+	// that stops the timer. It must be safe for concurrent use and must not
+	// block.
+	NewTimer(d time.Duration) (<-chan time.Time, func())
+}
+
+// systemRetryTimers is the retryTimers a ledger uses unless given another.
+type systemRetryTimers struct{}
+
+func (systemRetryTimers) NewTimer(d time.Duration) (<-chan time.Time, func()) {
+	timer := time.NewTimer(d)
+	return timer.C, func() { timer.Stop() }
+}
 
 // ratificationJob builds one boundary's deferred mark snapshot and decides its
 // RATIFY on a read transaction pinned at that boundary's commit.
@@ -56,6 +88,9 @@ type ratificationJob struct {
 	// rolled back.
 	settled     chan struct{}
 	settledOnce sync.Once
+	// retrying is set once a loop has taken on trying the job's failed write
+	// again. ratificationMu guards it.
+	retrying bool
 }
 
 func (j *ratificationJob) settle() {
@@ -198,11 +233,109 @@ func (ls *LedgerState) runRatificationJob(ctx context.Context,
 }
 
 // applyRatificationJob writes a decided job's marks in its own transaction
-// unless the next boundary or a rollback already consumed the record.
+// unless the next boundary or a rollback already consumed the record. A failed
+// write is tried again after a growing delay, until:
+//   - the job is settled or replaced;
+//   - ctx ends; or
+//   - the ledger closes.
+//
+// A restart finds the record of a decision that was never written, and refuses
+// to start once it is too far back to rewind.
+//
+// One call per job tries again. A later one, such as a rollback's, makes its
+// own try and leaves the rest to that loop, which therefore waits out a
+// rollback rather than end on it.
 func (ls *LedgerState) applyRatificationJob(
 	ctx context.Context,
 	job *ratificationJob,
 ) {
+	delay := ratificationRetryInitial
+	retrying := false
+	for {
+		err := ls.tryRatificationWrite(ctx, job)
+		switch {
+		case err == nil:
+			return
+		case errors.Is(err, errRollbackInFlight):
+			// The rollback makes its own try once it finishes.
+			if !retrying {
+				return
+			}
+		case errors.Is(err, context.Canceled):
+			// The ledger is closing, which is expected: nothing to report
+			// and nothing left to try.
+			return
+		default:
+			ls.config.Logger.Warn(
+				"failed to write governance ratification; retrying",
+				"component", "ledger",
+				"epoch", job.record.Epoch,
+				"error", err,
+			)
+
+			if !retrying && !ls.claimRatificationRetry(job) {
+				return
+			}
+
+			retrying = true
+		}
+
+		if !ls.awaitRatificationRetry(ctx, job, delay) {
+			return
+		}
+
+		delay = min(2*delay, ratificationRetryMax)
+	}
+}
+
+// claimRatificationRetry reports whether the caller is the first to take on
+// trying job's write again. The claim is not given back: its holder stops only
+// when no other call could write the job either.
+func (ls *LedgerState) claimRatificationRetry(job *ratificationJob) bool {
+	ls.ratificationMu.Lock()
+	defer ls.ratificationMu.Unlock()
+
+	first := !job.retrying
+	job.retrying = true
+
+	return first
+}
+
+// awaitRatificationRetry waits delay before the next write of job, holding no
+// lock, so that the next boundary can take the job over meanwhile. It reports
+// false when there is nothing left to try.
+func (ls *LedgerState) awaitRatificationRetry(
+	ctx context.Context,
+	job *ratificationJob,
+	delay time.Duration,
+) bool {
+	timers := ls.ratificationTimers
+	if timers == nil {
+		timers = systemRetryTimers{}
+	}
+
+	fired, stop := timers.NewTimer(delay)
+	defer stop()
+
+	select {
+	case <-fired:
+		return true
+	case <-job.settled:
+	case <-ctx.Done():
+	case <-ls.closeCh():
+	}
+
+	return false
+}
+
+// tryRatificationWrite makes one attempt at job's write. It returns nil both
+// when the write committed and when there is nothing left to write: the job is
+// settled or replaced, or ctx or the ledger ended. It returns
+// errRollbackInFlight, having written nothing, while a rollback runs.
+func (ls *LedgerState) tryRatificationWrite(
+	ctx context.Context,
+	job *ratificationJob,
+) error {
 	for {
 		ls.rewardPrecomputeWriteMu.Lock()
 		done := ls.rewardPrecomputeBoundaryDone
@@ -214,44 +347,36 @@ func (ls *LedgerState) applyRatificationJob(
 		select {
 		case <-done:
 		case <-job.settled:
-			return
+			return nil
 		case <-ctx.Done():
-			return
+			return nil
 		case <-ls.closeCh():
-			return
+			return nil
 		}
 	}
 	defer ls.rewardPrecomputeWriteMu.Unlock()
-	// A rollback in flight may delete the record; the rollback retries this
-	// once it finishes.
-	if ctx.Err() != nil || ls.closed.Load() ||
-		ls.rewardInputRollbackActive.Load() != 0 {
-		return
+	if ctx.Err() != nil || ls.closed.Load() {
+		return nil
+	}
+	// A rollback in flight may delete the record.
+	if ls.rewardInputRollbackActive.Load() != 0 {
+		return errRollbackInFlight
 	}
 	ls.ratificationMu.Lock()
 	current := ls.ratificationJob == job
 	ls.ratificationMu.Unlock()
 	if !current {
-		return
+		return nil
 	}
 	select {
 	case <-job.settled:
-		return
+		return nil
 	default:
 	}
 	txn := ls.ledgerDB().Begin(ctx, true)
-	err := ls.ledgerDB().Run(txn, func(txn ledgerdb.Txn) error {
+	return ls.ledgerDB().Run(txn, func(txn ledgerdb.Txn) error {
 		return ls.writeRatificationDecision(ctx, txn, job)
 	})
-	if err != nil {
-		ls.config.Logger.Warn(
-			"failed to write governance ratification; the next boundary "+
-				"writes it",
-			"component", "ledger",
-			"epoch", job.record.Epoch,
-			"error", err,
-		)
-	}
 }
 
 // writeRatificationDecision writes job's decided marks and deletes its record
@@ -532,6 +657,7 @@ func (ls *LedgerState) resumePendingRatificationIntent(
 type deferredBoundarySnapshotHookHolder struct {
 	capture func(ledgerdb.Txn, event.EpochTransitionEvent) (bool, error)
 	discard func(uint64)
+	resolve func(ledgerdb.Txn, event.EpochTransitionEvent) error
 	prepare func(ledgerdb.Txn, event.EpochTransitionEvent) (
 		DeferredBoundarySnapshot, error,
 	)
@@ -541,24 +667,28 @@ type deferredBoundarySnapshotHookHolder struct {
 // leave mark[NewEpoch] to its background job: capture runs in the boundary
 // transaction at the SNAP point and reports whether the job builds the
 // snapshot, which it does not when the capture read the stake there itself;
-// discard withdraws that capture for a boundary
-// that finds after SNAP that it must capture the snapshot itself, and prepare
-// builds the snapshot reading only the given transaction. Without them every
+// discard withdraws that capture for a boundary that finds after SNAP that it
+// must capture the snapshot itself after enactment; resolve turns it into the
+// SNAP-point stake, in the boundary's own transaction, for one that finds it
+// must capture the snapshot itself from the SNAP point; and prepare builds
+// the snapshot reading only the given transaction. Without them every
 // boundary captures its snapshot itself.
 func (ls *LedgerState) SetDeferredEpochBoundarySnapshotHooks(
 	capture func(ledgerdb.Txn, event.EpochTransitionEvent) (bool, error),
 	discard func(epoch uint64),
+	resolve func(ledgerdb.Txn, event.EpochTransitionEvent) error,
 	prepare func(ledgerdb.Txn, event.EpochTransitionEvent) (
 		DeferredBoundarySnapshot, error,
 	),
 ) {
-	if capture == nil || discard == nil || prepare == nil {
+	if capture == nil || discard == nil || resolve == nil || prepare == nil {
 		ls.deferredBoundarySnapshotHook.Store(nil)
 		return
 	}
 	ls.deferredBoundarySnapshotHook.Store(
 		&deferredBoundarySnapshotHookHolder{
-			capture: capture, discard: discard, prepare: prepare,
+			capture: capture, discard: discard, resolve: resolve,
+			prepare: prepare,
 		},
 	)
 }
@@ -592,6 +722,27 @@ func (ls *LedgerState) discardDeferredBoundarySnapshot(epoch uint64) {
 	if h := ls.deferredBoundarySnapshotHook.Load(); h != nil {
 		h.discard(epoch)
 	}
+}
+
+// resolveDeferredBoundarySnapshot runs the resolve hook for the boundary
+// into prevEpoch+1, in the boundary's own transaction.
+func (ls *LedgerState) resolveDeferredBoundarySnapshot(
+	txn ledgerdb.Txn,
+	prevEpoch uint64,
+	boundarySlot uint64,
+	incomingEraID uint,
+) error {
+	h := ls.deferredBoundarySnapshotHook.Load()
+	if h == nil {
+		return errors.New("deferred boundary snapshot hook unset")
+	}
+	return h.resolve(txn, event.EpochTransitionEvent{
+		PreviousEpoch: prevEpoch,
+		NewEpoch:      prevEpoch + 1,
+		BoundarySlot:  boundarySlot,
+		SnapshotSlot:  epochBoundarySnapshotSlot(boundarySlot),
+		IncomingEraID: &incomingEraID,
+	})
 }
 
 func (ls *LedgerState) prepareDeferredBoundarySnapshot(

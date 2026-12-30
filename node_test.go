@@ -37,8 +37,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/blinklabs-io/dingo/internal/test/livesettest"
-
 	"github.com/blinklabs-io/bursa"
 	"github.com/blinklabs-io/dingo/api/blockfrost"
 	"github.com/blinklabs-io/dingo/api/mcp"
@@ -57,6 +55,7 @@ import (
 	internalconfig "github.com/blinklabs-io/dingo/internal/config"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	testfixtures "github.com/blinklabs-io/dingo/internal/test/fixtures"
+	"github.com/blinklabs-io/dingo/internal/test/livesettest"
 	"github.com/blinklabs-io/dingo/internal/test/pluginfixture"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/kesagent"
@@ -1479,7 +1478,8 @@ func newHandleConnManagerClosedOwnerConnPair(
 		options := append([]ouroboros.ConnectionOptionFunc{
 			ouroboros.WithConnection(localWire),
 		}, listener.ConnectionOpts...)
-		conn, err := ouroboros.NewConnection(append(options, clientOptions...)...)
+		conn, err := ouroboros.NewConnection(
+			append(options, clientOptions...)...)
 		localResult <- result{conn: conn, err: err}
 	}()
 	go func() {
@@ -1664,11 +1664,17 @@ func testHandleConnManagerClosedReleasesLeiosServeWaiters(
 			Type: uint(block.Type()), Cbor: block.Cbor(),
 		}, nil))
 		point := ocommon.NewPoint(block.SlotNumber(), block.Hash().Bytes())
-		require.NoError(t, set.ApplyUtxoChanges(&point, []ledger.UtxoEvent{{Point: point}}))
+		require.NoError(
+			t,
+			set.ApplyUtxoChanges(&point, []ledger.UtxoEvent{{Point: point}}),
+		)
 	}
 	certifier := fixture.Certifier
 	require.NoError(t, db.SetTip(ochainsync.Tip{
-		Point:       ocommon.NewPoint(certifier.SlotNumber(), certifier.Hash().Bytes()),
+		Point: ocommon.NewPoint(
+			certifier.SlotNumber(),
+			certifier.Hash().Bytes(),
+		),
 		BlockNumber: certifier.BlockNumber(),
 	}, nil))
 	chainManager, err := chain.NewManager(t.Context(), db, nil)
@@ -1709,8 +1715,12 @@ func testHandleConnManagerClosedReleasesLeiosServeWaiters(
 		LeiosAnnouncementLedger: ledgerState,
 		NetworkMagic:            ouroboros_mock.MockNetworkMagic,
 		Mempool:                 harnessMempool,
-		ChainsyncState:          chainsync.NewStateWithConfig(bus, ledgerState, chainsync.DefaultConfig()),
-		ConnManager:             connManager,
+		ChainsyncState: chainsync.NewStateWithConfig(
+			bus,
+			ledgerState,
+			chainsync.DefaultConfig(),
+		),
+		ConnManager: connManager,
 		PeerGov: peergov.NewPeerGovernor(peergov.PeerGovernorConfig{
 			Logger:      logger,
 			EventBus:    bus,
@@ -1722,10 +1732,13 @@ func testHandleConnManagerClosedReleasesLeiosServeWaiters(
 
 	t.Cleanup(func() { require.NoError(t, o.Close()) })
 	server, client := newHandleConnManagerClosedOwnerConnPair(
-		t, o, ouroboros.WithChainSyncConfig(ochainsync.NewConfig(
-			ochainsync.WithRollBackwardFunc(func(ochainsync.CallbackContext, ocommon.Point, ochainsync.Tip) error {
-				return nil
-			}),
+		t, o, ouroboros.WithChainSyncConfig(mustChainSyncConfig(
+			t,
+			ochainsync.WithRollBackwardFunc(
+				func(ochainsync.CallbackContext, ocommon.Point, ochainsync.Tip) error {
+					return nil
+				},
+			),
 		)),
 	)
 	require.True(t, connManager.AddConnection(server, isNtC, "127.0.0.1:3002"))
@@ -1787,8 +1800,14 @@ func TestHandleConnManagerClosedOwner_NtC_ReleasesLocalStateQueryAcquiredPoint(
 		Type: 1, Cbor: []byte{0x80},
 	}, nil))
 	set := livesettest.OpenLedgerDB(t, db)
-	require.NoError(t, set.ApplyUtxoChanges(&point, []ledger.UtxoEvent{{Point: point}}))
-	require.NoError(t, db.SetTip(ochainsync.Tip{Point: point, BlockNumber: 1}, nil))
+	require.NoError(
+		t,
+		set.ApplyUtxoChanges(&point, []ledger.UtxoEvent{{Point: point}}),
+	)
+	require.NoError(
+		t,
+		db.SetTip(ochainsync.Tip{Point: point, BlockNumber: 1}, nil),
+	)
 	chainManager, err := chain.NewManager(context.Background(), db, nil)
 	require.NoError(t, err)
 	ledgerState, err := ledger.NewLedgerState(ledger.LedgerStateConfig{
@@ -1814,14 +1833,18 @@ func TestHandleConnManagerClosedOwner_NtC_ReleasesLocalStateQueryAcquiredPoint(
 	)
 	pinned := &acquiredPointTrackingLedger{ProtocolLedger: ledgerState}
 	o, err := ouroborosPkg.NewOuroboros(ouroborosPkg.OuroborosConfig{
-		Logger:         logger,
-		EventBus:       bus,
-		LedgerState:    pinned,
-		NetworkMagic:   ouroboros_mock.MockNetworkMagic,
-		ChainLedger:    newSDKLedgerRole(ledgerState),
-		Mempool:        harnessMempool,
-		ChainsyncState: chainsync.NewStateWithConfig(bus, ledgerState, chainsync.DefaultConfig()),
-		ConnManager:    connManager,
+		Logger:       logger,
+		EventBus:     bus,
+		LedgerState:  pinned,
+		NetworkMagic: ouroboros_mock.MockNetworkMagic,
+		ChainLedger:  newSDKLedgerRole(ledgerState),
+		Mempool:      harnessMempool,
+		ChainsyncState: chainsync.NewStateWithConfig(
+			bus,
+			ledgerState,
+			chainsync.DefaultConfig(),
+		),
+		ConnManager: connManager,
 		PeerGov: peergov.NewPeerGovernor(peergov.PeerGovernorConfig{
 			Logger:      logger,
 			EventBus:    bus,
@@ -1836,7 +1859,12 @@ func TestHandleConnManagerClosedOwner_NtC_ReleasesLocalStateQueryAcquiredPoint(
 	query := client.LocalStateQuery().Client
 	require.NotNil(t, query)
 	require.NoError(t, query.Acquire(&point))
-	require.EqualValues(t, 1, pinned.pins.Load(), "Acquire pins the ledger point")
+	require.EqualValues(
+		t,
+		1,
+		pinned.pins.Load(),
+		"Acquire pins the ledger point",
+	)
 
 	n.handleConnManagerClosedOwner(server, true, nil)
 
@@ -2331,6 +2359,31 @@ func TestNodeRunPublicAPIsUseSharedBindAddress(t *testing.T) {
 			}
 		})
 	}
+}
+
+// connmanager ignores a request sequenced before the connection it names was
+// registered, so the translation must not date the request from its own hop.
+func TestLedgerConnectionRecycleTranslationKeepsRequestSequence(t *testing.T) {
+	t.Parallel()
+	bus := event.NewEventBus(nil, nil)
+	defer bus.Close()
+	translated := make(chan event.Event, 1)
+	n := &Node{eventBus: bus}
+	n.subscribeConnectionRecycleRequests(func(evt event.Event) {
+		translated <- evt
+	})
+	n.subscribeLedgerConnectionRecycleTranslation()
+
+	request := event.NewEvent(
+		ledger.ConnectionRecycleRequestedEventType,
+		ledger.ConnectionRecycleRequestedEvent{Reason: "test"},
+	)
+	bus.Publish(ledger.ConnectionRecycleRequestedEventType, request)
+
+	got := testutil.RequireReceive(
+		t, translated, testutil.AsyncWait, "no translated recycle request",
+	)
+	require.Equal(t, request.Sequence, got.Sequence)
 }
 
 // TestConnectionRecycleSubscriptionsRemainLossless verifies the production
@@ -2909,6 +2962,119 @@ func TestEffectiveBarkHostDefaultsToLoopbackWhenLifecycleEnabled(t *testing.T) {
 	require.Equal(t, "", effectiveBarkHost("", false))
 	require.Equal(t, "0.0.0.0", effectiveBarkHost("0.0.0.0", true))
 	require.Equal(t, "10.0.0.5", effectiveBarkHost("10.0.0.5", false))
+}
+
+// TestEffectiveBarkTLSFilePaths covers Bark's own key pair: it wins whole
+// over the shared tlsCertFilePath/tlsKeyFilePath pair when either half is
+// set, and leaving both empty serves the shared pair as before.
+func TestEffectiveBarkTLSFilePaths(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name                      string
+		barkCert, barkKey         string
+		sharedCert, sharedKey     string
+		wantCertFile, wantKeyFile string
+	}{
+		{
+			name:         "bark pair overrides shared pair",
+			barkCert:     "/bark/tls.crt",
+			barkKey:      "/bark/tls.key",
+			sharedCert:   "/shared/tls.crt",
+			sharedKey:    "/shared/tls.key",
+			wantCertFile: "/bark/tls.crt",
+			wantKeyFile:  "/bark/tls.key",
+		},
+		{
+			name:         "empty bark pair falls back to shared pair",
+			sharedCert:   "/shared/tls.crt",
+			sharedKey:    "/shared/tls.key",
+			wantCertFile: "/shared/tls.crt",
+			wantKeyFile:  "/shared/tls.key",
+		},
+		{
+			name:         "bark pair without a shared pair",
+			barkCert:     "/bark/tls.crt",
+			barkKey:      "/bark/tls.key",
+			wantCertFile: "/bark/tls.crt",
+			wantKeyFile:  "/bark/tls.key",
+		},
+		{
+			name: "nothing set serves plaintext",
+		},
+		{
+			// Never paired with the shared key: configValidate refuses
+			// the half pair.
+			name:         "half bark pair is not completed from shared pair",
+			barkCert:     "/bark/tls.crt",
+			sharedCert:   "/shared/tls.crt",
+			sharedKey:    "/shared/tls.key",
+			wantCertFile: "/bark/tls.crt",
+		},
+	} {
+		certFile, keyFile := effectiveBarkTLSFilePaths(
+			tc.barkCert, tc.barkKey, tc.sharedCert, tc.sharedKey,
+		)
+		assert.Equalf(t, tc.wantCertFile, certFile, "%s: cert", tc.name)
+		assert.Equalf(t, tc.wantKeyFile, keyFile, "%s: key", tc.name)
+	}
+}
+
+// TestBarkTLSOptionsLeaveUtxorpcTLS checks the options end to end: Bark's own
+// key pair reaches Bark, while UTxO RPC keeps the shared pair from
+// WithUtxorpcTlsCertFilePath/WithUtxorpcTlsKeyFilePath.
+func TestBarkTLSOptionsLeaveUtxorpcTLS(t *testing.T) {
+	t.Parallel()
+
+	utxorpcCertFile := func(t *testing.T, cfg Config) string {
+		t.Helper()
+		merged, err := cfg.apiProviderConfig(
+			plugin.CapabilityAPIUtxorpc,
+			plugin.Selection{
+				Provider: "builtin",
+				Config:   map[string]any{"port": uint(9090)},
+			},
+		)
+		require.NoError(t, err)
+		tlsPolicy, err := apiconfig.DecodeTLSPolicy(merged.Config)
+		require.NoError(t, err)
+		effective, err := tlsPolicy.Resolve("test")
+		require.NoError(t, err)
+		require.True(t, effective.Enabled)
+		return effective.CertFilePath
+	}
+
+	cfg := NewConfig(
+		WithUtxorpcTlsCertFilePath("/shared/tls.crt"),
+		WithUtxorpcTlsKeyFilePath("/shared/tls.key"),
+		WithBarkTlsCertFilePath("/bark/tls.crt"),
+		WithBarkTlsKeyFilePath("/bark/tls.key"),
+	)
+	certFile, keyFile := effectiveBarkTLSFilePaths(
+		cfg.barkTlsCertFilePath,
+		cfg.barkTlsKeyFilePath,
+		cfg.tlsCertFilePath,
+		cfg.tlsKeyFilePath,
+	)
+	assert.Equal(t, "/bark/tls.crt", certFile)
+	assert.Equal(t, "/bark/tls.key", keyFile)
+	assert.Equal(t, "/shared/tls.crt", cfg.TlsCertFilePath())
+	assert.Equal(t, "/shared/tls.key", cfg.TlsKeyFilePath())
+	assert.Equal(t, "/shared/tls.crt", utxorpcCertFile(t, cfg))
+
+	shared := NewConfig(
+		WithUtxorpcTlsCertFilePath("/shared/tls.crt"),
+		WithUtxorpcTlsKeyFilePath("/shared/tls.key"),
+	)
+	certFile, keyFile = effectiveBarkTLSFilePaths(
+		shared.barkTlsCertFilePath,
+		shared.barkTlsKeyFilePath,
+		shared.tlsCertFilePath,
+		shared.tlsKeyFilePath,
+	)
+	assert.Equal(t, "/shared/tls.crt", certFile)
+	assert.Equal(t, "/shared/tls.key", keyFile)
+	assert.Equal(t, "/shared/tls.crt", utxorpcCertFile(t, shared))
 }
 
 func newNodeTestConnId(id uint) ouroboros.ConnectionId {
@@ -4294,7 +4460,10 @@ func TestNodeRequiredSubscriptionsKeepPublishersBlocked(t *testing.T) {
 			n.subscribeRequiredEvent(testCase.eventType, func(event.Event) {
 				logger.Warn("blocked test subscriber")
 			})
-			bus.Publish(testCase.eventType, event.NewEvent(testCase.eventType, nil))
+			bus.Publish(
+				testCase.eventType,
+				event.NewEvent(testCase.eventType, nil),
+			)
 			testutil.RequireReceive(
 				t,
 				testCase.logger.entered,
@@ -4336,7 +4505,9 @@ func TestNodeRequiredSubscriptionsKeepPublishersBlocked(t *testing.T) {
 		}()
 		select {
 		case <-allPublished:
-			t.Fatal("a required subscriber detached while its handler was stalled")
+			t.Fatal(
+				"a required subscriber detached while its handler was stalled",
+			)
 		case <-time.After(event.RemoteDeliverTimeout + 250*time.Millisecond):
 		}
 
@@ -4346,7 +4517,9 @@ func TestNodeRequiredSubscriptionsKeepPublishersBlocked(t *testing.T) {
 		select {
 		case <-allPublished:
 		case <-time.After(5 * time.Second):
-			t.Fatal("publishers did not resume after required subscribers drained")
+			t.Fatal(
+				"publishers did not resume after required subscribers drained",
+			)
 		}
 		for _, testCase := range cases {
 			require.Eventually(t, func() bool {
@@ -4367,10 +4540,12 @@ func TestNodeRequiredChainSelectorSubscriberRecoversAfterSaturation(
 			release: make(chan struct{}),
 		}
 		defer loggerHandler.unblock()
-		cs := chainselection.NewChainSelector(chainselection.ChainSelectorConfig{
-			Logger:        slog.New(loggerHandler),
-			SecurityParam: 1,
-		})
+		cs := chainselection.NewChainSelector(
+			chainselection.ChainSelectorConfig{
+				Logger:        slog.New(loggerHandler),
+				SecurityParam: 1,
+			},
+		)
 		referenceConn := newNodeTestConnId(5101)
 		cs.UpdatePeerTip(referenceConn, ochainsync.Tip{
 			Point:       ocommon.NewPoint(10, []byte("reference")),
@@ -4409,7 +4584,10 @@ func TestNodeRequiredChainSelectorSubscriberRecoversAfterSaturation(
 			for i := range event.DefaultSubscriberBuffer + 2 {
 				bus.Publish(
 					chainselection.PeerTipUpdateEventType,
-					event.NewEvent(chainselection.PeerTipUpdateEventType, stalled),
+					event.NewEvent(
+						chainselection.PeerTipUpdateEventType,
+						stalled,
+					),
 				)
 				if i == event.DefaultSubscriberBuffer-1 {
 					close(queueFilled)
@@ -4516,10 +4694,15 @@ func TestNodeChainForkDiagnosticSubscriberDetachesAfterSaturation(
 		// Detachment preserves events accepted before the timeout, so wait for that
 		// backlog to drain before checking that later publications have no observer.
 		acceptedCallbacks := int32(event.DefaultSubscriberBuffer + 1)
-		require.Eventually(t, func() bool {
-			return loggerHandler.calls.Load() == acceptedCallbacks
-		}, time.Second, 5*time.Millisecond,
-			"accepted diagnostic events should drain after the callback returns")
+		require.Eventually(
+			t,
+			func() bool {
+				return loggerHandler.calls.Load() == acceptedCallbacks
+			},
+			time.Second,
+			5*time.Millisecond,
+			"accepted diagnostic events should drain after the callback returns",
+		)
 		bus.Publish(forkEvent, fork)
 		require.Never(t, func() bool {
 			return loggerHandler.calls.Load() > acceptedCallbacks
@@ -4668,7 +4851,7 @@ func TestNewOuroborosConfigDoesNotInitiateLegacyLeiosVotes(t *testing.T) {
 	t.Parallel()
 
 	n := &Node{config: NewConfig()}
-	cfg := n.newOuroborosConfig(true, 0, 0)
+	cfg := n.newOuroborosConfig(true, 0)
 
 	assert.False(t, cfg.EnableLeiosVotes,
 		"prototype nodes must diffuse votes over leios-notify")
@@ -4701,7 +4884,7 @@ func TestNewOuroborosConfigCarriesTxSubmissionRate(t *testing.T) {
 			assert.Equal(
 				t,
 				tc.want,
-				n.newOuroborosConfig(false, 0, 0).MaxTxSubmissionsPerSecond,
+				n.newOuroborosConfig(false, 0).MaxTxSubmissionsPerSecond,
 			)
 		})
 	}
@@ -4721,7 +4904,7 @@ func TestNewOuroborosConfigCarriesMempoolRole(t *testing.T) {
 	role := &configTestMempoolRole{}
 	n := &Node{config: NewConfig(), chainMempool: role}
 
-	assert.Same(t, role, n.newOuroborosConfig(false, 0, 0).ChainMempool)
+	assert.Same(t, role, n.newOuroborosConfig(false, 0).ChainMempool)
 }
 
 // The behind-tip chainsync resync is gated on chain selection having no best
@@ -4730,7 +4913,7 @@ func TestNewOuroborosConfigReportsChainSelectionBestPeer(t *testing.T) {
 	t.Parallel()
 
 	n := &Node{config: NewConfig()}
-	cfg := n.newOuroborosConfig(false, 0, 0)
+	cfg := n.newOuroborosConfig(false, 0)
 	require.NotNil(t, cfg.ChainsyncHasBestPeer)
 	assert.False(t, cfg.ChainsyncHasBestPeer(), "no chain selector")
 
@@ -4865,6 +5048,23 @@ func TestConfigValidateRejectsMagicOutsideGenesis(t *testing.T) {
 		WithNetworkMagic(2), WithCardanoNodeConfig(nodeCfg), listener,
 	)}
 	require.NoError(t, n.configValidate())
+}
+
+// A half-set Bark key pair must fail validation: Bark serves TLS only when
+// both files are set, so it would otherwise serve plaintext with no error.
+func TestConfigValidateRejectsHalfBarkTLSKeyPair(t *testing.T) {
+	t.Parallel()
+	for _, opt := range []ConfigOptionFunc{
+		WithBarkTlsCertFilePath("/bark/tls.crt"),
+		WithBarkTlsKeyFilePath("/bark/tls.key"),
+	} {
+		n := &Node{config: NewConfig(opt)}
+		require.ErrorContains(
+			t, n.configValidate(),
+			"WithBarkTlsCertFilePath and WithBarkTlsKeyFilePath must be "+
+				"set together",
+		)
+	}
 }
 
 // The operator minimum pool margin must reach the ledger the node builds, or
@@ -5004,4 +5204,14 @@ func TestHandleChainSelectedNoneEventDropsHeldSwitchForOtherPeer(t *testing.T) {
 	state.UpdateClientTipWithoutDedup(held, tip.Point, tip)
 
 	require.Nil(t, state.GetClientConnId())
+}
+
+func mustChainSyncConfig(
+	t *testing.T,
+	options ...ochainsync.ChainSyncOptionFunc,
+) ochainsync.Config {
+	t.Helper()
+	config, err := ochainsync.NewConfig(options...)
+	require.NoError(t, err)
+	return config
 }

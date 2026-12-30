@@ -33,9 +33,28 @@ var (
 	// hotStatements is the list of the SQLite store, the dialect whose
 	// statements the tests exercise; sharedHotStatements is the list of
 	// PostgreSQL and MySQL. Both are fixed at package initialisation.
-	hotStatements       = hotStatementsFor(sqliteUtxoSQL)
-	sharedHotStatements = hotStatementsFor(sharedUtxoSQL)
+	hotStatements = withLiveStatements(
+		hotStatementsFor(sqliteUtxoSQL), hotStatementsFor(sqliteLiveUtxoSQL),
+	)
+	sharedHotStatements = withLiveStatements(
+		hotStatementsFor(sharedUtxoSQL), hotStatementsFor(sharedLiveUtxoSQL),
+	)
 )
+
+// withLiveStatements is base followed by the statements of live that name
+// rows by id.
+func withLiveStatements(base, live []string) []string {
+	known := make(map[string]struct{}, len(base))
+	for _, query := range base {
+		known[query] = struct{}{}
+	}
+	for _, query := range live {
+		if _, ok := known[query]; !ok {
+			base = append(base, query)
+		}
+	}
+	return base
+}
 
 // hotList returns the hot statements of the store's dialect.
 func (s *Store) hotList() []string {
@@ -66,6 +85,7 @@ func hotStatementsFor(u *utxoSQL) []string {
 		u.idByRef,
 		insertAssetHoldingQuery,
 		insertAssetIdentityQuery,
+		assetIdentityLookupQuery(assetIdentityLookupSize, false),
 		u.getLiveByRef,
 		u.getIncludingSpent,
 		transactionIdentityInsertSQL,
@@ -73,6 +93,10 @@ func hotStatementsFor(u *utxoSQL) []string {
 		transactionIdentityIDSQL,
 		blockIdentityIDSQL,
 		blockIdentityInsertSQL,
+		transactionIdentityAppendSQL,
+		transactionIdentityAppendReturningSQL,
+		blockIdentityAppendSQL,
+		blockIdentityAppendReturningSQL,
 		appliedTransactionInsertSQL,
 		appliedTransactionUpdateSQL,
 		committeeHotAuthorizationDeleteIDQuery,
@@ -710,6 +734,8 @@ func (s *Store) closePreparedStatements() {
 	s.stmtFailed = nil
 	s.stmtsInvalidated = true
 	s.stmtMu.Unlock()
+	// The identity table may be replaced along with the statements.
+	s.resetIDCaches()
 	for _, stmt := range idle {
 		_ = stmt.Close()
 	}

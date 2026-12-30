@@ -851,6 +851,12 @@ func (h *Host) closeDurable(ctx context.Context, item startedInstance) error {
 	return nil
 }
 
+// DecodeConfig decodes a raw plugin configuration map into dst using the same
+// strict YAML field checking used during plugin resolution.
+func DecodeConfig(raw map[string]any, dst any) error {
+	return decodeStrict(raw, dst)
+}
+
 func decodeStrict(raw map[string]any, dst any) error {
 	if raw == nil {
 		raw = map[string]any{}

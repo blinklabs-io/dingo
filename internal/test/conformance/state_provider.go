@@ -44,7 +44,7 @@ var ErrNotFound = errors.New("conformance: not found")
 // Dingo itself commits).
 type DingoStateProvider struct {
 	manager          *DingoStateManager
-	forecastMaxSlot  uint64
+	forecastHorizon  uint64
 	forecastLimitSet bool
 }
 
@@ -53,16 +53,11 @@ func NewDingoStateProvider(manager *DingoStateManager) *DingoStateProvider {
 	return &DingoStateProvider{manager: manager}
 }
 
-// SetForecastHorizon limits slot-to-time conversion to the stability window
-// carried by a ledger conformance fixture.
-func (p *DingoStateProvider) SetForecastHorizon(
-	currentSlot, stabilityWindow uint64,
-) {
-	maxSlot := ^uint64(0)
-	if stabilityWindow <= maxSlot-currentSlot {
-		maxSlot = currentSlot + stabilityWindow
-	}
-	p.forecastMaxSlot = maxSlot
+// SetForecastHorizon limits slot-to-time conversion to slots below horizon.
+// The horizon is exclusive: the era history cannot convert the slot at the
+// horizon itself.
+func (p *DingoStateProvider) SetForecastHorizon(horizon uint64) {
+	p.forecastHorizon = horizon
 	p.forecastLimitSet = true
 }
 
@@ -239,11 +234,11 @@ func (p *DingoStateProvider) StakeCredentialDeposit(
 
 // SlotToTime converts a slot number to a time
 func (p *DingoStateProvider) SlotToTime(slot uint64) (time.Time, error) {
-	if p.forecastLimitSet && slot > p.forecastMaxSlot {
+	if p.forecastLimitSet && slot >= p.forecastHorizon {
 		return time.Time{}, fmt.Errorf(
-			"slot %d is outside forecast ending at %d",
+			"slot %d is outside forecast horizon %d",
 			slot,
-			p.forecastMaxSlot,
+			p.forecastHorizon,
 		)
 	}
 	// For conformance testing, use a simple epoch-based calculation

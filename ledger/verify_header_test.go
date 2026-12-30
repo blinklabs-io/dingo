@@ -2339,9 +2339,8 @@ func (s *deferredFloorWriteGateStore) SetDeferredHeaderFloor(
 
 type malformedVrfKeyHashStore struct {
 	ledgerdb.LedgerDB
-	cutoffHash           []byte
-	earliestHash         []byte
-	malformedCurrentPool bool
+	malformedCurrentPool  bool
+	malformedRegistration bool
 }
 
 func (s *malformedVrfKeyHashStore) GetPoolVrfState(
@@ -2357,26 +2356,21 @@ func (s *malformedVrfKeyHashStore) GetPoolVrfState(
 	return pool, nil
 }
 
-func (s *malformedVrfKeyHashStore) GetPoolVrfKeyHashAtSlot(
-	_ []byte,
-	_ uint64,
-	_ ledgerdb.Txn,
-) ([]byte, bool, error) {
-	if s.cutoffHash == nil {
-		return nil, false, nil
+func (s *malformedVrfKeyHashStore) GetPoolRegistrationsEffectiveForEpoch(
+	poolKeyHashes []lcommon.PoolKeyHash,
+	epochStartSlot uint64,
+	endedEpoch uint64,
+	snapshotSlot uint64,
+	txn ledgerdb.Txn,
+) ([]models.PoolRegistration, error) {
+	regs, err := s.LedgerDB.GetPoolRegistrationsEffectiveForEpoch(
+		poolKeyHashes, epochStartSlot, endedEpoch, snapshotSlot, txn,
+	)
+	if err != nil || len(regs) == 0 || !s.malformedRegistration {
+		return regs, err
 	}
-	return s.cutoffHash, true, nil
-}
-
-func (s *malformedVrfKeyHashStore) GetPoolEarliestVrfKeyHashAtSlot(
-	_ []byte,
-	_ uint64,
-	_ ledgerdb.Txn,
-) ([]byte, bool, error) {
-	if s.earliestHash == nil {
-		return nil, false, nil
-	}
-	return s.earliestHash, true, nil
+	regs[0].VrfKeyHash = []byte{0x01}
+	return regs, nil
 }
 
 // TestVerifyBlockHeaderStateReadsElectingSnapshotOnce pins that one header's
@@ -2492,20 +2486,16 @@ func TestMalformedVrfKeyMetadataDoesNotBlamePeer(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
-		name         string
-		cutoffHash   []byte
-		earliestHash []byte
+		name             string
+		registrationSlot uint64
 	}{
-		{name: "snapshot cutoff", cutoffHash: []byte{0x01}},
-		{name: "snapshot capture", earliestHash: []byte{0x01}},
+		{name: "snapshot cutoff", registrationSlot: 900},
+		{name: "snapshot capture", registrationSlot: 1_200},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			store := &malformedVrfKeyHashStore{
-				cutoffHash:   tc.cutoffHash,
-				earliestHash: tc.earliestHash,
-			}
+			store := &malformedVrfKeyHashStore{malformedRegistration: true}
 			db, err := dbtest.NewDatabase(
 				t, &database.Config{DataDir: t.TempDir()},
 			)
@@ -2524,6 +2514,10 @@ func TestMalformedVrfKeyMetadataDoesNotBlamePeer(t *testing.T) {
 			ls.epochCache = epochCache
 			ls.publishSnapshotsLocked()
 			poolKeyHash := lcommon.PoolKeyHash(tb.block.IssuerVkey().Hash())
+			seedPoolRegistrationAtSlot(
+				t, db, poolKeyHash[:], bytes.Repeat([]byte{0x22}, 32),
+				tc.registrationSlot,
+			)
 			snapshot := electingSnapshot{
 				epoch:      5,
 				kind:       models.PoolStakeSnapshotTypeMark,
@@ -2540,6 +2534,7 @@ func TestMalformedVrfKeyMetadataDoesNotBlamePeer(t *testing.T) {
 				snapshot,
 			)
 			require.ErrorIs(t, err, errHeaderStateLookupFailed)
+			require.NotErrorIs(t, err, errVrfKeyRegistrationHistoryUnavailable)
 			assert.False(t, headerFailureBlamesPeer(err))
 		})
 	}
@@ -10125,6 +10120,11 @@ func TestValidatePeerForkOpCertCountersAllowsQueuedLinearChild(
 		2,
 	)
 	ls := &LedgerState{db: db, chain: manager.PrimaryChain()}
+	ls.config.PeerHeaderLookupFunc = func(
+		ouroboros.ConnectionId, []byte,
+	) (ChainsyncEvent, []byte, bool) {
+		return ChainsyncEvent{}, nil, false
+	}
 	fxAttachLedgerDB(t, ls)
 	require.NoError(t, ls.validatePeerForkOpCertCounters(
 		context.Background(),
@@ -10261,4 +10261,50 @@ func TestGenesisDelegateKeyHashesForSlotsMatchesPerSlot(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestHeaderVerificationPendingForDeferredHeader(t *testing.T) {
+	t.Parallel()
+
+	ls := &LedgerState{}
+	point := ocommon.NewPoint(10, []byte{1})
+	require.False(t, ls.HeaderVerificationPending(point))
+
+	ls.markDeferredHeaderValidationFrom(point, ouroboros.ConnectionId{})
+	require.True(t, ls.HeaderVerificationPending(point))
+	require.False(t, ls.HeaderVerificationPending(ocommon.NewPoint(10, []byte{2})))
+}
+
+// The in-memory marker is consumed when apply starts verifying, so a header
+// whose check is running or failed is pending only through its durable marker.
+func TestHeaderVerificationPendingTracksDurableMarker(t *testing.T) {
+	t.Parallel()
+
+	tb := createTestBlock(t, [32]byte{56}, 0, tamperNone)
+	ls, db := newEligibilityTestLedger(t, tb.epochNonce)
+	point := ocommon.NewPoint(tb.block.SlotNumber(), tb.block.Hash().Bytes())
+	require.False(t, ls.HeaderVerificationPending(point))
+
+	ls.markDeferredHeaderValidationFrom(point, ouroboros.ConnectionId{})
+	require.NoError(t, ls.persistDeferredHeaderValidation(point))
+	require.True(t, ls.HeaderVerificationPending(point))
+
+	// Apply consumes the in-memory entry before verifying.
+	required, _, err := ls.deferredHeaderValidationRequired(point)
+	require.NoError(t, err)
+	require.True(t, required)
+	require.True(
+		t,
+		ls.HeaderVerificationPending(point),
+		"header being verified, or rejected, must stay pending",
+	)
+
+	require.NoError(t, ls.clearPersistentDeferredHeaderValidation(point, nil))
+	require.False(t, ls.HeaderVerificationPending(point))
+
+	// An unreadable marker fails closed.
+	require.NoError(t, db.SetDeferredHeaderMarkerWithValue(
+		headerValidationPointKey(point), []byte("truejunk"),
+	))
+	require.True(t, ls.HeaderVerificationPending(point))
 }

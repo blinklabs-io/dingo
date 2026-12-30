@@ -148,6 +148,36 @@ func BenchmarkComputeDijkstraBlockBodyHash(b *testing.B) {
 	}
 }
 
+func BenchmarkDijkstraCandidateBodySize(b *testing.B) {
+	for _, count := range []int{100, 1000} {
+		b.Run(fmt.Sprint(count), func(b *testing.B) {
+			tx, err := cbor.Encode(make([]byte, 100))
+			if err != nil {
+				b.Fatal(err)
+			}
+			emptyBody, err := encodeDijkstraBlockBodyCbor(nil, nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				transactions := make([]cbor.RawMessage, 0, count)
+				size := uint64(len(emptyBody))
+				for range count {
+					size = dijkstraBodySizeWithTransaction(
+						size, len(transactions), tx,
+					)
+					transactions = append(transactions, tx)
+				}
+				if size == 0 {
+					b.Fatal("empty Dijkstra block body")
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkComputeMetadataBlockBodyHash(b *testing.B) {
 	auxiliary, err := cbor.Encode(map[uint]any{0: make([]byte, 500)})
 	if err != nil {

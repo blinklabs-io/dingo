@@ -183,7 +183,7 @@ func (cs *ChainSelector) computeEagernessLimitFromPeersLocked(
 	// than k blocks, so it does not bound the selection.
 	immutableBlock := localTip.BlockNumber -
 		min(localTip.BlockNumber, cs.securityParam)
-	var fragments []CandidateFragment
+	fragments := []CandidateFragment{}
 	// forced is set when include admits a peer the selection view excludes.
 	// Such a view is the requester's alone, so it does not record the anchor:
 	// the anchor is the last point the live candidates shared, and a forced
@@ -293,10 +293,7 @@ func (cs *ChainSelector) computeEagernessLimitFromPeersLocked(
 		}
 	}
 	if !forced {
-		cs.setEagernessAnchor(&eagernessAnchor{
-			point:       clonePoint(common.Point),
-			blockNumber: common.BlockNumber,
-		})
+		cs.retainEagernessAnchor(common.Point, common.BlockNumber)
 	}
 	limit.Intersected = true
 	limit.Point = clonePoint(common.Point)
@@ -338,13 +335,16 @@ func dropInertImmutableFragments(
 	if len(extending) == 0 || len(extending) == len(fragments) {
 		return fragments
 	}
-	var kept []CandidateFragment
+	// The caller owns this slice; forward compaction never overwrites an
+	// unread fragment.
+	kept := fragments[:0]
 	for i, fragment := range fragments {
 		if i == keep || fragmentHeadBlock(fragment) != immutableBlock ||
 			!inertAgainst(fragment, extending) {
 			kept = append(kept, fragment)
 		}
 	}
+	clear(fragments[len(kept):])
 	return kept
 }
 
@@ -394,6 +394,19 @@ func (cs *ChainSelector) setEagernessAnchor(anchor *eagernessAnchor) {
 	cs.eagernessAnchorMu.Lock()
 	cs.eagernessAnchor = anchor
 	cs.eagernessAnchorMu.Unlock()
+}
+
+func (cs *ChainSelector) retainEagernessAnchor(point ocommon.Point, blockNumber uint64) {
+	cs.eagernessAnchorMu.Lock()
+	defer cs.eagernessAnchorMu.Unlock()
+	if anchor := cs.eagernessAnchor; anchor != nil &&
+		anchor.blockNumber == blockNumber && pointsEqual(anchor.point, point) {
+		return
+	}
+	cs.eagernessAnchor = &eagernessAnchor{
+		point:       clonePoint(point),
+		blockNumber: blockNumber,
+	}
 }
 
 func (cs *ChainSelector) eagernessAnchorValue() *eagernessAnchor {

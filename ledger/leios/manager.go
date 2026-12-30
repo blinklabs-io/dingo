@@ -379,6 +379,9 @@ type VoteManagerConfig struct {
 	// which a relayed vote can no longer contribute to a usable certificate.
 	// Zero falls back to DefaultPipelineTiming().CertifyByDeadlineSlots.
 	CertifyByDeadlineSlots uint64
+	// CertificationGap is PipelineManagerConfig.CertificationGap: the
+	// deadline above is moved out to stay past it.
+	CertificationGap func(announcingSlot uint64) (uint64, error)
 }
 
 // resolvedVote is a vote resolved to the election it counts in: the
@@ -623,6 +626,7 @@ type VoteManager struct {
 	// Relayed votes remain useful after local vote production closes, while
 	// the pipeline can still build and accept a certificate.
 	certifyByDeadlineSlots uint64
+	certificationGap       func(uint64) (uint64, error)
 	metrics                *voteManagerMetrics
 	// scheduledVotes holds the timer of each announcement waiting for its
 	// vote window to open, guarded by mu. A timer fires at most once, and
@@ -788,6 +792,7 @@ func NewVoteManager(cfg VoteManagerConfig) (*VoteManager, error) {
 		scheduledVotes:         make(map[lcommon.Blake2b256]scheduledVote),
 		voteWindows:            make(map[lcommon.Blake2b256]*voteWindowRecord),
 		certifyByDeadlineSlots: certifyByDeadlineSlots,
+		certificationGap:       cfg.CertificationGap,
 		committees:             make(map[uint64]*epochEntry),
 		committeeInFlight:      make(map[uint64]*committeeComputation),
 		committeeStopCh:        make(chan struct{}),
@@ -1982,7 +1987,14 @@ func (m *VoteManager) resolveOnChainKeys(
 	pubs := make([]*bls12381.G2Affine, len(pools))
 	errs := make([]error, len(pools))
 	parallelFor(len(pools), func(i int) {
-		pubs[i], errs[i] = verifiedLeiosKey(raw[pools[i]], m.keyProofDomain)
+		key := raw[pools[i]]
+		if key != nil && len(key.PossessionProof) == 0 {
+			// A key from a snapshot import: its proof was checked when it
+			// was registered and the ledger state does not keep it.
+			pubs[i], errs[i] = trustedLeiosKey(key)
+			return
+		}
+		pubs[i], errs[i] = verifiedLeiosKey(key, m.keyProofDomain)
 	})
 	for i, poolHashHex := range pools {
 		if errs[i] != nil {
@@ -2047,6 +2059,19 @@ func (m *VoteManager) resolveVoterKey(
 	}
 	key, ok := entry.onChainKeys[hex.EncodeToString(poolKeyHash)]
 	return key, ok
+}
+
+// voteAdmissionSlots is how far behind the current slot a vote for the
+// endorser block announced at slot is still admitted: its certification
+// deadline.
+func (m *VoteManager) voteAdmissionSlots(slot uint64) uint64 {
+	return timingForSlot(
+		PipelineTiming{CertifyByDeadlineSlots: m.certifyByDeadlineSlots},
+		slot,
+		m.slotProvider.CurrentOrTipSlot(),
+		m.epochProvider,
+		m.certificationGap,
+	).CertifyByDeadlineSlots
 }
 
 // slotWindowCheck reports whether a vote slot falls within the supplied past
@@ -2262,7 +2287,7 @@ func (m *VoteManager) HandleLegacyVote(
 	// out-of-window slots must not get that far.
 	if err := m.slotWindowCheck(
 		vote.slotNo,
-		m.certifyByDeadlineSlots,
+		m.voteAdmissionSlots(vote.slotNo),
 	); err != nil {
 		return m.rejectIncomingVote(connKey, "slot_window", vote, err)
 	}
@@ -2373,7 +2398,7 @@ func (m *VoteManager) handleResolvedPrototypeVote(
 	}
 	if err := m.slotWindowCheck(
 		record.slot,
-		m.certifyByDeadlineSlots,
+		m.voteAdmissionSlots(record.slot),
 	); err != nil {
 		return m.rejectIncomingVote(
 			connKey,

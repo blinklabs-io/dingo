@@ -81,6 +81,35 @@ func TestMempool_TransactionsBounded_ReturnsCopies(t *testing.T) {
 	require.NotEqual(t, byte('X'), again[0].Cbor[0])
 }
 
+func TestMempool_BlockCandidatesForForgingSurviveRemoval(t *testing.T) {
+	t.Parallel()
+	for _, useDAG := range []bool{false, true} {
+		t.Run(fmt.Sprintf("dag=%t", useDAG), func(t *testing.T) {
+			t.Parallel()
+			m := newBoundedTestMempool(t, useDAG)
+			original := getTestTxBytes(t)
+			require.NoError(t, m.AddTransaction(
+				t.Context(), uint(conway.EraIdConway), original,
+			))
+			borrowed, _ := m.BlockCandidatesForForging()
+			public := m.BlockCandidates()
+			require.Len(t, borrowed, 1)
+			require.Len(t, public, 1)
+			require.Equal(t, original, borrowed[0].Cbor)
+			require.NotSame(t, &public[0].Cbor[0], &borrowed[0].Cbor[0])
+
+			m.RLock()
+			stored := &m.transactions[0].Cbor[0]
+			m.RUnlock()
+			require.Same(t, stored, &borrowed[0].Cbor[0])
+			m.RemoveTransaction(borrowed[0].Hash)
+			after, _ := m.BlockCandidatesForForging()
+			require.Empty(t, after)
+			require.Equal(t, original, borrowed[0].Cbor)
+		})
+	}
+}
+
 // TestMempool_TransactionsBounded_RetainsOnlyResult requires the snapshot to
 // allocate for the bounded result, not for the whole pool: a slice cut from a
 // pool-sized backing array keeps every header reachable for as long as the
@@ -164,6 +193,10 @@ func TestMempool_TransactionsBounded_DAGWalksOnlyPrefix(t *testing.T) {
 	require.Len(t, all, 6)
 	require.Equal(t, txs[0].Hash, all[0].Hash,
 		"a full read reaches the unresolvable hash and falls back")
+	borrowed, _ := m.BlockCandidatesForForging()
+	require.Len(t, borrowed, 6)
+	require.Equal(t, txs[0].Hash, borrowed[0].Hash)
+	require.Same(t, &txs[0].Cbor[0], &borrowed[0].Cbor[0])
 }
 
 // TestMempool_SizeBytes_TracksRetainedBytes admits real transactions through

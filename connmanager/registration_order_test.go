@@ -17,16 +17,22 @@ package connmanager
 import (
 	"context"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
 
+	"github.com/blinklabs-io/dingo/internal/ntnprofile"
 	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	ouroboros "github.com/blinklabs-io/gouroboros"
+	"github.com/blinklabs-io/gouroboros/protocol"
 	"github.com/blinklabs-io/gouroboros/protocol/blockfetch"
 	pcommon "github.com/blinklabs-io/gouroboros/protocol/common"
+	"github.com/blinklabs-io/gouroboros/protocol/handshake"
+	ouroboros_mock "github.com/blinklabs-io/ouroboros-mock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -290,6 +296,251 @@ func TestConnectionCallbacksWaitForManagerRegistration(t *testing.T) {
 						"outbound setup must finish",
 					),
 				)
+			}
+		})
+	}
+}
+
+func TestOutboundV16RetryRegistersOnlySuccessfulAttempt(t *testing.T) {
+	t.Parallel()
+	for _, legacy := range []bool{false, true} {
+		for _, sharing := range []bool{false, true} {
+			t.Run(
+				fmt.Sprintf("legacy=%t/sharing=%t", legacy, sharing),
+				func(t *testing.T) {
+					profile := ntnprofile.NodeToNodeProfile{
+						NetworkMagic: 42,
+						FullDuplex:   true,
+						PeerSharing:  sharing,
+						LegacyV16:    legacy,
+					}
+					alternate := profile
+					alternate.LegacyV16 = !legacy
+					maps := []protocol.ProtocolVersionMap{
+						profile.VersionMap(),
+						alternate.VersionMap(),
+					}
+					var wires []net.Conn
+					for attempt, versions := range maps {
+						response := protocol.Message(
+							handshake.NewMsgAcceptVersion(16, versions[16]),
+						)
+						if attempt == 0 {
+							response = handshake.NewMsgRefuse(
+								[]any{
+									handshake.RefuseReasonDecodeError,
+									uint64(16),
+									"unsupported version-data shape",
+								},
+							)
+						}
+						wire := ouroboros_mock.NewConnection(
+							ouroboros_mock.ProtocolRoleClient,
+							[]ouroboros_mock.ConversationEntry{
+								ouroboros_mock.ConversationEntryInput{
+									ProtocolId:      handshake.ProtocolId,
+									MsgFromCborFunc: handshake.NewMsgFromCbor,
+									Message: handshake.NewMsgProposeVersions(
+										versions,
+									),
+								},
+								ouroboros_mock.ConversationEntryOutput{
+									ProtocolId: handshake.ProtocolId,
+									IsResponse: true,
+									Messages:   []protocol.Message{response},
+								},
+							},
+						)
+						wires = append(wires, wire)
+						t.Cleanup(func() { _ = wire.Close() })
+					}
+					attempts := 0
+					cachedOptions := make(
+						[]ouroboros.ConnectionOptionFunc,
+						2,
+						3,
+					)
+					cachedOptions[1] = ouroboros.WithDelayMuxerStart(false)
+					var cm *ConnectionManager
+					cm = NewConnectionManager(ConnectionManagerConfig{
+						OutboundConnOpts: []ouroboros.ConnectionOptionFunc{
+							ouroboros.WithNetworkMagic(42),
+							ouroboros.WithNodeToNode(true),
+							ouroboros.WithFullDuplex(true),
+							ouroboros.WithPeerSharing(sharing),
+							profile.Option(),
+						},
+						OutboundConnRetryOpts: func(err error) []ouroboros.ConnectionOptionFunc {
+							opts := profile.RetryOptions(err)
+							require.Len(t, opts, 1)
+							cachedOptions[0] = opts[0]
+							return cachedOptions
+						},
+						OutboundDialer: func(context.Context, string) (net.Conn, error) {
+							require.Less(
+								t,
+								attempts,
+								2,
+								"at most one handshake retry",
+							)
+							require.Empty(
+								t,
+								cm.PeerConnections(),
+								"failed attempt must not be registered",
+							)
+							if attempts == 1 {
+								select {
+								case err := <-wires[0].(*ouroboros_mock.Connection).ErrorChan():
+									require.NoError(t, err)
+								default:
+									t.Fatal(
+										"failed socket must close before the second dial",
+									)
+								}
+							}
+							wire := wires[attempts]
+							attempts++
+							return wire, nil
+						},
+					})
+					t.Cleanup(
+						func() { require.NoError(t, cm.Stop(context.Background())) },
+					)
+					starts := 0
+					cm.startMuxer = func(conn *ouroboros.Connection) {
+						starts++
+						registered, done := cm.GetConnectionWithDone(conn.Id())
+						require.Same(t, conn, registered)
+						require.NotNil(t, done)
+					}
+					conn, err := cm.CreateOutboundConn(t.Context(), "peer:3001")
+					require.NoError(t, err)
+					require.Equal(t, 2, attempts)
+					require.Nil(
+						t,
+						cachedOptions[:cap(cachedOptions)][2],
+						"callback-owned options must not be modified",
+					)
+					require.Equal(t, 1, starts)
+					require.Len(t, cm.PeerConnections(), 1)
+					version, data := conn.ProtocolVersion()
+					require.EqualValues(t, 16, version)
+					require.Equal(t, maps[1][16], data)
+				},
+			)
+		}
+	}
+}
+
+func TestOutboundV16RetryClassification(t *testing.T) {
+	t.Parallel()
+	profile := ntnprofile.NodeToNodeProfile{NetworkMagic: 42}
+	for _, err := range []error{
+		&handshake.DecodeError{Version: 15},
+		&handshake.DecodeError{Version: 16 + protocol.ProtocolVersionNtCOffset},
+		&handshake.RefusedError{Version: 16, Message: "network magic mismatch"},
+		&handshake.VersionMismatchError{SupportedVersions: []uint16{15}},
+		context.Canceled, context.DeadlineExceeded, errors.New("decode error (version 16)"),
+	} {
+		require.Empty(
+			t,
+			profile.RetryOptions(err),
+			"must not retry %T: %v",
+			err,
+			err,
+		)
+	}
+	require.Len(
+		t,
+		profile.RetryOptions(
+			fmt.Errorf("wrapped: %w", &handshake.DecodeError{Version: 16}),
+		),
+		1,
+	)
+}
+
+func TestOutboundV16RetryBoundAndCancellation(t *testing.T) {
+	t.Parallel()
+	for _, cancelRetry := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cancel=%t", cancelRetry), func(t *testing.T) {
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			stopped := errors.New("owner stopped handshake")
+			profile := ntnprofile.NodeToNodeProfile{
+				NetworkMagic: 42,
+				FullDuplex:   true,
+			}
+			attempts := 0
+			var wires []net.Conn
+			cm := NewConnectionManager(ConnectionManagerConfig{
+				OutboundConnOpts: []ouroboros.ConnectionOptionFunc{
+					ouroboros.WithNetworkMagic(42),
+					ouroboros.WithNodeToNode(true),
+					ouroboros.WithFullDuplex(true),
+				},
+				OutboundConnRetryOpts: func(err error) []ouroboros.ConnectionOptionFunc {
+					if cancelRetry {
+						cancel(stopped)
+					}
+					return profile.RetryOptions(err)
+				},
+				OutboundDialer: func(context.Context, string) (net.Conn, error) {
+					require.Less(t, attempts, 2)
+					proposed := profile
+					proposed.LegacyV16 = attempts > 0
+					wire := ouroboros_mock.NewConnection(
+						ouroboros_mock.ProtocolRoleClient,
+						[]ouroboros_mock.ConversationEntry{
+							ouroboros_mock.ConversationEntryInput{
+								ProtocolId:      handshake.ProtocolId,
+								MsgFromCborFunc: handshake.NewMsgFromCbor,
+								Message: handshake.NewMsgProposeVersions(
+									proposed.VersionMap(),
+								),
+							},
+							ouroboros_mock.ConversationEntryOutput{
+								ProtocolId: handshake.ProtocolId,
+								IsResponse: true,
+								Messages: []protocol.Message{
+									handshake.NewMsgRefuse(
+										[]any{
+											handshake.RefuseReasonDecodeError,
+											uint64(16),
+											"unsupported version-data shape",
+										},
+									),
+								},
+							},
+						},
+					)
+					wires = append(wires, wire)
+					attempts++
+					return wire, nil
+				},
+			})
+			t.Cleanup(
+				func() { require.NoError(t, cm.Stop(context.Background())) },
+			)
+			conn, err := cm.CreateOutboundConn(ctx, "peer:3001")
+			require.Nil(t, conn)
+			require.Error(t, err)
+			require.Empty(t, cm.PeerConnections())
+			if cancelRetry {
+				require.ErrorIs(t, err, stopped)
+				require.Equal(t, 1, attempts)
+			} else {
+				var decode *handshake.DecodeError
+				require.ErrorAs(t, err, &decode)
+				require.EqualValues(t, 16, decode.Version)
+				require.Equal(t, 2, attempts)
+			}
+			for _, wire := range wires {
+				select {
+				case err := <-wire.(*ouroboros_mock.Connection).ErrorChan():
+					require.NoError(t, err)
+				default:
+					t.Fatal("failed socket was not closed")
+				}
 			}
 		})
 	}

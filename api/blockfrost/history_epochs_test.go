@@ -20,6 +20,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -306,13 +307,13 @@ func newEpochFixture(t *testing.T) *epochFixture {
 		{172850, 0x14, poolA},
 	} {
 		_, err := raw.Exec(
-			`INSERT INTO block_nonce (hash, nonce, slot, is_checkpoint) VALUES (?, ?, ?, FALSE)`,
+			`INSERT INTO block_nonce (hash, nonce, slot, ordinal, is_checkpoint) VALUES (?, ?, ?, 0, FALSE)`,
 			fill32(block.hash), fill32(0x00), block.slot,
 		)
 		require.NoError(t, err)
 		_, err = raw.Exec(
-			`INSERT INTO pool_opcert_sequence (pool_key_hash, slot, sequence) VALUES (?, ?, 1)`,
-			block.pool, block.slot,
+			`INSERT INTO pool_opcert_sequence (pool_key_id, slot, sequence) VALUES (?, ?, 1)`,
+			testutil.CredentialID(t, raw, block.pool), block.slot,
 		)
 		require.NoError(t, err)
 	}
@@ -504,6 +505,7 @@ func TestNodeAdapterEpochBlocks(t *testing.T) {
 	assert.Equal(t, 1, total)
 	assert.Equal(t, []string{hexOf(0x14)}, hashes)
 
+	fx.addPool(t, fx.poolA, nil)
 	hashes, total, err = fx.adapter.EpochPoolBlocks(ctx, 0, poolA, PaginationParams{Count: 100, Page: 1, Order: PaginationOrderAsc})
 	require.NoError(t, err)
 	assert.Equal(t, 0, total)
@@ -534,7 +536,7 @@ func TestNodeAdapterBlockListsRefuseUnretainedHistory(t *testing.T) {
 		_, err = fx.raw.Exec(`DELETE FROM block_nonce WHERE slot IN (100000, 110000)`)
 		require.NoError(t, err)
 		_, err = fx.raw.Exec(
-			`INSERT INTO block_nonce (hash, nonce, slot, is_checkpoint) VALUES (?, ?, 172870, FALSE)`,
+			`INSERT INTO block_nonce (hash, nonce, slot, ordinal, is_checkpoint) VALUES (?, ?, 172870, 0, FALSE)`,
 			fill32(0x15), fill32(0x00),
 		)
 		require.NoError(t, err)
@@ -595,7 +597,7 @@ func TestNodeAdapterEpochSummaryRefusesUnretainedHistory(t *testing.T) {
 		_, err = fx.raw.Exec(`DELETE FROM block_nonce WHERE slot IN (100000, 110000)`)
 		require.NoError(t, err)
 		_, err = fx.raw.Exec(
-			`INSERT INTO block_nonce (hash, nonce, slot, is_checkpoint) VALUES (?, ?, 172870, FALSE)`,
+			`INSERT INTO block_nonce (hash, nonce, slot, ordinal, is_checkpoint) VALUES (?, ?, 172870, 0, FALSE)`,
 			fill32(0x15), fill32(0x00),
 		)
 		require.NoError(t, err)
@@ -763,6 +765,10 @@ func TestNodeAdapterEpochStakes(t *testing.T) {
 	assert.ErrorIs(t, err, ErrHistoryNotRetained)
 	_, _, err = fx.adapter.EpochPoolStakes(ctx, 2, poolA, PaginationParams{Count: 100, Page: 1})
 	assert.ErrorIs(t, err, ErrHistoryNotRetained)
+
+	_, _, err = fx.adapter.EpochPoolStakes(ctx, 1, poolC, PaginationParams{Count: 100, Page: 1})
+	assert.ErrorIs(t, err, models.ErrPoolNotFound, "a pool that never registered")
+	fx.addPool(t, bytes32of(28, 0xc3), nil)
 
 	// A pool with no delegators in a retained distribution is a genuine
 	// empty answer, not a pruned one.
@@ -1028,6 +1034,7 @@ func TestNodeAdapterEpochWithoutStakeDistribution(t *testing.T) {
 	assert.Empty(t, stakes)
 	poolA, err := poolIDString(fx.poolA)
 	require.NoError(t, err)
+	fx.addPool(t, fx.poolA, nil)
 	poolStakes, total, err := fx.adapter.EpochPoolStakes(
 		ctx, 2, poolA, PaginationParams{Count: 100, Page: 1},
 	)
@@ -1179,7 +1186,7 @@ func addEpochActivity(t *testing.T, fx *epochFixture, hash byte, slot uint64, fe
 		Outputs: []models.Utxo{{TxId: fill32(hash), Amount: 10}},
 	})
 	_, err := fx.raw.Exec(
-		`INSERT INTO block_nonce (hash, nonce, slot, is_checkpoint) VALUES (?, ?, ?, FALSE)`,
+		`INSERT INTO block_nonce (hash, nonce, slot, ordinal, is_checkpoint) VALUES (?, ?, ?, 0, FALSE)`,
 		fill32(hash), fill32(0x00), slot,
 	)
 	require.NoError(t, err)

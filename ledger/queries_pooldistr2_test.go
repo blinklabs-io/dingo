@@ -943,3 +943,86 @@ func TestQueryShelleyStakeDistribution2_ViaGetCBORBytes(t *testing.T) {
 	assert.Equal(t, hex.EncodeToString(poolDistr2ExpectedBody()),
 		hex.EncodeToString(content))
 }
+
+// From the Dijkstra era the ledger writes each GetPoolDistr2 entry with a
+// fourth element, the pool's optional BLS key state: [] when the pool has no
+// key, [[key, registered in]] when it has one. Earlier eras keep three.
+func TestQueryShelleyPoolDistr2_DijkstraEntriesCarryBlsKey(t *testing.T) {
+	t.Parallel()
+
+	blsKey := bytes.Repeat([]byte{0x5a}, 96)
+	registeredIn := uint64(3)
+	for _, tc := range []struct {
+		name    string
+		era     eras.EraDesc
+		keyless []any
+		keyed   []any
+	}{
+		{name: "conway", era: eras.ConwayEraDesc},
+		{
+			name:    "dijkstra",
+			era:     eras.DijkstraEraDesc,
+			keyless: []any{},
+			keyed:   []any{[]any{blsKey, registeredIn}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			db := fxOpenDB(t)
+			keyless := seedPoolDistr2Fixture(t, db,
+				bytes.Repeat([]byte{0x11}, 28), bytes.Repeat([]byte{0xaa}, 32),
+				1_000_000, 0,
+			)
+			keyed := seedPoolDistr2Fixture(t, db,
+				bytes.Repeat([]byte{0x22}, 28), bytes.Repeat([]byte{0xbb}, 32),
+				3_000_000, 0,
+			)
+			require.NoError(t, fxSeedSnapshot(t, db, &models.PoolStakeSnapshot{
+				Epoch:                     0,
+				SnapshotType:              snapshotTypeMark,
+				PoolKeyHash:               keyed.Bytes(),
+				TotalStake:                dbtypes.Uint64(3_000_000),
+				DelegatorCount:            1,
+				CapturedSlot:              1,
+				LeiosKeyPublic:            blsKey,
+				LeiosKeyPossessionProof:   bytes.Repeat([]byte{0x5b}, 48),
+				LeiosKeyRegistrationEpoch: &registeredIn,
+			}))
+			ls := newPoolDistr2Ledger(t, db)
+			ls.currentEra = tc.era
+			ls.publishSnapshotsLocked()
+
+			result, err := ls.Query(
+				t.Context(), inLedgerEra(t, ls, poolDistr2Query()), QueryPoint{},
+			)
+			require.NoError(t, err)
+			encoded, err := cbor.Encode(&result)
+			require.NoError(t, err)
+			var reply []struct {
+				cbor.StructAsArray
+				Pools map[lcommon.PoolId]cbor.RawMessage
+				Total uint64
+			}
+			_, err = cbor.Decode(encoded, &reply)
+			require.NoError(t, err)
+			require.Len(t, reply, 1)
+
+			for pool, maybe := range map[lcommon.PoolKeyHash][]any{
+				keyless: tc.keyless,
+				keyed:   tc.keyed,
+			} {
+				var fields []cbor.RawMessage
+				_, err := cbor.Decode(reply[0].Pools[lcommon.PoolId(pool)], &fields)
+				require.NoError(t, err)
+				if maybe == nil {
+					require.Len(t, fields, 3)
+					continue
+				}
+				require.Len(t, fields, 4)
+				want, err := cbor.Encode(maybe)
+				require.NoError(t, err)
+				require.Equal(t, want, []byte(fields[3]))
+			}
+		})
+	}
+}

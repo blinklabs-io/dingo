@@ -16,10 +16,28 @@ package forging
 
 import (
 	"encoding/hex"
+	"fmt"
 	"testing"
 
+	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/stretchr/testify/require"
 )
+
+func splitTxCbor(txCbor []byte) (cbor.RawMessage, cbor.RawMessage, error) {
+	parts, _, err := splitTxCborParts(txCbor)
+	if err != nil {
+		return nil, nil, err
+	}
+	return cbor.RawMessage(parts[0]), cbor.RawMessage(parts[1]), nil
+}
+
+func dijkstraBlockTransactionCbor(txCbor []byte) (cbor.RawMessage, error) {
+	parts, count, err := decodeTxCBORParts(txCbor)
+	if err != nil {
+		return nil, fmt.Errorf("decode Dijkstra tx as array: %w", err)
+	}
+	return dijkstraBlockTransactionParts(parts, count)
+}
 
 func TestSplitTxCborViewsDoNotOverwriteAdjacentParts(t *testing.T) {
 	t.Parallel()
@@ -84,4 +102,36 @@ func TestDijkstraBlockTransactionCborPreservesComponents(t *testing.T) {
 			require.Equal(t, want, []byte(got))
 		})
 	}
+}
+
+func TestDijkstraBlockTransactionCborRejectsInvalidValidity(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name, input, wantError string
+	}{
+		{"false", "84a0a0f4f6", "is_valid=false"},
+		{"null", "84a0a0f6f6", "is_valid=false"},
+		{"integer", "84a0a000f6", "decode Dijkstra is_valid"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			input, err := hex.DecodeString(test.input)
+			require.NoError(t, err)
+			_, err = dijkstraBlockTransactionCbor(input)
+			require.ErrorContains(t, err, test.wantError)
+		})
+	}
+}
+
+func TestDijkstraBlockTransactionPartsCanonicalTrueAllocations(t *testing.T) {
+	parts := [4]txCBORView{
+		{0xa0}, {0xa0}, {0xf5}, {0xf6},
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		out, err := dijkstraBlockTransactionParts(parts, 4)
+		if err != nil || len(out) != 5 {
+			t.Fatal("canonical true transaction was not assembled")
+		}
+	})
+	require.Equal(t, float64(1), allocs)
 }

@@ -23,6 +23,8 @@ import (
 	"net"
 	"time"
 
+	connhandshake "github.com/blinklabs-io/dingo/internal/handshake"
+	"github.com/blinklabs-io/dingo/internal/ntnprofile"
 	"github.com/blinklabs-io/dingo/internal/safedecode"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
@@ -69,50 +71,54 @@ func WatchLeiosEndorserBlockOffers(
 	prototypeVotes := make(chan lcommon.LeiosPrototypeVote, 4096)
 	errorsCh := make(chan error, 1)
 	dialer := &net.Dialer{Timeout: leiosDevNetDialTimeout}
-	rawConn, err := dialer.DialContext(ctx, "tcp", addr)
-	if err != nil {
-		return nil, fmt.Errorf("dial LeiosNotify peer %s: %w", addr, err)
-	}
-	conn, err := ouroboros.NewConnection(
-		ouroboros.WithConnection(rawConn),
-		ouroboros.WithNetworkMagic(magic),
-		ouroboros.WithNodeToNode(true),
-		ouroboros.WithKeepAlive(true),
-		ouroboros.WithLeiosNotifyConfig(oleiosnotify.NewConfig(
-			oleiosnotify.WithPipelineLimit(1),
-			// This push protocol may legitimately stay idle until an EB is
-			// forged; the caller's context bounds the observation instead.
-			oleiosnotify.WithTimeout(0),
-			oleiosnotify.WithNotificationFunc(
-				func(_ oleiosnotify.CallbackContext, msg protocol.Message) error {
-					switch offer := msg.(type) {
-					case *oleiosnotify.MsgBlockOffer:
-						return enqueueLeiosPoint(offers, offer.Point)
-					case *oleiosnotify.MsgBlockTxsOffer:
-						return enqueueLeiosPoint(txOffers, offer.Point)
-					case *oleiosnotify.MsgVotesOffer:
-						for _, vote := range offer.PrototypeVotes {
-							vote.VoteSignature = append(
-								[]byte(nil), vote.VoteSignature...,
-							)
-							select {
-							case prototypeVotes <- vote:
-							default:
+	profile := ntnprofile.NodeToNodeProfile{NetworkMagic: magic}
+	conn, _, err := connhandshake.Dial(ctx,
+		func(ctx context.Context) (net.Conn, error) {
+			return dialer.DialContext(ctx, "tcp", addr)
+		}, []ouroboros.ConnectionOptionFunc{
+			ouroboros.WithNetworkMagic(magic),
+			ouroboros.WithNodeToNode(true),
+			ouroboros.WithKeepAlive(true),
+			ouroboros.WithLeiosNotifyConfig(oleiosnotify.NewConfig(
+				oleiosnotify.WithPipelineLimit(1),
+				// This push protocol may legitimately stay idle until an EB is
+				// forged; the caller's context bounds the observation instead.
+				oleiosnotify.WithTimeout(0),
+				oleiosnotify.WithNotificationFunc(
+					func(_ oleiosnotify.CallbackContext, msg protocol.Message) error {
+						switch offer := msg.(type) {
+						case *oleiosnotify.MsgBlockOffer:
+							return enqueueLeiosPoint(offers, offer.Point)
+						case *oleiosnotify.MsgBlockTxsOffer:
+							return enqueueLeiosPoint(txOffers, offer.Point)
+						case *oleiosnotify.MsgVotesOffer:
+							for _, vote := range offer.PrototypeVotes {
+								vote.VoteSignature = append(
+									[]byte(nil), vote.VoteSignature...,
+								)
+								select {
+								case prototypeVotes <- vote:
+								default:
+								}
 							}
+							return nil
+						default:
+							return nil
 						}
-						return nil
-					default:
-						return nil
-					}
-				},
-			),
-		)),
+					},
+				),
+			)),
+		}, profile.RetryOptions,
 	)
 	if err != nil {
-		_ = rawConn.Close()
-		return nil, fmt.Errorf("handshake with LeiosNotify peer %s: %w", addr, err)
+		return nil, fmt.Errorf(
+			"handshake with LeiosNotify peer %s: %w",
+			addr,
+			err,
+		)
 	}
-	if protocol := conn.LeiosNotify(); protocol == nil || protocol.Client == nil {
+	if protocol := conn.LeiosNotify(); protocol == nil ||
+		protocol.Client == nil {
 		_ = conn.Close(context.WithoutCancel(ctx))
 		return nil, fmt.Errorf("LeiosNotify client unavailable on %s", addr)
 	}
@@ -165,19 +171,22 @@ func FetchLeiosEndorserBlock(
 	point pcommon.Point,
 ) ([][]byte, error) {
 	dialer := &net.Dialer{Timeout: leiosDevNetDialTimeout}
-	rawConn, err := dialer.DialContext(ctx, "tcp", addr)
-	if err != nil {
-		return nil, fmt.Errorf("dial LeiosFetch peer %s: %w", addr, err)
-	}
-	conn, err := ouroboros.NewConnection(
-		ouroboros.WithConnection(rawConn),
-		ouroboros.WithNetworkMagic(magic),
-		ouroboros.WithNodeToNode(true),
-		ouroboros.WithLeiosFetchConfig(oleiosfetch.NewConfig()),
+	profile := ntnprofile.NodeToNodeProfile{NetworkMagic: magic}
+	conn, _, err := connhandshake.Dial(ctx,
+		func(ctx context.Context) (net.Conn, error) {
+			return dialer.DialContext(ctx, "tcp", addr)
+		}, []ouroboros.ConnectionOptionFunc{
+			ouroboros.WithNetworkMagic(magic),
+			ouroboros.WithNodeToNode(true),
+			ouroboros.WithLeiosFetchConfig(oleiosfetch.NewConfig()),
+		}, profile.RetryOptions,
 	)
 	if err != nil {
-		_ = rawConn.Close()
-		return nil, fmt.Errorf("handshake with LeiosFetch peer %s: %w", addr, err)
+		return nil, fmt.Errorf(
+			"handshake with LeiosFetch peer %s: %w",
+			addr,
+			err,
+		)
 	}
 	defer conn.Close(context.WithoutCancel(ctx)) //nolint:errcheck
 
@@ -193,7 +202,10 @@ func FetchLeiosEndorserBlock(
 	}
 	manifestMessage, ok := manifestResponse.(*oleiosfetch.MsgBlock)
 	if !ok {
-		return nil, fmt.Errorf("unexpected EB manifest response %T", manifestResponse)
+		return nil, fmt.Errorf(
+			"unexpected EB manifest response %T",
+			manifestResponse,
+		)
 	}
 	manifest, err := lcommon.NewLeiosEndorserBlockFromCbor(
 		manifestMessage.BlockRaw,
@@ -202,7 +214,10 @@ func FetchLeiosEndorserBlock(
 		return nil, fmt.Errorf("decode EB manifest from %s: %w", addr, err)
 	}
 	if len(manifest.TransactionReferences) == 0 {
-		return nil, fmt.Errorf("EB at slot %d has no transaction references", point.Slot)
+		return nil, fmt.Errorf(
+			"EB at slot %d has no transaction references",
+			point.Slot,
+		)
 	}
 	bitmaps, err := leiosFetchBitmaps(len(manifest.TransactionReferences))
 	if err != nil {
@@ -214,11 +229,18 @@ func FetchLeiosEndorserBlock(
 		bitmaps,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("fetch EB transaction bodies from %s: %w", addr, err)
+		return nil, fmt.Errorf(
+			"fetch EB transaction bodies from %s: %w",
+			addr,
+			err,
+		)
 	}
 	txsMessage, ok := txsResponse.(*oleiosfetch.MsgBlockTxs)
 	if !ok {
-		return nil, fmt.Errorf("unexpected EB transaction response %T", txsResponse)
+		return nil, fmt.Errorf(
+			"unexpected EB transaction response %T",
+			txsResponse,
+		)
 	}
 	if len(txsMessage.TxsRaw) != len(manifest.TransactionReferences) {
 		return nil, fmt.Errorf(
@@ -243,7 +265,10 @@ func FetchLeiosEndorserBlock(
 			)
 		}
 		if got := lcommon.Blake2b256Hash(body); got != reference.TransactionHash {
-			return nil, fmt.Errorf("EB transaction body %d does not match its manifest hash", i)
+			return nil, fmt.Errorf(
+				"EB transaction body %d does not match its manifest hash",
+				i,
+			)
 		}
 		bodies[i] = body
 	}
@@ -304,7 +329,10 @@ func LeiosTransactionOutputsApplied(
 	}
 	query := conn.LocalStateQuery()
 	if query == nil || query.Client == nil {
-		return false, fmt.Errorf("LocalStateQuery client unavailable on %s", addr)
+		return false, fmt.Errorf(
+			"LocalStateQuery client unavailable on %s",
+			addr,
+		)
 	}
 	if err := query.Client.AcquireVolatileTip(); err != nil {
 		return false, fmt.Errorf("acquire ledger tip on %s: %w", addr, err)
@@ -315,7 +343,11 @@ func LeiosTransactionOutputsApplied(
 	for i, body := range bodies {
 		tx, err := safedecode.DijkstraBlockTransaction(body)
 		if err != nil {
-			return false, fmt.Errorf("decode fetched Dijkstra transaction %d: %w", i, err)
+			return false, fmt.Errorf(
+				"decode fetched Dijkstra transaction %d: %w",
+				i,
+				err,
+			)
 		}
 		for _, output := range tx.Produced() {
 			inputs = append(inputs, output.Id)
@@ -328,7 +360,11 @@ func LeiosTransactionOutputsApplied(
 	}
 	result, err := query.Client.GetUTxOByTxIn(inputs)
 	if err != nil {
-		return false, fmt.Errorf("query EB transaction outputs on %s: %w", addr, err)
+		return false, fmt.Errorf(
+			"query EB transaction outputs on %s: %w",
+			addr,
+			err,
+		)
 	}
 	return len(result.Results) > 0, nil
 }

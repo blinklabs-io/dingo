@@ -90,6 +90,45 @@ func TestLeiosPreparationMatchesSerial(t *testing.T) {
 	}
 }
 
+func TestLeiosPreparationReusesMatchingDecodedTransaction(t *testing.T) {
+	t.Parallel()
+	txs := preparationCandidates(t, 2)
+	baseline := prepareLeiosCandidate(txs[0])
+	require.NoError(t, baseline.err)
+
+	decoded, err := decodeMempoolTx(txs[0])
+	require.NoError(t, err)
+	txs[0].Decoded = decoded
+	matching := prepareLeiosCandidate(txs[0])
+	require.NoError(t, matching.err)
+	require.Same(t, decoded, matching.tx)
+	require.Equal(t, baseline.blockTx, matching.blockTx)
+
+	other, err := decodeMempoolTx(txs[1])
+	require.NoError(t, err)
+	txs[0].Decoded = other
+	stale := prepareLeiosCandidate(txs[0])
+	require.NoError(t, stale.err)
+	require.NotSame(t, other, stale.tx)
+	require.Equal(t, baseline.tx.Cbor(), stale.tx.Cbor())
+	require.Equal(t, baseline.blockTx, stale.blockTx)
+
+	txs[0].Decoded = decoded
+	txs[0].Type++
+	withoutDecoded := txs[0]
+	withoutDecoded.Decoded = nil
+	want := prepareLeiosCandidate(withoutDecoded)
+	wrongType := prepareLeiosCandidate(txs[0])
+	require.Equal(t, want.blockTx, wrongType.blockTx)
+	if want.err != nil {
+		require.EqualError(t, wrongType.err, want.err.Error())
+	} else {
+		require.NoError(t, wrongType.err)
+		require.NotSame(t, decoded, wrongType.tx)
+		require.Equal(t, want.tx.Cbor(), wrongType.tx.Cbor())
+	}
+}
+
 func TestLeiosPreparationCancellationJoinsAndBoundsWork(t *testing.T) {
 	t.Parallel()
 	txs := preparationCandidates(t, 3*leiosPreparationWindow)
@@ -239,6 +278,55 @@ func TestLeiosPreparationReturnsHeadBeforeLaterCandidate(t *testing.T) {
 	require.Equal(t, txs[1].Hash, second.mempool.Hash)
 }
 
+func TestLeiosPreparationOutOfOrderBatchCompletion(t *testing.T) {
+	t.Parallel()
+	txs := preparationCandidates(t, leiosPreparationWindow)
+	p := newLeiosCandidatePreparation(txs, 4)
+	defer p.close()
+	releaseHead := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(releaseHead) }) }
+	defer unblock()
+	laterDone := make(chan struct{})
+	var laterCount atomic.Int64
+	original := p.prepare
+	p.prepare = func(tx MempoolTransaction) preparedLeiosCandidate {
+		if tx.Hash == txs[0].Hash {
+			<-releaseHead
+		}
+		result := original(tx)
+		if tx.Hash != txs[0].Hash &&
+			laterCount.Add(1) == int64(len(txs)-1) {
+			close(laterDone)
+		}
+		return result
+	}
+	type result struct {
+		candidate preparedLeiosCandidate
+		err       error
+	}
+	first := make(chan result, 1)
+	go func() {
+		candidate, err := p.next(t.Context())
+		first <- result{candidate: candidate, err: err}
+	}()
+	testutil.RequireReceive(
+		t, laterDone, 5*time.Second,
+		"later candidates complete while the head is blocked",
+	)
+	unblock()
+	ready := testutil.RequireReceive(
+		t, first, 5*time.Second, "blocked head becomes available",
+	)
+	require.NoError(t, ready.err)
+	require.Equal(t, txs[0].Hash, ready.candidate.mempool.Hash)
+	for i := 1; i < len(txs); i++ {
+		candidate, err := p.next(t.Context())
+		require.NoError(t, err)
+		require.Equal(t, txs[i].Hash, candidate.mempool.Hash)
+	}
+}
+
 func TestLeiosPreparationCloseJoinsRunningWorkers(t *testing.T) {
 	t.Parallel()
 	txs := preparationCandidates(t, 2)
@@ -302,5 +390,27 @@ func BenchmarkLeiosPreparation(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func BenchmarkLeiosPreparationDecoded(b *testing.B) {
+	txs := preparationCandidates(b, 8854)
+	for i := range txs {
+		decoded, err := decodeMempoolTx(txs[i])
+		if err != nil {
+			b.Fatal(err)
+		}
+		txs[i].Decoded = decoded
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		p := newLeiosCandidatePreparation(txs, 1)
+		for range txs {
+			candidate, err := p.next(b.Context())
+			if err != nil || candidate.err != nil {
+				b.Fatal(err, candidate.err)
+			}
+		}
+		p.close()
 	}
 }

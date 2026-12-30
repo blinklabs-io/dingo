@@ -23,6 +23,7 @@ import (
 	"hash"
 	"log/slog"
 	"math"
+	"runtime/debug"
 	"time"
 
 	"github.com/blinklabs-io/dingo/internal/tracing"
@@ -48,6 +49,13 @@ type MempoolTransaction struct {
 	Hash string
 	Cbor []byte
 	Type uint
+	// Decoded may carry the transaction parsed while ordering a forging snapshot.
+	// Its CBOR must match Cbor; otherwise the builder decodes Cbor itself.
+	Decoded ledger.Transaction
+	// ReferenceScriptsBytes is the transaction's non-distinct
+	// reference-script size as the mempool measured it at admission. It
+	// counts against the block's reference-script limit.
+	ReferenceScriptsBytes uint64
 }
 
 // MempoolProvider provides access to mempool transactions.
@@ -377,10 +385,15 @@ type DefaultBlockBuilder struct {
 	epochNonce      EpochNonceProvider
 	creds           *PoolCredentials
 	txValidator     TxValidator
-	// leiosHeaderExtension selects the 12-field Dijkstra header body for
-	// every ranking block, not only those carrying Leios data.
-	leiosHeaderExtension bool
-	protocolMinor        uint64
+	// Legacy chains may still use the old Praos body until Leios data requires
+	// the extension; current Dijkstra always signs the twelve-field body.
+	leiosHeaderExtension      bool
+	dijkstraLegacyPraosHeader bool
+	protocolMinor             uint64
+	// onTxValidationPanic receives a panic recovered from re-validating one
+	// transaction. It logs it until NewBlockForger replaces it with the
+	// forger's reporter, which also counts it.
+	onTxValidationPanic func(recovered any)
 }
 
 // BlockBuilderConfig holds configuration for the DefaultBlockBuilder.
@@ -396,14 +409,12 @@ type BlockBuilderConfig struct {
 	// When nil, ledger-level re-validation is skipped (but
 	// intra-block double-spend detection still applies).
 	TxValidator TxValidator
-	// LeiosHeaderExtension makes every Dijkstra ranking block carry the
-	// ouroboros-leios prototype header extension (leios_certified and
-	// leios_announcement, a 12-field header body). Set it only on a network
-	// whose peers expect the prototype header (Musashi, or leios run mode).
-	// Left unset, a Dijkstra block gets the 12-field body only when
-	// it carries Leios data; any other block gets the 10-field Praos body
-	// that cardano-node 11.2.0 produces and requires.
+	// LeiosHeaderExtension forces the twelve-field header on a legacy chain
+	// when it carries the Leios prototype. Current Dijkstra always uses it.
 	LeiosHeaderExtension bool
+	// DijkstraLegacyPraosHeader preserves the ten-field header body only for
+	// an exact historical chain selected by its canonical configuration.
+	DijkstraLegacyPraosHeader bool
 	// CIP0203Enabled includes the linker-populated Dingo release version.
 	CIP0203Enabled bool
 }
@@ -445,12 +456,40 @@ func NewDefaultBlockBuilder(
 		creds:           cfg.Credentials,
 		txValidator:     cfg.TxValidator,
 
-		leiosHeaderExtension: cfg.LeiosHeaderExtension,
+		leiosHeaderExtension:      cfg.LeiosHeaderExtension,
+		dijkstraLegacyPraosHeader: cfg.DijkstraLegacyPraosHeader,
+		onTxValidationPanic: func(recovered any) {
+			cfg.Logger.Error(
+				"transaction validation panic recovered",
+				"component", "forging",
+				"panic", recovered,
+				"stack", string(debug.Stack()),
+			)
+		},
 	}, nil
+}
+
+// setTxValidationPanicReporter replaces the reporter of re-validation panics.
+// It must be called before the first build.
+func (b *DefaultBlockBuilder) setTxValidationPanicReporter(
+	report func(recovered any),
+) {
+	b.onTxValidationPanic = report
 }
 
 // BuildBlock creates a new block for the given slot, extending the live chain
 // tip. Returns the block and its CBOR encoding.
+// TxValidationSettledChan forwards the TxValidator's settled channel, so the
+// forger can wait out a ledger transition that made selection stale. It
+// returns nil when the TxValidator cannot report one.
+func (b *DefaultBlockBuilder) TxValidationSettledChan() <-chan struct{} {
+	settler, ok := b.txValidator.(txValidationSettler)
+	if !ok {
+		return nil
+	}
+	return settler.TxValidationSettledChan()
+}
+
 func (b *DefaultBlockBuilder) BuildBlock(ctx context.Context,
 	slot uint64,
 	kesPeriod uint64,
@@ -731,14 +770,11 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 	}
 
 	var (
-		// Per-tx CBOR is captured as raw bytes so block construction
-		// is era-agnostic at the slice level. Initialize as non-nil
-		// empty so encoding emits 0x80 (empty array), not 0xF6 (null);
-		// the Cardano CDDL requires arrays here.
+		// An empty Dijkstra transaction array must encode as 0x80, not null.
 		transactions           = []cbor.RawMessage{}
-		transactionBodies      = []cbor.RawMessage{}
-		transactionWitnessSets = []cbor.RawMessage{}
-		transactionMetadataSet = make(map[uint]cbor.RawMessage)
+		transactionBodies      []cbor.RawMessage
+		transactionWitnessSets []cbor.RawMessage
+		transactionMetadataSet map[uint]cbor.RawMessage
 		invalidTransactions    = []uint{}
 		blockSize              uint64
 		encodedBodySize        segmentedBodySize
@@ -754,6 +790,19 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 		maxBlockSize     = limits.maxBlockSize
 		maxExUnits       = limits.maxExUnits
 	)
+	// totalRefScripts sums the selected transactions' admission
+	// measures. That measure resolves every input and reference
+	// input against the pool's view, so it is never below what the
+	// ledger's block rule counts for a transaction that passed
+	// re-validation, and the sum keeps the block within the rule.
+	var totalRefScripts uint64
+	if limits.era != eraDijkstra {
+		// Earlier eras encode body, witness, and metadata components
+		// separately, including empty arrays and maps.
+		transactionBodies = []cbor.RawMessage{}
+		transactionWitnessSets = []cbor.RawMessage{}
+		transactionMetadataSet = make(map[uint]cbor.RawMessage)
+	}
 
 	b.logger.Debug(
 		"protocol parameter limits",
@@ -769,6 +818,7 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 	// left of the slot -- and the empty-body fallback in particular runs
 	// only because the slot budget has already run out.
 	var mempoolTxs []MempoolTransaction
+	boundRefScripts := false
 	endContext()
 	endSnapshot := beginForgePhase(ctx, "block.forge.mempool_snapshot")
 	switch {
@@ -809,6 +859,10 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 		}
 	default:
 		mempoolTxs = b.mempool.Transactions()
+		// A prepared ranking prefix was bounded by the exact block
+		// measure when it was partitioned; mempool candidates are bounded
+		// here by their admission measures.
+		boundRefScripts = limits.era.limitsRefScripts()
 	}
 	if tracing.Enabled() {
 		endSnapshot(attribute.Int("mempool.snapshot_count", len(mempoolTxs)))
@@ -853,6 +907,7 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 	) error {
 		endSelection := beginForgePhase(ctx, "block.forge.select")
 		defer endSelection()
+		var txInputKeys []utxoref.Key
 		if limits.era == eraDijkstra {
 			// Base the cheap screen on the encoded size of an empty
 			// body rather than on zero, so it accounts for the body
@@ -894,7 +949,7 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 					"transaction selection stopped at the slot deadline",
 					"component", "forging",
 					"slot", slot,
-					"selected_tx_count", len(transactionBodies),
+					"selected_tx_count", len(transactions),
 					"mempool_tx_count", len(mempoolTxs),
 				)
 				break
@@ -914,12 +969,20 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 				continue
 			}
 
-			// Decode the transaction CBOR into a typed era-specific
-			// transaction via the mempool's tx-type tag. The decoded
+			// Use the transaction parsed during fee-density ordering when it
+			// belongs to these bytes; otherwise decode via the mempool's tag. The typed
 			// instance is used only for in-memory inspection (Inputs,
 			// Witnesses, AuxiliaryData) — its raw body / witness CBOR
 			// is what gets stitched into the block below.
-			fullTx, err := decodeMempoolTx(mempoolTx)
+			fullTx := mempoolTx.Decoded
+			var err error
+			if fullTx != nil && (fullTx.Type() != int(mempoolTx.Type) ||
+				!bytes.Equal(fullTx.Cbor(), mempoolTx.Cbor)) {
+				fullTx = nil
+			}
+			if fullTx == nil {
+				fullTx, err = decodeMempoolTx(mempoolTx)
+			}
 			if err != nil {
 				b.logger.Debug(
 					"failed to decode full transaction, skipping",
@@ -943,7 +1006,7 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 			// Dijkstra normalizes those bytes before placing the tx inline
 			// in the block body.
 			fullTxCbor := fullTx.Cbor()
-			bodyBytes, witnessBytes, extractErr := splitTxCbor(fullTxCbor)
+			parts, partCount, extractErr := splitTxCborParts(fullTxCbor)
 			if extractErr != nil {
 				b.logger.Debug(
 					"failed to split tx CBOR into body+witnesses, skipping",
@@ -953,11 +1016,13 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 				)
 				continue
 			}
+			bodyBytes := cbor.RawMessage(parts[0])
+			witnessBytes := cbor.RawMessage(parts[1])
 			blockTxCbor := cbor.RawMessage(fullTxCbor)
 			if limits.era == eraDijkstra {
 				var normalizeErr error
-				blockTxCbor, normalizeErr = dijkstraBlockTransactionCbor(
-					fullTxCbor,
+				blockTxCbor, normalizeErr = dijkstraBlockTransactionParts(
+					parts, partCount,
 				)
 				if normalizeErr != nil {
 					b.logger.Debug(
@@ -1004,11 +1069,17 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 			// withTxValidationSession above/below), so every
 			// transaction in this candidate is checked against the
 			// same UTxO set and protocol parameters.
-			if err := validate(
-				fullTx,
-				consumedInputs,
-				createdOutputs,
-				pendingAccounts,
+			if err := guardTxValidation(
+				mempoolTx.Hash,
+				b.onTxValidationPanic,
+				func() error {
+					return validate(
+						fullTx,
+						consumedInputs,
+						createdOutputs,
+						pendingAccounts,
+					)
+				},
 			); err != nil {
 				b.logger.Debug(
 					"skipping transaction - failed re-validation",
@@ -1022,9 +1093,10 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 			// Check for intra-block double-spends using the consensus spent
 			// set. A phase-2-invalid transaction consumes collateral, not
 			// its regular inputs.
-			txInputKeys := make([]utxoref.Key, 0, len(fullTx.Consumed()))
+			consumed := fullTx.Consumed()
+			txInputKeys = txInputKeys[:0]
 			doubleSpend := false
-			for _, input := range fullTx.Consumed() {
+			for _, input := range consumed {
 				key := utxoref.ForInput(input)
 				if _, exists := consumedInputs[key]; exists {
 					b.logger.Debug(
@@ -1076,7 +1148,25 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 				continue
 			}
 
-			// Handle metadata encoding before adding transaction.
+			// Check the block's reference-script limit - skip this tx
+			// but continue trying others, matching the ExUnits behavior
+			// above.
+			candidateRefScripts := totalRefScripts +
+				mempoolTx.ReferenceScriptsBytes
+			if boundRefScripts &&
+				(candidateRefScripts < totalRefScripts ||
+					candidateRefScripts > limits.maxRefScriptSize) {
+				b.logger.Debug(
+					"tx exceeds remaining reference script budget, skipping",
+					"component", "forging",
+					"tx_hash", mempoolTx.Hash,
+					"current_ref_script_bytes", totalRefScripts,
+					"tx_ref_script_bytes", mempoolTx.ReferenceScriptsBytes,
+					"max_ref_script_bytes", limits.maxRefScriptSize,
+				)
+				continue
+			}
+
 			var metadataCbor cbor.RawMessage
 			if aux := fullTx.AuxiliaryData(); aux != nil {
 				ac := aux.Cbor()
@@ -1106,29 +1196,11 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 				// block, so letting it stop selection would shorten the
 				// block for a reason unrelated to fullness -- on a
 				// mempool re-validating badly, that is most of it.
-				candidateTransactions := make(
-					[]cbor.RawMessage,
-					0,
-					len(transactions)+1,
-				)
-				candidateTransactions = append(
-					candidateTransactions,
-					transactions...)
-				candidateTransactions = append(
-					candidateTransactions,
+				candidateBodySize := dijkstraBodySizeWithTransaction(
+					dijkstraBodySize,
+					len(transactions),
 					blockTxCbor,
 				)
-				candidateBodyCbor, encodeErr := encodeDijkstraBlockBodyCbor(
-					candidateTransactions,
-					nil,
-				)
-				if encodeErr != nil {
-					return fmt.Errorf(
-						"failed to encode candidate Dijkstra block body: %w",
-						encodeErr,
-					)
-				}
-				candidateBodySize := uint64(len(candidateBodyCbor))
 				if candidateBodySize > maxBlockSize {
 					b.logger.Debug(
 						"block body size limit reached",
@@ -1155,24 +1227,37 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 					break
 				}
 				encodedBodySize = candidateSize
+				if limits.era.hasInvalidTxs() && !fullTx.IsValid() {
+					invalidTransactions = append(invalidTransactions, uint(len(transactions)))
+				}
+				transactionBodies = append(transactionBodies, bodyBytes)
+				transactionWitnessSets = append(
+					transactionWitnessSets,
+					witnessBytes,
+				)
+				if metadataCbor != nil {
+					transactionMetadataSet[uint(len(transactions))] = metadataCbor
+				}
 			}
-			if limits.era != eraDijkstra && limits.era.hasInvalidTxs() && !fullTx.IsValid() {
-				invalidTransactions = append(invalidTransactions, uint(len(transactionBodies)))
-			}
-			transactionBodies = append(transactionBodies, bodyBytes)
-			transactionWitnessSets = append(
-				transactionWitnessSets,
-				witnessBytes,
-			)
 			transactions = append(transactions, blockTxCbor)
-			if metadataCbor != nil {
-				transactionMetadataSet[uint(len(transactionBodies))-1] = metadataCbor
-			}
 			blockSize += txSize
+			if len(transactions) == 1 {
+				// The first admitted transaction gives a body-size-based hint
+				// without reserving maps for a block that selects none. Cap the
+				// hint because later transactions may be larger or fail validation.
+				overlayHint := int(max(1, min(
+					uint64(len(mempoolTxs)),
+					maxBlockSize/max(txSize, 1),
+					1024,
+				)))
+				consumedInputs = make(map[utxoref.Key]struct{}, overlayHint)
+				createdOutputs = make(map[utxoref.Key]lcommon.Utxo, overlayHint)
+			}
 			// Safe to assign: overflow was already checked
 			// via SafeAddExUnits when computing
 			// candidateExUnits above.
 			totalExUnits = candidateExUnits
+			totalRefScripts = candidateRefScripts
 
 			// Record consumed inputs so later transactions in this
 			// block cannot spend the same UTxOs.
@@ -1191,7 +1276,7 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 				"component", "forging",
 				"tx_size", txSize,
 				"block_size", blockSize,
-				"tx_count", len(transactionBodies),
+				"tx_count", len(transactions),
 				"total_memory", totalExUnits.Memory,
 				"total_steps", totalExUnits.Steps,
 			)
@@ -1315,23 +1400,23 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 		)
 	}
 
-	// Encode the transaction metadata set (always non-nil, initialized above).
 	endAssembly := beginForgePhase(ctx, "block.forge.assemble")
 	defer endAssembly()
-	metadataCbor, err := cbor.Encode(transactionMetadataSet)
-	if err != nil {
-		return nil, nil, fmt.Errorf(
-			"failed to encode transaction metadata set: %w",
-			err,
-		)
-	}
 	var metadataSet lcommon.TransactionMetadataSet
-	err = metadataSet.UnmarshalCBOR(metadataCbor)
-	if err != nil {
-		return nil, nil, fmt.Errorf(
-			"failed to unmarshal transaction metadata set: %w",
-			err,
-		)
+	if limits.era != eraDijkstra {
+		metadataCbor, err := cbor.Encode(transactionMetadataSet)
+		if err != nil {
+			return nil, nil, fmt.Errorf(
+				"failed to encode transaction metadata set: %w",
+				err,
+			)
+		}
+		if err := metadataSet.UnmarshalCBOR(metadataCbor); err != nil {
+			return nil, nil, fmt.Errorf(
+				"failed to unmarshal transaction metadata set: %w",
+				err,
+			)
+		}
 	}
 
 	// Compute the era-specific block body hash. Shelley through Conway hash
@@ -1512,7 +1597,7 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 			ProtoMinorVersion:    b.protocolMinor,
 		}
 	} else if limits.era == eraDijkstra &&
-		(b.leiosHeaderExtension || !leios.empty() || leiosCert != nil) {
+		(!b.dijkstraLegacyPraosHeader || b.leiosHeaderExtension || !leios.empty() || leiosCert != nil) {
 		leiosAnnouncement, err := dijkstraLeiosAnnouncementForHeader(leios)
 		if err != nil {
 			return nil, nil, err
@@ -1681,7 +1766,7 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 			"component", "forging",
 			"era", limits.era,
 			"proto_major", limits.protoMajor,
-			"tx_count", len(transactionBodies),
+			"tx_count", len(transactions),
 			"block_cbor_len", len(blockCbor),
 			"error", err,
 			"diagnostics", forgedBlockDiagnostics(blockCbor),
@@ -1701,7 +1786,7 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 		"block_number", ledgerBlock.BlockNumber(),
 		"prev_hash", ledgerBlock.PrevHash(),
 		"block_size", blockSize,
-		"tx_count", len(transactionBodies),
+		"tx_count", len(transactions),
 		"total_memory", totalExUnits.Memory,
 		"total_steps", totalExUnits.Steps,
 	)

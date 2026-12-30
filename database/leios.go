@@ -31,8 +31,9 @@ import (
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 )
 
-// leiosStoreState lazily opens the LeiosDB. A node that never touches an
-// endorser block never creates the store or its directory.
+// leiosStoreState lazily opens the LeiosDB. The store and its directory are
+// created on first use, which a node with a data directory reaches at startup
+// through the Leios store migration and the evidence watermark restore.
 type leiosStoreState struct {
 	store leiosdb.Store
 	// owned is set when the Database opened the store itself and so closes it.

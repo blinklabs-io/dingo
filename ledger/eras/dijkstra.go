@@ -445,6 +445,9 @@ func ValidateTxDijkstra(
 	// phase-2 copy and each sub-transaction get their own entries.
 	// Capability lookups, including blsstate.ProviderFor, unwrap it.
 	ls = lcommon.NewTransactionScopedLedgerState(ls)
+	if ls == nil {
+		return ErrNilLedgerState
+	}
 	errs := []error{}
 	// Phase-1 rules apply to every transaction regardless of its declared
 	// phase-2 result. A declared-invalid transaction still has to prove its

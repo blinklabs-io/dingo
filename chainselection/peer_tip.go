@@ -366,6 +366,21 @@ func (p *PeerChainTip) recordObservedTipHistory(
 	tip ochainsync.Tip,
 	maxEntries uint64,
 ) {
+	p.recordObservedTipHistoryWithOwnership(tip, maxEntries, false)
+}
+
+func (p *PeerChainTip) recordOwnedObservedTipHistory(
+	tip ochainsync.Tip,
+	maxEntries uint64,
+) {
+	p.recordObservedTipHistoryWithOwnership(tip, maxEntries, true)
+}
+
+func (p *PeerChainTip) recordObservedTipHistoryWithOwnership(
+	tip ochainsync.Tip,
+	maxEntries uint64,
+	owned bool,
+) {
 	if p == nil {
 		return
 	}
@@ -382,10 +397,10 @@ func (p *PeerChainTip) recordObservedTipHistory(
 			tip.Point.Slot {
 		p.observedTipHistory = p.observedTipHistory[:len(p.observedTipHistory)-1]
 	}
-	p.observedTipHistory = append(
-		p.observedTipHistory,
-		cloneObservedTip(tip),
-	)
+	if !owned {
+		tip = cloneObservedTip(tip)
+	}
+	p.observedTipHistory = append(p.observedTipHistory, tip)
 	// #nosec G115 -- a slice length is non-negative and always fits uint64.
 	for maxEntries > 0 &&
 		uint64(len(p.observedTipHistory)) > maxEntries {
@@ -429,6 +444,20 @@ func (p *PeerChainTip) recordObservedLinkedPoint(
 	trackHashes bool,
 	link deliveredLink,
 ) {
+	p.recordObservedLinkedPointWithOwnership(
+		point, blockNumber, window, maxPoints, trackHashes, link, false,
+	)
+}
+
+func (p *PeerChainTip) recordObservedLinkedPointWithOwnership(
+	point ocommon.Point,
+	blockNumber uint64,
+	window uint64,
+	maxPoints uint64,
+	trackHashes bool,
+	link deliveredLink,
+	owned bool,
+) {
 	if p == nil {
 		return
 	}
@@ -466,6 +495,10 @@ func (p *PeerChainTip) recordObservedLinkedPoint(
 		)
 	}
 	if trackHashes {
+		frontierPoint := point
+		if !owned {
+			frontierPoint = clonePoint(point)
+		}
 		var tailBlock uint64
 		if len(p.observedPoints) > 0 {
 			// #nosec G115 -- the retained slice is bounded by maxPoints.
@@ -487,7 +520,7 @@ func (p *PeerChainTip) recordObservedLinkedPoint(
 			p.observedPoints = windowAppend(
 				&p.observedPointsRef,
 				p.observedPoints,
-				clonePoint(point),
+				frontierPoint,
 				pointsEqual,
 			)
 		case len(p.observedPoints) == 0:
@@ -495,7 +528,7 @@ func (p *PeerChainTip) recordObservedLinkedPoint(
 			p.observedPoints = windowAppend(
 				&p.observedPointsRef,
 				p.observedPoints,
-				clonePoint(point),
+				frontierPoint,
 				pointsEqual,
 			)
 		case p.observedPoints[len(p.observedPoints)-1].Slot == slot &&
@@ -503,7 +536,7 @@ func (p *PeerChainTip) recordObservedLinkedPoint(
 			p.observedPoints = windowAppend(
 				&p.observedPointsRef,
 				windowTruncate(p.observedPoints, len(p.observedPoints)-1),
-				clonePoint(point),
+				frontierPoint,
 				pointsEqual,
 			)
 		case p.observedPoints[len(p.observedPoints)-1].Slot < slot &&
@@ -513,7 +546,7 @@ func (p *PeerChainTip) recordObservedLinkedPoint(
 			p.observedPoints = windowAppend(
 				&p.observedPointsRef,
 				p.observedPoints,
-				clonePoint(point),
+				frontierPoint,
 				pointsEqual,
 			)
 		default:
@@ -525,7 +558,7 @@ func (p *PeerChainTip) recordObservedLinkedPoint(
 			p.observedPoints = windowAppend(
 				&p.observedPointsRef,
 				nil,
-				clonePoint(point),
+				frontierPoint,
 				pointsEqual,
 			)
 		}

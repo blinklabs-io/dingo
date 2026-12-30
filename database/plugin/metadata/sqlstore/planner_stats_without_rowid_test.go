@@ -244,8 +244,8 @@ func TestOptimizePlannerStatsEstimatesClusteredHoldings(t *testing.T) {
 	for _, query := range []string{
 		`INSERT INTO "transaction" (id, hash) SELECT i, randomblob(32) FROM n`,
 		`INSERT INTO utxo
-    (id, tx_id, output_idx, credential_tag, staking_key, added_slot, amount)
-SELECT i, i, 0, 0, randomblob(28), i, '1' FROM n`,
+    (id, tx_id, output_idx, credential_tag, staking_key_id, added_slot, amount)
+SELECT i, i, 0, 0, i, i, '1' FROM n`,
 		`INSERT INTO asset_identity (id, policy_id, name)
 SELECT i, randomblob(28), CAST(printf('a%07d', i) AS BLOB) FROM n
 WHERE i <= 25011`,

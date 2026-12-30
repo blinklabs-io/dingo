@@ -100,6 +100,13 @@ type RewardWithdrawalReader interface {
 // the boundary slot, which no block advances the tip to, so a tip at the
 // snapshot slot does not show that the pool states are still SNAP's.
 func (ls *LedgerState) boundaryCurrent(txn ledgerdb.Txn, slot uint64) bool {
+	// A staged rollback to or before slot discards every change past the
+	// target, so the set's tip and journals describe a chain txn no longer
+	// sees. Its views apply the rollback themselves, and a history read
+	// cannot be answered over staged changes.
+	if rolledBack, current := ls.stagedRollbackView(txn, slot); rolledBack {
+		return current
+	}
 	tr, ok := ls.readSet(txn).(UtxoSetTipReader)
 	if !ok {
 		return false
@@ -127,6 +134,51 @@ func (ls *LedgerState) boundaryCurrent(txn ledgerdb.Txn, slot uint64) bool {
 	}
 	ls.utxoSetMu.Unlock()
 	return !ls.poolsChangedAfter(txn, slot)
+}
+
+// stagedRollbackView reports whether a batch txn sees rolls the set back to
+// slot or earlier and, if so, whether the view after the last such rollback
+// is still the state at slot: no batch from that rollback on stages a block
+// past slot, and no other transaction's batch changes a pool after it. The
+// reader's own pool changes are part of its view, as in
+// stagedPoolsChangedAfter.
+func (ls *LedgerState) stagedRollbackView(
+	txn ledgerdb.Txn,
+	slot uint64,
+) (rolledBack, current bool) {
+	ls.utxoSetApplyMu.RLock()
+	defer ls.utxoSetApplyMu.RUnlock()
+	var own *utxoSetBatch
+	if txn != nil {
+		ls.utxoSetMu.Lock()
+		own = ls.utxoSetBatches[txn]
+		ls.utxoSetMu.Unlock()
+	}
+	batches := ls.utxoSetBatchesSeenBy(ls.pinOf(txn), own)
+	ls.utxoSetMu.Lock()
+	defer ls.utxoSetMu.Unlock()
+	for _, b := range batches {
+		if to := batchRollbackTo(b); to != nil && *to <= slot {
+			rolledBack, current = true, true
+		}
+		if !current {
+			continue
+		}
+		if b.tip != nil && b.tip.Slot > slot {
+			current = false
+			continue
+		}
+		if b == own {
+			continue
+		}
+		for _, c := range b.pools {
+			if c.Slot > slot {
+				current = false
+				break
+			}
+		}
+	}
+	return rolledBack, current
 }
 
 // poolsChangedAfter reports whether a pool changed after slot in the set's

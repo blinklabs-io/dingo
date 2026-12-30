@@ -262,6 +262,9 @@ func (ls *LedgerState) setLatestNonce(
 type utxoSetPin struct {
 	set     UtxoSetWriter
 	batches []*utxoSetBatch
+	// release closes set when the transaction finishes, unless takeSetSnapshot
+	// gave set to another owner.
+	release func()
 }
 
 // pinSetReadsResult pins the set snapshot and committed batches until txn
@@ -279,8 +282,7 @@ func (ls *LedgerState) pinSetReadsResult(
 	if _, ok := set.(UtxoSetHistory); !ok {
 		return errors.New("query views need UTxO history")
 	}
-	pin := &utxoSetPin{}
-	release := func() {}
+	pin := &utxoSetPin{release: func() {}}
 	var snapshotErr error
 	if sn, ok := set.(UtxoSetSnapshotter); ok {
 		err := func() error {
@@ -294,7 +296,7 @@ func (ls *LedgerState) pinSetReadsResult(
 			defer ls.utxoSetApplyMu.RUnlock()
 			set, rel, err := sn.SnapshotUtxoSet()
 			if err == nil {
-				pin.set, release = set, rel
+				pin.set, pin.release = set, rel
 				if atCommitAnchor {
 					pin.batches = ls.utxoSetBatchesAtCommitAnchor()
 				} else {
@@ -340,10 +342,29 @@ func (ls *LedgerState) pinSetReadsResult(
 		if meta != nil {
 			delete(ls.utxoSetPinsByMeta, meta)
 		}
+		release := pin.release
 		ls.utxoSetMu.Unlock()
 		release()
 	})
 	return snapshotErr
+}
+
+// takeSetSnapshot gives the caller the set snapshot that txn is pinned to: the
+// snapshot stays open after txn finishes, until the caller runs release. set is
+// nil when txn holds no snapshot. Nothing else may read through txn. The pin's
+// batches are not part of the snapshot; a query view's pin has none (see
+// openQueryViewSnapshot).
+func (ls *LedgerState) takeSetSnapshot(
+	txn ledgerdb.Txn,
+) (set UtxoSetWriter, release func()) {
+	ls.utxoSetMu.Lock()
+	defer ls.utxoSetMu.Unlock()
+	pin := ls.utxoSetPins[txn]
+	if pin == nil || pin.set == nil {
+		return nil, nil
+	}
+	release, pin.release = pin.release, func() {}
+	return pin.set, release
 }
 
 // pinOf returns the pin of txn, nil for a transaction that is not pinned.

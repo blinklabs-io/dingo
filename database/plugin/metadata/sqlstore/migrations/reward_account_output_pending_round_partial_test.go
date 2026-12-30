@@ -83,7 +83,7 @@ INSERT INTO reward_account_output (
 	runner := migrations.Runner{
 		DB:       db,
 		Dialect:  "sqlite",
-		Registry: registry,
+		Registry: registry[:index+1],
 		Locker:   migrations.NewFileLocker(path + ".migrate.lock"),
 	}
 	require.NoError(t, runner.Run(ctx))

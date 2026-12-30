@@ -192,6 +192,10 @@ func (ls *LedgerState) queryShelleyStakePoolState(
 		if err != nil {
 			return nil, err
 		}
+		deposit, ok := deposits[string(reg.PoolKeyHash)]
+		if !ok {
+			return nil, registeredDepositMissing("pool", reg.PoolKeyHash)
+		}
 		entry := olocalstatequery.StakePoolStateEntry{
 			Vrf:    params.VrfKeyHash,
 			Pledge: params.Pledge,
@@ -205,7 +209,7 @@ func (ls *LedgerState) queryShelleyStakePoolState(
 			},
 			Relays:        params.Relays,
 			Metadata:      params.Metadata,
-			Deposit:       deposits[string(reg.PoolKeyHash)],
+			Deposit:       deposit,
 			NumDelegators: int(delegatorCounts[string(reg.PoolKeyHash)]), // #nosec G115 -- bounded by the account table
 		}
 		if params.Owners != nil {
@@ -217,9 +221,14 @@ func (ls *LedgerState) queryShelleyStakePoolState(
 		// whose slot the epoch history cannot place, where rotation's own
 		// fallback cannot place it either. It is left out rather than
 		// reported with an invented epoch.
-		if params.BlsKey != nil && reg.LeiosKeyRegistrationEpoch != nil {
+		//
+		// The state reports the key and its epoch and never the proof, so a
+		// key imported from a snapshot without one is reported here although
+		// the pool parameters, which encode a key with its proof, omit it.
+		if includeBlsKey && len(reg.LeiosKeyPublic) > 0 &&
+			reg.LeiosKeyRegistrationEpoch != nil {
 			entry.BlsKey = &olocalstatequery.BlsKeyState{
-				Key:          params.BlsKey.PublicKey,
+				Key:          reg.LeiosKeyPublic,
 				RegisteredIn: *reg.LeiosKeyRegistrationEpoch,
 			}
 		}

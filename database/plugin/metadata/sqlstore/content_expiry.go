@@ -105,12 +105,14 @@ func (s *Store) PrepareBlockExpiry(
 // above the rollback point, which the rollback abandons; their carriers above
 // it were deleted with their transactions. Such a row is first carried there,
 // or was moved there because every earlier carrier's block had expired
-// (PrepareBlockExpiry, expiredContentConflict). In the second case a surviving
+// (PrepareBlockExpiry, contentConflict). In the second case a surviving
 // carrier still holds the bytes in an expired block, so the row is kept as an
 // expired-payload marker naming the newest one. Otherwise no canonical
 // transaction carries the row and it is deleted, so the same transaction
 // applied in a replacement block writes it afresh instead of leaving it
-// naming a body that is released later.
+// naming a body that is released later. A datum an output still names by id,
+// live or spent, is reverted to an unrevealed row instead, which the
+// replacement block's reveal fills in place.
 func (s *Store) rollbackContentRows(
 	ctx context.Context,
 	db queryer,
@@ -136,11 +138,28 @@ func (s *Store) rollbackContentRows(
 			if err != nil {
 				return err
 			}
-			if marker == nil {
+			named := false
+			if marker == nil && c.table == "datum" {
+				// The abandoned blocks' outputs were deleted above, so an
+				// output naming the row is one of an earlier block.
+				named, err = datumNamedByOutput(ctx, db, row.key)
+				if err != nil {
+					return err
+				}
+			}
+			switch {
+			case named:
+				// The row reverts to unrevealed, and the replacement
+				// block's reveal fills it in place.
+				_, err = db.ExecContext(ctx, fmt.Sprintf(
+					"UPDATE %s SET %s = ?, %s = 0 WHERE %s = ?",
+					c.table, c.column, c.slot, c.key,
+				), []byte{}, row.key)
+			case marker == nil:
 				_, err = db.ExecContext(ctx, fmt.Sprintf(
 					"DELETE FROM %s WHERE %s = ?", c.table, c.key,
 				), row.key)
-			} else {
+			default:
 				_, err = db.ExecContext(ctx, fmt.Sprintf(
 					"UPDATE %s SET %s = ?, %s = ? WHERE %s = ?",
 					c.table, c.column, c.slot, c.key,
@@ -152,6 +171,24 @@ func (s *Store) rollbackContentRows(
 		}
 	}
 	return nil
+}
+
+// datumNamedByOutput reports whether an output names a datum row by id. A
+// spent output still reports its datum hash, so it counts as well as a live
+// one. idx_utxo_datum_hash holds every output that names a datum, spent or
+// live, so one lookup by id answers both.
+func datumNamedByOutput(
+	ctx context.Context,
+	db queryer,
+	id int64,
+) (bool, error) {
+	var named bool
+	if err := db.QueryRowContext(
+		ctx, "SELECT EXISTS (SELECT 1 FROM utxo WHERE datum_id = ?)", id,
+	).Scan(&named); err != nil {
+		return false, err
+	}
+	return named, nil
 }
 
 type carrierMarker struct {

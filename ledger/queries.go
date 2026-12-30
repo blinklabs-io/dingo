@@ -621,6 +621,8 @@ func (ls *LedgerState) queryInTxnWithTransition(
 		return ls.queryChainDepNonces(ctx, at, txn)
 	case *RewardsProvenanceQuery:
 		return ls.queryRewardsProvenance(ctx, q, at, txn)
+	case *DecodedUtxosQuery:
+		return ls.queryDecodedUtxos(ctx, q, at, txn)
 	default:
 		return nil, fmt.Errorf("unsupported query type: %T", q)
 	}
@@ -946,7 +948,8 @@ func (ls *LedgerState) queryEraStart(
 		return nil, err
 	}
 	if era < uint(len(perEra)) && perEra[era].start != nil {
-		return []any{boundCBOR(perEra[era].start)}, nil
+		rounds, _ := eraHistoryPerasRounds(ls.eraShape(), perEra)
+		return []any{boundCBOR(perEra[era].start, rounds[era])}, nil
 	}
 	// An earlier era has a start, but this node may not hold its history,
 	// as below a ledger state import, and Nothing would claim it never began.
@@ -968,6 +971,7 @@ func (ls *LedgerState) queryHardForkEraHistory(
 		return nil, err
 	}
 	shape := ls.eraShape()
+	startRounds, endRounds := eraHistoryPerasRounds(shape, perEra)
 	retData := make([]any, 0, len(perEra))
 	for i, data := range perEra {
 		entry := shape.Eras[i]
@@ -977,13 +981,105 @@ func (ls *LedgerState) queryHardForkEraHistory(
 		}
 		end := data.end
 		if bound, ok := data.end.([]any); ok {
-			end = boundCBOR(bound)
+			end = boundCBOR(bound, endRounds[i])
 		}
 		retData = append(retData, []any{
-			boundCBOR(data.start), end, tmpParams,
+			boundCBOR(data.start, startRounds[i]), end, tmpParams,
 		})
 	}
 	return cbor.IndefLengthList(retData), nil
+}
+
+// EraHistory returns the summaries of the eras up to the current one, bounded
+// as the node-to-client HardForkEraHistory query bounds them: the current era
+// ends where its safe zone or its announced transition puts it. Unlike the
+// query it leaves out an announced next era.
+func (ls *LedgerState) EraHistory(
+	ctx context.Context,
+) ([]hardfork.EraSummary, error) {
+	if err := ls.WaitEpochBoundaryJob(ctx); err != nil {
+		return nil, err
+	}
+	perEra, currentIdx, err := ls.eraHistoryBounds(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	shape := ls.eraShape()
+	ret := make([]hardfork.EraSummary, 0, currentIdx+1)
+	for i, data := range perEra[:currentIdx+1] {
+		if data.start == nil {
+			continue
+		}
+		start, err := boundFromCBOR(data.start)
+		if err != nil {
+			return nil, fmt.Errorf("era %d start: %w", i, err)
+		}
+		summary := hardfork.EraSummary{
+			EraID:  shape.Eras[i].EraID,
+			Start:  start,
+			Params: shape.Eras[i].Params,
+		}
+		if data.end != nil {
+			tuple, ok := data.end.([]any)
+			if !ok {
+				return nil, fmt.Errorf("era %d end: unexpected %T", i, data.end)
+			}
+			end, err := boundFromCBOR(tuple)
+			if err != nil {
+				return nil, fmt.Errorf("era %d end: %w", i, err)
+			}
+			summary.End = &end
+		}
+		ret = append(ret, summary)
+	}
+	return ret, nil
+}
+
+// NextEraStart returns the era after the current one and the bound it starts
+// at, once the ledger knows the transition into it, as the node-to-client
+// era history lists it. ok is false while the transition is not known.
+func (ls *LedgerState) NextEraStart(
+	ctx context.Context,
+) (eraID uint, start hardfork.Bound, ok bool, err error) {
+	if err := ls.WaitEpochBoundaryJob(ctx); err != nil {
+		return 0, hardfork.Bound{}, false, err
+	}
+	perEra, currentIdx, err := ls.eraHistoryBounds(ctx, nil)
+	if err != nil {
+		return 0, hardfork.Bound{}, false, err
+	}
+	next := currentIdx + 1
+	if next >= len(perEra) || perEra[next].start == nil {
+		return 0, hardfork.Bound{}, false, nil
+	}
+	start, err = boundFromCBOR(perEra[next].start)
+	if err != nil {
+		return 0, hardfork.Bound{}, false, fmt.Errorf(
+			"era %d start: %w", next, err,
+		)
+	}
+	return ls.eraShape().Eras[next].EraID, start, true, nil
+}
+
+// boundFromCBOR reads a [relTime in picoseconds, slot, epoch] bound of
+// eraHistoryBounds.
+func boundFromCBOR(bound []any) (hardfork.Bound, error) {
+	if len(bound) != 3 {
+		return hardfork.Bound{}, fmt.Errorf("bound has %d fields", len(bound))
+	}
+	relTime, timeOK := bound[0].(*big.Int)
+	slot, slotOK := bound[1].(uint64)
+	epoch, epochOK := bound[2].(uint64)
+	if !timeOK || !slotOK || !epochOK {
+		return hardfork.Bound{}, fmt.Errorf(
+			"bound %v has unexpected types", bound,
+		)
+	}
+	return hardfork.Bound{
+		RelativeTime: picosecondsToDuration(relTime),
+		Slot:         slot,
+		Epoch:        epoch,
+	}, nil
 }
 
 // eraHistoryBounds computes the bounds of each era up to the current one and,
@@ -1063,12 +1159,10 @@ func (ls *LedgerState) eraHistoryBounds(
 		return nil, 0, dbErr
 	}
 	eraEpochs := make([][]models.Epoch, currentIdx+1)
-	for i, entry := range shape.Eras[:currentIdx+1] {
-		epochs, dbErr := ls.ledgerDB().GetEpochsByEra(entry.EraID, txn)
-		if dbErr != nil {
-			return nil, 0, dbErr
+	for _, epoch := range allEpochs {
+		if i, ok := shape.EraIndex(epoch.EraId); ok && i <= currentIdx {
+			eraEpochs[i] = append(eraEpochs[i], epoch)
 		}
-		eraEpochs[i] = epochs
 	}
 	var gapStart []any
 	for i, entry := range shape.Eras[:currentIdx+1] {
@@ -1262,11 +1356,40 @@ func (ls *LedgerState) eraHistoryBounds(
 }
 
 // boundCBOR encodes a [relTime, slot, epoch] bound as consensus serialises
-// Bound: [relTime, slot, epoch, perasRound]. The round is 0 while Peras is not
-// enabled. The reference decoder still accepts three fields, but the node
-// writes four.
-func boundCBOR(bound []any) []any {
-	return append(slices.Clone(bound), uint64(0))
+// Bound: [relTime, slot, epoch, perasRound], with perasRound the next Peras
+// round at the bound. The reference decoder still accepts three fields, but
+// the node writes four.
+func boundCBOR(bound []any, perasRound uint64) []any {
+	return append(slices.Clone(bound), perasRound)
+}
+
+// eraHistoryPerasRounds returns the next Peras round at the start and at the
+// end of each era in perEra, as consensus counts it: zero before the first
+// era with Peras, then advanced at each era end by the era's slots over its
+// round length. An era without an end leaves the later rounds unset.
+func eraHistoryPerasRounds(
+	shape hardfork.Shape,
+	perEra []eraBoundData,
+) (start, end []uint64) {
+	start = make([]uint64, len(perEra))
+	end = make([]uint64, len(perEra))
+	var round uint64
+	for i, data := range perEra {
+		start[i] = round
+		bound, ok := data.end.([]any)
+		if data.start == nil || !ok {
+			end[i] = round
+			continue
+		}
+		roundLength := shape.Eras[i].Params.PerasRoundLength
+		startSlot, _ := data.start[1].(uint64)
+		endSlot, _ := bound[1].(uint64)
+		if roundLength > 0 && endSlot > startSlot {
+			round += (endSlot - startSlot) / roundLength
+		}
+		end[i] = round
+	}
+	return start, end
 }
 
 // fillZeroLengthEras bounds each era without epoch rows that the chain went
@@ -1446,9 +1569,10 @@ func eraHistorySuccessor(
 	}, nil
 }
 
-// eraParamsCBOR encodes p as consensus serialises EraParams without Peras:
-// [epochSize, slotLengthMs, safeZone, genesisWindow]. A safe zone of n slots
-// is StandardSafeZone, [0, n, [0]], whose trailing [0] is the retired
+// eraParamsCBOR encodes p as consensus serialises EraParams:
+// [epochSize, slotLengthMs, safeZone, genesisWindow], followed by the Peras
+// round length for an era with Peras. A safe zone of n slots is
+// StandardSafeZone, [0, n, [0]], whose trailing [0] is the retired
 // safe-before-epoch field consensus still writes; zero slots is
 // UnsafeIndefiniteSafeZone, [1].
 func eraParamsCBOR(p hardfork.EraParams) []any {
@@ -1456,12 +1580,16 @@ func eraParamsCBOR(p hardfork.EraParams) []any {
 	if p.SafeZoneSlots > 0 {
 		safeZone = []any{uint64(0), p.SafeZoneSlots, []any{uint64(0)}}
 	}
-	return []any{
+	params := []any{
 		uint(p.EpochSize),                     // #nosec G115
 		uint(p.SlotLength / time.Millisecond), // #nosec G115
 		safeZone,
 		p.GenesisWindow,
 	}
+	if p.PerasRoundLength > 0 {
+		params = append(params, p.PerasRoundLength)
+	}
+	return params
 }
 
 // durationToPicoseconds converts a time.Duration (ns) to picoseconds as a
@@ -2733,17 +2861,20 @@ func (ls *LedgerState) queryShelleyDRepStateAt(
 	if err != nil {
 		return nil, err
 	}
-	// An absent deposit is reported as 0, as drepRecordedDeposit does.
+	// An absent deposit fails the read, as drepRecordedDeposit does.
 	deposits, err := ls.ledgerDB().
 		GetDrepRegistrationDepositsAtSlot(ctx, filter, slot, txn)
 	if err != nil {
 		return nil, err
 	}
 	for _, drep := range dreps {
-		deposit := deposits[models.DrepDepositKey(
+		deposit, ok := deposits[models.DrepDepositKey(
 			drep.CredentialTag,
 			drep.Credential,
 		)]
+		if !ok {
+			return nil, registeredDepositMissing("drep", drep.Credential)
+		}
 		var delegators []olocalstatequery.StakeCredential
 		for _, ref := range delegatorRefs[models.StakeCredentialRef{
 			Tag: drep.CredentialTag,
@@ -2786,23 +2917,26 @@ func (ls *LedgerState) queryShelleyDRepStateAt(
 // the deposit is read for this DRep alone.
 //
 // DRepStateEntry.Deposit is a plain uint64 with no representation for an
-// unknown amount, so an absent record is reported as 0. This is the same
-// choice queryShelleyStakeDelegDeposits documents for a NULL deposit on a
-// stake registration row, and for the same reason: preserving the existing
-// local-state-query wire shape. It is not a claim that the DRep paid
-// nothing. cardano-ledger's DRepState carries a non-optional deposit, so a
-// registered DRep without one is a state the reference cannot hold;
-// validation reads the same row through LedgerView.DRepRegistration, which
-// reports the same recorded amount.
+// unknown amount, and cardano-ledger's DRepState carries a non-optional
+// deposit, so a registered DRep without one is a state the reference cannot
+// hold. The read fails with ErrRegisteredDepositMissing rather than report
+// zero, which claims the DRep paid nothing. The epoch boundary reads the DRep
+// state through this too: a DRep without a deposit there is corrupt or legacy
+// state, and the boundary fails rather than snapshot a deposit that was never
+// recorded.
 func (ls *LedgerState) drepRecordedDeposit(ctx context.Context, drep *models.Drep,
 	deposits map[string]uint64,
 	txn ledgerdb.Txn,
 ) (uint64, error) {
 	if deposits != nil {
-		return deposits[models.DrepDepositKey(
+		deposit, ok := deposits[models.DrepDepositKey(
 			drep.CredentialTag,
 			drep.Credential,
-		)], nil
+		)]
+		if !ok {
+			return 0, registeredDepositMissing("drep", drep.Credential)
+		}
+		return deposit, nil
 	}
 	recorded, err := ls.ledgerDB().GetDrepLastRegistrationDeposit(
 		ctx,
@@ -2814,7 +2948,7 @@ func (ls *LedgerState) drepRecordedDeposit(ctx context.Context, drep *models.Dre
 		return 0, err
 	}
 	if recorded == nil {
-		return 0, nil
+		return 0, registeredDepositMissing("drep", drep.Credential)
 	}
 	return *recorded, nil
 }
@@ -3115,48 +3249,56 @@ func (ls *LedgerState) queryShelleyUtxoByAddress(
 	at QueryPoint,
 	txn ledgerdb.Txn,
 ) (any, error) {
-	ret := make(map[olocalstatequery.UtxoId]ledger.TransactionOutput)
+	utxos, err := ls.utxosByAddressAt(addrs, at, txn)
+	if err != nil {
+		return nil, err
+	}
+	return utxoMapReply(utxos)
+}
+
+// utxosByAddressAt returns the outputs that pay to one of addrs, live at the
+// tip or at a pinned at.
+func (ls *LedgerState) utxosByAddressAt(
+	addrs []ledger.Address,
+	at QueryPoint,
+	txn ledgerdb.Txn,
+) ([]lcommon.Utxo, error) {
 	if len(addrs) == 0 {
-		return []any{ret}, nil
+		return nil, nil
 	}
 	addrs, err := dedupeAddresses(addrs)
 	if err != nil {
 		return nil, err
 	}
-	var utxos []models.Utxo
 	view, err := ls.liveUtxoView(at, txn)
 	if err != nil {
 		return nil, err
 	}
 	if view != nil {
 		defer view.Close()
-		utxos, err = utxosByAddressInView(addrs, view)
-	} else if at.pinned() {
+		return utxosByAddressInView(addrs, view)
+	}
+	if at.pinned() {
 		return nil, ErrUtxoAsOfUnavailable
-	} else {
-		utxos, err = ls.liveUtxosByAddress(addrs, txn)
 	}
-	if err != nil {
-		return nil, err
-	}
+	return ls.liveUtxosByAddress(addrs, txn)
+}
+
+// utxoMapReply is the GetUTxOByAddress and GetUTxOByTxIn reply holding utxos.
+func utxoMapReply(utxos []lcommon.Utxo) (any, error) {
+	ret := make(
+		map[olocalstatequery.UtxoId]ledger.TransactionOutput,
+		len(utxos),
+	)
 	for _, utxo := range utxos {
-		txOut, err := utxo.Decode()
+		txOut, err := localStateQueryTransactionOutput(utxo.Output)
 		if err != nil {
 			return nil, err
 		}
-		txOut, err = localStateQueryTransactionOutput(txOut)
-		if err != nil {
-			return nil, err
-		}
-		txId, err := lcommon.NewBlake2b256Checked(utxo.TxId)
-		if err != nil {
-			return nil, fmt.Errorf("utxo by address tx id: %w", err)
-		}
-		utxoId := olocalstatequery.UtxoId{
-			Hash: txId,
-			Idx:  int(utxo.OutputIdx),
-		}
-		ret[utxoId] = txOut
+		ret[olocalstatequery.UtxoId{
+			Hash: utxo.Id.Id(),
+			Idx:  int(utxo.Id.Index()),
+		}] = txOut
 	}
 	return []any{ret}, nil
 }
@@ -3329,16 +3471,13 @@ func (ls *LedgerState) queryShelleyStakeDelegDeposits(
 		if !registered {
 			continue
 		}
-		// StakeDelegDeposits has no representation for an unknown deposit,
-		// so a NULL is reported as 0 here, preserving the existing
-		// local-state-query wire behaviour. Value conservation reads the same
-		// row through LedgerView.StakeCredentialDeposit, where the nil is
-		// preserved and falls back to KeyDeposit.
-		if deposit != nil {
-			ret[cred] = *deposit
-		} else {
-			ret[cred] = 0
+		// StakeDelegDeposits has no representation for an unknown deposit.
+		// A registered account always holds the deposit it paid, so its
+		// absence fails the read rather than reporting a zero deposit.
+		if deposit == nil {
+			return nil, registeredDepositMissing("stake account", cred.Bytes[:])
 		}
+		ret[cred] = *deposit
 	}
 	return []any{ret}, nil
 }
@@ -3554,9 +3693,22 @@ func (ls *LedgerState) queryShelleyUtxoByTxIn(
 	at QueryPoint,
 	txn ledgerdb.Txn,
 ) (any, error) {
-	ret := make(map[olocalstatequery.UtxoId]ledger.TransactionOutput)
+	utxos, err := ls.utxosByTxInAt(txIns, at, txn)
+	if err != nil {
+		return nil, err
+	}
+	return utxoMapReply(utxos)
+}
+
+// utxosByTxInAt returns the outputs txIns name that are live at the tip or at
+// a pinned at.
+func (ls *LedgerState) utxosByTxInAt(
+	txIns []ledger.ShelleyTransactionInput,
+	at QueryPoint,
+	txn ledgerdb.Txn,
+) ([]lcommon.Utxo, error) {
 	if len(txIns) == 0 {
-		return []any{ret}, nil
+		return nil, nil
 	}
 	refs := make([]models.UtxoId, len(txIns))
 	for i, txIn := range txIns {
@@ -3591,24 +3743,13 @@ func (ls *LedgerState) queryShelleyUtxoByTxIn(
 	if err != nil {
 		return nil, err
 	}
-	for _, utxo := range utxos {
-		txOut, err := utxo.Decode()
+	ret := make([]lcommon.Utxo, 0, len(utxos))
+	for i := range utxos {
+		utxo, err := decodeLiveUtxo(&utxos[i])
 		if err != nil {
 			return nil, err
 		}
-		txOut, err = localStateQueryTransactionOutput(txOut)
-		if err != nil {
-			return nil, err
-		}
-		txId, err := lcommon.NewBlake2b256Checked(utxo.TxId)
-		if err != nil {
-			return nil, fmt.Errorf("utxo by tx in tx id: %w", err)
-		}
-		utxoId := olocalstatequery.UtxoId{
-			Hash: txId,
-			Idx:  int(utxo.OutputIdx),
-		}
-		ret[utxoId] = txOut
+		ret = append(ret, utxo)
 	}
-	return []any{ret}, nil
+	return ret, nil
 }

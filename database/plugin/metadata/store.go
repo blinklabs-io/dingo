@@ -1002,7 +1002,8 @@ type UtxoStore interface {
 	// and completed by the coordinated Database after it resolves output
 	// CBOR, unless q.ExactAddressIndexed is set: then they are matched on the
 	// utxo_address index, which drives the read when the query is a single
-	// exact address. q must be non-nil.
+	// exact address. It sets an unset q.AssetPath to the asset access path
+	// it chose, so later pages of q keep that path. q must be non-nil.
 	GetUtxosWithHistory(
 		*models.UtxoHistoryQuery,
 		types.Txn,
@@ -1425,7 +1426,7 @@ type TransactionStore interface {
 
 	// GetAddressTransactionsByCredential retrieves one page of (payment
 	// address, transaction) association rows for a stake credential
-	// tag/hash pair, ordered by (slot, tx_index, payment_key) and
+	// tag/hash pair, ordered by (slot, tx_index, payment key hash) and
 	// optionally bounded by an inclusive from/to (slot, tx_index) range
 	// (nil = unconstrained on that side). This is the direct SQL page: no
 	// caller-side fan-out or filtering is needed, so cost is bounded by
@@ -2015,10 +2016,11 @@ type MetadataStore interface {
 
 	// AccountLastWitnessSlots returns, per requested credential, the greatest
 	// witnessing added_slot <= maxSlot across the stake-witnessing certificate
-	// tables and reward-withdrawal history. Withdrawal history includes
-	// account_withdrawal_witness (which preserves zero-amount withdrawals) and
-	// legacy account_reward_delta rows where withdrawal = TRUE — together with
-	// the certificate tables, this is the CIP-0163 witness set. The result is
+	// tables and reward-withdrawal history. Withdrawal history is the
+	// account_reward_delta rows where withdrawal = TRUE, one per withdrawal
+	// with zero-amount ones included, and account_withdrawal_witness rows —
+	// together with the certificate tables, this is the CIP-0163 witness set.
+	// The result is
 	// keyed by StakeCredentialRef.MapKey(); a credential with no witness <=
 	// maxSlot is absent from the map. Used by the ledger's rollback expiration
 	// recomputation to find each affected account's surviving witness slot.
@@ -2031,8 +2033,8 @@ type MetadataStore interface {
 	// AccountsWitnessedAfterSlot returns the distinct reward-account
 	// credentials with a stake-witnessing certificate OR a reward withdrawal
 	// at added_slot > slot — the CIP-0163 rollback affected set. Withdrawals
-	// come from account_withdrawal_witness (including zero-amount withdrawals)
-	// and legacy account_reward_delta withdrawal rows. Callers must invoke it
+	// come from account_reward_delta withdrawal rows (zero-amount ones
+	// included) and account_withdrawal_witness rows. Callers must invoke it
 	// before deleting rolled-back certificate, withdrawal-witness, and
 	// reward-delta rows, since those are exactly the rows it inspects.
 	AccountsWitnessedAfterSlot(
@@ -2851,8 +2853,10 @@ type MetadataStore interface {
 	// held. Pool and DRep come from the live row when it was last written at
 	// or before slot, otherwise from the derivation RestoreAccountStateAtSlot
 	// applies on rollback. Reward is the balance reconstructed from the
-	// account_reward_delta journal, including credits of a pending reward
-	// round applied at or before slot.
+	// account_reward_delta journal and the folded reward_account_output rows
+	// of credited rounds at or above the journal watermark, which have no
+	// journal row, including credits of a pending reward round applied at or
+	// before slot.
 	GetAccountsByCredentialAtSlot(
 		[]models.StakeCredentialRef, // stakeCredentials
 		uint64, // slot
@@ -2903,9 +2907,13 @@ type MetadataStore interface {
 
 	// AddAccountRewardsByCredential applies a batch of credits with exactly
 	// the effect of calling AddAccountRewardByCredential for each in order:
-	// a credit whose journal row already exists is skipped, every other
-	// credit is journaled and added to its account's reward balance, and the
-	// credited credentials' reward_live_stake rows are refreshed. It fails
+	// a credit whose journal row already exists is skipped, a repeated credit
+	// counts once, every other credit is journaled and added to its account's
+	// reward balance, and the credited credentials' reward_live_stake rows
+	// are refreshed. A credit whose FoldedRoundEpoch is at or above the
+	// store's journal watermark (models.RewardCreditJournalWatermarkKey) is
+	// added without a journal row: its folded reward_account_output row is
+	// its record. It fails
 	// with models.ErrAccountNotFound before writing anything when a credited
 	// account is missing or inactive.
 	AddAccountRewardsByCredential(

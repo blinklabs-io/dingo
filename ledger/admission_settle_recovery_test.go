@@ -500,6 +500,51 @@ func TestQueuedHeaderAdmissionReverifiesAgainAfterPublication(t *testing.T) {
 		e.HeaderCryptoVerificationGeneration)
 }
 
+// Several publications can land in a row while blocks are applied, each
+// deferring a verification or expiring its verdict. None of them says anything
+// about the header, and giving up discards the whole header queue, so only
+// deferrals that a settled view does not resolve use up the attempts.
+func TestQueuedHeaderAdmissionOutlastsRepeatedPublications(t *testing.T) {
+	t.Parallel()
+	f := newAppliedAdmissionFixture(t)
+	e, _, stale := queuedChildAdmission(f)
+	const interrupted = 3 * maxHeaderAdmissionSettleAttempts
+	calls := 0
+	release, ok := f.ls.pinSettledHeaderAdmission(
+		context.Background(), &e, stale,
+		func() (uint64, error) {
+			calls++
+			generation := f.ls.CurrentHeaderCryptoVerificationGeneration()
+			if calls > interrupted {
+				return generation, nil
+			}
+			f.ls.publishSnapshotsLocked()
+			if calls%2 == 0 {
+				return 0, errHeaderVerificationContextChanged
+			}
+			return generation, nil
+		},
+	)
+	require.True(t, ok, "publications must not cost a header its admission")
+	require.NotNil(t, release)
+	release()
+	require.Equal(t, interrupted+1, calls)
+
+	calls = 0
+	e.HeaderCryptoVerificationGeneration = stale
+	release, ok = f.ls.pinSettledHeaderAdmission(
+		context.Background(), &e, stale,
+		func() (uint64, error) {
+			calls++
+			return 0, errHeaderVerificationDeferred
+		},
+	)
+	require.Nil(t, release)
+	require.False(t, ok)
+	require.Equal(t, maxHeaderAdmissionSettleAttempts, calls,
+		"a deferral that a settled view does not resolve stays bounded")
+}
+
 // A header that fails verification against the current publication loses its
 // admission, as one with an expired verdict did before.
 func TestQueuedHeaderAdmissionRejectsFailedReverification(t *testing.T) {

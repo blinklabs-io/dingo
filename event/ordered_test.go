@@ -17,6 +17,7 @@ package event
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -203,7 +204,7 @@ func TestPublishOrderedReturnsFalseWhenStopped(t *testing.T) {
 	}
 }
 
-func TestFlushOrderedContextWaitsForDelivery(t *testing.T) {
+func TestAfterOrderedRunsOnlyAfterSubscriberDelivery(t *testing.T) {
 	t.Parallel()
 
 	eb := NewEventBus(nil, nil)
@@ -230,13 +231,13 @@ func TestFlushOrderedContextWaitsForDelivery(t *testing.T) {
 		t.Fatal("second PublishOrdered returned false")
 	}
 
-	flushed := make(chan bool, 1)
-	go func() {
-		flushed <- eb.FlushOrderedContext(t.Context(), "ordered.flush")
-	}()
+	flushed := make(chan struct{})
+	if !eb.AfterOrdered("ordered.flush", func() { close(flushed) }) {
+		t.Fatal("AfterOrdered returned false")
+	}
 	select {
 	case <-flushed:
-		t.Fatal("flush returned before subscriber delivery")
+		t.Fatal("callback ran before subscriber delivery")
 	case <-time.After(50 * time.Millisecond):
 	}
 	select {
@@ -248,12 +249,9 @@ func TestFlushOrderedContextWaitsForDelivery(t *testing.T) {
 		t.Fatal("subscriber did not receive first ordered event")
 	}
 	select {
-	case ok := <-flushed:
-		if !ok {
-			t.Fatal("flush failed")
-		}
+	case <-flushed:
 	case <-time.After(5 * time.Second):
-		t.Fatal("flush did not complete after delivery")
+		t.Fatal("callback did not run after delivery")
 	}
 	select {
 	case evt := <-delivered:
@@ -371,5 +369,77 @@ func TestPublishOrderedContextRejectsCancelledContextWithRoomInLane(
 		// PublishOrderedContext already returned false synchronously above,
 		// so nothing further can deliver to ch; no window needs to be waited
 		// out.
+	}
+}
+
+// TestPublishOrderedNoWaitKeepsOrderPastAFullLane publishes more than the lane
+// holds while nothing drains, then a waiting publish: none of the NoWait calls
+// may block, AfterOrdered must run after all of them, and delivery must follow
+// call order.
+func TestPublishOrderedNoWaitKeepsOrderPastAFullLane(t *testing.T) {
+	t.Parallel()
+
+	const eventType EventType = "ordered.nowait"
+	total := OrderedQueueSize + 64
+	eb := NewEventBus(nil, nil)
+	t.Cleanup(eb.Close)
+
+	release := make(chan struct{})
+	var once sync.Once
+	releaseHandler := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(releaseHandler)
+	delivered := make(chan Event, total+1)
+	var handled atomic.Int64
+	eb.SubscribeFuncWithBufferPolicy(
+		eventType, 1, SubscriberBackpressureBlock,
+		func(evt Event) {
+			<-release
+			handled.Add(1)
+			delivered <- evt
+		},
+	)
+
+	for i := range total {
+		if !eb.PublishOrderedNoWait(eventType, NewEvent(eventType, i)) {
+			t.Fatalf("PublishOrderedNoWait returned false at %d", i)
+		}
+	}
+	seenAtCallback := make(chan int, 1)
+	if !eb.AfterOrdered(eventType, func() {
+		seenAtCallback <- int(handled.Load())
+	}) {
+		t.Fatal("AfterOrdered returned false")
+	}
+
+	published := make(chan bool, 1)
+	go func() {
+		published <- eb.PublishOrdered(eventType, NewEvent(eventType, total))
+	}()
+	releaseHandler()
+	if !testutil.RequireReceive(
+		t, published, testutil.AsyncWait, "waiting publish never returned",
+	) {
+		t.Fatal("PublishOrdered returned false")
+	}
+	requireAscending(t, collectOrdered(t, delivered, total+1))
+	// The handler buffers one event, so at most that one and the one in the
+	// handler are still undelivered when the callback runs.
+	if seen := testutil.RequireReceive(
+		t, seenAtCallback, testutil.AsyncWait, "AfterOrdered never ran",
+	); seen < total-2 {
+		t.Fatalf("AfterOrdered ran after %d of %d deliveries", seen, total)
+	}
+}
+
+func TestPublishOrderedNoWaitReturnsFalseWhenClosed(t *testing.T) {
+	t.Parallel()
+
+	eb := NewEventBus(nil, nil)
+	eb.Close()
+	if eb.PublishOrderedNoWait("closed", NewEvent("closed", 1)) {
+		t.Fatal("closed bus accepted a publish")
+	}
+	if eb.AfterOrdered("closed", func() {}) {
+		t.Fatal("closed bus accepted a callback")
 	}
 }

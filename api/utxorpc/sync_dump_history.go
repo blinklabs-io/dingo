@@ -30,6 +30,25 @@ type dumpHistoryIterator interface {
 	Next(blocking bool) (*chain.ChainIteratorResult, error)
 }
 
+// appliedChainIterator ends the chain at the applied ledger tip: a forward
+// block above appliedSlot reads as the chain tip. The primary chain holds
+// blocks before the ledger applies them and keeps one the ledger rejected.
+type appliedChainIterator struct {
+	dumpHistoryIterator
+	appliedSlot uint64
+}
+
+func (it appliedChainIterator) Next(
+	blocking bool,
+) (*chain.ChainIteratorResult, error) {
+	res, err := it.dumpHistoryIterator.Next(blocking)
+	if err == nil && res != nil && !res.Rollback &&
+		res.Point.Slot > it.appliedSlot {
+		return nil, chain.ErrIteratorChainTip
+	}
+	return res, err
+}
+
 // effectiveDumpHistoryMaxItems maps DumpHistoryRequest.max_items to a page size.
 // Protobuf uses 0 when the client omits the field; that is treated as
 // defaultItems, the page size for requests that did not choose one. If

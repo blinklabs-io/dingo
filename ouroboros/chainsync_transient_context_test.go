@@ -102,6 +102,52 @@ func TestChainsyncClientRollForwardRetriesTransientLocalExtension(t *testing.T,
 	testutil.RequireNoReceive(t, f.recycle, 100*time.Millisecond, "no peer fault")
 }
 
+// The ledger publishes every few milliseconds while it applies blocks, so any
+// number of checks in a row can overlap a publication. The header must still be
+// verified on its connection: parking it discards the headers queued before it.
+// Overlapped checks also leave the wait budget of other deferrals untouched.
+func TestChainsyncClientRollForwardOutlastsRepeatedContextChanges(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	f := newForecastHorizonFixture(t, "10.0.0.49:3001")
+	transientErr := transientContextErr(t)
+	deferredErr := deferredVerificationErr(t)
+	settle := newSettleSignal()
+	f.o.config.ChainsyncHeaderVerificationSettled = settle.current
+	const (
+		overlapped = 3 * maxDeferredVerificationWaits
+		deferred   = overlapped + maxDeferredVerificationWaits
+	)
+	var attempts atomic.Int32
+	testHeaderCrypto(f.o).verify = func(
+		ouroboros.ConnectionId,
+		gledger.BlockHeader,
+	) (uint64, error) {
+		// Every attempt lands a publication, so no wait blocks.
+		settle.publish()
+		switch n := attempts.Add(1); {
+		case n <= overlapped:
+			return 0, transientErr
+		case n <= deferred:
+			return 0, deferredErr
+		default:
+			return 42, nil
+		}
+	}
+
+	f.rollForward(t, newTestBlockHeader(400, 1, 0xbb))
+
+	require.EqualValues(t, deferred+1, attempts.Load())
+	delivered := testutil.RequireReceive(t, f.ledgerCh, testutil.AsyncWait,
+		"a header whose checks were only overlapped must reach the ledger")
+	require.EqualValues(t, 42, delivered.Data.(ledger.ChainsyncEvent).
+		HeaderCryptoVerificationGeneration)
+	testutil.RequireNoReceive(t, f.recycle, 100*time.Millisecond,
+		"no peer fault")
+}
+
 func TestChainsyncClientRollForwardParksTransientLocalExtensionAtBound(t *testing.T,
 ) {
 	t.Parallel()

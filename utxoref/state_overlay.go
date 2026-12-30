@@ -21,6 +21,7 @@ import (
 	"github.com/blinklabs-io/dingo/internal/blsstate"
 	"github.com/blinklabs-io/dingo/internal/safedecode"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 )
 
 // StateOverlay holds, in order, the transactions that are pending or already
@@ -96,6 +97,16 @@ func ChangesState(tx lcommon.Transaction) bool {
 	if tx == nil || !tx.IsValid() {
 		return false
 	}
+	switch dtx := tx.(type) {
+	case dijkstra.DijkstraTransaction:
+		if !dijkstraHasOverlayEffects(&dtx.Body) {
+			return false
+		}
+	case *dijkstra.DijkstraTransaction:
+		if !dijkstraHasOverlayEffects(&dtx.Body) {
+			return false
+		}
+	}
 	bodies := []lcommon.TransactionBody{tx}
 	if leveled, ok := tx.(lcommon.LeveledTransaction); ok {
 		levels, err := leveled.LedgerEffectLevels()
@@ -115,6 +126,23 @@ func ChangesState(tx lcommon.Transaction) bool {
 		if len(body.Withdrawals()) > 0 ||
 			len(body.Certificates()) > 0 ||
 			len(body.ProposalProcedures()) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func dijkstraHasOverlayEffects(body *dijkstra.DijkstraTransactionBody) bool {
+	if len(body.TxDirectDeposits) > 0 || len(body.TxWithdrawals) > 0 ||
+		len(body.TxCertificates) > 0 || len(body.TxProposalProcedures) > 0 {
+		return true
+	}
+	for _, subTx := range body.TxSubTransactions.Items() {
+		subBody := &subTx.Body
+		if len(subBody.TxDirectDeposits) > 0 ||
+			len(subBody.TxWithdrawals) > 0 ||
+			len(subBody.TxCertificates) > 0 ||
+			len(subBody.TxProposalProcedures) > 0 {
 			return true
 		}
 	}
@@ -182,8 +210,9 @@ func (o *StateOverlay) Moved() bool {
 // generation of the same ledger, because the folded state caches reads from
 // base and is refolded whenever generation changes.
 //
-// A failure to decode or apply a recorded transaction fails the View, and
-// the next View refolds from the first transaction.
+// A failure to decode, resolve or apply a recorded transaction fails the View,
+// and after such a failure, or a panic in any of those steps, the next View
+// refolds from the first transaction.
 func (o *StateOverlay) View(
 	base lcommon.LedgerState,
 	resolve ProtocolParametersResolver,
@@ -216,6 +245,16 @@ func (o *StateOverlay) View(
 		o.folded = 0
 	}
 	o.base.LedgerState = base
+
+	// If the fold stops early, by error or panic, then discard the state, which
+	// may hold part of a transaction, so that no later View applies it twice.
+	completed := false
+	defer func() {
+		if !completed {
+			o.state = nil
+		}
+	}()
+
 	for o.folded < len(o.entries) {
 		entry := o.entries[o.folded]
 		tx := entry.tx
@@ -223,7 +262,6 @@ func (o *StateOverlay) View(
 			var err error
 			tx, err = safedecode.Transaction(entry.txType, entry.cbor)
 			if err != nil {
-				o.state = nil
 				return nil, fmt.Errorf("decode pending transaction: %w", err)
 			}
 		}
@@ -232,7 +270,6 @@ func (o *StateOverlay) View(
 			var err error
 			pp, err = resolve(tx)
 			if err != nil {
-				o.state = nil
 				return nil, fmt.Errorf(
 					"resolve pending transaction %s parameters: %w",
 					tx.Hash(), err,
@@ -240,8 +277,6 @@ func (o *StateOverlay) View(
 			}
 		}
 		if err := o.state.ApplyTransaction(effectsOnly(tx), pp); err != nil {
-			// A failed application can leave the transaction half applied.
-			o.state = nil
 			return nil, fmt.Errorf(
 				"apply pending transaction %s: %w",
 				tx.Hash(),
@@ -250,6 +285,9 @@ func (o *StateOverlay) View(
 		}
 		o.folded++
 	}
+
+	completed = true
+
 	return o.state, nil
 }
 

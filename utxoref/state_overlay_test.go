@@ -19,9 +19,11 @@ import (
 	"testing"
 
 	"github.com/blinklabs-io/dingo/utxoref"
+	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger/babbage"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	mockledger "github.com/blinklabs-io/ouroboros-mock/ledger"
 	"github.com/stretchr/testify/require"
 )
@@ -86,6 +88,96 @@ func TestChangesState(t *testing.T) {
 			require.Equal(t, test.want, utxoref.ChangesState(test.tx))
 		})
 	}
+}
+
+func TestChangesStateDijkstra(t *testing.T) {
+	t.Parallel()
+	cert := lcommon.CertificateWrapper{
+		Certificate: &lcommon.RegistrationCertificate{},
+	}
+	tests := []struct {
+		name string
+		tx   dijkstra.DijkstraTransaction
+		want bool
+	}{
+		{
+			name: "utxo only",
+			tx:   dijkstra.DijkstraTransaction{TxIsValid: true},
+		},
+		{
+			name: "top level certificate",
+			tx: dijkstra.DijkstraTransaction{
+				TxIsValid: true,
+				Body: dijkstra.DijkstraTransactionBody{
+					TxCertificates: []lcommon.CertificateWrapper{cert},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "unreadable direct deposit",
+			tx: dijkstra.DijkstraTransaction{
+				TxIsValid: true,
+				Body: dijkstra.DijkstraTransactionBody{
+					TxDirectDeposits: dijkstra.DijkstraDirectDeposits{
+						cbor.NewByteString([]byte{0x01}): 1,
+					},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "inert subtransaction",
+			tx: dijkstra.DijkstraTransaction{
+				TxIsValid: true,
+				Body: dijkstra.DijkstraTransactionBody{
+					TxSubTransactions: cbor.NewSetType(
+						[]dijkstra.DijkstraSubTransaction{{}}, false,
+					),
+				},
+			},
+		},
+		{
+			name: "subtransaction certificate",
+			tx: dijkstra.DijkstraTransaction{
+				TxIsValid: true,
+				Body: dijkstra.DijkstraTransactionBody{
+					TxSubTransactions: cbor.NewSetType(
+						[]dijkstra.DijkstraSubTransaction{{
+							Body: dijkstra.DijkstraSubTransactionBody{
+								TxCertificates: []lcommon.CertificateWrapper{cert},
+							},
+						}}, false,
+					),
+				},
+			},
+			want: true,
+		},
+		{
+			name: "invalid certificate",
+			tx: dijkstra.DijkstraTransaction{
+				Body: dijkstra.DijkstraTransactionBody{
+					TxCertificates: []lcommon.CertificateWrapper{cert},
+				},
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, test.want, utxoref.ChangesState(&test.tx))
+			require.Equal(t, test.want, utxoref.ChangesState(test.tx))
+		})
+	}
+}
+
+func TestChangesStateDijkstraUtxoOnlyDoesNotAllocate(t *testing.T) {
+	tx := &dijkstra.DijkstraTransaction{TxIsValid: true}
+	require.Zero(t, testing.AllocsPerRun(100, func() {
+		if utxoref.ChangesState(tx) {
+			t.Fatal("UTxO-only transaction changed overlay state")
+		}
+	}))
 }
 
 func TestStateOverlayIgnoresTransactionsThatOnlyChangeUtxos(t *testing.T) {

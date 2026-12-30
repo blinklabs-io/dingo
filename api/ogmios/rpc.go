@@ -17,6 +17,7 @@ package ogmios
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/blinklabs-io/dingo/internal/tracing"
@@ -24,7 +25,9 @@ import (
 )
 
 // A session owns the handlers and any protocol state they close over. A
-// WebSocket uses one session for its lifetime. Each HTTP POST gets a new one.
+// WebSocket uses one session for its lifetime. Each HTTP POST gets a new one,
+// released with the response, so a stateful method over HTTP answers as on a
+// fresh connection: Ogmios serves them the same way.
 type session struct {
 	methods map[string]rpcMethod
 	// protocols names the mini-protocol of each method that has one. A
@@ -38,22 +41,9 @@ type session struct {
 	// admitted this way has been answered.
 	admit    func(method string) *rpcError
 	finished func(method string)
-	// websocketOnly names the methods that keep state between requests. An
-	// HTTP POST ends its session with the response, so these are not served
-	// over HTTP rather than reporting state the next request would not find.
-	websocketOnly []string
 	// unrouted, when set, counts a request that names no method the session
 	// serves or whose envelope or params do not decode.
 	unrouted func()
-}
-
-// forHTTP removes the methods that need a connection to keep their state.
-func (s session) forHTTP() session {
-	for _, name := range s.websocketOnly {
-		delete(s.methods, name)
-		delete(s.protocols, name)
-	}
-	return s
 }
 
 // requestMethod returns the method a request names, or "" for a malformed
@@ -72,10 +62,13 @@ func requestMethod(body []byte) string {
 }
 
 // wellFormed reports whether body is a request dispatch would run: it names a
-// known method and carries a valid envelope.
+// known method and carries a valid envelope. It refuses what dispatch refuses
+// before routing; json.Unmarshal alone would accept invalid UTF-8 by
+// substituting U+FFFD.
 func (s session) wellFormed(body []byte) bool {
 	var fields map[string]json.RawMessage
-	if json.Unmarshal(body, &fields) != nil || fields == nil {
+	if !utf8.Valid(body) || json.Unmarshal(body, &fields) != nil ||
+		fields == nil {
 		return false
 	}
 	_, fault := s.resolve(fields)
@@ -180,19 +173,33 @@ func (s session) resolve(
 			"field 'method' must be present and be a string",
 		)
 	}
-	if s.methods[*method] == nil {
+	// Ogmios hands any method naming a ledger state or network query to its
+	// query parser, which checks the envelope first and then answers an
+	// unknown name itself (Ogmios/App/Protocol.hs, Ogmios/Data/Json/Query.hs).
+	query := strings.Contains(*method, "queryLedgerState") ||
+		strings.Contains(*method, "queryNetwork")
+	if s.methods[*method] == nil && !query {
 		return "", invalidRequest(
 			"unknown method in 'method' (beware names are case-sensitive)",
 		)
 	}
-	if _, ok := fields["jsonrpc"]; !ok {
+	// Ogmios reads the version as an optional field, so null counts as absent.
+	if raw, ok := fields["jsonrpc"]; !ok || string(raw) == "null" {
 		return "", invalidRequest("missing required field 'jsonrpc'")
 	}
 	var version string
 	if json.Unmarshal(fields["jsonrpc"], &version) != nil || version != "2.0" {
 		return "", invalidRequest(
-			"invalid value for field 'jsonrpc', expected 2.0",
+			"invalid value for field 'jsonrpc': should be '2.0'",
 		)
+	}
+	if s.methods[*method] == nil {
+		if !strings.HasPrefix(*method, "query") {
+			return "", invalidRequest(
+				"invalid value for field 'method': should be 'queryLedgerState'",
+			)
+		}
+		return "", invalidRequest("Error in $.params: unknown query name")
 	}
 	return *method, nil
 }

@@ -41,7 +41,6 @@ import (
 	"github.com/blinklabs-io/gouroboros/ledger"
 	"github.com/blinklabs-io/gouroboros/ledger/byron"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
-	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 	"github.com/blinklabs-io/gouroboros/ledger/shelley"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	utxorpc "github.com/utxorpc/go-codegen/utxorpc/v1alpha/cardano"
@@ -329,6 +328,17 @@ func (ls *LedgerState) ShouldVerifyChainSelectionHeaderCrypto(
 	point ocommon.Point,
 ) bool {
 	return !ls.pointCoveredByMithril(point)
+}
+
+// HeaderVerificationPending reports whether the header of the block at point
+// still has to be verified when the ledger applies it, so nothing may rely on
+// the header being valid before then. Apply consumes the in-memory marker
+// before it verifies, so the durable marker, cleared only once the check
+// passes, keeps a header pending while it is checked and after it is rejected.
+// An unreadable marker counts as pending.
+func (ls *LedgerState) HeaderVerificationPending(point ocommon.Point) bool {
+	required, _, err := ls.deferredHeaderValidationRequiredWithMode(point, false)
+	return err != nil || required
 }
 
 // ValidateChainSelectionHeaderCrypto verifies a header's VRF/KES cryptography
@@ -3154,9 +3164,9 @@ func (ls *LedgerState) shouldUseImportedActivePoolDistributionAtSlot(
 // cardano-ledger carries the key in the pool distribution itself
 // (IndividualPoolStake.individualPoolStakeVrf), captured with the stake.
 // pool_stake_snapshot does the same for imported snapshots. Rows without that
-// field resolve the key from registration history as of the
-// snapshot's parameter cutoff, which gives the same key when the chain's
-// certificate history is intact.
+// field resolve the key from the registration and retirement history up to the
+// capture, which gives the same key when the chain's certificate history is
+// intact.
 //
 // Falling back to the live registration is safe only when no snapshot is
 // available. A present snapshot with no historical registration means the
@@ -3205,8 +3215,6 @@ func (ls *LedgerState) electingVrfKeyHashFromSnapshotWithTxn(
 		return lcommon.Blake2b256{}, false, err
 	}
 	if ok {
-		var vrfKeyHash []byte
-		var found bool
 		memoKey := electingVrfMemoKey{
 			pool:         poolKeyHash,
 			cutoffSlot:   cutoffSlot,
@@ -3222,59 +3230,45 @@ func (ls *LedgerState) electingVrfKeyHashFromSnapshotWithTxn(
 				return hash, true, nil
 			}
 		}
-		vrfKeyHash, found, err = ls.ledgerDB().GetPoolVrfKeyHashAtSlot(
-			poolKeyHash[:],
-			cutoffSlot,
-			txn,
-		)
+		capturedEpoch, err := epochForSlotInCache(epochCache, capturedSlot)
+		if err != nil {
+			return lcommon.Blake2b256{}, false, headerStateLookupErr(err)
+		}
+		// Select the registration psStakePools held when SNAP froze it. The
+		// latest one before the captured epoch is in force, unless a
+		// retirement that follows it took effect by that epoch. A pool with
+		// none in force, whether new or reaped, has its first registration
+		// inside the captured epoch inserted immediately by the POOL rule;
+		// any later one there waits in psFutureStakePoolParams until after
+		// SNAP. Boundary-crossing Leios closures execute before rollover and
+		// contribute by their execution-context slot.
+		registrations, err := ls.ledgerDB().
+			GetPoolRegistrationsEffectiveForEpoch(
+				[]lcommon.PoolKeyHash{poolKeyHash},
+				capturedEpoch.StartSlot,
+				capturedEpoch.EpochId,
+				capturedSlot,
+				txn,
+			)
 		if err != nil {
 			return lcommon.Blake2b256{}, false, headerStateLookupErr(err)
 		}
 		// An empty value is a registration row without a VRF key, which is a
-		// miss. Any other wrong length is a malformed stored hash: reading it
-		// as a miss would resolve a different registration's key below.
-		if found && len(vrfKeyHash) > 0 {
-			hash, err := lcommon.NewBlake2b256Checked(vrfKeyHash)
+		// miss. Any other wrong length is a malformed stored hash.
+		if len(registrations) > 0 && len(registrations[0].VrfKeyHash) > 0 {
+			hash, err := lcommon.NewBlake2b256Checked(
+				registrations[0].VrfKeyHash,
+			)
 			if err != nil {
-				return lcommon.Blake2b256{}, false, headerStateLookupErr(fmt.Errorf(
-					"VRF key hash at cutoff slot %d for pool %x: %w",
-					cutoffSlot,
-					poolKeyHash[:],
-					err,
-				))
-			}
-			if memoizable {
-				ls.electingVrfMemo.put(memoGeneration, memoKey, hash)
-			}
-			return hash, true, nil
-		}
-		// No registration in force at the cutoff. That is not a gap in
-		// history: cardano-ledger's POOL rule inserts a pool's FIRST
-		// registration into psStakePools immediately and defers only a
-		// re-registration through psFutureStakePoolParams, so a pool that
-		// first registered inside the captured epoch is already in the
-		// snapshot with that registration's key. Resolve the earliest
-		// registration at or before the capture, which is what psStakePools
-		// holds for it. Earliest rather than latest: if the pool also
-		// re-registered in that same epoch, the re-registration was deferred
-		// and is not the key the snapshot carries.
-		vrfKeyHash, found, err = ls.ledgerDB().GetPoolEarliestVrfKeyHashAtSlot(
-			poolKeyHash[:],
-			capturedSlot,
-			txn,
-		)
-		if err != nil {
-			return lcommon.Blake2b256{}, false, headerStateLookupErr(err)
-		}
-		if found && len(vrfKeyHash) > 0 {
-			hash, err := lcommon.NewBlake2b256Checked(vrfKeyHash)
-			if err != nil {
-				return lcommon.Blake2b256{}, false, headerStateLookupErr(fmt.Errorf(
-					"VRF key hash at capture slot %d for pool %x: %w",
-					capturedSlot,
-					poolKeyHash[:],
-					err,
-				))
+				return lcommon.Blake2b256{}, false, headerStateLookupErr(
+					fmt.Errorf(
+						"VRF key hash at cutoff slot %d or capture slot %d for pool %x: %w",
+						cutoffSlot,
+						capturedSlot,
+						poolKeyHash[:],
+						err,
+					),
+				)
 			}
 			if memoizable {
 				ls.electingVrfMemo.put(memoGeneration, memoKey, hash)
@@ -3347,46 +3341,35 @@ func (ls *LedgerState) registeredVrfKeyHashAtForkIntersection(
 // electingPoolParamsCutoffSlotFromSnapshot reports the last slot whose pool
 // registrations are reflected in the snapshot that elected the producer.
 //
-// Which slot that is depends on the era whose EPOCH rule produced the snapshot,
-// because the two rules involved run in the opposite order on either side of
-// the Dijkstra hard fork. The merge of psFutureStakePoolParams
-// into psStakePools -- where a re-registration submitted during the epoch
-// waits -- lives in cardano-ledger's POOLREAP rule; SNAP is what freezes the
-// snapshot. The EPOCH rule sequences them:
+// In every era SNAP freezes psStakePools before the re-registrations waiting in
+// psFutureStakePoolParams are merged into it, so the snapshot taken at the
+// boundary out of epoch N carries the parameters in force through the end of
+// N-1. Only the rule that merges them differs:
 //
-//   - Conway and earlier run SNAP first, then POOLREAP
-//     (Conway.Rules.Epoch: `trans @(EraRule "SNAP")` precedes
-//     `trans @(EraRule "POOLREAP")`). The snapshot taken at the boundary out
-//     of epoch N is captured before that epoch's re-registrations merge, so it
-//     still carries the parameters in force through the end of N-1. The cutoff
-//     is the last slot of the epoch preceding the capture.
+//   - Conway and earlier merge them in POOLREAP, which the EPOCH rule runs
+//     after SNAP (Conway/Rules/Epoch.hs).
+//   - Dijkstra runs POOLREAP before SNAP, but its POOLREAP only retires pools.
+//     POOLUPDATE merges the future parameters, and the EPOCH rule runs it after
+//     SNAP (Dijkstra/Rules/Epoch.hs, Dijkstra/Rules/PoolUpdate.hs).
 //
-//   - Dijkstra runs POOLREAP first, then SNAP
-//     (Dijkstra.Rules.Epoch: POOLREAP is the first transition in
-//     epochTransition, SNAP the last). The re-registrations submitted during
-//     epoch N are merged before the snapshot is frozen, so the snapshot
-//     carries them. The cutoff is the capture slot itself.
+// A re-registration submitted in epoch E therefore enters the mark snapshot
+// taken at the E+1 -> E+2 boundary and elects from epoch E+3.
 //
-// Both halves are load-bearing and each was learned from a node wedging on a
-// canonical block.
+// Binding the key to the capture slot instead resolves the rotated key one
+// epoch early and wedges the node on a canonical block. On Preview a pool
+// rotated its VRF key at slot 3279920 (epoch 37, Conway) and the chain kept
+// electing it on the old key through epoch 39; another rotated at slot
+// 131809840 (epoch 1525, Dijkstra) and was still elected on the old key in
+// epoch 1527.
 //
-// On Preview (Conway) a pool rotated its VRF key at slot 3279920 (epoch 37)
-// and the chain kept electing it on the old key through epoch 39. Binding the
-// key to the capture slot (3283199, after the rotation) resolves the new key
-// and wedges epoch 39, one epoch later than the wedge that binding to the live
-// registration produces.
+// The cutoff is the last slot of the epoch preceding the one the snapshot was
+// captured in, which is exactly the capture slot of the previous snapshot.
+// Deriving it from the epoch boundary rather than reading that snapshot row
+// keeps it defined for a pool that is absent from the earlier snapshot.
 //
-// On a Dijkstra network a pool rotated its VRF key at slot 639855 (epoch 29,
-// epochs of 21600 slots from 604800). The mark snapshot electing epoch 31 was
-// captured at 647999, and the chain elected the pool on the rotated key from
-// epoch 31. Lagging the cutoff to 626399 resolves the pre-rotation key and
-// wedges on the first block the pool produces after the rotation is in force.
-//
-// For the lagged case the cutoff is the last slot of the epoch preceding the
-// one the snapshot was captured in, which is exactly the capture slot of the
-// previous snapshot. Deriving it from the epoch boundary rather than reading
-// that snapshot row keeps it defined for a pool that is absent from the
-// earlier snapshot.
+// The cutoff bounds re-registrations only. A pool with no registration in force
+// at it, whether new or reaped by then, is in the snapshot with its first
+// registration inside the captured epoch.
 func (ls *LedgerState) electingPoolParamsCutoffSlotFromSnapshot(
 	snap electingSnapshot,
 	epochCache []models.Epoch,
@@ -3406,43 +3389,17 @@ func (ls *LedgerState) electingPoolParamsCutoffSlotFromSnapshot(
 		// exists.
 		return 0, 0, false, nil //nolint:nilerr // unplaceable capture is "unavailable", not an error
 	}
-	var snapshotEpoch *models.Epoch
-	for i := range epochCache {
-		if epochCache[i].EpochId == snap.epoch {
-			snapshotEpoch = &epochCache[i]
-			break
-		}
-	}
-	if snapshotEpoch == nil {
+	if !slices.ContainsFunc(epochCache, func(epoch models.Epoch) bool {
+		return epoch.EpochId == snap.epoch
+	}) {
 		return 0, 0, false, nil
-	}
-	if poolParamsMergedBeforeSnapshot(snapshotEpoch.EraId) {
-		// POOLREAP ran before SNAP, so the capture already carries every
-		// registration accepted through the end of the captured epoch.
-		// Returning the capture slot for both values also makes the
-		// GetPoolEarliestVrfKeyHashAtSlot fallback in
-		// electingVrfKeyHashFromSnapshot a no-op here, which is correct: that
-		// fallback exists for the deferral this era does not have, and it
-		// searches the same range the primary lookup just searched.
-		return snapshot.CapturedSlot, snapshot.CapturedSlot, true, nil
 	}
 	if capturedEpoch.StartSlot == 0 {
-		// Captured in the first epoch: there is no preceding epoch to take
-		// parameters from, so registration history cannot answer.
-		return 0, 0, false, nil
+		// Captured in the first epoch: no parameter-merge boundary has run yet,
+		// so every pool keeps its first registration of the epoch.
+		return 0, snapshot.CapturedSlot, true, nil
 	}
 	return capturedEpoch.StartSlot - 1, snapshot.CapturedSlot, true, nil
-}
-
-// poolParamsMergedBeforeSnapshot reports whether the EPOCH rule that produced
-// a stake snapshot merges
-// psFutureStakePoolParams into psStakePools before SNAP freezes the snapshot.
-//
-// The hard-fork combinator translates the state at the era bound before TICK,
-// so a snapshot made at a transition boundary follows the incoming epoch's
-// EPOCH rule even though its CapturedSlot is the outgoing epoch's final slot.
-func poolParamsMergedBeforeSnapshot(eraId uint) bool {
-	return eraId >= dijkstra.EraIdDijkstra
 }
 
 // verifyRegisteredVrfKeyFromSnapshot checks the header's VRF verification key
@@ -4003,6 +3960,33 @@ func (ls *LedgerState) advanceEpochCacheToSlot(
 		newStartSlot,
 		lastEpoch,
 	)
+	// If a rollback holds the boundary, then give up before the drain, so that
+	// a forecast that cannot publish does not wait for pins.
+	if !ls.rollbackMutex.TryLock() {
+		return errHeaderVerificationContextChanged
+	}
+	ls.rollbackMutex.Unlock()
+
+	// Drain header pins before taking the ledger lock or rollbackMutex: a pin
+	// holder can wait for a goroutine that waits for either.
+	//
+	// Fork candidate validation calls this with its metadata write transaction
+	// open, and a pin holder can wait for a goroutine that needs that writer.
+	// So it never waits for a pin: if one is held, it gives up, and the
+	// candidate is dropped with no verdict on its headers.
+	//
+	// The deferred finish runs after every unlock below.
+	var finishValidationTransition func()
+	if forkCandidateValidationFrom(ctx) {
+		finish, begun := ls.tryBeginTxValidationTransition()
+		if !begun {
+			return errHeaderVerificationContextUnavailable
+		}
+		finishValidationTransition = finish
+	} else {
+		finishValidationTransition = ls.beginTxValidationTransition()
+	}
+	defer finishValidationTransition()
 	// The rollback boundary covers both raw-chain and ledger rewinds,
 	// including the gap between their commits. Recheck both generations
 	// while holding that boundary through publication: a same-epoch rollback

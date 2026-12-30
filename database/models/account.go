@@ -41,6 +41,12 @@ type AccountRewardCredit struct {
 	Amount        uint64
 	Slot          uint64
 	CredentialTag uint8
+	// FoldedRoundEpoch is the snapshot epoch of the credited reward round
+	// whose claimed reward_account_output this credit writes to the account,
+	// or nil for every other credit. A store holding the journal watermark
+	// (RewardCreditJournalWatermarkKey) writes no journal row for such a
+	// credit from that epoch on: the folded output records it.
+	FoldedRoundEpoch *uint64
 }
 
 // AccountCreatedSlotUnset is the sentinel the account create helpers stamp on a
@@ -216,8 +222,10 @@ type AccountRewardDelta struct {
 }
 
 // AccountWithdrawalWitness records every valid reward-withdrawal map entry,
-// including zero-amount withdrawals. It is separate from balance deltas because
-// CIP-0163 treats the credential witness as activity even when no reward moves.
+// including zero-amount withdrawals, for CIP-0163, which treats the credential
+// witness as activity even when no reward moves. Each such entry also has an
+// AccountRewardDelta withdrawal row; the ledger elides this one while the
+// delegator-inactivity gate is off.
 type AccountWithdrawalWitness struct {
 	StakingKey    []byte
 	CredentialTag uint8

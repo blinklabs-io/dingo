@@ -17,7 +17,87 @@ package rewards
 import (
 	"fmt"
 	"math/big"
+	"slices"
 )
+
+// sortedPoolDelegators validates in input order. The original index keeps the
+// first error from malformed input the same after sorting.
+func sortedPoolDelegators(pool Pool) ([]int, error) {
+	if len(pool.Delegators) == 0 {
+		return nil, nil
+	}
+	order := make([]int, len(pool.Delegators))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortFunc(order, func(a, b int) int {
+		return compareCredentials(
+			pool.Delegators[a].Credential,
+			pool.Delegators[b].Credential,
+		)
+	})
+
+	duplicateIndex := len(pool.Delegators)
+	var duplicate Credential
+	for start := 0; start < len(order); {
+		end := start + 1
+		for end < len(order) && pool.Delegators[order[end]].Credential ==
+			pool.Delegators[order[start]].Credential {
+			end++
+		}
+		if end-start > 1 {
+			first, second := len(pool.Delegators), len(pool.Delegators)
+			for _, index := range order[start:end] {
+				if index < first {
+					second, first = first, index
+				} else if index < second {
+					second = index
+				}
+			}
+			if second < duplicateIndex {
+				duplicateIndex = second
+				duplicate = pool.Delegators[order[start]].Credential
+			}
+		}
+		start = end
+	}
+
+	var totalStake uint64
+	for i, delegator := range pool.Delegators {
+		if delegator.Credential.Tag > 1 {
+			return nil, fmt.Errorf(
+				"%w: pool %s delegator has invalid credential tag %d",
+				ErrInvalidParameters,
+				pool.ID.String(),
+				delegator.Credential.Tag,
+			)
+		}
+		if i == duplicateIndex {
+			return nil, fmt.Errorf(
+				"%w: duplicate delegator %x in pool %s",
+				ErrInvalidParameters, duplicate.Hash, pool.ID.String(),
+			)
+		}
+		var overflow bool
+		totalStake, overflow = addUint64(totalStake, delegator.Stake)
+		if overflow {
+			return nil, fmt.Errorf(
+				"%w: pool %s delegated stake overflow",
+				ErrInvalidParameters, pool.ID.String(),
+			)
+		}
+	}
+	if totalStake > pool.DelegatedStake {
+		return nil, fmt.Errorf(
+			"%w: pool %s delegator stake %d exceeds delegated stake %d",
+			ErrInvalidParameters,
+			pool.ID.String(),
+			totalStake,
+			pool.DelegatedStake,
+		)
+	}
+	return order, nil
+}
 
 // RoundTotals holds the reward round's pot-level scalars: the values Calculate
 // derives once from pool-level aggregates alone, before any per-pool member
@@ -279,7 +359,8 @@ func ApplyPoolMemberRewards(
 			pool.DelegatedStake,
 		)
 	}
-	if err := validatePoolDelegators(pool); err != nil {
+	delegatorIndexes, err := sortedPoolDelegators(pool)
+	if err != nil {
 		return out, err
 	}
 	var computedOwnerStake uint64
@@ -322,7 +403,23 @@ func ApplyPoolMemberRewards(
 		)
 	}
 
+	processedDelegators := 0
 	credit := func(reward AccountReward) error {
+		if len(out.Rewards) == cap(out.Rewards) && cap(out.Rewards) >= 256 &&
+			processedDelegators > 0 &&
+			len(out.Rewards) >= processedDelegators-processedDelegators/4 {
+			// Grow faster only when the observed reward density is high;
+			// sparse pools should not retain capacity for every delegator.
+			next := len(delegatorIndexes)
+			if cap(out.Rewards) <= next/4 {
+				next = cap(out.Rewards) * 4
+			}
+			if next > cap(out.Rewards) {
+				grown := make([]AccountReward, len(out.Rewards), next)
+				copy(grown, out.Rewards)
+				out.Rewards = grown
+			}
+		}
 		out.Rewards = append(out.Rewards, reward)
 		accounted, overflow := addUint64(out.Accounted, reward.Amount)
 		if overflow {
@@ -380,12 +477,11 @@ func ApplyPoolMemberRewards(
 		}
 	}
 
-	delegators := append([]Delegator(nil), pool.Delegators...)
-	sortDelegatorsByCredential(delegators)
 	effectiveCost := params.effectiveCost(pool.Cost)
 	var effectiveMargin *big.Rat
 	var calculator memberRewardCalculator
-	for _, delegator := range delegators {
+	for i, index := range delegatorIndexes {
+		delegator := pool.Delegators[index]
 		if _, owner := pool.Owners[delegator.Credential]; owner {
 			continue
 		}
@@ -412,6 +508,7 @@ func ApplyPoolMemberRewards(
 		if !params.rewardPassesPrefilter(delegator.Registered) {
 			continue
 		}
+		processedDelegators = i + 1
 		if err := credit(AccountReward{
 			Credential: delegator.Credential,
 			PoolID:     pool.ID,

@@ -414,7 +414,8 @@ func (s *submitServiceServer) EvalTx(
 	if errors.Is(err, ledger.ErrEvaluationBusy) {
 		return nil, connect.NewError(connect.CodeUnavailable, err)
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) {
 		return nil, err
 	}
 	// A redeemer failure does not hide the redeemers that did evaluate, nor
@@ -550,8 +551,8 @@ func (s *submitServiceServer) redeemerEvalErrors(
 		if s.version == wireV1Beta {
 			if purpose, err := betaRedeemerPurpose(f.Key.Tag); err == nil {
 				if err := addUnknown(evalErr, &betacardano.EvalReport{
-					Purpose: purpose,
-					Index:   f.Key.Index,
+					Purpose: &purpose,
+					Index:   &f.Key.Index,
 				}); err != nil {
 					return nil, fmt.Errorf("v1beta eval error fields: %w", err)
 				}
@@ -595,8 +596,8 @@ func (s *submitServiceServer) evalTraces(
 			trace := &cardano.EvalTrace{Msg: msg}
 			if s.version == wireV1Beta && purposeErr == nil {
 				if err := addUnknown(trace, &betacardano.EvalReport{
-					Purpose: purpose,
-					Index:   key.Index,
+					Purpose: &purpose,
+					Index:   &key.Index,
 				}); err != nil {
 					return nil, fmt.Errorf("v1beta eval trace fields: %w", err)
 				}
@@ -754,7 +755,12 @@ func (s *submitServiceServer) WatchMempool(
 	var predTree *txPredicateNode
 	if predicate != nil {
 		remaining := s.utxorpc.predicateNodeBudget()
-		if !predicateProtoWithinBudget(predicate, isNilPtr[submit.TxPredicate], &remaining, 0) {
+		if !predicateProtoWithinBudget(
+			predicate,
+			isNilPtr[submit.TxPredicate],
+			&remaining,
+			0,
+		) {
 			return predicateBudgetError(s.utxorpc.config.MaxPredicateNodes)
 		}
 		predTree = txPredicateFromSubmit(predicate)

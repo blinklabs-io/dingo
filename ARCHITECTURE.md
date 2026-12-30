@@ -152,6 +152,17 @@ sequenceDiagram
     Ledger-->>Consumers: Publish committed effects/progress
 ```
 
+Serving a downstream peer follows the chain but waits for the ledger, with one
+exception for node-to-node peers: block diffusion pipelining. The header of the
+block that directly extends the applied tip is announced, and its body served,
+once its header and body hash have been verified and before ledger validation.
+There is at most one such tentative header. If the block is then rejected,
+removing it from the chain rolls peers back, and only a higher block, or a
+different producer at that height, is announced early again. Local clients are
+sent applied blocks only: node-to-client ChainSync and the UTxO RPC sync and
+watch services hold a block until the ledger applies it, and never serve one
+it rejected.
+
 A test network that explicitly starts Shelley at epoch zero in Conway or later
 seeds its initial Set/Go snapshots from genesis staking. The first reward rounds
 read them, and the stake-snapshot query reports the stored genesis Mark for
@@ -177,7 +188,14 @@ view is exact only within the forecast horizon of the intersection, one
 stability window past it, so a fork header beyond the horizon is deferred
 until its intersection advances. Fork candidate validation checks again, at
 the intersection, every non-Byron header whose admission verdict the switch
-keeps.
+keeps, and checks a Byron suffix against the PBFT state at the intersection,
+including the parameters its update state adopted and the Byron-to-Shelley
+transition gate. Both run before the selected chain is rolled back. A peer's
+rollback to an ancestor on the selected chain moves only the peer's cursor: the
+selected chain and the applied ledger change when a fork candidate has
+validated, never on the rollback alone, unless the rollback is deeper than fork resolution can follow
+before the header mismatch limit resyncs the connection, counting the
+mismatches the connection already holds.
 
 The ledger has one serialized block-apply authority. Decode and prefetch work
 may run ahead, but stateful execution observes block order and the effects of
@@ -315,7 +333,9 @@ While the IndexerDB is far behind the ledger, as on a replay from genesis, its
 writer drops the deferred secondary indexes the replay does not read and
 rebuilds them once the lag is small. A durable marker spans the cycle so a
 restart resumes it, and the API stays unready until the rebuild finishes. The
-indexes the epoch engine and the row writer read during replay stay resident.
+indexes the epoch engine and the row writer read during replay stay resident,
+except the transaction and block hash indexes before Dijkstra: the writer
+replaces those with an in-memory map of live outputs.
 
 The IndexerDB keeps no copy of the payloads its blocks carry: datum, script,
 metadata and similar columns hold offsets that readers resolve through the
@@ -361,6 +381,12 @@ Block application advances and publishes the ledger tip before it releases
 that serialization, and the peer, reconciliation and iterator rollbacks hold it
 while truncating, so none observes a committed block whose tip is unpublished.
 
+A peer's rollback moves that peer's candidate, not by itself the selected
+chain. When the peer's chain is no longer than the local one, a rollback to an
+earlier block of the local chain is ignored, including past the security
+parameter. The security parameter refuses the peer once its chain would
+otherwise be selected.
+
 The operation retains the blocks and journal data needed to undo the applied
 branch even when chain selection has already replaced the primary sequence.
 Reading the new primary chain at the old slots cannot reconstruct the old
@@ -370,9 +396,25 @@ A competing suffix does not replace the primary chain on header evidence
 alone. Its bodies are fetched into an isolated candidate and validated from
 the common ancestor in a ledger transaction that is always rolled back, while
 the primary chain and ledger tip stay unchanged. The switch proceeds only if
-the primary tip and consensus generation still match those used for
+the primary tip and header verification context still match those used for
 selection and validation; an incomplete, stale or invalid candidate is
-discarded.
+discarded. Applying an already selected block changes that context only when
+it moves the epoch, era or protocol parameters, as at an epoch boundary.
+An authorized competing header that does not join the primary header queue
+stays in its peer's history, so later headers on that chain can be verified
+against it.
+
+The switch itself is two commits: the rewind to the common ancestor, then the
+ledger applying the fork's blocks. Local readers see the old tip or the new
+one, never the ancestor between them, as with the reference node's atomic
+chain switch. From before the rewind until the ledger publishes the fork's
+tip, ledger read snapshots (state queries, live UTxO reads) wait, the tip shown
+to readers, the protocol parameters reported with it and an empty mempool's
+snapshot stay at the old tip, mempool
+revalidation does not commit, and a chain follower's undo reports the tip
+after the fork's blocks join the chain. A switch whose blocks are never
+applied releases readers after a bounded wait, at the state the ledger
+reached.
 
 Rollback below an imported Mithril trust boundary is refused. The node does
 not possess the earlier state needed to justify such a rewind. Recovery must
@@ -387,9 +429,14 @@ ledger actually applied. Undo must reach an ordered consumer before later
 forward effects from the replacement branch.
 
 The transaction event lane orders events of that type, but multiple publishing
-goroutines still require serialization before enqueueing. Rollback retains a
-durable intent across state truncation and event publication so interruption
-does not silently lose the undo. Recovery may redeliver effects, so consumers
+goroutines still require serialization before enqueueing. The ledger enqueues
+without waiting for lane capacity, so block apply and rollback hold no lock for
+a slow subscriber; the backlog is held in memory and is not bounded. Rollback
+retains a durable intent across state truncation, then keeps the undo payload
+until the lanes hand it to subscribers, so interruption does not silently lose
+it. That payload is size-limited: when earlier undelivered records fill the
+aggregate limit, a new rollback is not recorded and relies on live delivery,
+so an interruption before that delivery loses its undo. Recovery may redeliver effects, so consumers
 must account for the stream's recovery contract rather than assume exactly
 once delivery.
 
@@ -415,7 +462,8 @@ alone as evidence of a competing producer or stale state.
 A selected rival at the leader slot can be contested before the ledger applies
 it when its direct predecessor is the applied tip. The forger builds a sibling
 on that shared parent, and the consensus provider decides which block wins
-before the chain changes.
+before the chain changes. Adopting the sibling is a one-block fork switch, with
+the same guarantee to local readers and chain followers.
 
 A node may manage several pool producers. Their credential ownership and
 slot arbitration must prevent conflicting signing attempts and preserve
@@ -423,9 +471,18 @@ shared KES state. A remote KES agent moves signing authority behind an
 explicit signing interface without moving block validation out of the node.
 
 A pool's Mithril signer registers an STM key bound to the pool by its KES key
-and signs each epoch's Mithril stake distribution for an aggregator that
-serves the reference Mithril aggregator API; Dingo's own aggregator does not.
-The message it signs commits to the next epoch's signer set, so the signer
+and signs for an aggregator that serves the reference Mithril aggregator API;
+Dingo's own aggregator does not. It signs each epoch's Mithril stake
+distribution and, when the protocol configuration of the previous epoch enables
+them and the node's tip is in the aggregator's epoch, the Cardano stake
+distribution (the mark snapshot that elects the next epoch's leaders), the
+Cardano database (the digests of the completed local ImmutableDB chunks) and
+the Cardano transactions (a Merkle root over per-range transaction roots, kept
+in the block store; see DATABASE.md). A node without the data a root covers skips that
+type, and reading a long chain for the first time is spread over rounds, so the
+other signatures are not delayed. The signer does not sign
+CardanoBlocksTransactions.
+Every message commits to the next epoch's signer set, so the signer
 does not take that set from the aggregator on trust: each signer's key must
 carry its pool's operational certificate and KES signature and a valid proof
 of possession, and each stake must equal the leader-election stake the node's
@@ -456,6 +513,27 @@ Provider selection is not a way to reuse incompatible state silently.
 Leios separates ranking blocks from endorser blocks, votes and certificates.
 Ranking-chain synchronization alone does not establish the availability or
 validity of the transactions referenced by an endorser-block closure.
+
+Linear Leios is part of every Dijkstra-era chain, and any network may fork into
+Dijkstra while a node is running. Certificate verification, endorser-block
+tracking and the Leios mini-protocols are therefore always composed; the chain
+decides when they act. Leios requests to a peer wait until it has negotiated a
+node-to-node version carrying the mini-protocols and the ledger or that peer's
+headers have reached Dijkstra. Musashi, the leios run mode and a Dijkstra start
+era skip that wait. Forging endorser blocks stays an explicit opt-in.
+
+Dijkstra header encoding is selected before KES signing, independently of
+that forging opt-in. Native Node 12 chains require a twelve-field header body
+even without Leios content: the certificate flag is false and the announcement
+is null. The exact historical DijkstraNet genesis identities retain Node 11's
+ten-field Praos body through the canonical configuration policy; Musashi keeps
+its twelve-field body. Relaying and storage preserve the original signed bytes.
+Handshake compatibility is independent of header encoding. The exact historical
+genesis policy selects the initial legacy proposal; other chains start with the
+library defaults. A version-16 decoding refusal permits one retry with the
+alternative four/five-field encoding. Both attempts retain the same network
+magic, capabilities and version set. Inbound agreement follows the peer's
+proposal encoding.
 
 Announcements, body retrieval, validation, committee voting and certificate
 formation are separate stages. Only an authenticated, validated certified
@@ -544,6 +622,19 @@ providers in reverse start order. The process is launched through one command
 seam so a sandbox can wrap it. Protocol details are in the
 [plugin development reference](database/plugin/PLUGIN_DEVELOPMENT.md#out-of-process-providers).
 
+External plugins are distributed as signed OCI artifacts and managed by
+`dingo plugin`, which is the only writer of the plugin directory and
+`plugins.lock` (package `plugin/pluginstore`). An install accepts a release
+only when a Sigstore bundle stored beside its index digest was signed by an
+identity in the trust policy, which defaults to Blink Labs' release workflow.
+`plugins.lock` is the node's authority for what may run: it pins each plugin
+to the index digest, the hashes of the installed files and the granted
+permissions, and a node resolves an external provider's command only from a
+lock entry whose files on disk still match, refusing to start otherwise. The
+granted permissions are passed to the plugin as its operator narrowing. A
+`file://` provider bypasses all of this and works only under an explicit
+development setting.
+
 ### Live database lifecycle
 
 Snapshot, restore and truncate operations cross component lifetimes.
@@ -580,6 +671,17 @@ bootstrap's vetted directory handle, checked against their certified digests,
 and its tip must match the certified slot and hash, or the bootstrap fails and
 stays resumable. That ledger trusts no snapshot state, so no trust boundary is
 recorded.
+
+An imported ledger state carries each output re-encoded, not as its block
+carries it. Every import, a snapshot restore, a sync bootstrap or catch-up
+and a node's re-import, gives every imported output still live back its
+bytes from its producing block before it completes, and so before the node
+serves the state: from the stored blocks, and for the blocks history expiry
+removed or a restore never stored, from the imported artifact's verified
+immutable files, read once more and not stored. An import that cannot read
+a producing block fails rather than serve its outputs re-encoded. A resumed
+import imports again and restores the bytes again. Outputs no block produced
+keep the re-encoding.
 
 Certified stream catch-up and manual loading reuse the ledger's execution
 engine. External ingest pauses normal application and checks the expected
@@ -746,13 +848,16 @@ input. The Ogmios transport gives each WebSocket connection its own protocol
 session and each HTTP POST a fresh session. A connection answers each
 mini-protocol's requests in order and different mini-protocols' requests
 independently, so a request that waits, such as an acquired mempool snapshot
-awaiting a change, does not stall the connection's other protocols. The
+awaiting a change, does not stall the connection's other protocols. A request
+that names no method the session serves, or whose envelope is malformed, is
+answered as it is read, ahead of every request read after it. The
 reader never blocks on a busy protocol, so its queue is unbounded unless an
 operator sets a per-protocol count or byte bound, which closes a connection
 that exceeds it. A session
-holds its own mempool snapshot, chain cursor and acquired ledger state, so chain
-sync and ledger state acquisition are not served over HTTP, where the session
-ends with the response. The cursor serves a block only once the ledger has
+holds its own mempool snapshot, chain cursor and acquired ledger state. Over
+HTTP, as in Ogmios, every method is served on a session that ends with the
+response, so a cursor or acquired state a request opens is released with it.
+The cursor serves a block only once the ledger has
 applied it. An acquired ledger state is a database snapshot pinned at one chain
 point; it is closed after the node-to-client view lifetime and reopened at the
 same point by the next query, which is refused as expired if the point has been
@@ -761,16 +866,26 @@ releases and
 acquires again. Disconnecting or stopping the listener cancels
 in-flight requests and releases the session.
 
+The Ogmios transport depends only on provider interfaces. The package
+`api/ogmios/nodeadapter` implements them over the ledger state and mempool, and
+`Node.startOgmiosAPI` is the only code in the root package that wires them in.
+
 ### API restrictions
 
 Dingo implements upstream API contracts. Client-facing APIs support anonymous
 requests over plaintext HTTP and retain their wildcard/all-interface binding
-behavior. TLS remains optional. An operator may pin client certificates for
-Bark's database or lifecycle service, which control the node: a service with
-a non-empty fingerprint list then requires mutual TLS with one of those
-certificates, and the Bark listener serves TLS. With no fingerprint set, the
-default, both services accept anonymous callers, as ArchiveService and
-EventService always do.
+behavior. TLS remains optional. An operator may opt Bark's database service,
+lifecycle service, or EventService `Publish`/`PublishBatch` into client
+authorization by listing certificate fingerprints or client common names for
+it. Such a service then requires mutual TLS with a client certificate the
+configured client CA verified, whose fingerprint is listed or whose subject is
+a listed common name alone with explicit client-auth extended key usage; the CA
+by itself never authorizes a caller, and the Bark listener serves TLS. With
+both lists empty, the default, every Bark service accepts anonymous callers. ArchiveService, EventService `Subscribe`,
+`SubscribeWithAck`, `ListEventTypes` and `GetEventSchema`, health and
+reflection stay anonymous even when another service is opted in. Bark's TLS
+key pair and client CA bundle are reloaded when their files change on disk; a
+change that fails to load keeps the previous files in use.
 
 APIs are unrestricted by default: there is no default-on rate limit,
 admission pool, client/stream/session cap, concurrency cap or work budget.

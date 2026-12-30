@@ -61,29 +61,6 @@ func (s stagingLedgerDB) stageDerived(
 	)
 }
 
-func (s stagingLedgerDB) stageDerivedAccounts(
-	txn ledgerdb.Txn,
-	outputs []*models.RewardAccountOutput,
-) {
-	byEpoch := map[uint64][]*models.RewardAccountOutput{}
-	var order []uint64
-	for _, o := range outputs {
-		if o == nil {
-			continue
-		}
-		cp := cloneRewardOutput(o)
-		if _, ok := byEpoch[o.Epoch]; !ok {
-			order = append(order, o.Epoch)
-		}
-		byEpoch[o.Epoch] = append(byEpoch[o.Epoch], &cp)
-	}
-	for _, e := range order {
-		s.stageDerived(txn, RewardDerivedChange{
-			Kind: RewardDerivedAccounts, Epoch: e, Accounts: byEpoch[e],
-		})
-	}
-}
-
 func (s stagingLedgerDB) SaveRewardPoolOutputs(
 	outputs []*models.RewardPoolOutput,
 	txn ledgerdb.Txn,

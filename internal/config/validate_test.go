@@ -807,6 +807,37 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		{
+			name: "bark tls cert without key",
+			modify: func(c *Config) {
+				c.BarkTlsCertFilePath = "/certs/bark.crt"
+			},
+			wantErr: "barkTlsCertFilePath and barkTlsKeyFilePath must both be set",
+		},
+		{
+			name: "bark tls key without cert",
+			modify: func(c *Config) {
+				c.BarkTlsKeyFilePath = "/certs/bark.key"
+			},
+			wantErr: "barkTlsCertFilePath and barkTlsKeyFilePath must both be set",
+		},
+		{
+			// The shared pair does not complete a half-set Bark pair.
+			name: "bark tls cert without key beside a shared pair",
+			modify: func(c *Config) {
+				c.TlsCertFilePath = "/certs/tls.crt"
+				c.TlsKeyFilePath = "/certs/tls.key"
+				c.BarkTlsCertFilePath = "/certs/bark.crt"
+			},
+			wantErr: "barkTlsCertFilePath and barkTlsKeyFilePath must both be set",
+		},
+		{
+			name: "bark tls cert and key together",
+			modify: func(c *Config) {
+				c.BarkTlsCertFilePath = "/certs/bark.crt"
+				c.BarkTlsKeyFilePath = "/certs/bark.key"
+			},
+		},
+		{
 			name:    "negative mempool capacity",
 			modify:  func(c *Config) { setMempoolSetting(c, "capacity", -1) },
 			wantErr: "invalid plugins.mempool.config.capacity",
@@ -1840,6 +1871,17 @@ func TestValidateDatabaseLifecycleSnapshotCloudDestination(t *testing.T) {
 			backup: "backup",
 		},
 		{
+			name:   "development provider registers under its executable's name",
+			dest:   "myplugin://bucket/prefix",
+			backup: "file:///opt/plugins/dingo-plugin-myplugin",
+		},
+		{
+			name:    "development provider does not claim another scheme",
+			dest:    "other://bucket/prefix",
+			backup:  "file:///opt/plugins/dingo-plugin-myplugin",
+			wantErr: "snapshotCloudDestination",
+		},
+		{
 			name:    "typoed scheme",
 			dest:    "s33://bucket/prefix",
 			wantErr: "snapshotCloudDestination",
@@ -1903,6 +1945,42 @@ func TestValidateDatabaseLifecycleSnapshotMaxCommitPause(t *testing.T) {
 	cfg = validTestConfig()
 	cfg.DatabaseLifecycle.SnapshotMaxCommitPause = time.Minute
 	assert.NoError(t, cfg.validate(cfg.RunMode, minUnprivilegedPort))
+}
+
+// An interrupted live restore swap leaves the old database at
+// <databasePath>.pre-restore and no databasePath, and recovery rolls back only
+// while databasePath is absent. Validation runs before recovery, so it must
+// not create a snapshotDir inside databasePath while that backup exists.
+func TestValidateSnapshotDirInsideDatabasePathWaitsForSwapRecovery(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	for name, interrupted := range map[string]bool{
+		"no interrupted swap creates the directory":   false,
+		"interrupted swap leaves databasePath absent": true,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			dbPath := filepath.Join(root, "db")
+			if interrupted {
+				require.NoError(t, os.Mkdir(dbPath+".pre-restore", 0o700))
+			}
+			cfg := validTestConfig()
+			cfg.DatabasePath = dbPath
+			cfg.DatabaseLifecycle.SnapshotEnabled = true
+			cfg.DatabaseLifecycle.SnapshotDir = filepath.Join(dbPath, "snapshots")
+			require.NoError(t, cfg.validate(cfg.RunMode, minUnprivilegedPort))
+
+			_, err := os.Lstat(dbPath)
+			if interrupted {
+				require.True(t, os.IsNotExist(err), "validation recreated databasePath")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 }
 
 // TestValidateDatabaseLifecycleSnapshotDirWritability guards against a raw

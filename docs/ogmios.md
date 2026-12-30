@@ -5,8 +5,9 @@ by default. Set `DINGO_PLUGINS_API_OGMIOS_CONFIG_PORT=1337` to enable WebSocket
 and HTTP JSON-RPC at `/`. It is available in both storage modes and uses the
 shared API TLS configuration.
 
-Methods marked WebSocket only keep state on the connection, so they are refused
-over HTTP.
+Every method is also served over HTTP POST, one request per session as Ogmios
+does: state a method keeps, such as a chain sync cursor or an acquired ledger
+state, is released with the response.
 
 ## Transactions
 
@@ -27,7 +28,8 @@ over HTTP.
 
 ## Chain synchronization
 
-These methods are WebSocket only, because the cursor lives on the connection.
+The cursor lives on the connection. Over HTTP, `nextBlock` therefore starts
+at the origin and an intersection found by `findIntersection` is not kept.
 
 | Method | Purpose |
 | --- | --- |
@@ -36,8 +38,22 @@ These methods are WebSocket only, because the cursor lives on the connection.
 
 ## Ledger state
 
-`acquireLedgerState` and `releaseLedgerState` are WebSocket only for the same
-reason. A `queryLedgerState` call made without an acquired state reads the tip.
+A `queryLedgerState` call made without an acquired state reads the tip. Over
+HTTP, a state acquired by `acquireLedgerState` is released with the response,
+so the next request reads the tip again.
+
+`acquireLedgerState` at `origin` is refused with error 2000 and "Target point
+is too old.", however young the chain. cardano-node accepts `origin` while the
+chain holds no more than `k` blocks, the security parameter, so Ogmios on
+cardano-node differs from Dingo only on a new network. Dingo answers a query
+as of a block it has applied and keeps no state from before the first block.
+Its node-to-client local state query refuses `origin` the same way.
+
+Other points are acquired as far back as the ledger's retained history reaches,
+which can be further back than the `k` blocks cardano-node allows. For an old
+point that is not on the chain, Dingo answers "Target doesn't or no longer
+exist." where cardano-node, which refuses the point for its age before looking
+for it, answers "Target point is too old."
 
 | Group | Methods |
 | --- | --- |
@@ -48,7 +64,9 @@ reason. A `queryLedgerState` call made without an acquired state reads the tip.
 | Governance, answered from Conway on | `queryLedgerState/constitution`, `queryLedgerState/constitutionalCommittee`, `queryLedgerState/governanceProposals`, `queryLedgerState/delegateRepresentatives` |
 
 `queryLedgerState/dump` is refused. Dingo does not keep the ledger's
-`NewEpochState` in the node's encoding.
+`NewEpochState` in the node's encoding. Ogmios itself, attached to Dingo over
+node-to-client, loses its connection on `dump` and `rewardsProvenance`; see
+[node-to-client local state queries](node-to-client.md).
 
 ## Network
 

@@ -36,7 +36,9 @@ type Config struct {
 	VacuumIntervalSeconds uint64 `yaml:"vacuumIntervalSeconds"`
 	MaxConnections        int    `yaml:"maxConnections"`
 	// WriteCacheSizeMb is the write connection's page cache in MiB. Zero
-	// selects 256 in API storage mode and 128 otherwise.
+	// selects 128 in core storage mode. In API storage mode it selects a
+	// sixteenth of the memory available to the process, from 256 to 2048,
+	// except that a partial IndexerDB profile store stays at 256.
 	WriteCacheSizeMb uint64 `yaml:"writeCacheSizeMb"`
 	// ReadCacheSizeMb is each read connection's page cache in MiB. Zero
 	// selects 32.
@@ -48,6 +50,15 @@ type Config struct {
 
 // DefaultMaxConnections is the default SQLite connection pool size.
 const DefaultMaxConnections = 5
+
+// ResolveDataDir returns the directory containing the SQLite database file,
+// preferring cfg.DataDir over fallbackDataDir.
+func ResolveDataDir(cfg Config, fallbackDataDir string) string {
+	if cfg.DataDir != "" {
+		return cfg.DataDir
+	}
+	return fallbackDataDir
+}
 
 // RegisterProvider registers the SQLite metadata provider with host.
 func RegisterProvider(host *hostplugin.Host) error {

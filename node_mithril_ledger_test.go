@@ -196,7 +196,7 @@ func newRealLedgerCoordinator(
 		},
 		logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
 		now:       time.Now,
-		lifecycle: &n.liveLifecycleMu,
+		lifecycle: n.liveLifecycleMu.RLocker(),
 		live:      n.mithrilLive,
 	}
 	n.mithrilCoordinator = c

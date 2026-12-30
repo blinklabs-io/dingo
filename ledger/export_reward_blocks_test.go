@@ -184,11 +184,6 @@ func normalizeOutputs(a RewardOutputsAnswer) RewardOutputsAnswer {
 		c.ID = 0
 		a.Pools[i] = &c
 	}
-	for i, o := range a.Accounts {
-		c := *o
-		c.ID = 0
-		a.Accounts[i] = &c
-	}
 	if len(a.Pools) == 0 {
 		a.Pools = nil
 	}

@@ -121,10 +121,12 @@ func TestQueryRationals_TagFollowsLedgerEra(t *testing.T) {
 	vrf := "5820" + strings.Repeat("aa", 32)
 	zero := map[string]string{taggedOne: taggedZero, plainOne: plainZero}
 	for _, tc := range []struct {
-		name   string
-		live   bool
-		query  any
-		want   func(ratio string) string
+		name  string
+		live  bool
+		query any
+		want  func(ratio string) string
+		// wantIn replaces want for a reply whose shape also follows the era.
+		wantIn func(ratio string, era eras.EraDesc) string
 		decode func(t *testing.T, reply []byte)
 	}{
 		{
@@ -132,7 +134,13 @@ func TestQueryRationals_TagFollowsLedgerEra(t *testing.T) {
 			query: &olocalstatequery.ShelleyPoolDistr2Query{
 				Type: olocalstatequery.QueryTypeShelleyPoolDistr2,
 			},
-			want: func(r string) string {
+			// From Dijkstra each entry also carries the pool's optional BLS
+			// key state, [] for this keyless pool.
+			wantIn: func(r string, era eras.EraDesc) string {
+				if era.Id >= eras.DijkstraEraDesc.Id {
+					return "81" + "82" + "a1" + pool + "84" + r + stake + vrf +
+						"80" + stake
+				}
 				return "81" + "82" + "a1" + pool + "83" + r + stake + vrf + stake
 			},
 			decode: func(t *testing.T, reply []byte) {
@@ -244,9 +252,13 @@ func TestQueryRationals_TagFollowsLedgerEra(t *testing.T) {
 					require.NoError(t, err)
 					encoded, err := cbor.Encode(&got)
 					require.NoError(t, err)
+					want := tc.want
+					if tc.wantIn != nil {
+						want = func(r string) string { return tc.wantIn(r, era.desc) }
+					}
 					require.Equal(
 						t,
-						tc.want(era.ratio),
+						want(era.ratio),
 						hex.EncodeToString(encoded),
 					)
 					tc.decode(t, encoded)

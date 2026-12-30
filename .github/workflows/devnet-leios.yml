@@ -25,7 +25,10 @@ env:
 jobs:
   devnet-leios:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # run-tests.sh --leios allows go test 40m on top of image build and
+    # network startup; keep the job limit above that sum so go test times
+    # out first and dumps its goroutines.
+    timeout-minutes: 65
     env:
       DEVNET_ARTIFACT_DIR: ${{ github.workspace }}/devnet-artifacts
     steps:
@@ -36,8 +39,8 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - name: Run Leios producer-to-peer scenario
-        run: ./internal/test/devnet/run-tests.sh --leios
+      - name: Run Leios devnet scenarios with the cardano-node reference
+        run: ./internal/test/devnet/run-tests.sh --leios --conformance
       # run-tests.sh keeps DEVNET_ARTIFACT_DIR only when the run fails.
       - name: Upload failure artifacts
         if: failure()

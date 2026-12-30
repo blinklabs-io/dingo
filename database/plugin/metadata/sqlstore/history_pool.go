@@ -16,8 +16,10 @@
 package sqlstore
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
+	"math"
 	"math/big"
 
 	"github.com/blinklabs-io/dingo/database/models"
@@ -168,6 +170,11 @@ func (s *Store) GetPoolDelegators(
 	if len(poolKeyHash) == 0 {
 		return ret, 0, nil
 	}
+	txn, end, err := s.readSnapshot(txn)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer end()
 	db, ctx, err := s.readDBFromTxn(txn)
 	if err != nil {
 		return nil, 0, err
@@ -211,7 +218,51 @@ func (s *Store) GetPoolDelegators(
 	if err := rows.Err(); err != nil {
 		return nil, 0, err
 	}
+	if err := s.addUnfoldedRewardCredits(ctx, db, ret); err != nil {
+		return nil, 0, fmt.Errorf("pool delegators: %w", err)
+	}
 	return ret, total, nil
+}
+
+// addUnfoldedRewardCredits adds to each row's stake the credits of credited
+// reward rounds that are not folded into the account yet, which
+// reward_live_stake.total_stake leaves out. It reads them for the rows of a
+// page: in the page query they would be totalled for every delegator sorted
+// ahead of the page too. The rows must come from the same snapshot, since a
+// fold committing in between would leave its credits out of both reads.
+func (s *Store) addUnfoldedRewardCredits(
+	ctx context.Context,
+	db queryer,
+	rows []models.PoolDelegatorRow,
+) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	hasPending, err := pendingRewardCreditOutputsExist(ctx, db)
+	if err != nil || !hasPending {
+		return err
+	}
+	refs := make([]models.StakeCredentialRef, len(rows))
+	for i, row := range rows {
+		refs[i] = models.NewStakeCredentialRef(
+			row.CredentialTag, row.StakingKey,
+		)
+	}
+	credits, err := s.pendingRewardCreditTotalsFor(ctx, db, refs)
+	if err != nil {
+		return err
+	}
+	for i, ref := range refs {
+		credit := credits[ref.MapKey()]
+		if rows[i].Stake > math.MaxUint64-credit {
+			return fmt.Errorf(
+				"delegator stake overflow for credential %d:%x",
+				ref.Tag, ref.Key,
+			)
+		}
+		rows[i].Stake += credit
+	}
+	return nil
 }
 
 const poolCertificateEventsQuery = `

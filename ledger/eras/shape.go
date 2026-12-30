@@ -132,6 +132,10 @@ func BuildEraParams(
 			era.Name, err,
 		)
 	}
+	var perasRoundLength uint64
+	if era.Id == DijkstraEraDesc.Id {
+		perasRoundLength = cardano.DijkstraPerasRoundLength
+	}
 	return hardfork.EraParams{
 		EpochSize: uint64(epochLen),
 		// slotLenMs is protocol-bounded (milliseconds per slot, 1–20s range).
@@ -140,7 +144,8 @@ func BuildEraParams(
 		SafeZoneSlots: safeZone,
 		// Consensus gives every era a genesis window equal to its safe
 		// zone: 2k for Byron, the stability window ceil(3k/f) after it.
-		GenesisWindow: safeZone,
+		GenesisWindow:    safeZone,
+		PerasRoundLength: perasRoundLength,
 	}, nil
 }
 

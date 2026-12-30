@@ -57,9 +57,20 @@ func cloneMempoolTransactions(
 		return nil
 	}
 	cloned := make([]MempoolTransaction, len(txs))
+	var totalBytes int
+	for _, tx := range txs {
+		totalBytes += len(tx.Cbor)
+	}
+	data := make([]byte, totalBytes)
+	var offset int
 	for i, tx := range txs {
 		cloned[i] = tx
-		cloned[i].Cbor = bytes.Clone(tx.Cbor)
+		if tx.Cbor != nil {
+			next := offset + len(tx.Cbor)
+			cloned[i].Cbor = data[offset:next:next]
+			copy(cloned[i].Cbor, tx.Cbor)
+			offset = next
+		}
 	}
 	return cloned
 }
@@ -69,8 +80,19 @@ func cloneTransactionBodies(txs [][]byte) [][]byte {
 		return nil
 	}
 	cloned := make([][]byte, len(txs))
+	var totalBytes int
+	for _, tx := range txs {
+		totalBytes += len(tx)
+	}
+	data := make([]byte, totalBytes)
+	var offset int
 	for i, tx := range txs {
-		cloned[i] = bytes.Clone(tx)
+		if tx != nil {
+			next := offset + len(tx)
+			cloned[i] = data[offset:next:next]
+			copy(cloned[i], tx)
+			offset = next
+		}
 	}
 	return cloned
 }

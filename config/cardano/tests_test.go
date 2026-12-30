@@ -299,19 +299,22 @@ var pinnedEmbeddedGenesisHashes = map[string]embeddedGenesisHashes{
 		shelley:     "1a3be38bcbb7911969283716ad7aa550250226b76a61fc51cc9a9a35d9276d81",
 		alonzo:      "7e94a15f55d1e82d10f09203fa1d40f8eede58fd8066542cf6566008068ed874",
 		conway:      "15a199f895e461ec0ffc6dd4e4028af28a492ab4e806d39cb674c88f7643ef62",
+		dijkstra:    "f1d98b8cc0e1f7bbd628c5cb5f7accf8f3c6496027d4d71e5d85374cbdd15ee3",
 		checkpoints: "3e6dee5bae7acc6d870187e72674b37c929be8c66e62a552cf6a876b1af31ade",
 	},
 	"preprod": {
-		byron:   "d4b8de7a11d929a323373cbab6c1a9bdc931beffff11db111cf9d57356ee1937",
-		shelley: "162d29c4e1cf6b8a84f2d692e67a3ac6bc7851bc3e6e4afe64d15778bed8bd86",
-		alonzo:  "7e94a15f55d1e82d10f09203fa1d40f8eede58fd8066542cf6566008068ed874",
-		conway:  "0eb6adaec3fcb1fe286c1b4ae0da2a117eafc3add51e17577d36dd39eddfc3db",
+		byron:    "d4b8de7a11d929a323373cbab6c1a9bdc931beffff11db111cf9d57356ee1937",
+		shelley:  "162d29c4e1cf6b8a84f2d692e67a3ac6bc7851bc3e6e4afe64d15778bed8bd86",
+		alonzo:   "7e94a15f55d1e82d10f09203fa1d40f8eede58fd8066542cf6566008068ed874",
+		conway:   "0eb6adaec3fcb1fe286c1b4ae0da2a117eafc3add51e17577d36dd39eddfc3db",
+		dijkstra: "f1d98b8cc0e1f7bbd628c5cb5f7accf8f3c6496027d4d71e5d85374cbdd15ee3",
 	},
 	"preview": {
 		byron:       "83de1d7302569ad56cf9139a41e2e11346d4cb4a31c00142557b6ab3fa550761",
 		shelley:     "363498d1024f84bb39d3fa9593ce391483cb40d479b87233f868d6e57c3a400d",
 		alonzo:      "7e94a15f55d1e82d10f09203fa1d40f8eede58fd8066542cf6566008068ed874",
 		conway:      "9cc5084f02e27210eacba47af0872e3dba8946ad9460b6072d793e1d2f3987ef",
+		dijkstra:    "f1d98b8cc0e1f7bbd628c5cb5f7accf8f3c6496027d4d71e5d85374cbdd15ee3",
 		checkpoints: "bb5056ff1ced9d68dd99720695789664f6bf6f0cb02a4010df09b813e225ac51",
 	},
 	"dijkstra": {
@@ -339,6 +342,18 @@ var pinnedEmbeddedGenesisHashes = map[string]embeddedGenesisHashes{
 		shelley: "0b67b0cb16e973478888efb1c7f69fca8e80489369afed94624a588e94a94f2b",
 		alonzo:  "0f715ff78fcab739c6cb2cc1073eb87d0ffe3514218bfa0337d416f6fbaf7886",
 		conway:  "01649daebfc1ae5646c6aab2bf07533cdf626fd49e270ac4258be7fe253c3cc1",
+	},
+	"vector-mainnet": {
+		byron:   "4f0f35eb49562354c5b686e381ff6159d651616e6b83efee2f6d8bcc60d0cded",
+		shelley: "2dc036ec7f13994762414806fd83efe6e04086b8b978d0f8093cfa33e5668eea",
+		alonzo:  "501e2702bddac606c398acf9733af26857de5c0424f6e421ea524cf7a0c30f99",
+		conway:  "94f5a0eaa77b789bdae334137413b4729fa04926410d4394c2c41fd3754cfb73",
+	},
+	"vector-testnet": {
+		byron:   "c0629408cdd5e92063e217cb0ec9c3d663203fd4a62fa4569b8d9adb80d82d9b",
+		shelley: "e0cee684c016ea3bb360b48878f48c2cc5961939bca0943be9e5162b186c039c",
+		alonzo:  "501e2702bddac606c398acf9733af26857de5c0424f6e421ea524cf7a0c30f99",
+		conway:  "08eba59c8a725375761de7d8a690a6a6d3e14c82020b18f6014dacaca7b4445e",
 	},
 }
 

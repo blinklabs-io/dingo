@@ -79,6 +79,21 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// rollbackChainAndStateDeferredIf rewinds the chain and ledger as a rollback
+// that is not a fork switch, with a preflight run under the chain's mutation
+// barrier immediately before the undo emit and truncation.
+func (ls *LedgerState) rollbackChainAndStateDeferredIf(
+	ctx context.Context,
+	point ocommon.Point,
+	pubs *pendingPublishes,
+	preflight func() error,
+) error {
+	_, err := ls.rollbackChainAndStateDeferredDepthIf(
+		ctx, point, pubs, preflight, nil,
+	)
+	return err
+}
+
 func (ls *LedgerState) rollbackChainAndStateDeferred(ctx context.Context,
 	point ocommon.Point,
 	pubs *pendingPublishes,
@@ -6677,38 +6692,6 @@ func newTestDBForCleanup(t *testing.T, mode string) *database.Database {
 	return db
 }
 
-// TestDrepRegistrationReportsAbsenceWithoutAPublishedSnapshot covers the other
-// way the fallback has nothing to report: no consensus snapshot has been
-// published yet, so there are no current parameters to read. Kept separate
-// from the pre-Conway case because newStakeRefundTestView reaches this branch
-// and never the era one -- the era field it sets is never read.
-func TestDrepRegistrationReportsAbsenceWithoutAPublishedSnapshot(t *testing.T) {
-	lv, db := newStakeRefundTestView(t)
-	require.Nil(
-		t,
-		lv.ls.loadConsensusSnapshot(),
-		"this fixture must leave the snapshot unpublished for this test to mean what it says",
-	)
-	cred := drepRefundTestCredential(0xe8)
-	seedActiveDrepWithoutRegistration(t, db, cred, 100)
-
-	reg, err := lv.DRepRegistration(cred)
-	require.NoError(t, err)
-	require.NotNil(t, reg)
-	require.Nil(t, reg.Deposit)
-
-	require.ErrorContains(
-		t,
-		conway.UtxoValidateCertificateDeposits(
-			drepDeregistrationTx(cred, drepRefundTestPparamDeposit),
-			200,
-			lv,
-			drepRefundTestPparams(),
-		),
-		inconsistentDepositSubstring,
-	)
-}
-
 func (r *epochBoundaryPhaseRecorder) Enabled(
 	context.Context,
 	slog.Level,
@@ -8031,10 +8014,11 @@ func (f *hardForkRatifyFixture) rollover(
 }
 
 // A hard fork is found only after the SNAP point has registered the deferred
-// capture, so the boundary must withdraw it when it keeps the capture itself;
-// a leftover entry stops the epoch-transition fallback from writing mark[743]
-// if the boundary's own capture does not persist.
-func TestHardForkBoundaryDiscardsDeferredSnapshotCapture(t *testing.T) {
+// capture and POOLREAP has run, so a Conway boundary that keeps its mark
+// snapshot itself resolves the capture into the SNAP-point stake rather than
+// withdrawing it: the capture holds the stake of the pools POOLREAP retired,
+// which a read after POOLREAP no longer sees.
+func TestHardForkBoundaryResolvesDeferredSnapshotCapture(t *testing.T) {
 	t.Parallel()
 
 	f := newHardForkRatifyFixture(t)
@@ -8051,13 +8035,17 @@ func TestHardForkBoundaryDiscardsDeferredSnapshotCapture(t *testing.T) {
 			return nil, nil
 		},
 	)
-	var captured, discarded []uint64
+	var captured, discarded, resolved []uint64
 	f.ls.SetDeferredEpochBoundarySnapshotHooks(
 		func(_ ledgerdb.Txn, evt event.EpochTransitionEvent) (bool, error) {
 			captured = append(captured, evt.NewEpoch)
 			return true, nil
 		},
 		func(epoch uint64) { discarded = append(discarded, epoch) },
+		func(_ ledgerdb.Txn, evt event.EpochTransitionEvent) error {
+			resolved = append(resolved, evt.NewEpoch)
+			return nil
+		},
 		func(
 			ledgerdb.Txn, event.EpochTransitionEvent,
 		) (DeferredBoundarySnapshot, error) {
@@ -8069,7 +8057,8 @@ func TestHardForkBoundaryDiscardsDeferredSnapshotCapture(t *testing.T) {
 	require.Equal(t, uint64(743), enactResult.NewCurrentEpoch.EpochId)
 	require.Equal(t, []uint64{743}, captured,
 		"the SNAP point must register the capture before the hard fork is known")
-	require.Equal(t, []uint64{743}, discarded)
+	require.Equal(t, []uint64{743}, resolved)
+	require.Empty(t, discarded)
 }
 
 // TestHealEmptyLabNoncesRepairsAndRecomputes verifies that healEmptyLabNonces

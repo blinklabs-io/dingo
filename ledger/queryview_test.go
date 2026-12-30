@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -26,6 +27,8 @@ import (
 
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
+	"github.com/blinklabs-io/dingo/database/plugin/blob"
+	"github.com/blinklabs-io/dingo/database/types"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
 	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/dingo/ledger/hardfork"
@@ -243,6 +246,112 @@ func TestQueryViewPinnedPointSurvivesRollback(t *testing.T) {
 	result, err := view.Query(t.Context(), query, 0)
 	require.NoError(t, err)
 	require.Equal(t, 1, utxoMapLen(t, result))
+}
+
+// TestAcquireTipQueryViewAnswersForTheTipItHolds proves a view acquired at the
+// tip names the tip of its own snapshot and keeps answering as of that block
+// after a rollback removes it, as a view acquired at the block's point does.
+func TestAcquireTipQueryViewAnswersForTheTipItHolds(t *testing.T) {
+	t.Parallel()
+
+	ls, db := newDiskTestLedger(t)
+	addr := queryViewTestAddress(t)
+	txId := seedBabbageUtxo(t, db, 0xC3, 0, addr, 1_000_000)
+	tipHash := bytes.Repeat([]byte{0xAB}, 32)
+	seedBlockAtSlot(t, ls, 300, tipHash)
+	require.NoError(t, db.SetTip(ochainsync.Tip{
+		Point: ocommon.NewPoint(300, tipHash),
+	}, nil))
+	require.NoError(t, seedDB(t, db).SetEpoch(
+		0, 0, nil, nil, nil, nil, testQueryEra, 1, 1000, nil,
+	))
+	attachQueryLiveUtxoSet(t, ls, db)
+
+	view, at, err := ls.AcquireTipQueryView(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(view.Close)
+	require.Equal(t, QueryPoint{Slot: 300, Hash: tipHash}, at)
+
+	require.NoError(t, db.SetTip(ochainsync.Tip{
+		Point: ocommon.NewPoint(200, bytes.Repeat([]byte{0xEF}, 32)),
+	}, nil))
+
+	point, err := view.Query(
+		t.Context(),
+		&olocalstatequery.ChainPointQuery{},
+		0,
+	)
+	require.NoError(t, err)
+	require.Equal(t, ocommon.NewPoint(300, tipHash), point)
+	txIn := ledger.MustNewShelleyTransactionInput(hex.EncodeToString(txId), 0)
+	result, err := view.Query(
+		t.Context(),
+		shelleyBlockQuery(&olocalstatequery.ShelleyUtxoByTxinQuery{
+			TxIns: []ledger.ShelleyTransactionInput{txIn},
+		}),
+		0,
+	)
+	require.NoError(t, err)
+	require.Equal(t, 1, utxoMapLen(t, result))
+}
+
+// A chain with no block has no tip to pin a view to.
+func TestAcquireTipQueryViewOfAnEmptyChainIsUnpinned(t *testing.T) {
+	t.Parallel()
+
+	ls, _ := newDiskTestLedger(t)
+	view, at, err := ls.AcquireTipQueryView(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(view.Close)
+	require.False(t, at.pinned())
+
+	blockNo, err := view.Query(
+		t.Context(),
+		&olocalstatequery.ChainBlockNoQuery{},
+		0,
+	)
+	require.NoError(t, err)
+	require.Equal(t, []any{0}, blockNo)
+}
+
+// blockLandsAfterOpen stands in for a blob store without snapshot reads (S3,
+// GCS): the first read of the ledger tip gets the stored tip, and each later
+// one gets next, as if a block landed in between.
+type blockLandsAfterOpen struct {
+	blob.BlobStore
+	next     string
+	tipReads atomic.Int32
+}
+
+func (s *blockLandsAfterOpen) Get(txn types.Txn, key []byte) ([]byte, error) {
+	if string(key) == types.ChainStateKeyPrefix+database.LedgerTipKey &&
+		s.tipReads.Add(1) > 1 {
+		return []byte(s.next), nil
+	}
+	return s.BlobStore.Get(txn, key)
+}
+
+// TestAcquireTipQueryViewNamesTheTipOfTheOpen requires the tip that was read
+// while commits waited for the open. The live set of the view ends there and
+// refuses a query for the output set as of a later block.
+func TestAcquireTipQueryViewNamesTheTipOfTheOpen(t *testing.T) {
+	t.Parallel()
+
+	ls, db := newDiskTestLedger(t)
+	tipHash := bytes.Repeat([]byte{0xAB}, 32)
+	seedBlockAtSlot(t, ls, 300, tipHash)
+	require.NoError(t, db.SetTip(ochainsync.Tip{
+		Point: ocommon.NewPoint(300, tipHash),
+	}, nil))
+	db.SetBlobStore(&blockLandsAfterOpen{
+		BlobStore: db.Blob(),
+		next:      "301:2:" + strings.Repeat("ef", 32),
+	})
+
+	view, at, err := ls.AcquireTipQueryView(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(view.Close)
+	require.Equal(t, QueryPoint{Slot: 300, Hash: tipHash}, at)
 }
 
 // TestQueryViewClose covers the close contract: queries are refused once
@@ -730,7 +839,21 @@ func TestQueryViewStakeSnapshotsOmitZeroPoolsUsesFrozenProtocolVersion(
 // snapshot at that block.
 func TestQueryViewUtxoWholeReleasesSnapshotAndAnswersAsOfAcquire(t *testing.T) {
 	t.Parallel()
+	for name, query := range map[string]any{
+		"reply": utxoWholeQuery(),
+		"decoded": &DecodedUtxosQuery{
+			Query: &olocalstatequery.ShelleyUtxoWholeQuery{},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			requireUtxoWholeReleasesSnapshot(t, query)
+		})
+	}
+}
 
+func requireUtxoWholeReleasesSnapshot(t *testing.T, query any) {
+	t.Helper()
 	ls, db := newDiskTestLedger(t)
 	addr := queryViewTestAddress(t)
 	spentLater := seedBabbageUtxo(t, db, 0xC3, 0, addr, 2_000_000)
@@ -764,21 +887,26 @@ func TestQueryViewUtxoWholeReleasesSnapshotAndAnswersAsOfAcquire(t *testing.T) {
 		}},
 	))
 
-	result, err := view.Query(t.Context(), utxoWholeQuery(), 0)
+	result, err := view.Query(t.Context(), query, 0)
 	require.NoError(t, err)
 	select {
 	case <-released:
 	default:
 		t.Fatal("GetUTxOWhole held the view's read transaction")
 	}
-	utxos := requireUtxoWholeMap(t, result)
-	require.Len(t, utxos, 1)
 	require.Equal(t, 1, ls.acquiredPointPinCount(),
 		"the detached view must retain its acquired-point pin")
-	_, ok := utxos[olocalstatequery.UtxoId{
-		Hash: ledger.NewBlake2b256(spentLater), Idx: 0,
-	}]
-	require.True(t, ok, "a UTxO spent after acquire was live at the acquired block")
+	// The output spent after acquire was live at the acquired block.
+	if decoded, ok := result.([]lcommon.Utxo); ok {
+		require.Len(t, decoded, 1)
+		require.Equal(t, spentLater, decoded[0].Id.Id().Bytes())
+	} else {
+		utxos := requireUtxoWholeMap(t, result)
+		require.Len(t, utxos, 1)
+		require.Contains(t, utxos, olocalstatequery.UtxoId{
+			Hash: ledger.NewBlake2b256(spentLater), Idx: 0,
+		})
+	}
 
 	point, err := view.Query(t.Context(), &olocalstatequery.ChainPointQuery{}, 0)
 	require.NoError(t, err)

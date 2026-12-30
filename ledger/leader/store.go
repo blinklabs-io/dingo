@@ -31,7 +31,8 @@ type chainStateStore interface {
 	SetChainStateSynced(name, value string) error
 }
 
-type chainStateScheduleRecord struct {
+// ScheduleRecord is the persisted form of a leader schedule.
+type ScheduleRecord struct {
 	FormatVersion          int      `json:"format_version"`
 	ConsensusIdentity      string   `json:"consensus_identity,omitempty"`
 	Epoch                  uint64   `json:"epoch"`
@@ -60,16 +61,15 @@ func NewChainStateScheduleStore(store chainStateStore) ScheduleStore {
 	return &chainStateScheduleStore{store: store}
 }
 
-// LoadSchedule returns a previously persisted leader schedule, if present.
-func (s *chainStateScheduleStore) LoadSchedule(
+// LoadScheduleRecord returns the record persisted in store for the pool's
+// schedule of the epoch, or nil if there is none. LeaderSlots is never nil.
+func LoadScheduleRecord(
+	store chainStateStore,
 	epoch uint64,
 	poolId lcommon.PoolKeyHash,
-) (*Schedule, error) {
-	if s == nil || s.store == nil {
-		return nil, nil
-	}
+) (*ScheduleRecord, error) {
 	key := chainStateScheduleKey(epoch, poolId)
-	raw, err := s.store.ChainStateValue(key)
+	raw, err := store.ChainStateValue(key)
 	if err != nil {
 		return nil, fmt.Errorf("load schedule %q: %w", key, err)
 	}
@@ -77,7 +77,7 @@ func (s *chainStateScheduleStore) LoadSchedule(
 		return nil, nil
 	}
 
-	var record chainStateScheduleRecord
+	var record ScheduleRecord
 	if err := json.Unmarshal([]byte(raw), &record); err != nil {
 		return nil, fmt.Errorf("decode schedule %q: %w", key, err)
 	}
@@ -98,6 +98,25 @@ func (s *chainStateScheduleStore) LoadSchedule(
 			expectedPoolID,
 		)
 	}
+	if record.LeaderSlots == nil {
+		record.LeaderSlots = []uint64{}
+	}
+	return &record, nil
+}
+
+// LoadSchedule returns a previously persisted leader schedule, if present.
+func (s *chainStateScheduleStore) LoadSchedule(
+	epoch uint64,
+	poolId lcommon.PoolKeyHash,
+) (*Schedule, error) {
+	if s == nil || s.store == nil {
+		return nil, nil
+	}
+	record, err := LoadScheduleRecord(s.store, epoch, poolId)
+	if err != nil || record == nil {
+		return nil, err
+	}
+	key := chainStateScheduleKey(epoch, poolId)
 	epochNonce, err := hex.DecodeString(record.EpochNonce)
 	if err != nil {
 		return nil, fmt.Errorf("decode epoch nonce for %q: %w", key, err)
@@ -148,7 +167,7 @@ func (s *chainStateScheduleStore) SaveSchedule(schedule *Schedule) error {
 	if s == nil || s.store == nil || schedule == nil {
 		return nil
 	}
-	record := chainStateScheduleRecord{
+	record := ScheduleRecord{
 		FormatVersion:     schedule.FormatVersion,
 		ConsensusIdentity: schedule.ConsensusIdentity,
 		Epoch:             schedule.Epoch,

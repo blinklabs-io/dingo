@@ -27,6 +27,8 @@ import (
 	"testing"
 	"time"
 
+	connhandshake "github.com/blinklabs-io/dingo/internal/handshake"
+	"github.com/blinklabs-io/dingo/internal/ntnprofile"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/stretchr/testify/require"
 )
@@ -214,53 +216,37 @@ func (h *TestHarness) dialTipConnection(
 	ctx context.Context,
 	endpoint NodeEndpoint,
 ) (*chainTipConnection, error) {
-	conn, err := (&net.Dialer{Timeout: 10 * time.Second}).DialContext(
-		ctx,
-		"tcp",
-		endpoint.Address,
+	profile := ntnprofile.NodeToNodeProfile{NetworkMagic: h.networkMagic}
+	oConn, raw, err := connhandshake.Dial(ctx,
+		func(ctx context.Context) (net.Conn, error) {
+			raw, err := (&net.Dialer{Timeout: 10 * time.Second}).DialContext(
+				ctx,
+				"tcp",
+				endpoint.Address,
+			)
+			if err != nil {
+				return nil, err
+			}
+			if deadline, ok := ctx.Deadline(); ok {
+				if err := raw.SetDeadline(deadline); err != nil {
+					return nil, errors.Join(err, raw.Close())
+				}
+			}
+			return raw, nil
+		}, []ouroboros.ConnectionOptionFunc{
+			ouroboros.WithNetworkMagic(h.networkMagic),
+			ouroboros.WithNodeToNode(true),
+			ouroboros.WithKeepAlive(true),
+		}, profile.RetryOptions,
 	)
 	if err != nil {
-		return nil, fmt.Errorf(
-			"failed to connect to %s (%s): %w",
-			endpoint.Name, endpoint.Address, err,
-		)
-	}
-	interrupted := make(chan struct{})
-	stop := context.AfterFunc(
-		ctx,
-		func() { defer close(interrupted); _ = conn.Close() },
-	)
-	if deadline, ok := ctx.Deadline(); ok {
-		if err = conn.SetDeadline(deadline); err != nil {
-			stop()
-			_ = conn.Close()
-			return nil, err
-		}
-	}
-
-	oConn, err := ouroboros.NewConnection(
-		ouroboros.WithConnection(conn),
-		ouroboros.WithNetworkMagic(h.networkMagic),
-		ouroboros.WithNodeToNode(true),
-		ouroboros.WithKeepAlive(true),
-	)
-	if !stop() {
-		<-interrupted
-	}
-	if cause := context.Cause(ctx); cause != nil {
-		err = cause
-	}
-	if err != nil {
-		_ = conn.Close()
-		if oConn != nil {
-			_ = oConn.Close(context.WithoutCancel(ctx))
-		}
 		return nil, fmt.Errorf(
 			"failed to establish ouroboros connection to %s: %w",
-			endpoint.Name, err,
+			endpoint.Name,
+			err,
 		)
 	}
-	return &chainTipConnection{conn: oConn, raw: conn}, nil
+	return &chainTipConnection{conn: oConn, raw: raw}, nil
 }
 
 func (h *TestHarness) persistentTipConnection(

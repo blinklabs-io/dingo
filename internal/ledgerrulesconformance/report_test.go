@@ -524,3 +524,48 @@ func TestReportJSONIncludesTheDatasetCommit(t *testing.T) {
 		t.Fatalf("dataset_commit = %v, want %s", got["dataset_commit"], commit)
 	}
 }
+
+func TestForecastHorizon(t *testing.T) {
+	t.Parallel()
+	history := func(start, end string) eraHistoryDoc {
+		var doc eraHistoryDoc
+		raw := `{"stability_window":129600,"eras":[{` +
+			`"start":` + start + `,"end":` + end + `,` +
+			`"params":{"epoch_size_slots":432000}}]}`
+		if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+			t.Fatalf("decode era history: %v", err)
+		}
+		return doc
+	}
+	genesis := `{"slot":0,"epoch":0}`
+	unbounded := history(genesis, "null")
+	bounded := history(genesis, `{"slot":86400,"epoch":1}`)
+	laterStart := history(`{"slot":864000,"epoch":2}`, "null")
+
+	for _, tc := range []struct {
+		name    string
+		history eraHistoryDoc
+		tip     uint64
+		want    uint64
+	}{
+		{"tip at genesis", unbounded, 0, 432000},
+		{"tip inside the first epoch", unbounded, 100, 432000},
+		{"window ends on the epoch boundary", unbounded, 302399, 432000},
+		{"window crosses the epoch boundary", unbounded, 302400, 864000},
+		{"bounded last era ends at its own end", bounded, 0, 86400},
+		{"era starts after the tip", laterStart, 0, 1296000},
+		{"tip at the era start", laterStart, 864000, 1296000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := forecastHorizon(tc.history, tc.tip); got != tc.want {
+				t.Fatalf(
+					"forecastHorizon(tip %d) = %d, want %d",
+					tc.tip,
+					got,
+					tc.want,
+				)
+			}
+		})
+	}
+}

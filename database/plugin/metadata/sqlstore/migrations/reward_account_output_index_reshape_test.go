@@ -122,9 +122,10 @@ INSERT INTO reward_account_output (
 	registry, err := migrations.SQLiteRegistry()
 	require.NoError(t, err)
 	runner := migrations.Runner{
-		DB:       db,
-		Dialect:  "sqlite",
-		Registry: registry,
+		DB:      db,
+		Dialect: "sqlite",
+		// Up to the migration that replaces these indexes with a primary key.
+		Registry: registry[:registryPosition("reward-account-output-natural-key")-1],
 		Locker:   migrations.NewFileLocker(databasePath + ".migrate.lock"),
 	}
 	require.NoError(t, runner.Run(ctx))
@@ -134,6 +135,7 @@ INSERT INTO reward_account_output (
 	require.Equal(t, []string{
 		"idx_reward_account_output_captured_slot",
 		"idx_reward_account_output_credential_epoch",
+		"idx_reward_account_output_credential_unfolded",
 		"idx_reward_account_output_epoch_pool_cred_type",
 		"idx_reward_account_output_pending_round",
 	}, rewardOutputIndexNames(t, db))

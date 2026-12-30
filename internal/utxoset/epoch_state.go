@@ -234,18 +234,24 @@ func (s *Set) Epochs() ([]models.Epoch, error) {
 	return DecodeEpochRows(rows)
 }
 
-// LatestEpoch returns the epoch row with the greatest epoch number, nil when
-// the set holds none.
-func (s *Set) LatestEpoch() (*models.Epoch, error) {
-	row, err := s.store.LatestEpoch()
-	if err != nil || row == nil {
-		return nil, err
-	}
-	e, err := decodeEpoch(*row)
+// EpochsDownFrom calls fn with the epochs from epoch down to the oldest, until
+// fn returns false.
+func (s *Set) EpochsDownFrom(
+	epoch uint64,
+	fn func(*models.Epoch) bool,
+) error {
+	var decodeErr error
+	err := s.store.EpochsDownFrom(epoch, func(r badgerutxo.EpochRow) bool {
+		var e models.Epoch
+		if e, decodeErr = decodeEpoch(r); decodeErr != nil {
+			return false
+		}
+		return fn(&e)
+	})
 	if err != nil {
-		return nil, err
+		return err
 	}
-	return &e, nil
+	return decodeErr
 }
 
 // DecodeEpochRows decodes epoch rows read from a set store.

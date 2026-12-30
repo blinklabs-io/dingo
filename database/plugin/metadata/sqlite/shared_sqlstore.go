@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -226,14 +227,21 @@ const sqliteCommonPragmas = "&_pragma=busy_timeout(30000)" +
 // read pool relies on the shared map with a modest cache per connection, so
 // the total does not grow with maxConnections. An API store (the IndexerDB
 // when one is configured) takes the replay's writes during catch-up and the
-// API's reads, so it gets a larger write cache and map than a core store.
+// API's reads, so it gets a larger write cache and map than a core store. Its
+// epoch-boundary write transactions spill into the WAL when the write cache is
+// too small, so that cache is sized from host memory: see apiWriteCacheSizeMb.
 // Pages are allocated as they are used, so a small database stays small.
 const (
 	defaultCoreWriteCacheSizeMb uint64 = 128
-	defaultAPIWriteCacheSizeMb  uint64 = 256
-	defaultReadCacheSizeMb      uint64 = 32
-	defaultCoreMmapSizeMb       uint64 = 256
-	defaultAPIMmapSizeMb        uint64 = 1024
+	// The API write cache default is host memory divided by
+	// apiWriteCacheHostDivisor, within these bounds. The minimum also
+	// applies when host memory is unknown.
+	apiWriteCacheHostDivisor uint64 = 16
+	minAPIWriteCacheSizeMb   uint64 = 256
+	maxAPIWriteCacheSizeMb   uint64 = 2048
+	defaultReadCacheSizeMb   uint64 = 32
+	defaultCoreMmapSizeMb    uint64 = 256
+	defaultAPIMmapSizeMb     uint64 = 1024
 	// maxSQLiteMemorySizeMb bounds each size so its conversion to KiB or
 	// bytes cannot overflow the int64 SQLite takes.
 	maxSQLiteMemorySizeMb uint64 = 1 << 20
@@ -248,10 +256,14 @@ type sqliteMemorySizes struct {
 }
 
 // resolveSQLiteMemorySizes applies config over the defaults for storageMode.
-// A zero field selects the default.
+// A zero field selects the default. profile names a partial IndexerDB store
+// and is empty otherwise. hostMemoryBytes is the memory available to the
+// process, or zero when it is unknown.
 func resolveSQLiteMemorySizes(
 	config Config,
 	storageMode string,
+	profile string,
+	hostMemoryBytes uint64,
 ) (sqliteMemorySizes, error) {
 	sizes := sqliteMemorySizes{
 		writeCacheMb: defaultCoreWriteCacheSizeMb,
@@ -259,7 +271,12 @@ func resolveSQLiteMemorySizes(
 		mmapMb:       defaultCoreMmapSizeMb,
 	}
 	if storageMode == types.StorageModeAPI {
-		sizes.writeCacheMb = defaultAPIWriteCacheSizeMb
+		// A core node opens partial profile stores in API mode too, and
+		// may run on a small machine, so only the full store scales.
+		sizes.writeCacheMb = minAPIWriteCacheSizeMb
+		if profile == "" {
+			sizes.writeCacheMb = apiWriteCacheSizeMb(hostMemoryBytes)
+		}
 		sizes.mmapMb = defaultAPIMmapSizeMb
 	}
 	for _, field := range []struct {
@@ -283,6 +300,18 @@ func resolveSQLiteMemorySizes(
 		}
 	}
 	return sizes, nil
+}
+
+// apiWriteCacheSizeMb is an API store's default write cache in MiB on a host
+// with hostMemoryBytes of memory, or with an unknown amount when zero.
+func apiWriteCacheSizeMb(hostMemoryBytes uint64) uint64 {
+	return min(
+		max(
+			(hostMemoryBytes/apiWriteCacheHostDivisor)>>20,
+			minAPIWriteCacheSizeMb,
+		),
+		maxAPIWriteCacheSizeMb,
+	)
 }
 
 // sqliteMemoryPragmas is the DSN fragment setting one pool's page cache and
@@ -465,8 +494,10 @@ const checkpointBusyTimeout = 0 * time.Millisecond
 // holdWriteConnection) while it runs, so no write transaction of the write
 // pool is open when it asks SQLite for the writer lock. It issues no statement
 // on that connection, but writes wait for the attempt to finish: briefly when
-// it is busy, and for the frame copy and database fsync when it succeeds.
-// The copy is bounded by lateTruncateGate; the fsync is not.
+// it is deferred, and for the frame copy and database fsync when it runs
+// TRUNCATE.
+// The copy is bounded by lateTruncateGate until maxTruncateDeferrals
+// consecutive deferrals lift its limit; the fsync is not bounded.
 func checkpointWAL(
 	databaseURI string,
 	writeDB *sql.DB,
@@ -575,8 +606,15 @@ const (
 	// lateWALGrowth multiplies the accepted tail after each consecutive
 	// deferral.
 	lateWALGrowth = 4
-	// maxLateWALFramesCeiling is the largest tail any attempt accepts.
+	// maxLateWALFramesCeiling is the largest tail an attempt accepts before
+	// maxTruncateDeferrals consecutive deferrals.
 	maxLateWALFramesCeiling = 4096
+	// maxTruncateDeferrals is how many consecutive attempts may defer. The
+	// next attempt truncates whatever the tail is: a writer whose every
+	// transaction leaves more than maxLateWALFramesCeiling frames, as an
+	// IndexerDB catch-up batch does, would otherwise never let the WAL reset,
+	// and it would grow for as long as that writer runs.
+	maxTruncateDeferrals = 4
 )
 
 // lateTruncateGate chooses the tail limit of each reserved TRUNCATE attempt.
@@ -584,15 +622,21 @@ const (
 // write connection can stay above maxLateWALFrames at every attempt, and a
 // fixed limit would then never reset the WAL. Each consecutive deferral
 // therefore raises the next attempt's limit by lateWALGrowth, up to
-// maxLateWALFramesCeiling, and any attempt that is not deferred starts the
-// sequence over.
+// maxLateWALFramesCeiling. After maxTruncateDeferrals consecutive deferrals
+// the limit is lifted, so a tail that is always above the ceiling still
+// resets the WAL. An attempt that resets the WAL starts the sequence over; a
+// busy one leaves it unchanged.
 type lateTruncateGate struct {
 	deferrals atomic.Int64
 }
 
 func (g *lateTruncateGate) limit() int {
+	deferrals := g.deferrals.Load()
+	if deferrals >= maxTruncateDeferrals {
+		return math.MaxInt
+	}
 	limit := maxLateWALFrames
-	for range g.deferrals.Load() {
+	for range deferrals {
 		limit *= lateWALGrowth
 		if limit >= maxLateWALFramesCeiling {
 			return maxLateWALFramesCeiling
@@ -613,7 +657,7 @@ func (g *lateTruncateGate) record(deferred bool) {
 // frames are still uncheckpointed with a non-copying NOOP checkpoint, and
 // runs TRUNCATE only when that tail is within the gate's current limit. A
 // deferral is reported as busy so the caller logs it and retries on the next
-// tick.
+// tick. Only a TRUNCATE that is not busy resets the gate.
 func truncateHoldingWriter(
 	ctx context.Context,
 	db *sql.DB,
@@ -633,8 +677,13 @@ func truncateHoldingWriter(
 		gate.record(true)
 		return 1, walLog, checkpointed, nil
 	}
-	gate.record(false)
-	return walCheckpoint(ctx, db, "TRUNCATE")
+	busy, walLog, checkpointed, err = walCheckpoint(ctx, db, "TRUNCATE")
+	if err == nil && busy == 0 {
+		// A busy TRUNCATE, such as one a reader on the WAL blocks, did not
+		// reset the WAL, so it leaves the escalation where it was.
+		gate.record(false)
+	}
+	return busy, walLog, checkpointed, err
 }
 
 // lateWALTailAllowsTruncate reports whether a NOOP checkpoint result shows an
@@ -897,14 +946,13 @@ func openSQLStoreWithDialectProfile(
 	memorySizes, err := resolveSQLiteMemorySizes(
 		config,
 		dependencies.StorageMode,
+		profile,
+		hostMemoryBytes(),
 	)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	dataDir := dependencies.DataDir
-	if config.DataDir != "" {
-		dataDir = config.DataDir
-	}
+	dataDir := ResolveDataDir(config, dependencies.DataDir)
 	maxConnections := dependencies.MaxConnections
 	if config.MaxConnections > 0 {
 		maxConnections = config.MaxConnections

@@ -15,6 +15,7 @@
 package mempool
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -118,12 +119,14 @@ type MempoolTransaction struct {
 	Seq uint64
 	// addresses are the addresses the pool indexes this transaction under.
 	addresses []string
+	selection *feeDensityMetadata
 }
 
 // retainedBytes is what the pool charges this transaction against its
 // capacity: its own CBOR and the decoded outputs the UTxO overlay keeps. The
-// address index is not charged, so capacity stays measured in CBOR; its
-// heap cost is bounded by the inputs and outputs that CBOR carries.
+// address index and selection metadata are not charged, so capacity stays
+// measured in CBOR; their heap cost is bounded by the inputs and outputs that
+// CBOR carries.
 func (tx *MempoolTransaction) retainedBytes() int64 {
 	return int64(len(tx.Cbor)) + tx.outputBytes
 }
@@ -238,6 +241,15 @@ type AppliedTipProvider interface {
 	Tip() ochainsync.Tip
 }
 
+// VisibleTipProvider optionally reports the applied tip the ledger shows
+// local readers. It differs from AppliedTipProvider's Tip only while the
+// ledger switches forks, when it is the tip from before the switch until the
+// fork's blocks are applied. An empty pool reports it, so its snapshot never
+// shows the fork's ancestor. LedgerState implements this interface.
+type VisibleTipProvider interface {
+	VisibleTip() ochainsync.Tip
+}
+
 // TxValidationSettledProvider optionally reports when a validation session
 // that found the ledger state moving can become current again. A chain update
 // is announced before the ledger applies its block, so the revalidation it
@@ -327,6 +339,19 @@ type TxExUnitsLimitChecker interface {
 	CheckTxExUnits(txType uint, tx gledger.Transaction) error
 }
 
+// TxRefScriptsSizeLimitProvider optionally reports the ledger's
+// per-transaction reference-script limit (MaxRefScriptSizePerTx). The
+// reference mempool measures a transaction's non-distinct reference-script
+// bytes before applying the ledger rules and rejects one over the limit with
+// that single failure. LedgerState implements it; validators that do not
+// implement it skip the early check and rely on the ledger's own rule.
+type TxRefScriptsSizeLimitProvider interface {
+	// MaxRefScriptSizePerTx returns the limit the ledger applies to a
+	// transaction of era txType, and whether it is known. It must report
+	// false rather than a smaller limit than the ledger would apply.
+	MaxRefScriptSizePerTx(txType uint) (uint64, bool)
+}
+
 type MempoolConfig struct {
 	PromRegistry    prometheus.Registerer
 	Validator       TxValidator
@@ -361,7 +386,8 @@ type MempoolConfig struct {
 	// MaxAPISubmissions sizes the validation-slot pool reserved for
 	// transactions submitted through an API (see WithAPISubmission). It is
 	// separate from the pool used by peer relay, so API load never takes
-	// capacity from relay. Zero uses the size of the peer pool.
+	// capacity from relay. A submission that waits for a moving ledger keeps
+	// its slot. Zero uses the size of the peer pool.
 	MaxAPISubmissions int
 	// Selection is the order BlockCandidates offers transactions to block
 	// production. Empty means SelectionAdmission.
@@ -457,12 +483,15 @@ type Mempool struct {
 	journalActive   bool
 	journalOverflow bool
 
-	// syncedTip is the applied tip the pool was last judged against, and
+	// syncedTip is the applied tip the pool was last judged against,
+	// reportedTip the snapshot tip that judgement left readers, and
 	// chainTarget the point of the latest chain update. held is the snapshot
 	// reported while a chain update's confirmations wait for the ledger. All
 	// are guarded by the pool lock; see snapshot.go.
 	syncedTip       ochainsync.Tip
 	haveSyncedTip   bool
+	reportedTip     ochainsync.Tip
+	haveReportedTip bool
 	chainTarget     ocommon.Point
 	haveChainTarget bool
 	held            *heldSnapshot
@@ -1210,7 +1239,9 @@ type peerSubmissionKey struct{}
 
 // WithAPISubmission marks ctx as belonging to a transaction submitted through
 // an API. AddTransaction validates such a transaction in the API slot pool
-// instead of the pool shared by peer relay and local submission.
+// instead of the pool shared by peer relay and local submission. An API
+// client names no era, so AddTransaction judges bytes that were read as of a
+// later era than the ledger's in the ledger's era, when they belong to it.
 func WithAPISubmission(ctx context.Context) context.Context {
 	return context.WithValue(ctx, apiSubmissionKey{}, struct{}{})
 }
@@ -2149,6 +2180,10 @@ const maxRevalidationCatchupRounds = 16
 // because the ledger moved under it.
 const maxAdmissionReconciles = 2
 
+// apiSettleWait bounds how long an API submission keeps retrying while the
+// ledger moves under its admission.
+const apiSettleWait = 5 * time.Second
+
 // ErrValidationPanic marks an error that stands in for a panic raised while
 // validating a transaction.
 var ErrValidationPanic = errors.New("mempool: transaction validation panicked")
@@ -2156,7 +2191,8 @@ var ErrValidationPanic = errors.New("mempool: transaction validation panicked")
 // ErrPendingStateMoved is returned by AddTransaction when the ledger kept
 // publishing new state while the transaction was being admitted, so no
 // verdict was reached. It is not a rejection: the same transaction may be admitted
-// once the ledger settles.
+// once the ledger settles. An API submission is retried for apiSettleWait
+// before it gets this error, if the validator is a TxValidationSettledProvider.
 var ErrPendingStateMoved = errors.New(
 	"mempool: ledger moved since pending transactions were validated",
 )
@@ -2223,7 +2259,7 @@ func (m *Mempool) rebuildOverlay(ctx context.Context) error {
 	}
 	m.rebuildMutex.Lock()
 	defer m.rebuildMutex.Unlock()
-	return m.rebuildOverlayLocked(ctx, observations)
+	return m.rebuildOverlayLocked(ctx, observations, time.Time{})
 }
 
 // reconcileOverlay rebuilds the pool for an admission that validated against
@@ -2232,6 +2268,7 @@ func (m *Mempool) rebuildOverlay(ctx context.Context) error {
 func (m *Mempool) reconcileOverlay(
 	ctx context.Context,
 	seen *utxoOverlay,
+	retryDeadline time.Time,
 ) error {
 	observations := newMutationObservations()
 	defer emitCollectedMutations(ctx, observations)
@@ -2246,18 +2283,24 @@ func (m *Mempool) reconcileOverlay(
 	if replaced {
 		return nil
 	}
-	return m.rebuildOverlayLocked(ctx, observations)
+	return m.rebuildOverlayLocked(ctx, observations, retryDeadline)
 }
 
 // rebuildOverlayLocked runs rebuildOverlay with rebuildMutex held.
 func (m *Mempool) rebuildOverlayLocked(
 	ctx context.Context,
 	observations *[]mutationObservation,
+	retryDeadline time.Time,
 ) error {
 	// A ledger publication racing the batch invalidates its pinned view. Retry
 	// once from the new live pool; a later chain event provides further retries
 	// without allowing a busy chain to spin here indefinitely.
 	for attempt := range 2 {
+		// Waiting for rebuildMutex or the first pass can use up the
+		// admission's budget. Chain updates have no admission deadline.
+		if admissionRetryExpired(retryDeadline) {
+			return ErrPendingStateMoved
+		}
 		events, err := m.rebuildOverlayAttempt(ctx, observations)
 		if errors.Is(err, errValidationSnapshotChanged) && attempt == 0 {
 			continue
@@ -2523,9 +2566,12 @@ func (m *Mempool) rebuildOverlayAttempt(
 				for _, hash := range invalidHashes {
 					m.logger.Warn(
 						"transaction failed re-validation and was dropped from the mempool",
-						"component", "mempool",
-						"tx_hash", hash,
-						"error", candidate.invalid[hash],
+						"component",
+						"mempool",
+						"tx_hash",
+						hash,
+						"error",
+						candidate.invalid[hash],
 					)
 				}
 
@@ -2824,7 +2870,10 @@ func (m *Mempool) preverifySignatures(
 				// A panic here would end the process. Validation meets the
 				// same transaction and rejects it under its own guard.
 				_ = guardValidation(func() error {
-					tmpTx, err := safedecode.Transaction(window[i].txType, tx.Cbor)
+					tmpTx, err := safedecode.Transaction(
+						window[i].txType,
+						tx.Cbor,
+					)
 					if err != nil {
 						return err
 					}
@@ -3237,6 +3286,15 @@ func (m *Mempool) AddTransaction(
 		invalidSubmission = true
 		return fmt.Errorf("decode transaction: %w", err)
 	}
+	if isAPISubmission(ctx) {
+		// The guess is an older era when the newer ones refuse the bytes, yet
+		// the older decoder reads what only a newer era introduced.
+		if newer, ok := safedecode.InNewerEra(txType, tmpTx, txBytes); ok {
+			tmpTx, txType = newer, uint(
+				newer.Type(),
+			) // #nosec G115 -- era index
+		}
+	}
 	if admission != nil {
 		admissionHash = tmpTx.Hash().String()
 		admission.SetHash(admissionHash)
@@ -3245,6 +3303,13 @@ func (m *Mempool) AddTransaction(
 		originalHash := tmpTx.Hash()
 		originalType := txType
 		tmpTx, err = translator.TranslateSubmittedTx(tmpTx)
+		if err != nil && isAPISubmission(ctx) {
+			// txType is our decoder's guess, which tries the newest eras
+			// first. A ledger before that era judges the bytes in its own.
+			if older, ok := safedecode.InLedgerEra(err, txBytes); ok {
+				tmpTx, err = older, nil
+			}
+		}
 		if err != nil {
 			var eraError interface{ SubmissionEra() uint }
 			invalidSubmission = errors.As(err, &eraError)
@@ -3302,10 +3367,18 @@ func (m *Mempool) AddTransaction(
 	txHash := txHashRaw.String()
 	var addEvent *event.Event
 	var evictedEvents []event.Event
+	// An API client takes an error for the answer to its transaction, so its
+	// submission waits for a moving ledger to settle. Other callers get
+	// ErrPendingStateMoved at once; peer relay retries it itself.
+	var retryDeadline time.Time
+	if isAPISubmission(ctx) {
+		retryDeadline = time.Now().Add(apiSettleWait)
+	}
 	// Each attempt validates against the pool's state overlay. When the ledger
 	// has moved since that overlay's transactions were validated, some may
 	// already be in the ledger, so the pool is rebuilt and the attempt repeats.
-	for attempt := 0; ; attempt++ {
+	var settled <-chan struct{}
+	for reconciles := 0; ; {
 		var seen *utxoOverlay
 		var attemptedAt time.Time
 		if admission != nil {
@@ -3326,19 +3399,37 @@ func (m *Mempool) AddTransaction(
 		if !errors.Is(err, ErrPendingStateMoved) {
 			break
 		}
-		if attempt == maxAdmissionReconciles {
-			return fmt.Errorf("validate transaction: %w", ErrPendingStateMoved)
+		if admissionRetryExpired(retryDeadline) {
+			return err
 		}
-		if err := m.reconcileOverlay(ctx, seen); err != nil {
-			if errors.Is(err, errValidationSnapshotChanged) ||
-				isValidationSuperseded(err) {
-				return fmt.Errorf(
-					"reconcile pending transactions: %w: %w",
-					ErrPendingStateMoved, err,
-				)
+		if reconciles == maxAdmissionReconciles {
+			err = fmt.Errorf("validate transaction: %w", ErrPendingStateMoved)
+		} else {
+			// Obtained before the rebuild, so a ledger publication that the
+			// rebuilt pool does not cover closes it and cannot be missed.
+			settled = m.txValidationSettledChan()
+			err = m.reconcileOverlay(ctx, seen, retryDeadline)
+			if err == nil {
+				if admissionRetryExpired(retryDeadline) {
+					return ErrPendingStateMoved
+				}
+				reconciles++
+				continue
 			}
-			return fmt.Errorf("reconcile pending transactions: %w", err)
+			if !errors.Is(err, errValidationSnapshotChanged) &&
+				!isValidationSuperseded(err) {
+				return fmt.Errorf("reconcile pending transactions: %w", err)
+			}
+			err = fmt.Errorf(
+				"reconcile pending transactions: %w: %w",
+				ErrPendingStateMoved, err,
+			)
 		}
+		err = m.waitLedgerSettled(ctx, settled, retryDeadline, err)
+		if err != nil {
+			return err
+		}
+		reconciles = 0
 	}
 	if err != nil {
 		return err
@@ -3353,6 +3444,46 @@ func (m *Mempool) AddTransaction(
 		}
 	}
 	return nil
+}
+
+func admissionRetryExpired(deadline time.Time) bool {
+	return !deadline.IsZero() && time.Until(deadline) <= 0
+}
+
+// waitLedgerSettled waits for the ledger publication that closes settled.
+// Only submissions that need to wait allocate a timer.
+func (m *Mempool) waitLedgerSettled(
+	ctx context.Context,
+	settled <-chan struct{},
+	deadline time.Time,
+	moved error,
+) error {
+	if settled == nil || deadline.IsZero() {
+		return moved
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return moved
+	}
+	select {
+	case <-settled:
+		// The publication and the end of the wait can race.
+		if admissionRetryExpired(deadline) {
+			return moved
+		}
+		select {
+		case <-m.done:
+			return ErrMempoolStopped
+		default:
+			return ctx.Err()
+		}
+	case <-time.After(remaining):
+		return moved
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-m.done:
+		return ErrMempoolStopped
+	}
 }
 
 // waitSubmissionSlot reserves a validation slot from slots. Submissions wait
@@ -3374,6 +3505,20 @@ func (m *Mempool) waitSubmissionSlot(
 	case <-m.done:
 		return nil, ErrMempoolStopped
 	}
+}
+
+// maxRefScriptSizePerTx returns the per-transaction reference-script limit
+// the validator reports for txType, for an era measured in reference-script
+// bytes.
+func (m *Mempool) maxRefScriptSizePerTx(txType uint) (uint64, bool) {
+	if !measuresReferenceScripts(txType) {
+		return 0, false
+	}
+	provider, ok := m.validator.(TxRefScriptsSizeLimitProvider)
+	if !ok {
+		return 0, false
+	}
+	return provider.MaxRefScriptSizePerTx(txType)
 }
 
 // rejectOversizedTx applies the ledger's MaxTxSize rule to the raw submission
@@ -3499,6 +3644,36 @@ func (m *Mempool) addTransactionAttempt(
 		outputBytes := read.outputBytes
 		txSize := read.txSize
 
+		// The reference mempool takes a transaction's measures before it
+		// applies the ledger rules, so a transaction over the
+		// reference-script limit is refused with that failure alone. The
+		// measure reads the same session snapshot and overlay the verdict
+		// below uses, so it is taken once and kept for admission.
+		var resolved map[utxoref.Key]lcommon.TransactionOutput
+		var measures txMeasures
+		measured := false
+		if limit, ok := m.maxRefScriptSizePerTx(txType); ok {
+			resolved, measures, err = measureAdmission(
+				tmpTx, txType, validConsumed, validCreated, resolve,
+			)
+			if err != nil {
+				return err
+			}
+			measured = true
+			if measures.referenceScriptsBytes > limit {
+				return fmt.Errorf(
+					"validate transaction: %w",
+					&submittedTxValidationError{
+						era: txType,
+						err: lcommon.RefScriptSizePerTxTooLargeError{
+							TxSize:  measures.referenceScriptsBytes,
+							MaxSize: limit,
+						},
+					},
+				)
+			}
+		}
+
 		// The mutation gate keeps this overlay snapshot stable while the
 		// potentially expensive ledger validation runs without the pool locks.
 		// The guard sits inside the session as well as around it, so that a
@@ -3541,30 +3716,21 @@ func (m *Mempool) addTransactionAttempt(
 			)
 		}
 
-		// Resolved after validation, under the gate and in the same
-		// session, so the lookup reads the snapshot the verdict was reached
-		// on and the overlay that verdict used.
-		resolved, err := resolveConfirmedOutputs(
-			admissionLookupInputs(tmpTx, txType),
-			validCreated,
-			resolve,
-		)
-		if err != nil {
-			return err
+		// Resolved under the gate and in the same session, so the lookup
+		// reads the snapshot the verdict was reached on and the overlay that
+		// verdict used.
+		if !measured {
+			resolved, measures, err = measureAdmission(
+				tmpTx, txType, validConsumed, validCreated, resolve,
+			)
+			if err != nil {
+				return err
+			}
 		}
 		addresses := mergeAddresses(
 			outputAddrs,
 			inputAddresses(tmpTx, validCreated, resolved),
 		)
-		measures, err := measureTransaction(
-			tmpTx,
-			txType,
-			validCreated,
-			resolved,
-		)
-		if err != nil {
-			return err
-		}
 
 		// The transaction's effects are read before the commit, so that a
 		// panic in its reads happens before the commit evicts or reserves
@@ -3572,6 +3738,11 @@ func (m *Mempool) addTransactionAttempt(
 		// transaction evicted for an admission that never happened.
 		txCbor := slices.Clone(txBytes)
 		at, changesState := newAppliedTx(txHash, txType, tmpTx, txCbor)
+		var selection *feeDensityMetadata
+		if m.config.Selection == SelectionFeeDensity &&
+			tmpTx.Type() == int(txType) && bytes.Equal(tmpTx.Cbor(), txCbor) {
+			selection = newFeeDensityMetadata(tmpTx)
+		}
 
 		committed, err := commitIfCurrent(func() error {
 			m.Lock()
@@ -3603,6 +3774,7 @@ func (m *Mempool) addTransactionAttempt(
 				outputBytes:           outputBytes,
 				addresses:             addresses,
 				Seq:                   m.nextSeq,
+				selection:             selection,
 			}
 			m.nextSeq++
 			if len(m.transactions) == 0 && m.held == nil &&

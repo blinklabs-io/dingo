@@ -334,6 +334,9 @@ type ChainSelector struct {
 	deliveredPeerTips   map[ouroboros.ConnectionId]*PeerChainTip
 	eagernessDeliveries map[ouroboros.ConnectionId]eagernessDelivery
 	pendingPeerTips     map[ouroboros.ConnectionId][]peerTipAdmissionCandidate
+	// Replay stores generation IDs, never freshness results; every lookup
+	// rechecks the current ledger generation while the selector lock is held.
+	replayGenerations map[ouroboros.ConnectionId]pendingGenerationSummary
 	// One rolling snapshot per peer; candidate events retain only the bounded
 	// admission updates needed to promote or rebuild that snapshot.
 	pendingPeerTipFrontiers map[ouroboros.ConnectionId]*PeerChainTip
@@ -534,9 +537,40 @@ type eagernessAnchor struct {
 }
 
 type peerTipAdmissionCandidate struct {
-	update      PeerTipUpdateEvent
-	plausible   bool
-	farTipClaim *farTipClaim
+	update         PeerTipUpdateEvent
+	plausible      bool
+	farTipClaim    farTipClaim
+	hasFarTipClaim bool
+}
+
+type pendingGenerationSummary struct {
+	// A replaced or resized slice falls back to checking each update directly.
+	first       *peerTipAdmissionCandidate
+	count       int
+	generations []uint64
+}
+
+func summarizePendingGenerations(
+	pending []peerTipAdmissionCandidate,
+) pendingGenerationSummary {
+	summary := pendingGenerationSummary{count: len(pending)}
+	if len(pending) == 0 {
+		return summary
+	}
+	summary.first = &pending[0]
+	seenGenerations := make(map[uint64]struct{})
+	for _, candidate := range pending {
+		generation := candidate.update.HeaderCryptoVerificationGeneration
+		if generation == 0 {
+			continue
+		}
+		if _, seen := seenGenerations[generation]; seen {
+			continue
+		}
+		seenGenerations[generation] = struct{}{}
+		summary.generations = append(summary.generations, generation)
+	}
+	return summary
 }
 
 // peerTipRejectionKey identifies a candidate for rejection reporting: the
@@ -609,19 +643,20 @@ type forecastHorizonWitness struct {
 	peerTip     *PeerChainTip
 }
 
-func cloneCandidateFarTipClaim(
+func candidateFarTipClaim(
 	update PeerTipUpdateEvent,
 	plausible bool,
 	claim farTipClaim,
 	ok bool,
-) *farTipClaim {
+) (farTipClaim, bool) {
 	if !plausible || !ok || !claim.lone ||
 		claim.slot != update.ObservedTip.Point.Slot ||
 		!bytes.Equal(claim.hash, update.ObservedTip.Point.Hash) {
-		return nil
+		return farTipClaim{}, false
 	}
-	claim.hash = bytes.Clone(claim.hash)
-	return &claim
+	// The staged update owns this hash until the claim is copied on commit.
+	claim.hash = update.ObservedTip.Point.Hash
+	return claim, true
 }
 
 // clonePeerTipAdmissionFrontier copies only state used while a header waits
@@ -664,6 +699,22 @@ func (cs *ChainSelector) applyPeerTipAdmissionUpdateLocked(
 	peerTip *PeerChainTip,
 	update PeerTipUpdateEvent,
 ) {
+	cs.applyPeerTipAdmissionUpdateWithOwnershipLocked(peerTip, update, false)
+}
+
+// Pending updates own their cloned hashes, which remain immutable after staging.
+func (cs *ChainSelector) applyOwnedPeerTipAdmissionUpdateLocked(
+	peerTip *PeerChainTip,
+	update PeerTipUpdateEvent,
+) {
+	cs.applyPeerTipAdmissionUpdateWithOwnershipLocked(peerTip, update, true)
+}
+
+func (cs *ChainSelector) applyPeerTipAdmissionUpdateWithOwnershipLocked(
+	peerTip *PeerChainTip,
+	update PeerTipUpdateEvent,
+	owned bool,
+) {
 	peerTip.UpdateTipWithObservedPraosView(
 		update.Tip,
 		update.ObservedTip,
@@ -671,7 +722,7 @@ func (cs *ChainSelector) applyPeerTipAdmissionUpdateLocked(
 		update.PraosView,
 	)
 	trackHashes := cs.trackHashesLocked()
-	peerTip.recordObservedLinkedPoint(
+	peerTip.recordObservedLinkedPointWithOwnership(
 		update.ObservedTip.Point,
 		update.ObservedTip.BlockNumber,
 		cs.genesisWindowSlotsLocked(),
@@ -681,11 +732,19 @@ func (cs *ChainSelector) applyPeerTipAdmissionUpdateLocked(
 			prevHash: update.ObservedPrevHash,
 			boundary: update.ObservedBoundary,
 		},
+		owned,
 	)
-	peerTip.recordObservedTipHistory(
-		update.ObservedTip,
-		safeAddUint64(cs.securityParam, 1),
-	)
+	if owned {
+		peerTip.recordOwnedObservedTipHistory(
+			update.ObservedTip,
+			safeAddUint64(cs.securityParam, 1),
+		)
+	} else {
+		peerTip.recordObservedTipHistory(
+			update.ObservedTip,
+			safeAddUint64(cs.securityParam, 1),
+		)
+	}
 	// A MsgAwaitReply that reached the selector while this header was still
 	// staged marks the peer idle once the header is promoted.
 	peerTip.idling = cs.awaitMatchesLocked(
@@ -698,10 +757,8 @@ func cloneFarTipClaims(
 	claims map[ouroboros.ConnectionId]farTipClaim,
 ) map[ouroboros.ConnectionId]farTipClaim {
 	clone := make(map[ouroboros.ConnectionId]farTipClaim, len(claims))
-	for connId, claim := range claims {
-		claim.hash = bytes.Clone(claim.hash)
-		clone[connId] = claim
-	}
+	// Claim hashes are owned when inserted and replaced, never mutated in place.
+	maps.Copy(clone, claims)
 	return clone
 }
 
@@ -1307,12 +1364,14 @@ func (cs *ChainSelector) PreparePeerTipAdmissionDisposition(
 			return
 		}
 		update = clonePeerTipUpdate(update)
+		candidateClaim, hasCandidateClaim := candidateFarTipClaim(
+			update, plausible, claim, hasClaim,
+		)
 		pending = append(pending, peerTipAdmissionCandidate{
-			update:    update,
-			plausible: plausible,
-			farTipClaim: cloneCandidateFarTipClaim(
-				update, plausible, claim, hasClaim,
-			),
+			update:         update,
+			plausible:      plausible,
+			farTipClaim:    candidateClaim,
+			hasFarTipClaim: hasCandidateClaim,
 		})
 		truncated := false
 		pendingLimit := cs.pendingPeerTipAdmissionLimitLocked()
@@ -1437,7 +1496,18 @@ func (cs *ChainSelector) admittedPeerTipPointLocked(
 func (cs *ChainSelector) latestPeerTipCandidateLocked(
 	connId ouroboros.ConnectionId,
 ) *PeerChainTip {
-	for _, candidate := range cs.pendingPeerTips[connId] {
+	pending := cs.pendingPeerTips[connId]
+	if summary, ok := cs.replayGenerations[connId]; ok &&
+		summary.count == len(pending) &&
+		(len(pending) == 0 || summary.first == &pending[0]) {
+		for _, generation := range summary.generations {
+			if !cs.peerTipAdmissionGenerationValueCurrent(generation) {
+				return nil
+			}
+		}
+		return cs.pendingPeerTipFrontiers[connId]
+	}
+	for _, candidate := range pending {
 		if !cs.peerTipAdmissionGenerationCurrent(candidate.update) {
 			return nil
 		}
@@ -1448,7 +1518,14 @@ func (cs *ChainSelector) latestPeerTipCandidateLocked(
 func (cs *ChainSelector) peerTipAdmissionGenerationCurrent(
 	update PeerTipUpdateEvent,
 ) bool {
-	generation := update.HeaderCryptoVerificationGeneration
+	return cs.peerTipAdmissionGenerationValueCurrent(
+		update.HeaderCryptoVerificationGeneration,
+	)
+}
+
+func (cs *ChainSelector) peerTipAdmissionGenerationValueCurrent(
+	generation uint64,
+) bool {
 	if generation == 0 {
 		return true
 	}
@@ -1509,7 +1586,7 @@ func (cs *ChainSelector) rebuildPeerTipAdmissionFrontierLocked(
 		if !candidate.plausible {
 			continue
 		}
-		cs.applyPeerTipAdmissionUpdateLocked(frontier, candidate.update)
+		cs.applyOwnedPeerTipAdmissionUpdateLocked(frontier, candidate.update)
 	}
 	if previous := cs.pendingPeerTipFrontiers[connId]; previous != nil {
 		frontier.eagernessPaused = previous.eagernessPaused
@@ -1532,27 +1609,42 @@ func (cs *ChainSelector) appendPeerTipAdmissionFrontierLocked(
 			}
 		}
 	}
-	cs.applyPeerTipAdmissionUpdateLocked(frontier, update)
+	cs.applyOwnedPeerTipAdmissionUpdateLocked(frontier, update)
 	cs.pendingPeerTipFrontiers[update.ConnectionId] = frontier
 }
 
 func (cs *ChainSelector) rebuildPendingAdmissionStateLocked() {
 	cs.truncateStalePendingPeerTipsLocked()
-	type staged struct {
+	previousGenerations := cs.replayGenerations
+	cs.replayGenerations = make(
+		map[ouroboros.ConnectionId]pendingGenerationSummary,
+		len(cs.pendingPeerTips),
+	)
+	defer func() { cs.replayGenerations = previousGenerations }()
+	type peer struct {
 		connId  ouroboros.ConnectionId
 		connKey string
-		index   int
-		id      uint64
 	}
-	var stagedUpdates []staged
+	type staged struct {
+		peerIndex int
+		index     int
+		id        uint64
+	}
+	totalPending := 0
+	for _, pending := range cs.pendingPeerTips {
+		totalPending += len(pending)
+	}
+	peers := make([]peer, 0, len(cs.pendingPeerTips))
+	stagedUpdates := make([]staged, 0, totalPending)
 	for connId, pending := range cs.pendingPeerTips {
-		connKey := connId.String()
+		cs.replayGenerations[connId] = summarizePendingGenerations(pending)
+		peerIndex := len(peers)
+		peers = append(peers, peer{connId: connId, connKey: connId.String()})
 		for i, candidate := range pending {
 			stagedUpdates = append(stagedUpdates, staged{
-				connId:  connId,
-				connKey: connKey,
-				index:   i,
-				id:      candidate.update.AdmissionID,
+				peerIndex: peerIndex,
+				index:     i,
+				id:        candidate.update.AdmissionID,
 			})
 		}
 	}
@@ -1560,7 +1652,7 @@ func (cs *ChainSelector) rebuildPendingAdmissionStateLocked() {
 		if result := cmp.Compare(a.id, b.id); result != 0 {
 			return result
 		}
-		return cmp.Compare(a.connKey, b.connKey)
+		return cmp.Compare(peers[a.peerIndex].connKey, peers[b.peerIndex].connKey)
 	})
 	previousFrontiers := cs.pendingPeerTipFrontiers
 	cs.pendingPeerTipFrontiers = make(
@@ -1569,7 +1661,7 @@ func (cs *ChainSelector) rebuildPendingAdmissionStateLocked() {
 	)
 	claims := cloneFarTipClaims(cs.farTipClaims)
 	for _, stagedUpdate := range stagedUpdates {
-		pending := cs.pendingPeerTips[stagedUpdate.connId]
+		pending := cs.pendingPeerTips[peers[stagedUpdate.peerIndex].connId]
 		if stagedUpdate.index >= len(pending) {
 			continue
 		}
@@ -1596,7 +1688,7 @@ func (cs *ChainSelector) rebuildPendingAdmissionStateLocked() {
 			(hasClaim && claim.slot == update.ObservedTip.Point.Slot &&
 				bytes.Equal(claim.hash, update.ObservedTip.Point.Hash))
 		candidate.plausible = plausible
-		candidate.farTipClaim = cloneCandidateFarTipClaim(
+		candidate.farTipClaim, candidate.hasFarTipClaim = candidateFarTipClaim(
 			update,
 			plausible,
 			claim,
@@ -1618,7 +1710,7 @@ func (cs *ChainSelector) rebuildPendingAdmissionStateLocked() {
 				}
 			}
 		}
-		cs.applyPeerTipAdmissionUpdateLocked(frontier, update)
+		cs.applyOwnedPeerTipAdmissionUpdateLocked(frontier, update)
 		if previous := previousFrontiers[update.ConnectionId]; previous != nil {
 			frontier.eagernessPaused = previous.eagernessPaused
 			frontier.catchUpPaused = previous.catchUpPaused
@@ -1901,11 +1993,11 @@ func (cs *ChainSelector) commitPeerTipAdmission(
 			)
 			if candidate.plausible {
 				plausible = true
-				if candidate.farTipClaim != nil {
+				if candidate.hasFarTipClaim {
 					if cs.farTipClaims == nil {
 						cs.farTipClaims = make(map[ouroboros.ConnectionId]farTipClaim)
 					}
-					claim := *candidate.farTipClaim
+					claim := candidate.farTipClaim
 					claim.hash = bytes.Clone(claim.hash)
 					cs.farTipClaims[update.ConnectionId] = claim
 				}
@@ -1944,7 +2036,7 @@ func (cs *ChainSelector) commitPeerTipAdmission(
 					ConnectionId: update.ConnectionId,
 				}
 			}
-			cs.applyPeerTipAdmissionUpdateLocked(peerTip, candidate.update)
+			cs.applyOwnedPeerTipAdmissionUpdateLocked(peerTip, candidate.update)
 			peerTip.recordAdmittedTipPoint(
 				candidate.update.ObservedTip.Point,
 				maxAdmittedPeerTipPoints,
@@ -3875,7 +3967,11 @@ func (cs *ChainSelector) bestKnownBlockNumber() uint64 {
 		peerTip     *PeerChainTip
 		blockNumber uint64
 	}
-	frontiers := make([]frontier, 0, len(cs.peerTips))
+	var frontierBuffer [64]frontier
+	frontiers := frontierBuffer[:0]
+	if len(cs.peerTips) > len(frontierBuffer) {
+		frontiers = make([]frontier, 0, len(cs.peerTips))
+	}
 	for connId, pt := range cs.peerTips {
 		if cs.advertisedTipStaleLocked(pt) {
 			continue

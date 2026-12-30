@@ -32,6 +32,8 @@ import (
 	"sync"
 	"time"
 
+	connhandshake "github.com/blinklabs-io/dingo/internal/handshake"
+	"github.com/blinklabs-io/dingo/internal/ntnprofile"
 	"github.com/blinklabs-io/dingo/internal/test/devnet/experiment"
 	ouroboros "github.com/blinklabs-io/gouroboros"
 	"github.com/blinklabs-io/gouroboros/protocol/blockfetch"
@@ -605,43 +607,39 @@ func dialBodyCollector(
 	address string,
 	magic uint32,
 ) (*ouroboros.Connection, error) {
-	raw, err := (&net.Dialer{Timeout: observerDialTimeout}).DialContext(
-		ctx,
-		"tcp",
-		address,
+	bf, err := blockfetch.NewConfig()
+	if err != nil {
+		return nil, err
+	}
+	profile := ntnprofile.NodeToNodeProfile{NetworkMagic: magic}
+	conn, raw, err := connhandshake.Dial(ctx,
+		func(ctx context.Context) (net.Conn, error) {
+			raw, err := (&net.Dialer{Timeout: observerDialTimeout}).DialContext(
+				ctx,
+				"tcp",
+				address,
+			)
+			if err != nil {
+				return nil, err
+			}
+			if err := raw.SetDeadline(time.Now().Add(observerDialTimeout)); err != nil {
+				return nil, errors.Join(err, raw.Close())
+			}
+			return raw, nil
+		}, []ouroboros.ConnectionOptionFunc{
+			ouroboros.WithNetworkMagic(magic),
+			ouroboros.WithNodeToNode(true),
+			ouroboros.WithKeepAlive(true),
+			ouroboros.WithBlockFetchConfig(bf),
+		}, profile.RetryOptions,
 	)
 	if err != nil {
 		return nil, err
 	}
 	stop := context.AfterFunc(ctx, func() { _ = raw.Close() })
-	if err = raw.SetDeadline(time.Now().Add(observerDialTimeout)); err != nil {
+	if err := raw.SetDeadline(time.Time{}); err != nil {
 		stop()
-		_ = raw.Close()
-		return nil, err
-	}
-	bf, err := blockfetch.NewConfig()
-	if err != nil {
-		stop()
-		_ = raw.Close()
-		return nil, err
-	}
-	conn, err := ouroboros.NewConnection(
-		ouroboros.WithConnection(raw),
-		ouroboros.WithNetworkMagic(magic),
-		ouroboros.WithNodeToNode(true),
-		ouroboros.WithKeepAlive(true),
-		ouroboros.WithBlockFetchConfig(bf),
-	)
-	if err == nil {
-		err = raw.SetDeadline(time.Time{})
-	}
-	if err != nil {
-		stop()
-		_ = raw.Close()
-		if conn != nil {
-			_ = conn.Close(context.WithoutCancel(ctx))
-		}
-		return nil, err
+		return nil, errors.Join(err, conn.Close(context.WithoutCancel(ctx)))
 	}
 	// The collection context owns cancellation throughout the connection's
 	// lifetime, including a blocked request during finalization.

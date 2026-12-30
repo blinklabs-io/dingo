@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"cmp"
 	"errors"
+	"math"
 	"slices"
 
 	"github.com/blinklabs-io/dingo/database"
@@ -441,64 +442,17 @@ func (s stagingLedgerDB) GetEpochs(txn ledgerdb.Txn) ([]models.Epoch, error) {
 	return s.epochsWhere(txn, nil)
 }
 
-// latestEpochReader is the optional EpochStateReader read of the newest epoch
-// row alone.
-type latestEpochReader interface {
-	LatestEpoch() (*models.Epoch, error)
+// epochsDownReader is the optional EpochStateReader read of the epoch rows from
+// one epoch down to the oldest, until fn returns false.
+type epochsDownReader interface {
+	EpochsDownFrom(epoch uint64, fn func(*models.Epoch) bool) error
 }
 
 func (s stagingLedgerDB) GetLatestEpoch(txn ledgerdb.Txn) (*models.Epoch, error) {
-	if e, ok, err := s.latestEpochFromSet(txn); ok || err != nil {
-		return e, err
-	}
-	return s.epochOne(txn, func(view map[uint64]models.Epoch) *models.Epoch {
-		var best *models.Epoch
-		for _, e := range view {
-			if best == nil || e.EpochId > best.EpochId {
-				c := e
-				best = &c
-			}
-		}
-		return best
-	})
-}
-
-// latestEpochFromSet reads the newest epoch without listing every row: the
-// set's newest row, or a staged epoch when one is newer. ok is false when the
-// set cannot answer that way or a staged rollback may have removed the newest
-// row, and the caller reads the whole view.
-func (s stagingLedgerDB) latestEpochFromSet(
-	txn ledgerdb.Txn,
-) (*models.Epoch, bool, error) {
-	r, mode := s.ls.epochStateReader(txn)
-	if !mode || r == nil {
-		return nil, false, nil
-	}
-	lr, ok := r.(latestEpochReader)
-	if !ok {
-		return nil, false, nil
-	}
-	s.ls.utxoSetApplyMu.RLock()
-	defer s.ls.utxoSetApplyMu.RUnlock()
-	ops := s.ls.stagedEpochStateOps(txn)
-	for _, o := range ops {
-		if o.rollbackTo != nil {
-			return nil, false, nil
-		}
-	}
-	best, err := lr.LatestEpoch()
-	if err != nil {
-		return nil, true, err
-	}
-	for _, o := range ops {
-		for _, e := range o.epochs {
-			if best == nil || e.EpochId >= best.EpochId {
-				c := e
-				best = &c
-			}
-		}
-	}
-	return best, true, nil
+	return s.epochWhere(
+		txn, math.MaxUint64,
+		func(*models.Epoch) (bool, bool) { return true, true },
+	)
 }
 
 func (s stagingLedgerDB) GetEpochsByEra(
@@ -524,8 +478,8 @@ func (s stagingLedgerDB) GetEpoch(
 	epochId uint64,
 	txn ledgerdb.Txn,
 ) (*models.Epoch, error) {
-	return s.epochWhere(txn, func(e *models.Epoch) bool {
-		return e.EpochId == epochId
+	return s.epochWhere(txn, epochId, func(e *models.Epoch) (bool, bool) {
+		return e.EpochId == epochId, true
 	})
 }
 
@@ -533,50 +487,85 @@ func (s stagingLedgerDB) GetEpochBySlot(
 	slot uint64,
 	txn ledgerdb.Txn,
 ) (*models.Epoch, error) {
-	return s.epochWhere(txn, func(e *models.Epoch) bool {
-		return e.StartSlot <= slot && slot < e.StartSlot+uint64(e.LengthInSlots)
-	})
+	visit := func(e *models.Epoch) (bool, bool) {
+		started := e.StartSlot <= slot
+		return started && slot < e.StartSlot+uint64(e.LengthInSlots), started
+	}
+	return s.epochWhere(txn, math.MaxUint64, visit)
 }
 
-// epochWhere returns the last epoch that match accepts, nil when it accepts
-// none. A query at the tip looks up the newest epoch several times, so that row
-// is tried alone before every row is read.
+// epochWhere returns the newest epoch that visit matches, nil when it matches
+// none. It visits the rows from the epoch from downwards and stops at a match,
+// or where last says that no older row can match: every query looks up an epoch
+// or two near the tip, and a chain holds hundreds of rows.
 func (s stagingLedgerDB) epochWhere(
 	txn ledgerdb.Txn,
-	match func(*models.Epoch) bool,
-) (*models.Epoch, error) {
-	newest, ok, err := s.latestEpochFromSet(txn)
-	if err != nil {
-		return nil, err
-	}
-	if ok && newest != nil && match(newest) {
-		return newest, nil
-	}
-	return s.epochOne(txn, func(view map[uint64]models.Epoch) *models.Epoch {
-		var best *models.Epoch
-		for _, e := range view {
-			if match(&e) && (best == nil || e.StartSlot > best.StartSlot) {
-				c := e
-				best = &c
-			}
-		}
-		return best
-	})
-}
-
-func (s stagingLedgerDB) epochOne(
-	txn ledgerdb.Txn,
-	pick func(map[uint64]models.Epoch) *models.Epoch,
+	from uint64,
+	visit func(*models.Epoch) (match, last bool),
 ) (*models.Epoch, error) {
 	r, mode := s.ls.epochStateReader(txn)
 	if !mode || r == nil {
 		return nil, s.ls.setFamilyUnserved(nodesettings.FamilyEpochs)
 	}
+	if down, ok := r.(epochsDownReader); ok {
+		if e, ok, err := s.epochDown(down, txn, from, visit); ok || err != nil {
+			return e, err
+		}
+	}
 	view, err := s.ls.epochStateView(r, txn)
 	if err != nil {
 		return nil, err
 	}
-	return pick(view), nil
+	var best *models.Epoch
+	for _, e := range view {
+		if match, _ := visit(&e); match &&
+			(best == nil || e.EpochId > best.EpochId) {
+			best = &e
+		}
+	}
+	return best, nil
+}
+
+// epochDown is epochWhere on the set's rows and the epochs staged over them. ok
+// is false when a staged rollback may have removed or changed rows, and the
+// caller reads the whole view.
+func (s stagingLedgerDB) epochDown(
+	r epochsDownReader,
+	txn ledgerdb.Txn,
+	from uint64,
+	visit func(*models.Epoch) (match, last bool),
+) (best *models.Epoch, ok bool, err error) {
+	s.ls.utxoSetApplyMu.RLock()
+	defer s.ls.utxoSetApplyMu.RUnlock()
+	staged := make(map[uint64]*models.Epoch)
+	for _, o := range s.ls.stagedEpochStateOps(txn) {
+		if o.rollbackTo != nil {
+			return nil, false, nil
+		}
+		for _, e := range o.epochs {
+			staged[e.EpochId] = &e
+		}
+	}
+	err = r.EpochsDownFrom(from, func(e *models.Epoch) bool {
+		if staged[e.EpochId] != nil {
+			return true
+		}
+		match, last := visit(e)
+		if match {
+			best = e
+		}
+		return !match && !last
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	for _, e := range staged {
+		if match, _ := visit(e); match &&
+			(best == nil || e.EpochId > best.EpochId) {
+			best = e
+		}
+	}
+	return best, true, nil
 }
 
 func (s stagingLedgerDB) GetPoolStakeSnapshotsByEpoch(

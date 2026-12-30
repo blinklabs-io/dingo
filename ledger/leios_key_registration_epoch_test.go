@@ -175,3 +175,37 @@ func TestDijkstraRotatedLeiosKeyIsStampedTwoEpochsAfterItsTransaction(t *testing
 	require.NotNil(t, state.Future)
 	require.Equal(t, uint64(4), *state.Future.LeiosKeyRegistrationEpoch)
 }
+
+// A pool that re-registers the key a snapshot import gave it keeps the epoch
+// that key was registered in: the import has the key and its epoch but not the
+// proof, and the proof the certificate carries must not make it a new key.
+func TestReRegisteringAKeyImportedWithoutProofKeepsItsEpoch(t *testing.T) {
+	t.Parallel()
+	ls := newStakePoolStateLedger(t)
+	placeStakePoolStateTip(t, ls, 360)
+	pool := repeatedBytes(28, 0x11)
+	importedEpoch := uint64(0)
+	require.NoError(t, fxImportPool(t, ls.db, t.Context(), nil, &models.Pool{
+		PoolKeyHash:   pool,
+		VrfKeyHash:    repeatedBytes(32, 0xAA),
+		RewardAccount: repeatedBytes(28, 0x22),
+	}, &models.PoolRegistration{
+		PoolKeyHash:               pool,
+		VrfKeyHash:                repeatedBytes(32, 0xAA),
+		RewardAccount:             repeatedBytes(28, 0x22),
+		AddedSlot:                 5,
+		LeiosKeyPublic:            repeatedBytes(96, 0x66),
+		LeiosKeyRegistrationEpoch: &importedEpoch,
+	}))
+
+	tx, _ := stakePoolBlsRegistrationTx(t, pool, 0x66, 260)
+	fxApplyTx(t, ls.db, tx, fxPoint(260), 0, nil)
+
+	state, err := ls.poolReader(nil).PoolState(pool)
+	require.NoError(t, err)
+	require.NotNil(t, state.Future)
+	require.Equal(t, repeatedBytes(96, 0x66), state.Future.LeiosKeyPublic)
+	require.NotNil(t, state.Future.LeiosKeyRegistrationEpoch)
+	require.Equal(t, uint64(0), *state.Future.LeiosKeyRegistrationEpoch,
+		"the same key keeps its epoch; it is not registered anew in epoch 3")
+}

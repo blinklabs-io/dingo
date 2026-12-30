@@ -113,7 +113,7 @@ const rewardCreditFoldChunk = 5_000
 // rewardCreditRoundsKeptUnfolded is how many of the newest credited rounds
 // compaction leaves unfolded. A rollback within the stability window can
 // reach the boundary of a recent round, and undoing a folded credit reverts
-// its journal row as well as its flag.
+// its balance and its flag.
 const rewardCreditRoundsKeptUnfolded = 2
 
 // compactRewardCredits folds every credit of the credited rounds older than
@@ -195,9 +195,9 @@ func (d *Deriver) FoldWithdrawalCredits(
 	if len(withdrawals) == 0 {
 		return nil
 	}
-	pending, err := d.ldb.HasPendingRewardCreditRounds(txn)
+	pending, err := d.hasPendingRewardCredits(txn)
 	if err != nil {
-		return fmt.Errorf("check pending reward credits: %w", err)
+		return err
 	}
 	if !pending {
 		return nil
@@ -234,9 +234,43 @@ func (d *Deriver) FoldWithdrawalCredits(
 	return nil
 }
 
-// writeClaimedCredits writes claimed credits to their accounts with the
-// journal rows a boundary credit writes: each at its round's boundary slot,
-// under its source hash.
+// hasPendingRewardCredits reports whether credited rounds wait unfolded. A
+// true answer is remembered until txn finishes: later claims in txn only
+// find fewer pending outputs, so it stays safe, and an empty claim writes
+// nothing. A false answer is never remembered.
+func (d *Deriver) hasPendingRewardCredits(txn *database.Txn) (bool, error) {
+	if txn != nil {
+		d.pendingMu.Lock()
+		cached := d.pendingTxn == txn
+		d.pendingMu.Unlock()
+		if cached {
+			return true, nil
+		}
+	}
+	pending, err := d.ldb.HasPendingRewardCreditRounds(txn)
+	if err != nil {
+		return false, fmt.Errorf("check pending reward credits: %w", err)
+	}
+	if pending && txn != nil {
+		d.pendingMu.Lock()
+		d.pendingTxn = txn
+		d.pendingMu.Unlock()
+		// Registered outside the lock: on a finished txn it runs at once.
+		txn.OnFinish(func() {
+			d.pendingMu.Lock()
+			if d.pendingTxn == txn {
+				d.pendingTxn = nil
+			}
+			d.pendingMu.Unlock()
+		})
+	}
+	return pending, nil
+}
+
+// writeClaimedCredits writes claimed credits to their accounts, each at its
+// round's boundary slot under its source hash. Each credit names its round's
+// epoch, so the store journals it only for a round older than its journal
+// watermark; a newer round's folded output is its record.
 func (d *Deriver) writeClaimedCredits(
 	ctx context.Context,
 	txn ledgerdb.Txn,
@@ -253,6 +287,10 @@ func (d *Deriver) writeClaimedCredits(
 		)
 		if err != nil {
 			return err
+		}
+		for i := range roundCredits {
+			epoch := output.Epoch
+			roundCredits[i].FoldedRoundEpoch = &epoch
 		}
 		credits = append(credits, roundCredits...)
 	}

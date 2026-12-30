@@ -432,12 +432,22 @@ func putJSON(
 type registerSignerRequest struct {
 	Epoch   uint64 `json:"epoch"`
 	PartyID string `json:"party_id"`
-	// VerificationKey is the hex of the 96-byte BLS verification key followed
-	// by its 96-byte proof of possession.
+	// VerificationKey is either the hex of the 96-byte BLS verification key
+	// followed by its 96-byte proof of possession, or Mithril's JSON-hex
+	// form: the hex of {"vk": [...], "pop": [...]} with both as byte arrays.
 	VerificationKey string `json:"verification_key"`
 	// Stake is accepted for compatibility with existing signers and ignored:
 	// the stake comes from AggregatorConfig.SignerOf.
 	Stake uint64 `json:"stake"`
+	// The remaining fields are what a Mithril signer also sends. The
+	// aggregator takes the stake and key binding from its own configuration,
+	// so they are accepted and ignored; RawMessage takes any JSON value.
+	VerificationKeySignature      json.RawMessage `json:"verification_key_signature,omitempty"`
+	OperationalCertificate        json.RawMessage `json:"operational_certificate,omitempty"`
+	KESPeriod                     json.RawMessage `json:"kes_period,omitempty"`
+	VerificationKeySnark          json.RawMessage `json:"verification_key_for_snark,omitempty"`
+	VerificationKeySignatureSnark json.RawMessage `json:"verification_key_signature_for_snark,omitempty"`
+	ProofOfBoundPossessionSnark   json.RawMessage `json:"proof_of_bound_possession_for_snark,omitempty"`
 }
 
 func (a *Aggregator) handleRegisterSigner(
@@ -504,20 +514,10 @@ func (a *Aggregator) registerSigner(req registerSignerRequest) error {
 			req.PartyID,
 		)
 	}
-	if len(req.VerificationKey) != 2*2*stmVerificationKeyBytes {
-		return badRequest(
-			"verification_key must be %d hex-encoded bytes",
-			2*stmVerificationKeyBytes,
-		)
-	}
-	raw, err := hex.DecodeString(req.VerificationKey)
+	vk, pop, err := decodeRegistrationKey(req.VerificationKey)
 	if err != nil {
-		return badRequest(
-			"verification_key must be %d hex-encoded bytes",
-			2*stmVerificationKeyBytes,
-		)
+		return badRequest("verification_key %v", err)
 	}
-	vk, pop := raw[:stmVerificationKeyBytes], raw[stmVerificationKeyBytes:]
 	if !bytes.Equal(vk, signer.VerificationKey) {
 		return badRequest(
 			"verification key is not the one the stake distribution binds "+
@@ -878,9 +878,16 @@ func (a *Aggregator) newGenesisCertificate() (*Certificate, error) {
 type registerSignatureRequest struct {
 	PartyID       string `json:"party_id"`
 	SignedMessage string `json:"signed_message"`
-	// Signature is the hex of the signer's single signature: the won lottery
-	// indices, the 48-byte BLS signature and the signer index.
+	// Signature is the hex of the signer's single signature, either in its
+	// binary layout (the won lottery indices, the 48-byte BLS signature and
+	// the signer index) or in Mithril's JSON-hex form: the hex of
+	// {"sigma": [...], "indexes": [...], "signer_index": n}.
 	Signature string `json:"signature"`
+	// EntityType and Indexes are sent by Mithril signers alongside the
+	// signature. The aggregator takes both from the signature itself and
+	// ignores these.
+	EntityType json.RawMessage `json:"entity_type,omitempty"`
+	Indexes    json.RawMessage `json:"indexes,omitempty"`
 }
 
 // maxSignatureIndexes is the most lottery indices one signature can carry
@@ -938,17 +945,11 @@ func (a *Aggregator) registerSignature(
 	}
 	a.mu.Unlock()
 
-	maxIndexes := a.maxSignatureIndexes()
-	if uint64(len(req.Signature)) > 2*(stmSingleSignatureFixedBytes+8*maxIndexes) {
-		return badRequest("malformed signature")
-	}
-	raw, err := hex.DecodeString(req.Signature)
+	sig, err := decodeRegistrationSignature(
+		req.Signature, a.maxSignatureIndexes(), a.signatureBodyLimit(),
+	)
 	if err != nil {
-		return badRequest("signature is not hex")
-	}
-	sig, err := parseSTMSingleSignatureBytes(raw, maxIndexes)
-	if err != nil || len(encodeSTMSingleSignature(*sig)) != len(raw) {
-		return badRequest("malformed signature")
+		return err
 	}
 
 	for {
@@ -1164,4 +1165,81 @@ func (a *Aggregator) invalidateCatalogs() {
 	for _, c := range a.publicCatalogs {
 		c.invalidate()
 	}
+}
+
+// decodeRegistrationKey splits a registered verification key into the key and
+// its proof of possession. It accepts the hex of the two concatenated byte
+// strings and Mithril's JSON-hex form; the binary form is recognised by its
+// fixed length.
+func decodeRegistrationKey(encoded string) ([]byte, []byte, error) {
+	errInvalid := fmt.Errorf(
+		"must be %d hex-encoded bytes or Mithril JSON-hex",
+		2*stmVerificationKeyBytes,
+	)
+	if len(encoded) > registerSignerBodyLimit {
+		return nil, nil, errInvalid
+	}
+	raw, err := hex.DecodeString(encoded)
+	if err != nil {
+		return nil, nil, errInvalid
+	}
+	if len(raw) == 2*stmVerificationKeyBytes {
+		return raw[:stmVerificationKeyBytes], raw[stmVerificationKeyBytes:], nil
+	}
+	var key stmSignerVerificationKey
+	if err := decodeStrictJSON(raw, &key); err != nil ||
+		len(key.VK) != stmVerificationKeyBytes ||
+		len(key.Pop) != stmVerificationKeyBytes {
+		return nil, nil, errInvalid
+	}
+	return key.VK, key.Pop, nil
+}
+
+// decodeRegistrationSignature parses a signature in its binary layout or in
+// Mithril's JSON-hex form. A JSON payload starts with an opening brace, which
+// the binary layout cannot: its first byte is the high byte of the index
+// count, which maxIndexes bounds far below that.
+func decodeRegistrationSignature(
+	encoded string,
+	maxIndexes uint64,
+	maxEncodedBytes int64,
+) (*STMSingleSignature, error) {
+	if int64(len(encoded)) > maxEncodedBytes {
+		return nil, badRequest("malformed signature")
+	}
+	raw, err := hex.DecodeString(encoded)
+	if err != nil {
+		return nil, badRequest("signature is not hex")
+	}
+	if len(raw) > 0 && raw[0] == '{' {
+		var sig STMSingleSignature
+		if err := decodeStrictJSON(raw, &sig); err != nil ||
+			len(sig.Sigma) != 48 ||
+			uint64(len(sig.Indexes)) > maxIndexes {
+			return nil, badRequest("malformed signature")
+		}
+		return &sig, nil
+	}
+	if uint64(len(encoded)) > 2*(stmSingleSignatureFixedBytes+8*maxIndexes) {
+		return nil, badRequest("malformed signature")
+	}
+	sig, err := parseSTMSingleSignatureBytes(raw, maxIndexes)
+	if err != nil || len(encodeSTMSingleSignature(*sig)) != len(raw) {
+		return nil, badRequest("malformed signature")
+	}
+	return sig, nil
+}
+
+// decodeStrictJSON decodes exactly one JSON value into v, refusing unknown
+// fields and trailing data.
+func decodeStrictJSON(raw []byte, v any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("trailing data")
+	}
+	return nil
 }

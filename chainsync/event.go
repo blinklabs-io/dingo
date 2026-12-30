@@ -48,7 +48,8 @@ const (
 	ForkDetectedEventType event.EventType = "chainsync.fork_detected"
 
 	// ClientRemoveRequestedEventType is emitted when another
-	// component requests chainsync to remove a tracked client.
+	// component requests chainsync to remove a tracked client that
+	// is not the active one.
 	ClientRemoveRequestedEventType event.EventType = "chainsync.client_remove_requested"
 )
 

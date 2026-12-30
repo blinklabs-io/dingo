@@ -30,9 +30,10 @@ package deferred
 //
 //   - Primary keys (autoincrement IDs).
 //   - Unique indexes that back ON CONFLICT clauses used during
-//     import (e.g. utxo.idx_utxo_tx_id_output_idx, transaction.hash,
+//     import (e.g. utxo.idx_utxo_tx_id_output_idx,
 //     asset_identity.(policy_id, name), datum.hash, script.hash,
-//     certs.uniq_tx_cert).
+//     certs.uniq_tx_cert). transaction.hash is one for every import but the
+//     IndexerDB writer's catch-up, so it is in HashIndexes instead.
 //   - Indexes on resume-checkpoint tables
 //     (import_checkpoint.import_key, backfill_checkpoint.phase).
 //   - The utxo (tx_id, output_idx) lookup index, required to
@@ -76,6 +77,9 @@ type Index struct {
 	// column names that the rebuild appends as the index's WHERE clause.
 	// MySQL has no partial indexes and builds the full index instead.
 	Where string
+	// Unique makes the rebuild create a unique index, so it fails when the
+	// rows written without the index repeat a key.
+	Unique bool
 	// Notes documents why this index is safe to defer. Surfaces
 	// in the manifest test failure message when the
 	// classification is questioned.
@@ -115,6 +119,28 @@ const SyncStateKey = "metadata_indexes_pending"
 // drop/rebuild cycle is outstanding.
 const SyncStateValue = "true"
 
+// HashSyncStateKey is the sync_state row that is set while the HashIndexes are
+// dropped. A store opened with it set resolves the identity rows without them.
+const HashSyncStateKey = "metadata_hash_indexes_pending"
+
+// HashIndexes are the unique indexes keyed by random hashes. Only the
+// IndexerDB writer drops them, while it replays blocks older than Dijkstra:
+// it resolves its rows from an in-memory map of the live outputs and inserts
+// identity rows without a conflict clause. Every other import keeps them,
+// because it relies on ON CONFLICT (hash). A full rebuild creates them.
+var HashIndexes = []Index{
+	{
+		Name: "idx_transaction_hash", Table: "transaction",
+		Columns: []string{"hash"}, Unique: true, Critical: true,
+		Notes: "Transaction lookup by hash",
+	},
+	{
+		Name: "idx_block_identity_hash", Table: "block_identity",
+		Columns: []string{"hash"}, Unique: true, Critical: true,
+		Notes: "Block lookup by hash",
+	},
+}
+
 // Manifest is the canonical list of metadata-store indexes that are
 // dropped before bulk load and rebuilt before the database is
 // marked ready.
@@ -130,13 +156,13 @@ const SyncStateValue = "true"
 var Manifest = []Index{
 	{
 		Name: "idx_utxo_payment_key", Table: "utxo",
-		Columns: []string{"payment_key"},
+		Columns: []string{"payment_key_id"},
 		Notes:   "API address lookup", Critical: true,
 	},
 	{
 		Name: "idx_utxo_staking_key", Table: "utxo",
-		Columns: []string{"staking_key"},
-		Where:   "staking_key IS NOT NULL",
+		Columns: []string{"staking_key_id"},
+		Where:   "staking_key_id IS NOT NULL",
 		Notes:   "API stake lookup", Critical: true,
 	},
 	{
@@ -154,7 +180,7 @@ var Manifest = []Index{
 	},
 	// idx_utxo_staking_amount is deliberately NOT deferred.
 	// FlushBatch -> refreshRewardLiveStakeAggregates runs a per-credential
-	// live UTxO SUM (WHERE credential_tag = ? AND staking_key = ? AND the
+	// live UTxO SUM (WHERE credential_tag = ? AND staking_key_id = ? AND the
 	// output has no spend row) on every API-mode backfill batch. With this index
 	// dropped each of those SUMs is a full scan of the growing utxo table,
 	// making the backfill quadratic: measured on preview, throughput
@@ -174,7 +200,7 @@ var Manifest = []Index{
 	},
 	{
 		Name: "idx_pool_opcert_sequence_pool_sequence", Table: "pool_opcert_sequence",
-		Columns: []string{"pool_key_hash", "sequence"},
+		Columns: []string{"pool_key_id", "sequence"},
 		Notes:   "Latest operational-certificate counter lookup", Critical: true,
 	},
 	{
@@ -216,16 +242,17 @@ var Manifest = []Index{
 	{
 		Name: "idx_addr_tx_stake_position", Table: "address_transaction",
 		Columns: []string{
-			"credential_tag", "staking_key", "slot", "tx_index", "payment_key",
+			"credential_tag", "staking_key_id", "slot", "tx_index",
+			"payment_key_id",
 		},
 		Notes: "Stake-credential address history lookup", Critical: true,
 	},
 	{
 		Name: "idx_addr_tx_payment_position", Table: "address_transaction",
-		Columns: []string{"payment_key", "slot", "tx_index", "transaction_id"},
+		Columns: []string{"payment_key_id", "slot", "tx_index", "transaction_id"},
 		Notes:   "Payment-credential address history page", Critical: true,
 	},
-	// Keyed by an address or a script hash, which arrive in random order, so
+	// Keyed by an address id or a script hash, which arrive in random order, so
 	// each backfill insert would dirty an unrelated leaf page. None is a
 	// conflict target or read by backfill's write path: utxo_address,
 	// redeemer_script and redeemer_data conflict on their primary keys and are
@@ -234,7 +261,7 @@ var Manifest = []Index{
 	{
 		Name: "idx_utxo_address_order", Table: "utxo_address",
 		Columns: []string{
-			"address", "slot", "block_index", "output_idx", "tx_id",
+			"address_id", "slot", "block_index", "output_idx", "tx_id",
 		},
 		Notes: "Address UTxO page order", Critical: true,
 	},
@@ -254,13 +281,8 @@ var Manifest = []Index{
 		Notes:   "Mint/burn history rollback", Critical: true,
 	},
 	{
-		Name: "idx_asset_mint_burn_fingerprint", Table: "asset_mint_burn",
-		Columns: []string{"fingerprint"},
-		Notes:   "Mint/burn fingerprint index",
-	},
-	{
-		Name: "idx_asset_mint_burn_lookup", Table: "asset_mint_burn",
-		Columns: []string{"policy_id", "name", "slot"},
+		Name: "idx_asset_mint_burn_asset_id", Table: "asset_mint_burn",
+		Columns: []string{"asset_id", "slot", "tx_index"},
 		Notes:   "Mint/burn history query", Critical: true,
 	},
 	{
@@ -319,6 +341,25 @@ var Manifest = []Index{
 			"rollback path filters on it",
 		Critical: true,
 	},
+	// Each epoch of a replay inserts about a million rows into this index at
+	// random positions among every earlier epoch's rows, so keeping it
+	// resident makes the epoch-boundary reward writes grow with the history.
+	// Only the reward history API reads folded rows through it. Every read a
+	// replay issues by credential asks for unfolded rows and is served by the
+	// partial idx_reward_account_output_credential_unfolded, which is
+	// deliberately NOT deferred. MySQL has no partial index, so it never drops
+	// this one (see CanDropIndex).
+	{
+		Name:  "idx_reward_account_output_credential_epoch",
+		Table: "reward_account_output",
+		Columns: []string{
+			"credential_tag", "staking_key", "epoch", "pool_key_hash",
+			"reward_type",
+		},
+		Notes: "Reward history API and folded-credit reads only; replay " +
+			"credential reads use the partial unfolded index",
+		Critical: true,
+	},
 	{
 		Name:    "idx_script_type",
 		Table:   "script",
@@ -351,10 +392,10 @@ var Retained = []Index{
 		Table: "utxo",
 		Columns: []string{
 			"credential_tag",
-			"staking_key",
+			"staking_key_id",
 			"amount",
 		},
-		Where: "staking_key IS NOT NULL",
+		Where: "staking_key_id IS NOT NULL",
 		Notes: "Per-batch live-stake SUM during API-mode backfill",
 	},
 	// The epoch engine sums an epoch's transaction fees by slot range at every
