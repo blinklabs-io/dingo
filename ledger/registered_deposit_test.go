@@ -17,6 +17,8 @@ package ledger
 import (
 	"bytes"
 	"context"
+	"io"
+	"log/slog"
 	"testing"
 
 	"github.com/blinklabs-io/dingo/database"
@@ -25,6 +27,8 @@ import (
 	gledger "github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
+	"github.com/blinklabs-io/gouroboros/ledger/shelley"
+	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
 	olocalstatequery "github.com/blinklabs-io/gouroboros/protocol/localstatequery"
 	mockledger "github.com/blinklabs-io/ouroboros-mock/ledger"
 	"github.com/stretchr/testify/require"
@@ -241,4 +245,146 @@ func TestInsertDrepIfAbsentFailsWithoutRecordedDeposit(t *testing.T) {
 	require.NoError(t, ls.ledgerDB().InsertDrepIfAbsent(
 		t.Context(), 0, present.Credential[:], 200, "", nil, true, nil,
 	))
+}
+
+// applyRegistrationsAsBoundaryBlock applies, as a block of the era before the
+// ledger's, a transaction that registers a stake credential and a DRep, with
+// the ledger holding currentPParams as the parameters of currentEra.
+func applyRegistrationsAsBoundaryBlock(
+	t *testing.T,
+	currentEra eras.EraDesc,
+	currentPParams lcommon.ProtocolParameters,
+) (*database.Database, error) {
+	t.Helper()
+	db := newTestDB(t)
+	ls := &LedgerState{
+		db:             db,
+		currentEpoch:   models.Epoch{EpochId: 100},
+		currentEra:     currentEra,
+		currentPParams: currentPParams,
+		config: LedgerStateConfig{
+			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		},
+	}
+	attachTestLiveSet(t, ls)
+	ls.epochCache = []models.Epoch{{
+		EpochId: 100, StartSlot: 0, LengthInSlots: 10_000,
+		EraId: currentEra.Id,
+	}}
+	ls.publishSnapshotsLocked()
+
+	tx := mockledger.NewTransactionBuilder()
+	tx.WithId(bytes.Repeat([]byte{0x54}, lcommon.Blake2b256Size))
+	tx.WithValid(true)
+	tx.WithCertificates(
+		&lcommon.StakeRegistrationCertificate{
+			CertType: uint(lcommon.CertificateTypeStakeRegistration),
+			StakeCredential: lcommon.Credential{
+				CredType:   lcommon.CredentialTypeAddrKeyHash,
+				Credential: lcommon.NewBlake2b224(repeatedBytes(28, 0x61)),
+			},
+		},
+		&lcommon.RegistrationDrepCertificate{
+			CertType: uint(lcommon.CertificateTypeRegistrationDrep),
+			DrepCredential: lcommon.Credential{
+				CredType:   lcommon.CredentialTypeAddrKeyHash,
+				Credential: lcommon.NewBlake2b224(repeatedBytes(28, 0x62)),
+			},
+			Amount: 1,
+		},
+	)
+	var txHash [32]byte
+	copy(txHash[:], tx.Hash().Bytes())
+	point := ocommon.Point{Slot: 100, Hash: repeatedBytes(32, 0x55)}
+	delta := NewLedgerDelta(point, eras.BabbageEraDesc.Id, point.Slot)
+	defer delta.Release()
+	delta.addTransaction(tx, 0)
+	delta.Offsets = &database.BlockIngestionResult{
+		TxOffsets:   map[[32]byte]database.CborOffset{txHash: {}},
+		UtxoOffsets: make(map[database.UtxoRef]database.CborOffset),
+	}
+	txn := db.Transaction(context.Background(), true)
+	defer txn.Release()
+	return db, txn.Do(func(txn *database.Txn) error {
+		return delta.apply(context.Background(), ls, txn)
+	})
+}
+
+// The block that opens an epoch can be of the era before the ledger's. Its
+// certificates are applied under the ledger's parameters, so their deposits
+// are the ledger era's, not an unknown one.
+func TestLedgerDeltaRecordsDepositUnderTheLedgerEraForABoundaryBlock(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	pparams := mockledger.NewMockConwayProtocolParams()
+	pparams.ProtocolVersion.Major = 9
+	pparams.KeyDeposit = 2_000_000
+	pparams.DRepDeposit = 500_000_000
+	pparams.DRepInactivityPeriod = 20
+	pparams.GovActionValidityPeriod = 20
+	db, err := applyRegistrationsAsBoundaryBlock(
+		t, eras.ConwayEraDesc, &pparams,
+	)
+	require.NoError(t, err)
+
+	history, err := seedDB(t, db).GetAccountRegistrationHistoryByCredential(
+		context.Background(), 0, repeatedBytes(28, 0x61), 1, 0, "desc", nil,
+	)
+	require.NoError(t, err)
+	require.Len(t, history, 1)
+	require.NotNil(t, history[0].Deposit)
+	require.Equal(t, uint64(2_000_000), *history[0].Deposit)
+	deposit, err := seedDB(t, db).GetDrepLastRegistrationDeposit(
+		context.Background(), 0, repeatedBytes(28, 0x62), nil,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, deposit)
+	require.Equal(t, uint64(500_000_000), *deposit)
+}
+
+// A registration certificate whose deposit cannot be computed under the
+// ledger's own era and parameters fails block application instead of recording
+// a registered entity with none.
+func TestLedgerDeltaFailsARegistrationWithoutADeposit(t *testing.T) {
+	t.Parallel()
+
+	// Shelley parameters under a Conway ledger era: not the era's own.
+	_, err := applyRegistrationsAsBoundaryBlock(
+		t, eras.ConwayEraDesc,
+		&shelley.ShelleyProtocolParameters{
+			ProtocolMajor: 9,
+			KeyDeposit:    2_000_000,
+		},
+	)
+	require.ErrorIs(t, err, ErrRegisteredDepositMissing)
+}
+
+// The epoch-boundary rollover reads the DRep state for the governance
+// snapshot and fails on a DRep with no recorded deposit rather than snapshot
+// a zero.
+func TestEpochBoundaryFailsOnADRepWithoutDeposit(t *testing.T) {
+	t.Parallel()
+
+	h := newBoundaryReplayHarness(t)
+	drepSeedRegistered(t, h.ls.db, drepRefundTestCredential(0xe6), nil, 50, true)
+	pparams := mockledger.NewMockConwayProtocolParams()
+	pparams.ProtocolVersion.Major = 10
+	h.ls.Lock()
+	h.ls.currentEra = eras.ConwayEraDesc
+	h.ls.currentPParams = &pparams
+	h.ls.Unlock()
+
+	txn := h.ls.db.Transaction(context.Background(), true)
+	err := txn.Do(func(txn *database.Txn) error {
+		_, err := h.ls.processEpochRolloverForTargetWithClassicPParamsContext(
+			context.Background(), txn, h.ls.currentEpoch, h.next, h.next,
+			h.ls.ledgerEpoch, h.ls.currentEra, h.ls.currentPParams,
+			false, false, nil,
+		)
+		return err
+	})
+	require.ErrorIs(t, err, ErrRegisteredDepositMissing)
+	require.ErrorContains(t, err, "read boundary DRep state")
 }

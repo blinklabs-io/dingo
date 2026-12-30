@@ -4026,18 +4026,22 @@ missing from the set is not recreated, as the deposit it paid is not
 recoverable: the vote fails with `ledger.ErrRegisteredDepositMissing`. The
 optional deposit in the `h`, `i`, `B` and `w` rows therefore stays absent only
 for rows loaded from a metadata store that predates deposit tracking
-(migration `v7` baselines, unknown `deposit_held`), for inactive baselines, and
-for a registration certificate whose deposit could not be computed because the
-era of the block differs from that of the protocol parameters in force, as at a
-hard-fork boundary block whose header advances the ledger past the block's own
-era. Reading such a registered entity fails with
+(migration `v7` baselines, unknown `deposit_held`) and for inactive baselines.
+Live block application computes a registration certificate's deposit under the
+era of the protocol parameters the ledger applies the block with, so the block
+that opens an epoch and is of the era before the ledger's is charged by the
+ledger's era, and a registration certificate that still has no deposit fails
+the block. Reading such a registered entity fails with
 `ledger.ErrRegisteredDepositMissing` instead of reporting zero: POOLREAP's
 retirement refund, the epoch-boundary DRep state, `GetDRepState`,
 `GetStakeDelegDeposits`, `GetPoolState`, `GetStakePoolState` and
 `LedgerView.DRepRegistration` return the error, and the database must be
-resynced. A stake account without a deposit still reaches validation as an
-unknown deposit that `LedgerView.StakeCredentialDeposit` reports as absent,
-which the legacy refund rule settles at the current `KeyDeposit`.
+resynced. The one remaining tolerance is validation of legacy data:
+`LedgerView.StakeCredentialDeposit` reports a stake account whose baseline or
+registration has no deposit as absent, and gouroboros settles a legacy stake
+deregistration for it at the current `KeyDeposit`. It reports no zero, and it
+exists because failing there would halt a node holding legacy NULL baselines
+instead of asking for a resync.
 
 `AccountLastWitnessSlots` takes, per credential, the greatest slot at or below
 a bound at which a stake-witnessing certificate or a reward withdrawal names
@@ -12754,9 +12758,10 @@ the caller as a nil `AccountRegistrationHistoryRow.Deposit` meaning the recorded
 deposit is *unknown* — distinct from a recorded zero. A registration records
 NULL when its deposit could not be computed at ingest: the certificate index is
 absent from the `certDeposits` map that `MetadataStore.SetTransaction` receives,
-which is how `ledger.calculateCertificateDeposit` and `internal/node.Backfill`'s
-`calculateCertDeposits` report an era with no `CertDepositFunc` or an
-`ErrIncompatibleProtocolParams` mismatch. This distinction is
+which is how `internal/node.Backfill`'s `calculateCertDeposits` reports an era
+with no `CertDepositFunc` or an `ErrIncompatibleProtocolParams` mismatch, and
+how `ledger.calculateCertificateDeposit` reports the former; live block
+application fails the block instead of recording a registration without one. This distinction is
 consensus-relevant: `LedgerView.StakeCredentialDeposit` returns the nil
 unchanged, and gouroboros' `UtxoValidateValueNotConservedUtxo` refunds a legacy
 stake deregistration at the current `KeyDeposit` only when the state reports

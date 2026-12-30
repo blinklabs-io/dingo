@@ -1531,6 +1531,7 @@ func NewSeededBoundaryEpochStateScenarioForTest(
 			// Certificates exist only from the Dijkstra era on.
 			h.ls.Lock()
 			h.ls.currentEra = eras.DijkstraEraDesc
+			h.ls.currentPParams = dijkstraRetentionPParams()
 			h.ls.publishSnapshotsLocked()
 			h.ls.Unlock()
 		},
