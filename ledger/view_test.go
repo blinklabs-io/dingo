@@ -6985,14 +6985,7 @@ func TestDRepRegistrationReportsNilForUnregisteredCredential(t *testing.T) {
 
 	lv, db := newStakeRefundTestView(t)
 	cred := drepRefundTestCredential(0xd4)
-	tag, err := models.CredentialTagFromUint(uint(cred.CredType))
-	require.NoError(t, err)
-	require.NoError(t, seedCreateDrep(t, db, context.Background(), nil, &models.Drep{
-		CredentialTag: tag,
-		Credential:    append([]byte(nil), cred.Credential[:]...),
-		AddedSlot:     100,
-		Active:        true,
-	}))
+	seedActiveDrepWithoutRegistration(t, db, cred, 100)
 
 	reg, err := lv.DRepRegistration(cred)
 	require.NoError(t, err)

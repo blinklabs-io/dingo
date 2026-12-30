@@ -150,12 +150,14 @@ func seedImportPool(
 	reg *models.PoolRegistration,
 ) error {
 	t.Helper()
+	deposit := uint64(reg.DepositAmount)
 	seedLedgerOf(t, db).stageLedgerChanges(nil, LedgerChanges{
 		Pools: []PoolChange{{
 			Slot: reg.AddedSlot,
 			State: PoolState{
-				Pool:   pool.PoolKeyHash,
-				Params: CleanPoolRegistration(reg),
+				Pool:        pool.PoolKeyHash,
+				Params:      CleanPoolRegistration(reg),
+				DepositHeld: &deposit,
 			},
 		}},
 	})
@@ -171,8 +173,13 @@ func seedCreateDrep(
 	drep *models.Drep,
 ) error {
 	t.Helper()
+	deposit := uint64(0)
 	seedLedgerOf(t, db).stageLedgerChanges(nil, LedgerChanges{
 		DReps: []DRepChange{{Slot: drep.AddedSlot, Drep: *drep}},
+		DRepDeposits: []DRepDepositChange{{
+			Slot: drep.AddedSlot, Tag: drep.CredentialTag,
+			Credential: drep.Credential, Deposit: &deposit,
+		}},
 	})
 	return nil
 }

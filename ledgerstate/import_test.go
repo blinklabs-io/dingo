@@ -2199,17 +2199,25 @@ func TestImportAccountsPreservesCredentialTag(t *testing.T) {
 				Deposit: &zeroDeposit,
 				Active:  true,
 			},
-			{
-				StakingKey: Credential{
-					Type: CredentialTypeKey,
-					Hash: bytes.Repeat([]byte{0xA6}, 28),
-				},
-				Reward: 4,
-				Active: true,
-			},
 		},
 		123,
 	))
+
+	// A registered account has a deposit, so the snapshot entry without one
+	// fails the import rather than write an unknown deposit.
+	require.ErrorContains(t, importAccounts(
+		context.Background(),
+		cfg,
+		[]ParsedAccount{{
+			StakingKey: Credential{
+				Type: CredentialTypeKey,
+				Hash: bytes.Repeat([]byte{0xA6}, 28),
+			},
+			Reward: 4,
+			Active: true,
+		}},
+		123,
+	), "no stake deposit")
 
 	keyAcct, err := ledgerDBFor(t, db).GetAccountByCredential(
 		context.Background(),
@@ -2267,15 +2275,6 @@ func TestImportAccountsPreservesCredentialTag(t *testing.T) {
 	require.NotNil(t, zeroRegistration.Deposit)
 	require.Zero(t, *zeroRegistration.Deposit)
 
-	unknownRegistration, err := ledgerDBFor(t, db).GetAccountImportRegistrationByCredential(
-		context.Background(),
-		0,
-		bytes.Repeat([]byte{0xA6}, 28),
-		nil,
-	)
-	require.NoError(t, err)
-	require.NotNil(t, unknownRegistration)
-	require.Nil(t, unknownRegistration.Deposit)
 }
 
 // TestImportPoolsPreservesRewardAccountCredentialTag verifies snapshot

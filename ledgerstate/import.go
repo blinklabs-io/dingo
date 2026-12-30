@@ -1587,6 +1587,11 @@ func importAccounts(
 		if acct.Deposit != nil {
 			deposit := types.Uint64(*acct.Deposit)
 			model.ImportDeposit = &deposit
+		} else if acct.Active {
+			return fmt.Errorf(
+				"importing account %x: snapshot entry has no stake deposit",
+				acct.StakingKey.Hash,
+			)
 		}
 
 		if err := store.ImportAccount(

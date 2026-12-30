@@ -822,10 +822,10 @@ func (b *poolBook) retiringAtEpoch(
 		if st == nil {
 			return ledgerStateUnserved(nodesettings.FamilyPoolsHistory)
 		}
-		var held uint64
-		if st.DepositHeld != nil {
-			held = *st.DepositHeld
+		if st.DepositHeld == nil {
+			return registeredDepositMissing("pool", pool)
 		}
+		held := *st.DepositHeld
 		out = append(out, models.PoolRetirementRefund{
 			PoolKeyHash:                bytes.Clone(pool),
 			RewardAccount:              reg.RewardAccount,
