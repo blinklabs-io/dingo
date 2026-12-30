@@ -439,6 +439,10 @@ func (b *Backfill) storedEpochPParams(
 	if err != nil {
 		return nil, false, fmt.Errorf("decoding stored pparams: %w", err)
 	}
+	pp, err = eras.RehydratePersistedPParams(b.nodeCfg, pp)
+	if err != nil {
+		return nil, false, fmt.Errorf("restoring stored pparams: %w", err)
+	}
 	return pp, true, nil
 }
 

@@ -16,18 +16,16 @@ package epochengine
 
 import (
 	"fmt"
-	"math/big"
 
 	"github.com/blinklabs-io/dingo/database/ledgerdb"
 	"github.com/blinklabs-io/dingo/ledger/eras"
-	"github.com/blinklabs-io/gouroboros/cbor"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 )
 
 // LoadPersistedProtocolParameters decodes the era-owned CBOR row and restores
-// Dijkstra's genesis-only stake thresholds, which are intentionally absent
-// from the on-chain protocol-parameter CBOR representation.
+// Dijkstra's genesis-only stake thresholds and an absent genesis V4 cost model.
+// Explicitly stored cost models always take precedence over genesis.
 func (e *Engine) LoadPersistedProtocolParameters(
 	epoch uint64,
 	era eras.EraDesc,
@@ -63,30 +61,7 @@ func (e *Engine) loadPersistedProtocolParametersWith(
 			pparams,
 		)
 	}
-	if e.config.CardanoNodeConfig != nil {
-		genesis := e.config.CardanoNodeConfig.DijkstraGenesis()
-		if genesis != nil {
-			if dijkstraPParams.CommitteeStakeCoverage == nil {
-				dijkstraPParams.CommitteeStakeCoverage = cloneGenesisRat(
-					genesis.CommitteeStakeCoverage,
-				)
-			}
-			if dijkstraPParams.QuorumStakeThreshold == nil {
-				dijkstraPParams.QuorumStakeThreshold = cloneGenesisRat(
-					genesis.QuorumStakeThreshold,
-				)
-			}
-		}
-	}
-	if err := dijkstraPParams.ValidateLeiosCommitteeParameters(); err != nil {
-		return nil, fmt.Errorf("validate persisted Dijkstra pparams: %w", err)
-	}
-	return dijkstraPParams, nil
-}
-
-func cloneGenesisRat(value *lcommon.GenesisRat) *cbor.Rat {
-	if value == nil || value.Rat == nil {
-		return nil
-	}
-	return &cbor.Rat{Rat: new(big.Rat).Set(value.Rat)}
+	return eras.RehydratePersistedPParams(
+		e.config.CardanoNodeConfig, dijkstraPParams,
+	)
 }
