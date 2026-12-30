@@ -766,14 +766,11 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 	}
 
 	var (
-		// Per-tx CBOR is captured as raw bytes so block construction
-		// is era-agnostic at the slice level. Initialize as non-nil
-		// empty so encoding emits 0x80 (empty array), not 0xF6 (null);
-		// the Cardano CDDL requires arrays here.
+		// An empty Dijkstra transaction array must encode as 0x80, not null.
 		transactions           = []cbor.RawMessage{}
-		transactionBodies      = []cbor.RawMessage{}
-		transactionWitnessSets = []cbor.RawMessage{}
-		transactionMetadataSet = make(map[uint]cbor.RawMessage)
+		transactionBodies      []cbor.RawMessage
+		transactionWitnessSets []cbor.RawMessage
+		transactionMetadataSet map[uint]cbor.RawMessage
 		invalidTransactions    = []uint{}
 		blockSize              uint64
 		encodedBodySize        segmentedBodySize
@@ -789,6 +786,13 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 		maxBlockSize     = limits.maxBlockSize
 		maxExUnits       = limits.maxExUnits
 	)
+	if limits.era != eraDijkstra {
+		// Earlier eras encode body, witness, and metadata components
+		// separately, including empty arrays and maps.
+		transactionBodies = []cbor.RawMessage{}
+		transactionWitnessSets = []cbor.RawMessage{}
+		transactionMetadataSet = make(map[uint]cbor.RawMessage)
+	}
 
 	b.logger.Debug(
 		"protocol parameter limits",
@@ -930,7 +934,7 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 					"transaction selection stopped at the slot deadline",
 					"component", "forging",
 					"slot", slot,
-					"selected_tx_count", len(transactionBodies),
+					"selected_tx_count", len(transactions),
 					"mempool_tx_count", len(mempoolTxs),
 				)
 				break
@@ -1129,7 +1133,6 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 				continue
 			}
 
-			// Handle metadata encoding before adding transaction.
 			var metadataCbor cbor.RawMessage
 			if aux := fullTx.AuxiliaryData(); aux != nil {
 				ac := aux.Cbor()
@@ -1190,19 +1193,19 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 					break
 				}
 				encodedBodySize = candidateSize
+				if limits.era.hasInvalidTxs() && !fullTx.IsValid() {
+					invalidTransactions = append(invalidTransactions, uint(len(transactions)))
+				}
+				transactionBodies = append(transactionBodies, bodyBytes)
+				transactionWitnessSets = append(
+					transactionWitnessSets,
+					witnessBytes,
+				)
+				if metadataCbor != nil {
+					transactionMetadataSet[uint(len(transactions))] = metadataCbor
+				}
 			}
-			if limits.era != eraDijkstra && limits.era.hasInvalidTxs() && !fullTx.IsValid() {
-				invalidTransactions = append(invalidTransactions, uint(len(transactionBodies)))
-			}
-			transactionBodies = append(transactionBodies, bodyBytes)
-			transactionWitnessSets = append(
-				transactionWitnessSets,
-				witnessBytes,
-			)
 			transactions = append(transactions, blockTxCbor)
-			if metadataCbor != nil {
-				transactionMetadataSet[uint(len(transactionBodies))-1] = metadataCbor
-			}
 			blockSize += txSize
 			// Safe to assign: overflow was already checked
 			// via SafeAddExUnits when computing
@@ -1226,7 +1229,7 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 				"component", "forging",
 				"tx_size", txSize,
 				"block_size", blockSize,
-				"tx_count", len(transactionBodies),
+				"tx_count", len(transactions),
 				"total_memory", totalExUnits.Memory,
 				"total_steps", totalExUnits.Steps,
 			)
@@ -1350,23 +1353,23 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 		)
 	}
 
-	// Encode the transaction metadata set (always non-nil, initialized above).
 	endAssembly := beginForgePhase(ctx, "block.forge.assemble")
 	defer endAssembly()
-	metadataCbor, err := cbor.Encode(transactionMetadataSet)
-	if err != nil {
-		return nil, nil, fmt.Errorf(
-			"failed to encode transaction metadata set: %w",
-			err,
-		)
-	}
 	var metadataSet lcommon.TransactionMetadataSet
-	err = metadataSet.UnmarshalCBOR(metadataCbor)
-	if err != nil {
-		return nil, nil, fmt.Errorf(
-			"failed to unmarshal transaction metadata set: %w",
-			err,
-		)
+	if limits.era != eraDijkstra {
+		metadataCbor, err := cbor.Encode(transactionMetadataSet)
+		if err != nil {
+			return nil, nil, fmt.Errorf(
+				"failed to encode transaction metadata set: %w",
+				err,
+			)
+		}
+		if err := metadataSet.UnmarshalCBOR(metadataCbor); err != nil {
+			return nil, nil, fmt.Errorf(
+				"failed to unmarshal transaction metadata set: %w",
+				err,
+			)
+		}
 	}
 
 	// Compute the era-specific block body hash. Shelley through Conway hash
@@ -1716,7 +1719,7 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 			"component", "forging",
 			"era", limits.era,
 			"proto_major", limits.protoMajor,
-			"tx_count", len(transactionBodies),
+			"tx_count", len(transactions),
 			"block_cbor_len", len(blockCbor),
 			"error", err,
 			"diagnostics", forgedBlockDiagnostics(blockCbor),
@@ -1736,7 +1739,7 @@ func (b *DefaultBlockBuilder) buildBlock(ctx context.Context,
 		"block_number", ledgerBlock.BlockNumber(),
 		"prev_hash", ledgerBlock.PrevHash(),
 		"block_size", blockSize,
-		"tx_count", len(transactionBodies),
+		"tx_count", len(transactions),
 		"total_memory", totalExUnits.Memory,
 		"total_steps", totalExUnits.Steps,
 	)

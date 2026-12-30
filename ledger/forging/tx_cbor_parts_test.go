@@ -103,3 +103,35 @@ func TestDijkstraBlockTransactionCborPreservesComponents(t *testing.T) {
 		})
 	}
 }
+
+func TestDijkstraBlockTransactionCborRejectsInvalidValidity(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name, input, wantError string
+	}{
+		{"false", "84a0a0f4f6", "is_valid=false"},
+		{"null", "84a0a0f6f6", "is_valid=false"},
+		{"integer", "84a0a000f6", "decode Dijkstra is_valid"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			input, err := hex.DecodeString(test.input)
+			require.NoError(t, err)
+			_, err = dijkstraBlockTransactionCbor(input)
+			require.ErrorContains(t, err, test.wantError)
+		})
+	}
+}
+
+func TestDijkstraBlockTransactionPartsCanonicalTrueAllocations(t *testing.T) {
+	parts := [4]txCBORView{
+		{0xa0}, {0xa0}, {0xf5}, {0xf6},
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		out, err := dijkstraBlockTransactionParts(parts, 4)
+		if err != nil || len(out) != 5 {
+			t.Fatal("canonical true transaction was not assembled")
+		}
+	})
+	require.Equal(t, float64(1), allocs)
+}

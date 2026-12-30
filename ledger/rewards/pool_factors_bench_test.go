@@ -20,6 +20,38 @@ import (
 )
 
 var poolFactorBenchmarkSink *big.Int
+var apportionBenchmarkSink []uint64
+
+func apportionBenchmarkRewards() []uint64 {
+	const pools = 3000
+	baseRewards := make([]uint64, pools)
+	for i := range baseRewards {
+		baseRewards[i] = 1_000_000_000 + uint64(i)*13_371
+	}
+	return baseRewards
+}
+
+func TestApportionFullPotAllocationBound(t *testing.T) {
+	baseRewards := apportionBenchmarkRewards()
+	allocs := testing.AllocsPerRun(10, func() {
+		apportionBenchmarkSink = ApportionFullPot(
+			baseRewards, 45_000_000_000_000_000,
+		)
+	})
+	if allocs > 6000 {
+		t.Fatalf("apportionment allocated %.0f times for 3000 pools", allocs)
+	}
+}
+
+func BenchmarkApportionFullPot3000(b *testing.B) {
+	baseRewards := apportionBenchmarkRewards()
+	b.ReportAllocs()
+	for b.Loop() {
+		apportionBenchmarkSink = ApportionFullPot(
+			baseRewards, 45_000_000_000_000_000,
+		)
+	}
+}
 
 func BenchmarkOptimalPoolRewardAcrossPools(b *testing.B) {
 	const pools = 1000
