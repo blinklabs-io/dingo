@@ -1066,12 +1066,13 @@ func (s *Store) DeleteRewardAccountOutputBatchForEpoch(
 						rewardType:    rewardType,
 					},
 				)
+				// The key bound alone also matches every earlier epoch.
 				result, err = db.ExecContext(
 					ctx,
 					s.dialect.Rebind(
-						"DELETE FROM "+table+" WHERE "+clause,
+						"DELETE FROM "+table+" WHERE epoch = ? AND "+clause,
 					),
-					clauseArgs...,
+					append([]any{sqlEpoch}, clauseArgs...)...,
 				)
 			}
 			if err != nil {
