@@ -190,9 +190,11 @@ func (ls *LedgerState) queryShelleyPoolState(
 		}
 		id := ledger.PoolId(params.Operator)
 		pstate[id] = params
-		if deposit, ok := held[string(reg.PoolKeyHash)]; ok {
-			deposits[id] = deposit
+		deposit, ok := held[string(reg.PoolKeyHash)]
+		if !ok {
+			return nil, registeredDepositMissing("pool", reg.PoolKeyHash)
 		}
+		deposits[id] = deposit
 		if epochNo, ok := retiringEpoch[string(reg.PoolKeyHash)]; ok {
 			retiring[id] = epochNo
 		}
