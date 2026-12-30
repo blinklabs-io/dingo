@@ -356,8 +356,8 @@ func (m *Manager) snapshotLeiosKeys(
 		return nil, fmt.Errorf("load epochs for Leios key age: %w", err)
 	}
 	for _, registration := range registrations {
-		if len(registration.LeiosKeyPublic) == 0 ||
-			len(registration.LeiosKeyPossessionProof) == 0 {
+		// A key imported from a snapshot has no proof; see GetLeiosKeys.
+		if len(registration.LeiosKeyPublic) == 0 {
 			continue
 		}
 		registrationEpoch, ageKnown := uint64(0), false

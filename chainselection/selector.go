@@ -3969,7 +3969,11 @@ func (cs *ChainSelector) bestKnownBlockNumber() uint64 {
 		peerTip     *PeerChainTip
 		blockNumber uint64
 	}
-	frontiers := make([]frontier, 0, len(cs.peerTips))
+	var frontierBuffer [64]frontier
+	frontiers := frontierBuffer[:0]
+	if len(cs.peerTips) > len(frontierBuffer) {
+		frontiers = make([]frontier, 0, len(cs.peerTips))
+	}
 	for connId, pt := range cs.peerTips {
 		if cs.advertisedTipStaleLocked(pt) {
 			continue
