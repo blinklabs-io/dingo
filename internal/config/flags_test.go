@@ -153,6 +153,7 @@ func TestRegisterFlags_CoversAllExportedConfigFields(t *testing.T) {
 		"Midnight.CouncilAddress":              {},
 		"Midnight.CouncilPolicyID":             {},
 		"Midnight.PermissionedCandidatePolicy": {},
+		"PluginStore.Trust.Identities":         {},
 	}
 	for _, spec := range flagSpecs {
 		if prev, ok := specFields[spec.field]; ok {

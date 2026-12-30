@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"math"
 	"math/big"
 	"net"
@@ -416,11 +417,6 @@ func New(cfg Config) (*Node, error) {
 	// comment.
 	destinationRegistry := lifecycle.NewDestinationRegistry()
 	lifecycle.RegisterBuiltinDestinations(destinationRegistry)
-	if backupSelection, ok := cfg.pluginSelections[plugin.CapabilityStorageBackup]; ok {
-		if err := lifecycle.RegisterExternalDestination(pluginHost, backupSelection.Provider); err != nil {
-			return nil, fmt.Errorf("register backup destination: %w", err)
-		}
-	}
 	n := &Node{
 		config:              cfg,
 		pluginHost:          pluginHost,
@@ -429,6 +425,37 @@ func New(cfg Config) (*Node, error) {
 		remoteLifecycle: remoteLifecycle{
 			requests: make(chan ShutdownRequest, 1),
 		},
+	}
+	// Deriving the magic from a network name rebuilds the plugin selections
+	// from the raw configuration, so it runs before they are resolved.
+	if err := n.configPopulateNetworkMagic(); err != nil {
+		return nil, fmt.Errorf("invalid configuration: %w", err)
+	}
+	var storeConfig internalconfig.PluginStoreConfig
+	if n.config.cfg != nil {
+		storeConfig = n.config.cfg.PluginStore
+	}
+	// Every selection is checked against the plugin lock before anything
+	// starts, so an executable that does not match its pinned digest is
+	// refused whichever capability it serves.
+	resolvedSelections := maps.Clone(n.config.pluginSelections)
+	for capability, selection := range n.config.pluginSelections {
+		resolved, err := internalplugins.ResolveInstalled(
+			storeConfig, selection, n.config.logger,
+		)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"resolve %s plugin: %w", capability.Name(), err,
+			)
+		}
+		resolvedSelections[capability] = resolved
+	}
+	n.config.pluginSelections = resolvedSelections
+	cfg = n.config
+	if backupSelection, ok := cfg.pluginSelections[plugin.CapabilityStorageBackup]; ok {
+		if err := lifecycle.RegisterExternalDestination(pluginHost, backupSelection.Provider); err != nil {
+			return nil, fmt.Errorf("register backup destination: %w", err)
+		}
 	}
 	// A started external plugin that exits or stops answering ends the node
 	// through the same fatal path as any other component failure, so Run

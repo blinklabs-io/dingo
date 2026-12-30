@@ -622,6 +622,19 @@ providers in reverse start order. The process is launched through one command
 seam so a sandbox can wrap it. Protocol details are in the
 [plugin development reference](database/plugin/PLUGIN_DEVELOPMENT.md#out-of-process-providers).
 
+External plugins are distributed as signed OCI artifacts and managed by
+`dingo plugin`, which is the only writer of the plugin directory and
+`plugins.lock` (package `plugin/pluginstore`). An install accepts a release
+only when a Sigstore bundle stored beside its index digest was signed by an
+identity in the trust policy, which defaults to Blink Labs' release workflow.
+`plugins.lock` is the node's authority for what may run: it pins each plugin
+to the index digest, the hashes of the installed files and the granted
+permissions, and a node resolves an external provider's command only from a
+lock entry whose files on disk still match, refusing to start otherwise. The
+granted permissions are passed to the plugin as its operator narrowing. A
+`file://` provider bypasses all of this and works only under an explicit
+development setting.
+
 ### Live database lifecycle
 
 Snapshot, restore and truncate operations cross component lifetimes.

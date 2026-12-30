@@ -242,6 +242,13 @@ timeouts, and the plugin's own `settings`, `settingsFiles`, `settingsEnv` and
 inherited. Plugin authors serve with `sdk/plugin.Serve(manifest, impls...)`
 from a module that imports only the SDK.
 
+An operator does not set `command` for a plugin installed with `dingo plugin
+install`: the node takes the executable and the granted `permissions` from
+`plugins.lock` after checking the files on disk against it, and refuses a
+selection that also sets either key. `provider: file:///abs/path/dingo-plugin-<name>`
+runs a local build during development and needs `pluginStore.allowDev`. See
+[plugin distribution](../../docs/plugins.md).
+
 Launch builds the process through a `plugin.CommandFunc` (`WithCommand`), the
 one place that owns the command line and environment. The host creates a
 private runtime directory and a random one-time token, starts the process and
