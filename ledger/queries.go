@@ -2711,20 +2711,6 @@ func (ls *LedgerState) queryShelleyDRepState(
 	at QueryPoint,
 	txn ledgerdb.Txn,
 ) (any, error) {
-	return ls.drepState(ctx, creds, at, txn, true)
-}
-
-// drepState is queryShelleyDRepState. requireDeposit false reports 0 for a
-// DRep with no recorded deposit instead of failing: the epoch boundary
-// captures the DRep state for the governance snapshot, and failing it would
-// halt epoch rollover over a field ratification never reads.
-func (ls *LedgerState) drepState(
-	ctx context.Context,
-	creds []lcommon.Credential,
-	at QueryPoint,
-	txn ledgerdb.Txn,
-	requireDeposit bool,
-) (any, error) {
 	if at.pinned() {
 		return ls.queryShelleyDRepStateAt(ctx, creds, at.Slot, txn)
 	}
@@ -2785,9 +2771,7 @@ func (ls *LedgerState) drepState(
 		// DRepState.drepDeposit and `query drep-state` serialises that
 		// stored field; nothing on the reference query path consults
 		// ppDRepDeposit.
-		deposit, err := ls.drepRecordedDeposit(
-			ctx, drep, allDeposits, txn, requireDeposit,
-		)
+		deposit, err := ls.drepRecordedDeposit(ctx, drep, allDeposits, txn)
 		if err != nil {
 			return nil, err
 		}
@@ -2936,18 +2920,20 @@ func (ls *LedgerState) queryShelleyDRepStateAt(
 // unknown amount, and cardano-ledger's DRepState carries a non-optional
 // deposit, so a registered DRep without one is a state the reference cannot
 // hold. The read fails with ErrRegisteredDepositMissing rather than report
-// zero, which claims the DRep paid nothing, unless requireDeposit is false.
+// zero, which claims the DRep paid nothing. The epoch boundary reads the DRep
+// state through this too: a DRep without a deposit there is corrupt or legacy
+// state, and the boundary fails rather than snapshot a deposit that was never
+// recorded.
 func (ls *LedgerState) drepRecordedDeposit(ctx context.Context, drep *models.Drep,
 	deposits map[string]uint64,
 	txn ledgerdb.Txn,
-	requireDeposit bool,
 ) (uint64, error) {
 	if deposits != nil {
 		deposit, ok := deposits[models.DrepDepositKey(
 			drep.CredentialTag,
 			drep.Credential,
 		)]
-		if !ok && requireDeposit {
+		if !ok {
 			return 0, registeredDepositMissing("drep", drep.Credential)
 		}
 		return deposit, nil
@@ -2962,10 +2948,7 @@ func (ls *LedgerState) drepRecordedDeposit(ctx context.Context, drep *models.Dre
 		return 0, err
 	}
 	if recorded == nil {
-		if requireDeposit {
-			return 0, registeredDepositMissing("drep", drep.Credential)
-		}
-		return 0, nil
+		return 0, registeredDepositMissing("drep", drep.Credential)
 	}
 	return *recorded, nil
 }

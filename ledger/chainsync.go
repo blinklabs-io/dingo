@@ -10531,8 +10531,8 @@ func (ls *LedgerState) processEpochRolloverForTargetWithOptions(
 			}
 			if (!validationOnly || replay != nil) &&
 				currentEra.Id >= eras.ConwayEraDesc.Id {
-				reply, err := ls.drepState(
-					ctx, nil, QueryPoint{}, txn, false,
+				reply, err := ls.queryShelleyDRepState(
+					ctx, nil, QueryPoint{}, txn,
 				)
 				if err == nil {
 					pulserDReps, err = drepStateFromReply(reply)

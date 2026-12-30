@@ -485,15 +485,10 @@ func (s stagingLedgerDB) InsertDrepIfAbsent(
 	if d != nil {
 		return nil
 	}
-	s.ls.stageDrep(txn, slot, models.Drep{ //nolint:contextcheck // the set applies after commit, under the ledger lifecycle context
-		CredentialTag: credentialTag,
-		Credential:    bytes.Clone(cred),
-		AnchorURL:     url,
-		AnchorHash:    hash,
-		AddedSlot:     slot,
-		Active:        active,
-	})
-	return nil
+	// The set cannot recreate a DRep the way the metadata store's vote repair
+	// does: the deposit it paid is not recoverable, and a registered DRep
+	// without one is incomplete state.
+	return registeredDepositMissing("drep", cred)
 }
 
 func (s stagingLedgerDB) ResetDormantDRepEpochs(

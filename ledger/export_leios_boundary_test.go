@@ -19,7 +19,6 @@ import (
 
 	"github.com/blinklabs-io/dingo/database"
 	"github.com/blinklabs-io/dingo/database/models"
-	"github.com/blinklabs-io/dingo/ledger/eras"
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	ocommon "github.com/blinklabs-io/gouroboros/protocol/common"
@@ -200,9 +199,7 @@ func (h *boundaryReplayHarness) certifiedBoundaryStake(
 			}] = database.CborOffset{}
 		}
 		point := ocommon.NewPoint(slot, bytes.Repeat([]byte{seed}, 32))
-		// The harness publishes Shelley parameters, under which only a
-		// Shelley delta computes the deposit a pool registration records.
-		delta := NewLedgerDelta(point, eras.ShelleyEraDesc.Id, uint64(seed))
+		delta := NewLedgerDelta(point, uint(conway.EraIdConway), uint64(seed))
 		defer delta.Release()
 		delta.addTransaction(tx, 0)
 		delta.Offsets = &database.BlockIngestionResult{

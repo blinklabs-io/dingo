@@ -6976,26 +6976,25 @@ func TestDRepRegistrationsReportRecordedDeposits(t *testing.T) {
 	require.Equal(t, uint64(drepRefundTestRecordedDeposit), *regs[0].Deposit)
 }
 
-// TestDRepRegistrationReportsNilForUnregisteredCredential pins the absence
-// case the batched map leaves out entirely: a DRep row with no
-// registration_drep history reports no deposit rather than an error, through
-// both views.
-func TestDRepRegistrationReportsNilForUnregisteredCredential(t *testing.T) {
+// TestDRepRegistrationFailsWithoutRecordedDeposit pins that a registered DRep
+// with no recorded deposit is incomplete state, not a registration with an
+// absent deposit: both views fail with ErrRegisteredDepositMissing, as a
+// storage fault, instead of handing validation a nil or substituted refund.
+func TestDRepRegistrationFailsWithoutRecordedDeposit(t *testing.T) {
 	t.Parallel()
 
-	lv, db := newStakeRefundTestView(t)
+	lv, db := newDrepFallbackTestView(t)
 	cred := drepRefundTestCredential(0xd4)
 	seedActiveDrepWithoutRegistration(t, db, cred, 100)
 
 	reg, err := lv.DRepRegistration(cred)
-	require.NoError(t, err)
-	require.NotNil(t, reg)
-	require.Nil(t, reg.Deposit)
+	require.ErrorIs(t, err, ErrRegisteredDepositMissing)
+	require.Nil(t, reg)
+	require.ErrorIs(t, lv.StorageErr(), ErrRegisteredDepositMissing)
 
 	regs, err := lv.DRepRegistrations()
-	require.NoError(t, err)
-	require.Len(t, regs, 1)
-	require.Nil(t, regs[0].Deposit)
+	require.ErrorIs(t, err, ErrRegisteredDepositMissing)
+	require.Nil(t, regs)
 }
 
 func TestDRepRegistrationRecordsMalformedStoredAnchor(t *testing.T) {
@@ -7020,18 +7019,8 @@ func TestDRepRegistrationRecordsMalformedStoredAnchor(t *testing.T) {
 	require.ErrorIs(t, storageFaultOrErr(lv, err), ErrLedgerViewStorageFault)
 }
 
-// inconsistentDepositSubstring is the message
-// conway.DRepDepositStateInconsistentError renders when a registration
-// reports no recorded deposit. Matched on the message rather than on a rule
-// index, which moves whenever gouroboros inserts or reorders a rule.
-const inconsistentDepositSubstring = "registered DRep credential has no recorded deposit"
-
 // newDrepFallbackTestView returns a *LedgerView whose published consensus
-// snapshot is Conway with drepRefundTestPparams, so the unknown-deposit
-// fallback resolves through the same era certificate-deposit function the
-// certificate write path uses. newStakeRefundTestView leaves the snapshot
-// unpublished and the era Shelley, which is the "current era charges no DRep
-// deposit" case rather than this one.
+// snapshot is Conway with drepRefundTestPparams.
 func newDrepFallbackTestView(
 	t *testing.T,
 ) (*LedgerView, *database.Database) {
@@ -7043,12 +7032,9 @@ func newDrepFallbackTestView(
 	return &LedgerView{ls: ls}, db
 }
 
-// seedActiveDrepWithoutRegistration reproduces the state the vote-replay
-// recovery path leaves behind. ledger/governance/processing.go calls
-// InsertDrepIfAbsent when a valid DRep vote proves the credential exists
-// on-chain but the metadata row was lost during recovery or bootstrap; that
-// writes an active drep row and no registration_drep row at all, so the
-// credential is registered with no recorded deposit.
+// seedActiveDrepWithoutRegistration stages an active DRep the set holds with
+// no recorded deposit, the state a database written before deposits were
+// tracked for every DRep loads.
 func seedActiveDrepWithoutRegistration(
 	t *testing.T,
 	db *database.Database,
@@ -7056,72 +7042,16 @@ func seedActiveDrepWithoutRegistration(
 	slot uint64,
 ) {
 	t.Helper()
+	drepSeedRegistered(t, db, cred, nil, slot, true)
 	tag, err := models.CredentialTagFromUint(uint(cred.CredType))
 	require.NoError(t, err)
-	require.NoError(t, seedDB(t, db).InsertDrepIfAbsent(context.Background(),
-		tag,
-		cred.Credential[:],
-		slot,
-		"",
-		nil,
-		true,
-		nil,
-	))
-	// The recovery path really does leave no registration row behind; if it
-	// ever starts writing one this test is measuring the wrong thing.
 	recorded, err := seedDB(t, db).GetDrepLastRegistrationDeposit(context.Background(),
 		tag,
 		cred.Credential[:],
 		nil,
 	)
 	require.NoError(t, err)
-	require.Nil(
-		t,
-		recorded,
-		"the recovery path must leave no recorded deposit for this test to exercise the fallback",
-	)
-}
-
-// TestDrepDeregistrationFallsBackToCurrentDepositWhenUnrecorded is the
-// regression test. An active DRep with no registration_drep row reported
-// Deposit == nil, and gouroboros fails closed on that
-// (DRepDepositStateInconsistentError), so the deregistration was rejected and
-// a node reaching that block stopped making progress. The refund is now
-// judged against the DRep deposit the current protocol parameters charge,
-// which is what the certificate write path would have recorded.
-func TestDrepDeregistrationFallsBackToCurrentDepositWhenUnrecorded(
-	t *testing.T,
-) {
-	t.Parallel()
-
-	lv, db := newDrepFallbackTestView(t)
-	cred := drepRefundTestCredential(0xe1)
-	seedActiveDrepWithoutRegistration(t, db, cred, 100)
-
-	pp := drepRefundTestPparams()
-	tx := drepDeregistrationTx(cred, drepRefundTestPparamDeposit)
-	// The rule is invoked directly so a nil error means the refund
-	// comparison actually ran and matched, rather than that the substring
-	// was absent because an unrelated rule failed first.
-	require.NoError(
-		t,
-		conway.UtxoValidateCertificateDeposits(tx, 200, lv, pp),
-	)
-	if err := eras.ValidateTxConway(tx, 200, lv, pp); err != nil {
-		require.NotContains(t, err.Error(), inconsistentDepositSubstring)
-		require.NotContains(t, err.Error(), incorrectRefundSubstring)
-	}
-
-	// Supporting evidence for why the acceptance holds.
-	reg, err := lv.DRepRegistration(cred)
-	require.NoError(t, err)
-	require.NotNil(t, reg)
-	require.NotNil(
-		t,
-		reg.Deposit,
-		"an unrecorded deposit must be reported as the current parameter, not as absence",
-	)
-	require.Equal(t, uint64(drepRefundTestPparamDeposit), *reg.Deposit)
+	require.Nil(t, recorded, "the DRep must have no recorded deposit")
 }
 
 // TestDrepDeregistrationKeepsRecordedZeroAuthoritative pins the distinction
@@ -7162,159 +7092,6 @@ func TestDrepDeregistrationKeepsRecordedZeroAuthoritative(t *testing.T) {
 			pp,
 		),
 		incorrectRefundSubstring,
-	)
-}
-
-// TestDrepRegistrationsFallBackForUnrecordedDeposit covers the plural view,
-// which builds its deposits from a batched map lookup and so has its own
-// absence path.
-func TestDrepRegistrationsFallBackForUnrecordedDeposit(t *testing.T) {
-	t.Parallel()
-
-	lv, db := newDrepFallbackTestView(t)
-	unrecorded := drepRefundTestCredential(0xe5)
-	recorded := drepRefundTestCredential(0xe6)
-	seedActiveDrepWithoutRegistration(t, db, unrecorded, 100)
-	seedImportedDrep(t, db, recorded, drepRefundTestRecordedDeposit, 101, true)
-
-	registrations, err := lv.DRepRegistrations()
-	require.NoError(t, err)
-	byCredential := map[string]*uint64{}
-	for _, reg := range registrations {
-		byCredential[string(reg.Credential.Credential[:])] = reg.Deposit
-	}
-
-	got := byCredential[string(unrecorded.Credential[:])]
-	require.NotNil(t, got, "the plural view must not report absence either")
-	require.Equal(t, uint64(drepRefundTestPparamDeposit), *got)
-
-	got = byCredential[string(recorded.Credential[:])]
-	require.NotNil(t, got)
-	require.Equal(t, uint64(drepRefundTestRecordedDeposit), *got)
-}
-
-// TestDrepRegistrationReportsAbsenceInAPreConwayEra keeps the fallback from
-// inventing a refund where the current era charges no DRep deposit.
-//
-// The era has to be published for this to mean anything. CertDepositShelley
-// through CertDepositBabbage have no *RegistrationDrepCertificate case and
-// fall through to "default: return 0, nil", so before the drepDepositParams
-// guard this reported a non-nil zero and gouroboros accepted a zero refund
-// instead of failing closed.
-func TestDrepRegistrationReportsAbsenceInAPreConwayEra(t *testing.T) {
-	t.Parallel()
-
-	ls, db := newRewardCalculationTestLedger(t)
-	ls.currentEra = eras.BabbageEraDesc
-	ls.currentPParams = &babbage.BabbageProtocolParameters{
-		KeyDeposit: 2_000_000,
-		MaxTxSize:  16_384,
-	}
-	ls.publishSnapshotsLocked()
-	lv := &LedgerView{ls: ls}
-	// The era's own deposit function really does answer zero-without-error
-	// for a DRep registration, which is what makes the guard load-bearing
-	// rather than defensive.
-	deposit, err := eras.BabbageEraDesc.CertDepositFunc(
-		&lcommon.RegistrationDrepCertificate{},
-		ls.currentPParams,
-	)
-	require.NoError(t, err)
-	require.Equal(t, uint64(0), deposit)
-
-	cred := drepRefundTestCredential(0xe7)
-	seedActiveDrepWithoutRegistration(t, db, cred, 100)
-
-	reg, err := lv.DRepRegistration(cred)
-	require.NoError(t, err)
-	require.NotNil(t, reg)
-	require.Nil(
-		t,
-		reg.Deposit,
-		"a pre-Conway era has no DRep deposit to fall back to; absence must be reported",
-	)
-
-	registrations, err := lv.DRepRegistrations()
-	require.NoError(t, err)
-	require.Len(t, registrations, 1)
-	require.Nil(
-		t,
-		registrations[0].Deposit,
-		"the plural view must report absence in a pre-Conway era too",
-	)
-
-	require.ErrorContains(
-		t,
-		conway.UtxoValidateCertificateDeposits(
-			drepDeregistrationTx(cred, drepRefundTestPparamDeposit),
-			200,
-			lv,
-			drepRefundTestPparams(),
-		),
-		inconsistentDepositSubstring,
-	)
-}
-
-// TestDrepRegistrationReportsAbsenceForTypedNilParams covers the other way the
-// capability assertion can be satisfied without a usable deposit behind it.
-//
-// A typed-nil *DijkstraProtocolParameters implements drepDepositParams, so the
-// call-site guard admits it; CertDepositDijkstra then asserted the type
-// successfully and dereferenced nil, panicking inside DRep view construction.
-// It now reports ErrIncompatibleProtocolParams, which currentDRepDeposit turns
-// into absence, so gouroboros fails closed as it does for every other
-// no-deposit-available case.
-//
-// The two guards are complementary and both are asserted here: the era helper
-// is what stops the panic, and the call-site capability check is what keeps a
-// pre-Conway era from reaching it at all.
-func TestDrepRegistrationReportsAbsenceForTypedNilParams(t *testing.T) {
-	t.Parallel()
-
-	ls, db := newRewardCalculationTestLedger(t)
-	ls.currentEra = eras.DijkstraEraDesc
-	ls.currentPParams = (*dijkstra.DijkstraProtocolParameters)(nil)
-	ls.publishSnapshotsLocked()
-	lv := &LedgerView{ls: ls}
-
-	// The typed nil really does satisfy the capability the call-site guard
-	// tests, so this case reaches the era helper rather than stopping early.
-	_, implements := ls.currentPParams.(drepDepositParams)
-	require.True(
-		t,
-		implements,
-		"a typed-nil pointer must still satisfy drepDepositParams for this test to exercise the era helper",
-	)
-
-	cred := drepRefundTestCredential(0xe9)
-	seedActiveDrepWithoutRegistration(t, db, cred, 100)
-
-	require.NotPanics(t, func() {
-		reg, err := lv.DRepRegistration(cred)
-		require.NoError(t, err)
-		require.NotNil(t, reg)
-		require.Nil(
-			t,
-			reg.Deposit,
-			"unusable parameters must report absence, not a fabricated deposit",
-		)
-	})
-	require.NotPanics(t, func() {
-		registrations, err := lv.DRepRegistrations()
-		require.NoError(t, err)
-		require.Len(t, registrations, 1)
-		require.Nil(t, registrations[0].Deposit)
-	})
-
-	require.ErrorContains(
-		t,
-		conway.UtxoValidateCertificateDeposits(
-			drepDeregistrationTx(cred, drepRefundTestPparamDeposit),
-			200,
-			lv,
-			drepRefundTestPparams(),
-		),
-		inconsistentDepositSubstring,
 	)
 }
 

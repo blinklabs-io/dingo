@@ -26,6 +26,7 @@ import (
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	olocalstatequery "github.com/blinklabs-io/gouroboros/protocol/localstatequery"
+	mockledger "github.com/blinklabs-io/ouroboros-mock/ledger"
 	"github.com/stretchr/testify/require"
 )
 
@@ -151,41 +152,93 @@ func TestQueryStakeDelegDepositsFailsWithoutAccountDeposit(t *testing.T) {
 	require.ErrorIs(t, err, ErrRegisteredDepositMissing)
 }
 
-// A registration certificate whose deposit could not be computed must stop
-// block application; any other certificate may have no deposit.
-func TestRequireCertificateDeposit(t *testing.T) {
+// A DRep registered by a certificate whose deposit was never recorded fails
+// GetDRepState at a pinned slot, as it does at the tip.
+func TestQueryDRepStatePinnedFailsWithoutDRepDeposit(t *testing.T) {
 	t.Parallel()
 
-	zero := uint64(0)
-	for name, tc := range map[string]struct {
-		cert    lcommon.Certificate
-		deposit *uint64
-		wantErr bool
-	}{
-		"pool registration without deposit": {
-			cert: &lcommon.PoolRegistrationCertificate{}, wantErr: true,
+	db := newTestDB(t)
+	ls := newPoolDistr2Ledger(t, db)
+	drep := repeatedBytes(28, 0xD7)
+	cred := lcommon.Credential{
+		CredType:   lcommon.CredentialTypeAddrKeyHash,
+		Credential: lcommon.NewBlake2b224(drep),
+	}
+	// An empty deposit map is a certificate whose deposit was not computed.
+	seedAccountTxAt(t, db, drep, 100, map[int]uint64{},
+		func(tx *mockledger.MockTransaction) {
+			tx.WithCertificates(&lcommon.RegistrationDrepCertificate{
+				DrepCredential: cred, Amount: 500_000_000,
+			})
+		})
+	require.NoError(t, seedDB(t, db).UpdateDRepActivity(
+		t.Context(), 0, drep, 1, 20, 100, nil,
+	))
+
+	_, err := ls.queryShelleyDRepState(
+		t.Context(), nil, QueryPoint{Slot: 150}, nil,
+	)
+	require.ErrorIs(t, err, ErrRegisteredDepositMissing)
+}
+
+// A pool registered with no recorded deposit fails GetPoolState, at the tip
+// and at a pinned point, instead of omitting or zeroing its deposit.
+func TestQueryPoolStateFailsWithoutPoolDeposit(t *testing.T) {
+	t.Parallel()
+
+	ls := newStakePoolStateLedger(t)
+	placeStakePoolStateTip(t, ls, 160)
+	seedBlockAtSlot(t, ls, 130, repeatedBytes(32, 130))
+	pool := repeatedBytes(28, 0x11)
+	fxSeed(t, ls.db, LedgerChanges{PoolEvents: []PoolEventChange{{
+		Pool: pool,
+		Event: PoolEvent{
+			Slot: 100,
+			Registration: &models.PoolRegistration{
+				PoolKeyHash:   pool,
+				VrfKeyHash:    repeatedBytes(32, 0xAA),
+				RewardAccount: repeatedBytes(28, 0x22),
+				AddedSlot:     100,
+			},
 		},
-		"stake registration without deposit": {
-			cert: &lcommon.StakeRegistrationCertificate{}, wantErr: true,
-		},
-		"drep registration without deposit": {
-			cert: &lcommon.RegistrationDrepCertificate{}, wantErr: true,
-		},
-		"registration with a zero deposit": {
-			cert: &lcommon.StakeRegistrationCertificate{}, deposit: &zero,
-		},
-		"deregistration without deposit": {
-			cert: &lcommon.StakeDeregistrationCertificate{},
-		},
+	}}})
+	for name, at := range map[string]QueryPoint{
+		"tip":    {},
+		"pinned": poolStateAt(130),
 	} {
 		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			err := requireCertificateDeposit(tc.cert, tc.deposit)
-			if tc.wantErr {
-				require.ErrorIs(t, err, ErrRegisteredDepositMissing)
-				return
-			}
-			require.NoError(t, err)
+			_, err := ls.Query(t.Context(), poolStateQuery([][]byte{pool}), at)
+			require.ErrorIs(t, err, ErrRegisteredDepositMissing)
 		})
 	}
+}
+
+// Vote processing cannot recreate a DRep the set lost: the deposit it paid is
+// not recoverable, so the repair fails closed and stages nothing.
+func TestInsertDrepIfAbsentFailsWithoutRecordedDeposit(t *testing.T) {
+	t.Parallel()
+
+	db := newTestDB(t)
+	ls := &LedgerState{db: db}
+	attachTestLiveSet(t, ls)
+	missing := repeatedBytes(28, 0xD8)
+	err := ls.ledgerDB().InsertDrepIfAbsent(
+		t.Context(), 0, missing, 100, "", nil, true, nil,
+	)
+	require.ErrorIs(t, err, ErrRegisteredDepositMissing)
+	got, err := ls.ledgerDB().GetDrepByCredential(
+		t.Context(), 0, missing, true, nil,
+	)
+	require.ErrorIs(t, err, models.ErrDrepNotFound)
+	require.Nil(t, got)
+
+	// A DRep the set holds is left as it is.
+	present := lcommon.Credential{
+		CredType:   lcommon.CredentialTypeAddrKeyHash,
+		Credential: lcommon.NewBlake2b224(repeatedBytes(28, 0xD9)),
+	}
+	drepSeedRegistered(t, db, present, new(uint64(500_000_000)), 100, true)
+	require.NoError(t, ls.ledgerDB().InsertDrepIfAbsent(
+		t.Context(), 0, present.Credential[:], 200, "", nil, true, nil,
+	))
 }

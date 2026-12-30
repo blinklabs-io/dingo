@@ -17,8 +17,6 @@ package ledger
 import (
 	"errors"
 	"fmt"
-
-	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
 )
 
 // ErrRegisteredDepositMissing reports a registered stake account, stake pool
@@ -34,38 +32,4 @@ var ErrRegisteredDepositMissing = errors.New(
 
 func registeredDepositMissing(kind string, id []byte) error {
 	return fmt.Errorf("%w: %s %x", ErrRegisteredDepositMissing, kind, id)
-}
-
-// certificateCarriesDeposit reports whether the certificate registers an
-// entity whose deposit the era's certificate-deposit function computes.
-func certificateCarriesDeposit(cert lcommon.Certificate) bool {
-	switch cert.(type) {
-	case *lcommon.PoolRegistrationCertificate,
-		*lcommon.StakeRegistrationCertificate,
-		*lcommon.RegistrationCertificate,
-		*lcommon.RegistrationDrepCertificate,
-		*lcommon.StakeRegistrationDelegationCertificate,
-		*lcommon.StakeVoteRegistrationDelegationCertificate,
-		*lcommon.VoteRegistrationDelegationCertificate:
-		return true
-	default:
-		return false
-	}
-}
-
-// requireCertificateDeposit fails a registration certificate whose deposit
-// could not be computed, so the set never records a registered entity without
-// one. Era functions report no deposit only for protocol parameters of another
-// era than the block's, which a block applied in sequence never has.
-func requireCertificateDeposit(
-	cert lcommon.Certificate,
-	deposit *uint64,
-) error {
-	if deposit != nil || !certificateCarriesDeposit(cert) {
-		return nil
-	}
-	return fmt.Errorf(
-		"%w: certificate %T has no deposit under the block's era parameters",
-		ErrRegisteredDepositMissing, cert,
-	)
 }

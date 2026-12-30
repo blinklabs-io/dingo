@@ -2401,9 +2401,18 @@ func NewSeededBoundaryEpochStateScenarioForTest(
 				))
 			}
 			write(func(txn ledgerdb.Txn) {
-				require.NoError(t, ldb.InsertDrepIfAbsent(
-					t.Context(), 0, d, start+1, "", nil, true, txn,
-				))
+				deposit := uint64(500_000_000)
+				h.ls.stageLedgerChanges(txn, LedgerChanges{
+					DReps: []DRepChange{{
+						Slot: start + 1,
+						Drep: models.Drep{
+							Credential: d, AddedSlot: start + 1, Active: true,
+						},
+					}},
+					DRepDeposits: []DRepDepositChange{{
+						Slot: start + 1, Credential: d, Deposit: &deposit,
+					}},
+				})
 				activity(txn, epoch, start+1)
 			})
 			var pin ledgerdb.Txn
@@ -2467,9 +2476,19 @@ func NewSeededBoundaryEpochStateScenarioForTest(
 			}
 			write(func(txn ledgerdb.Txn) {
 				for _, d := range [][]byte{d1, d2} {
-					require.NoError(t, ldb.InsertDrepIfAbsent(
-						t.Context(), 0, d, start+1, "", nil, true, txn,
-					))
+					deposit := uint64(500_000_000)
+					h.ls.stageLedgerChanges(txn, LedgerChanges{
+						DReps: []DRepChange{{
+							Slot: start + 1,
+							Drep: models.Drep{
+								Credential: d, AddedSlot: start + 1,
+								Active: true,
+							},
+						}},
+						DRepDeposits: []DRepDepositChange{{
+							Slot: start + 1, Credential: d, Deposit: &deposit,
+						}},
+					})
 					require.NoError(t, ldb.UpdateDRepActivity(
 						t.Context(), 0, d, epoch, 20, start+1, txn,
 					))

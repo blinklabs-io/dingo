@@ -2664,109 +2664,6 @@ func (lv *LedgerView) CommitteeMembers() ([]lcommon.CommitteeMember, error) {
 	return members, nil
 }
 
-// drepRegistrationDeposit resolves the deposit reported to gouroboros for a
-// DRep registration.
-//
-// A recorded deposit -- including a recorded zero -- is authoritative and is
-// passed through unchanged. When nothing is recorded, this reports the DRep
-// deposit under the current era and protocol parameters instead of the
-// absence.
-//
-// The absence is not a harmless nil. gouroboros fails closed on it: a
-// DeregistrationDrepCertificate against a registration with Deposit == nil
-// returns DRepDepositStateInconsistentError, so the block is rejected and a
-// node that reaches it stops making progress. The reference ledger's DRepState
-// carries a non-optional deposit, so a registration without one is a state
-// only this implementation can produce -- and it does: InsertDrepIfAbsent
-// (ledger/governance/processing.go, the vote-replay recovery path) writes an
-// active drep row and no registration_drep row at all when a valid DRep vote
-// proves a credential exists but the metadata row was lost. That DRep is
-// active, can be deregistered, and has no recorded deposit.
-//
-// Reporting the current parameter is the same answer the write path would have
-// recorded: it runs the era's certificate-deposit function over the same
-// registration certificate type that ledger.calculateCertificateDeposit does,
-// so the value equals what a registration applied now would store. Absence is
-// still reported when the current era charges no DRep deposit, which leaves
-// gouroboros to fail closed rather than inventing a zero refund.
-//
-// The substitution is logged because it is not free. The recorded deposit is
-// historical and this one is current, so the two agree only while dRepDeposit
-// has not changed since the DRep registered. If it has, gouroboros compares
-// the block's refund against the wrong expected value and reports
-// CertificateRefundIncorrectError, which reads as a bad block rather than as
-// the local state gap it actually is. The log line is what keeps that
-// distinguishable from a node serving a genuinely recorded deposit.
-func (lv *LedgerView) drepRegistrationDeposit(
-	credential lcommon.Blake2b224,
-	recorded *uint64,
-) *uint64 {
-	if recorded != nil {
-		return recorded
-	}
-	deposit, ok := lv.currentDRepDeposit()
-	if !ok {
-		return nil
-	}
-	if lv.ls != nil && lv.ls.config.Logger != nil {
-		lv.ls.config.Logger.Warn(
-			"registered DRep has no recorded registration deposit; substituting the current protocol parameter",
-			"component",
-			"ledger",
-			"drep_credential",
-			hex.EncodeToString(credential[:]),
-			"substituted_deposit",
-			deposit,
-		)
-	}
-	return &deposit
-}
-
-// currentDRepDeposit returns the DRep registration deposit under the current
-// era and protocol parameters, read from a single published consensus
-// snapshot so the era and the parameters cannot be torn apart. The second
-// return is false when there is no current DRep deposit to report.
-//
-// Whether the era carries a DRep deposit is decided by asking the protocol
-// parameters for one, not by inferring it from what the era's
-// certificate-deposit function happens to return. CertDepositShelley through
-// CertDepositBabbage have no *RegistrationDrepCertificate case and fall
-// through to "default: return 0, nil", so a pre-Conway snapshot would
-// otherwise yield (0, true) and hand gouroboros a fabricated zero refund
-// where it must fail closed instead.
-//
-// drepDepositParams is the same capability
-// conway.UtxoValidateCertificateDeposits asserts to obtain the deposit it
-// compares against, so this guard admits exactly the eras whose parameters
-// that rule can read, and a future era gains it by implementing the accessor
-// rather than by being added to a list here.
-func (lv *LedgerView) currentDRepDeposit() (uint64, bool) {
-	snapshot := lv.consensusSnapshot()
-	if snapshot == nil || snapshot.currentPParams == nil ||
-		snapshot.currentEra.CertDepositFunc == nil {
-		return 0, false
-	}
-	if _, ok := snapshot.currentPParams.(drepDepositParams); !ok {
-		return 0, false
-	}
-	deposit, err := snapshot.currentEra.CertDepositFunc(
-		&lcommon.RegistrationDrepCertificate{},
-		snapshot.currentPParams,
-	)
-	if err != nil {
-		return 0, false
-	}
-	return deposit, true
-}
-
-// drepDepositParams is implemented by the protocol parameters of every era
-// that charges a DRep registration deposit. It mirrors the assertion
-// conway.UtxoValidateCertificateDeposits makes to read drepDeposit, so the
-// two agree on which eras have one.
-type drepDepositParams interface {
-	DRepDepositAmount() *big.Int
-}
-
 // DRepRegistration returns a DRep registration by credential.
 // Returns nil if the credential is not registered as an active DRep.
 func (lv *LedgerView) DRepRegistration(
@@ -2798,12 +2695,20 @@ func (lv *LedgerView) DRepRegistration(
 	if err != nil {
 		return nil, lv.storageFault("get drep last registration deposit: %w", err)
 	}
+	// The reference ledger's DRepState carries a non-optional deposit, and
+	// validation judges a deregistration refund against it, so a registered
+	// DRep with none is incomplete state. It is a storage fault, not an
+	// invalid block, and substituting a current parameter would judge the
+	// refund against an amount the DRep never paid.
+	if deposit == nil {
+		return nil, lv.storageFault(
+			"drep registration: %w",
+			registeredDepositMissing("drep", credential.Credential[:]),
+		)
+	}
 	reg := &lcommon.DRepRegistration{
 		Credential: credential,
-		Deposit: lv.drepRegistrationDeposit(
-			credential.Credential,
-			deposit,
-		),
+		Deposit:    deposit,
 	}
 	if drep.AnchorURL != "" || len(drep.AnchorHash) > 0 {
 		if len(drep.AnchorHash) != 32 {
@@ -2836,8 +2741,8 @@ func (lv *LedgerView) DRepRegistrations() ([]lcommon.DRepRegistration, error) {
 	// mainnet has thousands of active DReps, and scoped to the same active
 	// credential set fetched above so registration history left behind by
 	// DReps that have since deregistered cannot grow this. A credential
-	// with no registration row is absent from the map and reads back as
-	// the zero value, matching the singular form above.
+	// with no registration row is absent from the map, which fails the read
+	// as the singular form does.
 	//
 	// This method is not itself on the validation path: gouroboros
 	// declares it on common.DRepState but the Conway rules reach DRep
@@ -2864,19 +2769,18 @@ func (lv *LedgerView) DRepRegistrations() ([]lcommon.DRepRegistration, error) {
 			drep.CredentialTag,
 			drep.Credential,
 		)]
-		var depositPtr *uint64
-		if ok {
-			depositPtr = new(deposit)
+		if !ok {
+			return nil, lv.storageFault(
+				"drep registrations: %w",
+				registeredDepositMissing("drep", drep.Credential),
+			)
 		}
 		reg := lcommon.DRepRegistration{
 			Credential: lcommon.Credential{
 				CredType:   uint(drep.CredentialTag),
 				Credential: lcommon.Blake2b224(credential),
 			},
-			Deposit: lv.drepRegistrationDeposit(
-				credential,
-				depositPtr,
-			),
+			Deposit: &deposit,
 		}
 		if drep.AnchorURL != "" || len(drep.AnchorHash) > 0 {
 			if len(drep.AnchorHash) != 32 {

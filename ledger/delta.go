@@ -267,10 +267,6 @@ func (d *LedgerDelta) applyWithDonationRecording(
 					certDepositsMapPool.Put(certDeposits)
 					return fmt.Errorf("calculate certificate deposit: %w", err)
 				}
-				if err := requireCertificateDeposit(cert, deposit); err != nil {
-					certDepositsMapPool.Put(certDeposits)
-					return fmt.Errorf("calculate certificate deposit: %w", err)
-				}
 				if deposit != nil {
 					certDeposits[certIndex] = *deposit
 				}

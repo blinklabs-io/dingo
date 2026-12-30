@@ -4013,22 +4013,31 @@ restores a staged baseline through the `k` journal. The set answers the read
 once it holds the rows.
 
 Every registered stake account, stake pool and DRep has a deposit in the set,
-as the reference ledger holds one for each. A stake registration, pool
-registration or DRep registration certificate whose deposit cannot be computed
-under the block's era parameters fails block application, so the writer never
-records a registered entity without one. A snapshot import fails on an active
-account whose snapshot entry carries no deposit; pools and DReps are imported
-with the deposit the snapshot holds, and genesis staking and governance stage
-theirs with the entity. The optional deposit in the `h`, `i`, `B` and `w` rows
-therefore stays absent only for rows loaded from a metadata store that
-predates deposit tracking (migration `v7` baselines, unknown `deposit_held`)
-and for inactive baselines. Reading such a registered entity fails with
+as the reference ledger holds one for each, or reads of it fail. A snapshot
+import (`ImportLedgerState`, which a catch-up import also runs with
+`Reconcile` set, through the same `importAccounts`, `importPools` and
+`importDReps`) fails on an active account whose snapshot entry carries no
+deposit and on a pool the snapshot names without one; a pool taken from the
+stake snapshots, whose parameters carry no deposit, keeps the deposit the set
+already holds for it and fails the import when the set holds none. DReps are
+imported with the deposit the snapshot holds, and genesis staking and
+governance stage theirs with the entity. A DRep that vote processing finds
+missing from the set is not recreated, as the deposit it paid is not
+recoverable: the vote fails with `ledger.ErrRegisteredDepositMissing`. The
+optional deposit in the `h`, `i`, `B` and `w` rows therefore stays absent only
+for rows loaded from a metadata store that predates deposit tracking
+(migration `v7` baselines, unknown `deposit_held`), for inactive baselines, and
+for a registration certificate whose deposit could not be computed because the
+era of the block differs from that of the protocol parameters in force, as at a
+hard-fork boundary block whose header advances the ledger past the block's own
+era. Reading such a registered entity fails with
 `ledger.ErrRegisteredDepositMissing` instead of reporting zero: POOLREAP's
-retirement refund, `GetDRepState`, `GetStakeDelegDeposits`, `GetPoolState` and
-`GetStakePoolState` return the error, and the database must be resynced. The
-DRep deposit `LedgerView.DRepRegistration` reports to validation still
-substitutes the current `dRepDeposit` parameter, with a warning, for an
-active DRep that vote-replay recovery created without a registration.
+retirement refund, the epoch-boundary DRep state, `GetDRepState`,
+`GetStakeDelegDeposits`, `GetPoolState`, `GetStakePoolState` and
+`LedgerView.DRepRegistration` return the error, and the database must be
+resynced. A stake account without a deposit still reaches validation as an
+unknown deposit that `LedgerView.StakeCredentialDeposit` reports as absent,
+which the legacy refund rule settles at the current `KeyDeposit`.
 
 `AccountLastWitnessSlots` takes, per credential, the greatest slot at or below
 a bound at which a stake-witnessing certificate or a reward withdrawal names
@@ -12759,9 +12768,9 @@ a non-nil zero, which is the normal case on the devnet, whose
 rule as `account_import_baseline.deposit_amount`: substituting today's protocol
 parameter for a value the ingest never knew would invent history.
 
-Surfaces with no representation for an unknown deposit render it as `0` and are
-unchanged: the Blockfrost account registration-history response and the
-`StakeDelegDeposits` local-state query.
+The Blockfrost account registration-history response has no representation for
+an unknown deposit and renders it as `0`. The `StakeDelegDeposits` local-state
+query reports the deposit of a registered account and fails when there is none.
 
 `GetLatestAccountRegistrationAtOrBefore(credentialTag, stakingKey, slot, txn)`
 returns the single newest row of that same union whose `added_slot` is at or

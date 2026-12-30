@@ -846,6 +846,9 @@ func parsePStateMaps(ps [][]byte) ([]ParsedPool, map[uint64][][]byte, error) {
 	if err != nil {
 		mapErrs = append(mapErrs, err)
 	}
+	for i := range bestPools {
+		bestPools[i].DepositUnknown = !bestPools[i].depositSeen
+	}
 	return bestPools, retirements, errors.Join(mapErrs...)
 }
 
@@ -987,6 +990,7 @@ func mergePoolDeposits(
 				pools[j].PoolKeyHash,
 			)]; ok {
 				pools[j].Deposit = dep
+				pools[j].depositSeen = true
 			}
 		}
 		return nil
@@ -1435,6 +1439,7 @@ func parsePoolParamsWithoutOperator(
 				err,
 			)
 		}
+		pool.depositSeen = true
 	}
 
 	return pool, true, nil
