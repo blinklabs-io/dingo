@@ -183,7 +183,8 @@ func (cs *ChainSelector) computeEagernessLimitFromPeersLocked(
 	// than k blocks, so it does not bound the selection.
 	immutableBlock := localTip.BlockNumber -
 		min(localTip.BlockNumber, cs.securityParam)
-	fragments := []CandidateFragment{}
+	var fragmentStorage [2]CandidateFragment
+	fragments := fragmentStorage[:0]
 	// forced is set when include admits a peer the selection view excludes.
 	// Such a view is the requester's alone, so it does not record the anchor:
 	// the anchor is the last point the live candidates shared, and a forced
