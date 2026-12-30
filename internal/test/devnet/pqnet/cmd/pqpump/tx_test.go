@@ -22,6 +22,7 @@ import (
 	"github.com/blinklabs-io/bursa"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/conway"
 	"github.com/stretchr/testify/require"
 )
 
@@ -176,4 +177,28 @@ func TestOutputTooSmallRejections(t *testing.T) {
 	} {
 		require.Equal(t, want, outputTooSmall(errors.New(msg)), msg)
 	}
+}
+
+func TestBelowMinimumUsesTheLedgerMinimum(t *testing.T) {
+	t.Parallel()
+	// A post-quantum witness makes the fee large enough that this output's
+	// change falls under the minimum, as on a post-quantum network.
+	pq, _, _ := testSigners(t)
+	pp := &conway.ConwayProtocolParameters{AdaPerUtxoByte: 4310}
+	small := utxo{txID: [32]byte{5}, value: 1_136_683}
+	tx, err := buildSpend(pq, testFee, small, testAddr(), 1, 0)
+	require.NoError(t, err)
+	below, err := belowMinimum(tx, pp)
+	require.NoError(t, err)
+	require.True(t, below, "%d lovelace of change is under the minimum", tx.outputs[0].value)
+
+	tx, err = buildSpend(pq, testFee, testInput(), testAddr(), 1, 0)
+	require.NoError(t, err)
+	below, err = belowMinimum(tx, pp)
+	require.NoError(t, err)
+	require.False(t, below)
+
+	below, err = belowMinimum(tx, nil)
+	require.NoError(t, err)
+	require.False(t, below, "without protocol parameters nothing is held back")
 }

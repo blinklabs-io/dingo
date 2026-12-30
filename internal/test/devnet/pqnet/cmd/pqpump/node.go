@@ -162,3 +162,17 @@ func (n *nodeConn) hasOutput(
 	}
 	return false, nil
 }
+
+// protocolParams reads the node's current protocol parameters.
+func (n *nodeConn) protocolParams(ctx context.Context) (lcommon.ProtocolParameters, error) {
+	if n.conn == nil {
+		if err := n.connect(ctx); err != nil {
+			return nil, err
+		}
+	}
+	pp, err := n.conn.LocalStateQuery().Client.GetCurrentProtocolParams()
+	if err != nil {
+		n.close(ctx)
+	}
+	return pp, err
+}

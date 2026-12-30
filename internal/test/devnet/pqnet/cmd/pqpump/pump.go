@@ -76,8 +76,11 @@ type pump struct {
 	lanes [][]utxo
 	// dust holds outputs too small to spend alone, each folded into the
 	// next lane spend; guarded by mu.
-	dust  []utxo
-	stats stats
+	dust []utxo
+	// pparams, when read, lets a worker hold back a spend whose change
+	// would fall under the minimum UTxO before submitting it.
+	pparams lcommon.ProtocolParameters
+	stats   stats
 
 	resync atomic.Bool
 	// readLedger lists the pump's outputs in the ledger for a resync. Each
@@ -137,6 +140,11 @@ func run(ctx context.Context, cfg pumpConfig) error {
 
 	if err := p.waitForChain(ctx); err != nil {
 		return err
+	}
+	if pp, err := p.conns[0].protocolParams(ctx); err == nil {
+		p.pparams = pp
+	} else {
+		fmt.Printf("pump: no protocol parameters (%v); outputs under the minimum go to the ledger\n", err)
 	}
 	if err := p.start(ctx); err != nil {
 		return err
@@ -364,6 +372,14 @@ func (p *pump) worker(ctx context.Context, idx int, conn *nodeConn) {
 			// Alone, an input that cannot pay its own fee is too small.
 			p.giveBack(idx, in, extra, len(extra) == 0)
 			continue
+		}
+		if len(extra) == 0 {
+			if below, err := belowMinimum(tx, p.pparams); err == nil && below {
+				// The ledger would refuse the change; spend this output
+				// with the next lane output instead.
+				p.giveBack(idx, in, nil, true)
+				continue
+			}
 		}
 		p.stats.submitted.Add(1)
 		rejected, err := conn.submit(ctx, tx.cbor)

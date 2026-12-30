@@ -24,6 +24,7 @@ import (
 	"github.com/blinklabs-io/gouroboros/cbor"
 	"github.com/blinklabs-io/gouroboros/ledger"
 	lcommon "github.com/blinklabs-io/gouroboros/ledger/common"
+	"github.com/blinklabs-io/gouroboros/ledger/dijkstra"
 )
 
 // metadataLabel carries the optional filler payload.
@@ -225,4 +226,28 @@ func assemble(
 		)
 	}
 	return built, nil
+}
+
+// belowMinimum reports whether any output of tx holds less than the ledger's
+// minimum for it under pp. With no protocol parameters it reports false and
+// leaves the ledger to refuse the transaction.
+func belowMinimum(tx *builtTx, pp lcommon.ProtocolParameters) (bool, error) {
+	if pp == nil {
+		return false, nil
+	}
+	dec, err := ledger.NewTransactionFromCbor(ledger.TxTypeDijkstra, tx.cbor)
+	if err != nil {
+		return false, err
+	}
+	for _, out := range dec.Outputs() {
+		need, err := dijkstra.MinCoinTxOut(out, pp)
+		if err != nil {
+			return false, err
+		}
+		amount := out.Amount()
+		if amount == nil || !amount.IsUint64() || amount.Uint64() < need {
+			return true, nil
+		}
+	}
+	return false, nil
 }
