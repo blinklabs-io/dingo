@@ -1597,3 +1597,168 @@ func TestResolveDialAddress_UnusableResolutionFallsBack(t *testing.T) {
 	}
 
 }
+
+// addLiveDuplicatePeer installs a peer whose client connection goes to
+// deadDialAddress, making it the live holder of the address a duplicate record
+// is dialing. The connection is registered with the connection manager only
+// when registered is set; otherwise the record is stale, as between the
+// manager removing a closed connection and the governor handling its close.
+func addLiveDuplicatePeer(
+	t *testing.T,
+	pg *PeerGovernor,
+	port int,
+	registered bool,
+) *Peer {
+	t.Helper()
+	id := gouroboros_connection.NewConnectionId(
+		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: port},
+		&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 1},
+	)
+	live := &Peer{
+		Address:           "relay.example:3001",
+		NormalizedAddress: "relay.example:3001",
+		Source:            PeerSourceTopologyPublicRoot,
+		State:             PeerStateHot,
+		EverConnected:     true,
+		Connection:        &PeerConnection{Id: id, IsClient: true},
+	}
+	if registered {
+		conn, _ := newGovernorTestConnectionPair(t, id)
+		require.True(
+			t,
+			pg.config.ConnManager.AddConnection(conn, false, deadDialAddress),
+		)
+	}
+	pg.mu.Lock()
+	pg.peers = append(pg.peers, live)
+	pg.mu.Unlock()
+	return live
+}
+
+// requireDroppedWithoutDeny waits for the record at deadDialAddress to be
+// removed, then checks the address deny state.
+func requireDroppedWithoutDeny(
+	t *testing.T,
+	pg *PeerGovernor,
+	live *Peer,
+	wantDenied bool,
+) {
+	t.Helper()
+	require.Eventually(
+		t,
+		func() bool {
+			pg.mu.Lock()
+			defer pg.mu.Unlock()
+			return !peersContainAddress(pg.peers, deadDialAddress)
+		},
+		5*time.Second,
+		10*time.Millisecond,
+		"duplicate peer must be dropped after a failed dial",
+	)
+	pg.mu.Lock()
+	defer pg.mu.Unlock()
+	_, denied := pg.denyList[deadDialAddress]
+	require.Equal(t, wantDenied, denied, "deny entry for the address")
+	require.Equal(
+		t,
+		wantDenied,
+		pg.isPeerDeniedLocked(live),
+		"live connection withheld from chain selection",
+	)
+}
+
+// A discovered peer whose address another peer already reaches over a live
+// connection fails its dial because of that connection, not because it is
+// unreachable. Dropping the duplicate record must not deny the address, which
+// would withhold the live connection from chain selection.
+func TestCreateOutboundConnection_DuplicateOfLiveConnectionIsNotDenied(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	pg := newReconnectGateTestGovernor(t, 0)
+	target := setupReconnectGateTest(pg, PeerSourceP2PGossip, false, false)
+	live := addLiveDuplicatePeer(t, pg, 3001, true)
+
+	go pg.createOutboundConnection(target, false)
+
+	requireDroppedWithoutDeny(t, pg, live, false)
+}
+
+// The connection manager removes a closed connection before the governor
+// clears the record's reference. A stale reference, even one ahead of a live
+// match in peer order, must not suppress the deny.
+func TestCreateOutboundConnection_StaleConnectionDoesNotSuppressDeny(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	pg := newReconnectGateTestGovernor(t, 0)
+	target := setupReconnectGateTest(pg, PeerSourceP2PGossip, false, false)
+	live := addLiveDuplicatePeer(t, pg, 3001, false)
+
+	go pg.createOutboundConnection(target, false)
+
+	requireDroppedWithoutDeny(t, pg, live, true)
+}
+
+// A registered connection later in peer order than a stale one still counts.
+func TestCreateOutboundConnection_LiveMatchAfterStaleMatchIsNotDenied(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	pg := newReconnectGateTestGovernor(t, 0)
+	target := setupReconnectGateTest(pg, PeerSourceP2PGossip, false, false)
+	addLiveDuplicatePeer(t, pg, 3002, false)
+	live := addLiveDuplicatePeer(t, pg, 3001, true)
+
+	go pg.createOutboundConnection(target, false)
+
+	requireDroppedWithoutDeny(t, pg, live, false)
+}
+
+// An ever-connected duplicate past the reconnect threshold is removed by the
+// fail-fast branch; it must not deny the address of a live connection either.
+func TestCreateOutboundConnection_FailFastDuplicateOfLiveConnectionIsNotDenied(
+	t *testing.T,
+) {
+	t.Parallel()
+
+	pg := newReconnectGateTestGovernor(t, 1)
+	target := setupReconnectGateTest(pg, PeerSourceP2PGossip, true, true)
+	target.ReconnectCount = 1
+	live := addLiveDuplicatePeer(t, pg, 3001, true)
+
+	go pg.createOutboundConnection(target, false)
+
+	requireDroppedWithoutDeny(t, pg, live, false)
+}
+
+// Same duplicate, removed by reconcile for excessive failures.
+func TestReconcile_FailedDuplicateOfLiveConnectionIsNotDenied(t *testing.T) {
+	t.Parallel()
+
+	pg := newReconnectGateTestGovernor(t, 1)
+	target := setupReconnectGateTest(pg, PeerSourceP2PGossip, true, true)
+	target.ReconnectCount = 2
+	live := addLiveDuplicatePeer(t, pg, 3001, true)
+
+	pg.reconcile(t.Context())
+
+	requireDroppedWithoutDeny(t, pg, live, false)
+}
+
+// A removed failed peer whose address no live connection reaches is denied.
+func TestReconcile_FailedPeerWithoutLiveConnectionIsDenied(t *testing.T) {
+	t.Parallel()
+
+	pg := newReconnectGateTestGovernor(t, 1)
+	target := setupReconnectGateTest(pg, PeerSourceP2PGossip, true, true)
+	target.ReconnectCount = 2
+	live := addLiveDuplicatePeer(t, pg, 3001, false)
+
+	pg.reconcile(t.Context())
+
+	requireDroppedWithoutDeny(t, pg, live, true)
+}

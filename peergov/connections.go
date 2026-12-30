@@ -767,9 +767,15 @@ func (p *PeerGovernor) createOutboundConnection(
 		//     emergency-redialed rather than dropped (avoids self-stranding,
 		//     matching redialCandidatesLocked's emergency budget).
 		if p.shouldDropNeverConnectedPeerAfterDialFailureLocked(currentPeer) {
-			p.denyList[peerNormalizedAddress] = time.Now().Add(
-				p.config.DenyDuration,
-			)
+			// Another record already reaching this address over a live
+			// connection makes the dial fail on that connection, which says
+			// nothing about the address. Denying it would also withhold the
+			// live connection from chain selection.
+			if !p.liveConnectionReachesLocked(peerIdx, currentPeer) {
+				p.denyList[peerNormalizedAddress] = time.Now().Add(
+					p.config.DenyDuration,
+				)
+			}
 			p.peers = append(p.peers[:peerIdx], p.peers[peerIdx+1:]...)
 			p.updatePeerMetrics()
 			p.mu.Unlock()
@@ -799,9 +805,11 @@ func (p *PeerGovernor) createOutboundConnection(
 			// eligible upstream the peer is kept and retried with backoff:
 			// a removed peer is never restored when its deny entry expires,
 			// so deleting the last leads strands the node.
-			p.denyList[peerNormalizedAddress] = time.Now().Add(
-				p.config.DenyDuration,
-			)
+			if !p.liveConnectionReachesLocked(peerIdx, currentPeer) {
+				p.denyList[peerNormalizedAddress] = time.Now().Add(
+					p.config.DenyDuration,
+				)
+			}
 			p.peers = append(p.peers[:peerIdx], p.peers[peerIdx+1:]...)
 			p.updatePeerMetrics()
 			p.mu.Unlock()
@@ -865,6 +873,34 @@ func (p *PeerGovernor) shouldDropNeverConnectedPeerAfterDialFailureLocked(
 		return false
 	}
 	return p.countEligibleUpstreamsLocked() > 0
+}
+
+// liveConnectionReachesLocked reports whether a peer record other than the one
+// at peerIdx holds a live connection to peer's address. A connection the
+// connection manager no longer has registered is not live: the governor clears
+// the record's reference only when it handles the close event. Must be called
+// with p.mu held.
+func (p *PeerGovernor) liveConnectionReachesLocked(
+	peerIdx int,
+	peer *Peer,
+) bool {
+	addresses := []string{
+		peer.NormalizedAddress,
+		p.normalizeAddress(peer.Address),
+	}
+	for i, other := range p.peers {
+		if i == peerIdx ||
+			!p.connectionRemoteMatchesLocked(other, addresses...) {
+			continue
+		}
+		if p.config.ConnManager != nil &&
+			p.config.ConnManager.GetConnectionById(
+				other.Connection.Id,
+			) != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // closeRejectedInbound closes the registered connection of an inbound peer
@@ -1669,25 +1705,37 @@ func (p *PeerGovernor) peerIndexByConnectionRemoteAddressLocked(
 	addresses ...string,
 ) int {
 	for i, peer := range p.peers {
-		if peer == nil ||
-			peer.Connection == nil ||
-			peer.Connection.Id.RemoteAddr == nil {
-			continue
-		}
-		remoteAddress := peer.Connection.Id.RemoteAddr.String()
-		remoteNormalized := connmanager.NormalizePeerAddr(remoteAddress)
-		remoteHostnameNormalized := p.normalizeAddress(remoteAddress)
-		for _, address := range addresses {
-			if address == "" {
-				continue
-			}
-			if address == remoteNormalized ||
-				address == remoteHostnameNormalized {
-				return i
-			}
+		if p.connectionRemoteMatchesLocked(peer, addresses...) {
+			return i
 		}
 	}
 	return -1
+}
+
+// connectionRemoteMatchesLocked reports whether peer's recorded connection has
+// a remote address equal to any of addresses.
+func (p *PeerGovernor) connectionRemoteMatchesLocked(
+	peer *Peer,
+	addresses ...string,
+) bool {
+	if peer == nil ||
+		peer.Connection == nil ||
+		peer.Connection.Id.RemoteAddr == nil {
+		return false
+	}
+	remoteAddress := peer.Connection.Id.RemoteAddr.String()
+	remoteNormalized := connmanager.NormalizePeerAddr(remoteAddress)
+	remoteHostnameNormalized := p.normalizeAddress(remoteAddress)
+	for _, address := range addresses {
+		if address == "" {
+			continue
+		}
+		if address == remoteNormalized ||
+			address == remoteHostnameNormalized {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *PeerGovernor) addPeerDenyKeysLocked(
