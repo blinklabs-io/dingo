@@ -415,21 +415,18 @@ func TestReleasedMigrationNonSQLiteProviderPreservesSQLiteFiles(t *testing.T) {
 	require.FileExists(t, filepath.Join(dir, "metadata.sqlite"))
 
 	// Also verify explicit non-sqlite providers ("postgres", "mysql") never
-	// delete SQLite files or clear the cleanup-pending marker when entering
-	// the LedgerStoreCurrent pending-cleanup recovery path.
+	// delete SQLite files or set the cleanup-pending marker when running over
+	// a migrated store without a pending marker.
 	for _, provider := range []string{"postgres", "mysql"} {
 		state, stateErr := database.ReadLedgerStoreState(rt.Database.Blob())
 		require.NoError(t, stateErr)
 		require.Equal(t, database.LedgerStoreCurrent, state)
 
-		require.NoError(t, rt.Database.SetChainStateSynced(
-			"released_sqlite_cleanup_pending", "1",
-		))
 		pending, pendingErr := nodestorage.HasReleasedSQLiteCleanupPending(
 			rt.Database.Blob(),
 		)
 		require.NoError(t, pendingErr)
-		require.True(t, pending)
+		require.False(t, pending)
 
 		for _, suffix := range []string{"-wal", "-shm"} {
 			require.NoError(t, os.WriteFile(
@@ -467,7 +464,7 @@ func TestReleasedMigrationNonSQLiteProviderPreservesSQLiteFiles(t *testing.T) {
 			rt.Database.Blob(),
 		)
 		require.NoError(t, pendingErr)
-		require.True(t, pending)
+		require.False(t, pending)
 	}
 }
 
