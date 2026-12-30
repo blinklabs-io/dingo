@@ -29,6 +29,7 @@ import (
 	"github.com/blinklabs-io/dingo/internal/nodestorage"
 	internalplugins "github.com/blinklabs-io/dingo/internal/plugins"
 	"github.com/blinklabs-io/dingo/internal/test/dbtest"
+	"github.com/blinklabs-io/dingo/internal/test/testutil"
 	"github.com/blinklabs-io/dingo/internal/utxoset"
 	"github.com/blinklabs-io/dingo/plugin"
 	ochainsync "github.com/blinklabs-io/gouroboros/protocol/chainsync"
@@ -330,7 +331,10 @@ func TestNodeReleasedMigrationPopulatesMetadataDataDirOverride(t *testing.T) {
 		config: Config{
 			dataDir: utxoDir,
 			pluginSelections: map[plugin.Capability]plugin.Selection{
-				plugin.CapabilityStorageBlob: {Provider: "badger"},
+				plugin.CapabilityStorageBlob: {
+					Provider: "badger",
+					Config:   testutil.BadgerBlobConfig(),
+				},
 				plugin.CapabilityStorageMetadata: {
 					Provider: "sqlite",
 					Config:   map[string]any{"dataDir": metaDir},
