@@ -428,7 +428,10 @@ func TestNodeMigrateReleasedLedgerCleansOverriddenMetadataDir(t *testing.T) {
 			cardanoNodeConfig: nodeCfg,
 			logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
 			pluginSelections: map[plugin.Capability]plugin.Selection{
-				plugin.CapabilityStorageBlob: {Provider: "badger"},
+				plugin.CapabilityStorageBlob: {
+					Provider: "badger",
+					Config:   testutil.BadgerBlobConfig(),
+				},
 				plugin.CapabilityStorageMetadata: {
 					Provider: "sqlite",
 					Config:   map[string]any{"dataDir": metaDir},
