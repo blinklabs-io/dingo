@@ -662,10 +662,11 @@ func TestLeiosNotifyRequestDuringInFlightSendServesNextEntry(t *testing.T) {
 		)
 	}
 	o.EnqueueLeiosPrototypeVote(first)
-	o.EnqueueLeiosPrototypeVote(second)
 
 	sent, err := o.leiosnotifyServerRequestNext(ctx)
 	require.NoError(t, err)
+	// Queued only now, so that it is not sent along with the first.
+	o.EnqueueLeiosPrototypeVote(second)
 	require.Equal(
 		t,
 		[]lcommon.LeiosPrototypeVote{first},

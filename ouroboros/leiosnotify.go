@@ -371,14 +371,35 @@ type leiosDeliveryReservation struct {
 	index  int
 	retry  bool
 	header bool
+	// votes lists the votes of a vote delivery in log order, the first at
+	// index. The seats are kept here because the log can evict the entries
+	// before the send is reported.
+	votes []leiosReservedVote
 }
 
-// leiosEvictedAnnouncement is an announcement whose log entry was evicted
-// while its delivery was reserved. The send can still complete, so the
-// announcement is kept to be recorded once it does.
-type leiosEvictedAnnouncement struct {
+// lastIndex returns the logical index of the last entry reserved.
+func (r leiosDeliveryReservation) lastIndex() int {
+	if len(r.votes) > 0 {
+		return r.votes[len(r.votes)-1].index
+	}
+	return r.index
+}
+
+// leiosReservedVote is one vote of a reserved delivery: its logical index, and
+// the election slot and committee seat recorded in sentVotes for it.
+type leiosReservedVote struct {
+	index int
+	slot  uint64
+	seat  uint64
+}
+
+// leiosEvictedDelivery is a reserved delivery whose log entries were evicted.
+// The send can still complete, so its announcement is kept to be recorded if
+// it does, and its votes to be released if it does not.
+type leiosEvictedDelivery struct {
 	raw       []byte
 	expiresAt time.Time
+	votes     []leiosReservedVote
 }
 
 type leiosForgedEBLogItem struct {
@@ -401,12 +422,13 @@ type leiosForgedEBLogItem struct {
 // The wake channel is closed and replaced on every append so all server
 // goroutines waiting for new entries unblock at once.
 type leiosForgedEBLog struct {
-	mu             sync.Mutex
-	items          []leiosForgedEBLogItem
-	base           int            // oldest retained logical index
-	tail           int            // logical index assigned to the next append
-	transientCount int            // retained vote and ranking-block announcements
-	cursors        map[string]int // connKey → next logical index to serve
+	mu                sync.Mutex
+	items             []leiosForgedEBLogItem
+	base              int            // oldest retained logical index
+	tail              int            // logical index assigned to the next append
+	announcementCount int            // retained ranking-block announcements
+	voteCount         int            // retained votes
+	cursors           map[string]int // connKey → next logical index to serve
 	// owners distinguish connection lifetimes that reuse an address pair.
 	owners map[string]*oleiosnotify.Server
 	// reservations are entries returned to RequestNext but not yet confirmed
@@ -426,11 +448,20 @@ type leiosForgedEBLog struct {
 	// peer that offers a vote whose ranking block that same peer has not
 	// announced to it (ExnLeiosVoteWithoutAnnouncement), so a vote is sent
 	// on a connection only when its ranking block is in this set.
-	announcedRbs map[string]map[lcommon.Blake2b256]time.Time
-	// evictedInFlight holds, per connection, the announcement whose reserved
-	// entry was evicted before the send completed. complete records it as
-	// announced only if that send succeeds.
-	evictedInFlight map[string]leiosEvictedAnnouncement
+	announcedRbs map[string]map[lcommon.Blake2b256]leiosAnnouncedRb
+	// sentVotes holds, per connection and election slot, the committee seats
+	// whose vote was sent on it. The reference node disconnects a peer that
+	// sends a second vote from one seat in one slot, whichever ranking block
+	// either names (ExnLeiosRepeatedVote), and the vote manager accepts a
+	// seat's vote again once a rollback or header invalidation dropped the
+	// first. A slot is forgotten with the last of its announcedRbs, after
+	// which no vote for it can be sent on the connection.
+	sentVotes map[string]map[uint64]map[uint64]struct{}
+	// evictedInFlight holds, per connection, the delivery whose reserved
+	// entries were evicted before the send completed. complete records its
+	// announcement as announced only if that send succeeds, and releases the
+	// seats of its votes only if it fails.
+	evictedInFlight map[string]leiosEvictedDelivery
 	// backfillUntil marks, for a connection that started reading before its
 	// opening position to receive still-relayable announcements, the index
 	// it would otherwise have started at. Below it only announcements are
@@ -445,6 +476,13 @@ type leiosForgedEBLog struct {
 	// same body or closure, and the same part can be queued again: a peer
 	// offering a forged or relayed endorser block back marks it for relay.
 	offered map[string]map[leiosOfferedPart]struct{}
+}
+
+// leiosAnnouncedRb is a ranking block announced on a connection: its slot, and
+// when the announcement's relay deadline passes (zero for none).
+type leiosAnnouncedRb struct {
+	slot   uint64
+	expiry time.Time
 }
 
 // leiosOfferedPart identifies the body offer (closure false) or the closure
@@ -484,11 +522,12 @@ func newLeiosForgedEBLog() *leiosForgedEBLog {
 		retryCursors: make(map[string]int),
 		wakeCh:       make(chan struct{}),
 		announced:    make(map[string]map[string]time.Time),
-		announcedRbs: make(map[string]map[lcommon.Blake2b256]time.Time),
+		announcedRbs: make(map[string]map[lcommon.Blake2b256]leiosAnnouncedRb),
+		sentVotes:    make(map[string]map[uint64]map[uint64]struct{}),
 		offered:      make(map[string]map[leiosOfferedPart]struct{}),
 
 		backfillUntil:   make(map[string]int),
-		evictedInFlight: make(map[string]leiosEvictedAnnouncement),
+		evictedInFlight: make(map[string]leiosEvictedDelivery),
 	}
 }
 
@@ -522,17 +561,20 @@ func (l *leiosForgedEBLog) append(entries ...leiosForgedEBEntry) {
 			entry.expiresAt = entries[0].expiresAt
 		}
 		l.pruneLocked()
-		if !entry.isEndorserBlockOffer() &&
-			l.transientEntriesLocked() >= leiosEBLogMaxTransientEntries {
-			l.evictOldestTransientLocked()
+		switch {
+		case entry.isEndorserBlockOffer():
+		case entry.vote != nil:
+			if l.voteCount >= leiosEBLogMaxVoteEntries {
+				l.evictOldestTransientLocked(true)
+			}
+		case l.announcementCount >= leiosEBLogMaxTransientEntries:
+			l.evictOldestTransientLocked(false)
 		}
 		l.items = append(l.items, leiosForgedEBLogItem{
 			index: l.tail,
 			entry: entry,
 		})
-		if !entry.isEndorserBlockOffer() {
-			l.transientCount++
-		}
+		l.countEntryLocked(entry, 1)
 		l.tail++
 		// A caught-up origin already has the entry, so do not retain it
 		// waiting for that connection to issue another RequestNext. Origins
@@ -549,21 +591,32 @@ func (l *leiosForgedEBLog) append(entries ...leiosForgedEBEntry) {
 	close(wake)
 }
 
-// transientEntriesLocked counts vote and ranking-block announcements that
-// have not yet left the bounded delivery log. Endorser-block offers are
-// recoverable only while their separately bounded cache entry remains, so
-// transient traffic must not consume their retention budget.
-func (l *leiosForgedEBLog) transientEntriesLocked() int {
-	return l.transientCount
+// countEntryLocked adds delta to the count of retained entries of entry's
+// kind. Votes and announcements are bounded separately, so a committee's worth
+// of votes released at once cannot displace the announcements they depend on.
+// Endorser-block offers are recoverable only while their separately bounded
+// cache entry remains, so neither may consume their retention budget.
+func (l *leiosForgedEBLog) countEntryLocked(
+	entry leiosForgedEBEntry,
+	delta int,
+) {
+	switch {
+	case entry.isEndorserBlockOffer():
+	case entry.vote != nil:
+		l.voteCount += delta
+	default:
+		l.announcementCount += delta
+	}
 }
 
-// evictOldestTransientLocked removes one vote or ranking-block announcement
-// without disturbing retained endorser-block offers. Logical indexes remain
-// stable; lagging cursors skip the resulting gap while caught-up cursors still
-// observe the next append.
-func (l *leiosForgedEBLog) evictOldestTransientLocked() {
+// evictOldestTransientLocked removes the oldest vote, or the oldest
+// ranking-block announcement, without disturbing any other kind of entry.
+// Logical indexes remain stable; lagging cursors skip the resulting gap while
+// caught-up cursors still observe the next append.
+func (l *leiosForgedEBLog) evictOldestTransientLocked(vote bool) {
 	for i, item := range l.items {
-		if item.entry.isEndorserBlockOffer() {
+		if item.entry.isEndorserBlockOffer() ||
+			(item.entry.vote != nil) != vote {
 			continue
 		}
 		l.removeItemLocked(i, item.index)
@@ -573,24 +626,28 @@ func (l *leiosForgedEBLog) evictOldestTransientLocked() {
 
 func (l *leiosForgedEBLog) removeItemLocked(offset, index int) {
 	evicted := l.items[offset].entry
-	if !evicted.isEndorserBlockOffer() {
-		l.transientCount--
-	}
+	l.countEntryLocked(evicted, -1)
 	clear(l.items[offset : offset+1])
 	l.items = append(l.items[:offset], l.items[offset+1:]...)
 	delete(l.retries, index)
 	for connKey, reservation := range l.reservations {
-		if reservation.index == index {
-			delete(l.reservations, connKey)
-			raw := evicted.announcement
-			if reservation.header {
-				raw = evicted.dependencyHeader
-			}
-			if len(raw) > 0 {
-				l.evictedInFlight[connKey] = leiosEvictedAnnouncement{
-					raw:       raw,
-					expiresAt: evicted.expiresAt,
-				}
+		if index < reservation.index || index > reservation.lastIndex() {
+			continue
+		}
+		// A vote delivery stays reserved while any of its votes is retained.
+		if _, retained := l.firstRetainedLocked(reservation); retained {
+			continue
+		}
+		delete(l.reservations, connKey)
+		raw := evicted.announcement
+		if reservation.header {
+			raw = evicted.dependencyHeader
+		}
+		if len(raw) > 0 || len(reservation.votes) > 0 {
+			l.evictedInFlight[connKey] = leiosEvictedDelivery{
+				raw:       raw,
+				expiresAt: evicted.expiresAt,
+				votes:     reservation.votes,
 			}
 		}
 	}
@@ -621,6 +678,28 @@ func (l *leiosForgedEBLog) itemAtOrAfterLocked(
 	return leiosForgedEBLogItem{}, false
 }
 
+// retainedLocked reports whether the entry at a logical index is in the log.
+func (l *leiosForgedEBLog) retainedLocked(index int) bool {
+	item, found := l.itemAtOrAfterLocked(index)
+	return found && item.index == index
+}
+
+// firstRetainedLocked returns the index of the first reserved entry that is
+// still in the log.
+func (l *leiosForgedEBLog) firstRetainedLocked(
+	reserved leiosDeliveryReservation,
+) (int, bool) {
+	if len(reserved.votes) == 0 {
+		return reserved.index, l.retainedLocked(reserved.index)
+	}
+	for _, vote := range reserved.votes {
+		if l.retainedLocked(vote.index) {
+			return vote.index, true
+		}
+	}
+	return 0, false
+}
+
 // nextWhileConnected reserves the next unserved entry and returns the wake
 // channel when none is available. Cancellation is checked under the cursor
 // lock so a closed request cannot recreate a cursor removed by disconnect.
@@ -643,8 +722,7 @@ func (l *leiosForgedEBLog) nextWhileConnected(
 		l.owners[connKey] = owner
 	}
 	if reserved, ok := l.reservations[connKey]; ok {
-		if item, found := l.itemAtOrAfterLocked(reserved.index); found &&
-			item.index == reserved.index {
+		if _, retained := l.firstRetainedLocked(reserved); retained {
 			// The peer sends its next RequestNext as soon as it has read a
 			// response, which can be before the server reports that send.
 			// Wait for complete to commit or release the reservation, or
@@ -667,11 +745,7 @@ func (l *leiosForgedEBLog) nextWhileConnected(
 			delete(l.announced[connKey], identity)
 		}
 	}
-	for rbHash, expiry := range l.announcedRbs[connKey] {
-		if !expiry.IsZero() && !now.Before(expiry) {
-			delete(l.announcedRbs[connKey], rbHash)
-		}
-	}
+	l.pruneAnnouncedRbsLocked(connKey, now)
 	cursor := l.cursors[connKey]
 	for {
 		item, found := l.itemAtOrAfterLocked(cursor)
@@ -698,6 +772,7 @@ func (l *leiosForgedEBLog) nextWhileConnected(
 			l.announcedToLocked(connKey, item.entry.announcement)) ||
 			l.offeredToLocked(connKey, item.entry) ||
 			l.voteUnannouncedToLocked(connKey, item.entry) ||
+			l.voteSentToLocked(connKey, item.entry) ||
 			l.beforeConnectionOpenedLocked(connKey, item) {
 			cursor = item.index + 1
 			l.cursors[connKey] = cursor
@@ -715,11 +790,15 @@ func (l *leiosForgedEBLog) nextWhileConnected(
 			continue
 		}
 		delete(l.evictedInFlight, connKey)
-		l.reservations[connKey] = leiosDeliveryReservation{
+		reservation := leiosDeliveryReservation{
 			index:  cursor,
 			retry:  retry,
 			header: header,
 		}
+		if vote, ok := l.reserveVoteLocked(connKey, item); ok {
+			reservation.votes = []leiosReservedVote{vote}
+		}
+		l.reservations[connKey] = reservation
 		if (header || len(item.entry.announcement) > 0) &&
 			len(l.announced[connKey]) >= leiosEBLogMaxEntries {
 			return &leiosForgedEBEntry{
@@ -745,6 +824,54 @@ func (l *leiosForgedEBLog) nextWhileConnected(
 	return nil, l.wakeCh
 }
 
+// reserveFollowingVotes adds to connKey's reserved vote the votes that follow
+// it in the log and returns them, so a committee's votes do not each cost a
+// round trip: a peer disconnects on votes that arrive too long after their
+// deadline (ExnLeiosVoteTooLate). Like the reference server
+// (NotifyLog.flushVotesNotifyLog), it takes only votes already queued, up to
+// the first notification that is not a vote. Votes this connection must not be
+// sent are passed over. It also stops at a vote owed to a failed delivery, so
+// a retry claim always belongs to the first vote of a delivery.
+func (l *leiosForgedEBLog) reserveFollowingVotes(
+	connKey string,
+	owner *oleiosnotify.Server,
+) []lcommon.LeiosPrototypeVote {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if owner != nil && l.owners[connKey] != owner {
+		return nil
+	}
+	reserved, ok := l.reservations[connKey]
+	if !ok || len(reserved.votes) == 0 {
+		return nil
+	}
+	var votes []lcommon.LeiosPrototypeVote
+	now := time.Now()
+	next := reserved.lastIndex() + 1
+	for len(reserved.votes) < leiosNotifyMaxVotesPerMessage {
+		item, found := l.itemAtOrAfterLocked(next)
+		if !found || item.entry.vote == nil || l.retries[item.index] > 0 {
+			break
+		}
+		next = item.index + 1
+		expired := !item.entry.expiresAt.IsZero() &&
+			!now.Before(item.entry.expiresAt)
+		if expired || item.entry.excludeConnKey == connKey ||
+			l.voteUnannouncedToLocked(connKey, item.entry) ||
+			l.voteSentToLocked(connKey, item.entry) {
+			continue
+		}
+		vote, ok := l.reserveVoteLocked(connKey, item)
+		if !ok {
+			break
+		}
+		reserved.votes = append(reserved.votes, vote)
+		votes = append(votes, *item.entry.vote)
+	}
+	l.reservations[connKey] = reserved
+	return votes
+}
+
 // voteUnannouncedToLocked reports whether entry is a vote for a ranking block
 // whose announcement has not been sent on connKey. Such a vote is dropped for
 // that connection rather than held: the reference node likewise relays only
@@ -760,6 +887,99 @@ func (l *leiosForgedEBLog) voteUnannouncedToLocked(
 	}
 	_, announced := l.announcedRbs[connKey][entry.vote.AnnouncingRbHash]
 	return !announced
+}
+
+// voteSeatLocked returns the election slot and committee seat of a vote entry.
+// The vote itself names only its ranking block, so the slot is the one that
+// block was announced with on connKey; ok is false for any other entry and for
+// a vote whose ranking block was not announced there. Callers must hold l.mu.
+func (l *leiosForgedEBLog) voteSeatLocked(
+	connKey string,
+	entry leiosForgedEBEntry,
+) (slot, seat uint64, ok bool) {
+	if entry.vote == nil {
+		return 0, 0, false
+	}
+	rb, ok := l.announcedRbs[connKey][entry.vote.AnnouncingRbHash]
+	return rb.slot, entry.vote.VoterId, ok
+}
+
+// voteSentToLocked reports whether entry is a vote from a seat whose vote in
+// the same slot was already sent on connKey.
+func (l *leiosForgedEBLog) voteSentToLocked(
+	connKey string,
+	entry leiosForgedEBEntry,
+) bool {
+	slot, seat, ok := l.voteSeatLocked(connKey, entry)
+	if !ok {
+		return false
+	}
+	_, sent := l.sentVotes[connKey][slot][seat]
+	return sent
+}
+
+// reserveVoteLocked records the vote of item as sent on connKey and returns its
+// reservation; ok is false for any other entry. It is recorded when the vote is
+// reserved for sending rather than when the send is confirmed: the log can
+// evict the entry in between, and the peer must not be sent the seat's vote
+// again if the send then succeeds. forgetVotesLocked undoes it for a send that
+// is known not to have happened.
+func (l *leiosForgedEBLog) reserveVoteLocked(
+	connKey string,
+	item leiosForgedEBLogItem,
+) (reserved leiosReservedVote, ok bool) {
+	slot, seat, ok := l.voteSeatLocked(connKey, item.entry)
+	if !ok {
+		return leiosReservedVote{}, false
+	}
+	slots := l.sentVotes[connKey]
+	if slots == nil {
+		slots = make(map[uint64]map[uint64]struct{})
+		l.sentVotes[connKey] = slots
+	}
+	if slots[slot] == nil {
+		slots[slot] = make(map[uint64]struct{})
+	}
+	slots[slot][seat] = struct{}{}
+	return leiosReservedVote{index: item.index, slot: slot, seat: seat}, true
+}
+
+// forgetVotesLocked releases the seats of reserved votes that were not sent, so
+// a later delivery of the same votes is not taken for a repeat.
+func (l *leiosForgedEBLog) forgetVotesLocked(
+	connKey string,
+	votes []leiosReservedVote,
+) {
+	for _, vote := range votes {
+		delete(l.sentVotes[connKey][vote.slot], vote.seat)
+	}
+}
+
+// pruneAnnouncedRbsLocked forgets the ranking blocks whose announcement on
+// connKey expired, and the seats sent for a slot no announced ranking block is
+// left in: a vote for such a slot is no longer sent there.
+func (l *leiosForgedEBLog) pruneAnnouncedRbsLocked(
+	connKey string,
+	now time.Time,
+) {
+	expired := false
+	live := make(map[uint64]struct{}, len(l.sentVotes[connKey]))
+	for rbHash, rb := range l.announcedRbs[connKey] {
+		if !rb.expiry.IsZero() && !now.Before(rb.expiry) {
+			delete(l.announcedRbs[connKey], rbHash)
+			expired = true
+			continue
+		}
+		live[rb.slot] = struct{}{}
+	}
+	if !expired {
+		return
+	}
+	for slot := range l.sentVotes[connKey] {
+		if _, ok := live[slot]; !ok {
+			delete(l.sentVotes[connKey], slot)
+		}
+	}
 }
 
 // beforeConnectionOpenedLocked reports whether item precedes the position
@@ -833,7 +1053,10 @@ func (l *leiosForgedEBLog) complete(
 	if !ok {
 		if evicted, found := l.evictedInFlight[connKey]; found {
 			delete(l.evictedInFlight, connKey)
-			if delivered {
+			switch {
+			case !delivered:
+				l.forgetVotesLocked(connKey, evicted.votes)
+			case len(evicted.raw) > 0:
 				l.rememberAnnouncementLocked(
 					connKey,
 					evicted.raw,
@@ -865,8 +1088,8 @@ func (l *leiosForgedEBLog) complete(
 			}
 			l.rememberOfferLocked(connKey, item.entry)
 		}
-		if l.cursors[connKey] == reserved.index {
-			l.cursors[connKey] = reserved.index + 1
+		if last := reserved.lastIndex(); l.cursors[connKey] <= last {
+			l.cursors[connKey] = last + 1
 		}
 		if reserved.retry {
 			l.retries[reserved.index]--
@@ -880,12 +1103,30 @@ func (l *leiosForgedEBLog) complete(
 		}
 		l.skipExcludedLocked(connKey)
 	} else {
-		if !reserved.retry {
-			l.retries[reserved.index]++
+		l.forgetVotesLocked(connKey, reserved.votes)
+		if index, owed := l.oweRetryLocked(reserved); owed {
+			l.retryCursors[connKey] = index
 		}
-		l.retryCursors[connKey] = reserved.index
 	}
 	l.pruneLocked()
+}
+
+// oweRetryLocked pins the first retained entry of a delivery that was not sent
+// and returns its index. The pin also retains the votes after it, so a peer
+// that connects at the retry is sent the whole delivery. An entry the log
+// already evicted is not pinned: it cannot be sent, and its index would hold
+// back pruning for good.
+func (l *leiosForgedEBLog) oweRetryLocked(
+	reserved leiosDeliveryReservation,
+) (int, bool) {
+	index, retained := l.firstRetainedLocked(reserved)
+	if !retained {
+		return 0, false
+	}
+	if !reserved.retry || index != reserved.index {
+		l.retries[index]++
+	}
+	return index, true
 }
 
 func (l *leiosForgedEBLog) announcedToLocked(connKey string, raw []byte) bool {
@@ -952,10 +1193,13 @@ func (l *leiosForgedEBLog) rememberAnnouncementLocked(
 		encoding = l.rbHashEncoding()
 	}
 	if l.announcedRbs[connKey] == nil {
-		l.announcedRbs[connKey] = make(map[lcommon.Blake2b256]time.Time)
+		l.announcedRbs[connKey] = make(map[lcommon.Blake2b256]leiosAnnouncedRb)
 	}
 	rbHash := dijkstraHeaderWithHashEncoding(header, encoding).Hash()
-	l.announcedRbs[connKey][rbHash] = expiry
+	l.announcedRbs[connKey][rbHash] = leiosAnnouncedRb{
+		slot:   header.SlotNumber(),
+		expiry: expiry,
+	}
 }
 
 func (l *leiosForgedEBLog) ownsReservation(
@@ -968,7 +1212,10 @@ func (l *leiosForgedEBLog) ownsReservation(
 	return reserved && (owner == nil || l.owners[connKey] == owner)
 }
 
-// A queued offer must not announce data that has since left the cache and blob store.
+// discardReservation gives up a delivery that was not sent and will not be. A
+// queued offer must not announce data that has since left the cache and blob
+// store. A delivery whose entries were evicted before the send releases the
+// seats of its votes.
 func (l *leiosForgedEBLog) discardReservation(
 	connKey string,
 	owner *oleiosnotify.Server,
@@ -980,11 +1227,15 @@ func (l *leiosForgedEBLog) discardReservation(
 	}
 	if reserved, ok := l.reservations[connKey]; ok {
 		delete(l.reservations, connKey)
+		l.forgetVotesLocked(connKey, reserved.votes)
 		l.cursors[connKey] = reserved.index + 1
 		delete(l.retries, reserved.index)
 		l.advanceRetryCursorLocked(connKey, reserved.index+1)
 		l.pruneLocked()
 		l.wakeLocked()
+	} else if evicted, ok := l.evictedInFlight[connKey]; ok {
+		delete(l.evictedInFlight, connKey)
+		l.forgetVotesLocked(connKey, evicted.votes)
 	}
 }
 
@@ -1081,14 +1332,13 @@ func (l *leiosForgedEBLog) removeConnOwned(
 
 func (l *leiosForgedEBLog) removeConnLocked(connKey string) {
 	if reserved, ok := l.reservations[connKey]; ok {
-		if !reserved.retry {
-			l.retries[reserved.index]++
-		}
+		l.oweRetryLocked(reserved)
 		delete(l.reservations, connKey)
 	}
 	delete(l.cursors, connKey)
 	delete(l.announced, connKey)
 	delete(l.announcedRbs, connKey)
+	delete(l.sentVotes, connKey)
 	delete(l.evictedInFlight, connKey)
 	delete(l.backfillUntil, connKey)
 	delete(l.offered, connKey)
@@ -1140,27 +1390,47 @@ func (l *leiosForgedEBLog) registerConn(
 }
 
 const (
-	// leiosEBLogMaxTransientEntries bounds votes and ranking-block
-	// announcements retained for a slow peer.
+	// leiosEBLogMaxTransientEntries bounds ranking-block announcements
+	// retained for a slow peer.
 	leiosEBLogMaxTransientEntries = 64
+	// leiosEBLogMaxVoteEntries bounds votes retained for a slow peer. The
+	// votes held for a window are released together when it opens (see
+	// ledger/leios), so the bound has to fit whole committees: it is three
+	// rounds of 600 seats, and under 1 MiB, as the entries are shared by all
+	// peers.
+	leiosEBLogMaxVoteEntries = 2048
 	// Each cached endorser block can produce a manifest and transaction offer.
 	// Keeping that complete bounded horizon prevents transient traffic from
 	// displacing a historical offer while its bodies remain serveable.
 	leiosEBLogMaxEntries = 2*leiosEndorserBlockCacheMaxEntries +
 		leiosEBLogMaxTransientEntries
+
+	// leiosNotifyMaxVotesPerMessage is the most votes sent in one message. The
+	// reference codec rejects more (maxLeiosVotesPerMessage).
+	leiosNotifyMaxVotesPerMessage = 16
+
+	// leiosNotifyRelayVoteAge is how long after it was queued a vote is still
+	// sent. A peer that starts reading late, or takes over a failed delivery,
+	// would otherwise be sent votes so old that it disconnects: the reference
+	// node does so for a vote more than a minute past its deadline
+	// (voteLateGrace, ExnLeiosVoteTooLate). Half of that leaves room for
+	// transmission.
+	leiosNotifyRelayVoteAge = 30 * time.Second
 )
 
 // pruneLocked drops head entries whose logical index falls below every
 // registered connection's cursor and every failed-delivery retry. When no
 // connections or retries remain, the entire log is pruned. If the log still
-// exceeds leiosEBLogMaxEntries after cursor-based pruning, entries older than
-// the endorser-block cache's complete offer horizon are evicted and lagging
-// cursors are advanced to the new base.
+// holds more than leiosEBLogMaxEntries offers and announcements after
+// cursor-based pruning, entries older than the endorser-block cache's complete
+// offer horizon are evicted and lagging cursors are advanced to the new base.
+// Votes do not count toward that size; append bounds them.
 // Callers must hold l.mu.
 func (l *leiosForgedEBLog) pruneLocked() {
 	if len(l.items) == 0 {
 		l.base = l.tail
-		l.transientCount = 0
+		l.announcementCount = 0
+		l.voteCount = 0
 		return
 	}
 	// Start at the tail: if no cursors constrain it, prune the full log.
@@ -1179,14 +1449,28 @@ func (l *leiosForgedEBLog) pruneLocked() {
 	for prunable < len(l.items) && l.items[prunable].index < minCursor {
 		prunable++
 	}
-	// Size cap: if the log still exceeds leiosEBLogMaxEntries after
-	// cursor-based pruning, evict the excess from the head. Any cursor
-	// that falls behind the new base (e.g. a pre-registered idle peer)
-	// is advanced to the new base so it does not pin future entries.
+	// Size cap: if the log still holds more than leiosEBLogMaxEntries offers
+	// and announcements after cursor-based pruning, evict the excess, and the
+	// votes among it, from the head. Any cursor that falls behind the new base
+	// (e.g. a pre-registered idle peer) is advanced to the new base so it does
+	// not pin future entries.
 	capped := false
-	if excess := len(l.items) - prunable - leiosEBLogMaxEntries; excess > 0 {
+	excess := 0
+	if len(l.items)-prunable > leiosEBLogMaxEntries {
+		excess = -leiosEBLogMaxEntries
+		for _, item := range l.items[prunable:] {
+			if item.entry.vote == nil {
+				excess++
+			}
+		}
+	}
+	if excess > 0 {
 		capped = true
-		prunable += excess
+		for ; excess > 0; prunable++ {
+			if l.items[prunable].entry.vote == nil {
+				excess--
+			}
+		}
 		newBase := l.tail
 		if prunable < len(l.items) {
 			newBase = l.items[prunable].index
@@ -1216,11 +1500,9 @@ func (l *leiosForgedEBLog) pruneLocked() {
 		return
 	}
 	for _, item := range l.items[:prunable] {
-		if !item.entry.isEndorserBlockOffer() {
-			l.transientCount--
-		}
+		l.countEntryLocked(item.entry, -1)
 	}
-	l.transientCount += len(kept)
+	l.announcementCount += len(kept)
 	// Zero pruned slots so the GC can reclaim the point.Hash []byte
 	// backing arrays before the backing slice is eventually reallocated.
 	remaining := l.items[prunable:]
@@ -4296,7 +4578,15 @@ func (o *Ouroboros) leiosnotifyServerRequestNext(
 			default:
 			}
 			if !o.leiosEBLog.ownsReservation(connKey, ctx.Server) {
+				// The entry was evicted before it was sent.
+				o.leiosEBLog.discardReservation(connKey, ctx.Server)
 				continue
+			}
+			if entry.vote != nil {
+				return oleiosnotify.NewMsgVotesOfferPrototype(append(
+					[]lcommon.LeiosPrototypeVote{*entry.vote},
+					o.leiosEBLog.reserveFollowingVotes(connKey, ctx.Server)...,
+				)), nil
 			}
 			if msg := leiosForgedEBOffer(entry); msg != nil {
 				return msg, nil
@@ -4379,6 +4669,7 @@ func (o *Ouroboros) enqueueLeiosPrototypeVote(
 	o.leiosEBLog.append(leiosForgedEBEntry{
 		vote:           &copyVote,
 		excludeConnKey: excludeConnKey,
+		expiresAt:      time.Now().Add(leiosNotifyRelayVoteAge),
 	})
 }
 

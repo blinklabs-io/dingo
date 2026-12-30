@@ -31,6 +31,15 @@
 // (tau) times total active stake. Quorum produces a certificate of the
 // signers bitfield plus one aggregated BLS signature.
 //
+// Votes for an announcement may be cast, and are relayed, from three header
+// periods after its slot begins. A peer's vote that arrives more than two
+// seconds before that is rejected and counts toward the connection's
+// invalid-vote limit. One that arrives within those two seconds is verified
+// and then held, neither stored, tallied, served nor relayed, until the window
+// opens; it is discarded if its announcement leaves the chain or the manager
+// stops first. A vote queued for its announcement is judged by when it
+// arrived. Legacy votes are never relayed and are not held.
+//
 // A manager retains the newest election it emitted a local vote in, its
 // announcing ranking-block hash and voted seats. This bounded signing
 // history survives rollback and TTL cleanup: the manager never emits a

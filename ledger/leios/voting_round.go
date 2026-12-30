@@ -109,6 +109,8 @@ type voteWindowRecord struct {
 
 // voteWindowTiming is the resolved CIP-164 timing of one announcement.
 type voteWindowTiming struct {
+	// opens is when votes may first be cast, the slot onset plus 3*L_hdr.
+	opens          time.Time
 	headerDeadline time.Time
 	deadline       time.Time
 }
@@ -117,6 +119,10 @@ type voteWindowTiming struct {
 // is still open at now. It reads no protocol parameters for a slot that
 // began voteStoreTTL or more ago: the vote store keeps nothing that old, and
 // catch-up replays every announcement through here.
+//
+// Once the window has ended the result is false but still carries when it
+// opened, or the slot's onset for a slot too old to read parameters for. A
+// zero opening means the timing could not be resolved.
 func (m *VoteManager) resolveVoteWindow(
 	slot, epoch uint64,
 	now time.Time,
@@ -129,18 +135,23 @@ func (m *VoteManager) resolveVoteWindow(
 		return voteWindowTiming{}, false
 	}
 	start, err := slotTimes.SlotToTime(slot)
-	if err != nil || now.Sub(start) >= voteStoreTTL {
+	if err != nil {
 		return voteWindowTiming{}, false
+	}
+	if now.Sub(start) >= voteStoreTTL {
+		return voteWindowTiming{opens: start}, false
 	}
 	hdr, vote, err := m.votingParamsProvider.LeiosVotingParameters(epoch)
 	if err != nil || hdr <= 0 || vote <= 0 {
 		return voteWindowTiming{}, false
 	}
-	deadline := start.Add(3 * hdr).Add(vote)
+	opens := start.Add(3 * hdr)
+	deadline := opens.Add(vote)
 	if !now.Before(deadline) {
-		return voteWindowTiming{}, false
+		return voteWindowTiming{opens: opens}, false
 	}
 	return voteWindowTiming{
+		opens:          opens,
 		headerDeadline: start.Add(hdr),
 		deadline:       deadline,
 	}, true
