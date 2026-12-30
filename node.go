@@ -964,9 +964,10 @@ func (n *Node) ouroboros() *ouroborosPkg.Ouroboros {
 // makes it, so drift cannot quietly unpin mempool revalidation from its
 // ledger snapshot.
 var (
-	_ mempool.TxValidationSessionProvider = (*ledger.LedgerState)(nil)
-	_ mempool.TxSizeLimitProvider         = (*ledger.LedgerState)(nil)
-	_ mempool.TxExUnitsLimitChecker       = (*ledger.LedgerState)(nil)
+	_ mempool.TxValidationSessionProvider   = (*ledger.LedgerState)(nil)
+	_ mempool.TxSizeLimitProvider           = (*ledger.LedgerState)(nil)
+	_ mempool.TxExUnitsLimitChecker         = (*ledger.LedgerState)(nil)
+	_ mempool.TxRefScriptsSizeLimitProvider = (*ledger.LedgerState)(nil)
 )
 
 // Without the mempool session, revalidation would fall back to the forging

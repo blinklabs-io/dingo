@@ -339,6 +339,19 @@ type TxExUnitsLimitChecker interface {
 	CheckTxExUnits(txType uint, tx gledger.Transaction) error
 }
 
+// TxRefScriptsSizeLimitProvider optionally reports the ledger's
+// per-transaction reference-script limit (MaxRefScriptSizePerTx). The
+// reference mempool measures a transaction's non-distinct reference-script
+// bytes before applying the ledger rules and rejects one over the limit with
+// that single failure. LedgerState implements it; validators that do not
+// implement it skip the early check and rely on the ledger's own rule.
+type TxRefScriptsSizeLimitProvider interface {
+	// MaxRefScriptSizePerTx returns the limit the ledger applies to a
+	// transaction of era txType, and whether it is known. It must report
+	// false rather than a smaller limit than the ledger would apply.
+	MaxRefScriptSizePerTx(txType uint) (uint64, bool)
+}
+
 type MempoolConfig struct {
 	PromRegistry    prometheus.Registerer
 	Validator       TxValidator
@@ -3277,7 +3290,9 @@ func (m *Mempool) AddTransaction(
 		// The guess is an older era when the newer ones refuse the bytes, yet
 		// the older decoder reads what only a newer era introduced.
 		if newer, ok := safedecode.InNewerEra(txType, tmpTx, txBytes); ok {
-			tmpTx, txType = newer, uint(newer.Type()) // #nosec G115 -- era index
+			tmpTx, txType = newer, uint(
+				newer.Type(),
+			) // #nosec G115 -- era index
 		}
 	}
 	if admission != nil {
@@ -3492,6 +3507,20 @@ func (m *Mempool) waitSubmissionSlot(
 	}
 }
 
+// maxRefScriptSizePerTx returns the per-transaction reference-script limit
+// the validator reports for txType, for an era measured in reference-script
+// bytes.
+func (m *Mempool) maxRefScriptSizePerTx(txType uint) (uint64, bool) {
+	if !measuresReferenceScripts(txType) {
+		return 0, false
+	}
+	provider, ok := m.validator.(TxRefScriptsSizeLimitProvider)
+	if !ok {
+		return 0, false
+	}
+	return provider.MaxRefScriptSizePerTx(txType)
+}
+
 // rejectOversizedTx applies the ledger's MaxTxSize rule to the raw submission
 // before the ledger transaction is constructed or any lock or rule work. The
 // size is common.TxSize's measure, so an early rejection implies the ledger
@@ -3615,6 +3644,36 @@ func (m *Mempool) addTransactionAttempt(
 		outputBytes := read.outputBytes
 		txSize := read.txSize
 
+		// The reference mempool takes a transaction's measures before it
+		// applies the ledger rules, so a transaction over the
+		// reference-script limit is refused with that failure alone. The
+		// measure reads the same session snapshot and overlay the verdict
+		// below uses, so it is taken once and kept for admission.
+		var resolved map[utxoref.Key]lcommon.TransactionOutput
+		var measures txMeasures
+		measured := false
+		if limit, ok := m.maxRefScriptSizePerTx(txType); ok {
+			resolved, measures, err = measureAdmission(
+				tmpTx, txType, validConsumed, validCreated, resolve,
+			)
+			if err != nil {
+				return err
+			}
+			measured = true
+			if measures.referenceScriptsBytes > limit {
+				return fmt.Errorf(
+					"validate transaction: %w",
+					&submittedTxValidationError{
+						era: txType,
+						err: lcommon.RefScriptSizePerTxTooLargeError{
+							TxSize:  measures.referenceScriptsBytes,
+							MaxSize: limit,
+						},
+					},
+				)
+			}
+		}
+
 		// The mutation gate keeps this overlay snapshot stable while the
 		// potentially expensive ledger validation runs without the pool locks.
 		// The guard sits inside the session as well as around it, so that a
@@ -3657,30 +3716,21 @@ func (m *Mempool) addTransactionAttempt(
 			)
 		}
 
-		// Resolved after validation, under the gate and in the same
-		// session, so the lookup reads the snapshot the verdict was reached
-		// on and the overlay that verdict used.
-		resolved, err := resolveConfirmedOutputs(
-			admissionLookupInputs(tmpTx, txType),
-			validCreated,
-			resolve,
-		)
-		if err != nil {
-			return err
+		// Resolved under the gate and in the same session, so the lookup
+		// reads the snapshot the verdict was reached on and the overlay that
+		// verdict used.
+		if !measured {
+			resolved, measures, err = measureAdmission(
+				tmpTx, txType, validConsumed, validCreated, resolve,
+			)
+			if err != nil {
+				return err
+			}
 		}
 		addresses := mergeAddresses(
 			outputAddrs,
 			inputAddresses(tmpTx, validCreated, resolved),
 		)
-		measures, err := measureTransaction(
-			tmpTx,
-			txType,
-			validCreated,
-			resolved,
-		)
-		if err != nil {
-			return err
-		}
 
 		// The transaction's effects are read before the commit, so that a
 		// panic in its reads happens before the commit evicts or reserves
