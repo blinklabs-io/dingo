@@ -1213,32 +1213,41 @@ func (s *State) ClientProtocolChainContains(
 	s.clientConnIdMutex.RLock()
 	defer s.clientConnIdMutex.RUnlock()
 	tc := s.trackedClients[connId]
-	return tc != nil && tc.protocolChainContains(point)
+	if tc == nil {
+		return false
+	}
+	for _, h := range tc.protocolHeaders {
+		if h.parent.Slot == point.Slot && bytes.Equal(h.hash, point.Hash) {
+			return true
+		}
+	}
+	return false
 }
 
-// ClientProtocolChainReaches reports whether the chain connId has delivered
-// has point on it. The history is bounded and starts at the last intersection
-// or rollback it does not hold, so a point below its oldest entry counts as an
-// ancestor. A point the peer has not reached yet does not count, nor does one
-// whose slot the history covers with other blocks: that peer is on a fork.
-func (s *State) ClientProtocolChainReaches(
+// ClientProtocolChainFrom returns the first point at or after slot on the
+// ordered protocol cursor delivered by connId, and false when it holds none.
+// The history is bounded and starts at the last intersection or rollback it
+// does not hold, so the peer may have earlier blocks at or after slot that are
+// no longer retained. The point is the peer's claim alone: whether another
+// block is its ancestor has to be read from a chain that holds both.
+func (s *State) ClientProtocolChainFrom(
 	connId ouroboros.ConnectionId,
-	point ocommon.Point,
-) bool {
+	slot uint64,
+) (ocommon.Point, bool) {
 	s.clientConnIdMutex.RLock()
 	defer s.clientConnIdMutex.RUnlock()
 	tc := s.trackedClients[connId]
-	if tc == nil || len(tc.protocolHeaders) == 0 {
-		return false
+	if tc == nil {
+		return ocommon.Point{}, false
 	}
-	return tc.protocolHeaders[0].parent.Slot > point.Slot ||
-		tc.protocolChainContains(point)
-}
-
-func (tc *TrackedClient) protocolChainContains(point ocommon.Point) bool {
-	return slices.ContainsFunc(tc.protocolHeaders, func(h protocolHeader) bool {
-		return h.parent.Slot == point.Slot && bytes.Equal(h.hash, point.Hash)
+	i := slices.IndexFunc(tc.protocolHeaders, func(h protocolHeader) bool {
+		return h.parent.Slot >= slot
 	})
+	if i < 0 {
+		return ocommon.Point{}, false
+	}
+	h := tc.protocolHeaders[i]
+	return ocommon.NewPoint(h.parent.Slot, cloneBytes(h.hash)), true
 }
 
 // ClientObserverHeaderGap reports whether this session skipped observer headers.

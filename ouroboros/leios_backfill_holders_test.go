@@ -45,12 +45,13 @@ func offerLeiosClosureForTest(
 	}
 }
 
-// recordLeiosPeerChainForTest tracks connId as a chainsync client whose
-// delivered chain is the given blocks.
+// recordLeiosPeerChainForTest tracks connId as a chainsync client that has
+// delivered the given blocks, of which the newest limit are retained.
 func recordLeiosPeerChainForTest(
 	t *testing.T,
 	state *chainsync.State,
 	connId ouroboros.ConnectionId,
+	limit int,
 	points ...ocommon.Point,
 ) {
 	t.Helper()
@@ -60,7 +61,7 @@ func recordLeiosPeerChainForTest(
 	session := state.ClientSession(connId)
 	for _, point := range points {
 		state.RecordClientRollForward(
-			connId, session, point, 7, false, len(points),
+			connId, session, point, 7, false, limit,
 		)
 	}
 }

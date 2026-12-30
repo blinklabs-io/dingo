@@ -704,7 +704,7 @@ func TestBackfillLoopTriesReplacementAtFallbackPosition(t *testing.T) {
 	// The replacement made no offer of its own; its chain is what shows that
 	// it holds the endorser block.
 	certifier := ocommon.NewPoint(230, []byte{3, 4})
-	recordLeiosPeerChainForTest(t, state, first.Id(), certifier)
+	recordLeiosPeerChainForTest(t, state, first.Id(), 1, certifier)
 	attempted := false
 	sentinel := errors.New("replacement attempted")
 	err := o.fetchEndorserBlockWithCandidates(

@@ -15,6 +15,7 @@
 package ouroboros
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -345,8 +346,42 @@ func (o *Ouroboros) leiosPeerHoldsEndorserBlock(
 		return true
 	}
 	certifier, ok := ledger.CertifyingBlock(ctx)
-	return ok && o.chainsyncState != nil &&
-		o.chainsyncState.ClientProtocolChainReaches(connId, certifier)
+	return ok && o.peerChainHasBlock(ctx, connId, certifier)
+}
+
+// peerChainHasBlock reports whether the chain the peer on connId has delivered
+// is known to have block on it: the peer's retained history holds block, or the
+// first point it holds above block descends from block on the local chain. A
+// history that merely starts above block proves nothing, since a peer on a fork
+// that left before block has one too.
+func (o *Ouroboros) peerChainHasBlock(
+	ctx context.Context,
+	connId ouroboros.ConnectionId,
+	block ocommon.Point,
+) bool {
+	if o.chainsyncState == nil {
+		return false
+	}
+	point, ok := o.chainsyncState.ClientProtocolChainFrom(connId, block.Slot)
+	if !ok {
+		return false
+	}
+	if point.Slot == block.Slot {
+		return bytes.Equal(point.Hash, block.Hash)
+	}
+	if o.ledgerState == nil {
+		return false
+	}
+	local := o.ledgerState.Chain()
+	// Two reads describe one chain only while nothing is withdrawn between
+	// them: a fork switch could otherwise pair a block the chain dropped with a
+	// point it gained.
+	withdrawals := local.WithdrawalGeneration()
+	// A peer delivers headers ahead of their blocks, so its point may still be
+	// queued. The queue is read first because a queued header becomes a block.
+	return (local.HoldsQueuedHeader(point) || local.HoldsPoint(ctx, point)) &&
+		local.HoldsPoint(ctx, block) &&
+		local.WithdrawalGeneration() == withdrawals
 }
 
 func (o *Ouroboros) fetchEndorserBlockByPointWithConnections(

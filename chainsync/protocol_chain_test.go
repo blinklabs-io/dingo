@@ -23,7 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestClientProtocolChainReaches(t *testing.T) {
+func TestClientProtocolChainFrom(t *testing.T) {
 	t.Parallel()
 	point := func(slot uint64, hash byte) ocommon.Point {
 		return ocommon.NewPoint(slot, []byte{hash})
@@ -33,38 +33,46 @@ func TestClientProtocolChainReaches(t *testing.T) {
 		LocalAddr:  &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3001},
 		RemoteAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4001},
 	}
-	require.False(t, state.ClientProtocolChainReaches(connId, point(10, 1)),
-		"an untracked client has no chain")
+	_, ok := state.ClientProtocolChainFrom(connId, 0)
+	require.False(t, ok, "an untracked client has no chain")
 	require.True(t, state.AddClientConnId(connId))
-	require.False(t, state.ClientProtocolChainReaches(connId, point(10, 1)),
-		"a client that has sent nothing has no chain")
+	_, ok = state.ClientProtocolChainFrom(connId, 0)
+	require.False(t, ok, "a client that has sent nothing has no chain")
 
 	session := state.ClientSession(connId)
 	state.RecordClientProtocolPoint(connId, session, point(100, 1))
-	for i, slot := range []uint64{120, 140, 160} {
+	rollForward := func(slot uint64, hash byte) {
 		state.RecordClientRollForward(
-			connId, session, point(slot, byte(2+i)), 7, false, 10,
+			connId, session, point(slot, hash), 7, false, 3,
 		)
 	}
-	for _, tc := range []struct {
-		name  string
-		point ocommon.Point
-		want  bool
-	}{
-		{"below the history", point(90, 9), true},
-		{"oldest entry", point(100, 1), true},
-		{"other block at the oldest slot", point(100, 9), false},
-		{"delivered header", point(140, 3), true},
-		{"other block at a delivered slot", point(140, 9), false},
-		{"slot the chain skips", point(130, 9), false},
-		{"newest header", point(160, 4), true},
-		{"not reached yet", point(170, 9), false},
-	} {
-		require.Equal(t, tc.want,
-			state.ClientProtocolChainReaches(connId, tc.point), tc.name)
+	rollForward(120, 2)
+	rollForward(140, 3)
+	check := func(slot uint64, want ocommon.Point) {
+		t.Helper()
+		got, ok := state.ClientProtocolChainFrom(connId, slot)
+		require.True(t, ok)
+		require.Equal(t, want, got)
 	}
+	check(90, point(100, 1))
+	check(100, point(100, 1))
+	check(101, point(120, 2))
+	check(140, point(140, 3))
+	_, ok = state.ClientProtocolChainFrom(connId, 141)
+	require.False(t, ok, "the client has not reached the slot")
+
+	rollForward(160, 4)
+	check(90, point(120, 2))
+
+	got, ok := state.ClientProtocolChainFrom(connId, 120)
+	require.True(t, ok)
+	got.Hash[0] = 9
+	check(120, point(120, 2))
 
 	state.RecordClientProtocolPoint(connId, session, point(120, 2))
-	require.False(t, state.ClientProtocolChainReaches(connId, point(140, 3)),
-		"a rolled back block is no longer on the chain")
+	_, ok = state.ClientProtocolChainFrom(connId, 140)
+	require.False(t, ok, "a rolled back block is no longer on the chain")
+
+	state.RecordClientProtocolPoint(connId, session, point(110, 8))
+	check(90, point(110, 8))
 }

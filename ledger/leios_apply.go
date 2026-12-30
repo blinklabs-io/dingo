@@ -1242,7 +1242,7 @@ func buildEndorserBlockOffsets(
 //     one diffusion window rather than one per missing endorser block.
 //   - Historical backlog (well below the head, e.g. during a from-scratch
 //     catch-up): the relay does not diffuse these, so actively fetch them by
-//     point -- in parallel across peers whose delivered chain covers the
+//     point -- in parallel across peers whose chain is known to have the
 //     certifying block or that offered the endorser block -- and apply the
 //     endorser-resident
 //     outputs instead of leaving the UTxO set incomplete and trusting the
